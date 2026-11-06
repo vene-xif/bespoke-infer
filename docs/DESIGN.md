@@ -446,6 +446,14 @@ What that bundle starts from:
   | W1 / W2 (1,216 MiB VRAM reserve) | — | ≥ 118 / ≥ 96 |
 - `vene` is also the user's daily server (Strata on :8642). During Bespoke development the owner doesn't use Strata, and development may stop `strata.service` whenever it needs the GPU (decided 2026-11-06). The owner restarts it manually. Other GPU users there (llama-swap, ollama) must be checked first. The 3090 has fallen off the bus before (Xid 79): keep runs resumable and check `dmesg` after heavy ones.
 
+## 9a. Working agreement for autonomous development (decided 2026-11-06)
+
+The owner watches but ideally doesn't intervene. Standing permissions on `vene`, no need to ask:
+- install toolchains: rustup (user-level), CUDA toolkit / nvcc matching the driver, apt build deps via sudo;
+- download model and reference files needed for bundles, to `/mnt/chonker`;
+- reboot `vene` to recover a hung GPU (Xid 79). Strata stays stopped afterwards;
+- stop GPU users that hold VRAM during benchmarks (`strata.service`, llama-swap, ollama) and leave them stopped. The owner restarts them.
+
 ## 10. Open questions
 
 **Order (rewritten 2026-11-06; the detailed M0 plan with module SPECs supersedes this outline when written):**
@@ -456,6 +464,14 @@ What that bundle starts from:
 5. **Other machines:** `cherry` (Sage 1.5, Vulkan), then `aux1` (Sage 1.5, two RX 580s).
 6. **Harness** (deferred): eval suite from real failures, tuning mode.
 7. Later: non-prefix KV reuse, own quants if warranted, the tiny-model mutator.
+
+## 9a. Working agreement for autonomous development (decided 2026-11-06)
+
+The owner watches but ideally doesn't intervene. Standing permissions on `vene`, no need to ask:
+- install toolchains: rustup (user-level), CUDA toolkit / nvcc matching the driver, apt build deps via sudo;
+- download model and reference files needed for bundles, to `/mnt/chonker`;
+- reboot `vene` to recover a hung GPU (Xid 79). Strata stays stopped afterwards;
+- stop GPU users that hold VRAM during benchmarks (`strata.service`, llama-swap, ollama) and leave them stopped. The owner restarts them.
 
 ## 10. Open questions
 
