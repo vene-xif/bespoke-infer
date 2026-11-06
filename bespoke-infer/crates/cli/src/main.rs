@@ -343,12 +343,17 @@ fn gpu_forward(model: PathBuf, ngram: PathBuf, inputs: PathBuf, cases: Vec<Strin
     let store = bespoke_cuda::flashnext::ExpertStore::build(&ck, &cfg)?;
     eprintln!("expert store: {:.1} GiB pinned in {:.1}s", store.bytes() as f64 / (1u64 << 30) as f64, t_store.elapsed().as_secs_f64());
     let mut manifest_cases = vec![];
+    let max_len = cases.iter().filter_map(|id| inputs.cases.get(id)).map(|c| c.token_ids.len()).max().unwrap_or(1);
+    let t0 = std::time::Instant::now();
+    // One engine for all cases (state reset between cases; the expert cache stays warm, as in serving).
+    let mut eng = bespoke_cuda::flashnext::Engine::new(&gpu, &ck, &store, cfg.clone(), NgramTable::open(&ngram)?, max_len + 8, expert_mib << 20)?;
+    eprintln!("engine ready in {:.1}s", t0.elapsed().as_secs_f64());
     for id in &cases {
         let case = inputs.cases.get(id).ok_or_else(|| anyhow::anyhow!("case {id} not in inputs"))?;
-        let t0 = std::time::Instant::now();
-        // A fresh engine per case: empty caches and state.
-        let mut eng = bespoke_cuda::flashnext::Engine::new(&gpu, &ck, &store, cfg.clone(), NgramTable::open(&ngram)?, case.token_ids.len() + 8, expert_mib << 20)?;
-        eprintln!("[{id}] engine ready in {:.1}s", t0.elapsed().as_secs_f64());
+        eng.reset()?;
+        if let Some(p) = eng.prof.as_mut() {
+            p.clear();
+        }
         let rows = ngram_rows(&cfg, &eng.ngram, &case.token_ids);
         let positions = case.positions();
         let mut all = vec![];

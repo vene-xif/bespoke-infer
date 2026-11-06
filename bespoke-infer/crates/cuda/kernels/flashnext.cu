@@ -587,3 +587,70 @@ extern "C" __global__ void moe_combine(const float* __restrict__ y, const float*
     for (int e = 0; e < nr; ++e) acc += w[e] * y[(size_t) e * n + i];
     out[i] = acc + sigm(*shared_gate) * y[(size_t) nr * n + i];
 }
+
+// ------------------------------------------------------------------------------------------------ batched EXL3 GEMV v2
+
+// part[j, split, n] for one tensor j, one 16-column tile column nt, k-tiles of this split. 4 warps per block; each
+// warp takes k-tiles round-robin. A warp loads the tile's u32 words once (coalesced, lanes hold words lane and
+// lane+32), resolves each step's 16-bit window by shuffles, and decodes steps lane*8 .. lane*8+7, which by the
+// tensor-core permutation are rows {r0, r0+1, r0+8, r0+9} of columns c0 = lane/4 and c0+8. Fixed-order reductions.
+extern "C" __global__ void batch_gemv2(const Exl3Desc* __restrict__ desc, const float* __restrict__ xr, int xr_stride,
+                                       float* __restrict__ part, int part_stride, int splits)
+{
+    extern __shared__ float sx[];  // this split's slice of xr_j
+    __shared__ float red[4][16];
+    int j = blockIdx.y, nt = blockIdx.x, split = blockIdx.z;
+    const Exl3Desc d = desc[j];
+    int tiles_n = d.n / 16, tiles_k = d.k / 16;
+    if (nt >= tiles_n) return;
+    int kt0 = tiles_k * split / splits, kt1 = tiles_k * (split + 1) / splits;
+    const float* xj = xr + (size_t) j * xr_stride;
+    for (int i = threadIdx.x; i < (kt1 - kt0) * 16; i += blockDim.x) sx[i] = xj[kt0 * 16 + i];
+    __syncthreads();
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    int nwords = d.words >> 1, total = d.words * 16;
+    int r0 = (lane & 3) * 2;
+    float acc0 = 0.f, acc1 = 0.f;  // columns c0 and c0 + 8
+    for (int kt = kt0 + warp; kt < kt1; kt += 4)
+    {
+        const uint32_t* tp = (const uint32_t*) (d.trellis + ((size_t) kt * tiles_n + nt) * d.words);
+        uint32_t w0 = lane < nwords ? tp[lane] : 0u;
+        uint32_t w1 = lane + 32 < nwords ? tp[lane + 32] : 0u;
+        // u16 pairs viewed little-endian: stream word i = lo | hi << 16 = the u32 load itself.
+        const float* xs = sx + (kt - kt0) * 16;
+        float x0 = xs[r0], x1 = xs[r0 + 1], x2 = xs[r0 + 8], x3 = xs[r0 + 9];
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+        {
+            int p = lane * 8 + i;
+            int end = end_bit(p, d.ka, d.half_k) % total;
+            int start = (end + total - 16) % total;
+            int wa = start >> 5, wb = (wa + 1) % nwords;
+            uint32_t a0 = __shfl_sync(0xffffffff, w0, wa & 31), a1 = __shfl_sync(0xffffffff, w1, wa & 31);
+            uint32_t b0 = __shfl_sync(0xffffffff, w0, wb & 31), b1 = __shfl_sync(0xffffffff, w1, wb & 31);
+            uint32_t a = wa >= 32 ? a1 : a0, b = wb >= 32 ? b1 : b0;
+            uint32_t win = (uint32_t) ((((uint64_t) a << 32) | b) >> (48 - (start & 31))) & 0xffff;
+            float v = __half2float(decode_state(win, d.cb));
+            // i: bit0 -> +1 row, bit1 -> +8 rows, bit2 -> column + 8
+            float xv = (i & 2) ? ((i & 1) ? x3 : x2) : ((i & 1) ? x1 : x0);
+            if (i & 4) acc1 += v * xv; else acc0 += v * xv;
+        }
+    }
+    // Sum the 4 lanes sharing a column pair (lane & 3), fixed xor order.
+    acc0 += __shfl_xor_sync(0xffffffff, acc0, 1);
+    acc0 += __shfl_xor_sync(0xffffffff, acc0, 2);
+    acc1 += __shfl_xor_sync(0xffffffff, acc1, 1);
+    acc1 += __shfl_xor_sync(0xffffffff, acc1, 2);
+    if ((lane & 3) == 0)
+    {
+        int c0 = lane >> 2;
+        red[warp][c0] = acc0;
+        red[warp][c0 + 8] = acc1;
+    }
+    __syncthreads();
+    if (threadIdx.x < 16)
+    {
+        float s = red[0][threadIdx.x] + red[1][threadIdx.x] + red[2][threadIdx.x] + red[3][threadIdx.x];
+        part[((size_t) j * splits + split) * part_stride + nt * 16 + threadIdx.x] = s;
+    }
+}

@@ -342,6 +342,19 @@ fn grid(blocks: usize, threads: u32, smem: u32) -> LaunchConfig {
 }
 
 impl<'a> Engine<'a> {
+    /// Forget the sequence (state, KV, n-gram conv history); keeps weights and the expert cache.
+    pub fn reset(&mut self) -> Result<()> {
+        let s = self.gpu.stream.clone();
+        for st in &mut self.layers {
+            for buf in [&mut st.conv, &mut st.s, &mut st.kcache, &mut st.vcache, &mut st.raw_keys, &mut st.block_keys].into_iter().flatten() {
+                s.memset_zeros(buf)?;
+            }
+        }
+        s.memset_zeros(&mut self.ple_hist)?;
+        self.pos = 0;
+        Ok(())
+    }
+
     pub fn cache_stats(&self) -> (u64, u64) {
         (self.cache.hits, self.cache.misses)
     }
@@ -378,7 +391,7 @@ impl<'a> Engine<'a> {
             ple_gate: f("ple_gate")?,
             ple_conv: f("ple_conv")?,
             b_rot_in: f("batch_rot_in")?,
-            b_gemv: f("batch_gemv")?,
+            b_gemv: f("batch_gemv2")?,
             b_rot_out: f("batch_rot_out")?,
             moe_swiglu: f("moe_swiglu")?,
             moe_combine: f("moe_combine")?,
@@ -480,7 +493,45 @@ impl<'a> Engine<'a> {
         Ok(y)
     }
 
+    /// y[j] = W_j · x_j for `count` EXL3 linears of equal shape (descriptors on the device), x_j = x + j*x_stride.
+    fn exl3_batch(&self, descs: &CudaSlice<u8>, count: usize, k: usize, n: usize, x: &CudaSlice<f32>, x_stride: usize) -> Result<CudaSlice<f32>> {
+        let s = &self.gpu.stream;
+        let mut xr = s.alloc_zeros::<f32>(count * k)?;
+        let (xs, ki, ni) = (x_stride as i32, k as i32, n as i32);
+        {
+            let mut b = s.launch_builder(&self.k.b_rot_in);
+            b.arg(descs).arg(x).arg(&xs).arg(&mut xr).arg(&ki);
+            let cfg = LaunchConfig { grid_dim: ((k / 128) as u32, count as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+            unsafe { b.launch(cfg)? };
+        }
+        // Split k so the grid covers the GPU (~4 blocks per SM), keeping >= 4 k-tiles per split.
+        let base = (n / 16) * count;
+        let splits = (656usize.div_ceil(base)).clamp(1, (k / 16 / 4).max(1)) as i32;
+        let mut part = s.alloc_zeros::<f32>(count * splits as usize * n)?;
+        let smem = ((k / 16).div_ceil(splits as usize) * 16 * 4) as u32;
+        {
+            let mut b = s.launch_builder(&self.k.b_gemv);
+            b.arg(descs).arg(&xr).arg(&ki).arg(&mut part).arg(&ni).arg(&splits);
+            let cfg = LaunchConfig { grid_dim: ((n / 16) as u32, count as u32, splits as u32), block_dim: (128, 1, 1), shared_mem_bytes: smem };
+            unsafe { b.launch(cfg)? };
+        }
+        let mut y = s.alloc_zeros::<f32>(count * n)?;
+        {
+            let mut b = s.launch_builder(&self.k.b_rot_out);
+            b.arg(descs).arg(&part).arg(&ni).arg(&splits).arg(&mut y).arg(&ni);
+            let cfg = LaunchConfig { grid_dim: ((n / 128) as u32, count as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+            unsafe { b.launch(cfg)? };
+        }
+        Ok(y)
+    }
+
     fn exl3_apply(&self, lin: &Exl3Dev, x: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
+        let d = self.gpu.stream.clone_htod(&desc_bytes(&[desc_of(self.gpu, lin)]))?;
+        self.exl3_batch(&d, 1, lin.k, lin.n, x, 0)
+    }
+
+    #[allow(dead_code)]
+    fn exl3_apply_plain(&self, lin: &Exl3Dev, x: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
         let s = &self.gpu.stream;
         let mut xr = s.alloc_zeros::<f32>(lin.k)?;
         s.memcpy_dtod(x, &mut xr)?;
@@ -765,61 +816,15 @@ impl<'a> Engine<'a> {
         let (h, inter) = (c.hidden_size, c.moe_intermediate_size);
         let gu_dev = s.clone_htod(&desc_bytes(&gu))?;
         let dn_dev = s.clone_htod(&desc_bytes(&dn))?;
-        let splits = 4i32;
-        // gate / up
-        let mut xr = s.alloc_zeros::<f32>(2 * ne * h)?;
-        let (zero, hi) = (0i32, h as i32);
-        {
-            let mut b = s.launch_builder(&self.k.b_rot_in);
-            b.arg(&gu_dev).arg(x).arg(&zero).arg(&mut xr).arg(&hi);
-            let cfg = LaunchConfig { grid_dim: ((h / 128) as u32, (2 * ne) as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
-            unsafe { b.launch(cfg)? };
-        }
-        let mut part = s.alloc_zeros::<f32>(2 * ne * splits as usize * inter)?;
-        let ii = inter as i32;
-        {
-            let mut b = s.launch_builder(&self.k.b_gemv);
-            b.arg(&gu_dev).arg(&xr).arg(&hi).arg(&mut part).arg(&ii).arg(&splits);
-            let cfg = LaunchConfig { grid_dim: ((inter / 16) as u32, (2 * ne) as u32, splits as u32), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
-            unsafe { b.launch(cfg)? };
-        }
-        let mut y = s.alloc_zeros::<f32>(2 * ne * inter)?;
-        {
-            let mut b = s.launch_builder(&self.k.b_rot_out);
-            b.arg(&gu_dev).arg(&part).arg(&ii).arg(&splits).arg(&mut y).arg(&ii);
-            let cfg = LaunchConfig { grid_dim: ((inter / 128) as u32, (2 * ne) as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
-            unsafe { b.launch(cfg)? };
-        }
+        let y = self.exl3_batch(&gu_dev, 2 * ne, h, inter, x, 0)?;
         let mut a = s.alloc_zeros::<f32>(ne * inter)?;
-        let nei = ne as i32;
+        let (nei, ii, hi) = (ne as i32, inter as i32, h as i32);
         {
             let mut b = s.launch_builder(&self.k.moe_swiglu);
             b.arg(&y).arg(&mut a).arg(&nei).arg(&ii);
             unsafe { b.launch(cfg1(ne * inter, 256))? };
         }
-        // down
-        let mut ar = s.alloc_zeros::<f32>(ne * inter)?;
-        {
-            let mut b = s.launch_builder(&self.k.b_rot_in);
-            b.arg(&dn_dev).arg(&a).arg(&ii).arg(&mut ar).arg(&ii);
-            let cfg = LaunchConfig { grid_dim: ((inter / 128) as u32, ne as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
-            unsafe { b.launch(cfg)? };
-        }
-        let one = 1i32;
-        let mut part2 = s.alloc_zeros::<f32>(ne * h)?;
-        {
-            let mut b = s.launch_builder(&self.k.b_gemv);
-            b.arg(&dn_dev).arg(&ar).arg(&ii).arg(&mut part2).arg(&hi).arg(&one);
-            let cfg = LaunchConfig { grid_dim: ((h / 16) as u32, ne as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
-            unsafe { b.launch(cfg)? };
-        }
-        let mut yd = s.alloc_zeros::<f32>(ne * h)?;
-        {
-            let mut b = s.launch_builder(&self.k.b_rot_out);
-            b.arg(&dn_dev).arg(&part2).arg(&hi).arg(&one).arg(&mut yd).arg(&hi);
-            let cfg = LaunchConfig { grid_dim: ((h / 128) as u32, ne as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
-            unsafe { b.launch(cfg)? };
-        }
+        let yd = self.exl3_batch(&dn_dev, ne, inter, h, &a, inter)?;
         let g = self.gemv(&format!("{p}.shared_expert_gate.weight"), x)?;
         let mut out = s.alloc_zeros::<f32>(h)?;
         let nri = nr as i32;
