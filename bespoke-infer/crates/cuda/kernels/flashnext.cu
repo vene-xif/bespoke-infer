@@ -610,26 +610,33 @@ extern "C" __global__ void batch_gemv2(const Exl3Desc* __restrict__ desc, const 
     int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     int nwords = d.words >> 1, total = d.words * 16;
     int r0 = (lane & 3) * 2;
+    // The 8 steps' windows are at the same place in every tile: resolve them once.
+    int wa[8], wb[8], sh[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+    {
+        int end = end_bit(lane * 8 + i, d.ka, d.half_k) % total;
+        int start = (end + total - 16) % total;
+        wa[i] = start >> 5;
+        wb[i] = (wa[i] + 1) % nwords;
+        sh[i] = 48 - (start & 31);
+    }
     float acc0 = 0.f, acc1 = 0.f;  // columns c0 and c0 + 8
     for (int kt = kt0 + warp; kt < kt1; kt += 4)
     {
         const uint32_t* tp = (const uint32_t*) (d.trellis + ((size_t) kt * tiles_n + nt) * d.words);
+        // u16 pairs viewed little-endian: stream word i = lo | hi << 16 = the u32 load itself.
         uint32_t w0 = lane < nwords ? tp[lane] : 0u;
         uint32_t w1 = lane + 32 < nwords ? tp[lane + 32] : 0u;
-        // u16 pairs viewed little-endian: stream word i = lo | hi << 16 = the u32 load itself.
         const float* xs = sx + (kt - kt0) * 16;
         float x0 = xs[r0], x1 = xs[r0 + 1], x2 = xs[r0 + 8], x3 = xs[r0 + 9];
 #pragma unroll
         for (int i = 0; i < 8; ++i)
         {
-            int p = lane * 8 + i;
-            int end = end_bit(p, d.ka, d.half_k) % total;
-            int start = (end + total - 16) % total;
-            int wa = start >> 5, wb = (wa + 1) % nwords;
-            uint32_t a0 = __shfl_sync(0xffffffff, w0, wa & 31), a1 = __shfl_sync(0xffffffff, w1, wa & 31);
-            uint32_t b0 = __shfl_sync(0xffffffff, w0, wb & 31), b1 = __shfl_sync(0xffffffff, w1, wb & 31);
-            uint32_t a = wa >= 32 ? a1 : a0, b = wb >= 32 ? b1 : b0;
-            uint32_t win = (uint32_t) ((((uint64_t) a << 32) | b) >> (48 - (start & 31))) & 0xffff;
+            uint32_t a0 = __shfl_sync(0xffffffff, w0, wa[i] & 31), a1 = __shfl_sync(0xffffffff, w1, wa[i] & 31);
+            uint32_t b0 = __shfl_sync(0xffffffff, w0, wb[i] & 31), b1 = __shfl_sync(0xffffffff, w1, wb[i] & 31);
+            uint32_t a = wa[i] >= 32 ? a1 : a0, b = wb[i] >= 32 ? b1 : b0;
+            uint32_t win = (uint32_t) ((((uint64_t) a << 32) | b) >> sh[i]) & 0xffff;
             float v = __half2float(decode_state(win, d.cb));
             // i: bit0 -> +1 row, bit1 -> +8 rows, bit2 -> column + 8
             float xv = (i & 2) ? ((i & 1) ? x3 : x2) : ((i & 1) ? x1 : x0);
