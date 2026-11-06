@@ -469,6 +469,14 @@ On `cherry` and `aux1` (once work reaches them), also without asking:
 
 **Cutover (decided 2026-11-06):** once the `vene` bundle beats Strata by ≥ 20 % on every row (at the quality bar), install `bespoke serve` as `vene`'s boot service in place of `strata.service`, with no need to ask. The owner doesn't use Flash Next on `vene` while development is ongoing. Keep `strata.service` installed but disabled, so it can be switched back.
 
+**After the official bundle: an abliterated ("heretic") variant, switchable on demand (decided 2026-11-06).** The owner wants to try the non-Swift model for a while. No Swift 1.5 bundle for now. Build a heretic variant of the **official** Flash Next that the owner can switch to on demand.
+
+Prior art: `jeffpeng3/Qwen3.8-Flash-Next-exl3-3.05bpw-heretic`, made with Heretic run directly on turboderp's 3.05 bpw EXL3. Refusals went 70 → 5 per 100, with first-token KL 0.022 vs the original on harmless prompts. The abliteration is a rank-1 edit `W' = W − b(aW)` folded into **36 sublayers**: the 10 attention / Gated DeltaNet output projections and 26 MoE block outputs, shared expert included. It only exists at 3.05 bpw, and our pinned quant is 3.68.
+
+Plan (agent's choice; the owner may veto):
+1. **Preferred: abliteration as a runtime toggle, weights untouched.** Recover each sublayer's rank-1 edit (`a`, `b`) by diffing the dequantized heretic 3.05 weights against turboderp's 3.05 (both public, same base). Then apply `h' = h − b(a·h)` at those 36 points in our engine, on the pinned 3.68 quant. That's one tiny projection per sublayer, so it's switchable per server flag or even per request, with no second 62 GB quant. It's gated like any toggle: KL vs the plain bundle on harmless prompts (≈ 0.02 expected), plus a refusal-rate check.
+2. **Fallback:** if the edit can't be recovered cleanly, re-derive it by running Heretic itself as an external tool (AGPL-3.0: used as a program, never copied into our code), or requantize the 36 edited sublayers into a 3.68 heretic quant.
+
 **Reporting (decided 2026-11-06):** a live `docs/STATUS.md` in the repo holds the current state, latest numbers (before → after), what's running, the next step, open requests to the owner, and changed decisions. It's updated and pushed at every meaningful step. No notifications.
 
 ## 10. Open questions
