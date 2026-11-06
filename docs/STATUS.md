@@ -3,19 +3,19 @@
 > Live state of Bespoke development (DESIGN §9a). Updated and pushed at every meaningful step. History lives in git
 > and in module LOG.md files; this file shows only the current state.
 
-**Updated:** 2026-11-06
+**Updated:** 2026-11-06 22:10
 
 ## Now
 
-Design interview finished. M0 plan written (`docs/M0-PLAN.md`). Starting step 1: Rust workspace + oracle (reference reader, fidelity metrics).
+Design interview finished. M0 plan written (`docs/M0-PLAN.md`). Step 1: Rust workspace + oracle. Oracle metrics done and verified. Tune / held-out split fixed (`bespoke-infer/oracle-sets/flash-next.json`). The full reference set + XeStrata candidates (~127 GB) are downloading to `vene:/mnt/chonker/bespoke-data/refs/flash-next` in the background.
 
 ## Latest numbers
 
-None yet.
+- **Oracle (O2) verified:** `bespoke eval kl` matches the reference set's `compare.py` to ≤ 2.1e-12 per position, top-1 identical, 3.8× faster (9 short Flash-Next cases, XeStrata 3.05 bpw candidate: KL 0.1231, top-1 0.9011, EAR 0.9039, KL p99 2.15). LOG: `bespoke-infer/crates/oracle/LOG.md`.
 
 ## Next step
 
-M0 step 1: workspace skeleton, `cargo deny`, reference reader for the published Flash-Next sets, KL / top-1 / p99 / EAR / ΔNLL metrics verified against the published candidate logits.
+Finish step 1 (`cargo deny`, verify against the card's full-set numbers once downloaded), then step 2: CUDA toolchain on `vene`, pinned quant download, exllamav3 parity dumps (O3).
 
 ## Requests to the owner
 

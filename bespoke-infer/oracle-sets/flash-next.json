@@ -1,0 +1,28 @@
+{
+  "model": "Qwen/Qwen3.8-Flash-Next",
+  "model_revision": "de4b8e4d43b917e7706784d8bb445c9af86a3540",
+  "decided": "2026-11-06",
+  "rule": "Split by case. Searches and tuning read only 'tune'. 'heldout' gates bundles; every read of it is logged in held-out-reads.log (DESIGN §5.1).",
+  "scoring": "Each case scored as one prefill, as the references were captured (card: chunked vs serial capture moves mean KL by ~0.06).",
+  "sources": {
+    "jyohukuchan": {
+      "repo": "datasets/jyohukuchan/qwen38-flash-next-bf16-logits",
+      "revision": "5294aa9ab94b0956742fc4c6528c21c1c3c08e42",
+      "engine": "exllamav3, BF16 weights, FP32 full-vocab logits",
+      "local": "vene:/mnt/chonker/bespoke-data/refs/flash-next"
+    },
+    "nitinpanj": {
+      "repo": "nitinpanj/Qwen3.8-Flash-Next-reference-logits",
+      "engine": "Splash (Metal engine), f32 on CPU, stored BF16 full-vocab; independent of exllamav3",
+      "local": "not downloaded yet",
+      "note": "only public set crossing the 2,048-token QSA budget (long4k); no model revision pinned"
+    }
+  },
+  "tune": [
+    {"source": "jyohukuchan", "cases": ["wiki2_r0", "wiki2_r1", "wiki2_r2", "wiki2_r3", "wiki2_r4", "wiki2_r5", "wiki2_r6", "wiki2_r7", "wiki2_r8", "wiki2_r9", "en_prose_129", "ja_prose_129", "zh_tech_257", "arithmetic_65", "structured_257"]}
+  ],
+  "heldout": [
+    {"source": "jyohukuchan", "cases": ["rust_code_257", "python_code_513", "sql_code_1025", "agent_code_513", "code_4097", "natural_4097"]},
+    {"source": "nitinpanj", "cases": ["short", "code", "long4k"]}
+  ]
+}
