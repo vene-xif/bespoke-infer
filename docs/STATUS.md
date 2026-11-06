@@ -11,13 +11,15 @@ Design interview finished. M0 plan written (`docs/M0-PLAN.md`). Steps 1–2: Rus
 
 ## Latest numbers
 
+- **Model reading validated end to end** (model LOG L-001): CPU reference forward on the pinned quant vs the official BF16 references, KL 0.0189 (arithmetic_65) / 0.0511 (en_prose_129), top-1 0.82 / 0.87, EAR 0.94 / 0.91. That's lower than the published 3.05 bpw quant's 0.039 / 0.074 on the same cases. QSA selection is still untested (needs > 2048-token cases).
+
 - **First CUDA kernels on `vene`:** EXL3 reconstruct bit-exact vs the CPU decoder (0 / 78.6 M mismatches), matvec rel. err ~3e-7 (cuda LOG L-001). `strata.service` is stopped (as agreed).
 - **EXL3 CPU reference decoder verified** (exl3 LOG L-001): the same tensors decoded from the 3.68 and 6.05 bpw quants agree at cosine 0.9999 (7 vs 8 bit dense) and 0.995 (3.5 vs 6 bit experts, half-integer path). Finding: the pinned quant is 7-bit dense / 3.5-bit experts, so dense reads are ~3.2 GB per token (M0-PLAN §2 corrected).
 - **Oracle (O2) verified:** `bespoke eval kl` matches the reference set's `compare.py` to ≤ 2.1e-12 per position, top-1 identical, 3.8× faster (9 short Flash-Next cases, XeStrata 3.05 bpw candidate: KL 0.1231, top-1 0.9011, EAR 0.9039, KL p99 2.15). LOG: `bespoke-infer/crates/oracle/LOG.md`.
 
 ## Next step
 
-Run the CPU reference forward (written, `bespoke ref-forward`) on a short case against the published references as soon as the quant and the official BF16 n-gram table finish downloading. That validates our reading of the model end to end. Meanwhile: fast CUDA EXL3 GEMV for decode (port of exllamav3's kernel design), tested against the plain kernel.
+GPU forward pass, correct first: all ops in plain CUDA kernels, every one checked against the CPU reference, then end-to-end KL. Then speed (EXL3 GEMV, expert cache, CUDA graph).
 
 ## Requests to the owner
 
@@ -32,7 +34,7 @@ Run the CPU reference forward (written, `bespoke ref-forward`) on a short case a
 
 ## Running in the background on VENE
 
-- Reference and n-gram-table downloads are **paused** (SIGSTOP, `bespoke-data/pause_dl.sh CONT` resumes them) so the pinned quant finishes first. The two short test cases' n-gram rows were fetched individually (`tools/fetch_ngram_rows.py`).
+- Pinned quant: complete. Reference and n-gram-table downloads resumed.
 
 - `fetch_refs.sh`: reference set + XeStrata candidates → `bespoke-data/refs/flash-next/`
 - `fetch_quant.sh`: pinned quant → `bespoke-data/models/Qwen3.8-Flash-Next-exl3-3.68bpw_h6_ng8/`
