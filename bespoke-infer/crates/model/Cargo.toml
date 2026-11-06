@@ -1,0 +1,15 @@
+[package]
+name = "bespoke-model"
+description = "Checkpoint loading: safetensors shards, EXL3 linears, model config"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bespoke-exl3 = { path = "../exl3" }
+half.workspace = true
+memmap2.workspace = true
+safetensors.workspace = true
+serde.workspace = true
+serde_json.workspace = true

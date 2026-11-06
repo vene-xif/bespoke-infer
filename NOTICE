@@ -6,4 +6,8 @@ Licensed under the Apache License, Version 2.0 (see LICENSE).
 Third-party code ported into this repository is listed below with its
 source, licence and the files it appears in.
 
-(none yet)
+- exllamav3 (MIT License, Copyright (c) turboderp), https://github.com/turboderp-org/exllamav3
+  EXL3 format: codebooks, bitstream decode, tile permutation and Hadamard sandwich, ported from
+  `exllamav3_ext/quant/codebook.cuh`, `exl3_dq.cuh`, `reconstruct.cu`, `modules/quant/exl3.py`,
+  `modules/quant/exl3_lib/quantize.py`.
+  Appears in: bespoke-infer/crates/exl3/src/lib.rs

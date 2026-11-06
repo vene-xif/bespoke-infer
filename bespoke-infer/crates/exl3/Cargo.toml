@@ -1,0 +1,10 @@
+[package]
+name = "bespoke-exl3"
+description = "EXL3 weight format: CPU reference decode (bit-exact with exllamav3's reconstruct) and reference mat-vec"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+half.workspace = true

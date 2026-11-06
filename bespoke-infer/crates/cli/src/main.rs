@@ -20,6 +20,25 @@ enum Cmd {
         #[command(subcommand)]
         what: Eval,
     },
+    /// EXL3 tools.
+    Exl3 {
+        #[command(subcommand)]
+        what: Exl3,
+    },
+}
+
+#[derive(Subcommand)]
+enum Exl3 {
+    /// Decode the same linear from two checkpoints (e.g. two bitrates of one model) and compare the weights.
+    Compare {
+        #[arg(long)]
+        a: PathBuf,
+        #[arg(long)]
+        b: PathBuf,
+        /// Tensor prefix, e.g. `model.language_model.layers.0.linear_attn.out_proj`.
+        #[arg(long)]
+        tensor: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -46,6 +65,7 @@ enum Eval {
 
 fn main() -> Result<()> {
     match Cli::parse().cmd {
+        Cmd::Exl3 { what: Exl3::Compare { a, b, tensor } } => exl3_compare(a, b, tensor),
         Cmd::Eval { what: Eval::Kl { reference, candidate, inputs, vocab, cases, output } } => {
             eval_kl(reference, candidate, inputs, vocab, cases, output)
         }
@@ -116,5 +136,44 @@ fn eval_kl(
     if let Some(path) = output {
         std::fs::write(path, serde_json::to_string_pretty(&report)? + "\n")?;
     }
+    Ok(())
+}
+
+fn exl3_compare(a: PathBuf, b: PathBuf, tensor: String) -> Result<()> {
+    let ca = bespoke_model::Checkpoint::open(&a)?;
+    let cb = bespoke_model::Checkpoint::open(&b)?;
+    let la = ca.exl3(&tensor)?;
+    let lb = cb.exl3(&tensor)?;
+    ensure!(la.in_features == lb.in_features && la.out_features == lb.out_features, "shape mismatch");
+    eprintln!(
+        "{tensor}: [{} x {}]  a: K={} {:?}  b: K={} {:?}",
+        la.in_features,
+        la.out_features,
+        la.bits.as_f32(),
+        la.codebook,
+        lb.bits.as_f32(),
+        lb.codebook
+    );
+    let wa = la.weight();
+    let wb = lb.weight();
+    let (mut dot, mut na, mut nb, mut diff) = (0f64, 0f64, 0f64, 0f64);
+    for (x, y) in wa.iter().zip(&wb) {
+        let (x, y) = (*x as f64, *y as f64);
+        dot += x * y;
+        na += x * x;
+        nb += y * y;
+        diff += (x - y) * (x - y);
+    }
+    let n = wa.len() as f64;
+    let report = json!({
+        "tensor": tensor,
+        "shape": [la.in_features, la.out_features],
+        "bits": [la.bits.as_f32(), lb.bits.as_f32()],
+        "cosine": dot / (na.sqrt() * nb.sqrt()),
+        "rms_a": (na / n).sqrt(),
+        "rms_b": (nb / n).sqrt(),
+        "rel_rms_diff": (diff / nb).sqrt(),
+    });
+    println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
 }

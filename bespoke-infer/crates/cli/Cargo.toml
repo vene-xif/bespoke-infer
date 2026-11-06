@@ -7,6 +7,8 @@ version.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+bespoke-exl3 = { path = "../exl3" }
+bespoke-model = { path = "../model" }
 bespoke-oracle = { path = "../oracle" }
 clap.workspace = true
 serde_json.workspace = true

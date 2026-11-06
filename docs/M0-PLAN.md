@@ -30,14 +30,19 @@ hyper-connections 0.63 B, shared expert + router 0.30 B), routed experts active 
 reads of ~2.26 MB), head ≈ 0.48 GB. All experts: **120.8 B params ≈ 55.6 GB**. KV: **27.6 KB/token** f16 (K/V of 12
 layers + indexer keys): 1.8 GB at 64k, 7.2 GB at 262k. GDN state: **113 MB per sequence**. N-gram read: ~5 KB/token.
 
+**Correction from measurement (2026-11-06, exl3 LOG L-001):** the pinned self-calibrated quant stores dense and
+shared-expert tensors at **7 bits** and routed experts at **3.5 bits**, not a uniform 3.68. Dense weights are
+therefore ≈ 3.63 B × 7/8 ≈ **3.2 GB** read per token, routed experts ≈ 2.36 B × 3.5/8 ≈ **1.03 GB** per token
+(~2.15 MB per expert), and all experts ≈ **53 GB**. The figures below are adjusted accordingly.
+
 ## 2. Physics on `vene` (ceilings; a measurement above one is a bug)
 
 - 3090: ~936 GB/s, sm_86 tensor cores, at the permanent 280 W cap. PCIe gen4 ×16: ~25 GB/s practical. DDR4 dual
   channel: ~45–50 GB/s. 6 cores AVX2. NVMe SN850X for the n-gram table.
-- **VRAM plan (24 GB):** dense weights + head + embeddings ≈ 2.5 GB, KV at the M0 context (64k) ≈ 1.8 GB, GDN
-  state 0.1 GB, activations/scratch ~1 GB. That leaves **~18 GB for an expert cache, ≈ 8,000 of the 24,576 experts
-  (~33 %)**. Strata reports ~8,300 slots in the same situation.
-- **Decode, no speculation:** GPU-resident bytes/token ≈ 1.67 + 0.48 + hits × 1.09 GB. At a 70 % hit rate, misses
+- **VRAM plan (24 GB):** dense weights (7-bit) + head (6-bit) + embeddings ≈ 4.4 GB, KV at the M0 context (64k) ≈ 1.8 GB, GDN
+  state 0.1 GB, activations/scratch ~1 GB. That leaves **~16 GB for an expert cache, ≈ 7,400 of the 24,576 experts
+  (~30 %)**. Strata reports ~8,300 slots in the same situation.
+- **Decode, no speculation:** GPU-resident bytes/token ≈ 3.2 + 0.48 + hits × 1.03 GB (≈ 4 ms at 936 GB/s). At a 70 % hit rate, misses
   are ≈ 144 experts ≈ 325 MB/token. Over PCIe that's ≈ 13 ms, on the GPU ≈ 3–4 ms. **Ceiling ≈ 55–60 t/s if misses
   stream over PCIe serially.** M0's 50 t/s is reachable, but only with a good hit rate and with misses overlapped
   (CPU computes some misses from RAM while the GPU computes hits, Strata's split). Strata's 99–111 t/s comes on top
