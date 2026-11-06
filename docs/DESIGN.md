@@ -322,6 +322,13 @@ Interchangeable logic covering what goes *into* the messages:
 - Optional extensions: cache hints (pin/persist/evict prefix), capability discovery. (No fork-from-session: subagents start fresh, §4.4.)
 - Define it once, version it, and keep it narrow. It is the stable seam between two components that otherwise change independently.
 
+## 7a. Licence (decided 2026-11-06)
+
+**Bespoke is Apache-2.0, and keeping it cleanly Apache-2.0 is a hard rule.**
+- Code from permissive projects (MIT, Apache-2.0, BSD) may be ported with attribution in `NOTICE` and the file header. As checked on 2026-11-06: exllamav3 (MIT), RadianceMemory (Apache-2.0), infr (MIT), HyperQwen (Apache-2.0), xgrammar (Apache-2.0), LMCache (Apache-2.0). JunkInfer is the owner's own (Apache-2.0).
+- **GPL / AGPL / LGPL / unlicensed / "other" code is never copied or translated.** If we need what it does, **clean-room reimplement**: one party writes a behavioural spec from the public description (docs, paper, observed behaviour), and the implementation is written from that spec alone, without access to the source. Record in the commit which spec it came from. (VulkanForge, GPL-3.0, is in this category.)
+- Model licences (e.g. qwen-community-1.0) govern weights and reference data, not our code. Reference datasets are used, never redistributed in the repo.
+
 ## 8. Explicitly out of scope
 
 - any existing engine as a substrate or fallback (vLLM/sglang, llama.cpp/ggml, MLC-LLM, …)
@@ -375,7 +382,7 @@ What that bundle starts from:
   | 32K context | ≥ 1,805 | ≥ 119 |
   | 64K context | ≥ 2,228 | ≥ 119 |
   | W1 / W2 (1,216 MiB VRAM reserve) | — | ≥ 118 / ≥ 96 |
-- `vene` is also the user's daily server (Strata on :8642) and its 3090 has fallen off the bus before (Xid 79). Development runs must coexist with that.
+- `vene` is also the user's daily server (Strata on :8642). During Bespoke development the owner doesn't use Strata, and development may stop `strata.service` whenever it needs the GPU (decided 2026-11-06). The owner restarts it manually. Other GPU users there (llama-swap, ollama) must be checked first. The 3090 has fallen off the bus before (Xid 79): keep runs resumable and check `dmesg` after heavy ones.
 
 ## 10. Open questions
 
