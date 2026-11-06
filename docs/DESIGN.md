@@ -482,6 +482,8 @@ On `cherry` and `aux1` (once work reaches them), also without asking:
 - **Work that needs the owner's accounts** (e.g. generating references on Colab): prepare everything (scripts, notebooks, exact instructions) so the owner only has to run it, and put the request in STATUS.md.
 - **Ordering of work:** biggest measured value for least effort first. Quick, confirmable wins come before large items (the rule JunkInfer worked under).
 
+**Never stop working (decided 2026-11-06).** Consult the owner as little as possible. If something blocks, record it in STATUS.md and **move on to the next target**. Come back when the blocker clears. When a target looks **impossible or unreachable** (e.g. above a physics ceiling), **tell the owner outright**, with the evidence, in STATUS.md and in the next message, and keep working on everything else.
+
 **Cutover (decided 2026-11-06):** once the `vene` bundle beats Strata by ≥ 20 % on every row (at the quality bar), install `bespoke serve` as `vene`'s boot service in place of `strata.service`, with no need to ask. The owner doesn't use Flash Next on `vene` while development is ongoing. Keep `strata.service` installed but disabled, so it can be switched back.
 
 **After the official bundle: an abliterated ("heretic") variant, switchable on demand (decided 2026-11-06).** The owner wants to try the non-Swift model for a while. No Swift 1.5 bundle for now. Build a heretic variant of the **official** Flash Next that the owner can switch to on demand.
