@@ -1,0 +1,12 @@
+[package]
+name = "bespoke"
+description = "The Bespoke factory: ingest, tune, eval, serve"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bespoke-oracle = { path = "../oracle" }
+clap.workspace = true
+serde_json.workspace = true
