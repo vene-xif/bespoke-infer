@@ -408,41 +408,57 @@ extern "C" __global__ void qsa_select(const float* __restrict__ scores, int n, i
 
 // ------------------------------------------------------------------------------------------------ MoE routing
 
-// Softmax over n logits, top-k (ties: lower index), renormalized weights. One block of 512 threads (n <= 512).
+// Softmax over n logits, top-k (ties: lower index), renormalized weights. One block of 512 threads (n <= 512):
+// k rounds of a block-wide (value, index) argmax.
 extern "C" __global__ void route_topk(const float* __restrict__ logits, int n, int k, int* __restrict__ idx, float* __restrict__ wts)
 {
-    __shared__ float p[512];
-    int t = threadIdx.x;
+    __shared__ float rv[32];
+    __shared__ int ri[32];
+    __shared__ float sel_w[64];
+    __shared__ int sel_i[64];
+    int t = threadIdx.x, lane = t & 31, w = t >> 5, nw = blockDim.x >> 5;
     float v = t < n ? logits[t] : -FLT_MAX;
-    __shared__ float red[32];
+    // max
     float m = v;
     for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, o));
-    if ((t & 31) == 0) red[t >> 5] = m;
+    if (lane == 0) rv[w] = m;
     __syncthreads();
     float mx = -FLT_MAX;
-    for (int i = 0; i < (int) (blockDim.x >> 5); ++i) mx = fmaxf(mx, red[i]);
+    for (int i = 0; i < nw; ++i) mx = fmaxf(mx, rv[i]);
     __syncthreads();
     float e = t < n ? expf(v - mx) : 0.f;
     float z = bsum(e);
-    if (t < n) p[t] = e / z;
-    __syncthreads();
+    float p = t < n ? e / z : -1.f;
+    for (int j = 0; j < k; ++j)
+    {
+        float bv = p;
+        int bi = t;
+        for (int o = 16; o > 0; o >>= 1)
+        {
+            float ov = __shfl_xor_sync(0xffffffff, bv, o);
+            int oi = __shfl_xor_sync(0xffffffff, bi, o);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (lane == 0) { rv[w] = bv; ri[w] = bi; }
+        __syncthreads();
+        if (t == 0)
+        {
+            float b = rv[0];
+            int bidx = ri[0];
+            for (int i = 1; i < nw; ++i)
+                if (rv[i] > b || (rv[i] == b && ri[i] < bidx)) { b = rv[i]; bidx = ri[i]; }
+            sel_w[j] = b;
+            sel_i[j] = bidx;
+        }
+        __syncthreads();
+        if (t == sel_i[j]) p = -1.f;
+        __syncthreads();
+    }
     if (t == 0)
     {
         float tot = 0.f;
-        for (int j = 0; j < k; ++j)
-        {
-            int best = -1;
-            for (int i = 0; i < n; ++i)
-            {
-                bool used = false;
-                for (int q = 0; q < j; ++q) used |= idx[q] == i;
-                if (!used && (best < 0 || p[i] > p[best])) best = i;
-            }
-            idx[j] = best;
-            wts[j] = p[best];
-            tot += p[best];
-        }
-        for (int j = 0; j < k; ++j) wts[j] /= tot;
+        for (int j = 0; j < k; ++j) tot += sel_w[j];
+        for (int j = 0; j < k; ++j) { idx[j] = sel_i[j]; wts[j] = sel_w[j] / tot; }
     }
 }
 
