@@ -3,7 +3,7 @@
 > Live state of Bespoke development (DESIGN §9a). Updated and pushed at every meaningful step. History lives in git
 > and in module LOG.md files; this file shows only the current state.
 
-**Updated:** 2026-11-06 23:00
+**Updated:** 2026-11-07 00:10
 
 ## Now
 
@@ -11,12 +11,13 @@ Design interview finished. M0 plan written (`docs/M0-PLAN.md`). Steps 1–2: Rus
 
 ## Latest numbers
 
+- **First CUDA kernels on `vene`:** EXL3 reconstruct bit-exact vs the CPU decoder (0 / 78.6 M mismatches), matvec rel. err ~3e-7 (cuda LOG L-001). `strata.service` is stopped (as agreed).
 - **EXL3 CPU reference decoder verified** (exl3 LOG L-001): the same tensors decoded from the 3.68 and 6.05 bpw quants agree at cosine 0.9999 (7 vs 8 bit dense) and 0.995 (3.5 vs 6 bit experts, half-integer path). Finding: the pinned quant is 7-bit dense / 3.5-bit experts, so dense reads are ~3.2 GB per token (M0-PLAN §2 corrected).
 - **Oracle (O2) verified:** `bespoke eval kl` matches the reference set's `compare.py` to ≤ 2.1e-12 per position, top-1 identical, 3.8× faster (9 short Flash-Next cases, XeStrata 3.05 bpw candidate: KL 0.1231, top-1 0.9011, EAR 0.9039, KL p99 2.15). LOG: `bespoke-infer/crates/oracle/LOG.md`.
 
 ## Next step
 
-CPU reference forward pass for Flash Next (hyper-connections, GDN, QSA, MoE, PLE, head) in Rust, run on `vene` against the published references on a short case. That validates our reading of the model end to end before any CUDA work. Then CUDA kernels against it.
+Run the CPU reference forward (written, `bespoke ref-forward`) on a short case against the published references as soon as the quant and the official BF16 n-gram table finish downloading. That validates our reading of the model end to end. Meanwhile: fast CUDA EXL3 GEMV for decode (port of exllamav3's kernel design), tested against the plain kernel.
 
 ## Requests to the owner
 
@@ -27,4 +28,10 @@ CPU reference forward pass for Flash Next (hyper-connections, GDN, QSA, MoE, PLE
 
 ## Decisions changed on evidence (for review)
 
-None.
+- The BF16 n-gram/PLE table on VENE (`Strata-data/ple/ple-bf16.gguf`) belongs to **Swift 1.5**, per its own notes. The official model needs its own table, so it's being fetched (`tools/fetch_ngram_table.py`, ~102 GB, to `bespoke-data/models/flash-next-ngram-bf16/`).
+
+## Running in the background on VENE
+
+- `fetch_refs.sh`: reference set + XeStrata candidates → `bespoke-data/refs/flash-next/`
+- `fetch_quant.sh`: pinned quant → `bespoke-data/models/Qwen3.8-Flash-Next-exl3-3.68bpw_h6_ng8/`
+- `fetch_ngram_table.py`: official BF16 n-gram table → `bespoke-data/models/flash-next-ngram-bf16/`
