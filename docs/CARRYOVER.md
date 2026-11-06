@@ -1,7 +1,7 @@
 # Carry-over from JunkInfer, TinyInfer and RadianceMemory
 
 Inventory of working optimizations in prior engines, with what each one means for Bespoke-Infer.
-Decision (2026-11-06): **all working optimizations carry over, as designs.** Bespoke-Infer is a from-scratch Rust engine (DESIGN §4.1). No code from these engines is reused. Each item is reimplemented from its source design doc and re-measured on our engine. This document is the porting map, not the port.
+Decision (2026-11-06): **all working optimizations carry over, as designs.** Bespoke-Infer is a from-scratch Rust engine (DESIGN §4.1). Their code isn't ported word for word, since the Rust rewrite means llama.cpp/ggml no longer serve as a base. Each item is reimplemented from its source design doc (code may be consulted as reference) and re-measured on our engine. This document is the porting map, not the port.
 
 Before porting any item, **open its source feature doc and port that design**. Do not port from this summary. (A
 TinyInfer port of sparse attention made from memory tested the wrong variant and wrongly concluded it was no lever,

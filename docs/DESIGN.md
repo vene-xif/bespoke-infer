@@ -253,8 +253,9 @@ Long-context rows (32k–262k) for sparse attention and KV work will have to be 
 
 **Backend quality gate (decided 2026-11-06).** The backend is judged on distribution fidelity against the BF16 references only. Task benchmarks belong to the harness. A bundle passes when, on the reference set (scored with fixed chunking, §4.6):
 - **mean KL ≤ the bar** and **top-1 agreement ≥ the bar**, where the bar is Strata on the official model (§9).
-- **KL p99 ≤ the bar** as well. Mean KL hides rare catastrophic positions: Strata's Swift run had mean 0.18 but p99 2.86.
-- **EAR ≥ the bar.** Expected Acceptance Rate (Helcig, Kurtić, Alistarh, *Statistically-Lossless Quantization of LLMs*, arXiv 2605.02404) is the mean over positions of Σₖ min(pₖ, qₖ) over the top-K tokens, i.e. 1 − total-variation distance. It's bounded in [0, 1] and directly readable: EAR 0.99 means that under optimal coupling the two models emit the same token 99 % of the time. It's computed from the same logits as KL at no extra cost. The paper treats EAR ≥ 0.99 as "distribution-lossless", reachable at 5–6 bits per parameter.
+**Reported now, gating decided later** (once real numbers exist, 2026-11-06):
+- **KL p99.** Mean KL hides rare catastrophic positions: Strata's Swift run had mean 0.18 but p99 2.86.
+- **EAR.** Expected Acceptance Rate (Helcig, Kurtić, Alistarh, *Statistically-Lossless Quantization of LLMs*, arXiv 2605.02404) is the mean over positions of Σₖ min(pₖ, qₖ) over the top-K tokens, i.e. 1 − total-variation distance. It's bounded in [0, 1] and directly readable: EAR 0.99 means that under optimal coupling the two models emit the same token 99 % of the time. It's computed from the same logits as KL at no extra cost. The paper treats EAR ≥ 0.99 as "distribution-lossless", reachable at 5–6 bits per parameter.
 
 **Tune / held-out split (decided 2026-11-06).** Optimizing all of these on one set overfits. Every search (KV autoquant, toggle search, anything that changes numerics) sees only the **tune split**. Bundles are gated on a **held-out split** the search never reads.
 - Split by **case** (document / prompt), never by position. Positions within a case are correlated.
@@ -360,12 +361,14 @@ Interchangeable logic covering what goes *into* the messages:
 
 **Bespoke-Infer has the same responsibilities as llama.cpp's server (decided 2026-11-06).** It applies the chat template, renders `tools` into the prompt, parses tool calls (and reasoning/thinking separation) out of the output, and exposes an **OpenAI-compatible chat completions endpoint** with streaming. The harness never sees templates or raw tool-call syntax.
 
-- The chat template and the tool-call format (native template vs. JSON-in-text vs. XML-ish) are **bundle config on the backend side**. They are still per-model presentation choices that the harness's evals can score, so tuning mode (§6.3) may search over them by selecting among the bundle's template variants. JunkInfer's "Qwen-Sharp" template is an example of such a variant.
+- **Templates, as in llama.cpp (decided 2026-11-06):** the backend applies the model's own chat template by default. It can be **overridden**: server-level template override (cf. llama.cpp `--chat-template-file`) and per-request `chat_template_kwargs`. JunkInfer's "Qwen-Sharp" template is an example of an override.
+- A template is a **prompt-level, task-dependent optimization**, not a code-level model-fidelity one. So the harness's tuning mode (§6.3) may choose among template variants, which the backend then serves as an override. The responsibility doesn't split cleanly, and that's accepted.
+- **Why the boundary is drawn like this:** Bespoke-Infer must be a **drop-in llama.cpp-server replacement** for a user's existing harness, and Bespoke-Harness must work against llama.cpp or any OpenAI-compatible server. So both mimic llama.cpp's behaviour at the API.
 - Owning parsing and grammar together is what makes constrained decoding and jump-forward work (§4.4). One side knows the format, so it can both force it and parse it.
 - OpenAI-compatible chat completions with streaming (including `tool_calls` deltas) as the baseline.
 - **Reasoning / thinking (decided 2026-11-06): handled as llama.cpp's server does.** There is a default reasoning mode from server config and the chat template. Each request can toggle it (`chat_template_kwargs: {"enable_thinking": …}`). Thinking comes back separately as `reasoning_content`, including in streaming deltas, not inline in `content`. Never fixed per bundle.
 - **Sampling (decided 2026-11-06): llama.cpp server's full parameter set.** That's temperature (incl. dynamic temperature), top_k, top_p, min_p, typical_p, top_n_sigma, XTC, Mirostat v1/v2, repeat/presence/frequency penalties (with last-n), DRY, logit_bias, sampler order, seed, stop strings, ignore_eos, GBNF grammar and `response_format` / JSON schema. Speculative decoding must verify drafts under the same full chain, so output stays identical to non-speculative sampling (§4.6).
-- **Logprobs are supported** (`logprobs` / `top_logprobs` on both endpoints, streaming included) and **config-driven**. They're computed only when the request asks and server config allows, so they cost nothing otherwise. They're needed for future distillation work. Report the model's own distribution (before samplers truncate or reshape it), and optionally post-sampler probabilities. They always come from the trunk, never the draft head.
+- **Logprobs are supported** (`logprobs` / `top_logprobs` on both endpoints, streaming included) and **config-driven**. They're computed only when the request asks and server config allows, so they cost nothing otherwise. They're needed for future distillation work. A flag selects which distribution is reported: the model's own (before samplers truncate or reshape it, the default for distillation) or post-sampler. They always come from the trunk, never the draft head.
 - **Endpoints (decided 2026-11-06):** OpenAI `/v1/chat/completions` and legacy `/v1/completions` (raw prompt, no template), nothing else. The API layer is written so that more surfaces (Responses, Anthropic Messages, tokenize, …) can be added later as thin adapters over the same request core, without touching it.
 - Optional extensions: cache hints (pin/persist/evict prefix), capability discovery. (No fork-from-session: subagents start fresh, §4.4.)
 - Define it once, version it, and keep it narrow. It is the stable seam between two components that otherwise change independently.
@@ -390,7 +393,7 @@ Interchangeable logic covering what goes *into* the messages:
 
 **Two milestones, two meanings of "MVP" (decided 2026-11-06):**
 
-1. **Minimum usable model (M0):** Bespoke-Infer on `vene` just works and serves the official Flash Next at **≥ 50 t/s decode and ≥ 500 t/s prefill**, with **chat, tools and prefix caching** through the OpenAI API. Nothing else is required: no MTP, vision, YaRN 512k, backend grammar, RAM/disk cache tiers or Strata+20 %. Those follow.
+1. **Minimum usable model (M0):** Bespoke-Infer on `vene` just works and serves the official Flash Next at **≥ 50 t/s decode and ≥ 500 t/s prefill**, measured on the W1–W5 workloads at their own depths (8k–64k), with **chat, tools and prefix caching** through the OpenAI API. It's a basic-usability bar, not a production target. Nothing else is required: no MTP, vision, YaRN 512k, backend grammar, RAM/disk cache tiers or Strata+20 %. Those follow.
 2. **The actual MVP is the Bespoke program itself:** the factory that **ingests a bundle** (the text configuration for a machine + model, §3), **tunes the backend** for it against the oracle, and serves from it. M0 is the first thing the factory serves.
 
    **Command surface (agreed 2026-11-06 as a starting point; may change):** one binary, `bespoke`.
@@ -428,7 +431,7 @@ What that bundle starts from:
 
   **Re-baseline pending (2026-11-06):** the owner re-runs Strata 0.1.56 on the official model (`gsq-iq3s` pack), W1–W5 plus the KL run. Those numbers replace the Swift-1.5 table as the bars, ×1.2.
 
-  **Goal (decided 2026-11-06, corrected the same day): beat Strata by at least 20 % on every measure in that table**, every row and use case (prefill and decode t/s), **at equal or better KL** (vs the BF16 references, on the same workloads). Given Strata's 6–13 % run-to-run variance, a row passes only when the 20 % margin holds across repeated runs (medians of interleaved runs, not best-of).
+  **Goal (decided 2026-11-06, corrected the same day): beat Strata by at least 20 % on every measure in that table**, every row and use case (prefill and decode t/s), **at equal or better KL** (vs the BF16 references, on the same workloads). Given Strata's 6–13 % run-to-run variance, a row passes only when the 20 % margin holds across repeated runs. Run the two engines alternately (Strata, Bespoke, Strata, Bespoke, … at least 3 runs each, same box, same conditions), take each engine's **median**, and require Bespoke's median ≥ 1.2 × Strata's. Alternating spreads drift (thermals, page cache, background load) over both engines. The median ignores one-off outliers in either direction. A single best run never counts.
 
   Pass bars (Strata × 1.2), t/s:
 
@@ -445,13 +448,14 @@ What that bundle starts from:
 
 ## 10. Open questions
 
-1. **Bespoke-Infer scaffold** in Rust (own Vulkan/CUDA runtime): API, KV cache subsystem design, numerical oracle (golden logits, perplexity, KL vs a BF16 reference).
-2. **Harness eval suite + scaffold** (deferred). This produces the task oracle.
-3. **Cheap backend wins:** constrained decoding, jump-forward, prompt-lookup speculation, exact-prefix disk KV.
-4. **Autotuner + roofline reporting** for one resident model on one machine.
-5. **KV autoquant**, sparse attention, the ledger; then bring up the other machines' bundles.
-6. **Harness tuning mode** across residents.
-7. Later: non-prefix KV reuse experiments, the tiny-model mutator.
+**Order (rewritten 2026-11-06; the detailed M0 plan with module SPECs supersedes this outline when written):**
+1. **Oracle first:** reference ingestion (published Flash-Next set, tune / held-out split), KL / top-1 harness, Strata re-baseline on the official model (owner runs it), W1–W5 runner.
+2. **M0 on `vene`:** Rust scaffold (CUDA runtime, EXL3 loader, tokenizer, templates, server, sampler) plus the Flash-Next specialist modules (QSA attention, Gated DeltaNet, MoE with experts in RAM, n-gram/PLE table from NVMe), with prefix caching. Gate: correct vs references, ≥ 50 / ≥ 500 t/s.
+3. **Factory MVP:** `bespoke ingest / tune / eval / serve`, autotuner + roofline reporting, the ledger, text bundles.
+4. **Toward Strata + 20 %:** MTP with a pruned draft vocabulary, backend sampling and grammar, RAM/disk prompt cache tiers, per-layer KV recipes (autoquant), window residency, YaRN 512k, vision.
+5. **Other machines:** `cherry` (Sage 1.5, Vulkan), then `aux1` (Sage 1.5, two RX 580s).
+6. **Harness** (deferred): eval suite from real failures, tuning mode.
+7. Later: non-prefix KV reuse, own quants if warranted, the tiny-model mutator.
 
 ## 10. Open questions
 
