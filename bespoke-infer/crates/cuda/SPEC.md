@@ -1,0 +1,58 @@
+# SPEC: cuda (Flash Next on sm_86)
+
+> Input artifact (DESIGN §5.4a).
+
+**Version:** 1 · **Status:** adopted · **Owner review:** pending
+
+## Purpose
+
+All GPU work of the `vene` / Qwen3.8-Flash-Next bundle: EXL3 linears, hyper-connections, Gated DeltaNet, QSA
+attention, MoE with an expert cache, PLE, head, sampling, and the decode step as one CUDA graph.
+
+## Scope
+
+- **Bundle(s):** `vene` / Qwen3.8-Flash-Next / `turboderp/Qwen3.8-Flash-Next-exl3:3.68bpw_h6_ng8` + official BF16
+  n-gram table.
+- **Device / API:** RTX 3090, sm_86, CUDA 13.2 driver API via cudarc; kernels compiled by nvcc to cubins.
+- **Architecture:** `qwen4_exp` text model (M0-PLAN §1).
+- **Shapes:** hidden 2560 (×4 streams), 48 layers (36 GDN + 12 QSA attention), 512 experts top-10 at 640, vocab
+  248,320. EXL3 widths as stored: 7-bit dense / shared / attention, 3.5–4-bit routed experts, 6-bit head.
+- **Batch buckets:** decode m = 1, 2, 4 (MTP verify later), prefill ubatch up to 4096.
+
+## Interface
+
+Coarse: `Gpu` (context, stream, modules) and, per bundle, a `FlashNext` engine with `prefill(tokens)` /
+`decode_step()` returning logits, owning its KV / state buffers. No op-level plugin API.
+
+## Correctness
+
+- **Oracle cases:** every kernel vs its plain reference kernel or the CPU reference (`bespoke-model::flashnext`),
+  on random inputs and real weights. End to end: KL / top-1 vs the published references (tune split), then held-out.
+- **Tolerances:** EXL3 reconstruct bit-exact; GEMV/GEMM rel. error ≤ 1e-3 vs f32 reference (f16 MMA accumulate
+  allowed); end-to-end KL within noise of the CPU reference's.
+- **Determinism:** a row's results independent of batch composition and step width (DESIGN §4.7): fixed reduction
+  orders, no float atomics in reductions.
+- **Adversarial checks:** NaN/Inf scans on outputs, shapes off the test grid (m = 3, odd tile counts).
+
+## Performance
+
+- **Targets (M0):** ≥ 50 t/s decode and ≥ 500 t/s prefill on W1–W5.
+- **Roofline ceiling:** decode bytes/token ≈ 3.2 GB dense + 0.48 GB head + hits × 1.03 GB experts at ~936 GB/s;
+  misses over PCIe gen4 ×16 (~25 GB/s). Every kernel reports % of bandwidth (decode) or compute (prefill).
+- **Measured how:** CUDA events, medians of ≥ 20 runs after warm-up, at the 280 W cap.
+
+## Constraints
+
+- **Memory:** 24 GB VRAM: weights + KV + state + scratch, the rest is expert cache (M0-PLAN §2).
+- **Licence:** Apache-2.0. Ported designs from exllamav3 (MIT), listed in NOTICE when code is ported.
+- **Dependencies:** cudarc (MIT/Apache-2.0), half.
+
+## Out of scope
+
+- Other GPUs and Vulkan (separate modules for `cherry` / `aux1`).
+
+## Version history
+
+| Version | Date | Change | Why |
+|---|---|---|---|
+| 1 | 2026-11-06 | initial | M0 |
