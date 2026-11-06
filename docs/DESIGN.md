@@ -39,6 +39,8 @@ Target OS: **Linux only.**
 
 `cherry` is also the development machine.
 
+`vene` as read on 2026-11-06 (`nvidia-smi`, read-only): driver 610.57.04, CUDA 13.2, **power limit 280 W, permanent and immutable** (decided 2026-11-06; all Strata baselines were measured at it; default and max 350 W), PCIe gen4 ×16, SM max 2100 MHz. CPU: 6 cores / 12 threads, AVX2, no AVX-512. RAM: 125.6 GiB usable. NVMe: WD_BLACK SN850X 4 TB (`/mnt/chonker`), Kingston NV2 4 TB, SSDPR P34B 2 TB. `aux1`: 100 W per GPU cap, permanent (JunkInfer, 2026-10-30).
+
 ### 1.2 Resident models
 
 | Machine | Current | Target resident(s) |
