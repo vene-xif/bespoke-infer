@@ -274,7 +274,7 @@ Every specialist module (a fused decode step, a kernel family, a KV layout, the 
 
 | Role | Artifact | Changes how |
 |---|---|---|
-| **Input** | `SPEC.md`: the requirements we start from | deliberately, by the owner or with the owner's agreement; each change is a version bump |
+| **Input** | `SPEC.md`: the requirements we start from | deliberately; each change is a version bump. **The agent writes and adopts SPECs itself; the owner reviews afterwards at leisure** (decided 2026-11-06). Owner feedback lands as a new SPEC version |
 | **Progress** | `LOG.md`: every attempt and its measured result | **append-only**; nothing is ever deleted or rewritten |
 | **Output** | the code | only through the loop: every change has a `LOG.md` entry |
 

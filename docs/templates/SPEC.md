@@ -3,7 +3,7 @@
 > Input artifact (DESIGN §5.4a). The requirements this module starts from. Change only deliberately, and bump the
 > version on every change. Every section is required. Write "none" rather than deleting a section.
 
-**Version:** 1 · **Status:** draft | agreed · **Owner sign-off:** <date or pending>
+**Version:** 1 · **Status:** adopted · **Owner review:** pending | <date, outcome>
 
 ## Purpose
 
