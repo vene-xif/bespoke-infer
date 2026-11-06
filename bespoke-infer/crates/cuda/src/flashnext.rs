@@ -828,12 +828,15 @@ impl<'a> Engine<'a> {
             unsafe { b.launch(grid(1, 512, 0))? };
         }
         let idx = s.clone_dtoh(&idx)?;
+        self.mark("moe_route")?;
         let sh = |pn: &str| -> Result<Desc> {
             let d = self.exl3.get(&format!("{p}.shared_expert.{pn}")).ok_or_else(|| anyhow!("shared expert {pn}"))?;
             Ok(desc_of(self.gpu, d))
         };
         let (sg, su, sd) = (sh("gate_proj")?, sh("up_proj")?, sh("down_proj")?);
+        self.mark("moe_host")?;
         let lay = self.cache.fetch(self.gpu, self.store, l, &idx, self.pos)?;
+        self.mark("moe_fetch")?;
         // gate rows 0..=nr (routed, then shared), up rows nr+1..=2nr+1, then down rows 0..=nr.
         let mut gu: Vec<Desc> = lay.iter().map(|d| d[0]).collect();
         gu.push(sg);
