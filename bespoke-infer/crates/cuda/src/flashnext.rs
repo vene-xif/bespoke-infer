@@ -433,7 +433,7 @@ impl<'a> Engine<'a> {
             ple_gate: f("ple_gate")?,
             ple_conv: f("ple_conv")?,
             b_rot_in: f("batch_rot_in")?,
-            b_gemv: f("batch_gemv2")?,
+            b_gemv: f("batch_gemv3")?,
             b_rot_out: f("batch_rot_out")?,
             moe_swiglu: f("moe_swiglu")?,
             moe_combine: f("moe_combine")?,
