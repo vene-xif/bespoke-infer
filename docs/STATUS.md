@@ -3,7 +3,7 @@
 > Live state of Bespoke development (DESIGN §9a). Updated and pushed at every meaningful step. History lives in git
 > and in module LOG.md files; this file shows only the current state.
 
-**Updated:** 2026-11-07 00:10
+**Updated:** 2026-11-06 22:30 (VENE clock)
 
 ## Now
 
@@ -31,6 +31,8 @@ Run the CPU reference forward (written, `bespoke ref-forward`) on a short case a
 - The BF16 n-gram/PLE table on VENE (`Strata-data/ple/ple-bf16.gguf`) belongs to **Swift 1.5**, per its own notes. The official model needs its own table, so it's being fetched (`tools/fetch_ngram_table.py`, ~102 GB, to `bespoke-data/models/flash-next-ngram-bf16/`).
 
 ## Running in the background on VENE
+
+- Reference and n-gram-table downloads are **paused** (SIGSTOP, `bespoke-data/pause_dl.sh CONT` resumes them) so the pinned quant finishes first. The two short test cases' n-gram rows were fetched individually (`tools/fetch_ngram_rows.py`).
 
 - `fetch_refs.sh`: reference set + XeStrata candidates → `bespoke-data/refs/flash-next/`
 - `fetch_quant.sh`: pinned quant → `bespoke-data/models/Qwen3.8-Flash-Next-exl3-3.68bpw_h6_ng8/`
