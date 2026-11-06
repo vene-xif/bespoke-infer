@@ -149,18 +149,31 @@ impl ExpertStore {
     }
 }
 
-/// VRAM expert cache: fixed-size slots, decayed-frequency eviction (score ← 0.98·score + 1 per use).
+/// VRAM expert cache: fixed-size slots, decayed-frequency eviction (each use adds 1, scores decay by 0.98 per
+/// token). Scores are kept in a time-invariant unit (a use at token t adds 0.98^-t), so the eviction order never
+/// changes as time passes and the minimum is found in O(log n).
 struct ExpertCache {
-    pool: CudaSlice<u8>,
+    _pool: CudaSlice<u8>,
     pool_dev: u64,
     slot_bytes: usize,
-    /// slot -> (layer, expert) held
-    owner: Vec<Option<(usize, usize)>>,
-    /// (layer, expert) -> slot
-    map: HashMap<(usize, usize), usize>,
-    score: HashMap<(usize, usize), f32>,
+    free: Vec<usize>,
+    /// (layer, expert) -> (slot, reference score)
+    map: HashMap<(usize, usize), (usize, f64)>,
+    /// resident experts ordered by reference score
+    order: std::collections::BTreeSet<(OrdF64, (usize, usize))>,
+    /// reference scores of non-resident experts (history survives eviction)
+    hist: HashMap<(usize, usize), f64>,
     pub hits: u64,
     pub misses: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+struct OrdF64(f64);
+impl Eq for OrdF64 {}
+impl Ord for OrdF64 {
+    fn cmp(&self, o: &Self) -> std::cmp::Ordering {
+        self.0.partial_cmp(&o.0).unwrap()
+    }
 }
 
 impl ExpertCache {
@@ -170,54 +183,70 @@ impl ExpertCache {
         ensure!(slots > 32, "expert cache budget too small: {slots} slots");
         let pool = gpu.stream.alloc_zeros::<u8>(slots * slot_bytes)?;
         let pool_dev = pool.device_ptr(&gpu.stream).0;
-        Ok(ExpertCache { pool, pool_dev, slot_bytes, owner: vec![None; slots], map: HashMap::new(), score: HashMap::new(), hits: 0, misses: 0 })
+        Ok(ExpertCache {
+            _pool: pool,
+            pool_dev,
+            slot_bytes,
+            free: (0..slots).rev().collect(),
+            map: HashMap::new(),
+            order: Default::default(),
+            hist: HashMap::new(),
+            hits: 0,
+            misses: 0,
+        })
     }
 
     pub fn slots(&self) -> usize {
-        self.owner.len()
+        self.free.len() + self.map.len()
     }
 
-    /// Make the layer's selected experts resident (copying misses on `stream`), return their VRAM descriptors.
-    fn fetch(&mut self, gpu: &Gpu, store: &ExpertStore, l: usize, experts: &[i32]) -> Result<Vec<[Desc; 3]>> {
-        for v in self.score.values_mut() {
-            *v *= 0.98;
+    /// Make the layer's selected experts resident (copying misses on the stream), return their VRAM descriptors.
+    /// `token` is the position counter driving the decay.
+    fn fetch(&mut self, gpu: &Gpu, store: &ExpertStore, l: usize, experts: &[i32], token: usize) -> Result<Vec<[Desc; 3]>> {
+        // 0.98^-t overflows f64 after ~35k tokens; rescale long before (all scores by the same factor: order kept).
+        let gain = (1.0f64 / 0.98).powi((token % 16384) as i32);
+        if token % 16384 == 0 && token > 0 {
+            let f = 0.98f64.powi(16384);
+            for v in self.map.values_mut() {
+                v.1 *= f;
+            }
+            for v in self.hist.values_mut() {
+                *v *= f;
+            }
+            self.order = self.map.iter().map(|(k, v)| (OrdF64(v.1), *k)).collect();
         }
+        let keys: Vec<(usize, usize)> = experts.iter().map(|&e| (l, e as usize)).collect();
         let mut out = vec![];
-        let in_use: Vec<(usize, usize)> = experts.iter().map(|&e| (l, e as usize)).collect();
-        for &key in &in_use {
-            *self.score.entry(key).or_default() += 1.0;
-            let slot = match self.map.get(&key) {
-                Some(&s) => {
-                    self.hits += 1;
-                    s
-                }
-                None => {
-                    self.misses += 1;
-                    let slot = match self.owner.iter().position(|o| o.is_none()) {
-                        Some(s) => s,
-                        None => {
-                            // Evict the lowest-score resident expert that this layer doesn't need now.
-                            let (s, _) = self
-                                .owner
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, o)| !in_use.contains(&o.unwrap()))
-                                .map(|(s, o)| (s, self.score.get(&o.unwrap()).copied().unwrap_or(0.0)))
-                                .fold((usize::MAX, f32::MAX), |a, b| if b.1 < a.1 { b } else { a });
-                            let old = self.owner[s].unwrap();
-                            self.map.remove(&old);
-                            s
-                        }
-                    };
-                    let (off, len) = store.ranges[l][key.1];
-                    let dst = self.pool_dev + (slot * self.slot_bytes) as u64;
-                    let src = unsafe { store.host.add(off) } as *const std::ffi::c_void;
-                    let r = unsafe { cudarc::driver::sys::cuMemcpyHtoDAsync_v2(dst, src, len, gpu.stream.cu_stream()) };
-                    ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "expert copy failed: {r:?}");
-                    self.owner[slot] = Some(key);
-                    self.map.insert(key, slot);
-                    slot
-                }
+        for &key in &keys {
+            let slot = if let Some(&(slot, sc)) = self.map.get(&key) {
+                self.hits += 1;
+                self.order.remove(&(OrdF64(sc), key));
+                let ns = sc + gain;
+                self.order.insert((OrdF64(ns), key));
+                self.map.insert(key, (slot, ns));
+                slot
+            } else {
+                self.misses += 1;
+                let slot = match self.free.pop() {
+                    Some(s) => s,
+                    None => {
+                        // Evict the lowest-score resident expert not needed by this layer now.
+                        let victim = *self.order.iter().find(|(_, k)| !keys.contains(k)).expect("cache smaller than one layer");
+                        self.order.remove(&victim);
+                        let (vslot, vsc) = self.map.remove(&victim.1).unwrap();
+                        self.hist.insert(victim.1, vsc);
+                        vslot
+                    }
+                };
+                let ns = self.hist.remove(&key).unwrap_or(0.0) + gain;
+                self.order.insert((OrdF64(ns), key));
+                self.map.insert(key, (slot, ns));
+                let (off, len) = store.ranges[l][key.1];
+                let dst = self.pool_dev + (slot * self.slot_bytes) as u64;
+                let src = unsafe { store.host.add(off) } as *const std::ffi::c_void;
+                let r = unsafe { cudarc::driver::sys::cuMemcpyHtoDAsync_v2(dst, src, len, gpu.stream.cu_stream()) };
+                ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "expert copy failed: {r:?}");
+                slot
             };
             // Re-base the store descriptors onto the slot.
             let (off, _) = store.ranges[l][key.1];
@@ -804,7 +833,7 @@ impl<'a> Engine<'a> {
             Ok(desc_of(self.gpu, d))
         };
         let (sg, su, sd) = (sh("gate_proj")?, sh("up_proj")?, sh("down_proj")?);
-        let lay = self.cache.fetch(self.gpu, self.store, l, &idx)?;
+        let lay = self.cache.fetch(self.gpu, self.store, l, &idx, self.pos)?;
         // gate rows 0..=nr (routed, then shared), up rows nr+1..=2nr+1, then down rows 0..=nr.
         let mut gu: Vec<Desc> = lay.iter().map(|d| d[0]).collect();
         gu.push(sg);
