@@ -460,6 +460,15 @@ On `cherry` and `aux1` (once work reaches them), also without asking:
 - remote-reboot `aux1` to recover a hung Polaris GPU. A card that fails to enumerate after a hang needs a cold power cycle by the owner (JunkInfer experience);
 - install rustup, the Vulkan SDK / shader tools and apt build deps (sudo) on either machine.
 
+**Escalation (decided 2026-11-06):** interrupt the owner **only for anything that spends money, uses one of the owner's accounts (Colab, Hugging Face login, …) or publishes outside the LAN.** Everything else is decided autonomously:
+- **Design contradictions:** when evidence shows a recorded decision is wrong or unworkable, change DESIGN.md deliberately. Mark the change with date and evidence, and list it in STATUS.md for review.
+- **Hardware needing physical action** (power cycle, reseat): record it in STATUS.md, work around it, and carry on with other work.
+- **Milestones** (pass or clear fail): record them in STATUS.md.
+- **Work that needs the owner's accounts** (e.g. generating references on Colab): prepare everything (scripts, notebooks, exact instructions) so the owner only has to run it, and put the request in STATUS.md.
+- **Ordering of work:** biggest measured value for least effort first. Quick, confirmable wins come before large items (the rule JunkInfer worked under).
+
+**Reporting (decided 2026-11-06):** a live `docs/STATUS.md` in the repo holds the current state, latest numbers (before → after), what's running, the next step, open requests to the owner, and changed decisions. It's updated and pushed at every meaningful step. No notifications.
+
 ## 10. Open questions
 
 **Order (rewritten 2026-11-06; the detailed M0 plan with module SPECs supersedes this outline when written):**
