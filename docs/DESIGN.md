@@ -46,7 +46,7 @@ Target OS: **Linux only.**
 | Machine | Current | Target resident(s) |
 |---|---|---|
 | `vene` | Swift 1.5 Qwen 3.8 Flash Next (finetune, `ukisai/Swift-1.5-Qwen3.8-Flash-Next`), IQ3_S GSQ-RCO (GGUF), on Strata | **official `Qwen/Qwen3.8-Flash-Next` in EXL3** for the testing period (decided 2026-11-06). Same architecture as Swift 1.5, so a working official bundle carries over to the finetune, possibly with retuning. EXL3 source: `turboderp/Qwen3.8-Flash-Next-exl3` (plain 2.05–6.05 bpw; self-calibrated 1.66–4.18 bpw) |
-| `cherry` | — | **either** Sage 1.5 35B-A3B (Qwen 3.6 finetune, MoE) EXL3 4.0 bpw, **or** Qwen 3.8 27B (dense) EXL3 3.0 bpw |
+| `cherry` | — | **Sage 1.5 35B-A3B** (Qwen 3.6 finetune, MoE) EXL3 4.0 bpw to start (decided 2026-11-06). Qwen 3.8 27B (dense) EXL3 3.0 bpw remains a later option |
 | `aux1` | — | Sage 1.5 35B-A3B EXL3 4.0 bpw |
 
 **Quant format direction: EXL3.** It is cheaper to produce than the current GGUF quants.
@@ -254,8 +254,16 @@ Long-context rows (32k–262k) for sparse attention and KV work will have to be 
 **Backend quality gate (decided 2026-11-06).** The backend is judged on distribution fidelity against the BF16 references only. Task benchmarks belong to the harness. A bundle passes when, on the reference set (scored with fixed chunking, §4.6):
 - **mean KL ≤ the bar** and **top-1 agreement ≥ the bar**, where the bar is Strata on the official model (§9).
 - **KL p99 ≤ the bar** as well. Mean KL hides rare catastrophic positions: Strata's Swift run had mean 0.18 but p99 2.86.
+- **EAR ≥ the bar.** Expected Acceptance Rate (Helcig, Kurtić, Alistarh, *Statistically-Lossless Quantization of LLMs*, arXiv 2605.02404) is the mean over positions of Σₖ min(pₖ, qₖ) over the top-K tokens, i.e. 1 − total-variation distance. It's bounded in [0, 1] and directly readable: EAR 0.99 means that under optimal coupling the two models emit the same token 99 % of the time. It's computed from the same logits as KL at no extra cost. The paper treats EAR ≥ 0.99 as "distribution-lossless", reachable at 5–6 bits per parameter.
 
-Any lossy optimization may be a default if the bundle still passes. Also reported, not gating: ΔNLL on the reference text (as RadianceMemory reports), MTP acceptance (a sensitive indirect check, CARRYOVER R4), and at depth a cheap deterministic needle / multi-key retrieval check. Sparse attention and KV tricks can fail retrieval in ways a mean over the last positions underweights. JunkInfer ran a 117k needle test through its API.
+**Tune / held-out split (decided 2026-11-06).** Optimizing all of these on one set overfits. Every search (KV autoquant, toggle search, anything that changes numerics) sees only the **tune split**. Bundles are gated on a **held-out split** the search never reads.
+- Split by **case** (document / prompt), never by position. Positions within a case are correlated.
+- The held-out split also differs in **domain**, not just in sample: e.g. tune on prose + code, hold out agent traces, multilingual and long-context rows. Recorded real traffic (§4.5c) is a good source once references can be made for it.
+- **Every look at the held-out split is logged** in the bundle. If a candidate fails held-out, don't iterate against held-out: that turns it into a tune set. Go back to the tune split, or refresh the held-out split with new cases.
+- Both splits must be large enough to resolve the bar. Use paired per-position differences with block-bootstrap intervals (RadianceMemory reached ±0.001).
+- The published Flash-Next set is small (21 cases, 32k positions), so it can't supply both splits alone. More references are needed. Generating Flash-Next BF16 (~360 GB) needs more than one 96 GB GPU, or offloading: open (§10).
+
+Any lossy optimization may be a default if the bundle still passes. Also reported, not gating: ΔNLL on the reference text (as RadianceMemory reports), MTP acceptance (a sensitive indirect check: the small draft head can break, e.g. under 2-bit V in the cache it shares, while the trunk's KL doesn't move; CARRYOVER R4), and at depth a cheap deterministic needle / multi-key retrieval check. Sparse attention and KV tricks can fail retrieval in ways a mean over the last positions underweights. JunkInfer ran a 117k needle test through its API.
 
 Assume every automated optimizer will try to game a weak oracle (skip work, exploit tolerances, be correct only on the test shapes). Make verification adversarial.
 
@@ -446,5 +454,5 @@ What that bundle starts from:
 ## 10. Open questions
 
 - Reference generator for the rows we must make ourselves (long context, Sage, Qwen 3.8 27B): exllamav3 / transformers / llama.cpp on Colab, and with which prefill chunking (§5.1, §5.3).
-- Final resident choice for `cherry` (Sage 1.5 35B-A3B vs Qwen 3.8 27B) and the EXL3 model for `vene` (§1.2).
+- More Flash-Next BF16 references (for a proper tune / held-out split): a multi-GPU or offloaded run, since ~360 GB doesn't fit one 96 GB Colab GPU.
 - Exact shape of the hermes-agent failures (malformed calls vs. wrong tool vs. tools ignored), which decides how much constrained decoding alone fixes.
