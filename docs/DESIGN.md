@@ -268,6 +268,25 @@ The result is mostly a property of the model, so compute it once per resident mo
 
 Every trick (sparse attention, KVarN-6, per-layer KV recipes, window residency, speculative modes, …) is a toggle with measured effects on speed, memory and quality *for this bundle*. Tricks interact: one that is marginal alone may win in combination, or vice versa. The tuner can search over toggle combinations. Tricks that stop paying for themselves get deleted, so the fun part never becomes the maintenance burden.
 
+### 5.4a Specialist module artifacts: spec, log, code (decided 2026-11-06)
+
+Every specialist module (a fused decode step, a kernel family, a KV layout, the sampler…) is three artifacts in one directory:
+
+| Role | Artifact | Changes how |
+|---|---|---|
+| **Input** | `SPEC.md`: the requirements we start from | deliberately, by the owner or with the owner's agreement; each change is a version bump |
+| **Progress** | `LOG.md`: every attempt and its measured result | **append-only**; nothing is ever deleted or rewritten |
+| **Output** | the code | only through the loop: every change has a `LOG.md` entry |
+
+The code is the deliverable. `SPEC.md` + `LOG.md` are what make it **regenerable**. An agent given only those two (and the oracle) can rebuild the code, knowing what is required and every path already tried. The log exists to **prevent relitigating closed paths**: before proposing anything, read the log. A rejected idea is reopened only when its recorded reopen condition is met.
+
+Both documents have fixed formats, so they stay precise and machine-checkable. Templates are in [templates/SPEC.md](templates/SPEC.md) and [templates/LOG.md](templates/LOG.md).
+
+- **SPEC.md** sections, all required, in this order: *Purpose* (one sentence) · *Scope* (bundle(s), device, model architecture, shapes, batch buckets) · *Interface* (inputs and outputs: names, dtypes, shapes, layouts, ownership) · *Correctness* (oracle cases, tolerances, determinism requirements) · *Performance* (targets, plus the roofline ceiling they're judged against) · *Constraints* (VRAM, licence, dependencies) · *Out of scope* · *Version history*.
+- **LOG.md** entries, one per attempt, numbered and never renumbered: *ID · date · change* (what was tried, one paragraph) · *hypothesis* · *setup* (bundle, commit, conditions: clocks, power limit, workload) · *result* (numbers before → after: speed, VRAM, quality/KL, with run counts and spread) · *verdict* (`ADOPTED` / `REJECTED` / `INCONCLUSIVE` / `SUPERSEDED by N`) · *why* · *reopen if* (the concrete condition that would justify trying again; required for `REJECTED`) · *commit*.
+
+The bundle-level optimization ledger (§5.4) is the roll-up: each toggle points at the module log entries that justify it. This continues JunkInfer's `candidate-ledger.md` ("nothing leaves this file") and its feature docs, made uniform.
+
 ### 5.5 Later phase: tiny-model kernel mutator
 
 An exploratory idea, not part of the initial build. A small (~0.5–1.5B) code model, runnable on CPU, acts as a **mutator** in an evolutionary loop. It is not an author of kernels from scratch.
@@ -339,6 +358,17 @@ Interchangeable logic covering what goes *into* the messages:
 ## 9. Suggested order of work
 
 *Re-ordered 2026-11-06: the backend comes first and the harness is set aside for now.*
+
+**Two milestones, two meanings of "MVP" (decided 2026-11-06):**
+
+1. **Minimum usable model (M0):** Bespoke-Infer on `vene` just works and serves the official Flash Next at **≥ 50 t/s decode and ≥ 500 t/s prefill**, with **chat, tools and prefix caching** through the OpenAI API. Nothing else is required: no MTP, vision, YaRN 512k, backend grammar, RAM/disk cache tiers or Strata+20 %. Those follow.
+2. **The actual MVP is the Bespoke program itself:** the factory that **ingests a bundle** (the text configuration for a machine + model, §3), **tunes the backend** for it against the oracle, and serves from it. M0 is the first thing the factory serves.
+
+   **Command surface (agreed 2026-11-06 as a starting point; may change):** one binary, `bespoke`.
+   - `bespoke ingest <manifest>`: validate a bundle manifest and fetch or verify everything it references by hash (weights, n-gram table, references).
+   - `bespoke tune <bundle>`: run the autotuner and KV-recipe search against the oracle, and write the results back into the manifest as text.
+   - `bespoke eval <bundle>`: run the oracle (numerical KL, speed workloads W1–W5, determinism checks) and record results in the manifest.
+   - `bespoke serve <bundle>`: start the OpenAI-compatible server from the bundle. Specialist code and parameters are meant to come out of the factory's loop, not be hand-maintained (principle 2).
 
 **First bundle (decided 2026-11-06): `vene` + Qwen 3.8 Flash Next**, 512k context taken on faith for now. Not yet validated by our own references beyond 4k.
 
