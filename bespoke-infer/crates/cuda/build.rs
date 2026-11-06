@@ -8,6 +8,7 @@ fn main() {
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     println!("cargo:rerun-if-env-changed=CUDA_ARCH");
     println!("cargo:rerun-if-env-changed=NVCC");
+    println!("cargo:rerun-if-changed=kernels");
     let mut names = vec![];
     for entry in std::fs::read_dir("kernels").unwrap() {
         let path = entry.unwrap().path();

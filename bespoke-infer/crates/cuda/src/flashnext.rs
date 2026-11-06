@@ -260,11 +260,12 @@ impl<'a> Engine<'a> {
         let (h, hc) = (self.cfg.hidden_size, self.cfg.hc_count);
         let normed = self.rmsnorm(hs, &format!("{p}.hc_norm.weight"), h, hc)?;
         let mut down = self.gemv(&format!("{p}.input_mix_weight_down.weight"), &normed)?;
-        let (n, div) = (down.len() as i32, hc as f32);
+        let (len, div) = (down.len(), hc as f32);
+        let n = len as i32;
         {
             let mut b = self.gpu.stream.launch_builder(&self.k.silu_div);
             b.arg(&mut down).arg(&n).arg(&div);
-            unsafe { b.launch(cfg1(down.len(), 256))? };
+            unsafe { b.launch(cfg1(len, 256))? };
         }
         let up = self.gemv(&format!("{p}.input_mix_weight_up.weight"), &down)?;
         let mut mixed = self.gpu.stream.alloc_zeros::<f32>(h)?;
@@ -290,7 +291,7 @@ impl<'a> Engine<'a> {
     pub fn step(&mut self, token: u32, ngram_ids: &[u64]) -> Result<Vec<f32>> {
         ensure!(self.pos < self.max_ctx, "context full");
         let c = self.cfg.clone();
-        let (h, hc) = (c.hidden_size, c.hc_count);
+        let hc = c.hc_count;
         let s = self.gpu.stream.clone();
         let emb = self.ck.row_f32(&format!("{P}.embed_tokens.weight"), token as usize)?;
         let mut hs = s.clone_htod(&emb.repeat(hc))?;
