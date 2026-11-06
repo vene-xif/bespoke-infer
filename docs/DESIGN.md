@@ -103,6 +103,8 @@ A bundle is regenerated only on a deliberate change: a new resident model, new h
 
 This supersedes an earlier same-day decision to stay on ggml.
 
+**"From scratch" means the inference engine, not the ecosystem (decided 2026-11-06).** The goal is efficiency and speed, plus Rust's safety, which suits LLM-written code. It's not purity. Well-known permissive crates are allowed and pinned in `Cargo.lock`, e.g. `ash` (Vulkan), `cudarc` (CUDA), `tokio` / `axum` (server), `serde`, HF `tokenizers`, `minijinja` (chat templates). Everything on the inference hot path is our own: kernels, GPU runtime use, scheduler, KV subsystem, sampler, grammar. Crate licences must be Apache-2.0-compatible (§7a); `cargo deny` enforces this.
+
 Why this is affordable here:
 - Only the resident architectures are needed (§1.2), not llama.cpp's model and kernel zoo.
 - In JunkInfer, the hot paths (JDE decode, its own prefill GEMMs and flash attention) had already left ggml behind. ggml-vulkan mostly supplied buffers and the device, and its graph path was a source of bugs (lost KV writes that corrupted references).
