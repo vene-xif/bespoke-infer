@@ -196,6 +196,15 @@ The vision tower is part of the model's architecture graph (§4.2) and needs its
 - **Client cache hints** (pin / persist / evict, §7) override the policy.
 - Replay logged real session traces through a cache simulator to compare policies before changing the default (as JunkInfer did for its expert cache).
 
+### 4.5c Traffic recording (decided 2026-11-06)
+
+Behind a flag, the server records real traffic to disk: requests and responses (as rendered tokens and as text), sampler settings, and per-token routing traces (expert ids and weights per layer). This feeds per-model MTP draft vocabularies (§4.4), expert-cache simulation and placement, and the eval suite built from real failures (§6.3).
+
+- **Default: on in development builds, off in release builds.**
+- **Retention: 30 days.** Older files are deleted automatically.
+- **Size cap: 5 GB by default**, oldest first. Configurable. Routing traces dominate: roughly 48 layers × top-k ids and weights ≈ 1–2 KB per token, so 5 GB holds a few million tokens.
+- Stored locally only, never sent anywhere.
+
 ### 4.5b Prefill vs decode scheduling (decided 2026-11-06)
 
 A server flag picks the policy when a long prompt arrives while other streams are decoding:
