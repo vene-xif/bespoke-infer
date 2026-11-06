@@ -79,15 +79,16 @@ impl Checkpoint {
         Ok((v, shape))
     }
 
-    /// One row of a 2-D float tensor (F16 / BF16), as f32. Used for embedding lookups without converting the table.
+    /// One row of a 2-D float tensor (F16 / BF16), as f32. Decodes only that row's bytes (no table copy).
     pub fn row_f32(&self, name: &str, row: usize) -> Result<Vec<f32>> {
         let t = self.tensor(name)?;
         let shape = t.shape();
         ensure!(shape.len() == 2 && row < shape[0], "{name}: row {row} of {shape:?}");
         let n = shape[1];
+        let bytes = &t.data()[row * n * 2..(row + 1) * n * 2];
         Ok(match t.dtype() {
-            Dtype::F16 => cast::<f16>(t.data())[row * n..(row + 1) * n].iter().map(|x| x.to_f32()).collect(),
-            Dtype::BF16 => cast::<bf16>(t.data())[row * n..(row + 1) * n].iter().map(|x| x.to_f32()).collect(),
+            Dtype::F16 => bytes.chunks_exact(2).map(|c| f16::from_le_bytes([c[0], c[1]]).to_f32()).collect(),
+            Dtype::BF16 => bytes.chunks_exact(2).map(|c| bf16::from_le_bytes([c[0], c[1]]).to_f32()).collect(),
             d => bail!("{name}: {d:?}"),
         })
     }
