@@ -157,7 +157,7 @@ impl ExpertStore {
 /// changes as time passes and the minimum is found in O(log n).
 struct ExpertCache {
     _pool: CudaSlice<u8>,
-    pool_dev: u64,
+    pub pool_dev: u64,
     slot_bytes: usize,
     free: Vec<usize>,
     /// (layer, expert) -> (slot, reference score)
@@ -203,10 +203,9 @@ impl ExpertCache {
         self.free.len() + self.map.len()
     }
 
-    /// Make the layer's selected experts resident (copying misses on the stream), return their VRAM descriptors.
-    /// `token` is the position counter driving the decay.
-    fn fetch(&mut self, gpu: &Gpu, store: &ExpertStore, l: usize, experts: &[i32], token: usize) -> Result<Vec<[Desc; 3]>> {
-        // 0.98^-t overflows f64 after ~35k tokens; rescale long before (all scores by the same factor: order kept).
+    /// After a token: account hits / misses of its routing (`routes[l]` = experts used in layer l), admit the misses
+    /// (async copies into slots, evicting the lowest decayed score), and refresh the device residency table.
+    fn update(&mut self, gpu: &Gpu, store: &ExpertStore, routes: &[Vec<i32>], token: usize, resid: &mut [i32]) -> Result<()> {
         let gain = (1.0f64 / 0.98).powi((token % 16384) as i32);
         if token % 16384 == 0 && token > 0 {
             let f = 0.98f64.powi(16384);
@@ -218,52 +217,48 @@ impl ExpertCache {
             }
             self.order = self.map.iter().map(|(k, v)| (OrdF64(v.1), *k)).collect();
         }
-        let keys: Vec<(usize, usize)> = experts.iter().map(|&e| (l, e as usize)).collect();
-        let mut out = vec![];
-        for &key in &keys {
-            let slot = if let Some(&(slot, sc)) = self.map.get(&key) {
-                self.hits += 1;
-                self.order.remove(&(OrdF64(sc), key));
-                let ns = sc + gain;
-                self.order.insert((OrdF64(ns), key));
-                self.map.insert(key, (slot, ns));
-                slot
-            } else {
+        let n_exp = store.descs[0].len();
+        let used: std::collections::HashSet<(usize, usize)> =
+            routes.iter().enumerate().flat_map(|(l, es)| es.iter().map(move |&e| (l, e as usize))).collect();
+        for (l, es) in routes.iter().enumerate() {
+            for &e in es {
+                let key = (l, e as usize);
+                if let Some(&(slot, sc)) = self.map.get(&key) {
+                    self.hits += 1;
+                    self.order.remove(&(OrdF64(sc), key));
+                    self.order.insert((OrdF64(sc + gain), key));
+                    self.map.insert(key, (slot, sc + gain));
+                    continue;
+                }
                 self.misses += 1;
+                let ns = self.hist.remove(&key).unwrap_or(0.0) + gain;
                 let slot = match self.free.pop() {
                     Some(s) => s,
                     None => {
-                        // Evict the lowest-score resident expert not needed by this layer now.
-                        let victim = *self.order.iter().find(|(_, k)| !keys.contains(k)).expect("cache smaller than one layer");
+                        // Lowest score not used by this token; admit only if the newcomer scores higher.
+                        let Some(&victim) = self.order.iter().find(|(_, k)| !used.contains(k)) else { continue };
+                        if victim.0 .0 >= ns {
+                            self.hist.insert(key, ns);
+                            continue;
+                        }
                         self.order.remove(&victim);
                         let (vslot, vsc) = self.map.remove(&victim.1).unwrap();
                         self.hist.insert(victim.1, vsc);
+                        resid[victim.1 .0 * n_exp + victim.1 .1] = -1;
                         vslot
                     }
                 };
-                let ns = self.hist.remove(&key).unwrap_or(0.0) + gain;
                 self.order.insert((OrdF64(ns), key));
                 self.map.insert(key, (slot, ns));
-                let (off, len) = store.ranges[l][key.1];
+                resid[l * n_exp + e as usize] = slot as i32;
+                let (off, len) = store.ranges[l][e as usize];
                 let dst = self.pool_dev + (slot * self.slot_bytes) as u64;
                 let src = unsafe { store.host.add(off) } as *const std::ffi::c_void;
                 let r = unsafe { cudarc::driver::sys::cuMemcpyHtoDAsync_v2(dst, src, len, gpu.stream.cu_stream()) };
                 ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "expert copy failed: {r:?}");
-                slot
-            };
-            // Re-base the store descriptors onto the slot.
-            let (off, _) = store.ranges[l][key.1];
-            let base_store = store.dev + off as u64;
-            let base_slot = self.pool_dev + (slot * self.slot_bytes) as u64;
-            let mut d = store.descs[l][key.1];
-            for p in &mut d {
-                p.trellis = p.trellis - base_store + base_slot;
-                p.suh = p.suh - base_store + base_slot;
-                p.svh = p.svh - base_store + base_slot;
             }
-            out.push(d);
         }
-        Ok(out)
+        Ok(())
     }
 }
 
@@ -332,6 +327,7 @@ struct Kernels {
     b_rot_out: CudaFunction,
     moe_swiglu: CudaFunction,
     moe_combine: CudaFunction,
+    moe_desc: CudaFunction,
 }
 
 struct LayerState {
@@ -358,9 +354,17 @@ pub struct Engine<'a> {
     /// Device copy of every dense EXL3 descriptor, and each tensor's index in it.
     exl3_desc: CudaSlice<u8>,
     exl3_idx: HashMap<String, usize>,
-    /// Pinned staging + device buffers for the per-layer MoE descriptor tables (one slot per layer).
-    moe_host: *mut u8,
+    /// Per-layer MoE descriptor tables, built on the device each token.
     moe_dev: CudaSlice<u8>,
+    /// Device copies: store descriptors [L*E*3], their store-relative range offsets [L*E], shared-expert descriptors
+    /// [L*3], the residency table [L*E] (slot or -1) and its host mirror (pinned), routing records [L*nr].
+    sdesc_dev: CudaSlice<u8>,
+    range_dev: CudaSlice<u64>,
+    shared_dev: CudaSlice<u8>,
+    resid_dev: CudaSlice<i32>,
+    resid_host: Vec<i32>,
+    route_idx: CudaSlice<i32>,
+    route_w: CudaSlice<f32>,
     cache: ExpertCache,
     layers: Vec<LayerState>,
     ple_hist: CudaSlice<f32>,
@@ -433,6 +437,7 @@ impl<'a> Engine<'a> {
             b_rot_out: f("batch_rot_out")?,
             moe_swiglu: f("moe_swiglu")?,
             moe_combine: f("moe_combine")?,
+            moe_desc: f("moe_build_desc")?,
         };
         let s = &gpu.stream;
         let mut dense = HashMap::new();
@@ -489,17 +494,37 @@ impl<'a> Engine<'a> {
         let exl3_idx: HashMap<String, usize> = names.iter().enumerate().map(|(i, n)| ((*n).clone(), i)).collect();
         let exl3_desc = s.clone_htod(&desc_bytes(&all))?;
         let moe_slot = MOE_SLOT_DESCS * std::mem::size_of::<Desc>();
-        let mut moe_host: *mut std::ffi::c_void = std::ptr::null_mut();
-        let r = unsafe { cudarc::driver::sys::cuMemHostAlloc(&mut moe_host, moe_slot * cfg.num_hidden_layers, 0) };
-        ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "pinned MoE descriptor buffer: {r:?}");
         let moe_dev = s.alloc_zeros::<u8>(moe_slot * cfg.num_hidden_layers)?;
+        let (nl, ne) = (cfg.num_hidden_layers, cfg.num_experts);
+        let sdesc: Vec<Desc> = store.descs.iter().flatten().flat_map(|d| d.iter().copied()).collect();
+        let sdesc_dev = s.clone_htod(&desc_bytes(&sdesc))?;
+        let ranges: Vec<u64> = store.ranges.iter().flatten().map(|r| r.0 as u64).collect();
+        let range_dev = s.clone_htod(&ranges)?;
+        let mut shared = vec![];
+        for l in 0..nl {
+            for pn in ["gate_proj", "up_proj", "down_proj"] {
+                let n = format!("{P}.layers.{l}.mlp.shared_expert.{pn}");
+                shared.push(desc_of(gpu, exl3.get(&n).ok_or_else(|| anyhow!("{n} not loaded"))?));
+            }
+        }
+        let shared_dev = s.clone_htod(&desc_bytes(&shared))?;
+        let resid_host = vec![-1i32; nl * ne];
+        let resid_dev = s.clone_htod(&resid_host)?;
+        let route_idx = s.alloc_zeros::<i32>(nl * cfg.num_experts_per_tok)?;
+        let route_w = s.alloc_zeros::<f32>(nl * cfg.num_experts_per_tok)?;
         Ok(Engine {
             gpu,
             store,
             exl3_desc,
             exl3_idx,
-            moe_host: moe_host as *mut u8,
             moe_dev,
+            sdesc_dev,
+            range_dev,
+            shared_dev,
+            resid_dev,
+            resid_host,
+            route_idx,
+            route_w,
             _module: module,
             k,
             ck,
@@ -689,6 +714,13 @@ impl<'a> Engine<'a> {
         self.pos += 1;
         let out = s.clone_dtoh(&logits)?;
         self.mark("head")?;
+        // Between tokens: routing record -> cache admissions (async copies) -> residency table for the next token.
+        let nr = c.num_experts_per_tok;
+        let routes_flat = s.clone_dtoh(&self.route_idx)?;
+        let routes: Vec<Vec<i32>> = routes_flat.chunks(nr).map(|c| c.to_vec()).collect();
+        self.cache.update(self.gpu, self.store, &routes, self.pos, &mut self.resid_host)?;
+        s.memcpy_htod(&self.resid_host, &mut self.resid_dev)?;
+        self.mark("cache_update")?;
         Ok(out)
     }
 
@@ -842,50 +874,38 @@ impl<'a> Engine<'a> {
         let c = self.cfg.clone();
         let p = format!("{P}.layers.{l}.mlp");
         let s = self.gpu.stream.clone();
-        let logits = self.gemv(&format!("{p}.gate.weight"), x)?;
         let nr = c.num_experts_per_tok;
-        let mut idx = tmp::<i32>(&self.gpu.stream, nr)?;
-        let mut wts = tmp::<f32>(&self.gpu.stream, nr)?;
+        let ne = nr + 1;
+        let (h, inter) = (c.hidden_size, c.moe_intermediate_size);
+        let logits = self.gemv(&format!("{p}.gate.weight"), x)?;
         let (n, k) = (c.num_experts as i32, nr as i32);
         {
+            let mut idx = self.route_idx.slice_mut(l * nr..(l + 1) * nr);
+            let mut wts = self.route_w.slice_mut(l * nr..(l + 1) * nr);
             let mut b = s.launch_builder(&self.k.route);
             b.arg(&logits).arg(&n).arg(&k).arg(&mut idx).arg(&mut wts);
             unsafe { b.launch(grid(1, 512, 0))? };
         }
-        let idx = s.clone_dtoh(&idx)?;
         self.mark("moe_route")?;
-        let sh = |pn: &str| -> Result<Desc> {
-            let d = self.exl3.get(&format!("{p}.shared_expert.{pn}")).ok_or_else(|| anyhow!("shared expert {pn}"))?;
-            Ok(desc_of(self.gpu, d))
-        };
-        let (sg, su, sd) = (sh("gate_proj")?, sh("up_proj")?, sh("down_proj")?);
-        self.mark("moe_host")?;
-        let lay = self.cache.fetch(self.gpu, self.store, l, &idx, self.pos)?;
-        self.mark("moe_fetch")?;
-        // gate rows 0..=nr (routed, then shared), up rows nr+1..=2nr+1, then down rows 0..=nr.
-        let mut gu: Vec<Desc> = lay.iter().map(|d| d[0]).collect();
-        gu.push(sg);
-        gu.extend(lay.iter().map(|d| d[1]));
-        gu.push(su);
-        let mut dn: Vec<Desc> = lay.iter().map(|d| d[2]).collect();
-        dn.push(sd);
-        let ne = nr + 1;
-        let (h, inter) = (c.hidden_size, c.moe_intermediate_size);
-        // Both tables into this layer's pinned slot, one async copy (the previous token's copy of this slot is long
-        // done: the routing read-back above synchronizes the stream every layer).
         let sz = std::mem::size_of::<Desc>();
         let slot = MOE_SLOT_DESCS * sz;
-        let bytes = [desc_bytes(&gu), desc_bytes(&dn)].concat();
-        ensure!(bytes.len() <= slot, "MoE descriptor slot too small");
-        unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.moe_host.add(l * slot), bytes.len());
-            use cudarc::driver::DevicePtr;
-            let dst = self.moe_dev.device_ptr(&s).0 + (l * slot) as u64;
-            let r = cudarc::driver::sys::cuMemcpyHtoDAsync_v2(dst, self.moe_host.add(l * slot) as *const _, bytes.len(), s.cu_stream());
-            ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "MoE descriptor copy: {r:?}");
+        let gu_off = l * slot;
+        let dn_off = gu_off + 2 * ne * sz;
+        {
+            let idx = self.route_idx.slice(l * nr..(l + 1) * nr);
+            let shared = self.shared_dev.slice(l * 3 * sz..(l + 1) * 3 * sz);
+            let (mut gu, mut dn) = self.moe_dev.split_at_mut(dn_off);
+            let mut gu = gu.slice_mut(gu_off..dn_off);
+            let mut dn = dn.slice_mut(0..ne * sz);
+            let (store_dev, pool_dev, slot_bytes) = (self.store.dev, self.cache.pool_dev, self.cache.slot_bytes as u64);
+            let (li, nexp, nri) = (l as i32, c.num_experts as i32, nr as i32);
+            let mut b = s.launch_builder(&self.k.moe_desc);
+            b.arg(&idx).arg(&self.resid_dev).arg(&self.sdesc_dev).arg(&self.range_dev).arg(&store_dev).arg(&pool_dev)
+                .arg(&slot_bytes).arg(&shared).arg(&li).arg(&nexp).arg(&nri).arg(&mut gu).arg(&mut dn);
+            unsafe { b.launch(grid(1, 32, 0))? };
         }
-        let gu_dev = self.moe_dev.slice(l * slot..l * slot + gu.len() * sz);
-        let dn_dev = self.moe_dev.slice(l * slot + gu.len() * sz..l * slot + (gu.len() + dn.len()) * sz);
+        let gu_dev = self.moe_dev.slice(gu_off..gu_off + 2 * ne * sz);
+        let dn_dev = self.moe_dev.slice(dn_off..dn_off + ne * sz);
         let y = self.exl3_batch(&gu_dev, 2 * ne, h, inter, x, 0)?;
         let mut a = tmp::<f32>(&self.gpu.stream, ne * inter)?;
         let (nei, ii, hi) = (ne as i32, inter as i32, h as i32);
@@ -899,6 +919,7 @@ impl<'a> Engine<'a> {
         let mut out = tmp::<f32>(&self.gpu.stream, h)?;
         let nri = nr as i32;
         {
+            let wts = self.route_w.slice(l * nr..(l + 1) * nr);
             let mut b = s.launch_builder(&self.k.moe_combine);
             b.arg(&yd).arg(&wts).arg(&g).arg(&mut out).arg(&nri).arg(&hi);
             unsafe { b.launch(cfg1(h, 256))? };
@@ -906,12 +927,6 @@ impl<'a> Engine<'a> {
         Ok(out)
     }
 
-}
-
-/// An uninitialized device buffer from the stream-ordered pool (every temporary here is fully written before use).
-fn tmp<T: cudarc::driver::DeviceRepr>(stream: &Arc<cudarc::driver::CudaStream>, n: usize) -> Result<CudaSlice<T>> {
-    // SAFETY: callers write every element before reading it.
-    Ok(unsafe { stream.alloc::<T>(n)? })
 }
 
 fn dget<'m>(dense: &'m HashMap<String, Dense>, name: &str) -> Result<&'m Dense> {

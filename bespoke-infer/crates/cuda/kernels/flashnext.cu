@@ -677,3 +677,41 @@ extern "C" __global__ void batch_gemv2(const Exl3Desc* __restrict__ desc, const 
         part[((size_t) j * splits + split) * part_stride + nt * 16 + threadIdx.x] = s;
     }
 }
+
+// ------------------------------------------------------------------------------------------------ device-side MoE tables
+
+// Build layer l's MoE descriptor tables from the routing just computed: a resident expert points into its VRAM slot
+// (store descriptor re-based), a non-resident one keeps the store descriptor (zero-copy reads of pinned host memory).
+// gu: [gate x nr, shared gate, up x nr, shared up]; dn: [down x nr, shared down]. One thread per entry (nr + 1).
+extern "C" __global__ void moe_build_desc(const int* __restrict__ idx, const int* __restrict__ resid,
+                                          const Exl3Desc* __restrict__ sdesc, const unsigned long long* __restrict__ range_off,
+                                          unsigned long long store_dev, unsigned long long pool_dev, unsigned long long slot_bytes,
+                                          const Exl3Desc* __restrict__ shared3, int l, int n_exp, int nr,
+                                          Exl3Desc* __restrict__ gu, Exl3Desc* __restrict__ dn)
+{
+    int t = threadIdx.x;
+    if (t > nr) return;
+    Exl3Desc g, u, d;
+    if (t < nr)
+    {
+        int e = idx[t];
+        size_t key = (size_t) l * n_exp + e;
+        g = sdesc[key * 3]; u = sdesc[key * 3 + 1]; d = sdesc[key * 3 + 2];
+        int slot = resid[key];
+        if (slot >= 0)
+        {
+            unsigned long long from = store_dev + range_off[key], to = pool_dev + (unsigned long long) slot * slot_bytes;
+            Exl3Desc* ds[3] = {&g, &u, &d};
+            for (int i = 0; i < 3; ++i)
+            {
+                ds[i]->trellis = (const uint16_t*) ((unsigned long long) ds[i]->trellis - from + to);
+                ds[i]->suh = (const half*) ((unsigned long long) ds[i]->suh - from + to);
+                ds[i]->svh = (const half*) ((unsigned long long) ds[i]->svh - from + to);
+            }
+        }
+    }
+    else { g = shared3[0]; u = shared3[1]; d = shared3[2]; }
+    gu[t] = g;
+    gu[nr + 1 + t] = u;
+    dn[t] = d;
+}
