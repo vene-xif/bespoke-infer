@@ -266,6 +266,8 @@ Found so far (2026-11-06):
 
 Long-context rows (32k–262k) for sparse attention and KV work will have to be generated in every case.
 
+Full survey (2026-11-06, by a separate agent): `cherry:/mnt/off/30-work/2026-11_kld-reference-datasets/` (report + evidence). Additions: `nitinpanj/Qwen3.8-Flash-Next-reference-logits` (independent engine, crosses the QSA budget at 4,096 tokens), id-only corpora (`Vemloir/…-evaluation`, turboderp qbench), and two independent 2k sets for Qwen 3.8 27B (`malaiwah/qwen38-27b-fidelity-suite-v5` Apache-2.0, `phaedawg/…3.8-27b…`). Confirmed gaps: **nothing public above 4,097 tokens for Flash Next, nothing for Sage-A1.5.** Generators that know Flash Next: exllamav3 `eval/qbench.py` / `model_diff.py` (MIT, blocked head scoring makes 128k feasible) and hipfire's `kld_teacher.py` (Apache-2.0, handles the PLE tables, ~62 min per reference on one gfx1151 box).
+
 **Backend quality gate (decided 2026-11-06).** The backend is judged on distribution fidelity against the BF16 references only. Task benchmarks belong to the harness. A bundle passes when, on the reference set (scored with fixed chunking, §4.7):
 - **mean KL ≤ the bar** and **top-1 agreement ≥ the bar**, where the bar is Strata on the official model (§9).
 **Reported now, gating decided later** (once real numbers exist, 2026-11-06):
