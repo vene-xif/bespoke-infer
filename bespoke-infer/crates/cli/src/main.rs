@@ -44,6 +44,17 @@ enum Cmd {
         #[arg(long, value_delimiter = ',')]
         tensors: Vec<String>,
     },
+    /// List the n-gram table rows the given cases need (for tools/fetch_ngram_rows.py).
+    NgramRows {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        ngram: PathBuf,
+        #[arg(long)]
+        inputs: PathBuf,
+        #[arg(long, value_delimiter = ',')]
+        cases: Vec<String>,
+    },
     /// EXL3 tools.
     Exl3 {
         #[command(subcommand)]
@@ -92,6 +103,22 @@ fn main() -> Result<()> {
         Cmd::Exl3 { what: Exl3::Compare { a, b, tensor } } => exl3_compare(a, b, tensor),
         #[cfg(feature = "cuda")]
         Cmd::CudaCheck { model, tensors } => cuda_check(model, tensors),
+        Cmd::NgramRows { model, ngram, inputs, cases } => {
+            let cfg = bespoke_model::flashnext::Config::load(&model)?;
+            let table = bespoke_model::flashnext::NgramTable::open(&ngram)?;
+            let inputs = Inputs::open(&inputs)?;
+            let mut rows = std::collections::BTreeSet::new();
+            for id in &cases {
+                let case = inputs.cases.get(id).ok_or_else(|| anyhow::anyhow!("case {id} not in inputs"))?;
+                for r in bespoke_model::flashnext::ngram_rows(&cfg, &table, &case.token_ids) {
+                    rows.extend(r);
+                }
+            }
+            for r in rows {
+                println!("{r}");
+            }
+            Ok(())
+        }
         Cmd::RefForward { model, ngram, inputs, cases, out } => ref_forward(model, ngram, inputs, cases, out),
         Cmd::Eval { what: Eval::Kl { reference, candidate, inputs, vocab, cases, output } } => {
             eval_kl(reference, candidate, inputs, vocab, cases, output)

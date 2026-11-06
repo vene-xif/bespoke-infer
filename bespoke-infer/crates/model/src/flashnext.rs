@@ -72,6 +72,10 @@ impl Config {
 /// hash buffers.
 pub struct NgramTable {
     file: File,
+    /// Rows fetched individually (tools/fetch_ngram_rows.py), used where the main file isn't complete yet.
+    sparse: BTreeMap<u64, Vec<f32>>,
+    /// Byte ranges of the main file that are complete.
+    complete: Vec<(u64, u64)>,
     pub row_dim: usize,
     pub head_vocab_sizes: Vec<u64>,
     pub head_offsets: Vec<u64>,
@@ -89,8 +93,26 @@ impl NgramTable {
                 .collect();
             Ok(bytes.chunks_exact(8).map(|c| i64::from_le_bytes(c.try_into().unwrap()) as u64).collect())
         };
+        let complete = man["parts"]
+            .as_object()
+            .map(|parts| {
+                parts.values().map(|p| (p["offset"].as_u64().unwrap(), p["offset"].as_u64().unwrap() + p["bytes"].as_u64().unwrap())).collect()
+            })
+            .unwrap_or_default();
+        let mut sparse = BTreeMap::new();
+        if let Ok(idx) = std::fs::read_to_string(dir.join("sparse-rows.json")) {
+            let ids: Vec<u64> = serde_json::from_str(&idx)?;
+            let data = std::fs::read(dir.join("sparse-rows.bin"))?;
+            ensure!(data.len() == ids.len() * 320, "sparse-rows.bin size");
+            for (i, id) in ids.iter().enumerate() {
+                let row = data[i * 320..(i + 1) * 320].chunks_exact(2).map(|c| bf16::from_le_bytes([c[0], c[1]]).to_f32()).collect();
+                sparse.insert(*id, row);
+            }
+        }
         let t = NgramTable {
             file: File::open(dir.join("ngram-bf16.bin"))?,
+            sparse,
+            complete,
             row_dim: 160,
             head_vocab_sizes: buf("ngram_heads_vocab_sizes")?,
             head_offsets: buf("ngram_heads_offsets")?,
@@ -100,8 +122,16 @@ impl NgramTable {
     }
 
     fn row(&self, r: u64) -> Result<Vec<f32>> {
+        if let Some(v) = self.sparse.get(&r) {
+            return Ok(v.clone());
+        }
+        let off = r * (self.row_dim as u64) * 2;
+        ensure!(
+            self.complete.iter().any(|(a, b)| *a <= off && off + 320 <= *b),
+            "n-gram row {r} is not downloaded yet (fetch it with tools/fetch_ngram_rows.py)"
+        );
         let mut b = vec![0u8; self.row_dim * 2];
-        self.file.read_exact_at(&mut b, r * (self.row_dim as u64) * 2)?;
+        self.file.read_exact_at(&mut b, off)?;
         Ok(b.chunks_exact(2).map(|c| bf16::from_le_bytes([c[0], c[1]]).to_f32()).collect())
     }
 }
@@ -334,55 +364,39 @@ impl<'a> Reference<'a> {
 
     // ------------------------------------------------ PLE / n-gram
 
+    /// Row ids of the n-gram table for every position (heads in order: 2-grams, then 3-grams).
+    pub fn ngram_rows(&self, tokens: &[u32]) -> Vec<Vec<u64>> {
+        ngram_rows(&self.cfg, &self.ngram, tokens)
+    }
+
     fn ple(&self, l: usize, tokens: &[u32], hs: &[Vec<f32>]) -> Result<Vec<Vec<f32>>> {
         let c = &self.cfg;
         let (h, hc) = (c.hidden_size, c.hc_count);
         let p = format!("{P}.layers.{l}.ple");
-        let n_ctx = c.ngram_size - 1;
-        let eos = c.eos_token_id as u64;
-        // History: n_ctx EOS tokens before the sequence (no cache), then the tokens.
-        let hist: Vec<u64> = std::iter::repeat_n(eos, n_ctx).chain(tokens.iter().map(|&t| t as u64)).collect();
-        // Segment start: one past the last EOS strictly before each position.
-        let mut seg_start = vec![0usize; hist.len()];
-        let mut last_eos: isize = -1;
-        for (i, &t) in hist.iter().enumerate() {
-            seg_start[i] = (last_eos + 1) as usize;
-            if t == eos {
-                last_eos = i as isize;
-            }
-        }
-        let shifted = |i: usize, s: usize| -> u64 {
-            if s == 0 {
-                return hist[i];
-            }
-            if i >= s && i - seg_start[i] >= s { hist[i - s] } else { eos }
-        };
-        let m = &self.ngram.layer_multipliers;
-        let embeds: Vec<Vec<f32>> = (n_ctx..hist.len())
-            .map(|i| {
+        let embeds: Vec<Vec<f32>> = self
+            .ngram_rows(tokens)
+            .iter()
+            .map(|ids| {
                 let mut e = Vec::with_capacity(c.ple_embed_dim);
-                for ng in 2..=c.ngram_size {
-                    let mut mixed = shifted(i, 0).wrapping_mul(m[0]);
-                    for pos in 1..ng {
-                        mixed ^= shifted(i, pos).wrapping_mul(m[pos]);
-                    }
-                    for hd in 0..c.heads_per_ngram {
-                        let head = (ng - 2) * c.heads_per_ngram + hd;
-                        let id = mixed % self.ngram.head_vocab_sizes[head] + self.ngram.head_offsets[head];
-                        e.extend(self.ngram.row(id)?);
-                    }
+                for &id in ids {
+                    e.extend(self.ngram.row(id)?);
                 }
                 Ok(e)
             })
             .collect::<Result<_>>()?;
+        self.ple_rest(&p, h, hc, tokens.len(), &embeds, hs)
+    }
+
+    fn ple_rest(&self, p: &str, h: usize, hc: usize, n_tok: usize, embeds: &[Vec<f32>], hs: &[Vec<f32>]) -> Result<Vec<Vec<f32>>> {
+        let c = &self.cfg;
         let nk = self.vec(&format!("{p}.norm_key.weight"))?;
         let nq = self.vec(&format!("{p}.norm_query.weight"))?;
         let nc = self.vec(&format!("{p}.norm_conv.weight"))?;
-        let keys = self.dense(&format!("{p}.key_proj.weight"), &embeds)?;
-        let values = self.dense(&format!("{p}.value_proj.weight"), &embeds)?;
+        let keys = self.dense(&format!("{p}.key_proj.weight"), embeds)?;
+        let values = self.dense(&format!("{p}.value_proj.weight"), embeds)?;
         let mut gated = vec![];
         let mut gated_normed = vec![];
-        for t in 0..tokens.len() {
+        for t in 0..n_tok {
             let kn = rmsnorm_1p(&keys[t], &nk, h, c.rms_norm_eps);
             let qn = rmsnorm_1p(&hs[t], &nq, h, c.rms_norm_eps);
             let mut gv = vec![0f32; hc * h];
@@ -400,7 +414,7 @@ impl<'a> Reference<'a> {
         // Dilated causal depthwise conv (kernel k, dilation = ngram_size), then SiLU.
         let (cw, _) = self.ck.f32s(&format!("{p}.conv1d.weight"))?;
         let (k, dil) = (c.ple_conv_kernel_size, c.ngram_size);
-        let out = (0..tokens.len())
+        let out = (0..n_tok)
             .map(|t| {
                 (0..hc * h)
                     .map(|ch| {
@@ -704,6 +718,46 @@ impl<'a> Reference<'a> {
         let a: Vec<Vec<f32>> = g.iter().zip(&u).map(|(g, u)| g.iter().zip(u).map(|(a, b)| silu(*a) * b).collect()).collect();
         self.exl3(&format!("{p}.down_proj"), &a)
     }
+}
+
+/// N-gram table rows of every position. History: `ngram_size - 1` EOS tokens before the sequence, shifts don't cross
+/// an EOS (segments), ids = (t₀·m₀ ⊕ t₋₁·m₁ ⊕ …) mod the head's prime + the head's offset.
+pub fn ngram_rows(c: &Config, table: &NgramTable, tokens: &[u32]) -> Vec<Vec<u64>> {
+    let n_ctx = c.ngram_size - 1;
+    let eos = c.eos_token_id as u64;
+    let hist: Vec<u64> = std::iter::repeat_n(eos, n_ctx).chain(tokens.iter().map(|&t| t as u64)).collect();
+    // Segment start: one past the last EOS strictly before each position.
+    let mut seg_start = vec![0usize; hist.len()];
+    let mut last_eos: isize = -1;
+    for (i, &t) in hist.iter().enumerate() {
+        seg_start[i] = (last_eos + 1) as usize;
+        if t == eos {
+            last_eos = i as isize;
+        }
+    }
+    let shifted = |i: usize, s: usize| -> u64 {
+        if s == 0 {
+            return hist[i];
+        }
+        if i >= s && i - seg_start[i] >= s { hist[i - s] } else { eos }
+    };
+    let m = &table.layer_multipliers;
+    (n_ctx..hist.len())
+        .map(|i| {
+            let mut ids = Vec::with_capacity(n_ctx * c.heads_per_ngram);
+            for ng in 2..=c.ngram_size {
+                let mut mixed = shifted(i, 0).wrapping_mul(m[0]);
+                for pos in 1..ng {
+                    mixed ^= shifted(i, pos).wrapping_mul(m[pos]);
+                }
+                for hd in 0..c.heads_per_ngram {
+                    let head = (ng - 2) * c.heads_per_ngram + hd;
+                    ids.push(mixed % table.head_vocab_sizes[head] + table.head_offsets[head]);
+                }
+            }
+            ids
+        })
+        .collect()
 }
 
 fn inject_into(hs: &mut [Vec<f32>], out: &[Vec<f32>], inject: &[Vec<f32>], h: usize) {
