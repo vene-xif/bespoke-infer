@@ -84,6 +84,9 @@ pub struct Engine<'a> {
     ple_hist: CudaSlice<f32>,
     max_ctx: usize,
     pub pos: usize,
+    /// Per-category wall time (ms) when BESPOKE_PROF is set: synchronizes at category boundaries.
+    pub prof: Option<std::collections::BTreeMap<&'static str, f64>>,
+    prof_t: std::time::Instant,
 }
 
 fn cfg1(n: usize, threads: u32) -> LaunchConfig {
@@ -179,7 +182,21 @@ impl<'a> Engine<'a> {
             ple_hist,
             max_ctx,
             pos: 0,
+            prof: std::env::var("BESPOKE_PROF").ok().map(|_| Default::default()),
+            prof_t: std::time::Instant::now(),
         })
+    }
+
+    /// Charge the time since the last mark to `cat` (no-op unless profiling).
+    fn mark(&mut self, cat: &'static str) -> Result<()> {
+        if self.prof.is_some() {
+            self.gpu.stream.synchronize()?;
+            let now = std::time::Instant::now();
+            let dt = (now - self.prof_t).as_secs_f64() * 1e3;
+            *self.prof.as_mut().unwrap().entry(cat).or_default() += dt;
+            self.prof_t = now;
+        }
+        Ok(())
     }
 
     fn d(&self, name: &str) -> Result<&Dense> {
@@ -230,6 +247,7 @@ impl<'a> Engine<'a> {
 
     fn expert(&mut self, name: &str, x: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
         if !self.experts.contains_key(name) {
+            self.mark("moe")?;
             let dev = upload_exl3(self.gpu, &self.ck.exl3(name)?)?;
             self.expert_bytes += dev.trellis.len() * 2;
             self.experts.insert(name.to_owned(), dev);
@@ -240,6 +258,7 @@ impl<'a> Engine<'a> {
                     self.expert_bytes -= e.trellis.len() * 2;
                 }
             }
+            self.mark("expert_upload")?;
         }
         let l = &self.experts[name];
         self.exl3_apply(l, x)
@@ -293,24 +312,33 @@ impl<'a> Engine<'a> {
         let c = self.cfg.clone();
         let hc = c.hc_count;
         let s = self.gpu.stream.clone();
+        self.mark("other")?;
         let emb = self.ck.row_f32(&format!("{P}.embed_tokens.weight"), token as usize)?;
         let mut hs = s.clone_htod(&emb.repeat(hc))?;
+        self.mark("embed")?;
         for l in 0..c.num_hidden_layers {
             if c.ple_layer_ids.contains(&(l + 1)) {
                 self.ple(l, &mut hs, ngram_ids)?;
+                self.mark("ple")?;
             }
             let attn = c.layer_types[l] == "full_attention";
             let (mixed, inj) = self.gated_residual(&format!("{P}.layers.{l}.attn_hyper_connection"), &hs, true)?;
+            self.mark("hc")?;
             let out = if attn { self.attention(l, &mixed)? } else { self.gdn(l, &mixed)? };
+            self.mark(if attn { "attn" } else { "gdn" })?;
             self.inject(&mut hs, &out, inj.as_ref().unwrap())?;
             let (mixed, inj) = self.gated_residual(&format!("{P}.layers.{l}.mlp_hyper_connection"), &hs, true)?;
+            self.mark("hc")?;
             let out = self.moe(l, &mixed)?;
             self.inject(&mut hs, &out, inj.as_ref().unwrap())?;
+            self.mark("moe")?;
         }
         let (mixed, _) = self.gated_residual(&format!("{P}.hyper_connection_mixer"), &hs, false)?;
         let logits = self.lin("lm_head", &mixed)?;
         self.pos += 1;
-        Ok(s.clone_dtoh(&logits)?)
+        let out = s.clone_dtoh(&logits)?;
+        self.mark("head")?;
+        Ok(out)
     }
 
     fn ple(&mut self, l: usize, hs: &mut CudaSlice<f32>, ids: &[u64]) -> Result<()> {

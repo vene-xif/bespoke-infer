@@ -364,6 +364,13 @@ fn gpu_forward(model: PathBuf, ngram: PathBuf, inputs: PathBuf, cases: Vec<Strin
         }
         f.flush()?;
         eprintln!("[{id}] {} tokens in {secs:.1}s ({:.2} t/s), {nonfinite} non-finite", case.token_ids.len(), case.token_ids.len() as f64 / secs);
+        if let Some(p) = &eng.prof {
+            let n = case.token_ids.len() as f64;
+            let total: f64 = p.values().sum();
+            for (k, v) in p {
+                eprintln!("  prof {k:>14}: {:8.2} ms/token  {:5.1} %", v / n, 100.0 * v / total);
+            }
+        }
         manifest_cases.push(json!({"id": id, "logits_file": format!("{id}.f32"), "shape": [positions.len(), cfg.vocab_size],
             "nonfinite_count": nonfinite, "positions": positions}));
         std::fs::write(out.join("manifest.json"), serde_json::to_string_pretty(&json!({"engine": "bespoke gpu (plain kernels)", "cases": manifest_cases}))?)?;
