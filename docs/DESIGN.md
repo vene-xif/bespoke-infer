@@ -47,7 +47,7 @@ Target OS: **Linux only.**
 |---|---|---|
 | `vene` | Swift 1.5 Qwen 3.8 Flash Next (finetune, `ukisai/Swift-1.5-Qwen3.8-Flash-Next`), IQ3_S GSQ-RCO (GGUF), on Strata | **official `Qwen/Qwen3.8-Flash-Next` in EXL3** for the testing period (decided 2026-11-06). Same architecture as Swift 1.5, so a working official bundle carries over to the finetune, possibly with retuning. EXL3 source: `turboderp/Qwen3.8-Flash-Next-exl3` (plain 2.05–6.05 bpw; self-calibrated 1.66–4.18 bpw) |
 | `cherry` | — | **Sage 1.5 35B-A3B** (Qwen 3.6 finetune, MoE) EXL3 4.0 bpw to start (decided 2026-11-06). Qwen 3.8 27B (dense) EXL3 3.0 bpw remains a later option |
-| `aux1` | — | Sage 1.5 35B-A3B EXL3 4.0 bpw |
+| `aux1` | — | Sage 1.5 35B-A3B EXL3 4.0 bpw (`InternScience/Sage-A1.5`; JunkInfer served `jyohukuchan/Sage-A1.5-exl3-4.0bpw`) |
 
 **Quant format direction: EXL3.** It is cheaper to produce than the current GGUF quants.
 
@@ -274,6 +274,8 @@ Assume every automated optimizer will try to game a weak oracle (skip work, expl
 3. **Structural rewrites** (new algorithm, fusion, layout, quant-format kernel, sparse attention). Done by an LLM agent, rarely and deliberately.
 
 **Split:** the LLM writes parameterized templates rarely, and the autotuner turns knobs often. A new model on the same machine or a driver update means re-running the tuner, not calling the LLM.
+
+**Tuning budget (decided 2026-11-06):** a full `bespoke tune` may run **overnight, unattended** (explicitly intended). The target is the **Pareto frontier of value per tuning time**, not the absolute optimum: search the cheapest, highest-yield knobs first, stop a dimension when its marginal gain per hour falls below a threshold, and prefer coarse-then-refine over exhaustive grids. Every run reports where its time went and what each phase bought.
 
 **Measurement discipline:** pin clocks if possible, warm up, take medians, interleave candidates, tune at the power limit actually used (RX 580s are power-limited), cache compiled variants (HIP compiles are slow), and confirm winners end-to-end. On Vulkan backends, specialization constants allow knob tuning without recompiling from source.
 
