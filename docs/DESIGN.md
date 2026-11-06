@@ -251,6 +251,12 @@ Found so far (2026-11-06):
 
 Long-context rows (32k–262k) for sparse attention and KV work will have to be generated in every case.
 
+**Backend quality gate (decided 2026-11-06).** The backend is judged on distribution fidelity against the BF16 references only. Task benchmarks belong to the harness. A bundle passes when, on the reference set (scored with fixed chunking, §4.6):
+- **mean KL ≤ the bar** and **top-1 agreement ≥ the bar**, where the bar is Strata on the official model (§9).
+- **KL p99 ≤ the bar** as well. Mean KL hides rare catastrophic positions: Strata's Swift run had mean 0.18 but p99 2.86.
+
+Any lossy optimization may be a default if the bundle still passes. Also reported, not gating: ΔNLL on the reference text (as RadianceMemory reports), MTP acceptance (a sensitive indirect check, CARRYOVER R4), and at depth a cheap deterministic needle / multi-key retrieval check. Sparse attention and KV tricks can fail retrieval in ways a mean over the last positions underweights. JunkInfer ran a 117k needle test through its API.
+
 Assume every automated optimizer will try to game a weak oracle (skip work, exploit tolerances, be correct only on the test shapes). Make verification adversarial.
 
 ### 5.2 Kernel generation and tuning: three levels
