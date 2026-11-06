@@ -19,6 +19,8 @@ Finish step 1 (`cargo deny`, verify against the card's full-set numbers once dow
 
 ## Requests to the owner
 
+- **Permission: build and run exllamav3 on `vene` as an offline measuring tool** (M0-PLAN O3: per-layer parity dumps on our exact quant). The harness's auto-mode check blocked `git clone` + `pip install -e` of `turboderp-org/exllamav3` as external code (2026-11-06). If you want it, add a Bash permission rule for it, or run `bespoke-infer/tools/setup_exl3.sh` on VENE yourself. Meanwhile O3 is replaced by our own slow Rust CPU reference of each module (ported from the transformers / exllamav3 sources, read only), which is weaker: it shares our reading of the model.
+
 - Re-baseline Strata 0.1.56 on the official model (`gsq-iq3s` pack): W1–W5 + KL run (owner agreed to run it).
 - ~~Reference-logit search~~ done: report on cherry `/mnt/off/30-work/2026-11_kld-reference-datasets/`, folded into DESIGN §5.1 and M0-PLAN §3.
 
