@@ -339,12 +339,15 @@ fn gpu_forward(model: PathBuf, ngram: PathBuf, inputs: PathBuf, cases: Vec<Strin
     let gpu = bespoke_cuda::Gpu::new(0)?;
     let inputs = Inputs::open(&inputs)?;
     std::fs::create_dir_all(&out)?;
+    let t_store = std::time::Instant::now();
+    let store = bespoke_cuda::flashnext::ExpertStore::build(&ck, &cfg)?;
+    eprintln!("expert store: {:.1} GiB pinned in {:.1}s", store.bytes() as f64 / (1u64 << 30) as f64, t_store.elapsed().as_secs_f64());
     let mut manifest_cases = vec![];
     for id in &cases {
         let case = inputs.cases.get(id).ok_or_else(|| anyhow::anyhow!("case {id} not in inputs"))?;
         let t0 = std::time::Instant::now();
         // A fresh engine per case: empty caches and state.
-        let mut eng = bespoke_cuda::flashnext::Engine::new(&gpu, &ck, cfg.clone(), NgramTable::open(&ngram)?, case.token_ids.len() + 8, expert_mib << 20)?;
+        let mut eng = bespoke_cuda::flashnext::Engine::new(&gpu, &ck, &store, cfg.clone(), NgramTable::open(&ngram)?, case.token_ids.len() + 8, expert_mib << 20)?;
         eprintln!("[{id}] engine ready in {:.1}s", t0.elapsed().as_secs_f64());
         let rows = ngram_rows(&cfg, &eng.ngram, &case.token_ids);
         let positions = case.positions();

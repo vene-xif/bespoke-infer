@@ -479,3 +479,111 @@ extern "C" __global__ void ple_conv(const float* __restrict__ gvn, const float* 
     hs[HL - 1] = x;
     out[c] = gv[c] + silu_(acc);
 }
+
+// ------------------------------------------------------------------------------------------------ batched EXL3 (MoE)
+
+// One EXL3 linear, addressed by raw device pointers (VRAM or device-mapped pinned host memory).
+struct Exl3Desc
+{
+    const uint16_t* trellis;
+    const half* suh;
+    const half* svh;
+    int k, n, words, ka, half_k, cb;
+};
+
+// xr[j, :] = H128(x_j ∘ suh_j), x_j = x + j * x_stride (x_stride 0: shared input). grid (k/128, count), 128 thr.
+extern "C" __global__ void batch_rot_in(const Exl3Desc* __restrict__ desc, const float* __restrict__ x, int x_stride,
+                                        float* __restrict__ xr, int xr_stride)
+{
+    __shared__ float s[128];
+    int j = blockIdx.y, t = threadIdx.x, off = blockIdx.x * 128;
+    const Exl3Desc d = desc[j];
+    if (off >= d.k) return;
+    s[t] = x[(size_t) j * x_stride + off + t] * __half2float(d.suh[off + t]);
+    __syncthreads();
+    for (int h = 1; h < 128; h <<= 1)
+    {
+        float a = s[t], b = s[t ^ h];
+        __syncthreads();
+        s[t] = (t & h) ? (b - a) : (a + b);
+        __syncthreads();
+    }
+    xr[(size_t) j * xr_stride + off + t] = s[t] * 0.08838834764831845f;
+}
+
+// part[j, split, n] = sum over this split's k-tiles of xr_j · Ŵ_j. grid (n/16, count, splits), 256 threads.
+extern "C" __global__ void batch_gemv(const Exl3Desc* __restrict__ desc, const float* __restrict__ xr, int xr_stride,
+                                      float* __restrict__ part, int part_stride, int splits)
+{
+    __shared__ float red[256];
+    int j = blockIdx.y, nt = blockIdx.x, split = blockIdx.z, p = threadIdx.x;
+    const Exl3Desc d = desc[j];
+    int tiles_n = d.n / 16, tiles_k = d.k / 16;
+    if (nt >= tiles_n) return;
+    int kt0 = tiles_k * split / splits, kt1 = tiles_k * (split + 1) / splits;
+    int total = d.words * 16;
+    int end = end_bit(p, d.ka, d.half_k) % total;
+    int start = (end + total - 16) % total;
+    int wi = start >> 5, wi2 = (wi + 1) % (d.words >> 1), sh = 48 - (start & 31);
+    int cell = perm_cell(p), r = cell >> 4, c = cell & 15;
+    const float* xj = xr + (size_t) j * xr_stride;
+    float acc = 0.f;
+    for (int kt = kt0; kt < kt1; ++kt)
+    {
+        const uint16_t* tp = d.trellis + ((size_t) kt * tiles_n + nt) * d.words;
+        uint32_t a = (uint32_t) tp[2 * wi] | ((uint32_t) tp[2 * wi + 1] << 16);
+        uint32_t b = (uint32_t) tp[2 * wi2] | ((uint32_t) tp[2 * wi2 + 1] << 16);
+        uint32_t w = (uint32_t) ((((uint64_t) a << 32) | b) >> sh) & 0xffff;
+        acc += __half2float(decode_state(w, d.cb)) * xj[kt * 16 + r];
+    }
+    red[cell] = acc;
+    __syncthreads();
+    if (p < 16)
+    {
+        float s = 0.f;
+        for (int rr = 0; rr < 16; ++rr) s += red[rr * 16 + p];
+        part[((size_t) j * splits + split) * part_stride + nt * 16 + p] = s;
+    }
+}
+
+// y[j, :] = H128(sum_split part[j, split, :]) ∘ svh_j (splits summed in order). grid (n/128, count), 128 threads.
+extern "C" __global__ void batch_rot_out(const Exl3Desc* __restrict__ desc, const float* __restrict__ part, int part_stride,
+                                         int splits, float* __restrict__ y, int y_stride)
+{
+    __shared__ float s[128];
+    int j = blockIdx.y, t = threadIdx.x, off = blockIdx.x * 128;
+    const Exl3Desc d = desc[j];
+    if (off >= d.n) return;
+    float v = 0.f;
+    for (int sp = 0; sp < splits; ++sp) v += part[((size_t) j * splits + sp) * part_stride + off + t];
+    s[t] = v;
+    __syncthreads();
+    for (int h = 1; h < 128; h <<= 1)
+    {
+        float a = s[t], b = s[t ^ h];
+        __syncthreads();
+        s[t] = (t & h) ? (b - a) : (a + b);
+        __syncthreads();
+    }
+    y[(size_t) j * y_stride + off + t] = s[t] * 0.08838834764831845f * __half2float(d.svh[off + t]);
+}
+
+// a[e, i] = silu(y[e, i]) * y[e + ne, i] for gate rows 0..ne-1 and up rows ne..2ne-1.
+extern "C" __global__ void moe_swiglu(const float* __restrict__ y, float* __restrict__ a, int ne, int n)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= ne * n) return;
+    int e = idx / n, i = idx % n;
+    a[idx] = silu_(y[(size_t) e * n + i]) * y[(size_t) (e + ne) * n + i];
+}
+
+// out[i] = sum_{e<nr} w[e] * y[e, i] + sigmoid(*shared_gate) * y[nr, i]  (fixed order).
+extern "C" __global__ void moe_combine(const float* __restrict__ y, const float* __restrict__ w, const float* __restrict__ shared_gate,
+                                       float* __restrict__ out, int nr, int n)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float acc = 0.f;
+    for (int e = 0; e < nr; ++e) acc += w[e] * y[(size_t) e * n + i];
+    out[i] = acc + sigm(*shared_gate) * y[(size_t) nr * n + i];
+}

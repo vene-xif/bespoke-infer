@@ -10,7 +10,7 @@ use cudarc::driver::{CudaFunction, CudaModule, CudaSlice, LaunchConfig, PushKern
 use cudarc::nvrtc::Ptx;
 use half::f16;
 use safetensors::Dtype;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 const P: &str = "model.language_model";
@@ -34,6 +34,146 @@ struct Exl3Dev {
     cb: i32,
 }
 
+/// Device-side descriptor of one EXL3 linear (matches `struct Exl3Desc` in flashnext.cu).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Desc {
+    trellis: u64,
+    suh: u64,
+    svh: u64,
+    k: i32,
+    n: i32,
+    words: i32,
+    ka: i32,
+    half_k: i32,
+    cb: i32,
+}
+
+/// Every routed expert's EXL3 tensors in one pinned, device-mapped host allocation: the GPU reads them over PCIe
+/// (zero-copy) without staging copies.
+pub struct ExpertStore {
+    host: *mut u8,
+    dev: u64,
+    bytes: usize,
+    /// [layer][expert][proj: gate, up, down]
+    descs: Vec<Vec<[Desc; 3]>>,
+}
+
+unsafe impl Send for ExpertStore {}
+unsafe impl Sync for ExpertStore {}
+
+impl Drop for ExpertStore {
+    fn drop(&mut self) {
+        unsafe { cudarc::driver::sys::cuMemFreeHost(self.host as *mut _) };
+    }
+}
+
+impl ExpertStore {
+    pub fn build(ck: &Checkpoint, cfg: &Config) -> Result<ExpertStore> {
+        use rayon::prelude::*;
+        let projs = ["gate_proj", "up_proj", "down_proj"];
+        // Layout pass.
+        let mut items = vec![]; // (layer, expert, proj, name)
+        for l in 0..cfg.num_hidden_layers {
+            for e in 0..cfg.num_experts {
+                for (pi, pn) in projs.iter().enumerate() {
+                    items.push((l, e, pi, format!("{P}.layers.{l}.mlp.experts.{e}.{pn}")));
+                }
+            }
+        }
+        let mut offs = vec![];
+        let mut total = 0usize;
+        let align = |x: usize| x.div_ceil(256) * 256;
+        for (_, _, _, name) in &items {
+            let lin = ck.exl3(name)?;
+            let t = total;
+            let su = align(t + lin.trellis.len() * 2);
+            let sv = align(su + lin.suh.len() * 2);
+            total = align(sv + lin.svh.len() * 2);
+            offs.push((t, su, sv));
+        }
+        let mut host: *mut std::ffi::c_void = std::ptr::null_mut();
+        let flags = cudarc::driver::sys::CU_MEMHOSTALLOC_PORTABLE | cudarc::driver::sys::CU_MEMHOSTALLOC_DEVICEMAP;
+        let r = unsafe { cudarc::driver::sys::cuMemHostAlloc(&mut host, total, flags) };
+        ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "cuMemHostAlloc({total}) failed: {r:?}");
+        let mut dev: u64 = 0;
+        let r = unsafe { cudarc::driver::sys::cuMemHostGetDevicePointer_v2(&mut dev, host, 0) };
+        ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "cuMemHostGetDevicePointer failed: {r:?}");
+        let base = host as usize;
+        // Copy pass, in parallel (disjoint regions).
+        items.par_iter().zip(&offs).try_for_each(|((_, _, _, name), &(t, su, sv))| -> Result<()> {
+            let lin = ck.exl3(name)?;
+            unsafe {
+                std::ptr::copy_nonoverlapping(lin.trellis.as_ptr() as *const u8, (base + t) as *mut u8, lin.trellis.len() * 2);
+                std::ptr::copy_nonoverlapping(lin.suh.as_ptr() as *const u8, (base + su) as *mut u8, lin.suh.len() * 2);
+                std::ptr::copy_nonoverlapping(lin.svh.as_ptr() as *const u8, (base + sv) as *mut u8, lin.svh.len() * 2);
+            }
+            Ok(())
+        })?;
+        let mut descs = vec![vec![[Desc::default(); 3]; cfg.num_experts]; cfg.num_hidden_layers];
+        for ((l, e, pi, name), &(t, su, sv)) in items.iter().zip(&offs) {
+            let lin = ck.exl3(name)?;
+            let (ka, half_k) = bits_args(lin.bits);
+            descs[*l][*e][*pi] = Desc {
+                trellis: dev + t as u64,
+                suh: dev + su as u64,
+                svh: dev + sv as u64,
+                k: lin.in_features as i32,
+                n: lin.out_features as i32,
+                words: lin.bits.words() as i32,
+                ka,
+                half_k,
+                cb: cb_arg(lin.codebook),
+            };
+        }
+        Ok(ExpertStore { host: host as *mut u8, dev, bytes: total, descs })
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+fn bits_args(b: Bits) -> (i32, i32) {
+    match b {
+        Bits::Int(k) => (k as i32, 0),
+        Bits::Half(ka) => (ka as i32, 1),
+    }
+}
+
+fn cb_arg(c: Codebook) -> i32 {
+    match c {
+        Codebook::Plain => 0,
+        Codebook::Mcg => 1,
+        Codebook::Mul1 => 2,
+    }
+}
+
+fn desc_of(gpu: &Gpu, d: &Exl3Dev) -> Desc {
+    use cudarc::driver::DevicePtr;
+    let s = &gpu.stream;
+    Desc {
+        trellis: d.trellis.device_ptr(s).0,
+        suh: d.suh.device_ptr(s).0,
+        svh: d.svh.device_ptr(s).0,
+        k: d.k as i32,
+        n: d.n as i32,
+        words: d.words,
+        ka: d.ka,
+        half_k: d.half_k,
+        cb: d.cb,
+    }
+}
+
+fn desc_bytes(ds: &[Desc]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(ds.len() * std::mem::size_of::<Desc>());
+    for d in ds {
+        // SAFETY: Desc is repr(C) plain data.
+        v.extend_from_slice(unsafe { std::slice::from_raw_parts(d as *const Desc as *const u8, std::mem::size_of::<Desc>()) });
+    }
+    v
+}
+
 struct Kernels {
     gemv_rows: CudaFunction,
     exl3_gemv: CudaFunction,
@@ -54,6 +194,11 @@ struct Kernels {
     route: CudaFunction,
     ple_gate: CudaFunction,
     ple_conv: CudaFunction,
+    b_rot_in: CudaFunction,
+    b_gemv: CudaFunction,
+    b_rot_out: CudaFunction,
+    moe_swiglu: CudaFunction,
+    moe_combine: CudaFunction,
 }
 
 struct LayerState {
@@ -69,6 +214,7 @@ struct LayerState {
 
 pub struct Engine<'a> {
     gpu: &'a Gpu,
+    store: &'a ExpertStore,
     _module: Arc<CudaModule>,
     k: Kernels,
     ck: &'a Checkpoint,
@@ -76,10 +222,8 @@ pub struct Engine<'a> {
     pub ngram: NgramTable,
     dense: HashMap<String, Dense>,
     exl3: HashMap<String, Exl3Dev>,
-    experts: HashMap<String, Exl3Dev>,
-    expert_order: VecDeque<String>,
-    expert_budget: usize,
-    expert_bytes: usize,
+    /// Reserved for the VRAM expert cache (not used yet: all experts are read zero-copy from the store).
+    _expert_budget: usize,
     layers: Vec<LayerState>,
     ple_hist: CudaSlice<f32>,
     max_ctx: usize,
@@ -98,7 +242,15 @@ fn grid(blocks: usize, threads: u32, smem: u32) -> LaunchConfig {
 }
 
 impl<'a> Engine<'a> {
-    pub fn new(gpu: &'a Gpu, ck: &'a Checkpoint, cfg: Config, ngram: NgramTable, max_ctx: usize, expert_budget: usize) -> Result<Self> {
+    pub fn new(
+        gpu: &'a Gpu,
+        ck: &'a Checkpoint,
+        store: &'a ExpertStore,
+        cfg: Config,
+        ngram: NgramTable,
+        max_ctx: usize,
+        expert_budget: usize,
+    ) -> Result<Self> {
         let module = gpu.ctx.load_module(Ptx::from_binary(cubins::FLASHNEXT.to_vec()))?;
         let f = |n: &str| module.load_function(n);
         let k = Kernels {
@@ -121,6 +273,11 @@ impl<'a> Engine<'a> {
             route: f("route_topk")?,
             ple_gate: f("ple_gate")?,
             ple_conv: f("ple_conv")?,
+            b_rot_in: f("batch_rot_in")?,
+            b_gemv: f("batch_gemv")?,
+            b_rot_out: f("batch_rot_out")?,
+            moe_swiglu: f("moe_swiglu")?,
+            moe_combine: f("moe_combine")?,
         };
         let s = &gpu.stream;
         let mut dense = HashMap::new();
@@ -167,6 +324,7 @@ impl<'a> Engine<'a> {
         let ple_hist = s.alloc_zeros::<f32>(cfg.hc_count * cfg.hidden_size * (cfg.ple_conv_kernel_size - 1) * cfg.ngram_size)?;
         Ok(Engine {
             gpu,
+            store,
             _module: module,
             k,
             ck,
@@ -174,10 +332,7 @@ impl<'a> Engine<'a> {
             ngram,
             dense,
             exl3,
-            experts: HashMap::new(),
-            expert_order: VecDeque::new(),
-            expert_budget,
-            expert_bytes: 0,
+            _expert_budget: expert_budget,
             layers,
             ple_hist,
             max_ctx,
@@ -242,25 +397,6 @@ impl<'a> Engine<'a> {
 
     fn lin(&self, name: &str, x: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
         let l = self.exl3.get(name).ok_or_else(|| anyhow!("exl3 {name} not loaded"))?;
-        self.exl3_apply(l, x)
-    }
-
-    fn expert(&mut self, name: &str, x: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
-        if !self.experts.contains_key(name) {
-            self.mark("moe")?;
-            let dev = upload_exl3(self.gpu, &self.ck.exl3(name)?)?;
-            self.expert_bytes += dev.trellis.len() * 2;
-            self.experts.insert(name.to_owned(), dev);
-            self.expert_order.push_back(name.to_owned());
-            while self.expert_bytes > self.expert_budget {
-                let old = self.expert_order.pop_front().unwrap();
-                if let Some(e) = self.experts.remove(&old) {
-                    self.expert_bytes -= e.trellis.len() * 2;
-                }
-            }
-            self.mark("expert_upload")?;
-        }
-        let l = &self.experts[name];
         self.exl3_apply(l, x)
     }
 
@@ -492,50 +628,98 @@ impl<'a> Engine<'a> {
         let p = format!("{P}.layers.{l}.mlp");
         let s = self.gpu.stream.clone();
         let logits = self.gemv(&format!("{p}.gate.weight"), x)?;
-        let mut idx = s.alloc_zeros::<i32>(c.num_experts_per_tok)?;
-        let mut wts = s.alloc_zeros::<f32>(c.num_experts_per_tok)?;
-        let (n, k) = (c.num_experts as i32, c.num_experts_per_tok as i32);
+        let nr = c.num_experts_per_tok;
+        let mut idx = s.alloc_zeros::<i32>(nr)?;
+        let mut wts = s.alloc_zeros::<f32>(nr)?;
+        let (n, k) = (c.num_experts as i32, nr as i32);
         {
             let mut b = s.launch_builder(&self.k.route);
             b.arg(&logits).arg(&n).arg(&k).arg(&mut idx).arg(&mut wts);
             unsafe { b.launch(grid(1, 512, 0))? };
         }
         let idx = s.clone_dtoh(&idx)?;
-        let wts = s.clone_dtoh(&wts)?;
-        let mut out = s.alloc_zeros::<f32>(c.hidden_size)?;
-        let hi = c.hidden_size as i32;
-        let null: u64 = 0;
-        for (e, w) in idx.iter().zip(&wts) {
-            let y = self.swiglu_expert(&format!("{p}.experts.{e}"), x, true)?;
-            let mut b = s.launch_builder(&self.k.axpy_gated);
-            b.arg(&mut out).arg(&y).arg(&hi).arg(w).arg(&null);
-            unsafe { b.launch(cfg1(c.hidden_size, 256))? };
+        let sh = |pn: &str| -> Result<Desc> {
+            let d = self.exl3.get(&format!("{p}.shared_expert.{pn}")).ok_or_else(|| anyhow!("shared expert {pn}"))?;
+            Ok(desc_of(self.gpu, d))
+        };
+        let lay = &self.store.descs[l];
+        // gate rows 0..=nr (routed, then shared), up rows nr+1..=2nr+1, then down rows 0..=nr.
+        let mut gu: Vec<Desc> = idx.iter().map(|&e| lay[e as usize][0]).collect();
+        gu.push(sh("gate_proj")?);
+        gu.extend(idx.iter().map(|&e| lay[e as usize][1]));
+        gu.push(sh("up_proj")?);
+        let mut dn: Vec<Desc> = idx.iter().map(|&e| lay[e as usize][2]).collect();
+        dn.push(sh("down_proj")?);
+        let ne = nr + 1;
+        let (h, inter) = (c.hidden_size, c.moe_intermediate_size);
+        let gu_dev = s.clone_htod(&desc_bytes(&gu))?;
+        let dn_dev = s.clone_htod(&desc_bytes(&dn))?;
+        let splits = 4i32;
+        // gate / up
+        let mut xr = s.alloc_zeros::<f32>(2 * ne * h)?;
+        let (zero, hi) = (0i32, h as i32);
+        {
+            let mut b = s.launch_builder(&self.k.b_rot_in);
+            b.arg(&gu_dev).arg(x).arg(&zero).arg(&mut xr).arg(&hi);
+            let cfg = LaunchConfig { grid_dim: ((h / 128) as u32, (2 * ne) as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+            unsafe { b.launch(cfg)? };
         }
-        let y = self.swiglu_expert(&format!("{p}.shared_expert"), x, false)?;
+        let mut part = s.alloc_zeros::<f32>(2 * ne * splits as usize * inter)?;
+        let ii = inter as i32;
+        {
+            let mut b = s.launch_builder(&self.k.b_gemv);
+            b.arg(&gu_dev).arg(&xr).arg(&hi).arg(&mut part).arg(&ii).arg(&splits);
+            let cfg = LaunchConfig { grid_dim: ((inter / 16) as u32, (2 * ne) as u32, splits as u32), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            unsafe { b.launch(cfg)? };
+        }
+        let mut y = s.alloc_zeros::<f32>(2 * ne * inter)?;
+        {
+            let mut b = s.launch_builder(&self.k.b_rot_out);
+            b.arg(&gu_dev).arg(&part).arg(&ii).arg(&splits).arg(&mut y).arg(&ii);
+            let cfg = LaunchConfig { grid_dim: ((inter / 128) as u32, (2 * ne) as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+            unsafe { b.launch(cfg)? };
+        }
+        let mut a = s.alloc_zeros::<f32>(ne * inter)?;
+        let nei = ne as i32;
+        {
+            let mut b = s.launch_builder(&self.k.moe_swiglu);
+            b.arg(&y).arg(&mut a).arg(&nei).arg(&ii);
+            unsafe { b.launch(cfg1(ne * inter, 256))? };
+        }
+        // down
+        let mut ar = s.alloc_zeros::<f32>(ne * inter)?;
+        {
+            let mut b = s.launch_builder(&self.k.b_rot_in);
+            b.arg(&dn_dev).arg(&a).arg(&ii).arg(&mut ar).arg(&ii);
+            let cfg = LaunchConfig { grid_dim: ((inter / 128) as u32, ne as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+            unsafe { b.launch(cfg)? };
+        }
+        let one = 1i32;
+        let mut part2 = s.alloc_zeros::<f32>(ne * h)?;
+        {
+            let mut b = s.launch_builder(&self.k.b_gemv);
+            b.arg(&dn_dev).arg(&ar).arg(&ii).arg(&mut part2).arg(&hi).arg(&one);
+            let cfg = LaunchConfig { grid_dim: ((h / 16) as u32, ne as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            unsafe { b.launch(cfg)? };
+        }
+        let mut yd = s.alloc_zeros::<f32>(ne * h)?;
+        {
+            let mut b = s.launch_builder(&self.k.b_rot_out);
+            b.arg(&dn_dev).arg(&part2).arg(&hi).arg(&one).arg(&mut yd).arg(&hi);
+            let cfg = LaunchConfig { grid_dim: ((h / 128) as u32, ne as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+            unsafe { b.launch(cfg)? };
+        }
         let g = self.gemv(&format!("{p}.shared_expert_gate.weight"), x)?;
-        let one = 1.0f32;
-        let mut b = s.launch_builder(&self.k.axpy_gated);
-        b.arg(&mut out).arg(&y).arg(&hi).arg(&one).arg(&g);
-        unsafe { b.launch(cfg1(c.hidden_size, 256))? };
+        let mut out = s.alloc_zeros::<f32>(h)?;
+        let nri = nr as i32;
+        {
+            let mut b = s.launch_builder(&self.k.moe_combine);
+            b.arg(&yd).arg(&wts).arg(&g).arg(&mut out).arg(&nri).arg(&hi);
+            unsafe { b.launch(cfg1(h, 256))? };
+        }
         Ok(out)
     }
 
-    fn swiglu_expert(&mut self, p: &str, x: &CudaSlice<f32>, routed: bool) -> Result<CudaSlice<f32>> {
-        let (g, u) = if routed {
-            (self.expert(&format!("{p}.gate_proj"), x)?, self.expert(&format!("{p}.up_proj"), x)?)
-        } else {
-            (self.lin(&format!("{p}.gate_proj"), x)?, self.lin(&format!("{p}.up_proj"), x)?)
-        };
-        let s = self.gpu.stream.clone();
-        let mut a = s.alloc_zeros::<f32>(g.len())?;
-        let n = g.len() as i32;
-        {
-            let mut b = s.launch_builder(&self.k.swiglu);
-            b.arg(&g).arg(&u).arg(&mut a).arg(&n);
-            unsafe { b.launch(cfg1(g.len(), 256))? };
-        }
-        if routed { self.expert(&format!("{p}.down_proj"), &a) } else { self.lin(&format!("{p}.down_proj"), &a) }
-    }
 }
 
 fn dget<'m>(dense: &'m HashMap<String, Dense>, name: &str) -> Result<&'m Dense> {
@@ -550,15 +734,8 @@ fn ck_u16(ck: &Checkpoint, name: &str) -> Result<Vec<u16>> {
 
 fn upload_exl3(gpu: &Gpu, lin: &Linear) -> Result<Exl3Dev> {
     let s = &gpu.stream;
-    let (ka, half_k) = match lin.bits {
-        Bits::Int(k) => (k as i32, 0),
-        Bits::Half(ka) => (ka as i32, 1),
-    };
-    let cb = match lin.codebook {
-        Codebook::Plain => 0,
-        Codebook::Mcg => 1,
-        Codebook::Mul1 => 2,
-    };
+    let (ka, half_k) = bits_args(lin.bits);
+    let cb = cb_arg(lin.codebook);
     Ok(Exl3Dev {
         trellis: s.clone_htod(&lin.trellis[..])?,
         suh: s.clone_htod(&lin.suh[..])?,
