@@ -8,5 +8,5 @@ version.workspace = true
 [dependencies]
 anyhow.workspace = true
 bespoke-exl3 = { path = "../exl3" }
-cudarc = { version = "0.19", default-features = false, features = ["driver", "nvrtc", "cuda-13020", "dynamic-loading", "std"] }
+cudarc = { version = "0.19", default-features = false, features = ["driver", "nvrtc", "cuda-13020", "dynamic-loading", "std", "f16"] }
 half.workspace = true
