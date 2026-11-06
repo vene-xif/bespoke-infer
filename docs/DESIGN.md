@@ -454,6 +454,12 @@ The owner watches but ideally doesn't intervene. Standing permissions on `vene`,
 - reboot `vene` to recover a hung GPU (Xid 79). Strata stays stopped afterwards;
 - stop GPU users that hold VRAM during benchmarks (`strata.service`, llama-swap, ollama) and leave them stopped. The owner restarts them.
 
+On `cherry` and `aux1` (once work reaches them), also without asking:
+- use `cherry`'s RX 6900 XT for Vulkan development and benchmarks. It's shared with an ASR service, so check what's running first;
+- stop `junkinfer.service` on `aux1` to use both RX 580s, and leave it stopped;
+- remote-reboot `aux1` to recover a hung Polaris GPU. A card that fails to enumerate after a hang needs a cold power cycle by the owner (JunkInfer experience);
+- install rustup, the Vulkan SDK / shader tools and apt build deps (sudo) on either machine.
+
 ## 10. Open questions
 
 **Order (rewritten 2026-11-06; the detailed M0 plan with module SPECs supersedes this outline when written):**
@@ -472,6 +478,12 @@ The owner watches but ideally doesn't intervene. Standing permissions on `vene`,
 - download model and reference files needed for bundles, to `/mnt/chonker`;
 - reboot `vene` to recover a hung GPU (Xid 79). Strata stays stopped afterwards;
 - stop GPU users that hold VRAM during benchmarks (`strata.service`, llama-swap, ollama) and leave them stopped. The owner restarts them.
+
+On `cherry` and `aux1` (once work reaches them), also without asking:
+- use `cherry`'s RX 6900 XT for Vulkan development and benchmarks. It's shared with an ASR service, so check what's running first;
+- stop `junkinfer.service` on `aux1` to use both RX 580s, and leave it stopped;
+- remote-reboot `aux1` to recover a hung Polaris GPU. A card that fails to enumerate after a hang needs a cold power cycle by the owner (JunkInfer experience);
+- install rustup, the Vulkan SDK / shader tools and apt build deps (sudo) on either machine.
 
 ## 10. Open questions
 
