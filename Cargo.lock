@@ -87,6 +87,7 @@ dependencies = [
  "bespoke-model",
  "cudarc",
  "half",
+ "rayon",
  "safetensors",
 ]
 
