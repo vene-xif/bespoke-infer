@@ -467,6 +467,8 @@ On `cherry` and `aux1` (once work reaches them), also without asking:
 - **Work that needs the owner's accounts** (e.g. generating references on Colab): prepare everything (scripts, notebooks, exact instructions) so the owner only has to run it, and put the request in STATUS.md.
 - **Ordering of work:** biggest measured value for least effort first. Quick, confirmable wins come before large items (the rule JunkInfer worked under).
 
+**Cutover (decided 2026-11-06):** once the `vene` bundle beats Strata by ≥ 20 % on every row (at the quality bar), install `bespoke serve` as `vene`'s boot service in place of `strata.service`, with no need to ask. The owner doesn't use Flash Next on `vene` while development is ongoing. Keep `strata.service` installed but disabled, so it can be switched back.
+
 **Reporting (decided 2026-11-06):** a live `docs/STATUS.md` in the repo holds the current state, latest numbers (before → after), what's running, the next step, open requests to the owner, and changed decisions. It's updated and pushed at every meaningful step. No notifications.
 
 ## 10. Open questions
