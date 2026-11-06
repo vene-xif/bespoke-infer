@@ -215,6 +215,21 @@ A server flag picks the policy when a long prompt arrives while other streams ar
 - **`wait` (default):** decoding streams keep their full speed, and the new prompt's prefill waits until they finish.
 - **`interleave`:** prefill chunks alternate with decode steps (RadianceMemory's prefill-interleave). Decoding stays usable at the cost of prompt throughput: Radiance measured a decoding session at 12 → 42 t/s while prompt throughput halved (3,534 → 1,758 t/s).
 
+### 4.7 Runtime adapters (LoRA), switchable on demand (decided 2026-11-06)
+
+The served backend loads **one base quant per bundle plus any number of small low-rank adapters**, switched at runtime: per request, by `model` name (e.g. `flash-next`, `flash-next+heretic`, `flash-next+cyber-frost`), with no reload. Variants are kept as adapters instead of extra 60–100 GB checkpoints.
+
+- **Mechanism:** a low-rank side path `y = Wx + B(Ax)` at the adapted sublayers. Base weights are never modified or merged. Adapters are applied in the specialist modules (fused where possible), and an unadapted request pays nothing. Requests with different adapters in one batch each get their own side path. Determinism (§4.6) holds per adapter.
+- **Abliteration is a rank-1 adapter:** `W' = W − b(aW)` is `B = −b`, `A = aᵀW`.
+- **Experts:** adapting MoE experts multiplies the adapter size by the number of experts touched. Prefer adapters on the dense / shared-expert / output-projection sublayers, and measure before adapting all routed experts.
+- **Gate per adapter:** KL and top-1 vs the adapter's own target model (the full finetune's BF16 references where they exist), plus base-bundle regression = 0 with the adapter off.
+- **Adapters are bundle entries** (text manifest: name, source, rank, sublayers, hash, eval results), files referenced by hash.
+- **MTP:** the draft head stays the base model's. Draft acceptance per adapter is measured and reported.
+
+**Adapters planned for `vene`:**
+1. **heretic** (abliterated official Flash Next): rank 1 on 36 sublayers, recovered from `jeffpeng3/Qwen3.8-Flash-Next-exl3-3.05bpw-heretic` vs `turboderp/…:3.05bpw_h5_ng5` (§9a).
+2. **CYBER-FROST-3.8** (`Blackfrost-AI/CYBER-FROST-3.8-BF16`, base `Qwen/Qwen3.8-Flash-Next`, security-domain finetune). Its card describes "security-domain fine-tuning followed by a full BF16 merge", so the delta is plausibly low-rank. **Extract a LoRA:** per tensor, SVD of (CYBER-FROST BF16 − official BF16), rank chosen per tensor by retained energy and then by measured KL. Streamed shard by shard, so neither ~360 GB checkpoint has to sit on disk whole (`/mnt/chonker` has ~568 GB free). Quality bar: its published EXL3 (`vcruz305/CYBER-FROST-3.8-EXL3-SAGE-3.87bpw`, 97.7 GiB) scores held-out KL 0.0264 / top-1 93.89 % vs its BF16. Our base + adapter should match that. Note: "SAGE" there is the name of a quantization method, unrelated to the Sage-A1.5 model. Its card says the embedded MTP head predates the final training stage, so the base model's MTP head should serve it equally well.
+
 ### 4.6 Determinism (decided 2026-11-06)
 
 **A fixed seed reproduces the exact same output**, wherever that costs little. It's mainly a testing aid. Concretely, a row's numbers must not depend on:
@@ -474,7 +489,7 @@ On `cherry` and `aux1` (once work reaches them), also without asking:
 Prior art: `jeffpeng3/Qwen3.8-Flash-Next-exl3-3.05bpw-heretic`, made with Heretic run directly on turboderp's 3.05 bpw EXL3. Refusals went 70 → 5 per 100, with first-token KL 0.022 vs the original on harmless prompts. The abliteration is a rank-1 edit `W' = W − b(aW)` folded into **36 sublayers**: the 10 attention / Gated DeltaNet output projections and 26 MoE block outputs, shared expert included. It only exists at 3.05 bpw, and our pinned quant is 3.68.
 
 Plan (agent's choice; the owner may veto):
-1. **Preferred: abliteration as a runtime toggle, weights untouched.** Recover each sublayer's rank-1 edit (`a`, `b`) by diffing the dequantized heretic 3.05 weights against turboderp's 3.05 (both public, same base). Then apply `h' = h − b(a·h)` at those 36 points in our engine, on the pinned 3.68 quant. That's one tiny projection per sublayer, so it's switchable per server flag or even per request, with no second 62 GB quant. It's gated like any toggle: KL vs the plain bundle on harmless prompts (≈ 0.02 expected), plus a refusal-rate check.
+1. **Preferred: abliteration as a runtime rank-1 adapter (§4.7), weights untouched.** Recover each sublayer's rank-1 edit (`a`, `b`) by diffing the dequantized heretic 3.05 weights against turboderp's 3.05 (both public, same base). Then apply `h' = h − b(a·h)` at those 36 points in our engine, on the pinned 3.68 quant. That's one tiny projection per sublayer, so it's switchable per server flag or even per request, with no second 62 GB quant. It's gated like any toggle: KL vs the plain bundle on harmless prompts (≈ 0.02 expected), plus a refusal-rate check.
 2. **Fallback:** if the edit can't be recovered cleanly, re-derive it by running Heretic itself as an external tool (AGPL-3.0: used as a program, never copied into our code), or requantize the 36 edited sublayers into a 3.68 heretic quant.
 
 **Reporting (decided 2026-11-06):** a live `docs/STATUS.md` in the repo holds the current state, latest numbers (before → after), what's running, the next step, open requests to the owner, and changed decisions. It's updated and pushed at every meaningful step. No notifications.
@@ -486,9 +501,11 @@ Plan (agent's choice; the owner may veto):
 2. **M0 on `vene`:** Rust scaffold (CUDA runtime, EXL3 loader, tokenizer, templates, server, sampler) plus the Flash-Next specialist modules (QSA attention, Gated DeltaNet, MoE with experts in RAM, n-gram/PLE table from NVMe), with prefix caching. Gate: correct vs references, ≥ 50 / ≥ 500 t/s.
 3. **Factory MVP:** `bespoke ingest / tune / eval / serve`, autotuner + roofline reporting, the ledger, text bundles.
 4. **Toward Strata + 20 %:** MTP with a pruned draft vocabulary, backend sampling and grammar, RAM/disk prompt cache tiers, per-layer KV recipes (autoquant), window residency, YaRN 512k, vision.
-5. **Other machines:** `cherry` (Sage 1.5, Vulkan), then `aux1` (Sage 1.5, two RX 580s).
-6. **Harness** (deferred): eval suite from real failures, tuning mode.
-7. Later: non-prefix KV reuse, own quants if warranted, the tiny-model mutator.
+5. **Runtime LoRA adapters** (§4.7) on `vene`: heretic, then CYBER-FROST.
+6. **`aux1`** (Sage 1.5, two RX 580s, Vulkan). **Bar: equal to or better than JunkInfer** on its own measurements (decode 47.4 / 62.8 / 55.3 t/s on rewrite / story / explain with TP2 + MTP; prefill ~537 t/s at 6.8k, ~290 t/s at 151k; 100 W cap), at equal or better KL. JunkInfer is already well optimized, so this is expected to take a while.
+7. **`cherry`** (Sage 1.5, RX 6900 XT, Vulkan), **last**. First measure a baseline (the best available existing engine for Sage on this card), then **beat it by 100 %** (2× on every measure) at equal or better KL. There's a lot of unused headroom on this card.
+8. **Harness** (deferred): eval suite from real failures, tuning mode.
+9. Later: non-prefix KV reuse, own quants if warranted, the tiny-model mutator.
 
 ## 9a. Working agreement for autonomous development (decided 2026-11-06)
 
