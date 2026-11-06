@@ -58,7 +58,7 @@ enum Cmd {
         #[arg(long)]
         out: PathBuf,
         /// VRAM budget for cached experts, MiB.
-        #[arg(long, default_value_t = 12000)]
+        #[arg(long, default_value_t = 1 << 20)]
         expert_mib: usize,
     },
     /// List the n-gram table rows the given cases need (for tools/fetch_ngram_rows.py).
@@ -367,6 +367,8 @@ fn gpu_forward(model: PathBuf, ngram: PathBuf, inputs: PathBuf, cases: Vec<Strin
         }
         f.flush()?;
         eprintln!("[{id}] {} tokens in {secs:.1}s ({:.2} t/s), {nonfinite} non-finite", case.token_ids.len(), case.token_ids.len() as f64 / secs);
+        let (hits, misses) = eng.cache_stats();
+        eprintln!("[{id}] expert cache hit rate {:.1} % ({hits} hits, {misses} misses)", 100.0 * hits as f64 / (hits + misses).max(1) as f64);
         if let Some(p) = &eng.prof {
             let n = case.token_ids.len() as f64;
             let total: f64 = p.values().sum();

@@ -57,6 +57,10 @@ pub struct ExpertStore {
     bytes: usize,
     /// [layer][expert][proj: gate, up, down]
     descs: Vec<Vec<[Desc; 3]>>,
+    /// [layer][expert]: (byte offset, length) of the expert's three projections, contiguous in the store.
+    ranges: Vec<Vec<(usize, usize)>>,
+    /// Largest expert range (slot size of the VRAM cache).
+    pub max_expert_bytes: usize,
 }
 
 unsafe impl Send for ExpertStore {}
@@ -126,11 +130,108 @@ impl ExpertStore {
                 cb: cb_arg(lin.codebook),
             };
         }
-        Ok(ExpertStore { host: host as *mut u8, dev, bytes: total, descs })
+        let mut ranges = vec![vec![(0usize, 0usize); cfg.num_experts]; cfg.num_hidden_layers];
+        let mut max_expert_bytes = 0;
+        for l in 0..cfg.num_hidden_layers {
+            for e in 0..cfg.num_experts {
+                let i = (l * cfg.num_experts + e) * 3;
+                let start = offs[i].0;
+                let end = if i + 3 < offs.len() { offs[i + 3].0 } else { total };
+                ranges[l][e] = (start, end - start);
+                max_expert_bytes = max_expert_bytes.max(end - start);
+            }
+        }
+        Ok(ExpertStore { host: host as *mut u8, dev, bytes: total, descs, ranges, max_expert_bytes })
     }
 
     pub fn bytes(&self) -> usize {
         self.bytes
+    }
+}
+
+/// VRAM expert cache: fixed-size slots, decayed-frequency eviction (score ← 0.98·score + 1 per use).
+struct ExpertCache {
+    pool: CudaSlice<u8>,
+    pool_dev: u64,
+    slot_bytes: usize,
+    /// slot -> (layer, expert) held
+    owner: Vec<Option<(usize, usize)>>,
+    /// (layer, expert) -> slot
+    map: HashMap<(usize, usize), usize>,
+    score: HashMap<(usize, usize), f32>,
+    pub hits: u64,
+    pub misses: u64,
+}
+
+impl ExpertCache {
+    fn new(gpu: &Gpu, slot_bytes: usize, budget: usize) -> Result<ExpertCache> {
+        use cudarc::driver::DevicePtr;
+        let slots = budget / slot_bytes;
+        ensure!(slots > 32, "expert cache budget too small: {slots} slots");
+        let pool = gpu.stream.alloc_zeros::<u8>(slots * slot_bytes)?;
+        let pool_dev = pool.device_ptr(&gpu.stream).0;
+        Ok(ExpertCache { pool, pool_dev, slot_bytes, owner: vec![None; slots], map: HashMap::new(), score: HashMap::new(), hits: 0, misses: 0 })
+    }
+
+    pub fn slots(&self) -> usize {
+        self.owner.len()
+    }
+
+    /// Make the layer's selected experts resident (copying misses on `stream`), return their VRAM descriptors.
+    fn fetch(&mut self, gpu: &Gpu, store: &ExpertStore, l: usize, experts: &[i32]) -> Result<Vec<[Desc; 3]>> {
+        for v in self.score.values_mut() {
+            *v *= 0.98;
+        }
+        let mut out = vec![];
+        let in_use: Vec<(usize, usize)> = experts.iter().map(|&e| (l, e as usize)).collect();
+        for &key in &in_use {
+            *self.score.entry(key).or_default() += 1.0;
+            let slot = match self.map.get(&key) {
+                Some(&s) => {
+                    self.hits += 1;
+                    s
+                }
+                None => {
+                    self.misses += 1;
+                    let slot = match self.owner.iter().position(|o| o.is_none()) {
+                        Some(s) => s,
+                        None => {
+                            // Evict the lowest-score resident expert that this layer doesn't need now.
+                            let (s, _) = self
+                                .owner
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, o)| !in_use.contains(&o.unwrap()))
+                                .map(|(s, o)| (s, self.score.get(&o.unwrap()).copied().unwrap_or(0.0)))
+                                .fold((usize::MAX, f32::MAX), |a, b| if b.1 < a.1 { b } else { a });
+                            let old = self.owner[s].unwrap();
+                            self.map.remove(&old);
+                            s
+                        }
+                    };
+                    let (off, len) = store.ranges[l][key.1];
+                    let dst = self.pool_dev + (slot * self.slot_bytes) as u64;
+                    let src = unsafe { store.host.add(off) } as *const std::ffi::c_void;
+                    let r = unsafe { cudarc::driver::sys::cuMemcpyHtoDAsync_v2(dst, src, len, gpu.stream.cu_stream()) };
+                    ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "expert copy failed: {r:?}");
+                    self.owner[slot] = Some(key);
+                    self.map.insert(key, slot);
+                    slot
+                }
+            };
+            // Re-base the store descriptors onto the slot.
+            let (off, _) = store.ranges[l][key.1];
+            let base_store = store.dev + off as u64;
+            let base_slot = self.pool_dev + (slot * self.slot_bytes) as u64;
+            let mut d = store.descs[l][key.1];
+            for p in &mut d {
+                p.trellis = p.trellis - base_store + base_slot;
+                p.suh = p.suh - base_store + base_slot;
+                p.svh = p.svh - base_store + base_slot;
+            }
+            out.push(d);
+        }
+        Ok(out)
     }
 }
 
@@ -222,8 +323,7 @@ pub struct Engine<'a> {
     pub ngram: NgramTable,
     dense: HashMap<String, Dense>,
     exl3: HashMap<String, Exl3Dev>,
-    /// Reserved for the VRAM expert cache (not used yet: all experts are read zero-copy from the store).
-    _expert_budget: usize,
+    cache: ExpertCache,
     layers: Vec<LayerState>,
     ple_hist: CudaSlice<f32>,
     max_ctx: usize,
@@ -242,6 +342,10 @@ fn grid(blocks: usize, threads: u32, smem: u32) -> LaunchConfig {
 }
 
 impl<'a> Engine<'a> {
+    pub fn cache_stats(&self) -> (u64, u64) {
+        (self.cache.hits, self.cache.misses)
+    }
+
     pub fn new(
         gpu: &'a Gpu,
         ck: &'a Checkpoint,
@@ -321,6 +425,12 @@ impl<'a> Engine<'a> {
                 block_keys: attn.then(|| s.alloc_zeros::<f32>(max_ctx / cfg.indexer_compress_ratio * cfg.indexer_head_dim + 1)).transpose()?,
             });
         }
+        // Expert cache: whatever VRAM is left after weights and state, minus a margin.
+        let (free, _) = cudarc::driver::result::mem_get_info()?;
+        let margin = 1536usize << 20;
+        let budget = expert_budget.min(free.saturating_sub(margin));
+        let cache = ExpertCache::new(gpu, store.max_expert_bytes, budget)?;
+        eprintln!("expert cache: {} slots of {:.2} MiB ({:.1} GiB)", cache.slots(), store.max_expert_bytes as f64 / 1048576.0, (cache.slots() * store.max_expert_bytes) as f64 / (1u64 << 30) as f64);
         let ple_hist = s.alloc_zeros::<f32>(cfg.hc_count * cfg.hidden_size * (cfg.ple_conv_kernel_size - 1) * cfg.ngram_size)?;
         Ok(Engine {
             gpu,
@@ -332,7 +442,7 @@ impl<'a> Engine<'a> {
             ngram,
             dense,
             exl3,
-            _expert_budget: expert_budget,
+            cache,
             layers,
             ple_hist,
             max_ctx,
@@ -642,14 +752,15 @@ impl<'a> Engine<'a> {
             let d = self.exl3.get(&format!("{p}.shared_expert.{pn}")).ok_or_else(|| anyhow!("shared expert {pn}"))?;
             Ok(desc_of(self.gpu, d))
         };
-        let lay = &self.store.descs[l];
+        let (sg, su, sd) = (sh("gate_proj")?, sh("up_proj")?, sh("down_proj")?);
+        let lay = self.cache.fetch(self.gpu, self.store, l, &idx)?;
         // gate rows 0..=nr (routed, then shared), up rows nr+1..=2nr+1, then down rows 0..=nr.
-        let mut gu: Vec<Desc> = idx.iter().map(|&e| lay[e as usize][0]).collect();
-        gu.push(sh("gate_proj")?);
-        gu.extend(idx.iter().map(|&e| lay[e as usize][1]));
-        gu.push(sh("up_proj")?);
-        let mut dn: Vec<Desc> = idx.iter().map(|&e| lay[e as usize][2]).collect();
-        dn.push(sh("down_proj")?);
+        let mut gu: Vec<Desc> = lay.iter().map(|d| d[0]).collect();
+        gu.push(sg);
+        gu.extend(lay.iter().map(|d| d[1]));
+        gu.push(su);
+        let mut dn: Vec<Desc> = lay.iter().map(|d| d[2]).collect();
+        dn.push(sd);
         let ne = nr + 1;
         let (h, inter) = (c.hidden_size, c.moe_intermediate_size);
         let gu_dev = s.clone_htod(&desc_bytes(&gu))?;
