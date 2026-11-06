@@ -929,6 +929,12 @@ impl<'a> Engine<'a> {
 
 }
 
+/// An uninitialized device buffer from the stream-ordered pool (every temporary here is fully written before use).
+fn tmp<T: cudarc::driver::DeviceRepr>(stream: &Arc<cudarc::driver::CudaStream>, n: usize) -> Result<CudaSlice<T>> {
+    // SAFETY: callers write every element before reading it.
+    Ok(unsafe { stream.alloc::<T>(n)? })
+}
+
 fn dget<'m>(dense: &'m HashMap<String, Dense>, name: &str) -> Result<&'m Dense> {
     dense.get(name).ok_or_else(|| anyhow!("dense tensor {name} not loaded"))
 }
