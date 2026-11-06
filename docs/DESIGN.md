@@ -200,7 +200,7 @@ The vision tower is part of the model's architecture graph (§4.2) and needs its
 - **Client cache hints** (pin / persist / evict, §7) override the policy.
 - Replay logged real session traces through a cache simulator to compare policies before changing the default (as JunkInfer did for its expert cache).
 
-### 4.5c Traffic recording (decided 2026-11-06)
+### 4.5b Traffic recording (decided 2026-11-06)
 
 Behind a flag, the server records real traffic to disk: requests and responses (as rendered tokens and as text), sampler settings, and per-token routing traces (expert ids and weights per layer). This feeds per-model MTP draft vocabularies (§4.4), expert-cache simulation and placement, and the eval suite built from real failures (§6.3).
 
@@ -209,7 +209,7 @@ Behind a flag, the server records real traffic to disk: requests and responses (
 - **Size cap: 5 GB by default**, oldest first. Configurable. Routing traces dominate: roughly 48 layers × top-k ids and weights ≈ 1–2 KB per token, so 5 GB holds a few million tokens.
 - Stored locally only, never sent anywhere.
 
-### 4.5b Prefill vs decode scheduling (decided 2026-11-06)
+### 4.5c Prefill vs decode scheduling (decided 2026-11-06)
 
 A server flag picks the policy when a long prompt arrives while other streams are decoding:
 - **`wait` (default):** decoding streams keep their full speed, and the new prompt's prefill waits until they finish.
@@ -274,7 +274,7 @@ Long-context rows (32k–262k) for sparse attention and KV work will have to be 
 
 **Tune / held-out split (decided 2026-11-06).** Optimizing all of these on one set overfits. Every search (KV autoquant, toggle search, anything that changes numerics) sees only the **tune split**. Bundles are gated on a **held-out split** the search never reads.
 - Split by **case** (document / prompt), never by position. Positions within a case are correlated.
-- The held-out split also differs in **domain**, not just in sample: e.g. tune on prose + code, hold out agent traces, multilingual and long-context rows. Recorded real traffic (§4.5c) is a good source once references can be made for it.
+- The held-out split also differs in **domain**, not just in sample: e.g. tune on prose + code, hold out agent traces, multilingual and long-context rows. Recorded real traffic (§4.5b) is a good source once references can be made for it.
 - **Every look at the held-out split is logged** in the bundle. If a candidate fails held-out, don't iterate against held-out: that turns it into a tune set. Go back to the tune split, or refresh the held-out split with new cases.
 - Both splits must be large enough to resolve the bar. Use paired per-position differences with block-bootstrap intervals (RadianceMemory reached ±0.001).
 - The published Flash-Next set is small (21 cases, 32k positions), so it can't supply both splits alone. More references are needed. Generating Flash-Next BF16 (~360 GB) needs more than one 96 GB GPU, or offloading: open (§10).
