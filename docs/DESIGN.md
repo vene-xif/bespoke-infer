@@ -1,0 +1,394 @@
+# Bespoke — Design Brief
+
+Distilled from the founding design discussion (2026-11-06). This is the reference for architectural decisions. If something here turns out wrong, change this document deliberately rather than drifting away from it in code.
+
+---
+
+## 1. Purpose and scope
+
+Bespoke is a **factory for machine+model-specific LLM inference and agent tooling**, for one user running small-to-medium consumer hardware (three homelab machines with very different configs, e.g. `aux1` with two RX 580s).
+
+Two components:
+
+- **Bespoke-Infer**: an inference backend specialized per (machine, model).
+- **Bespoke-Harness**: a local-first agent harness that tunes its prompts and tool presentation per model.
+
+The thing being built is the **factory**: the oracles, search loops, ledger and bundle format that produce and re-produce specialized artifacts. It is not any single hand-tuned artifact. Doing one specific optimization is what others do; solving the whole category of problem is the point.
+
+**Concurrency is in scope**, at modest levels: subagents, and parallel eval runs during tuning. Large-scale serving is not.
+
+**Concurrency is decided at tuning time, per bundle (2026-11-06).** The aspiration ("holy grail") is one main agent at full context (262k; 512k on `vene`) plus ~4 concurrent subagents. It is a *potential* target, not a requirement. Tuning measures the feasible mixes (main context × subagent count × subagent context × per-stream t/s) and pins the chosen operating point in the bundle.
+
+Rough budget for Sage (10 attention layers × 2 KV heads × 256 dims; 30 Gated DeltaNet layers):
+- KV per token: 20 KiB f16, 10.6 KiB q8_0, 8.1 KiB KVarN-6. Main agent at 262k: 2.85 GB q8_0, 2.18 GB KVarN-6. Four subagents at 32k each: 1.4 / 1.1 GB.
+- Recurrent (GDN) state: ~63 MB **per sequence**, f32.
+- On `aux1` and `cherry`, every byte of KV comes out of the expert cache. In JunkInfer an expert miss costs ~1 MB of PCIe traffic.
+- Batched decode of 5 independent streams touches more distinct experts than 1, with less locality than MTP verify within one stream. On gfx803 + EXL3, expert mat-vecs are ALU-bound per (token, expert): JunkInfer's 1/2/3/4-token steps cost 17 / 25 / 33 / 50 ms. Expect per-stream speed to drop well below the single-stream figure there.
+
+Flash Next on `vene`: ~4.8 GiB of bf16 KV per 200k tokens (RadianceMemory). 512k needs window residency or KV streaming (§4.3) to fit beside the weights in 24 GB.
+
+### 1.1 Machines
+
+Target OS: **Linux only.**
+
+| Machine | GPU(s) | VRAM | CPU | RAM |
+|---|---|---|---|---|
+| `vene` | RTX 3090 | 24 GB | i5-12400F | 128 GB DDR4 |
+| `cherry` | RX 6900 XT (gfx1030) | 16 GB | Ryzen 5 5500 | 32 GB DDR4 |
+| `aux1` | 2× RX 580 (gfx803) | 2× 8 GB | Ryzen 5 2600 | 32 GB DDR4 |
+
+`cherry` is also the development machine.
+
+### 1.2 Resident models
+
+| Machine | Current | Target resident(s) |
+|---|---|---|
+| `vene` | Swift 1.5 Qwen 3.8 Flash Next (finetune, `ukisai/Swift-1.5-Qwen3.8-Flash-Next`), IQ3_S GSQ-RCO (GGUF), on Strata | **official `Qwen/Qwen3.8-Flash-Next` in EXL3** for the testing period (decided 2026-11-06). Same architecture as Swift 1.5, so a working official bundle carries over to the finetune, possibly with retuning. EXL3 source: `turboderp/Qwen3.8-Flash-Next-exl3` (plain 2.05–6.05 bpw; self-calibrated 1.66–4.18 bpw) |
+| `cherry` | — | **either** Sage 1.5 35B-A3B (Qwen 3.6 finetune, MoE) EXL3 4.0 bpw, **or** Qwen 3.8 27B (dense) EXL3 3.0 bpw |
+| `aux1` | — | Sage 1.5 35B-A3B EXL3 4.0 bpw |
+
+**Quant format direction: EXL3.** It is cheaper to produce than the current GGUF quants.
+
+**Quants are plug and play (decided 2026-11-06).** Each bundle pins **one** quant size. The engine must load and run **any** EXL3 checkpoint of a supported architecture unchanged: any bits per weight, including fractional and mixed per-tensor widths as in turboderp's self-calibrated quants (e.g. K=1.5 experts), and any head and n-gram-table widths (the `hN` / `ngN` suffixes in turboderp's names, e.g. H4/NG3 = 4-bit LM head, 3-bit n-gram table). Consequences:
+- Kernels are templates over the bit width, not one kernel per quant.
+- The expert cache uses byte-granular slots, because mixed widths differ by up to ~1.7× (JunkInfer open path #11).
+- Pick the pinned size by measurement against the references.
+
+We make our own quants only if a genuinely strong technique requires it and needs little compute.
+
+**Context length (decided 2026-11-06):** every resident targets its trained context, **262,144 tokens**. The exception is Flash Next on `vene`, which targets **524,288** via **YaRN, factor 2**. That's what `vene` runs today: Strata with `--rope-scaling yarn --rope-scale 2 --max-context 524288`, model file `Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S`, fp16 KV with `--kv-resident 32768` (KV streaming), MTP with 4 drafts. Consequences:
+- The RoPE scaling method and factor are part of the bundle.
+- Quality gates for `vene` need rows beyond 262k, generated with the same YaRN settings, because no published reference goes there.
+- The oracle's long rows cover 32k / 128k / 262k everywhere, plus 512k on `vene`.
+
+Footprint notes (weights only, before KV): Sage 1.5 35B-A3B at 4.0 bpw ≈ 17.5 GB, which exceeds both `cherry` (16 GB) and `aux1` (2× 8 GB), so MoE expert offload to CPU RAM is required on both. Qwen 3.8 27B at 3.0 bpw ≈ 10 GB fits `cherry` fully on-GPU.
+
+## 2. Core problem and principles
+
+The underlying problem is **moving targets**. The motivating case is hermes-agent: the user's machine, model and backend stayed the same, the harness kept changing upstream, and an unchanged model got worse over time (failing tool calls, odd behavior). Hand-maintaining per-machine, per-model backends would hit the same rot from the other side.
+
+Principles:
+
+1. **Pin everything into bundles** (§3). Change happens only as deliberate regeneration.
+2. **Regenerate, don't maintain.** Specialized code and configs come out of a loop (LLM agent and/or autotuner) gated by an oracle. Updating means re-running the loop, not editing generated output.
+3. **The oracle is the product.** The eval suites (numerical correctness, speed, task success) are the hard and durable part. Search loops are comparatively cheap.
+4. **Don't do the Cartesian product.** Each machine gets one resident model, maybe two. Only residents get specialization. There is **no generic fallback backend** (decided 2026-11-06): a machine serves its residents and nothing else.
+5. **Scope is the win.** Generality costs performance mainly through (a) fine-grained op-level seams that prevent fusion, (b) runtime dispatch over shapes and dtypes the specialist knows in advance, and (c) policies that must be good on average. A narrow scope removes all three, and removes maintenance burden along with the features.
+6. **Ledger every optimization** (§5.4).
+
+## 3. Bundles
+
+A **bundle** is the sealed deployable unit:
+
+- machine identity (GPU(s), driver/runtime versions, power limit)
+- model (exact weights file and hash, quant format)
+- Bespoke-Infer build (pinned commit + `Cargo.lock`, compiled specialist modules and shaders)
+- tuned kernel parameters (per shape and batch bucket)
+- KV cache config (per-layer formats from autoquant, tier sizes)
+- enabled optimization toggles (from the ledger)
+- Bespoke-Harness adapter config for this model
+- the eval results that justified all of the above
+
+**Format (decided 2026-11-06): a bundle is text.** One human-readable manifest per bundle (e.g. TOML) in a git repository. It holds every setting inline: machine identity, kernel parameters, KV recipe, toggles, template variant, sampler defaults, eval results. Large binaries (weights, n-gram table, compiled-kernel caches) are referenced by content hash and path, never stored in git. A diff between two bundles is a text diff. Each machine has one active bundle, switched with one command.
+
+A bundle is regenerated only on a deliberate change: a new resident model, new hardware, or a new optimization worth adopting. All bundles share one codebase (§4.1); they differ in which specialist modules, kernels and parameters they compile in.
+
+## 4. Bespoke-Infer (backend)
+
+### 4.1 Substrate
+
+**Decided (2026-11-06): a from-scratch Rust engine, top to bottom.** No ggml, no llama.cpp, no fork of any existing engine, and no fallback backend. Bespoke-Infer owns its own GPU runtime, loader, tokenizer, sampler, scheduler, KV subsystem and server. Predecessor engines (JunkInfer, TinyInfer) are not code bases to build on. Their *designs and measurements* still carry over as specifications (§4.2, [CARRYOVER.md](CARRYOVER.md)).
+
+This supersedes an earlier same-day decision to stay on ggml.
+
+Why this is affordable here:
+- Only the resident architectures are needed (§1.2), not llama.cpp's model and kernel zoo.
+- In JunkInfer, the hot paths (JDE decode, its own prefill GEMMs and flash attention) had already left ggml behind. ggml-vulkan mostly supplied buffers and the device, and its graph path was a source of bugs (lost KV writes that corrupted references).
+- Kernels are GLSL/CUDA either way. The host language changes only the scaffold.
+- Rust gives a KV allocator without the in-place hacks, safer host concurrency (relay threads, async fills and event teardown are where JunkInfer froze `aux1`), and `Cargo.lock` pinning.
+
+Costs accepted:
+- `vene` gets no free CUDA backend. Every CUDA kernel is ours (exllamav3 is the EXL3 reference to port from).
+- The server, sampling and API surface are written from scratch.
+- The oracle needs a reference implementation that isn't the engine itself (§10).
+
+Considered and rejected as a base: **vLLM / sglang.** Their strengths (continuous batching, paged KV, radix prefix caching, fast schedulers, xgrammar, mature speculative decoding, tensor/expert parallelism, hackable PyTorch model code) are mostly aimed at many-user, high-throughput serving on large VRAM. For this project they lose on:
+
+- **hardware:** ROCm-dependent, and the RX 580 (gfx803) is unsupported by ROCm entirely. The 6900 XT (gfx1030) is a grey zone, and sglang's AMD effort targets Instinct.
+- **partial offload:** weak CPU/GPU MoE expert offload, which is essential on small cards.
+- **quant formats:** no first-class EXL3 or low-bit GGUF.
+- **batch-1 decode:** it is memory-bandwidth-bound, so their machinery is mostly dead weight.
+- **weight and churn:** PyTorch plus a huge Python dependency tree, which is exactly the moving upstream we're avoiding.
+
+Also looked at (2026-11-06): MLC-LLM (TVM-compiled, no partial offload, own quant formats, TVM churn), and the Rust engines `infr` (pure Rust + `ash` + SPIR-V, runs `qwen35moe`, MIT, early WIP: worth reading as prior art), mistral.rs/candle (no Vulkan backend, as far as checked), VulkanForge (RDNA4-only, GPL-3.0), llama-gguf (small, inactive).
+
+**Borrow their ideas, not their code:** a branch-aware prefix cache, cheap always-on grammar constraints, speculative decoding.
+
+**Weights: EXL3.** Bespoke-Infer carries its own EXL3 (trellis) kernels. JunkInfer's working Vulkan EXL3 kernels are the design to port.
+
+**GPU API per machine (decided 2026-11-06):**
+
+| Machine | GPU API | Why |
+|---|---|---|
+| `vene` | CUDA | Vulkan on NVIDIA judged worse than CUDA |
+| `cherry` | Vulkan | ROCm is poor on older consumer cards |
+| `aux1` | Vulkan | ROCm doesn't support gfx803 at all |
+
+Consequences:
+- Kernel templates are written for **two languages: GLSL→SPIR-V (Vulkan) and CUDA.** Vulkan specialization constants allow parameter tuning without recompiling. CUDA variants need compile caching.
+- JunkInfer's EXL3 kernel designs are Vulkan, so they cover `cherry` and `aux1`. `vene` needs CUDA EXL3 kernels, and exllamav3's own CUDA kernels are the reference to port from (check the licence). They also serve as the numerical reference for EXL3 dequant in the oracle.
+
+### 4.2 Module structure
+
+- A **thin shared scaffold**, maintained carefully: weight loading, tokenizer, sampler, server API, KV cache subsystem, request scheduling for modest concurrency.
+- **Fat specialist modules**, never hand-maintained: e.g. "forward step for layer type L on device D", fully fused, with known shapes compiled in. Seams are coarse and few.
+- Specialization axes partly factor. **Device knowledge** (wave64, no matrix cores, small VRAM, PCIe-bound on RX 580) applies across models. **Architecture knowledge** applies across devices. Only the hottest fused paths are per-(machine, model). Rough cost: N device kernel sets + M architecture graphs + a few pinned per-pair fusions.
+
+**Prior work carries over (decided 2026-11-06).** Every working optimization from JunkInfer (Qwen3.6/Sage on 2× RX 580, Vulkan, EXL3) and TinyInfer (Ling-3.0-tiny on CPU) is ported. That includes EXL3 kernels, the JDE decode engine, the expert memory hierarchy, training-free sparse attention, KVarN-6, MTP, two-card tensor parallelism, and their measurement methodology. The inventory, sources and per-item porting notes are in [CARRYOVER.md](CARRYOVER.md). Port each item from its source feature doc, not from a summary. JDE (a whole decode engine per device and architecture) is the working precedent for a "fat specialist module". The port is a reimplementation in Bespoke's own Rust engine, not a reuse of JunkInfer code.
+
+### 4.3 The KV cache is the central subsystem
+
+On small cards VRAM is the scarcest resource, and after weights the KV cache is what consumes it. Most of the unusual wins live here, and they interact, so design it first and on purpose:
+
+- **Per-layer formats** (in scope; not JunkInfer's uniform KVarN-6). KV autoquant (§5.3) picks a layout per attention layer, with K and V separate, from a family of layouts and zero-bit transforms (CARRYOVER.md R2).
+- **Window residency** (CARRYOVER.md R1). Where attention is sparse, keep the sinks and the recent tail in VRAM, demote the unread middle to pinned host memory, and page in the selected blocks inside the step, byte-exact. **Only for models with trained sparse attention** (Qwen 3.8 Flash Next's QSA on `vene`), whose selection is small and predictable. This is also how Strata gets its flat long-context speed: host-side KV with only the read part on the card ("KV streaming"). RadianceMemory compares both designs (its README §12). Not planned for training-free sparse attention on Sage, which reads ~50 % of the context.
+- **Tiers:** VRAM, then RAM, then disk (NVMe).
+- **Prefix tree** for sharing across requests and branches. For hybrid models (Gated DeltaNet + attention: Sage, Flash Next), a prefix is only resumable where a **recurrent-state snapshot** exists (~63 MB each for Sage). The tree therefore holds attention KV per block plus state checkpoints at chosen positions (turn boundaries, the end of shared leading blocks), not at every block.
+- **Stable on-disk serialization.**
+- **Hooks for sparsity and compression.** In JunkInfer, training-free sparse attention was a very big win at depth (200k decode +27 %, 151k prefill +29 %, KL about the size of q8_0 KV error). KVarN-6 (−23.5 % KV bytes) has been a modest net positive since its 2026-10-31 fixes (+4 % decode at 200k, VRAM returned to the expert cache). Both are default-on there. Re-evaluate them in combination with other tricks. See CARRYOVER.md J7/J8.
+
+KV compression directly buys concurrency: a 2× smaller cache means another subagent slot.
+
+### 4.4 Decoding and caching features (all backend-owned)
+
+- **Constrained decoding** for tool calls. The backend derives the grammar itself from the request's `tools` and the bundle's tool-call format. Malformed tool calls become impossible rather than unlikely.
+- **Jump-forward decoding.** When the grammar forces the next tokens (JSON keys, punctuation), emit them without running the model.
+- **MTP speculative decoding** with the model's own MTP head where it has one (Sage 1.5 and Flash Next do): windowed draft attention, few gated drafts. Lossless: the trunk verifies every token. At the owner's real sampling (T 1.0) that means proper speculative sampling, not greedy-only verification. +14–23 % decode in JunkInfer (CARRYOVER.md J9).
+  - **Pruned draft vocabulary from agentic traces (HyperQwen's trick).** Profile the tokens the model actually emits in real agent traces and keep only the most common ones (JunkInfer used 40,960 of 248k) in the MTP head's output layer. The output stays exactly the trunk's, the draft head gets much smaller and cheaper, and acceptance can rise. Build the list **per resident model** from its own traces. JunkInfer borrowed a list profiled on Qwen 3.8 27B. Strata doesn't appear to do this.
+- **Prompt-lookup speculative decoding.** n-gram drafts from the context, with no draft model. Agent output repeats paths, identifiers and file contents constantly. *Conditional:* on MoE + EXL3 on gfx803, JunkInfer found that verify cost doesn't amortize, so it paid only on code rewrites (37 → 50 t/s). Ledger it per bundle.
+- **Disk-persisted KV for stable prefixes.** Hash a token block, serialize its KV, and load it instead of re-prefilling. Most valuable on slow-compute GPUs (prefill on an RX 580 is slow; NVMe reads of quantized KV are fast). KV is only exactly valid at the same position after the same preceding tokens. Default to **exact prefix reuse**, which relies on the harness keeping a canonical layout. Non-prefix reuse (CacheBlend-style partial recompute, as in LMCache) is a later experiment whose quality cost must be measured, not assumed. LMCache itself is a vLLM-ecosystem daemon; implement the idea natively rather than integrating it.
+- **Subagents start fresh** (decided 2026-11-06): each gets its own prompt and context, never a fork of the parent's conversation. Fresh context with different biases is the point of a subagent, along with parallelism. What they can share through the prefix tree is only an identical leading block, such as tool schemas in the canonical layout (§6.4), when the harness puts it first.
+- **Backend sampling and backend grammar** (decided 2026-11-06; a first-class optimization, possible because we build from the ground up). The full sampler chain and grammar masking run **on the GPU, inside the token's submission**, with no per-token CPU round trip. As far as I know, llama.cpp evaluates grammars sequentially on the CPU, which pulls sampling onto the CPU too. That CPU work sits on the critical path. JunkInfer measured ~3 ms of host work per step (sampler over 248k vocab, twice) against a step of ~17–25 ms. At the `vene` target of ≥ 133 t/s (≤ 7.5 ms per token), that would be a large share. Design sketch:
+  - **Grammar → token-level automaton, compiled ahead.** Compile the GBNF / JSON-schema / tool-call grammar into states whose **allowed-token bitmask is precomputed** (248k vocab = 31 KB per state). This follows xgrammar's split: most tokens are context-independent and cached, and only a few context-dependent tokens per state are resolved at runtime. Tool-call schemas are bounded-depth, so most compile to a finite automaton whose transition table lives on the GPU: mask = a row lookup, next state = a table read, all on the GPU. Unbounded nesting needs a small on-GPU stack, or a CPU fallback that advances state *off* the critical path, overlapped with the next step.
+  - **Jump-forward** falls out: a state with exactly one allowed continuation emits it without running the model.
+  - **Samplers on the GPU:** temperature, penalties (token-count buffer on the GPU), logit_bias, top-k / top-p / min_p via radix select over the vocab, the counter-based RNG (§4.6), and the MTP verify/accept decision. Samplers that are awkward on the GPU (e.g. DRY's sequence matching) get a CPU path, chosen per request, so the fast path is never slowed by features not in use.
+  - This is also what lets draft + verify + sample be recorded in **one GPU submission** (JunkInfer open path D1).
+- **Cache hints from clients:** optional API for the harness to say what to pin, persist or evict, instead of the backend relying on plain LRU.
+- **Expert caching and prediction** for MoE layers that don't fully fit in VRAM.
+
+### 4.5 Vision (in scope, decided 2026-11-06)
+
+Image input is in scope for the residents. Each bundle uses one of two tower placements, chosen per bundle like any other ledger toggle:
+
+1. **RAM-resident tower.** Weights live in pinned host RAM. Per forward, each block (and the merger) is **bulk-copied** to a VRAM scratch, run, then freed. Only the activations and one block's weights are on the card. The design is copied from HyperQwen's vision offload (`syv-ai/HyperQwen` PR #36, vLLM): an 879 MiB tower runs in ~308 MiB peak VRAM for 333 ms per 8192-patch image, vs 296 ms fully resident, bit-exact. **Not zero-copy:** reading weights over PCIe inside the GEMMs took 3327 ms (10× slower). On `aux1`, run it on the x16 card, not the chipset x4 card (~11 vs ~1.3 GB/s).
+2. **Fully GPU-resident tower**, where VRAM allows (likely `vene`; on `cherry` depending on the resident).
+
+The vision tower is part of the model's architecture graph (§4.2) and needs its own entry in the numerical oracle: image-token embeddings vs a reference, then end-to-end KL on image prompts. JunkInfer never finished its vision tower, so there is no carry-over design here beyond the placement idea.
+
+### 4.5a Prompt cache tiers (decided 2026-11-06)
+
+**RAM and disk prompt caches are both in the MVP.** Sizes are configurable, defaulting to **10 GB RAM** and **10 GB disk**. The disk tier survives server restarts. LMCache is the long-term inspiration (tiered KV storage, CacheBlend-style non-prefix reuse), implemented natively and later.
+
+- **Hierarchy:** VRAM → RAM → NVMe. Eviction from a faster tier *demotes* to the next one. Only disk eviction drops data.
+- **Units:** prefix-tree blocks, plus recurrent-state snapshots at chosen positions for hybrid models (§4.3). **Only leaves are evictable**, because a block without its parent is useless.
+- **Keys** include the bundle identity (model hash, KV recipe, RoPE settings) as well as the token-block chain. A changed bundle can never load stale KV.
+- **Eviction policy: GreedyDual-Size-Frequency (GDSF)** instead of LRU. Each leaf has priority `H = L + freq × cost / bytes`, where `cost` is the measured time to recompute (prefill) that block and `L` is a global clock. Evict the minimum-`H` leaf, then set `L` to its `H`. Every access updates `freq` and recomputes `H` with the current `L`. That's one formula and a heap. It keeps cheap-to-store, expensive-to-recompute, often-reused prefixes (system prompt, tool schemas, long documents), and it ages out stale ones through `L`. Plain LRU lets one long one-off prompt flush everything. **Flags:** `gdsf` (default), `sieve` (one FIFO plus a visited bit: scan-resistant but cost-blind) and `lru`.
+- **Client cache hints** (pin / persist / evict, §7) override the policy.
+- Replay logged real session traces through a cache simulator to compare policies before changing the default (as JunkInfer did for its expert cache).
+
+### 4.5b Prefill vs decode scheduling (decided 2026-11-06)
+
+A server flag picks the policy when a long prompt arrives while other streams are decoding:
+- **`wait` (default):** decoding streams keep their full speed, and the new prompt's prefill waits until they finish.
+- **`interleave`:** prefill chunks alternate with decode steps (RadianceMemory's prefill-interleave). Decoding stays usable at the cost of prompt throughput: Radiance measured a decoding session at 12 → 42 t/s while prompt throughput halved (3,534 → 1,758 t/s).
+
+### 4.6 Determinism (decided 2026-11-06)
+
+**A fixed seed reproduces the exact same output**, wherever that costs little. It's mainly a testing aid. Concretely, a row's numbers must not depend on:
+- which other streams share the step (batch invariance), how many tokens the step carries (1 token vs an MTP verify window), or how the prompt was chunked for prefill;
+- thread scheduling or atomics: fixed reduction orders, no float atomics in reductions.
+
+This is the same property that makes MTP output bit-identical to non-speculative decoding, so it is mostly paid for already. A fast path that breaks it must be a ledger toggle with a measured speed gain, and "deterministic" stays the default for tests and references. Sampling uses a per-request counter-based RNG (seed, position), so draws don't depend on step boundaries.
+
+It also tames the noise floor (§5.3). With chunk-invariant prefill, the "different prefill order" perturbation disappears inside our own engine. The floor then has to be measured with an explicit perturbation instead.
+
+## 5. The factory
+
+### 5.1 Oracles
+
+- **Numerical:** golden logits or token match against a reference implementation, randomized inputs, edge-case shapes, NaN/Inf checks, tight tolerances, perplexity on a fixed corpus.
+- **Speed:** tokens/s for decode and prefill at relevant batch buckets, measured end-to-end.
+- **Task:** the harness eval suite (§6.3), also used as an end-to-end check of backend changes.
+
+**Reference logits** (the distributions every KL is measured against; decided 2026-11-06). Sources, in order:
+
+1. **Published reference datasets** (Hugging Face), when they match the exact model revision and tokenizer.
+2. **Generate on rented 96 GB GPUs** (Google Colab) when nothing usable exists.
+3. `vene` (24 GB + 128 GB RAM, experts in RAM) only for models that fit. JunkInfer did produce Qwen3.6-35B BF16 references this way.
+
+The reference generator is an offline tool, not part of the engine. Pin the generator, model revision, corpus token ids and prefill chunking with every reference set.
+
+Found so far (2026-11-06):
+
+| Model | Dataset | What | Gap |
+|---|---|---|---|
+| Qwen 3.8 Flash Next | `jyohukuchan/qwen38-flash-next-bf16-logits` | official BF16 via exllamav3, full-vocab FP32, 21 cases / 32k positions (prose EN/JA/ZH, code, agent, WikiText-2), plus EXL3 3.05 bpw candidates; BF16 run is ~360 GB | longest case 4097 tokens: no long-context rows |
+| Qwen3.6-35B-A3B (base, not Sage) | `phaedawg/qwen3.6-35b-a3b-distribution-fidelity-768x2048-v1` | BF16 teacher tensors, 768 × 2048, includes routing-flip analysis | Sage is a finetune and needs its own |
+| Qwen3.6-27B | `phaedawg/…-27b-…`, `hipfire-models/qwen-kldref` | BF16 | our candidate is Qwen 3.8 27B: none found |
+
+Long-context rows (32k–262k) for sparse attention and KV work will have to be generated in every case.
+
+Assume every automated optimizer will try to game a weak oracle (skip work, exploit tolerances, be correct only on the test shapes). Make verification adversarial.
+
+### 5.2 Kernel generation and tuning: three levels
+
+1. **Parameter tuning** of kernel templates (tile sizes, workgroup size, unroll, vector width, LDS use, rows per thread). Pure search, no LLM. Runs often and unattended: per device, per exact model shape, per batch bucket (1/2/4/8). Prior art: ATLAS, FFTW, Triton autotune, Tensile (rocBLAS).
+2. **Schedule search** (TVM/Ansor-style). Probably more machinery than warranted; not planned.
+3. **Structural rewrites** (new algorithm, fusion, layout, quant-format kernel, sparse attention). Done by an LLM agent, rarely and deliberately.
+
+**Split:** the LLM writes parameterized templates rarely, and the autotuner turns knobs often. A new model on the same machine or a driver update means re-running the tuner, not calling the LLM.
+
+**Measurement discipline:** pin clocks if possible, warm up, take medians, interleave candidates, tune at the power limit actually used (RX 580s are power-limited), cache compiled variants (HIP compiles are slow), and confirm winners end-to-end. On Vulkan backends, specialization constants allow knob tuning without recompiling from source.
+
+**Roofline reporting:** every tuned kernel reports its percentage of theoretical bandwidth (decode is memory-bound) or compute. This is the stopping criterion and the pointer to where the next optimization should go.
+
+### 5.3 KV autoquant
+
+Per-layer, K/V-separate KV layout search, modelled on RadianceMemory's `rad-autoquant` (CARRYOVER.md R2):
+
+1. **Measure the noise floor first.** Run the same high-precision-cache model again with only the prefill chunk size changed (64 instead of 2048 tokens per step). The tokens, positions and math are the same; only the floating-point accumulation order differs. On Flash-Next that alone costs KL 0.0243 ± 0.0026. The rounding differences flip MoE routing decisions (by layer 30, ~60 % of tokens have a different top-10 expert set), and the divergence saturates instead of adding. Judge every recipe against that floor, not against zero, and use paired per-position differences (±0.001). The floor is model-specific: measure it per resident. Consequence for the oracle (§5.1): fix the prefill chunking in every reference and candidate run, or chunking noise swamps the effect being measured.
+2. Run every candidate layout uniformly on the device against a high-precision-cache reference, and screen out dominated ones.
+3. Measure per-layer costs (one layer changed at a time), then solve a knapsack for the fewest bits under a KL limit.
+4. **Verify and refit on the device. Per-layer costs are not additive.** A second pass along the lower hull of the uniform layouts removed 0.25–1.87 bits per element from first-pass answers.
+5. Check the MTP drafter too. It can share the last attention layer's cache: 2-bit V there cut acceptance from 0.63 to 0.41 without moving the trunk's KL.
+
+The result is mostly a property of the model, so compute it once per resident model. The machine only constrains which layouts have fast kernels. Output: a few named recipes per bundle (near-lossless, q8/fp8-equivalent, compact), selected per deployment.
+
+### 5.4 Optimization ledger
+
+Every trick (sparse attention, KVarN-6, per-layer KV recipes, window residency, speculative modes, …) is a toggle with measured effects on speed, memory and quality *for this bundle*. Tricks interact: one that is marginal alone may win in combination, or vice versa. The tuner can search over toggle combinations. Tricks that stop paying for themselves get deleted, so the fun part never becomes the maintenance burden.
+
+### 5.5 Later phase: tiny-model kernel mutator
+
+An exploratory idea, not part of the initial build. A small (~0.5–1.5B) code model, runnable on CPU, acts as a **mutator** in an evolutionary loop. It is not an author of kernels from scratch.
+
+- It doesn't need to be good, just better than random edits. The verifier discards everything broken or slow.
+- CPU inference uses hardware that sits idle while the GPU compiles and benchmarks.
+- **Constrain its output** to a small transformation language (tile by N, move buffer to LDS, vectorize loads, fuse ops), enforced by grammar-constrained decoding. The more constrained the output, the smaller the model can be.
+- Training: distill from frontier-model-plus-verifier successes, then RL with real measured speedups on the user's own hardware as reward, so hardware-specific knowledge ends up in the weights. Expect days of GPU time for rollouts.
+- Reward hacking is the main risk; the adversarial verifier (§5.1) is mandatory.
+
+## 6. Bespoke-Harness
+
+### 6.1 Role
+
+The agent loop, tool execution, session state, subagent orchestration, and per-model prompt *content*. It does **not** implement decoding, caching or KV management (§4.4). It does not apply chat templates or parse tool calls either: it sends OpenAI chat messages plus `tools`, and receives `tool_calls` (§7).
+
+### 6.2 Per-model adapters
+
+Interchangeable logic covering what goes *into* the messages:
+
+- number of tools exposed at once
+- tool description verbosity
+- system prompt length and variants
+- few-shot examples on/off
+- sampling defaults
+
+### 6.3 Tuning mode and eval suite
+
+- Search the adapter knobs (a small discrete space; greedy or grid is enough at first) against the eval suite; pin the winner in the bundle.
+- **The eval suite is made of real failures:** log real sessions and turn each observed failure into a fixed, seeded, checkable test case. Hermes-era failures are the seed set.
+- Keep a **held-out split** to prevent overfitting to the suite.
+- Prefer short, deterministic tasks, since evals run on slow hardware. Tuning runs are naturally concurrent with heavily shared prefixes, which is one reason concurrency and prefix sharing matter in the backend.
+- Score separately: tool-call validity, argument correctness, task completion. With backend constrained decoding, validity should be ~100%, and tuning focuses on semantic choices.
+
+### 6.4 Being a good client
+
+- Keep a **canonical, stable prompt layout**: system prompt, tool schemas and skills in a fixed order at the start of the context, so backend prefix and disk caches hit exactly.
+- Optionally send cache hints (§4.4) when the backend supports them.
+- Remain usable against any OpenAI-compatible backend. Bespoke-Infer extras are optional capabilities.
+
+## 7. Interface between components
+
+**Bespoke-Infer has the same responsibilities as llama.cpp's server (decided 2026-11-06).** It applies the chat template, renders `tools` into the prompt, parses tool calls (and reasoning/thinking separation) out of the output, and exposes an **OpenAI-compatible chat completions endpoint** with streaming. The harness never sees templates or raw tool-call syntax.
+
+- The chat template and the tool-call format (native template vs. JSON-in-text vs. XML-ish) are **bundle config on the backend side**. They are still per-model presentation choices that the harness's evals can score, so tuning mode (§6.3) may search over them by selecting among the bundle's template variants. JunkInfer's "Qwen-Sharp" template is an example of such a variant.
+- Owning parsing and grammar together is what makes constrained decoding and jump-forward work (§4.4). One side knows the format, so it can both force it and parse it.
+- OpenAI-compatible chat completions with streaming (including `tool_calls` deltas) as the baseline.
+- **Reasoning / thinking (decided 2026-11-06): handled as llama.cpp's server does.** There is a default reasoning mode from server config and the chat template. Each request can toggle it (`chat_template_kwargs: {"enable_thinking": …}`). Thinking comes back separately as `reasoning_content`, including in streaming deltas, not inline in `content`. Never fixed per bundle.
+- **Sampling (decided 2026-11-06): llama.cpp server's full parameter set.** That's temperature (incl. dynamic temperature), top_k, top_p, min_p, typical_p, top_n_sigma, XTC, Mirostat v1/v2, repeat/presence/frequency penalties (with last-n), DRY, logit_bias, sampler order, seed, stop strings, ignore_eos, GBNF grammar and `response_format` / JSON schema. Speculative decoding must verify drafts under the same full chain, so output stays identical to non-speculative sampling (§4.6).
+- **Logprobs are supported** (`logprobs` / `top_logprobs` on both endpoints, streaming included) and **config-driven**. They're computed only when the request asks and server config allows, so they cost nothing otherwise. They're needed for future distillation work. Report the model's own distribution (before samplers truncate or reshape it), and optionally post-sampler probabilities. They always come from the trunk, never the draft head.
+- **Endpoints (decided 2026-11-06):** OpenAI `/v1/chat/completions` and legacy `/v1/completions` (raw prompt, no template), nothing else. The API layer is written so that more surfaces (Responses, Anthropic Messages, tokenize, …) can be added later as thin adapters over the same request core, without touching it.
+- Optional extensions: cache hints (pin/persist/evict prefix), capability discovery. (No fork-from-session: subagents start fresh, §4.4.)
+- Define it once, version it, and keep it narrow. It is the stable seam between two components that otherwise change independently.
+
+## 8. Explicitly out of scope
+
+- any existing engine as a substrate or fallback (vLLM/sglang, llama.cpp/ggml, MLC-LLM, …)
+- multi-tenant serving, paged-KV-for-many-users machinery, large-scale continuous batching
+- tensor/pipeline parallelism across nodes
+- shipping bundles for other people's machines. If released, what ships is the factory (oracles, tuner, bundle format), with the author's bundles as worked examples. The harness is the more portable part and the natural first release.
+
+## 9. Suggested order of work
+
+*Re-ordered 2026-11-06: the backend comes first and the harness is set aside for now.*
+
+**First bundle (decided 2026-11-06): `vene` + Qwen 3.8 Flash Next**, 512k context taken on faith for now. Not yet validated by our own references beyond 4k.
+
+What that bundle starts from:
+- **No prior art of our own:** all JunkInfer kernels are Vulkan, and `vene` is CUDA. Flash Next's QSA (trained sparse attention with an indexer), its 512 routed experts and its 48-layer hybrid stack are new architecture work.
+- **External prior art:** Strata already serves it on `vene` today, which makes it the baseline to beat. RadianceMemory/radiance has a QSA design (C++, RDNA4). exllamav3 runs its EXL3 quants (CUDA reference).
+- **Pinned quant (decided 2026-11-06): `turboderp/Qwen3.8-Flash-Next-exl3`, branch `3.68bpw_h6_ng8`** (self-calibrated). Files: **62.4 GB** of model shards plus a **51.8 GB** `ngram_embedding.safetensors` (8-bit n-gram table), 114.2 GB in total. The HF API lists ~180B parameters for the BF16 checkpoint (~360 GB), n-gram table included. Strata labels the model 83B.
+- **Memory:** the trunk (62 GB) goes in 24 GB VRAM + 128 GB RAM with experts in RAM, as on `aux1` but larger. **The n-gram / PLE table always lives on NVMe (decided 2026-11-06).** It's read per token from disk, never held in RAM or VRAM. Per-token reads are tiny, nowhere near SSD bandwidth. The **target table is BF16**: `vene` already runs Strata with `--ple-gguf ple-bf16.gguf`. Use it in place of the quant's 8-bit `ngram_embedding.safetensors` (the file is swappable between quants). Assumed to be the same tensor under two names; verify by tensor names and shapes.
+- **Parts beyond the trunk:** an MTP head, a vision tower, and an **n-gram embedding table** (`ngram_embedding.safetensors`, swappable between quants, "usually streamed from disk" per turboderp). That's a third memory tier (NVMe) to design for.
+- **References:** the published set covers ≤ 4097 tokens. Weight and kernel correctness can start there. KV work (recipes, residency) is judged against our own engine's high-precision-cache run (as RadianceMemory does), so it needs no external long rows. Residency is checked for byte-identity. Only end-to-end quality at depth and under YaRN needs new long references.
+- **Baseline: Strata 0.1.56 on `vene`** (user's measurements, 2026-11-06). Qwen3.8-Flash-Next IQ3_S, 1× RTX 3090, fp16 KV, the quality-lowering Strata optimizations disabled, temperature 1.0. Reruns of one binary vary 6–13 %.
+
+  | Workload | Prefill t/s | Decode t/s |
+  |---|---|---|
+  | 8K in / 5K out, code | 990 (forced 5K) | 111 |
+  | 8K in / 512 out, code | — | 84 |
+  | agent turn 0 | 895 | — |
+  | 8 mixed short | — | 69 |
+  | 32K context | 1,504 | 99 |
+  | 64K context | 1,857 | 99 |
+  | with a 1,216 MiB VRAM reserve: W1 / W2 | — | 98 / 80 |
+
+  Note: our pinned quant (EXL3 3.68 bpw) is a different format and size from Strata's IQ3_S, so speed comparisons need a quality figure next to them.
+
+  **Workload definitions and raw data:** `vene:/mnt/chonker/projects/backends-ab/`. `STRATA-BASELINE.md` there is the self-contained spec: W1 = 8 code prompts × ~8k in / 5,000 forced out; W2 = 24 code prompts ~6.5–8k in / ≤ 512 out; W3 = agent loop, turn-0 prefill at 4K and 8K start; W4 = 8 mixed short prompts, 2 passes; W5 = 6 long prompts at exactly 32,768 / 65,536 tokens, 2,048 out. Sampling is the owner's real setting: T 1.0, top_p 0.95, top_k 20. Scripts: `bench*.py`, `w5_rafid.py`, `run_rafid_*.sh`; KL: `kl_driver.py`, `kl-ds/` (a copy of the published Flash-Next BF16 references), `kl-results.json`.
+  - The table above mixes campaigns. W1–W4 come from campaign A (no VRAM reserve). W5 and "W1 98 / W2 80" come from campaign C (1,216 MiB reserve, 5–10 % slower). Our runs must match each row's campaign config.
+  - **These Strata numbers, speed and KL, are on the Swift 1.5 finetune** (pack `sw15-iq3s`). The KL runs score it against the *official* model's references (overall KL 0.180, top-1 0.875), so that KL mostly measures the finetune's deliberate changes, not quantization. Strata's MTP acceptance (75–95 %) is also model-specific. An official-model IQ3_S GGUF is already on `vene` (`Strata-data/models/gsq-iq3s`).
+
+  **Re-baseline pending (2026-11-06):** the owner re-runs Strata 0.1.56 on the official model (`gsq-iq3s` pack), W1–W5 plus the KL run. Those numbers replace the Swift-1.5 table as the bars, ×1.2.
+
+  **Goal (decided 2026-11-06, corrected the same day): beat Strata by at least 20 % on every measure in that table**, every row and use case (prefill and decode t/s), **at equal or better KL** (vs the BF16 references, on the same workloads). Given Strata's 6–13 % run-to-run variance, a row passes only when the 20 % margin holds across repeated runs (medians of interleaved runs, not best-of).
+
+  Pass bars (Strata × 1.2), t/s:
+
+  | Workload | Prefill | Decode |
+  |---|---|---|
+  | 8K in / 5K out, code | ≥ 1,188 | ≥ 133 |
+  | 8K in / 512 out, code | — | ≥ 101 |
+  | agent turn 0 | ≥ 1,074 | — |
+  | 8 mixed short | — | ≥ 83 |
+  | 32K context | ≥ 1,805 | ≥ 119 |
+  | 64K context | ≥ 2,228 | ≥ 119 |
+  | W1 / W2 (1,216 MiB VRAM reserve) | — | ≥ 118 / ≥ 96 |
+- `vene` is also the user's daily server (Strata on :8642) and its 3090 has fallen off the bus before (Xid 79). Development runs must coexist with that.
+
+## 10. Open questions
+
+1. **Bespoke-Infer scaffold** in Rust (own Vulkan/CUDA runtime): API, KV cache subsystem design, numerical oracle (golden logits, perplexity, KL vs a BF16 reference).
+2. **Harness eval suite + scaffold** (deferred). This produces the task oracle.
+3. **Cheap backend wins:** constrained decoding, jump-forward, prompt-lookup speculation, exact-prefix disk KV.
+4. **Autotuner + roofline reporting** for one resident model on one machine.
+5. **KV autoquant**, sparse attention, the ledger; then bring up the other machines' bundles.
+6. **Harness tuning mode** across residents.
+7. Later: non-prefix KV reuse experiments, the tiny-model mutator.
+
+## 10. Open questions
+
+- Reference generator for the rows we must make ourselves (long context, Sage, Qwen 3.8 27B): exllamav3 / transformers / llama.cpp on Colab, and with which prefill chunking (§5.1, §5.3).
+- Final resident choice for `cherry` (Sage 1.5 35B-A3B vs Qwen 3.8 27B) and the EXL3 model for `vene` (§1.2).
+- Exact shape of the hermes-agent failures (malformed calls vs. wrong tool vs. tools ignored), which decides how much constrained decoding alone fixes.
