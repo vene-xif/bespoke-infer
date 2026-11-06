@@ -40,3 +40,28 @@ None.
 - **Why:** agreement is f32 rounding level.
 - **Reopen if:** never; faster versions are new entries checked against this one.
 - **Commit:** (this commit)
+
+## L-003 · Speed round 1: from 1.77 to 26.4 t/s decode (en_prose_129, warm-ish cache)
+
+- **Date:** 2026-11-06
+- **Change / result, in order** (BESPOKE_PROF per-category timing; every step re-checked vs the CPU reference:
+  KL 0.000000, top-1 1.000, unchanged fidelity vs BF16):
+
+  | step | change | t/s | finding |
+  |---|---|---|---|
+  | a | profiling | 1.70 | embedding lookup 426 ms/token |
+  | b | `row_f32` decodes one row instead of copying the misaligned 1.27 GB table | 6.19 | MoE 100 ms + expert upload 38 ms |
+  | c | experts in 50.8 GiB pinned device-mapped host memory, batched MoE kernels (zero-copy reads) | 7.29 | zero-copy u16 reads over PCIe are slow |
+  | d | VRAM expert cache, 7,525 slots × 2.36 MiB (17.4 GiB), DMA miss copies, decayed-frequency eviction | 11.95 | hit rate 77.5 % (55 tok) → 85.5 % (129 tok) |
+  | e | warp-cooperative EXL3 GEMV (coalesced u32 tile loads, shuffled windows, 2 accumulators/lane) for all linears | 8.92 → 11.22 | first version recomputed step windows per tile; hoisted → small gain only |
+  | f | O(log n) cache bookkeeping (lazy decay in time-invariant units) | 12.56 | not the bottleneck |
+  | g | split MoE profile | — | **router top-k 42 ms/token** (serial loop on one thread) |
+  | h | parallel top-k (10 block-argmax rounds) | **26.40** (unprofiled; 25.5 profiled) | |
+
+- **Profile at h (ms/token):** GDN 8.9, MoE compute 9.9, HC 6.7, miss copies 6.0, attention 4.1, other 3.2,
+  head 1.9, routing 1.6.
+- **Verdict:** ADOPTED (all steps)
+- **Next:** dense descriptors built once on the device (each EXL3 call currently does a synchronous pageable H2D
+  copy), preallocated scratch instead of per-call allocations, then fusion and a CUDA graph.
+- **Reopen if:** —
+- **Commit:** see git log 2026-11-06 ("Router: parallel top-k")

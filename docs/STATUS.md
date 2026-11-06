@@ -11,6 +11,7 @@ Design interview finished. M0 plan written (`docs/M0-PLAN.md`). Steps 1–2: Rus
 
 ## Latest numbers
 
+- **Decode 26.4 t/s** (en_prose_129, single stream, M0 target 50), bit-for-bit equal to the CPU reference. Round 1 log: cuda LOG L-003 (biggest wins: embedding row fix, pinned experts + VRAM cache at 85 % hits, parallel router top-k).
 - **GPU engine v0 correct** (cuda LOG L-002): matches the CPU reference to KL 2e-12 (max logit diff 3e-5), same fidelity vs BF16 (KL 0.0415). Speed 1.77 t/s with plain kernels and cold experts: now optimizing toward M0's 50 t/s.
 
 - **Model reading validated end to end** (model LOG L-001): CPU reference forward on the pinned quant vs the official BF16 references, KL 0.0189 (arithmetic_65) / 0.0511 (en_prose_129), top-1 0.82 / 0.87, EAR 0.94 / 0.91. That's lower than the published 3.05 bpw quant's 0.039 / 0.074 on the same cases. QSA selection is still untested (needs > 2048-token cases).
