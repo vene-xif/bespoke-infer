@@ -804,3 +804,61 @@ extern "C" __global__ void batch_gemv3(const Exl3Desc* __restrict__ desc, const 
         part[((size_t) j * splits + split) * part_stride + nt * 16 + threadIdx.x] = s;
     }
 }
+
+// ------------------------------------------------------------------------------------------------ dense GEMV v2
+
+__device__ __forceinline__ void unpack8(uint4 v, int wtype, float* o)
+{
+    const uint32_t u[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+    {
+        if (wtype == 0)
+        {
+            float2 f = __half22float2(*reinterpret_cast<const half2*>(&u[i]));
+            o[2 * i] = f.x; o[2 * i + 1] = f.y;
+        }
+        else
+        {
+            float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u[i]));
+            o[2 * i] = f.x; o[2 * i + 1] = f.y;
+        }
+    }
+}
+
+// y[out] = W[out, in] · x, 16-byte vector loads (in % 8 == 0). rows_per_block warps-per-row layout:
+// block_rows > 0: each warp owns one row (blockDim/32 rows per block); block_rows == 0: a whole block per row
+// (long rows, few of them). Fixed-order reductions.
+extern "C" __global__ void gemv_rows_v(const void* __restrict__ w, int wtype, const float* __restrict__ x,
+                                       float* __restrict__ y, int out, int in, int whole_block)
+{
+    __shared__ float red[32];
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    int row = whole_block ? blockIdx.x : blockIdx.x * nw + warp;
+    if (row >= out) return;
+    const uint4* wr = (const uint4*) ((const uint16_t*) w + (size_t) row * in);
+    int nv = in / 8;
+    int start = whole_block ? threadIdx.x : lane, step = whole_block ? blockDim.x : 32;
+    float acc = 0.f;
+    float wf[8];
+    for (int v = start; v < nv; v += step)
+    {
+        unpack8(wr[v], wtype, wf);
+        const float4 xa = ((const float4*) x)[2 * v], xb = ((const float4*) x)[2 * v + 1];
+        acc += wf[0] * xa.x + wf[1] * xa.y + wf[2] * xa.z + wf[3] * xa.w + wf[4] * xb.x + wf[5] * xb.y + wf[6] * xb.z + wf[7] * xb.w;
+    }
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffff, acc, o);
+    if (!whole_block)
+    {
+        if (lane == 0) y[row] = acc;
+        return;
+    }
+    if (lane == 0) red[warp] = acc;
+    __syncthreads();
+    if (threadIdx.x == 0)
+    {
+        float s = 0.f;
+        for (int i = 0; i < nw; ++i) s += red[i];
+        y[row] = s;
+    }
+}

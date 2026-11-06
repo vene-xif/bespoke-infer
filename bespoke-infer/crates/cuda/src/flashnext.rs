@@ -413,7 +413,7 @@ impl<'a> Engine<'a> {
         let module = gpu.ctx.load_module(Ptx::from_binary(cubins::FLASHNEXT.to_vec()))?;
         let f = |n: &str| module.load_function(n);
         let k = Kernels {
-            gemv_rows: f("gemv_rows")?,
+            gemv_rows: f("gemv_rows_v")?,
             exl3_gemv: f("exl3_gemv_plain")?,
             had128: f("had128")?,
             rmsnorm: f("rmsnorm_1p_g")?,
@@ -563,10 +563,14 @@ impl<'a> Engine<'a> {
         let w = self.d(name)?;
         let (out, inp) = (w.shape[0], w.shape.iter().skip(1).product::<usize>());
         let mut y = tmp::<f32>(&self.gpu.stream, out)?;
+        ensure!(inp % 8 == 0, "{name}: in = {inp} not a multiple of 8");
         let (o, i) = (out as i32, inp as i32);
+        // Few long rows: a block per row. Many rows: a warp per row.
+        let whole: i32 = (out < 1024) as i32;
         let mut b = self.gpu.stream.launch_builder(&self.k.gemv_rows);
-        b.arg(&w.data).arg(&w.wtype).arg(x).arg(&mut y).arg(&o).arg(&i);
-        unsafe { b.launch(grid(out.div_ceil(8), 256, 0))? };
+        b.arg(&w.data).arg(&w.wtype).arg(x).arg(&mut y).arg(&o).arg(&i).arg(&whole);
+        let blocks = if whole == 1 { out } else { out.div_ceil(8) };
+        unsafe { b.launch(grid(blocks, 256, 0))? };
         Ok(y)
     }
 
