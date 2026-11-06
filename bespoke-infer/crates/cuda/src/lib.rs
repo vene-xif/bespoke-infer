@@ -1,0 +1,89 @@
+//! CUDA runtime for Bespoke-Infer on `vene` (sm_86). Kernels live in `kernels/*.cu`, compiled to cubins by build.rs.
+
+use anyhow::{Context, Result};
+use cudarc::driver::{CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
+use cudarc::nvrtc::Ptx;
+use half::f16;
+use std::sync::Arc;
+
+mod cubins {
+    include!(concat!(env!("OUT_DIR"), "/cubins.rs"));
+}
+
+pub struct Gpu {
+    pub ctx: Arc<CudaContext>,
+    pub stream: Arc<CudaStream>,
+    exl3: Arc<CudaModule>,
+}
+
+impl Gpu {
+    pub fn new(ordinal: usize) -> Result<Gpu> {
+        let ctx = CudaContext::new(ordinal).context("CUDA context")?;
+        let stream = ctx.default_stream();
+        let exl3 = ctx.load_module(Ptx::from_binary(cubins::EXL3.to_vec())).context("loading exl3 cubin")?;
+        Ok(Gpu { ctx, stream, exl3 })
+    }
+
+    fn func(&self, name: &str) -> Result<CudaFunction> {
+        Ok(self.exl3.load_function(name)?)
+    }
+
+    /// Decode an EXL3 linear's inner weight Ŵ `[in, out]` on the GPU (plain reference kernel).
+    pub fn exl3_reconstruct(&self, lin: &bespoke_exl3::Linear) -> Result<CudaSlice<f16>> {
+        let (k, n, words) = (lin.in_features, lin.out_features, lin.bits.words());
+        let trellis = self.stream.clone_htod(lin.trellis)?;
+        let mut out = self.stream.alloc_zeros::<f16>(k * n)?;
+        let (ka, half_k) = match lin.bits {
+            bespoke_exl3::Bits::Int(k) => (k as i32, 0i32),
+            bespoke_exl3::Bits::Half(ka) => (ka as i32, 1i32),
+        };
+        let cb: i32 = match lin.codebook {
+            bespoke_exl3::Codebook::Plain => 0,
+            bespoke_exl3::Codebook::Mcg => 1,
+            bespoke_exl3::Codebook::Mul1 => 2,
+        };
+        let f = self.func("exl3_reconstruct")?;
+        let (ki, ni, wi) = (k as i32, n as i32, words as i32);
+        let cfg = LaunchConfig { grid_dim: (((k / 16) * (n / 16)) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut b = self.stream.launch_builder(&f);
+        b.arg(&trellis).arg(&mut out).arg(&ki).arg(&ni).arg(&wi).arg(&ka).arg(&half_k).arg(&cb);
+        // SAFETY: arguments match the kernel signature; buffers sized k*n and (k/16)*(n/16)*words.
+        unsafe { b.launch(cfg)? };
+        Ok(out)
+    }
+
+    /// Reference `y = x · W` for rows of `x`, via the rotated basis like the CPU reference.
+    pub fn exl3_matvec(&self, lin: &bespoke_exl3::Linear, inner: &CudaSlice<f16>, xs: &[Vec<f32>]) -> Result<Vec<Vec<f32>>> {
+        let (k, n, m) = (lin.in_features, lin.out_features, xs.len());
+        let flat: Vec<f32> = xs.iter().flatten().copied().collect();
+        let mut x = self.stream.clone_htod(&flat)?;
+        let suh = self.stream.clone_htod(lin.suh)?;
+        let svh = self.stream.clone_htod(lin.svh)?;
+        let had = self.func("hadamard128_f32")?;
+        let null: u64 = 0;
+        let ki = k as i32;
+        {
+            let mut b = self.stream.launch_builder(&had);
+            b.arg(&mut x).arg(&ki).arg(&suh).arg(&null);
+            let cfg = LaunchConfig { grid_dim: ((m * k / 128) as u32, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+            unsafe { b.launch(cfg)? };
+        }
+        let mut y = self.stream.alloc_zeros::<f32>(m * n)?;
+        let gemm = self.func("gemm_f16w_naive")?;
+        let (mi, ni) = (m as i32, n as i32);
+        {
+            let mut b = self.stream.launch_builder(&gemm);
+            b.arg(&x).arg(inner).arg(&mut y).arg(&mi).arg(&ki).arg(&ni);
+            let cfg = LaunchConfig { grid_dim: ((n as u32).div_ceil(128), m as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+            unsafe { b.launch(cfg)? };
+        }
+        {
+            let mut b = self.stream.launch_builder(&had);
+            b.arg(&mut y).arg(&ni).arg(&null).arg(&svh);
+            let cfg = LaunchConfig { grid_dim: ((m * n / 128) as u32, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+            unsafe { b.launch(cfg)? };
+        }
+        let host = self.stream.clone_dtoh(&y)?;
+        Ok(host.chunks(n).map(|c| c.to_vec()).collect())
+    }
+}

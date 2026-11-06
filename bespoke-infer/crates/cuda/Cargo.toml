@@ -1,0 +1,12 @@
+[package]
+name = "bespoke-cuda"
+description = "CUDA runtime and kernels (sm_86) for Bespoke-Infer"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bespoke-exl3 = { path = "../exl3" }
+cudarc = { version = "0.19", default-features = false, features = ["driver", "nvrtc", "cuda-13020", "dynamic-loading", "std"] }
+half.workspace = true

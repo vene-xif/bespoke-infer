@@ -7,8 +7,13 @@ version.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+bespoke-cuda = { path = "../cuda", optional = true }
 bespoke-exl3 = { path = "../exl3" }
+half.workspace = true
 bespoke-model = { path = "../model" }
 bespoke-oracle = { path = "../oracle" }
 clap.workspace = true
 serde_json.workspace = true
+
+[features]
+cuda = ["dep:bespoke-cuda"]

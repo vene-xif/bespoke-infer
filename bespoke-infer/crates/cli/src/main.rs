@@ -35,6 +35,15 @@ enum Cmd {
         #[arg(long)]
         out: PathBuf,
     },
+    /// GPU kernel checks against the CPU reference (needs `--features cuda`).
+    #[cfg(feature = "cuda")]
+    CudaCheck {
+        #[arg(long)]
+        model: PathBuf,
+        /// EXL3 tensor prefixes to check.
+        #[arg(long, value_delimiter = ',')]
+        tensors: Vec<String>,
+    },
     /// EXL3 tools.
     Exl3 {
         #[command(subcommand)]
@@ -81,6 +90,8 @@ enum Eval {
 fn main() -> Result<()> {
     match Cli::parse().cmd {
         Cmd::Exl3 { what: Exl3::Compare { a, b, tensor } } => exl3_compare(a, b, tensor),
+        #[cfg(feature = "cuda")]
+        Cmd::CudaCheck { model, tensors } => cuda_check(model, tensors),
         Cmd::RefForward { model, ngram, inputs, cases, out } => ref_forward(model, ngram, inputs, cases, out),
         Cmd::Eval { what: Eval::Kl { reference, candidate, inputs, vocab, cases, output } } => {
             eval_kl(reference, candidate, inputs, vocab, cases, output)
@@ -232,4 +243,43 @@ fn ref_forward(model: PathBuf, ngram: PathBuf, inputs: PathBuf, cases: Vec<Strin
         )?;
     }
     Ok(())
+}
+
+#[cfg(feature = "cuda")]
+fn cuda_check(model: PathBuf, tensors: Vec<String>) -> Result<()> {
+    let ck = bespoke_model::Checkpoint::open(&model)?;
+    let gpu = bespoke_cuda::Gpu::new(0)?;
+    for t in &tensors {
+        let lin = ck.exl3(t)?;
+        let lut = bespoke_exl3::Lut::new(lin.codebook);
+        let cpu = lin.inner_weight_lut(&lut);
+        let dev = gpu.exl3_reconstruct(&lin)?;
+        let gpu_w = gpu.stream.clone_dtoh(&dev)?;
+        let mismatches = cpu.iter().zip(&gpu_w).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        // Mat-vec on 3 pseudo-random rows.
+        let xs: Vec<Vec<f32>> = (0..3)
+            .map(|r| (0..lin.in_features).map(|i| (((i * 7919 + r * 104729) % 1000) as f32 / 500.0 - 1.0)).collect())
+            .collect();
+        let yc = cpu_matvec(&lin, &cpu, &xs);
+        let yg = gpu.exl3_matvec(&lin, &dev, &xs)?;
+        let (mut num, mut den) = (0f64, 0f64);
+        for (a, b) in yc.iter().flatten().zip(yg.iter().flatten()) {
+            num += ((a - b) as f64).powi(2);
+            den += (*a as f64).powi(2);
+        }
+        println!(
+            "{t}: [{}x{}] K={} reconstruct mismatches {mismatches}/{}  matvec rel err {:.2e}",
+            lin.in_features,
+            lin.out_features,
+            lin.bits.as_f32(),
+            cpu.len(),
+            (num / den).sqrt()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+fn cpu_matvec(lin: &bespoke_exl3::Linear, inner: &[half::f16], xs: &[Vec<f32>]) -> Vec<Vec<f32>> {
+    xs.iter().map(|x| lin.matvec(x, inner)).collect()
 }
