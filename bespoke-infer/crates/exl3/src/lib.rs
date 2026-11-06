@@ -150,6 +150,45 @@ pub fn decode_tile(tile: &[u16], bits: Bits, cb: Codebook, out: &mut [f16; 256])
     }
 }
 
+/// All 65,536 codebook values of one codebook, for fast decoding.
+pub struct Lut {
+    pub codebook: Codebook,
+    pub values: Vec<f16>,
+}
+
+impl Lut {
+    pub fn new(codebook: Codebook) -> Lut {
+        Lut { codebook, values: (0..=u16::MAX).map(|w| decode(codebook, w)).collect() }
+    }
+}
+
+/// The tile's bitstream as u32 words in stream order (MSB = earliest bit), plus one wrapped word.
+fn tile_words(tile: &[u16], out: &mut Vec<u32>) {
+    out.clear();
+    for pair in tile.chunks_exact(2) {
+        out.push(pair[0] as u32 | ((pair[1] as u32) << 16));
+    }
+}
+
+/// Fast equivalent of `window`: 16 bits ending at `end` (exclusive), circular.
+fn window_fast(words: &[u32], total_bits: usize, end: usize) -> u16 {
+    let start = (end + total_bits - 16) % total_bits;
+    let i = start / 32;
+    let a = words[i] as u64;
+    let b = words[(i + 1) % words.len()] as u64;
+    let merged = (a << 32) | b; // 64 stream bits starting at word i
+    ((merged >> (48 - start % 32)) & 0xffff) as u16
+}
+
+/// Fast tile decode with a codebook LUT. Same result as `decode_tile`.
+pub fn decode_tile_lut(tile: &[u16], bits: Bits, lut: &Lut, perm: &[usize; 256], words: &mut Vec<u32>, out: &mut [f16]) {
+    tile_words(tile, words);
+    let total = tile.len() * 16;
+    for p in 0..256 {
+        out[perm[p]] = lut.values[window_fast(words, total, bits.end_bit(p) % total) as usize];
+    }
+}
+
 /// One EXL3 linear layer, borrowed from loaded tensors.
 pub struct Linear<'a> {
     pub in_features: usize,
@@ -181,6 +220,27 @@ impl<'a> Linear<'a> {
             for nt in 0..n / 16 {
                 let off = (kt * (n / 16) + nt) * words;
                 decode_tile(&self.trellis[off..off + words], self.bits, self.codebook, &mut tile);
+                for r in 0..16 {
+                    let row = (kt * 16 + r) * n + nt * 16;
+                    w[row..row + 16].copy_from_slice(&tile[r * 16..r * 16 + 16]);
+                }
+            }
+        }
+        w
+    }
+
+    /// `inner_weight` via a codebook LUT (the LUT must match this layer's codebook).
+    pub fn inner_weight_lut(&self, lut: &Lut) -> Vec<f16> {
+        assert_eq!(lut.codebook, self.codebook);
+        let (k, n, words) = (self.in_features, self.out_features, self.bits.words());
+        let mut w = vec![f16::ZERO; k * n];
+        let perm = tensor_core_perm();
+        let mut buf = Vec::with_capacity(words / 2);
+        let mut tile = [f16::ZERO; 256];
+        for kt in 0..k / 16 {
+            for nt in 0..n / 16 {
+                let off = (kt * (n / 16) + nt) * words;
+                decode_tile_lut(&self.trellis[off..off + words], self.bits, lut, &perm, &mut buf, &mut tile);
                 for r in 0..16 {
                     let row = (kt * 16 + r) * n + nt * 16;
                     w[row..row + 16].copy_from_slice(&tile[r * 16..r * 16 + 16]);
@@ -273,6 +333,25 @@ pub fn hadamard128(v: &mut [f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fast_window_matches_bitwise() {
+        let tile: Vec<u16> = (0..56u32).map(|i| (i.wrapping_mul(0x9E37) ^ 0x5A5A) as u16).collect(); // K = 3.5
+        let bits = Bits::from_words(tile.len()).unwrap();
+        let mut words = vec![];
+        tile_words(&tile, &mut words);
+        for p in 0..256 {
+            assert_eq!(window(&tile, bits, p), window_fast(&words, tile.len() * 16, bits.end_bit(p) % (tile.len() * 16)), "p={p}");
+        }
+        for k in 1..=8u32 {
+            let tile: Vec<u16> = (0..16 * k).map(|i| (i.wrapping_mul(40503) ^ 0x1234) as u16).collect();
+            tile_words(&tile, &mut words);
+            for p in 0..256 {
+                let b = Bits::Int(k);
+                assert_eq!(window(&tile, b, p), window_fast(&words, tile.len() * 16, b.end_bit(p) % (tile.len() * 16)));
+            }
+        }
+    }
 
     #[test]
     fn perm_is_a_permutation() {

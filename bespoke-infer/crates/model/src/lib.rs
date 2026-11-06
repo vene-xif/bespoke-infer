@@ -3,18 +3,21 @@
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use bespoke_exl3::{Codebook, Linear};
-use half::f16;
+use half::{bf16, f16};
 use memmap2::Mmap;
 use safetensors::{tensor::TensorView, Dtype, SafeTensors};
+
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
+pub mod flashnext;
+
 pub struct Checkpoint {
     pub root: PathBuf,
     shards: Vec<(PathBuf, Mmap)>,
-    /// tensor name -> shard index
-    index: HashMap<String, usize>,
+    /// tensor name -> (shard index, dtype, shape, absolute byte range in the shard file)
+    index: HashMap<String, (usize, Dtype, Vec<usize>, usize, usize)>,
 }
 
 impl Checkpoint {
@@ -32,9 +35,11 @@ impl Checkpoint {
             let file = File::open(path).with_context(|| format!("{}", path.display()))?;
             // SAFETY: checkpoint files are read-only while mapped.
             let map = unsafe { Mmap::map(&file)? };
-            let (_, meta) = SafeTensors::read_metadata(&map).with_context(|| format!("{}", path.display()))?;
-            for name in meta.tensors().keys() {
-                index.insert(name.clone(), i);
+            let (header_len, meta) = SafeTensors::read_metadata(&map).with_context(|| format!("{}", path.display()))?;
+            let base = 8 + header_len;
+            for (name, info) in meta.tensors() {
+                let (a, b) = info.data_offsets;
+                index.insert(name.clone(), (i, info.dtype, info.shape.clone(), base + a, base + b));
             }
             shards.push((path.clone(), map));
         }
@@ -50,20 +55,40 @@ impl Checkpoint {
     }
 
     pub fn tensor(&self, name: &str) -> Result<TensorView<'_>> {
-        let &i = self.index.get(name).ok_or_else(|| anyhow!("tensor {name} not found"))?;
-        let st = SafeTensors::deserialize(&self.shards[i].1)?;
-        // Re-borrow the view against the mmap's lifetime.
-        let v = st.tensor(name)?;
-        let (dtype, shape, data) = (v.dtype(), v.shape().to_vec(), v.data());
-        // SAFETY: `data` points into self.shards[i].1, which lives as long as self.
-        let data: &[u8] = unsafe { std::slice::from_raw_parts(data.as_ptr(), data.len()) };
-        Ok(TensorView::new(dtype, shape, data)?)
+        let (i, dtype, shape, a, b) = self.index.get(name).ok_or_else(|| anyhow!("tensor {name} not found"))?;
+        Ok(TensorView::new(*dtype, shape.clone(), &self.shards[*i].1[*a..*b])?)
     }
 
     pub fn f16s(&self, name: &str) -> Result<(&[f16], Vec<usize>)> {
         let t = self.tensor(name)?;
         ensure!(t.dtype() == Dtype::F16, "{name}: {:?}, want F16", t.dtype());
         Ok((cast(t.data()), t.shape().to_vec()))
+    }
+
+    /// Any float tensor (F16 / BF16 / F32) converted to f32.
+    pub fn f32s(&self, name: &str) -> Result<(Vec<f32>, Vec<usize>)> {
+        let t = self.tensor(name)?;
+        let shape = t.shape().to_vec();
+        let v = match t.dtype() {
+            Dtype::F16 => cast::<f16>(t.data()).iter().map(|x| x.to_f32()).collect(),
+            Dtype::BF16 => cast::<bf16>(t.data()).iter().map(|x| x.to_f32()).collect(),
+            Dtype::F32 => cast::<f32>(t.data()).to_vec(),
+            d => bail!("{name}: {d:?} is not a float type"),
+        };
+        Ok((v, shape))
+    }
+
+    /// One row of a 2-D float tensor (F16 / BF16), as f32. Used for embedding lookups without converting the table.
+    pub fn row_f32(&self, name: &str, row: usize) -> Result<Vec<f32>> {
+        let t = self.tensor(name)?;
+        let shape = t.shape();
+        ensure!(shape.len() == 2 && row < shape[0], "{name}: row {row} of {shape:?}");
+        let n = shape[1];
+        Ok(match t.dtype() {
+            Dtype::F16 => cast::<f16>(t.data())[row * n..(row + 1) * n].iter().map(|x| x.to_f32()).collect(),
+            Dtype::BF16 => cast::<bf16>(t.data())[row * n..(row + 1) * n].iter().map(|x| x.to_f32()).collect(),
+            d => bail!("{name}: {d:?}"),
+        })
     }
 
     pub fn u16s(&self, name: &str) -> Result<(&[u16], Vec<usize>)> {

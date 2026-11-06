@@ -20,6 +20,21 @@ enum Cmd {
         #[command(subcommand)]
         what: Eval,
     },
+    /// Run the slow CPU reference forward pass (Flash Next) over cases of a token corpus and write logit files in
+    /// the reference-set layout, for scoring with `eval kl`.
+    RefForward {
+        #[arg(long)]
+        model: PathBuf,
+        /// Directory with ngram-bf16.bin / ngram-bf16.json.
+        #[arg(long)]
+        ngram: PathBuf,
+        #[arg(long)]
+        inputs: PathBuf,
+        #[arg(long, value_delimiter = ',')]
+        cases: Vec<String>,
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// EXL3 tools.
     Exl3 {
         #[command(subcommand)]
@@ -66,6 +81,7 @@ enum Eval {
 fn main() -> Result<()> {
     match Cli::parse().cmd {
         Cmd::Exl3 { what: Exl3::Compare { a, b, tensor } } => exl3_compare(a, b, tensor),
+        Cmd::RefForward { model, ngram, inputs, cases, out } => ref_forward(model, ngram, inputs, cases, out),
         Cmd::Eval { what: Eval::Kl { reference, candidate, inputs, vocab, cases, output } } => {
             eval_kl(reference, candidate, inputs, vocab, cases, output)
         }
@@ -175,5 +191,45 @@ fn exl3_compare(a: PathBuf, b: PathBuf, tensor: String) -> Result<()> {
         "rel_rms_diff": (diff / nb).sqrt(),
     });
     println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
+}
+
+fn ref_forward(model: PathBuf, ngram: PathBuf, inputs: PathBuf, cases: Vec<String>, out: PathBuf) -> Result<()> {
+    use bespoke_model::flashnext::{Config, NgramTable, Reference};
+    use std::io::Write;
+    let ck = bespoke_model::Checkpoint::open(&model)?;
+    let cfg = Config::load(&model)?;
+    let r = Reference::new(&ck, cfg.clone(), NgramTable::open(&ngram)?);
+    let inputs = Inputs::open(&inputs)?;
+    std::fs::create_dir_all(&out)?;
+    let mut manifest_cases = vec![];
+    for id in &cases {
+        let case = inputs.cases.get(id).ok_or_else(|| anyhow::anyhow!("case {id} not in inputs"))?;
+        let positions = case.positions();
+        let t0 = std::time::Instant::now();
+        let mut log = |m: &str| eprintln!("[{id} {:>6.1}s] {m}", t0.elapsed().as_secs_f64());
+        let logits = r.forward(&case.token_ids, &mut log)?;
+        let mut f = std::io::BufWriter::new(std::fs::File::create(out.join(format!("{id}.f32")))?);
+        let mut nonfinite = 0u64;
+        for &p in &positions {
+            for v in &logits[p] {
+                nonfinite += (!v.is_finite()) as u64;
+                f.write_all(&v.to_le_bytes())?;
+            }
+        }
+        f.flush()?;
+        manifest_cases.push(json!({
+            "id": id,
+            "logits_file": format!("{id}.f32"),
+            "shape": [positions.len(), cfg.vocab_size],
+            "nonfinite_count": nonfinite,
+            "positions": positions,
+        }));
+        eprintln!("[{id}] done in {:.1}s, {nonfinite} non-finite", t0.elapsed().as_secs_f64());
+        std::fs::write(
+            out.join("manifest.json"),
+            serde_json::to_string_pretty(&json!({"engine": "bespoke cpu reference", "cases": manifest_cases}))?,
+        )?;
+    }
     Ok(())
 }

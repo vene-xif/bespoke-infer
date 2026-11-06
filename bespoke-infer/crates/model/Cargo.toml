@@ -9,6 +9,7 @@ version.workspace = true
 anyhow.workspace = true
 bespoke-exl3 = { path = "../exl3" }
 half.workspace = true
+rayon.workspace = true
 memmap2.workspace = true
 safetensors.workspace = true
 serde.workspace = true

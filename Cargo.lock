@@ -86,6 +86,7 @@ dependencies = [
  "bespoke-exl3",
  "half",
  "memmap2",
+ "rayon",
  "safetensors",
  "serde",
  "serde_json",

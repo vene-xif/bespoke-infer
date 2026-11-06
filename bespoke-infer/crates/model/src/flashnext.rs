@@ -1,0 +1,717 @@
+//! Qwen3.8-Flash-Next (`qwen4_exp`) CPU reference forward pass (M0-PLAN O3′).
+//!
+//! Slow and plain on purpose: f32 activations, f64 where reductions are long, layer-major over a whole case so each
+//! expert is decoded at most once per layer. Ported from the transformers reference
+//! `models/qwen4_exp/modeling_qwen4_exp.py` (Apache-2.0); see M0-PLAN §1 for the model summary.
+
+use crate::Checkpoint;
+use anyhow::{ensure, Context, Result};
+use bespoke_exl3::{Codebook, Linear, Lut};
+use half::{bf16, f16};
+use rayon::prelude::*;
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::os::unix::fs::FileExt;
+use std::path::Path;
+
+const P: &str = "model.language_model";
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct Config {
+    pub hidden_size: usize,
+    pub num_hidden_layers: usize,
+    pub layer_types: Vec<String>,
+    pub hc_count: usize,
+    pub hc_lowrank: usize,
+    pub rms_norm_eps: f64,
+    pub head_dim: usize,
+    pub num_attention_heads: usize,
+    pub num_key_value_heads: usize,
+    pub indexer_budget: usize,
+    pub indexer_compress_ratio: usize,
+    pub indexer_head_dim: usize,
+    pub indexer_n_heads: usize,
+    pub indexer_kv_heads: usize,
+    pub linear_conv_kernel_dim: usize,
+    pub linear_key_head_dim: usize,
+    pub linear_num_key_heads: usize,
+    pub linear_num_value_heads: usize,
+    pub linear_value_head_dim: usize,
+    pub num_experts: usize,
+    pub num_experts_per_tok: usize,
+    pub moe_intermediate_size: usize,
+    pub vocab_size: usize,
+    pub eos_token_id: u32,
+    pub ngram_size: usize,
+    pub heads_per_ngram: usize,
+    pub ple_embed_dim: usize,
+    pub ple_conv_kernel_size: usize,
+    pub ple_layer_ids: Vec<usize>,
+    pub rope_parameters: RopeParams,
+    pub output_gate_type: String,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct RopeParams {
+    pub rope_theta: f64,
+    pub partial_rotary_factor: f64,
+}
+
+impl Config {
+    pub fn load(model_dir: &Path) -> Result<Config> {
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(model_dir.join("config.json"))?)?;
+        let t = v.get("text_config").unwrap_or(&v).clone();
+        let c: Config = serde_json::from_value(t).context("text_config")?;
+        ensure!(c.output_gate_type == "sigmoid", "only the sigmoid GDN output gate is implemented");
+        Ok(c)
+    }
+}
+
+/// The n-gram (PLE) embedding table as one raw BF16 file `[rows, 160]` (tools/fetch_ngram_table.py) plus its
+/// hash buffers.
+pub struct NgramTable {
+    file: File,
+    pub row_dim: usize,
+    pub head_vocab_sizes: Vec<u64>,
+    pub head_offsets: Vec<u64>,
+    pub layer_multipliers: Vec<u64>,
+}
+
+impl NgramTable {
+    pub fn open(dir: &Path) -> Result<NgramTable> {
+        let man: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("ngram-bf16.json"))?)?;
+        let buf = |name: &str| -> Result<Vec<u64>> {
+            let b = &man["buffers"][name];
+            ensure!(b["dtype"] == "I64", "{name}: {}", b["dtype"]);
+            let bytes: Vec<u8> = (0..b["hex"].as_str().unwrap().len() / 2)
+                .map(|i| u8::from_str_radix(&b["hex"].as_str().unwrap()[2 * i..2 * i + 2], 16).unwrap())
+                .collect();
+            Ok(bytes.chunks_exact(8).map(|c| i64::from_le_bytes(c.try_into().unwrap()) as u64).collect())
+        };
+        let t = NgramTable {
+            file: File::open(dir.join("ngram-bf16.bin"))?,
+            row_dim: 160,
+            head_vocab_sizes: buf("ngram_heads_vocab_sizes")?,
+            head_offsets: buf("ngram_heads_offsets")?,
+            layer_multipliers: buf("layer_multipliers")?,
+        };
+        Ok(t)
+    }
+
+    fn row(&self, r: u64) -> Result<Vec<f32>> {
+        let mut b = vec![0u8; self.row_dim * 2];
+        self.file.read_exact_at(&mut b, r * (self.row_dim as u64) * 2)?;
+        Ok(b.chunks_exact(2).map(|c| bf16::from_le_bytes([c[0], c[1]]).to_f32()).collect())
+    }
+}
+
+// ---------------------------------------------------------------- math helpers
+
+fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+fn silu(x: f32) -> f32 {
+    x * sigmoid(x)
+}
+
+fn softplus(x: f32) -> f32 {
+    if x > 20.0 { x } else { x.exp().ln_1p() }
+}
+
+/// Qwen "zero-centred" RMSNorm, `x / rms(x) · (1 + w)`, over groups of `group` elements.
+fn rmsnorm_1p(x: &[f32], w: &[f32], group: usize, eps: f64) -> Vec<f32> {
+    let mut out = vec![0f32; x.len()];
+    for (g, (xs, os)) in x.chunks(group).zip(out.chunks_mut(group)).enumerate() {
+        let ms = xs.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>() / group as f64;
+        let r = 1.0 / (ms + eps).sqrt();
+        for i in 0..group {
+            os[i] = (xs[i] as f64 * r) as f32 * (1.0 + w[g * group + i]);
+        }
+    }
+    out
+}
+
+fn rmsnorm_plain(x: &[f32], w: &[f32], eps: f64) -> Vec<f32> {
+    let ms = x.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>() / x.len() as f64;
+    let r = 1.0 / (ms + eps).sqrt();
+    x.iter().zip(w).map(|(v, w)| (*v as f64 * r) as f32 * w).collect()
+}
+
+fn l2norm(x: &mut [f32]) {
+    let s = x.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>();
+    let r = (1.0 / (s + 1e-6).sqrt()) as f32;
+    for v in x {
+        *v *= r;
+    }
+}
+
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(x, y)| (*x as f64) * (*y as f64)).sum::<f64>() as f32
+}
+
+/// `y[t] = W · x[t]` for a torch-layout dense weight `W: [out, in]`.
+fn linear_rows(xs: &[Vec<f32>], w: &[f32], out: usize, inp: usize) -> Vec<Vec<f32>> {
+    xs.par_iter().map(|x| (0..out).map(|o| dot(&w[o * inp..(o + 1) * inp], x)).collect()).collect()
+}
+
+/// EXL3 linear on a batch of rows, through the rotated basis: `y = H(H(x∘suh)·Ŵ)∘svh`.
+fn exl3_rows(lin: &Linear, lut: &Lut, xs: &[Vec<f32>]) -> Vec<Vec<f32>> {
+    let inner = lin.inner_weight_lut(lut);
+    exl3_rows_inner(lin, &inner, xs)
+}
+
+fn exl3_rows_inner(lin: &Linear, inner: &[f16], xs: &[Vec<f32>]) -> Vec<Vec<f32>> {
+    let (k, n) = (lin.in_features, lin.out_features);
+    let rot: Vec<Vec<f32>> = xs
+        .iter()
+        .map(|x| {
+            let mut r: Vec<f32> = x.iter().zip(lin.suh).map(|(a, s)| a * s.to_f32()).collect();
+            for b in (0..k).step_by(128) {
+                bespoke_exl3::hadamard128(&mut r[b..b + 128]);
+            }
+            r
+        })
+        .collect();
+    // Columns in parallel; f64 accumulation over k.
+    const CB: usize = 128;
+    let blocks: Vec<Vec<Vec<f32>>> = (0..n / CB)
+        .into_par_iter()
+        .map(|cb| {
+            let mut acc = vec![vec![0f64; CB]; rot.len()];
+            let mut wrow = [0f32; CB];
+            for kk in 0..k {
+                let base = kk * n + cb * CB;
+                for (j, w) in inner[base..base + CB].iter().enumerate() {
+                    wrow[j] = w.to_f32();
+                }
+                for (t, r) in rot.iter().enumerate() {
+                    let xv = r[kk] as f64;
+                    if xv != 0.0 {
+                        for j in 0..CB {
+                            acc[t][j] += xv * wrow[j] as f64;
+                        }
+                    }
+                }
+            }
+            acc.into_iter().map(|a| a.into_iter().map(|v| v as f32).collect()).collect()
+        })
+        .collect();
+    (0..rot.len())
+        .map(|t| {
+            let mut y = vec![0f32; n];
+            for (cb, blk) in blocks.iter().enumerate() {
+                y[cb * CB..(cb + 1) * CB].copy_from_slice(&blk[t]);
+            }
+            for b in (0..n).step_by(128) {
+                bespoke_exl3::hadamard128(&mut y[b..b + 128]);
+            }
+            for (yc, s) in y.iter_mut().zip(lin.svh) {
+                *yc *= s.to_f32();
+            }
+            y
+        })
+        .collect()
+}
+
+/// RoPE on the first `rot` dims with transformers' `rotate_half` layout (text positions: all M-RoPE axes equal).
+fn rope(x: &mut [f32], pos: usize, rot: usize, theta: f64) {
+    let half = rot / 2;
+    for i in 0..half {
+        let inv = 1.0 / theta.powf((2 * i) as f64 / rot as f64);
+        let a = pos as f64 * inv;
+        let (s, c) = (a.sin() as f32, a.cos() as f32);
+        let (x1, x2) = (x[i], x[i + half]);
+        x[i] = x1 * c - x2 * s;
+        x[i + half] = x2 * c + x1 * s;
+    }
+}
+
+// ---------------------------------------------------------------- the model
+
+pub struct Reference<'a> {
+    pub ck: &'a Checkpoint,
+    pub cfg: Config,
+    pub ngram: NgramTable,
+    luts: BTreeMap<u8, Lut>,
+}
+
+fn cb_key(c: Codebook) -> u8 {
+    match c {
+        Codebook::Plain => 0,
+        Codebook::Mcg => 1,
+        Codebook::Mul1 => 2,
+    }
+}
+
+impl<'a> Reference<'a> {
+    pub fn new(ck: &'a Checkpoint, cfg: Config, ngram: NgramTable) -> Reference<'a> {
+        let luts = [Codebook::Plain, Codebook::Mcg, Codebook::Mul1].into_iter().map(|c| (cb_key(c), Lut::new(c))).collect();
+        Reference { ck, cfg, ngram, luts }
+    }
+
+    fn lut(&self, c: Codebook) -> &Lut {
+        &self.luts[&cb_key(c)]
+    }
+
+    fn exl3(&self, name: &str, xs: &[Vec<f32>]) -> Result<Vec<Vec<f32>>> {
+        let lin = self.ck.exl3(name)?;
+        Ok(exl3_rows(&lin, self.lut(lin.codebook), xs))
+    }
+
+    fn dense(&self, name: &str, xs: &[Vec<f32>]) -> Result<Vec<Vec<f32>>> {
+        let (w, shape) = self.ck.f32s(name)?;
+        ensure!(shape.len() == 2, "{name}: {shape:?}");
+        Ok(linear_rows(xs, &w, shape[0], shape[1]))
+    }
+
+    fn vec(&self, name: &str) -> Result<Vec<f32>> {
+        Ok(self.ck.f32s(name)?.0)
+    }
+
+    /// Logits for every position of `tokens` (row i = after consuming token i).
+    pub fn forward(&self, tokens: &[u32], log: &mut dyn FnMut(&str)) -> Result<Vec<Vec<f32>>> {
+        let c = &self.cfg;
+        let (h, hc) = (c.hidden_size, c.hc_count);
+        // Embedding, repeated into the hyper-connection streams.
+        let mut hs: Vec<Vec<f32>> = tokens
+            .iter()
+            .map(|&t| {
+                let e = self.ck.row_f32(&format!("{P}.embed_tokens.weight"), t as usize)?;
+                Ok(e.repeat(hc))
+            })
+            .collect::<Result<_>>()?;
+        for l in 0..c.num_hidden_layers {
+            if c.ple_layer_ids.contains(&(l + 1)) {
+                let add = self.ple(l, tokens, &hs)?;
+                for (x, a) in hs.iter_mut().zip(&add) {
+                    for (v, d) in x.iter_mut().zip(a) {
+                        *v += d;
+                    }
+                }
+            }
+            let is_attn = c.layer_types[l] == "full_attention";
+            // Token mixer.
+            let (mixed, inject) = self.gated_residual(&format!("{P}.layers.{l}.attn_hyper_connection"), &hs, true)?;
+            let out = if is_attn { self.attention(l, &mixed)? } else { self.gdn(l, &mixed)? };
+            inject_into(&mut hs, &out, &inject.unwrap(), h);
+            // MoE.
+            let (mixed, inject) = self.gated_residual(&format!("{P}.layers.{l}.mlp_hyper_connection"), &hs, true)?;
+            let out = self.moe(l, &mixed)?;
+            inject_into(&mut hs, &out, &inject.unwrap(), h);
+            log(&format!("layer {l} ({}) done", if is_attn { "attn" } else { "gdn" }));
+        }
+        let (mixed, _) = self.gated_residual(&format!("{P}.hyper_connection_mixer"), &hs, false)?;
+        let logits = self.exl3("lm_head", &mixed)?;
+        Ok(logits)
+    }
+
+    /// Qwen4ExpTextGatedResidual: sublayer input (mean of gated, normed streams) and per-stream inject weights.
+    fn gated_residual(&self, p: &str, hs: &[Vec<f32>], combine: bool) -> Result<(Vec<Vec<f32>>, Option<Vec<Vec<f32>>>)> {
+        let c = &self.cfg;
+        let (h, hc) = (c.hidden_size, c.hc_count);
+        let norm_w = self.vec(&format!("{p}.hc_norm.weight"))?;
+        let normed: Vec<Vec<f32>> = hs.par_iter().map(|x| rmsnorm_1p(x, &norm_w, h, c.rms_norm_eps)).collect();
+        let down = self.dense(&format!("{p}.input_mix_weight_down.weight"), &normed)?;
+        let down: Vec<Vec<f32>> = down.into_iter().map(|v| v.into_iter().map(|x| silu(x / hc as f32)).collect()).collect();
+        let up = self.dense(&format!("{p}.input_mix_weight_up.weight"), &down)?;
+        let mixed = normed
+            .iter()
+            .zip(&up)
+            .map(|(n, u)| {
+                (0..h).map(|i| (0..hc).map(|s| sigmoid(u[s * h + i]) * n[s * h + i]).sum::<f32>() / hc as f32).collect()
+            })
+            .collect();
+        let inject = if combine {
+            let w = self.dense(&format!("{p}.block_inject_weight.weight"), &normed)?;
+            Some(w.into_iter().map(|v| v.into_iter().map(|x| 2.0 * sigmoid(x / hc as f32)).collect()).collect())
+        } else {
+            None
+        };
+        Ok((mixed, inject))
+    }
+
+    // ------------------------------------------------ PLE / n-gram
+
+    fn ple(&self, l: usize, tokens: &[u32], hs: &[Vec<f32>]) -> Result<Vec<Vec<f32>>> {
+        let c = &self.cfg;
+        let (h, hc) = (c.hidden_size, c.hc_count);
+        let p = format!("{P}.layers.{l}.ple");
+        let n_ctx = c.ngram_size - 1;
+        let eos = c.eos_token_id as u64;
+        // History: n_ctx EOS tokens before the sequence (no cache), then the tokens.
+        let hist: Vec<u64> = std::iter::repeat_n(eos, n_ctx).chain(tokens.iter().map(|&t| t as u64)).collect();
+        // Segment start: one past the last EOS strictly before each position.
+        let mut seg_start = vec![0usize; hist.len()];
+        let mut last_eos: isize = -1;
+        for (i, &t) in hist.iter().enumerate() {
+            seg_start[i] = (last_eos + 1) as usize;
+            if t == eos {
+                last_eos = i as isize;
+            }
+        }
+        let shifted = |i: usize, s: usize| -> u64 {
+            if s == 0 {
+                return hist[i];
+            }
+            if i >= s && i - seg_start[i] >= s { hist[i - s] } else { eos }
+        };
+        let m = &self.ngram.layer_multipliers;
+        let embeds: Vec<Vec<f32>> = (n_ctx..hist.len())
+            .map(|i| {
+                let mut e = Vec::with_capacity(c.ple_embed_dim);
+                for ng in 2..=c.ngram_size {
+                    let mut mixed = shifted(i, 0).wrapping_mul(m[0]);
+                    for pos in 1..ng {
+                        mixed ^= shifted(i, pos).wrapping_mul(m[pos]);
+                    }
+                    for hd in 0..c.heads_per_ngram {
+                        let head = (ng - 2) * c.heads_per_ngram + hd;
+                        let id = mixed % self.ngram.head_vocab_sizes[head] + self.ngram.head_offsets[head];
+                        e.extend(self.ngram.row(id)?);
+                    }
+                }
+                Ok(e)
+            })
+            .collect::<Result<_>>()?;
+        let nk = self.vec(&format!("{p}.norm_key.weight"))?;
+        let nq = self.vec(&format!("{p}.norm_query.weight"))?;
+        let nc = self.vec(&format!("{p}.norm_conv.weight"))?;
+        let keys = self.dense(&format!("{p}.key_proj.weight"), &embeds)?;
+        let values = self.dense(&format!("{p}.value_proj.weight"), &embeds)?;
+        let mut gated = vec![];
+        let mut gated_normed = vec![];
+        for t in 0..tokens.len() {
+            let kn = rmsnorm_1p(&keys[t], &nk, h, c.rms_norm_eps);
+            let qn = rmsnorm_1p(&hs[t], &nq, h, c.rms_norm_eps);
+            let mut gv = vec![0f32; hc * h];
+            for s in 0..hc {
+                let g = dot(&kn[s * h..(s + 1) * h], &qn[s * h..(s + 1) * h]) / (h as f32).sqrt();
+                let g = g.abs().max(1e-6).sqrt() * g.signum();
+                let sg = sigmoid(g);
+                for i in 0..h {
+                    gv[s * h + i] = sg * values[t][i];
+                }
+            }
+            gated_normed.push(rmsnorm_1p(&gv, &nc, h, c.rms_norm_eps));
+            gated.push(gv);
+        }
+        // Dilated causal depthwise conv (kernel k, dilation = ngram_size), then SiLU.
+        let (cw, _) = self.ck.f32s(&format!("{p}.conv1d.weight"))?;
+        let (k, dil) = (c.ple_conv_kernel_size, c.ngram_size);
+        let out = (0..tokens.len())
+            .map(|t| {
+                (0..hc * h)
+                    .map(|ch| {
+                        let mut acc = 0f32;
+                        for j in 0..k {
+                            let back = (k - 1 - j) * dil;
+                            if t >= back {
+                                acc += cw[ch * k + j] * gated_normed[t - back][ch];
+                            }
+                        }
+                        gated[t][ch] + silu(acc)
+                    })
+                    .collect()
+            })
+            .collect();
+        Ok(out)
+    }
+
+    // ------------------------------------------------ Gated DeltaNet
+
+    fn gdn(&self, l: usize, xs: &[Vec<f32>]) -> Result<Vec<Vec<f32>>> {
+        let c = &self.cfg;
+        let p = format!("{P}.layers.{l}.linear_attn");
+        let (nk, nv, dk, dv) = (c.linear_num_key_heads, c.linear_num_value_heads, c.linear_key_head_dim, c.linear_value_head_dim);
+        let (kd, vd) = (nk * dk, nv * dv);
+        let qkv = self.exl3(&format!("{p}.in_proj_qkv"), xs)?;
+        let z = self.exl3(&format!("{p}.in_proj_z"), xs)?;
+        let b = self.dense(&format!("{p}.in_proj_b.weight"), xs)?;
+        let a = self.dense(&format!("{p}.in_proj_a.weight"), xs)?;
+        let (cw, _) = self.ck.f32s(&format!("{p}.conv1d.weight"))?;
+        let a_log = self.vec(&format!("{p}.A_log"))?;
+        let dt_bias = self.vec(&format!("{p}.dt_bias"))?;
+        let norm_w = self.vec(&format!("{p}.norm.weight"))?;
+        let k = c.linear_conv_kernel_dim;
+        let ch = 2 * kd + vd;
+        let rep = nv / nk;
+        let mut state = vec![0f32; nv * dk * dv]; // [head][dk][dv]
+        let mut outs = vec![];
+        for t in 0..xs.len() {
+            // Causal depthwise conv over the mixed qkv channels, SiLU.
+            let conv: Vec<f32> = (0..ch)
+                .map(|cc| {
+                    let mut acc = 0f32;
+                    for j in 0..k {
+                        let back = k - 1 - j;
+                        if t >= back {
+                            acc += cw[cc * k + j] * qkv[t - back][cc];
+                        }
+                    }
+                    silu(acc)
+                })
+                .collect();
+            let (q_all, rest) = conv.split_at(kd);
+            let (k_all, v_all) = rest.split_at(kd);
+            let mut core = vec![0f32; vd];
+            state.par_chunks_mut(dk * dv).zip(core.par_chunks_mut(dv)).enumerate().for_each(|(hv, (st, out))| {
+                let hk = hv / rep;
+                let mut q = q_all[hk * dk..(hk + 1) * dk].to_vec();
+                let mut kk = k_all[hk * dk..(hk + 1) * dk].to_vec();
+                l2norm(&mut q);
+                l2norm(&mut kk);
+                let qs = 1.0 / (dk as f32).sqrt();
+                for x in &mut q {
+                    *x *= qs;
+                }
+                let v = &v_all[hv * dv..(hv + 1) * dv];
+                let beta = sigmoid(b[t][hv]);
+                let g = -a_log[hv].exp() * softplus(a[t][hv] + dt_bias[hv]);
+                let decay = g.exp();
+                for s in st.iter_mut() {
+                    *s *= decay;
+                }
+                // kv_mem[j] = sum_i S[i][j] k[i]
+                let mut delta = vec![0f32; dv];
+                for j in 0..dv {
+                    let mut m = 0f64;
+                    for i in 0..dk {
+                        m += st[i * dv + j] as f64 * kk[i] as f64;
+                    }
+                    delta[j] = (v[j] - m as f32) * beta;
+                }
+                for i in 0..dk {
+                    for j in 0..dv {
+                        st[i * dv + j] += kk[i] * delta[j];
+                    }
+                }
+                for j in 0..dv {
+                    let mut o = 0f64;
+                    for i in 0..dk {
+                        o += st[i * dv + j] as f64 * q[i] as f64;
+                    }
+                    out[j] = o as f32;
+                }
+            });
+            // Gated RMSNorm per value head (sigmoid gate), then out_proj below.
+            let mut normed = vec![0f32; vd];
+            for hv in 0..nv {
+                let n = rmsnorm_plain(&core[hv * dv..(hv + 1) * dv], &norm_w, c.rms_norm_eps);
+                for j in 0..dv {
+                    normed[hv * dv + j] = n[j] * sigmoid(z[t][hv * dv + j]);
+                }
+            }
+            outs.push(normed);
+        }
+        self.exl3(&format!("{p}.out_proj"), &outs)
+    }
+
+    // ------------------------------------------------ QSA attention
+
+    fn attention(&self, l: usize, xs: &[Vec<f32>]) -> Result<Vec<Vec<f32>>> {
+        let c = &self.cfg;
+        let p = format!("{P}.layers.{l}.self_attn");
+        let (nh, nkv, hd) = (c.num_attention_heads, c.num_key_value_heads, c.head_dim);
+        let rot = (hd as f64 * c.rope_parameters.partial_rotary_factor) as usize;
+        let theta = c.rope_parameters.rope_theta;
+        let qg = self.exl3(&format!("{p}.q_proj"), xs)?;
+        let kp = self.exl3(&format!("{p}.k_proj"), xs)?;
+        let vp = self.exl3(&format!("{p}.v_proj"), xs)?;
+        let qn_w = self.vec(&format!("{p}.q_norm.weight"))?;
+        let kn_w = self.vec(&format!("{p}.k_norm.weight"))?;
+        let t_len = xs.len();
+        let mut qs = vec![]; // [t][head][hd]
+        let mut gates = vec![];
+        let mut ks = vec![];
+        let mut vs = vec![];
+        for t in 0..t_len {
+            let mut q = vec![0f32; nh * hd];
+            let mut g = vec![0f32; nh * hd];
+            for hh in 0..nh {
+                let base = hh * 2 * hd;
+                let mut qh = rmsnorm_1p(&qg[t][base..base + hd], &qn_w, hd, c.rms_norm_eps);
+                rope(&mut qh, t, rot, theta);
+                q[hh * hd..(hh + 1) * hd].copy_from_slice(&qh);
+                g[hh * hd..(hh + 1) * hd].copy_from_slice(&qg[t][base + hd..base + 2 * hd]);
+            }
+            let mut k = vec![0f32; nkv * hd];
+            for kh in 0..nkv {
+                let mut kv = rmsnorm_1p(&kp[t][kh * hd..(kh + 1) * hd], &kn_w, hd, c.rms_norm_eps);
+                rope(&mut kv, t, rot, theta);
+                k[kh * hd..(kh + 1) * hd].copy_from_slice(&kv);
+            }
+            qs.push(q);
+            gates.push(g);
+            ks.push(k);
+            vs.push(vp[t].clone());
+        }
+        let selected = self.qsa_select(l, xs)?;
+        let scale = 1.0 / (hd as f64).sqrt();
+        let group = nh / nkv;
+        let outs: Vec<Vec<f32>> = (0..t_len)
+            .into_par_iter()
+            .map(|t| {
+                let sel = &selected[t];
+                let mut out = vec![0f32; nh * hd];
+                for hh in 0..nh {
+                    let kh = hh / group;
+                    let q = &qs[t][hh * hd..(hh + 1) * hd];
+                    let scores: Vec<f64> =
+                        sel.iter().map(|&j| dot(q, &ks[j][kh * hd..(kh + 1) * hd]) as f64 * scale).collect();
+                    let mx = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                    let ws: Vec<f64> = scores.iter().map(|s| (s - mx).exp()).collect();
+                    let z: f64 = ws.iter().sum();
+                    for d in 0..hd {
+                        let mut acc = 0f64;
+                        for (w, &j) in ws.iter().zip(sel) {
+                            acc += w * vs[j][kh * hd + d] as f64;
+                        }
+                        out[hh * hd + d] = (acc / z) as f32 * sigmoid(gates[t][hh * hd + d]);
+                    }
+                }
+                out
+            })
+            .collect();
+        self.exl3(&format!("{p}.o_proj"), &outs)
+    }
+
+    /// Token indices each query attends to: top `budget/ratio` blocks of `ratio` tokens by the indexer, plus the
+    /// incomplete tail block. With ≤ budget visible tokens every block is selected (dense).
+    fn qsa_select(&self, l: usize, xs: &[Vec<f32>]) -> Result<Vec<Vec<usize>>> {
+        let c = &self.cfg;
+        let ratio = c.indexer_compress_ratio;
+        let block_topk = c.indexer_budget / ratio;
+        let t_len = xs.len();
+        if t_len <= c.indexer_budget {
+            // Every complete block is selected and the tail is always included: dense causal attention.
+            return Ok((0..t_len).map(|t| (0..=t).collect()).collect());
+        }
+        let p = format!("{P}.layers.{l}.self_attn.indexer");
+        let (ih, ihd) = (c.indexer_n_heads, c.indexer_head_dim);
+        ensure!(c.indexer_kv_heads == 1, "one indexer kv head");
+        let rot = (ihd as f64 * c.rope_parameters.partial_rotary_factor) as usize;
+        let theta = c.rope_parameters.rope_theta;
+        let qk = self.exl3(&format!("{p}.index_qk_proj"), xs)?;
+        let qn_w = self.vec(&format!("{p}.q_layernorm.weight"))?;
+        let kn_w = self.vec(&format!("{p}.k_layernorm.weight"))?;
+        let qs: Vec<Vec<f32>> = (0..t_len)
+            .map(|t| {
+                let mut q = vec![];
+                for hh in 0..ih {
+                    let mut qh = rmsnorm_1p(&qk[t][hh * ihd..(hh + 1) * ihd], &qn_w, ihd, c.rms_norm_eps);
+                    rope(&mut qh, t, rot, theta);
+                    q.extend(qh);
+                }
+                q
+            })
+            .collect();
+        let raw_k: Vec<&[f32]> = (0..t_len).map(|t| &qk[t][ih * ihd..(ih + 1) * ihd]).collect();
+        // Block keys: mean of the block's raw keys, RMSNorm, RoPE at the block's first position.
+        let n_blocks = t_len / ratio;
+        let block_keys: Vec<Vec<f32>> = (0..n_blocks)
+            .map(|b| {
+                let mut m = vec![0f32; ihd];
+                for t in b * ratio..(b + 1) * ratio {
+                    for d in 0..ihd {
+                        m[d] += raw_k[t][d];
+                    }
+                }
+                for d in &mut m {
+                    *d /= ratio as f32;
+                }
+                let mut k = rmsnorm_1p(&m, &kn_w, ihd, c.rms_norm_eps);
+                rope(&mut k, b * ratio, rot, theta);
+                k
+            })
+            .collect();
+        let scale = 1.0 / (ihd as f32).sqrt();
+        Ok((0..t_len)
+            .into_par_iter()
+            .map(|t| {
+                let complete = (t + 1) / ratio;
+                let mut sel = vec![];
+                if complete > 0 {
+                    let mut scored: Vec<(f32, usize)> = (0..complete)
+                        .map(|b| {
+                            let s: f32 = (0..ih).map(|hh| dot(&qs[t][hh * ihd..(hh + 1) * ihd], &block_keys[b]).max(0.0)).sum();
+                            (s * scale, b)
+                        })
+                        .collect();
+                    // torch.topk: highest scores; ties broken towards the lower index here (see SPEC risk note).
+                    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap().then(a.1.cmp(&b.1)));
+                    let mut blocks: Vec<usize> = scored.iter().take(block_topk.min(complete)).map(|x| x.1).collect();
+                    blocks.sort_unstable();
+                    for b in blocks {
+                        sel.extend(b * ratio..(b + 1) * ratio);
+                    }
+                }
+                sel.extend(complete * ratio..=t);
+                sel
+            })
+            .collect())
+    }
+
+    // ------------------------------------------------ MoE
+
+    fn moe(&self, l: usize, xs: &[Vec<f32>]) -> Result<Vec<Vec<f32>>> {
+        let c = &self.cfg;
+        let p = format!("{P}.layers.{l}.mlp");
+        let logits = self.dense(&format!("{p}.gate.weight"), xs)?;
+        let mut routes: Vec<Vec<(usize, f32)>> = vec![];
+        for lg in &logits {
+            let mx = lg.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let ex: Vec<f64> = lg.iter().map(|v| ((v - mx) as f64).exp()).collect();
+            let z: f64 = ex.iter().sum();
+            let mut idx: Vec<usize> = (0..c.num_experts).collect();
+            idx.sort_by(|&a, &b| ex[b].partial_cmp(&ex[a]).unwrap().then(a.cmp(&b)));
+            let top: Vec<usize> = idx[..c.num_experts_per_tok].to_vec();
+            let s: f64 = top.iter().map(|&e| ex[e] / z).sum();
+            routes.push(top.iter().map(|&e| (e, (ex[e] / z / s) as f32)).collect());
+        }
+        let mut out = vec![vec![0f32; c.hidden_size]; xs.len()];
+        // Group tokens by expert so each expert is decoded once.
+        let mut by_expert: BTreeMap<usize, Vec<(usize, f32)>> = BTreeMap::new();
+        for (t, r) in routes.iter().enumerate() {
+            for &(e, w) in r {
+                by_expert.entry(e).or_default().push((t, w));
+            }
+        }
+        for (e, users) in &by_expert {
+            let rows: Vec<Vec<f32>> = users.iter().map(|(t, _)| xs[*t].clone()).collect();
+            let y = self.swiglu(&format!("{p}.experts.{e}"), &rows)?;
+            for ((t, w), yy) in users.iter().zip(y) {
+                for (o, v) in out[*t].iter_mut().zip(yy) {
+                    *o += w * v;
+                }
+            }
+        }
+        let shared = self.swiglu(&format!("{p}.shared_expert"), xs)?;
+        let sg = self.dense(&format!("{p}.shared_expert_gate.weight"), xs)?;
+        for t in 0..xs.len() {
+            let g = sigmoid(sg[t][0]);
+            for (o, v) in out[t].iter_mut().zip(&shared[t]) {
+                *o += g * v;
+            }
+        }
+        Ok(out)
+    }
+
+    fn swiglu(&self, p: &str, xs: &[Vec<f32>]) -> Result<Vec<Vec<f32>>> {
+        let g = self.exl3(&format!("{p}.gate_proj"), xs)?;
+        let u = self.exl3(&format!("{p}.up_proj"), xs)?;
+        let a: Vec<Vec<f32>> = g.iter().zip(&u).map(|(g, u)| g.iter().zip(u).map(|(a, b)| silu(*a) * b).collect()).collect();
+        self.exl3(&format!("{p}.down_proj"), &a)
+    }
+}
+
+fn inject_into(hs: &mut [Vec<f32>], out: &[Vec<f32>], inject: &[Vec<f32>], h: usize) {
+    for ((x, o), w) in hs.iter_mut().zip(out).zip(inject) {
+        for (s, ws) in w.iter().enumerate() {
+            for i in 0..h {
+                x[s * h + i] += o[i] * ws;
+            }
+        }
+    }
+}
