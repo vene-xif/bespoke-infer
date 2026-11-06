@@ -258,7 +258,7 @@ fn cuda_check(model: PathBuf, tensors: Vec<String>) -> Result<()> {
         let mismatches = cpu.iter().zip(&gpu_w).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
         // Mat-vec on 3 pseudo-random rows.
         let xs: Vec<Vec<f32>> = (0..3)
-            .map(|r| (0..lin.in_features).map(|i| (((i * 7919 + r * 104729) % 1000) as f32 / 500.0 - 1.0)).collect())
+            .map(|r| (0..lin.in_features).map(|i| ((i * 7919 + r * 104729) % 1000) as f32 / 500.0 - 1.0).collect())
             .collect();
         let yc = cpu_matvec(&lin, &cpu, &xs);
         let yg = gpu.exl3_matvec(&lin, &dev, &xs)?;

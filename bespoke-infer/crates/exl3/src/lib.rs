@@ -14,6 +14,7 @@
 
 use anyhow::{ensure, Result};
 use half::f16;
+use std::borrow::Cow;
 
 /// Codebook selector, as exllamav3 numbers them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -196,13 +197,19 @@ pub struct Linear<'a> {
     pub bits: Bits,
     pub codebook: Codebook,
     /// `[in/16, out/16, words]` u16.
-    pub trellis: &'a [u16],
-    pub suh: &'a [f16],
-    pub svh: &'a [f16],
+    pub trellis: Cow<'a, [u16]>,
+    pub suh: Cow<'a, [f16]>,
+    pub svh: Cow<'a, [f16]>,
 }
 
 impl<'a> Linear<'a> {
-    pub fn new(trellis: &'a [u16], trellis_shape: [usize; 3], suh: &'a [f16], svh: &'a [f16], codebook: Codebook) -> Result<Self> {
+    pub fn new(
+        trellis: Cow<'a, [u16]>,
+        trellis_shape: [usize; 3],
+        suh: Cow<'a, [f16]>,
+        svh: Cow<'a, [f16]>,
+        codebook: Codebook,
+    ) -> Result<Self> {
         let [kt, nt, words] = trellis_shape;
         let bits = Bits::from_words(words)?;
         ensure!(trellis.len() == kt * nt * words, "trellis length");
@@ -289,7 +296,7 @@ impl<'a> Linear<'a> {
     pub fn matvec(&self, x: &[f32], inner: &[f16]) -> Vec<f32> {
         let (k, n) = (self.in_features, self.out_features);
         assert_eq!(x.len(), k);
-        let mut xr: Vec<f32> = x.iter().zip(self.suh).map(|(a, s)| a * s.to_f32()).collect();
+        let mut xr: Vec<f32> = x.iter().zip(self.suh.iter()).map(|(a, s)| a * s.to_f32()).collect();
         for b in (0..k).step_by(128) {
             hadamard128(&mut xr[b..b + 128]);
         }
@@ -303,7 +310,7 @@ impl<'a> Linear<'a> {
         for b in (0..n).step_by(128) {
             hadamard128(&mut y[b..b + 128]);
         }
-        for (yc, s) in y.iter_mut().zip(self.svh) {
+        for (yc, s) in y.iter_mut().zip(self.svh.iter()) {
             *yc *= s.to_f32();
         }
         y

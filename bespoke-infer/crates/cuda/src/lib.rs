@@ -31,7 +31,7 @@ impl Gpu {
     /// Decode an EXL3 linear's inner weight Ŵ `[in, out]` on the GPU (plain reference kernel).
     pub fn exl3_reconstruct(&self, lin: &bespoke_exl3::Linear) -> Result<CudaSlice<f16>> {
         let (k, n, words) = (lin.in_features, lin.out_features, lin.bits.words());
-        let trellis = self.stream.clone_htod(lin.trellis)?;
+        let trellis = self.stream.clone_htod(&lin.trellis[..])?;
         let mut out = self.stream.alloc_zeros::<f16>(k * n)?;
         let (ka, half_k) = match lin.bits {
             bespoke_exl3::Bits::Int(k) => (k as i32, 0i32),
@@ -57,8 +57,8 @@ impl Gpu {
         let (k, n, m) = (lin.in_features, lin.out_features, xs.len());
         let flat: Vec<f32> = xs.iter().flatten().copied().collect();
         let mut x = self.stream.clone_htod(&flat)?;
-        let suh = self.stream.clone_htod(lin.suh)?;
-        let svh = self.stream.clone_htod(lin.svh)?;
+        let suh = self.stream.clone_htod(&lin.suh[..])?;
+        let svh = self.stream.clone_htod(&lin.svh[..])?;
         let had = self.func("hadamard128_f32")?;
         let null: u64 = 0;
         let ki = k as i32;

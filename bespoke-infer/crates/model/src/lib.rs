@@ -7,6 +7,7 @@ use half::{bf16, f16};
 use memmap2::Mmap;
 use safetensors::{tensor::TensorView, Dtype, SafeTensors};
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -59,7 +60,7 @@ impl Checkpoint {
         Ok(TensorView::new(*dtype, shape.clone(), &self.shards[*i].1[*a..*b])?)
     }
 
-    pub fn f16s(&self, name: &str) -> Result<(&[f16], Vec<usize>)> {
+    pub fn f16s(&self, name: &str) -> Result<(Cow<'_, [f16]>, Vec<usize>)> {
         let t = self.tensor(name)?;
         ensure!(t.dtype() == Dtype::F16, "{name}: {:?}, want F16", t.dtype());
         Ok((cast(t.data()), t.shape().to_vec()))
@@ -72,7 +73,7 @@ impl Checkpoint {
         let v = match t.dtype() {
             Dtype::F16 => cast::<f16>(t.data()).iter().map(|x| x.to_f32()).collect(),
             Dtype::BF16 => cast::<bf16>(t.data()).iter().map(|x| x.to_f32()).collect(),
-            Dtype::F32 => cast::<f32>(t.data()).to_vec(),
+            Dtype::F32 => cast::<f32>(t.data()).into_owned(),
             d => bail!("{name}: {d:?} is not a float type"),
         };
         Ok((v, shape))
@@ -91,7 +92,7 @@ impl Checkpoint {
         })
     }
 
-    pub fn u16s(&self, name: &str) -> Result<(&[u16], Vec<usize>)> {
+    pub fn u16s(&self, name: &str) -> Result<(Cow<'_, [u16]>, Vec<usize>)> {
         let t = self.tensor(name)?;
         ensure!(matches!(t.dtype(), Dtype::I16 | Dtype::U16), "{name}: {:?}, want 16-bit int", t.dtype());
         Ok((cast(t.data()), t.shape().to_vec()))
@@ -113,9 +114,22 @@ impl Checkpoint {
     }
 }
 
-fn cast<T>(bytes: &[u8]) -> &[T] {
+/// View tensor bytes as `T` (u16 / f16 / bf16 / f32: any bit pattern is valid). Borrowed when the data is aligned;
+/// copied when it isn't (safetensors headers of odd length leave every tensor misaligned in the mmap).
+fn cast<T: Copy>(bytes: &[u8]) -> Cow<'_, [T]> {
     let size = std::mem::size_of::<T>();
-    assert!(bytes.len() % size == 0 && bytes.as_ptr() as usize % std::mem::align_of::<T>() == 0, "misaligned tensor data");
-    // SAFETY: length and alignment checked; u16 / f16 accept any bit pattern.
-    unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const T, bytes.len() / size) }
+    assert!(bytes.len() % size == 0, "tensor length not a multiple of {size}");
+    let n = bytes.len() / size;
+    if bytes.as_ptr() as usize % std::mem::align_of::<T>() == 0 {
+        // SAFETY: length and alignment checked; the element types used accept any bit pattern.
+        Cow::Borrowed(unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const T, n) })
+    } else {
+        let mut v = Vec::<T>::with_capacity(n);
+        // SAFETY: copying n * size bytes into a buffer of capacity n of a plain-data type.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), v.as_mut_ptr() as *mut u8, bytes.len());
+            v.set_len(n);
+        }
+        Cow::Owned(v)
+    }
 }

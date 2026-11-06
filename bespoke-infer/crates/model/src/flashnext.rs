@@ -167,7 +167,7 @@ fn exl3_rows_inner(lin: &Linear, inner: &[f16], xs: &[Vec<f32>]) -> Vec<Vec<f32>
     let rot: Vec<Vec<f32>> = xs
         .iter()
         .map(|x| {
-            let mut r: Vec<f32> = x.iter().zip(lin.suh).map(|(a, s)| a * s.to_f32()).collect();
+            let mut r: Vec<f32> = x.iter().zip(lin.suh.iter()).map(|(a, s)| a * s.to_f32()).collect();
             for b in (0..k).step_by(128) {
                 bespoke_exl3::hadamard128(&mut r[b..b + 128]);
             }
@@ -207,7 +207,7 @@ fn exl3_rows_inner(lin: &Linear, inner: &[f16], xs: &[Vec<f32>]) -> Vec<Vec<f32>
             for b in (0..n).step_by(128) {
                 bespoke_exl3::hadamard128(&mut y[b..b + 128]);
             }
-            for (yc, s) in y.iter_mut().zip(lin.svh) {
+            for (yc, s) in y.iter_mut().zip(lin.svh.iter()) {
                 *yc *= s.to_f32();
             }
             y
