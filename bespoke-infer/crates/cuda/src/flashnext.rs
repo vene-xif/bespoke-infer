@@ -34,6 +34,9 @@ struct Exl3Dev {
     cb: i32,
 }
 
+/// Descriptors per layer in the MoE ring: gate + up (2 × 11) and down (11), with room to spare.
+const MOE_SLOT_DESCS: usize = 40;
+
 /// Device-side descriptor of one EXL3 linear (matches `struct Exl3Desc` in flashnext.cu).
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -352,6 +355,12 @@ pub struct Engine<'a> {
     pub ngram: NgramTable,
     dense: HashMap<String, Dense>,
     exl3: HashMap<String, Exl3Dev>,
+    /// Device copy of every dense EXL3 descriptor, and each tensor's index in it.
+    exl3_desc: CudaSlice<u8>,
+    exl3_idx: HashMap<String, usize>,
+    /// Pinned staging + device buffers for the per-layer MoE descriptor tables (one slot per layer).
+    moe_host: *mut u8,
+    moe_dev: CudaSlice<u8>,
     cache: ExpertCache,
     layers: Vec<LayerState>,
     ple_hist: CudaSlice<f32>,
@@ -474,9 +483,23 @@ impl<'a> Engine<'a> {
         let cache = ExpertCache::new(gpu, store.max_expert_bytes, budget)?;
         eprintln!("expert cache: {} slots of {:.2} MiB ({:.1} GiB)", cache.slots(), store.max_expert_bytes as f64 / 1048576.0, (cache.slots() * store.max_expert_bytes) as f64 / (1u64 << 30) as f64);
         let ple_hist = s.alloc_zeros::<f32>(cfg.hc_count * cfg.hidden_size * (cfg.ple_conv_kernel_size - 1) * cfg.ngram_size)?;
+        let mut names: Vec<&String> = exl3.keys().collect();
+        names.sort();
+        let all: Vec<Desc> = names.iter().map(|n| desc_of(gpu, &exl3[*n])).collect();
+        let exl3_idx: HashMap<String, usize> = names.iter().enumerate().map(|(i, n)| ((*n).clone(), i)).collect();
+        let exl3_desc = s.clone_htod(&desc_bytes(&all))?;
+        let moe_slot = MOE_SLOT_DESCS * std::mem::size_of::<Desc>();
+        let mut moe_host: *mut std::ffi::c_void = std::ptr::null_mut();
+        let r = unsafe { cudarc::driver::sys::cuMemHostAlloc(&mut moe_host, moe_slot * cfg.num_hidden_layers, 0) };
+        ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "pinned MoE descriptor buffer: {r:?}");
+        let moe_dev = s.alloc_zeros::<u8>(moe_slot * cfg.num_hidden_layers)?;
         Ok(Engine {
             gpu,
             store,
+            exl3_desc,
+            exl3_idx,
+            moe_host: moe_host as *mut u8,
+            moe_dev,
             _module: module,
             k,
             ck,
@@ -514,7 +537,7 @@ impl<'a> Engine<'a> {
     fn gemv(&self, name: &str, x: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
         let w = self.d(name)?;
         let (out, inp) = (w.shape[0], w.shape.iter().skip(1).product::<usize>());
-        let mut y = self.gpu.stream.alloc_zeros::<f32>(out)?;
+        let mut y = tmp::<f32>(&self.gpu.stream, out)?;
         let (o, i) = (out as i32, inp as i32);
         let mut b = self.gpu.stream.launch_builder(&self.k.gemv_rows);
         b.arg(&w.data).arg(&w.wtype).arg(x).arg(&mut y).arg(&o).arg(&i);
@@ -523,9 +546,9 @@ impl<'a> Engine<'a> {
     }
 
     /// y[j] = W_j · x_j for `count` EXL3 linears of equal shape (descriptors on the device), x_j = x + j*x_stride.
-    fn exl3_batch(&self, descs: &CudaSlice<u8>, count: usize, k: usize, n: usize, x: &CudaSlice<f32>, x_stride: usize) -> Result<CudaSlice<f32>> {
+    fn exl3_batch(&self, descs: &cudarc::driver::CudaView<u8>, count: usize, k: usize, n: usize, x: &CudaSlice<f32>, x_stride: usize) -> Result<CudaSlice<f32>> {
         let s = &self.gpu.stream;
-        let mut xr = s.alloc_zeros::<f32>(count * k)?;
+        let mut xr = tmp::<f32>(&self.gpu.stream, count * k)?;
         let (xs, ki, ni) = (x_stride as i32, k as i32, n as i32);
         {
             let mut b = s.launch_builder(&self.k.b_rot_in);
@@ -536,7 +559,7 @@ impl<'a> Engine<'a> {
         // Split k so the grid covers the GPU (~4 blocks per SM), keeping >= 4 k-tiles per split.
         let base = (n / 16) * count;
         let splits = (656usize.div_ceil(base)).clamp(1, (k / 16 / 4).max(1)) as i32;
-        let mut part = s.alloc_zeros::<f32>(count * splits as usize * n)?;
+        let mut part = tmp::<f32>(&self.gpu.stream, count * splits as usize * n)?;
         let smem = ((k / 16).div_ceil(splits as usize) * 16 * 4) as u32;
         {
             let mut b = s.launch_builder(&self.k.b_gemv);
@@ -544,7 +567,7 @@ impl<'a> Engine<'a> {
             let cfg = LaunchConfig { grid_dim: ((n / 16) as u32, count as u32, splits as u32), block_dim: (128, 1, 1), shared_mem_bytes: smem };
             unsafe { b.launch(cfg)? };
         }
-        let mut y = s.alloc_zeros::<f32>(count * n)?;
+        let mut y = tmp::<f32>(&self.gpu.stream, count * n)?;
         {
             let mut b = s.launch_builder(&self.k.b_rot_out);
             b.arg(descs).arg(&part).arg(&ni).arg(&splits).arg(&mut y).arg(&ni);
@@ -554,15 +577,17 @@ impl<'a> Engine<'a> {
         Ok(y)
     }
 
-    fn exl3_apply(&self, lin: &Exl3Dev, x: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
-        let d = self.gpu.stream.clone_htod(&desc_bytes(&[desc_of(self.gpu, lin)]))?;
+    fn exl3_apply(&self, name: &str, lin: &Exl3Dev, x: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
+        let i = self.exl3_idx[name];
+        let sz = std::mem::size_of::<Desc>();
+        let d = self.exl3_desc.slice(i * sz..(i + 1) * sz);
         self.exl3_batch(&d, 1, lin.k, lin.n, x, 0)
     }
 
     #[allow(dead_code)]
     fn exl3_apply_plain(&self, lin: &Exl3Dev, x: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
         let s = &self.gpu.stream;
-        let mut xr = s.alloc_zeros::<f32>(lin.k)?;
+        let mut xr = tmp::<f32>(&self.gpu.stream, lin.k)?;
         s.memcpy_dtod(x, &mut xr)?;
         let null: u64 = 0;
         {
@@ -570,7 +595,7 @@ impl<'a> Engine<'a> {
             b.arg(&mut xr).arg(&lin.suh).arg(&null);
             unsafe { b.launch(grid(lin.k / 128, 128, 0))? };
         }
-        let mut y = s.alloc_zeros::<f32>(lin.n)?;
+        let mut y = tmp::<f32>(&self.gpu.stream, lin.n)?;
         let (ki, ni) = (lin.k as i32, lin.n as i32);
         {
             let mut b = s.launch_builder(&self.k.exl3_gemv);
@@ -587,12 +612,12 @@ impl<'a> Engine<'a> {
 
     fn lin(&self, name: &str, x: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
         let l = self.exl3.get(name).ok_or_else(|| anyhow!("exl3 {name} not loaded"))?;
-        self.exl3_apply(l, x)
+        self.exl3_apply(name, l, x)
     }
 
     fn rmsnorm(&self, x: &CudaSlice<f32>, w: &str, group: usize, groups: usize) -> Result<CudaSlice<f32>> {
         let w = self.d(w)?;
-        let mut y = self.gpu.stream.alloc_zeros::<f32>(group * groups)?;
+        let mut y = tmp::<f32>(&self.gpu.stream, group * groups)?;
         let (g, eps) = (group as i32, self.cfg.rms_norm_eps as f32);
         let mut b = self.gpu.stream.launch_builder(&self.k.rmsnorm);
         b.arg(x).arg(&mut y).arg(&w.data).arg(&w.wtype).arg(&g).arg(&eps);
@@ -613,7 +638,7 @@ impl<'a> Engine<'a> {
             unsafe { b.launch(cfg1(len, 256))? };
         }
         let up = self.gemv(&format!("{p}.input_mix_weight_up.weight"), &down)?;
-        let mut mixed = self.gpu.stream.alloc_zeros::<f32>(h)?;
+        let mut mixed = tmp::<f32>(&self.gpu.stream, h)?;
         let (hi, hci) = (h as i32, hc as i32);
         {
             let mut b = self.gpu.stream.launch_builder(&self.k.hc_mix);
@@ -681,7 +706,7 @@ impl<'a> Engine<'a> {
         let value = self.gemv(&format!("{p}.value_proj.weight"), &e)?;
         let keyn = self.rmsnorm(&key, &format!("{p}.norm_key.weight"), h, hc)?;
         let qn = self.rmsnorm(hs, &format!("{p}.norm_query.weight"), h, hc)?;
-        let mut gv = s.alloc_zeros::<f32>(h * hc)?;
+        let mut gv = tmp::<f32>(&self.gpu.stream, h * hc)?;
         let hi = h as i32;
         {
             let mut b = s.launch_builder(&self.k.ple_gate);
@@ -690,7 +715,7 @@ impl<'a> Engine<'a> {
         }
         let gvn = self.rmsnorm(&gv, &format!("{p}.norm_conv.weight"), h, hc)?;
         let w = dget(&self.dense, &format!("{p}.conv1d.weight"))?;
-        let mut out = s.alloc_zeros::<f32>(h * hc)?;
+        let mut out = tmp::<f32>(&self.gpu.stream, h * hc)?;
         let ch = (h * hc) as i32;
         {
             let mut b = s.launch_builder(&self.k.ple_conv);
@@ -713,7 +738,7 @@ impl<'a> Engine<'a> {
         let bb = self.gemv(&format!("{p}.in_proj_b.weight"), x)?;
         let a = self.gemv(&format!("{p}.in_proj_a.weight"), x)?;
         let ch = qkv.len();
-        let mut conv = s.alloc_zeros::<f32>(ch)?;
+        let mut conv = tmp::<f32>(&self.gpu.stream, ch)?;
         let cw = dget(&self.dense, &format!("{p}.conv1d.weight"))?;
         let st = &mut self.layers[l];
         let chi = ch as i32;
@@ -723,7 +748,7 @@ impl<'a> Engine<'a> {
             unsafe { b.launch(cfg1(ch, 256))? };
         }
         let vd = c.linear_num_value_heads * c.linear_value_head_dim;
-        let mut out = s.alloc_zeros::<f32>(vd)?;
+        let mut out = tmp::<f32>(&self.gpu.stream, vd)?;
         let a_log = dget(&self.dense, &format!("{p}.A_log"))?;
         let dt = dget(&self.dense, &format!("{p}.dt_bias"))?;
         let nw = dget(&self.dense, &format!("{p}.norm.weight"))?;
@@ -752,8 +777,8 @@ impl<'a> Engine<'a> {
         let k_raw = self.lin(&format!("{p}.k_proj"), x)?;
         let v_raw = self.lin(&format!("{p}.v_proj"), x)?;
         let qk_ix = self.lin(&format!("{p}.indexer.index_qk_proj"), x)?;
-        let mut q = s.alloc_zeros::<f32>(nh * hd)?;
-        let mut gate = s.alloc_zeros::<f32>(nh * hd)?;
+        let mut q = tmp::<f32>(&self.gpu.stream, nh * hd)?;
+        let mut gate = tmp::<f32>(&self.gpu.stream, nh * hd)?;
         let qn = dget(&self.dense, &format!("{p}.q_norm.weight"))?;
         let kn = dget(&self.dense, &format!("{p}.k_norm.weight"))?;
         let (nhi, nkvi, hdi) = (nh as i32, nkv as i32, hd as i32);
@@ -768,7 +793,7 @@ impl<'a> Engine<'a> {
         // QSA indexer: always maintained (raw keys, block keys); selection used once the budget is exceeded.
         let (ih, ihd, ratio) = (c.indexer_n_heads, c.indexer_head_dim, c.indexer_compress_ratio);
         let n_blocks_max = self.max_ctx / ratio + 1;
-        let mut scores = s.alloc_zeros::<f32>(n_blocks_max)?;
+        let mut scores = tmp::<f32>(&self.gpu.stream, n_blocks_max)?;
         let iqn = dget(&self.dense, &format!("{p}.indexer.q_layernorm.weight"))?;
         let ikn = dget(&self.dense, &format!("{p}.indexer.k_layernorm.weight"))?;
         let irot = (ihd as f64 * c.rope_parameters.partial_rotary_factor) as i32;
@@ -782,8 +807,8 @@ impl<'a> Engine<'a> {
         }
         let n_vis = self.pos + 1;
         let dense = n_vis <= c.indexer_budget;
-        let mut sel = s.alloc_zeros::<i32>(self.max_ctx)?;
-        let mut n_sel_dev = s.alloc_zeros::<i32>(1)?;
+        let mut sel = tmp::<i32>(&self.gpu.stream, self.max_ctx)?;
+        let mut n_sel_dev = tmp::<i32>(&self.gpu.stream, 1)?;
         let n_sel = if dense {
             n_vis
         } else {
@@ -793,8 +818,8 @@ impl<'a> Engine<'a> {
             unsafe { b.launch(grid(1, 1024, 0))? };
             s.clone_dtoh(&n_sel_dev)?[0] as usize
         };
-        let mut att = s.alloc_zeros::<f32>(nh * hd)?;
-        let mut sc = s.alloc_zeros::<f32>(nh * n_sel.max(1))?;
+        let mut att = tmp::<f32>(&self.gpu.stream, nh * hd)?;
+        let mut sc = tmp::<f32>(&self.gpu.stream, nh * n_sel.max(1))?;
         let scale = 1.0f32 / (hd as f32).sqrt();
         let nsi = n_sel as i32;
         let null: u64 = 0;
@@ -819,8 +844,8 @@ impl<'a> Engine<'a> {
         let s = self.gpu.stream.clone();
         let logits = self.gemv(&format!("{p}.gate.weight"), x)?;
         let nr = c.num_experts_per_tok;
-        let mut idx = s.alloc_zeros::<i32>(nr)?;
-        let mut wts = s.alloc_zeros::<f32>(nr)?;
+        let mut idx = tmp::<i32>(&self.gpu.stream, nr)?;
+        let mut wts = tmp::<f32>(&self.gpu.stream, nr)?;
         let (n, k) = (c.num_experts as i32, nr as i32);
         {
             let mut b = s.launch_builder(&self.k.route);
@@ -846,10 +871,23 @@ impl<'a> Engine<'a> {
         dn.push(sd);
         let ne = nr + 1;
         let (h, inter) = (c.hidden_size, c.moe_intermediate_size);
-        let gu_dev = s.clone_htod(&desc_bytes(&gu))?;
-        let dn_dev = s.clone_htod(&desc_bytes(&dn))?;
+        // Both tables into this layer's pinned slot, one async copy (the previous token's copy of this slot is long
+        // done: the routing read-back above synchronizes the stream every layer).
+        let sz = std::mem::size_of::<Desc>();
+        let slot = MOE_SLOT_DESCS * sz;
+        let bytes = [desc_bytes(&gu), desc_bytes(&dn)].concat();
+        ensure!(bytes.len() <= slot, "MoE descriptor slot too small");
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.moe_host.add(l * slot), bytes.len());
+            use cudarc::driver::DevicePtr;
+            let dst = self.moe_dev.device_ptr(&s).0 + (l * slot) as u64;
+            let r = cudarc::driver::sys::cuMemcpyHtoDAsync_v2(dst, self.moe_host.add(l * slot) as *const _, bytes.len(), s.cu_stream());
+            ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "MoE descriptor copy: {r:?}");
+        }
+        let gu_dev = self.moe_dev.slice(l * slot..l * slot + gu.len() * sz);
+        let dn_dev = self.moe_dev.slice(l * slot + gu.len() * sz..l * slot + (gu.len() + dn.len()) * sz);
         let y = self.exl3_batch(&gu_dev, 2 * ne, h, inter, x, 0)?;
-        let mut a = s.alloc_zeros::<f32>(ne * inter)?;
+        let mut a = tmp::<f32>(&self.gpu.stream, ne * inter)?;
         let (nei, ii, hi) = (ne as i32, inter as i32, h as i32);
         {
             let mut b = s.launch_builder(&self.k.moe_swiglu);
@@ -858,7 +896,7 @@ impl<'a> Engine<'a> {
         }
         let yd = self.exl3_batch(&dn_dev, ne, inter, h, &a, inter)?;
         let g = self.gemv(&format!("{p}.shared_expert_gate.weight"), x)?;
-        let mut out = s.alloc_zeros::<f32>(h)?;
+        let mut out = tmp::<f32>(&self.gpu.stream, h)?;
         let nri = nr as i32;
         {
             let mut b = s.launch_builder(&self.k.moe_combine);
@@ -868,6 +906,12 @@ impl<'a> Engine<'a> {
         Ok(out)
     }
 
+}
+
+/// An uninitialized device buffer from the stream-ordered pool (every temporary here is fully written before use).
+fn tmp<T: cudarc::driver::DeviceRepr>(stream: &Arc<cudarc::driver::CudaStream>, n: usize) -> Result<CudaSlice<T>> {
+    // SAFETY: callers write every element before reading it.
+    Ok(unsafe { stream.alloc::<T>(n)? })
 }
 
 fn dget<'m>(dense: &'m HashMap<String, Dense>, name: &str) -> Result<&'m Dense> {
