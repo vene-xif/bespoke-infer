@@ -121,7 +121,7 @@ impl NgramTable {
         Ok(t)
     }
 
-    fn row(&self, r: u64) -> Result<Vec<f32>> {
+    pub fn row(&self, r: u64) -> Result<Vec<f32>> {
         if let Some(v) = self.sparse.get(&r) {
             return Ok(v.clone());
         }

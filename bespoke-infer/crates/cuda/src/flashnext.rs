@@ -1,0 +1,544 @@
+//! Flash Next on the GPU, first (plain, correct) engine: one token per step, every op a simple kernel, experts
+//! uploaded on demand into a bounded VRAM cache. Checked against the CPU reference (bespoke-model::flashnext).
+
+use crate::{cubins, Gpu};
+use anyhow::{anyhow, ensure, Result};
+use bespoke_exl3::{Bits, Codebook, Linear};
+use bespoke_model::flashnext::{Config, NgramTable};
+use bespoke_model::Checkpoint;
+use cudarc::driver::{CudaFunction, CudaModule, CudaSlice, LaunchConfig, PushKernelArg};
+use cudarc::nvrtc::Ptx;
+use half::f16;
+use safetensors::Dtype;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+
+const P: &str = "model.language_model";
+
+/// A small dense tensor on the device in its stored 16-bit format.
+struct Dense {
+    data: CudaSlice<u16>,
+    wtype: i32, // 0 f16, 1 bf16
+    shape: Vec<usize>,
+}
+
+struct Exl3Dev {
+    trellis: CudaSlice<u16>,
+    suh: CudaSlice<f16>,
+    svh: CudaSlice<f16>,
+    k: usize,
+    n: usize,
+    words: i32,
+    ka: i32,
+    half_k: i32,
+    cb: i32,
+}
+
+struct Kernels {
+    gemv_rows: CudaFunction,
+    exl3_gemv: CudaFunction,
+    had128: CudaFunction,
+    rmsnorm: CudaFunction,
+    hc_mix: CudaFunction,
+    hc_inject: CudaFunction,
+    silu_div: CudaFunction,
+    swiglu: CudaFunction,
+    axpy_gated: CudaFunction,
+    add: CudaFunction,
+    conv4: CudaFunction,
+    gdn: CudaFunction,
+    attn_prep: CudaFunction,
+    attn_decode: CudaFunction,
+    qsa_index: CudaFunction,
+    qsa_select: CudaFunction,
+    route: CudaFunction,
+    ple_gate: CudaFunction,
+    ple_conv: CudaFunction,
+}
+
+struct LayerState {
+    // GDN
+    conv: Option<CudaSlice<f32>>,
+    s: Option<CudaSlice<f32>>,
+    // attention
+    kcache: Option<CudaSlice<f32>>,
+    vcache: Option<CudaSlice<f32>>,
+    raw_keys: Option<CudaSlice<f32>>,
+    block_keys: Option<CudaSlice<f32>>,
+}
+
+pub struct Engine<'a> {
+    gpu: &'a Gpu,
+    _module: Arc<CudaModule>,
+    k: Kernels,
+    ck: &'a Checkpoint,
+    pub cfg: Config,
+    pub ngram: NgramTable,
+    dense: HashMap<String, Dense>,
+    exl3: HashMap<String, Exl3Dev>,
+    experts: HashMap<String, Exl3Dev>,
+    expert_order: VecDeque<String>,
+    expert_budget: usize,
+    expert_bytes: usize,
+    layers: Vec<LayerState>,
+    ple_hist: CudaSlice<f32>,
+    max_ctx: usize,
+    pub pos: usize,
+}
+
+fn cfg1(n: usize, threads: u32) -> LaunchConfig {
+    LaunchConfig { grid_dim: ((n as u32).div_ceil(threads), 1, 1), block_dim: (threads, 1, 1), shared_mem_bytes: 0 }
+}
+
+fn grid(blocks: usize, threads: u32, smem: u32) -> LaunchConfig {
+    LaunchConfig { grid_dim: (blocks as u32, 1, 1), block_dim: (threads, 1, 1), shared_mem_bytes: smem }
+}
+
+impl<'a> Engine<'a> {
+    pub fn new(gpu: &'a Gpu, ck: &'a Checkpoint, cfg: Config, ngram: NgramTable, max_ctx: usize, expert_budget: usize) -> Result<Self> {
+        let module = gpu.ctx.load_module(Ptx::from_binary(cubins::FLASHNEXT.to_vec()))?;
+        let f = |n: &str| module.load_function(n);
+        let k = Kernels {
+            gemv_rows: f("gemv_rows")?,
+            exl3_gemv: f("exl3_gemv_plain")?,
+            had128: f("had128")?,
+            rmsnorm: f("rmsnorm_1p_g")?,
+            hc_mix: f("hc_mix")?,
+            hc_inject: f("hc_inject")?,
+            silu_div: f("silu_div")?,
+            swiglu: f("swiglu")?,
+            axpy_gated: f("axpy_gated")?,
+            add: f("add_inplace")?,
+            conv4: f("conv4_step")?,
+            gdn: f("gdn_step")?,
+            attn_prep: f("attn_prep")?,
+            attn_decode: f("attn_decode")?,
+            qsa_index: f("qsa_index")?,
+            qsa_select: f("qsa_select")?,
+            route: f("route_topk")?,
+            ple_gate: f("ple_gate")?,
+            ple_conv: f("ple_conv")?,
+        };
+        let s = &gpu.stream;
+        let mut dense = HashMap::new();
+        let mut exl3 = HashMap::new();
+        // Every non-expert tensor goes to the device once.
+        let mut names: Vec<String> = ck.names().cloned().collect();
+        names.sort();
+        for name in &names {
+            if name.contains(".mlp.experts.") || name == &format!("{P}.embed_tokens.weight") || name.contains(".visual.") || name.contains("mtp") {
+                continue;
+            }
+            if let Some(prefix) = name.strip_suffix(".trellis") {
+                exl3.insert(prefix.to_owned(), upload_exl3(gpu, &ck.exl3(prefix)?)?);
+                continue;
+            }
+            if name.ends_with(".suh") || name.ends_with(".svh") || name.ends_with(".mul1") || name.ends_with(".mcg") {
+                continue;
+            }
+            let t = ck.tensor(name)?;
+            let wtype = match t.dtype() {
+                Dtype::F16 => 0,
+                Dtype::BF16 => 1,
+                _ => continue, // int buffers etc.
+            };
+            let (data, shape) = (ck_u16(ck, name)?, t.shape().to_vec());
+            dense.insert(name.clone(), Dense { data: s.clone_htod(&data)?, wtype, shape });
+        }
+        let mut layers = vec![];
+        for l in 0..cfg.num_hidden_layers {
+            let attn = cfg.layer_types[l] == "full_attention";
+            let ch = 2 * cfg.linear_num_key_heads * cfg.linear_key_head_dim + cfg.linear_num_value_heads * cfg.linear_value_head_dim;
+            let kv = max_ctx * cfg.num_key_value_heads * cfg.head_dim;
+            layers.push(LayerState {
+                conv: (!attn).then(|| s.alloc_zeros::<f32>(ch * 3)).transpose()?,
+                s: (!attn)
+                    .then(|| s.alloc_zeros::<f32>(cfg.linear_num_value_heads * cfg.linear_key_head_dim * cfg.linear_value_head_dim))
+                    .transpose()?,
+                kcache: attn.then(|| s.alloc_zeros::<f32>(kv)).transpose()?,
+                vcache: attn.then(|| s.alloc_zeros::<f32>(kv)).transpose()?,
+                raw_keys: attn.then(|| s.alloc_zeros::<f32>(max_ctx * cfg.indexer_head_dim)).transpose()?,
+                block_keys: attn.then(|| s.alloc_zeros::<f32>(max_ctx / cfg.indexer_compress_ratio * cfg.indexer_head_dim + 1)).transpose()?,
+            });
+        }
+        let ple_hist = s.alloc_zeros::<f32>(cfg.hc_count * cfg.hidden_size * (cfg.ple_conv_kernel_size - 1) * cfg.ngram_size)?;
+        Ok(Engine {
+            gpu,
+            _module: module,
+            k,
+            ck,
+            cfg,
+            ngram,
+            dense,
+            exl3,
+            experts: HashMap::new(),
+            expert_order: VecDeque::new(),
+            expert_budget,
+            expert_bytes: 0,
+            layers,
+            ple_hist,
+            max_ctx,
+            pos: 0,
+        })
+    }
+
+    fn d(&self, name: &str) -> Result<&Dense> {
+        self.dense.get(name).ok_or_else(|| anyhow!("dense tensor {name} not loaded"))
+    }
+
+    /// y = W · x for a torch-layout dense weight.
+    fn gemv(&self, name: &str, x: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
+        let w = self.d(name)?;
+        let (out, inp) = (w.shape[0], w.shape.iter().skip(1).product::<usize>());
+        let mut y = self.gpu.stream.alloc_zeros::<f32>(out)?;
+        let (o, i) = (out as i32, inp as i32);
+        let mut b = self.gpu.stream.launch_builder(&self.k.gemv_rows);
+        b.arg(&w.data).arg(&w.wtype).arg(x).arg(&mut y).arg(&o).arg(&i);
+        unsafe { b.launch(grid(out.div_ceil(8), 256, 0))? };
+        Ok(y)
+    }
+
+    fn exl3_apply(&self, lin: &Exl3Dev, x: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
+        let s = &self.gpu.stream;
+        let mut xr = s.alloc_zeros::<f32>(lin.k)?;
+        s.memcpy_dtod(x, &mut xr)?;
+        let null: u64 = 0;
+        {
+            let mut b = s.launch_builder(&self.k.had128);
+            b.arg(&mut xr).arg(&lin.suh).arg(&null);
+            unsafe { b.launch(grid(lin.k / 128, 128, 0))? };
+        }
+        let mut y = s.alloc_zeros::<f32>(lin.n)?;
+        let (ki, ni) = (lin.k as i32, lin.n as i32);
+        {
+            let mut b = s.launch_builder(&self.k.exl3_gemv);
+            b.arg(&lin.trellis).arg(&xr).arg(&mut y).arg(&ki).arg(&ni).arg(&lin.words).arg(&lin.ka).arg(&lin.half_k).arg(&lin.cb);
+            unsafe { b.launch(grid(lin.n / 16, 256, 0))? };
+        }
+        {
+            let mut b = s.launch_builder(&self.k.had128);
+            b.arg(&mut y).arg(&null).arg(&lin.svh);
+            unsafe { b.launch(grid(lin.n / 128, 128, 0))? };
+        }
+        Ok(y)
+    }
+
+    fn lin(&self, name: &str, x: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
+        let l = self.exl3.get(name).ok_or_else(|| anyhow!("exl3 {name} not loaded"))?;
+        self.exl3_apply(l, x)
+    }
+
+    fn expert(&mut self, name: &str, x: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
+        if !self.experts.contains_key(name) {
+            let dev = upload_exl3(self.gpu, &self.ck.exl3(name)?)?;
+            self.expert_bytes += dev.trellis.len() * 2;
+            self.experts.insert(name.to_owned(), dev);
+            self.expert_order.push_back(name.to_owned());
+            while self.expert_bytes > self.expert_budget {
+                let old = self.expert_order.pop_front().unwrap();
+                if let Some(e) = self.experts.remove(&old) {
+                    self.expert_bytes -= e.trellis.len() * 2;
+                }
+            }
+        }
+        let l = &self.experts[name];
+        self.exl3_apply(l, x)
+    }
+
+    fn rmsnorm(&self, x: &CudaSlice<f32>, w: &str, group: usize, groups: usize) -> Result<CudaSlice<f32>> {
+        let w = self.d(w)?;
+        let mut y = self.gpu.stream.alloc_zeros::<f32>(group * groups)?;
+        let (g, eps) = (group as i32, self.cfg.rms_norm_eps as f32);
+        let mut b = self.gpu.stream.launch_builder(&self.k.rmsnorm);
+        b.arg(x).arg(&mut y).arg(&w.data).arg(&w.wtype).arg(&g).arg(&eps);
+        unsafe { b.launch(grid(groups, 256, 0))? };
+        Ok(y)
+    }
+
+    /// Gated residual: returns (sublayer input [h], inject logits [hc] if combine).
+    fn gated_residual(&self, p: &str, hs: &CudaSlice<f32>, combine: bool) -> Result<(CudaSlice<f32>, Option<CudaSlice<f32>>)> {
+        let (h, hc) = (self.cfg.hidden_size, self.cfg.hc_count);
+        let normed = self.rmsnorm(hs, &format!("{p}.hc_norm.weight"), h, hc)?;
+        let mut down = self.gemv(&format!("{p}.input_mix_weight_down.weight"), &normed)?;
+        let (n, div) = (down.len() as i32, hc as f32);
+        {
+            let mut b = self.gpu.stream.launch_builder(&self.k.silu_div);
+            b.arg(&mut down).arg(&n).arg(&div);
+            unsafe { b.launch(cfg1(down.len(), 256))? };
+        }
+        let up = self.gemv(&format!("{p}.input_mix_weight_up.weight"), &down)?;
+        let mut mixed = self.gpu.stream.alloc_zeros::<f32>(h)?;
+        let (hi, hci) = (h as i32, hc as i32);
+        {
+            let mut b = self.gpu.stream.launch_builder(&self.k.hc_mix);
+            b.arg(&normed).arg(&up).arg(&mut mixed).arg(&hi).arg(&hci);
+            unsafe { b.launch(cfg1(h, 256))? };
+        }
+        let inj = if combine { Some(self.gemv(&format!("{p}.block_inject_weight.weight"), &normed)?) } else { None };
+        Ok((mixed, inj))
+    }
+
+    fn inject(&self, hs: &mut CudaSlice<f32>, out: &CudaSlice<f32>, inj: &CudaSlice<f32>) -> Result<()> {
+        let (h, hc) = (self.cfg.hidden_size as i32, self.cfg.hc_count as i32);
+        let mut b = self.gpu.stream.launch_builder(&self.k.hc_inject);
+        b.arg(hs).arg(out).arg(inj).arg(&h).arg(&hc);
+        unsafe { b.launch(cfg1((h * hc) as usize, 256))? };
+        Ok(())
+    }
+
+    /// One decode step: consume `token` at position `self.pos`, with its n-gram table rows, and return logits.
+    pub fn step(&mut self, token: u32, ngram_ids: &[u64]) -> Result<Vec<f32>> {
+        ensure!(self.pos < self.max_ctx, "context full");
+        let c = self.cfg.clone();
+        let (h, hc) = (c.hidden_size, c.hc_count);
+        let s = self.gpu.stream.clone();
+        let emb = self.ck.row_f32(&format!("{P}.embed_tokens.weight"), token as usize)?;
+        let mut hs = s.clone_htod(&emb.repeat(hc))?;
+        for l in 0..c.num_hidden_layers {
+            if c.ple_layer_ids.contains(&(l + 1)) {
+                self.ple(l, &mut hs, ngram_ids)?;
+            }
+            let attn = c.layer_types[l] == "full_attention";
+            let (mixed, inj) = self.gated_residual(&format!("{P}.layers.{l}.attn_hyper_connection"), &hs, true)?;
+            let out = if attn { self.attention(l, &mixed)? } else { self.gdn(l, &mixed)? };
+            self.inject(&mut hs, &out, inj.as_ref().unwrap())?;
+            let (mixed, inj) = self.gated_residual(&format!("{P}.layers.{l}.mlp_hyper_connection"), &hs, true)?;
+            let out = self.moe(l, &mixed)?;
+            self.inject(&mut hs, &out, inj.as_ref().unwrap())?;
+        }
+        let (mixed, _) = self.gated_residual(&format!("{P}.hyper_connection_mixer"), &hs, false)?;
+        let logits = self.lin("lm_head", &mixed)?;
+        self.pos += 1;
+        Ok(s.clone_dtoh(&logits)?)
+    }
+
+    fn ple(&mut self, l: usize, hs: &mut CudaSlice<f32>, ids: &[u64]) -> Result<()> {
+        let c = self.cfg.clone();
+        let (h, hc) = (c.hidden_size, c.hc_count);
+        let p = format!("{P}.layers.{l}.ple");
+        let s = self.gpu.stream.clone();
+        let mut e = Vec::with_capacity(c.ple_embed_dim);
+        for &id in ids {
+            e.extend(self.ngram.row(id)?);
+        }
+        let e = s.clone_htod(&e)?;
+        let key = self.gemv(&format!("{p}.key_proj.weight"), &e)?;
+        let value = self.gemv(&format!("{p}.value_proj.weight"), &e)?;
+        let keyn = self.rmsnorm(&key, &format!("{p}.norm_key.weight"), h, hc)?;
+        let qn = self.rmsnorm(hs, &format!("{p}.norm_query.weight"), h, hc)?;
+        let mut gv = s.alloc_zeros::<f32>(h * hc)?;
+        let hi = h as i32;
+        {
+            let mut b = s.launch_builder(&self.k.ple_gate);
+            b.arg(&keyn).arg(&qn).arg(&value).arg(&mut gv).arg(&hi);
+            unsafe { b.launch(grid(hc, 256, 0))? };
+        }
+        let gvn = self.rmsnorm(&gv, &format!("{p}.norm_conv.weight"), h, hc)?;
+        let w = dget(&self.dense, &format!("{p}.conv1d.weight"))?;
+        let mut out = s.alloc_zeros::<f32>(h * hc)?;
+        let ch = (h * hc) as i32;
+        {
+            let mut b = s.launch_builder(&self.k.ple_conv);
+            b.arg(&gvn).arg(&gv).arg(&mut self.ple_hist).arg(&w.data).arg(&w.wtype).arg(&mut out).arg(&ch);
+            unsafe { b.launch(cfg1(h * hc, 256))? };
+        }
+        let n = ch;
+        let mut b = s.launch_builder(&self.k.add);
+        b.arg(hs).arg(&out).arg(&n);
+        unsafe { b.launch(cfg1(h * hc, 256))? };
+        Ok(())
+    }
+
+    fn gdn(&mut self, l: usize, x: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
+        let c = self.cfg.clone();
+        let p = format!("{P}.layers.{l}.linear_attn");
+        let s = self.gpu.stream.clone();
+        let qkv = self.lin(&format!("{p}.in_proj_qkv"), x)?;
+        let z = self.lin(&format!("{p}.in_proj_z"), x)?;
+        let bb = self.gemv(&format!("{p}.in_proj_b.weight"), x)?;
+        let a = self.gemv(&format!("{p}.in_proj_a.weight"), x)?;
+        let ch = qkv.len();
+        let mut conv = s.alloc_zeros::<f32>(ch)?;
+        let cw = dget(&self.dense, &format!("{p}.conv1d.weight"))?;
+        let st = &mut self.layers[l];
+        let chi = ch as i32;
+        {
+            let mut b = s.launch_builder(&self.k.conv4);
+            b.arg(&qkv).arg(st.conv.as_mut().unwrap()).arg(&cw.data).arg(&cw.wtype).arg(&mut conv).arg(&chi);
+            unsafe { b.launch(cfg1(ch, 256))? };
+        }
+        let vd = c.linear_num_value_heads * c.linear_value_head_dim;
+        let mut out = s.alloc_zeros::<f32>(vd)?;
+        let a_log = dget(&self.dense, &format!("{p}.A_log"))?;
+        let dt = dget(&self.dense, &format!("{p}.dt_bias"))?;
+        let nw = dget(&self.dense, &format!("{p}.norm.weight"))?;
+        ensure!(a_log.wtype == dt.wtype && dt.wtype == nw.wtype, "GDN parameter dtypes differ");
+        let (nk, nv, eps) = (c.linear_num_key_heads as i32, c.linear_num_value_heads as i32, c.rms_norm_eps as f32);
+        {
+            let st = &mut self.layers[l];
+            let mut b = s.launch_builder(&self.k.gdn);
+            b.arg(&conv).arg(&a).arg(&bb).arg(&z).arg(st.s.as_mut().unwrap()).arg(&a_log.data).arg(&dt.data).arg(&nw.data)
+                .arg(&a_log.wtype).arg(&mut out).arg(&nk).arg(&nv).arg(&eps);
+            unsafe { b.launch(grid(c.linear_num_value_heads, 128, 0))? };
+        }
+        self.lin(&format!("{p}.out_proj"), &out)
+    }
+
+    fn attention(&mut self, l: usize, x: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
+        let c = self.cfg.clone();
+        let p = format!("{P}.layers.{l}.self_attn");
+        let s = self.gpu.stream.clone();
+        let (nh, nkv, hd) = (c.num_attention_heads, c.num_key_value_heads, c.head_dim);
+        let rot = (hd as f64 * c.rope_parameters.partial_rotary_factor) as i32;
+        let theta = c.rope_parameters.rope_theta as f32;
+        let eps = c.rms_norm_eps as f32;
+        let pos = self.pos as i32;
+        let q_raw = self.lin(&format!("{p}.q_proj"), x)?;
+        let k_raw = self.lin(&format!("{p}.k_proj"), x)?;
+        let v_raw = self.lin(&format!("{p}.v_proj"), x)?;
+        let qk_ix = self.lin(&format!("{p}.indexer.index_qk_proj"), x)?;
+        let mut q = s.alloc_zeros::<f32>(nh * hd)?;
+        let mut gate = s.alloc_zeros::<f32>(nh * hd)?;
+        let qn = dget(&self.dense, &format!("{p}.q_norm.weight"))?;
+        let kn = dget(&self.dense, &format!("{p}.k_norm.weight"))?;
+        let (nhi, nkvi, hdi) = (nh as i32, nkv as i32, hd as i32);
+        {
+            let st = &mut self.layers[l];
+            let mut b = s.launch_builder(&self.k.attn_prep);
+            b.arg(&q_raw).arg(&k_raw).arg(&v_raw).arg(&qn.data).arg(&kn.data).arg(&qn.wtype).arg(&mut q).arg(&mut gate)
+                .arg(st.kcache.as_mut().unwrap()).arg(st.vcache.as_mut().unwrap()).arg(&nhi).arg(&nkvi).arg(&hdi)
+                .arg(&rot).arg(&pos).arg(&theta).arg(&eps);
+            unsafe { b.launch(grid(nh + nkv, hd as u32, (hd * 4) as u32))? };
+        }
+        // QSA indexer: always maintained (raw keys, block keys); selection used once the budget is exceeded.
+        let (ih, ihd, ratio) = (c.indexer_n_heads, c.indexer_head_dim, c.indexer_compress_ratio);
+        let n_blocks_max = self.max_ctx / ratio + 1;
+        let mut scores = s.alloc_zeros::<f32>(n_blocks_max)?;
+        let iqn = dget(&self.dense, &format!("{p}.indexer.q_layernorm.weight"))?;
+        let ikn = dget(&self.dense, &format!("{p}.indexer.k_layernorm.weight"))?;
+        let irot = (ihd as f64 * c.rope_parameters.partial_rotary_factor) as i32;
+        let (ihi, ihdi, ratioi) = (ih as i32, ihd as i32, ratio as i32);
+        {
+            let st = &mut self.layers[l];
+            let mut b = s.launch_builder(&self.k.qsa_index);
+            b.arg(&qk_ix).arg(st.raw_keys.as_mut().unwrap()).arg(st.block_keys.as_mut().unwrap()).arg(&iqn.data).arg(&ikn.data)
+                .arg(&iqn.wtype).arg(&mut scores).arg(&ihi).arg(&ihdi).arg(&ratioi).arg(&irot).arg(&pos).arg(&theta).arg(&eps);
+            unsafe { b.launch(grid(1, ihd as u32, ((ih + 1) * ihd * 4) as u32))? };
+        }
+        let n_vis = self.pos + 1;
+        let dense = n_vis <= c.indexer_budget;
+        let mut sel = s.alloc_zeros::<i32>(self.max_ctx)?;
+        let mut n_sel_dev = s.alloc_zeros::<i32>(1)?;
+        let n_sel = if dense {
+            n_vis
+        } else {
+            let (n, kk) = ((n_vis / ratio) as i32, (c.indexer_budget / ratio) as i32);
+            let mut b = s.launch_builder(&self.k.qsa_select);
+            b.arg(&scores).arg(&n).arg(&kk).arg(&ratioi).arg(&pos).arg(&mut sel).arg(&mut n_sel_dev);
+            unsafe { b.launch(grid(1, 1024, 0))? };
+            s.clone_dtoh(&n_sel_dev)?[0] as usize
+        };
+        let mut att = s.alloc_zeros::<f32>(nh * hd)?;
+        let mut sc = s.alloc_zeros::<f32>(nh * n_sel.max(1))?;
+        let scale = 1.0f32 / (hd as f32).sqrt();
+        let nsi = n_sel as i32;
+        let null: u64 = 0;
+        {
+            let st = &self.layers[l];
+            let mut b = s.launch_builder(&self.k.attn_decode);
+            b.arg(&q).arg(&gate).arg(st.kcache.as_ref().unwrap()).arg(st.vcache.as_ref().unwrap());
+            if dense {
+                b.arg(&null);
+            } else {
+                b.arg(&sel);
+            }
+            b.arg(&nsi).arg(&mut att).arg(&mut sc).arg(&nhi).arg(&nkvi).arg(&hdi).arg(&scale);
+            unsafe { b.launch(grid(nh, hd as u32, 0))? };
+        }
+        self.lin(&format!("{p}.o_proj"), &att)
+    }
+
+    fn moe(&mut self, l: usize, x: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
+        let c = self.cfg.clone();
+        let p = format!("{P}.layers.{l}.mlp");
+        let s = self.gpu.stream.clone();
+        let logits = self.gemv(&format!("{p}.gate.weight"), x)?;
+        let mut idx = s.alloc_zeros::<i32>(c.num_experts_per_tok)?;
+        let mut wts = s.alloc_zeros::<f32>(c.num_experts_per_tok)?;
+        let (n, k) = (c.num_experts as i32, c.num_experts_per_tok as i32);
+        {
+            let mut b = s.launch_builder(&self.k.route);
+            b.arg(&logits).arg(&n).arg(&k).arg(&mut idx).arg(&mut wts);
+            unsafe { b.launch(grid(1, 512, 0))? };
+        }
+        let idx = s.clone_dtoh(&idx)?;
+        let wts = s.clone_dtoh(&wts)?;
+        let mut out = s.alloc_zeros::<f32>(c.hidden_size)?;
+        let hi = c.hidden_size as i32;
+        let null: u64 = 0;
+        for (e, w) in idx.iter().zip(&wts) {
+            let y = self.swiglu_expert(&format!("{p}.experts.{e}"), x, true)?;
+            let mut b = s.launch_builder(&self.k.axpy_gated);
+            b.arg(&mut out).arg(&y).arg(&hi).arg(w).arg(&null);
+            unsafe { b.launch(cfg1(c.hidden_size, 256))? };
+        }
+        let y = self.swiglu_expert(&format!("{p}.shared_expert"), x, false)?;
+        let g = self.gemv(&format!("{p}.shared_expert_gate.weight"), x)?;
+        let one = 1.0f32;
+        let mut b = s.launch_builder(&self.k.axpy_gated);
+        b.arg(&mut out).arg(&y).arg(&hi).arg(&one).arg(&g);
+        unsafe { b.launch(cfg1(c.hidden_size, 256))? };
+        Ok(out)
+    }
+
+    fn swiglu_expert(&mut self, p: &str, x: &CudaSlice<f32>, routed: bool) -> Result<CudaSlice<f32>> {
+        let (g, u) = if routed {
+            (self.expert(&format!("{p}.gate_proj"), x)?, self.expert(&format!("{p}.up_proj"), x)?)
+        } else {
+            (self.lin(&format!("{p}.gate_proj"), x)?, self.lin(&format!("{p}.up_proj"), x)?)
+        };
+        let s = self.gpu.stream.clone();
+        let mut a = s.alloc_zeros::<f32>(g.len())?;
+        let n = g.len() as i32;
+        {
+            let mut b = s.launch_builder(&self.k.swiglu);
+            b.arg(&g).arg(&u).arg(&mut a).arg(&n);
+            unsafe { b.launch(cfg1(g.len(), 256))? };
+        }
+        if routed { self.expert(&format!("{p}.down_proj"), &a) } else { self.lin(&format!("{p}.down_proj"), &a) }
+    }
+}
+
+fn dget<'m>(dense: &'m HashMap<String, Dense>, name: &str) -> Result<&'m Dense> {
+    dense.get(name).ok_or_else(|| anyhow!("dense tensor {name} not loaded"))
+}
+
+fn ck_u16(ck: &Checkpoint, name: &str) -> Result<Vec<u16>> {
+    let t = ck.tensor(name)?;
+    let b = t.data();
+    Ok(b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect())
+}
+
+fn upload_exl3(gpu: &Gpu, lin: &Linear) -> Result<Exl3Dev> {
+    let s = &gpu.stream;
+    let (ka, half_k) = match lin.bits {
+        Bits::Int(k) => (k as i32, 0),
+        Bits::Half(ka) => (ka as i32, 1),
+    };
+    let cb = match lin.codebook {
+        Codebook::Plain => 0,
+        Codebook::Mcg => 1,
+        Codebook::Mul1 => 2,
+    };
+    Ok(Exl3Dev {
+        trellis: s.clone_htod(&lin.trellis[..])?,
+        suh: s.clone_htod(&lin.suh[..])?,
+        svh: s.clone_htod(&lin.svh[..])?,
+        k: lin.in_features,
+        n: lin.out_features,
+        words: lin.bits.words() as i32,
+        ka,
+        half_k,
+        cb,
+    })
+}

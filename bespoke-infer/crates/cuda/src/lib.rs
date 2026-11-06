@@ -6,6 +6,8 @@ use cudarc::nvrtc::Ptx;
 use half::f16;
 use std::sync::Arc;
 
+pub mod flashnext;
+
 mod cubins {
     include!(concat!(env!("OUT_DIR"), "/cubins.rs"));
 }

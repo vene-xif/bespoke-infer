@@ -1,0 +1,481 @@
+// Flash Next decode-step kernels, first (plain, correct) versions. One token per call unless noted; f32 activations.
+// Semantics mirror bespoke-model::flashnext (CPU reference, validated vs the BF16 references, model LOG L-001).
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+#include <stdint.h>
+#include <float.h>
+
+__device__ __forceinline__ float sigm(float x) { return 1.f / (1.f + expf(-x)); }
+__device__ __forceinline__ float silu_(float x) { return x * sigm(x); }
+__device__ __forceinline__ float softplus_(float x) { return x > 20.f ? x : log1pf(expf(x)); }
+
+__device__ __forceinline__ float ldw(const void* w, int wtype, size_t i)
+{
+    return wtype == 0 ? __half2float(((const half*) w)[i]) : __bfloat162float(((const __nv_bfloat16*) w)[i]);
+}
+
+// Deterministic block sum (fixed shuffle + shared order). All threads must call it.
+__device__ float bsum(float v)
+{
+    __shared__ float part[32];
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffff, v, o);
+    __syncthreads();
+    if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = v;
+    __syncthreads();
+    float s = 0.f;
+    for (int i = 0; i < (int) (blockDim.x >> 5); ++i) s += part[i];
+    __syncthreads();
+    return s;
+}
+
+// ------------------------------------------------------------------------------------------------ dense f16 / bf16
+
+// y[out] = W[out, in] · x[in] (torch layout), one warp per output row. wtype 0 f16, 1 bf16.
+extern "C" __global__ void gemv_rows(const void* __restrict__ w, int wtype, const float* __restrict__ x,
+                                     float* __restrict__ y, int out, int in)
+{
+    int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    int lane = threadIdx.x & 31;
+    if (row >= out) return;
+    float acc = 0.f;
+    for (int i = lane; i < in; i += 32) acc += ldw(w, wtype, (size_t) row * in + i) * x[i];
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffff, acc, o);
+    if (lane == 0) y[row] = acc;
+}
+
+// ------------------------------------------------------------------------------------------------ EXL3 GEMV (m = 1)
+
+__device__ __forceinline__ half decode_state(uint32_t x, int cb)
+{
+    if (cb == 2)
+    {
+        x *= 0x83DCD12Du;
+        uint32_t sum = 0x6400u + (x & 0xff) + ((x >> 8) & 0xff) + ((x >> 16) & 0xff) + (x >> 24);
+        return __hfma(__ushort_as_half((unsigned short) sum), __ushort_as_half(0x1eee), __ushort_as_half(0xc931));
+    }
+    if (cb == 1) x *= 0xCBAC1FEDu;
+    else { x *= 89226354u; x += 64248484u; }
+    x = (x & 0x8fff8fffu) ^ 0x3b603b60u;
+    return __hadd(__ushort_as_half((unsigned short) (x & 0xffff)), __ushort_as_half((unsigned short) (x >> 16)));
+}
+
+__device__ __forceinline__ int end_bit(int p, int ka, int half_k)
+{
+    if (!half_k) return (p + 1) * ka;
+    int bits2 = 2 * ka + 1;
+    return (p & 1) ? ((p + 1) >> 1) * bits2 : (p >> 1) * bits2 + ka;
+}
+
+__device__ __forceinline__ int perm_cell(int p)
+{
+    int t = p >> 3, j = p & 7;
+    int r = (t & 3) * 2 + ((j & 1) ? 1 : 0) + ((j & 2) ? 8 : 0);
+    int c = (t >> 2) + ((j & 4) ? 8 : 0);
+    return r * 16 + c;
+}
+
+// y_inner[n] = sum_k xr[k] * W^[k, n], xr already rotated (H(x ∘ suh)). One block of 256 threads per 16-column tile
+// column; thread p decodes trellis step p of each tile down the column. f32 accumulate, fixed reduction order.
+extern "C" __global__ void exl3_gemv_plain(const uint16_t* __restrict__ trellis, const float* __restrict__ xr,
+                                           float* __restrict__ y, int k, int n, int words, int ka, int half_k, int cb)
+{
+    __shared__ float red[256];
+    int tiles_n = n / 16, nt = blockIdx.x;
+    int p = threadIdx.x;
+    int total = words * 16;
+    int end = end_bit(p, ka, half_k) % total;
+    int start = (end + total - 16) % total;
+    int wi = start >> 5, wi2 = (wi + 1) % (words >> 1), sh = 48 - (start & 31);
+    int cell = perm_cell(p), r = cell >> 4, c = cell & 15;
+    float acc = 0.f;
+    for (int kt = 0; kt < k / 16; ++kt)
+    {
+        const uint16_t* tp = trellis + ((size_t) kt * tiles_n + nt) * words;
+        uint32_t a = (uint32_t) tp[2 * wi] | ((uint32_t) tp[2 * wi + 1] << 16);
+        uint32_t b = (uint32_t) tp[2 * wi2] | ((uint32_t) tp[2 * wi2 + 1] << 16);
+        uint32_t w = (uint32_t) ((((uint64_t) a << 32) | b) >> sh) & 0xffff;
+        acc += __half2float(decode_state(w, cb)) * xr[kt * 16 + r];
+    }
+    // Reduce the 16 rows of each column: cell = r * 16 + c.
+    red[cell] = acc;
+    __syncthreads();
+    if (threadIdx.x < 16)
+    {
+        float s = 0.f;
+        for (int rr = 0; rr < 16; ++rr) s += red[rr * 16 + threadIdx.x];
+        y[nt * 16 + threadIdx.x] = s;
+    }
+}
+
+// x[i] = H128(x ∘ pre)[i] (∘ post), in place over len (multiple of 128). One block of 128 threads per chunk.
+extern "C" __global__ void had128(float* __restrict__ x, const half* __restrict__ pre, const half* __restrict__ post)
+{
+    __shared__ float s[128];
+    int off = blockIdx.x * 128, t = threadIdx.x;
+    float v = x[off + t];
+    if (pre) v *= __half2float(pre[off + t]);
+    s[t] = v;
+    __syncthreads();
+    for (int h = 1; h < 128; h <<= 1)
+    {
+        float a = s[t], b = s[t ^ h];
+        __syncthreads();
+        s[t] = (t & h) ? (b - a) : (a + b);
+        __syncthreads();
+    }
+    v = s[t] * 0.08838834764831845f;
+    if (post) v *= __half2float(post[off + t]);
+    x[off + t] = v;
+}
+
+// ------------------------------------------------------------------------------------------------ norms, HC
+
+// Zero-centred RMSNorm per group: y = x / rms * (1 + w). One block per group.
+extern "C" __global__ void rmsnorm_1p_g(const float* __restrict__ x, float* __restrict__ y, const void* __restrict__ w,
+                                        int wtype, int group, float eps)
+{
+    int g = blockIdx.x;
+    const float* xs = x + (size_t) g * group;
+    float ss = 0.f;
+    for (int i = threadIdx.x; i < group; i += blockDim.x) ss += xs[i] * xs[i];
+    ss = bsum(ss);
+    float r = rsqrtf(ss / group + eps);
+    for (int i = threadIdx.x; i < group; i += blockDim.x) y[(size_t) g * group + i] = xs[i] * r * (1.f + ldw(w, wtype, (size_t) g * group + i));
+}
+
+// mixed[i] = mean_s sigmoid(up[s*h+i]) * normed[s*h+i]
+extern "C" __global__ void hc_mix(const float* __restrict__ normed, const float* __restrict__ up, float* __restrict__ mixed, int h, int hc)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= h) return;
+    float a = 0.f;
+    for (int s = 0; s < hc; ++s) a += sigm(up[s * h + i]) * normed[s * h + i];
+    mixed[i] = a / hc;
+}
+
+// hs[s*h+i] += out[i] * 2 sigmoid(inj[s] / hc)
+extern "C" __global__ void hc_inject(float* __restrict__ hs, const float* __restrict__ out, const float* __restrict__ inj, int h, int hc)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= h * hc) return;
+    int s = idx / h, i = idx % h;
+    hs[idx] += out[i] * 2.f * sigm(inj[s] / hc);
+}
+
+extern "C" __global__ void silu_div(float* __restrict__ x, int n, float div)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] = silu_(x[i] / div);
+}
+
+extern "C" __global__ void swiglu(const float* __restrict__ g, const float* __restrict__ u, float* __restrict__ a, int n)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) a[i] = silu_(g[i]) * u[i];
+}
+
+// y[i] += s * x[i], s = scale * (gate ? sigmoid(*gate) : 1)
+extern "C" __global__ void axpy_gated(float* __restrict__ y, const float* __restrict__ x, int n, float scale, const float* __restrict__ gate)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float s = scale * (gate ? sigm(*gate) : 1.f);
+    y[i] += s * x[i];
+}
+
+extern "C" __global__ void add_inplace(float* __restrict__ y, const float* __restrict__ x, int n)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] += x[i];
+}
+
+// ------------------------------------------------------------------------------------------------ Gated DeltaNet
+
+// Causal depthwise conv (kernel 4) over channels with a rolling state [ch, 3] (oldest first), SiLU.
+extern "C" __global__ void conv4_step(const float* __restrict__ x, float* __restrict__ state, const void* __restrict__ w,
+                                      int wtype, float* __restrict__ y, int ch)
+{
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= ch) return;
+    float s0 = state[c * 3], s1 = state[c * 3 + 1], s2 = state[c * 3 + 2], v = x[c];
+    float acc = ldw(w, wtype, c * 4) * s0 + ldw(w, wtype, c * 4 + 1) * s1 + ldw(w, wtype, c * 4 + 2) * s2 + ldw(w, wtype, c * 4 + 3) * v;
+    state[c * 3] = s1; state[c * 3 + 1] = s2; state[c * 3 + 2] = v;
+    y[c] = silu_(acc);
+}
+
+// One block per value head (128 threads = value dims). conv: [q (nk*dk) | k (nk*dk) | v (nv*dv)] after conv+SiLU.
+// S: [nv, dk, dv]. Writes the gated-normed output (sigmoid gate z) into out [nv*dv].
+extern "C" __global__ void gdn_step(const float* __restrict__ conv, const float* __restrict__ a, const float* __restrict__ b,
+                                    const float* __restrict__ z, float* __restrict__ S,
+                                    const void* __restrict__ a_log, const void* __restrict__ dt_bias,
+                                    const void* __restrict__ norm_w, int pwtype, float* __restrict__ out,
+                                    int nk, int nv, float eps)
+{
+    const int dk = 128, dv = 128;
+    __shared__ float q[128], kk[128];
+    int hv = blockIdx.x, j = threadIdx.x;
+    int hk = hv / (nv / nk);
+    int kd = nk * dk;
+    q[j] = conv[hk * dk + j];
+    kk[j] = conv[kd + hk * dk + j];
+    __syncthreads();
+    float qn = bsum(q[j] * q[j]), kn = bsum(kk[j] * kk[j]);
+    float qs = rsqrtf(qn + 1e-6f) * rsqrtf((float) dk), ks = rsqrtf(kn + 1e-6f);
+    __syncthreads();
+    q[j] *= qs; kk[j] *= ks;
+    __syncthreads();
+    float v = conv[2 * kd + hv * dv + j];
+    float beta = sigm(b[hv]);
+    float g = -expf(ldw(a_log, pwtype, hv)) * softplus_(a[hv] + ldw(dt_bias, pwtype, hv));
+    float decay = expf(g);
+    float* Sh = S + (size_t) hv * dk * dv;
+    float mem = 0.f;
+    for (int i = 0; i < dk; ++i) { float sv = Sh[i * dv + j] * decay; Sh[i * dv + j] = sv; mem += sv * kk[i]; }
+    float delta = (v - mem) * beta;
+    float o = 0.f;
+    for (int i = 0; i < dk; ++i) { float sv = Sh[i * dv + j] + kk[i] * delta; Sh[i * dv + j] = sv; o += sv * q[i]; }
+    // Gated RMSNorm over the head (plain weight), sigmoid(z).
+    float ss = bsum(o * o);
+    float r = rsqrtf(ss / dv + eps);
+    out[hv * dv + j] = o * r * ldw(norm_w, pwtype, j) * sigm(z[hv * dv + j]);
+}
+
+// ------------------------------------------------------------------------------------------------ attention + QSA
+
+// q_raw [nh, 2*hd] (q | gate per head) -> q [nh, hd] (normed + RoPE), gate [nh, hd]; k_raw [nkv, hd] -> normed +
+// RoPE, written into the KV cache at `pos`. v likewise (copied). One block per head (q heads, then kv heads), hd threads.
+extern "C" __global__ void attn_prep(const float* __restrict__ q_raw, const float* __restrict__ k_raw, const float* __restrict__ v_raw,
+                                     const void* __restrict__ qn_w, const void* __restrict__ kn_w, int wtype,
+                                     float* __restrict__ q, float* __restrict__ gate, float* __restrict__ kcache, float* __restrict__ vcache,
+                                     int nh, int nkv, int hd, int rot, int pos, float theta, float eps)
+{
+    extern __shared__ float s[];
+    int hblk = blockIdx.x, d = threadIdx.x;
+    bool is_q = hblk < nh;
+    int hh = is_q ? hblk : hblk - nh;
+    float x = is_q ? q_raw[hh * 2 * hd + d] : k_raw[hh * hd + d];
+    float ss = bsum(x * x);
+    float r = rsqrtf(ss / hd + eps);
+    x = x * r * (1.f + ldw(is_q ? qn_w : kn_w, wtype, d));
+    s[d] = x;
+    __syncthreads();
+    int half_r = rot / 2;
+    if (d < rot)
+    {
+        int i = d < half_r ? d : d - half_r;
+        double inv = 1.0 / pow((double) theta, (double) (2 * i) / rot);
+        double ang = pos * inv;
+        float sn = (float) sin(ang), cs = (float) cos(ang);
+        x = d < half_r ? s[d] * cs - s[d + half_r] * sn : s[d] * cs + s[d - half_r] * sn;
+    }
+    if (is_q) { q[hh * hd + d] = x; gate[hh * hd + d] = q_raw[hh * 2 * hd + hd + d]; }
+    else { kcache[((size_t) pos * nkv + hh) * hd + d] = x; vcache[((size_t) pos * nkv + hh) * hd + d] = v_raw[hh * hd + d]; }
+}
+
+// Attention for one query over `n_sel` selected positions (sel == null: positions 0..n_sel-1). One block per q head,
+// 256 threads = head dims. Two passes over the keys (max, then exp-sum and value accumulate); f32.
+extern "C" __global__ void attn_decode(const float* __restrict__ q, const float* __restrict__ gate,
+                                       const float* __restrict__ kcache, const float* __restrict__ vcache,
+                                       const int* __restrict__ sel, int n_sel, float* __restrict__ out,
+                                       float* __restrict__ scores, int nh, int nkv, int hd, float scale)
+{
+    int hh = blockIdx.x, d = threadIdx.x, kh = hh / (nh / nkv);
+    float qd = q[hh * hd + d];
+    float* sc = scores + (size_t) hh * n_sel;
+    float mx = -FLT_MAX;
+    for (int t = 0; t < n_sel; ++t)
+    {
+        int j = sel ? sel[t] : t;
+        float dot = bsum(qd * kcache[((size_t) j * nkv + kh) * hd + d]) * scale;
+        if (d == 0) sc[t] = dot;
+        mx = fmaxf(mx, dot);
+    }
+    __syncthreads();
+    float z = 0.f, acc = 0.f;
+    for (int t = 0; t < n_sel; ++t)
+    {
+        int j = sel ? sel[t] : t;
+        float w = expf(sc[t] - mx);
+        z += w;
+        acc += w * vcache[((size_t) j * nkv + kh) * hd + d];
+    }
+    out[hh * hd + d] = acc / z * sigm(gate[hh * hd + d]);
+}
+
+// QSA indexer, one query at position `pos`. qk_raw: [ih*ihd | ihd] (queries, raw key). Appends the raw key to
+// raw_keys[pos]; when a 4-token block completes, writes its pooled, normed, RoPE'd key to block_keys[b].
+// Then scores all complete blocks: score_b = sum_h relu(q_h · K_b) / sqrt(ihd). One block of ihd threads.
+extern "C" __global__ void qsa_index(const float* __restrict__ qk_raw, float* __restrict__ raw_keys, float* __restrict__ block_keys,
+                                     const void* __restrict__ qn_w, const void* __restrict__ kn_w, int wtype,
+                                     float* __restrict__ scores, int ih, int ihd, int ratio, int rot, int pos, float theta, float eps)
+{
+    extern __shared__ float s[];  // [ih * ihd] queries, then [ihd] scratch
+    float* qs = s;
+    float* tmp = s + ih * ihd;
+    int d = threadIdx.x, half_r = rot / 2;
+    raw_keys[(size_t) pos * ihd + d] = qk_raw[ih * ihd + d];
+    for (int hh = 0; hh < ih; ++hh)
+    {
+        float x = qk_raw[hh * ihd + d];
+        float r = rsqrtf(bsum(x * x) / ihd + eps);
+        tmp[d] = x * r * (1.f + ldw(qn_w, wtype, d));
+        __syncthreads();
+        float v = tmp[d];
+        if (d < rot)
+        {
+            int i = d < half_r ? d : d - half_r;
+            double ang = pos / pow((double) theta, (double) (2 * i) / rot);
+            float sn = (float) sin(ang), cs = (float) cos(ang);
+            v = d < half_r ? tmp[d] * cs - tmp[d + half_r] * sn : tmp[d] * cs + tmp[d - half_r] * sn;
+        }
+        __syncthreads();
+        qs[hh * ihd + d] = v;
+    }
+    __syncthreads();
+    if ((pos + 1) % ratio == 0)
+    {
+        int b = pos / ratio;
+        float m = 0.f;
+        for (int t = b * ratio; t < (b + 1) * ratio; ++t) m += raw_keys[(size_t) t * ihd + d];
+        m /= ratio;
+        float r = rsqrtf(bsum(m * m) / ihd + eps);
+        tmp[d] = m * r * (1.f + ldw(kn_w, wtype, d));
+        __syncthreads();
+        float v = tmp[d];
+        if (d < rot)
+        {
+            int i = d < half_r ? d : d - half_r;
+            double ang = (b * ratio) / pow((double) theta, (double) (2 * i) / rot);
+            float sn = (float) sin(ang), cs = (float) cos(ang);
+            v = d < half_r ? tmp[d] * cs - tmp[d + half_r] * sn : tmp[d] * cs + tmp[d - half_r] * sn;
+        }
+        block_keys[(size_t) b * ihd + d] = v;
+        __syncthreads();
+    }
+    int complete = (pos + 1) / ratio;
+    float scale = rsqrtf((float) ihd);
+    for (int b = 0; b < complete; ++b)
+    {
+        float kb = block_keys[(size_t) b * ihd + d];
+        float sc = 0.f;
+        for (int hh = 0; hh < ih; ++hh) sc += fmaxf(bsum(qs[hh * ihd + d] * kb), 0.f);
+        if (d == 0) scores[b] = sc * scale;
+    }
+}
+
+// Select the top `k` of n block scores (ties: lower index first) by binary search on the threshold, then emit the
+// token positions of the selected blocks in ascending order plus the tail [complete*ratio, pos]. One block, 1024 thr.
+extern "C" __global__ void qsa_select(const float* __restrict__ scores, int n, int k, int ratio, int pos,
+                                      int* __restrict__ sel, int* __restrict__ n_sel)
+{
+    __shared__ int cnt;
+    __shared__ unsigned lo_s, hi_s;
+    // Order-preserving map of floats to uints.
+    auto key = [](float f) { unsigned u = __float_as_uint(f); return (u & 0x80000000u) ? ~u : (u | 0x80000000u); };
+    if (threadIdx.x == 0) { lo_s = 0; hi_s = 0xffffffffu; }
+    __syncthreads();
+    // Largest threshold T with count(key >= T) >= k.
+    for (int it = 0; it < 33 && k < n; ++it)
+    {
+        unsigned lo = lo_s, hi = hi_s;
+        if (lo >= hi) break;
+        unsigned mid = lo + (hi - lo + 1) / 2;
+        if (threadIdx.x == 0) cnt = 0;
+        __syncthreads();
+        int c = 0;
+        for (int i = threadIdx.x; i < n; i += blockDim.x) c += key(scores[i]) >= mid;
+        atomicAdd(&cnt, c);
+        __syncthreads();
+        if (threadIdx.x == 0) { if (cnt >= k) lo_s = mid; else hi_s = mid - 1; }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0)
+    {
+        unsigned T = k < n ? lo_s : 0;
+        int above = 0;
+        if (k < n) for (int i = 0; i < n; ++i) above += key(scores[i]) > T;
+        int ties_left = k - above, m = 0;
+        for (int b = 0; b < n; ++b)
+        {
+            unsigned kb = key(scores[b]);
+            bool take = k >= n || kb > T || (kb == T && ties_left-- > 0);
+            if (take) for (int t = b * ratio; t < (b + 1) * ratio; ++t) sel[m++] = t;
+        }
+        for (int t = n * ratio; t <= pos; ++t) sel[m++] = t;
+        *n_sel = m;
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ MoE routing
+
+// Softmax over n logits, top-k (ties: lower index), renormalized weights. One block of 512 threads (n <= 512).
+extern "C" __global__ void route_topk(const float* __restrict__ logits, int n, int k, int* __restrict__ idx, float* __restrict__ wts)
+{
+    __shared__ float p[512];
+    int t = threadIdx.x;
+    float v = t < n ? logits[t] : -FLT_MAX;
+    __shared__ float red[32];
+    float m = v;
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, o));
+    if ((t & 31) == 0) red[t >> 5] = m;
+    __syncthreads();
+    float mx = -FLT_MAX;
+    for (int i = 0; i < (int) (blockDim.x >> 5); ++i) mx = fmaxf(mx, red[i]);
+    __syncthreads();
+    float e = t < n ? expf(v - mx) : 0.f;
+    float z = bsum(e);
+    if (t < n) p[t] = e / z;
+    __syncthreads();
+    if (t == 0)
+    {
+        float tot = 0.f;
+        for (int j = 0; j < k; ++j)
+        {
+            int best = -1;
+            for (int i = 0; i < n; ++i)
+            {
+                bool used = false;
+                for (int q = 0; q < j; ++q) used |= idx[q] == i;
+                if (!used && (best < 0 || p[i] > p[best])) best = i;
+            }
+            idx[j] = best;
+            wts[j] = p[best];
+            tot += p[best];
+        }
+        for (int j = 0; j < k; ++j) wts[j] /= tot;
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ PLE
+
+// Gate + value for 4 streams, then normed copy. keyn [hc*h] (already normed), qn [hc*h] (normed hidden), value [h].
+// gv[s*h+i] = sigmoid(sqrt|g_s| sign g_s) * value[i], g_s = keyn_s·qn_s / sqrt(h). One block per stream.
+extern "C" __global__ void ple_gate(const float* __restrict__ keyn, const float* __restrict__ qn, const float* __restrict__ value,
+                                    float* __restrict__ gv, int h)
+{
+    int st = blockIdx.x;
+    float acc = 0.f;
+    for (int i = threadIdx.x; i < h; i += blockDim.x) acc += keyn[st * h + i] * qn[st * h + i];
+    float g = bsum(acc) / sqrtf((float) h);
+    g = sqrtf(fmaxf(fabsf(g), 1e-6f)) * (g > 0.f ? 1.f : (g < 0.f ? -1.f : 0.f));
+    float sg = sigm(g);
+    for (int i = threadIdx.x; i < h; i += blockDim.x) gv[st * h + i] = sg * value[i];
+}
+
+// Dilated causal depthwise conv over gv_normed with a rolling history [ch, (k-1)*dil] (oldest first), SiLU,
+// added to gv: out = gv + silu(conv). k = 4, dil = 3.
+extern "C" __global__ void ple_conv(const float* __restrict__ gvn, const float* __restrict__ gv, float* __restrict__ hist,
+                                    const void* __restrict__ w, int wtype, float* __restrict__ out, int ch)
+{
+    const int K = 4, DIL = 3, HL = (K - 1) * DIL;
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= ch) return;
+    float* hs = hist + (size_t) c * HL;
+    float x = gvn[c];
+    // taps j = 0..3 at back = (3-j)*3: history index HL - back for back > 0.
+    float acc = ldw(w, wtype, c * K + 3) * x;
+    for (int j = 0; j < K - 1; ++j) acc += ldw(w, wtype, c * K + j) * hs[HL - (K - 1 - j) * DIL];
+    for (int i = 0; i < HL - 1; ++i) hs[i] = hs[i + 1];
+    hs[HL - 1] = x;
+    out[c] = gv[c] + silu_(acc);
+}

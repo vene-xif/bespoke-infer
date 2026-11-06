@@ -44,6 +44,23 @@ enum Cmd {
         #[arg(long, value_delimiter = ',')]
         tensors: Vec<String>,
     },
+    /// Run the GPU engine token by token over cases and write logit files (needs `--features cuda`).
+    #[cfg(feature = "cuda")]
+    GpuForward {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        ngram: PathBuf,
+        #[arg(long)]
+        inputs: PathBuf,
+        #[arg(long, value_delimiter = ',')]
+        cases: Vec<String>,
+        #[arg(long)]
+        out: PathBuf,
+        /// VRAM budget for cached experts, MiB.
+        #[arg(long, default_value_t = 12000)]
+        expert_mib: usize,
+    },
     /// List the n-gram table rows the given cases need (for tools/fetch_ngram_rows.py).
     NgramRows {
         #[arg(long)]
@@ -103,6 +120,8 @@ fn main() -> Result<()> {
         Cmd::Exl3 { what: Exl3::Compare { a, b, tensor } } => exl3_compare(a, b, tensor),
         #[cfg(feature = "cuda")]
         Cmd::CudaCheck { model, tensors } => cuda_check(model, tensors),
+        #[cfg(feature = "cuda")]
+        Cmd::GpuForward { model, ngram, inputs, cases, out, expert_mib } => gpu_forward(model, ngram, inputs, cases, out, expert_mib),
         Cmd::NgramRows { model, ngram, inputs, cases } => {
             let cfg = bespoke_model::flashnext::Config::load(&model)?;
             let table = bespoke_model::flashnext::NgramTable::open(&ngram)?;
@@ -309,4 +328,45 @@ fn cuda_check(model: PathBuf, tensors: Vec<String>) -> Result<()> {
 #[cfg(feature = "cuda")]
 fn cpu_matvec(lin: &bespoke_exl3::Linear, inner: &[half::f16], xs: &[Vec<f32>]) -> Vec<Vec<f32>> {
     xs.iter().map(|x| lin.matvec(x, inner)).collect()
+}
+
+#[cfg(feature = "cuda")]
+fn gpu_forward(model: PathBuf, ngram: PathBuf, inputs: PathBuf, cases: Vec<String>, out: PathBuf, expert_mib: usize) -> Result<()> {
+    use bespoke_model::flashnext::{ngram_rows, Config, NgramTable};
+    use std::io::Write;
+    let ck = bespoke_model::Checkpoint::open(&model)?;
+    let cfg = Config::load(&model)?;
+    let gpu = bespoke_cuda::Gpu::new(0)?;
+    let inputs = Inputs::open(&inputs)?;
+    std::fs::create_dir_all(&out)?;
+    let mut manifest_cases = vec![];
+    for id in &cases {
+        let case = inputs.cases.get(id).ok_or_else(|| anyhow::anyhow!("case {id} not in inputs"))?;
+        let t0 = std::time::Instant::now();
+        // A fresh engine per case: empty caches and state.
+        let mut eng = bespoke_cuda::flashnext::Engine::new(&gpu, &ck, cfg.clone(), NgramTable::open(&ngram)?, case.token_ids.len() + 8, expert_mib << 20)?;
+        eprintln!("[{id}] engine ready in {:.1}s", t0.elapsed().as_secs_f64());
+        let rows = ngram_rows(&cfg, &eng.ngram, &case.token_ids);
+        let positions = case.positions();
+        let mut all = vec![];
+        let t1 = std::time::Instant::now();
+        for (i, &t) in case.token_ids.iter().enumerate() {
+            all.push(eng.step(t, &rows[i])?);
+        }
+        let secs = t1.elapsed().as_secs_f64();
+        let mut f = std::io::BufWriter::new(std::fs::File::create(out.join(format!("{id}.f32")))?);
+        let mut nonfinite = 0u64;
+        for &p in &positions {
+            for v in &all[p] {
+                nonfinite += (!v.is_finite()) as u64;
+                f.write_all(&v.to_le_bytes())?;
+            }
+        }
+        f.flush()?;
+        eprintln!("[{id}] {} tokens in {secs:.1}s ({:.2} t/s), {nonfinite} non-finite", case.token_ids.len(), case.token_ids.len() as f64 / secs);
+        manifest_cases.push(json!({"id": id, "logits_file": format!("{id}.f32"), "shape": [positions.len(), cfg.vocab_size],
+            "nonfinite_count": nonfinite, "positions": positions}));
+        std::fs::write(out.join("manifest.json"), serde_json::to_string_pretty(&json!({"engine": "bespoke gpu (plain kernels)", "cases": manifest_cases}))?)?;
+    }
+    Ok(())
 }
