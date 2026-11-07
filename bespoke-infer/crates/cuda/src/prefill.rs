@@ -196,7 +196,7 @@ impl<'a> Engine<'a> {
         let pk = self.prefill_k.clone().expect("prefill kernels");
         let s = self.gpu.stream.clone();
         let (h, hc) = (self.cfg.hidden_size, self.cfg.hc_count);
-        let normed = self.rmsnorm_rows(hs, &format!("{p}.hc_norm.weight"), h, hc * t)?;
+        let normed = self.rmsnorm_t(hs, &format!("{p}.hc_norm.weight"), h, hc * t, crate::flashnext::HC_NORM_THREADS)?;
         let mut down = self.dense_rows(&format!("{p}.input_mix_weight_down.weight"), &normed, t)?;
         let (len, div) = (down.len(), hc as f32);
         let n = len as i32;

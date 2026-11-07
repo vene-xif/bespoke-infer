@@ -599,6 +599,9 @@ pub struct Engine<'a> {
     pub(crate) prof_ev: Option<std::cell::RefCell<(Option<cudarc::driver::CudaEvent>, Vec<(&'static str, cudarc::driver::CudaEvent)>)>>,
 }
 
+/// Threads per stream in every hyper-connection RMSNorm (fixes its reduction order across paths).
+pub(crate) const HC_NORM_THREADS: u32 = 1024;
+
 pub(crate) fn cfg1(n: usize, threads: u32) -> LaunchConfig {
     LaunchConfig { grid_dim: ((n as u32).div_ceil(threads), 1, 1), block_dim: (threads, 1, 1), shared_mem_bytes: 0 }
 }
@@ -1348,6 +1351,11 @@ impl<'a> Engine<'a> {
     }
 
     fn rmsnorm(&self, x: &CudaSlice<f32>, w: &str, group: usize, groups: usize) -> Result<CudaSlice<f32>> {
+        self.rmsnorm_t(x, w, group, groups, 256)
+    }
+
+    /// Threads per group = the reduction order; every hyper-connection norm uses HC_NORM_THREADS (T = 1, rows, prefill alike).
+    pub(crate) fn rmsnorm_t(&self, x: &CudaSlice<f32>, w: &str, group: usize, groups: usize, threads: u32) -> Result<CudaSlice<f32>> {
         let w = self.d(w)?;
         let mut y = tmp::<f32>(&self.gpu.stream, group * groups)?;
         // Weight groups: the weight covers `wgroups` groups and repeats over rows (prefill: groups = rows * wgroups).
@@ -1355,14 +1363,14 @@ impl<'a> Engine<'a> {
         let (g, eps) = (group as i32, self.cfg.rms_norm_eps as f32);
         let mut b = self.gpu.stream.launch_builder(&self.k.rmsnorm);
         b.arg(x).arg(&mut y).arg(&w.data).arg(&w.wtype).arg(&g).arg(&eps).arg(&wgroups);
-        unsafe { b.launch(grid(groups, 256, 0))? };
+        unsafe { b.launch(grid(groups, threads, 0))? };
         Ok(y)
     }
 
     /// Gated residual: returns (sublayer input [h], inject logits [hc] if combine).
     fn gated_residual(&self, p: &str, hs: &CudaSlice<f32>, combine: bool) -> Result<(CudaSlice<f32>, Option<CudaSlice<f32>>)> {
         let (h, hc) = (self.cfg.hidden_size, self.cfg.hc_count);
-        let normed = self.rmsnorm(hs, &format!("{p}.hc_norm.weight"), h, hc)?;
+        let normed = self.rmsnorm_t(hs, &format!("{p}.hc_norm.weight"), h, hc, HC_NORM_THREADS)?;
         let mut down = self.gemv(&format!("{p}.input_mix_weight_down.weight"), &normed)?;
         let (len, div) = (down.len(), hc as f32);
         let n = len as i32;
@@ -1407,7 +1415,7 @@ impl<'a> Engine<'a> {
                 None => { b.arg(&null).arg(&null); }
             }
             b.arg(&nw.data).arg(&nw.wtype).arg(&normed).arg(&hi).arg(&hci).arg(&eps);
-            unsafe { b.launch(grid(hc, 256, 0))? };
+            unsafe { b.launch(grid(hc, HC_NORM_THREADS, 0))? };
         }
         self.mark_ev("hc_norm")?;
         let wd = self.d(&format!("{p}.input_mix_weight_down.weight"))?;
