@@ -2162,29 +2162,33 @@ __device__ __forceinline__ void gemv9_body(const Exl3Desc& d, const half2* __res
     float acc0 = 0.f, acc1 = 0.f;
     const uint32_t* base = (const uint32_t*) d.trellis;
     int kt = kt0 + warp;
-    uint32_t n0 = 0, n1 = 0, m0 = 0, m1 = 0;
-    if (kt < kt1)
+    // Ring of PD tiles in flight per warp (small low-bit tiles need depth to keep enough bytes outstanding).
+    constexpr int PD = 4;
+    uint32_t b0[PD], b1[PD];
+#pragma unroll
+    for (int i = 0; i < PD; ++i)
     {
-        const uint32_t* tp = base + ((size_t) kt * tiles_n + nt) * nwords;
-        n0 = lane < nwords ? tp[lane] : 0u;
-        n1 = lane + 32 < nwords ? tp[lane + 32] : 0u;
-    }
-    if (kt + NW < kt1)
-    {
-        const uint32_t* tp = base + ((size_t) (kt + NW) * tiles_n + nt) * nwords;
-        m0 = lane < nwords ? tp[lane] : 0u;
-        m1 = lane + 32 < nwords ? tp[lane + 32] : 0u;
+        int kq = kt + i * NW;
+        b0[i] = 0u; b1[i] = 0u;
+        if (kq < kt1)
+        {
+            const uint32_t* tp = base + ((size_t) kq * tiles_n + nt) * nwords;
+            b0[i] = lane < nwords ? tp[lane] : 0u;
+            if (nwords > 32) b1[i] = lane + 32 < nwords ? tp[lane + 32] : 0u;
+        }
     }
     for (; kt < kt1; kt += NW)
     {
-        uint32_t w0 = n0, w1 = n1;
-        n0 = m0; n1 = m1;
-        int kn = kt + 2 * NW;
+        uint32_t w0 = b0[0], w1 = b1[0];
+#pragma unroll
+        for (int i = 0; i < PD - 1; ++i) { b0[i] = b0[i + 1]; b1[i] = b1[i + 1]; }
+        int kn = kt + PD * NW;
+        b0[PD - 1] = 0u; b1[PD - 1] = 0u;
         if (kn < kt1)
         {
             const uint32_t* tp = base + ((size_t) kn * tiles_n + nt) * nwords;
-            m0 = lane < nwords ? tp[lane] : 0u;
-            m1 = lane + 32 < nwords ? tp[lane + 32] : 0u;
+            b0[PD - 1] = lane < nwords ? tp[lane] : 0u;
+            if (nwords > 32) b1[PD - 1] = lane + 32 < nwords ? tp[lane + 32] : 0u;
         }
         uint32_t A, B, C;
         if (nwords > 32)
@@ -2548,29 +2552,33 @@ __device__ __forceinline__ void gemv9r_body(const Exl3Desc& d, const half2* __re
     for (int r = 0; r < T; ++r) { acc0[r] = 0.f; acc1[r] = 0.f; }
     const uint32_t* base = (const uint32_t*) d.trellis;
     int kt = kt0 + warp;
-    uint32_t n0 = 0, n1 = 0, m0 = 0, m1 = 0;
-    if (kt < kt1)
+    // Ring of PD tiles in flight per warp (small low-bit tiles need depth to keep enough bytes outstanding).
+    constexpr int PD = 4;
+    uint32_t b0[PD], b1[PD];
+#pragma unroll
+    for (int i = 0; i < PD; ++i)
     {
-        const uint32_t* tp = base + ((size_t) kt * tiles_n + nt) * nwords;
-        n0 = lane < nwords ? tp[lane] : 0u;
-        n1 = lane + 32 < nwords ? tp[lane + 32] : 0u;
-    }
-    if (kt + 4 < kt1)
-    {
-        const uint32_t* tp = base + ((size_t) (kt + 4) * tiles_n + nt) * nwords;
-        m0 = lane < nwords ? tp[lane] : 0u;
-        m1 = lane + 32 < nwords ? tp[lane + 32] : 0u;
+        int kq = kt + i * 4;
+        b0[i] = 0u; b1[i] = 0u;
+        if (kq < kt1)
+        {
+            const uint32_t* tp = base + ((size_t) kq * tiles_n + nt) * nwords;
+            b0[i] = lane < nwords ? tp[lane] : 0u;
+            if (nwords > 32) b1[i] = lane + 32 < nwords ? tp[lane + 32] : 0u;
+        }
     }
     for (; kt < kt1; kt += 4)
     {
-        uint32_t w0 = n0, w1 = n1;
-        n0 = m0; n1 = m1;
-        int kn = kt + 8;
+        uint32_t w0 = b0[0], w1 = b1[0];
+#pragma unroll
+        for (int i = 0; i < PD - 1; ++i) { b0[i] = b0[i + 1]; b1[i] = b1[i + 1]; }
+        int kn = kt + PD * 4;
+        b0[PD - 1] = 0u; b1[PD - 1] = 0u;
         if (kn < kt1)
         {
             const uint32_t* tp = base + ((size_t) kn * tiles_n + nt) * nwords;
-            m0 = lane < nwords ? tp[lane] : 0u;
-            m1 = lane + 32 < nwords ? tp[lane + 32] : 0u;
+            b0[PD - 1] = lane < nwords ? tp[lane] : 0u;
+            if (nwords > 32) b1[PD - 1] = lane + 32 < nwords ? tp[lane + 32] : 0u;
         }
         uint32_t A, B, C;
         if (nwords > 32)
