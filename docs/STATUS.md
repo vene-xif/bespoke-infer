@@ -33,7 +33,9 @@ The owner's re-baseline of Strata on the official model is in (`vene:/mnt/chonke
   run with PYTHONPATH pointing at a layout rebuilt from `backends-ab/xolotl-corpus-src` — same corpus, 2,486,463 chars.)
 - **Prefill (8k-token prompt, gpu-forward): 406 → ~1,100 t/s** this evening (whole-prompt passes, tensor-core GEMMs
   that decode EXL3 tiles straight into mma fragments, dense f16 GEMM v3, an expert pool filled during the mixers;
-  cuda LOG L-027). W1's prefill was measured before this (384 t/s); re-run pending.
+  cuda LOG L-027, L-028).
+- **W1 pass 1, latest (owner's harness):** prefill ~946 t/s, decode ~56.5 t/s (Strata ~1,260 / ~89). Gap now 1.33× on
+  prefill, 1.58× on decode. Next: prefill attention (SIMT, 1.6 s per 8k prompt) and the verify / draft cost.
 - Working files on VENE live in `/mnt/chonker/bespoke-data/scratch/` (inputs, serve script, corpus shim, dumps).
 - Strata (W1): ~88–93 t/s decode, ~1,250 t/s prefill. Remaining gap mostly: verify cost (expert GEMVs at 3.5 bit are
   ~500 GB/s, unique experts per verify ~2.5× a step), draft cost 2.2 ms, prefill ~2×.

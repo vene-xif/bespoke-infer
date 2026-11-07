@@ -471,3 +471,18 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   cost a few percent; single-case KL moves ±10 % with any rounding change (QSA / routing flips), so only multi-case
   numbers are meaningful.
 - **Verdict:** ADOPTED (BESPOKE_PF_GEMM=1 old GEMMs, BESPOKE_PF_POOL=0 no pool).
+
+## L-028 · Prefill in the server: pool sizing, slot borrowing, pass length; W1 re-run
+
+- **Date:** 2026-11-07
+- **Found in serving (W1):** (1) first long prompt OOMed: MoE chunk buffers scale with chunk rows (popular experts) —
+  chunks are now capped at 4,096 rows as well as 80 experts; (2) prompts over 8,192 tokens ran two passes (experts
+  streamed twice): default pass 16,384; (3) after a decode, free VRAM was ~1 GB (graphs and speculative buffers
+  allocated after the elastic grow) so the pool got 0–26 slots: the pool now tops up to 320 slots by borrowing the
+  cache's lowest-score slots for the pass (evicted; returned empty, refill during decode); (4) sizing the pool after
+  trimming the mempool made every later temporary allocation go back to the driver (mixers 4.5 → 8.9 s over 4
+  requests): the mempool's spare reservation is now counted as available instead; (5) job errors are logged.
+- **W1 pass 1 (owner's harness, unchanged; speculative decoding k = 2):** prefill 942 / 970 / 939 / 933 t/s (mean
+  ~946; morning ~384; Strata ~1,260), decode 52.5 / 69.7 / 47.1 / 56.7 t/s (mean ~56.5; morning ~51; Strata ~89),
+  draft acceptance 63–84 %. Per prompt: mixers ~4.9 s (attention ~1.6 s of it), MoE ~2.4 s.
+- **Verdict:** ADOPTED.
