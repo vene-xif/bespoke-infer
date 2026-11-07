@@ -514,3 +514,14 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
 - **Caveat (open):** the same prompt can prefill to slightly different logits depending on cache contents. A
   residency-independent combine (fixed bucket order, or order-independent fixed-point accumulation) would restore
   run-to-run reproducibility of prefill.
+
+## L-031 · Prefill reproducible across cache states
+
+- **Date:** 2026-11-07
+- **Change:** the prefill MoE forms chunks by expert id (then the 80-expert / 4,096-row caps), whatever is resident;
+  a chunk mixes resident, pooled and staged experts (staged ones still double-buffered). The combine order now depends
+  on the routing only (was: resident chunks first — order set by cache contents, L-030 caveat).
+  BESPOKE_PF_CHUNK_BY_RESIDENCY=1: old order.
+- **Result:** re-prefilling the same prompt after a decode changed the cache: old order "identical prefix" 2/60 and
+  0/60 (agent_code_513, code_4097), new 60/60 and 60/60. Speed unchanged (8k prompt ~1,100 t/s).
+- **Verdict:** ADOPTED (closes the L-030 caveat).
