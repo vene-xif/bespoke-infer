@@ -787,11 +787,13 @@ impl<'a> Engine<'a> {
         let mut mixed_all = tmp::<f32>(&s, t * h)?;
         let mut inj_all = tmp::<f32>(&s, t * hc)?;
         // Prefill expert pool (long passes: nearly every expert of a layer is used): as many slots as the largest
-        // per-layer non-resident count, within free VRAM minus BESPOKE_PF_POOL_RESERVE_MIB (default 1,200).
+        // per-layer non-resident count, within free VRAM minus a reserve (BESPOKE_PF_POOL_RESERVE_MIB overrides).
         let ne = c.num_experts;
         let nl = c.num_hidden_layers;
         let max_missing = (0..nl).map(|l| (0..ne).filter(|&e| self.resid_host[l * ne + e] < 0).count()).max().unwrap_or(0);
-        let reserve: usize = std::env::var("BESPOKE_PF_POOL_RESERVE_MIB").ok().and_then(|v| v.parse().ok()).unwrap_or(1200) << 20;
+        // Reserve for what the pass still allocates (mixer micro-batches, MoE chunk buffers ~ t): 400 MB + 30 KB per token.
+        let reserve: usize = std::env::var("BESPOKE_PF_POOL_RESERVE_MIB").ok().and_then(|v| v.parse::<usize>().ok()).map(|m| m << 20)
+            .unwrap_or((400 << 20) + t * 30 * 1024);
         let pool_n = if t >= 1024 && std::env::var("BESPOKE_PF_POOL").as_deref() != Ok("0") {
             let (free, _) = cudarc::driver::result::mem_get_info()?;
             (free.saturating_sub(reserve) / self.cache.slot_bytes).min(max_missing)
