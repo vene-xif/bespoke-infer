@@ -1706,6 +1706,8 @@ impl<'a> Engine<'a> {
         let c = self.cfg.clone();
         let s = self.gpu.stream.clone();
         let nr = c.num_experts_per_tok;
+        let ht = std::env::var("BESPOKE_HOST_TIME").is_ok();
+        let h0 = std::time::Instant::now();
         let routes_flat = s.clone_dtoh(&self.route_idx)?;
         let mut routes: Vec<Vec<i32>> = routes_flat.chunks(nr).map(|c| c.to_vec()).collect();
         // The MTP layer (if any) did not run in this step: its routing slot is stale.
@@ -1771,12 +1773,27 @@ impl<'a> Engine<'a> {
         use cudarc::driver::DevicePtr;
         let stage_dev = self.stage.device_ptr(&s).0;
         // The admission cap is per token: a t-row step admits up to t times as many.
+        let h1 = std::time::Instant::now();
         let admit = self.cache.admit;
         self.cache.admit = admit * t.max(1);
         let r = self.cache.update(self.gpu, self.store, &routes, self.pos, &mut self.resid_host, &staged, stage_dev);
         self.cache.admit = admit;
         r?;
+        let h2 = std::time::Instant::now();
         s.memcpy_htod(&self.resid_host, &mut self.resid_dev)?;
+        if ht {
+            use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+            static N: AtomicU64 = AtomicU64::new(0);
+            static A: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+            let h3 = std::time::Instant::now();
+            for (i, d) in [h1 - h0, h2 - h1, h3 - h2].iter().enumerate() {
+                A[i].fetch_add(d.as_nanos() as u64, Relaxed);
+            }
+            if N.fetch_add(1, Relaxed) % 64 == 63 {
+                let f = |i: usize| A[i].swap(0, Relaxed) as f64 / 64e6;
+                eprintln!("[cache update] reads {:.2} ms, update {:.2} ms, resid upload {:.2} ms (mean of 64)", f(0), f(1), f(2));
+            }
+        }
         Ok(())
     }
 
