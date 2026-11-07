@@ -1285,6 +1285,12 @@ impl bespoke_serve::Backend for GpuBackend<'_> {
         }
         Ok(out)
     }
+    fn draft_topk(&mut self, prev: u32, offset: usize) -> Result<Option<Vec<(u32, f32)>>> {
+        if !self.spec_ready || !self.eng.has_mtp() {
+            return Ok(None);
+        }
+        Ok(Some(self.eng.mtp_draft_topk(prev, offset)?))
+    }
     fn verify(&mut self, toks: &[u32]) -> Result<Vec<Vec<f32>>> {
         let start = self.toks.len();
         self.toks.extend_from_slice(toks);

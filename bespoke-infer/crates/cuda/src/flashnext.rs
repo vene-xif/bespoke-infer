@@ -467,6 +467,7 @@ struct Kernels {
     gemv11: CudaFunction,
     moe_mid: CudaFunction,
     argmax_prob: CudaFunction,
+    topk32: CudaFunction,
     b_gemv: CudaFunction,
     b_rot_out: CudaFunction,
     b_gemv_rows: CudaFunction,
@@ -621,6 +622,8 @@ pub struct Engine<'a> {
     graphs_mtp: [Option<cudarc::driver::CudaGraph>; 2],
     mtp_pick_i: CudaSlice<i32>,
     mtp_pick_f: CudaSlice<f32>,
+    mtp_tk_ids: CudaSlice<i32>,
+    mtp_tk_vals: CudaSlice<f32>,
     pub(crate) layers: Vec<LayerState>,
     pub(crate) ple_hist: CudaSlice<f32>,
     /// Recurrent-state checkpoints in pinned host memory: (position, buffer, bytes).
@@ -938,6 +941,7 @@ impl<'a> Engine<'a> {
             gemv11: f("batch_gemv11")?,
             moe_mid: f("moe_mid")?,
             argmax_prob: f("argmax_prob")?,
+            topk32: f("topk32_vocab")?,
             b_gemv: f(match std::env::var("BESPOKE_GEMV").as_deref() {
                 Ok("3") => "batch_gemv3",
                 Ok("4") => "batch_gemv4",
@@ -1158,6 +1162,8 @@ impl<'a> Engine<'a> {
             graphs_mtp: [None, None],
             mtp_pick_i: s.alloc_zeros::<i32>(1)?,
             mtp_pick_f: s.alloc_zeros::<f32>(1)?,
+            mtp_tk_ids: s.alloc_zeros::<i32>(32)?,
+            mtp_tk_vals: s.alloc_zeros::<f32>(32)?,
             prefill_k: Some(crate::prefill::PrefillKernels::load(&gpu.ctx)?),
             pf_want: None,
             pf_off: 0,
@@ -1925,6 +1931,14 @@ impl<'a> Engine<'a> {
         Ok((r[0] as u32, r[1]))
     }
 
+    /// MTP draft's top-32 (token, logit) pairs, descending (approximate top-k; for sampled drafts).
+    pub fn mtp_draft_topk(&mut self, next_token: u32, offset: usize) -> Result<Vec<(u32, f32)>> {
+        self.mtp_run(next_token, offset, true)?;
+        let s = self.gpu.stream.clone();
+        let (ids, vals) = (s.clone_dtoh(&self.mtp_tk_ids)?, s.clone_dtoh(&self.mtp_tk_vals)?);
+        Ok(ids.into_iter().zip(vals).filter(|(i, _)| *i >= 0 && *i != 0x7fffffff).map(|(i, v)| (i as u32, v)).collect())
+    }
+
     fn mtp_run(&mut self, next_token: u32, offset: usize, greedy_only: bool) -> Result<Vec<f32>> {
         let c = self.cfg.clone();
         let lm = c.num_hidden_layers;
@@ -2047,6 +2061,10 @@ impl<'a> Engine<'a> {
         let n = lg.len() as i32;
         let mut b = s.launch_builder(&self.k.argmax_prob);
         b.arg(&lg).arg(&n).arg(&mut self.mtp_pick_i).arg(&mut self.mtp_pick_f);
+        unsafe { b.launch(grid(1, 1024, 0))? };
+        // Top-32 logits too (speculative sampling's draft distribution).
+        let mut b = s.launch_builder(&self.k.topk32);
+        b.arg(&lg).arg(&n).arg(&mut self.mtp_tk_ids).arg(&mut self.mtp_tk_vals);
         unsafe { b.launch(grid(1, 1024, 0))? };
         Ok(None)
     }

@@ -102,6 +102,14 @@ pub fn run_job(backend: &mut dyn Backend, job: &Job) -> Result<JobStats> {
         let (mut rounds, mut drafted, mut accepted) = (0usize, 0usize, 0usize);
         let plen = job.prompt.len() as u64;
         let mut tok = sample(&logits, &job.params, &generated, plen);
+        // Speculative sampling (temperature > 0): drafts drawn from the drafter's filtered distribution q, accepted
+        // with probability min(1, p/q), a rejection resampled from max(0, p - q): the output distribution is exactly
+        // the sampler's (BESPOKE_SPEC_SAMPLE=0: exact-match acceptance of greedy drafts instead).
+        let spec_sample = job.params.temperature > 0.0 && std::env::var("BESPOKE_SPEC_SAMPLE").as_deref() != Ok("0");
+        const SALT_D: u64 = 0x5d4a_11c3_9e37_79b9;
+        const SALT_A: u64 = 0x2545_f491_4f6c_dd1d;
+        const SALT_R: u64 = 0x9e37_79b9_7f4a_7c15;
+        let prob = |d: &[(u32, f64)], t: u32| d.iter().find(|x| x.0 == t).map(|x| x.1).unwrap_or(0.0);
         'gen: loop {
             if job.stop_ids.contains(&tok) {
                 break;
@@ -111,6 +119,68 @@ pub fn run_job(backend: &mut dyn Backend, job: &Job) -> Result<JobStats> {
                 break;
             }
             let ts = std::time::Instant::now();
+            if spec_sample {
+                let mut drafts = vec![];
+                let mut qs = vec![];
+                let mut prev = tok;
+                for j in 0..k {
+                    let Some(c) = backend.draft_topk(prev, j)? else { break };
+                    if c.is_empty() {
+                        break;
+                    }
+                    let q = crate::sampler::dist_from_cands(&c, &job.params);
+                    let dpos = plen + generated.len() as u64 + j as u64;
+                    let d = crate::sampler::draw(&q, crate::sampler::uniform(job.params.seed ^ SALT_D, dpos));
+                    drafts.push(d);
+                    qs.push(q);
+                    prev = d;
+                }
+                let mut rows = vec![tok];
+                rows.extend(&drafts);
+                let ls = backend.verify(&rows)?;
+                rounds += 1;
+                drafted += drafts.len();
+                let mut keep = 1;
+                let mut next = None;
+                let mut done = false;
+                for (j, &d) in drafts.iter().enumerate() {
+                    let pos = plen + generated.len() as u64;
+                    let pd = crate::sampler::dist(&ls[j], &job.params, &generated);
+                    let (pp, qq) = (prob(&pd, d), prob(&qs[j], d));
+                    let u = crate::sampler::uniform(job.params.seed ^ SALT_A, pos);
+                    if u * qq < pp {
+                        accepted += 1;
+                        keep += 1;
+                        if job.stop_ids.contains(&d) {
+                            done = true;
+                            break;
+                        }
+                        generated.push(d);
+                        if job.out.send(Ok(d)).is_err() || generated.len() >= job.max_tokens {
+                            done = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    // Rejected: draw from the residual max(0, p - q) (p itself if it vanishes).
+                    let mut r: Vec<(u32, f64)> = pd.iter().map(|&(t, pv)| (t, (pv - prob(&qs[j], t)).max(0.0))).filter(|x| x.1 > 0.0).collect();
+                    if r.is_empty() {
+                        r = pd.clone();
+                    }
+                    next = Some(crate::sampler::draw(&r, crate::sampler::uniform(job.params.seed ^ SALT_R, pos)));
+                    break;
+                }
+                backend.accept(keep)?;
+                step_s += ts.elapsed().as_secs_f64();
+                if done {
+                    break 'gen;
+                }
+                tok = match next {
+                    Some(t) => t,
+                    None => sample(&ls[keep - 1], &job.params, &generated, plen + generated.len() as u64),
+                };
+                continue;
+            }
             let drafts = backend.draft(tok, k)?;
             let mut rows = vec![tok];
             rows.extend(&drafts);

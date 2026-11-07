@@ -3753,3 +3753,44 @@ extern "C" __global__ void hc_up_mix_rows(const void* __restrict__ w, int wtype,
         for (int t = 0; t < 8; ++t)
             if (t < T) mixed[(size_t) t * h + i] = m[t] / hc;
 }
+
+// Approximate top-32 of n logits (draft distributions for speculative sampling): each of 1024 threads keeps the
+// best 4 of its strided share, then a bitonic sort of the 4,096 candidates in shared memory (descending, ties to the
+// lower id). One block, 1024 threads; out ids / vals [32].
+extern "C" __global__ void topk32_vocab(const float* __restrict__ logits, int n, int* __restrict__ out_ids, float* __restrict__ out_vals)
+{
+    __shared__ float sv[4096];
+    __shared__ int si[4096];
+    int t = threadIdx.x;
+    float v[4] = {-FLT_MAX, -FLT_MAX, -FLT_MAX, -FLT_MAX};
+    int id[4] = {0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff};
+    for (int i = t; i < n; i += blockDim.x)
+    {
+        float x = logits[i];
+        if (x > v[3])
+        {
+            int j = 3;
+            while (j > 0 && x > v[j - 1]) { v[j] = v[j - 1]; id[j] = id[j - 1]; --j; }
+            v[j] = x; id[j] = i;
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) { sv[t * 4 + j] = v[j]; si[t * 4 + j] = id[j]; }
+    __syncthreads();
+    // Bitonic sort, descending by (value, -id).
+    for (int size = 2; size <= 4096; size <<= 1)
+        for (int stride = size >> 1; stride > 0; stride >>= 1)
+        {
+            for (int k = t; k < 2048; k += blockDim.x)
+            {
+                int lo = 2 * k - (k & (stride - 1)), hi = lo + stride;
+                bool desc = ((lo & size) == 0);
+                float a = sv[lo], b = sv[hi];
+                int ia = si[lo], ib = si[hi];
+                bool a_first = a > b || (a == b && ia < ib);
+                if (a_first != desc) { sv[lo] = b; sv[hi] = a; si[lo] = ib; si[hi] = ia; }
+            }
+            __syncthreads();
+        }
+    if (t < 32) { out_ids[t] = si[t]; out_vals[t] = sv[t]; }
+}

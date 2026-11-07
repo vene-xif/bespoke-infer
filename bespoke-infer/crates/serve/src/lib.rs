@@ -32,6 +32,11 @@ pub trait Backend {
     fn draft(&mut self, _last: u32, _k: usize) -> anyhow::Result<Vec<u32>> {
         Ok(vec![])
     }
+    /// One draft's candidate logits (top-k (token, logit) pairs) to follow `prev`, `offset` drafts into the chain;
+    /// None when drafting is unavailable right now. Used for speculative sampling (temperature > 0).
+    fn draft_topk(&mut self, _prev: u32, _offset: usize) -> anyhow::Result<Option<Vec<(u32, f32)>>> {
+        Ok(None)
+    }
     /// Feed `toks` as one batched step; logits after each of them.
     fn verify(&mut self, toks: &[u32]) -> anyhow::Result<Vec<Vec<f32>>> {
         toks.iter().map(|&t| self.step(t)).collect()

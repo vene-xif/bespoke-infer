@@ -106,11 +106,61 @@ pub fn sample(logits: &[f32], p: &SamplerParams, history: &[u32], pos: u64) -> u
     if p.temperature <= 0.0 {
         return argmax(&l);
     }
+    let d = filtered(&l, p);
+    draw(&d, uniform(p.seed, pos))
+}
+
+/// The sampling distribution `sample` draws from (after penalties, temperature, top-k, top-p, min-p), as
+/// (token, probability) pairs in descending order. temperature must be > 0.
+pub fn dist(logits: &[f32], p: &SamplerParams, history: &[u32]) -> Vec<(u32, f64)> {
+    let mut l: std::borrow::Cow<[f32]> = std::borrow::Cow::Borrowed(logits);
+    if !p.logit_bias.is_empty() {
+        let l = l.to_mut();
+        for &(t, b) in &p.logit_bias {
+            if let Some(v) = l.get_mut(t as usize) {
+                *v += b;
+            }
+        }
+    }
+    let win = if p.penalty_last_n == 0 { history } else { &history[history.len().saturating_sub(p.penalty_last_n)..] };
+    if !win.is_empty() && (p.presence_penalty != 0.0 || p.frequency_penalty != 0.0 || p.repetition_penalty != 1.0) {
+        let l = l.to_mut();
+        let mut counts = std::collections::HashMap::<u32, u32>::new();
+        for &t in win {
+            *counts.entry(t).or_default() += 1;
+        }
+        for (&t, &c) in &counts {
+            let v = &mut l[t as usize];
+            if p.repetition_penalty != 1.0 {
+                *v = if *v > 0.0 { *v / p.repetition_penalty } else { *v * p.repetition_penalty };
+            }
+            *v -= p.presence_penalty + p.frequency_penalty * c as f32;
+        }
+    }
+    filtered(&l, p)
+}
+
+/// The same chain over a candidate list (a draft's top-k logits; no penalties).
+pub fn dist_from_cands(cands: &[(u32, f32)], p: &SamplerParams) -> Vec<(u32, f64)> {
+    let mut c = cands.to_vec();
+    c.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap().then(a.0.cmp(&b.0)));
+    if p.top_k > 0 {
+        c.truncate(p.top_k);
+    }
+    finish(c.iter().map(|x| x.0).collect(), c.iter().map(|x| x.1).collect(), p)
+}
+
+fn filtered(l: &[f32], p: &SamplerParams) -> Vec<(u32, f64)> {
     // Candidates: top-k by logit (k = 0: all), sorted descending, ties by lower id.
-    let mut idx = top_k_ids(&l, p.top_k);
+    let idx = top_k_ids(l, p.top_k);
+    let vals: Vec<f32> = idx.iter().map(|&t| l[t as usize]).collect();
+    finish(idx, vals, p)
+}
+
+fn finish(mut idx: Vec<u32>, vals: Vec<f32>, p: &SamplerParams) -> Vec<(u32, f64)> {
     // Temperature softmax over candidates.
-    let mx = l[idx[0] as usize];
-    let mut probs: Vec<f64> = idx.iter().map(|&t| (((l[t as usize] - mx) / p.temperature) as f64).exp()).collect();
+    let mx = vals[0];
+    let mut probs: Vec<f64> = vals.iter().map(|&v| (((v - mx) / p.temperature) as f64).exp()).collect();
     let z: f64 = probs.iter().sum();
     for q in &mut probs {
         *q /= z;
@@ -137,14 +187,20 @@ pub fn sample(logits: &[f32], p: &SamplerParams, history: &[u32], pos: u64) -> u
         idx.truncate(cut);
     }
     let z: f64 = probs.iter().sum();
-    let mut u = uniform(p.seed, pos) * z;
-    for (q, &t) in probs.iter().zip(&idx) {
-        if u < *q {
+    idx.into_iter().zip(probs.into_iter().map(|q| q / z)).collect()
+}
+
+/// Draw from a (token, probability) list with a uniform u in [0, 1).
+pub fn draw(d: &[(u32, f64)], u: f64) -> u32 {
+    let z: f64 = d.iter().map(|x| x.1).sum();
+    let mut u = u * z;
+    for &(t, q) in d {
+        if u < q {
             return t;
         }
         u -= q;
     }
-    *idx.last().unwrap()
+    d.last().map(|x| x.0).unwrap_or(0)
 }
 
 fn argmax(l: &[f32]) -> u32 {
