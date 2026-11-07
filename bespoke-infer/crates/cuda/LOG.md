@@ -553,3 +553,16 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   Two slow prefills (642 / 741 t/s, ~4–6 s outside the pass) seen once after long decodes did not reproduce with
   per-phase timing — noted, not explained.
 - **Verdict:** ADOPTED.
+
+## L-034 · HC matrices int8 with per-32 scales — REJECTED as default (toggle)
+
+- **Date:** 2026-11-07
+- **Change:** `BESPOKE_HC_Q8=g` (L-014's reopen condition): HC mixing matrices int8 with one f16 scale per 32 weights
+  (wtype 3; load_w8, fused HC kernels and dense_gemm3 read it).
+- **Result:** cache 7,859 → 8,103 slots, decode depth 3,000 16.0 → 15.6 ms/token. KL: 10 wiki2 cases (prefill path)
+  0.0735 → 0.0748 (+1.7 %, top-1 0.915 → 0.918); 7 short mixed cases (code / zh / structured) decode path 0.0849 →
+  0.0984 (+16 %, top-1 0.921 → 0.914), prefill path 0.0902 → 0.0990 (+10 %).
+- **Verdict:** REJECTED as a default — fine on prose, not on code (the workload). Toggle kept. Reopen if: finer
+  groups or int8 for the down / inject matrices only hold the mixed-case KL within ~3 %.
+- **Also measured:** server `--ctx 16384` vs 32,768 frees ~0.55 GB (+231 slots): W1 decode +3–4 %, prefill 1,241–1,318
+  t/s. Demand-grown KV would give that without a context cap (not built yet).
