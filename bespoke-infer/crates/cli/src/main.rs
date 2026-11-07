@@ -142,6 +142,18 @@ enum Cmd {
         #[arg(long, default_value_t = 0.5)]
         pmin: f32,
     },
+    /// CPU decode-GEMV benchmark on EXL3 tensors (comma-separated, e.g. one expert's gate,up,down), `threads`
+    /// threads over output tiles; checks against the reference reconstruction on the first tensor.
+    CpuGemvBench {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        tensors: String,
+        #[arg(long, default_value_t = 20)]
+        iters: usize,
+        #[arg(long, default_value_t = 6)]
+        threads: usize,
+    },
     /// Standalone decode-GEMV probe on one EXL3 tensor (profiler-friendly: no expert store).
     #[cfg(feature = "cuda")]
     CudaGemvProbe {
@@ -739,6 +751,54 @@ fn main() -> Result<()> {
                          names.len(), toks / tot_plain, toks / tot_spec, tot_plain / tot_spec, toks / tot_rounds.max(1) as f64,
                          tot_acc as f64 / tot_draft.max(1) as f64);
             }
+            Ok(())
+        }
+        Cmd::CpuGemvBench { model, tensors, iters, threads } => {
+            let ck = bespoke_model::Checkpoint::open(&model)?;
+            let lins: Vec<_> = tensors.split(',').map(|t| ck.exl3(t)).collect::<Result<_, _>>()?;
+            // Check: CPU gemv vs the reference inner weight on the first tensor.
+            let l0 = &lins[0];
+            let (k, n) = (l0.in_features, l0.out_features);
+            let x: Vec<f32> = (0..k).map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0).collect();
+            let g = bespoke_exl3::CpuGemv::new(l0.bits);
+            let mut y = vec![0f32; n];
+            g.gemv(&l0.trellis, k, n, &x, &mut y, 0, n / 16);
+            let w = l0.inner_weight();
+            let mut maxd = 0f32;
+            for c in 0..n {
+                let r: f32 = (0..k).map(|i| x[i] * w[i * n + c].to_f32()).sum();
+                maxd = maxd.max((r - y[c]).abs() / (r.abs() + 1e-3));
+            }
+            println!("check vs reference: max rel diff {maxd:.2e}");
+            let bytes: usize = lins.iter().map(|l| l.trellis.len() * 2).sum();
+            let gs: Vec<_> = lins.iter().map(|l| bespoke_exl3::CpuGemv::new(l.bits)).collect();
+            let t0 = std::time::Instant::now();
+            for _ in 0..iters {
+                std::thread::scope(|sc| {
+                    for (l, g) in lins.iter().zip(&gs) {
+                        let (k, n) = (l.in_features, l.out_features);
+                        let tn = n / 16;
+                        let per = tn.div_ceil(threads);
+                        let xk: Vec<f32> = (0..k).map(|i| (i % 7) as f32 * 0.1).collect();
+                        let xk = std::sync::Arc::new(xk);
+                        for th in 0..threads {
+                            let (a, b) = (th * per, ((th + 1) * per).min(tn));
+                            if a >= b {
+                                continue;
+                            }
+                            let xk = xk.clone();
+                            sc.spawn(move || {
+                                let mut y = vec![0f32; n];
+                                g.gemv(&l.trellis, k, n, &xk, &mut y, a, b);
+                                std::hint::black_box(&y);
+                            });
+                        }
+                    }
+                });
+            }
+            let dt = t0.elapsed().as_secs_f64() / iters as f64;
+            println!("{} tensors, {threads} threads: {:.3} ms per pass ({:.1} GB/s of trellis, {:.2} G weights/s)", lins.len(), dt * 1e3,
+                     bytes as f64 / dt / 1e9, lins.iter().map(|l| (l.in_features * l.out_features) as f64).sum::<f64>() / dt / 1e9);
             Ok(())
         }
         #[cfg(feature = "cuda")]

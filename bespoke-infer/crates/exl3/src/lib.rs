@@ -95,7 +95,7 @@ impl Bits {
     }
 
     /// Exclusive end bit of trellis step `p` (0..256) in the tile's circular bitstream.
-    fn end_bit(self, p: usize) -> usize {
+    pub fn end_bit(self, p: usize) -> usize {
         match self {
             Bits::Int(k) => (p + 1) * k as usize,
             Bits::Half(ka) => {
@@ -417,5 +417,63 @@ mod tests {
         assert_eq!(window(&tile, Bits::Int(1), 15), 0xABCD);
         // Step 31 ends at bit 32: window = bits 16..32 = 0x1234.
         assert_eq!(window(&tile, Bits::Int(1), 31), 0x1234);
+    }
+}
+
+/// CPU decode-GEMV over the inner weight (mul1 codebook): y[n] += sum_k x[k] · Ŵ[k][n] for output tiles
+/// `[nt0, nt1)`, x already rotated (H(x ∘ suh)). The mul1 value depends only on the byte sum of `w · MUL1_MULT`
+/// (0..=1020), so decoding is a multiply, a byte sum and a 1,021-entry table. Bit-exact weights (f16 rounding in the
+/// table); f32 accumulation.
+pub struct CpuGemv {
+    lut: Vec<f32>,
+    /// Per trellis step: (start bit in the tile stream, row in tile, column in tile).
+    steps: Vec<(u32, u8, u8)>,
+    words: usize,
+}
+
+impl CpuGemv {
+    pub fn new(bits: Bits) -> CpuGemv {
+        let k_inv = f16::from_bits(0x1eee).to_f64();
+        let k_bias = f16::from_bits(0xc931).to_f64();
+        let lut = (0..=1020u32).map(|s| f16::from_f64(((1024 + s) as f64).mul_add(k_inv, k_bias)).to_f32()).collect();
+        let perm = tensor_core_perm();
+        let words = bits.words();
+        let total = words * 16;
+        let steps = (0..256)
+            .map(|p| {
+                let st = (bits.end_bit(p) + total - 16) % total;
+                (st as u32, (perm[p] / 16) as u8, (perm[p] % 16) as u8)
+            })
+            .collect();
+        CpuGemv { lut, steps, words }
+    }
+
+    pub fn gemv(&self, trellis: &[u16], k: usize, n: usize, x: &[f32], y: &mut [f32], nt0: usize, nt1: usize) {
+        let (tk, tn, wd) = (k / 16, n / 16, self.words);
+        let mut buf = vec![0u32; wd / 2 + 2];
+        for nt in nt0..nt1 {
+            let mut acc = [0f32; 16];
+            for kt in 0..tk {
+                let tile = &trellis[(kt * tn + nt) * wd..(kt * tn + nt + 1) * wd];
+                for (i, pair) in tile.chunks_exact(2).enumerate() {
+                    buf[i] = pair[0] as u32 | ((pair[1] as u32) << 16);
+                }
+                let nw = wd / 2;
+                buf[nw] = buf[0];
+                buf[nw + 1] = buf[1];
+                let xs = &x[kt * 16..kt * 16 + 16];
+                for &(st, r, c) in &self.steps {
+                    let i = (st >> 5) as usize;
+                    let merged = ((buf[i] as u64) << 32) | buf[i + 1] as u64;
+                    let w = ((merged >> (48 - (st & 31))) & 0xffff) as u32;
+                    let p = w.wrapping_mul(MUL1_MULT);
+                    let s = (p & 0xff) + ((p >> 8) & 0xff) + ((p >> 16) & 0xff) + (p >> 24);
+                    acc[c as usize] += self.lut[s as usize] * xs[r as usize];
+                }
+            }
+            for c in 0..16 {
+                y[nt * 16 + c] += acc[c];
+            }
+        }
     }
 }
