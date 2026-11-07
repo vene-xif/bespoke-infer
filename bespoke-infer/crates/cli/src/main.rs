@@ -25,9 +25,9 @@ enum Cmd {
     RefForward {
         #[arg(long)]
         model: PathBuf,
-        /// Directory with ngram-bf16.bin / ngram-bf16.json.
+        /// Directory with ngram-bf16.bin / ngram-bf16.json (models with an n-gram table only).
         #[arg(long)]
-        ngram: PathBuf,
+        ngram: Option<PathBuf>,
         #[arg(long)]
         inputs: PathBuf,
         #[arg(long, value_delimiter = ',')]
@@ -334,12 +334,12 @@ fn exl3_compare(a: PathBuf, b: PathBuf, tensor: String) -> Result<()> {
     Ok(())
 }
 
-fn ref_forward(model: PathBuf, ngram: PathBuf, inputs: PathBuf, cases: Vec<String>, out: PathBuf) -> Result<()> {
+fn ref_forward(model: PathBuf, ngram: Option<PathBuf>, inputs: PathBuf, cases: Vec<String>, out: PathBuf) -> Result<()> {
     use bespoke_model::flashnext::{Config, NgramTable, Reference};
     use std::io::Write;
     let ck = bespoke_model::Checkpoint::open(&model)?;
     let cfg = Config::load(&model)?;
-    let r = Reference::new(&ck, cfg.clone(), NgramTable::open(&ngram)?);
+    let r = Reference::new(&ck, cfg.clone(), ngram.as_deref().map(NgramTable::open).transpose()?);
     let inputs = Inputs::open(&inputs)?;
     std::fs::create_dir_all(&out)?;
     let mut manifest_cases = vec![];

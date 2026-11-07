@@ -17,21 +17,40 @@ use std::path::Path;
 
 const P: &str = "model.language_model";
 
+fn one() -> usize {
+    1
+}
+
+fn silu_gate() -> String {
+    "silu".into()
+}
+
+/// Text config of the supported architectures: `qwen4_exp_text` (Flash Next) and `qwen3_5_moe_text` (Qwen3.6 MoE /
+/// Sage). Flash-only fields default to "absent".
 #[derive(Debug, Deserialize, Clone)]
 pub struct Config {
+    #[serde(default)]
+    pub model_type: String,
     pub hidden_size: usize,
     pub num_hidden_layers: usize,
     pub layer_types: Vec<String>,
+    #[serde(default = "one")]
     pub hc_count: usize,
+    #[serde(default)]
     pub hc_lowrank: usize,
     pub rms_norm_eps: f64,
     pub head_dim: usize,
     pub num_attention_heads: usize,
     pub num_key_value_heads: usize,
+    #[serde(default)]
     pub indexer_budget: usize,
+    #[serde(default)]
     pub indexer_compress_ratio: usize,
+    #[serde(default)]
     pub indexer_head_dim: usize,
+    #[serde(default)]
     pub indexer_n_heads: usize,
+    #[serde(default)]
     pub indexer_kv_heads: usize,
     pub linear_conv_kernel_dim: usize,
     pub linear_key_head_dim: usize,
@@ -43,12 +62,18 @@ pub struct Config {
     pub moe_intermediate_size: usize,
     pub vocab_size: usize,
     pub eos_token_id: u32,
+    #[serde(default)]
     pub ngram_size: usize,
+    #[serde(default)]
     pub heads_per_ngram: usize,
+    #[serde(default)]
     pub ple_embed_dim: usize,
+    #[serde(default)]
     pub ple_conv_kernel_size: usize,
+    #[serde(default)]
     pub ple_layer_ids: Vec<usize>,
     pub rope_parameters: RopeParams,
+    #[serde(default = "silu_gate")]
     pub output_gate_type: String,
 }
 
@@ -63,8 +88,12 @@ impl Config {
         let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(model_dir.join("config.json"))?)?;
         let t = v.get("text_config").unwrap_or(&v).clone();
         let c: Config = serde_json::from_value(t).context("text_config")?;
-        ensure!(c.output_gate_type == "sigmoid", "only the sigmoid GDN output gate is implemented");
+        ensure!(matches!(c.output_gate_type.as_str(), "sigmoid" | "silu"), "GDN output gate {}", c.output_gate_type);
         Ok(c)
+    }
+
+    pub fn is_qwen35(&self) -> bool {
+        self.model_type == "qwen3_5_moe_text"
     }
 }
 
@@ -263,7 +292,7 @@ fn rope(x: &mut [f32], pos: usize, rot: usize, theta: f64) {
 pub struct Reference<'a> {
     pub ck: &'a Checkpoint,
     pub cfg: Config,
-    pub ngram: NgramTable,
+    pub ngram: Option<NgramTable>,
     luts: BTreeMap<u8, Lut>,
 }
 
@@ -276,7 +305,7 @@ fn cb_key(c: Codebook) -> u8 {
 }
 
 impl<'a> Reference<'a> {
-    pub fn new(ck: &'a Checkpoint, cfg: Config, ngram: NgramTable) -> Reference<'a> {
+    pub fn new(ck: &'a Checkpoint, cfg: Config, ngram: Option<NgramTable>) -> Reference<'a> {
         let luts = [Codebook::Plain, Codebook::Mcg, Codebook::Mul1].into_iter().map(|c| (cb_key(c), Lut::new(c))).collect();
         Reference { ck, cfg, ngram, luts }
     }
@@ -302,6 +331,9 @@ impl<'a> Reference<'a> {
 
     /// Logits for every position of `tokens` (row i = after consuming token i).
     pub fn forward(&self, tokens: &[u32], log: &mut dyn FnMut(&str)) -> Result<Vec<Vec<f32>>> {
+        if self.cfg.is_qwen35() {
+            return self.forward_qwen35(tokens, log);
+        }
         let c = &self.cfg;
         let (h, hc) = (c.hidden_size, c.hc_count);
         // Embedding, repeated into the hyper-connection streams.
@@ -337,6 +369,29 @@ impl<'a> Reference<'a> {
         Ok(logits)
     }
 
+    /// Qwen3.5-MoE (Qwen3.6 35B-A3B, Sage): pre-norm residual blocks, final norm.
+    fn forward_qwen35(&self, tokens: &[u32], log: &mut dyn FnMut(&str)) -> Result<Vec<Vec<f32>>> {
+        let c = &self.cfg;
+        let h = c.hidden_size;
+        let mut hs: Vec<Vec<f32>> =
+            tokens.iter().map(|&t| self.ck.row_f32(&format!("{P}.embed_tokens.weight"), t as usize)).collect::<Result<_>>()?;
+        for l in 0..c.num_hidden_layers {
+            let attn = c.layer_types[l] == "full_attention";
+            let w = self.vec(&format!("{P}.layers.{l}.input_layernorm.weight"))?;
+            let normed: Vec<Vec<f32>> = hs.iter().map(|x| rmsnorm_1p(x, &w, h, c.rms_norm_eps)).collect();
+            let out = if attn { self.attention(l, &normed)? } else { self.gdn(l, &normed)? };
+            add_rows(&mut hs, &out);
+            let w = self.vec(&format!("{P}.layers.{l}.post_attention_layernorm.weight"))?;
+            let normed: Vec<Vec<f32>> = hs.iter().map(|x| rmsnorm_1p(x, &w, h, c.rms_norm_eps)).collect();
+            let out = self.moe(l, &normed)?;
+            add_rows(&mut hs, &out);
+            log(&format!("layer {l} ({}) done", if attn { "attn" } else { "gdn" }));
+        }
+        let w = self.vec(&format!("{P}.norm.weight"))?;
+        let normed: Vec<Vec<f32>> = hs.iter().map(|x| rmsnorm_1p(x, &w, h, c.rms_norm_eps)).collect();
+        self.exl3("lm_head", &normed)
+    }
+
     /// Qwen4ExpTextGatedResidual: sublayer input (mean of gated, normed streams) and per-stream inject weights.
     fn gated_residual(&self, p: &str, hs: &[Vec<f32>], combine: bool) -> Result<(Vec<Vec<f32>>, Option<Vec<Vec<f32>>>)> {
         let c = &self.cfg;
@@ -366,7 +421,7 @@ impl<'a> Reference<'a> {
 
     /// Row ids of the n-gram table for every position (heads in order: 2-grams, then 3-grams).
     pub fn ngram_rows(&self, tokens: &[u32]) -> Vec<Vec<u64>> {
-        ngram_rows(&self.cfg, &self.ngram, tokens)
+        ngram_rows(&self.cfg, self.ngram.as_ref().expect("n-gram table"), tokens)
     }
 
     fn ple(&self, l: usize, tokens: &[u32], hs: &[Vec<f32>]) -> Result<Vec<Vec<f32>>> {
@@ -379,7 +434,7 @@ impl<'a> Reference<'a> {
             .map(|ids| {
                 let mut e = Vec::with_capacity(c.ple_embed_dim);
                 for &id in ids {
-                    e.extend(self.ngram.row(id)?);
+                    e.extend(self.ngram.as_ref().expect("n-gram table").row(id)?);
                 }
                 Ok(e)
             })
@@ -514,7 +569,8 @@ impl<'a> Reference<'a> {
             for hv in 0..nv {
                 let n = rmsnorm_plain(&core[hv * dv..(hv + 1) * dv], &norm_w, c.rms_norm_eps);
                 for j in 0..dv {
-                    normed[hv * dv + j] = n[j] * sigmoid(z[t][hv * dv + j]);
+                    let zz = z[t][hv * dv + j];
+                    normed[hv * dv + j] = n[j] * if c.output_gate_type == "silu" { silu(zz) } else { sigmoid(zz) };
                 }
             }
             outs.push(normed);
@@ -598,7 +654,7 @@ impl<'a> Reference<'a> {
         let ratio = c.indexer_compress_ratio;
         let block_topk = c.indexer_budget / ratio;
         let t_len = xs.len();
-        if t_len <= c.indexer_budget {
+        if c.indexer_budget == 0 || t_len <= c.indexer_budget {
             // Every complete block is selected and the tail is always included: dense causal attention.
             return Ok((0..t_len).map(|t| (0..=t).collect()).collect());
         }
@@ -797,6 +853,14 @@ pub fn ngram_rows_at(c: &Config, table: &NgramTable, tokens: &[u32], i: usize) -
         }
     }
     ids
+}
+
+fn add_rows(hs: &mut [Vec<f32>], out: &[Vec<f32>]) {
+    for (x, o) in hs.iter_mut().zip(out) {
+        for (v, d) in x.iter_mut().zip(o) {
+            *v += d;
+        }
+    }
 }
 
 fn inject_into(hs: &mut [Vec<f32>], out: &[Vec<f32>], inject: &[Vec<f32>], h: usize) {
