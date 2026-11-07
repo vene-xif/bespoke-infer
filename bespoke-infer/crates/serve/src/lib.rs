@@ -3,6 +3,7 @@
 
 pub mod parse;
 pub mod sampler;
+pub mod server;
 pub mod text;
 
 /// What the server needs from an inference engine: one sequence, token by token (M0).

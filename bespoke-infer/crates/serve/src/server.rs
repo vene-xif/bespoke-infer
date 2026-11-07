@@ -1,0 +1,434 @@
+//! OpenAI-compatible HTTP server (DESIGN §7): `/v1/chat/completions` (incl. streaming, `reasoning_content`,
+//! `tool_calls`), `/v1/completions`, `/v1/models`. One worker thread owns the engine; requests queue on it (`wait`
+//! policy, DESIGN §4.5c). Prefix caching (M0): a prompt that extends the tokens already consumed only feeds the rest.
+
+use crate::parse::{openai_tool_call, Event, Parser};
+use crate::sampler::{sample, SamplerParams};
+use crate::text::{ChatTemplate, Tokenizer};
+use crate::Backend;
+use anyhow::Result;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde_json::{json, Value};
+use std::sync::mpsc;
+use std::sync::Arc;
+use tokio::sync::mpsc as tmpsc;
+
+/// One generation request to the worker.
+pub struct Job {
+    pub prompt: Vec<u32>,
+    pub params: SamplerParams,
+    pub max_tokens: usize,
+    pub stop_ids: Vec<u32>,
+    /// Generated token ids (or an error) as they are produced; the channel closes at the end.
+    pub out: tmpsc::UnboundedSender<Result<u32, String>>,
+}
+
+/// Generation statistics of the last job (for logs / headers).
+#[derive(Default, Clone, Debug)]
+pub struct JobStats {
+    pub prompt_tokens: usize,
+    pub reused_tokens: usize,
+    pub generated: usize,
+}
+
+/// Run jobs on `backend` forever (call on a dedicated thread).
+pub fn worker_loop(backend: &mut dyn Backend, jobs: mpsc::Receiver<Job>) {
+    while let Ok(job) = jobs.recv() {
+        if let Err(e) = run_job(backend, &job) {
+            let _ = job.out.send(Err(format!("{e:#}")));
+        }
+    }
+}
+
+/// Longest common prefix length.
+fn lcp(a: &[u32], b: &[u32]) -> usize {
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
+}
+
+pub fn run_job(backend: &mut dyn Backend, job: &Job) -> Result<JobStats> {
+    let t0 = std::time::Instant::now();
+    let have = backend.tokens().to_vec();
+    let common = lcp(&have, &job.prompt);
+    // Reuse the engine state only if the prompt extends exactly what was consumed (no rollback yet), and leave at
+    // least one prompt token to feed so we get fresh logits.
+    let reuse = if common == have.len() && common < job.prompt.len() { common } else { 0 };
+    if reuse == 0 {
+        backend.reset()?;
+    }
+    let mut logits = vec![];
+    for &t in &job.prompt[reuse..] {
+        logits = backend.step(t)?;
+    }
+    let t1 = std::time::Instant::now();
+    let mut generated: Vec<u32> = vec![];
+    for i in 0..job.max_tokens {
+        let pos = (job.prompt.len() + i) as u64;
+        let tok = sample(&logits, &job.params, &generated, pos);
+        if job.stop_ids.contains(&tok) {
+            break;
+        }
+        generated.push(tok);
+        if job.out.send(Ok(tok)).is_err() {
+            break; // client went away
+        }
+        if i + 1 == job.max_tokens {
+            break;
+        }
+        logits = backend.step(tok)?;
+    }
+    let t2 = std::time::Instant::now();
+    let pf = job.prompt.len() - reuse;
+    eprintln!(
+        "job: prompt {} (reused {reuse}, prefill {pf} in {:.2}s = {:.1} t/s), generated {} in {:.2}s = {:.1} t/s",
+        job.prompt.len(),
+        (t1 - t0).as_secs_f64(),
+        pf as f64 / (t1 - t0).as_secs_f64().max(1e-9),
+        generated.len(),
+        (t2 - t1).as_secs_f64(),
+        generated.len() as f64 / (t2 - t1).as_secs_f64().max(1e-9)
+    );
+    Ok(JobStats { prompt_tokens: job.prompt.len(), reused_tokens: reuse, generated: generated.len() })
+}
+
+pub struct AppState {
+    pub model_name: String,
+    pub tpl: ChatTemplate,
+    pub tok: Tokenizer,
+    pub jobs: std::sync::Mutex<mpsc::Sender<Job>>,
+    pub eos_ids: Vec<u32>,
+    pub defaults: SamplerParams,
+    pub default_max_tokens: usize,
+    pub default_thinking: bool,
+}
+
+pub fn router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/v1/models", get(models))
+        .route("/v1/chat/completions", post(chat))
+        .route("/v1/completions", post(completions))
+        .with_state(state)
+}
+
+async fn models(State(st): State<Arc<AppState>>) -> Json<Value> {
+    Json(json!({"object": "list", "data": [{"id": st.model_name, "object": "model", "owned_by": "bespoke"}]}))
+}
+
+fn err(code: StatusCode, msg: impl std::fmt::Display) -> Response {
+    (code, Json(json!({"error": {"message": msg.to_string(), "type": "invalid_request_error"}}))).into_response()
+}
+
+fn params_from(req: &Value, d: &SamplerParams) -> SamplerParams {
+    let f = |k: &str, v: f32| req.get(k).and_then(|x| x.as_f64()).map(|x| x as f32).unwrap_or(v);
+    SamplerParams {
+        temperature: f("temperature", d.temperature),
+        top_k: req.get("top_k").and_then(|x| x.as_u64()).map(|x| x as usize).unwrap_or(d.top_k),
+        top_p: f("top_p", d.top_p),
+        min_p: f("min_p", d.min_p),
+        presence_penalty: f("presence_penalty", d.presence_penalty),
+        frequency_penalty: f("frequency_penalty", d.frequency_penalty),
+        repetition_penalty: f("repetition_penalty", d.repetition_penalty),
+        penalty_last_n: req.get("repeat_last_n").and_then(|x| x.as_u64()).map(|x| x as usize).unwrap_or(d.penalty_last_n),
+        seed: req.get("seed").and_then(|x| x.as_u64()).unwrap_or_else(|| {
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0)
+        }),
+    }
+}
+
+fn stop_strings(req: &Value) -> Vec<String> {
+    match req.get("stop") {
+        Some(Value::String(s)) => vec![s.clone()],
+        Some(Value::Array(a)) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
+        _ => vec![],
+    }
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Submit a job; returns the token receiver.
+fn submit(st: &AppState, prompt: Vec<u32>, params: SamplerParams, max_tokens: usize) -> Result<tmpsc::UnboundedReceiver<Result<u32, String>>, Response> {
+    let (tx, rx) = tmpsc::unbounded_channel();
+    let job = Job { prompt, params, max_tokens, stop_ids: st.eos_ids.clone(), out: tx };
+    st.jobs.lock().unwrap().send(job).map_err(|_| err(StatusCode::SERVICE_UNAVAILABLE, "engine worker stopped"))?;
+    Ok(rx)
+}
+
+/// Incremental detokenizer: decodes the whole generated sequence and returns the new complete text.
+struct Detok {
+    ids: Vec<u32>,
+    emitted: usize,
+}
+
+impl Detok {
+    fn push(&mut self, tok: &Tokenizer, id: u32) -> String {
+        self.ids.push(id);
+        let text = tok.decode(&self.ids).unwrap_or_default();
+        // Hold back an incomplete UTF-8 sequence (decoded as U+FFFD at the end).
+        if text.ends_with('\u{FFFD}') || text.len() < self.emitted {
+            return String::new();
+        }
+        let new = text[self.emitted..].to_owned();
+        self.emitted = text.len();
+        new
+    }
+}
+
+async fn chat(State(st): State<Arc<AppState>>, Json(req): Json<Value>) -> Response {
+    let Some(messages) = req.get("messages") else { return err(StatusCode::BAD_REQUEST, "messages required") };
+    let tools = req.get("tools").filter(|t| t.as_array().is_some_and(|a| !a.is_empty()));
+    let mut kwargs = req.get("chat_template_kwargs").and_then(|v| v.as_object()).cloned().unwrap_or_default();
+    if !kwargs.contains_key("enable_thinking") {
+        kwargs.insert("enable_thinking".into(), Value::Bool(st.default_thinking));
+    }
+    let prompt_text = match st.tpl.render(messages, tools, true, &kwargs) {
+        Ok(t) => t,
+        Err(e) => return err(StatusCode::BAD_REQUEST, format!("{e:#}")),
+    };
+    let in_reasoning = prompt_text.ends_with("<think>\n");
+    let prompt = match st.tok.encode(&prompt_text) {
+        Ok(p) => p,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let n_prompt = prompt.len();
+    let params = params_from(&req, &st.defaults);
+    let max_tokens = req.get("max_completion_tokens").or_else(|| req.get("max_tokens")).and_then(|x| x.as_u64()).map(|x| x as usize).unwrap_or(st.default_max_tokens);
+    let stops = stop_strings(&req);
+    let stream = req.get("stream").and_then(|x| x.as_bool()).unwrap_or(false);
+    let mut rx = match submit(&st, prompt, params, max_tokens) {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
+    let id = format!("chatcmpl-{:x}", rand_id());
+    let created = now();
+    let model = st.model_name.clone();
+    let tools_owned = tools.cloned();
+
+    if stream {
+        let (etx, erx) = tmpsc::unbounded_channel::<Result<SseEvent, std::convert::Infallible>>();
+        let st2 = st.clone();
+        tokio::spawn(async move {
+            let mut parser = Parser::new(in_reasoning, tools_owned.as_ref());
+            let mut detok = Detok { ids: vec![], emitted: 0 };
+            let mut n_tool = 0usize;
+            let mut n_gen = 0usize;
+            let mut content_so_far = String::new();
+            let chunk = |delta: Value, finish: Option<&str>| {
+                SseEvent::default().data(
+                    json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": model,
+                           "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
+                    .to_string(),
+                )
+            };
+            let _ = etx.send(Ok(chunk(json!({"role": "assistant", "content": ""}), None)));
+            let mut finish = "stop";
+            let mut stopped = false;
+            let emit = |evs: Vec<Event>, n_tool: &mut usize, content_so_far: &mut String, stopped: &mut bool| {
+                for ev in evs {
+                    match ev {
+                        Event::Reasoning(r) => {
+                            let _ = etx.send(Ok(chunk(json!({"reasoning_content": r}), None)));
+                        }
+                        Event::Content(c) => {
+                            content_so_far.push_str(&c);
+                            if let Some(s) = stops.iter().find(|s| content_so_far.contains(s.as_str())) {
+                                let cut = content_so_far.find(s.as_str()).unwrap();
+                                let keep = c.len().saturating_sub(content_so_far.len() - cut);
+                                if keep > 0 {
+                                    let _ = etx.send(Ok(chunk(json!({"content": &c[..keep]}), None)));
+                                }
+                                *stopped = true;
+                                return;
+                            }
+                            let _ = etx.send(Ok(chunk(json!({"content": c}), None)));
+                        }
+                        Event::ToolCall { name, arguments } => {
+                            let call = openai_tool_call(*n_tool, &format!("call_{:x}", rand_id()), &name, &arguments);
+                            *n_tool += 1;
+                            let _ = etx.send(Ok(chunk(json!({"tool_calls": [call]}), None)));
+                        }
+                    }
+                }
+            };
+            while let Some(msg) = rx.recv().await {
+                match msg {
+                    Ok(t) => {
+                        n_gen += 1;
+                        let txt = detok.push(&st2.tok, t);
+                        emit(parser.feed(&txt), &mut n_tool, &mut content_so_far, &mut stopped);
+                        if stopped {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = etx.send(Ok(SseEvent::default().data(json!({"error": {"message": e}}).to_string())));
+                        return;
+                    }
+                }
+            }
+            if !stopped {
+                emit(parser.finish(), &mut n_tool, &mut content_so_far, &mut stopped);
+            }
+            if n_tool > 0 {
+                finish = "tool_calls";
+            } else if n_gen >= max_tokens {
+                finish = "length";
+            }
+            let _ = etx.send(Ok(chunk(json!({}), Some(finish))));
+            let usage = json!({"prompt_tokens": n_prompt, "completion_tokens": n_gen, "total_tokens": n_prompt + n_gen});
+            let _ = etx.send(Ok(SseEvent::default().data(
+                json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [], "usage": usage}).to_string(),
+            )));
+            let _ = etx.send(Ok(SseEvent::default().data("[DONE]")));
+        });
+        return Sse::new(tokio_stream::wrappers::UnboundedReceiverStream::new(erx)).keep_alive(KeepAlive::default()).into_response();
+    }
+
+    // Non-streaming.
+    let mut ids = vec![];
+    while let Some(msg) = rx.recv().await {
+        match msg {
+            Ok(t) => ids.push(t),
+            Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
+        }
+    }
+    let text = st.tok.decode(&ids).unwrap_or_default();
+    let mut parser = Parser::new(in_reasoning, tools_owned.as_ref());
+    let mut evs = parser.feed(&text);
+    evs.extend(parser.finish());
+    let (mut reasoning, mut content, mut calls) = (String::new(), String::new(), vec![]);
+    for ev in evs {
+        match ev {
+            Event::Reasoning(r) => reasoning.push_str(&r),
+            Event::Content(c) => content.push_str(&c),
+            Event::ToolCall { name, arguments } => {
+                let n = calls.len();
+                calls.push(openai_tool_call(n, &format!("call_{:x}", rand_id()), &name, &arguments));
+            }
+        }
+    }
+    let mut finish = if ids.len() >= max_tokens { "length" } else { "stop" };
+    if let Some(cut) = stops.iter().filter_map(|s| content.find(s.as_str())).min() {
+        content.truncate(cut);
+        finish = "stop";
+    }
+    let content = content.trim().to_owned();
+    let mut msg = json!({"role": "assistant", "content": if content.is_empty() && !calls.is_empty() { Value::Null } else { Value::String(content) }});
+    if !reasoning.is_empty() {
+        msg["reasoning_content"] = Value::String(reasoning.trim().to_owned());
+    }
+    if !calls.is_empty() {
+        for c in &mut calls {
+            c.as_object_mut().unwrap().remove("index");
+        }
+        msg["tool_calls"] = Value::Array(calls);
+        finish = "tool_calls";
+    }
+    Json(json!({
+        "id": id, "object": "chat.completion", "created": created, "model": model,
+        "choices": [{"index": 0, "message": msg, "finish_reason": finish}],
+        "usage": {"prompt_tokens": n_prompt, "completion_tokens": ids.len(), "total_tokens": n_prompt + ids.len()}
+    }))
+    .into_response()
+}
+
+async fn completions(State(st): State<Arc<AppState>>, Json(req): Json<Value>) -> Response {
+    let Some(prompt_text) = req.get("prompt").and_then(|p| p.as_str()) else { return err(StatusCode::BAD_REQUEST, "prompt (string) required") };
+    let prompt = match st.tok.encode(prompt_text) {
+        Ok(p) => p,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let n_prompt = prompt.len();
+    let params = params_from(&req, &st.defaults);
+    let max_tokens = req.get("max_tokens").and_then(|x| x.as_u64()).map(|x| x as usize).unwrap_or(16);
+    let stops = stop_strings(&req);
+    let mut rx = match submit(&st, prompt, params, max_tokens) {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
+    let mut ids = vec![];
+    while let Some(msg) = rx.recv().await {
+        match msg {
+            Ok(t) => ids.push(t),
+            Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
+        }
+    }
+    let mut text = st.tok.decode(&ids).unwrap_or_default();
+    let mut finish = if ids.len() >= max_tokens { "length" } else { "stop" };
+    if let Some(cut) = stops.iter().filter_map(|s| text.find(s.as_str())).min() {
+        text.truncate(cut);
+        finish = "stop";
+    }
+    Json(json!({
+        "id": format!("cmpl-{:x}", rand_id()), "object": "text_completion", "created": now(), "model": st.model_name,
+        "choices": [{"index": 0, "text": text, "finish_reason": finish}],
+        "usage": {"prompt_tokens": n_prompt, "completion_tokens": ids.len(), "total_tokens": n_prompt + ids.len()}
+    }))
+    .into_response()
+}
+
+fn rand_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static C: AtomicU64 = AtomicU64::new(0);
+    crate::sampler::uniform(now(), C.fetch_add(1, Ordering::Relaxed)).to_bits()
+}
+
+/// Bind and serve (blocking the current tokio runtime).
+pub async fn serve(state: Arc<AppState>, addr: &str) -> Result<()> {
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    eprintln!("bespoke serve: listening on http://{addr}");
+    axum::serve(listener, router(state)).await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A toy backend whose next token is always (last token + 1) mod vocab.
+    struct Count {
+        toks: Vec<u32>,
+        vocab: usize,
+    }
+
+    impl Backend for Count {
+        fn reset(&mut self) -> Result<()> {
+            self.toks.clear();
+            Ok(())
+        }
+        fn step(&mut self, t: u32) -> Result<Vec<f32>> {
+            self.toks.push(t);
+            let mut l = vec![0f32; self.vocab];
+            l[(t as usize + 1) % self.vocab] = 10.0;
+            Ok(l)
+        }
+        fn tokens(&self) -> &[u32] {
+            &self.toks
+        }
+    }
+
+    #[test]
+    fn prefix_reuse_and_stop() {
+        let mut b = Count { toks: vec![], vocab: 100 };
+        let greedy = SamplerParams { temperature: 0.0, ..Default::default() };
+        let (tx, mut rx) = tmpsc::unbounded_channel();
+        let job = Job { prompt: vec![1, 2, 3], params: greedy.clone(), max_tokens: 10, stop_ids: vec![7], out: tx };
+        let s = run_job(&mut b, &job).unwrap();
+        let mut got = vec![];
+        while let Ok(Ok(t)) = rx.try_recv() {
+            got.push(t);
+        }
+        assert_eq!(got, vec![4, 5, 6]); // 7 is a stop id
+        assert_eq!(s.reused_tokens, 0);
+        // Next prompt extends what was consumed (1,2,3 + generated 4,5,6 stepped): reuse it.
+        let (tx, _rx) = tmpsc::unbounded_channel();
+        let job = Job { prompt: vec![1, 2, 3, 4, 5, 6, 50], params: greedy, max_tokens: 2, stop_ids: vec![], out: tx };
+        let s = run_job(&mut b, &job).unwrap();
+        assert_eq!(s.reused_tokens, 6);
+    }
+}

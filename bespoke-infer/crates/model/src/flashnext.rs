@@ -760,12 +760,90 @@ pub fn ngram_rows(c: &Config, table: &NgramTable, tokens: &[u32]) -> Vec<Vec<u64
         .collect()
 }
 
+/// N-gram table rows of position `i` of `tokens` only (same rule as `ngram_rows`, without rescanning the sequence).
+pub fn ngram_rows_at(c: &Config, table: &NgramTable, tokens: &[u32], i: usize) -> Vec<u64> {
+    let eos = c.eos_token_id as u64;
+    let n_ctx = c.ngram_size - 1;
+    // Token at shift s from position i, or EOS when it would cross an EOS (segment start) or the sequence start,
+    // which the reference pads with n_ctx EOS tokens.
+    let shifted = |s: usize| -> u64 {
+        if s == 0 {
+            return tokens[i] as u64;
+        }
+        if s > i {
+            return eos;
+        }
+        // Any EOS strictly before i within the last s positions starts a new segment.
+        if (i - s..i).any(|j| tokens[j] as u64 == eos) {
+            // The shifted token itself may be that EOS only if no later EOS intervenes; matches the reference:
+            // valid iff i - segment_start >= s, segment_start = last EOS before i + 1.
+            let last = (i - s..i).rev().find(|&j| tokens[j] as u64 == eos).unwrap();
+            if i - (last + 1) >= s { tokens[i - s] as u64 } else { eos }
+        } else {
+            tokens[i - s] as u64
+        }
+    };
+    let _ = n_ctx;
+    let m = &table.layer_multipliers;
+    let mut ids = Vec::with_capacity((c.ngram_size - 1) * c.heads_per_ngram);
+    for ng in 2..=c.ngram_size {
+        let mut mixed = shifted(0).wrapping_mul(m[0]);
+        for pos in 1..ng {
+            mixed ^= shifted(pos).wrapping_mul(m[pos]);
+        }
+        for hd in 0..c.heads_per_ngram {
+            let head = (ng - 2) * c.heads_per_ngram + hd;
+            ids.push(mixed % table.head_vocab_sizes[head] + table.head_offsets[head]);
+        }
+    }
+    ids
+}
+
 fn inject_into(hs: &mut [Vec<f32>], out: &[Vec<f32>], inject: &[Vec<f32>], h: usize) {
     for ((x, o), w) in hs.iter_mut().zip(out).zip(inject) {
         for (s, ws) in w.iter().enumerate() {
             for i in 0..h {
                 x[s * h + i] += o[i] * ws;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg() -> Config {
+        serde_json::from_value(serde_json::json!({
+            "hidden_size": 2560, "num_hidden_layers": 1, "layer_types": ["linear_attention"], "hc_count": 4, "hc_lowrank": 320,
+            "rms_norm_eps": 1e-6, "head_dim": 256, "num_attention_heads": 24, "num_key_value_heads": 2, "indexer_budget": 2048,
+            "indexer_compress_ratio": 4, "indexer_head_dim": 128, "indexer_n_heads": 4, "indexer_kv_heads": 1,
+            "linear_conv_kernel_dim": 4, "linear_key_head_dim": 128, "linear_num_key_heads": 16, "linear_num_value_heads": 48,
+            "linear_value_head_dim": 128, "num_experts": 512, "num_experts_per_tok": 10, "moe_intermediate_size": 640,
+            "vocab_size": 248320, "eos_token_id": 9, "ngram_size": 3, "heads_per_ngram": 8, "ple_embed_dim": 2560,
+            "ple_conv_kernel_size": 4, "ple_layer_ids": [2], "rope_parameters": {"rope_theta": 1e7, "partial_rotary_factor": 0.25},
+            "output_gate_type": "sigmoid"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn incremental_ngram_ids_match_full() {
+        let c = cfg();
+        let t = NgramTable {
+            file: File::open("/dev/null").unwrap(),
+            sparse: BTreeMap::new(),
+            complete: vec![],
+            row_dim: 160,
+            head_vocab_sizes: (0..16).map(|h| 20_000_003 + 2 * h as u64).collect(),
+            head_offsets: (0..16).map(|h| h as u64 * 20_000_100).collect(),
+            layer_multipliers: vec![12_345_678_901, 98_765_432_109, 55_555_555_555],
+        };
+        // EOS (9) in a few places, including at the start and twice in a row.
+        let toks: Vec<u32> = vec![9, 5, 7, 9, 9, 3, 4, 8, 9, 1, 2, 6, 6, 9, 0, 11];
+        let full = ngram_rows(&c, &t, &toks);
+        for i in 0..toks.len() {
+            assert_eq!(ngram_rows_at(&c, &t, &toks, i), full[i], "position {i}");
         }
     }
 }

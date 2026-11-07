@@ -10,6 +10,7 @@ anyhow.workspace = true
 bespoke-cuda = { path = "../cuda", optional = true }
 bespoke-exl3 = { path = "../exl3" }
 half.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 bespoke-model = { path = "../model" }
 bespoke-oracle = { path = "../oracle" }
 bespoke-serve = { path = "../serve" }

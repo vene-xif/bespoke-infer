@@ -44,6 +44,26 @@ enum Cmd {
         #[arg(long, value_delimiter = ',')]
         tensors: Vec<String>,
     },
+    /// Serve the model over the OpenAI API (needs `--features cuda`).
+    #[cfg(feature = "cuda")]
+    Serve {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        ngram: PathBuf,
+        #[arg(long, default_value = "0.0.0.0:8080")]
+        addr: String,
+        #[arg(long, default_value = "qwen3.8-flash-next")]
+        name: String,
+        /// Maximum context (tokens).
+        #[arg(long, default_value_t = 65536)]
+        ctx: usize,
+        #[arg(long, default_value_t = 4096)]
+        max_tokens: usize,
+        /// Default for chat_template_kwargs.enable_thinking.
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        thinking: bool,
+    },
     /// Run the GPU engine token by token over cases and write logit files (needs `--features cuda`).
     #[cfg(feature = "cuda")]
     GpuForward {
@@ -135,6 +155,8 @@ fn main() -> Result<()> {
         Cmd::Exl3 { what: Exl3::Compare { a, b, tensor } } => exl3_compare(a, b, tensor),
         #[cfg(feature = "cuda")]
         Cmd::CudaCheck { model, tensors } => cuda_check(model, tensors),
+        #[cfg(feature = "cuda")]
+        Cmd::Serve { model, ngram, addr, name, ctx, max_tokens, thinking } => serve(model, ngram, addr, name, ctx, max_tokens, thinking),
         #[cfg(feature = "cuda")]
         Cmd::GpuForward { model, ngram, inputs, cases, out, expert_mib } => gpu_forward(model, ngram, inputs, cases, out, expert_mib),
         Cmd::Tokenize { model, text } => {
@@ -416,4 +438,67 @@ fn gpu_forward(model: PathBuf, ngram: PathBuf, inputs: PathBuf, cases: Vec<Strin
         std::fs::write(out.join("manifest.json"), serde_json::to_string_pretty(&json!({"engine": "bespoke gpu (plain kernels)", "cases": manifest_cases}))?)?;
     }
     Ok(())
+}
+
+#[cfg(feature = "cuda")]
+struct GpuBackend<'a> {
+    eng: bespoke_cuda::flashnext::Engine<'a>,
+    toks: Vec<u32>,
+}
+
+#[cfg(feature = "cuda")]
+impl bespoke_serve::Backend for GpuBackend<'_> {
+    fn reset(&mut self) -> Result<()> {
+        self.toks.clear();
+        self.eng.reset()
+    }
+    fn step(&mut self, token: u32) -> Result<Vec<f32>> {
+        self.toks.push(token);
+        let ids = bespoke_model::flashnext::ngram_rows_at(&self.eng.cfg, &self.eng.ngram, &self.toks, self.toks.len() - 1);
+        self.eng.step(token, &ids)
+    }
+    fn tokens(&self) -> &[u32] {
+        &self.toks
+    }
+}
+
+#[cfg(feature = "cuda")]
+fn serve(model: PathBuf, ngram: PathBuf, addr: String, name: String, ctx: usize, max_tokens: usize, thinking: bool) -> Result<()> {
+    use bespoke_serve::server::{serve, worker_loop, AppState};
+    use bespoke_serve::text::{ChatTemplate, Tokenizer};
+    let tok = Tokenizer::open(&model)?;
+    let tpl = ChatTemplate::open(&model, None)?;
+    let eos_ids: Vec<u32> = ["<|im_end|>", "<|endoftext|>"].iter().filter_map(|t| tok.token_id(t)).collect();
+    let (jtx, jrx) = std::sync::mpsc::channel();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+    let (m2, n2) = (model.clone(), ngram.clone());
+    std::thread::spawn(move || {
+        let run = || -> Result<()> {
+            let ck = bespoke_model::Checkpoint::open(&m2)?;
+            let cfg = bespoke_model::flashnext::Config::load(&m2)?;
+            let gpu = bespoke_cuda::Gpu::new(0)?;
+            let store = bespoke_cuda::flashnext::ExpertStore::build(&ck, &cfg)?;
+            let ngt = bespoke_model::flashnext::NgramTable::open(&n2)?;
+            let eng = bespoke_cuda::flashnext::Engine::new(&gpu, &ck, &store, cfg, ngt, ctx, usize::MAX)?;
+            let mut backend = GpuBackend { eng, toks: vec![] };
+            let _ = ready_tx.send(Ok(()));
+            worker_loop(&mut backend, jrx);
+            Ok(())
+        };
+        if let Err(e) = run() {
+            let _ = ready_tx.send(Err(format!("{e:#}")));
+        }
+    });
+    ready_rx.recv()?.map_err(|e| anyhow::anyhow!("engine failed to start: {e}"))?;
+    let state = std::sync::Arc::new(AppState {
+        model_name: name,
+        tpl,
+        tok,
+        jobs: std::sync::Mutex::new(jtx),
+        eos_ids,
+        defaults: bespoke_serve::sampler::SamplerParams::default(),
+        default_max_tokens: max_tokens,
+        default_thinking: thinking,
+    });
+    tokio::runtime::Runtime::new()?.block_on(serve(state, &addr))
 }
