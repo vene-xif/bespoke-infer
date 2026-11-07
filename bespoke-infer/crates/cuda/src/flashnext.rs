@@ -461,6 +461,11 @@ pub struct Engine<'a> {
     pub(crate) resid_dev: CudaSlice<i32>,
     pub(crate) resid_host: Vec<i32>,
     pub(crate) route_idx: CudaSlice<i32>,
+    /// Prefetch study (BESPOKE_PREFETCH_EVAL=1): layer l+1's experts predicted from layer l's MoE input, and the
+    /// running (predicted ∩ actual, actual, predicted ∩ actual misses, actual misses) counts.
+    pub(crate) pred_idx: CudaSlice<i32>,
+    pred_w: CudaSlice<f32>,
+    pub pred_stats: [u64; 4],
     pub(crate) route_w: CudaSlice<f32>,
     /// Staging for misses: slots in VRAM, a per-token counter, and per-(layer, rank) records (slot / -1 / -2).
     pub(crate) stage: CudaSlice<u8>,
@@ -793,6 +798,8 @@ impl<'a> Engine<'a> {
         let resid_host = vec![-1i32; nl * ne];
         let resid_dev = s.clone_htod(&resid_host)?;
         let route_idx = s.alloc_zeros::<i32>(nl * cfg.num_experts_per_tok)?;
+        let pred_idx = s.alloc_zeros::<i32>(nl * cfg.num_experts_per_tok)?;
+        let pred_w = s.alloc_zeros::<f32>(nl * cfg.num_experts_per_tok)?;
         let route_w = s.alloc_zeros::<f32>(nl * cfg.num_experts_per_tok)?;
         let lens: Vec<u64> = store.ranges.iter().flatten().map(|r| r.1 as u64).collect();
         let range_len_dev = s.clone_htod(&lens)?;
@@ -857,6 +864,9 @@ impl<'a> Engine<'a> {
             resid_dev,
             resid_host,
             route_idx,
+            pred_idx,
+            pred_w,
+            pred_stats: [0; 4],
             route_w,
             stage,
             n_stage,
@@ -1300,6 +1310,22 @@ impl<'a> Engine<'a> {
         for r in routes.iter_mut().skip(c.num_hidden_layers) {
             r.clear();
         }
+        if std::env::var("BESPOKE_PREFETCH_EVAL").is_ok() {
+            let pred = s.clone_dtoh(&self.pred_idx)?;
+            let ne = c.num_experts;
+            for l in 1..c.num_hidden_layers {
+                let pset: std::collections::HashSet<i32> = pred[l * nr..(l + 1) * nr].iter().copied().collect();
+                for &e in &routes_flat[l * nr..(l + 1) * nr] {
+                    let hit = pset.contains(&e) as u64;
+                    self.pred_stats[0] += hit;
+                    self.pred_stats[1] += 1;
+                    if self.resid_host[l * ne + e as usize] < 0 {
+                        self.pred_stats[2] += hit;
+                        self.pred_stats[3] += 1;
+                    }
+                }
+            }
+        }
         let recs = s.clone_dtoh(&self.stage_rec)?;
         let staged: HashMap<(usize, usize), usize> = recs
             .iter()
@@ -1519,6 +1545,14 @@ impl<'a> Engine<'a> {
             unsafe { b.launch(grid(1, 512, 0))? };
         }
         self.mark("moe_route")?;
+        if l + 1 < c.num_hidden_layers && std::env::var("BESPOKE_PREFETCH_EVAL").is_ok() {
+            let lg2 = self.gemv(&format!("{}.mlp.gate.weight", layer_name(&c, l + 1)), x)?;
+            let mut idx = self.pred_idx.slice_mut((l + 1) * nr..(l + 2) * nr);
+            let mut wts = self.pred_w.slice_mut((l + 1) * nr..(l + 2) * nr);
+            let mut b = s.launch_builder(&self.k.route);
+            b.arg(&lg2).arg(&n).arg(&k).arg(&mut idx).arg(&mut wts);
+            unsafe { b.launch(grid(1, 512, 0))? };
+        }
         let sz = std::mem::size_of::<Desc>();
         let slot = MOE_SLOT_DESCS * sz;
         let gu_off = l * slot;

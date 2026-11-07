@@ -509,7 +509,8 @@ fn main() -> Result<()> {
                     let (h1, m1) = eng.cache_stats();
                     let (dh, dm) = (h1 - h0, m1 - m0);
                     if pass == 1 {
-                        println!("depth {d}: {:.1} ms/token ({:.1} t/s), cache hit rate {:.1} %, misses/token {:.1}", dt * 1e3, 1.0 / dt, 100.0 * dh as f64 / (dh + dm).max(1) as f64, dm as f64 / n as f64);
+                        let ps = eng.pred_stats;
+                        println!("depth {d}: {:.1} ms/token ({:.1} t/s), cache hit rate {:.1} %, misses/token {:.1}; next-layer prediction recall {:.3}, of misses {:.3}", dt * 1e3, 1.0 / dt, 100.0 * dh as f64 / (dh + dm).max(1) as f64, dm as f64 / n as f64, ps[0] as f64 / ps[1].max(1) as f64, ps[2] as f64 / ps[3].max(1) as f64);
                     }
                 }
             }
