@@ -14,7 +14,7 @@ pub mod spirv {
 
 pub struct Vk {
     _entry: ash::Entry,
-    instance: ash::Instance,
+    pub instance: ash::Instance,
     pub pdev: vk::PhysicalDevice,
     pub device: ash::Device,
     pub queue: vk::Queue,

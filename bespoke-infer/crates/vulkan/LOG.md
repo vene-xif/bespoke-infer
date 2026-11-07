@@ -36,3 +36,22 @@ None.
 - **Verdict:** ADOPTED (baseline for speed work)
 - **Reopen if:** —
 - **Commit:** (this)
+
+## L-003 · Profile; expert placement by routing frequency
+
+- **Date:** 2026-11-07
+- **Change:** GPU timestamps per dispatch (`BESPOKE_PROF=1`, per-batch labels for the EXL3 gemv). Expert placement
+  from a routing-count file (hottest (layer, expert) pairs across all layers go to VRAM). The engine records its
+  own routing (`route-counts.json`, VRAM hit rate). `bespoke vk-gen`: greedy generation from a prompt file.
+- **Profile (L-002 placement, code case):** GPU 21.3 ms/token: MoE gate/up gemv 5.8, MoE down 3.5, GDN in 2.6,
+  head 1.4, GDN out 1.0, attn qkv 0.7, attn o 0.3; gdn step 2.1; the rest < 1 each. Bandwidth: head 268 GB/s,
+  GDN in 147 GB/s (of 512). With 6 GiB of experts in VRAM instead of 12, MoE time 9.3 → 22.7 ms: misses (read over
+  PCIe 3.0 from GTT) cost ≈ 0.34 ms per 1% of selections — the MoE time is PCIe.
+- **Placement results:**
+  - JunkInfer's aux1 routing traces (26k tokens): no effect (hit rate unchanged). Their counts correlate 0.23 with
+    Sage's own routing: other model or expert order. REJECTED as a source.
+  - Own counts from `oracle-sets/sage-calib-prompts.json` (12 prompts × 192 greedy tokens, uniform placement run):
+    hit rate 0.784 → 0.973, decode 46.3 → 63.8 t/s (median over all generated tokens, same prompts — in-sample).
+- **Verdict:** ADOPTED (frequency placement); counts at `bespoke-data/calib/sage-route-counts-calib12x192.json`.
+- **Reopen if:** held-out prompts show a much lower hit rate (then: dynamic cache, CUDA ExpertCache design).
+- **Commit:** (this)

@@ -145,6 +145,7 @@ impl Arena {
 
 /// A compute pipeline whose only inputs are push constants (pointers + scalars).
 pub struct Pipe {
+    pub name: &'static str,
     pub pipeline: vk::Pipeline,
     pub layout: vk::PipelineLayout,
     pub push_bytes: u32,
@@ -156,7 +157,7 @@ impl Vk {
     }
 
     /// Pipeline from SPIR-V; `subgroup` = required subgroup size (0 = driver default).
-    pub fn pipe(&self, spirv: &[u8], push_bytes: u32, subgroup: u32) -> Result<Pipe> {
+    pub fn pipe(&self, name: &'static str, spirv: &[u8], push_bytes: u32, subgroup: u32) -> Result<Pipe> {
         ensure!(spirv.len() % 4 == 0, "SPIR-V length");
         let words: Vec<u32> = spirv.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
         let d = &self.device;
@@ -171,7 +172,7 @@ impl Vk {
         let info = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)];
         let pipeline = unsafe { d.create_compute_pipelines(vk::PipelineCache::null(), &info, None) }.map_err(|(_, e)| e)?[0];
         unsafe { d.destroy_shader_module(module, None) };
-        Ok(Pipe { pipeline, layout, push_bytes })
+        Ok(Pipe { name, pipeline, layout, push_bytes })
     }
 }
 
@@ -214,6 +215,11 @@ pub struct Rec {
     fence: vk::Fence,
     open: bool,
     pub dispatches: usize,
+    /// Profiling (BESPOKE_PROF=1): a timestamp after every dispatch, accumulated per pipeline name.
+    prof: Option<(vk::QueryPool, Vec<&'static str>, f64)>,
+    pub prof_ns: std::collections::BTreeMap<&'static str, (f64, usize)>,
+    /// Profiling label overriding the pipeline name for the following dispatches.
+    pub tag: Option<&'static str>,
 }
 
 impl Rec {
@@ -221,7 +227,14 @@ impl Rec {
         let d = &v.device;
         let cb = unsafe { d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(v.pool).command_buffer_count(1))? }[0];
         let fence = unsafe { d.create_fence(&vk::FenceCreateInfo::default(), None)? };
-        Ok(Rec { cb, fence, open: false, dispatches: 0 })
+        let prof = if std::env::var("BESPOKE_PROF").is_ok_and(|v| v == "1") {
+            let qp = unsafe { d.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(4096), None)? };
+            let period = unsafe { v.instance.get_physical_device_properties(v.pdev) }.limits.timestamp_period as f64;
+            Some((qp, vec![], period))
+        } else {
+            None
+        };
+        Ok(Rec { cb, fence, open: false, dispatches: 0, prof, prof_ns: Default::default(), tag: None })
     }
 
     pub fn begin(&mut self, v: &Vk) -> Result<()> {
@@ -231,6 +244,13 @@ impl Rec {
         }
         self.open = true;
         self.dispatches = 0;
+        if let Some((qp, names, _)) = &mut self.prof {
+            names.clear();
+            unsafe {
+                v.device.cmd_reset_query_pool(self.cb, *qp, 0, 4096);
+                v.device.cmd_write_timestamp(self.cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, *qp, 0);
+            }
+        }
         Ok(())
     }
 
@@ -259,6 +279,10 @@ impl Rec {
                 &[],
                 &[],
             );
+            if let Some((qp, names, _)) = &mut self.prof {
+                names.push(self.tag.unwrap_or(p.name));
+                d.cmd_write_timestamp(self.cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, *qp, names.len() as u32);
+            }
         }
         self.dispatches += 1;
     }
@@ -276,6 +300,15 @@ impl Rec {
             d.reset_fences(&[self.fence])?;
             d.queue_submit(v.queue, &[vk::SubmitInfo::default().command_buffers(&cbs)], self.fence)?;
             d.wait_for_fences(&[self.fence], true, u64::MAX)?;
+            if let Some((qp, names, period)) = &self.prof {
+                let mut ts = vec![0u64; names.len() + 1];
+                d.get_query_pool_results(*qp, 0, &mut ts, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT)?;
+                for (i, n) in names.iter().enumerate() {
+                    let e = self.prof_ns.entry(n).or_default();
+                    e.0 += (ts[i + 1] - ts[i]) as f64 * period;
+                    e.1 += 1;
+                }
+            }
         }
         Ok(())
     }

@@ -1,0 +1,17 @@
+{
+  "purpose": "Routing-frequency calibration for expert placement (decode-time routing over greedy generations). Not an eval set.",
+  "prompts": [
+    "Write a Rust function that parses a CSV line with quoted fields, with unit tests.",
+    "Explain how TCP congestion control works, covering slow start, AIMD and fast recovery.",
+    "Write a short story about a lighthouse keeper who finds a message in a bottle.",
+    "What is the derivative of x^3 * sin(x)? Show your steps, then evaluate it at x = pi.",
+    "Refactor this Python into idiomatic code:\n\nresult = []\nfor i in range(len(items)):\n    if items[i] % 2 == 0:\n        result.append(items[i] * items[i])\nprint(result)",
+    "Summarize the causes and consequences of the French Revolution in five bullet points.",
+    "Write a SQL query that returns, for each customer, their three most recent orders and the total amount spent.",
+    "You are an agent with a `read_file(path)` and a `run(cmd)` tool. The user says: the build fails with 'undefined reference to main'. Plan your next three tool calls and explain why.",
+    "Translate into Japanese and then into German: 'The meeting has been moved to Thursday afternoon because the projector is broken.'",
+    "Write a bash script that finds the ten largest files under a directory, excluding .git, and prints their sizes in human-readable form.",
+    "Compare B-trees and LSM-trees for a write-heavy key-value store. When would you pick each?",
+    "Write a JSON schema for a recipe (title, servings, ingredients with quantities and units, steps) and an example document."
+  ]
+}

@@ -96,6 +96,10 @@ pub struct SageEngine<'a> {
     pub tokens: Vec<u32>,
     pub expert_vram: usize,
     pub expert_host: usize,
+    /// Routing counts [layer][expert] over every step, and how many selections hit VRAM-resident experts.
+    pub route_counts: Vec<Vec<u64>>,
+    pub route_hits: u64,
+    resident: Vec<Vec<bool>>,
 }
 
 fn desc_bytes(trellis: u64, suh: u64, svh: u64, lin: &Linear, xrow: i32, yrow: i32) -> [u8; DESC_BYTES] {
@@ -121,27 +125,28 @@ fn desc_bytes(trellis: u64, suh: u64, svh: u64, lin: &Linear, xrow: i32, yrow: i
 
 impl<'a> SageEngine<'a> {
     /// Load `ck` onto the device matching `gpu`. `expert_vram_bytes` caps the experts kept in VRAM; the rest go to GTT.
-    pub fn new(ck: &'a Checkpoint, cfg: Config, gpu: &str, expert_vram_bytes: usize, max_ctx: usize) -> Result<Self> {
+    /// `counts[l][e]` (routing frequencies, optional) picks which experts go to VRAM: hottest first, across layers.
+    pub fn new(ck: &'a Checkpoint, cfg: Config, gpu: &str, expert_vram_bytes: usize, max_ctx: usize, counts: Option<Vec<Vec<f64>>>) -> Result<Self> {
         ensure!(cfg.is_qwen35(), "SageEngine needs qwen3_5_moe_text, got {}", cfg.model_type);
         ensure!(cfg.head_dim == 256 && cfg.linear_key_head_dim == 128 && cfg.linear_value_head_dim == 128, "head dims");
         ensure!(cfg.linear_conv_kernel_dim == 4 && cfg.num_experts <= 256 && cfg.num_experts_per_tok <= 15, "shape");
         let vk = Vk::new(gpu)?;
-        let p = |spv: &[u8], push: u32| vk.pipe(spv, push, SG);
+        let p = |name: &'static str, spv: &[u8], push: u32| vk.pipe(name, spv, push, SG);
         let pipes = Pipes {
-            rot_in: p(spirv::EXL3_ROT_IN, 32)?,
-            gemv: p(spirv::EXL3_GEMV, 40)?,
-            rot_out: p(spirv::EXL3_ROT_OUT, 40)?,
-            rmsnorm: p(spirv::RMSNORM, 48)?,
-            dense: p(spirv::DENSE_GEMV, 32)?,
-            add: p(spirv::ADD, 24)?,
-            conv4: p(spirv::CONV4, 40)?,
-            gdn: p(spirv::GDN, 80)?,
-            attn_prep: p(spirv::ATTN_PREP, 112)?,
-            attn_partial: p(spirv::ATTN_PARTIAL, 64)?,
-            attn_merge: p(spirv::ATTN_MERGE, 48)?,
-            route: p(spirv::ROUTE, 56)?,
-            swiglu: p(spirv::SWIGLU, 24)?,
-            combine: p(spirv::MOE_COMBINE, 48)?,
+            rot_in: p("rot_in", spirv::EXL3_ROT_IN, 32)?,
+            gemv: p("gemv", spirv::EXL3_GEMV, 40)?,
+            rot_out: p("rot_out", spirv::EXL3_ROT_OUT, 40)?,
+            rmsnorm: p("rmsnorm", spirv::RMSNORM, 48)?,
+            dense: p("dense", spirv::DENSE_GEMV, 32)?,
+            add: p("add", spirv::ADD, 24)?,
+            conv4: p("conv4", spirv::CONV4, 40)?,
+            gdn: p("gdn", spirv::GDN, 80)?,
+            attn_prep: p("attn_prep", spirv::ATTN_PREP, 112)?,
+            attn_partial: p("attn_partial", spirv::ATTN_PARTIAL, 64)?,
+            attn_merge: p("attn_merge", spirv::ATTN_MERGE, 48)?,
+            route: p("route", spirv::ROUTE, 56)?,
+            swiglu: p("swiglu", spirv::SWIGLU, 24)?,
+            combine: p("combine", spirv::MOE_COMBINE, 48)?,
         };
         let mut dev = Arena::new(Place::Device, 1 << 30);
         let mut host = Arena::new(Place::Host, 1 << 30);
@@ -188,7 +193,25 @@ impl<'a> SageEngine<'a> {
             let l = ck.exl3(&format!("{P}.layers.0.mlp.experts.0.gate_proj"))?;
             3 * (l.trellis.len() * 2 + 4096 + 1024).next_multiple_of(256)
         };
-        let per_layer_vram = (expert_vram_bytes / expert_bytes / cfg.num_hidden_layers).min(ne);
+        let n_vram = expert_vram_bytes / expert_bytes;
+        // resident[l][e]: hottest (layer, expert) pairs by count; without counts, the first n per layer.
+        let resident: Vec<Vec<bool>> = match &counts {
+            Some(c) => {
+                ensure!(c.len() == cfg.num_hidden_layers && c.iter().all(|r| r.len() == ne), "expert counts shape");
+                let mut all: Vec<(f64, usize, usize)> =
+                    (0..cfg.num_hidden_layers).flat_map(|l| (0..ne).map(move |e| (l, e))).map(|(l, e)| (c[l][e], l, e)).collect();
+                all.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap().then((a.1, a.2).cmp(&(b.1, b.2))));
+                let mut r = vec![vec![false; ne]; cfg.num_hidden_layers];
+                for &(_, l, e) in all.iter().take(n_vram) {
+                    r[l][e] = true;
+                }
+                r
+            }
+            None => {
+                let per = (n_vram / cfg.num_hidden_layers).min(ne);
+                (0..cfg.num_hidden_layers).map(|_| (0..ne).map(|e| e < per).collect()).collect()
+            }
+        };
         let mut layers = vec![];
         let (mut expert_vram, mut expert_host) = (0, 0);
         for l in 0..cfg.num_hidden_layers {
@@ -248,7 +271,7 @@ impl<'a> SageEngine<'a> {
             let tmpl = dev.alloc(&vk, (ne + 1) * 3 * DESC_BYTES)?;
             for e in 0..=ne {
                 let ep = if e < ne { format!("{mp}.experts.{e}") } else { format!("{mp}.shared_expert") };
-                let in_vram = e < per_layer_vram || e == ne;
+                let in_vram = e == ne || resident[l][e];
                 let arena = if in_vram { &mut dev } else { &mut host };
                 for (j, proj) in ["gate_proj", "up_proj", "down_proj"].iter().enumerate() {
                     let d = lin_up(arena, &vk, &format!("{ep}.{proj}"), 0, 0)?;
@@ -286,7 +309,7 @@ impl<'a> SageEngine<'a> {
             gu_desc: dev.alloc(&vk, (2 * k + 2) * DESC_BYTES)?,
             dn_desc: dev.alloc(&vk, (k + 1) * DESC_BYTES)?,
             wts: f(&mut dev, 16)?,
-            idx: f(&mut dev, 16)?,
+            idx: f(&mut dev, 16 * cfg.num_hidden_layers)?,
             gu: f(&mut dev, (2 * k + 2) * inter)?,
             act: f(&mut dev, (k + 1) * inter)?,
             ey: f(&mut dev, (k + 1) * hid)?,
@@ -303,11 +326,14 @@ impl<'a> SageEngine<'a> {
             layers,
             final_norm,
             head,
-            cfg,
+            cfg: cfg.clone(),
             max_ctx,
             tokens: vec![],
             expert_vram,
             expert_host,
+            route_counts: vec![vec![0; ne]; cfg.num_hidden_layers],
+            route_hits: 0,
+            resident,
         };
         Ok(e)
     }
@@ -323,7 +349,7 @@ impl<'a> SageEngine<'a> {
     }
 
     /// Batched EXL3: rotate inputs, mat-vec, rotate outputs (x rows by desc.xrow, y rows by desc.yrow).
-    fn exl3(&mut self, b: Batch, x: u64, x_stride: usize, y: u64, y_stride: usize) {
+    fn exl3(&mut self, tag: &'static str, b: Batch, x: u64, x_stride: usize, y: u64, y_stride: usize) {
         let (v, pp, r) = (&self.vk, &self.pipes, &mut self.rec);
         r.dispatch(v, &pp.rot_in, &Push::new().ptr(b.desc).ptr(x).ptr(self.xr.addr).i(x_stride as i32).i(b.k_max as i32), ((b.k_max / 128) as u32, b.n as u32, 1));
         let tiles_n = b.n_max / 16;
@@ -331,12 +357,14 @@ impl<'a> SageEngine<'a> {
         let groups = tiles_n * b.n;
         let splits = (2048 / groups.max(1)).clamp(1, (tiles_k / 4).max(1)).min(16);
         assert!(b.k_max / splits <= 4096 && b.n * splits * b.n_max <= self.part.bytes / 4);
+        r.tag = Some(tag);
         r.dispatch(
             v,
             &pp.gemv,
             &Push::new().ptr(b.desc).ptr(self.xr.addr).ptr(self.part.addr).i(b.k_max as i32).i(b.n_max as i32).i(splits as i32),
             (tiles_n as u32, b.n as u32, splits as u32),
         );
+        r.tag = None;
         r.dispatch(
             v,
             &pp.rot_out,
@@ -401,7 +429,7 @@ impl<'a> SageEngine<'a> {
                     let (inp, out) = (*inp, *out);
                     let (ab_w, conv_w, conv_state, s, a_log, dt_bias, norm_w) =
                         (ab_w.addr, conv_w.addr, conv_state.addr, s.addr, a_log.addr, dt_bias.addr, norm_w.addr);
-                    self.exl3(inp, xn, hid, y, ych);
+                    self.exl3("gemv_gdn_in", inp, xn, hid, y, ych);
                     self.dense(ab_w, xn, self.ab.addr, 2 * nv, hid);
                     let ch = 2 * kd + vd;
                     self.rec.dispatch(
@@ -429,12 +457,12 @@ impl<'a> SageEngine<'a> {
                             .i(silu),
                         (nv as u32, 1, 1),
                     );
-                    self.exl3(out, self.mix.addr, vd, y2, hid);
+                    self.exl3("gemv_gdn_out", out, self.mix.addr, vd, y2, hid);
                 }
                 Mixer::Attn { qkv, qn, kn, kc, vc, o } => {
                     let (qkv, o) = (*qkv, *o);
                     let (qn, kn, kc, vc) = (qn.addr, kn.addr, kc.addr, vc.addr);
-                    self.exl3(qkv, xn, hid, y, ych);
+                    self.exl3("gemv_attn_qkv", qkv, xn, hid, y, ych);
                     self.rec.dispatch(
                         &self.vk,
                         &self.pipes.attn_prep,
@@ -481,7 +509,7 @@ impl<'a> SageEngine<'a> {
                         &Push::new().ptr(self.pm.addr).ptr(self.pl.addr).ptr(self.pacc.addr).ptr(self.gate.addr).ptr(self.mix.addr).i(n as i32),
                         (nh as u32, 1, 1),
                     );
-                    self.exl3(o, self.mix.addr, nh * hd, y2, hid);
+                    self.exl3("gemv_attn_o", o, self.mix.addr, nh * hd, y2, hid);
                 }
             }
             self.add(h, y2, hid);
@@ -497,13 +525,13 @@ impl<'a> SageEngine<'a> {
                     .ptr(self.gu_desc.addr)
                     .ptr(self.dn_desc.addr)
                     .ptr(self.wts.addr)
-                    .ptr(self.idx.addr)
+                    .ptr(self.idx.addr + (l * 16 * 4) as u64)
                     .i(ne as i32)
                     .i(k as i32),
                 (1, 1, 1),
             );
             let gu = Batch { desc: self.gu_desc.addr, n: 2 * k + 2, k_max: hid, n_max: inter };
-            self.exl3(gu, xn, hid, self.gu.addr, inter);
+            self.exl3("gemv_moe_gu", gu, xn, hid, self.gu.addr, inter);
             self.rec.dispatch(
                 &self.vk,
                 &self.pipes.swiglu,
@@ -511,7 +539,7 @@ impl<'a> SageEngine<'a> {
                 (((k + 1) * inter).div_ceil(256) as u32, 1, 1),
             );
             let dn = Batch { desc: self.dn_desc.addr, n: k + 1, k_max: inter, n_max: hid };
-            self.exl3(dn, self.act.addr, inter, self.ey.addr, hid);
+            self.exl3("gemv_moe_dn", dn, self.act.addr, inter, self.ey.addr, hid);
             self.rec.dispatch(
                 &self.vk,
                 &self.pipes.combine,
@@ -521,10 +549,24 @@ impl<'a> SageEngine<'a> {
         }
         let (h, xn, fnorm, head) = (self.h.addr, self.xn.addr, self.final_norm.addr, self.head);
         self.rmsnorm(h, xn, fnorm, 1, hid, true, 0);
-        self.exl3(head, xn, hid, self.logits.addr, c.vocab_size);
+        self.exl3("gemv_head", head, xn, hid, self.logits.addr, c.vocab_size);
         self.rec.run(&self.vk)?;
         self.tokens.push(token);
+        let ids: Vec<i32> = self.idx.read(0, 16 * self.layers.len());
+        for l in 0..self.layers.len() {
+            for &e in &ids[l * 16..l * 16 + k] {
+                self.route_counts[l][e as usize] += 1;
+                self.route_hits += self.resident[l][e as usize] as u64;
+            }
+        }
         Ok(self.logits.read::<f32>(0, c.vocab_size))
+    }
+
+    /// Accumulated GPU time per pipeline (BESPOKE_PROF=1): (name, total ms, count).
+    pub fn profile(&self) -> Vec<(&'static str, f64, usize)> {
+        let mut v: Vec<_> = self.rec.prof_ns.iter().map(|(k, (ns, n))| (*k, ns / 1e6, *n)).collect();
+        v.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+        v
     }
 
     pub fn dispatches(&self) -> usize {
