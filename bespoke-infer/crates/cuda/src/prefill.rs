@@ -1313,9 +1313,19 @@ impl<'a> Engine<'a> {
             }
             out
         };
-        let mut chunks: Vec<(Vec<usize>, bool)> = split(&resident).into_iter().map(|c| (c, false)).collect();
-        chunks.extend(split(&pooled).into_iter().map(|c| (c, false)));
-        for ch in split(&missing) {
+        // Chunks follow expert ids, whatever is resident (BESPOKE_PF_CHUNK_BY_RESIDENCY=1: the old resident-first
+        // order): the combine order then depends on the routing only, so a prompt prefills to the same logits
+        // whatever the expert cache holds. A chunk mixes resident, pooled and staged experts.
+        let by_res = std::env::var("BESPOKE_PF_CHUNK_BY_RESIDENCY").as_deref() == Ok("1");
+        let mut chunks: Vec<(Vec<usize>, bool)> = if by_res {
+            let mut v: Vec<(Vec<usize>, bool)> = split(&resident).into_iter().map(|c| (c, false)).collect();
+            v.extend(split(&pooled).into_iter().map(|c| (c, false)));
+            v
+        } else {
+            vec![]
+        };
+        let staged_list: &[usize] = if by_res { &missing } else { &used };
+        for ch in split(staged_list) {
             chunks.push((ch, true));
         }
         {
@@ -1335,10 +1345,12 @@ impl<'a> Engine<'a> {
         let sz = std::mem::size_of::<Desc>();
         let mut done: [Option<cudarc::driver::CudaEvent>; 2] = [None, None];
         let mut k_staged = 0usize;
-        for (experts, staged) in chunks {
+        for (experts, chunk_may_stage) in chunks {
             if experts.is_empty() {
                 continue;
             }
+            let needs_copy = |e: usize| self.resid_host[l * c.num_experts + e] < 0 && !in_pool(e);
+            let staged = chunk_may_stage && experts.iter().any(|&e| needs_copy(e));
             let half = k_staged % 2;
             if staged {
                 if let Some(ev) = &done[half] {
@@ -1347,10 +1359,12 @@ impl<'a> Engine<'a> {
             }
             // Descriptors: [gate | up | down] x experts, re-based to their VRAM location.
             let mut descs: Vec<Desc> = vec![Desc::default(); 3 * experts.len()];
+            let mut si = 0usize;
             for (ei, &e) in experts.iter().enumerate() {
                 let (off, len) = self.store.ranges[l][e];
-                let to = if staged {
-                    let dst = self.stage.device_ptr(&s).0 + ((half * half_slots + ei) * self.cache.slot_bytes) as u64;
+                let to = if staged && needs_copy(e) {
+                    let dst = self.stage.device_ptr(&s).0 + ((half * half_slots + si) * self.cache.slot_bytes) as u64;
+                    si += 1;
                     let src = unsafe { self.store.host.add(off) } as *const std::ffi::c_void;
                     let r = unsafe { cudarc::driver::sys::cuMemcpyHtoDAsync_v2(dst, src, len, self.copy.cu_stream()) };
                     ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "prefill expert copy: {r:?}");
