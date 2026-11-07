@@ -15,6 +15,8 @@ pub struct PrefillKernels {
     gemm: CudaFunction,
     dense: CudaFunction,
     dense_f32: CudaFunction,
+    dense2: CudaFunction,
+    dense_reduce: CudaFunction,
     hc_mix: CudaFunction,
     hc_inject: CudaFunction,
     conv4: CudaFunction,
@@ -48,6 +50,8 @@ impl PrefillKernels {
             gemm: f("exl3_gemm")?,
             dense: f("dense_gemm")?,
             dense_f32: f("dense_gemm_f32")?,
+            dense2: f("dense_gemm2")?,
+            dense_reduce: f("dense_reduce")?,
             hc_mix: f("hc_mix_rows")?,
             hc_inject: f("hc_inject_rows")?,
             conv4: f("conv4_seq")?,
@@ -69,6 +73,10 @@ impl PrefillKernels {
             _module: m,
         })
     }
+}
+
+fn g3(x: usize, y: usize, z: usize, threads: u32, smem: u32) -> LaunchConfig {
+    LaunchConfig { grid_dim: (x as u32, y as u32, z as u32), block_dim: (threads, 1, 1), shared_mem_bytes: smem }
 }
 
 fn g2(x: usize, y: usize, threads: u32, smem: u32) -> LaunchConfig {
@@ -136,6 +144,24 @@ impl<'a> Engine<'a> {
         let (out, inp) = (w.shape[0], w.shape.iter().skip(1).product::<usize>());
         let mut y = tmp::<f32>(&s, t * out)?;
         let (ti, oi, ii) = (t as i32, out as i32, inp as i32);
+        // v2 (coalesced weights, split-K, deterministic reduce) unless BESPOKE_PF_DENSE=v1 / f32.
+        let mode = std::env::var("BESPOKE_PF_DENSE").unwrap_or_default();
+        if mode != "v1" && mode != "f32" {
+            let blocks = out.div_ceil(64) * t.div_ceil(64);
+            let ksplit = (164 / blocks.max(1)).clamp(1, (inp / 512).max(1)).min(16);
+            let mut part = tmp::<f32>(&s, ksplit * t * out)?;
+            let ks = ksplit as i32;
+            {
+                let mut b = s.launch_builder(&pk.dense2);
+                b.arg(&w.data).arg(x).arg(&mut part).arg(&ti).arg(&oi).arg(&ii).arg(&ks);
+                unsafe { b.launch(g3(out.div_ceil(64), t.div_ceil(64), ksplit, 128, 0))? };
+            }
+            let n = (t * out) as i32;
+            let mut b = s.launch_builder(&pk.dense_reduce);
+            b.arg(&part).arg(&mut y).arg(&n).arg(&ks);
+            unsafe { b.launch(flat(t * out))? };
+            return Ok(y);
+        }
         // f16 activations on tensor cores by default (closer to the BF16 references, which exllamav3 computed with f16
         // activations: 10 wiki2 cases KL 0.0739 vs 0.0766 with f32, cuda LOG L-005); BESPOKE_PF_DENSE=f32 for CUDA cores.
         let f16 = !std::env::var("BESPOKE_PF_DENSE").is_ok_and(|v| v == "f32");

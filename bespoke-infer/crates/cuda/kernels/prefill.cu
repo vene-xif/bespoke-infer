@@ -859,3 +859,76 @@ extern "C" __global__ void dense_gemm_f32(const half* __restrict__ w, const floa
             if (r < T && c < out) y[(size_t) r * out + c] = acc[i][j];
         }
 }
+// Dense f16-weight GEMM, tensor cores, v2: weights loaded coalesced (consecutive threads read consecutive k of one
+// output row), 32-wide k steps, split-K over blockIdx.z into partials part[z][T][out] (summed by dense_reduce, so the
+// result is deterministic). y = x . W^T, x [T, in] f32 (rounded to f16 for the MMA), W [out, in] f16.
+#define DK 32
+extern "C" __global__ void dense_gemm2(const half* __restrict__ w, const float* __restrict__ x, float* __restrict__ part, int T, int out, int in, int ksplit)
+{
+    __shared__ __align__(32) half sA[GM][DK + 8];
+    __shared__ __align__(32) half sB[DK][GN + 8];
+    __shared__ float sC[4][16][16];
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    int n0 = blockIdx.x * GN, m0 = blockIdx.y * GM, z = blockIdx.z;
+    int kchunk = ((in + ksplit - 1) / ksplit + DK - 1) / DK * DK;
+    int kb = z * kchunk, ke = min(in, kb + kchunk);
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2][2];
+#pragma unroll
+    for (int a = 0; a < 2; ++a)
+#pragma unroll
+        for (int b = 0; b < 2; ++b) wmma::fill_fragment(acc[a][b], 0.f);
+    int wm = (warp >> 1) * 32, wn = (warp & 1) * 32;
+    for (int k0 = kb; k0 < ke; k0 += DK)
+    {
+        for (int i = threadIdx.x; i < GM * DK; i += blockDim.x)
+        {
+            int r = i / DK, c = i % DK;
+            sA[r][c] = (m0 + r < T && k0 + c < ke) ? __float2half(x[(size_t) (m0 + r) * in + k0 + c]) : __float2half(0.f);
+        }
+        for (int i = threadIdx.x; i < GN * DK; i += blockDim.x)
+        {
+            int o = i / DK, c = i % DK;  // o: output row of W, c: k (contiguous in memory)
+            sB[c][o] = (n0 + o < out && k0 + c < ke) ? w[(size_t) (n0 + o) * in + k0 + c] : __float2half(0.f);
+        }
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < DK; kk += 16)
+#pragma unroll
+            for (int a = 0; a < 2; ++a)
+            {
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> fa;
+                wmma::load_matrix_sync(fa, &sA[wm + a * 16][kk], DK + 8);
+#pragma unroll
+                for (int b = 0; b < 2; ++b)
+                {
+                    wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> fb;
+                    wmma::load_matrix_sync(fb, &sB[kk][wn + b * 16], GN + 8);
+                    wmma::mma_sync(acc[a][b], fa, fb, acc[a][b]);
+                }
+            }
+        __syncthreads();
+    }
+    float* y = part + (size_t) z * T * out;
+#pragma unroll
+    for (int a = 0; a < 2; ++a)
+#pragma unroll
+        for (int b = 0; b < 2; ++b)
+        {
+            wmma::store_matrix_sync(&sC[warp][0][0], acc[a][b], 16, wmma::mem_row_major);
+            __syncwarp();
+            for (int i = lane; i < 256; i += 32)
+            {
+                int r = m0 + wm + a * 16 + i / 16, c = n0 + wn + b * 16 + i % 16;
+                if (r < T && c < out) y[(size_t) r * out + c] = sC[warp][i / 16][i % 16];
+            }
+            __syncwarp();
+        }
+}
+extern "C" __global__ void dense_reduce(const float* __restrict__ part, float* __restrict__ y, int n, int ksplit)
+{
+    size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size_t) n) return;
+    float s = 0.f;
+    for (int z = 0; z < ksplit; ++z) s += part[(size_t) z * n + i];
+    y[i] = s;
+}
