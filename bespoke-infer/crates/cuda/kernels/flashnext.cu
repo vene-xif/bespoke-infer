@@ -3192,3 +3192,55 @@ extern "C" __global__ void batch_gemv11(const Exl3Desc* __restrict__ desc, const
         default: __trap();
     }
 }
+
+// MoE middle, fused: per expert slot j, row r, 128-chunk c of the intermediate dim — gate / up output rotations (sum
+// of splits, H128, svh), silu(gate) * up, then the down projection's input rotation (suh, H128) written in the v11
+// fragment layout. Same operations and order as batch_rot_out x2 + swiglu + rot_in_xb (bit-identical).
+// Gate entries e = j*T + r, up entries (n_slots + j)*T + r in gpart [entries][splits][inter]. grid (inter/128, n_slots*T).
+extern "C" __global__ void moe_mid(const Exl3Desc* __restrict__ gu, const Exl3Desc* __restrict__ dn, const float* __restrict__ gpart,
+                                   int splits, uint32_t* __restrict__ xb, int phase, int T, int n_slots)
+{
+    __shared__ float sg[128], su[128];
+    int e = blockIdx.y, j = e / T, r = e % T, t = threadIdx.x, off = blockIdx.x * 128;
+    const Exl3Desc dg = gu[j];
+    if (off >= dg.n || (phase >= 0 && dg.phase != phase)) return;
+    const Exl3Desc du = gu[n_slots + j], dd = dn[j];
+    int inter = dg.n;
+    size_t eg = (size_t) j * T + r, eu = (size_t) (n_slots + j) * T + r;
+    float vg = 0.f, vu = 0.f;
+    for (int sp = 0; sp < splits; ++sp)
+    {
+        vg += gpart[(eg * splits + sp) * inter + off + t];
+        vu += gpart[(eu * splits + sp) * inter + off + t];
+    }
+    sg[t] = vg;
+    su[t] = vu;
+    __syncthreads();
+    for (int h = 1; h < 128; h <<= 1)
+    {
+        float a = sg[t], b = sg[t ^ h], c = su[t], d = su[t ^ h];
+        __syncthreads();
+        sg[t] = (t & h) ? (b - a) : (a + b);
+        su[t] = (t & h) ? (d - c) : (c + d);
+        __syncthreads();
+    }
+    float yg = sg[t] * 0.08838834764831845f * __half2float(dg.svh[off + t]);
+    float yu = su[t] * 0.08838834764831845f * __half2float(du.svh[off + t]);
+    float a = silu_(yg) * yu;
+    __syncthreads();
+    sg[t] = a * __half2float(dd.suh[off + t]);
+    __syncthreads();
+    for (int h = 1; h < 128; h <<= 1)
+    {
+        float p = sg[t], q = sg[t ^ h];
+        __syncthreads();
+        sg[t] = (t & h) ? (q - p) : (p + q);
+        __syncthreads();
+    }
+    if (t & 1) return;
+    float v0 = sg[t] * 0.08838834764831845f, v1 = sg[t + 1] * 0.08838834764831845f;
+    int kk = off + t, kt = kk >> 4, p = (kk & 15) >> 1;
+    int tk = dd.k / 16;
+    half2 hv = __floats2half2_rn(v0, v1);
+    xb[(((size_t) j * tk + kt) * T + r) * 8 + (p & 3) * 2 + (p >> 2)] = *reinterpret_cast<uint32_t*>(&hv);
+}
