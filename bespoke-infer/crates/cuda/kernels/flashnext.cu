@@ -558,12 +558,12 @@ extern "C" __global__ void batch_gemv(const Exl3Desc* __restrict__ desc, const f
 
 // y[j, :] = H128(sum_split part[j, split, :]) ∘ svh_j (splits summed in order). grid (n/128, count), 128 threads.
 extern "C" __global__ void batch_rot_out(const Exl3Desc* __restrict__ desc, const float* __restrict__ part, int part_stride,
-                                         int splits, float* __restrict__ y, int y_stride)
+                                         int splits, float* __restrict__ y, int y_stride, int phase)
 {
     __shared__ float s[128];
     int j = blockIdx.y, t = threadIdx.x, off = blockIdx.x * 128;
     const Exl3Desc d = desc[j];
-    if (off >= d.n) return;
+    if (off >= d.n || (phase >= 0 && d.phase != phase)) return;
     float v = 0.f;
     for (int sp = 0; sp < splits; ++sp) v += part[((size_t) j * splits + sp) * part_stride + off + t];
     s[t] = v;
@@ -579,11 +579,13 @@ extern "C" __global__ void batch_rot_out(const Exl3Desc* __restrict__ desc, cons
 }
 
 // a[e, i] = silu(y[e, i]) * y[e + ne, i] for gate rows 0..ne-1 and up rows ne..2ne-1.
-extern "C" __global__ void moe_swiglu(const float* __restrict__ y, float* __restrict__ a, int ne, int n)
+extern "C" __global__ void moe_swiglu(const float* __restrict__ y, float* __restrict__ a, int ne, int n,
+                                      const Exl3Desc* __restrict__ desc, int phase)
 {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= ne * n) return;
     int e = idx / n, i = idx % n;
+    if (phase >= 0 && desc[e].phase != phase) return;
     a[idx] = silu_(y[(size_t) e * n + i]) * y[(size_t) (e + ne) * n + i];
 }
 

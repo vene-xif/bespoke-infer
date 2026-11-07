@@ -678,14 +678,21 @@ impl<'a> Engine<'a> {
     }
 
     fn exl3_stage_out(&self, descs: &cudarc::driver::CudaView<u8>, count: usize, n: usize, part: &CudaSlice<f32>, splits: i32) -> Result<CudaSlice<f32>> {
+        let mut y = tmp::<f32>(&self.gpu.stream, count * n)?;
+        self.exl3_stage_out_into(descs, count, n, part, splits, &mut y, -1)?;
+        Ok(y)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exl3_stage_out_into(&self, descs: &cudarc::driver::CudaView<u8>, count: usize, n: usize, part: &CudaSlice<f32>, splits: i32,
+                           y: &mut CudaSlice<f32>, phase: i32) -> Result<()> {
         let s = &self.gpu.stream;
         let ni = n as i32;
-        let mut y = tmp::<f32>(s, count * n)?;
         let mut b = s.launch_builder(&self.k.b_rot_out);
-        b.arg(descs).arg(part).arg(&ni).arg(&splits).arg(&mut y).arg(&ni);
+        b.arg(descs).arg(part).arg(&ni).arg(&splits).arg(y).arg(&ni).arg(&phase);
         let cfg = LaunchConfig { grid_dim: ((n / 128) as u32, count as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
         unsafe { b.launch(cfg)? };
-        Ok(y)
+        Ok(())
     }
 
     fn exl3_apply(&self, name: &str, lin: &Exl3Dev, x: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
@@ -1041,21 +1048,33 @@ impl<'a> Engine<'a> {
         let staged = self.copy.record_event(None)?;
         let gu_dev = self.moe_dev.slice(gu_off..gu_off + 2 * ne * sz);
         let dn_dev = self.moe_dev.slice(dn_off..dn_off + ne * sz);
-        let mut xr = tmp::<f32>(&self.gpu.stream, 2 * ne * h)?;
-        let (splits, mut part) = self.exl3_stage_in(&gu_dev, 2 * ne, h, inter, x, 0, &mut xr, 0)?;
-        self.exl3_stage_gemv(&gu_dev, 2 * ne, h, inter, &xr, &mut part, splits, 0)?;
-        s.wait(&staged)?;
-        let _ = self.exl3_stage_in(&gu_dev, 2 * ne, h, inter, x, 0, &mut xr, 1)?;
-        self.exl3_stage_gemv(&gu_dev, 2 * ne, h, inter, &xr, &mut part, splits, 1)?;
-        let y = self.exl3_stage_out(&gu_dev, 2 * ne, inter, &part, splits)?;
-        let mut a = tmp::<f32>(&self.gpu.stream, ne * inter)?;
         let (nei, ii, hi) = (ne as i32, inter as i32, h as i32);
-        {
-            let mut b = s.launch_builder(&self.k.moe_swiglu);
-            b.arg(&y).arg(&mut a).arg(&nei).arg(&ii);
-            unsafe { b.launch(cfg1(ne * inter, 256))? };
+        let mut xr = tmp::<f32>(&self.gpu.stream, 2 * ne * h)?;
+        let mut y = tmp::<f32>(&self.gpu.stream, 2 * ne * inter)?;
+        let mut a = tmp::<f32>(&self.gpu.stream, ne * inter)?;
+        let mut ar = tmp::<f32>(&self.gpu.stream, ne * inter)?;
+        let mut yd = tmp::<f32>(&self.gpu.stream, ne * h)?;
+        let gsplits = self.exl3_splits(2 * ne, h, inter);
+        let dsplits = self.exl3_splits(ne, inter, h);
+        let mut gpart = tmp::<f32>(&self.gpu.stream, 2 * ne * gsplits as usize * inter)?;
+        let mut dpart = tmp::<f32>(&self.gpu.stream, ne * dsplits as usize * h)?;
+        // Phase 0 (ready experts + shared) runs while the misses are copied; phase 1 after the copy.
+        for phase in [0i32, 1] {
+            if phase == 1 {
+                s.wait(&staged)?;
+            }
+            let _ = self.exl3_stage_in(&gu_dev, 2 * ne, h, inter, x, 0, &mut xr, phase)?;
+            self.exl3_stage_gemv(&gu_dev, 2 * ne, h, inter, &xr, &mut gpart, gsplits, phase)?;
+            self.exl3_stage_out_into(&gu_dev, 2 * ne, inter, &gpart, gsplits, &mut y, phase)?;
+            {
+                let mut b = s.launch_builder(&self.k.moe_swiglu);
+                b.arg(&y).arg(&mut a).arg(&nei).arg(&ii).arg(&gu_dev).arg(&phase);
+                unsafe { b.launch(cfg1(ne * inter, 256))? };
+            }
+            let _ = self.exl3_stage_in(&dn_dev, ne, inter, h, &a, inter, &mut ar, phase)?;
+            self.exl3_stage_gemv(&dn_dev, ne, inter, h, &ar, &mut dpart, dsplits, phase)?;
+            self.exl3_stage_out_into(&dn_dev, ne, h, &dpart, dsplits, &mut yd, phase)?;
         }
-        let yd = self.exl3_batch(&dn_dev, ne, inter, h, &a, inter)?;
         let g = self.gemv(&format!("{p}.shared_expert_gate.weight"), x)?;
         let mut out = tmp::<f32>(&self.gpu.stream, h)?;
         let nri = nr as i32;
