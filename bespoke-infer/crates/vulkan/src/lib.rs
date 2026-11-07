@@ -109,8 +109,15 @@ impl Vk {
         };
         let mem_props = unsafe { instance.get_physical_device_memory_properties(pdev) };
         let mut sg = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
+        let exts = unsafe { instance.enumerate_device_extension_properties(pdev)? };
+        let has_pci = exts.iter().any(|e| unsafe { CStr::from_ptr(e.extension_name.as_ptr()) } == c"VK_EXT_pci_bus_info");
+        let mut pci = vk::PhysicalDevicePCIBusInfoPropertiesEXT::default();
         let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut sg);
+        if has_pci {
+            props2 = props2.push_next(&mut pci);
+        }
         unsafe { instance.get_physical_device_properties2(pdev, &mut props2) };
+        let name = if has_pci { format!("{name} [pci {:02x}:{:02x}.{}]", pci.pci_bus, pci.pci_device, pci.pci_function) } else { name };
         // Prefer 32 where the device allows it (RDNA), else its only size (GCN: 64).
         let subgroup_size = if sg.min_subgroup_size <= 32 { 32 } else { sg.min_subgroup_size };
         Ok(Vk { _entry: entry, instance, pdev, device, queue, pool, mem_props, name, subgroup_size })

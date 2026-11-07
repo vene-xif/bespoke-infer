@@ -146,6 +146,9 @@ enum Cmd {
         /// Batched prefill up to the first scored position, decode after it.
         #[arg(long)]
         prefill: bool,
+        /// Multi-device pipeline: "device:l0-l1:expert_gib,..." (e.g. "580#0:0-17:7.0,580#1:17-40:6.0").
+        #[arg(long)]
+        stages: Option<String>,
     },
     /// OpenAI server on the Vulkan engine (qwen3_5_moe).
     #[cfg(feature = "vulkan")]
@@ -169,6 +172,9 @@ enum Cmd {
         expert_vram_gb: f64,
         #[arg(long)]
         expert_counts: Option<PathBuf>,
+        /// Multi-device pipeline: "device:l0-l1:expert_gib,..." (e.g. "580#0:0-17:7.0,580#1:17-40:6.0").
+        #[arg(long)]
+        stages: Option<String>,
     },
     /// Vulkan decode engine: greedy generation from prompts (chat-formatted, thinking off); decode speed and
     /// routing counts (for expert placement).
@@ -191,6 +197,9 @@ enum Cmd {
         expert_counts: Option<PathBuf>,
         #[arg(long, default_value_t = 8192)]
         ctx: usize,
+        /// Multi-device pipeline: "device:l0-l1:expert_gib,..." (e.g. "580#0:0-17:7.0,580#1:17-40:6.0").
+        #[arg(long)]
+        stages: Option<String>,
     },
     /// EXL3 gemv shader variants on real tensors (Vulkan).
     #[cfg(feature = "vulkan")]
@@ -254,8 +263,8 @@ fn main() -> Result<()> {
     match Cli::parse().cmd {
         Cmd::Exl3 { what: Exl3::Compare { a, b, tensor } } => exl3_compare(a, b, tensor),
         #[cfg(feature = "vulkan")]
-        Cmd::VkServe { model, addr, name, ctx, max_tokens, thinking, device, expert_vram_gb, expert_counts } => {
-            vk_serve(model, addr, name, ctx, max_tokens, thinking, device, expert_vram_gb, expert_counts)
+        Cmd::VkServe { model, addr, name, ctx, max_tokens, thinking, device, expert_vram_gb, expert_counts, stages } => {
+            vk_serve(model, addr, name, ctx, max_tokens, thinking, device, expert_vram_gb, expert_counts, stages)
         }
         #[cfg(feature = "vulkan")]
         Cmd::VkBench { model, batch, iters, variants, device } => {
@@ -267,12 +276,12 @@ fn main() -> Result<()> {
             bespoke_vulkan::bench::run(&ck, &device, &b, iters, &variants)
         }
         #[cfg(feature = "vulkan")]
-        Cmd::VkGen { model, prompts, tokens, out, device, expert_vram_gb, expert_counts, ctx } => {
-            vk_gen(model, prompts, tokens, out, device, expert_vram_gb, expert_counts, ctx)
+        Cmd::VkGen { model, prompts, tokens, out, device, expert_vram_gb, expert_counts, ctx, stages } => {
+            vk_gen(model, prompts, tokens, out, device, expert_vram_gb, expert_counts, ctx, stages)
         }
         #[cfg(feature = "vulkan")]
-        Cmd::VkForward { model, inputs, cases, out, device, expert_vram_gb, ctx, expert_counts, prefill } => {
-            vk_forward(model, inputs, cases, out, device, expert_vram_gb, ctx, expert_counts, prefill)
+        Cmd::VkForward { model, inputs, cases, out, device, expert_vram_gb, ctx, expert_counts, prefill, stages } => {
+            vk_forward(model, inputs, cases, out, device, expert_vram_gb, ctx, expert_counts, prefill, stages)
         }
         #[cfg(feature = "vulkan")]
         Cmd::VkCheck { model, tensors, device } => {
@@ -503,14 +512,15 @@ fn vk_gen(
     vram_gb: f64,
     expert_counts: Option<PathBuf>,
     ctx: usize,
+    stages: Option<String>,
 ) -> Result<()> {
     let ck = bespoke_model::Checkpoint::open(&model)?;
     let cfg = bespoke_model::flashnext::Config::load(&model)?;
     let tok = bespoke_serve::text::Tokenizer::open(&model)?;
     let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&prompts)?)?;
     let prompts: Vec<String> = serde_json::from_value(v["prompts"].clone())?;
-    let mut eng = bespoke_vulkan::sage::SageEngine::new(&ck, cfg.clone(), &device, (vram_gb * (1u64 << 30) as f64) as usize, ctx, read_counts(expert_counts)?)?;
-    eprintln!("[vk] {}: experts {} in VRAM, {} in host memory", eng.vk.name, eng.expert_vram, eng.expert_host);
+    let mut eng = bespoke_vulkan::sage::SagePipeline::build(&ck, &cfg, &device, (vram_gb * (1u64 << 30) as f64) as usize, ctx, read_counts(expert_counts)?, stages.as_deref())?;
+    eprintln!("[vk] {}", eng.describe());
     std::fs::create_dir_all(&out)?;
     let mut all_times = vec![];
     let mut texts = vec![];
@@ -543,11 +553,12 @@ fn vk_gen(
     }
     all_times.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let med = all_times[all_times.len() / 2];
-    let sel: u64 = eng.route_counts.iter().flatten().sum();
-    eprintln!("[vk gen] all: decode median {:.2} ms ({:.1} t/s); VRAM hit rate {:.4}", med * 1e3, 1.0 / med, eng.route_hits as f64 / sel.max(1) as f64);
+    let (route_counts, hit_rate) = eng.route_counts();
+    let sel: u64 = route_counts.iter().flatten().sum();
+    eprintln!("[vk gen] all: decode median {:.2} ms ({:.1} t/s); VRAM hit rate {:.4}", med * 1e3, 1.0 / med, hit_rate);
     let prof = eng.profile();
     if !prof.is_empty() {
-        let steps = eng.route_counts.iter().flatten().sum::<u64>() as f64 / (cfg.num_experts_per_tok * cfg.num_hidden_layers) as f64;
+        let steps = sel as f64 / (cfg.num_experts_per_tok * cfg.num_hidden_layers) as f64;
         let tot: f64 = prof.iter().map(|p| p.1).sum();
         eprintln!("[vk gen] GPU {:.2} ms/token (all steps incl. prompt):", tot / steps);
         for (n, ms, c) in &prof {
@@ -556,7 +567,7 @@ fn vk_gen(
     }
     std::fs::write(
         out.join("route-counts.json"),
-        serde_json::to_string(&json!({"tokens": sel / (cfg.num_experts_per_tok * cfg.num_hidden_layers) as u64, "counts": eng.route_counts}))?,
+        serde_json::to_string(&json!({"tokens": sel / (cfg.num_experts_per_tok * cfg.num_hidden_layers) as u64, "counts": route_counts}))?,
     )?;
     std::fs::write(out.join("generations.json"), serde_json::to_string_pretty(&json!({"texts": texts}))?)?;
     Ok(())
@@ -574,20 +585,15 @@ fn vk_forward(
     ctx: usize,
     expert_counts: Option<PathBuf>,
     prefill: bool,
+    stages: Option<String>,
 ) -> Result<()> {
     use std::io::Write;
     let counts = read_counts(expert_counts)?;
     let ck = bespoke_model::Checkpoint::open(&model)?;
     let cfg = bespoke_model::flashnext::Config::load(&model)?;
     let t0 = std::time::Instant::now();
-    let mut eng = bespoke_vulkan::sage::SageEngine::new(&ck, cfg.clone(), &device, (vram_gb * (1u64 << 30) as f64) as usize, ctx, counts)?;
-    eprintln!(
-        "[vk] {} loaded in {:.1}s: experts {} in VRAM, {} in host memory",
-        eng.vk.name,
-        t0.elapsed().as_secs_f64(),
-        eng.expert_vram,
-        eng.expert_host
-    );
+    let mut eng = bespoke_vulkan::sage::SagePipeline::build(&ck, &cfg, &device, (vram_gb * (1u64 << 30) as f64) as usize, ctx, counts, stages.as_deref())?;
+    eprintln!("[vk] loaded in {:.1}s: {}", t0.elapsed().as_secs_f64(), eng.describe());
     let inputs = Inputs::open(&inputs)?;
     std::fs::create_dir_all(&out)?;
     let mut manifest_cases = vec![];
@@ -645,11 +651,12 @@ fn vk_forward(
         }));
         std::fs::write(out.join("manifest.json"), serde_json::to_string_pretty(&json!({"engine": "bespoke vulkan sage", "cases": manifest_cases}))?)?;
     }
-    let sel: u64 = eng.route_counts.iter().flatten().sum();
-    eprintln!("[vk] expert selections {sel}, VRAM hit rate {:.4}", eng.route_hits as f64 / sel.max(1) as f64);
+    let (route_counts, hit_rate) = eng.route_counts();
+    let sel: u64 = route_counts.iter().flatten().sum();
+    eprintln!("[vk] expert selections {sel}, VRAM hit rate {:.4}", hit_rate);
     std::fs::write(
         out.join("route-counts.json"),
-        serde_json::to_string(&json!({"tokens": sel / (cfg.num_experts_per_tok * cfg.num_hidden_layers) as u64, "counts": eng.route_counts}))?,
+        serde_json::to_string(&json!({"tokens": sel / (cfg.num_experts_per_tok * cfg.num_hidden_layers) as u64, "counts": route_counts}))?,
     )?;
     Ok(())
 }
@@ -850,7 +857,7 @@ fn serve(model: PathBuf, ngram: PathBuf, addr: String, name: String, ctx: usize,
 
 #[cfg(feature = "vulkan")]
 struct VkBackend<'a> {
-    eng: bespoke_vulkan::sage::SageEngine<'a>,
+    eng: bespoke_vulkan::sage::SagePipeline<'a>,
 }
 
 #[cfg(feature = "vulkan")]
@@ -863,7 +870,7 @@ impl bespoke_serve::Backend for VkBackend<'_> {
         self.eng.step(token)
     }
     fn tokens(&self) -> &[u32] {
-        &self.eng.tokens
+        self.eng.tokens()
     }
     fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
         // Batched prefill (one submission per layer boundary) wins from a few tokens on.
@@ -896,14 +903,15 @@ fn vk_serve(
     device: String,
     vram_gb: f64,
     expert_counts: Option<PathBuf>,
+    stages: Option<String>,
 ) -> Result<()> {
     let m2 = model.clone();
     let counts = read_counts(expert_counts)?;
     start_server(&model, name, addr, max_tokens, thinking, move |jrx, ready| {
         let ck = bespoke_model::Checkpoint::open(&m2)?;
         let cfg = bespoke_model::flashnext::Config::load(&m2)?;
-        let eng = bespoke_vulkan::sage::SageEngine::new(&ck, cfg, &device, (vram_gb * (1u64 << 30) as f64) as usize, ctx, counts)?;
-        eprintln!("[vk] {}: experts {} in VRAM, {} in host memory", eng.vk.name, eng.expert_vram, eng.expert_host);
+        let eng = bespoke_vulkan::sage::SagePipeline::build(&ck, &cfg, &device, (vram_gb * (1u64 << 30) as f64) as usize, ctx, counts, stages.as_deref())?;
+        eprintln!("[vk] {}", eng.describe());
         let mut backend = VkBackend { eng };
         ready();
         bespoke_serve::server::worker_loop(&mut backend, jrx);

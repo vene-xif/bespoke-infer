@@ -132,6 +132,17 @@ pub struct SageEngine<'a> {
     ids: Slice,
     /// Recurrent-state checkpoints in GTT: (position, tokens up to it, slot). At most `MAX_SNAPSHOTS`, oldest reused.
     snaps: Vec<(usize, Slice)>,
+    pub spec: StageSpec,
+    /// Hidden rows out of a stage without the head (readback).
+    hout: Slice,
+}
+
+/// What a pipeline stage holds.
+#[derive(Clone, Debug)]
+pub struct StageSpec {
+    pub layers: std::ops::Range<usize>,
+    pub embed: bool,
+    pub head: bool,
 }
 
 const MAX_SNAPSHOTS: usize = 4;
@@ -197,8 +208,27 @@ fn desc_bytes(trellis: u64, suh: u64, svh: u64, lin: &Linear, xrow: i32, yrow: i
 
 impl<'a> SageEngine<'a> {
     /// Load `ck` onto the device matching `gpu`. `expert_vram_bytes` caps the experts kept in VRAM; the rest go to GTT.
-    /// `counts[l][e]` (routing frequencies, optional) picks which experts go to VRAM: hottest first, across layers.
+    /// Whole model on one device.
     pub fn new(ck: &'a Checkpoint, cfg: Config, gpu: &str, expert_vram_bytes: usize, max_ctx: usize, counts: Option<Vec<Vec<f64>>>) -> Result<Self> {
+        let all = StageSpec { layers: 0..cfg.num_hidden_layers, embed: true, head: true };
+        Self::new_stage(ck, cfg, gpu, expert_vram_bytes, max_ctx, counts, all)
+    }
+
+    /// One pipeline stage: `spec.layers` of the model, with the embedding and / or the head. `counts[l][e]`
+    /// (routing frequencies over all layers, optional) picks which of the stage's experts go to VRAM: hottest
+    /// first, across its layers.
+    pub fn new_stage(
+        ck: &'a Checkpoint,
+        cfg: Config,
+        gpu: &str,
+        expert_vram_bytes: usize,
+        max_ctx: usize,
+        counts: Option<Vec<Vec<f64>>>,
+        spec: StageSpec,
+    ) -> Result<Self> {
+        ensure!(spec.layers.end <= cfg.num_hidden_layers && !spec.layers.is_empty(), "stage layers {:?}", spec.layers);
+        let nl = spec.layers.len();
+        let counts = counts.map(|c| c[spec.layers.clone()].to_vec());
         ensure!(cfg.is_qwen35(), "SageEngine needs qwen3_5_moe_text, got {}", cfg.model_type);
         ensure!(cfg.num_attention_heads == 8 * cfg.num_key_value_heads, "attention kernel assumes 8 q heads per kv head");
         ensure!(cfg.head_dim == 256 && cfg.linear_key_head_dim == 128 && cfg.linear_value_head_dim == 128, "head dims");
@@ -285,24 +315,24 @@ impl<'a> SageEngine<'a> {
         // resident[l][e]: hottest (layer, expert) pairs by count; without counts, the first n per layer.
         let resident: Vec<Vec<bool>> = match &counts {
             Some(c) => {
-                ensure!(c.len() == cfg.num_hidden_layers && c.iter().all(|r| r.len() == ne), "expert counts shape");
+                ensure!(c.len() == nl && c.iter().all(|r| r.len() == ne), "expert counts shape");
                 let mut all: Vec<(f64, usize, usize)> =
-                    (0..cfg.num_hidden_layers).flat_map(|l| (0..ne).map(move |e| (l, e))).map(|(l, e)| (c[l][e], l, e)).collect();
+                    (0..nl).flat_map(|l| (0..ne).map(move |e| (l, e))).map(|(l, e)| (c[l][e], l, e)).collect();
                 all.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap().then((a.1, a.2).cmp(&(b.1, b.2))));
-                let mut r = vec![vec![false; ne]; cfg.num_hidden_layers];
+                let mut r = vec![vec![false; ne]; nl];
                 for &(_, l, e) in all.iter().take(n_vram) {
                     r[l][e] = true;
                 }
                 r
             }
             None => {
-                let per = (n_vram / cfg.num_hidden_layers).min(ne);
-                (0..cfg.num_hidden_layers).map(|_| (0..ne).map(|e| e < per).collect()).collect()
+                let per = (n_vram / nl).min(ne);
+                (0..nl).map(|_| (0..ne).map(|e| e < per).collect()).collect()
             }
         };
         let mut layers = vec![];
         let (mut expert_vram, mut expert_host) = (0, 0);
-        for l in 0..cfg.num_hidden_layers {
+        for (li, l) in spec.layers.clone().enumerate() {
             let lp = format!("{P}.layers.{l}");
             let in_norm = f32_dev(&mut dev, &vk, &format!("{lp}.input_layernorm.weight"))?;
             let post_norm = f32_dev(&mut dev, &vk, &format!("{lp}.post_attention_layernorm.weight"))?;
@@ -359,7 +389,7 @@ impl<'a> SageEngine<'a> {
             let tmpl = dev.alloc(&vk, (ne + 1) * 3 * DESC_BYTES)?;
             for e in 0..=ne {
                 let ep = if e < ne { format!("{mp}.experts.{e}") } else { format!("{mp}.shared_expert") };
-                let in_vram = e == ne || resident[l][e];
+                let in_vram = e == ne || resident[li][e];
                 let arena = if in_vram { &mut dev } else { &mut host };
                 for (j, proj) in ["gate_proj", "up_proj", "down_proj"].iter().enumerate() {
                     let d = lin_up(arena, &vk, &format!("{ep}.{proj}"), 0, 0)?;
@@ -373,13 +403,23 @@ impl<'a> SageEngine<'a> {
             eprintln!("[sage] layer {l} loaded (vram {:.2} GiB, host {:.2} GiB)", dev.used() as f64 / (1u64 << 30) as f64, host.used() as f64 / (1u64 << 30) as f64);
         }
         let final_norm = f32_dev(&mut dev, &vk, &format!("{P}.norm.weight"))?;
-        let et = ck.tensor(&format!("{P}.embed_tokens.weight"))?;
-        ensure!(et.dtype() == safetensors::Dtype::BF16 && et.shape() == [cfg.vocab_size, hid], "embedding {:?} {:?}", et.dtype(), et.shape());
-        let embed = host.alloc(&vk, et.data().len())?;
-        embed.write_bytes(0, et.data());
+        let embed = if spec.embed {
+            let et = ck.tensor(&format!("{P}.embed_tokens.weight"))?;
+            ensure!(et.dtype() == safetensors::Dtype::BF16 && et.shape() == [cfg.vocab_size, hid], "embedding {:?} {:?}", et.dtype(), et.shape());
+            let embed = host.alloc(&vk, et.data().len())?;
+            embed.write_bytes(0, et.data());
+            embed
+        } else {
+            host.alloc(&vk, 16)?
+        };
         let ids = dev.alloc(&vk, 4 * 4096)?;
-        let hd_ = lin_up(&mut dev, &vk, "lm_head", 0, 0)?;
-        let head = batch(&mut dev, &vk, &[(hd_, hid, cfg.vocab_size)])?;
+        let head = if spec.head {
+            let hd_ = lin_up(&mut dev, &vk, "lm_head", 0, 0)?;
+            batch(&mut dev, &vk, &[(hd_, hid, cfg.vocab_size)])?
+        } else {
+            Batch { desc: 0, n: 0, k_max: 0, n_max: 0 }
+        };
+        let hout = rb.alloc(&vk, 4096 * hid * 4)?;
 
         let f = |dev: &mut Arena, n: usize| dev.alloc(&vk, n * 4);
         let ych = (2 * kd + vd).max(nh * 2 * hd);
@@ -421,15 +461,23 @@ impl<'a> SageEngine<'a> {
             tokens: vec![],
             expert_vram,
             expert_host,
-            route_counts: vec![vec![0; ne]; cfg.num_hidden_layers],
+            route_counts: vec![vec![0; ne]; nl],
             route_hits: 0,
             resident,
             pf: None,
             embed,
             ids,
             snaps: vec![],
+            spec,
+            hout,
         };
         Ok(e)
+    }
+
+    /// Record a copy of `n` floats (u32 words) src → dst.
+    fn copy_rows(&mut self, src: u64, dst: u64, n: usize) {
+        let groups = (n as u32).div_ceil(256);
+        self.rec.dispatch(&self.vk, &self.pipes.copy, &Push::new().ptr(src).ptr(dst).u(n as u32), (groups.min(65535), groups.div_ceil(65535), 1));
     }
 
     /// Recurrent state (conv + GDN state of every linear-attention layer) as (address, bytes) pieces.
@@ -573,6 +621,12 @@ impl<'a> SageEngine<'a> {
 
     /// Consume `token` at the next position; return the logits for the following one.
     pub fn step(&mut self, token: u32) -> Result<Vec<f32>> {
+        self.step_stage(token, None)
+    }
+
+    /// One decode step of this stage: input = the embedding of `token` (first stage) or `hidden` from the previous
+    /// stage; output = logits (last stage) or the hidden state.
+    pub fn step_stage(&mut self, token: u32, hidden: Option<&[f32]>) -> Result<Vec<f32>> {
         let pos = self.tokens.len();
         ensure!(pos < self.max_ctx, "context full ({})", self.max_ctx);
         let c = self.cfg.clone();
@@ -595,8 +649,14 @@ impl<'a> SageEngine<'a> {
         let (nh, nkv, hd) = (c.num_attention_heads, c.num_key_value_heads, c.head_dim);
         let ych = (2 * kd + vd).max(nh * 2 * hd);
         let (ne, k, inter) = (c.num_experts, c.num_experts_per_tok, c.moe_intermediate_size);
+        if !self.spec.embed {
+            let x = hidden.ok_or_else(|| anyhow::anyhow!("stage without embedding needs the hidden input"))?;
+            self.h.write(0, &x[..hid]);
+        }
         self.rec.begin(&self.vk)?;
-        self.rec.dispatch(&self.vk, &self.pipes.embed, &Push::new().ptr(self.embed.addr).ptr(self.ids.addr).ptr(self.h.addr).i(hid as i32), ((hid / 256) as u32, 1, 1));
+        if self.spec.embed {
+            self.rec.dispatch(&self.vk, &self.pipes.embed, &Push::new().ptr(self.embed.addr).ptr(self.ids.addr).ptr(self.h.addr).i(hid as i32), ((hid / 256) as u32, 1, 1));
+        }
         for l in 0..self.layers.len() {
             let (in_norm, post_norm, router_w, tmpl) = {
                 let ly = &self.layers[l];
@@ -715,7 +775,11 @@ impl<'a> SageEngine<'a> {
             self.exl3("gemv_moe_dn", dn, In { x: self.act.addr, stride: inter, norm: None }, Out::Moe { h, wts: self.wts.addr, sg, k });
         }
         let (h, xn, fnorm, head) = (self.h.addr, self.xn.addr, self.final_norm.addr, self.head);
-        self.exl3("gemv_head", head, In { x: h, stride: hid, norm: Some((fnorm, xn)) }, Out::Write { y: self.logits.addr, stride: c.vocab_size });
+        if self.spec.head {
+            self.exl3("gemv_head", head, In { x: h, stride: hid, norm: Some((fnorm, xn)) }, Out::Write { y: self.logits.addr, stride: c.vocab_size });
+        } else {
+            self.copy_rows(h, self.hout.addr, hid);
+        }
         self.rec.run(&self.vk)?;
         self.tokens.push(token);
         let ids: Vec<i32> = self.idx.read(0, 16 * self.layers.len());
@@ -724,6 +788,9 @@ impl<'a> SageEngine<'a> {
                 self.route_counts[l][e as usize] += 1;
                 self.route_hits += self.resident[l][e as usize] as u64;
             }
+        }
+        if !self.spec.head {
+            return Ok(self.hout.read::<f32>(0, hid));
         }
         Ok(self.logits.read::<f32>(0, c.vocab_size))
     }
@@ -779,12 +846,37 @@ impl<'a> SageEngine<'a> {
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
         ensure!(!tokens.is_empty(), "empty prefill");
         ensure!(self.tokens.len() + tokens.len() <= self.max_ctx, "context full ({})", self.max_ctx);
-        let u: usize = std::env::var("BESPOKE_UBATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(256);
-        self.pf_bufs(u)?;
+        let u = Self::ubatch();
+        let mut out = vec![];
         for chunk in tokens.chunks(u) {
-            self.prefill_ubatch(chunk)?;
+            out = self.prefill_stage(chunk, None)?;
         }
-        Ok(self.logits.read::<f32>(0, self.cfg.vocab_size))
+        Ok(out)
+    }
+
+    /// Micro-batch size of the batched prefill (`BESPOKE_UBATCH`, default 256).
+    pub fn ubatch() -> usize {
+        std::env::var("BESPOKE_UBATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(256).min(4096)
+    }
+
+    /// One prefill micro-batch of this stage (`toks.len() <= ubatch()`): input = embeddings (first stage) or the
+    /// previous stage's hidden rows; output = logits after the last token (last stage) or the hidden rows.
+    pub fn prefill_stage(&mut self, toks: &[u32], hidden: Option<&[f32]>) -> Result<Vec<f32>> {
+        let u = Self::ubatch();
+        ensure!(!toks.is_empty() && toks.len() <= u, "prefill chunk of {} (ubatch {u})", toks.len());
+        ensure!(self.tokens.len() + toks.len() <= self.max_ctx, "context full ({})", self.max_ctx);
+        self.pf_bufs(u)?;
+        let hid = self.cfg.hidden_size;
+        if !self.spec.embed {
+            let x = hidden.ok_or_else(|| anyhow::anyhow!("stage without embedding needs the hidden input"))?;
+            self.pf.as_ref().unwrap().h.write(0, &x[..toks.len() * hid]);
+        }
+        self.prefill_ubatch(toks)?;
+        if self.spec.head {
+            Ok(self.logits.read::<f32>(0, self.cfg.vocab_size))
+        } else {
+            Ok(self.hout.read::<f32>(0, toks.len() * hid))
+        }
     }
 
     fn prefill_ubatch(&mut self, toks: &[u32]) -> Result<()> {
@@ -838,7 +930,7 @@ impl<'a> SageEngine<'a> {
         for l in 0..=n_layers {
             let t_l = std::time::Instant::now();
             self.rec.begin(&self.vk)?;
-            if l == 0 {
+            if l == 0 && self.spec.embed {
                 self.rec.dispatch(&self.vk, &self.pipes.embed, &Push::new().ptr(self.embed.addr).ptr(self.ids.addr).ptr(pf.h.addr).i(hid as i32), ((hid / 256) as u32, t_n as u32, 1));
             }
             maps.clear();
@@ -968,10 +1060,14 @@ impl<'a> SageEngine<'a> {
                 rec.tag = None;
             }
             if l == n_layers {
-                // Final norm + head on the last row (decode path).
-                let head = self.head;
-                let (fnorm, xn) = (self.final_norm.addr, self.xn.addr);
-                self.exl3("gemv_head", head, In { x: fl(&pf.h, (t_n - 1) * hid), stride: hid, norm: Some((fnorm, xn)) }, Out::Write { y: self.logits.addr, stride: c.vocab_size });
+                if self.spec.head {
+                    // Final norm + head on the last row (decode path).
+                    let head = self.head;
+                    let (fnorm, xn) = (self.final_norm.addr, self.xn.addr);
+                    self.exl3("gemv_head", head, In { x: fl(&pf.h, (t_n - 1) * hid), stride: hid, norm: Some((fnorm, xn)) }, Out::Write { y: self.logits.addr, stride: c.vocab_size });
+                } else {
+                    self.copy_rows(pf.h.addr, self.hout.addr, t_n * hid);
+                }
             } else {
                 // ---- mixer of layer l
                 let in_norm = self.layers[l].in_norm.addr;
@@ -1061,6 +1157,125 @@ impl<'a> SageEngine<'a> {
 
     pub fn dispatches(&self) -> usize {
         self.rec.dispatches
+    }
+}
+
+/// Stages on several devices run one after the other per token / micro-batch, passing the hidden state through the
+/// host (one hand-off per stage boundary).
+pub struct SagePipeline<'a> {
+    pub stages: Vec<SageEngine<'a>>,
+}
+
+impl<'a> SagePipeline<'a> {
+    /// Build from "device:l0-l1:expert_gib" specs (comma-separated), or one stage on `device` holding everything.
+    pub fn build(
+        ck: &'a Checkpoint,
+        cfg: &Config,
+        device: &str,
+        expert_vram_bytes: usize,
+        max_ctx: usize,
+        counts: Option<Vec<Vec<f64>>>,
+        stages: Option<&str>,
+    ) -> Result<Self> {
+        let Some(spec) = stages else {
+            return Ok(SagePipeline { stages: vec![SageEngine::new(ck, cfg.clone(), device, expert_vram_bytes, max_ctx, counts)?] });
+        };
+        let parts: Vec<&str> = spec.split(',').collect();
+        let mut out = vec![];
+        let mut next = 0;
+        for (i, part) in parts.iter().enumerate() {
+            let f: Vec<&str> = part.split(':').collect();
+            ensure!(f.len() == 3, "stage spec {part:?}: want device:l0-l1:expert_gib");
+            let (a, b) = f[1].split_once('-').ok_or_else(|| anyhow::anyhow!("layers {:?}: want l0-l1", f[1]))?;
+            let (a, b): (usize, usize) = (a.parse()?, b.parse()?);
+            ensure!(a == next, "stage {i} starts at layer {a}, expected {next}");
+            next = b;
+            let gib: f64 = f[2].parse()?;
+            let sp = StageSpec { layers: a..b, embed: i == 0, head: i + 1 == parts.len() };
+            out.push(SageEngine::new_stage(ck, cfg.clone(), f[0], (gib * (1u64 << 30) as f64) as usize, max_ctx, counts.clone(), sp)?);
+        }
+        ensure!(next == cfg.num_hidden_layers, "stages cover layers 0..{next} of {}", cfg.num_hidden_layers);
+        Ok(SagePipeline { stages: out })
+    }
+
+    pub fn describe(&self) -> String {
+        self.stages
+            .iter()
+            .map(|s| format!("{} layers {:?}: experts {} VRAM / {} host", s.vk.name, s.spec.layers, s.expert_vram, s.expert_host))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
+    pub fn dispatches(&self) -> usize {
+        self.stages.iter().map(|s| s.dispatches()).sum()
+    }
+
+    /// Routing counts of all layers (stages concatenated) and the VRAM hit rate.
+    pub fn route_counts(&self) -> (Vec<Vec<u64>>, f64) {
+        let c: Vec<Vec<u64>> = self.stages.iter().flat_map(|s| s.route_counts.clone()).collect();
+        let sel: u64 = c.iter().flatten().sum();
+        let hits: u64 = self.stages.iter().map(|s| s.route_hits).sum();
+        (c, hits as f64 / sel.max(1) as f64)
+    }
+
+    pub fn profile(&self) -> Vec<(&'static str, f64, usize)> {
+        let mut m: std::collections::BTreeMap<&'static str, (f64, usize)> = Default::default();
+        for s in &self.stages {
+            for (n, ms, c) in s.profile() {
+                let e = m.entry(n).or_default();
+                e.0 += ms;
+                e.1 += c;
+            }
+        }
+        let mut v: Vec<_> = m.into_iter().map(|(n, (ms, c))| (n, ms, c)).collect();
+        v.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+        v
+    }
+
+    pub fn tokens(&self) -> &[u32] {
+        &self.stages[0].tokens
+    }
+
+    pub fn reset(&mut self) {
+        for s in &mut self.stages {
+            s.reset();
+        }
+    }
+
+    pub fn step(&mut self, token: u32) -> Result<Vec<f32>> {
+        let mut x = self.stages[0].step_stage(token, None)?;
+        for s in &mut self.stages[1..] {
+            x = s.step_stage(token, Some(&x))?;
+        }
+        Ok(x)
+    }
+
+    pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        let mut out = vec![];
+        for chunk in tokens.chunks(SageEngine::ubatch()) {
+            let mut x = self.stages[0].prefill_stage(chunk, None)?;
+            for s in &mut self.stages[1..] {
+                x = s.prefill_stage(chunk, Some(&x))?;
+            }
+            out = x;
+        }
+        Ok(out)
+    }
+
+    pub fn snapshot(&mut self) -> Result<()> {
+        for s in &mut self.stages {
+            s.snapshot()?;
+        }
+        Ok(())
+    }
+
+    pub fn restore(&mut self, prompt: &[u32], max_pos: usize) -> Result<usize> {
+        let p = self.stages[0].restore(prompt, max_pos)?;
+        for s in &mut self.stages[1..] {
+            let q = s.restore(prompt, p)?;
+            ensure!(q == p, "stages restored to different positions ({p} vs {q})");
+        }
+        Ok(p)
     }
 }
 
