@@ -1,0 +1,55 @@
+#version 450
+// EXL3 reconstruct (plain reference shader): inner weight W^ [k, n] as f16 bits from trellis [k/16, n/16, words].
+// Ported from exllamav3 (MIT, turboderp): codebook.cuh, exl3_dq.cuh, reconstruct.cu. Same math as the CUDA kernel
+// exl3_reconstruct; f16 arithmetic natively (float16_t), so rounding matches __hadd / __hfma.
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_16bit_storage : require
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer Trellis { uint tw[]; };  // u16 pairs viewed as u32 (little-endian)
+layout(std430, binding = 1) writeonly buffer Out { uint16_t ow[]; };
+layout(push_constant) uniform P { int k; int n; int words; int ka; int half_k; int cb; } pc;
+
+float16_t decode_state(uint x, int cb)
+{
+    if (cb == 2) {
+        x *= 0x83DCD12Du;
+        uint sum = 0x6400u + (x & 0xffu) + ((x >> 8) & 0xffu) + ((x >> 16) & 0xffu) + (x >> 24);
+        float16_t h = uint16BitsToFloat16(uint16_t(sum));
+        return fma(h, uint16BitsToFloat16(uint16_t(0x1eee)), uint16BitsToFloat16(uint16_t(0xc931)));
+    }
+    if (cb == 1) x *= 0xCBAC1FEDu; else { x *= 89226354u; x += 64248484u; }
+    x = (x & 0x8fff8fffu) ^ 0x3b603b60u;
+    return uint16BitsToFloat16(uint16_t(x & 0xffffu)) + uint16BitsToFloat16(uint16_t(x >> 16));
+}
+
+int end_bit(int p) {
+    if (pc.half_k == 0) return (p + 1) * pc.ka;
+    int bits2 = 2 * pc.ka + 1;
+    return (p & 1) != 0 ? ((p + 1) >> 1) * bits2 : (p >> 1) * bits2 + pc.ka;
+}
+
+int perm_cell(int p) {
+    int t = p >> 3, j = p & 7;
+    int r = (t & 3) * 2 + ((j & 1) != 0 ? 1 : 0) + ((j & 2) != 0 ? 8 : 0);
+    int c = (t >> 2) + ((j & 4) != 0 ? 8 : 0);
+    return r * 16 + c;
+}
+
+void main() {
+    int tiles_n = pc.n / 16;
+    int tile = int(gl_WorkGroupID.x);
+    int kt = tile / tiles_n, nt = tile % tiles_n;
+    int base = tile * (pc.words / 2);  // u32 offset of this tile
+    int p = int(gl_LocalInvocationID.x);
+    int total = pc.words * 16, nwords = pc.words / 2;
+    int end = end_bit(p) % total;
+    int start = (end + total - 16) % total;
+    int i = start >> 5, i2 = (i + 1) % nwords;
+    uint64_t merged = (uint64_t(tw[base + i]) << 32) | uint64_t(tw[base + i2]);
+    uint w = uint(merged >> uint(48 - (start & 31))) & 0xffffu;
+    int cell = perm_cell(p);
+    int r = cell >> 4, c = cell & 15;
+    ow[(kt * 16 + r) * pc.n + nt * 16 + c] = float16BitsToUint16(decode_state(w, pc.cb));
+}

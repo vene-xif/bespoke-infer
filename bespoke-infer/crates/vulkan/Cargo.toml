@@ -1,0 +1,12 @@
+[package]
+name = "bespoke-vulkan"
+description = "Vulkan runtime and compute shaders for Bespoke-Infer (cherry: RX 6900 XT, aux1: 2x RX 580)"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ash = "0.38"
+bespoke-exl3 = { path = "../exl3" }
+half.workspace = true

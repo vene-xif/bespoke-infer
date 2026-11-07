@@ -110,6 +110,17 @@ enum Cmd {
         #[arg(long, value_delimiter = ',')]
         cases: Vec<String>,
     },
+    /// Vulkan kernel checks against the CPU reference (needs `--features vulkan`).
+    #[cfg(feature = "vulkan")]
+    VkCheck {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long, value_delimiter = ',')]
+        tensors: Vec<String>,
+        /// Device name filter.
+        #[arg(long, default_value = "6900")]
+        device: String,
+    },
     /// EXL3 tools.
     Exl3 {
         #[command(subcommand)]
@@ -156,6 +167,23 @@ enum Eval {
 fn main() -> Result<()> {
     match Cli::parse().cmd {
         Cmd::Exl3 { what: Exl3::Compare { a, b, tensor } } => exl3_compare(a, b, tensor),
+        #[cfg(feature = "vulkan")]
+        Cmd::VkCheck { model, tensors, device } => {
+            let ck = bespoke_model::Checkpoint::open(&model)?;
+            let vk = bespoke_vulkan::Vk::new(&device)?;
+            let k = vk.kernel(bespoke_vulkan::spirv::EXL3_RECONSTRUCT, 2, 24)?;
+            println!("device: {}", vk.name);
+            for t in &tensors {
+                let lin = ck.exl3(t)?;
+                let cpu = lin.inner_weight_lut(&bespoke_exl3::Lut::new(lin.codebook));
+                let t0 = std::time::Instant::now();
+                let gpu = vk.exl3_reconstruct(&k, &lin)?;
+                let dt = t0.elapsed().as_secs_f64();
+                let bad = cpu.iter().zip(&gpu).filter(|(a, b)| a.to_bits() != **b).count();
+                println!("{t}: [{}x{}] K={} mismatches {bad}/{} ({:.1} ms)", lin.in_features, lin.out_features, lin.bits.as_f32(), cpu.len(), dt * 1e3);
+            }
+            Ok(())
+        }
         #[cfg(feature = "cuda")]
         Cmd::CudaCheck { model, tensors } => cuda_check(model, tensors),
         #[cfg(feature = "cuda")]
