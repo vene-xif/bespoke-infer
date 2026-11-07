@@ -1114,6 +1114,109 @@ extern "C" __global__ void attn_rows2(const float* __restrict__ q, const float* 
         }
 }
 
+// attn_rows2 with the scores on tensor cores (Q as A fragments, K rows as B; f16 inputs, f32 accumulation).
+extern "C" __global__ void attn_rows3(const float* __restrict__ q, const float* __restrict__ gate, const half* __restrict__ kcache,
+                                      const half* __restrict__ vcache, const int* __restrict__ sel, int sel_stride, const int* __restrict__ n_sel,
+                                      float* __restrict__ out, int nh, int nkv, int hd, int p0, float scale)
+{
+    const int CH = 64;
+    __shared__ float sc[AG][CH];
+    __shared__ int keys[CH];
+    __shared__ float mrun[AG], lrun[AG], fac[AG];
+    int t = blockIdx.x, kh = blockIdx.y, tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
+    int G = nh / nkv;
+    int n = sel ? n_sel[t] : p0 + t + 1;
+    // Q (G <= 12 heads, padded to 16 rows) as mma A fragments over hd = 256 (16 k-steps), f16.
+    int q4 = lane & 3, gid = lane >> 2;
+    uint32_t qf[16][4];
+#pragma unroll
+    for (int kk = 0; kk < 16; ++kk)
+    {
+        int d0 = kk * 16 + 2 * q4;
+        auto ld = [&](int g, int d) -> uint32_t {
+            if (g >= G) return 0u;
+            const float* qp = q + ((size_t) t * nh + kh * G + g) * hd + d;
+            half2 v = __floats2half2_rn(qp[0], qp[1]);
+            return *reinterpret_cast<uint32_t*>(&v);
+        };
+        qf[kk][0] = ld(gid, d0);
+        qf[kk][1] = ld(gid + 8, d0);
+        qf[kk][2] = ld(gid, d0 + 8);
+        qf[kk][3] = ld(gid + 8, d0 + 8);
+    }
+    if (tid < AG) { mrun[tid] = -FLT_MAX; lrun[tid] = 0.f; }
+    float acc[AG];
+#pragma unroll
+    for (int g = 0; g < AG; ++g) acc[g] = 0.f;
+    __syncthreads();
+    for (int k0 = 0; k0 < n; k0 += CH)
+    {
+        if (tid < CH) keys[tid] = k0 + tid < n ? (sel ? sel[(size_t) t * sel_stride + k0 + tid] : k0 + tid) : -1;
+        __syncthreads();
+        {
+            // Scores of this warp's 8 keys for all heads: 16 mma over hd (B = K rows, key = column gid).
+            int kl = w * 8 + gid, j = keys[kl];
+            const half* kp = kcache + ((size_t) (j >= 0 ? j : 0) * nkv + kh) * hd;
+            float cc[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+            for (int kk = 0; kk < 16; ++kk)
+            {
+                uint32_t b0 = j >= 0 ? *(const uint32_t*) (kp + kk * 16 + 2 * q4) : 0u;
+                uint32_t b1 = j >= 0 ? *(const uint32_t*) (kp + kk * 16 + 8 + 2 * q4) : 0u;
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                             : "+f"(cc[0]), "+f"(cc[1]), "+f"(cc[2]), "+f"(cc[3])
+                             : "r"(qf[kk][0]), "r"(qf[kk][1]), "r"(qf[kk][2]), "r"(qf[kk][3]), "r"(b0), "r"(b1));
+            }
+            // c: (head gid, key 2q4), (gid, 2q4+1), (gid+8, 2q4), (gid+8, 2q4+1) of this warp's 8 keys.
+            int k0l = w * 8 + 2 * q4;
+            bool v0 = keys[k0l] >= 0, v1 = keys[k0l + 1] >= 0;
+            if (gid < G) { sc[gid][k0l] = v0 ? cc[0] * scale : -FLT_MAX; sc[gid][k0l + 1] = v1 ? cc[1] * scale : -FLT_MAX; }
+            if (gid + 8 < G) { sc[gid + 8][k0l] = v0 ? cc[2] * scale : -FLT_MAX; sc[gid + 8][k0l + 1] = v1 ? cc[3] * scale : -FLT_MAX; }
+        }
+        __syncthreads();
+        // Online softmax per head: warp w handles heads w, w + 8 (2 keys per lane).
+        for (int g = w; g < G; g += 8)
+        {
+            float a = sc[g][lane], b = sc[g][lane + 32];
+            float mc = fmaxf(a, b);
+            for (int o = 16; o > 0; o >>= 1) mc = fmaxf(mc, __shfl_xor_sync(0xffffffff, mc, o));
+            float mo = mrun[g], M = fmaxf(mo, mc);
+            float ea = keys[lane] >= 0 ? expf(a - M) : 0.f, eb = keys[lane + 32] >= 0 ? expf(b - M) : 0.f;
+            float l = ea + eb;
+            for (int o = 16; o > 0; o >>= 1) l += __shfl_xor_sync(0xffffffff, l, o);
+            sc[g][lane] = ea;
+            sc[g][lane + 32] = eb;
+            if (lane == 0)
+            {
+                float f = expf(mo - M);
+                fac[g] = f;
+                lrun[g] = lrun[g] * f + l;
+                mrun[g] = M;
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int g = 0; g < AG; ++g)
+            if (g < G) acc[g] *= fac[g];
+        int nk = min(CH, n - k0);
+        for (int i = 0; i < nk; ++i)
+        {
+            float v = __half2float(vcache[((size_t) keys[i] * nkv + kh) * hd + tid]);
+#pragma unroll
+            for (int g = 0; g < AG; ++g)
+                if (g < G) acc[g] += sc[g][i] * v;
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int g = 0; g < AG; ++g)
+        if (g < G)
+        {
+            size_t o = ((size_t) t * nh + kh * G + g) * hd + tid;
+            out[o] = acc[g] / lrun[g] * sigm(gate[o]);
+        }
+}
+
 // out[t, i] += sum over the token's ranks whose assignment row lies in [r0, r1) (rank order) of w * ydc[row - r0, i].
 extern "C" __global__ void moe_combine_chunk(const float* __restrict__ ydc, const int* __restrict__ slot, const float* __restrict__ w,
                                              float* __restrict__ out, int k, int h, int T, int r0, int r1)

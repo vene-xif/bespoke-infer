@@ -74,7 +74,7 @@ impl PrefillKernels {
             dense_f32: f("dense_gemm_f32")?,
             dense2: f("dense_gemm2")?,
             gdn2: f("gdn_seq2")?,
-            attn2: f("attn_rows2")?,
+            attn2: f(if std::env::var("BESPOKE_PF_ATTN").as_deref() == Ok("2") { "attn_rows2" } else { "attn_rows3" })?,
             gdn_norm: f("gdn_norm_rows")?,
             dense_reduce: f("dense_reduce")?,
             hc_mix: f("hc_mix_rows")?,
