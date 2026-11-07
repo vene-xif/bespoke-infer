@@ -566,3 +566,15 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   groups or int8 for the down / inject matrices only hold the mixed-case KL within ~3 %.
 - **Also measured:** server `--ctx 16384` vs 32,768 frees ~0.55 GB (+231 slots): W1 decode +3–4 %, prefill 1,241–1,318
   t/s. Demand-grown KV would give that without a context cap (not built yet).
+
+## L-035 · Demand-grown attention KV; prefill pass fitted to free VRAM
+
+- **Date:** 2026-11-07
+- **Change:** (1) attention K / V and indexer keys are allocated for `kv_cap` positions (BESPOKE_KV_INIT, default
+  16,384) and grown on demand (`ensure_kv`: doubling, capped at max_ctx; elastic slots released first, contents
+  copied, captured graphs dropped). A large --ctx no longer costs expert-cache VRAM up front (32k → 16k initial:
+  +231 slots, W1 decode +3–4 %). (2) The pass length is fitted to free VRAM (~80 KB per token + 600 MB reserve,
+  mempool spare counted) instead of a fixed 16,384 (an 18.5k prompt OOMed after the KV grew).
+- **Result:** 8,194-token prompt 1,259 t/s (one pass); 18,491 tokens 1,264 t/s (passes 11,172 + 7,319, KV grown
+  16,384 → 18,500). Speculative identity 100/100 on 2 cases.
+- **Verdict:** ADOPTED.
