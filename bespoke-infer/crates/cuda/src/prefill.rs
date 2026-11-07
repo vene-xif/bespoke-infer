@@ -457,6 +457,7 @@ impl<'a> Engine<'a> {
         }
         self.pos += t;
         let lg = s.clone_dtoh(&self.logits_m_dev.slice(0..t * c.vocab_size))?;
+        self.cache_update_main()?;
         Ok(lg.chunks(c.vocab_size).map(|r| r.to_vec()).collect())
     }
 

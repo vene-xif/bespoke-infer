@@ -1023,26 +1023,7 @@ impl<'a> Engine<'a> {
         self.pos += 1;
         let out = s.clone_dtoh(&self.logits_dev)?;
         self.mark("head")?;
-        let nr = c.num_experts_per_tok;
-        // Between tokens: routing record -> cache admissions (async copies) -> residency table for the next token.
-        let nr = c.num_experts_per_tok;
-        let routes_flat = s.clone_dtoh(&self.route_idx)?;
-        let mut routes: Vec<Vec<i32>> = routes_flat.chunks(nr).map(|c| c.to_vec()).collect();
-        // The MTP layer (if any) did not run in this step: its routing slot is stale.
-        for r in routes.iter_mut().skip(c.num_hidden_layers) {
-            r.clear();
-        }
-        let recs = s.clone_dtoh(&self.stage_rec)?;
-        let staged: HashMap<(usize, usize), usize> = recs
-            .iter()
-            .enumerate()
-            .filter(|(i, r)| **r >= 0 && i / nr < c.num_hidden_layers)
-            .map(|(i, r)| ((i / nr, routes_flat[i] as usize), *r as usize))
-            .collect();
-        use cudarc::driver::DevicePtr;
-        let stage_dev = self.stage.device_ptr(&s).0;
-        self.cache.update(self.gpu, self.store, &routes, self.pos, &mut self.resid_host, &staged, stage_dev)?;
-        s.memcpy_htod(&self.resid_host, &mut self.resid_dev)?;
+        self.cache_update_main()?;
         self.mark("cache_update")?;
         Ok(out)
     }
@@ -1175,6 +1156,32 @@ impl<'a> Engine<'a> {
         let (mixed, _) = self.gated_residual(&format!("{P}.hyper_connection_mixer"), &hs, false)?;
         let logits = self.lin("lm_head", &mixed)?;
         s.memcpy_dtod(&logits, &mut self.logits_dev)?;
+        Ok(())
+    }
+
+    /// Between tokens: routing record of the main layers -> cache admissions (async copies) -> residency table for
+    /// the next token. (Multi-row steps record the last row's routing per layer.)
+    pub(crate) fn cache_update_main(&mut self) -> Result<()> {
+        let c = self.cfg.clone();
+        let s = self.gpu.stream.clone();
+        let nr = c.num_experts_per_tok;
+        let routes_flat = s.clone_dtoh(&self.route_idx)?;
+        let mut routes: Vec<Vec<i32>> = routes_flat.chunks(nr).map(|c| c.to_vec()).collect();
+        // The MTP layer (if any) did not run in this step: its routing slot is stale.
+        for r in routes.iter_mut().skip(c.num_hidden_layers) {
+            r.clear();
+        }
+        let recs = s.clone_dtoh(&self.stage_rec)?;
+        let staged: HashMap<(usize, usize), usize> = recs
+            .iter()
+            .enumerate()
+            .filter(|(i, r)| **r >= 0 && i / nr < c.num_hidden_layers)
+            .map(|(i, r)| ((i / nr, routes_flat[i] as usize), *r as usize))
+            .collect();
+        use cudarc::driver::DevicePtr;
+        let stage_dev = self.stage.device_ptr(&s).0;
+        self.cache.update(self.gpu, self.store, &routes, self.pos, &mut self.resid_host, &staged, stage_dev)?;
+        s.memcpy_htod(&self.resid_host, &mut self.resid_dev)?;
         Ok(())
     }
 
