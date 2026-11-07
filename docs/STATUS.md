@@ -34,8 +34,8 @@ The owner's re-baseline of Strata on the official model is in (`vene:/mnt/chonke
 - **Prefill (8k-token prompt, gpu-forward): 406 → ~1,230 t/s** this evening (attention scores on tensor cores, L-032) (whole-prompt passes, tensor-core GEMMs
   that decode EXL3 tiles straight into mma fragments, dense f16 GEMM v3, an expert pool filled during the mixers;
   cuda LOG L-027, L-028).
-- **W1, latest (owner's harness, server --ctx 65536, speculative sampling):** prefill 1,088–1,207 t/s (mean ~1,140;
-  Strata ~1,260), decode 55.3–66.7 t/s (mean ~60.8; Strata ~89), draft acceptance 0.74–0.81 (Strata ~0.77).
+- **W1, latest (owner's harness, server --ctx 65536, speculative sampling, n-gram read-ahead):** prefill
+  1,091–1,174 t/s (mean ~1,127; Strata ~1,260), decode 53.1–73.3 t/s (mean ~61.2; Strata ~89), acceptance 0.70–0.82.
   Prefill ~10 % short, decode ~1.46× short (miss-bound, see below).
 - **W2 pass 1 (12 fresh 6–7.6k prompts, 512 tokens):** prefill ~647 t/s (Strata ~1,220) — 5–6.5 s per prompt of cold
   n-gram reads through ntfs-3g, see Requests; decode ~55.5 t/s (Strata ~83.3).
