@@ -675,11 +675,14 @@ extern "C" __global__ void batch_gemv2(const Exl3Desc* __restrict__ desc, const 
 // Build layer l's MoE descriptor tables from the routing just computed: a resident expert points into its VRAM slot
 // (store descriptor re-based), a non-resident one keeps the store descriptor (zero-copy reads of pinned host memory).
 // gu: [gate x nr, shared gate, up x nr, shared up]; dn: [down x nr, shared down]. One thread per entry (nr + 1).
+// Misses get a staging slot (stage_ctr, up to n_stage) and are copied there by moe_stage; stage_rec[t] records it
+// (-1: zero-copy fallback, -2: resident).
 extern "C" __global__ void moe_build_desc(const int* __restrict__ idx, const int* __restrict__ resid,
                                           const Exl3Desc* __restrict__ sdesc, const unsigned long long* __restrict__ range_off,
                                           unsigned long long store_dev, unsigned long long pool_dev, unsigned long long slot_bytes,
                                           const Exl3Desc* __restrict__ shared3, int l, int n_exp, int nr,
-                                          Exl3Desc* __restrict__ gu, Exl3Desc* __restrict__ dn)
+                                          Exl3Desc* __restrict__ gu, Exl3Desc* __restrict__ dn,
+                                          int* __restrict__ stage_ctr, int n_stage, unsigned long long stage_dev, int* __restrict__ stage_rec)
 {
     int t = threadIdx.x;
     if (t > nr) return;
@@ -690,9 +693,17 @@ extern "C" __global__ void moe_build_desc(const int* __restrict__ idx, const int
         size_t key = (size_t) l * n_exp + e;
         g = sdesc[key * 3]; u = sdesc[key * 3 + 1]; d = sdesc[key * 3 + 2];
         int slot = resid[key];
-        if (slot >= 0)
+        unsigned long long to = 0;
+        if (slot >= 0) { to = pool_dev + (unsigned long long) slot * slot_bytes; stage_rec[t] = -2; }
+        else
         {
-            unsigned long long from = store_dev + range_off[key], to = pool_dev + (unsigned long long) slot * slot_bytes;
+            int ss = atomicAdd(stage_ctr, 1);
+            if (ss < n_stage) { to = stage_dev + (unsigned long long) ss * slot_bytes; stage_rec[t] = ss; }
+            else stage_rec[t] = -1;
+        }
+        if (to)
+        {
+            unsigned long long from = store_dev + range_off[key];
             Exl3Desc* ds[3] = {&g, &u, &d};
             for (int i = 0; i < 3; ++i)
             {
@@ -934,4 +945,19 @@ extern "C" __global__ void qsa_score(const float* __restrict__ qs, const float* 
         tot += fmaxf(s, 0.f);
     }
     if (lane == 0) scores[b] = tot * rsqrtf((float) ihd);
+}
+
+// Copy layer l's staged misses from the pinned store to their staging slots, 16-byte loads. grid (blocks, nr).
+extern "C" __global__ void moe_stage(const int* __restrict__ idx, const int* __restrict__ stage_rec,
+                                     const unsigned long long* __restrict__ range_off, const unsigned long long* __restrict__ range_len,
+                                     const uint4* __restrict__ store, uint4* __restrict__ stage, unsigned long long slot_bytes, int l, int n_exp)
+{
+    int t = blockIdx.y;
+    int ss = stage_rec[t];
+    if (ss < 0) return;
+    size_t key = (size_t) l * n_exp + idx[t];
+    const uint4* src = store + range_off[key] / 16;
+    uint4* dst = stage + (size_t) ss * (slot_bytes / 16);
+    size_t n = range_len[key] / 16;
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x) dst[i] = src[i];
 }

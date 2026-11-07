@@ -208,7 +208,16 @@ impl ExpertCache {
 
     /// After a token: account hits / misses of its routing (`routes[l]` = experts used in layer l), admit the misses
     /// (async copies into slots, evicting the lowest decayed score), and refresh the device residency table.
-    fn update(&mut self, gpu: &Gpu, store: &ExpertStore, routes: &[Vec<i32>], token: usize, resid: &mut [i32]) -> Result<()> {
+    fn update(
+        &mut self,
+        gpu: &Gpu,
+        store: &ExpertStore,
+        routes: &[Vec<i32>],
+        token: usize,
+        resid: &mut [i32],
+        staged: &HashMap<(usize, usize), usize>,
+        stage_dev: u64,
+    ) -> Result<()> {
         let gain = (1.0f64 / 0.98).powi((token % 16384) as i32);
         if token % 16384 == 0 && token > 0 {
             let f = 0.98f64.powi(16384);
@@ -264,8 +273,13 @@ impl ExpertCache {
             resid[key.0 * n_exp + key.1] = slot as i32;
             let (off, len) = store.ranges[key.0][key.1];
             let dst = self.pool_dev + (slot * self.slot_bytes) as u64;
-            let src = unsafe { store.host.add(off) } as *const std::ffi::c_void;
-            let r = unsafe { cudarc::driver::sys::cuMemcpyHtoDAsync_v2(dst, src, len, gpu.stream.cu_stream()) };
+            let r = if let Some(&ss) = staged.get(&key) {
+                // Already in VRAM from this token's staging: device-to-device.
+                unsafe { cudarc::driver::sys::cuMemcpyDtoDAsync_v2(dst, stage_dev + (ss * self.slot_bytes) as u64, len, gpu.stream.cu_stream()) }
+            } else {
+                let src = unsafe { store.host.add(off) } as *const std::ffi::c_void;
+                unsafe { cudarc::driver::sys::cuMemcpyHtoDAsync_v2(dst, src, len, gpu.stream.cu_stream()) }
+            };
             ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "expert copy failed: {r:?}");
         }
         Ok(())
@@ -338,6 +352,7 @@ struct Kernels {
     moe_swiglu: CudaFunction,
     moe_combine: CudaFunction,
     moe_desc: CudaFunction,
+    moe_stage: CudaFunction,
     attn_partial: CudaFunction,
     attn_merge: CudaFunction,
     qsa_score: CudaFunction,
@@ -378,6 +393,12 @@ pub struct Engine<'a> {
     resid_host: Vec<i32>,
     route_idx: CudaSlice<i32>,
     route_w: CudaSlice<f32>,
+    /// Staging for misses: slots in VRAM, a per-token counter, and per-(layer, rank) records (slot / -1 / -2).
+    stage: CudaSlice<u8>,
+    n_stage: usize,
+    stage_ctr: CudaSlice<i32>,
+    stage_rec: CudaSlice<i32>,
+    range_len_dev: CudaSlice<u64>,
     cache: ExpertCache,
     layers: Vec<LayerState>,
     ple_hist: CudaSlice<f32>,
@@ -407,6 +428,7 @@ impl<'a> Engine<'a> {
         }
         s.memset_zeros(&mut self.ple_hist)?;
         self.pos = 0;
+        let _ = self.n_stage;
         Ok(())
     }
 
@@ -451,6 +473,7 @@ impl<'a> Engine<'a> {
             moe_swiglu: f("moe_swiglu")?,
             moe_combine: f("moe_combine")?,
             moe_desc: f("moe_build_desc")?,
+            moe_stage: f("moe_stage")?,
             attn_partial: f("attn_partial")?,
             attn_merge: f("attn_merge")?,
             qsa_score: f("qsa_score")?,
@@ -500,7 +523,9 @@ impl<'a> Engine<'a> {
         // Expert cache: whatever VRAM is left after weights and state, minus a margin.
         let (free, _) = cudarc::driver::result::mem_get_info()?;
         let margin = 1536usize << 20;
-        let budget = expert_budget.min(free.saturating_sub(margin));
+        let n_stage = 160usize;
+        let stage = s.alloc_zeros::<u8>(n_stage * store.max_expert_bytes)?;
+        let budget = expert_budget.min(free.saturating_sub(margin + n_stage * store.max_expert_bytes));
         let cache = ExpertCache::new(gpu, store.max_expert_bytes, budget)?;
         eprintln!("expert cache: {} slots of {:.2} MiB ({:.1} GiB)", cache.slots(), store.max_expert_bytes as f64 / 1048576.0, (cache.slots() * store.max_expert_bytes) as f64 / (1u64 << 30) as f64);
         let ple_hist = s.alloc_zeros::<f32>(cfg.hc_count * cfg.hidden_size * (cfg.ple_conv_kernel_size - 1) * cfg.ngram_size)?;
@@ -528,6 +553,10 @@ impl<'a> Engine<'a> {
         let resid_dev = s.clone_htod(&resid_host)?;
         let route_idx = s.alloc_zeros::<i32>(nl * cfg.num_experts_per_tok)?;
         let route_w = s.alloc_zeros::<f32>(nl * cfg.num_experts_per_tok)?;
+        let lens: Vec<u64> = store.ranges.iter().flatten().map(|r| r.1 as u64).collect();
+        let range_len_dev = s.clone_htod(&lens)?;
+        let stage_ctr = s.alloc_zeros::<i32>(1)?;
+        let stage_rec = s.alloc_zeros::<i32>(nl * cfg.num_experts_per_tok)?;
         Ok(Engine {
             gpu,
             store,
@@ -541,6 +570,11 @@ impl<'a> Engine<'a> {
             resid_host,
             route_idx,
             route_w,
+            stage,
+            n_stage,
+            stage_ctr,
+            stage_rec,
+            range_len_dev,
             _module: module,
             k,
             ck,
@@ -708,6 +742,7 @@ impl<'a> Engine<'a> {
         let c = self.cfg.clone();
         let hc = c.hc_count;
         let s = self.gpu.stream.clone();
+        s.memset_zeros(&mut self.stage_ctr)?;
         self.mark("other")?;
         let emb = self.ck.row_f32(&format!("{P}.embed_tokens.weight"), token as usize)?;
         let mut hs = s.clone_htod(&emb.repeat(hc))?;
@@ -738,7 +773,16 @@ impl<'a> Engine<'a> {
         let nr = c.num_experts_per_tok;
         let routes_flat = s.clone_dtoh(&self.route_idx)?;
         let routes: Vec<Vec<i32>> = routes_flat.chunks(nr).map(|c| c.to_vec()).collect();
-        self.cache.update(self.gpu, self.store, &routes, self.pos, &mut self.resid_host)?;
+        let recs = s.clone_dtoh(&self.stage_rec)?;
+        let staged: HashMap<(usize, usize), usize> = recs
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| **r >= 0)
+            .map(|(i, r)| ((i / nr, routes_flat[i] as usize), *r as usize))
+            .collect();
+        use cudarc::driver::DevicePtr;
+        let stage_dev = self.stage.device_ptr(&s).0;
+        self.cache.update(self.gpu, self.store, &routes, self.pos, &mut self.resid_host, &staged, stage_dev)?;
         s.memcpy_htod(&self.resid_host, &mut self.resid_dev)?;
         self.mark("cache_update")?;
         Ok(out)
@@ -938,10 +982,26 @@ impl<'a> Engine<'a> {
             let mut dn = dn.slice_mut(0..ne * sz);
             let (store_dev, pool_dev, slot_bytes) = (self.store.dev, self.cache.pool_dev, self.cache.slot_bytes as u64);
             let (li, nexp, nri) = (l as i32, c.num_experts as i32, nr as i32);
+            use cudarc::driver::DevicePtr;
+            let stage_dev = self.stage.device_ptr(&s).0;
+            let n_stage = self.n_stage as i32;
+            let mut rec = self.stage_rec.slice_mut(l * nr..(l + 1) * nr);
             let mut b = s.launch_builder(&self.k.moe_desc);
             b.arg(&idx).arg(&self.resid_dev).arg(&self.sdesc_dev).arg(&self.range_dev).arg(&store_dev).arg(&pool_dev)
-                .arg(&slot_bytes).arg(&shared).arg(&li).arg(&nexp).arg(&nri).arg(&mut gu).arg(&mut dn);
+                .arg(&slot_bytes).arg(&shared).arg(&li).arg(&nexp).arg(&nri).arg(&mut gu).arg(&mut dn)
+                .arg(&mut self.stage_ctr).arg(&n_stage).arg(&stage_dev).arg(&mut rec);
             unsafe { b.launch(grid(1, 32, 0))? };
+        }
+        {
+            use cudarc::driver::DevicePtr;
+            let idx = self.route_idx.slice(l * nr..(l + 1) * nr);
+            let rec = self.stage_rec.slice(l * nr..(l + 1) * nr);
+            let (store_dev, stage_dev, slot_bytes) = (self.store.dev, self.stage.device_ptr(&s).0, self.cache.slot_bytes as u64);
+            let (li, nexp) = (l as i32, c.num_experts as i32);
+            let mut b = s.launch_builder(&self.k.moe_stage);
+            b.arg(&idx).arg(&rec).arg(&self.range_dev).arg(&self.range_len_dev).arg(&store_dev).arg(&stage_dev).arg(&slot_bytes).arg(&li).arg(&nexp);
+            let cfg = LaunchConfig { grid_dim: (24, nr as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            unsafe { b.launch(cfg)? };
         }
         let gu_dev = self.moe_dev.slice(gu_off..gu_off + 2 * ne * sz);
         let dn_dev = self.moe_dev.slice(dn_off..dn_off + ne * sz);
