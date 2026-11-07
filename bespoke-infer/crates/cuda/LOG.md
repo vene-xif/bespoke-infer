@@ -608,3 +608,14 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   ~70 % miss throughput in parallel with PCIe, for substantial work (SIMD bit-window decode, a persistent thread
   pool, graph host nodes for the hand-off). Strata's IQ3_S format is far cheaper to decode on a CPU.
 - **Verdict:** DEFERRED (code kept for the bench). Reopen if: an AVX2 prototype reaches ≤ 0.15 ms per expert.
+
+## L-038 · n-gram rows read ahead while drafting
+
+- **Date:** 2026-11-07
+- **Why:** a verify step's host prep reads its rows' n-gram entries (16 per token) through ntfs-3g: 3.2–3.5 ms per call
+  in serving on fresh text (0.09 ms cached), ~8 % of a W1 round.
+- **Change:** `NgramTable::prefetch` reads given rows on a background thread into a small read-ahead cache that
+  `row` consults; the server's `draft_topk` prefetches each coming verify row's entries as soon as its token is
+  known (the current token, then each draft), overlapping the reads with the GPU drafting.
+- **Result:** verify host prep 3.2–3.5 → ~1.0 ms (the last draft's row is still read inline).
+- **Verdict:** ADOPTED.
