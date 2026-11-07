@@ -491,6 +491,7 @@ impl<'a> Engine<'a> {
         let s = self.gpu.stream.clone();
         let p0 = self.pos;
         let ratio = c.indexer_compress_ratio;
+        let hz0 = std::time::Instant::now();
         for (r, &tok) in tokens.iter().enumerate() {
             let emb = self.ck.row_f32(&format!("{P}.embed_tokens.weight"), tok as usize)?;
             let mut ng = Vec::with_capacity(c.ple_embed_dim);
@@ -511,6 +512,7 @@ impl<'a> Engine<'a> {
             }
         }
         self.spec_buffers()?;
+        let hz1 = std::time::Instant::now();
         let first_dense = p0 + 1 <= c.indexer_budget;
         let last_dense = p0 + t <= c.indexer_budget;
         let graphs_on = self.prof.is_none() && std::env::var("BESPOKE_GRAPH").as_deref() != Ok("0") && first_dense == last_dense;
@@ -527,10 +529,26 @@ impl<'a> Engine<'a> {
         } else {
             self.step_body_multi(t, p0)?;
         }
+        let hz2 = std::time::Instant::now();
         self.pos += t;
         self.spec_last = (p0, t);
         self.spec_toks = tokens.to_vec();
+        s.synchronize()?;
+        let hz3 = std::time::Instant::now();
         let lg = s.clone_dtoh(&self.logits_m_dev.slice(0..t * c.vocab_size))?;
+        let hz4 = std::time::Instant::now();
+        if std::env::var("BESPOKE_HOST_TIME").is_ok() {
+            use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+            static N: AtomicU64 = AtomicU64::new(0);
+            static A: [AtomicU64; 4] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+            for (i, d) in [hz1 - hz0, hz2 - hz1, hz3 - hz2, hz4 - hz3].iter().enumerate() {
+                A[i].fetch_add(d.as_nanos() as u64, Relaxed);
+            }
+            if N.fetch_add(1, Relaxed) % 64 == 63 {
+                let f = |i: usize| A[i].swap(0, Relaxed) as f64 / 64e6;
+                eprintln!("[step_multi2] host prep {:.2} ms, launch {:.2} ms, GPU wait {:.2} ms, logits copy {:.2} ms", f(0), f(1), f(2), f(3));
+            }
+        }
         self.route_rows = tokens.len();
         self.cache_update_main()?;
         self.route_rows = 1;
