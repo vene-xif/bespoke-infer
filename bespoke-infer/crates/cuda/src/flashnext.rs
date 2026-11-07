@@ -444,6 +444,7 @@ struct Kernels {
     rot_in_xb: CudaFunction,
     gemv11: CudaFunction,
     moe_mid: CudaFunction,
+    argmax_prob: CudaFunction,
     b_gemv: CudaFunction,
     b_rot_out: CudaFunction,
     b_gemv_rows: CudaFunction,
@@ -823,6 +824,7 @@ impl<'a> Engine<'a> {
             rot_in_xb: f("rot_in_xb")?,
             gemv11: f("batch_gemv11")?,
             moe_mid: f("moe_mid")?,
+            argmax_prob: f("argmax_prob")?,
             b_gemv: f(match std::env::var("BESPOKE_GEMV").as_deref() {
                 Ok("3") => "batch_gemv3",
                 Ok("4") => "batch_gemv4",
@@ -1752,6 +1754,16 @@ impl<'a> Engine<'a> {
     /// MTP draft at position pos - 1 + `offset` (offset > 0: chained drafts — each call leaves the MTP layer's
     /// output hidden state in `last_hs` for the next one).
     pub fn mtp_step_off(&mut self, next_token: u32, offset: usize) -> Result<Vec<f32>> {
+        self.mtp_run(next_token, offset, false)
+    }
+
+    /// Greedy MTP draft: (argmax token, its probability), picked on the device (no logits copy).
+    pub fn mtp_draft(&mut self, next_token: u32, offset: usize) -> Result<(u32, f32)> {
+        let r = self.mtp_run(next_token, offset, true)?;
+        Ok((r[0] as u32, r[1]))
+    }
+
+    fn mtp_run(&mut self, next_token: u32, offset: usize, greedy_only: bool) -> Result<Vec<f32>> {
         let c = self.cfg.clone();
         let lm = c.num_hidden_layers;
         ensure!(self.layers.len() > lm, "MTP layer not loaded (BESPOKE_MTP=1)");
@@ -1804,6 +1816,17 @@ impl<'a> Engine<'a> {
             s.memcpy_dtod(&rs, &mut self.last_hs)?;
             let (mixed, _) = self.gated_residual("mtp.hyper_connection_mixer", &rs, false)?;
             let lg = self.lin("lm_head", &mixed)?;
+            if greedy_only {
+                // Device-side pick: only (token, probability) cross back.
+                let mut oi = tmp::<i32>(&s, 1)?;
+                let mut of = tmp::<f32>(&s, 1)?;
+                let n = lg.len() as i32;
+                let mut b = s.launch_builder(&self.k.argmax_prob);
+                b.arg(&lg).arg(&n).arg(&mut oi).arg(&mut of);
+                unsafe { b.launch(grid(1, 1024, 0))? };
+                let (i, f) = (s.clone_dtoh(&oi)?[0], s.clone_dtoh(&of)?[0]);
+                return Ok(vec![i as f32, f]);
+            }
             Ok(s.clone_dtoh(&lg)?)
         })();
         self.pos = saved_pos;

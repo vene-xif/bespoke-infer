@@ -3414,3 +3414,42 @@ extern "C" __global__ void qsa_index2(const float* __restrict__ qk_raw, float* _
     }
     block_keys[(size_t) b * ihd + d] = kv;
 }
+
+// Greedy pick on device: out_i[0] = argmax (ties: lower index), out_f[0] = its softmax probability. One block, 1024 thr.
+extern "C" __global__ void argmax_prob(const float* __restrict__ logits, int n, int* __restrict__ out_i, float* __restrict__ out_f)
+{
+    __shared__ float bv_s[32];
+    __shared__ int bi_s[32];
+    __shared__ float m_s;
+    __shared__ int i_s;
+    int t = threadIdx.x, lane = t & 31, w = t >> 5;
+    float bv = -FLT_MAX;
+    int bi = 0x7fffffff;
+    for (int i = t; i < n; i += blockDim.x)
+    {
+        float v = logits[i];
+        if (v > bv) { bv = v; bi = i; }
+    }
+    for (int o = 16; o > 0; o >>= 1)
+    {
+        float ov = __shfl_xor_sync(0xffffffff, bv, o);
+        int oi = __shfl_xor_sync(0xffffffff, bi, o);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    if (lane == 0) { bv_s[w] = bv; bi_s[w] = bi; }
+    __syncthreads();
+    if (t == 0)
+    {
+        float b = bv_s[0];
+        int ix = bi_s[0];
+        for (int i = 1; i < (int) (blockDim.x >> 5); ++i)
+            if (bv_s[i] > b || (bv_s[i] == b && bi_s[i] < ix)) { b = bv_s[i]; ix = bi_s[i]; }
+        m_s = b;
+        i_s = ix;
+    }
+    __syncthreads();
+    float m = m_s, z = 0.f;
+    for (int i = t; i < n; i += blockDim.x) z += expf(logits[i] - m);
+    z = bsum(z);
+    if (t == 0) { out_i[0] = i_s; out_f[0] = 1.f / z; }
+}

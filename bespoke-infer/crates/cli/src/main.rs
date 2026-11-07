@@ -685,11 +685,11 @@ fn main() -> Result<()> {
                     let mut prev = x;
                     let tm = std::time::Instant::now();
                     for i in 0..k {
-                        let ml = eng.mtp_step_off(prev, i)?;
-                        if topp(&ml) < pmin {
+                        let (tk, p) = eng.mtp_draft(prev, i)?;
+                        if p < pmin {
                             break;
                         }
-                        prev = argmax(&ml);
+                        prev = tk;
                         drafts.push(prev);
                     }
                     t_mtp += tm.elapsed().as_secs_f64();
