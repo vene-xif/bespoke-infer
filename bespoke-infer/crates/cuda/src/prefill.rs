@@ -417,8 +417,29 @@ impl<'a> Engine<'a> {
         let margin: usize = std::env::var("BESPOKE_MARGIN_MIB").ok().and_then(|v| v.parse().ok()).unwrap_or(1536);
         // MoE combine per expert chunk (no t * nr * h buffer) lets a pass cover most prompts: each non-resident expert
         // then crosses PCIe once per prompt.
-        let pass: usize = std::env::var("BESPOKE_PF_PASS").ok().and_then(|v| v.parse().ok()).unwrap_or(16384);
+        let mut pass: usize = std::env::var("BESPOKE_PF_PASS").ok().and_then(|v| v.parse().ok()).unwrap_or(16384);
         let _ = margin;
+        if pass > 0 && std::env::var("BESPOKE_PF_PASS").is_err() {
+            // Fit the pass to free VRAM (activations ~110 KB per token beside a 700 MB reserve; free includes the
+            // mempool's spare reservation).
+            let (free, _) = cudarc::driver::result::mem_get_info()?;
+            let mut spare = 0usize;
+            unsafe {
+                let mut pool: cudarc::driver::sys::CUmemoryPool = std::ptr::null_mut();
+                if cudarc::driver::sys::cuDeviceGetMemPool(&mut pool, 0) == cudarc::driver::sys::CUresult::CUDA_SUCCESS {
+                    let (mut res, mut used) = (0u64, 0u64);
+                    let a = cudarc::driver::sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT;
+                    let b = cudarc::driver::sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_USED_MEM_CURRENT;
+                    if cudarc::driver::sys::cuMemPoolGetAttribute(pool, a, &mut res as *mut u64 as *mut _) == cudarc::driver::sys::CUresult::CUDA_SUCCESS
+                        && cudarc::driver::sys::cuMemPoolGetAttribute(pool, b, &mut used as *mut u64 as *mut _) == cudarc::driver::sys::CUresult::CUDA_SUCCESS
+                    {
+                        spare = res.saturating_sub(used) as usize;
+                    }
+                }
+            }
+            let fit = (free + spare).saturating_sub(700 << 20) / (110 << 10);
+            pass = pass.min(fit.max(1024));
+        }
         if pass > 0 {
             let mut out = vec![];
             let mut i = 0;
