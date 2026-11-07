@@ -40,6 +40,8 @@ pub struct PrefillKernels {
     ple_conv: CudaFunction,
     combine_chunk: CudaFunction,
     add_shared: CudaFunction,
+    /// EXL3 GEMM v2 (mma, weights decoded into fragments; flashnext module). BESPOKE_PF_GEMM=1: the old one.
+    gemm2: Option<CudaFunction>,
 }
 
 impl PrefillKernels {
@@ -50,9 +52,15 @@ impl PrefillKernels {
         // The GDN scan keeps a 128 x 128 f32 state (64 KiB) in shared memory.
         gdn.set_attribute(cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 65536)?;
         let (combine_chunk, add_shared) = (f("moe_combine_chunk")?, f("moe_add_shared")?);
+        let gemm2 = if std::env::var("BESPOKE_PF_GEMM").as_deref() == Ok("1") {
+            None
+        } else {
+            Some(ctx.load_module(Ptx::from_binary(crate::cubins::FLASHNEXT.to_vec()))?.load_function("exl3_gemm2")?)
+        };
         Ok(PrefillKernels {
             combine_chunk,
             add_shared,
+            gemm2,
             rot_in: f("rot_rows_in")?,
             rot_out: f("rot_rows_out")?,
             gemm: f("exl3_gemm")?,
@@ -142,7 +150,7 @@ impl<'a> Engine<'a> {
         let d = self.exl3_desc.slice(i * sz..(i + 1) * sz);
         let mut y = tmp::<f32>(&s, t * n)?;
         {
-            let mut b = s.launch_builder(&pk.gemm);
+            let mut b = s.launch_builder(pk.gemm2.as_ref().unwrap_or(&pk.gemm));
             b.arg(&d).arg(&xr).arg(&mut y).arg(&ti);
             unsafe { b.launch(g2(n.div_ceil(64), t.div_ceil(64), 128, 0))? };
         }
