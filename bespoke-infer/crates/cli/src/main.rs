@@ -1318,7 +1318,8 @@ impl bespoke_serve::Backend for GpuBackend<'_> {
     fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
         // Short continuations through the decode path in batched steps of up to 8 rows (bit-identical to single
         // steps); longer prompts through the batched prefill.
-        if tokens.len() < 32 {
+        let min_pf: usize = std::env::var("BESPOKE_PF_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(32);
+        if tokens.len() < min_pf {
             let mut l = vec![];
             for ch in tokens.chunks(8) {
                 if ch.len() == 1 {
