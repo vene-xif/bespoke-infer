@@ -642,9 +642,16 @@ fn main() -> Result<()> {
                 let t_plain = t0.elapsed().as_secs_f64();
                 let (ph1, pm1) = eng.cache_stats();
                 let hit_plain = (ph1 - ph0) as f64 / ((ph1 - ph0) + (pm1 - pm0)).max(1) as f64;
-                // Speculative greedy, from the same post-prefill state.
-                eng.state_restore(p_pos)?;
-                let lg = lg0;
+                // Speculative greedy, from the same post-prefill state (BESPOKE_SPEC_REPREFILL=1: prefill again, with
+                // the cache as the plain run left it — tests prefill reproducibility too).
+                let lg = if std::env::var("BESPOKE_SPEC_REPREFILL").is_ok() {
+                    eng.reset()?;
+                    let r = rows_for(&eng, &ptoks, 0);
+                    eng.prefill(&ptoks, &r)?
+                } else {
+                    eng.state_restore(p_pos)?;
+                    lg0
+                };
                 let mut toks = ptoks.clone();
                 let mut x = argmax(&lg);
                 let mut out = vec![x];
