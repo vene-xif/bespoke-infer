@@ -150,3 +150,22 @@ None.
   BESPOKE_PF_DENSE=v1). M0 prefill bar (≥ 500) met at 4k; Strata's ~1,130–1,260 not yet.
 - **Next:** EXL3 GEMMs (dense and grouped) on tensor cores at a higher fraction of peak; the expert cache vs
   prefill memory trade (margin) as a bundle parameter.
+
+## L-007 · MTP layer on the decode path; teacher-forced acceptance
+
+- **Date:** 2026-11-07
+- **Change:** `BESPOKE_MTP=1` loads the checkpoint's MTP layer as layer index 48 (expert store +1 GB pinned,
+  expert cache and routing tables cover it; its own attention KV + QSA indexer). `Engine::mtp_step(next)`:
+  e2 = fc_embedding(RMSNorm₁₊w(embed(next))); per stream s: R_s = fc_hidden(hn_s) + e2 with hn = RMSNorm₁₊w of the
+  step's final 4-stream hidden state (one RMS over 10,240, or per stream with `BESPOKE_MTP_HNORM=stream`); then
+  attention HC + attention (its own K/V at the step's position) + MoE HC + MoE (512 experts, top-10) + its own
+  mixer + the shared head. The forward was read from Strata (MIT, src/core/mtp.cpp; NOTICE). The main step's
+  cache update skips the MTP layer; the MTP step updates only its layer.
+- **Setup:** `gpu-mtp-eval`: decode over a case, at each position the draft for t+2 from (hidden_t, true token
+  t+1); acceptance = draft == the main model's argmax at t+2 (greedy). en_prose_129, arithmetic_65, wiki2_r0
+  (first 256 positions), 436 drafts.
+- **Result:** acceptance 0.638 (one RMS) / 0.661 (per stream); wiki2 0.71, prose 0.55–0.61, arithmetic
+  0.51–0.53. vs the text: 0.54. MTP step 1.8–2.6 ms vs main step 24–29 ms.
+- **Verdict:** ADOPTED as the drafter (variant left open: per-stream slightly ahead, within noise).
+- **Next:** speculation needs a batched decode step (T ≤ 5 rows, every weight read once for all rows); a
+  T=2 verify through the prefill path costs more than it saves.

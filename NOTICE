@@ -11,3 +11,7 @@ source, licence and the files it appears in.
   `exllamav3_ext/quant/codebook.cuh`, `exl3_dq.cuh`, `reconstruct.cu`, `modules/quant/exl3.py`,
   `modules/quant/exl3_lib/quantize.py`.
   Appears in: bespoke-infer/crates/exl3/src/lib.rs
+
+The Qwen3.8-Flash-Next MTP forward in bespoke-infer/crates/cuda (Engine::mtp_step) follows Strata
+(https://github.com/Niko1221/strata, MIT License, Copyright (c) 2026 Niko1221 and the Strata contributors),
+src/core/mtp.cpp: the input branches (fc_embedding, fc_hidden over the normalized 4-stream hidden state).
