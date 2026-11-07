@@ -36,7 +36,11 @@ The owner's re-baseline of Strata on the official model is in (`vene:/mnt/chonke
   cuda LOG L-027, L-028).
 - **W1, latest (owner's harness, server --ctx 65536, speculative sampling):** prefill 1,088–1,207 t/s (mean ~1,140;
   Strata ~1,260), decode 55.3–66.7 t/s (mean ~60.8; Strata ~89), draft acceptance 0.74–0.81 (Strata ~0.77).
-  Prefill ~10 % short, decode ~1.46× short (miss-bound, see below). Occasional slow prefills (640–820 t/s) seen in some W1 runs did not reproduce under
+  Prefill ~10 % short, decode ~1.46× short (miss-bound, see below).
+- **W2 pass 1 (12 fresh 6–7.6k prompts, 512 tokens):** prefill ~647 t/s (Strata ~1,220) — 5–6.5 s per prompt of cold
+  n-gram reads through ntfs-3g, see Requests; decode ~55.5 t/s (Strata ~83.3).
+- **W4 pass 1 (8 short chat prompts, temp 1):** decode ~50.6 t/s (Strata ~81.0). Prefill t/s not comparable: our
+  template gives 37–71 prompt tokens where Strata reports ~250; time to first token is similar (0.5–0.8 s vs ~0.66 s). Occasional slow prefills (640–820 t/s) seen in some W1 runs did not reproduce under
   per-phase timing; suspect: the 102 GB n-gram table read through ntfs-3g (FUSE) when other IO hits `/mnt/chonker`
   — **owner option:** put the n-gram table on a native filesystem (ext4/xfs, or the kernel ntfs3 driver). Next: prefill attention (SIMT, 1.6 s per 8k prompt) and the verify / draft cost.
 - **Decode on W1-like text is bound by expert misses (honest read):** at 8k depth on fresh code the warm hit rate is
@@ -76,6 +80,12 @@ The pinned quant (`3.68bpw_h6_ng8`) keeps the dense layers at **7 bits**. Per to
 5. cherry: layer-major prefill (Vulkan), MTP.
 
 ## Requests to the owner
+
+- **High value, owner action: put the n-gram (PLE) table on a native filesystem.** `/mnt/chonker` is ntfs-3g
+  (FUSE): random 320-byte row reads run at ~20K rows/s regardless of threads, so a fresh 7–8k-token prompt spends
+  **5–6.5 s just reading its ~120K n-gram rows** (W2 prefill ~650 t/s vs ~1,270 when the rows are in the page cache).
+  Options: mount the drive with the kernel `ntfs3` driver, or move `bespoke-data/models/flash-next-ngram-bf16`
+  (102 GB) to an ext4/xfs volume. I have not touched mounts.
 
 
 - **GPU profiler access on vene (optional, speeds up kernel work):** Nsight Compute needs admin (`RmProfilingAdminOnly: 1`). Running `sudo ncu` on the small standalone probe (`bespoke cuda-gemv-probe`, ~30 MB of weights, not the 51 GB engine) was blocked by the harness's permission check. Either allow that command, or set the driver option `NVreg_RestrictProfilingToAdminUsers=0`. Without it, GEMV tuning is empirical.
