@@ -2302,10 +2302,21 @@ pub fn gemv_probe(gpu: &Gpu, lin: &Linear, kernel: &str, iters: usize, threads: 
     let mut part = s.alloc_zeros::<f32>(splits * n)?;
     let mut y = s.alloc_zeros::<f32>(n)?;
     let (ki, ni, sp, zero, one, ph) = (k as i32, n as i32, splits as i32, 0i32, 1i32, -1i32);
-    let smem = ((k / 16).div_ceil(splits) * 16 * 4) as u32;
+    // "batch_gemv9_rows_T": one matrix applied to T rows (x / partials sized for T, phase 0).
+    let rows_t: usize = kernel.strip_prefix("batch_gemv9_rows_").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let smem = if rows_t > 0 { ((k / 16).div_ceil(splits) * 8 * 4 * rows_t) as u32 } else { ((k / 16).div_ceil(splits) * 16 * 4) as u32 };
+    let xr_rows = s.alloc_zeros::<f32>(k * rows_t.max(1))?;
+    let part_rows = s.alloc_zeros::<f32>(splits * n * rows_t.max(1))?;
+    let part_rows_ptr = { use cudarc::driver::DevicePtr; part_rows.device_ptr(&s).0 };
+    let ph0 = 0i32;
     let gemv_only = |xr: &CudaSlice<f32>, part: &mut CudaSlice<f32>| -> Result<()> {
         let mut b = s.launch_builder(&gemv);
-        b.arg(&desc).arg(xr).arg(&ki).arg(part).arg(&ni).arg(&sp).arg(&ph);
+        if rows_t > 0 {
+            b.arg(&desc).arg(&xr_rows).arg(&ki).arg(&part_rows_ptr).arg(&ni).arg(&sp).arg(&ph0);
+            let _ = (xr, part);
+        } else {
+            b.arg(&desc).arg(xr).arg(&ki).arg(part).arg(&ni).arg(&sp).arg(&ph);
+        }
         unsafe { b.launch(LaunchConfig { grid_dim: ((n / 16) as u32, 1, splits as u32), block_dim: (threads, 1, 1), shared_mem_bytes: smem })? };
         Ok(())
     };
