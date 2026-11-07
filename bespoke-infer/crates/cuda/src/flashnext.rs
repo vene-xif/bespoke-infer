@@ -415,6 +415,7 @@ struct Kernels {
     rmsnorm: CudaFunction,
     hc_mix: CudaFunction,
     hc_inject_norm: CudaFunction,
+    pub(crate) add_bcast: CudaFunction,
     hc_down_inj: CudaFunction,
     hc_up_mix: CudaFunction,
     hc_inject: CudaFunction,
@@ -574,6 +575,10 @@ pub struct Engine<'a> {
     pub(crate) spec_gdn_in: HashMap<usize, CudaSlice<f32>>,
     pub(crate) spec_ple_hs: Option<CudaSlice<f32>>,
     pub(crate) spec_last: (usize, usize),
+    /// Tokens of the last step_multi2 (MTP KV fill of the kept rows).
+    pub(crate) spec_toks: Vec<u32>,
+    /// Prefill pass boundary: the last row's hidden state and position, whose MTP KV waits for the next token.
+    pub(crate) mtp_pend: Option<(CudaSlice<f32>, usize)>,
     /// Captured decode steps: [dense attention, QSA attention].
     graphs: [Option<cudarc::driver::CudaGraph>; 2],
     pub(crate) layers: Vec<LayerState>,
@@ -589,7 +594,7 @@ pub struct Engine<'a> {
     pub(crate) prof_ev: Option<std::cell::RefCell<(Option<cudarc::driver::CudaEvent>, Vec<(&'static str, cudarc::driver::CudaEvent)>)>>,
 }
 
-fn cfg1(n: usize, threads: u32) -> LaunchConfig {
+pub(crate) fn cfg1(n: usize, threads: u32) -> LaunchConfig {
     LaunchConfig { grid_dim: ((n as u32).div_ceil(threads), 1, 1), block_dim: (threads, 1, 1), shared_mem_bytes: 0 }
 }
 
@@ -639,6 +644,7 @@ impl<'a> Engine<'a> {
         }
         s.memset_zeros(&mut self.ple_hist)?;
         self.pos = 0;
+        self.mtp_pend = None;
         // The KV cache is about to be overwritten: checkpoints no longer describe it (buffers are kept for reuse).
         for snap in &mut self.snaps {
             snap.0 = usize::MAX;
@@ -777,6 +783,7 @@ impl<'a> Engine<'a> {
             rmsnorm: f("rmsnorm_1p_g")?,
             hc_mix: f("hc_mix")?,
             hc_inject_norm: f("hc_inject_norm")?,
+            add_bcast: f("add_bcast_streams")?,
             hc_down_inj: f("hc_down_inj")?,
             hc_up_mix: f("hc_up_mix")?,
             hc_inject: f("hc_inject")?,
@@ -981,6 +988,8 @@ impl<'a> Engine<'a> {
             spec_gdn_in: HashMap::new(),
             spec_ple_hs: None,
             spec_last: (0, 0),
+            spec_toks: vec![],
+            mtp_pend: None,
             graphs: [None, None],
             prefill_k: Some(crate::prefill::PrefillKernels::load(&gpu.ctx)?),
             pf_want: None,

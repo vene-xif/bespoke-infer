@@ -2782,3 +2782,13 @@ extern "C" __global__ void qsa_select_rows2(const float* __restrict__ scores, in
     }
     qsa_select_core(scores + (size_t) t * nb_max, (pos + 1) / ratio, pos, k, ratio, out, n_sel + t);
 }
+
+// y[(r * hc + s) * h + i] += e[r * h + i] (MTP: the embedding branch added to every stream of every row).
+extern "C" __global__ void add_bcast_streams(float* __restrict__ y, const float* __restrict__ e, int h, int hc, int n)
+{
+    size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (size_t) n * hc * h) return;
+    int i = idx % h;
+    size_t r = idx / ((size_t) hc * h);
+    y[idx] += e[r * h + i];
+}

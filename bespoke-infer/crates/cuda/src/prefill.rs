@@ -1,7 +1,7 @@
 //! Batched prefill for Flash Next (kernels in `kernels/prefill.cu`): a ubatch of T tokens goes through every layer
 //! at once. Same math as the decode step (checked against it); tensor-core GEMMs where the decode path uses GEMVs.
 
-use crate::flashnext::{dget, tmp, Desc, Engine, Exl3Dev, P};
+use crate::flashnext::{cfg1, dget, tmp, Desc, Engine, Exl3Dev, P};
 use anyhow::{anyhow, ensure, Result};
 use cudarc::driver::{CudaFunction, CudaModule, CudaSlice, DevicePtr, LaunchConfig, PushKernelArg};
 use cudarc::nvrtc::Ptx;
@@ -500,6 +500,7 @@ impl<'a> Engine<'a> {
         }
         self.pos += t;
         self.spec_last = (p0, t);
+        self.spec_toks = tokens.to_vec();
         let lg = s.clone_dtoh(&self.logits_m_dev.slice(0..t * c.vocab_size))?;
         self.route_rows = tokens.len();
         self.cache_update_main()?;
@@ -533,6 +534,13 @@ impl<'a> Engine<'a> {
     pub fn spec_rollback(&mut self, keep: usize) -> Result<()> {
         let (p0, t) = self.spec_last;
         ensure!(self.pos == p0 + t && keep >= 1 && keep <= t, "spec_rollback: no matching step_multi2");
+        // The MTP layer's KV for the kept rows but the last (whose next token is not known yet: the next MTP call).
+        if keep > 1 {
+            let row = self.cfg.hc_count * self.cfg.hidden_size;
+            let hs = self.hs_m_dev.clone();
+            let toks = self.spec_toks[1..keep].to_vec();
+            self.mtp_kv_rows(&hs.slice(0..(keep - 1) * row), &toks, p0)?;
+        }
         if keep == t {
             return Ok(());
         }
@@ -742,6 +750,10 @@ impl<'a> Engine<'a> {
         }
         let mut hs = s.clone_htod(&emb)?;
         drop(emb);
+        // The previous pass's last row gets its MTP KV now that its next token (this pass's first) is known.
+        if let Some((hrow, pp)) = self.mtp_pend.take() {
+            self.mtp_kv_rows(&hrow.slice(..), &tokens[..1], pp)?;
+        }
         let t_emb = t_start.elapsed().as_secs_f64();
         let (mut t_mix, mut t_moe) = (0f64, 0f64);
         let mut mixed_all = tmp::<f32>(&s, t * h)?;
@@ -780,6 +792,13 @@ impl<'a> Engine<'a> {
         }
         if tm {
             eprintln!("[prefill pass {t}] embed + n-gram host {:.0} ms, mixers {:.0} ms, MoE {:.0} ms", t_emb * 1e3, t_mix * 1e3, t_moe * 1e3);
+        }
+        if self.layers.len() > c.num_hidden_layers {
+            // MTP KV for rows 0 .. t-1 (next tokens known); the last row waits for its next token.
+            self.mtp_kv_rows(&hs.slice(0..(t - 1) * row), &tokens[1..], p0)?;
+            let mut last = tmp::<f32>(&s, row)?;
+            s.memcpy_dtod(&hs.slice((t - 1) * row..t * row), &mut last)?;
+            self.mtp_pend = Some((last, p0 + t - 1));
         }
         self.pos += t;
         match logits {
@@ -962,10 +981,50 @@ impl<'a> Engine<'a> {
         self.exl3_rows(&format!("{p}.out_proj"), &out, t)
     }
 
+    /// The MTP layer's K / V (and indexer keys) at positions p0 .. p0 + n for main-model hidden rows `hs` [n][hc*h]
+    /// and their next tokens: input branches + attention hyper-connection + attention (output unused). Keeps the
+    /// draft layer's attention context complete (prompt rows, accepted verify rows). No-op without the MTP layer.
+    pub(crate) fn mtp_kv_rows(&mut self, hs: &cudarc::driver::CudaView<f32>, next: &[u32], p0: usize) -> Result<()> {
+        let c = self.cfg.clone();
+        let lm = c.num_hidden_layers;
+        if self.layers.len() <= lm || next.is_empty() || std::env::var("BESPOKE_MTP_FILL").as_deref() == Ok("0") {
+            return Ok(());
+        }
+        let (h, hc) = (c.hidden_size, c.hc_count);
+        let row = hc * h;
+        let s = self.gpu.stream.clone();
+        let ub: usize = std::env::var("BESPOKE_UBATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(1024);
+        let mut i = 0;
+        while i < next.len() {
+            let n = ub.min(next.len() - i);
+            let mut emb = Vec::with_capacity(n * h);
+            for &tok in &next[i..i + n] {
+                emb.extend(self.ck.row_f32(&format!("{P}.embed_tokens.weight"), tok as usize)?);
+            }
+            let e = s.clone_htod(&emb)?;
+            let en = self.rmsnorm_rows(&e, "mtp.pre_fc_norm_embedding.weight", h, n)?;
+            let e2 = self.exl3_rows("mtp.fc_embedding", &en, n)?;
+            let mut hr = tmp::<f32>(&s, n * row)?;
+            s.memcpy_dtod(&hs.slice(i * row..(i + n) * row), &mut hr)?;
+            let hn = self.rmsnorm_rows(&hr, "mtp.pre_fc_norm_hidden.weight", row, n)?;
+            let mut rs = self.exl3_rows("mtp.fc_hidden", &hn, n * hc)?;
+            {
+                let (hi, hci, ni) = (h as i32, hc as i32, n as i32);
+                let mut b = s.launch_builder(&self.k.add_bcast);
+                b.arg(&mut rs).arg(&e2).arg(&hi).arg(&hci).arg(&ni);
+                unsafe { b.launch(cfg1(n * row, 256))? };
+            }
+            let (mixed, _) = self.gated_residual_rows("mtp.layers.0.attn_hyper_connection", &rs, n, true)?;
+            let _ = self.attn_rows(lm, &mixed, n, p0 + i)?;
+            i += n;
+        }
+        Ok(())
+    }
+
     fn attn_rows(&mut self, l: usize, x: &CudaSlice<f32>, t: usize, p0: usize) -> Result<CudaSlice<f32>> {
         let pk = self.prefill_k.clone().expect("prefill kernels");
         let c = self.cfg.clone();
-        let p = format!("{P}.layers.{l}.self_attn");
+        let p = format!("{}.self_attn", crate::flashnext::layer_name(&c, l));
         let s = self.gpu.stream.clone();
         let (nh, nkv, hd) = (c.num_attention_heads, c.num_key_value_heads, c.head_dim);
         let rot = (hd as f64 * c.rope_parameters.partial_rotary_factor) as i32;
