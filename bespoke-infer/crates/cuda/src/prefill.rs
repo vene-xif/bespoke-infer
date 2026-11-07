@@ -368,6 +368,7 @@ impl<'a> Engine<'a> {
         ensure!((1..=8).contains(&t) && ngram_ids.len() == t, "step_multi: 1..=8 tokens");
         ensure!(self.pos + t <= self.max_ctx, "context full");
         let s = self.gpu.stream.clone();
+        let t_start = std::time::Instant::now();
         let p0 = self.pos;
         let row = hc * h;
         let mut emb = Vec::with_capacity(t * row);
@@ -398,6 +399,11 @@ impl<'a> Engine<'a> {
             self.inject_rows(&mut hs, &out, inj.as_ref().unwrap(), t)?;
         }
         self.pos += t;
+        if std::env::var("BESPOKE_MULTI_TIME").is_ok() {
+            let enq = t_start.elapsed().as_secs_f64();
+            s.synchronize()?;
+            eprintln!("[step_multi T={t}] host enqueue {:.1} ms, GPU done at {:.1} ms", enq * 1e3, t_start.elapsed().as_secs_f64() * 1e3);
+        }
         s.memcpy_dtod(&hs.slice((t - 1) * row..t * row), &mut self.last_hs)?;
         let (mixed, _) = self.gated_residual_rows(&format!("{P}.hyper_connection_mixer"), &hs, t, false)?;
         let lg = s.clone_dtoh(&self.lin_rows("lm_head", &mixed, t)?)?;
