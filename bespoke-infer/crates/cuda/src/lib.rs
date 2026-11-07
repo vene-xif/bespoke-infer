@@ -25,7 +25,8 @@ impl Gpu {
         // SAFETY: we order all work explicitly (one compute stream; any other stream joins through explicit events),
         // so cudarc's per-buffer read/write event tracking is redundant host work on every launch.
         unsafe { ctx.disable_event_tracking() };
-        let stream = ctx.default_stream();
+        // A created stream (the legacy default stream can't be captured into graphs).
+        let stream = ctx.new_stream()?;
         let exl3 = ctx.load_module(Ptx::from_binary(cubins::EXL3.to_vec())).context("loading exl3 cubin")?;
         Ok(Gpu { ctx, stream, exl3 })
     }

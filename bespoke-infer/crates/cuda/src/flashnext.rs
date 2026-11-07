@@ -422,6 +422,17 @@ pub struct Engine<'a> {
     pub(crate) stage_rec: CudaSlice<i32>,
     pub(crate) range_len_dev: CudaSlice<u64>,
     pub(crate) cache: ExpertCache,
+    /// Per-token scalars read by kernels [pos, n_vis, n_sel, n_blocks, n_chunks, ..] (device), and pinned staging for
+    /// them, the embedding row (4 streams) and the n-gram rows: inputs of a captured step come from fixed addresses.
+    pub(crate) prm_dev: CudaSlice<i32>,
+    prm_host: *mut i32,
+    emb_host: *mut f32,
+    emb_dev: CudaSlice<f32>,
+    ng_host: *mut f32,
+    ng_dev: CudaSlice<f32>,
+    logits_dev: CudaSlice<f32>,
+    /// Captured decode steps: [dense attention, QSA attention].
+    graphs: [Option<cudarc::driver::CudaGraph>; 2],
     pub(crate) layers: Vec<LayerState>,
     pub(crate) ple_hist: CudaSlice<f32>,
     pub(crate) max_ctx: usize,
@@ -603,7 +614,28 @@ impl<'a> Engine<'a> {
         let range_len_dev = s.clone_htod(&lens)?;
         let stage_ctr = s.alloc_zeros::<i32>(1)?;
         let stage_rec = s.alloc_zeros::<i32>(nl * cfg.num_experts_per_tok)?;
+        let pin = |bytes: usize| -> Result<*mut std::ffi::c_void> {
+            let mut p: *mut std::ffi::c_void = std::ptr::null_mut();
+            let r = unsafe { cudarc::driver::sys::cuMemHostAlloc(&mut p, bytes, 0) };
+            ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "pinned staging: {r:?}");
+            Ok(p)
+        };
+        let prm_host = pin(64)? as *mut i32;
+        let emb_host = pin(cfg.hc_count * cfg.hidden_size * 4)? as *mut f32;
+        let ng_host = pin(cfg.ple_embed_dim * 4)? as *mut f32;
+        let prm_dev = s.alloc_zeros::<i32>(16)?;
+        let emb_dev = s.alloc_zeros::<f32>(cfg.hc_count * cfg.hidden_size)?;
+        let ng_dev = s.alloc_zeros::<f32>(cfg.ple_embed_dim)?;
+        let logits_dev = s.alloc_zeros::<f32>(cfg.vocab_size)?;
         Ok(Engine {
+            prm_dev,
+            prm_host,
+            emb_host,
+            emb_dev,
+            ng_host,
+            ng_dev,
+            logits_dev,
+            graphs: [None, None],
             prefill_k: Some(crate::prefill::PrefillKernels::load(&gpu.ctx)?),
             gpu,
             copy: gpu.ctx.new_stream()?,
@@ -814,35 +846,45 @@ impl<'a> Engine<'a> {
     pub fn step(&mut self, token: u32, ngram_ids: &[u64]) -> Result<Vec<f32>> {
         ensure!(self.pos < self.max_ctx, "context full");
         let c = self.cfg.clone();
-        let hc = c.hc_count;
+        let (h, hc) = (c.hidden_size, c.hc_count);
         let s = self.gpu.stream.clone();
-        s.memset_zeros(&mut self.stage_ctr)?;
-        self.mark("other")?;
+        // Host side: stage this token's inputs and scalars in pinned memory.
         let emb = self.ck.row_f32(&format!("{P}.embed_tokens.weight"), token as usize)?;
-        let mut hs = s.clone_htod(&emb.repeat(hc))?;
-        self.mark("embed")?;
-        for l in 0..c.num_hidden_layers {
-            if c.ple_layer_ids.contains(&(l + 1)) {
-                self.ple(l, &mut hs, ngram_ids)?;
-                self.mark("ple")?;
-            }
-            let attn = c.layer_types[l] == "full_attention";
-            let (mixed, inj) = self.gated_residual(&format!("{P}.layers.{l}.attn_hyper_connection"), &hs, true)?;
-            self.mark("hc")?;
-            let out = if attn { self.attention(l, &mixed)? } else { self.gdn(l, &mixed)? };
-            self.mark(if attn { "attn" } else { "gdn" })?;
-            self.inject(&mut hs, &out, inj.as_ref().unwrap())?;
-            let (mixed, inj) = self.gated_residual(&format!("{P}.layers.{l}.mlp_hyper_connection"), &hs, true)?;
-            self.mark("hc")?;
-            let out = self.moe(l, &mixed)?;
-            self.inject(&mut hs, &out, inj.as_ref().unwrap())?;
-            self.mark("moe")?;
+        let mut ng = Vec::with_capacity(c.ple_embed_dim);
+        for &id in ngram_ids {
+            ng.extend(self.ngram.row(id)?);
         }
-        let (mixed, _) = self.gated_residual(&format!("{P}.hyper_connection_mixer"), &hs, false)?;
-        let logits = self.lin("lm_head", &mixed)?;
+        let ratio = c.indexer_compress_ratio;
+        let n_vis = self.pos + 1;
+        let dense = n_vis <= c.indexer_budget;
+        let nb = n_vis / ratio;
+        let n_sel = if dense { n_vis } else { c.indexer_budget + (n_vis - nb * ratio) };
+        let prm = [self.pos as i32, n_vis as i32, n_sel as i32, nb as i32, n_sel.div_ceil(64) as i32, 0, 0, 0];
+        unsafe {
+            for s_ in 0..hc {
+                std::ptr::copy_nonoverlapping(emb.as_ptr(), self.emb_host.add(s_ * h), h);
+            }
+            std::ptr::copy_nonoverlapping(ng.as_ptr(), self.ng_host, ng.len());
+            std::ptr::copy_nonoverlapping(prm.as_ptr(), self.prm_host, prm.len());
+        }
+        let graphs_on = self.prof.is_none() && std::env::var("BESPOKE_GRAPH").as_deref() != Ok("0");
+        let bucket = (!dense) as usize;
+        if graphs_on {
+            if self.graphs[bucket].is_none() {
+                s.begin_capture(cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
+                let r = self.step_body();
+                let g = s.end_capture(cudarc::driver::sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH)?;
+                r?;
+                self.graphs[bucket] = Some(g.ok_or_else(|| anyhow!("empty graph"))?);
+            }
+            self.graphs[bucket].as_ref().unwrap().launch()?;
+        } else {
+            self.step_body()?;
+        }
         self.pos += 1;
-        let out = s.clone_dtoh(&logits)?;
+        let out = s.clone_dtoh(&self.logits_dev)?;
         self.mark("head")?;
+        let nr = c.num_experts_per_tok;
         // Between tokens: routing record -> cache admissions (async copies) -> residency table for the next token.
         let nr = c.num_experts_per_tok;
         let routes_flat = s.clone_dtoh(&self.route_idx)?;
@@ -867,11 +909,8 @@ impl<'a> Engine<'a> {
         let (h, hc) = (c.hidden_size, c.hc_count);
         let p = format!("{P}.layers.{l}.ple");
         let s = self.gpu.stream.clone();
-        let mut e = Vec::with_capacity(c.ple_embed_dim);
-        for &id in ids {
-            e.extend(self.ngram.row(id)?);
-        }
-        let e = s.clone_htod(&e)?;
+        let _ = ids; // rows were staged into ng_dev by step()
+        let e = self.ng_dev.clone();
         let key = self.gemv(&format!("{p}.key_proj.weight"), &e)?;
         let value = self.gemv(&format!("{p}.value_proj.weight"), &e)?;
         let keyn = self.rmsnorm(&key, &format!("{p}.norm_key.weight"), h, hc)?;
@@ -934,6 +973,48 @@ impl<'a> Engine<'a> {
         self.lin(&format!("{p}.out_proj"), &out)
     }
 
+    /// The device work of one decode step (captured into a graph when enabled): inputs from the pinned staging
+    /// buffers, logits into `logits_dev`.
+    fn step_body(&mut self) -> Result<()> {
+        let c = self.cfg.clone();
+        let s = self.gpu.stream.clone();
+        use cudarc::driver::DevicePtr;
+        let cp = |dst: u64, src: *const std::ffi::c_void, bytes: usize| -> Result<()> {
+            let r = unsafe { cudarc::driver::sys::cuMemcpyHtoDAsync_v2(dst, src, bytes, s.cu_stream()) };
+            ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "staging copy: {r:?}");
+            Ok(())
+        };
+        cp(self.prm_dev.device_ptr(&s).0, self.prm_host as *const _, 64)?;
+        cp(self.emb_dev.device_ptr(&s).0, self.emb_host as *const _, self.emb_dev.len() * 4)?;
+        cp(self.ng_dev.device_ptr(&s).0, self.ng_host as *const _, self.ng_dev.len() * 4)?;
+        s.memset_zeros(&mut self.stage_ctr)?;
+        self.mark("other")?;
+        let mut hs = tmp::<f32>(&s, self.emb_dev.len())?;
+        s.memcpy_dtod(&self.emb_dev, &mut hs)?;
+        self.mark("embed")?;
+        for l in 0..c.num_hidden_layers {
+            if c.ple_layer_ids.contains(&(l + 1)) {
+                self.ple(l, &mut hs, &[])?;
+                self.mark("ple")?;
+            }
+            let attn = c.layer_types[l] == "full_attention";
+            let (mixed, inj) = self.gated_residual(&format!("{P}.layers.{l}.attn_hyper_connection"), &hs, true)?;
+            self.mark("hc")?;
+            let out = if attn { self.attention(l, &mixed)? } else { self.gdn(l, &mixed)? };
+            self.mark(if attn { "attn" } else { "gdn" })?;
+            self.inject(&mut hs, &out, inj.as_ref().unwrap())?;
+            let (mixed, inj) = self.gated_residual(&format!("{P}.layers.{l}.mlp_hyper_connection"), &hs, true)?;
+            self.mark("hc")?;
+            let out = self.moe(l, &mixed)?;
+            self.inject(&mut hs, &out, inj.as_ref().unwrap())?;
+            self.mark("moe")?;
+        }
+        let (mixed, _) = self.gated_residual(&format!("{P}.hyper_connection_mixer"), &hs, false)?;
+        let logits = self.lin("lm_head", &mixed)?;
+        s.memcpy_dtod(&logits, &mut self.logits_dev)?;
+        Ok(())
+    }
+
     fn attention(&mut self, l: usize, x: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
         let c = self.cfg.clone();
         let p = format!("{P}.layers.{l}.self_attn");
@@ -942,7 +1023,6 @@ impl<'a> Engine<'a> {
         let rot = (hd as f64 * c.rope_parameters.partial_rotary_factor) as i32;
         let theta = c.rope_parameters.rope_theta as f32;
         let eps = c.rms_norm_eps as f32;
-        let pos = self.pos as i32;
         let q_raw = self.lin(&format!("{p}.q_proj"), x)?;
         let k_raw = self.lin(&format!("{p}.k_proj"), x)?;
         let v_raw = self.lin(&format!("{p}.v_proj"), x)?;
@@ -957,7 +1037,7 @@ impl<'a> Engine<'a> {
             let mut b = s.launch_builder(&self.k.attn_prep);
             b.arg(&q_raw).arg(&k_raw).arg(&v_raw).arg(&qn.data).arg(&kn.data).arg(&qn.wtype).arg(&mut q).arg(&mut gate)
                 .arg(st.kcache.as_mut().unwrap()).arg(st.vcache.as_mut().unwrap()).arg(&nhi).arg(&nkvi).arg(&hdi)
-                .arg(&rot).arg(&pos).arg(&theta).arg(&eps);
+                .arg(&rot).arg(&self.prm_dev).arg(&theta).arg(&eps);
             unsafe { b.launch(grid(nh + nkv, hd as u32, (hd * 4) as u32))? };
         }
         // QSA indexer: always maintained (raw keys, block keys); selection used once the budget is exceeded.
@@ -971,38 +1051,34 @@ impl<'a> Engine<'a> {
             let st = &mut self.layers[l];
             let mut b = s.launch_builder(&self.k.qsa_index);
             b.arg(&qk_ix).arg(st.raw_keys.as_mut().unwrap()).arg(st.block_keys.as_mut().unwrap()).arg(&iqn.data).arg(&ikn.data)
-                .arg(&iqn.wtype).arg(&mut iq).arg(&ihi).arg(&ihdi).arg(&ratioi).arg(&irot).arg(&pos).arg(&theta).arg(&eps);
+                .arg(&iqn.wtype).arg(&mut iq).arg(&ihi).arg(&ihdi).arg(&ratioi).arg(&irot).arg(&self.prm_dev).arg(&theta).arg(&eps);
             unsafe { b.launch(grid(1, ihd as u32, ((ih + 1) * ihd * 4) as u32))? };
         }
         let n_vis = self.pos + 1;
         let dense = n_vis <= c.indexer_budget;
-        let mut sel = tmp::<i32>(&self.gpu.stream, self.max_ctx)?;
-        let n_sel = if dense {
-            n_vis
-        } else {
-            let nb = n_vis / ratio;
-            let mut scores = tmp::<f32>(&self.gpu.stream, nb)?;
-            let nbi = nb as i32;
+        let max_sel = c.indexer_budget + ratio;
+        let mut sel = tmp::<i32>(&self.gpu.stream, max_sel)?;
+        if !dense {
+            // Grids sized for the whole context; kernels read the live counts from the params buffer.
+            let nb_max = self.max_ctx / ratio;
+            let mut scores = tmp::<f32>(&self.gpu.stream, nb_max.max(1))?;
             {
                 let st = &self.layers[l];
                 let mut b = s.launch_builder(&self.k.qsa_score);
-                b.arg(&iq).arg(st.block_keys.as_ref().unwrap()).arg(&mut scores).arg(&nbi).arg(&ihi).arg(&ihdi);
-                unsafe { b.launch(grid(nb.div_ceil(8), 256, 0))? };
+                b.arg(&iq).arg(st.block_keys.as_ref().unwrap()).arg(&mut scores).arg(&self.prm_dev).arg(&ihi).arg(&ihdi);
+                unsafe { b.launch(grid(nb_max.div_ceil(8).max(1), 256, 0))? };
             }
             let mut n_sel_dev = tmp::<i32>(&self.gpu.stream, 1)?;
             let kk = (c.indexer_budget / ratio) as i32;
             let mut b = s.launch_builder(&self.k.qsa_select);
-            b.arg(&scores).arg(&nbi).arg(&kk).arg(&ratioi).arg(&pos).arg(&mut sel).arg(&mut n_sel_dev);
+            b.arg(&scores).arg(&self.prm_dev).arg(&kk).arg(&ratioi).arg(&mut sel).arg(&mut n_sel_dev);
             unsafe { b.launch(grid(1, 1024, 0))? };
-            // The selected count is fixed by the budget: all of `kk` blocks plus the tail.
-            (kk as usize) * ratio + (n_vis - nb * ratio)
-        };
-        let nch = n_sel.div_ceil(64);
-        let mut pm = tmp::<f32>(&self.gpu.stream, nh * nch)?;
-        let mut pl = tmp::<f32>(&self.gpu.stream, nh * nch)?;
-        let mut pacc = tmp::<f32>(&self.gpu.stream, nh * nch * hd)?;
+        }
+        let nch_max = max_sel.div_ceil(64);
+        let mut pm = tmp::<f32>(&self.gpu.stream, nh * nch_max)?;
+        let mut pl = tmp::<f32>(&self.gpu.stream, nh * nch_max)?;
+        let mut pacc = tmp::<f32>(&self.gpu.stream, nh * nch_max * hd)?;
         let scale = 1.0f32 / (hd as f32).sqrt();
-        let nsi = n_sel as i32;
         let null: u64 = 0;
         {
             let st = &self.layers[l];
@@ -1013,15 +1089,15 @@ impl<'a> Engine<'a> {
             } else {
                 b.arg(&sel);
             }
-            b.arg(&nsi).arg(&mut pm).arg(&mut pl).arg(&mut pacc).arg(&nhi).arg(&nkvi).arg(&hdi).arg(&scale);
-            let cfg = LaunchConfig { grid_dim: (nh as u32, nch as u32, 1), block_dim: (hd as u32, 1, 1), shared_mem_bytes: 0 };
+            b.arg(&self.prm_dev).arg(&mut pm).arg(&mut pl).arg(&mut pacc).arg(&nhi).arg(&nkvi).arg(&hdi).arg(&scale);
+            let cfg = LaunchConfig { grid_dim: (nh as u32, nch_max as u32, 1), block_dim: (hd as u32, 1, 1), shared_mem_bytes: 0 };
             unsafe { b.launch(cfg)? };
         }
         let mut att = tmp::<f32>(&self.gpu.stream, nh * hd)?;
-        let nchi = nch as i32;
+        let nchs = nch_max as i32;
         {
             let mut b = s.launch_builder(&self.k.attn_merge);
-            b.arg(&pm).arg(&pl).arg(&pacc).arg(&gate).arg(&mut att).arg(&nchi).arg(&hdi);
+            b.arg(&pm).arg(&pl).arg(&pacc).arg(&gate).arg(&mut att).arg(&nchs).arg(&self.prm_dev).arg(&hdi);
             unsafe { b.launch(grid(nh, hd as u32, 0))? };
         }
         self.lin(&format!("{p}.o_proj"), &att)

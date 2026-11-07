@@ -247,9 +247,10 @@ extern "C" __global__ void gdn_step(const float* __restrict__ conv, const float*
 extern "C" __global__ void attn_prep(const float* __restrict__ q_raw, const float* __restrict__ k_raw, const float* __restrict__ v_raw,
                                      const void* __restrict__ qn_w, const void* __restrict__ kn_w, int wtype,
                                      float* __restrict__ q, float* __restrict__ gate, float* __restrict__ kcache, float* __restrict__ vcache,
-                                     int nh, int nkv, int hd, int rot, int pos, float theta, float eps)
+                                     int nh, int nkv, int hd, int rot, const int* __restrict__ prm, float theta, float eps)
 {
     extern __shared__ float s[];
+    const int pos = prm[0];
     int hblk = blockIdx.x, d = threadIdx.x;
     bool is_q = hblk < nh;
     int hh = is_q ? hblk : hblk - nh;
@@ -307,8 +308,9 @@ extern "C" __global__ void attn_decode(const float* __restrict__ q, const float*
 // Then scores all complete blocks: score_b = sum_h relu(q_h · K_b) / sqrt(ihd). One block of ihd threads.
 extern "C" __global__ void qsa_index(const float* __restrict__ qk_raw, float* __restrict__ raw_keys, float* __restrict__ block_keys,
                                      const void* __restrict__ qn_w, const void* __restrict__ kn_w, int wtype,
-                                     float* __restrict__ q_out, int ih, int ihd, int ratio, int rot, int pos, float theta, float eps)
+                                     float* __restrict__ q_out, int ih, int ihd, int ratio, int rot, const int* __restrict__ prm, float theta, float eps)
 {
+    const int pos = prm[0];
     extern __shared__ float s[];  // [ih * ihd] queries, then [ihd] scratch
     float* qs = s;
     float* tmp = s + ih * ihd;
@@ -357,9 +359,10 @@ extern "C" __global__ void qsa_index(const float* __restrict__ qk_raw, float* __
 
 // Select the top `k` of n block scores (ties: lower index first) by binary search on the threshold, then emit the
 // token positions of the selected blocks in ascending order plus the tail [complete*ratio, pos]. One block, 1024 thr.
-extern "C" __global__ void qsa_select(const float* __restrict__ scores, int n, int k, int ratio, int pos,
+extern "C" __global__ void qsa_select(const float* __restrict__ scores, const int* __restrict__ prm, int k, int ratio,
                                       int* __restrict__ sel, int* __restrict__ n_sel)
 {
+    const int pos = prm[0], n = prm[3];
     __shared__ int cnt;
     __shared__ unsigned lo_s, hi_s;
     // Order-preserving map of floats to uints.
@@ -879,12 +882,14 @@ extern "C" __global__ void gemv_rows_v(const void* __restrict__ w, int wtype, co
 // 256 threads (hd = 256). Warps compute dot products (8 dims per lane), then each thread accumulates one value dim.
 // Writes m (max score), l (sum exp) and acc[hd] (unnormalized) per (head, chunk).
 extern "C" __global__ void attn_partial(const float* __restrict__ q, const float* __restrict__ kcache, const float* __restrict__ vcache,
-                                        const int* __restrict__ sel, int n_sel, float* __restrict__ pm, float* __restrict__ pl,
+                                        const int* __restrict__ sel, const int* __restrict__ prm, float* __restrict__ pm, float* __restrict__ pl,
                                         float* __restrict__ pacc, int nh, int nkv, int hd, float scale)
 {
     __shared__ float sc[ATT_CHUNK];
     __shared__ int pos[ATT_CHUNK];
+    const int n_sel = prm[2];
     int hh = blockIdx.x, c = blockIdx.y, nch = gridDim.y;
+    if (c * ATT_CHUNK >= n_sel) return;
     int kh = hh / (nh / nkv);
     int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
     int t0 = c * ATT_CHUNK, cnt = min(ATT_CHUNK, n_sel - t0);
@@ -918,15 +923,16 @@ extern "C" __global__ void attn_partial(const float* __restrict__ q, const float
 
 // Merge the chunks of each head in order, normalize, apply the sigmoid output gate. One block per head, hd threads.
 extern "C" __global__ void attn_merge(const float* __restrict__ pm, const float* __restrict__ pl, const float* __restrict__ pacc,
-                                      const float* __restrict__ gate, float* __restrict__ out, int nch, int hd)
+                                      const float* __restrict__ gate, float* __restrict__ out, int nch_stride, const int* __restrict__ prm, int hd)
 {
     int hh = blockIdx.x, d = threadIdx.x;
+    const int nch = prm[4];
     float m = -FLT_MAX;
-    for (int c = 0; c < nch; ++c) m = fmaxf(m, pm[hh * nch + c]);
+    for (int c = 0; c < nch; ++c) m = fmaxf(m, pm[hh * nch_stride + c]);
     float l = 0.f, acc = 0.f;
     for (int c = 0; c < nch; ++c)
     {
-        size_t o = (size_t) hh * nch + c;
+        size_t o = (size_t) hh * nch_stride + c;
         float f = expf(pm[o] - m);
         l += pl[o] * f;
         acc += pacc[o * hd + d] * f;
@@ -937,10 +943,10 @@ extern "C" __global__ void attn_merge(const float* __restrict__ pm, const float*
 // QSA block scores for n complete blocks: score_b = sum_h relu(q_h · K_b) / sqrt(ihd). One warp per block key;
 // queries (already normed + RoPE'd, [ih * ihd]) from qs. ihd = 128: 4 dims per lane.
 extern "C" __global__ void qsa_score(const float* __restrict__ qs, const float* __restrict__ block_keys, float* __restrict__ scores,
-                                     int n, int ih, int ihd)
+                                     const int* __restrict__ prm, int ih, int ihd)
 {
     int b = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
-    if (b >= n) return;
+    if (b >= prm[3]) return;
     const float4 k = ((const float4*) (block_keys + (size_t) b * ihd))[lane];
     float tot = 0.f;
     for (int hh = 0; hh < ih; ++hh)
