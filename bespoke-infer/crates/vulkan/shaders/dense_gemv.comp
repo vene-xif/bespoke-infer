@@ -1,0 +1,14 @@
+#version 460
+// y[o] = W[o, :] . x for a row-major f32 W [n_out, n_in] (n_in % 4 == 0). One subgroup per row, 8 rows per group.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { V4 w; V4 x; F32 y; int n_out; int n_in; } pc;
+void main() {
+    int row = int(gl_WorkGroupID.x) * 8 + int(gl_SubgroupID);
+    if (row >= pc.n_out) return;
+    int n4 = pc.n_in / 4;
+    float acc = 0.0;
+    for (int i = int(gl_SubgroupInvocationID); i < n4; i += 32) acc += dot(pc.w.v[row * n4 + i], pc.x.v[i]);
+    acc = subgroupAdd(acc);
+    if (gl_SubgroupInvocationID == 0) pc.y.v[row] = acc;
+}

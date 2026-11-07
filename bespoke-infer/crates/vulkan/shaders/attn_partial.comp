@@ -1,0 +1,40 @@
+#version 460
+// Decode attention, one chunk of 256 keys for one q head (hd = 256): part m, l, acc[hd]. Grid (nchunks, nh).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { F32 q; F32 kc; F32 vc; F32 pm; F32 pl; F32 pacc; int nh; int nkv; int n; float scale; } pc;
+shared float sq[256], sp[256], red[8];
+void main() {
+    const int hd = 256;
+    int c = int(gl_WorkGroupID.x), h = int(gl_WorkGroupID.y), t = int(gl_LocalInvocationID.x);
+    int kh = h / (pc.nh / pc.nkv);
+    sq[t] = pc.q.v[h * hd + t];
+    barrier();
+    int key = c * 256 + t;
+    float sc = -1e30;
+    if (key < pc.n) {
+        int kb = (key * pc.nkv + kh) * hd;
+        float a = 0.0;
+        for (int i = 0; i < hd; ++i) a += sq[i] * pc.kc.v[kb + i];
+        sc = a * pc.scale;
+    }
+    float m = subgroupMax(sc);
+    if (gl_SubgroupInvocationID == 0) red[gl_SubgroupID] = m;
+    barrier();
+    float M = red[0];
+    for (int i = 1; i < 8; ++i) M = max(M, red[i]);
+    barrier();
+    float p = key < pc.n ? exp(sc - M) : 0.0;
+    sp[t] = p;
+    float l = subgroupAdd(p);
+    if (gl_SubgroupInvocationID == 0) red[gl_SubgroupID] = l;
+    barrier();
+    float L = 0.0;
+    for (int i = 0; i < 8; ++i) L += red[i];
+    int nk = min(256, pc.n - c * 256);
+    float acc = 0.0;
+    for (int i = 0; i < nk; ++i) acc += sp[i] * pc.vc.v[((c * 256 + i) * pc.nkv + kh) * hd + t];
+    int nch = (pc.n + 255) / 256;
+    pc.pacc.v[(h * nch + c) * hd + t] = acc;
+    if (t == 0) { pc.pm.v[h * nch + c] = M; pc.pl.v[h * nch + c] = L; }
+}

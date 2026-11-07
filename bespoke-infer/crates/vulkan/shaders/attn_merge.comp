@@ -1,0 +1,19 @@
+#version 460
+// Merge attention chunks; out = softmax-weighted V * sigmoid(gate). Grid (nh), hd = 256 threads.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { F32 pm; F32 pl; F32 pacc; F32 gate; F32 out_; int n; } pc;
+void main() {
+    const int hd = 256;
+    int h = int(gl_WorkGroupID.x), t = int(gl_LocalInvocationID.x);
+    int nch = (pc.n + 255) / 256;
+    float M = -1e30;
+    for (int c = 0; c < nch; ++c) M = max(M, pc.pm.v[h * nch + c]);
+    float L = 0.0, acc = 0.0;
+    for (int c = 0; c < nch; ++c) {
+        float e = exp(pc.pm.v[h * nch + c] - M);
+        L += e * pc.pl.v[h * nch + c];
+        acc += e * pc.pacc.v[(h * nch + c) * hd + t];
+    }
+    pc.out_.v[h * hd + t] = acc / L * sigm(pc.gate.v[h * hd + t]);
+}

@@ -1,0 +1,10 @@
+#version 460
+// act[r][i] = silu(gu[r][i]) * gu[rows + r][i], rows x inter.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { F32 gu; F32 act; int rows; int inter; } pc;
+void main() {
+    int i = int(gl_GlobalInvocationID.x);
+    if (i >= pc.rows * pc.inter) return;
+    pc.act.v[i] = silu_(pc.gu.v[i]) * pc.gu.v[pc.rows * pc.inter + i];
+}

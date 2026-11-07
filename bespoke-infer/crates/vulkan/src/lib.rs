@@ -5,6 +5,9 @@ use anyhow::{anyhow, ensure, Context, Result};
 use ash::vk;
 use std::ffi::CStr;
 
+pub mod rt;
+pub mod sage;
+
 pub mod spirv {
     include!(concat!(env!("OUT_DIR"), "/spirv.rs"));
 }
@@ -14,8 +17,8 @@ pub struct Vk {
     instance: ash::Instance,
     pub pdev: vk::PhysicalDevice,
     pub device: ash::Device,
-    queue: vk::Queue,
-    pool: vk::CommandPool,
+    pub queue: vk::Queue,
+    pub pool: vk::CommandPool,
     mem_props: vk::PhysicalDeviceMemoryProperties,
     pub name: String,
 }
@@ -58,9 +61,22 @@ impl Vk {
         let prio = [1.0f32];
         let qinfo = [vk::DeviceQueueCreateInfo::default().queue_family_index(qf).queue_priorities(&prio)];
         let mut f11 = vk::PhysicalDeviceVulkan11Features::default().storage_buffer16_bit_access(true);
-        let mut f12 = vk::PhysicalDeviceVulkan12Features::default().shader_float16(true).shader_int8(true);
+        let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
+            .shader_float16(true)
+            .shader_int8(true)
+            .buffer_device_address(true)
+            .storage_buffer8_bit_access(true);
+        let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
+            .subgroup_size_control(true)
+            .compute_full_subgroups(true)
+            .shader_integer_dot_product(true);
         let core = vk::PhysicalDeviceFeatures::default().shader_int16(true).shader_int64(true);
-        let info = vk::DeviceCreateInfo::default().queue_create_infos(&qinfo).enabled_features(&core).push_next(&mut f11).push_next(&mut f12);
+        let info = vk::DeviceCreateInfo::default()
+            .queue_create_infos(&qinfo)
+            .enabled_features(&core)
+            .push_next(&mut f11)
+            .push_next(&mut f12)
+            .push_next(&mut f13);
         let device = unsafe { instance.create_device(pdev, &info, None)? };
         let queue = unsafe { device.get_device_queue(qf, 0) };
         let pool = unsafe {
@@ -73,7 +89,7 @@ impl Vk {
         Ok(Vk { _entry: entry, instance, pdev, device, queue, pool, mem_props, name })
     }
 
-    fn mem_type(&self, bits: u32, flags: vk::MemoryPropertyFlags) -> Result<u32> {
+    pub fn mem_type(&self, bits: u32, flags: vk::MemoryPropertyFlags) -> Result<u32> {
         (0..self.mem_props.memory_type_count)
             .find(|&i| bits & (1 << i) != 0 && self.mem_props.memory_types[i as usize].property_flags.contains(flags))
             .ok_or_else(|| anyhow!("no memory type with {flags:?}"))

@@ -1,0 +1,38 @@
+#version 460
+// Attention inputs for one position: per-head (1+w) RMSNorm of q and k, partial RoPE (first `rot` dims, rotate-half,
+// cos/sin precomputed on the host for this position in rope[0..rot/2) / rope[rot/2..rot)), K/V appended to the cache.
+// q_raw is [nh][2*hd] (query, gate). One workgroup (hd threads) per q head, then per kv head.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { F32 qraw; F32 kraw; F32 vraw; F32 qn; F32 kn; F32 q; F32 gate; F32 kc; F32 vc; F32 rope;
+                                  int nh; int nkv; int hd; int rot; int pos; float eps; } pc;
+shared float s[256], red[8];
+void main() {
+    int hb = int(gl_WorkGroupID.x), d = int(gl_LocalInvocationID.x);
+    bool is_q = hb < pc.nh;
+    int hh = is_q ? hb : hb - pc.nh;
+    float x = is_q ? pc.qraw.v[hh * 2 * pc.hd + d] : pc.kraw.v[hh * pc.hd + d];
+    float ss = subgroupAdd(x * x);
+    if (gl_SubgroupInvocationID == 0) red[gl_SubgroupID] = ss;
+    barrier();
+    float tot = 0.0;
+    for (uint i = 0; i < gl_NumSubgroups; ++i) tot += red[i];
+    float r = inversesqrt(tot / float(pc.hd) + pc.eps);
+    x = x * r * (1.0 + (is_q ? pc.qn.v[d] : pc.kn.v[d]));
+    s[d] = x;
+    barrier();
+    int hr = pc.rot / 2;
+    if (d < pc.rot) {
+        int i = d < hr ? d : d - hr;
+        float cs = pc.rope.v[i], sn = pc.rope.v[hr + i];
+        x = d < hr ? s[d] * cs - s[d + hr] * sn : s[d] * cs + s[d - hr] * sn;
+    }
+    if (is_q) {
+        pc.q.v[hh * pc.hd + d] = x;
+        pc.gate.v[hh * pc.hd + d] = pc.qraw.v[hh * 2 * pc.hd + pc.hd + d];
+    } else {
+        int o = (pc.pos * pc.nkv + hh) * pc.hd + d;
+        pc.kc.v[o] = x;
+        pc.vc.v[o] = pc.vraw.v[hh * pc.hd + d];
+    }
+}

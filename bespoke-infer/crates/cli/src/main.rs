@@ -121,6 +121,25 @@ enum Cmd {
         #[arg(long, default_value = "6900")]
         device: String,
     },
+    /// Vulkan decode engine (qwen3_5_moe): token-by-token forward over oracle cases, logits in the reference format.
+    #[cfg(feature = "vulkan")]
+    VkForward {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        inputs: PathBuf,
+        #[arg(long, value_delimiter = ',')]
+        cases: Vec<String>,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value = "6900")]
+        device: String,
+        /// VRAM budget for experts, GiB (the rest go to GTT host memory).
+        #[arg(long, default_value_t = 12.0)]
+        expert_vram_gb: f64,
+        #[arg(long, default_value_t = 8192)]
+        ctx: usize,
+    },
     /// EXL3 tools.
     Exl3 {
         #[command(subcommand)]
@@ -167,6 +186,10 @@ enum Eval {
 fn main() -> Result<()> {
     match Cli::parse().cmd {
         Cmd::Exl3 { what: Exl3::Compare { a, b, tensor } } => exl3_compare(a, b, tensor),
+        #[cfg(feature = "vulkan")]
+        Cmd::VkForward { model, inputs, cases, out, device, expert_vram_gb, ctx } => {
+            vk_forward(model, inputs, cases, out, device, expert_vram_gb, ctx)
+        }
         #[cfg(feature = "vulkan")]
         Cmd::VkCheck { model, tensors, device } => {
             let ck = bespoke_model::Checkpoint::open(&model)?;
@@ -370,6 +393,60 @@ fn ref_forward(model: PathBuf, ngram: Option<PathBuf>, inputs: PathBuf, cases: V
             out.join("manifest.json"),
             serde_json::to_string_pretty(&json!({"engine": "bespoke cpu reference", "cases": manifest_cases}))?,
         )?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "vulkan")]
+fn vk_forward(model: PathBuf, inputs: PathBuf, cases: Vec<String>, out: PathBuf, device: String, vram_gb: f64, ctx: usize) -> Result<()> {
+    use std::io::Write;
+    let ck = bespoke_model::Checkpoint::open(&model)?;
+    let cfg = bespoke_model::flashnext::Config::load(&model)?;
+    let t0 = std::time::Instant::now();
+    let mut eng = bespoke_vulkan::sage::SageEngine::new(&ck, cfg.clone(), &device, (vram_gb * (1u64 << 30) as f64) as usize, ctx)?;
+    eprintln!(
+        "[vk] {} loaded in {:.1}s: experts {} in VRAM, {} in host memory",
+        eng.vk.name,
+        t0.elapsed().as_secs_f64(),
+        eng.expert_vram,
+        eng.expert_host
+    );
+    let inputs = Inputs::open(&inputs)?;
+    std::fs::create_dir_all(&out)?;
+    let mut manifest_cases = vec![];
+    for id in &cases {
+        let case = inputs.cases.get(id).ok_or_else(|| anyhow::anyhow!("case {id} not in inputs"))?;
+        let positions = case.positions();
+        eng.reset();
+        let mut f = std::io::BufWriter::new(std::fs::File::create(out.join(format!("{id}.f32")))?);
+        let mut nonfinite = 0u64;
+        let mut times = vec![];
+        let mut want = positions.iter().peekable();
+        for (p, &t) in case.token_ids.iter().enumerate() {
+            if want.peek().is_none() {
+                break;
+            }
+            let ts = std::time::Instant::now();
+            let logits = eng.step(t)?;
+            times.push(ts.elapsed().as_secs_f64());
+            if want.peek() == Some(&&p) {
+                want.next();
+                for v in &logits {
+                    nonfinite += (!v.is_finite()) as u64;
+                    f.write_all(&v.to_le_bytes())?;
+                }
+            }
+        }
+        f.flush()?;
+        let mut s = times[times.len().min(3)..].to_vec();
+        s.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let med = s.get(s.len() / 2).copied().unwrap_or(f64::NAN);
+        eprintln!("[vk {id}] {} steps, median {:.2} ms/token ({:.1} t/s), {} dispatches/token, {nonfinite} non-finite", times.len(), med * 1e3, 1.0 / med, eng.dispatches());
+        manifest_cases.push(json!({
+            "id": id, "logits_file": format!("{id}.f32"), "shape": [positions.len(), cfg.vocab_size],
+            "nonfinite_count": nonfinite, "positions": positions,
+        }));
+        std::fs::write(out.join("manifest.json"), serde_json::to_string_pretty(&json!({"engine": "bespoke vulkan sage", "cases": manifest_cases}))?)?;
     }
     Ok(())
 }

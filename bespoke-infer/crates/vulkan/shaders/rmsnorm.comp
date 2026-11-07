@@ -1,0 +1,23 @@
+#version 460
+// y = x / rms(x) * (plus1 ? 1 + w : w), per group of `group` elements (w indexed within the group if wmod > 0).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { F32 x; F32 y; F32 w; int group; float eps; int plus1; int wmod; } pc;
+shared float red[8];
+void main() {
+    int g = int(gl_WorkGroupID.x), t = int(gl_LocalInvocationID.x);
+    int base = g * pc.group;
+    float ss = 0.0;
+    for (int i = t; i < pc.group; i += 256) { float v = pc.x.v[base + i]; ss += v * v; }
+    ss = subgroupAdd(ss);
+    if (gl_SubgroupInvocationID == 0) red[gl_SubgroupID] = ss;
+    barrier();
+    float tot = 0.0;
+    for (uint i = 0; i < gl_NumSubgroups; ++i) tot += red[i];
+    float r = inversesqrt(tot / float(pc.group) + pc.eps);
+    for (int i = t; i < pc.group; i += 256) {
+        int wi = pc.wmod > 0 ? i % pc.wmod : base + i;
+        float w = pc.w.v[wi];
+        pc.y.v[base + i] = pc.x.v[base + i] * r * (pc.plus1 != 0 ? 1.0 + w : w);
+    }
+}

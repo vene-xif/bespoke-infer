@@ -1,0 +1,20 @@
+#version 460
+// xr[j] = H128(x[desc.xrow] * suh) / sqrt(128), per 128-block. Grid (k/128, ndesc).
+#include "common.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant) uniform P { Descs desc; F32 x; F32 xr; int x_stride; int xr_stride; } pc;
+shared float s[128];
+void main() {
+    int j = int(gl_WorkGroupID.y), t = int(gl_LocalInvocationID.x), off = int(gl_WorkGroupID.x) * 128;
+    Desc d = pc.desc.d[j];
+    if (off >= d.k) return;
+    s[t] = pc.x.v[d.xrow * pc.x_stride + off + t] * float(F16(d.suh).v[off + t]);
+    barrier();
+    for (int h = 1; h < 128; h <<= 1) {
+        float a = s[t], b = s[t ^ h];
+        barrier();
+        s[t] = (t & h) != 0 ? (b - a) : (a + b);
+        barrier();
+    }
+    pc.xr.v[j * pc.xr_stride + off + t] = s[t] * 0.08838834764831845;
+}

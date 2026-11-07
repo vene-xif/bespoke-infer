@@ -1,0 +1,41 @@
+#version 460
+// Gated DeltaNet recurrent step, one value head per workgroup (dk = dv = 128): L2-normalized q, k; decay, delta rule;
+// output = RMSNorm(o) * w * gate(z) with gate silu (silu_gate != 0) or sigmoid. ab = [b(nv), a(nv)].
+#include "common.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant) uniform P { F32 conv; F32 ab; F32 z; F32 S; F32 a_log; F32 dt_bias; F32 norm_w; F32 out_;
+                                  int nk; int nv; float eps; int silu_gate; } pc;
+shared float q[128], kk[128], red[4];
+float bsum(float v) {
+    v = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0) red[gl_SubgroupID] = v;
+    barrier();
+    float t = red[0] + red[1] + red[2] + red[3];
+    barrier();
+    return t;
+}
+void main() {
+    const int dk = 128, dv = 128;
+    int hv = int(gl_WorkGroupID.x), j = int(gl_LocalInvocationID.x);
+    int hk = hv / (pc.nv / pc.nk);
+    int kd = pc.nk * dk;
+    float qv = pc.conv.v[hk * dk + j], kv = pc.conv.v[kd + hk * dk + j];
+    float qn = bsum(qv * qv), kn = bsum(kv * kv);
+    q[j] = qv * inversesqrt(qn + 1e-6) * inversesqrt(float(dk));
+    kk[j] = kv * inversesqrt(kn + 1e-6);
+    barrier();
+    float v = pc.conv.v[2 * kd + hv * dv + j];
+    float beta = sigm(pc.ab.v[hv]);
+    float g = -exp(pc.a_log.v[hv]) * softplus_(pc.ab.v[pc.nv + hv] + pc.dt_bias.v[hv]);
+    float decay = exp(g);
+    int sb = hv * dk * dv;
+    float mem = 0.0;
+    for (int i = 0; i < dk; ++i) { float sv = pc.S.v[sb + i * dv + j] * decay; pc.S.v[sb + i * dv + j] = sv; mem += sv * kk[i]; }
+    float delta = (v - mem) * beta;
+    float o = 0.0;
+    for (int i = 0; i < dk; ++i) { float sv = pc.S.v[sb + i * dv + j] + kk[i] * delta; pc.S.v[sb + i * dv + j] = sv; o += sv * q[i]; }
+    float ss = bsum(o * o);
+    float r = inversesqrt(ss / float(dv) + pc.eps);
+    float zz = pc.z.v[hv * dv + j];
+    pc.out_.v[hv * dv + j] = o * r * pc.norm_w.v[j] * (pc.silu_gate != 0 ? silu_(zz) : sigm(zz));
+}

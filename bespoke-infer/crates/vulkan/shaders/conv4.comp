@@ -1,0 +1,15 @@
+#version 460
+// Causal depthwise conv (kernel 4) one step: state [ch][3] holds the previous 3 inputs; y = silu(conv).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { F32 x; F32 state; F32 w; F32 y; int ch; } pc;
+void main() {
+    int c = int(gl_GlobalInvocationID.x);
+    if (c >= pc.ch) return;
+    float s0 = pc.state.v[c * 3], s1 = pc.state.v[c * 3 + 1], s2 = pc.state.v[c * 3 + 2], v = pc.x.v[c];
+    float acc = pc.w.v[c * 4] * s0 + pc.w.v[c * 4 + 1] * s1 + pc.w.v[c * 4 + 2] * s2 + pc.w.v[c * 4 + 3] * v;
+    pc.state.v[c * 3] = s1;
+    pc.state.v[c * 3 + 1] = s2;
+    pc.state.v[c * 3 + 2] = v;
+    pc.y.v[c] = silu_(acc);
+}
