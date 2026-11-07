@@ -73,11 +73,20 @@ pub fn run_job(backend: &mut dyn Backend, job: &Job) -> Result<JobStats> {
     // Checkpoint at the start of the last turn (the last <|im_start|>): the next request's history diverges there
     // (the assistant's reply is re-rendered by the template).
     let hint = job.turn_start.filter(|&h| h > reuse && h < job.prompt.len());
+    let tr = std::time::Instant::now();
     let mut logits = match hint {
         Some(h) => {
             backend.prefill(&job.prompt[reuse..h])?;
+            let ta = std::time::Instant::now();
             backend.snapshot()?;
-            backend.prefill(&job.prompt[h..])?
+            let tb = std::time::Instant::now();
+            let l = backend.prefill(&job.prompt[h..])?;
+            if std::env::var("BESPOKE_PF_TIME").is_ok() {
+                eprintln!("[job] restore/reset {:.0} ms, prefill to turn start {:.0} ms, snapshot {:.0} ms, tail ({} tokens) {:.0} ms",
+                          (tr - t0).as_secs_f64() * 1e3, (ta - tr).as_secs_f64() * 1e3, (tb - ta).as_secs_f64() * 1e3,
+                          job.prompt.len() - h, tb.elapsed().as_secs_f64() * 1e3);
+            }
+            l
         }
         None => backend.prefill(&job.prompt[reuse..])?,
     };
