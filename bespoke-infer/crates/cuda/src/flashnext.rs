@@ -584,7 +584,7 @@ impl<'a> Engine<'a> {
         }
         // Expert cache: whatever VRAM is left after weights and state, minus a margin.
         let (free, _) = cudarc::driver::result::mem_get_info()?;
-        let margin = 1536usize << 20;
+        let margin = std::env::var("BESPOKE_MARGIN_MIB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1536) << 20;
         let n_stage = 160usize;
         let stage = s.alloc_zeros::<u8>(n_stage * store.max_expert_bytes)?;
         let budget = expert_budget.min(free.saturating_sub(margin + n_stage * store.max_expert_bytes));
