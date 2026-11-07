@@ -112,6 +112,10 @@ fn bytes<T: Copy>(v: &[T]) -> Vec<u8> {
 impl<'a> Engine<'a> {
     /// y[T, n] = x[T, k] · W for one dense EXL3 linear (tensor cores).
     fn exl3_rows(&self, name: &str, x: &CudaSlice<f32>, t: usize) -> Result<CudaSlice<f32>> {
+        // Few rows (speculative verify): the multi-row decode GEMV reads each weight once without 64-row tiles.
+        if t <= 8 && std::env::var("BESPOKE_SMALL_T").as_deref() != Ok("0") {
+            return self.lin_rows(name, x, t);
+        }
         let pk = self.prefill_k.clone().expect("prefill kernels");
         let s = self.gpu.stream.clone();
         let lin: &Exl3Dev = self.exl3.get(name).ok_or_else(|| anyhow!("exl3 {name} not loaded"))?;
@@ -143,6 +147,9 @@ impl<'a> Engine<'a> {
 
     /// y[T, out] = x[T, in] · W^T for a dense f16 weight (tensor cores).
     fn dense_rows(&self, name: &str, x: &CudaSlice<f32>, t: usize) -> Result<CudaSlice<f32>> {
+        if t <= 8 && std::env::var("BESPOKE_SMALL_T").as_deref() != Ok("0") {
+            return self.gemv_t(name, x, t);
+        }
         let pk = self.prefill_k.clone().expect("prefill kernels");
         let s = self.gpu.stream.clone();
         let w = dget(&self.dense, name)?;

@@ -371,6 +371,7 @@ struct Kernels {
     b_gemv: CudaFunction,
     b_rot_out: CudaFunction,
     b_gemv_rows: CudaFunction,
+    gemv_vt: CudaFunction,
     moe_swiglu: CudaFunction,
     moe_combine: CudaFunction,
     moe_desc: CudaFunction,
@@ -567,6 +568,7 @@ impl<'a> Engine<'a> {
             b_gemv: f(if std::env::var("BESPOKE_GEMV").as_deref() == Ok("3") { "batch_gemv3" } else { "batch_gemv4" })?,
             b_rot_out: f("batch_rot_out")?,
             b_gemv_rows: f("batch_gemv4_rows")?,
+            gemv_vt: f("gemv_rows_vt")?,
             moe_swiglu: f("moe_swiglu")?,
             moe_combine: f("moe_combine")?,
             moe_desc: f("moe_build_desc")?,
@@ -811,6 +813,21 @@ impl<'a> Engine<'a> {
         let cfg = LaunchConfig { grid_dim: ((n / 128) as u32, count as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
         unsafe { b.launch(cfg)? };
         Ok(())
+    }
+
+    /// Dense y[r] = W · x[r] for T <= 8 rows (f32 activations, weights read once).
+    pub(crate) fn gemv_t(&self, name: &str, x: &CudaSlice<f32>, t: usize) -> Result<CudaSlice<f32>> {
+        let w = self.d(name)?;
+        let (out, inp) = (w.shape[0], w.shape.iter().skip(1).product::<usize>());
+        ensure!(inp % 8 == 0 && (1..=8).contains(&t), "{name}: gemv_t shape");
+        let mut y = tmp::<f32>(&self.gpu.stream, t * out)?;
+        let (o, i, ti) = (out as i32, inp as i32, t as i32);
+        let whole: i32 = (out < 1024) as i32;
+        let mut b = self.gpu.stream.launch_builder(&self.k.gemv_vt);
+        b.arg(&w.data).arg(&w.wtype).arg(x).arg(&mut y).arg(&o).arg(&i).arg(&whole).arg(&ti);
+        let blocks = if whole == 1 { out } else { out.div_ceil(8) };
+        unsafe { b.launch(grid(blocks, 256, 0))? };
+        Ok(y)
     }
 
     /// y[r] = W · x[r] for T <= 8 rows of x ([T][k]): weights read and decoded once for all rows.
