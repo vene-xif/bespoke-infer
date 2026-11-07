@@ -124,3 +124,29 @@ None.
   dense) 0.0766. f32 activations are consistently *further* from the BF16 references — plausibly because the
   references were computed by exllamav3 with f16 activations. Default back to f16 (tensor cores);
   `BESPOKE_PF_DENSE=f32` keeps the CUDA-core path.
+
+## L-006 · Prefill speed: 212 → 597 t/s at 4,096 tokens
+
+- **Date:** 2026-11-07
+- **Setup:** vene; `design_4096` (DESIGN.md tokens, 8 scored positions) and `w2103` (wiki2_r1 tokens, last
+  position); `BESPOKE_MARGIN_MIB=3072` (expert cache 15.6 GiB instead of 17.1) for 4,096-token passes.
+- **Steps (t/s at 2,103 / 4,096 tokens):**
+  | change | 2,103 | 4,096 |
+  |---|---|---|
+  | start (after the fixes of L-005) | 197 | 212 |
+  | dense GEMM v2: coalesced weight loads, split-K + deterministic reduce | 220 | — |
+  | expert staging double-buffered on the copy stream | 248 | — |
+  | layer-major passes (each layer's MoE once per pass; experts cross PCIe once) | 331 | 353 |
+  | GDN scan column-parallel (state in registers, 4× the blocks) + gated-norm kernel | 349 | 364 |
+  | attention GQA-shared (K/V read once for the 12 query heads, online softmax) | 337 | 384 |
+  | timing fix: logits only at scored positions (`prefill_at`) | — | **597** |
+  The last row is a measurement fix: `--prefill` used to run the 248k-vocab head over every row and copy 4 GB
+  of logits back. Serving always computed the last row only.
+- **Fidelity:** short cases vs BF16 KL 0.0395 (decode 0.0405); GDN and attention rewrites vs the previous
+  kernels KL 1.9e-4 / 8.6e-5 at the last position (summation order).
+- **Profile at 4,096 (before the timing fix):** mixers 4.35 s, MoE 3.32 s. Kernels: dense EXL3 GEMM 2.26 s,
+  grouped expert GEMM 1.68 s, attention 1.71 → ~0.6 s, dense GEMM 1.19 s.
+- **Verdict:** ADOPTED (all; old paths behind BESPOKE_PF_PASS=0, BESPOKE_PF_GDN=1, BESPOKE_PF_ATTN=1,
+  BESPOKE_PF_DENSE=v1). M0 prefill bar (≥ 500) met at 4k; Strata's ~1,130–1,260 not yet.
+- **Next:** EXL3 GEMMs (dense and grouped) on tensor cores at a higher fraction of peak; the expert cache vs
+  prefill memory trade (margin) as a bundle parameter.

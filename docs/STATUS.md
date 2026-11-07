@@ -18,7 +18,7 @@
 
 The owner's re-baseline of Strata on the official model is in (`vene:/mnt/chonker/projects/backends-ab/gsq-run-1`, 2026-11-06): W1 decode ~88–93 t/s (MTP drafting, ~88 % acceptance), prefill ~1,130–1,260 t/s at 4–8k tokens (earlier campaigns reach ~1,500–1,850 t/s at 32–64k). The goal is +20 % on every row.
 
-Bespoke on vene today: **decode ~40 t/s (no MTP), prefill ~250 t/s on 2k tokens.** That is ~2.7× short on decode and ~5× short on prefill. Not impossible — Strata proves the hardware does it — but it needs three large pieces, in this order:
+Bespoke on vene today: **decode ~40 t/s (no MTP), prefill ~600 t/s at 4k tokens** (M0's ≥ 500 met; layer-major passes, cuda LOG L-006). That is ~2.7× short on decode and ~2× short on prefill. Not impossible — Strata proves the hardware does it — but it needs three large pieces, in this order:
 1. **Layer-major prefill:** all experts (51 GB) currently cross PCIe once per 1,024-token micro-batch (~2 s each). Per layer over the whole prompt, they cross once per prompt; that is how Strata's prefill rises with depth.
 2. **MTP speculative decoding** (the model's own head; Strata gets ~2.2× from it).
 3. Decode kernel efficiency (dense GEMV, fusion) for the base rate.
