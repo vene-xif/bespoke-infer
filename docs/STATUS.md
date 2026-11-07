@@ -3,7 +3,7 @@
 > Live state of Bespoke development (DESIGN §9a). Updated and pushed at every meaningful step. History lives in git
 > and in module LOG.md files; this file shows only the current state.
 
-**Updated:** 2026-11-07
+**Updated:** 2026-11-07 (evening)
 
 ## Now
 
@@ -18,10 +18,17 @@
 
 The owner's re-baseline of Strata on the official model is in (`vene:/mnt/chonker/projects/backends-ab/gsq-run-1`, 2026-11-06): W1 decode ~88–93 t/s (MTP drafting, ~88 % acceptance), prefill ~1,130–1,260 t/s at 4–8k tokens (earlier campaigns reach ~1,500–1,850 t/s at 32–64k). The goal is +20 % on every row.
 
-**Bespoke on vene now (2026-11-07, gpu-depth design_4096, warm cache):** plain decode **17.6 ms/token (56.8 t/s) at depth 3,000**, 19.2 ms at 3,855 (was 22.4 this morning: GEMV v9, QSA selection v2, fused HC; cuda LOG L-019..L-022). Prefill ~430–600 t/s. Our plain (no-MTP) rate is now roughly Strata's non-speculative base; **the gap is speculation**:
-- Verify cost: a 4-row step_multi2 costs 50.8 ms ≈ 2.9 single steps (Strata's verify is far cheaper). Per call at T = 4: MoE ~19 ms, GDN ~10, attention ~6, HC ~5. The MoE rows cost is not bytes (dedup barely helps, L-021) — next suspects: per-row kernel structure in GDN / attention / HC rows paths, x staging per row.
-- Acceptance: k = 1 0.57, k = 3 0.35 per draft on design_4096 (~2 tokens per round at k = 3). Speculation is still a net loss (0.87× at k = 1).
-- Prefill: ~2.2× short (layer-major passes exist; experts still dominate).
+**Bespoke on vene now (2026-11-07, evening):**
+- Plain decode: 16.3 ms/token (61 t/s) on warm long text (gpu-depth design_4096, depth 3,000); on fresh generations
+  (6 corpus cases, 256 tokens each) 54.9 t/s. A cache bug (decay clock = sequence position, reset per prompt) had held
+  fresh-text hit rates at 51–58 %; fixed (cuda LOG L-025), now 84–89 %.
+- Speculative decoding (MTP drafts, batched verify, exact-match acceptance) is in `bespoke serve`
+  (BESPOKE_MTP=1, BESPOKE_SPEC_K=2 default). gpu-spec-eval over 6 cases: 66.6 t/s (1.22×), 2.5 tokens per round.
+  Verify of 3 / 4 rows ≈ 1.7× / 2.1× a single step (tensor-core GEMV v11, L-025).
+- The server now returns llama.cpp-style `timings` (incl. draft counts), honours `logit_bias` and
+  `reasoning_effort: none`, so the owner's W1–W5 harness (`backends-ab`) runs against it unchanged. W1 in progress.
+- Strata (W1): ~88–93 t/s decode, ~1,250 t/s prefill. Remaining gap mostly: verify cost (expert GEMVs at 3.5 bit are
+  ~500 GB/s, unique experts per verify ~2.5× a step), draft cost 2.2 ms, prefill ~2×.
 
 ### Decode risk: bytes per token (for the owner)
 
