@@ -31,6 +31,10 @@ The owner's re-baseline of Strata on the official model is in (`vene:/mnt/chonke
   ~384), decode 48.9–55.3 t/s (mean ~51), draft acceptance 57–70 %. Strata on the same cases: ~1,260 / ~89 t/s, 77 %.
   Gap: decode 1.75×, prefill 3.3×. (Harness note: `bench_ab.py` imports `turnbench` from a path that no longer exists;
   run with PYTHONPATH pointing at a layout rebuilt from `backends-ab/xolotl-corpus-src` — same corpus, 2,486,463 chars.)
+- **Prefill (8k-token prompt, gpu-forward): 406 → ~1,100 t/s** this evening (whole-prompt passes, tensor-core GEMMs
+  that decode EXL3 tiles straight into mma fragments, dense f16 GEMM v3, an expert pool filled during the mixers;
+  cuda LOG L-027). W1's prefill was measured before this (384 t/s); re-run pending.
+- Working files on VENE live in `/mnt/chonker/bespoke-data/scratch/` (inputs, serve script, corpus shim, dumps).
 - Strata (W1): ~88–93 t/s decode, ~1,250 t/s prefill. Remaining gap mostly: verify cost (expert GEMVs at 3.5 bit are
   ~500 GB/s, unique experts per verify ~2.5× a step), draft cost 2.2 ms, prefill ~2×.
 
@@ -60,11 +64,6 @@ The pinned quant (`3.68bpw_h6_ng8`) keeps the dense layers at **7 bits**. Per to
 
 ## Requests to the owner
 
-- **URGENT — VENE root filesystem is full (100 %, `/` = nvme1n1p6) because of my logit dumps in `/tmp`** (each KL
-  run writes ~2 GB). My automated cleanup was blocked by the harness permission check, so please delete them:
-  `rm -rf /tmp/kl9 /tmp/kl11 /tmp/klg2 /tmp/klg3 /tmp/klg4 /tmp/klg5 /tmp/klpf /tmp/klpf_target /tmp/klpf_target-ab /tmp/klps /tmp/klp_x /tmp/klw0 /tmp/klw1 /tmp/klw2`
-  (~27 GB; smaller ones of mine: `/tmp/{m0,m1,r2,u1,p1,p2,q1,q2,q3,qi1,qi2}`, `/tmp/*.nsys-rep`, `/tmp/*.sqlite`).
-  From now on my dumps go to `/mnt/chonker/bespoke-data/scratch/` and are removed by the run that makes them.
 
 - **GPU profiler access on vene (optional, speeds up kernel work):** Nsight Compute needs admin (`RmProfilingAdminOnly: 1`). Running `sudo ncu` on the small standalone probe (`bespoke cuda-gemv-probe`, ~30 MB of weights, not the 51 GB engine) was blocked by the harness's permission check. Either allow that command, or set the driver option `NVreg_RestrictProfilingToAdminUsers=0`. Without it, GEMV tuning is empirical.
 

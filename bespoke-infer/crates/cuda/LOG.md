@@ -452,3 +452,22 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   rates. Expert GEMVs batched in isolation: gate/up 22 × [2560×640] 35 µs (511 GB/s), down 11 × [640×2560] 21 µs
   (437 GB/s), T-independent. MoE-only splits, launch bounds 10 / 12 per SM: no gain (12 spills).
 - **Verdict:** ADOPTED.
+
+## L-027 · Prefill on tensor cores; expert pool during the mixers
+
+- **Date:** 2026-11-07
+- **Change:** (1) `exl3_gemm2` / `exl3_gemm2_grouped`: each warp decodes its 16×16 EXL3 tile once per k-tile straight
+  into the mma A fragment (v11 decode) and applies it to 64 tokens; activations staged 64 k at a time (was: WMMA via
+  shared-memory weight tiles, scalar activation loads, 2 barriers per 16 k). (2) `dense_gemm3`: f16 weight rows read
+  as A fragments, x staged as f16 with float4 loads (was: element-wise, transposed shared stores). (3) Expert pool:
+  each layer's non-resident experts are copied into a VRAM pool on the copy stream while its mixers run (long passes
+  use nearly every expert); the MoE reads them in place, the rest still double-buffers. Pool = free VRAM minus
+  400 MB + 30 KB/token, freed before the head. (4) Head rows in chunks of 256 (all-position logits OOMed).
+- **Result (8,194-token prompt, fresh engine):** 590 → 736 (GEMM v2) → 825 (grouped) → 1,029 (dense v3) → ~1,100–1,135
+  t/s (pool: MoE 3.18 → 2.40 s with 198–215 slots). nsys now: attention `attn_rows2` 1.65 s of 5.7 s kernel time
+  (SIMT, per-token key lists) is the largest item; ~2 s of the 7.4 s wall is outside kernels.
+- **Fidelity (10 wiki2 cases, 21,030 positions):** KL 0.0761 (pool off) / 0.0755 (pool on), top-1 0.918 / 0.917.
+  This morning's prefill measured 0.0716–0.0743: today's prefill rounding changes (chunked combine, larger passes)
+  cost a few percent; single-case KL moves ±10 % with any rounding change (QSA / routing flips), so only multi-case
+  numbers are meaningful.
+- **Verdict:** ADOPTED (BESPOKE_PF_GEMM=1 old GEMMs, BESPOKE_PF_POOL=0 no pool).
