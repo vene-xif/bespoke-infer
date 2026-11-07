@@ -629,6 +629,7 @@ fn main() -> Result<()> {
                 let mut out = vec![x];
                 let mut drafts: Vec<u32> = vec![];
                 let (mut n_draft, mut n_acc, mut rounds) = (0usize, 0usize, 0usize);
+                let (mut t_ver, mut t_mtp, mut t_rb) = (0f64, 0f64, 0f64);
                 let t1 = std::time::Instant::now();
                 while out.len() < n {
                     rounds += 1;
@@ -638,7 +639,9 @@ fn main() -> Result<()> {
                     let mut all = toks.clone();
                     all.extend(&rowtoks);
                     let r = rows_for(&eng, &all, base);
+                    let tv = std::time::Instant::now();
                     let ls = if rowtoks.len() == 1 { vec![eng.step(x, &r[0])?] } else { eng.step_multi2(&rowtoks, &r)? };
+                    t_ver += tv.elapsed().as_secs_f64();
                     let mut a = 1;
                     let mut next = argmax(&ls[0]);
                     for (j, &d) in drafts.iter().enumerate() {
@@ -650,15 +653,18 @@ fn main() -> Result<()> {
                         a += 1;
                         next = argmax(&ls[j + 1]);
                     }
+                    let tr = std::time::Instant::now();
                     if rowtoks.len() > 1 {
                         eng.spec_rollback(a)?;
                     }
+                    t_rb += tr.elapsed().as_secs_f64();
                     toks.extend(&rowtoks[..a]);
                     out.push(next);
                     x = next;
                     // Next drafts: chained MTP from the last kept row's hidden state and x.
                     drafts.clear();
                     let mut prev = x;
+                    let tm = std::time::Instant::now();
                     for i in 0..k {
                         let ml = eng.mtp_step_off(prev, i)?;
                         if topp(&ml) < pmin {
@@ -667,6 +673,7 @@ fn main() -> Result<()> {
                         prev = argmax(&ml);
                         drafts.push(prev);
                     }
+                    t_mtp += tm.elapsed().as_secs_f64();
                     n_draft += drafts.len();
                 }
                 out.truncate(n);
@@ -680,6 +687,9 @@ fn main() -> Result<()> {
                         t_plain / t_spec,
                         n_acc as f64 / n_draft.max(1) as f64
                     );
+                    println!("  per round: verify {:.1} ms, rollback + MTP fill {:.1} ms, drafting {:.1} ms ({:.1} ms per MTP call)",
+                             t_ver * 1e3 / rounds as f64, t_rb * 1e3 / rounds as f64, t_mtp * 1e3 / rounds as f64,
+                             t_mtp * 1e3 / (rounds * k).max(1) as f64);
                 }
             }
             Ok(())
