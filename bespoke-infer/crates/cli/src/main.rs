@@ -403,6 +403,8 @@ fn main() -> Result<()> {
             let mut eng = bespoke_cuda::flashnext::Engine::new(&gpu, &ck, &store, cfg.clone(), NgramTable::open(&ngram)?, toks.len() + 8, usize::MAX)?;
             let rows = ngram_rows(&cfg, &eng.ngram, toks);
             let warm = 64.min(toks.len() - 40);
+            // Two passes over T = 1..5; only the second (warm expert cache, graphs captured) is reported.
+            for pass in 0..2 {
             for tt in 1..=5usize {
                 // Sequential reference and timing.
                 eng.reset()?;
@@ -448,10 +450,13 @@ fn main() -> Result<()> {
                         a.iter().zip(b.iter()).map(|(x, y)| { let pa = (*x as f64 - la).exp(); pa * ((*x as f64 - la) - (*y as f64 - lb)) }).sum::<f64>()
                     }).sum::<f64>() / seq.len() as f64
                 };
-                println!(
-                    "T={tt}: step {:.1} ms/token; step_multi {:.1} ms (KL {kl:.1e}); step_multi2 (graph) {:.1} ms (KL {:.1e}) = {:.2}x a step",
-                    t_seq * 1e3, t_mul * 1e3, t_m2 * 1e3, kl_of(&mul2), t_m2 / t_seq
-                );
+                if pass == 1 {
+                    println!(
+                        "T={tt}: step {:.1} ms/token; step_multi {:.1} ms (KL {kl:.1e}); step_multi2 (graph) {:.1} ms (KL {:.1e}) = {:.2}x a step",
+                        t_seq * 1e3, t_mul * 1e3, t_m2 * 1e3, kl_of(&mul2), t_m2 / t_seq
+                    );
+                }
+            }
             }
             Ok(())
         }
