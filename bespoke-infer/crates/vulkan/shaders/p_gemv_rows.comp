@@ -16,7 +16,7 @@ void main() {
     int nt = int(gl_WorkGroupID.x);
     int tiles_n = d.n / 16, tiles_k = d.k / 16;
     if (nt >= tiles_n) return;
-    int lane = int(gl_SubgroupInvocationID), warp = int(gl_SubgroupID);
+    int lane = int(LANE), warp = int(VW);
     int r0 = (lane & 3) * 2, c = lane >> 2;
     int tile_u32 = d.words >> 1;
     U32 tw = U32(d.trellis);
@@ -24,7 +24,7 @@ void main() {
     float a0[R], a1[R];
     for (int r = 0; r < R; ++r) { a0[r] = 0.0; a1[r] = 0.0; }
     for (int kt = warp; kt < tiles_k; kt += 4) {
-        f16vec2 o[4];
+        HV2 o[4];
         decode_tile(tw, (kt * tiles_n + nt) * tile_u32, d, o);
         vec2 w0 = vec2(o[0]), w1 = vec2(o[1]), w2 = vec2(o[2]), w3 = vec2(o[3]);
         for (int r = 0; r < R; ++r) {

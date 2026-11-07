@@ -7,7 +7,7 @@ layout(local_size_x = 512) in;
 layout(push_constant) uniform P { Descs desc; F32 part; F32 h; F32 wts; F32 sg; int part_stride; int splits; int k; } pc;
 shared float acc[16][128];
 void main() {
-    int lane = int(gl_SubgroupInvocationID), j = int(gl_SubgroupID);
+    int lane = int(LANE), j = int(VW);
     int off = int(gl_WorkGroupID.x) * 128;
     if (j <= pc.k) {
         vec4 v;

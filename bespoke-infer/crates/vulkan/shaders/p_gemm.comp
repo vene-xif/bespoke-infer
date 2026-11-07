@@ -15,7 +15,7 @@ void main() {
     Desc d = pc.desc.d[wk.desc];
     int n0 = int(gl_WorkGroupID.x) * 64;
     if (n0 >= d.n) return;
-    int t = int(gl_LocalInvocationID.x), lane = int(gl_SubgroupInvocationID), sg = int(gl_SubgroupID);
+    int t = int(gl_LocalInvocationID.x), lane = int(LANE), sg = int(VW);
     int tiles_n = d.n / 16, tiles_k = d.k / 16;
     int tile_u32 = d.words >> 1;
     U32 tw = U32(d.trellis);
@@ -30,7 +30,7 @@ void main() {
     for (int kt = 0; kt < tiles_k; kt += 2) {
         // weights
         if (kt + dk < tiles_k && col_ok) {
-            f16vec2 o[4];
+            HV2 o[4];
             decode_tile(tw, ((kt + dk) * tiles_n + n0 / 16 + dn) * tile_u32, d, o);
             int rb = dk * 16, cb = dn * 16;
             Ws[rb + r0][cb + c] = float(o[0].x);       Ws[rb + r0 + 1][cb + c] = float(o[0].y);

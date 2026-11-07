@@ -14,7 +14,6 @@ use bespoke_model::Checkpoint;
 
 const P: &str = "model.language_model";
 const DESC_BYTES: usize = 64;
-const SG: u32 = 32;
 
 struct Pipes {
     rot_in: Pipe,
@@ -205,32 +204,37 @@ impl<'a> SageEngine<'a> {
         ensure!(cfg.head_dim == 256 && cfg.linear_key_head_dim == 128 && cfg.linear_value_head_dim == 128, "head dims");
         ensure!(cfg.linear_conv_kernel_dim == 4 && cfg.num_experts <= 256 && cfg.num_experts % 32 == 0 && cfg.num_experts_per_tok < 16, "shape");
         let vk = Vk::new(gpu)?;
-        let p = |name: &'static str, spv: &[u8], push: u32| vk.pipe(name, spv, push, SG);
+        let gcn = vk.subgroup_size == 64;
+        let sgsz = vk.subgroup_size;
+        let p = |name: &'static str, file: &str, push: u32| {
+            let spv = spirv::get(file, gcn).ok_or_else(|| anyhow::anyhow!("shader {file} not built"))?;
+            vk.pipe(name, spv, push, sgsz)
+        };
         let pipes = Pipes {
-            rot_in: p("rot_in", spirv::EXL3_ROT_IN, 64)?,
-            gemv: p("gemv", spirv::EXL3_GEMV5, 40)?,
-            rot_out: p("rot_out", spirv::EXL3_ROT_OUT, 48)?,
-            dense: p("dense", spirv::DENSE_GEMV, 48)?,
-            conv4: p("conv4", spirv::CONV4, 40)?,
-            gdn: p("gdn", spirv::GDN, 80)?,
-            attn_prep: p("attn_prep", spirv::ATTN_PREP, 112)?,
-            attn_partial: p("attn_partial", spirv::ATTN_PARTIAL, 64)?,
-            attn_merge: p("attn_merge", spirv::ATTN_MERGE, 48)?,
-            route: p("route", spirv::ROUTE, 56)?,
-            gu_out: p("gu_out", spirv::GU_OUT, 48)?,
-            moe_out: p("moe_out", spirv::MOE_OUT, 64)?,
-            p_rot_in: p("p_rot_in", spirv::P_ROT_IN, 64)?,
-            p_gemm: p("p_gemm", spirv::P_GEMM, 48)?,
-            p_gemv_rows: p("p_gemv_rows", spirv::P_GEMV_ROWS, 48)?,
-            p_rot_out: p("p_rot_out", spirv::P_ROT_OUT, 48)?,
-            p_dense: p("p_dense", spirv::P_DENSE, 64)?,
-            p_conv: p("p_conv", spirv::P_CONV_SEQ, 48)?,
-            p_gdn: p("p_gdn", spirv::P_GDN_SEQ, 96)?,
-            p_attn_prep: p("p_attn_prep", spirv::P_ATTN_PREP, 112)?,
-            p_attn: p("p_attn", spirv::P_ATTN, 64)?,
-            p_combine: p("p_combine", spirv::P_COMBINE, 48)?,
-            embed: p("embed", spirv::EMBED, 32)?,
-            copy: p("copy", spirv::COPY, 24)?,
+            rot_in: p("rot_in", "exl3_rot_in", 64)?,
+            gemv: p("gemv", "exl3_gemv", 40)?,
+            rot_out: p("rot_out", "exl3_rot_out", 48)?,
+            dense: p("dense", "dense_gemv", 48)?,
+            conv4: p("conv4", "conv4", 40)?,
+            gdn: p("gdn", "gdn", 80)?,
+            attn_prep: p("attn_prep", "attn_prep", 112)?,
+            attn_partial: p("attn_partial", "attn_partial", 64)?,
+            attn_merge: p("attn_merge", "attn_merge", 48)?,
+            route: p("route", "route", 56)?,
+            gu_out: p("gu_out", "gu_out", 48)?,
+            moe_out: p("moe_out", "moe_out", 64)?,
+            p_rot_in: p("p_rot_in", "p_rot_in", 64)?,
+            p_gemm: p("p_gemm", "p_gemm", 48)?,
+            p_gemv_rows: p("p_gemv_rows", "p_gemv_rows", 48)?,
+            p_rot_out: p("p_rot_out", "p_rot_out", 48)?,
+            p_dense: p("p_dense", "p_dense", 64)?,
+            p_conv: p("p_conv", "p_conv_seq", 48)?,
+            p_gdn: p("p_gdn", "p_gdn_seq", 96)?,
+            p_attn_prep: p("p_attn_prep", "p_attn_prep", 112)?,
+            p_attn: p("p_attn", "p_attn", 64)?,
+            p_combine: p("p_combine", "p_combine", 48)?,
+            embed: p("embed", "embed", 32)?,
+            copy: p("copy", "copy", 24)?,
         };
         let mut dev = Arena::new(Place::Device, 1 << 30);
         let mut host = Arena::new(Place::Host, 1 << 30);

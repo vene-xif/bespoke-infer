@@ -16,13 +16,7 @@ pub struct Variant {
 
 pub fn variants() -> Vec<Variant> {
     vec![
-        Variant { name: "v1", spirv: spirv::EXL3_GEMV, warps: 4 },
-        Variant { name: "v2", spirv: spirv::EXL3_GEMV2, warps: 4 },
-        Variant { name: "v3", spirv: spirv::EXL3_GEMV3, warps: 4 },
-        Variant { name: "v4", spirv: spirv::EXL3_GEMV4, warps: 4 },
-        Variant { name: "v5", spirv: spirv::EXL3_GEMV5, warps: 4 },
-        Variant { name: "v6", spirv: spirv::EXL3_GEMV6, warps: 4 },
-        Variant { name: "v7", spirv: spirv::EXL3_GEMV7, warps: 4 },
+        Variant { name: "v5", spirv: spirv::EXL3_GEMV, warps: 4 },
         Variant { name: "stream", spirv: spirv::EXL3_GEMV_STREAM, warps: 4 },
     ]
 }

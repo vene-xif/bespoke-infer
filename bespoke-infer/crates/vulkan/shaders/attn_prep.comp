@@ -12,11 +12,11 @@ void main() {
     bool is_q = hb < pc.nh;
     int hh = is_q ? hb : hb - pc.nh;
     float x = is_q ? pc.qraw.v[hh * 2 * pc.hd + d] : pc.kraw.v[hh * pc.hd + d];
-    float ss = subgroupAdd(x * x);
-    if (gl_SubgroupInvocationID == 0) red[gl_SubgroupID] = ss;
+    float ss = add32(x * x);
+    if (LANE == 0) red[VW] = ss;
     barrier();
     float tot = 0.0;
-    for (uint i = 0; i < gl_NumSubgroups; ++i) tot += red[i];
+    for (uint i = 0; i < NVW; ++i) tot += red[i];
     float r = inversesqrt(tot / float(pc.hd) + pc.eps);
     x = x * r * (1.0 + (is_q ? pc.qn.v[d] : pc.kn.v[d]));
     s[d] = x;

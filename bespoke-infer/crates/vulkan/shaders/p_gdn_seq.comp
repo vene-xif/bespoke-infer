@@ -23,8 +23,8 @@ void main() {
         float val = 0.0;
         if (t < 128) val = pc.conv.v[cb + hk * dk + t];
         else if (t < 256) val = pc.conv.v[cb + kd + hk * dk + (t - 128)];
-        float sq = subgroupAdd(val * val);
-        if (gl_SubgroupInvocationID == 0) red[gl_SubgroupID] = sq;
+        float sq = add32(val * val);
+        if (LANE == 0) red[VW] = sq;
         barrier();
         float qn = red[0] + red[1] + red[2] + red[3], kn = red[4] + red[5] + red[6] + red[7];
         if (t < 128) q[t] = val * inversesqrt(qn + 1e-6) * inversesqrt(float(dk));
@@ -50,8 +50,8 @@ void main() {
         barrier();
         if (part == 0) {
             float oc = part_o[0][c] + part_o[1][c] + part_o[2][c] + part_o[3][c];
-            float ss = subgroupAdd(oc * oc);
-            if (gl_SubgroupInvocationID == 0) red[8 + gl_SubgroupID] = ss;
+            float ss = add32(oc * oc);
+            if (LANE == 0) red[8 + VW] = ss;
             part_o[0][c] = oc;
         }
         barrier();

@@ -2,12 +2,29 @@
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference2 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
-#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_clustered : require
+
+// Two builds of every shader (build.rs): default (RDNA2: wave32, f16 arithmetic) and GCN (wave64, no f16
+// arithmetic: f16 is storage only and the math runs in f32). Code is written for 32-lane clusters: LANE / VW (virtual
+// warp) / NVW, add32 / max32 / shfl32 reduce or shuffle within a cluster, so it runs on both subgroup sizes.
+#ifdef GCN
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : disable
+#define HV2 vec2
+#else
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define HV2 f16vec2
+#endif
+#define LANE (gl_LocalInvocationID.x & 31u)
+#define VW (gl_LocalInvocationID.x >> 5)
+#define NVW (gl_WorkGroupSize.x >> 5)
+#define add32(x) subgroupClusteredAdd(x, 32)
+#define max32(x) subgroupClusteredMax(x, 32)
+#define shfl32(x, i) subgroupShuffle(x, (gl_SubgroupInvocationID & ~31u) | (uint(i) & 31u))
 
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };

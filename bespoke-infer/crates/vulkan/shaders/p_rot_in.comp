@@ -17,8 +17,8 @@ void main() {
     if (pc.norm != 0) {
         float ss = 0.0;
         for (int i = t; i < d.k; i += 128) { float a = pc.x.v[xb + i]; ss += a * a; }
-        ss = subgroupAdd(ss);
-        if (gl_SubgroupInvocationID == 0) red[gl_SubgroupID] = ss;
+        ss = add32(ss);
+        if (LANE == 0) red[VW] = ss;
         barrier();
         float r = inversesqrt((red[0] + red[1] + red[2] + red[3]) / float(d.k) + pc.eps);
         v = v * r * (1.0 + pc.nw.v[off + t]);

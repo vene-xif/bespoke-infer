@@ -22,6 +22,8 @@ pub struct Vk {
     pub pool: vk::CommandPool,
     mem_props: vk::PhysicalDeviceMemoryProperties,
     pub name: String,
+    /// Native subgroup size (32: RDNA in wave32, 64: GCN).
+    pub subgroup_size: u32,
 }
 
 pub struct Buffer {
@@ -40,8 +42,13 @@ pub struct Kernel {
 }
 
 impl Vk {
-    /// Open the first physical device whose name contains `name_filter` (e.g. "6900", "580").
+    /// Open the first physical device whose name contains `name_filter` (e.g. "6900", "580"); "580#1" picks the
+    /// second match (identical cards).
     pub fn new(name_filter: &str) -> Result<Vk> {
+        let (name_filter, nth) = match name_filter.split_once('#') {
+            Some((n, i)) => (n, i.parse::<usize>().context("device index after '#'")?),
+            None => (name_filter, 0),
+        };
         let entry = unsafe { ash::Entry::load() }.context("loading the Vulkan loader")?;
         let app = vk::ApplicationInfo::default().api_version(vk::make_api_version(0, 1, 3, 0));
         let instance = unsafe { entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None)? };
@@ -53,24 +60,38 @@ impl Vk {
                 let n = unsafe { CStr::from_ptr(props.device_name.as_ptr()) }.to_string_lossy().into_owned();
                 (p, n)
             })
-            .find(|(_, n)| n.contains(name_filter))
-            .ok_or_else(|| anyhow!("no Vulkan device matching {name_filter:?}"))?;
+            .filter(|(_, n)| n.contains(name_filter))
+            .nth(nth)
+            .ok_or_else(|| anyhow!("no Vulkan device matching {name_filter:?} #{nth}"))?;
         let qf = unsafe { instance.get_physical_device_queue_family_properties(pdev) }
             .iter()
             .position(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE))
             .ok_or_else(|| anyhow!("no compute queue"))? as u32;
         let prio = [1.0f32];
         let qinfo = [vk::DeviceQueueCreateInfo::default().queue_family_index(qf).queue_priorities(&prio)];
+        // Enable what the engine needs; f16 arithmetic and 8-bit types only where supported (GCN: no
+        // shaderFloat16 — its shader build does f16 math in f32).
+        let mut s11 = vk::PhysicalDeviceVulkan11Features::default();
+        let mut s12 = vk::PhysicalDeviceVulkan12Features::default();
+        let mut s13 = vk::PhysicalDeviceVulkan13Features::default();
+        let mut sf = vk::PhysicalDeviceFeatures2::default().push_next(&mut s11).push_next(&mut s12).push_next(&mut s13);
+        unsafe { instance.get_physical_device_features2(pdev, &mut sf) };
+        let core_s = sf.features;
+        ensure!(
+            s12.buffer_device_address != 0 && s11.storage_buffer16_bit_access != 0 && core_s.shader_int64 != 0 && core_s.shader_int16 != 0,
+            "{name}: needs bufferDeviceAddress, storageBuffer16BitAccess, shaderInt64, shaderInt16"
+        );
+        ensure!(s13.subgroup_size_control != 0 && s13.compute_full_subgroups != 0, "{name}: needs subgroup size control");
         let mut f11 = vk::PhysicalDeviceVulkan11Features::default().storage_buffer16_bit_access(true);
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
-            .shader_float16(true)
-            .shader_int8(true)
+            .shader_float16(s12.shader_float16 != 0)
+            .shader_int8(s12.shader_int8 != 0)
             .buffer_device_address(true)
-            .storage_buffer8_bit_access(true);
+            .storage_buffer8_bit_access(s12.storage_buffer8_bit_access != 0);
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
             .subgroup_size_control(true)
             .compute_full_subgroups(true)
-            .shader_integer_dot_product(true);
+            .shader_integer_dot_product(s13.shader_integer_dot_product != 0);
         let core = vk::PhysicalDeviceFeatures::default().shader_int16(true).shader_int64(true);
         let info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&qinfo)
@@ -87,7 +108,12 @@ impl Vk {
             )?
         };
         let mem_props = unsafe { instance.get_physical_device_memory_properties(pdev) };
-        Ok(Vk { _entry: entry, instance, pdev, device, queue, pool, mem_props, name })
+        let mut sg = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
+        let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut sg);
+        unsafe { instance.get_physical_device_properties2(pdev, &mut props2) };
+        // Prefer 32 where the device allows it (RDNA), else its only size (GCN: 64).
+        let subgroup_size = if sg.min_subgroup_size <= 32 { 32 } else { sg.min_subgroup_size };
+        Ok(Vk { _entry: entry, instance, pdev, device, queue, pool, mem_props, name, subgroup_size })
     }
 
     pub fn mem_type(&self, bits: u32, flags: vk::MemoryPropertyFlags) -> Result<u32> {

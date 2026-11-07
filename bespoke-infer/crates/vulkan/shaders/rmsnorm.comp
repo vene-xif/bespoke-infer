@@ -9,11 +9,11 @@ void main() {
     int base = g * pc.group;
     float ss = 0.0;
     for (int i = t; i < pc.group; i += 256) { float v = pc.x.v[base + i]; ss += v * v; }
-    ss = subgroupAdd(ss);
-    if (gl_SubgroupInvocationID == 0) red[gl_SubgroupID] = ss;
+    ss = add32(ss);
+    if (LANE == 0) red[VW] = ss;
     barrier();
     float tot = 0.0;
-    for (uint i = 0; i < gl_NumSubgroups; ++i) tot += red[i];
+    for (uint i = 0; i < NVW; ++i) tot += red[i];
     float r = inversesqrt(tot / float(pc.group) + pc.eps);
     for (int i = t; i < pc.group; i += 256) {
         int wi = pc.wmod > 0 ? i % pc.wmod : base + i;

@@ -10,7 +10,7 @@ shared float sc[G][CH];
 shared float mrun[G], lrun[G], fac[G];
 void main() {
     int row = int(gl_WorkGroupID.x), kh = int(gl_WorkGroupID.y), t = int(gl_LocalInvocationID.x);
-    int lane = int(gl_SubgroupInvocationID), w = int(gl_SubgroupID);
+    int lane = int(LANE), w = int(VW);
     int n = pc.pos0 + row + 1;
     vec4 qa[G], qb[G];
     for (int h = 0; h < G; ++h) {
@@ -29,7 +29,7 @@ void main() {
                 int kb = ((key * pc.nkv + kh) * HD + lane * 8) / 4;
                 vec4 ka = pc.kc.v[kb], kb4 = pc.kc.v[kb + 1];
                 for (int h = 0; h < G; ++h) {
-                    float s = subgroupAdd(dot(qa[h], ka) + dot(qb[h], kb4));
+                    float s = add32(dot(qa[h], ka) + dot(qb[h], kb4));
                     if (lane == 0) sc[h][kl] = s * pc.scale;
                 }
             } else if (lane == 0) {
@@ -40,10 +40,10 @@ void main() {
         {
             int h = w;
             float a = sc[h][lane], b = sc[h][lane + 32];
-            float mc = subgroupMax(max(a, b));
+            float mc = max32(max(a, b));
             float mo = mrun[h], M = max(mo, mc);
             float ea = key0 + lane < n ? exp(a - M) : 0.0, eb = key0 + lane + 32 < n ? exp(b - M) : 0.0;
-            float l = subgroupAdd(ea + eb);
+            float l = add32(ea + eb);
             sc[h][lane] = ea;
             sc[h][lane + 32] = eb;
             barrier();

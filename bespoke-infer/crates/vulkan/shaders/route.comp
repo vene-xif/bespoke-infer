@@ -5,10 +5,11 @@
 //   gu[j] = gate_j (y row j), gu[k+1+j] = up_j (row k+1+j), gu[k] / gu[2k+1] = shared gate / up;
 //   dn[j] = down_j (x row j, y row j), dn[k] = shared down.
 #include "common.glsl"
-layout(local_size_x = 32) in;
+layout(local_size_x = 64) in;  // one 32-lane cluster works (64: a full GCN wave)
 layout(push_constant) uniform P { F32 logits; Descs tmpl; Descs gu; Descs dn; F32 wts; I32 idx; int n; int k; } pc;
 void main() {
-    int lane = int(gl_SubgroupInvocationID);
+    if (VW != 0) return;
+    int lane = int(LANE);
     int per = pc.n / 32;
     float v[8];
     float mx = -1e30;
@@ -16,13 +17,13 @@ void main() {
         v[i] = i < per ? pc.logits.v[i * 32 + lane] : -1e30;
         mx = max(mx, v[i]);
     }
-    mx = subgroupMax(mx);
+    mx = max32(mx);
     float z = 0.0;
     for (int i = 0; i < 8; ++i) {
         v[i] = i < per ? exp(v[i] - mx) : -1.0;
         z += max(v[i], 0.0);
     }
-    z = subgroupAdd(z);
+    z = add32(z);
     int my_e = -1;
     float my_w = 0.0, tot = 0.0;
     for (int jj = 0; jj < pc.k; ++jj) {

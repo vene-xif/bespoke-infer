@@ -10,7 +10,7 @@ const int G = 8, HD = 256, CH = 64;
 shared float sc[G][CH];
 void main() {
     int c = int(gl_WorkGroupID.x), kh = int(gl_WorkGroupID.y), t = int(gl_LocalInvocationID.x);
-    int lane = int(gl_SubgroupInvocationID), w = int(gl_SubgroupID);
+    int lane = int(LANE), w = int(VW);
     int nch = (pc.n + CH - 1) / CH;
     int key0 = c * CH;
     vec4 qa[G], qb[G];
@@ -25,7 +25,7 @@ void main() {
             int kb = ((key * pc.nkv + kh) * HD + lane * 8) / 4;
             vec4 ka = pc.kc.v[kb], kb4 = pc.kc.v[kb + 1];
             for (int h = 0; h < G; ++h) {
-                float s = subgroupAdd(dot(qa[h], ka) + dot(qb[h], kb4));
+                float s = add32(dot(qa[h], ka) + dot(qb[h], kb4));
                 if (lane == 0) sc[h][kl] = s * pc.scale;
             }
         } else if (lane == 0) {
@@ -37,9 +37,9 @@ void main() {
     {
         int h = w;
         float a = sc[h][lane], b = sc[h][lane + 32];
-        float m = subgroupMax(max(a, b));
+        float m = max32(max(a, b));
         float ea = key0 + lane < pc.n ? exp(a - m) : 0.0, eb = key0 + lane + 32 < pc.n ? exp(b - m) : 0.0;
-        float l = subgroupAdd(ea + eb);
+        float l = add32(ea + eb);
         sc[h][lane] = ea;
         sc[h][lane + 32] = eb;
         if (lane == 0) {

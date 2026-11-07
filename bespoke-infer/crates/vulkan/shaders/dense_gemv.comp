@@ -7,15 +7,15 @@ layout(local_size_x = 256) in;
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer U4 { uvec4 v[]; };
 layout(push_constant) uniform P { U4 w; V4 x; F32 y; F32 nw; int n_out; int n_in; int norm; float eps; } pc;
 void main() {
-    int row = int(gl_WorkGroupID.x) * 8 + int(gl_SubgroupID);
+    int row = int(gl_WorkGroupID.x) * 8 + int(VW);
     if (row >= pc.n_out) return;
-    int lane = int(gl_SubgroupInvocationID);
+    int lane = int(LANE);
     int n8 = pc.n_in / 8;
     float r = 1.0;
     if (pc.norm != 0) {
         float ss = 0.0;
         for (int i = lane; i < pc.n_in / 4; i += 32) { vec4 a = pc.x.v[i]; ss += dot(a, a); }
-        r = inversesqrt(subgroupAdd(ss) / float(pc.n_in) + pc.eps);
+        r = inversesqrt(add32(ss) / float(pc.n_in) + pc.eps);
     }
     V4 nw4 = V4(uint64_t(pc.nw));
     float acc = 0.0;
@@ -29,6 +29,6 @@ void main() {
         }
         acc += dot(vec4(w0, w1), xa) + dot(vec4(w2, w3), xb);
     }
-    acc = subgroupAdd(acc);
+    acc = add32(acc);
     if (lane == 0) pc.y.v[row] = acc;
 }

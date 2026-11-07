@@ -138,3 +138,18 @@ None.
     rows kept (default, `BESPOKE_PF_MOE=gemm` switches).
 - **Verdict:** ADOPTED. Next: layer-major prefill (experts read once per prompt, not per micro-batch).
 - **Commit:** (this)
+
+## L-008 · One source, two builds: RDNA2 (wave32, f16 math) and GCN (wave64, f32 math); first aux1 run
+
+- **Date:** 2026-11-07
+- **Change:** shaders written for 32-lane clusters (`LANE`, `VW`, `NVW`, clustered add / max / shuffle), so the
+  same code runs on wave32 and wave64. `build.rs` compiles every shader twice (default and `-DGCN`: no f16
+  arithmetic — f16 stays storage-only, decode and products in f32; byte sum instead of dot4); `spirv::get(name,
+  gcn)`. The engine picks the build and the required subgroup size from the device (`Vk::subgroup_size`); device
+  features are enabled only when supported. `--device "580#1"` picks among identical cards. Old gemv variants
+  v1–v4 / v6 / v7 deleted (v5 is now `exl3_gemv`).
+- **Result:** cherry (RDNA2) logits bit-identical to the previous build. aux1, one RX 580 (PCIe 3.0 x16), experts
+  5.25 GiB in VRAM (3,549) and the rest in GTT (6,691): KL vs CPU ref < 1e-5, top-1 100% — first run.
+  20.5 / 22.2 t/s, hit rate 0.62 (single card; the target needs both cards).
+- **Verdict:** ADOPTED
+- **Commit:** (this)
