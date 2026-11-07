@@ -798,6 +798,9 @@ impl<'a> Engine<'a> {
         } else {
             0
         };
+        if tm {
+            eprintln!("[prefill pass {t}] expert pool {pool_n} slots (largest per-layer non-resident count {max_missing})");
+        }
         let pool_buf = if pool_n > 0 { Some(unsafe { s.alloc::<u8>(pool_n * self.cache.slot_bytes)? }) } else { None };
         let pool_base = pool_buf.as_ref().map(|b| b.device_ptr(&s).0).unwrap_or(0);
         for l in 0..crate::flashnext::debug_layers(c.num_hidden_layers) {
