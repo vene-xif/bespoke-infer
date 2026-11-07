@@ -385,6 +385,8 @@ struct Kernels {
     b_gemv_rows_t: Vec<CudaFunction>,
     gemv_vt: CudaFunction,
     attn_partial_gqa: CudaFunction,
+    swiglu_rows: CudaFunction,
+    combine_rows2: CudaFunction,
     /// Compile-time-T instantiations for T = 2..8 (index T - 2).
     gemv_vt_t: Vec<CudaFunction>,
     moe_swiglu: CudaFunction,
@@ -697,6 +699,8 @@ impl<'a> Engine<'a> {
             b_gemv_rows_t: (1..=8).map(|n| f(&format!("batch_gemv4_rows_{n}"))).collect::<std::result::Result<Vec<_>, _>>()?,
             gemv_vt: f("gemv_rows_vt")?,
             attn_partial_gqa: f("attn_partial_gqa")?,
+            swiglu_rows: f("moe_swiglu_rows")?,
+            combine_rows2: f("moe_combine_rows2")?,
             gemv_vt_t: (2..=8).map(|n| f(&format!("gemv_rows_vt_{n}"))).collect::<std::result::Result<Vec<_>, _>>()?,
             moe_swiglu: f("moe_swiglu")?,
             moe_combine: f("moe_combine")?,
@@ -956,8 +960,9 @@ impl<'a> Engine<'a> {
                      xr: &mut CudaSlice<f32>, phase: i32) -> Result<(i32, CudaSlice<f32>)> {
         let s = &self.gpu.stream;
         let (xs, ki) = (x_stride as i32, k as i32);
+        let one = 1i32;
         let mut b = s.launch_builder(&self.k.b_rot_in);
-        b.arg(descs).arg(x).arg(&xs).arg(xr).arg(&ki).arg(&phase);
+        b.arg(descs).arg(x).arg(&xs).arg(xr).arg(&ki).arg(&phase).arg(&one);
         let cfg = LaunchConfig { grid_dim: ((k / 128) as u32, count as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
         unsafe { b.launch(cfg)? };
         let splits = self.exl3_splits(count, k, n);
@@ -1027,9 +1032,9 @@ impl<'a> Engine<'a> {
         let repv = self.exl3_rep.slice(i * 8 * sz..(i * 8 + t) * sz);
         let mut xr = tmp::<f32>(s, t * k)?;
         {
-            let (xs, ki, ph) = (k as i32, k as i32, -1i32);
+            let (xs, ki, ph, one) = (k as i32, k as i32, -1i32, 1i32);
             let mut b = s.launch_builder(&self.k.b_rot_in);
-            b.arg(&repv).arg(x).arg(&xs).arg(&mut xr).arg(&ki).arg(&ph);
+            b.arg(&repv).arg(x).arg(&xs).arg(&mut xr).arg(&ki).arg(&ph).arg(&one);
             let cfg = LaunchConfig { grid_dim: ((k / 128) as u32, t as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
             unsafe { b.launch(cfg)? };
         }
@@ -1563,6 +1568,102 @@ impl<'a> Engine<'a> {
         }
         let _ = &p;
         Ok(att)
+    }
+
+    /// MoE for T rows in one batch (verify step): GPU routing per row, one descriptor build (staging slots shared),
+    /// one staging launch, batched gate / up / down GEMVs (descriptors pick their row with a divisor), row combine.
+    /// The layer's routing record (cache bookkeeping) gets the last row.
+    pub(crate) fn moe_multi(&mut self, l: usize, x: &CudaSlice<f32>, t: usize) -> Result<CudaSlice<f32>> {
+        use cudarc::driver::DevicePtr;
+        let c = self.cfg.clone();
+        let p = format!("{}.mlp", layer_name(&c, l));
+        let s = self.gpu.stream.clone();
+        let nr = c.num_experts_per_tok;
+        let ne = nr + 1;
+        let (h, inter) = (c.hidden_size, c.moe_intermediate_size);
+        let logits = self.gemv_t(&format!("{p}.gate.weight"), x, t)?;
+        let (n, k) = (c.num_experts as i32, nr as i32);
+        let mut idx = tmp::<i32>(&s, t * nr)?;
+        let mut wts = tmp::<f32>(&s, t * nr)?;
+        {
+            let mut b = s.launch_builder(&self.k.route);
+            b.arg(&logits).arg(&n).arg(&k).arg(&mut idx).arg(&mut wts);
+            unsafe { b.launch(grid(t, 512, 0))? };
+        }
+        let sz = std::mem::size_of::<Desc>();
+        let mut gu = tmp::<u8>(&s, t * 2 * ne * sz)?;
+        let mut dn = tmp::<u8>(&s, t * ne * sz)?;
+        let mut rec = tmp::<i32>(&s, t * nr)?;
+        {
+            let shared = self.shared_dev.slice(l * 3 * sz..(l + 1) * 3 * sz);
+            let (store_dev, pool_dev, slot_bytes) = (self.store.dev, self.cache.pool_dev, self.cache.slot_bytes as u64);
+            let (li, nexp, nri) = (l as i32, c.num_experts as i32, nr as i32);
+            let stage_dev = self.stage.device_ptr(&s).0;
+            let n_stage = self.n_stage as i32;
+            let mut b = s.launch_builder(&self.k.moe_desc);
+            b.arg(&idx).arg(&self.resid_dev).arg(&self.sdesc_dev).arg(&self.range_dev).arg(&store_dev).arg(&pool_dev)
+                .arg(&slot_bytes).arg(&shared).arg(&li).arg(&nexp).arg(&nri).arg(&mut gu).arg(&mut dn)
+                .arg(&mut self.stage_ctr).arg(&n_stage).arg(&stage_dev).arg(&mut rec);
+            unsafe { b.launch(grid(t, 32, 0))? };
+        }
+        let ready = s.record_event(None)?;
+        self.copy.wait(&ready)?;
+        {
+            let (store_dev, stage_dev, slot_bytes) = (self.store.dev, self.stage.device_ptr(&s).0, self.cache.slot_bytes as u64);
+            let (li, nexp) = (l as i32, c.num_experts as i32);
+            let mut b = self.copy.launch_builder(&self.k.moe_stage);
+            b.arg(&idx).arg(&rec).arg(&self.range_dev).arg(&self.range_len_dev).arg(&store_dev).arg(&stage_dev).arg(&slot_bytes).arg(&li).arg(&nexp);
+            let blocks: u32 = std::env::var("BESPOKE_STAGE_BLOCKS").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
+            let cfg = LaunchConfig { grid_dim: (blocks, (t * nr) as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            unsafe { b.launch(cfg)? };
+        }
+        let staged = self.copy.record_event(None)?;
+        let gu_v = gu.slice(..);
+        let dn_v = dn.slice(..);
+        let mut xr = tmp::<f32>(&s, t * 2 * ne * h)?;
+        let mut y = tmp::<f32>(&s, t * 2 * ne * inter)?;
+        let mut a = tmp::<f32>(&s, t * ne * inter)?;
+        let mut ar = tmp::<f32>(&s, t * ne * inter)?;
+        let mut yd = tmp::<f32>(&s, t * ne * h)?;
+        let gsplits = self.exl3_splits(2 * ne * t, h, inter);
+        let dsplits = self.exl3_splits(ne * t, inter, h);
+        let mut gpart = tmp::<f32>(&s, t * 2 * ne * gsplits as usize * inter)?;
+        let mut dpart = tmp::<f32>(&s, t * ne * dsplits as usize * h)?;
+        let (nei, ii, ti, hi) = (ne as i32, inter as i32, t as i32, h as i32);
+        for phase in [0i32, 1] {
+            if phase == 1 {
+                s.wait(&staged)?;
+            }
+            {
+                let (xs, ki, xdiv) = (h as i32, h as i32, (2 * ne) as i32);
+                let mut b = s.launch_builder(&self.k.b_rot_in);
+                b.arg(&gu_v).arg(x).arg(&xs).arg(&mut xr).arg(&ki).arg(&phase).arg(&xdiv);
+                let cfg = LaunchConfig { grid_dim: ((h / 128) as u32, (t * 2 * ne) as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+                unsafe { b.launch(cfg)? };
+            }
+            self.exl3_stage_gemv(&gu_v, 2 * ne * t, h, inter, &xr, &mut gpart, gsplits, phase)?;
+            self.exl3_stage_out_into(&gu_v, 2 * ne * t, inter, &gpart, gsplits, &mut y, phase)?;
+            {
+                let mut b = s.launch_builder(&self.k.swiglu_rows);
+                b.arg(&y).arg(&mut a).arg(&nei).arg(&ii).arg(&ti).arg(&gu_v).arg(&phase);
+                unsafe { b.launch(cfg1(t * ne * inter, 256))? };
+            }
+            let _ = self.exl3_stage_in(&dn_v, ne * t, inter, h, &a, inter, &mut ar, phase)?;
+            self.exl3_stage_gemv(&dn_v, ne * t, inter, h, &ar, &mut dpart, dsplits, phase)?;
+            self.exl3_stage_out_into(&dn_v, ne * t, h, &dpart, dsplits, &mut yd, phase)?;
+        }
+        let g = self.gemv_t(&format!("{p}.shared_expert_gate.weight"), x, t)?;
+        let mut out = tmp::<f32>(&s, t * h)?;
+        {
+            let nri = nr as i32;
+            let mut b = s.launch_builder(&self.k.combine_rows2);
+            b.arg(&yd).arg(&wts).arg(&g).arg(&mut out).arg(&nri).arg(&hi).arg(&ti);
+            unsafe { b.launch(cfg1(t * h, 256))? };
+        }
+        // Cache bookkeeping: the last row's routing / staging record for this layer.
+        s.memcpy_dtod(&idx.slice((t - 1) * nr..t * nr), &mut self.route_idx.slice_mut(l * nr..(l + 1) * nr))?;
+        s.memcpy_dtod(&rec.slice((t - 1) * nr..t * nr), &mut self.stage_rec.slice_mut(l * nr..(l + 1) * nr))?;
+        Ok(out)
     }
 
     fn moe(&mut self, l: usize, x: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {

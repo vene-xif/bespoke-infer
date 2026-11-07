@@ -680,13 +680,18 @@ impl<'a> Engine<'a> {
             };
             self.inject_rows(&mut hs, &out, inj.as_ref().unwrap(), t)?;
             let (mixed, inj) = self.gated_residual_rows(&format!("{P}.layers.{l}.mlp_hyper_connection"), &hs, t, true)?;
-            let mut mo = tmp::<f32>(&s, t * h)?;
-            for r in 0..t {
-                let mut xr = tmp::<f32>(&s, h)?;
-                s.memcpy_dtod(&mixed.slice(r * h..(r + 1) * h), &mut xr)?;
-                let y = self.moe_pub(l, &xr)?;
-                s.memcpy_dtod(&y, &mut mo.slice_mut(r * h..(r + 1) * h))?;
-            }
+            let mo = if t > 1 && std::env::var("BESPOKE_MOE_MULTI").as_deref() != Ok("0") {
+                self.moe_multi(l, &mixed, t)?
+            } else {
+                let mut mo = tmp::<f32>(&s, t * h)?;
+                for r in 0..t {
+                    let mut xr = tmp::<f32>(&s, h)?;
+                    s.memcpy_dtod(&mixed.slice(r * h..(r + 1) * h), &mut xr)?;
+                    let y = self.moe_pub(l, &xr)?;
+                    s.memcpy_dtod(&y, &mut mo.slice_mut(r * h..(r + 1) * h))?;
+                }
+                mo
+            };
             self.inject_rows(&mut hs, &mo, inj.as_ref().unwrap(), t)?;
         }
         s.memcpy_dtod(&hs, &mut self.hs_m_dev.slice_mut(0..t * row))?;

@@ -418,6 +418,10 @@ extern "C" __global__ void qsa_select(const float* __restrict__ scores, const in
 // k rounds of a block-wide (value, index) argmax.
 extern "C" __global__ void route_topk(const float* __restrict__ logits, int n, int k, int* __restrict__ idx, float* __restrict__ wts)
 {
+    // Row blockIdx.x (multi-row MoE); single-token callers launch one block.
+    logits += (size_t) blockIdx.x * n;
+    idx += blockIdx.x * k;
+    wts += blockIdx.x * k;
     __shared__ float rv[32];
     __shared__ int ri[32];
     __shared__ float sel_w[64];
@@ -517,13 +521,13 @@ struct Exl3Desc
 
 // xr[j, :] = H128(x_j ∘ suh_j), x_j = x + j * x_stride (x_stride 0: shared input). grid (k/128, count), 128 thr.
 extern "C" __global__ void batch_rot_in(const Exl3Desc* __restrict__ desc, const float* __restrict__ x, int x_stride,
-                                        float* __restrict__ xr, int xr_stride, int phase)
+                                        float* __restrict__ xr, int xr_stride, int phase, int xdiv)
 {
     __shared__ float s[128];
     int j = blockIdx.y, t = threadIdx.x, off = blockIdx.x * 128;
     const Exl3Desc d = desc[j];
     if (off >= d.k || (phase >= 0 && d.phase != phase)) return;
-    s[t] = x[(size_t) j * x_stride + off + t] * __half2float(d.suh[off + t]);
+    s[t] = x[(size_t) (j / xdiv) * x_stride + off + t] * __half2float(d.suh[off + t]);
     __syncthreads();
     for (int h = 1; h < 128; h <<= 1)
     {
@@ -702,6 +706,11 @@ extern "C" __global__ void moe_build_desc(const int* __restrict__ idx, const int
                                           Exl3Desc* __restrict__ gu, Exl3Desc* __restrict__ dn,
                                           int* __restrict__ stage_ctr, int n_stage, unsigned long long stage_dev, int* __restrict__ stage_rec)
 {
+    // Row blockIdx.x (multi-row MoE): its own idx / stage_rec / descriptor slices.
+    idx += blockIdx.x * nr;
+    stage_rec += blockIdx.x * nr;
+    gu += blockIdx.x * 2 * (nr + 1);
+    dn += blockIdx.x * (nr + 1);
     int t = threadIdx.x;
     if (t > nr) return;
     Exl3Desc g, u, d;
@@ -1624,4 +1633,28 @@ extern "C" __global__ void attn_partial_gqa(const float* __restrict__ q, const h
 #pragma unroll
     for (int g = 0; g < DG; ++g)
         if (g < G) pacc[((size_t) (kh * G + g) * nch + c) * hd + tid] = acc[g];
+}
+
+// Multi-row MoE helpers: y [rows][2ne][n] -> a [rows][ne][n] (silu(gate) * up, phase-filtered by the row's gate desc).
+extern "C" __global__ void moe_swiglu_rows(const float* __restrict__ y, float* __restrict__ a, int ne, int n, int rows,
+                                           const Exl3Desc* __restrict__ desc, int phase)
+{
+    size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (size_t) rows * ne * n) return;
+    int r = idx / ((size_t) ne * n), e = (idx / n) % ne, i = idx % n;
+    if (phase >= 0 && desc[r * 2 * ne + e].phase != phase) return;
+    const float* yr = y + (size_t) r * 2 * ne * n;
+    a[idx] = silu_(yr[(size_t) e * n + i]) * yr[(size_t) (e + ne) * n + i];
+}
+// out[r] = sum_e w[r][e] y[r][e] + sigmoid(g[r]) y[r][nr] for y [rows][nr+1][n].
+extern "C" __global__ void moe_combine_rows2(const float* __restrict__ y, const float* __restrict__ w, const float* __restrict__ g,
+                                             float* __restrict__ out, int nr, int n, int rows)
+{
+    size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (size_t) rows * n) return;
+    int r = idx / n, i = idx % n;
+    const float* yr = y + (size_t) r * (nr + 1) * n;
+    float acc = 0.f;
+    for (int e = 0; e < nr; ++e) acc += w[r * nr + e] * yr[(size_t) e * n + i];
+    out[idx] = acc + sigm(g[r]) * yr[(size_t) nr * n + i];
 }
