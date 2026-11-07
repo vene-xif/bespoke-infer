@@ -31,7 +31,7 @@ The owner's re-baseline of Strata on the official model is in (`vene:/mnt/chonke
   ~384), decode 48.9–55.3 t/s (mean ~51), draft acceptance 57–70 %. Strata on the same cases: ~1,260 / ~89 t/s, 77 %.
   Gap: decode 1.75×, prefill 3.3×. (Harness note: `bench_ab.py` imports `turnbench` from a path that no longer exists;
   run with PYTHONPATH pointing at a layout rebuilt from `backends-ab/xolotl-corpus-src` — same corpus, 2,486,463 chars.)
-- **Prefill (8k-token prompt, gpu-forward): 406 → ~1,100 t/s** this evening (whole-prompt passes, tensor-core GEMMs
+- **Prefill (8k-token prompt, gpu-forward): 406 → ~1,230 t/s** this evening (attention scores on tensor cores, L-032) (whole-prompt passes, tensor-core GEMMs
   that decode EXL3 tiles straight into mma fragments, dense f16 GEMM v3, an expert pool filled during the mixers;
   cuda LOG L-027, L-028).
 - **W1 pass 1, latest (owner's harness):** prefill ~946 t/s, decode ~56.5 t/s (Strata ~1,260 / ~89). Gap now 1.33× on

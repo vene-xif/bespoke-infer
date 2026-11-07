@@ -525,3 +525,18 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
 - **Result:** re-prefilling the same prompt after a decode changed the cache: old order "identical prefix" 2/60 and
   0/60 (agent_code_513, code_4097), new 60/60 and 60/60. Speed unchanged (8k prompt ~1,100 t/s).
 - **Verdict:** ADOPTED (closes the L-030 caveat).
+
+## L-032 · Prefill attention scores on tensor cores; n-gram rows gathered once
+
+- **Date:** 2026-11-07
+- **Change:** (1) `attn_rows3`: per (token, kv head) block, each warp scores its 8 keys for all 12 query heads with
+  mma (Q padded to 16 rows as A, K rows as B), Q split into f16 hi + lo (both in shared memory, two mma per k-step:
+  ~f32 precision on Q; K is f16 in the cache); softmax and P·V unchanged. Q fragments held in registers spilled
+  (mixers 3.7 → 11.8 s): hence shared memory. BESPOKE_PF_ATTN=2: old SIMT scores. (2) The PLE blocks re-read the
+  same n-gram rows per layer, one pread at a time through ntfs-3g; now gathered once per pass with 6 threads.
+  (3) The prefill MoE uploads all chunk metadata in one copy per layer (was 8 small synchronous uploads per chunk;
+  no measurable change, kept for fewer driver calls).
+- **Result (8,194 tokens):** 1,110 → ~1,230 t/s, stable over runs (mixers 4.6 → 3.7 s; the run-to-run swings to
+  12 s mixers seen before were the per-row n-gram reads when the table fell out of the page cache).
+  KL 10 wiki2 cases: f16-Q scores 0.0786, hi/lo 0.0735 (SIMT scores 0.0775 in the same session).
+- **Verdict:** ADOPTED.
