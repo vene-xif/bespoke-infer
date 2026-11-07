@@ -591,3 +591,5 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
 - **Result (W1, owner's harness, k = 2):** acceptance 0.64–0.72 → 0.74–0.81, tokens per round ~2.3 → 2.49–2.61;
   decode 55.3 / 62.5 / 66.7 / 58.6 t/s (mean ~60.8, was ~57.6); prefill 1,088–1,207 t/s.
 - **Verdict:** ADOPTED.
+- **Addendum (k = 3 with speculative sampling, W1):** 2.79–2.86 tokens per round but decode 50.8–53.6 t/s (k = 2:
+  55–67): the 4-row verify costs more than the extra token. Default stays k = 2.
