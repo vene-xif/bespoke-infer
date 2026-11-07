@@ -524,6 +524,10 @@ pub struct Engine<'a> {
     pub(crate) resid_dev: CudaSlice<i32>,
     pub(crate) resid_host: Vec<i32>,
     pub(crate) route_idx: CudaSlice<i32>,
+    /// Multi-row steps: every row's routing / staging record per layer ([nl][8 * nr]); `route_rows` rows valid.
+    pub(crate) route_all: CudaSlice<i32>,
+    pub(crate) rec_all: CudaSlice<i32>,
+    pub(crate) route_rows: usize,
     /// Prefetch study (BESPOKE_PREFETCH_EVAL=1): layer l+1's experts predicted from layer l's MoE input, and the
     /// running (predicted ∩ actual, actual, predicted ∩ actual misses, actual misses) counts.
     pub(crate) pred_idx: CudaSlice<i32>,
@@ -921,6 +925,8 @@ impl<'a> Engine<'a> {
         let resid_host = vec![-1i32; nl * ne];
         let resid_dev = s.clone_htod(&resid_host)?;
         let route_idx = s.alloc_zeros::<i32>(nl * cfg.num_experts_per_tok)?;
+        let route_all = s.alloc_zeros::<i32>(nl * 8 * cfg.num_experts_per_tok)?;
+        let rec_all = s.alloc_zeros::<i32>(nl * 8 * cfg.num_experts_per_tok)?;
         let pred_idx = s.alloc_zeros::<i32>(nl * cfg.num_experts_per_tok)?;
         let pred_w = s.alloc_zeros::<f32>(nl * cfg.num_experts_per_tok)?;
         let route_w = s.alloc_zeros::<f32>(nl * cfg.num_experts_per_tok)?;
@@ -991,6 +997,9 @@ impl<'a> Engine<'a> {
             resid_dev,
             resid_host,
             route_idx,
+            route_all,
+            rec_all,
+            route_rows: 1,
             pred_idx,
             pred_w,
             pred_stats: [0; 4],
@@ -1610,12 +1619,31 @@ impl<'a> Engine<'a> {
             }
         }
         let recs = s.clone_dtoh(&self.stage_rec)?;
-        let staged: HashMap<(usize, usize), usize> = recs
+        let mut staged: HashMap<(usize, usize), usize> = recs
             .iter()
             .enumerate()
             .filter(|(i, r)| **r >= 0 && i / nr < c.num_hidden_layers)
             .map(|(i, r)| ((i / nr, routes_flat[i] as usize), *r as usize))
             .collect();
+        // Multi-row step (BESPOKE_CACHE_ALLROWS=0: last row only): every row's experts, once each per layer.
+        let t = self.route_rows;
+        if t > 1 && t <= 8 && std::env::var("BESPOKE_CACHE_ALLROWS").as_deref() != Ok("0") {
+            let all = s.clone_dtoh(&self.route_all)?;
+            let rec = s.clone_dtoh(&self.rec_all)?;
+            for l in 0..c.num_hidden_layers {
+                let mut es: Vec<i32> = vec![];
+                for q in 0..t * nr {
+                    let (e, r) = (all[l * 8 * nr + q], rec[l * 8 * nr + q]);
+                    if !es.contains(&e) {
+                        es.push(e);
+                    }
+                    if r >= 0 {
+                        staged.insert((l, e as usize), r as usize);
+                    }
+                }
+                routes[l] = es;
+            }
+        }
         use cudarc::driver::DevicePtr;
         let stage_dev = self.stage.device_ptr(&s).0;
         self.cache.update(self.gpu, self.store, &routes, self.pos, &mut self.resid_host, &staged, stage_dev)?;
@@ -1946,6 +1974,10 @@ impl<'a> Engine<'a> {
         }
         s.memcpy_dtod(&idx.slice((t - 1) * nr..t * nr), &mut self.route_idx.slice_mut(l * nr..(l + 1) * nr))?;
         s.memcpy_dtod(&rec.slice((t - 1) * nr..t * nr), &mut self.stage_rec.slice_mut(l * nr..(l + 1) * nr))?;
+        if t <= 8 {
+            s.memcpy_dtod(&idx, &mut self.route_all.slice_mut(l * 8 * nr..l * 8 * nr + t * nr))?;
+            s.memcpy_dtod(&rec, &mut self.rec_all.slice_mut(l * 8 * nr..l * 8 * nr + t * nr))?;
+        }
         Ok(out)
     }
 
@@ -2053,6 +2085,10 @@ impl<'a> Engine<'a> {
         // Cache bookkeeping: the last row's routing / staging record for this layer.
         s.memcpy_dtod(&idx.slice((t - 1) * nr..t * nr), &mut self.route_idx.slice_mut(l * nr..(l + 1) * nr))?;
         s.memcpy_dtod(&rec.slice((t - 1) * nr..t * nr), &mut self.stage_rec.slice_mut(l * nr..(l + 1) * nr))?;
+        if t <= 8 {
+            s.memcpy_dtod(&idx, &mut self.route_all.slice_mut(l * 8 * nr..l * 8 * nr + t * nr))?;
+            s.memcpy_dtod(&rec, &mut self.rec_all.slice_mut(l * 8 * nr..l * 8 * nr + t * nr))?;
+        }
         Ok(out)
     }
 

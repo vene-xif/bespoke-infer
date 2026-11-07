@@ -497,7 +497,9 @@ impl<'a> Engine<'a> {
         self.pos += t;
         self.spec_last = (p0, t);
         let lg = s.clone_dtoh(&self.logits_m_dev.slice(0..t * c.vocab_size))?;
+        self.route_rows = tokens.len();
         self.cache_update_main()?;
+        self.route_rows = 1;
         Ok(lg.chunks(c.vocab_size).map(|r| r.to_vec()).collect())
     }
 
