@@ -467,6 +467,7 @@ pub struct Engine<'a> {
     pub(crate) last_hs: CudaSlice<f32>,
     /// Host copy of the dense EXL3 descriptors (multi-row calls replicate them per row).
     exl3_desc_host: Vec<Desc>,
+    exl3_rep: CudaSlice<u8>,
     /// Captured decode steps: [dense attention, QSA attention].
     graphs: [Option<cudarc::driver::CudaGraph>; 2],
     pub(crate) layers: Vec<LayerState>,
@@ -639,6 +640,9 @@ impl<'a> Engine<'a> {
         let exl3_idx: HashMap<String, usize> = names.iter().enumerate().map(|(i, n)| ((*n).clone(), i)).collect();
         let exl3_desc = s.clone_htod(&desc_bytes(&all))?;
         let exl3_desc_host = all.clone();
+        // Each dense descriptor replicated 8 times (multi-row calls take the first T copies).
+        let rep: Vec<Desc> = all.iter().flat_map(|d| std::iter::repeat_n(*d, 8)).collect();
+        let exl3_rep = s.clone_htod(&desc_bytes(&rep))?;
         let moe_slot = MOE_SLOT_DESCS * std::mem::size_of::<Desc>();
         let moe_dev = s.alloc_zeros::<u8>(moe_slot * nlx)?;
         let (nl, ne) = (nlx, cfg.num_experts);
@@ -686,6 +690,7 @@ impl<'a> Engine<'a> {
             logits_dev,
             last_hs,
             exl3_desc_host,
+            exl3_rep,
             graphs: [None, None],
             prefill_k: Some(crate::prefill::PrefillKernels::load(&gpu.ctx)?),
             pf_want: None,
@@ -836,9 +841,9 @@ impl<'a> Engine<'a> {
         let s = &self.gpu.stream;
         let lin = self.exl3.get(name).ok_or_else(|| anyhow!("exl3 {name} not loaded"))?;
         let (k, n) = (lin.k, lin.n);
-        let d = self.exl3_desc_host[self.exl3_idx[name]];
-        let rep = s.clone_htod(&desc_bytes(&vec![d; t]))?;
-        let repv = rep.slice(0..rep.len());
+        let sz = std::mem::size_of::<Desc>();
+        let i = self.exl3_idx[name];
+        let repv = self.exl3_rep.slice(i * 8 * sz..(i * 8 + t) * sz);
         let mut xr = tmp::<f32>(s, t * k)?;
         {
             let (xs, ki, ph) = (k as i32, k as i32, -1i32);
