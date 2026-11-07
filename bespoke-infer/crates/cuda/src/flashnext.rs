@@ -101,6 +101,19 @@ impl ExpertStore {
             total = align(sv + lin.svh.len() * 2);
             offs.push((t, su, sv));
         }
+        // Pinned memory can't be swapped: refuse rather than push the box into thrashing (e.g. a second engine).
+        let avail = std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|m| m.lines().find(|l| l.starts_with("MemAvailable:")).and_then(|l| l.split_whitespace().nth(1)?.parse::<usize>().ok()))
+            .map(|kb| kb * 1024)
+            .unwrap_or(usize::MAX);
+        let reserve = 12usize << 30;
+        ensure!(
+            avail > total + reserve,
+            "expert store needs {:.1} GiB pinned but only {:.1} GiB is available (another engine running?)",
+            total as f64 / (1u64 << 30) as f64,
+            avail as f64 / (1u64 << 30) as f64
+        );
         let mut host: *mut std::ffi::c_void = std::ptr::null_mut();
         let flags = cudarc::driver::sys::CU_MEMHOSTALLOC_PORTABLE | cudarc::driver::sys::CU_MEMHOSTALLOC_DEVICEMAP;
         let r = unsafe { cudarc::driver::sys::cuMemHostAlloc(&mut host, total, flags) };
