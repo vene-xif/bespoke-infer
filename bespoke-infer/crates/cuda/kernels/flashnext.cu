@@ -819,6 +819,23 @@ extern "C" __global__ void batch_gemv3(const Exl3Desc* __restrict__ desc, const 
 
 // ------------------------------------------------------------------------------------------------ dense GEMV v2
 
+// Eight weights of row `row` starting at element 8*v, for wtype 0 (f16), 1 (bf16), 2 (int8 per row: the f32 row
+// scales follow the [out][in] int8 block in the same buffer).
+__device__ __forceinline__ void unpack8(uint4 v, int wtype, float* o);
+__device__ __forceinline__ void load_w8(const void* __restrict__ w, int wtype, int row, int in, int out, int v, float* o)
+{
+    if (wtype == 2)
+    {
+        const int8_t* b = (const int8_t*) w;
+        uint2 q = ((const uint2*) (b + (size_t) row * in))[v];
+        float sc = ((const float*) (b + (size_t) out * in))[row];
+        const int8_t* qb = (const int8_t*) &q;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) o[i] = (float) qb[i] * sc;
+        return;
+    }
+    unpack8(((const uint4*) ((const uint16_t*) w + (size_t) row * in))[v], wtype, o);
+}
 __device__ __forceinline__ void unpack8(uint4 v, int wtype, float* o)
 {
     const uint32_t u[4] = {v.x, v.y, v.z, v.w};
@@ -848,14 +865,13 @@ extern "C" __global__ void gemv_rows_v(const void* __restrict__ w, int wtype, co
     int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
     int row = whole_block ? blockIdx.x : blockIdx.x * nw + warp;
     if (row >= out) return;
-    const uint4* wr = (const uint4*) ((const uint16_t*) w + (size_t) row * in);
     int nv = in / 8;
     int start = whole_block ? threadIdx.x : lane, step = whole_block ? blockDim.x : 32;
     float acc = 0.f;
     float wf[8];
     for (int v = start; v < nv; v += step)
     {
-        unpack8(wr[v], wtype, wf);
+        load_w8(w, wtype, row, in, out, v, wf);
         const float4 xa = ((const float4*) x)[2 * v], xb = ((const float4*) x)[2 * v + 1];
         acc += wf[0] * xa.x + wf[1] * xa.y + wf[2] * xa.z + wf[3] * xa.w + wf[4] * xb.x + wf[5] * xb.y + wf[6] * xb.z + wf[7] * xb.w;
     }
@@ -1468,7 +1484,6 @@ __device__ __forceinline__ void gemv_rows_vt_t(const void* __restrict__ w, int w
     int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
     int row = whole_block ? blockIdx.x : blockIdx.x * nw + warp;
     if (row >= out) return;
-    const uint4* wr = (const uint4*) ((const uint16_t*) w + (size_t) row * in);
     int nv = in / 8;
     int start = whole_block ? threadIdx.x : lane, step = whole_block ? blockDim.x : 32;
     float acc[T];
@@ -1477,7 +1492,7 @@ __device__ __forceinline__ void gemv_rows_vt_t(const void* __restrict__ w, int w
     float wf[8];
     for (int v = start; v < nv; v += step)
     {
-        unpack8(wr[v], wtype, wf);
+        load_w8(w, wtype, row, in, out, v, wf);
 #pragma unroll
         for (int r = 0; r < T; ++r)
         {

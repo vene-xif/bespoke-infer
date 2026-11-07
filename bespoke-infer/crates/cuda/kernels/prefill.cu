@@ -863,7 +863,7 @@ extern "C" __global__ void dense_gemm_f32(const half* __restrict__ w, const floa
 // output row), 32-wide k steps, split-K over blockIdx.z into partials part[z][T][out] (summed by dense_reduce, so the
 // result is deterministic). y = x . W^T, x [T, in] f32 (rounded to f16 for the MMA), W [out, in] f16.
 #define DK 32
-extern "C" __global__ void dense_gemm2(const half* __restrict__ w, const float* __restrict__ x, float* __restrict__ part, int T, int out, int in, int ksplit)
+extern "C" __global__ void dense_gemm2(const half* __restrict__ w, const float* __restrict__ x, float* __restrict__ part, int T, int out, int in, int ksplit, int wtype)
 {
     __shared__ __align__(32) half sA[GM][DK + 8];
     __shared__ __align__(32) half sB[DK][GN + 8];
@@ -888,7 +888,17 @@ extern "C" __global__ void dense_gemm2(const half* __restrict__ w, const float* 
         for (int i = threadIdx.x; i < GN * DK; i += blockDim.x)
         {
             int o = i / DK, c = i % DK;  // o: output row of W, c: k (contiguous in memory)
-            sB[c][o] = (n0 + o < out && k0 + c < ke) ? w[(size_t) (n0 + o) * in + k0 + c] : __float2half(0.f);
+            half wv = __float2half(0.f);
+            if (n0 + o < out && k0 + c < ke)
+            {
+                if (wtype == 2)
+                {
+                    const int8_t* b = (const int8_t*) w;
+                    wv = __float2half((float) b[(size_t) (n0 + o) * in + k0 + c] * ((const float*) (b + (size_t) out * in))[n0 + o]);
+                }
+                else wv = w[(size_t) (n0 + o) * in + k0 + c];
+            }
+            sB[c][o] = wv;
         }
         __syncthreads();
 #pragma unroll

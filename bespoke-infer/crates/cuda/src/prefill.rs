@@ -153,20 +153,20 @@ impl<'a> Engine<'a> {
         let pk = self.prefill_k.clone().expect("prefill kernels");
         let s = self.gpu.stream.clone();
         let w = dget(&self.dense, name)?;
-        ensure!(w.wtype == 0, "{name}: prefill dense GEMM expects f16 weights");
+        ensure!(w.wtype == 0 || w.wtype == 2, "{name}: prefill dense GEMM expects f16 or int8 weights");
         let (out, inp) = (w.shape[0], w.shape.iter().skip(1).product::<usize>());
         let mut y = tmp::<f32>(&s, t * out)?;
         let (ti, oi, ii) = (t as i32, out as i32, inp as i32);
         // v2 (coalesced weights, split-K, deterministic reduce) unless BESPOKE_PF_DENSE=v1 / f32.
         let mode = std::env::var("BESPOKE_PF_DENSE").unwrap_or_default();
-        if mode != "v1" && mode != "f32" {
+        if (mode != "v1" && mode != "f32") || w.wtype == 2 {
             let blocks = out.div_ceil(64) * t.div_ceil(64);
             let ksplit = (164 / blocks.max(1)).clamp(1, (inp / 512).max(1)).min(16);
             let mut part = tmp::<f32>(&s, ksplit * t * out)?;
             let ks = ksplit as i32;
             {
                 let mut b = s.launch_builder(&pk.dense2);
-                b.arg(&w.data).arg(x).arg(&mut part).arg(&ti).arg(&oi).arg(&ii).arg(&ks);
+                b.arg(&w.data).arg(x).arg(&mut part).arg(&ti).arg(&oi).arg(&ii).arg(&ks).arg(&w.wtype);
                 unsafe { b.launch(g3(out.div_ceil(64), t.div_ceil(64), ksplit, 128, 0))? };
             }
             let n = (t * out) as i32;

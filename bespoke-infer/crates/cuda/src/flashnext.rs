@@ -18,7 +18,7 @@ pub(crate) const P: &str = "model.language_model";
 /// A small dense tensor on the device in its stored 16-bit format.
 pub(crate) struct Dense {
     pub(crate) data: CudaSlice<u16>,
-    pub(crate) wtype: i32, // 0 f16, 1 bf16
+    pub(crate) wtype: i32, // 0 f16, 1 bf16, 2 int8 per row (f32 row scales appended)
     pub(crate) shape: Vec<usize>,
 }
 
@@ -713,6 +713,24 @@ impl<'a> Engine<'a> {
                 _ => continue, // int buffers etc.
             };
             let (data, shape) = (ck_u16(ck, name)?, t.shape().to_vec());
+            // Hyper-connection mixing matrices in int8 per row (BESPOKE_HC_Q8=1): half the bytes per token and in VRAM.
+            if std::env::var("BESPOKE_HC_Q8").as_deref() == Ok("1") && name.contains("hyper_connection") && shape.len() == 2 && shape[1] % 8 == 0 {
+                let (out, inp) = (shape[0], shape[1]);
+                let tof = |u: u16| -> f32 { if wtype == 0 { half::f16::from_bits(u).to_f32() } else { half::bf16::from_bits(u).to_f32() } };
+                let mut bytes = vec![0u8; out * inp + out * 4];
+                for r in 0..out {
+                    let row = &data[r * inp..(r + 1) * inp];
+                    let mx = row.iter().map(|&u| tof(u).abs()).fold(0f32, f32::max);
+                    let sc = if mx > 0.0 { mx / 127.0 } else { 1.0 };
+                    for (i, &u) in row.iter().enumerate() {
+                        bytes[r * inp + i] = ((tof(u) / sc).round().clamp(-127.0, 127.0) as i8) as u8;
+                    }
+                    bytes[out * inp + r * 4..out * inp + r * 4 + 4].copy_from_slice(&sc.to_le_bytes());
+                }
+                let words: Vec<u16> = bytes.chunks(2).map(|c| u16::from_le_bytes([c[0], *c.get(1).unwrap_or(&0)])).collect();
+                dense.insert(name.clone(), Dense { data: s.clone_htod(&words)?, wtype: 2, shape });
+                continue;
+            }
             dense.insert(name.clone(), Dense { data: s.clone_htod(&data)?, wtype, shape });
         }
         let mut layers = vec![];
