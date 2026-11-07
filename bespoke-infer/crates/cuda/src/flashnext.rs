@@ -1042,7 +1042,8 @@ impl<'a> Engine<'a> {
             let (li, nexp) = (l as i32, c.num_experts as i32);
             let mut b = self.copy.launch_builder(&self.k.moe_stage);
             b.arg(&idx).arg(&rec).arg(&self.range_dev).arg(&self.range_len_dev).arg(&store_dev).arg(&stage_dev).arg(&slot_bytes).arg(&li).arg(&nexp);
-            let cfg = LaunchConfig { grid_dim: (24, nr as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            let blocks: u32 = std::env::var("BESPOKE_STAGE_BLOCKS").ok().and_then(|v| v.parse().ok()).unwrap_or(6);
+            let cfg = LaunchConfig { grid_dim: (blocks, nr as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
             unsafe { b.launch(cfg)? };
         }
         let staged = self.copy.record_event(None)?;

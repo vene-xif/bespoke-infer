@@ -965,7 +965,15 @@ extern "C" __global__ void moe_stage(const int* __restrict__ idx, const int* __r
     const uint4* src = store + range_off[key] / 16;
     uint4* dst = stage + (size_t) ss * (slot_bytes / 16);
     size_t n = range_len[key] / 16;
-    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x) dst[i] = src[i];
+    // 4 independent loads in flight per thread: few blocks still keep PCIe busy, leaving SMs to the GEMV.
+    size_t stride = (size_t) gridDim.x * blockDim.x;
+    size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    for (; i + 3 * stride < n; i += 4 * stride)
+    {
+        uint4 a = src[i], b = src[i + stride], c = src[i + 2 * stride], d = src[i + 3 * stride];
+        dst[i] = a; dst[i + stride] = b; dst[i + 2 * stride] = c; dst[i + 3 * stride] = d;
+    }
+    for (; i < n; i += stride) dst[i] = src[i];
 }
 
 // ------------------------------------------------------------------------------------------------ batched EXL3 GEMV v4 (mul1)
