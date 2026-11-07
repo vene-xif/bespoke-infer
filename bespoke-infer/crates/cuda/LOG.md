@@ -189,3 +189,22 @@ None.
   for T = 1..5, KL vs sequential steps 5.8e-4 … 9.5e-4 (SPEC gate ≤ 1e-3 met). A warm graph-captured single step
   is ~20–25 ms, so a T = 2 verify (45 ms) does not pay yet: ~20 ms of the T = 1 cost is ungraphed launches and
   small-T inefficiencies (attention runs T × 2 blocks). Next: graph capture / fewer launches, batched MoE.
+
+## L-009 · Graph-captured batched decode step (step_multi2); warm decode 17.4 ms
+
+- **Date:** 2026-11-07
+- **Change:** decode attention / GDN / PLE split into projection + per-row cores (`attention_core` with a
+  per-row device scalars pointer, `gdn_core`, `ple_core`); `step_multi2(tokens)`: multi-row GEMVs for every
+  projection, per-row cores, HC row kernels, MoE per row through the decode path; pinned staging for 8 rows;
+  CUDA graph per (T, QSA bucket); shared `cache_update_main`. Multi-row GEMVs instantiated per T at compile
+  time (`batch_gemv4_rows_N`, `gemv_rows_vt_N`); T = 1 uses the single-row kernels.
+- **Bench fix:** `gpu-multi-bench` now reports a second, warm pass (the first pass measured cold expert caches
+  and confounded the T rows).
+- **Result (wiki2_r0, positions 64+, warm):** single step **17.4 ms (57 t/s)**; step_multi2 T = 1..5:
+  17.9 / 27.4 / 37.8 / 48.0 / 59.4 ms — **bit-identical to sequential steps** for T ≤ 4 (KL 0; T = 5: 7.6e-4).
+  ~10 ms per extra row: with one MTP draft (acceptance ~0.66) speculation is break-even (1.66 tokens per
+  27.4 + 2 ms vs 17.4 ms per token).
+- **Verdict:** ADOPTED (step_multi2 replaces step_multi as the verify step).
+- **Next:** the marginal row cost (MoE per row, per-row cores) must fall to ≲ 5 ms: batched MoE over the T rows
+  (one routing / staging / descriptor batch), per-row attention / GDN kernels batched into single launches.
+  Also: warm decode is ~57 t/s at shallow depth — re-measure M0's decode bar on W1–W5 through the server.
