@@ -1324,6 +1324,7 @@ impl<'a> Engine<'a> {
         let wd = self.d(&format!("{p}.input_mix_weight_down.weight"))?;
         let wu = self.d(&format!("{p}.input_mix_weight_up.weight"))?;
         let (n_down, inp) = (wd.shape[0], wd.shape[1]);
+        ensure!(hc <= 4 && n_down <= 512, "{p}: fused HC kernels assume hc <= 4 and a rank <= 512");
         let mut down = tmp::<f32>(s, n_down)?;
         let mut inj = if combine { Some(tmp::<f32>(s, hc)?) } else { None };
         {
