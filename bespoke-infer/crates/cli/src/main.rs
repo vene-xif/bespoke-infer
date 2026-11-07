@@ -98,6 +98,23 @@ enum Cmd {
         #[arg(long, default_value_t = 5)]
         max_t: usize,
     },
+    /// Decode speed and expert-cache hit rate at several depths of one case: prefill `depth` tokens, then decode
+    /// `n` (needs `--features cuda`).
+    #[cfg(feature = "cuda")]
+    GpuDepth {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        ngram: PathBuf,
+        #[arg(long)]
+        inputs: PathBuf,
+        #[arg(long)]
+        case: String,
+        #[arg(long, value_delimiter = ',')]
+        depths: Vec<usize>,
+        #[arg(long, default_value_t = 256)]
+        n: usize,
+    },
     /// Prefill primitives vs the decode path on random rows (needs `--features cuda`).
     #[cfg(feature = "cuda")]
     GpuSelftest {
@@ -463,6 +480,38 @@ fn main() -> Result<()> {
                     );
                 }
             }
+            }
+            Ok(())
+        }
+        #[cfg(feature = "cuda")]
+        Cmd::GpuDepth { model, ngram, inputs, case, depths, n } => {
+            use bespoke_model::flashnext::{ngram_rows, Config, NgramTable};
+            let ck = bespoke_model::Checkpoint::open(&model)?;
+            let cfg = Config::load(&model)?;
+            let gpu = bespoke_cuda::Gpu::new(0)?;
+            let store = bespoke_cuda::flashnext::ExpertStore::build(&ck, &cfg)?;
+            let inputs = Inputs::open(&inputs)?;
+            let c = inputs.cases.get(&case).ok_or_else(|| anyhow::anyhow!("case {case} not in inputs"))?;
+            let toks = &c.token_ids;
+            let mut eng = bespoke_cuda::flashnext::Engine::new(&gpu, &ck, &store, cfg.clone(), NgramTable::open(&ngram)?, toks.len() + 8, usize::MAX)?;
+            let rows = ngram_rows(&cfg, &eng.ngram, toks);
+            for pass in 0..2 {
+                for &d in &depths {
+                    let d = d.min(toks.len() - n - 1);
+                    eng.reset()?;
+                    let _ = eng.prefill(&toks[..d], &rows[..d])?;
+                    let (h0, m0) = eng.cache_stats();
+                    let t0 = std::time::Instant::now();
+                    for i in d..d + n {
+                        eng.step(toks[i], &rows[i])?;
+                    }
+                    let dt = t0.elapsed().as_secs_f64() / n as f64;
+                    let (h1, m1) = eng.cache_stats();
+                    let (dh, dm) = (h1 - h0, m1 - m0);
+                    if pass == 1 {
+                        println!("depth {d}: {:.1} ms/token ({:.1} t/s), cache hit rate {:.1} %, misses/token {:.1}", dt * 1e3, 1.0 / dt, 100.0 * dh as f64 / (dh + dm).max(1) as f64, dm as f64 / n as f64);
+                    }
+                }
             }
             Ok(())
         }
