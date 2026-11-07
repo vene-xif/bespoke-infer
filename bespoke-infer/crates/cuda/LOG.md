@@ -324,3 +324,13 @@ None.
   redoes the Hadamard of its range — more than the saved launches. KL on 2 short cases 0.042 → 0.041 (noise).
 - **Verdict:** REJECTED (behind BESPOKE_FUSE_ROT=1). Kernel count is better cut where the work is not duplicated:
   the MoE chain and the HC chain.
+
+## L-018 · Elastic expert cache
+
+- **Date:** 2026-11-07
+- **Change:** the cache keeps a device slot→address table (moe_build_desc reads it, so graphs survive pool
+  changes); after each prefill the free VRAM minus a 512 MB reserve becomes extra slots, evicted and freed
+  before the next prefill (`elastic_grow` / `elastic_shrink`; BESPOKE_ELASTIC=0 off).
+- **Result (gpu-depth, design_4096):** 7,449 → 7,851 slots; depth 1,024 (cold text) 28.1 → 26.8 ms/token (hit rate
+  70.0 → 73.7 %); depth 3,600 (warm) 21.9 → 22.0 ms (hits 91.8 → 92.9 %).
+- **Verdict:** ADOPTED (default on).
