@@ -271,6 +271,26 @@ impl ExpertCache {
     }
 
     /// Take the elastic pool back: its residents are evicted (their scores stay in the history), the pool freed.
+    /// Evict the `n` lowest-score residents (base slots only) and hand their slots out (prefill pool); they are
+    /// returned empty with `give_back`.
+    pub(crate) fn borrow_lowest(&mut self, n: usize, resid: &mut [i32], n_exp: usize) -> Vec<usize> {
+        let mut out: Vec<usize> = self.free.iter().copied().filter(|&s| s < self.n_base).take(n).collect();
+        self.free.retain(|s| !out.contains(s));
+        while out.len() < n {
+            let Some(&(sc, key)) = self.order.iter().next() else { break };
+            self.order.remove(&(sc, key));
+            let (slot, score) = self.map.remove(&key).unwrap();
+            self.hist.insert(key, score);
+            resid[key.0 * n_exp + key.1] = -1;
+            out.push(slot);
+        }
+        out
+    }
+
+    pub(crate) fn give_back(&mut self, slots: &[usize]) {
+        self.free.extend_from_slice(slots);
+    }
+
     fn shrink(&mut self, gpu: &Gpu, resid: &mut [i32], n_exp: usize) -> Result<()> {
         if self.elastic.is_none() {
             return Ok(());
@@ -591,7 +611,7 @@ pub struct Engine<'a> {
     pub(crate) spec_toks: Vec<u32>,
     /// Prefill pass boundary: the last row's hidden state and position, whose MTP KV waits for the next token.
     pub(crate) mtp_pend: Option<(CudaSlice<f32>, usize)>,
-    /// Prefill expert pool: (base pointer, this layer's expert -> pool slot, copies-done event). A layer's
+    /// Prefill expert pool: (base pointer, this layer's expert -> device address, copies-done event). A layer's
     /// non-resident experts are copied in while its mixers run (prefill_pass), the MoE then reads them in place.
     pub(crate) pf_pool: Option<(u64, HashMap<usize, usize>, cudarc::driver::CudaEvent)>,
     /// Captured decode steps: [dense attention, QSA attention].

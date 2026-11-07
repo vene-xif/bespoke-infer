@@ -791,10 +791,11 @@ impl<'a> Engine<'a> {
         // per-layer non-resident count, within free VRAM minus a reserve (BESPOKE_PF_POOL_RESERVE_MIB overrides).
         let ne = c.num_experts;
         let nl = c.num_hidden_layers;
-        let max_missing = (0..nl).map(|l| (0..ne).filter(|&e| self.resid_host[l * ne + e] < 0).count()).max().unwrap_or(0);
-        // Reserve for what the pass still allocates (mixer micro-batches, MoE chunk buffers): 400 MB + 60 KB per token.
+        let mut max_missing = (0..nl).map(|l| (0..ne).filter(|&e| self.resid_host[l * ne + e] < 0).count()).max().unwrap_or(0);
+        // Reserve for what the pass still allocates (mixer micro-batches, MoE chunk buffers — bounded by the chunk row
+        // cap — and per-token MoE outputs / router logits): 450 MB + 16 KB per token.
         let reserve: usize = std::env::var("BESPOKE_PF_POOL_RESERVE_MIB").ok().and_then(|v| v.parse::<usize>().ok()).map(|m| m << 20)
-            .unwrap_or((400 << 20) + t * 60 * 1024);
+            .unwrap_or((450 << 20) + t * 16 * 1024);
         let pool_n = if t >= 1024 && std::env::var("BESPOKE_PF_POOL").as_deref() != Ok("0") {
             // Memory released by stream-ordered frees (e.g. the elastic cache slots just before this prefill) stays
             // reserved by the pool and is invisible to mem_get_info: give it back first.
@@ -817,20 +818,42 @@ impl<'a> Engine<'a> {
         }
         let pool_buf = if pool_n > 0 { Some(unsafe { s.alloc::<u8>(pool_n * self.cache.slot_bytes)? }) } else { None };
         let pool_base = pool_buf.as_ref().map(|b| b.device_ptr(&s).0).unwrap_or(0);
+        // Short of BESPOKE_PF_POOL_SLOTS (default 320) pool slots: borrow the cache's lowest-score slots for the pass
+        // (their experts are evicted; the slots come back empty and refill during decode).
+        let want: usize = if t >= 1024 && std::env::var("BESPOKE_PF_POOL").as_deref() != Ok("0") {
+            std::env::var("BESPOKE_PF_POOL_SLOTS").ok().and_then(|v| v.parse().ok()).unwrap_or(320)
+        } else {
+            0
+        };
+        let borrowed = if want > pool_n {
+            let b = self.cache.borrow_lowest(want - pool_n, &mut self.resid_host, ne);
+            s.memcpy_htod(&self.resid_host, &mut self.resid_dev)?;
+            max_missing = (0..nl).map(|l| (0..ne).filter(|&e| self.resid_host[l * ne + e] < 0).count()).max().unwrap_or(0);
+            b
+        } else {
+            vec![]
+        };
+        let mut pool_addr: Vec<u64> = (0..pool_n).map(|i| pool_base + (i * self.cache.slot_bytes) as u64).collect();
+        pool_addr.extend(borrowed.iter().map(|&sl| self.cache.slot_host[sl]));
+        pool_addr.truncate(max_missing);
+        let pool_total = pool_addr.len();
+        if tm {
+            eprintln!("[prefill pass {t}] pool: {pool_n} allocated + {} borrowed cache slots", borrowed.len());
+        }
         for l in 0..crate::flashnext::debug_layers(c.num_hidden_layers) {
             let attn = c.layer_types[l] == "full_attention";
-            if pool_n > 0 {
+            if pool_total > 0 {
                 // The previous layer's MoE has read the pool once the main stream gets here; copy this layer's
                 // non-resident experts in on the copy stream while the mixers run.
                 let free_ev = s.record_event(None)?;
                 self.copy.wait(&free_ev)?;
                 let mut map = HashMap::new();
-                for (i, e) in (0..ne).filter(|&e| self.resid_host[l * ne + e] < 0).take(pool_n).enumerate() {
+                for (i, e) in (0..ne).filter(|&e| self.resid_host[l * ne + e] < 0).take(pool_total).enumerate() {
                     let (off, len) = self.store.ranges[l][e];
                     let src = unsafe { self.store.host.add(off) } as *const std::ffi::c_void;
-                    let r = unsafe { cudarc::driver::sys::cuMemcpyHtoDAsync_v2(pool_base + (i * self.cache.slot_bytes) as u64, src, len, self.copy.cu_stream()) };
+                    let r = unsafe { cudarc::driver::sys::cuMemcpyHtoDAsync_v2(pool_addr[i], src, len, self.copy.cu_stream()) };
                     ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "prefill pool copy: {r:?}");
-                    map.insert(e, i);
+                    map.insert(e, pool_addr[i] as usize);
                 }
                 let ev = self.copy.record_event(None)?;
                 self.pf_pool = Some((pool_base, map, ev));
@@ -870,7 +893,11 @@ impl<'a> Engine<'a> {
                 t_moe += tm0.elapsed().as_secs_f64();
             }
         }
-        // Free the pool before the head (logits rows can be large).
+        // Free the pool before the head (logits rows can be large); borrowed cache slots return empty.
+        if !borrowed.is_empty() {
+            s.synchronize()?;
+            self.cache.give_back(&borrowed);
+        }
         drop(pool_buf);
         if tm {
             eprintln!("[prefill pass {t}] embed + n-gram host {:.0} ms, mixers {:.0} ms, MoE {:.0} ms", t_emb * 1e3, t_mix * 1e3, t_moe * 1e3);
@@ -1304,7 +1331,7 @@ impl<'a> Engine<'a> {
                     self.cache.slot_host[self.resid_host[l * c.num_experts + e] as usize]
                 } else {
                     let p = pool.as_ref().unwrap();
-                    p.0 + (p.1[&e] * self.cache.slot_bytes) as u64
+                    p.1[&e] as u64
                 };
                 let from = self.store.dev + off as u64;
                 for (pi, d) in self.store.descs[l][e].iter().enumerate() {
