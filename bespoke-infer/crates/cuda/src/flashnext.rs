@@ -806,7 +806,7 @@ impl<'a> Engine<'a> {
             attn_decode: f("attn_decode")?,
             qsa_index: f("qsa_index")?,
             qsa_select: f(if std::env::var("BESPOKE_QSA_SEL").as_deref() == Ok("1") { "qsa_select" } else { "qsa_select2" })?,
-            route: f("route_topk")?,
+            route: f(if std::env::var("BESPOKE_ROUTE").as_deref() == Ok("1") { "route_topk" } else { "route_topk2" })?,
             ple_gate: f("ple_gate")?,
             ple_conv: f("ple_conv")?,
             b_rot_in: f("batch_rot_in")?,

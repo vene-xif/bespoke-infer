@@ -3244,3 +3244,82 @@ extern "C" __global__ void moe_mid(const Exl3Desc* __restrict__ gu, const Exl3De
     half2 hv = __floats2half2_rn(v0, v1);
     xb[(((size_t) j * tk + kt) * T + r) * 8 + (p & 3) * 2 + (p >> 2)] = *reinterpret_cast<uint32_t*>(&hv);
 }
+
+// route_topk with the same selection and weights: per-warp top-k by shuffles (no block barriers), then warp 0 merges
+// the per-warp candidates (the global top-k is the top-k of their union; ties to the lower index throughout).
+// k <= 16, blockDim <= 1024 (nw * k candidates, at most 8 per lane in the merge).
+extern "C" __global__ void route_topk2(const float* __restrict__ logits, int n, int k, int* __restrict__ idx, float* __restrict__ wts)
+{
+    logits += (size_t) blockIdx.x * n;
+    idx += blockIdx.x * k;
+    wts += blockIdx.x * k;
+    __shared__ float rv[32];
+    __shared__ float cv[256];
+    __shared__ int ci[256];
+    int t = threadIdx.x, lane = t & 31, w = t >> 5, nw = blockDim.x >> 5;
+    float v = t < n ? logits[t] : -FLT_MAX;
+    float m = v;
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, o));
+    if (lane == 0) rv[w] = m;
+    __syncthreads();
+    float mx = -FLT_MAX;
+    for (int i = 0; i < nw; ++i) mx = fmaxf(mx, rv[i]);
+    __syncthreads();
+    float e = t < n ? expf(v - mx) : 0.f;
+    float z = bsum(e);
+    float p = t < n ? e / z : -1.f;
+    for (int j = 0; j < k; ++j)
+    {
+        float bv = p;
+        int bi = t;
+        for (int o = 16; o > 0; o >>= 1)
+        {
+            float ov = __shfl_xor_sync(0xffffffff, bv, o);
+            int oi = __shfl_xor_sync(0xffffffff, bi, o);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (lane == 0) { cv[w * k + j] = bv; ci[w * k + j] = bi; }
+        if (t == bi) p = -1.f;
+    }
+    __syncthreads();
+    if (w != 0) return;
+    int nc = nw * k;
+    float lv[8];
+    int li[8];
+#pragma unroll
+    for (int u = 0; u < 8; ++u)
+    {
+        int c = lane + 32 * u;
+        lv[u] = c < nc ? cv[c] : -2.f;
+        li[u] = c < nc ? ci[c] : 0x7fffffff;
+    }
+    float sw[16];
+    int si[16];
+    for (int j = 0; j < k; ++j)
+    {
+        float bv = -3.f;
+        int bi = 0x7fffffff, bu = -1;
+#pragma unroll
+        for (int u = 0; u < 8; ++u)
+            if (lv[u] > bv || (lv[u] == bv && li[u] < bi)) { bv = lv[u]; bi = li[u]; bu = u; }
+        float gv = bv;
+        int gi = bi;
+        for (int o = 16; o > 0; o >>= 1)
+        {
+            float ov = __shfl_xor_sync(0xffffffff, gv, o);
+            int oi = __shfl_xor_sync(0xffffffff, gi, o);
+            if (ov > gv || (ov == gv && oi < gi)) { gv = ov; gi = oi; }
+        }
+#pragma unroll
+        for (int u = 0; u < 8; ++u)
+            if (u == bu && li[u] == gi) lv[u] = -3.f;
+        sw[j] = gv;
+        si[j] = gi;
+    }
+    if (lane == 0)
+    {
+        float tot = 0.f;
+        for (int j = 0; j < k; ++j) tot += sw[j];
+        for (int j = 0; j < k; ++j) { idx[j] = si[j]; wts[j] = sw[j] / tot; }
+    }
+}
