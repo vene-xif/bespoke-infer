@@ -591,6 +591,9 @@ pub struct Engine<'a> {
     pub(crate) spec_toks: Vec<u32>,
     /// Prefill pass boundary: the last row's hidden state and position, whose MTP KV waits for the next token.
     pub(crate) mtp_pend: Option<(CudaSlice<f32>, usize)>,
+    /// Prefill expert pool: (base pointer, this layer's expert -> pool slot, copies-done event). A layer's
+    /// non-resident experts are copied in while its mixers run (prefill_pass), the MoE then reads them in place.
+    pub(crate) pf_pool: Option<(u64, HashMap<usize, usize>, cudarc::driver::CudaEvent)>,
     /// Captured decode steps: [dense attention, QSA attention].
     graphs: [Option<cudarc::driver::CudaGraph>; 2],
     graphs_mtp: [Option<cudarc::driver::CudaGraph>; 2],
@@ -1022,6 +1025,7 @@ impl<'a> Engine<'a> {
             spec_last: (0, 0),
             spec_toks: vec![],
             mtp_pend: None,
+            pf_pool: None,
             graphs: [None, None],
             graphs_mtp: [None, None],
             mtp_pick_i: s.alloc_zeros::<i32>(1)?,

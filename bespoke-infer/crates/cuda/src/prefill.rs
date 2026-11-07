@@ -6,6 +6,7 @@ use anyhow::{anyhow, ensure, Result};
 use cudarc::driver::{CudaFunction, CudaModule, CudaSlice, DevicePtr, LaunchConfig, PushKernelArg};
 use cudarc::nvrtc::Ptx;
 use std::sync::Arc;
+use std::collections::HashMap;
 
 #[derive(Clone)]
 pub struct PrefillKernels {
@@ -785,8 +786,38 @@ impl<'a> Engine<'a> {
         let (mut t_mix, mut t_moe) = (0f64, 0f64);
         let mut mixed_all = tmp::<f32>(&s, t * h)?;
         let mut inj_all = tmp::<f32>(&s, t * hc)?;
+        // Prefill expert pool (long passes: nearly every expert of a layer is used): as many slots as the largest
+        // per-layer non-resident count, within free VRAM minus BESPOKE_PF_POOL_RESERVE_MIB (default 1,200).
+        let ne = c.num_experts;
+        let nl = c.num_hidden_layers;
+        let max_missing = (0..nl).map(|l| (0..ne).filter(|&e| self.resid_host[l * ne + e] < 0).count()).max().unwrap_or(0);
+        let reserve: usize = std::env::var("BESPOKE_PF_POOL_RESERVE_MIB").ok().and_then(|v| v.parse().ok()).unwrap_or(1200) << 20;
+        let pool_n = if t >= 1024 && std::env::var("BESPOKE_PF_POOL").as_deref() != Ok("0") {
+            let (free, _) = cudarc::driver::result::mem_get_info()?;
+            (free.saturating_sub(reserve) / self.cache.slot_bytes).min(max_missing)
+        } else {
+            0
+        };
+        let pool_buf = if pool_n > 0 { Some(unsafe { s.alloc::<u8>(pool_n * self.cache.slot_bytes)? }) } else { None };
+        let pool_base = pool_buf.as_ref().map(|b| b.device_ptr(&s).0).unwrap_or(0);
         for l in 0..crate::flashnext::debug_layers(c.num_hidden_layers) {
             let attn = c.layer_types[l] == "full_attention";
+            if pool_n > 0 {
+                // The previous layer's MoE has read the pool once the main stream gets here; copy this layer's
+                // non-resident experts in on the copy stream while the mixers run.
+                let free_ev = s.record_event(None)?;
+                self.copy.wait(&free_ev)?;
+                let mut map = HashMap::new();
+                for (i, e) in (0..ne).filter(|&e| self.resid_host[l * ne + e] < 0).take(pool_n).enumerate() {
+                    let (off, len) = self.store.ranges[l][e];
+                    let src = unsafe { self.store.host.add(off) } as *const std::ffi::c_void;
+                    let r = unsafe { cudarc::driver::sys::cuMemcpyHtoDAsync_v2(pool_base + (i * self.cache.slot_bytes) as u64, src, len, self.copy.cu_stream()) };
+                    ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "prefill pool copy: {r:?}");
+                    map.insert(e, i);
+                }
+                let ev = self.copy.record_event(None)?;
+                self.pf_pool = Some((pool_base, map, ev));
+            }
             let tl = std::time::Instant::now();
             let mut i = 0;
             while i < t {
@@ -811,6 +842,7 @@ impl<'a> Engine<'a> {
             }
             let tm0 = std::time::Instant::now();
             let out = self.moe_rows(l, &mixed_all, t)?;
+            self.pf_pool = None;
             self.inject_rows(&mut hs, &out, &inj_all, t)?;
             if tm {
                 s.synchronize()?;
@@ -1165,7 +1197,16 @@ impl<'a> Engine<'a> {
         let used: Vec<usize> = (0..c.num_experts).filter(|&e| !by_e[e].is_empty()).collect();
         // Resident experts first (no copy), then the rest in chunks through the staging pool.
         let resident: Vec<usize> = used.iter().copied().filter(|&e| self.resid_host[l * c.num_experts + e] >= 0).collect();
-        let missing: Vec<usize> = used.iter().copied().filter(|&e| self.resid_host[l * c.num_experts + e] < 0).collect();
+        // Non-resident experts already copied into the prefill pool during this layer's mixers, and the rest.
+        let pool = self.pf_pool.take();
+        let in_pool = |e: usize| pool.as_ref().is_some_and(|p| p.1.contains_key(&e));
+        let pooled: Vec<usize> = used.iter().copied().filter(|&e| self.resid_host[l * c.num_experts + e] < 0 && in_pool(e)).collect();
+        let missing: Vec<usize> = used.iter().copied().filter(|&e| self.resid_host[l * c.num_experts + e] < 0 && !in_pool(e)).collect();
+        if let Some(p) = &pool {
+            if !pooled.is_empty() {
+                s.wait(&p.2)?;
+            }
+        }
         let a_total = t * nr;
         let mut slot_of = vec![0i32; a_total]; // (token, rank) -> assignment row
         let mut row = 0usize;
@@ -1174,6 +1215,7 @@ impl<'a> Engine<'a> {
         let half_slots = (self.n_stage / 2).max(1);
         // Resident experts in chunks too (bounds the per-chunk buffers: rows of a chunk ~ its experts' share of t * nr).
         let mut chunks: Vec<(Vec<usize>, bool)> = resident.chunks(half_slots).map(|c| (c.to_vec(), false)).collect();
+        chunks.extend(pooled.chunks(half_slots).map(|c| (c.to_vec(), false)));
         for ch in missing.chunks(half_slots) {
             chunks.push((ch.to_vec(), true));
         }
@@ -1214,8 +1256,11 @@ impl<'a> Engine<'a> {
                     let r = unsafe { cudarc::driver::sys::cuMemcpyHtoDAsync_v2(dst, src, len, self.copy.cu_stream()) };
                     ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "prefill expert copy: {r:?}");
                     dst
-                } else {
+                } else if self.resid_host[l * c.num_experts + e] >= 0 {
                     self.cache.slot_host[self.resid_host[l * c.num_experts + e] as usize]
+                } else {
+                    let p = pool.as_ref().unwrap();
+                    p.0 + (p.1[&e] * self.cache.slot_bytes) as u64
                 };
                 let from = self.store.dev + off as u64;
                 for (pi, d) in self.store.descs[l][e].iter().enumerate() {
