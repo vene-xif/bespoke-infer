@@ -842,7 +842,12 @@ impl<'a> Engine<'a> {
         let mut mixed_all = tmp::<f32>(&s, t * h)?;
         let mut inj_all = tmp::<f32>(&s, t * hc)?;
         // The pass's n-gram rows, gathered once (every PLE layer reads the same rows).
+        let tg = std::time::Instant::now();
         let ng_all = if c.ple_layer_ids.is_empty() { None } else { Some(s.clone_htod(&self.gather_ngram(ngram_ids)?)?) };
+        if tm {
+            eprintln!("[prefill pass {t}] n-gram rows gathered in {:.0} ms ({} rows)", tg.elapsed().as_secs_f64() * 1e3,
+                      ngram_ids.iter().map(|r| r.len()).sum::<usize>());
+        }
         // Prefill expert pool (long passes: nearly every expert of a layer is used): as many slots as the largest
         // per-layer non-resident count, within free VRAM minus a reserve (BESPOKE_PF_POOL_RESERVE_MIB overrides).
         let ne = c.num_experts;
@@ -1077,7 +1082,7 @@ impl<'a> Engine<'a> {
     fn gather_ngram(&self, ids: &[Vec<u64>]) -> Result<Vec<f32>> {
         let d = self.cfg.ple_embed_dim;
         let mut e = vec![0f32; ids.len() * d];
-        let nt = 6usize;
+        let nt: usize = std::env::var("BESPOKE_NG_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(6);
         let per = ids.len().div_ceil(nt).max(1);
         let ng = &self.ngram;
         std::thread::scope(|sc| -> Result<()> {
