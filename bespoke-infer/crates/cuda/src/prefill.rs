@@ -791,9 +791,9 @@ impl<'a> Engine<'a> {
         let ne = c.num_experts;
         let nl = c.num_hidden_layers;
         let max_missing = (0..nl).map(|l| (0..ne).filter(|&e| self.resid_host[l * ne + e] < 0).count()).max().unwrap_or(0);
-        // Reserve for what the pass still allocates (mixer micro-batches, MoE chunk buffers ~ t): 400 MB + 30 KB per token.
+        // Reserve for what the pass still allocates (mixer micro-batches, MoE chunk buffers): 400 MB + 60 KB per token.
         let reserve: usize = std::env::var("BESPOKE_PF_POOL_RESERVE_MIB").ok().and_then(|v| v.parse::<usize>().ok()).map(|m| m << 20)
-            .unwrap_or((400 << 20) + t * 30 * 1024);
+            .unwrap_or((400 << 20) + t * 60 * 1024);
         let pool_n = if t >= 1024 && std::env::var("BESPOKE_PF_POOL").as_deref() != Ok("0") {
             let (free, _) = cudarc::driver::result::mem_get_info()?;
             (free.saturating_sub(reserve) / self.cache.slot_bytes).min(max_missing)
@@ -1226,10 +1226,30 @@ impl<'a> Engine<'a> {
         // stream works on the other (events both ways), so PCIe copies overlap compute.
         let half_slots = (self.n_stage / 2).max(1);
         // Resident experts in chunks too (bounds the per-chunk buffers: rows of a chunk ~ its experts' share of t * nr).
-        let mut chunks: Vec<(Vec<usize>, bool)> = resident.chunks(half_slots).map(|c| (c.to_vec(), false)).collect();
-        chunks.extend(pooled.chunks(half_slots).map(|c| (c.to_vec(), false)));
-        for ch in missing.chunks(half_slots) {
-            chunks.push((ch.to_vec(), true));
+        // Chunks of at most half_slots experts and BESPOKE_PF_CHUNK_ROWS assignment rows (default 4,096: bounds the
+        // per-chunk buffers, ~40 KB per row, whatever the prompt length or expert popularity).
+        let max_rows: usize = std::env::var("BESPOKE_PF_CHUNK_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(4096);
+        let split = |list: &[usize]| -> Vec<Vec<usize>> {
+            let mut out: Vec<Vec<usize>> = vec![];
+            let (mut cur, mut rows) = (vec![], 0usize);
+            for &e in list {
+                let r = by_e[e].len();
+                if !cur.is_empty() && (cur.len() >= half_slots || rows + r > max_rows) {
+                    out.push(std::mem::take(&mut cur));
+                    rows = 0;
+                }
+                cur.push(e);
+                rows += r;
+            }
+            if !cur.is_empty() {
+                out.push(cur);
+            }
+            out
+        };
+        let mut chunks: Vec<(Vec<usize>, bool)> = split(&resident).into_iter().map(|c| (c, false)).collect();
+        chunks.extend(split(&pooled).into_iter().map(|c| (c, false)));
+        for ch in split(&missing) {
+            chunks.push((ch, true));
         }
         {
             let mut rr = 0usize;
