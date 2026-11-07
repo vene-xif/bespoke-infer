@@ -447,6 +447,12 @@ struct Kernels {
     moe_swiglu: CudaFunction,
     moe_combine: CudaFunction,
     moe_desc: CudaFunction,
+    moe_desc_uniq: CudaFunction,
+    rot_in_rows: CudaFunction,
+    rot_out_rows: CudaFunction,
+    swiglu_uniq: CudaFunction,
+    combine_uniq: CudaFunction,
+    gemv9_rows: Vec<CudaFunction>,
     moe_stage: CudaFunction,
     attn_partial: CudaFunction,
     attn_merge: CudaFunction,
@@ -803,6 +809,12 @@ impl<'a> Engine<'a> {
             moe_swiglu: f("moe_swiglu")?,
             moe_combine: f("moe_combine")?,
             moe_desc: f("moe_build_desc")?,
+            moe_desc_uniq: f("moe_desc_uniq")?,
+            rot_in_rows: f("rot_in_rows")?,
+            rot_out_rows: f("rot_out_rows")?,
+            swiglu_uniq: f("swiglu_uniq")?,
+            combine_uniq: f("combine_uniq")?,
+            gemv9_rows: (1..=8).map(|n| f(&format!("batch_gemv9_rows_{n}"))).collect::<std::result::Result<Vec<_>, _>>()?,
             moe_stage: f("moe_stage")?,
             attn_partial: f("attn_partial")?,
             attn_merge: f("attn_merge")?,
@@ -1810,9 +1822,135 @@ impl<'a> Engine<'a> {
     /// MoE for T rows in one batch (verify step): GPU routing per row, one descriptor build (staging slots shared),
     /// one staging launch, batched gate / up / down GEMVs (descriptors pick their row with a divisor), row combine.
     /// The layer's routing record (cache bookkeeping) gets the last row.
+    /// Multi-row MoE with expert dedup: each distinct expert of the layer (and the shared one) is read once and applied
+    /// to all `t` rows. Bit-identical per row to `moe_multi` / sequential steps. BESPOKE_MOE_DEDUP=0 off.
+    pub(crate) fn moe_multi_dedup(&mut self, l: usize, x: &CudaSlice<f32>, t: usize) -> Result<CudaSlice<f32>> {
+        use cudarc::driver::DevicePtr;
+        let c = self.cfg.clone();
+        let p = format!("{}.mlp", layer_name(&c, l));
+        let s = self.gpu.stream.clone();
+        let nr = c.num_experts_per_tok;
+        let u = t * nr + 1;
+        let (h, inter) = (c.hidden_size, c.moe_intermediate_size);
+        ensure!(t <= 8 && u <= 128, "dedup MoE: t <= 8");
+        let logits = self.gemv_t(&format!("{p}.gate.weight"), x, t)?;
+        let (n, k) = (c.num_experts as i32, nr as i32);
+        let mut idx = tmp::<i32>(&s, t * nr)?;
+        let mut wts = tmp::<f32>(&s, t * nr)?;
+        {
+            let mut b = s.launch_builder(&self.k.route);
+            b.arg(&logits).arg(&n).arg(&k).arg(&mut idx).arg(&mut wts);
+            unsafe { b.launch(grid(t, 512, 0))? };
+        }
+        let sz = std::mem::size_of::<Desc>();
+        let mut gu = tmp::<u8>(&s, 2 * u * sz)?;
+        let mut dn = tmp::<u8>(&s, u * sz)?;
+        let mut pos = tmp::<i32>(&s, t * nr)?;
+        let mut rec = tmp::<i32>(&s, t * nr)?;
+        let mut uid = tmp::<i32>(&s, u)?;
+        let mut urec = tmp::<i32>(&s, u)?;
+        {
+            let shared = self.shared_dev.slice(l * 3 * sz..(l + 1) * 3 * sz);
+            let (store_dev, slot_bytes) = (self.store.dev, self.cache.slot_bytes as u64);
+            let (li, nexp, nri, ti) = (l as i32, c.num_experts as i32, nr as i32, t as i32);
+            let stage_dev = self.stage.device_ptr(&s).0;
+            let n_stage = self.n_stage as i32;
+            let mut b = s.launch_builder(&self.k.moe_desc_uniq);
+            b.arg(&idx).arg(&self.resid_dev).arg(&self.sdesc_dev).arg(&self.range_dev).arg(&store_dev).arg(&self.cache.slot_tab)
+                .arg(&slot_bytes).arg(&shared).arg(&li).arg(&nexp).arg(&nri).arg(&ti).arg(&mut gu).arg(&mut dn).arg(&mut pos)
+                .arg(&mut rec).arg(&mut uid).arg(&mut urec).arg(&mut self.stage_ctr).arg(&n_stage).arg(&stage_dev);
+            unsafe { b.launch(LaunchConfig { grid_dim: (1, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 })? };
+        }
+        let ready = s.record_event(None)?;
+        self.copy.wait(&ready)?;
+        {
+            let (store_dev, stage_dev, slot_bytes) = (self.store.dev, self.stage.device_ptr(&s).0, self.cache.slot_bytes as u64);
+            let (li, nexp) = (l as i32, c.num_experts as i32);
+            let mut b = self.copy.launch_builder(&self.k.moe_stage);
+            b.arg(&uid).arg(&urec).arg(&self.range_dev).arg(&self.range_len_dev).arg(&store_dev).arg(&stage_dev).arg(&slot_bytes).arg(&li).arg(&nexp);
+            let blocks: u32 = std::env::var("BESPOKE_STAGE_BLOCKS").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
+            let cfg = LaunchConfig { grid_dim: (blocks, (u - 1) as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            if std::env::var("BESPOKE_STAGE_SKIP").as_deref() != Ok("1") {
+                unsafe { b.launch(cfg)? };
+            }
+        }
+        let staged = self.copy.record_event(None)?;
+        let gu_v = gu.slice(..);
+        let dn_v = dn.slice(..);
+        let mut xr = tmp::<f32>(&s, 2 * u * t * h)?;
+        let mut y = tmp::<f32>(&s, 2 * u * t * inter)?;
+        let mut a = tmp::<f32>(&s, u * t * inter)?;
+        let mut ar = tmp::<f32>(&s, u * t * inter)?;
+        let mut yd = tmp::<f32>(&s, u * t * h)?;
+        let gsplits = self.exl3_splits(2 * u, h, inter);
+        let dsplits = self.exl3_splits(u, inter, h);
+        let mut gpart = tmp::<f32>(&s, 2 * u * t * gsplits as usize * inter)?;
+        let mut dpart = tmp::<f32>(&s, u * t * dsplits as usize * h)?;
+        let (ui, ii, ti, hi) = (u as i32, inter as i32, t as i32, h as i32);
+        let rows_cfg = |k_or_n: usize, count: usize| LaunchConfig { grid_dim: ((k_or_n / 128) as u32, count as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+        let gemv = |descs: &cudarc::driver::CudaView<u8>, count: usize, k: usize, n: usize, xr: &CudaSlice<f32>, part: &mut CudaSlice<f32>,
+                    splits: i32, phase: i32| -> Result<()> {
+            let (ki, ni) = (k as i32, n as i32);
+            let smem = ((k / 16).div_ceil(splits as usize) * 8 * 4 * t) as u32;
+            let mut b = s.launch_builder(&self.k.gemv9_rows[t - 1]);
+            b.arg(descs).arg(xr).arg(&ki).arg(part).arg(&ni).arg(&splits).arg(&phase);
+            let cfg = LaunchConfig { grid_dim: ((n / 16) as u32, count as u32, splits as u32), block_dim: (128, 1, 1), shared_mem_bytes: smem };
+            unsafe { b.launch(cfg)? };
+            Ok(())
+        };
+        for phase in [0i32, 1] {
+            if phase == 1 {
+                s.wait(&staged)?;
+            }
+            {
+                let (sr, sm) = (h as i32, 0i32);
+                let mut b = s.launch_builder(&self.k.rot_in_rows);
+                b.arg(&gu_v).arg(x).arg(&sr).arg(&sm).arg(&mut xr).arg(&hi).arg(&phase).arg(&ti);
+                unsafe { b.launch(rows_cfg(h, 2 * u * t))? };
+            }
+            gemv(&gu_v, 2 * u, h, inter, &xr, &mut gpart, gsplits, phase)?;
+            {
+                let mut b = s.launch_builder(&self.k.rot_out_rows);
+                b.arg(&gu_v).arg(&gpart).arg(&ii).arg(&gsplits).arg(&mut y).arg(&ii).arg(&phase).arg(&ti);
+                unsafe { b.launch(rows_cfg(inter, 2 * u * t))? };
+            }
+            {
+                let mut b = s.launch_builder(&self.k.swiglu_uniq);
+                b.arg(&y).arg(&mut a).arg(&ui).arg(&ii).arg(&ti).arg(&gu_v).arg(&phase);
+                unsafe { b.launch(cfg1(u * t * inter, 256))? };
+            }
+            {
+                let (sr, sm) = (inter as i32, (t * inter) as i32);
+                let mut b = s.launch_builder(&self.k.rot_in_rows);
+                b.arg(&dn_v).arg(&a).arg(&sr).arg(&sm).arg(&mut ar).arg(&ii).arg(&phase).arg(&ti);
+                unsafe { b.launch(rows_cfg(inter, u * t))? };
+            }
+            gemv(&dn_v, u, inter, h, &ar, &mut dpart, dsplits, phase)?;
+            {
+                let mut b = s.launch_builder(&self.k.rot_out_rows);
+                b.arg(&dn_v).arg(&dpart).arg(&hi).arg(&dsplits).arg(&mut yd).arg(&hi).arg(&phase).arg(&ti);
+                unsafe { b.launch(rows_cfg(h, u * t))? };
+            }
+        }
+        let g = self.gemv_t(&format!("{p}.shared_expert_gate.weight"), x, t)?;
+        let mut out = tmp::<f32>(&s, t * h)?;
+        {
+            let nri = nr as i32;
+            let mut b = s.launch_builder(&self.k.combine_uniq);
+            b.arg(&yd).arg(&wts).arg(&g).arg(&pos).arg(&mut out).arg(&nri).arg(&hi).arg(&ti).arg(&ui);
+            unsafe { b.launch(cfg1(t * h, 256))? };
+        }
+        s.memcpy_dtod(&idx.slice((t - 1) * nr..t * nr), &mut self.route_idx.slice_mut(l * nr..(l + 1) * nr))?;
+        s.memcpy_dtod(&rec.slice((t - 1) * nr..t * nr), &mut self.stage_rec.slice_mut(l * nr..(l + 1) * nr))?;
+        Ok(out)
+    }
+
     pub(crate) fn moe_multi(&mut self, l: usize, x: &CudaSlice<f32>, t: usize) -> Result<CudaSlice<f32>> {
         use cudarc::driver::DevicePtr;
         let c = self.cfg.clone();
+        if t >= 2 && std::env::var("BESPOKE_MOE_DEDUP").as_deref() != Ok("0") {
+            return self.moe_multi_dedup(l, x, t);
+        }
         let p = format!("{}.mlp", layer_name(&c, l));
         let s = self.gpu.stream.clone();
         let nr = c.num_experts_per_tok;

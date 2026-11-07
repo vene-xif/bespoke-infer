@@ -2373,3 +2373,281 @@ extern "C" __global__ void hc_up_mix(const void* __restrict__ w, int wtype, cons
     }
     if (lane == 0) mixed[i] = m / hc;
 }
+
+// ------------------------------------------------------------------------------------------------ deduplicated multi-row MoE
+// Verify rows share experts: each distinct routed expert of a layer (plus the shared expert) is read once and applied
+// to all T rows. Matrix j's rows are entries e = j * T + r. Per-row arithmetic equals the single-row path.
+
+// One block (>= t*nr+1 threads). uniq slots [0, U-1): distinct routed experts in first-occurrence order (rest unused:
+// phase 7, skipped by every phase-0/1 kernel); slot U-1: shared expert. pos[r*nr+k] = slot of row r's k-th expert;
+// rec[r*nr+k] = its staging record (as moe_build_desc's stage_rec); uniq_id / uniq_rec feed moe_stage.
+extern "C" __global__ void moe_desc_uniq(const int* __restrict__ idx, const int* __restrict__ resid,
+                                         const Exl3Desc* __restrict__ sdesc, const unsigned long long* __restrict__ range_off,
+                                         unsigned long long store_dev, const unsigned long long* __restrict__ slot_tab, unsigned long long slot_bytes,
+                                         const Exl3Desc* __restrict__ shared3, int l, int n_exp, int nr, int t_rows,
+                                         Exl3Desc* __restrict__ gu, Exl3Desc* __restrict__ dn, int* __restrict__ pos, int* __restrict__ rec,
+                                         int* __restrict__ uniq_id, int* __restrict__ uniq_rec,
+                                         int* __restrict__ stage_ctr, int n_stage, unsigned long long stage_dev)
+{
+    __shared__ int ids[128];
+    __shared__ int nu;
+    int U = t_rows * nr + 1, tid = threadIdx.x;
+    if (tid == 0)
+    {
+        int n = 0;
+        for (int q = 0; q < t_rows * nr; ++q)
+        {
+            int e = idx[q], p = -1;
+            for (int i = 0; i < n; ++i)
+                if (ids[i] == e) { p = i; break; }
+            if (p < 0) { ids[n] = e; p = n++; }
+            pos[q] = p;
+        }
+        nu = n;
+    }
+    __syncthreads();
+    if (tid < U)
+    {
+        Exl3Desc g, u, d;
+        if (tid == U - 1) { g = shared3[0]; u = shared3[1]; d = shared3[2]; g.phase = u.phase = d.phase = 0; }
+        else if (tid < nu)
+        {
+            int e = ids[tid];
+            size_t key = (size_t) l * n_exp + e;
+            g = sdesc[key * 3]; u = sdesc[key * 3 + 1]; d = sdesc[key * 3 + 2];
+            int slot = resid[key];
+            unsigned long long to = 0;
+            int ph = 0, sr;
+            if (slot >= 0) { to = slot_tab[slot]; sr = -2; }
+            else
+            {
+                int ss = atomicAdd(stage_ctr, 1);
+                if (ss < n_stage) { to = stage_dev + (unsigned long long) ss * slot_bytes; sr = ss; ph = 1; }
+                else sr = -1;
+            }
+            uniq_id[tid] = e;
+            uniq_rec[tid] = sr;
+            g.phase = u.phase = d.phase = ph;
+            if (to)
+            {
+                unsigned long long from = store_dev + range_off[key];
+                Exl3Desc* ds[3] = {&g, &u, &d};
+                for (int i = 0; i < 3; ++i)
+                {
+                    ds[i]->trellis = (const uint16_t*) ((unsigned long long) ds[i]->trellis - from + to);
+                    ds[i]->suh = (const half*) ((unsigned long long) ds[i]->suh - from + to);
+                    ds[i]->svh = (const half*) ((unsigned long long) ds[i]->svh - from + to);
+                }
+            }
+        }
+        else
+        {
+            g = shared3[0]; u = shared3[1]; d = shared3[2];
+            g.phase = u.phase = d.phase = 7;
+            uniq_id[tid] = 0;
+            uniq_rec[tid] = -2;
+        }
+        gu[tid] = g;
+        gu[U + tid] = u;
+        dn[tid] = d;
+    }
+    __syncthreads();
+    if (tid < t_rows * nr) rec[tid] = uniq_rec[pos[tid]];
+}
+
+// xr[e] = H128(x_e ∘ suh_{e/T}), x_e = x + (e % T) * s_row + (e / T) * s_mat. grid (k/128, U*T), 128 thr.
+extern "C" __global__ void rot_in_rows(const Exl3Desc* __restrict__ desc, const float* __restrict__ x, int s_row, int s_mat,
+                                       float* __restrict__ xr, int xr_stride, int phase, int T)
+{
+    __shared__ float s[128];
+    int e = blockIdx.y, j = e / T, r = e % T, t = threadIdx.x, off = blockIdx.x * 128;
+    const Exl3Desc d = desc[j];
+    if (off >= d.k || d.phase != phase) return;
+    s[t] = x[(size_t) r * s_row + (size_t) j * s_mat + off + t] * __half2float(d.suh[off + t]);
+    __syncthreads();
+    for (int h = 1; h < 128; h <<= 1)
+    {
+        float a = s[t], b = s[t ^ h];
+        __syncthreads();
+        s[t] = (t & h) ? (b - a) : (a + b);
+        __syncthreads();
+    }
+    xr[(size_t) e * xr_stride + off + t] = s[t] * 0.08838834764831845f;
+}
+
+// y[e] = svh_{e/T} ∘ H128(sum_splits part[e]). grid (n/128, U*T), 128 thr.
+extern "C" __global__ void rot_out_rows(const Exl3Desc* __restrict__ desc, const float* __restrict__ part, int part_stride,
+                                        int splits, float* __restrict__ y, int y_stride, int phase, int T)
+{
+    __shared__ float s[128];
+    int e = blockIdx.y, j = e / T, t = threadIdx.x, off = blockIdx.x * 128;
+    const Exl3Desc d = desc[j];
+    if (off >= d.n || d.phase != phase) return;
+    float v = 0.f;
+    for (int sp = 0; sp < splits; ++sp) v += part[((size_t) e * splits + sp) * part_stride + off + t];
+    s[t] = v;
+    __syncthreads();
+    for (int h = 1; h < 128; h <<= 1)
+    {
+        float a = s[t], b = s[t ^ h];
+        __syncthreads();
+        s[t] = (t & h) ? (b - a) : (a + b);
+        __syncthreads();
+    }
+    y[(size_t) e * y_stride + off + t] = s[t] * 0.08838834764831845f * __half2float(d.svh[off + t]);
+}
+
+// a[j*T + r] = silu(y[j*T + r]) * y[(U + j)*T + r] (gate slots j < U, up slots U + j).
+extern "C" __global__ void swiglu_uniq(const float* __restrict__ y, float* __restrict__ a, int U, int n, int T,
+                                       const Exl3Desc* __restrict__ desc, int phase)
+{
+    size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (size_t) U * T * n) return;
+    int e = idx / n, i = idx % n, j = e / T;
+    if (desc[j].phase != phase) return;
+    a[idx] = silu_(y[(size_t) e * n + i]) * y[(size_t) (U * T + e) * n + i];
+}
+
+// out[r] = sum_k w[r][k] yd[pos[r][k]*T + r] + sigmoid(g[r]) yd[(U-1)*T + r] (same order as moe_combine_rows2).
+extern "C" __global__ void combine_uniq(const float* __restrict__ yd, const float* __restrict__ w, const float* __restrict__ g,
+                                        const int* __restrict__ pos, float* __restrict__ out, int nr, int n, int T, int U)
+{
+    size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (size_t) T * n) return;
+    int r = idx / n, i = idx % n;
+    float acc = 0.f;
+    for (int k = 0; k < nr; ++k) acc += w[r * nr + k] * yd[((size_t) pos[r * nr + k] * T + r) * n + i];
+    out[idx] = acc + sigm(g[r]) * yd[((size_t) (U - 1) * T + r) * n + i];
+}
+
+// v9 over T rows: matrix j = blockIdx.y applied to xr rows e = j*T + r (each row's sums as batch_gemv9).
+template <int KA, int HALF, int T>
+__device__ __forceinline__ void gemv9r_body(const Exl3Desc& d, const half2* __restrict__ sxh, int span8, float (*red)[4][16], int nt,
+                                            int kt0, int kt1, float* __restrict__ part, int j, int splits, int split, int part_stride)
+{
+    int tiles_n = d.n / 16;
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    constexpr int words = HALF ? (2 * KA + 1) * 8 : KA * 16;
+    constexpr int nwords = words >> 1, total = words * 16;
+    int s_first = end_bit(lane * 8, KA, HALF) - 16 + total;
+    int w_first = s_first >> 5, st0 = s_first & 31;
+    int wi0 = w_first % nwords, wi1 = (w_first + 1) % nwords, wi2 = (w_first + 2) % nwords;
+    int q = lane & 3;
+    float acc0[T], acc1[T];
+#pragma unroll
+    for (int r = 0; r < T; ++r) { acc0[r] = 0.f; acc1[r] = 0.f; }
+    const uint32_t* base = (const uint32_t*) d.trellis;
+    int kt = kt0 + warp;
+    uint32_t n0 = 0, n1 = 0, m0 = 0, m1 = 0;
+    if (kt < kt1)
+    {
+        const uint32_t* tp = base + ((size_t) kt * tiles_n + nt) * nwords;
+        n0 = lane < nwords ? tp[lane] : 0u;
+        n1 = lane + 32 < nwords ? tp[lane + 32] : 0u;
+    }
+    if (kt + 4 < kt1)
+    {
+        const uint32_t* tp = base + ((size_t) (kt + 4) * tiles_n + nt) * nwords;
+        m0 = lane < nwords ? tp[lane] : 0u;
+        m1 = lane + 32 < nwords ? tp[lane + 32] : 0u;
+    }
+    for (; kt < kt1; kt += 4)
+    {
+        uint32_t w0 = n0, w1 = n1;
+        n0 = m0; n1 = m1;
+        int kn = kt + 8;
+        if (kn < kt1)
+        {
+            const uint32_t* tp = base + ((size_t) kn * tiles_n + nt) * nwords;
+            m0 = lane < nwords ? tp[lane] : 0u;
+            m1 = lane + 32 < nwords ? tp[lane + 32] : 0u;
+        }
+        uint32_t A, B, C;
+        if (nwords > 32)
+        {
+            uint32_t a0 = __shfl_sync(0xffffffff, w0, wi0 & 31), a1 = __shfl_sync(0xffffffff, w1, wi0 & 31);
+            uint32_t b0 = __shfl_sync(0xffffffff, w0, wi1 & 31), b1 = __shfl_sync(0xffffffff, w1, wi1 & 31);
+            uint32_t c0 = __shfl_sync(0xffffffff, w0, wi2 & 31), c1 = __shfl_sync(0xffffffff, w1, wi2 & 31);
+            A = wi0 >= 32 ? a1 : a0; B = wi1 >= 32 ? b1 : b0; C = wi2 >= 32 ? c1 : c0;
+        }
+        else
+        {
+            A = __shfl_sync(0xffffffff, w0, wi0);
+            B = __shfl_sync(0xffffffff, w0, wi1);
+            C = __shfl_sync(0xffffffff, w0, wi2);
+        }
+        uint32_t D = __funnelshift_l(B, A, st0), E = __funnelshift_l(C, B, st0), F = C << st0;
+        half2 d01 = decode_mul1_2(win16<rel_bit(0, KA, HALF)>(D, E, F), win16<rel_bit(1, KA, HALF)>(D, E, F));
+        half2 d23 = decode_mul1_2(win16<rel_bit(2, KA, HALF)>(D, E, F), win16<rel_bit(3, KA, HALF)>(D, E, F));
+        half2 d45 = decode_mul1_2(win16<rel_bit(4, KA, HALF)>(D, E, F), win16<rel_bit(5, KA, HALF)>(D, E, F));
+        half2 d67 = decode_mul1_2(win16<rel_bit(6, KA, HALF)>(D, E, F), win16<rel_bit(7, KA, HALF)>(D, E, F));
+#pragma unroll
+        for (int r = 0; r < T; ++r)
+        {
+            const half2* xs = sxh + r * span8 + (kt - kt0) * 8;
+            half2 x01 = xs[q], x89 = xs[4 + q];
+            half2 h0 = __hfma2(d23, x89, __hmul2(d01, x01));
+            half2 h1 = __hfma2(d67, x89, __hmul2(d45, x01));
+            float2 f0 = __half22float2(h0), f1 = __half22float2(h1);
+            acc0[r] += f0.x + f0.y;
+            acc1[r] += f1.x + f1.y;
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < T; ++r)
+    {
+        float a0 = acc0[r], a1 = acc1[r];
+        a0 += __shfl_xor_sync(0xffffffff, a0, 1);
+        a0 += __shfl_xor_sync(0xffffffff, a0, 2);
+        a1 += __shfl_xor_sync(0xffffffff, a1, 1);
+        a1 += __shfl_xor_sync(0xffffffff, a1, 2);
+        if ((lane & 3) == 0)
+        {
+            int c = lane >> 2;
+            red[r][warp][c] = a0;
+            red[r][warp][c + 8] = a1;
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x < 16 * T)
+    {
+        int r = threadIdx.x >> 4, c = threadIdx.x & 15;
+        float s = 0.f;
+#pragma unroll
+        for (int w = 0; w < 4; ++w) s += red[r][w][c];
+        part[((size_t) (j * T + r) * splits + split) * part_stride + nt * 16 + c] = s;
+    }
+}
+
+template <int T>
+__device__ __forceinline__ void gemv9r(const Exl3Desc* __restrict__ desc, const float* __restrict__ xr, int xr_stride,
+                                       float* __restrict__ part, int part_stride, int splits, int phase)
+{
+    extern __shared__ float sx[];
+    __shared__ float red[T][4][16];
+    int j = blockIdx.y, nt = blockIdx.x, split = blockIdx.z;
+    const Exl3Desc d = desc[j];
+    int tiles_n = d.n / 16, tiles_k = d.k / 16;
+    if (nt >= tiles_n || d.phase != phase) return;
+    int kt0 = tiles_k * split / splits, kt1 = tiles_k * (split + 1) / splits;
+    int span8 = (kt1 - kt0) * 8;
+    half2* sxh = (half2*) sx;
+    for (int r = 0; r < T; ++r)
+    {
+        const float* xj = xr + (size_t) (j * T + r) * xr_stride + kt0 * 16;
+        for (int i = threadIdx.x; i < span8; i += blockDim.x) sxh[r * span8 + i] = __floats2half2_rn(xj[2 * i], xj[2 * i + 1]);
+    }
+    __syncthreads();
+    switch (d.half_k * 16 + d.ka)
+    {
+#define G9R(KA, H) case H * 16 + KA: gemv9r_body<KA, H, T>(d, sxh, span8, red, nt, kt0, kt1, part, j, splits, split, part_stride); break;
+        G9R(2, 0) G9R(3, 0) G9R(4, 0) G9R(5, 0) G9R(6, 0) G9R(7, 0) G9R(8, 0)
+        G9R(1, 1) G9R(2, 1) G9R(3, 1) G9R(4, 1)
+#undef G9R
+        default: __trap();
+    }
+}
+#define GEMV9R(T) extern "C" __global__ void batch_gemv9_rows_##T(const Exl3Desc* __restrict__ d, const float* __restrict__ x, int xs, \
+    float* __restrict__ p, int ps, int sp, int ph) { gemv9r<T>(d, x, xs, p, ps, sp, ph); }
+GEMV9R(1) GEMV9R(2) GEMV9R(3) GEMV9R(4) GEMV9R(5) GEMV9R(6) GEMV9R(7) GEMV9R(8)
+#undef GEMV9R
