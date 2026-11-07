@@ -1045,7 +1045,9 @@ impl<'a> Engine<'a> {
 
     fn exl3_splits(&self, count: usize, k: usize, n: usize) -> i32 {
         let base = (n / 16) * count;
-        let sp = (656usize.div_ceil(base)).clamp(1, (k / 16 / 4).max(1));
+        // Target ~656 blocks (8 per SM); BESPOKE_SPLIT_TARGET overrides (kernel-shape experiments).
+        let target: usize = std::env::var("BESPOKE_SPLIT_TARGET").ok().and_then(|v| v.parse().ok()).unwrap_or(656);
+        let sp = (target.div_ceil(base)).clamp(1, (k / 16 / 4).max(1));
         // The fused-rotation GEMV splits on 128-block boundaries.
         (if Self::fuse_rot() { sp.min((k / 128).max(1)) } else { sp }) as i32
     }
