@@ -2406,19 +2406,34 @@ extern "C" __global__ void moe_desc_uniq(const int* __restrict__ idx, const int*
     __shared__ int ids[128];
     __shared__ int nu;
     int U = t_rows * nr + 1, tid = threadIdx.x;
-    if (tid == 0)
+    // First-occurrence dedup in parallel (same slot order as a sequential scan): entry q is new if no earlier entry
+    // has its expert; its slot = number of new entries before it; repeats take the slot of their first occurrence.
+    __shared__ int first_of[128], slot_of[128];
+    int nq = t_rows * nr;
+    if (tid < nq)
     {
-        int n = 0;
-        for (int q = 0; q < t_rows * nr; ++q)
-        {
-            int e = idx[q], p = -1;
-            for (int i = 0; i < n; ++i)
-                if (ids[i] == e) { p = i; break; }
-            if (p < 0) { ids[n] = e; p = n++; }
-            pos[q] = p;
-        }
-        nu = n;
+        int e = idx[tid], f = tid;
+        for (int i = 0; i < tid; ++i)
+            if (idx[i] == e) { f = i; break; }
+        first_of[tid] = f;
     }
+    __syncthreads();
+    if (tid < 32)
+    {
+        int base = 0;
+        for (int q0 = 0; q0 < nq; q0 += 32)
+        {
+            int q = q0 + tid;
+            bool isnew = q < nq && first_of[q] == q;
+            unsigned m = __ballot_sync(0xffffffff, isnew);
+            int sl = base + __popc(m & ((1u << tid) - 1u));
+            if (isnew) { slot_of[q] = sl; ids[sl] = idx[q]; }
+            base += __popc(m);
+        }
+        if (tid == 0) nu = base;
+    }
+    __syncthreads();
+    if (tid < nq) pos[tid] = slot_of[first_of[tid]];
     __syncthreads();
     if (tid < U)
     {
@@ -3322,4 +3337,80 @@ extern "C" __global__ void route_topk2(const float* __restrict__ logits, int n, 
         for (int j = 0; j < k; ++j) tot += sw[j];
         for (int j = 0; j < k; ++j) { idx[j] = si[j]; wts[j] = sw[j] / tot; }
     }
+}
+
+// qsa_index with the heads in parallel (blockDim = ih * ihd, ihd = 128, ih <= 8) and the rotary angles computed once
+// per position (were: per head, in double). Per-head RMS reductions in the order bsum uses over 128 threads.
+extern "C" __global__ void qsa_index2(const float* __restrict__ qk_raw, float* __restrict__ raw_keys, float* __restrict__ block_keys,
+                                      const void* __restrict__ qn_w, const void* __restrict__ kn_w, int wtype,
+                                      float* __restrict__ q_out, int ih, int ihd, int ratio, int rot, const int* __restrict__ prm, float theta, float eps)
+{
+    const int pos = prm[0];
+    __shared__ float tmp[1024];
+    __shared__ float sn_s[2][128], cs_s[2][128];
+    __shared__ float red[32];
+    int tid = threadIdx.x, hh = tid / ihd, d = tid % ihd, lane = tid & 31, warp = tid >> 5, half_r = rot / 2;
+    bool blk = (pos + 1) % ratio == 0;
+    if (tid < rot)
+    {
+        int i = tid < half_r ? tid : tid - half_r;
+        double den = pow((double) theta, (double) (2 * i) / rot);
+        double ang = pos / den;
+        sn_s[0][tid] = (float) sin(ang);
+        cs_s[0][tid] = (float) cos(ang);
+        if (blk)
+        {
+            double a2 = ((pos / ratio) * ratio) / den;
+            sn_s[1][tid] = (float) sin(a2);
+            cs_s[1][tid] = (float) cos(a2);
+        }
+    }
+    if (hh == 0) raw_keys[(size_t) pos * ihd + d] = qk_raw[ih * ihd + d];
+    float x = qk_raw[hh * ihd + d];
+    float v = x * x;
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffff, v, o);
+    if (lane == 0) red[warp] = v;
+    __syncthreads();
+    int w0 = hh * (ihd / 32);
+    float ss = 0.f;
+    for (int i = 0; i < ihd / 32; ++i) ss += red[w0 + i];
+    float r = rsqrtf(ss / ihd + eps);
+    tmp[tid] = x * r * (1.f + ldw(qn_w, wtype, d));
+    __syncthreads();
+    float q = tmp[tid];
+    if (d < rot)
+    {
+        float sn = sn_s[0][d], cs = cs_s[0][d];
+        q = d < half_r ? tmp[tid] * cs - tmp[tid + half_r] * sn : tmp[tid] * cs + tmp[tid - half_r] * sn;
+    }
+    q_out[hh * ihd + d] = q;
+    if (!blk) return;
+    // Block key of the just-completed block (threads of the first head; raw_keys[pos] was written above).
+    __syncthreads();
+    int b = pos / ratio;
+    float m = 0.f;
+    if (hh == 0)
+    {
+        for (int t = b * ratio; t < (b + 1) * ratio; ++t) m += raw_keys[(size_t) t * ihd + d];
+        m /= ratio;
+    }
+    float mv = m * m;
+    for (int o = 16; o > 0; o >>= 1) mv += __shfl_xor_sync(0xffffffff, mv, o);
+    __syncthreads();
+    if (lane == 0) red[warp] = mv;
+    __syncthreads();
+    if (hh != 0) return;
+    float ms = 0.f;
+    for (int i = 0; i < ihd / 32; ++i) ms += red[i];
+    float rk = rsqrtf(ms / ihd + eps);
+    tmp[d] = m * rk * (1.f + ldw(kn_w, wtype, d));
+    __syncwarp();
+    asm volatile("bar.sync 1, %0;" :: "r"(ihd));
+    float kv = tmp[d];
+    if (d < rot)
+    {
+        float sn = sn_s[1][d], cs = cs_s[1][d];
+        kv = d < half_r ? tmp[d] * cs - tmp[d + half_r] * sn : tmp[d] * cs + tmp[d - half_r] * sn;
+    }
+    block_keys[(size_t) b * ihd + d] = kv;
 }

@@ -813,7 +813,7 @@ impl<'a> Engine<'a> {
             gdn: f("gdn_step")?,
             attn_prep: f("attn_prep")?,
             attn_decode: f("attn_decode")?,
-            qsa_index: f("qsa_index")?,
+            qsa_index: f(if Self::qsa_index_old() { "qsa_index" } else { "qsa_index2" })?,
             qsa_select: f(if std::env::var("BESPOKE_QSA_SEL").as_deref() == Ok("1") { "qsa_select" } else { "qsa_select2" })?,
             route: f(if std::env::var("BESPOKE_ROUTE").as_deref() == Ok("1") { "route_topk" } else { "route_topk2" })?,
             ple_gate: f("ple_gate")?,
@@ -1149,6 +1149,11 @@ impl<'a> Engine<'a> {
     /// Expert GEMV k-splits override (experiment): BESPOKE_MOE_SPLITS.
     fn moe_splits() -> Option<i32> {
         std::env::var("BESPOKE_MOE_SPLITS").ok().and_then(|v| v.parse().ok())
+    }
+
+    /// qsa_index v1 (heads in sequence, angles per head): BESPOKE_QSA_INDEX=1.
+    fn qsa_index_old() -> bool {
+        std::env::var("BESPOKE_QSA_INDEX").as_deref() == Ok("1")
     }
 
     /// MoE middle fused (gate / up rot_out + swiglu + down rot_in; v11 only). BESPOKE_MID_FUSE=0 off.
@@ -1882,7 +1887,8 @@ impl<'a> Engine<'a> {
             let mut b = s.launch_builder(&self.k.qsa_index);
             b.arg(qk_ix).arg(st.raw_keys.as_mut().unwrap()).arg(st.block_keys.as_mut().unwrap()).arg(&iqn.data).arg(&ikn.data)
                 .arg(&iqn.wtype).arg(&mut iq).arg(&ihi).arg(&ihdi).arg(&ratioi).arg(&irot).arg(&prm).arg(&theta).arg(&eps);
-            unsafe { b.launch(grid(1, ihd as u32, ((ih + 1) * ihd * 4) as u32))? };
+            let cfg = if Self::qsa_index_old() { grid(1, ihd as u32, ((ih + 1) * ihd * 4) as u32) } else { grid(1, (ih * ihd) as u32, 0) };
+            unsafe { b.launch(cfg)? };
         }
         self.mark_ev("a_prep_index")?;
         let n_vis = pos + 1;
