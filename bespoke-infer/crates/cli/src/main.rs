@@ -1307,6 +1307,8 @@ struct GpuBackend<'a> {
     spec_ready: bool,
     /// Rows fed by the last verify.
     last_verify: usize,
+    /// Tokens of the verify being drafted (n-gram read-ahead).
+    pending: Vec<u32>,
 }
 
 #[cfg(feature = "cuda")]
@@ -1348,6 +1350,17 @@ impl bespoke_serve::Backend for GpuBackend<'_> {
     fn draft_topk(&mut self, prev: u32, offset: usize) -> Result<Option<Vec<(u32, f32)>>> {
         if !self.spec_ready || !self.eng.has_mtp() {
             return Ok(None);
+        }
+        // The coming verify's row `offset` is `prev`: read its n-gram rows ahead while the GPU drafts.
+        if offset == 0 {
+            self.pending.clear();
+        }
+        self.pending.push(prev);
+        {
+            let mut all = self.toks.clone();
+            all.extend_from_slice(&self.pending);
+            let ids = bespoke_model::flashnext::ngram_rows_at(&self.eng.cfg, &self.eng.ngram, &all, all.len() - 1);
+            self.eng.ngram.prefetch(ids);
         }
         Ok(Some(self.eng.mtp_draft_topk(prev, offset)?))
     }
@@ -1485,7 +1498,7 @@ fn serve(model: PathBuf, ngram: PathBuf, addr: String, name: String, ctx: usize,
         let store = bespoke_cuda::flashnext::ExpertStore::build(&ck, &cfg)?;
         let ngt = bespoke_model::flashnext::NgramTable::open(&ngram)?;
         let eng = bespoke_cuda::flashnext::Engine::new(&gpu, &ck, &store, cfg, ngt, ctx, usize::MAX)?;
-        let mut backend = GpuBackend { eng, toks: vec![], spec_ready: false, last_verify: 0 };
+        let mut backend = GpuBackend { eng, toks: vec![], spec_ready: false, last_verify: 0, pending: vec![] };
         ready();
         bespoke_serve::server::worker_loop(&mut backend, jrx);
         Ok(())

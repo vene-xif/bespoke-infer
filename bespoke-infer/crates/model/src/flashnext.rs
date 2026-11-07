@@ -109,6 +109,8 @@ pub struct NgramTable {
     pub head_vocab_sizes: Vec<u64>,
     pub head_offsets: Vec<u64>,
     pub layer_multipliers: Vec<u64>,
+    /// Rows read ahead by `prefetch` (background threads), taken by `row`.
+    ahead: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u64, Vec<f32>>>>,
 }
 
 impl NgramTable {
@@ -146,13 +148,41 @@ impl NgramTable {
             head_vocab_sizes: buf("ngram_heads_vocab_sizes")?,
             head_offsets: buf("ngram_heads_offsets")?,
             layer_multipliers: buf("layer_multipliers")?,
+            ahead: Default::default(),
         };
         Ok(t)
+    }
+
+    /// Read rows `ids` on a background thread into the read-ahead cache (e.g. a speculative step's rows while the GPU
+    /// drafts): with the table behind a slow filesystem, `row` then finds them ready.
+    pub fn prefetch(&self, ids: Vec<u64>) {
+        let Ok(file) = self.file.try_clone() else { return };
+        let (ahead, dim) = (self.ahead.clone(), self.row_dim);
+        let sparse_hit: Vec<bool> = ids.iter().map(|r| self.sparse.contains_key(r)).collect();
+        std::thread::spawn(move || {
+            for (id, sp) in ids.into_iter().zip(sparse_hit) {
+                if sp || ahead.lock().unwrap().contains_key(&id) {
+                    continue;
+                }
+                let mut b = vec![0u8; dim * 2];
+                if file.read_exact_at(&mut b, id * (dim as u64) * 2).is_ok() {
+                    let v: Vec<f32> = b.chunks_exact(2).map(|c| bf16::from_le_bytes([c[0], c[1]]).to_f32()).collect();
+                    let mut a = ahead.lock().unwrap();
+                    if a.len() > 4096 {
+                        a.clear();
+                    }
+                    a.insert(id, v);
+                }
+            }
+        });
     }
 
     pub fn row(&self, r: u64) -> Result<Vec<f32>> {
         if let Some(v) = self.sparse.get(&r) {
             return Ok(v.clone());
+        }
+        if let Some(v) = self.ahead.lock().unwrap().remove(&r) {
+            return Ok(v);
         }
         let off = r * (self.row_dim as u64) * 2;
         ensure!(
