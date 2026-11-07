@@ -540,7 +540,7 @@ extern "C" __global__ void qsa_select_rows(const float* __restrict__ scores, int
     {
         unsigned lo = lo_s, hi = hi_s;
         if (lo >= hi) break;
-        unsigned mid = lo + (hi - lo + 1) / 2;
+        unsigned mid = lo + (unsigned) (((unsigned long long) hi - lo + 1) / 2);  // 64-bit: hi - lo + 1 overflows at the start
         if (threadIdx.x == 0) cnt = 0;
         __syncthreads();
         int c = 0;
