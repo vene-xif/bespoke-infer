@@ -58,6 +58,17 @@ __device__ __forceinline__ int perm_cell(int p)
 // ------------------------------------------------------------------------------------------------ rotations
 
 // xr[t, :] = f16(H128(x[t, :] ∘ suh)) for a row-gather list (rows == null: rows 0..T-1). grid (K/128, T), 128 thr.
+
+// KV cache in f16: 8 consecutive values -> two float4 (one 16-byte load).
+__device__ __forceinline__ void kv8(const half* __restrict__ p, float4& a, float4& b)
+{
+    uint4 u = *(const uint4*) p;
+    float2 f0 = __half22float2(*(const half2*) &u.x), f1 = __half22float2(*(const half2*) &u.y);
+    float2 f2 = __half22float2(*(const half2*) &u.z), f3 = __half22float2(*(const half2*) &u.w);
+    a = make_float4(f0.x, f0.y, f1.x, f1.y);
+    b = make_float4(f2.x, f2.y, f3.x, f3.y);
+}
+
 extern "C" __global__ void rot_rows_in(const float* __restrict__ x, int x_stride, const int* __restrict__ rows,
                                        const half* __restrict__ suh, half* __restrict__ xr, int k)
 {
@@ -348,7 +359,7 @@ extern "C" __global__ void gdn_seq(const float* __restrict__ conv, int conv_stri
 // Per token row t (position p0 + t): q / gate / k / v prep exactly as attn_prep. grid (nh + nkv, T), hd threads.
 extern "C" __global__ void attn_prep_rows(const float* __restrict__ q_raw, const float* __restrict__ k_raw, const float* __restrict__ v_raw,
                                           const void* __restrict__ qn_w, const void* __restrict__ kn_w, int wtype,
-                                          float* __restrict__ q, float* __restrict__ gate, float* __restrict__ kcache, float* __restrict__ vcache,
+                                          float* __restrict__ q, float* __restrict__ gate, half* __restrict__ kcache, half* __restrict__ vcache,
                                           int nh, int nkv, int hd, int rot, int p0, float theta, float eps)
 {
     __shared__ float s[256];
@@ -381,8 +392,8 @@ extern "C" __global__ void attn_prep_rows(const float* __restrict__ q_raw, const
     }
     else
     {
-        kcache[((size_t) pos * nkv + hh) * hd + d] = x;
-        vcache[((size_t) pos * nkv + hh) * hd + d] = v_raw[(size_t) t * nkv * hd + hh * hd + d];
+        kcache[((size_t) pos * nkv + hh) * hd + d] = __float2half(x);
+        vcache[((size_t) pos * nkv + hh) * hd + d] = __float2half(v_raw[(size_t) t * nkv * hd + hh * hd + d]);
     }
 }
 
@@ -390,8 +401,8 @@ extern "C" __global__ void attn_prep_rows(const float* __restrict__ q_raw, const
 // At most 2048 + ratio keys (QSA bounds every query). One block per (head, t), hd = 256 threads: warps compute
 // scores into shared memory, then softmax and one value dim per thread. Output gated by sigmoid(gate).
 #define MAX_KEYS 2064
-extern "C" __global__ void attn_rows(const float* __restrict__ q, const float* __restrict__ gate, const float* __restrict__ kcache,
-                                     const float* __restrict__ vcache, const int* __restrict__ sel, int sel_stride, const int* __restrict__ n_sel,
+extern "C" __global__ void attn_rows(const float* __restrict__ q, const float* __restrict__ gate, const half* __restrict__ kcache,
+                                     const half* __restrict__ vcache, const int* __restrict__ sel, int sel_stride, const int* __restrict__ n_sel,
                                      float* __restrict__ out, int nh, int nkv, int hd, int p0, float scale)
 {
     __shared__ float sc[MAX_KEYS];
@@ -406,8 +417,8 @@ extern "C" __global__ void attn_rows(const float* __restrict__ q, const float* _
     for (int i = warp; i < n; i += nw)
     {
         int j = sel ? sel[(size_t) t * sel_stride + i] : i;
-        const float* kr = kcache + ((size_t) j * nkv + kh) * hd + lane * 8;
-        float4 a = ((const float4*) kr)[0], b = ((const float4*) kr)[1];
+        float4 a, b;
+        kv8(kcache + ((size_t) j * nkv + kh) * hd + lane * 8, a, b);
         float s = qv[0] * a.x + qv[1] * a.y + qv[2] * a.z + qv[3] * a.w + qv[4] * b.x + qv[5] * b.y + qv[6] * b.z + qv[7] * b.w;
         for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffff, s, o);
         if (lane == 0) { sc[i] = s * scale; ps[i] = j; }
@@ -427,7 +438,7 @@ extern "C" __global__ void attn_rows(const float* __restrict__ q, const float* _
     {
         float w = expf(sc[i] - m);
         l += w;
-        acc += w * vcache[((size_t) ps[i] * nkv + kh) * hd + d];
+        acc += w * __half2float(vcache[((size_t) ps[i] * nkv + kh) * hd + d]);
     }
     size_t o = (size_t) t * nh * hd + hh * hd + d;
     out[o] = acc / l * sigm(gate[o]);
@@ -1012,8 +1023,8 @@ extern "C" __global__ void gdn_norm_rows(const float* __restrict__ oraw, const f
 // (lane l holds dims l*8..l*8+7 of all G queries), then thread d accumulates dim d for the G heads. Keys are
 // 0 .. p0+t, or the selected list sel[t] (QSA) when sel != null. out = softmax V * sigmoid(gate). hd = 256, G <= 12.
 #define AG 12
-extern "C" __global__ void attn_rows2(const float* __restrict__ q, const float* __restrict__ gate, const float* __restrict__ kcache,
-                                      const float* __restrict__ vcache, const int* __restrict__ sel, int sel_stride, const int* __restrict__ n_sel,
+extern "C" __global__ void attn_rows2(const float* __restrict__ q, const float* __restrict__ gate, const half* __restrict__ kcache,
+                                      const half* __restrict__ vcache, const int* __restrict__ sel, int sel_stride, const int* __restrict__ n_sel,
                                       float* __restrict__ out, int nh, int nkv, int hd, int p0, float scale)
 {
     const int CH = 64;
@@ -1046,8 +1057,8 @@ extern "C" __global__ void attn_rows2(const float* __restrict__ q, const float* 
             int kl = w * 8 + i, j = keys[kl];
             if (j >= 0)
             {
-                const float4* kp = (const float4*) (kcache + ((size_t) j * nkv + kh) * hd + lane * 8);
-                float4 x = kp[0], y = kp[1];
+                float4 x, y;
+                kv8(kcache + ((size_t) j * nkv + kh) * hd + lane * 8, x, y);
 #pragma unroll
                 for (int g = 0; g < AG; ++g)
                     if (g < G)
@@ -1087,7 +1098,7 @@ extern "C" __global__ void attn_rows2(const float* __restrict__ q, const float* 
         int nk = min(CH, n - k0);
         for (int i = 0; i < nk; ++i)
         {
-            float v = vcache[((size_t) keys[i] * nkv + kh) * hd + tid];
+            float v = __half2float(vcache[((size_t) keys[i] * nkv + kh) * hd + tid]);
 #pragma unroll
             for (int g = 0; g < AG; ++g)
                 if (g < G) acc[g] += sc[g][i] * v;

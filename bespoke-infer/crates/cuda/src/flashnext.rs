@@ -401,8 +401,8 @@ pub(crate) struct LayerState {
     pub(crate) conv: Option<CudaSlice<f32>>,
     pub(crate) s: Option<CudaSlice<f32>>,
     // attention
-    pub(crate) kcache: Option<CudaSlice<f32>>,
-    pub(crate) vcache: Option<CudaSlice<f32>>,
+    pub(crate) kcache: Option<CudaSlice<f16>>,
+    pub(crate) vcache: Option<CudaSlice<f16>>,
     pub(crate) raw_keys: Option<CudaSlice<f32>>,
     pub(crate) block_keys: Option<CudaSlice<f32>>,
 }
@@ -547,7 +547,10 @@ impl<'a> Engine<'a> {
     pub fn reset(&mut self) -> Result<()> {
         let s = self.gpu.stream.clone();
         for st in &mut self.layers {
-            for buf in [&mut st.conv, &mut st.s, &mut st.kcache, &mut st.vcache, &mut st.raw_keys, &mut st.block_keys].into_iter().flatten() {
+            for buf in [&mut st.conv, &mut st.s, &mut st.raw_keys, &mut st.block_keys].into_iter().flatten() {
+                s.memset_zeros(buf)?;
+            }
+            for buf in [&mut st.kcache, &mut st.vcache].into_iter().flatten() {
                 s.memset_zeros(buf)?;
             }
         }
@@ -744,8 +747,8 @@ impl<'a> Engine<'a> {
                 s: (!attn)
                     .then(|| s.alloc_zeros::<f32>(cfg.linear_num_value_heads * cfg.linear_key_head_dim * cfg.linear_value_head_dim))
                     .transpose()?,
-                kcache: attn.then(|| s.alloc_zeros::<f32>(kv)).transpose()?,
-                vcache: attn.then(|| s.alloc_zeros::<f32>(kv)).transpose()?,
+                kcache: attn.then(|| s.alloc_zeros::<f16>(kv)).transpose()?,
+                vcache: attn.then(|| s.alloc_zeros::<f16>(kv)).transpose()?,
                 raw_keys: attn.then(|| s.alloc_zeros::<f32>(max_ctx * cfg.indexer_head_dim)).transpose()?,
                 block_keys: attn.then(|| s.alloc_zeros::<f32>(max_ctx / cfg.indexer_compress_ratio * cfg.indexer_head_dim + 1)).transpose()?,
             });

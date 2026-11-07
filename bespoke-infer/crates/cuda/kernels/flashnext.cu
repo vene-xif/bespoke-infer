@@ -31,6 +31,17 @@ __device__ float bsum(float v)
 // ------------------------------------------------------------------------------------------------ dense f16 / bf16
 
 // y[out] = W[out, in] · x[in] (torch layout), one warp per output row. wtype 0 f16, 1 bf16.
+
+// KV cache in f16: 8 consecutive values -> two float4 (one 16-byte load).
+__device__ __forceinline__ void kv8(const half* __restrict__ p, float4& a, float4& b)
+{
+    uint4 u = *(const uint4*) p;
+    float2 f0 = __half22float2(*(const half2*) &u.x), f1 = __half22float2(*(const half2*) &u.y);
+    float2 f2 = __half22float2(*(const half2*) &u.z), f3 = __half22float2(*(const half2*) &u.w);
+    a = make_float4(f0.x, f0.y, f1.x, f1.y);
+    b = make_float4(f2.x, f2.y, f3.x, f3.y);
+}
+
 extern "C" __global__ void gemv_rows(const void* __restrict__ w, int wtype, const float* __restrict__ x,
                                      float* __restrict__ y, int out, int in)
 {
@@ -246,7 +257,7 @@ extern "C" __global__ void gdn_step(const float* __restrict__ conv, const float*
 // RoPE, written into the KV cache at `pos`. v likewise (copied). One block per head (q heads, then kv heads), hd threads.
 extern "C" __global__ void attn_prep(const float* __restrict__ q_raw, const float* __restrict__ k_raw, const float* __restrict__ v_raw,
                                      const void* __restrict__ qn_w, const void* __restrict__ kn_w, int wtype,
-                                     float* __restrict__ q, float* __restrict__ gate, float* __restrict__ kcache, float* __restrict__ vcache,
+                                     float* __restrict__ q, float* __restrict__ gate, half* __restrict__ kcache, half* __restrict__ vcache,
                                      int nh, int nkv, int hd, int rot, const int* __restrict__ prm, float theta, float eps)
 {
     extern __shared__ float s[];
@@ -270,13 +281,13 @@ extern "C" __global__ void attn_prep(const float* __restrict__ q_raw, const floa
         x = d < half_r ? s[d] * cs - s[d + half_r] * sn : s[d] * cs + s[d - half_r] * sn;
     }
     if (is_q) { q[hh * hd + d] = x; gate[hh * hd + d] = q_raw[hh * 2 * hd + hd + d]; }
-    else { kcache[((size_t) pos * nkv + hh) * hd + d] = x; vcache[((size_t) pos * nkv + hh) * hd + d] = v_raw[hh * hd + d]; }
+    else { kcache[((size_t) pos * nkv + hh) * hd + d] = __float2half(x); vcache[((size_t) pos * nkv + hh) * hd + d] = __float2half(v_raw[hh * hd + d]); }
 }
 
 // Attention for one query over `n_sel` selected positions (sel == null: positions 0..n_sel-1). One block per q head,
 // 256 threads = head dims. Two passes over the keys (max, then exp-sum and value accumulate); f32.
 extern "C" __global__ void attn_decode(const float* __restrict__ q, const float* __restrict__ gate,
-                                       const float* __restrict__ kcache, const float* __restrict__ vcache,
+                                       const half* __restrict__ kcache, const half* __restrict__ vcache,
                                        const int* __restrict__ sel, int n_sel, float* __restrict__ out,
                                        float* __restrict__ scores, int nh, int nkv, int hd, float scale)
 {
@@ -287,7 +298,7 @@ extern "C" __global__ void attn_decode(const float* __restrict__ q, const float*
     for (int t = 0; t < n_sel; ++t)
     {
         int j = sel ? sel[t] : t;
-        float dot = bsum(qd * kcache[((size_t) j * nkv + kh) * hd + d]) * scale;
+        float dot = bsum(qd * __half2float(kcache[((size_t) j * nkv + kh) * hd + d])) * scale;
         if (d == 0) sc[t] = dot;
         mx = fmaxf(mx, dot);
     }
@@ -298,7 +309,7 @@ extern "C" __global__ void attn_decode(const float* __restrict__ q, const float*
         int j = sel ? sel[t] : t;
         float w = expf(sc[t] - mx);
         z += w;
-        acc += w * vcache[((size_t) j * nkv + kh) * hd + d];
+        acc += w * __half2float(vcache[((size_t) j * nkv + kh) * hd + d]);
     }
     out[hh * hd + d] = acc / z * sigm(gate[hh * hd + d]);
 }
@@ -897,7 +908,7 @@ extern "C" __global__ void gemv_rows_v(const void* __restrict__ w, int wtype, co
 // Partial attention of one q head over keys [c*CHUNK, (c+1)*CHUNK) of the selected list (sel == null: positions).
 // 256 threads (hd = 256). Warps compute dot products (8 dims per lane), then each thread accumulates one value dim.
 // Writes m (max score), l (sum exp) and acc[hd] (unnormalized) per (head, chunk).
-extern "C" __global__ void attn_partial(const float* __restrict__ q, const float* __restrict__ kcache, const float* __restrict__ vcache,
+extern "C" __global__ void attn_partial(const float* __restrict__ q, const half* __restrict__ kcache, const half* __restrict__ vcache,
                                         const int* __restrict__ sel, const int* __restrict__ prm, float* __restrict__ pm, float* __restrict__ pl,
                                         float* __restrict__ pacc, int nh, int nkv, int hd, float scale)
 {
@@ -915,8 +926,8 @@ extern "C" __global__ void attn_partial(const float* __restrict__ q, const float
     for (int t = warp; t < cnt; t += nw)
     {
         int j = sel ? sel[t0 + t] : t0 + t;
-        const float* kr = kcache + ((size_t) j * nkv + kh) * hd + lane * 8;
-        float4 a = ((const float4*) kr)[0], b = ((const float4*) kr)[1];
+        float4 a, b;
+        kv8(kcache + ((size_t) j * nkv + kh) * hd + lane * 8, a, b);
         float s = qv[0] * a.x + qv[1] * a.y + qv[2] * a.z + qv[3] * a.w + qv[4] * b.x + qv[5] * b.y + qv[6] * b.z + qv[7] * b.w;
         for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffff, s, o);
         if (lane == 0) { sc[t] = s * scale; pos[t] = j; }
@@ -930,7 +941,7 @@ extern "C" __global__ void attn_partial(const float* __restrict__ q, const float
     {
         float w = expf(sc[t] - m);
         l += w;
-        acc += w * vcache[((size_t) pos[t] * nkv + kh) * hd + d];
+        acc += w * __half2float(vcache[((size_t) pos[t] * nkv + kh) * hd + d]);
     }
     size_t o = (size_t) hh * nch + c;
     pacc[o * hd + d] = acc;
@@ -1540,7 +1551,7 @@ extern "C" __global__ void gemv_rows_vt_8(const void* __restrict__ w, int wt, co
 // the G = nh / nkv query heads of the kv head share each K / V row read (attn_partial reads them G times).
 // Same output layout as attn_partial (pm / pl [nh][nch], pacc [nh][nch][hd]); attn_merge combines. hd = 256, G <= 12.
 #define DG 12
-extern "C" __global__ void attn_partial_gqa(const float* __restrict__ q, const float* __restrict__ kcache, const float* __restrict__ vcache,
+extern "C" __global__ void attn_partial_gqa(const float* __restrict__ q, const half* __restrict__ kcache, const half* __restrict__ vcache,
                                             const int* __restrict__ sel, const int* __restrict__ prm, float* __restrict__ pm, float* __restrict__ pl,
                                             float* __restrict__ pacc, int nh, int nkv, int hd, float scale)
 {
@@ -1568,8 +1579,8 @@ extern "C" __global__ void attn_partial_gqa(const float* __restrict__ q, const f
         {
             int j = sel ? sel[t0 + t] : t0 + t;
             if (lane == 0) pos[t] = j;
-            const float4* kp = (const float4*) (kcache + ((size_t) j * nkv + kh) * hd + lane * 8);
-            float4 x = kp[0], y = kp[1];
+            float4 x, y;
+            kv8(kcache + ((size_t) j * nkv + kh) * hd + lane * 8, x, y);
 #pragma unroll
             for (int g = 0; g < DG; ++g)
                 if (g < G)
@@ -1605,7 +1616,7 @@ extern "C" __global__ void attn_partial_gqa(const float* __restrict__ q, const f
     for (int g = 0; g < DG; ++g) acc[g] = 0.f;
     for (int t = 0; t < cnt; ++t)
     {
-        float v = vcache[((size_t) pos[t] * nkv + kh) * hd + tid];
+        float v = __half2float(vcache[((size_t) pos[t] * nkv + kh) * hd + tid]);
 #pragma unroll
         for (int g = 0; g < DG; ++g)
             if (g < G) acc[g] += sc[g][t] * v;
