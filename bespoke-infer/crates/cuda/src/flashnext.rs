@@ -1737,7 +1737,10 @@ impl<'a> Engine<'a> {
             b.arg(&idx).arg(&rec).arg(&self.range_dev).arg(&self.range_len_dev).arg(&store_dev).arg(&stage_dev).arg(&slot_bytes).arg(&li).arg(&nexp);
             let blocks: u32 = std::env::var("BESPOKE_STAGE_BLOCKS").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
             let cfg = LaunchConfig { grid_dim: (blocks, (t * nr) as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
-            unsafe { b.launch(cfg)? };
+            // BESPOKE_STAGE_SKIP=1: timing experiment only (misses compute on stale stage data).
+            if std::env::var("BESPOKE_STAGE_SKIP").as_deref() != Ok("1") {
+                unsafe { b.launch(cfg)? };
+            }
         }
         let staged = self.copy.record_event(None)?;
         let gu_v = gu.slice(..);
@@ -1856,7 +1859,9 @@ impl<'a> Engine<'a> {
             b.arg(&idx).arg(&rec).arg(&self.range_dev).arg(&self.range_len_dev).arg(&store_dev).arg(&stage_dev).arg(&slot_bytes).arg(&li).arg(&nexp);
             let blocks: u32 = std::env::var("BESPOKE_STAGE_BLOCKS").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
             let cfg = LaunchConfig { grid_dim: (blocks, nr as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
-            unsafe { b.launch(cfg)? };
+            if std::env::var("BESPOKE_STAGE_SKIP").as_deref() != Ok("1") {
+                unsafe { b.launch(cfg)? };
+            }
         }
         let staged = self.copy.record_event(None)?;
         let gu_dev = self.moe_dev.slice(gu_off..gu_off + 2 * ne * sz);
