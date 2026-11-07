@@ -3188,7 +3188,7 @@ __device__ __forceinline__ void gemv11_body(const Exl3Desc& d, const uint2* __re
 }
 
 // grid (n/16, count, splits), 128 threads, no dynamic smem. xb from rot_in_xb (same T, count).
-extern "C" __global__ void batch_gemv11(const Exl3Desc* __restrict__ desc, const uint32_t* __restrict__ xb,
+extern "C" __global__ void __launch_bounds__(128, 10) batch_gemv11(const Exl3Desc* __restrict__ desc, const uint32_t* __restrict__ xb,
                                         float* __restrict__ part, int part_stride, int splits, int phase, int T)
 {
     __shared__ float red[4][8][16];
