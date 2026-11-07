@@ -63,6 +63,7 @@ pub fn run_job(backend: &mut dyn Backend, job: &Job) -> Result<JobStats> {
     let mut logits = backend.prefill(&job.prompt[reuse..])?;
     let t1 = std::time::Instant::now();
     let mut generated: Vec<u32> = vec![];
+    let mut step_s = 0f64;
     for i in 0..job.max_tokens {
         let pos = (job.prompt.len() + i) as u64;
         let tok = sample(&logits, &job.params, &generated, pos);
@@ -76,18 +77,21 @@ pub fn run_job(backend: &mut dyn Backend, job: &Job) -> Result<JobStats> {
         if i + 1 == job.max_tokens {
             break;
         }
+        let ts = std::time::Instant::now();
         logits = backend.step(tok)?;
+        step_s += ts.elapsed().as_secs_f64();
     }
     let t2 = std::time::Instant::now();
     let pf = job.prompt.len() - reuse;
     eprintln!(
-        "job: prompt {} (reused {reuse}, prefill {pf} in {:.2}s = {:.1} t/s), generated {} in {:.2}s = {:.1} t/s",
+        "job: prompt {} (reused {reuse}, prefill {pf} in {:.2}s = {:.1} t/s), generated {} in {:.2}s = {:.1} t/s (engine steps {:.2} ms mean)",
         job.prompt.len(),
         (t1 - t0).as_secs_f64(),
         pf as f64 / (t1 - t0).as_secs_f64().max(1e-9),
         generated.len(),
         (t2 - t1).as_secs_f64(),
-        generated.len() as f64 / (t2 - t1).as_secs_f64().max(1e-9)
+        generated.len() as f64 / (t2 - t1).as_secs_f64().max(1e-9),
+        step_s * 1e3 / generated.len().saturating_sub(1).max(1) as f64
     );
     Ok(JobStats { prompt_tokens: job.prompt.len(), reused_tokens: reuse, generated: generated.len() })
 }

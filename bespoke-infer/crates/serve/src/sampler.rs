@@ -46,11 +46,39 @@ pub fn uniform(seed: u64, pos: u64) -> f64 {
 }
 
 /// Sample a token. `history` = generated tokens so far (for penalties); `pos` = absolute position of this draw.
+/// The `k` largest logits' ids (k = 0 or k >= len: all), sorted descending, ties by lower id. Small k: one pass
+/// with a sorted buffer (a single compare per logit once it's full).
+fn top_k_ids(l: &[f32], k: usize) -> Vec<u32> {
+    if k == 0 || k >= l.len() || k > 256 {
+        let mut idx: Vec<u32> = (0..l.len() as u32).collect();
+        let k = if k == 0 { idx.len() } else { k.min(idx.len()) };
+        idx.select_nth_unstable_by(k - 1, |&a, &b| l[b as usize].partial_cmp(&l[a as usize]).unwrap().then(a.cmp(&b)));
+        idx.truncate(k);
+        idx.sort_by(|&a, &b| l[b as usize].partial_cmp(&l[a as usize]).unwrap().then(a.cmp(&b)));
+        return idx;
+    }
+    let mut buf: Vec<(f32, u32)> = Vec::with_capacity(k + 1);
+    let mut thr = f32::NEG_INFINITY;
+    for (i, &v) in l.iter().enumerate() {
+        // Ascending ids: an equal value ranks after the ones already held, so it only enters while not full.
+        if buf.len() < k || v > thr {
+            let pos = buf.partition_point(|&(bv, _)| bv >= v);
+            buf.insert(pos, (v, i as u32));
+            buf.truncate(k);
+            if buf.len() == k {
+                thr = buf[k - 1].0;
+            }
+        }
+    }
+    buf.into_iter().map(|(_, i)| i).collect()
+}
+
 pub fn sample(logits: &[f32], p: &SamplerParams, history: &[u32], pos: u64) -> u32 {
-    let mut l: Vec<f32> = logits.to_vec();
-    // Penalties over the recent window.
+    // Penalties over the recent window (the logits are copied only when one applies).
+    let mut l: std::borrow::Cow<[f32]> = std::borrow::Cow::Borrowed(logits);
     let win = if p.penalty_last_n == 0 { history } else { &history[history.len().saturating_sub(p.penalty_last_n)..] };
     if !win.is_empty() && (p.presence_penalty != 0.0 || p.frequency_penalty != 0.0 || p.repetition_penalty != 1.0) {
+        let l = l.to_mut();
         let mut counts = std::collections::HashMap::<u32, u32>::new();
         for &t in win {
             *counts.entry(t).or_default() += 1;
@@ -68,11 +96,7 @@ pub fn sample(logits: &[f32], p: &SamplerParams, history: &[u32], pos: u64) -> u
         return argmax(&l);
     }
     // Candidates: top-k by logit (k = 0: all), sorted descending, ties by lower id.
-    let mut idx: Vec<u32> = (0..l.len() as u32).collect();
-    let k = if p.top_k == 0 { idx.len() } else { p.top_k.min(idx.len()) };
-    idx.select_nth_unstable_by(k - 1, |&a, &b| l[b as usize].partial_cmp(&l[a as usize]).unwrap().then(a.cmp(&b)));
-    idx.truncate(k);
-    idx.sort_by(|&a, &b| l[b as usize].partial_cmp(&l[a as usize]).unwrap().then(a.cmp(&b)));
+    let mut idx = top_k_ids(&l, p.top_k);
     // Temperature softmax over candidates.
     let mx = l[idx[0] as usize];
     let mut probs: Vec<f64> = idx.iter().map(|&t| (((l[t as usize] - mx) / p.temperature) as f64).exp()).collect();
@@ -153,5 +177,31 @@ mod tests {
         let logits = vec![0.0f32, 2.0, 1.9];
         let p = SamplerParams { temperature: 0.0, presence_penalty: 0.5, ..Default::default() };
         assert_eq!(sample(&logits, &p, &[1], 0), 2);
+    }
+}
+
+#[cfg(test)]
+mod top_k_tests {
+    use super::top_k_ids;
+
+    /// The one-pass buffer gives exactly the full-sort answer, ties included.
+    #[test]
+    fn matches_full_sort() {
+        let mut x = 12345u64;
+        for case in 0..50 {
+            let n = 1000 + case * 37;
+            let l: Vec<f32> = (0..n)
+                .map(|_| {
+                    x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    ((x >> 40) % 64) as f32 * 0.25 // many ties
+                })
+                .collect();
+            for k in [1usize, 5, 20, 40, 256] {
+                let mut idx: Vec<u32> = (0..n as u32).collect();
+                idx.sort_by(|&a, &b| l[b as usize].partial_cmp(&l[a as usize]).unwrap().then(a.cmp(&b)));
+                idx.truncate(k);
+                assert_eq!(top_k_ids(&l, k), idx, "n {n} k {k}");
+            }
+        }
     }
 }

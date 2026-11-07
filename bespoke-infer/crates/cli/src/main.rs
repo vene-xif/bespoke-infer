@@ -144,6 +144,29 @@ enum Cmd {
         #[arg(long)]
         expert_counts: Option<PathBuf>,
     },
+    /// OpenAI server on the Vulkan engine (qwen3_5_moe).
+    #[cfg(feature = "vulkan")]
+    VkServe {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long, default_value = "0.0.0.0:8080")]
+        addr: String,
+        #[arg(long, default_value = "sage-a1.5")]
+        name: String,
+        #[arg(long, default_value_t = 16384)]
+        ctx: usize,
+        #[arg(long, default_value_t = 4096)]
+        max_tokens: usize,
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        thinking: bool,
+        #[arg(long, default_value = "6900")]
+        device: String,
+        /// Expert VRAM budget, GiB (the KV cache for `ctx` also lives in VRAM).
+        #[arg(long, default_value_t = 12.25)]
+        expert_vram_gb: f64,
+        #[arg(long)]
+        expert_counts: Option<PathBuf>,
+    },
     /// Vulkan decode engine: greedy generation from prompts (chat-formatted, thinking off); decode speed and
     /// routing counts (for expert placement).
     #[cfg(feature = "vulkan")]
@@ -227,6 +250,10 @@ enum Eval {
 fn main() -> Result<()> {
     match Cli::parse().cmd {
         Cmd::Exl3 { what: Exl3::Compare { a, b, tensor } } => exl3_compare(a, b, tensor),
+        #[cfg(feature = "vulkan")]
+        Cmd::VkServe { model, addr, name, ctx, max_tokens, thinking, device, expert_vram_gb, expert_counts } => {
+            vk_serve(model, addr, name, ctx, max_tokens, thinking, device, expert_vram_gb, expert_counts)
+        }
         #[cfg(feature = "vulkan")]
         Cmd::VkBench { model, batch, iters, variants, device } => {
             let ck = bespoke_model::Checkpoint::open(&model)?;
@@ -751,30 +778,26 @@ impl bespoke_serve::Backend for GpuBackend<'_> {
     }
 }
 
-#[cfg(feature = "cuda")]
-fn serve(model: PathBuf, ngram: PathBuf, addr: String, name: String, ctx: usize, max_tokens: usize, thinking: bool) -> Result<()> {
-    use bespoke_serve::server::{serve, worker_loop, AppState};
+/// Run the OpenAI server around an engine thread. `engine` builds the backend on its own thread (engines borrow
+/// the checkpoint they load), reports readiness, then serves jobs.
+#[cfg(any(feature = "cuda", feature = "vulkan"))]
+fn start_server<F>(model: &std::path::Path, name: String, addr: String, max_tokens: usize, thinking: bool, engine: F) -> Result<()>
+where
+    F: FnOnce(std::sync::mpsc::Receiver<bespoke_serve::server::Job>, &dyn Fn()) -> Result<()> + Send + 'static,
+{
+    use bespoke_serve::server::{serve, AppState};
     use bespoke_serve::text::{ChatTemplate, Tokenizer};
-    let tok = Tokenizer::open(&model)?;
-    let tpl = ChatTemplate::open(&model, None)?;
+    let tok = Tokenizer::open(model)?;
+    let tpl = ChatTemplate::open(model, None)?;
     let eos_ids: Vec<u32> = ["<|im_end|>", "<|endoftext|>"].iter().filter_map(|t| tok.token_id(t)).collect();
     let (jtx, jrx) = std::sync::mpsc::channel();
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
-    let (m2, n2) = (model.clone(), ngram.clone());
     std::thread::spawn(move || {
-        let run = || -> Result<()> {
-            let ck = bespoke_model::Checkpoint::open(&m2)?;
-            let cfg = bespoke_model::flashnext::Config::load(&m2)?;
-            let gpu = bespoke_cuda::Gpu::new(0)?;
-            let store = bespoke_cuda::flashnext::ExpertStore::build(&ck, &cfg)?;
-            let ngt = bespoke_model::flashnext::NgramTable::open(&n2)?;
-            let eng = bespoke_cuda::flashnext::Engine::new(&gpu, &ck, &store, cfg, ngt, ctx, usize::MAX)?;
-            let mut backend = GpuBackend { eng, toks: vec![] };
-            let _ = ready_tx.send(Ok(()));
-            worker_loop(&mut backend, jrx);
-            Ok(())
+        let rt = ready_tx.clone();
+        let ready = move || {
+            let _ = rt.send(Ok(()));
         };
-        if let Err(e) = run() {
+        if let Err(e) = engine(jrx, &ready) {
             let _ = ready_tx.send(Err(format!("{e:#}")));
         }
     });
@@ -789,5 +812,69 @@ fn serve(model: PathBuf, ngram: PathBuf, addr: String, name: String, ctx: usize,
         default_max_tokens: max_tokens,
         default_thinking: thinking,
     });
+    eprintln!("[serve] listening on {addr}");
     tokio::runtime::Runtime::new()?.block_on(serve(state, &addr))
+}
+
+#[cfg(feature = "cuda")]
+fn serve(model: PathBuf, ngram: PathBuf, addr: String, name: String, ctx: usize, max_tokens: usize, thinking: bool) -> Result<()> {
+    let m2 = model.clone();
+    start_server(&model, name, addr, max_tokens, thinking, move |jrx, ready| {
+        let ck = bespoke_model::Checkpoint::open(&m2)?;
+        let cfg = bespoke_model::flashnext::Config::load(&m2)?;
+        let gpu = bespoke_cuda::Gpu::new(0)?;
+        let store = bespoke_cuda::flashnext::ExpertStore::build(&ck, &cfg)?;
+        let ngt = bespoke_model::flashnext::NgramTable::open(&ngram)?;
+        let eng = bespoke_cuda::flashnext::Engine::new(&gpu, &ck, &store, cfg, ngt, ctx, usize::MAX)?;
+        let mut backend = GpuBackend { eng, toks: vec![] };
+        ready();
+        bespoke_serve::server::worker_loop(&mut backend, jrx);
+        Ok(())
+    })
+}
+
+#[cfg(feature = "vulkan")]
+struct VkBackend<'a> {
+    eng: bespoke_vulkan::sage::SageEngine<'a>,
+}
+
+#[cfg(feature = "vulkan")]
+impl bespoke_serve::Backend for VkBackend<'_> {
+    fn reset(&mut self) -> Result<()> {
+        self.eng.reset();
+        Ok(())
+    }
+    fn step(&mut self, token: u32) -> Result<Vec<f32>> {
+        self.eng.step(token)
+    }
+    fn tokens(&self) -> &[u32] {
+        &self.eng.tokens
+    }
+}
+
+#[cfg(feature = "vulkan")]
+#[allow(clippy::too_many_arguments)]
+fn vk_serve(
+    model: PathBuf,
+    addr: String,
+    name: String,
+    ctx: usize,
+    max_tokens: usize,
+    thinking: bool,
+    device: String,
+    vram_gb: f64,
+    expert_counts: Option<PathBuf>,
+) -> Result<()> {
+    let m2 = model.clone();
+    let counts = read_counts(expert_counts)?;
+    start_server(&model, name, addr, max_tokens, thinking, move |jrx, ready| {
+        let ck = bespoke_model::Checkpoint::open(&m2)?;
+        let cfg = bespoke_model::flashnext::Config::load(&m2)?;
+        let eng = bespoke_vulkan::sage::SageEngine::new(&ck, cfg, &device, (vram_gb * (1u64 << 30) as f64) as usize, ctx, counts)?;
+        eprintln!("[vk] {}: experts {} in VRAM, {} in host memory", eng.vk.name, eng.expert_vram, eng.expert_host);
+        let mut backend = VkBackend { eng };
+        ready();
+        bespoke_serve::server::worker_loop(&mut backend, jrx);
+        Ok(())
+    })
 }
