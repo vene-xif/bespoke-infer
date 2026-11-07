@@ -2328,30 +2328,12 @@ extern "C" __global__ void hc_down_inj(const void* __restrict__ w_down, const vo
     int r = is_inj ? row - n_down : row, out = is_inj ? n_inj : n_down;
     int nv = in / 8;
     float acc = 0.f;
-    float wf[6][8];
-#pragma unroll
-    for (int u = 0; u < 6; ++u)
+    float wf[8];
+    for (int v = threadIdx.x; v < nv; v += blockDim.x)
     {
-        int v = threadIdx.x + u * blockDim.x;
-        if (v < nv) load_w8(w, wtype, r, in, out, v, wf[u]);
-    }
-#pragma unroll
-    for (int u = 0; u < 6; ++u)
-    {
-        int v = threadIdx.x + u * blockDim.x;
-        if (v < nv)
-        {
-            const float4 xa = ((const float4*) x)[2 * v], xb = ((const float4*) x)[2 * v + 1];
-            const float* q = wf[u];
-            acc += q[0] * xa.x + q[1] * xa.y + q[2] * xa.z + q[3] * xa.w + q[4] * xb.x + q[5] * xb.y + q[6] * xb.z + q[7] * xb.w;
-        }
-    }
-    for (int v = threadIdx.x + 6 * blockDim.x; v < nv; v += blockDim.x)
-    {
-        load_w8(w, wtype, r, in, out, v, wf[0]);
+        load_w8(w, wtype, r, in, out, v, wf);
         const float4 xa = ((const float4*) x)[2 * v], xb = ((const float4*) x)[2 * v + 1];
-        const float* q = wf[0];
-        acc += q[0] * xa.x + q[1] * xa.y + q[2] * xa.z + q[3] * xa.w + q[4] * xb.x + q[5] * xb.y + q[6] * xb.z + q[7] * xb.w;
+        acc += wf[0] * xa.x + wf[1] * xa.y + wf[2] * xa.z + wf[3] * xa.w + wf[4] * xb.x + wf[5] * xb.y + wf[6] * xb.z + wf[7] * xb.w;
     }
     for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffff, acc, o);
     if (lane == 0) red[warp] = acc;
@@ -2375,32 +2357,16 @@ extern "C" __global__ void hc_up_mix(const void* __restrict__ w, int wtype, cons
     if (i >= h) return;
     int nv = in / 8, out = h * hc;
     float m = 0.f;
-    // hc <= 4 rows of in <= 512 (2 vectors per lane): all weight loads issue first; sums keep gemv_rows_v's order.
-    float wf[4][2][8];
-#pragma unroll
-    for (int s = 0; s < 4; ++s)
-#pragma unroll
-        for (int u = 0; u < 2; ++u)
-        {
-            int v = lane + 32 * u;
-            if (s < hc && v < nv) load_w8(w, wtype, s * h + i, in, out, v, wf[s][u]);
-        }
-#pragma unroll
-    for (int s = 0; s < 4; ++s)
+    float wf[8];
+    for (int s = 0; s < hc; ++s)
     {
-        if (s >= hc) break;
         int row = s * h + i;
         float acc = 0.f;
-#pragma unroll
-        for (int u = 0; u < 2; ++u)
+        for (int v = lane; v < nv; v += 32)
         {
-            int v = lane + 32 * u;
-            if (v < nv)
-            {
-                const float4 xa = ((const float4*) a)[2 * v], xb = ((const float4*) a)[2 * v + 1];
-                const float* q = wf[s][u];
-                acc += q[0] * xa.x + q[1] * xa.y + q[2] * xa.z + q[3] * xa.w + q[4] * xb.x + q[5] * xb.y + q[6] * xb.z + q[7] * xb.w;
-            }
+            load_w8(w, wtype, row, in, out, v, wf);
+            const float4 xa = ((const float4*) a)[2 * v], xb = ((const float4*) a)[2 * v + 1];
+            acc += wf[0] * xa.x + wf[1] * xa.y + wf[2] * xa.z + wf[3] * xa.w + wf[4] * xb.x + wf[5] * xb.y + wf[6] * xb.z + wf[7] * xb.w;
         }
         for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffff, acc, o);
         m += sigm(acc) * normed[row];
