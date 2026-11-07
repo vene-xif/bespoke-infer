@@ -576,7 +576,7 @@ pub struct Engine<'a> {
     pub prof: Option<std::collections::BTreeMap<&'static str, f64>>,
     pub(crate) prof_t: std::time::Instant,
     /// BESPOKE_PROF=ev: marks record timed events instead of synchronizing (GPU time per phase, no drains).
-    pub(crate) prof_ev: Option<(Option<cudarc::driver::CudaEvent>, Vec<(&'static str, cudarc::driver::CudaEvent)>)>,
+    pub(crate) prof_ev: Option<std::cell::RefCell<(Option<cudarc::driver::CudaEvent>, Vec<(&'static str, cudarc::driver::CudaEvent)>)>>,
 }
 
 fn cfg1(n: usize, threads: u32) -> LaunchConfig {
@@ -1004,16 +1004,15 @@ impl<'a> Engine<'a> {
             pos: 0,
             prof: std::env::var("BESPOKE_PROF").ok().map(|_| Default::default()),
             prof_t: std::time::Instant::now(),
-            prof_ev: (std::env::var("BESPOKE_PROF").as_deref() == Ok("ev")).then(|| (None, vec![])),
+            prof_ev: (std::env::var("BESPOKE_PROF").as_deref() == Ok("ev")).then(|| std::cell::RefCell::new((None, vec![]))),
         })
     }
 
     /// Charge the time since the last mark to `cat` (no-op unless profiling).
     pub(crate) fn mark(&mut self, cat: &'static str) -> Result<()> {
-        if let Some((_, evs)) = self.prof_ev.as_mut() {
-            let e = self.gpu.stream.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
-            evs.push((cat, e));
-            if evs.len() >= 512 {
+        if self.prof_ev.is_some() {
+            self.mark_ev(cat)?;
+            if self.prof_ev.as_ref().unwrap().borrow().1.len() >= 512 {
                 self.prof_flush()?;
             }
             return Ok(());
@@ -1028,9 +1027,20 @@ impl<'a> Engine<'a> {
         Ok(())
     }
 
+    /// Event-mode mark usable from `&self` code (flushed by the next `mark`).
+    pub(crate) fn mark_ev(&self, cat: &'static str) -> Result<()> {
+        if let Some(c) = self.prof_ev.as_ref() {
+            let e = self.gpu.stream.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
+            c.borrow_mut().1.push((cat, e));
+        }
+        Ok(())
+    }
+
     /// Fold pending profiling events into `prof` (event mode).
     pub fn prof_flush(&mut self) -> Result<()> {
-        let Some((last, evs)) = self.prof_ev.as_mut() else { return Ok(()) };
+        let Some(cell) = self.prof_ev.as_ref() else { return Ok(()) };
+        let mut guard = cell.borrow_mut();
+        let (last, evs) = &mut *guard;
         let prof = self.prof.get_or_insert_with(Default::default);
         for (cat, e) in evs.drain(..) {
             if let Some(l) = last.as_ref() {
@@ -1310,6 +1320,7 @@ impl<'a> Engine<'a> {
             b.arg(&nw.data).arg(&nw.wtype).arg(&normed).arg(&hi).arg(&hci).arg(&eps);
             unsafe { b.launch(grid(hc, 256, 0))? };
         }
+        self.mark_ev("hc_norm")?;
         let wd = self.d(&format!("{p}.input_mix_weight_down.weight"))?;
         let wu = self.d(&format!("{p}.input_mix_weight_up.weight"))?;
         let (n_down, inp) = (wd.shape[0], wd.shape[1]);
@@ -1336,6 +1347,7 @@ impl<'a> Engine<'a> {
             b.arg(&ii).arg(&nd).arg(&ni).arg(&div);
             unsafe { b.launch(grid(n_down + ni as usize, 256, 0))? };
         }
+        self.mark_ev("hc_down")?;
         let mut mixed = tmp::<f32>(s, h)?;
         {
             let ii = n_down as i32;
@@ -1343,6 +1355,7 @@ impl<'a> Engine<'a> {
             b.arg(&wu.data).arg(&wu.wtype).arg(&down).arg(&normed).arg(&mut mixed).arg(&ii).arg(&hi).arg(&hci);
             unsafe { b.launch(grid(h.div_ceil(8), 256, 0))? };
         }
+        self.mark_ev("hc_up")?;
         Ok((mixed, inj))
     }
 
@@ -2016,8 +2029,8 @@ impl<'a> Engine<'a> {
         }
         drop(gu_dev);
         drop(dn_dev);
-        if let Some((_, v)) = self.prof_ev.as_mut() {
-            v.extend(evs);
+        if let Some(c) = self.prof_ev.as_ref() {
+            c.borrow_mut().1.extend(evs);
         }
         let g = self.gemv(&format!("{p}.shared_expert_gate.weight"), x)?;
         let mut out = tmp::<f32>(&self.gpu.stream, h)?;
