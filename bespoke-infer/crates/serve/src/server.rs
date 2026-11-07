@@ -48,6 +48,7 @@ pub struct JobStats {
 pub fn worker_loop(backend: &mut dyn Backend, jobs: mpsc::Receiver<Job>) {
     while let Ok(job) = jobs.recv() {
         if let Err(e) = run_job(backend, &job) {
+            eprintln!("job failed: {e:#}");
             let _ = job.out.send(Err(format!("{e:#}")));
         }
     }
