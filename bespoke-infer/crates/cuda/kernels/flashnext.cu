@@ -142,7 +142,7 @@ extern "C" __global__ void had128(float* __restrict__ x, const half* __restrict_
 // ------------------------------------------------------------------------------------------------ norms, HC
 
 // Zero-centred RMSNorm per group: y = x / rms * (1 + w). One block per group.
-extern "C" __global__ void rmsnorm_1p_g(const float* __restrict__ x, float* __restrict__ y, const void* __restrict__ w,
+extern "C" __global__ void __launch_bounds__(1024) rmsnorm_1p_g(const float* __restrict__ x, float* __restrict__ y, const void* __restrict__ w,
                                         int wtype, int group, float eps, int wgroups)
 {
     int g = blockIdx.x;
@@ -2286,23 +2286,23 @@ extern "C" __global__ void __launch_bounds__(256) batch_gemv9w(const Exl3Desc* _
 // Bit-identical to the unfused chains (same per-row reduction orders as gemv_rows_v, rmsnorm_1p_g, hc_mix, hc_inject).
 
 // hs[s] += out * 2 sigmoid(inj[s] / hc) (inj null: no inject), then normed[s] = rmsnorm_1p(hs[s]). grid hc, 256 thr.
-extern "C" __global__ void hc_inject_norm(float* __restrict__ hs, const float* __restrict__ out, const float* __restrict__ inj,
+extern "C" __global__ void __launch_bounds__(1024) hc_inject_norm(float* __restrict__ hs, const float* __restrict__ out, const float* __restrict__ inj,
                                           const void* __restrict__ w, int wtype, float* __restrict__ normed, int h, int hc, float eps)
 {
-    // Up to 16 elements per thread held in registers: all loads issue before the (unchanged-order) sums.
+    // Up to 4 elements per thread held in registers: all loads issue before the (unchanged-order) sums.
     int g = blockIdx.x;
     float* xs = hs + (size_t) g * h;
-    float v[16];
+    float v[4];
     float f = inj ? 2.f * sigm(inj[g] / hc) : 0.f;
 #pragma unroll
-    for (int u = 0; u < 16; ++u)
+    for (int u = 0; u < 4; ++u)
     {
         int i = threadIdx.x + u * blockDim.x;
         if (i < h) v[u] = inj ? xs[i] + out[i] * f : xs[i];
     }
     float ss = 0.f;
 #pragma unroll
-    for (int u = 0; u < 16; ++u)
+    for (int u = 0; u < 4; ++u)
     {
         int i = threadIdx.x + u * blockDim.x;
         if (i < h)
@@ -2311,7 +2311,7 @@ extern "C" __global__ void hc_inject_norm(float* __restrict__ hs, const float* _
             ss += v[u] * v[u];
         }
     }
-    for (int i = threadIdx.x + 16 * blockDim.x; i < h; i += blockDim.x)
+    for (int i = threadIdx.x + 4 * blockDim.x; i < h; i += blockDim.x)
     {
         float x = inj ? xs[i] + out[i] * f : xs[i];
         if (inj) xs[i] = x;
@@ -2320,12 +2320,12 @@ extern "C" __global__ void hc_inject_norm(float* __restrict__ hs, const float* _
     ss = bsum(ss);
     float r = rsqrtf(ss / h + eps);
 #pragma unroll
-    for (int u = 0; u < 16; ++u)
+    for (int u = 0; u < 4; ++u)
     {
         int i = threadIdx.x + u * blockDim.x;
         if (i < h) normed[(size_t) g * h + i] = v[u] * r * (1.f + ldw(w, wtype, (size_t) g * h + i));
     }
-    for (int i = threadIdx.x + 16 * blockDim.x; i < h; i += blockDim.x) normed[(size_t) g * h + i] = xs[i] * r * (1.f + ldw(w, wtype, (size_t) g * h + i));
+    for (int i = threadIdx.x + 4 * blockDim.x; i < h; i += blockDim.x) normed[(size_t) g * h + i] = xs[i] * r * (1.f + ldw(w, wtype, (size_t) g * h + i));
 }
 
 // Rows [0, n_down) of w_down -> down[r] = silu(dot / div); rows of w_inj (n_inj, may be 0) -> inj[r] = dot.
