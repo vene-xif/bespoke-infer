@@ -153,3 +153,20 @@ None.
   20.5 / 22.2 t/s, hit rate 0.62 (single card; the target needs both cards).
 - **Verdict:** ADOPTED
 - **Commit:** (this)
+
+## L-009 · aux1 two-card pipeline: VRAM overcommit, expert loading order
+
+- **Date:** 2026-11-07
+- **Change:** routed experts load last (after every dense weight, the head and all buffers), VRAM-resident ones
+  first; the engine reports device-heap usage vs budget (VK_EXT_memory_budget) and warns when over.
+- **Setup:** aux1, stage 0 = RX 580 @ 05:00.0 (PCIe 2.0 x4) layers 0–16, all experts in VRAM; stage 1 = RX 580
+  @ 06:00.0 (PCIe 3.0 x16) layers 17–39 + head; 12 calibration prompts × 32 tokens.
+- **Result:** first two-card run 14.8 t/s (KL vs CPU ref < 1e-5): the head (allocated last) had been moved to
+  GTT by amdgpu (head gemv 33.7 ms ≈ 11 GB/s). Experts last: **25.7 t/s**; card 1 still at 8.00 / 8.00 GiB.
+  Card-1 expert budget 5.5 / 5.8 GiB: within budget (7.0 / 7.97), 26.1 / 26.2 t/s, hit rate 0.956 / 0.965.
+- **Profile (5.8 GiB):** compute-bound on Polaris: expert gate/up 7.3 ms, GDN in 6.8 ms (≈ 55 GB/s), head 6.6 ms
+  (K = 6, generic path) of 36.9 ms. No dot4, no packed f16, quarter-rate 32-bit multiplies.
+- **Gap to JunkInfer (65–70 t/s with MTP, ~46–55 without):** its gfx803 mat-vecs are ~1.7× faster per weight
+  (stripe-major layout, CARRYOVER J1), it runs both cards on every layer (TP2, J10) instead of a pipeline
+  (~1.6×), and drafts with MTP (J9, ~1.2×). Those three are the aux1 plan.
+- **Verdict:** ADOPTED (loading order, budget check). aux1 default stages: "580#0:0-17:6.5,580#1:17-40:5.8".

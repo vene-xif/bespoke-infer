@@ -24,6 +24,7 @@ pub struct Vk {
     pub name: String,
     /// Native subgroup size (32: RDNA in wave32, 64: GCN).
     pub subgroup_size: u32,
+    has_budget: bool,
 }
 
 pub struct Buffer {
@@ -93,7 +94,11 @@ impl Vk {
             .compute_full_subgroups(true)
             .shader_integer_dot_product(s13.shader_integer_dot_product != 0);
         let core = vk::PhysicalDeviceFeatures::default().shader_int16(true).shader_int64(true);
+        let dev_exts = unsafe { instance.enumerate_device_extension_properties(pdev)? };
+        let has_budget = dev_exts.iter().any(|e| unsafe { CStr::from_ptr(e.extension_name.as_ptr()) } == c"VK_EXT_memory_budget");
+        let ext_names = [c"VK_EXT_memory_budget".as_ptr()];
         let info = vk::DeviceCreateInfo::default()
+            .enabled_extension_names(if has_budget { &ext_names[..] } else { &[] })
             .queue_create_infos(&qinfo)
             .enabled_features(&core)
             .push_next(&mut f11)
@@ -120,7 +125,22 @@ impl Vk {
         let name = if has_pci { format!("{name} [pci {:02x}:{:02x}.{}]", pci.pci_bus, pci.pci_device, pci.pci_function) } else { name };
         // Prefer 32 where the device allows it (RDNA), else its only size (GCN: 64).
         let subgroup_size = if sg.min_subgroup_size <= 32 { 32 } else { sg.min_subgroup_size };
-        Ok(Vk { _entry: entry, instance, pdev, device, queue, pool, mem_props, name, subgroup_size })
+        Ok(Vk { _entry: entry, instance, pdev, device, queue, pool, mem_props, name, subgroup_size, has_budget })
+    }
+
+    /// (usage, budget) of the largest device-local heap (VK_EXT_memory_budget), if available.
+    pub fn device_heap_usage(&self) -> Option<(u64, u64)> {
+        if !self.has_budget {
+            return None;
+        }
+        let mut b = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut p2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut b);
+        unsafe { self.instance.get_physical_device_memory_properties2(self.pdev, &mut p2) };
+        let mp = p2.memory_properties;
+        let i = (0..mp.memory_heap_count as usize)
+            .filter(|&i| mp.memory_heaps[i].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+            .max_by_key(|&i| mp.memory_heaps[i].size)?;
+        Some((b.heap_usage[i], b.heap_budget[i]))
     }
 
     pub fn mem_type(&self, bits: u32, flags: vk::MemoryPropertyFlags) -> Result<u32> {

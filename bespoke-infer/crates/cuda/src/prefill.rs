@@ -136,8 +136,9 @@ impl<'a> Engine<'a> {
         let (out, inp) = (w.shape[0], w.shape.iter().skip(1).product::<usize>());
         let mut y = tmp::<f32>(&s, t * out)?;
         let (ti, oi, ii) = (t as i32, out as i32, inp as i32);
-        // f32 activations (CUDA cores) by default; BESPOKE_PF_DENSE=f16 for the tensor-core version.
-        let f16 = std::env::var("BESPOKE_PF_DENSE").is_ok_and(|v| v == "f16");
+        // f16 activations on tensor cores by default (closer to the BF16 references, which exllamav3 computed with f16
+        // activations: 10 wiki2 cases KL 0.0739 vs 0.0766 with f32, cuda LOG L-005); BESPOKE_PF_DENSE=f32 for CUDA cores.
+        let f16 = !std::env::var("BESPOKE_PF_DENSE").is_ok_and(|v| v == "f32");
         let mut b = s.launch_builder(if f16 { &pk.dense } else { &pk.dense_f32 });
         b.arg(&w.data).arg(x).arg(&mut y).arg(&ti).arg(&oi).arg(&ii);
         unsafe { b.launch(g2(out.div_ceil(64), t.div_ceil(64), if f16 { 128 } else { 256 }, 0))? };

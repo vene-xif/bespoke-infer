@@ -120,3 +120,7 @@ None.
   vs BF16 on wiki2_r0 (0.143 vs 0.112) — a single long case is too noisy to rank numerically close variants.
   Comparisons need the 10 wiki2 cases at least (running).
 - **Commits:** 0c5f… (debug limit), selftest, RMSNorm fix, QSA fix, dense f32 toggle.
+- **Addendum (10 wiki2 cases, 21,030 positions):** decode KL 0.0716, prefill (f16 dense) 0.0739, prefill (f32
+  dense) 0.0766. f32 activations are consistently *further* from the BF16 references — plausibly because the
+  references were computed by exllamav3 with f16 activations. Default back to f16 (tensor cores);
+  `BESPOKE_PF_DENSE=f32` keeps the CUDA-core path.

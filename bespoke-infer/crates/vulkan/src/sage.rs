@@ -331,8 +331,7 @@ impl<'a> SageEngine<'a> {
             }
         };
         let mut layers = vec![];
-        let (mut expert_vram, mut expert_host) = (0, 0);
-        for (li, l) in spec.layers.clone().enumerate() {
+        for l in spec.layers.clone() {
             let lp = format!("{P}.layers.{l}");
             let in_norm = f32_dev(&mut dev, &vk, &format!("{lp}.input_layernorm.weight"))?;
             let post_norm = f32_dev(&mut dev, &vk, &format!("{lp}.post_attention_layernorm.weight"))?;
@@ -386,21 +385,14 @@ impl<'a> SageEngine<'a> {
             let rws: Vec<half::f16> = rw.iter().chain(&sw).map(|&v| half::f16::from_f32(v)).collect();
             let router_w = dev.alloc(&vk, rws.len() * 2)?;
             router_w.write(0, &rws);
+            // Shared expert now; routed experts after every dense weight and buffer (load_experts), so that if VRAM
+            // runs short it is experts, not the dense path, that end up somewhere slow.
             let tmpl = dev.alloc(&vk, (ne + 1) * 3 * DESC_BYTES)?;
-            for e in 0..=ne {
-                let ep = if e < ne { format!("{mp}.experts.{e}") } else { format!("{mp}.shared_expert") };
-                let in_vram = e == ne || resident[li][e];
-                let arena = if in_vram { &mut dev } else { &mut host };
-                for (j, proj) in ["gate_proj", "up_proj", "down_proj"].iter().enumerate() {
-                    let d = lin_up(arena, &vk, &format!("{ep}.{proj}"), 0, 0)?;
-                    tmpl.write_bytes((e * 3 + j) * DESC_BYTES, &d);
-                }
-                if e < ne {
-                    if in_vram { expert_vram += 1 } else { expert_host += 1 }
-                }
+            for (j, proj) in ["gate_proj", "up_proj", "down_proj"].iter().enumerate() {
+                let d = lin_up(&mut dev, &vk, &format!("{mp}.shared_expert.{proj}"), 0, 0)?;
+                tmpl.write_bytes((ne * 3 + j) * DESC_BYTES, &d);
             }
             layers.push(Layer { in_norm, post_norm, mixer, router_w, tmpl });
-            eprintln!("[sage] layer {l} loaded (vram {:.2} GiB, host {:.2} GiB)", dev.used() as f64 / (1u64 << 30) as f64, host.used() as f64 / (1u64 << 30) as f64);
         }
         let final_norm = f32_dev(&mut dev, &vk, &format!("{P}.norm.weight"))?;
         let embed = if spec.embed {
@@ -459,8 +451,8 @@ impl<'a> SageEngine<'a> {
             cfg: cfg.clone(),
             max_ctx,
             tokens: vec![],
-            expert_vram,
-            expert_host,
+            expert_vram: 0,
+            expert_host: 0,
             route_counts: vec![vec![0; ne]; nl],
             route_hits: 0,
             resident,
@@ -471,7 +463,51 @@ impl<'a> SageEngine<'a> {
             spec,
             hout,
         };
+        let mut e = e;
+        e.load_experts()?;
+        e.check_vram();
         Ok(e)
+    }
+
+    /// Routed experts of every layer: VRAM-resident ones first (hottest placement from `resident`), then the rest
+    /// in host memory.
+    fn load_experts(&mut self) -> Result<()> {
+        let ne = self.cfg.num_experts;
+        for pass_vram in [true, false] {
+            for li in 0..self.layers.len() {
+                let l = self.spec.layers.start + li;
+                for e in 0..ne {
+                    if self.resident[li][e] != pass_vram {
+                        continue;
+                    }
+                    for (j, proj) in ["gate_proj", "up_proj", "down_proj"].iter().enumerate() {
+                        let lin = self._ck.exl3(&format!("{P}.layers.{l}.mlp.experts.{e}.{proj}"))?;
+                        let arena = if pass_vram { &mut self.dev } else { &mut self.host };
+                        let t = arena.alloc(&self.vk, lin.trellis.len() * 2)?;
+                        t.write(0, &lin.trellis[..]);
+                        let su = arena.alloc(&self.vk, lin.suh.len() * 2)?;
+                        su.write(0, &lin.suh[..]);
+                        let sv = arena.alloc(&self.vk, lin.svh.len() * 2)?;
+                        sv.write(0, &lin.svh[..]);
+                        self.layers[li].tmpl.write_bytes((e * 3 + j) * DESC_BYTES, &desc_bytes(t.addr, su.addr, sv.addr, &lin, 0, 0));
+                    }
+                    if pass_vram { self.expert_vram += 1 } else { self.expert_host += 1 }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Warn when the device heap is over its budget (the kernel driver then moves buffers to system memory
+    /// silently, and reads from them run at PCIe speed).
+    fn check_vram(&self) {
+        if let Some((usage, budget)) = self.vk.device_heap_usage() {
+            let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+            eprintln!("[sage] {}: VRAM {:.2} / {:.2} GiB (budget)", self.vk.name, gib(usage), gib(budget));
+            if usage > budget {
+                eprintln!("[sage] WARNING: VRAM over budget on {} — lower the expert budget", self.vk.name);
+            }
+        }
     }
 
     /// Record a copy of `n` floats (u32 words) src → dst.
