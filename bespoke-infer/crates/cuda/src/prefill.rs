@@ -16,6 +16,8 @@ pub struct PrefillKernels {
     dense: CudaFunction,
     dense_f32: CudaFunction,
     dense2: CudaFunction,
+    gdn2: CudaFunction,
+    gdn_norm: CudaFunction,
     dense_reduce: CudaFunction,
     hc_mix: CudaFunction,
     hc_inject: CudaFunction,
@@ -51,6 +53,8 @@ impl PrefillKernels {
             dense: f("dense_gemm")?,
             dense_f32: f("dense_gemm_f32")?,
             dense2: f("dense_gemm2")?,
+            gdn2: f("gdn_seq2")?,
+            gdn_norm: f("gdn_norm_rows")?,
             dense_reduce: f("dense_reduce")?,
             hc_mix: f("hc_mix_rows")?,
             hc_inject: f("hc_inject_rows")?,
@@ -507,12 +511,25 @@ impl<'a> Engine<'a> {
         let dt = dget(&self.dense, &format!("{p}.dt_bias"))?;
         let nw = dget(&self.dense, &format!("{p}.norm.weight"))?;
         let (nk, nv, eps) = (c.linear_num_key_heads as i32, c.linear_num_value_heads as i32, c.rms_norm_eps as f32);
-        {
+        if std::env::var("BESPOKE_PF_GDN").as_deref() == Ok("1") {
             let st = &mut self.layers[l];
             let mut b = s.launch_builder(&pk.gdn);
             b.arg(&conv).arg(&chi).arg(&a).arg(&bb).arg(&z).arg(st.s.as_mut().unwrap()).arg(&a_log.data).arg(&dt.data).arg(&nw.data)
                 .arg(&a_log.wtype).arg(&mut out).arg(&nk).arg(&nv).arg(&eps).arg(&ti);
             unsafe { b.launch(g2(c.linear_num_value_heads, 1, 128, 65536))? };
+        } else {
+            // Column-parallel scan (registers), then the gated RMSNorm per (row, head).
+            let mut oraw = tmp::<f32>(&s, t * vd)?;
+            {
+                let st = &mut self.layers[l];
+                let mut b = s.launch_builder(&pk.gdn2);
+                b.arg(&conv).arg(&chi).arg(&a).arg(&bb).arg(st.s.as_mut().unwrap()).arg(&a_log.data).arg(&dt.data).arg(&a_log.wtype)
+                    .arg(&mut oraw).arg(&nk).arg(&nv).arg(&ti);
+                unsafe { b.launch(g2(c.linear_num_value_heads, 4, 128, 0))? };
+            }
+            let mut b = s.launch_builder(&pk.gdn_norm);
+            b.arg(&oraw).arg(&z).arg(&nw.data).arg(&a_log.wtype).arg(&mut out).arg(&eps);
+            unsafe { b.launch(g2(t * c.linear_num_value_heads, 1, 128, 0))? };
         }
         self.exl3_rows(&format!("{p}.out_proj"), &out, t)
     }

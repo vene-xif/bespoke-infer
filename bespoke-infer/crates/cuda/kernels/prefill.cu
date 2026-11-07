@@ -932,3 +932,68 @@ extern "C" __global__ void dense_reduce(const float* __restrict__ part, float* _
     for (int z = 0; z < ksplit; ++z) s += part[(size_t) z * n + i];
     y[i] = s;
 }
+// Prefill Gated DeltaNet scan, column-parallel: grid (nv heads, 4 column groups of 32), 128 threads. Lane =
+// part * 8 + col within a warp; a thread holds rows part*32 .. part*32+31 of state column cg*32 + warp*8 + col in
+// registers (columns are independent in the delta rule). Partial dot products reduce over the 4 parts with two
+// shuffles. Writes the raw output o; gdn_norm_rows applies the gated RMSNorm afterwards.
+extern "C" __global__ void gdn_seq2(const float* __restrict__ conv, int conv_stride, const float* __restrict__ a, const float* __restrict__ b,
+                                    float* __restrict__ S, const void* __restrict__ a_log, const void* __restrict__ dt_bias, int pwtype,
+                                    float* __restrict__ oraw, int nk, int nv, int T)
+{
+    const int dk = 128, dv = 128;
+    __shared__ float q[128], kk[128], red[8];
+    int hv = blockIdx.x, cg = blockIdx.y, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    int part = lane >> 3, col = cg * 32 + warp * 8 + (lane & 7);
+    int hk = hv / (nv / nk), kd = nk * dk;
+    float* Sh = S + (size_t) hv * dk * dv;
+    float st[32];
+#pragma unroll
+    for (int i = 0; i < 32; ++i) st[i] = Sh[(part * 32 + i) * dv + col];
+    float alog = expf(ldw(a_log, pwtype, hv)), dtb = ldw(dt_bias, pwtype, hv);
+    for (int t = 0; t < T; ++t)
+    {
+        const float* cr = conv + (size_t) t * conv_stride;
+        float qv = cr[hk * dk + tid], kv = cr[kd + hk * dk + tid];
+        float qs = qv * qv, ks = kv * kv;
+        for (int o = 16; o > 0; o >>= 1) { qs += __shfl_xor_sync(0xffffffff, qs, o); ks += __shfl_xor_sync(0xffffffff, ks, o); }
+        if (lane == 0) { red[warp] = qs; red[4 + warp] = ks; }
+        __syncthreads();
+        float qn = red[0] + red[1] + red[2] + red[3], kn = red[4] + red[5] + red[6] + red[7];
+        q[tid] = qv * rsqrtf(qn + 1e-6f) * rsqrtf((float) dk);
+        kk[tid] = kv * rsqrtf(kn + 1e-6f);
+        __syncthreads();
+        float beta = sigm(b[(size_t) t * nv + hv]);
+        float decay = expf(-alog * softplus_(a[(size_t) t * nv + hv] + dtb));
+        float mem = 0.f;
+#pragma unroll
+        for (int i = 0; i < 32; ++i) { st[i] *= decay; mem += st[i] * kk[part * 32 + i]; }
+        mem += __shfl_xor_sync(0xffffffff, mem, 8);
+        mem += __shfl_xor_sync(0xffffffff, mem, 16);
+        float delta = (cr[2 * kd + hv * dv + col] - mem) * beta;
+        float o = 0.f;
+#pragma unroll
+        for (int i = 0; i < 32; ++i) { st[i] += kk[part * 32 + i] * delta; o += st[i] * q[part * 32 + i]; }
+        o += __shfl_xor_sync(0xffffffff, o, 8);
+        o += __shfl_xor_sync(0xffffffff, o, 16);
+        if (part == 0) oraw[(size_t) t * nv * dv + hv * dv + col] = o;
+        __syncthreads();  // q / kk / red are rewritten next step
+    }
+#pragma unroll
+    for (int i = 0; i < 32; ++i) Sh[(part * 32 + i) * dv + col] = st[i];
+}
+// Gated RMSNorm of the GDN output per (row, head): out = o / rms(o) * w * sigmoid(z). Grid (T * nv), 128 threads.
+extern "C" __global__ void gdn_norm_rows(const float* __restrict__ oraw, const float* __restrict__ z, const void* __restrict__ norm_w, int pwtype,
+                                         float* __restrict__ out, float eps)
+{
+    const int dv = 128;
+    __shared__ float red[4];
+    size_t base = (size_t) blockIdx.x * dv;
+    int j = threadIdx.x, lane = j & 31, warp = j >> 5;
+    float o = oraw[base + j];
+    float ss = o * o;
+    for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffff, ss, off);
+    if (lane == 0) red[warp] = ss;
+    __syncthreads();
+    float tot = red[0] + red[1] + red[2] + red[3];
+    out[base + j] = o * rsqrtf(tot / dv + eps) * ldw(norm_w, pwtype, j) * sigm(z[base + j]);
+}
