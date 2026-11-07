@@ -13,5 +13,5 @@ source, licence and the files it appears in.
   Appears in: bespoke-infer/crates/exl3/src/lib.rs
 
 The Qwen3.8-Flash-Next MTP forward in bespoke-infer/crates/cuda (Engine::mtp_step) follows Strata
-(https://github.com/Niko1221/strata, MIT License, Copyright (c) 2026 Niko1221 and the Strata contributors),
+(https://github.com/Niko1221/Strata, MIT License, Copyright (c) 2026 Niko1221 and the Strata contributors),
 src/core/mtp.cpp: the input branches (fc_embedding, fc_hidden over the normalized 4-stream hidden state).

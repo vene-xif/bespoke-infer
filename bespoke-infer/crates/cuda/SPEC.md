@@ -56,3 +56,33 @@ Coarse: `Gpu` (context, stream, modules) and, per bundle, a `FlashNext` engine w
 | Version | Date | Change | Why |
 |---|---|---|---|
 | 1 | 2026-11-06 | initial | M0 |
+
+---
+
+## Batched decode step (speculative verify) — v0.1, 2026-11-07
+
+**Why.** MTP speculation (LOG L-007) only pays if verifying the draft — a forward over T = 1 + k tokens, k ≤ 4 —
+costs little more than one decode step. The prefill path at T = 2–5 does not: per-layer host routing syncs and
+64-row tensor-core tiles. Strata's ~2.2× decode comes from exactly this.
+
+**Interface.** `Engine::step_multi(tokens: &[u32], ngram_ids: &[Vec<u64>]) -> Vec<Vec<f32>>`: consume T tokens at
+positions pos .. pos+T-1, return T logit rows; `Engine::rollback(n)`: forget the last n positions (KV is
+positional; recurrent GDN / conv state needs a checkpoint before the verify — taken by step_multi itself and
+restored for the rejected tail by re-running the accepted prefix, or by keeping per-row states, see below).
+
+**Pieces.**
+1. Multi-row EXL3 GEMV (`batch_gemv_rows`): the v4 GEMV with T ≤ 8 input rows; each lane decodes its 8 weights
+   once and applies them to every row (weights read and decoded once). Same for the dense f16 GEMV.
+2. Row kernels from prefill: RMSNorm, HC mix / inject, conv4_seq, gdn_seq2 (T sequential steps, state in
+   registers), attn_rows2 with p0 = pos (causal within the T rows), QSA rows.
+3. MoE for T tokens without a host sync: route on the GPU, union of experts over the T rows built on the GPU
+   (residency table → slot or staging or zero-copy pinned host, as `moe_build_desc`), one descriptor batch with
+   per-(expert, row) work.
+4. GDN state for rejection: the verify keeps the state after each row (T × state per GDN layer, 36 × 48 × 64 KB
+   × T — 0.5 GB at T = 4, too much) → instead save the pre-verify state (one copy, 110 MB) and, after acceptance
+   of a < T rows, restore and re-run only the a accepted rows through the GDN/conv kernels (cheap: no weights).
+   Attention KV for rejected rows is simply overwritten later.
+5. CUDA graph per T.
+
+**Acceptance gate.** step_multi logits vs T sequential `step` calls: KL ≤ 1e-3 per row (summation order); greedy
+speculative decoding output identical to plain greedy decoding on the tune cases.
