@@ -404,7 +404,8 @@ impl<'a> Engine<'a> {
         let margin: usize = std::env::var("BESPOKE_MARGIN_MIB").ok().and_then(|v| v.parse().ok()).unwrap_or(1536);
         // MoE combine per expert chunk (no t * nr * h buffer) lets a pass cover most prompts: each non-resident expert
         // then crosses PCIe once per prompt.
-        let pass: usize = std::env::var("BESPOKE_PF_PASS").ok().and_then(|v| v.parse().ok()).unwrap_or(if margin >= 3072 { 16384 } else { 8192 });
+        let pass: usize = std::env::var("BESPOKE_PF_PASS").ok().and_then(|v| v.parse().ok()).unwrap_or(16384);
+        let _ = margin;
         if pass > 0 {
             let mut out = vec![];
             let mut i = 0;
@@ -795,6 +796,15 @@ impl<'a> Engine<'a> {
         let reserve: usize = std::env::var("BESPOKE_PF_POOL_RESERVE_MIB").ok().and_then(|v| v.parse::<usize>().ok()).map(|m| m << 20)
             .unwrap_or((400 << 20) + t * 60 * 1024);
         let pool_n = if t >= 1024 && std::env::var("BESPOKE_PF_POOL").as_deref() != Ok("0") {
+            // Memory released by stream-ordered frees (e.g. the elastic cache slots just before this prefill) stays
+            // reserved by the pool and is invisible to mem_get_info: give it back first.
+            s.synchronize()?;
+            unsafe {
+                let mut pool: cudarc::driver::sys::CUmemoryPool = std::ptr::null_mut();
+                if cudarc::driver::sys::cuDeviceGetMemPool(&mut pool, 0) == cudarc::driver::sys::CUresult::CUDA_SUCCESS {
+                    let _ = cudarc::driver::sys::cuMemPoolTrimTo(pool, 0);
+                }
+            }
             let (free, _) = cudarc::driver::result::mem_get_info()?;
             (free.saturating_sub(reserve) / self.cache.slot_bytes).min(max_missing)
         } else {
