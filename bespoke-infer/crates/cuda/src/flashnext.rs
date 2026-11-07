@@ -466,6 +466,9 @@ pub struct Engine<'a> {
     pub(crate) pred_idx: CudaSlice<i32>,
     pred_w: CudaSlice<f32>,
     pub pred_stats: [u64; 4],
+    /// Routing history (last 4 tokens per main layer) and (Σ union size over 5 consecutive tokens, windows).
+    route_hist: std::collections::VecDeque<Vec<i32>>,
+    pub union_stats: [u64; 2],
     pub(crate) route_w: CudaSlice<f32>,
     /// Staging for misses: slots in VRAM, a per-token counter, and per-(layer, rank) records (slot / -1 / -2).
     pub(crate) stage: CudaSlice<u8>,
@@ -867,6 +870,8 @@ impl<'a> Engine<'a> {
             pred_idx,
             pred_w,
             pred_stats: [0; 4],
+            route_hist: Default::default(),
+            union_stats: [0; 2],
             route_w,
             stage,
             n_stage,
@@ -1311,6 +1316,20 @@ impl<'a> Engine<'a> {
             r.clear();
         }
         if std::env::var("BESPOKE_PREFETCH_EVAL").is_ok() {
+            // Expert union over the last 5 tokens, per main layer (how much a 5-row verify could share).
+            let cur: Vec<i32> = routes_flat[..c.num_hidden_layers * nr].to_vec();
+            if self.route_hist.len() == 4 {
+                for l in 0..c.num_hidden_layers {
+                    let mut u: std::collections::HashSet<i32> = cur[l * nr..(l + 1) * nr].iter().copied().collect();
+                    for h in &self.route_hist {
+                        u.extend(h[l * nr..(l + 1) * nr].iter().copied());
+                    }
+                    self.union_stats[0] += u.len() as u64;
+                    self.union_stats[1] += 1;
+                }
+                self.route_hist.pop_front();
+            }
+            self.route_hist.push_back(cur);
             let pred = s.clone_dtoh(&self.pred_idx)?;
             let ne = c.num_experts;
             for l in 1..c.num_hidden_layers {
