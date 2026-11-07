@@ -846,6 +846,10 @@ impl<'a> Engine<'a> {
                 t_mix += tl.elapsed().as_secs_f64();
             }
             let tm0 = std::time::Instant::now();
+            if std::env::var("BESPOKE_PF_POOL_SYNC").is_ok() {
+                self.copy.synchronize()?;
+                s.synchronize()?;
+            }
             let out = self.moe_rows(l, &mixed_all, t)?;
             self.pf_pool = None;
             self.inject_rows(&mut hs, &out, &inj_all, t)?;
