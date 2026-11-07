@@ -2128,3 +2128,142 @@ extern "C" __global__ void moe_combine_rows2(const float* __restrict__ y, const 
     for (int e = 0; e < nr; ++e) acc += w[r * nr + e] * yr[(size_t) e * n + i];
     out[idx] = acc + sigm(g[r]) * yr[(size_t) nr * n + i];
 }
+
+// v9: v6 with the bit width as a template parameter. A lane's 8 windows then sit at compile-time offsets from its first
+// window, so one funnel-shifted word triple (D, E, F) replaces the per-window runtime select + 64-bit shift. x is staged
+// in shared memory as half2 pairs (the same rounding v4 does per tile). NW warps per block. Bit-identical to v4.
+__device__ __host__ constexpr int rel_bit(int i, int ka, int half_k)
+{
+    return half_k ? ((i & 1) ? ((i + 1) >> 1) * (2 * ka + 1) - ka : (i >> 1) * (2 * ka + 1)) : i * ka;
+}
+
+template <int O>
+__device__ __forceinline__ uint32_t win16(uint32_t D, uint32_t E, uint32_t F)
+{
+    constexpr int q = O / 32, r = O % 32;
+    uint32_t hi = q == 0 ? D : (q == 1 ? E : F);
+    uint32_t lo = q == 0 ? E : F;
+    if (r + 16 <= 32) return (hi << r) >> 16;
+    return __funnelshift_l(lo, hi, r) >> 16;
+}
+
+template <int KA, int HALF, int NW>
+__device__ __forceinline__ void gemv9_body(const Exl3Desc& d, const half2* __restrict__ sxh, float* red, int nt, int kt0, int kt1,
+                                           float* __restrict__ out)
+{
+    int tiles_n = d.n / 16;
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    constexpr int words = HALF ? (2 * KA + 1) * 8 : KA * 16;
+    constexpr int nwords = words >> 1, total = words * 16;
+    int s_first = end_bit(lane * 8, KA, HALF) - 16 + total;
+    int w_first = s_first >> 5, st0 = s_first & 31;
+    int wi0 = w_first % nwords, wi1 = (w_first + 1) % nwords, wi2 = (w_first + 2) % nwords;
+    int q = lane & 3;
+    float acc0 = 0.f, acc1 = 0.f;
+    const uint32_t* base = (const uint32_t*) d.trellis;
+    int kt = kt0 + warp;
+    uint32_t n0 = 0, n1 = 0, m0 = 0, m1 = 0;
+    if (kt < kt1)
+    {
+        const uint32_t* tp = base + ((size_t) kt * tiles_n + nt) * nwords;
+        n0 = lane < nwords ? tp[lane] : 0u;
+        n1 = lane + 32 < nwords ? tp[lane + 32] : 0u;
+    }
+    if (kt + NW < kt1)
+    {
+        const uint32_t* tp = base + ((size_t) (kt + NW) * tiles_n + nt) * nwords;
+        m0 = lane < nwords ? tp[lane] : 0u;
+        m1 = lane + 32 < nwords ? tp[lane + 32] : 0u;
+    }
+    for (; kt < kt1; kt += NW)
+    {
+        uint32_t w0 = n0, w1 = n1;
+        n0 = m0; n1 = m1;
+        int kn = kt + 2 * NW;
+        if (kn < kt1)
+        {
+            const uint32_t* tp = base + ((size_t) kn * tiles_n + nt) * nwords;
+            m0 = lane < nwords ? tp[lane] : 0u;
+            m1 = lane + 32 < nwords ? tp[lane + 32] : 0u;
+        }
+        uint32_t A, B, C;
+        if (nwords > 32)
+        {
+            uint32_t a0 = __shfl_sync(0xffffffff, w0, wi0 & 31), a1 = __shfl_sync(0xffffffff, w1, wi0 & 31);
+            uint32_t b0 = __shfl_sync(0xffffffff, w0, wi1 & 31), b1 = __shfl_sync(0xffffffff, w1, wi1 & 31);
+            uint32_t c0 = __shfl_sync(0xffffffff, w0, wi2 & 31), c1 = __shfl_sync(0xffffffff, w1, wi2 & 31);
+            A = wi0 >= 32 ? a1 : a0; B = wi1 >= 32 ? b1 : b0; C = wi2 >= 32 ? c1 : c0;
+        }
+        else
+        {
+            A = __shfl_sync(0xffffffff, w0, wi0);
+            B = __shfl_sync(0xffffffff, w0, wi1);
+            C = __shfl_sync(0xffffffff, w0, wi2);
+        }
+        uint32_t D = __funnelshift_l(B, A, st0), E = __funnelshift_l(C, B, st0), F = C << st0;
+        half2 x01 = sxh[(kt - kt0) * 8 + q], x89 = sxh[(kt - kt0) * 8 + 4 + q];
+        half2 h0 = __hmul2(decode_mul1_2(win16<rel_bit(0, KA, HALF)>(D, E, F), win16<rel_bit(1, KA, HALF)>(D, E, F)), x01);
+        h0 = __hfma2(decode_mul1_2(win16<rel_bit(2, KA, HALF)>(D, E, F), win16<rel_bit(3, KA, HALF)>(D, E, F)), x89, h0);
+        half2 h1 = __hmul2(decode_mul1_2(win16<rel_bit(4, KA, HALF)>(D, E, F), win16<rel_bit(5, KA, HALF)>(D, E, F)), x01);
+        h1 = __hfma2(decode_mul1_2(win16<rel_bit(6, KA, HALF)>(D, E, F), win16<rel_bit(7, KA, HALF)>(D, E, F)), x89, h1);
+        float2 f0 = __half22float2(h0), f1 = __half22float2(h1);
+        acc0 += f0.x + f0.y;
+        acc1 += f1.x + f1.y;
+    }
+    acc0 += __shfl_xor_sync(0xffffffff, acc0, 1);
+    acc0 += __shfl_xor_sync(0xffffffff, acc0, 2);
+    acc1 += __shfl_xor_sync(0xffffffff, acc1, 1);
+    acc1 += __shfl_xor_sync(0xffffffff, acc1, 2);
+    if ((lane & 3) == 0)
+    {
+        int c = lane >> 2;
+        red[warp * 16 + c] = acc0;
+        red[warp * 16 + c + 8] = acc1;
+    }
+    __syncthreads();
+    if (threadIdx.x < 16)
+    {
+        float s = 0.f;
+#pragma unroll
+        for (int w = 0; w < NW; ++w) s += red[w * 16 + threadIdx.x];
+        out[nt * 16 + threadIdx.x] = s;
+    }
+}
+
+template <int NW>
+__device__ __forceinline__ void gemv9(const Exl3Desc* __restrict__ desc, const float* __restrict__ xr, int xr_stride,
+                                      float* __restrict__ part, int part_stride, int splits, int phase)
+{
+    extern __shared__ float sx[];
+    __shared__ float red[NW * 16];
+    int j = blockIdx.y, nt = blockIdx.x, split = blockIdx.z;
+    const Exl3Desc d = desc[j];
+    int tiles_n = d.n / 16, tiles_k = d.k / 16;
+    if (nt >= tiles_n || (phase >= 0 && d.phase != phase)) return;
+    int kt0 = tiles_k * split / splits, kt1 = tiles_k * (split + 1) / splits;
+    half2* sxh = (half2*) sx;
+    const float* xj = xr + (size_t) j * xr_stride + kt0 * 16;
+    for (int i = threadIdx.x; i < (kt1 - kt0) * 8; i += blockDim.x) sxh[i] = __floats2half2_rn(xj[2 * i], xj[2 * i + 1]);
+    __syncthreads();
+    float* out = part + ((size_t) j * splits + split) * part_stride;
+    switch (d.half_k * 16 + d.ka)
+    {
+#define G9(KA, H) case H * 16 + KA: gemv9_body<KA, H, NW>(d, sxh, red, nt, kt0, kt1, out); break;
+        G9(1, 0) G9(2, 0) G9(3, 0) G9(4, 0) G9(5, 0) G9(6, 0) G9(7, 0) G9(8, 0)
+        G9(1, 1) G9(2, 1) G9(3, 1) G9(4, 1) G9(5, 1) G9(6, 1) G9(7, 1)
+#undef G9
+    }
+}
+
+extern "C" __global__ void batch_gemv9(const Exl3Desc* __restrict__ desc, const float* __restrict__ xr, int xr_stride,
+                                       float* __restrict__ part, int part_stride, int splits, int phase)
+{
+    gemv9<4>(desc, xr, xr_stride, part, part_stride, splits, phase);
+}
+
+extern "C" __global__ void __launch_bounds__(256) batch_gemv9w(const Exl3Desc* __restrict__ desc, const float* __restrict__ xr,
+                                                              int xr_stride, float* __restrict__ part, int part_stride, int splits,
+                                                              int phase)
+{
+    gemv9<8>(desc, xr, xr_stride, part, part_stride, splits, phase);
+}

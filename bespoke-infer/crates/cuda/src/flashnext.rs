@@ -779,6 +779,8 @@ impl<'a> Engine<'a> {
             b_gemv: f(match std::env::var("BESPOKE_GEMV").as_deref() {
                 Ok("3") => "batch_gemv3",
                 Ok("5") => "batch_gemv5",
+                Ok("9") => "batch_gemv9",
+                Ok("9w") => "batch_gemv9w",
                 _ => "batch_gemv4",
             })?,
             b_rot_out: f("batch_rot_out")?,
@@ -1067,7 +1069,8 @@ impl<'a> Engine<'a> {
         let smem = (blocks_k.div_ceil(splits as usize) * 128 * 4) as u32;
         let mut b = s.launch_builder(&self.k.b_gemv_f);
         b.arg(descs).arg(x).arg(&xs).arg(&xd).arg(part).arg(&ni).arg(&splits).arg(&phase);
-        let cfg = LaunchConfig { grid_dim: ((n / 16) as u32, count as u32, splits as u32), block_dim: (128, 1, 1), shared_mem_bytes: smem };
+        let threads = if std::env::var("BESPOKE_GEMV").as_deref() == Ok("9w") { 256 } else { 128 };
+        let cfg = LaunchConfig { grid_dim: ((n / 16) as u32, count as u32, splits as u32), block_dim: (threads, 1, 1), shared_mem_bytes: smem };
         unsafe { b.launch(cfg)? };
         Ok(())
     }
@@ -1095,7 +1098,8 @@ impl<'a> Engine<'a> {
         let smem = ((k / 16).div_ceil(splits as usize) * 16 * 4) as u32;
         let mut b = s.launch_builder(&self.k.b_gemv);
         b.arg(descs).arg(xr).arg(&ki).arg(part).arg(&ni).arg(&splits).arg(&phase);
-        let cfg = LaunchConfig { grid_dim: ((n / 16) as u32, count as u32, splits as u32), block_dim: (128, 1, 1), shared_mem_bytes: smem };
+        let threads = if std::env::var("BESPOKE_GEMV").as_deref() == Ok("9w") { 256 } else { 128 };
+        let cfg = LaunchConfig { grid_dim: ((n / 16) as u32, count as u32, splits as u32), block_dim: (threads, 1, 1), shared_mem_bytes: smem };
         unsafe { b.launch(cfg)? };
         Ok(())
     }
