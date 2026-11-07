@@ -551,23 +551,34 @@ impl<'a> Engine<'a> {
         let mut slot_of = vec![0i32; a_total]; // (token, rank) -> assignment row
         let mut yd = tmp::<f32>(&s, a_total * h)?;
         let mut row = 0usize;
+        // Staged experts go through two halves of the staging pool: the copy stream fills one half while the compute
+        // stream works on the other (events both ways), so PCIe copies overlap compute.
+        let half_slots = (self.n_stage / 2).max(1);
         let mut chunks: Vec<(Vec<usize>, bool)> = vec![(resident, false)];
-        for ch in missing.chunks(self.n_stage.max(1)) {
+        for ch in missing.chunks(half_slots) {
             chunks.push((ch.to_vec(), true));
         }
         let sz = std::mem::size_of::<Desc>();
+        let mut done: [Option<cudarc::driver::CudaEvent>; 2] = [None, None];
+        let mut k_staged = 0usize;
         for (experts, staged) in chunks {
             if experts.is_empty() {
                 continue;
+            }
+            let half = k_staged % 2;
+            if staged {
+                if let Some(ev) = &done[half] {
+                    self.copy.wait(ev)?;
+                }
             }
             // Descriptors: [gate | up | down] x experts, re-based to their VRAM location.
             let mut descs: Vec<Desc> = vec![Desc::default(); 3 * experts.len()];
             for (ei, &e) in experts.iter().enumerate() {
                 let (off, len) = self.store.ranges[l][e];
                 let to = if staged {
-                    let dst = self.stage.device_ptr(&s).0 + (ei * self.cache.slot_bytes) as u64;
+                    let dst = self.stage.device_ptr(&s).0 + ((half * half_slots + ei) * self.cache.slot_bytes) as u64;
                     let src = unsafe { self.store.host.add(off) } as *const std::ffi::c_void;
-                    let r = unsafe { cudarc::driver::sys::cuMemcpyHtoDAsync_v2(dst, src, len, s.cu_stream()) };
+                    let r = unsafe { cudarc::driver::sys::cuMemcpyHtoDAsync_v2(dst, src, len, self.copy.cu_stream()) };
                     ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "prefill expert copy: {r:?}");
                     dst
                 } else {
@@ -581,6 +592,10 @@ impl<'a> Engine<'a> {
                     d.svh = d.svh - from + to;
                     descs[pi * experts.len() + ei] = d;
                 }
+            }
+            if staged {
+                let copied = self.copy.record_event(None)?;
+                s.wait(&copied)?;
             }
             // Rows of this chunk.
             let r0 = row;
@@ -663,8 +678,16 @@ impl<'a> Engine<'a> {
                 b.arg(&mut ydv).arg(&hi).arg(&dev_descs).arg(&dd_d);
                 unsafe { b.launch(g2(h / 128, na, 128, 0))? };
             }
+            if staged {
+                // This half's weights are no longer read once the compute stream gets here.
+                done[half] = Some(s.record_event(None)?);
+                k_staged += 1;
+            }
             let _ = sz;
         }
+        // The next layer's copies must not overwrite staging still being read by this layer.
+        let tail = s.record_event(None)?;
+        self.copy.wait(&tail)?;
         ensure!(row == a_total, "MoE prefill: {row} assignment rows, expected {a_total}");
         // Shared expert over all rows, its gate, and the deterministic combine.
         let sg = self.exl3_rows(&format!("{p}.shared_expert.gate_proj"), x, t)?;
