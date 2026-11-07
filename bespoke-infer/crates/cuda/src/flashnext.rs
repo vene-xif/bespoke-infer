@@ -83,10 +83,12 @@ impl ExpertStore {
         let projs = ["gate_proj", "up_proj", "down_proj"];
         // Layout pass.
         let mut items = vec![]; // (layer, expert, proj, name)
-        for l in 0..cfg.num_hidden_layers {
+        let nlx = n_layers_x(ck, cfg);
+        for l in 0..nlx {
+            let ln = layer_name(cfg, l);
             for e in 0..cfg.num_experts {
                 for (pi, pn) in projs.iter().enumerate() {
-                    items.push((l, e, pi, format!("{P}.layers.{l}.mlp.experts.{e}.{pn}")));
+                    items.push((l, e, pi, format!("{ln}.mlp.experts.{e}.{pn}")));
                 }
             }
         }
@@ -132,7 +134,7 @@ impl ExpertStore {
             }
             Ok(())
         })?;
-        let mut descs = vec![vec![[Desc::default(); 3]; cfg.num_experts]; cfg.num_hidden_layers];
+        let mut descs = vec![vec![[Desc::default(); 3]; cfg.num_experts]; nlx];
         for ((l, e, pi, name), &(t, su, sv)) in items.iter().zip(&offs) {
             let lin = ck.exl3(name)?;
             let (ka, half_k) = bits_args(lin.bits);
@@ -150,9 +152,9 @@ impl ExpertStore {
                 pad: 0,
             };
         }
-        let mut ranges = vec![vec![(0usize, 0usize); cfg.num_experts]; cfg.num_hidden_layers];
+        let mut ranges = vec![vec![(0usize, 0usize); cfg.num_experts]; nlx];
         let mut max_expert_bytes = 0;
-        for l in 0..cfg.num_hidden_layers {
+        for l in 0..nlx {
             for e in 0..cfg.num_experts {
                 let i = (l * cfg.num_experts + e) * 3;
                 let start = offs[i].0;
@@ -388,6 +390,26 @@ pub(crate) struct LayerState {
     pub(crate) block_keys: Option<CudaSlice<f32>>,
 }
 
+/// MTP layer on (BESPOKE_MTP=1 and the checkpoint has one): it becomes layer index `num_hidden_layers`.
+pub fn mtp_enabled(ck: &Checkpoint, cfg: &Config) -> bool {
+    std::env::var("BESPOKE_MTP").is_ok_and(|v| v == "1") && ck.contains("mtp.fc_hidden.trellis") && cfg.num_hidden_layers > 0
+}
+
+/// Layers with weights in the engine: the main stack, plus the MTP layer when enabled.
+pub fn n_layers_x(ck: &Checkpoint, cfg: &Config) -> usize {
+    cfg.num_hidden_layers + mtp_enabled(ck, cfg) as usize
+}
+
+/// Tensor prefix of layer `l` (the MTP layer is `mtp.layers.0`).
+pub fn layer_name(cfg: &Config, l: usize) -> String {
+    if l < cfg.num_hidden_layers { format!("{P}.layers.{l}") } else { "mtp.layers.0".to_string() }
+}
+
+/// Whether layer `l` is full attention (the MTP layer is).
+pub fn is_attn(cfg: &Config, l: usize) -> bool {
+    l >= cfg.num_hidden_layers || cfg.layer_types[l] == "full_attention"
+}
+
 /// Debug: only the first `BESPOKE_LAYERS` layers (decode and prefill alike), for bisecting a mismatch.
 pub(crate) fn debug_layers(n: usize) -> usize {
     std::env::var("BESPOKE_LAYERS").ok().and_then(|v| v.parse().ok()).map_or(n, |m: usize| m.min(n))
@@ -439,6 +461,8 @@ pub struct Engine<'a> {
     ng_host: *mut f32,
     ng_dev: CudaSlice<f32>,
     logits_dev: CudaSlice<f32>,
+    /// The last decode step's final 4-stream hidden state (input of the MTP layer).
+    pub(crate) last_hs: CudaSlice<f32>,
     /// Captured decode steps: [dense attention, QSA attention].
     graphs: [Option<cudarc::driver::CudaGraph>; 2],
     pub(crate) layers: Vec<LayerState>,
@@ -550,7 +574,7 @@ impl<'a> Engine<'a> {
         let mut names: Vec<String> = ck.names().cloned().collect();
         names.sort();
         for name in &names {
-            if name.contains(".mlp.experts.") || name == &format!("{P}.embed_tokens.weight") || name.contains(".visual.") || name.contains("mtp") {
+            if name.contains(".mlp.experts.") || name == &format!("{P}.embed_tokens.weight") || name.contains(".visual.") || (name.starts_with("mtp") && !mtp_enabled(ck, &cfg)) {
                 continue;
             }
             if let Some(prefix) = name.strip_suffix(".trellis") {
@@ -570,8 +594,9 @@ impl<'a> Engine<'a> {
             dense.insert(name.clone(), Dense { data: s.clone_htod(&data)?, wtype, shape });
         }
         let mut layers = vec![];
-        for l in 0..cfg.num_hidden_layers {
-            let attn = cfg.layer_types[l] == "full_attention";
+        let nlx = n_layers_x(ck, &cfg);
+        for l in 0..nlx {
+            let attn = is_attn(&cfg, l);
             let ch = 2 * cfg.linear_num_key_heads * cfg.linear_key_head_dim + cfg.linear_num_value_heads * cfg.linear_value_head_dim;
             let kv = max_ctx * cfg.num_key_value_heads * cfg.head_dim;
             layers.push(LayerState {
@@ -604,8 +629,8 @@ impl<'a> Engine<'a> {
         let exl3_idx: HashMap<String, usize> = names.iter().enumerate().map(|(i, n)| ((*n).clone(), i)).collect();
         let exl3_desc = s.clone_htod(&desc_bytes(&all))?;
         let moe_slot = MOE_SLOT_DESCS * std::mem::size_of::<Desc>();
-        let moe_dev = s.alloc_zeros::<u8>(moe_slot * cfg.num_hidden_layers)?;
-        let (nl, ne) = (cfg.num_hidden_layers, cfg.num_experts);
+        let moe_dev = s.alloc_zeros::<u8>(moe_slot * nlx)?;
+        let (nl, ne) = (nlx, cfg.num_experts);
         let sdesc: Vec<Desc> = store.descs.iter().flatten().flat_map(|d| d.iter().copied()).collect();
         let sdesc_dev = s.clone_htod(&desc_bytes(&sdesc))?;
         let ranges: Vec<u64> = store.ranges.iter().flatten().map(|r| r.0 as u64).collect();
@@ -613,7 +638,7 @@ impl<'a> Engine<'a> {
         let mut shared = vec![];
         for l in 0..nl {
             for pn in ["gate_proj", "up_proj", "down_proj"] {
-                let n = format!("{P}.layers.{l}.mlp.shared_expert.{pn}");
+                let n = format!("{}.mlp.shared_expert.{pn}", layer_name(&cfg, l));
                 shared.push(desc_of(gpu, exl3.get(&n).ok_or_else(|| anyhow!("{n} not loaded"))?));
             }
         }
@@ -639,6 +664,7 @@ impl<'a> Engine<'a> {
         let emb_dev = s.alloc_zeros::<f32>(cfg.hc_count * cfg.hidden_size)?;
         let ng_dev = s.alloc_zeros::<f32>(cfg.ple_embed_dim)?;
         let logits_dev = s.alloc_zeros::<f32>(cfg.vocab_size)?;
+        let last_hs = s.alloc_zeros::<f32>(cfg.hc_count * cfg.hidden_size)?;
         Ok(Engine {
             prm_dev,
             prm_host,
@@ -647,6 +673,7 @@ impl<'a> Engine<'a> {
             ng_host,
             ng_dev,
             logits_dev,
+            last_hs,
             graphs: [None, None],
             prefill_k: Some(crate::prefill::PrefillKernels::load(&gpu.ctx)?),
             pf_want: None,
@@ -904,12 +931,16 @@ impl<'a> Engine<'a> {
         // Between tokens: routing record -> cache admissions (async copies) -> residency table for the next token.
         let nr = c.num_experts_per_tok;
         let routes_flat = s.clone_dtoh(&self.route_idx)?;
-        let routes: Vec<Vec<i32>> = routes_flat.chunks(nr).map(|c| c.to_vec()).collect();
+        let mut routes: Vec<Vec<i32>> = routes_flat.chunks(nr).map(|c| c.to_vec()).collect();
+        // The MTP layer (if any) did not run in this step: its routing slot is stale.
+        for r in routes.iter_mut().skip(c.num_hidden_layers) {
+            r.clear();
+        }
         let recs = s.clone_dtoh(&self.stage_rec)?;
         let staged: HashMap<(usize, usize), usize> = recs
             .iter()
             .enumerate()
-            .filter(|(_, r)| **r >= 0)
+            .filter(|(i, r)| **r >= 0 && i / nr < c.num_hidden_layers)
             .map(|(i, r)| ((i / nr, routes_flat[i] as usize), *r as usize))
             .collect();
         use cudarc::driver::DevicePtr;
@@ -1025,15 +1056,85 @@ impl<'a> Engine<'a> {
             self.inject(&mut hs, &out, inj.as_ref().unwrap())?;
             self.mark("moe")?;
         }
+        s.memcpy_dtod(&hs, &mut self.last_hs)?;
         let (mixed, _) = self.gated_residual(&format!("{P}.hyper_connection_mixer"), &hs, false)?;
         let logits = self.lin("lm_head", &mixed)?;
         s.memcpy_dtod(&logits, &mut self.logits_dev)?;
         Ok(())
     }
 
+    /// MTP draft after a decode step: from the step's final hidden state and the next token (the one just sampled,
+    /// at position pos), logits for the token after it. The MTP layer appends its own K/V at the step's position.
+    pub fn mtp_step(&mut self, next_token: u32) -> Result<Vec<f32>> {
+        let c = self.cfg.clone();
+        let lm = c.num_hidden_layers;
+        ensure!(self.layers.len() > lm, "MTP layer not loaded (BESPOKE_MTP=1)");
+        ensure!(self.pos > 0, "MTP needs a decode step first");
+        let (h, hc) = (c.hidden_size, c.hc_count);
+        let s = self.gpu.stream.clone();
+        let p = self.pos - 1;
+        // Per-position scalars for the MTP layer's attention (same rules as the step at p).
+        let ratio = c.indexer_compress_ratio;
+        let n_vis = p + 1;
+        let dense = n_vis <= c.indexer_budget;
+        let nb = n_vis / ratio;
+        let n_sel = if dense { n_vis } else { c.indexer_budget + (n_vis - nb * ratio) };
+        let prm = [p as i32, n_vis as i32, n_sel as i32, nb as i32, n_sel.div_ceil(64) as i32, 0, 0, 0];
+        s.memcpy_htod(&prm[..], &mut self.prm_dev.slice_mut(0..8))?;
+        let saved_pos = self.pos;
+        self.pos = p;
+        let r = (|| -> Result<Vec<f32>> {
+            let emb = self.ck.row_f32(&format!("{P}.embed_tokens.weight"), next_token as usize)?;
+            let e = s.clone_htod(&emb)?;
+            let en = self.rmsnorm(&e, "mtp.pre_fc_norm_embedding.weight", h, 1)?;
+            let e2 = self.lin("mtp.fc_embedding", &en)?;
+            let hn = self.rmsnorm(&self.last_hs, "mtp.pre_fc_norm_hidden.weight", hc * h, 1)?;
+            let mut rs = tmp::<f32>(&s, hc * h)?;
+            let add = self.k_add();
+            let hi = h as i32;
+            for st in 0..hc {
+                let mut xs = tmp::<f32>(&s, h)?;
+                s.memcpy_dtod(&hn.slice(st * h..(st + 1) * h), &mut xs)?;
+                let mut y = self.lin("mtp.fc_hidden", &xs)?;
+                {
+                    let mut b = s.launch_builder(&add);
+                    b.arg(&mut y).arg(&e2).arg(&hi);
+                    unsafe { b.launch(cfg1(h, 256))? };
+                }
+                s.memcpy_dtod(&y, &mut rs.slice_mut(st * h..(st + 1) * h))?;
+            }
+            let (mixed, inj) = self.gated_residual("mtp.layers.0.attn_hyper_connection", &rs, true)?;
+            let out = self.attention(lm, &mixed)?;
+            self.inject(&mut rs, &out, inj.as_ref().unwrap())?;
+            let (mixed, inj) = self.gated_residual("mtp.layers.0.mlp_hyper_connection", &rs, true)?;
+            let out = self.moe(lm, &mixed)?;
+            self.inject(&mut rs, &out, inj.as_ref().unwrap())?;
+            let (mixed, _) = self.gated_residual("mtp.hyper_connection_mixer", &rs, false)?;
+            let lg = self.lin("lm_head", &mixed)?;
+            Ok(s.clone_dtoh(&lg)?)
+        })();
+        self.pos = saved_pos;
+        let logits = r?;
+        // Expert cache bookkeeping for the MTP layer only.
+        let nr = c.num_experts_per_tok;
+        let routes_flat = s.clone_dtoh(&self.route_idx)?;
+        let recs = s.clone_dtoh(&self.stage_rec)?;
+        let mut routes: Vec<Vec<i32>> = vec![vec![]; self.layers.len()];
+        routes[lm] = routes_flat[lm * nr..(lm + 1) * nr].to_vec();
+        let staged: HashMap<(usize, usize), usize> = (0..nr)
+            .filter(|&j| recs[lm * nr + j] >= 0)
+            .map(|j| ((lm, routes_flat[lm * nr + j] as usize), recs[lm * nr + j] as usize))
+            .collect();
+        use cudarc::driver::DevicePtr;
+        let stage_dev = self.stage.device_ptr(&s).0;
+        self.cache.update(self.gpu, self.store, &routes, self.pos, &mut self.resid_host, &staged, stage_dev)?;
+        s.memcpy_htod(&self.resid_host, &mut self.resid_dev)?;
+        Ok(logits)
+    }
+
     fn attention(&mut self, l: usize, x: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
         let c = self.cfg.clone();
-        let p = format!("{P}.layers.{l}.self_attn");
+        let p = format!("{}.self_attn", layer_name(&c, l));
         let s = self.gpu.stream.clone();
         let (nh, nkv, hd) = (c.num_attention_heads, c.num_key_value_heads, c.head_dim);
         let rot = (hd as f64 * c.rope_parameters.partial_rotary_factor) as i32;
@@ -1121,7 +1222,7 @@ impl<'a> Engine<'a> {
 
     fn moe(&mut self, l: usize, x: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
         let c = self.cfg.clone();
-        let p = format!("{P}.layers.{l}.mlp");
+        let p = format!("{}.mlp", layer_name(&c, l));
         let s = self.gpu.stream.clone();
         let nr = c.num_experts_per_tok;
         let ne = nr + 1;

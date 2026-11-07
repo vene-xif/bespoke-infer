@@ -64,6 +64,22 @@ enum Cmd {
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         thinking: bool,
     },
+    /// MTP draft quality, teacher-forced: at each position the draft for t+2 (from the step's hidden state and the
+    /// true token t+1) vs the main model's own argmax at t+2 (greedy acceptance) and vs the text.
+    #[cfg(feature = "cuda")]
+    GpuMtpEval {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        ngram: PathBuf,
+        #[arg(long)]
+        inputs: PathBuf,
+        #[arg(long, value_delimiter = ',')]
+        cases: Vec<String>,
+        /// Score at most this many positions per case.
+        #[arg(long, default_value_t = 512)]
+        max: usize,
+    },
     /// Prefill primitives vs the decode path on random rows (needs `--features cuda`).
     #[cfg(feature = "cuda")]
     GpuSelftest {
@@ -312,6 +328,56 @@ fn main() -> Result<()> {
         Cmd::CudaCheck { model, tensors } => cuda_check(model, tensors),
         #[cfg(feature = "cuda")]
         Cmd::Serve { model, ngram, addr, name, ctx, max_tokens, thinking } => serve(model, ngram, addr, name, ctx, max_tokens, thinking),
+        #[cfg(feature = "cuda")]
+        Cmd::GpuMtpEval { model, ngram, inputs, cases, max } => {
+            use bespoke_model::flashnext::{ngram_rows, Config, NgramTable};
+            let ck = bespoke_model::Checkpoint::open(&model)?;
+            let cfg = Config::load(&model)?;
+            let gpu = bespoke_cuda::Gpu::new(0)?;
+            let store = bespoke_cuda::flashnext::ExpertStore::build(&ck, &cfg)?;
+            let inputs = Inputs::open(&inputs)?;
+            let max_len = cases.iter().filter_map(|id| inputs.cases.get(id)).map(|c| c.token_ids.len()).max().unwrap_or(1);
+            let mut eng = bespoke_cuda::flashnext::Engine::new(&gpu, &ck, &store, cfg.clone(), NgramTable::open(&ngram)?, max_len + 8, usize::MAX)?;
+            let argmax = |l: &[f32]| l.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |b, (i, &v)| if v > b.1 { (i, v) } else { b }).0 as u32;
+            let (mut tot, mut acc_model, mut acc_text) = (0usize, 0usize, 0usize);
+            for id in &cases {
+                let case = inputs.cases.get(id).ok_or_else(|| anyhow::anyhow!("case {id} not in inputs"))?;
+                eng.reset()?;
+                let toks = &case.token_ids;
+                let rows = ngram_rows(&cfg, &eng.ngram, toks);
+                let n = toks.len().min(max + 2);
+                let mut draft: Option<u32> = None;
+                let (mut t_main, mut t_mtp) = (0f64, 0f64);
+                let (mut ct, mut cm, mut cx) = (0usize, 0usize, 0usize);
+                for p in 0..n - 1 {
+                    let t0 = std::time::Instant::now();
+                    let lg = eng.step(toks[p], &rows[p])?;
+                    t_main += t0.elapsed().as_secs_f64();
+                    let a = argmax(&lg); // main model's prediction for p+1
+                    if let Some(d) = draft.take() {
+                        ct += 1;
+                        cm += (d == a) as usize;
+                        cx += (d == toks[p + 1]) as usize;
+                    }
+                    let t1 = std::time::Instant::now();
+                    let ml = eng.mtp_step(toks[p + 1])?; // draft for p+2
+                    t_mtp += t1.elapsed().as_secs_f64();
+                    draft = Some(argmax(&ml));
+                }
+                eprintln!(
+                    "[{id}] {ct} drafts: acceptance vs model argmax {:.3}, vs text {:.3}; main {:.1} ms, MTP {:.1} ms per step",
+                    cm as f64 / ct.max(1) as f64,
+                    cx as f64 / ct.max(1) as f64,
+                    t_main * 1e3 / (n - 1) as f64,
+                    t_mtp * 1e3 / (n - 1) as f64
+                );
+                tot += ct;
+                acc_model += cm;
+                acc_text += cx;
+            }
+            println!("all: {tot} drafts, acceptance vs model argmax {:.3}, vs text {:.3}", acc_model as f64 / tot.max(1) as f64, acc_text as f64 / tot.max(1) as f64);
+            Ok(())
+        }
         #[cfg(feature = "cuda")]
         Cmd::GpuSelftest { model, ngram } => {
             let ck = bespoke_model::Checkpoint::open(&model)?;
