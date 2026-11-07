@@ -118,6 +118,22 @@ pub struct SageEngine<'a> {
     resident: Vec<Vec<bool>>,
 }
 
+/// "tag.suffix" as a &'static str, interned (profiling labels only).
+fn leak_tag(tag: &str, suffix: &str) -> &'static str {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    static TAGS: Mutex<Option<HashMap<String, &'static str>>> = Mutex::new(None);
+    let key = format!("{tag}.{suffix}");
+    let mut g = TAGS.lock().unwrap();
+    let m = g.get_or_insert_with(HashMap::new);
+    if let Some(s) = m.get(&key) {
+        return s;
+    }
+    let s: &'static str = Box::leak(key.clone().into_boxed_str());
+    m.insert(key, s);
+    s
+}
+
 fn desc_bytes(trellis: u64, suh: u64, svh: u64, lin: &Linear, xrow: i32, yrow: i32) -> [u8; DESC_BYTES] {
     let (ka, half_k) = match lin.bits {
         Bits::Int(k) => (k as i32, 0),
@@ -151,7 +167,7 @@ impl<'a> SageEngine<'a> {
         let p = |name: &'static str, spv: &[u8], push: u32| vk.pipe(name, spv, push, SG);
         let pipes = Pipes {
             rot_in: p("rot_in", spirv::EXL3_ROT_IN, 64)?,
-            gemv: p("gemv", spirv::EXL3_GEMV3, 40)?,
+            gemv: p("gemv", spirv::EXL3_GEMV5, 40)?,
             rot_out: p("rot_out", spirv::EXL3_ROT_OUT, 48)?,
             rmsnorm: p("rmsnorm", spirv::RMSNORM, 48)?,
             dense: p("dense", spirv::DENSE_GEMV, 32)?,
@@ -364,7 +380,11 @@ impl<'a> SageEngine<'a> {
     /// Batched EXL3: rotate inputs (optionally normalizing), mat-vec, rotate outputs into the epilogue.
     fn exl3(&mut self, tag: &'static str, b: Batch, inp: In, out: Out) {
         let eps = self.cfg.rms_norm_eps as f32;
+        let (tag_in, tag_out) = if self.rec.profiling() { (leak_tag(tag, "in"), leak_tag(tag, "out")) } else { ("", "") };
         let (v, pp, r) = (&self.vk, &self.pipes, &mut self.rec);
+        if r.profiling() {
+            r.tag = Some(tag_in);
+        }
         let (nw, xn, norm) = match inp.norm {
             Some((w, xn)) => (w, xn, 1),
             None => (0, 0, 0),
@@ -387,7 +407,7 @@ impl<'a> SageEngine<'a> {
             &Push::new().ptr(b.desc).ptr(self.xr.addr).ptr(self.part.addr).i(b.k_max as i32).i(b.n_max as i32).i(splits as i32),
             (tiles_n as u32, b.n as u32, splits as u32),
         );
-        r.tag = None;
+        r.tag = if r.profiling() { Some(tag_out) } else { None };
         let (part, ps, sp) = (self.part.addr, b.n_max as i32, splits as i32);
         match out {
             Out::Write { y, stride } | Out::Add { y, stride } => {
@@ -401,6 +421,7 @@ impl<'a> SageEngine<'a> {
                 r.dispatch(v, &pp.moe_out, &Push::new().ptr(b.desc).ptr(part).ptr(h).ptr(wts).ptr(sg).i(ps).i(sp).i(k as i32), ((b.n_max / 128) as u32, 1, 1));
             }
         }
+        r.tag = None;
     }
 
     fn rmsnorm(&mut self, x: u64, y: u64, w: u64, n_groups: usize, group: usize, plus1: bool, wmod: usize) {

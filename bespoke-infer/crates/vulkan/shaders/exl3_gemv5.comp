@@ -1,0 +1,163 @@
+#version 460
+// v5: v3 plus a K = 4 fast path (one shuffle, 32-bit window extraction) and the mul1 multiply split into two
+// 16x16-bit halves (full-rate 24-bit multiplies on AMD). v3: x from global memory (no LDS staging), 4 k-tiles in flight per subgroup, loads issued first.
+// Batched EXL3 mat-vec on rotated inputs (mul1 codebook fast path, any K / half-K): part[j][split][n] = W^[k-range]^T xr.
+// Port of the CUDA batch_gemv4: 4 subgroups of 32 per workgroup, one 16x16 tile per subgroup per step, each lane
+// decodes 8 weights (tensor-core permutation), windows fetched by subgroup shuffles. Grid (max tiles_n, ndesc, splits).
+#include "common.glsl"
+#extension GL_EXT_integer_dot_product : require
+layout(local_size_x = 128) in;
+layout(push_constant) uniform P { Descs desc; F32 xr; F32 part; int xr_stride; int part_stride; int splits; } pc;
+shared float red[4][16];
+
+// x * 0x83DCD12D mod 2^32 for x < 2^16, as two multiplies with both operands < 2^24.
+uint mul1c(uint x) { return x * 0xD12Du + ((x * 0x83DCu) << 16); }
+f16vec2 dec_mul1_2(uint a, uint b) {
+    a = mul1c(a);
+    b = mul1c(b);
+    uint sa = 0x6400u + dotPacked4x8EXT(a, 0x01010101u);
+    uint sb = 0x6400u + dotPacked4x8EXT(b, 0x01010101u);
+    f16vec2 h = unpackFloat2x16(sa | (sb << 16));
+    return fma(h, f16vec2(uint16BitsToFloat16(uint16_t(0x1eee))), f16vec2(uint16BitsToFloat16(uint16_t(0xc931))));
+}
+f16vec2 dec_mcg_2(uint a, uint b, int cb) {
+    f16vec2 r;
+    for (int i = 0; i < 2; ++i) {
+        uint x = i == 0 ? a : b;
+        if (cb == 1) x *= 0xCBAC1FEDu; else { x *= 89226354u; x += 64248484u; }
+        x = (x & 0x8fff8fffu) ^ 0x3b603b60u;
+        r[i] = uint16BitsToFloat16(uint16_t(x & 0xffffu)) + uint16BitsToFloat16(uint16_t(x >> 16));
+    }
+    return r;
+}
+f16vec2 dec2(uint a, uint b, int cb) { return cb == 2 ? dec_mul1_2(a, b) : dec_mcg_2(a, b, cb); }
+
+
+float tile_dot(uint w0, uint w1, int wi0, int wi1, int wi2, int sel[8], int shf[8], vec2 x01f, vec2 x89f, int cb, out float o1) {
+    uint a0 = subgroupShuffle(w0, uint(wi0 & 31)), a1 = subgroupShuffle(w1, uint(wi0 & 31));
+    uint b0 = subgroupShuffle(w0, uint(wi1 & 31)), b1 = subgroupShuffle(w1, uint(wi1 & 31));
+    uint c0 = subgroupShuffle(w0, uint(wi2 & 31)), c1 = subgroupShuffle(w1, uint(wi2 & 31));
+    uint A = wi0 >= 32 ? a1 : a0, B = wi1 >= 32 ? b1 : b0, C = wi2 >= 32 ? c1 : c0;
+    uint64_t AB = (uint64_t(A) << 32) | uint64_t(B), BC = (uint64_t(B) << 32) | uint64_t(C);
+    f16vec2 x01 = f16vec2(x01f), x89 = f16vec2(x89f);
+    uint win[8];
+    for (int i = 0; i < 8; ++i) win[i] = uint(((sel[i] != 0 ? BC : AB) >> uint(shf[i])) & 0xffffUL);
+    f16vec2 h0 = dec2(win[0], win[1], cb) * x01;
+    h0 = fma(dec2(win[2], win[3], cb), x89, h0);
+    f16vec2 h1 = dec2(win[4], win[5], cb) * x01;
+    h1 = fma(dec2(win[6], win[7], cb), x89, h1);
+    vec2 f0 = vec2(h0), f1 = vec2(h1);
+    o1 = f1.x + f1.y;
+    return f0.x + f0.y;
+}
+
+// K = 4: lane l's 8 windows lie in words l-1 (prev) and l (w); window i starts at bit 20 + 4i of prev:w (MSB first).
+float tile_dot_k4(uint w, uint prev, vec2 x01f, vec2 x89f, int cb, out float o1) {
+    uint win[8];
+    for (int i = 0; i < 3; ++i) win[i] = ((prev << (4 + 4 * i)) | (w >> (28 - 4 * i))) & 0xffffu;
+    for (int i = 3; i < 8; ++i) win[i] = (w >> (28 - 4 * i + 0)) & 0xffffu;
+    f16vec2 x01 = f16vec2(x01f), x89 = f16vec2(x89f);
+    f16vec2 h0 = dec2(win[0], win[1], cb) * x01;
+    h0 = fma(dec2(win[2], win[3], cb), x89, h0);
+    f16vec2 h1 = dec2(win[4], win[5], cb) * x01;
+    h1 = fma(dec2(win[6], win[7], cb), x89, h1);
+    vec2 f0 = vec2(h0), f1 = vec2(h1);
+    o1 = f1.x + f1.y;
+    return f0.x + f0.y;
+}
+
+const int U_K4 = 4;
+void main() {
+    int j = int(gl_WorkGroupID.y), nt = int(gl_WorkGroupID.x), split = int(gl_WorkGroupID.z);
+    Desc d = pc.desc.d[j];
+    int tiles_n = d.n / 16, tiles_k = d.k / 16;
+    if (nt >= tiles_n) return;
+    int kt0 = tiles_k * split / pc.splits, kt1 = tiles_k * (split + 1) / pc.splits;
+    int tid = int(gl_LocalInvocationID.x);
+    int lane = int(gl_SubgroupInvocationID), warp = int(gl_SubgroupID);
+    int nwords = d.words >> 1, total = d.words * 16;
+    int s_first = end_bit(lane * 8, d.ka, d.half_k) - 16 + total;
+    int w_first = s_first >> 5;
+    int wi0 = w_first % nwords, wi1 = (w_first + 1) % nwords, wi2 = (w_first + 2) % nwords;
+    int sel[8], shf[8];
+    for (int i = 0; i < 8; ++i) {
+        int st = end_bit(lane * 8 + i, d.ka, d.half_k) - 16 + total - w_first * 32;
+        sel[i] = st >= 32 ? 1 : 0;
+        shf[i] = 48 - (st - 32 * sel[i]);
+    }
+    int r0 = (lane & 3) * 2;
+    float acc0 = 0.0, acc1 = 0.0;
+    U32 tw = U32(d.trellis);
+    int tile_u32 = d.words >> 1;
+    int xb = j * pc.xr_stride;
+    bool hi = lane + 32 < nwords;
+    if (d.ka == 4 && d.half_k == 0) {
+        uint src = uint((lane + 31) & 31);
+        int kt = kt0 + warp;
+        for (; kt + 4 * (U_K4 - 1) < kt1; kt += 4 * U_K4) {
+            uint w[U_K4];
+            vec2 xa[U_K4], xc[U_K4];
+            for (int u = 0; u < U_K4; ++u) {
+                w[u] = tw.v[((kt + 4 * u) * tiles_n + nt) * tile_u32 + lane];
+                int xo = xb + (kt + 4 * u) * 16 + r0;
+                xa[u] = vec2(pc.xr.v[xo], pc.xr.v[xo + 1]);
+                xc[u] = vec2(pc.xr.v[xo + 8], pc.xr.v[xo + 9]);
+            }
+            for (int u = 0; u < U_K4; ++u) {
+                float o1;
+                acc0 += tile_dot_k4(w[u], subgroupShuffle(w[u], src), xa[u], xc[u], d.cb, o1);
+                acc1 += o1;
+            }
+        }
+        for (; kt < kt1; kt += 4) {
+            uint ww = tw.v[(kt * tiles_n + nt) * tile_u32 + lane];
+            int xo = xb + kt * 16 + r0;
+            float o1;
+            acc0 += tile_dot_k4(ww, subgroupShuffle(ww, src), vec2(pc.xr.v[xo], pc.xr.v[xo + 1]), vec2(pc.xr.v[xo + 8], pc.xr.v[xo + 9]), d.cb, o1);
+            acc1 += o1;
+        }
+    } else {
+        // U tiles in flight per subgroup: all loads first, then decode.
+        const int U = 4;
+        int kt = kt0 + warp;
+        for (; kt + 4 * (U - 1) < kt1; kt += 4 * U) {
+            uint w0[U], w1[U];
+            vec2 xa[U], xc[U];
+            for (int u = 0; u < U; ++u) {
+                int tb = ((kt + 4 * u) * tiles_n + nt) * tile_u32;
+                w0[u] = lane < nwords ? tw.v[tb + lane] : 0u;
+                w1[u] = hi ? tw.v[tb + lane + 32] : 0u;
+                int xo = xb + (kt + 4 * u) * 16 + r0;
+                xa[u] = vec2(pc.xr.v[xo], pc.xr.v[xo + 1]);
+                xc[u] = vec2(pc.xr.v[xo + 8], pc.xr.v[xo + 9]);
+            }
+            for (int u = 0; u < U; ++u) {
+                float o1;
+                acc0 += tile_dot(w0[u], w1[u], wi0, wi1, wi2, sel, shf, xa[u], xc[u], d.cb, o1);
+                acc1 += o1;
+            }
+        }
+        for (; kt < kt1; kt += 4) {
+            int tb = (kt * tiles_n + nt) * tile_u32;
+            uint w0 = lane < nwords ? tw.v[tb + lane] : 0u, w1 = hi ? tw.v[tb + lane + 32] : 0u;
+            int xo = xb + kt * 16 + r0;
+            float o1;
+            acc0 += tile_dot(w0, w1, wi0, wi1, wi2, sel, shf, vec2(pc.xr.v[xo], pc.xr.v[xo + 1]), vec2(pc.xr.v[xo + 8], pc.xr.v[xo + 9]), d.cb, o1);
+            acc1 += o1;
+        }
+    }
+    acc0 += subgroupShuffleXor(acc0, 1u);
+    acc0 += subgroupShuffleXor(acc0, 2u);
+    acc1 += subgroupShuffleXor(acc1, 1u);
+    acc1 += subgroupShuffleXor(acc1, 2u);
+    if ((lane & 3) == 0) {
+        int c = lane >> 2;
+        red[warp][c] = acc0;
+        red[warp][c + 8] = acc1;
+    }
+    barrier();
+    if (tid < 16) {
+        float s = red[0][tid] + red[1][tid] + red[2][tid] + red[3][tid];
+        pc.part.v[(j * pc.splits + split) * pc.part_stride + nt * 16 + tid] = s;
+    }
+}

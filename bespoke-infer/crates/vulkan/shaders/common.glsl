@@ -34,3 +34,19 @@ int end_bit(int p, int ka, int half_k) {
     int bits2 = 2 * ka + 1;
     return (p & 1) != 0 ? ((p + 1) >> 1) * bits2 : (p >> 1) * bits2 + ka;
 }
+
+// 128-point Walsh-Hadamard (unnormalized) held by one subgroup of 32: element i = e * 32 + lane in v[e].
+// Stages h = 1 .. 64 in order (same rounding as the LDS version): 1..16 across lanes, 32 / 64 within a lane.
+vec4 had_step(vec4 v, uint h) {
+    vec4 b = subgroupShuffleXor(v, h);
+    return (gl_SubgroupInvocationID & h) != 0 ? (b - v) : (v + b);
+}
+vec4 had128(vec4 v) {
+    v = had_step(v, 1u);
+    v = had_step(v, 2u);
+    v = had_step(v, 4u);
+    v = had_step(v, 8u);
+    v = had_step(v, 16u);
+    v = vec4(v.x + v.y, v.x - v.y, v.z + v.w, v.z - v.w);
+    return vec4(v.x + v.z, v.y + v.w, v.x - v.z, v.y - v.w);
+}

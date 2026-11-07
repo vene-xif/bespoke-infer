@@ -75,3 +75,24 @@ None.
     100% (summation order; a near-tie routing flip is the likely max — still below our ref vs JunkInfer, 7e-4).
 - **Verdict:** ADOPTED (all)
 - **Commit:** (this)
+
+## L-005 · gemv v5 (K = 4 fast path); rotation kernels: LDS beats subgroup shuffles
+
+- **Date:** 2026-11-07
+- **Finding:** `vk-bench` reads the same tensors repeatedly, so they sit in the 6900 XT's 128 MB Infinity Cache: a
+  load-only variant (`stream`) moves 12.6 MB in 13 µs (≈ 970 GB/s) where v3 takes 56 µs. The gemv is
+  **ALU-bound**, not memory-bound, on every K = 4 shape (even at DRAM speed, 25 µs would do).
+- **Change:** v5 = v3 + K = 4 fast path: a lane's 8 windows lie in its own word and the previous lane's, so one
+  shuffle and 32-bit shifts replace 6 shuffles and 64-bit shifts; mul1's 32-bit multiply split into two halves
+  with 16-bit operands (full-rate 24-bit multiplies). Bit-identical to v3 (rel. err 0 on all 7 shapes).
+  bench gemv time: in_proj 55.8 → 33.1 µs, out/o_proj 17.6 → 13.0, q/k/v 40.0 → 30.0, experts gate/up ×16
+  33.1 → 24.1, down ×8 16.8 → 12.8; head (K = 6, generic path) unchanged at ~380 GB/s.
+- **Rejected on the way:** Hadamard rotations in registers (one subgroup per 128-block, shuffle-xor stages), as
+  4 blocks per workgroup or 1: rot_out 0.58 → 1.27 ms/token, rot_in 0.44 → 1.0. Engine A/B over 12 × 192 tokens:
+  register rotations 105.8 t/s vs LDS rotations 119.0. Kept only for `moe_out` (subgroup per expert, LDS
+  reduction): 0.46 → 0.15 ms. *Reopen if:* a different shuffle lowering (DPP) is available.
+- **Also tried, no effect:** GPU-only (non-host-visible) VRAM for scratch buffers.
+- **Result:** **119.0 t/s** (12 calibration prompts × 192 tokens, median); xcheck cases 101.8 / 121.8 t/s; KL vs
+  CPU ref 1.3e-4 / 4e-5 (max 0.0058), top-1 100%; deterministic run to run (bit-identical logits).
+- **Verdict:** ADOPTED
+- **Commit:** (this)

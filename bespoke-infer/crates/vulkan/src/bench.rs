@@ -20,6 +20,8 @@ pub fn variants() -> Vec<Variant> {
         Variant { name: "v2", spirv: spirv::EXL3_GEMV2, warps: 4 },
         Variant { name: "v3", spirv: spirv::EXL3_GEMV3, warps: 4 },
         Variant { name: "v4", spirv: spirv::EXL3_GEMV4, warps: 4 },
+        Variant { name: "v5", spirv: spirv::EXL3_GEMV5, warps: 4 },
+        Variant { name: "stream", spirv: spirv::EXL3_GEMV_STREAM, warps: 4 },
     ]
 }
 
@@ -56,8 +58,10 @@ pub fn run(ck: &Checkpoint, gpu: &str, batches: &[Vec<String>], iters: usize, wh
     let rot_out = vk.pipe("rot_out", spirv::EXL3_ROT_OUT, 48, 32)?;
     let vs: Vec<Variant> = variants().into_iter().filter(|v| which.is_empty() || which.iter().any(|w| w == v.name)).collect();
     let pipes: Vec<_> = vs.iter().map(|v| vk.pipe(v.name, v.spirv, 40, 32)).collect::<Result<_>>()?;
-    let xr = dev.alloc(&vk, 4 << 20)?;
-    let part = dev.alloc(&vk, 64 << 20)?;
+    let scratch_place = if std::env::var("BENCH_SCRATCH").is_ok_and(|v| v == "deviceonly") { Place::DeviceOnly } else { Place::Device };
+    let mut scratch = Arena::new(scratch_place, 256 << 20);
+    let xr = scratch.alloc(&vk, 4 << 20)?;
+    let part = scratch.alloc(&vk, 64 << 20)?;
     for b in batches {
         let mut descs = vec![];
         let (mut k_max, mut n_max, mut bytes) = (0, 0, 0usize);
@@ -106,7 +110,7 @@ pub fn run(ck: &Checkpoint, gpu: &str, batches: &[Vec<String>], iters: usize, wh
             let splits = (target / groups.max(1)).clamp(1, (tiles_k / v.warps).max(1)).min(16);
             let mut rec = Rec::new(&vk)?;
             let mut times = vec![];
-            for rep in 0..6 {
+            for rep in 0..10 {
                 rec.begin(&vk)?;
                 for _ in 0..if rep == 0 { 1 } else { iters } {
                     rec.dispatch(&vk, &rot_in, &Push::new().ptr(dd.addr).ptr(x.addr).ptr(xr.addr).ptr(0).ptr(0).i(0).i(k_max as i32).i(0).f(0.0), ((k_max / 128) as u32, nd as u32, 1));
@@ -159,5 +163,6 @@ pub fn run(ck: &Checkpoint, gpu: &str, batches: &[Vec<String>], iters: usize, wh
         }
     }
     dev.free_all(&vk);
+    scratch.free_all(&vk);
     Ok(())
 }

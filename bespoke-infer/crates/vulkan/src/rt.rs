@@ -15,6 +15,8 @@ pub enum Place {
     Host,
     /// System RAM, CPU-cached: GPU writes, CPU reads (logits).
     Readback,
+    /// VRAM without a host mapping (GPU-only scratch).
+    DeviceOnly,
 }
 
 struct Chunk {
@@ -38,6 +40,7 @@ unsafe impl Send for Slice {}
 
 impl Slice {
     pub fn write<T: Copy>(&self, off_elems: usize, data: &[T]) {
+        assert!(!self.ptr.is_null(), "write to a GPU-only slice");
         let n = std::mem::size_of_val(data);
         let off = off_elems * std::mem::size_of::<T>();
         assert!(off + n <= self.bytes, "slice write out of range");
@@ -48,6 +51,7 @@ impl Slice {
         unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.ptr.add(off), data.len()) };
     }
     pub fn read<T: Copy + Default>(&self, off_elems: usize, n: usize) -> Vec<T> {
+        assert!(!self.ptr.is_null(), "read of a GPU-only slice");
         let mut v = vec![T::default(); n];
         let off = off_elems * std::mem::size_of::<T>();
         assert!(off + n * std::mem::size_of::<T>() <= self.bytes);
@@ -95,6 +99,7 @@ impl Arena {
             Place::Device => vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
             Place::Host => vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
             Place::Readback => vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT | vk::MemoryPropertyFlags::HOST_CACHED,
+            Place::DeviceOnly => vk::MemoryPropertyFlags::DEVICE_LOCAL,
         };
         // Host: a type without DEVICE_LOCAL (system RAM), so VRAM is left for the device arena.
         let mp = &vk_.mem_props_pub();
@@ -103,7 +108,8 @@ impl Arena {
                 let f = mp.memory_types[i as usize].property_flags;
                 req.memory_type_bits & (1 << i) != 0
                     && f.contains(want)
-                    && (self.place == Place::Device || !f.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL))
+                    && (matches!(self.place, Place::Device | Place::DeviceOnly) || !f.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL))
+                    && (self.place != Place::DeviceOnly || !f.contains(vk::MemoryPropertyFlags::HOST_VISIBLE))
                     && !f.contains(vk::MemoryPropertyFlags::DEVICE_UNCACHED_AMD)
             })
             .ok_or_else(|| anyhow!("no memory type for {:?}", self.place))?;
@@ -113,7 +119,11 @@ impl Arena {
         }
         .map_err(|e| anyhow!("allocating {} MiB of {:?} memory: {e}", bytes >> 20, self.place))?;
         unsafe { d.bind_buffer_memory(buf, mem, 0)? };
-        let ptr = unsafe { d.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())? } as *mut u8;
+        let ptr = if self.place == Place::DeviceOnly {
+            std::ptr::null_mut()
+        } else {
+            unsafe { d.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())? as *mut u8 }
+        };
         let addr = unsafe { d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf)) };
         self.chunks.push(Chunk { buf, mem, addr, ptr, bytes, used: 0 });
         Ok(())
@@ -123,7 +133,8 @@ impl Arena {
         let bytes = bytes.max(16).next_multiple_of(ALIGN);
         if let Some(c) = self.chunks.last_mut() {
             if c.used + bytes <= c.bytes {
-                let s = Slice { addr: c.addr + c.used as u64, ptr: unsafe { c.ptr.add(c.used) }, bytes };
+                let ptr = if c.ptr.is_null() { std::ptr::null_mut() } else { unsafe { c.ptr.add(c.used) } };
+                let s = Slice { addr: c.addr + c.used as u64, ptr, bytes };
                 c.used += bytes;
                 return Ok(s);
             }
@@ -135,7 +146,9 @@ impl Arena {
     pub fn free_all(&mut self, vk_: &Vk) {
         for c in self.chunks.drain(..) {
             unsafe {
-                vk_.device.unmap_memory(c.mem);
+                if !c.ptr.is_null() {
+                    vk_.device.unmap_memory(c.mem);
+                }
                 vk_.device.destroy_buffer(c.buf, None);
                 vk_.device.free_memory(c.mem, None);
             }
@@ -235,6 +248,10 @@ impl Rec {
             None
         };
         Ok(Rec { cb, fence, open: false, dispatches: 0, prof, prof_ns: Default::default(), tag: None })
+    }
+
+    pub fn profiling(&self) -> bool {
+        self.prof.is_some()
     }
 
     pub fn begin(&mut self, v: &Vk) -> Result<()> {

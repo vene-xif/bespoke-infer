@@ -1,26 +1,31 @@
 #version 460
-// MoE down epilogue: h += sum_j wts[j] * rot(desc j) + sigmoid(sg) * rot(desc k) (shared expert). Grid (dim/128).
+// MoE down epilogue: h += sum_j wts[j] * rot(desc j) + sigmoid(sg) * rot(desc k) (shared expert). Workgroup per
+// 128-block of the output, subgroup per expert (k + 1 <= 16 subgroups), reduced through shared memory in expert
+// order. Grid (dim/128).
 #include "common.glsl"
-layout(local_size_x = 128) in;
+layout(local_size_x = 512) in;
 layout(push_constant) uniform P { Descs desc; F32 part; F32 h; F32 wts; F32 sg; int part_stride; int splits; int k; } pc;
-shared float s[128];
+shared float acc[16][128];
 void main() {
-    int t = int(gl_LocalInvocationID.x), off = int(gl_WorkGroupID.x) * 128;
-    float acc = 0.0;
-    for (int j = 0; j <= pc.k; ++j) {
-        float v = 0.0;
-        for (int sp = 0; sp < pc.splits; ++sp) v += pc.part.v[(j * pc.splits + sp) * pc.part_stride + off + t];
-        s[t] = v;
-        barrier();
-        for (int hh = 1; hh < 128; hh <<= 1) {
-            float a = s[t], b = s[t ^ hh];
-            barrier();
-            s[t] = (t & hh) != 0 ? (b - a) : (a + b);
-            barrier();
+    int lane = int(gl_SubgroupInvocationID), j = int(gl_SubgroupID);
+    int off = int(gl_WorkGroupID.x) * 128;
+    if (j <= pc.k) {
+        vec4 v;
+        for (int e = 0; e < 4; ++e) {
+            float a = 0.0;
+            for (int sp = 0; sp < pc.splits; ++sp) a += pc.part.v[(j * pc.splits + sp) * pc.part_stride + off + e * 32 + lane];
+            v[e] = a;
         }
+        v = had128(v);
         float w = j < pc.k ? pc.wts.v[j] : sigm(pc.sg.v[0]);
-        acc += w * s[t] * 0.08838834764831845 * float(F16(pc.desc.d[j].svh).v[off + t]);
-        barrier();
+        F16 svh = F16(pc.desc.d[j].svh);
+        for (int e = 0; e < 4; ++e) acc[j][e * 32 + lane] = w * v[e] * 0.08838834764831845 * float(svh.v[off + e * 32 + lane]);
     }
-    pc.h.v[off + t] += acc;
+    barrier();
+    int t = int(gl_LocalInvocationID.x);
+    if (t < 128) {
+        float s = 0.0;
+        for (int i = 0; i <= pc.k; ++i) s += acc[i][t];
+        pc.h.v[off + t] += s;
+    }
 }
