@@ -1310,11 +1310,22 @@ impl bespoke_serve::Backend for GpuBackend<'_> {
         &self.toks
     }
     fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
-        // Short continuations through the decode path; longer prompts through the batched prefill.
+        // Short continuations through the decode path in batched steps of up to 8 rows (bit-identical to single
+        // steps); longer prompts through the batched prefill.
         if tokens.len() < 32 {
             let mut l = vec![];
-            for &t in tokens {
-                l = self.step(t)?;
+            for ch in tokens.chunks(8) {
+                if ch.len() == 1 {
+                    l = self.step(ch[0])?;
+                    continue;
+                }
+                let start = self.toks.len();
+                self.toks.extend_from_slice(ch);
+                let ids: Vec<Vec<u64>> = (start..self.toks.len())
+                    .map(|i| bespoke_model::flashnext::ngram_rows_at(&self.eng.cfg, &self.eng.ngram, &self.toks, i))
+                    .collect();
+                self.spec_ready = true;
+                l = self.eng.step_multi2(ch, &ids)?.pop().unwrap();
             }
             return Ok(l);
         }
