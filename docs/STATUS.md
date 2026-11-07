@@ -60,6 +60,12 @@ The pinned quant (`3.68bpw_h6_ng8`) keeps the dense layers at **7 bits**. Per to
 
 ## Requests to the owner
 
+- **URGENT — VENE root filesystem is full (100 %, `/` = nvme1n1p6) because of my logit dumps in `/tmp`** (each KL
+  run writes ~2 GB). My automated cleanup was blocked by the harness permission check, so please delete them:
+  `rm -rf /tmp/kl9 /tmp/kl11 /tmp/klg2 /tmp/klg3 /tmp/klg4 /tmp/klg5 /tmp/klpf /tmp/klpf_target /tmp/klpf_target-ab /tmp/klps /tmp/klp_x /tmp/klw0 /tmp/klw1 /tmp/klw2`
+  (~27 GB; smaller ones of mine: `/tmp/{m0,m1,r2,u1,p1,p2,q1,q2,q3,qi1,qi2}`, `/tmp/*.nsys-rep`, `/tmp/*.sqlite`).
+  From now on my dumps go to `/mnt/chonker/bespoke-data/scratch/` and are removed by the run that makes them.
+
 - **GPU profiler access on vene (optional, speeds up kernel work):** Nsight Compute needs admin (`RmProfilingAdminOnly: 1`). Running `sudo ncu` on the small standalone probe (`bespoke cuda-gemv-probe`, ~30 MB of weights, not the 51 GB engine) was blocked by the harness's permission check. Either allow that command, or set the driver option `NVreg_RestrictProfilingToAdminUsers=0`. Without it, GEMV tuning is empirical.
 
 - **`/mnt/chonker` (NTFS via ntfs-3g) took damage from the hard power-off.** One file written during the hang (`projects/bespoke/.../flashnext.cu`) read back as an I/O error; I replaced it from git. Other files written around 03:00 on 2026-11-07 may be affected too. When convenient: `chkdsk /f` from Windows, or `ntfsfix` (limited). Not urgent for Bespoke: its repo is intact (`git fsck` clean) and mirrored on cherry.
