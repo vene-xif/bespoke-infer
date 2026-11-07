@@ -2303,7 +2303,7 @@ pub fn gemv_probe(gpu: &Gpu, lin: &Linear, kernel: &str, iters: usize, threads: 
     let mut y = s.alloc_zeros::<f32>(n)?;
     let (ki, ni, sp, zero, one, ph) = (k as i32, n as i32, splits as i32, 0i32, 1i32, -1i32);
     // "batch_gemv9_rows_T": one matrix applied to T rows (x / partials sized for T, phase 0).
-    let v10 = kernel == "batch_gemv10";
+    let v10 = kernel.starts_with("batch_gemv10");
     let rows_t: usize = if v10 {
         std::env::var("BESPOKE_PROBE_T").ok().and_then(|v| v.parse().ok()).unwrap_or(1)
     } else {
