@@ -651,13 +651,13 @@ impl<'a> Reference<'a> {
     /// incomplete tail block. With ≤ budget visible tokens every block is selected (dense).
     fn qsa_select(&self, l: usize, xs: &[Vec<f32>]) -> Result<Vec<Vec<usize>>> {
         let c = &self.cfg;
-        let ratio = c.indexer_compress_ratio;
-        let block_topk = c.indexer_budget / ratio;
         let t_len = xs.len();
         if c.indexer_budget == 0 || t_len <= c.indexer_budget {
             // Every complete block is selected and the tail is always included: dense causal attention.
             return Ok((0..t_len).map(|t| (0..=t).collect()).collect());
         }
+        let ratio = c.indexer_compress_ratio;
+        let block_topk = c.indexer_budget / ratio;
         let p = format!("{P}.layers.{l}.self_attn.indexer");
         let (ih, ihd) = (c.indexer_n_heads, c.indexer_head_dim);
         ensure!(c.indexer_kv_heads == 1, "one indexer kv head");
