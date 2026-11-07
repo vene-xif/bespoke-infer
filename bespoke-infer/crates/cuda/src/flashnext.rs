@@ -1646,7 +1646,12 @@ impl<'a> Engine<'a> {
         }
         use cudarc::driver::DevicePtr;
         let stage_dev = self.stage.device_ptr(&s).0;
-        self.cache.update(self.gpu, self.store, &routes, self.pos, &mut self.resid_host, &staged, stage_dev)?;
+        // The admission cap is per token: a t-row step admits up to t times as many.
+        let admit = self.cache.admit;
+        self.cache.admit = admit * t.max(1);
+        let r = self.cache.update(self.gpu, self.store, &routes, self.pos, &mut self.resid_host, &staged, stage_dev);
+        self.cache.admit = admit;
+        r?;
         s.memcpy_htod(&self.resid_host, &mut self.resid_dev)?;
         Ok(())
     }
