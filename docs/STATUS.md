@@ -34,9 +34,9 @@ The owner's re-baseline of Strata on the official model is in (`vene:/mnt/chonke
 - **Prefill (8k-token prompt, gpu-forward): 406 → ~1,230 t/s** this evening (attention scores on tensor cores, L-032) (whole-prompt passes, tensor-core GEMMs
   that decode EXL3 tiles straight into mma fragments, dense f16 GEMM v3, an expert pool filled during the mixers;
   cuda LOG L-027, L-028).
-- **W1, latest (owner's harness, server --ctx 65536 with demand-grown KV):** prefill 1,061–1,191 t/s (mean ~1,120;
-  Strata ~1,260), decode 51.8–65.0 t/s (mean ~57.6; Strata ~89). Prefill ~11 % short, decode ~1.55× short
-  (miss-bound, see below). Occasional slow prefills (640–820 t/s) seen in some W1 runs did not reproduce under
+- **W1, latest (owner's harness, server --ctx 65536, speculative sampling):** prefill 1,088–1,207 t/s (mean ~1,140;
+  Strata ~1,260), decode 55.3–66.7 t/s (mean ~60.8; Strata ~89), draft acceptance 0.74–0.81 (Strata ~0.77).
+  Prefill ~10 % short, decode ~1.46× short (miss-bound, see below). Occasional slow prefills (640–820 t/s) seen in some W1 runs did not reproduce under
   per-phase timing; suspect: the 102 GB n-gram table read through ntfs-3g (FUSE) when other IO hits `/mnt/chonker`
   — **owner option:** put the n-gram table on a native filesystem (ext4/xfs, or the kernel ntfs3 driver). Next: prefill attention (SIMT, 1.6 s per 8k prompt) and the verify / draft cost.
 - **Decode on W1-like text is bound by expert misses (honest read):** at 8k depth on fresh code the warm hit rate is

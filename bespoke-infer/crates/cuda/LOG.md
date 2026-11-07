@@ -578,3 +578,16 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
 - **Result:** 8,194-token prompt 1,259 t/s (one pass); 18,491 tokens 1,264 t/s (passes 11,172 + 7,319, KV grown
   16,384 → 18,500). Speculative identity 100/100 on 2 cases.
 - **Verdict:** ADOPTED.
+
+## L-036 · Speculative sampling (temperature > 0)
+
+- **Date:** 2026-11-07
+- **Change:** with temperature > 0, drafts are drawn from the drafter's filtered distribution q (device top-32 of the
+  MTP logits, `topk32_vocab`, then the job's temperature / top-k / top-p / min-p on the host), accepted with
+  probability min(1, p/q) against the target's filtered distribution p, and a rejection is resampled from
+  max(0, p − q) — the output distribution is exactly the sampler's (was: exact match of greedy drafts, acceptance =
+  p(argmax q)). Greedy keeps exact match (bit-identical to plain). Sampler refactored into `dist` / `draw`
+  (`sample` unchanged). BESPOKE_SPEC_SAMPLE=0: old acceptance.
+- **Result (W1, owner's harness, k = 2):** acceptance 0.64–0.72 → 0.74–0.81, tokens per round ~2.3 → 2.49–2.61;
+  decode 55.3 / 62.5 / 66.7 / 58.6 t/s (mean ~60.8, was ~57.6); prefill 1,088–1,207 t/s.
+- **Verdict:** ADOPTED.
