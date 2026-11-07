@@ -465,7 +465,6 @@ struct Kernels {
     gemv11: CudaFunction,
     moe_mid: CudaFunction,
     argmax_prob: CudaFunction,
-    pf_plan: CudaFunction,
     b_gemv: CudaFunction,
     b_rot_out: CudaFunction,
     b_gemv_rows: CudaFunction,
@@ -560,8 +559,6 @@ pub struct Engine<'a> {
     pub(crate) route_idx: CudaSlice<i32>,
     /// Multi-row steps: every row's routing / staging record per layer ([nl][8 * nr]); `route_rows` rows valid.
     pub(crate) route_all: CudaSlice<i32>,
-    /// Next-layer prefetch: (layer, expert) -> staging slot + 1 (0: none), cleared every step.
-    pub(crate) pf_tab: CudaSlice<i32>,
     pub(crate) rec_all: CudaSlice<i32>,
     pub(crate) route_rows: usize,
     /// Prefetch study (BESPOKE_PREFETCH_EVAL=1): layer l+1's experts predicted from layer l's MoE input, and the
@@ -637,9 +634,6 @@ pub struct Engine<'a> {
 
 /// Threads per stream in every hyper-connection RMSNorm (fixes its reduction order across paths).
 pub(crate) const HC_NORM_THREADS: u32 = 1024;
-
-/// Staging records of prefetched experts carry PF_FLAG (kernels); the slot is `rec & PF_MASK`.
-pub(crate) const PF_MASK: i32 = 0x3fff_ffff;
 
 pub(crate) fn cfg1(n: usize, threads: u32) -> LaunchConfig {
     LaunchConfig { grid_dim: ((n as u32).div_ceil(threads), 1, 1), block_dim: (threads, 1, 1), shared_mem_bytes: 0 }
@@ -862,7 +856,6 @@ impl<'a> Engine<'a> {
             gemv11: f("batch_gemv11")?,
             moe_mid: f("moe_mid")?,
             argmax_prob: f("argmax_prob")?,
-            pf_plan: f("pf_plan")?,
             b_gemv: f(match std::env::var("BESPOKE_GEMV").as_deref() {
                 Ok("3") => "batch_gemv3",
                 Ok("4") => "batch_gemv4",
@@ -995,7 +988,6 @@ impl<'a> Engine<'a> {
         let resid_dev = s.clone_htod(&resid_host)?;
         let route_idx = s.alloc_zeros::<i32>(nl * cfg.num_experts_per_tok)?;
         let route_all = s.alloc_zeros::<i32>(nl * 8 * cfg.num_experts_per_tok)?;
-        let pf_tab = s.alloc_zeros::<i32>(nl * cfg.num_experts)?;
         let rec_all = s.alloc_zeros::<i32>(nl * 8 * cfg.num_experts_per_tok)?;
         let pred_idx = s.alloc_zeros::<i32>(nl * cfg.num_experts_per_tok)?;
         let pred_w = s.alloc_zeros::<f32>(nl * cfg.num_experts_per_tok)?;
@@ -1074,7 +1066,6 @@ impl<'a> Engine<'a> {
             resid_host,
             route_idx,
             route_all,
-            pf_tab,
             rec_all,
             route_rows: 1,
             pred_idx,
@@ -1200,46 +1191,6 @@ impl<'a> Engine<'a> {
     /// qsa_index v1 (heads in sequence, angles per head): BESPOKE_QSA_INDEX=1.
     fn qsa_index_old() -> bool {
         std::env::var("BESPOKE_QSA_INDEX").as_deref() == Ok("1")
-    }
-
-    /// Next-layer prefetch (BESPOKE_PREFETCH=0 off): layer l+1's router on this layer's MoE input `x` (t rows) predicts
-    /// its experts; the non-resident ones are copied into staging slots now (copy stream), so layer l+1 finds them
-    /// staged instead of waiting for the copy after its own routing.
-    fn prefetch_next(&mut self, l: usize, x: &CudaSlice<f32>, t: usize) -> Result<()> {
-        let c = self.cfg.clone();
-        if l + 1 >= c.num_hidden_layers || std::env::var("BESPOKE_PREFETCH").as_deref() == Ok("0") {
-            return Ok(());
-        }
-        use cudarc::driver::DevicePtr;
-        let s = self.gpu.stream.clone();
-        let nr = c.num_experts_per_tok;
-        let lg = self.gemv_t(&format!("{}.mlp.gate.weight", layer_name(&c, l + 1)), x, t)?;
-        let (n, k) = (c.num_experts as i32, nr as i32);
-        let mut pred = tmp::<i32>(&s, t * nr)?;
-        let mut pw = tmp::<f32>(&s, t * nr)?;
-        {
-            let mut b = s.launch_builder(&self.k.route);
-            b.arg(&lg).arg(&n).arg(&k).arg(&mut pred).arg(&mut pw);
-            unsafe { b.launch(grid(t, 512, 0))? };
-        }
-        let mut pe = tmp::<i32>(&s, t * nr)?;
-        let mut pss = tmp::<i32>(&s, t * nr)?;
-        {
-            let (np, ln, n_stage) = ((t * nr) as i32, (l + 1) as i32, self.n_stage as i32);
-            let mut b = s.launch_builder(&self.k.pf_plan);
-            b.arg(&pred).arg(&np).arg(&ln).arg(&n).arg(&self.resid_dev).arg(&mut self.pf_tab).arg(&mut self.stage_ctr).arg(&n_stage)
-                .arg(&mut pe).arg(&mut pss);
-            unsafe { b.launch(grid(1, 32, 0))? };
-        }
-        let ready = s.record_event(None)?;
-        self.copy.wait(&ready)?;
-        let (store_dev, stage_dev, slot_bytes) = (self.store.dev, self.stage.device_ptr(&s).0, self.cache.slot_bytes as u64);
-        let (ln, nexp) = ((l + 1) as i32, c.num_experts as i32);
-        let mut b = self.copy.launch_builder(&self.k.moe_stage);
-        b.arg(&pe).arg(&pss).arg(&self.range_dev).arg(&self.range_len_dev).arg(&store_dev).arg(&stage_dev).arg(&slot_bytes).arg(&ln).arg(&nexp);
-        let blocks: u32 = std::env::var("BESPOKE_STAGE_BLOCKS").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
-        unsafe { b.launch(LaunchConfig { grid_dim: (blocks, (t * nr) as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })? };
-        Ok(())
     }
 
     /// MoE middle fused (gate / up rot_out + swiglu + down rot_in; v11 only). BESPOKE_MID_FUSE=0 off.
@@ -1712,7 +1663,6 @@ impl<'a> Engine<'a> {
         cp(self.emb_dev.device_ptr(&s).0, self.emb_host as *const _, self.emb_dev.len() * 4)?;
         cp(self.ng_dev.device_ptr(&s).0, self.ng_host as *const _, self.ng_dev.len() * 4)?;
         s.memset_zeros(&mut self.stage_ctr)?;
-        s.memset_zeros(&mut self.pf_tab)?;
         self.mark("other")?;
         let mut hs = tmp::<f32>(&s, self.emb_dev.len())?;
         s.memcpy_dtod(&self.emb_dev, &mut hs)?;
@@ -1797,7 +1747,7 @@ impl<'a> Engine<'a> {
             .iter()
             .enumerate()
             .filter(|(i, r)| **r >= 0 && i / nr < c.num_hidden_layers)
-            .map(|(i, r)| ((i / nr, routes_flat[i] as usize), (*r & PF_MASK) as usize))
+            .map(|(i, r)| ((i / nr, routes_flat[i] as usize), *r as usize))
             .collect();
         // Multi-row step (BESPOKE_CACHE_ALLROWS=0: last row only): every row's experts, once each per layer.
         let t = self.route_rows;
@@ -1812,7 +1762,7 @@ impl<'a> Engine<'a> {
                         es.push(e);
                     }
                     if r >= 0 {
-                        staged.insert((l, e as usize), (r & PF_MASK) as usize);
+                        staged.insert((l, e as usize), r as usize);
                     }
                 }
                 routes[l] = es;
@@ -1910,7 +1860,7 @@ impl<'a> Engine<'a> {
             routes[lm] = routes_flat[lm * nr..(lm + 1) * nr].to_vec();
             let staged: HashMap<(usize, usize), usize> = (0..nr)
                 .filter(|&j| recs[lm * nr + j] >= 0)
-                .map(|j| ((lm, routes_flat[lm * nr + j] as usize), (recs[lm * nr + j] & PF_MASK) as usize))
+                .map(|j| ((lm, routes_flat[lm * nr + j] as usize), recs[lm * nr + j] as usize))
                 .collect();
             use cudarc::driver::DevicePtr;
             let stage_dev = self.stage.device_ptr(&s).0;
@@ -2133,7 +2083,7 @@ impl<'a> Engine<'a> {
             let mut b = s.launch_builder(&self.k.moe_desc_uniq);
             b.arg(&idx).arg(&self.resid_dev).arg(&self.sdesc_dev).arg(&self.range_dev).arg(&store_dev).arg(&self.cache.slot_tab)
                 .arg(&slot_bytes).arg(&shared).arg(&li).arg(&nexp).arg(&nri).arg(&ti).arg(&mut gu).arg(&mut dn).arg(&mut pos)
-                .arg(&mut rec).arg(&mut uid).arg(&mut urec).arg(&mut self.stage_ctr).arg(&n_stage).arg(&stage_dev).arg(&self.pf_tab);
+                .arg(&mut rec).arg(&mut uid).arg(&mut urec).arg(&mut self.stage_ctr).arg(&n_stage).arg(&stage_dev);
             unsafe { b.launch(LaunchConfig { grid_dim: (1, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 })? };
         }
         self.mark_ev("u_route_desc")?;
@@ -2151,7 +2101,6 @@ impl<'a> Engine<'a> {
             }
         }
         let staged = self.copy.record_event(None)?;
-        self.prefetch_next(l, x, t)?;
         let gu_v = gu.slice(..);
         let dn_v = dn.slice(..);
         let mut xr = tmp::<f32>(&s, 2 * u * t * h)?;
@@ -2306,7 +2255,7 @@ impl<'a> Engine<'a> {
             let mut b = s.launch_builder(&self.k.moe_desc);
             b.arg(&idx).arg(&self.resid_dev).arg(&self.sdesc_dev).arg(&self.range_dev).arg(&store_dev).arg(&self.cache.slot_tab)
                 .arg(&slot_bytes).arg(&shared).arg(&li).arg(&nexp).arg(&nri).arg(&mut gu).arg(&mut dn)
-                .arg(&mut self.stage_ctr).arg(&n_stage).arg(&stage_dev).arg(&mut rec).arg(&self.pf_tab);
+                .arg(&mut self.stage_ctr).arg(&n_stage).arg(&stage_dev).arg(&mut rec);
             unsafe { b.launch(grid(t, 32, 0))? };
         }
         let ready = s.record_event(None)?;
@@ -2435,7 +2384,7 @@ impl<'a> Engine<'a> {
             let mut b = s.launch_builder(&self.k.moe_desc);
             b.arg(&idx).arg(&self.resid_dev).arg(&self.sdesc_dev).arg(&self.range_dev).arg(&store_dev).arg(&self.cache.slot_tab)
                 .arg(&slot_bytes).arg(&shared).arg(&li).arg(&nexp).arg(&nri).arg(&mut gu).arg(&mut dn)
-                .arg(&mut self.stage_ctr).arg(&n_stage).arg(&stage_dev).arg(&mut rec).arg(&self.pf_tab);
+                .arg(&mut self.stage_ctr).arg(&n_stage).arg(&stage_dev).arg(&mut rec);
             unsafe { b.launch(grid(1, 32, 0))? };
         }
         // Misses are copied on the copy stream while the main stream computes the ready experts (phase 0).
@@ -2456,7 +2405,6 @@ impl<'a> Engine<'a> {
             }
         }
         let staged = self.copy.record_event(None)?;
-        self.prefetch_next(l, x, 1)?;
         let gu_dev = self.moe_dev.slice(gu_off..gu_off + 2 * ne * sz);
         let dn_dev = self.moe_dev.slice(dn_off..dn_off + ne * sz);
         let (nei, ii, hi) = (ne as i32, inter as i32, h as i32);

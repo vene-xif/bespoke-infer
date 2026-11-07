@@ -451,7 +451,6 @@ impl<'a> Engine<'a> {
         }
         let mut hs = s.clone_htod(&emb)?;
         s.memset_zeros(&mut self.stage_ctr)?;
-        s.memset_zeros(&mut self.pf_tab)?;
         for l in 0..crate::flashnext::debug_layers(c.num_hidden_layers) {
             if c.ple_layer_ids.contains(&(l + 1)) {
                 self.ple_rows(l, &mut hs, ngram_ids)?;
@@ -644,7 +643,6 @@ impl<'a> Engine<'a> {
         cp(self.emb_m_dev.device_ptr(&s).0, self.emb_m_host as *const _, t * row * 4)?;
         cp(self.ng_m_dev.device_ptr(&s).0, self.ng_m_host as *const _, t * c.ple_embed_dim * 4)?;
         s.memset_zeros(&mut self.stage_ctr)?;
-        s.memset_zeros(&mut self.pf_tab)?;
         // Recurrent state before this step (for speculation rollback).
         {
             let mut snap = self.spec_snap.take().unwrap();

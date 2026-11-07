@@ -699,15 +699,12 @@ extern "C" __global__ void batch_gemv2(const Exl3Desc* __restrict__ desc, const 
 // gu: [gate x nr, shared gate, up x nr, shared up]; dn: [down x nr, shared down]. One thread per entry (nr + 1).
 // Misses get a staging slot (stage_ctr, up to n_stage) and are copied there by moe_stage; stage_rec[t] records it
 // (-1: zero-copy fallback, -2: resident).
-// Staging record of an expert already copied by the next-layer prefetch (cache bookkeeping strips the flag).
-#define PF_FLAG 0x40000000
 extern "C" __global__ void moe_build_desc(const int* __restrict__ idx, const int* __restrict__ resid,
                                           const Exl3Desc* __restrict__ sdesc, const unsigned long long* __restrict__ range_off,
                                           unsigned long long store_dev, const unsigned long long* __restrict__ slot_tab, unsigned long long slot_bytes,
                                           const Exl3Desc* __restrict__ shared3, int l, int n_exp, int nr,
                                           Exl3Desc* __restrict__ gu, Exl3Desc* __restrict__ dn,
-                                          int* __restrict__ stage_ctr, int n_stage, unsigned long long stage_dev, int* __restrict__ stage_rec,
-                                          const int* __restrict__ pf_tab)
+                                          int* __restrict__ stage_ctr, int n_stage, unsigned long long stage_dev, int* __restrict__ stage_rec)
 {
     // Row blockIdx.x (multi-row MoE): its own idx / stage_rec / descriptor slices.
     idx += blockIdx.x * nr;
@@ -725,9 +722,7 @@ extern "C" __global__ void moe_build_desc(const int* __restrict__ idx, const int
         int slot = resid[key];
         unsigned long long to = 0;
         int ph = 0;
-        int pf = (slot < 0 && pf_tab) ? pf_tab[key] - 1 : -1;
         if (slot >= 0) { to = slot_tab[slot]; stage_rec[t] = -2; }
-        else if (pf >= 0) { to = stage_dev + (unsigned long long) pf * slot_bytes; stage_rec[t] = pf | PF_FLAG; ph = 1; }
         else
         {
             int ss = atomicAdd(stage_ctr, 1);
@@ -1007,7 +1002,7 @@ extern "C" __global__ void moe_stage(const int* __restrict__ idx, const int* __r
 {
     int t = blockIdx.y;
     int ss = stage_rec[t];
-    if (ss < 0 || (ss & PF_FLAG)) return;
+    if (ss < 0) return;
     size_t key = (size_t) l * n_exp + idx[t];
     const uint4* src = store + range_off[key] / 16;
     uint4* dst = stage + (size_t) ss * (slot_bytes / 16);
@@ -2406,7 +2401,7 @@ extern "C" __global__ void moe_desc_uniq(const int* __restrict__ idx, const int*
                                          const Exl3Desc* __restrict__ shared3, int l, int n_exp, int nr, int t_rows,
                                          Exl3Desc* __restrict__ gu, Exl3Desc* __restrict__ dn, int* __restrict__ pos, int* __restrict__ rec,
                                          int* __restrict__ uniq_id, int* __restrict__ uniq_rec,
-                                         int* __restrict__ stage_ctr, int n_stage, unsigned long long stage_dev, const int* __restrict__ pf_tab)
+                                         int* __restrict__ stage_ctr, int n_stage, unsigned long long stage_dev)
 {
     __shared__ int ids[128];
     __shared__ int nu;
@@ -2452,9 +2447,7 @@ extern "C" __global__ void moe_desc_uniq(const int* __restrict__ idx, const int*
             int slot = resid[key];
             unsigned long long to = 0;
             int ph = 0, sr;
-            int pf = (slot < 0 && pf_tab) ? pf_tab[key] - 1 : -1;
             if (slot >= 0) { to = slot_tab[slot]; sr = -2; }
-            else if (pf >= 0) { to = stage_dev + (unsigned long long) pf * slot_bytes; sr = pf | PF_FLAG; ph = 1; }
             else
             {
                 int ss = atomicAdd(stage_ctr, 1);
@@ -3654,30 +3647,4 @@ extern "C" __global__ void dense_gemm3(const half* __restrict__ w, const float* 
         if (t0 < T) { if (v0) y[(size_t) t0 * out + r0] = c[g][0]; if (v1) y[(size_t) t0 * out + r1] = c[g][2]; }
         if (t0 + 1 < T) { if (v0) y[(size_t) (t0 + 1) * out + r0] = c[g][1]; if (v1) y[(size_t) (t0 + 1) * out + r1] = c[g][3]; }
     }
-}
-
-
-// Next-layer prefetch plan: predicted experts (`pred`, npred ids for layer ln) that are neither resident nor already
-// prefetched get a staging slot; pf_tab[key] = slot + 1. Writes the (expert, slot) list for moe_stage (slot -1:
-// nothing to copy). One thread (npred <= 128, serial: duplicates and the table stay consistent).
-extern "C" __global__ void pf_plan(const int* __restrict__ pred, int npred, int ln, int n_exp, const int* __restrict__ resid,
-                                   int* __restrict__ pf_tab, int* __restrict__ stage_ctr, int n_stage, int* __restrict__ pf_e, int* __restrict__ pf_ss)
-{
-    if (threadIdx.x != 0) return;
-    int n = 0;
-    for (int i = 0; i < npred; ++i)
-    {
-        int e = pred[i];
-        size_t key = (size_t) ln * n_exp + e;
-        if (resid[key] < 0 && pf_tab[key] == 0)
-        {
-            int ss = atomicAdd(stage_ctr, 1);
-            if (ss >= n_stage) break;
-            pf_tab[key] = ss + 1;
-            pf_e[n] = e;
-            pf_ss[n] = ss;
-            ++n;
-        }
-    }
-    for (int i = n; i < npred; ++i) { pf_e[i] = 0; pf_ss[i] = -1; }
 }
