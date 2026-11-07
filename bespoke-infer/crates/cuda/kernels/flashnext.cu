@@ -1022,22 +1022,30 @@ extern "C" __global__ void batch_gemv4(const Exl3Desc* __restrict__ desc, const 
     const uint32_t* base = (const uint32_t*) d.trellis;
     size_t tile_u32 = (size_t) d.words >> 1;
     int kt = kt0 + warp;
-    uint32_t n0 = 0, n1 = 0;
+    // Two tiles in flight per warp (prefetch depth 2).
+    uint32_t n0 = 0, n1 = 0, m0 = 0, m1 = 0;
     if (kt < kt1)
     {
         const uint32_t* tp = base + ((size_t) kt * tiles_n + nt) * tile_u32;
         n0 = lane < nwords ? tp[lane] : 0u;
         n1 = lane + 32 < nwords ? tp[lane + 32] : 0u;
     }
+    if (kt + 4 < kt1)
+    {
+        const uint32_t* tp = base + ((size_t) (kt + 4) * tiles_n + nt) * tile_u32;
+        m0 = lane < nwords ? tp[lane] : 0u;
+        m1 = lane + 32 < nwords ? tp[lane + 32] : 0u;
+    }
     for (; kt < kt1; kt += 4)
     {
         uint32_t w0 = n0, w1 = n1;
-        int kn = kt + 4;
+        n0 = m0; n1 = m1;
+        int kn = kt + 8;
         if (kn < kt1)
         {
             const uint32_t* tp = base + ((size_t) kn * tiles_n + nt) * tile_u32;
-            n0 = lane < nwords ? tp[lane] : 0u;
-            n1 = lane + 32 < nwords ? tp[lane + 32] : 0u;
+            m0 = lane < nwords ? tp[lane] : 0u;
+            m1 = lane + 32 < nwords ? tp[lane + 32] : 0u;
         }
         uint32_t a0 = __shfl_sync(0xffffffff, w0, wi0 & 31), a1 = __shfl_sync(0xffffffff, w1, wi0 & 31);
         uint32_t b0 = __shfl_sync(0xffffffff, w0, wi1 & 31), b1 = __shfl_sync(0xffffffff, w1, wi1 & 31);
