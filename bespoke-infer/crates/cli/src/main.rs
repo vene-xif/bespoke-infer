@@ -613,7 +613,6 @@ fn main() -> Result<()> {
             let max_p = prompts.iter().map(|p| p.len()).max().unwrap_or(0);
             let mut eng = bespoke_cuda::flashnext::Engine::new(&gpu, &ck, &store, cfg.clone(), NgramTable::open(&ngram)?, max_p + n + 16, usize::MAX)?;
             let argmax = |l: &[f32]| l.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |b, (i, &v)| if v > b.1 { (i, v) } else { b }).0 as u32;
-            let topp = |l: &[f32]| { let m = l.iter().cloned().fold(f32::NEG_INFINITY, f32::max); let z: f32 = l.iter().map(|v| (v - m).exp()).sum(); 1.0 / z };
             let rows_for = |eng: &bespoke_cuda::flashnext::Engine, toks: &[u32], from: usize| -> Vec<Vec<u64>> {
                 (from..toks.len()).map(|i| ngram_rows_at(&cfg, &eng.ngram, toks, i)).collect()
             };
@@ -648,7 +647,7 @@ fn main() -> Result<()> {
                 let mut out = vec![x];
                 let mut drafts: Vec<u32> = vec![];
                 let (mut n_draft, mut n_acc, mut rounds) = (0usize, 0usize, 0usize);
-                let (mut t_ver, mut t_mtp, mut t_rb) = (0f64, 0f64, 0f64);
+                let (mut t_ver, mut t_mtp, mut t_rb, mut t_rows, mut t_pick) = (0f64, 0f64, 0f64, 0f64, 0f64);
                 let t1 = std::time::Instant::now();
                 while out.len() < n {
                     rounds += 1;
@@ -657,10 +656,13 @@ fn main() -> Result<()> {
                     rowtoks.extend(&drafts);
                     let mut all = toks.clone();
                     all.extend(&rowtoks);
+                    let tq = std::time::Instant::now();
                     let r = rows_for(&eng, &all, base);
+                    t_rows += tq.elapsed().as_secs_f64();
                     let tv = std::time::Instant::now();
                     let ls = if rowtoks.len() == 1 { vec![eng.step(x, &r[0])?] } else { eng.step_multi2(&rowtoks, &r)? };
                     t_ver += tv.elapsed().as_secs_f64();
+                    let tp = std::time::Instant::now();
                     let mut a = 1;
                     let mut next = argmax(&ls[0]);
                     for (j, &d) in drafts.iter().enumerate() {
@@ -672,6 +674,7 @@ fn main() -> Result<()> {
                         a += 1;
                         next = argmax(&ls[j + 1]);
                     }
+                    t_pick += tp.elapsed().as_secs_f64();
                     let tr = std::time::Instant::now();
                     if rowtoks.len() > 1 {
                         eng.spec_rollback(a)?;
@@ -713,9 +716,10 @@ fn main() -> Result<()> {
                         n_acc as f64 / n_draft.max(1) as f64
                     );
                     println!("  plain decode cache hit rate {:.1} %", 100.0 * hit_plain);
-                    println!("  per round: verify {:.1} ms, rollback + MTP fill {:.1} ms, drafting {:.1} ms ({:.1} ms per MTP call)",
+                    println!("  per round: verify {:.1} ms, rollback + MTP fill {:.1} ms, drafting {:.1} ms ({:.1} ms per MTP call), n-gram rows {:.1} ms, host picks {:.1} ms; total {:.1} ms",
                              t_ver * 1e3 / rounds as f64, t_rb * 1e3 / rounds as f64, t_mtp * 1e3 / rounds as f64,
-                             t_mtp * 1e3 / (rounds * k).max(1) as f64);
+                             t_mtp * 1e3 / (rounds * k).max(1) as f64, t_rows * 1e3 / rounds as f64, t_pick * 1e3 / rounds as f64,
+                             t_spec * 1e3 / rounds as f64);
                 }
             }
             }
