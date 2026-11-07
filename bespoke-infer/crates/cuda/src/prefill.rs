@@ -361,7 +361,10 @@ impl<'a> Engine<'a> {
         // Layer-major passes (default): every layer over up to BESPOKE_PF_PASS tokens before the next, so each
         // non-resident expert crosses PCIe once per pass instead of once per micro-batch. BESPOKE_PF_PASS=0: the old
         // token-major micro-batches.
-        let pass: usize = std::env::var("BESPOKE_PF_PASS").ok().and_then(|v| v.parse().ok()).unwrap_or(4096);
+        // Default pass size follows the VRAM margin kept beside the expert cache (a 4,096-token pass needs ~3 GB;
+        // the default 1.5 GB margin keeps ~650 more expert slots for decode, cuda LOG L-013).
+        let margin: usize = std::env::var("BESPOKE_MARGIN_MIB").ok().and_then(|v| v.parse().ok()).unwrap_or(1536);
+        let pass: usize = std::env::var("BESPOKE_PF_PASS").ok().and_then(|v| v.parse().ok()).unwrap_or(if margin >= 3072 { 4096 } else { 2048 });
         if pass > 0 {
             let mut out = vec![];
             let mut i = 0;

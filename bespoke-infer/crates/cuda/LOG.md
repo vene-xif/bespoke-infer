@@ -254,3 +254,16 @@ None.
   fixed margin; KV in f16 at long contexts), (2) admission / eviction policy (adapt faster to a new text;
   seed from a routing profile like Strata's `--expert-profile`), (3) MTP: draft routing could prefetch.
 - **Verdict:** finding (no code change adopted; v5 kept behind BESPOKE_GEMV=5 for reference).
+
+## L-013 · Expert-cache policy sweep; margin vs prefill pass
+
+- **Date:** 2026-11-07
+- **Change:** `BESPOKE_DECAY` (score decay per token, default 0.98; renormalization period scales with it).
+- **Result (gpu-depth, design_4096, depths 1,024 / 3,600):**
+  - admit 64 / decay 0.98 (default): 29.6 / 22.9 ms, 66.7 / 89.2 % hits. admit 256: same (the cap does not
+    bind — candidates must beat the weakest resident). decay 0.9: worse (31.5 / 24.9 ms). admit 512 / decay
+    0.95: worse. The cache is capacity-limited (long tail), not policy-limited.
+  - Capacity: margin 1,536 MiB + 2,048-token passes vs 3,072 MiB + 4,096: decode 28.6 / 22.6 vs 29.8 / 23.4 ms
+    (hits 69.6 / 91.6 vs 66.7 / 89.2 %); prefill (4,096 tokens) 498 vs 592 t/s.
+- **Verdict:** policy unchanged; pass size now follows the margin (2,048 at the default 1.5 GB, 4,096 at ≥ 3 GB).
+  The margin / pass pair is a bundle parameter for the tuner (decode-heavy vs prefill-heavy workloads).
