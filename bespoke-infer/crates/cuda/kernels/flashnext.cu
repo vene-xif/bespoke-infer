@@ -1370,3 +1370,64 @@ extern "C" __global__ void gemv_rows_vt(const void* __restrict__ w, int wtype, c
         y[(size_t) threadIdx.x * out + row] = s;
     }
 }
+template <int T>
+__device__ __forceinline__ void gemv_rows_vt_t(const void* __restrict__ w, int wtype, const float* __restrict__ x,
+                                               float* __restrict__ y, int out, int in, int whole_block)
+{
+    __shared__ float red[T][32];
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    int row = whole_block ? blockIdx.x : blockIdx.x * nw + warp;
+    if (row >= out) return;
+    const uint4* wr = (const uint4*) ((const uint16_t*) w + (size_t) row * in);
+    int nv = in / 8;
+    int start = whole_block ? threadIdx.x : lane, step = whole_block ? blockDim.x : 32;
+    float acc[T];
+#pragma unroll
+    for (int r = 0; r < T; ++r) acc[r] = 0.f;
+    float wf[8];
+    for (int v = start; v < nv; v += step)
+    {
+        unpack8(wr[v], wtype, wf);
+#pragma unroll
+        for (int r = 0; r < T; ++r)
+        {
+            const float4* xr = (const float4*) (x + (size_t) r * in);
+            const float4 xa = xr[2 * v], xb = xr[2 * v + 1];
+            acc[r] += wf[0] * xa.x + wf[1] * xa.y + wf[2] * xa.z + wf[3] * xa.w + wf[4] * xb.x + wf[5] * xb.y + wf[6] * xb.z + wf[7] * xb.w;
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < T; ++r)
+    {
+        float a = acc[r];
+        for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffff, a, o);
+        if (!whole_block)
+        {
+            if (lane == 0) y[(size_t) r * out + row] = a;
+        }
+        else if (lane == 0) red[r][warp] = a;
+    }
+    if (!whole_block) return;
+    __syncthreads();
+    if (threadIdx.x < T)
+    {
+        float s = 0.f;
+        for (int i = 0; i < nw; ++i) s += red[threadIdx.x][i];
+        y[(size_t) threadIdx.x * out + row] = s;
+    }
+}
+
+extern "C" __global__ void gemv_rows_vt_2(const void* __restrict__ w, int wt, const float* __restrict__ x, float* __restrict__ y, int out, int in, int wb)
+{ gemv_rows_vt_t<2>(w, wt, x, y, out, in, wb); }
+extern "C" __global__ void gemv_rows_vt_3(const void* __restrict__ w, int wt, const float* __restrict__ x, float* __restrict__ y, int out, int in, int wb)
+{ gemv_rows_vt_t<3>(w, wt, x, y, out, in, wb); }
+extern "C" __global__ void gemv_rows_vt_4(const void* __restrict__ w, int wt, const float* __restrict__ x, float* __restrict__ y, int out, int in, int wb)
+{ gemv_rows_vt_t<4>(w, wt, x, y, out, in, wb); }
+extern "C" __global__ void gemv_rows_vt_5(const void* __restrict__ w, int wt, const float* __restrict__ x, float* __restrict__ y, int out, int in, int wb)
+{ gemv_rows_vt_t<5>(w, wt, x, y, out, in, wb); }
+extern "C" __global__ void gemv_rows_vt_6(const void* __restrict__ w, int wt, const float* __restrict__ x, float* __restrict__ y, int out, int in, int wb)
+{ gemv_rows_vt_t<6>(w, wt, x, y, out, in, wb); }
+extern "C" __global__ void gemv_rows_vt_7(const void* __restrict__ w, int wt, const float* __restrict__ x, float* __restrict__ y, int out, int in, int wb)
+{ gemv_rows_vt_t<7>(w, wt, x, y, out, in, wb); }
+extern "C" __global__ void gemv_rows_vt_8(const void* __restrict__ w, int wt, const float* __restrict__ x, float* __restrict__ y, int out, int in, int wb)
+{ gemv_rows_vt_t<8>(w, wt, x, y, out, in, wb); }
