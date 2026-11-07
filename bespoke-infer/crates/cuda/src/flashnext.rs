@@ -778,10 +778,10 @@ impl<'a> Engine<'a> {
             b_rot_in: f("batch_rot_in")?,
             b_gemv: f(match std::env::var("BESPOKE_GEMV").as_deref() {
                 Ok("3") => "batch_gemv3",
+                Ok("4") => "batch_gemv4",
                 Ok("5") => "batch_gemv5",
-                Ok("9") => "batch_gemv9",
                 Ok("9w") => "batch_gemv9w",
-                _ => "batch_gemv4",
+                _ => "batch_gemv9",
             })?,
             b_rot_out: f("batch_rot_out")?,
             b_gemv_rows: f("batch_gemv4_rows")?,
@@ -872,7 +872,7 @@ impl<'a> Engine<'a> {
         let ple_hist = s.alloc_zeros::<f32>(cfg.hc_count * cfg.hidden_size * (cfg.ple_conv_kernel_size - 1) * cfg.ngram_size)?;
         if std::env::var("BESPOKE_GEMV").as_deref() != Ok("3") {
             let all_mul1 = exl3.values().all(|d| d.cb == 2) && store.descs.iter().flatten().flatten().all(|d| d.cb == 2);
-            ensure!(all_mul1, "the default GEMV (v4) needs mul1-codebook weights everywhere; set BESPOKE_GEMV=3");
+            ensure!(all_mul1, "the default GEMV (v9) needs mul1-codebook weights everywhere; set BESPOKE_GEMV=3");
         }
         let mut names: Vec<&String> = exl3.keys().collect();
         names.sort();
