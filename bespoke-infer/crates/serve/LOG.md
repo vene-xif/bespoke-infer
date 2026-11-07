@@ -48,3 +48,17 @@ None.
   5.5 s fresh; greedy reply identical to the fresh run.
 - **Verdict:** ADOPTED. (The CUDA engine still resets: needs the same checkpoint hooks.)
 - **Commit:** (this)
+
+## L-004 · Flash Next on vene through the server: W1-style numbers; CUDA checkpoints
+
+- **Date:** 2026-11-07
+- **Change:** CUDA engine recurrent-state checkpoints (GDN conv + S, PLE history; pinned host, ≤ 4 slots) behind
+  the `Backend::snapshot` / `restore` hooks — multi-turn prefix reuse now works on vene too.
+- **Result (vene, `bespoke serve`, BESPOKE_MARGIN_MIB=3072, ctx 32k):**
+  - W1-style request (8,814-token Rust-code prompt, 512 tokens, temperature 1.0 / top-p 0.95 / top-k 20):
+    prefill 358 t/s cold, **539 t/s** warm; decode **33–35 t/s** at that depth (engine step ~29 ms; ~17 ms
+    at shallow depth with a warm cache, cuda LOG L-009). Strata on the same class of workload: ~1,100–1,250 /
+    ~88–93 (with MTP).
+  - 2-turn chat over 3.8k tokens: turn 2 reused 3,895 / 3,920 tokens, 2.8 s vs 9.5 s.
+  - Chat with thinking, tool calls: verified earlier this session (vene, port 8095).
+- **Verdict:** ADOPTED
