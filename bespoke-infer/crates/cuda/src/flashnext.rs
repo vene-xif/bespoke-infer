@@ -433,6 +433,10 @@ struct Kernels {
     ple_gate: CudaFunction,
     ple_conv: CudaFunction,
     b_rot_in: CudaFunction,
+    /// GEMV v11 path (default): rot_in_xb writes x in the mma fragment layout, batch_gemv11 reads it; T rows per call.
+    v11: bool,
+    rot_in_xb: CudaFunction,
+    gemv11: CudaFunction,
     b_gemv: CudaFunction,
     b_rot_out: CudaFunction,
     b_gemv_rows: CudaFunction,
@@ -805,6 +809,9 @@ impl<'a> Engine<'a> {
             ple_gate: f("ple_gate")?,
             ple_conv: f("ple_conv")?,
             b_rot_in: f("batch_rot_in")?,
+            v11: std::env::var("BESPOKE_GEMV").is_err(),
+            rot_in_xb: f("rot_in_xb")?,
+            gemv11: f("batch_gemv11")?,
             b_gemv: f(match std::env::var("BESPOKE_GEMV").as_deref() {
                 Ok("3") => "batch_gemv3",
                 Ok("4") => "batch_gemv4",
@@ -1156,10 +1163,18 @@ impl<'a> Engine<'a> {
         let s = &self.gpu.stream;
         let (xs, ki) = (x_stride as i32, k as i32);
         let one = 1i32;
-        let mut b = s.launch_builder(&self.k.b_rot_in);
-        b.arg(descs).arg(x).arg(&xs).arg(xr).arg(&ki).arg(&phase).arg(&one);
-        let cfg = LaunchConfig { grid_dim: ((k / 128) as u32, count as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
-        unsafe { b.launch(cfg)? };
+        if self.k.v11 {
+            let zero = 0i32;
+            let mut b = s.launch_builder(&self.k.rot_in_xb);
+            b.arg(descs).arg(x).arg(&zero).arg(&xs).arg(&one).arg(xr).arg(&phase).arg(&one);
+            let cfg = LaunchConfig { grid_dim: ((k / 128) as u32, count as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+            unsafe { b.launch(cfg)? };
+        } else {
+            let mut b = s.launch_builder(&self.k.b_rot_in);
+            b.arg(descs).arg(x).arg(&xs).arg(xr).arg(&ki).arg(&phase).arg(&one);
+            let cfg = LaunchConfig { grid_dim: ((k / 128) as u32, count as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+            unsafe { b.launch(cfg)? };
+        }
         let splits = self.exl3_splits(count, k, n);
         Ok((splits, tmp::<f32>(s, count * splits as usize * n)?))
     }
@@ -1169,6 +1184,14 @@ impl<'a> Engine<'a> {
                        part: &mut CudaSlice<f32>, splits: i32, phase: i32) -> Result<()> {
         let s = &self.gpu.stream;
         let (ki, ni) = (k as i32, n as i32);
+        if self.k.v11 {
+            let one = 1i32;
+            let mut b = s.launch_builder(&self.k.gemv11);
+            b.arg(descs).arg(xr).arg(part).arg(&ni).arg(&splits).arg(&phase).arg(&one);
+            let cfg = LaunchConfig { grid_dim: ((n / 16) as u32, count as u32, splits as u32), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+            unsafe { b.launch(cfg)? };
+            return Ok(());
+        }
         let smem = ((k / 16).div_ceil(splits as usize) * 16 * 4) as u32;
         let mut b = s.launch_builder(&self.k.b_gemv);
         b.arg(descs).arg(xr).arg(&ki).arg(part).arg(&ni).arg(&splits).arg(&phase);
@@ -1227,6 +1250,26 @@ impl<'a> Engine<'a> {
         let i = self.exl3_idx[name];
         let repv = self.exl3_rep.slice(i * 8 * sz..(i * 8 + t) * sz);
         let mut xr = tmp::<f32>(s, t * k)?;
+        if self.k.v11 {
+            // One descriptor, T rows: same kernels and splits as the single-row path (bit-identical per row).
+            let d1 = self.exl3_desc.slice(i * sz..(i + 1) * sz);
+            let (ki, ni, ph, one, zero, ti) = (k as i32, n as i32, -1i32, 1i32, 0i32, t as i32);
+            {
+                let mut b = s.launch_builder(&self.k.rot_in_xb);
+                b.arg(&d1).arg(x).arg(&ki).arg(&zero).arg(&one).arg(&mut xr).arg(&ph).arg(&ti);
+                unsafe { b.launch(LaunchConfig { grid_dim: ((k / 128) as u32, t as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 })? };
+            }
+            let splits = self.exl3_splits(1, k, n);
+            let mut part = tmp::<f32>(s, t * splits as usize * n)?;
+            {
+                let mut b = s.launch_builder(&self.k.gemv11);
+                b.arg(&d1).arg(&xr).arg(&mut part).arg(&ni).arg(&splits).arg(&ph).arg(&ti);
+                unsafe { b.launch(LaunchConfig { grid_dim: ((n / 16) as u32, 1, splits as u32), block_dim: (128, 1, 1), shared_mem_bytes: 0 })? };
+            }
+            let mut y = tmp::<f32>(s, t * n)?;
+            self.exl3_stage_out_into(&repv, t, n, &part, splits, &mut y, -1)?;
+            return Ok(y);
+        }
         {
             let (xs, ki, ph, one) = (k as i32, k as i32, -1i32, 1i32);
             let mut b = s.launch_builder(&self.k.b_rot_in);
@@ -1935,15 +1978,25 @@ impl<'a> Engine<'a> {
         let mut a = tmp::<f32>(&s, u * t * inter)?;
         let mut ar = tmp::<f32>(&s, u * t * inter)?;
         let mut yd = tmp::<f32>(&s, u * t * h)?;
-        let gsplits = self.exl3_splits(2 * u, h, inter);
-        let dsplits = self.exl3_splits(u, inter, h);
+        // The single-row path's split choice (identical per-row arithmetic).
+        let gsplits = self.exl3_splits(2 * (nr + 1), h, inter);
+        let dsplits = self.exl3_splits(nr + 1, inter, h);
         let mut gpart = tmp::<f32>(&s, 2 * u * t * gsplits as usize * inter)?;
         let mut dpart = tmp::<f32>(&s, u * t * dsplits as usize * h)?;
         let (ui, ii, ti, hi) = (u as i32, inter as i32, t as i32, h as i32);
         let rows_cfg = |k_or_n: usize, count: usize| LaunchConfig { grid_dim: ((k_or_n / 128) as u32, count as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+        let v11 = self.k.v11;
         let gemv = |descs: &cudarc::driver::CudaView<u8>, count: usize, k: usize, n: usize, xr: &CudaSlice<f32>, part: &mut CudaSlice<f32>,
                     splits: i32, phase: i32| -> Result<()> {
             let (ki, ni) = (k as i32, n as i32);
+            if v11 {
+                let ti = t as i32;
+                let mut b = s.launch_builder(&self.k.gemv11);
+                b.arg(descs).arg(xr).arg(part).arg(&ni).arg(&splits).arg(&phase).arg(&ti);
+                let cfg = LaunchConfig { grid_dim: ((n / 16) as u32, count as u32, splits as u32), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+                unsafe { b.launch(cfg)? };
+                return Ok(());
+            }
             let smem = ((k / 16).div_ceil(splits as usize) * 8 * 4 * t) as u32;
             let mut b = s.launch_builder(&self.k.gemv9_rows[t - 1]);
             b.arg(descs).arg(xr).arg(&ki).arg(part).arg(&ni).arg(&splits).arg(&phase);
@@ -1959,9 +2012,16 @@ impl<'a> Engine<'a> {
             }
             {
                 let (sr, sm) = (h as i32, 0i32);
-                let mut b = s.launch_builder(&self.k.rot_in_rows);
-                b.arg(&gu_v).arg(x).arg(&sr).arg(&sm).arg(&mut xr).arg(&hi).arg(&phase).arg(&ti);
-                unsafe { b.launch(rows_cfg(h, 2 * u * t))? };
+                if v11 {
+                    let one = 1i32;
+                    let mut b = s.launch_builder(&self.k.rot_in_xb);
+                    b.arg(&gu_v).arg(x).arg(&sr).arg(&sm).arg(&one).arg(&mut xr).arg(&phase).arg(&ti);
+                    unsafe { b.launch(rows_cfg(h, 2 * u * t))? };
+                } else {
+                    let mut b = s.launch_builder(&self.k.rot_in_rows);
+                    b.arg(&gu_v).arg(x).arg(&sr).arg(&sm).arg(&mut xr).arg(&hi).arg(&phase).arg(&ti);
+                    unsafe { b.launch(rows_cfg(h, 2 * u * t))? };
+                }
             }
             self.mark_ev("v_gu_rot_in")?;
             gemv(&gu_v, 2 * u, h, inter, &xr, &mut gpart, gsplits, phase)?;
@@ -1980,9 +2040,16 @@ impl<'a> Engine<'a> {
             self.mark_ev("v_swiglu")?;
             {
                 let (sr, sm) = (inter as i32, (t * inter) as i32);
-                let mut b = s.launch_builder(&self.k.rot_in_rows);
-                b.arg(&dn_v).arg(&a).arg(&sr).arg(&sm).arg(&mut ar).arg(&ii).arg(&phase).arg(&ti);
-                unsafe { b.launch(rows_cfg(inter, u * t))? };
+                if v11 {
+                    let one = 1i32;
+                    let mut b = s.launch_builder(&self.k.rot_in_xb);
+                    b.arg(&dn_v).arg(&a).arg(&sr).arg(&sm).arg(&one).arg(&mut ar).arg(&phase).arg(&ti);
+                    unsafe { b.launch(rows_cfg(inter, u * t))? };
+                } else {
+                    let mut b = s.launch_builder(&self.k.rot_in_rows);
+                    b.arg(&dn_v).arg(&a).arg(&sr).arg(&sm).arg(&mut ar).arg(&ii).arg(&phase).arg(&ti);
+                    unsafe { b.launch(rows_cfg(inter, u * t))? };
+                }
             }
             self.mark_ev("v_dn_rot_in")?;
             gemv(&dn_v, u, inter, h, &ar, &mut dpart, dsplits, phase)?;
@@ -2084,10 +2151,17 @@ impl<'a> Engine<'a> {
             } else {
                 {
                     let (xs, ki, xdiv) = (h as i32, h as i32, (2 * ne) as i32);
-                    let mut b = s.launch_builder(&self.k.b_rot_in);
-                    b.arg(&gu_v).arg(x).arg(&xs).arg(&mut xr).arg(&ki).arg(&phase).arg(&xdiv);
                     let cfg = LaunchConfig { grid_dim: ((h / 128) as u32, (t * 2 * ne) as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
-                    unsafe { b.launch(cfg)? };
+                    if self.k.v11 {
+                        let (zero, one) = (0i32, 1i32);
+                        let mut b = s.launch_builder(&self.k.rot_in_xb);
+                        b.arg(&gu_v).arg(x).arg(&zero).arg(&xs).arg(&xdiv).arg(&mut xr).arg(&phase).arg(&one);
+                        unsafe { b.launch(cfg)? };
+                    } else {
+                        let mut b = s.launch_builder(&self.k.b_rot_in);
+                        b.arg(&gu_v).arg(x).arg(&xs).arg(&mut xr).arg(&ki).arg(&phase).arg(&xdiv);
+                        unsafe { b.launch(cfg)? };
+                    }
                 }
                 self.exl3_stage_gemv(&gu_v, 2 * ne * t, h, inter, &xr, &mut gpart, gsplits, phase)?;
             }
