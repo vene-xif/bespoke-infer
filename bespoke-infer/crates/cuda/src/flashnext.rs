@@ -1941,7 +1941,7 @@ fn upload_exl3(gpu: &Gpu, lin: &Linear) -> Result<Exl3Dev> {
 
 /// Standalone decode-GEMV probe (one EXL3 tensor, no expert store): rot_in + GEMV (`kernel`) + rot_out, `iters`
 /// times; returns µs per call. Small enough to run under a profiler.
-pub fn gemv_probe(gpu: &Gpu, lin: &Linear, kernel: &str, iters: usize) -> Result<f64> {
+pub fn gemv_probe(gpu: &Gpu, lin: &Linear, kernel: &str, iters: usize, threads: u32) -> Result<f64> {
     let s = gpu.stream.clone();
     let module = gpu.ctx.load_module(Ptx::from_binary(cubins::FLASHNEXT.to_vec()))?;
     let (rot_in, gemv, rot_out) = (module.load_function("batch_rot_in")?, module.load_function(kernel)?, module.load_function("batch_rot_out")?);
@@ -1962,7 +1962,7 @@ pub fn gemv_probe(gpu: &Gpu, lin: &Linear, kernel: &str, iters: usize) -> Result
         let smem = ((k / 16).div_ceil(splits) * 16 * 4) as u32;
         let mut b = s.launch_builder(&gemv);
         b.arg(&desc).arg(&*xr).arg(&ki).arg(&mut *part).arg(&ni).arg(&sp).arg(&ph);
-        unsafe { b.launch(LaunchConfig { grid_dim: ((n / 16) as u32, 1, splits as u32), block_dim: (128, 1, 1), shared_mem_bytes: smem })? };
+        unsafe { b.launch(LaunchConfig { grid_dim: ((n / 16) as u32, 1, splits as u32), block_dim: (threads, 1, 1), shared_mem_bytes: smem })? };
         let mut b = s.launch_builder(&rot_out);
         b.arg(&desc).arg(&*part).arg(&ni).arg(&sp).arg(&mut *y).arg(&ni).arg(&ph);
         unsafe { b.launch(LaunchConfig { grid_dim: ((n / 128) as u32, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 })? };

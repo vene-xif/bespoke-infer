@@ -150,6 +150,8 @@ enum Cmd {
         kernel: String,
         #[arg(long, default_value_t = 200)]
         iters: usize,
+        #[arg(long, default_value_t = 128)]
+        threads: u32,
     },
     /// Prefill primitives vs the decode path on random rows (needs `--features cuda`).
     #[cfg(feature = "cuda")]
@@ -659,12 +661,12 @@ fn main() -> Result<()> {
             Ok(())
         }
         #[cfg(feature = "cuda")]
-        Cmd::CudaGemvProbe { model, tensor, kernel, iters } => {
+        Cmd::CudaGemvProbe { model, tensor, kernel, iters, threads } => {
             let ck = bespoke_model::Checkpoint::open(&model)?;
             let gpu = bespoke_cuda::Gpu::new(0)?;
             let lin = ck.exl3(&tensor)?;
             let bytes = lin.trellis.len() * 2;
-            let us = bespoke_cuda::flashnext::gemv_probe(&gpu, &lin, &kernel, iters)?;
+            let us = bespoke_cuda::flashnext::gemv_probe(&gpu, &lin, &kernel, iters, threads)?;
             println!("{tensor} [{}x{}] {kernel}: {us:.1} us, {:.0} GB/s", lin.in_features, lin.out_features, bytes as f64 / us / 1e3);
             Ok(())
         }
