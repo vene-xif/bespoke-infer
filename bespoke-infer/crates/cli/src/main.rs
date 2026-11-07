@@ -114,6 +114,9 @@ enum Cmd {
         depths: Vec<usize>,
         #[arg(long, default_value_t = 256)]
         n: usize,
+        /// Rows per step: > 1 decodes the text in chunks with step_multi2 (all-accepted verify cost).
+        #[arg(long, default_value_t = 1)]
+        rows: usize,
     },
     /// Greedy speculative decoding (MTP drafts, step_multi2 verify, rollback) vs plain greedy decoding: outputs must
     /// match token for token; reports speed and acceptance (needs `--features cuda`, BESPOKE_MTP=1).
@@ -533,7 +536,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         #[cfg(feature = "cuda")]
-        Cmd::GpuDepth { model, ngram, inputs, case, depths, n } => {
+        Cmd::GpuDepth { model, ngram, inputs, case, depths, n, rows: nrows } => {
             use bespoke_model::flashnext::{ngram_rows, Config, NgramTable};
             let ck = bespoke_model::Checkpoint::open(&model)?;
             let cfg = Config::load(&model)?;
@@ -555,8 +558,14 @@ fn main() -> Result<()> {
                     }
                     let (h0, m0) = eng.cache_stats();
                     let t0 = std::time::Instant::now();
-                    for i in d..d + n {
-                        eng.step(toks[i], &rows[i])?;
+                    if nrows <= 1 {
+                        for i in d..d + n {
+                            eng.step(toks[i], &rows[i])?;
+                        }
+                    } else {
+                        for i in (d..d + n).step_by(nrows) {
+                            eng.step_multi2(&toks[i..i + nrows], &rows[i..i + nrows])?;
+                        }
                     }
                     let dt = t0.elapsed().as_secs_f64() / n as f64;
                     let (h1, m1) = eng.cache_stats();
@@ -568,6 +577,9 @@ fn main() -> Result<()> {
                             let tot: f64 = p.values().sum();
                             let v: Vec<String> = p.iter().map(|(k, ms)| format!("{k} {:.2}", ms / n as f64)).collect();
                             println!("  phases (ms/token, sum {:.2}): {}", tot / n as f64, v.join(", "));
+                        }
+                        if nrows > 1 {
+                            println!("  rows {nrows}: {:.1} ms per step_multi2 call", dt * nrows as f64 * 1e3);
                         }
                         println!("depth {d}: [{} slots] {:.1} ms/token ({:.1} t/s), cache hit rate {:.1} %, misses/token {:.1}; next-layer prediction recall {:.3}, of misses {:.3}; experts per layer over 5 tokens {:.1} / 50", eng.cache_slots(), dt * 1e3, 1.0 / dt, 100.0 * dh as f64 / (dh + dm).max(1) as f64, dm as f64 / n as f64, ps[0] as f64 / ps[1].max(1) as f64, ps[2] as f64 / ps[3].max(1) as f64, eng.union_stats[0] as f64 / eng.union_stats[1].max(1) as f64);
                     }
