@@ -628,6 +628,7 @@ fn main() -> Result<()> {
                 let mut toks = ptoks.clone();
                 let mut x = argmax(&lg);
                 let mut plain = vec![x];
+                let (ph0, pm0) = eng.cache_stats();
                 let t0 = std::time::Instant::now();
                 while plain.len() < n {
                     toks.push(x);
@@ -636,6 +637,8 @@ fn main() -> Result<()> {
                     plain.push(x);
                 }
                 let t_plain = t0.elapsed().as_secs_f64();
+                let (ph1, pm1) = eng.cache_stats();
+                let hit_plain = (ph1 - ph0) as f64 / ((ph1 - ph0) + (pm1 - pm0)).max(1) as f64;
                 // Speculative greedy.
                 eng.reset()?;
                 let r = rows_for(&eng, &ptoks, 0);
@@ -709,6 +712,7 @@ fn main() -> Result<()> {
                         t_plain / t_spec,
                         n_acc as f64 / n_draft.max(1) as f64
                     );
+                    println!("  plain decode cache hit rate {:.1} %", 100.0 * hit_plain);
                     println!("  per round: verify {:.1} ms, rollback + MTP fill {:.1} ms, drafting {:.1} ms ({:.1} ms per MTP call)",
                              t_ver * 1e3 / rounds as f64, t_rb * 1e3 / rounds as f64, t_mtp * 1e3 / rounds as f64,
                              t_mtp * 1e3 / (rounds * k).max(1) as f64);
