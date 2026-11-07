@@ -620,10 +620,14 @@ fn main() -> Result<()> {
             for (ci, ptoks) in prompts.iter().enumerate() {
             let ptoks = ptoks.clone();
             for pass in 0..2 {
-                // Plain greedy.
+                // Plain greedy. One prefill for both runs (state checkpoint after it): prefill numerics depend on the
+                // expert cache's contents (chunked MoE combine order), which differ between the two runs.
                 eng.reset()?;
                 let r = rows_for(&eng, &ptoks, 0);
                 let lg = eng.prefill(&ptoks, &r)?;
+                let lg0 = lg.clone();
+                eng.state_snapshot()?;
+                let p_pos = ptoks.len();
                 let mut toks = ptoks.clone();
                 let mut x = argmax(&lg);
                 let mut plain = vec![x];
@@ -638,10 +642,9 @@ fn main() -> Result<()> {
                 let t_plain = t0.elapsed().as_secs_f64();
                 let (ph1, pm1) = eng.cache_stats();
                 let hit_plain = (ph1 - ph0) as f64 / ((ph1 - ph0) + (pm1 - pm0)).max(1) as f64;
-                // Speculative greedy.
-                eng.reset()?;
-                let r = rows_for(&eng, &ptoks, 0);
-                let lg = eng.prefill(&ptoks, &r)?;
+                // Speculative greedy, from the same post-prefill state.
+                eng.state_restore(p_pos)?;
+                let lg = lg0;
                 let mut toks = ptoks.clone();
                 let mut x = argmax(&lg);
                 let mut out = vec![x];
