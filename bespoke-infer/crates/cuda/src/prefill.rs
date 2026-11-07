@@ -420,7 +420,7 @@ impl<'a> Engine<'a> {
         let mut pass: usize = std::env::var("BESPOKE_PF_PASS").ok().and_then(|v| v.parse().ok()).unwrap_or(16384);
         let _ = margin;
         if pass > 0 && std::env::var("BESPOKE_PF_PASS").is_err() {
-            // Fit the pass to free VRAM (activations ~110 KB per token beside a 700 MB reserve; free includes the
+            // Fit the pass to free VRAM (activations ~80 KB per token beside a 600 MB reserve; free includes the
             // mempool's spare reservation).
             let (free, _) = cudarc::driver::result::mem_get_info()?;
             let mut spare = 0usize;
@@ -437,7 +437,7 @@ impl<'a> Engine<'a> {
                     }
                 }
             }
-            let fit = (free + spare).saturating_sub(700 << 20) / (110 << 10);
+            let fit = (free + spare).saturating_sub(600 << 20) / (80 << 10);
             pass = pass.min(fit.max(1024));
         }
         if pass > 0 {
