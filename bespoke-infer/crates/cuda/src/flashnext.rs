@@ -654,6 +654,11 @@ impl<'a> Engine<'a> {
     }
 
     /// Forget the sequence (state, KV, n-gram conv history); keeps weights and the expert cache.
+    /// The MTP draft layer is loaded (BESPOKE_MTP=1).
+    pub fn has_mtp(&self) -> bool {
+        self.layers.len() > self.cfg.num_hidden_layers
+    }
+
     pub fn reset(&mut self) -> Result<()> {
         let s = self.gpu.stream.clone();
         for st in &mut self.layers {

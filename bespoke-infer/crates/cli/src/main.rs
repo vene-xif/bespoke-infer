@@ -1233,18 +1233,68 @@ fn gpu_forward(model: PathBuf, ngram: PathBuf, inputs: PathBuf, cases: Vec<Strin
 struct GpuBackend<'a> {
     eng: bespoke_cuda::flashnext::Engine<'a>,
     toks: Vec<u32>,
+    /// The MTP drafter has a hidden state to start from (a decode step or verify ran since the last prefill / reset).
+    spec_ready: bool,
+    /// Rows fed by the last verify.
+    last_verify: usize,
 }
 
 #[cfg(feature = "cuda")]
 impl bespoke_serve::Backend for GpuBackend<'_> {
     fn reset(&mut self) -> Result<()> {
         self.toks.clear();
+        self.spec_ready = false;
         self.eng.reset()
     }
     fn step(&mut self, token: u32) -> Result<Vec<f32>> {
         self.toks.push(token);
         let ids = bespoke_model::flashnext::ngram_rows_at(&self.eng.cfg, &self.eng.ngram, &self.toks, self.toks.len() - 1);
+        self.spec_ready = true;
         self.eng.step(token, &ids)
+    }
+    fn spec_k(&self) -> usize {
+        if !self.eng.has_mtp() {
+            return 0;
+        }
+        std::env::var("BESPOKE_SPEC_K").ok().and_then(|v| v.parse().ok()).unwrap_or(2).min(7)
+    }
+    fn draft(&mut self, last: u32, k: usize) -> Result<Vec<u32>> {
+        if !self.spec_ready {
+            return Ok(vec![]);
+        }
+        let pmin: f32 = std::env::var("BESPOKE_SPEC_PMIN").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+        let mut out = vec![];
+        let mut prev = last;
+        for i in 0..k {
+            let (t, p) = self.eng.mtp_draft(prev, i)?;
+            if p < pmin {
+                break;
+            }
+            out.push(t);
+            prev = t;
+        }
+        Ok(out)
+    }
+    fn verify(&mut self, toks: &[u32]) -> Result<Vec<Vec<f32>>> {
+        let start = self.toks.len();
+        self.toks.extend_from_slice(toks);
+        let ids: Vec<Vec<u64>> = (start..self.toks.len())
+            .map(|i| bespoke_model::flashnext::ngram_rows_at(&self.eng.cfg, &self.eng.ngram, &self.toks, i))
+            .collect();
+        self.last_verify = toks.len();
+        self.spec_ready = true;
+        if toks.len() == 1 {
+            return Ok(vec![self.eng.step(toks[0], &ids[0])?]);
+        }
+        self.eng.step_multi2(toks, &ids)
+    }
+    fn accept(&mut self, keep: usize) -> Result<()> {
+        if self.last_verify > 1 {
+            self.eng.spec_rollback(keep)?;
+        }
+        let drop = self.last_verify - keep;
+        self.toks.truncate(self.toks.len() - drop);
+        Ok(())
     }
     fn tokens(&self) -> &[u32] {
         &self.toks
@@ -1263,6 +1313,7 @@ impl bespoke_serve::Backend for GpuBackend<'_> {
         let ids: Vec<Vec<u64>> = (start..self.toks.len())
             .map(|i| bespoke_model::flashnext::ngram_rows_at(&self.eng.cfg, &self.eng.ngram, &self.toks, i))
             .collect();
+        self.spec_ready = false;
         self.eng.prefill(tokens, &ids)
     }
     fn snapshot(&mut self) -> Result<()> {
@@ -1282,10 +1333,12 @@ impl bespoke_serve::Backend for GpuBackend<'_> {
             Some(p) => {
                 self.eng.state_restore(p)?;
                 self.toks.truncate(p);
+                self.spec_ready = false;
                 Ok(p)
             }
             None => {
                 self.toks.clear();
+                self.spec_ready = false;
                 self.eng.reset()?;
                 Ok(0)
             }
@@ -1341,7 +1394,7 @@ fn serve(model: PathBuf, ngram: PathBuf, addr: String, name: String, ctx: usize,
         let store = bespoke_cuda::flashnext::ExpertStore::build(&ck, &cfg)?;
         let ngt = bespoke_model::flashnext::NgramTable::open(&ngram)?;
         let eng = bespoke_cuda::flashnext::Engine::new(&gpu, &ck, &store, cfg, ngt, ctx, usize::MAX)?;
-        let mut backend = GpuBackend { eng, toks: vec![] };
+        let mut backend = GpuBackend { eng, toks: vec![], spec_ready: false, last_verify: 0 };
         ready();
         bespoke_serve::server::worker_loop(&mut backend, jrx);
         Ok(())

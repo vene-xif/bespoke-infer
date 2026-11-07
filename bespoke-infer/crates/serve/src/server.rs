@@ -77,7 +77,60 @@ pub fn run_job(backend: &mut dyn Backend, job: &Job) -> Result<JobStats> {
     let t1 = std::time::Instant::now();
     let mut generated: Vec<u32> = vec![];
     let mut step_s = 0f64;
-    for i in 0..job.max_tokens {
+    let k = backend.spec_k();
+    if k > 0 && job.max_tokens > 0 {
+        // Speculative decoding: draft, verify [tok, drafts...] in one step, sample each verified row with the job's
+        // sampler (seeded per position, as below). A draft is kept only if it equals the sampled token, so the output
+        // is exactly what plain decoding would sample.
+        let (mut rounds, mut drafted, mut accepted) = (0usize, 0usize, 0usize);
+        let plen = job.prompt.len() as u64;
+        let mut tok = sample(&logits, &job.params, &generated, plen);
+        'gen: loop {
+            if job.stop_ids.contains(&tok) {
+                break;
+            }
+            generated.push(tok);
+            if job.out.send(Ok(tok)).is_err() || generated.len() >= job.max_tokens {
+                break;
+            }
+            let ts = std::time::Instant::now();
+            let drafts = backend.draft(tok, k)?;
+            let mut rows = vec![tok];
+            rows.extend(&drafts);
+            let ls = backend.verify(&rows)?;
+            rounds += 1;
+            drafted += drafts.len();
+            let mut keep = 1;
+            let mut next = sample(&ls[0], &job.params, &generated, plen + generated.len() as u64);
+            let mut done = false;
+            for (j, &d) in drafts.iter().enumerate() {
+                if next != d {
+                    break;
+                }
+                accepted += 1;
+                keep += 1;
+                if job.stop_ids.contains(&d) {
+                    done = true;
+                    break;
+                }
+                generated.push(d);
+                if job.out.send(Ok(d)).is_err() || generated.len() >= job.max_tokens {
+                    done = true;
+                    break;
+                }
+                next = sample(&ls[j + 1], &job.params, &generated, plen + generated.len() as u64);
+            }
+            backend.accept(keep)?;
+            step_s += ts.elapsed().as_secs_f64();
+            if done {
+                break 'gen;
+            }
+            tok = next;
+        }
+        eprintln!("spec: {rounds} rounds, {drafted} drafts, {accepted} accepted ({:.2} tokens per round)",
+                  generated.len() as f64 / rounds.max(1) as f64);
+    }
+    for i in 0..if k > 0 { 0 } else { job.max_tokens } {
         let pos = (job.prompt.len() + i) as u64;
         let tok = sample(&logits, &job.params, &generated, pos);
         if job.stop_ids.contains(&tok) {

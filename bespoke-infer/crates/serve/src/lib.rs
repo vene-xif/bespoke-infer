@@ -24,6 +24,22 @@ pub trait Backend {
         self.reset()?;
         Ok(0)
     }
+    /// Speculative decoding: max drafts per round (0: not supported, the default).
+    fn spec_k(&self) -> usize {
+        0
+    }
+    /// Draft up to `k` tokens to follow `last` (the next token to be fed). May return fewer (or none).
+    fn draft(&mut self, _last: u32, _k: usize) -> anyhow::Result<Vec<u32>> {
+        Ok(vec![])
+    }
+    /// Feed `toks` as one batched step; logits after each of them.
+    fn verify(&mut self, toks: &[u32]) -> anyhow::Result<Vec<Vec<f32>>> {
+        toks.iter().map(|&t| self.step(t)).collect()
+    }
+    /// Keep only the first `keep` tokens of the last `verify`.
+    fn accept(&mut self, _keep: usize) -> anyhow::Result<()> {
+        Ok(())
+    }
     /// Consume several tokens; return logits after the last. Engines override this with a batched prefill.
     fn prefill(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
         let mut l = vec![];
