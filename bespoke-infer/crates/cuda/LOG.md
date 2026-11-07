@@ -281,3 +281,14 @@ None.
   fidelity changes of this size; use the 10 wiki2 cases.
 - **Reopen if:** a finer scheme (per-group scales, or int8 only for the down / inject matrices) holds KL within
   noise on the 10 wiki2 cases.
+
+## L-015 · Attention KV cache in f16
+
+- **Date:** 2026-11-07
+- **Change:** K / V caches stored as f16 (decode `attn_prep` / `attn_partial(_gqa)`, prefill `attn_prep_rows` /
+  `attn_rows(2)`; 8-value 16-byte vector loads). Halves KV memory: at the server's ctx 32k, 12 layers × 32k × 2 ×
+  256 × 2 × 2 B ≈ 0.8 GB freed for the expert cache (~340 slots); at long contexts it also halves attention reads.
+- **Result (10 wiki2 cases, 21,030 positions):** KL 0.0716 → 0.0743 (+3.7 %), top-1 0.919 → 0.917, EAR 0.919 →
+  0.918. Same size as other benign numeric perturbations on this set (prefill vs decode path: 0.0739).
+- **Verdict:** ADOPTED (standard practice — Strata runs fp16 KV; the capacity matters more than 0.003 KL here).
+- **Reopen if:** long-context cases (> 32k, W5) show a larger fidelity loss than the wiki2 set.
