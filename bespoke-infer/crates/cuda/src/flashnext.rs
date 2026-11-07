@@ -374,6 +374,7 @@ struct Kernels {
     /// Compile-time-T instantiations (index T - 1).
     b_gemv_rows_t: Vec<CudaFunction>,
     gemv_vt: CudaFunction,
+    attn_partial_gqa: CudaFunction,
     /// Compile-time-T instantiations for T = 2..8 (index T - 2).
     gemv_vt_t: Vec<CudaFunction>,
     moe_swiglu: CudaFunction,
@@ -664,6 +665,7 @@ impl<'a> Engine<'a> {
             b_gemv_rows: f("batch_gemv4_rows")?,
             b_gemv_rows_t: (1..=8).map(|n| f(&format!("batch_gemv4_rows_{n}"))).collect::<std::result::Result<Vec<_>, _>>()?,
             gemv_vt: f("gemv_rows_vt")?,
+            attn_partial_gqa: f("attn_partial_gqa")?,
             gemv_vt_t: (2..=8).map(|n| f(&format!("gemv_rows_vt_{n}"))).collect::<std::result::Result<Vec<_>, _>>()?,
             moe_swiglu: f("moe_swiglu")?,
             moe_combine: f("moe_combine")?,
@@ -1439,8 +1441,10 @@ impl<'a> Engine<'a> {
         let scale = 1.0f32 / (hd as f32).sqrt();
         let null: u64 = 0;
         {
+            // GQA-shared partials (K / V read once per kv head) unless BESPOKE_ATTN_GQA=0.
+            let gqa = std::env::var("BESPOKE_ATTN_GQA").as_deref() != Ok("0") && hd == 256 && nh / nkv <= 12;
             let st = &self.layers[l];
-            let mut b = s.launch_builder(&self.k.attn_partial);
+            let mut b = s.launch_builder(if gqa { &self.k.attn_partial_gqa } else { &self.k.attn_partial });
             b.arg(&q).arg(st.kcache.as_ref().unwrap()).arg(st.vcache.as_ref().unwrap());
             if dense {
                 b.arg(&null);
@@ -1448,7 +1452,8 @@ impl<'a> Engine<'a> {
                 b.arg(&sel);
             }
             b.arg(&prm).arg(&mut pm).arg(&mut pl).arg(&mut pacc).arg(&nhi).arg(&nkvi).arg(&hdi).arg(&scale);
-            let cfg = LaunchConfig { grid_dim: (nh as u32, nch_max as u32, 1), block_dim: (hd as u32, 1, 1), shared_mem_bytes: 0 };
+            let gx = if gqa { nkv } else { nh };
+            let cfg = LaunchConfig { grid_dim: (gx as u32, nch_max as u32, 1), block_dim: (hd as u32, 1, 1), shared_mem_bytes: 0 };
             unsafe { b.launch(cfg)? };
         }
         let mut att = tmp::<f32>(&self.gpu.stream, nh * hd)?;

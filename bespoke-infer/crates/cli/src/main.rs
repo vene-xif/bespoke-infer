@@ -91,6 +91,12 @@ enum Cmd {
         inputs: PathBuf,
         #[arg(long)]
         case: String,
+        /// Tokens prefilled before measuring (decode depth).
+        #[arg(long, default_value_t = 64)]
+        warm: usize,
+        /// Largest T measured.
+        #[arg(long, default_value_t = 5)]
+        max_t: usize,
     },
     /// Prefill primitives vs the decode path on random rows (needs `--features cuda`).
     #[cfg(feature = "cuda")]
@@ -391,7 +397,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         #[cfg(feature = "cuda")]
-        Cmd::GpuMultiBench { model, ngram, inputs, case } => {
+        Cmd::GpuMultiBench { model, ngram, inputs, case, warm, max_t } => {
             use bespoke_model::flashnext::{ngram_rows, Config, NgramTable};
             let ck = bespoke_model::Checkpoint::open(&model)?;
             let cfg = Config::load(&model)?;
@@ -402,10 +408,10 @@ fn main() -> Result<()> {
             let toks = &c.token_ids;
             let mut eng = bespoke_cuda::flashnext::Engine::new(&gpu, &ck, &store, cfg.clone(), NgramTable::open(&ngram)?, toks.len() + 8, usize::MAX)?;
             let rows = ngram_rows(&cfg, &eng.ngram, toks);
-            let warm = 64.min(toks.len() - 40);
+            let warm = warm.min(toks.len() - 6 * max_t - 1);
             // Two passes over T = 1..5; only the second (warm expert cache, graphs captured) is reported.
             for pass in 0..2 {
-            for tt in 1..=5usize {
+            for tt in 1..=max_t {
                 // Sequential reference and timing.
                 eng.reset()?;
                 let _ = eng.prefill(&toks[..warm], &rows[..warm])?;
