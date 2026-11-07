@@ -2684,10 +2684,9 @@ __device__ __forceinline__ int block_excl_scan1024(int v, int* total)
     return before;
 }
 
-extern "C" __global__ void qsa_select2(const float* __restrict__ scores, const int* __restrict__ prm, int k, int ratio,
-                                       int* __restrict__ sel, int* __restrict__ n_sel)
+__device__ void qsa_select_core(const float* __restrict__ scores, int n, int pos, int k, int ratio, int* __restrict__ sel,
+                                int* __restrict__ n_sel)
 {
-    const int pos = prm[0], n = prm[3];
     __shared__ unsigned hist[256];
     __shared__ unsigned prefix_s;
     __shared__ int kk_s;
@@ -2761,4 +2760,25 @@ extern "C" __global__ void qsa_select2(const float* __restrict__ scores, const i
     int base = m_tot * ratio, tail0 = n * ratio;
     for (int t = tail0 + tid; t <= pos; t += blockDim.x) sel[base + (t - tail0)] = t;
     if (tid == 0) *n_sel = base + max(0, pos - tail0 + 1);
+}
+
+extern "C" __global__ void qsa_select2(const float* __restrict__ scores, const int* __restrict__ prm, int k, int ratio,
+                                       int* __restrict__ sel, int* __restrict__ n_sel)
+{
+    qsa_select_core(scores, prm[3], prm[0], k, ratio, sel, n_sel);
+}
+
+// Rows variant (prefill / verify): row blockIdx.x at position p0 + row; dense below the budget. 1024 thr.
+extern "C" __global__ void qsa_select_rows2(const float* __restrict__ scores, int nb_max, int k, int ratio, int p0, int budget,
+                                            int* __restrict__ sel, int sel_stride, int* __restrict__ n_sel)
+{
+    int t = blockIdx.x, pos = p0 + t;
+    int* out = sel + (size_t) t * sel_stride;
+    if (pos + 1 <= budget)
+    {
+        for (int i = threadIdx.x; i <= pos; i += blockDim.x) out[i] = i;
+        if (threadIdx.x == 0) n_sel[t] = pos + 1;
+        return;
+    }
+    qsa_select_core(scores + (size_t) t * nb_max, (pos + 1) / ratio, pos, k, ratio, out, n_sel + t);
 }
