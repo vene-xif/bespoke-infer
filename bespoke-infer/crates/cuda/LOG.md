@@ -292,3 +292,25 @@ None.
   0.918. Same size as other benign numeric perturbations on this set (prefill vs decode path: 0.0739).
 - **Verdict:** ADOPTED (standard practice — Strata runs fp16 KV; the capacity matters more than 0.003 KL here).
 - **Reopen if:** long-context cases (> 32k, W5) show a larger fidelity loss than the wiki2 set.
+
+## L-016 · Speculative decoding end to end (greedy); batched MoE; where the verify cost goes
+
+- **Date:** 2026-11-07
+- **Change:** chained MTP drafting (`mtp_step_off`: the MTP layer's output hidden feeds the next draft; p-min gate);
+  verify with `step_multi2`; rollback by restoring a device snapshot of the recurrent state (taken inside the graph)
+  and replaying the kept rows through the GDN / PLE recurrences from per-row inputs saved during the verify
+  (`spec_rollback`); `moe_multi` (one routing / descriptor / staging / GEMV batch for all rows: route_topk and
+  moe_build_desc take rows from blockIdx.x, batch_rot_in a row divisor); `gpu-spec-eval` (greedy speculative vs
+  plain greedy). Next-layer expert prediction study (`BESPOKE_PREFETCH_EVAL`).
+- **Results (wiki2_r0 / design_4096, prompt 512, 256 tokens):**
+  - Speculative output **identical** to plain greedy in every run (256/256) — snapshot + replay rollback is exact.
+  - k = 1, p-min 0: acceptance 0.69 (wiki2) / 0.72 (code), 1.69 tokens per round; speed 0.95× → **1.03×** with
+    moe_multi. k = 3 with p-min 0.5 / 0.8: fewer drafts, 0.86–0.90× (each round pays MTP calls + rollback).
+  - step_multi2 with moe_multi: T = 2 / 3 / 4: 26.3 / 34.9 / 43.0 ms (was 27.4 / 37.8 / 48.0); still bit-identical.
+  - Phase timing (synchronized, ungraphed): T = 1 → 2: MoE 18.3 → 41.1 ms, attention 8.0 → 12.4, GDN 6.7 → 8.1,
+    HC flat. The MoE dominates the extra row, and it is out of proportion to its bytes (experts ~1.1 GB of ~5.2 GB
+    per token): ~20 kernels per layer, each a GPU drain.
+  - Expert overlap: 5 consecutive tokens use 31.3 distinct experts of 50 per layer (dedup could save ~37 %).
+    Next-layer prediction (layer l+1's router on layer l's MoE input): recall 0.645, of misses 0.567.
+- **Next:** fewer kernels per token (decode has ~1,500: rot_in / gemv / rot_out ×361, dense GEMV ×460, …) — fuse the
+  input rotation into the EXL3 GEMV, then the MoE pipeline; then expert dedup in moe_multi.
