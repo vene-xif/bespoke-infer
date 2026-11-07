@@ -572,6 +572,8 @@ pub struct Engine<'a> {
     /// Per-category wall time (ms) when BESPOKE_PROF is set: synchronizes at category boundaries.
     pub prof: Option<std::collections::BTreeMap<&'static str, f64>>,
     pub(crate) prof_t: std::time::Instant,
+    /// BESPOKE_PROF=ev: marks record timed events instead of synchronizing (GPU time per phase, no drains).
+    pub(crate) prof_ev: Option<(Option<cudarc::driver::CudaEvent>, Vec<(&'static str, cudarc::driver::CudaEvent)>)>,
 }
 
 fn cfg1(n: usize, threads: u32) -> LaunchConfig {
@@ -996,17 +998,39 @@ impl<'a> Engine<'a> {
             pos: 0,
             prof: std::env::var("BESPOKE_PROF").ok().map(|_| Default::default()),
             prof_t: std::time::Instant::now(),
+            prof_ev: (std::env::var("BESPOKE_PROF").as_deref() == Ok("ev")).then(|| (None, vec![])),
         })
     }
 
     /// Charge the time since the last mark to `cat` (no-op unless profiling).
     pub(crate) fn mark(&mut self, cat: &'static str) -> Result<()> {
+        if let Some((_, evs)) = self.prof_ev.as_mut() {
+            let e = self.gpu.stream.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
+            evs.push((cat, e));
+            if evs.len() >= 512 {
+                self.prof_flush()?;
+            }
+            return Ok(());
+        }
         if self.prof.is_some() {
             self.gpu.stream.synchronize()?;
             let now = std::time::Instant::now();
             let dt = (now - self.prof_t).as_secs_f64() * 1e3;
             *self.prof.as_mut().unwrap().entry(cat).or_default() += dt;
             self.prof_t = now;
+        }
+        Ok(())
+    }
+
+    /// Fold pending profiling events into `prof` (event mode).
+    pub fn prof_flush(&mut self) -> Result<()> {
+        let Some((last, evs)) = self.prof_ev.as_mut() else { return Ok(()) };
+        let prof = self.prof.get_or_insert_with(Default::default);
+        for (cat, e) in evs.drain(..) {
+            if let Some(l) = last.as_ref() {
+                *prof.entry(cat).or_default() += l.elapsed_ms(&e)? as f64;
+            }
+            *last = Some(e);
         }
         Ok(())
     }
@@ -1877,9 +1901,18 @@ impl<'a> Engine<'a> {
         let mut gpart = tmp::<f32>(&self.gpu.stream, 2 * ne * gsplits as usize * inter)?;
         let mut dpart = tmp::<f32>(&self.gpu.stream, ne * dsplits as usize * h)?;
         // Phase 0 (ready experts + shared) runs while the misses are copied; phase 1 after the copy.
+        let ev_on = self.prof_ev.is_some();
+        let mut evs: Vec<(&'static str, cudarc::driver::CudaEvent)> = vec![];
+        let timed = || s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT));
         for phase in [0i32, 1] {
             if phase == 1 {
+                if ev_on {
+                    evs.push(("moe_p0", timed()?));
+                }
                 s.wait(&staged)?;
+                if ev_on {
+                    evs.push(("moe_wait", timed()?));
+                }
             }
             if Self::fuse_rot() {
                 self.exl3_gemv_fused(&gu_dev, 2 * ne, h, inter, x, 0, 1, &mut gpart, gsplits, phase)?;
@@ -1900,6 +1933,14 @@ impl<'a> Engine<'a> {
                 self.exl3_stage_gemv(&dn_dev, ne, inter, h, &ar, &mut dpart, dsplits, phase)?;
             }
             self.exl3_stage_out_into(&dn_dev, ne, h, &dpart, dsplits, &mut yd, phase)?;
+        }
+        if ev_on {
+            evs.push(("moe_p1", timed()?));
+        }
+        drop(gu_dev);
+        drop(dn_dev);
+        if let Some((_, v)) = self.prof_ev.as_mut() {
+            v.extend(evs);
         }
         let g = self.gemv(&format!("{p}.shared_expert_gate.weight"), x)?;
         let mut out = tmp::<f32>(&self.gpu.stream, h)?;

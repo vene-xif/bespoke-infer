@@ -547,6 +547,10 @@ fn main() -> Result<()> {
                     let d = d.min(toks.len() - n - 1);
                     eng.reset()?;
                     let _ = eng.prefill(&toks[..d], &rows[..d])?;
+                    eng.prof_flush()?;
+                    if let Some(p) = eng.prof.as_mut() {
+                        p.clear();
+                    }
                     let (h0, m0) = eng.cache_stats();
                     let t0 = std::time::Instant::now();
                     for i in d..d + n {
@@ -557,6 +561,12 @@ fn main() -> Result<()> {
                     let (dh, dm) = (h1 - h0, m1 - m0);
                     if pass == 1 {
                         let ps = eng.pred_stats;
+                        eng.prof_flush()?;
+                        if let Some(p) = &eng.prof {
+                            let tot: f64 = p.values().sum();
+                            let v: Vec<String> = p.iter().map(|(k, ms)| format!("{k} {:.2}", ms / n as f64)).collect();
+                            println!("  phases (ms/token, sum {:.2}): {}", tot / n as f64, v.join(", "));
+                        }
                         println!("depth {d}: [{} slots] {:.1} ms/token ({:.1} t/s), cache hit rate {:.1} %, misses/token {:.1}; next-layer prediction recall {:.3}, of misses {:.3}; experts per layer over 5 tokens {:.1} / 50", eng.cache_slots(), dt * 1e3, 1.0 / dt, 100.0 * dh as f64 / (dh + dm).max(1) as f64, dm as f64 / n as f64, ps[0] as f64 / ps[1].max(1) as f64, ps[2] as f64 / ps[3].max(1) as f64, eng.union_stats[0] as f64 / eng.union_stats[1].max(1) as f64);
                     }
                 }
