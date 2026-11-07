@@ -1313,6 +1313,101 @@ extern "C" __global__ void batch_gemv7(const Exl3Desc* __restrict__ desc, const 
         part[((size_t) j * splits + split) * part_stride + nt * 16 + threadIdx.x] = s;
     }
 }
+// v8: v6 with 16 warps per block (512 threads).
+extern "C" __global__ void batch_gemv8(const Exl3Desc* __restrict__ desc, const float* __restrict__ xr, int xr_stride,
+                                       float* __restrict__ part, int part_stride, int splits, int phase)
+{
+    extern __shared__ float sx[];
+    __shared__ float red[16][16];
+    int j = blockIdx.y, nt = blockIdx.x, split = blockIdx.z;
+    const Exl3Desc d = desc[j];
+    int tiles_n = d.n / 16, tiles_k = d.k / 16;
+    if (nt >= tiles_n || (phase >= 0 && d.phase != phase)) return;
+    int kt0 = tiles_k * split / splits, kt1 = tiles_k * (split + 1) / splits;
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    int nwords = d.words >> 1, total = d.words * 16;
+    int s_first = end_bit(lane * 8, d.ka, d.half_k) - 16 + total;
+    int w_first = s_first >> 5;
+    int wi0 = w_first % nwords, wi1 = (w_first + 1) % nwords, wi2 = (w_first + 2) % nwords;
+    int sel[8], shf[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+    {
+        int st = end_bit(lane * 8 + i, d.ka, d.half_k) - 16 + total - w_first * 32;
+        sel[i] = st >= 32;
+        shf[i] = 48 - (st - 32 * sel[i]);
+    }
+    int r0 = (lane & 3) * 2;
+    float acc0 = 0.f, acc1 = 0.f;
+    const uint32_t* base = (const uint32_t*) d.trellis;
+    size_t tile_u32 = (size_t) d.words >> 1;
+    int kt = kt0 + warp;
+    // Two tiles in flight per warp (prefetch depth 2).
+    uint32_t n0 = 0, n1 = 0, m0 = 0, m1 = 0;
+    if (kt < kt1)
+    {
+        const uint32_t* tp = base + ((size_t) kt * tiles_n + nt) * tile_u32;
+        n0 = lane < nwords ? tp[lane] : 0u;
+        n1 = lane + 32 < nwords ? tp[lane + 32] : 0u;
+    }
+    if (kt + 16 < kt1)
+    {
+        const uint32_t* tp = base + ((size_t) (kt + 16) * tiles_n + nt) * tile_u32;
+        m0 = lane < nwords ? tp[lane] : 0u;
+        m1 = lane + 32 < nwords ? tp[lane + 32] : 0u;
+    }
+    const float* xj = xr + (size_t) j * xr_stride;
+    for (int i = threadIdx.x; i < (kt1 - kt0) * 16; i += blockDim.x) sx[i] = xj[kt0 * 16 + i];
+    __syncthreads();
+    for (; kt < kt1; kt += 16)
+    {
+        uint32_t w0 = n0, w1 = n1;
+        n0 = m0; n1 = m1;
+        int kn = kt + 32;
+        if (kn < kt1)
+        {
+            const uint32_t* tp = base + ((size_t) kn * tiles_n + nt) * tile_u32;
+            m0 = lane < nwords ? tp[lane] : 0u;
+            m1 = lane + 32 < nwords ? tp[lane + 32] : 0u;
+        }
+        uint32_t a0 = __shfl_sync(0xffffffff, w0, wi0 & 31), a1 = __shfl_sync(0xffffffff, w1, wi0 & 31);
+        uint32_t b0 = __shfl_sync(0xffffffff, w0, wi1 & 31), b1 = __shfl_sync(0xffffffff, w1, wi1 & 31);
+        uint32_t c0 = __shfl_sync(0xffffffff, w0, wi2 & 31), c1 = __shfl_sync(0xffffffff, w1, wi2 & 31);
+        uint32_t A = wi0 >= 32 ? a1 : a0, B = wi1 >= 32 ? b1 : b0, C = wi2 >= 32 ? c1 : c0;
+        uint64_t AB = ((uint64_t) A << 32) | B, BC = ((uint64_t) B << 32) | C;
+        const float* xs = sx + (kt - kt0) * 16;
+        half2 x01 = __floats2half2_rn(xs[r0], xs[r0 + 1]);
+        half2 x89 = __floats2half2_rn(xs[r0 + 8], xs[r0 + 9]);
+        uint32_t win[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) win[i] = (uint32_t) ((sel[i] ? BC : AB) >> shf[i]) & 0xffff;
+        half2 h0 = __hmul2(decode_mul1_2(win[0], win[1]), x01);
+        h0 = __hfma2(decode_mul1_2(win[2], win[3]), x89, h0);
+        half2 h1 = __hmul2(decode_mul1_2(win[4], win[5]), x01);
+        h1 = __hfma2(decode_mul1_2(win[6], win[7]), x89, h1);
+        float2 f0 = __half22float2(h0), f1 = __half22float2(h1);
+        acc0 += f0.x + f0.y;
+        acc1 += f1.x + f1.y;
+    }
+    acc0 += __shfl_xor_sync(0xffffffff, acc0, 1);
+    acc0 += __shfl_xor_sync(0xffffffff, acc0, 2);
+    acc1 += __shfl_xor_sync(0xffffffff, acc1, 1);
+    acc1 += __shfl_xor_sync(0xffffffff, acc1, 2);
+    if ((lane & 3) == 0)
+    {
+        int c = lane >> 2;
+        red[warp][c] = acc0;
+        red[warp][c + 8] = acc1;
+    }
+    __syncthreads();
+    if (threadIdx.x < 16)
+    {
+        float s = 0.f;
+#pragma unroll
+        for (int w = 0; w < 16; ++w) s += red[w][threadIdx.x];
+        part[((size_t) j * splits + split) * part_stride + nt * 16 + threadIdx.x] = s;
+    }
+}
 // v4 with the input rotation fused (x raw; per-workgroup Hadamard of its 128-aligned k-range in shared memory).
 extern "C" __global__ void batch_gemv4f(const Exl3Desc* __restrict__ desc, const float* __restrict__ x, int x_stride, int xdiv,
                                         float* __restrict__ part, int part_stride, int splits, int phase)
