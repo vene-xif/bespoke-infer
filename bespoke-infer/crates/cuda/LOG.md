@@ -430,3 +430,25 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   nsys (graph node trace, now usable: `BESPOKE_CUPROF=1` + `--capture-range=cudaProfilerApi`): per token 8.9 ms in
   EXL3 GEMVs, of which the 3.5-bit expert GEMVs are 4.4 ms at ~260–400 GB/s (dense shapes 600–770 GB/s).
 - **Verdict:** ADOPTED (BESPOKE_GEMV=4/9 keep the old kernels, BESPOKE_MID_FUSE=0, BESPOKE_ROUTE=1).
+
+## L-026 · Speculative serving, W1 baseline, prefill passes over the whole prompt, small decode kernels
+
+- **Date:** 2026-11-07
+- **Serve:** `Backend` gains spec_k / draft / verify / accept; `run_job` drafts (MTP chain, graph-captured, device-side
+  argmax), verifies [tok, drafts] in one step_multi2 and samples every verified row with the job's sampler (seeded per
+  position); a draft is kept only if it equals the sampled token, so output = plain decoding at any temperature.
+  Responses carry llama.cpp-style `timings` (prompt / predicted n and ms, draft_n, draft_n_accepted); logit_bias and
+  reasoning_effort "none" are honoured — the owner's W1–W5 harness runs unchanged.
+- **W1 pass 1 (bench_ab.py, 4 × 7.3–8.8k-token prompts, 5,000 tokens, temp 1, EOS bias):** prefill ~384 t/s, decode
+  ~51 t/s (2.1–2.4 tokens per round, acceptance 57–70 %). Strata: ~1,260 / ~89 t/s.
+- **Prefill:** the MoE kept every expert output row (t × 10 × 2,560 f32: 0.84 GB at 8k tokens) for one final
+  combine, which capped passes at 2,048 tokens — and every pass streams ~2/3 of all experts over PCIe. Now each expert
+  chunk combines into the output right away (`moe_combine_chunk`, rank order within a chunk) and resident experts are
+  chunked too; default pass 8,192 tokens (16,384 with a 3 GB margin). 8k-token prompt: 406 → 590 t/s (MoE 10.0 →
+  5.2 s; mixers now 8.4 s). KL on wiki2_r0 0.121 → 0.126, inside the spread the pass size alone gives (0.115–0.131).
+- **Decode kernels (bit-identical):** `qsa_index2` (4 heads in parallel, rotary angles once instead of per head in
+  double), parallel first-occurrence dedup in `moe_desc_uniq`. depth 3,000: 16.5 → 16.3 ms (T = 1), 35.2 → 34.0 ms (T = 4).
+- **Probes / tooling:** batched v11 probe (`--tensor a,b,c`), gpu-spec-eval over several cases with totals and hit
+  rates. Expert GEMVs batched in isolation: gate/up 22 × [2560×640] 35 µs (511 GB/s), down 11 × [640×2560] 21 µs
+  (437 GB/s), T-independent. MoE-only splits, launch bounds 10 / 12 per SM: no gain (12 spills).
+- **Verdict:** ADOPTED.
