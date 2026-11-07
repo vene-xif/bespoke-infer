@@ -997,3 +997,98 @@ extern "C" __global__ void gdn_norm_rows(const float* __restrict__ oraw, const f
     float tot = red[0] + red[1] + red[2] + red[3];
     out[base + j] = o * rsqrtf(tot / dv + eps) * ldw(norm_w, pwtype, j) * sigm(z[base + j]);
 }
+// Prefill attention, GQA-shared: block = (query row t, kv head), 256 threads; the G = nh / nkv query heads of the kv
+// head share every K and V row read. Keys in chunks of 64 with an online softmax: warp w scores keys w*8..w*8+7
+// (lane l holds dims l*8..l*8+7 of all G queries), then thread d accumulates dim d for the G heads. Keys are
+// 0 .. p0+t, or the selected list sel[t] (QSA) when sel != null. out = softmax V * sigmoid(gate). hd = 256, G <= 12.
+#define AG 12
+extern "C" __global__ void attn_rows2(const float* __restrict__ q, const float* __restrict__ gate, const float* __restrict__ kcache,
+                                      const float* __restrict__ vcache, const int* __restrict__ sel, int sel_stride, const int* __restrict__ n_sel,
+                                      float* __restrict__ out, int nh, int nkv, int hd, int p0, float scale)
+{
+    const int CH = 64;
+    __shared__ float sc[AG][CH];
+    __shared__ int keys[CH];
+    __shared__ float mrun[AG], lrun[AG], fac[AG];
+    int t = blockIdx.x, kh = blockIdx.y, tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
+    int G = nh / nkv;
+    int n = sel ? n_sel[t] : p0 + t + 1;
+    float qa[AG][8];
+#pragma unroll
+    for (int g = 0; g < AG; ++g)
+        if (g < G)
+        {
+            const float4* qp = (const float4*) (q + ((size_t) t * nh + kh * G + g) * hd + lane * 8);
+            float4 x = qp[0], y = qp[1];
+            qa[g][0] = x.x; qa[g][1] = x.y; qa[g][2] = x.z; qa[g][3] = x.w; qa[g][4] = y.x; qa[g][5] = y.y; qa[g][6] = y.z; qa[g][7] = y.w;
+        }
+    if (tid < AG) { mrun[tid] = -FLT_MAX; lrun[tid] = 0.f; }
+    float acc[AG];
+#pragma unroll
+    for (int g = 0; g < AG; ++g) acc[g] = 0.f;
+    __syncthreads();
+    for (int k0 = 0; k0 < n; k0 += CH)
+    {
+        if (tid < CH) keys[tid] = k0 + tid < n ? (sel ? sel[(size_t) t * sel_stride + k0 + tid] : k0 + tid) : -1;
+        __syncthreads();
+        for (int i = 0; i < 8; ++i)
+        {
+            int kl = w * 8 + i, j = keys[kl];
+            if (j >= 0)
+            {
+                const float4* kp = (const float4*) (kcache + ((size_t) j * nkv + kh) * hd + lane * 8);
+                float4 x = kp[0], y = kp[1];
+#pragma unroll
+                for (int g = 0; g < AG; ++g)
+                    if (g < G)
+                    {
+                        float s = qa[g][0] * x.x + qa[g][1] * x.y + qa[g][2] * x.z + qa[g][3] * x.w + qa[g][4] * y.x + qa[g][5] * y.y + qa[g][6] * y.z + qa[g][7] * y.w;
+                        for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffff, s, o);
+                        if (lane == 0) sc[g][kl] = s * scale;
+                    }
+            }
+            else if (lane < AG) sc[lane][kl] = -FLT_MAX;
+        }
+        __syncthreads();
+        // Online softmax per head: warp w handles heads w, w + 8 (2 keys per lane).
+        for (int g = w; g < G; g += 8)
+        {
+            float a = sc[g][lane], b = sc[g][lane + 32];
+            float mc = fmaxf(a, b);
+            for (int o = 16; o > 0; o >>= 1) mc = fmaxf(mc, __shfl_xor_sync(0xffffffff, mc, o));
+            float mo = mrun[g], M = fmaxf(mo, mc);
+            float ea = keys[lane] >= 0 ? expf(a - M) : 0.f, eb = keys[lane + 32] >= 0 ? expf(b - M) : 0.f;
+            float l = ea + eb;
+            for (int o = 16; o > 0; o >>= 1) l += __shfl_xor_sync(0xffffffff, l, o);
+            sc[g][lane] = ea;
+            sc[g][lane + 32] = eb;
+            if (lane == 0)
+            {
+                float f = expf(mo - M);
+                fac[g] = f;
+                lrun[g] = lrun[g] * f + l;
+                mrun[g] = M;
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int g = 0; g < AG; ++g)
+            if (g < G) acc[g] *= fac[g];
+        int nk = min(CH, n - k0);
+        for (int i = 0; i < nk; ++i)
+        {
+            float v = vcache[((size_t) keys[i] * nkv + kh) * hd + tid];
+#pragma unroll
+            for (int g = 0; g < AG; ++g)
+                if (g < G) acc[g] += sc[g][i] * v;
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int g = 0; g < AG; ++g)
+        if (g < G)
+        {
+            size_t o = ((size_t) t * nh + kh * G + g) * hd + tid;
+            out[o] = acc[g] / lrun[g] * sigm(gate[o]);
+        }
+}

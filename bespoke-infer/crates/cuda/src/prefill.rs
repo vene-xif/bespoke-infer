@@ -17,6 +17,7 @@ pub struct PrefillKernels {
     dense_f32: CudaFunction,
     dense2: CudaFunction,
     gdn2: CudaFunction,
+    attn2: CudaFunction,
     gdn_norm: CudaFunction,
     dense_reduce: CudaFunction,
     hc_mix: CudaFunction,
@@ -54,6 +55,7 @@ impl PrefillKernels {
             dense_f32: f("dense_gemm_f32")?,
             dense2: f("dense_gemm2")?,
             gdn2: f("gdn_seq2")?,
+            attn2: f("attn_rows2")?,
             gdn_norm: f("gdn_norm_rows")?,
             dense_reduce: f("dense_reduce")?,
             hc_mix: f("hc_mix_rows")?,
@@ -627,16 +629,18 @@ impl<'a> Engine<'a> {
                 unsafe { b.launch(g2(t, 1, 1024, 0))? };
             }
             let st = &self.layers[l];
-            let mut b = s.launch_builder(&pk.attn);
+            let old = std::env::var("BESPOKE_PF_ATTN").as_deref() == Ok("1");
+            let mut b = s.launch_builder(if old { &pk.attn } else { &pk.attn2 });
             b.arg(&q).arg(&gate).arg(st.kcache.as_ref().unwrap()).arg(st.vcache.as_ref().unwrap()).arg(&sel).arg(&ssi).arg(&n_sel)
                 .arg(&mut att).arg(&nhi).arg(&nkvi).arg(&hdi).arg(&p0i).arg(&scale);
-            unsafe { b.launch(g2(nh, t, hd as u32, 0))? };
+            unsafe { b.launch(if old { g2(nh, t, hd as u32, 0) } else { g2(t, nkv, 256, 0) })? };
         } else {
             let st = &self.layers[l];
-            let mut b = s.launch_builder(&pk.attn);
+            let old = std::env::var("BESPOKE_PF_ATTN").as_deref() == Ok("1");
+            let mut b = s.launch_builder(if old { &pk.attn } else { &pk.attn2 });
             b.arg(&q).arg(&gate).arg(st.kcache.as_ref().unwrap()).arg(st.vcache.as_ref().unwrap()).arg(&null).arg(&ssi).arg(&null)
                 .arg(&mut att).arg(&nhi).arg(&nkvi).arg(&hdi).arg(&p0i).arg(&scale);
-            unsafe { b.launch(g2(nh, t, hd as u32, 0))? };
+            unsafe { b.launch(if old { g2(nh, t, hd as u32, 0) } else { g2(t, nkv, 256, 0) })? };
         }
         self.exl3_rows(&format!("{p}.o_proj"), &att, t)
     }
