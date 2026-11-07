@@ -854,6 +854,8 @@ impl<'a> Engine<'a> {
                 t_moe += tm0.elapsed().as_secs_f64();
             }
         }
+        // Free the pool before the head (logits rows can be large).
+        drop(pool_buf);
         if tm {
             eprintln!("[prefill pass {t}] embed + n-gram host {:.0} ms, mixers {:.0} ms, MoE {:.0} ms", t_emb * 1e3, t_mix * 1e3, t_moe * 1e3);
         }
