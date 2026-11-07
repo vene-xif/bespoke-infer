@@ -3,7 +3,7 @@
 > Live state of Bespoke development (DESIGN §9a). Updated and pushed at every meaningful step. History lives in git
 > and in module LOG.md files; this file shows only the current state.
 
-**Updated:** 2026-11-06 22:30 (VENE clock)
+**Updated:** 2026-11-07
 
 ## Now
 
@@ -11,7 +11,8 @@ Design interview finished. M0 plan written (`docs/M0-PLAN.md`). Steps 1–2: Rus
 
 ## Latest numbers
 
-- **Decode 26.4 t/s** (en_prose_129, single stream, M0 target 50), bit-for-bit equal to the CPU reference. Round 1 log: cuda LOG L-003 (biggest wins: embedding row fix, pinned experts + VRAM cache at 85 % hits, parallel router top-k).
+- **Decode 39.4 t/s** on the 1,025-token held-out case (36.4 on short cases), fidelity vs BF16 unchanged (KL 0.1157, better than the 3.05 bpw quant's 0.155 on the same case). cuda LOG L-004.
+- Earlier: **decode 26.4 t/s** (en_prose_129, single stream, M0 target 50), bit-for-bit equal to the CPU reference. Round 1 log: cuda LOG L-003 (biggest wins: embedding row fix, pinned experts + VRAM cache at 85 % hits, parallel router top-k).
 - **GPU engine v0 correct** (cuda LOG L-002): matches the CPU reference to KL 2e-12 (max logit diff 3e-5), same fidelity vs BF16 (KL 0.0415). Speed 1.77 t/s with plain kernels and cold experts: now optimizing toward M0's 50 t/s.
 
 - **Model reading validated end to end** (model LOG L-001): CPU reference forward on the pinned quant vs the official BF16 references, KL 0.0189 (arithmetic_65) / 0.0511 (en_prose_129), top-1 0.82 / 0.87, EAR 0.94 / 0.91. That's lower than the published 3.05 bpw quant's 0.039 / 0.074 on the same cases. QSA selection is still untested (needs > 2048-token cases).
@@ -22,7 +23,7 @@ Design interview finished. M0 plan written (`docs/M0-PLAN.md`). Steps 1–2: Rus
 
 ## Next step
 
-Speed toward M0: profile the v0 step, then in order of measured cost: expert residency (experts pinned in host RAM + VRAM cache), fast EXL3 GEMV, fewer launches / CUDA graph, attention and GDN kernels.
+Speed toward M0 (50 t/s): CUDA graph of the decode step (host gaps ~6 ms/token), dense f16 GEMV, GDN/HC fusion. Then prefill path (batched GEMM) for the 500 t/s prefill bar.
 
 ## Requests to the owner
 
@@ -37,7 +38,7 @@ Speed toward M0: profile the v0 step, then in order of measured cost: expert res
 
 ## Running in the background on VENE
 
-- Pinned quant: complete. Reference and n-gram-table downloads resumed.
+- All downloads complete: pinned quant, official BF16 n-gram table (320 M rows, 102 GB), full reference set + XeStrata candidates.
 
 - `fetch_refs.sh`: reference set + XeStrata candidates → `bespoke-data/refs/flash-next/`
 - `fetch_quant.sh`: pinned quant → `bespoke-data/models/Qwen3.8-Flash-Next-exl3-3.68bpw_h6_ng8/`

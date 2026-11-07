@@ -65,3 +65,31 @@ None.
   copy), preallocated scratch instead of per-call allocations, then fusion and a CUDA graph.
 - **Reopen if:** —
 - **Commit:** see git log 2026-11-06 ("Router: parallel top-k")
+
+## L-004 · Speed round 2: 26.4 → 39.4 t/s (sql_code_1025, 1,025 tokens; short cases 36.4 t/s)
+
+- **Date:** 2026-11-07
+- **Changes and measurements** (W = sql_code_1025 unless noted):
+
+  | step | change | t/s | finding |
+  |---|---|---|---|
+  | a | device-resident dense descriptors, pinned MoE descriptor ring, uninitialized temporaries | 28.5 (short) | fewer sync copies |
+  | b | device-side residency table + descriptor build, zero-copy misses, cache update between tokens (no per-layer sync) | 26.7 (short) | misses now cross PCIe twice (zero-copy + admission) |
+  | c | GEMV v3: 3 shuffles per tile, next-tile prefetch | 29.6 (short) | only −16 % GEMV time; Nsight: GEMV 68 % of GPU time, dense at ~400 GB/s, MoE PCIe-bound on misses |
+  | d | dense GEMV v2 (16-byte loads, block-per-row for few long rows) | 31.6 (short) | |
+  | e | first long run | 27.8 | attention grew with context (per-key block reductions); admissions 5.2 ms/token |
+  | f | split-K flash-decoding attention (64-key chunks, in-order merge), parallel QSA scoring past the budget | 32.0 (short) | |
+  | g | admission cap per token (BESPOKE_ADMIT), sweep 16/32/96 → 30.2/31.3/31.5 | 31.5 | cap barely matters; default 64 |
+  | h | misses staged into VRAM by a device copy kernel (16-byte loads), admissions D2D from staging | 32.8 | staging runs at ~27.7 GB/s (PCIe limit) |
+  | i | **GEMV v4 (mul1): pairwise half2 decode, half2 accumulation within a tile, f32 across tiles** | **39.4** | short cases 36.4 |
+
+- **Fidelity:** unchanged through a–h (bit-for-bit vs the CPU reference). With v4: vs BF16 references, W KL 0.1157
+  (was 0.1161), p99 1.29 (was 1.85), top-1 0.904; short cases KL 0.0405 (was 0.0415). **vs the exact CPU reference KL
+  0.0032, top-1 0.973:** half-precision rounding inside tiles flips some MoE routing decisions; the divergence is
+  the noise-floor effect (CARRYOVER R3), not a loss: fidelity vs BF16 is equal or better. Still deterministic. The
+  exact path stays selectable (BESPOKE_GEMV=3) as the ledger's off state.
+- **Held-out read:** sql_code_1025 (logged in oracle-sets/held-out-reads.log).
+- **Verdict:** ADOPTED (all), v4 as default.
+- **Next:** remaining gaps (host launch overhead ~6 ms/token: CUDA graph), dense f16 GEMV (HC weights 1.26 GB/token),
+  GDN and HC fusion, router.
+- **Commit:** see git log 2026-11-07 ("EXL3 GEMV v4")
