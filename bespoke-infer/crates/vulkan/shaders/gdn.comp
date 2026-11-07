@@ -1,41 +1,61 @@
 #version 460
-// Gated DeltaNet recurrent step, one value head per workgroup (dk = dv = 128): L2-normalized q, k; decay, delta rule;
-// output = RMSNorm(o) * w * gate(z) with gate silu (silu_gate != 0) or sigmoid. ab = [b(nv), a(nv)].
+// Gated DeltaNet recurrent step, one value head per workgroup (dk = dv = 128), 512 threads: thread (c, part) holds
+// rows part*32 .. part*32+31 of state column c in registers, so S is read once and written once. L2-normalized q, k;
+// decay, delta rule; output = RMSNorm(o) * w * gate(z), gate silu (silu_gate != 0) or sigmoid. ab = [b(nv), a(nv)].
 #include "common.glsl"
-layout(local_size_x = 128) in;
+layout(local_size_x = 512) in;
 layout(push_constant) uniform P { F32 conv; F32 ab; F32 z; F32 S; F32 a_log; F32 dt_bias; F32 norm_w; F32 out_;
                                   int nk; int nv; float eps; int silu_gate; } pc;
-shared float q[128], kk[128], red[4];
-float bsum(float v) {
-    v = subgroupAdd(v);
-    if (gl_SubgroupInvocationID == 0) red[gl_SubgroupID] = v;
-    barrier();
-    float t = red[0] + red[1] + red[2] + red[3];
-    barrier();
-    return t;
-}
+shared float q[128], kk[128], red[16], part_m[4][128], part_o[4][128];
 void main() {
-    const int dk = 128, dv = 128;
-    int hv = int(gl_WorkGroupID.x), j = int(gl_LocalInvocationID.x);
+    const int dk = 128, dv = 128, R = 32;
+    int hv = int(gl_WorkGroupID.x), t = int(gl_LocalInvocationID.x);
+    int c = t & 127, part = t >> 7;
     int hk = hv / (pc.nv / pc.nk);
     int kd = pc.nk * dk;
-    float qv = pc.conv.v[hk * dk + j], kv = pc.conv.v[kd + hk * dk + j];
-    float qn = bsum(qv * qv), kn = bsum(kv * kv);
-    q[j] = qv * inversesqrt(qn + 1e-6) * inversesqrt(float(dk));
-    kk[j] = kv * inversesqrt(kn + 1e-6);
+    // q, k L2 norms (first 256 threads: 128 q + 128 k values).
+    float val = 0.0;
+    if (t < 128) val = pc.conv.v[hk * dk + t];
+    else if (t < 256) val = pc.conv.v[kd + hk * dk + (t - 128)];
+    float sq = subgroupAdd(val * val);
+    if (gl_SubgroupInvocationID == 0) red[gl_SubgroupID] = sq;
     barrier();
-    float v = pc.conv.v[2 * kd + hv * dv + j];
+    float qn = red[0] + red[1] + red[2] + red[3], kn = red[4] + red[5] + red[6] + red[7];
+    if (t < 128) q[t] = val * inversesqrt(qn + 1e-6) * inversesqrt(float(dk));
+    else if (t < 256) kk[t - 128] = val * inversesqrt(kn + 1e-6);
+    barrier();
     float beta = sigm(pc.ab.v[hv]);
-    float g = -exp(pc.a_log.v[hv]) * softplus_(pc.ab.v[pc.nv + hv] + pc.dt_bias.v[hv]);
-    float decay = exp(g);
-    int sb = hv * dk * dv;
-    float mem = 0.0;
-    for (int i = 0; i < dk; ++i) { float sv = pc.S.v[sb + i * dv + j] * decay; pc.S.v[sb + i * dv + j] = sv; mem += sv * kk[i]; }
-    float delta = (v - mem) * beta;
+    float decay = exp(-exp(pc.a_log.v[hv]) * softplus_(pc.ab.v[pc.nv + hv] + pc.dt_bias.v[hv]));
+    int sb = hv * dk * dv + part * R * dv + c;
+    float s[R];
+    float m = 0.0;
+    for (int i = 0; i < R; ++i) {
+        s[i] = pc.S.v[sb + i * dv] * decay;
+        m += s[i] * kk[part * R + i];
+    }
+    part_m[part][c] = m;
+    barrier();
+    float mem = part_m[0][c] + part_m[1][c] + part_m[2][c] + part_m[3][c];
+    float delta = (pc.conv.v[2 * kd + hv * dv + c] - mem) * beta;
     float o = 0.0;
-    for (int i = 0; i < dk; ++i) { float sv = pc.S.v[sb + i * dv + j] + kk[i] * delta; pc.S.v[sb + i * dv + j] = sv; o += sv * q[i]; }
-    float ss = bsum(o * o);
-    float r = inversesqrt(ss / float(dv) + pc.eps);
-    float zz = pc.z.v[hv * dv + j];
-    pc.out_.v[hv * dv + j] = o * r * pc.norm_w.v[j] * (pc.silu_gate != 0 ? silu_(zz) : sigm(zz));
+    for (int i = 0; i < R; ++i) {
+        s[i] += kk[part * R + i] * delta;
+        pc.S.v[sb + i * dv] = s[i];
+        o += s[i] * q[part * R + i];
+    }
+    part_o[part][c] = o;
+    barrier();
+    if (part == 0) {
+        float oc = part_o[0][c] + part_o[1][c] + part_o[2][c] + part_o[3][c];
+        float ss = subgroupAdd(oc * oc);
+        if (gl_SubgroupInvocationID == 0) red[8 + gl_SubgroupID] = ss;
+        part_o[0][c] = oc;
+    }
+    barrier();
+    if (part == 0) {
+        float tot = red[8] + red[9] + red[10] + red[11];
+        float r = inversesqrt(tot / float(dv) + pc.eps);
+        float zz = pc.z.v[hv * dv + c];
+        pc.out_.v[hv * dv + c] = part_o[0][c] * r * pc.norm_w.v[c] * (pc.silu_gate != 0 ? silu_(zz) : sigm(zz));
+    }
 }
