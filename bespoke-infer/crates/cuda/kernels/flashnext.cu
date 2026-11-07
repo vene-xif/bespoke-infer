@@ -2242,8 +2242,18 @@ __device__ __forceinline__ void gemv9(const Exl3Desc* __restrict__ desc, const f
     if (nt >= tiles_n || (phase >= 0 && d.phase != phase)) return;
     int kt0 = tiles_k * split / splits, kt1 = tiles_k * (split + 1) / splits;
     half2* sxh = (half2*) sx;
-    const float* xj = xr + (size_t) j * xr_stride + kt0 * 16;
-    for (int i = threadIdx.x; i < (kt1 - kt0) * 8; i += blockDim.x) sxh[i] = __floats2half2_rn(xj[2 * i], xj[2 * i + 1]);
+    // float4 loads, all issued before the stores (the fill is on every block's critical path).
+    const float4* xj = (const float4*) (xr + (size_t) j * xr_stride + kt0 * 16);
+    {
+        int n4 = (kt1 - kt0) * 4;
+#pragma unroll 4
+        for (int i = threadIdx.x; i < n4; i += blockDim.x)
+        {
+            float4 v = xj[i];
+            sxh[2 * i] = __floats2half2_rn(v.x, v.y);
+            sxh[2 * i + 1] = __floats2half2_rn(v.z, v.w);
+        }
+    }
     __syncthreads();
     float* out = part + ((size_t) j * splits + split) * part_stride;
     switch (d.half_k * 16 + d.ka)
@@ -2632,10 +2642,20 @@ __device__ __forceinline__ void gemv9r(const Exl3Desc* __restrict__ desc, const 
     int kt0 = tiles_k * split / splits, kt1 = tiles_k * (split + 1) / splits;
     int span8 = (kt1 - kt0) * 8;
     half2* sxh = (half2*) sx;
-    for (int r = 0; r < T; ++r)
     {
-        const float* xj = xr + (size_t) (j * T + r) * xr_stride + kt0 * 16;
-        for (int i = threadIdx.x; i < span8; i += blockDim.x) sxh[r * span8 + i] = __floats2half2_rn(xj[2 * i], xj[2 * i + 1]);
+        int n4 = span8 / 2;
+#pragma unroll
+        for (int r = 0; r < T; ++r)
+        {
+            const float4* xj = (const float4*) (xr + (size_t) (j * T + r) * xr_stride + kt0 * 16);
+#pragma unroll 4
+            for (int i = threadIdx.x; i < n4; i += blockDim.x)
+            {
+                float4 v = xj[i];
+                sxh[r * span8 + 2 * i] = __floats2half2_rn(v.x, v.y);
+                sxh[r * span8 + 2 * i + 1] = __floats2half2_rn(v.z, v.w);
+            }
+        }
     }
     __syncthreads();
     switch (d.half_k * 16 + d.ka)
