@@ -2651,3 +2651,114 @@ __device__ __forceinline__ void gemv9r(const Exl3Desc* __restrict__ desc, const 
     float* __restrict__ p, int ps, int sp, int ph) { gemv9r<T>(d, x, xs, p, ps, sp, ph); }
 GEMV9R(1) GEMV9R(2) GEMV9R(3) GEMV9R(4) GEMV9R(5) GEMV9R(6) GEMV9R(7) GEMV9R(8)
 #undef GEMV9R
+
+// ------------------------------------------------------------------------------------------------ QSA selection v2
+// Same selection as qsa_select (top-k blocks by score, ties to the lower index, then the uncompressed tail), with a
+// 4-pass radix select for the threshold and a parallel, scan-based output. One block of 1024 threads.
+__device__ __forceinline__ int block_excl_scan1024(int v, int* total)
+{
+    __shared__ int wsum[32];
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    int x = v;
+    for (int o = 1; o < 32; o <<= 1)
+    {
+        int y = __shfl_up_sync(0xffffffff, x, o);
+        if (lane >= o) x += y;
+    }
+    __syncthreads();
+    if (lane == 31) wsum[warp] = x;
+    __syncthreads();
+    if (warp == 0)
+    {
+        int w = wsum[lane];
+        for (int o = 1; o < 32; o <<= 1)
+        {
+            int y = __shfl_up_sync(0xffffffff, w, o);
+            if (lane >= o) w += y;
+        }
+        wsum[lane] = w;
+    }
+    __syncthreads();
+    int before = (warp ? wsum[warp - 1] : 0) + x - v;
+    *total = wsum[31];
+    return before;
+}
+
+extern "C" __global__ void qsa_select2(const float* __restrict__ scores, const int* __restrict__ prm, int k, int ratio,
+                                       int* __restrict__ sel, int* __restrict__ n_sel)
+{
+    const int pos = prm[0], n = prm[3];
+    __shared__ unsigned hist[256];
+    __shared__ unsigned prefix_s;
+    __shared__ int kk_s;
+    auto key = [](float f) { unsigned u = __float_as_uint(f); return (u & 0x80000000u) ? ~u : (u | 0x80000000u); };
+    int tid = threadIdx.x;
+    unsigned T = 0;
+    bool all = k >= n;
+    if (!all)
+    {
+        unsigned prefix = 0, mask = 0;
+        int kk = k;
+        for (int shift = 24; shift >= 0; shift -= 8)
+        {
+            for (int i = tid; i < 256; i += blockDim.x) hist[i] = 0;
+            __syncthreads();
+            for (int i = tid; i < n; i += blockDim.x)
+            {
+                unsigned u = key(scores[i]);
+                if ((u & mask) == prefix) atomicAdd(&hist[(u >> shift) & 255u], 1u);
+            }
+            __syncthreads();
+            if (tid == 0)
+            {
+                int acc = 0;
+                for (int b = 255; b >= 0; --b)
+                {
+                    if (acc + (int) hist[b] >= kk) { prefix_s = prefix | ((unsigned) b << shift); kk_s = kk - acc; break; }
+                    acc += hist[b];
+                }
+            }
+            __syncthreads();
+            prefix = prefix_s;
+            kk = kk_s;
+            mask |= 255u << shift;
+        }
+        T = prefix;
+    }
+    // Contiguous chunk of blocks per thread.
+    int per = (n + blockDim.x - 1) / blockDim.x;
+    int b0 = min(n, tid * per), b1 = min(n, b0 + per);
+    int gt = 0, eq = 0;
+    if (!all)
+        for (int b = b0; b < b1; ++b)
+        {
+            unsigned kb = key(scores[b]);
+            gt += kb > T;
+            eq += kb == T;
+        }
+    int above, ties_tot;
+    int tie0 = block_excl_scan1024(eq, &ties_tot);
+    (void) block_excl_scan1024(gt, &above);
+    int ties_left = k - above;
+    int taken = all ? (b1 - b0) : gt + min(max(ties_left - tie0, 0), eq);
+    int m_tot;
+    int m = block_excl_scan1024(taken, &m_tot) * ratio;
+    int tr = tie0;
+    for (int b = b0; b < b1; ++b)
+    {
+        bool take = all;
+        if (!all)
+        {
+            unsigned kb = key(scores[b]);
+            take = kb > T || (kb == T && tr++ < ties_left);
+        }
+        if (take)
+        {
+            for (int t = 0; t < ratio; ++t) sel[m + t] = b * ratio + t;
+            m += ratio;
+        }
+    }
+    int base = m_tot * ratio, tail0 = n * ratio;
+    for (int t = tail0 + tid; t <= pos; t += blockDim.x) sel[base + (t - tail0)] = t;
+    if (tid == 0) *n_sel = base + max(0, pos - tail0 + 1);
+}

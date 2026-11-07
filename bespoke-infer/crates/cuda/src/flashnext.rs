@@ -789,7 +789,7 @@ impl<'a> Engine<'a> {
             attn_prep: f("attn_prep")?,
             attn_decode: f("attn_decode")?,
             qsa_index: f("qsa_index")?,
-            qsa_select: f("qsa_select")?,
+            qsa_select: f(if std::env::var("BESPOKE_QSA_SEL").as_deref() == Ok("1") { "qsa_select" } else { "qsa_select2" })?,
             route: f("route_topk")?,
             ple_gate: f("ple_gate")?,
             ple_conv: f("ple_conv")?,
