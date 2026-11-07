@@ -314,3 +314,13 @@ None.
     Next-layer prediction (layer l+1's router on layer l's MoE input): recall 0.645, of misses 0.567.
 - **Next:** fewer kernels per token (decode has ~1,500: rot_in / gemv / rot_out ×361, dense GEMV ×460, …) — fuse the
   input rotation into the EXL3 GEMV, then the MoE pipeline; then expert dedup in moe_multi.
+
+## L-017 · Input rotation fused into the EXL3 GEMV — REJECTED
+
+- **Date:** 2026-11-07
+- **Change:** `batch_gemv4f`: each GEMV workgroup rotates its 128-aligned k-range of raw x in shared memory (no
+  batch_rot_in pass; 361 fewer kernels per token).
+- **Result:** gpu-depth (design_4096, depth 1,024, warm): 20.3 → 22.7 ms/token. Every workgroup (768 for q_proj)
+  redoes the Hadamard of its range — more than the saved launches. KL on 2 short cases 0.042 → 0.041 (noise).
+- **Verdict:** REJECTED (behind BESPOKE_FUSE_ROT=1). Kernel count is better cut where the work is not duplicated:
+  the MoE chain and the HC chain.

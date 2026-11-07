@@ -959,12 +959,14 @@ impl<'a> Engine<'a> {
 
     fn exl3_splits(&self, count: usize, k: usize, n: usize) -> i32 {
         let base = (n / 16) * count;
-        // Capped at the 128-blocks of k (the fused-rotation GEMV splits on block boundaries).
-        (656usize.div_ceil(base)).clamp(1, (k / 16 / 4).max(1)).min((k / 128).max(1)) as i32
+        let sp = (656usize.div_ceil(base)).clamp(1, (k / 16 / 4).max(1));
+        // The fused-rotation GEMV splits on 128-block boundaries.
+        (if Self::fuse_rot() { sp.min((k / 128).max(1)) } else { sp }) as i32
     }
 
+    /// Input rotation fused into the GEMV: off by default (slower: every workgroup redoes the rotation; LOG L-017).
     fn fuse_rot() -> bool {
-        std::env::var("BESPOKE_FUSE_ROT").as_deref() != Ok("0")
+        std::env::var("BESPOKE_FUSE_ROT").as_deref() == Ok("1")
     }
 
     /// Fused input rotation + GEMV (batch_gemv4f): x rows are raw (x + (j / xdiv) * x_stride).
