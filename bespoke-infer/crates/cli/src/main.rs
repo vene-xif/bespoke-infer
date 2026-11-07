@@ -473,6 +473,9 @@ fn main() -> Result<()> {
                 let t_mul = t1.elapsed().as_secs_f64() / 6.0;
                 // Graph-captured variant (first call captures; time the remaining five).
                 eng.reset()?;
+                if let Some(p) = eng.prof.as_mut() {
+                    p.clear();
+                }
                 let _ = eng.prefill(&toks[..warm], &rows[..warm])?;
                 let mut mul2 = vec![];
                 let mut t_m2 = 0f64;
@@ -485,6 +488,12 @@ fn main() -> Result<()> {
                     }
                 }
                 let t_m2 = t_m2 / 5.0;
+                if pass == 1 {
+                    if let Some(p) = eng.prof.as_mut() {
+                        let v: Vec<String> = p.iter().map(|(k, ms)| format!("{k} {:.1}", ms / 5.0)).collect();
+                        println!("  T={tt} step_multi2 phases (ms/call, approx.): {}", v.join(", "));
+                    }
+                }
                 let kl: f64 = seq.iter().zip(&mul).map(|(a, b)| {
                     let lse = |x: &[f32]| { let m = x.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64; m + x.iter().map(|v| (*v as f64 - m).exp()).sum::<f64>().ln() };
                     let (la, lb) = (lse(a), lse(b));

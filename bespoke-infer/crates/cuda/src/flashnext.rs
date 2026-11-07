@@ -910,7 +910,7 @@ impl<'a> Engine<'a> {
     }
 
     /// Charge the time since the last mark to `cat` (no-op unless profiling).
-    fn mark(&mut self, cat: &'static str) -> Result<()> {
+    pub(crate) fn mark(&mut self, cat: &'static str) -> Result<()> {
         if self.prof.is_some() {
             self.gpu.stream.synchronize()?;
             let now = std::time::Instant::now();

@@ -609,6 +609,7 @@ impl<'a> Engine<'a> {
         let mut hs = tmp::<f32>(&s, t * row)?;
         s.memcpy_dtod(&self.emb_m_dev.slice(0..t * row), &mut hs)?;
         let prm_base = self.prm_m_dev.device_ptr(&s).0;
+        self.mark("m_setup")?;
         for l in 0..crate::flashnext::debug_layers(c.num_hidden_layers) {
             if c.ple_layer_ids.contains(&(l + 1)) {
                 {
@@ -625,8 +626,10 @@ impl<'a> Engine<'a> {
                     s.memcpy_dtod(&hr, &mut hs.slice_mut(r * row..(r + 1) * row))?;
                 }
             }
+            self.mark("m_ple")?;
             let attn = c.layer_types[l] == "full_attention";
             let (mixed, inj) = self.gated_residual_rows(&format!("{P}.layers.{l}.attn_hyper_connection"), &hs, t, true)?;
+            self.mark("m_hc")?;
             let out = if attn {
                 let p = format!("{P}.layers.{l}.self_attn");
                 let q_raw = self.lin_rows(&format!("{p}.q_proj"), &mixed, t)?;
@@ -678,8 +681,10 @@ impl<'a> Engine<'a> {
                 }
                 self.lin_rows(&format!("{p}.out_proj"), &outs, t)?
             };
+            self.mark(if attn { "m_attn" } else { "m_gdn" })?;
             self.inject_rows(&mut hs, &out, inj.as_ref().unwrap(), t)?;
             let (mixed, inj) = self.gated_residual_rows(&format!("{P}.layers.{l}.mlp_hyper_connection"), &hs, t, true)?;
+            self.mark("m_hc")?;
             let mo = if t > 1 && std::env::var("BESPOKE_MOE_MULTI").as_deref() != Ok("0") {
                 self.moe_multi(l, &mixed, t)?
             } else {
@@ -693,6 +698,7 @@ impl<'a> Engine<'a> {
                 mo
             };
             self.inject_rows(&mut hs, &mo, inj.as_ref().unwrap(), t)?;
+            self.mark("m_moe")?;
         }
         s.memcpy_dtod(&hs, &mut self.hs_m_dev.slice_mut(0..t * row))?;
         s.memcpy_dtod(&hs.slice((t - 1) * row..t * row), &mut self.last_hs)?;
