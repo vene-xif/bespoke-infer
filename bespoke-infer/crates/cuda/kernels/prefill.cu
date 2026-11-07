@@ -1128,30 +1128,17 @@ extern "C" __global__ void attn_rows3(const float* __restrict__ q, const float* 
     int n = sel ? n_sel[t] : p0 + t + 1;
     // Q (G <= 12 heads, padded to 16 rows) as mma A fragments over hd = 256 (16 k-steps), f16.
     int q4 = lane & 3, gid = lane >> 2;
-    // Q = hi + lo, both f16 (hi in registers, lo — the rounding residual — in shared memory): two mma per k-step
-    // give the scores ~f32 precision on Q (K is f16 in the cache anyway).
+    // Q = hi + lo, both f16, in shared memory (rows = heads, padded to 16): two mma per k-step give the scores ~f32
+    // precision on Q (K is f16 in the cache anyway). Fragments are loaded per k-step (no Q registers held).
+    __shared__ __align__(16) half qhi[16][256 + 8];
     __shared__ __align__(16) half qlo[16][256 + 8];
     for (int i = tid; i < 16 * 256; i += blockDim.x)
     {
         int g = i / 256, d = i % 256;
         float v = g < G ? q[((size_t) t * nh + kh * G + g) * hd + d] : 0.f;
-        qlo[g][d] = __float2half(v - __half2float(__float2half(v)));
-    }
-    uint32_t qf[16][4];
-#pragma unroll
-    for (int kk = 0; kk < 16; ++kk)
-    {
-        int d0 = kk * 16 + 2 * q4;
-        auto ld = [&](int g, int d) -> uint32_t {
-            if (g >= G) return 0u;
-            const float* qp = q + ((size_t) t * nh + kh * G + g) * hd + d;
-            half2 v = __floats2half2_rn(qp[0], qp[1]);
-            return *reinterpret_cast<uint32_t*>(&v);
-        };
-        qf[kk][0] = ld(gid, d0);
-        qf[kk][1] = ld(gid + 8, d0);
-        qf[kk][2] = ld(gid, d0 + 8);
-        qf[kk][3] = ld(gid + 8, d0 + 8);
+        half hv = __float2half(v);
+        qhi[g][d] = hv;
+        qlo[g][d] = __float2half(v - __half2float(hv));
     }
     if (tid < AG) { mrun[tid] = -FLT_MAX; lrun[tid] = 0.f; }
     float acc[AG];
@@ -1172,10 +1159,12 @@ extern "C" __global__ void attn_rows3(const float* __restrict__ q, const float* 
             {
                 uint32_t b0 = j >= 0 ? *(const uint32_t*) (kp + kk * 16 + 2 * q4) : 0u;
                 uint32_t b1 = j >= 0 ? *(const uint32_t*) (kp + kk * 16 + 8 + 2 * q4) : 0u;
+                int d0 = kk * 16 + 2 * q4;
+                uint32_t h0 = *(const uint32_t*) &qhi[gid][d0], h1 = *(const uint32_t*) &qhi[gid + 8][d0];
+                uint32_t h2 = *(const uint32_t*) &qhi[gid][d0 + 8], h3 = *(const uint32_t*) &qhi[gid + 8][d0 + 8];
                 asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                              : "+f"(cc[0]), "+f"(cc[1]), "+f"(cc[2]), "+f"(cc[3])
-                             : "r"(qf[kk][0]), "r"(qf[kk][1]), "r"(qf[kk][2]), "r"(qf[kk][3]), "r"(b0), "r"(b1));
-                int d0 = kk * 16 + 2 * q4;
+                             : "r"(h0), "r"(h1), "r"(h2), "r"(h3), "r"(b0), "r"(b1));
                 uint32_t l0 = *(const uint32_t*) &qlo[gid][d0], l1 = *(const uint32_t*) &qlo[gid + 8][d0];
                 uint32_t l2 = *(const uint32_t*) &qlo[gid][d0 + 8], l3 = *(const uint32_t*) &qlo[gid + 8][d0 + 8];
                 asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
