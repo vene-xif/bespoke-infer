@@ -185,6 +185,10 @@ pub(crate) struct ExpertCache {
     pub(crate) order: std::collections::BTreeSet<(OrdF64, (usize, usize))>,
     /// reference scores of non-resident experts (history survives eviction)
     pub(crate) hist: HashMap<(usize, usize), f64>,
+    /// Score decay per token (BESPOKE_DECAY, default 0.98) and the renormalization period that keeps
+    /// decay^-period finite in f64.
+    decay: f64,
+    period: usize,
     /// Max admissions (DMA copies) per token (BESPOKE_ADMIT, default 64).
     pub(crate) admit: usize,
     pub hits: u64,
@@ -216,6 +220,11 @@ impl ExpertCache {
             order: Default::default(),
             hist: HashMap::new(),
             admit: std::env::var("BESPOKE_ADMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(64),
+            decay: std::env::var("BESPOKE_DECAY").ok().and_then(|v| v.parse().ok()).unwrap_or(0.98),
+            period: {
+                let d: f64 = std::env::var("BESPOKE_DECAY").ok().and_then(|v| v.parse().ok()).unwrap_or(0.98);
+                ((250.0 * std::f64::consts::LN_10 / -d.ln()) as usize).clamp(64, 16384)
+            },
             hits: 0,
             misses: 0,
         })
@@ -237,9 +246,10 @@ impl ExpertCache {
         staged: &HashMap<(usize, usize), usize>,
         stage_dev: u64,
     ) -> Result<()> {
-        let gain = (1.0f64 / 0.98).powi((token % 16384) as i32);
-        if token % 16384 == 0 && token > 0 {
-            let f = 0.98f64.powi(16384);
+        let (d, per) = (self.decay, self.period);
+        let gain = (1.0f64 / d).powi((token % per) as i32);
+        if token % per == 0 && token > 0 {
+            let f = d.powi(per as i32);
             for v in self.map.values_mut() {
                 v.1 *= f;
             }
