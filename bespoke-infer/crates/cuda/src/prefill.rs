@@ -336,6 +336,8 @@ impl<'a> Engine<'a> {
         let p0 = self.pos;
         let ub: usize = std::env::var("BESPOKE_UBATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(1024);
         let row = hc * h;
+        let tm = std::env::var("BESPOKE_PF_TIME").is_ok();
+        let t_start = std::time::Instant::now();
         let mut emb = Vec::with_capacity(t * row);
         for &tok in tokens {
             let e = self.ck.row_f32(&format!("{P}.embed_tokens.weight"), tok as usize)?;
@@ -345,10 +347,13 @@ impl<'a> Engine<'a> {
         }
         let mut hs = s.clone_htod(&emb)?;
         drop(emb);
+        let t_emb = t_start.elapsed().as_secs_f64();
+        let (mut t_mix, mut t_moe) = (0f64, 0f64);
         let mut mixed_all = tmp::<f32>(&s, t * h)?;
         let mut inj_all = tmp::<f32>(&s, t * hc)?;
         for l in 0..crate::flashnext::debug_layers(c.num_hidden_layers) {
             let attn = c.layer_types[l] == "full_attention";
+            let tl = std::time::Instant::now();
             let mut i = 0;
             while i < t {
                 let n = ub.min(t - i);
@@ -366,8 +371,20 @@ impl<'a> Engine<'a> {
                 s.memcpy_dtod(&hc_rows, &mut hs.slice_mut(i * row..(i + n) * row))?;
                 i += n;
             }
+            if tm {
+                s.synchronize()?;
+                t_mix += tl.elapsed().as_secs_f64();
+            }
+            let tm0 = std::time::Instant::now();
             let out = self.moe_rows(l, &mixed_all, t)?;
             self.inject_rows(&mut hs, &out, &inj_all, t)?;
+            if tm {
+                s.synchronize()?;
+                t_moe += tm0.elapsed().as_secs_f64();
+            }
+        }
+        if tm {
+            eprintln!("[prefill pass {t}] embed + n-gram host {:.0} ms, mixers {:.0} ms, MoE {:.0} ms", t_emb * 1e3, t_mix * 1e3, t_moe * 1e3);
         }
         self.pos += t;
         match logits {
