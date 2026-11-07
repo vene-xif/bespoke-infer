@@ -1171,6 +1171,14 @@ impl<'a> Engine<'a> {
     /// The MTP layer's K / V (and indexer keys) at positions p0 .. p0 + n for main-model hidden rows `hs` [n][hc*h]
     /// and their next tokens: input branches + attention hyper-connection + attention (output unused). Keeps the
     /// draft layer's attention context complete (prompt rows, accepted verify rows). No-op without the MTP layer.
+    /// Fill the MTP KV of the prefill's last row (waiting for its next token) now that `next` is known.
+    pub fn mtp_flush_pend(&mut self, next: u32) -> Result<()> {
+        if let Some((hrow, pp)) = self.mtp_pend.take() {
+            self.mtp_kv_rows(&hrow.slice(..), &[next], pp)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn mtp_kv_rows(&mut self, hs: &cudarc::driver::CudaView<f32>, next: &[u32], p0: usize) -> Result<()> {
         let c = self.cfg.clone();
         let lm = c.num_hidden_layers;

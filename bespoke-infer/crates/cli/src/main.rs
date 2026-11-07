@@ -1325,7 +1325,10 @@ impl bespoke_serve::Backend for GpuBackend<'_> {
                     .map(|i| bespoke_model::flashnext::ngram_rows_at(&self.eng.cfg, &self.eng.ngram, &self.toks, i))
                     .collect();
                 self.spec_ready = true;
+                self.eng.mtp_flush_pend(ch[0])?;
                 l = self.eng.step_multi2(ch, &ids)?.pop().unwrap();
+                // Keep every row; this also writes the MTP KV of the rows but the last.
+                self.eng.spec_rollback(ch.len())?;
             }
             return Ok(l);
         }
