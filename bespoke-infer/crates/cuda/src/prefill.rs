@@ -1010,7 +1010,8 @@ impl<'a> Engine<'a> {
             let mut rs = self.exl3_rows("mtp.fc_hidden", &hn, n * hc)?;
             {
                 let (hi, hci, ni) = (h as i32, hc as i32, n as i32);
-                let mut b = s.launch_builder(&self.k.add_bcast);
+                let f = self.k_add_bcast();
+                let mut b = s.launch_builder(&f);
                 b.arg(&mut rs).arg(&e2).arg(&hi).arg(&hci).arg(&ni);
                 unsafe { b.launch(cfg1(n * row, 256))? };
             }

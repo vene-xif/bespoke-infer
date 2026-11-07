@@ -631,6 +631,10 @@ impl<'a> Engine<'a> {
         self.k.add.clone()
     }
 
+    pub(crate) fn k_add_bcast(&self) -> CudaFunction {
+        self.k.add_bcast.clone()
+    }
+
     /// Forget the sequence (state, KV, n-gram conv history); keeps weights and the expert cache.
     pub fn reset(&mut self) -> Result<()> {
         let s = self.gpu.stream.clone();
