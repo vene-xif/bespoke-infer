@@ -486,3 +486,16 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   ~946; morning ~384; Strata ~1,260), decode 52.5 / 69.7 / 47.1 / 56.7 t/s (mean ~56.5; morning ~51; Strata ~89),
   draft acceptance 63–84 %. Per prompt: mixers ~4.9 s (attention ~1.6 s of it), MoE ~2.4 s.
 - **Verdict:** ADOPTED.
+
+## L-029 · Next-layer expert prefetch in decode — REJECTED
+
+- **Date:** 2026-11-07
+- **Why tried:** nsys at depth 7,900 on fresh code (c8k), verify T = 3: 38.9 ms per call, ~27 ms of main-stream kernels;
+  the rest is waiting for misses (~175 per call at 85 % hits, `moe_stage` 12.3 ms per call on the copy stream).
+  Staging slots 160 → 320: 38.9 → 37.6 ms (overflow is not the issue).
+- **Change:** layer l+1's router on layer l's MoE input predicts its experts (all rows); non-resident predictions take a
+  staging slot and are copied right away (`pf_plan`, PF_FLAG staging records, desc kernels reuse them).
+- **Result:** T = 3: 12.9 → 15.4 ms/token (wrong predictions add PCIe traffic; the link is the constraint, not the
+  overlap); T = 1 hit an illegal address (not chased).
+- **Verdict:** REJECTED (reverted; BESPOKE_N_STAGE knob kept). Reopen if prediction precision improves a lot (e.g. a
+  trained predictor) or misses become rarer than PCIe idle time.
