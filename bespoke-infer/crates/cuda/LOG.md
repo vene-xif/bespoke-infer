@@ -267,3 +267,17 @@ None.
     (hits 69.6 / 91.6 vs 66.7 / 89.2 %); prefill (4,096 tokens) 498 vs 592 t/s.
 - **Verdict:** policy unchanged; pass size now follows the margin (2,048 at the default 1.5 GB, 4,096 at ≥ 3 GB).
   The margin / pass pair is a bundle parameter for the tuner (decode-heavy vs prefill-heavy workloads).
+
+## L-014 · Hyper-connection matrices in int8 per row — REJECTED (fidelity)
+
+- **Date:** 2026-11-07
+- **Change:** `BESPOKE_HC_Q8=1`: HC mixing matrices quantized to int8 with f32 row scales at load (scales appended
+  to the buffer; gemv / multi-row / prefill GEMM read them). Halves 1.26 GB of reads per token and frees ~0.6 GB
+  of VRAM for the expert cache.
+- **Result:** 4 short tune cases: KL 0.0520 → 0.0479, top-1 0.898 → 0.893 (looked neutral). Speed: cache 7,476 →
+  7,666 slots, decode at depth 1,024 / 3,600: 28.6 → 27.3 / 22.6 → 21.8 ms (+3–5 %).
+  **10 wiki2 cases (21,030 positions): KL 0.0716 → 0.0930 (+30 %), top-1 0.919 → 0.914, EAR 0.919 → 0.912.**
+- **Verdict:** REJECTED as a default (toggle kept, off). The 4-case read was misleading — small sets cannot rank
+  fidelity changes of this size; use the 10 wiki2 cases.
+- **Reopen if:** a finer scheme (per-group scales, or int8 only for the down / inject matrices) holds KL within
+  noise on the 10 wiki2 cases.
