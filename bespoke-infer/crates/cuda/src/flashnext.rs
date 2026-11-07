@@ -437,6 +437,7 @@ struct Kernels {
     v11: bool,
     rot_in_xb: CudaFunction,
     gemv11: CudaFunction,
+    moe_mid: CudaFunction,
     b_gemv: CudaFunction,
     b_rot_out: CudaFunction,
     b_gemv_rows: CudaFunction,
@@ -812,6 +813,7 @@ impl<'a> Engine<'a> {
             v11: std::env::var("BESPOKE_GEMV").is_err(),
             rot_in_xb: f("rot_in_xb")?,
             gemv11: f("batch_gemv11")?,
+            moe_mid: f("moe_mid")?,
             b_gemv: f(match std::env::var("BESPOKE_GEMV").as_deref() {
                 Ok("3") => "batch_gemv3",
                 Ok("4") => "batch_gemv4",
@@ -1133,6 +1135,11 @@ impl<'a> Engine<'a> {
         let sp = (target.div_ceil(base)).clamp(1, (k / 16 / 4).max(1));
         // The fused-rotation GEMV splits on 128-block boundaries.
         (if Self::fuse_rot() { sp.min((k / 128).max(1)) } else { sp }) as i32
+    }
+
+    /// MoE middle fused (gate / up rot_out + swiglu + down rot_in; v11 only). BESPOKE_MID_FUSE=0 off.
+    fn mid_fuse() -> bool {
+        std::env::var("BESPOKE_MID_FUSE").as_deref() != Ok("0")
     }
 
     /// Input rotation fused into the GEMV: off by default (slower: every workgroup redoes the rotation; LOG L-017).
@@ -2026,6 +2033,19 @@ impl<'a> Engine<'a> {
             self.mark_ev("v_gu_rot_in")?;
             gemv(&gu_v, 2 * u, h, inter, &xr, &mut gpart, gsplits, phase)?;
             self.mark_ev("v_gu_gemv")?;
+            if v11 && Self::mid_fuse() {
+                let mut b = s.launch_builder(&self.k.moe_mid);
+                b.arg(&gu_v).arg(&dn_v).arg(&gpart).arg(&gsplits).arg(&mut ar).arg(&phase).arg(&ti).arg(&ui);
+                unsafe { b.launch(rows_cfg(inter, u * t))? };
+                self.mark_ev("v_mid")?;
+                gemv(&dn_v, u, inter, h, &ar, &mut dpart, dsplits, phase)?;
+                self.mark_ev("v_dn_gemv")?;
+                let mut b = s.launch_builder(&self.k.rot_out_rows);
+                b.arg(&dn_v).arg(&dpart).arg(&hi).arg(&dsplits).arg(&mut yd).arg(&hi).arg(&phase).arg(&ti);
+                unsafe { b.launch(rows_cfg(h, u * t))? };
+                self.mark_ev("v_dn_rot_out")?;
+                continue;
+            }
             {
                 let mut b = s.launch_builder(&self.k.rot_out_rows);
                 b.arg(&gu_v).arg(&gpart).arg(&ii).arg(&gsplits).arg(&mut y).arg(&ii).arg(&phase).arg(&ti);
@@ -2288,6 +2308,19 @@ impl<'a> Engine<'a> {
                 self.mark_ev("x_gu_rot_in")?;
                 self.exl3_stage_gemv(&gu_dev, 2 * ne, h, inter, &xr, &mut gpart, gsplits, phase)?;
                 self.mark_ev("x_gu_gemv")?;
+            }
+            if self.k.v11 && !Self::fuse_rot() && Self::mid_fuse() {
+                // gate / up rot_out + swiglu + down rot_in in one kernel.
+                let (one, nes) = (1i32, ne as i32);
+                let mut b = s.launch_builder(&self.k.moe_mid);
+                b.arg(&gu_dev).arg(&dn_dev).arg(&gpart).arg(&gsplits).arg(&mut ar).arg(&phase).arg(&one).arg(&nes);
+                unsafe { b.launch(LaunchConfig { grid_dim: ((inter / 128) as u32, ne as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 })? };
+                self.mark_ev("x_mid")?;
+                self.exl3_stage_gemv(&dn_dev, ne, inter, h, &ar, &mut dpart, dsplits, phase)?;
+                self.mark_ev("x_dn_gemv")?;
+                self.exl3_stage_out_into(&dn_dev, ne, h, &dpart, dsplits, &mut yd, phase)?;
+                self.mark_ev("x_dn_rot_out")?;
+                continue;
             }
             self.exl3_stage_out_into(&gu_dev, 2 * ne, inter, &gpart, gsplits, &mut y, phase)?;
             self.mark_ev("x_gu_rot_out")?;
