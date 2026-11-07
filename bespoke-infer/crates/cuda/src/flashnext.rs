@@ -414,6 +414,9 @@ struct Kernels {
     had128: CudaFunction,
     rmsnorm: CudaFunction,
     hc_mix: CudaFunction,
+    hc_inject_norm: CudaFunction,
+    hc_down_inj: CudaFunction,
+    hc_up_mix: CudaFunction,
     hc_inject: CudaFunction,
     silu_div: CudaFunction,
     swiglu: CudaFunction,
@@ -763,6 +766,9 @@ impl<'a> Engine<'a> {
             had128: f("had128")?,
             rmsnorm: f("rmsnorm_1p_g")?,
             hc_mix: f("hc_mix")?,
+            hc_inject_norm: f("hc_inject_norm")?,
+            hc_down_inj: f("hc_down_inj")?,
+            hc_up_mix: f("hc_up_mix")?,
             hc_inject: f("hc_inject")?,
             silu_div: f("silu_div")?,
             swiglu: f("swiglu")?,
@@ -1278,6 +1284,68 @@ impl<'a> Engine<'a> {
         Ok((mixed, inj))
     }
 
+    /// Fused gated residual (3 kernels): optionally applies the pending inject of the previous sublayer to `hs`
+    /// first. Bit-identical to `inject` + `gated_residual`. BESPOKE_HC_FUSE=0 falls back to the unfused chain.
+    fn gated_residual_fused(&self, p: &str, hs: &mut CudaSlice<f32>, pending: Option<(&CudaSlice<f32>, &CudaSlice<f32>)>,
+                            combine: bool) -> Result<(CudaSlice<f32>, Option<CudaSlice<f32>>)> {
+        if std::env::var("BESPOKE_HC_FUSE").as_deref() == Ok("0") {
+            if let Some((out, inj)) = pending {
+                self.inject(hs, out, inj)?;
+            }
+            return self.gated_residual(p, hs, combine);
+        }
+        let (h, hc) = (self.cfg.hidden_size, self.cfg.hc_count);
+        let s = &self.gpu.stream;
+        let (hi, hci, eps) = (h as i32, hc as i32, self.cfg.rms_norm_eps as f32);
+        let nw = self.d(&format!("{p}.hc_norm.weight"))?;
+        let mut normed = tmp::<f32>(s, h * hc)?;
+        {
+            let mut b = s.launch_builder(&self.k.hc_inject_norm);
+            let null = 0u64;
+            b.arg(&mut *hs);
+            match pending {
+                Some((out, inj)) => { b.arg(out).arg(inj); }
+                None => { b.arg(&null).arg(&null); }
+            }
+            b.arg(&nw.data).arg(&nw.wtype).arg(&normed).arg(&hi).arg(&hci).arg(&eps);
+            unsafe { b.launch(grid(hc, 256, 0))? };
+        }
+        let wd = self.d(&format!("{p}.input_mix_weight_down.weight"))?;
+        let wu = self.d(&format!("{p}.input_mix_weight_up.weight"))?;
+        let (n_down, inp) = (wd.shape[0], wd.shape[1]);
+        let mut down = tmp::<f32>(s, n_down)?;
+        let mut inj = if combine { Some(tmp::<f32>(s, hc)?) } else { None };
+        {
+            let wi = if combine { Some(self.d(&format!("{p}.block_inject_weight.weight"))?) } else { None };
+            if let Some(wi) = wi {
+                ensure!(wi.wtype == wd.wtype, "{p}: inject / down weight types differ");
+            }
+            let (ii, nd, ni, div) = (inp as i32, n_down as i32, if combine { hc as i32 } else { 0 }, hc as f32);
+            let null = 0u64;
+            let mut b = s.launch_builder(&self.k.hc_down_inj);
+            b.arg(&wd.data);
+            match wi {
+                Some(wi) => { b.arg(&wi.data); }
+                None => { b.arg(&null); }
+            }
+            b.arg(&wd.wtype).arg(&normed).arg(&mut down);
+            match inj.as_mut() {
+                Some(v) => { b.arg(v); }
+                None => { b.arg(&null); }
+            }
+            b.arg(&ii).arg(&nd).arg(&ni).arg(&div);
+            unsafe { b.launch(grid(n_down + ni as usize, 256, 0))? };
+        }
+        let mut mixed = tmp::<f32>(s, h)?;
+        {
+            let ii = n_down as i32;
+            let mut b = s.launch_builder(&self.k.hc_up_mix);
+            b.arg(&wu.data).arg(&wu.wtype).arg(&down).arg(&normed).arg(&mut mixed).arg(&ii).arg(&hi).arg(&hci);
+            unsafe { b.launch(grid(h.div_ceil(8), 256, 0))? };
+        }
+        Ok((mixed, inj))
+    }
+
     fn inject(&self, hs: &mut CudaSlice<f32>, out: &CudaSlice<f32>, inj: &CudaSlice<f32>) -> Result<()> {
         let (h, hc) = (self.cfg.hidden_size as i32, self.cfg.hc_count as i32);
         let mut b = self.gpu.stream.launch_builder(&self.k.hc_inject);
@@ -1440,22 +1508,31 @@ impl<'a> Engine<'a> {
         let mut hs = tmp::<f32>(&s, self.emb_dev.len())?;
         s.memcpy_dtod(&self.emb_dev, &mut hs)?;
         self.mark("embed")?;
+        // The MoE inject of layer l is applied by layer l+1's first gated residual (fused), or before a PLE block.
+        let mut pending: Option<(CudaSlice<f32>, CudaSlice<f32>)> = None;
         for l in 0..debug_layers(c.num_hidden_layers) {
             if c.ple_layer_ids.contains(&(l + 1)) {
+                if let Some((out, inj)) = pending.take() {
+                    self.inject(&mut hs, &out, &inj)?;
+                }
                 self.ple(l, &mut hs, &[])?;
                 self.mark("ple")?;
             }
             let attn = c.layer_types[l] == "full_attention";
-            let (mixed, inj) = self.gated_residual(&format!("{P}.layers.{l}.attn_hyper_connection"), &hs, true)?;
+            let pend = pending.as_ref().map(|(o, i)| (o, i));
+            let (mixed, inj) = self.gated_residual_fused(&format!("{P}.layers.{l}.attn_hyper_connection"), &mut hs, pend, true)?;
             self.mark("hc")?;
             let out = if attn { self.attention(l, &mixed)? } else { self.gdn(l, &mixed)? };
             self.mark(if attn { "attn" } else { "gdn" })?;
-            self.inject(&mut hs, &out, inj.as_ref().unwrap())?;
-            let (mixed, inj) = self.gated_residual(&format!("{P}.layers.{l}.mlp_hyper_connection"), &hs, true)?;
+            let inj = inj.unwrap();
+            let (mixed, inj2) = self.gated_residual_fused(&format!("{P}.layers.{l}.mlp_hyper_connection"), &mut hs, Some((&out, &inj)), true)?;
             self.mark("hc")?;
             let out = self.moe(l, &mixed)?;
-            self.inject(&mut hs, &out, inj.as_ref().unwrap())?;
+            pending = Some((out, inj2.unwrap()));
             self.mark("moe")?;
+        }
+        if let Some((out, inj)) = pending.take() {
+            self.inject(&mut hs, &out, &inj)?;
         }
         s.memcpy_dtod(&hs, &mut self.last_hs)?;
         let (mixed, _) = self.gated_residual(&format!("{P}.hyper_connection_mixer"), &hs, false)?;

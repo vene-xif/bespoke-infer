@@ -2267,3 +2267,90 @@ extern "C" __global__ void __launch_bounds__(256) batch_gemv9w(const Exl3Desc* _
 {
     gemv9<8>(desc, xr, xr_stride, part, part_stride, splits, phase);
 }
+
+// ------------------------------------------------------------------------------------------------ fused hyper-connections
+// Bit-identical to the unfused chains (same per-row reduction orders as gemv_rows_v, rmsnorm_1p_g, hc_mix, hc_inject).
+
+// hs[s] += out * 2 sigmoid(inj[s] / hc) (inj null: no inject), then normed[s] = rmsnorm_1p(hs[s]). grid hc, 256 thr.
+extern "C" __global__ void hc_inject_norm(float* __restrict__ hs, const float* __restrict__ out, const float* __restrict__ inj,
+                                          const void* __restrict__ w, int wtype, float* __restrict__ normed, int h, int hc, float eps)
+{
+    int g = blockIdx.x;
+    float* xs = hs + (size_t) g * h;
+    float ss = 0.f;
+    if (inj)
+    {
+        float f = 2.f * sigm(inj[g] / hc);
+        for (int i = threadIdx.x; i < h; i += blockDim.x)
+        {
+            float v = xs[i] + out[i] * f;
+            xs[i] = v;
+            ss += v * v;
+        }
+    }
+    else
+        for (int i = threadIdx.x; i < h; i += blockDim.x) ss += xs[i] * xs[i];
+    ss = bsum(ss);
+    float r = rsqrtf(ss / h + eps);
+    for (int i = threadIdx.x; i < h; i += blockDim.x) normed[(size_t) g * h + i] = xs[i] * r * (1.f + ldw(w, wtype, (size_t) g * h + i));
+}
+
+// Rows [0, n_down) of w_down -> down[r] = silu(dot / div); rows of w_inj (n_inj, may be 0) -> inj[r] = dot.
+// A block per row (whole-block reduction as gemv_rows_v). grid n_down + n_inj, 256 thr.
+extern "C" __global__ void hc_down_inj(const void* __restrict__ w_down, const void* __restrict__ w_inj, int wtype,
+                                       const float* __restrict__ x, float* __restrict__ down, float* __restrict__ inj,
+                                       int in, int n_down, int n_inj, float div)
+{
+    __shared__ float red[32];
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    int row = blockIdx.x;
+    bool is_inj = row >= n_down;
+    const void* w = is_inj ? w_inj : w_down;
+    int r = is_inj ? row - n_down : row, out = is_inj ? n_inj : n_down;
+    int nv = in / 8;
+    float acc = 0.f;
+    float wf[8];
+    for (int v = threadIdx.x; v < nv; v += blockDim.x)
+    {
+        load_w8(w, wtype, r, in, out, v, wf);
+        const float4 xa = ((const float4*) x)[2 * v], xb = ((const float4*) x)[2 * v + 1];
+        acc += wf[0] * xa.x + wf[1] * xa.y + wf[2] * xa.z + wf[3] * xa.w + wf[4] * xb.x + wf[5] * xb.y + wf[6] * xb.z + wf[7] * xb.w;
+    }
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffff, acc, o);
+    if (lane == 0) red[warp] = acc;
+    __syncthreads();
+    if (threadIdx.x == 0)
+    {
+        float s = 0.f;
+        for (int i = 0; i < nw; ++i) s += red[i];
+        if (is_inj) inj[r] = s;
+        else down[r] = silu_(s / div);
+    }
+}
+
+// mixed[i] = mean_s sigmoid(W_up[s*h+i] . a) * normed[s*h+i]; a warp per i (rows reduced as gemv_rows_v's warp mode).
+// grid h / 8, 256 thr.
+extern "C" __global__ void hc_up_mix(const void* __restrict__ w, int wtype, const float* __restrict__ a, const float* __restrict__ normed,
+                                     float* __restrict__ mixed, int in, int h, int hc)
+{
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    int i = blockIdx.x * nw + warp;
+    if (i >= h) return;
+    int nv = in / 8, out = h * hc;
+    float m = 0.f;
+    float wf[8];
+    for (int s = 0; s < hc; ++s)
+    {
+        int row = s * h + i;
+        float acc = 0.f;
+        for (int v = lane; v < nv; v += 32)
+        {
+            load_w8(w, wtype, row, in, out, v, wf);
+            const float4 xa = ((const float4*) a)[2 * v], xb = ((const float4*) a)[2 * v + 1];
+            acc += wf[0] * xa.x + wf[1] * xa.y + wf[2] * xa.z + wf[3] * xa.w + wf[4] * xb.x + wf[5] * xb.y + wf[6] * xb.z + wf[7] * xb.w;
+        }
+        for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffff, acc, o);
+        m += sigm(acc) * normed[row];
+    }
+    if (lane == 0) mixed[i] = m / hc;
+}
