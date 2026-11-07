@@ -1113,3 +1113,28 @@ extern "C" __global__ void attn_rows2(const float* __restrict__ q, const float* 
             out[o] = acc[g] / lrun[g] * sigm(gate[o]);
         }
 }
+
+// out[t, i] += sum over the token's ranks whose assignment row lies in [r0, r1) (rank order) of w * ydc[row - r0, i].
+extern "C" __global__ void moe_combine_chunk(const float* __restrict__ ydc, const int* __restrict__ slot, const float* __restrict__ w,
+                                             float* __restrict__ out, int k, int h, int T, int r0, int r1)
+{
+    size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (size_t) T * h) return;
+    int t = idx / h, i = idx % h;
+    float acc = 0.f;
+    bool any = false;
+    for (int r = 0; r < k; ++r)
+    {
+        int s = slot[t * k + r];
+        if (s >= r0 && s < r1) { acc += w[t * k + r] * ydc[(size_t) (s - r0) * h + i]; any = true; }
+    }
+    if (any) out[idx] += acc;
+}
+
+// out[t, i] += sigmoid(sg[t]) * ys[t, i] (shared expert, after the routed chunks).
+extern "C" __global__ void moe_add_shared(const float* __restrict__ ys, const float* __restrict__ sg, float* __restrict__ out, int h, int T)
+{
+    size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (size_t) T * h) return;
+    out[idx] += sigm(sg[idx / h]) * ys[idx];
+}

@@ -38,6 +38,8 @@ pub struct PrefillKernels {
     combine: CudaFunction,
     ple_gate: CudaFunction,
     ple_conv: CudaFunction,
+    combine_chunk: CudaFunction,
+    add_shared: CudaFunction,
 }
 
 impl PrefillKernels {
@@ -47,7 +49,10 @@ impl PrefillKernels {
         let gdn = f("gdn_seq")?;
         // The GDN scan keeps a 128 x 128 f32 state (64 KiB) in shared memory.
         gdn.set_attribute(cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 65536)?;
+        let (combine_chunk, add_shared) = (f("moe_combine_chunk")?, f("moe_add_shared")?);
         Ok(PrefillKernels {
+            combine_chunk,
+            add_shared,
             rot_in: f("rot_rows_in")?,
             rot_out: f("rot_rows_out")?,
             gemm: f("exl3_gemm")?,
@@ -376,7 +381,9 @@ impl<'a> Engine<'a> {
         // Default pass size follows the VRAM margin kept beside the expert cache (a 4,096-token pass needs ~3 GB;
         // the default 1.5 GB margin keeps ~650 more expert slots for decode, cuda LOG L-013).
         let margin: usize = std::env::var("BESPOKE_MARGIN_MIB").ok().and_then(|v| v.parse().ok()).unwrap_or(1536);
-        let pass: usize = std::env::var("BESPOKE_PF_PASS").ok().and_then(|v| v.parse().ok()).unwrap_or(if margin >= 3072 { 4096 } else { 2048 });
+        // MoE combine per expert chunk (no t * nr * h buffer) lets a pass cover most prompts: each non-resident expert
+        // then crosses PCIe once per prompt.
+        let pass: usize = std::env::var("BESPOKE_PF_PASS").ok().and_then(|v| v.parse().ok()).unwrap_or(if margin >= 3072 { 16384 } else { 8192 });
         if pass > 0 {
             let mut out = vec![];
             let mut i = 0;
@@ -1141,15 +1148,29 @@ impl<'a> Engine<'a> {
         let missing: Vec<usize> = used.iter().copied().filter(|&e| self.resid_host[l * c.num_experts + e] < 0).collect();
         let a_total = t * nr;
         let mut slot_of = vec![0i32; a_total]; // (token, rank) -> assignment row
-        let mut yd = tmp::<f32>(&s, a_total * h)?;
         let mut row = 0usize;
         // Staged experts go through two halves of the staging pool: the copy stream fills one half while the compute
         // stream works on the other (events both ways), so PCIe copies overlap compute.
         let half_slots = (self.n_stage / 2).max(1);
-        let mut chunks: Vec<(Vec<usize>, bool)> = vec![(resident, false)];
+        // Resident experts in chunks too (bounds the per-chunk buffers: rows of a chunk ~ its experts' share of t * nr).
+        let mut chunks: Vec<(Vec<usize>, bool)> = resident.chunks(half_slots).map(|c| (c.to_vec(), false)).collect();
         for ch in missing.chunks(half_slots) {
             chunks.push((ch.to_vec(), true));
         }
+        {
+            let mut rr = 0usize;
+            for (experts, _) in &chunks {
+                for &e in experts {
+                    for &(tt, rank) in &by_e[e] {
+                        slot_of[tt * nr + rank] = rr as i32;
+                        rr += 1;
+                    }
+                }
+            }
+        }
+        let slot_d = s.clone_htod(&slot_of)?;
+        let (ki, ti) = (nr as i32, t as i32);
+        let mut out = s.alloc_zeros::<f32>(t * h)?;
         let sz = std::mem::size_of::<Desc>();
         let mut done: [Option<cudarc::driver::CudaEvent>; 2] = [None, None];
         let mut k_staged = 0usize;
@@ -1194,10 +1215,9 @@ impl<'a> Engine<'a> {
             let (mut tok, mut dsel_g, mut work) = (vec![], vec![], vec![]);
             for (ei, &e) in experts.iter().enumerate() {
                 let start = row;
-                for &(tt, rank) in &by_e[e] {
+                for &(tt, _rank) in &by_e[e] {
                     tok.push(tt as i32);
                     dsel_g.push(ei as i32);
-                    slot_of[tt * nr + rank] = row as i32;
                     row += 1;
                 }
                 let mut r = start;
@@ -1258,17 +1278,23 @@ impl<'a> Engine<'a> {
                 b.arg(&act).arg(&ii).arg(&ident_d).arg(&dev_descs).arg(&dd_d).arg(&mut xr).arg(&ii);
                 unsafe { b.launch(g2(inter / 128, na, 128, 0))? };
             }
+            let mut ydv = tmp::<f32>(&s, na * h)?;
             {
-                let mut ydv = yd.slice_mut(r0 * h..row * h);
                 let mut b = s.launch_builder(&pk.gemm_g);
                 b.arg(&dev_descs).arg(&wd_d).arg(&xr).arg(&mut ydv);
                 unsafe { b.launch(g2(h / 64, work.len(), 128, 0))? };
             }
             {
-                let mut ydv = yd.slice_mut(r0 * h..row * h);
                 let mut b = s.launch_builder(&pk.rot_out_g);
                 b.arg(&mut ydv).arg(&hi).arg(&dev_descs).arg(&dd_d);
                 unsafe { b.launch(g2(h / 128, na, 128, 0))? };
+            }
+            {
+                // This chunk's expert outputs straight into `out` (no t * nr * h buffer).
+                let (r0i, r1i) = (r0 as i32, row as i32);
+                let mut b = s.launch_builder(&pk.combine_chunk);
+                b.arg(&ydv).arg(&slot_d).arg(&wts).arg(&mut out).arg(&ki).arg(&hi).arg(&ti).arg(&r0i).arg(&r1i);
+                unsafe { b.launch(flat(t * h))? };
             }
             if staged {
                 // This half's weights are no longer read once the compute stream gets here.
@@ -1293,12 +1319,10 @@ impl<'a> Engine<'a> {
         }
         let ysh = self.exl3_rows(&format!("{p}.shared_expert.down_proj"), &sa, t)?;
         let gl = self.dense_rows(&format!("{p}.shared_expert_gate.weight"), x, t)?;
-        let slot_d = s.clone_htod(&slot_of)?;
-        let mut out = tmp::<f32>(&s, t * h)?;
-        let (ki, hi, ti) = (nr as i32, h as i32, t as i32);
         {
-            let mut b = s.launch_builder(&pk.combine);
-            b.arg(&yd).arg(&slot_d).arg(&wts).arg(&ysh).arg(&gl).arg(&mut out).arg(&ki).arg(&hi).arg(&ti);
+            let hi = h as i32;
+            let mut b = s.launch_builder(&pk.add_shared);
+            b.arg(&ysh).arg(&gl).arg(&mut out).arg(&hi).arg(&ti);
             unsafe { b.launch(flat(t * h))? };
         }
         Ok(out)
