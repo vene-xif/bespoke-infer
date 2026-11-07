@@ -37,7 +37,7 @@ Bespoke on vene today: **decode ~40 t/s (no MTP), prefill ~600 t/s at 4k tokens*
 
 ## Next step
 
-1. **vene: MTP speculative decoding** (the model ships an MTP layer: fc_embedding / fc_hidden over the 4-stream hidden state, one full-attention layer with its own HC and 512-expert MoE, own mixer, shared head; forward read from Strata's MIT-licensed source). Steps: MTP forward on the decode path → teacher-forced acceptance on tune cases (validates the reading) → multi-token verify step.
+1. **vene: MTP speculative decoding.** Done: MTP drafter (greedy acceptance 0.64–0.66, 2 ms per draft; cuda LOG L-007); batched verify step `step_multi` correct (KL ≤ 1e-3 vs sequential) at 40–67 ms for T = 1..5 (L-008). Open: it must get near a single step's ~20–25 ms (batched MoE, CUDA graph per T), then the speculative loop with GDN-state replay for rejected rows.
 2. vene: decode base rate 40 → ≥ 50 (M0): expert-cache hit rate (profile-seeded placement), GEMV.
 3. vene: prefill toward Strata (~1,200 t/s): EXL3 GEMMs on tensor cores; W1–W5 against our server.
 4. aux1: GCN mat-vec (stripe-major), both cards per layer (TP/expert split), MTP — target JunkInfer's 65–70 t/s.
