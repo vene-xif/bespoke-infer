@@ -62,3 +62,7 @@ None.
   - 2-turn chat over 3.8k tokens: turn 2 reused 3,895 / 3,920 tokens, 2.8 s vs 9.5 s.
   - Chat with thinking, tool calls: verified earlier this session (vene, port 8095).
 - **Verdict:** ADOPTED
+- **Addendum (f16 KV, default 1.5 GB margin, ctx 32k):** expert cache 7,070 slots; W1-style request: decode
+  33–35 → **36.6 t/s**; prefill 292 t/s on a cold first run (2,048-token passes at this margin; 539 t/s with
+  BESPOKE_MARGIN_MIB=3072 and 4,096-token passes). Re-sending the same prompt: 8,807 / 8,814 tokens reused
+  (checkpoint at the turn start), 14 s instead of 44 s. The margin is the prefill-vs-decode knob for the tuner.
