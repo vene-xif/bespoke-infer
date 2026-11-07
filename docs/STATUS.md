@@ -90,7 +90,8 @@ The pinned quant (`3.68bpw_h6_ng8`) keeps the dense layers at **7 bits**. Per to
   (FUSE): random 320-byte row reads run at ~20K rows/s regardless of threads, so a fresh 7–8k-token prompt spends
   **5–6.5 s just reading its ~120K n-gram rows** (W2 prefill ~650 t/s vs ~1,270 when the rows are in the page cache).
   Options: mount the drive with the kernel `ntfs3` driver, or move `bespoke-data/models/flash-next-ngram-bf16`
-  (102 GB) to an ext4/xfs volume. I have not touched mounts.
+  (102 GB) to an ext4/xfs volume. I have not touched mounts. **Decode pays too:** each verify step reads its rows'
+  n-gram entries (48 rows) on the host: 3.2–3.5 ms per call in serving (vs 0.09 ms when cached) ≈ 8 % of W1 decode.
 
 
 - **GPU profiler access on vene (optional, speeds up kernel work):** Nsight Compute needs admin (`RmProfilingAdminOnly: 1`). Running `sudo ncu` on the small standalone probe (`bespoke cuda-gemv-probe`, ~30 MB of weights, not the 51 GB engine) was blocked by the harness's permission check. Either allow that command, or set the driver option `NVreg_RestrictProfilingToAdminUsers=0`. Without it, GEMV tuning is empirical.
