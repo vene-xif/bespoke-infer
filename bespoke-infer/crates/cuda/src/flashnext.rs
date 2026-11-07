@@ -626,6 +626,8 @@ pub struct Engine<'a> {
     /// Recurrent-state checkpoints in pinned host memory: (position, buffer, bytes).
     snaps: Vec<(usize, *mut u8, usize)>,
     pub(crate) max_ctx: usize,
+    /// Positions the attention KV buffers currently hold (<= max_ctx).
+    pub(crate) kv_cap: usize,
     pub pos: usize,
     /// Per-category wall time (ms) when BESPOKE_PROF is set: synchronizes at category boundaries.
     pub prof: Option<std::collections::BTreeMap<&'static str, f64>>,
@@ -717,6 +719,44 @@ impl<'a> Engine<'a> {
     }
 
     /// Forget the sequence (state, KV, n-gram conv history); keeps weights and the expert cache.
+    /// Grow the attention KV / indexer-key buffers to hold `need` positions (doubling, capped at max_ctx): elastic
+    /// expert slots are released first, contents copied, captured graphs dropped (they hold the old pointers).
+    pub fn ensure_kv(&mut self, need: usize) -> Result<()> {
+        if need <= self.kv_cap {
+            return Ok(());
+        }
+        ensure!(need <= self.max_ctx, "context full");
+        let c = self.cfg.clone();
+        let ratio = c.indexer_compress_ratio;
+        let new_cap = need.max(self.kv_cap * 2).min(self.max_ctx).div_ceil(ratio) * ratio;
+        self.elastic_shrink()?;
+        let s = self.gpu.stream.clone();
+        let (old, kvp, ihd) = (self.kv_cap, c.num_key_value_heads * c.head_dim, c.indexer_head_dim);
+        fn grow<T: cudarc::driver::DeviceRepr + cudarc::driver::ValidAsZeroBits>(
+            s: &Arc<cudarc::driver::CudaStream>, b: &mut Option<CudaSlice<T>>, old_n: usize, new_n: usize,
+        ) -> Result<()> {
+            if let Some(o) = b.as_ref() {
+                let mut nb = s.alloc_zeros::<T>(new_n)?;
+                s.memcpy_dtod(&o.slice(0..old_n.min(o.len())), &mut nb.slice_mut(0..old_n.min(o.len())))?;
+                *b = Some(nb);
+            }
+            Ok(())
+        }
+        for st in &mut self.layers {
+            grow(&s, &mut st.kcache, old * kvp, new_cap * kvp)?;
+            grow(&s, &mut st.vcache, old * kvp, new_cap * kvp)?;
+            grow(&s, &mut st.raw_keys, old * ihd, new_cap * ihd)?;
+            grow(&s, &mut st.block_keys, old / ratio * ihd + 1, new_cap / ratio * ihd + 1)?;
+        }
+        s.synchronize()?;
+        self.graphs = [None, None];
+        self.graphs_m.clear();
+        self.graphs_mtp = [None, None];
+        eprintln!("[kv] attention KV grown {} -> {} positions", old, new_cap);
+        self.kv_cap = new_cap;
+        Ok(())
+    }
+
     /// The MTP draft layer is loaded (BESPOKE_MTP=1).
     pub fn has_mtp(&self) -> bool {
         self.layers.len() > self.cfg.num_hidden_layers
@@ -994,9 +1034,15 @@ impl<'a> Engine<'a> {
         }
         let mut layers = vec![];
         let nlx = n_layers_x(ck, &cfg);
+        // Attention KV / indexer keys sized for kv_cap positions (grown on demand up to max_ctx, `ensure_kv`): unused
+        // context does not take VRAM from the expert cache.
+        let kv_init: usize = std::env::var("BESPOKE_KV_INIT").ok().and_then(|v| v.parse().ok()).unwrap_or(16384);
+        let ratio = cfg.indexer_compress_ratio;
+        let kv_cap = kv_init.min(max_ctx).div_ceil(ratio) * ratio;
         for l in 0..nlx {
             let attn = is_attn(&cfg, l);
             let ch = 2 * cfg.linear_num_key_heads * cfg.linear_key_head_dim + cfg.linear_num_value_heads * cfg.linear_value_head_dim;
+            let max_ctx = kv_cap;
             let kv = max_ctx * cfg.num_key_value_heads * cfg.head_dim;
             layers.push(LayerState {
                 conv: (!attn).then(|| s.alloc_zeros::<f32>(ch * 3)).transpose()?,
@@ -1152,6 +1198,7 @@ impl<'a> Engine<'a> {
             layers,
             ple_hist,
             max_ctx,
+            kv_cap,
             pos: 0,
             prof: std::env::var("BESPOKE_PROF").ok().map(|_| Default::default()),
             prof_t: std::time::Instant::now(),
@@ -1578,6 +1625,7 @@ impl<'a> Engine<'a> {
     /// One decode step: consume `token` at position `self.pos`, with its n-gram table rows, and return logits.
     pub fn step(&mut self, token: u32, ngram_ids: &[u64]) -> Result<Vec<f32>> {
         ensure!(self.pos < self.max_ctx, "context full");
+        self.ensure_kv(self.pos + 1)?;
         let c = self.cfg.clone();
         let (h, hc) = (c.hidden_size, c.hc_count);
         let s = self.gpu.stream.clone();
@@ -1886,6 +1934,7 @@ impl<'a> Engine<'a> {
         let s = self.gpu.stream.clone();
         let p = self.pos - 1 + offset;
         ensure!(p < self.max_ctx, "context full");
+        self.ensure_kv(p + 1)?;
         // Per-position scalars for the MTP layer's attention (same rules as the step at p), staged in pinned memory
         // with the token's embedding row (copied in by the body, so the body can be graph-captured).
         let ratio = c.indexer_compress_ratio;
@@ -2074,7 +2123,7 @@ impl<'a> Engine<'a> {
         let mut sel = tmp::<i32>(&self.gpu.stream, max_sel)?;
         if !dense {
             // Grids sized for the whole context; kernels read the live counts from the params buffer.
-            let nb_max = self.max_ctx / ratio;
+            let nb_max = self.kv_cap / ratio;
             let mut scores = tmp::<f32>(&self.gpu.stream, nb_max.max(1))?;
             {
                 let st = &self.layers[l];

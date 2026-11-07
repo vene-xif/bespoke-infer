@@ -392,6 +392,7 @@ impl<'a> Engine<'a> {
     fn prefill_impl(&mut self, tokens: &[u32], ngram_ids: &[Vec<u64>], all: bool) -> Result<Vec<Vec<f32>>> {
         ensure!(!tokens.is_empty() && tokens.len() == ngram_ids.len(), "prefill: bad input");
         ensure!(self.pos + tokens.len() <= self.max_ctx, "context full");
+        self.ensure_kv(self.pos + tokens.len())?;
         // The elastic expert slots give their VRAM back for the prefill's temporaries, and return after it.
         let tm = std::env::var("BESPOKE_PF_TIME").is_ok();
         let t0 = std::time::Instant::now();
@@ -450,6 +451,7 @@ impl<'a> Engine<'a> {
         let (h, hc, t) = (c.hidden_size, c.hc_count, tokens.len());
         ensure!((1..=8).contains(&t) && ngram_ids.len() == t, "step_multi: 1..=8 tokens");
         ensure!(self.pos + t <= self.max_ctx, "context full");
+        self.ensure_kv(self.pos + t)?;
         let s = self.gpu.stream.clone();
         let t_start = std::time::Instant::now();
         let p0 = self.pos;
@@ -500,6 +502,7 @@ impl<'a> Engine<'a> {
         let (h, hc, t) = (c.hidden_size, c.hc_count, tokens.len());
         ensure!((1..=8).contains(&t) && ngram_ids.len() == t, "step_multi2: 1..=8 tokens");
         ensure!(self.pos + t <= self.max_ctx, "context full");
+        self.ensure_kv(self.pos + t)?;
         let s = self.gpu.stream.clone();
         let p0 = self.pos;
         let ratio = c.indexer_compress_ratio;
