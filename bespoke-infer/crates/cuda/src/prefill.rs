@@ -809,6 +809,8 @@ impl<'a> Engine<'a> {
         let (mut t_mix, mut t_moe) = (0f64, 0f64);
         let mut mixed_all = tmp::<f32>(&s, t * h)?;
         let mut inj_all = tmp::<f32>(&s, t * hc)?;
+        // The pass's n-gram rows, gathered once (every PLE layer reads the same rows).
+        let ng_all = if c.ple_layer_ids.is_empty() { None } else { Some(s.clone_htod(&self.gather_ngram(ngram_ids)?)?) };
         // Prefill expert pool (long passes: nearly every expert of a layer is used): as many slots as the largest
         // per-layer non-resident count, within free VRAM minus a reserve (BESPOKE_PF_POOL_RESERVE_MIB overrides).
         let ne = c.num_experts;
@@ -893,7 +895,10 @@ impl<'a> Engine<'a> {
                 let mut hc_rows = tmp::<f32>(&s, n * row)?;
                 s.memcpy_dtod(&hs.slice(i * row..(i + n) * row), &mut hc_rows)?;
                 if c.ple_layer_ids.contains(&(l + 1)) {
-                    self.ple_rows(l, &mut hc_rows, &ngram_ids[i..i + n])?;
+                    let d = c.ple_embed_dim;
+                    let mut eu = tmp::<f32>(&s, n * d)?;
+                    s.memcpy_dtod(&ng_all.as_ref().unwrap().slice(i * d..(i + n) * d), &mut eu)?;
+                    self.ple_rows_dev(l, &mut hc_rows, &eu, n)?;
                 }
                 let (mixed, inj) = self.gated_residual_rows(&format!("{P}.layers.{l}.attn_hyper_connection"), &hc_rows, n, true)?;
                 let out = if attn { self.attn_rows(l, &mixed, n, p0 + i)? } else { self.gdn_rows(l, &mixed, n)? };
@@ -1030,19 +1035,50 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// The n-gram table rows of `ids` (per token, concatenated), read with 6 threads (each row is a pread through
+    /// the filesystem; one at a time they dominated the PLE blocks when the table is not in the page cache).
+    fn gather_ngram(&self, ids: &[Vec<u64>]) -> Result<Vec<f32>> {
+        let d = self.cfg.ple_embed_dim;
+        let mut e = vec![0f32; ids.len() * d];
+        let nt = 6usize;
+        let per = ids.len().div_ceil(nt).max(1);
+        let ng = &self.ngram;
+        std::thread::scope(|sc| -> Result<()> {
+            let mut hs = vec![];
+            for (chunk_ids, chunk_e) in ids.chunks(per).zip(e.chunks_mut(per * d)) {
+                hs.push(sc.spawn(move || -> Result<()> {
+                    let mut o = 0;
+                    for row in chunk_ids {
+                        for &id in row {
+                            let v = ng.row(id)?;
+                            chunk_e[o..o + v.len()].copy_from_slice(&v);
+                            o += v.len();
+                        }
+                    }
+                    Ok(())
+                }));
+            }
+            for h in hs {
+                h.join().map_err(|_| anyhow!("n-gram gather thread panicked"))??;
+            }
+            Ok(())
+        })?;
+        Ok(e)
+    }
+
     fn ple_rows(&mut self, l: usize, hs: &mut CudaSlice<f32>, ids: &[Vec<u64>]) -> Result<()> {
+        let e = self.gather_ngram(ids)?;
+        let e = self.gpu.stream.clone_htod(&e)?;
+        self.ple_rows_dev(l, hs, &e, ids.len())
+    }
+
+    /// The PLE block over t rows from their n-gram table rows already on the device (`e` [t][ple_embed_dim]).
+    fn ple_rows_dev(&mut self, l: usize, hs: &mut CudaSlice<f32>, e: &CudaSlice<f32>, t: usize) -> Result<()> {
         let pk = self.prefill_k.clone().expect("prefill kernels");
         let c = self.cfg.clone();
-        let (h, hc, t) = (c.hidden_size, c.hc_count, ids.len());
+        let (h, hc) = (c.hidden_size, c.hc_count);
         let p = format!("{P}.layers.{l}.ple");
         let s = self.gpu.stream.clone();
-        let mut e = Vec::with_capacity(t * c.ple_embed_dim);
-        for row in ids {
-            for &id in row {
-                e.extend(self.ngram.row(id)?);
-            }
-        }
-        let e = s.clone_htod(&e)?;
         let key = self.dense_rows(&format!("{p}.key_proj.weight"), &e, t)?;
         let value = self.dense_rows(&format!("{p}.value_proj.weight"), &e, t)?;
         let keyn = self.rmsnorm_rows(&key, &format!("{p}.norm_key.weight"), h, hc * t)?;
