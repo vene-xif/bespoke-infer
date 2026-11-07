@@ -1088,7 +1088,12 @@ impl<'a> Engine<'a> {
             let e = s.clone_htod(&emb)?;
             let en = self.rmsnorm(&e, "mtp.pre_fc_norm_embedding.weight", h, 1)?;
             let e2 = self.lin("mtp.fc_embedding", &en)?;
-            let hn = self.rmsnorm(&self.last_hs, "mtp.pre_fc_norm_hidden.weight", hc * h, 1)?;
+            // One RMS over all 4 streams (default), or one per stream (BESPOKE_MTP_HNORM=stream).
+            let hn = if std::env::var("BESPOKE_MTP_HNORM").as_deref() == Ok("stream") {
+                self.rmsnorm(&self.last_hs, "mtp.pre_fc_norm_hidden.weight", h, hc)?
+            } else {
+                self.rmsnorm(&self.last_hs, "mtp.pre_fc_norm_hidden.weight", hc * h, 1)?
+            };
             let mut rs = tmp::<f32>(&s, hc * h)?;
             let add = self.k_add();
             let hi = h as i32;
