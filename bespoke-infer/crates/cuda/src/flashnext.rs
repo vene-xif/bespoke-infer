@@ -166,6 +166,8 @@ struct ExpertCache {
     order: std::collections::BTreeSet<(OrdF64, (usize, usize))>,
     /// reference scores of non-resident experts (history survives eviction)
     hist: HashMap<(usize, usize), f64>,
+    /// Max admissions (DMA copies) per token (BESPOKE_ADMIT, default 32).
+    admit: usize,
     pub hits: u64,
     pub misses: u64,
 }
@@ -194,6 +196,7 @@ impl ExpertCache {
             map: HashMap::new(),
             order: Default::default(),
             hist: HashMap::new(),
+            admit: std::env::var("BESPOKE_ADMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(32),
             hits: 0,
             misses: 0,
         })
@@ -220,6 +223,8 @@ impl ExpertCache {
         let n_exp = store.descs[0].len();
         let used: std::collections::HashSet<(usize, usize)> =
             routes.iter().enumerate().flat_map(|(l, es)| es.iter().map(move |&e| (l, e as usize))).collect();
+        // Phase 1: hits refresh their score; misses gain score in the history and become candidates.
+        let mut cand: Vec<(f64, (usize, usize))> = vec![];
         for (l, es) in routes.iter().enumerate() {
             for &e in es {
                 let key = (l, e as usize);
@@ -228,35 +233,40 @@ impl ExpertCache {
                     self.order.remove(&(OrdF64(sc), key));
                     self.order.insert((OrdF64(sc + gain), key));
                     self.map.insert(key, (slot, sc + gain));
-                    continue;
+                } else {
+                    self.misses += 1;
+                    let ns = self.hist.get(&key).copied().unwrap_or(0.0) + gain;
+                    self.hist.insert(key, ns);
+                    cand.push((ns, key));
                 }
-                self.misses += 1;
-                let ns = self.hist.remove(&key).unwrap_or(0.0) + gain;
-                let slot = match self.free.pop() {
-                    Some(s) => s,
-                    None => {
-                        // Lowest score not used by this token; admit only if the newcomer scores higher.
-                        let Some(&victim) = self.order.iter().find(|(_, k)| !used.contains(k)) else { continue };
-                        if victim.0 .0 >= ns {
-                            self.hist.insert(key, ns);
-                            continue;
-                        }
-                        self.order.remove(&victim);
-                        let (vslot, vsc) = self.map.remove(&victim.1).unwrap();
-                        self.hist.insert(victim.1, vsc);
-                        resid[victim.1 .0 * n_exp + victim.1 .1] = -1;
-                        vslot
-                    }
-                };
-                self.order.insert((OrdF64(ns), key));
-                self.map.insert(key, (slot, ns));
-                resid[l * n_exp + e as usize] = slot as i32;
-                let (off, len) = store.ranges[l][e as usize];
-                let dst = self.pool_dev + (slot * self.slot_bytes) as u64;
-                let src = unsafe { store.host.add(off) } as *const std::ffi::c_void;
-                let r = unsafe { cudarc::driver::sys::cuMemcpyHtoDAsync_v2(dst, src, len, gpu.stream.cu_stream()) };
-                ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "expert copy failed: {r:?}");
             }
+        }
+        // Phase 2: admit at most `admit` candidates, best first, each only if it beats the weakest resident.
+        cand.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+        for (ns, key) in cand.into_iter().take(self.admit) {
+            let slot = match self.free.pop() {
+                Some(s) => s,
+                None => {
+                    let Some(&victim) = self.order.iter().find(|(_, k)| !used.contains(k)) else { break };
+                    if victim.0 .0 >= ns {
+                        break;
+                    }
+                    self.order.remove(&victim);
+                    let (vslot, vsc) = self.map.remove(&victim.1).unwrap();
+                    self.hist.insert(victim.1, vsc);
+                    resid[victim.1 .0 * n_exp + victim.1 .1] = -1;
+                    vslot
+                }
+            };
+            self.hist.remove(&key);
+            self.order.insert((OrdF64(ns), key));
+            self.map.insert(key, (slot, ns));
+            resid[key.0 * n_exp + key.1] = slot as i32;
+            let (off, len) = store.ranges[key.0][key.1];
+            let dst = self.pool_dev + (slot * self.slot_bytes) as u64;
+            let src = unsafe { store.host.add(off) } as *const std::ffi::c_void;
+            let r = unsafe { cudarc::driver::sys::cuMemcpyHtoDAsync_v2(dst, src, len, gpu.stream.cu_stream()) };
+            ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "expert copy failed: {r:?}");
         }
         Ok(())
     }
