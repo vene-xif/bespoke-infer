@@ -844,6 +844,17 @@ extern "C" __global__ void batch_gemv3(const Exl3Desc* __restrict__ desc, const 
 __device__ __forceinline__ void unpack8(uint4 v, int wtype, float* o);
 __device__ __forceinline__ void load_w8(const void* __restrict__ w, int wtype, int row, int in, int out, int v, float* o)
 {
+    if (wtype == 3)
+    {
+        // int8 with one f16 scale per 32 consecutive weights of a row (scales after the int8 block).
+        const int8_t* b = (const int8_t*) w;
+        uint2 q = ((const uint2*) (b + (size_t) row * in))[v];
+        float sc = __half2float(((const half*) (b + (size_t) out * in))[((size_t) row * in + v * 8) >> 5]);
+        const int8_t* qb = (const int8_t*) &q;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) o[i] = (float) qb[i] * sc;
+        return;
+    }
     if (wtype == 2)
     {
         const int8_t* b = (const int8_t*) w;
@@ -3590,7 +3601,7 @@ extern "C" __global__ void exl3_gemm2_grouped(const Exl3Desc* __restrict__ descs
 // as mma A fragments (a warp owns 16 output rows; the 4 k-tiles of a 64-wide chunk are loaded while x is staged), x
 // staged as f16 [64 tokens][64 k]. grid (ceil(out/64), ceil(T/64), ksplit), 128 threads; in % 8 == 0.
 extern "C" __global__ void dense_gemm3(const half* __restrict__ w, const float* __restrict__ x, float* __restrict__ part, int T, int out, int in,
-                                       int ksplit)
+                                       int ksplit, int wtype)
 {
     __shared__ __align__(16) half sX[64][64 + 8];
     int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, q = lane & 3, gid = lane >> 2;
@@ -3600,6 +3611,16 @@ extern "C" __global__ void dense_gemm3(const half* __restrict__ w, const float* 
     int r0 = n0 + warp * 16 + gid, r1 = r0 + 8;
     const half* w0 = w + (size_t) min(r0, out - 1) * in;
     const half* w1 = w + (size_t) min(r1, out - 1) * in;
+    // wtype 3: int8 rows + f16 scale per 32 weights (pairs dequantized to half2 for the A fragment).
+    const int8_t* qb = (const int8_t*) w;
+    const half* qs = (const half*) (qb + (size_t) out * in);
+    auto pair = [&](int r, int k) -> uint32_t {
+        if (wtype != 3) return *(const uint32_t*) ((r == r0 ? w0 : w1) + k);
+        size_t idx = (size_t) min(r, out - 1) * in + k;
+        float sc = __half2float(qs[idx >> 5]);
+        half2 h = __floats2half2_rn((float) qb[idx] * sc, (float) qb[idx + 1] * sc);
+        return *reinterpret_cast<uint32_t*>(&h);
+    };
     bool v0 = r0 < out, v1 = r1 < out;
     float c[8][4];
 #pragma unroll
@@ -3612,10 +3633,10 @@ extern "C" __global__ void dense_gemm3(const half* __restrict__ w, const float* 
         {
             int k = k0 + kk * 16;
             bool in_k = k < ke;
-            a[kk][0] = (v0 && in_k) ? *(const uint32_t*) (w0 + k + 2 * q) : 0u;
-            a[kk][1] = (v1 && in_k) ? *(const uint32_t*) (w1 + k + 2 * q) : 0u;
-            a[kk][2] = (v0 && in_k) ? *(const uint32_t*) (w0 + k + 8 + 2 * q) : 0u;
-            a[kk][3] = (v1 && in_k) ? *(const uint32_t*) (w1 + k + 8 + 2 * q) : 0u;
+            a[kk][0] = (v0 && in_k) ? pair(r0, k + 2 * q) : 0u;
+            a[kk][1] = (v1 && in_k) ? pair(r1, k + 2 * q) : 0u;
+            a[kk][2] = (v0 && in_k) ? pair(r0, k + 8 + 2 * q) : 0u;
+            a[kk][3] = (v1 && in_k) ? pair(r1, k + 8 + 2 * q) : 0u;
         }
         for (int i = threadIdx.x; i < 64 * 16; i += blockDim.x)
         {

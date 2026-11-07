@@ -970,6 +970,26 @@ impl<'a> Engine<'a> {
                 dense.insert(name.clone(), Dense { data: s.clone_htod(&words)?, wtype: 2, shape });
                 continue;
             }
+            // BESPOKE_HC_Q8=g: int8 with an f16 scale per 32 weights (wtype 3).
+            if std::env::var("BESPOKE_HC_Q8").as_deref() == Ok("g") && name.contains("hyper_connection") && shape.len() == 2 && shape[1] % 32 == 0 {
+                let (out, inp) = (shape[0], shape[1]);
+                let tof = |u: u16| -> f32 { if wtype == 0 { half::f16::from_bits(u).to_f32() } else { half::bf16::from_bits(u).to_f32() } };
+                let ng = out * inp / 32;
+                let mut bytes = vec![0u8; out * inp + ng * 2];
+                for g in 0..ng {
+                    let blk = &data[g * 32..(g + 1) * 32];
+                    let mx = blk.iter().map(|&u| tof(u).abs()).fold(0f32, f32::max);
+                    let sc = half::f16::from_f32(if mx > 0.0 { mx / 127.0 } else { 1.0 });
+                    let scf = sc.to_f32();
+                    for (i, &u) in blk.iter().enumerate() {
+                        bytes[g * 32 + i] = ((tof(u) / scf).round().clamp(-127.0, 127.0) as i8) as u8;
+                    }
+                    bytes[out * inp + g * 2..out * inp + g * 2 + 2].copy_from_slice(&sc.to_bits().to_le_bytes());
+                }
+                let words: Vec<u16> = bytes.chunks(2).map(|c| u16::from_le_bytes([c[0], *c.get(1).unwrap_or(&0)])).collect();
+                dense.insert(name.clone(), Dense { data: s.clone_htod(&words)?, wtype: 3, shape });
+                continue;
+            }
             dense.insert(name.clone(), Dense { data: s.clone_htod(&data)?, wtype, shape });
         }
         let mut layers = vec![];
