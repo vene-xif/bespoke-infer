@@ -1992,47 +1992,42 @@ impl<'a> Engine<'a> {
         let mut gpart = tmp::<f32>(&self.gpu.stream, 2 * ne * gsplits as usize * inter)?;
         let mut dpart = tmp::<f32>(&self.gpu.stream, ne * dsplits as usize * h)?;
         // Phase 0 (ready experts + shared) runs while the misses are copied; phase 1 after the copy.
-        let ev_on = self.prof_ev.is_some();
-        let mut evs: Vec<(&'static str, cudarc::driver::CudaEvent)> = vec![];
-        let timed = || s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT));
         for phase in [0i32, 1] {
             if phase == 1 {
-                if ev_on {
-                    evs.push(("moe_p0", timed()?));
-                }
+                self.mark_ev("moe_p0")?;
                 s.wait(&staged)?;
-                if ev_on {
-                    evs.push(("moe_wait", timed()?));
-                }
+                self.mark_ev("moe_wait")?;
             }
             if Self::fuse_rot() {
                 self.exl3_gemv_fused(&gu_dev, 2 * ne, h, inter, x, 0, 1, &mut gpart, gsplits, phase)?;
             } else {
                 let _ = self.exl3_stage_in(&gu_dev, 2 * ne, h, inter, x, 0, &mut xr, phase)?;
+                self.mark_ev("x_gu_rot_in")?;
                 self.exl3_stage_gemv(&gu_dev, 2 * ne, h, inter, &xr, &mut gpart, gsplits, phase)?;
+                self.mark_ev("x_gu_gemv")?;
             }
             self.exl3_stage_out_into(&gu_dev, 2 * ne, inter, &gpart, gsplits, &mut y, phase)?;
+            self.mark_ev("x_gu_rot_out")?;
             {
                 let mut b = s.launch_builder(&self.k.moe_swiglu);
                 b.arg(&y).arg(&mut a).arg(&nei).arg(&ii).arg(&gu_dev).arg(&phase);
                 unsafe { b.launch(cfg1(ne * inter, 256))? };
             }
+            self.mark_ev("x_swiglu")?;
             if Self::fuse_rot() {
                 self.exl3_gemv_fused(&dn_dev, ne, inter, h, &a, inter, 1, &mut dpart, dsplits, phase)?;
             } else {
                 let _ = self.exl3_stage_in(&dn_dev, ne, inter, h, &a, inter, &mut ar, phase)?;
+                self.mark_ev("x_dn_rot_in")?;
                 self.exl3_stage_gemv(&dn_dev, ne, inter, h, &ar, &mut dpart, dsplits, phase)?;
+                self.mark_ev("x_dn_gemv")?;
             }
             self.exl3_stage_out_into(&dn_dev, ne, h, &dpart, dsplits, &mut yd, phase)?;
+            self.mark_ev("x_dn_rot_out")?;
         }
-        if ev_on {
-            evs.push(("moe_p1", timed()?));
-        }
+        self.mark_ev("moe_p1")?;
         drop(gu_dev);
         drop(dn_dev);
-        if let Some(c) = self.prof_ev.as_ref() {
-            c.borrow_mut().1.extend(evs);
-        }
         let g = self.gemv(&format!("{p}.shared_expert_gate.weight"), x)?;
         let mut out = tmp::<f32>(&self.gpu.stream, h)?;
         let nri = nr as i32;
