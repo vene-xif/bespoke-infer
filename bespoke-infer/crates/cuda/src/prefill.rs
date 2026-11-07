@@ -804,6 +804,8 @@ impl<'a> Engine<'a> {
                 if cudarc::driver::sys::cuDeviceGetMemPool(&mut pool, 0) == cudarc::driver::sys::CUresult::CUDA_SUCCESS {
                     let _ = cudarc::driver::sys::cuMemPoolTrimTo(pool, 0);
                 }
+                // Graph-owned memory (decode / verify / MTP graphs' temporaries) is reserved separately.
+                let _ = cudarc::driver::sys::cuDeviceGraphMemTrim(0);
             }
             let (free, _) = cudarc::driver::result::mem_get_info()?;
             (free.saturating_sub(reserve) / self.cache.slot_bytes).min(max_missing)
