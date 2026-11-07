@@ -169,3 +169,18 @@ None.
 - **Verdict:** ADOPTED as the drafter (variant left open: per-stream slightly ahead, within noise).
 - **Next:** speculation needs a batched decode step (T ≤ 5 rows, every weight read once for all rows); a
   T=2 verify through the prefill path costs more than it saves.
+
+## L-008 · Batched decode step, first cut: correct, but launch-bound
+
+- **Date:** 2026-11-07
+- **Change:** `batch_gemv4_rows` + `lin_rows`: the v4 GEMV with T ≤ 8 rows, weights decoded once per tile for all
+  rows — bit-identical to per-row `lin` (selftest, T = 2 / 5). `step_multi(tokens)`: prefill row kernels for
+  HC / mixers / head, MoE per row through the decode path. `gpu-multi-bench`: step_multi vs sequential steps.
+- **Result (wiki2_r0 after a 64-token prefill):** step_multi costs 112 / 116 / 119 / 119 / 129 ms per call for
+  T = 1..5 vs 20–35 ms for a (graph-captured) single step — a fixed ~100 ms of host / launch overhead, flat in T.
+  KL(sequential || multi) 3e-3 … 1e-2 per row (the prefill row kernels round activations to f16 for the tensor
+  cores; the decode GEMV pairs products in half precision — different rounding, compounded over 48 layers).
+- **Verdict:** KEEP as the correctness scaffold; not usable for speculation yet.
+- **Next:** graph-capturable step_multi (descriptor copies prebuilt per T, inputs through pinned staging, one
+  graph per (T, QSA bucket)), `lin_rows` instead of the tensor-core GEMM inside the mixers for T ≤ 8, then the
+  speculative loop with GDN-state replay for rejected rows.
