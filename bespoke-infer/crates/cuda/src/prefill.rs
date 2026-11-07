@@ -250,6 +250,20 @@ impl<'a> Engine<'a> {
             }
             out.push((format!("exl3_rows {name} [{k}x{n}]"), rel(&yb, &yr)));
         }
+        // Multi-row decode GEMV (speculative verify), T = 2 / 5.
+        for tt in [2usize, 5] {
+            let name = format!("{l0}.linear_attn.in_proj_qkv");
+            let k = self.exl3[&name].k;
+            let x: Vec<f32> = (0..tt * k).map(|i| (((i * 7919 + 13) % 2003) as f32 / 1001.5 - 1.0) * 0.5).collect();
+            let xd = s.clone_htod(&x)?;
+            let yb = s.clone_dtoh(&self.lin_rows(&name, &xd, tt)?)?;
+            let mut yr = vec![];
+            for r in 0..tt {
+                let xr = s.clone_htod(&x[r * k..(r + 1) * k])?;
+                yr.extend(s.clone_dtoh(&self.lin_pub(&name, &xr)?)?);
+            }
+            out.push((format!("lin_rows T={tt} {name}"), rel(&yb, &yr)));
+        }
         // Dense rows (hyper-connection mixing weight).
         let dn = format!("{l0}.attn_hyper_connection.input_mix_weight_down.weight");
         {
