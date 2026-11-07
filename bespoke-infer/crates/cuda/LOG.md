@@ -222,3 +222,14 @@ None.
   traffic — cache hit rate (misses go over PCIe), expert GEMV efficiency — is the larger lever before MTP pays
   like it does for Strata.
 - **Verdict:** ADOPTED (neutral, kept for long contexts).
+
+## L-011 · Decode GEMV bandwidth on real tensors
+
+- **Date:** 2026-11-07
+- **Setup:** `BESPOKE_GEMV_BENCH=1 bespoke gpu-selftest`: 100 back-to-back `lin` calls (rot_in + GEMV v4 +
+  rot_out) per tensor, trellis bytes / time.
+- **Result:** q_proj [2560×12288] 64 µs = 428 GB/s; in_proj_qkv [2560×10240] 50 µs = 463 GB/s; out_proj
+  [6144×2560] 39 µs = 357 GB/s; shared expert gate [2560×640] 13 µs = 111 GB/s (launch-bound: 3 tiny
+  dispatches); lm_head 1.06 ms = 451 GB/s. ~45–50 % of the 3090's 936 GB/s on large shapes.
+- **Use:** per-token traffic ≈ 5.2 GB (dense EXL3 7-bit 2.5, HC f16 1.26, experts 1, head 0.5) → the plain
+  decode ceiling is ~125 t/s at 70 % efficiency; see STATUS "Decode risk".

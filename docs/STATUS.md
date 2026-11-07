@@ -23,6 +23,10 @@ Bespoke on vene today, through `bespoke serve` on a W1-style request (8.8k-token
 2. **MTP speculative decoding** (the model's own head; Strata gets ~2.2× from it).
 3. Decode kernel efficiency (dense GEMV, fusion) for the base rate.
 
+### Decode risk: bytes per token (for the owner)
+
+The pinned quant (`3.68bpw_h6_ng8`) keeps the dense layers at **7 bits**. Per token the engine reads ~5.2 GB: dense EXL3 ~2.5 GB, hyper-connection weights (f16) ~1.26 GB, experts ~1 GB, head ~0.5 GB. Strata's IQ3_S build reads roughly ~3.7 GB (≈ 3.4 bpw dense). At the 3090's 936 GB/s that caps plain decode near ~125 t/s even at 70 % efficiency (today: GEMV at ~45–50 % of peak, 17.4 ms per token warm at shallow depth). Beating Strata's ~90–110 t/s by 20 % therefore needs both near-roofline kernels *and* MTP speculation with a cheap verify. If that proves out of reach, the lever is a quant with lower-bit dense layers (better KL than Strata's IQ3_S is still plausible) — your call, not changed without you.
+
 ## Latest numbers
 
 - **Decode 39.4 t/s** on the 1,025-token held-out case (36.4 on short cases), fidelity vs BF16 unchanged (KL 0.1157, better than the 3.05 bpw quant's 0.155 on the same case). cuda LOG L-004.
