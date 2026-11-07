@@ -50,6 +50,8 @@ struct Desc {
     ka: i32,
     half_k: i32,
     cb: i32,
+    phase: i32,
+    pad: i32,
 }
 
 /// Every routed expert's EXL3 tensors in one pinned, device-mapped host allocation: the GPU reads them over PCIe
@@ -131,6 +133,8 @@ impl ExpertStore {
                 ka,
                 half_k,
                 cb: cb_arg(lin.codebook),
+                phase: 0,
+                pad: 0,
             };
         }
         let mut ranges = vec![vec![(0usize, 0usize); cfg.num_experts]; cfg.num_hidden_layers];
@@ -314,6 +318,8 @@ fn desc_of(gpu: &Gpu, d: &Exl3Dev) -> Desc {
         ka: d.ka,
         half_k: d.half_k,
         cb: d.cb,
+        phase: 0,
+        pad: 0,
     }
 }
 
@@ -371,6 +377,8 @@ struct LayerState {
 
 pub struct Engine<'a> {
     gpu: &'a Gpu,
+    /// Copy stream for staging misses (overlaps the main stream's compute of ready experts).
+    copy: Arc<cudarc::driver::CudaStream>,
     store: &'a ExpertStore,
     _module: Arc<CudaModule>,
     k: Kernels,
@@ -563,6 +571,7 @@ impl<'a> Engine<'a> {
         let stage_rec = s.alloc_zeros::<i32>(nl * cfg.num_experts_per_tok)?;
         Ok(Engine {
             gpu,
+            copy: gpu.ctx.new_stream()?,
             store,
             exl3_desc,
             exl3_idx,
@@ -630,33 +639,52 @@ impl<'a> Engine<'a> {
 
     /// y[j] = W_j · x_j for `count` EXL3 linears of equal shape (descriptors on the device), x_j = x + j*x_stride.
     fn exl3_batch(&self, descs: &cudarc::driver::CudaView<u8>, count: usize, k: usize, n: usize, x: &CudaSlice<f32>, x_stride: usize) -> Result<CudaSlice<f32>> {
-        let s = &self.gpu.stream;
         let mut xr = tmp::<f32>(&self.gpu.stream, count * k)?;
-        let (xs, ki, ni) = (x_stride as i32, k as i32, n as i32);
-        {
-            let mut b = s.launch_builder(&self.k.b_rot_in);
-            b.arg(descs).arg(x).arg(&xs).arg(&mut xr).arg(&ki);
-            let cfg = LaunchConfig { grid_dim: ((k / 128) as u32, count as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
-            unsafe { b.launch(cfg)? };
-        }
-        // Split k so the grid covers the GPU (~4 blocks per SM), keeping >= 4 k-tiles per split.
+        let (splits, mut part) = self.exl3_stage_in(descs, count, k, n, x, x_stride, &mut xr, -1)?;
+        self.exl3_stage_gemv(descs, count, k, n, &xr, &mut part, splits, -1)?;
+        self.exl3_stage_out(descs, count, n, &part, splits)
+    }
+
+    fn exl3_splits(&self, count: usize, k: usize, n: usize) -> i32 {
         let base = (n / 16) * count;
-        let splits = (656usize.div_ceil(base)).clamp(1, (k / 16 / 4).max(1)) as i32;
-        let mut part = tmp::<f32>(&self.gpu.stream, count * splits as usize * n)?;
+        (656usize.div_ceil(base)).clamp(1, (k / 16 / 4).max(1)) as i32
+    }
+
+    /// Input rotation for entries of `phase` (-1: all); returns the split count and a partials buffer.
+    #[allow(clippy::too_many_arguments)]
+    fn exl3_stage_in(&self, descs: &cudarc::driver::CudaView<u8>, count: usize, k: usize, n: usize, x: &CudaSlice<f32>, x_stride: usize,
+                     xr: &mut CudaSlice<f32>, phase: i32) -> Result<(i32, CudaSlice<f32>)> {
+        let s = &self.gpu.stream;
+        let (xs, ki) = (x_stride as i32, k as i32);
+        let mut b = s.launch_builder(&self.k.b_rot_in);
+        b.arg(descs).arg(x).arg(&xs).arg(xr).arg(&ki).arg(&phase);
+        let cfg = LaunchConfig { grid_dim: ((k / 128) as u32, count as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+        unsafe { b.launch(cfg)? };
+        let splits = self.exl3_splits(count, k, n);
+        Ok((splits, tmp::<f32>(s, count * splits as usize * n)?))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exl3_stage_gemv(&self, descs: &cudarc::driver::CudaView<u8>, count: usize, k: usize, n: usize, xr: &CudaSlice<f32>,
+                       part: &mut CudaSlice<f32>, splits: i32, phase: i32) -> Result<()> {
+        let s = &self.gpu.stream;
+        let (ki, ni) = (k as i32, n as i32);
         let smem = ((k / 16).div_ceil(splits as usize) * 16 * 4) as u32;
-        {
-            let mut b = s.launch_builder(&self.k.b_gemv);
-            b.arg(descs).arg(&xr).arg(&ki).arg(&mut part).arg(&ni).arg(&splits);
-            let cfg = LaunchConfig { grid_dim: ((n / 16) as u32, count as u32, splits as u32), block_dim: (128, 1, 1), shared_mem_bytes: smem };
-            unsafe { b.launch(cfg)? };
-        }
-        let mut y = tmp::<f32>(&self.gpu.stream, count * n)?;
-        {
-            let mut b = s.launch_builder(&self.k.b_rot_out);
-            b.arg(descs).arg(&part).arg(&ni).arg(&splits).arg(&mut y).arg(&ni);
-            let cfg = LaunchConfig { grid_dim: ((n / 128) as u32, count as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
-            unsafe { b.launch(cfg)? };
-        }
+        let mut b = s.launch_builder(&self.k.b_gemv);
+        b.arg(descs).arg(xr).arg(&ki).arg(part).arg(&ni).arg(&splits).arg(&phase);
+        let cfg = LaunchConfig { grid_dim: ((n / 16) as u32, count as u32, splits as u32), block_dim: (128, 1, 1), shared_mem_bytes: smem };
+        unsafe { b.launch(cfg)? };
+        Ok(())
+    }
+
+    fn exl3_stage_out(&self, descs: &cudarc::driver::CudaView<u8>, count: usize, n: usize, part: &CudaSlice<f32>, splits: i32) -> Result<CudaSlice<f32>> {
+        let s = &self.gpu.stream;
+        let ni = n as i32;
+        let mut y = tmp::<f32>(s, count * n)?;
+        let mut b = s.launch_builder(&self.k.b_rot_out);
+        b.arg(descs).arg(part).arg(&ni).arg(&splits).arg(&mut y).arg(&ni);
+        let cfg = LaunchConfig { grid_dim: ((n / 128) as u32, count as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+        unsafe { b.launch(cfg)? };
         Ok(y)
     }
 
@@ -996,20 +1024,30 @@ impl<'a> Engine<'a> {
                 .arg(&mut self.stage_ctr).arg(&n_stage).arg(&stage_dev).arg(&mut rec);
             unsafe { b.launch(grid(1, 32, 0))? };
         }
+        // Misses are copied on the copy stream while the main stream computes the ready experts (phase 0).
+        let ready = s.record_event(None)?;
+        self.copy.wait(&ready)?;
         {
             use cudarc::driver::DevicePtr;
             let idx = self.route_idx.slice(l * nr..(l + 1) * nr);
             let rec = self.stage_rec.slice(l * nr..(l + 1) * nr);
             let (store_dev, stage_dev, slot_bytes) = (self.store.dev, self.stage.device_ptr(&s).0, self.cache.slot_bytes as u64);
             let (li, nexp) = (l as i32, c.num_experts as i32);
-            let mut b = s.launch_builder(&self.k.moe_stage);
+            let mut b = self.copy.launch_builder(&self.k.moe_stage);
             b.arg(&idx).arg(&rec).arg(&self.range_dev).arg(&self.range_len_dev).arg(&store_dev).arg(&stage_dev).arg(&slot_bytes).arg(&li).arg(&nexp);
             let cfg = LaunchConfig { grid_dim: (24, nr as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
             unsafe { b.launch(cfg)? };
         }
+        let staged = self.copy.record_event(None)?;
         let gu_dev = self.moe_dev.slice(gu_off..gu_off + 2 * ne * sz);
         let dn_dev = self.moe_dev.slice(dn_off..dn_off + ne * sz);
-        let y = self.exl3_batch(&gu_dev, 2 * ne, h, inter, x, 0)?;
+        let mut xr = tmp::<f32>(&self.gpu.stream, 2 * ne * h)?;
+        let (splits, mut part) = self.exl3_stage_in(&gu_dev, 2 * ne, h, inter, x, 0, &mut xr, 0)?;
+        self.exl3_stage_gemv(&gu_dev, 2 * ne, h, inter, &xr, &mut part, splits, 0)?;
+        s.wait(&staged)?;
+        let _ = self.exl3_stage_in(&gu_dev, 2 * ne, h, inter, x, 0, &mut xr, 1)?;
+        self.exl3_stage_gemv(&gu_dev, 2 * ne, h, inter, &xr, &mut part, splits, 1)?;
+        let y = self.exl3_stage_out(&gu_dev, 2 * ne, inter, &part, splits)?;
         let mut a = tmp::<f32>(&self.gpu.stream, ne * inter)?;
         let (nei, ii, hi) = (ne as i32, inter as i32, h as i32);
         {

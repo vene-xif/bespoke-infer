@@ -497,16 +497,18 @@ struct Exl3Desc
     const half* suh;
     const half* svh;
     int k, n, words, ka, half_k, cb;
+    int phase;  // MoE overlap: 0 = ready now, 1 = being staged (see moe_build_desc)
+    int pad_;
 };
 
 // xr[j, :] = H128(x_j ∘ suh_j), x_j = x + j * x_stride (x_stride 0: shared input). grid (k/128, count), 128 thr.
 extern "C" __global__ void batch_rot_in(const Exl3Desc* __restrict__ desc, const float* __restrict__ x, int x_stride,
-                                        float* __restrict__ xr, int xr_stride)
+                                        float* __restrict__ xr, int xr_stride, int phase)
 {
     __shared__ float s[128];
     int j = blockIdx.y, t = threadIdx.x, off = blockIdx.x * 128;
     const Exl3Desc d = desc[j];
-    if (off >= d.k) return;
+    if (off >= d.k || (phase >= 0 && d.phase != phase)) return;
     s[t] = x[(size_t) j * x_stride + off + t] * __half2float(d.suh[off + t]);
     __syncthreads();
     for (int h = 1; h < 128; h <<= 1)
@@ -610,7 +612,7 @@ extern "C" __global__ void batch_gemv2(const Exl3Desc* __restrict__ desc, const 
     int j = blockIdx.y, nt = blockIdx.x, split = blockIdx.z;
     const Exl3Desc d = desc[j];
     int tiles_n = d.n / 16, tiles_k = d.k / 16;
-    if (nt >= tiles_n) return;
+    if (nt >= tiles_n || (phase >= 0 && d.phase != phase)) return;
     int kt0 = tiles_k * split / splits, kt1 = tiles_k * (split + 1) / splits;
     const float* xj = xr + (size_t) j * xr_stride;
     for (int i = threadIdx.x; i < (kt1 - kt0) * 16; i += blockDim.x) sx[i] = xj[kt0 * 16 + i];
@@ -694,13 +696,15 @@ extern "C" __global__ void moe_build_desc(const int* __restrict__ idx, const int
         g = sdesc[key * 3]; u = sdesc[key * 3 + 1]; d = sdesc[key * 3 + 2];
         int slot = resid[key];
         unsigned long long to = 0;
+        int ph = 0;
         if (slot >= 0) { to = pool_dev + (unsigned long long) slot * slot_bytes; stage_rec[t] = -2; }
         else
         {
             int ss = atomicAdd(stage_ctr, 1);
-            if (ss < n_stage) { to = stage_dev + (unsigned long long) ss * slot_bytes; stage_rec[t] = ss; }
+            if (ss < n_stage) { to = stage_dev + (unsigned long long) ss * slot_bytes; stage_rec[t] = ss; ph = 1; }
             else stage_rec[t] = -1;
         }
+        g.phase = u.phase = d.phase = ph;
         if (to)
         {
             unsigned long long from = store_dev + range_off[key];
@@ -713,7 +717,7 @@ extern "C" __global__ void moe_build_desc(const int* __restrict__ idx, const int
             }
         }
     }
-    else { g = shared3[0]; u = shared3[1]; d = shared3[2]; }
+    else { g = shared3[0]; u = shared3[1]; d = shared3[2]; g.phase = u.phase = d.phase = 0; }
     gu[t] = g;
     gu[nr + 1 + t] = u;
     dn[t] = d;
@@ -725,14 +729,14 @@ extern "C" __global__ void moe_build_desc(const int* __restrict__ idx, const int
 // 3 shuffles per tile and cut all 8 windows by shifts (selectors precomputed per lane, identical for every tile),
 // and prefetch the next tile's words while decoding the current one.
 extern "C" __global__ void batch_gemv3(const Exl3Desc* __restrict__ desc, const float* __restrict__ xr, int xr_stride,
-                                       float* __restrict__ part, int part_stride, int splits)
+                                       float* __restrict__ part, int part_stride, int splits, int phase)
 {
     extern __shared__ float sx[];
     __shared__ float red[4][16];
     int j = blockIdx.y, nt = blockIdx.x, split = blockIdx.z;
     const Exl3Desc d = desc[j];
     int tiles_n = d.n / 16, tiles_k = d.k / 16;
-    if (nt >= tiles_n) return;
+    if (nt >= tiles_n || (phase >= 0 && d.phase != phase)) return;
     int kt0 = tiles_k * split / splits, kt1 = tiles_k * (split + 1) / splits;
     const float* xj = xr + (size_t) j * xr_stride;
     for (int i = threadIdx.x; i < (kt1 - kt0) * 16; i += blockDim.x) sx[i] = xj[kt0 * 16 + i];
@@ -978,14 +982,14 @@ __device__ __forceinline__ half2 decode_mul1_2(uint32_t x0, uint32_t x1)
 // As v3 for the mul1 codebook, with pairwise decode and half2 accumulation inside a tile (folded to f32 per tile).
 // Steps 2m and 2m+1 of a lane are rows r and r+1 of the same column, so (w_2m, w_2m+1) · (x_r, x_r+1) is one hfma2.
 extern "C" __global__ void batch_gemv4(const Exl3Desc* __restrict__ desc, const float* __restrict__ xr, int xr_stride,
-                                       float* __restrict__ part, int part_stride, int splits)
+                                       float* __restrict__ part, int part_stride, int splits, int phase)
 {
     extern __shared__ float sx[];
     __shared__ float red[4][16];
     int j = blockIdx.y, nt = blockIdx.x, split = blockIdx.z;
     const Exl3Desc d = desc[j];
     int tiles_n = d.n / 16, tiles_k = d.k / 16;
-    if (nt >= tiles_n) return;
+    if (nt >= tiles_n || (phase >= 0 && d.phase != phase)) return;
     int kt0 = tiles_k * split / splits, kt1 = tiles_k * (split + 1) / splits;
     const float* xj = xr + (size_t) j * xr_stride;
     for (int i = threadIdx.x; i < (kt1 - kt0) * 16; i += blockDim.x) sx[i] = xj[kt0 * 16 + i];
