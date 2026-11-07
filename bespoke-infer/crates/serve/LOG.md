@@ -35,3 +35,16 @@ None.
   Prompt processing is still token by token (~100 t/s): batched prefill for Vulkan is next.
 - **Verdict:** ADOPTED
 - **Commit:** (this)
+
+## L-003 · Multi-turn prefix reuse through recurrent-state checkpoints
+
+- **Date:** 2026-11-07
+- **Change:** `Backend::snapshot` / `restore` (default: none / reset). Jobs carry `turn_start` (last `<|im_start|>` of
+  the prompt); `run_job` prefills up to it, checkpoints, prefills the rest. A later prompt that does not extend the
+  consumed tokens restores the latest checkpoint inside the common prefix. Vulkan engine: conv + GDN states
+  (~60 MB) copied to / from GTT slots by a copy shader, 4 slots, oldest reused; attention KV needs no copy
+  (positions below the checkpoint are unchanged). A reset drops all checkpoints (KV about to be overwritten).
+- **Result (cherry, Sage):** 2-turn chat over a 2.8k-token document: turn 2 reused 2,802 / 2,893 tokens, 1.2 s vs
+  5.5 s fresh; greedy reply identical to the fresh run.
+- **Verdict:** ADOPTED. (The CUDA engine still resets: needs the same checkpoint hooks.)
+- **Commit:** (this)

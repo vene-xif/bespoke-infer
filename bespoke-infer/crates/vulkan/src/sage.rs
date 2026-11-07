@@ -40,6 +40,7 @@ struct Pipes {
     p_attn: Pipe,
     p_combine: Pipe,
     embed: Pipe,
+    copy: Pipe,
 }
 
 /// Input of a batched EXL3 call: rows of `x`, optionally (1+w)-RMS-normalized on the fly (norm weight, and where
@@ -130,7 +131,11 @@ pub struct SageEngine<'a> {
     /// BF16 embedding table in host memory (GTT), gathered on the GPU; token ids for the gather.
     embed: Slice,
     ids: Slice,
+    /// Recurrent-state checkpoints in GTT: (position, tokens up to it, slot). At most `MAX_SNAPSHOTS`, oldest reused.
+    snaps: Vec<(usize, Slice)>,
 }
+
+const MAX_SNAPSHOTS: usize = 4;
 
 /// Prefill scratch for micro-batches of `u` tokens (allocated on first use).
 struct PrefillBufs {
@@ -225,6 +230,7 @@ impl<'a> SageEngine<'a> {
             p_attn: p("p_attn", spirv::P_ATTN, 64)?,
             p_combine: p("p_combine", spirv::P_COMBINE, 48)?,
             embed: p("embed", spirv::EMBED, 32)?,
+            copy: p("copy", spirv::COPY, 24)?,
         };
         let mut dev = Arena::new(Place::Device, 1 << 30);
         let mut host = Arena::new(Place::Host, 1 << 30);
@@ -417,8 +423,77 @@ impl<'a> SageEngine<'a> {
             pf: None,
             embed,
             ids,
+            snaps: vec![],
         };
         Ok(e)
+    }
+
+    /// Recurrent state (conv + GDN state of every linear-attention layer) as (address, bytes) pieces.
+    fn state_pieces(&self) -> Vec<(u64, usize)> {
+        let mut v = vec![];
+        for l in &self.layers {
+            if let Mixer::Gdn { conv_state, s, .. } = &l.mixer {
+                v.push((conv_state.addr, conv_state.bytes));
+                v.push((s.addr, s.bytes));
+            }
+        }
+        v
+    }
+
+    fn copy_pieces(&mut self, slot: u64, to_slot: bool) -> Result<()> {
+        let pieces = self.state_pieces();
+        self.rec.begin(&self.vk)?;
+        let mut off = 0u64;
+        for (a, b) in pieces {
+            let n = (b / 4) as u32;
+            let (src, dst) = if to_slot { (a, slot + off) } else { (slot + off, a) };
+            let groups = n.div_ceil(256);
+            self.rec.dispatch(&self.vk, &self.pipes.copy, &Push::new().ptr(src).ptr(dst).u(n), (groups.min(65535), groups.div_ceil(65535), 1));
+            off += b as u64;
+        }
+        self.rec.run(&self.vk)
+    }
+
+    /// Checkpoint the recurrent state at the current position (attention KV needs none: positions are kept).
+    pub fn snapshot(&mut self) -> Result<()> {
+        let pos = self.tokens.len();
+        if self.snaps.iter().any(|(p, _)| *p == pos) {
+            return Ok(());
+        }
+        let bytes: usize = self.state_pieces().iter().map(|p| p.1).sum();
+        let slot = if self.snaps.len() < MAX_SNAPSHOTS {
+            self.host.alloc(&self.vk, bytes)?
+        } else {
+            self.snaps.remove(0).1
+        };
+        self.copy_pieces(slot.addr, true)?;
+        self.snaps.push((pos, slot));
+        Ok(())
+    }
+
+    /// Restore the latest checkpoint at a position <= `max_pos` whose tokens are a prefix of `prompt`; returns the
+    /// position consumed (0: nothing usable, the engine is reset).
+    pub fn restore(&mut self, prompt: &[u32], max_pos: usize) -> Result<usize> {
+        let best = self
+            .snaps
+            .iter()
+            .enumerate()
+            .filter(|(_, (p, _))| *p <= max_pos && *p <= self.tokens.len() && self.tokens[..*p] == prompt[..*p])
+            .max_by_key(|(_, (p, _))| *p)
+            .map(|(i, (p, s))| (i, *p, *s));
+        match best {
+            Some((_, p, slot)) if p > 0 => {
+                self.copy_pieces(slot.addr, false)?;
+                self.tokens.truncate(p);
+                // Snapshots beyond p describe a different continuation now.
+                self.snaps.retain(|(q, _)| *q <= p);
+                Ok(p)
+            }
+            _ => {
+                self.reset();
+                Ok(0)
+            }
+        }
     }
 
     pub fn reset(&mut self) {
@@ -429,6 +504,7 @@ impl<'a> SageEngine<'a> {
             }
         }
         self.tokens.clear();
+        self.snaps.clear(); // the KV cache is about to be overwritten
     }
 
     /// Batched EXL3: rotate inputs (optionally normalizing), mat-vec, rotate outputs into the epilogue.

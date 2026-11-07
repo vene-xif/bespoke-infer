@@ -1,0 +1,9 @@
+#version 460
+// dst[i] = src[i] for n u32 words (state snapshots between VRAM and GTT).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { U32 src; U32 dst; uint n; } pc;
+void main() {
+    uint i = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * 65535u * 256u;
+    if (i < pc.n) pc.dst.v[i] = pc.src.v[i];
+}

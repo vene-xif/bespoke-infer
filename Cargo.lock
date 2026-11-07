@@ -248,6 +248,8 @@ dependencies = [
  "bespoke-exl3",
  "bespoke-model",
  "half",
+ "rayon",
+ "safetensors",
 ]
 
 [[package]]

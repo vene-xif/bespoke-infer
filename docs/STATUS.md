@@ -8,11 +8,11 @@
 ## Now
 
 - **VENE track (Flash Next, CUDA): blocked, VENE unreachable.** Written and waiting to be tested: CUDA-graph decode step, batched prefill engine, OpenAI server + `bespoke serve`.
-- **cherry/aux1 track (Sage A1.5, Vulkan): in progress on cherry's RX 6900 XT.**
-  - Sage CPU reference matches JunkInfer's served Sage: 94/94 greedy, top-20 KL ≤ 7e-4 (model LOG L-002).
-  - Vulkan decode engine (`crates/vulkan/src/sage.rs`) matches the CPU reference at KL 2e-5, top-1 100%.
-  - **Decode ~92–100 t/s** on 12 calibration prompts (vulkan LOG L-002/L-003): frequency-based expert placement (97–99% VRAM hits), gemv v3, register-resident GDN. Profile-driven work continues: kernel fusion, attention rewrite, router in f16.
-  - JunkInfer on aux1 (2× RX 580, TP2) does 65–70 t/s with MTP drafting, so it's the aux1 bar. Cherry's bar (2× tuned mainline llama.cpp with hot experts + q8 KV) is **not measured yet**: it needs a mainline llama.cpp build and an equivalent-bpw GGUF of Sage (see Requests).
+- **cherry/aux1 track (Sage A1.5, Vulkan): usable on cherry's RX 6900 XT.** `bespoke vk-serve`: OpenAI chat with thinking, tool calls, streaming, multi-turn prefix reuse.
+  - **Decode ~124 t/s** (12 prompts × 192 tokens, median; ~85–90 t/s in the server at ~3k context). **Prefill 650–750 t/s** on 2–3k-token prompts.
+  - Fidelity vs our CPU reference: KL 1e-5 on short cases; at 2k context prefill KL 3.5e-4, decode path 2.1e-3 (f16 x in the decode gemv: a fidelity toggle to measure).
+  - Sage CPU reference matches JunkInfer's served Sage (94/94 greedy, top-20 KL ≤ 7e-4).
+  - JunkInfer on aux1 (2× RX 580, TP2): 65–70 t/s with MTP. That's the aux1 bar, and aux1 comes before cherry's gate. Cherry's bar (2× tuned llama.cpp with hot experts + q8 KV) is **not measured yet** (see Requests).
 
 ## Latest numbers
 
@@ -28,8 +28,8 @@
 
 ## Next step
 
-1. cherry: fuse the small kernels (≈4 ms/token of 10), rewrite decode attention, then prefill for Sage.
-2. Port the Vulkan engine to aux1 (GCN, wave64, 2 cards).
+1. aux1 port: GCN (RX 580: wave64, no dot4 / packed f16) kernel variants, two cards (expert / tensor split), against JunkInfer's 65–70 t/s.
+2. cherry: layer-major prefill (experts read once per prompt), decode at long context, MTP drafting.
 3. Whenever VENE is back: push, build, test graph + prefill + server, then W1–W5.
 
 ## Requests to the owner

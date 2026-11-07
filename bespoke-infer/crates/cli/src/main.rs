@@ -876,6 +876,12 @@ impl bespoke_serve::Backend for VkBackend<'_> {
         }
         self.eng.prefill(tokens)
     }
+    fn snapshot(&mut self) -> Result<()> {
+        self.eng.snapshot()
+    }
+    fn restore(&mut self, prompt: &[u32], max_pos: usize) -> Result<usize> {
+        self.eng.restore(prompt, max_pos)
+    }
 }
 
 #[cfg(feature = "vulkan")]
