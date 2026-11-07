@@ -593,6 +593,9 @@ pub struct Engine<'a> {
     pub(crate) mtp_pend: Option<(CudaSlice<f32>, usize)>,
     /// Captured decode steps: [dense attention, QSA attention].
     graphs: [Option<cudarc::driver::CudaGraph>; 2],
+    graphs_mtp: [Option<cudarc::driver::CudaGraph>; 2],
+    mtp_pick_i: CudaSlice<i32>,
+    mtp_pick_f: CudaSlice<f32>,
     pub(crate) layers: Vec<LayerState>,
     pub(crate) ple_hist: CudaSlice<f32>,
     /// Recurrent-state checkpoints in pinned host memory: (position, buffer, bytes).
@@ -1015,6 +1018,9 @@ impl<'a> Engine<'a> {
             spec_toks: vec![],
             mtp_pend: None,
             graphs: [None, None],
+            graphs_mtp: [None, None],
+            mtp_pick_i: s.alloc_zeros::<i32>(1)?,
+            mtp_pick_f: s.alloc_zeros::<f32>(1)?,
             prefill_k: Some(crate::prefill::PrefillKernels::load(&gpu.ctx)?),
             pf_want: None,
             pf_off: 0,
@@ -1768,84 +1774,124 @@ impl<'a> Engine<'a> {
         let lm = c.num_hidden_layers;
         ensure!(self.layers.len() > lm, "MTP layer not loaded (BESPOKE_MTP=1)");
         ensure!(self.pos > 0, "MTP needs a decode step first");
-        let (h, hc) = (c.hidden_size, c.hc_count);
+        let h = c.hidden_size;
         let s = self.gpu.stream.clone();
         let p = self.pos - 1 + offset;
         ensure!(p < self.max_ctx, "context full");
-        // Per-position scalars for the MTP layer's attention (same rules as the step at p).
+        // Per-position scalars for the MTP layer's attention (same rules as the step at p), staged in pinned memory
+        // with the token's embedding row (copied in by the body, so the body can be graph-captured).
         let ratio = c.indexer_compress_ratio;
         let n_vis = p + 1;
         let dense = n_vis <= c.indexer_budget;
         let nb = n_vis / ratio;
         let n_sel = if dense { n_vis } else { c.indexer_budget + (n_vis - nb * ratio) };
         let prm = [p as i32, n_vis as i32, n_sel as i32, nb as i32, n_sel.div_ceil(64) as i32, 0, 0, 0];
-        s.memcpy_htod(&prm[..], &mut self.prm_dev.slice_mut(0..8))?;
+        let emb = self.ck.row_f32(&format!("{P}.embed_tokens.weight"), next_token as usize)?;
+        unsafe {
+            std::ptr::copy_nonoverlapping(emb.as_ptr(), self.emb_host, h);
+            std::ptr::copy_nonoverlapping(prm.as_ptr(), self.prm_host, prm.len());
+        }
         let saved_pos = self.pos;
         self.pos = p;
-        let r = (|| -> Result<Vec<f32>> {
-            let emb = self.ck.row_f32(&format!("{P}.embed_tokens.weight"), next_token as usize)?;
-            let e = s.clone_htod(&emb)?;
-            let en = self.rmsnorm(&e, "mtp.pre_fc_norm_embedding.weight", h, 1)?;
-            let e2 = self.lin("mtp.fc_embedding", &en)?;
-            // One RMS over all 4 streams (default), or one per stream (BESPOKE_MTP_HNORM=stream).
-            let hn = if std::env::var("BESPOKE_MTP_HNORM").as_deref() == Ok("stream") {
-                self.rmsnorm(&self.last_hs, "mtp.pre_fc_norm_hidden.weight", h, hc)?
-            } else {
-                self.rmsnorm(&self.last_hs, "mtp.pre_fc_norm_hidden.weight", hc * h, 1)?
-            };
-            let mut rs = tmp::<f32>(&s, hc * h)?;
-            let add = self.k_add();
-            let hi = h as i32;
-            for st in 0..hc {
-                let mut xs = tmp::<f32>(&s, h)?;
-                s.memcpy_dtod(&hn.slice(st * h..(st + 1) * h), &mut xs)?;
-                let mut y = self.lin("mtp.fc_hidden", &xs)?;
-                {
-                    let mut b = s.launch_builder(&add);
-                    b.arg(&mut y).arg(&e2).arg(&hi);
-                    unsafe { b.launch(cfg1(h, 256))? };
+        let graphs_on = greedy_only && self.prof.is_none() && std::env::var("BESPOKE_GRAPH").as_deref() != Ok("0");
+        let r = if graphs_on {
+            let bucket = (!dense) as usize;
+            let res = (|| -> Result<()> {
+                if self.graphs_mtp[bucket].is_none() {
+                    s.begin_capture(cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
+                    let r = self.mtp_body(true);
+                    let g = s.end_capture(cudarc::driver::sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH)?;
+                    r?;
+                    self.graphs_mtp[bucket] = Some(g.ok_or_else(|| anyhow!("empty graph"))?);
                 }
-                s.memcpy_dtod(&y, &mut rs.slice_mut(st * h..(st + 1) * h))?;
-            }
-            let (mixed, inj) = self.gated_residual("mtp.layers.0.attn_hyper_connection", &rs, true)?;
-            let out = self.attention(lm, &mixed)?;
-            self.inject(&mut rs, &out, inj.as_ref().unwrap())?;
-            let (mixed, inj) = self.gated_residual("mtp.layers.0.mlp_hyper_connection", &rs, true)?;
-            let out = self.moe(lm, &mixed)?;
-            self.inject(&mut rs, &out, inj.as_ref().unwrap())?;
-            s.memcpy_dtod(&rs, &mut self.last_hs)?;
-            let (mixed, _) = self.gated_residual("mtp.hyper_connection_mixer", &rs, false)?;
-            let lg = self.lin("lm_head", &mixed)?;
-            if greedy_only {
-                // Device-side pick: only (token, probability) cross back.
-                let mut oi = tmp::<i32>(&s, 1)?;
-                let mut of = tmp::<f32>(&s, 1)?;
-                let n = lg.len() as i32;
-                let mut b = s.launch_builder(&self.k.argmax_prob);
-                b.arg(&lg).arg(&n).arg(&mut oi).arg(&mut of);
-                unsafe { b.launch(grid(1, 1024, 0))? };
-                let (i, f) = (s.clone_dtoh(&oi)?[0], s.clone_dtoh(&of)?[0]);
-                return Ok(vec![i as f32, f]);
-            }
-            Ok(s.clone_dtoh(&lg)?)
-        })();
+                self.graphs_mtp[bucket].as_ref().unwrap().launch()?;
+                Ok(())
+            })();
+            res.and_then(|_| {
+                let (i, f) = (s.clone_dtoh(&self.mtp_pick_i)?[0], s.clone_dtoh(&self.mtp_pick_f)?[0]);
+                Ok(vec![i as f32, f])
+            })
+        } else {
+            self.mtp_body(greedy_only).and_then(|lg| match lg {
+                Some(lg) => Ok(s.clone_dtoh(&lg)?),
+                None => {
+                    let (i, f) = (s.clone_dtoh(&self.mtp_pick_i)?[0], s.clone_dtoh(&self.mtp_pick_f)?[0]);
+                    Ok(vec![i as f32, f])
+                }
+            })
+        };
         self.pos = saved_pos;
         let logits = r?;
-        // Expert cache bookkeeping for the MTP layer only.
-        let nr = c.num_experts_per_tok;
-        let routes_flat = s.clone_dtoh(&self.route_idx)?;
-        let recs = s.clone_dtoh(&self.stage_rec)?;
-        let mut routes: Vec<Vec<i32>> = vec![vec![]; self.layers.len()];
-        routes[lm] = routes_flat[lm * nr..(lm + 1) * nr].to_vec();
-        let staged: HashMap<(usize, usize), usize> = (0..nr)
-            .filter(|&j| recs[lm * nr + j] >= 0)
-            .map(|j| ((lm, routes_flat[lm * nr + j] as usize), recs[lm * nr + j] as usize))
-            .collect();
-        use cudarc::driver::DevicePtr;
-        let stage_dev = self.stage.device_ptr(&s).0;
-        self.cache.update(self.gpu, self.store, &routes, self.pos, &mut self.resid_host, &staged, stage_dev)?;
-        s.memcpy_htod(&self.resid_host, &mut self.resid_dev)?;
+        // Expert cache bookkeeping for the MTP layer (first draft of a round only: chained drafts reuse it).
+        if offset == 0 {
+            let nr = c.num_experts_per_tok;
+            let routes_flat = s.clone_dtoh(&self.route_idx)?;
+            let recs = s.clone_dtoh(&self.stage_rec)?;
+            let mut routes: Vec<Vec<i32>> = vec![vec![]; self.layers.len()];
+            routes[lm] = routes_flat[lm * nr..(lm + 1) * nr].to_vec();
+            let staged: HashMap<(usize, usize), usize> = (0..nr)
+                .filter(|&j| recs[lm * nr + j] >= 0)
+                .map(|j| ((lm, routes_flat[lm * nr + j] as usize), recs[lm * nr + j] as usize))
+                .collect();
+            use cudarc::driver::DevicePtr;
+            let stage_dev = self.stage.device_ptr(&s).0;
+            self.cache.update(self.gpu, self.store, &routes, self.pos, &mut self.resid_host, &staged, stage_dev)?;
+            s.memcpy_htod(&self.resid_host, &mut self.resid_dev)?;
+        }
         Ok(logits)
+    }
+
+    /// The MTP layer on (embedding row in emb_host, scalars in prm_host, main hidden in last_hs): writes its output
+    /// hidden to last_hs; greedy: the pick into mtp_pick_i / mtp_pick_f (returns None), else the device logits.
+    fn mtp_body(&mut self, greedy: bool) -> Result<Option<CudaSlice<f32>>> {
+        let c = self.cfg.clone();
+        let lm = c.num_hidden_layers;
+        let (h, hc) = (c.hidden_size, c.hc_count);
+        let s = self.gpu.stream.clone();
+        use cudarc::driver::DevicePtr;
+        let cp = |dst: u64, src: *const std::ffi::c_void, bytes: usize| -> Result<()> {
+            let r = unsafe { cudarc::driver::sys::cuMemcpyHtoDAsync_v2(dst, src, bytes, s.cu_stream()) };
+            ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "staging copy: {r:?}");
+            Ok(())
+        };
+        cp(self.prm_dev.device_ptr(&s).0, self.prm_host as *const _, 64)?;
+        cp(self.emb_dev.device_ptr(&s).0, self.emb_host as *const _, h * 4)?;
+        s.memset_zeros(&mut self.stage_ctr)?;
+        let mut e = tmp::<f32>(&s, h)?;
+        s.memcpy_dtod(&self.emb_dev.slice(0..h), &mut e)?;
+        let en = self.rmsnorm(&e, "mtp.pre_fc_norm_embedding.weight", h, 1)?;
+        let e2 = self.lin("mtp.fc_embedding", &en)?;
+        // One RMS over all 4 streams (default), or one per stream (BESPOKE_MTP_HNORM=stream).
+        let hn = if std::env::var("BESPOKE_MTP_HNORM").as_deref() == Ok("stream") {
+            self.rmsnorm(&self.last_hs, "mtp.pre_fc_norm_hidden.weight", h, hc)?
+        } else {
+            self.rmsnorm(&self.last_hs, "mtp.pre_fc_norm_hidden.weight", hc * h, 1)?
+        };
+        // fc_hidden on every stream at once (T = hc rows), then the embedding branch added to each.
+        let mut rs = self.lin_rows("mtp.fc_hidden", &hn, hc)?;
+        {
+            let (hi, hci, one) = (h as i32, hc as i32, 1i32);
+            let mut b = s.launch_builder(&self.k.add_bcast);
+            b.arg(&mut rs).arg(&e2).arg(&hi).arg(&hci).arg(&one);
+            unsafe { b.launch(cfg1(hc * h, 256))? };
+        }
+        let (mixed, inj) = self.gated_residual("mtp.layers.0.attn_hyper_connection", &rs, true)?;
+        let out = self.attention(lm, &mixed)?;
+        self.inject(&mut rs, &out, inj.as_ref().unwrap())?;
+        let (mixed, inj) = self.gated_residual("mtp.layers.0.mlp_hyper_connection", &rs, true)?;
+        let out = self.moe(lm, &mixed)?;
+        self.inject(&mut rs, &out, inj.as_ref().unwrap())?;
+        s.memcpy_dtod(&rs, &mut self.last_hs)?;
+        let (mixed, _) = self.gated_residual("mtp.hyper_connection_mixer", &rs, false)?;
+        let lg = self.lin("lm_head", &mixed)?;
+        if !greedy {
+            return Ok(Some(lg));
+        }
+        let n = lg.len() as i32;
+        let mut b = s.launch_builder(&self.k.argmax_prob);
+        b.arg(&lg).arg(&n).arg(&mut self.mtp_pick_i).arg(&mut self.mtp_pick_f);
+        unsafe { b.launch(grid(1, 1024, 0))? };
+        Ok(None)
     }
 
     fn attention(&mut self, l: usize, x: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
