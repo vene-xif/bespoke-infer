@@ -3563,3 +3563,25 @@ extern "C" __global__ void exl3_gemm2(const Exl3Desc* __restrict__ desc, const h
         default: __trap();
     }
 }
+
+// Grouped GEMM v2: work item (descriptor, first row, rows <= 64) over gathered rows xr [A, K] -> y [A, N].
+// grid (N/64, n_work), 128 threads. Same layout as prefill.cu's exl3_gemm_grouped.
+struct WorkG { int desc; int row0; int rows; int pad_; };
+extern "C" __global__ void exl3_gemm2_grouped(const Exl3Desc* __restrict__ descs, const WorkG* __restrict__ work,
+                                              const half* __restrict__ xr, float* __restrict__ y)
+{
+    __shared__ __align__(16) half sX[GT2][GK2 + 8];
+    const WorkG wk = work[blockIdx.y];
+    const Exl3Desc d = descs[wk.desc];
+    int n0 = blockIdx.x * 64;
+    const half* xw = xr + (size_t) wk.row0 * d.k;
+    float* yw = y + (size_t) wk.row0 * d.n;
+    switch (d.half_k * 16 + d.ka)
+    {
+#define GG(KA, H) case H * 16 + KA: gemm2_body<KA, H>(d, xw, yw, wk.rows, 0, n0, sX); break;
+        GG(2, 0) GG(3, 0) GG(4, 0) GG(5, 0) GG(6, 0) GG(7, 0) GG(8, 0)
+        GG(1, 1) GG(2, 1) GG(3, 1) GG(4, 1)
+#undef GG
+        default: __trap();
+    }
+}

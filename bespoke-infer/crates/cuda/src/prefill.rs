@@ -42,6 +42,7 @@ pub struct PrefillKernels {
     add_shared: CudaFunction,
     /// EXL3 GEMM v2 (mma, weights decoded into fragments; flashnext module). BESPOKE_PF_GEMM=1: the old one.
     gemm2: Option<CudaFunction>,
+    gemm2_g: Option<CudaFunction>,
 }
 
 impl PrefillKernels {
@@ -52,15 +53,17 @@ impl PrefillKernels {
         // The GDN scan keeps a 128 x 128 f32 state (64 KiB) in shared memory.
         gdn.set_attribute(cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 65536)?;
         let (combine_chunk, add_shared) = (f("moe_combine_chunk")?, f("moe_add_shared")?);
-        let gemm2 = if std::env::var("BESPOKE_PF_GEMM").as_deref() == Ok("1") {
-            None
+        let (gemm2, gemm2_g) = if std::env::var("BESPOKE_PF_GEMM").as_deref() == Ok("1") {
+            (None, None)
         } else {
-            Some(ctx.load_module(Ptx::from_binary(crate::cubins::FLASHNEXT.to_vec()))?.load_function("exl3_gemm2")?)
+            let fm = ctx.load_module(Ptx::from_binary(crate::cubins::FLASHNEXT.to_vec()))?;
+            (Some(fm.load_function("exl3_gemm2")?), Some(fm.load_function("exl3_gemm2_grouped")?))
         };
         Ok(PrefillKernels {
             combine_chunk,
             add_shared,
             gemm2,
+            gemm2_g,
             rot_in: f("rot_rows_in")?,
             rot_out: f("rot_rows_out")?,
             gemm: f("exl3_gemm")?,
@@ -1259,7 +1262,7 @@ impl<'a> Engine<'a> {
                 }
                 let mut y = tmp::<f32>(&s, na * inter)?;
                 {
-                    let mut b = s.launch_builder(&pk.gemm_g);
+                    let mut b = s.launch_builder(pk.gemm2_g.as_ref().unwrap_or(&pk.gemm_g));
                     b.arg(&dev_descs).arg(wk).arg(&xr).arg(&mut y);
                     unsafe { b.launch(g2(inter / 64, work.len(), 128, 0))? };
                 }
@@ -1288,7 +1291,7 @@ impl<'a> Engine<'a> {
             }
             let mut ydv = tmp::<f32>(&s, na * h)?;
             {
-                let mut b = s.launch_builder(&pk.gemm_g);
+                let mut b = s.launch_builder(pk.gemm2_g.as_ref().unwrap_or(&pk.gemm_g));
                 b.arg(&dev_descs).arg(&wd_d).arg(&xr).arg(&mut ydv);
                 unsafe { b.launch(g2(h / 64, work.len(), 128, 0))? };
             }
