@@ -34,8 +34,8 @@ The owner's re-baseline of Strata on the official model is in (`vene:/mnt/chonke
 - **Prefill (8k-token prompt, gpu-forward): 406 → ~1,230 t/s** this evening (attention scores on tensor cores, L-032) (whole-prompt passes, tensor-core GEMMs
   that decode EXL3 tiles straight into mma fragments, dense f16 GEMM v3, an expert pool filled during the mixers;
   cuda LOG L-027, L-028).
-- **W1 pass 1, latest (owner's harness):** prefill ~946 t/s, decode ~56.5 t/s (Strata ~1,260 / ~89). Gap now 1.33× on
-  prefill, 1.58× on decode. Next: prefill attention (SIMT, 1.6 s per 8k prompt) and the verify / draft cost.
+- **W1, latest (owner's harness):** prefill ~1,110–1,220 t/s, decode ~47–58 t/s (Strata ~1,260 / ~89). Prefill is
+  within ~5–10 % of Strata; decode is 1.6–1.8× short (miss-bound, see below). Next: prefill attention (SIMT, 1.6 s per 8k prompt) and the verify / draft cost.
 - **Decode on W1-like text is bound by expert misses (honest read):** at 8k depth on fresh code the warm hit rate is
   85–87 % (VRAM holds ~32 % of the 24,576 experts), ~58 misses per token; a 3-row verify is ~33 ms of GPU time, of
   which ~5–6 ms is waiting for miss copies after each layer's routing. Ruled out this evening: next-layer prefetch

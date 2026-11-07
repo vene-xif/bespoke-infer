@@ -540,3 +540,16 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   12 s mixers seen before were the per-row n-gram reads when the table fell out of the page cache).
   KL 10 wiki2 cases: f16-Q scores 0.0786, hi/lo 0.0735 (SIMT scores 0.0775 in the same session).
 - **Verdict:** ADOPTED.
+
+## L-033 · Serving prefill: full-size pool, batched prompt tails
+
+- **Date:** 2026-11-07
+- **Change:** (1) with expert-id chunks (L-031) any expert still staged mid-MoE stalls its chunk (resident chunks
+  no longer run first): the pool target is now 448 slots — a layer's whole non-resident set in serving (~410–430) —
+  topped up by borrowing low-score cache slots. W1 prefill 683 → ~1,150 t/s. (2) Prompt tails after the turn-start
+  checkpoint (< 32 tokens) go through step_multi2 in rows of up to 8 (bit-identical to single steps) instead of one
+  decode step each: 7-token tail 220–330 → 118–193 ms; the pending prefill row and the tail rows get their MTP KV.
+- **W1 (owner's harness, latest):** prefill 1,111–1,217 t/s (Strata ~1,260); decode 47–58 t/s (Strata ~89).
+  Two slow prefills (642 / 741 t/s, ~4–6 s outside the pass) seen once after long decodes did not reproduce with
+  per-phase timing — noted, not explained.
+- **Verdict:** ADOPTED.
