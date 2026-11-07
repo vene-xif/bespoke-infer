@@ -2294,6 +2294,47 @@ pub fn gemv_probe(gpu: &Gpu, lin: &Linear, kernel: &str, iters: usize, threads: 
     let d = upload_exl3(gpu, lin)?;
     let desc = s.clone_htod(&desc_bytes(&[desc_of(gpu, &d)]))?;
     let (k, n) = (d.k, d.n);
+    if kernel == "batch_gemv11" {
+        // rot_in_xb (T rows) + v11; T from BESPOKE_PROBE_T.
+        let t: usize = std::env::var("BESPOKE_PROBE_T").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+        let rot_xb = module.load_function("rot_in_xb")?;
+        let base = n / 16;
+        let target: usize = std::env::var("BESPOKE_SPLIT_TARGET").ok().and_then(|v| v.parse().ok()).unwrap_or(656);
+        let splits = (target.div_ceil(base)).clamp(1, (k / 16 / 4).max(1));
+        let x = s.clone_htod(&vec![0.01f32; k * t])?;
+        let mut xb = s.alloc_zeros::<u32>(k / 2 * t)?;
+        let mut part = s.alloc_zeros::<f32>(splits * n * t)?;
+        let (ki, sp, ph, ti, one, zero) = (k as i32, splits as i32, -1i32, t as i32, 1i32, 0i32);
+        let mut g = |xb: &CudaSlice<u32>, part: &mut CudaSlice<f32>| -> Result<()> {
+            let mut b = s.launch_builder(&gemv);
+            let ni = n as i32;
+            b.arg(&desc).arg(xb).arg(part).arg(&ni).arg(&sp).arg(&ph).arg(&ti);
+            unsafe { b.launch(LaunchConfig { grid_dim: ((n / 16) as u32, 1, splits as u32), block_dim: (threads, 1, 1), shared_mem_bytes: 0 })? };
+            Ok(())
+        };
+        let mut full = |xb: &mut CudaSlice<u32>, part: &mut CudaSlice<f32>| -> Result<()> {
+            let mut b = s.launch_builder(&rot_xb);
+            b.arg(&desc).arg(&x).arg(&ki).arg(&zero).arg(&one).arg(&mut *xb).arg(&ph).arg(&ti);
+            unsafe { b.launch(LaunchConfig { grid_dim: ((k / 128) as u32, t as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 })? };
+            g(xb, part)
+        };
+        for _ in 0..3 {
+            full(&mut xb, &mut part)?;
+        }
+        s.synchronize()?;
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            full(&mut xb, &mut part)?;
+        }
+        s.synchronize()?;
+        let f = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            g(&xb, &mut part)?;
+        }
+        s.synchronize()?;
+        return Ok((f, t0.elapsed().as_secs_f64() * 1e6 / iters as f64));
+    }
     let x = s.clone_htod(&vec![0.01f32; k])?;
     let base = n / 16;
     let target: usize = std::env::var("BESPOKE_SPLIT_TARGET").ok().and_then(|v| v.parse().ok()).unwrap_or(656);
