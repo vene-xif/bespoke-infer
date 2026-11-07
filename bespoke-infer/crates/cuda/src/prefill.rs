@@ -271,6 +271,33 @@ impl<'a> Engine<'a> {
             }
             out.push((format!("lin_rows T={tt} {name}"), rel(&yb, &yr)));
         }
+        // Decode GEMV bandwidth on real tensors (100 back-to-back calls, synchronized).
+        if std::env::var("BESPOKE_GEMV_BENCH").is_ok() {
+            let attn_l2 = attn_l;
+            for name in [
+                format!("{P}.layers.{attn_l2}.self_attn.q_proj"),
+                format!("{l0}.linear_attn.in_proj_qkv"),
+                format!("{l0}.linear_attn.out_proj"),
+                format!("{l0}.mlp.shared_expert.gate_proj"),
+                "lm_head".to_string(),
+            ] {
+                let lin = &self.exl3[&name];
+                let (k, n) = (lin.k, lin.n);
+                let bytes = lin.trellis.len() * 2;
+                let x = s.clone_htod(&vec![0.01f32; k])?;
+                for _ in 0..3 {
+                    let _ = self.lin_pub(&name, &x)?;
+                }
+                s.synchronize()?;
+                let t0 = std::time::Instant::now();
+                for _ in 0..100 {
+                    let _ = self.lin_pub(&name, &x)?;
+                }
+                s.synchronize()?;
+                let dt = t0.elapsed().as_secs_f64() / 100.0;
+                out.push((format!("gemv {name} [{k}x{n}] {:.1} us, {:.0} GB/s", dt * 1e6, bytes as f64 / dt / 1e9), 0.0));
+            }
+        }
         // Dense rows (hyper-connection mixing weight).
         let dn = format!("{l0}.attn_hyper_connection.input_mix_weight_down.weight");
         {
