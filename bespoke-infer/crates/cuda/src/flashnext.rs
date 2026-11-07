@@ -2303,7 +2303,13 @@ pub fn gemv_probe(gpu: &Gpu, lin: &Linear, kernel: &str, iters: usize, threads: 
     let mut y = s.alloc_zeros::<f32>(n)?;
     let (ki, ni, sp, zero, one, ph) = (k as i32, n as i32, splits as i32, 0i32, 1i32, -1i32);
     // "batch_gemv9_rows_T": one matrix applied to T rows (x / partials sized for T, phase 0).
-    let rows_t: usize = kernel.strip_prefix("batch_gemv9_rows_").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let v10 = kernel == "batch_gemv10";
+    let rows_t: usize = if v10 {
+        std::env::var("BESPOKE_PROBE_T").ok().and_then(|v| v.parse().ok()).unwrap_or(1)
+    } else {
+        kernel.strip_prefix("batch_gemv9_rows_").and_then(|v| v.parse().ok()).unwrap_or(0)
+    };
+    let t_arg = rows_t as i32;
     let smem = if rows_t > 0 { ((k / 16).div_ceil(splits) * 8 * 4 * rows_t) as u32 } else { ((k / 16).div_ceil(splits) * 16 * 4) as u32 };
     let xr_rows = s.alloc_zeros::<f32>(k * rows_t.max(1))?;
     let part_rows = s.alloc_zeros::<f32>(splits * n * rows_t.max(1))?;
@@ -2313,6 +2319,9 @@ pub fn gemv_probe(gpu: &Gpu, lin: &Linear, kernel: &str, iters: usize, threads: 
         let mut b = s.launch_builder(&gemv);
         if rows_t > 0 {
             b.arg(&desc).arg(&xr_rows).arg(&ki).arg(&part_rows_ptr).arg(&ni).arg(&sp).arg(&ph0);
+            if v10 {
+                b.arg(&t_arg);
+            }
             let _ = (xr, part);
         } else {
             b.arg(&desc).arg(xr).arg(&ki).arg(part).arg(&ni).arg(&sp).arg(&ph);
