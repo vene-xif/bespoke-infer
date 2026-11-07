@@ -480,7 +480,7 @@ impl<'a> Engine<'a> {
         self.spec_buffers()?;
         let first_dense = p0 + 1 <= c.indexer_budget;
         let last_dense = p0 + t <= c.indexer_budget;
-        let graphs_on = std::env::var("BESPOKE_GRAPH").as_deref() != Ok("0") && first_dense == last_dense;
+        let graphs_on = self.prof.is_none() && std::env::var("BESPOKE_GRAPH").as_deref() != Ok("0") && first_dense == last_dense;
         let key = (t, (!first_dense) as usize);
         if graphs_on {
             if !self.graphs_m.contains_key(&key) {
