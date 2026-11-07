@@ -352,6 +352,51 @@ impl<'a> Engine<'a> {
         Ok(out)
     }
 
+    /// Batched decode step (speculative verify, SPEC "Batched decode step"): consume T <= 8 tokens at pos .. pos+T-1
+    /// and return T logit rows. Row-batched mixers / HC / head; the MoE runs per row through the decode path
+    /// (GPU routing, no host sync).
+    pub fn step_multi(&mut self, tokens: &[u32], ngram_ids: &[Vec<u64>]) -> Result<Vec<Vec<f32>>> {
+        let c = self.cfg.clone();
+        let (h, hc, t) = (c.hidden_size, c.hc_count, tokens.len());
+        ensure!((1..=8).contains(&t) && ngram_ids.len() == t, "step_multi: 1..=8 tokens");
+        ensure!(self.pos + t <= self.max_ctx, "context full");
+        let s = self.gpu.stream.clone();
+        let p0 = self.pos;
+        let row = hc * h;
+        let mut emb = Vec::with_capacity(t * row);
+        for &tok in tokens {
+            let e = self.ck.row_f32(&format!("{P}.embed_tokens.weight"), tok as usize)?;
+            for _ in 0..hc {
+                emb.extend_from_slice(&e);
+            }
+        }
+        let mut hs = s.clone_htod(&emb)?;
+        s.memset_zeros(&mut self.stage_ctr)?;
+        for l in 0..crate::flashnext::debug_layers(c.num_hidden_layers) {
+            if c.ple_layer_ids.contains(&(l + 1)) {
+                self.ple_rows(l, &mut hs, ngram_ids)?;
+            }
+            let attn = c.layer_types[l] == "full_attention";
+            let (mixed, inj) = self.gated_residual_rows(&format!("{P}.layers.{l}.attn_hyper_connection"), &hs, t, true)?;
+            let out = if attn { self.attn_rows(l, &mixed, t, p0)? } else { self.gdn_rows(l, &mixed, t)? };
+            self.inject_rows(&mut hs, &out, inj.as_ref().unwrap(), t)?;
+            let (mixed, inj) = self.gated_residual_rows(&format!("{P}.layers.{l}.mlp_hyper_connection"), &hs, t, true)?;
+            let mut out = tmp::<f32>(&s, t * h)?;
+            for r in 0..t {
+                let mut xr = tmp::<f32>(&s, h)?;
+                s.memcpy_dtod(&mixed.slice(r * h..(r + 1) * h), &mut xr)?;
+                let y = self.moe_pub(l, &xr)?;
+                s.memcpy_dtod(&y, &mut out.slice_mut(r * h..(r + 1) * h))?;
+            }
+            self.inject_rows(&mut hs, &out, inj.as_ref().unwrap(), t)?;
+        }
+        self.pos += t;
+        s.memcpy_dtod(&hs.slice((t - 1) * row..t * row), &mut self.last_hs)?;
+        let (mixed, _) = self.gated_residual_rows(&format!("{P}.hyper_connection_mixer"), &hs, t, false)?;
+        let lg = s.clone_dtoh(&self.lin_rows("lm_head", &mixed, t)?)?;
+        Ok(lg.chunks(c.vocab_size).map(|r| r.to_vec()).collect())
+    }
+
     /// One layer-major pass over `tokens` (logits: 0 none, 1 last row, 2 every row). The mixers run in micro-batches
     /// of BESPOKE_UBATCH tokens (recurrent / KV state in order); the MoE of each layer runs once over the whole pass.
     fn prefill_pass(&mut self, tokens: &[u32], ngram_ids: &[Vec<u64>], logits: u8) -> Result<Vec<Vec<f32>>> {

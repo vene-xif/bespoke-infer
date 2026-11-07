@@ -80,6 +80,18 @@ enum Cmd {
         #[arg(long, default_value_t = 512)]
         max: usize,
     },
+    /// step_multi vs sequential steps: speed for T = 1..5 and logit agreement (needs `--features cuda`).
+    #[cfg(feature = "cuda")]
+    GpuMultiBench {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        ngram: PathBuf,
+        #[arg(long)]
+        inputs: PathBuf,
+        #[arg(long)]
+        case: String,
+    },
     /// Prefill primitives vs the decode path on random rows (needs `--features cuda`).
     #[cfg(feature = "cuda")]
     GpuSelftest {
@@ -376,6 +388,47 @@ fn main() -> Result<()> {
                 acc_text += cx;
             }
             println!("all: {tot} drafts, acceptance vs model argmax {:.3}, vs text {:.3}", acc_model as f64 / tot.max(1) as f64, acc_text as f64 / tot.max(1) as f64);
+            Ok(())
+        }
+        #[cfg(feature = "cuda")]
+        Cmd::GpuMultiBench { model, ngram, inputs, case } => {
+            use bespoke_model::flashnext::{ngram_rows, Config, NgramTable};
+            let ck = bespoke_model::Checkpoint::open(&model)?;
+            let cfg = Config::load(&model)?;
+            let gpu = bespoke_cuda::Gpu::new(0)?;
+            let store = bespoke_cuda::flashnext::ExpertStore::build(&ck, &cfg)?;
+            let inputs = Inputs::open(&inputs)?;
+            let c = inputs.cases.get(&case).ok_or_else(|| anyhow::anyhow!("case {case} not in inputs"))?;
+            let toks = &c.token_ids;
+            let mut eng = bespoke_cuda::flashnext::Engine::new(&gpu, &ck, &store, cfg.clone(), NgramTable::open(&ngram)?, toks.len() + 8, usize::MAX)?;
+            let rows = ngram_rows(&cfg, &eng.ngram, toks);
+            let warm = 64.min(toks.len() - 40);
+            for tt in 1..=5usize {
+                // Sequential reference and timing.
+                eng.reset()?;
+                let _ = eng.prefill(&toks[..warm], &rows[..warm])?;
+                let mut seq = vec![];
+                let t0 = std::time::Instant::now();
+                for i in 0..tt * 6 {
+                    seq.push(eng.step(toks[warm + i], &rows[warm + i])?);
+                }
+                let t_seq = t0.elapsed().as_secs_f64() / (tt * 6) as f64;
+                eng.reset()?;
+                let _ = eng.prefill(&toks[..warm], &rows[..warm])?;
+                let mut mul = vec![];
+                let t1 = std::time::Instant::now();
+                for g in 0..6 {
+                    let a = warm + g * tt;
+                    mul.extend(eng.step_multi(&toks[a..a + tt], &rows[a..a + tt])?);
+                }
+                let t_mul = t1.elapsed().as_secs_f64() / 6.0;
+                let kl: f64 = seq.iter().zip(&mul).map(|(a, b)| {
+                    let lse = |x: &[f32]| { let m = x.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64; m + x.iter().map(|v| (*v as f64 - m).exp()).sum::<f64>().ln() };
+                    let (la, lb) = (lse(a), lse(b));
+                    a.iter().zip(b.iter()).map(|(x, y)| { let pa = (*x as f64 - la).exp(); pa * ((*x as f64 - la) - (*y as f64 - lb)) }).sum::<f64>()
+                }).sum::<f64>() / seq.len() as f64;
+                println!("T={tt}: step {:.1} ms/token; step_multi {:.1} ms per call ({:.2}x a step); KL(seq||multi) {kl:.2e}", t_seq * 1e3, t_mul * 1e3, t_mul / t_seq);
+            }
             Ok(())
         }
         #[cfg(feature = "cuda")]
