@@ -603,15 +603,23 @@ fn main() -> Result<()> {
             let gpu = bespoke_cuda::Gpu::new(0)?;
             let store = bespoke_cuda::flashnext::ExpertStore::build(&ck, &cfg)?;
             let inputs = Inputs::open(&inputs)?;
-            let c = inputs.cases.get(&case).ok_or_else(|| anyhow::anyhow!("case {case} not in inputs"))?;
-            let p_len = prompt.min(c.token_ids.len());
-            let ptoks = c.token_ids[..p_len].to_vec();
-            let mut eng = bespoke_cuda::flashnext::Engine::new(&gpu, &ck, &store, cfg.clone(), NgramTable::open(&ngram)?, p_len + n + 16, usize::MAX)?;
+            // --case a,b,c: every case in one process (plain and speculative per case, then totals).
+            let names: Vec<String> = case.split(',').map(|v| v.to_string()).collect();
+            let mut prompts = vec![];
+            for nm in &names {
+                let c = inputs.cases.get(nm).ok_or_else(|| anyhow::anyhow!("case {nm} not in inputs"))?;
+                prompts.push(c.token_ids[..prompt.min(c.token_ids.len())].to_vec());
+            }
+            let max_p = prompts.iter().map(|p| p.len()).max().unwrap_or(0);
+            let mut eng = bespoke_cuda::flashnext::Engine::new(&gpu, &ck, &store, cfg.clone(), NgramTable::open(&ngram)?, max_p + n + 16, usize::MAX)?;
             let argmax = |l: &[f32]| l.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |b, (i, &v)| if v > b.1 { (i, v) } else { b }).0 as u32;
             let topp = |l: &[f32]| { let m = l.iter().cloned().fold(f32::NEG_INFINITY, f32::max); let z: f32 = l.iter().map(|v| (v - m).exp()).sum(); 1.0 / z };
             let rows_for = |eng: &bespoke_cuda::flashnext::Engine, toks: &[u32], from: usize| -> Vec<Vec<u64>> {
                 (from..toks.len()).map(|i| ngram_rows_at(&cfg, &eng.ngram, toks, i)).collect()
             };
+            let (mut tot_plain, mut tot_spec, mut tot_rounds, mut tot_acc, mut tot_draft) = (0f64, 0f64, 0usize, 0usize, 0usize);
+            for (ci, ptoks) in prompts.iter().enumerate() {
+            let ptoks = ptoks.clone();
             for pass in 0..2 {
                 // Plain greedy.
                 eng.reset()?;
@@ -688,6 +696,12 @@ fn main() -> Result<()> {
                 let t_spec = t1.elapsed().as_secs_f64();
                 if pass == 1 {
                     let same = out.iter().zip(&plain).take_while(|(a, b)| a == b).count();
+                    tot_plain += t_plain;
+                    tot_spec += t_spec;
+                    tot_rounds += rounds;
+                    tot_acc += n_acc;
+                    tot_draft += n_draft;
+                    print!("{}: ", names[ci]);
                     println!(
                         "plain {:.1} t/s, speculative {:.1} t/s ({:.2}x); {rounds} rounds, {n_draft} drafts, {n_acc} accepted ({:.2}); identical prefix {same}/{n}",
                         n as f64 / t_plain,
@@ -699,6 +713,13 @@ fn main() -> Result<()> {
                              t_ver * 1e3 / rounds as f64, t_rb * 1e3 / rounds as f64, t_mtp * 1e3 / rounds as f64,
                              t_mtp * 1e3 / (rounds * k).max(1) as f64);
                 }
+            }
+            }
+            if names.len() > 1 {
+                let toks = (n * names.len()) as f64;
+                println!("TOTAL {} cases: plain {:.1} t/s, speculative {:.1} t/s ({:.2}x); {:.2} tokens per round, acceptance {:.2}",
+                         names.len(), toks / tot_plain, toks / tot_spec, tot_plain / tot_spec, toks / tot_rounds.max(1) as f64,
+                         tot_acc as f64 / tot_draft.max(1) as f64);
             }
             Ok(())
         }
