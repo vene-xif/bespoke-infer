@@ -43,6 +43,7 @@ pub struct PrefillKernels {
     /// EXL3 GEMM v2 (mma, weights decoded into fragments; flashnext module). BESPOKE_PF_GEMM=1: the old one.
     gemm2: Option<CudaFunction>,
     gemm2_g: Option<CudaFunction>,
+    dense3: Option<CudaFunction>,
 }
 
 impl PrefillKernels {
@@ -53,17 +54,18 @@ impl PrefillKernels {
         // The GDN scan keeps a 128 x 128 f32 state (64 KiB) in shared memory.
         gdn.set_attribute(cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 65536)?;
         let (combine_chunk, add_shared) = (f("moe_combine_chunk")?, f("moe_add_shared")?);
-        let (gemm2, gemm2_g) = if std::env::var("BESPOKE_PF_GEMM").as_deref() == Ok("1") {
-            (None, None)
+        let (gemm2, gemm2_g, dense3) = if std::env::var("BESPOKE_PF_GEMM").as_deref() == Ok("1") {
+            (None, None, None)
         } else {
             let fm = ctx.load_module(Ptx::from_binary(crate::cubins::FLASHNEXT.to_vec()))?;
-            (Some(fm.load_function("exl3_gemm2")?), Some(fm.load_function("exl3_gemm2_grouped")?))
+            (Some(fm.load_function("exl3_gemm2")?), Some(fm.load_function("exl3_gemm2_grouped")?), Some(fm.load_function("dense_gemm3")?))
         };
         Ok(PrefillKernels {
             combine_chunk,
             add_shared,
             gemm2,
             gemm2_g,
+            dense3,
             rot_in: f("rot_rows_in")?,
             rot_out: f("rot_rows_out")?,
             gemm: f("exl3_gemm")?,
@@ -184,10 +186,17 @@ impl<'a> Engine<'a> {
             let ksplit = (164 / blocks.max(1)).clamp(1, (inp / 512).max(1)).min(16);
             let mut part = tmp::<f32>(&s, ksplit * t * out)?;
             let ks = ksplit as i32;
-            {
-                let mut b = s.launch_builder(&pk.dense2);
-                b.arg(&w.data).arg(x).arg(&mut part).arg(&ti).arg(&oi).arg(&ii).arg(&ks).arg(&w.wtype);
-                unsafe { b.launch(g3(out.div_ceil(64), t.div_ceil(64), ksplit, 128, 0))? };
+            match (&pk.dense3, w.wtype) {
+                (Some(d3), 0) if inp % 8 == 0 => {
+                    let mut b = s.launch_builder(d3);
+                    b.arg(&w.data).arg(x).arg(&mut part).arg(&ti).arg(&oi).arg(&ii).arg(&ks);
+                    unsafe { b.launch(g3(out.div_ceil(64), t.div_ceil(64), ksplit, 128, 0))? };
+                }
+                _ => {
+                    let mut b = s.launch_builder(&pk.dense2);
+                    b.arg(&w.data).arg(x).arg(&mut part).arg(&ti).arg(&oi).arg(&ii).arg(&ks).arg(&w.wtype);
+                    unsafe { b.launch(g3(out.div_ceil(64), t.div_ceil(64), ksplit, 128, 0))? };
+                }
             }
             let n = (t * out) as i32;
             let mut b = s.launch_builder(&pk.dense_reduce);

@@ -3585,3 +3585,66 @@ extern "C" __global__ void exl3_gemm2_grouped(const Exl3Desc* __restrict__ descs
         default: __trap();
     }
 }
+
+// Dense f16-weight GEMM v3 (prefill): part[z][T][out] = x[T, k-range z] · W^T. W [out, in] f16 rows are read straight
+// as mma A fragments (a warp owns 16 output rows; the 4 k-tiles of a 64-wide chunk are loaded while x is staged), x
+// staged as f16 [64 tokens][64 k]. grid (ceil(out/64), ceil(T/64), ksplit), 128 threads; in % 8 == 0.
+extern "C" __global__ void dense_gemm3(const half* __restrict__ w, const float* __restrict__ x, float* __restrict__ part, int T, int out, int in,
+                                       int ksplit)
+{
+    __shared__ __align__(16) half sX[64][64 + 8];
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, q = lane & 3, gid = lane >> 2;
+    int n0 = blockIdx.x * 64, m0 = blockIdx.y * 64, z = blockIdx.z;
+    int kchunk = ((in + ksplit - 1) / ksplit + 63) / 64 * 64;
+    int kb = z * kchunk, ke = min(in, kb + kchunk);
+    int r0 = n0 + warp * 16 + gid, r1 = r0 + 8;
+    const half* w0 = w + (size_t) min(r0, out - 1) * in;
+    const half* w1 = w + (size_t) min(r1, out - 1) * in;
+    bool v0 = r0 < out, v1 = r1 < out;
+    float c[8][4];
+#pragma unroll
+    for (int g = 0; g < 8; ++g) c[g][0] = c[g][1] = c[g][2] = c[g][3] = 0.f;
+    for (int k0 = kb; k0 < ke; k0 += 64)
+    {
+        uint32_t a[4][4];
+#pragma unroll
+        for (int kk = 0; kk < 4; ++kk)
+        {
+            int k = k0 + kk * 16;
+            bool in_k = k < ke;
+            a[kk][0] = (v0 && in_k) ? *(const uint32_t*) (w0 + k + 2 * q) : 0u;
+            a[kk][1] = (v1 && in_k) ? *(const uint32_t*) (w1 + k + 2 * q) : 0u;
+            a[kk][2] = (v0 && in_k) ? *(const uint32_t*) (w0 + k + 8 + 2 * q) : 0u;
+            a[kk][3] = (v1 && in_k) ? *(const uint32_t*) (w1 + k + 8 + 2 * q) : 0u;
+        }
+        for (int i = threadIdx.x; i < 64 * 16; i += blockDim.x)
+        {
+            int r = i / 16, cc = (i % 16) * 4;
+            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (m0 + r < T && k0 + cc < ke) v = *(const float4*) (x + (size_t) (m0 + r) * in + k0 + cc);
+            *(half2*) &sX[r][cc] = __floats2half2_rn(v.x, v.y);
+            *(half2*) &sX[r][cc + 2] = __floats2half2_rn(v.z, v.w);
+        }
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < 4; ++kk)
+        {
+            if (k0 + kk * 16 >= ke) break;
+#pragma unroll
+            for (int g = 0; g < 8; ++g)
+            {
+                const half* xs = &sX[g * 8 + gid][kk * 16];
+                mma16816(c[g], a[kk][0], a[kk][1], a[kk][2], a[kk][3], *(const uint32_t*) (xs + 2 * q), *(const uint32_t*) (xs + 8 + 2 * q));
+            }
+        }
+        __syncthreads();
+    }
+    float* y = part + (size_t) z * T * out;
+#pragma unroll
+    for (int g = 0; g < 8; ++g)
+    {
+        int t0 = m0 + g * 8 + 2 * q;
+        if (t0 < T) { if (v0) y[(size_t) t0 * out + r0] = c[g][0]; if (v1) y[(size_t) t0 * out + r1] = c[g][2]; }
+        if (t0 + 1 < T) { if (v0) y[(size_t) (t0 + 1) * out + r0] = c[g][1]; if (v1) y[(size_t) (t0 + 1) * out + r1] = c[g][3]; }
+    }
+}
