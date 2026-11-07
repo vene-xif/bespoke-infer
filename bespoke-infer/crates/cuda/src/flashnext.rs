@@ -195,6 +195,9 @@ pub(crate) struct ExpertCache {
     /// decay^-period finite in f64.
     decay: f64,
     period: usize,
+    /// Decay clock: +1 per update, monotonic across requests (the sequence position resets with every prompt and
+    /// jumps by T on verify steps; as the clock it froze admissions after a reset, cuda LOG L-025).
+    clock: usize,
     /// Max admissions (DMA copies) per token (BESPOKE_ADMIT, default 64).
     pub(crate) admit: usize,
     pub hits: u64,
@@ -234,6 +237,7 @@ impl ExpertCache {
             order: Default::default(),
             hist: HashMap::new(),
             admit: std::env::var("BESPOKE_ADMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(64),
+            clock: 0,
             decay: std::env::var("BESPOKE_DECAY").ok().and_then(|v| v.parse().ok()).unwrap_or(0.98),
             period: {
                 let d: f64 = std::env::var("BESPOKE_DECAY").ok().and_then(|v| v.parse().ok()).unwrap_or(0.98);
@@ -292,11 +296,13 @@ impl ExpertCache {
         gpu: &Gpu,
         store: &ExpertStore,
         routes: &[Vec<i32>],
-        token: usize,
+        _pos: usize,
         resid: &mut [i32],
         staged: &HashMap<(usize, usize), usize>,
         stage_dev: u64,
     ) -> Result<()> {
+        self.clock += 1;
+        let token = self.clock;
         let (d, per) = (self.decay, self.period);
         let gain = (1.0f64 / d).powi((token % per) as i32);
         if token % per == 0 && token > 0 {
