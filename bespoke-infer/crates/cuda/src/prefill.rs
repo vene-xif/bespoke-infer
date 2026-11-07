@@ -410,6 +410,148 @@ impl<'a> Engine<'a> {
         Ok(lg.chunks(c.vocab_size).map(|r| r.to_vec()).collect())
     }
 
+    /// Batched decode step, graph-captured per (T, QSA bucket): same math as `step_multi`, built from the decode
+    /// kernels (positions come from the per-row scalars on the device) so a graph replays at any position.
+    pub fn step_multi2(&mut self, tokens: &[u32], ngram_ids: &[Vec<u64>]) -> Result<Vec<Vec<f32>>> {
+        let c = self.cfg.clone();
+        let (h, hc, t) = (c.hidden_size, c.hc_count, tokens.len());
+        ensure!((1..=8).contains(&t) && ngram_ids.len() == t, "step_multi2: 1..=8 tokens");
+        ensure!(self.pos + t <= self.max_ctx, "context full");
+        let s = self.gpu.stream.clone();
+        let p0 = self.pos;
+        let ratio = c.indexer_compress_ratio;
+        for (r, &tok) in tokens.iter().enumerate() {
+            let emb = self.ck.row_f32(&format!("{P}.embed_tokens.weight"), tok as usize)?;
+            let mut ng = Vec::with_capacity(c.ple_embed_dim);
+            for &id in &ngram_ids[r] {
+                ng.extend(self.ngram.row(id)?);
+            }
+            let n_vis = p0 + r + 1;
+            let dense = n_vis <= c.indexer_budget;
+            let nb = n_vis / ratio;
+            let n_sel = if dense { n_vis } else { c.indexer_budget + (n_vis - nb * ratio) };
+            let prm = [(p0 + r) as i32, n_vis as i32, n_sel as i32, nb as i32, n_sel.div_ceil(64) as i32, 0, 0, 0];
+            unsafe {
+                for st in 0..hc {
+                    std::ptr::copy_nonoverlapping(emb.as_ptr(), self.emb_m_host.add((r * hc + st) * h), h);
+                }
+                std::ptr::copy_nonoverlapping(ng.as_ptr(), self.ng_m_host.add(r * c.ple_embed_dim), ng.len());
+                std::ptr::copy_nonoverlapping(prm.as_ptr(), self.prm_m_host.add(r * 8), 8);
+            }
+        }
+        let first_dense = p0 + 1 <= c.indexer_budget;
+        let last_dense = p0 + t <= c.indexer_budget;
+        let graphs_on = std::env::var("BESPOKE_GRAPH").as_deref() != Ok("0") && first_dense == last_dense;
+        let key = (t, (!first_dense) as usize);
+        if graphs_on {
+            if !self.graphs_m.contains_key(&key) {
+                s.begin_capture(cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
+                let r = self.step_body_multi(t, p0);
+                let g = s.end_capture(cudarc::driver::sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH)?;
+                r?;
+                self.graphs_m.insert(key, g.ok_or_else(|| anyhow!("empty graph"))?);
+            }
+            self.graphs_m[&key].launch()?;
+        } else {
+            self.step_body_multi(t, p0)?;
+        }
+        self.pos += t;
+        let lg = s.clone_dtoh(&self.logits_m_dev.slice(0..t * c.vocab_size))?;
+        Ok(lg.chunks(c.vocab_size).map(|r| r.to_vec()).collect())
+    }
+
+    fn step_body_multi(&mut self, t: usize, p0: usize) -> Result<()> {
+        let c = self.cfg.clone();
+        let (h, hc) = (c.hidden_size, c.hc_count);
+        let s = self.gpu.stream.clone();
+        let row = hc * h;
+        use cudarc::driver::DevicePtr;
+        let cp = |dst: u64, src: *const std::ffi::c_void, bytes: usize| -> Result<()> {
+            let r = unsafe { cudarc::driver::sys::cuMemcpyHtoDAsync_v2(dst, src, bytes, s.cu_stream()) };
+            ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "staging copy: {r:?}");
+            Ok(())
+        };
+        cp(self.prm_m_dev.device_ptr(&s).0, self.prm_m_host as *const _, 8 * 8 * 4)?;
+        cp(self.emb_m_dev.device_ptr(&s).0, self.emb_m_host as *const _, t * row * 4)?;
+        cp(self.ng_m_dev.device_ptr(&s).0, self.ng_m_host as *const _, t * c.ple_embed_dim * 4)?;
+        s.memset_zeros(&mut self.stage_ctr)?;
+        let mut hs = tmp::<f32>(&s, t * row)?;
+        s.memcpy_dtod(&self.emb_m_dev.slice(0..t * row), &mut hs)?;
+        let prm_base = self.prm_m_dev.device_ptr(&s).0;
+        for l in 0..crate::flashnext::debug_layers(c.num_hidden_layers) {
+            if c.ple_layer_ids.contains(&(l + 1)) {
+                for r in 0..t {
+                    let mut hr = tmp::<f32>(&s, row)?;
+                    s.memcpy_dtod(&hs.slice(r * row..(r + 1) * row), &mut hr)?;
+                    let mut ng = tmp::<f32>(&s, c.ple_embed_dim)?;
+                    s.memcpy_dtod(&self.ng_m_dev.slice(r * c.ple_embed_dim..(r + 1) * c.ple_embed_dim), &mut ng)?;
+                    self.ple_core(l, &mut hr, &ng)?;
+                    s.memcpy_dtod(&hr, &mut hs.slice_mut(r * row..(r + 1) * row))?;
+                }
+            }
+            let attn = c.layer_types[l] == "full_attention";
+            let (mixed, inj) = self.gated_residual_rows(&format!("{P}.layers.{l}.attn_hyper_connection"), &hs, t, true)?;
+            let out = if attn {
+                let p = format!("{P}.layers.{l}.self_attn");
+                let q_raw = self.lin_rows(&format!("{p}.q_proj"), &mixed, t)?;
+                let k_raw = self.lin_rows(&format!("{p}.k_proj"), &mixed, t)?;
+                let v_raw = self.lin_rows(&format!("{p}.v_proj"), &mixed, t)?;
+                let qk = self.lin_rows(&format!("{p}.indexer.index_qk_proj"), &mixed, t)?;
+                let (nq, nk, ni) = (q_raw.len() / t, k_raw.len() / t, qk.len() / t);
+                let na = c.num_attention_heads * c.head_dim;
+                let mut att = tmp::<f32>(&s, t * na)?;
+                for r in 0..t {
+                    let a = self.attention_core(
+                        l,
+                        &q_raw.slice(r * nq..(r + 1) * nq),
+                        &k_raw.slice(r * nk..(r + 1) * nk),
+                        &v_raw.slice(r * nk..(r + 1) * nk),
+                        &qk.slice(r * ni..(r + 1) * ni),
+                        prm_base + (r * 8 * 4) as u64,
+                        p0 + r,
+                    )?;
+                    s.memcpy_dtod(&a, &mut att.slice_mut(r * na..(r + 1) * na))?;
+                }
+                self.lin_rows(&format!("{p}.o_proj"), &att, t)?
+            } else {
+                let p = format!("{P}.layers.{l}.linear_attn");
+                let qkv = self.lin_rows(&format!("{p}.in_proj_qkv"), &mixed, t)?;
+                let z = self.lin_rows(&format!("{p}.in_proj_z"), &mixed, t)?;
+                let bb = self.gemv_t(&format!("{p}.in_proj_b.weight"), &mixed, t)?;
+                let a = self.gemv_t(&format!("{p}.in_proj_a.weight"), &mixed, t)?;
+                let (nq, nz, nb) = (qkv.len() / t, z.len() / t, bb.len() / t);
+                let mut outs = tmp::<f32>(&s, t * nz)?;
+                for r in 0..t {
+                    let o = self.gdn_core(
+                        l,
+                        &qkv.slice(r * nq..(r + 1) * nq),
+                        &z.slice(r * nz..(r + 1) * nz),
+                        &a.slice(r * nb..(r + 1) * nb),
+                        &bb.slice(r * nb..(r + 1) * nb),
+                    )?;
+                    s.memcpy_dtod(&o, &mut outs.slice_mut(r * nz..(r + 1) * nz))?;
+                }
+                self.lin_rows(&format!("{p}.out_proj"), &outs, t)?
+            };
+            self.inject_rows(&mut hs, &out, inj.as_ref().unwrap(), t)?;
+            let (mixed, inj) = self.gated_residual_rows(&format!("{P}.layers.{l}.mlp_hyper_connection"), &hs, t, true)?;
+            let mut mo = tmp::<f32>(&s, t * h)?;
+            for r in 0..t {
+                let mut xr = tmp::<f32>(&s, h)?;
+                s.memcpy_dtod(&mixed.slice(r * h..(r + 1) * h), &mut xr)?;
+                let y = self.moe_pub(l, &xr)?;
+                s.memcpy_dtod(&y, &mut mo.slice_mut(r * h..(r + 1) * h))?;
+            }
+            self.inject_rows(&mut hs, &mo, inj.as_ref().unwrap(), t)?;
+        }
+        s.memcpy_dtod(&hs, &mut self.hs_m_dev.slice_mut(0..t * row))?;
+        s.memcpy_dtod(&hs.slice((t - 1) * row..t * row), &mut self.last_hs)?;
+        let (mixed, _) = self.gated_residual_rows(&format!("{P}.hyper_connection_mixer"), &hs, t, false)?;
+        let lg = self.lin_rows("lm_head", &mixed, t)?;
+        s.memcpy_dtod(&lg, &mut self.logits_m_dev.slice_mut(0..t * c.vocab_size))?;
+        Ok(())
+    }
+
     /// One layer-major pass over `tokens` (logits: 0 none, 1 last row, 2 every row). The mixers run in micro-batches
     /// of BESPOKE_UBATCH tokens (recurrent / KV state in order); the MoE of each layer runs once over the whole pass.
     fn prefill_pass(&mut self, tokens: &[u32], ngram_ids: &[Vec<u64>], logits: u8) -> Result<Vec<Vec<f32>>> {

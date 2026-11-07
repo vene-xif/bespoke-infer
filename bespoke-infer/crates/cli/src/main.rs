@@ -422,12 +422,36 @@ fn main() -> Result<()> {
                     mul.extend(eng.step_multi(&toks[a..a + tt], &rows[a..a + tt])?);
                 }
                 let t_mul = t1.elapsed().as_secs_f64() / 6.0;
+                // Graph-captured variant (first call captures; time the remaining five).
+                eng.reset()?;
+                let _ = eng.prefill(&toks[..warm], &rows[..warm])?;
+                let mut mul2 = vec![];
+                let mut t_m2 = 0f64;
+                for g in 0..6 {
+                    let a = warm + g * tt;
+                    let t2 = std::time::Instant::now();
+                    mul2.extend(eng.step_multi2(&toks[a..a + tt], &rows[a..a + tt])?);
+                    if g > 0 {
+                        t_m2 += t2.elapsed().as_secs_f64();
+                    }
+                }
+                let t_m2 = t_m2 / 5.0;
                 let kl: f64 = seq.iter().zip(&mul).map(|(a, b)| {
                     let lse = |x: &[f32]| { let m = x.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64; m + x.iter().map(|v| (*v as f64 - m).exp()).sum::<f64>().ln() };
                     let (la, lb) = (lse(a), lse(b));
                     a.iter().zip(b.iter()).map(|(x, y)| { let pa = (*x as f64 - la).exp(); pa * ((*x as f64 - la) - (*y as f64 - lb)) }).sum::<f64>()
                 }).sum::<f64>() / seq.len() as f64;
-                println!("T={tt}: step {:.1} ms/token; step_multi {:.1} ms per call ({:.2}x a step); KL(seq||multi) {kl:.2e}", t_seq * 1e3, t_mul * 1e3, t_mul / t_seq);
+                let kl_of = |m: &Vec<Vec<f32>>| -> f64 {
+                    seq.iter().zip(m).map(|(a, b)| {
+                        let lse = |x: &[f32]| { let mx = x.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64; mx + x.iter().map(|v| (*v as f64 - mx).exp()).sum::<f64>().ln() };
+                        let (la, lb) = (lse(a), lse(b));
+                        a.iter().zip(b.iter()).map(|(x, y)| { let pa = (*x as f64 - la).exp(); pa * ((*x as f64 - la) - (*y as f64 - lb)) }).sum::<f64>()
+                    }).sum::<f64>() / seq.len() as f64
+                };
+                println!(
+                    "T={tt}: step {:.1} ms/token; step_multi {:.1} ms (KL {kl:.1e}); step_multi2 (graph) {:.1} ms (KL {:.1e}) = {:.2}x a step",
+                    t_seq * 1e3, t_mul * 1e3, t_m2 * 1e3, kl_of(&mul2), t_m2 / t_seq
+                );
             }
             Ok(())
         }

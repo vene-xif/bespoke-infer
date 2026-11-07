@@ -468,6 +468,16 @@ pub struct Engine<'a> {
     /// Host copy of the dense EXL3 descriptors (multi-row calls replicate them per row).
     exl3_desc_host: Vec<Desc>,
     exl3_rep: CudaSlice<u8>,
+    /// step_multi2 staging (pinned host + device, 8 rows): embeddings, n-gram rows, per-row scalars; outputs.
+    pub(crate) emb_m_host: *mut f32,
+    pub(crate) ng_m_host: *mut f32,
+    pub(crate) prm_m_host: *mut i32,
+    pub(crate) emb_m_dev: CudaSlice<f32>,
+    pub(crate) ng_m_dev: CudaSlice<f32>,
+    pub(crate) prm_m_dev: CudaSlice<i32>,
+    pub(crate) logits_m_dev: CudaSlice<f32>,
+    pub(crate) hs_m_dev: CudaSlice<f32>,
+    pub(crate) graphs_m: HashMap<(usize, usize), cudarc::driver::CudaGraph>,
     /// Captured decode steps: [dense attention, QSA attention].
     graphs: [Option<cudarc::driver::CudaGraph>; 2],
     pub(crate) layers: Vec<LayerState>,
@@ -679,6 +689,14 @@ impl<'a> Engine<'a> {
         let emb_dev = s.alloc_zeros::<f32>(cfg.hc_count * cfg.hidden_size)?;
         let ng_dev = s.alloc_zeros::<f32>(cfg.ple_embed_dim)?;
         let logits_dev = s.alloc_zeros::<f32>(cfg.vocab_size)?;
+        let emb_m_host = pin(8 * cfg.hc_count * cfg.hidden_size * 4)? as *mut f32;
+        let ng_m_host = pin(8 * cfg.ple_embed_dim.max(1) * 4)? as *mut f32;
+        let prm_m_host = pin(8 * 8 * 4)? as *mut i32;
+        let emb_m_dev = s.alloc_zeros::<f32>(8 * cfg.hc_count * cfg.hidden_size)?;
+        let ng_m_dev = s.alloc_zeros::<f32>(8 * cfg.ple_embed_dim.max(1))?;
+        let prm_m_dev = s.alloc_zeros::<i32>(8 * 8)?;
+        let logits_m_dev = s.alloc_zeros::<f32>(8 * cfg.vocab_size)?;
+        let hs_m_dev = s.alloc_zeros::<f32>(8 * cfg.hc_count * cfg.hidden_size)?;
         let last_hs = s.alloc_zeros::<f32>(cfg.hc_count * cfg.hidden_size)?;
         Ok(Engine {
             prm_dev,
@@ -691,6 +709,15 @@ impl<'a> Engine<'a> {
             last_hs,
             exl3_desc_host,
             exl3_rep,
+            emb_m_host,
+            ng_m_host,
+            prm_m_host,
+            emb_m_dev,
+            ng_m_dev,
+            prm_m_dev,
+            logits_m_dev,
+            hs_m_dev,
+            graphs_m: HashMap::new(),
             graphs: [None, None],
             prefill_k: Some(crate::prefill::PrefillKernels::load(&gpu.ctx)?),
             pf_want: None,
@@ -1021,12 +1048,17 @@ impl<'a> Engine<'a> {
     }
 
     fn ple(&mut self, l: usize, hs: &mut CudaSlice<f32>, ids: &[u64]) -> Result<()> {
+        let _ = ids; // rows were staged into ng_dev by step()
+        let e = self.ng_dev.clone();
+        self.ple_core(l, hs, &e)
+    }
+
+    /// The n-gram (PLE) block for one row, from that row's staged table rows `e` [ple_embed_dim].
+    pub(crate) fn ple_core(&mut self, l: usize, hs: &mut CudaSlice<f32>, e: &CudaSlice<f32>) -> Result<()> {
         let c = self.cfg.clone();
         let (h, hc) = (c.hidden_size, c.hc_count);
         let p = format!("{P}.layers.{l}.ple");
         let s = self.gpu.stream.clone();
-        let _ = ids; // rows were staged into ng_dev by step()
-        let e = self.ng_dev.clone();
         let key = self.gemv(&format!("{p}.key_proj.weight"), &e)?;
         let value = self.gemv(&format!("{p}.value_proj.weight"), &e)?;
         let keyn = self.rmsnorm(&key, &format!("{p}.norm_key.weight"), h, hc)?;
@@ -1055,13 +1087,27 @@ impl<'a> Engine<'a> {
     }
 
     fn gdn(&mut self, l: usize, x: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
-        let c = self.cfg.clone();
         let p = format!("{P}.layers.{l}.linear_attn");
-        let s = self.gpu.stream.clone();
         let qkv = self.lin(&format!("{p}.in_proj_qkv"), x)?;
         let z = self.lin(&format!("{p}.in_proj_z"), x)?;
         let bb = self.gemv(&format!("{p}.in_proj_b.weight"), x)?;
         let a = self.gemv(&format!("{p}.in_proj_a.weight"), x)?;
+        let out = self.gdn_core(l, &qkv.slice(..), &z.slice(..), &a.slice(..), &bb.slice(..))?;
+        self.lin(&format!("{p}.out_proj"), &out)
+    }
+
+    /// One GDN recurrent step after the projections (conv state and S updated in place); returns the gated output.
+    pub(crate) fn gdn_core(
+        &mut self,
+        l: usize,
+        qkv: &cudarc::driver::CudaView<f32>,
+        z: &cudarc::driver::CudaView<f32>,
+        a: &cudarc::driver::CudaView<f32>,
+        bb: &cudarc::driver::CudaView<f32>,
+    ) -> Result<CudaSlice<f32>> {
+        let c = self.cfg.clone();
+        let p = format!("{P}.layers.{l}.linear_attn");
+        let s = self.gpu.stream.clone();
         let ch = qkv.len();
         let mut conv = tmp::<f32>(&self.gpu.stream, ch)?;
         let cw = dget(&self.dense, &format!("{p}.conv1d.weight"))?;
@@ -1069,7 +1115,7 @@ impl<'a> Engine<'a> {
         let chi = ch as i32;
         {
             let mut b = s.launch_builder(&self.k.conv4);
-            b.arg(&qkv).arg(st.conv.as_mut().unwrap()).arg(&cw.data).arg(&cw.wtype).arg(&mut conv).arg(&chi);
+            b.arg(qkv).arg(st.conv.as_mut().unwrap()).arg(&cw.data).arg(&cw.wtype).arg(&mut conv).arg(&chi);
             unsafe { b.launch(cfg1(ch, 256))? };
         }
         let vd = c.linear_num_value_heads * c.linear_value_head_dim;
@@ -1082,11 +1128,11 @@ impl<'a> Engine<'a> {
         {
             let st = &mut self.layers[l];
             let mut b = s.launch_builder(&self.k.gdn);
-            b.arg(&conv).arg(&a).arg(&bb).arg(&z).arg(st.s.as_mut().unwrap()).arg(&a_log.data).arg(&dt.data).arg(&nw.data)
+            b.arg(&conv).arg(a).arg(bb).arg(z).arg(st.s.as_mut().unwrap()).arg(&a_log.data).arg(&dt.data).arg(&nw.data)
                 .arg(&a_log.wtype).arg(&mut out).arg(&nk).arg(&nv).arg(&eps);
             unsafe { b.launch(grid(c.linear_num_value_heads, 128, 0))? };
         }
-        self.lin(&format!("{p}.out_proj"), &out)
+        Ok(out)
     }
 
     /// The device work of one decode step (captured into a graph when enabled): inputs from the pinned staging
@@ -1209,15 +1255,37 @@ impl<'a> Engine<'a> {
     fn attention(&mut self, l: usize, x: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
         let c = self.cfg.clone();
         let p = format!("{}.self_attn", layer_name(&c, l));
+        let q_raw = self.lin(&format!("{p}.q_proj"), x)?;
+        let k_raw = self.lin(&format!("{p}.k_proj"), x)?;
+        let v_raw = self.lin(&format!("{p}.v_proj"), x)?;
+        let qk_ix = self.lin(&format!("{p}.indexer.index_qk_proj"), x)?;
+        use cudarc::driver::DevicePtr;
+        let prm = self.prm_dev.device_ptr(&self.gpu.stream).0;
+        let att = self.attention_core(l, &q_raw.slice(..), &k_raw.slice(..), &v_raw.slice(..), &qk_ix.slice(..), prm, self.pos)?;
+        self.lin(&format!("{p}.o_proj"), &att)
+    }
+
+    /// Attention of one row after the projections: q_raw [nh * 2 * hd], k_raw / v_raw [nkv * hd], qk_ix (indexer);
+    /// `prm` = device pointer to the row's scalars [pos, n_vis, n_sel, nb, nch], `pos` its position (host side,
+    /// for the dense / QSA choice). Returns the gated attention output [nh * hd].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn attention_core(
+        &mut self,
+        l: usize,
+        q_raw: &cudarc::driver::CudaView<f32>,
+        k_raw: &cudarc::driver::CudaView<f32>,
+        v_raw: &cudarc::driver::CudaView<f32>,
+        qk_ix: &cudarc::driver::CudaView<f32>,
+        prm: u64,
+        pos: usize,
+    ) -> Result<CudaSlice<f32>> {
+        let c = self.cfg.clone();
+        let p = format!("{}.self_attn", layer_name(&c, l));
         let s = self.gpu.stream.clone();
         let (nh, nkv, hd) = (c.num_attention_heads, c.num_key_value_heads, c.head_dim);
         let rot = (hd as f64 * c.rope_parameters.partial_rotary_factor) as i32;
         let theta = c.rope_parameters.rope_theta as f32;
         let eps = c.rms_norm_eps as f32;
-        let q_raw = self.lin(&format!("{p}.q_proj"), x)?;
-        let k_raw = self.lin(&format!("{p}.k_proj"), x)?;
-        let v_raw = self.lin(&format!("{p}.v_proj"), x)?;
-        let qk_ix = self.lin(&format!("{p}.indexer.index_qk_proj"), x)?;
         let mut q = tmp::<f32>(&self.gpu.stream, nh * hd)?;
         let mut gate = tmp::<f32>(&self.gpu.stream, nh * hd)?;
         let qn = dget(&self.dense, &format!("{p}.q_norm.weight"))?;
@@ -1226,9 +1294,9 @@ impl<'a> Engine<'a> {
         {
             let st = &mut self.layers[l];
             let mut b = s.launch_builder(&self.k.attn_prep);
-            b.arg(&q_raw).arg(&k_raw).arg(&v_raw).arg(&qn.data).arg(&kn.data).arg(&qn.wtype).arg(&mut q).arg(&mut gate)
+            b.arg(q_raw).arg(k_raw).arg(v_raw).arg(&qn.data).arg(&kn.data).arg(&qn.wtype).arg(&mut q).arg(&mut gate)
                 .arg(st.kcache.as_mut().unwrap()).arg(st.vcache.as_mut().unwrap()).arg(&nhi).arg(&nkvi).arg(&hdi)
-                .arg(&rot).arg(&self.prm_dev).arg(&theta).arg(&eps);
+                .arg(&rot).arg(&prm).arg(&theta).arg(&eps);
             unsafe { b.launch(grid(nh + nkv, hd as u32, (hd * 4) as u32))? };
         }
         // QSA indexer: always maintained (raw keys, block keys); selection used once the budget is exceeded.
@@ -1241,11 +1309,11 @@ impl<'a> Engine<'a> {
         {
             let st = &mut self.layers[l];
             let mut b = s.launch_builder(&self.k.qsa_index);
-            b.arg(&qk_ix).arg(st.raw_keys.as_mut().unwrap()).arg(st.block_keys.as_mut().unwrap()).arg(&iqn.data).arg(&ikn.data)
-                .arg(&iqn.wtype).arg(&mut iq).arg(&ihi).arg(&ihdi).arg(&ratioi).arg(&irot).arg(&self.prm_dev).arg(&theta).arg(&eps);
+            b.arg(qk_ix).arg(st.raw_keys.as_mut().unwrap()).arg(st.block_keys.as_mut().unwrap()).arg(&iqn.data).arg(&ikn.data)
+                .arg(&iqn.wtype).arg(&mut iq).arg(&ihi).arg(&ihdi).arg(&ratioi).arg(&irot).arg(&prm).arg(&theta).arg(&eps);
             unsafe { b.launch(grid(1, ihd as u32, ((ih + 1) * ihd * 4) as u32))? };
         }
-        let n_vis = self.pos + 1;
+        let n_vis = pos + 1;
         let dense = n_vis <= c.indexer_budget;
         let max_sel = c.indexer_budget + ratio;
         let mut sel = tmp::<i32>(&self.gpu.stream, max_sel)?;
@@ -1256,13 +1324,13 @@ impl<'a> Engine<'a> {
             {
                 let st = &self.layers[l];
                 let mut b = s.launch_builder(&self.k.qsa_score);
-                b.arg(&iq).arg(st.block_keys.as_ref().unwrap()).arg(&mut scores).arg(&self.prm_dev).arg(&ihi).arg(&ihdi);
+                b.arg(&iq).arg(st.block_keys.as_ref().unwrap()).arg(&mut scores).arg(&prm).arg(&ihi).arg(&ihdi);
                 unsafe { b.launch(grid(nb_max.div_ceil(8).max(1), 256, 0))? };
             }
             let mut n_sel_dev = tmp::<i32>(&self.gpu.stream, 1)?;
             let kk = (c.indexer_budget / ratio) as i32;
             let mut b = s.launch_builder(&self.k.qsa_select);
-            b.arg(&scores).arg(&self.prm_dev).arg(&kk).arg(&ratioi).arg(&mut sel).arg(&mut n_sel_dev);
+            b.arg(&scores).arg(&prm).arg(&kk).arg(&ratioi).arg(&mut sel).arg(&mut n_sel_dev);
             unsafe { b.launch(grid(1, 1024, 0))? };
         }
         let nch_max = max_sel.div_ceil(64);
@@ -1280,7 +1348,7 @@ impl<'a> Engine<'a> {
             } else {
                 b.arg(&sel);
             }
-            b.arg(&self.prm_dev).arg(&mut pm).arg(&mut pl).arg(&mut pacc).arg(&nhi).arg(&nkvi).arg(&hdi).arg(&scale);
+            b.arg(&prm).arg(&mut pm).arg(&mut pl).arg(&mut pacc).arg(&nhi).arg(&nkvi).arg(&hdi).arg(&scale);
             let cfg = LaunchConfig { grid_dim: (nh as u32, nch_max as u32, 1), block_dim: (hd as u32, 1, 1), shared_mem_bytes: 0 };
             unsafe { b.launch(cfg)? };
         }
@@ -1288,10 +1356,11 @@ impl<'a> Engine<'a> {
         let nchs = nch_max as i32;
         {
             let mut b = s.launch_builder(&self.k.attn_merge);
-            b.arg(&pm).arg(&pl).arg(&pacc).arg(&gate).arg(&mut att).arg(&nchs).arg(&self.prm_dev).arg(&hdi);
+            b.arg(&pm).arg(&pl).arg(&pacc).arg(&gate).arg(&mut att).arg(&nchs).arg(&prm).arg(&hdi);
             unsafe { b.launch(grid(nh, hd as u32, 0))? };
         }
-        self.lin(&format!("{p}.o_proj"), &att)
+        let _ = &p;
+        Ok(att)
     }
 
     fn moe(&mut self, l: usize, x: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
