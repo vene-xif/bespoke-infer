@@ -296,6 +296,21 @@ impl<'a> Engine<'a> {
     fn prefill_impl(&mut self, tokens: &[u32], ngram_ids: &[Vec<u64>], all: bool) -> Result<Vec<Vec<f32>>> {
         ensure!(!tokens.is_empty() && tokens.len() == ngram_ids.len(), "prefill: bad input");
         ensure!(self.pos + tokens.len() <= self.max_ctx, "context full");
+        // Layer-major passes (default): every layer over up to BESPOKE_PF_PASS tokens before the next, so each
+        // non-resident expert crosses PCIe once per pass instead of once per micro-batch. BESPOKE_PF_PASS=0: the old
+        // token-major micro-batches.
+        let pass: usize = std::env::var("BESPOKE_PF_PASS").ok().and_then(|v| v.parse().ok()).unwrap_or(4096);
+        if pass > 0 {
+            let mut out = vec![];
+            let mut i = 0;
+            while i < tokens.len() {
+                let t = pass.min(tokens.len() - i);
+                let last = i + t == tokens.len();
+                out.extend(self.prefill_pass(&tokens[i..i + t], &ngram_ids[i..i + t], if all { 2 } else if last { 1 } else { 0 })?);
+                i += t;
+            }
+            return Ok(out);
+        }
         let ub: usize = std::env::var("BESPOKE_UBATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(1024);
         let mut out = vec![];
         let mut i = 0;
@@ -306,6 +321,76 @@ impl<'a> Engine<'a> {
             i += t;
         }
         Ok(out)
+    }
+
+    /// One layer-major pass over `tokens` (logits: 0 none, 1 last row, 2 every row). The mixers run in micro-batches
+    /// of BESPOKE_UBATCH tokens (recurrent / KV state in order); the MoE of each layer runs once over the whole pass.
+    fn prefill_pass(&mut self, tokens: &[u32], ngram_ids: &[Vec<u64>], logits: u8) -> Result<Vec<Vec<f32>>> {
+        let c = self.cfg.clone();
+        let (h, hc, t) = (c.hidden_size, c.hc_count, tokens.len());
+        let s = self.gpu.stream.clone();
+        let p0 = self.pos;
+        let ub: usize = std::env::var("BESPOKE_UBATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(1024);
+        let row = hc * h;
+        let mut emb = Vec::with_capacity(t * row);
+        for &tok in tokens {
+            let e = self.ck.row_f32(&format!("{P}.embed_tokens.weight"), tok as usize)?;
+            for _ in 0..hc {
+                emb.extend_from_slice(&e);
+            }
+        }
+        let mut hs = s.clone_htod(&emb)?;
+        drop(emb);
+        let mut mixed_all = tmp::<f32>(&s, t * h)?;
+        let mut inj_all = tmp::<f32>(&s, t * hc)?;
+        for l in 0..crate::flashnext::debug_layers(c.num_hidden_layers) {
+            let attn = c.layer_types[l] == "full_attention";
+            let mut i = 0;
+            while i < t {
+                let n = ub.min(t - i);
+                let mut hc_rows = tmp::<f32>(&s, n * row)?;
+                s.memcpy_dtod(&hs.slice(i * row..(i + n) * row), &mut hc_rows)?;
+                if c.ple_layer_ids.contains(&(l + 1)) {
+                    self.ple_rows(l, &mut hc_rows, &ngram_ids[i..i + n])?;
+                }
+                let (mixed, inj) = self.gated_residual_rows(&format!("{P}.layers.{l}.attn_hyper_connection"), &hc_rows, n, true)?;
+                let out = if attn { self.attn_rows(l, &mixed, n, p0 + i)? } else { self.gdn_rows(l, &mixed, n)? };
+                self.inject_rows(&mut hc_rows, &out, inj.as_ref().unwrap(), n)?;
+                let (mixed, inj) = self.gated_residual_rows(&format!("{P}.layers.{l}.mlp_hyper_connection"), &hc_rows, n, true)?;
+                s.memcpy_dtod(&mixed, &mut mixed_all.slice_mut(i * h..(i + n) * h))?;
+                s.memcpy_dtod(inj.as_ref().unwrap(), &mut inj_all.slice_mut(i * hc..(i + n) * hc))?;
+                s.memcpy_dtod(&hc_rows, &mut hs.slice_mut(i * row..(i + n) * row))?;
+                i += n;
+            }
+            let out = self.moe_rows(l, &mixed_all, t)?;
+            self.inject_rows(&mut hs, &out, &inj_all, t)?;
+        }
+        self.pos += t;
+        match logits {
+            0 => Ok(vec![]),
+            1 => {
+                let last = hs.slice((t - 1) * row..t * row);
+                let mut lastc = tmp::<f32>(&s, row)?;
+                s.memcpy_dtod(&last, &mut lastc)?;
+                let (mixed, _) = self.gated_residual_pub(&format!("{P}.hyper_connection_mixer"), &lastc, false)?;
+                let lg = self.lin_pub("lm_head", &mixed)?;
+                Ok(vec![s.clone_dtoh(&lg)?])
+            }
+            _ => {
+                let mut all = Vec::with_capacity(t);
+                let mut i = 0;
+                while i < t {
+                    let n = ub.min(t - i);
+                    let mut rows_c = tmp::<f32>(&s, n * row)?;
+                    s.memcpy_dtod(&hs.slice(i * row..(i + n) * row), &mut rows_c)?;
+                    let (mixed, _) = self.gated_residual_rows(&format!("{P}.hyper_connection_mixer"), &rows_c, n, false)?;
+                    let lg = s.clone_dtoh(&self.exl3_rows("lm_head", &mixed, n)?)?;
+                    all.extend(lg.chunks(c.vocab_size).map(|r| r.to_vec()));
+                    i += n;
+                }
+                Ok(all)
+            }
+        }
     }
 
     /// logits: 0 none, 1 last row, 2 every row.
