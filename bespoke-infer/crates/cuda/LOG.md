@@ -93,3 +93,30 @@ None.
 - **Next:** remaining gaps (host launch overhead ~6 ms/token: CUDA graph), dense f16 GEMV (HC weights 1.26 GB/token),
   GDN and HC fusion, router.
 - **Commit:** see git log 2026-11-07 ("EXL3 GEMV v4")
+
+## L-005 · First runs after VENE's return: CUDA graph, prefill bugs, QSA past 2,048 tokens
+
+- **Date:** 2026-11-07
+- **Setup:** `vene`, tune cases only (arithmetic_65, en_prose_129, wiki2_r0..9), CPU reference run `ref-short2`.
+- **CUDA graph decode (written in the outage):** logits bit-identical with `BESPOKE_GRAPH=0`; en_prose_129
+  37.3 → 40.3 t/s, arithmetic_65 27.3 → 28.6 t/s. Fidelity vs BF16 KL 0.0405 (CPU ref 0.0415). ADOPTED.
+- **Batched prefill (written in the outage), bugs found and fixed:**
+  1. First run: KL 7 vs everything. `BESPOKE_LAYERS=n` (debug limit, decode and prefill) showed the mismatch
+     already at 0 layers; `gpu-selftest` (prefill primitives vs the decode path on random rows) isolated
+     `gated_residual_rows`: the row RMSNorm indexed the weight by `g * group` with g over rows × streams, reading
+     past the `hc × h` weight for every row after the first. Fix: weight groups repeat (`g % wgroups`).
+     After: every primitive within f16-input precision (≈2e-4), prefill vs decode KL 0 for 0–8 layers.
+  2. 4,096 tokens: illegal address in `qsa_select_rows` (compute-sanitizer). The top-k threshold search
+     computed `hi - lo + 1` in 32 bits — 0 on the first step — so it never moved, every block was selected and the
+     selection overran its buffer. **The decode kernel `qsa_select` had the same bug**: decode past 2,048 tokens
+     (QSA sparse) was wrong too; it had only been run on ≤ 1,025 tokens. Fix: 64-bit midpoint, both kernels.
+- **Result:** prefill fidelity vs BF16 on short cases 0.0408 (decode 0.0405). wiki2_r0 (2,103 tokens, crosses
+  the QSA budget): decode 0.1051, prefill 0.1123; past position 2,048 both ≈ 0.09 (sparse path consistent).
+  Prefill speed: 2,103 tokens 190 t/s, 4,096 tokens 212 t/s (U=1024; U=2048 runs out of memory) vs 44 t/s token
+  by token. M0 wants ≥ 500.
+- **Finding (oracle):** prefill and decode drift apart with depth (no single bad layer; KL 2e-4 at 18 layers,
+  7e-3 at 48 on 512 tokens) and in bursts at specific positions (near-tie routing flips that the recurrent state
+  carries forward). A dense GEMM with f32 activations matches the decode path to 1e-6 per op yet scores *worse*
+  vs BF16 on wiki2_r0 (0.143 vs 0.112) — a single long case is too noisy to rank numerically close variants.
+  Comparisons need the 10 wiki2 cases at least (running).
+- **Commits:** 0c5f… (debug limit), selftest, RMSNorm fix, QSA fix, dense f32 toggle.

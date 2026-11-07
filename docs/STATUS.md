@@ -7,7 +7,7 @@
 
 ## Now
 
-- **VENE track (Flash Next, CUDA): blocked, VENE unreachable.** Written and waiting to be tested: CUDA-graph decode step, batched prefill engine, OpenAI server + `bespoke serve`.
+- **VENE track (Flash Next, CUDA): VENE is back (power-cycled ~07:50).** Strata stopped again (user unit). CUDA graph decode verified (+8%, bit-identical). Batched prefill had two bugs, both fixed (row RMSNorm weight indexing; QSA top-k threshold overflow, which **also broke decode past 2,048 tokens**). Prefill ~190–210 t/s on 2–4k tokens, fidelity on par with decode. Next: prefill speed (M0: ≥ 500), server, W1–W5. cuda LOG L-005.
 - **cherry/aux1 track (Sage A1.5, Vulkan): usable on cherry's RX 6900 XT.** `bespoke vk-serve`: OpenAI chat with thinking, tool calls, streaming, multi-turn prefix reuse.
   - **Decode ~124 t/s** (12 prompts × 192 tokens, median; ~85–90 t/s in the server at ~3k context). **Prefill 650–750 t/s** on 2–3k-token prompts.
   - Fidelity vs our CPU reference: KL 1e-5 on short cases; at 2k context prefill KL 3.5e-4, decode path 2.1e-3 (f16 x in the decode gemv: a fidelity toggle to measure).
@@ -33,6 +33,8 @@
 3. Whenever VENE is back: push, build, test graph + prefill + server, then W1–W5.
 
 ## Requests to the owner
+
+- **`/mnt/chonker` (NTFS via ntfs-3g) took damage from the hard power-off.** One file written during the hang (`projects/bespoke/.../flashnext.cu`) read back as an I/O error; I replaced it from git. Other files written around 03:00 on 2026-11-07 may be affected too. When convenient: `chkdsk /f` from Windows, or `ntfsfix` (limited). Not urgent for Bespoke: its repo is intact (`git fsck` clean) and mirrored on cherry.
 
 - **VENE is unresponsive (since ~2026-11-07 03:00):** pings answer, SSH times out at the banner. Cause: two engine processes pinned ~51 GB each (one was a hung `sudo -n ncu` wrapper). If it doesn't recover on its own it needs a **power cycle**. The engine now refuses to pin when MemAvailable is too low, so this can't recur from a second engine. Until it's back, commits accumulate on cherry and get pushed when it returns.
 
