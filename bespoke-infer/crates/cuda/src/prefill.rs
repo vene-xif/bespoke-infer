@@ -469,6 +469,7 @@ impl<'a> Engine<'a> {
                 std::ptr::copy_nonoverlapping(prm.as_ptr(), self.prm_m_host.add(r * 8), 8);
             }
         }
+        self.spec_buffers()?;
         let first_dense = p0 + 1 <= c.indexer_budget;
         let last_dense = p0 + t <= c.indexer_budget;
         let graphs_on = std::env::var("BESPOKE_GRAPH").as_deref() != Ok("0") && first_dense == last_dense;
@@ -486,9 +487,94 @@ impl<'a> Engine<'a> {
             self.step_body_multi(t, p0)?;
         }
         self.pos += t;
+        self.spec_last = (p0, t);
         let lg = s.clone_dtoh(&self.logits_m_dev.slice(0..t * c.vocab_size))?;
         self.cache_update_main()?;
         Ok(lg.chunks(c.vocab_size).map(|r| r.to_vec()).collect())
+    }
+
+    /// Allocate the rollback buffers once (outside graph capture).
+    fn spec_buffers(&mut self) -> Result<()> {
+        if self.spec_snap.is_some() {
+            return Ok(());
+        }
+        let c = self.cfg.clone();
+        let s = self.gpu.stream.clone();
+        let n: usize = self.state_bufs().iter().map(|b| b.len()).sum();
+        self.spec_snap = Some(s.alloc_zeros::<f32>(n)?);
+        self.spec_ple_hs = Some(s.alloc_zeros::<f32>(8 * c.hc_count * c.hidden_size)?);
+        let (nk, nv) = (c.linear_num_key_heads, c.linear_num_value_heads);
+        let nq = 2 * nk * c.linear_key_head_dim + nv * c.linear_value_head_dim;
+        let nz = nv * c.linear_value_head_dim;
+        for l in 0..c.num_hidden_layers {
+            if c.layer_types[l] != "full_attention" {
+                self.spec_gdn_in.insert(l, s.alloc_zeros::<f32>(8 * (nq + nz + 2 * nv))?);
+            }
+        }
+        Ok(())
+    }
+
+    /// Keep only the first `keep` rows of the last step_multi2: restore the recurrent state from before it and
+    /// replay the kept rows through the GDN / PLE recurrences (no weights). Attention KV beyond is overwritten later.
+    pub fn spec_rollback(&mut self, keep: usize) -> Result<()> {
+        let (p0, t) = self.spec_last;
+        ensure!(self.pos == p0 + t && keep >= 1 && keep <= t, "spec_rollback: no matching step_multi2");
+        if keep == t {
+            return Ok(());
+        }
+        let c = self.cfg.clone();
+        let (h, hc) = (c.hidden_size, c.hc_count);
+        let row = hc * h;
+        let s = self.gpu.stream.clone();
+        use cudarc::driver::DevicePtr;
+        {
+            let snap = self.spec_snap.take().unwrap();
+            let mut off = 0usize;
+            let ptrs: Vec<(u64, usize)> = self.state_bufs().iter().map(|b| (b.device_ptr(&s).0, b.len())).collect();
+            for (dp, n) in ptrs {
+                let src = snap.device_ptr(&s).0 + (off * 4) as u64;
+                let r = unsafe { cudarc::driver::sys::cuMemcpyDtoDAsync_v2(dp, src, n * 4, s.cu_stream()) };
+                ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "restore: {r:?}");
+                off += n;
+            }
+            self.spec_snap = Some(snap);
+        }
+        let (nk, nv) = (c.linear_num_key_heads, c.linear_num_value_heads);
+        let nq = 2 * nk * c.linear_key_head_dim + nv * c.linear_value_head_dim;
+        let nz = nv * c.linear_value_head_dim;
+        let nb = nv;
+        for l in 0..c.num_hidden_layers {
+            if c.ple_layer_ids.contains(&(l + 1)) {
+                let ph = self.spec_ple_hs.take().unwrap();
+                for r in 0..keep {
+                    let mut hr = tmp::<f32>(&s, row)?;
+                    s.memcpy_dtod(&ph.slice(r * row..(r + 1) * row), &mut hr)?;
+                    let mut ng = tmp::<f32>(&s, c.ple_embed_dim)?;
+                    s.memcpy_dtod(&self.ng_m_dev.slice(r * c.ple_embed_dim..(r + 1) * c.ple_embed_dim), &mut ng)?;
+                    self.ple_core(l, &mut hr, &ng)?;
+                }
+                self.spec_ple_hs = Some(ph);
+            }
+            if c.layer_types[l] != "full_attention" {
+                let gi = self.spec_gdn_in.remove(&l).unwrap();
+                let (oz, oa, ob) = (8 * nq, 8 * nq + 8 * nz, 8 * nq + 8 * nz + 8 * nb);
+                for r in 0..keep {
+                    let _ = self.gdn_core(
+                        l,
+                        &gi.slice(r * nq..(r + 1) * nq),
+                        &gi.slice(oz + r * nz..oz + (r + 1) * nz),
+                        &gi.slice(oa + r * nb..oa + (r + 1) * nb),
+                        &gi.slice(ob + r * nb..ob + (r + 1) * nb),
+                    )?;
+                }
+                self.spec_gdn_in.insert(l, gi);
+            }
+        }
+        // The kept rows' last hidden state is the MTP input.
+        s.memcpy_dtod(&self.hs_m_dev.slice((keep - 1) * row..keep * row), &mut self.last_hs)?;
+        self.pos = p0 + keep;
+        self.spec_last = (p0, keep);
+        Ok(())
     }
 
     fn step_body_multi(&mut self, t: usize, p0: usize) -> Result<()> {
@@ -506,11 +592,30 @@ impl<'a> Engine<'a> {
         cp(self.emb_m_dev.device_ptr(&s).0, self.emb_m_host as *const _, t * row * 4)?;
         cp(self.ng_m_dev.device_ptr(&s).0, self.ng_m_host as *const _, t * c.ple_embed_dim * 4)?;
         s.memset_zeros(&mut self.stage_ctr)?;
+        // Recurrent state before this step (for speculation rollback).
+        {
+            let mut snap = self.spec_snap.take().unwrap();
+            let mut off = 0usize;
+            let ptrs: Vec<(u64, usize)> = self.state_bufs().iter().map(|b| (b.device_ptr(&s).0, b.len())).collect();
+            for (dp, n) in ptrs {
+                let dst = snap.device_ptr(&s).0 + (off * 4) as u64;
+                let r = unsafe { cudarc::driver::sys::cuMemcpyDtoDAsync_v2(dst, dp, n * 4, s.cu_stream()) };
+                ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "snapshot: {r:?}");
+                off += n;
+            }
+            let _ = &mut snap;
+            self.spec_snap = Some(snap);
+        }
         let mut hs = tmp::<f32>(&s, t * row)?;
         s.memcpy_dtod(&self.emb_m_dev.slice(0..t * row), &mut hs)?;
         let prm_base = self.prm_m_dev.device_ptr(&s).0;
         for l in 0..crate::flashnext::debug_layers(c.num_hidden_layers) {
             if c.ple_layer_ids.contains(&(l + 1)) {
+                {
+                    let mut ph = self.spec_ple_hs.take().unwrap();
+                    s.memcpy_dtod(&hs, &mut ph.slice_mut(0..t * row))?;
+                    self.spec_ple_hs = Some(ph);
+                }
                 for r in 0..t {
                     let mut hr = tmp::<f32>(&s, row)?;
                     s.memcpy_dtod(&hs.slice(r * row..(r + 1) * row), &mut hr)?;
@@ -551,6 +656,15 @@ impl<'a> Engine<'a> {
                 let bb = self.gemv_t(&format!("{p}.in_proj_b.weight"), &mixed, t)?;
                 let a = self.gemv_t(&format!("{p}.in_proj_a.weight"), &mixed, t)?;
                 let (nq, nz, nb) = (qkv.len() / t, z.len() / t, bb.len() / t);
+                {
+                    let mut gi = self.spec_gdn_in.remove(&l).unwrap();
+                    let (oz, oa, ob) = (8 * nq, 8 * nq + 8 * nz, 8 * nq + 8 * nz + 8 * nb);
+                    s.memcpy_dtod(&qkv, &mut gi.slice_mut(0..t * nq))?;
+                    s.memcpy_dtod(&z, &mut gi.slice_mut(oz..oz + t * nz))?;
+                    s.memcpy_dtod(&a, &mut gi.slice_mut(oa..oa + t * nb))?;
+                    s.memcpy_dtod(&bb, &mut gi.slice_mut(ob..ob + t * nb))?;
+                    self.spec_gdn_in.insert(l, gi);
+                }
                 let mut outs = tmp::<f32>(&s, t * nz)?;
                 for r in 0..t {
                     let o = self.gdn_core(

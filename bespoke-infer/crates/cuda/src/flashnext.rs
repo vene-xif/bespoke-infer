@@ -501,6 +501,12 @@ pub struct Engine<'a> {
     pub(crate) logits_m_dev: CudaSlice<f32>,
     pub(crate) hs_m_dev: CudaSlice<f32>,
     pub(crate) graphs_m: HashMap<(usize, usize), cudarc::driver::CudaGraph>,
+    /// Speculation rollback: recurrent state before the last step_multi2 (device copy), that step's per-row GDN
+    /// inputs per layer ([qkv | z | a | b] at 8-row capacity) and PLE inputs (hidden rows), its start and length.
+    pub(crate) spec_snap: Option<CudaSlice<f32>>,
+    pub(crate) spec_gdn_in: HashMap<usize, CudaSlice<f32>>,
+    pub(crate) spec_ple_hs: Option<CudaSlice<f32>>,
+    pub(crate) spec_last: (usize, usize),
     /// Captured decode steps: [dense attention, QSA attention].
     graphs: [Option<cudarc::driver::CudaGraph>; 2],
     pub(crate) layers: Vec<LayerState>,
@@ -573,7 +579,7 @@ impl<'a> Engine<'a> {
     }
 
     /// Device buffers holding recurrent state (GDN conv + S per linear-attention layer, PLE history).
-    fn state_bufs(&mut self) -> Vec<&mut CudaSlice<f32>> {
+    pub(crate) fn state_bufs(&mut self) -> Vec<&mut CudaSlice<f32>> {
         let mut v: Vec<&mut CudaSlice<f32>> = vec![];
         for st in &mut self.layers {
             if let Some(b) = st.conv.as_mut() {
@@ -851,6 +857,10 @@ impl<'a> Engine<'a> {
             logits_m_dev,
             hs_m_dev,
             graphs_m: HashMap::new(),
+            spec_snap: None,
+            spec_gdn_in: HashMap::new(),
+            spec_ple_hs: None,
+            spec_last: (0, 0),
             graphs: [None, None],
             prefill_k: Some(crate::prefill::PrefillKernels::load(&gpu.ctx)?),
             pf_want: None,
@@ -1362,13 +1372,20 @@ impl<'a> Engine<'a> {
     /// MTP draft after a decode step: from the step's final hidden state and the next token (the one just sampled,
     /// at position pos), logits for the token after it. The MTP layer appends its own K/V at the step's position.
     pub fn mtp_step(&mut self, next_token: u32) -> Result<Vec<f32>> {
+        self.mtp_step_off(next_token, 0)
+    }
+
+    /// MTP draft at position pos - 1 + `offset` (offset > 0: chained drafts — each call leaves the MTP layer's
+    /// output hidden state in `last_hs` for the next one).
+    pub fn mtp_step_off(&mut self, next_token: u32, offset: usize) -> Result<Vec<f32>> {
         let c = self.cfg.clone();
         let lm = c.num_hidden_layers;
         ensure!(self.layers.len() > lm, "MTP layer not loaded (BESPOKE_MTP=1)");
         ensure!(self.pos > 0, "MTP needs a decode step first");
         let (h, hc) = (c.hidden_size, c.hc_count);
         let s = self.gpu.stream.clone();
-        let p = self.pos - 1;
+        let p = self.pos - 1 + offset;
+        ensure!(p < self.max_ctx, "context full");
         // Per-position scalars for the MTP layer's attention (same rules as the step at p).
         let ratio = c.indexer_compress_ratio;
         let n_vis = p + 1;
@@ -1410,6 +1427,7 @@ impl<'a> Engine<'a> {
             let (mixed, inj) = self.gated_residual("mtp.layers.0.mlp_hyper_connection", &rs, true)?;
             let out = self.moe(lm, &mixed)?;
             self.inject(&mut rs, &out, inj.as_ref().unwrap())?;
+            s.memcpy_dtod(&rs, &mut self.last_hs)?;
             let (mixed, _) = self.gated_residual("mtp.hyper_connection_mixer", &rs, false)?;
             let lg = self.lin("lm_head", &mixed)?;
             Ok(s.clone_dtoh(&lg)?)

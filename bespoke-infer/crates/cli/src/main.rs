@@ -115,6 +115,30 @@ enum Cmd {
         #[arg(long, default_value_t = 256)]
         n: usize,
     },
+    /// Greedy speculative decoding (MTP drafts, step_multi2 verify, rollback) vs plain greedy decoding: outputs must
+    /// match token for token; reports speed and acceptance (needs `--features cuda`, BESPOKE_MTP=1).
+    #[cfg(feature = "cuda")]
+    GpuSpecEval {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        ngram: PathBuf,
+        #[arg(long)]
+        inputs: PathBuf,
+        #[arg(long)]
+        case: String,
+        /// Prompt length taken from the case.
+        #[arg(long, default_value_t = 512)]
+        prompt: usize,
+        #[arg(long, default_value_t = 256)]
+        n: usize,
+        /// Max drafts per round (T = k + 1 <= 4 keeps the verify bit-identical).
+        #[arg(long, default_value_t = 3)]
+        k: usize,
+        /// Draft only while the MTP's top probability is at least this.
+        #[arg(long, default_value_t = 0.5)]
+        pmin: f32,
+    },
     /// Prefill primitives vs the decode path on random rows (needs `--features cuda`).
     #[cfg(feature = "cuda")]
     GpuSelftest {
@@ -512,6 +536,103 @@ fn main() -> Result<()> {
                         let ps = eng.pred_stats;
                         println!("depth {d}: {:.1} ms/token ({:.1} t/s), cache hit rate {:.1} %, misses/token {:.1}; next-layer prediction recall {:.3}, of misses {:.3}; experts per layer over 5 tokens {:.1} / 50", dt * 1e3, 1.0 / dt, 100.0 * dh as f64 / (dh + dm).max(1) as f64, dm as f64 / n as f64, ps[0] as f64 / ps[1].max(1) as f64, ps[2] as f64 / ps[3].max(1) as f64, eng.union_stats[0] as f64 / eng.union_stats[1].max(1) as f64);
                     }
+                }
+            }
+            Ok(())
+        }
+        #[cfg(feature = "cuda")]
+        Cmd::GpuSpecEval { model, ngram, inputs, case, prompt, n, k, pmin } => {
+            use bespoke_model::flashnext::{ngram_rows_at, Config, NgramTable};
+            let ck = bespoke_model::Checkpoint::open(&model)?;
+            let cfg = Config::load(&model)?;
+            let gpu = bespoke_cuda::Gpu::new(0)?;
+            let store = bespoke_cuda::flashnext::ExpertStore::build(&ck, &cfg)?;
+            let inputs = Inputs::open(&inputs)?;
+            let c = inputs.cases.get(&case).ok_or_else(|| anyhow::anyhow!("case {case} not in inputs"))?;
+            let p_len = prompt.min(c.token_ids.len());
+            let ptoks = c.token_ids[..p_len].to_vec();
+            let mut eng = bespoke_cuda::flashnext::Engine::new(&gpu, &ck, &store, cfg.clone(), NgramTable::open(&ngram)?, p_len + n + 16, usize::MAX)?;
+            let argmax = |l: &[f32]| l.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |b, (i, &v)| if v > b.1 { (i, v) } else { b }).0 as u32;
+            let topp = |l: &[f32]| { let m = l.iter().cloned().fold(f32::NEG_INFINITY, f32::max); let z: f32 = l.iter().map(|v| (v - m).exp()).sum(); 1.0 / z };
+            let rows_for = |eng: &bespoke_cuda::flashnext::Engine, toks: &[u32], from: usize| -> Vec<Vec<u64>> {
+                (from..toks.len()).map(|i| ngram_rows_at(&cfg, &eng.ngram, toks, i)).collect()
+            };
+            for pass in 0..2 {
+                // Plain greedy.
+                eng.reset()?;
+                let r = rows_for(&eng, &ptoks, 0);
+                let lg = eng.prefill(&ptoks, &r)?;
+                let mut toks = ptoks.clone();
+                let mut x = argmax(&lg);
+                let mut plain = vec![x];
+                let t0 = std::time::Instant::now();
+                while plain.len() < n {
+                    toks.push(x);
+                    let r = ngram_rows_at(&cfg, &eng.ngram, &toks, toks.len() - 1);
+                    x = argmax(&eng.step(*toks.last().unwrap(), &r)?);
+                    plain.push(x);
+                }
+                let t_plain = t0.elapsed().as_secs_f64();
+                // Speculative greedy.
+                eng.reset()?;
+                let r = rows_for(&eng, &ptoks, 0);
+                let lg = eng.prefill(&ptoks, &r)?;
+                let mut toks = ptoks.clone();
+                let mut x = argmax(&lg);
+                let mut out = vec![x];
+                let mut drafts: Vec<u32> = vec![];
+                let (mut n_draft, mut n_acc, mut rounds) = (0usize, 0usize, 0usize);
+                let t1 = std::time::Instant::now();
+                while out.len() < n {
+                    rounds += 1;
+                    let base = toks.len();
+                    let mut rowtoks = vec![x];
+                    rowtoks.extend(&drafts);
+                    let mut all = toks.clone();
+                    all.extend(&rowtoks);
+                    let r = rows_for(&eng, &all, base);
+                    let ls = if rowtoks.len() == 1 { vec![eng.step(x, &r[0])?] } else { eng.step_multi2(&rowtoks, &r)? };
+                    let mut a = 1;
+                    let mut next = argmax(&ls[0]);
+                    for (j, &d) in drafts.iter().enumerate() {
+                        if next != d {
+                            break;
+                        }
+                        out.push(d);
+                        n_acc += 1;
+                        a += 1;
+                        next = argmax(&ls[j + 1]);
+                    }
+                    if rowtoks.len() > 1 {
+                        eng.spec_rollback(a)?;
+                    }
+                    toks.extend(&rowtoks[..a]);
+                    out.push(next);
+                    x = next;
+                    // Next drafts: chained MTP from the last kept row's hidden state and x.
+                    drafts.clear();
+                    let mut prev = x;
+                    for i in 0..k {
+                        let ml = eng.mtp_step_off(prev, i)?;
+                        if topp(&ml) < pmin {
+                            break;
+                        }
+                        prev = argmax(&ml);
+                        drafts.push(prev);
+                    }
+                    n_draft += drafts.len();
+                }
+                out.truncate(n);
+                let t_spec = t1.elapsed().as_secs_f64();
+                if pass == 1 {
+                    let same = out.iter().zip(&plain).take_while(|(a, b)| a == b).count();
+                    println!(
+                        "plain {:.1} t/s, speculative {:.1} t/s ({:.2}x); {rounds} rounds, {n_draft} drafts, {n_acc} accepted ({:.2}); identical prefix {same}/{n}",
+                        n as f64 / t_plain,
+                        n as f64 / t_spec,
+                        t_plain / t_spec,
+                        n_acc as f64 / n_draft.max(1) as f64
+                    );
                 }
             }
             Ok(())
