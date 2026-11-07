@@ -2598,3 +2598,40 @@ pub fn gemv_probe(gpu: &Gpu, lin: &Linear, kernel: &str, iters: usize, threads: 
     s.synchronize()?;
     Ok((full, t0.elapsed().as_secs_f64() * 1e6 / iters as f64))
 }
+
+/// Batched v11 probe: `lins` (equal shapes, e.g. several experts of a layer) in one launch, T rows each, like the MoE.
+/// Returns µs per launch of the GEMV alone and the split count used.
+pub fn gemv11_batch_probe(gpu: &Gpu, lins: &[Linear], iters: usize, t: usize, splits: usize) -> Result<(f64, usize)> {
+    let s = gpu.stream.clone();
+    let module = gpu.ctx.load_module(Ptx::from_binary(cubins::FLASHNEXT.to_vec()))?;
+    let (rot_xb, gemv) = (module.load_function("rot_in_xb")?, module.load_function("batch_gemv11")?);
+    let devs: Vec<Exl3Dev> = lins.iter().map(|l| upload_exl3(gpu, l)).collect::<Result<_>>()?;
+    let descs: Vec<Desc> = devs.iter().map(|d| desc_of(gpu, d)).collect();
+    let desc = s.clone_htod(&desc_bytes(&descs))?;
+    let (k, n, count) = (devs[0].k, devs[0].n, devs.len());
+    let x = s.clone_htod(&vec![0.01f32; k * t])?;
+    let mut xb = s.alloc_zeros::<u32>(count * t * k / 2)?;
+    let mut part = s.alloc_zeros::<f32>(count * t * splits * n)?;
+    let (ki, sp, ph, ti, one, zero, ni) = (k as i32, splits as i32, -1i32, t as i32, 1i32, 0i32, n as i32);
+    {
+        let mut b = s.launch_builder(&rot_xb);
+        b.arg(&desc).arg(&x).arg(&ki).arg(&zero).arg(&one).arg(&mut xb).arg(&ph).arg(&ti);
+        unsafe { b.launch(LaunchConfig { grid_dim: ((k / 128) as u32, (count * t) as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 })? };
+    }
+    let mut g = || -> Result<()> {
+        let mut b = s.launch_builder(&gemv);
+        b.arg(&desc).arg(&xb).arg(&mut part).arg(&ni).arg(&sp).arg(&ph).arg(&ti);
+        unsafe { b.launch(LaunchConfig { grid_dim: ((n / 16) as u32, count as u32, splits as u32), block_dim: (128, 1, 1), shared_mem_bytes: 0 })? };
+        Ok(())
+    };
+    for _ in 0..5 {
+        g()?;
+    }
+    s.synchronize()?;
+    let t0 = std::time::Instant::now();
+    for _ in 0..iters {
+        g()?;
+    }
+    s.synchronize()?;
+    Ok((t0.elapsed().as_secs_f64() * 1e6 / iters as f64, splits))
+}

@@ -735,6 +735,17 @@ fn main() -> Result<()> {
         Cmd::CudaGemvProbe { model, tensor, kernel, iters, threads } => {
             let ck = bespoke_model::Checkpoint::open(&model)?;
             let gpu = bespoke_cuda::Gpu::new(0)?;
+            if tensor.contains(',') {
+                // Batched v11 (MoE-like): T from BESPOKE_PROBE_T, splits from BESPOKE_PROBE_SPLITS.
+                let lins: Vec<_> = tensor.split(',').map(|t| ck.exl3(t)).collect::<Result<_, _>>()?;
+                let bytes: usize = lins.iter().map(|l| l.trellis.len() * 2).sum();
+                let t: usize = std::env::var("BESPOKE_PROBE_T").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+                let sp: usize = std::env::var("BESPOKE_PROBE_SPLITS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+                let (us, _) = bespoke_cuda::flashnext::gemv11_batch_probe(&gpu, &lins, iters, t, sp)?;
+                println!("{} matrices [{}x{}] T={t} splits={sp}: {us:.1} us ({:.0} GB/s)", lins.len(), lins[0].in_features, lins[0].out_features,
+                         bytes as f64 / us / 1e3);
+                return Ok(());
+            }
             let lin = ck.exl3(&tensor)?;
             let bytes = lin.trellis.len() * 2;
             let (us, g) = bespoke_cuda::flashnext::gemv_probe(&gpu, &lin, &kernel, iters, threads)?;
