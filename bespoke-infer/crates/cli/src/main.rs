@@ -666,8 +666,9 @@ fn main() -> Result<()> {
             let gpu = bespoke_cuda::Gpu::new(0)?;
             let lin = ck.exl3(&tensor)?;
             let bytes = lin.trellis.len() * 2;
-            let us = bespoke_cuda::flashnext::gemv_probe(&gpu, &lin, &kernel, iters, threads)?;
-            println!("{tensor} [{}x{}] {kernel}: {us:.1} us, {:.0} GB/s", lin.in_features, lin.out_features, bytes as f64 / us / 1e3);
+            let (us, g) = bespoke_cuda::flashnext::gemv_probe(&gpu, &lin, &kernel, iters, threads)?;
+            println!("{tensor} [{}x{}] {kernel}: {us:.1} us ({:.0} GB/s); gemv alone {g:.1} us ({:.0} GB/s)", lin.in_features, lin.out_features,
+                     bytes as f64 / us / 1e3, bytes as f64 / g / 1e3);
             Ok(())
         }
         #[cfg(feature = "cuda")]
