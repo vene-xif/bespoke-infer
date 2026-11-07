@@ -371,6 +371,8 @@ struct Kernels {
     b_gemv: CudaFunction,
     b_rot_out: CudaFunction,
     b_gemv_rows: CudaFunction,
+    /// Compile-time-T instantiations (index T - 1).
+    b_gemv_rows_t: Vec<CudaFunction>,
     gemv_vt: CudaFunction,
     moe_swiglu: CudaFunction,
     moe_combine: CudaFunction,
@@ -579,6 +581,7 @@ impl<'a> Engine<'a> {
             b_gemv: f(if std::env::var("BESPOKE_GEMV").as_deref() == Ok("3") { "batch_gemv3" } else { "batch_gemv4" })?,
             b_rot_out: f("batch_rot_out")?,
             b_gemv_rows: f("batch_gemv4_rows")?,
+            b_gemv_rows_t: (1..=8).map(|n| f(&format!("batch_gemv4_rows_{n}"))).collect::<std::result::Result<Vec<_>, _>>()?,
             gemv_vt: f("gemv_rows_vt")?,
             moe_swiglu: f("moe_swiglu")?,
             moe_combine: f("moe_combine")?,
@@ -865,6 +868,9 @@ impl<'a> Engine<'a> {
     /// y[r] = W · x[r] for T <= 8 rows of x ([T][k]): weights read and decoded once for all rows.
     pub(crate) fn lin_rows(&self, name: &str, x: &CudaSlice<f32>, t: usize) -> Result<CudaSlice<f32>> {
         ensure!((1..=8).contains(&t), "lin_rows: 1..=8 rows, got {t}");
+        if t == 1 {
+            return self.lin(name, x);
+        }
         let s = &self.gpu.stream;
         let lin = self.exl3.get(name).ok_or_else(|| anyhow!("exl3 {name} not loaded"))?;
         let (k, n) = (lin.k, lin.n);
@@ -888,9 +894,9 @@ impl<'a> Engine<'a> {
         let span = tiles_k.div_ceil(splits) * 16;
         let mut part = tmp::<f32>(s, t * splits * n)?;
         {
-            let (xs, ni, sp, ti) = (k as i32, n as i32, splits as i32, t as i32);
-            let mut b = s.launch_builder(&self.k.b_gemv_rows);
-            b.arg(&repv).arg(&xr).arg(&xs).arg(&mut part).arg(&ni).arg(&sp).arg(&ti);
+            let (xs, ni, sp) = (k as i32, n as i32, splits as i32);
+            let mut b = s.launch_builder(&self.k.b_gemv_rows_t[t - 1]);
+            b.arg(&repv).arg(&xr).arg(&xs).arg(&mut part).arg(&ni).arg(&sp);
             let cfg = LaunchConfig { grid_dim: ((n / 16) as u32, 1, splits as u32), block_dim: (128, 1, 1), shared_mem_bytes: (t * span * 4) as u32 };
             unsafe { b.launch(cfg)? };
         }
