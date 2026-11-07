@@ -464,6 +464,10 @@ impl<'a> Engine<'a> {
         self.gated_residual(p, hs, combine)
     }
 
+    pub(crate) fn gemv_pub(&self, name: &str, x: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
+        self.gemv(name, x)
+    }
+
     pub(crate) fn lin_pub(&self, name: &str, x: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
         self.lin(name, x)
     }

@@ -182,6 +182,77 @@ impl<'a> Engine<'a> {
 
     /// Prefill `tokens` (row i's n-gram table ids in `ngram_ids[i]`) in ubatches; returns the logits after the last
     /// token. Continues from the current position (prefix already consumed).
+    /// Prefill primitives on T pseudo-random rows vs the decode path row by row: relative RMS error per check.
+    pub fn prefill_selftest(&mut self) -> Result<Vec<(String, f64)>> {
+        let c = self.cfg.clone();
+        let s = self.gpu.stream.clone();
+        let t = 5usize;
+        let rows = |n: usize| -> Vec<f32> { (0..t * n).map(|i| (((i * 7919 + 13) % 2003) as f32 / 1001.5 - 1.0) * 0.5).collect() };
+        let rel = |a: &[f32], b: &[f32]| -> f64 {
+            let (mut num, mut den) = (0f64, 0f64);
+            for (x, y) in a.iter().zip(b) {
+                num += ((x - y) as f64).powi(2);
+                den += (*y as f64).powi(2);
+            }
+            (num / den.max(1e-30)).sqrt()
+        };
+        let mut out = vec![];
+        let l0 = format!("{P}.layers.0");
+        let attn_l = c.layer_types.iter().position(|t| t == "full_attention").unwrap_or(3);
+        // EXL3 rows (head, a GDN projection, an attention projection).
+        for name in ["lm_head".to_string(), format!("{l0}.linear_attn.in_proj_qkv"), format!("{P}.layers.{attn_l}.self_attn.o_proj")] {
+            let lin = &self.exl3[&name];
+            let (k, n) = (lin.k, lin.n);
+            let x = rows(k);
+            let xd = s.clone_htod(&x)?;
+            let yb = s.clone_dtoh(&self.exl3_rows(&name, &xd, t)?)?;
+            let mut yr = vec![];
+            for r in 0..t {
+                let xr = s.clone_htod(&x[r * k..(r + 1) * k])?;
+                yr.extend(s.clone_dtoh(&self.lin_pub(&name, &xr)?)?);
+            }
+            out.push((format!("exl3_rows {name} [{k}x{n}]"), rel(&yb, &yr)));
+        }
+        // Dense rows (hyper-connection mixing weight).
+        let dn = format!("{l0}.attn_hyper_connection.input_mix_weight_down.weight");
+        {
+            let w = dget(&self.dense, &dn)?;
+            let inp = w.shape.iter().skip(1).product::<usize>();
+            let x = rows(inp);
+            let xd = s.clone_htod(&x)?;
+            let yb = s.clone_dtoh(&self.dense_rows(&dn, &xd, t)?)?;
+            let mut yr = vec![];
+            for r in 0..t {
+                let xr = s.clone_htod(&x[r * inp..(r + 1) * inp])?;
+                yr.extend(s.clone_dtoh(&self.gemv_pub(&dn, &xr)?)?);
+            }
+            out.push((format!("dense_rows {dn} {:?}", w.shape), rel(&yb, &yr)));
+        }
+        // Gated residual (final mixer, no combine; layer 0 attention HC with combine).
+        let (h, hc) = (c.hidden_size, c.hc_count);
+        for (p, combine) in [(format!("{P}.hyper_connection_mixer"), false), (format!("{l0}.attn_hyper_connection"), true)] {
+            let x = rows(hc * h);
+            let xd = s.clone_htod(&x)?;
+            let (mb, ib) = self.gated_residual_rows(&p, &xd, t, combine)?;
+            let mb = s.clone_dtoh(&mb)?;
+            let (mut mr, mut ir) = (vec![], vec![]);
+            for r in 0..t {
+                let xr = s.clone_htod(&x[r * hc * h..(r + 1) * hc * h])?;
+                let (m, i) = self.gated_residual_pub(&p, &xr, combine)?;
+                mr.extend(s.clone_dtoh(&m)?);
+                if let Some(i) = i {
+                    ir.extend(s.clone_dtoh(&i)?);
+                }
+            }
+            out.push((format!("gated_residual_rows {p} (mixed)"), rel(&mb, &mr)));
+            if let Some(ib) = ib {
+                let ib = s.clone_dtoh(&ib)?;
+                out.push((format!("gated_residual_rows {p} (inject, {} vs {})", ib.len(), ir.len()), rel(&ib, &ir)));
+            }
+        }
+        Ok(out)
+    }
+
     pub fn prefill(&mut self, tokens: &[u32], ngram_ids: &[Vec<u64>]) -> Result<Vec<f32>> {
         Ok(self.prefill_impl(tokens, ngram_ids, false)?.pop().unwrap_or_default())
     }

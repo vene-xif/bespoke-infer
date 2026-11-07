@@ -64,6 +64,14 @@ enum Cmd {
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         thinking: bool,
     },
+    /// Prefill primitives vs the decode path on random rows (needs `--features cuda`).
+    #[cfg(feature = "cuda")]
+    GpuSelftest {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        ngram: PathBuf,
+    },
     /// Run the GPU engine token by token over cases and write logit files (needs `--features cuda`).
     #[cfg(feature = "cuda")]
     GpuForward {
@@ -304,6 +312,19 @@ fn main() -> Result<()> {
         Cmd::CudaCheck { model, tensors } => cuda_check(model, tensors),
         #[cfg(feature = "cuda")]
         Cmd::Serve { model, ngram, addr, name, ctx, max_tokens, thinking } => serve(model, ngram, addr, name, ctx, max_tokens, thinking),
+        #[cfg(feature = "cuda")]
+        Cmd::GpuSelftest { model, ngram } => {
+            let ck = bespoke_model::Checkpoint::open(&model)?;
+            let cfg = bespoke_model::flashnext::Config::load(&model)?;
+            let gpu = bespoke_cuda::Gpu::new(0)?;
+            let store = bespoke_cuda::flashnext::ExpertStore::build(&ck, &cfg)?;
+            let ngt = bespoke_model::flashnext::NgramTable::open(&ngram)?;
+            let mut eng = bespoke_cuda::flashnext::Engine::new(&gpu, &ck, &store, cfg, ngt, 4096, usize::MAX)?;
+            for (name, err) in eng.prefill_selftest()? {
+                println!("{err:10.3e}  {name}");
+            }
+            Ok(())
+        }
         #[cfg(feature = "cuda")]
         Cmd::GpuForward { model, ngram, inputs, cases, out, expert_mib, prefill } => gpu_forward(model, ngram, inputs, cases, out, expert_mib, prefill),
         Cmd::Tokenize { model, text } => {
