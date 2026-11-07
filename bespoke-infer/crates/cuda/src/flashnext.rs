@@ -166,7 +166,7 @@ struct ExpertCache {
     order: std::collections::BTreeSet<(OrdF64, (usize, usize))>,
     /// reference scores of non-resident experts (history survives eviction)
     hist: HashMap<(usize, usize), f64>,
-    /// Max admissions (DMA copies) per token (BESPOKE_ADMIT, default 32).
+    /// Max admissions (DMA copies) per token (BESPOKE_ADMIT, default 64).
     admit: usize,
     pub hits: u64,
     pub misses: u64,
@@ -196,7 +196,7 @@ impl ExpertCache {
             map: HashMap::new(),
             order: Default::default(),
             hist: HashMap::new(),
-            admit: std::env::var("BESPOKE_ADMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(32),
+            admit: std::env::var("BESPOKE_ADMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(64),
             hits: 0,
             misses: 0,
         })
