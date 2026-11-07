@@ -37,7 +37,7 @@ Bespoke on vene today, through `bespoke serve` on a W1-style request (8.8k-token
 
 ## Next step
 
-1. **vene: MTP speculative decoding.** Done: MTP drafter (greedy acceptance 0.64–0.66, 2 ms per draft; cuda LOG L-007); batched verify step `step_multi` correct (KL ≤ 1e-3 vs sequential) at 40–67 ms for T = 1..5 (L-008). Open: it must get near a single step's ~20–25 ms (batched MoE, CUDA graph per T), then the speculative loop with GDN-state replay for rejected rows.
+1. **vene: decode.** Done: MTP drafter (greedy acceptance ~0.65, 2 ms; cuda LOG L-007); graph-captured batched verify `step_multi2`, bit-identical to sequential steps, single step 17.4 ms warm, +10–15 ms per extra row (L-009). The extra row is mostly per-token expert traffic, so speculation alone tops out near 1.2× (L-010). Next: expert traffic first — KV cache in f16 (frees ~0.8 GB for experts at ctx 32k), better cache policy (hit rate), expert GEMV — then the speculative loop (batched MoE, GDN replay for rejected rows).
 2. vene: decode base rate 40 → ≥ 50 (M0): expert-cache hit rate (profile-seeded placement), GEMV.
 3. vene: prefill toward Strata (~1,200 t/s): EXL3 GEMMs on tensor cores; W1–W5 against our server.
 4. aux1: GCN mat-vec (stripe-major), both cards per layer (TP/expert split), MTP — target JunkInfer's 65–70 t/s.

@@ -208,3 +208,17 @@ None.
 - **Next:** the marginal row cost (MoE per row, per-row cores) must fall to ≲ 5 ms: batched MoE over the T rows
   (one routing / staging / descriptor batch), per-row attention / GDN kernels batched into single launches.
   Also: warm decode is ~57 t/s at shallow depth — re-measure M0's decode bar on W1–W5 through the server.
+
+## L-010 · Decode attention GQA-shared; where the decode time goes
+
+- **Date:** 2026-11-07
+- **Change:** `attn_partial_gqa`: decode attention partials with one block per (kv head, 64-key chunk), K / V
+  read once for the 12 query heads (attn_partial read them 12 times). Default (BESPOKE_ATTN_GQA=0: old).
+- **Result:** design_4096 after a 3,900-token prefill: step 24.7 → 24.8 ms, step_multi2 T = 2 36.7 → 36.6 ms —
+  neutral at this depth (2,064 selected keys mostly hit L2). Expected to matter at much longer depths.
+- **Analysis (for the plan):** the MoE is per token (top-10 of 512; consecutive tokens share few experts), so a
+  verify row costs roughly a token's expert traffic (~10–15 ms with misses) and speculation only amortizes the
+  dense share (~40 % of a step here): with one MTP draft at ~0.66 acceptance the ceiling is ~1.2×. Expert
+  traffic — cache hit rate (misses go over PCIe), expert GEMV efficiency — is the larger lever before MTP pays
+  like it does for Strata.
+- **Verdict:** ADOPTED (neutral, kept for long contexts).
