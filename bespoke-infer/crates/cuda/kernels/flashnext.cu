@@ -132,7 +132,7 @@ extern "C" __global__ void had128(float* __restrict__ x, const half* __restrict_
 
 // Zero-centred RMSNorm per group: y = x / rms * (1 + w). One block per group.
 extern "C" __global__ void rmsnorm_1p_g(const float* __restrict__ x, float* __restrict__ y, const void* __restrict__ w,
-                                        int wtype, int group, float eps)
+                                        int wtype, int group, float eps, int wgroups)
 {
     int g = blockIdx.x;
     const float* xs = x + (size_t) g * group;
@@ -140,7 +140,7 @@ extern "C" __global__ void rmsnorm_1p_g(const float* __restrict__ x, float* __re
     for (int i = threadIdx.x; i < group; i += blockDim.x) ss += xs[i] * xs[i];
     ss = bsum(ss);
     float r = rsqrtf(ss / group + eps);
-    for (int i = threadIdx.x; i < group; i += blockDim.x) y[(size_t) g * group + i] = xs[i] * r * (1.f + ldw(w, wtype, (size_t) g * group + i));
+    for (int i = threadIdx.x; i < group; i += blockDim.x) y[(size_t) g * group + i] = xs[i] * r * (1.f + ldw(w, wtype, (size_t) (g % wgroups) * group + i));
 }
 
 // mixed[i] = mean_s sigmoid(up[s*h+i]) * normed[s*h+i]

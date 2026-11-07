@@ -812,9 +812,11 @@ impl<'a> Engine<'a> {
     fn rmsnorm(&self, x: &CudaSlice<f32>, w: &str, group: usize, groups: usize) -> Result<CudaSlice<f32>> {
         let w = self.d(w)?;
         let mut y = tmp::<f32>(&self.gpu.stream, group * groups)?;
+        // Weight groups: the weight covers `wgroups` groups and repeats over rows (prefill: groups = rows * wgroups).
+        let wgroups = (w.shape.iter().product::<usize>() / group).max(1) as i32;
         let (g, eps) = (group as i32, self.cfg.rms_norm_eps as f32);
         let mut b = self.gpu.stream.launch_builder(&self.k.rmsnorm);
-        b.arg(x).arg(&mut y).arg(&w.data).arg(&w.wtype).arg(&g).arg(&eps);
+        b.arg(x).arg(&mut y).arg(&w.data).arg(&w.wtype).arg(&g).arg(&eps).arg(&wgroups);
         unsafe { b.launch(grid(groups, 256, 0))? };
         Ok(y)
     }
