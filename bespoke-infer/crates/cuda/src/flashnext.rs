@@ -660,7 +660,11 @@ impl<'a> Engine<'a> {
             ple_gate: f("ple_gate")?,
             ple_conv: f("ple_conv")?,
             b_rot_in: f("batch_rot_in")?,
-            b_gemv: f(if std::env::var("BESPOKE_GEMV").as_deref() == Ok("3") { "batch_gemv3" } else { "batch_gemv4" })?,
+            b_gemv: f(match std::env::var("BESPOKE_GEMV").as_deref() {
+                Ok("3") => "batch_gemv3",
+                Ok("5") => "batch_gemv5",
+                _ => "batch_gemv4",
+            })?,
             b_rot_out: f("batch_rot_out")?,
             b_gemv_rows: f("batch_gemv4_rows")?,
             b_gemv_rows_t: (1..=8).map(|n| f(&format!("batch_gemv4_rows_{n}"))).collect::<std::result::Result<Vec<_>, _>>()?,
