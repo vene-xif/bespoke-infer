@@ -886,7 +886,8 @@ impl<'a> Engine<'a> {
                 let off = self.pf_off;
                 let want: Vec<usize> = self.pf_want.as_ref().unwrap().iter().filter(|&&p| p >= off && p < off + t).map(|&p| p - off).collect();
                 let mut all = vec![];
-                for chunk in want.chunks(ub) {
+                // Head rows in chunks of 256 (a 1,024-row chunk is ~1 GB of f32 logits).
+                for chunk in want.chunks(ub.min(256)) {
                     let mut rows_c = tmp::<f32>(&s, chunk.len() * row)?;
                     for (k, &r) in chunk.iter().enumerate() {
                         s.memcpy_dtod(&hs.slice(r * row..(r + 1) * row), &mut rows_c.slice_mut(k * row..(k + 1) * row))?;
@@ -901,7 +902,7 @@ impl<'a> Engine<'a> {
                 let mut all = Vec::with_capacity(t);
                 let mut i = 0;
                 while i < t {
-                    let n = ub.min(t - i);
+                    let n = ub.min(256).min(t - i);
                     let mut rows_c = tmp::<f32>(&s, n * row)?;
                     s.memcpy_dtod(&hs.slice(i * row..(i + n) * row), &mut rows_c)?;
                     let (mixed, _) = self.gated_residual_rows(&format!("{P}.hyper_connection_mixer"), &rows_c, n, false)?;
