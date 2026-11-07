@@ -593,3 +593,18 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
 - **Verdict:** ADOPTED.
 - **Addendum (k = 3 with speculative sampling, W1):** 2.79–2.86 tokens per round but decode 50.8–53.6 t/s (k = 2:
   55–67): the 4-row verify costs more than the extra token. Default stays k = 2.
+
+## L-037 · CPU expert compute for EXL3 — measured, deferred
+
+- **Date:** 2026-11-07
+- **Why:** W1 decode (misses), small-batch prefill (W3 deltas, W4) and Strata's design all point at computing missing
+  experts on the CPU instead of copying 2.36 MB over PCIe (~94 µs each).
+- **Built:** `bespoke_exl3::CpuGemv` (scalar; mul1 values from a 1,021-entry table indexed by the byte sum of
+  `w · MUL1_MULT`, f16-exact weights) and `bespoke cpu-gemv-bench`. Check vs the reference reconstruction: max rel diff
+  1.5e-3 (f32 accumulation order).
+- **Result (one 3.5-bit expert = gate + up + down, i5-12400F):** 3.1 ms on 1 thread (1.56 G weights/s), 2.4 ms on 6
+  (per-call thread spawning; ideal 6-core scalar ≈ 0.5 ms). PCIe staging of the same expert: ~0.094 ms.
+- **Read:** scalar CPU compute is 5× slower than PCIe per expert; even an AVX2 kernel (est. ~4×) would add at most
+  ~70 % miss throughput in parallel with PCIe, for substantial work (SIMD bit-window decode, a persistent thread
+  pool, graph host nodes for the hand-off). Strata's IQ3_S format is far cheaper to decode on a CPU.
+- **Verdict:** DEFERRED (code kept for the bench). Reopen if: an AVX2 prototype reaches ≤ 0.15 ms per expert.

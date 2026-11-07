@@ -51,6 +51,11 @@ The owner's re-baseline of Strata on the official model is in (`vene:/mnt/chonke
   (~1.6 GB more VRAM → ~700 more expert slots) plus CPU expert compute on IQ3_S. **For the owner:** reaching Strata
   +20 % on W1 decode probably needs a quant with lower-bit dense layers (frees VRAM for experts); I am not changing
   the pinned quant without you. Kernel work continues meanwhile (verify HC rows fusion, prefill attention).
+- **W3 (multi-turn, base 4k):** turn prefill 2× Strata's (63 new tokens 1.13 s vs 0.66 s; 479 new 2.40 s vs 1.00 s):
+  small batches still touch most experts, which we stream over PCIe; Strata computes low-count experts on the CPU.
+  CPU expert compute for EXL3 measured (L-037): 5× slower than PCIe per expert on this CPU — deferred.
+- **W5 (32k / 64k) not run yet:** a fresh 32k prompt means ~520K n-gram row reads through ntfs-3g (~25 s) — waiting on
+  the filesystem request above to make the run meaningful.
 - Working files on VENE live in `/mnt/chonker/bespoke-data/scratch/` (inputs, serve script, corpus shim, dumps).
 - Strata (W1): ~88–93 t/s decode, ~1,250 t/s prefill. Remaining gap mostly: verify cost (expert GEMVs at 3.5 bit are
   ~500 GB/s, unique experts per verify ~2.5× a step), draft cost 2.2 ms, prefill ~2×.
