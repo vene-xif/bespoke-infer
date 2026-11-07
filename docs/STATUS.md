@@ -7,9 +7,12 @@
 
 ## Now
 
-- **Written, waiting for VENE to test:** batched prefill engine (`crates/cuda/src/prefill.rs`, `kernels/prefill.cu`: WMMA EXL3 + dense GEMMs, GDN scan, batched attention with per-query QSA selection, grouped MoE with staged experts); OpenAI server (`crates/serve`: chat completions with streaming / `reasoning_content` / XML tool calls, completions, models, prefix reuse) and `bespoke serve`. Verified offline: chat template byte-identical to HF jinja2 on 4 cases, tokenizer identical to published ids (serve LOG L-001), parser/sampler/server unit tests.
-
-Design interview finished. M0 plan written (`docs/M0-PLAN.md`). Steps 1–2: Rust workspace, oracle verified, `cargo deny` licence check in place, EXL3 CPU decoder + checkpoint loader verified. Tune / held-out split fixed (`bespoke-infer/oracle-sets/flash-next.json`). The full reference set + XeStrata candidates (~127 GB) are downloading to `vene:/mnt/chonker/bespoke-data/refs/flash-next` in the background.
+- **VENE track (Flash Next, CUDA): blocked, VENE unreachable.** Written and waiting to be tested: CUDA-graph decode step, batched prefill engine, OpenAI server + `bespoke serve`.
+- **cherry/aux1 track (Sage A1.5, Vulkan): in progress on cherry's RX 6900 XT.**
+  - Sage CPU reference matches JunkInfer's served Sage: 94/94 greedy, top-20 KL ≤ 7e-4 (model LOG L-002).
+  - Vulkan decode engine (`crates/vulkan/src/sage.rs`) matches the CPU reference at KL 2e-5, top-1 100%.
+  - **Decode ~92–100 t/s** on 12 calibration prompts (vulkan LOG L-002/L-003): frequency-based expert placement (97–99% VRAM hits), gemv v3, register-resident GDN. Profile-driven work continues: kernel fusion, attention rewrite, router in f16.
+  - JunkInfer on aux1 (2× RX 580, TP2) does 65–70 t/s with MTP drafting, so it's the aux1 bar. Cherry's bar (2× tuned mainline llama.cpp with hot experts + q8 KV) is **not measured yet**: it needs a mainline llama.cpp build and an equivalent-bpw GGUF of Sage (see Requests).
 
 ## Latest numbers
 
@@ -25,7 +28,9 @@ Design interview finished. M0 plan written (`docs/M0-PLAN.md`). Steps 1–2: Rus
 
 ## Next step
 
-Speed toward M0 (50 t/s): CUDA graph of the decode step (host gaps ~6 ms/token), dense f16 GEMV, GDN/HC fusion. Then prefill path (batched GEMM) for the 500 t/s prefill bar.
+1. cherry: fuse the small kernels (≈4 ms/token of 10), rewrite decode attention, then prefill for Sage.
+2. Port the Vulkan engine to aux1 (GCN, wave64, 2 cards).
+3. Whenever VENE is back: push, build, test graph + prefill + server, then W1–W5.
 
 ## Requests to the owner
 
@@ -33,6 +38,7 @@ Speed toward M0 (50 t/s): CUDA graph of the decode step (host gaps ~6 ms/token),
 
 - **Permission: build and run exllamav3 on `vene` as an offline measuring tool** (M0-PLAN O3: per-layer parity dumps on our exact quant). The harness's auto-mode check blocked `git clone` + `pip install -e` of `turboderp-org/exllamav3` as external code (2026-11-06). If you want it, add a Bash permission rule for it, or run `bespoke-infer/tools/setup_exl3.sh` on VENE yourself. Meanwhile O3 is replaced by our own slow Rust CPU reference of each module (ported from the transformers / exllamav3 sources, read only), which is weaker: it shares our reading of the model.
 
+- **Cherry baseline (llama.cpp):** measuring "tuned mainline llama.cpp + hot expert cache + q8 KV" needs a mainline llama.cpp build on cherry and a ~4 bpw GGUF of Sage A1.5. Building external code was blocked once by the auto-mode check (exllamav3). If you have a llama.cpp build or a Sage GGUF already, point me to them; otherwise I'll try the build when I get to the cherry gate.
 - Re-baseline Strata 0.1.56 on the official model (`gsq-iq3s` pack): W1–W5 + KL run (owner agreed to run it).
 - ~~Reference-logit search~~ done: report on cherry `/mnt/off/30-work/2026-11_kld-reference-datasets/`, folded into DESIGN §5.1 and M0-PLAN §3.
 

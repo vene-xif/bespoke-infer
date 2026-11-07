@@ -134,8 +134,9 @@ enum Cmd {
         out: PathBuf,
         #[arg(long, default_value = "6900")]
         device: String,
-        /// VRAM budget for experts, GiB (the rest go to GTT host memory).
-        #[arg(long, default_value_t = 12.0)]
+        /// VRAM budget for experts, GiB (the rest go to GTT host memory). cherry: 12.75 leaves ~0.7 GB for the
+        /// desktop + ASR service; 13.0+ makes amdgpu spill to GTT.
+        #[arg(long, default_value_t = 12.75)]
         expert_vram_gb: f64,
         #[arg(long, default_value_t = 8192)]
         ctx: usize,
@@ -158,7 +159,7 @@ enum Cmd {
         out: PathBuf,
         #[arg(long, default_value = "6900")]
         device: String,
-        #[arg(long, default_value_t = 12.0)]
+        #[arg(long, default_value_t = 12.75)]
         expert_vram_gb: f64,
         #[arg(long)]
         expert_counts: Option<PathBuf>,

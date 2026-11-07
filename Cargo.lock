@@ -246,6 +246,7 @@ dependencies = [
  "anyhow",
  "ash",
  "bespoke-exl3",
+ "bespoke-model",
  "half",
 ]
 
