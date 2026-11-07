@@ -395,6 +395,9 @@ pub(crate) fn debug_layers(n: usize) -> usize {
 
 pub struct Engine<'a> {
     pub(crate) prefill_k: Option<crate::prefill::PrefillKernels>,
+    /// prefill_at: positions whose logits are wanted, and the current pass's offset.
+    pub(crate) pf_want: Option<Vec<usize>>,
+    pub(crate) pf_off: usize,
     pub(crate) gpu: &'a Gpu,
     /// Copy stream for staging misses (overlaps the main stream's compute of ready experts).
     pub(crate) copy: Arc<cudarc::driver::CudaStream>,
@@ -646,6 +649,8 @@ impl<'a> Engine<'a> {
             logits_dev,
             graphs: [None, None],
             prefill_k: Some(crate::prefill::PrefillKernels::load(&gpu.ctx)?),
+            pf_want: None,
+            pf_off: 0,
             gpu,
             copy: gpu.ctx.new_stream()?,
             store,

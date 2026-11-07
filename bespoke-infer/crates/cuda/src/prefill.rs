@@ -299,6 +299,14 @@ impl<'a> Engine<'a> {
         self.prefill_impl(tokens, ngram_ids, true)
     }
 
+    /// As `prefill`, but logits only at `want` (positions within `tokens`, ascending), in that order.
+    pub fn prefill_at(&mut self, tokens: &[u32], ngram_ids: &[Vec<u64>], want: &[usize]) -> Result<Vec<Vec<f32>>> {
+        self.pf_want = Some(want.to_vec());
+        let r = self.prefill_impl(tokens, ngram_ids, true);
+        self.pf_want = None;
+        r
+    }
+
     fn prefill_impl(&mut self, tokens: &[u32], ngram_ids: &[Vec<u64>], all: bool) -> Result<Vec<Vec<f32>>> {
         ensure!(!tokens.is_empty() && tokens.len() == ngram_ids.len(), "prefill: bad input");
         ensure!(self.pos + tokens.len() <= self.max_ctx, "context full");
@@ -312,6 +320,7 @@ impl<'a> Engine<'a> {
             while i < tokens.len() {
                 let t = pass.min(tokens.len() - i);
                 let last = i + t == tokens.len();
+                self.pf_off = i;
                 out.extend(self.prefill_pass(&tokens[i..i + t], &ngram_ids[i..i + t], if all { 2 } else if last { 1 } else { 0 })?);
                 i += t;
             }
@@ -398,6 +407,22 @@ impl<'a> Engine<'a> {
                 let (mixed, _) = self.gated_residual_pub(&format!("{P}.hyper_connection_mixer"), &lastc, false)?;
                 let lg = self.lin_pub("lm_head", &mixed)?;
                 Ok(vec![s.clone_dtoh(&lg)?])
+            }
+            _ if self.pf_want.is_some() => {
+                // Only the wanted rows: gather them, then mixer + head on the compact rows.
+                let off = self.pf_off;
+                let want: Vec<usize> = self.pf_want.as_ref().unwrap().iter().filter(|&&p| p >= off && p < off + t).map(|&p| p - off).collect();
+                let mut all = vec![];
+                for chunk in want.chunks(ub) {
+                    let mut rows_c = tmp::<f32>(&s, chunk.len() * row)?;
+                    for (k, &r) in chunk.iter().enumerate() {
+                        s.memcpy_dtod(&hs.slice(r * row..(r + 1) * row), &mut rows_c.slice_mut(k * row..(k + 1) * row))?;
+                    }
+                    let (mixed, _) = self.gated_residual_rows(&format!("{P}.hyper_connection_mixer"), &rows_c, chunk.len(), false)?;
+                    let lg = s.clone_dtoh(&self.exl3_rows("lm_head", &mixed, chunk.len())?)?;
+                    all.extend(lg.chunks(c.vocab_size).map(|r| r.to_vec()));
+                }
+                Ok(all)
             }
             _ => {
                 let mut all = Vec::with_capacity(t);

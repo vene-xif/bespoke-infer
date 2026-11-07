@@ -750,7 +750,12 @@ fn gpu_forward(model: PathBuf, ngram: PathBuf, inputs: PathBuf, cases: Vec<Strin
         let mut all = vec![];
         let t1 = std::time::Instant::now();
         if prefill {
-            all = eng.prefill_all(&case.token_ids, &rows)?;
+            // Logits only where scored (the head over every row would dominate the timing).
+            let got = eng.prefill_at(&case.token_ids, &rows, &positions)?;
+            all = vec![vec![]; case.token_ids.len()];
+            for (&p, l) in positions.iter().zip(got) {
+                all[p] = l;
+            }
         } else {
             for (i, &t) in case.token_ids.iter().enumerate() {
                 all.push(eng.step(t, &rows[i])?);
