@@ -1963,29 +1963,36 @@ impl<'a> Engine<'a> {
                 b.arg(&gu_v).arg(x).arg(&sr).arg(&sm).arg(&mut xr).arg(&hi).arg(&phase).arg(&ti);
                 unsafe { b.launch(rows_cfg(h, 2 * u * t))? };
             }
+            self.mark_ev("v_gu_rot_in")?;
             gemv(&gu_v, 2 * u, h, inter, &xr, &mut gpart, gsplits, phase)?;
+            self.mark_ev("v_gu_gemv")?;
             {
                 let mut b = s.launch_builder(&self.k.rot_out_rows);
                 b.arg(&gu_v).arg(&gpart).arg(&ii).arg(&gsplits).arg(&mut y).arg(&ii).arg(&phase).arg(&ti);
                 unsafe { b.launch(rows_cfg(inter, 2 * u * t))? };
             }
+            self.mark_ev("v_gu_rot_out")?;
             {
                 let mut b = s.launch_builder(&self.k.swiglu_uniq);
                 b.arg(&y).arg(&mut a).arg(&ui).arg(&ii).arg(&ti).arg(&gu_v).arg(&phase);
                 unsafe { b.launch(cfg1(u * t * inter, 256))? };
             }
+            self.mark_ev("v_swiglu")?;
             {
                 let (sr, sm) = (inter as i32, (t * inter) as i32);
                 let mut b = s.launch_builder(&self.k.rot_in_rows);
                 b.arg(&dn_v).arg(&a).arg(&sr).arg(&sm).arg(&mut ar).arg(&ii).arg(&phase).arg(&ti);
                 unsafe { b.launch(rows_cfg(inter, u * t))? };
             }
+            self.mark_ev("v_dn_rot_in")?;
             gemv(&dn_v, u, inter, h, &ar, &mut dpart, dsplits, phase)?;
+            self.mark_ev("v_dn_gemv")?;
             {
                 let mut b = s.launch_builder(&self.k.rot_out_rows);
                 b.arg(&dn_v).arg(&dpart).arg(&hi).arg(&dsplits).arg(&mut yd).arg(&hi).arg(&phase).arg(&ti);
                 unsafe { b.launch(rows_cfg(h, u * t))? };
             }
+            self.mark_ev("v_dn_rot_out")?;
         }
         self.mark_ev("u_p1")?;
         let g = self.gemv_t(&format!("{p}.shared_expert_gate.weight"), x, t)?;
