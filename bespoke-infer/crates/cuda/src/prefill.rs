@@ -219,6 +219,10 @@ impl<'a> Engine<'a> {
     }
 
     fn gated_residual_rows(&self, p: &str, hs: &CudaSlice<f32>, t: usize, combine: bool) -> Result<(CudaSlice<f32>, Option<CudaSlice<f32>>)> {
+        // Verify rows: fused kernels, bit-identical per row to the single-row path (BESPOKE_HC_FUSE=0: unfused).
+        if t <= 8 && std::env::var("BESPOKE_HC_FUSE").as_deref() != Ok("0") {
+            return self.gated_residual_rows_fused(p, hs, t, combine);
+        }
         let pk = self.prefill_k.clone().expect("prefill kernels");
         let s = self.gpu.stream.clone();
         let (h, hc) = (self.cfg.hidden_size, self.cfg.hc_count);

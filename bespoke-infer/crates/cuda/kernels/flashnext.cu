@@ -3648,3 +3648,87 @@ extern "C" __global__ void dense_gemm3(const half* __restrict__ w, const float* 
         if (t0 + 1 < T) { if (v0) y[(size_t) (t0 + 1) * out + r0] = c[g][1]; if (v1) y[(size_t) (t0 + 1) * out + r1] = c[g][3]; }
     }
 }
+
+// Rows versions of hc_down_inj / hc_up_mix (verify, T <= 8): weights read once for all rows; each row's sums in the
+// order of the single-row kernels (bit-identical per row). x rows at stride `in`, outputs at stride n_down / hc / h.
+extern "C" __global__ void hc_down_inj_rows(const void* __restrict__ w_down, const void* __restrict__ w_inj, int wtype,
+                                            const float* __restrict__ x, float* __restrict__ down, float* __restrict__ inj,
+                                            int in, int n_down, int n_inj, float div, int T)
+{
+    __shared__ float red[8][32];
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    int row = blockIdx.x;
+    bool is_inj = row >= n_down;
+    const void* w = is_inj ? w_inj : w_down;
+    int r = is_inj ? row - n_down : row, out = is_inj ? n_inj : n_down;
+    int nv = in / 8;
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float wf[8];
+    for (int v = threadIdx.x; v < nv; v += blockDim.x)
+    {
+        load_w8(w, wtype, r, in, out, v, wf);
+#pragma unroll
+        for (int t = 0; t < 8; ++t)
+        {
+            if (t >= T) break;
+            const float4 xa = ((const float4*) (x + (size_t) t * in))[2 * v], xb = ((const float4*) (x + (size_t) t * in))[2 * v + 1];
+            acc[t] += wf[0] * xa.x + wf[1] * xa.y + wf[2] * xa.z + wf[3] * xa.w + wf[4] * xb.x + wf[5] * xb.y + wf[6] * xb.z + wf[7] * xb.w;
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < 8; ++t)
+    {
+        if (t >= T) break;
+        float a = acc[t];
+        for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffff, a, o);
+        if (lane == 0) red[t][warp] = a;
+    }
+    __syncthreads();
+    if (threadIdx.x < T)
+    {
+        int t = threadIdx.x;
+        float s = 0.f;
+        for (int i = 0; i < nw; ++i) s += red[t][i];
+        if (is_inj) inj[t * n_inj + r] = s;
+        else down[t * n_down + r] = silu_(s / div);
+    }
+}
+
+extern "C" __global__ void hc_up_mix_rows(const void* __restrict__ w, int wtype, const float* __restrict__ a, const float* __restrict__ normed,
+                                          float* __restrict__ mixed, int in, int h, int hc, int T)
+{
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    int i = blockIdx.x * nw + warp;
+    if (i >= h) return;
+    int nv = in / 8, out = h * hc;
+    float m[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float wf[8];
+    for (int s = 0; s < hc; ++s)
+    {
+        int row = s * h + i;
+        float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        for (int v = lane; v < nv; v += 32)
+        {
+            load_w8(w, wtype, row, in, out, v, wf);
+#pragma unroll
+            for (int t = 0; t < 8; ++t)
+            {
+                if (t >= T) break;
+                const float4 xa = ((const float4*) (a + (size_t) t * in))[2 * v], xb = ((const float4*) (a + (size_t) t * in))[2 * v + 1];
+                acc[t] += wf[0] * xa.x + wf[1] * xa.y + wf[2] * xa.z + wf[3] * xa.w + wf[4] * xb.x + wf[5] * xb.y + wf[6] * xb.z + wf[7] * xb.w;
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < 8; ++t)
+        {
+            if (t >= T) break;
+            float v = acc[t];
+            for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffff, v, o);
+            m[t] += sigm(v) * normed[(size_t) t * out + row];
+        }
+    }
+    if (lane == 0)
+#pragma unroll
+        for (int t = 0; t < 8; ++t)
+            if (t < T) mixed[(size_t) t * h + i] = m[t] / hc;
+}

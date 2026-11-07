@@ -444,6 +444,8 @@ struct Kernels {
     pub(crate) add_bcast: CudaFunction,
     hc_down_inj: CudaFunction,
     hc_up_mix: CudaFunction,
+    pub(crate) hc_down_inj_rows: CudaFunction,
+    pub(crate) hc_up_mix_rows: CudaFunction,
     hc_inject: CudaFunction,
     silu_div: CudaFunction,
     swiglu: CudaFunction,
@@ -672,6 +674,44 @@ impl<'a> Engine<'a> {
         self.k.add.clone()
     }
 
+    /// Fused gated residual over t <= 8 rows (verify): bit-identical per row to `gated_residual_fused`.
+    pub(crate) fn gated_residual_rows_fused(&self, p: &str, hs: &CudaSlice<f32>, t: usize, combine: bool) -> Result<(CudaSlice<f32>, Option<CudaSlice<f32>>)> {
+        let (h, hc) = (self.cfg.hidden_size, self.cfg.hc_count);
+        let s = &self.gpu.stream;
+        let normed = self.rmsnorm_t(hs, &format!("{p}.hc_norm.weight"), h, hc * t, HC_NORM_THREADS)?;
+        let wd = self.d(&format!("{p}.input_mix_weight_down.weight"))?;
+        let wu = self.d(&format!("{p}.input_mix_weight_up.weight"))?;
+        let (n_down, inp) = (wd.shape[0], wd.shape[1]);
+        let mut down = tmp::<f32>(s, t * n_down)?;
+        let mut inj = if combine { Some(tmp::<f32>(s, t * hc)?) } else { None };
+        let null = 0u64;
+        {
+            let wi = if combine { Some(self.d(&format!("{p}.block_inject_weight.weight"))?) } else { None };
+            let (ii, nd, ni, div, ti) = (inp as i32, n_down as i32, if combine { hc as i32 } else { 0 }, hc as f32, t as i32);
+            let mut b = s.launch_builder(&self.k.hc_down_inj_rows);
+            b.arg(&wd.data);
+            match wi {
+                Some(wi) => { b.arg(&wi.data); }
+                None => { b.arg(&null); }
+            }
+            b.arg(&wd.wtype).arg(&normed).arg(&mut down);
+            match inj.as_mut() {
+                Some(v) => { b.arg(v); }
+                None => { b.arg(&null); }
+            }
+            b.arg(&ii).arg(&nd).arg(&ni).arg(&div).arg(&ti);
+            unsafe { b.launch(grid(n_down + ni as usize, 256, 0))? };
+        }
+        let mut mixed = tmp::<f32>(s, t * h)?;
+        {
+            let (ii, hi, hci, ti) = (n_down as i32, h as i32, hc as i32, t as i32);
+            let mut b = s.launch_builder(&self.k.hc_up_mix_rows);
+            b.arg(&wu.data).arg(&wu.wtype).arg(&down).arg(&normed).arg(&mut mixed).arg(&ii).arg(&hi).arg(&hci).arg(&ti);
+            unsafe { b.launch(grid(h.div_ceil(8), 256, 0))? };
+        }
+        Ok((mixed, inj))
+    }
+
     pub(crate) fn k_add_bcast(&self) -> CudaFunction {
         self.k.add_bcast.clone()
     }
@@ -836,6 +876,8 @@ impl<'a> Engine<'a> {
             add_bcast: f("add_bcast_streams")?,
             hc_down_inj: f("hc_down_inj")?,
             hc_up_mix: f("hc_up_mix")?,
+            hc_down_inj_rows: f("hc_down_inj_rows")?,
+            hc_up_mix_rows: f("hc_up_mix_rows")?,
             hc_inject: f("hc_inject")?,
             silu_div: f("silu_div")?,
             swiglu: f("swiglu")?,
