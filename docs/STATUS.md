@@ -49,6 +49,8 @@ The pinned quant (`3.68bpw_h6_ng8`) keeps the dense layers at **7 bits**. Per to
 
 ## Requests to the owner
 
+- **GPU profiler access on vene (optional, speeds up kernel work):** Nsight Compute needs admin (`RmProfilingAdminOnly: 1`). Running `sudo ncu` on the small standalone probe (`bespoke cuda-gemv-probe`, ~30 MB of weights, not the 51 GB engine) was blocked by the harness's permission check. Either allow that command, or set the driver option `NVreg_RestrictProfilingToAdminUsers=0`. Without it, GEMV tuning is empirical.
+
 - **`/mnt/chonker` (NTFS via ntfs-3g) took damage from the hard power-off.** One file written during the hang (`projects/bespoke/.../flashnext.cu`) read back as an I/O error; I replaced it from git. Other files written around 03:00 on 2026-11-07 may be affected too. When convenient: `chkdsk /f` from Windows, or `ntfsfix` (limited). Not urgent for Bespoke: its repo is intact (`git fsck` clean) and mirrored on cherry.
 
 - **VENE is unresponsive (since ~2026-11-07 03:00):** pings answer, SSH times out at the banner. Cause: two engine processes pinned ~51 GB each (one was a hung `sudo -n ncu` wrapper). If it doesn't recover on its own it needs a **power cycle**. The engine now refuses to pin when MemAvailable is too low, so this can't recur from a second engine. Until it's back, commits accumulate on cherry and get pushed when it returns.
