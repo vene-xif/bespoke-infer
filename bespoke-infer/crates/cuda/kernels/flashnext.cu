@@ -2236,28 +2236,22 @@ __device__ __forceinline__ void gemv9(const Exl3Desc* __restrict__ desc, const f
 {
     extern __shared__ float sx[];
     __shared__ float red[NW * 16];
-    // A block covers ntb consecutive 16-column tiles (ntb = tiles / gridDim.x, rounded up), reusing its staged x.
-    int j = blockIdx.y, split = blockIdx.z;
+    int j = blockIdx.y, nt = blockIdx.x, split = blockIdx.z;
     const Exl3Desc d = desc[j];
     int tiles_n = d.n / 16, tiles_k = d.k / 16;
-    int ntb = (tiles_n + gridDim.x - 1) / gridDim.x, nt0 = blockIdx.x * ntb;
-    if (nt0 >= tiles_n || (phase >= 0 && d.phase != phase)) return;
+    if (nt >= tiles_n || (phase >= 0 && d.phase != phase)) return;
     int kt0 = tiles_k * split / splits, kt1 = tiles_k * (split + 1) / splits;
     half2* sxh = (half2*) sx;
     const float* xj = xr + (size_t) j * xr_stride + kt0 * 16;
     for (int i = threadIdx.x; i < (kt1 - kt0) * 8; i += blockDim.x) sxh[i] = __floats2half2_rn(xj[2 * i], xj[2 * i + 1]);
     __syncthreads();
     float* out = part + ((size_t) j * splits + split) * part_stride;
-    for (int nt = nt0; nt < min(nt0 + ntb, tiles_n); ++nt)
+    switch (d.half_k * 16 + d.ka)
     {
-        switch (d.half_k * 16 + d.ka)
-        {
 #define G9(KA, H) case H * 16 + KA: gemv9_body<KA, H, NW>(d, sxh, red, nt, kt0, kt1, out); break;
-            G9(1, 0) G9(2, 0) G9(3, 0) G9(4, 0) G9(5, 0) G9(6, 0) G9(7, 0) G9(8, 0)
-            G9(1, 1) G9(2, 1) G9(3, 1) G9(4, 1) G9(5, 1) G9(6, 1) G9(7, 1)
+        G9(1, 0) G9(2, 0) G9(3, 0) G9(4, 0) G9(5, 0) G9(6, 0) G9(7, 0) G9(8, 0)
+        G9(1, 1) G9(2, 1) G9(3, 1) G9(4, 1) G9(5, 1) G9(6, 1) G9(7, 1)
 #undef G9
-        }
-        __syncthreads();
     }
 }
 
@@ -2631,11 +2625,10 @@ __device__ __forceinline__ void gemv9r(const Exl3Desc* __restrict__ desc, const 
 {
     extern __shared__ float sx[];
     __shared__ float red[T][4][16];
-    int j = blockIdx.y, split = blockIdx.z;
+    int j = blockIdx.y, nt = blockIdx.x, split = blockIdx.z;
     const Exl3Desc d = desc[j];
     int tiles_n = d.n / 16, tiles_k = d.k / 16;
-    int ntb = (tiles_n + gridDim.x - 1) / gridDim.x, nt0 = blockIdx.x * ntb;
-    if (nt0 >= tiles_n || d.phase != phase) return;
+    if (nt >= tiles_n || d.phase != phase) return;
     int kt0 = tiles_k * split / splits, kt1 = tiles_k * (split + 1) / splits;
     int span8 = (kt1 - kt0) * 8;
     half2* sxh = (half2*) sx;
@@ -2645,17 +2638,13 @@ __device__ __forceinline__ void gemv9r(const Exl3Desc* __restrict__ desc, const 
         for (int i = threadIdx.x; i < span8; i += blockDim.x) sxh[r * span8 + i] = __floats2half2_rn(xj[2 * i], xj[2 * i + 1]);
     }
     __syncthreads();
-    for (int nt = nt0; nt < min(nt0 + ntb, tiles_n); ++nt)
+    switch (d.half_k * 16 + d.ka)
     {
-        switch (d.half_k * 16 + d.ka)
-        {
 #define G9R(KA, H) case H * 16 + KA: gemv9r_body<KA, H, T>(d, sxh, span8, red, nt, kt0, kt1, part, j, splits, split, part_stride); break;
-            G9R(2, 0) G9R(3, 0) G9R(4, 0) G9R(5, 0) G9R(6, 0) G9R(7, 0) G9R(8, 0)
-            G9R(1, 1) G9R(2, 1) G9R(3, 1) G9R(4, 1)
+        G9R(2, 0) G9R(3, 0) G9R(4, 0) G9R(5, 0) G9R(6, 0) G9R(7, 0) G9R(8, 0)
+        G9R(1, 1) G9R(2, 1) G9R(3, 1) G9R(4, 1)
 #undef G9R
-            default: __trap();
-        }
-        __syncthreads();
+        default: __trap();
     }
 }
 #define GEMV9R(T) extern "C" __global__ void batch_gemv9_rows_##T(const Exl3Desc* __restrict__ d, const float* __restrict__ x, int xs, \
