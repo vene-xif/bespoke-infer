@@ -307,7 +307,7 @@ extern "C" __global__ void attn_decode(const float* __restrict__ q, const float*
 // Then scores all complete blocks: score_b = sum_h relu(q_h · K_b) / sqrt(ihd). One block of ihd threads.
 extern "C" __global__ void qsa_index(const float* __restrict__ qk_raw, float* __restrict__ raw_keys, float* __restrict__ block_keys,
                                      const void* __restrict__ qn_w, const void* __restrict__ kn_w, int wtype,
-                                     float* __restrict__ scores, int ih, int ihd, int ratio, int rot, int pos, float theta, float eps)
+                                     float* __restrict__ q_out, int ih, int ihd, int ratio, int rot, int pos, float theta, float eps)
 {
     extern __shared__ float s[];  // [ih * ihd] queries, then [ihd] scratch
     float* qs = s;
@@ -352,15 +352,7 @@ extern "C" __global__ void qsa_index(const float* __restrict__ qk_raw, float* __
         block_keys[(size_t) b * ihd + d] = v;
         __syncthreads();
     }
-    int complete = (pos + 1) / ratio;
-    float scale = rsqrtf((float) ihd);
-    for (int b = 0; b < complete; ++b)
-    {
-        float kb = block_keys[(size_t) b * ihd + d];
-        float sc = 0.f;
-        for (int hh = 0; hh < ih; ++hh) sc += fmaxf(bsum(qs[hh * ihd + d] * kb), 0.f);
-        if (d == 0) scores[b] = sc * scale;
-    }
+    for (int hh = 0; hh < ih; ++hh) q_out[hh * ihd + d] = qs[hh * ihd + d];
 }
 
 // Select the top `k` of n block scores (ties: lower index first) by binary search on the threshold, then emit the
@@ -861,4 +853,85 @@ extern "C" __global__ void gemv_rows_v(const void* __restrict__ w, int wtype, co
         for (int i = 0; i < nw; ++i) s += red[i];
         y[row] = s;
     }
+}
+
+// ------------------------------------------------------------------------------------------------ attention v2
+
+#define ATT_CHUNK 64
+// Partial attention of one q head over keys [c*CHUNK, (c+1)*CHUNK) of the selected list (sel == null: positions).
+// 256 threads (hd = 256). Warps compute dot products (8 dims per lane), then each thread accumulates one value dim.
+// Writes m (max score), l (sum exp) and acc[hd] (unnormalized) per (head, chunk).
+extern "C" __global__ void attn_partial(const float* __restrict__ q, const float* __restrict__ kcache, const float* __restrict__ vcache,
+                                        const int* __restrict__ sel, int n_sel, float* __restrict__ pm, float* __restrict__ pl,
+                                        float* __restrict__ pacc, int nh, int nkv, int hd, float scale)
+{
+    __shared__ float sc[ATT_CHUNK];
+    __shared__ int pos[ATT_CHUNK];
+    int hh = blockIdx.x, c = blockIdx.y, nch = gridDim.y;
+    int kh = hh / (nh / nkv);
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    int t0 = c * ATT_CHUNK, cnt = min(ATT_CHUNK, n_sel - t0);
+    const float* qh = q + hh * hd;
+    float qv[8];
+    for (int i = 0; i < 8; ++i) qv[i] = qh[lane * 8 + i];
+    for (int t = warp; t < cnt; t += nw)
+    {
+        int j = sel ? sel[t0 + t] : t0 + t;
+        const float* kr = kcache + ((size_t) j * nkv + kh) * hd + lane * 8;
+        float4 a = ((const float4*) kr)[0], b = ((const float4*) kr)[1];
+        float s = qv[0] * a.x + qv[1] * a.y + qv[2] * a.z + qv[3] * a.w + qv[4] * b.x + qv[5] * b.y + qv[6] * b.z + qv[7] * b.w;
+        for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffff, s, o);
+        if (lane == 0) { sc[t] = s * scale; pos[t] = j; }
+    }
+    __syncthreads();
+    float m = -FLT_MAX;
+    for (int t = 0; t < cnt; ++t) m = fmaxf(m, sc[t]);
+    float l = 0.f, acc = 0.f;
+    int d = threadIdx.x;
+    for (int t = 0; t < cnt; ++t)
+    {
+        float w = expf(sc[t] - m);
+        l += w;
+        acc += w * vcache[((size_t) pos[t] * nkv + kh) * hd + d];
+    }
+    size_t o = (size_t) hh * nch + c;
+    pacc[o * hd + d] = acc;
+    if (d == 0) { pm[o] = m; pl[o] = l; }
+}
+
+// Merge the chunks of each head in order, normalize, apply the sigmoid output gate. One block per head, hd threads.
+extern "C" __global__ void attn_merge(const float* __restrict__ pm, const float* __restrict__ pl, const float* __restrict__ pacc,
+                                      const float* __restrict__ gate, float* __restrict__ out, int nch, int hd)
+{
+    int hh = blockIdx.x, d = threadIdx.x;
+    float m = -FLT_MAX;
+    for (int c = 0; c < nch; ++c) m = fmaxf(m, pm[hh * nch + c]);
+    float l = 0.f, acc = 0.f;
+    for (int c = 0; c < nch; ++c)
+    {
+        size_t o = (size_t) hh * nch + c;
+        float f = expf(pm[o] - m);
+        l += pl[o] * f;
+        acc += pacc[o * hd + d] * f;
+    }
+    out[hh * hd + d] = acc / l * sigm(gate[hh * hd + d]);
+}
+
+// QSA block scores for n complete blocks: score_b = sum_h relu(q_h · K_b) / sqrt(ihd). One warp per block key;
+// queries (already normed + RoPE'd, [ih * ihd]) from qs. ihd = 128: 4 dims per lane.
+extern "C" __global__ void qsa_score(const float* __restrict__ qs, const float* __restrict__ block_keys, float* __restrict__ scores,
+                                     int n, int ih, int ihd)
+{
+    int b = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (b >= n) return;
+    const float4 k = ((const float4*) (block_keys + (size_t) b * ihd))[lane];
+    float tot = 0.f;
+    for (int hh = 0; hh < ih; ++hh)
+    {
+        const float4 qv = ((const float4*) (qs + hh * ihd))[lane];
+        float s = qv.x * k.x + qv.y * k.y + qv.z * k.z + qv.w * k.w;
+        for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffff, s, o);
+        tot += fmaxf(s, 0.f);
+    }
+    if (lane == 0) scores[b] = tot * rsqrtf((float) ihd);
 }

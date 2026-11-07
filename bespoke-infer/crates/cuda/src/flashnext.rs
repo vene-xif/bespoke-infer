@@ -328,6 +328,9 @@ struct Kernels {
     moe_swiglu: CudaFunction,
     moe_combine: CudaFunction,
     moe_desc: CudaFunction,
+    attn_partial: CudaFunction,
+    attn_merge: CudaFunction,
+    qsa_score: CudaFunction,
 }
 
 struct LayerState {
@@ -438,6 +441,9 @@ impl<'a> Engine<'a> {
             moe_swiglu: f("moe_swiglu")?,
             moe_combine: f("moe_combine")?,
             moe_desc: f("moe_build_desc")?,
+            attn_partial: f("attn_partial")?,
+            attn_merge: f("attn_merge")?,
+            qsa_score: f("qsa_score")?,
         };
         let s = &gpu.stream;
         let mut dense = HashMap::new();
@@ -828,8 +834,7 @@ impl<'a> Engine<'a> {
         }
         // QSA indexer: always maintained (raw keys, block keys); selection used once the budget is exceeded.
         let (ih, ihd, ratio) = (c.indexer_n_heads, c.indexer_head_dim, c.indexer_compress_ratio);
-        let n_blocks_max = self.max_ctx / ratio + 1;
-        let mut scores = tmp::<f32>(&self.gpu.stream, n_blocks_max)?;
+        let mut iq = tmp::<f32>(&self.gpu.stream, ih * ihd)?;
         let iqn = dget(&self.dense, &format!("{p}.indexer.q_layernorm.weight"))?;
         let ikn = dget(&self.dense, &format!("{p}.indexer.k_layernorm.weight"))?;
         let irot = (ihd as f64 * c.rope_parameters.partial_rotary_factor) as i32;
@@ -838,37 +843,57 @@ impl<'a> Engine<'a> {
             let st = &mut self.layers[l];
             let mut b = s.launch_builder(&self.k.qsa_index);
             b.arg(&qk_ix).arg(st.raw_keys.as_mut().unwrap()).arg(st.block_keys.as_mut().unwrap()).arg(&iqn.data).arg(&ikn.data)
-                .arg(&iqn.wtype).arg(&mut scores).arg(&ihi).arg(&ihdi).arg(&ratioi).arg(&irot).arg(&pos).arg(&theta).arg(&eps);
+                .arg(&iqn.wtype).arg(&mut iq).arg(&ihi).arg(&ihdi).arg(&ratioi).arg(&irot).arg(&pos).arg(&theta).arg(&eps);
             unsafe { b.launch(grid(1, ihd as u32, ((ih + 1) * ihd * 4) as u32))? };
         }
         let n_vis = self.pos + 1;
         let dense = n_vis <= c.indexer_budget;
         let mut sel = tmp::<i32>(&self.gpu.stream, self.max_ctx)?;
-        let mut n_sel_dev = tmp::<i32>(&self.gpu.stream, 1)?;
         let n_sel = if dense {
             n_vis
         } else {
-            let (n, kk) = ((n_vis / ratio) as i32, (c.indexer_budget / ratio) as i32);
+            let nb = n_vis / ratio;
+            let mut scores = tmp::<f32>(&self.gpu.stream, nb)?;
+            let nbi = nb as i32;
+            {
+                let st = &self.layers[l];
+                let mut b = s.launch_builder(&self.k.qsa_score);
+                b.arg(&iq).arg(st.block_keys.as_ref().unwrap()).arg(&mut scores).arg(&nbi).arg(&ihi).arg(&ihdi);
+                unsafe { b.launch(grid(nb.div_ceil(8), 256, 0))? };
+            }
+            let mut n_sel_dev = tmp::<i32>(&self.gpu.stream, 1)?;
+            let kk = (c.indexer_budget / ratio) as i32;
             let mut b = s.launch_builder(&self.k.qsa_select);
-            b.arg(&scores).arg(&n).arg(&kk).arg(&ratioi).arg(&pos).arg(&mut sel).arg(&mut n_sel_dev);
+            b.arg(&scores).arg(&nbi).arg(&kk).arg(&ratioi).arg(&pos).arg(&mut sel).arg(&mut n_sel_dev);
             unsafe { b.launch(grid(1, 1024, 0))? };
-            s.clone_dtoh(&n_sel_dev)?[0] as usize
+            // The selected count is fixed by the budget: all of `kk` blocks plus the tail.
+            (kk as usize) * ratio + (n_vis - nb * ratio)
         };
-        let mut att = tmp::<f32>(&self.gpu.stream, nh * hd)?;
-        let mut sc = tmp::<f32>(&self.gpu.stream, nh * n_sel.max(1))?;
+        let nch = n_sel.div_ceil(64);
+        let mut pm = tmp::<f32>(&self.gpu.stream, nh * nch)?;
+        let mut pl = tmp::<f32>(&self.gpu.stream, nh * nch)?;
+        let mut pacc = tmp::<f32>(&self.gpu.stream, nh * nch * hd)?;
         let scale = 1.0f32 / (hd as f32).sqrt();
         let nsi = n_sel as i32;
         let null: u64 = 0;
         {
             let st = &self.layers[l];
-            let mut b = s.launch_builder(&self.k.attn_decode);
-            b.arg(&q).arg(&gate).arg(st.kcache.as_ref().unwrap()).arg(st.vcache.as_ref().unwrap());
+            let mut b = s.launch_builder(&self.k.attn_partial);
+            b.arg(&q).arg(st.kcache.as_ref().unwrap()).arg(st.vcache.as_ref().unwrap());
             if dense {
                 b.arg(&null);
             } else {
                 b.arg(&sel);
             }
-            b.arg(&nsi).arg(&mut att).arg(&mut sc).arg(&nhi).arg(&nkvi).arg(&hdi).arg(&scale);
+            b.arg(&nsi).arg(&mut pm).arg(&mut pl).arg(&mut pacc).arg(&nhi).arg(&nkvi).arg(&hdi).arg(&scale);
+            let cfg = LaunchConfig { grid_dim: (nh as u32, nch as u32, 1), block_dim: (hd as u32, 1, 1), shared_mem_bytes: 0 };
+            unsafe { b.launch(cfg)? };
+        }
+        let mut att = tmp::<f32>(&self.gpu.stream, nh * hd)?;
+        let nchi = nch as i32;
+        {
+            let mut b = s.launch_builder(&self.k.attn_merge);
+            b.arg(&pm).arg(&pl).arg(&pacc).arg(&gate).arg(&mut att).arg(&nchi).arg(&hdi);
             unsafe { b.launch(grid(nh, hd as u32, 0))? };
         }
         self.lin(&format!("{p}.o_proj"), &att)
