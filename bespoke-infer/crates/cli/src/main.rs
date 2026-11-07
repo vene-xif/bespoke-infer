@@ -487,10 +487,11 @@ fn main() -> Result<()> {
                 let t_mul = t1.elapsed().as_secs_f64() / 6.0;
                 // Graph-captured variant (first call captures; time the remaining five).
                 eng.reset()?;
+                let _ = eng.prefill(&toks[..warm], &rows[..warm])?;
+                eng.prof_flush()?;
                 if let Some(p) = eng.prof.as_mut() {
                     p.clear();
                 }
-                let _ = eng.prefill(&toks[..warm], &rows[..warm])?;
                 let mut mul2 = vec![];
                 let mut t_m2 = 0f64;
                 for g in 0..6 {
@@ -502,6 +503,7 @@ fn main() -> Result<()> {
                     }
                 }
                 let t_m2 = t_m2 / 5.0;
+                eng.prof_flush()?;
                 if pass == 1 {
                     if let Some(p) = eng.prof.as_mut() {
                         let v: Vec<String> = p.iter().map(|(k, ms)| format!("{k} {:.1}", ms / 5.0)).collect();

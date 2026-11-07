@@ -1861,6 +1861,7 @@ impl<'a> Engine<'a> {
                 .arg(&mut rec).arg(&mut uid).arg(&mut urec).arg(&mut self.stage_ctr).arg(&n_stage).arg(&stage_dev);
             unsafe { b.launch(LaunchConfig { grid_dim: (1, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 })? };
         }
+        self.mark_ev("u_route_desc")?;
         let ready = s.record_event(None)?;
         self.copy.wait(&ready)?;
         {
@@ -1900,7 +1901,9 @@ impl<'a> Engine<'a> {
         };
         for phase in [0i32, 1] {
             if phase == 1 {
+                self.mark_ev("u_p0")?;
                 s.wait(&staged)?;
+                self.mark_ev("u_wait")?;
             }
             {
                 let (sr, sm) = (h as i32, 0i32);
@@ -1932,6 +1935,7 @@ impl<'a> Engine<'a> {
                 unsafe { b.launch(rows_cfg(h, u * t))? };
             }
         }
+        self.mark_ev("u_p1")?;
         let g = self.gemv_t(&format!("{p}.shared_expert_gate.weight"), x, t)?;
         let mut out = tmp::<f32>(&s, t * h)?;
         {
