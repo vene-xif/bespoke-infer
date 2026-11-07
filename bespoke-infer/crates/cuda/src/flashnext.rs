@@ -1745,10 +1745,13 @@ impl<'a> Engine<'a> {
         let k_raw = self.lin(&format!("{p}.k_proj"), x)?;
         let v_raw = self.lin(&format!("{p}.v_proj"), x)?;
         let qk_ix = self.lin(&format!("{p}.indexer.index_qk_proj"), x)?;
+        self.mark_ev("a_proj")?;
         use cudarc::driver::DevicePtr;
         let prm = self.prm_dev.device_ptr(&self.gpu.stream).0;
         let att = self.attention_core(l, &q_raw.slice(..), &k_raw.slice(..), &v_raw.slice(..), &qk_ix.slice(..), prm, self.pos)?;
-        self.lin(&format!("{p}.o_proj"), &att)
+        let o = self.lin(&format!("{p}.o_proj"), &att)?;
+        self.mark_ev("a_oproj")?;
+        Ok(o)
     }
 
     /// Attention of one row after the projections: q_raw [nh * 2 * hd], k_raw / v_raw [nkv * hd], qk_ix (indexer);
@@ -1799,6 +1802,7 @@ impl<'a> Engine<'a> {
                 .arg(&iqn.wtype).arg(&mut iq).arg(&ihi).arg(&ihdi).arg(&ratioi).arg(&irot).arg(&prm).arg(&theta).arg(&eps);
             unsafe { b.launch(grid(1, ihd as u32, ((ih + 1) * ihd * 4) as u32))? };
         }
+        self.mark_ev("a_prep_index")?;
         let n_vis = pos + 1;
         let dense = n_vis <= c.indexer_budget;
         let max_sel = c.indexer_budget + ratio;
@@ -1819,6 +1823,7 @@ impl<'a> Engine<'a> {
             b.arg(&scores).arg(&prm).arg(&kk).arg(&ratioi).arg(&mut sel).arg(&mut n_sel_dev);
             unsafe { b.launch(grid(1, 1024, 0))? };
         }
+        self.mark_ev("a_qsa")?;
         let nch_max = max_sel.div_ceil(64);
         let mut pm = tmp::<f32>(&self.gpu.stream, nh * nch_max)?;
         let mut pl = tmp::<f32>(&self.gpu.stream, nh * nch_max)?;
@@ -1848,6 +1853,7 @@ impl<'a> Engine<'a> {
             b.arg(&pm).arg(&pl).arg(&pacc).arg(&gate).arg(&mut att).arg(&nchs).arg(&prm).arg(&hdi);
             unsafe { b.launch(grid(nh, hd as u32, 0))? };
         }
+        self.mark_ev("a_core")?;
         let _ = &p;
         Ok(att)
     }
