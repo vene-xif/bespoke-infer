@@ -18,10 +18,10 @@
 
 The owner's re-baseline of Strata on the official model is in (`vene:/mnt/chonker/projects/backends-ab/gsq-run-1`, 2026-11-06): W1 decode ~88–93 t/s (MTP drafting, ~88 % acceptance), prefill ~1,130–1,260 t/s at 4–8k tokens (earlier campaigns reach ~1,500–1,850 t/s at 32–64k). The goal is +20 % on every row.
 
-Bespoke on vene today, through `bespoke serve` on a W1-style request (8.8k-token code prompt): **prefill ~540 t/s, decode ~34 t/s at that depth** (~57 t/s at shallow depth with a warm cache). Multi-turn prefix reuse works. That is ~2.6× short on decode and ~2.2× short on prefill. Not impossible — Strata proves the hardware does it — but it needs three large pieces, in this order:
-1. **Layer-major prefill:** all experts (51 GB) currently cross PCIe once per 1,024-token micro-batch (~2 s each). Per layer over the whole prompt, they cross once per prompt; that is how Strata's prefill rises with depth.
-2. **MTP speculative decoding** (the model's own head; Strata gets ~2.2× from it).
-3. Decode kernel efficiency (dense GEMV, fusion) for the base rate.
+**Bespoke on vene now (2026-11-07, gpu-depth design_4096, warm cache):** plain decode **17.6 ms/token (56.8 t/s) at depth 3,000**, 19.2 ms at 3,855 (was 22.4 this morning: GEMV v9, QSA selection v2, fused HC; cuda LOG L-019..L-022). Prefill ~430–600 t/s. Our plain (no-MTP) rate is now roughly Strata's non-speculative base; **the gap is speculation**:
+- Verify cost: a 4-row step_multi2 costs 50.8 ms ≈ 2.9 single steps (Strata's verify is far cheaper). Per call at T = 4: MoE ~19 ms, GDN ~10, attention ~6, HC ~5. The MoE rows cost is not bytes (dedup barely helps, L-021) — next suspects: per-row kernel structure in GDN / attention / HC rows paths, x staging per row.
+- Acceptance: k = 1 0.57, k = 3 0.35 per draft on design_4096 (~2 tokens per round at k = 3). Speculation is still a net loss (0.87× at k = 1).
+- Prefill: ~2.2× short (layer-major passes exist; experts still dominate).
 
 ### Decode risk: bytes per token (for the owner)
 

@@ -334,3 +334,72 @@ None.
 - **Result (gpu-depth, design_4096):** 7,449 → 7,851 slots; depth 1,024 (cold text) 28.1 → 26.8 ms/token (hit rate
   70.0 → 73.7 %); depth 3,600 (warm) 21.9 → 22.0 ms (hits 91.8 → 92.9 %).
 - **Verdict:** ADOPTED (default on).
+
+## L-019 · EXL3 GEMV v9: bit width as a template parameter
+
+- **Date:** 2026-11-07
+- **Finding first:** a load-only twin of the GEMV (`batch_gemv_stream`, same loads and grid, no decode) reaches ~720 GB/s
+  once there are enough blocks, while v4 stays at ~470 GB/s: the decode GEMV is instruction-bound, not memory-bound.
+  Most of the per-tile work is cutting the 8 bit windows (runtime select + 64-bit shift each).
+- **Change:** `batch_gemv9`: KA / half-k are template parameters (switch per descriptor, uniform per block), so a
+  lane's 8 windows sit at compile-time offsets from one funnel-shifted word triple; x staged as half2 pairs.
+  Bit-identical to v4 (logits cmp-equal on w512). Default (`BESPOKE_GEMV=4` for the old one).
+- **Result (probe, gemv alone):** q_proj 56.9 → 51.0 µs, in_proj_qkv 44.7 → 36.5, o_proj 31.5 → 28.4, lm_head
+  1027 → 884. gpu-depth design_4096: depth 3,839 22.4 → 21.1 ms/token, depth 512 24.4 → 23.3.
+  An 8-warp variant (`9w`) wins only on q_proj and changes the reduction order: not used.
+- **Verdict:** ADOPTED.
+
+## L-020 · Fused hyper-connection chain (T = 1)
+
+- **Date:** 2026-11-07
+- **Change:** per HC block 7 kernels → 3: `hc_inject_norm` (previous sublayer's inject + RMSNorm, 4 blocks),
+  `hc_down_inj` (down + inject rows, silu in the epilogue), `hc_up_mix` (up GEMV + sigmoid mix in the epilogue).
+  Same reduction orders: bit-identical. BESPOKE_HC_FUSE=0 off.
+- **Result:** 20.9 → 20.7 ms/token (depth 3,839). Small: the HC time is the GEMVs (~550 GB/s), not launches.
+  Hoisting all weight loads ahead of the sums in down / up: slower (1.13 → 1.42 ms/token, register pressure) —
+  reverted; kept for the norm (1.04 → 0.90).
+- **Verdict:** ADOPTED.
+
+## L-021 · Verify MoE: expert dedup; the cache learns every verify row
+
+- **Date:** 2026-11-07
+- **Change:** (1) `moe_multi_dedup`: the distinct experts of a layer over the T rows (+ shared) are read once and
+  applied to all rows (`moe_desc_uniq`, `batch_gemv9_rows_T`, rows-aware rot / swiglu / combine); bit-identical
+  per row. (2) The cache update after a T-row step sees every row's experts (was: last row only), and (3) its
+  admission cap scales with T (it is per token).
+- **Result (gpu-depth --rows T, design_4096 depth 3,000, ms per step_multi2 call):** T = 4: 82.8 → 79.2 (dedup)
+  → 67.0 (all rows) → 55.0 (admission ×T); hit rate 81.8 → 93.6 % (T = 1: 95.3 %). T = 2 / 3: 31.5 / 49.5 → 30.7 /
+  42.6. Dedup alone is small: bytes are not what makes rows expensive.
+- **Verdict:** ADOPTED (dedup BESPOKE_MOE_DEDUP=0, all-rows BESPOKE_CACHE_ALLROWS=0 off).
+
+## L-022 · QSA selection v2
+
+- **Date:** 2026-11-07
+- **Change:** `qsa_select2` / `qsa_select_rows2`: 4-pass radix select for the threshold (was 33 barrier-separated
+  binary-search passes) and a scan-based parallel output (was one thread writing up to 2,048 positions).
+  Same selection: logits cmp-equal past 2,048 tokens, decode and prefill. BESPOKE_QSA_SEL=1: old.
+- **Result:** QSA 1.46 → 0.29 ms/token; decode depth 3,855 20.6 → 19.2 ms/token, depth 3,000 22.4 → 21.2.
+- **Verdict:** ADOPTED.
+
+## L-023 · MTP layer KV fill
+
+- **Date:** 2026-11-07
+- **Change:** the draft layer's own attention context was only written at positions where a draft was made (none
+  for the prompt). `mtp_kv_rows` writes its K / V and indexer keys for prompt rows after each prefill pass and for
+  kept verify rows on rollback (input branches + attention HC + attention, output unused). BESPOKE_MTP_FILL=0 off.
+- **Result (gpu-spec-eval design_4096, prompt 3,000):** acceptance k = 1 0.55 → 0.57, k = 3 0.30 → 0.35; speed
+  unchanged within noise. Draft quality is not where the gap to Strata is; per-stream hidden norm: same (0.58).
+- **Verdict:** ADOPTED (correct context, cheap).
+
+## L-024 · Several 16-column tiles per GEMV block — REJECTED
+
+- **Date:** 2026-11-07
+- **Change:** v9 / v9-rows blocks loop over NTB tiles reusing the staged x (x staging is 10 KB per block vs 18 KB
+  of expert weights).
+- **Result:** NTB 2 / 4 / 8: T = 1 19.3 → 19.5 / 21.1 / 27.9 ms/token; T = 4 flat. Even NTB = 1 (the loop alone)
+  slowed lm_head 863 → 986 µs.
+- **Verdict:** REJECTED (reverted). Reopen if a kernel becomes latency-bound on x staging.
+
+Tooling: BESPOKE_PROF=ev — event-timed phases without synchronizing (`mark_ev` usable from `&self` code);
+gpu-depth `--rows T` (decode in T-token step_multi2 chunks = all-accepted verify cost), probe `gemv alone`
+timing, BESPOKE_STAGE_SKIP=1 (timing only).
