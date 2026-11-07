@@ -972,6 +972,32 @@ impl bespoke_serve::Backend for GpuBackend<'_> {
             .collect();
         self.eng.prefill(tokens, &ids)
     }
+    fn snapshot(&mut self) -> Result<()> {
+        if self.toks.len() == self.eng.pos {
+            self.eng.state_snapshot()?;
+        }
+        Ok(())
+    }
+    fn restore(&mut self, prompt: &[u32], max_pos: usize) -> Result<usize> {
+        let best = self
+            .eng
+            .state_snapshots()
+            .into_iter()
+            .filter(|&p| p > 0 && p <= max_pos && p <= self.toks.len() && self.toks[..p] == prompt[..p])
+            .max();
+        match best {
+            Some(p) => {
+                self.eng.state_restore(p)?;
+                self.toks.truncate(p);
+                Ok(p)
+            }
+            None => {
+                self.toks.clear();
+                self.eng.reset()?;
+                Ok(0)
+            }
+        }
+    }
 }
 
 /// Run the OpenAI server around an engine thread. `engine` builds the backend on its own thread (engines borrow

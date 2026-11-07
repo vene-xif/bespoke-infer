@@ -486,6 +486,8 @@ pub struct Engine<'a> {
     graphs: [Option<cudarc::driver::CudaGraph>; 2],
     pub(crate) layers: Vec<LayerState>,
     pub(crate) ple_hist: CudaSlice<f32>,
+    /// Recurrent-state checkpoints in pinned host memory: (position, buffer, bytes).
+    snaps: Vec<(usize, *mut u8, usize)>,
     pub(crate) max_ctx: usize,
     pub pos: usize,
     /// Per-category wall time (ms) when BESPOKE_PROF is set: synchronizes at category boundaries.
@@ -540,7 +542,84 @@ impl<'a> Engine<'a> {
         }
         s.memset_zeros(&mut self.ple_hist)?;
         self.pos = 0;
+        // The KV cache is about to be overwritten: checkpoints no longer describe it (buffers are kept for reuse).
+        for snap in &mut self.snaps {
+            snap.0 = usize::MAX;
+        }
         let _ = self.n_stage;
+        Ok(())
+    }
+
+    /// Device buffers holding recurrent state (GDN conv + S per linear-attention layer, PLE history).
+    fn state_bufs(&mut self) -> Vec<&mut CudaSlice<f32>> {
+        let mut v: Vec<&mut CudaSlice<f32>> = vec![];
+        for st in &mut self.layers {
+            if let Some(b) = st.conv.as_mut() {
+                v.push(b);
+            }
+            if let Some(b) = st.s.as_mut() {
+                v.push(b);
+            }
+        }
+        v.push(&mut self.ple_hist);
+        v
+    }
+
+    /// Checkpoint the recurrent state at the current position into pinned host memory (≤ 4 slots, oldest
+    /// reused); returns the slot. Attention KV needs no copy: it is positional.
+    pub fn state_snapshot(&mut self) -> Result<usize> {
+        use cudarc::driver::DevicePtr;
+        let pos = self.pos;
+        if let Some(i) = self.snaps.iter().position(|x| x.0 == pos) {
+            return Ok(i);
+        }
+        let s = self.gpu.stream.clone();
+        let bytes: usize = self.state_bufs().iter().map(|b| b.len() * 4).sum();
+        let slot = if self.snaps.len() < 4 {
+            let mut p: *mut std::ffi::c_void = std::ptr::null_mut();
+            let r = unsafe { cudarc::driver::sys::cuMemHostAlloc(&mut p, bytes, 0) };
+            ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "snapshot alloc: {r:?}");
+            self.snaps.push((pos, p as *mut u8, bytes));
+            self.snaps.len() - 1
+        } else {
+            let i = 0;
+            let old = self.snaps.remove(i);
+            self.snaps.push((pos, old.1, old.2));
+            self.snaps.len() - 1
+        };
+        let host = self.snaps[slot].1;
+        let mut off = 0usize;
+        let ptrs: Vec<(u64, usize)> = self.state_bufs().iter().map(|b| (b.device_ptr(&s).0, b.len() * 4)).collect();
+        for (dp, n) in ptrs {
+            let r = unsafe { cudarc::driver::sys::cuMemcpyDtoHAsync_v2(host.add(off) as *mut _, dp, n, s.cu_stream()) };
+            ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "snapshot copy: {r:?}");
+            off += n;
+        }
+        s.synchronize()?;
+        Ok(slot)
+    }
+
+    /// Positions of the checkpoints.
+    pub fn state_snapshots(&self) -> Vec<usize> {
+        self.snaps.iter().map(|x| x.0).collect()
+    }
+
+    /// Restore the checkpoint at `pos`; drops later checkpoints (they describe another continuation now).
+    pub fn state_restore(&mut self, pos: usize) -> Result<()> {
+        use cudarc::driver::DevicePtr;
+        let i = self.snaps.iter().position(|x| x.0 == pos).ok_or_else(|| anyhow!("no checkpoint at {pos}"))?;
+        let s = self.gpu.stream.clone();
+        let host = self.snaps[i].1;
+        let mut off = 0usize;
+        let ptrs: Vec<(u64, usize)> = self.state_bufs().iter().map(|b| (b.device_ptr(&s).0, b.len() * 4)).collect();
+        for (dp, n) in ptrs {
+            let r = unsafe { cudarc::driver::sys::cuMemcpyHtoDAsync_v2(dp, host.add(off) as *const _, n, s.cu_stream()) };
+            ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "restore copy: {r:?}");
+            off += n;
+        }
+        s.synchronize()?;
+        self.pos = pos;
+        self.snaps.retain(|x| x.0 <= pos);
         Ok(())
     }
 
@@ -713,6 +792,7 @@ impl<'a> Engine<'a> {
             ng_dev,
             logits_dev,
             last_hs,
+            snaps: vec![],
             exl3_desc_host,
             exl3_rep,
             emb_m_host,
