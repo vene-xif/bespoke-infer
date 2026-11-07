@@ -36,6 +36,14 @@ The owner's re-baseline of Strata on the official model is in (`vene:/mnt/chonke
   cuda LOG L-027, L-028).
 - **W1 pass 1, latest (owner's harness):** prefill ~946 t/s, decode ~56.5 t/s (Strata ~1,260 / ~89). Gap now 1.33× on
   prefill, 1.58× on decode. Next: prefill attention (SIMT, 1.6 s per 8k prompt) and the verify / draft cost.
+- **Decode on W1-like text is bound by expert misses (honest read):** at 8k depth on fresh code the warm hit rate is
+  85–87 % (VRAM holds ~32 % of the 24,576 experts), ~58 misses per token; a 3-row verify is ~33 ms of GPU time, of
+  which ~5–6 ms is waiting for miss copies after each layer's routing. Ruled out this evening: next-layer prefetch
+  (wasted PCIe on wrong guesses, L-029), more copy blocks, more staging slots, k = 3 drafts; CPU compute of misses
+  (EXL3 decode on the 6-core i5 is ~5× slower than PCIe per expert). Strata's edge here is its 3.4 bpw dense weights
+  (~1.6 GB more VRAM → ~700 more expert slots) plus CPU expert compute on IQ3_S. **For the owner:** reaching Strata
+  +20 % on W1 decode probably needs a quant with lower-bit dense layers (frees VRAM for experts); I am not changing
+  the pinned quant without you. Kernel work continues meanwhile (verify HC rows fusion, prefill attention).
 - Working files on VENE live in `/mnt/chonker/bespoke-data/scratch/` (inputs, serve script, corpus shim, dumps).
 - Strata (W1): ~88–93 t/s decode, ~1,250 t/s prefill. Remaining gap mostly: verify cost (expert GEMVs at 3.5 bit are
   ~500 GB/s, unique experts per verify ~2.5× a step), draft cost 2.2 ms, prefill ~2×.
