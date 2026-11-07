@@ -701,7 +701,7 @@ extern "C" __global__ void batch_gemv2(const Exl3Desc* __restrict__ desc, const 
 // (-1: zero-copy fallback, -2: resident).
 extern "C" __global__ void moe_build_desc(const int* __restrict__ idx, const int* __restrict__ resid,
                                           const Exl3Desc* __restrict__ sdesc, const unsigned long long* __restrict__ range_off,
-                                          unsigned long long store_dev, unsigned long long pool_dev, unsigned long long slot_bytes,
+                                          unsigned long long store_dev, const unsigned long long* __restrict__ slot_tab, unsigned long long slot_bytes,
                                           const Exl3Desc* __restrict__ shared3, int l, int n_exp, int nr,
                                           Exl3Desc* __restrict__ gu, Exl3Desc* __restrict__ dn,
                                           int* __restrict__ stage_ctr, int n_stage, unsigned long long stage_dev, int* __restrict__ stage_rec)
@@ -722,7 +722,7 @@ extern "C" __global__ void moe_build_desc(const int* __restrict__ idx, const int
         int slot = resid[key];
         unsigned long long to = 0;
         int ph = 0;
-        if (slot >= 0) { to = pool_dev + (unsigned long long) slot * slot_bytes; stage_rec[t] = -2; }
+        if (slot >= 0) { to = slot_tab[slot]; stage_rec[t] = -2; }
         else
         {
             int ss = atomicAdd(stage_ctr, 1);

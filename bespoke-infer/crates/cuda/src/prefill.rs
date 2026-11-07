@@ -358,6 +358,14 @@ impl<'a> Engine<'a> {
     fn prefill_impl(&mut self, tokens: &[u32], ngram_ids: &[Vec<u64>], all: bool) -> Result<Vec<Vec<f32>>> {
         ensure!(!tokens.is_empty() && tokens.len() == ngram_ids.len(), "prefill: bad input");
         ensure!(self.pos + tokens.len() <= self.max_ctx, "context full");
+        // The elastic expert slots give their VRAM back for the prefill's temporaries, and return after it.
+        self.elastic_shrink()?;
+        let r = self.prefill_impl_inner(tokens, ngram_ids, all);
+        self.elastic_grow()?;
+        r
+    }
+
+    fn prefill_impl_inner(&mut self, tokens: &[u32], ngram_ids: &[Vec<u64>], all: bool) -> Result<Vec<Vec<f32>>> {
         // Layer-major passes (default): every layer over up to BESPOKE_PF_PASS tokens before the next, so each
         // non-resident expert crosses PCIe once per pass instead of once per micro-batch. BESPOKE_PF_PASS=0: the old
         // token-major micro-batches.
@@ -1100,7 +1108,7 @@ impl<'a> Engine<'a> {
                     ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "prefill expert copy: {r:?}");
                     dst
                 } else {
-                    self.cache.pool_dev + (self.resid_host[l * c.num_experts + e] as usize * self.cache.slot_bytes) as u64
+                    self.cache.slot_host[self.resid_host[l * c.num_experts + e] as usize]
                 };
                 let from = self.store.dev + off as u64;
                 for (pi, d) in self.store.descs[l][e].iter().enumerate() {

@@ -178,6 +178,12 @@ pub(crate) struct ExpertCache {
     pub(crate) _pool: CudaSlice<u8>,
     pub pool_dev: u64,
     pub(crate) slot_bytes: usize,
+    /// Slot -> device address (base pool, then the elastic pool), mirrored on the device for the kernels.
+    pub(crate) slot_host: Vec<u64>,
+    pub(crate) slot_tab: CudaSlice<u64>,
+    /// Base slots; the elastic pool (VRAM lent between prefills) holds slots base .. base + n_elastic.
+    pub(crate) n_base: usize,
+    pub(crate) elastic: Option<CudaSlice<u8>>,
     pub(crate) free: Vec<usize>,
     /// (layer, expert) -> (slot, reference score)
     pub(crate) map: HashMap<(usize, usize), (usize, f64)>,
@@ -211,10 +217,18 @@ impl ExpertCache {
         ensure!(slots > 32, "expert cache budget too small: {slots} slots");
         let pool = gpu.stream.alloc_zeros::<u8>(slots * slot_bytes)?;
         let pool_dev = pool.device_ptr(&gpu.stream).0;
+        // Room for up to 4,096 elastic slots in the address table.
+        let mut slot_host: Vec<u64> = (0..slots).map(|i| pool_dev + (i * slot_bytes) as u64).collect();
+        slot_host.resize(slots + 4096, 0);
+        let slot_tab = gpu.stream.clone_htod(&slot_host)?;
         Ok(ExpertCache {
             _pool: pool,
             pool_dev,
             slot_bytes,
+            slot_host,
+            slot_tab,
+            n_base: slots,
+            elastic: None,
             free: (0..slots).rev().collect(),
             map: HashMap::new(),
             order: Default::default(),
@@ -232,6 +246,43 @@ impl ExpertCache {
 
     pub fn slots(&self) -> usize {
         self.free.len() + self.map.len()
+    }
+
+    /// Lend `slots` extra slots in a new elastic pool (no-op if one exists).
+    fn grow(&mut self, gpu: &Gpu, slots: usize) -> Result<usize> {
+        use cudarc::driver::DevicePtr;
+        let slots = slots.min(4096);
+        if self.elastic.is_some() || slots < 16 {
+            return Ok(0);
+        }
+        let pool = gpu.stream.alloc_zeros::<u8>(slots * self.slot_bytes)?;
+        let base = pool.device_ptr(&gpu.stream).0;
+        for i in 0..slots {
+            self.slot_host[self.n_base + i] = base + (i * self.slot_bytes) as u64;
+            self.free.push(self.n_base + i);
+        }
+        gpu.stream.memcpy_htod(&self.slot_host, &mut self.slot_tab)?;
+        self.elastic = Some(pool);
+        Ok(slots)
+    }
+
+    /// Take the elastic pool back: its residents are evicted (their scores stay in the history), the pool freed.
+    fn shrink(&mut self, gpu: &Gpu, resid: &mut [i32], n_exp: usize) -> Result<()> {
+        if self.elastic.is_none() {
+            return Ok(());
+        }
+        let nb = self.n_base;
+        let gone: Vec<((usize, usize), (usize, f64))> = self.map.iter().filter(|(_, v)| v.0 >= nb).map(|(k, v)| (*k, *v)).collect();
+        for (key, (_, sc)) in gone {
+            self.map.remove(&key);
+            self.order.remove(&(OrdF64(sc), key));
+            self.hist.insert(key, sc);
+            resid[key.0 * n_exp + key.1] = -1;
+        }
+        self.free.retain(|&s| s < nb);
+        gpu.stream.synchronize()?;
+        self.elastic = None;
+        Ok(())
     }
 
     /// After a token: account hits / misses of its routing (`routes[l]` = experts used in layer l), admit the misses
@@ -301,7 +352,7 @@ impl ExpertCache {
             self.map.insert(key, (slot, ns));
             resid[key.0 * n_exp + key.1] = slot as i32;
             let (off, len) = store.ranges[key.0][key.1];
-            let dst = self.pool_dev + (slot * self.slot_bytes) as u64;
+            let dst = self.slot_host[slot];
             let r = if let Some(&ss) = staged.get(&key) {
                 // Already in VRAM from this token's staging: device-to-device.
                 unsafe { cudarc::driver::sys::cuMemcpyDtoDAsync_v2(dst, stage_dev + (ss * self.slot_bytes) as u64, len, gpu.stream.cu_stream()) }
@@ -652,6 +703,41 @@ impl<'a> Engine<'a> {
         self.pos = pos;
         self.snaps.retain(|x| x.0 <= pos);
         Ok(())
+    }
+
+    /// Lend free VRAM (minus a reserve for decode temporaries) to the expert cache until the next prefill.
+    pub fn elastic_grow(&mut self) -> Result<()> {
+        if std::env::var("BESPOKE_ELASTIC").as_deref() == Ok("0") {
+            return Ok(());
+        }
+        let s = self.gpu.stream.clone();
+        s.synchronize()?;
+        unsafe {
+            let mut pool: cudarc::driver::sys::CUmemoryPool = std::ptr::null_mut();
+            let mut dev: cudarc::driver::sys::CUdevice = 0;
+            cudarc::driver::sys::cuCtxGetDevice(&mut dev);
+            if cudarc::driver::sys::cuDeviceGetDefaultMemPool(&mut pool, dev) == cudarc::driver::sys::CUresult::CUDA_SUCCESS {
+                cudarc::driver::sys::cuMemPoolTrimTo(pool, 0);
+            }
+        }
+        let (free, _) = cudarc::driver::result::mem_get_info()?;
+        let reserve = std::env::var("BESPOKE_ELASTIC_RESERVE_MIB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(512) << 20;
+        let n = free.saturating_sub(reserve) / self.cache.slot_bytes;
+        self.cache.grow(self.gpu, n)?;
+        Ok(())
+    }
+
+    /// Return the lent VRAM (before a prefill).
+    pub fn elastic_shrink(&mut self) -> Result<()> {
+        let ne = self.cfg.num_experts;
+        self.cache.shrink(self.gpu, &mut self.resid_host, ne)?;
+        let s = self.gpu.stream.clone();
+        s.memcpy_htod(&self.resid_host, &mut self.resid_dev)?;
+        Ok(())
+    }
+
+    pub fn cache_slots(&self) -> usize {
+        self.cache.slots()
     }
 
     pub fn cache_stats(&self) -> (u64, u64) {
@@ -1626,12 +1712,12 @@ impl<'a> Engine<'a> {
         let mut rec = tmp::<i32>(&s, t * nr)?;
         {
             let shared = self.shared_dev.slice(l * 3 * sz..(l + 1) * 3 * sz);
-            let (store_dev, pool_dev, slot_bytes) = (self.store.dev, self.cache.pool_dev, self.cache.slot_bytes as u64);
+            let (store_dev, slot_bytes) = (self.store.dev, self.cache.slot_bytes as u64);
             let (li, nexp, nri) = (l as i32, c.num_experts as i32, nr as i32);
             let stage_dev = self.stage.device_ptr(&s).0;
             let n_stage = self.n_stage as i32;
             let mut b = s.launch_builder(&self.k.moe_desc);
-            b.arg(&idx).arg(&self.resid_dev).arg(&self.sdesc_dev).arg(&self.range_dev).arg(&store_dev).arg(&pool_dev)
+            b.arg(&idx).arg(&self.resid_dev).arg(&self.sdesc_dev).arg(&self.range_dev).arg(&store_dev).arg(&self.cache.slot_tab)
                 .arg(&slot_bytes).arg(&shared).arg(&li).arg(&nexp).arg(&nri).arg(&mut gu).arg(&mut dn)
                 .arg(&mut self.stage_ctr).arg(&n_stage).arg(&stage_dev).arg(&mut rec);
             unsafe { b.launch(grid(t, 32, 0))? };
@@ -1739,14 +1825,14 @@ impl<'a> Engine<'a> {
             let (mut gu, mut dn) = self.moe_dev.split_at_mut(dn_off);
             let mut gu = gu.slice_mut(gu_off..dn_off);
             let mut dn = dn.slice_mut(0..ne * sz);
-            let (store_dev, pool_dev, slot_bytes) = (self.store.dev, self.cache.pool_dev, self.cache.slot_bytes as u64);
+            let (store_dev, slot_bytes) = (self.store.dev, self.cache.slot_bytes as u64);
             let (li, nexp, nri) = (l as i32, c.num_experts as i32, nr as i32);
             use cudarc::driver::DevicePtr;
             let stage_dev = self.stage.device_ptr(&s).0;
             let n_stage = self.n_stage as i32;
             let mut rec = self.stage_rec.slice_mut(l * nr..(l + 1) * nr);
             let mut b = s.launch_builder(&self.k.moe_desc);
-            b.arg(&idx).arg(&self.resid_dev).arg(&self.sdesc_dev).arg(&self.range_dev).arg(&store_dev).arg(&pool_dev)
+            b.arg(&idx).arg(&self.resid_dev).arg(&self.sdesc_dev).arg(&self.range_dev).arg(&store_dev).arg(&self.cache.slot_tab)
                 .arg(&slot_bytes).arg(&shared).arg(&li).arg(&nexp).arg(&nri).arg(&mut gu).arg(&mut dn)
                 .arg(&mut self.stage_ctr).arg(&n_stage).arg(&stage_dev).arg(&mut rec);
             unsafe { b.launch(grid(1, 32, 0))? };

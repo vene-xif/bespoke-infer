@@ -543,7 +543,7 @@ fn main() -> Result<()> {
                     let (dh, dm) = (h1 - h0, m1 - m0);
                     if pass == 1 {
                         let ps = eng.pred_stats;
-                        println!("depth {d}: {:.1} ms/token ({:.1} t/s), cache hit rate {:.1} %, misses/token {:.1}; next-layer prediction recall {:.3}, of misses {:.3}; experts per layer over 5 tokens {:.1} / 50", dt * 1e3, 1.0 / dt, 100.0 * dh as f64 / (dh + dm).max(1) as f64, dm as f64 / n as f64, ps[0] as f64 / ps[1].max(1) as f64, ps[2] as f64 / ps[3].max(1) as f64, eng.union_stats[0] as f64 / eng.union_stats[1].max(1) as f64);
+                        println!("depth {d}: [{} slots] {:.1} ms/token ({:.1} t/s), cache hit rate {:.1} %, misses/token {:.1}; next-layer prediction recall {:.3}, of misses {:.3}; experts per layer over 5 tokens {:.1} / 50", eng.cache_slots(), dt * 1e3, 1.0 / dt, 100.0 * dh as f64 / (dh + dm).max(1) as f64, dm as f64 / n as f64, ps[0] as f64 / ps[1].max(1) as f64, ps[2] as f64 / ps[3].max(1) as f64, eng.union_stats[0] as f64 / eng.union_stats[1].max(1) as f64);
                     }
                 }
             }
