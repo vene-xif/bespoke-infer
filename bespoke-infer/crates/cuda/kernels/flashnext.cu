@@ -605,7 +605,7 @@ extern "C" __global__ void moe_combine(const float* __restrict__ y, const float*
 // lane+32), resolves each step's 16-bit window by shuffles, and decodes steps lane*8 .. lane*8+7, which by the
 // tensor-core permutation are rows {r0, r0+1, r0+8, r0+9} of columns c0 = lane/4 and c0+8. Fixed-order reductions.
 extern "C" __global__ void batch_gemv2(const Exl3Desc* __restrict__ desc, const float* __restrict__ xr, int xr_stride,
-                                       float* __restrict__ part, int part_stride, int splits)
+                                       float* __restrict__ part, int part_stride, int splits, int phase)
 {
     extern __shared__ float sx[];  // this split's slice of xr_j
     __shared__ float red[4][16];
