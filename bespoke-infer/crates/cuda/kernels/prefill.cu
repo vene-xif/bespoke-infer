@@ -1,0 +1,820 @@
+// Prefill kernels for Flash Next: batched over a ubatch of T tokens. Tensor-core GEMMs (WMMA, f16 inputs, f32
+// accumulate) for EXL3 and dense f16 weights, row-batched norms / hyper-connections, sequential Gated DeltaNet
+// scan, batched attention. Checked against the decode kernels (same math) and the CPU reference.
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+#include <mma.h>
+#include <stdint.h>
+#include <float.h>
+using namespace nvcuda;
+
+__device__ __forceinline__ float sigm(float x) { return 1.f / (1.f + expf(-x)); }
+__device__ __forceinline__ float silu_(float x) { return x * sigm(x); }
+__device__ __forceinline__ float softplus_(float x) { return x > 20.f ? x : log1pf(expf(x)); }
+__device__ __forceinline__ float ldw(const void* w, int wtype, size_t i)
+{
+    return wtype == 0 ? __half2float(((const half*) w)[i]) : __bfloat162float(((const __nv_bfloat16*) w)[i]);
+}
+
+struct Exl3Desc
+{
+    const uint16_t* trellis;
+    const half* suh;
+    const half* svh;
+    int k, n, words, ka, half_k, cb;
+    int phase;
+    int pad_;
+};
+
+__device__ __forceinline__ half decode_state(uint32_t x, int cb)
+{
+    if (cb == 2)
+    {
+        x *= 0x83DCD12Du;
+        uint32_t sum = __dp4a(x, 0x01010101u, 0x6400u);
+        return __hfma(__ushort_as_half((unsigned short) sum), __ushort_as_half(0x1eee), __ushort_as_half(0xc931));
+    }
+    if (cb == 1) x *= 0xCBAC1FEDu;
+    else { x *= 89226354u; x += 64248484u; }
+    x = (x & 0x8fff8fffu) ^ 0x3b603b60u;
+    return __hadd(__ushort_as_half((unsigned short) (x & 0xffff)), __ushort_as_half((unsigned short) (x >> 16)));
+}
+
+__device__ __forceinline__ int end_bit(int p, int ka, int half_k)
+{
+    if (!half_k) return (p + 1) * ka;
+    int bits2 = 2 * ka + 1;
+    return (p & 1) ? ((p + 1) >> 1) * bits2 : (p >> 1) * bits2 + ka;
+}
+
+__device__ __forceinline__ int perm_cell(int p)
+{
+    int t = p >> 3, j = p & 7;
+    int r = (t & 3) * 2 + ((j & 1) ? 1 : 0) + ((j & 2) ? 8 : 0);
+    int c = (t >> 2) + ((j & 4) ? 8 : 0);
+    return r * 16 + c;
+}
+
+// ------------------------------------------------------------------------------------------------ rotations
+
+// xr[t, :] = f16(H128(x[t, :] ∘ suh)) for a row-gather list (rows == null: rows 0..T-1). grid (K/128, T), 128 thr.
+extern "C" __global__ void rot_rows_in(const float* __restrict__ x, int x_stride, const int* __restrict__ rows,
+                                       const half* __restrict__ suh, half* __restrict__ xr, int k)
+{
+    __shared__ float s[128];
+    int t = blockIdx.y, i = threadIdx.x, off = blockIdx.x * 128;
+    int r = rows ? rows[t] : t;
+    s[i] = x[(size_t) r * x_stride + off + i] * __half2float(suh[off + i]);
+    __syncthreads();
+    for (int h = 1; h < 128; h <<= 1)
+    {
+        float a = s[i], b = s[i ^ h];
+        __syncthreads();
+        s[i] = (i & h) ? (b - a) : (a + b);
+        __syncthreads();
+    }
+    xr[(size_t) t * k + off + i] = __float2half(s[i] * 0.08838834764831845f);
+}
+
+// y[t, :] = H128(y[t, :]) ∘ svh, in place. grid (N/128, T), 128 threads.
+extern "C" __global__ void rot_rows_out(float* __restrict__ y, int n, const half* __restrict__ svh)
+{
+    __shared__ float s[128];
+    int t = blockIdx.y, i = threadIdx.x, off = blockIdx.x * 128;
+    float* yr = y + (size_t) t * n + off;
+    s[i] = yr[i];
+    __syncthreads();
+    for (int h = 1; h < 128; h <<= 1)
+    {
+        float a = s[i], b = s[i ^ h];
+        __syncthreads();
+        s[i] = (i & h) ? (b - a) : (a + b);
+        __syncthreads();
+    }
+    yr[i] = s[i] * 0.08838834764831845f * __half2float(svh[off + i]);
+}
+
+// ------------------------------------------------------------------------------------------------ EXL3 GEMM
+
+#define GM 64   // rows (tokens) per block
+#define GN 64   // columns per block (4 EXL3 tiles)
+// y[T, N] (f32) = xr[T, K] (f16, rotated) · Ŵ[K, N]. Block: 4 warps, 2x2 warp grid of 32x32 (2x2 WMMA 16x16).
+// Per k-tile (16 rows of Ŵ): the block decodes 4 EXL3 tiles (16 x 64 weights) into shared memory (each warp one
+// tile, a lane 8 steps), loads the 64 x 16 activation slab, and runs the MMAs.
+extern "C" __global__ void exl3_gemm(const Exl3Desc* __restrict__ desc, const half* __restrict__ xr, float* __restrict__ y, int T)
+{
+    __shared__ __align__(32) half sA[GM][16 + 8];
+    __shared__ __align__(32) half sB[16][GN + 8];
+    const Exl3Desc d = *desc;
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    int n0 = blockIdx.x * GN, m0 = blockIdx.y * GM;
+    int tiles_n = d.n / 16, tiles_k = d.k / 16;
+    int nwords = d.words >> 1, total = d.words * 16;
+    // This lane's 8 steps of tile column (n0/16 + warp): window positions, identical for every k-tile.
+    int s_first = end_bit(lane * 8, d.ka, d.half_k) - 16 + total;
+    int w_first = s_first >> 5;
+    int wi0 = w_first % nwords, wi1 = (w_first + 1) % nwords, wi2 = (w_first + 2) % nwords;
+    int sel[8], shf[8], cells[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+    {
+        int st = end_bit(lane * 8 + i, d.ka, d.half_k) - 16 + total - w_first * 32;
+        sel[i] = st >= 32;
+        shf[i] = 48 - (st - 32 * sel[i]);
+        cells[i] = perm_cell(lane * 8 + i);
+    }
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2][2];
+#pragma unroll
+    for (int a = 0; a < 2; ++a)
+#pragma unroll
+        for (int b = 0; b < 2; ++b) wmma::fill_fragment(acc[a][b], 0.f);
+    int wm = (warp >> 1) * 32, wn = (warp & 1) * 32;
+    int nt = n0 / 16 + warp;
+    for (int kt = 0; kt < tiles_k; ++kt)
+    {
+        // A slab: 64 x 16 halves = 1024; 128 threads x 8.
+        for (int i = threadIdx.x; i < GM * 16; i += blockDim.x)
+        {
+            int r = i / 16, c = i % 16;
+            sA[r][c] = (m0 + r < T) ? xr[(size_t) (m0 + r) * d.k + kt * 16 + c] : __float2half(0.f);
+        }
+        // B slab: warp decodes tile (kt, nt).
+        if (nt < tiles_n)
+        {
+            const uint32_t* tp = (const uint32_t*) (d.trellis + ((size_t) kt * tiles_n + nt) * d.words);
+            uint32_t w0 = lane < nwords ? tp[lane] : 0u, w1 = lane + 32 < nwords ? tp[lane + 32] : 0u;
+            uint32_t a0 = __shfl_sync(0xffffffff, w0, wi0 & 31), a1 = __shfl_sync(0xffffffff, w1, wi0 & 31);
+            uint32_t b0 = __shfl_sync(0xffffffff, w0, wi1 & 31), b1 = __shfl_sync(0xffffffff, w1, wi1 & 31);
+            uint32_t c0 = __shfl_sync(0xffffffff, w0, wi2 & 31), c1 = __shfl_sync(0xffffffff, w1, wi2 & 31);
+            uint32_t A = wi0 >= 32 ? a1 : a0, B = wi1 >= 32 ? b1 : b0, C = wi2 >= 32 ? c1 : c0;
+            uint64_t AB = ((uint64_t) A << 32) | B, BC = ((uint64_t) B << 32) | C;
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+            {
+                uint32_t win = (uint32_t) ((sel[i] ? BC : AB) >> shf[i]) & 0xffff;
+                int cell = cells[i];
+                sB[cell >> 4][warp * 16 + (cell & 15)] = decode_state(win, d.cb);
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int a = 0; a < 2; ++a)
+        {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> fa;
+            wmma::load_matrix_sync(fa, &sA[wm + a * 16][0], 16 + 8);
+#pragma unroll
+            for (int b = 0; b < 2; ++b)
+            {
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> fb;
+                wmma::load_matrix_sync(fb, &sB[0][wn + b * 16], GN + 8);
+                wmma::mma_sync(acc[a][b], fa, fb, acc[a][b]);
+            }
+        }
+        __syncthreads();
+    }
+    // Store via shared staging to guard the T edge.
+    __shared__ float sC[4][16][16];
+#pragma unroll
+    for (int a = 0; a < 2; ++a)
+#pragma unroll
+        for (int b = 0; b < 2; ++b)
+        {
+            wmma::store_matrix_sync(&sC[warp][0][0], acc[a][b], 16, wmma::mem_row_major);
+            __syncwarp();
+            for (int i = lane; i < 256; i += 32)
+            {
+                int r = m0 + wm + a * 16 + i / 16, c = n0 + wn + b * 16 + i % 16;
+                if (r < T && c < d.n) y[(size_t) r * d.n + c] = sC[warp][i / 16][i % 16];
+            }
+            __syncwarp();
+        }
+}
+
+// ------------------------------------------------------------------------------------------------ dense f16 GEMM
+
+// y[T, out] = x[T, in] (f32 -> f16) · W[out, in]^T (f16, torch layout). 64x64 block tile, 4 warps of 32x32.
+extern "C" __global__ void dense_gemm(const half* __restrict__ w, const float* __restrict__ x, float* __restrict__ y, int T, int out, int in)
+{
+    __shared__ __align__(32) half sA[GM][16 + 8];
+    __shared__ __align__(32) half sB[16][GN + 8];
+    __shared__ float sC[4][16][16];
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    int n0 = blockIdx.x * GN, m0 = blockIdx.y * GM;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2][2];
+#pragma unroll
+    for (int a = 0; a < 2; ++a)
+#pragma unroll
+        for (int b = 0; b < 2; ++b) wmma::fill_fragment(acc[a][b], 0.f);
+    int wm = (warp >> 1) * 32, wn = (warp & 1) * 32;
+    for (int k0 = 0; k0 < in; k0 += 16)
+    {
+        for (int i = threadIdx.x; i < GM * 16; i += blockDim.x)
+        {
+            int r = i / 16, c = i % 16;
+            sA[r][c] = (m0 + r < T && k0 + c < in) ? __float2half(x[(size_t) (m0 + r) * in + k0 + c]) : __float2half(0.f);
+        }
+        for (int i = threadIdx.x; i < 16 * GN; i += blockDim.x)
+        {
+            int r = i / GN, c = i % GN;  // r: k, c: output
+            sB[r][c] = (n0 + c < out && k0 + r < in) ? w[(size_t) (n0 + c) * in + k0 + r] : __float2half(0.f);
+        }
+        __syncthreads();
+#pragma unroll
+        for (int a = 0; a < 2; ++a)
+        {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> fa;
+            wmma::load_matrix_sync(fa, &sA[wm + a * 16][0], 16 + 8);
+#pragma unroll
+            for (int b = 0; b < 2; ++b)
+            {
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> fb;
+                wmma::load_matrix_sync(fb, &sB[0][wn + b * 16], GN + 8);
+                wmma::mma_sync(acc[a][b], fa, fb, acc[a][b]);
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int a = 0; a < 2; ++a)
+#pragma unroll
+        for (int b = 0; b < 2; ++b)
+        {
+            wmma::store_matrix_sync(&sC[warp][0][0], acc[a][b], 16, wmma::mem_row_major);
+            __syncwarp();
+            for (int i = lane; i < 256; i += 32)
+            {
+                int r = m0 + wm + a * 16 + i / 16, c = n0 + wn + b * 16 + i % 16;
+                if (r < T && c < out) y[(size_t) r * out + c] = sC[warp][i / 16][i % 16];
+            }
+            __syncwarp();
+        }
+}
+
+// ------------------------------------------------------------------------------------------------ row-batched HC
+
+// mixed[t, i] = mean_s sigmoid(up[t, s*h+i]) * normed[t, s*h+i]
+extern "C" __global__ void hc_mix_rows(const float* __restrict__ normed, const float* __restrict__ up, float* __restrict__ mixed, int h, int hc, int T)
+{
+    size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (size_t) T * h) return;
+    size_t t = idx / h, i = idx % h;
+    float a = 0.f;
+    for (int s = 0; s < hc; ++s) a += sigm(up[t * hc * h + s * h + i]) * normed[t * hc * h + s * h + i];
+    mixed[idx] = a / hc;
+}
+
+// hs[t, s*h+i] += out[t, i] * 2 sigmoid(inj[t, s] / hc)
+extern "C" __global__ void hc_inject_rows(float* __restrict__ hs, const float* __restrict__ out, const float* __restrict__ inj, int h, int hc, int T)
+{
+    size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (size_t) T * hc * h) return;
+    size_t t = idx / (hc * h), s = (idx / h) % hc, i = idx % h;
+    hs[idx] += out[t * h + i] * 2.f * sigm(inj[t * hc + s] / hc);
+}
+
+// ------------------------------------------------------------------------------------------------ GDN prefill
+
+// Causal depthwise conv (kernel 4) over T rows with rolling state [ch, 3], SiLU. One thread per channel, loop t.
+extern "C" __global__ void conv4_seq(const float* __restrict__ x, float* __restrict__ state, const void* __restrict__ w, int wtype,
+                                     float* __restrict__ y, int ch, int T)
+{
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= ch) return;
+    float s0 = state[c * 3], s1 = state[c * 3 + 1], s2 = state[c * 3 + 2];
+    float w0 = ldw(w, wtype, c * 4), w1 = ldw(w, wtype, c * 4 + 1), w2 = ldw(w, wtype, c * 4 + 2), w3 = ldw(w, wtype, c * 4 + 3);
+    for (int t = 0; t < T; ++t)
+    {
+        float v = x[(size_t) t * ch + c];
+        y[(size_t) t * ch + c] = silu_(w0 * s0 + w1 * s1 + w2 * s2 + w3 * v);
+        s0 = s1; s1 = s2; s2 = v;
+    }
+    state[c * 3] = s0; state[c * 3 + 1] = s1; state[c * 3 + 2] = s2;
+}
+
+// Gated delta rule over T tokens for one value head per block (128 threads = value dims; thread j owns column j of
+// the 128 x 128 state, kept in registers... in shared memory: 64 KB). Same per-step math as gdn_step.
+extern "C" __global__ void gdn_seq(const float* __restrict__ conv, int conv_stride, const float* __restrict__ a, const float* __restrict__ b,
+                                   const float* __restrict__ z, float* __restrict__ S, const void* __restrict__ a_log,
+                                   const void* __restrict__ dt_bias, const void* __restrict__ norm_w, int pwtype,
+                                   float* __restrict__ out, int nk, int nv, float eps, int T)
+{
+    const int dk = 128, dv = 128;
+    extern __shared__ float sS[];  // [dk][dv]
+    __shared__ float q[128], kk[128], red[4];
+    int hv = blockIdx.x, j = threadIdx.x, lane = j & 31, warp = j >> 5;
+    int hk = hv / (nv / nk), kd = nk * dk;
+    float* Sh = S + (size_t) hv * dk * dv;
+    for (int i = 0; i < dk; ++i) sS[i * dv + j] = Sh[i * dv + j];
+    float alog = expf(ldw(a_log, pwtype, hv)), dtb = ldw(dt_bias, pwtype, hv), nw = ldw(norm_w, pwtype, j);
+    for (int t = 0; t < T; ++t)
+    {
+        const float* cr = conv + (size_t) t * conv_stride;
+        float qv = cr[hk * dk + j], kv = cr[kd + hk * dk + j];
+        // l2 norms of q and k (block reductions over the 128 dims).
+        float qs = qv * qv, ks = kv * kv;
+        for (int o = 16; o > 0; o >>= 1) { qs += __shfl_xor_sync(0xffffffff, qs, o); ks += __shfl_xor_sync(0xffffffff, ks, o); }
+        __syncthreads();
+        if (lane == 0) red[warp] = qs;
+        __syncthreads();
+        float qn = red[0] + red[1] + red[2] + red[3];
+        __syncthreads();
+        if (lane == 0) red[warp] = ks;
+        __syncthreads();
+        float kn = red[0] + red[1] + red[2] + red[3];
+        q[j] = qv * rsqrtf(qn + 1e-6f) * rsqrtf((float) dk);
+        kk[j] = kv * rsqrtf(kn + 1e-6f);
+        __syncthreads();
+        float v = cr[2 * kd + hv * dv + j];
+        float beta = sigm(b[(size_t) t * nv + hv]);
+        float decay = expf(-alog * softplus_(a[(size_t) t * nv + hv] + dtb));
+        float mem = 0.f;
+        for (int i = 0; i < dk; ++i) { float sv = sS[i * dv + j] * decay; sS[i * dv + j] = sv; mem += sv * kk[i]; }
+        float delta = (v - mem) * beta;
+        float o = 0.f;
+        for (int i = 0; i < dk; ++i) { float sv = sS[i * dv + j] + kk[i] * delta; sS[i * dv + j] = sv; o += sv * q[i]; }
+        float ss = o * o;
+        for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffff, ss, off);
+        __syncthreads();
+        if (lane == 0) red[warp] = ss;
+        __syncthreads();
+        float tot = red[0] + red[1] + red[2] + red[3];
+        out[(size_t) t * nv * dv + hv * dv + j] = o * rsqrtf(tot / dv + eps) * nw * sigm(z[(size_t) t * nv * dv + hv * dv + j]);
+    }
+    for (int i = 0; i < dk; ++i) Sh[i * dv + j] = sS[i * dv + j];
+}
+
+// ------------------------------------------------------------------------------------------------ attention prefill
+
+// Per token row t (position p0 + t): q / gate / k / v prep exactly as attn_prep. grid (nh + nkv, T), hd threads.
+extern "C" __global__ void attn_prep_rows(const float* __restrict__ q_raw, const float* __restrict__ k_raw, const float* __restrict__ v_raw,
+                                          const void* __restrict__ qn_w, const void* __restrict__ kn_w, int wtype,
+                                          float* __restrict__ q, float* __restrict__ gate, float* __restrict__ kcache, float* __restrict__ vcache,
+                                          int nh, int nkv, int hd, int rot, int p0, float theta, float eps)
+{
+    __shared__ float s[256];
+    __shared__ float red[8];
+    int hblk = blockIdx.x, t = blockIdx.y, d = threadIdx.x, pos = p0 + t;
+    bool is_q = hblk < nh;
+    int hh = is_q ? hblk : hblk - nh;
+    float x = is_q ? q_raw[(size_t) t * nh * 2 * hd + hh * 2 * hd + d] : k_raw[(size_t) t * nkv * hd + hh * hd + d];
+    float ss = x * x;
+    for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffff, ss, o);
+    if ((d & 31) == 0) red[d >> 5] = ss;
+    __syncthreads();
+    float tot = 0.f;
+    for (int i = 0; i < (int) (blockDim.x >> 5); ++i) tot += red[i];
+    x = x * rsqrtf(tot / hd + eps) * (1.f + ldw(is_q ? qn_w : kn_w, wtype, d));
+    s[d] = x;
+    __syncthreads();
+    int half_r = rot / 2;
+    if (d < rot)
+    {
+        int i = d < half_r ? d : d - half_r;
+        double ang = pos / pow((double) theta, (double) (2 * i) / rot);
+        float sn = (float) sin(ang), cs = (float) cos(ang);
+        x = d < half_r ? s[d] * cs - s[d + half_r] * sn : s[d] * cs + s[d - half_r] * sn;
+    }
+    if (is_q)
+    {
+        q[(size_t) t * nh * hd + hh * hd + d] = x;
+        gate[(size_t) t * nh * hd + hh * hd + d] = q_raw[(size_t) t * nh * 2 * hd + hh * 2 * hd + hd + d];
+    }
+    else
+    {
+        kcache[((size_t) pos * nkv + hh) * hd + d] = x;
+        vcache[((size_t) pos * nkv + hh) * hd + d] = v_raw[(size_t) t * nkv * hd + hh * hd + d];
+    }
+}
+
+// Attention of query row t (position p0 + t) over its key list: dense 0..p when sel == null, else sel[t, 0..n_sel[t]).
+// At most 2048 + ratio keys (QSA bounds every query). One block per (head, t), hd = 256 threads: warps compute
+// scores into shared memory, then softmax and one value dim per thread. Output gated by sigmoid(gate).
+#define MAX_KEYS 2064
+extern "C" __global__ void attn_rows(const float* __restrict__ q, const float* __restrict__ gate, const float* __restrict__ kcache,
+                                     const float* __restrict__ vcache, const int* __restrict__ sel, int sel_stride, const int* __restrict__ n_sel,
+                                     float* __restrict__ out, int nh, int nkv, int hd, int p0, float scale)
+{
+    __shared__ float sc[MAX_KEYS];
+    __shared__ int ps[MAX_KEYS];
+    __shared__ float red[8];
+    int hh = blockIdx.x, t = blockIdx.y, kh = hh / (nh / nkv);
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    int n = sel ? n_sel[t] : p0 + t + 1;
+    const float* qh = q + (size_t) t * nh * hd + hh * hd;
+    float qv[8];
+    for (int i = 0; i < 8; ++i) qv[i] = qh[lane * 8 + i];
+    for (int i = warp; i < n; i += nw)
+    {
+        int j = sel ? sel[(size_t) t * sel_stride + i] : i;
+        const float* kr = kcache + ((size_t) j * nkv + kh) * hd + lane * 8;
+        float4 a = ((const float4*) kr)[0], b = ((const float4*) kr)[1];
+        float s = qv[0] * a.x + qv[1] * a.y + qv[2] * a.z + qv[3] * a.w + qv[4] * b.x + qv[5] * b.y + qv[6] * b.z + qv[7] * b.w;
+        for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffff, s, o);
+        if (lane == 0) { sc[i] = s * scale; ps[i] = j; }
+    }
+    __syncthreads();
+    float m = -FLT_MAX;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) m = fmaxf(m, sc[i]);
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, o));
+    if (lane == 0) red[warp] = m;
+    __syncthreads();
+    m = red[0];
+    for (int i = 1; i < nw; ++i) m = fmaxf(m, red[i]);
+    __syncthreads();
+    int d = threadIdx.x;
+    float l = 0.f, acc = 0.f;
+    for (int i = 0; i < n; ++i)
+    {
+        float w = expf(sc[i] - m);
+        l += w;
+        acc += w * vcache[((size_t) ps[i] * nkv + kh) * hd + d];
+    }
+    size_t o = (size_t) t * nh * hd + hh * hd + d;
+    out[o] = acc / l * sigm(gate[o]);
+}
+
+// ------------------------------------------------------------------------------------------------ QSA prefill
+
+// Raw indexer keys for T rows, and indexer queries (normed + RoPE). grid (T), ihd threads; qk_raw [T, (ih+1)*ihd].
+extern "C" __global__ void qsa_rows(const float* __restrict__ qk_raw, float* __restrict__ raw_keys, float* __restrict__ iq,
+                                    const void* __restrict__ qn_w, int wtype, int ih, int ihd, int rot, int p0, float theta, float eps)
+{
+    __shared__ float tmp[128];
+    __shared__ float red[4];
+    int t = blockIdx.x, d = threadIdx.x, pos = p0 + t, half_r = rot / 2;
+    const float* row = qk_raw + (size_t) t * (ih + 1) * ihd;
+    raw_keys[(size_t) pos * ihd + d] = row[ih * ihd + d];
+    for (int hh = 0; hh < ih; ++hh)
+    {
+        float x = row[hh * ihd + d];
+        float ss = x * x;
+        for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffff, ss, o);
+        __syncthreads();
+        if ((d & 31) == 0) red[d >> 5] = ss;
+        __syncthreads();
+        float tot = red[0] + red[1] + red[2] + red[3];
+        tmp[d] = x * rsqrtf(tot / ihd + eps) * (1.f + ldw(qn_w, wtype, d));
+        __syncthreads();
+        float v = tmp[d];
+        if (d < rot)
+        {
+            int i = d < half_r ? d : d - half_r;
+            double ang = pos / pow((double) theta, (double) (2 * i) / rot);
+            float sn = (float) sin(ang), cs = (float) cos(ang);
+            v = d < half_r ? tmp[d] * cs - tmp[d + half_r] * sn : tmp[d] * cs + tmp[d - half_r] * sn;
+        }
+        iq[(size_t) t * ih * ihd + hh * ihd + d] = v;
+        __syncthreads();
+    }
+}
+
+// Block keys b in [b0, b1): pooled raw keys of the block, RMSNorm (1 + w), RoPE at the block start. grid (b1 - b0).
+extern "C" __global__ void qsa_blocks(const float* __restrict__ raw_keys, float* __restrict__ block_keys, const void* __restrict__ kn_w, int wtype,
+                                      int ihd, int ratio, int rot, int b0, float theta, float eps)
+{
+    __shared__ float tmp[128];
+    __shared__ float red[4];
+    int b = b0 + blockIdx.x, d = threadIdx.x, half_r = rot / 2;
+    float m = 0.f;
+    for (int t = b * ratio; t < (b + 1) * ratio; ++t) m += raw_keys[(size_t) t * ihd + d];
+    m /= ratio;
+    float ss = m * m;
+    for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffff, ss, o);
+    if ((d & 31) == 0) red[d >> 5] = ss;
+    __syncthreads();
+    float tot = red[0] + red[1] + red[2] + red[3];
+    tmp[d] = m * rsqrtf(tot / ihd + eps) * (1.f + ldw(kn_w, wtype, d));
+    __syncthreads();
+    float v = tmp[d];
+    if (d < rot)
+    {
+        int i = d < half_r ? d : d - half_r;
+        double ang = (b * ratio) / pow((double) theta, (double) (2 * i) / rot);
+        float sn = (float) sin(ang), cs = (float) cos(ang);
+        v = d < half_r ? tmp[d] * cs - tmp[d + half_r] * sn : tmp[d] * cs + tmp[d - half_r] * sn;
+    }
+    block_keys[(size_t) b * ihd + d] = v;
+}
+
+// Scores of query row t over its complete blocks (n_t = (p0 + t + 1) / ratio): one warp per block.
+// grid (ceil(nb_max / 8), T), 256 threads. scores [T, nb_max].
+extern "C" __global__ void qsa_score_rows(const float* __restrict__ iq, const float* __restrict__ block_keys, float* __restrict__ scores,
+                                          int nb_max, int ih, int ihd, int ratio, int p0)
+{
+    int t = blockIdx.y, b = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    int nb = (p0 + t + 1) / ratio;
+    if (b >= nb) return;
+    const float4 k = ((const float4*) (block_keys + (size_t) b * ihd))[lane];
+    float tot = 0.f;
+    for (int hh = 0; hh < ih; ++hh)
+    {
+        const float4 qv = ((const float4*) (iq + (size_t) t * ih * ihd + hh * ihd))[lane];
+        float s = qv.x * k.x + qv.y * k.y + qv.z * k.z + qv.w * k.w;
+        for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffff, s, o);
+        tot += fmaxf(s, 0.f);
+    }
+    if (lane == 0) scores[(size_t) t * nb_max + b] = tot * rsqrtf((float) ihd);
+}
+
+// Per query row t: top-k blocks of its scores (ties: lower index) -> token positions ascending + the tail.
+// Rows with p + 1 <= budget get the dense list 0..p. grid (T), 1024 threads.
+extern "C" __global__ void qsa_select_rows(const float* __restrict__ scores, int nb_max, int k, int ratio, int p0, int budget,
+                                           int* __restrict__ sel, int sel_stride, int* __restrict__ n_sel)
+{
+    __shared__ int cnt;
+    __shared__ unsigned lo_s, hi_s;
+    int t = blockIdx.x, pos = p0 + t;
+    int* out = sel + (size_t) t * sel_stride;
+    if (pos + 1 <= budget)
+    {
+        for (int i = threadIdx.x; i <= pos; i += blockDim.x) out[i] = i;
+        if (threadIdx.x == 0) n_sel[t] = pos + 1;
+        return;
+    }
+    int n = (pos + 1) / ratio;
+    const float* sc = scores + (size_t) t * nb_max;
+    auto key = [](float f) { unsigned u = __float_as_uint(f); return (u & 0x80000000u) ? ~u : (u | 0x80000000u); };
+    if (threadIdx.x == 0) { lo_s = 0; hi_s = 0xffffffffu; }
+    __syncthreads();
+    for (int it = 0; it < 33; ++it)
+    {
+        unsigned lo = lo_s, hi = hi_s;
+        if (lo >= hi) break;
+        unsigned mid = lo + (hi - lo + 1) / 2;
+        if (threadIdx.x == 0) cnt = 0;
+        __syncthreads();
+        int c = 0;
+        for (int i = threadIdx.x; i < n; i += blockDim.x) c += key(sc[i]) >= mid;
+        atomicAdd(&cnt, c);
+        __syncthreads();
+        if (threadIdx.x == 0) { if (cnt >= k) lo_s = mid; else hi_s = mid - 1; }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0)
+    {
+        unsigned T_ = lo_s;
+        int above = 0;
+        for (int i = 0; i < n; ++i) above += key(sc[i]) > T_;
+        int ties_left = k - above, m = 0;
+        for (int b = 0; b < n; ++b)
+        {
+            unsigned kb = key(sc[b]);
+            if (kb > T_ || (kb == T_ && ties_left-- > 0)) for (int x = b * ratio; x < (b + 1) * ratio; ++x) out[m++] = x;
+        }
+        for (int x = n * ratio; x <= pos; ++x) out[m++] = x;
+        n_sel[t] = m;
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ MoE prefill
+
+// Softmax top-k per token row (as route_topk): grid (T), 512 threads; idx/wts [T, k].
+extern "C" __global__ void route_rows(const float* __restrict__ logits, int n, int k, int* __restrict__ idx, float* __restrict__ wts)
+{
+    __shared__ float rv[32];
+    __shared__ int ri[32];
+    __shared__ float sel_w[64];
+    __shared__ int sel_i[64];
+    __shared__ float red[32];
+    int row = blockIdx.x, t = threadIdx.x, lane = t & 31, w = t >> 5, nw = blockDim.x >> 5;
+    float v = t < n ? logits[(size_t) row * n + t] : -FLT_MAX;
+    float m = v;
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, o));
+    if (lane == 0) rv[w] = m;
+    __syncthreads();
+    float mx = -FLT_MAX;
+    for (int i = 0; i < nw; ++i) mx = fmaxf(mx, rv[i]);
+    __syncthreads();
+    float e = t < n ? expf(v - mx) : 0.f;
+    float s = e;
+    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffff, s, o);
+    if (lane == 0) red[w] = s;
+    __syncthreads();
+    float z = 0.f;
+    for (int i = 0; i < nw; ++i) z += red[i];
+    float p = t < n ? e / z : -1.f;
+    for (int j = 0; j < k; ++j)
+    {
+        float bv = p;
+        int bi = t;
+        for (int o = 16; o > 0; o >>= 1)
+        {
+            float ov = __shfl_xor_sync(0xffffffff, bv, o);
+            int oi = __shfl_xor_sync(0xffffffff, bi, o);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        __syncthreads();
+        if (lane == 0) { rv[w] = bv; ri[w] = bi; }
+        __syncthreads();
+        if (t == 0)
+        {
+            float b = rv[0];
+            int bidx = ri[0];
+            for (int i = 1; i < nw; ++i)
+                if (rv[i] > b || (rv[i] == b && ri[i] < bidx)) { b = rv[i]; bidx = ri[i]; }
+            sel_w[j] = b;
+            sel_i[j] = bidx;
+        }
+        __syncthreads();
+        if (t == sel_i[j]) p = -1.f;
+    }
+    __syncthreads();
+    if (t == 0)
+    {
+        float tot = 0.f;
+        for (int j = 0; j < k; ++j) tot += sel_w[j];
+        for (int j = 0; j < k; ++j) { idx[row * k + j] = sel_i[j]; wts[row * k + j] = sel_w[j] / tot; }
+    }
+}
+
+// Rotate gathered rows for grouped GEMMs: row a uses token tok[a] of x and descriptor desc[dsel[a]].
+// grid (K/128, A), 128 threads -> xr [A, K] f16.
+extern "C" __global__ void rot_rows_in_g(const float* __restrict__ x, int x_stride, const int* __restrict__ tok,
+                                         const Exl3Desc* __restrict__ desc, const int* __restrict__ dsel, half* __restrict__ xr, int k)
+{
+    __shared__ float s[128];
+    int a = blockIdx.y, i = threadIdx.x, off = blockIdx.x * 128;
+    const half* suh = desc[dsel[a]].suh;
+    s[i] = x[(size_t) tok[a] * x_stride + off + i] * __half2float(suh[off + i]);
+    __syncthreads();
+    for (int h = 1; h < 128; h <<= 1)
+    {
+        float aa = s[i], b = s[i ^ h];
+        __syncthreads();
+        s[i] = (i & h) ? (b - aa) : (aa + b);
+        __syncthreads();
+    }
+    xr[(size_t) a * k + off + i] = __float2half(s[i] * 0.08838834764831845f);
+}
+
+// y[a, :] = H(y[a, :]) ∘ svh of desc[dsel[a]], in place. grid (N/128, A).
+extern "C" __global__ void rot_rows_out_g(float* __restrict__ y, int n, const Exl3Desc* __restrict__ desc, const int* __restrict__ dsel)
+{
+    __shared__ float s[128];
+    int a = blockIdx.y, i = threadIdx.x, off = blockIdx.x * 128;
+    const half* svh = desc[dsel[a]].svh;
+    float* yr = y + (size_t) a * n + off;
+    s[i] = yr[i];
+    __syncthreads();
+    for (int h = 1; h < 128; h <<= 1)
+    {
+        float aa = s[i], b = s[i ^ h];
+        __syncthreads();
+        s[i] = (i & h) ? (b - aa) : (aa + b);
+        __syncthreads();
+    }
+    yr[i] = s[i] * 0.08838834764831845f * __half2float(svh[off + i]);
+}
+
+// Grouped EXL3 GEMM: work item w = (descriptor index, first row, row count <= 64) over gathered rows xr [A, K].
+// grid (N/64, n_work), 128 threads. Same inner loop as exl3_gemm.
+struct Work { int desc; int row0; int rows; int pad_; };
+extern "C" __global__ void exl3_gemm_grouped(const Exl3Desc* __restrict__ descs, const Work* __restrict__ work,
+                                             const half* __restrict__ xr, float* __restrict__ y)
+{
+    __shared__ __align__(32) half sA[GM][16 + 8];
+    __shared__ __align__(32) half sB[16][GN + 8];
+    __shared__ float sC[4][16][16];
+    const Work wk = work[blockIdx.y];
+    const Exl3Desc d = descs[wk.desc];
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    int n0 = blockIdx.x * GN;
+    int tiles_n = d.n / 16, tiles_k = d.k / 16;
+    int nwords = d.words >> 1, total = d.words * 16;
+    int s_first = end_bit(lane * 8, d.ka, d.half_k) - 16 + total;
+    int w_first = s_first >> 5;
+    int wi0 = w_first % nwords, wi1 = (w_first + 1) % nwords, wi2 = (w_first + 2) % nwords;
+    int sel[8], shf[8], cells[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+    {
+        int st = end_bit(lane * 8 + i, d.ka, d.half_k) - 16 + total - w_first * 32;
+        sel[i] = st >= 32;
+        shf[i] = 48 - (st - 32 * sel[i]);
+        cells[i] = perm_cell(lane * 8 + i);
+    }
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2][2];
+#pragma unroll
+    for (int a = 0; a < 2; ++a)
+#pragma unroll
+        for (int b = 0; b < 2; ++b) wmma::fill_fragment(acc[a][b], 0.f);
+    int wm = (warp >> 1) * 32, wn = (warp & 1) * 32;
+    int nt = n0 / 16 + warp;
+    for (int kt = 0; kt < tiles_k; ++kt)
+    {
+        for (int i = threadIdx.x; i < GM * 16; i += blockDim.x)
+        {
+            int r = i / 16, c = i % 16;
+            sA[r][c] = r < wk.rows ? xr[(size_t) (wk.row0 + r) * d.k + kt * 16 + c] : __float2half(0.f);
+        }
+        if (nt < tiles_n)
+        {
+            const uint32_t* tp = (const uint32_t*) (d.trellis + ((size_t) kt * tiles_n + nt) * d.words);
+            uint32_t w0 = lane < nwords ? tp[lane] : 0u, w1 = lane + 32 < nwords ? tp[lane + 32] : 0u;
+            uint32_t a0 = __shfl_sync(0xffffffff, w0, wi0 & 31), a1 = __shfl_sync(0xffffffff, w1, wi0 & 31);
+            uint32_t b0 = __shfl_sync(0xffffffff, w0, wi1 & 31), b1 = __shfl_sync(0xffffffff, w1, wi1 & 31);
+            uint32_t c0 = __shfl_sync(0xffffffff, w0, wi2 & 31), c1 = __shfl_sync(0xffffffff, w1, wi2 & 31);
+            uint32_t A = wi0 >= 32 ? a1 : a0, B = wi1 >= 32 ? b1 : b0, C = wi2 >= 32 ? c1 : c0;
+            uint64_t AB = ((uint64_t) A << 32) | B, BC = ((uint64_t) B << 32) | C;
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+            {
+                uint32_t win = (uint32_t) ((sel[i] ? BC : AB) >> shf[i]) & 0xffff;
+                int cell = cells[i];
+                sB[cell >> 4][warp * 16 + (cell & 15)] = decode_state(win, d.cb);
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int a = 0; a < 2; ++a)
+        {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> fa;
+            wmma::load_matrix_sync(fa, &sA[wm + a * 16][0], 16 + 8);
+#pragma unroll
+            for (int b = 0; b < 2; ++b)
+            {
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> fb;
+                wmma::load_matrix_sync(fb, &sB[0][wn + b * 16], GN + 8);
+                wmma::mma_sync(acc[a][b], fa, fb, acc[a][b]);
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int a = 0; a < 2; ++a)
+#pragma unroll
+        for (int b = 0; b < 2; ++b)
+        {
+            wmma::store_matrix_sync(&sC[warp][0][0], acc[a][b], 16, wmma::mem_row_major);
+            __syncwarp();
+            for (int i = lane; i < 256; i += 32)
+            {
+                int r = wm + a * 16 + i / 16, c = n0 + wn + b * 16 + i % 16;
+                if (r < wk.rows && c < d.n) y[(size_t) (wk.row0 + r) * d.n + c] = sC[warp][i / 16][i % 16];
+            }
+            __syncwarp();
+        }
+}
+
+// a[r, i] = silu(g[r, i]) * u[r, i]
+extern "C" __global__ void swiglu_flat(const float* __restrict__ g, const float* __restrict__ u, float* __restrict__ a, size_t n)
+{
+    size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) a[i] = silu_(g[i]) * u[i];
+}
+
+// out[t, :] = sum_rank w[t, rank] * yd[slot[t, rank], :] + sigmoid(sg[t]) * ys[t, :]  (rank order: deterministic)
+extern "C" __global__ void moe_combine_rows(const float* __restrict__ yd, const int* __restrict__ slot, const float* __restrict__ w,
+                                            const float* __restrict__ ys, const float* __restrict__ sg, float* __restrict__ out, int k, int h, int T)
+{
+    size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (size_t) T * h) return;
+    int t = idx / h, i = idx % h;
+    float acc = 0.f;
+    for (int r = 0; r < k; ++r) acc += w[t * k + r] * yd[(size_t) slot[t * k + r] * h + i];
+    out[idx] = acc + sigm(sg[t]) * ys[idx];
+}
+
+// ------------------------------------------------------------------------------------------------ PLE prefill
+
+// gv[t, s*h+i] = sigmoid(sqrt|g| sign g) * value[t, i], g = keyn[t,s]·qn[t,s]/sqrt(h). grid (hc, T).
+extern "C" __global__ void ple_gate_rows(const float* __restrict__ keyn, const float* __restrict__ qn, const float* __restrict__ value,
+                                         float* __restrict__ gv, int h, int hc)
+{
+    __shared__ float red[8];
+    int st = blockIdx.x, t = blockIdx.y;
+    const float* kr = keyn + (size_t) t * hc * h + st * h;
+    const float* qr = qn + (size_t) t * hc * h + st * h;
+    float acc = 0.f;
+    for (int i = threadIdx.x; i < h; i += blockDim.x) acc += kr[i] * qr[i];
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffff, acc, o);
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = acc;
+    __syncthreads();
+    float g = 0.f;
+    for (int i = 0; i < (int) (blockDim.x >> 5); ++i) g += red[i];
+    g /= sqrtf((float) h);
+    g = sqrtf(fmaxf(fabsf(g), 1e-6f)) * (g > 0.f ? 1.f : (g < 0.f ? -1.f : 0.f));
+    float sg = sigm(g);
+    for (int i = threadIdx.x; i < h; i += blockDim.x) gv[(size_t) t * hc * h + st * h + i] = sg * value[(size_t) t * h + i];
+}
+
+// Dilated causal conv over T rows with history [ch, 9] (oldest first), SiLU, added to gv. One thread per channel.
+extern "C" __global__ void ple_conv_seq(const float* __restrict__ gvn, const float* __restrict__ gv, float* __restrict__ hist,
+                                        const void* __restrict__ w, int wtype, float* __restrict__ out, int ch, int T)
+{
+    const int K = 4, DIL = 3, HL = (K - 1) * DIL;
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= ch) return;
+    float hs[HL];
+    for (int i = 0; i < HL; ++i) hs[i] = hist[(size_t) c * HL + i];
+    float w0 = ldw(w, wtype, c * K), w1 = ldw(w, wtype, c * K + 1), w2 = ldw(w, wtype, c * K + 2), w3 = ldw(w, wtype, c * K + 3);
+    for (int t = 0; t < T; ++t)
+    {
+        float x = gvn[(size_t) t * ch + c];
+        float acc = w3 * x + w0 * hs[0] + w1 * hs[3] + w2 * hs[6];
+        for (int i = 0; i < HL - 1; ++i) hs[i] = hs[i + 1];
+        hs[HL - 1] = x;
+        out[(size_t) t * ch + c] = gv[(size_t) t * ch + c] + silu_(acc);
+    }
+    for (int i = 0; i < HL; ++i) hist[(size_t) c * HL + i] = hs[i];
+}

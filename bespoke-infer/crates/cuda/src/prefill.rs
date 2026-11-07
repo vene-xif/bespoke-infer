@@ -1,0 +1,589 @@
+//! Batched prefill for Flash Next (kernels in `kernels/prefill.cu`): a ubatch of T tokens goes through every layer
+//! at once. Same math as the decode step (checked against it); tensor-core GEMMs where the decode path uses GEMVs.
+
+use crate::flashnext::{dget, tmp, Desc, Engine, Exl3Dev, P};
+use anyhow::{anyhow, ensure, Result};
+use cudarc::driver::{CudaFunction, CudaModule, CudaSlice, DevicePtr, LaunchConfig, PushKernelArg};
+use cudarc::nvrtc::Ptx;
+use std::sync::Arc;
+
+#[derive(Clone)]
+pub struct PrefillKernels {
+    _module: Arc<CudaModule>,
+    rot_in: CudaFunction,
+    rot_out: CudaFunction,
+    gemm: CudaFunction,
+    dense: CudaFunction,
+    hc_mix: CudaFunction,
+    hc_inject: CudaFunction,
+    conv4: CudaFunction,
+    gdn: CudaFunction,
+    attn_prep: CudaFunction,
+    attn: CudaFunction,
+    qsa_rows: CudaFunction,
+    qsa_blocks: CudaFunction,
+    qsa_score: CudaFunction,
+    qsa_select: CudaFunction,
+    route: CudaFunction,
+    rot_in_g: CudaFunction,
+    rot_out_g: CudaFunction,
+    gemm_g: CudaFunction,
+    swiglu: CudaFunction,
+    combine: CudaFunction,
+    ple_gate: CudaFunction,
+    ple_conv: CudaFunction,
+}
+
+impl PrefillKernels {
+    pub fn load(ctx: &Arc<cudarc::driver::CudaContext>) -> Result<PrefillKernels> {
+        let m = ctx.load_module(Ptx::from_binary(crate::cubins::PREFILL.to_vec()))?;
+        let f = |n: &str| m.load_function(n);
+        let gdn = f("gdn_seq")?;
+        // The GDN scan keeps a 128 x 128 f32 state (64 KiB) in shared memory.
+        gdn.set_attribute(cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 65536)?;
+        Ok(PrefillKernels {
+            rot_in: f("rot_rows_in")?,
+            rot_out: f("rot_rows_out")?,
+            gemm: f("exl3_gemm")?,
+            dense: f("dense_gemm")?,
+            hc_mix: f("hc_mix_rows")?,
+            hc_inject: f("hc_inject_rows")?,
+            conv4: f("conv4_seq")?,
+            gdn,
+            attn_prep: f("attn_prep_rows")?,
+            attn: f("attn_rows")?,
+            qsa_rows: f("qsa_rows")?,
+            qsa_blocks: f("qsa_blocks")?,
+            qsa_score: f("qsa_score_rows")?,
+            qsa_select: f("qsa_select_rows")?,
+            route: f("route_rows")?,
+            rot_in_g: f("rot_rows_in_g")?,
+            rot_out_g: f("rot_rows_out_g")?,
+            gemm_g: f("exl3_gemm_grouped")?,
+            swiglu: f("swiglu_flat")?,
+            combine: f("moe_combine_rows")?,
+            ple_gate: f("ple_gate_rows")?,
+            ple_conv: f("ple_conv_seq")?,
+            _module: m,
+        })
+    }
+}
+
+fn g2(x: usize, y: usize, threads: u32, smem: u32) -> LaunchConfig {
+    LaunchConfig { grid_dim: (x as u32, y as u32, 1), block_dim: (threads, 1, 1), shared_mem_bytes: smem }
+}
+
+fn flat(n: usize) -> LaunchConfig {
+    LaunchConfig { grid_dim: ((n as u32).div_ceil(256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }
+}
+
+/// Work item of the grouped GEMM (matches `struct Work`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Work {
+    desc: i32,
+    row0: i32,
+    rows: i32,
+    pad: i32,
+}
+
+fn bytes<T: Copy>(v: &[T]) -> Vec<u8> {
+    let n = std::mem::size_of_val(v);
+    // SAFETY: plain-data repr(C) structs / ints.
+    unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, n) }.to_vec()
+}
+
+impl<'a> Engine<'a> {
+    /// y[T, n] = x[T, k] · W for one dense EXL3 linear (tensor cores).
+    fn exl3_rows(&self, name: &str, x: &CudaSlice<f32>, t: usize) -> Result<CudaSlice<f32>> {
+        let pk = self.prefill_k.clone().expect("prefill kernels");
+        let s = self.gpu.stream.clone();
+        let lin: &Exl3Dev = self.exl3.get(name).ok_or_else(|| anyhow!("exl3 {name} not loaded"))?;
+        let (k, n) = (lin.k, lin.n);
+        let mut xr = tmp::<half::f16>(&s, t * k)?;
+        let (ki, ni, ti) = (k as i32, n as i32, t as i32);
+        let null: u64 = 0;
+        {
+            let mut b = s.launch_builder(&pk.rot_in);
+            b.arg(x).arg(&ki).arg(&null).arg(&lin.suh).arg(&mut xr).arg(&ki);
+            unsafe { b.launch(g2(k / 128, t, 128, 0))? };
+        }
+        let i = self.exl3_idx[name];
+        let sz = std::mem::size_of::<Desc>();
+        let d = self.exl3_desc.slice(i * sz..(i + 1) * sz);
+        let mut y = tmp::<f32>(&s, t * n)?;
+        {
+            let mut b = s.launch_builder(&pk.gemm);
+            b.arg(&d).arg(&xr).arg(&mut y).arg(&ti);
+            unsafe { b.launch(g2(n.div_ceil(64), t.div_ceil(64), 128, 0))? };
+        }
+        {
+            let mut b = s.launch_builder(&pk.rot_out);
+            b.arg(&mut y).arg(&ni).arg(&lin.svh);
+            unsafe { b.launch(g2(n / 128, t, 128, 0))? };
+        }
+        Ok(y)
+    }
+
+    /// y[T, out] = x[T, in] · W^T for a dense f16 weight (tensor cores).
+    fn dense_rows(&self, name: &str, x: &CudaSlice<f32>, t: usize) -> Result<CudaSlice<f32>> {
+        let pk = self.prefill_k.clone().expect("prefill kernels");
+        let s = self.gpu.stream.clone();
+        let w = dget(&self.dense, name)?;
+        ensure!(w.wtype == 0, "{name}: prefill dense GEMM expects f16 weights");
+        let (out, inp) = (w.shape[0], w.shape.iter().skip(1).product::<usize>());
+        let mut y = tmp::<f32>(&s, t * out)?;
+        let (ti, oi, ii) = (t as i32, out as i32, inp as i32);
+        let mut b = s.launch_builder(&pk.dense);
+        b.arg(&w.data).arg(x).arg(&mut y).arg(&ti).arg(&oi).arg(&ii);
+        unsafe { b.launch(g2(out.div_ceil(64), t.div_ceil(64), 128, 0))? };
+        Ok(y)
+    }
+
+    fn rmsnorm_rows(&self, x: &CudaSlice<f32>, w: &str, group: usize, groups: usize) -> Result<CudaSlice<f32>> {
+        self.rmsnorm_pub(x, w, group, groups)
+    }
+
+    fn gated_residual_rows(&self, p: &str, hs: &CudaSlice<f32>, t: usize, combine: bool) -> Result<(CudaSlice<f32>, Option<CudaSlice<f32>>)> {
+        let pk = self.prefill_k.clone().expect("prefill kernels");
+        let s = self.gpu.stream.clone();
+        let (h, hc) = (self.cfg.hidden_size, self.cfg.hc_count);
+        let normed = self.rmsnorm_rows(hs, &format!("{p}.hc_norm.weight"), h, hc * t)?;
+        let mut down = self.dense_rows(&format!("{p}.input_mix_weight_down.weight"), &normed, t)?;
+        let (len, div) = (down.len(), hc as f32);
+        let n = len as i32;
+        let silu = self.k_silu_div();
+        {
+            let mut b = s.launch_builder(&silu);
+            b.arg(&mut down).arg(&n).arg(&div);
+            unsafe { b.launch(flat(len))? };
+        }
+        let up = self.dense_rows(&format!("{p}.input_mix_weight_up.weight"), &down, t)?;
+        let mut mixed = tmp::<f32>(&s, t * h)?;
+        let (hi, hci, ti) = (h as i32, hc as i32, t as i32);
+        {
+            let mut b = s.launch_builder(&pk.hc_mix);
+            b.arg(&normed).arg(&up).arg(&mut mixed).arg(&hi).arg(&hci).arg(&ti);
+            unsafe { b.launch(flat(t * h))? };
+        }
+        let inj = if combine { Some(self.dense_rows(&format!("{p}.block_inject_weight.weight"), &normed, t)?) } else { None };
+        Ok((mixed, inj))
+    }
+
+    fn inject_rows(&self, hs: &mut CudaSlice<f32>, out: &CudaSlice<f32>, inj: &CudaSlice<f32>, t: usize) -> Result<()> {
+        let pk = self.prefill_k.clone().expect("prefill kernels");
+        let (h, hc) = (self.cfg.hidden_size as i32, self.cfg.hc_count as i32);
+        let ti = t as i32;
+        let mut b = self.gpu.stream.launch_builder(&pk.hc_inject);
+        b.arg(hs).arg(out).arg(inj).arg(&h).arg(&hc).arg(&ti);
+        unsafe { b.launch(flat(t * (h * hc) as usize))? };
+        Ok(())
+    }
+
+    /// Prefill `tokens` (row i's n-gram table ids in `ngram_ids[i]`) in ubatches; returns the logits after the last
+    /// token. Continues from the current position (prefix already consumed).
+    pub fn prefill(&mut self, tokens: &[u32], ngram_ids: &[Vec<u64>]) -> Result<Vec<f32>> {
+        Ok(self.prefill_impl(tokens, ngram_ids, false)?.pop().unwrap_or_default())
+    }
+
+    /// As `prefill`, but logits for every position (testing against references).
+    pub fn prefill_all(&mut self, tokens: &[u32], ngram_ids: &[Vec<u64>]) -> Result<Vec<Vec<f32>>> {
+        self.prefill_impl(tokens, ngram_ids, true)
+    }
+
+    fn prefill_impl(&mut self, tokens: &[u32], ngram_ids: &[Vec<u64>], all: bool) -> Result<Vec<Vec<f32>>> {
+        ensure!(!tokens.is_empty() && tokens.len() == ngram_ids.len(), "prefill: bad input");
+        ensure!(self.pos + tokens.len() <= self.max_ctx, "context full");
+        let ub: usize = std::env::var("BESPOKE_UBATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(1024);
+        let mut out = vec![];
+        let mut i = 0;
+        while i < tokens.len() {
+            let t = ub.min(tokens.len() - i);
+            let last_ub = i + t == tokens.len();
+            out.extend(self.prefill_ubatch(&tokens[i..i + t], &ngram_ids[i..i + t], if all { 2 } else if last_ub { 1 } else { 0 })?);
+            i += t;
+        }
+        Ok(out)
+    }
+
+    /// logits: 0 none, 1 last row, 2 every row.
+    fn prefill_ubatch(&mut self, tokens: &[u32], ngram_ids: &[Vec<u64>], logits: u8) -> Result<Vec<Vec<f32>>> {
+        let c = self.cfg.clone();
+        let (h, hc, t) = (c.hidden_size, c.hc_count, tokens.len());
+        let s = self.gpu.stream.clone();
+        let p0 = self.pos;
+        // Embeddings, repeated into the 4 streams.
+        let mut emb = Vec::with_capacity(t * hc * h);
+        for &tok in tokens {
+            let e = self.ck.row_f32(&format!("{P}.embed_tokens.weight"), tok as usize)?;
+            for _ in 0..hc {
+                emb.extend_from_slice(&e);
+            }
+        }
+        let mut hs = s.clone_htod(&emb)?;
+        for l in 0..c.num_hidden_layers {
+            if c.ple_layer_ids.contains(&(l + 1)) {
+                self.ple_rows(l, &mut hs, ngram_ids)?;
+            }
+            let attn = c.layer_types[l] == "full_attention";
+            let (mixed, inj) = self.gated_residual_rows(&format!("{P}.layers.{l}.attn_hyper_connection"), &hs, t, true)?;
+            let out = if attn { self.attn_rows(l, &mixed, t, p0)? } else { self.gdn_rows(l, &mixed, t)? };
+            self.inject_rows(&mut hs, &out, inj.as_ref().unwrap(), t)?;
+            let (mixed, inj) = self.gated_residual_rows(&format!("{P}.layers.{l}.mlp_hyper_connection"), &hs, t, true)?;
+            let out = self.moe_rows(l, &mixed, t)?;
+            self.inject_rows(&mut hs, &out, inj.as_ref().unwrap(), t)?;
+        }
+        self.pos += t;
+        match logits {
+            0 => Ok(vec![]),
+            1 => {
+                // Head on the last row only.
+                let last = hs.slice((t - 1) * hc * h..t * hc * h);
+                let mut lastc = tmp::<f32>(&s, hc * h)?;
+                s.memcpy_dtod(&last, &mut lastc)?;
+                let (mixed, _) = self.gated_residual_pub(&format!("{P}.hyper_connection_mixer"), &lastc, false)?;
+                let lg = self.lin_pub("lm_head", &mixed)?;
+                Ok(vec![s.clone_dtoh(&lg)?])
+            }
+            _ => {
+                let (mixed, _) = self.gated_residual_rows(&format!("{P}.hyper_connection_mixer"), &hs, t, false)?;
+                let lg = self.exl3_rows("lm_head", &mixed, t)?;
+                let all = s.clone_dtoh(&lg)?;
+                Ok(all.chunks(c.vocab_size).map(|r| r.to_vec()).collect())
+            }
+        }
+    }
+
+    fn ple_rows(&mut self, l: usize, hs: &mut CudaSlice<f32>, ids: &[Vec<u64>]) -> Result<()> {
+        let pk = self.prefill_k.clone().expect("prefill kernels");
+        let c = self.cfg.clone();
+        let (h, hc, t) = (c.hidden_size, c.hc_count, ids.len());
+        let p = format!("{P}.layers.{l}.ple");
+        let s = self.gpu.stream.clone();
+        let mut e = Vec::with_capacity(t * c.ple_embed_dim);
+        for row in ids {
+            for &id in row {
+                e.extend(self.ngram.row(id)?);
+            }
+        }
+        let e = s.clone_htod(&e)?;
+        let key = self.dense_rows(&format!("{p}.key_proj.weight"), &e, t)?;
+        let value = self.dense_rows(&format!("{p}.value_proj.weight"), &e, t)?;
+        let keyn = self.rmsnorm_rows(&key, &format!("{p}.norm_key.weight"), h, hc * t)?;
+        let qn = self.rmsnorm_rows(hs, &format!("{p}.norm_query.weight"), h, hc * t)?;
+        let mut gv = tmp::<f32>(&s, t * hc * h)?;
+        let (hi, hci) = (h as i32, hc as i32);
+        {
+            let mut b = s.launch_builder(&pk.ple_gate);
+            b.arg(&keyn).arg(&qn).arg(&value).arg(&mut gv).arg(&hi).arg(&hci);
+            unsafe { b.launch(g2(hc, t, 256, 0))? };
+        }
+        let gvn = self.rmsnorm_rows(&gv, &format!("{p}.norm_conv.weight"), h, hc * t)?;
+        let w = dget(&self.dense, &format!("{p}.conv1d.weight"))?;
+        let mut out = tmp::<f32>(&s, t * hc * h)?;
+        let (ch, ti) = ((h * hc) as i32, t as i32);
+        {
+            let mut b = s.launch_builder(&pk.ple_conv);
+            b.arg(&gvn).arg(&gv).arg(&mut self.ple_hist).arg(&w.data).arg(&w.wtype).arg(&mut out).arg(&ch).arg(&ti);
+            unsafe { b.launch(flat(h * hc))? };
+        }
+        let n = (t * h * hc) as i32;
+        let add = self.k_add();
+        let mut b = s.launch_builder(&add);
+        b.arg(hs).arg(&out).arg(&n);
+        unsafe { b.launch(flat(t * h * hc))? };
+        Ok(())
+    }
+
+    fn gdn_rows(&mut self, l: usize, x: &CudaSlice<f32>, t: usize) -> Result<CudaSlice<f32>> {
+        let pk = self.prefill_k.clone().expect("prefill kernels");
+        let c = self.cfg.clone();
+        let p = format!("{P}.layers.{l}.linear_attn");
+        let s = self.gpu.stream.clone();
+        let qkv = self.exl3_rows(&format!("{p}.in_proj_qkv"), x, t)?;
+        let z = self.exl3_rows(&format!("{p}.in_proj_z"), x, t)?;
+        let bb = self.dense_rows(&format!("{p}.in_proj_b.weight"), x, t)?;
+        let a = self.dense_rows(&format!("{p}.in_proj_a.weight"), x, t)?;
+        let ch = qkv.len() / t;
+        let mut conv = tmp::<f32>(&s, t * ch)?;
+        let cw = dget(&self.dense, &format!("{p}.conv1d.weight"))?;
+        let (chi, ti) = (ch as i32, t as i32);
+        {
+            let st = &mut self.layers[l];
+            let mut b = s.launch_builder(&pk.conv4);
+            b.arg(&qkv).arg(st.conv.as_mut().unwrap()).arg(&cw.data).arg(&cw.wtype).arg(&mut conv).arg(&chi).arg(&ti);
+            unsafe { b.launch(flat(ch))? };
+        }
+        let vd = c.linear_num_value_heads * c.linear_value_head_dim;
+        let mut out = tmp::<f32>(&s, t * vd)?;
+        let a_log = dget(&self.dense, &format!("{p}.A_log"))?;
+        let dt = dget(&self.dense, &format!("{p}.dt_bias"))?;
+        let nw = dget(&self.dense, &format!("{p}.norm.weight"))?;
+        let (nk, nv, eps) = (c.linear_num_key_heads as i32, c.linear_num_value_heads as i32, c.rms_norm_eps as f32);
+        {
+            let st = &mut self.layers[l];
+            let mut b = s.launch_builder(&pk.gdn);
+            b.arg(&conv).arg(&chi).arg(&a).arg(&bb).arg(&z).arg(st.s.as_mut().unwrap()).arg(&a_log.data).arg(&dt.data).arg(&nw.data)
+                .arg(&a_log.wtype).arg(&mut out).arg(&nk).arg(&nv).arg(&eps).arg(&ti);
+            unsafe { b.launch(g2(c.linear_num_value_heads, 1, 128, 65536))? };
+        }
+        self.exl3_rows(&format!("{p}.out_proj"), &out, t)
+    }
+
+    fn attn_rows(&mut self, l: usize, x: &CudaSlice<f32>, t: usize, p0: usize) -> Result<CudaSlice<f32>> {
+        let pk = self.prefill_k.clone().expect("prefill kernels");
+        let c = self.cfg.clone();
+        let p = format!("{P}.layers.{l}.self_attn");
+        let s = self.gpu.stream.clone();
+        let (nh, nkv, hd) = (c.num_attention_heads, c.num_key_value_heads, c.head_dim);
+        let rot = (hd as f64 * c.rope_parameters.partial_rotary_factor) as i32;
+        let theta = c.rope_parameters.rope_theta as f32;
+        let eps = c.rms_norm_eps as f32;
+        let q_raw = self.exl3_rows(&format!("{p}.q_proj"), x, t)?;
+        let k_raw = self.exl3_rows(&format!("{p}.k_proj"), x, t)?;
+        let v_raw = self.exl3_rows(&format!("{p}.v_proj"), x, t)?;
+        let qk_ix = self.exl3_rows(&format!("{p}.indexer.index_qk_proj"), x, t)?;
+        let mut q = tmp::<f32>(&s, t * nh * hd)?;
+        let mut gate = tmp::<f32>(&s, t * nh * hd)?;
+        let qn = dget(&self.dense, &format!("{p}.q_norm.weight"))?;
+        let kn = dget(&self.dense, &format!("{p}.k_norm.weight"))?;
+        let (nhi, nkvi, hdi, p0i) = (nh as i32, nkv as i32, hd as i32, p0 as i32);
+        {
+            let st = &mut self.layers[l];
+            let mut b = s.launch_builder(&pk.attn_prep);
+            b.arg(&q_raw).arg(&k_raw).arg(&v_raw).arg(&qn.data).arg(&kn.data).arg(&qn.wtype).arg(&mut q).arg(&mut gate)
+                .arg(st.kcache.as_mut().unwrap()).arg(st.vcache.as_mut().unwrap()).arg(&nhi).arg(&nkvi).arg(&hdi).arg(&rot).arg(&p0i)
+                .arg(&theta).arg(&eps);
+            unsafe { b.launch(g2(nh + nkv, t, hd as u32, 0))? };
+        }
+        // Indexer: raw keys + queries for the rows, block keys for blocks completed in this ubatch.
+        let (ih, ihd, ratio) = (c.indexer_n_heads, c.indexer_head_dim, c.indexer_compress_ratio);
+        let irot = (ihd as f64 * c.rope_parameters.partial_rotary_factor) as i32;
+        let iqn = dget(&self.dense, &format!("{p}.indexer.q_layernorm.weight"))?;
+        let ikn = dget(&self.dense, &format!("{p}.indexer.k_layernorm.weight"))?;
+        let mut iq = tmp::<f32>(&s, t * ih * ihd)?;
+        let (ihi, ihdi, ratioi) = (ih as i32, ihd as i32, ratio as i32);
+        {
+            let st = &mut self.layers[l];
+            let mut b = s.launch_builder(&pk.qsa_rows);
+            b.arg(&qk_ix).arg(st.raw_keys.as_mut().unwrap()).arg(&mut iq).arg(&iqn.data).arg(&iqn.wtype).arg(&ihi).arg(&ihdi)
+                .arg(&irot).arg(&p0i).arg(&theta).arg(&eps);
+            unsafe { b.launch(g2(t, 1, ihd as u32, 0))? };
+        }
+        let (b0, b1) = (p0 / ratio, (p0 + t) / ratio);
+        if b1 > b0 {
+            let st = &mut self.layers[l];
+            let b0i = b0 as i32;
+            let raw = st.raw_keys.as_ref().unwrap().clone();
+            let mut b = s.launch_builder(&pk.qsa_blocks);
+            b.arg(&raw).arg(st.block_keys.as_mut().unwrap()).arg(&ikn.data).arg(&ikn.wtype).arg(&ihdi).arg(&ratioi).arg(&irot).arg(&b0i)
+                .arg(&theta).arg(&eps);
+            unsafe { b.launch(g2(b1 - b0, 1, ihd as u32, 0))? };
+        }
+        let budget = c.indexer_budget;
+        let sparse = p0 + t > budget;
+        let sel_stride = budget + ratio;
+        let mut att = tmp::<f32>(&s, t * nh * hd)?;
+        let scale = 1.0f32 / (hd as f32).sqrt();
+        let null: u64 = 0;
+        let ssi = sel_stride as i32;
+        if sparse {
+            let nb_max = (p0 + t) / ratio;
+            let mut scores = tmp::<f32>(&s, t * nb_max.max(1))?;
+            let nbi = nb_max as i32;
+            {
+                let st = &self.layers[l];
+                let mut b = s.launch_builder(&pk.qsa_score);
+                b.arg(&iq).arg(st.block_keys.as_ref().unwrap()).arg(&mut scores).arg(&nbi).arg(&ihi).arg(&ihdi).arg(&ratioi).arg(&p0i);
+                unsafe { b.launch(g2(nb_max.div_ceil(8).max(1), t, 256, 0))? };
+            }
+            let mut sel = tmp::<i32>(&s, t * sel_stride)?;
+            let mut n_sel = tmp::<i32>(&s, t)?;
+            let (kk, bi) = ((budget / ratio) as i32, budget as i32);
+            {
+                let mut b = s.launch_builder(&pk.qsa_select);
+                b.arg(&scores).arg(&nbi).arg(&kk).arg(&ratioi).arg(&p0i).arg(&bi).arg(&mut sel).arg(&ssi).arg(&mut n_sel);
+                unsafe { b.launch(g2(t, 1, 1024, 0))? };
+            }
+            let st = &self.layers[l];
+            let mut b = s.launch_builder(&pk.attn);
+            b.arg(&q).arg(&gate).arg(st.kcache.as_ref().unwrap()).arg(st.vcache.as_ref().unwrap()).arg(&sel).arg(&ssi).arg(&n_sel)
+                .arg(&mut att).arg(&nhi).arg(&nkvi).arg(&hdi).arg(&p0i).arg(&scale);
+            unsafe { b.launch(g2(nh, t, hd as u32, 0))? };
+        } else {
+            let st = &self.layers[l];
+            let mut b = s.launch_builder(&pk.attn);
+            b.arg(&q).arg(&gate).arg(st.kcache.as_ref().unwrap()).arg(st.vcache.as_ref().unwrap()).arg(&null).arg(&ssi).arg(&null)
+                .arg(&mut att).arg(&nhi).arg(&nkvi).arg(&hdi).arg(&p0i).arg(&scale);
+            unsafe { b.launch(g2(nh, t, hd as u32, 0))? };
+        }
+        self.exl3_rows(&format!("{p}.o_proj"), &att, t)
+    }
+
+    fn moe_rows(&mut self, l: usize, x: &CudaSlice<f32>, t: usize) -> Result<CudaSlice<f32>> {
+        let pk = self.prefill_k.clone().expect("prefill kernels");
+        let c = self.cfg.clone();
+        let p = format!("{P}.layers.{l}.mlp");
+        let s = self.gpu.stream.clone();
+        let (h, inter, nr) = (c.hidden_size, c.moe_intermediate_size, c.num_experts_per_tok);
+        let logits = self.dense_rows(&format!("{p}.gate.weight"), x, t)?;
+        let mut idx = tmp::<i32>(&s, t * nr)?;
+        let mut wts = tmp::<f32>(&s, t * nr)?;
+        let (n, k) = (c.num_experts as i32, nr as i32);
+        {
+            let mut b = s.launch_builder(&pk.route);
+            b.arg(&logits).arg(&n).arg(&k).arg(&mut idx).arg(&mut wts);
+            unsafe { b.launch(g2(t, 1, 512, 0))? };
+        }
+        let idx_h = s.clone_dtoh(&idx)?;
+        // Assignments grouped by expert (ascending), in token order within an expert.
+        let mut by_e: Vec<Vec<(usize, usize)>> = vec![vec![]; c.num_experts];
+        for (i, &e) in idx_h.iter().enumerate() {
+            by_e[e as usize].push((i / nr, i % nr));
+        }
+        let used: Vec<usize> = (0..c.num_experts).filter(|&e| !by_e[e].is_empty()).collect();
+        // Resident experts first (no copy), then the rest in chunks through the staging pool.
+        let resident: Vec<usize> = used.iter().copied().filter(|&e| self.resid_host[l * c.num_experts + e] >= 0).collect();
+        let missing: Vec<usize> = used.iter().copied().filter(|&e| self.resid_host[l * c.num_experts + e] < 0).collect();
+        let a_total = t * nr;
+        let mut slot_of = vec![0i32; a_total]; // (token, rank) -> assignment row
+        let mut yd = tmp::<f32>(&s, a_total * h)?;
+        let mut row = 0usize;
+        let mut chunks: Vec<(Vec<usize>, bool)> = vec![(resident, false)];
+        for ch in missing.chunks(self.n_stage.max(1)) {
+            chunks.push((ch.to_vec(), true));
+        }
+        let sz = std::mem::size_of::<Desc>();
+        for (experts, staged) in chunks {
+            if experts.is_empty() {
+                continue;
+            }
+            // Descriptors: [gate | up | down] x experts, re-based to their VRAM location.
+            let mut descs: Vec<Desc> = vec![Desc::default(); 3 * experts.len()];
+            for (ei, &e) in experts.iter().enumerate() {
+                let (off, len) = self.store.ranges[l][e];
+                let to = if staged {
+                    let dst = self.stage.device_ptr(&s).0 + (ei * self.cache.slot_bytes) as u64;
+                    let src = unsafe { self.store.host.add(off) } as *const std::ffi::c_void;
+                    let r = unsafe { cudarc::driver::sys::cuMemcpyHtoDAsync_v2(dst, src, len, s.cu_stream()) };
+                    ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "prefill expert copy: {r:?}");
+                    dst
+                } else {
+                    self.cache.pool_dev + (self.resid_host[l * c.num_experts + e] as usize * self.cache.slot_bytes) as u64
+                };
+                let from = self.store.dev + off as u64;
+                for (pi, d) in self.store.descs[l][e].iter().enumerate() {
+                    let mut d = *d;
+                    d.trellis = d.trellis - from + to;
+                    d.suh = d.suh - from + to;
+                    d.svh = d.svh - from + to;
+                    descs[pi * experts.len() + ei] = d;
+                }
+            }
+            // Rows of this chunk.
+            let r0 = row;
+            let (mut tok, mut dsel_g, mut work) = (vec![], vec![], vec![]);
+            for (ei, &e) in experts.iter().enumerate() {
+                let start = row;
+                for &(tt, rank) in &by_e[e] {
+                    tok.push(tt as i32);
+                    dsel_g.push(ei as i32);
+                    slot_of[tt * nr + rank] = row as i32;
+                    row += 1;
+                }
+                let mut r = start;
+                while r < row {
+                    let n = (row - r).min(64);
+                    work.push(Work { desc: ei as i32, row0: (r - r0) as i32, rows: n as i32, pad: 0 });
+                    r += n;
+                }
+            }
+            let na = row - r0;
+            let ne = experts.len() as i32;
+            let dev_descs = s.clone_htod(&bytes(&descs))?;
+            let tok_d = s.clone_htod(&tok)?;
+            let dg: Vec<i32> = dsel_g.clone();
+            let du: Vec<i32> = dsel_g.iter().map(|d| d + ne).collect();
+            let dd: Vec<i32> = dsel_g.iter().map(|d| d + 2 * ne).collect();
+            let (dg_d, du_d, dd_d) = (s.clone_htod(&dg)?, s.clone_htod(&du)?, s.clone_htod(&dd)?);
+            let wg: Vec<Work> = work.clone();
+            let wu: Vec<Work> = work.iter().map(|w| Work { desc: w.desc + ne, ..*w }).collect();
+            let wd: Vec<Work> = work.iter().map(|w| Work { desc: w.desc + 2 * ne, ..*w }).collect();
+            let (wg_d, wu_d, wd_d) = (s.clone_htod(&bytes(&wg))?, s.clone_htod(&bytes(&wu))?, s.clone_htod(&bytes(&wd))?);
+            let hi = h as i32;
+            let ii = inter as i32;
+            let mut ys = vec![];
+            for (dsel, wk) in [(&dg_d, &wg_d), (&du_d, &wu_d)] {
+                let mut xr = tmp::<half::f16>(&s, na * h)?;
+                {
+                    let mut b = s.launch_builder(&pk.rot_in_g);
+                    b.arg(x).arg(&hi).arg(&tok_d).arg(&dev_descs).arg(dsel).arg(&mut xr).arg(&hi);
+                    unsafe { b.launch(g2(h / 128, na, 128, 0))? };
+                }
+                let mut y = tmp::<f32>(&s, na * inter)?;
+                {
+                    let mut b = s.launch_builder(&pk.gemm_g);
+                    b.arg(&dev_descs).arg(wk).arg(&xr).arg(&mut y);
+                    unsafe { b.launch(g2(inter / 64, work.len(), 128, 0))? };
+                }
+                {
+                    let mut b = s.launch_builder(&pk.rot_out_g);
+                    b.arg(&mut y).arg(&ii).arg(&dev_descs).arg(dsel);
+                    unsafe { b.launch(g2(inter / 128, na, 128, 0))? };
+                }
+                ys.push(y);
+            }
+            let mut act = tmp::<f32>(&s, na * inter)?;
+            let nn = na * inter;
+            {
+                let mut b = s.launch_builder(&pk.swiglu);
+                b.arg(&ys[0]).arg(&ys[1]).arg(&mut act).arg(&nn);
+                unsafe { b.launch(flat(nn))? };
+            }
+            // Down: rows of `act` are local 0..na; gather is the identity.
+            let ident: Vec<i32> = (0..na as i32).collect();
+            let ident_d = s.clone_htod(&ident)?;
+            let mut xr = tmp::<half::f16>(&s, na * inter)?;
+            {
+                let mut b = s.launch_builder(&pk.rot_in_g);
+                b.arg(&act).arg(&ii).arg(&ident_d).arg(&dev_descs).arg(&dd_d).arg(&mut xr).arg(&ii);
+                unsafe { b.launch(g2(inter / 128, na, 128, 0))? };
+            }
+            {
+                let mut ydv = yd.slice_mut(r0 * h..row * h);
+                let mut b = s.launch_builder(&pk.gemm_g);
+                b.arg(&dev_descs).arg(&wd_d).arg(&xr).arg(&mut ydv);
+                unsafe { b.launch(g2(h / 64, work.len(), 128, 0))? };
+            }
+            {
+                let mut ydv = yd.slice_mut(r0 * h..row * h);
+                let mut b = s.launch_builder(&pk.rot_out_g);
+                b.arg(&mut ydv).arg(&hi).arg(&dev_descs).arg(&dd_d);
+                unsafe { b.launch(g2(h / 128, na, 128, 0))? };
+            }
+            let _ = sz;
+        }
+        ensure!(row == a_total, "MoE prefill: {row} assignment rows, expected {a_total}");
+        // Shared expert over all rows, its gate, and the deterministic combine.
+        let sg = self.exl3_rows(&format!("{p}.shared_expert.gate_proj"), x, t)?;
+        let su = self.exl3_rows(&format!("{p}.shared_expert.up_proj"), x, t)?;
+        let mut sa = tmp::<f32>(&s, t * inter)?;
+        let nn = t * inter;
+        {
+            let mut b = s.launch_builder(&pk.swiglu);
+            b.arg(&sg).arg(&su).arg(&mut sa).arg(&nn);
+            unsafe { b.launch(flat(nn))? };
+        }
+        let ysh = self.exl3_rows(&format!("{p}.shared_expert.down_proj"), &sa, t)?;
+        let gl = self.dense_rows(&format!("{p}.shared_expert_gate.weight"), x, t)?;
+        let slot_d = s.clone_htod(&slot_of)?;
+        let mut out = tmp::<f32>(&s, t * h)?;
+        let (ki, hi, ti) = (nr as i32, h as i32, t as i32);
+        {
+            let mut b = s.launch_builder(&pk.combine);
+            b.arg(&yd).arg(&slot_d).arg(&wts).arg(&ysh).arg(&gl).arg(&mut out).arg(&ki).arg(&hi).arg(&ti);
+            unsafe { b.launch(flat(t * h))? };
+        }
+        Ok(out)
+    }
+}

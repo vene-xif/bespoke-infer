@@ -9,6 +9,9 @@ fn main() {
     println!("cargo:rerun-if-env-changed=CUDA_ARCH");
     println!("cargo:rerun-if-env-changed=NVCC");
     println!("cargo:rerun-if-changed=kernels");
+    println!("cargo:rerun-if-env-changed=BESPOKE_SKIP_NVCC");
+    // BESPOKE_SKIP_NVCC=1: no CUDA toolkit here (e.g. `cargo check` on a dev box); emit empty cubins.
+    let skip = std::env::var("BESPOKE_SKIP_NVCC").is_ok();
     let mut names = vec![];
     for entry in std::fs::read_dir("kernels").unwrap() {
         let path = entry.unwrap().path();
@@ -16,6 +19,11 @@ fn main() {
         if path.extension().is_some_and(|e| e == "cu") {
             let stem = path.file_stem().unwrap().to_str().unwrap().to_owned();
             let cubin = out.join(format!("{stem}.cubin"));
+            if skip {
+                std::fs::write(&cubin, b"").unwrap();
+                names.push(stem);
+                continue;
+            }
             let status = Command::new(&nvcc)
                 .args(["-cubin", "-O3", "-std=c++17", "--use_fast_math", "-lineinfo"])
                 .arg(format!("-arch={arch}"))

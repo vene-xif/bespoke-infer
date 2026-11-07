@@ -14,4 +14,12 @@ pub trait Backend {
     fn step(&mut self, token: u32) -> anyhow::Result<Vec<f32>>;
     /// Tokens consumed so far (the cached prefix).
     fn tokens(&self) -> &[u32];
+    /// Consume several tokens; return logits after the last. Engines override this with a batched prefill.
+    fn prefill(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
+        let mut l = vec![];
+        for &t in tokens {
+            l = self.step(t)?;
+        }
+        Ok(l)
+    }
 }

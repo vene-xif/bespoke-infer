@@ -13,25 +13,25 @@ use safetensors::Dtype;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-const P: &str = "model.language_model";
+pub(crate) const P: &str = "model.language_model";
 
 /// A small dense tensor on the device in its stored 16-bit format.
-struct Dense {
-    data: CudaSlice<u16>,
-    wtype: i32, // 0 f16, 1 bf16
-    shape: Vec<usize>,
+pub(crate) struct Dense {
+    pub(crate) data: CudaSlice<u16>,
+    pub(crate) wtype: i32, // 0 f16, 1 bf16
+    pub(crate) shape: Vec<usize>,
 }
 
-struct Exl3Dev {
-    trellis: CudaSlice<u16>,
-    suh: CudaSlice<f16>,
-    svh: CudaSlice<f16>,
-    k: usize,
-    n: usize,
-    words: i32,
-    ka: i32,
-    half_k: i32,
-    cb: i32,
+pub(crate) struct Exl3Dev {
+    pub(crate) trellis: CudaSlice<u16>,
+    pub(crate) suh: CudaSlice<f16>,
+    pub(crate) svh: CudaSlice<f16>,
+    pub(crate) k: usize,
+    pub(crate) n: usize,
+    pub(crate) words: i32,
+    pub(crate) ka: i32,
+    pub(crate) half_k: i32,
+    pub(crate) cb: i32,
 }
 
 /// Descriptors per layer in the MoE ring: gate + up (2 × 11) and down (11), with room to spare.
@@ -40,30 +40,30 @@ const MOE_SLOT_DESCS: usize = 40;
 /// Device-side descriptor of one EXL3 linear (matches `struct Exl3Desc` in flashnext.cu).
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct Desc {
-    trellis: u64,
-    suh: u64,
-    svh: u64,
-    k: i32,
-    n: i32,
-    words: i32,
-    ka: i32,
-    half_k: i32,
-    cb: i32,
-    phase: i32,
-    pad: i32,
+pub(crate) struct Desc {
+    pub(crate) trellis: u64,
+    pub(crate) suh: u64,
+    pub(crate) svh: u64,
+    pub(crate) k: i32,
+    pub(crate) n: i32,
+    pub(crate) words: i32,
+    pub(crate) ka: i32,
+    pub(crate) half_k: i32,
+    pub(crate) cb: i32,
+    pub(crate) phase: i32,
+    pub(crate) pad: i32,
 }
 
 /// Every routed expert's EXL3 tensors in one pinned, device-mapped host allocation: the GPU reads them over PCIe
 /// (zero-copy) without staging copies.
 pub struct ExpertStore {
-    host: *mut u8,
-    dev: u64,
-    bytes: usize,
+    pub(crate) host: *mut u8,
+    pub(crate) dev: u64,
+    pub(crate) bytes: usize,
     /// [layer][expert][proj: gate, up, down]
-    descs: Vec<Vec<[Desc; 3]>>,
+    pub(crate) descs: Vec<Vec<[Desc; 3]>>,
     /// [layer][expert]: (byte offset, length) of the expert's three projections, contiguous in the store.
-    ranges: Vec<Vec<(usize, usize)>>,
+    pub(crate) ranges: Vec<Vec<(usize, usize)>>,
     /// Largest expert range (slot size of the VRAM cache).
     pub max_expert_bytes: usize,
 }
@@ -172,19 +172,19 @@ impl ExpertStore {
 /// VRAM expert cache: fixed-size slots, decayed-frequency eviction (each use adds 1, scores decay by 0.98 per
 /// token). Scores are kept in a time-invariant unit (a use at token t adds 0.98^-t), so the eviction order never
 /// changes as time passes and the minimum is found in O(log n).
-struct ExpertCache {
-    _pool: CudaSlice<u8>,
+pub(crate) struct ExpertCache {
+    pub(crate) _pool: CudaSlice<u8>,
     pub pool_dev: u64,
-    slot_bytes: usize,
-    free: Vec<usize>,
+    pub(crate) slot_bytes: usize,
+    pub(crate) free: Vec<usize>,
     /// (layer, expert) -> (slot, reference score)
-    map: HashMap<(usize, usize), (usize, f64)>,
+    pub(crate) map: HashMap<(usize, usize), (usize, f64)>,
     /// resident experts ordered by reference score
-    order: std::collections::BTreeSet<(OrdF64, (usize, usize))>,
+    pub(crate) order: std::collections::BTreeSet<(OrdF64, (usize, usize))>,
     /// reference scores of non-resident experts (history survives eviction)
-    hist: HashMap<(usize, usize), f64>,
+    pub(crate) hist: HashMap<(usize, usize), f64>,
     /// Max admissions (DMA copies) per token (BESPOKE_ADMIT, default 64).
-    admit: usize,
+    pub(crate) admit: usize,
     pub hits: u64,
     pub misses: u64,
 }
@@ -377,57 +377,58 @@ struct Kernels {
     qsa_score: CudaFunction,
 }
 
-struct LayerState {
+pub(crate) struct LayerState {
     // GDN
-    conv: Option<CudaSlice<f32>>,
-    s: Option<CudaSlice<f32>>,
+    pub(crate) conv: Option<CudaSlice<f32>>,
+    pub(crate) s: Option<CudaSlice<f32>>,
     // attention
-    kcache: Option<CudaSlice<f32>>,
-    vcache: Option<CudaSlice<f32>>,
-    raw_keys: Option<CudaSlice<f32>>,
-    block_keys: Option<CudaSlice<f32>>,
+    pub(crate) kcache: Option<CudaSlice<f32>>,
+    pub(crate) vcache: Option<CudaSlice<f32>>,
+    pub(crate) raw_keys: Option<CudaSlice<f32>>,
+    pub(crate) block_keys: Option<CudaSlice<f32>>,
 }
 
 pub struct Engine<'a> {
-    gpu: &'a Gpu,
+    pub(crate) prefill_k: Option<crate::prefill::PrefillKernels>,
+    pub(crate) gpu: &'a Gpu,
     /// Copy stream for staging misses (overlaps the main stream's compute of ready experts).
-    copy: Arc<cudarc::driver::CudaStream>,
-    store: &'a ExpertStore,
-    _module: Arc<CudaModule>,
-    k: Kernels,
-    ck: &'a Checkpoint,
+    pub(crate) copy: Arc<cudarc::driver::CudaStream>,
+    pub(crate) store: &'a ExpertStore,
+    pub(crate) _module: Arc<CudaModule>,
+    pub(crate) k: Kernels,
+    pub(crate) ck: &'a Checkpoint,
     pub cfg: Config,
     pub ngram: NgramTable,
-    dense: HashMap<String, Dense>,
-    exl3: HashMap<String, Exl3Dev>,
+    pub(crate) dense: HashMap<String, Dense>,
+    pub(crate) exl3: HashMap<String, Exl3Dev>,
     /// Device copy of every dense EXL3 descriptor, and each tensor's index in it.
-    exl3_desc: CudaSlice<u8>,
-    exl3_idx: HashMap<String, usize>,
+    pub(crate) exl3_desc: CudaSlice<u8>,
+    pub(crate) exl3_idx: HashMap<String, usize>,
     /// Per-layer MoE descriptor tables, built on the device each token.
-    moe_dev: CudaSlice<u8>,
+    pub(crate) moe_dev: CudaSlice<u8>,
     /// Device copies: store descriptors [L*E*3], their store-relative range offsets [L*E], shared-expert descriptors
     /// [L*3], the residency table [L*E] (slot or -1) and its host mirror (pinned), routing records [L*nr].
-    sdesc_dev: CudaSlice<u8>,
-    range_dev: CudaSlice<u64>,
-    shared_dev: CudaSlice<u8>,
-    resid_dev: CudaSlice<i32>,
-    resid_host: Vec<i32>,
-    route_idx: CudaSlice<i32>,
-    route_w: CudaSlice<f32>,
+    pub(crate) sdesc_dev: CudaSlice<u8>,
+    pub(crate) range_dev: CudaSlice<u64>,
+    pub(crate) shared_dev: CudaSlice<u8>,
+    pub(crate) resid_dev: CudaSlice<i32>,
+    pub(crate) resid_host: Vec<i32>,
+    pub(crate) route_idx: CudaSlice<i32>,
+    pub(crate) route_w: CudaSlice<f32>,
     /// Staging for misses: slots in VRAM, a per-token counter, and per-(layer, rank) records (slot / -1 / -2).
-    stage: CudaSlice<u8>,
-    n_stage: usize,
-    stage_ctr: CudaSlice<i32>,
-    stage_rec: CudaSlice<i32>,
-    range_len_dev: CudaSlice<u64>,
-    cache: ExpertCache,
-    layers: Vec<LayerState>,
-    ple_hist: CudaSlice<f32>,
-    max_ctx: usize,
+    pub(crate) stage: CudaSlice<u8>,
+    pub(crate) n_stage: usize,
+    pub(crate) stage_ctr: CudaSlice<i32>,
+    pub(crate) stage_rec: CudaSlice<i32>,
+    pub(crate) range_len_dev: CudaSlice<u64>,
+    pub(crate) cache: ExpertCache,
+    pub(crate) layers: Vec<LayerState>,
+    pub(crate) ple_hist: CudaSlice<f32>,
+    pub(crate) max_ctx: usize,
     pub pos: usize,
     /// Per-category wall time (ms) when BESPOKE_PROF is set: synchronizes at category boundaries.
     pub prof: Option<std::collections::BTreeMap<&'static str, f64>>,
-    prof_t: std::time::Instant,
+    pub(crate) prof_t: std::time::Instant,
 }
 
 fn cfg1(n: usize, threads: u32) -> LaunchConfig {
@@ -439,6 +440,26 @@ fn grid(blocks: usize, threads: u32, smem: u32) -> LaunchConfig {
 }
 
 impl<'a> Engine<'a> {
+    pub(crate) fn rmsnorm_pub(&self, x: &CudaSlice<f32>, w: &str, group: usize, groups: usize) -> Result<CudaSlice<f32>> {
+        self.rmsnorm(x, w, group, groups)
+    }
+
+    pub(crate) fn gated_residual_pub(&self, p: &str, hs: &CudaSlice<f32>, combine: bool) -> Result<(CudaSlice<f32>, Option<CudaSlice<f32>>)> {
+        self.gated_residual(p, hs, combine)
+    }
+
+    pub(crate) fn lin_pub(&self, name: &str, x: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
+        self.lin(name, x)
+    }
+
+    pub(crate) fn k_silu_div(&self) -> CudaFunction {
+        self.k.silu_div.clone()
+    }
+
+    pub(crate) fn k_add(&self) -> CudaFunction {
+        self.k.add.clone()
+    }
+
     /// Forget the sequence (state, KV, n-gram conv history); keeps weights and the expert cache.
     pub fn reset(&mut self) -> Result<()> {
         let s = self.gpu.stream.clone();
@@ -583,6 +604,7 @@ impl<'a> Engine<'a> {
         let stage_ctr = s.alloc_zeros::<i32>(1)?;
         let stage_rec = s.alloc_zeros::<i32>(nl * cfg.num_experts_per_tok)?;
         Ok(Engine {
+            prefill_k: Some(crate::prefill::PrefillKernels::load(&gpu.ctx)?),
             gpu,
             copy: gpu.ctx.new_stream()?,
             store,
@@ -1104,12 +1126,12 @@ impl<'a> Engine<'a> {
 }
 
 /// An uninitialized device buffer from the stream-ordered pool (every temporary here is fully written before use).
-fn tmp<T: cudarc::driver::DeviceRepr>(stream: &Arc<cudarc::driver::CudaStream>, n: usize) -> Result<CudaSlice<T>> {
+pub(crate) fn tmp<T: cudarc::driver::DeviceRepr>(stream: &Arc<cudarc::driver::CudaStream>, n: usize) -> Result<CudaSlice<T>> {
     // SAFETY: callers write every element before reading it.
     Ok(unsafe { stream.alloc::<T>(n)? })
 }
 
-fn dget<'m>(dense: &'m HashMap<String, Dense>, name: &str) -> Result<&'m Dense> {
+pub(crate) fn dget<'m>(dense: &'m HashMap<String, Dense>, name: &str) -> Result<&'m Dense> {
     dense.get(name).ok_or_else(|| anyhow!("dense tensor {name} not loaded"))
 }
 

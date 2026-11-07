@@ -60,10 +60,7 @@ pub fn run_job(backend: &mut dyn Backend, job: &Job) -> Result<JobStats> {
     if reuse == 0 {
         backend.reset()?;
     }
-    let mut logits = vec![];
-    for &t in &job.prompt[reuse..] {
-        logits = backend.step(t)?;
-    }
+    let mut logits = backend.prefill(&job.prompt[reuse..])?;
     let t1 = std::time::Instant::now();
     let mut generated: Vec<u32> = vec![];
     for i in 0..job.max_tokens {

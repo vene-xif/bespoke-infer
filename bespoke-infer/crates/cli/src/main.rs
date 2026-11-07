@@ -80,6 +80,9 @@ enum Cmd {
         /// VRAM budget for cached experts, MiB.
         #[arg(long, default_value_t = 1 << 20)]
         expert_mib: usize,
+        /// Run each case through the batched prefill (logits of every row) instead of token-by-token decode steps.
+        #[arg(long)]
+        prefill: bool,
     },
     /// Render a chat request (OpenAI JSON: messages, tools, chat_template_kwargs) with the model's template; print the
     /// prompt text and token ids as JSON.
@@ -158,7 +161,7 @@ fn main() -> Result<()> {
         #[cfg(feature = "cuda")]
         Cmd::Serve { model, ngram, addr, name, ctx, max_tokens, thinking } => serve(model, ngram, addr, name, ctx, max_tokens, thinking),
         #[cfg(feature = "cuda")]
-        Cmd::GpuForward { model, ngram, inputs, cases, out, expert_mib } => gpu_forward(model, ngram, inputs, cases, out, expert_mib),
+        Cmd::GpuForward { model, ngram, inputs, cases, out, expert_mib, prefill } => gpu_forward(model, ngram, inputs, cases, out, expert_mib, prefill),
         Cmd::Tokenize { model, text } => {
             let tok = bespoke_serve::text::Tokenizer::open(&model)?;
             println!("{}", serde_json::to_string(&tok.encode(&std::fs::read_to_string(&text)?)?)?);
@@ -383,7 +386,7 @@ fn cpu_matvec(lin: &bespoke_exl3::Linear, inner: &[half::f16], xs: &[Vec<f32>]) 
 }
 
 #[cfg(feature = "cuda")]
-fn gpu_forward(model: PathBuf, ngram: PathBuf, inputs: PathBuf, cases: Vec<String>, out: PathBuf, expert_mib: usize) -> Result<()> {
+fn gpu_forward(model: PathBuf, ngram: PathBuf, inputs: PathBuf, cases: Vec<String>, out: PathBuf, expert_mib: usize, prefill: bool) -> Result<()> {
     use bespoke_model::flashnext::{ngram_rows, Config, NgramTable};
     use std::io::Write;
     let ck = bespoke_model::Checkpoint::open(&model)?;
@@ -410,8 +413,12 @@ fn gpu_forward(model: PathBuf, ngram: PathBuf, inputs: PathBuf, cases: Vec<Strin
         let positions = case.positions();
         let mut all = vec![];
         let t1 = std::time::Instant::now();
-        for (i, &t) in case.token_ids.iter().enumerate() {
-            all.push(eng.step(t, &rows[i])?);
+        if prefill {
+            all = eng.prefill_all(&case.token_ids, &rows)?;
+        } else {
+            for (i, &t) in case.token_ids.iter().enumerate() {
+                all.push(eng.step(t, &rows[i])?);
+            }
         }
         let secs = t1.elapsed().as_secs_f64();
         let mut f = std::io::BufWriter::new(std::fs::File::create(out.join(format!("{id}.f32")))?);
@@ -459,6 +466,22 @@ impl bespoke_serve::Backend for GpuBackend<'_> {
     }
     fn tokens(&self) -> &[u32] {
         &self.toks
+    }
+    fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        // Short continuations through the decode path; longer prompts through the batched prefill.
+        if tokens.len() < 32 {
+            let mut l = vec![];
+            for &t in tokens {
+                l = self.step(t)?;
+            }
+            return Ok(l);
+        }
+        let start = self.toks.len();
+        self.toks.extend_from_slice(tokens);
+        let ids: Vec<Vec<u64>> = (start..self.toks.len())
+            .map(|i| bespoke_model::flashnext::ngram_rows_at(&self.eng.cfg, &self.eng.ngram, &self.toks, i))
+            .collect();
+        self.eng.prefill(tokens, &ids)
     }
 }
 
