@@ -26,7 +26,11 @@ The owner's re-baseline of Strata on the official model is in (`vene:/mnt/chonke
   (BESPOKE_MTP=1, BESPOKE_SPEC_K=2 default). gpu-spec-eval over 6 cases: 66.6 t/s (1.22×), 2.5 tokens per round.
   Verify of 3 / 4 rows ≈ 1.7× / 2.1× a single step (tensor-core GEMV v11, L-025).
 - The server now returns llama.cpp-style `timings` (incl. draft counts), honours `logit_bias` and
-  `reasoning_effort: none`, so the owner's W1–W5 harness (`backends-ab`) runs against it unchanged. W1 in progress.
+  `reasoning_effort: none`, so the owner's W1–W5 harness (`backends-ab`) runs against it unchanged.
+- **W1 pass 1 (owner's harness, 4 × 7.3–8.8k prompts, 5,000 tokens, temp 1, EOS bias):** prefill 368–393 t/s (mean
+  ~384), decode 48.9–55.3 t/s (mean ~51), draft acceptance 57–70 %. Strata on the same cases: ~1,260 / ~89 t/s, 77 %.
+  Gap: decode 1.75×, prefill 3.3×. (Harness note: `bench_ab.py` imports `turnbench` from a path that no longer exists;
+  run with PYTHONPATH pointing at a layout rebuilt from `backends-ab/xolotl-corpus-src` — same corpus, 2,486,463 chars.)
 - Strata (W1): ~88–93 t/s decode, ~1,250 t/s prefill. Remaining gap mostly: verify cost (expert GEMVs at 3.5 bit are
   ~500 GB/s, unique experts per verify ~2.5× a step), draft cost 2.2 ms, prefill ~2×.
 
