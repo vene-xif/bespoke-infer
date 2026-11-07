@@ -1933,9 +1933,22 @@ impl<'a> Engine<'a> {
 
     /// MTP draft's top-32 (token, logit) pairs, descending (approximate top-k; for sampled drafts).
     pub fn mtp_draft_topk(&mut self, next_token: u32, offset: usize) -> Result<Vec<(u32, f32)>> {
+        let t0 = std::time::Instant::now();
         self.mtp_run(next_token, offset, true)?;
+        let t1 = std::time::Instant::now();
         let s = self.gpu.stream.clone();
         let (ids, vals) = (s.clone_dtoh(&self.mtp_tk_ids)?, s.clone_dtoh(&self.mtp_tk_vals)?);
+        if std::env::var("BESPOKE_HOST_TIME").is_ok() {
+            use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+            static N: AtomicU64 = AtomicU64::new(0);
+            static A: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+            A[0].fetch_add((t1 - t0).as_nanos() as u64, Relaxed);
+            A[1].fetch_add(t1.elapsed().as_nanos() as u64, Relaxed);
+            if N.fetch_add(1, Relaxed) % 256 == 255 {
+                let f = |i: usize| A[i].swap(0, Relaxed) as f64 / 256e6;
+                eprintln!("[mtp draft] run {:.2} ms, top-k copy {:.2} ms (mean of 256; run includes graph + bookkeeping at offset 0)", f(0), f(1));
+            }
+        }
         Ok(ids.into_iter().zip(vals).filter(|(i, _)| *i >= 0 && *i != 0x7fffffff).map(|(i, v)| (i as u32, v)).collect())
     }
 
@@ -1993,6 +2006,7 @@ impl<'a> Engine<'a> {
         };
         self.pos = saved_pos;
         let logits = r?;
+        let tb = std::time::Instant::now();
         // Expert cache bookkeeping for the MTP layer (first draft of a round only: chained drafts reuse it).
         if offset == 0 {
             let nr = c.num_experts_per_tok;
@@ -2008,6 +2022,15 @@ impl<'a> Engine<'a> {
             let stage_dev = self.stage.device_ptr(&s).0;
             self.cache.update(self.gpu, self.store, &routes, self.pos, &mut self.resid_host, &staged, stage_dev)?;
             s.memcpy_htod(&self.resid_host, &mut self.resid_dev)?;
+            if std::env::var("BESPOKE_HOST_TIME").is_ok() {
+                use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+                static N: AtomicU64 = AtomicU64::new(0);
+                static A: AtomicU64 = AtomicU64::new(0);
+                A.fetch_add(tb.elapsed().as_nanos() as u64, Relaxed);
+                if N.fetch_add(1, Relaxed) % 256 == 255 {
+                    eprintln!("[mtp draft] bookkeeping {:.2} ms (mean of 256)", A.swap(0, Relaxed) as f64 / 256e6);
+                }
+            }
         }
         Ok(logits)
     }
