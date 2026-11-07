@@ -468,7 +468,7 @@ impl<'a> Engine<'a> {
             ple_gate: f("ple_gate")?,
             ple_conv: f("ple_conv")?,
             b_rot_in: f("batch_rot_in")?,
-            b_gemv: f("batch_gemv3")?,
+            b_gemv: f(if std::env::var("BESPOKE_GEMV").as_deref() == Ok("3") { "batch_gemv3" } else { "batch_gemv4" })?,
             b_rot_out: f("batch_rot_out")?,
             moe_swiglu: f("moe_swiglu")?,
             moe_combine: f("moe_combine")?,
@@ -529,6 +529,10 @@ impl<'a> Engine<'a> {
         let cache = ExpertCache::new(gpu, store.max_expert_bytes, budget)?;
         eprintln!("expert cache: {} slots of {:.2} MiB ({:.1} GiB)", cache.slots(), store.max_expert_bytes as f64 / 1048576.0, (cache.slots() * store.max_expert_bytes) as f64 / (1u64 << 30) as f64);
         let ple_hist = s.alloc_zeros::<f32>(cfg.hc_count * cfg.hidden_size * (cfg.ple_conv_kernel_size - 1) * cfg.ngram_size)?;
+        if std::env::var("BESPOKE_GEMV").as_deref() != Ok("3") {
+            let all_mul1 = exl3.values().all(|d| d.cb == 2) && store.descs.iter().flatten().flatten().all(|d| d.cb == 2);
+            ensure!(all_mul1, "the default GEMV (v4) needs mul1-codebook weights everywhere; set BESPOKE_GEMV=3");
+        }
         let mut names: Vec<&String> = exl3.keys().collect();
         names.sort();
         let all: Vec<Desc> = names.iter().map(|n| desc_of(gpu, &exl3[*n])).collect();
