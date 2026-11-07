@@ -96,3 +96,17 @@ None.
   CPU ref 1.3e-4 / 4e-5 (max 0.0058), top-1 100%; deterministic run to run (bit-identical logits).
 - **Verdict:** ADOPTED
 - **Commit:** (this)
+
+## L-006 · Router in one subgroup; f16 dense weights with fused norm
+
+- **Date:** 2026-11-07
+- **Change:** `route`: one subgroup of 32, n/32 logits per lane, top-k by repeated subgroup argmax (no barriers).
+  `dense_gemv`: f16 weights (bf16 → f16 is exact in the normal range), 8 weights per lane per step, optional fused
+  (1+w) RMSNorm; the router reads `h` with the post-attention norm fused, the expert gate/up rot_in normalizes on
+  the fly too, so the separate rmsnorm dispatch is gone (723 → 683 dispatches/token).
+- **Rejected on the way:** gemv v6 (previous-lane word by direct load instead of shuffle): no change. v7 (mul1
+  constant halves from push constants to stop NIR re-folding the split multiply; it emits v_mad_u32_u16): 5–10%
+  slower. RADV ISA dump showed v5's split multiply is folded back into one v_mul_lo_u32.
+- **Result:** 12 × 192 tokens: **119.0 → 124.0 t/s**. xcheck 104.2 / 127.3 t/s, KL vs CPU ref 1e-5 / <1e-5, top-1 100%.
+- **Verdict:** ADOPTED
+- **Commit:** (this)

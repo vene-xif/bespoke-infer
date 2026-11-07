@@ -1,14 +1,34 @@
 #version 460
-// y[o] = W[o, :] . x for a row-major f32 W [n_out, n_in] (n_in % 4 == 0). One subgroup per row, 8 rows per group.
+// y[o] = W[o, :] . xin for a row-major f16 W [n_out, n_in] (n_in % 256 == 0). One subgroup per row, 8 rows per
+// workgroup, 8 weights per lane per step. xin = x, or with norm != 0 its (1+w) RMSNorm (each subgroup recomputes
+// the sum of squares).
 #include "common.glsl"
 layout(local_size_x = 256) in;
-layout(push_constant) uniform P { V4 w; V4 x; F32 y; int n_out; int n_in; } pc;
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer U4 { uvec4 v[]; };
+layout(push_constant) uniform P { U4 w; V4 x; F32 y; F32 nw; int n_out; int n_in; int norm; float eps; } pc;
 void main() {
     int row = int(gl_WorkGroupID.x) * 8 + int(gl_SubgroupID);
     if (row >= pc.n_out) return;
-    int n4 = pc.n_in / 4;
+    int lane = int(gl_SubgroupInvocationID);
+    int n8 = pc.n_in / 8;
+    float r = 1.0;
+    if (pc.norm != 0) {
+        float ss = 0.0;
+        for (int i = lane; i < pc.n_in / 4; i += 32) { vec4 a = pc.x.v[i]; ss += dot(a, a); }
+        r = inversesqrt(subgroupAdd(ss) / float(pc.n_in) + pc.eps);
+    }
+    V4 nw4 = V4(uint64_t(pc.nw));
     float acc = 0.0;
-    for (int i = int(gl_SubgroupInvocationID); i < n4; i += 32) acc += dot(pc.w.v[row * n4 + i], pc.x.v[i]);
+    for (int i = lane; i < n8; i += 32) {
+        uvec4 q = pc.w.v[row * n8 + i];
+        vec2 w0 = unpackHalf2x16(q.x), w1 = unpackHalf2x16(q.y), w2 = unpackHalf2x16(q.z), w3 = unpackHalf2x16(q.w);
+        vec4 xa = pc.x.v[2 * i], xb = pc.x.v[2 * i + 1];
+        if (pc.norm != 0) {
+            xa = xa * r * (1.0 + nw4.v[2 * i]);
+            xb = xb * r * (1.0 + nw4.v[2 * i + 1]);
+        }
+        acc += dot(vec4(w0, w1), xa) + dot(vec4(w2, w3), xb);
+    }
     acc = subgroupAdd(acc);
-    if (gl_SubgroupInvocationID == 0) pc.y.v[row] = acc;
+    if (lane == 0) pc.y.v[row] = acc;
 }

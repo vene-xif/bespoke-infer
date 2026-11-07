@@ -20,7 +20,6 @@ struct Pipes {
     rot_in: Pipe,
     gemv: Pipe,
     rot_out: Pipe,
-    rmsnorm: Pipe,
     dense: Pipe,
     conv4: Pipe,
     gdn: Pipe,
@@ -162,15 +161,14 @@ impl<'a> SageEngine<'a> {
         ensure!(cfg.is_qwen35(), "SageEngine needs qwen3_5_moe_text, got {}", cfg.model_type);
         ensure!(cfg.num_attention_heads == 8 * cfg.num_key_value_heads, "attention kernel assumes 8 q heads per kv head");
         ensure!(cfg.head_dim == 256 && cfg.linear_key_head_dim == 128 && cfg.linear_value_head_dim == 128, "head dims");
-        ensure!(cfg.linear_conv_kernel_dim == 4 && cfg.num_experts <= 256 && cfg.num_experts_per_tok <= 15, "shape");
+        ensure!(cfg.linear_conv_kernel_dim == 4 && cfg.num_experts <= 256 && cfg.num_experts % 32 == 0 && cfg.num_experts_per_tok < 16, "shape");
         let vk = Vk::new(gpu)?;
         let p = |name: &'static str, spv: &[u8], push: u32| vk.pipe(name, spv, push, SG);
         let pipes = Pipes {
             rot_in: p("rot_in", spirv::EXL3_ROT_IN, 64)?,
             gemv: p("gemv", spirv::EXL3_GEMV5, 40)?,
             rot_out: p("rot_out", spirv::EXL3_ROT_OUT, 48)?,
-            rmsnorm: p("rmsnorm", spirv::RMSNORM, 48)?,
-            dense: p("dense", spirv::DENSE_GEMV, 32)?,
+            dense: p("dense", spirv::DENSE_GEMV, 48)?,
             conv4: p("conv4", spirv::CONV4, 40)?,
             gdn: p("gdn", spirv::GDN, 80)?,
             attn_prep: p("attn_prep", spirv::ATTN_PREP, 112)?,
@@ -277,9 +275,9 @@ impl<'a> SageEngine<'a> {
                 let out = batch(&mut dev, &vk, &[(out, vd, hid)])?;
                 let (b, _) = ck.f32s(&format!("{gp}.in_proj_b.weight"))?;
                 let (a, _) = ck.f32s(&format!("{gp}.in_proj_a.weight"))?;
-                let ab_w = dev.alloc(&vk, (a.len() + b.len()) * 4)?;
-                ab_w.write(0, &b);
-                ab_w.write(b.len(), &a);
+                let ab: Vec<half::f16> = b.iter().chain(&a).map(|&v| half::f16::from_f32(v)).collect();
+                let ab_w = dev.alloc(&vk, ab.len() * 2)?;
+                ab_w.write(0, &ab);
                 let conv_state = dev.alloc(&vk, (2 * kd + vd) * 3 * 4)?;
                 let s = dev.alloc(&vk, nv * 128 * 128 * 4)?;
                 Mixer::Gdn {
@@ -297,9 +295,9 @@ impl<'a> SageEngine<'a> {
             let mp = format!("{lp}.mlp");
             let (rw, _) = ck.f32s(&format!("{mp}.gate.weight"))?;
             let (sw, _) = ck.f32s(&format!("{mp}.shared_expert_gate.weight"))?;
-            let router_w = dev.alloc(&vk, (rw.len() + sw.len()) * 4)?;
-            router_w.write(0, &rw);
-            router_w.write(rw.len(), &sw);
+            let rws: Vec<half::f16> = rw.iter().chain(&sw).map(|&v| half::f16::from_f32(v)).collect();
+            let router_w = dev.alloc(&vk, rws.len() * 2)?;
+            router_w.write(0, &rws);
             let tmpl = dev.alloc(&vk, (ne + 1) * 3 * DESC_BYTES)?;
             for e in 0..=ne {
                 let ep = if e < ne { format!("{mp}.experts.{e}") } else { format!("{mp}.shared_expert") };
@@ -424,18 +422,16 @@ impl<'a> SageEngine<'a> {
         r.tag = None;
     }
 
-    fn rmsnorm(&mut self, x: u64, y: u64, w: u64, n_groups: usize, group: usize, plus1: bool, wmod: usize) {
+
+    /// f16 dense mat-vec; `norm` = (1+w) RMSNorm weights applied to x on the fly.
+    fn dense(&mut self, w: u64, x: u64, y: u64, n_out: usize, n_in: usize, norm: Option<u64>) {
         let eps = self.cfg.rms_norm_eps as f32;
         self.rec.dispatch(
             &self.vk,
-            &self.pipes.rmsnorm,
-            &Push::new().ptr(x).ptr(y).ptr(w).i(group as i32).f(eps).i(plus1 as i32).i(wmod as i32),
-            (n_groups as u32, 1, 1),
+            &self.pipes.dense,
+            &Push::new().ptr(w).ptr(x).ptr(y).ptr(norm.unwrap_or(0)).i(n_out as i32).i(n_in as i32).i(norm.is_some() as i32).f(eps),
+            (n_out.div_ceil(8) as u32, 1, 1),
         );
-    }
-
-    fn dense(&mut self, w: u64, x: u64, y: u64, n_out: usize, n_in: usize) {
-        self.rec.dispatch(&self.vk, &self.pipes.dense, &Push::new().ptr(w).ptr(x).ptr(y).i(n_out as i32).i(n_in as i32), (n_out.div_ceil(8) as u32, 1, 1));
     }
 
 
@@ -478,7 +474,7 @@ impl<'a> SageEngine<'a> {
                     let (ab_w, conv_w, conv_state, s, a_log, dt_bias, norm_w) =
                         (ab_w.addr, conv_w.addr, conv_state.addr, s.addr, a_log.addr, dt_bias.addr, norm_w.addr);
                     self.exl3("gemv_gdn_in", inp, normed, Out::Write { y, stride: ych });
-                    self.dense(ab_w, xn, self.ab.addr, 2 * nv, hid);
+                    self.dense(ab_w, xn, self.ab.addr, 2 * nv, hid, None);
                     let ch = 2 * kd + vd;
                     self.rec.dispatch(
                         &self.vk,
@@ -561,8 +557,7 @@ impl<'a> SageEngine<'a> {
                 }
             }
             // MoE
-            self.rmsnorm(h, xn, post_norm, 1, hid, true, 0);
-            self.dense(router_w, xn, self.rlog.addr, ne + 1, hid);
+            self.dense(router_w, h, self.rlog.addr, ne + 1, hid, Some(post_norm));
             self.rec.dispatch(
                 &self.vk,
                 &self.pipes.route,
@@ -578,7 +573,7 @@ impl<'a> SageEngine<'a> {
                 (1, 1, 1),
             );
             let gu = Batch { desc: self.gu_desc.addr, n: 2 * k + 2, k_max: hid, n_max: inter };
-            self.exl3("gemv_moe_gu", gu, In { x: xn, stride: hid, norm: None }, Out::GuAct { act: self.act.addr, rows: k + 1 });
+            self.exl3("gemv_moe_gu", gu, In { x: h, stride: hid, norm: Some((post_norm, xn)) }, Out::GuAct { act: self.act.addr, rows: k + 1 });
             let dn = Batch { desc: self.dn_desc.addr, n: k + 1, k_max: inter, n_max: hid };
             let sg = self.rlog.addr + (ne * 4) as u64;
             self.exl3("gemv_moe_dn", dn, In { x: self.act.addr, stride: inter, norm: None }, Out::Moe { h, wts: self.wts.addr, sg, k });

@@ -1,71 +1,58 @@
 #version 460
-// MoE router for one token: softmax over n logits, top-k (ties to the lower index), renormalized weights; writes the
-// per-token EXL3 descriptor batches from the per-layer templates tmpl[(e * 3 + proj)] (proj 0 gate, 1 up, 2 down;
-// e == n is the shared expert):
+// MoE router for one token, one subgroup of 32 (no barriers): softmax over n <= 256 logits (n/32 per lane), top-k
+// by repeated subgroup argmax (ties to the lower index), renormalized weights; writes the per-token EXL3 descriptor
+// batches from the per-layer templates tmpl[(e * 3 + proj)] (proj 0 gate, 1 up, 2 down; e == n is the shared expert):
 //   gu[j] = gate_j (y row j), gu[k+1+j] = up_j (row k+1+j), gu[k] / gu[2k+1] = shared gate / up;
-//   dn[j] = down_j (x row j, y row j), dn[k] = shared down. One workgroup of n (<= 256) threads; n % 32 == 0.
+//   dn[j] = down_j (x row j, y row j), dn[k] = shared down.
 #include "common.glsl"
-layout(local_size_x = 256) in;
+layout(local_size_x = 32) in;
 layout(push_constant) uniform P { F32 logits; Descs tmpl; Descs gu; Descs dn; F32 wts; I32 idx; int n; int k; } pc;
-shared float rv[8];
-shared int ri[8];
-shared float sel_w[16];
-shared int sel_i[16];
 void main() {
-    int t = int(gl_LocalInvocationID.x);
-    uint nw = gl_NumSubgroups;
-    float v = t < pc.n ? pc.logits.v[t] : -1e30;
-    float m = subgroupMax(v);
-    if (gl_SubgroupInvocationID == 0) rv[gl_SubgroupID] = m;
-    barrier();
-    float mx = rv[0];
-    for (uint i = 1; i < nw; ++i) mx = max(mx, rv[i]);
-    barrier();
-    float e = t < pc.n ? exp(v - mx) : 0.0;
-    float zs = subgroupAdd(e);
-    if (gl_SubgroupInvocationID == 0) rv[gl_SubgroupID] = zs;
-    barrier();
+    int lane = int(gl_SubgroupInvocationID);
+    int per = pc.n / 32;
+    float v[8];
+    float mx = -1e30;
+    for (int i = 0; i < 8; ++i) {
+        v[i] = i < per ? pc.logits.v[i * 32 + lane] : -1e30;
+        mx = max(mx, v[i]);
+    }
+    mx = subgroupMax(mx);
     float z = 0.0;
-    for (uint i = 0; i < nw; ++i) z += rv[i];
-    barrier();
-    float p = t < pc.n ? e / z : -1.0;
+    for (int i = 0; i < 8; ++i) {
+        v[i] = i < per ? exp(v[i] - mx) : -1.0;
+        z += max(v[i], 0.0);
+    }
+    z = subgroupAdd(z);
+    int my_e = -1;
+    float my_w = 0.0, tot = 0.0;
     for (int jj = 0; jj < pc.k; ++jj) {
-        float bv = p;
-        int bi = t;
+        // lane-local best (lowest index on ties: i ascending, element index i * 32 + lane)
+        float bv = -2.0;
+        int bi = 1 << 30;
+        for (int i = 0; i < 8; ++i)
+            if (v[i] > bv) { bv = v[i]; bi = i * 32 + lane; }
         for (uint o = 16; o > 0; o >>= 1) {
             float ov = subgroupShuffleXor(bv, o);
             int oi = subgroupShuffleXor(bi, o);
             if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
         }
-        if (gl_SubgroupInvocationID == 0) { rv[gl_SubgroupID] = bv; ri[gl_SubgroupID] = bi; }
-        barrier();
-        if (t == 0) {
-            float b = rv[0];
-            int bidx = ri[0];
-            for (uint i = 1; i < nw; ++i)
-                if (rv[i] > b || (rv[i] == b && ri[i] < bidx)) { b = rv[i]; bidx = ri[i]; }
-            sel_w[jj] = b;
-            sel_i[jj] = bidx;
-        }
-        barrier();
-        if (t == sel_i[jj]) p = -1.0;
-        barrier();
+        if ((bi & 31) == lane) v[bi >> 5] = -1.0;
+        if (lane == jj) { my_e = bi; my_w = bv / z; }
+        tot += bv / z;
     }
     int k = pc.k;
-    if (t <= k) {
-        int e_ = t < k ? sel_i[t] : pc.n;
+    if (lane <= k) {
+        int e_ = lane < k ? my_e : pc.n;
         Desc g = pc.tmpl.d[e_ * 3], u = pc.tmpl.d[e_ * 3 + 1], dd = pc.tmpl.d[e_ * 3 + 2];
-        g.xrow = 0; g.yrow = t;
-        u.xrow = 0; u.yrow = k + 1 + t;
-        dd.xrow = t; dd.yrow = t;
-        pc.gu.d[t] = g;
-        pc.gu.d[k + 1 + t] = u;
-        pc.dn.d[t] = dd;
-        if (t < k) {
-            float tot = 0.0;
-            for (int i = 0; i < k; ++i) tot += sel_w[i];
-            pc.wts.v[t] = sel_w[t] / tot;
-            pc.idx.v[t] = sel_i[t];
+        g.xrow = 0; g.yrow = lane;
+        u.xrow = 0; u.yrow = k + 1 + lane;
+        dd.xrow = lane; dd.yrow = lane;
+        pc.gu.d[lane] = g;
+        pc.gu.d[k + 1 + lane] = u;
+        pc.dn.d[lane] = dd;
+        if (lane < k) {
+            pc.wts.v[lane] = my_w / tot;
+            pc.idx.v[lane] = my_e;
         }
     }
 }

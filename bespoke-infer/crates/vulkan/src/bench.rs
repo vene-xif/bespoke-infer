@@ -21,6 +21,8 @@ pub fn variants() -> Vec<Variant> {
         Variant { name: "v3", spirv: spirv::EXL3_GEMV3, warps: 4 },
         Variant { name: "v4", spirv: spirv::EXL3_GEMV4, warps: 4 },
         Variant { name: "v5", spirv: spirv::EXL3_GEMV5, warps: 4 },
+        Variant { name: "v6", spirv: spirv::EXL3_GEMV6, warps: 4 },
+        Variant { name: "v7", spirv: spirv::EXL3_GEMV7, warps: 4 },
         Variant { name: "stream", spirv: spirv::EXL3_GEMV_STREAM, warps: 4 },
     ]
 }
@@ -57,7 +59,7 @@ pub fn run(ck: &Checkpoint, gpu: &str, batches: &[Vec<String>], iters: usize, wh
     let rot_in = vk.pipe("rot_in", spirv::EXL3_ROT_IN, 64, 32)?;
     let rot_out = vk.pipe("rot_out", spirv::EXL3_ROT_OUT, 48, 32)?;
     let vs: Vec<Variant> = variants().into_iter().filter(|v| which.is_empty() || which.iter().any(|w| w == v.name)).collect();
-    let pipes: Vec<_> = vs.iter().map(|v| vk.pipe(v.name, v.spirv, 40, 32)).collect::<Result<_>>()?;
+    let pipes: Vec<_> = vs.iter().map(|v| vk.pipe(v.name, v.spirv, 48, 32)).collect::<Result<_>>()?;
     let scratch_place = if std::env::var("BENCH_SCRATCH").is_ok_and(|v| v == "deviceonly") { Place::DeviceOnly } else { Place::Device };
     let mut scratch = Arena::new(scratch_place, 256 << 20);
     let xr = scratch.alloc(&vk, 4 << 20)?;
@@ -117,7 +119,7 @@ pub fn run(ck: &Checkpoint, gpu: &str, batches: &[Vec<String>], iters: usize, wh
                     rec.dispatch(
                         &vk,
                         p,
-                        &Push::new().ptr(dd.addr).ptr(xr.addr).ptr(part.addr).i(k_max as i32).i(n_max as i32).i(splits as i32),
+                        &Push::new().ptr(dd.addr).ptr(xr.addr).ptr(part.addr).i(k_max as i32).i(n_max as i32).i(splits as i32).u(0xD12D).u(0x83DC),
                         (tiles_n as u32, nd as u32, splits as u32),
                     );
                     rec.dispatch(
