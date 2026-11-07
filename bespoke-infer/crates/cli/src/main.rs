@@ -560,7 +560,7 @@ fn main() -> Result<()> {
                     // BESPOKE_CUPROF=1: profiler capture range = the measured decode loop (nsys --capture-range=cudaProfilerApi).
                     let cuprof = pass == 1 && std::env::var("BESPOKE_CUPROF").is_ok();
                     if cuprof {
-                        unsafe { cudarc::driver::sys::cuProfilerStart() };
+                        bespoke_cuda::profiler(true);
                     }
                     let t0 = std::time::Instant::now();
                     if nrows <= 1 {
@@ -574,7 +574,7 @@ fn main() -> Result<()> {
                     }
                     let dt = t0.elapsed().as_secs_f64() / n as f64;
                     if cuprof {
-                        unsafe { cudarc::driver::sys::cuProfilerStop() };
+                        bespoke_cuda::profiler(false);
                     }
                     let (h1, m1) = eng.cache_stats();
                     let (dh, dm) = (h1 - h0, m1 - m0);

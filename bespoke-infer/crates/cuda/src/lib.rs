@@ -94,3 +94,10 @@ impl Gpu {
         Ok(host.chunks(n).map(|c| c.to_vec()).collect())
     }
 }
+
+/// CUDA profiler capture range (nsys --capture-range=cudaProfilerApi).
+pub fn profiler(on: bool) {
+    unsafe {
+        let _ = if on { cudarc::driver::sys::cuProfilerStart() } else { cudarc::driver::sys::cuProfilerStop() };
+    }
+}
