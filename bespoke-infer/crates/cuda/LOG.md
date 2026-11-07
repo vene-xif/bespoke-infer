@@ -233,3 +233,24 @@ None.
   dispatches); lm_head 1.06 ms = 451 GB/s. ~45–50 % of the 3090's 936 GB/s on large shapes.
 - **Use:** per-token traffic ≈ 5.2 GB (dense EXL3 7-bit 2.5, HC f16 1.26, experts 1, head 0.5) → the plain
   decode ceiling is ~125 t/s at 70 % efficiency; see STATUS "Decode risk".
+
+## L-012 · Decode time follows the expert-cache hit rate, not depth
+
+- **Date:** 2026-11-07
+- **Setup:** `bespoke gpu-depth` (new): prefill `depth` tokens of design_4096, decode 200, second pass
+  reported; BESPOKE_MARGIN_MIB=3072 (cache 15.6 GiB). Also: GEMV v5 (prefetch depth 4) vs v4: no change
+  (427–483 GB/s either way) — the GEMV is not limited by loads in flight.
+- **Result:**
+  | depth | ms/token | hit rate | misses/token |
+  |---|---|---|---|
+  | 64 | 25.0 | 77.5 % | 108 |
+  | 1,024 | 29.7 | 66.5 % | 161 |
+  | 2,048 | 27.0 | 75.8 % | 116 |
+  | 3,600 | 23.1 | 89.2 % | 52 |
+  A miss is a 2.36 MB expert over PCIe (~25 GB/s): 100 misses ≈ 9.4 ms per token, only partly hidden.
+  wiki2 (prose) decodes at 88.8 % hits / 17–24 ms; this code/markdown text starts much colder.
+- **Conclusion:** the M0 decode bar at depth (W1: 34 t/s at 8.8k) is a cache problem. Levers, in order:
+  (1) cache size — the 3 GB prefill margin alone costs ~650 slots (lend cache slots to prefill instead of a
+  fixed margin; KV in f16 at long contexts), (2) admission / eviction policy (adapt faster to a new text;
+  seed from a routing profile like Strata's `--expert-profile`), (3) MTP: draft routing could prefetch.
+- **Verdict:** finding (no code change adopted; v5 kept behind BESPOKE_GEMV=5 for reference).
