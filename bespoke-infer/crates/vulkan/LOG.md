@@ -110,3 +110,31 @@ None.
 - **Result:** 12 × 192 tokens: **119.0 → 124.0 t/s**. xcheck 104.2 / 127.3 t/s, KL vs CPU ref 1e-5 / <1e-5, top-1 100%.
 - **Verdict:** ADOPTED
 - **Commit:** (this)
+
+## L-007 · Batched prefill for Sage; embedding gather on the GPU
+
+- **Date:** 2026-11-07
+- **Change:** `SageEngine::prefill`: micro-batches of U tokens (`BESPOKE_UBATCH`, default 256), one submission
+  per layer boundary: the host routes layer l's tokens from router logits read back (top-k by repeated argmax,
+  same tie rule as decode, rayon over tokens), builds row maps / work lists, then records layer l's MoE together
+  with layer l+1's mixer and router. Kernels: `p_rot_in` / `p_rot_out` over row maps (fused norm, residual add,
+  swiglu epilogue), `p_gemm` (32 rows × 64 cols per workgroup, 2 k-tiles × 4 n-tiles decoded into LDS per step),
+  `p_gemv_rows` (multi-row gemv, 8 rows per item, for experts), `p_dense` (f16 rows), `p_conv_seq`, `p_gdn_seq`
+  (T recurrent steps per dispatch, state in registers), `p_attn_prep`, `p_attn` (causal, online softmax over 64-key
+  chunks), `p_combine`. Embedding: the BF16 table (1 GB) is copied to GTT at load and gathered by a shader
+  (`embed`), for decode too.
+- **Setup:** cherry; `design_2048` (2,048 tokens of docs/DESIGN.md, last 16 positions scored); CPU reference run
+  on the same case (1,362 s).
+- **Result:**
+  - Fidelity vs CPU ref at 2k context: prefill (then 16 decode steps) KL mean 3.5e-4, max 0.0053, top-1 100%.
+    The pure decode path on the same case: KL 2.1e-3, max 0.015 — decode's f16 x rounding in the gemv costs
+    fidelity over long contexts (toggle to measure: f32 x in the decode gemv).
+    Short xcheck cases with BESPOKE_UBATCH=8 (several micro-batches): KL 3e-5.
+  - Speed, 2,033-token prompt: first version 286–407 t/s. Host time was the embedding (`row_f32` from the mmapped
+    checkpoint: 74 ms warm / 1.5 s cold per 256 rows — random page reads). GPU gather: **673 t/s (U=256), 747 t/s
+    (U=512)**. Decode also gains slightly (108.5 / 126.4 t/s on the xcheck cases).
+  - MoE dominates prefill GPU time (~55%): every micro-batch re-reads the host-resident experts (2.9 GB over
+    PCIe 3.0) — the reason a larger U helps. `p_gemm` vs `p_gemv_rows` for experts: same GPU time (PCIe-bound);
+    rows kept (default, `BESPOKE_PF_MOE=gemm` switches).
+- **Verdict:** ADOPTED. Next: layer-major prefill (experts read once per prompt, not per micro-batch).
+- **Commit:** (this)

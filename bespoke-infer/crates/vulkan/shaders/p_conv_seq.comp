@@ -1,0 +1,20 @@
+#version 460
+// Prefill causal depthwise conv (kernel 4) over T rows per channel, then SiLU; carries the 3-input state.
+// x rows at x_stride, y rows at ch. Grid (ceil(ch/256)).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { F32 x; F32 state; F32 w; F32 y; int ch; int T; int x_stride; } pc;
+void main() {
+    int c = int(gl_GlobalInvocationID.x);
+    if (c >= pc.ch) return;
+    float s0 = pc.state.v[c * 3], s1 = pc.state.v[c * 3 + 1], s2 = pc.state.v[c * 3 + 2];
+    float w0 = pc.w.v[c * 4], w1 = pc.w.v[c * 4 + 1], w2 = pc.w.v[c * 4 + 2], w3 = pc.w.v[c * 4 + 3];
+    for (int t = 0; t < pc.T; ++t) {
+        float v = pc.x.v[t * pc.x_stride + c];
+        pc.y.v[t * pc.ch + c] = silu_(w0 * s0 + w1 * s1 + w2 * s2 + w3 * v);
+        s0 = s1; s1 = s2; s2 = v;
+    }
+    pc.state.v[c * 3] = s0;
+    pc.state.v[c * 3 + 1] = s1;
+    pc.state.v[c * 3 + 2] = s2;
+}

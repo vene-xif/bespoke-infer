@@ -1,0 +1,70 @@
+#version 460
+// Prefill causal attention: query row t (position pos0 + t) of kv head kh with its G = 8 q heads over keys
+// 0 .. pos0 + t, in chunks of 64 with an online softmax (scores as in attn_partial). out[t] = softmax V * sigmoid(gate).
+// Grid (T, nkv).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { F32 q; V4 kc; F32 vc; F32 gate; F32 out_; int nh; int nkv; int pos0; float scale; } pc;
+const int G = 8, HD = 256, CH = 64;
+shared float sc[G][CH];
+shared float mrun[G], lrun[G], fac[G];
+void main() {
+    int row = int(gl_WorkGroupID.x), kh = int(gl_WorkGroupID.y), t = int(gl_LocalInvocationID.x);
+    int lane = int(gl_SubgroupInvocationID), w = int(gl_SubgroupID);
+    int n = pc.pos0 + row + 1;
+    vec4 qa[G], qb[G];
+    for (int h = 0; h < G; ++h) {
+        int qo = (row * pc.nh + kh * G + h) * HD + lane * 8;
+        qa[h] = vec4(pc.q.v[qo], pc.q.v[qo + 1], pc.q.v[qo + 2], pc.q.v[qo + 3]);
+        qb[h] = vec4(pc.q.v[qo + 4], pc.q.v[qo + 5], pc.q.v[qo + 6], pc.q.v[qo + 7]);
+    }
+    if (t < G) { mrun[t] = -1e30; lrun[t] = 0.0; }
+    float acc[G];
+    for (int h = 0; h < G; ++h) acc[h] = 0.0;
+    barrier();
+    for (int key0 = 0; key0 < n; key0 += CH) {
+        for (int i = 0; i < 8; ++i) {
+            int kl = w * 8 + i, key = key0 + kl;
+            if (key < n) {
+                int kb = ((key * pc.nkv + kh) * HD + lane * 8) / 4;
+                vec4 ka = pc.kc.v[kb], kb4 = pc.kc.v[kb + 1];
+                for (int h = 0; h < G; ++h) {
+                    float s = subgroupAdd(dot(qa[h], ka) + dot(qb[h], kb4));
+                    if (lane == 0) sc[h][kl] = s * pc.scale;
+                }
+            } else if (lane == 0) {
+                for (int h = 0; h < G; ++h) sc[h][kl] = -1e30;
+            }
+        }
+        barrier();
+        {
+            int h = w;
+            float a = sc[h][lane], b = sc[h][lane + 32];
+            float mc = subgroupMax(max(a, b));
+            float mo = mrun[h], M = max(mo, mc);
+            float ea = key0 + lane < n ? exp(a - M) : 0.0, eb = key0 + lane + 32 < n ? exp(b - M) : 0.0;
+            float l = subgroupAdd(ea + eb);
+            sc[h][lane] = ea;
+            sc[h][lane + 32] = eb;
+            barrier();
+            if (lane == 0) {
+                float f = exp(mo - M);
+                fac[h] = f;
+                lrun[h] = lrun[h] * f + l;
+                mrun[h] = M;
+            }
+        }
+        barrier();
+        int nk = min(CH, n - key0);
+        for (int h = 0; h < G; ++h) acc[h] *= fac[h];
+        for (int i = 0; i < nk; ++i) {
+            float v = pc.vc.v[((key0 + i) * pc.nkv + kh) * HD + t];
+            for (int h = 0; h < G; ++h) acc[h] += sc[h][i] * v;
+        }
+        barrier();
+    }
+    for (int h = 0; h < G; ++h) {
+        int o = (row * pc.nh + kh * G + h) * HD + t;
+        pc.out_.v[o] = acc[h] / lrun[h] * sigm(pc.gate.v[o]);
+    }
+}

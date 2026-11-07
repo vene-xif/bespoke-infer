@@ -1,0 +1,13 @@
+#version 460
+// Prefill MoE combine: h[t] += sum_s wts[t][s] * y[rows[t][s]] over `slots` (routed experts + shared). Grid (T).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { F32 h; F32 y; I32 rows; F32 wts; int slots; int dim; } pc;
+void main() {
+    int tok = int(gl_WorkGroupID.x);
+    for (int i = int(gl_LocalInvocationID.x); i < pc.dim; i += 256) {
+        float acc = 0.0;
+        for (int s = 0; s < pc.slots; ++s) acc += pc.wts.v[tok * pc.slots + s] * pc.y.v[pc.rows.v[tok * pc.slots + s] * pc.dim + i];
+        pc.h.v[tok * pc.dim + i] += acc;
+    }
+}

@@ -10,4 +10,6 @@ anyhow.workspace = true
 ash = "0.38"
 bespoke-exl3 = { path = "../exl3" }
 bespoke-model = { path = "../model" }
+rayon.workspace = true
+safetensors.workspace = true
 half.workspace = true

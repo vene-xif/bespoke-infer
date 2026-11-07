@@ -1,0 +1,32 @@
+#version 460
+// Prefill f16 dense mat-vec per row: y[row][o] = W[o, :] . xin[row], xin optionally (1+w)-RMS-normalized.
+// One subgroup per (row, output), 8 outputs per workgroup. Grid (ceil(n_out/8), rows).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer U4 { uvec4 v[]; };
+layout(push_constant) uniform P { U4 w; V4 x; F32 y; F32 nw; int n_out; int n_in; int norm; float eps; int y_stride; } pc;
+void main() {
+    int o = int(gl_WorkGroupID.x) * 8 + int(gl_SubgroupID), row = int(gl_WorkGroupID.y);
+    if (o >= pc.n_out) return;
+    int lane = int(gl_SubgroupInvocationID);
+    int n8 = pc.n_in / 8, xb = row * (pc.n_in / 4);
+    float r = 1.0;
+    if (pc.norm != 0) {
+        float ss = 0.0;
+        for (int i = lane; i < pc.n_in / 4; i += 32) { vec4 a = pc.x.v[xb + i]; ss += dot(a, a); }
+        r = inversesqrt(subgroupAdd(ss) / float(pc.n_in) + pc.eps);
+    }
+    V4 nw4 = V4(uint64_t(pc.nw));
+    float acc = 0.0;
+    for (int i = lane; i < n8; i += 32) {
+        uvec4 q = pc.w.v[o * n8 + i];
+        vec4 xa = pc.x.v[xb + 2 * i], xb4 = pc.x.v[xb + 2 * i + 1];
+        if (pc.norm != 0) {
+            xa = xa * r * (1.0 + nw4.v[2 * i]);
+            xb4 = xb4 * r * (1.0 + nw4.v[2 * i + 1]);
+        }
+        acc += dot(vec4(unpackHalf2x16(q.x), unpackHalf2x16(q.y)), xa) + dot(vec4(unpackHalf2x16(q.z), unpackHalf2x16(q.w)), xb4);
+    }
+    acc = subgroupAdd(acc);
+    if (lane == 0) pc.y.v[row * pc.y_stride + o] = acc;
+}

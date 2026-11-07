@@ -29,6 +29,17 @@ struct Pipes {
     route: Pipe,
     gu_out: Pipe,
     moe_out: Pipe,
+    p_rot_in: Pipe,
+    p_gemm: Pipe,
+    p_gemv_rows: Pipe,
+    p_rot_out: Pipe,
+    p_dense: Pipe,
+    p_conv: Pipe,
+    p_gdn: Pipe,
+    p_attn_prep: Pipe,
+    p_attn: Pipe,
+    p_combine: Pipe,
+    embed: Pipe,
 }
 
 /// Input of a batched EXL3 call: rows of `x`, optionally (1+w)-RMS-normalized on the fly (norm weight, and where
@@ -79,7 +90,7 @@ pub struct SageEngine<'a> {
     host: Arena,
     rb: Arena,
     pub cfg: Config,
-    ck: &'a Checkpoint,
+    _ck: &'a Checkpoint,
     pipes: Pipes,
     layers: Vec<Layer>,
     final_norm: Slice,
@@ -115,6 +126,32 @@ pub struct SageEngine<'a> {
     pub route_counts: Vec<Vec<u64>>,
     pub route_hits: u64,
     resident: Vec<Vec<bool>>,
+    pf: Option<PrefillBufs>,
+    /// BF16 embedding table in host memory (GTT), gathered on the GPU; token ids for the gather.
+    embed: Slice,
+    ids: Slice,
+}
+
+/// Prefill scratch for micro-batches of `u` tokens (allocated on first use).
+struct PrefillBufs {
+    u: usize,
+    h: Slice,
+    xr: Slice,
+    yraw: Slice,
+    y: Slice,
+    conv: Slice,
+    ab: Slice,
+    mix: Slice,
+    q: Slice,
+    gate: Slice,
+    rope: Slice,
+    rlog: Slice,
+    act: Slice,
+    down: Slice,
+    rows: Slice,
+    wts: Slice,
+    maps: Slice,
+    works: Slice,
 }
 
 /// "tag.suffix" as a &'static str, interned (profiling labels only).
@@ -177,6 +214,17 @@ impl<'a> SageEngine<'a> {
             route: p("route", spirv::ROUTE, 56)?,
             gu_out: p("gu_out", spirv::GU_OUT, 48)?,
             moe_out: p("moe_out", spirv::MOE_OUT, 64)?,
+            p_rot_in: p("p_rot_in", spirv::P_ROT_IN, 64)?,
+            p_gemm: p("p_gemm", spirv::P_GEMM, 48)?,
+            p_gemv_rows: p("p_gemv_rows", spirv::P_GEMV_ROWS, 48)?,
+            p_rot_out: p("p_rot_out", spirv::P_ROT_OUT, 48)?,
+            p_dense: p("p_dense", spirv::P_DENSE, 64)?,
+            p_conv: p("p_conv", spirv::P_CONV_SEQ, 48)?,
+            p_gdn: p("p_gdn", spirv::P_GDN_SEQ, 96)?,
+            p_attn_prep: p("p_attn_prep", spirv::P_ATTN_PREP, 112)?,
+            p_attn: p("p_attn", spirv::P_ATTN, 64)?,
+            p_combine: p("p_combine", spirv::P_COMBINE, 48)?,
+            embed: p("embed", spirv::EMBED, 32)?,
         };
         let mut dev = Arena::new(Place::Device, 1 << 30);
         let mut host = Arena::new(Place::Host, 1 << 30);
@@ -315,6 +363,11 @@ impl<'a> SageEngine<'a> {
             eprintln!("[sage] layer {l} loaded (vram {:.2} GiB, host {:.2} GiB)", dev.used() as f64 / (1u64 << 30) as f64, host.used() as f64 / (1u64 << 30) as f64);
         }
         let final_norm = f32_dev(&mut dev, &vk, &format!("{P}.norm.weight"))?;
+        let et = ck.tensor(&format!("{P}.embed_tokens.weight"))?;
+        ensure!(et.dtype() == safetensors::Dtype::BF16 && et.shape() == [cfg.vocab_size, hid], "embedding {:?} {:?}", et.dtype(), et.shape());
+        let embed = host.alloc(&vk, et.data().len())?;
+        embed.write_bytes(0, et.data());
+        let ids = dev.alloc(&vk, 4 * 4096)?;
         let hd_ = lin_up(&mut dev, &vk, "lm_head", 0, 0)?;
         let head = batch(&mut dev, &vk, &[(hd_, hid, cfg.vocab_size)])?;
 
@@ -348,7 +401,7 @@ impl<'a> SageEngine<'a> {
             dev,
             host,
             rb,
-            ck,
+            _ck: ck,
             pipes,
             layers,
             final_norm,
@@ -361,6 +414,9 @@ impl<'a> SageEngine<'a> {
             route_counts: vec![vec![0; ne]; cfg.num_hidden_layers],
             route_hits: 0,
             resident,
+            pf: None,
+            embed,
+            ids,
         };
         Ok(e)
     }
@@ -441,8 +497,7 @@ impl<'a> SageEngine<'a> {
         ensure!(pos < self.max_ctx, "context full ({})", self.max_ctx);
         let c = self.cfg.clone();
         let hid = c.hidden_size;
-        let emb = self.ck.row_f32(&format!("{P}.embed_tokens.weight"), token as usize)?;
-        self.h.write(0, &emb);
+        self.ids.write(0, &[token as i32]);
         // Partial RoPE cos/sin for this position, f64 on the host.
         let rot = (c.head_dim as f64 * c.rope_parameters.partial_rotary_factor) as usize;
         let half = rot / 2;
@@ -461,6 +516,7 @@ impl<'a> SageEngine<'a> {
         let ych = (2 * kd + vd).max(nh * 2 * hd);
         let (ne, k, inter) = (c.num_experts, c.num_experts_per_tok, c.moe_intermediate_size);
         self.rec.begin(&self.vk)?;
+        self.rec.dispatch(&self.vk, &self.pipes.embed, &Push::new().ptr(self.embed.addr).ptr(self.ids.addr).ptr(self.h.addr).i(hid as i32), ((hid / 256) as u32, 1, 1));
         for l in 0..self.layers.len() {
             let (in_norm, post_norm, router_w, tmpl) = {
                 let ly = &self.layers[l];
@@ -597,6 +653,330 @@ impl<'a> SageEngine<'a> {
         let mut v: Vec<_> = self.rec.prof_ns.iter().map(|(k, (ns, n))| (*k, ns / 1e6, *n)).collect();
         v.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
         v
+    }
+
+    // ---------------------------------------------------------------- batched prefill
+
+    fn pf_bufs(&mut self, u: usize) -> Result<()> {
+        if self.pf.as_ref().is_some_and(|b| b.u == u) {
+            return Ok(());
+        }
+        let c = &self.cfg;
+        let (hid, k, inter) = (c.hidden_size, c.num_experts_per_tok, c.moe_intermediate_size);
+        let slots = u * (k + 1);
+        let (kd, vd) = (c.linear_num_key_heads * 128, c.linear_num_value_heads * 128);
+        let (nh, hd) = (c.num_attention_heads, c.head_dim);
+        let ych = (2 * kd + vd).max(nh * 2 * hd);
+        let rot = (hd as f64 * c.rope_parameters.partial_rotary_factor) as usize;
+        let v = &self.vk;
+        let d = &mut self.dev;
+        let f = |d: &mut Arena, n: usize| d.alloc(v, n * 4);
+        let b = PrefillBufs {
+            u,
+            h: f(d, u * hid)?,
+            xr: f(d, (2 * slots * hid).max(u * vd.max(nh * hd)).max(3 * u * hid))?,
+            yraw: f(d, (3 * u * ych).max(2 * slots * inter).max(slots * hid))?,
+            y: f(d, 3 * u * ych)?,
+            conv: f(d, u * (2 * kd + vd))?,
+            ab: f(d, u * 2 * c.linear_num_value_heads)?,
+            mix: f(d, u * vd.max(nh * hd))?,
+            q: f(d, u * nh * hd)?,
+            gate: f(d, u * nh * hd)?,
+            rope: f(d, u * rot)?,
+            rlog: self.rb.alloc(v, u * (c.num_experts + 1) * 4)?,
+            act: f(d, slots * inter)?,
+            down: f(d, slots * hid)?,
+            rows: f(d, slots)?,
+            wts: f(d, slots)?,
+            maps: d.alloc(v, 64 * u.max(64) * 16)?,
+            works: d.alloc(v, (3 * slots / 8 + 4 * (c.num_experts + 1) + 16 * u / 32 + 64) * 16)?,
+        };
+        self.pf = Some(b);
+        Ok(())
+    }
+
+    /// Consume `tokens` (appended to the sequence) with batched GEMMs; return the logits after the last one.
+    pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        ensure!(!tokens.is_empty(), "empty prefill");
+        ensure!(self.tokens.len() + tokens.len() <= self.max_ctx, "context full ({})", self.max_ctx);
+        let u: usize = std::env::var("BESPOKE_UBATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(256);
+        self.pf_bufs(u)?;
+        for chunk in tokens.chunks(u) {
+            self.prefill_ubatch(chunk)?;
+        }
+        Ok(self.logits.read::<f32>(0, self.cfg.vocab_size))
+    }
+
+    fn prefill_ubatch(&mut self, toks: &[u32]) -> Result<()> {
+        let c = self.cfg.clone();
+        let t_n = toks.len();
+        let pos0 = self.tokens.len();
+        let pf = self.pf.take().unwrap();
+        let r = self.prefill_ubatch_inner(&pf, &c, toks, pos0);
+        self.pf = Some(pf);
+        r?;
+        self.tokens.extend_from_slice(toks);
+        let _ = t_n;
+        Ok(())
+    }
+
+    fn prefill_ubatch_inner(&mut self, pf: &PrefillBufs, c: &Config, toks: &[u32], pos0: usize) -> Result<()> {
+        let t_n = toks.len();
+        let u = pf.u;
+        let hid = c.hidden_size;
+        let (ne, k, inter) = (c.num_experts, c.num_experts_per_tok, c.moe_intermediate_size);
+        let (nk, nv) = (c.linear_num_key_heads, c.linear_num_value_heads);
+        let (kd, vd) = (nk * 128, nv * 128);
+        let (nh, nkv, hd) = (c.num_attention_heads, c.num_key_value_heads, c.head_dim);
+        let ych = (2 * kd + vd).max(nh * 2 * hd);
+        let eps = c.rms_norm_eps as f32;
+        let rot = (hd as f64 * c.rope_parameters.partial_rotary_factor) as usize;
+        let tm = std::env::var("BESPOKE_PF_TIME").is_ok();
+        let t_start = std::time::Instant::now();
+        let (mut t_run, mut t_rec) = (0f64, 0f64);
+        // Embeddings and RoPE table.
+        ensure!(t_n * 4 <= self.ids.bytes, "ubatch larger than the id buffer");
+        let tids: Vec<i32> = toks.iter().map(|&t| t as i32).collect();
+        self.ids.write(0, &tids);
+        let half = rot / 2;
+        let mut cs = vec![0f32; t_n * rot];
+        for t in 0..t_n {
+            for i in 0..half {
+                let a = (pos0 + t) as f64 / c.rope_parameters.rope_theta.powf((2 * i) as f64 / rot as f64);
+                cs[t * rot + i] = a.cos() as f32;
+                cs[t * rot + half + i] = a.sin() as f32;
+            }
+        }
+        pf.rope.write(0, &cs);
+
+        // Map / work arenas, refilled per submission.
+        let mut maps: Vec<[i32; 4]> = vec![];
+        let mut works: Vec<[i32; 4]> = vec![];
+        let fl = |x: &Slice, i: usize| x.addr + (i * 4) as u64;
+        let n_layers = self.layers.len();
+        let t_emb = t_start.elapsed().as_secs_f64();
+        for l in 0..=n_layers {
+            let t_l = std::time::Instant::now();
+            self.rec.begin(&self.vk)?;
+            if l == 0 {
+                self.rec.dispatch(&self.vk, &self.pipes.embed, &Push::new().ptr(self.embed.addr).ptr(self.ids.addr).ptr(pf.h.addr).i(hid as i32), ((hid / 256) as u32, t_n as u32, 1));
+            }
+            maps.clear();
+            works.clear();
+            // Push a map / work list, returning its address. Written to the host-visible arena before submission.
+            macro_rules! map {
+                ($v:expr) => {{
+                    let off = maps.len();
+                    maps.extend($v);
+                    (pf.maps.addr + (off * 16) as u64, maps.len() - off)
+                }};
+            }
+            macro_rules! work {
+                ($v:expr) => {{
+                    let off = works.len();
+                    works.extend($v);
+                    (pf.works.addr + (off * 16) as u64, works.len() - off)
+                }};
+            }
+            // Chunks of 32 rows for (desc, row0, n).
+            let chunks = |desc: i32, row0: usize, n: usize| -> Vec<[i32; 4]> {
+                (0..n.div_ceil(32)).map(|i| [desc, (row0 + i * 32) as i32, (n - i * 32).min(32) as i32, 0]).collect()
+            };
+            // MoE GEMM kernel: multi-row gemv (8-row items) or the LDS-tiled GEMM (32-row items). BESPOKE_PF_MOE.
+            let moe_rows = std::env::var("BESPOKE_PF_MOE").map(|v| v != "gemm").unwrap_or(true);
+            let mr = if moe_rows { 8 } else { 32 };
+            let chunks8 = |desc: i32, row0: usize, n: usize| -> Vec<[i32; 4]> {
+                (0..n.div_ceil(mr)).map(|i| [desc, (row0 + i * mr) as i32, (n - i * mr).min(mr) as i32, 0]).collect()
+            };
+            // ---- MoE of layer l-1 (routing from the previous submission's router logits)
+            if l > 0 {
+                let lp = l - 1;
+                let (tmpl, post_norm) = (self.layers[lp].tmpl.addr, self.layers[lp].post_norm.addr);
+                let lg: Vec<f32> = pf.rlog.read(0, t_n * (ne + 1));
+                // Host routing (same rule as the decode router: softmax, top-k, ties to the lower id, renormalized).
+                // Per token (parallel): top-k by repeated argmax (ties to the lower id), weights, shared gate.
+                use rayon::prelude::*;
+                let routed: Vec<(Vec<(usize, f32)>, f32)> = (0..t_n)
+                    .into_par_iter()
+                    .map(|t| {
+                        let row = &lg[t * (ne + 1)..(t + 1) * (ne + 1)];
+                        let mx = row[..ne].iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                        let mut ex: Vec<f32> = row[..ne].iter().map(|v| (v - mx).exp()).collect();
+                        let z: f32 = ex.iter().sum();
+                        let mut sel = Vec::with_capacity(k);
+                        for _ in 0..k {
+                            let (mut bi, mut bv) = (0usize, -1f32);
+                            for (e, &v) in ex.iter().enumerate() {
+                                if v > bv {
+                                    bv = v;
+                                    bi = e;
+                                }
+                            }
+                            sel.push((bi, bv / z));
+                            ex[bi] = -2.0;
+                        }
+                        let tot: f32 = sel.iter().map(|x| x.1).sum();
+                        (sel.into_iter().map(|(e, p)| (e, p / tot)).collect(), 1.0 / (1.0 + (-row[ne]).exp()))
+                    })
+                    .collect();
+                let mut by_e: Vec<Vec<(usize, usize, f32)>> = vec![vec![]; ne + 1];
+                for (t, (sel, sg)) in routed.iter().enumerate() {
+                    for (sl, &(e, w)) in sel.iter().enumerate() {
+                        by_e[e].push((t, sl, w));
+                        self.route_counts[lp][e] += 1;
+                        self.route_hits += self.resident[lp][e] as u64;
+                    }
+                    by_e[ne].push((t, k, *sg));
+                }
+                let slots = t_n * (k + 1);
+                // Rows grouped by expert: gate rows r, up rows slots + r.
+                let mut rin = vec![];
+                let mut gu_out = vec![];
+                let mut dn = vec![];
+                let mut wk_gu = vec![];
+                let mut wk_dn = vec![];
+                let mut rows = vec![0i32; slots];
+                let mut wts = vec![0f32; slots];
+                let mut r = 0usize;
+                for (e, users) in by_e.iter().enumerate() {
+                    if users.is_empty() {
+                        continue;
+                    }
+                    let (dg, du, dd) = ((e * 3) as i32, (e * 3 + 1) as i32, (e * 3 + 2) as i32);
+                    for (i, &(t, sl, w)) in users.iter().enumerate() {
+                        let rr = r + i;
+                        rin.push([dg, t as i32, rr as i32, 0]);
+                        rin.push([du, t as i32, (slots + rr) as i32, 0]);
+                        gu_out.push([dg, rr as i32, rr as i32, (slots + rr) as i32]);
+                        dn.push([dd, rr as i32, rr as i32, 0]);
+                        rows[t * (k + 1) + sl] = rr as i32;
+                        wts[t * (k + 1) + sl] = w;
+                    }
+                    wk_gu.extend(chunks8(dg, r, users.len()));
+                    wk_gu.extend(chunks8(du, slots + r, users.len()));
+                    wk_dn.extend(chunks8(dd, r, users.len()));
+                    r += users.len();
+                }
+                pf.rows.write(0, &rows);
+                pf.wts.write(0, &wts);
+                let (m_in, n_in) = map!(rin);
+                let (m_gu, n_gu) = map!(gu_out);
+                let (m_dn, n_dn) = map!(dn);
+                let (w_gu, nw_gu) = work!(wk_gu);
+                let (w_dn, nw_dn) = work!(wk_dn);
+                let (v, pp, rec) = (&self.vk, &self.pipes, &mut self.rec);
+                rec.tag = if rec.profiling() { Some("p_moe") } else { None };
+                rec.dispatch(v, &pp.p_rot_in, &Push::new().ptr(tmpl).ptr(m_in).ptr(pf.h.addr).ptr(pf.xr.addr).ptr(post_norm).i(hid as i32).i(hid as i32).i(1).f(eps), ((hid / 128) as u32, n_in as u32, 1));
+                rec.tag = if rec.profiling() { Some("p_moe_gemm_gu") } else { None };
+                if moe_rows {
+                    rec.dispatch(v, &pp.p_gemv_rows, &Push::new().ptr(tmpl).ptr(w_gu).ptr(pf.xr.addr).ptr(pf.yraw.addr).i(hid as i32).i(inter as i32), ((inter / 16) as u32, nw_gu as u32, 1));
+                } else {
+                    rec.dispatch(v, &pp.p_gemm, &Push::new().ptr(tmpl).ptr(w_gu).ptr(pf.xr.addr).ptr(pf.yraw.addr).i(hid as i32).i(inter as i32), (inter.div_ceil(64) as u32, nw_gu as u32, 1));
+                }
+                rec.tag = if rec.profiling() { Some("p_moe") } else { None };
+                rec.dispatch(v, &pp.p_rot_out, &Push::new().ptr(tmpl).ptr(m_gu).ptr(pf.yraw.addr).ptr(pf.act.addr).i(inter as i32).i(inter as i32).i(2), ((inter / 128) as u32, n_gu as u32, 1));
+                rec.dispatch(v, &pp.p_rot_in, &Push::new().ptr(tmpl).ptr(m_dn).ptr(pf.act.addr).ptr(pf.xr.addr).ptr(0).i(inter as i32).i(inter as i32).i(0).f(eps), ((inter / 128) as u32, n_dn as u32, 1));
+                rec.tag = if rec.profiling() { Some("p_moe_gemm_dn") } else { None };
+                if moe_rows {
+                    rec.dispatch(v, &pp.p_gemv_rows, &Push::new().ptr(tmpl).ptr(w_dn).ptr(pf.xr.addr).ptr(pf.yraw.addr).i(inter as i32).i(hid as i32), ((hid / 16) as u32, nw_dn as u32, 1));
+                } else {
+                    rec.dispatch(v, &pp.p_gemm, &Push::new().ptr(tmpl).ptr(w_dn).ptr(pf.xr.addr).ptr(pf.yraw.addr).i(inter as i32).i(hid as i32), (hid.div_ceil(64) as u32, nw_dn as u32, 1));
+                }
+                rec.tag = if rec.profiling() { Some("p_moe") } else { None };
+                rec.dispatch(v, &pp.p_rot_out, &Push::new().ptr(tmpl).ptr(m_dn).ptr(pf.yraw.addr).ptr(pf.down.addr).i(hid as i32).i(hid as i32).i(0), ((hid / 128) as u32, n_dn as u32, 1));
+                rec.dispatch(v, &pp.p_combine, &Push::new().ptr(pf.h.addr).ptr(pf.down.addr).ptr(pf.rows.addr).ptr(pf.wts.addr).i((k + 1) as i32).i(hid as i32), (t_n as u32, 1, 1));
+                rec.tag = None;
+            }
+            if l == n_layers {
+                // Final norm + head on the last row (decode path).
+                let head = self.head;
+                let (fnorm, xn) = (self.final_norm.addr, self.xn.addr);
+                self.exl3("gemv_head", head, In { x: fl(&pf.h, (t_n - 1) * hid), stride: hid, norm: Some((fnorm, xn)) }, Out::Write { y: self.logits.addr, stride: c.vocab_size });
+            } else {
+                // ---- mixer of layer l
+                let in_norm = self.layers[l].in_norm.addr;
+                let ident = |nd: usize| -> Vec<[i32; 4]> { (0..nd).flat_map(|j| (0..t_n).map(move |t| [j as i32, t as i32, (j * u + t) as i32, 0])).collect() };
+                let ident_out = |nd: usize| -> Vec<[i32; 4]> { (0..nd).flat_map(|j| (0..t_n).map(move |t| [j as i32, (j * u + t) as i32, (j * u + t) as i32, 0])).collect() };
+                let wk_all = |nd: usize| -> Vec<[i32; 4]> { (0..nd).flat_map(|j| chunks(j as i32, j * u, t_n)).collect() };
+                let one_in: Vec<[i32; 4]> = (0..t_n).map(|t| [0, t as i32, t as i32, 0]).collect();
+                match &self.layers[l].mixer {
+                    Mixer::Gdn { inp, ab_w, conv_w, conv_state, s, a_log, dt_bias, norm_w, out } => {
+                        let (inp, out) = (*inp, *out);
+                        let (ab_w, conv_w, conv_state, s, a_log, dt_bias, norm_w) = (ab_w.addr, conv_w.addr, conv_state.addr, s.addr, a_log.addr, dt_bias.addr, norm_w.addr);
+                        let (mi, ni) = map!(ident(2));
+                        let (mo, no) = map!(ident_out(2));
+                        let (wi, nwi) = work!(wk_all(2));
+                        let (m1, n1) = map!(one_in.clone());
+                        let (w1, nw1) = work!(chunks(0, 0, t_n));
+                        let (v, pp, rec) = (&self.vk, &self.pipes, &mut self.rec);
+                        rec.dispatch(v, &pp.p_rot_in, &Push::new().ptr(inp.desc).ptr(mi).ptr(pf.h.addr).ptr(pf.xr.addr).ptr(in_norm).i(hid as i32).i(hid as i32).i(1).f(eps), ((hid / 128) as u32, ni as u32, 1));
+                        rec.dispatch(v, &pp.p_gemm, &Push::new().ptr(inp.desc).ptr(wi).ptr(pf.xr.addr).ptr(pf.yraw.addr).i(hid as i32).i(ych as i32), (inp.n_max.div_ceil(64) as u32, nwi as u32, 1));
+                        rec.dispatch(v, &pp.p_rot_out, &Push::new().ptr(inp.desc).ptr(mo).ptr(pf.yraw.addr).ptr(pf.y.addr).i(ych as i32).i(ych as i32).i(0), ((inp.n_max / 128) as u32, no as u32, 1));
+                        rec.dispatch(v, &pp.p_dense, &Push::new().ptr(ab_w).ptr(pf.h.addr).ptr(pf.ab.addr).ptr(in_norm).i((2 * nv) as i32).i(hid as i32).i(1).f(eps).i((2 * nv) as i32), ((2 * nv).div_ceil(8) as u32, t_n as u32, 1));
+                        let ch = 2 * kd + vd;
+                        rec.dispatch(v, &pp.p_conv, &Push::new().ptr(pf.y.addr).ptr(conv_state).ptr(conv_w).ptr(pf.conv.addr).i(ch as i32).i(t_n as i32).i(ych as i32), (ch.div_ceil(256) as u32, 1, 1));
+                        let silu = (c.output_gate_type == "silu") as i32;
+                        rec.dispatch(
+                            v,
+                            &pp.p_gdn,
+                            &Push::new().ptr(pf.conv.addr).ptr(pf.ab.addr).ptr(fl(&pf.y, u * ych)).ptr(s).ptr(a_log).ptr(dt_bias).ptr(norm_w).ptr(pf.mix.addr)
+                                .i(nk as i32).i(nv as i32).f(eps).i(silu).i(t_n as i32).i(ych as i32),
+                            (nv as u32, 1, 1),
+                        );
+                        rec.dispatch(v, &pp.p_rot_in, &Push::new().ptr(out.desc).ptr(m1).ptr(pf.mix.addr).ptr(pf.xr.addr).ptr(0).i(vd as i32).i(vd as i32).i(0).f(eps), ((vd / 128) as u32, n1 as u32, 1));
+                        rec.dispatch(v, &pp.p_gemm, &Push::new().ptr(out.desc).ptr(w1).ptr(pf.xr.addr).ptr(pf.yraw.addr).i(vd as i32).i(hid as i32), (hid.div_ceil(64) as u32, nw1 as u32, 1));
+                        rec.dispatch(v, &pp.p_rot_out, &Push::new().ptr(out.desc).ptr(m1).ptr(pf.yraw.addr).ptr(pf.h.addr).i(hid as i32).i(hid as i32).i(1), ((hid / 128) as u32, n1 as u32, 1));
+                    }
+                    Mixer::Attn { qkv, qn, kn, kc, vc, o } => {
+                        let (qkv, o) = (*qkv, *o);
+                        let (qn, kn, kc, vc) = (qn.addr, kn.addr, kc.addr, vc.addr);
+                        let (mi, ni) = map!(ident(3));
+                        let (mo, no) = map!(ident_out(3));
+                        let (wi, nwi) = work!(wk_all(3));
+                        let (m1, n1) = map!(one_in.clone());
+                        let (w1, nw1) = work!(chunks(0, 0, t_n));
+                        let (v, pp, rec) = (&self.vk, &self.pipes, &mut self.rec);
+                        rec.dispatch(v, &pp.p_rot_in, &Push::new().ptr(qkv.desc).ptr(mi).ptr(pf.h.addr).ptr(pf.xr.addr).ptr(in_norm).i(hid as i32).i(hid as i32).i(1).f(eps), ((hid / 128) as u32, ni as u32, 1));
+                        rec.dispatch(v, &pp.p_gemm, &Push::new().ptr(qkv.desc).ptr(wi).ptr(pf.xr.addr).ptr(pf.yraw.addr).i(hid as i32).i(ych as i32), (qkv.n_max.div_ceil(64) as u32, nwi as u32, 1));
+                        rec.dispatch(v, &pp.p_rot_out, &Push::new().ptr(qkv.desc).ptr(mo).ptr(pf.yraw.addr).ptr(pf.y.addr).i(ych as i32).i(ych as i32).i(0), ((qkv.n_max / 128) as u32, no as u32, 1));
+                        rec.dispatch(
+                            v,
+                            &pp.p_attn_prep,
+                            &Push::new().ptr(pf.y.addr).ptr(fl(&pf.y, u * ych)).ptr(fl(&pf.y, 2 * u * ych)).ptr(qn).ptr(kn).ptr(pf.q.addr).ptr(pf.gate.addr).ptr(kc).ptr(vc).ptr(pf.rope.addr)
+                                .i(nh as i32).i(nkv as i32).i(hd as i32).i(rot as i32).i(pos0 as i32).f(eps).i(ych as i32),
+                            ((nh + nkv) as u32, t_n as u32, 1),
+                        );
+                        let scale = 1.0 / (hd as f32).sqrt();
+                        rec.dispatch(v, &pp.p_attn, &Push::new().ptr(pf.q.addr).ptr(kc).ptr(vc).ptr(pf.gate.addr).ptr(pf.mix.addr).i(nh as i32).i(nkv as i32).i(pos0 as i32).f(scale), (t_n as u32, nkv as u32, 1));
+                        let od = nh * hd;
+                        rec.dispatch(v, &pp.p_rot_in, &Push::new().ptr(o.desc).ptr(m1).ptr(pf.mix.addr).ptr(pf.xr.addr).ptr(0).i(od as i32).i(od as i32).i(0).f(eps), ((od / 128) as u32, n1 as u32, 1));
+                        rec.dispatch(v, &pp.p_gemm, &Push::new().ptr(o.desc).ptr(w1).ptr(pf.xr.addr).ptr(pf.yraw.addr).i(od as i32).i(hid as i32), (hid.div_ceil(64) as u32, nw1 as u32, 1));
+                        rec.dispatch(v, &pp.p_rot_out, &Push::new().ptr(o.desc).ptr(m1).ptr(pf.yraw.addr).ptr(pf.h.addr).i(hid as i32).i(hid as i32).i(1), ((hid / 128) as u32, n1 as u32, 1));
+                    }
+                }
+                // Router logits for the host (next submission routes them).
+                let (router_w, post_norm) = (self.layers[l].router_w.addr, self.layers[l].post_norm.addr);
+                self.rec.dispatch(
+                    &self.vk,
+                    &self.pipes.p_dense,
+                    &Push::new().ptr(router_w).ptr(pf.h.addr).ptr(pf.rlog.addr).ptr(post_norm).i((ne + 1) as i32).i(hid as i32).i(1).f(eps).i((ne + 1) as i32),
+                    ((ne + 1).div_ceil(8) as u32, t_n as u32, 1),
+                );
+            }
+            ensure!(maps.len() * 16 <= pf.maps.bytes && works.len() * 16 <= pf.works.bytes, "prefill map arena too small");
+            let mb: Vec<i32> = maps.iter().flatten().copied().collect();
+            pf.maps.write(0, &mb);
+            let wb: Vec<i32> = works.iter().flatten().copied().collect();
+            pf.works.write(0, &wb);
+            t_rec += t_l.elapsed().as_secs_f64();
+            let t_r = std::time::Instant::now();
+            self.rec.run(&self.vk)?;
+            t_run += t_r.elapsed().as_secs_f64();
+        }
+        if tm {
+            eprintln!("[prefill {t_n}] embed {:.1} ms, host record/route {:.1} ms, GPU wait {:.1} ms", t_emb * 1e3, t_rec * 1e3, t_run * 1e3);
+        }
+        Ok(())
     }
 
     pub fn dispatches(&self) -> usize {

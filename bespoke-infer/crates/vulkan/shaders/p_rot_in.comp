@@ -1,0 +1,35 @@
+#version 460
+// Prefill rot_in over a row map: xr[m.dst] = H128(xin[m.src] * suh(desc m.desc)) / sqrt(128), xin optionally the
+// (1+w) RMSNorm of x[m.src] (sum of squares recomputed per workgroup over desc.k). Grid (k_max/128, n_map).
+#include "common.glsl"
+layout(local_size_x = 128) in;
+struct Map { int desc; int src; int dst; int aux; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Maps { Map m[]; };
+layout(push_constant) uniform P { Descs desc; Maps map; F32 x; F32 xr; F32 nw; int x_stride; int xr_stride; int norm; float eps; } pc;
+shared float s[128], red[4];
+void main() {
+    Map m = pc.map.m[gl_WorkGroupID.y];
+    int t = int(gl_LocalInvocationID.x), off = int(gl_WorkGroupID.x) * 128;
+    Desc d = pc.desc.d[m.desc];
+    if (off >= d.k) return;
+    int xb = m.src * pc.x_stride;
+    float v = pc.x.v[xb + off + t];
+    if (pc.norm != 0) {
+        float ss = 0.0;
+        for (int i = t; i < d.k; i += 128) { float a = pc.x.v[xb + i]; ss += a * a; }
+        ss = subgroupAdd(ss);
+        if (gl_SubgroupInvocationID == 0) red[gl_SubgroupID] = ss;
+        barrier();
+        float r = inversesqrt((red[0] + red[1] + red[2] + red[3]) / float(d.k) + pc.eps);
+        v = v * r * (1.0 + pc.nw.v[off + t]);
+    }
+    s[t] = v * float(F16(d.suh).v[off + t]);
+    barrier();
+    for (int h = 1; h < 128; h <<= 1) {
+        float a = s[t], b = s[t ^ h];
+        barrier();
+        s[t] = (t & h) != 0 ? (b - a) : (a + b);
+        barrier();
+    }
+    pc.xr.v[m.dst * pc.xr_stride + off + t] = s[t] * 0.08838834764831845;
+}

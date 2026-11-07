@@ -143,6 +143,9 @@ enum Cmd {
         /// Routing counts JSON ({"counts": [[...]]}, layers x experts): hottest experts go to VRAM.
         #[arg(long)]
         expert_counts: Option<PathBuf>,
+        /// Batched prefill up to the first scored position, decode after it.
+        #[arg(long)]
+        prefill: bool,
     },
     /// OpenAI server on the Vulkan engine (qwen3_5_moe).
     #[cfg(feature = "vulkan")]
@@ -268,8 +271,8 @@ fn main() -> Result<()> {
             vk_gen(model, prompts, tokens, out, device, expert_vram_gb, expert_counts, ctx)
         }
         #[cfg(feature = "vulkan")]
-        Cmd::VkForward { model, inputs, cases, out, device, expert_vram_gb, ctx, expert_counts } => {
-            vk_forward(model, inputs, cases, out, device, expert_vram_gb, ctx, expert_counts)
+        Cmd::VkForward { model, inputs, cases, out, device, expert_vram_gb, ctx, expert_counts, prefill } => {
+            vk_forward(model, inputs, cases, out, device, expert_vram_gb, ctx, expert_counts, prefill)
         }
         #[cfg(feature = "vulkan")]
         Cmd::VkCheck { model, tensors, device } => {
@@ -570,6 +573,7 @@ fn vk_forward(
     vram_gb: f64,
     ctx: usize,
     expert_counts: Option<PathBuf>,
+    prefill: bool,
 ) -> Result<()> {
     use std::io::Write;
     let counts = read_counts(expert_counts)?;
@@ -595,12 +599,23 @@ fn vk_forward(
         let mut nonfinite = 0u64;
         let mut times = vec![];
         let mut want = positions.iter().peekable();
+        let first = positions[0];
+        let mut pre: Option<Vec<f32>> = None;
+        if prefill {
+            let ts = std::time::Instant::now();
+            pre = Some(eng.prefill(&case.token_ids[..=first])?);
+            let dt = ts.elapsed().as_secs_f64();
+            eprintln!("[vk {id}] prefill {} tokens in {:.1} ms ({:.0} t/s)", first + 1, dt * 1e3, (first + 1) as f64 / dt);
+        }
         for (p, &t) in case.token_ids.iter().enumerate() {
             if want.peek().is_none() {
                 break;
             }
+            if prefill && p < first {
+                continue;
+            }
             let ts = std::time::Instant::now();
-            let logits = eng.step(t)?;
+            let logits = if prefill && p == first { pre.take().unwrap() } else { eng.step(t)? };
             times.push(ts.elapsed().as_secs_f64());
             if want.peek() == Some(&&p) {
                 want.next();
@@ -849,6 +864,17 @@ impl bespoke_serve::Backend for VkBackend<'_> {
     }
     fn tokens(&self) -> &[u32] {
         &self.eng.tokens
+    }
+    fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        // Batched prefill (one submission per layer boundary) wins from a few tokens on.
+        if tokens.len() < 4 {
+            let mut l = vec![];
+            for &t in tokens {
+                l = self.eng.step(t)?;
+            }
+            return Ok(l);
+        }
+        self.eng.prefill(tokens)
     }
 }
 

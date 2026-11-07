@@ -1,0 +1,35 @@
+#version 460
+// Prefill rot_out over a row map: y[m.dst] (= / +=, add) = H128(yraw[m.src]) / sqrt(128) * svh(desc m.desc);
+// mode 2 (MoE gate/up): y[m.dst] = silu(rot(gate row m.src, desc m.desc)) * rot(up row m.aux, desc m.desc + 1).
+// Grid (n_max/128, n_map).
+#include "common.glsl"
+layout(local_size_x = 128) in;
+struct Map { int desc; int src; int dst; int aux; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Maps { Map m[]; };
+layout(push_constant) uniform P { Descs desc; Maps map; F32 yraw; F32 y; int raw_stride; int y_stride; int mode; } pc;
+shared float s[2][128];
+void main() {
+    Map m = pc.map.m[gl_WorkGroupID.y];
+    int t = int(gl_LocalInvocationID.x), off = int(gl_WorkGroupID.x) * 128;
+    Desc d = pc.desc.d[m.desc];
+    if (off >= d.n) return;
+    bool two = pc.mode == 2;
+    s[0][t] = pc.yraw.v[m.src * pc.raw_stride + off + t];
+    if (two) s[1][t] = pc.yraw.v[m.aux * pc.raw_stride + off + t];
+    barrier();
+    for (int h = 1; h < 128; h <<= 1) {
+        float a0 = s[0][t], b0 = s[0][t ^ h], a1 = s[1][t], b1 = s[1][t ^ h];
+        barrier();
+        s[0][t] = (t & h) != 0 ? (b0 - a0) : (a0 + b0);
+        if (two) s[1][t] = (t & h) != 0 ? (b1 - a1) : (a1 + b1);
+        barrier();
+    }
+    float r = s[0][t] * 0.08838834764831845 * float(F16(d.svh).v[off + t]);
+    int o = m.dst * pc.y_stride + off + t;
+    if (two) {
+        Desc du = pc.desc.d[m.desc + 1];
+        float u = s[1][t] * 0.08838834764831845 * float(F16(du.svh).v[off + t]);
+        pc.y.v[o] = silu_(r) * u;
+    } else if (pc.mode == 1) pc.y.v[o] += r;
+    else pc.y.v[o] = r;
+}

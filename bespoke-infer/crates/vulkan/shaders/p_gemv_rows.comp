@@ -1,0 +1,54 @@
+#version 460
+// Prefill multi-row EXL3 GEMV for small row counts (MoE experts): work item = (desc, rows row0 .. row0+nrows-1,
+// nrows <= R). Each subgroup walks k-tiles (stride 4), decodes its 8 weights per tile once (decode_tile) and applies
+// them to every row; rows' rotated inputs come from xr (global, cached). Grid (n_max/16, n_work).
+#include "common.glsl"
+#include "exl3dec.glsl"
+layout(local_size_x = 128) in;
+struct Work { int desc; int row0; int nrows; int pad; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Works { Work w[]; };
+layout(push_constant) uniform P { Descs desc; Works work; F32 xr; F32 yraw; int xr_stride; int y_stride; } pc;
+const int R = 8;
+shared float red[4][R][16];
+void main() {
+    Work wk = pc.work.w[gl_WorkGroupID.y];
+    Desc d = pc.desc.d[wk.desc];
+    int nt = int(gl_WorkGroupID.x);
+    int tiles_n = d.n / 16, tiles_k = d.k / 16;
+    if (nt >= tiles_n) return;
+    int lane = int(gl_SubgroupInvocationID), warp = int(gl_SubgroupID);
+    int r0 = (lane & 3) * 2, c = lane >> 2;
+    int tile_u32 = d.words >> 1;
+    U32 tw = U32(d.trellis);
+    int nr = wk.nrows;
+    float a0[R], a1[R];
+    for (int r = 0; r < R; ++r) { a0[r] = 0.0; a1[r] = 0.0; }
+    for (int kt = warp; kt < tiles_k; kt += 4) {
+        f16vec2 o[4];
+        decode_tile(tw, (kt * tiles_n + nt) * tile_u32, d, o);
+        vec2 w0 = vec2(o[0]), w1 = vec2(o[1]), w2 = vec2(o[2]), w3 = vec2(o[3]);
+        for (int r = 0; r < R; ++r) {
+            if (r < nr) {
+                int xo = (wk.row0 + r) * pc.xr_stride + kt * 16 + r0;
+                vec2 x01 = vec2(pc.xr.v[xo], pc.xr.v[xo + 1]), x89 = vec2(pc.xr.v[xo + 8], pc.xr.v[xo + 9]);
+                a0[r] += dot(w0, x01) + dot(w1, x89);
+                a1[r] += dot(w2, x01) + dot(w3, x89);
+            }
+        }
+    }
+    for (int r = 0; r < R; ++r) {
+        float v0 = a0[r], v1 = a1[r];
+        v0 += subgroupShuffleXor(v0, 1u);
+        v0 += subgroupShuffleXor(v0, 2u);
+        v1 += subgroupShuffleXor(v1, 1u);
+        v1 += subgroupShuffleXor(v1, 2u);
+        if ((lane & 3) == 0) {
+            red[warp][r][c] = v0;
+            red[warp][r][c + 8] = v1;
+        }
+    }
+    barrier();
+    int t = int(gl_LocalInvocationID.x);
+    int r = t >> 4, col = t & 15;
+    if (r < nr) pc.yraw.v[(wk.row0 + r) * pc.y_stride + nt * 16 + col] = red[0][r][col] + red[1][r][col] + red[2][r][col] + red[3][r][col];
+}

@@ -1,0 +1,12 @@
+#version 460
+// Embedding gather: out[t][i] = f32(table[ids[t]][i]) for a BF16 table [vocab][dim]. Grid (dim/256, n).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer U16 { uint16_t v[]; };
+layout(push_constant) uniform P { U16 table; I32 ids; F32 out_; int dim; } pc;
+void main() {
+    int t = int(gl_WorkGroupID.y), i = int(gl_GlobalInvocationID.x);
+    if (i >= pc.dim) return;
+    uint id = uint(pc.ids.v[t]);
+    pc.out_.v[t * pc.dim + i] = uintBitsToFloat(uint(pc.table.v[id * uint(pc.dim) + uint(i)]) << 16);
+}
