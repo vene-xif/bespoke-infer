@@ -221,7 +221,7 @@ impl<'a> Engine<'a> {
             }
         }
         let mut hs = s.clone_htod(&emb)?;
-        for l in 0..c.num_hidden_layers {
+        for l in 0..crate::flashnext::debug_layers(c.num_hidden_layers) {
             if c.ple_layer_ids.contains(&(l + 1)) {
                 self.ple_rows(l, &mut hs, ngram_ids)?;
             }

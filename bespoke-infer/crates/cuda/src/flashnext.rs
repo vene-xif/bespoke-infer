@@ -388,6 +388,11 @@ pub(crate) struct LayerState {
     pub(crate) block_keys: Option<CudaSlice<f32>>,
 }
 
+/// Debug: only the first `BESPOKE_LAYERS` layers (decode and prefill alike), for bisecting a mismatch.
+pub(crate) fn debug_layers(n: usize) -> usize {
+    std::env::var("BESPOKE_LAYERS").ok().and_then(|v| v.parse().ok()).map_or(n, |m: usize| m.min(n))
+}
+
 pub struct Engine<'a> {
     pub(crate) prefill_k: Option<crate::prefill::PrefillKernels>,
     pub(crate) gpu: &'a Gpu,
@@ -992,7 +997,7 @@ impl<'a> Engine<'a> {
         let mut hs = tmp::<f32>(&s, self.emb_dev.len())?;
         s.memcpy_dtod(&self.emb_dev, &mut hs)?;
         self.mark("embed")?;
-        for l in 0..c.num_hidden_layers {
+        for l in 0..debug_layers(c.num_hidden_layers) {
             if c.ple_layer_ids.contains(&(l + 1)) {
                 self.ple(l, &mut hs, &[])?;
                 self.mark("ple")?;
