@@ -381,6 +381,7 @@ struct Kernels {
     b_gemv: CudaFunction,
     b_rot_out: CudaFunction,
     b_gemv_rows: CudaFunction,
+    b_gemv_f: CudaFunction,
     /// Compile-time-T instantiations (index T - 1).
     b_gemv_rows_t: Vec<CudaFunction>,
     gemv_vt: CudaFunction,
@@ -696,6 +697,7 @@ impl<'a> Engine<'a> {
             })?,
             b_rot_out: f("batch_rot_out")?,
             b_gemv_rows: f("batch_gemv4_rows")?,
+            b_gemv_f: f("batch_gemv4f")?,
             b_gemv_rows_t: (1..=8).map(|n| f(&format!("batch_gemv4_rows_{n}"))).collect::<std::result::Result<Vec<_>, _>>()?,
             gemv_vt: f("gemv_rows_vt")?,
             attn_partial_gqa: f("attn_partial_gqa")?,
@@ -943,6 +945,12 @@ impl<'a> Engine<'a> {
 
     /// y[j] = W_j · x_j for `count` EXL3 linears of equal shape (descriptors on the device), x_j = x + j*x_stride.
     fn exl3_batch(&self, descs: &cudarc::driver::CudaView<u8>, count: usize, k: usize, n: usize, x: &CudaSlice<f32>, x_stride: usize) -> Result<CudaSlice<f32>> {
+        if Self::fuse_rot() {
+            let splits = self.exl3_splits(count, k, n);
+            let mut part = tmp::<f32>(&self.gpu.stream, count * splits as usize * n)?;
+            self.exl3_gemv_fused(descs, count, k, n, x, x_stride, 1, &mut part, splits, -1)?;
+            return self.exl3_stage_out(descs, count, n, &part, splits);
+        }
         let mut xr = tmp::<f32>(&self.gpu.stream, count * k)?;
         let (splits, mut part) = self.exl3_stage_in(descs, count, k, n, x, x_stride, &mut xr, -1)?;
         self.exl3_stage_gemv(descs, count, k, n, &xr, &mut part, splits, -1)?;
@@ -951,7 +959,27 @@ impl<'a> Engine<'a> {
 
     fn exl3_splits(&self, count: usize, k: usize, n: usize) -> i32 {
         let base = (n / 16) * count;
-        (656usize.div_ceil(base)).clamp(1, (k / 16 / 4).max(1)) as i32
+        // Capped at the 128-blocks of k (the fused-rotation GEMV splits on block boundaries).
+        (656usize.div_ceil(base)).clamp(1, (k / 16 / 4).max(1)).min((k / 128).max(1)) as i32
+    }
+
+    fn fuse_rot() -> bool {
+        std::env::var("BESPOKE_FUSE_ROT").as_deref() != Ok("0")
+    }
+
+    /// Fused input rotation + GEMV (batch_gemv4f): x rows are raw (x + (j / xdiv) * x_stride).
+    #[allow(clippy::too_many_arguments)]
+    fn exl3_gemv_fused(&self, descs: &cudarc::driver::CudaView<u8>, count: usize, k: usize, n: usize, x: &CudaSlice<f32>, x_stride: usize,
+                       xdiv: usize, part: &mut CudaSlice<f32>, splits: i32, phase: i32) -> Result<()> {
+        let s = &self.gpu.stream;
+        let (xs, xd, ni) = (x_stride as i32, xdiv as i32, n as i32);
+        let blocks_k = k / 128;
+        let smem = (blocks_k.div_ceil(splits as usize) * 128 * 4) as u32;
+        let mut b = s.launch_builder(&self.k.b_gemv_f);
+        b.arg(descs).arg(x).arg(&xs).arg(&xd).arg(part).arg(&ni).arg(&splits).arg(&phase);
+        let cfg = LaunchConfig { grid_dim: ((n / 16) as u32, count as u32, splits as u32), block_dim: (128, 1, 1), shared_mem_bytes: smem };
+        unsafe { b.launch(cfg)? };
+        Ok(())
     }
 
     /// Input rotation for entries of `phase` (-1: all); returns the split count and a partials buffer.
@@ -1634,22 +1662,30 @@ impl<'a> Engine<'a> {
             if phase == 1 {
                 s.wait(&staged)?;
             }
-            {
-                let (xs, ki, xdiv) = (h as i32, h as i32, (2 * ne) as i32);
-                let mut b = s.launch_builder(&self.k.b_rot_in);
-                b.arg(&gu_v).arg(x).arg(&xs).arg(&mut xr).arg(&ki).arg(&phase).arg(&xdiv);
-                let cfg = LaunchConfig { grid_dim: ((h / 128) as u32, (t * 2 * ne) as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
-                unsafe { b.launch(cfg)? };
+            if Self::fuse_rot() {
+                self.exl3_gemv_fused(&gu_v, 2 * ne * t, h, inter, x, h, 2 * ne, &mut gpart, gsplits, phase)?;
+            } else {
+                {
+                    let (xs, ki, xdiv) = (h as i32, h as i32, (2 * ne) as i32);
+                    let mut b = s.launch_builder(&self.k.b_rot_in);
+                    b.arg(&gu_v).arg(x).arg(&xs).arg(&mut xr).arg(&ki).arg(&phase).arg(&xdiv);
+                    let cfg = LaunchConfig { grid_dim: ((h / 128) as u32, (t * 2 * ne) as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+                    unsafe { b.launch(cfg)? };
+                }
+                self.exl3_stage_gemv(&gu_v, 2 * ne * t, h, inter, &xr, &mut gpart, gsplits, phase)?;
             }
-            self.exl3_stage_gemv(&gu_v, 2 * ne * t, h, inter, &xr, &mut gpart, gsplits, phase)?;
             self.exl3_stage_out_into(&gu_v, 2 * ne * t, inter, &gpart, gsplits, &mut y, phase)?;
             {
                 let mut b = s.launch_builder(&self.k.swiglu_rows);
                 b.arg(&y).arg(&mut a).arg(&nei).arg(&ii).arg(&ti).arg(&gu_v).arg(&phase);
                 unsafe { b.launch(cfg1(t * ne * inter, 256))? };
             }
-            let _ = self.exl3_stage_in(&dn_v, ne * t, inter, h, &a, inter, &mut ar, phase)?;
-            self.exl3_stage_gemv(&dn_v, ne * t, inter, h, &ar, &mut dpart, dsplits, phase)?;
+            if Self::fuse_rot() {
+                self.exl3_gemv_fused(&dn_v, ne * t, inter, h, &a, inter, 1, &mut dpart, dsplits, phase)?;
+            } else {
+                let _ = self.exl3_stage_in(&dn_v, ne * t, inter, h, &a, inter, &mut ar, phase)?;
+                self.exl3_stage_gemv(&dn_v, ne * t, inter, h, &ar, &mut dpart, dsplits, phase)?;
+            }
             self.exl3_stage_out_into(&dn_v, ne * t, h, &dpart, dsplits, &mut yd, phase)?;
         }
         let g = self.gemv_t(&format!("{p}.shared_expert_gate.weight"), x, t)?;
@@ -1746,16 +1782,24 @@ impl<'a> Engine<'a> {
             if phase == 1 {
                 s.wait(&staged)?;
             }
-            let _ = self.exl3_stage_in(&gu_dev, 2 * ne, h, inter, x, 0, &mut xr, phase)?;
-            self.exl3_stage_gemv(&gu_dev, 2 * ne, h, inter, &xr, &mut gpart, gsplits, phase)?;
+            if Self::fuse_rot() {
+                self.exl3_gemv_fused(&gu_dev, 2 * ne, h, inter, x, 0, 1, &mut gpart, gsplits, phase)?;
+            } else {
+                let _ = self.exl3_stage_in(&gu_dev, 2 * ne, h, inter, x, 0, &mut xr, phase)?;
+                self.exl3_stage_gemv(&gu_dev, 2 * ne, h, inter, &xr, &mut gpart, gsplits, phase)?;
+            }
             self.exl3_stage_out_into(&gu_dev, 2 * ne, inter, &gpart, gsplits, &mut y, phase)?;
             {
                 let mut b = s.launch_builder(&self.k.moe_swiglu);
                 b.arg(&y).arg(&mut a).arg(&nei).arg(&ii).arg(&gu_dev).arg(&phase);
                 unsafe { b.launch(cfg1(ne * inter, 256))? };
             }
-            let _ = self.exl3_stage_in(&dn_dev, ne, inter, h, &a, inter, &mut ar, phase)?;
-            self.exl3_stage_gemv(&dn_dev, ne, inter, h, &ar, &mut dpart, dsplits, phase)?;
+            if Self::fuse_rot() {
+                self.exl3_gemv_fused(&dn_dev, ne, inter, h, &a, inter, 1, &mut dpart, dsplits, phase)?;
+            } else {
+                let _ = self.exl3_stage_in(&dn_dev, ne, inter, h, &a, inter, &mut ar, phase)?;
+                self.exl3_stage_gemv(&dn_dev, ne, inter, h, &ar, &mut dpart, dsplits, phase)?;
+            }
             self.exl3_stage_out_into(&dn_dev, ne, h, &dpart, dsplits, &mut yd, phase)?;
         }
         let g = self.gemv(&format!("{p}.shared_expert_gate.weight"), x)?;
