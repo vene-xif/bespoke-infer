@@ -1343,37 +1343,50 @@ impl<'a> Engine<'a> {
         let (ki, ti) = (nr as i32, t as i32);
         let mut out = s.alloc_zeros::<f32>(t * h)?;
         let sz = std::mem::size_of::<Desc>();
-        let mut done: [Option<cudarc::driver::CudaEvent>; 2] = [None, None];
-        let mut k_staged = 0usize;
-        for (experts, chunk_may_stage) in chunks {
+        // All chunks' metadata (descriptors, row lists, work items) built first and uploaded in one copy (was 8 small
+        // synchronous uploads per chunk, the GPU idling between them).
+        struct ChunkPlan {
+            staged: bool,
+            half: usize,
+            copies: Vec<(u64, usize, usize)>, // (dst, host offset, bytes)
+            r0: usize,
+            na: usize,
+            n_work: usize,
+            off: [usize; 8], // descs, tok, dg, du, dd, wg, wu, wd
+        }
+        let mut meta: Vec<u8> = vec![];
+        let push = |meta: &mut Vec<u8>, b: &[u8]| -> usize {
+            while meta.len() % 256 != 0 {
+                meta.push(0);
+            }
+            let o = meta.len();
+            meta.extend_from_slice(b);
+            o
+        };
+        let mut plans: Vec<ChunkPlan> = vec![];
+        let mut k_plan = 0usize;
+        let mut max_na = 0usize;
+        for (experts, chunk_may_stage) in &chunks {
             if experts.is_empty() {
                 continue;
             }
             let needs_copy = |e: usize| self.resid_host[l * c.num_experts + e] < 0 && !in_pool(e);
-            let staged = chunk_may_stage && experts.iter().any(|&e| needs_copy(e));
-            let half = k_staged % 2;
-            if staged {
-                if let Some(ev) = &done[half] {
-                    self.copy.wait(ev)?;
-                }
-            }
-            // Descriptors: [gate | up | down] x experts, re-based to their VRAM location.
+            let staged = *chunk_may_stage && experts.iter().any(|&e| needs_copy(e));
+            let half = k_plan % 2;
             let mut descs: Vec<Desc> = vec![Desc::default(); 3 * experts.len()];
+            let mut copies = vec![];
             let mut si = 0usize;
             for (ei, &e) in experts.iter().enumerate() {
                 let (off, len) = self.store.ranges[l][e];
                 let to = if staged && needs_copy(e) {
                     let dst = self.stage.device_ptr(&s).0 + ((half * half_slots + si) * self.cache.slot_bytes) as u64;
                     si += 1;
-                    let src = unsafe { self.store.host.add(off) } as *const std::ffi::c_void;
-                    let r = unsafe { cudarc::driver::sys::cuMemcpyHtoDAsync_v2(dst, src, len, self.copy.cu_stream()) };
-                    ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "prefill expert copy: {r:?}");
+                    copies.push((dst, off, len));
                     dst
                 } else if self.resid_host[l * c.num_experts + e] >= 0 {
                     self.cache.slot_host[self.resid_host[l * c.num_experts + e] as usize]
                 } else {
-                    let p = pool.as_ref().unwrap();
-                    p.1[&e] as u64
+                    pool.as_ref().unwrap().1[&e] as u64
                 };
                 let from = self.store.dev + off as u64;
                 for (pi, d) in self.store.descs[l][e].iter().enumerate() {
@@ -1385,10 +1398,8 @@ impl<'a> Engine<'a> {
                 }
             }
             if staged {
-                let copied = self.copy.record_event(None)?;
-                s.wait(&copied)?;
+                k_plan += 1;
             }
-            // Rows of this chunk.
             let r0 = row;
             let (mut tok, mut dsel_g, mut work) = (vec![], vec![], vec![]);
             for (ei, &e) in experts.iter().enumerate() {
@@ -1405,37 +1416,65 @@ impl<'a> Engine<'a> {
                     r += n;
                 }
             }
-            let na = row - r0;
             let ne = experts.len() as i32;
-            let dev_descs = s.clone_htod(&bytes(&descs))?;
-            let tok_d = s.clone_htod(&tok)?;
-            let dg: Vec<i32> = dsel_g.clone();
             let du: Vec<i32> = dsel_g.iter().map(|d| d + ne).collect();
             let dd: Vec<i32> = dsel_g.iter().map(|d| d + 2 * ne).collect();
-            let (dg_d, du_d, dd_d) = (s.clone_htod(&dg)?, s.clone_htod(&du)?, s.clone_htod(&dd)?);
-            let wg: Vec<Work> = work.clone();
             let wu: Vec<Work> = work.iter().map(|w| Work { desc: w.desc + ne, ..*w }).collect();
             let wd: Vec<Work> = work.iter().map(|w| Work { desc: w.desc + 2 * ne, ..*w }).collect();
-            let (wg_d, wu_d, wd_d) = (s.clone_htod(&bytes(&wg))?, s.clone_htod(&bytes(&wu))?, s.clone_htod(&bytes(&wd))?);
+            let off = [
+                push(&mut meta, &bytes(&descs)),
+                push(&mut meta, &bytes(&tok)),
+                push(&mut meta, &bytes(&dsel_g)),
+                push(&mut meta, &bytes(&du)),
+                push(&mut meta, &bytes(&dd)),
+                push(&mut meta, &bytes(&work)),
+                push(&mut meta, &bytes(&wu)),
+                push(&mut meta, &bytes(&wd)),
+            ];
+            max_na = max_na.max(row - r0);
+            plans.push(ChunkPlan { staged, half, copies, r0, na: row - r0, n_work: work.len(), off });
+        }
+        let ident: Vec<i32> = (0..max_na.max(1) as i32).collect();
+        let ident_off = push(&mut meta, &bytes(&ident));
+        let meta_d = s.clone_htod(&meta)?;
+        let mbase = meta_d.device_ptr(&s).0;
+        let ident_d = mbase + ident_off as u64;
+        let mut done: [Option<cudarc::driver::CudaEvent>; 2] = [None, None];
+        for pl in &plans {
+            if pl.staged {
+                if let Some(ev) = &done[pl.half] {
+                    self.copy.wait(ev)?;
+                }
+                for &(dst, off, len) in &pl.copies {
+                    let src = unsafe { self.store.host.add(off) } as *const std::ffi::c_void;
+                    let r = unsafe { cudarc::driver::sys::cuMemcpyHtoDAsync_v2(dst, src, len, self.copy.cu_stream()) };
+                    ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "prefill expert copy: {r:?}");
+                }
+                let copied = self.copy.record_event(None)?;
+                s.wait(&copied)?;
+            }
+            let a = |i: usize| mbase + pl.off[i] as u64;
+            let (dev_descs, tok_d, dg_d, du_d, dd_d, wg_d, wu_d, wd_d) = (a(0), a(1), a(2), a(3), a(4), a(5), a(6), a(7));
+            let (na, r0) = (pl.na, pl.r0);
             let hi = h as i32;
             let ii = inter as i32;
             let mut ys = vec![];
-            for (dsel, wk) in [(&dg_d, &wg_d), (&du_d, &wu_d)] {
+            for (dsel, wk) in [(dg_d, wg_d), (du_d, wu_d)] {
                 let mut xr = tmp::<half::f16>(&s, na * h)?;
                 {
                     let mut b = s.launch_builder(&pk.rot_in_g);
-                    b.arg(x).arg(&hi).arg(&tok_d).arg(&dev_descs).arg(dsel).arg(&mut xr).arg(&hi);
+                    b.arg(x).arg(&hi).arg(&tok_d).arg(&dev_descs).arg(&dsel).arg(&mut xr).arg(&hi);
                     unsafe { b.launch(g2(h / 128, na, 128, 0))? };
                 }
                 let mut y = tmp::<f32>(&s, na * inter)?;
                 {
                     let mut b = s.launch_builder(pk.gemm2_g.as_ref().unwrap_or(&pk.gemm_g));
-                    b.arg(&dev_descs).arg(wk).arg(&xr).arg(&mut y);
-                    unsafe { b.launch(g2(inter / 64, work.len(), 128, 0))? };
+                    b.arg(&dev_descs).arg(&wk).arg(&xr).arg(&mut y);
+                    unsafe { b.launch(g2(inter / 64, pl.n_work, 128, 0))? };
                 }
                 {
                     let mut b = s.launch_builder(&pk.rot_out_g);
-                    b.arg(&mut y).arg(&ii).arg(&dev_descs).arg(dsel);
+                    b.arg(&mut y).arg(&ii).arg(&dev_descs).arg(&dsel);
                     unsafe { b.launch(g2(inter / 128, na, 128, 0))? };
                 }
                 ys.push(y);
@@ -1448,8 +1487,6 @@ impl<'a> Engine<'a> {
                 unsafe { b.launch(flat(nn))? };
             }
             // Down: rows of `act` are local 0..na; gather is the identity.
-            let ident: Vec<i32> = (0..na as i32).collect();
-            let ident_d = s.clone_htod(&ident)?;
             let mut xr = tmp::<half::f16>(&s, na * inter)?;
             {
                 let mut b = s.launch_builder(&pk.rot_in_g);
@@ -1460,7 +1497,7 @@ impl<'a> Engine<'a> {
             {
                 let mut b = s.launch_builder(pk.gemm2_g.as_ref().unwrap_or(&pk.gemm_g));
                 b.arg(&dev_descs).arg(&wd_d).arg(&xr).arg(&mut ydv);
-                unsafe { b.launch(g2(h / 64, work.len(), 128, 0))? };
+                unsafe { b.launch(g2(h / 64, pl.n_work, 128, 0))? };
             }
             {
                 let mut b = s.launch_builder(&pk.rot_out_g);
@@ -1469,18 +1506,18 @@ impl<'a> Engine<'a> {
             }
             {
                 // This chunk's expert outputs straight into `out` (no t * nr * h buffer).
-                let (r0i, r1i) = (r0 as i32, row as i32);
+                let (r0i, r1i) = (r0 as i32, (r0 + na) as i32);
                 let mut b = s.launch_builder(&pk.combine_chunk);
                 b.arg(&ydv).arg(&slot_d).arg(&wts).arg(&mut out).arg(&ki).arg(&hi).arg(&ti).arg(&r0i).arg(&r1i);
                 unsafe { b.launch(flat(t * h))? };
             }
-            if staged {
+            if pl.staged {
                 // This half's weights are no longer read once the compute stream gets here.
-                done[half] = Some(s.record_event(None)?);
-                k_staged += 1;
+                done[pl.half] = Some(s.record_event(None)?);
             }
-            let _ = sz;
         }
+        let _ = sz;
+        drop(meta_d);
         // The next layer's copies must not overwrite staging still being read by this layer.
         let tail = s.record_event(None)?;
         self.copy.wait(&tail)?;
