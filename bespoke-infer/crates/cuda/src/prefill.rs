@@ -393,9 +393,17 @@ impl<'a> Engine<'a> {
         ensure!(!tokens.is_empty() && tokens.len() == ngram_ids.len(), "prefill: bad input");
         ensure!(self.pos + tokens.len() <= self.max_ctx, "context full");
         // The elastic expert slots give their VRAM back for the prefill's temporaries, and return after it.
+        let tm = std::env::var("BESPOKE_PF_TIME").is_ok();
+        let t0 = std::time::Instant::now();
         self.elastic_shrink()?;
+        let t1 = std::time::Instant::now();
         let r = self.prefill_impl_inner(tokens, ngram_ids, all);
+        let t2 = std::time::Instant::now();
         self.elastic_grow()?;
+        if tm {
+            eprintln!("[prefill {}] elastic shrink {:.0} ms, passes {:.0} ms, elastic grow {:.0} ms", tokens.len(),
+                      (t1 - t0).as_secs_f64() * 1e3, (t2 - t1).as_secs_f64() * 1e3, t2.elapsed().as_secs_f64() * 1e3);
+        }
         r
     }
 
@@ -935,12 +943,17 @@ impl<'a> Engine<'a> {
         if tm {
             eprintln!("[prefill pass {t}] embed + n-gram host {:.0} ms, mixers {:.0} ms, MoE {:.0} ms", t_emb * 1e3, t_mix * 1e3, t_moe * 1e3);
         }
+        let t_mtp = std::time::Instant::now();
         if self.layers.len() > c.num_hidden_layers {
             // MTP KV for rows 0 .. t-1 (next tokens known); the last row waits for its next token.
             self.mtp_kv_rows(&hs.slice(0..(t - 1) * row), &tokens[1..], p0)?;
             let mut last = tmp::<f32>(&s, row)?;
             s.memcpy_dtod(&hs.slice((t - 1) * row..t * row), &mut last)?;
             self.mtp_pend = Some((last, p0 + t - 1));
+        }
+        if tm {
+            s.synchronize()?;
+            eprintln!("[prefill pass {t}] MTP KV fill {:.0} ms", t_mtp.elapsed().as_secs_f64() * 1e3);
         }
         self.pos += t;
         match logits {
