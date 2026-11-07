@@ -184,3 +184,8 @@ None.
 - **Next:** graph-capturable step_multi (descriptor copies prebuilt per T, inputs through pinned staging, one
   graph per (T, QSA bucket)), `lin_rows` instead of the tensor-core GEMM inside the mixers for T ≤ 8, then the
   speculative loop with GDN-state replay for rejected rows.
+- **Addendum:** for T ≤ 8, `exl3_rows` / `dense_rows` now route to the multi-row decode kernels (`lin_rows`, new
+  `gemv_rows_vt`: dense weights read once, f32 activations). step_multi 112–129 → **40 / 45 / 51 / 55 / 67 ms**
+  for T = 1..5, KL vs sequential steps 5.8e-4 … 9.5e-4 (SPEC gate ≤ 1e-3 met). A warm graph-captured single step
+  is ~20–25 ms, so a T = 2 verify (45 ms) does not pay yet: ~20 ms of the T = 1 cost is ungraphed launches and
+  small-T inefficiencies (attention runs T × 2 blocks). Next: graph capture / fewer launches, batched MoE.
