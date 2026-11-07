@@ -1,8 +1,8 @@
 #version 460
-// y[desc.yrow] = H128(sum of split partials) / sqrt(128) * svh. Grid (n/128, ndesc).
+// y[desc.yrow] (= or +=, add != 0) H128(sum of split partials) / sqrt(128) * svh. Grid (n/128, ndesc).
 #include "common.glsl"
 layout(local_size_x = 128) in;
-layout(push_constant) uniform P { Descs desc; F32 part; F32 y; int part_stride; int splits; int y_stride; } pc;
+layout(push_constant) uniform P { Descs desc; F32 part; F32 y; int part_stride; int splits; int y_stride; int add; } pc;
 shared float s[128];
 void main() {
     int j = int(gl_WorkGroupID.y), t = int(gl_LocalInvocationID.x), off = int(gl_WorkGroupID.x) * 128;
@@ -18,5 +18,7 @@ void main() {
         s[t] = (t & h) != 0 ? (b - a) : (a + b);
         barrier();
     }
-    pc.y.v[d.yrow * pc.y_stride + off + t] = s[t] * 0.08838834764831845 * float(F16(d.svh).v[off + t]);
+    float r = s[t] * 0.08838834764831845 * float(F16(d.svh).v[off + t]);
+    int o = d.yrow * pc.y_stride + off + t;
+    if (pc.add != 0) pc.y.v[o] += r; else pc.y.v[o] = r;
 }

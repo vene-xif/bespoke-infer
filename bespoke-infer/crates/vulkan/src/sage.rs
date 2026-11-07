@@ -22,15 +22,34 @@ struct Pipes {
     rot_out: Pipe,
     rmsnorm: Pipe,
     dense: Pipe,
-    add: Pipe,
     conv4: Pipe,
     gdn: Pipe,
     attn_prep: Pipe,
     attn_partial: Pipe,
     attn_merge: Pipe,
     route: Pipe,
-    swiglu: Pipe,
-    combine: Pipe,
+    gu_out: Pipe,
+    moe_out: Pipe,
+}
+
+/// Input of a batched EXL3 call: rows of `x`, optionally (1+w)-RMS-normalized on the fly (norm weight, and where
+/// to store the normalized row for other consumers).
+#[derive(Clone, Copy)]
+struct In {
+    x: u64,
+    stride: usize,
+    norm: Option<(u64, u64)>,
+}
+
+/// Epilogue of a batched EXL3 call.
+#[derive(Clone, Copy)]
+enum Out {
+    Write { y: u64, stride: usize },
+    Add { y: u64, stride: usize },
+    /// MoE gate/up: act[j] = silu(gate_j) * up_j, `rows` = k + 1.
+    GuAct { act: u64, rows: usize },
+    /// MoE down: h += Σ w_j y_j + sigmoid(sg) y_shared.
+    Moe { h: u64, wts: u64, sg: u64, k: usize },
 }
 
 /// A batch of EXL3 linears sharing one input/output buffer pair.
@@ -70,7 +89,6 @@ pub struct SageEngine<'a> {
     h: Slice,
     xn: Slice,
     y: Slice,
-    y2: Slice,
     conv: Slice,
     ab: Slice,
     mix: Slice,
@@ -85,9 +103,7 @@ pub struct SageEngine<'a> {
     dn_desc: Slice,
     wts: Slice,
     idx: Slice,
-    gu: Slice,
     act: Slice,
-    ey: Slice,
     xr: Slice,
     part: Slice,
     logits: Slice,
@@ -128,25 +144,25 @@ impl<'a> SageEngine<'a> {
     /// `counts[l][e]` (routing frequencies, optional) picks which experts go to VRAM: hottest first, across layers.
     pub fn new(ck: &'a Checkpoint, cfg: Config, gpu: &str, expert_vram_bytes: usize, max_ctx: usize, counts: Option<Vec<Vec<f64>>>) -> Result<Self> {
         ensure!(cfg.is_qwen35(), "SageEngine needs qwen3_5_moe_text, got {}", cfg.model_type);
+        ensure!(cfg.num_attention_heads == 8 * cfg.num_key_value_heads, "attention kernel assumes 8 q heads per kv head");
         ensure!(cfg.head_dim == 256 && cfg.linear_key_head_dim == 128 && cfg.linear_value_head_dim == 128, "head dims");
         ensure!(cfg.linear_conv_kernel_dim == 4 && cfg.num_experts <= 256 && cfg.num_experts_per_tok <= 15, "shape");
         let vk = Vk::new(gpu)?;
         let p = |name: &'static str, spv: &[u8], push: u32| vk.pipe(name, spv, push, SG);
         let pipes = Pipes {
-            rot_in: p("rot_in", spirv::EXL3_ROT_IN, 32)?,
+            rot_in: p("rot_in", spirv::EXL3_ROT_IN, 64)?,
             gemv: p("gemv", spirv::EXL3_GEMV3, 40)?,
-            rot_out: p("rot_out", spirv::EXL3_ROT_OUT, 40)?,
+            rot_out: p("rot_out", spirv::EXL3_ROT_OUT, 48)?,
             rmsnorm: p("rmsnorm", spirv::RMSNORM, 48)?,
             dense: p("dense", spirv::DENSE_GEMV, 32)?,
-            add: p("add", spirv::ADD, 24)?,
             conv4: p("conv4", spirv::CONV4, 40)?,
             gdn: p("gdn", spirv::GDN, 80)?,
             attn_prep: p("attn_prep", spirv::ATTN_PREP, 112)?,
             attn_partial: p("attn_partial", spirv::ATTN_PARTIAL, 64)?,
             attn_merge: p("attn_merge", spirv::ATTN_MERGE, 48)?,
             route: p("route", spirv::ROUTE, 56)?,
-            swiglu: p("swiglu", spirv::SWIGLU, 24)?,
-            combine: p("combine", spirv::MOE_COMBINE, 48)?,
+            gu_out: p("gu_out", spirv::GU_OUT, 48)?,
+            moe_out: p("moe_out", spirv::MOE_OUT, 64)?,
         };
         let mut dev = Arena::new(Place::Device, 1 << 30);
         let mut host = Arena::new(Place::Host, 1 << 30);
@@ -290,12 +306,11 @@ impl<'a> SageEngine<'a> {
 
         let f = |dev: &mut Arena, n: usize| dev.alloc(&vk, n * 4);
         let ych = (2 * kd + vd).max(nh * 2 * hd);
-        let nch = max_ctx.div_ceil(256);
+        let nch = max_ctx.div_ceil(64);
         let e = Self {
             h: f(&mut dev, hid)?,
             xn: f(&mut dev, hid)?,
             y: f(&mut dev, ych * 3)?,
-            y2: f(&mut dev, hid)?,
             conv: f(&mut dev, 2 * kd + vd)?,
             ab: f(&mut dev, 2 * nv)?,
             mix: f(&mut dev, vd.max(nh * hd))?,
@@ -310,9 +325,7 @@ impl<'a> SageEngine<'a> {
             dn_desc: dev.alloc(&vk, (k + 1) * DESC_BYTES)?,
             wts: f(&mut dev, 16)?,
             idx: f(&mut dev, 16 * cfg.num_hidden_layers)?,
-            gu: f(&mut dev, (2 * k + 2) * inter)?,
             act: f(&mut dev, (k + 1) * inter)?,
-            ey: f(&mut dev, (k + 1) * hid)?,
             xr: f(&mut dev, 1 << 16)?,
             part: f(&mut dev, 1 << 22)?,
             logits: rb.alloc(&vk, cfg.vocab_size * 4)?,
@@ -348,15 +361,25 @@ impl<'a> SageEngine<'a> {
         self.tokens.clear();
     }
 
-    /// Batched EXL3: rotate inputs, mat-vec, rotate outputs (x rows by desc.xrow, y rows by desc.yrow).
-    fn exl3(&mut self, tag: &'static str, b: Batch, x: u64, x_stride: usize, y: u64, y_stride: usize) {
+    /// Batched EXL3: rotate inputs (optionally normalizing), mat-vec, rotate outputs into the epilogue.
+    fn exl3(&mut self, tag: &'static str, b: Batch, inp: In, out: Out) {
+        let eps = self.cfg.rms_norm_eps as f32;
         let (v, pp, r) = (&self.vk, &self.pipes, &mut self.rec);
-        r.dispatch(v, &pp.rot_in, &Push::new().ptr(b.desc).ptr(x).ptr(self.xr.addr).i(x_stride as i32).i(b.k_max as i32), ((b.k_max / 128) as u32, b.n as u32, 1));
+        let (nw, xn, norm) = match inp.norm {
+            Some((w, xn)) => (w, xn, 1),
+            None => (0, 0, 0),
+        };
+        r.dispatch(
+            v,
+            &pp.rot_in,
+            &Push::new().ptr(b.desc).ptr(inp.x).ptr(self.xr.addr).ptr(nw).ptr(xn).i(inp.stride as i32).i(b.k_max as i32).i(norm).f(eps),
+            ((b.k_max / 128) as u32, b.n as u32, 1),
+        );
         let tiles_n = b.n_max / 16;
         let tiles_k = b.k_max / 16;
         let groups = tiles_n * b.n;
         let splits = (2048 / groups.max(1)).clamp(1, (tiles_k / 4).max(1)).min(16);
-        assert!(b.k_max / splits <= 4096 && b.n * splits * b.n_max <= self.part.bytes / 4);
+        assert!(b.n * splits * b.n_max <= self.part.bytes / 4);
         r.tag = Some(tag);
         r.dispatch(
             v,
@@ -365,12 +388,19 @@ impl<'a> SageEngine<'a> {
             (tiles_n as u32, b.n as u32, splits as u32),
         );
         r.tag = None;
-        r.dispatch(
-            v,
-            &pp.rot_out,
-            &Push::new().ptr(b.desc).ptr(self.part.addr).ptr(y).i(b.n_max as i32).i(splits as i32).i(y_stride as i32),
-            ((b.n_max / 128) as u32, b.n as u32, 1),
-        );
+        let (part, ps, sp) = (self.part.addr, b.n_max as i32, splits as i32);
+        match out {
+            Out::Write { y, stride } | Out::Add { y, stride } => {
+                let add = matches!(out, Out::Add { .. }) as i32;
+                r.dispatch(v, &pp.rot_out, &Push::new().ptr(b.desc).ptr(part).ptr(y).i(ps).i(sp).i(stride as i32).i(add), ((b.n_max / 128) as u32, b.n as u32, 1));
+            }
+            Out::GuAct { act, rows } => {
+                r.dispatch(v, &pp.gu_out, &Push::new().ptr(b.desc).ptr(part).ptr(act).i(ps).i(sp).i(rows as i32), ((b.n_max / 128) as u32, rows as u32, 1));
+            }
+            Out::Moe { h, wts, sg, k } => {
+                r.dispatch(v, &pp.moe_out, &Push::new().ptr(b.desc).ptr(part).ptr(h).ptr(wts).ptr(sg).i(ps).i(sp).i(k as i32), ((b.n_max / 128) as u32, 1, 1));
+            }
+        }
     }
 
     fn rmsnorm(&mut self, x: u64, y: u64, w: u64, n_groups: usize, group: usize, plus1: bool, wmod: usize) {
@@ -387,9 +417,6 @@ impl<'a> SageEngine<'a> {
         self.rec.dispatch(&self.vk, &self.pipes.dense, &Push::new().ptr(w).ptr(x).ptr(y).i(n_out as i32).i(n_in as i32), (n_out.div_ceil(8) as u32, 1, 1));
     }
 
-    fn add(&mut self, h: u64, y: u64, n: usize) {
-        self.rec.dispatch(&self.vk, &self.pipes.add, &Push::new().ptr(h).ptr(y).i(n as i32), (n.div_ceil(256) as u32, 1, 1));
-    }
 
     /// Consume `token` at the next position; return the logits for the following one.
     pub fn step(&mut self, token: u32) -> Result<Vec<f32>> {
@@ -422,14 +449,14 @@ impl<'a> SageEngine<'a> {
                 let ly = &self.layers[l];
                 (ly.in_norm.addr, ly.post_norm.addr, ly.router_w.addr, ly.tmpl.addr)
             };
-            let (h, xn, y, y2) = (self.h.addr, self.xn.addr, self.y.addr, self.y2.addr);
-            self.rmsnorm(h, xn, in_norm, 1, hid, true, 0);
+            let (h, xn, y) = (self.h.addr, self.xn.addr, self.y.addr);
+            let normed = In { x: h, stride: hid, norm: Some((in_norm, xn)) };
             match &self.layers[l].mixer {
                 Mixer::Gdn { inp, ab_w, conv_w, conv_state, s, a_log, dt_bias, norm_w, out } => {
                     let (inp, out) = (*inp, *out);
                     let (ab_w, conv_w, conv_state, s, a_log, dt_bias, norm_w) =
                         (ab_w.addr, conv_w.addr, conv_state.addr, s.addr, a_log.addr, dt_bias.addr, norm_w.addr);
-                    self.exl3("gemv_gdn_in", inp, xn, hid, y, ych);
+                    self.exl3("gemv_gdn_in", inp, normed, Out::Write { y, stride: ych });
                     self.dense(ab_w, xn, self.ab.addr, 2 * nv, hid);
                     let ch = 2 * kd + vd;
                     self.rec.dispatch(
@@ -457,12 +484,12 @@ impl<'a> SageEngine<'a> {
                             .i(silu),
                         (nv as u32, 1, 1),
                     );
-                    self.exl3("gemv_gdn_out", out, self.mix.addr, vd, y2, hid);
+                    self.exl3("gemv_gdn_out", out, In { x: self.mix.addr, stride: vd, norm: None }, Out::Add { y: h, stride: hid });
                 }
                 Mixer::Attn { qkv, qn, kn, kc, vc, o } => {
                     let (qkv, o) = (*qkv, *o);
                     let (qn, kn, kc, vc) = (qn.addr, kn.addr, kc.addr, vc.addr);
-                    self.exl3("gemv_attn_qkv", qkv, xn, hid, y, ych);
+                    self.exl3("gemv_attn_qkv", qkv, normed, Out::Write { y, stride: ych });
                     self.rec.dispatch(
                         &self.vk,
                         &self.pipes.attn_prep,
@@ -501,7 +528,7 @@ impl<'a> SageEngine<'a> {
                             .i(nkv as i32)
                             .i(n as i32)
                             .f(scale),
-                        (n.div_ceil(256) as u32, nh as u32, 1),
+                        (n.div_ceil(64) as u32, nkv as u32, 1),
                     );
                     self.rec.dispatch(
                         &self.vk,
@@ -509,10 +536,9 @@ impl<'a> SageEngine<'a> {
                         &Push::new().ptr(self.pm.addr).ptr(self.pl.addr).ptr(self.pacc.addr).ptr(self.gate.addr).ptr(self.mix.addr).i(n as i32),
                         (nh as u32, 1, 1),
                     );
-                    self.exl3("gemv_attn_o", o, self.mix.addr, nh * hd, y2, hid);
+                    self.exl3("gemv_attn_o", o, In { x: self.mix.addr, stride: nh * hd, norm: None }, Out::Add { y: h, stride: hid });
                 }
             }
-            self.add(h, y2, hid);
             // MoE
             self.rmsnorm(h, xn, post_norm, 1, hid, true, 0);
             self.dense(router_w, xn, self.rlog.addr, ne + 1, hid);
@@ -531,25 +557,13 @@ impl<'a> SageEngine<'a> {
                 (1, 1, 1),
             );
             let gu = Batch { desc: self.gu_desc.addr, n: 2 * k + 2, k_max: hid, n_max: inter };
-            self.exl3("gemv_moe_gu", gu, xn, hid, self.gu.addr, inter);
-            self.rec.dispatch(
-                &self.vk,
-                &self.pipes.swiglu,
-                &Push::new().ptr(self.gu.addr).ptr(self.act.addr).i((k + 1) as i32).i(inter as i32),
-                (((k + 1) * inter).div_ceil(256) as u32, 1, 1),
-            );
+            self.exl3("gemv_moe_gu", gu, In { x: xn, stride: hid, norm: None }, Out::GuAct { act: self.act.addr, rows: k + 1 });
             let dn = Batch { desc: self.dn_desc.addr, n: k + 1, k_max: inter, n_max: hid };
-            self.exl3("gemv_moe_dn", dn, self.act.addr, inter, self.ey.addr, hid);
-            self.rec.dispatch(
-                &self.vk,
-                &self.pipes.combine,
-                &Push::new().ptr(h).ptr(self.ey.addr).ptr(self.wts.addr).ptr(self.rlog.addr + (ne * 4) as u64).i(k as i32).i(hid as i32),
-                (hid.div_ceil(256) as u32, 1, 1),
-            );
+            let sg = self.rlog.addr + (ne * 4) as u64;
+            self.exl3("gemv_moe_dn", dn, In { x: self.act.addr, stride: inter, norm: None }, Out::Moe { h, wts: self.wts.addr, sg, k });
         }
         let (h, xn, fnorm, head) = (self.h.addr, self.xn.addr, self.final_norm.addr, self.head);
-        self.rmsnorm(h, xn, fnorm, 1, hid, true, 0);
-        self.exl3("gemv_head", head, xn, hid, self.logits.addr, c.vocab_size);
+        self.exl3("gemv_head", head, In { x: h, stride: hid, norm: Some((fnorm, xn)) }, Out::Write { y: self.logits.addr, stride: c.vocab_size });
         self.rec.run(&self.vk)?;
         self.tokens.push(token);
         let ids: Vec<i32> = self.idx.read(0, 16 * self.layers.len());

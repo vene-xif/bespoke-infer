@@ -1,40 +1,59 @@
 #version 460
-// Decode attention, one chunk of 256 keys for one q head (hd = 256): part m, l, acc[hd]. Grid (nchunks, nh).
+// Decode attention partials, one chunk of 64 keys for one kv head and its G = 8 query heads (hd = 256): each K and V
+// row is read once for all G heads. Scores: subgroup w takes keys w*8..w*8+7, lane l holds dims l*8..l*8+7 of the G
+// queries. Softmax per head within the chunk; then thread d accumulates dim d for the G heads.
+// Out: pm/pl [nh][nch], pacc [nh][nch][hd] (nch = ceil(n / 64)). Grid (nch, nkv).
 #include "common.glsl"
 layout(local_size_x = 256) in;
-layout(push_constant) uniform P { F32 q; F32 kc; F32 vc; F32 pm; F32 pl; F32 pacc; int nh; int nkv; int n; float scale; } pc;
-shared float sq[256], sp[256], red[8];
+layout(push_constant) uniform P { F32 q; V4 kc; F32 vc; F32 pm; F32 pl; F32 pacc; int nh; int nkv; int n; float scale; } pc;
+const int G = 8, HD = 256, CH = 64;
+shared float sc[G][CH];
 void main() {
-    const int hd = 256;
-    int c = int(gl_WorkGroupID.x), h = int(gl_WorkGroupID.y), t = int(gl_LocalInvocationID.x);
-    int kh = h / (pc.nh / pc.nkv);
-    sq[t] = pc.q.v[h * hd + t];
-    barrier();
-    int key = c * 256 + t;
-    float sc = -1e30;
-    if (key < pc.n) {
-        int kb = (key * pc.nkv + kh) * hd;
-        float a = 0.0;
-        for (int i = 0; i < hd; ++i) a += sq[i] * pc.kc.v[kb + i];
-        sc = a * pc.scale;
+    int c = int(gl_WorkGroupID.x), kh = int(gl_WorkGroupID.y), t = int(gl_LocalInvocationID.x);
+    int lane = int(gl_SubgroupInvocationID), w = int(gl_SubgroupID);
+    int nch = (pc.n + CH - 1) / CH;
+    int key0 = c * CH;
+    vec4 qa[G], qb[G];
+    for (int h = 0; h < G; ++h) {
+        int qo = (kh * G + h) * HD + lane * 8;
+        qa[h] = vec4(pc.q.v[qo], pc.q.v[qo + 1], pc.q.v[qo + 2], pc.q.v[qo + 3]);
+        qb[h] = vec4(pc.q.v[qo + 4], pc.q.v[qo + 5], pc.q.v[qo + 6], pc.q.v[qo + 7]);
     }
-    float m = subgroupMax(sc);
-    if (gl_SubgroupInvocationID == 0) red[gl_SubgroupID] = m;
+    for (int i = 0; i < 8; ++i) {
+        int kl = w * 8 + i, key = key0 + kl;
+        if (key < pc.n) {
+            int kb = ((key * pc.nkv + kh) * HD + lane * 8) / 4;
+            vec4 ka = pc.kc.v[kb], kb4 = pc.kc.v[kb + 1];
+            for (int h = 0; h < G; ++h) {
+                float s = subgroupAdd(dot(qa[h], ka) + dot(qb[h], kb4));
+                if (lane == 0) sc[h][kl] = s * pc.scale;
+            }
+        } else if (lane == 0) {
+            for (int h = 0; h < G; ++h) sc[h][kl] = -1e30;
+        }
+    }
     barrier();
-    float M = red[0];
-    for (int i = 1; i < 8; ++i) M = max(M, red[i]);
+    // Softmax per head: subgroup h handles head h (8 subgroups = G heads), 2 keys per lane.
+    {
+        int h = w;
+        float a = sc[h][lane], b = sc[h][lane + 32];
+        float m = subgroupMax(max(a, b));
+        float ea = key0 + lane < pc.n ? exp(a - m) : 0.0, eb = key0 + lane + 32 < pc.n ? exp(b - m) : 0.0;
+        float l = subgroupAdd(ea + eb);
+        sc[h][lane] = ea;
+        sc[h][lane + 32] = eb;
+        if (lane == 0) {
+            pc.pm.v[(kh * G + h) * nch + c] = m;
+            pc.pl.v[(kh * G + h) * nch + c] = l;
+        }
+    }
     barrier();
-    float p = key < pc.n ? exp(sc - M) : 0.0;
-    sp[t] = p;
-    float l = subgroupAdd(p);
-    if (gl_SubgroupInvocationID == 0) red[gl_SubgroupID] = l;
-    barrier();
-    float L = 0.0;
-    for (int i = 0; i < 8; ++i) L += red[i];
-    int nk = min(256, pc.n - c * 256);
-    float acc = 0.0;
-    for (int i = 0; i < nk; ++i) acc += sp[i] * pc.vc.v[((c * 256 + i) * pc.nkv + kh) * hd + t];
-    int nch = (pc.n + 255) / 256;
-    pc.pacc.v[(h * nch + c) * hd + t] = acc;
-    if (t == 0) { pc.pm.v[h * nch + c] = M; pc.pl.v[h * nch + c] = L; }
+    int nk = min(CH, pc.n - key0);
+    float acc[G];
+    for (int h = 0; h < G; ++h) acc[h] = 0.0;
+    for (int i = 0; i < nk; ++i) {
+        float v = pc.vc.v[((key0 + i) * pc.nkv + kh) * HD + t];
+        for (int h = 0; h < G; ++h) acc[h] += sc[h][i] * v;
+    }
+    for (int h = 0; h < G; ++h) pc.pacc.v[((kh * G + h) * nch + c) * HD + t] = acc[h];
 }

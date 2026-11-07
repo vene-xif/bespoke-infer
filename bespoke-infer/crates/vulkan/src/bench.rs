@@ -52,8 +52,8 @@ pub fn overhead(gpu: &str) -> Result<()> {
 pub fn run(ck: &Checkpoint, gpu: &str, batches: &[Vec<String>], iters: usize, which: &[String]) -> Result<()> {
     let vk = Vk::new(gpu)?;
     let mut dev = Arena::new(Place::Device, 1 << 30);
-    let rot_in = vk.pipe("rot_in", spirv::EXL3_ROT_IN, 32, 32)?;
-    let rot_out = vk.pipe("rot_out", spirv::EXL3_ROT_OUT, 40, 32)?;
+    let rot_in = vk.pipe("rot_in", spirv::EXL3_ROT_IN, 64, 32)?;
+    let rot_out = vk.pipe("rot_out", spirv::EXL3_ROT_OUT, 48, 32)?;
     let vs: Vec<Variant> = variants().into_iter().filter(|v| which.is_empty() || which.iter().any(|w| w == v.name)).collect();
     let pipes: Vec<_> = vs.iter().map(|v| vk.pipe(v.name, v.spirv, 40, 32)).collect::<Result<_>>()?;
     let xr = dev.alloc(&vk, 4 << 20)?;
@@ -109,7 +109,7 @@ pub fn run(ck: &Checkpoint, gpu: &str, batches: &[Vec<String>], iters: usize, wh
             for rep in 0..6 {
                 rec.begin(&vk)?;
                 for _ in 0..if rep == 0 { 1 } else { iters } {
-                    rec.dispatch(&vk, &rot_in, &Push::new().ptr(dd.addr).ptr(x.addr).ptr(xr.addr).i(0).i(k_max as i32), ((k_max / 128) as u32, nd as u32, 1));
+                    rec.dispatch(&vk, &rot_in, &Push::new().ptr(dd.addr).ptr(x.addr).ptr(xr.addr).ptr(0).ptr(0).i(0).i(k_max as i32).i(0).f(0.0), ((k_max / 128) as u32, nd as u32, 1));
                     rec.dispatch(
                         &vk,
                         p,
@@ -119,7 +119,7 @@ pub fn run(ck: &Checkpoint, gpu: &str, batches: &[Vec<String>], iters: usize, wh
                     rec.dispatch(
                         &vk,
                         &rot_out,
-                        &Push::new().ptr(dd.addr).ptr(part.addr).ptr(y.addr).i(n_max as i32).i(splits as i32).i(n_max as i32),
+                        &Push::new().ptr(dd.addr).ptr(part.addr).ptr(y.addr).i(n_max as i32).i(splits as i32).i(n_max as i32).i(0),
                         ((n_max / 128) as u32, nd as u32, 1),
                     );
                 }

@@ -55,3 +55,23 @@ None.
 - **Verdict:** ADOPTED (frequency placement); counts at `bespoke-data/calib/sage-route-counts-calib12x192.json`.
 - **Reopen if:** held-out prompts show a much lower hit rate (then: dynamic cache, CUDA ExpertCache design).
 - **Commit:** (this)
+
+## L-004 · gemv v3, GDN in registers, attention per kv head, epilogue fusion
+
+- **Date:** 2026-11-07
+- **Change / result** (12 calibration prompts × 64–192 greedy tokens, frequency placement; t/s = median decode):
+  - `vk-bench` on real tensors: v1 (LDS-staged x) 35–262 GB/s; v2 (x from global, 2 tiles in flight) and v3
+    (4 in flight) best, v4 (8) worse. Head 378 GB/s; small batches ≈ 200 GB/s. Dispatch + barrier = 2.6 µs.
+    Engine on v3: **63.8 → 78.9 t/s**, generations identical.
+  - GDN step: 512 threads per head, each thread 32 state rows of one column in registers (S read once, written
+    once): 2.0 → 0.36 ms/token, **→ 91.5 t/s**; KL vs CPU ref 2e-5.
+  - Expert VRAM budget 12 → 13 GiB: 100.6 t/s, hit rate 0.990, but VRAM at 16.7 / 17.2 GB with the desktop and
+    ASR service sharing the card (amdgpu spills to GTT beyond that). Default 12.75 GiB (a bundle parameter).
+  - Decode attention per kv head (8 q heads share each K/V row read, 64-key chunks): 53 → 32 µs per layer at
+    short context.
+  - Epilogue fusion: residual add into rot_out, swiglu into the gate/up rotation (`gu_out`), MoE combine into
+    the down rotation (`moe_out`), input RMSNorm into rot_in (recomputed per workgroup). 884 → 723 dispatches/token.
+    xcheck cases: prose 86.2 → 89.3, code 98.8 → 104.6 t/s. KL vs CPU ref mean 1.4e-4 / 4e-5, max 0.0048, top-1
+    100% (summation order; a near-tie routing flip is the likely max — still below our ref vs JunkInfer, 7e-4).
+- **Verdict:** ADOPTED (all)
+- **Commit:** (this)

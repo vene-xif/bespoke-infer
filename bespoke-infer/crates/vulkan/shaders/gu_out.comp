@@ -1,0 +1,28 @@
+#version 460
+// MoE gate/up epilogue: rotate desc j (gate) and desc rows + j (up) outputs, act[j] = silu(gate) * up.
+// Grid (inter/128, rows) with rows = k + 1 (shared expert last).
+#include "common.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant) uniform P { Descs desc; F32 part; F32 act; int part_stride; int splits; int rows; } pc;
+shared float s[2][128];
+void main() {
+    int j = int(gl_WorkGroupID.y), t = int(gl_LocalInvocationID.x), off = int(gl_WorkGroupID.x) * 128;
+    for (int g = 0; g < 2; ++g) {
+        int jj = j + g * pc.rows;
+        float v = 0.0;
+        for (int sp = 0; sp < pc.splits; ++sp) v += pc.part.v[(jj * pc.splits + sp) * pc.part_stride + off + t];
+        s[g][t] = v;
+    }
+    barrier();
+    for (int h = 1; h < 128; h <<= 1) {
+        float a0 = s[0][t], b0 = s[0][t ^ h], a1 = s[1][t], b1 = s[1][t ^ h];
+        barrier();
+        s[0][t] = (t & h) != 0 ? (b0 - a0) : (a0 + b0);
+        s[1][t] = (t & h) != 0 ? (b1 - a1) : (a1 + b1);
+        barrier();
+    }
+    Desc dg = pc.desc.d[j], du = pc.desc.d[j + pc.rows];
+    float g = s[0][t] * 0.08838834764831845 * float(F16(dg.svh).v[off + t]);
+    float u = s[1][t] * 0.08838834764831845 * float(F16(du.svh).v[off + t]);
+    pc.act.v[j * dg.n + off + t] = silu_(g) * u;
+}
