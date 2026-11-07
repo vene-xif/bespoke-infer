@@ -499,3 +499,18 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   overlap); T = 1 hit an illegal address (not chased).
 - **Verdict:** REJECTED (reverted; BESPOKE_N_STAGE knob kept). Reopen if prediction precision improves a lot (e.g. a
   trained predictor) or misses become rarer than PCIe idle time.
+
+## L-030 · Verify HC rows fused; speculative identity test from one prefill; reproducibility caveat
+
+- **Date:** 2026-11-07
+- **HC rows (verify, T <= 8):** `hc_down_inj_rows` / `hc_up_mix_rows` read the HC weights once for all rows, each row
+  summed in the single-row kernels' order (bit-identical). depth 7,900, T = 3: 33.5 → 33.2 ms per call (small: the
+  f16 HC GEMVs were already near their bytes). Kept (fewer kernels); BESPOKE_HC_FUSE=0 off.
+- **Identity test:** gpu-spec-eval showed "identical prefix 2/40" — bisected to L-026's chunked prefill combine: since
+  then the prefill's rounding depends on which experts are resident (chunk composition sets the combine order), and
+  the plain and speculative runs start from different cache states. Verify ≡ step still holds: the eval now runs
+  both from one prefill (state checkpoint) — 200/200 on code_4097, agent_code_513, natural_4097; speculative 1.30×
+  (70.2 vs 53.9 t/s, 2.54 tokens per round).
+- **Caveat (open):** the same prompt can prefill to slightly different logits depending on cache contents. A
+  residency-independent combine (fixed bucket order, or order-independent fixed-point accumulation) would restore
+  run-to-run reproducibility of prefill.
