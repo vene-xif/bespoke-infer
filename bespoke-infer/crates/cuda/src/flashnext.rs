@@ -415,6 +415,8 @@ struct Kernels {
     rmsnorm: CudaFunction,
     hc_mix: CudaFunction,
     hc_inject_norm: CudaFunction,
+    /// b_gemv is a v9 kernel (supports several tiles per block).
+    gemv_multi_tile: bool,
     pub(crate) add_bcast: CudaFunction,
     hc_down_inj: CudaFunction,
     hc_up_mix: CudaFunction,
@@ -787,6 +789,7 @@ impl<'a> Engine<'a> {
             rmsnorm: f("rmsnorm_1p_g")?,
             hc_mix: f("hc_mix")?,
             hc_inject_norm: f("hc_inject_norm")?,
+            gemv_multi_tile: !matches!(std::env::var("BESPOKE_GEMV").as_deref(), Ok("3") | Ok("4") | Ok("5")),
             add_bcast: f("add_bcast_streams")?,
             hc_down_inj: f("hc_down_inj")?,
             hc_up_mix: f("hc_up_mix")?,
@@ -1119,6 +1122,12 @@ impl<'a> Engine<'a> {
         self.exl3_stage_out(descs, count, n, &part, splits)
     }
 
+    /// 16-column tiles per GEMV block (v9 kernels: the staged x is reused across them). BESPOKE_NTB overrides.
+    pub(crate) fn ntb(n: usize) -> usize {
+        let v: usize = std::env::var("BESPOKE_NTB").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+        v.clamp(1, (n / 16).max(1))
+    }
+
     fn exl3_splits(&self, count: usize, k: usize, n: usize) -> i32 {
         let base = (n / 16) * count;
         // Target ~656 blocks (8 per SM); BESPOKE_SPLIT_TARGET overrides (kernel-shape experiments).
@@ -1144,7 +1153,8 @@ impl<'a> Engine<'a> {
         let mut b = s.launch_builder(&self.k.b_gemv_f);
         b.arg(descs).arg(x).arg(&xs).arg(&xd).arg(part).arg(&ni).arg(&splits).arg(&phase);
         let threads = if std::env::var("BESPOKE_GEMV").as_deref() == Ok("9w") { 256 } else { 128 };
-        let cfg = LaunchConfig { grid_dim: ((n / 16) as u32, count as u32, splits as u32), block_dim: (threads, 1, 1), shared_mem_bytes: smem };
+        let gx = if self.k.gemv_multi_tile { (n / 16).div_ceil(Self::ntb(n)) } else { n / 16 };
+        let cfg = LaunchConfig { grid_dim: (gx as u32, count as u32, splits as u32), block_dim: (threads, 1, 1), shared_mem_bytes: smem };
         unsafe { b.launch(cfg)? };
         Ok(())
     }
@@ -1173,7 +1183,8 @@ impl<'a> Engine<'a> {
         let mut b = s.launch_builder(&self.k.b_gemv);
         b.arg(descs).arg(xr).arg(&ki).arg(part).arg(&ni).arg(&splits).arg(&phase);
         let threads = if std::env::var("BESPOKE_GEMV").as_deref() == Ok("9w") { 256 } else { 128 };
-        let cfg = LaunchConfig { grid_dim: ((n / 16) as u32, count as u32, splits as u32), block_dim: (threads, 1, 1), shared_mem_bytes: smem };
+        let gx = if self.k.gemv_multi_tile { (n / 16).div_ceil(Self::ntb(n)) } else { n / 16 };
+        let cfg = LaunchConfig { grid_dim: (gx as u32, count as u32, splits as u32), block_dim: (threads, 1, 1), shared_mem_bytes: smem };
         unsafe { b.launch(cfg)? };
         Ok(())
     }
@@ -1947,7 +1958,8 @@ impl<'a> Engine<'a> {
             let smem = ((k / 16).div_ceil(splits as usize) * 8 * 4 * t) as u32;
             let mut b = s.launch_builder(&self.k.gemv9_rows[t - 1]);
             b.arg(descs).arg(xr).arg(&ki).arg(part).arg(&ni).arg(&splits).arg(&phase);
-            let cfg = LaunchConfig { grid_dim: ((n / 16) as u32, count as u32, splits as u32), block_dim: (128, 1, 1), shared_mem_bytes: smem };
+            let gx = (n / 16).div_ceil(Self::ntb(n));
+            let cfg = LaunchConfig { grid_dim: (gx as u32, count as u32, splits as u32), block_dim: (128, 1, 1), shared_mem_bytes: smem };
             unsafe { b.launch(cfg)? };
             Ok(())
         };
@@ -2299,7 +2311,8 @@ pub fn gemv_probe(gpu: &Gpu, lin: &Linear, kernel: &str, iters: usize, threads: 
     let gemv_only = |xr: &CudaSlice<f32>, part: &mut CudaSlice<f32>| -> Result<()> {
         let mut b = s.launch_builder(&gemv);
         b.arg(&desc).arg(xr).arg(&ki).arg(part).arg(&ni).arg(&sp).arg(&ph);
-        unsafe { b.launch(LaunchConfig { grid_dim: ((n / 16) as u32, 1, splits as u32), block_dim: (threads, 1, 1), shared_mem_bytes: smem })? };
+        let gx = if kernel.starts_with("batch_gemv9") { (n / 16).div_ceil(Engine::ntb(n)) } else { n / 16 };
+        unsafe { b.launch(LaunchConfig { grid_dim: (gx as u32, 1, splits as u32), block_dim: (threads, 1, 1), shared_mem_bytes: smem })? };
         Ok(())
     };
     let run = |xr: &mut CudaSlice<f32>, part: &mut CudaSlice<f32>, y: &mut CudaSlice<f32>| -> Result<()> {
