@@ -28,6 +28,8 @@ pub struct Job {
     pub turn_start: Option<usize>,
     /// Generated token ids (or an error) as they are produced; the channel closes at the end.
     pub out: tmpsc::UnboundedSender<Result<u32, String>>,
+    /// Filled by run_job before the channel closes (llama.cpp-style `timings` in the response).
+    pub stats: std::sync::Arc<std::sync::Mutex<Option<JobStats>>>,
 }
 
 /// Generation statistics of the last job (for logs / headers).
@@ -36,6 +38,10 @@ pub struct JobStats {
     pub prompt_tokens: usize,
     pub reused_tokens: usize,
     pub generated: usize,
+    pub prompt_ms: f64,
+    pub predicted_ms: f64,
+    pub draft_n: usize,
+    pub draft_accepted: usize,
 }
 
 /// Run jobs on `backend` forever (call on a dedicated thread).
@@ -78,6 +84,7 @@ pub fn run_job(backend: &mut dyn Backend, job: &Job) -> Result<JobStats> {
     let mut generated: Vec<u32> = vec![];
     let mut step_s = 0f64;
     let k = backend.spec_k();
+    let (mut n_drafted, mut n_accepted) = (0usize, 0usize);
     if k > 0 && job.max_tokens > 0 {
         // Speculative decoding: draft, verify [tok, drafts...] in one step, sample each verified row with the job's
         // sampler (seeded per position, as below). A draft is kept only if it equals the sampled token, so the output
@@ -129,6 +136,8 @@ pub fn run_job(backend: &mut dyn Backend, job: &Job) -> Result<JobStats> {
         }
         eprintln!("spec: {rounds} rounds, {drafted} drafts, {accepted} accepted ({:.2} tokens per round)",
                   generated.len() as f64 / rounds.max(1) as f64);
+        n_drafted = drafted;
+        n_accepted = accepted;
     }
     for i in 0..if k > 0 { 0 } else { job.max_tokens } {
         let pos = (job.prompt.len() + i) as u64;
@@ -159,7 +168,17 @@ pub fn run_job(backend: &mut dyn Backend, job: &Job) -> Result<JobStats> {
         generated.len() as f64 / (t2 - t1).as_secs_f64().max(1e-9),
         step_s * 1e3 / generated.len().saturating_sub(1).max(1) as f64
     );
-    Ok(JobStats { prompt_tokens: job.prompt.len(), reused_tokens: reuse, generated: generated.len() })
+    let st = JobStats {
+        prompt_tokens: job.prompt.len(),
+        reused_tokens: reuse,
+        generated: generated.len(),
+        prompt_ms: (t1 - t0).as_secs_f64() * 1e3,
+        predicted_ms: (t2 - t1).as_secs_f64() * 1e3,
+        draft_n: n_drafted,
+        draft_accepted: n_accepted,
+    };
+    *job.stats.lock().unwrap() = Some(st.clone());
+    Ok(st)
 }
 
 pub struct AppState {
@@ -200,6 +219,11 @@ fn params_from(req: &Value, d: &SamplerParams) -> SamplerParams {
         frequency_penalty: f("frequency_penalty", d.frequency_penalty),
         repetition_penalty: f("repetition_penalty", d.repetition_penalty),
         penalty_last_n: req.get("repeat_last_n").and_then(|x| x.as_u64()).map(|x| x as usize).unwrap_or(d.penalty_last_n),
+        logit_bias: req
+            .get("logit_bias")
+            .and_then(|v| v.as_object())
+            .map(|m| m.iter().filter_map(|(k, v)| Some((k.parse::<u32>().ok()?, v.as_f64()? as f32))).collect())
+            .unwrap_or_default(),
         seed: req.get("seed").and_then(|x| x.as_u64()).unwrap_or_else(|| {
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0)
         }),
@@ -219,12 +243,28 @@ fn now() -> u64 {
 }
 
 /// Submit a job; returns the token receiver.
-fn submit(st: &AppState, prompt: Vec<u32>, params: SamplerParams, max_tokens: usize) -> Result<tmpsc::UnboundedReceiver<Result<u32, String>>, Response> {
+type StatsSlot = std::sync::Arc<std::sync::Mutex<Option<JobStats>>>;
+
+fn submit(st: &AppState, prompt: Vec<u32>, params: SamplerParams, max_tokens: usize)
+          -> Result<(tmpsc::UnboundedReceiver<Result<u32, String>>, StatsSlot), Response> {
     let (tx, rx) = tmpsc::unbounded_channel();
     let turn_start = st.tok.token_id("<|im_start|>").and_then(|im| prompt.iter().rposition(|&t| t == im));
-    let job = Job { prompt, params, max_tokens, stop_ids: st.eos_ids.clone(), turn_start, out: tx };
+    let stats: StatsSlot = Default::default();
+    let job = Job { prompt, params, max_tokens, stop_ids: st.eos_ids.clone(), turn_start, out: tx, stats: stats.clone() };
     st.jobs.lock().unwrap().send(job).map_err(|_| err(StatusCode::SERVICE_UNAVAILABLE, "engine worker stopped"))?;
-    Ok(rx)
+    Ok((rx, stats))
+}
+
+/// llama.cpp-style timings object (the owner's W1-W5 harness reads it).
+fn timings_json(s: &Option<JobStats>) -> Value {
+    match s {
+        Some(s) => json!({
+            "prompt_n": s.prompt_tokens - s.reused_tokens, "prompt_ms": s.prompt_ms, "cache_n": s.reused_tokens,
+            "predicted_n": s.generated, "predicted_ms": s.predicted_ms,
+            "draft_n": s.draft_n, "draft_n_accepted": s.draft_accepted,
+        }),
+        None => Value::Null,
+    }
 }
 
 /// Incremental detokenizer: decodes the whole generated sequence and returns the new complete text.
@@ -252,7 +292,8 @@ async fn chat(State(st): State<Arc<AppState>>, Json(req): Json<Value>) -> Respon
     let tools = req.get("tools").filter(|t| t.as_array().is_some_and(|a| !a.is_empty()));
     let mut kwargs = req.get("chat_template_kwargs").and_then(|v| v.as_object()).cloned().unwrap_or_default();
     if !kwargs.contains_key("enable_thinking") {
-        kwargs.insert("enable_thinking".into(), Value::Bool(st.default_thinking));
+        let effort_none = req.get("reasoning_effort").and_then(|v| v.as_str()) == Some("none");
+        kwargs.insert("enable_thinking".into(), Value::Bool(st.default_thinking && !effort_none));
     }
     let prompt_text = match st.tpl.render(messages, tools, true, &kwargs) {
         Ok(t) => t,
@@ -268,7 +309,7 @@ async fn chat(State(st): State<Arc<AppState>>, Json(req): Json<Value>) -> Respon
     let max_tokens = req.get("max_completion_tokens").or_else(|| req.get("max_tokens")).and_then(|x| x.as_u64()).map(|x| x as usize).unwrap_or(st.default_max_tokens);
     let stops = stop_strings(&req);
     let stream = req.get("stream").and_then(|x| x.as_bool()).unwrap_or(false);
-    let mut rx = match submit(&st, prompt, params, max_tokens) {
+    let (mut rx, stats) = match submit(&st, prompt, params, max_tokens) {
         Ok(r) => r,
         Err(r) => return r,
     };
@@ -349,8 +390,10 @@ async fn chat(State(st): State<Arc<AppState>>, Json(req): Json<Value>) -> Respon
             }
             let _ = etx.send(Ok(chunk(json!({}), Some(finish))));
             let usage = json!({"prompt_tokens": n_prompt, "completion_tokens": n_gen, "total_tokens": n_prompt + n_gen});
+            let timings = timings_json(&stats.lock().unwrap());
             let _ = etx.send(Ok(SseEvent::default().data(
-                json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [], "usage": usage}).to_string(),
+                json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [], "usage": usage,
+                       "timings": timings}).to_string(),
             )));
             let _ = etx.send(Ok(SseEvent::default().data("[DONE]")));
         });
@@ -397,10 +440,12 @@ async fn chat(State(st): State<Arc<AppState>>, Json(req): Json<Value>) -> Respon
         msg["tool_calls"] = Value::Array(calls);
         finish = "tool_calls";
     }
+    let timings = timings_json(&stats.lock().unwrap());
     Json(json!({
         "id": id, "object": "chat.completion", "created": created, "model": model,
         "choices": [{"index": 0, "message": msg, "finish_reason": finish}],
-        "usage": {"prompt_tokens": n_prompt, "completion_tokens": ids.len(), "total_tokens": n_prompt + ids.len()}
+        "usage": {"prompt_tokens": n_prompt, "completion_tokens": ids.len(), "total_tokens": n_prompt + ids.len()},
+        "timings": timings
     }))
     .into_response()
 }
@@ -415,7 +460,7 @@ async fn completions(State(st): State<Arc<AppState>>, Json(req): Json<Value>) ->
     let params = params_from(&req, &st.defaults);
     let max_tokens = req.get("max_tokens").and_then(|x| x.as_u64()).map(|x| x as usize).unwrap_or(16);
     let stops = stop_strings(&req);
-    let mut rx = match submit(&st, prompt, params, max_tokens) {
+    let (mut rx, stats) = match submit(&st, prompt, params, max_tokens) {
         Ok(r) => r,
         Err(r) => return r,
     };
@@ -435,7 +480,8 @@ async fn completions(State(st): State<Arc<AppState>>, Json(req): Json<Value>) ->
     Json(json!({
         "id": format!("cmpl-{:x}", rand_id()), "object": "text_completion", "created": now(), "model": st.model_name,
         "choices": [{"index": 0, "text": text, "finish_reason": finish}],
-        "usage": {"prompt_tokens": n_prompt, "completion_tokens": ids.len(), "total_tokens": n_prompt + ids.len()}
+        "usage": {"prompt_tokens": n_prompt, "completion_tokens": ids.len(), "total_tokens": n_prompt + ids.len()},
+        "timings": timings_json(&stats.lock().unwrap())
     }))
     .into_response()
 }
@@ -485,7 +531,7 @@ mod tests {
         let mut b = Count { toks: vec![], vocab: 100 };
         let greedy = SamplerParams { temperature: 0.0, ..Default::default() };
         let (tx, mut rx) = tmpsc::unbounded_channel();
-        let job = Job { prompt: vec![1, 2, 3], params: greedy.clone(), max_tokens: 10, stop_ids: vec![7], turn_start: None, out: tx };
+        let job = Job { prompt: vec![1, 2, 3], params: greedy.clone(), max_tokens: 10, stop_ids: vec![7], turn_start: None, out: tx, stats: Default::default() };
         let s = run_job(&mut b, &job).unwrap();
         let mut got = vec![];
         while let Ok(Ok(t)) = rx.try_recv() {
@@ -495,7 +541,7 @@ mod tests {
         assert_eq!(s.reused_tokens, 0);
         // Next prompt extends what was consumed (1,2,3 + generated 4,5,6 stepped): reuse it.
         let (tx, _rx) = tmpsc::unbounded_channel();
-        let job = Job { prompt: vec![1, 2, 3, 4, 5, 6, 50], params: greedy, max_tokens: 2, stop_ids: vec![], turn_start: None, out: tx };
+        let job = Job { prompt: vec![1, 2, 3, 4, 5, 6, 50], params: greedy, max_tokens: 2, stop_ids: vec![], turn_start: None, out: tx, stats: Default::default() };
         let s = run_job(&mut b, &job).unwrap();
         assert_eq!(s.reused_tokens, 6);
     }

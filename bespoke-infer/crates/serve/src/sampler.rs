@@ -14,6 +14,8 @@ pub struct SamplerParams {
     /// How many recent tokens the penalties look at (0: all generated tokens).
     pub penalty_last_n: usize,
     pub seed: u64,
+    /// OpenAI logit_bias: added to the logit of each listed token id before sampling.
+    pub logit_bias: Vec<(u32, f32)>,
 }
 
 impl Default for SamplerParams {
@@ -29,6 +31,7 @@ impl Default for SamplerParams {
             repetition_penalty: 1.0,
             penalty_last_n: 64,
             seed: 0,
+            logit_bias: vec![],
         }
     }
 }
@@ -76,6 +79,14 @@ fn top_k_ids(l: &[f32], k: usize) -> Vec<u32> {
 pub fn sample(logits: &[f32], p: &SamplerParams, history: &[u32], pos: u64) -> u32 {
     // Penalties over the recent window (the logits are copied only when one applies).
     let mut l: std::borrow::Cow<[f32]> = std::borrow::Cow::Borrowed(logits);
+    if !p.logit_bias.is_empty() {
+        let l = l.to_mut();
+        for &(t, b) in &p.logit_bias {
+            if let Some(v) = l.get_mut(t as usize) {
+                *v += b;
+            }
+        }
+    }
     let win = if p.penalty_last_n == 0 { history } else { &history[history.len().saturating_sub(p.penalty_last_n)..] };
     if !win.is_empty() && (p.presence_penalty != 0.0 || p.frequency_penalty != 0.0 || p.repetition_penalty != 1.0) {
         let l = l.to_mut();
