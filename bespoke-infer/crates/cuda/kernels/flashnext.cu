@@ -3123,41 +3123,45 @@ __device__ __forceinline__ void gemv11_body(const Exl3Desc& d, const uint2* __re
             if (has_row) xv[i] = xbj[((size_t) kq * T + g) * 4 + q];
         }
     }
-    for (; kt < kt1; kt += 4)
+    // Unrolled by the ring depth: slot u is consumed, then refilled with the tile PD*4 ahead (no register moves).
+    for (; kt < kt1; kt += 4 * PD)
     {
-        uint32_t w0 = b0[0], w1 = b1[0];
-        uint2 xc = xv[0];
 #pragma unroll
-        for (int i = 0; i < PD - 1; ++i) { b0[i] = b0[i + 1]; b1[i] = b1[i + 1]; xv[i] = xv[i + 1]; }
-        int kn = kt + PD * 4;
-        b0[PD - 1] = 0u; b1[PD - 1] = 0u; xv[PD - 1] = make_uint2(0u, 0u);
-        if (kn < kt1)
+        for (int u = 0; u < PD; ++u)
         {
-            const uint32_t* tp = base + ((size_t) kn * tiles_n + nt) * nwords;
-            b0[PD - 1] = lane < nwords ? tp[lane] : 0u;
-            if (nwords > 32) b1[PD - 1] = lane + 32 < nwords ? tp[lane + 32] : 0u;
-            if (has_row) xv[PD - 1] = xbj[((size_t) kn * T + g) * 4 + q];
+            int kc = kt + 4 * u;
+            if (kc >= kt1) break;
+            uint32_t w0 = b0[u], w1 = b1[u];
+            uint2 xc = xv[u];
+            int kn = kc + PD * 4;
+            if (kn < kt1)
+            {
+                const uint32_t* tp = base + ((size_t) kn * tiles_n + nt) * nwords;
+                b0[u] = lane < nwords ? tp[lane] : 0u;
+                if (nwords > 32) b1[u] = lane + 32 < nwords ? tp[lane + 32] : 0u;
+                if (has_row) xv[u] = xbj[((size_t) kn * T + g) * 4 + q];
+            }
+            uint32_t A, B, C;
+            if (nwords > 32)
+            {
+                uint32_t a0 = __shfl_sync(0xffffffff, w0, wi0 & 31), a1 = __shfl_sync(0xffffffff, w1, wi0 & 31);
+                uint32_t bb0 = __shfl_sync(0xffffffff, w0, wi1 & 31), bb1 = __shfl_sync(0xffffffff, w1, wi1 & 31);
+                uint32_t c0 = __shfl_sync(0xffffffff, w0, wi2 & 31), c1 = __shfl_sync(0xffffffff, w1, wi2 & 31);
+                A = wi0 >= 32 ? a1 : a0; B = wi1 >= 32 ? bb1 : bb0; C = wi2 >= 32 ? c1 : c0;
+            }
+            else
+            {
+                A = __shfl_sync(0xffffffff, w0, wi0);
+                B = __shfl_sync(0xffffffff, w0, wi1);
+                C = __shfl_sync(0xffffffff, w0, wi2);
+            }
+            uint32_t D = __funnelshift_l(B, A, st0), E = __funnelshift_l(C, B, st0), F = C << st0;
+            half2 d01 = decode_mul1_2(win16<rel_bit(0, KA, HALF)>(D, E, F), win16<rel_bit(1, KA, HALF)>(D, E, F));
+            half2 d23 = decode_mul1_2(win16<rel_bit(2, KA, HALF)>(D, E, F), win16<rel_bit(3, KA, HALF)>(D, E, F));
+            half2 d45 = decode_mul1_2(win16<rel_bit(4, KA, HALF)>(D, E, F), win16<rel_bit(5, KA, HALF)>(D, E, F));
+            half2 d67 = decode_mul1_2(win16<rel_bit(6, KA, HALF)>(D, E, F), win16<rel_bit(7, KA, HALF)>(D, E, F));
+            mma16816(c, h2u(d01), h2u(d45), h2u(d23), h2u(d67), xc.x, xc.y);
         }
-        uint32_t A, B, C;
-        if (nwords > 32)
-        {
-            uint32_t a0 = __shfl_sync(0xffffffff, w0, wi0 & 31), a1 = __shfl_sync(0xffffffff, w1, wi0 & 31);
-            uint32_t bb0 = __shfl_sync(0xffffffff, w0, wi1 & 31), bb1 = __shfl_sync(0xffffffff, w1, wi1 & 31);
-            uint32_t c0 = __shfl_sync(0xffffffff, w0, wi2 & 31), c1 = __shfl_sync(0xffffffff, w1, wi2 & 31);
-            A = wi0 >= 32 ? a1 : a0; B = wi1 >= 32 ? bb1 : bb0; C = wi2 >= 32 ? c1 : c0;
-        }
-        else
-        {
-            A = __shfl_sync(0xffffffff, w0, wi0);
-            B = __shfl_sync(0xffffffff, w0, wi1);
-            C = __shfl_sync(0xffffffff, w0, wi2);
-        }
-        uint32_t D = __funnelshift_l(B, A, st0), E = __funnelshift_l(C, B, st0), F = C << st0;
-        half2 d01 = decode_mul1_2(win16<rel_bit(0, KA, HALF)>(D, E, F), win16<rel_bit(1, KA, HALF)>(D, E, F));
-        half2 d23 = decode_mul1_2(win16<rel_bit(2, KA, HALF)>(D, E, F), win16<rel_bit(3, KA, HALF)>(D, E, F));
-        half2 d45 = decode_mul1_2(win16<rel_bit(4, KA, HALF)>(D, E, F), win16<rel_bit(5, KA, HALF)>(D, E, F));
-        half2 d67 = decode_mul1_2(win16<rel_bit(6, KA, HALF)>(D, E, F), win16<rel_bit(7, KA, HALF)>(D, E, F));
-        mma16816(c, h2u(d01), h2u(d45), h2u(d23), h2u(d67), xc.x, xc.y);
     }
     red[warp][2 * q][g] = c[0];
     red[warp][2 * q + 1][g] = c[1];
