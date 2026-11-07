@@ -14,6 +14,15 @@
   - Sage CPU reference matches JunkInfer's served Sage (94/94 greedy, top-20 KL ≤ 7e-4).
   - JunkInfer on aux1 (2× RX 580, TP2): 65–70 t/s with MTP. That's the aux1 bar, and aux1 comes before cherry's gate. Cherry's bar (2× tuned llama.cpp with hot experts + q8 KV) is **not measured yet** (see Requests).
 
+## Gap to the Strata target (honest read)
+
+The owner's re-baseline of Strata on the official model is in (`vene:/mnt/chonker/projects/backends-ab/gsq-run-1`, 2026-11-06): W1 decode ~88–93 t/s (MTP drafting, ~88 % acceptance), prefill ~1,130–1,260 t/s at 4–8k tokens (earlier campaigns reach ~1,500–1,850 t/s at 32–64k). The goal is +20 % on every row.
+
+Bespoke on vene today: **decode ~40 t/s (no MTP), prefill ~250 t/s on 2k tokens.** That is ~2.7× short on decode and ~5× short on prefill. Not impossible — Strata proves the hardware does it — but it needs three large pieces, in this order:
+1. **Layer-major prefill:** all experts (51 GB) currently cross PCIe once per 1,024-token micro-batch (~2 s each). Per layer over the whole prompt, they cross once per prompt; that is how Strata's prefill rises with depth.
+2. **MTP speculative decoding** (the model's own head; Strata gets ~2.2× from it).
+3. Decode kernel efficiency (dense GEMV, fusion) for the base rate.
+
 ## Latest numbers
 
 - **Decode 39.4 t/s** on the 1,025-token held-out case (36.4 on short cases), fidelity vs BF16 unchanged (KL 0.1157, better than the 3.05 bpw quant's 0.155 on the same case). cuda LOG L-004.
