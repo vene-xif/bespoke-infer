@@ -61,6 +61,21 @@ enum Cmd {
         #[arg(long, default_value_t = 1 << 20)]
         expert_mib: usize,
     },
+    /// Render a chat request (OpenAI JSON: messages, tools, chat_template_kwargs) with the model's template; print the
+    /// prompt text and token ids as JSON.
+    Render {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        request: PathBuf,
+    },
+    /// Tokenize a text file with the model's tokenizer; print the ids as JSON.
+    Tokenize {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        text: PathBuf,
+    },
     /// List the n-gram table rows the given cases need (for tools/fetch_ngram_rows.py).
     NgramRows {
         #[arg(long)]
@@ -122,6 +137,21 @@ fn main() -> Result<()> {
         Cmd::CudaCheck { model, tensors } => cuda_check(model, tensors),
         #[cfg(feature = "cuda")]
         Cmd::GpuForward { model, ngram, inputs, cases, out, expert_mib } => gpu_forward(model, ngram, inputs, cases, out, expert_mib),
+        Cmd::Tokenize { model, text } => {
+            let tok = bespoke_serve::text::Tokenizer::open(&model)?;
+            println!("{}", serde_json::to_string(&tok.encode(&std::fs::read_to_string(&text)?)?)?);
+            Ok(())
+        }
+        Cmd::Render { model, request } => {
+            let req: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&request)?)?;
+            let tpl = bespoke_serve::text::ChatTemplate::open(&model, None)?;
+            let tok = bespoke_serve::text::Tokenizer::open(&model)?;
+            let kwargs = req.get("chat_template_kwargs").and_then(|v| v.as_object()).cloned().unwrap_or_default();
+            let text = tpl.render(&req["messages"], req.get("tools"), true, &kwargs)?;
+            let ids = tok.encode(&text)?;
+            println!("{}", serde_json::to_string(&json!({"text": text, "ids": ids}))?);
+            Ok(())
+        }
         Cmd::NgramRows { model, ngram, inputs, cases } => {
             let cfg = bespoke_model::flashnext::Config::load(&model)?;
             let table = bespoke_model::flashnext::NgramTable::open(&ngram)?;

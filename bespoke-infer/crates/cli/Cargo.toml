@@ -12,6 +12,7 @@ bespoke-exl3 = { path = "../exl3" }
 half.workspace = true
 bespoke-model = { path = "../model" }
 bespoke-oracle = { path = "../oracle" }
+bespoke-serve = { path = "../serve" }
 clap.workspace = true
 serde_json.workspace = true
 

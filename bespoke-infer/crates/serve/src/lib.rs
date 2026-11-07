@@ -1,0 +1,16 @@
+//! Serving layer of Bespoke-Infer: text (tokenizer, chat template), output parsing (reasoning, tool calls), sampling,
+//! and the OpenAI-compatible server (DESIGN §7). Backend-independent: engines plug in through [`Backend`].
+
+pub mod parse;
+pub mod sampler;
+pub mod text;
+
+/// What the server needs from an inference engine: one sequence, token by token (M0).
+pub trait Backend {
+    /// Forget the sequence.
+    fn reset(&mut self) -> anyhow::Result<()>;
+    /// Consume `token` at the next position; return logits for the following position.
+    fn step(&mut self, token: u32) -> anyhow::Result<Vec<f32>>;
+    /// Tokens consumed so far (the cached prefix).
+    fn tokens(&self) -> &[u32];
+}
