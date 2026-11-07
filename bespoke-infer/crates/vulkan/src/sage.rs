@@ -134,7 +134,7 @@ impl<'a> SageEngine<'a> {
         let p = |name: &'static str, spv: &[u8], push: u32| vk.pipe(name, spv, push, SG);
         let pipes = Pipes {
             rot_in: p("rot_in", spirv::EXL3_ROT_IN, 32)?,
-            gemv: p("gemv", spirv::EXL3_GEMV, 40)?,
+            gemv: p("gemv", spirv::EXL3_GEMV3, 40)?,
             rot_out: p("rot_out", spirv::EXL3_ROT_OUT, 40)?,
             rmsnorm: p("rmsnorm", spirv::RMSNORM, 48)?,
             dense: p("dense", spirv::DENSE_GEMV, 32)?,

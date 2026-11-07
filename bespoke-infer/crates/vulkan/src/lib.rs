@@ -6,6 +6,7 @@ use ash::vk;
 use std::ffi::CStr;
 
 pub mod rt;
+pub mod bench;
 pub mod sage;
 
 pub mod spirv {

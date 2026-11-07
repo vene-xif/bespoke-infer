@@ -165,6 +165,21 @@ enum Cmd {
         #[arg(long, default_value_t = 8192)]
         ctx: usize,
     },
+    /// EXL3 gemv shader variants on real tensors (Vulkan).
+    #[cfg(feature = "vulkan")]
+    VkBench {
+        #[arg(long)]
+        model: PathBuf,
+        /// Batches: tensor prefixes joined by '+', batches separated by spaces.
+        #[arg(long, num_args = 1..)]
+        batch: Vec<String>,
+        #[arg(long, default_value_t = 50)]
+        iters: usize,
+        #[arg(long, value_delimiter = ',')]
+        variants: Vec<String>,
+        #[arg(long, default_value = "6900")]
+        device: String,
+    },
     /// EXL3 tools.
     Exl3 {
         #[command(subcommand)]
@@ -211,6 +226,15 @@ enum Eval {
 fn main() -> Result<()> {
     match Cli::parse().cmd {
         Cmd::Exl3 { what: Exl3::Compare { a, b, tensor } } => exl3_compare(a, b, tensor),
+        #[cfg(feature = "vulkan")]
+        Cmd::VkBench { model, batch, iters, variants, device } => {
+            let ck = bespoke_model::Checkpoint::open(&model)?;
+            if batch.first().is_some_and(|b| b == "overhead") {
+                return bespoke_vulkan::bench::overhead(&device);
+            }
+            let b: Vec<Vec<String>> = batch.iter().map(|s| s.split('+').map(String::from).collect()).collect();
+            bespoke_vulkan::bench::run(&ck, &device, &b, iters, &variants)
+        }
         #[cfg(feature = "vulkan")]
         Cmd::VkGen { model, prompts, tokens, out, device, expert_vram_gb, expert_counts, ctx } => {
             vk_gen(model, prompts, tokens, out, device, expert_vram_gb, expert_counts, ctx)
@@ -490,6 +514,15 @@ fn vk_gen(
     let med = all_times[all_times.len() / 2];
     let sel: u64 = eng.route_counts.iter().flatten().sum();
     eprintln!("[vk gen] all: decode median {:.2} ms ({:.1} t/s); VRAM hit rate {:.4}", med * 1e3, 1.0 / med, eng.route_hits as f64 / sel.max(1) as f64);
+    let prof = eng.profile();
+    if !prof.is_empty() {
+        let steps = eng.route_counts.iter().flatten().sum::<u64>() as f64 / (cfg.num_experts_per_tok * cfg.num_hidden_layers) as f64;
+        let tot: f64 = prof.iter().map(|p| p.1).sum();
+        eprintln!("[vk gen] GPU {:.2} ms/token (all steps incl. prompt):", tot / steps);
+        for (n, ms, c) in &prof {
+            eprintln!("    {n:14} {:7.3} ms/token  {:5.1}%  {:6.1} calls/token", ms / steps, 100.0 * ms / tot, *c as f64 / steps);
+        }
+    }
     std::fs::write(
         out.join("route-counts.json"),
         serde_json::to_string(&json!({"tokens": sel / (cfg.num_experts_per_tok * cfg.num_hidden_layers) as u64, "counts": eng.route_counts}))?,
