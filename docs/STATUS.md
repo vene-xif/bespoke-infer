@@ -7,6 +7,8 @@
 
 ## Now
 
+- **Written, waiting for VENE to test:** batched prefill engine (`crates/cuda/src/prefill.rs`, `kernels/prefill.cu`: WMMA EXL3 + dense GEMMs, GDN scan, batched attention with per-query QSA selection, grouped MoE with staged experts); OpenAI server (`crates/serve`: chat completions with streaming / `reasoning_content` / XML tool calls, completions, models, prefix reuse) and `bespoke serve`. Verified offline: chat template byte-identical to HF jinja2 on 4 cases, tokenizer identical to published ids (serve LOG L-001), parser/sampler/server unit tests.
+
 Design interview finished. M0 plan written (`docs/M0-PLAN.md`). Steps 1–2: Rust workspace, oracle verified, `cargo deny` licence check in place, EXL3 CPU decoder + checkpoint loader verified. Tune / held-out split fixed (`bespoke-infer/oracle-sets/flash-next.json`). The full reference set + XeStrata candidates (~127 GB) are downloading to `vene:/mnt/chonker/bespoke-data/refs/flash-next` in the background.
 
 ## Latest numbers
