@@ -403,3 +403,30 @@ None.
 Tooling: BESPOKE_PROF=ev — event-timed phases without synchronizing (`mark_ev` usable from `&self` code);
 gpu-depth `--rows T` (decode in T-token step_multi2 chunks = all-accepted verify cost), probe `gemv alone`
 timing, BESPOKE_STAGE_SKIP=1 (timing only).
+
+## L-025 · Tensor-core GEMV (v11), expert-cache clock fix, small kernels
+
+- **Date:** 2026-11-07
+- **GEMV v11:** `rot_in_xb` writes the rotated input straight into the mma B-fragment layout (half); `batch_gemv11`
+  decodes each 16×16 tile as the A fragment and issues one `mma.m16n8k16` for up to 8 rows (f32 accumulation).
+  Used for every EXL3 GEMV: single-row lin / MoE, `lin_rows`, dedup MoE — so a verify row and a single step run the
+  same arithmetic (speculative output identical to plain greedy, 256/256 on 6 cases). Probe (gemv alone): q_proj
+  v9 47.2 → v11 43.5 µs at T = 1, 44.3 at T = 4, 45.1 at T = 8 (v9-rows T = 4: 73 µs); lm_head 884 → 870 (T = 1),
+  962 (T = 8). KL vs BF16 on 7 short cases 0.0887 → 0.0870 (f32 accumulation).
+  Dead ends on the way: v10 (x staged in shared memory: T rows × 5 KB per block cut occupancy), v10g (B fragments
+  from f32 x through L1: x traffic ~ weight traffic at T = 8), unrolling the k-loop by the ring depth (slower),
+  MoE-only k-splits 2 / 4 (slower).
+- **Expert cache decay clock (bug):** the decayed-frequency scores used the sequence position as their clock. It
+  resets with every prompt (and jumps by T on verify steps, skipping renormalizations), so after a new prompt every
+  resident looked (1/d)^Δ times more valuable than any newcomer and admissions froze. Fresh short-prompt
+  generations ran at 51–58 % hits. Now a monotonic clock (+1 per update). Same 3 cases: hits 84–86 % at d = 0.98;
+  decay re-tuned: 0.995 / 0.998 / 0.9995 → 87–89 / 87–89 / 84–88 %, plain 52.6 / 52.8 / 50.4 t/s (0.98: 49.7, before
+  the fix 34.8). Long design text: 0.998 best too (17.3 vs 17.7 ms at depth 3,000). Default decay 0.997.
+- **Small kernels (bit-identical):** `moe_mid` (gate / up rot_out + swiglu + down rot_in in one kernel),
+  `route_topk2` (per-warp top-k + one warp merge, no block barriers per round: 12 → ~3 µs), float4 x fill and a
+  4-deep tile prefetch ring in v9. HC RMSNorm at 1024 threads per stream on every path (changes rounding: T = 1, rows
+  and prefill all use the same order).
+- **Result:** gpu-depth design_4096 depth 3,000: 17.6 → 16.2 ms/token (T = 1), verify T = 4 50.8 → 35.2 ms per call.
+  nsys (graph node trace, now usable: `BESPOKE_CUPROF=1` + `--capture-range=cudaProfilerApi`): per token 8.9 ms in
+  EXL3 GEMVs, of which the 3.5-bit expert GEMVs are 4.4 ms at ~260–400 GB/s (dense shapes 600–770 GB/s).
+- **Verdict:** ADOPTED (BESPOKE_GEMV=4/9 keep the old kernels, BESPOKE_MID_FUSE=0, BESPOKE_ROUTE=1).
