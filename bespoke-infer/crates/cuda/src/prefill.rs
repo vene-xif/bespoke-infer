@@ -14,6 +14,7 @@ pub struct PrefillKernels {
     rot_out: CudaFunction,
     gemm: CudaFunction,
     dense: CudaFunction,
+    dense_f32: CudaFunction,
     hc_mix: CudaFunction,
     hc_inject: CudaFunction,
     conv4: CudaFunction,
@@ -46,6 +47,7 @@ impl PrefillKernels {
             rot_out: f("rot_rows_out")?,
             gemm: f("exl3_gemm")?,
             dense: f("dense_gemm")?,
+            dense_f32: f("dense_gemm_f32")?,
             hc_mix: f("hc_mix_rows")?,
             hc_inject: f("hc_inject_rows")?,
             conv4: f("conv4_seq")?,
@@ -134,9 +136,11 @@ impl<'a> Engine<'a> {
         let (out, inp) = (w.shape[0], w.shape.iter().skip(1).product::<usize>());
         let mut y = tmp::<f32>(&s, t * out)?;
         let (ti, oi, ii) = (t as i32, out as i32, inp as i32);
-        let mut b = s.launch_builder(&pk.dense);
+        // f32 activations (CUDA cores) by default; BESPOKE_PF_DENSE=f16 for the tensor-core version.
+        let f16 = std::env::var("BESPOKE_PF_DENSE").is_ok_and(|v| v == "f16");
+        let mut b = s.launch_builder(if f16 { &pk.dense } else { &pk.dense_f32 });
         b.arg(&w.data).arg(x).arg(&mut y).arg(&ti).arg(&oi).arg(&ii);
-        unsafe { b.launch(g2(out.div_ceil(64), t.div_ceil(64), 128, 0))? };
+        unsafe { b.launch(g2(out.div_ceil(64), t.div_ceil(64), if f16 { 128 } else { 256 }, 0))? };
         Ok(y)
     }
 

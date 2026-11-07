@@ -818,3 +818,44 @@ extern "C" __global__ void ple_conv_seq(const float* __restrict__ gvn, const flo
     }
     for (int i = 0; i < HL; ++i) hist[(size_t) c * HL + i] = hs[i];
 }
+// Dense f16-weight GEMM with f32 activations on CUDA cores (precision for the hyper-connection mixes, whose
+// activations lose too much when rounded to f16): y[T, out] = x[T, in] . W^T. Block 16x16 threads, 64x64 tile,
+// 4x4 outputs per thread.
+extern "C" __global__ void dense_gemm_f32(const half* __restrict__ w, const float* __restrict__ x, float* __restrict__ y, int T, int out, int in)
+{
+    __shared__ float sX[64][17];
+    __shared__ float sW[64][17];
+    int tx = threadIdx.x & 15, ty = threadIdx.x >> 4;
+    int n0 = blockIdx.x * 64, m0 = blockIdx.y * 64;
+    float acc[4][4] = {};
+    for (int k0 = 0; k0 < in; k0 += 16)
+    {
+        for (int i = threadIdx.x; i < 64 * 16; i += 256)
+        {
+            int r = i / 16, c = i % 16;
+            sX[r][c] = (m0 + r < T && k0 + c < in) ? x[(size_t) (m0 + r) * in + k0 + c] : 0.f;
+            sW[r][c] = (n0 + r < out && k0 + c < in) ? __half2float(w[(size_t) (n0 + r) * in + k0 + c]) : 0.f;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < 16; ++kk)
+        {
+            float a[4], b[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) { a[i] = sX[ty * 4 + i][kk]; b[i] = sW[tx * 4 + i][kk]; }
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) acc[i][j] += a[i] * b[j];
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+        {
+            int r = m0 + ty * 4 + i, c = n0 + tx * 4 + j;
+            if (r < T && c < out) y[(size_t) r * out + c] = acc[i][j];
+        }
+}
