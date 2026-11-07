@@ -1137,6 +1137,11 @@ impl<'a> Engine<'a> {
         (if Self::fuse_rot() { sp.min((k / 128).max(1)) } else { sp }) as i32
     }
 
+    /// Expert GEMV k-splits override (experiment): BESPOKE_MOE_SPLITS.
+    fn moe_splits() -> Option<i32> {
+        std::env::var("BESPOKE_MOE_SPLITS").ok().and_then(|v| v.parse().ok())
+    }
+
     /// MoE middle fused (gate / up rot_out + swiglu + down rot_in; v11 only). BESPOKE_MID_FUSE=0 off.
     fn mid_fuse() -> bool {
         std::env::var("BESPOKE_MID_FUSE").as_deref() != Ok("0")
@@ -1986,8 +1991,8 @@ impl<'a> Engine<'a> {
         let mut ar = tmp::<f32>(&s, u * t * inter)?;
         let mut yd = tmp::<f32>(&s, u * t * h)?;
         // The single-row path's split choice (identical per-row arithmetic).
-        let gsplits = self.exl3_splits(2 * (nr + 1), h, inter);
-        let dsplits = self.exl3_splits(nr + 1, inter, h);
+        let gsplits = Self::moe_splits().unwrap_or(self.exl3_splits(2 * (nr + 1), h, inter));
+        let dsplits = Self::moe_splits().unwrap_or(self.exl3_splits(nr + 1, inter, h));
         let mut gpart = tmp::<f32>(&s, 2 * u * t * gsplits as usize * inter)?;
         let mut dpart = tmp::<f32>(&s, u * t * dsplits as usize * h)?;
         let (ui, ii, ti, hi) = (u as i32, inter as i32, t as i32, h as i32);
@@ -2290,8 +2295,8 @@ impl<'a> Engine<'a> {
         let mut a = tmp::<f32>(&self.gpu.stream, ne * inter)?;
         let mut ar = tmp::<f32>(&self.gpu.stream, ne * inter)?;
         let mut yd = tmp::<f32>(&self.gpu.stream, ne * h)?;
-        let gsplits = self.exl3_splits(2 * ne, h, inter);
-        let dsplits = self.exl3_splits(ne, inter, h);
+        let gsplits = Self::moe_splits().unwrap_or(self.exl3_splits(2 * ne, h, inter));
+        let dsplits = Self::moe_splits().unwrap_or(self.exl3_splits(ne, inter, h));
         let mut gpart = tmp::<f32>(&self.gpu.stream, 2 * ne * gsplits as usize * inter)?;
         let mut dpart = tmp::<f32>(&self.gpu.stream, ne * dsplits as usize * h)?;
         // Phase 0 (ready experts + shared) runs while the misses are copied; phase 1 after the copy.
