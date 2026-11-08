@@ -712,11 +712,21 @@ fn main() -> Result<()> {
             eng.reset()?;
             let la = eng.prefill_ckpt(&toks, &rows, &at)?;
             let mid: Vec<Vec<u8>> = at.iter().map(|&a| eng.export_checkpoint(a)).collect::<Result<_>>()?;
+            // BESPOKE_CKPT_REF_LEN=L: the reference is a mid-pass checkpoint from a single L-token pass instead of a
+            // segmented prefill (isolates the capture from segmentation effects).
+            let ref_len: Option<usize> = std::env::var("BESPOKE_CKPT_REF_LEN").ok().and_then(|v| v.parse().ok());
             let mut all_ok = true;
             for (i, &a) in at.iter().enumerate() {
                 eng.reset()?;
-                eng.prefill(&toks[..a], &rows[..a])?;
-                eng.state_snapshot()?;
+                match ref_len {
+                    Some(lr) => {
+                        eng.prefill_ckpt(&toks[..lr], &rows[..lr], &[a])?;
+                    }
+                    None => {
+                        eng.prefill(&toks[..a], &rows[..a])?;
+                        eng.state_snapshot()?;
+                    }
+                }
                 let seg = eng.export_checkpoint(a)?;
                 let same = seg == mid[i];
                 let first = seg.iter().zip(&mid[i]).position(|(x, y)| x != y);
