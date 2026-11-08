@@ -140,6 +140,25 @@ Design source: plan-so-far sections A, C, D, E.
   switch; ledger toggle. Becomes a technique-library entry (MoE / memory residency) once measured. Reference
   implementation: https://github.com/rafid-dev/Strata-32GB branch `amd-rdna2-flashnext` (a Strata fork).
 
+### Phase 2 resumed (2026-11-08 evening, owner: autonomous until Strata +20 % on every row)
+
+Baseline (code_4097, 512 tokens, k = 2, `BESPOKE_PROF=ev gpu-spec-eval`): plain 46.3 t/s, speculative 58.0 t/s,
+2.42 tokens per round, **41.8 ms per round, GPU busy throughout** (41.9 ms GPU time). W1 target ≥ 107 t/s → a round of
+≤ ~22 ms at this acceptance. GPU ms per round: expert GEMVs in verify 14.2 (gate/up 6.8, down 4.0, rotations 2.3, mid
+1.1); DeltaNet mixer 6.1; attention projections 5.0; hyper-connections 3.5; attention core 4.2 (index 1.8, core 1.5,
+QSA 0.9); visible miss wait 2.1; routing / descriptors / setup 2.7; drafter ~1.3 GPU (5.2 ms wall).
+Order (biggest first, each: roofline % before / after, identity check, KL when numerics change):
+- [ ] **2.10 Verify expert GEMVs** (14.2 ms): bytes vs time per expert, occupancy for t = 3 rows, fuse rot_in / mid /
+  rot_out into the GEMVs, one launch per layer for all unique experts.
+- [ ] **2.11 Dense projections** (DeltaNet + attention, 11.1 ms incl. recurrence): roofline per projection; multi-row
+  EXL3 GEMV efficiency at t = 3.
+- [ ] **2.12 Hyper-connections** (3.5 ms): f16 bytes per round vs time; fusion.
+- [ ] **2.13 Attention core at depth** (4.2 ms at 4k; grows with depth).
+- [ ] **2.14 Small-kernel overhead** (routing, descriptors, setup, 2.7 ms): fuse / graph.
+- [ ] **2.15 Drafter wall time** (5.2 ms wall vs ~1.3 GPU: host sync between MTP calls).
+- [ ] 3.6b CPU tier serving A/B (v0g30-full, 26 GB fits beside the 51 GB store; RAM fix only for wider tiers) — after
+  2.10, since misses are mostly hidden behind compute today.
+
 ## Phase 3: quant kit (reusable tool) and tiers
 
 Design source: plan-so-far section F (decisions pinned 2026-11-08). The kit is a proper tool with a

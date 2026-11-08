@@ -423,3 +423,15 @@ Entry template:
   259 tokens (core `cancelled` 1, log `completed: false`); Monitor table and KPIs; Unload / Load. (The 0.8B model loops
   in long reasoning at medium effort; that's the model.)
 - The detailed UI design (settings editor from the bundles' settings schema, etc.) comes after the backend MVP (owner).
+
+## Phase 2 resumed · decode round breakdown · 2026-11-08 evening
+- Owner: work autonomously on the old engine until Strata +20 % on every row (memory note; WORKPLAN Phase 2 resumed).
+- Tooling: `gpu-spec-eval` prints GPU phases per round with `BESPOKE_PROF=ev` (commit 53a6225).
+- Measured (VENE, code_4097 4k prompt, 512 tokens, k = 2): plain 46.2 t/s, speculative 58.0 t/s, 0.71 acceptance, 41.8 ms
+  per round (verify 35.8, drafting 5.2 wall). GPU phase sums in WORKPLAN "Phase 2 resumed". Reading: GPU-bound;
+  expert GEMVs ~3× their bandwidth time; miss copies mostly hidden (2.1 ms visible). Reproduce: `BESPOKE_MTP=1
+  BESPOKE_PROF=ev target/release/bespoke gpu-spec-eval --model M/Qwen3.8-Flash-Next-exl3-3.68bpw_h6_ng8 --ngram
+  M/flash-next-ngram-bf16 --inputs refs/flash-next/corpus/all-cases.json --case code_4097 --prompt 4097 --n 512 --k 2
+  --pmin 0` (M = /mnt/barbara/bespoke/models). Output in `scratch/prof-spec.txt`.
+- CPU tier: v0g30-full (26 GB) fits beside the 51 GB store (as v0 did); the RAM fix is only needed for wider tiers.
+- Next: 2.10 verify expert GEMVs.

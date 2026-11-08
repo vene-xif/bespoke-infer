@@ -137,15 +137,11 @@ for misses (as Strata does). Status:
 
 ## 9. Machine state right now
 
-- **Current track (2026-11-08 evening): Phase S, new program shape.** DESIGN 1b–1b.3 pinned with the owner; skeleton
-  core (Qwen3.5-0.8B, Vulkan, cherry) bootstrapped: S.1–S.4 done (reference set, forward KL < 1e-6, generate, serve,
-  Pi passes), plus live-sequence reuse, batched prefill and tiled / split-K attention. Next: S.5 shell v0. See
-  WORKPLAN Phase S, WORKLOG, `docs/recipe/PLAYBOOK.md`.
-- **VENE:** idle. Full 48-layer CPU tier encoded (`cpu-tier/v0g30-full`), KL 0.0815 vs 0.0784 (top-1 equal). Bespoke
-  server stopped; Strata inactive. GPU free for the agent (owner).
-- **cherry:** no engine running (skeleton server stopped after tests). Reference set at
-  `/mnt/off/bespoke/refs/qwen35-0.8b`, refgen venv `/mnt/off/bespoke/refgen-venv`. The SDK Vulkan device now uses a
-  compute-only queue (a long submission on the gfx queue once reset the desktop's ring).
+- **Current track (owner, 2026-11-08 evening): VENE speed in the old engine, autonomously, until Strata +20 % on every
+  W1–W5 row** (WORKPLAN "Phase 2 resumed", items 2.10–2.15 + 3.6b). Baseline round breakdown in WORKLOG. Sage on
+  cherry (Phase S.7) is paused at the decisions sheet; skeleton core + shell v0 + web UI done (Phase S).
+- **VENE:** idle between runs; Bespoke server stopped; Strata inactive; GPU free for the agent.
+- **cherry:** `bespoke-shell` may be running (port 8088, owner testing the web UI); it starts / stops its own core.
 - Uncommitted changes: none.
 
-_Last updated: 2026-11-08 18:00 (skeleton core bootstrapped; full-tier KL in)._
+_Last updated: 2026-11-08 ~21:00._
