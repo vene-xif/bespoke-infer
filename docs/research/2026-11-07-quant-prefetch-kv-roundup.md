@@ -111,3 +111,35 @@ skipping and expert compression are **out** (owner's prior tests: too lossy).
 - Some speedup and expected-gain figures are internally inconsistent (e.g. "+2–5% hit rate" next
   to "+0.5–1% tok/s").
 - Several dates and venues look wrong; verify before citing.
+
+## 6. CPU expert tier: kernels and handoff (scouts, 2026-11-08)
+
+VENE: i5-12400F (6P/12T, AVX2 + AVX-VNNI, no AVX-512), 128 GB DDR4-3200 dual channel
+(51.2 GB/s theoretical, ~40–45 practical). One expert = 3 × 2560×640 ≈ 4.9M weights ≈ 2.5 MB at
+4 bits, so the bandwidth floor is ~55–65 µs per expert on all cores; scout estimate 60–80 µs (≈70%
+of peak).
+
+Kernels:
+- Design: 4–5-bit non-uniform codes (IQ4_NL-like), `_mm256_shuffle_epi8` 16-entry lookup to int8,
+  activations quantized to int8 (Q8_K-style), `_mm256_dpbusd_avx_epi32` (VNNI) dot products;
+  row-interleaved repacked layout (ik_llama.cpp `_R4`/`_R8`) so one activation load serves 4–8
+  rows; Hadamard rotation on the input for quality (the GPU kernel for the same format does the same).
+- Lookup-table methods (T-MAC, T-MAN, BitNet TL) only pay at ≤3 bits; not for this tier.
+- Bandwidth: custom spin thread pool pinned to cores, disjoint outputs per thread (no false
+  sharing), software prefetch, huge pages for the weight image. Small batches (verify T=3–5) read
+  the weights once for all rows, so the CPU looks best exactly there.
+- References: ik_llama.cpp discussion #164; KTransformers AVX2 backend; T-MAC (2407.00088).
+
+Handoff (GPU → CPU → GPU mid-layer, ~48× per token):
+- Avoid `cudaLaunchHostFunc` (~50 µs) and `cudaStreamSynchronize`.
+- GPU writes the activations into pinned mapped host memory, `__threadfence_system()`, then a flag.
+  A pinned CPU worker busy-polls (no sleep: C-state wake-up can be 100 µs+), computes, writes the
+  results and a done flag in host memory; the stream waits on it with `cuStreamWaitValue32`
+  (capturable in graphs via batch mem-op nodes; needs the device attribute for host-pointer
+  mem-ops).
+- Thread pinning with `pthread_setaffinity_np` (userspace, no system config).
+- KTransformers "expert deferral": a CPU expert's output is added one layer late, to hide CPU time.
+  This changes the maths (an approximation): out for the main model under quality first unless
+  measured negligible; fine to try in the drafter.
+- Scout errors: its per-token throughput maths ("16 µs/token", "330 t/s") is wrong; ignore.
+  Handoff latency figures (1–5 µs per flag) are unverified; measure on VENE.
