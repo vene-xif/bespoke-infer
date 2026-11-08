@@ -898,10 +898,11 @@ impl<'a> Engine<'a> {
         let ne = c.num_experts;
         let nl = c.num_hidden_layers;
         let mut max_missing = (0..nl).map(|l| (0..ne).filter(|&e| self.resid_host[l * ne + e] < 0).count()).max().unwrap_or(0);
-        // Reserve for what the pass still allocates (mixer micro-batches, MoE chunk buffers — bounded by the chunk row
-        // cap — and per-token MoE outputs / router logits): 450 MB + 16 KB per token.
+        // Reserve for what the pass still allocates (mixer micro-batches, MoE chunk buffers, per-token MoE outputs /
+        // router logits). Measured with BESPOKE_PF_MEM (pool off, 8k prompt): ~300 MB + ~59 KB per token (cuda LOG
+        // L-041); 320 MB + 64 KB per token. The old 450 MB + 16 KB per token ran a 16k-token pass out of memory.
         let reserve: usize = std::env::var("BESPOKE_PF_POOL_RESERVE_MIB").ok().and_then(|v| v.parse::<usize>().ok()).map(|m| m << 20)
-            .unwrap_or((450 << 20) + t * 16 * 1024);
+            .unwrap_or((320 << 20) + t * 64 * 1024);
         let pool_n = if t >= 1024 && std::env::var("BESPOKE_PF_POOL").as_deref() != Ok("0") {
             // Memory released by stream-ordered frees (e.g. the elastic slots just before this prefill) stays reserved
             // by the pool (and is reused by the pool allocation below): count it as available instead of trimming
