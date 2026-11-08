@@ -749,6 +749,28 @@ fn main() -> Result<()> {
             eng.reset()?;
             let lp = eng.prefill(&toks, &rows)?;
             println!("final logits vs plain prefill: {}", if la == lp { "IDENTICAL" } else { "DIFFERENT" });
+            // BESPOKE_CKPT_LOGITS=L: do the logits of positions < L depend on the pass length? (prefill_all over L tokens
+            // vs over all tokens, mean KL per position, no checkpoints involved)
+            if let Some(lr) = std::env::var("BESPOKE_CKPT_LOGITS").ok().and_then(|v| v.parse::<usize>().ok()) {
+                eng.reset()?;
+                let a = eng.prefill_all(&toks[..lr], &rows[..lr])?;
+                eng.reset()?;
+                let b = eng.prefill_all(&toks, &rows)?;
+                let kl = |p: &[f32], q: &[f32]| -> f64 {
+                    let lse = |x: &[f32]| { let m = x.iter().cloned().fold(f32::MIN, f32::max) as f64; m + x.iter().map(|&v| (v as f64 - m).exp()).sum::<f64>().ln() };
+                    let (lp, lq) = (lse(p), lse(q));
+                    p.iter().zip(q).map(|(&x, &y)| { let px = (x as f64 - lp).exp(); px * ((x as f64 - lp) - (y as f64 - lq)) }).sum()
+                };
+                let mut tot = 0.0;
+                let mut worst = (0usize, 0f64);
+                for i in 0..lr {
+                    let k = kl(&b[i], &a[i]);
+                    tot += k;
+                    if k > worst.1 { worst = (i, k); }
+                }
+                println!("logits of positions < {lr}: pass {lr} vs pass {}: mean KL {:.6}, worst {:.4} at {}; identical rows {}",
+                         toks.len(), tot / lr as f64, worst.1, worst.0, (0..lr).filter(|&i| a[i] == b[i]).count());
+            }
             println!("{}", if all_ok { "OK" } else { "MISMATCH" });
             Ok(())
         }
