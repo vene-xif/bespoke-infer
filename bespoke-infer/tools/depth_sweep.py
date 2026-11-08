@@ -34,10 +34,11 @@ def prepare(a):
     names = [c["name"] for c in w5["cases"]]
     for j in range(a.per_depth):
         for di, d in enumerate(depths):
-            k = (j + di * a.per_depth) % len(srcs)
+            k = (j * len(depths) + di) % len(srcs)
             if d > len(srcs[k]):
                 continue
-            text = tk.decode(srcs[k][:d])
+            # Odd passes cut from the end of the document, so a reused document never yields a shared prefix.
+            text = tk.decode(srcs[k][:d] if j % 2 == 0 else srcs[k][-d:])
             cases.append({"name": f"{names[k]}@{d}", "kind": "single", "depth": d,
                           "messages": [{"role": "user", "content": text + "\n\nSummarize the material above."}]})
     # Append cases: base conversation of depth D (from the first W5 case), one new user turn of A tokens.
