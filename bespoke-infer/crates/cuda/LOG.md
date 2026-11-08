@@ -795,3 +795,21 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   are a few µs per call inside graphs (latency-bound), unlike prefill's big row batches (L-048).
 - **Verdict:** REJECTED, code reverted. Reopen if: decode rotations are fused into neighbouring kernels (the launch /
   latency is the cost, not the barriers).
+
+## L-050 · Prefill: batched pool copies; 128-row EXL3 GEMM tiles — both REJECTED; undisturbed prefill timing
+
+- **Date:** 2026-11-08
+- **Measurement fix:** `BESPOKE_PF_TIME=1` synchronises after every layer's mixers and MoE, which stalls the GPU
+  between layers (~15 % on a 4k prefill). `BESPOKE_PF_TIME=total` times only the whole prefill. Undisturbed:
+  code_4097 ~3,090 ms (~1,330 t/s, was read as ~3,560 with per-layer syncs); c8k (8,194 tokens) ~5,450 ms
+  (~1,500 t/s). nsys of one undisturbed prefill (`BESPOKE_CUPROF_PREFILL=N`, `--capture-range=cudaProfilerApi`):
+  4k cold cache: span 3,028 ms, kernels 2,354, stall 648 (579 = MoE waiting on the expert pool: 54 GB streamed at
+  ~24 GB/s); 8k: span 5,217 ms, kernels 4,875 (93 % busy): per token dense EXL3 GEMM 111 µs, attention 104, grouped
+  expert GEMM 93, f16 dense GEMM 68, DeltaNet 41, rotations ~50, misc ~120.
+- **Tried, rejected:** (1) one `cuMemcpyBatchAsync_v2` per layer for the prefill pool instead of ~450
+  `cuMemcpyHtoDAsync` — identical output, no gain (the per-layer gap was the timing syncs, not copy issue);
+  (2) 128-token row tiles for `exl3_gemm2` / `exl3_gemm2_grouped` (decode each weight tile once per 128 tokens) —
+  bit-identical, but 8k prefill 5,450 → 5,700 ms (+4.6 %): doubled accumulators / half the blocks cost more latency
+  hiding than the halved decode saves. Prefill GEMMs are not decode-bound like decode GEMVs. Both reverted.
+- **Reopen if:** (2) with a different split (e.g. 2 warps per 16-column tile sharing the decode through shared
+  memory, keeping 64-row accumulators per warp).
