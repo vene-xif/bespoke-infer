@@ -176,6 +176,24 @@ the GPU-tier encoding (too expensive to reproduce on VENE).
 - [ ] **3.8 Drafter quant sweeps** (lossy allowed; oracle = accepted tokens/s): per-importance
   bits, aggressive formats, approximations for missing drafter experts.
 
+## Phase P: platform (scope added by the owner, 2026-11-08; DESIGN §1a)
+
+Not started; to be sequenced against Phases 2–3 (speed stays first order). Steps:
+
+- [ ] **P.1 Engine boundary.** Formalize the `Backend` trait as the one per-machine seam: everything an engine must
+  provide (step/verify/prefill, checkpoints, drafting, routing traces/stats hooks, metrics) vs everything the shared
+  backend provides. Make `bespoke strata-engine`-style integration and all serving features engine-independent (today
+  some are CUDA-only: strata-engine, prompt-cache export/import).
+- [ ] **P.2 Bespoke web UI with Strata parity**, served by Bespoke itself, working with any engine: chat (thinking,
+  tools, markdown/code/math), agent with approvals, monitor (speed, cache, VRAM), model/engine management, settings.
+  (Strata's app parity via the Strata engine protocol stays as a bridge on VENE.)
+- [ ] **P.3 Knowledge base** (`docs/kb/`): one entry per technique — mechanism, when it pays, measured results per
+  machine/model, pitfalls, implementation pointers (crate/module, reusable or not). Seed it from the module LOGs
+  (cuda L-001…, serve, cpu, quant) and the research roundups; every future LOG verdict adds or updates an entry.
+- [ ] **P.4 Reusable building blocks:** move what generalizes out of engine crates into shared crates (sampler,
+  prompt cache, grammar, CPU expert kernels, quant kit, n-gram/PLE readers, expert-cache policy), with the
+  engine-specific kernels as the only per-machine code.
+
 ## Phase 4: later
 
 - KV cache: per-layer layout search (RadianceMemory AutoQuant) with KVarN as a candidate; drafter

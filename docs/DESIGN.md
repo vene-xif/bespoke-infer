@@ -65,6 +65,19 @@ We make our own quants only if a genuinely strong technique requires it and need
 
 Footprint notes (weights only, before KV): Sage 1.5 35B-A3B at 4.0 bpw ≈ 17.5 GB, which exceeds both `cherry` (16 GB) and `aux1` (2× 8 GB), so MoE expert offload to CPU RAM is required on both. Qwen 3.8 27B at 3.0 bpw ≈ 10 GB fits `cherry` fully on-GPU.
 
+### 1a. Scope refinement (owner, 2026-11-08)
+
+- **Bespoke-Infer is a full, feature-complete backend except the model-inference core.** Everything around inference
+  is shared and engine-independent: OpenAI / llama.cpp APIs, chat templates, tool-call parsing, constrained decoding,
+  prompt / conversation caching, sampling, metrics, the oracle and benchmarks, the quant kit, and a **Strata-parity web
+  UI** (chat, agent, monitor, model management) that works with any Bespoke engine on any machine.
+- **The inference core is fully modular and per machine** (the `Backend` trait boundary today): it is the part that
+  gets rewritten for each (machine, model). The shared backend must make that rewrite as small as possible.
+- **Knowledge base:** every machine and setup taken through the optimization loop adds to a general, documented
+  base of techniques (what it is, when it pays, measured results per machine, pitfalls, and reusable implementations
+  where they generalize), so no area already researched or built is redone from scratch. Goal: writing a new bespoke
+  inference engine should be as easy, cheap and fast as possible.
+
 ## 2. Core problem and principles
 
 The underlying problem is **moving targets**. The motivating case is hermes-agent: the user's machine, model and backend stayed the same, the harness kept changing upstream, and an unchanged model got worse over time (failing tool calls, odd behavior). Hand-maintaining per-machine, per-model backends would hit the same rot from the other side.

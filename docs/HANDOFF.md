@@ -111,6 +111,11 @@ for misses (as Strata does). Status:
    1.4 s, Hadamard rotations 1.8 s per 16k prompt (cuda L-042) — fuse rotations into GEMMs, faster attention.
 6. Quant kit remainder (WORKPLAN 3.3 HF calibration corpus builder, 3.6 allocator, 3.7 bundles, 3.8 drafter quant).
 
+7. **Scope added by the owner (2026-11-08, DESIGN §1a, WORKPLAN Phase P):** Bespoke = feature-complete shared
+   backend (APIs, caching, grammar, metrics, oracle, quant kit, **own Strata-parity web UI**) + a modular per-machine
+   inference core + a growing knowledge base (`docs/kb/`) so new engines reuse past research and code. Not started;
+   sequence it against the speed work and record the order in WORKPLAN.
+
 ## 8. Open items for the owner (also in STATUS)
 
 - Click through the Strata app once: load "bespoke-flashnext" (added `strata-bespoke-flashnext.json` + Control profile
