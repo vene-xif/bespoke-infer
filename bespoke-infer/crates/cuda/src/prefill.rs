@@ -40,6 +40,7 @@ pub struct PrefillKernels {
     ple_gate: CudaFunction,
     ple_conv: CudaFunction,
     combine_chunk: CudaFunction,
+    combine_csr: CudaFunction,
     add_shared: CudaFunction,
     /// EXL3 GEMM v2 (mma, weights decoded into fragments; flashnext module). BESPOKE_PF_GEMM=1: the old one.
     gemm2: Option<CudaFunction>,
@@ -55,6 +56,7 @@ impl PrefillKernels {
         // The GDN scan keeps a 128 x 128 f32 state (64 KiB) in shared memory.
         gdn.set_attribute(cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 65536)?;
         let (combine_chunk, add_shared) = (f("moe_combine_chunk")?, f("moe_add_shared")?);
+        let combine_csr = f("moe_combine_csr")?;
         let (gemm2, gemm2_g, dense3) = if std::env::var("BESPOKE_PF_GEMM").as_deref() == Ok("1") {
             (None, None, None)
         } else {
@@ -63,6 +65,7 @@ impl PrefillKernels {
         };
         Ok(PrefillKernels {
             combine_chunk,
+            combine_csr,
             add_shared,
             gemm2,
             gemm2_g,
@@ -1505,7 +1508,8 @@ impl<'a> Engine<'a> {
             r0: usize,
             na: usize,
             n_work: usize,
-            off: [usize; 8], // descs, tok, dg, du, dd, wg, wu, wd
+            off: [usize; 12], // descs, tok, dg, du, dd, wg, wu, wd, ent_row, ent_w, seg_tok, seg_off
+            nseg: usize,
         }
         let mut meta: Vec<u8> = vec![];
         let push = |meta: &mut Vec<u8>, b: &[u8]| -> usize {
@@ -1555,9 +1559,11 @@ impl<'a> Engine<'a> {
             }
             let r0 = row;
             let (mut tok, mut dsel_g, mut work) = (vec![], vec![], vec![]);
+            let mut ents: Vec<(i32, i32, i32)> = vec![]; // (token, rank, chunk-local row) for moe_combine_csr
             for (ei, &e) in experts.iter().enumerate() {
                 let start = row;
-                for &(tt, _rank) in &by_e[e] {
+                for &(tt, rank) in &by_e[e] {
+                    ents.push((tt as i32, rank as i32, (row - r0) as i32));
                     tok.push(tt as i32);
                     dsel_g.push(ei as i32);
                     row += 1;
@@ -1574,6 +1580,17 @@ impl<'a> Engine<'a> {
             let dd: Vec<i32> = dsel_g.iter().map(|d| d + 2 * ne).collect();
             let wu: Vec<Work> = work.iter().map(|w| Work { desc: w.desc + ne, ..*w }).collect();
             let wd: Vec<Work> = work.iter().map(|w| Work { desc: w.desc + 2 * ne, ..*w }).collect();
+            ents.sort_unstable();
+            let ent_row: Vec<i32> = ents.iter().map(|x| x.2).collect();
+            let ent_w: Vec<i32> = ents.iter().map(|x| x.0 * nr as i32 + x.1).collect();
+            let (mut seg_tok, mut seg_off): (Vec<i32>, Vec<i32>) = (vec![], vec![]);
+            for (i, x) in ents.iter().enumerate() {
+                if seg_tok.last() != Some(&x.0) {
+                    seg_tok.push(x.0);
+                    seg_off.push(i as i32);
+                }
+            }
+            seg_off.push(ents.len() as i32);
             let off = [
                 push(&mut meta, &bytes(&descs)),
                 push(&mut meta, &bytes(&tok)),
@@ -1583,9 +1600,13 @@ impl<'a> Engine<'a> {
                 push(&mut meta, &bytes(&work)),
                 push(&mut meta, &bytes(&wu)),
                 push(&mut meta, &bytes(&wd)),
+                push(&mut meta, &bytes(&ent_row)),
+                push(&mut meta, &bytes(&ent_w)),
+                push(&mut meta, &bytes(&seg_tok)),
+                push(&mut meta, &bytes(&seg_off)),
             ];
             max_na = max_na.max(row - r0);
-            plans.push(ChunkPlan { staged, half, copies, r0, na: row - r0, n_work: work.len(), off });
+            plans.push(ChunkPlan { staged, half, copies, r0, na: row - r0, n_work: work.len(), off, nseg: seg_tok.len() });
         }
         let ident: Vec<i32> = (0..max_na.max(1) as i32).collect();
         let ident_off = push(&mut meta, &bytes(&ident));
@@ -1657,12 +1678,18 @@ impl<'a> Engine<'a> {
                 b.arg(&mut ydv).arg(&hi).arg(&dev_descs).arg(&dd_d);
                 unsafe { b.launch(g2(h / 128, na, 128, 0))? };
             }
-            {
-                // This chunk's expert outputs straight into `out` (no t * nr * h buffer).
+            if std::env::var("BESPOKE_PF_COMBINE").as_deref() == Ok("scan") {
+                // This chunk's expert outputs straight into `out` (no t * nr * h buffer): scans every token.
                 let (r0i, r1i) = (r0 as i32, (r0 + na) as i32);
                 let mut b = s.launch_builder(&pk.combine_chunk);
                 b.arg(&ydv).arg(&slot_d).arg(&wts).arg(&mut out).arg(&ki).arg(&hi).arg(&ti).arg(&r0i).arg(&r1i);
                 unsafe { b.launch(flat(t * h))? };
+            } else if pl.nseg > 0 {
+                // Only this chunk's rows, per token in rank order (bit-identical to the scan, cuda LOG L-042).
+                let (er, ew, sgt, sgo) = (a(8), a(9), a(10), a(11));
+                let mut b = s.launch_builder(&pk.combine_csr);
+                b.arg(&ydv).arg(&er).arg(&ew).arg(&sgt).arg(&sgo).arg(&wts).arg(&mut out).arg(&hi);
+                unsafe { b.launch(g2(h.div_ceil(128), pl.nseg, 128, 0))? };
             }
             if pl.staged {
                 // This half's weights are no longer read once the compute stream gets here.

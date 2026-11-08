@@ -1238,6 +1238,23 @@ extern "C" __global__ void moe_combine_chunk(const float* __restrict__ ydc, cons
     if (any) out[idx] += acc;
 }
 
+// One chunk's expert outputs into `out`, touching only the chunk's own rows (cuda LOG L-042): segment g is one token
+// (seg_tok[g]) with its rows in ascending routing rank (ent[seg_off[g] .. seg_off[g+1]]: chunk-local row, index into
+// w). Same summation order as moe_combine_chunk, so bit-identical, without scanning every token of the pass.
+// grid (h / 128, nseg), block 128.
+extern "C" __global__ void moe_combine_csr(const float* __restrict__ ydc, const int* __restrict__ ent_row,
+                                           const int* __restrict__ ent_w, const int* __restrict__ seg_tok,
+                                           const int* __restrict__ seg_off, const float* __restrict__ w,
+                                           float* __restrict__ out, int h)
+{
+    int g = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= h) return;
+    float acc = 0.f;
+    for (int e = seg_off[g]; e < seg_off[g + 1]; ++e)
+        acc += w[ent_w[e]] * ydc[(size_t) ent_row[e] * h + i];
+    out[(size_t) seg_tok[g] * h + i] += acc;
+}
+
 // out[t, i] += sigmoid(sg[t]) * ys[t, i] (shared expert, after the routed chunks).
 extern "C" __global__ void moe_add_shared(const float* __restrict__ ys, const float* __restrict__ sg, float* __restrict__ out, int h, int T)
 {
