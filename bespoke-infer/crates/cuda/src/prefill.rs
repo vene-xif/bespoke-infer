@@ -37,6 +37,9 @@ pub struct PrefillKernels {
     /// Elements per rotation block: 512 for the warp kernels (`*_w`, 4 chunks of 128 per block; default), 128 for the
     /// shared-memory originals (BESPOKE_ROT_W=0). Bit-identical results (cuda LOG L-048).
     rot_span: usize,
+    /// Token rows per EXL3 GEMM block (prefill): 128 with the gemm2 kernels (default; each decoded weight tile serves
+    /// twice the tokens, bit-identical, cuda LOG L-050), 64 with BESPOKE_PF_GT=64 or the original GEMM.
+    gt: usize,
     gemm_g: CudaFunction,
     swiglu: CudaFunction,
     combine: CudaFunction,
@@ -68,11 +71,15 @@ impl PrefillKernels {
             (None, None, None)
         } else {
             let fm = ctx.load_module(Ptx::from_binary(crate::cubins::FLASHNEXT.to_vec()))?;
-            (Some(fm.load_function("exl3_gemm2")?), Some(fm.load_function("exl3_gemm2_grouped")?), Some(fm.load_function("dense_gemm3")?))
+            let t128 = std::env::var("BESPOKE_PF_GT").as_deref() != Ok("64");
+            let (g, gg) = if t128 { ("exl3_gemm2_t128", "exl3_gemm2_grouped_t128") } else { ("exl3_gemm2", "exl3_gemm2_grouped") };
+            (Some(fm.load_function(g)?), Some(fm.load_function(gg)?), Some(fm.load_function("dense_gemm3")?))
         };
+        let gt = if gemm2.is_some() && std::env::var("BESPOKE_PF_GT").as_deref() != Ok("64") { 128 } else { 64 };
         let rot_w = std::env::var("BESPOKE_ROT_W").as_deref() != Ok("0");
         let rw = |name: &str| if rot_w { format!("{name}_w") } else { name.to_owned() };
         Ok(PrefillKernels {
+            gt,
             rot_span: if rot_w { 512 } else { 128 },
             combine_chunk,
             combine_csr,
@@ -173,7 +180,7 @@ impl<'a> Engine<'a> {
         {
             let mut b = s.launch_builder(pk.gemm2.as_ref().unwrap_or(&pk.gemm));
             b.arg(&d).arg(&xr).arg(&mut y).arg(&ti);
-            unsafe { b.launch(g2(n.div_ceil(64), t.div_ceil(64), 128, 0))? };
+            unsafe { b.launch(g2(n.div_ceil(64), t.div_ceil(pk.gt), 128, 0))? };
         }
         {
             let mut b = s.launch_builder(&pk.rot_out);
@@ -1601,7 +1608,7 @@ impl<'a> Engine<'a> {
                 }
                 let mut r = start;
                 while r < row {
-                    let n = (row - r).min(64);
+                    let n = (row - r).min(pk.gt);
                     work.push(Work { desc: ei as i32, row0: (r - r0) as i32, rows: n as i32, pad: 0 });
                     r += n;
                 }
