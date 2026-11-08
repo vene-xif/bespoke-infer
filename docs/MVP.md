@@ -11,7 +11,9 @@ decided; update it as answers come in.
   - Chat UIs.
   - Third-party coding agents speaking OpenAI chat completions with tools.
   - Not Anthropic-API-only clients.
-- **A full web UI like Strata's is part of the MVP.** Scope to be pinned (see Open).
+- **A full web UI like Strata's is part of the MVP: reuse Strata's app** (owner's project at
+  `/mnt/chonker/projects/strata/apps/host`), pointed at Bespoke and adapted where it's coupled to the
+  Strata engine.
 - **Concurrency**: one request at a time, others queue. Keep a cached prompt state per conversation
   so alternating sessions (e.g. subagents) don't re-prefill. Parallel decoding later.
 - **Vision**: text only for the MVP (vision tower stays skipped).
@@ -37,11 +39,25 @@ decided; update it as answers come in.
 2. **Multi-conversation prompt cache** (per-conversation cached state; RAM/disk snapshots).
 3. **Context overflow handling**: clean error (or a truncation policy).
 4. Whatever Pi uses that we lack (to audit).
-5. Web UI (scope open).
+5. Strata-app compatibility (see audit notes below).
 
 ## Open questions
 
-- Web UI scope: reuse Strata's app against Bespoke's API, or build our own? Which features?
 - Pi audit: exact request features (stream options, roles, tool formats, reasoning fields).
 - Logprobs, `n > 1`, llama.cpp extras (`/tokenize`, `/props`, `/slots`, `/health`): needed by any
   of the target clients?
+
+## Strata app: first look at what it expects from an engine (2026-11-08, partial)
+
+- `/v1/chat/completions` with `stream_options: {include_usage: true}`, reading `timings`
+  (`predicted_per_second`, `prompt_per_second`) and cached-token counts.
+- `/v1/status`: how it recognises a Strata worker (vs a bare OpenAI listener).
+- `/metrics` (Strata's own JSON, polled every 2 s; `?requests=all`): live prompt-read progress (the
+  agent's stall watchdog uses it), per-request records, drafting/speed numbers for the Monitor.
+- `/v1/messages` and `/v1/messages/count_tokens` (Anthropic protocol): used by the app's agent
+  (context fitting) and its gateway. To check whether the app's agent talks Anthropic to the local
+  engine directly or translates.
+- `/props` (llama-server style) for vision detection; optional.
+- Engine lifecycle (supervisor / native-control start and stop the Strata engine): needs a Bespoke
+  adapter or manual mode.
+- Full audit pending.
