@@ -64,6 +64,19 @@ for this exact job; we can't match that with our resources).
 - Drafter cache bookkeeping off the critical path (or unnecessary once D2/D7 are in).
 - Cost-model draft length: keep drafting while expected accepted tokens outweigh the marginal
   verify cost of another row (which depends on extra expert misses, so it interacts with C).
+  Additive on top of the confidence cut.
+- Drafter confidence is miscalibrated (owner's prior experiments; plain llama.cpp's confidence cut
+  disappointed). Steps: (1) temperature calibration of the drafter softmax against observed
+  acceptance; (2) if not enough, a tiny acceptance predictor whose inputs are the drafter hidden
+  state, draft probabilities, position and recent acceptance. Trained on traces, regenerated per
+  bundle. Its calibrated P(accept) feeds the cost model.
+- GPU-side sampling and acceptance: removes the per-round full-logit copies (~1 MB per verify row)
+  and host sampling from the critical path (~2–3% of a ~44 ms round). Its main value: enables a
+  host-free round loop (device draft chain + GPU acceptance + async bookkeeping; one small copy per
+  round to report accepted tokens). llama.cpp's backend sampling gave a few percent.
+- Grammar / constrained decoding: not implemented. If added, use the XGrammar/llguidance shape
+  (CPU automaton → ~31 KB token mask applied on GPU, overlapped; masks per draft row). Open
+  question for the owner.
 
 ## F. Own quantization (main model), to be discussed further
 
