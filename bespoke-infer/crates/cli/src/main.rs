@@ -164,6 +164,21 @@ enum Cmd {
     /// Greedy speculative decoding (MTP drafts, step_multi2 verify, rollback) vs plain greedy decoding: outputs must
     /// match token for token; reports speed and acceptance (needs `--features cuda`, BESPOKE_MTP=1).
     #[cfg(feature = "cuda")]
+    /// Mid-pass checkpoint vs segmented prefill + snapshot at the same position: exported states must be byte-identical
+    /// (cuda LOG L-055). Needs `--features cuda`.
+    GpuCkptCheck {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        ngram: PathBuf,
+        #[arg(long)]
+        inputs: PathBuf,
+        #[arg(long)]
+        case: String,
+        /// Checkpoint positions (comma-separated, ≤ 2) within the case's tokens.
+        #[arg(long)]
+        at: String,
+    },
     GpuSpecEval {
         #[arg(long)]
         model: PathBuf,
@@ -683,6 +698,37 @@ fn main() -> Result<()> {
             Ok(())
         }
         #[cfg(feature = "cuda")]
+        Cmd::GpuCkptCheck { model, ngram, inputs, case, at } => {
+            use bespoke_model::flashnext::{ngram_rows_at, Config, NgramTable};
+            let ck = bespoke_model::Checkpoint::open(&model)?;
+            let cfg = Config::load(&model)?;
+            let gpu = bespoke_cuda::Gpu::new(0)?;
+            let store = bespoke_cuda::flashnext::ExpertStore::build(&ck, &cfg)?;
+            let inputs = Inputs::open(&inputs)?;
+            let toks = inputs.cases.get(&case).ok_or_else(|| anyhow::anyhow!("case {case} not in inputs"))?.token_ids.clone();
+            let at: Vec<usize> = at.split(',').map(|v| v.parse()).collect::<Result<_, _>>()?;
+            let mut eng = bespoke_cuda::flashnext::Engine::new(&gpu, &ck, &store, cfg.clone(), NgramTable::open(&ngram)?, toks.len() + 16, usize::MAX)?;
+            let rows: Vec<Vec<u64>> = (0..toks.len()).map(|i| ngram_rows_at(&cfg, &eng.ngram, &toks, i)).collect();
+            eng.reset()?;
+            let la = eng.prefill_ckpt(&toks, &rows, &at)?;
+            let mid: Vec<Vec<u8>> = at.iter().map(|&a| eng.export_checkpoint(a)).collect::<Result<_>>()?;
+            let mut all_ok = true;
+            for (i, &a) in at.iter().enumerate() {
+                eng.reset()?;
+                eng.prefill(&toks[..a], &rows[..a])?;
+                eng.state_snapshot()?;
+                let seg = eng.export_checkpoint(a)?;
+                let same = seg == mid[i];
+                all_ok &= same;
+                let first = seg.iter().zip(&mid[i]).position(|(x, y)| x != y);
+                println!("checkpoint at {a}: {} bytes, {} (first difference at byte {:?})", seg.len(), if same { "IDENTICAL" } else { "DIFFERENT" }, first);
+            }
+            eng.reset()?;
+            let lp = eng.prefill(&toks, &rows)?;
+            println!("final logits vs plain prefill: {}", if la == lp { "IDENTICAL" } else { "DIFFERENT" });
+            println!("{}", if all_ok { "OK" } else { "MISMATCH" });
+            Ok(())
+        }
         Cmd::GpuSpecEval { model, ngram, inputs, case, prompt, n, k, pmin } => {
             use bespoke_model::flashnext::{ngram_rows_at, Config, NgramTable};
             let ck = bespoke_model::Checkpoint::open(&model)?;
