@@ -31,21 +31,69 @@ decided; update it as answers come in.
 - Single-snapshot prefix reuse at turn start; generation stops on client disconnect.
 - Speculative decoding (MTP), exact for greedy and distribution-exact for sampling.
 
-## Missing, needed for the MVP
+## Audit findings (2026-11-08)
 
-1. **Constrained decoding**: `response_format` (`json_object`, `json_schema`), `tool_choice`
-   (`auto`, `required`, named function, `none`), grammar-enforced tool-call arguments.
-   Shape: CPU grammar automaton → token mask applied on GPU, overlapped; masks per draft row.
-2. **Multi-conversation prompt cache** (per-conversation cached state; RAM/disk snapshots).
-3. **Context overflow handling**: clean error (or a truncation policy).
-4. Whatever Pi uses that we lack (to audit).
-5. Strata-app compatibility (see audit notes below).
+Sources: Pi (`badlogic/pi-mono`, packages `ai` and `coding-agent`) and Strata's app
+(`/mnt/chonker/projects/strata/apps/host`). **Strata's agent ("Harness") is built on Pi's `pi-ai`**
+and reaches the local engine with `api: openai-completions`, so Pi compatibility covers it.
+
+How they call us:
+- Pi, local llama-server compat: `stream: true`, `stream_options.include_usage`, `max_tokens`, no
+  `store`, no developer role, no top-level `reasoning_effort`, `strict` omitted; thinking via
+  `chat_template_kwargs.enable_thinking`. Generic OpenAI compat may send `developer` role,
+  `max_completion_tokens`, `strict: true` tools, `tool_choice`.
+- Strata's agent: `chat_template_kwargs: {enable_thinking, reasoning_effort}` with efforts
+  `low | medium | high` (`max` → `high`). Our template only accepts `xhigh | medium | low`, so
+  `high` currently raises a template exception.
+- Strata chat: `temperature`, `top_p`, `top_k`, `repeat_penalty`, `seed: -1`, `stream_options`;
+  reads `usage.prompt_tokens_details.cached_tokens`, `timings.predicted_per_second`,
+  `timings.prompt_per_second` (optionally `timings.hit_rate`, `timings.pcie_share`).
+- Long prefills: Pi drops SSE comments (Strata raised its idle timeout to 60 min); keep-alive
+  comments are fine.
+- Pi detects context overflow by error text, e.g. "Input length (N) exceeds model's maximum
+  context length (M)."
+- Pi's codemode `models.classify()` on local models uses llama.cpp's native API: `/tokenize`,
+  `/apply-template`, `/completion` with `n_predict: 1` and `n_probs`. Pi's optional `/llama`
+  extension uses llama-server router endpoints (`/models`, `/props`, load/unload).
+- Strata app, managed local engine: `/v1/status` (identifies a Strata worker), `/metrics`
+  (prompt-read progress for the stall watchdog, per-request records, speed and drafting numbers),
+  engine start/stop. As a plain OpenAI "connection" it needs only `/v1/models` and chat
+  completions. `/v1/messages/count_tokens` is optional (null result → nothing blocked).
+
+## Missing, needed for the MVP (gap list)
+
+Must have:
+1. **Constrained decoding**: `tool_choice` (`auto`, `none`, `required`, named function), strict
+   JSON-schema tool arguments, `response_format` (`json_object`, `json_schema`). Shape: CPU grammar
+   automaton → token mask applied on GPU, masks per draft row.
+2. **Thinking controls**: map top-level `reasoning_effort` and `chat_template_kwargs` efforts
+   (`none/off/minimal` → thinking off; `low`; `medium`; `high/max/xhigh` → `xhigh`) onto the
+   template, so no client value raises.
+3. **Roles and content**: `developer` → `system`; image/video content parts → clean 400 ("text
+   only") instead of rendering vision tokens.
+4. **Context overflow**: 400 with OpenAI-style text ("Input length (N) exceeds model's maximum
+   context length (M).") before any work; clamp `max_tokens` to the remaining context.
+5. **Usage**: `usage.prompt_tokens_details.cached_tokens` (the reused prefix).
+6. **Sampler**: `repeat_penalty` (llama.cpp semantics); `seed: -1` = random.
+7. **Multi-conversation prompt cache**: several cached prompt states (RAM, spill to disk), picked
+   by longest prefix match, so alternating sessions and subagents don't re-prefill.
+8. `/v1/models` entries carry the context length (`meta.n_ctx`, `context_length`); `/health`.
+
+Pi extras ("everything Pi does"):
+9. llama.cpp native endpoints for Pi's classifier: `/tokenize`, `/detokenize`, `/apply-template`,
+   `/completion` (`n_predict`, `n_probs` pre-sampling top logprobs); `/props` (`chat_template`,
+   `n_ctx`).
+
+Strata app (depends on the integration choice):
+10. Managed-engine mode: `/v1/status` and `/metrics` in Strata's shapes (live prompt progress,
+    request records, speed/drafting), plus a start/stop adapter. Not needed if Bespoke is added to
+    the app as an OpenAI connection.
+
+Not needed: Anthropic `/v1/messages` (nobody on the list requires it), `n > 1`, vision.
 
 ## Open questions
 
-- Pi audit: exact request features (stream options, roles, tool formats, reasoning fields).
-- Logprobs, `n > 1`, llama.cpp extras (`/tokenize`, `/props`, `/slots`, `/health`): needed by any
-  of the target clients?
+- Strata app integration: managed local engine (item 10) or OpenAI connection?
 
 ## Strata app: first look at what it expects from an engine (2026-11-08, partial)
 
