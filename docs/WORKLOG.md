@@ -289,3 +289,12 @@ Entry template:
 - State: GPU idle, Bespoke server on VENE still stopped (not restarted; work paused for the program-shape design
   with the owner, DESIGN 1b).
 - Next for 3.6b (when resumed): HANDOFF §7 step 1 (full 48-layer encode at 30 %), optionally probe 20 % / 50 %.
+
+## Skeleton core · milestone 1 (reference set) · 2026-11-08
+- Design phase with the owner pinned DESIGN 1b–1b.3 (program shape, contract, shell internals, skeleton core) and
+  started `docs/recipe/PLAYBOOK.md` (step 1: bootstrap protocol + milestones).
+- Reference set for Qwen3.5-0.8B: `refs/qwen35-0.8b/` (prompts, generator, README with reproduce commands). Generated
+  on cherry with transformers 5.22.2 / torch 2.15.0+cpu, f32 compute: 10 cases (123–453 tokens + an 8,192-token
+  case), full logits, 64-token greedy continuations; 9.2 GB at cherry `/mnt/off/bespoke/refs/qwen35-0.8b/`, mirrored
+  to VENE `/mnt/barbara/bespoke/refs/qwen35-0.8b/`. ~11 s per short case, 175 s for 8k (PyTorch fallback kernels).
+- Next: milestone 2, `core forward` on Vulkan (pending owner decision on SDK-vs-core split for plumbing).
