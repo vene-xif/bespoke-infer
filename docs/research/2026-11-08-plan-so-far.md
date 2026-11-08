@@ -103,6 +103,26 @@ for this exact job; we can't match that with our resources).
 - KTransformers-style expert deferral (CPU output added a layer late): out for the main model,
   allowed in the drafter.
 
+### F quant kit decisions (2026-11-08)
+
+- **exllamav3 is allowed**: build and use it for EXL3 encoding; never write an EXL3 encoder from
+  scratch.
+- **The current quant is the GPU-tier encoding** (at least to start). It's believed to be EXL3-SC
+  (self-calibrated), which is much more expensive to produce than plain EXL3 and probably beyond
+  what VENE can reasonably do. So reuse it; don't plan on regenerating it.
+- **The quant kit is a reusable tool**, not one-off scripts: a proper, documented tool in the repo
+  for future models and machines.
+- **Allocator approach** (agreed in principle, still under discussion):
+  1. per-tensor error of each candidate encoding from calibration statistics (no model run);
+  2. a few dozen perturbation runs with the engine to fit sensitivity (error → KL) per tensor class
+     and layer; first experiment checks whether KL is roughly additive across layers;
+  3. speed predicted by replaying recorded routing traces through a cache/CPU-tier simulator;
+  4. knapsack search: predicted KL + speed penalty under VRAM/RAM budgets;
+  5. real KL and speed runs for finalists on held-out text.
+- No BF16 checkpoint is local (only the EXL3 quant, n-gram table and refs). BF16 ≈ 250 GB
+  (≈121B expert parameters + dense): a download to `/mnt/barbara` when needed.
+- Model dims: hidden 2560, expert intermediate 640, 512 experts, 48 layers, vocab 248,320.
+
 ### F build approach and tier notes (2026-11-08)
 
 - **Profile first.** Measure the real hot/cold expert distribution before fixing the tier design.
