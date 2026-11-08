@@ -2407,18 +2407,7 @@ impl<'a> Engine<'a> {
         self.inject(&mut rs, &out, inj.as_ref().unwrap())?;
         s.memcpy_dtod(&rs, &mut self.last_hs)?;
         let (mixed, _) = self.gated_residual("mtp.hyper_connection_mixer", &rs, false)?;
-        // BESPOKE_MTP_VOCAB=N (multiple of 128): drafts only consider token ids < N — the head's first N outputs are
-        // exact (the output Hadamard works in independent 128-column blocks), N/vocab of the head's cost (WORKPLAN 2.17).
-        let nv = std::env::var("BESPOKE_MTP_VOCAB").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&v| v % 128 == 0 && v > 0);
-        let lg = match (greedy, nv) {
-            (true, Some(nv)) if nv < self.exl3["lm_head"].n => {
-                let i = self.exl3_idx["lm_head"];
-                let sz = std::mem::size_of::<Desc>();
-                let d = self.exl3_desc.slice(i * sz..(i + 1) * sz);
-                self.exl3_batch(&d, 1, self.exl3["lm_head"].k, nv, &mixed, 0)?
-            }
-            _ => self.lin("lm_head", &mixed)?,
-        };
+        let lg = self.lin("lm_head", &mixed)?;
         if !greedy {
             return Ok(Some(lg));
         }
