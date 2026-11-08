@@ -52,17 +52,17 @@ step by step), then the files listed under "Context".
 
 - [x] **0.1 STATUS refresh.** Remove the n-gram filesystem request (bf16 isn't the problem; the read
   path is ours to fix); point "Next step" at this plan.
-- [ ] **0.2 N-gram read-path test.** Point the server at `/mnt/barbara/bespoke/models/` and rerun the
+- [x] **0.2 N-gram read-path test.** Point the server at `/mnt/barbara/bespoke/models/` and rerun the
   fresh-prompt W2 set. Record prefill per prompt and n-gram host time vs the FUSE copy. Decides
   whether 2.x needs read-path code (batched/async row reads, page-cache-friendly layout) or just
   the native copy.
-- [ ] **0.3 BF16 download complete and verified** (file count, sizes, safetensors headers parse).
+- [~] **0.3 BF16 download complete and verified** (file count, sizes, safetensors headers parse).
 
 ## Phase 1: MVP, complete end-to-end serving
 
 Scope and gap list: `docs/MVP.md`. Order chosen so quick wins land first and each item is testable.
 
-- [ ] **1.1 Request handling quick wins** (MVP gaps 2–6, 8):
+- [x] **1.1 Request handling quick wins** (MVP gaps 2–6, 8):
   - thinking controls: map top-level `reasoning_effort` and `chat_template_kwargs` efforts
     (`none/off/minimal` → thinking off; `low`; `medium`; `high/max/xhigh` → `xhigh`);
   - `developer` → `system`; image/video parts → 400 "text only";

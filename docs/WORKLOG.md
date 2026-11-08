@@ -44,3 +44,33 @@ Entry template:
   filesystem move, VENE-unresponsive, exllamav3 permission, now allowed); W2/W5 notes now say the
   n-gram read path is ours to fix (WORKPLAN 0.2 / 2.7).
 - Next: 0.2 n-gram read-path test on the `/mnt/barbara` copy.
+
+## 0.2 · N-gram read path test · 2026-11-08
+- Done: copied model + n-gram table to `/mnt/barbara/bespoke/models/` (earlier); A/B scripts on VENE
+  (`scratch/ngram_ab.sh`, `ngram_ab2.sh`, `fadvise_drop.py` drops a directory's page cache without root);
+  `veneserve2.sh` takes `BESPOKE_MODEL` / `BESPOKE_NGRAM` and now defaults to the barbara copies.
+  Rewrote `gather_ngram` (distinct rows, file order, 32 threads): commit 5a3a7a0. cuda LOG L-039.
+- Measured (6 fresh prompts, cold cache each leg): gather FUSE 4.6–7.6 s (new code no better: ntfs-3g
+  serialises); native old code 2.0–3.2 s; native new code 0.5–2.4 s, median ~0.9 s; fresh-prompt prefill
+  889–1,084 t/s (was ~650). Reproduce: `bash scratch/ngram_ab2.sh` on VENE, results in
+  `scratch/ngab-*.serve.log` (grep "n-gram rows gathered|^job:").
+- Learned: bf16 table size was never the problem; random-read concurrency is. Remaining cost: the gather
+  runs serially before layer 0 (overlap later, WORKPLAN 2.7). Variance on btrfs (two 2.2–2.4 s runs) unexplained.
+- State: server running on VENE port 8095 from barbara paths (ctx 65536).
+- Next: 0.3 (BF16 download, in progress: 131/144 files, 323 GB, larger than the 250 GB estimate), 1.1.
+
+## 1.1 · Request handling quick wins · 2026-11-08
+- Done: `crates/serve/src/request.rs` (new): `normalize_messages` (developer → system; image/video/audio
+  parts → 400 "text-only"), `thinking_kwargs` (maps chat_template_kwargs / reasoning_effort /
+  enable_thinking / reasoning.{effort,enabled} / thinking.type onto the template: none/off → off,
+  minimal/low → low, medium/auto → medium, high/max/xhigh → xhigh; unknown words dropped),
+  `overflow_message` + `clamp_max_tokens` (8-token speculative margin). `server.rs`: overflow 400 with
+  `code: context_length_exceeded`, `usage.prompt_tokens_details.cached_tokens` (= reused prefix),
+  `repeat_penalty` alias, timings carry `prompt_per_second` / `predicted_per_second`, `/health`,
+  `/v1/models` carries `context_length`, `max_model_len`, `meta.n_ctx`. `AppState.n_ctx`; cli passes ctx
+  through `start_server`. Commit 5a3a7a0. `tools/serve_matrix.py` (reusable matrix).
+- Measured: `python3 tools/serve_matrix.py http://localhost:8095` on VENE: 16/16 pass. Unit tests:
+  `cargo test -p bespoke-serve` (14 incl. 3 new).
+- Learned: the template raises on any effort other than xhigh/medium/low, so mapping is mandatory.
+  `seed: -1` already fell back to random (as_u64 fails on negatives).
+- Next: 1.2 multi-conversation prompt cache.

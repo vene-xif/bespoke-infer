@@ -619,3 +619,25 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   known (the current token, then each draft), overlapping the reads with the GPU drafting.
 - **Result:** verify host prep 3.2–3.5 → ~1.0 ms (the last draft's row is still read inline).
 - **Verdict:** ADOPTED.
+
+## L-039 · Prefill n-gram gather: distinct rows, file order, 32 threads; table on native NVMe
+
+- **Date:** 2026-11-08
+- **Why:** a fresh 7–8k prompt read its ~120K n-gram rows (320 B random reads) through ntfs-3g in 4.6–7.6 s
+  (6 threads, per token, duplicates included) before any GPU work: W2 prefill ~650 t/s.
+- **Change:** `gather_ngram` reads each distinct row once, sorted by file offset, on `BESPOKE_NG_THREADS` (default
+  32) threads, then scatters. The model and table were copied to `/mnt/barbara` (native btrfs on NVMe) and the serve
+  script now defaults to that copy.
+- **Result (6 fresh W2-style prompts, 7.1–8.2k tokens, page cache dropped with `posix_fadvise(DONTNEED)` before
+  each leg; inputs `backends-ab` cases 1000000..1200000 step 40000):**
+
+  | table location / code | gather time | prompt prefill |
+  |---|---|---|
+  | ntfs-3g (FUSE), old | 4.6–7.6 s | 538–689 t/s |
+  | ntfs-3g (FUSE), new | 4.2–8.4 s | 517–707 t/s |
+  | native btrfs, old | 2.0–3.2 s (one 7.4 s) | 561–946 t/s |
+  | native btrfs, new | 0.5–2.4 s (median ~0.9 s) | 889–1,084 t/s |
+
+  ntfs-3g serialises reads, so more threads don't help there.
+- **Verdict:** ADOPTED. Reopen: gather still runs before the first layer; overlap it with the layer passes, or read
+  per layer, if cold-prompt prefill still trails Strata (WORKPLAN 2.7).
