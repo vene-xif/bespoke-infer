@@ -133,6 +133,11 @@ Design source: plan-so-far sections A, C, D, E.
 - [ ] **2.7 Prefill gaps**: whatever 0.2 and 2.1 show (n-gram read path, prefill at depth vs
   Strata, W3 small-batch turns).
 - [ ] **2.8 Re-run W1–W5** against Strata; update STATUS.
+- [ ] **2.9 Park the MTP head during prefill (owner's tip, 2026-11-08; untried, cheap):** move the MTP draft head's
+  weights out of VRAM (to pinned RAM) while a long prefill runs, and bring them back before decode. Reported by
+  someone else to give faster prefill: the freed VRAM goes to the chunked expert cache / prefill workspace (cuda
+  L-042 area). Measure with the depth sweep (prefill t/s at 8k–60k) and the copy-back cost at the prefill→decode
+  switch; ledger toggle. Becomes a technique-library entry (MoE / memory residency) once measured.
 
 ## Phase 3: quant kit (reusable tool) and tiers
 
