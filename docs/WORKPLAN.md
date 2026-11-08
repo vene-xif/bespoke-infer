@@ -142,7 +142,7 @@ the GPU-tier encoding (too expensive to reproduce on VENE).
 
 - [ ] **3.1 Hot/cold profiling** from 2.2 traces: global hotness distribution, per-session
   settling, VRAM coverage. Decide two vs three tiers with data.
-- [~] **3.2 CPU tier prototype** (started 2026-11-08, moved ahead of 2.4/2.6): AVX2/VNNI kernel (4–5-bit non-uniform codes, `pshufb` lookup,
+- [x] **3.2 CPU tier prototype** (done 2026-11-08: viable, 89 µs/expert + 16 µs handoff): AVX2/VNNI kernel (4–5-bit non-uniform codes, `pshufb` lookup,
   int8 activations, row-interleaved, pinned spin pool, huge pages) and the GPU↔CPU handoff (mapped
   host memory, flags, busy-poll worker, `cuStreamWaitValue32` in graphs). Measure µs per expert at
   T = 1..5 and handoff latency. Viable at ≤ 100 µs per 4-bit expert end to end. Decides tier 3.

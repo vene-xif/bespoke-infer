@@ -219,3 +219,16 @@ Entry template:
   isn't usable directly, VEX `vpdpbusd` via inline asm works (needs `#[target_feature(enable = "avx2")]` on the asm
   helper); SMT doesn't help.
 - Next: 3.2 part 2: GPU↔CPU handoff latency probe (pinned mapped memory, flags, `cuStreamWaitValue32`).
+
+## 3.2 (part 2) · Handoff latency · 2026-11-08 — 3.2 DONE
+- Done: `kernels/handoff.cu`, `crates/cuda/src/handoff.rs`, CLI `cuda-handoff-probe`. cuda LOG L-044.
+- Measured: 15.6 µs per GPU→CPU→GPU round trip of one 2,560-float row inside a graph (17.6 µs plain); 55 µs for 5
+  rows (copy-bound, can be widened). Reproduce: `target/release/bespoke cuda-handoff-probe --n 2560` (server stopped).
+- Verdict for the tier question (WORKPLAN 3.1/3.2): CPU tier viable (≈ 89 µs compute + ≈ 16 µs handoff per expert
+  vs ≈ 94 µs per PCIe copy, in parallel with PCIe). With the routing stats (2.2: the last 10 % of uses spread over
+  ~250 experts per layer), the plan leans to **two tiers**: GPU (resident or streamed, existing EXL3) and CPU (Q4L),
+  decided per expert by hotness. Open: RAM budget (EXL3 store is ~51 GB pinned; a full Q4L copy would be ~76 GB, so
+  each expert lives in one format only, and CPU-tier experts need a GPU Q4L kernel for promotion).
+- Learned: `CU_DEVICE_ATTRIBUTE_CAN_USE_HOST_POINTER_FOR_MEM_OPS` isn't in cudarc 0.19's enum; the wait simply works.
+  `BESPOKE_SKIP_NVCC=1 cargo check -p bespoke --features cuda` checks the CUDA code on cherry without nvcc.
+- Next: quant kit core (3.3–3.5): calibration statistics from BF16 and the Q4L encoder; then CPU-tier integration.

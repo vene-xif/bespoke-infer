@@ -700,3 +700,17 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   them under shared LFU even when boosted.
 - **Verdict:** REJECTED (`BESPOKE_MTP_SKIP=1` / `BESPOKE_MTP_BOOST` kept as opt-in). Reopen if: a quantized drafter
   (WORKPLAN 3.8) small enough to be fully resident, or a drafter-specific cache.
+
+## L-044 · GPU ↔ CPU handoff latency (CPU expert tier, WORKPLAN 3.2)
+
+- **Date:** 2026-11-08
+- **Probe:** `bespoke cuda-handoff-probe`: a kernel writes n floats into pinned mapped host memory, fences
+  (`__threadfence_system`) and raises a flag; a busy-polling CPU thread copies an answer into host memory and raises
+  its flag; the stream waits with `cuStreamWaitValue32_v2` on the host flag (works on the 3090 / this driver, also
+  inside a captured graph) and a kernel reads the answer.
+- **Result:** n = 2,560 (one hidden row): 17.6 µs per round trip with plain launches, **15.6 µs** in a graph of 48
+  (one per layer). n = 12,800 (5 rows): 56.9 / 55.3 µs — the single-block copy to/from mapped memory dominates;
+  widen it (more blocks, vector stores) or send int8 activations (the CPU kernel quantizes to int8 anyway) when it
+  matters.
+- **Verdict:** handoff is affordable next to ~89 µs of CPU work per expert (bespoke-cpu LOG L-001) and overlappable
+  with the GPU's resident experts. The CPU tier is viable; integration needs CPU-format experts (quant kit 3.4/3.5).
