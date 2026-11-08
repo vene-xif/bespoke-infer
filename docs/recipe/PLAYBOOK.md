@@ -35,3 +35,17 @@ The reproduction steps are what matter; publishing the logits as a dataset is op
 
 When these are done and proven for a core/model, the real implementation (optimization) starts from a known-good
 point.
+
+**Bring-up lessons (skeleton core, Qwen3.5-0.8B on Vulkan, 2026-11-08):**
+
+- Read the reference modeling code line by line before writing kernels; list the subtle parts first (zero-centred
+  RMSNorm `1 + w` vs plain `w`, partial RoPE, per-head [q | gate] interleave, l2-normalised q/k in the delta rule).
+  The skeleton matched on its first run.
+- Dump per-layer hidden states from the reference (`refs/<model>/dump_hidden.py`) and compare layer by layer
+  (`check-hidden`): it localises any bug to one block. transformers' last `hidden_states` entry is post-final-norm.
+- Check the text layer too, not just logits: render every chat case with the SDK template and tokenize it; it must
+  give the reference token ids exactly (`check-greedy`). This caught minijinja's HTML-escaping `tojson`.
+- Test with a real agent (Pi) early: it caught string tool-call `arguments` (OpenAI format) vs templates that iterate
+  a mapping, and made the cost of re-prefilling every turn obvious (fixed by live-sequence reuse in `sdk/serve`).
+- Order that worked: reference set → token-by-token forward (one code path) → KL → generate → serve → real client →
+  batched prefill (same oracle).
