@@ -1,0 +1,13 @@
+[package]
+name = "bespoke-sdk-weights"
+description = "Core SDK: HF checkpoint reading (config.json, safetensors -> f16 / f32 host tensors)"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+half.workspace = true
+memmap2.workspace = true
+safetensors.workspace = true
+serde_json.workspace = true

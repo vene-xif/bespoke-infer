@@ -1,0 +1,11 @@
+#version 460
+// Elementwise ops on f32 [n]: op 0: y += x; 1: y = silu(x) * y (SwiGLU: x = gate, y = up); 2: y *= sigmoid(x).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { F32 x; F32 y; int n; int op; } pc;
+void main() {
+    int i = int(gl_GlobalInvocationID.x);
+    if (i >= pc.n) return;
+    float x = pc.x.v[i], y = pc.y.v[i];
+    pc.y.v[i] = pc.op == 0 ? y + x : (pc.op == 1 ? silu_(x) * y : y * sigm(x));
+}

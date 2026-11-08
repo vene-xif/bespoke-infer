@@ -1,0 +1,13 @@
+#version 460
+// Write one position's K and V (f32 [kv_heads, head_dim]) into f16 caches laid out [kv_heads, ctx, head_dim].
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { F32 k; F32 v; F16 kc; F16 vc; int kv_heads; int head_dim; int ctx; int pos; } pc;
+void main() {
+    int id = int(gl_GlobalInvocationID.x);
+    if (id >= pc.kv_heads * pc.head_dim) return;
+    int h = id / pc.head_dim, d = id % pc.head_dim;
+    uint o = (uint(h) * uint(pc.ctx) + uint(pc.pos)) * uint(pc.head_dim) + uint(d);
+    pc.kc.v[o] = float16_t(pc.k.v[id]);
+    pc.vc.v[o] = float16_t(pc.v.v[id]);
+}

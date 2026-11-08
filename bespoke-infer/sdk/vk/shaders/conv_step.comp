@@ -1,0 +1,17 @@
+#version 460
+// Causal depthwise conv1d, one new step, kernel K <= 8: out[c] = act(sum_{j<K-1} state[c, j] w[c, j] + x[c] w[c, K-1]);
+// then the state shifts left and takes x. state f32 [C, K-1] (oldest first), w f16 [C, K]. act: 0 none, 1 silu.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { F32 x; F32 state; F16 w; F32 y; int channels; int kernel; int act; } pc;
+void main() {
+    int c = int(gl_GlobalInvocationID.x);
+    if (c >= pc.channels) return;
+    int s = pc.kernel - 1;
+    float xv = pc.x.v[c];
+    float acc = xv * float(pc.w.v[c * pc.kernel + s]);
+    for (int j = 0; j < s; ++j) acc += pc.state.v[c * s + j] * float(pc.w.v[c * pc.kernel + j]);
+    for (int j = 0; j + 1 < s; ++j) pc.state.v[c * s + j] = pc.state.v[c * s + j + 1];
+    if (s > 0) pc.state.v[c * s + s - 1] = xv;
+    pc.y.v[c] = pc.act == 1 ? silu_(acc) : acc;
+}

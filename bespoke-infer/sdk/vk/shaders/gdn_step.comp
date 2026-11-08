@@ -1,0 +1,42 @@
+#version 460
+// One recurrent step of the gated delta rule, per value head h (one workgroup each; thread = value column):
+//   q, k l2-normalised (eps 1e-6), q *= 1/sqrt(Dk); S *= exp(g); delta = (v - S^T k) * beta; S += k delta^T;
+//   out = S^T q. qkv f32 = [q (k_heads*Dk) | k (k_heads*Dk) | v (v_heads*Dv)]; S f32 [v_heads, Dk, Dv].
+// Dk, Dv <= 256; v_heads multiple of k_heads (q / k shared across v_heads / k_heads heads).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { F32 qkv; F32 g; F32 beta; F32 state; F32 out_; int k_heads; int v_heads; int dk; int dv; } pc;
+shared float red[8];
+shared float qs[256];
+shared float ks[256];
+void main() {
+    int h = int(gl_WorkGroupID.x), t = int(gl_LocalInvocationID.x);
+    int kh = h / (pc.v_heads / pc.k_heads);
+    int kd = pc.k_heads * pc.dk;
+    float qv = t < pc.dk ? pc.qkv.v[kh * pc.dk + t] : 0.0;
+    float kv = t < pc.dk ? pc.qkv.v[kd + kh * pc.dk + t] : 0.0;
+    float qn, kn;
+    WG_SUM(qv * qv, red, qn);
+    WG_SUM(kv * kv, red, kn);
+    if (t < pc.dk) {
+        qs[t] = qv * inversesqrt(qn + 1e-6) * inversesqrt(float(pc.dk));
+        ks[t] = kv * inversesqrt(kn + 1e-6);
+    }
+    barrier();
+    if (t >= pc.dv) return;
+    float decay = exp(pc.g.v[h]);
+    float b = pc.beta.v[h];
+    float vv = pc.qkv.v[2 * kd + h * pc.dv + t];
+    uint sb = uint(h) * uint(pc.dk) * uint(pc.dv) + uint(t);
+    float mem = 0.0;
+    for (int i = 0; i < pc.dk; ++i) mem += pc.state.v[sb + uint(i * pc.dv)] * decay * ks[i];
+    float delta = (vv - mem) * b;
+    float o = 0.0;
+    for (int i = 0; i < pc.dk; ++i) {
+        uint idx = sb + uint(i * pc.dv);
+        float s = pc.state.v[idx] * decay + ks[i] * delta;
+        pc.state.v[idx] = s;
+        o += s * qs[i];
+    }
+    pc.out_.v[h * pc.dv + t] = o;
+}

@@ -1,0 +1,14 @@
+[package]
+name = "skeleton-qwen35-vulkan"
+description = "Skeleton core (DESIGN 1b.3): Qwen3.5 hybrid (Gated DeltaNet + gated attention), Vulkan, f16 weights / KV, wiring of SDK baseline blocks"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+half.workspace = true
+serde_json.workspace = true
+bespoke-sdk-vk = { path = "../../sdk/vk" }
+bespoke-sdk-weights = { path = "../../sdk/weights" }

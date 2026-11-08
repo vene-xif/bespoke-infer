@@ -1,0 +1,9 @@
+#version 460
+// y[i] = f32(table[token, i]) for i < dim.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { F16 table; F32 y; int dim; uint token; } pc;
+void main() {
+    int i = int(gl_GlobalInvocationID.x);
+    if (i < pc.dim) pc.y.v[i] = float(pc.table.v[uint(pc.token) * uint(pc.dim) + uint(i)]);
+}

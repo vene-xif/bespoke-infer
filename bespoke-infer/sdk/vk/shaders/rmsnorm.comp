@@ -1,0 +1,21 @@
+#version 460
+// Per group g of `group` elements: y = x / rms(x) * (plus1 ? 1 + w : w); w indexed within the group when wmod > 0,
+// else across the whole tensor. If z != 0: y *= silu(z) (gated norm, norm before gate). One workgroup per group.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { F32 x; F32 y; F32 w; F32 z; int group; float eps; int plus1; int wmod; int gated; } pc;
+shared float red[8];
+void main() {
+    int t = int(gl_LocalInvocationID.x);
+    int base = int(gl_WorkGroupID.x) * pc.group;
+    float ss = 0.0;
+    for (int i = t; i < pc.group; i += 256) { float v = pc.x.v[base + i]; ss += v * v; }
+    float tot; WG_SUM(ss, red, tot);
+    float r = inversesqrt(tot / float(pc.group) + pc.eps);
+    for (int i = t; i < pc.group; i += 256) {
+        float w = pc.w.v[pc.wmod > 0 ? i % pc.wmod : base + i];
+        float v = pc.x.v[base + i] * r * (pc.plus1 != 0 ? 1.0 + w : w);
+        if (pc.gated != 0) v *= silu_(pc.z.v[base + i]);
+        pc.y.v[base + i] = v;
+    }
+}

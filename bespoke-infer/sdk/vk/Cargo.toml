@@ -1,0 +1,10 @@
+[package]
+name = "bespoke-sdk-vk"
+description = "Core SDK: Vulkan runtime + baseline compute blocks (generic, shape-configured, correct before fast)"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ash = "0.38"

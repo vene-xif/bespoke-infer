@@ -1,0 +1,42 @@
+#version 460
+// Single-query causal attention over positions [0, n_kv) with GQA. One workgroup per query head.
+// q f32 [heads, D]; caches f16 [kv_heads, ctx, D]; scores scratch f32 [heads, ctx]; out f32 [heads, D]. D <= 256.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { F32 q; F16 kc; F16 vc; F32 scores; F32 out_; int heads; int kv_heads; int head_dim;
+    int ctx; int n_kv; float scale; } pc;
+shared float red[8];
+shared float qs[256];
+void main() {
+    int h = int(gl_WorkGroupID.x), t = int(gl_LocalInvocationID.x);
+    int kvh = h / (pc.heads / pc.kv_heads);
+    int D = pc.head_dim;
+    if (t < D) qs[t] = pc.q.v[h * D + t];
+    barrier();
+    uint kvbase = uint(kvh) * uint(pc.ctx) * uint(D);
+    int sbase = h * pc.ctx;
+    float m = -1e30;
+    for (int j = t; j < pc.n_kv; j += 256) {
+        uint o = kvbase + uint(j) * uint(D);
+        float s = 0.0;
+        for (int d = 0; d < D; ++d) s += qs[d] * float(pc.kc.v[o + uint(d)]);
+        s *= pc.scale;
+        pc.scores.v[sbase + j] = s;
+        m = max(m, s);
+    }
+    float mx; WG_MAX(m, red, mx);
+    float l = 0.0;
+    for (int j = t; j < pc.n_kv; j += 256) {
+        float p = exp(pc.scores.v[sbase + j] - mx);
+        pc.scores.v[sbase + j] = p;
+        l += p;
+    }
+    float tot; WG_SUM(l, red, tot);
+    memoryBarrierBuffer();
+    barrier();
+    if (t < D) {
+        float acc = 0.0;
+        for (int j = 0; j < pc.n_kv; ++j) acc += pc.scores.v[sbase + j] * float(pc.vc.v[kvbase + uint(j) * uint(D) + uint(t)]);
+        pc.out_.v[h * D + t] = acc / tot;
+    }
+}

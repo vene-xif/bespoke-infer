@@ -1,0 +1,11 @@
+#version 460
+// Strided f32 copy: for r < rows, c < cols: y[r * ys + yo + c] = x[r * xs + xo + c] (e.g. split per-head [q | gate]).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { F32 x; F32 y; int rows; int cols; int xs; int xo; int ys; int yo; } pc;
+void main() {
+    int id = int(gl_GlobalInvocationID.x);
+    if (id >= pc.rows * pc.cols) return;
+    int r = id / pc.cols, c = id % pc.cols;
+    pc.y.v[r * pc.ys + pc.yo + c] = pc.x.v[r * pc.xs + pc.xo + c];
+}
