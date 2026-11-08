@@ -895,3 +895,6 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
 - **Result:** prefill logits byte-identical (code_4097, agent_code_513). c8k prefill, interleaved: 4,972 / 4,959 /
   4,991 ms → 4,861 / 4,887 / 4,869 / 4,901 ms (**−1.9 %**). Decode's `attn_prep` (~0.26 ms per round) left as is.
 - **Verdict:** ADOPTED (default).
+- **Addendum (2026-11-09):** prefill HC RMSNorm with 256 instead of 1,024 threads per group (no bit-identity needed
+  in prefill): c8k 4,907 / 4,920 / 4,928 / 4,945 ms (1,024) vs 4,907 / 5,097 / 4,897 / 4,928 ms (256) — no gain,
+  toggle removed.
