@@ -36,6 +36,25 @@ enum Cmd {
         #[arg(long)]
         stats: Option<PathBuf>,
     },
+    /// Encode the CPU tier (WORKPLAN 3.6b): per layer, the `fraction` least-routed experts (by the statistics' counts)
+    /// in Q4L with a learned codebook and importance-weighted scales (cold experts' statistics pooled toward the layer
+    /// mean). Writes `L{layer}.q4l` files (format in `write_q4l`).
+    EncodeQ4l {
+        #[arg(long)]
+        bf16: PathBuf,
+        #[arg(long)]
+        stats: PathBuf,
+        #[arg(long, default_value_t = 0.4)]
+        fraction: f64,
+        /// Pseudo-count of layer-mean rows mixed into each expert's statistics.
+        #[arg(long, default_value_t = 256.0)]
+        prior: f64,
+        #[arg(long)]
+        out: PathBuf,
+        /// Only these layers (default all).
+        #[arg(long, value_delimiter = ',')]
+        layers: Vec<usize>,
+    },
 }
 
 const P: &str = "model.language_model";
@@ -251,8 +270,92 @@ fn q4l_error_weighted(ckb: &Checkpoint, ckq: &Checkpoint, st: &Stats, layers: &[
     Ok(())
 }
 
+impl Stats {
+    /// Mean squares pooled with the layer mean: (n·m_e + prior·m_layer) / (n + prior).
+    fn imp_pooled(&self, l: usize, e: usize, down: bool, prior: f64) -> Vec<f32> {
+        let (src, d) = if down { (&self.dn, self.inter) } else { (&self.gu, self.h) };
+        let mut layer = vec![0f64; d];
+        let mut tot = 0f64;
+        for ee in 0..self.ne {
+            let o = (l * self.ne + ee) * d;
+            for i in 0..d {
+                layer[i] += src[o + i] as f64;
+            }
+            tot += self.counts[l * self.ne + ee] as f64;
+        }
+        let n = self.counts[l * self.ne + e] as f64;
+        let o = (l * self.ne + e) * d;
+        (0..d)
+            .map(|i| {
+                let me = if n > 0.0 { src[o + i] as f64 / n } else { 0.0 };
+                let ml = layer[i] / tot.max(1.0);
+                ((n * me + prior * ml) / (n + prior) + 1e-12) as f32
+            })
+            .collect()
+    }
+}
+
+/// `L{layer}.q4l`: "Q4L1", u32 expert count, then per expert: u32 id, and for gate, up, down: u32 rows, u32 cols,
+/// 16 i8 codebook, rows·cols/32 u16 scales, rows·cols/2 u8 codes (all little-endian).
+fn write_q4l(path: &std::path::Path, experts: &[(usize, [Q4Mat; 3])]) -> Result<()> {
+    use std::io::Write;
+    let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
+    f.write_all(b"Q4L1")?;
+    f.write_all(&(experts.len() as u32).to_le_bytes())?;
+    for (e, mats) in experts {
+        f.write_all(&(*e as u32).to_le_bytes())?;
+        for m in mats {
+            f.write_all(&(m.rows as u32).to_le_bytes())?;
+            f.write_all(&(m.cols as u32).to_le_bytes())?;
+            f.write_all(&m.codebook.map(|c| c as u8))?;
+            for s in &m.scales {
+                f.write_all(&s.to_le_bytes())?;
+            }
+            f.write_all(&m.codes)?;
+        }
+    }
+    Ok(())
+}
+
+fn encode_q4l(bf16: PathBuf, stats: PathBuf, fraction: f64, prior: f64, out: PathBuf, layers: Vec<usize>) -> Result<()> {
+    let ckb = Checkpoint::open(&bf16).context("bf16 checkpoint")?;
+    let st = Stats::open(&stats)?;
+    std::fs::create_dir_all(&out)?;
+    let nl = st.counts.len() / st.ne;
+    let layers: Vec<usize> = if layers.is_empty() { (0..nl).collect() } else { layers };
+    let n_pick = ((st.ne as f64) * fraction).round() as usize;
+    let mut index = serde_json::Map::new();
+    for l in layers {
+        let t0 = std::time::Instant::now();
+        let mut order: Vec<usize> = (0..st.ne).collect();
+        order.sort_by_key(|&e| (st.counts[l * st.ne + e], e));
+        let mut pick: Vec<usize> = order[..n_pick].to_vec();
+        pick.sort();
+        let enc: Vec<(usize, [Q4Mat; 3])> = pick
+            .par_iter()
+            .map(|&e| {
+                let mut m = vec![];
+                for (name, row0, nrows, down) in [("gate_up_proj", 0usize, 640usize, false), ("gate_up_proj", 640, 640, false), ("down_proj", 0, 2560, true)] {
+                    let (w, cols) = bf16_slice(&ckb, &format!("{P}.layers.{l}.mlp.experts.{name}"), e, row0, nrows).unwrap();
+                    let imp = st.imp_pooled(l, e, down, prior);
+                    let cb = learned_codebook(&w);
+                    m.push(Q4Mat::quantize_weighted(&w, nrows, cols, cb, Some(&imp)));
+                }
+                let [g, u, d]: [Q4Mat; 3] = m.try_into().ok().unwrap();
+                (e, [g, u, d])
+            })
+            .collect();
+        write_q4l(&out.join(format!("L{l}.q4l")), &enc)?;
+        index.insert(l.to_string(), serde_json::json!(pick));
+        eprintln!("layer {l}: {} experts in {:.0} s", enc.len(), t0.elapsed().as_secs_f64());
+        std::fs::write(out.join("index.json"), serde_json::to_vec(&serde_json::json!({"fraction": fraction, "prior": prior, "layers": index}))?)?;
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     match Cli::parse().cmd {
         Cmd::Q4lError { bf16, exl3, layers, experts, stats } => q4l_error(bf16, exl3, layers, experts, stats),
+        Cmd::EncodeQ4l { bf16, stats, fraction, prior, out, layers } => encode_q4l(bf16, stats, fraction, prior, out, layers),
     }
 }
