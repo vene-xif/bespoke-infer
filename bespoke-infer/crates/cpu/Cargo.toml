@@ -1,0 +1,9 @@
+[package]
+name = "bespoke-cpu"
+description = "CPU expert tier: 4-bit non-uniform expert format and AVX2/VNNI kernels (WORKPLAN 3.2)"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+half.workspace = true

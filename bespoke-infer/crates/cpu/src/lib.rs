@@ -1,0 +1,361 @@
+//! CPU expert tier prototype (WORKPLAN 3.2): MoE experts computed on the CPU while the GPU works, as a second path for
+//! cache misses beside PCIe.
+//!
+//! Format `Q4L` (4-bit lookup): each weight row is split into blocks of 32; a block is an f16 scale and 16 bytes of
+//! 4-bit codes; a code indexes a 16-entry int8 codebook (per matrix; the IQ4_NL grid by default, a learned one later).
+//! Activations are quantized per 32-block to int8 with an f32 scale. A block's dot product is one `pshufb` lookup per
+//! 16 codes plus VNNI `vpdpbusd` (AVX-VNNI) or `pmaddubsw` + `pmaddwd` (AVX2) — the llama.cpp IQ4_NL scheme.
+//!
+//! The kernels read each weight row once for all T activation rows (verify batches), and a persistent spin pool
+//! splits output rows across cores (thread spawns cost tens of µs, far above an expert's budget).
+
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+
+pub const BLOCK: usize = 32;
+/// llama.cpp's IQ4_NL grid.
+pub const IQ4NL: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
+
+/// One quantized matrix: `rows` outputs × `cols` inputs (cols % 32 == 0). Block layout per row: scales then codes.
+#[derive(Clone)]
+pub struct Q4Mat {
+    pub rows: usize,
+    pub cols: usize,
+    pub codebook: [i8; 16],
+    /// rows × cols/32 f16 scales.
+    pub scales: Vec<u16>,
+    /// rows × cols/2 bytes: byte j of a block holds codes of elements j (low nibble) and j + 16 (high nibble).
+    pub codes: Vec<u8>,
+}
+
+impl Q4Mat {
+    pub fn bytes(&self) -> usize {
+        self.scales.len() * 2 + self.codes.len()
+    }
+
+    /// Round-to-nearest into the codebook with a per-block scale chosen from a few candidates by squared error
+    /// (prototype quantizer; the kit's importance-weighted encoder replaces it).
+    pub fn quantize(w: &[f32], rows: usize, cols: usize, codebook: [i8; 16]) -> Q4Mat {
+        assert_eq!(cols % BLOCK, 0);
+        let nb = cols / BLOCK;
+        let mut scales = vec![0u16; rows * nb];
+        let mut codes = vec![0u8; rows * cols / 2];
+        let cb: Vec<f32> = codebook.iter().map(|&c| c as f32).collect();
+        let cmax = cb.iter().fold(0f32, |a, &b| a.max(b.abs()));
+        for r in 0..rows {
+            for b in 0..nb {
+                let x = &w[r * cols + b * BLOCK..r * cols + (b + 1) * BLOCK];
+                let amax = x.iter().fold(0f32, |a, &v| a.max(v.abs()));
+                let (mut best_d, mut best_err, mut best_q) = (0f32, f32::INFINITY, [0u8; BLOCK]);
+                for f in [0.85f32, 0.9, 0.95, 1.0, 1.05] {
+                    let d = if amax > 0.0 { amax / cmax * f } else { 1.0 };
+                    let mut q = [0u8; BLOCK];
+                    let mut err = 0f32;
+                    for (i, &v) in x.iter().enumerate() {
+                        let t = v / d;
+                        let (mut bi, mut be) = (0usize, f32::INFINITY);
+                        for (ci, &c) in cb.iter().enumerate() {
+                            let e = (c - t).abs();
+                            if e < be {
+                                be = e;
+                                bi = ci;
+                            }
+                        }
+                        q[i] = bi as u8;
+                        let rv = cb[bi] * d - v;
+                        err += rv * rv;
+                    }
+                    if err < best_err {
+                        best_err = err;
+                        best_d = d;
+                        best_q = q;
+                    }
+                }
+                scales[r * nb + b] = half::f16::from_f32(best_d).to_bits();
+                let o = (r * nb + b) * 16;
+                for j in 0..16 {
+                    codes[o + j] = best_q[j] | (best_q[j + 16] << 4);
+                }
+            }
+        }
+        Q4Mat { rows, cols, codebook, scales, codes }
+    }
+
+    /// Dequantized weight (reference).
+    pub fn get(&self, r: usize, c: usize) -> f32 {
+        let nb = self.cols / BLOCK;
+        let (b, i) = (c / BLOCK, c % BLOCK);
+        let byte = self.codes[(r * nb + b) * 16 + (i % 16)];
+        let code = if i < 16 { byte & 15 } else { byte >> 4 };
+        half::f16::from_bits(self.scales[r * nb + b]).to_f32() * self.codebook[code as usize] as f32
+    }
+}
+
+/// Activations quantized per 32-block: T rows of `cols` int8 values and T × cols/32 f32 scales.
+pub struct Q8Act {
+    pub t: usize,
+    pub cols: usize,
+    pub q: Vec<i8>,
+    pub d: Vec<f32>,
+}
+
+impl Q8Act {
+    pub fn quantize(x: &[f32], t: usize, cols: usize) -> Q8Act {
+        let nb = cols / BLOCK;
+        let mut q = vec![0i8; t * cols];
+        let mut d = vec![0f32; t * nb];
+        for r in 0..t {
+            for b in 0..nb {
+                let s = &x[r * cols + b * BLOCK..r * cols + (b + 1) * BLOCK];
+                let amax = s.iter().fold(0f32, |a, &v| a.max(v.abs()));
+                let dd = amax / 127.0;
+                d[r * nb + b] = dd;
+                let inv = if dd > 0.0 { 1.0 / dd } else { 0.0 };
+                for (i, &v) in s.iter().enumerate() {
+                    q[r * cols + b * BLOCK + i] = (v * inv).round() as i8;
+                }
+            }
+        }
+        Q8Act { t, cols, q, d }
+    }
+}
+
+/// Scalar reference: out[t][r] = Σ_c w[r][c] · x[t][c] on the quantized operands.
+pub fn matmul_ref(w: &Q4Mat, x: &Q8Act, out: &mut [f32]) {
+    let nb = w.cols / BLOCK;
+    for t in 0..x.t {
+        for r in 0..w.rows {
+            let mut acc = 0f32;
+            for b in 0..nb {
+                let mut s = 0i32;
+                for i in 0..BLOCK {
+                    let byte = w.codes[(r * nb + b) * 16 + (i % 16)];
+                    let code = if i < 16 { byte & 15 } else { byte >> 4 };
+                    s += w.codebook[code as usize] as i32 * x.q[t * w.cols + b * BLOCK + i] as i32;
+                }
+                acc += s as f32 * half::f16::from_bits(w.scales[r * nb + b]).to_f32() * x.d[t * nb + b];
+            }
+            out[t * w.rows + r] = acc;
+        }
+    }
+}
+
+/// Rows `r0..r1` of `out[t][r]` (row stride w.rows), AVX2 (+ AVX-VNNI when available).
+///
+/// # Safety
+/// Needs AVX2 (checked by the caller); `out` must hold x.t × w.rows values.
+#[target_feature(enable = "avx2,fma")]
+pub unsafe fn matmul_rows_avx2(w: &Q4Mat, x: &Q8Act, out: *mut f32, r0: usize, r1: usize, vnni: bool) {
+    use std::arch::x86_64::*;
+    let nb = w.cols / BLOCK;
+    let cb = _mm_loadu_si128(w.codebook.as_ptr() as *const __m128i);
+    let cb2 = _mm256_broadcastsi128_si256(cb);
+    let m4 = _mm256_set1_epi8(0x0f);
+    let ones = _mm256_set1_epi16(1);
+    const TMAX: usize = 8;
+    debug_assert!(x.t <= TMAX);
+    for r in r0..r1 {
+        let mut acc = [_mm256_setzero_ps(); TMAX];
+        let codes = w.codes.as_ptr().add(r * nb * 16);
+        let scales = w.scales.as_ptr().add(r * nb);
+        for b in 0..nb {
+            // 16 code bytes → 32 int8 weights: low nibbles are elements 0..16, high nibbles 16..32.
+            let raw = _mm_loadu_si128(codes.add(b * 16) as *const __m128i);
+            let both = _mm256_set_m128i(_mm_srli_epi16(raw, 4), raw);
+            let idx = _mm256_and_si256(both, m4);
+            let wq = _mm256_shuffle_epi8(cb2, idx);
+            let ws = half::f16::from_bits(*scales.add(b)).to_f32();
+            let wabs = _mm256_sign_epi8(wq, wq);
+            for t in 0..x.t {
+                let xq = _mm256_loadu_si256(x.q.as_ptr().add(t * w.cols + b * BLOCK) as *const __m256i);
+                let xs = _mm256_sign_epi8(xq, wq);
+                let dot = if vnni { dpbusd(wabs, xs) } else { _mm256_madd_epi16(_mm256_maddubs_epi16(wabs, xs), ones) };
+                let sc = _mm256_set1_ps(ws * *x.d.get_unchecked(t * nb + b));
+                acc[t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dot), sc, acc[t]);
+            }
+        }
+        for t in 0..x.t {
+            let v = acc[t];
+            let s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+            let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+            let s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+            *out.add(t * w.rows + r) = _mm_cvtss_f32(s);
+        }
+    }
+}
+
+/// u8 × s8 dot products into 8 i32 lanes (`vpdpbusd`, AVX-VNNI, VEX-encoded).
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn dpbusd(u: std::arch::x86_64::__m256i, s: std::arch::x86_64::__m256i) -> std::arch::x86_64::__m256i {
+    use std::arch::x86_64::*;
+    let mut acc = _mm256_setzero_si256();
+    std::arch::asm!("{{vex}} vpdpbusd {acc}, {u}, {s}", acc = inout(ymm_reg) acc, u = in(ymm_reg) u, s = in(ymm_reg) s,
+                    options(pure, nomem, nostack));
+    acc
+}
+
+pub fn has_avx2() -> bool {
+    std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+}
+
+pub fn has_vnni() -> bool {
+    // AVX-VNNI (VEX) is CPUID leaf 7 subleaf 1, EAX bit 4.
+    let r = unsafe { std::arch::x86_64::__cpuid_count(7, 1) };
+    (r.eax >> 4) & 1 == 1
+}
+
+/// Persistent spin pool: `run(n, f)` calls f(i, n) for i in 0..n across the workers and the caller, then returns.
+/// Workers busy-wait (no sleeps: C-state wake-ups cost more than an expert).
+pub struct SpinPool {
+    n: usize,
+    epoch: Arc<AtomicU64>,
+    done: Arc<AtomicUsize>,
+    job: Arc<std::sync::Mutex<Option<JobPtr>>>,
+    stop: Arc<AtomicBool>,
+    handles: Vec<std::thread::JoinHandle<()>>,
+}
+
+#[derive(Clone, Copy)]
+struct JobPtr(*const (dyn Fn(usize, usize) + Sync));
+unsafe impl Send for JobPtr {}
+
+impl SpinPool {
+    /// `n` participants including the calling thread; workers are pinned to cores 1..n when `pin`.
+    pub fn new(n: usize) -> SpinPool {
+        let epoch = Arc::new(AtomicU64::new(0));
+        let done = Arc::new(AtomicUsize::new(0));
+        let job: Arc<std::sync::Mutex<Option<JobPtr>>> = Arc::new(std::sync::Mutex::new(None));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut handles = vec![];
+        for i in 1..n {
+            let (epoch, done, job, stop) = (epoch.clone(), done.clone(), job.clone(), stop.clone());
+            handles.push(std::thread::spawn(move || {
+                let mut seen = 0u64;
+                loop {
+                    let e = epoch.load(Ordering::Acquire);
+                    if e == seen {
+                        if stop.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        std::hint::spin_loop();
+                        continue;
+                    }
+                    seen = e;
+                    let jp = job.lock().unwrap().unwrap();
+                    unsafe { (*jp.0)(i, n) };
+                    done.fetch_add(1, Ordering::AcqRel);
+                }
+            }));
+        }
+        SpinPool { n, epoch, done, job, stop, handles }
+    }
+
+    pub fn threads(&self) -> usize {
+        self.n
+    }
+
+    pub fn run(&self, f: &(dyn Fn(usize, usize) + Sync)) {
+        // Lifetime erased: the workers finish (done == n - 1) before this returns.
+        let jp = JobPtr(unsafe { std::mem::transmute::<&(dyn Fn(usize, usize) + Sync), &'static (dyn Fn(usize, usize) + Sync)>(f) });
+        *self.job.lock().unwrap() = Some(jp);
+        self.done.store(0, Ordering::Release);
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        f(0, self.n);
+        while self.done.load(Ordering::Acquire) < self.n - 1 {
+            std::hint::spin_loop();
+        }
+    }
+}
+
+impl Drop for SpinPool {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        for h in self.handles.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
+/// out[t][r] for all rows, split across the pool.
+pub fn matmul(pool: &SpinPool, w: &Q4Mat, x: &Q8Act, out: &mut [f32]) {
+    assert!(out.len() >= x.t * w.rows && x.cols == w.cols && x.t <= 8);
+    let vnni = has_vnni();
+    let ptr = out.as_mut_ptr() as usize;
+    pool.run(&|i, n| {
+        // Row ranges in multiples of 8 rows (cache-line friendly writes).
+        let per = w.rows.div_ceil(n).div_ceil(8) * 8;
+        let (r0, r1) = ((i * per).min(w.rows), ((i + 1) * per).min(w.rows));
+        if r0 < r1 {
+            unsafe { matmul_rows_avx2(w, x, ptr as *mut f32, r0, r1, vnni) };
+        }
+    });
+}
+
+/// A SwiGLU expert: gate, up (inter × hidden), down (hidden × inter).
+pub struct Expert {
+    pub gate: Q4Mat,
+    pub up: Q4Mat,
+    pub down: Q4Mat,
+}
+
+impl Expert {
+    pub fn bytes(&self) -> usize {
+        self.gate.bytes() + self.up.bytes() + self.down.bytes()
+    }
+
+    /// y[t] = down(silu(gate x[t]) · up x[t]) for T ≤ 8 rows of `x` (hidden wide).
+    pub fn forward(&self, pool: &SpinPool, x: &[f32], t: usize) -> Vec<f32> {
+        let (h, inter) = (self.gate.cols, self.gate.rows);
+        let xq = Q8Act::quantize(x, t, h);
+        let mut g = vec![0f32; t * inter];
+        let mut u = vec![0f32; t * inter];
+        matmul(pool, &self.gate, &xq, &mut g);
+        matmul(pool, &self.up, &xq, &mut u);
+        let a: Vec<f32> = g.iter().zip(&u).map(|(&g, &u)| g / (1.0 + (-g).exp()) * u).collect();
+        let aq = Q8Act::quantize(&a, t, inter);
+        let mut y = vec![0f32; t * h];
+        matmul(pool, &self.down, &aq, &mut y);
+        y
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rnd(n: usize, seed: u64) -> Vec<f32> {
+        let mut s = seed;
+        (0..n)
+            .map(|_| {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((s >> 33) as f32 / (1u64 << 31) as f32 - 0.5) * 2.0
+            })
+            .collect()
+    }
+
+    #[test]
+    fn kernel_matches_reference() {
+        if !has_avx2() {
+            return;
+        }
+        let (rows, cols, t) = (72, 256, 3);
+        let w = Q4Mat::quantize(&rnd(rows * cols, 1), rows, cols, IQ4NL);
+        let x = Q8Act::quantize(&rnd(t * cols, 2), t, cols);
+        let mut a = vec![0f32; t * rows];
+        let mut b = vec![0f32; t * rows];
+        matmul_ref(&w, &x, &mut a);
+        let pool = SpinPool::new(3);
+        matmul(&pool, &w, &x, &mut b);
+        for (p, q) in a.iter().zip(&b) {
+            assert!((p - q).abs() <= 1e-3 * p.abs().max(1.0), "{p} vs {q}");
+        }
+        if has_vnni() {
+            let mut c = vec![0f32; t * rows];
+            unsafe { matmul_rows_avx2(&w, &x, c.as_mut_ptr(), 0, rows, false) };
+            for (p, q) in a.iter().zip(&c) {
+                assert!((p - q).abs() <= 1e-3 * p.abs().max(1.0));
+            }
+        }
+    }
+}

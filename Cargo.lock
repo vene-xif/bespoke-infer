@@ -178,6 +178,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "bespoke-cpu"
+version = "0.1.0"
+dependencies = [
+ "half",
+]
+
+[[package]]
 name = "bespoke-cuda"
 version = "0.1.0"
 dependencies = [
