@@ -123,6 +123,12 @@ for think in (False, True):
     args = json.loads(calls[0]["function"]["arguments"]) if ok else {}
     check(f"named tool_choice → that function, enum respected (thinking={think})",
           ok and args.get("unit") in ("c", "f") and "city" in args, text[:300])
+hist = [{"role": "user", "content": "Read README.md"},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "call_1", "type": "function",
+         "function": {"name": "read_file", "arguments": "{\"path\": \"README.md\"}"}}]},
+        {"role": "tool", "tool_call_id": "call_1", "content": "# Demo\nA demo project."}]
+code, text = chat({"tools": TOOLS, "reasoning_effort": "none"}, hist, max_tokens=40)
+check("tool-call history with string arguments (OpenAI format)", code == 200, f"{code} {text[:200]}")
 code, text = chat({"tools": TOOLS, "tool_choice": "none", "reasoning_effort": "none"},
                   [{"role": "user", "content": "Read the file src/main.rs please."}], max_tokens=60)
 msg = json.loads(text)["choices"][0]["message"] if code == 200 else {}

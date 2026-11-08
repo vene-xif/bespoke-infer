@@ -13,6 +13,22 @@ pub fn normalize_messages(messages: &Value) -> Result<Value, String> {
         if m.get("role").and_then(|r| r.as_str()) == Some("developer") {
             m["role"] = Value::String("system".into());
         }
+        // OpenAI clients send tool-call arguments as a JSON string; the template iterates them as a mapping.
+        if let Some(calls) = m.get_mut("tool_calls").and_then(|c| c.as_array_mut()) {
+            for c in calls {
+                let f = if c.get("function").is_some() { c.get_mut("function").unwrap() } else { c };
+                if let Some(Value::String(a)) = f.get("arguments") {
+                    let parsed = if a.trim().is_empty() {
+                        Some(Value::Object(Map::new()))
+                    } else {
+                        serde_json::from_str::<Value>(a).ok().filter(|v| v.is_object())
+                    };
+                    if let Some(v) = parsed {
+                        f["arguments"] = v;
+                    }
+                }
+            }
+        }
         if let Some(parts) = m.get("content").and_then(|c| c.as_array()) {
             for p in parts {
                 let ty = p.get("type").and_then(|t| t.as_str()).unwrap_or("");
@@ -99,6 +115,11 @@ mod tests {
         let m = normalize_messages(&json!([{"role": "developer", "content": "be brief"}, {"role": "user", "content": [{"type": "text", "text": "hi"}]}])).unwrap();
         assert_eq!(m[0]["role"], "system");
         assert_eq!(m[1]["content"][0]["text"], "hi");
+        let m = normalize_messages(&json!([{"role": "assistant", "content": null, "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{\"x\": 1}"}},
+            {"id": "c2", "type": "function", "function": {"name": "g", "arguments": ""}}]}])).unwrap();
+        assert_eq!(m[0]["tool_calls"][0]["function"]["arguments"]["x"], 1);
+        assert!(m[0]["tool_calls"][1]["function"]["arguments"].is_object());
         let e = normalize_messages(&json!([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:"}}]}]));
         assert!(e.unwrap_err().contains("text-only"));
     }
