@@ -769,3 +769,19 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   [48][2560][2560], `hess_dn.f32` [48][640][640], `hess_rows.json`.
 - **Result:** 64 chunks × 4,096 tokens in 302 s → `/mnt/barbara/bespoke/stats/calib-v0h`. Used by quant LOG L-003.
 - **Verdict:** ADOPTED (opt-in).
+
+## L-048 · Prefill Hadamard rotations by warp shuffles
+
+- **Date:** 2026-11-08
+- **Change:** `rot_rows_in_w` / `rot_rows_out_w` / `rot_rows_in_g_w` / `rot_rows_out_g_w` (prefill.cu): one warp per
+  128-element block (element i = lane·4 + e; stages h = 1, 2 in registers, h = 4..64 by `shfl_xor`), 4 blocks per
+  128-thread CUDA block, float4 / half4 vector loads and stores, no `__syncthreads` (the originals: 128 threads per
+  block, 2 barriers per stage, scalar accesses). Explicit `__fadd_rn` / `__fsub_rn` / `__fmul_rn` stop FMA contraction
+  so the arithmetic matches the shared-memory versions. `BESPOKE_ROT_W=0` restores the originals.
+- **Result:** prefill logits **byte-identical** (`gpu-forward --prefill`, code_4097 + agent_code_513). code_4097
+  prefill passes (2 prefills per run, 2 runs each, interleaved): 3,950 / 3,711 / 3,753 / 3,727 ms → 3,573 / 3,547 /
+  3,574 / 3,549 ms (median −4.8 %); MoE phase −120 ms, mixers −50 ms.
+- **Side finding:** a first version that let nvcc contract products into FMAs was *closer* to BF16 (KL 0.142 vs
+  0.163 on the two cases; 0.049 between the variants) — prefill rounding matters for quality; candidate quality
+  toggle later (fewer roundings in rotations / GEMM prologues).
+- **Verdict:** ADOPTED (default on).

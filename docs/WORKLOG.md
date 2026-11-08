@@ -511,3 +511,11 @@ Entry template:
 - Strata (its log): prefill 1,573–2,040 t/s at 8k–60k; ours ~1,020–1,270 flat. Target rows need ~1.5–2×.
 - Next (new WORKPLAN 2.18): fuse the expert input / output Hadamard rotations into the grouped EXL3 GEMM (operand
   load / epilogue), then measure stall share at 16k (pass length vs streaming).
+
+## 2.18 · prefill warp rotations · 2026-11-08 night
+- cuda LOG L-048: warp-shuffle Hadamard rotations in prefill, byte-identical logits, prefill −4.8 % (code_4097
+  passes median ~3,740 → ~3,560 ms). Default on (`BESPOKE_ROT_W=0` off). Side finding: FMA-contracted rotations gave
+  better KL vs BF16 (0.142 vs 0.163) — logged as a quality lever.
+  Reproduce: `BESPOKE_ROT_W={0,1} BESPOKE_PF_TIME=1 BESPOKE_MTP=1 bespoke gpu-spec-eval ... --case code_4097 --prompt
+  4097 --n 4`; identity: `gpu-forward --prefill --cases code_4097,agent_code_513 --out DIR` + `cmp`.
+- Next: prefill stall share at 16k; dense GEMM / attention at depth.
