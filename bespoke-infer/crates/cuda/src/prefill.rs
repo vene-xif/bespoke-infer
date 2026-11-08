@@ -19,7 +19,7 @@ pub struct PrefillKernels {
     dense2: CudaFunction,
     gdn2: CudaFunction,
     attn2: CudaFunction,
-    /// Tiled tensor-core attention (cuda LOG L-052): BESPOKE_PF_ATTN=tile (opt-in until measured).
+    /// Tiled tensor-core attention (cuda LOG L-052): default; BESPOKE_PF_ATTN=3 / 2 / 1 for the per-row kernels.
     attn_tile: Option<CudaFunction>,
     attn_bitmap: CudaFunction,
     gdn_norm: CudaFunction,
@@ -93,7 +93,7 @@ impl PrefillKernels {
             dense2: f("dense_gemm2")?,
             gdn2: f("gdn_seq2")?,
             attn2: f(if std::env::var("BESPOKE_PF_ATTN").as_deref() == Ok("2") { "attn_rows2" } else { "attn_rows3" })?,
-            attn_tile: if std::env::var("BESPOKE_PF_ATTN").as_deref() == Ok("tile") { Some(f("attn_tile")?) } else { None },
+            attn_tile: if matches!(std::env::var("BESPOKE_PF_ATTN").as_deref(), Ok("3") | Ok("2") | Ok("1")) { None } else { Some(f("attn_tile")?) },
             attn_bitmap: f("attn_bitmap")?,
             gdn_norm: f("gdn_norm_rows")?,
             dense_reduce: f("dense_reduce")?,
