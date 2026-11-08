@@ -117,6 +117,27 @@ Pinned in a top-down design conversation with the owner. Specifics (contract det
 - **Bespoke-Harness is just another client of the shell**, no special coupling or access; developed separately,
   sharing only the per-model-tuning idea.
 
+#### 1b.1 Shell ↔ core contract (owner, 2026-11-08)
+
+- **Wire format: the core is itself a basic OpenAI-style HTTP + SSE endpoint** on a local port, plus a few extra
+  endpoints. Any core can be tested directly with curl / Pi / the OpenAI SDK (debuggability).
+- **Dialects are the shell's job.** The shell normalises every client dialect (thinking controls, tool-call and
+  streaming variants, ...) into one canonical strict OpenAI subset; cores implement only that subset; the shell
+  translates responses back to the client's dialect.
+- **Capabilities** (tools, constrained output, vision, logprobs, speculation, ...) are declared in the manifest and on
+  `/capabilities`. A request needing a missing capability is **rejected** with a clear error; the shell never
+  emulates (no prompt-injected tools, no retry-until-valid JSON).
+- **Prompt cache split.** KV state is core-internal (VRAM, core-specific layout / KV quant, recurrent states that can
+  only be snapshotted, token-keyed), so the shell can't hold it, but it owns everything around it: **policy**
+  (keep / evict / pin per session), the **index** (keyed by message-prefix hash) and the **cold tiers** (RAM / disk) of
+  **opaque blobs**. The core exposes only export-state-at-point → blob and import-blob, plus its own VRAM hot tier
+  (both normally from the SDK).
+- **Concurrency** (owner: "good enough for now", revisit after building): the core declares **N slots**; the shell
+  queues beyond that and the core batches within its slots. Blobs are immutable, write-once, ref-counted (never evict
+  one in use; duplicate exports are dropped). Exports only at defined points (request end or core-announced
+  checkpoints), never mid-step. The shell is the single owner of scheduling and cache state; no locks across the
+  process boundary.
+
 ## 2. Core problem and principles
 
 The underlying problem is **moving targets**. The motivating case is hermes-agent: the user's machine, model and backend stayed the same, the harness kept changing upstream, and an unchanged model got worse over time (failing tool calls, odd behavior). Hand-maintaining per-machine, per-model backends would hit the same rot from the other side.
