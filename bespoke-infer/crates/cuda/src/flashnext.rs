@@ -1190,8 +1190,6 @@ impl<'a> Engine<'a> {
     ) -> Result<Self> {
         let module = gpu.ctx.load_module(Ptx::from_binary(cubins::FLASHNEXT.to_vec()))?;
         let f = |n: &str| module.load_function(n);
-        // BESPOKE_ROT_W=0: the shared-memory H128 rotations (warp versions are bit-identical, cuda LOG L-048 / L-049).
-        let rot_w = std::env::var("BESPOKE_ROT_W").as_deref() != Ok("0");
         let k = Kernels {
             gemv_rows: f("gemv_rows_v")?,
             exl3_gemv: f("exl3_gemv_plain")?,
@@ -1225,7 +1223,7 @@ impl<'a> Engine<'a> {
             ple_conv: f("ple_conv")?,
             b_rot_in: f("batch_rot_in")?,
             v11: std::env::var("BESPOKE_GEMV").is_err(),
-            rot_in_xb: f(if rot_w { "rot_in_xb_w" } else { "rot_in_xb" })?,
+            rot_in_xb: f("rot_in_xb")?,
             gemv11: f("batch_gemv11")?,
             moe_mid: f("moe_mid")?,
             argmax_prob: f("argmax_prob")?,
@@ -1237,7 +1235,7 @@ impl<'a> Engine<'a> {
                 Ok("9w") => "batch_gemv9w",
                 _ => "batch_gemv9",
             })?,
-            b_rot_out: f(if rot_w { "batch_rot_out_w" } else { "batch_rot_out" })?,
+            b_rot_out: f("batch_rot_out")?,
             b_gemv_rows: f("batch_gemv4_rows")?,
             b_gemv_f: f("batch_gemv4f")?,
             b_gemv_rows_t: (1..=8).map(|n| f(&format!("batch_gemv4_rows_{n}"))).collect::<std::result::Result<Vec<_>, _>>()?,
@@ -1251,7 +1249,7 @@ impl<'a> Engine<'a> {
             moe_desc: f("moe_build_desc")?,
             moe_desc_uniq: f("moe_desc_uniq")?,
             rot_in_rows: f("rot_in_rows")?,
-            rot_out_rows: f(if rot_w { "rot_out_rows_w" } else { "rot_out_rows" })?,
+            rot_out_rows: f("rot_out_rows")?,
             swiglu_uniq: f("swiglu_uniq")?,
             combine_uniq: f("combine_uniq")?,
             gemv9_rows: (1..=8).map(|n| f(&format!("batch_gemv9_rows_{n}"))).collect::<std::result::Result<Vec<_>, _>>()?,
