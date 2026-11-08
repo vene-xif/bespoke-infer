@@ -10,7 +10,8 @@
 - **Prefill progress (2026-11-08/09 night):** tiled tensor-core prefill attention (cuda LOG L-052: attention 2.2×
   faster, better KL) and warp-shuffle rotations (L-048): **8k prefill ~1,640 t/s** (was ~1,500 measured the same
   way), 18.5k ~1,400 t/s. Strata: 1,573–2,040 at 8k–60k; target ≥ 1.2× of each. Decode unchanged (~62 t/s at 4k and
-  at 18.5k; Strata 80–98).
+  at 18.5k; Strata 80–98). **W1 (owner harness, single run): prefill mean ~1,366 t/s (Strata ~1,260 → 1.08×; was
+  ~1,180), decode ~59 t/s (Strata ~89).**
 
 - **For the owner — decode +20 % with the pinned quant looks out of reach (2026-11-08 night, details WORKLOG).**
   A speculative round on a 4k code prompt is ~38.5 ms (≈ 62 t/s): verify 32.4 ms (EXL3 GEMVs ~13.5 ms, other kernels

@@ -533,3 +533,11 @@ Entry template:
 - Prefill now (undisturbed, this session): 4k ~1,330 t/s (before attn_tile), 8k ~1,640, 18.5k ~1,400. Strata (its log):
   8.4k–10.5k 1,573–1,945; 16.6k 2,040; 33k 1,427–2,012; 61k 1,983. Target ≥ 1.2× → ~1.9–2.4k t/s. Next prefill levers:
   dense EXL3 GEMM (18 %), grouped expert GEMM (15 %), f16 dense GEMM (11 %), expert-stream waits at depth (12 %).
+
+## W1 re-run after L-048 / L-052 · 2026-11-08 23:41 VENE time
+- Owner harness (`scratch/w1_now.sh`: veneserve2.sh at ctx 65536, `bench_ab.py http://127.0.0.1:8095 OUT --limit 5000
+  --bias --warm` with `PYTHONPATH=scratch/xolotl/tools`; results in `scratch/w1-now.out`): prefill 1,420 / 1,293 /
+  1,390 / 1,361 t/s (**mean ~1,366**, was ~1,180), decode 65.5 / 50.8 / 69.1 / 52.0 t/s (mean ~59.4; was ~63, within
+  the per-case acceptance spread: 0.68–0.82). Strata W1 (gsq-run-1): prefill ~1,260, decode ~89. **W1 prefill now
+  ~1.08× Strata** (target 1.2× = ~1,512: +11 % to go); decode ~0.67×.
+- Single runs, not the alternating-median protocol (DESIGN §9) — progress tracking only.
