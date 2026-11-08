@@ -177,3 +177,20 @@ Entry template:
   Server: second checkpoint at the last user turn; depth_sweep append cases now warm with the base turn only (the
   earlier warm-up with a different last message couldn't be reused by either engine; Strata's append numbers need a
   rerun with the new warm-up). Strata's own config needs ~13 min to start (FUSE reads).
+
+## 2.2 · Routing traces and drafter profile · 2026-11-08
+- Done: `BESPOKE_ROUTE_TRACE=<file>` (cuda `Engine::trace`: kind 0 decoded/verified rows, all 48 layers' top-10;
+  kind 1 drafts' MTP-layer top-10; kind 2 per-layer prefill expert counts), `tools/route_stats.py`.
+- Measured (mixed workload: 2 W1 cases × 2,000 tokens, 6 W2 prompts × 512, W4 short set; 12,577 rows, 4,145
+  drafts; trace `scratch/routes.bin`, stats `scratch/route-stats-1.json`):
+  - Per layer, 90 % of uses need ~263 of 512 experts (50 % → 75, 95 % → 322, 99 % → 413); deep layers are more
+    concentrated (~185–210) than early ones (~330–350). "Globally hot ≈ 50 %" (owner's prior) confirmed.
+  - Best static set of N (layer, expert) pairs: 2,048 → 38 % of uses, 4,096 → 55 %, 7,200 (≈ our VRAM) → 73 %,
+    12,288 → 89 %. Our adaptive LFU reaches 85–89 % at 7,200 slots: organic residency is worth ~13–16 points.
+  - Hot-set drift: the top-7,200 of the first half of the trace overlaps 71 % with the second half's.
+  - Drafter: 469 of 512 experts used; 90 % coverage needs 273; top-10 share only 17 % (not very skewed). Pinning
+    80 % coverage = 195 experts ≈ 460 MB at 3.5 bits.
+  - Prefill: 90 % coverage ~222 experts per layer; ~506 of 512 used per pass.
+- Learned: tiers must be organic (static placement loses ~15 points of hits); a CPU tier would serve a long tail
+  that is large (the last 10 % of uses spread over ~250 experts per layer).
+- Next: 2.3 drafter never stalls.

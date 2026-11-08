@@ -114,7 +114,7 @@ Design source: plan-so-far sections A, C, D, E.
 - [ ] **2.1 Depth-sweep benchmark** (standing): single prompts at 8k/16k/32k/64k plus "long
   conversation, new turn appended", identical against Strata and Bespoke; reproduce Strata's
   ~2,000 t/s prefill at depth. Also W5 properly.
-- [ ] **2.2 Routing traces and drafter profiling**: record main and drafter expert routing on the
+- [x] **2.2 Routing traces and drafter profiling**: record main and drafter expert routing on the
   calibration-like mix (serves Phases 2 and 3). Drafter usage histogram (skew, hot set size).
 - [ ] **2.3 Drafter: never stall** (skip non-resident drafter experts, renormalize), top-k sweep,
   pinning of the drafter's hot set. Oracle: accepted tokens/s over full rounds.
