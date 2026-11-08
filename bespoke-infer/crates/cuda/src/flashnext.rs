@@ -556,6 +556,8 @@ struct Kernels {
     route_skip: CudaFunction,
     cpu_post: CudaFunction,
     cpu_gather: CudaFunction,
+    cpu_post_rows: CudaFunction,
+    cpu_gather_rows: CudaFunction,
     ple_gate: CudaFunction,
     ple_conv: CudaFunction,
     b_rot_in: CudaFunction,
@@ -1188,6 +1190,8 @@ impl<'a> Engine<'a> {
             route_skip: f("route_skip_missing")?,
             cpu_post: f("cpu_post")?,
             cpu_gather: f("cpu_gather")?,
+            cpu_post_rows: f("cpu_post_rows")?,
+            cpu_gather_rows: f("cpu_gather_rows")?,
             ple_gate: f("ple_gate")?,
             ple_conv: f("ple_conv")?,
             b_rot_in: f("batch_rot_in")?,
@@ -2520,6 +2524,8 @@ impl<'a> Engine<'a> {
         let u = t * nr + 1;
         let (h, inter) = (c.hidden_size, c.moe_intermediate_size);
         ensure!(t <= 8 && u <= 128, "dedup MoE: t <= 8");
+        // CPU tier (main layers; BESPOKE_CPU_ROWS=0 keeps verify on the GPU).
+        let cpu_on = l < c.num_hidden_layers && self.cpu_tier.is_some() && std::env::var("BESPOKE_CPU_ROWS").as_deref() != Ok("0");
         let logits = self.gemv_t(&format!("{p}.gate.weight"), x, t)?;
         let (n, k) = (c.num_experts as i32, nr as i32);
         let mut idx = tmp::<i32>(&s, t * nr)?;
@@ -2542,11 +2548,22 @@ impl<'a> Engine<'a> {
             let (li, nexp, nri, ti) = (l as i32, c.num_experts as i32, nr as i32, t as i32);
             let stage_dev = self.stage.device_ptr(&s).0;
             let n_stage = self.n_stage as i32;
+            let cpu_tab: u64 = if cpu_on { self.cpu_tier.as_ref().unwrap().tab.device_ptr(&s).0 } else { 0 };
+            let cpu_cap: i32 = std::env::var("BESPOKE_CPU_CAP").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
             let mut b = s.launch_builder(&self.k.moe_desc_uniq);
             b.arg(&idx).arg(&self.resid_dev).arg(&self.sdesc_dev).arg(&self.range_dev).arg(&store_dev).arg(&self.cache.slot_tab)
                 .arg(&slot_bytes).arg(&shared).arg(&li).arg(&nexp).arg(&nri).arg(&ti).arg(&mut gu).arg(&mut dn).arg(&mut pos)
-                .arg(&mut rec).arg(&mut uid).arg(&mut urec).arg(&mut self.stage_ctr).arg(&n_stage).arg(&stage_dev);
+                .arg(&mut rec).arg(&mut uid).arg(&mut urec).arg(&mut self.stage_ctr).arg(&n_stage).arg(&stage_dev)
+                .arg(&cpu_tab).arg(&cpu_cap);
             unsafe { b.launch(LaunchConfig { grid_dim: (1, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 })? };
+        }
+        if cpu_on {
+            let ct = self.cpu_tier.as_mut().unwrap();
+            let (li, nexp, numax, ti, hi) = (l as i32, c.num_experts as i32, (u - 1) as i32, t as i32, h as i32);
+            let host = ct.host_dev;
+            let mut b = s.launch_builder(&self.k.cpu_post_rows);
+            b.arg(&urec).arg(&uid).arg(&ct.tab).arg(x).arg(&host).arg(&mut ct.seq).arg(&li).arg(&nexp).arg(&numax).arg(&ti).arg(&hi);
+            unsafe { b.launch(grid(1, 256, 0))? };
         }
         self.mark_ev("u_route_desc")?;
         let ready = s.record_event(None)?;
@@ -2668,6 +2685,14 @@ impl<'a> Engine<'a> {
         }
         self.mark_ev("u_p1")?;
         let g = self.gemv_t(&format!("{p}.shared_expert_gate.weight"), x, t)?;
+        if cpu_on {
+            let ct = self.cpu_tier.as_ref().unwrap();
+            let host = ct.host_dev;
+            let (ti, hi) = (t as i32, h as i32);
+            let mut b = s.launch_builder(&self.k.cpu_gather_rows);
+            b.arg(&host).arg(&ct.seq).arg(&mut yd).arg(&ti).arg(&hi);
+            unsafe { b.launch(grid(1, 256, 0))? };
+        }
         let mut out = tmp::<f32>(&s, t * h)?;
         {
             let nri = nr as i32;

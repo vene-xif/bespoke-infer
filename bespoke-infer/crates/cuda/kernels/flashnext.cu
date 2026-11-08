@@ -2417,10 +2417,14 @@ extern "C" __global__ void moe_desc_uniq(const int* __restrict__ idx, const int*
                                          const Exl3Desc* __restrict__ shared3, int l, int n_exp, int nr, int t_rows,
                                          Exl3Desc* __restrict__ gu, Exl3Desc* __restrict__ dn, int* __restrict__ pos, int* __restrict__ rec,
                                          int* __restrict__ uniq_id, int* __restrict__ uniq_rec,
-                                         int* __restrict__ stage_ctr, int n_stage, unsigned long long stage_dev)
+                                         int* __restrict__ stage_ctr, int n_stage, unsigned long long stage_dev,
+                                         const int* __restrict__ cpu_tab, int cpu_cap)
 {
     __shared__ int ids[128];
     __shared__ int nu;
+    __shared__ int cpu_n;
+    if (threadIdx.x == 0) cpu_n = 0;
+    __syncthreads();
     int U = t_rows * nr + 1, tid = threadIdx.x;
     // First-occurrence dedup in parallel (same slot order as a sequential scan): entry q is new if no earlier entry
     // has its expert; its slot = number of new entries before it; repeats take the slot of their first occurrence.
@@ -2464,6 +2468,7 @@ extern "C" __global__ void moe_desc_uniq(const int* __restrict__ idx, const int*
             unsigned long long to = 0;
             int ph = 0, sr;
             if (slot >= 0) { to = slot_tab[slot]; sr = -2; }
+            else if (cpu_tab && cpu_tab[key] >= 0 && atomicAdd(&cpu_n, 1) < cpu_cap) { sr = -3; ph = 2; }   // CPU tier (L-046)
             else
             {
                 int ss = atomicAdd(stage_ctr, 1);
@@ -2472,6 +2477,7 @@ extern "C" __global__ void moe_desc_uniq(const int* __restrict__ idx, const int*
             }
             uniq_id[tid] = e;
             uniq_rec[tid] = sr;
+            if (tid == 0) for (int q = nu; q < U - 1; ++q) uniq_rec[q] = -9;   // unused slots (cpu_post_rows scans them)
             g.phase = u.phase = d.phase = ph;
             if (to)
             {
@@ -3827,7 +3833,8 @@ extern "C" __global__ void route_skip_missing(int* __restrict__ idx, float* __re
 
 // ------------------------------------------------------------------------------------------------ CPU expert tier
 // (WORKPLAN 3.6b, cuda LOG L-046) Mapped host block layout (ints / floats): [0] post sequence, [16] done sequence,
-// [32] count, [33 ..] (slot j, cpu expert id) pairs, x at float offset 256 (h floats), outputs at 256 + h (nr * h).
+// [31] rows T, [32] count, [33 ..] (slot, cpu expert id) pairs, x at float offset 256 (T × h floats, room for 8 rows),
+// outputs at 256 + 8h (count × T × h).
 
 // Post this layer's CPU-tier experts (stage_rec == -3) and the input row; bump the device sequence and publish it.
 extern "C" __global__ void cpu_post(const int* __restrict__ stage_rec, const int* __restrict__ idx, const int* __restrict__ cpu_tab,
@@ -3841,6 +3848,7 @@ extern "C" __global__ void cpu_post(const int* __restrict__ stage_rec, const int
         for (int j = 0; j < nr; ++j)
             if (stage_rec[j] == -3) { host[33 + 2 * n] = j; host[34 + 2 * n] = cpu_tab[(size_t) l * n_exp + idx[j]]; ++n; }
         host[32] = n;
+        host[31] = 1;
     }
     __threadfence_system();
     __syncthreads();
@@ -3859,10 +3867,50 @@ extern "C" __global__ void cpu_gather(volatile int* host, const unsigned* __rest
         n = host[32];
     }
     __syncthreads();
-    const float* hy = (const float*) (host + 256) + h;
+    const float* hy = (const float*) (host + 256) + 8 * h;
     for (int q = 0; q < n; ++q)
     {
         int j = host[33 + 2 * q];
         for (int i = threadIdx.x; i < h; i += blockDim.x) yd[(size_t) j * h + i] = hy[(size_t) q * h + i];
+    }
+}
+
+// Multi-row (verify) variant: the layer's CPU-tier unique experts (uniq_rec == -3) for all T rows of x.
+extern "C" __global__ void cpu_post_rows(const int* __restrict__ uniq_rec, const int* __restrict__ uniq_id, const int* __restrict__ cpu_tab,
+                                         const float* __restrict__ x, volatile int* host, unsigned* __restrict__ seq, int l, int n_exp,
+                                         int nu_max, int t, int h)
+{
+    float* hx = (float*) (host + 256);
+    for (int i = threadIdx.x; i < t * h; i += blockDim.x) hx[i] = x[i];
+    if (threadIdx.x == 0)
+    {
+        int n = 0;
+        for (int q = 0; q < nu_max; ++q)
+            if (uniq_rec[q] == -3) { host[33 + 2 * n] = q; host[34 + 2 * n] = cpu_tab[(size_t) l * n_exp + uniq_id[q]]; ++n; }
+        host[32] = n;
+        host[31] = t;
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) { unsigned s = *seq + 1; *seq = s; __threadfence_system(); host[0] = (int) s; }
+}
+
+// Wait for the answer, then copy expert q's T output rows into yd[uniq slot][row][:].
+extern "C" __global__ void cpu_gather_rows(volatile int* host, const unsigned* __restrict__ seq, float* __restrict__ yd, int t, int h)
+{
+    __shared__ int n;
+    if (threadIdx.x == 0)
+    {
+        unsigned s = *seq;
+        while ((unsigned) host[16] != s) { __nanosleep(200); }
+        __threadfence_system();
+        n = host[32];
+    }
+    __syncthreads();
+    const float* hy = (const float*) (host + 256) + 8 * h;
+    for (int q = 0; q < n; ++q)
+    {
+        int u = host[33 + 2 * q];
+        for (int i = threadIdx.x; i < t * h; i += blockDim.x) yd[(size_t) u * t * h + i] = hy[(size_t) q * t * h + i];
     }
 }

@@ -3,8 +3,8 @@
 //! their ids in mapped host memory, a spinning worker computes them with bespoke-cpu while the GPU runs its own
 //! experts, and `cpu_gather` (after the GPU experts) waits for the answer and copies the outputs into place.
 //!
-//! Host block (i32 / f32 words): [0] post sequence, [16] done sequence, [32] count, [33..] (slot, cpu id) pairs,
-//! floats from 256: the input row (h), then up to nr output rows (h each).
+//! Host block (i32 / f32 words): [0] post sequence, [16] done sequence, [31] rows T, [32] count, [33..] (slot, cpu id)
+//! pairs, floats from 256: the input rows (T × h, room for 8), from 256 + 8h the outputs (count × T × h).
 
 use anyhow::{ensure, Context, Result};
 use bespoke_cpu::{Expert, Q4Mat, SpinPool};
@@ -78,7 +78,7 @@ impl CpuTier {
         eprintln!("[cpu tier] {n_experts} experts from {} ({:.1} GB), {threads} threads", dir.display(),
                   experts.iter().map(|e| e.bytes()).sum::<usize>() as f64 / 1e9);
         let tab_dev = s.clone_htod(&tab)?;
-        let words = 256 + h + nr * h;
+        let words = 256 + 8 * h + nr.max(16) * 8 * h;
         let mut p: *mut std::ffi::c_void = std::ptr::null_mut();
         let r = unsafe { sys::cuMemHostAlloc(&mut p, words * 4, sys::CU_MEMHOSTALLOC_DEVICEMAP | sys::CU_MEMHOSTALLOC_PORTABLE) };
         ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuMemHostAlloc: {r:?}");
@@ -112,11 +112,12 @@ impl CpuTier {
                     let t0 = std::time::Instant::now();
                     let n = unsafe { std::ptr::read_volatile(hp.add(32)) as usize };
                     unsafe {
-                        let x = std::slice::from_raw_parts(hp.add(256) as *const f32, h).to_vec();
+                        let rows = (std::ptr::read_volatile(hp.add(31)) as usize).clamp(1, 8);
+                        let x = std::slice::from_raw_parts(hp.add(256) as *const f32, rows * h).to_vec();
                         for q in 0..n {
                             let id = std::ptr::read_volatile(hp.add(34 + 2 * q)) as usize;
-                            let y = experts[id].forward(&pool, &x, 1);
-                            std::ptr::copy_nonoverlapping(y.as_ptr(), (hp.add(256) as *mut f32).add(h + q * h), h);
+                            let y = experts[id].forward(&pool, &x, rows);
+                            std::ptr::copy_nonoverlapping(y.as_ptr(), (hp.add(256) as *mut f32).add(8 * h + q * rows * h), rows * h);
                         }
                     }
                     done.store(v, Ordering::Release);
