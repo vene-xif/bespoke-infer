@@ -398,7 +398,18 @@ impl<'a> Engine<'a> {
         let t0 = std::time::Instant::now();
         self.elastic_shrink()?;
         let t1 = std::time::Instant::now();
+        // BESPOKE_CUPROF_PREFILL=N: profiler capture range = the first prefill of at least N tokens (nsys
+        // --capture-range=cudaProfilerApi --capture-range-end=stop-shutdown).
+        let prof = std::env::var("BESPOKE_CUPROF_PREFILL").ok().and_then(|v| v.parse::<usize>().ok()).is_some_and(|n| tokens.len() >= n);
+        if prof {
+            self.gpu.stream.synchronize()?;
+            crate::profiler(true);
+        }
         let r = self.prefill_impl_inner(tokens, ngram_ids, all);
+        if prof {
+            self.gpu.stream.synchronize()?;
+            crate::profiler(false);
+        }
         let t2 = std::time::Instant::now();
         // Chunks a long prompt borrowed come back (empty) while the startup margin stays free (cuda LOG L-041).
         if self.cache.base_present() < self.cache.n_base {
