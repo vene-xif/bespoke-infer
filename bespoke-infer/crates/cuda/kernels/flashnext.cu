@@ -705,8 +705,11 @@ extern "C" __global__ void moe_build_desc(const int* __restrict__ idx, const int
                                           const Exl3Desc* __restrict__ shared3, int l, int n_exp, int nr,
                                           Exl3Desc* __restrict__ gu, Exl3Desc* __restrict__ dn,
                                           int* __restrict__ stage_ctr, int n_stage, unsigned long long stage_dev, int* __restrict__ stage_rec,
-                                          const int* __restrict__ cpu_tab)
+                                          const int* __restrict__ cpu_tab, int cpu_cap)
 {
+    __shared__ int cpu_n;
+    if (threadIdx.x == 0) cpu_n = 0;
+    __syncthreads();
     // Row blockIdx.x (multi-row MoE): its own idx / stage_rec / descriptor slices.
     idx += blockIdx.x * nr;
     stage_rec += blockIdx.x * nr;
@@ -724,7 +727,7 @@ extern "C" __global__ void moe_build_desc(const int* __restrict__ idx, const int
         unsigned long long to = 0;
         int ph = 0;
         if (slot >= 0) { to = slot_tab[slot]; stage_rec[t] = -2; }
-        else if (cpu_tab && cpu_tab[key] >= 0) { stage_rec[t] = -3; ph = 2; }   // CPU tier (cuda LOG L-046)
+        else if (cpu_tab && cpu_tab[key] >= 0 && atomicAdd(&cpu_n, 1) < cpu_cap) { stage_rec[t] = -3; ph = 2; }   // CPU tier (cuda LOG L-046)
         else
         {
             int ss = atomicAdd(stage_ctr, 1);

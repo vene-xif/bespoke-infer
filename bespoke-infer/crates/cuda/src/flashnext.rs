@@ -2715,10 +2715,11 @@ impl<'a> Engine<'a> {
             let stage_dev = self.stage.device_ptr(&s).0;
             let n_stage = self.n_stage as i32;
             let cpu_tab: u64 = 0; // multi-row MoE: no CPU tier yet
+            let cpu_cap: i32 = 0;
             let mut b = s.launch_builder(&self.k.moe_desc);
             b.arg(&idx).arg(&self.resid_dev).arg(&self.sdesc_dev).arg(&self.range_dev).arg(&store_dev).arg(&self.cache.slot_tab)
                 .arg(&slot_bytes).arg(&shared).arg(&li).arg(&nexp).arg(&nri).arg(&mut gu).arg(&mut dn)
-                .arg(&mut self.stage_ctr).arg(&n_stage).arg(&stage_dev).arg(&mut rec).arg(&cpu_tab);
+                .arg(&mut self.stage_ctr).arg(&n_stage).arg(&stage_dev).arg(&mut rec).arg(&cpu_tab).arg(&cpu_cap);
             unsafe { b.launch(grid(t, 32, 0))? };
         }
         let ready = s.record_event(None)?;
@@ -2855,10 +2856,11 @@ impl<'a> Engine<'a> {
             let mut rec = self.stage_rec.slice_mut(l * nr..(l + 1) * nr);
             // CPU tier (main layers, single row): its experts get phase 2 instead of staging.
             let cpu_tab: u64 = if l < c.num_hidden_layers { self.cpu_tier.as_ref().map(|ct| ct.tab.device_ptr(&s).0).unwrap_or(0) } else { 0 };
+            let cpu_cap: i32 = std::env::var("BESPOKE_CPU_CAP").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
             let mut b = s.launch_builder(&self.k.moe_desc);
             b.arg(&idx).arg(&self.resid_dev).arg(&self.sdesc_dev).arg(&self.range_dev).arg(&store_dev).arg(&self.cache.slot_tab)
                 .arg(&slot_bytes).arg(&shared).arg(&li).arg(&nexp).arg(&nri).arg(&mut gu).arg(&mut dn)
-                .arg(&mut self.stage_ctr).arg(&n_stage).arg(&stage_dev).arg(&mut rec).arg(&cpu_tab);
+                .arg(&mut self.stage_ctr).arg(&n_stage).arg(&stage_dev).arg(&mut rec).arg(&cpu_tab).arg(&cpu_cap);
             unsafe { b.launch(grid(1, 32, 0))? };
         }
         let cpu_on = l < c.num_hidden_layers && self.cpu_tier.is_some();

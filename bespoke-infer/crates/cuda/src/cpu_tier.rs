@@ -98,6 +98,10 @@ impl CpuTier {
                 let post = unsafe { &*(hp as *const std::sync::atomic::AtomicI32) };
                 let done = unsafe { &*(hp.add(16) as *const std::sync::atomic::AtomicI32) };
                 let mut last = 0i32;
+                // BESPOKE_CPU_STATS=1: every 8,192 posts, experts per post and compute time.
+                let stats = std::env::var("BESPOKE_CPU_STATS").is_ok();
+                let (mut posts, mut nexp, mut busy) = (0u64, 0u64, 0f64);
+                let mut hist = [0u64; 11];
                 while !stop.load(Ordering::Relaxed) {
                     let v = post.load(Ordering::Acquire);
                     if v == last {
@@ -105,8 +109,9 @@ impl CpuTier {
                         continue;
                     }
                     last = v;
+                    let t0 = std::time::Instant::now();
+                    let n = unsafe { std::ptr::read_volatile(hp.add(32)) as usize };
                     unsafe {
-                        let n = std::ptr::read_volatile(hp.add(32)) as usize;
                         let x = std::slice::from_raw_parts(hp.add(256) as *const f32, h).to_vec();
                         for q in 0..n {
                             let id = std::ptr::read_volatile(hp.add(34 + 2 * q)) as usize;
@@ -115,6 +120,16 @@ impl CpuTier {
                         }
                     }
                     done.store(v, Ordering::Release);
+                    if stats {
+                        posts += 1;
+                        nexp += n as u64;
+                        hist[n.min(10)] += 1;
+                        busy += t0.elapsed().as_secs_f64();
+                        if posts % 8192 == 0 {
+                            eprintln!("[cpu tier] {posts} posts, {:.2} experts/post, {:.1} µs busy/post, hist {:?}", nexp as f64 / posts as f64,
+                                      busy * 1e6 / posts as f64, &hist[..4]);
+                        }
+                    }
                 }
             })
         };
