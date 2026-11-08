@@ -1,0 +1,33 @@
+{
+  "model": "Qwen3.5-0.8B",
+  "note": "Reference prompt set for the skeleton core (DESIGN 1b.3, docs/recipe/PLAYBOOK.md step 1). kind=raw: text tokenized as-is; kind=chat: rendered with the checkpoint's chat template (add_generation_prompt=true). long_source: first max_tokens tokens of the given file.",
+  "cases": [
+    {"id": "prose_en", "kind": "raw", "text": "The lighthouse keeper had kept the same routine for thirty-one years. Every evening, an hour before sunset, he climbed the hundred and twelve steps, wiped the salt from the great lens, trimmed the wick and wrote the weather into a ledger whose pages had gone soft as cloth. Nobody had asked him to keep the ledger. The ships that passed no longer needed the light; they carried their own maps of the coast inside small grey boxes that spoke to satellites. Still he climbed, because the habit had become a kind of conversation with the sea, and he was not ready to be the one who ended it."},
+    {"id": "prose_de", "kind": "raw", "text": "Am Rand der kleinen Stadt stand eine alte Mühle, deren Flügel sich seit Jahrzehnten nicht mehr gedreht hatten. Die Kinder erzählten sich, dass dort nachts ein Licht brenne, obwohl niemand mehr darin wohnte. Eines Herbstes beschloss die zwölfjährige Mara, der Sache auf den Grund zu gehen. Sie packte eine Taschenlampe, ein Stück Brot und das Notizbuch ihres Großvaters ein und machte sich nach dem Abendessen auf den Weg über die nassen Felder."},
+    {"id": "prose_list", "kind": "raw", "text": "Packing list for a three-day hike in late autumn:\n\n1. Shelter: lightweight tent, footprint, six stakes, guylines.\n2. Sleep: down bag rated to -5 °C, inflatable pad (R-value ≥ 4), silk liner.\n3. Kitchen: canister stove, 230 g gas, titanium pot, long spoon, lighter + backup matches.\n4. Water: two 1 L bottles, squeeze filter, 10 purification tablets.\n5. Clothing:\n   - base layer (merino top and leggings)\n   - fleece mid layer\n   - insulated jacket\n   - waterproof shell and trousers\n   - two pairs of wool socks, beanie, gloves\n6. Navigation: paper map 1:25 000, compass, phone with offline maps, power bank (10 000 mAh).\n7. Safety:"},
+    {"id": "code_python", "kind": "raw", "text": "import heapq\nfrom dataclasses import dataclass, field\n\n\n@dataclass(order=True)\nclass Task:\n    priority: int\n    name: str = field(compare=False)\n    deps: list[str] = field(default_factory=list, compare=False)\n\n\ndef schedule(tasks: dict[str, Task]) -> list[str]:\n    \"\"\"Topologically order tasks, breaking ties by priority (lower first).\"\"\"\n    indegree = {name: 0 for name in tasks}\n    users: dict[str, list[str]] = {name: [] for name in tasks}\n    for task in tasks.values():\n        for dep in task.deps:\n            if dep not in tasks:\n                raise KeyError(f\"{task.name} depends on unknown task {dep}\")\n            indegree[task.name] += 1\n            users[dep].append(task.name)\n    ready = [tasks[n] for n, d in indegree.items() if d == 0]\n    heapq.heapify(ready)\n    order = []\n    while ready:\n"},
+    {"id": "code_rust", "kind": "raw", "text": "use std::collections::HashMap;\n\n/// A least-recently-used cache with a fixed capacity.\npub struct LruCache<K, V> {\n    capacity: usize,\n    map: HashMap<K, (V, u64)>,\n    clock: u64,\n}\n\nimpl<K: std::hash::Hash + Eq + Clone, V> LruCache<K, V> {\n    pub fn new(capacity: usize) -> Self {\n        assert!(capacity > 0, \"capacity must be positive\");\n        Self { capacity, map: HashMap::with_capacity(capacity), clock: 0 }\n    }\n\n    pub fn get(&mut self, key: &K) -> Option<&V> {\n        self.clock += 1;\n        let clock = self.clock;\n        match self.map.get_mut(key) {\n            Some((value, stamp)) => {\n                *stamp = clock;\n                Some(value)\n            }\n            None => None,\n        }\n    }\n\n    pub fn put(&mut self, key: K, value: V) {\n"},
+    {"id": "code_config", "kind": "raw", "text": "{\n  \"name\": \"homelab-monitor\",\n  \"version\": \"0.4.2\",\n  \"interval_seconds\": 30,\n  \"targets\": [\n    {\"host\": \"vene\", \"address\": \"192.168.1.2\", \"checks\": [\"ping\", \"gpu\", \"disk\"]},\n    {\"host\": \"cherry\", \"address\": \"192.168.1.3\", \"checks\": [\"ping\", \"gpu\"]},\n    {\"host\": \"aux1\", \"address\": \"192.168.1.4\", \"checks\": [\"ping\", \"gpu\", \"temperature\"]}\n  ],\n  \"alerts\": {\n    \"gpu_temperature_celsius\": 85,\n    \"disk_free_percent\": 10,\n    \"notify\": {\n      \"kind\": \"webhook\",\n"},
+    {"id": "chat_thinking", "kind": "chat", "enable_thinking": true, "messages": [
+      {"role": "system", "content": "You are a careful assistant. Think before answering."},
+      {"role": "user", "content": "A train leaves at 14:35 and the trip takes 2 hours and 50 minutes, with a 15-minute delay on the way. At what time does it arrive? Explain briefly."}
+    ]},
+    {"id": "chat_multiturn", "kind": "chat", "enable_thinking": false, "messages": [
+      {"role": "user", "content": "What's the difference between a process and a thread?"},
+      {"role": "assistant", "content": "A process is an independent program with its own memory space; a thread is a unit of execution inside a process that shares that process's memory with its sibling threads. Creating and switching threads is cheaper, but shared memory means threads must coordinate access to data."},
+      {"role": "user", "content": "So when would I pick processes over threads in Python specifically?"}
+    ]},
+    {"id": "chat_tools", "kind": "chat", "enable_thinking": false,
+      "tools": [
+        {"type": "function", "function": {"name": "get_weather", "description": "Current weather for a city.", "parameters": {"type": "object", "properties": {"city": {"type": "string", "description": "City name"}, "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]}}, "required": ["city"]}}},
+        {"type": "function", "function": {"name": "search_files", "description": "Search the user's files by keyword.", "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}}}
+      ],
+      "messages": [
+        {"role": "user", "content": "Is it warm enough in Kraków for a walk right now?"},
+        {"role": "assistant", "content": "", "tool_calls": [{"type": "function", "function": {"name": "get_weather", "arguments": {"city": "Kraków", "unit": "celsius"}}}]},
+        {"role": "tool", "content": "{\"city\": \"Kraków\", \"temperature\": 9, \"condition\": \"light rain\", \"wind_kmh\": 18}"}
+      ]},
+    {"id": "long_8k", "kind": "raw", "long_source": "long-source.md", "max_tokens": 8192}
+  ],
+  "continuation_tokens": 64
+}
