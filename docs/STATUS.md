@@ -3,9 +3,13 @@
 > Live state of Bespoke development (DESIGN §9a). Updated and pushed at every meaningful step. History lives in git
 > and in module LOG.md files; this file shows only the current state.
 
-**Updated:** 2026-11-07 (evening)
+**Updated:** 2026-11-08
 
 ## Now
+
+- **Work order: `docs/WORKPLAN.md`** (Phase 0 housekeeping → Phase 1 MVP serving → Phase 2 speed → Phase 3 quant
+  kit). Step-by-step handoff log: `docs/WORKLOG.md`. MVP scope and client audit: `docs/MVP.md`. Pinned design
+  decisions from the 2026-11-07/08 brainstorm: `docs/research/2026-11-08-plan-so-far.md`.
 
 - **VENE track (Flash Next, CUDA): VENE is back (power-cycled ~07:50).** Strata stopped again (user unit). CUDA graph decode verified (+8%, bit-identical). Batched prefill had two bugs, both fixed (row RMSNorm weight indexing; QSA top-k threshold overflow, which **also broke decode past 2,048 tokens**). Prefill ~190–210 t/s on 2–4k tokens, fidelity on par with decode. Next: prefill speed (M0: ≥ 500), server, W1–W5. cuda LOG L-005.
 - **cherry/aux1 track (Sage A1.5, Vulkan): usable on cherry's RX 6900 XT.** `bespoke vk-serve`: OpenAI chat with thinking, tool calls, streaming, multi-turn prefix reuse.
@@ -38,11 +42,12 @@ The owner's re-baseline of Strata on the official model is in (`vene:/mnt/chonke
   1,091–1,174 t/s (mean ~1,127; Strata ~1,260), decode 53.1–73.3 t/s (mean ~61.2; Strata ~89), acceptance 0.70–0.82.
   Prefill ~10 % short, decode ~1.46× short (miss-bound, see below).
 - **W2 pass 1 (12 fresh 6–7.6k prompts, 512 tokens):** prefill ~647 t/s (Strata ~1,220) — 5–6.5 s per prompt of cold
-  n-gram reads through ntfs-3g, see Requests; decode ~55.5 t/s (Strata ~83.3).
+  n-gram reads (Bespoke's per-row read pattern through ntfs-3g; Strata reads the same table format from the same
+  drive at full speed, so it's ours to fix: WORKPLAN 0.2 / 2.7); decode ~55.5 t/s (Strata ~83.3).
 - **W4 pass 1 (8 short chat prompts, temp 1):** decode ~50.6 t/s (Strata ~81.0). Prefill t/s not comparable: our
   template gives 37–71 prompt tokens where Strata reports ~250; time to first token is similar (0.5–0.8 s vs ~0.66 s). Occasional slow prefills (640–820 t/s) seen in some W1 runs did not reproduce under
   per-phase timing; suspect: the 102 GB n-gram table read through ntfs-3g (FUSE) when other IO hits `/mnt/chonker`
-  — **owner option:** put the n-gram table on a native filesystem (ext4/xfs, or the kernel ntfs3 driver). Next: prefill attention (SIMT, 1.6 s per 8k prompt) and the verify / draft cost.
+  (read-path test on the `/mnt/barbara` copy: WORKPLAN 0.2). Next: prefill attention (SIMT, 1.6 s per 8k prompt) and the verify / draft cost.
 - **Decode on W1-like text is bound by expert misses (honest read):** at 8k depth on fresh code the warm hit rate is
   85–87 % (VRAM holds ~32 % of the 24,576 experts), ~58 misses per token; a 3-row verify is ~33 ms of GPU time, of
   which ~5–6 ms is waiting for miss copies after each layer's routing. Ruled out this evening: next-layer prefetch
@@ -54,8 +59,8 @@ The owner's re-baseline of Strata on the official model is in (`vene:/mnt/chonke
 - **W3 (multi-turn, base 4k):** turn prefill 2× Strata's (63 new tokens 1.13 s vs 0.66 s; 479 new 2.40 s vs 1.00 s):
   small batches still touch most experts, which we stream over PCIe; Strata computes low-count experts on the CPU.
   CPU expert compute for EXL3 measured (L-037): 5× slower than PCIe per expert on this CPU — deferred.
-- **W5 (32k / 64k) not run yet:** a fresh 32k prompt means ~520K n-gram row reads through ntfs-3g (~25 s) — waiting on
-  the filesystem request above to make the run meaningful.
+- **W5 (32k / 64k) not run yet:** a fresh 32k prompt means ~520K n-gram row reads through ntfs-3g (~25 s) — after the
+  read-path fix (WORKPLAN 0.2, 2.1).
 - Working files on VENE live in `/mnt/chonker/bespoke-data/scratch/` (inputs, serve script, corpus shim, dumps).
 - Strata (W1): ~88–93 t/s decode, ~1,250 t/s prefill. Remaining gap mostly: verify cost (expert GEMVs at 3.5 bit are
   ~500 GB/s, unique experts per verify ~2.5× a step), draft cost 2.2 ms, prefill ~2×.
@@ -78,29 +83,13 @@ The pinned quant (`3.68bpw_h6_ng8`) keeps the dense layers at **7 bits**. Per to
 
 ## Next step
 
-1. **vene: decode.** Done: MTP drafter (greedy acceptance ~0.65, 2 ms; cuda LOG L-007); graph-captured batched verify `step_multi2`, bit-identical to sequential steps, single step 17.4 ms warm, +10–15 ms per extra row (L-009). The extra row is mostly per-token expert traffic, so speculation alone tops out near 1.2× (L-010). Decode time tracks the expert-cache hit rate, not depth (66 % hits → 29.7 ms/token, 89 % → 23.1; L-012). Next: cache size (lend cache slots to prefill instead of a fixed 3 GB margin; KV f16), admission / eviction policy (adapt to a new text faster, profile seeding), then the speculative loop (batched MoE, GDN replay).
-2. vene: decode base rate 40 → ≥ 50 (M0): expert-cache hit rate (profile-seeded placement), GEMV.
-3. vene: prefill toward Strata (~1,200 t/s): EXL3 GEMMs on tensor cores; W1–W5 against our server.
-4. aux1: GCN mat-vec (stripe-major), both cards per layer (TP/expert split), MTP — target JunkInfer's 65–70 t/s.
-5. cherry: layer-major prefill (Vulkan), MTP.
+See `docs/WORKPLAN.md` (current step marked `[~]`).
 
 ## Requests to the owner
-
-- **High value, owner action: put the n-gram (PLE) table on a native filesystem.** `/mnt/chonker` is ntfs-3g
-  (FUSE): random 320-byte row reads run at ~20K rows/s regardless of threads, so a fresh 7–8k-token prompt spends
-  **5–6.5 s just reading its ~120K n-gram rows** (W2 prefill ~650 t/s vs ~1,270 when the rows are in the page cache).
-  Options: mount the drive with the kernel `ntfs3` driver, or move `bespoke-data/models/flash-next-ngram-bf16`
-  (102 GB) to an ext4/xfs volume. I have not touched mounts. **Decode pays too:** each verify step reads its rows'
-  n-gram entries (48 rows) on the host: 3.2–3.5 ms per call in serving (vs 0.09 ms when cached) ≈ 8 % of W1 decode.
-
 
 - **GPU profiler access on vene (optional, speeds up kernel work):** Nsight Compute needs admin (`RmProfilingAdminOnly: 1`). Running `sudo ncu` on the small standalone probe (`bespoke cuda-gemv-probe`, ~30 MB of weights, not the 51 GB engine) was blocked by the harness's permission check. Either allow that command, or set the driver option `NVreg_RestrictProfilingToAdminUsers=0`. Without it, GEMV tuning is empirical.
 
 - **`/mnt/chonker` (NTFS via ntfs-3g) took damage from the hard power-off.** One file written during the hang (`projects/bespoke/.../flashnext.cu`) read back as an I/O error; I replaced it from git. Other files written around 03:00 on 2026-11-07 may be affected too. When convenient: `chkdsk /f` from Windows, or `ntfsfix` (limited). Not urgent for Bespoke: its repo is intact (`git fsck` clean) and mirrored on cherry.
-
-- **VENE is unresponsive (since ~2026-11-07 03:00):** pings answer, SSH times out at the banner. Cause: two engine processes pinned ~51 GB each (one was a hung `sudo -n ncu` wrapper). If it doesn't recover on its own it needs a **power cycle**. The engine now refuses to pin when MemAvailable is too low, so this can't recur from a second engine. Until it's back, commits accumulate on cherry and get pushed when it returns.
-
-- **Permission: build and run exllamav3 on `vene` as an offline measuring tool** (M0-PLAN O3: per-layer parity dumps on our exact quant). The harness's auto-mode check blocked `git clone` + `pip install -e` of `turboderp-org/exllamav3` as external code (2026-11-06). If you want it, add a Bash permission rule for it, or run `bespoke-infer/tools/setup_exl3.sh` on VENE yourself. Meanwhile O3 is replaced by our own slow Rust CPU reference of each module (ported from the transformers / exllamav3 sources, read only), which is weaker: it shares our reading of the model.
 
 - **Cherry baseline (llama.cpp):** measuring "tuned mainline llama.cpp + hot expert cache + q8 KV" needs a mainline llama.cpp build on cherry and a ~4 bpw GGUF of Sage A1.5. Building external code was blocked once by the auto-mode check (exllamav3). If you have a llama.cpp build or a Sage GGUF already, point me to them; otherwise I'll try the build when I get to the cherry gate.
 - Re-baseline Strata 0.1.56 on the official model (`gsq-iq3s` pack): W1–W5 + KL run (owner agreed to run it).

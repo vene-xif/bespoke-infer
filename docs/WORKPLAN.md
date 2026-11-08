@@ -50,7 +50,7 @@ step by step), then the files listed under "Context".
 
 ## Phase 0: housekeeping (short)
 
-- [ ] **0.1 STATUS refresh.** Remove the n-gram filesystem request (bf16 isn't the problem; the read
+- [x] **0.1 STATUS refresh.** Remove the n-gram filesystem request (bf16 isn't the problem; the read
   path is ours to fix); point "Next step" at this plan.
 - [ ] **0.2 N-gram read-path test.** Point the server at `/mnt/barbara/bespoke/models/` and rerun the
   fresh-prompt W2 set. Record prefill per prompt and n-gram host time vs the FUSE copy. Decides

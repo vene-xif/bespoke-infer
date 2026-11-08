@@ -38,3 +38,9 @@ Entry template:
   `/mnt/barbara/bespoke/bf16-download.log`); the server may still be running on VENE from W1
   (`veneserve2.sh`); stop it before any other GPU engine run.
 - Next: Phase 0.
+
+## 0.1 · STATUS refresh · 2026-11-08
+- Done: `docs/STATUS.md` points at WORKPLAN/WORKLOG/MVP/plan-so-far; removed stale requests (n-gram
+  filesystem move, VENE-unresponsive, exllamav3 permission, now allowed); W2/W5 notes now say the
+  n-gram read path is ours to fix (WORKPLAN 0.2 / 2.7).
+- Next: 0.2 n-gram read-path test on the `/mnt/barbara` copy.
