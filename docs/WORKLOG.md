@@ -378,3 +378,9 @@ Entry template:
   | 21k | crash → 310 t/s | – → 73.1 t/s |
   Decode-path KL (`forward --step`, 3 cases) ~1e-6, top-1 1.0000.
 - Next: S.5 shell v0. Performance later (chunked delta rule, better GEMM, fused ops) under the same oracle.
+
+## 3.6b · full 48-layer CPU tier KL · 2026-11-08 17:46 VENE time
+- `scratch/kl_chain3.sh` done: GPTQ 30 % damping, coldest 40 % of experts in all 48 layers (`cpu-tier/v0g30-full`,
+  encode 1 h 56 min at ~145 s/layer), KL with the tier (cap 1, 4 cases): **0.0815, top-1 0.9292** vs no tier 0.0784 /
+  0.9285 (+0.0031 KL, top-1 unchanged). Layers 0–11 only gave 0.0799. Owner considered a cost of this size acceptable.
+- Next for 3.6b (when VENE work resumes): RAM (don't pin tier experts in the EXL3 store), then the serving A/B.

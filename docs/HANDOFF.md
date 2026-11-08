@@ -137,15 +137,15 @@ for misses (as Strata does). Status:
 
 ## 9. Machine state right now
 
-- **Design phase (2026-11-08 afternoon):** the owner and the agent are pinning the program shape top-down (DESIGN 1b:
-  shell / out-of-process core / SDK / technique library / bundles; 1b.1 contract; 1b.2 shell internals). Order agreed:
-  shell internals Q&A → build an example core on cherry step by step while writing the technique library + recipe →
-  port existing code into the new shape. Engine speed work is paused except long unattended jobs.
-- **VENE:** `scratch/kl_chain3.sh` running since 15:48: full 48-layer GPTQ 30 % CPU tier → `cpu-tier/v0g30-full`
-  (~3 h, CPU), then KL with it on the GPU (4 cases); result + timestamps in `scratch/kl-chain3.out` (ends "done").
-  Damping sweep finished: 100 % → KL 0.0841 (worse); 30 % stays best. Owner: a cost like 30 %'s (+0.0015 KL) is
-  acceptable, and **the GPU is free for the agent to use**. Bespoke server stopped; Strata inactive.
-- **cherry:** no bespoke server running.
+- **Current track (2026-11-08 evening): Phase S, new program shape.** DESIGN 1b–1b.3 pinned with the owner; skeleton
+  core (Qwen3.5-0.8B, Vulkan, cherry) bootstrapped: S.1–S.4 done (reference set, forward KL < 1e-6, generate, serve,
+  Pi passes), plus live-sequence reuse, batched prefill and tiled / split-K attention. Next: S.5 shell v0. See
+  WORKPLAN Phase S, WORKLOG, `docs/recipe/PLAYBOOK.md`.
+- **VENE:** idle. Full 48-layer CPU tier encoded (`cpu-tier/v0g30-full`), KL 0.0815 vs 0.0784 (top-1 equal). Bespoke
+  server stopped; Strata inactive. GPU free for the agent (owner).
+- **cherry:** no engine running (skeleton server stopped after tests). Reference set at
+  `/mnt/off/bespoke/refs/qwen35-0.8b`, refgen venv `/mnt/off/bespoke/refgen-venv`. The SDK Vulkan device now uses a
+  compute-only queue (a long submission on the gfx queue once reset the desktop's ring).
 - Uncommitted changes: none.
 
-_Last updated: 2026-11-08 15:50 VENE time (design phase; full-tier encode running)._
+_Last updated: 2026-11-08 18:00 (skeleton core bootstrapped; full-tier KL in)._
