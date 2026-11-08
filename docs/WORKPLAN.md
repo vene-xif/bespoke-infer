@@ -148,8 +148,12 @@ Baseline (code_4097, 512 tokens, k = 2, `BESPOKE_PROF=ev gpu-spec-eval`): plain 
 1.1); DeltaNet mixer 6.1; attention projections 5.0; hyper-connections 3.5; attention core 4.2 (index 1.8, core 1.5,
 QSA 0.9); visible miss wait 2.1; routing / descriptors / setup 2.7; drafter ~1.3 GPU (5.2 ms wall).
 Order (biggest first, each: roofline % before / after, identity check, KL when numerics change):
-- [ ] **2.10 Verify expert GEMVs** (14.2 ms): bytes vs time per expert, occupancy for t = 3 rows, fuse rot_in / mid /
-  rot_out into the GEMVs, one launch per layer for all unique experts.
+- [~] **2.10 Verify expert GEMVs** — analysed (WORKLOG): EXL3 decode is INT-ALU bound (~1 T weights/s burst) and the
+  GPU is power-capped at 280 W (sustained −23 %); cost ∝ weights decoded. Remaining: phase-1 relaunch of full grids.
+- [ ] **2.16 Main-stream idle (~9 ms per round):** miss waits 4.2 ms (overlap / CPU tier / prefetch), drafting host
+  round trips 2.6 ms and round turnaround 1.8 ms (2.4 host-free round; n-gram rows for draft tokens are computed on
+  the host — design needed).
+- [ ] **2.17 Draft lm_head over a pruned vocabulary** (2 × 628 µs per round → ~1.1 ms saved; acceptance check).
 - [ ] **2.11 Dense projections** (DeltaNet + attention, 11.1 ms incl. recurrence): roofline per projection; multi-row
   EXL3 GEMV efficiency at t = 3.
 - [ ] **2.12 Hyper-connections** (3.5 ms): f16 bytes per round vs time; fusion.

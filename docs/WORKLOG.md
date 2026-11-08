@@ -452,3 +452,19 @@ Entry template:
   vs ~5.2) — part of that is the event profile counting idle gaps as phase time.
 - Levers: A) EXL3 GEMV efficiency (15.6 ms at ~49 % of bandwidth); B) host-free round (drafting + accept on the GPU:
   ~4.4 ms of idle); C) miss waits (4.2 ms: CPU tier / prefetch / cache).
+
+## 2.10 · EXL3 GEMV is decode-bound and power-capped · 2026-11-08 evening
+- `batch_gemv11` by launch shape (nsys, ms per round): verify experts gate/up 5.9 (both phases), down 3.3, dense
+  projections 4.3, lm_head 1.9 (3 calls per round: verify + 2 drafts, 628 µs each). All shapes run ~1.4–1.5× the
+  isolated probe.
+- The decode is integer-ALU bound: per weight ~6 int ops (mul hash, dp4a, bit windows) + hfma2; probe ≈ 1.04 T weights
+  per second (~70 % of the 3090's INT32 rate), so cost scales with **weights decoded**, not bytes (7-bit dense costs
+  the same per weight as 3.5-bit experts).
+- **VENE's GPU is power-limited to 280 W** (default 350 W; owner's setting — benchmarks run at it, not changed). The
+  same probe sustained (60,000 iterations) takes 85 µs vs 69 µs as a short burst (+23 %): most of the "engine vs probe"
+  gap is clocks under the power cap. Energy per decoded weight is what matters.
+- Slip: used `pkill -f` with a pattern from my own command line → killed my own SSH shell (exit 255); nothing else
+  affected (logger gone too). Use `scratch/kill_matching.sh` on VENE, always.
+- Consequences for the plan: fewer weights decoded per round (draft lm_head over a pruned vocabulary: ~1.1 ms per
+  round; phase-1 relaunch overhead), and removing main-stream idle (~9 ms per round) are the levers; kernel ALU
+  tricks have little headroom.
