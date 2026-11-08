@@ -119,8 +119,16 @@ for this exact job; we can't match that with our resources).
   3. speed predicted by replaying recorded routing traces through a cache/CPU-tier simulator;
   4. knapsack search: predicted KL + speed penalty under VRAM/RAM budgets;
   5. real KL and speed runs for finalists on held-out text.
-- No BF16 checkpoint is local (only the EXL3 quant, n-gram table and refs). BF16 ≈ 250 GB
-  (≈121B expert parameters + dense): a download to `/mnt/barbara` when needed.
+- **First kit version: per-expert choice between the existing SC-EXL3 encoding and our own
+  encodings.** Which own encodings depends on profiling: the cold CPU tier, and possibly a compact
+  streamed tier (two vs three tiers still open). The kit's own EXL3 path (via exllamav3 YAML
+  recipes) comes later, for other models.
+- CPU-tier format candidates: any4-style per-row learned 16-entry codebooks (same `pshufb` decode
+  cost as IQ4_NL) or IQ4_K/IQ5_K-style fixed non-linear grids; SINQ-style dual scales and optional
+  Hadamard; quantized with importance-weighted rounding plus light scale search. Decide by measured
+  KL per bit and CPU µs per expert.
+- BF16 checkpoint download started 2026-11-08 → `/mnt/barbara/bespoke/models/Qwen3.8-Flash-Next-bf16`.
+- BF16 ≈ 250 GB (≈121B expert parameters + dense).
 - Model dims: hidden 2560, expert intermediate 640, 512 experts, 48 layers, vocab 248,320.
 
 ### F build approach and tier notes (2026-11-08)
