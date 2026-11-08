@@ -884,3 +884,14 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   count; MoE chunking) — a deterministic-per-row prefill would make checkpoints and caching exact.
 - **Reopen if:** prompts long enough that streaming isn't hidden (multi-pass at 16k+), or a W1-like workload where
   segmentation costs measurably.
+
+## L-056 · Prefill RoPE angles once per row
+
+- **Date:** 2026-11-09
+- **Change:** `attn_prep_rows` computed `pos / pow(theta, 2i / rot)` and its sin / cos in double precision for every
+  (row, head) block (FP64 is 1/64 rate on the 3090; 26 heads × 12 layers recompute the same angles). New
+  `rope_cs_rows` computes the table [row][freq] = (cos, sin) once per call with the identical double expression;
+  `attn_prep_rows` reads it (`BESPOKE_PF_ROPE_TAB=0`: old path).
+- **Result:** prefill logits byte-identical (code_4097, agent_code_513). c8k prefill, interleaved: 4,972 / 4,959 /
+  4,991 ms → 4,861 / 4,887 / 4,869 / 4,901 ms (**−1.9 %**). Decode's `attn_prep` (~0.26 ms per round) left as is.
+- **Verdict:** ADOPTED (default).
