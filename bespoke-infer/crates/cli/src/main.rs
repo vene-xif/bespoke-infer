@@ -164,21 +164,6 @@ enum Cmd {
     /// Greedy speculative decoding (MTP drafts, step_multi2 verify, rollback) vs plain greedy decoding: outputs must
     /// match token for token; reports speed and acceptance (needs `--features cuda`, BESPOKE_MTP=1).
     #[cfg(feature = "cuda")]
-    /// Mid-pass checkpoint vs segmented prefill + snapshot at the same position: exported states must be byte-identical
-    /// (cuda LOG L-055). Needs `--features cuda`.
-    GpuCkptCheck {
-        #[arg(long)]
-        model: PathBuf,
-        #[arg(long)]
-        ngram: PathBuf,
-        #[arg(long)]
-        inputs: PathBuf,
-        #[arg(long)]
-        case: String,
-        /// Checkpoint positions (comma-separated, ≤ 2) within the case's tokens.
-        #[arg(long)]
-        at: String,
-    },
     GpuSpecEval {
         #[arg(long)]
         model: PathBuf,
@@ -698,103 +683,6 @@ fn main() -> Result<()> {
             Ok(())
         }
         #[cfg(feature = "cuda")]
-        Cmd::GpuCkptCheck { model, ngram, inputs, case, at } => {
-            use bespoke_model::flashnext::{ngram_rows_at, Config, NgramTable};
-            let ck = bespoke_model::Checkpoint::open(&model)?;
-            let cfg = Config::load(&model)?;
-            let gpu = bespoke_cuda::Gpu::new(0)?;
-            let store = bespoke_cuda::flashnext::ExpertStore::build(&ck, &cfg)?;
-            let inputs = Inputs::open(&inputs)?;
-            let toks = inputs.cases.get(&case).ok_or_else(|| anyhow::anyhow!("case {case} not in inputs"))?.token_ids.clone();
-            let at: Vec<usize> = at.split(',').map(|v| v.parse()).collect::<Result<_, _>>()?;
-            let mut eng = bespoke_cuda::flashnext::Engine::new(&gpu, &ck, &store, cfg.clone(), NgramTable::open(&ngram)?, toks.len() + 16, usize::MAX)?;
-            let rows: Vec<Vec<u64>> = (0..toks.len()).map(|i| ngram_rows_at(&cfg, &eng.ngram, &toks, i)).collect();
-            eng.reset()?;
-            let la = eng.prefill_ckpt(&toks, &rows, &at)?;
-            let mid: Vec<Vec<u8>> = at.iter().map(|&a| eng.export_checkpoint(a)).collect::<Result<_>>()?;
-            // BESPOKE_CKPT_REF_LEN=L: the reference is a mid-pass checkpoint from a single L-token pass instead of a
-            // segmented prefill (isolates the capture from segmentation effects).
-            let ref_len: Option<usize> = std::env::var("BESPOKE_CKPT_REF_LEN").ok().and_then(|v| v.parse().ok());
-            let mut all_ok = true;
-            for (i, &a) in at.iter().enumerate() {
-                eng.reset()?;
-                match ref_len {
-                    Some(lr) => {
-                        eng.prefill_ckpt(&toks[..lr], &rows[..lr], &[a])?;
-                    }
-                    None => {
-                        // BESPOKE_CKPT_SEG_OFF=d: segmented reference at a + d (off-by-one probe).
-                        let d: isize = std::env::var("BESPOKE_CKPT_SEG_OFF").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-                        let ar = (a as isize + d) as usize;
-                        eng.prefill(&toks[..ar], &rows[..ar])?;
-                        eng.state_snapshot()?;
-                        let mut e = eng.export_checkpoint(ar)?;
-                        e[..8].copy_from_slice(&(a as u64).to_le_bytes());
-                        let mut m = mid[i].clone();
-                        let n0 = u64::from_le_bytes(e[16..24].try_into().unwrap()) as usize;
-                        e.truncate(24 + n0);
-                        m.truncate(24 + n0);
-                        let seg = e;
-                        let same = seg == m;
-                        let n = n0;
-                        let f = |b: &[u8]| b[24..24 + n].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<f32>>();
-                        let (x, y) = (f(&seg), f(&m));
-                        let (mut sd, mut ss) = (0f64, 0f64);
-                        for (u, v) in x.iter().zip(&y) {
-                            sd += ((u - v) as f64).powi(2);
-                            ss += (*u as f64).powi(2);
-                        }
-                        println!("mid-pass checkpoint at {a} vs segmented at {ar}: state {}, relative L2 {:.3e}", if same { "IDENTICAL" } else { "differs" }, (sd / ss).sqrt());
-                        continue;
-                    }
-                }
-                let seg = eng.export_checkpoint(a)?;
-                let same = seg == mid[i];
-                let first = seg.iter().zip(&mid[i]).position(|(x, y)| x != y);
-                // The state section (after the 16-byte header and its u64 length) as f32: segmented and single-pass
-                // prefill round differently (dense GEMM k-splits follow the pass length), so compare values.
-                let n = u64::from_le_bytes(seg[16..24].try_into().unwrap()) as usize;
-                let f = |b: &[u8]| b[24..24 + n].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<f32>>();
-                let (x, y) = (f(&seg), f(&mid[i]));
-                let (mut max_abs, mut sum_sq_d, mut sum_sq) = (0f32, 0f64, 0f64);
-                for (a, b) in x.iter().zip(&y) {
-                    max_abs = max_abs.max((a - b).abs());
-                    sum_sq_d += ((a - b) as f64).powi(2);
-                    sum_sq += (*a as f64).powi(2);
-                }
-                let rel = (sum_sq_d / sum_sq.max(1e-30)).sqrt();
-                all_ok &= same || rel < 1e-2;
-                println!("checkpoint at {a}: {} bytes, {} (first difference at byte {:?}); state: {} floats, max |diff| {max_abs:.3e}, relative L2 {rel:.3e}",
-                         seg.len(), if same { "IDENTICAL" } else { "DIFFERENT" }, first, x.len());
-            }
-            eng.reset()?;
-            let lp = eng.prefill(&toks, &rows)?;
-            println!("final logits vs plain prefill: {}", if la == lp { "IDENTICAL" } else { "DIFFERENT" });
-            // BESPOKE_CKPT_LOGITS=L: do the logits of positions < L depend on the pass length? (prefill_all over L tokens
-            // vs over all tokens, mean KL per position, no checkpoints involved)
-            if let Some(lr) = std::env::var("BESPOKE_CKPT_LOGITS").ok().and_then(|v| v.parse::<usize>().ok()) {
-                eng.reset()?;
-                let a = eng.prefill_all(&toks[..lr], &rows[..lr])?;
-                eng.reset()?;
-                let b = eng.prefill_all(&toks, &rows)?;
-                let kl = |p: &[f32], q: &[f32]| -> f64 {
-                    let lse = |x: &[f32]| { let m = x.iter().cloned().fold(f32::MIN, f32::max) as f64; m + x.iter().map(|&v| (v as f64 - m).exp()).sum::<f64>().ln() };
-                    let (lp, lq) = (lse(p), lse(q));
-                    p.iter().zip(q).map(|(&x, &y)| { let px = (x as f64 - lp).exp(); px * ((x as f64 - lp) - (y as f64 - lq)) }).sum()
-                };
-                let mut tot = 0.0;
-                let mut worst = (0usize, 0f64);
-                for i in 0..lr {
-                    let k = kl(&b[i], &a[i]);
-                    tot += k;
-                    if k > worst.1 { worst = (i, k); }
-                }
-                println!("logits of positions < {lr}: pass {lr} vs pass {}: mean KL {:.6}, worst {:.4} at {}; identical rows {}",
-                         toks.len(), tot / lr as f64, worst.1, worst.0, (0..lr).filter(|&i| a[i] == b[i]).count());
-            }
-            println!("{}", if all_ok { "OK" } else { "MISMATCH" });
-            Ok(())
-        }
         Cmd::GpuSpecEval { model, ngram, inputs, case, prompt, n, k, pmin } => {
             use bespoke_model::flashnext::{ngram_rows_at, Config, NgramTable};
             let ck = bespoke_model::Checkpoint::open(&model)?;
@@ -1627,35 +1515,6 @@ impl bespoke_serve::Backend for GpuBackend<'_> {
             .collect();
         self.spec_ready = false;
         self.eng.prefill(tokens, &ids)
-    }
-    fn prefill_ckpt(&mut self, tokens: &[u32], at: &[usize]) -> Result<Vec<f32>> {
-        // Short inputs: the decode-path default (segments + snapshots). Long: one prefill pass with mid-pass checkpoints.
-        let min_pf: usize = std::env::var("BESPOKE_PF_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(32);
-        if tokens.len() < min_pf || self.toks.len() != self.eng.pos {
-            let p0 = self.toks.len();
-            let mut at: Vec<usize> = at.iter().copied().filter(|&a| a > p0 && a <= p0 + tokens.len()).collect();
-            at.sort_unstable();
-            let (mut i, mut last) = (0usize, vec![]);
-            for a in at {
-                let j = a - p0;
-                if j > i {
-                    last = self.prefill(&tokens[i..j])?;
-                    i = j;
-                }
-                self.snapshot()?;
-            }
-            if i < tokens.len() {
-                last = self.prefill(&tokens[i..])?;
-            }
-            return Ok(last);
-        }
-        let start = self.toks.len();
-        self.toks.extend_from_slice(tokens);
-        let ids: Vec<Vec<u64>> = (start..self.toks.len())
-            .map(|i| bespoke_model::flashnext::ngram_rows_at(&self.eng.cfg, &self.eng.ngram, &self.toks, i))
-            .collect();
-        self.spec_ready = false;
-        self.eng.prefill_ckpt(tokens, &ids, at)
     }
     fn snapshot(&mut self) -> Result<()> {
         if self.toks.len() == self.eng.pos {

@@ -1011,7 +1011,6 @@ impl<'a> Engine<'a> {
                 let n = ub.min(t - i);
                 let mut hc_rows = tmp::<f32>(&s, n * row)?;
                 s.memcpy_dtod(&hs.slice(i * row..(i + n) * row), &mut hc_rows)?;
-                self.pf_row0 = p0 + i;
                 if c.ple_layer_ids.contains(&(l + 1)) {
                     let d = c.ple_embed_dim;
                     let mut eu = tmp::<f32>(&s, n * d)?;
@@ -1199,77 +1198,6 @@ impl<'a> Engine<'a> {
         Ok(e)
     }
 
-    /// Kernel arguments (snap0, out0, snap1, out1) of the mid-pass checkpoints falling in the current micro-batch of `t`
-    /// rows for layer `l`'s `kind` of state (0 conv, 1 GDN state, 2 PLE history); snap = -1 when none (cuda LOG L-055).
-    fn ck_args(&self, l: usize, t: usize, kind: u8) -> (i32, u64, i32, u64) {
-        let mut r = [(-1i32, 0u64); 2];
-        for (k, ck) in self.pf_ck.iter().take(2).enumerate() {
-            let rel = ck.pos as isize - self.pf_row0 as isize;
-            if rel < 1 || rel > t as isize {
-                continue;
-            }
-            let addr = match kind {
-                0 => ck.conv[l],
-                1 => ck.s[l],
-                _ => ck.ple,
-            };
-            if addr != 0 {
-                r[k] = (rel as i32, addr);
-            }
-        }
-        (r[0].0, r[0].1, r[1].0, r[1].1)
-    }
-
-    /// Prefill `tokens` in one go and leave state checkpoints at the absolute positions `at` (≤ 2, within
-    /// (pos, pos + len]) as if the prefill had stopped there and `state_snapshot` run: the scan kernels copy their state
-    /// out when they cross those rows, so the prompt isn't split into separately streamed passes (cuda LOG L-055).
-    /// Falls back to segmented prefill + snapshots where unsupported.
-    pub fn prefill_ckpt(&mut self, tokens: &[u32], ngram_ids: &[Vec<u64>], at: &[usize]) -> Result<Vec<f32>> {
-        let p0 = self.pos;
-        let end = p0 + tokens.len();
-        let mut at: Vec<usize> = at.iter().copied().filter(|&a| a > p0 && a <= end).collect();
-        at.sort_unstable();
-        at.dedup();
-        let supported = at.len() <= 2
-            && self.cfg.ple_layer_ids.len() <= 1
-            && std::env::var("BESPOKE_PF_GDN").as_deref() != Ok("1")
-            && std::env::var("BESPOKE_PF_CKPT").as_deref() != Ok("0");
-        if !supported || at.is_empty() {
-            // Segmented: prefill to each checkpoint, snapshot, continue.
-            let mut last = vec![];
-            let mut i = 0;
-            for &a in at.iter().chain(std::iter::once(&end)) {
-                let j = a - p0;
-                if j > i {
-                    last = self.prefill(&tokens[i..j], &ngram_ids[i..j])?;
-                    i = j;
-                }
-                if a < end || at.contains(&end) {
-                    self.state_snapshot()?;
-                }
-            }
-            return Ok(last);
-        }
-        // Each checkpoint writes straight into its snapshot slot (mapped pinned memory), in `state_bufs` order.
-        let bytes: usize = self.state_bufs().iter().map(|b| b.len() * 4).sum();
-        for &a in &at {
-            let host = self.snapshot_slot(a, bytes)?;
-            let mut dev: u64 = 0;
-            let r = unsafe { cudarc::driver::sys::cuMemHostGetDevicePointer_v2(&mut dev, host as *mut _, 0) };
-            ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "checkpoint slot is not mapped: {r:?}");
-            let (mut conv, mut sv, mut off) = (vec![], vec![], 0u64);
-            for st in &self.layers {
-                conv.push(match st.conv.as_ref() { Some(b) => { let p = dev + off; off += (b.len() * 4) as u64; p } None => 0 });
-                sv.push(match st.s.as_ref() { Some(b) => { let p = dev + off; off += (b.len() * 4) as u64; p } None => 0 });
-            }
-            self.pf_ck.push(crate::flashnext::PfCk { pos: a, conv, s: sv, ple: dev + off });
-        }
-        let r = self.prefill(tokens, ngram_ids);
-        self.pf_ck.clear();
-        self.gpu.stream.synchronize()?;
-        r
-    }
-
     fn ple_rows(&mut self, l: usize, hs: &mut CudaSlice<f32>, ids: &[Vec<u64>]) -> Result<()> {
         let e = self.gather_ngram(ids)?;
         let e = self.gpu.stream.clone_htod(&e)?;
@@ -1299,10 +1227,8 @@ impl<'a> Engine<'a> {
         let mut out = tmp::<f32>(&s, t * hc * h)?;
         let (ch, ti) = ((h * hc) as i32, t as i32);
         {
-            let (s0, o0, s1, o1) = self.ck_args(l, t, 2);
             let mut b = s.launch_builder(&pk.ple_conv);
-            b.arg(&gvn).arg(&gv).arg(&mut self.ple_hist).arg(&w.data).arg(&w.wtype).arg(&mut out).arg(&ch).arg(&ti)
-                .arg(&s0).arg(&o0).arg(&s1).arg(&o1);
+            b.arg(&gvn).arg(&gv).arg(&mut self.ple_hist).arg(&w.data).arg(&w.wtype).arg(&mut out).arg(&ch).arg(&ti);
             unsafe { b.launch(flat(h * hc))? };
         }
         let n = (t * h * hc) as i32;
@@ -1327,11 +1253,9 @@ impl<'a> Engine<'a> {
         let cw = dget(&self.dense, &format!("{p}.conv1d.weight"))?;
         let (chi, ti) = (ch as i32, t as i32);
         {
-            let (s0, o0, s1, o1) = self.ck_args(l, t, 0);
             let st = &mut self.layers[l];
             let mut b = s.launch_builder(&pk.conv4);
-            b.arg(&qkv).arg(st.conv.as_mut().unwrap()).arg(&cw.data).arg(&cw.wtype).arg(&mut conv).arg(&chi).arg(&ti)
-                .arg(&s0).arg(&o0).arg(&s1).arg(&o1);
+            b.arg(&qkv).arg(st.conv.as_mut().unwrap()).arg(&cw.data).arg(&cw.wtype).arg(&mut conv).arg(&chi).arg(&ti);
             unsafe { b.launch(flat(ch))? };
         }
         let vd = c.linear_num_value_heads * c.linear_value_head_dim;
@@ -1350,11 +1274,10 @@ impl<'a> Engine<'a> {
             // Column-parallel scan (registers), then the gated RMSNorm per (row, head).
             let mut oraw = tmp::<f32>(&s, t * vd)?;
             {
-                let (s0, o0, s1, o1) = self.ck_args(l, t, 1);
                 let st = &mut self.layers[l];
                 let mut b = s.launch_builder(&pk.gdn2);
                 b.arg(&conv).arg(&chi).arg(&a).arg(&bb).arg(st.s.as_mut().unwrap()).arg(&a_log.data).arg(&dt.data).arg(&a_log.wtype)
-                    .arg(&mut oraw).arg(&nk).arg(&nv).arg(&ti).arg(&s0).arg(&o0).arg(&s1).arg(&o1);
+                    .arg(&mut oraw).arg(&nk).arg(&nv).arg(&ti);
                 unsafe { b.launch(g2(c.linear_num_value_heads, 4, 128, 0))? };
             }
             let mut b = s.launch_builder(&pk.gdn_norm);

@@ -141,22 +141,33 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
     if let Some(p) = &job.progress {
         p(reuse, job.prompt.len());
     }
-    // State checkpoints at the start of the previous turn (the last user message: a request that edits or replaces it
-    // still reuses everything before) and of the last turn, taken inside one prefill (cuda LOG L-055: splitting the
-    // prefill there re-streamed every non-resident expert per segment).
-    let mut at = vec![];
+    let mut reuse_extra = 0usize;
+    // Also checkpoint at the start of the previous turn (the last user message), so a request that edits or replaces
+    // the last message still reuses everything before it.
     if let Some(h0) = job.prev_turn_start.filter(|&h0| h0 > reuse + 256 && Some(h0) < job.turn_start) {
-        at.push(h0);
+        backend.prefill(&job.prompt[reuse..h0])?;
+        backend.snapshot()?;
+        reuse_extra = h0 - reuse;
     }
-    if let Some(h) = job.turn_start.filter(|&h| h > reuse && h < job.prompt.len()) {
-        at.push(h);
-    }
+    let reuse_pf = reuse + reuse_extra;
+    let hint = job.turn_start.filter(|&h| h > reuse_pf && h < job.prompt.len());
     let tr = std::time::Instant::now();
-    let mut logits = backend.prefill_ckpt(&job.prompt[reuse..], &at)?;
-    if std::env::var("BESPOKE_PF_TIME").is_ok() {
-        eprintln!("[job] restore/reset {:.0} ms, prefill {} tokens with checkpoints at {:?}: {:.0} ms", (tr - t0).as_secs_f64() * 1e3,
-                  job.prompt.len() - reuse, at, tr.elapsed().as_secs_f64() * 1e3);
-    }
+    let mut logits = match hint {
+        Some(h) => {
+            backend.prefill(&job.prompt[reuse_pf..h])?;
+            let ta = std::time::Instant::now();
+            backend.snapshot()?;
+            let tb = std::time::Instant::now();
+            let l = backend.prefill(&job.prompt[h..])?;
+            if std::env::var("BESPOKE_PF_TIME").is_ok() {
+                eprintln!("[job] restore/reset {:.0} ms, prefill to turn start {:.0} ms, snapshot {:.0} ms, tail ({} tokens) {:.0} ms",
+                          (tr - t0).as_secs_f64() * 1e3, (ta - tr).as_secs_f64() * 1e3, (tb - ta).as_secs_f64() * 1e3,
+                          job.prompt.len() - h, tb.elapsed().as_secs_f64() * 1e3);
+            }
+            l
+        }
+        None => backend.prefill(&job.prompt[reuse_pf..])?,
+    };
     let t1 = std::time::Instant::now();
     if let Some(p) = &job.progress {
         p(job.prompt.len(), job.prompt.len());
