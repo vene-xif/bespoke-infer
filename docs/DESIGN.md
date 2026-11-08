@@ -163,6 +163,20 @@ Pinned in a top-down design conversation with the owner. Specifics (contract det
   default temperature, chat template, ... — **with a short explanation of every setting**), Monitor (live metrics,
   request log, cache stats; what people visit routinely). **No agent page** (owner actively doesn't want Strata's).
   Detailed UI design comes after the backend MVP.
+- **Core settings vs sealed bundles:** the bundle declares a **settings schema** (per setting: type, default, range,
+  one-line explanation); the UI editor is generated from it. The owner's edits live in the shell TOML as overrides on
+  that core entry (bundle stays sealed; "reset" deletes the override). The core rejects undeclared settings and
+  out-of-range values at load time.
+- **Logging, three streams, size-rotated:** (1) request log, always on: one JSON line per request (time, core,
+  client dialect, token counts, required metrics, finish reason / error; no prompt text); feeds Monitor. (2) traffic
+  recording, opt-in in config: full prompts + responses for eval sets and workload replay (DESIGN 4.5b). (3) each
+  core's stdout / stderr captured per core, viewable in the UI.
+- **External APIs as front-end modules** translating to / from the canonical format. v1: OpenAI Chat Completions +
+  the llama.cpp extras that make sense. `/tokenize` and raw `/completion` are **optional core capabilities**
+  (`tokenize`, `raw_completion`), passed through when declared, rejected otherwise. Module boundary designed so
+  Anthropic Messages, OpenAI Responses and Ollama are cheap to add later.
+- **Network / auth:** shell binds `0.0.0.0` on a configurable port; optional API keys (none = open, fine on the home
+  LAN). Cores bind `127.0.0.1` on shell-assigned ports, reachable only via the shell (or SSH for debugging).
 
 ## 2. Core problem and principles
 
