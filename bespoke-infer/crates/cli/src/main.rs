@@ -723,8 +723,29 @@ fn main() -> Result<()> {
                         eng.prefill_ckpt(&toks[..lr], &rows[..lr], &[a])?;
                     }
                     None => {
-                        eng.prefill(&toks[..a], &rows[..a])?;
+                        // BESPOKE_CKPT_SEG_OFF=d: segmented reference at a + d (off-by-one probe).
+                        let d: isize = std::env::var("BESPOKE_CKPT_SEG_OFF").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+                        let ar = (a as isize + d) as usize;
+                        eng.prefill(&toks[..ar], &rows[..ar])?;
                         eng.state_snapshot()?;
+                        let mut e = eng.export_checkpoint(ar)?;
+                        e[..8].copy_from_slice(&(a as u64).to_le_bytes());
+                        let mut m = mid[i].clone();
+                        let n0 = u64::from_le_bytes(e[16..24].try_into().unwrap()) as usize;
+                        e.truncate(24 + n0);
+                        m.truncate(24 + n0);
+                        let seg = e;
+                        let same = seg == m;
+                        let n = n0;
+                        let f = |b: &[u8]| b[24..24 + n].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<f32>>();
+                        let (x, y) = (f(&seg), f(&m));
+                        let (mut sd, mut ss) = (0f64, 0f64);
+                        for (u, v) in x.iter().zip(&y) {
+                            sd += ((u - v) as f64).powi(2);
+                            ss += (*u as f64).powi(2);
+                        }
+                        println!("mid-pass checkpoint at {a} vs segmented at {ar}: state {}, relative L2 {:.3e}", if same { "IDENTICAL" } else { "differs" }, (sd / ss).sqrt());
+                        continue;
                     }
                 }
                 let seg = eng.export_checkpoint(a)?;
