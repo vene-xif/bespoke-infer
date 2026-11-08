@@ -78,14 +78,30 @@ for this exact job; we can't match that with our resources).
   (CPU automaton → ~31 KB token mask applied on GPU, overlapped; masks per draft row). Open
   question for the owner.
 
-## F. Own quantization (main model), to be discussed further
+## F. Own quantization (main model)
 
 - Three tiers: GPU-resident / PCIe-streamed / CPU-computed, allocated by sensitivity and routing
   frequency, with residency in the objective.
-- Open topics: dynamic tiers vs fixed profiles; base-plus-residual encodings; a table-lookup CPU
-  format (deciding number: CPU ms per expert vs PCIe ms per expert); linearity-style allocator;
-  calibration for cold experts; requantization cost; GGUF reading for Strata parity.
 - Out for the main model: pruning, merging, skipping, compression (too lossy).
+
+### F decisions pinned (2026-11-08)
+
+- **Format fixed per expert, location dynamic.** Each expert has one canonical encoding (from the
+  profile); where it runs (GPU-resident, streamed, CPU) is decided organically at runtime.
+- **Reproducibility**: bit-exact output isn't required. Same weights with slightly different
+  rounding (CPU vs GPU summation order) is acceptable; non-reproducible runs are fine.
+- **No quality-varies-by-location tricks** for the main model (HOBBIT-style low-precision versions
+  on a miss, base-only streaming).
+- **Base-plus-residual encodings: dropped.**
+- **GGUF reading / Strata-quant parity: dropped** (no time; already a lot of work).
+- **Tier 3 (CPU) design** (subject to the prototype): 4–5-bit non-uniform codes, shuffle lookup to
+  int8, VNNI dot products, row-interleaved layout, Hadamard input rotation, pinned spin thread pool,
+  huge pages. Handoff: pinned mapped host memory, flags, busy-polling CPU worker (never sleeps),
+  `cuStreamWaitValue32` inside graphs; no `cudaLaunchHostFunc` or syncs. Viable at ≤100 µs per
+  4-bit expert end to end (bandwidth floor ~55–65 µs on dual-channel DDR4-3200). Optimisation of
+  this tier is left to Claude. Details: roundup section 6.
+- KTransformers-style expert deferral (CPU output added a layer late): out for the main model,
+  allowed in the drafter.
 
 ### F build approach and tier notes (2026-11-08)
 
@@ -106,7 +122,8 @@ for this exact job; we can't match that with our resources).
 - **Build**: quantize every expert once per tier format and keep all sets on SSD
   (`/mnt/barbara`, native btrfs NVMe, 2.9 TB free). A profile is a per-expert selection; assembling
   a bundle copies the chosen encodings. Changing the mix is minutes, not a requant.
-- Copy of the model and n-gram table to `/mnt/barbara/bespoke/models/` (cheap read-path test).
+- Model and n-gram table copied to `/mnt/barbara/bespoke/models/` (done 2026-11-08) for a cheap
+  read-path test (server pointed at the new paths, fresh-prompt W2 run).
 
 ## G. KV cache (future)
 
