@@ -232,6 +232,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "bespoke-quant"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bespoke-cpu",
+ "bespoke-exl3",
+ "bespoke-model",
+ "clap",
+ "half",
+ "rayon",
+ "serde_json",
+]
+
+[[package]]
 name = "bespoke-serve"
 version = "0.1.0"
 dependencies = [

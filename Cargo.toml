@@ -1,8 +1,8 @@
 [workspace]
 resolver = "2"
-members = ["bespoke-infer/crates/oracle", "bespoke-infer/crates/exl3", "bespoke-infer/crates/model", "bespoke-infer/crates/cuda", "bespoke-infer/crates/serve", "bespoke-infer/crates/vulkan", "bespoke-infer/crates/cli", "bespoke-infer/crates/cpu"]
+members = ["bespoke-infer/crates/oracle", "bespoke-infer/crates/exl3", "bespoke-infer/crates/model", "bespoke-infer/crates/cuda", "bespoke-infer/crates/serve", "bespoke-infer/crates/vulkan", "bespoke-infer/crates/cli", "bespoke-infer/crates/cpu", "bespoke-infer/crates/quant"]
 # The CUDA crate needs nvcc; it builds on vene only. Elsewhere `cargo build` builds the default members.
-default-members = ["bespoke-infer/crates/oracle", "bespoke-infer/crates/exl3", "bespoke-infer/crates/model", "bespoke-infer/crates/serve", "bespoke-infer/crates/cli", "bespoke-infer/crates/cpu"]
+default-members = ["bespoke-infer/crates/oracle", "bespoke-infer/crates/exl3", "bespoke-infer/crates/model", "bespoke-infer/crates/serve", "bespoke-infer/crates/cli", "bespoke-infer/crates/cpu", "bespoke-infer/crates/quant"]
 
 [workspace.package]
 edition = "2021"

@@ -1,0 +1,20 @@
+[package]
+name = "bespoke-quant"
+description = "The Bespoke quant kit (WORKPLAN Phase 3): statistics, encoders, allocation, bundle assembly"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "bespoke-quant"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+half.workspace = true
+rayon.workspace = true
+serde_json.workspace = true
+bespoke-model = { path = "../model" }
+bespoke-exl3 = { path = "../exl3" }
+bespoke-cpu = { path = "../cpu" }
