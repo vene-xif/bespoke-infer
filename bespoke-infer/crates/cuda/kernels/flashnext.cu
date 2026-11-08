@@ -3794,3 +3794,27 @@ extern "C" __global__ void topk32_vocab(const float* __restrict__ logits, int n,
         }
     if (t < 32) { out_ids[t] = si[t]; out_vals[t] = sv[t]; }
 }
+
+// MTP drafter never stalls (WORKPLAN 2.3, cuda LOG L-043): after routing the draft layer, each selected expert that is
+// not resident is replaced by a resident one of the same selection with weight 0, and the kept weights are rescaled to
+// the original total. No copy is issued; verify keeps the output exact. If none of the selection is resident, nothing
+// changes (the misses are staged as usual). One warp.
+extern "C" __global__ void route_skip_missing(int* __restrict__ idx, float* __restrict__ w, const int* __restrict__ resid,
+                                             int layer, int n_exp, int k)
+{
+    if (threadIdx.x != 0) return;
+    int keep = -1;
+    float tot = 0.f, kept = 0.f;
+    for (int j = 0; j < k; ++j)
+    {
+        tot += w[j];
+        if (resid[layer * n_exp + idx[j]] >= 0) { kept += w[j]; if (keep < 0) keep = idx[j]; }
+    }
+    if (keep < 0 || kept <= 0.f) return;
+    float sc = tot / kept;
+    for (int j = 0; j < k; ++j)
+    {
+        if (resid[layer * n_exp + idx[j]] >= 0) w[j] *= sc;
+        else { idx[j] = keep; w[j] = 0.f; }
+    }
+}

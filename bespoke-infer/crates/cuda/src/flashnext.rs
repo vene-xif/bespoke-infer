@@ -545,6 +545,7 @@ struct Kernels {
     qsa_index: CudaFunction,
     qsa_select: CudaFunction,
     route: CudaFunction,
+    route_skip: CudaFunction,
     ple_gate: CudaFunction,
     ple_conv: CudaFunction,
     b_rot_in: CudaFunction,
@@ -1152,6 +1153,7 @@ impl<'a> Engine<'a> {
             qsa_index: f(if Self::qsa_index_old() { "qsa_index" } else { "qsa_index2" })?,
             qsa_select: f(if std::env::var("BESPOKE_QSA_SEL").as_deref() == Ok("1") { "qsa_select" } else { "qsa_select2" })?,
             route: f(if std::env::var("BESPOKE_ROUTE").as_deref() == Ok("1") { "route_topk" } else { "route_topk2" })?,
+            route_skip: f("route_skip_missing")?,
             ple_gate: f("ple_gate")?,
             ple_conv: f("ple_conv")?,
             b_rot_in: f("batch_rot_in")?,
@@ -2761,6 +2763,15 @@ impl<'a> Engine<'a> {
             let mut b = s.launch_builder(&self.k.route);
             b.arg(&logits).arg(&n).arg(&k).arg(&mut idx).arg(&mut wts);
             unsafe { b.launch(grid(1, 512, 0))? };
+        }
+        // The draft layer never waits for PCIe (BESPOKE_MTP_SKIP=0 turns it off; cuda LOG L-043).
+        if l >= c.num_hidden_layers && std::env::var("BESPOKE_MTP_SKIP").as_deref() != Ok("0") {
+            let mut idx = self.route_idx.slice_mut(l * nr..(l + 1) * nr);
+            let mut wts = self.route_w.slice_mut(l * nr..(l + 1) * nr);
+            let (li, nexp) = (l as i32, c.num_experts as i32);
+            let mut b = s.launch_builder(&self.k.route_skip);
+            b.arg(&mut idx).arg(&mut wts).arg(&self.resid_dev).arg(&li).arg(&nexp).arg(&k);
+            unsafe { b.launch(grid(1, 32, 0))? };
         }
         self.mark("moe_route")?;
         if l + 1 < c.num_hidden_layers && std::env::var("BESPOKE_PREFETCH_EVAL").is_ok() {
