@@ -18,6 +18,8 @@ decided; update it as answers come in.
   so alternating sessions (e.g. subagents) don't re-prefill. Parallel decoding later.
 - **Vision**: text only for the MVP (vision tower stays skipped).
 - **Deployment**: started manually for now; service setup later.
+- **Strata app integration: full parity** (managed local engine: `/v1/status`, `/metrics`,
+  start/stop adapter). Gap 10 is required.
 
 ## Already in the server (2026-11-08)
 
@@ -84,7 +86,7 @@ Pi extras ("everything Pi does"):
    `/completion` (`n_predict`, `n_probs` pre-sampling top logprobs); `/props` (`chat_template`,
    `n_ctx`).
 
-Strata app (depends on the integration choice):
+Strata app (owner chose full parity):
 10. Managed-engine mode: `/v1/status` and `/metrics` in Strata's shapes (live prompt progress,
     request records, speed/drafting), plus a start/stop adapter. Not needed if Bespoke is added to
     the app as an OpenAI connection.
@@ -93,7 +95,7 @@ Not needed: Anthropic `/v1/messages` (nobody on the list requires it), `n > 1`, 
 
 ## Open questions
 
-- Strata app integration: managed local engine (item 10) or OpenAI connection?
+- None right now. Work order: `docs/WORKPLAN.md` Phase 1.
 
 ## Strata app: first look at what it expects from an engine (2026-11-08, partial)
 

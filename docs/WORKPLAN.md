@@ -1,0 +1,168 @@
+# WORKPLAN: Bespoke on VENE, from 2026-11-08
+
+The ordered plan of work after the quant/prefetch brainstorm with the owner (2026-11-07/08).
+**Any agent can pick this up**: read this file, then `docs/WORKLOG.md` (what was done and learned,
+step by step), then the files listed under "Context".
+
+## How to work this plan (owner's rules)
+
+- **Document before doing, log after each step.** When a step finishes, append an entry to
+  `docs/WORKLOG.md`: what was done, commits, measurements, what was learned, dead ends, exact
+  commands to reproduce, and what's next. Leave nothing in conversation memory. Technical detail
+  also goes into the module LOG (`bespoke-infer/crates/*/LOG.md`, L-numbered); `docs/STATUS.md`
+  stays the owner-facing summary. Push to VENE after each step (`git push -q origin main`).
+- **Update this plan** when a step changes scope, is reordered, is dropped, or a decision is made.
+  Mark step status inline: `[ ]` todo, `[~]` in progress, `[x]` done, `[-]` dropped (with reason).
+- Every optimization is a ledger toggle with measured speed / memory / quality effects (CLAUDE.md).
+- Escalate to the owner only for money, accounts or publishing. Otherwise continue autonomously.
+- VENE rules: never two bespoke GPU engine processes at once; no sudo-wrapped runs; never put the
+  sudo password in scripts; Strata/llama-swap/ollama may be stopped
+  (`systemctl --user stop strata.service`); no shared-/tmp bulk deletes; scratch lives in
+  `/mnt/chonker/bespoke-data/scratch/` (or `/mnt/barbara/bespoke/`); don't change mounts or system
+  config. Process checks use `/proc/$p/cmdline` (no `pkill -f` / `pgrep -f` self-matches).
+
+## Context (read these)
+
+- `CLAUDE.md`, `docs/DESIGN.md` (architecture), `docs/STATUS.md` (current numbers).
+- `docs/MVP.md`: MVP scope, decisions, Pi/Strata audit and gap list.
+- `docs/research/2026-11-08-plan-so-far.md`: pinned design decisions for prefetch, drafter, quant
+  kit, calibration, tiers (the source of truth for Phases 2–3).
+- `docs/research/2026-11-07-quant-prefetch-kv-roundup.md`: research behind it (sections 1–7).
+- `bespoke-infer/crates/cuda/LOG.md` (L-001..L-038): engine history and measurements.
+- Build on VENE: `cd /mnt/chonker/projects/bespoke && source ~/.cargo/env && cargo build --release
+  -p bespoke --features cuda`. Canonical git: VENE `/mnt/chonker/projects/bespoke`; cherry
+  `/home/vene/Projects/Bespoke` is a working copy.
+- Serve scripts and bench inputs: `/mnt/chonker/bespoke-data/scratch/` (`veneserve2.sh`, `inputs/`,
+  xolotl corpus shim). Owner's W1–W5 harness: `vene:/mnt/chonker/projects/backends-ab`.
+- Copies of the model and n-gram table on native btrfs NVMe: `/mnt/barbara/bespoke/models/`.
+  BF16 checkpoint downloading to `/mnt/barbara/bespoke/models/Qwen3.8-Flash-Next-bf16`
+  (log `/mnt/barbara/bespoke/bf16-download.log`).
+
+## Targets
+
+- MVP: Bespoke serves the model completely (Pi, coding agents, Strata's app with full parity).
+- Speed: beat Strata by ≥ 20 % on every W1–W5 measure at equal or better KL (Strata W1: ~89 t/s
+  decode, ~1,260 t/s prefill; ~2,000 t/s prefill at depth per the owner).
+- Keep fp16 KV and the current quant for the apples-to-apples comparison until the +20 % target is
+  met (KV quant is Phase 4).
+
+---
+
+## Phase 0: housekeeping (short)
+
+- [ ] **0.1 STATUS refresh.** Remove the n-gram filesystem request (bf16 isn't the problem; the read
+  path is ours to fix); point "Next step" at this plan.
+- [ ] **0.2 N-gram read-path test.** Point the server at `/mnt/barbara/bespoke/models/` and rerun the
+  fresh-prompt W2 set. Record prefill per prompt and n-gram host time vs the FUSE copy. Decides
+  whether 2.x needs read-path code (batched/async row reads, page-cache-friendly layout) or just
+  the native copy.
+- [ ] **0.3 BF16 download complete and verified** (file count, sizes, safetensors headers parse).
+
+## Phase 1: MVP, complete end-to-end serving
+
+Scope and gap list: `docs/MVP.md`. Order chosen so quick wins land first and each item is testable.
+
+- [ ] **1.1 Request handling quick wins** (MVP gaps 2–6, 8):
+  - thinking controls: map top-level `reasoning_effort` and `chat_template_kwargs` efforts
+    (`none/off/minimal` → thinking off; `low`; `medium`; `high/max/xhigh` → `xhigh`);
+  - `developer` → `system`; image/video parts → 400 "text only";
+  - context overflow → 400 "Input length (N) exceeds model's maximum context length (M)." before
+    any work; clamp `max_tokens` to the remaining context;
+  - `usage.prompt_tokens_details.cached_tokens`;
+  - sampler: `repeat_penalty` (llama.cpp semantics), `seed: -1` = random;
+  - `/v1/models` context length (`meta.n_ctx`, `context_length`); `/health`.
+  - Tests: unit tests in `crates/serve`; a request matrix script against a live server.
+- [ ] **1.2 Multi-conversation prompt cache** (gap 7): N cached prompt states (KV + GDN/MTP state)
+  in host RAM, spilling to `/mnt/barbara`, chosen by longest token-prefix match, LRU eviction; a
+  budget knob. Must stay correct with speculative decoding and the expert cache. Measure
+  alternating-session re-prefill time before and after.
+- [ ] **1.3 Constrained decoding** (gap 1): `tool_choice` (`auto`/`none`/`required`/named),
+  strict JSON-schema tool arguments (inside the Qwen3-Coder XML tool-call format), `response_format`
+  (`json_object`, `json_schema`). Shape: grammar automaton on CPU (evaluate llguidance / XGrammar /
+  own; Rust preferred), token mask applied on GPU before sampling, masks per draft row in verify;
+  drafts that violate the mask are rejected. Grammar off = zero cost. Tests: schema matrix,
+  malformed-call fuzz, speed with and without grammar.
+- [ ] **1.4 llama.cpp native endpoints for Pi** (gap 9): `/tokenize`, `/detokenize`,
+  `/apply-template`, `/completion` (`n_predict`, `n_probs` pre-sampling top logprobs), `/props`
+  (`chat_template`, `n_ctx`). Test with Pi's `models.classify()` path.
+- [ ] **1.5 Strata app full parity** (gap 10; owner chose full parity): implement `/v1/status` and
+  `/metrics` in Strata's shapes (read Strata's app: `server/inference.mjs`, `supervisor.mjs`,
+  `native-control.mjs`, `monitor-dashboard.mjs`, `agent/engine-progress.mjs`,
+  `agent/engine-speed.mjs`, and Strata's engine for the exact JSON), plus a start/stop adapter so
+  the app can manage Bespoke like a Strata engine. Don't modify the owner's Strata repo without
+  noting it; prefer adapting on Bespoke's side.
+- [ ] **1.6 End-to-end validation.** Pi (coding session with tools, thinking levels, long prompt,
+  compaction after overflow, classify), a third-party OpenAI coding agent, Strata's app (chat,
+  agent with approvals, monitor). Regression: spec bit-identity check, W1 rerun (no speed loss).
+  Write a client compatibility section in `docs/MVP.md`.
+
+## Phase 2: speed (decode first, then prefill at depth)
+
+Design source: plan-so-far sections A, C, D, E.
+
+- [ ] **2.1 Depth-sweep benchmark** (standing): single prompts at 8k/16k/32k/64k plus "long
+  conversation, new turn appended", identical against Strata and Bespoke; reproduce Strata's
+  ~2,000 t/s prefill at depth. Also W5 properly.
+- [ ] **2.2 Routing traces and drafter profiling**: record main and drafter expert routing on the
+  calibration-like mix (serves Phases 2 and 3). Drafter usage histogram (skew, hot set size).
+- [ ] **2.3 Drafter: never stall** (skip non-resident drafter experts, renormalize), top-k sweep,
+  pinning of the drafter's hot set. Oracle: accepted tokens/s over full rounds.
+- [ ] **2.4 Host-free round loop**: device-side draft chain (one sync per round), async cache
+  bookkeeping, GPU-side sampling and acceptance (must compose with 1.3 grammar masks).
+- [ ] **2.5 Draft length**: temperature-calibrated confidence cut, then a cost-aware cut using
+  expected miss cost; then (if needed) a tiny acceptance predictor (inputs: drafter hidden state,
+  draft probabilities, position, recent acceptance). Re-test k = 3/4.
+- [ ] **2.6 Prefetch**: draft-informed prefetch for verify; same-layer tiny-net expert predictor
+  (optionally 2–3 layers ahead); router-score-aware eviction; token-ID tables for prefill planning;
+  prompt-seeded cache and per-session cache scores (restore with prompt-cache states from 1.2).
+- [ ] **2.7 Prefill gaps**: whatever 0.2 and 2.1 show (n-gram read path, prefill at depth vs
+  Strata, W3 small-batch turns).
+- [ ] **2.8 Re-run W1–W5** against Strata; update STATUS.
+
+## Phase 3: quant kit (reusable tool) and tiers
+
+Design source: plan-so-far section F (decisions pinned 2026-11-08). The kit is a proper tool with a
+CLI and docs, not one-off scripts. exllamav3 may be built and used. The existing SC-EXL3 quant is
+the GPU-tier encoding (too expensive to reproduce on VENE).
+
+- [ ] **3.1 Hot/cold profiling** from 2.2 traces: global hotness distribution, per-session
+  settling, VRAM coverage. Decide two vs three tiers with data.
+- [ ] **3.2 CPU tier prototype**: AVX2/VNNI kernel (4–5-bit non-uniform codes, `pshufb` lookup,
+  int8 activations, row-interleaved, pinned spin pool, huge pages) and the GPU↔CPU handoff (mapped
+  host memory, flags, busy-poll worker, `cuStreamWaitValue32` in graphs). Measure µs per expert at
+  T = 1..5 and handoff latency. Viable at ≤ 100 µs per 4-bit expert end to end. Decides tier 3.
+- [ ] **3.3 Calibration corpus builder** (kit component): public HF corpora (code, agentic/tool
+  use, reasoning traces, chat, long documents, general web, small multilingual), rendered through
+  the chat template, disjoint tuning/judging halves, hashed. Plus self-generated text for thin
+  expert coverage.
+- [ ] **3.4 Statistics collection** (kit): stream the BF16 checkpoint layer by layer; per-layer
+  diagonal (or diagonal + low-rank) input statistics; per-expert counts; pooled statistics for
+  cold experts; stored on `/mnt/barbara`.
+- [ ] **3.5 Encoders** (kit): CPU-tier format (any4-style per-row codebooks vs IQ4_K-style grids,
+  SINQ dual scales, optional Hadamard; chosen by KL/bit and CPU µs/expert); compact streamed format
+  if 3.1 says three tiers; matching GPU kernels for every format (promotion without re-encoding).
+  Encode every expert once per format; store all sets on `/mnt/barbara`.
+- [ ] **3.6 Sensitivity and allocator** (kit): perturbation runs with the engine to fit error → KL
+  per tensor class and layer; additivity test first; cache/CPU simulator replaying routing traces;
+  multiple-choice knapsack (predicted KL + speed penalty, VRAM/RAM budgets); finalists validated
+  with real KL and speed.
+- [ ] **3.7 Bundle assembly and runtime**: per-expert format selection → RAM image; engine loads
+  mixed formats; organic residency across GPU / streamed / CPU locations with one score.
+- [ ] **3.8 Drafter quant sweeps** (lossy allowed; oracle = accepted tokens/s): per-importance
+  bits, aggressive formats, approximations for missing drafter experts.
+
+## Phase 4: later
+
+- KV cache: per-layer layout search (RadianceMemory AutoQuant) with KVarN as a candidate; drafter
+  acceptance in the oracle. Only after +20 % on the current quant.
+- Parallel decoding (several sequences), vision, service deployment (systemd), kit's own EXL3 path
+  via exllamav3 YAML recipes for other models.
+
+## Dropped (with reasons)
+
+- GGUF reading / Strata-quant parity: no time.
+- Base-plus-residual expert encodings: only pays with quality-varies-by-location, which conflicts
+  with quality first.
+- Main-model pruning / merging / skipping / compression: too lossy (owner's tests).
+- Replacing the MTP drafter with a newly trained network: can't beat its training with our
+  resources.
