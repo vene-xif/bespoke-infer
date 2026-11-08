@@ -651,6 +651,10 @@ pub struct Engine<'a> {
     pub(crate) route_all: CudaSlice<i32>,
     pub(crate) rec_all: CudaSlice<i32>,
     pub(crate) route_rows: usize,
+    /// BESPOKE_ROUTE_TRACE=<file>: routing trace (WORKPLAN 2.2). Records: u8 kind (0 = a decoded / verified row: every
+    /// main layer's experts; 1 = a draft: the MTP layer's experts; 2 = a prefill pass: one layer's per-expert row
+    /// counts), u8 layer count or layer, u16 entry count, then u16 entries (kind 2: u32 counts).
+    pub(crate) route_trace: Option<std::io::BufWriter<std::fs::File>>,
     /// Prefetch study (BESPOKE_PREFETCH_EVAL=1): layer l+1's experts predicted from layer l's MoE input, and the
     /// running (predicted ∩ actual, actual, predicted ∩ actual misses, actual misses) counts.
     pub(crate) pred_idx: CudaSlice<i32>,
@@ -887,6 +891,24 @@ impl<'a> Engine<'a> {
         }
         let _ = self.n_stage;
         Ok(())
+    }
+
+    /// Append one routing-trace record (see `route_trace`).
+    pub(crate) fn trace(&mut self, kind: u8, tag: u8, entries: &[u32], wide: bool) {
+        use std::io::Write;
+        if let Some(w) = self.route_trace.as_mut() {
+            let mut b: Vec<u8> = vec![kind, tag];
+            b.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            for &e in entries {
+                if wide {
+                    b.extend_from_slice(&e.to_le_bytes());
+                } else {
+                    b.extend_from_slice(&(e as u16).to_le_bytes());
+                }
+            }
+            let _ = w.write_all(&b);
+            let _ = w.flush();
+        }
     }
 
     /// Device buffers holding recurrent state (GDN conv + S per linear-attention layer, PLE history).
@@ -1379,6 +1401,7 @@ impl<'a> Engine<'a> {
             route_all,
             rec_all,
             route_rows: 1,
+            route_trace: std::env::var("BESPOKE_ROUTE_TRACE").ok().and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok()).map(std::io::BufWriter::new),
             pred_idx,
             pred_w,
             pred_stats: [0; 4],
@@ -2066,6 +2089,19 @@ impl<'a> Engine<'a> {
             .collect();
         // Multi-row step (BESPOKE_CACHE_ALLROWS=0: last row only): every row's experts, once each per layer.
         let t = self.route_rows;
+        if self.route_trace.is_some() {
+            let nl = c.num_hidden_layers;
+            if t > 1 && t <= 8 {
+                let all = s.clone_dtoh(&self.route_all)?;
+                for q in 0..t {
+                    let e: Vec<u32> = (0..nl).flat_map(|l| (0..nr).map(move |j| (l, j))).map(|(l, j)| all[l * 8 * nr + q * nr + j] as u32).collect();
+                    self.trace(0, nl as u8, &e, false);
+                }
+            } else {
+                let e: Vec<u32> = routes_flat[..nl * nr].iter().map(|&x| x as u32).collect();
+                self.trace(0, nl as u8, &e, false);
+            }
+        }
         if t > 1 && t <= 8 && std::env::var("BESPOKE_CACHE_ALLROWS").as_deref() != Ok("0") {
             let all = s.clone_dtoh(&self.route_all)?;
             let rec = s.clone_dtoh(&self.rec_all)?;
@@ -2211,6 +2247,10 @@ impl<'a> Engine<'a> {
             let recs = s.clone_dtoh(&self.stage_rec)?;
             let mut routes: Vec<Vec<i32>> = vec![vec![]; self.layers.len()];
             routes[lm] = routes_flat[lm * nr..(lm + 1) * nr].to_vec();
+            if self.route_trace.is_some() {
+                let e: Vec<u32> = routes[lm].iter().map(|&x| x as u32).collect();
+                self.trace(1, lm as u8, &e, false);
+            }
             let staged: HashMap<(usize, usize), usize> = (0..nr)
                 .filter(|&j| recs[lm * nr + j] >= 0)
                 .map(|j| ((lm, routes_flat[lm * nr + j] as usize), recs[lm * nr + j] as usize))

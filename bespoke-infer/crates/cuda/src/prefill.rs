@@ -1430,6 +1430,10 @@ impl<'a> Engine<'a> {
             by_e[e as usize].push((i / nr, i % nr));
         }
         let used: Vec<usize> = (0..c.num_experts).filter(|&e| !by_e[e].is_empty()).collect();
+        if self.route_trace.is_some() {
+            let counts: Vec<u32> = by_e.iter().map(|v| v.len() as u32).collect();
+            self.trace(2, l as u8, &counts, true);
+        }
         // Resident experts first (no copy), then the rest in chunks through the staging pool.
         let resident: Vec<usize> = used.iter().copied().filter(|&e| self.resid_host[l * c.num_experts + e] >= 0).collect();
         // Non-resident experts already copied into the prefill pool during this layer's mixers, and the rest.
