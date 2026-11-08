@@ -141,7 +141,7 @@ for think in (False, True):
         ok = False
     check(f"response_format json_schema (thinking={think})", code == 200 and ok, text[:300])
 code, text = chat({"response_format": {"type": "json_object"}, "reasoning_effort": "none"},
-                  [{"role": "user", "content": "Give me a JSON object describing a cat."}], max_tokens=120)
+                  [{"role": "user", "content": "Give me a JSON object describing a cat in at most five fields."}], max_tokens=400)
 content = json.loads(text)["choices"][0]["message"].get("content") if code == 200 else None
 try:
     ok = isinstance(json.loads(content or ""), dict)

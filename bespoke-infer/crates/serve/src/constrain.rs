@@ -74,7 +74,7 @@ pub struct Constraint {
 impl Constraint {
     /// Set every token the grammar doesn't allow next to -inf.
     pub fn mask(&mut self, logits: &mut [f32]) -> Result<()> {
-        let v = self.m.compute_mask().map_err(|e| anyhow!("grammar mask: {e}"))?;
+        let v = self.m.compute_mask_or_eos().map_err(|e| anyhow!("grammar mask: {e}"))?;
         for (i, l) in logits.iter_mut().enumerate() {
             if !v.is_allowed(i as u32) {
                 *l = f32::NEG_INFINITY;
