@@ -1426,6 +1426,19 @@ impl bespoke_serve::Backend for GpuBackend<'_> {
         }
         Ok(())
     }
+    fn checkpoints(&self) -> Vec<usize> {
+        self.eng.state_snapshots().into_iter().filter(|&p| p > 0 && p <= self.toks.len()).collect()
+    }
+    fn export_checkpoint(&mut self, pos: usize) -> Result<Option<Vec<u8>>> {
+        Ok(Some(self.eng.export_checkpoint(pos)?))
+    }
+    fn import_checkpoint(&mut self, tokens: &[u32], data: &[u8]) -> Result<()> {
+        let pos = self.eng.import_checkpoint(data)?;
+        anyhow::ensure!(pos == tokens.len(), "checkpoint position {pos} != {} tokens", tokens.len());
+        self.toks = tokens.to_vec();
+        self.spec_ready = false;
+        Ok(())
+    }
     fn restore(&mut self, prompt: &[u32], max_pos: usize) -> Result<usize> {
         let best = self
             .eng

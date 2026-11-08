@@ -2,6 +2,7 @@
 //! and the OpenAI-compatible server (DESIGN §7). Backend-independent: engines plug in through [`Backend`].
 
 pub mod parse;
+pub mod prompt_cache;
 pub mod request;
 pub mod sampler;
 pub mod server;
@@ -24,6 +25,18 @@ pub trait Backend {
     fn restore(&mut self, _prompt: &[u32], _max_pos: usize) -> anyhow::Result<usize> {
         self.reset()?;
         Ok(0)
+    }
+    /// Positions of the engine's state checkpoints for the current sequence (multi-conversation prompt cache).
+    fn checkpoints(&self) -> Vec<usize> {
+        vec![]
+    }
+    /// Serialize the sequence state at checkpoint `pos` (a prefix of `tokens()`); None when unsupported.
+    fn export_checkpoint(&mut self, _pos: usize) -> anyhow::Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
+    /// Load a state written by `export_checkpoint`; the sequence becomes `tokens` (its length is the state's position).
+    fn import_checkpoint(&mut self, _tokens: &[u32], _data: &[u8]) -> anyhow::Result<()> {
+        anyhow::bail!("checkpoint import not supported")
     }
     /// Speculative decoding: max drafts per round (0: not supported, the default).
     fn spec_k(&self) -> usize {

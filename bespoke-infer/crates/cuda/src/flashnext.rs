@@ -859,6 +859,100 @@ impl<'a> Engine<'a> {
         Ok(())
     }
 
+    /// Serialize the sequence state at checkpoint `pos` (WORKPLAN 1.2, multi-conversation prompt cache): the recurrent
+    /// state saved by `state_snapshot` plus every layer's attention KV / indexer keys for positions `[0, pos)`. Valid
+    /// while positions `< pos` haven't been overwritten (i.e. until the next reset / divergent prefill). Layout: u64
+    /// pos, u64 section count, then (u64 byte length, bytes) per section: state, then k, v, raw keys, block keys per
+    /// layer.
+    pub fn export_checkpoint(&mut self, pos: usize) -> Result<Vec<u8>> {
+        use cudarc::driver::DevicePtr;
+        let i = self.snaps.iter().position(|x| x.0 == pos).ok_or_else(|| anyhow!("no checkpoint at {pos}"))?;
+        let (snap_ptr, snap_bytes) = (self.snaps[i].1, self.snaps[i].2);
+        let c = self.cfg.clone();
+        let (kvp, ihd, ratio) = (c.num_key_value_heads * c.head_dim, c.indexer_head_dim, c.indexer_compress_ratio);
+        let s = self.gpu.stream.clone();
+        s.synchronize()?;
+        let mut out: Vec<u8> = Vec::new();
+        out.extend_from_slice(&(pos as u64).to_le_bytes());
+        out.extend_from_slice(&((1 + 4 * self.layers.len()) as u64).to_le_bytes());
+        out.extend_from_slice(&(snap_bytes as u64).to_le_bytes());
+        out.extend_from_slice(unsafe { std::slice::from_raw_parts(snap_ptr, snap_bytes) });
+        // (device pointer, bytes) per section; None sections are written with length 0.
+        let mut secs: Vec<Option<(u64, usize)>> = vec![];
+        for st in &self.layers {
+            secs.push(st.kcache.as_ref().map(|b| (b.device_ptr(&s).0, pos * kvp * 2)));
+            secs.push(st.vcache.as_ref().map(|b| (b.device_ptr(&s).0, pos * kvp * 2)));
+            secs.push(st.raw_keys.as_ref().map(|b| (b.device_ptr(&s).0, pos * ihd * 4)));
+            secs.push(st.block_keys.as_ref().map(|b| (b.device_ptr(&s).0, (pos / ratio * ihd).min(b.len()) * 4)));
+        }
+        for sec in secs {
+            match sec {
+                None => out.extend_from_slice(&0u64.to_le_bytes()),
+                Some((dp, n)) => {
+                    out.extend_from_slice(&(n as u64).to_le_bytes());
+                    let at = out.len();
+                    out.resize(at + n, 0);
+                    if n > 0 {
+                        let r = unsafe { cudarc::driver::sys::cuMemcpyDtoH_v2(out[at..].as_mut_ptr() as *mut _, dp, n) };
+                        ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "export copy: {r:?}");
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Load a state written by `export_checkpoint` (same engine build and model): the sequence is then at its `pos`,
+    /// with a checkpoint there. Returns the position.
+    pub fn import_checkpoint(&mut self, data: &[u8]) -> Result<usize> {
+        use cudarc::driver::DevicePtr;
+        let rd = |o: &mut usize| -> Result<u64> {
+            ensure!(*o + 8 <= data.len(), "checkpoint truncated");
+            let v = u64::from_le_bytes(data[*o..*o + 8].try_into().unwrap());
+            *o += 8;
+            Ok(v)
+        };
+        let mut o = 0usize;
+        let pos = rd(&mut o)? as usize;
+        let nsec = rd(&mut o)? as usize;
+        ensure!(nsec == 1 + 4 * self.layers.len(), "checkpoint has {nsec} sections, engine expects {}", 1 + 4 * self.layers.len());
+        self.ensure_kv(pos + 1)?;
+        self.reset()?;
+        let s = self.gpu.stream.clone();
+        // Recurrent state.
+        let n = rd(&mut o)? as usize;
+        let ptrs: Vec<(u64, usize)> = self.state_bufs().iter().map(|b| (b.device_ptr(&s).0, b.len() * 4)).collect();
+        ensure!(ptrs.iter().map(|x| x.1).sum::<usize>() == n && o + n <= data.len(), "checkpoint state size mismatch");
+        let mut so = o;
+        for (dp, len) in ptrs {
+            let r = unsafe { cudarc::driver::sys::cuMemcpyHtoD_v2(dp, data[so..].as_ptr() as *const _, len) };
+            ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "import state copy: {r:?}");
+            so += len;
+        }
+        o += n;
+        let mut dsts: Vec<Option<(u64, usize)>> = vec![];
+        for st in &self.layers {
+            dsts.push(st.kcache.as_ref().map(|b| (b.device_ptr(&s).0, b.len() * 2)));
+            dsts.push(st.vcache.as_ref().map(|b| (b.device_ptr(&s).0, b.len() * 2)));
+            dsts.push(st.raw_keys.as_ref().map(|b| (b.device_ptr(&s).0, b.len() * 4)));
+            dsts.push(st.block_keys.as_ref().map(|b| (b.device_ptr(&s).0, b.len() * 4)));
+        }
+        for d in dsts {
+            let n = rd(&mut o)? as usize;
+            ensure!(o + n <= data.len(), "checkpoint truncated");
+            if n > 0 {
+                let (dp, cap) = d.ok_or_else(|| anyhow!("checkpoint has data for a section this engine lacks"))?;
+                ensure!(n <= cap, "checkpoint section larger than the buffer");
+                let r = unsafe { cudarc::driver::sys::cuMemcpyHtoD_v2(dp, data[o..].as_ptr() as *const _, n) };
+                ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "import copy: {r:?}");
+            }
+            o += n;
+        }
+        self.pos = pos;
+        self.state_snapshot()?;
+        Ok(pos)
+    }
+
     /// Lend free VRAM (minus a reserve for decode temporaries) to the expert cache until the next prefill.
     pub fn elastic_grow(&mut self) -> Result<()> {
         if std::env::var("BESPOKE_ELASTIC").as_deref() == Ok("0") {

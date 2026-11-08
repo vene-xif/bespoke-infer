@@ -46,8 +46,9 @@ pub struct JobStats {
 
 /// Run jobs on `backend` forever (call on a dedicated thread).
 pub fn worker_loop(backend: &mut dyn Backend, jobs: mpsc::Receiver<Job>) {
+    let mut cache = crate::prompt_cache::PromptCache::from_env();
     while let Ok(job) = jobs.recv() {
-        if let Err(e) = run_job(backend, &job) {
+        if let Err(e) = run_job_cached(backend, &job, &mut cache) {
             eprintln!("job failed: {e:?}");
             let _ = job.out.send(Err(format!("{e:#}")));
         }
@@ -60,15 +61,54 @@ fn lcp(a: &[u32], b: &[u32]) -> usize {
 }
 
 pub fn run_job(backend: &mut dyn Backend, job: &Job) -> Result<JobStats> {
+    run_job_cached(backend, job, &mut crate::prompt_cache::PromptCache::with_budgets(0, 0, None))
+}
+
+pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::prompt_cache::PromptCache) -> Result<JobStats> {
     let t0 = std::time::Instant::now();
     let have = backend.tokens().to_vec();
     let common = lcp(&have, &job.prompt);
-    // Continue from the consumed tokens if the prompt extends them; otherwise roll back to a state checkpoint inside
-    // the common prefix (or reset). At least one prompt token is always fed so we get fresh logits.
-    let reuse = if common == have.len() && common < job.prompt.len() {
+    let limit = common.min(job.prompt.len() - 1);
+    let checkpoints = backend.checkpoints();
+    let live_reuse = if common == have.len() && common < job.prompt.len() {
         common
     } else {
-        backend.restore(&job.prompt, common.min(job.prompt.len() - 1))?
+        checkpoints.iter().copied().filter(|&p| p <= limit).max().unwrap_or(0)
+    };
+    // Leaving the live conversation before its latest checkpoint: keep that checkpoint in the prompt cache.
+    if let Some(h) = checkpoints.iter().copied().max() {
+        if common < h && h <= have.len() && !cache.contains(&have[..h]) {
+            let te = std::time::Instant::now();
+            if let Some(data) = backend.export_checkpoint(h)? {
+                let mb = data.len() as f64 / (1 << 20) as f64;
+                cache.put(have[..h].to_vec(), data);
+                let (n, ram, disk) = cache.stats();
+                eprintln!("[pcache] saved {h} tokens ({mb:.0} MiB) in {:.0} ms; {n} entries, RAM {} MiB, disk {} MiB",
+                          te.elapsed().as_secs_f64() * 1e3, ram >> 20, disk >> 20);
+            }
+        }
+    }
+    let cached = cache.best(&job.prompt);
+    // Continue from the consumed tokens if the prompt extends them; otherwise load a cached conversation, or roll back
+    // to a state checkpoint inside the common prefix (or reset). At least one prompt token is always fed.
+    let reuse = if cached > live_reuse {
+        let ti = std::time::Instant::now();
+        match cache.get(&job.prompt[..cached]).map(|d| backend.import_checkpoint(&job.prompt[..cached], &d)) {
+            Some(Ok(())) => {
+                eprintln!("[pcache] loaded {cached} tokens in {:.0} ms", ti.elapsed().as_secs_f64() * 1e3);
+                cached
+            }
+            other => {
+                if let Some(Err(e)) = other {
+                    eprintln!("[pcache] load failed ({e:#}); prefilling instead");
+                }
+                backend.restore(&job.prompt, limit)?
+            }
+        }
+    } else if common == have.len() && common < job.prompt.len() {
+        common
+    } else {
+        backend.restore(&job.prompt, limit)?
     };
     // Checkpoint at the start of the last turn (the last <|im_start|>): the next request's history diverges there
     // (the assistant's reply is re-rendered by the template).
