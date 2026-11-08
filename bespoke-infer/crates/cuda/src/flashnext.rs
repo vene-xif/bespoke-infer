@@ -96,12 +96,13 @@ fn launch_timed(kind: usize, g: &cudarc::driver::CudaGraph) -> Result<()> {
     Ok(())
 }
 
-/// Shadow state for one mid-pass checkpoint (see `Engine::prefill_ckpt`).
+/// One mid-pass checkpoint of the running prefill (see `Engine::prefill_ckpt`): device addresses, inside its mapped
+/// pinned snapshot slot, where the scan kernels write each layer's conv / recurrent state and the PLE history.
 pub(crate) struct PfCk {
     pub(crate) pos: usize,
-    pub(crate) conv: Vec<Option<CudaSlice<f32>>>,
-    pub(crate) s: Vec<Option<CudaSlice<f32>>>,
-    pub(crate) ple: CudaSlice<f32>,
+    pub(crate) conv: Vec<u64>,
+    pub(crate) s: Vec<u64>,
+    pub(crate) ple: u64,
 }
 
 impl ExpertStore {
@@ -766,8 +767,8 @@ pub struct Engine<'a> {
     mtp_tk_vals: CudaSlice<f32>,
     pub(crate) layers: Vec<LayerState>,
     pub(crate) ple_hist: CudaSlice<f32>,
-    /// Mid-pass checkpoints of the running prefill (cuda LOG L-055): per position, shadow copies of the recurrent state
-    /// written by the scan kernels as they cross it ([layer] conv / S, then the PLE history).
+    /// Mid-pass checkpoints of the running prefill (cuda LOG L-055): per position, where the scan kernels write the
+    /// recurrent state as they cross it (straight into the snapshot slot: mapped pinned memory, no VRAM).
     pub(crate) pf_ck: Vec<PfCk>,
     /// Absolute position of the first row of the prefill micro-batch being processed (for the checkpoint rows).
     pub(crate) pf_row0: usize,
@@ -1033,8 +1034,10 @@ impl<'a> Engine<'a> {
             return Ok(self.snaps.last().unwrap().1);
         }
         if self.snaps.len() < 4 {
+            // Mapped, so prefill kernels can write mid-pass checkpoints into the slot directly (cuda LOG L-055).
             let mut p: *mut std::ffi::c_void = std::ptr::null_mut();
-            let r = unsafe { cudarc::driver::sys::cuMemHostAlloc(&mut p, bytes, 0) };
+            let flags = cudarc::driver::sys::CU_MEMHOSTALLOC_PORTABLE | cudarc::driver::sys::CU_MEMHOSTALLOC_DEVICEMAP;
+            let r = unsafe { cudarc::driver::sys::cuMemHostAlloc(&mut p, bytes, flags) };
             ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "snapshot alloc: {r:?}");
             self.snaps.push((pos, p as *mut u8, bytes));
         } else {

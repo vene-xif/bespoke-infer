@@ -1202,21 +1202,19 @@ impl<'a> Engine<'a> {
     /// Kernel arguments (snap0, out0, snap1, out1) of the mid-pass checkpoints falling in the current micro-batch of `t`
     /// rows for layer `l`'s `kind` of state (0 conv, 1 GDN state, 2 PLE history); snap = -1 when none (cuda LOG L-055).
     fn ck_args(&self, l: usize, t: usize, kind: u8) -> (i32, u64, i32, u64) {
-        use cudarc::driver::DevicePtr;
-        let s = &self.gpu.stream;
         let mut r = [(-1i32, 0u64); 2];
         for (k, ck) in self.pf_ck.iter().take(2).enumerate() {
             let rel = ck.pos as isize - self.pf_row0 as isize;
             if rel < 1 || rel > t as isize {
                 continue;
             }
-            let buf = match kind {
-                0 => ck.conv[l].as_ref(),
-                1 => ck.s[l].as_ref(),
-                _ => Some(&ck.ple),
+            let addr = match kind {
+                0 => ck.conv[l],
+                1 => ck.s[l],
+                _ => ck.ple,
             };
-            if let Some(b) = buf {
-                r[k] = (rel as i32, b.device_ptr(s).0);
+            if addr != 0 {
+                r[k] = (rel as i32, addr);
             }
         }
         (r[0].0, r[0].1, r[1].0, r[1].1)
@@ -1252,51 +1250,24 @@ impl<'a> Engine<'a> {
             }
             return Ok(last);
         }
-        let s = self.gpu.stream.clone();
+        // Each checkpoint writes straight into its snapshot slot (mapped pinned memory), in `state_bufs` order.
+        let bytes: usize = self.state_bufs().iter().map(|b| b.len() * 4).sum();
         for &a in &at {
-            let mut conv = vec![];
-            let mut sv = vec![];
+            let host = self.snapshot_slot(a, bytes)?;
+            let mut dev: u64 = 0;
+            let r = unsafe { cudarc::driver::sys::cuMemHostGetDevicePointer_v2(&mut dev, host as *mut _, 0) };
+            ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "checkpoint slot is not mapped: {r:?}");
+            let (mut conv, mut sv, mut off) = (vec![], vec![], 0u64);
             for st in &self.layers {
-                conv.push(match st.conv.as_ref() { Some(b) => Some(s.alloc_zeros::<f32>(b.len())?), None => None });
-                sv.push(match st.s.as_ref() { Some(b) => Some(s.alloc_zeros::<f32>(b.len())?), None => None });
+                conv.push(match st.conv.as_ref() { Some(b) => { let p = dev + off; off += (b.len() * 4) as u64; p } None => 0 });
+                sv.push(match st.s.as_ref() { Some(b) => { let p = dev + off; off += (b.len() * 4) as u64; p } None => 0 });
             }
-            let ple = s.alloc_zeros::<f32>(self.ple_hist.len())?;
-            self.pf_ck.push(crate::flashnext::PfCk { pos: a, conv, s: sv, ple });
+            self.pf_ck.push(crate::flashnext::PfCk { pos: a, conv, s: sv, ple: dev + off });
         }
         let r = self.prefill(tokens, ngram_ids);
-        let cks = std::mem::take(&mut self.pf_ck);
-        let logits = r?;
-        for ck in &cks {
-            self.snapshot_from(ck)?;
-        }
-        Ok(logits)
-    }
-
-    /// Store a mid-pass checkpoint's shadow state as the snapshot at its position (same layout as `state_snapshot`).
-    fn snapshot_from(&mut self, ck: &crate::flashnext::PfCk) -> Result<()> {
-        use cudarc::driver::DevicePtr;
-        let s = self.gpu.stream.clone();
-        let mut srcs: Vec<(u64, usize)> = vec![];
-        for (l, st) in self.layers.iter().enumerate() {
-            if st.conv.is_some() {
-                let b = ck.conv[l].as_ref().unwrap();
-                srcs.push((b.device_ptr(&s).0, b.len() * 4));
-            }
-            if st.s.is_some() {
-                let b = ck.s[l].as_ref().unwrap();
-                srcs.push((b.device_ptr(&s).0, b.len() * 4));
-            }
-        }
-        srcs.push((ck.ple.device_ptr(&s).0, ck.ple.len() * 4));
-        let host = self.snapshot_slot(ck.pos, srcs.iter().map(|x| x.1).sum())?;
-        let mut off = 0usize;
-        for (dp, n) in srcs {
-            let r = unsafe { cudarc::driver::sys::cuMemcpyDtoHAsync_v2(host.add(off) as *mut _, dp, n, s.cu_stream()) };
-            ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "checkpoint copy: {r:?}");
-            off += n;
-        }
-        s.synchronize()?;
-        Ok(())
+        self.pf_ck.clear();
+        self.gpu.stream.synchronize()?;
+        r
     }
 
     fn ple_rows(&mut self, l: usize, hs: &mut CudaSlice<f32>, ids: &[Vec<u64>]) -> Result<()> {
