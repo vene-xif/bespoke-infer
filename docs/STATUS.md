@@ -11,8 +11,11 @@
   link), so a second path for misses is the lever, as in Strata. New `bespoke-cpu` kernel (4.5-bit lookup format,
   AVX2/VNNI): 89 µs per expert on 6 cores (≈ one PCIe copy, but in parallel with it); GPU↔CPU handoff 16 µs per layer
   inside a graph. Quality first look (`bespoke-quant q4l-error`, new quant-kit crate): 4.5-bit CPU encoding is as
-  close to BF16 as the current 3.5-bit EXL3 experts in weight error. Next: calibration statistics, then engine
-  integration of the CPU tier.
+  close to BF16 as the current 3.5-bit EXL3 experts in weight error. Then integrated into the engine (plain decode
+  and verify, opt-in `BESPOKE_CPU_TIER`): plain decode +6–10 %, but in serving it doesn't pay yet and it costs KL
+  (0.078 → 0.086): the rounding-only 4.5-bit encoding is worse in output than the 3.5-bit EXL3 experts, int8 activations
+  add some error, and RAM is tight beside the 51 GB pinned store. Next: GPTQ-style encoding with per-layer Hessians,
+  better activation precision, freeing RAM. Off by default.
 - **Phase 2 (speed) in progress, 2026-11-08.** Depth sweep (`tools/depth_sweep.py`, same prompts on both engines):
   Bespoke prefill now flat ~1,020–1,270 t/s from 8k to 60k (was 735 at 16k and out of memory at 32k: fixed with a
   chunked expert cache that lends VRAM to long prefills and KV growth, plus a 9 % MoE combine fix); Strata 1,040–2,040

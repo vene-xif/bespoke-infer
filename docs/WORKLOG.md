@@ -262,3 +262,12 @@ Entry template:
 - 3.6b update: cap sweep → cap 1 best (+6–10 % plain decode on W1 cases). Limits: tier coverage (0.3 of ~1.4 misses
   per layer-token) and CPU expert cost in the engine (~140 µs). Next: wider tier (coldest 60–70 %, RAM check: 51 GB
   pinned EXL3 + Q4L), worker speed (parallel activation prep, pin threads away from the engine thread), verify path.
+- 3.6b update (2026-11-08): verify-path CPU tier done; in serving it doesn't pay yet (v0 −4 %/+0.5 %, v1 −18 %/−22 %
+  from RAM pressure: 12 GB swapped). KL vs BF16: no tier 0.0784, v0 0.0856, v0 f32 activations 0.0828 (cuda LOG L-046
+  addendum). Reproduce KL: `gpu-forward --cases agent_code_513,python_code_513,en_prose_129,rust_code_257 --out DIR`
+  (BESPOKE_MTP=0, BESPOKE_CPU_TIER=...) then `bespoke eval kl --reference refs/flash-next/reference --candidate DIR
+  --inputs refs/flash-next/corpus/all-cases.json --vocab refs/flash-next/vocab.json`. CPU tier is OFF by default.
+- Learned: diagonal-importance weight error is a poor proxy against a full-Hessian encoder (EXL3); validate encoders
+  with KL early. Watch RAM: the 51 GB pinned EXL3 store leaves room for ~25 GB of extra expert data.
+- Next for the tier: per-layer pooled Hessians from `gpu-stats` (gate/up 2560², down 640² per layer), GPTQ-style
+  encoding into Q4L, rotated activations; remove CPU-tier experts from the pinned store.

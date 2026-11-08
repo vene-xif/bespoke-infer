@@ -748,3 +748,14 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   89 µs in the benchmark (contention with the engine's host thread; single-threaded activation quantization / SiLU).
   Default cap 2 → change to 1. Coverage is the limit: the v0 tier (coldest 40 % by calibration counts) catches only
   ~0.3 of ~1.4 misses per layer-token.
+- **Addendum (verify path, serving, quality — 2026-11-08):** CPU tier also in the dedup multi-row MoE
+  (`cpu_post_rows` / `cpu_gather_rows`, T-row host layout; `BESPOKE_CPU_ROWS=0` keeps verify on the GPU).
+  Serving (MTP spec, W1 2 cases × 1,000 tokens): none 65.4 / 61.7 t/s; v0 (40 %) 60.5 / 62.0 (0.54 CPU experts per
+  layer-post, 119 µs busy); v1 (60 %, 38 GB) 53.8 / 48.3 (395 µs busy: 12 GB swapped — 51 GB pinned EXL3 + 38 GB Q4L
+  is too much RAM). **Quality (KL vs BF16 refs, decode path, 4 cases / 1,412 positions):** no tier 0.0784 (top-1
+  0.9285); v0 0.0856 (+9 %, top-1 0.9214); v0 with f32 activations (`BESPOKE_CPU_REF=1`) 0.0828. So of +0.0072 KL,
+  ~0.003 is int8 activations and ~0.0044 the Q4L RTN weights — in output terms they're worse than the 3.5-bit EXL3
+  experts despite lower (diagonal-weighted) weight error: EXL3 uses full-Hessian error feedback.
+- **Verdict:** the CPU tier stays opt-in, OFF by default. Needed before it pays: GPTQ-style encoding into the Q4L
+  grid with pooled per-layer Hessians (quant kit), better activation precision (Hadamard-rotated or int16
+  activations), and RAM (drop CPU-tier experts from the pinned EXL3 store).
