@@ -186,9 +186,9 @@ pub fn run(backend: &mut dyn Backend, info: &[(String, String)], ctx: usize, eos
                 let mut i = 0usize;
                 while let Some(m) = trx.blocking_recv() {
                     if stop.load(Ordering::SeqCst) {
-                        return true;
+                        return (true, i);
                     }
-                    let Ok(t) = m else { return false };
+                    let Ok(t) = m else { return (false, i) };
                     out.line(&format!("T {t}"));
                     if logprobs > 0 {
                         let p = probs.lock().unwrap().get(i).cloned().unwrap_or_default();
@@ -198,21 +198,23 @@ pub fn run(backend: &mut dyn Backend, info: &[(String, String)], ctx: usize, eos
                     }
                     i += 1;
                 }
-                stop.load(Ordering::SeqCst)
+                (stop.load(Ordering::SeqCst), i)
             })
         };
         let r = run_job_cached(backend, &job, &mut cache);
         drop(job);
-        let stopped = fwd.join().unwrap_or(false);
+        let (stopped, emitted) = fwd.join().unwrap_or((false, 0));
         beat.0.store(true, Ordering::SeqCst);
         let _ = beat.1.join();
         match r {
             Err(e) => out.line(&format!("ERR {}", format!("{e:#}").replace('\n', " "))),
             Ok(s) => {
                 let finish = if stopped { "stop" } else if s.generated >= max_new { "length" } else { "stop" };
+                // After a STOP, count only the tokens that went out.
+                let generated = if stopped { emitted } else { s.generated };
                 out.line(&format!(
                     "DONE {} {} {:.1} {:.1} {finish} {} {} {} 0 0 0 0 0.0 {} 0",
-                    s.generated, n_prompt, s.prompt_ms, s.predicted_ms, s.draft_accepted, s.draft_n, s.reused_tokens,
+                    generated, n_prompt, s.prompt_ms, s.predicted_ms, s.draft_accepted, s.draft_n, s.reused_tokens,
                     n_prompt - s.reused_tokens
                 ));
             }
