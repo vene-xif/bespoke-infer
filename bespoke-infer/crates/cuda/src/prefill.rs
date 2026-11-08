@@ -987,12 +987,33 @@ impl<'a> Engine<'a> {
                 let free_ev = s.record_event(None)?;
                 self.copy.wait(&free_ev)?;
                 let mut map = HashMap::new();
+                // One batched copy per layer (cuMemcpyBatchAsync, copy engines): issuing up to ~450 single copies kept
+                // the host thread busy ~12 ms per layer while the main stream starved (cuda LOG L-050).
+                // BESPOKE_PF_BATCHCPY=0: one cuMemcpyHtoDAsync per expert.
+                let batch = std::env::var("BESPOKE_PF_BATCHCPY").as_deref() != Ok("0");
+                let (mut dsts, mut srcs, mut sizes) = (vec![], vec![], vec![]);
                 for (i, e) in (0..ne).filter(|&e| self.resid_host[l * ne + e] < 0).take(pool_total).enumerate() {
                     let (off, len) = self.store.ranges[l][e];
                     let src = unsafe { self.store.host.add(off) } as *const std::ffi::c_void;
-                    let r = unsafe { cudarc::driver::sys::cuMemcpyHtoDAsync_v2(pool_addr[i], src, len, self.copy.cu_stream()) };
-                    ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "prefill pool copy: {r:?}");
+                    if batch {
+                        dsts.push(pool_addr[i]);
+                        srcs.push(src as u64);
+                        sizes.push(len);
+                    } else {
+                        let r = unsafe { cudarc::driver::sys::cuMemcpyHtoDAsync_v2(pool_addr[i], src, len, self.copy.cu_stream()) };
+                        ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "prefill pool copy: {r:?}");
+                    }
                     map.insert(e, pool_addr[i] as usize);
+                }
+                if !dsts.is_empty() {
+                    use cudarc::driver::sys::*;
+                    let mut attr: CUmemcpyAttributes = unsafe { std::mem::zeroed() };
+                    attr.srcAccessOrder = CUmemcpySrcAccessOrder::CU_MEMCPY_SRC_ACCESS_ORDER_STREAM;
+                    let mut idx = [0usize];
+                    let r = unsafe {
+                        cuMemcpyBatchAsync_v2(dsts.as_mut_ptr(), srcs.as_mut_ptr(), sizes.as_mut_ptr(), dsts.len(), &mut attr, idx.as_mut_ptr(), 1, self.copy.cu_stream())
+                    };
+                    ensure!(r == CUresult::CUDA_SUCCESS, "prefill pool batch copy: {r:?}");
                 }
                 let ev = self.copy.record_event(None)?;
                 self.pf_pool = Some((pool_base, map, ev));
