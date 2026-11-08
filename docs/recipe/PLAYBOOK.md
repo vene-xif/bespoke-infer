@@ -18,3 +18,8 @@ The general core bootstrapping protocol:
    (f16 vs bf16: ~1e-4 or lower) and identical greedy continuations for the first ~50 tokens.
 4. **Only then optimize.** Every optimization after this is measured against the same references (correctness first,
    then speed) and is a ledger toggle.
+
+**Where reference sets live:** prompts, the generating script and a manifest (versions + content hashes) in git
+(`refs/<model>/`); full f32 logits (exact KL, ~1 MB per position at a 248k vocab) on disk under
+`/mnt/barbara/bespoke/refs/<model>/` on VENE, copied to the machine building the core; bundles reference them by hash.
+The reproduction steps are what matter; publishing the logits as a dataset is optional, later.
