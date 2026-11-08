@@ -1,6 +1,9 @@
 //! Skeleton core: Qwen3.5 on Vulkan (DESIGN 1b.3, docs/recipe/PLAYBOOK.md bootstrap milestones).
 //! `forward`: run reference cases and write logits in the oracle layout (milestone 2).
 //! `check-hidden`: compare per-layer hidden states with a transformers dump (bring-up aid).
+//! `generate`: tokenize (raw or chat-templated), prefill, sample (milestone 3).
+//! `check-greedy`: SDK tokenizer + chat template vs the reference renderings, and greedy continuations vs the
+//! reference's (milestone 3).
 
 mod model;
 
@@ -36,6 +39,46 @@ enum Cmd {
         cases: Option<String>,
         #[arg(long)]
         out: PathBuf,
+    },
+    /// Generate from a prompt and print the text as it is produced.
+    Generate {
+        #[arg(long)]
+        model: PathBuf,
+        /// The prompt; with --chat it is the user message, rendered with the chat template.
+        #[arg(long)]
+        prompt: String,
+        #[arg(long)]
+        chat: bool,
+        /// With --chat: enable the template's thinking mode.
+        #[arg(long)]
+        thinking: bool,
+        #[arg(long, default_value_t = 256)]
+        max_tokens: usize,
+        #[arg(long, default_value_t = 0.0)]
+        temperature: f32,
+        #[arg(long, default_value_t = 0)]
+        top_k: usize,
+        #[arg(long, default_value_t = 1.0)]
+        top_p: f32,
+        #[arg(long, default_value_t = 0.0)]
+        min_p: f32,
+        #[arg(long, default_value_t = 0.0)]
+        presence_penalty: f32,
+        #[arg(long, default_value_t = 0)]
+        seed: u64,
+        #[arg(long, default_value_t = 4096)]
+        ctx: usize,
+    },
+    /// Check tokenizer / template against `prompts.json` + the reference set, and greedy continuations.
+    CheckGreedy {
+        #[arg(long)]
+        model: PathBuf,
+        /// Reference set directory (all-cases.json, continuations.json).
+        #[arg(long)]
+        refs: PathBuf,
+        /// The prompt spec (refs/qwen35-0.8b/prompts.json in the repo).
+        #[arg(long)]
+        prompts: PathBuf,
     },
     /// Per-layer max / mean abs error vs `refs/hidden/<case>.f32` (from refs/qwen35-0.8b/dump_hidden.py).
     CheckHidden {
@@ -96,6 +139,99 @@ fn main() -> Result<()> {
             }
             let mf = json!({"engine": "skeleton-qwen35-vulkan", "model": model, "cases": manifest});
             std::fs::write(out.join("manifest.json"), serde_json::to_vec_pretty(&mf)?)?;
+        }
+        Cmd::Generate { model, prompt, chat, thinking, max_tokens, temperature, top_k, top_p, min_p, presence_penalty, seed, ctx } => {
+            let tok = bespoke_sdk_tokenize::Tokenizer::open(&model)?;
+            let text = if chat {
+                let tpl = bespoke_sdk_tokenize::ChatTemplate::open(&model, None)?;
+                let mut kw = serde_json::Map::new();
+                kw.insert("enable_thinking".into(), Value::Bool(thinking));
+                tpl.render(&json!([{"role": "user", "content": prompt}]), None, true, &kw)?
+            } else {
+                prompt
+            };
+            let ids = tok.encode(&text)?;
+            let stops: Vec<u32> = ["<|im_end|>", "<|endoftext|>"].iter().filter_map(|s| tok.token_id(s)).collect();
+            let ck = Checkpoint::open(&model)?;
+            let mut m = model::Model::load(&vk, &ck, ctx)?;
+            let p = bespoke_sdk_sample::SamplerParams { temperature, top_k, top_p, min_p, presence_penalty, seed, ..Default::default() };
+            let t0 = Instant::now();
+            for (pos, &t) in ids.iter().enumerate() {
+                m.step(&vk, t, pos)?;
+            }
+            let t_prefill = t0.elapsed().as_secs_f64();
+            let vocab = m.cfg.vocab;
+            let (mut out, mut printed) = (Vec::<u32>::new(), 0usize);
+            let t1 = Instant::now();
+            let mut stdout = std::io::stdout();
+            loop {
+                let pos = ids.len() + out.len();
+                let next = bespoke_sdk_sample::sample(&m.logits.read(0, vocab), &p, &out, pos as u64);
+                if stops.contains(&next) || out.len() >= max_tokens || pos + 1 >= ctx {
+                    break;
+                }
+                out.push(next);
+                // Print whole UTF-8 text so far minus what was printed (multi-token characters come out complete).
+                let s = tok.decode(&out)?;
+                if !s.ends_with('\u{fffd}') {
+                    write!(stdout, "{}", &s[printed..])?;
+                    stdout.flush()?;
+                    printed = s.len();
+                }
+                m.step(&vk, next, pos)?;
+            }
+            let t_dec = t1.elapsed().as_secs_f64();
+            println!();
+            eprintln!("prompt {} tokens in {:.2} s ({:.1} t/s); generated {} in {:.2} s ({:.1} t/s)", ids.len(), t_prefill,
+                ids.len() as f64 / t_prefill, out.len(), t_dec, out.len() as f64 / t_dec);
+        }
+        Cmd::CheckGreedy { model, refs, prompts } => {
+            let tok = bespoke_sdk_tokenize::Tokenizer::open(&model)?;
+            let tpl = bespoke_sdk_tokenize::ChatTemplate::open(&model, None)?;
+            let spec: Value = serde_json::from_slice(&std::fs::read(&prompts)?)?;
+            let conts: Value = serde_json::from_slice(&std::fs::read(refs.join("continuations.json"))?)?;
+            let cases = read_cases(&refs)?;
+            let ck = Checkpoint::open(&model)?;
+            let n_new = spec["continuation_tokens"].as_u64().unwrap_or(64) as usize;
+            let ctx = cases.iter().map(|c| c.1.len()).max().unwrap() + n_new;
+            let mut m = model::Model::load(&vk, &ck, ctx)?;
+            let vocab = m.cfg.vocab;
+            let greedy = bespoke_sdk_sample::SamplerParams { temperature: 0.0, ..Default::default() };
+            let mut all_ok = true;
+            for (id, ids) in &cases {
+                let c = spec["cases"].as_array().unwrap().iter().find(|c| c["id"] == id.as_str()).context("case in prompts")?;
+                // Tokenizer (+ template for chat cases) must reproduce the reference token ids exactly.
+                let tok_ok = if c["kind"] == "chat" {
+                    let mut kw = serde_json::Map::new();
+                    kw.insert("enable_thinking".into(), c.get("enable_thinking").cloned().unwrap_or(Value::Bool(false)));
+                    let r = tpl.render(&c["messages"], c.get("tools"), true, &kw)?;
+                    tok.encode(&r)? == *ids
+                } else if let Some(t) = c["text"].as_str() {
+                    tok.encode(t)? == *ids
+                } else {
+                    let src = std::fs::read_to_string(prompts.parent().unwrap().join(c["long_source"].as_str().unwrap()))?;
+                    let e = tok.encode(&src)?;
+                    e.len() >= ids.len() && e[..ids.len()] == ids[..]
+                };
+                m.reset();
+                for (pos, &t) in ids.iter().enumerate() {
+                    m.step(&vk, t, pos)?;
+                }
+                let want: Vec<u32> = conts["cases"].as_array().unwrap().iter().find(|x| x["id"] == id.as_str()).unwrap()["greedy_token_ids"]
+                    .as_array().unwrap().iter().map(|t| t.as_u64().unwrap() as u32).collect();
+                let mut got = vec![];
+                for i in 0..want.len() {
+                    let next = bespoke_sdk_sample::sample(&m.logits.read(0, vocab), &greedy, &got, 0);
+                    got.push(next);
+                    if i + 1 < want.len() {
+                        m.step(&vk, next, ids.len() + i)?;
+                    }
+                }
+                let same = got.iter().zip(&want).take_while(|(a, b)| a == b).count();
+                all_ok &= tok_ok && same == want.len();
+                println!("{id:15} tokenizer/template {}  greedy {same}/{} match", if tok_ok { "ok  " } else { "DIFF" }, want.len());
+            }
+            println!("{}", if all_ok { "ALL OK" } else { "MISMATCHES (see above)" });
         }
         Cmd::CheckHidden { model, refs, case } => {
             let ids = read_cases(&refs)?.into_iter().find(|c| c.0 == case).context("case not found")?.1;

@@ -1,0 +1,6 @@
+[package]
+name = "bespoke-sdk-sample"
+description = "Core SDK: CPU sampler (penalties, temperature, top-k, top-p, min-p, logit bias; seeded counter RNG)"
+edition.workspace = true
+license.workspace = true
+version.workspace = true

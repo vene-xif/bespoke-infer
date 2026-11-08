@@ -319,3 +319,18 @@ Entry template:
 - VENE note: dmesg has Xid 13/43 from a `bespoke` process at ~2026-11-07 18:50 (old engine, kernel work); none since,
   GPU healthy. Watch for recurrence.
 - Next: S.3 `core generate`.
+
+## Skeleton core · S.3 `core generate` done · 2026-11-08
+- SDK: `sdk/tokenize` (HF tokenizer + chat template, moved from crates/serve/src/text.rs; `examples/render.rs`) and
+  `sdk/sample` (llama.cpp-style chain, seeded counter RNG; moved from crates/serve/src/sampler.rs, tests pass).
+  Core: `generate` (raw or `--chat [--thinking]`, sampling flags, streamed UTF-8-safe output) and `check-greedy`
+  (tokenizer + template vs the reference token ids, greedy continuations vs `continuations.json`).
+- Measured: `check-greedy` ALL OK — all 10 cases tokenize identically and greedy matches (64/64; chat_tools 33/33, the
+  reference stops at end of turn). `generate` ~100 t/s at short context.
+  Reproduce: `skeleton-qwen35-vulkan check-greedy --model /mnt/off/kvpage/models/Qwen3.5-0.8B --refs
+  /mnt/off/bespoke/refs/qwen35-0.8b --prompts refs/qwen35-0.8b/prompts.json`.
+- **Bug found and fixed (SDK):** minijinja's built-in `tojson` HTML-escapes `'` `<` `>` `&` (`'`...), HF's is
+  `json.dumps(ensure_ascii=False)`: tool schemas with an apostrophe tokenized differently from training. SDK now
+  registers an HF-compatible `tojson` (test pins it against Python's output). **The old server
+  (crates/serve/src/text.rs, live on VENE) still has the bug.**
+- Next: S.4 `core serve` (contract endpoint).
