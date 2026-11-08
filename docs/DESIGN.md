@@ -137,6 +137,19 @@ Pinned in a top-down design conversation with the owner. Specifics (contract det
   one in use; duplicate exports are dropped). Exports only at defined points (request end or core-announced
   checkpoints), never mid-step. The shell is the single owner of scheduling and cache state; no locks across the
   process boundary.
+- **Metrics:** a fixed required set returned with every response (prompt / cached / generated tokens, prefill and
+  decode t/s, draft accepted / proposed if speculating), aggregated and compared across cores by the shell; plus
+  free-form namespaced key/values on `/metrics` (expert hit rate, CPU-tier use, ...) that the shell logs and the UI
+  shows generically without understanding them.
+- **Lifecycle:** `/health` reports `loading` (progress fraction + stage name), `ready` or `failed` (reason); the
+  shell holds queued requests while loading and shows progress. Shutdown: SIGTERM → finish / cancel in-flight → exit;
+  SIGKILL after a timeout. Crash: the shell marks the core failed and fails its in-flight requests with a clear error;
+  **no auto-restart** (avoids crash loops re-pinning tens of GB); the next request naming the model starts it fresh.
+- **Cancellation (hard rule):** when a client disconnects (or the UI stop button closes the stream) the shell closes
+  its core connection, and the core must stop that sequence within one step and free the slot. No extra endpoint.
+- **Versioning:** the manifest states `contract: N`. The shell supports every version still used by a configured
+  bundle; additive changes (new optional fields / endpoints) don't bump N; a breaking change bumps N and old bundles
+  work through a small shell-side adapter or are regenerated.
 
 ## 2. Core problem and principles
 
