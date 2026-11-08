@@ -1302,3 +1302,102 @@ extern "C" __global__ void hess_accum(const float* __restrict__ x, int rows, int
     }
     for (int q = 0; q < 4; ++q) H[(size_t) (bi + ty + 8 * q) * n + bj + tx] += acc[q];
 }
+
+// ------------------------------------------------------------------------------------------------ warp rotations (2.18)
+// H128 by one warp: element i = lane * 4 + e. Stages h = 1, 2 inside a lane, h = 4 .. 64 across lanes by shfl_xor.
+// Same butterflies, order and operands as the shared-memory versions (lower = a + b, upper = b - a with a = own,
+// b = partner), so results are bit-identical; no block barriers. Blocks of 128 threads = 4 chunks of 128.
+__device__ __forceinline__ void h128_warp(float v[4], int lane)
+{
+    float a0 = v[0], a1 = v[1], a2 = v[2], a3 = v[3];
+    v[0] = a0 + a1; v[1] = a0 - a1; v[2] = a2 + a3; v[3] = a2 - a3;           // h = 1
+    a0 = v[0]; a1 = v[1]; a2 = v[2]; a3 = v[3];
+    v[0] = a0 + a2; v[1] = a1 + a3; v[2] = a0 - a2; v[3] = a1 - a3;           // h = 2
+#pragma unroll
+    for (int m = 1; m < 32; m <<= 1)                                         // h = 4 .. 64
+    {
+        bool up = lane & m;
+#pragma unroll
+        for (int e = 0; e < 4; ++e)
+        {
+            float o = __shfl_xor_sync(0xffffffff, v[e], m);
+            v[e] = up ? (o - v[e]) : (v[e] + o);
+        }
+    }
+}
+
+__device__ __forceinline__ float4 h4f(const half* p)
+{
+    uint2 u = *reinterpret_cast<const uint2*>(p);
+    float2 a = __half22float2(*reinterpret_cast<half2*>(&u.x)), b = __half22float2(*reinterpret_cast<half2*>(&u.y));
+    return make_float4(a.x, a.y, b.x, b.y);
+}
+
+__device__ __forceinline__ void st4h(half* p, const float v[4])
+{
+    half2 a = __floats2half2_rn(v[0], v[1]), b = __floats2half2_rn(v[2], v[3]);
+    uint2 u = make_uint2(*reinterpret_cast<uint32_t*>(&a), *reinterpret_cast<uint32_t*>(&b));
+    *reinterpret_cast<uint2*>(p) = u;
+}
+
+// As rot_rows_in: grid (ceil(K/512), T), 128 threads.
+extern "C" __global__ void rot_rows_in_w(const float* __restrict__ x, int x_stride, const int* __restrict__ rows,
+                                         const half* __restrict__ suh, half* __restrict__ xr, int k)
+{
+    int lane = threadIdx.x & 31, chunk = blockIdx.x * 4 + (threadIdx.x >> 5), t = blockIdx.y;
+    if (chunk * 128 >= k) return;
+    int off = chunk * 128 + lane * 4, r = rows ? rows[t] : t;
+    float4 xv = *reinterpret_cast<const float4*>(x + (size_t) r * x_stride + off);
+    float4 sv = h4f(suh + off);
+    float v[4] = { xv.x * sv.x, xv.y * sv.y, xv.z * sv.z, xv.w * sv.w };
+    h128_warp(v, lane);
+    for (int e = 0; e < 4; ++e) v[e] *= 0.08838834764831845f;
+    st4h(xr + (size_t) t * k + off, v);
+}
+
+// As rot_rows_out: grid (ceil(N/512), T), 128 threads.
+extern "C" __global__ void rot_rows_out_w(float* __restrict__ y, int n, const half* __restrict__ svh)
+{
+    int lane = threadIdx.x & 31, chunk = blockIdx.x * 4 + (threadIdx.x >> 5), t = blockIdx.y;
+    if (chunk * 128 >= n) return;
+    int off = chunk * 128 + lane * 4;
+    float* yr = y + (size_t) t * n + off;
+    float4 yv = *reinterpret_cast<float4*>(yr);
+    float4 sv = h4f(svh + off);
+    float v[4] = { yv.x, yv.y, yv.z, yv.w };
+    h128_warp(v, lane);
+    *reinterpret_cast<float4*>(yr) = make_float4(v[0] * 0.08838834764831845f * sv.x, v[1] * 0.08838834764831845f * sv.y,
+                                                 v[2] * 0.08838834764831845f * sv.z, v[3] * 0.08838834764831845f * sv.w);
+}
+
+// As rot_rows_in_g: grid (ceil(K/512), A), 128 threads.
+extern "C" __global__ void rot_rows_in_g_w(const float* __restrict__ x, int x_stride, const int* __restrict__ tok,
+                                           const Exl3Desc* __restrict__ desc, const int* __restrict__ dsel, half* __restrict__ xr, int k)
+{
+    int lane = threadIdx.x & 31, chunk = blockIdx.x * 4 + (threadIdx.x >> 5), a = blockIdx.y;
+    if (chunk * 128 >= k) return;
+    int off = chunk * 128 + lane * 4;
+    const half* suh = desc[dsel[a]].suh;
+    float4 xv = *reinterpret_cast<const float4*>(x + (size_t) tok[a] * x_stride + off);
+    float4 sv = h4f(suh + off);
+    float v[4] = { xv.x * sv.x, xv.y * sv.y, xv.z * sv.z, xv.w * sv.w };
+    h128_warp(v, lane);
+    for (int e = 0; e < 4; ++e) v[e] *= 0.08838834764831845f;
+    st4h(xr + (size_t) a * k + off, v);
+}
+
+// As rot_rows_out_g: grid (ceil(N/512), A), 128 threads.
+extern "C" __global__ void rot_rows_out_g_w(float* __restrict__ y, int n, const Exl3Desc* __restrict__ desc, const int* __restrict__ dsel)
+{
+    int lane = threadIdx.x & 31, chunk = blockIdx.x * 4 + (threadIdx.x >> 5), a = blockIdx.y;
+    if (chunk * 128 >= n) return;
+    int off = chunk * 128 + lane * 4;
+    const half* svh = desc[dsel[a]].svh;
+    float* yr = y + (size_t) a * n + off;
+    float4 yv = *reinterpret_cast<float4*>(yr);
+    float4 sv = h4f(svh + off);
+    float v[4] = { yv.x, yv.y, yv.z, yv.w };
+    h128_warp(v, lane);
+    *reinterpret_cast<float4*>(yr) = make_float4(v[0] * 0.08838834764831845f * sv.x, v[1] * 0.08838834764831845f * sv.y,
+                                                 v[2] * 0.08838834764831845f * sv.z, v[3] * 0.08838834764831845f * sv.w);
+}

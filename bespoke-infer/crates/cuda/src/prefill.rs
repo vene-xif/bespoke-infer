@@ -34,6 +34,9 @@ pub struct PrefillKernels {
     route: CudaFunction,
     rot_in_g: CudaFunction,
     rot_out_g: CudaFunction,
+    /// Elements per rotation block: 512 for the warp kernels (`*_w`, 4 chunks of 128 per block; default), 128 for the
+    /// shared-memory originals (BESPOKE_ROT_W=0). Bit-identical results (cuda LOG L-048).
+    rot_span: usize,
     gemm_g: CudaFunction,
     swiglu: CudaFunction,
     combine: CudaFunction,
@@ -67,7 +70,10 @@ impl PrefillKernels {
             let fm = ctx.load_module(Ptx::from_binary(crate::cubins::FLASHNEXT.to_vec()))?;
             (Some(fm.load_function("exl3_gemm2")?), Some(fm.load_function("exl3_gemm2_grouped")?), Some(fm.load_function("dense_gemm3")?))
         };
+        let rot_w = std::env::var("BESPOKE_ROT_W").as_deref() != Ok("0");
+        let rw = |name: &str| if rot_w { format!("{name}_w") } else { name.to_owned() };
         Ok(PrefillKernels {
+            rot_span: if rot_w { 512 } else { 128 },
             combine_chunk,
             combine_csr,
             stats_sq,
@@ -76,8 +82,8 @@ impl PrefillKernels {
             gemm2,
             gemm2_g,
             dense3,
-            rot_in: f("rot_rows_in")?,
-            rot_out: f("rot_rows_out")?,
+            rot_in: f(&rw("rot_rows_in"))?,
+            rot_out: f(&rw("rot_rows_out"))?,
             gemm: f("exl3_gemm")?,
             dense: f("dense_gemm")?,
             dense_f32: f("dense_gemm_f32")?,
@@ -101,8 +107,8 @@ impl PrefillKernels {
                 ctx.load_module(Ptx::from_binary(crate::cubins::FLASHNEXT.to_vec()))?.load_function("qsa_select_rows2")?
             },
             route: f("route_rows")?,
-            rot_in_g: f("rot_rows_in_g")?,
-            rot_out_g: f("rot_rows_out_g")?,
+            rot_in_g: f(&rw("rot_rows_in_g"))?,
+            rot_out_g: f(&rw("rot_rows_out_g"))?,
             gemm_g: f("exl3_gemm_grouped")?,
             swiglu: f("swiglu_flat")?,
             combine: f("moe_combine_rows")?,
@@ -158,7 +164,7 @@ impl<'a> Engine<'a> {
         {
             let mut b = s.launch_builder(&pk.rot_in);
             b.arg(x).arg(&ki).arg(&null).arg(&lin.suh).arg(&mut xr).arg(&ki);
-            unsafe { b.launch(g2(k / 128, t, 128, 0))? };
+            unsafe { b.launch(g2(k.div_ceil(pk.rot_span), t, 128, 0))? };
         }
         let i = self.exl3_idx[name];
         let sz = std::mem::size_of::<Desc>();
@@ -172,7 +178,7 @@ impl<'a> Engine<'a> {
         {
             let mut b = s.launch_builder(&pk.rot_out);
             b.arg(&mut y).arg(&ni).arg(&lin.svh);
-            unsafe { b.launch(g2(n / 128, t, 128, 0))? };
+            unsafe { b.launch(g2(n.div_ceil(pk.rot_span), t, 128, 0))? };
         }
         Ok(y)
     }
@@ -1663,7 +1669,7 @@ impl<'a> Engine<'a> {
                 {
                     let mut b = s.launch_builder(&pk.rot_in_g);
                     b.arg(x).arg(&hi).arg(&tok_d).arg(&dev_descs).arg(&dsel).arg(&mut xr).arg(&hi);
-                    unsafe { b.launch(g2(h / 128, na, 128, 0))? };
+                    unsafe { b.launch(g2(h.div_ceil(pk.rot_span), na, 128, 0))? };
                 }
                 let mut y = tmp::<f32>(&s, na * inter)?;
                 {
@@ -1674,7 +1680,7 @@ impl<'a> Engine<'a> {
                 {
                     let mut b = s.launch_builder(&pk.rot_out_g);
                     b.arg(&mut y).arg(&ii).arg(&dev_descs).arg(&dsel);
-                    unsafe { b.launch(g2(inter / 128, na, 128, 0))? };
+                    unsafe { b.launch(g2(inter.div_ceil(pk.rot_span), na, 128, 0))? };
                 }
                 ys.push(y);
             }
@@ -1709,7 +1715,7 @@ impl<'a> Engine<'a> {
             {
                 let mut b = s.launch_builder(&pk.rot_in_g);
                 b.arg(&act).arg(&ii).arg(&ident_d).arg(&dev_descs).arg(&dd_d).arg(&mut xr).arg(&ii);
-                unsafe { b.launch(g2(inter / 128, na, 128, 0))? };
+                unsafe { b.launch(g2(inter.div_ceil(pk.rot_span), na, 128, 0))? };
             }
             let mut ydv = tmp::<f32>(&s, na * h)?;
             {
@@ -1720,7 +1726,7 @@ impl<'a> Engine<'a> {
             {
                 let mut b = s.launch_builder(&pk.rot_out_g);
                 b.arg(&mut ydv).arg(&hi).arg(&dev_descs).arg(&dd_d);
-                unsafe { b.launch(g2(h / 128, na, 128, 0))? };
+                unsafe { b.launch(g2(h.div_ceil(pk.rot_span), na, 128, 0))? };
             }
             if std::env::var("BESPOKE_PF_COMBINE").as_deref() == Ok("scan") {
                 // This chunk's expert outputs straight into `out` (no t * nr * h buffer): scans every token.
