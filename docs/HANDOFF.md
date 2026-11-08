@@ -137,12 +137,15 @@ for misses (as Strata does). Status:
 
 ## 9. Machine state right now
 
-- **VENE:** `scratch/kl_chain2.sh` running (100 % damping encode, then KL on the GPU; done ~13:55). Bespoke server
-  STOPPED — restart with `BESPOKE_CTX=65536 bash /mnt/chonker/bespoke-data/scratch/veneserve2.sh start` after "done".
-  Strata service inactive. Data on `/mnt/barbara/bespoke/` (models, stats, cpu-tier/{v0,v1,v0-sub,v0g,v0g10,v0gs,v0g30},
-  pcache).
-- **cherry:** no bespoke server running (the owner stopped theirs; my 262k test was stopped by its memory watchdog).
+- **Design phase (2026-11-08 afternoon):** the owner and the agent are pinning the program shape top-down (DESIGN 1b:
+  shell / out-of-process core / SDK / technique library / bundles; 1b.1 contract; 1b.2 shell internals). Order agreed:
+  shell internals Q&A → build an example core on cherry step by step while writing the technique library + recipe →
+  port existing code into the new shape. Engine speed work is paused except long unattended jobs.
+- **VENE:** `scratch/kl_chain3.sh` running since 15:48: full 48-layer GPTQ 30 % CPU tier → `cpu-tier/v0g30-full`
+  (~3 h, CPU), then KL with it on the GPU (4 cases); result + timestamps in `scratch/kl-chain3.out` (ends "done").
+  Damping sweep finished: 100 % → KL 0.0841 (worse); 30 % stays best. Owner: a cost like 30 %'s (+0.0015 KL) is
+  acceptable, and **the GPU is free for the agent to use**. Bespoke server stopped; Strata inactive.
+- **cherry:** no bespoke server running.
 - Uncommitted changes: none.
 
-_Last updated: 2026-11-08 13:10 VENE time (handoff point: 30 % damping near-neutral; 100 % running; cherry MVP gaps
-recorded)._
+_Last updated: 2026-11-08 15:50 VENE time (design phase; full-tier encode running)._
