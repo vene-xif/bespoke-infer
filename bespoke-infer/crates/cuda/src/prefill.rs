@@ -893,7 +893,8 @@ impl<'a> Engine<'a> {
         let p0 = self.pos;
         let ub: usize = std::env::var("BESPOKE_UBATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(1024);
         let row = hc * h;
-        let tm = std::env::var("BESPOKE_PF_TIME").is_ok();
+        // BESPOKE_PF_TIME=total: only the whole prefill is timed (no per-layer syncs, which stall the GPU between layers).
+        let tm = std::env::var("BESPOKE_PF_TIME").is_ok_and(|v| v != "total");
         let t_start = std::time::Instant::now();
         let mut emb = Vec::with_capacity(t * row);
         for &tok in tokens {
