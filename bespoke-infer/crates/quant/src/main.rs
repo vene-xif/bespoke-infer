@@ -31,6 +31,10 @@ enum Cmd {
         layers: Vec<usize>,
         #[arg(long, value_delimiter = ',', default_value = "0,100,200,300,400,511")]
         experts: Vec<usize>,
+        /// Calibration statistics (`bespoke gpu-stats` output): errors weighted by each input feature's mean square,
+        /// plus an importance-weighted Q4L encoding.
+        #[arg(long)]
+        stats: Option<PathBuf>,
     },
 }
 
@@ -49,12 +53,51 @@ fn bf16_slice(ck: &Checkpoint, name: &str, e: usize, row0: usize, rows: usize) -
 }
 
 fn rel_err(w: &[f32], q: &[f32]) -> f64 {
+    rel_err_w(w, q, None)
+}
+
+/// Relative error with per-input-feature weights `imp` (rows of `cols` = imp.len()).
+fn rel_err_w(w: &[f32], q: &[f32], imp: Option<&[f32]>) -> f64 {
     let (mut e, mut n) = (0f64, 0f64);
-    for (&a, &b) in w.iter().zip(q) {
-        e += ((a - b) as f64).powi(2);
-        n += (a as f64).powi(2);
+    for (i, (&a, &b)) in w.iter().zip(q).enumerate() {
+        let m = imp.map_or(1.0, |m| m[i % m.len()] as f64);
+        e += ((a - b) as f64).powi(2) * m;
+        n += (a as f64).powi(2) * m;
     }
     e / n.max(1e-30)
+}
+
+/// Per-expert mean squared input features from `gpu-stats` output: (gate/up [L][E][H], down [L][E][I], counts).
+struct Stats {
+    gu: Vec<f32>,
+    dn: Vec<f32>,
+    counts: Vec<u64>,
+    ne: usize,
+    h: usize,
+    inter: usize,
+}
+
+impl Stats {
+    fn open(dir: &std::path::Path) -> Result<Stats> {
+        let f32s = |n: &str| -> Result<Vec<f32>> {
+            Ok(std::fs::read(dir.join(n))?.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect())
+        };
+        let j: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("counts.json"))?)?;
+        let u = |k: &str| j[k].as_u64().unwrap_or(0) as usize;
+        Ok(Stats { gu: f32s("gu_sq.f32")?, dn: f32s("dn_sq.f32")?, counts: j["counts"].as_array().map(|a| a.iter().map(|x| x.as_u64().unwrap_or(0)).collect()).unwrap_or_default(),
+                   ne: u("experts"), h: u("hidden"), inter: u("inter") })
+    }
+
+    /// Mean squares for (layer, expert): gate/up input (down = false) or down input; None if the expert saw no rows.
+    fn imp(&self, l: usize, e: usize, down: bool) -> Option<Vec<f32>> {
+        let n = self.counts[l * self.ne + e];
+        if n == 0 {
+            return None;
+        }
+        let (src, d) = if down { (&self.dn, self.inter) } else { (&self.gu, self.h) };
+        let o = (l * self.ne + e) * d;
+        Some(src[o..o + d].iter().map(|&v| v / n as f32 + 1e-12).collect())
+    }
 }
 
 fn dequant(m: &Q4Mat) -> Vec<f32> {
@@ -114,9 +157,13 @@ fn rotate_rows(w: &[f32], cols: usize) -> Vec<f32> {
     out
 }
 
-fn q4l_error(bf16: PathBuf, exl3: PathBuf, layers: Vec<usize>, experts: Vec<usize>) -> Result<()> {
+fn q4l_error(bf16: PathBuf, exl3: PathBuf, layers: Vec<usize>, experts: Vec<usize>, stats: Option<PathBuf>) -> Result<()> {
     let ckb = Checkpoint::open(&bf16).context("bf16 checkpoint")?;
     let ckq = Checkpoint::open(&exl3).context("exl3 checkpoint")?;
+    let st = stats.map(|d| Stats::open(&d)).transpose()?;
+    if st.is_some() {
+        return q4l_error_weighted(&ckb, &ckq, st.as_ref().unwrap(), &layers, &experts);
+    }
     println!("layer expert matrix  exl3(3.5b)  q4l-iq4nl  q4l-learned  q4l-hadamard   (relative squared error)");
     let mut tot = [0f64; 4];
     let mut n = 0usize;
@@ -160,8 +207,52 @@ fn q4l_error(bf16: PathBuf, exl3: PathBuf, layers: Vec<usize>, experts: Vec<usiz
     Ok(())
 }
 
+/// Importance-weighted errors (weights = per-expert mean squared input features): EXL3, Q4L learned codebook (plain
+/// scale search), Q4L learned codebook with importance-weighted scale search.
+fn q4l_error_weighted(ckb: &Checkpoint, ckq: &Checkpoint, st: &Stats, layers: &[usize], experts: &[usize]) -> Result<()> {
+    println!("layer expert matrix  rows   exl3(3.5b)  q4l-learned  q4l-learned-imp   (importance-weighted relative error)");
+    let mut tot = [0f64; 3];
+    let mut n = 0usize;
+    for &l in layers {
+        let rows: Vec<(usize, &str, u64, [f64; 3])> = experts
+            .par_iter()
+            .flat_map(|&e| {
+                let mut v = vec![];
+                for (mat, name, row0, nrows) in [("gate", "gate_up_proj", 0usize, 640usize), ("up", "gate_up_proj", 640, 640), ("down", "down_proj", 0, 2560)] {
+                    let Some(imp) = st.imp(l, e, mat == "down") else { continue };
+                    let (w, cols) = bf16_slice(ckb, &format!("{P}.layers.{l}.mlp.experts.{name}"), e, row0, nrows).unwrap();
+                    let lin = ckq.exl3(&format!("{P}.layers.{l}.mlp.experts.{e}.{mat}_proj")).unwrap();
+                    let wq = lin.weight();
+                    let (k, o) = (lin.in_features, lin.out_features);
+                    let mut wt = vec![0f32; o * k];
+                    for i in 0..k {
+                        for j in 0..o {
+                            wt[j * k + i] = wq[i * o + j];
+                        }
+                    }
+                    let cb = learned_codebook(&w);
+                    let q0 = dequant(&Q4Mat::quantize(&w, nrows, cols, cb));
+                    let q1 = dequant(&Q4Mat::quantize_weighted(&w, nrows, cols, cb, Some(&imp)));
+                    let r = [rel_err_w(&w, &wt, Some(&imp)), rel_err_w(&w, &q0, Some(&imp)), rel_err_w(&w, &q1, Some(&imp))];
+                    v.push((e, if mat == "gate" { "gate" } else if mat == "up" { "up" } else { "down" }, st.counts[l * st.ne + e], r));
+                }
+                v
+            })
+            .collect();
+        for (e, m, cnt, r) in rows {
+            println!("{l:5} {e:6} {m:6} {cnt:6}  {:10.5}  {:11.5}  {:15.5}", r[0], r[1], r[2]);
+            for i in 0..3 {
+                tot[i] += r[i];
+            }
+            n += 1;
+        }
+    }
+    println!("mean                       {:10.5}  {:11.5}  {:15.5}", tot[0] / n as f64, tot[1] / n as f64, tot[2] / n as f64);
+    Ok(())
+}
+
 fn main() -> Result<()> {
     match Cli::parse().cmd {
-        Cmd::Q4lError { bf16, exl3, layers, experts } => q4l_error(bf16, exl3, layers, experts),
+        Cmd::Q4lError { bf16, exl3, layers, experts, stats } => q4l_error(bf16, exl3, layers, experts, stats),
     }
 }

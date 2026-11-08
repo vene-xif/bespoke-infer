@@ -36,6 +36,12 @@ impl Q4Mat {
     /// Round-to-nearest into the codebook with a per-block scale chosen from a few candidates by squared error
     /// (prototype quantizer; the kit's importance-weighted encoder replaces it).
     pub fn quantize(w: &[f32], rows: usize, cols: usize, codebook: [i8; 16]) -> Q4Mat {
+        Self::quantize_weighted(w, rows, cols, codebook, None)
+    }
+
+    /// As `quantize`, with the per-block scale chosen to minimize Σ imp[c] · (ŵ − w)² (imp: per input feature, e.g.
+    /// mean squared activation from calibration statistics; None = uniform). More scale candidates when weighted.
+    pub fn quantize_weighted(w: &[f32], rows: usize, cols: usize, codebook: [i8; 16], imp: Option<&[f32]>) -> Q4Mat {
         assert_eq!(cols % BLOCK, 0);
         let nb = cols / BLOCK;
         let mut scales = vec![0u16; rows * nb];
@@ -47,7 +53,8 @@ impl Q4Mat {
                 let x = &w[r * cols + b * BLOCK..r * cols + (b + 1) * BLOCK];
                 let amax = x.iter().fold(0f32, |a, &v| a.max(v.abs()));
                 let (mut best_d, mut best_err, mut best_q) = (0f32, f32::INFINITY, [0u8; BLOCK]);
-                for f in [0.85f32, 0.9, 0.95, 1.0, 1.05] {
+                let cands: &[f32] = if imp.is_some() { &[0.7, 0.75, 0.8, 0.85, 0.88, 0.91, 0.94, 0.97, 1.0, 1.03, 1.06, 1.1] } else { &[0.85, 0.9, 0.95, 1.0, 1.05] };
+                for &f in cands {
                     let d = if amax > 0.0 { amax / cmax * f } else { 1.0 };
                     let mut q = [0u8; BLOCK];
                     let mut err = 0f32;
@@ -63,7 +70,7 @@ impl Q4Mat {
                         }
                         q[i] = bi as u8;
                         let rv = cb[bi] * d - v;
-                        err += rv * rv;
+                        err += rv * rv * imp.map_or(1.0, |m| m[b * BLOCK + i]);
                     }
                     if err < best_err {
                         best_err = err;
