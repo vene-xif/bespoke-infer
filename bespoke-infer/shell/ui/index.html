@@ -1,0 +1,304 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bespoke</title>
+<style>
+:root {
+  --bg: #f6f5f2; --panel: #ffffff; --ink: #1d1d1b; --muted: #6b6a66; --line: #e2e0da;
+  --accent: #2f6f5e; --accent-ink: #ffffff; --warn: #a65d00; --bad: #b3261e; --good: #2f6f5e;
+  --code: #f0eee9; --reason: #f3f1ec;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #161615; --panel: #1f1f1d; --ink: #e9e7e2; --muted: #9b9993; --line: #34332f;
+    --accent: #6fbfa6; --accent-ink: #10201b; --warn: #e3a54a; --bad: #f08a80; --good: #6fbfa6;
+    --code: #2a2a27; --reason: #252522;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+header { display: flex; align-items: center; gap: 16px; padding: 10px 16px; border-bottom: 1px solid var(--line); background: var(--panel); position: sticky; top: 0; z-index: 2; }
+header h1 { font-size: 15px; margin: 0; letter-spacing: .02em; }
+nav button { background: none; border: 0; color: var(--muted); padding: 6px 10px; border-radius: 6px; cursor: pointer; font: inherit; }
+nav button.on { color: var(--ink); background: var(--code); }
+#active { margin-left: auto; color: var(--muted); font-size: 13px; }
+main { max-width: 1100px; margin: 0 auto; padding: 16px; }
+section { display: none; } section.on { display: block; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px; margin-bottom: 14px; }
+.row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+label { color: var(--muted); font-size: 12px; display: flex; flex-direction: column; gap: 3px; }
+input, select, textarea { font: inherit; color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; }
+textarea { width: 100%; resize: vertical; }
+button.btn { font: inherit; border: 1px solid var(--line); background: var(--panel); color: var(--ink); border-radius: 6px; padding: 6px 12px; cursor: pointer; }
+button.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+button:disabled { opacity: .5; cursor: default; }
+#log { display: flex; flex-direction: column; gap: 10px; min-height: 200px; }
+.msg { border-radius: 10px; padding: 10px 12px; white-space: pre-wrap; word-wrap: break-word; }
+.msg.user { background: var(--code); align-self: flex-end; max-width: 85%; }
+.msg.assistant { background: var(--panel); border: 1px solid var(--line); }
+.msg .who { font-size: 11px; color: var(--muted); margin-bottom: 4px; }
+details.reason { background: var(--reason); border-radius: 6px; padding: 6px 8px; margin-bottom: 8px; color: var(--muted); }
+details.reason summary { cursor: pointer; font-size: 12px; }
+.tool { font-family: ui-monospace, monospace; font-size: 12px; background: var(--code); border-radius: 6px; padding: 6px 8px; margin-top: 6px; }
+.stats { font-size: 11px; color: var(--muted); margin-top: 6px; font-variant-numeric: tabular-nums; }
+.err { color: var(--bad); }
+table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; font-size: 13px; }
+th, td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { color: var(--muted); font-weight: 500; font-size: 12px; }
+td.num, th.num { text-align: right; }
+.pill { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; background: var(--code); }
+.pill.ready { color: var(--good); } .pill.failed { color: var(--bad); } .pill.loading { color: var(--warn); }
+pre { background: var(--code); border-radius: 6px; padding: 8px; overflow: auto; max-height: 360px; font-size: 12px; margin: 0; }
+.kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
+.kpi { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; }
+.kpi .v { font-size: 20px; font-variant-numeric: tabular-nums; }
+.kpi .k { font-size: 12px; color: var(--muted); }
+.scroll { overflow-x: auto; }
+@media (max-width: 640px) { header { flex-wrap: wrap; } #active { margin-left: 0; width: 100%; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Bespoke</h1>
+  <nav>
+    <button data-tab="chat" class="on">Chat</button>
+    <button data-tab="cores">Cores</button>
+    <button data-tab="monitor">Monitor</button>
+  </nav>
+  <span id="active">no core active</span>
+</header>
+<main>
+
+<section id="chat" class="on">
+  <div class="card">
+    <div class="row">
+      <label>Model <select id="model"></select></label>
+      <label>Reasoning <select id="effort"><option>none</option><option>low</option><option selected>medium</option><option>high</option></select></label>
+      <label>Temperature <input id="temp" type="number" step="0.1" min="0" max="2" value="0.7" style="width:80px"></label>
+      <label>Top-p <input id="topp" type="number" step="0.05" min="0" max="1" value="0.95" style="width:80px"></label>
+      <label>Max tokens <input id="maxtok" type="number" min="1" value="4096" style="width:90px"></label>
+      <span style="flex:1"></span>
+      <button class="btn" id="clear">New chat</button>
+    </div>
+    <details style="margin-top:8px"><summary style="cursor:pointer;color:var(--muted);font-size:12px">System prompt</summary>
+      <textarea id="system" rows="3" placeholder="Optional system prompt"></textarea>
+    </details>
+  </div>
+  <div id="log"></div>
+  <div class="card" style="margin-top:14px">
+    <textarea id="input" rows="3" placeholder="Message (Enter to send, Shift+Enter for a new line)"></textarea>
+    <div class="row" style="margin-top:8px">
+      <span id="chatstatus" class="stats"></span><span style="flex:1"></span>
+      <button class="btn" id="stop" disabled>Stop</button>
+      <button class="btn primary" id="send">Send</button>
+    </div>
+  </div>
+</section>
+
+<section id="cores">
+  <div class="card scroll">
+    <table><thead><tr><th>Core</th><th>State</th><th class="num">Port</th><th></th></tr></thead><tbody id="coretable"></tbody></table>
+  </div>
+  <div class="card"><div class="row"><b id="capname">Capabilities</b><span style="flex:1"></span><span class="stats">of the active core</span></div><pre id="caps" style="margin-top:8px">—</pre></div>
+  <div class="card"><div class="row"><b>Core output</b><select id="logcore"></select><span style="flex:1"></span><button class="btn" id="logrefresh">Refresh</button></div><pre id="corelog" style="margin-top:8px">—</pre></div>
+</section>
+
+<section id="monitor">
+  <div class="kpis" id="kpis"></div>
+  <div class="card scroll" style="margin-top:14px">
+    <table>
+      <thead><tr><th>Time</th><th>Core</th><th>Mode</th><th class="num">Prompt</th><th class="num">Cached</th><th class="num">Gen</th><th class="num">Prefill t/s</th><th class="num">Decode t/s</th><th class="num">Total ms</th><th>End</th><th>Dialect</th></tr></thead>
+      <tbody id="reqtable"></tbody>
+    </table>
+  </div>
+</section>
+
+</main>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const KEY = (() => { try { return localStorage.getItem("bespoke.key") || ""; } catch { return ""; } })();
+const hdrs = (extra = {}) => Object.assign({ "Content-Type": "application/json" }, KEY ? { Authorization: "Bearer " + KEY } : {}, extra);
+async function api(path, opts = {}) {
+  const r = await fetch(path, Object.assign({ headers: hdrs() }, opts));
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error((j.error && j.error.message) || r.statusText);
+  return j;
+}
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const fmt = (x, d = 0) => (x === undefined || x === null || Number.isNaN(x)) ? "—" : Number(x).toFixed(d);
+
+// Tabs
+let tab = "chat";
+document.querySelectorAll("nav button").forEach((b) => b.onclick = () => {
+  tab = b.dataset.tab;
+  document.querySelectorAll("nav button").forEach((x) => x.classList.toggle("on", x === b));
+  document.querySelectorAll("section").forEach((s) => s.classList.toggle("on", s.id === tab));
+  refresh();
+});
+
+// Chat
+let history = [];
+let ctrl = null;
+async function loadModels() {
+  try {
+    const m = await api("/v1/models");
+    $("model").innerHTML = m.data.map((d) => `<option>${esc(d.id)}</option>`).join("");
+    $("logcore").innerHTML = $("model").innerHTML;
+  } catch (e) { $("chatstatus").textContent = "models: " + e.message; }
+}
+function addMsg(role, text) {
+  const d = document.createElement("div");
+  d.className = "msg " + role;
+  d.innerHTML = `<div class="who">${role}</div><div class="body"></div>`;
+  d.querySelector(".body").textContent = text;
+  $("log").appendChild(d);
+  d.scrollIntoView({ block: "end" });
+  return d;
+}
+function setBusy(b) { $("send").disabled = b; $("stop").disabled = !b; }
+async function send() {
+  const text = $("input").value.trim();
+  if (!text || ctrl) return;
+  $("input").value = "";
+  history.push({ role: "user", content: text });
+  addMsg("user", text);
+  const box = addMsg("assistant", "");
+  const body = box.querySelector(".body");
+  let reasonEl = null, content = "", reasoning = "", calls = [];
+  const messages = ($("system").value.trim() ? [{ role: "system", content: $("system").value.trim() }] : []).concat(history);
+  const req = { model: $("model").value, messages, stream: true, reasoning_effort: $("effort").value,
+    temperature: +$("temp").value, top_p: +$("topp").value, max_tokens: +$("maxtok").value };
+  ctrl = new AbortController();
+  setBusy(true);
+  $("chatstatus").textContent = "waiting for the core (it starts on the first request)…";
+  const t0 = performance.now();
+  let first = null, final = null;
+  try {
+    const r = await fetch("/v1/chat/completions", { method: "POST", headers: hdrs(), body: JSON.stringify(req), signal: ctrl.signal });
+    if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error((j.error && j.error.message) || r.statusText); }
+    const rd = r.body.getReader(); const dec = new TextDecoder(); let buf = "";
+    for (;;) {
+      const { value, done } = await rd.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let i;
+      while ((i = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
+        if (!line.startsWith("data:")) continue;
+        const data = line.slice(5).trim();
+        if (data === "[DONE]") continue;
+        const j = JSON.parse(data);
+        if (j.error) throw new Error(j.error.message);
+        const ch = j.choices && j.choices[0];
+        if (j.usage) final = j;
+        if (!ch) continue;
+        const d = ch.delta || {};
+        if ((d.content || d.reasoning_content) && first === null) { first = performance.now(); $("chatstatus").textContent = "generating…"; }
+        if (d.reasoning_content) {
+          reasoning += d.reasoning_content;
+          if (!reasonEl) { reasonEl = document.createElement("details"); reasonEl.className = "reason"; reasonEl.open = true; reasonEl.innerHTML = "<summary>reasoning</summary><div></div>"; box.insertBefore(reasonEl, body); }
+          reasonEl.querySelector("div").textContent = reasoning;
+        }
+        if (d.content) { content += d.content; body.textContent = content; }
+        if (d.tool_calls) for (const tc of d.tool_calls) {
+          calls.push(tc);
+          const t = document.createElement("div"); t.className = "tool";
+          t.textContent = `tool call → ${tc.function.name}(${tc.function.arguments})`; box.appendChild(t);
+        }
+        box.scrollIntoView({ block: "end" });
+      }
+    }
+    if (reasonEl) reasonEl.open = false;
+    const msg = { role: "assistant", content };
+    if (calls.length) msg.tool_calls = calls.map((c) => ({ id: c.id, type: "function", function: c.function }));
+    history.push(msg);
+    const s = document.createElement("div"); s.className = "stats";
+    if (final) {
+      const t = final.timings || {}, u = final.usage || {};
+      s.textContent = `prompt ${u.prompt_tokens} tok (${(u.prompt_tokens_details || {}).cached_tokens || 0} cached) · ${fmt(t.prompt_per_second)} t/s prefill · ${u.completion_tokens} tok at ${fmt(t.predicted_per_second, 1)} t/s · first token ${fmt(first - t0)} ms · ${(final.choices[0] || {}).finish_reason}`;
+    }
+    box.appendChild(s);
+    $("chatstatus").textContent = "";
+  } catch (e) {
+    if (e.name === "AbortError") {
+      $("chatstatus").textContent = "stopped";
+      if (content) history.push({ role: "assistant", content });
+    } else {
+      const er = document.createElement("div"); er.className = "err"; er.textContent = e.message; box.appendChild(er);
+      $("chatstatus").textContent = "";
+      history.pop();
+    }
+  } finally { ctrl = null; setBusy(false); refreshActive(); }
+}
+$("send").onclick = send;
+$("stop").onclick = () => ctrl && ctrl.abort();
+$("input").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); } });
+$("clear").onclick = () => { history = []; $("log").innerHTML = ""; };
+
+// Cores
+async function refreshCores() {
+  const c = await api("/admin/cores");
+  $("coretable").innerHTML = c.cores.map((x) => {
+    const st = String(x.state || "");
+    const cls = st.startsWith("ready") ? "ready" : st.startsWith("failed") ? "failed" : st.startsWith("loading") ? "loading" : "";
+    const running = c.active === x.name;
+    return `<tr><td>${esc(x.name)}</td><td><span class="pill ${cls}">${esc(st)}</span></td><td class="num">${x.port}</td>
+      <td style="text-align:right">${running ? `<button class="btn" data-unload="${esc(x.name)}">Unload</button>` : `<button class="btn" data-load="${esc(x.name)}">Load</button>`}</td></tr>`;
+  }).join("");
+  document.querySelectorAll("[data-load]").forEach((b) => b.onclick = async () => { b.disabled = true; b.textContent = "Loading…"; try { await api(`/admin/cores/${encodeURIComponent(b.dataset.load)}/load`, { method: "POST" }); } catch (e) { alert(e.message); } refresh(); });
+  document.querySelectorAll("[data-unload]").forEach((b) => b.onclick = async () => { b.disabled = true; await api(`/admin/cores/${encodeURIComponent(b.dataset.unload)}/unload`, { method: "POST" }); refresh(); });
+  if (c.active) {
+    $("capname").textContent = "Capabilities · " + c.active;
+    $("caps").textContent = JSON.stringify(await api(`/admin/cores/${encodeURIComponent(c.active)}/capabilities`), null, 2);
+  } else { $("capname").textContent = "Capabilities"; $("caps").textContent = "no core active"; }
+}
+async function refreshLog() {
+  const n = $("logcore").value; if (!n) return;
+  const l = await api(`/admin/cores/${encodeURIComponent(n)}/log?n=200`);
+  $("corelog").textContent = l.lines.join("\n") || "(empty)";
+  $("corelog").scrollTop = $("corelog").scrollHeight;
+}
+$("logrefresh").onclick = refreshLog;
+$("logcore").onchange = refreshLog;
+
+// Monitor
+async function refreshMonitor() {
+  const [m, r] = await Promise.all([api("/admin/metrics"), api("/admin/requests?n=50")]);
+  const cm = (m.core && m.core.metrics) || {};
+  const last = cm.last || {};
+  const k = [
+    ["Active core", m.core ? m.core.name : "none"],
+    ["Requests (shell)", m.shell.requests], ["Failed", m.shell.failed],
+    ["Core requests", cm.requests ?? "—"], ["Cancelled", cm.cancelled ?? "—"],
+    ["Last prefill t/s", fmt(last.prompt_per_second)], ["Last decode t/s", fmt(last.predicted_per_second, 1)],
+    ["Tokens in / out", cm.prompt_tokens_total !== undefined ? `${cm.prompt_tokens_total} / ${cm.generated_tokens_total}` : "—"],
+  ];
+  $("kpis").innerHTML = k.map(([a, b]) => `<div class="kpi"><div class="k">${esc(a)}</div><div class="v">${esc(b)}</div></div>`).join("");
+  $("reqtable").innerHTML = r.requests.map((e) => {
+    const u = e.usage || {}, t = e.timings || {};
+    const end = e.error ? `<span class="err">error</span>` : (e.completed ? esc(e.finish || "") : "client gone");
+    return `<tr><td>${new Date(e.ts * 1000).toLocaleTimeString()}</td><td>${esc(e.core)}</td><td>${e.stream ? "stream" : "full"}</td>
+      <td class="num">${u.prompt_tokens ?? "—"}</td><td class="num">${(u.prompt_tokens_details || {}).cached_tokens ?? "—"}</td><td class="num">${u.completion_tokens ?? "—"}</td>
+      <td class="num">${fmt(t.prompt_per_second)}</td><td class="num">${fmt(t.predicted_per_second, 1)}</td><td class="num">${fmt(e.ms)}</td>
+      <td>${end}</td><td>${esc((e.dialect || []).join(", "))}</td></tr>`;
+  }).join("");
+}
+
+async function refreshActive() {
+  try { const c = await api("/admin/cores"); $("active").textContent = c.active ? "active: " + c.active : "no core active"; } catch { }
+}
+async function refresh() {
+  try {
+    await refreshActive();
+    if (tab === "cores") { await refreshCores(); await refreshLog(); }
+    if (tab === "monitor") await refreshMonitor();
+  } catch (e) { $("active").textContent = e.message; }
+}
+loadModels(); refresh();
+setInterval(() => { if (tab !== "chat") refresh(); else refreshActive(); }, 2000);
+</script>
+</body>
+</html>

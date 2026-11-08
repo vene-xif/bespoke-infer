@@ -28,6 +28,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 struct App {
     cores: Cores,
+    log_dir: std::path::PathBuf,
     keys: Vec<String>,
     default_effort: String,
     log: Mutex<std::fs::File>,
@@ -56,6 +57,7 @@ fn main() -> Result<()> {
     let addr = format!("{}:{}", cfg.shell.host, cfg.shell.port);
     let app = Arc::new(App {
         cores: Cores::new(cfg.cores, cfg.shell.log_dir.clone()),
+        log_dir: cfg.shell.log_dir.clone(),
         keys: cfg.shell.api_keys,
         default_effort: cfg.shell.default_effort,
         log: Mutex::new(log),
@@ -66,6 +68,10 @@ fn main() -> Result<()> {
         .route("/v1/chat/completions", post(chat))
         .route("/v1/models", get(models))
         .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
+        .route("/", get(|| async { axum::response::Html(include_str!("../ui/index.html")) }))
+        .route("/admin/requests", get(admin_requests))
+        .route("/admin/cores/{name}/capabilities", get(admin_capabilities))
+        .route("/admin/cores/{name}/log", get(admin_log))
         .route("/admin/cores", get(admin_cores))
         .route("/admin/cores/{name}/load", post(admin_load))
         .route("/admin/cores/{name}/unload", post(admin_unload))
@@ -244,4 +250,41 @@ async fn admin_metrics(State(app): State<Arc<App>>, h: HeaderMap) -> Response {
         None => Value::Null,
     };
     Json(json!({"shell": {"requests": app.requests.load(Ordering::Relaxed), "failed": app.failed.load(Ordering::Relaxed)}, "core": core})).into_response()
+}
+
+/// Last `n` lines of a file (whole file read; logs are size-limited in practice for v0).
+fn tail_lines(path: &std::path::Path, n: usize) -> Vec<String> {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let lines: Vec<&str> = text.lines().collect();
+    lines[lines.len().saturating_sub(n)..].iter().map(|s| s.to_string()).collect()
+}
+
+#[derive(serde::Deserialize)]
+struct TailQ {
+    n: Option<usize>,
+}
+
+async fn admin_requests(State(app): State<Arc<App>>, h: HeaderMap, q: axum::extract::Query<TailQ>) -> Response {
+    if !authorized(&app, &h) {
+        return err(StatusCode::UNAUTHORIZED, "missing or wrong API key");
+    }
+    let rows: Vec<Value> = tail_lines(&app.log_dir.join("requests.jsonl"), q.n.unwrap_or(50)).iter().filter_map(|l| serde_json::from_str(l).ok()).rev().collect();
+    Json(json!({"requests": rows})).into_response()
+}
+
+async fn admin_capabilities(State(app): State<Arc<App>>, h: HeaderMap, Path(name): Path<String>) -> Response {
+    if !authorized(&app, &h) {
+        return err(StatusCode::UNAUTHORIZED, "missing or wrong API key");
+    }
+    Json(proxy_get(&app, &name, "/capabilities").await).into_response()
+}
+
+async fn admin_log(State(app): State<Arc<App>>, h: HeaderMap, Path(name): Path<String>, q: axum::extract::Query<TailQ>) -> Response {
+    if !authorized(&app, &h) {
+        return err(StatusCode::UNAUTHORIZED, "missing or wrong API key");
+    }
+    if !app.cores.cfg.iter().any(|c| c.name == name) {
+        return err(StatusCode::NOT_FOUND, format!("no core {name}"));
+    }
+    Json(json!({"lines": tail_lines(&app.log_dir.join(format!("core-{name}.log")), q.n.unwrap_or(200))})).into_response()
 }

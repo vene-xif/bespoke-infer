@@ -408,3 +408,18 @@ Entry template:
   Run: `target/release/bespoke-shell bespoke-infer/configs/shell-cherry.toml`; Pi: baseUrl `http://127.0.0.1:8088/v1`.
 - v1 list: web UI, cache tiers (blob export / import), llama.cpp extras, traffic recording, bundles (manifest instead
   of a command line), config-driven residency.
+
+## Shell web UI v0 · 2026-11-08
+- `bespoke-infer/shell/ui/index.html` (vanilla HTML / JS, no external requests; embedded in the binary with
+  `include_str!`, served at `/`; light / dark from the OS; API key from `localStorage["bespoke.key"]` if keys are set).
+  Pages: **Chat** (model, reasoning effort none / low / medium / high, temperature, top-p, max tokens, optional system
+  prompt; streamed answer with a collapsible reasoning block, tool calls shown, per-reply stats: prompt / cached
+  tokens, prefill t/s, decode t/s, time to first token, finish reason; Stop aborts the request → core cancels; New
+  chat), **Cores** (state pills, Load / Unload, active core's capabilities, core output log tail), **Monitor** (KPIs from
+  shell + core metrics, last 50 requests from the request log with tokens, cache hits, t/s, total ms, end reason,
+  normalised dialect fields; refreshes every 2 s).
+- New shell endpoints: `GET /admin/requests?n=`, `GET /admin/cores/{name}/capabilities`, `GET /admin/cores/{name}/log?n=`.
+- Verified in a browser against the skeleton core on cherry: streamed chat with reasoning; Stop → core cancelled at
+  259 tokens (core `cancelled` 1, log `completed: false`); Monitor table and KPIs; Unload / Load. (The 0.8B model loops
+  in long reasoning at medium effort; that's the model.)
+- The detailed UI design (settings editor from the bundles' settings schema, etc.) comes after the backend MVP (owner).
