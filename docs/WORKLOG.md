@@ -541,3 +541,22 @@ Entry template:
   the per-case acceptance spread: 0.68–0.82). Strata W1 (gsq-run-1): prefill ~1,260, decode ~89. **W1 prefill now
   ~1.08× Strata** (target 1.2× = ~1,512: +11 % to go); decode ~0.67×.
 - Single runs, not the alternating-median protocol (DESIGN §9) — progress tracking only.
+
+## Session summary · 2026-11-09 early (VENE speed, autonomous)
+- Kept: L-048 prefill warp rotations (−4.8 %), L-052 tiled prefill attention (attention 2.2×, prefill −8 % at 8k, better
+  KL). Rejected with measurements: L-049 decode warp rotations, L-050 batched pool copies + 128-row EXL3 GEMM tiles,
+  L-051 128-token dense GEMM tiles, L-053 grouped 128-row tiles, L-054 pruned draft vocabulary, L-055 single-pass
+  prefill with mid-pass checkpoints (correct, no gain: streaming hides behind compute at W1 sizes), CPU tier on VENE.
+- Numbers now: W1 harness prefill ~1,366 t/s mean (single runs on a fresh server 1,500–1,570; Strata ~1,260; target
+  1,512), decode ~59–63 t/s (Strata ~89; target 107). 8k prefill (gpu-spec-eval) ~1,640 t/s, 18.5k ~1,400. Decode at
+  18.5k = decode at 4k (~63 t/s).
+- W1 per-request fixed costs found: ~130 ms prompt-cache export of the previous conversation at the start of the next
+  request; ~100–194 ms for the 7-token tail after the turn-start checkpoint (decode path on a cache emptied by the
+  prefill's borrowing). Candidates: export eagerly / asynchronously after a job; keep a few hundred hot slots out of
+  prefill borrowing.
+- Findings worth keeping: prefill numerics depend on pass length (L-055: mean KL 0.034 between 2,000- and 4,097-token
+  passes over the same positions) and on rounding details (L-048: KL 0.049 from FMA contraction in rotations); EXL3
+  GEMM row-tile size increases don't pay (L-050 / L-053); nsys node tracing inflates graph launches (use
+  `--cuda-graph-trace=graph`); `BESPOKE_PF_TIME=1` adds per-layer syncs (use `=total`).
+- Decode +20 % remains out of reach with the pinned quant (STATUS, owner decision). Hardware counters (ncu, admin-only)
+  would unblock GEMM work (STATUS request).
