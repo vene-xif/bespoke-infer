@@ -1453,7 +1453,7 @@ impl bespoke_serve::Backend for GpuBackend<'_> {
 /// Run the OpenAI server around an engine thread. `engine` builds the backend on its own thread (engines borrow
 /// the checkpoint they load), reports readiness, then serves jobs.
 #[cfg(any(feature = "cuda", feature = "vulkan"))]
-fn start_server<F>(model: &std::path::Path, name: String, addr: String, max_tokens: usize, thinking: bool, engine: F) -> Result<()>
+fn start_server<F>(model: &std::path::Path, name: String, addr: String, ctx: usize, max_tokens: usize, thinking: bool, engine: F) -> Result<()>
 where
     F: FnOnce(std::sync::mpsc::Receiver<bespoke_serve::server::Job>, &dyn Fn()) -> Result<()> + Send + 'static,
 {
@@ -1483,6 +1483,7 @@ where
         defaults: bespoke_serve::sampler::SamplerParams::default(),
         default_max_tokens: max_tokens,
         default_thinking: thinking,
+        n_ctx: ctx,
     });
     eprintln!("[serve] listening on {addr}");
     tokio::runtime::Runtime::new()?.block_on(serve(state, &addr))
@@ -1491,7 +1492,7 @@ where
 #[cfg(feature = "cuda")]
 fn serve(model: PathBuf, ngram: PathBuf, addr: String, name: String, ctx: usize, max_tokens: usize, thinking: bool) -> Result<()> {
     let m2 = model.clone();
-    start_server(&model, name, addr, max_tokens, thinking, move |jrx, ready| {
+    start_server(&model, name, addr, ctx, max_tokens, thinking, move |jrx, ready| {
         let ck = bespoke_model::Checkpoint::open(&m2)?;
         let cfg = bespoke_model::flashnext::Config::load(&m2)?;
         let gpu = bespoke_cuda::Gpu::new(0)?;
@@ -1557,7 +1558,7 @@ fn vk_serve(
 ) -> Result<()> {
     let m2 = model.clone();
     let counts = read_counts(expert_counts)?;
-    start_server(&model, name, addr, max_tokens, thinking, move |jrx, ready| {
+    start_server(&model, name, addr, ctx, max_tokens, thinking, move |jrx, ready| {
         let ck = bespoke_model::Checkpoint::open(&m2)?;
         let cfg = bespoke_model::flashnext::Config::load(&m2)?;
         let eng = bespoke_vulkan::sage::SagePipeline::build(&ck, &cfg, &device, (vram_gb * (1u64 << 30) as f64) as usize, ctx, counts, stages.as_deref())?;

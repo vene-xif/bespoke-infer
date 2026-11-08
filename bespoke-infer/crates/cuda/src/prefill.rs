@@ -1080,22 +1080,27 @@ impl<'a> Engine<'a> {
     /// The n-gram table rows of `ids` (per token, concatenated), read with 6 threads (each row is a pread through
     /// the filesystem; one at a time they dominated the PLE blocks when the table is not in the page cache).
     fn gather_ngram(&self, ids: &[Vec<u64>]) -> Result<Vec<f32>> {
+        // Cold rows are random 320-byte reads, so throughput is set by how many are in flight: read each distinct
+        // row once (prompts repeat n-grams), in file order, on many threads (BESPOKE_NG_THREADS, default 32), then
+        // scatter. 6 threads of per-token reads ran ~20K rows/s on ntfs-3g and ~45K rows/s on native NVMe (WORKLOG 0.2).
         let d = self.cfg.ple_embed_dim;
-        let mut e = vec![0f32; ids.len() * d];
-        let nt: usize = std::env::var("BESPOKE_NG_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(6);
-        let per = ids.len().div_ceil(nt).max(1);
+        let flat: Vec<u64> = ids.iter().flatten().copied().collect();
+        let mut uniq = flat.clone();
+        uniq.sort_unstable();
+        uniq.dedup();
+        let row_dim = self.ngram.row_dim;
+        debug_assert!(ids.iter().all(|r| r.len() * row_dim == d));
+        let mut rows = vec![0f32; uniq.len() * row_dim];
+        let nt: usize = std::env::var("BESPOKE_NG_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(32);
+        let per = uniq.len().div_ceil(nt).max(1);
         let ng = &self.ngram;
         std::thread::scope(|sc| -> Result<()> {
             let mut hs = vec![];
-            for (chunk_ids, chunk_e) in ids.chunks(per).zip(e.chunks_mut(per * d)) {
+            for (chunk_ids, chunk_r) in uniq.chunks(per).zip(rows.chunks_mut(per * row_dim)) {
                 hs.push(sc.spawn(move || -> Result<()> {
-                    let mut o = 0;
-                    for row in chunk_ids {
-                        for &id in row {
-                            let v = ng.row(id)?;
-                            chunk_e[o..o + v.len()].copy_from_slice(&v);
-                            o += v.len();
-                        }
+                    for (i, &id) in chunk_ids.iter().enumerate() {
+                        let v = ng.row(id)?;
+                        chunk_r[i * row_dim..(i + 1) * row_dim].copy_from_slice(&v);
                     }
                     Ok(())
                 }));
@@ -1105,6 +1110,11 @@ impl<'a> Engine<'a> {
             }
             Ok(())
         })?;
+        let mut e = vec![0f32; flat.len() * row_dim];
+        for (o, id) in flat.iter().enumerate() {
+            let u = uniq.binary_search(id).expect("id in uniq");
+            e[o * row_dim..(o + 1) * row_dim].copy_from_slice(&rows[u * row_dim..(u + 1) * row_dim]);
+        }
         Ok(e)
     }
 

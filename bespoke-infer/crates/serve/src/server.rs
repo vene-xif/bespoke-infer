@@ -270,18 +270,33 @@ pub struct AppState {
     pub defaults: SamplerParams,
     pub default_max_tokens: usize,
     pub default_thinking: bool,
+    /// Context length (tokens): longer prompts get an OpenAI-style overflow error.
+    pub n_ctx: usize,
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/v1/models", get(models))
+        .route("/health", get(health))
         .route("/v1/chat/completions", post(chat))
         .route("/v1/completions", post(completions))
         .with_state(state)
 }
 
 async fn models(State(st): State<Arc<AppState>>) -> Json<Value> {
-    Json(json!({"object": "list", "data": [{"id": st.model_name, "object": "model", "owned_by": "bespoke"}]}))
+    // Context length in the shapes clients look for: llama-server router (`meta.n_ctx`), vLLM (`max_model_len`),
+    // OpenRouter-style (`context_length`).
+    Json(json!({"object": "list", "data": [{"id": st.model_name, "object": "model", "owned_by": "bespoke", "created": 0,
+        "context_length": st.n_ctx, "max_model_len": st.n_ctx, "meta": {"n_ctx": st.n_ctx, "n_ctx_train": st.n_ctx}}]}))
+}
+
+async fn health() -> Json<Value> {
+    Json(json!({"status": "ok"}))
+}
+
+fn overflow(n_prompt: usize, n_ctx: usize) -> Response {
+    (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": crate::request::overflow_message(n_prompt, n_ctx),
+        "type": "invalid_request_error", "code": "context_length_exceeded", "param": "messages"}}))).into_response()
 }
 
 fn err(code: StatusCode, msg: impl std::fmt::Display) -> Response {
@@ -297,7 +312,7 @@ fn params_from(req: &Value, d: &SamplerParams) -> SamplerParams {
         min_p: f("min_p", d.min_p),
         presence_penalty: f("presence_penalty", d.presence_penalty),
         frequency_penalty: f("frequency_penalty", d.frequency_penalty),
-        repetition_penalty: f("repetition_penalty", d.repetition_penalty),
+        repetition_penalty: f("repetition_penalty", f("repeat_penalty", d.repetition_penalty)),
         penalty_last_n: req.get("repeat_last_n").and_then(|x| x.as_u64()).map(|x| x as usize).unwrap_or(d.penalty_last_n),
         logit_bias: req
             .get("logit_bias")
@@ -342,6 +357,8 @@ fn timings_json(s: &Option<JobStats>) -> Value {
             "prompt_n": s.prompt_tokens - s.reused_tokens, "prompt_ms": s.prompt_ms, "cache_n": s.reused_tokens,
             "predicted_n": s.generated, "predicted_ms": s.predicted_ms,
             "draft_n": s.draft_n, "draft_n_accepted": s.draft_accepted,
+            "prompt_per_second": (s.prompt_tokens - s.reused_tokens) as f64 / (s.prompt_ms / 1e3).max(1e-9),
+            "predicted_per_second": s.generated as f64 / (s.predicted_ms / 1e3).max(1e-9),
         }),
         None => Value::Null,
     }
@@ -367,15 +384,22 @@ impl Detok {
     }
 }
 
+/// OpenAI usage object, with the reused prefix as cached tokens.
+fn usage_json(n_prompt: usize, n_gen: usize, s: &Option<JobStats>) -> Value {
+    let cached = s.as_ref().map(|s| s.reused_tokens).unwrap_or(0);
+    json!({"prompt_tokens": n_prompt, "completion_tokens": n_gen, "total_tokens": n_prompt + n_gen,
+           "prompt_tokens_details": {"cached_tokens": cached}})
+}
+
 async fn chat(State(st): State<Arc<AppState>>, Json(req): Json<Value>) -> Response {
     let Some(messages) = req.get("messages") else { return err(StatusCode::BAD_REQUEST, "messages required") };
+    let messages = match crate::request::normalize_messages(messages) {
+        Ok(m) => m,
+        Err(e) => return err(StatusCode::BAD_REQUEST, e),
+    };
     let tools = req.get("tools").filter(|t| t.as_array().is_some_and(|a| !a.is_empty()));
-    let mut kwargs = req.get("chat_template_kwargs").and_then(|v| v.as_object()).cloned().unwrap_or_default();
-    if !kwargs.contains_key("enable_thinking") {
-        let effort_none = req.get("reasoning_effort").and_then(|v| v.as_str()) == Some("none");
-        kwargs.insert("enable_thinking".into(), Value::Bool(st.default_thinking && !effort_none));
-    }
-    let prompt_text = match st.tpl.render(messages, tools, true, &kwargs) {
+    let kwargs = crate::request::thinking_kwargs(&req, st.default_thinking);
+    let prompt_text = match st.tpl.render(&messages, tools, true, &kwargs) {
         Ok(t) => t,
         Err(e) => return err(StatusCode::BAD_REQUEST, format!("{e:#}")),
     };
@@ -385,8 +409,12 @@ async fn chat(State(st): State<Arc<AppState>>, Json(req): Json<Value>) -> Respon
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
     let n_prompt = prompt.len();
+    if n_prompt >= st.n_ctx {
+        return overflow(n_prompt, st.n_ctx);
+    }
     let params = params_from(&req, &st.defaults);
     let max_tokens = req.get("max_completion_tokens").or_else(|| req.get("max_tokens")).and_then(|x| x.as_u64()).map(|x| x as usize).unwrap_or(st.default_max_tokens);
+    let max_tokens = crate::request::clamp_max_tokens(max_tokens, n_prompt, st.n_ctx);
     let stops = stop_strings(&req);
     let stream = req.get("stream").and_then(|x| x.as_bool()).unwrap_or(false);
     let (mut rx, stats) = match submit(&st, prompt, params, max_tokens) {
@@ -469,7 +497,7 @@ async fn chat(State(st): State<Arc<AppState>>, Json(req): Json<Value>) -> Respon
                 finish = "length";
             }
             let _ = etx.send(Ok(chunk(json!({}), Some(finish))));
-            let usage = json!({"prompt_tokens": n_prompt, "completion_tokens": n_gen, "total_tokens": n_prompt + n_gen});
+            let usage = usage_json(n_prompt, n_gen, &stats.lock().unwrap());
             let timings = timings_json(&stats.lock().unwrap());
             let _ = etx.send(Ok(SseEvent::default().data(
                 json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [], "usage": usage,
@@ -524,7 +552,7 @@ async fn chat(State(st): State<Arc<AppState>>, Json(req): Json<Value>) -> Respon
     Json(json!({
         "id": id, "object": "chat.completion", "created": created, "model": model,
         "choices": [{"index": 0, "message": msg, "finish_reason": finish}],
-        "usage": {"prompt_tokens": n_prompt, "completion_tokens": ids.len(), "total_tokens": n_prompt + ids.len()},
+        "usage": usage_json(n_prompt, ids.len(), &stats.lock().unwrap()),
         "timings": timings
     }))
     .into_response()
@@ -537,8 +565,12 @@ async fn completions(State(st): State<Arc<AppState>>, Json(req): Json<Value>) ->
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
     let n_prompt = prompt.len();
+    if n_prompt >= st.n_ctx {
+        return overflow(n_prompt, st.n_ctx);
+    }
     let params = params_from(&req, &st.defaults);
     let max_tokens = req.get("max_tokens").and_then(|x| x.as_u64()).map(|x| x as usize).unwrap_or(16);
+    let max_tokens = crate::request::clamp_max_tokens(max_tokens, n_prompt, st.n_ctx);
     let stops = stop_strings(&req);
     let (mut rx, stats) = match submit(&st, prompt, params, max_tokens) {
         Ok(r) => r,
@@ -560,7 +592,7 @@ async fn completions(State(st): State<Arc<AppState>>, Json(req): Json<Value>) ->
     Json(json!({
         "id": format!("cmpl-{:x}", rand_id()), "object": "text_completion", "created": now(), "model": st.model_name,
         "choices": [{"index": 0, "text": text, "finish_reason": finish}],
-        "usage": {"prompt_tokens": n_prompt, "completion_tokens": ids.len(), "total_tokens": n_prompt + ids.len()},
+        "usage": usage_json(n_prompt, ids.len(), &stats.lock().unwrap()),
         "timings": timings_json(&stats.lock().unwrap())
     }))
     .into_response()

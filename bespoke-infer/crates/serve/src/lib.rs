@@ -2,6 +2,7 @@
 //! and the OpenAI-compatible server (DESIGN §7). Backend-independent: engines plug in through [`Backend`].
 
 pub mod parse;
+pub mod request;
 pub mod sampler;
 pub mod server;
 pub mod text;
