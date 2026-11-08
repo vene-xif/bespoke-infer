@@ -15,3 +15,16 @@
   statistics (WORKPLAN 3.4) and finally KL; Q4L is 29 % more bytes than 3.5-bit (irrelevant in RAM for the CPU tier,
   relevant if a CPU-tier expert is promoted to the GPU).
 - **Verdict:** continue with Q4L + learned codebooks for the CPU tier; add importance weighting once statistics exist.
+
+## L-002 · Importance-weighted comparison with calibration statistics
+
+- **Date:** 2026-11-08
+- **Statistics:** `bespoke gpu-stats --text scratch/calib-v0.txt --chunk 4096 --max-chunks 128 --out
+  /mnt/barbara/bespoke/stats/calib-v0` (524k tokens of code / docs / logs from xolotl corpus, W5 material, Bespoke
+  docs and source; 447 s on the 3090; cuda LOG L-045). Per expert: mean squared input features (gate/up and down).
+- **Result (same 90 matrices, error weighted by each input feature's mean square):** EXL3 3.5-bit 0.00831; Q4L
+  learned codebook 0.00616; Q4L learned codebook + importance-weighted scale search **0.00545** (−12 %).
+- **Read:** the CPU tier's 4.5-bit encoding is clearly closer to BF16 than the current GPU tier under the
+  Hessian-diagonal proxy too. Experts with very few routed rows (1–60) get noisy importance: pool their statistics
+  with the layer's (WORKPLAN calibration decision) before encoding them.
+- **Verdict:** ADOPTED for the CPU tier encoder (learned codebook + importance-weighted scales).

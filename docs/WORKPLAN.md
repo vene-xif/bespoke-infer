@@ -161,6 +161,16 @@ the GPU-tier encoding (too expensive to reproduce on VENE).
   per tensor class and layer; additivity test first; cache/CPU simulator replaying routing traces;
   multiple-choice knapsack (predicted KL + speed penalty, VRAM/RAM budgets); finalists validated
   with real KL and speed.
+- [ ] **3.6b CPU tier in the engine (design, 2026-11-08):** (1) `bespoke-quant encode-q4l`: chosen experts from BF16 +
+  statistics (pooled for cold experts) → per-layer Q4L files on `/mnt/barbara`; (2) engine loads them into host RAM
+  (plain memory; the EXL3 store stays as is for the prototype: ~51 GB pinned + ~27 GB Q4L for the coldest 40 % fits
+  125 GB); a device table `cpu_tier[l][e]`; (3) decode MoE: after routing, a kernel moves CPU-tier selections and the
+  row's input into mapped host memory and raises a flag; the GPU computes its resident / staged experts meanwhile; the
+  CPU spin pool computes the listed experts (bespoke-cpu) and writes outputs + flag; the stream waits
+  (`cuStreamWaitValue32`) and a kernel adds the CPU outputs with their routing weights. Verify rows (T ≤ 8) the same
+  per row. Prefill keeps streaming everything to the GPU. (4) Which experts are CPU-tier: lowest long-run hotness
+  (routing traces), sized by measured CPU throughput; organic promotion later (needs a GPU Q4L kernel).
+  Measure: W1 decode, hit rates, KL vs BF16 refs.
 - [ ] **3.7 Bundle assembly and runtime**: per-expert format selection → RAM image; engine loads
   mixed formats; organic residency across GPU / streamed / CPU locations with one score.
 - [ ] **3.8 Drafter quant sweeps** (lossy allowed; oracle = accepted tokens/s): per-importance

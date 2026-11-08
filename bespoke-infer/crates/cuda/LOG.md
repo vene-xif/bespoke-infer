@@ -714,3 +714,13 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   matters.
 - **Verdict:** handoff is affordable next to ~89 µs of CPU work per expert (bespoke-cpu LOG L-001) and overlappable
   with the GPU's resident experts. The CPU tier is viable; integration needs CPU-format experts (quant kit 3.4/3.5).
+
+## L-045 · Calibration statistics from prefill (`BESPOKE_STATS`, `gpu-stats`)
+
+- **Date:** 2026-11-08
+- **Change:** `moe_stats_sq` accumulates, per (layer, expert), sums of squares of the gate/up input features (the MoE
+  input rows routed to it) and of the down input features (SwiGLU outputs), with routed row counts, during prefill
+  MoE chunks (atomics; statistics only). `Engine::stats_dump` writes `gu_sq.f32` [48][512][2560], `dn_sq.f32`
+  [48][512][640], `counts.json`. CLI `gpu-stats --text FILE --chunk N --max-chunks M --out DIR`. VRAM ~315 MB when on.
+- **Result:** 524k tokens in 447 s. Used by quant LOG L-002.
+- **Verdict:** ADOPTED (off unless BESPOKE_STATS=1 / gpu-stats).

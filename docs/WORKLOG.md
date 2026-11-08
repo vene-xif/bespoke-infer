@@ -244,3 +244,10 @@ Entry template:
   `Linear::weight()` is in × out.
 - Next: 3.4 calibration statistics (per-expert input second moments from the engine) → importance-weighted Q4L and a
   fair EXL3 comparison; then CPU-tier integration in the engine.
+
+## 3.4 (first pass) · Calibration statistics · 2026-11-08
+- Done: `BESPOKE_STATS` + `gpu-stats` (cuda LOG L-045); `bespoke-quant q4l-error --stats` with importance-weighted
+  errors and `Q4Mat::quantize_weighted` (quant LOG L-002). Calibration text v0: `scratch/calib-v0.txt` (134 M chars,
+  mostly xolotl code corpus; the HF corpus builder 3.3 is still to do); statistics at `/mnt/barbara/bespoke/stats/calib-v0`.
+- Measured: weighted error EXL3 0.00831, Q4L learned 0.00616, Q4L learned + importance 0.00545.
+- Next: 3.6b CPU tier in the engine (design written in WORKPLAN).
