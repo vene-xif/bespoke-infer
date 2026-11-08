@@ -435,3 +435,20 @@ Entry template:
   --pmin 0` (M = /mnt/barbara/bespoke/models). Output in `scratch/prof-spec.txt`.
 - CPU tier: v0g30-full (26 GB) fits beside the 51 GB store (as v0 did); the RAM fix is only needed for wider tiers.
 - Next: 2.10 verify expert GEMVs.
+
+## 2.10 · verify breakdown with Nsight Systems · 2026-11-08 evening
+- Tools: `gpu-spec-eval` gets `BESPOKE_CUPROF=1` (profiler range = the measured speculative loop of the first case);
+  per-phase verify marks split by phase (`_p1` = staged misses). nsys is on VENE (`/usr/local/bin/nsys`; no admin
+  needed, unlike ncu). Run: `BESPOKE_CUPROF=1 BESPOKE_MTP=1 nsys profile -t cuda --cuda-graph-trace=node
+  --capture-range=cudaProfilerApi -o /mnt/barbara/bespoke/prof/spec2 target/release/bespoke gpu-spec-eval ... --n 256`,
+  then `nsys export --type sqlite` and a gap analysis over CUPTI_ACTIVITY_KIND_KERNEL (main stream = most kernels).
+- Measured (code_4097, 256 tokens, 101 rounds, 41.6 ms per round): main stream busy 76 % (31.5 ms per round);
+  `batch_gemv11` (all EXL3 GEMVs, ~390 calls per round) 15.6 ms per round; `moe_stage` (miss copies) ~12 ms per round
+  mostly on the copy stream. **Main-stream idle ~9 ms per round:** waiting for staged misses 4.2 ms
+  (`moe_stage → rot_in_xb` gaps), host round trips while drafting 2.6 ms (`topk32_vocab → rmsnorm`, 2 per round,
+  ~1.3 ms each), verify → next round 1.8 ms (`batch_rot_out → rmsnorm`).
+- Probe (isolated, 22 experts of one layer, gate+up / down): 69 / 39 µs at T = 1, 3 or 8 alike (~455 / 400 GB/s,
+  ~49 % of 936): rows are free; resident-phase expert GEMVs in the engine take ~1.8× the probe (event profile 9.5 ms
+  vs ~5.2) — part of that is the event profile counting idle gaps as phase time.
+- Levers: A) EXL3 GEMV efficiency (15.6 ms at ~49 % of bandwidth); B) host-free round (drafting + accept on the GPU:
+  ~4.4 ms of idle); C) miss waits (4.2 ms: CPU tier / prefetch / cache).
