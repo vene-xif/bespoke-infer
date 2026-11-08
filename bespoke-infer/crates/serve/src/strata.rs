@@ -211,7 +211,14 @@ pub fn run(backend: &mut dyn Backend, info: &[(String, String)], ctx: usize, eos
             Ok(s) => {
                 let finish = if stopped { "stop" } else if s.generated >= max_new { "length" } else { "stop" };
                 // After a STOP, count only the tokens that went out.
-                let generated = if stopped { emitted } else { s.generated };
+                let mut generated = if stopped { emitted } else { s.generated };
+                // Ended on an end-of-reply token: Strata's engine sends it as a T line (its server reads finish from it).
+                if !stopped && s.generated < max_new {
+                    if let Some(&e) = eos_ids.first() {
+                        out.line(&format!("T {e}"));
+                        generated += 1;
+                    }
+                }
                 out.line(&format!(
                     "DONE {} {} {:.1} {:.1} {finish} {} {} {} 0 0 0 0 0.0 {} 0",
                     generated, n_prompt, s.prompt_ms, s.predicted_ms, s.draft_accepted, s.draft_n, s.reused_tokens,
