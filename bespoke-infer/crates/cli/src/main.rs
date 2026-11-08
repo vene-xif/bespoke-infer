@@ -64,6 +64,20 @@ enum Cmd {
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         thinking: bool,
     },
+    /// Run as a Strata engine (Strata's server spawns `exe --serve <args>` and drives it over stdin/stdout): lets the
+    /// Strata app manage Bespoke as a native engine (WORKPLAN 1.5). Launch through tools/strata-engine.sh.
+    #[cfg(feature = "cuda")]
+    StrataEngine {
+        /// Strata's server passes this first; ignored.
+        #[arg(long)]
+        serve: bool,
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        ngram: PathBuf,
+        #[arg(long, default_value_t = 65536)]
+        max_context: usize,
+    },
     /// MTP draft quality, teacher-forced: at each position the draft for t+2 (from the step's hidden state and the
     /// true token t+1) vs the main model's own argmax at t+2 (greedy acceptance) and vs the text.
     #[cfg(feature = "cuda")]
@@ -416,6 +430,8 @@ fn main() -> Result<()> {
         Cmd::CudaCheck { model, tensors } => cuda_check(model, tensors),
         #[cfg(feature = "cuda")]
         Cmd::Serve { model, ngram, addr, name, ctx, max_tokens, thinking } => serve(model, ngram, addr, name, ctx, max_tokens, thinking),
+        #[cfg(feature = "cuda")]
+        Cmd::StrataEngine { serve: _, model, ngram, max_context } => strata_engine(model, ngram, max_context),
         #[cfg(feature = "cuda")]
         Cmd::GpuMtpEval { model, ngram, inputs, cases, max } => {
             use bespoke_model::flashnext::{ngram_rows, Config, NgramTable};
@@ -1535,6 +1551,32 @@ fn serve(model: PathBuf, ngram: PathBuf, addr: String, name: String, ctx: usize,
         bespoke_serve::server::worker_loop(&mut backend, jrx);
         Ok(())
     })
+}
+
+/// The Strata engine protocol on stdin/stdout (WORKPLAN 1.5). Everything else this process prints goes to stderr
+/// (Strata's server logs it).
+#[cfg(feature = "cuda")]
+fn strata_engine(model: PathBuf, ngram: PathBuf, ctx: usize) -> Result<()> {
+    let tok = bespoke_serve::text::Tokenizer::open(&model)?;
+    let eos_ids: Vec<u32> = ["<|im_end|>", "<|endoftext|>"].iter().filter_map(|t| tok.token_id(t)).collect();
+    let im_start = tok.token_id("<|im_start|>");
+    let ck = bespoke_model::Checkpoint::open(&model)?;
+    let cfg = bespoke_model::flashnext::Config::load(&model)?;
+    let gpu = bespoke_cuda::Gpu::new(0)?;
+    let store = bespoke_cuda::flashnext::ExpertStore::build(&ck, &cfg)?;
+    let ngt = bespoke_model::flashnext::NgramTable::open(&ngram)?;
+    let eng = bespoke_cuda::flashnext::Engine::new(&gpu, &ck, &store, cfg, ngt, ctx, usize::MAX)?;
+    let mut backend = GpuBackend { eng, toks: vec![], spec_ready: false, last_verify: 0, pending: vec![] };
+    let spec = bespoke_serve::Backend::spec_k(&backend);
+    let info = vec![
+        ("engine".to_string(), "bespoke".to_string()),
+        ("version".to_string(), env!("CARGO_PKG_VERSION").to_string()),
+        ("kv".to_string(), "fp16".to_string()),
+        ("spec".to_string(), spec.to_string()),
+        ("max_context".to_string(), ctx.to_string()),
+    ];
+    bespoke_serve::strata::run(&mut backend, &info, ctx, eos_ids, im_start);
+    Ok(())
 }
 
 #[cfg(feature = "vulkan")]

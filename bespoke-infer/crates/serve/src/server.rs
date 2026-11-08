@@ -36,6 +36,9 @@ pub struct Job {
     /// `probs` (speculation is off for such jobs).
     pub n_probs: usize,
     pub probs: std::sync::Arc<std::sync::Mutex<Vec<Vec<(u32, f32)>>>>,
+    /// Called with (reused, total) when the prompt starts being read and (total, total) when it's done (the Strata
+    /// engine protocol's RESUME / PP lines).
+    pub progress: Option<std::sync::Arc<dyn Fn(usize, usize) + Send + Sync>>,
 }
 
 /// Top-`n` (token, log-probability) of a logit row (log-softmax over the whole row).
@@ -133,6 +136,9 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
     };
     // Checkpoint at the start of the last turn (the last <|im_start|>): the next request's history diverges there
     // (the assistant's reply is re-rendered by the template).
+    if let Some(p) = &job.progress {
+        p(reuse, job.prompt.len());
+    }
     let hint = job.turn_start.filter(|&h| h > reuse && h < job.prompt.len());
     let tr = std::time::Instant::now();
     let mut logits = match hint {
@@ -152,6 +158,9 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
         None => backend.prefill(&job.prompt[reuse..])?,
     };
     let t1 = std::time::Instant::now();
+    if let Some(p) = &job.progress {
+        p(job.prompt.len(), job.prompt.len());
+    }
     let mut generated: Vec<u32> = vec![];
     let mut step_s = 0f64;
     let k = if job.n_probs > 0 { 0 } else { backend.spec_k() };
@@ -459,7 +468,7 @@ pub(crate) fn submit_ext(st: &AppState, prompt: Vec<u32>, params: SamplerParams,
     let turn_start = st.tok.token_id("<|im_start|>").and_then(|im| prompt.iter().rposition(|&t| t == im));
     let stats: StatsSlot = Default::default();
     let job = Job { prompt, params, max_tokens, stop_ids: st.eos_ids.clone(), turn_start, out: tx, stats: stats.clone(),
-                    constraint: std::sync::Mutex::new(constraint), n_probs, probs: Default::default() };
+                    constraint: std::sync::Mutex::new(constraint), n_probs, probs: Default::default(), progress: None };
     let probs = job.probs.clone();
     st.jobs.lock().unwrap().send(job).map_err(|_| err(StatusCode::SERVICE_UNAVAILABLE, "engine worker stopped"))?;
     Ok((rx, stats, probs))
@@ -784,7 +793,7 @@ mod tests {
         let mut b = Count { toks: vec![], vocab: 100 };
         let greedy = SamplerParams { temperature: 0.0, ..Default::default() };
         let (tx, mut rx) = tmpsc::unbounded_channel();
-        let job = Job { prompt: vec![1, 2, 3], params: greedy.clone(), max_tokens: 10, stop_ids: vec![7], turn_start: None, out: tx, stats: Default::default(), constraint: Default::default(), n_probs: 0, probs: Default::default() };
+        let job = Job { prompt: vec![1, 2, 3], params: greedy.clone(), max_tokens: 10, stop_ids: vec![7], turn_start: None, out: tx, stats: Default::default(), constraint: Default::default(), n_probs: 0, probs: Default::default(), progress: None };
         let s = run_job(&mut b, &job).unwrap();
         let mut got = vec![];
         while let Ok(Ok(t)) = rx.try_recv() {
@@ -794,7 +803,7 @@ mod tests {
         assert_eq!(s.reused_tokens, 0);
         // Next prompt extends what was consumed (1,2,3 + generated 4,5,6 stepped): reuse it.
         let (tx, _rx) = tmpsc::unbounded_channel();
-        let job = Job { prompt: vec![1, 2, 3, 4, 5, 6, 50], params: greedy, max_tokens: 2, stop_ids: vec![], turn_start: None, out: tx, stats: Default::default(), constraint: Default::default(), n_probs: 0, probs: Default::default() };
+        let job = Job { prompt: vec![1, 2, 3, 4, 5, 6, 50], params: greedy, max_tokens: 2, stop_ids: vec![], turn_start: None, out: tx, stats: Default::default(), constraint: Default::default(), n_probs: 0, probs: Default::default(), progress: None };
         let s = run_job(&mut b, &job).unwrap();
         assert_eq!(s.reused_tokens, 6);
     }

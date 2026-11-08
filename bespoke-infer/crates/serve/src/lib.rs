@@ -8,6 +8,7 @@ pub mod prompt_cache;
 pub mod request;
 pub mod sampler;
 pub mod server;
+pub mod strata;
 pub mod text;
 
 /// What the server needs from an inference engine: one sequence, token by token (M0).
