@@ -175,8 +175,11 @@ impl ExpertStore {
 /// token). Scores are kept in a time-invariant unit (a use at token t adds 0.98^-t), so the eviction order never
 /// changes as time passes and the minimum is found in O(log n).
 pub(crate) struct ExpertCache {
-    pub(crate) _pool: CudaSlice<u8>,
-    pub pool_dev: u64,
+    /// Base slots live in chunks of `per_chunk` slots (BESPOKE_CACHE_CHUNK, default 128 ≈ 300 MB), so a long prefill
+    /// or a growing KV cache can take whole chunks back (`release_chunks`) and the cache regrows afterwards
+    /// (`restore_chunks`). A released chunk's slots are neither free nor mapped.
+    pub(crate) chunks: Vec<Option<CudaSlice<u8>>>,
+    pub(crate) per_chunk: usize,
     pub(crate) slot_bytes: usize,
     /// Slot -> device address (base pool, then the elastic pool), mirrored on the device for the kernels.
     pub(crate) slot_host: Vec<u64>,
@@ -218,15 +221,23 @@ impl ExpertCache {
         use cudarc::driver::DevicePtr;
         let slots = budget / slot_bytes;
         ensure!(slots > 32, "expert cache budget too small: {slots} slots");
-        let pool = gpu.stream.alloc_zeros::<u8>(slots * slot_bytes)?;
-        let pool_dev = pool.device_ptr(&gpu.stream).0;
+        let per_chunk: usize = std::env::var("BESPOKE_CACHE_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(128).max(1);
+        let mut chunks = vec![];
         // Room for up to 4,096 elastic slots in the address table.
-        let mut slot_host: Vec<u64> = (0..slots).map(|i| pool_dev + (i * slot_bytes) as u64).collect();
-        slot_host.resize(slots + 4096, 0);
+        let mut slot_host: Vec<u64> = vec![0; slots + 4096];
+        for c in 0..slots.div_ceil(per_chunk) {
+            let n = per_chunk.min(slots - c * per_chunk);
+            let buf = gpu.stream.alloc_zeros::<u8>(n * slot_bytes)?;
+            let base = buf.device_ptr(&gpu.stream).0;
+            for i in 0..n {
+                slot_host[c * per_chunk + i] = base + (i * slot_bytes) as u64;
+            }
+            chunks.push(Some(buf));
+        }
         let slot_tab = gpu.stream.clone_htod(&slot_host)?;
         Ok(ExpertCache {
-            _pool: pool,
-            pool_dev,
+            chunks,
+            per_chunk,
             slot_bytes,
             slot_host,
             slot_tab,
@@ -289,6 +300,82 @@ impl ExpertCache {
 
     pub(crate) fn give_back(&mut self, slots: &[usize]) {
         self.free.extend_from_slice(slots);
+    }
+
+    /// Base slots currently backed by memory.
+    pub(crate) fn base_present(&self) -> usize {
+        self.chunks.iter().enumerate().filter(|(_, c)| c.is_some()).map(|(c, _)| self.per_chunk.min(self.n_base - c * self.per_chunk)).sum()
+    }
+
+    /// Free whole base chunks until `want` bytes are released or only `floor` base slots remain: the chunks whose
+    /// residents have the lowest total score go first; their residents are evicted (scores kept in the history).
+    /// Returns the bytes released. Call with no copies in flight into these slots (the caller synchronizes).
+    pub(crate) fn release_chunks(&mut self, gpu: &Gpu, want: usize, floor: usize, resid: &mut [i32], n_exp: usize) -> Result<usize> {
+        let mut score = vec![0f64; self.chunks.len()];
+        for (_, &(slot, sc)) in self.map.iter() {
+            if slot < self.n_base {
+                score[slot / self.per_chunk] += sc;
+            }
+        }
+        let mut order: Vec<usize> = (0..self.chunks.len()).filter(|&c| self.chunks[c].is_some()).collect();
+        order.sort_by(|&a, &b| score[a].total_cmp(&score[b]));
+        let mut released = 0usize;
+        for c in order {
+            let n = self.per_chunk.min(self.n_base - c * self.per_chunk);
+            if released >= want || self.base_present().saturating_sub(n) < floor {
+                break;
+            }
+            let (lo, hi) = (c * self.per_chunk, c * self.per_chunk + n);
+            let gone: Vec<((usize, usize), (usize, f64))> =
+                self.map.iter().filter(|(_, v)| v.0 >= lo && v.0 < hi).map(|(k, v)| (*k, *v)).collect();
+            for (key, (_, sc)) in gone {
+                self.map.remove(&key);
+                self.order.remove(&(OrdF64(sc), key));
+                self.hist.insert(key, sc);
+                resid[key.0 * n_exp + key.1] = -1;
+            }
+            self.free.retain(|&s| s < lo || s >= hi);
+            for s in lo..hi {
+                self.slot_host[s] = 0;
+            }
+            self.chunks[c] = None;
+            released += n * self.slot_bytes;
+        }
+        if released > 0 {
+            gpu.stream.synchronize()?;
+            gpu.stream.memcpy_htod(&self.slot_host, &mut self.slot_tab)?;
+            gpu.stream.synchronize()?;
+        }
+        Ok(released)
+    }
+
+    /// Re-allocate released base chunks while at least `keep_free` bytes of VRAM stay free; their slots come back
+    /// empty. Returns the slots restored.
+    pub(crate) fn restore_chunks(&mut self, gpu: &Gpu, keep_free: usize) -> Result<usize> {
+        use cudarc::driver::DevicePtr;
+        let mut restored = 0usize;
+        for c in 0..self.chunks.len() {
+            if self.chunks[c].is_some() {
+                continue;
+            }
+            let n = self.per_chunk.min(self.n_base - c * self.per_chunk);
+            let (free, _) = cudarc::driver::result::mem_get_info()?;
+            if free < keep_free + n * self.slot_bytes {
+                break;
+            }
+            let Ok(buf) = gpu.stream.alloc_zeros::<u8>(n * self.slot_bytes) else { break };
+            let base = buf.device_ptr(&gpu.stream).0;
+            for i in 0..n {
+                self.slot_host[c * self.per_chunk + i] = base + (i * self.slot_bytes) as u64;
+                self.free.push(c * self.per_chunk + i);
+            }
+            self.chunks[c] = Some(buf);
+            restored += n;
+        }
+        if restored > 0 {
+            gpu.stream.memcpy_htod(&self.slot_host, &mut self.slot_tab)?;
+        }
+        Ok(restored)
     }
 
     fn shrink(&mut self, gpu: &Gpu, resid: &mut [i32], n_exp: usize) -> Result<()> {
@@ -735,6 +822,22 @@ impl<'a> Engine<'a> {
         self.elastic_shrink()?;
         let s = self.gpu.stream.clone();
         let (old, kvp, ihd) = (self.kv_cap, c.num_key_value_heads * c.head_dim, c.indexer_head_dim);
+        // The new buffers sit beside the old ones while copying: free expert-cache chunks if VRAM is short (cuda LOG
+        // L-041). The cache keeps at least a quarter of its base slots.
+        {
+            let kv_layers = self.layers.iter().filter(|st| st.kcache.is_some()).count();
+            let per_pos = kv_layers * (2 * kvp * 2 + ihd * 4 + ihd * 4 / ratio + 4);
+            let want = new_cap * per_pos + (768 << 20);
+            s.synchronize()?;
+            let (free, _) = cudarc::driver::result::mem_get_info()?;
+            if free < want {
+                let n_exp = self.cfg.num_experts;
+                let floor = self.cache.n_base / 4;
+                let got = self.cache.release_chunks(self.gpu, want - free, floor, &mut self.resid_host, n_exp)?;
+                s.memcpy_htod(&self.resid_host, &mut self.resid_dev)?;
+                eprintln!("[kv] released {} MiB of expert cache for KV growth to {new_cap}", got >> 20);
+            }
+        }
         fn grow<T: cudarc::driver::DeviceRepr + cudarc::driver::ValidAsZeroBits>(
             s: &Arc<cudarc::driver::CudaStream>, b: &mut Option<CudaSlice<T>>, old_n: usize, new_n: usize,
         ) -> Result<()> {

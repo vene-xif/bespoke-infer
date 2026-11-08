@@ -400,6 +400,15 @@ impl<'a> Engine<'a> {
         let t1 = std::time::Instant::now();
         let r = self.prefill_impl_inner(tokens, ngram_ids, all);
         let t2 = std::time::Instant::now();
+        // Chunks a long prompt borrowed come back (empty) while the startup margin stays free (cuda LOG L-041).
+        if self.cache.base_present() < self.cache.n_base {
+            self.gpu.stream.synchronize()?;
+            let margin = std::env::var("BESPOKE_MARGIN_MIB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1536) << 20;
+            let n = self.cache.restore_chunks(self.gpu, margin)?;
+            if tm && n > 0 {
+                eprintln!("[prefill] restored {n} expert-cache slots");
+            }
+        }
         self.elastic_grow()?;
         if tm {
             eprintln!("[prefill {}] elastic shrink {:.0} ms, passes {:.0} ms, elastic grow {:.0} ms", tokens.len(),
@@ -437,7 +446,21 @@ impl<'a> Engine<'a> {
                     }
                 }
             }
-            let fit = (free + spare).saturating_sub(600 << 20) / (80 << 10);
+            let mut fit = (free + spare).saturating_sub(600 << 20) / (80 << 10);
+            // A long prompt borrows expert-cache chunks for bigger passes (each pass streams every non-resident
+            // expert once, ~1 s): down to half the base slots (cuda LOG L-041). BESPOKE_PF_BORROW=0 turns it off.
+            let desired = pass.min(tokens.len());
+            if fit < desired && std::env::var("BESPOKE_PF_BORROW").as_deref() != Ok("0") {
+                let n_exp = self.cfg.num_experts;
+                let floor = self.cache.n_base / 2;
+                self.gpu.stream.synchronize()?;
+                let got = self.cache.release_chunks(self.gpu, (desired - fit) * (80 << 10), floor, &mut self.resid_host, n_exp)?;
+                self.gpu.stream.memcpy_htod(&self.resid_host, &mut self.resid_dev)?;
+                fit += got / (80 << 10);
+                if std::env::var("BESPOKE_PF_TIME").is_ok() {
+                    eprintln!("[prefill {}] borrowed {} MiB of expert cache: pass {} tokens", tokens.len(), got >> 20, fit.min(desired));
+                }
+            }
             pass = pass.min(fit.max(1024));
         }
         if pass > 0 {
