@@ -861,3 +861,26 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   36.3 / 36.6. Smaller vocabularies lose acceptance faster than they save head time. Reverted.
 - **Note:** full-vocabulary acceptance on this case is now 0.79 (was 0.71): L-052 changed prefill rounding, so the
   generated text differs — compare speculative runs only within one session.
+
+## L-055 · Single-pass prefill with mid-pass checkpoints — REJECTED (no gain); prefill depends on pass length
+
+- **Date:** 2026-11-09
+- **Motivation:** the server prefills in segments to take state checkpoints at the previous / last turn starts; each
+  big segment is its own pass and re-streams every non-resident expert (W1 case 8,797 tokens: 3,693 + 5,097).
+- **Tried:** `Engine::prefill_ckpt` + `Backend::prefill_ckpt`: `conv4_seq` / `gdn_seq2` / `ple_conv_seq` write their
+  state when the scan crosses a checkpoint row (first into VRAM shadows, then straight into mapped pinned snapshot
+  slots), the server prefills once. Verified with a `gpu-ckpt-check` tool: a checkpoint at the end of the prompt is
+  byte-identical to the final state; an interior one is far closer to a segmented snapshot at the same position
+  (relative L2 0.19) than at ±1 (0.70 / 0.68), so indexing was right.
+- **Result (W1, 3 cases, same build, feature off vs on):** 4.98 / 6.19 / 5.06 s vs 5.28 / 6.14 / 5.17 s. No gain even
+  where a whole pass is removed: at 7–9k tokens the extra expert streaming hides behind compute (prefill is
+  compute-bound there, L-050). The on-path is slightly slower (strided state stores; with VRAM shadows the pool
+  shrank). Reverted (code, server change and tool).
+- **Finding (kept):** prefill output depends on the pass length beyond rounding noise: logits of positions < 2,000 from
+  a 2,000-token pass vs a 4,097-token pass differ by mean KL 0.034 (worst 4.6), none identical; same pass length is
+  bit-reproducible. With L-048's FMA side finding (KL 0.049 from rotation rounding) this says prefill numerics amplify
+  small rounding differences strongly. Quality is not worse than the decode path (code_4097 vs BF16: decode 0.177,
+  prefill 0.161). Worth understanding (which op makes per-row results depend on T: dense k-splits follow the block
+  count; MoE chunking) — a deterministic-per-row prefill would make checkpoints and caching exact.
+- **Reopen if:** prompts long enough that streaming isn't hidden (multi-pass at 16k+), or a W1-like workload where
+  segmentation costs measurably.
