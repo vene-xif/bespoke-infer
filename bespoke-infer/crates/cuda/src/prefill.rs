@@ -19,6 +19,8 @@ pub struct PrefillKernels {
     dense2: CudaFunction,
     gdn2: CudaFunction,
     attn2: CudaFunction,
+    /// Tiled tensor-core attention (cuda LOG L-052): BESPOKE_PF_ATTN=tile (opt-in until measured).
+    attn_tile: Option<CudaFunction>,
     gdn_norm: CudaFunction,
     dense_reduce: CudaFunction,
     hc_mix: CudaFunction,
@@ -90,6 +92,7 @@ impl PrefillKernels {
             dense2: f("dense_gemm2")?,
             gdn2: f("gdn_seq2")?,
             attn2: f(if std::env::var("BESPOKE_PF_ATTN").as_deref() == Ok("2") { "attn_rows2" } else { "attn_rows3" })?,
+            attn_tile: if std::env::var("BESPOKE_PF_ATTN").as_deref() == Ok("tile") { Some(f("attn_tile")?) } else { None },
             gdn_norm: f("gdn_norm_rows")?,
             dense_reduce: f("dense_reduce")?,
             hc_mix: f("hc_mix_rows")?,
@@ -1405,6 +1408,14 @@ impl<'a> Engine<'a> {
                 unsafe { b.launch(g2(t, 1, 1024, 0))? };
             }
             let st = &self.layers[l];
+            if let (Some(k), true) = (pk.attn_tile.as_ref(), nh == 12 * nkv && hd == 256) {
+                let ti = t as i32;
+                let mut b = s.launch_builder(k);
+                b.arg(&q).arg(&gate).arg(st.kcache.as_ref().unwrap()).arg(st.vcache.as_ref().unwrap()).arg(&sel).arg(&ssi).arg(&n_sel)
+                    .arg(&mut att).arg(&ti).arg(&nhi).arg(&nkvi).arg(&p0i).arg(&scale);
+                unsafe { b.launch(g2(t.div_ceil(4), nkv, 256, 0))? };
+                return self.exl3_rows(&format!("{p}.o_proj"), &att, t);
+            }
             let old = std::env::var("BESPOKE_PF_ATTN").as_deref() == Ok("1");
             let mut b = s.launch_builder(if old { &pk.attn } else { &pk.attn2 });
             b.arg(&q).arg(&gate).arg(st.kcache.as_ref().unwrap()).arg(st.vcache.as_ref().unwrap()).arg(&sel).arg(&ssi).arg(&n_sel)
@@ -1412,6 +1423,14 @@ impl<'a> Engine<'a> {
             unsafe { b.launch(if old { g2(nh, t, hd as u32, 0) } else { g2(t, nkv, 256, 0) })? };
         } else {
             let st = &self.layers[l];
+            if let (Some(k), true) = (pk.attn_tile.as_ref(), nh == 12 * nkv && hd == 256) {
+                let ti = t as i32;
+                let mut b = s.launch_builder(k);
+                b.arg(&q).arg(&gate).arg(st.kcache.as_ref().unwrap()).arg(st.vcache.as_ref().unwrap()).arg(&null).arg(&ssi).arg(&null)
+                    .arg(&mut att).arg(&ti).arg(&nhi).arg(&nkvi).arg(&p0i).arg(&scale);
+                unsafe { b.launch(g2(t.div_ceil(4), nkv, 256, 0))? };
+                return self.exl3_rows(&format!("{p}.o_proj"), &att, t);
+            }
             let old = std::env::var("BESPOKE_PF_ATTN").as_deref() == Ok("1");
             let mut b = s.launch_builder(if old { &pk.attn } else { &pk.attn2 });
             b.arg(&q).arg(&gate).arg(st.kcache.as_ref().unwrap()).arg(st.vcache.as_ref().unwrap()).arg(&null).arg(&ssi).arg(&null)
