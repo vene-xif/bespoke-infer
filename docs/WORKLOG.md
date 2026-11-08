@@ -154,3 +154,20 @@ Entry template:
   happened again on cherry, exit 144): use script files (`scratchpad/pi_task.sh`, VENE `scratch/kill_matching.sh`).
 - State: Bespoke HTTP server running on VENE 8095 (barbara paths, ctx 65536).
 - Next: Phase 2 (2.1 depth sweep benchmark).
+
+## 2.1 (in progress) · Depth sweep · 2026-11-08
+- Done: `bespoke-infer/tools/depth_sweep.py` (prepare from the owner's W5 material with the model tokenizer; single
+  prompts at 8k/16k/32k/60k cut from different documents or document ends so no prompt prefixes another; append
+  cases = base conversation 8k/32k + one new turn of 512/2,048 tokens). Manifest on VENE:
+  `scratch/inputs/depth-sweep.json` (12 cases). Run: `python3 bespoke-infer/tools/depth_sweep.py run --url
+  http://localhost:PORT --manifest scratch/inputs/depth-sweep.json --out scratch/depth-<engine>.jsonl`.
+- Measured (Bespoke, ctx 98304, before the fix below): 8k 1,107 t/s; 16k **735 t/s** (8 passes of 2,140 tokens:
+  free VRAM after KV growth fit only ~2k tokens of activations, and each pass re-streams the non-resident experts,
+  ~1 s); 32k → CUDA out of memory (KV doubling to 64k cells had no room).
+- Strata's baseline notes (`backends-ab/STRATA-BASELINE.md`): W5 32k ~1,504 t/s, 64k ~1,857 t/s; W3 turn-0 at an
+  8k start ~1,935–1,998 t/s (the owner's "~2,000 at depth"). Strata keeps 32k KV cells in VRAM and streams the rest
+  from pinned RAM; seeds residency from an expert profile; warns its own n-gram reads are slow (8,183 rows/s direct).
+  Strata's official-model config took ~13 min to start (83 GB read through ntfs-3g).
+- Fix in progress (cuda LOG L-041): expert cache base pool split into 128-slot chunks; a long prefill releases the
+  coldest chunks (floor: half the base slots) for passes up to 16,384 tokens; KV growth releases chunks instead of
+  failing (floor: a quarter); released chunks come back empty after the prefill while 1.5 GB stays free.
