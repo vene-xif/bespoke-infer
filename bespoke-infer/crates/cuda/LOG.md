@@ -813,3 +813,13 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   hiding than the halved decode saves. Prefill GEMMs are not decode-bound like decode GEMVs. Both reverted.
 - **Reopen if:** (2) with a different split (e.g. 2 warps per 16-column tile sharing the decode through shared
   memory, keeping 64-row accumulators per warp).
+
+## L-051 · dense_gemm3 128-token tiles — REJECTED
+
+- **Date:** 2026-11-08
+- **Tried:** f16 dense prefill GEMM with 128-token blocks (weights re-read half as often), same k partitioning;
+  byte-identical logits. c8k prefill, interleaved: 64-token 5,733 / 5,535 / 5,569 / 5,580 ms vs 128-token 5,615 /
+  5,711 / 5,646 / 5,678 ms (median +1.5 %). Weight re-reads are served by L2; the limiter is elsewhere (occupancy /
+  latency) and can't be seen without ncu (admin-only on VENE). Reverted.
+- **Note:** three bit-identical tiling changes (L-050, L-051) didn't pay; next prefill work targets attention, whose
+  K / V traffic (~412 GB per 8k prefill at ~480 GB/s) follows from its one-block-per-query structure (WORKPLAN 2.19).
