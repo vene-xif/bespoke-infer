@@ -160,7 +160,9 @@ Order (biggest first, each: roofline % before / after, identity check, KL when n
 - [ ] **2.13 Attention core at depth** (4.2 ms at 4k; grows with depth).
 - [ ] **2.14 Small-kernel overhead** (routing, descriptors, setup, 2.7 ms): fuse / graph.
 - [ ] **2.15 Drafter wall time** (5.2 ms wall vs ~1.3 GPU: host sync between MTP calls).
-- [ ] 3.6b CPU tier serving A/B (v0g30-full, 26 GB fits beside the 51 GB store; RAM fix only for wider tiers) — after
+- [ ] **2.18 Prefill rotations** (105 µs of ~590 µs kernel time per token at 4k): fuse expert (and dense) Hadamard
+  input / output rotations into the EXL3 GEMMs; then the streaming-stall share at 16k.
+- [-] 3.6b CPU tier serving A/B — REJECTED on VENE (slower: DDR4 shared with PCIe staging; WORKLOG) (v0g30-full, 26 GB fits beside the 51 GB store; RAM fix only for wider tiers) — after
   2.10, since misses are mostly hidden behind compute today.
 
 ## Phase 3: quant kit (reusable tool) and tiers

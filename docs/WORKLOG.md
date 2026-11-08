@@ -500,3 +500,14 @@ Entry template:
   shortening rounds trades tokens for time 1:1. The gap to Strata is the per-token pass cost under this quant
   (EXL3 trellis decode ~6 int ops per weight vs Strata's IQ3_S + q8 activations through dp4a-style MMVQ), plus its
   smaller dense layers (more VRAM for experts).
+
+## Prefill breakdown (4k code prompt) · 2026-11-08 night
+- nsys kernel sums for one prefill of code_4097 (`gpu-spec-eval --n 4`, `BESPOKE_PF_TIME=1`; run did 2 prefills):
+  wall 3.75 s (~1,090 t/s; mixers 2,350 ms + MoE 1,295 ms), kernels ~2.4 s. Per token (µs): dense EXL3 GEMM
+  (`exl3_gemm2`) 107, **rotations 105** (expert `rot_rows_in_g` / `rot_rows_out_g` 75, dense `rot_rows_in` / `out` 31),
+  expert EXL3 GEMM (`exl3_gemm2_grouped`) 98, attention (`attn_rows3`) 88, f16 `dense_gemm3` 65, `gdn_seq2` 38,
+  norms / combine / HC / misc ~80. ~1.35 s per prompt is stall (MoE phase waiting on expert streaming: ~40 GB of
+  non-resident experts per pass at ~27.7 GB/s).
+- Strata (its log): prefill 1,573–2,040 t/s at 8k–60k; ours ~1,020–1,270 flat. Target rows need ~1.5–2×.
+- Next (new WORKPLAN 2.18): fuse the expert input / output Hadamard rotations into the grouped EXL3 GEMM (operand
+  load / epilogue), then measure stall share at 16k (pass length vs streaming).
