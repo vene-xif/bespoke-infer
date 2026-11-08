@@ -198,6 +198,11 @@ quant kit) continue only as unattended long jobs until the port.
 - [x] **S.3 `core generate`**: decode with KV + recurrent state, CPU sampling; greedy matches `continuations.json`.
 - [x] **S.4 `core serve`**: contract endpoint (`/v1/chat/completions`, `/health`, `/capabilities`), chat template in
   the SDK; curl + Pi.
+- [ ] **S.6 Recipe tooling (PLAYBOOK v2):** reference-set generator v2 (logits + per-layer hidden + rendered prompts /
+  token ids + continuations in one run); `bespoke-sdk-bench` standard bench (prefill / decode at 2k, 8k, target; TTFT;
+  % of roofline); machine profile tool (measured GPU / PCIe / CPU bandwidth and compute, device facts →
+  `machines/<name>.toml`); decisions sheet template (`decisions.toml`, defaults: quality-first, Q4-class weights, 64k
+  context, Q8 KV); pinned Pi gate (pinned Pi version, fixed multi-turn tool task, pass criteria, runner script).
 - [ ] **S.5 Shell v0** speaking to the skeleton core; then Sage as the second core (MoE + expert offload).
 
 ## Phase C: cherry MVP (owner, 2026-11-08; details docs/MVP.md "Cherry")
