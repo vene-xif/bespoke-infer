@@ -750,6 +750,11 @@ fn main() -> Result<()> {
                 if let Some(p) = eng.prof.as_mut() {
                     p.clear();
                 }
+                // BESPOKE_CUPROF=1: profiler capture range = the measured speculative loop (nsys --capture-range=cudaProfilerApi).
+                let cuprof = pass == 1 && ci == 0 && std::env::var("BESPOKE_CUPROF").is_ok();
+                if cuprof {
+                    bespoke_cuda::profiler(true);
+                }
                 let t1 = std::time::Instant::now();
                 while out.len() < n {
                     rounds += 1;
@@ -802,6 +807,9 @@ fn main() -> Result<()> {
                 }
                 out.truncate(n);
                 let t_spec = t1.elapsed().as_secs_f64();
+                if cuprof {
+                    bespoke_cuda::profiler(false);
+                }
                 eng.prof_flush()?;
                 if pass == 1 {
                     if let Some(p) = &eng.prof {
