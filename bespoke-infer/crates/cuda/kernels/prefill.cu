@@ -356,11 +356,26 @@ extern "C" __global__ void gdn_seq(const float* __restrict__ conv, int conv_stri
 
 // ------------------------------------------------------------------------------------------------ attention prefill
 
+// RoPE angles once per row instead of per (row, head) in double precision (cuda LOG L-056): cs[(t * rot/2 + i) * 2] =
+// cos, + 1 = sin of pos / theta^(2i / rot), pos = p0 + t — the same double expression attn_prep_rows uses, so its
+// outputs are bit-identical. grid ceil(T * rot/2 / 256), 256 threads.
+extern "C" __global__ void rope_cs_rows(float* __restrict__ cs, int T, int p0, int rot, float theta)
+{
+    int half_r = rot / 2;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= T * half_r) return;
+    int t = idx / half_r, i = idx % half_r, pos = p0 + t;
+    double ang = pos / pow((double) theta, (double) (2 * i) / rot);
+    cs[idx * 2] = (float) cos(ang);
+    cs[idx * 2 + 1] = (float) sin(ang);
+}
+
 // Per token row t (position p0 + t): q / gate / k / v prep exactly as attn_prep. grid (nh + nkv, T), hd threads.
+// cs_tab: angles from rope_cs_rows (null: computed here, the original path).
 extern "C" __global__ void attn_prep_rows(const float* __restrict__ q_raw, const float* __restrict__ k_raw, const float* __restrict__ v_raw,
                                           const void* __restrict__ qn_w, const void* __restrict__ kn_w, int wtype,
                                           float* __restrict__ q, float* __restrict__ gate, half* __restrict__ kcache, half* __restrict__ vcache,
-                                          int nh, int nkv, int hd, int rot, int p0, float theta, float eps)
+                                          int nh, int nkv, int hd, int rot, int p0, float theta, float eps, const float* __restrict__ cs_tab)
 {
     __shared__ float s[256];
     __shared__ float red[8];
@@ -381,8 +396,13 @@ extern "C" __global__ void attn_prep_rows(const float* __restrict__ q_raw, const
     if (d < rot)
     {
         int i = d < half_r ? d : d - half_r;
-        double ang = pos / pow((double) theta, (double) (2 * i) / rot);
-        float sn = (float) sin(ang), cs = (float) cos(ang);
+        float sn, cs;
+        if (cs_tab) { cs = cs_tab[((size_t) t * half_r + i) * 2]; sn = cs_tab[((size_t) t * half_r + i) * 2 + 1]; }
+        else
+        {
+            double ang = pos / pow((double) theta, (double) (2 * i) / rot);
+            sn = (float) sin(ang); cs = (float) cos(ang);
+        }
         x = d < half_r ? s[d] * cs - s[d + half_r] * sn : s[d] * cs + s[d - half_r] * sn;
     }
     if (is_q)

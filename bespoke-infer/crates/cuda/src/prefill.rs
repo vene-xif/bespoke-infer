@@ -29,6 +29,8 @@ pub struct PrefillKernels {
     conv4: CudaFunction,
     gdn: CudaFunction,
     attn_prep: CudaFunction,
+    /// RoPE angle table per row (cuda LOG L-056); unused with BESPOKE_PF_ROPE_TAB=0.
+    rope_cs: CudaFunction,
     attn: CudaFunction,
     qsa_rows: CudaFunction,
     qsa_blocks: CudaFunction,
@@ -102,6 +104,7 @@ impl PrefillKernels {
             conv4: f("conv4_seq")?,
             gdn,
             attn_prep: f("attn_prep_rows")?,
+            rope_cs: f("rope_cs_rows")?,
             attn: f("attn_rows")?,
             qsa_rows: f("qsa_rows")?,
             qsa_blocks: f("qsa_blocks")?,
@@ -1355,11 +1358,28 @@ impl<'a> Engine<'a> {
         let kn = dget(&self.dense, &format!("{p}.k_norm.weight"))?;
         let (nhi, nkvi, hdi, p0i) = (nh as i32, nkv as i32, hd as i32, p0 as i32);
         {
+            // RoPE angles once per row (bit-identical; the per-element double pow / sin / cos cost ~10 ms per layer at 8k).
+            let cs_tab = if std::env::var("BESPOKE_PF_ROPE_TAB").as_deref() != Ok("0") {
+                let half_r = (rot / 2) as usize;
+                let mut tab = tmp::<f32>(&s, (t * half_r * 2).max(1))?;
+                let ti = t as i32;
+                let mut b = s.launch_builder(&pk.rope_cs);
+                b.arg(&mut tab).arg(&ti).arg(&p0i).arg(&rot).arg(&theta);
+                unsafe { b.launch(flat(t * half_r))? };
+                Some(tab)
+            } else {
+                None
+            };
+            let null: u64 = 0;
             let st = &mut self.layers[l];
             let mut b = s.launch_builder(&pk.attn_prep);
             b.arg(&q_raw).arg(&k_raw).arg(&v_raw).arg(&qn.data).arg(&kn.data).arg(&qn.wtype).arg(&mut q).arg(&mut gate)
                 .arg(st.kcache.as_mut().unwrap()).arg(st.vcache.as_mut().unwrap()).arg(&nhi).arg(&nkvi).arg(&hdi).arg(&rot).arg(&p0i)
                 .arg(&theta).arg(&eps);
+            match cs_tab.as_ref() {
+                Some(tab) => b.arg(tab),
+                None => b.arg(&null),
+            };
             unsafe { b.launch(g2(nh + nkv, t, hd as u32, 0))? };
         }
         // Indexer: raw keys + queries for the rows, block keys for blocks completed in this ubatch.
