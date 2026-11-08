@@ -671,6 +671,9 @@ pub struct Engine<'a> {
     /// BESPOKE_STATS=1: calibration statistics from prefill (WORKPLAN 3.4): per (layer, expert) sums of squares of the
     /// gate/up input features [L][E][H], of the down input features [L][E][I], and routed row counts [L][E].
     pub stats: Option<(CudaSlice<f32>, CudaSlice<f32>, Vec<u64>)>,
+    /// BESPOKE_HESS=1 (with stats): pooled per-layer Hessians: gate/up input X^T X [L][H][H] over the layer's MoE input
+    /// rows (each token once), down input [L][I][I] over routed SwiGLU rows, and token rows per layer (cuda LOG L-047).
+    pub hess: Option<(CudaSlice<f32>, CudaSlice<f32>, Vec<u64>)>,
     /// BESPOKE_CPU_TIER=<dir of L*.q4l>: non-resident experts listed there are computed on the CPU in single-row
     /// decode (WORKPLAN 3.6b, cuda LOG L-046). BESPOKE_CPU_THREADS (default 6).
     pub(crate) cpu_tier: Option<crate::cpu_tier::CpuTier>,
@@ -925,6 +928,11 @@ impl<'a> Engine<'a> {
         let j = serde_json::json!({"layers": c.num_hidden_layers, "experts": c.num_experts, "hidden": c.hidden_size,
             "inter": c.moe_intermediate_size, "counts": cnt});
         std::fs::write(dir.join("counts.json"), serde_json::to_vec(&j)?)?;
+        if let Some((hg, hd, rows)) = self.hess.as_ref() {
+            std::fs::write(dir.join("hess_gu.f32"), to_bytes(s.clone_dtoh(hg)?))?;
+            std::fs::write(dir.join("hess_dn.f32"), to_bytes(s.clone_dtoh(hd)?))?;
+            std::fs::write(dir.join("hess_rows.json"), serde_json::to_vec(rows)?)?;
+        }
         Ok(())
     }
 
@@ -1447,6 +1455,12 @@ impl<'a> Engine<'a> {
             route_all,
             rec_all,
             route_rows: 1,
+            hess: if std::env::var("BESPOKE_HESS").as_deref() == Ok("1") {
+                let (nl, h, i) = (cfg.num_hidden_layers, cfg.hidden_size, cfg.moe_intermediate_size);
+                Some((s.alloc_zeros::<f32>(nl * h * h)?, s.alloc_zeros::<f32>(nl * i * i)?, vec![0u64; nl]))
+            } else {
+                None
+            },
             cpu_tier: match std::env::var("BESPOKE_CPU_TIER") {
                 Ok(dir) if !dir.is_empty() => Some(crate::cpu_tier::CpuTier::open(
                     &gpu.stream, std::path::Path::new(&dir), n_layers_x(ck, &cfg), cfg.num_hidden_layers, cfg.num_experts,

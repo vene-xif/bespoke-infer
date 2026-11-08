@@ -1275,3 +1275,30 @@ extern "C" __global__ void moe_stats_sq(const float* __restrict__ x, const int* 
     float v = x[(size_t) src * n + i];
     atomicAdd(&acc[(size_t) eid[dsel[j]] * n + i], v * v);
 }
+
+// Pooled per-layer Hessian (WORKPLAN 3.4, cuda LOG L-047): H += X^T X over rows of x (n columns), H [n][n] f32.
+// 32×32 output tiles, rows streamed through shared memory in steps of 32. grid (n/32, n/32), block (32, 8).
+extern "C" __global__ void hess_accum(const float* __restrict__ x, int rows, int n, float* __restrict__ H)
+{
+    __shared__ float a[32][33], b[32][33];
+    int bi = blockIdx.y * 32, bj = blockIdx.x * 32;
+    int tx = threadIdx.x, ty = threadIdx.y;
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+    for (int r0 = 0; r0 < rows; r0 += 32)
+    {
+        for (int k = ty; k < 32; k += 8)
+        {
+            int r = r0 + k;
+            a[k][tx] = r < rows ? x[(size_t) r * n + bi + tx] : 0.f;
+            b[k][tx] = r < rows ? x[(size_t) r * n + bj + tx] : 0.f;
+        }
+        __syncthreads();
+        for (int k = 0; k < 32; ++k)
+        {
+            float bv = b[k][tx];
+            for (int q = 0; q < 4; ++q) acc[q] += a[k][ty + 8 * q] * bv;
+        }
+        __syncthreads();
+    }
+    for (int q = 0; q < 4; ++q) H[(size_t) (bi + ty + 8 * q) * n + bj + tx] += acc[q];
+}

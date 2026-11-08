@@ -42,6 +42,7 @@ pub struct PrefillKernels {
     combine_chunk: CudaFunction,
     combine_csr: CudaFunction,
     stats_sq: CudaFunction,
+    hess: CudaFunction,
     add_shared: CudaFunction,
     /// EXL3 GEMM v2 (mma, weights decoded into fragments; flashnext module). BESPOKE_PF_GEMM=1: the old one.
     gemm2: Option<CudaFunction>,
@@ -59,6 +60,7 @@ impl PrefillKernels {
         let (combine_chunk, add_shared) = (f("moe_combine_chunk")?, f("moe_add_shared")?);
         let combine_csr = f("moe_combine_csr")?;
         let stats_sq = f("moe_stats_sq")?;
+        let hess = f("hess_accum")?;
         let (gemm2, gemm2_g, dense3) = if std::env::var("BESPOKE_PF_GEMM").as_deref() == Ok("1") {
             (None, None, None)
         } else {
@@ -69,6 +71,7 @@ impl PrefillKernels {
             combine_chunk,
             combine_csr,
             stats_sq,
+            hess,
             add_shared,
             gemm2,
             gemm2_g,
@@ -1438,6 +1441,15 @@ impl<'a> Engine<'a> {
                 cnt[l * c.num_experts + e] += v.len() as u64;
             }
         }
+        if let Some((hg, _, rows_n)) = self.hess.as_mut() {
+            let h = c.hidden_size;
+            let mut hv = hg.slice_mut(l * h * h..(l + 1) * h * h);
+            let (ti, hi) = (t as i32, h as i32);
+            let mut b = s.launch_builder(&pk.hess);
+            b.arg(x).arg(&ti).arg(&hi).arg(&mut hv);
+            unsafe { b.launch(LaunchConfig { grid_dim: ((h / 32) as u32, (h / 32) as u32, 1), block_dim: (32, 8, 1), shared_mem_bytes: 0 })? };
+            rows_n[l] += t as u64;
+        }
         if self.route_trace.is_some() {
             let counts: Vec<u32> = by_e.iter().map(|v| v.len() as u32).collect();
             self.trace(2, l as u8, &counts, true);
@@ -1672,6 +1684,13 @@ impl<'a> Engine<'a> {
                 let mut b = s.launch_builder(&pk.swiglu);
                 b.arg(&ys[0]).arg(&ys[1]).arg(&mut act).arg(&nn);
                 unsafe { b.launch(flat(nn))? };
+            }
+            if let Some((_, hd, _)) = self.hess.as_mut() {
+                let mut hv = hd.slice_mut(l * inter * inter..(l + 1) * inter * inter);
+                let (nai, ii_) = (na as i32, inter as i32);
+                let mut b = s.launch_builder(&pk.hess);
+                b.arg(&act).arg(&nai).arg(&ii_).arg(&mut hv);
+                unsafe { b.launch(LaunchConfig { grid_dim: ((inter / 32) as u32, (inter / 32) as u32, 1), block_dim: (32, 8, 1), shared_mem_bytes: 0 })? };
             }
             if let Some((gu_acc, dn_acc, _)) = self.stats.as_mut() {
                 let (eid, hi_, ii_) = (a(12), h as i32, inter as i32);
