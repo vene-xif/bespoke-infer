@@ -1,6 +1,7 @@
 //! Baseline blocks (DESIGN 1b.3): one method per generic op, shape-configured, recorded into a [`Rec`]. Pointers are
-//! device addresses ([`Slice::addr`] / [`Slice::at`]). Correct before fast: single-row (decode-style) kernels, f32
-//! activations and accumulation, f16 weights and KV. Cores chain these; specialised versions live in cores until
+//! device addresses ([`Slice::addr`] / [`Slice::at`]). Correct before fast: f32 activations and accumulation, f16
+//! weights and KV. Ops take `rows` (tokens processed together: prefill chunks; decode is rows = 1); recurrent ops
+//! (conv, gated delta rule) walk their rows in order. Cores chain these; specialised versions live in cores until
 //! they generalise.
 
 use crate::device::Vk;
@@ -16,7 +17,10 @@ pub struct Blocks {
     gemv: Pipe,
     rope: Pipe,
     kv_store: Pipe,
-    attn_decode: Pipe,
+    attn: Pipe,
+    attn_split: Pipe,
+    attn_combine: Pipe,
+    gemm: Pipe,
     conv_step: Pipe,
     gdn_gates: Pipe,
     gdn_step: Pipe,
@@ -41,7 +45,10 @@ impl Blocks {
             gemv: p("gemv")?,
             rope: p("rope")?,
             kv_store: p("kv_store")?,
-            attn_decode: p("attn_decode")?,
+            attn: p("attn")?,
+            attn_split: p("attn_split")?,
+            attn_combine: p("attn_combine")?,
+            gemm: p("gemm")?,
             conv_step: p("conv_step")?,
             gdn_gates: p("gdn_gates")?,
             gdn_step: p("gdn_step")?,
@@ -50,9 +57,10 @@ impl Blocks {
         })
     }
 
-    /// y[0..dim) = f32(table[token]); table f16 [vocab, dim].
-    pub fn embed(&self, r: &mut Rec, v: &Vk, table: u64, token: u32, y: u64, dim: usize) {
-        r.dispatch(v, &self.embed, &Push::new().ptr(table).ptr(y).i(dim as i32).u(token), groups(dim, 256));
+    /// y[r] = f32(table[tokens[r]]) for r < rows; table f16 [vocab, dim], tokens u32 [rows].
+    #[allow(clippy::too_many_arguments)]
+    pub fn embed(&self, r: &mut Rec, v: &Vk, table: u64, tokens: u64, y: u64, dim: usize, rows: usize) {
+        r.dispatch(v, &self.embed, &Push::new().ptr(table).ptr(tokens).ptr(y).i(dim as i32).i(rows as i32), groups(rows * dim, 256));
     }
 
     /// RMSNorm over `n_groups` groups of `group` elements. `plus1`: weight is 1 + w (zero-centred). `wmod` > 0: w is
@@ -78,55 +86,105 @@ impl Blocks {
         r.dispatch(v, &self.gemv, &Push::new().ptr(w).ptr(x).ptr(y).i(n as i32).i(k as i32).i(accumulate as i32), groups(n, 8));
     }
 
-    /// NeoX RoPE in place on the first `rot` dims of each head; `cs` = [cos; sin] (rot/2 each) for this position.
-    pub fn rope(&self, r: &mut Rec, v: &Vk, x: u64, cs: u64, heads: usize, head_dim: usize, rot: usize) {
-        let push = Push::new().ptr(x).ptr(cs).i(heads as i32).i(head_dim as i32).i(rot as i32);
-        r.dispatch(v, &self.rope, &push, groups(heads * rot / 2, 256));
+    /// Y[t, :] (+)= W . X[t, :] for t < rows; W f16 row-major [n, k], X [rows, k], Y [rows, n].
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm(&self, r: &mut Rec, v: &Vk, w: u64, x: u64, y: u64, n: usize, k: usize, rows: usize, accumulate: bool) {
+        let push = Push::new().ptr(w).ptr(x).ptr(y).i(n as i32).i(k as i32).i(rows as i32).i(accumulate as i32);
+        r.dispatch(v, &self.gemm, &push, (n.div_ceil(8) as u32, rows.div_ceil(16) as u32, 1));
     }
 
-    /// Store K, V (f32 [kv_heads, head_dim]) at `pos` into f16 caches [kv_heads, ctx, head_dim].
+    /// Matrix product picking the kernel by row count (gemv for one row).
     #[allow(clippy::too_many_arguments)]
-    pub fn kv_store(&self, r: &mut Rec, v: &Vk, k: u64, val: u64, kc: u64, vc: u64, kv_heads: usize, head_dim: usize, ctx: usize, pos: usize) {
-        let push = Push::new().ptr(k).ptr(val).ptr(kc).ptr(vc).i(kv_heads as i32).i(head_dim as i32).i(ctx as i32).i(pos as i32);
-        r.dispatch(v, &self.kv_store, &push, groups(kv_heads * head_dim, 256));
+    pub fn matmul(&self, r: &mut Rec, v: &Vk, w: u64, x: u64, y: u64, n: usize, k: usize, rows: usize, accumulate: bool) {
+        if rows == 1 {
+            self.gemv(r, v, w, x, y, n, k, accumulate)
+        } else {
+            self.gemm(r, v, w, x, y, n, k, rows, accumulate)
+        }
     }
 
-    /// Causal single-query GQA attention over positions [0, n_kv); `scores` scratch f32 [heads, ctx].
+    /// NeoX RoPE in place on the first `rot` dims of each head; x [rows, heads, head_dim]; `cs` [rows, rot] = per row
+    /// [cos; sin] (rot/2 each) for that row's position.
     #[allow(clippy::too_many_arguments)]
-    pub fn attn_decode(&self, r: &mut Rec, v: &Vk, q: u64, kc: u64, vc: u64, scores: u64, out: u64, heads: usize, kv_heads: usize, head_dim: usize, ctx: usize, n_kv: usize, scale: f32) {
+    pub fn rope(&self, r: &mut Rec, v: &Vk, x: u64, cs: u64, heads: usize, head_dim: usize, rot: usize, rows: usize) {
+        let push = Push::new().ptr(x).ptr(cs).i(heads as i32).i(head_dim as i32).i(rot as i32).i(rows as i32);
+        r.dispatch(v, &self.rope, &push, groups(rows * heads * rot / 2, 256));
+    }
+
+    /// Store K, V rows (f32 [rows, kv_heads, head_dim]) at positions pos0.. into f16 caches [kv_heads, ctx, head_dim].
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_store(&self, r: &mut Rec, v: &Vk, k: u64, val: u64, kc: u64, vc: u64, kv_heads: usize, head_dim: usize, ctx: usize, pos0: usize, rows: usize) {
+        let push = Push::new().ptr(k).ptr(val).ptr(kc).ptr(vc).i(kv_heads as i32).i(head_dim as i32).i(ctx as i32).i(pos0 as i32).i(rows as i32);
+        r.dispatch(v, &self.kv_store, &push, groups(rows * kv_heads * head_dim, 256));
+    }
+
+    /// Partial-result scratch (f32 elements) `attn` needs for one-row (decode) calls: heads * ceil(ctx/256) * (D + 2).
+    pub fn attn_scratch_elems(heads: usize, head_dim: usize, ctx: usize) -> usize {
+        heads * ctx.div_ceil(256) * (head_dim + 2)
+    }
+
+    /// Causal GQA attention (online softmax): query row r at position pos0 + r attends to [0, pos0 + r].
+    /// q / out f32 [rows, heads, head_dim]; caches f16 [kv_heads, ctx, head_dim]. Several rows: tiled kernel (16 rows
+    /// share each K / V block). One row (decode): split over keys in blocks of 256 + a combine pass (flash-decoding),
+    /// using `part` (see `attn_scratch_elems`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn(&self, r: &mut Rec, v: &Vk, q: u64, kc: u64, vc: u64, out: u64, part: u64, heads: usize, kv_heads: usize, head_dim: usize, ctx: usize, pos0: usize, rows: usize, scale: f32) {
+        if rows == 1 {
+            let n_kv = pos0 + 1;
+            let splits = n_kv.div_ceil(256);
+            let push = Push::new()
+                .ptr(q)
+                .ptr(kc)
+                .ptr(vc)
+                .ptr(part)
+                .i(heads as i32)
+                .i(kv_heads as i32)
+                .i(head_dim as i32)
+                .i(ctx as i32)
+                .i(n_kv as i32)
+                .f(scale)
+                .i(splits as i32);
+            r.dispatch(v, &self.attn_split, &push, (heads as u32, splits as u32, 1));
+            let push = Push::new().ptr(part).ptr(out).i(head_dim as i32).i(splits as i32);
+            r.dispatch(v, &self.attn_combine, &push, (heads as u32, 1, 1));
+            return;
+        }
         let push = Push::new()
             .ptr(q)
             .ptr(kc)
             .ptr(vc)
-            .ptr(scores)
             .ptr(out)
             .i(heads as i32)
             .i(kv_heads as i32)
             .i(head_dim as i32)
             .i(ctx as i32)
-            .i(n_kv as i32)
-            .f(scale);
-        r.dispatch(v, &self.attn_decode, &push, (heads as u32, 1, 1));
+            .i(pos0 as i32)
+            .f(scale)
+            .i(rows as i32);
+        r.dispatch(v, &self.attn, &push, (heads as u32, rows.div_ceil(16) as u32, 1));
     }
 
-    /// One causal depthwise-conv step; state f32 [channels, kernel-1], w f16 [channels, kernel]; `silu` activation.
+    /// Causal depthwise conv over `rows` steps in order; x / y [rows, channels], state f32 [channels, kernel-1],
+    /// w f16 [channels, kernel]; `silu` activation.
     #[allow(clippy::too_many_arguments)]
-    pub fn conv_step(&self, r: &mut Rec, v: &Vk, x: u64, state: u64, w: u64, y: u64, channels: usize, kernel: usize, silu: bool) {
-        let push = Push::new().ptr(x).ptr(state).ptr(w).ptr(y).i(channels as i32).i(kernel as i32).i(silu as i32);
+    pub fn conv_step(&self, r: &mut Rec, v: &Vk, x: u64, state: u64, w: u64, y: u64, channels: usize, kernel: usize, silu: bool, rows: usize) {
+        let push = Push::new().ptr(x).ptr(state).ptr(w).ptr(y).i(channels as i32).i(kernel as i32).i(silu as i32).i(rows as i32);
         r.dispatch(v, &self.conv_step, &push, groups(channels, 256));
     }
 
-    /// Gated DeltaNet gates: g = -exp(a_log) * softplus(a + dt_bias), beta = sigmoid(b).
+    /// Gated DeltaNet gates over rows: g = -exp(a_log) * softplus(a + dt_bias), beta = sigmoid(b); a, b, g, beta
+    /// [rows, heads].
     #[allow(clippy::too_many_arguments)]
-    pub fn gdn_gates(&self, r: &mut Rec, v: &Vk, a: u64, b: u64, a_log: u64, dt_bias: u64, g: u64, beta: u64, heads: usize) {
-        let push = Push::new().ptr(a).ptr(b).ptr(a_log).ptr(dt_bias).ptr(g).ptr(beta).i(heads as i32);
-        r.dispatch(v, &self.gdn_gates, &push, groups(heads, 64));
+    pub fn gdn_gates(&self, r: &mut Rec, v: &Vk, a: u64, b: u64, a_log: u64, dt_bias: u64, g: u64, beta: u64, heads: usize, rows: usize) {
+        let push = Push::new().ptr(a).ptr(b).ptr(a_log).ptr(dt_bias).ptr(g).ptr(beta).i(heads as i32).i(rows as i32);
+        r.dispatch(v, &self.gdn_gates, &push, groups(rows * heads, 64));
     }
 
-    /// One gated-delta-rule step (l2-normalised q / k); qkv = [q | k | v], state f32 [v_heads, dk, dv].
+    /// Gated delta rule over `rows` tokens in order (l2-normalised q / k); qkv [rows, q | k | v], g / beta
+    /// [rows, v_heads], state f32 [v_heads, dk, dv], out [rows, v_heads * dv].
     #[allow(clippy::too_many_arguments)]
-    pub fn gdn_step(&self, r: &mut Rec, v: &Vk, qkv: u64, g: u64, beta: u64, state: u64, out: u64, k_heads: usize, v_heads: usize, dk: usize, dv: usize) {
-        let push = Push::new().ptr(qkv).ptr(g).ptr(beta).ptr(state).ptr(out).i(k_heads as i32).i(v_heads as i32).i(dk as i32).i(dv as i32);
+    pub fn gdn_step(&self, r: &mut Rec, v: &Vk, qkv: u64, g: u64, beta: u64, state: u64, out: u64, k_heads: usize, v_heads: usize, dk: usize, dv: usize, rows: usize) {
+        let push = Push::new().ptr(qkv).ptr(g).ptr(beta).ptr(state).ptr(out).i(k_heads as i32).i(v_heads as i32).i(dk as i32).i(dv as i32).i(rows as i32);
         r.dispatch(v, &self.gdn_step, &push, (v_heads as u32, 1, 1));
     }
 

@@ -1,9 +1,11 @@
 #version 460
-// y[i] = f32(table[token, i]) for i < dim.
+// y[r, i] = f32(table[tokens[r], i]) for r < rows, i < dim.
 #include "common.glsl"
 layout(local_size_x = 256) in;
-layout(push_constant) uniform P { F16 table; F32 y; int dim; uint token; } pc;
+layout(push_constant) uniform P { F16 table; U32 tokens; F32 y; int dim; int rows; } pc;
 void main() {
-    int i = int(gl_GlobalInvocationID.x);
-    if (i < pc.dim) pc.y.v[i] = float(pc.table.v[uint(pc.token) * uint(pc.dim) + uint(i)]);
+    int id = int(gl_GlobalInvocationID.x);
+    if (id >= pc.rows * pc.dim) return;
+    int r = id / pc.dim, i = id % pc.dim;
+    pc.y.v[id] = float(pc.table.v[pc.tokens.v[r] * uint(pc.dim) + uint(i)]);
 }

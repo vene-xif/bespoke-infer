@@ -352,3 +352,29 @@ Entry template:
   (it worked in an earlier session via `npm install --prefix <scratchpad>` + `PI_CODING_AGENT_DIR`). Needs the owner.
 - Known v0 gaps: when a `stop` string ends generation, `timings` has token counts but no ms; no prompt reuse between
   requests (the cache split is shell + export/import, DESIGN 1b.1); one slot.
+
+## Skeleton core · Pi passes, live-sequence reuse, batched prefill, attention rewrite · 2026-11-08
+- **Pi 1.5.0 against the bare core: task passed** (read hello.py via its tool, answered "Hello, Bespoke!"; 14
+  requests, 77.6k prompt tokens). Pi install: `npm install --prefix <scratchpad>/pi @earendil-works/pi-coding-agent@1.5.0`
+  (the package moved from @mariozechner), config `models.json` (provider `bespoke`, `api: openai-completions`,
+  baseUrl `http://127.0.0.1:8090/v1`) via `PI_CODING_AGENT_DIR`, run `pi --print --provider bespoke --model skeleton
+  "..." < /dev/null`. Fixes it drove (sdk/serve): string tool-call `arguments` parsed before templating; **live-sequence
+  reuse** (a prompt extending the engine's live tokens only feeds the new ones; else reset — recurrent state can't
+  rewind): Pi turns 74–95 % reused, ~6 s instead of 138 s; `cached_tokens` / `cache_n` reported.
+- **Batched prefill** (owner: don't defer): all SDK blocks take `rows` (embed from a token buffer, new `gemm` with 16-row
+  weight reuse, rope / kv_store / gates per row, conv and gated delta rule walk rows in order); core `forward_chunk`
+  (CHUNK 256, `Logits::Last | All`), `prefill`, Engine `prefill` override; `forward --step` keeps the decode path
+  testable. KL unchanged (< 1e-6, top-1 1.0000 on all 10 cases incl. 8k); check-greedy ALL OK.
+- **Incident:** a ~21k-token prefill submission ran > 10 s on the graphics queue → amdgpu reset the gfx ring
+  (17:48:12, "reset succeeded", the owner's desktop may have hitched). Fixes: the SDK device now prefers a
+  **compute-only queue** (async compute: doesn't block the desktop; 60 s watchdog), and **attention rewritten**:
+  prefill = tiled online-softmax kernel (16 query rows share each 32-key K / V block in shared memory); decode =
+  split-K flash-decoding (one workgroup per head × 256 keys + combine). No timeouts since.
+- Measured (`generate` on DESIGN.md prefixes, cherry RX 6900 XT):
+  | prompt | prefill before → after | decode before → after |
+  |---|---|---|
+  | 2.5k | ~100 (token-by-token) → 546 t/s | 48.8 → 85.1 t/s |
+  | 8.6k | ~45 → 442 t/s | 22.0 → 83.5 t/s |
+  | 21k | crash → 310 t/s | – → 73.1 t/s |
+  Decode-path KL (`forward --step`, 3 cases) ~1e-6, top-1 1.0000.
+- Next: S.5 shell v0. Performance later (chunked delta rule, better GEMM, fused ops) under the same oracle.

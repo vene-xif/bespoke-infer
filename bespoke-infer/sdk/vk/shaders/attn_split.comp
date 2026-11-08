@@ -1,0 +1,44 @@
+#version 460
+// Single-query attention, split over keys (flash-decoding), pass 1. Workgroup (head h, split s) covers keys
+// [s*256, min(n_kv, s*256+256)): each 32-lane cluster scores 32 keys (lanes over D, coalesced), then thread d sums
+// p_j * v_j[d]. Writes partial (max, sum, acc[D]) to part[(h * splits + s) * (D + 2)]. D <= 256.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { F32 q; F16 kc; F16 vc; F32 part; int heads; int kv_heads; int head_dim; int ctx;
+    int n_kv; float scale; int splits; } pc;
+shared float red[8];
+shared float qs[256];
+shared float ps[256];
+void main() {
+    int h = int(gl_WorkGroupID.x), sp = int(gl_WorkGroupID.y), t = int(gl_LocalInvocationID.x);
+    int kvh = h / (pc.heads / pc.kv_heads);
+    int D = pc.head_dim;
+    int j0 = sp * 256;
+    int nk = min(256, pc.n_kv - j0);
+    if (t < D) qs[t] = pc.q.v[h * D + t] * pc.scale;
+    barrier();
+    uint kvbase = uint(kvh) * uint(pc.ctx) * uint(D);
+    for (int jj = int(VW) * 32; jj < int(VW) * 32 + 32; ++jj) {
+        float s = 0.0;
+        if (jj < nk) {
+            uint o = kvbase + uint(j0 + jj) * uint(D);
+            for (int d = int(LANE); d < D; d += 32) s += qs[d] * float(pc.kc.v[o + uint(d)]);
+        }
+        s = add32(s);
+        if (LANE == 0) ps[jj] = jj < nk ? s : -1e30;
+    }
+    barrier();
+    float sv = ps[t];
+    float mx; WG_MAX(sv, red, mx);
+    float e = sv > -1e29 ? exp(sv - mx) : 0.0;
+    float l; WG_SUM(e, red, l);
+    ps[t] = e;
+    barrier();
+    uint po = uint(h * pc.splits + sp) * uint(D + 2);
+    if (t < D) {
+        float a = 0.0;
+        for (int jj = 0; jj < nk; ++jj) a += ps[jj] * float(pc.vc.v[kvbase + uint(j0 + jj) * uint(D) + uint(t)]);
+        pc.part.v[po + 2 + uint(t)] = a;
+    }
+    if (t == 0) { pc.part.v[po] = mx; pc.part.v[po + 1] = l; }
+}

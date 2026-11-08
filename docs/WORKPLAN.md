@@ -196,7 +196,7 @@ quant kit) continue only as unattended long jobs until the port.
   weights (safetensors → f16) → baseline blocks one at a time, each checked against per-layer f32 hidden states from
   transformers → full forward, KL vs reference (target ≤ ~1e-4 class). Old crates untouched.
 - [x] **S.3 `core generate`**: decode with KV + recurrent state, CPU sampling; greedy matches `continuations.json`.
-- [~] **S.4 `core serve`**: contract endpoint (`/v1/chat/completions`, `/health`, `/capabilities`), chat template in
+- [x] **S.4 `core serve`**: contract endpoint (`/v1/chat/completions`, `/health`, `/capabilities`), chat template in
   the SDK; curl + Pi.
 - [ ] **S.5 Shell v0** speaking to the skeleton core; then Sage as the second core (MoE + expert offload).
 

@@ -76,6 +76,8 @@ enum Health {
 #[derive(Clone, Debug, Default)]
 struct Timings {
     prompt_n: usize,
+    /// Prompt tokens reused from the live sequence (not recomputed).
+    cache_n: usize,
     prompt_ms: f64,
     predicted_n: usize,
     predicted_ms: f64,
@@ -88,7 +90,7 @@ impl Timings {
             "prompt_per_second": if self.prompt_ms > 0.0 { self.prompt_n as f64 * 1e3 / self.prompt_ms } else { 0.0 },
             "predicted_n": self.predicted_n, "predicted_ms": self.predicted_ms,
             "predicted_per_second": if self.predicted_ms > 0.0 { self.predicted_n as f64 * 1e3 / self.predicted_ms } else { 0.0 },
-            "cache_n": 0,
+            "cache_n": self.cache_n,
         })
     }
 }
@@ -153,8 +155,9 @@ pub fn run(addr: &str, info: Info, load: Loader) -> Result<()> {
             };
             *health.lock().unwrap() = Health::Ready;
             eprintln!("ready");
+            let mut live = Live::default();
             while let Ok(job) = rx.recv() {
-                match run_job(engine.as_mut(), &job) {
+                match run_job(engine.as_mut(), &job, &mut live) {
                     Ok((t, finish)) => {
                         let mut m = metrics.lock().unwrap();
                         m.requests += 1;
@@ -165,6 +168,7 @@ pub fn run(addr: &str, info: Info, load: Loader) -> Result<()> {
                         let _ = job.out.send(Out::Done { timings: t, finish });
                     }
                     Err(e) => {
+                        live = Live::default();
                         eprintln!("job failed: {e:#}");
                         let _ = job.out.send(Out::Err(format!("{e:#}")));
                     }
@@ -189,14 +193,38 @@ pub fn run(addr: &str, info: Info, load: Loader) -> Result<()> {
     })
 }
 
-/// Generate until a stop token, the token limit, or the client going away (the receiver closing).
-fn run_job(e: &mut dyn Engine, job: &Job) -> Result<(Timings, &'static str)> {
+/// The engine's live sequence: tokens whose effect is in its state, and the logits after the last of them.
+#[derive(Default)]
+struct Live {
+    tokens: Vec<u32>,
+    logits: Vec<f32>,
+}
+
+/// Generate until a stop token, the token limit, or the client going away (the receiver closing). A prompt that
+/// extends the live sequence only feeds the new tokens (agent turns: system + history + new message); anything else
+/// resets (recurrent state can't rewind). The VRAM hot tier of the cache split (DESIGN 1b.1).
+fn run_job(e: &mut dyn Engine, job: &Job, live: &mut Live) -> Result<(Timings, &'static str)> {
     let t0 = Instant::now();
-    e.reset();
-    let mut logits = e.prefill(&job.prompt, 0)?;
-    let mut t = Timings { prompt_n: job.prompt.len(), prompt_ms: t0.elapsed().as_secs_f64() * 1e3, ..Default::default() };
-    let t1 = Instant::now();
     let n = job.prompt.len();
+    let extends = n >= live.tokens.len() && job.prompt[..live.tokens.len()] == live.tokens[..];
+    let reuse = if !live.tokens.is_empty() && extends && (n > live.tokens.len() || !live.logits.is_empty()) {
+        live.tokens.len()
+    } else {
+        0
+    };
+    let mut logits = if reuse == n {
+        std::mem::take(&mut live.logits)
+    } else {
+        if reuse == 0 {
+            e.reset();
+        }
+        live.tokens.truncate(reuse);
+        live.logits.clear();
+        e.prefill(&job.prompt[reuse..], reuse)?
+    };
+    live.tokens = job.prompt.clone();
+    let mut t = Timings { prompt_n: n, cache_n: reuse, prompt_ms: t0.elapsed().as_secs_f64() * 1e3, ..Default::default() };
+    let t1 = Instant::now();
     let mut gen: Vec<u32> = vec![];
     let finish = loop {
         if job.out.is_closed() {
@@ -213,7 +241,9 @@ fn run_job(e: &mut dyn Engine, job: &Job) -> Result<(Timings, &'static str)> {
             break "length";
         }
         logits = e.step(next, pos)?;
+        live.tokens.push(next);
     };
+    live.logits = logits;
     t.predicted_n = gen.len();
     t.predicted_ms = t1.elapsed().as_secs_f64() * 1e3;
     Ok((t, finish))
@@ -258,11 +288,24 @@ async fn models(State(st): State<Arc<AppState>>) -> Json<Value> {
     Json(json!({"object": "list", "data": [{"id": st.info.model, "object": "model", "owned_by": "bespoke"}]}))
 }
 
-/// Message content as text: a string, or an array of text parts (anything else is a capability we don't have).
+/// Canonical messages → template input: content as text (a string, or text parts joined; anything else is a
+/// capability we don't have), and tool-call `arguments` (a JSON string in the OpenAI format) parsed into the mapping
+/// chat templates iterate (moved from the old server's request.rs).
 fn text_content(messages: &Value) -> Result<Value, String> {
     let mut out = vec![];
     for m in messages.as_array().ok_or("messages must be an array")? {
         let mut m = m.clone();
+        if let Some(calls) = m.get_mut("tool_calls").and_then(Value::as_array_mut) {
+            for c in calls {
+                let f = if c.get("function").is_some() { c.get_mut("function").unwrap() } else { c };
+                if let Some(Value::String(a)) = f.get("arguments") {
+                    let parsed = if a.trim().is_empty() { Some(Value::Object(Map::new())) } else { serde_json::from_str::<Value>(a).ok().filter(Value::is_object) };
+                    if let Some(v) = parsed {
+                        f["arguments"] = v;
+                    }
+                }
+            }
+        }
         if let Some(Value::Array(parts)) = m.get("content") {
             let mut s = String::new();
             for p in parts {
@@ -409,7 +452,7 @@ impl Gen {
 
 fn usage(t: &Timings) -> Value {
     json!({"prompt_tokens": t.prompt_n, "completion_tokens": t.predicted_n, "total_tokens": t.prompt_n + t.predicted_n,
-           "prompt_tokens_details": {"cached_tokens": 0}})
+           "prompt_tokens_details": {"cached_tokens": t.cache_n}})
 }
 
 async fn full_response(mut g: Gen, id: String) -> Response {

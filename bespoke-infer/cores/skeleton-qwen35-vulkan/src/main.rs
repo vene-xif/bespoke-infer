@@ -40,6 +40,9 @@ enum Cmd {
         cases: Option<String>,
         #[arg(long)]
         out: PathBuf,
+        /// One token per pass (the decode path) instead of batched chunks.
+        #[arg(long)]
+        step: bool,
     },
     /// Generate from a prompt and print the text as it is produced.
     Generate {
@@ -133,6 +136,10 @@ impl bespoke_sdk_serve::Engine for CoreEngine {
         self.m.step(&self.vk, token, pos)?;
         Ok(self.m.logits.read(0, self.m.cfg.vocab))
     }
+    fn prefill(&mut self, tokens: &[u32], start: usize) -> Result<Vec<f32>> {
+        self.m.prefill(&self.vk, tokens, start)?;
+        Ok(self.m.logits.read(0, self.m.cfg.vocab))
+    }
 }
 
 fn main() -> Result<()> {
@@ -160,7 +167,7 @@ fn main() -> Result<()> {
     let vk = Vk::new(&cli.device)?;
     eprintln!("device: {}", vk.name);
     match cli.cmd {
-        Cmd::Forward { model, refs, cases, out } => {
+        Cmd::Forward { model, refs, cases, out, step } => {
             let want: Option<Vec<String>> = cases.map(|c| c.split(',').map(str::to_owned).collect());
             let cases: Vec<_> = read_cases(&refs)?.into_iter().filter(|(id, _)| want.as_ref().is_none_or(|w| w.contains(id))).collect();
             if cases.is_empty() {
@@ -178,10 +185,11 @@ fn main() -> Result<()> {
                 m.reset();
                 let mut f = std::io::BufWriter::new(std::fs::File::create(out.join(format!("{id}.f32")))?);
                 let t = Instant::now();
-                for (pos, &tok) in ids.iter().enumerate() {
-                    m.step(&vk, tok, pos)?;
-                    let row: Vec<f32> = m.logits.read(0, vocab);
-                    for x in &row {
+                for (i, ch) in ids.chunks(if step { 1 } else { model::LOGIT_ROWS }).enumerate() {
+                    let pos0 = i * if step { 1 } else { model::LOGIT_ROWS };
+                    m.forward_chunk(&vk, ch, pos0, model::Logits::All)?;
+                    let rows: Vec<f32> = m.logits.read(0, ch.len() * vocab);
+                    for x in &rows {
                         f.write_all(&x.to_le_bytes())?;
                     }
                 }
@@ -210,9 +218,7 @@ fn main() -> Result<()> {
             let mut m = model::Model::load(&vk, &ck, ctx)?;
             let p = bespoke_sdk_sample::SamplerParams { temperature, top_k, top_p, min_p, presence_penalty, seed, ..Default::default() };
             let t0 = Instant::now();
-            for (pos, &t) in ids.iter().enumerate() {
-                m.step(&vk, t, pos)?;
-            }
+            m.prefill(&vk, &ids, 0)?;
             let t_prefill = t0.elapsed().as_secs_f64();
             let vocab = m.cfg.vocab;
             let (mut out, mut printed) = (Vec::<u32>::new(), 0usize);
@@ -268,9 +274,7 @@ fn main() -> Result<()> {
                     e.len() >= ids.len() && e[..ids.len()] == ids[..]
                 };
                 m.reset();
-                for (pos, &t) in ids.iter().enumerate() {
-                    m.step(&vk, t, pos)?;
-                }
+                m.prefill(&vk, ids, 0)?;
                 let want: Vec<u32> = conts["cases"].as_array().unwrap().iter().find(|x| x["id"] == id.as_str()).unwrap()["greedy_token_ids"]
                     .as_array().unwrap().iter().map(|t| t.as_u64().unwrap() as u32).collect();
                 let mut got = vec![];

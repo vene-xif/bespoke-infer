@@ -1,0 +1,77 @@
+#version 460
+// Causal GQA attention, online softmax, tiled. Workgroup (head h, row tile): up to 16 query rows (row r at position
+// pos0 + r) share each 32-key block of K, then V, loaded once into shared memory (coalesced). q / out f32
+// [rows, heads, D]; caches f16 [kv_heads, ctx, D]; D <= 256. rows = 1 is the decode case.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { F32 q; F16 kc; F16 vc; F32 out_; int heads; int kv_heads; int head_dim; int ctx;
+    int pos0; float scale; int rows; } pc;
+#define QR 16
+#define KB 32
+shared float qs[QR][256];
+shared float kv[KB][256];
+shared float sc[QR][KB];
+shared float mrow[QR], lrow[QR], corr[QR];
+void main() {
+    int h = int(gl_WorkGroupID.x), r0 = int(gl_WorkGroupID.y) * QR, t = int(gl_LocalInvocationID.x);
+    int kvh = h / (pc.heads / pc.kv_heads);
+    int D = pc.head_dim;
+    int nr = min(QR, pc.rows - r0);
+    for (int i = t; i < QR * D; i += 256) {
+        int rr = i / D, d = i % D;
+        qs[rr][d] = rr < nr ? pc.q.v[((r0 + rr) * pc.heads + h) * D + d] * pc.scale : 0.0;
+    }
+    if (t < QR) { mrow[t] = -1e30; lrow[t] = 0.0; }
+    float acc[QR];
+    for (int rr = 0; rr < QR; ++rr) acc[rr] = 0.0;
+    uint kvbase = uint(kvh) * uint(pc.ctx) * uint(D);
+    int n_kv = pc.pos0 + r0 + nr;  // keys the last row of the tile sees
+    barrier();
+    for (int j0 = 0; j0 < n_kv; j0 += KB) {
+        int nk = min(KB, n_kv - j0);
+        for (int i = t; i < KB * D; i += 256) {
+            int jj = i / D, d = i % D;
+            kv[jj][d] = jj < nk ? float(pc.kc.v[kvbase + uint(j0 + jj) * uint(D) + uint(d)]) : 0.0;
+        }
+        barrier();
+        for (int p = t; p < QR * KB; p += 256) {
+            int rr = p / KB, jj = p % KB;
+            float s = -1e30;
+            if (rr < nr && jj < nk && j0 + jj <= pc.pos0 + r0 + rr) {
+                s = 0.0;
+                for (int d = 0; d < D; ++d) s += qs[rr][d] * kv[jj][d];
+            }
+            sc[rr][jj] = s;
+        }
+        barrier();
+        if (t < QR) {
+            float mx = mrow[t];
+            for (int jj = 0; jj < KB; ++jj) mx = max(mx, sc[t][jj]);
+            float c = exp(mrow[t] - mx), sum = 0.0;
+            for (int jj = 0; jj < KB; ++jj) {
+                float e = sc[t][jj] > -1e29 ? exp(sc[t][jj] - mx) : 0.0;
+                sc[t][jj] = e;
+                sum += e;
+            }
+            lrow[t] = lrow[t] * c + sum;
+            corr[t] = c;
+            mrow[t] = mx;
+        }
+        for (int i = t; i < KB * D; i += 256) {
+            int jj = i / D, d = i % D;
+            kv[jj][d] = jj < nk ? float(pc.vc.v[kvbase + uint(j0 + jj) * uint(D) + uint(d)]) : 0.0;
+        }
+        barrier();
+        if (t < D) {
+            for (int rr = 0; rr < QR; ++rr) {
+                float a = acc[rr] * corr[rr];
+                for (int jj = 0; jj < nk; ++jj) a += sc[rr][jj] * kv[jj][t];
+                acc[rr] = a;
+            }
+        }
+        barrier();
+    }
+    if (t < D) {
+        for (int rr = 0; rr < nr; ++rr) pc.out_.v[((r0 + rr) * pc.heads + h) * D + t] = acc[rr] / lrow[rr];
+    }
+}

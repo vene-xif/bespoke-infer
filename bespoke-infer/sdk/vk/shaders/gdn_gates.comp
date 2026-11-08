@@ -1,11 +1,13 @@
 #version 460
-// Gated DeltaNet per-head gates: g = -exp(A_log) * softplus(a + dt_bias), beta = sigmoid(b). All f32 [heads].
+// Gated DeltaNet per-head gates over rows: g = -exp(A_log[h]) * softplus(a + dt_bias[h]), beta = sigmoid(b).
+// a, b, g, beta f32 [rows, heads]; A_log, dt_bias f32 [heads].
 #include "common.glsl"
 layout(local_size_x = 64) in;
-layout(push_constant) uniform P { F32 a; F32 b; F32 a_log; F32 dt_bias; F32 g; F32 beta; int heads; } pc;
+layout(push_constant) uniform P { F32 a; F32 b; F32 a_log; F32 dt_bias; F32 g; F32 beta; int heads; int rows; } pc;
 void main() {
-    int h = int(gl_GlobalInvocationID.x);
-    if (h >= pc.heads) return;
-    pc.g.v[h] = -exp(pc.a_log.v[h]) * softplus_(pc.a.v[h] + pc.dt_bias.v[h]);
-    pc.beta.v[h] = sigm(pc.b.v[h]);
+    int i = int(gl_GlobalInvocationID.x);
+    if (i >= pc.rows * pc.heads) return;
+    int h = i % pc.heads;
+    pc.g.v[i] = -exp(pc.a_log.v[h]) * softplus_(pc.a.v[i] + pc.dt_bias.v[h]);
+    pc.beta.v[i] = sigm(pc.b.v[i]);
 }

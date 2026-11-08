@@ -41,9 +41,13 @@ impl Vk {
             .filter(|(_, n)| n.contains(name_filter))
             .nth(nth)
             .ok_or_else(|| anyhow!("no Vulkan device matching {name_filter:?} #{nth}"))?;
-        let qf = unsafe { instance.get_physical_device_queue_family_properties(pdev) }
+        // Prefer a compute-only family (async compute): it doesn't stall the desktop's graphics ring, and amdgpu's
+        // lockup watchdog is 60 s there instead of 10 s (a long prefill submission once reset the gfx ring).
+        let fams = unsafe { instance.get_physical_device_queue_family_properties(pdev) };
+        let qf = fams
             .iter()
-            .position(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE))
+            .position(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE) && !q.queue_flags.contains(vk::QueueFlags::GRAPHICS))
+            .or_else(|| fams.iter().position(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE)))
             .ok_or_else(|| anyhow!("no compute queue"))? as u32;
         let prio = [1.0f32];
         let qinfo = [vk::DeviceQueueCreateInfo::default().queue_family_index(qf).queue_priorities(&prio)];

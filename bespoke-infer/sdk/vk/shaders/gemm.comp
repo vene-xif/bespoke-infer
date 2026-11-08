@@ -1,0 +1,28 @@
+#version 460
+// Y[t, n] (+)= sum_k W[n, k] * X[t, k] for t < rows; W f16 row-major [N, K], X / Y f32 row-major. One 32-lane cluster
+// per output column n and a block of up to 16 rows (each weight read once per block), 8 columns per workgroup.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { F16 w; F32 x; F32 y; int n; int k; int rows; int accumulate; } pc;
+void main() {
+    int col = int(gl_WorkGroupID.x) * 8 + int(VW);
+    int t0 = int(gl_WorkGroupID.y) * 16;
+    if (col >= pc.n) return;
+    int nt = min(16, pc.rows - t0);
+    uint base = uint(col) * uint(pc.k);
+    float acc[16];
+    for (int t = 0; t < 16; ++t) acc[t] = 0.0;
+    for (int i = int(LANE); i < pc.k; i += 32) {
+        float w = float(pc.w.v[base + uint(i)]);
+        for (int t = 0; t < 16; ++t) {
+            if (t < nt) acc[t] += w * pc.x.v[(t0 + t) * pc.k + i];
+        }
+    }
+    for (int t = 0; t < 16; ++t) {
+        float s = add32(acc[t]);
+        if (LANE == 0 && t < nt) {
+            int o = (t0 + t) * pc.n + col;
+            pc.y.v[o] = pc.accumulate != 0 ? pc.y.v[o] + s : s;
+        }
+    }
+}

@@ -1,0 +1,21 @@
+#version 460
+// Flash-decoding pass 2: merge `splits` partials per head: out[h, d] = sum_s acc_s[d] e^(m_s - M) / sum_s l_s e^(m_s - M).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { F32 part; F32 out_; int head_dim; int splits; } pc;
+void main() {
+    int h = int(gl_WorkGroupID.x), t = int(gl_LocalInvocationID.x);
+    int D = pc.head_dim;
+    if (t >= D) return;
+    uint base = uint(h * pc.splits) * uint(D + 2);
+    float M = -1e30;
+    for (int s = 0; s < pc.splits; ++s) M = max(M, pc.part.v[base + uint(s * (D + 2))]);
+    float num = 0.0, den = 0.0;
+    for (int s = 0; s < pc.splits; ++s) {
+        uint o = base + uint(s * (D + 2));
+        float w = exp(pc.part.v[o] - M);
+        num += pc.part.v[o + 2 + uint(t)] * w;
+        den += pc.part.v[o + 1] * w;
+    }
+    pc.out_.v[h * D + t] = num / den;
+}

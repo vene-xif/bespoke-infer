@@ -1,10 +1,24 @@
 //! Qwen3.5 text model wired from SDK baseline blocks: weights on the GPU, per-sequence state (DeltaNet conv +
-//! recurrent state, attention KV), and one-token `step` (prefill runs it token by token for now).
+//! recurrent state, attention KV), and `forward_chunk` over up to CHUNK tokens (prefill batches; decode is one row).
 
 use anyhow::{ensure, Result};
 use bespoke_sdk_vk::{Arena, Blocks, Place, Rec, Slice, Vk};
 use bespoke_sdk_weights::Checkpoint;
 use half::f16;
+
+/// Tokens per forward pass (prefill chunk); scratch is sized for it.
+pub const CHUNK: usize = 256;
+/// Rows of logits a pass can return at once (`Logits::All`; reference checks).
+pub const LOGIT_ROWS: usize = 64;
+
+/// Which logits a pass computes.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Logits {
+    /// Only the last row's (into logits row 0).
+    Last,
+    /// Every row's (rows <= LOGIT_ROWS).
+    All,
+}
 
 pub struct Cfg {
     pub hidden: usize,
@@ -89,6 +103,7 @@ enum State {
 }
 
 struct Scratch {
+    tokens: Slice,
     x: Slice,
     xn: Slice,
     tmp: Slice,
@@ -106,7 +121,7 @@ struct Scratch {
     k: Slice,
     v: Slice,
     attn: Slice,
-    scores: Slice,
+    attn_part: Slice,
     cs: Slice,
     ffn_g: Slice,
     ffn_u: Slice,
@@ -126,7 +141,7 @@ pub struct Model {
     state: Vec<State>,
     s: Scratch,
     pub logits: Slice,
-    /// Hidden state after each layer for the last step: [layers + 1, hidden] (0 = embedding).
+    /// Hidden state after each layer for the last row of the last pass: [layers + 1, hidden] (0 = embedding).
     pub hidden: Slice,
     inv_freq: Vec<f32>,
 }
@@ -201,31 +216,33 @@ impl Model {
                 State::Gdn { conv: f(&mut work, c.conv_dim() * (c.conv_k - 1))?, s: f(&mut work, c.lv_heads * c.dk * c.dv)? }
             });
         }
+        let n = CHUNK;
         let s = Scratch {
-            x: f(&mut work, c.hidden)?,
-            xn: f(&mut work, c.hidden)?,
-            tmp: f(&mut work, c.hidden)?,
-            qkv: f(&mut work, c.conv_dim())?,
-            conv_out: f(&mut work, c.conv_dim())?,
-            z: f(&mut work, c.lv_heads * c.dv)?,
-            a: f(&mut work, c.lv_heads)?,
-            b: f(&mut work, c.lv_heads)?,
-            g: f(&mut work, c.lv_heads)?,
-            beta: f(&mut work, c.lv_heads)?,
-            core: f(&mut work, c.lv_heads * c.dv)?,
-            qg: f(&mut work, c.heads * c.head_dim * 2)?,
-            q: f(&mut work, c.heads * c.head_dim)?,
-            gate: f(&mut work, c.heads * c.head_dim)?,
-            k: f(&mut work, c.kv_heads * c.head_dim)?,
-            v: f(&mut work, c.kv_heads * c.head_dim)?,
-            attn: f(&mut work, c.heads * c.head_dim)?,
-            scores: f(&mut work, c.heads * ctx)?,
-            cs: f(&mut work, c.rot)?,
-            ffn_g: f(&mut work, c.ffn)?,
-            ffn_u: f(&mut work, c.ffn)?,
+            tokens: work.alloc(v, n * 4)?,
+            x: f(&mut work, n * c.hidden)?,
+            xn: f(&mut work, n * c.hidden)?,
+            tmp: f(&mut work, n * c.hidden)?,
+            qkv: f(&mut work, n * c.conv_dim())?,
+            conv_out: f(&mut work, n * c.conv_dim())?,
+            z: f(&mut work, n * c.lv_heads * c.dv)?,
+            a: f(&mut work, n * c.lv_heads)?,
+            b: f(&mut work, n * c.lv_heads)?,
+            g: f(&mut work, n * c.lv_heads)?,
+            beta: f(&mut work, n * c.lv_heads)?,
+            core: f(&mut work, n * c.lv_heads * c.dv)?,
+            qg: f(&mut work, n * c.heads * c.head_dim * 2)?,
+            q: f(&mut work, n * c.heads * c.head_dim)?,
+            gate: f(&mut work, n * c.heads * c.head_dim)?,
+            k: f(&mut work, n * c.kv_heads * c.head_dim)?,
+            v: f(&mut work, n * c.kv_heads * c.head_dim)?,
+            attn: f(&mut work, n * c.heads * c.head_dim)?,
+            attn_part: f(&mut work, Blocks::attn_scratch_elems(c.heads, c.head_dim, ctx))?,
+            cs: f(&mut work, n * c.rot)?,
+            ffn_g: f(&mut work, n * c.ffn)?,
+            ffn_u: f(&mut work, n * c.ffn)?,
         };
         let mut rb = Arena::new(Place::Readback, 8 << 20);
-        let logits = rb.alloc(v, c.vocab * 4)?;
+        let logits = rb.alloc(v, LOGIT_ROWS * c.vocab * 4)?;
         let hidden = rb.alloc(v, (c.layers + 1) * c.hidden * 4)?;
         // inv_freq exactly as the reference: 1 / theta^(arange(0, rot, 2) / rot), in f32.
         let inv_freq = (0..c.rot / 2).map(|i| 1.0 / (c.theta as f32).powf((2 * i) as f32 / c.rot as f32)).collect();
@@ -260,74 +277,102 @@ impl Model {
         }
     }
 
-    /// Run one token at position `pos`; logits land in `self.logits`, per-layer hidden in `self.hidden`.
+    /// Run one token at position `pos`; logits row 0 = its logits.
     pub fn step(&mut self, v: &Vk, token: u32, pos: usize) -> Result<()> {
-        ensure!(pos < self.ctx, "position {pos} beyond context {}", self.ctx);
+        self.forward_chunk(v, &[token], pos, Logits::Last)
+    }
+
+    /// Run `tokens` from position `pos0` in chunks; logits row 0 = the last token's logits.
+    pub fn prefill(&mut self, v: &Vk, tokens: &[u32], pos0: usize) -> Result<()> {
+        for (i, ch) in tokens.chunks(CHUNK).enumerate() {
+            self.forward_chunk(v, ch, pos0 + i * CHUNK, Logits::Last)?;
+        }
+        Ok(())
+    }
+
+    /// One pass over up to CHUNK tokens at positions pos0.. (rows = tokens.len()).
+    pub fn forward_chunk(&mut self, v: &Vk, tokens: &[u32], pos0: usize, which: Logits) -> Result<()> {
+        let rows = tokens.len();
+        ensure!(rows >= 1 && rows <= CHUNK, "chunk of {rows} tokens");
+        ensure!(which == Logits::Last || rows <= LOGIT_ROWS, "all-logits pass over {rows} > {LOGIT_ROWS} rows");
+        ensure!(pos0 + rows <= self.ctx, "positions up to {} beyond context {}", pos0 + rows, self.ctx);
         let c = &self.cfg;
         let s = &self.s;
         let b = &self.blocks;
         let h = c.hidden;
-        // cos / sin for this position: f32 angle as the reference computes it.
+        // cos / sin per row: f32 angle as the reference computes it.
         let half_ = c.rot / 2;
-        let mut cs = vec![0f32; c.rot];
-        for i in 0..half_ {
-            let ang = pos as f32 * self.inv_freq[i];
-            cs[i] = (ang as f64).cos() as f32;
-            cs[half_ + i] = (ang as f64).sin() as f32;
+        let mut cs = vec![0f32; rows * c.rot];
+        for r in 0..rows {
+            for i in 0..half_ {
+                let ang = (pos0 + r) as f32 * self.inv_freq[i];
+                cs[r * c.rot + i] = (ang as f64).cos() as f32;
+                cs[r * c.rot + half_ + i] = (ang as f64).sin() as f32;
+            }
         }
         s.cs.write(0, &cs);
+        s.tokens.write(0, tokens);
+        let last = (rows - 1) * h;
 
         let r = &mut self.rec;
         r.begin(v)?;
-        b.embed(r, v, self.embed.addr, token, s.x.addr, h);
-        b.copy2d(r, v, s.x.addr, self.hidden.addr, 1, h, 0, 0, 0, 0);
+        b.embed(r, v, self.embed.addr, s.tokens.addr, s.x.addr, h, rows);
+        b.copy2d(r, v, s.x.addr, self.hidden.addr, 1, h, 0, last, 0, 0);
         for (l, (ly, st)) in self.layers.iter().zip(&self.state).enumerate() {
-            b.rmsnorm(r, v, s.x.addr, s.xn.addr, ly.in_norm.addr, 1, h, c.eps, true, 0, None);
+            b.rmsnorm(r, v, s.x.addr, s.xn.addr, ly.in_norm.addr, rows, h, c.eps, true, h, None);
             match (&ly.mixer, st) {
                 (Mixer::Gdn { qkv, z, a, b: bw, conv, a_log, dt_bias, norm, out }, State::Gdn { conv: cst, s: sst }) => {
                     let cd = c.conv_dim();
                     let vd = c.lv_heads * c.dv;
-                    b.gemv(r, v, qkv.addr, s.xn.addr, s.qkv.addr, cd, h, false);
-                    b.gemv(r, v, z.addr, s.xn.addr, s.z.addr, vd, h, false);
-                    b.gemv(r, v, a.addr, s.xn.addr, s.a.addr, c.lv_heads, h, false);
-                    b.gemv(r, v, bw.addr, s.xn.addr, s.b.addr, c.lv_heads, h, false);
-                    b.conv_step(r, v, s.qkv.addr, cst.addr, conv.addr, s.conv_out.addr, cd, c.conv_k, true);
-                    b.gdn_gates(r, v, s.a.addr, s.b.addr, a_log.addr, dt_bias.addr, s.g.addr, s.beta.addr, c.lv_heads);
-                    b.gdn_step(r, v, s.conv_out.addr, s.g.addr, s.beta.addr, sst.addr, s.core.addr, c.lk_heads, c.lv_heads, c.dk, c.dv);
-                    b.rmsnorm(r, v, s.core.addr, s.core.addr, norm.addr, c.lv_heads, c.dv, c.eps, false, c.dv, Some(s.z.addr));
-                    b.gemv(r, v, out.addr, s.core.addr, s.tmp.addr, h, vd, false);
+                    b.matmul(r, v, qkv.addr, s.xn.addr, s.qkv.addr, cd, h, rows, false);
+                    b.matmul(r, v, z.addr, s.xn.addr, s.z.addr, vd, h, rows, false);
+                    b.matmul(r, v, a.addr, s.xn.addr, s.a.addr, c.lv_heads, h, rows, false);
+                    b.matmul(r, v, bw.addr, s.xn.addr, s.b.addr, c.lv_heads, h, rows, false);
+                    b.conv_step(r, v, s.qkv.addr, cst.addr, conv.addr, s.conv_out.addr, cd, c.conv_k, true, rows);
+                    b.gdn_gates(r, v, s.a.addr, s.b.addr, a_log.addr, dt_bias.addr, s.g.addr, s.beta.addr, c.lv_heads, rows);
+                    b.gdn_step(r, v, s.conv_out.addr, s.g.addr, s.beta.addr, sst.addr, s.core.addr, c.lk_heads, c.lv_heads, c.dk, c.dv, rows);
+                    b.rmsnorm(r, v, s.core.addr, s.core.addr, norm.addr, rows * c.lv_heads, c.dv, c.eps, false, c.dv, Some(s.z.addr));
+                    b.matmul(r, v, out.addr, s.core.addr, s.tmp.addr, h, vd, rows, false);
                 }
                 (Mixer::Attn { q, k, v: vw, q_norm, k_norm, o }, State::Attn { kc, vc }) => {
                     let (hd, nh, nkv) = (c.head_dim, c.heads, c.kv_heads);
-                    b.gemv(r, v, q.addr, s.xn.addr, s.qg.addr, nh * hd * 2, h, false);
+                    b.matmul(r, v, q.addr, s.xn.addr, s.qg.addr, nh * hd * 2, h, rows, false);
                     // q_proj rows are per head [q (hd) | gate (hd)].
-                    b.copy2d(r, v, s.qg.addr, s.q.addr, nh, hd, 2 * hd, 0, hd, 0);
-                    b.copy2d(r, v, s.qg.addr, s.gate.addr, nh, hd, 2 * hd, hd, hd, 0);
-                    b.gemv(r, v, k.addr, s.xn.addr, s.k.addr, nkv * hd, h, false);
-                    b.gemv(r, v, vw.addr, s.xn.addr, s.v.addr, nkv * hd, h, false);
-                    b.rmsnorm(r, v, s.q.addr, s.q.addr, q_norm.addr, nh, hd, c.eps, true, hd, None);
-                    b.rmsnorm(r, v, s.k.addr, s.k.addr, k_norm.addr, nkv, hd, c.eps, true, hd, None);
-                    b.rope(r, v, s.q.addr, s.cs.addr, nh, hd, c.rot);
-                    b.rope(r, v, s.k.addr, s.cs.addr, nkv, hd, c.rot);
-                    b.kv_store(r, v, s.k.addr, s.v.addr, kc.addr, vc.addr, nkv, hd, self.ctx, pos);
-                    b.attn_decode(r, v, s.q.addr, kc.addr, vc.addr, s.scores.addr, s.attn.addr, nh, nkv, hd, self.ctx, pos + 1, (hd as f32).powf(-0.5));
-                    b.mul_sigmoid(r, v, s.gate.addr, s.attn.addr, nh * hd);
-                    b.gemv(r, v, o.addr, s.attn.addr, s.tmp.addr, h, nh * hd, false);
+                    b.copy2d(r, v, s.qg.addr, s.q.addr, rows * nh, hd, 2 * hd, 0, hd, 0);
+                    b.copy2d(r, v, s.qg.addr, s.gate.addr, rows * nh, hd, 2 * hd, hd, hd, 0);
+                    b.matmul(r, v, k.addr, s.xn.addr, s.k.addr, nkv * hd, h, rows, false);
+                    b.matmul(r, v, vw.addr, s.xn.addr, s.v.addr, nkv * hd, h, rows, false);
+                    b.rmsnorm(r, v, s.q.addr, s.q.addr, q_norm.addr, rows * nh, hd, c.eps, true, hd, None);
+                    b.rmsnorm(r, v, s.k.addr, s.k.addr, k_norm.addr, rows * nkv, hd, c.eps, true, hd, None);
+                    b.rope(r, v, s.q.addr, s.cs.addr, nh, hd, c.rot, rows);
+                    b.rope(r, v, s.k.addr, s.cs.addr, nkv, hd, c.rot, rows);
+                    b.kv_store(r, v, s.k.addr, s.v.addr, kc.addr, vc.addr, nkv, hd, self.ctx, pos0, rows);
+                    b.attn(r, v, s.q.addr, kc.addr, vc.addr, s.attn.addr, s.attn_part.addr, nh, nkv, hd, self.ctx, pos0, rows, (hd as f32).powf(-0.5));
+                    b.mul_sigmoid(r, v, s.gate.addr, s.attn.addr, rows * nh * hd);
+                    b.matmul(r, v, o.addr, s.attn.addr, s.tmp.addr, h, nh * hd, rows, false);
                 }
                 _ => unreachable!("layer {l}: mixer / state mismatch"),
             }
-            b.add(r, v, s.tmp.addr, s.x.addr, h);
-            b.rmsnorm(r, v, s.x.addr, s.xn.addr, ly.post_norm.addr, 1, h, c.eps, true, 0, None);
-            b.gemv(r, v, ly.gate.addr, s.xn.addr, s.ffn_g.addr, c.ffn, h, false);
-            b.gemv(r, v, ly.up.addr, s.xn.addr, s.ffn_u.addr, c.ffn, h, false);
-            b.swiglu(r, v, s.ffn_g.addr, s.ffn_u.addr, c.ffn);
-            b.gemv(r, v, ly.down.addr, s.ffn_u.addr, s.tmp.addr, h, c.ffn, false);
-            b.add(r, v, s.tmp.addr, s.x.addr, h);
-            b.copy2d(r, v, s.x.addr, self.hidden.addr, 1, h, 0, 0, 0, (l + 1) * h);
+            b.add(r, v, s.tmp.addr, s.x.addr, rows * h);
+            b.rmsnorm(r, v, s.x.addr, s.xn.addr, ly.post_norm.addr, rows, h, c.eps, true, h, None);
+            b.matmul(r, v, ly.gate.addr, s.xn.addr, s.ffn_g.addr, c.ffn, h, rows, false);
+            b.matmul(r, v, ly.up.addr, s.xn.addr, s.ffn_u.addr, c.ffn, h, rows, false);
+            b.swiglu(r, v, s.ffn_g.addr, s.ffn_u.addr, rows * c.ffn);
+            b.matmul(r, v, ly.down.addr, s.ffn_u.addr, s.tmp.addr, h, c.ffn, rows, false);
+            b.add(r, v, s.tmp.addr, s.x.addr, rows * h);
+            b.copy2d(r, v, s.x.addr, self.hidden.addr, 1, h, 0, last, 0, (l + 1) * h);
         }
-        b.rmsnorm(r, v, s.x.addr, s.xn.addr, self.final_norm.addr, 1, h, c.eps, true, 0, None);
         // Tied embeddings: the LM head is the embedding table.
-        b.gemv(r, v, self.embed.addr, s.xn.addr, self.logits.addr, c.vocab, h, false);
+        match which {
+            Logits::Last => {
+                b.rmsnorm(r, v, s.x.at::<f32>(last), s.xn.addr, self.final_norm.addr, 1, h, c.eps, true, h, None);
+                b.gemv(r, v, self.embed.addr, s.xn.addr, self.logits.addr, c.vocab, h, false);
+            }
+            Logits::All => {
+                b.rmsnorm(r, v, s.x.addr, s.xn.addr, self.final_norm.addr, rows, h, c.eps, true, h, None);
+                b.gemm(r, v, self.embed.addr, s.xn.addr, self.logits.addr, c.vocab, h, rows, false);
+            }
+        }
         r.run(v)?;
         Ok(())
     }
