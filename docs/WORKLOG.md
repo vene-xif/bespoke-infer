@@ -194,3 +194,18 @@ Entry template:
 - Learned: tiers must be organic (static placement loses ~15 points of hits); a CPU tier would serve a long tail
   that is large (the last 10 % of uses spread over ~250 experts per layer).
 - Next: 2.3 drafter never stalls.
+
+## 2.3 · Drafter never stalls · 2026-11-08 — REJECTED (cuda LOG L-043)
+- Skipping non-resident draft experts (substitute a resident one at weight 0) cuts acceptance (0.75 → 0.43 prose,
+  0.73 → 0.56 code) and decode (W1 2 cases: 59–62 → 47–49 t/s). Boosting / pinning drafter experts in the shared
+  LFU (`BESPOKE_MTP_BOOST`) gives no gain alone and doesn't rescue the skip. Both opt-in only.
+- Next idea for the drafter: a quantized drafter small enough to be fully resident (WORKPLAN 3.8).
+
+## 2.5 (first pass) · Draft length with a confidence cut · 2026-11-08
+- Done: `BESPOKE_SPEC_PMIN` now also applies to sampled drafting (server spec-sampling loop: after the first draft,
+  stop when the drafter's top probability over its candidates < threshold).
+- Measured (W1 cases 1800000 + 2040000, 1,500 tokens, sampled, warm): k=2 no cut 63.2 t/s (acceptance 0.74–0.78,
+  0.80 drafts/token); k=3 cut 0.5 60.4, cut 0.7 57.4; k=4 cut 0.5 57.0, 0.7 62.0, 0.85 60.5. Default stays k=2.
+- Learned: longer drafts don't pay until verify rows get cheaper (each extra row brings expert misses) and drafting
+  gets cheaper (2.4 host-free loop, 2.6 draft-informed prefetch). Revisit the cut (and the learned predictor) after.
+- Next: 2.6 draft-informed prefetch for verify, then 2.4.

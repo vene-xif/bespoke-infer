@@ -111,12 +111,12 @@ Scope and gap list: `docs/MVP.md`. Order chosen so quick wins land first and eac
 
 Design source: plan-so-far sections A, C, D, E.
 
-- [ ] **2.1 Depth-sweep benchmark** (standing): single prompts at 8k/16k/32k/64k plus "long
+- [x] **2.1 Depth-sweep benchmark** (standing): single prompts at 8k/16k/32k/64k plus "long
   conversation, new turn appended", identical against Strata and Bespoke; reproduce Strata's
   ~2,000 t/s prefill at depth. Also W5 properly.
 - [x] **2.2 Routing traces and drafter profiling**: record main and drafter expert routing on the
   calibration-like mix (serves Phases 2 and 3). Drafter usage histogram (skew, hot set size).
-- [ ] **2.3 Drafter: never stall** (skip non-resident drafter experts, renormalize), top-k sweep,
+- [-] **2.3 Drafter: never stall** (REJECTED: acceptance drops, cuda LOG L-043) (skip non-resident drafter experts, renormalize), top-k sweep,
   pinning of the drafter's hot set. Oracle: accepted tokens/s over full rounds.
 - [ ] **2.4 Host-free round loop**: device-side draft chain (one sync per round), async cache
   bookkeeping, GPU-side sampling and acceptance (must compose with 1.3 grammar masks).

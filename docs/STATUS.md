@@ -7,6 +7,12 @@
 
 ## Now
 
+- **Phase 2 (speed) in progress, 2026-11-08.** Depth sweep (`tools/depth_sweep.py`, same prompts on both engines):
+  Bespoke prefill now flat ~1,020–1,270 t/s from 8k to 60k (was 735 at 16k and out of memory at 32k: fixed with a
+  chunked expert cache that lends VRAM to long prefills and KV growth, plus a 9 % MoE combine fix); Strata 1,040–2,040
+  at 16k, 1,393–1,983 at 60k. Decode at depth: Bespoke 45–58 t/s, Strata 80–98. Routing traces confirm "globally hot
+  ≈ 50 %" and that adaptive residency is worth ~15 points of hits over the best static set. Tried and rejected: drafter
+  skipping non-resident experts (acceptance collapses); longer drafts with a confidence cut don't pay yet (k=2 stays).
 - **MVP serving done (WORKPLAN Phase 1, 2026-11-08).** `bespoke serve` now handles: thinking controls from every
   client dialect, developer role, text-only refusal, Pi-recognisable context overflow, cached-token usage, a
   multi-conversation prompt cache (alternating ~6.5k-token conversations: 5 s → 0.7 s per turn), constrained decoding
