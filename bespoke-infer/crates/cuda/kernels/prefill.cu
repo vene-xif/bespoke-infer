@@ -1310,9 +1310,10 @@ extern "C" __global__ void hess_accum(const float* __restrict__ x, int rows, int
 __device__ __forceinline__ void h128_warp(float v[4], int lane)
 {
     float a0 = v[0], a1 = v[1], a2 = v[2], a3 = v[3];
-    v[0] = a0 + a1; v[1] = a0 - a1; v[2] = a2 + a3; v[3] = a2 - a3;           // h = 1
+    // __fadd_rn / __fsub_rn / __fmul_rn: no FMA contraction, so rounding matches the shared-memory versions exactly.
+    v[0] = __fadd_rn(a0, a1); v[1] = __fsub_rn(a0, a1); v[2] = __fadd_rn(a2, a3); v[3] = __fsub_rn(a2, a3);   // h = 1
     a0 = v[0]; a1 = v[1]; a2 = v[2]; a3 = v[3];
-    v[0] = a0 + a2; v[1] = a1 + a3; v[2] = a0 - a2; v[3] = a1 - a3;           // h = 2
+    v[0] = __fadd_rn(a0, a2); v[1] = __fadd_rn(a1, a3); v[2] = __fsub_rn(a0, a2); v[3] = __fsub_rn(a1, a3);   // h = 2
 #pragma unroll
     for (int m = 1; m < 32; m <<= 1)                                         // h = 4 .. 64
     {
@@ -1321,7 +1322,7 @@ __device__ __forceinline__ void h128_warp(float v[4], int lane)
         for (int e = 0; e < 4; ++e)
         {
             float o = __shfl_xor_sync(0xffffffff, v[e], m);
-            v[e] = up ? (o - v[e]) : (v[e] + o);
+            v[e] = up ? __fsub_rn(o, v[e]) : __fadd_rn(v[e], o);
         }
     }
 }
@@ -1349,9 +1350,9 @@ extern "C" __global__ void rot_rows_in_w(const float* __restrict__ x, int x_stri
     int off = chunk * 128 + lane * 4, r = rows ? rows[t] : t;
     float4 xv = *reinterpret_cast<const float4*>(x + (size_t) r * x_stride + off);
     float4 sv = h4f(suh + off);
-    float v[4] = { xv.x * sv.x, xv.y * sv.y, xv.z * sv.z, xv.w * sv.w };
+    float v[4] = { __fmul_rn(xv.x, sv.x), __fmul_rn(xv.y, sv.y), __fmul_rn(xv.z, sv.z), __fmul_rn(xv.w, sv.w) };
     h128_warp(v, lane);
-    for (int e = 0; e < 4; ++e) v[e] *= 0.08838834764831845f;
+    for (int e = 0; e < 4; ++e) v[e] = __fmul_rn(v[e], 0.08838834764831845f);
     st4h(xr + (size_t) t * k + off, v);
 }
 
@@ -1366,8 +1367,8 @@ extern "C" __global__ void rot_rows_out_w(float* __restrict__ y, int n, const ha
     float4 sv = h4f(svh + off);
     float v[4] = { yv.x, yv.y, yv.z, yv.w };
     h128_warp(v, lane);
-    *reinterpret_cast<float4*>(yr) = make_float4(v[0] * 0.08838834764831845f * sv.x, v[1] * 0.08838834764831845f * sv.y,
-                                                 v[2] * 0.08838834764831845f * sv.z, v[3] * 0.08838834764831845f * sv.w);
+    *reinterpret_cast<float4*>(yr) = make_float4(__fmul_rn(__fmul_rn(v[0], 0.08838834764831845f), sv.x), __fmul_rn(__fmul_rn(v[1], 0.08838834764831845f), sv.y),
+                                                 __fmul_rn(__fmul_rn(v[2], 0.08838834764831845f), sv.z), __fmul_rn(__fmul_rn(v[3], 0.08838834764831845f), sv.w));
 }
 
 // As rot_rows_in_g: grid (ceil(K/512), A), 128 threads.
@@ -1380,9 +1381,9 @@ extern "C" __global__ void rot_rows_in_g_w(const float* __restrict__ x, int x_st
     const half* suh = desc[dsel[a]].suh;
     float4 xv = *reinterpret_cast<const float4*>(x + (size_t) tok[a] * x_stride + off);
     float4 sv = h4f(suh + off);
-    float v[4] = { xv.x * sv.x, xv.y * sv.y, xv.z * sv.z, xv.w * sv.w };
+    float v[4] = { __fmul_rn(xv.x, sv.x), __fmul_rn(xv.y, sv.y), __fmul_rn(xv.z, sv.z), __fmul_rn(xv.w, sv.w) };
     h128_warp(v, lane);
-    for (int e = 0; e < 4; ++e) v[e] *= 0.08838834764831845f;
+    for (int e = 0; e < 4; ++e) v[e] = __fmul_rn(v[e], 0.08838834764831845f);
     st4h(xr + (size_t) a * k + off, v);
 }
 
@@ -1398,6 +1399,6 @@ extern "C" __global__ void rot_rows_out_g_w(float* __restrict__ y, int n, const 
     float4 sv = h4f(svh + off);
     float v[4] = { yv.x, yv.y, yv.z, yv.w };
     h128_warp(v, lane);
-    *reinterpret_cast<float4*>(yr) = make_float4(v[0] * 0.08838834764831845f * sv.x, v[1] * 0.08838834764831845f * sv.y,
-                                                 v[2] * 0.08838834764831845f * sv.z, v[3] * 0.08838834764831845f * sv.w);
+    *reinterpret_cast<float4*>(yr) = make_float4(__fmul_rn(__fmul_rn(v[0], 0.08838834764831845f), sv.x), __fmul_rn(__fmul_rn(v[1], 0.08838834764831845f), sv.y),
+                                                 __fmul_rn(__fmul_rn(v[2], 0.08838834764831845f), sv.z), __fmul_rn(__fmul_rn(v[3], 0.08838834764831845f), sv.w));
 }
