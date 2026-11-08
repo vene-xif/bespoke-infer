@@ -351,6 +351,21 @@ impl Expert {
         self.gate.bytes() + self.up.bytes() + self.down.bytes()
     }
 
+    /// Reference: the same Q4L weights with f32 activations (no int8 activation quantization); slow, single thread.
+    pub fn forward_f32(&self, x: &[f32], t: usize) -> Vec<f32> {
+        let (h, inter) = (self.gate.cols, self.gate.rows);
+        let mv = |m: &Q4Mat, v: &[f32]| -> Vec<f32> { (0..m.rows).map(|r| (0..m.cols).map(|c| m.get(r, c) * v[c]).sum()).collect() };
+        let mut y = vec![0f32; t * h];
+        for r in 0..t {
+            let xr = &x[r * h..(r + 1) * h];
+            let (g, u) = (mv(&self.gate, xr), mv(&self.up, xr));
+            let a: Vec<f32> = g.iter().zip(&u).map(|(&g, &u)| g / (1.0 + (-g).exp()) * u).collect();
+            y[r * h..(r + 1) * h].copy_from_slice(&mv(&self.down, &a));
+        }
+        let _ = inter;
+        y
+    }
+
     /// y[t] = down(silu(gate x[t]) · up x[t]) for T ≤ 8 rows of `x` (hidden wide).
     pub fn forward(&self, pool: &SpinPool, x: &[f32], t: usize) -> Vec<f32> {
         let (h, inter) = (self.gate.cols, self.gate.rows);
