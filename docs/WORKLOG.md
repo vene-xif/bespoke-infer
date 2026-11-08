@@ -560,3 +560,10 @@ Entry template:
   `--cuda-graph-trace=graph`); `BESPOKE_PF_TIME=1` adds per-layer syncs (use `=total`).
 - Decode +20 % remains out of reach with the pinned quant (STATUS, owner decision). Hardware counters (ncu, admin-only)
   would unblock GEMM work (STATUS request).
+
+## W1 after L-056 · 2026-11-09 ~03:00 VENE time
+- `scratch/w1_now.sh` (results `scratch/w1-now.out`): prefill 1,440 / 1,328 / 1,420 / 1,392 t/s (**mean ~1,395**; Strata
+  ~1,260 → 1.11×; target 1,512), decode 55.0 / 52.9 / 55.9 / 58.7 t/s (mean ~55.6; acceptance ~0.70–0.72 this run vs
+  0.68–0.82 before — the generated text changed with the prefill numerics, per-step cost did not).
+- Since the session start (W1 ~1,180 / ~63): prefill +18 % (L-048 rotations, L-052 tiled attention, L-056 RoPE table);
+  decode unchanged per step (structural; owner's quant decision).
