@@ -87,13 +87,14 @@ for misses (as Strata does). Status:
   it costs KL** (0.0784 → 0.0856 on 4 reference cases).
 - Diagnosis: ~0.003 KL from int8 activations in the CPU kernel, ~0.0044 from the rounding-only (RTN) Q4L weights,
   which lose to EXL3's full-Hessian encoding in output terms. Also RAM: 51 GB pinned EXL3 + 38 GB Q4L swaps.
-- **Current step:** GPTQ-style Q4L encoding with pooled per-layer Hessians. Just done: Hessian collection
-  (`BESPOKE_HESS=1` in `gpu-stats`, cuda L-047; needs `BESPOKE_MARGIN_MIB=3200` so the 1.3 GB buffers fit) →
-  `/mnt/barbara/bespoke/stats/calib-v0h`; encoder `bespoke-quant encode-q4l --gptq` (`crates/quant/src/gptq.rs`).
-  GPTQ encode costs 235 s/layer (~3 h for 48), so the quality check runs on layers 0–11 only: encoding
-  `cpu-tier/v0g` L1–L11 in the background (log `scratch/encode-v0g.log`, ~45 min, L0 done); `cpu-tier/v0-sub` =
-  symlinks to the RTN v0 files for L0–L11. Then KL (4 reference cases, decode path, BESPOKE_MTP=0) for: no tier,
-  `v0-sub`, `v0g`. Target: GPTQ ≤ no-tier KL + small margin, clearly below RTN.
+- **Current step:** finding an encoder whose CPU-tier experts don't raise KL. Results so far (KL, 4 reference cases,
+  decode path; CPU tier only on layers 0–11): no tier 0.0784; RTN Q4L 0.0877; GPTQ with pooled per-layer Hessian, 1 %
+  damping 0.0907 (worse, although `bespoke-quant gptq-check` confirms GPTQ cuts error under its own Hessian 8× for
+  gate) — the pooled Hessian misrepresents cold experts' inputs (quant LOG L-003). **Running now:** GPTQ with 10 %
+  damping on L0–L11 → `/mnt/barbara/bespoke/cpu-tier/v0g10` (log `scratch/encode-v0g10.log`, ~47 min, started ~12:20).
+  Then KL as in WORKLOG 3.6b (`BESPOKE_CPU_TIER=/mnt/barbara/bespoke/cpu-tier/v0g10`). If still worse than RTN: per-expert
+  diagonal scaling of the pooled correlation (H_e = D_e^½ C D_e^½, D_e from `gu_sq`/`dn_sq` per-expert mean squares).
+  Note: even RTN on 12 layers costs +0.009 KL; quality first means the CPU tier can't ship until it's ~neutral.
 
 ## 7. Concrete next plans (in order)
 
@@ -117,6 +118,6 @@ for misses (as Strata does). Status:
 
 - Bespoke HTTP server on VENE: may be stopped during GPU experiments — check `nvidia-smi` and
   `scratch/bserve.log`; restart with `veneserve2.sh start` when the GPU is free.
-- Running: `bespoke-quant encode-q4l --gptq --layers 1..11` on VENE (CPU only, ~45 min from ~11:05).
+- Running: `bespoke-quant encode-q4l --gptq --damp 0.1 --layers 0..11` on VENE (CPU only, ~47 min from ~12:20). Bespoke server is STOPPED (restart with veneserve2.sh when done).
 
-_Last updated: 2026-11-08 ~11:05 (GPTQ L1–L11 encoding; next: KL comparison on layers 0–11)._
+_Last updated: 2026-11-08 ~12:20 (GPTQ 1 % damping rejected; 10 % damping encoding)._

@@ -28,3 +28,18 @@
   Hessian-diagonal proxy too. Experts with very few routed rows (1–60) get noisy importance: pool their statistics
   with the layer's (WORKPLAN calibration decision) before encoding them.
 - **Verdict:** ADOPTED for the CPU tier encoder (learned codebook + importance-weighted scales).
+
+## L-003 · GPTQ into Q4L with pooled per-layer Hessians — worse KL than RTN
+
+- **Date:** 2026-11-08
+- **Change:** `encode-q4l --gptq` (`gptq.rs`): columns quantized in order, rounding error propagated with the upper
+  Cholesky factor of H⁻¹ (1 % damping), Q4L block scales chosen from the updated weights. Hessians: pooled per layer
+  (`BESPOKE_HESS=1 gpu-stats`, 64 chunks × 4,096 tokens, gate/up input over all tokens' MoE inputs, down input over all
+  routed SwiGLU rows; cuda LOG L-047). 235 s per layer (205 experts, 12 threads).
+- **Result:** `gptq-check` (output error under the pooled Hessian, layer 0): gate RTN 0.0043–0.0053 → GPTQ
+  0.0005–0.0006; down 0.0063 → 0.0050 — the encoder works. **KL with the CPU tier on layers 0–11 only (4 cases, decode
+  path):** no tier 0.0784; RTN (v0-sub) 0.0877; GPTQ (v0g) **0.0907**; GPTQ with f32 activations 0.0902.
+- **Read:** the pooled Hessian doesn't describe the inputs cold experts actually get (it's dominated by tokens routed
+  to hot experts); GPTQ pushes error into directions that matter for them. Next tries: stronger damping (0.1, running
+  as `cpu-tier/v0g10`), per-expert diagonal scaling of the pooled correlation, per-expert Hessians for warm experts.
+- **Verdict:** REJECTED with 1 % damping; investigation continues.
