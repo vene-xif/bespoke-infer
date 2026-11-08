@@ -77,6 +77,25 @@ impl Drop for ExpertStore {
     }
 }
 
+/// BESPOKE_LAUNCH_TIME=1: mean host time of graph launches per kind, printed every 256 launches.
+fn launch_timed(kind: usize, g: &cudarc::driver::CudaGraph) -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("BESPOKE_LAUNCH_TIME").is_ok()) {
+        g.launch()?;
+        return Ok(());
+    }
+    static N: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+    static T: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+    let t0 = std::time::Instant::now();
+    g.launch()?;
+    T[kind].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+    if N[kind].fetch_add(1, Relaxed) % 256 == 255 {
+        eprintln!("[launch] {} graph: {:.3} ms mean host time per launch (256)", ["step", "mtp"][kind], T[kind].swap(0, Relaxed) as f64 / 256e6);
+    }
+    Ok(())
+}
+
 impl ExpertStore {
     pub fn build(ck: &Checkpoint, cfg: &Config) -> Result<ExpertStore> {
         use rayon::prelude::*;
@@ -1958,7 +1977,7 @@ impl<'a> Engine<'a> {
                 r?;
                 self.graphs[bucket] = Some(g.ok_or_else(|| anyhow!("empty graph"))?);
             }
-            self.graphs[bucket].as_ref().unwrap().launch()?;
+            launch_timed(0, self.graphs[bucket].as_ref().unwrap())?;
         } else {
             self.step_body()?;
         }
@@ -2295,7 +2314,7 @@ impl<'a> Engine<'a> {
                     r?;
                     self.graphs_mtp[bucket] = Some(g.ok_or_else(|| anyhow!("empty graph"))?);
                 }
-                self.graphs_mtp[bucket].as_ref().unwrap().launch()?;
+                launch_timed(1, self.graphs_mtp[bucket].as_ref().unwrap())?;
                 Ok(())
             })();
             res.and_then(|_| {
