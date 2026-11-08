@@ -143,7 +143,7 @@ Design source: plan-so-far sections A, C, D, E.
 ### Phase 2 resumed (2026-11-08 evening, owner: autonomous until Strata +20 % on every row)
 
 Baseline (code_4097, 512 tokens, k = 2, `BESPOKE_PROF=ev gpu-spec-eval`): plain 46.3 t/s, speculative 58.0 t/s,
-2.42 tokens per round, **41.8 ms per round, GPU busy throughout** (41.9 ms GPU time). W1 target ≥ 107 t/s → a round of
+2.42 tokens per round, **41.8 ms per round** (nsys: main stream busy 76 % — ~31.5 ms kernels, ~9 ms idle: misses 4.2, drafting host trips 2.6, round turnaround 1.8; the event profile counts idle as phase time). W1 target ≥ 107 t/s → a round of
 ≤ ~22 ms at this acceptance. GPU ms per round: expert GEMVs in verify 14.2 (gate/up 6.8, down 4.0, rotations 2.3, mid
 1.1); DeltaNet mixer 6.1; attention projections 5.0; hyper-connections 3.5; attention core 4.2 (index 1.8, core 1.5,
 QSA 0.9); visible miss wait 2.1; routing / descriptors / setup 2.7; drafter ~1.3 GPU (5.2 ms wall).
