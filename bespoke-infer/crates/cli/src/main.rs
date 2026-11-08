@@ -745,6 +745,11 @@ fn main() -> Result<()> {
                 let mut drafts: Vec<u32> = vec![];
                 let (mut n_draft, mut n_acc, mut rounds) = (0usize, 0usize, 0usize);
                 let (mut t_ver, mut t_mtp, mut t_rb, mut t_rows, mut t_pick) = (0f64, 0f64, 0f64, 0f64, 0f64);
+                // BESPOKE_PROF=ev: GPU time per phase over the speculative run (printed per round).
+                eng.prof_flush()?;
+                if let Some(p) = eng.prof.as_mut() {
+                    p.clear();
+                }
                 let t1 = std::time::Instant::now();
                 while out.len() < n {
                     rounds += 1;
@@ -797,7 +802,15 @@ fn main() -> Result<()> {
                 }
                 out.truncate(n);
                 let t_spec = t1.elapsed().as_secs_f64();
+                eng.prof_flush()?;
                 if pass == 1 {
+                    if let Some(p) = &eng.prof {
+                        let tot: f64 = p.values().sum();
+                        let mut v: Vec<(&&str, &f64)> = p.iter().collect();
+                        v.sort_by(|a, b| b.1.partial_cmp(a.1).unwrap());
+                        let v: Vec<String> = v.iter().map(|(k, ms)| format!("{k} {:.2}", *ms / rounds as f64)).collect();
+                        println!("  GPU phases (ms/round, sum {:.2}): {}", tot / rounds as f64, v.join(", "));
+                    }
                     let same = out.iter().zip(&plain).take_while(|(a, b)| a == b).count();
                     tot_plain += t_plain;
                     tot_spec += t_spec;

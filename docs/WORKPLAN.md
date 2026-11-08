@@ -198,7 +198,8 @@ quant kit) continue only as unattended long jobs until the port.
 - [x] **S.3 `core generate`**: decode with KV + recurrent state, CPU sampling; greedy matches `continuations.json`.
 - [x] **S.4 `core serve`**: contract endpoint (`/v1/chat/completions`, `/health`, `/capabilities`), chat template in
   the SDK; curl + Pi.
-- [~] **S.7 Sage core on cherry** (second core; follows docs/recipe/PLAYBOOK.md v2, building the S.6 tooling as it's
+- [-] **S.7 Sage core on cherry** — PAUSED 2026-11-08 by the owner (VENE speed work first); resume at S.7.1 (first
+  question pending: do the defaults quality-first / Q4-class / 64k / Q8 KV apply to Sage, or a larger context?). (second core; follows docs/recipe/PLAYBOOK.md v2, building the S.6 tooling as it's
   needed). Sage A1.5 35B-A3B (Qwen3.6-family hybrid MoE) EXL3 4.0 bpw ≈ 17.5 GB > 16 GB VRAM → experts partly in RAM.
   - [~] S.7.0 Machine profile: `bespoke-profile` (SDK Vulkan + CPU micro-benchmarks: VRAM read BW, GPU f32 / f16
     FMA, host↔GPU DMA copy and zero-copy GPU read of host RAM, submit latency; CPU single / all-thread memory BW and
