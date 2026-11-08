@@ -7,6 +7,12 @@
 
 ## Now
 
+- **CPU expert tier: viable (WORKPLAN 3.2, 2026-11-08).** Decode is PCIe-bound (prefetch can't help a saturated
+  link), so a second path for misses is the lever, as in Strata. New `bespoke-cpu` kernel (4.5-bit lookup format,
+  AVX2/VNNI): 89 µs per expert on 6 cores (≈ one PCIe copy, but in parallel with it); GPU↔CPU handoff 16 µs per layer
+  inside a graph. Quality first look (`bespoke-quant q4l-error`, new quant-kit crate): 4.5-bit CPU encoding is as
+  close to BF16 as the current 3.5-bit EXL3 experts in weight error. Next: calibration statistics, then engine
+  integration of the CPU tier.
 - **Phase 2 (speed) in progress, 2026-11-08.** Depth sweep (`tools/depth_sweep.py`, same prompts on both engines):
   Bespoke prefill now flat ~1,020–1,270 t/s from 8k to 60k (was 735 at 16k and out of memory at 32k: fixed with a
   chunked expert cache that lends VRAM to long prefills and KV growth, plus a 9 % MoE combine fix); Strata 1,040–2,040

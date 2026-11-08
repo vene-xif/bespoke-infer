@@ -232,3 +232,15 @@ Entry template:
 - Learned: `CU_DEVICE_ATTRIBUTE_CAN_USE_HOST_POINTER_FOR_MEM_OPS` isn't in cudarc 0.19's enum; the wait simply works.
   `BESPOKE_SKIP_NVCC=1 cargo check -p bespoke --features cuda` checks the CUDA code on cherry without nvcc.
 - Next: quant kit core (3.3–3.5): calibration statistics from BF16 and the Q4L encoder; then CPU-tier integration.
+
+## 3.5 (first look) · CPU-tier encoding quality · 2026-11-08
+- Done: new crate `bespoke-infer/crates/quant` (`bespoke-quant`, the kit's CLI), subcommand `q4l-error`. Quant LOG L-001.
+- Measured (90 expert matrices): EXL3 3.5-bit 0.0085, Q4L IQ4_NL 0.0067, Q4L learned codebook 0.0063, Q4L Hadamard
+  0.0065 relative weight error. Reproduce on VENE: `target/release/bespoke-quant q4l-error --bf16
+  /mnt/barbara/bespoke/models/Qwen3.8-Flash-Next-bf16 --exl3 /mnt/barbara/bespoke/models/Qwen3.8-Flash-Next-exl3-3.68bpw_h6_ng8`
+  (~10 min, CPU only).
+- Learned: BF16 experts are fused per layer (`experts.gate_up_proj` [512, 1280, 2560], gate = rows 0..640, up = 640..1280
+  — confirmed by matching errors against EXL3's separate gate/up; `experts.down_proj` [512, 2560, 640]). EXL3
+  `Linear::weight()` is in × out.
+- Next: 3.4 calibration statistics (per-expert input second moments from the engine) → importance-weighted Q4L and a
+  fair EXL3 comparison; then CPU-tier integration in the engine.
