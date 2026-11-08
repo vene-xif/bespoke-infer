@@ -38,6 +38,19 @@ enum Cmd {
         #[arg(long)]
         stats: Option<PathBuf>,
     },
+    /// Check the GPTQ encoder: output error tr(ΔW H ΔWᵀ) / tr(W H Wᵀ) under the pooled layer Hessian, RTN vs GPTQ.
+    GptqCheck {
+        #[arg(long)]
+        bf16: PathBuf,
+        #[arg(long)]
+        stats: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        layer: usize,
+        #[arg(long, value_delimiter = ',', default_value = "0,300")]
+        experts: Vec<usize>,
+        #[arg(long, default_value_t = 0.01)]
+        damp: f64,
+    },
     /// Encode the CPU tier (WORKPLAN 3.6b): per layer, the `fraction` least-routed experts (by the statistics' counts)
     /// in Q4L with a learned codebook and importance-weighted scales (cold experts' statistics pooled toward the layer
     /// mean). Writes `L{layer}.q4l` files (format in `write_q4l`).
@@ -383,8 +396,61 @@ fn encode_q4l(bf16: PathBuf, stats: PathBuf, fraction: f64, prior: f64, out: Pat
     Ok(())
 }
 
+/// tr(D H Dᵀ) / tr(W H Wᵀ) with D = W − Ŵ, rows of `cols`.
+fn h_err(w: &[f32], q: &[f32], h: &[f32], cols: usize) -> f64 {
+    let rows = w.len() / cols;
+    let (mut num, mut den) = (0f64, 0f64);
+    let mut hd = vec![0f64; cols];
+    let mut hw = vec![0f64; cols];
+    for r in 0..rows {
+        let wr = &w[r * cols..(r + 1) * cols];
+        let qr = &q[r * cols..(r + 1) * cols];
+        for i in 0..cols {
+            let (mut a, mut b) = (0f64, 0f64);
+            for j in 0..cols {
+                let hij = h[i * cols + j] as f64;
+                a += hij * (wr[j] - qr[j]) as f64;
+                b += hij * wr[j] as f64;
+            }
+            hd[i] = a;
+            hw[i] = b;
+        }
+        for i in 0..cols {
+            num += (wr[i] - qr[i]) as f64 * hd[i];
+            den += wr[i] as f64 * hw[i];
+        }
+    }
+    num / den
+}
+
+fn gptq_check(bf16: PathBuf, stats: PathBuf, layer: usize, experts: Vec<usize>, damp: f64) -> Result<()> {
+    let ckb = Checkpoint::open(&bf16)?;
+    let st = Stats::open(&stats)?;
+    let (h, i) = (st.h, st.inter);
+    let hg = hess_layer(&stats.join("hess_gu.f32"), layer, h)?;
+    let hd = hess_layer(&stats.join("hess_dn.f32"), layer, i)?;
+    let ug = gptq::hinv_upper(&hg, h, damp);
+    let ud = gptq::hinv_upper(&hd, i, damp);
+    println!("layer {layer}: expert matrix  rtn  rtn-imp  gptq   (output error under the pooled Hessian)");
+    for e in experts {
+        for (mat, name, row0, nrows, down) in [("gate", "gate_up_proj", 0usize, 640usize, false), ("down", "down_proj", 0, 2560, true)] {
+            let (w, cols) = bf16_slice(&ckb, &format!("{P}.layers.{layer}.mlp.experts.{name}"), e, row0, nrows)?;
+            let hm = if down { &hd } else { &hg };
+            let cb = learned_codebook(&w);
+            let rtn = dequant(&Q4Mat::quantize(&w, nrows, cols, cb));
+            let imp: Vec<f32> = (0..cols).map(|c| hm[c * cols + c]).collect();
+            let rimp = dequant(&Q4Mat::quantize_weighted(&w, nrows, cols, cb, Some(&imp)));
+            let mut wc = w.clone();
+            let g = dequant(&gptq::gptq_q4l(&mut wc, nrows, cols, if down { &ud } else { &ug }, cb));
+            println!("  {e:4} {mat:5}  {:.5}  {:.5}  {:.5}", h_err(&w, &rtn, hm, cols), h_err(&w, &rimp, hm, cols), h_err(&w, &g, hm, cols));
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     match Cli::parse().cmd {
+        Cmd::GptqCheck { bf16, stats, layer, experts, damp } => gptq_check(bf16, stats, layer, experts, damp),
         Cmd::Q4lError { bf16, exl3, layers, experts, stats } => q4l_error(bf16, exl3, layers, experts, stats),
         Cmd::EncodeQ4l { bf16, stats, fraction, prior, out, layers, gptq, damp } => encode_q4l(bf16, stats, fraction, prior, out, layers, gptq, damp),
     }
