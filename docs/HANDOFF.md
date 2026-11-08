@@ -92,8 +92,9 @@ for misses (as Strata does). Status:
   damping 0.0907 (worse, although `bespoke-quant gptq-check` confirms GPTQ cuts error under its own Hessian 8× for
   gate) — the pooled Hessian misrepresents cold experts' inputs (quant LOG L-003). **Running now:** GPTQ with 10 %
   damping on L0–L11 → `/mnt/barbara/bespoke/cpu-tier/v0g10` (log `scratch/encode-v0g10.log`, ~47 min, started ~12:20).
-  Then KL as in WORKLOG 3.6b (`BESPOKE_CPU_TIER=/mnt/barbara/bespoke/cpu-tier/v0g10`). If still worse than RTN: per-expert
-  diagonal scaling of the pooled correlation (H_e = D_e^½ C D_e^½, D_e from `gu_sq`/`dn_sq` per-expert mean squares).
+  A chain script `scratch/kl_chain.sh` (running) then encodes the per-expert scaled-correlation variant
+  (`encode-q4l --gptq --scaled` → `cpu-tier/v0gs`, H_e = D_e C D_e) and appends KL for v0g10 and v0gs to
+  `scratch/kl-chain.out` (ends with "done"; ~2 h total). Compare against: no tier 0.0784, RTN 0.0877, GPTQ 1 % 0.0907.
   Note: even RTN on 12 layers costs +0.009 KL; quality first means the CPU tier can't ship until it's ~neutral.
 
 ## 7. Concrete next plans (in order)
@@ -118,6 +119,6 @@ for misses (as Strata does). Status:
 
 - Bespoke HTTP server on VENE: may be stopped during GPU experiments — check `nvidia-smi` and
   `scratch/bserve.log`; restart with `veneserve2.sh start` when the GPU is free.
-- Running: `bespoke-quant encode-q4l --gptq --damp 0.1 --layers 0..11` on VENE (CPU only, ~47 min from ~12:20). Bespoke server is STOPPED (restart with veneserve2.sh when done).
+- Running: v0g10 encode, then `scratch/kl_chain.sh` (encode v0gs + two gpu-forward KL runs; uses the GPU). Bespoke server is STOPPED until the chain prints "done" (then `veneserve2.sh start`).
 
-_Last updated: 2026-11-08 ~12:20 (GPTQ 1 % damping rejected; 10 % damping encoding)._
+_Last updated: 2026-11-08 ~12:30 (encoder comparison chain running; results in scratch/kl-chain.out)._
