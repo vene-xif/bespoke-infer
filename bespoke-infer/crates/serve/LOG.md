@@ -96,3 +96,25 @@ None.
   conversation prefix reuse); cache from RAM vs from disk: identical.
 - **Verdict:** ADOPTED. On VENE the serve script sets `BESPOKE_PCACHE_DIR=/mnt/barbara/bespoke/pcache` (empty
   value disables spill).
+
+## L-007 · Constrained decoding with llguidance (WORKPLAN 1.3)
+
+- **Date:** 2026-11-08
+- **Change:** `constrain.rs`: per-request Lark grammar for llguidance 1.9 (MIT, Rust; token trie built once per
+  server from tokenizer.json with `toktrie_hf_tokenizers`, logits width from config `vocab_size`, EOS =
+  `<|im_end|>`, `<|endoftext|>`). `response_format` (`json_object`, `json_schema`) → `%json`; `tool_choice`
+  `required` / named function → the model's Qwen3-Coder XML call format with per-parameter values (strings raw,
+  string enums as alternatives, other types `%json`; required params mandatory, optional ones optional, schema order;
+  parallel calls joined by `\n` unless `parallel_tool_calls: false` or a named function); `tool_choice: none` →
+  `<tool_call>` logit -inf. When the prompt ends inside `<think>`, the grammar starts with free text up to the
+  `</think>` token. `</think>`, `<tool_call>`, `</tool_call>` are added tokens: grammars reference them by id
+  (`<[id]>`), as text they never match. The mask (`compute_mask_or_eos`: EOS-only once the grammar is complete) is
+  applied before every sample, including each speculative verify row after committing the rows before it; drafts the
+  mask rules out are rejected as usual.
+- **Result:** `tools/serve_matrix.py` 26/26 on VENE (forced / named calls with and without thinking, enum respected,
+  `none`, JSON schema with and without thinking, JSON object, missing named tool → 400). Speed (500-token JSON list,
+  warm, greedy): 98.7 t/s with the grammar vs 98.8 t/s without (acceptance 93–94 %). Unit tests incl. a real-tokenizer
+  test (`BESPOKE_TEST_TOKENIZER=<tokenizer.json> cargo test -p bespoke-serve constrain`).
+- **Limits:** `tool_choice: auto` isn't constrained (tool calls parsed after the fact, as before); fixed parameter
+  order; masks computed on the host (GPU masks with WORKPLAN 2.4).
+- **Verdict:** ADOPTED.

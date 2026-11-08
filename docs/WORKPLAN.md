@@ -76,7 +76,7 @@ Scope and gap list: `docs/MVP.md`. Order chosen so quick wins land first and eac
   in host RAM, spilling to `/mnt/barbara`, chosen by longest token-prefix match, LRU eviction; a
   budget knob. Must stay correct with speculative decoding and the expert cache. Measure
   alternating-session re-prefill time before and after.
-- [ ] **1.3 Constrained decoding** (gap 1): `tool_choice` (`auto`/`none`/`required`/named),
+- [x] **1.3 Constrained decoding** (gap 1): `tool_choice` (`auto`/`none`/`required`/named),
   strict JSON-schema tool arguments (inside the Qwen3-Coder XML tool-call format), `response_format`
   (`json_object`, `json_schema`). Shape: grammar automaton on CPU (evaluate llguidance / XGrammar /
   own; Rust preferred), token mask applied on GPU before sampling, masks per draft row in verify;

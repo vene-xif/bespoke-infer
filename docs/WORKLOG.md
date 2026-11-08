@@ -96,3 +96,16 @@ Entry template:
   ignored an empty value; it now uses `${VAR-default}`. A stray spill dir `none/` was created and removed.
 - State: server running on VENE (barbara paths, ctx 65536, cache dir `/mnt/barbara/bespoke/pcache`).
 - Next: 1.3 constrained decoding.
+
+## 1.3 · Constrained decoding · 2026-11-08
+- Done: `crates/serve/src/constrain.rs` (llguidance grammars), masks in all generation paths of `run_job_cached`
+  (plain, greedy-spec, sampled-spec), `Job.constraint`, `AppState.grammar` (built on a thread while the engine
+  loads, `crates/cli/src/main.rs` `start_server`), matrix checks in `tools/serve_matrix.py`. Deps: `llguidance`
+  1.9.1, `toktrie_hf_tokenizers` 1.9.1 (pulls tokenizers 0.21 alongside our 0.23). Serve LOG L-007.
+- Measured: matrix 26/26; grammar overhead ~0 (98.7 vs 98.8 t/s). Reproduce: `python3
+  bespoke-infer/tools/serve_matrix.py http://localhost:8095` on VENE.
+- Learned: added tokens (`</think>`, `<tool_call>`) must be referenced by id in llguidance grammars;
+  `compute_mask` errors once the grammar is complete (use `compute_mask_or_eos`). Cargo.lock lives at the repo root:
+  commit it with dependency changes, or VENE's build dirties its checkout and pushes get rejected (VENE pushes use
+  updateInstead).
+- Next: 1.4 llama.cpp native endpoints.
