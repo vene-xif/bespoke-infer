@@ -87,6 +87,27 @@ for this exact job; we can't match that with our resources).
   calibration for cold experts; requantization cost; GGUF reading for Strata parity.
 - Out for the main model: pruning, merging, skipping, compression (too lossy).
 
+### F build approach and tier notes (2026-11-08)
+
+- **Profile first.** Measure the real hot/cold expert distribution before fixing the tier design.
+  Owner's prior on other models: "globally hot" ≈ 50%+ of experts; VRAM holds ~32%, so much of the
+  hot set streams. The data might favour **two tiers** (GPU-resident-or-streamed, and primarily-CPU)
+  over three.
+- **Residency is organic per prompt and per session** (the hot set settles within a prompt or
+  session and then gives a flat speed-up for a long time). Tune the cache's adaptation timescale on
+  real sessions; seed the cache from prefill routing; consider saving and restoring cache scores
+  with session KV snapshots.
+- **Formats**: one encoding per expert in the RAM image (125 GB RAM; one full expert set ≈ 53 GB).
+  Every format needs a GPU kernel, so experts can be promoted without re-encoding; CPU-tier formats
+  additionally need an AVX2/VNNI kernel (i5-12400F: 6P/12T, AVX2 + AVX-VNNI). The CPU tier can
+  afford more bits (size is irrelevant there).
+- **Resident-tier bit width trades directly against hits** (3.5 bit ≈ 32% resident, 3 bit ≈ 37%):
+  search it jointly with KL and hit rate.
+- **Build**: quantize every expert once per tier format and keep all sets on SSD
+  (`/mnt/barbara`, native btrfs NVMe, 2.9 TB free). A profile is a per-expert selection; assembling
+  a bundle copies the chosen encodings. Changing the mix is minutes, not a requant.
+- Copy of the model and n-gram table to `/mnt/barbara/bespoke/models/` (cheap read-path test).
+
 ## G. KV cache (future)
 
 - Per-layer layout search (RadianceMemory AutoQuant) with KVarN as one candidate layout. Draft
