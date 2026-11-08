@@ -91,15 +91,12 @@ for misses (as Strata does). Status:
   it costs KL** (0.0784 → 0.0856 on 4 reference cases).
 - Diagnosis: ~0.003 KL from int8 activations in the CPU kernel, ~0.0044 from the rounding-only (RTN) Q4L weights,
   which lose to EXL3's full-Hessian encoding in output terms. Also RAM: 51 GB pinned EXL3 + 38 GB Q4L swaps.
-- **Current step:** finding an encoder whose CPU-tier experts don't raise KL. Results so far (KL, 4 reference cases,
-  decode path; CPU tier only on layers 0–11): no tier 0.0784; RTN Q4L 0.0877; GPTQ with pooled per-layer Hessian, 1 %
-  damping 0.0907 (worse, although `bespoke-quant gptq-check` confirms GPTQ cuts error under its own Hessian 8× for
-  gate) — the pooled Hessian misrepresents cold experts' inputs (quant LOG L-003). **Running now:** GPTQ with 10 %
-  damping on L0–L11 → `/mnt/barbara/bespoke/cpu-tier/v0g10` (log `scratch/encode-v0g10.log`, started ~11:00 VENE time).
-  A chain script `scratch/kl_chain.sh` (running) then encodes the per-expert scaled-correlation variant
-  (`encode-q4l --gptq --scaled` → `cpu-tier/v0gs`, H_e = D_e C D_e) and appends KL for v0g10 and v0gs to
-  `scratch/kl-chain.out` (ends with "done"; expected ~12:55 VENE time). Compare against: no tier 0.0784, RTN 0.0877, GPTQ 1 % 0.0907.
-  Note: even RTN on 12 layers costs +0.009 KL; quality first means the CPU tier can't ship until it's ~neutral.
+- **Current step:** finding an encoder whose CPU-tier experts don't raise KL (quality first: the tier can't ship until
+  ~neutral). KL (4 reference cases, decode path, CPU tier on layers 0–11 only, cap 1): no tier 0.0784; RTN 0.0877;
+  GPTQ pooled Hessian 1 % damping 0.0907; **GPTQ 10 % damping 0.0829 (best)**; per-expert scaled correlation 0.0874
+  (quant LOG L-003). **Running now:** `scratch/kl_chain2.sh` on VENE: GPTQ with 30 % and 100 % damping on L0–L11
+  (`cpu-tier/v0g30`, `v0g100`), then KL for each, appended to `scratch/kl-chain2.out` (ends with "done"; ~2 h,
+  started ~13:00 VENE time). Then: best damping + f32/int16 activations in the CPU kernel.
 
 ## 7. Concrete next plans (in order)
 
@@ -123,6 +120,6 @@ for misses (as Strata does). Status:
 
 - Bespoke HTTP server on VENE: may be stopped during GPU experiments — check `nvidia-smi` and
   `scratch/bserve.log`; restart with `veneserve2.sh start` when the GPU is free.
-- Running: v0g10 encode, then `scratch/kl_chain.sh` (encode v0gs + two gpu-forward KL runs; uses the GPU). Bespoke server is STOPPED until the chain prints "done" (then `veneserve2.sh start`).
+- Running: `scratch/kl_chain2.sh` (two GPTQ encodes on CPU, then two gpu-forward KL runs on the GPU). Bespoke server is STOPPED until kl-chain2.out says "done" (then `veneserve2.sh start`).
 
-_Last updated: 2026-11-08 11:40 VENE time (encoder comparison chain running; results ~12:55 in scratch/kl-chain.out)._
+_Last updated: 2026-11-08 ~13:00 VENE time (damping sweep chain running)._

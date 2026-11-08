@@ -43,3 +43,7 @@
   to hot experts); GPTQ pushes error into directions that matter for them. Next tries: stronger damping (0.1, running
   as `cpu-tier/v0g10`), per-expert diagonal scaling of the pooled correlation, per-expert Hessians for warm experts.
 - **Verdict:** REJECTED with 1 % damping; investigation continues.
+- **Addendum (damping, scaled correlation; CPU tier on layers 0–11, KL 4 cases):** GPTQ 10 % damping (`v0g10`)
+  **0.0829**; per-expert scaled correlation H_e = D_e C D_e, 1 % damping (`v0gs`) 0.0874. Reference: no tier 0.0784,
+  RTN 0.0877, GPTQ 1 % 0.0907. Stronger damping halves the tier's added KL vs RTN; next: 30 % / 100 % damping, then
+  better activation precision in the CPU kernel (~0.003 of the remaining gap was int8 activations in L-046's test).
