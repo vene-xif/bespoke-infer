@@ -123,7 +123,11 @@ Design source: plan-so-far sections A, C, D, E.
 - [ ] **2.5 Draft length**: temperature-calibrated confidence cut, then a cost-aware cut using
   expected miss cost; then (if needed) a tiny acceptance predictor (inputs: drafter hidden state,
   draft probabilities, position, recent acceptance). Re-test k = 3/4.
-- [ ] **2.6 Prefetch**: draft-informed prefetch for verify; same-layer tiny-net expert predictor
+- **Reprioritized 2026-11-08:** decode verify is PCIe-bandwidth-bound (cuda LOG L-029: ~175 misses × 2.36 MB per
+  3-row verify keep the link busy; prefetch only moves copies earlier on a saturated link). Prefetch (2.6) and longer
+  drafts wait; next is the CPU tier prototype (3.2), which adds a second path for misses (DDR4 in parallel with
+  PCIe), as Strata does. 2.4 (host-free loop) follows.
+- [ ] **2.6 Prefetch** (deferred: see above): draft-informed prefetch for verify; same-layer tiny-net expert predictor
   (optionally 2–3 layers ahead); router-score-aware eviction; token-ID tables for prefill planning;
   prompt-seeded cache and per-session cache scores (restore with prompt-cache states from 1.2).
 - [ ] **2.7 Prefill gaps**: whatever 0.2 and 2.1 show (n-gram read path, prefill at depth vs
@@ -138,7 +142,7 @@ the GPU-tier encoding (too expensive to reproduce on VENE).
 
 - [ ] **3.1 Hot/cold profiling** from 2.2 traces: global hotness distribution, per-session
   settling, VRAM coverage. Decide two vs three tiers with data.
-- [ ] **3.2 CPU tier prototype**: AVX2/VNNI kernel (4–5-bit non-uniform codes, `pshufb` lookup,
+- [~] **3.2 CPU tier prototype** (started 2026-11-08, moved ahead of 2.4/2.6): AVX2/VNNI kernel (4–5-bit non-uniform codes, `pshufb` lookup,
   int8 activations, row-interleaved, pinned spin pool, huge pages) and the GPU↔CPU handoff (mapped
   host memory, flags, busy-poll worker, `cuStreamWaitValue32` in graphs). Measure µs per expert at
   T = 1..5 and handoff latency. Viable at ≤ 100 µs per 4-bit expert end to end. Decides tier 3.
