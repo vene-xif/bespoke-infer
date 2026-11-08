@@ -90,8 +90,10 @@ for misses (as Strata does). Status:
 - **Current step:** GPTQ-style Q4L encoding with pooled per-layer Hessians. Just done: Hessian collection
   (`BESPOKE_HESS=1` in `gpu-stats`, cuda L-047; needs `BESPOKE_MARGIN_MIB=3200` so the 1.3 GB buffers fit) →
   `/mnt/barbara/bespoke/stats/calib-v0h`; encoder `bespoke-quant encode-q4l --gptq` (`crates/quant/src/gptq.rs`).
-  Next action: time one layer, encode the 40 % tier as `cpu-tier/v0g`, rerun the KL check (target: KL with the tier
-  ≤ no-tier KL 0.0784), then the serving A/B.
+  GPTQ encode costs 235 s/layer (~3 h for 48), so the quality check runs on layers 0–11 only: encoding
+  `cpu-tier/v0g` L1–L11 in the background (log `scratch/encode-v0g.log`, ~45 min, L0 done); `cpu-tier/v0-sub` =
+  symlinks to the RTN v0 files for L0–L11. Then KL (4 reference cases, decode path, BESPOKE_MTP=0) for: no tier,
+  `v0-sub`, `v0g`. Target: GPTQ ≤ no-tier KL + small margin, clearly below RTN.
 
 ## 7. Concrete next plans (in order)
 
@@ -115,6 +117,6 @@ for misses (as Strata does). Status:
 
 - Bespoke HTTP server on VENE: may be stopped during GPU experiments — check `nvidia-smi` and
   `scratch/bserve.log`; restart with `veneserve2.sh start` when the GPU is free.
-- No other long jobs running unless noted here.
+- Running: `bespoke-quant encode-q4l --gptq --layers 1..11` on VENE (CPU only, ~45 min from ~11:05).
 
-_Last updated: 2026-11-08 ~11:00 (Hessian stats done; GPTQ encoder built, about to time one layer)._
+_Last updated: 2026-11-08 ~11:05 (GPTQ L1–L11 encoding; next: KL comparison on layers 0–11)._
