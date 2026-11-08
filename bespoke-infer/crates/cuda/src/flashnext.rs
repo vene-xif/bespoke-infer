@@ -664,6 +664,9 @@ pub struct Engine<'a> {
     /// main layer's experts; 1 = a draft: the MTP layer's experts; 2 = a prefill pass: one layer's per-expert row
     /// counts), u8 layer count or layer, u16 entry count, then u16 entries (kind 2: u32 counts).
     pub(crate) route_trace: Option<std::io::BufWriter<std::fs::File>>,
+    /// BESPOKE_STATS=1: calibration statistics from prefill (WORKPLAN 3.4): per (layer, expert) sums of squares of the
+    /// gate/up input features [L][E][H], of the down input features [L][E][I], and routed row counts [L][E].
+    pub stats: Option<(CudaSlice<f32>, CudaSlice<f32>, Vec<u64>)>,
     /// Prefetch study (BESPOKE_PREFETCH_EVAL=1): layer l+1's experts predicted from layer l's MoE input, and the
     /// running (predicted ∩ actual, actual, predicted ∩ actual misses, actual misses) counts.
     pub(crate) pred_idx: CudaSlice<i32>,
@@ -899,6 +902,22 @@ impl<'a> Engine<'a> {
             snap.0 = usize::MAX;
         }
         let _ = self.n_stage;
+        Ok(())
+    }
+
+    /// Write the calibration statistics (BESPOKE_STATS=1) to `dir`: `gu_sq.f32` [L][E][H], `dn_sq.f32` [L][E][I]
+    /// (little-endian f32 sums of squares), `counts.json` ([L][E] routed rows, plus the dims).
+    pub fn stats_dump(&self, dir: &std::path::Path) -> Result<()> {
+        let Some((gu, dn, cnt)) = self.stats.as_ref() else { anyhow::bail!("statistics are off (BESPOKE_STATS=1)") };
+        std::fs::create_dir_all(dir)?;
+        let s = self.gpu.stream.clone();
+        let to_bytes = |v: Vec<f32>| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        std::fs::write(dir.join("gu_sq.f32"), to_bytes(s.clone_dtoh(gu)?))?;
+        std::fs::write(dir.join("dn_sq.f32"), to_bytes(s.clone_dtoh(dn)?))?;
+        let c = &self.cfg;
+        let j = serde_json::json!({"layers": c.num_hidden_layers, "experts": c.num_experts, "hidden": c.hidden_size,
+            "inter": c.moe_intermediate_size, "counts": cnt});
+        std::fs::write(dir.join("counts.json"), serde_json::to_vec(&j)?)?;
         Ok(())
     }
 
@@ -1417,6 +1436,12 @@ impl<'a> Engine<'a> {
             route_all,
             rec_all,
             route_rows: 1,
+            stats: if std::env::var("BESPOKE_STATS").as_deref() == Ok("1") {
+                let (nl, ne) = (cfg.num_hidden_layers, cfg.num_experts);
+                Some((s.alloc_zeros::<f32>(nl * ne * cfg.hidden_size)?, s.alloc_zeros::<f32>(nl * ne * cfg.moe_intermediate_size)?, vec![0u64; nl * ne]))
+            } else {
+                None
+            },
             route_trace: std::env::var("BESPOKE_ROUTE_TRACE").ok().and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok()).map(std::io::BufWriter::new),
             pred_idx,
             pred_w,

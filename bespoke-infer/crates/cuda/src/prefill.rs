@@ -41,6 +41,7 @@ pub struct PrefillKernels {
     ple_conv: CudaFunction,
     combine_chunk: CudaFunction,
     combine_csr: CudaFunction,
+    stats_sq: CudaFunction,
     add_shared: CudaFunction,
     /// EXL3 GEMM v2 (mma, weights decoded into fragments; flashnext module). BESPOKE_PF_GEMM=1: the old one.
     gemm2: Option<CudaFunction>,
@@ -57,6 +58,7 @@ impl PrefillKernels {
         gdn.set_attribute(cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 65536)?;
         let (combine_chunk, add_shared) = (f("moe_combine_chunk")?, f("moe_add_shared")?);
         let combine_csr = f("moe_combine_csr")?;
+        let stats_sq = f("moe_stats_sq")?;
         let (gemm2, gemm2_g, dense3) = if std::env::var("BESPOKE_PF_GEMM").as_deref() == Ok("1") {
             (None, None, None)
         } else {
@@ -66,6 +68,7 @@ impl PrefillKernels {
         Ok(PrefillKernels {
             combine_chunk,
             combine_csr,
+            stats_sq,
             add_shared,
             gemm2,
             gemm2_g,
@@ -1430,6 +1433,11 @@ impl<'a> Engine<'a> {
             by_e[e as usize].push((i / nr, i % nr));
         }
         let used: Vec<usize> = (0..c.num_experts).filter(|&e| !by_e[e].is_empty()).collect();
+        if let Some((_, _, cnt)) = self.stats.as_mut() {
+            for (e, v) in by_e.iter().enumerate() {
+                cnt[l * c.num_experts + e] += v.len() as u64;
+            }
+        }
         if self.route_trace.is_some() {
             let counts: Vec<u32> = by_e.iter().map(|v| v.len() as u32).collect();
             self.trace(2, l as u8, &counts, true);
@@ -1512,7 +1520,7 @@ impl<'a> Engine<'a> {
             r0: usize,
             na: usize,
             n_work: usize,
-            off: [usize; 12], // descs, tok, dg, du, dd, wg, wu, wd, ent_row, ent_w, seg_tok, seg_off
+            off: [usize; 13], // descs, tok, dg, du, dd, wg, wu, wd, ent_row, ent_w, seg_tok, seg_off, eid
             nseg: usize,
         }
         let mut meta: Vec<u8> = vec![];
@@ -1608,6 +1616,7 @@ impl<'a> Engine<'a> {
                 push(&mut meta, &bytes(&ent_w)),
                 push(&mut meta, &bytes(&seg_tok)),
                 push(&mut meta, &bytes(&seg_off)),
+                push(&mut meta, &bytes(&experts.iter().map(|&e| e as i32).collect::<Vec<i32>>())),
             ];
             max_na = max_na.max(row - r0);
             plans.push(ChunkPlan { staged, half, copies, r0, na: row - r0, n_work: work.len(), off, nseg: seg_tok.len() });
@@ -1663,6 +1672,18 @@ impl<'a> Engine<'a> {
                 let mut b = s.launch_builder(&pk.swiglu);
                 b.arg(&ys[0]).arg(&ys[1]).arg(&mut act).arg(&nn);
                 unsafe { b.launch(flat(nn))? };
+            }
+            if let Some((gu_acc, dn_acc, _)) = self.stats.as_mut() {
+                let (eid, hi_, ii_) = (a(12), h as i32, inter as i32);
+                let null: u64 = 0;
+                let mut gv = gu_acc.slice_mut(l * c.num_experts * h..(l + 1) * c.num_experts * h);
+                let mut b = s.launch_builder(&pk.stats_sq);
+                b.arg(x).arg(&tok_d).arg(&dg_d).arg(&eid).arg(&mut gv).arg(&hi_);
+                unsafe { b.launch(g2(h / 128, na, 128, 0))? };
+                let mut dv = dn_acc.slice_mut(l * c.num_experts * inter..(l + 1) * c.num_experts * inter);
+                let mut b = s.launch_builder(&pk.stats_sq);
+                b.arg(&act).arg(&null).arg(&dg_d).arg(&eid).arg(&mut dv).arg(&ii_);
+                unsafe { b.launch(g2(inter / 128, na, 128, 0))? };
             }
             // Down: rows of `act` are local 0..na; gather is the identity.
             let mut xr = tmp::<half::f16>(&s, na * inter)?;

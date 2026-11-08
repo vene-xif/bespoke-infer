@@ -1262,3 +1262,16 @@ extern "C" __global__ void moe_add_shared(const float* __restrict__ ys, const fl
     if (idx >= (size_t) T * h) return;
     out[idx] += sigm(sg[idx / h]) * ys[idx];
 }
+
+// Calibration statistics (WORKPLAN 3.4, cuda LOG L-045): per expert, the sum of squares of each input feature over the
+// rows routed to it. acc[eid[dsel[j]] * n + i] += x[tok[j] * n + i]^2 for chunk-local row j (tok = nullptr: row j).
+// grid (n / 128, na), block 128. Order-dependent float sums are fine for statistics.
+extern "C" __global__ void moe_stats_sq(const float* __restrict__ x, const int* __restrict__ tok, const int* __restrict__ dsel,
+                                        const int* __restrict__ eid, float* __restrict__ acc, int n)
+{
+    int j = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    int src = tok ? tok[j] : j;
+    float v = x[(size_t) src * n + i];
+    atomicAdd(&acc[(size_t) eid[dsel[j]] * n + i], v * v);
+}

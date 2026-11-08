@@ -6,6 +6,7 @@ license.workspace = true
 version.workspace = true
 
 [dependencies]
+serde_json.workspace = true
 anyhow.workspace = true
 bespoke-exl3 = { path = "../exl3" }
 bespoke-model = { path = "../model" }

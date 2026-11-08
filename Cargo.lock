@@ -195,6 +195,7 @@ dependencies = [
  "half",
  "rayon",
  "safetensors",
+ "serde_json",
 ]
 
 [[package]]

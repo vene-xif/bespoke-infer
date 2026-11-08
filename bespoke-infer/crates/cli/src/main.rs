@@ -64,6 +64,25 @@ enum Cmd {
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         thinking: bool,
     },
+    /// Calibration statistics (WORKPLAN 3.4): prefill a text file in chunks of `chunk` tokens with BESPOKE_STATS=1 and
+    /// write per-expert input sums of squares and routed counts to `out` (`Engine::stats_dump`).
+    #[cfg(feature = "cuda")]
+    GpuStats {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        ngram: PathBuf,
+        /// Plain text (UTF-8); split into chunks after tokenization.
+        #[arg(long)]
+        text: PathBuf,
+        #[arg(long, default_value_t = 4096)]
+        chunk: usize,
+        /// Stop after this many chunks (0: all).
+        #[arg(long, default_value_t = 0)]
+        max_chunks: usize,
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// GPU ↔ CPU handoff latency probe (WORKPLAN 3.2): `n` floats each way through mapped host memory and stream
     /// memory waits.
     #[cfg(feature = "cuda")]
@@ -439,6 +458,33 @@ fn main() -> Result<()> {
         Cmd::CudaCheck { model, tensors } => cuda_check(model, tensors),
         #[cfg(feature = "cuda")]
         Cmd::Serve { model, ngram, addr, name, ctx, max_tokens, thinking } => serve(model, ngram, addr, name, ctx, max_tokens, thinking),
+        #[cfg(feature = "cuda")]
+        Cmd::GpuStats { model, ngram, text, chunk, max_chunks, out } => {
+            std::env::set_var("BESPOKE_STATS", "1");
+            let tok = bespoke_serve::text::Tokenizer::open(&model)?;
+            let ids = tok.encode(&std::fs::read_to_string(&text)?)?;
+            let ck = bespoke_model::Checkpoint::open(&model)?;
+            let cfg = bespoke_model::flashnext::Config::load(&model)?;
+            let gpu = bespoke_cuda::Gpu::new(0)?;
+            let store = bespoke_cuda::flashnext::ExpertStore::build(&ck, &cfg)?;
+            let ngt = bespoke_model::flashnext::NgramTable::open(&ngram)?;
+            let mut eng = bespoke_cuda::flashnext::Engine::new(&gpu, &ck, &store, cfg.clone(), ngt, chunk + 64, usize::MAX)?;
+            let n = ids.len() / chunk;
+            let n = if max_chunks > 0 { n.min(max_chunks) } else { n };
+            eprintln!("{} tokens -> {n} chunks of {chunk}", ids.len());
+            let t0 = std::time::Instant::now();
+            for i in 0..n {
+                let toks = &ids[i * chunk..(i + 1) * chunk];
+                eng.reset()?;
+                let rows = bespoke_model::flashnext::ngram_rows(&cfg, &eng.ngram, toks);
+                eng.prefill(toks, &rows)?;
+                if (i + 1) % 16 == 0 || i + 1 == n {
+                    eng.stats_dump(&out)?;
+                    eprintln!("chunk {}/{n}, {:.0} s", i + 1, t0.elapsed().as_secs_f64());
+                }
+            }
+            Ok(())
+        }
         #[cfg(feature = "cuda")]
         Cmd::CudaHandoffProbe { n, iters } => bespoke_cuda::handoff::probe(&bespoke_cuda::Gpu::new(0)?, n, iters),
         #[cfg(feature = "cuda")]
