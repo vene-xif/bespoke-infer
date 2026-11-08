@@ -10,6 +10,8 @@ use clap::{Parser, Subcommand};
 use rayon::prelude::*;
 use std::path::PathBuf;
 
+mod gptq;
+
 #[derive(Parser)]
 #[command(about = "Bespoke quant kit")]
 struct Cli {
@@ -54,6 +56,12 @@ enum Cmd {
         /// Only these layers (default all).
         #[arg(long, value_delimiter = ',')]
         layers: Vec<usize>,
+        /// GPTQ-style error feedback with the pooled per-layer Hessians in the statistics dir (hess_gu / hess_dn).
+        #[arg(long)]
+        gptq: bool,
+        /// Relative Hessian damping for --gptq.
+        #[arg(long, default_value_t = 0.01)]
+        damp: f64,
     },
 }
 
@@ -317,7 +325,17 @@ fn write_q4l(path: &std::path::Path, experts: &[(usize, [Q4Mat; 3])]) -> Result<
     Ok(())
 }
 
-fn encode_q4l(bf16: PathBuf, stats: PathBuf, fraction: f64, prior: f64, out: PathBuf, layers: Vec<usize>) -> Result<()> {
+/// Layer `l` of a [L][n][n] f32 Hessian file.
+fn hess_layer(path: &std::path::Path, l: usize, n: usize) -> Result<Vec<f32>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).with_context(|| format!("{}", path.display()))?;
+    f.seek(SeekFrom::Start((l * n * n * 4) as u64))?;
+    let mut b = vec![0u8; n * n * 4];
+    f.read_exact(&mut b)?;
+    Ok(b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+}
+
+fn encode_q4l(bf16: PathBuf, stats: PathBuf, fraction: f64, prior: f64, out: PathBuf, layers: Vec<usize>, gptq: bool, damp: f64) -> Result<()> {
     let ckb = Checkpoint::open(&bf16).context("bf16 checkpoint")?;
     let st = Stats::open(&stats)?;
     std::fs::create_dir_all(&out)?;
@@ -331,15 +349,27 @@ fn encode_q4l(bf16: PathBuf, stats: PathBuf, fraction: f64, prior: f64, out: Pat
         order.sort_by_key(|&e| (st.counts[l * st.ne + e], e));
         let mut pick: Vec<usize> = order[..n_pick].to_vec();
         pick.sort();
+        let us: Option<(Vec<f64>, Vec<f64>)> = if gptq {
+            let (h, i) = (st.h, st.inter);
+            let ug = gptq::hinv_upper(&hess_layer(&stats.join("hess_gu.f32"), l, h)?, h, damp);
+            let ud = gptq::hinv_upper(&hess_layer(&stats.join("hess_dn.f32"), l, i)?, i, damp);
+            Some((ug, ud))
+        } else {
+            None
+        };
         let enc: Vec<(usize, [Q4Mat; 3])> = pick
             .par_iter()
             .map(|&e| {
                 let mut m = vec![];
                 for (name, row0, nrows, down) in [("gate_up_proj", 0usize, 640usize, false), ("gate_up_proj", 640, 640, false), ("down_proj", 0, 2560, true)] {
-                    let (w, cols) = bf16_slice(&ckb, &format!("{P}.layers.{l}.mlp.experts.{name}"), e, row0, nrows).unwrap();
-                    let imp = st.imp_pooled(l, e, down, prior);
+                    let (mut w, cols) = bf16_slice(&ckb, &format!("{P}.layers.{l}.mlp.experts.{name}"), e, row0, nrows).unwrap();
                     let cb = learned_codebook(&w);
-                    m.push(Q4Mat::quantize_weighted(&w, nrows, cols, cb, Some(&imp)));
+                    if let Some((ug, ud)) = us.as_ref() {
+                        m.push(gptq::gptq_q4l(&mut w, nrows, cols, if down { ud } else { ug }, cb));
+                    } else {
+                        let imp = st.imp_pooled(l, e, down, prior);
+                        m.push(Q4Mat::quantize_weighted(&w, nrows, cols, cb, Some(&imp)));
+                    }
                 }
                 let [g, u, d]: [Q4Mat; 3] = m.try_into().ok().unwrap();
                 (e, [g, u, d])
@@ -356,6 +386,6 @@ fn encode_q4l(bf16: PathBuf, stats: PathBuf, fraction: f64, prior: f64, out: Pat
 fn main() -> Result<()> {
     match Cli::parse().cmd {
         Cmd::Q4lError { bf16, exl3, layers, experts, stats } => q4l_error(bf16, exl3, layers, experts, stats),
-        Cmd::EncodeQ4l { bf16, stats, fraction, prior, out, layers } => encode_q4l(bf16, stats, fraction, prior, out, layers),
+        Cmd::EncodeQ4l { bf16, stats, fraction, prior, out, layers, gptq, damp } => encode_q4l(bf16, stats, fraction, prior, out, layers, gptq, damp),
     }
 }
