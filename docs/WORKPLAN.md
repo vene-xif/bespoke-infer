@@ -182,6 +182,24 @@ the GPU-tier encoding (too expensive to reproduce on VENE).
 - [ ] **3.8 Drafter quant sweeps** (lossy allowed; oracle = accepted tokens/s): per-importance
   bits, aggressive formats, approximations for missing drafter experts.
 
+## Phase S: new program shape — skeleton core first (owner, 2026-11-08; DESIGN 1b–1b.3, docs/recipe/PLAYBOOK.md)
+
+Order agreed with the owner: (1) shell internals design [x] → (2) build a skeleton core on cherry step by step with the
+owner in the loop, writing the recipe + technique library as we go → (3) port the existing code into the new shape.
+Phase C items are re-done inside the new shape (the old `vk-serve` engine is only cribbed from). Phases 2–3 (VENE speed,
+quant kit) continue only as unattended long jobs until the port.
+
+- [x] **S.1 Reference set** Qwen3.5-0.8B (`refs/qwen35-0.8b/`; data cherry `/mnt/off/bespoke/refs/qwen35-0.8b`, VENE
+  `/mnt/barbara/bespoke/refs/qwen35-0.8b`).
+- [~] **S.2 `core forward`** (Vulkan): new crates `bespoke-infer/sdk/{tokenize,weights,vk}` + core
+  `bespoke-infer/cores/skeleton-qwen35-vulkan`. Order: Vulkan runtime (crib `crates/vulkan/rt.rs` + glslc build.rs) →
+  weights (safetensors → f16) → baseline blocks one at a time, each checked against per-layer f32 hidden states from
+  transformers → full forward, KL vs reference (target ≤ ~1e-4 class). Old crates untouched.
+- [ ] **S.3 `core generate`**: decode with KV + recurrent state, CPU sampling; greedy matches `continuations.json`.
+- [ ] **S.4 `core serve`**: contract endpoint (`/v1/chat/completions`, `/health`, `/capabilities`), chat template in
+  the SDK; curl + Pi.
+- [ ] **S.5 Shell v0** speaking to the skeleton core; then Sage as the second core (MoE + expert offload).
+
 ## Phase C: cherry MVP (owner, 2026-11-08; details docs/MVP.md "Cherry")
 
 - [ ] **C.1 q8 KV cache in the Vulkan engine** (today f32; required for 262k context on the 16 GB card).
