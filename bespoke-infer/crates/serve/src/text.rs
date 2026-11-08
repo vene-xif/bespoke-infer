@@ -33,6 +33,8 @@ impl Tokenizer {
 /// The model's chat template (or an override file).
 pub struct ChatTemplate {
     env: minijinja::Environment<'static>,
+    /// The template source (served by `/props`).
+    pub source: String,
 }
 
 fn raise_exception(msg: String) -> std::result::Result<String, minijinja::Error> {
@@ -63,8 +65,8 @@ impl ChatTemplate {
         );
         env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
         env.add_function("raise_exception", raise_exception);
-        env.add_template_owned("chat", src).map_err(|e| anyhow!("chat template: {e}"))?;
-        Ok(ChatTemplate { env })
+        env.add_template_owned("chat", src.clone()).map_err(|e| anyhow!("chat template: {e}"))?;
+        Ok(ChatTemplate { env, source: src })
     }
 
     /// Render `messages` (OpenAI format) with optional `tools` and extra template kwargs

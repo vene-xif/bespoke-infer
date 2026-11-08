@@ -2,6 +2,7 @@
 //! and the OpenAI-compatible server (DESIGN §7). Backend-independent: engines plug in through [`Backend`].
 
 pub mod constrain;
+pub mod llamacpp;
 pub mod parse;
 pub mod prompt_cache;
 pub mod request;

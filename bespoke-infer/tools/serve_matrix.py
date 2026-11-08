@@ -151,5 +151,30 @@ check("response_format json_object", code == 200 and ok, text[:300])
 code, text = chat({"tools": TOOLS, "tool_choice": {"type": "function", "function": {"name": "missing"}}})
 check("named tool_choice not in tools → 400", code == 400, f"{code} {text[:200]}")
 
+# llama.cpp native endpoints (WORKPLAN 1.4), following Pi's classifier (pi-ai llama-cpp-classify.ts).
+code, text = call("GET", "/props")
+pr = json.loads(text) if code == 200 else {}
+check("/props chat_template and n_ctx", code == 200 and "enable_thinking" in pr.get("chat_template", "")
+      and pr.get("default_generation_settings", {}).get("n_ctx") == n_ctx, text[:200])
+def tok(content):
+    c, t = call("POST", "/tokenize", {"content": content, "add_special": False, "parse_special": False})
+    return json.loads(t)["tokens"] if c == 200 else None
+nl, yes, no = tok("\n"), tok("\nyes"), tok("\nno")
+label_ids = [yes[len(nl)], no[len(nl)]] if nl and yes and no and len(yes) == len(nl) + 1 and len(no) == len(nl) + 1 else None
+check("/tokenize gives single-token labels", label_ids is not None, f"{nl} {yes} {no}")
+code, text = call("POST", "/detokenize", {"tokens": yes or []})
+check("/detokenize round trip", code == 200 and json.loads(text).get("content") == "\nyes", text[:200])
+code, text = call("POST", "/apply-template", {"messages": [{"role": "system", "content": "Answer yes or no."},
+                                                        {"role": "user", "content": "Is water wet?"}],
+                                           "chat_template_kwargs": {"enable_thinking": False}})
+prompt = json.loads(text).get("prompt", "") if code == 200 else ""
+check("/apply-template renders with thinking off", code == 200 and prompt.endswith("</think>\n\n"), repr(prompt[-80:]))
+code, text = call("POST", "/completion", {"prompt": prompt, "n_predict": 1, "n_probs": 256, "post_sampling_probs": False,
+                                       "cache_prompt": True, "temperature": 0})
+cp = json.loads(text).get("completion_probabilities", []) if code == 200 else []
+top = {e["id"]: e["logprob"] for e in (cp[0].get("top_logprobs", []) if cp else [])}
+check("/completion n_probs ranks the labels", code == 200 and label_ids is not None and all(i in top for i in label_ids)
+      and len(top) == 256, text[:300])
+
 print(f"\n{len(FAILS)} failed" if FAILS else "\nall passed")
 sys.exit(1 if FAILS else 0)

@@ -32,6 +32,25 @@ pub struct Job {
     pub stats: std::sync::Arc<std::sync::Mutex<Option<JobStats>>>,
     /// Grammar constraint (response_format / tool_choice), applied to every sampled position.
     pub constraint: std::sync::Mutex<Option<crate::constrain::Constraint>>,
+    /// llama.cpp `n_probs`: record the top-n pre-sampling log-probabilities of each emitted token's position into
+    /// `probs` (speculation is off for such jobs).
+    pub n_probs: usize,
+    pub probs: std::sync::Arc<std::sync::Mutex<Vec<Vec<(u32, f32)>>>>,
+}
+
+/// Top-`n` (token, log-probability) of a logit row (log-softmax over the whole row).
+pub fn top_logprobs(logits: &[f32], n: usize) -> Vec<(u32, f32)> {
+    let m = logits.iter().copied().filter(|x| x.is_finite()).fold(f32::NEG_INFINITY, f32::max);
+    let lse = m + logits.iter().filter(|x| x.is_finite()).map(|&x| ((x - m) as f64).exp()).sum::<f64>().ln() as f32;
+    let mut idx: Vec<u32> = (0..logits.len() as u32).filter(|&i| logits[i as usize].is_finite()).collect();
+    let n = n.min(idx.len());
+    if n == 0 {
+        return vec![];
+    }
+    idx.select_nth_unstable_by(n - 1, |&a, &b| logits[b as usize].total_cmp(&logits[a as usize]));
+    idx.truncate(n);
+    idx.sort_by(|&a, &b| logits[b as usize].total_cmp(&logits[a as usize]));
+    idx.into_iter().map(|i| (i, logits[i as usize] - lse)).collect()
 }
 
 /// Generation statistics of the last job (for logs / headers).
@@ -135,7 +154,7 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
     let t1 = std::time::Instant::now();
     let mut generated: Vec<u32> = vec![];
     let mut step_s = 0f64;
-    let k = backend.spec_k();
+    let k = if job.n_probs > 0 { 0 } else { backend.spec_k() };
     let (mut n_drafted, mut n_accepted) = (0usize, 0usize);
     if k > 0 && job.max_tokens > 0 {
         // Speculative decoding: draft, verify [tok, drafts...] in one step, sample each verified row with the job's
@@ -295,6 +314,9 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
             c.mask(&mut logits)?;
         }
         let tok = sample(&logits, &job.params, &generated, pos);
+        if job.n_probs > 0 {
+            job.probs.lock().unwrap().push(top_logprobs(&logits, job.n_probs));
+        }
         if job.stop_ids.contains(&tok) {
             break;
         }
@@ -356,6 +378,11 @@ pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/v1/models", get(models))
         .route("/health", get(health))
+        .route("/props", get(crate::llamacpp::props))
+        .route("/tokenize", post(crate::llamacpp::tokenize))
+        .route("/detokenize", post(crate::llamacpp::detokenize))
+        .route("/apply-template", post(crate::llamacpp::apply_template))
+        .route("/completion", post(crate::llamacpp::completion))
         .route("/v1/chat/completions", post(chat))
         .route("/v1/completions", post(completions))
         .with_state(state)
@@ -372,16 +399,16 @@ async fn health() -> Json<Value> {
     Json(json!({"status": "ok"}))
 }
 
-fn overflow(n_prompt: usize, n_ctx: usize) -> Response {
+pub(crate) fn overflow(n_prompt: usize, n_ctx: usize) -> Response {
     (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": crate::request::overflow_message(n_prompt, n_ctx),
         "type": "invalid_request_error", "code": "context_length_exceeded", "param": "messages"}}))).into_response()
 }
 
-fn err(code: StatusCode, msg: impl std::fmt::Display) -> Response {
+pub(crate) fn err(code: StatusCode, msg: impl std::fmt::Display) -> Response {
     (code, Json(json!({"error": {"message": msg.to_string(), "type": "invalid_request_error"}}))).into_response()
 }
 
-fn params_from(req: &Value, d: &SamplerParams) -> SamplerParams {
+pub(crate) fn params_from(req: &Value, d: &SamplerParams) -> SamplerParams {
     let f = |k: &str, v: f32| req.get(k).and_then(|x| x.as_f64()).map(|x| x as f32).unwrap_or(v);
     SamplerParams {
         temperature: f("temperature", d.temperature),
@@ -403,7 +430,7 @@ fn params_from(req: &Value, d: &SamplerParams) -> SamplerParams {
     }
 }
 
-fn stop_strings(req: &Value) -> Vec<String> {
+pub(crate) fn stop_strings(req: &Value) -> Vec<String> {
     match req.get("stop") {
         Some(Value::String(s)) => vec![s.clone()],
         Some(Value::Array(a)) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
@@ -411,26 +438,35 @@ fn stop_strings(req: &Value) -> Vec<String> {
     }
 }
 
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 /// Submit a job; returns the token receiver.
-type StatsSlot = std::sync::Arc<std::sync::Mutex<Option<JobStats>>>;
+pub(crate) type StatsSlot = std::sync::Arc<std::sync::Mutex<Option<JobStats>>>;
 
 fn submit(st: &AppState, prompt: Vec<u32>, params: SamplerParams, max_tokens: usize, constraint: Option<crate::constrain::Constraint>)
           -> Result<(tmpsc::UnboundedReceiver<Result<u32, String>>, StatsSlot), Response> {
+    submit_ext(st, prompt, params, max_tokens, constraint, 0).map(|(rx, stats, _)| (rx, stats))
+}
+
+pub(crate) type ProbsSlot = std::sync::Arc<std::sync::Mutex<Vec<Vec<(u32, f32)>>>>;
+
+pub(crate) fn submit_ext(st: &AppState, prompt: Vec<u32>, params: SamplerParams, max_tokens: usize,
+                         constraint: Option<crate::constrain::Constraint>, n_probs: usize)
+          -> Result<(tmpsc::UnboundedReceiver<Result<u32, String>>, StatsSlot, ProbsSlot), Response> {
     let (tx, rx) = tmpsc::unbounded_channel();
     let turn_start = st.tok.token_id("<|im_start|>").and_then(|im| prompt.iter().rposition(|&t| t == im));
     let stats: StatsSlot = Default::default();
     let job = Job { prompt, params, max_tokens, stop_ids: st.eos_ids.clone(), turn_start, out: tx, stats: stats.clone(),
-                    constraint: std::sync::Mutex::new(constraint) };
+                    constraint: std::sync::Mutex::new(constraint), n_probs, probs: Default::default() };
+    let probs = job.probs.clone();
     st.jobs.lock().unwrap().send(job).map_err(|_| err(StatusCode::SERVICE_UNAVAILABLE, "engine worker stopped"))?;
-    Ok((rx, stats))
+    Ok((rx, stats, probs))
 }
 
 /// llama.cpp-style timings object (the owner's W1-W5 harness reads it).
-fn timings_json(s: &Option<JobStats>) -> Value {
+pub(crate) fn timings_json(s: &Option<JobStats>) -> Value {
     match s {
         Some(s) => json!({
             "prompt_n": s.prompt_tokens - s.reused_tokens, "prompt_ms": s.prompt_ms, "cache_n": s.reused_tokens,
@@ -703,7 +739,7 @@ async fn completions(State(st): State<Arc<AppState>>, Json(req): Json<Value>) ->
     .into_response()
 }
 
-fn rand_id() -> u64 {
+pub(crate) fn rand_id() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static C: AtomicU64 = AtomicU64::new(0);
     crate::sampler::uniform(now(), C.fetch_add(1, Ordering::Relaxed)).to_bits()
@@ -748,7 +784,7 @@ mod tests {
         let mut b = Count { toks: vec![], vocab: 100 };
         let greedy = SamplerParams { temperature: 0.0, ..Default::default() };
         let (tx, mut rx) = tmpsc::unbounded_channel();
-        let job = Job { prompt: vec![1, 2, 3], params: greedy.clone(), max_tokens: 10, stop_ids: vec![7], turn_start: None, out: tx, stats: Default::default(), constraint: Default::default() };
+        let job = Job { prompt: vec![1, 2, 3], params: greedy.clone(), max_tokens: 10, stop_ids: vec![7], turn_start: None, out: tx, stats: Default::default(), constraint: Default::default(), n_probs: 0, probs: Default::default() };
         let s = run_job(&mut b, &job).unwrap();
         let mut got = vec![];
         while let Ok(Ok(t)) = rx.try_recv() {
@@ -758,7 +794,7 @@ mod tests {
         assert_eq!(s.reused_tokens, 0);
         // Next prompt extends what was consumed (1,2,3 + generated 4,5,6 stepped): reuse it.
         let (tx, _rx) = tmpsc::unbounded_channel();
-        let job = Job { prompt: vec![1, 2, 3, 4, 5, 6, 50], params: greedy, max_tokens: 2, stop_ids: vec![], turn_start: None, out: tx, stats: Default::default(), constraint: Default::default() };
+        let job = Job { prompt: vec![1, 2, 3, 4, 5, 6, 50], params: greedy, max_tokens: 2, stop_ids: vec![], turn_start: None, out: tx, stats: Default::default(), constraint: Default::default(), n_probs: 0, probs: Default::default() };
         let s = run_job(&mut b, &job).unwrap();
         assert_eq!(s.reused_tokens, 6);
     }
