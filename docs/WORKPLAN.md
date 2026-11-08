@@ -161,7 +161,7 @@ the GPU-tier encoding (too expensive to reproduce on VENE).
   per tensor class and layer; additivity test first; cache/CPU simulator replaying routing traces;
   multiple-choice knapsack (predicted KL + speed penalty, VRAM/RAM budgets); finalists validated
   with real KL and speed.
-- [ ] **3.6b CPU tier in the engine (design, 2026-11-08):** (1) `bespoke-quant encode-q4l`: chosen experts from BF16 +
+- [~] **3.6b CPU tier in the engine (design, 2026-11-08):** (1) `bespoke-quant encode-q4l`: chosen experts from BF16 +
   statistics (pooled for cold experts) → per-layer Q4L files on `/mnt/barbara`; (2) engine loads them into host RAM
   (plain memory; the EXL3 store stays as is for the prototype: ~51 GB pinned + ~27 GB Q4L for the coldest 40 % fits
   125 GB); a device table `cpu_tier[l][e]`; (3) decode MoE: after routing, a kernel moves CPU-tier selections and the
