@@ -2778,8 +2778,8 @@ impl<'a> Engine<'a> {
             b.arg(&logits).arg(&n).arg(&k).arg(&mut idx).arg(&mut wts);
             unsafe { b.launch(grid(1, 512, 0))? };
         }
-        // The draft layer never waits for PCIe (BESPOKE_MTP_SKIP=0 turns it off; cuda LOG L-043).
-        if l >= c.num_hidden_layers && std::env::var("BESPOKE_MTP_SKIP").as_deref() != Ok("0") {
+        // BESPOKE_MTP_SKIP=1: the draft layer never waits for PCIe (REJECTED by default: acceptance drops, cuda LOG L-043).
+        if l >= c.num_hidden_layers && std::env::var("BESPOKE_MTP_SKIP").as_deref() == Ok("1") {
             let mut idx = self.route_idx.slice_mut(l * nr..(l + 1) * nr);
             let mut wts = self.route_w.slice_mut(l * nr..(l + 1) * nr);
             let (li, nexp) = (l as i32, c.num_experts as i32);

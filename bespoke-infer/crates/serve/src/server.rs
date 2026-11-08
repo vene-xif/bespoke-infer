@@ -191,6 +191,7 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
         // with probability min(1, p/q), a rejection resampled from max(0, p - q): the output distribution is exactly
         // the sampler's (BESPOKE_SPEC_SAMPLE=0: exact-match acceptance of greedy drafts instead).
         let spec_sample = job.params.temperature > 0.0 && std::env::var("BESPOKE_SPEC_SAMPLE").as_deref() != Ok("0");
+        let spec_pmin: f32 = std::env::var("BESPOKE_SPEC_PMIN").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
         const SALT_D: u64 = 0x5d4a_11c3_9e37_79b9;
         const SALT_A: u64 = 0x2545_f491_4f6c_dd1d;
         const SALT_R: u64 = 0x9e37_79b9_7f4a_7c15;
@@ -215,6 +216,15 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
                     let Some(c) = backend.draft_topk(prev, j)? else { break };
                     if c.is_empty() {
                         break;
+                    }
+                    // Confidence cut (BESPOKE_SPEC_PMIN, WORKPLAN 2.5): after the first draft, stop once the drafter's
+                    // top probability (softmax over its candidates) falls below the threshold.
+                    if j > 0 && spec_pmin > 0.0 {
+                        let m = c.iter().map(|x| x.1).fold(f32::NEG_INFINITY, f32::max);
+                        let z: f32 = c.iter().map(|x| (x.1 - m).exp()).sum();
+                        if 1.0 / z < spec_pmin {
+                            break;
+                        }
                     }
                     let q = crate::sampler::dist_from_cands(&c, &job.params);
                     let dpos = plen + generated.len() as u64 + j as u64;
