@@ -900,6 +900,8 @@ impl<'a> Engine<'a> {
         let row = hc * h;
         // BESPOKE_PF_TIME=total: only the whole prefill is timed (no per-layer syncs, which stall the GPU between layers).
         let tm = std::env::var("BESPOKE_PF_TIME").is_ok_and(|v| v != "total");
+        // Pool / borrowing lines also with BESPOKE_PF_TIME=total (no syncs involved).
+        let tinfo = std::env::var("BESPOKE_PF_TIME").is_ok();
         let t_start = std::time::Instant::now();
         let mut emb = Vec::with_capacity(t * row);
         for &tok in tokens {
@@ -958,7 +960,7 @@ impl<'a> Engine<'a> {
         } else {
             0
         };
-        if tm {
+        if tinfo {
             eprintln!("[prefill pass {t}] expert pool {pool_n} slots (largest per-layer non-resident count {max_missing})");
         }
         let pool_buf = if pool_n > 0 { Some(unsafe { s.alloc::<u8>(pool_n * self.cache.slot_bytes)? }) } else { None };
@@ -982,7 +984,7 @@ impl<'a> Engine<'a> {
         pool_addr.extend(borrowed.iter().map(|&sl| self.cache.slot_host[sl]));
         pool_addr.truncate(max_missing);
         let pool_total = pool_addr.len();
-        if tm {
+        if tinfo {
             eprintln!("[prefill pass {t}] pool: {pool_n} allocated + {} borrowed cache slots", borrowed.len());
         }
         for l in 0..crate::flashnext::debug_layers(c.num_hidden_layers) {
