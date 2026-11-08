@@ -85,7 +85,7 @@ Scope and gap list: `docs/MVP.md`. Order chosen so quick wins land first and eac
 - [x] **1.4 llama.cpp native endpoints for Pi** (gap 9): `/tokenize`, `/detokenize`,
   `/apply-template`, `/completion` (`n_predict`, `n_probs` pre-sampling top logprobs), `/props`
   (`chat_template`, `n_ctx`). Test with Pi's `models.classify()` path.
-- [~] **1.5 Strata app full parity** (gap 10; owner chose full parity). **Approach (decided 2026-11-08 after reading
+- [x] **1.5 Strata app full parity** (gap 10; owner chose full parity). **Approach (decided 2026-11-08 after reading
   Strata's code):** the app manages engines through Strata Control, which always runs Strata's own Python server
   (`serve/server.py --engine strata --config <strata-*.json>`); that server spawns the config's `exe` as
   `exe --serve <args>` and drives it with a line protocol on stdin/stdout. So Bespoke gets full parity by speaking

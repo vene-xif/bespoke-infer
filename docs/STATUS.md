@@ -87,6 +87,11 @@ See `docs/WORKPLAN.md` (current step marked `[~]`).
 
 ## Requests to the owner
 
+- **FYI, additive changes in your Strata repo (WORKPLAN 1.5):** `strata-bespoke-flashnext.json` (a run config whose
+  engine is Bespoke via `bespoke-infer/tools/strata-engine.sh`), a Strata Control profile `bespoke-test`, and its log
+  `strata-bespoke-flashnext.log`. The Strata app should now list "bespoke-flashnext" and load it like a native model.
+  Delete the file and profile to undo.
+
 - **GPU profiler access on vene (optional, speeds up kernel work):** Nsight Compute needs admin (`RmProfilingAdminOnly: 1`). Running `sudo ncu` on the small standalone probe (`bespoke cuda-gemv-probe`, ~30 MB of weights, not the 51 GB engine) was blocked by the harness's permission check. Either allow that command, or set the driver option `NVreg_RestrictProfilingToAdminUsers=0`. Without it, GEMV tuning is empirical.
 
 - **`/mnt/chonker` (NTFS via ntfs-3g) took damage from the hard power-off.** One file written during the hang (`projects/bespoke/.../flashnext.cu`) read back as an I/O error; I replaced it from git. Other files written around 03:00 on 2026-11-07 may be affected too. When convenient: `chkdsk /f` from Windows, or `ntfsfix` (limited). Not urgent for Bespoke: its repo is intact (`git fsck` clean) and mirrored on cherry.

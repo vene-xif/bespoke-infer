@@ -131,3 +131,29 @@ None.
   `/tokenize "\n"+label`, `/apply-template` with thinking off, `/completion n_predict 1, n_probs 256` ranks both
   labels).
 - **Verdict:** ADOPTED. Real-Pi check in WORKPLAN 1.6.
+
+## L-009 · Strata engine protocol: the Strata app manages Bespoke as a native engine (WORKPLAN 1.5)
+
+- **Date:** 2026-11-08
+- **Why:** the owner wants full parity with the Strata app (managed engine, monitor, status). The app manages engines
+  only through Strata Control, which always runs Strata's own Python server, which spawns the config's `exe` and
+  drives it with a stdin/stdout line protocol.
+- **Change:** `strata.rs` (`bespoke_serve::strata::run`) speaks that protocol over the same `run_job_cached` as the
+  HTTP server (prefix reuse, prompt cache, MTP speculation): `INFO` / `READY <ctx> stop`; `GEN` with sampling keys
+  (greedy unless `temperature` is given, like Strata's engine) → `RESUME`, `PP` progress + 5 s heartbeats while a
+  prompt is read, `T`, `LP` (logprobs=K), `DONE` (15 positional fields), `ERR`; `STOP` ends generation at the next
+  token (DONE counts only emitted tokens); the end-of-reply token is sent as a `T` line (Strata's server derives
+  `finish: stop` from it); `VRAM` → ERR (not elastic); `QUIT`. CLI `bespoke strata-engine`, launched by
+  `tools/strata-engine.sh` (Strata puts `--serve` first). Strata repo: one added file
+  `strata-bespoke-flashnext.json` (exe = the wrapper, args = model / n-gram / max context, Strata's gsq-iq3s pack
+  tokenizer: ids identical to ours except 243 padding entries).
+- **Result:** `tools/strata_proto_test.py` passes (handshake 23 s, greedy, sampled + logprobs, 230 tokens at
+  ~87 t/s, STOP after 10, VRAM refused). Strata's server on it: `/v1/status` (`service: strata, engine: bespoke`),
+  chat with reasoning, tool calls (`finish: tool_calls`), Anthropic `/v1/messages` (`end_turn`), `/metrics` request
+  records with decode t/s. Strata Control: `models list` shows `bespoke-flashnext` (present, no issues);
+  `strata profile create bespoke-test --from-config strata-bespoke-flashnext.json` + `strata runtime start` →
+  "ready, config/launch verified, generation checked" (the app's Load path).
+- **Limits:** batch slots and session save/restore not supported; Strata's server does its own templating, tool
+  parsing and structured output ("prompt_and_validate"), so Bespoke's llguidance grammars apply only on Bespoke's
+  own HTTP server.
+- **Verdict:** ADOPTED. GUI check in WORKPLAN 1.6.

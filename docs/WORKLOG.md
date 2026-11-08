@@ -117,3 +117,19 @@ Entry template:
 - Learned: Pi resolves labels by tokenizing "\n"+label and expects exactly one extra token; asks for depth
   max(256, 16×labels), escalating to 4096 / 32768. `/completion` streaming not implemented (not needed by Pi).
 - Next: 1.5 Strata app full parity (`/v1/status`, `/metrics`, start/stop adapter).
+
+## 1.5 · Strata app full parity · 2026-11-08
+- Done: approach and protocol spec in WORKPLAN 1.5; `crates/serve/src/strata.rs`, `Job.progress` hook,
+  `bespoke strata-engine` (cli), `tools/strata-engine.sh`, `tools/strata_proto_test.py`. Serve LOG L-009.
+  **Owner's Strata repo, additive only:** `/mnt/chonker/projects/strata/strata-bespoke-flashnext.json` (new run
+  config), Strata Control profile `bespoke-test` (created with `strata profile create`), and Strata log
+  `strata-bespoke-flashnext.log`. Nothing in Strata's code changed.
+- Measured: see serve LOG L-009 (protocol test, Strata server endpoints, Control runtime start + verify).
+  Reproduce: `bin/strata runtime start --profile bespoke-test --wait 600` then `bin/strata runtime verify --profile
+  bespoke-test` in the Strata repo (stop Bespoke's own server first: one engine process at a time).
+- Learned: Strata's server expects the end token as a T line; its engine is greedy unless temperature is sent;
+  it declares an engine stuck after 90 s of silence (hence PP heartbeats); `strata_control` lists any
+  `strata-*.json` in the repo root. VENE helpers: `scratch/kill_matching.sh GLOB` (never matches itself or its
+  caller — a raw /proc loop over ssh killed its own shell once), `scratch/pyenv` (Python with `tokenizers`).
+- State: Strata runtime instance stopped; Bespoke HTTP server running on 8095.
+- Next: 1.6 end-to-end validation (Pi, a third-party agent, the Strata app GUI).
