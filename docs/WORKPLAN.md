@@ -137,7 +137,8 @@ Design source: plan-so-far sections A, C, D, E.
   weights out of VRAM (to pinned RAM) while a long prefill runs, and bring them back before decode. Reported by
   someone else to give faster prefill: the freed VRAM goes to the chunked expert cache / prefill workspace (cuda
   L-042 area). Measure with the depth sweep (prefill t/s at 8k–60k) and the copy-back cost at the prefill→decode
-  switch; ledger toggle. Becomes a technique-library entry (MoE / memory residency) once measured.
+  switch; ledger toggle. Becomes a technique-library entry (MoE / memory residency) once measured. Reference
+  implementation: https://github.com/rafid-dev/Strata-32GB branch `amd-rdna2-flashnext` (a Strata fork).
 
 ## Phase 3: quant kit (reusable tool) and tiers
 
