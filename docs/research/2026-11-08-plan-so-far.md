@@ -1,0 +1,80 @@
+# Plan so far (brainstorm with owner, 2026-11-07/08)
+
+Status: **ideas list, not approved work.** The owner says explicitly when something moves to "do".
+Each item ships as a ledger toggle, measured alone and in combination (speed, memory, quality /
+acceptance). Background research: `2026-11-07-quant-prefetch-kv-roundup.md`.
+
+Already agreed "on the list": confidence-cut drafting, depth sweep.
+
+## A. Benchmarks and oracle
+
+- **Depth sweep**: single long prompts at 8k/16k/32k/64k plus "long conversation, new turn
+  appended", run identically against Strata and Bespoke. Strata reliably gets ~2,000 t/s prefill at
+  depth for the owner; reproduce that and make it a standing benchmark (W5 done properly).
+- **Drafter oracle**: accepted tokens per second over full rounds (draft + verify), on real
+  workloads, not KL. Report acceptance rate alongside.
+- Keep fp16 KV and the current quant until Bespoke beats Strata by +20% (apples to apples).
+
+## B. N-gram table read path
+
+- bf16 isn't the problem (Strata reads the same-format table from the same drive at full speed).
+  Fix Bespoke's per-row FUSE fetch pattern. Owner action no longer needed; drop it from STATUS.
+
+## C. Expert prefetching (main model)
+
+- **Same-layer prediction with tiny nets**: a small predictor per layer from the layer's
+  pre-attention input to its experts; copies overlap with the mixer. Window estimate: ~1.4 misses
+  per layer × ~90 µs ≈ 125 µs of copying against ~330 µs per layer per step. Variant: predict 2–3
+  layers ahead, prefetching only confident guesses.
+- **Draft-informed prefetch for verify**: drafts reveal the verify batch's experts; start copies
+  during drafting (~2 ms of lead time). Key for k=4.
+- **Router-score-aware cache eviction** on top of the decayed LFU.
+- **Token-ID expert tables** for prefill planning.
+- Caveat: prefetch moves us toward being PCIe-bound, not past it; after that only fewer bytes
+  per token help (→ quant).
+
+## D. MTP drafter (all lossy tricks allowed: verify keeps output exact)
+
+Drafter facts: its own 512 experts plus router and shared expert, used only for drafting. Experts
+are EXL3 3.5-bit; attention, indexer and shared expert 7-bit; fc_embedding / fc_hidden 5-bit;
+router and HC fp16; shares the 6-bit head. In the engine it's cache layer 48 and competes with
+main experts under the same LFU (not pinned).
+
+1. **Profile drafter routing**: usage histogram over real workloads (skew, hot set size).
+2. **Skip non-resident experts**: never stall drafting on PCIe; renormalize the remaining router
+   weights.
+3. **Fewer experts per draft token**: top-k sweep (e.g. 4, 6, 8, 10).
+4. **Approximate missing experts**: substitute the nearest resident expert, or merge cold experts.
+5. **Per-importance quantization**: globally hot drafter experts get more bits, cold ones far fewer.
+6. **Aggressive bits by acceptance rate**: sweep formats and bit widths (EXL3 2–4 bit, 4-bit
+   non-uniform lookup à la IQ4_NL, int4 with group scales). Owner's prior: IQ4_NL usually won on
+   simpler models.
+7. **Pinning**: pin the drafter's hot set (or the whole drafter at low bits; ~630 MB at 2 bits vs
+   ~1.1 GB at 3.5 bits) against the main-model slots that costs.
+8. **Draft length**: confidence cut (Strata: `--spec 4`, `--spec-min-p 0.70`), then possibly a
+   small learned acceptance predictor. See E.
+9. **Draft overhead**: ~2.2 ms per draft against ~1.1 ms of GPU work. See E.
+
+Not doing: replacing the drafter with a newly trained network (the MTP head is already trained
+for this exact job; we can't match that with our resources).
+
+## E. Draft length and overhead (detail in conversation; to be measured)
+
+- Device-side draft chain: feed each draft token to the next draft on the GPU, one sync per round.
+- Drafter cache bookkeeping off the critical path (or unnecessary once D2/D7 are in).
+- Cost-model draft length: keep drafting while expected accepted tokens outweigh the marginal
+  verify cost of another row (which depends on extra expert misses, so it interacts with C).
+
+## F. Own quantization (main model), to be discussed further
+
+- Three tiers: GPU-resident / PCIe-streamed / CPU-computed, allocated by sensitivity and routing
+  frequency, with residency in the objective.
+- Open topics: dynamic tiers vs fixed profiles; base-plus-residual encodings; a table-lookup CPU
+  format (deciding number: CPU ms per expert vs PCIe ms per expert); linearity-style allocator;
+  calibration for cold experts; requantization cost; GGUF reading for Strata parity.
+- Out for the main model: pruning, merging, skipping, compression (too lossy).
+
+## G. KV cache (future)
+
+- Per-layer layout search (RadianceMemory AutoQuant) with KVarN as one candidate layout. Draft
+  acceptance is part of that oracle (2-bit V hurt drafting badly).
