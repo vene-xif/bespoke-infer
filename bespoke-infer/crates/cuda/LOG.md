@@ -759,3 +759,13 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
 - **Verdict:** the CPU tier stays opt-in, OFF by default. Needed before it pays: GPTQ-style encoding into the Q4L
   grid with pooled per-layer Hessians (quant kit), better activation precision (Hadamard-rotated or int16
   activations), and RAM (drop CPU-tier experts from the pinned EXL3 store).
+
+## L-047 · Pooled per-layer Hessians in statistics collection
+
+- **Date:** 2026-11-08
+- **Change:** `hess_accum` (32×32 tiles, rows through shared memory) adds XᵀX per layer: gate/up input over the layer's
+  MoE input rows (each token once), down input over routed SwiGLU rows. `BESPOKE_HESS=1` with `gpu-stats` (needs
+  `BESPOKE_MARGIN_MIB=3200`: the 1.3 GB of buffers are allocated after the expert cache); dumps `hess_gu.f32`
+  [48][2560][2560], `hess_dn.f32` [48][640][640], `hess_rows.json`.
+- **Result:** 64 chunks × 4,096 tokens in 302 s → `/mnt/barbara/bespoke/stats/calib-v0h`. Used by quant LOG L-003.
+- **Verdict:** ADOPTED (opt-in).
