@@ -109,3 +109,11 @@ Entry template:
   commit it with dependency changes, or VENE's build dirties its checkout and pushes get rejected (VENE pushes use
   updateInstead).
 - Next: 1.4 llama.cpp native endpoints.
+
+## 1.4 · llama.cpp native endpoints · 2026-11-08
+- Done: `crates/serve/src/llamacpp.rs`; `Job.n_probs` / `Job.probs`, `server::top_logprobs`, `submit_ext`;
+  `ChatTemplate.source`. Serve LOG L-008.
+- Measured: matrix 31/31 (Pi classifier flow reproduced from `pi-ai/src/api/llama-cpp-classify.ts`).
+- Learned: Pi resolves labels by tokenizing "\n"+label and expects exactly one extra token; asks for depth
+  max(256, 16×labels), escalating to 4096 / 32768. `/completion` streaming not implemented (not needed by Pi).
+- Next: 1.5 Strata app full parity (`/v1/status`, `/metrics`, start/stop adapter).

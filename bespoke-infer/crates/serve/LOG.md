@@ -118,3 +118,16 @@ None.
 - **Limits:** `tool_choice: auto` isn't constrained (tool calls parsed after the fact, as before); fixed parameter
   order; masks computed on the host (GPU masks with WORKPLAN 2.4).
 - **Verdict:** ADOPTED.
+
+## L-008 · llama.cpp native endpoints (WORKPLAN 1.4)
+
+- **Date:** 2026-11-08
+- **Change:** `llamacpp.rs`: `GET /props` (`chat_template`, `n_ctx`, `default_generation_settings`, `total_slots`,
+  `modalities`), `POST /tokenize` (`with_pieces` optional), `/detokenize`, `/apply-template` (same normalization and
+  thinking mapping as chat), `/completion` (string or token prompt, `n_predict`, `n_probs` → llama.cpp-shaped
+  `completion_probabilities` with pre-sampling `top_logprobs` from a full-row log-softmax; non-streaming). Jobs with
+  `n_probs` run without speculation and record each emitted position's top-n.
+- **Result:** `tools/serve_matrix.py` 31/31 on VENE, including Pi's classifier flow (single-token labels from
+  `/tokenize "\n"+label`, `/apply-template` with thinking off, `/completion n_predict 1, n_probs 256` ranks both
+  labels).
+- **Verdict:** ADOPTED. Real-Pi check in WORKPLAN 1.6.

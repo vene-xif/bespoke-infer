@@ -82,7 +82,7 @@ Scope and gap list: `docs/MVP.md`. Order chosen so quick wins land first and eac
   own; Rust preferred), token mask applied on GPU before sampling, masks per draft row in verify;
   drafts that violate the mask are rejected. Grammar off = zero cost. Tests: schema matrix,
   malformed-call fuzz, speed with and without grammar.
-- [ ] **1.4 llama.cpp native endpoints for Pi** (gap 9): `/tokenize`, `/detokenize`,
+- [x] **1.4 llama.cpp native endpoints for Pi** (gap 9): `/tokenize`, `/detokenize`,
   `/apply-template`, `/completion` (`n_predict`, `n_probs` pre-sampling top logprobs), `/props`
   (`chat_template`, `n_ctx`). Test with Pi's `models.classify()` path.
 - [ ] **1.5 Strata app full parity** (gap 10; owner chose full parity): implement `/v1/status` and
