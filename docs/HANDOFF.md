@@ -96,7 +96,7 @@ for misses (as Strata does). Status:
   GPTQ pooled Hessian 1 % damping 0.0907; **GPTQ 10 % damping 0.0829 (best)**; per-expert scaled correlation 0.0874
   (quant LOG L-003). **Running now:** `scratch/kl_chain2.sh` on VENE: GPTQ with 30 % and 100 % damping on L0–L11
   (`cpu-tier/v0g30`, `v0g100`), then KL for each, appended to `scratch/kl-chain2.out` (ends with "done"; ~2 h,
-  started ~13:00 VENE time). Then: best damping + f32/int16 activations in the CPU kernel.
+  started 12:18 VENE time, results ~14:00). Then: best damping + f32/int16 activations in the CPU kernel.
 
 ## 7. Concrete next plans (in order)
 
@@ -122,4 +122,4 @@ for misses (as Strata does). Status:
   `scratch/bserve.log`; restart with `veneserve2.sh start` when the GPU is free.
 - Running: `scratch/kl_chain2.sh` (two GPTQ encodes on CPU, then two gpu-forward KL runs on the GPU). Bespoke server is STOPPED until kl-chain2.out says "done" (then `veneserve2.sh start`).
 
-_Last updated: 2026-11-08 ~13:00 VENE time (damping sweep chain running)._
+_Last updated: 2026-11-08 12:20 VENE time (damping sweep chain running; results ~14:00)._
