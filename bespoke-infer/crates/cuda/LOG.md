@@ -842,3 +842,12 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   agent_code_513): KL vs BF16 0.1628 → **0.1501**, top-1 0.9223 → 0.9236 (KL 0.049 vs the old kernel: prefill is
   sensitive to rounding).
 - **Verdict:** ADOPTED (default).
+
+## L-053 · Grouped EXL3 GEMM with 128-row work items — REJECTED
+
+- **Date:** 2026-11-09
+- **Tried:** only the grouped (expert) prefill GEMM with 128-row work items (an expert's ~160 rows in 2 blocks instead
+  of 3; dense GEMM unchanged). c8k prefill, interleaved: 64-row 4,944 / 4,970 / 4,972 / 5,001 ms vs 128-row 5,125 /
+  5,157 / 5,145 / 5,187 ms (+3.6 %). Same lesson as L-050: larger row tiles in the EXL3 GEMMs cost more (registers,
+  occupancy) than the saved trellis decodes. Reverted.
+- **Note:** further EXL3 GEMM work needs hardware counters (Nsight Compute; admin-only on VENE, STATUS request).

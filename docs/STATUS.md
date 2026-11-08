@@ -7,6 +7,11 @@
 
 ## Now
 
+- **Prefill progress (2026-11-08/09 night):** tiled tensor-core prefill attention (cuda LOG L-052: attention 2.2×
+  faster, better KL) and warp-shuffle rotations (L-048): **8k prefill ~1,640 t/s** (was ~1,500 measured the same
+  way), 18.5k ~1,400 t/s. Strata: 1,573–2,040 at 8k–60k; target ≥ 1.2× of each. Decode unchanged (~62 t/s at 4k and
+  at 18.5k; Strata 80–98).
+
 - **For the owner — decode +20 % with the pinned quant looks out of reach (2026-11-08 night, details WORKLOG).**
   A speculative round on a 4k code prompt is ~38.5 ms (≈ 62 t/s): verify 32.4 ms (EXL3 GEMVs ~13.5 ms, other kernels
   ~14, waiting for missed experts ~4.8), two drafts 3.9, host turnaround 1.9. EXL3 GEMVs are bound by the integer work
@@ -129,7 +134,9 @@ See `docs/WORKPLAN.md` (current step marked `[~]`).
   `strata-bespoke-flashnext.log`. The Strata app should now list "bespoke-flashnext" and load it like a native model.
   Delete the file and profile to undo.
 
-- **GPU profiler access on vene (optional, speeds up kernel work):** Nsight Compute needs admin (`RmProfilingAdminOnly: 1`). Running `sudo ncu` on the small standalone probe (`bespoke cuda-gemv-probe`, ~30 MB of weights, not the 51 GB engine) was blocked by the harness's permission check. Either allow that command, or set the driver option `NVreg_RestrictProfilingToAdminUsers=0`. Without it, GEMV tuning is empirical.
+- **GPU profiler access on vene (now blocking the prefill GEMM work):** five tiling experiments on the EXL3 / f16
+  prefill GEMMs (cuda LOG L-050, L-051, L-053) were bit-identical but not faster; without hardware counters I can't
+  see their real limiter. Previously optional: Nsight Compute needs admin (`RmProfilingAdminOnly: 1`). Running `sudo ncu` on the small standalone probe (`bespoke cuda-gemv-probe`, ~30 MB of weights, not the 51 GB engine) was blocked by the harness's permission check. Either allow that command, or set the driver option `NVreg_RestrictProfilingToAdminUsers=0`. Without it, GEMV tuning is empirical.
 
 - **`/mnt/chonker` (NTFS via ntfs-3g) took damage from the hard power-off.** One file written during the hang (`projects/bespoke/.../flashnext.cu`) read back as an I/O error; I replaced it from git. Other files written around 03:00 on 2026-11-07 may be affected too. When convenient: `chkdsk /f` from Windows, or `ntfsfix` (limited). Not urgent for Bespoke: its repo is intact (`git fsck` clean) and mirrored on cherry.
 
