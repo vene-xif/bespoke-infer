@@ -205,6 +205,9 @@ pub(crate) struct ExpertCache {
     pub(crate) admit: usize,
     pub hits: u64,
     pub misses: u64,
+    /// (layer, factor): that layer's uses add `factor` times the score (the MTP draft layer, BESPOKE_MTP_BOOST: its
+    /// experts are updated once per round, against every row for the main layers; cuda LOG L-043).
+    pub(crate) boost: Option<(usize, f64)>,
 }
 
 #[derive(Clone, Copy, PartialEq, PartialOrd)]
@@ -256,6 +259,7 @@ impl ExpertCache {
             },
             hits: 0,
             misses: 0,
+            boost: None,
         })
     }
 
@@ -430,6 +434,10 @@ impl ExpertCache {
         for (l, es) in routes.iter().enumerate() {
             for &e in es {
                 let key = (l, e as usize);
+                let gain = match self.boost {
+                    Some((bl, f)) if bl == l => gain * f,
+                    _ => gain,
+                };
                 if let Some(&(slot, sc)) = self.map.get(&key) {
                     self.hits += 1;
                     self.order.remove(&(OrdF64(sc), key));
@@ -1286,7 +1294,13 @@ impl<'a> Engine<'a> {
         let n_stage: usize = std::env::var("BESPOKE_N_STAGE").ok().and_then(|v| v.parse().ok()).unwrap_or(160);
         let stage = s.alloc_zeros::<u8>(n_stage * store.max_expert_bytes)?;
         let budget = expert_budget.min(free.saturating_sub(margin + n_stage * store.max_expert_bytes));
-        let cache = ExpertCache::new(gpu, store.max_expert_bytes, budget)?;
+        let mut cache = ExpertCache::new(gpu, store.max_expert_bytes, budget)?;
+        if mtp_enabled(ck, &cfg) {
+            let f: f64 = std::env::var("BESPOKE_MTP_BOOST").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
+            if f != 1.0 {
+                cache.boost = Some((cfg.num_hidden_layers, f));
+            }
+        }
         eprintln!("expert cache: {} slots of {:.2} MiB ({:.1} GiB)", cache.slots(), store.max_expert_bytes as f64 / 1048576.0, (cache.slots() * store.max_expert_bytes) as f64 / (1u64 << 30) as f64);
         let ple_hist = s.alloc_zeros::<f32>(cfg.hc_count * cfg.hidden_size * (cfg.ple_conv_kernel_size - 1) * cfg.ngram_size)?;
         if std::env::var("BESPOKE_GEMV").as_deref() != Ok("3") {
