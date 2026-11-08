@@ -51,9 +51,6 @@ pub struct PrefillKernels {
     gemm2: Option<CudaFunction>,
     gemm2_g: Option<CudaFunction>,
     dense3: Option<CudaFunction>,
-    /// Token rows per dense_gemm3 block: 128 by default (dense_gemm3_t128, half the weight re-reads, bit-identical;
-    /// cuda LOG L-051), 64 with BESPOKE_PF_DGT=64.
-    dgt: usize,
 }
 
 impl PrefillKernels {
@@ -71,14 +68,11 @@ impl PrefillKernels {
             (None, None, None)
         } else {
             let fm = ctx.load_module(Ptx::from_binary(crate::cubins::FLASHNEXT.to_vec()))?;
-            let d3 = if std::env::var("BESPOKE_PF_DGT").as_deref() == Ok("64") { "dense_gemm3" } else { "dense_gemm3_t128" };
-            (Some(fm.load_function("exl3_gemm2")?), Some(fm.load_function("exl3_gemm2_grouped")?), Some(fm.load_function(d3)?))
+            (Some(fm.load_function("exl3_gemm2")?), Some(fm.load_function("exl3_gemm2_grouped")?), Some(fm.load_function("dense_gemm3")?))
         };
-        let dgt = if dense3.is_some() && std::env::var("BESPOKE_PF_DGT").as_deref() != Ok("64") { 128 } else { 64 };
         let rot_w = std::env::var("BESPOKE_ROT_W").as_deref() != Ok("0");
         let rw = |name: &str| if rot_w { format!("{name}_w") } else { name.to_owned() };
         Ok(PrefillKernels {
-            dgt,
             rot_span: if rot_w { 512 } else { 128 },
             combine_chunk,
             combine_csr,
@@ -212,8 +206,7 @@ impl<'a> Engine<'a> {
                 (Some(d3), 0 | 3) if inp % 32 == 0 || w.wtype == 0 => {
                     let mut b = s.launch_builder(d3);
                     b.arg(&w.data).arg(x).arg(&mut part).arg(&ti).arg(&oi).arg(&ii).arg(&ks).arg(&w.wtype);
-                    // ksplit stays computed from 64-token blocks: the k partitioning (and so the sums) is unchanged.
-                    unsafe { b.launch(g3(out.div_ceil(64), t.div_ceil(pk.dgt), ksplit, 128, 0))? };
+                    unsafe { b.launch(g3(out.div_ceil(64), t.div_ceil(64), ksplit, 128, 0))? };
                 }
                 _ => {
                     let mut b = s.launch_builder(&pk.dense2);
