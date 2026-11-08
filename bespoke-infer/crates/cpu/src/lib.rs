@@ -154,7 +154,47 @@ pub unsafe fn matmul_rows_avx2(w: &Q4Mat, x: &Q8Act, out: *mut f32, r0: usize, r
     let ones = _mm256_set1_epi16(1);
     const TMAX: usize = 8;
     debug_assert!(x.t <= TMAX);
-    for r in r0..r1 {
+    // Two rows per pass share each activation load (T ≤ 5: 2 × T accumulators stay in registers).
+    let mut r = r0;
+    if x.t <= 5 {
+        while r + 2 <= r1 {
+            let mut acc0 = [_mm256_setzero_ps(); 5];
+            let mut acc1 = [_mm256_setzero_ps(); 5];
+            let (c0, c1) = (w.codes.as_ptr().add(r * nb * 16), w.codes.as_ptr().add((r + 1) * nb * 16));
+            let (s0, s1) = (w.scales.as_ptr().add(r * nb), w.scales.as_ptr().add((r + 1) * nb));
+            for b in 0..nb {
+                let raw0 = _mm_loadu_si128(c0.add(b * 16) as *const __m128i);
+                let raw1 = _mm_loadu_si128(c1.add(b * 16) as *const __m128i);
+                let w0 = _mm256_shuffle_epi8(cb2, _mm256_and_si256(_mm256_set_m128i(_mm_srli_epi16(raw0, 4), raw0), m4));
+                let w1 = _mm256_shuffle_epi8(cb2, _mm256_and_si256(_mm256_set_m128i(_mm_srli_epi16(raw1, 4), raw1), m4));
+                let (a0, a1) = (_mm256_sign_epi8(w0, w0), _mm256_sign_epi8(w1, w1));
+                let sc = _mm_cvtph_ps(_mm_set_epi16(0, 0, 0, 0, 0, 0, *s1.add(b) as i16, *s0.add(b) as i16));
+                let (ws0, ws1) = (_mm_cvtss_f32(sc), _mm_cvtss_f32(_mm_shuffle_ps(sc, sc, 1)));
+                for t in 0..x.t {
+                    let xq = _mm256_loadu_si256(x.q.as_ptr().add(t * w.cols + b * BLOCK) as *const __m256i);
+                    let xd = *x.d.get_unchecked(t * nb + b);
+                    let (x0, x1) = (_mm256_sign_epi8(xq, w0), _mm256_sign_epi8(xq, w1));
+                    let (d0, d1) = if vnni {
+                        (dpbusd(a0, x0), dpbusd(a1, x1))
+                    } else {
+                        (_mm256_madd_epi16(_mm256_maddubs_epi16(a0, x0), ones), _mm256_madd_epi16(_mm256_maddubs_epi16(a1, x1), ones))
+                    };
+                    acc0[t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(d0), _mm256_set1_ps(ws0 * xd), acc0[t]);
+                    acc1[t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(d1), _mm256_set1_ps(ws1 * xd), acc1[t]);
+                }
+            }
+            for t in 0..x.t {
+                for (rr, v) in [(r, acc0[t]), (r + 1, acc1[t])] {
+                    let s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+                    let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+                    let s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+                    *out.add(t * w.rows + rr) = _mm_cvtss_f32(s);
+                }
+            }
+            r += 2;
+        }
+    }
+    for r in r..r1 {
         let mut acc = [_mm256_setzero_ps(); TMAX];
         let codes = w.codes.as_ptr().add(r * nb * 16);
         let scales = w.scales.as_ptr().add(r * nb);
