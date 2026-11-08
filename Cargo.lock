@@ -252,6 +252,19 @@ name = "bespoke-sdk-sample"
 version = "0.1.0"
 
 [[package]]
+name = "bespoke-sdk-serve"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "bespoke-sdk-sample",
+ "bespoke-sdk-tokenize",
+ "serde_json",
+ "tokio",
+ "tokio-stream",
+]
+
+[[package]]
 name = "bespoke-sdk-tokenize"
 version = "0.1.0"
 dependencies = [
@@ -1462,6 +1475,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bespoke-sdk-sample",
+ "bespoke-sdk-serve",
  "bespoke-sdk-tokenize",
  "bespoke-sdk-vk",
  "bespoke-sdk-weights",

@@ -2,6 +2,7 @@
 //! `forward`: run reference cases and write logits in the oracle layout (milestone 2).
 //! `check-hidden`: compare per-layer hidden states with a transformers dump (bring-up aid).
 //! `generate`: tokenize (raw or chat-templated), prefill, sample (milestone 3).
+//! `serve`: the contract endpoint via `bespoke-sdk-serve` (milestone 4).
 //! `check-greedy`: SDK tokenizer + chat template vs the reference renderings, and greedy continuations vs the
 //! reference's (milestone 3).
 
@@ -69,6 +70,20 @@ enum Cmd {
         #[arg(long, default_value_t = 4096)]
         ctx: usize,
     },
+    /// Serve the shell-core contract (OpenAI-style chat endpoint + health / capabilities / metrics).
+    Serve {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long, default_value = "127.0.0.1:8090")]
+        addr: String,
+        #[arg(long, default_value_t = 32768)]
+        ctx: usize,
+        /// Name clients use for this core.
+        #[arg(long, default_value = "qwen3.5-0.8b-skeleton")]
+        name: String,
+        #[arg(long)]
+        thinking: bool,
+    },
     /// Check tokenizer / template against `prompts.json` + the reference set, and greedy continuations.
     CheckGreedy {
         #[arg(long)]
@@ -101,8 +116,47 @@ fn read_cases(refs: &std::path::Path) -> Result<Vec<(String, Vec<u32>)>> {
         .collect())
 }
 
+/// The engine handed to the SDK server: one token in, logits out.
+struct CoreEngine {
+    vk: Vk,
+    m: model::Model,
+}
+
+impl bespoke_sdk_serve::Engine for CoreEngine {
+    fn ctx(&self) -> usize {
+        self.m.ctx
+    }
+    fn reset(&mut self) {
+        self.m.reset();
+    }
+    fn step(&mut self, token: u32, pos: usize) -> Result<Vec<f32>> {
+        self.m.step(&self.vk, token, pos)?;
+        Ok(self.m.logits.read(0, self.m.cfg.vocab))
+    }
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Cmd::Serve { model, addr, ctx, name, thinking } = cli.cmd {
+        let info = bespoke_sdk_serve::Info {
+            model: name,
+            model_dir: model.clone(),
+            ctx,
+            default_thinking: thinking,
+            stop_tokens: vec!["<|im_end|>".into(), "<|endoftext|>".into()],
+            sampler: bespoke_sdk_sample::SamplerParams::default(),
+            extra: json!({"core": "skeleton-qwen35-vulkan"}),
+        };
+        let device = cli.device.clone();
+        return bespoke_sdk_serve::run(&addr, info, Box::new(move |progress: &dyn Fn(&str, f32)| {
+            progress("vulkan device", 0.0);
+            let vk = Vk::new(&device)?;
+            progress("weights", 0.1);
+            let ck = Checkpoint::open(&model)?;
+            let m = model::Model::load(&vk, &ck, ctx)?;
+            Ok(Box::new(CoreEngine { vk, m }) as Box<dyn bespoke_sdk_serve::Engine>)
+        }));
+    }
     let vk = Vk::new(&cli.device)?;
     eprintln!("device: {}", vk.name);
     match cli.cmd {
@@ -233,6 +287,7 @@ fn main() -> Result<()> {
             }
             println!("{}", if all_ok { "ALL OK" } else { "MISMATCHES (see above)" });
         }
+        Cmd::Serve { .. } => unreachable!(),
         Cmd::CheckHidden { model, refs, case } => {
             let ids = read_cases(&refs)?.into_iter().find(|c| c.0 == case).context("case not found")?.1;
             let shape: Value = serde_json::from_slice(&std::fs::read(refs.join("hidden").join(format!("{case}.json")))?)?;

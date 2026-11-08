@@ -334,3 +334,21 @@ Entry template:
   registers an HF-compatible `tojson` (test pins it against Python's output). **The old server
   (crates/serve/src/text.rs, live on VENE) still has the bug.**
 - Next: S.4 `core serve` (contract endpoint).
+
+## Skeleton core · S.4 `core serve` (all but the Pi check) · 2026-11-08
+- New SDK crate `sdk/serve`: the core side of the contract, v0. `Engine` trait (`ctx`, `reset`, `step(token, pos) ->
+  logits`, `prefill` defaulting to a step loop); `run(addr, Info, loader)` with the engine created on the worker thread.
+  Endpoints: `/v1/chat/completions` (canonical subset, stream + non-stream, `reasoning_content`, `tool_calls` via the
+  parser moved from crates/serve/src/parse.rs, thinking via `chat_template_kwargs`, `stop` strings, `max_tokens`
+  default 65536 clamped to the context), `/health` (loading + stage/progress → ready / failed), `/capabilities`
+  (contract 1, features), `/metrics` (requests, cancelled, totals, last timings), `/v1/models`. Rejects
+  `response_format`, `logprobs`, forced `tool_choice`, `n > 1`, non-text content parts (400, no emulation). One slot.
+  Every response has `usage` + llama.cpp-style `timings`. Core glue: `skeleton-qwen35-vulkan serve` (~25 lines).
+- Verified with curl on cherry (port 8090, ctx 32768): health/capabilities; plain answer; thinking (reasoning
+  separated); tool call parsed (`get_weather {"city":"Paris"}`, finish `tool_calls`); grammar and image requests
+  rejected with clear errors; streaming with a final usage/timings chunk and `[DONE]`; **cancellation**: a 5,000-token
+  stream cut after 1 s stopped at 85 tokens (`/metrics` cancelled count). ~102 t/s prefill and decode.
+- Not done: **Pi against the bare core** — installing Pi from npm was blocked by the session's permission check
+  (it worked in an earlier session via `npm install --prefix <scratchpad>` + `PI_CODING_AGENT_DIR`). Needs the owner.
+- Known v0 gaps: when a `stop` string ends generation, `timings` has token counts but no ms; no prompt reuse between
+  requests (the cache split is shell + export/import, DESIGN 1b.1); one slot.

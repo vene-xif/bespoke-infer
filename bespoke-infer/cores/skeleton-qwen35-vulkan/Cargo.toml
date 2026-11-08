@@ -11,6 +11,7 @@ clap.workspace = true
 half.workspace = true
 serde_json.workspace = true
 bespoke-sdk-sample = { path = "../../sdk/sample" }
+bespoke-sdk-serve = { path = "../../sdk/serve" }
 bespoke-sdk-tokenize = { path = "../../sdk/tokenize" }
 bespoke-sdk-vk = { path = "../../sdk/vk" }
 bespoke-sdk-weights = { path = "../../sdk/weights" }
