@@ -470,7 +470,29 @@ impl<'a> Engine<'a> {
                 let t = pass.min(tokens.len() - i);
                 let last = i + t == tokens.len();
                 self.pf_off = i;
+                // BESPOKE_PF_MEM=1: the pass's peak device-pool use (stream-ordered allocations) beside free VRAM.
+                let mem = std::env::var("BESPOKE_PF_MEM").is_ok();
+                let mut pool: cudarc::driver::sys::CUmemoryPool = std::ptr::null_mut();
+                let free0 = if mem {
+                    unsafe {
+                        cudarc::driver::sys::cuDeviceGetMemPool(&mut pool, 0);
+                        let mut z = 0u64;
+                        let a = cudarc::driver::sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_USED_MEM_HIGH;
+                        cudarc::driver::sys::cuMemPoolSetAttribute(pool, a, &mut z as *mut u64 as *mut _);
+                    }
+                    cudarc::driver::result::mem_get_info()?.0
+                } else {
+                    0
+                };
                 out.extend(self.prefill_pass(&tokens[i..i + t], &ngram_ids[i..i + t], if all { 2 } else if last { 1 } else { 0 })?);
+                if mem {
+                    let mut high = 0u64;
+                    unsafe {
+                        let a = cudarc::driver::sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_USED_MEM_HIGH;
+                        cudarc::driver::sys::cuMemPoolGetAttribute(pool, a, &mut high as *mut u64 as *mut _);
+                    }
+                    eprintln!("[prefill pass {t}] pool peak {} MiB, free before {} MiB", high >> 20, free0 >> 20);
+                }
                 i += t;
             }
             return Ok(out);
