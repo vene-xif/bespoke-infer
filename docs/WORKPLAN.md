@@ -198,6 +198,15 @@ quant kit) continue only as unattended long jobs until the port.
 - [x] **S.3 `core generate`**: decode with KV + recurrent state, CPU sampling; greedy matches `continuations.json`.
 - [x] **S.4 `core serve`**: contract endpoint (`/v1/chat/completions`, `/health`, `/capabilities`), chat template in
   the SDK; curl + Pi.
+- [~] **S.7 Sage core on cherry** (second core; follows docs/recipe/PLAYBOOK.md v2, building the S.6 tooling as it's
+  needed). Sage A1.5 35B-A3B (Qwen3.6-family hybrid MoE) EXL3 4.0 bpw ≈ 17.5 GB > 16 GB VRAM → experts partly in RAM.
+  - [~] S.7.0 Machine profile: `bespoke-profile` (SDK Vulkan + CPU micro-benchmarks: VRAM read BW, GPU f32 / f16
+    FMA, host↔GPU DMA copy and zero-copy GPU read of host RAM, submit latency; CPU single / all-thread memory BW and
+    FMA; device facts) → `machines/cherry.toml`.
+  - [ ] S.7.1 Decisions sheet with the owner (numbers from S.7.0: expert placement CPU vs PCIe streaming, RAM budget).
+  - [ ] S.7.2 Reference set v2 for Sage (logits + hidden + rendered prompts / ids + continuations).
+  - [ ] S.7.3 Bootstrap (forward / generate / serve / batched prefill) with new SDK blocks (MoE, expert residency).
+  - [ ] S.7.4 Gates: Pi task, depth sweep at the context target; then optimisation under the standard bench.
 - [ ] **S.6 Recipe tooling (PLAYBOOK v2):** reference-set generator v2 (logits + per-layer hidden + rendered prompts /
   token ids + continuations in one run); `bespoke-sdk-bench` standard bench (prefill / decode at 2k, 8k, target; TTFT;
   % of roofline); machine profile tool (measured GPU / PCIe / CPU bandwidth and compute, device facts →
