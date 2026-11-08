@@ -96,6 +96,14 @@ fn launch_timed(kind: usize, g: &cudarc::driver::CudaGraph) -> Result<()> {
     Ok(())
 }
 
+/// Shadow state for one mid-pass checkpoint (see `Engine::prefill_ckpt`).
+pub(crate) struct PfCk {
+    pub(crate) pos: usize,
+    pub(crate) conv: Vec<Option<CudaSlice<f32>>>,
+    pub(crate) s: Vec<Option<CudaSlice<f32>>>,
+    pub(crate) ple: CudaSlice<f32>,
+}
+
 impl ExpertStore {
     pub fn build(ck: &Checkpoint, cfg: &Config) -> Result<ExpertStore> {
         use rayon::prelude::*;
@@ -758,6 +766,11 @@ pub struct Engine<'a> {
     mtp_tk_vals: CudaSlice<f32>,
     pub(crate) layers: Vec<LayerState>,
     pub(crate) ple_hist: CudaSlice<f32>,
+    /// Mid-pass checkpoints of the running prefill (cuda LOG L-055): per position, shadow copies of the recurrent state
+    /// written by the scan kernels as they cross it ([layer] conv / S, then the PLE history).
+    pub(crate) pf_ck: Vec<PfCk>,
+    /// Absolute position of the first row of the prefill micro-batch being processed (for the checkpoint rows).
+    pub(crate) pf_row0: usize,
     /// Recurrent-state checkpoints in pinned host memory: (position, buffer, bytes).
     snaps: Vec<(usize, *mut u8, usize)>,
     pub(crate) max_ctx: usize,
@@ -998,19 +1011,8 @@ impl<'a> Engine<'a> {
         }
         let s = self.gpu.stream.clone();
         let bytes: usize = self.state_bufs().iter().map(|b| b.len() * 4).sum();
-        let slot = if self.snaps.len() < 4 {
-            let mut p: *mut std::ffi::c_void = std::ptr::null_mut();
-            let r = unsafe { cudarc::driver::sys::cuMemHostAlloc(&mut p, bytes, 0) };
-            ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "snapshot alloc: {r:?}");
-            self.snaps.push((pos, p as *mut u8, bytes));
-            self.snaps.len() - 1
-        } else {
-            let i = 0;
-            let old = self.snaps.remove(i);
-            self.snaps.push((pos, old.1, old.2));
-            self.snaps.len() - 1
-        };
-        let host = self.snaps[slot].1;
+        let host = self.snapshot_slot(pos, bytes)?;
+        let slot = self.snaps.len() - 1;
         let mut off = 0usize;
         let ptrs: Vec<(u64, usize)> = self.state_bufs().iter().map(|b| (b.device_ptr(&s).0, b.len() * 4)).collect();
         for (dp, n) in ptrs {
@@ -1020,6 +1022,26 @@ impl<'a> Engine<'a> {
         }
         s.synchronize()?;
         Ok(slot)
+    }
+
+    /// A pinned host slot for a snapshot at `pos` (≤ 4 slots, the oldest reused; an existing slot at `pos` is replaced),
+    /// left as the newest entry.
+    pub(crate) fn snapshot_slot(&mut self, pos: usize, bytes: usize) -> Result<*mut u8> {
+        if let Some(i) = self.snaps.iter().position(|x| x.0 == pos) {
+            let e = self.snaps.remove(i);
+            self.snaps.push(e);
+            return Ok(self.snaps.last().unwrap().1);
+        }
+        if self.snaps.len() < 4 {
+            let mut p: *mut std::ffi::c_void = std::ptr::null_mut();
+            let r = unsafe { cudarc::driver::sys::cuMemHostAlloc(&mut p, bytes, 0) };
+            ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "snapshot alloc: {r:?}");
+            self.snaps.push((pos, p as *mut u8, bytes));
+        } else {
+            let old = self.snaps.remove(0);
+            self.snaps.push((pos, old.1, old.2));
+        }
+        Ok(self.snaps.last().unwrap().1)
     }
 
     /// Positions of the checkpoints.
@@ -1516,6 +1538,8 @@ impl<'a> Engine<'a> {
             cache,
             layers,
             ple_hist,
+            pf_ck: vec![],
+            pf_row0: 0,
             max_ctx,
             kv_cap,
             pos: 0,

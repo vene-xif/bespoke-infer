@@ -1516,6 +1516,35 @@ impl bespoke_serve::Backend for GpuBackend<'_> {
         self.spec_ready = false;
         self.eng.prefill(tokens, &ids)
     }
+    fn prefill_ckpt(&mut self, tokens: &[u32], at: &[usize]) -> Result<Vec<f32>> {
+        // Short inputs: the decode-path default (segments + snapshots). Long: one prefill pass with mid-pass checkpoints.
+        let min_pf: usize = std::env::var("BESPOKE_PF_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(32);
+        if tokens.len() < min_pf || self.toks.len() != self.eng.pos {
+            let p0 = self.toks.len();
+            let mut at: Vec<usize> = at.iter().copied().filter(|&a| a > p0 && a <= p0 + tokens.len()).collect();
+            at.sort_unstable();
+            let (mut i, mut last) = (0usize, vec![]);
+            for a in at {
+                let j = a - p0;
+                if j > i {
+                    last = self.prefill(&tokens[i..j])?;
+                    i = j;
+                }
+                self.snapshot()?;
+            }
+            if i < tokens.len() {
+                last = self.prefill(&tokens[i..])?;
+            }
+            return Ok(last);
+        }
+        let start = self.toks.len();
+        self.toks.extend_from_slice(tokens);
+        let ids: Vec<Vec<u64>> = (start..self.toks.len())
+            .map(|i| bespoke_model::flashnext::ngram_rows_at(&self.eng.cfg, &self.eng.ngram, &self.toks, i))
+            .collect();
+        self.spec_ready = false;
+        self.eng.prefill_ckpt(tokens, &ids, at)
+    }
     fn snapshot(&mut self) -> Result<()> {
         if self.toks.len() == self.eng.pos {
             self.eng.state_snapshot()?;

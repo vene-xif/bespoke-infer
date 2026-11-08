@@ -70,4 +70,25 @@ pub trait Backend {
         }
         Ok(l)
     }
+    /// As `prefill`, leaving state checkpoints at the absolute positions `at` (as if `snapshot` ran there). Default:
+    /// prefill in segments with a snapshot after each; engines override with a single pass (cuda LOG L-055).
+    fn prefill_ckpt(&mut self, tokens: &[u32], at: &[usize]) -> anyhow::Result<Vec<f32>> {
+        let p0 = self.tokens().len();
+        let mut at: Vec<usize> = at.iter().copied().filter(|&a| a > p0 && a <= p0 + tokens.len()).collect();
+        at.sort_unstable();
+        at.dedup();
+        let (mut i, mut last) = (0usize, vec![]);
+        for a in at {
+            let j = a - p0;
+            if j > i {
+                last = self.prefill(&tokens[i..j])?;
+                i = j;
+            }
+            self.snapshot()?;
+        }
+        if i < tokens.len() {
+            last = self.prefill(&tokens[i..])?;
+        }
+        Ok(last)
+    }
 }

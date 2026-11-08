@@ -286,8 +286,10 @@ extern "C" __global__ void hc_inject_rows(float* __restrict__ hs, const float* _
 // ------------------------------------------------------------------------------------------------ GDN prefill
 
 // Causal depthwise conv (kernel 4) over T rows with rolling state [ch, 3], SiLU. One thread per channel, loop t.
+// snap0 / snap1 (1..T, else off): also write the state after row snap-1 to out0 / out1 (mid-pass checkpoints, L-055).
 extern "C" __global__ void conv4_seq(const float* __restrict__ x, float* __restrict__ state, const void* __restrict__ w, int wtype,
-                                     float* __restrict__ y, int ch, int T)
+                                     float* __restrict__ y, int ch, int T, int snap0, float* __restrict__ out0, int snap1,
+                                     float* __restrict__ out1)
 {
     int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= ch) return;
@@ -298,6 +300,8 @@ extern "C" __global__ void conv4_seq(const float* __restrict__ x, float* __restr
         float v = x[(size_t) t * ch + c];
         y[(size_t) t * ch + c] = silu_(w0 * s0 + w1 * s1 + w2 * s2 + w3 * v);
         s0 = s1; s1 = s2; s2 = v;
+        if (t + 1 == snap0) { out0[c * 3] = s0; out0[c * 3 + 1] = s1; out0[c * 3 + 2] = s2; }
+        if (t + 1 == snap1) { out1[c * 3] = s0; out1[c * 3 + 1] = s1; out1[c * 3 + 2] = s2; }
     }
     state[c * 3] = s0; state[c * 3 + 1] = s1; state[c * 3 + 2] = s2;
 }
@@ -811,7 +815,8 @@ extern "C" __global__ void ple_gate_rows(const float* __restrict__ keyn, const f
 
 // Dilated causal conv over T rows with history [ch, 9] (oldest first), SiLU, added to gv. One thread per channel.
 extern "C" __global__ void ple_conv_seq(const float* __restrict__ gvn, const float* __restrict__ gv, float* __restrict__ hist,
-                                        const void* __restrict__ w, int wtype, float* __restrict__ out, int ch, int T)
+                                        const void* __restrict__ w, int wtype, float* __restrict__ out, int ch, int T, int snap0,
+                                        float* __restrict__ out0, int snap1, float* __restrict__ out1)
 {
     const int K = 4, DIL = 3, HL = (K - 1) * DIL;
     int c = blockIdx.x * blockDim.x + threadIdx.x;
@@ -826,6 +831,8 @@ extern "C" __global__ void ple_conv_seq(const float* __restrict__ gvn, const flo
         for (int i = 0; i < HL - 1; ++i) hs[i] = hs[i + 1];
         hs[HL - 1] = x;
         out[(size_t) t * ch + c] = gv[(size_t) t * ch + c] + silu_(acc);
+        if (t + 1 == snap0) for (int i = 0; i < HL; ++i) out0[(size_t) c * HL + i] = hs[i];
+        if (t + 1 == snap1) for (int i = 0; i < HL; ++i) out1[(size_t) c * HL + i] = hs[i];
     }
     for (int i = 0; i < HL; ++i) hist[(size_t) c * HL + i] = hs[i];
 }
@@ -959,7 +966,8 @@ extern "C" __global__ void dense_reduce(const float* __restrict__ part, float* _
 // shuffles. Writes the raw output o; gdn_norm_rows applies the gated RMSNorm afterwards.
 extern "C" __global__ void gdn_seq2(const float* __restrict__ conv, int conv_stride, const float* __restrict__ a, const float* __restrict__ b,
                                     float* __restrict__ S, const void* __restrict__ a_log, const void* __restrict__ dt_bias, int pwtype,
-                                    float* __restrict__ oraw, int nk, int nv, int T)
+                                    float* __restrict__ oraw, int nk, int nv, int T, int snap0, float* __restrict__ out0, int snap1,
+                                    float* __restrict__ out1)
 {
     const int dk = 128, dv = 128;
     __shared__ float q[128], kk[128], red[8];
@@ -997,6 +1005,13 @@ extern "C" __global__ void gdn_seq2(const float* __restrict__ conv, int conv_str
         o += __shfl_xor_sync(0xffffffff, o, 8);
         o += __shfl_xor_sync(0xffffffff, o, 16);
         if (part == 0) oraw[(size_t) t * nv * dv + hv * dv + col] = o;
+        // Mid-pass checkpoints (L-055): the state after row snap-1, laid out as S.
+        if (t + 1 == snap0)
+#pragma unroll
+            for (int i = 0; i < 32; ++i) out0[(size_t) hv * dk * dv + (part * 32 + i) * dv + col] = st[i];
+        if (t + 1 == snap1)
+#pragma unroll
+            for (int i = 0; i < 32; ++i) out1[(size_t) hv * dk * dv + (part * 32 + i) * dv + col] = st[i];
         __syncthreads();  // q / kk / red are rewritten next step
     }
 #pragma unroll
