@@ -298,3 +298,24 @@ Entry template:
   case), full logits, 64-token greedy continuations; 9.2 GB at cherry `/mnt/off/bespoke/refs/qwen35-0.8b/`, mirrored
   to VENE `/mnt/barbara/bespoke/refs/qwen35-0.8b/`. ~11 s per short case, 175 s for 8k (PyTorch fallback kernels).
 - Next: milestone 2, `core forward` on Vulkan (pending owner decision on SDK-vs-core split for plumbing).
+
+## Skeleton core · S.2 `core forward` done · 2026-11-08
+- New crates: `bespoke-infer/sdk/vk` (runtime cribbed from crates/vulkan/rt.rs + device setup; 12 baseline shaders:
+  embed, rmsnorm (plain / zero-centred / gated), f16 gemv, partial NeoX rope, kv_store, attn_decode (GQA),
+  conv_step, gdn_gates, gdn_step, eltwise (add / swiglu / sigmoid gate), copy2d; f32 activations, f16 weights / KV),
+  `sdk/weights` (safetensors + config), `cores/skeleton-qwen35-vulkan` (wiring; `forward`, `check-hidden`).
+  Prefill = token-by-token through the decode path (owner OK for the skeleton).
+- Measured (cherry RX 6900 XT): per-layer hidden vs transformers: DeltaNet ~1e-6, attention ~1e-4 (f16 KV). KL vs the
+  f32 reference: 9 short cases < 1e-6, top-1 1.0000; long_8k < 1e-6, top-1 0.9999. Speed ~91 t/s at short context,
+  35.8 t/s average over 8k (naive attention re-reads all KV per token). Load 2.7 s.
+  Reproduce: `cargo build --release -p skeleton-qwen35-vulkan`; `target/release/skeleton-qwen35-vulkan forward
+  --model /mnt/off/kvpage/models/Qwen3.5-0.8B --refs /mnt/off/bespoke/refs/qwen35-0.8b --out DIR`, then
+  `target/release/bespoke eval kl --reference REFS/reference --candidate DIR --inputs REFS/all-cases.json --vocab
+  REFS/vocab.json`. Layer check: `skeleton-qwen35-vulkan check-hidden --model M --refs REFS --case prose_en` (needs
+  `refs/qwen35-0.8b/dump_hidden.py` output).
+- Learned: transformers' last `hidden_states` entry is after the final norm (layer-24 "error" in check-hidden is
+  expected). bf16 → f16 conversion of these weights is lossless (DeltaNet layers match to f32 rounding). GLSL needs
+  32-bit array indices. Worked first run: reading the reference modeling code closely before writing shaders paid.
+- VENE note: dmesg has Xid 13/43 from a `bespoke` process at ~2026-11-07 18:50 (old engine, kernel work); none since,
+  GPU healthy. Watch for recurrence.
+- Next: S.3 `core generate`.

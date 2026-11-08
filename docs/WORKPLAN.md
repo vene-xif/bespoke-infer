@@ -191,11 +191,11 @@ quant kit) continue only as unattended long jobs until the port.
 
 - [x] **S.1 Reference set** Qwen3.5-0.8B (`refs/qwen35-0.8b/`; data cherry `/mnt/off/bespoke/refs/qwen35-0.8b`, VENE
   `/mnt/barbara/bespoke/refs/qwen35-0.8b`).
-- [~] **S.2 `core forward`** (Vulkan): new crates `bespoke-infer/sdk/{tokenize,weights,vk}` + core
+- [x] **S.2 `core forward`** (Vulkan): new crates `bespoke-infer/sdk/{tokenize,weights,vk}` + core
   `bespoke-infer/cores/skeleton-qwen35-vulkan`. Order: Vulkan runtime (crib `crates/vulkan/rt.rs` + glslc build.rs) →
   weights (safetensors → f16) → baseline blocks one at a time, each checked against per-layer f32 hidden states from
   transformers → full forward, KL vs reference (target ≤ ~1e-4 class). Old crates untouched.
-- [ ] **S.3 `core generate`**: decode with KV + recurrent state, CPU sampling; greedy matches `continuations.json`.
+- [~] **S.3 `core generate`**: decode with KV + recurrent state, CPU sampling; greedy matches `continuations.json`.
 - [ ] **S.4 `core serve`**: contract endpoint (`/v1/chat/completions`, `/health`, `/capabilities`), chat template in
   the SDK; curl + Pi.
 - [ ] **S.5 Shell v0** speaking to the skeleton core; then Sage as the second core (MoE + expert offload).
