@@ -111,3 +111,23 @@ Not needed: Anthropic `/v1/messages` (nobody on the list requires it), `n > 1`, 
 - Engine lifecycle (supervisor / native-control start and stop the Strata engine): needs a Bespoke
   adapter or manual mode.
 - Full audit pending.
+
+## Client compatibility (WORKPLAN 1.6, 2026-11-08)
+
+| Client | How it connects | Verified |
+|---|---|---|
+| Pi 1.5.0, generic OpenAI compat | `models.json` provider, `api: openai-completions`, base `http://vene:8095/v1` | bug-fix task: read, edit, bash tool calls over several turns; tests pass (23 s) |
+| Pi 1.5.0, llama.cpp-style compat (`thinkingFormat: qwen-chat-template`, `max_tokens`, no developer role / strict) | same | multi-step task (fix + new function + tests), thinking high, ~12 turns, 92–98 % of each prompt reused (69 s) |
+| Pi overflow detection | Pi's `isContextOverflow` on Bespoke's 400 | recognised (compaction triggers) |
+| Pi classifier (`models.classify()`) | `/tokenize`, `/apply-template`, `/completion` + `n_probs` | flow reproduced in `tools/serve_matrix.py` |
+| OpenAI Python SDK (2.x) | `chat.completions` streaming | developer role, strict tool, streamed tool-call deltas, `reasoning_effort`, cached tokens on turn 2 |
+| Strata's server + Strata Control (the Strata app's engine path) | `strata-bespoke-flashnext.json` → `bespoke strata-engine` | `runtime start` + `verify` pass; chat, tools, Anthropic `/v1/messages`, `/v1/status`, `/metrics` |
+| Strata app GUI | Load "bespoke-flashnext" in the Models screen | **not yet clicked through** (needs the owner's app session); the Control runtime path it uses is verified |
+
+Found and fixed during validation: assistant tool-call `arguments` arrive as a JSON string (OpenAI format) and broke
+the template (`cannot convert value into pairs`); they're now parsed before rendering.
+
+Pi setup on another machine (for reference): `PI_CODING_AGENT_DIR=<dir>` with `models.json`:
+`{"providers": {"bespoke": {"baseUrl": "http://192.168.1.2:8095/v1", "api": "openai-completions", "apiKey": "none",
+"models": [{"id": "qwen3.8-flash-next", "contextWindow": 65536, "maxTokens": 16384, "reasoning": true}]}}}`.
+Pi in `--print` mode reads stdin when it isn't a terminal: run it with `< /dev/null` from scripts.
