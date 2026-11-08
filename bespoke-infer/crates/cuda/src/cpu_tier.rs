@@ -1,0 +1,132 @@
+//! CPU expert tier in the engine (WORKPLAN 3.6b, cuda LOG L-046). Non-resident experts listed in the CPU tier aren't
+//! staged over PCIe: `moe_build_desc` gives them phase 2 (no GPU compute), `cpu_post` puts the layer's input row and
+//! their ids in mapped host memory, a spinning worker computes them with bespoke-cpu while the GPU runs its own
+//! experts, and `cpu_gather` (after the GPU experts) waits for the answer and copies the outputs into place.
+//!
+//! Host block (i32 / f32 words): [0] post sequence, [16] done sequence, [32] count, [33..] (slot, cpu id) pairs,
+//! floats from 256: the input row (h), then up to nr output rows (h each).
+
+use anyhow::{ensure, Context, Result};
+use bespoke_cpu::{Expert, Q4Mat, SpinPool};
+use cudarc::driver::sys;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+pub(crate) struct CpuTier {
+    pub(crate) tab: cudarc::driver::CudaSlice<i32>,
+    pub(crate) host_dev: u64,
+    pub(crate) seq: cudarc::driver::CudaSlice<u32>,
+    stop: Arc<AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    pub n_experts: usize,
+}
+
+struct HostPtr(*mut i32);
+unsafe impl Send for HostPtr {}
+
+fn read_q4l(path: &std::path::Path) -> Result<Vec<(usize, Expert)>> {
+    let b = std::fs::read(path).with_context(|| format!("{}", path.display()))?;
+    ensure!(&b[..4] == b"Q4L1", "{}: not a Q4L1 file", path.display());
+    let u32_at = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) as usize;
+    let n = u32_at(4);
+    let mut o = 8;
+    let mut out = vec![];
+    for _ in 0..n {
+        let id = u32_at(o);
+        o += 4;
+        let mut mats = vec![];
+        for _ in 0..3 {
+            let (rows, cols) = (u32_at(o), u32_at(o + 4));
+            o += 8;
+            let mut cb = [0i8; 16];
+            for i in 0..16 {
+                cb[i] = b[o + i] as i8;
+            }
+            o += 16;
+            let ns = rows * cols / 32;
+            let scales: Vec<u16> = (0..ns).map(|i| u16::from_le_bytes([b[o + 2 * i], b[o + 2 * i + 1]])).collect();
+            o += 2 * ns;
+            let codes = b[o..o + rows * cols / 2].to_vec();
+            o += rows * cols / 2;
+            mats.push(Q4Mat { rows, cols, codebook: cb, scales, codes });
+        }
+        let down = mats.pop().unwrap();
+        let up = mats.pop().unwrap();
+        let gate = mats.pop().unwrap();
+        out.push((id, Expert { gate, up, down }));
+    }
+    Ok(out)
+}
+
+impl CpuTier {
+    /// Load `dir/L{l}.q4l` for every main layer present; `threads` CPU threads compute (the worker included).
+    pub(crate) fn open(s: &Arc<cudarc::driver::CudaStream>, dir: &std::path::Path, n_layers_x: usize, n_main: usize, ne: usize, nr: usize, h: usize,
+                       threads: usize) -> Result<CpuTier> {
+        let mut tab = vec![-1i32; n_layers_x * ne];
+        let mut experts: Vec<Expert> = vec![];
+        for l in 0..n_main {
+            let p = dir.join(format!("L{l}.q4l"));
+            if !p.exists() {
+                continue;
+            }
+            for (e, ex) in read_q4l(&p)? {
+                tab[l * ne + e] = experts.len() as i32;
+                experts.push(ex);
+            }
+        }
+        let n_experts = experts.len();
+        eprintln!("[cpu tier] {n_experts} experts from {} ({:.1} GB), {threads} threads", dir.display(),
+                  experts.iter().map(|e| e.bytes()).sum::<usize>() as f64 / 1e9);
+        let tab_dev = s.clone_htod(&tab)?;
+        let words = 256 + h + nr * h;
+        let mut p: *mut std::ffi::c_void = std::ptr::null_mut();
+        let r = unsafe { sys::cuMemHostAlloc(&mut p, words * 4, sys::CU_MEMHOSTALLOC_DEVICEMAP | sys::CU_MEMHOSTALLOC_PORTABLE) };
+        ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuMemHostAlloc: {r:?}");
+        unsafe { std::ptr::write_bytes(p as *mut u8, 0, words * 4) };
+        let mut d: sys::CUdeviceptr = 0;
+        let r = unsafe { sys::cuMemHostGetDevicePointer_v2(&mut d, p, 0) };
+        ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuMemHostGetDevicePointer: {r:?}");
+        let seq = s.alloc_zeros::<u32>(1)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker = {
+            let stop = stop.clone();
+            let host = HostPtr(p as *mut i32);
+            std::thread::spawn(move || {
+                let host = host;
+                let pool = SpinPool::new(threads.max(1));
+                let hp = host.0;
+                let post = unsafe { &*(hp as *const std::sync::atomic::AtomicI32) };
+                let done = unsafe { &*(hp.add(16) as *const std::sync::atomic::AtomicI32) };
+                let mut last = 0i32;
+                while !stop.load(Ordering::Relaxed) {
+                    let v = post.load(Ordering::Acquire);
+                    if v == last {
+                        std::hint::spin_loop();
+                        continue;
+                    }
+                    last = v;
+                    unsafe {
+                        let n = std::ptr::read_volatile(hp.add(32)) as usize;
+                        let x = std::slice::from_raw_parts(hp.add(256) as *const f32, h).to_vec();
+                        for q in 0..n {
+                            let id = std::ptr::read_volatile(hp.add(34 + 2 * q)) as usize;
+                            let y = experts[id].forward(&pool, &x, 1);
+                            std::ptr::copy_nonoverlapping(y.as_ptr(), (hp.add(256) as *mut f32).add(h + q * h), h);
+                        }
+                    }
+                    done.store(v, Ordering::Release);
+                }
+            })
+        };
+        Ok(CpuTier { tab: tab_dev, host_dev: d, seq, stop, worker: Some(worker), n_experts })
+    }
+}
+
+impl Drop for CpuTier {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(w) = self.worker.take() {
+            let _ = w.join();
+        }
+    }
+}

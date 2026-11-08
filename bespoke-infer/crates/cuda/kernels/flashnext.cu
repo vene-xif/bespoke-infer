@@ -704,7 +704,8 @@ extern "C" __global__ void moe_build_desc(const int* __restrict__ idx, const int
                                           unsigned long long store_dev, const unsigned long long* __restrict__ slot_tab, unsigned long long slot_bytes,
                                           const Exl3Desc* __restrict__ shared3, int l, int n_exp, int nr,
                                           Exl3Desc* __restrict__ gu, Exl3Desc* __restrict__ dn,
-                                          int* __restrict__ stage_ctr, int n_stage, unsigned long long stage_dev, int* __restrict__ stage_rec)
+                                          int* __restrict__ stage_ctr, int n_stage, unsigned long long stage_dev, int* __restrict__ stage_rec,
+                                          const int* __restrict__ cpu_tab)
 {
     // Row blockIdx.x (multi-row MoE): its own idx / stage_rec / descriptor slices.
     idx += blockIdx.x * nr;
@@ -723,6 +724,7 @@ extern "C" __global__ void moe_build_desc(const int* __restrict__ idx, const int
         unsigned long long to = 0;
         int ph = 0;
         if (slot >= 0) { to = slot_tab[slot]; stage_rec[t] = -2; }
+        else if (cpu_tab && cpu_tab[key] >= 0) { stage_rec[t] = -3; ph = 2; }   // CPU tier (cuda LOG L-046)
         else
         {
             int ss = atomicAdd(stage_ctr, 1);
@@ -3816,5 +3818,48 @@ extern "C" __global__ void route_skip_missing(int* __restrict__ idx, float* __re
     {
         if (resid[layer * n_exp + idx[j]] >= 0) w[j] *= sc;
         else { idx[j] = keep; w[j] = 0.f; }
+    }
+}
+
+
+// ------------------------------------------------------------------------------------------------ CPU expert tier
+// (WORKPLAN 3.6b, cuda LOG L-046) Mapped host block layout (ints / floats): [0] post sequence, [16] done sequence,
+// [32] count, [33 ..] (slot j, cpu expert id) pairs, x at float offset 256 (h floats), outputs at 256 + h (nr * h).
+
+// Post this layer's CPU-tier experts (stage_rec == -3) and the input row; bump the device sequence and publish it.
+extern "C" __global__ void cpu_post(const int* __restrict__ stage_rec, const int* __restrict__ idx, const int* __restrict__ cpu_tab,
+                                    const float* __restrict__ x, volatile int* host, unsigned* __restrict__ seq, int l, int n_exp, int nr, int h)
+{
+    float* hx = (float*) (host + 256);
+    for (int i = threadIdx.x; i < h; i += blockDim.x) hx[i] = x[i];
+    if (threadIdx.x == 0)
+    {
+        int n = 0;
+        for (int j = 0; j < nr; ++j)
+            if (stage_rec[j] == -3) { host[33 + 2 * n] = j; host[34 + 2 * n] = cpu_tab[(size_t) l * n_exp + idx[j]]; ++n; }
+        host[32] = n;
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) { unsigned s = *seq + 1; *seq = s; __threadfence_system(); host[0] = (int) s; }
+}
+
+// Wait until the CPU answered the current sequence, then copy its outputs into the routed experts' output rows.
+extern "C" __global__ void cpu_gather(volatile int* host, const unsigned* __restrict__ seq, float* __restrict__ yd, int nr, int h)
+{
+    __shared__ int n;
+    if (threadIdx.x == 0)
+    {
+        unsigned s = *seq;
+        while ((unsigned) host[16] != s) { __nanosleep(200); }
+        __threadfence_system();
+        n = host[32];
+    }
+    __syncthreads();
+    const float* hy = (const float*) (host + 256) + h;
+    for (int q = 0; q < n; ++q)
+    {
+        int j = host[33 + 2 * q];
+        for (int i = threadIdx.x; i < h; i += blockDim.x) yd[(size_t) j * h + i] = hy[(size_t) q * h + i];
     }
 }

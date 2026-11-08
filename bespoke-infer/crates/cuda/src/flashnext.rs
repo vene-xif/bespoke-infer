@@ -554,6 +554,8 @@ struct Kernels {
     qsa_select: CudaFunction,
     route: CudaFunction,
     route_skip: CudaFunction,
+    cpu_post: CudaFunction,
+    cpu_gather: CudaFunction,
     ple_gate: CudaFunction,
     ple_conv: CudaFunction,
     b_rot_in: CudaFunction,
@@ -667,6 +669,9 @@ pub struct Engine<'a> {
     /// BESPOKE_STATS=1: calibration statistics from prefill (WORKPLAN 3.4): per (layer, expert) sums of squares of the
     /// gate/up input features [L][E][H], of the down input features [L][E][I], and routed row counts [L][E].
     pub stats: Option<(CudaSlice<f32>, CudaSlice<f32>, Vec<u64>)>,
+    /// BESPOKE_CPU_TIER=<dir of L*.q4l>: non-resident experts listed there are computed on the CPU in single-row
+    /// decode (WORKPLAN 3.6b, cuda LOG L-046). BESPOKE_CPU_THREADS (default 6).
+    pub(crate) cpu_tier: Option<crate::cpu_tier::CpuTier>,
     /// Prefetch study (BESPOKE_PREFETCH_EVAL=1): layer l+1's experts predicted from layer l's MoE input, and the
     /// running (predicted ∩ actual, actual, predicted ∩ actual misses, actual misses) counts.
     pub(crate) pred_idx: CudaSlice<i32>,
@@ -1181,6 +1186,8 @@ impl<'a> Engine<'a> {
             qsa_select: f(if std::env::var("BESPOKE_QSA_SEL").as_deref() == Ok("1") { "qsa_select" } else { "qsa_select2" })?,
             route: f(if std::env::var("BESPOKE_ROUTE").as_deref() == Ok("1") { "route_topk" } else { "route_topk2" })?,
             route_skip: f("route_skip_missing")?,
+            cpu_post: f("cpu_post")?,
+            cpu_gather: f("cpu_gather")?,
             ple_gate: f("ple_gate")?,
             ple_conv: f("ple_conv")?,
             b_rot_in: f("batch_rot_in")?,
@@ -1436,6 +1443,14 @@ impl<'a> Engine<'a> {
             route_all,
             rec_all,
             route_rows: 1,
+            cpu_tier: match std::env::var("BESPOKE_CPU_TIER") {
+                Ok(dir) if !dir.is_empty() => Some(crate::cpu_tier::CpuTier::open(
+                    &gpu.stream, std::path::Path::new(&dir), n_layers_x(ck, &cfg), cfg.num_hidden_layers, cfg.num_experts,
+                    cfg.num_experts_per_tok, cfg.hidden_size,
+                    std::env::var("BESPOKE_CPU_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(6),
+                )?),
+                _ => None,
+            },
             stats: if std::env::var("BESPOKE_STATS").as_deref() == Ok("1") {
                 let (nl, ne) = (cfg.num_hidden_layers, cfg.num_experts);
                 Some((s.alloc_zeros::<f32>(nl * ne * cfg.hidden_size)?, s.alloc_zeros::<f32>(nl * ne * cfg.moe_intermediate_size)?, vec![0u64; nl * ne]))
@@ -2699,10 +2714,11 @@ impl<'a> Engine<'a> {
             let (li, nexp, nri) = (l as i32, c.num_experts as i32, nr as i32);
             let stage_dev = self.stage.device_ptr(&s).0;
             let n_stage = self.n_stage as i32;
+            let cpu_tab: u64 = 0; // multi-row MoE: no CPU tier yet
             let mut b = s.launch_builder(&self.k.moe_desc);
             b.arg(&idx).arg(&self.resid_dev).arg(&self.sdesc_dev).arg(&self.range_dev).arg(&store_dev).arg(&self.cache.slot_tab)
                 .arg(&slot_bytes).arg(&shared).arg(&li).arg(&nexp).arg(&nri).arg(&mut gu).arg(&mut dn)
-                .arg(&mut self.stage_ctr).arg(&n_stage).arg(&stage_dev).arg(&mut rec);
+                .arg(&mut self.stage_ctr).arg(&n_stage).arg(&stage_dev).arg(&mut rec).arg(&cpu_tab);
             unsafe { b.launch(grid(t, 32, 0))? };
         }
         let ready = s.record_event(None)?;
@@ -2837,11 +2853,24 @@ impl<'a> Engine<'a> {
             let stage_dev = self.stage.device_ptr(&s).0;
             let n_stage = self.n_stage as i32;
             let mut rec = self.stage_rec.slice_mut(l * nr..(l + 1) * nr);
+            // CPU tier (main layers, single row): its experts get phase 2 instead of staging.
+            let cpu_tab: u64 = if l < c.num_hidden_layers { self.cpu_tier.as_ref().map(|ct| ct.tab.device_ptr(&s).0).unwrap_or(0) } else { 0 };
             let mut b = s.launch_builder(&self.k.moe_desc);
             b.arg(&idx).arg(&self.resid_dev).arg(&self.sdesc_dev).arg(&self.range_dev).arg(&store_dev).arg(&self.cache.slot_tab)
                 .arg(&slot_bytes).arg(&shared).arg(&li).arg(&nexp).arg(&nri).arg(&mut gu).arg(&mut dn)
-                .arg(&mut self.stage_ctr).arg(&n_stage).arg(&stage_dev).arg(&mut rec);
+                .arg(&mut self.stage_ctr).arg(&n_stage).arg(&stage_dev).arg(&mut rec).arg(&cpu_tab);
             unsafe { b.launch(grid(1, 32, 0))? };
+        }
+        let cpu_on = l < c.num_hidden_layers && self.cpu_tier.is_some();
+        if cpu_on {
+            let ct = self.cpu_tier.as_mut().unwrap();
+            let idx = self.route_idx.slice(l * nr..(l + 1) * nr);
+            let rec = self.stage_rec.slice(l * nr..(l + 1) * nr);
+            let (li, nexp, nri, hi) = (l as i32, c.num_experts as i32, nr as i32, h as i32);
+            let host = ct.host_dev;
+            let mut b = s.launch_builder(&self.k.cpu_post);
+            b.arg(&rec).arg(&idx).arg(&ct.tab).arg(x).arg(&host).arg(&mut ct.seq).arg(&li).arg(&nexp).arg(&nri).arg(&hi);
+            unsafe { b.launch(grid(1, 256, 0))? };
         }
         // Misses are copied on the copy stream while the main stream computes the ready experts (phase 0).
         let ready = s.record_event(None)?;
@@ -2924,6 +2953,15 @@ impl<'a> Engine<'a> {
         drop(gu_dev);
         drop(dn_dev);
         let g = self.gemv(&format!("{p}.shared_expert_gate.weight"), x)?;
+        if cpu_on {
+            // The CPU tier's outputs into their rows of yd (waits for the worker's answer).
+            let ct = self.cpu_tier.as_ref().unwrap();
+            let host = ct.host_dev;
+            let (nri, hi) = (nr as i32, h as i32);
+            let mut b = s.launch_builder(&self.k.cpu_gather);
+            b.arg(&host).arg(&ct.seq).arg(&mut yd).arg(&nri).arg(&hi);
+            unsafe { b.launch(grid(1, 256, 0))? };
+        }
         let mut out = tmp::<f32>(&self.gpu.stream, h)?;
         let nri = nr as i32;
         {
