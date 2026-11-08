@@ -64,6 +64,15 @@ enum Cmd {
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         thinking: bool,
     },
+    /// GPU ↔ CPU handoff latency probe (WORKPLAN 3.2): `n` floats each way through mapped host memory and stream
+    /// memory waits.
+    #[cfg(feature = "cuda")]
+    CudaHandoffProbe {
+        #[arg(long, default_value_t = 2560)]
+        n: usize,
+        #[arg(long, default_value_t = 4800)]
+        iters: usize,
+    },
     /// Run as a Strata engine (Strata's server spawns `exe --serve <args>` and drives it over stdin/stdout): lets the
     /// Strata app manage Bespoke as a native engine (WORKPLAN 1.5). Launch through tools/strata-engine.sh.
     #[cfg(feature = "cuda")]
@@ -430,6 +439,8 @@ fn main() -> Result<()> {
         Cmd::CudaCheck { model, tensors } => cuda_check(model, tensors),
         #[cfg(feature = "cuda")]
         Cmd::Serve { model, ngram, addr, name, ctx, max_tokens, thinking } => serve(model, ngram, addr, name, ctx, max_tokens, thinking),
+        #[cfg(feature = "cuda")]
+        Cmd::CudaHandoffProbe { n, iters } => bespoke_cuda::handoff::probe(&bespoke_cuda::Gpu::new(0)?, n, iters),
         #[cfg(feature = "cuda")]
         Cmd::StrataEngine { serve: _, model, ngram, max_context } => strata_engine(model, ngram, max_context),
         #[cfg(feature = "cuda")]

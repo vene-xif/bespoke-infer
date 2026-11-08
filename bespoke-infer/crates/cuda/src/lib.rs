@@ -7,6 +7,7 @@ use half::f16;
 use std::sync::Arc;
 
 pub mod flashnext;
+pub mod handoff;
 pub mod prefill;
 
 pub(crate) mod cubins {
