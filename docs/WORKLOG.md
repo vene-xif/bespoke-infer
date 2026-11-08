@@ -281,3 +281,11 @@ Entry template:
   item (docs/MVP.md "Cherry", WORKPLAN Phase C). A second Sage instance started beside the owner's own got cherry
   OOM-killed (owner's Claude app); rule recorded: never start a second engine, check first; memory watchdog used since.
 - Next: see docs/HANDOFF.md §7.
+
+## 3.6b · damping sweep result · 2026-11-08 15:44 VENE time
+- `scratch/kl_chain2.sh` done. GPTQ 100 % damping (layers 0–11, `cpu-tier/v0g100`): KL 0.0841, top-1 0.9221 — worse
+  than 30 % (0.0799 / 0.9292). Sweep so far: 1 % 0.0907, 10 % 0.0829, 30 % 0.0799, 100 % 0.0841; no tier 0.0784.
+  Best remains 30 %. Results in `scratch/kl-chain2.out`.
+- State: GPU idle, Bespoke server on VENE still stopped (not restarted; work paused for the program-shape design
+  with the owner, DESIGN 1b).
+- Next for 3.6b (when resumed): HANDOFF §7 step 1 (full 48-layer encode at 30 %), optionally probe 20 % / 50 %.

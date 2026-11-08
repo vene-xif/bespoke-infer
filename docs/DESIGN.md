@@ -151,6 +151,19 @@ Pinned in a top-down design conversation with the owner. Specifics (contract det
   bundle; additive changes (new optional fields / endpoints) don't bump N; a breaking change bumps N and old bundles
   work through a small shell-side adapter or are regenerated.
 
+#### 1b.2 Shell internals (owner, 2026-11-08)
+
+- **Config:** one TOML file: shell settings (host, port, API keys, logs, cache tier sizes / paths) + a list of cores
+  (client-facing name, bundle path, launch overrides such as port / ctx / env), llama-swap `models:`-style.
+- **Web UI is just another client of the shell:** static files embedded in the shell binary, served at `/`, using
+  only the public chat API plus a small admin API (list / load / unload cores, health + load progress, metrics, logs,
+  cache stats). Anything the UI does is scriptable.
+- **UI v1 pages:** Chat (for easy testing: conversations, thinking toggle, sampling, live t/s), Cores (configured
+  list, load / unload, progress, manifest + capabilities, **a clear editor for each core's settings** — context,
+  default temperature, chat template, ... — **with a short explanation of every setting**), Monitor (live metrics,
+  request log, cache stats; what people visit routinely). **No agent page** (owner actively doesn't want Strata's).
+  Detailed UI design comes after the backend MVP.
+
 ## 2. Core problem and principles
 
 The underlying problem is **moving targets**. The motivating case is hermes-agent: the user's machine, model and backend stayed the same, the harness kept changing upstream, and an unchanged model got worse over time (failing tool calls, odd behavior). Hand-maintaining per-machine, per-model backends would hit the same rot from the other side.
