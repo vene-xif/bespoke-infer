@@ -209,3 +209,13 @@ Entry template:
 - Learned: longer drafts don't pay until verify rows get cheaper (each extra row brings expert misses) and drafting
   gets cheaper (2.4 host-free loop, 2.6 draft-informed prefetch). Revisit the cut (and the learned predictor) after.
 - Next: 2.6 draft-informed prefetch for verify, then 2.4.
+
+## 3.2 (part 1) · CPU tier kernel · 2026-11-08
+- Done: new crate `bespoke-infer/crates/cpu` (`bespoke-cpu`): Q4L format + RTN quantizer, scalar reference,
+  AVX2/VNNI kernel, spin pool, SwiGLU expert forward, `cpu_expert_bench`. Crate LOG L-001.
+- Measured: 89 µs per expert at T=1 on 6 threads (31 GB/s), 119 µs at T=3, 174 µs at T=5. Reproduce on VENE:
+  `cargo build --release -p bespoke-cpu && target/release/cpu_expert_bench 256 1,4,6,8`.
+- Learned: `half::f16::to_f32` in the inner loop cost ~20 % (use F16C `_mm_cvtph_ps`); `_mm256_dpbusd_avx_epi32`
+  isn't usable directly, VEX `vpdpbusd` via inline asm works (needs `#[target_feature(enable = "avx2")]` on the asm
+  helper); SMT doesn't help.
+- Next: 3.2 part 2: GPU↔CPU handoff latency probe (pinned mapped memory, flags, `cuStreamWaitValue32`).
