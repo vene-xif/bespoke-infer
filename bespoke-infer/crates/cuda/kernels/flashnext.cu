@@ -3482,7 +3482,7 @@ extern "C" __global__ void argmax_prob(const float* __restrict__ logits, int n, 
 // (as the v11 GEMV) and applies it to all GT2/8 token groups; activations are staged 4 k-tiles (64 k) at a time.
 #define GT2 64
 #define GK2 64
-template <int KA, int HALF>
+template <int KA, int HALF, int GT>
 __device__ __forceinline__ void gemm2_body(const Exl3Desc& d, const half* __restrict__ xr, float* __restrict__ y, int T, int m0, int n0,
                                            half (*sX)[GK2 + 8])
 {
@@ -3496,9 +3496,9 @@ __device__ __forceinline__ void gemm2_body(const Exl3Desc& d, const half* __rest
     int w_first = s_first >> 5, st0 = s_first & 31;
     int wi0 = w_first % nwords, wi1 = (w_first + 1) % nwords, wi2 = (w_first + 2) % nwords;
     int q = lane & 3, gid = lane >> 2;
-    float c[GT2 / 8][4];
+    float c[GT / 8][4];
 #pragma unroll
-    for (int g = 0; g < GT2 / 8; ++g) c[g][0] = c[g][1] = c[g][2] = c[g][3] = 0.f;
+    for (int g = 0; g < GT / 8; ++g) c[g][0] = c[g][1] = c[g][2] = c[g][3] = 0.f;
     const uint32_t* base = (const uint32_t*) d.trellis;
     auto ldw = [&](int kt, uint32_t& w0, uint32_t& w1) {
         w0 = 0u; w1 = 0u;
@@ -3513,8 +3513,8 @@ __device__ __forceinline__ void gemm2_body(const Exl3Desc& d, const half* __rest
     ldw(0, nw0, nw1);
     for (int k0 = 0; k0 < d.k; k0 += GK2)
     {
-        // Activation slab [GT2 tokens][64 k] (uint4 = 8 halves per load).
-        for (int i = threadIdx.x; i < GT2 * GK2 / 8; i += blockDim.x)
+        // Activation slab [GT tokens][64 k] (uint4 = 8 halves per load).
+        for (int i = threadIdx.x; i < GT * GK2 / 8; i += blockDim.x)
         {
             int r = i / (GK2 / 8), cc = (i % (GK2 / 8)) * 8;
             uint4 v = make_uint4(0u, 0u, 0u, 0u);
@@ -3550,7 +3550,7 @@ __device__ __forceinline__ void gemm2_body(const Exl3Desc& d, const half* __rest
             half2 d67 = decode_mul1_2(win16<rel_bit(6, KA, HALF)>(D, E, F), win16<rel_bit(7, KA, HALF)>(D, E, F));
             uint32_t a0 = h2u(d01), a1 = h2u(d45), a2 = h2u(d23), a3 = h2u(d67);
 #pragma unroll
-            for (int g = 0; g < GT2 / 8; ++g)
+            for (int g = 0; g < GT / 8; ++g)
             {
                 const half* xs = &sX[g * 8 + gid][kk * 16];
                 uint32_t b0 = *(const uint32_t*) (xs + 2 * q), b1 = *(const uint32_t*) (xs + 8 + 2 * q);
@@ -3562,7 +3562,7 @@ __device__ __forceinline__ void gemm2_body(const Exl3Desc& d, const half* __rest
     if (!live) return;
     int n = nt * 16 + gid;
 #pragma unroll
-    for (int g = 0; g < GT2 / 8; ++g)
+    for (int g = 0; g < GT / 8; ++g)
     {
         int t0 = m0 + g * 8 + 2 * q;
         if (t0 < T) { y[(size_t) t0 * d.n + n] = c[g][0]; y[(size_t) t0 * d.n + n + 8] = c[g][2]; }
@@ -3578,7 +3578,7 @@ extern "C" __global__ void exl3_gemm2(const Exl3Desc* __restrict__ desc, const h
     int n0 = blockIdx.x * 64, m0 = blockIdx.y * GT2;
     switch (d.half_k * 16 + d.ka)
     {
-#define GG(KA, H) case H * 16 + KA: gemm2_body<KA, H>(d, xr, y, T, m0, n0, sX); break;
+#define GG(KA, H) case H * 16 + KA: gemm2_body<KA, H, GT2>(d, xr, y, T, m0, n0, sX); break;
         GG(2, 0) GG(3, 0) GG(4, 0) GG(5, 0) GG(6, 0) GG(7, 0) GG(8, 0)
         GG(1, 1) GG(2, 1) GG(3, 1) GG(4, 1)
 #undef GG
@@ -3600,7 +3600,28 @@ extern "C" __global__ void exl3_gemm2_grouped(const Exl3Desc* __restrict__ descs
     float* yw = y + (size_t) wk.row0 * d.n;
     switch (d.half_k * 16 + d.ka)
     {
-#define GG(KA, H) case H * 16 + KA: gemm2_body<KA, H>(d, xw, yw, wk.rows, 0, n0, sX); break;
+#define GG(KA, H) case H * 16 + KA: gemm2_body<KA, H, GT2>(d, xw, yw, wk.rows, 0, n0, sX); break;
+        GG(2, 0) GG(3, 0) GG(4, 0) GG(5, 0) GG(6, 0) GG(7, 0) GG(8, 0)
+        GG(1, 1) GG(2, 1) GG(3, 1) GG(4, 1)
+#undef GG
+        default: __trap();
+    }
+}
+
+// Grouped GEMM with 128-row work items (cuda LOG L-053): an expert's ~160 prefill rows in 2 blocks instead of 3, so
+// each expert tile is decoded fewer times; per-row arithmetic unchanged (bit-identical). grid (N/64, n_work).
+extern "C" __global__ void exl3_gemm2_grouped_t128(const Exl3Desc* __restrict__ descs, const WorkG* __restrict__ work,
+                                                   const half* __restrict__ xr, float* __restrict__ y)
+{
+    __shared__ __align__(16) half sX[128][GK2 + 8];
+    const WorkG wk = work[blockIdx.y];
+    const Exl3Desc d = descs[wk.desc];
+    int n0 = blockIdx.x * 64;
+    const half* xw = xr + (size_t) wk.row0 * d.k;
+    float* yw = y + (size_t) wk.row0 * d.n;
+    switch (d.half_k * 16 + d.ka)
+    {
+#define GG(KA, H) case H * 16 + KA: gemm2_body<KA, H, 128>(d, xw, yw, wk.rows, 0, n0, sX); break;
         GG(2, 0) GG(3, 0) GG(4, 0) GG(5, 0) GG(6, 0) GG(7, 0) GG(8, 0)
         GG(1, 1) GG(2, 1) GG(3, 1) GG(4, 1)
 #undef GG

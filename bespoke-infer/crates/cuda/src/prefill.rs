@@ -40,6 +40,8 @@ pub struct PrefillKernels {
     /// Elements per rotation block: 512 for the warp kernels (`*_w`, 4 chunks of 128 per block; default), 128 for the
     /// shared-memory originals (BESPOKE_ROT_W=0). Bit-identical results (cuda LOG L-048).
     rot_span: usize,
+    /// Max rows per grouped-GEMM work item: 128 (exl3_gemm2_grouped_t128) with BESPOKE_PF_GGT=128, else 64.
+    ggt: usize,
     gemm_g: CudaFunction,
     swiglu: CudaFunction,
     combine: CudaFunction,
@@ -71,11 +73,14 @@ impl PrefillKernels {
             (None, None, None)
         } else {
             let fm = ctx.load_module(Ptx::from_binary(crate::cubins::FLASHNEXT.to_vec()))?;
-            (Some(fm.load_function("exl3_gemm2")?), Some(fm.load_function("exl3_gemm2_grouped")?), Some(fm.load_function("dense_gemm3")?))
+            let gg = if std::env::var("BESPOKE_PF_GGT").as_deref() == Ok("128") { "exl3_gemm2_grouped_t128" } else { "exl3_gemm2_grouped" };
+            (Some(fm.load_function("exl3_gemm2")?), Some(fm.load_function(gg)?), Some(fm.load_function("dense_gemm3")?))
         };
+        let ggt = if gemm2.is_some() && std::env::var("BESPOKE_PF_GGT").as_deref() == Ok("128") { 128 } else { 64 };
         let rot_w = std::env::var("BESPOKE_ROT_W").as_deref() != Ok("0");
         let rw = |name: &str| if rot_w { format!("{name}_w") } else { name.to_owned() };
         Ok(PrefillKernels {
+            ggt,
             rot_span: if rot_w { 512 } else { 128 },
             combine_chunk,
             combine_csr,
@@ -1631,7 +1636,7 @@ impl<'a> Engine<'a> {
                 }
                 let mut r = start;
                 while r < row {
-                    let n = (row - r).min(64);
+                    let n = (row - r).min(pk.ggt);
                     work.push(Work { desc: ei as i32, row0: (r - r0) as i32, rows: n as i32, pad: 0 });
                     r += n;
                 }
