@@ -271,3 +271,13 @@ Entry template:
   with KL early. Watch RAM: the 51 GB pinned EXL3 store leaves room for ~25 GB of extra expert data.
 - Next for the tier: per-layer pooled Hessians from `gpu-stats` (gate/up 2560², down 640² per layer), GPTQ-style
   encoding into Q4L, rotated activations; remove CPU-tier experts from the pinned store.
+
+## 3.6b / cherry · handoff point · 2026-11-08 13:10 VENE time
+- Encoder search for the CPU tier (layers 0–11, KL 4 cases): no tier 0.0784; RTN 0.0877; GPTQ damping 1 % 0.0907,
+  10 % 0.0829, **30 % 0.0799** (near-neutral, top-1 0.9292 vs 0.9285); scaled correlation 0.0874. 100 % damping
+  running (`scratch/kl-chain2.out`). Tools: `bespoke-quant encode-q4l --gptq --damp D [--scaled]`, `gptq-check`.
+- Cherry: generic launcher `bespoke-infer/tools/bespoke-serve.sh` + `configs/cherry-sage.conf`; CLI default reply limit
+  65536. Found the Vulkan engine's KV cache is f32 (4× q8): 262k context doesn't fit; q8 KV recorded as a cherry MVP
+  item (docs/MVP.md "Cherry", WORKPLAN Phase C). A second Sage instance started beside the owner's own got cherry
+  OOM-killed (owner's Claude app); rule recorded: never start a second engine, check first; memory watchdog used since.
+- Next: see docs/HANDOFF.md §7.

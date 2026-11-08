@@ -7,6 +7,9 @@
 
 ## Now
 
+- **Handoff point (2026-11-08 13:10):** see `docs/HANDOFF.md`. CPU tier: GPTQ with 30 % damping is the first
+  near-neutral encoder (KL 0.0799 vs 0.0784 without the tier, layers 0–11). Cherry: KV cache is f32 in the Vulkan engine
+  (q8 KV is now an MVP item; 262k doesn't fit until then); generic launcher `tools/bespoke-serve.sh` + `configs/`.
 - **CPU expert tier: viable (WORKPLAN 3.2, 2026-11-08).** Decode is PCIe-bound (prefetch can't help a saturated
   link), so a second path for misses is the lever, as in Strata. New `bespoke-cpu` kernel (4.5-bit lookup format,
   AVX2/VNNI): 89 µs per expert on 6 cores (≈ one PCIe copy, but in parallel with it); GPU↔CPU handoff 16 µs per layer
