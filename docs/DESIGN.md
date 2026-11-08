@@ -183,6 +183,20 @@ Pinned in a top-down design conversation with the owner. Specifics (contract det
   `docs/techniques/` (technique library by category), `docs/recipe/` (playbook). Cores live in the same repo /
   workspace (SDK via path deps); a bundle pins the source commit it was built from.
 
+#### 1b.3 Skeleton core (owner, 2026-11-08)
+
+- **Build the first core from scratch, interactively with the owner, cribbing heavily** from existing code, so the
+  recipe and technique library are extracted from real steps (the earlier Vulkan engine was built without design and
+  ended at a small context with an f32 KV cache).
+- **End-to-end MVP first:** a skeleton core that works at all, as soon as possible, one-size-fits-all to crib from
+  and improve on; first draft of the SDK and docs (nothing final). Backends eventually ≥ 3 skeletons (Vulkan, CUDA,
+  ROCm); Vulkan first.
+- **Skeleton model: Qwen3.5-0.8B** (cherry `/mnt/off/kvpage/models/Qwen3.5-0.8B`, BF16 safetensors): same hybrid
+  family as Sage / Flash Next (24 layers = 18 Gated DeltaNet + 6 gated full attention, 2 KV heads × 256, dense FFN,
+  MTP head, tied embeddings, 248k vocab; vision ignored). Sage (MoE + expert offload) is step two.
+- **Skeleton precision:** weights converted to f16 at load (RDNA2 has no bf16 math), no quantization; **f16 KV**;
+  DeltaNet recurrent state f32 (`mamba_ssm_dtype`).
+
 ## 2. Core problem and principles
 
 The underlying problem is **moving targets**. The motivating case is hermes-agent: the user's machine, model and backend stayed the same, the harness kept changing upstream, and an unchanged model got worse over time (failing tool calls, odd behavior). Hand-maintaining per-machine, per-model backends would hit the same rot from the other side.
