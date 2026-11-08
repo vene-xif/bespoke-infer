@@ -175,6 +175,9 @@ Pinned in a top-down design conversation with the owner. Specifics (contract det
   the llama.cpp extras that make sense. `/tokenize` and raw `/completion` are **optional core capabilities**
   (`tokenize`, `raw_completion`), passed through when declared, rejected otherwise. Module boundary designed so
   Anthropic Messages, OpenAI Responses and Ollama are cheap to add later.
+- **Thinking effort:** default **medium**; the client's setting (harnesses have one) controls it per request; the
+  shell normalises the client's dialect to the canonical form and the core maps it to its template. Not a per-core
+  decision (owner).
 - **Network / auth:** shell binds `0.0.0.0` on a configurable port; optional API keys (none = open, fine on the home
   LAN). Cores bind `127.0.0.1` on shell-assigned ports, reachable only via the shell (or SSH for debugging).
 - **Repo layout (target):** `bespoke-infer/shell/` (shell binary, Rust, reusing pieces of today's bespoke-serve),

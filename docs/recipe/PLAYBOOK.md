@@ -34,10 +34,10 @@ bundle manifest):
 | KV cache precision | Q8 | f16 / Q8 / lower, per layer type if useful |
 | Workload | coding agent (multi-turn, long prompts, tool calls) | decides prefill vs decode priority |
 | Concurrency | 1 slot (+ subagents later) | |
-| Thinking default | model's default | |
 | Bootstrap precision | f16 weights, f16 KV | only for proving correctness (step 3); not a deployment setting |
 
-Add questions as cores teach us; each answer that turns out to matter becomes a default or a technique-library entry.
+Not on the sheet: **thinking effort**. It defaults to medium, and the client's own setting (most harnesses have one)
+controls it per request (owner). Add questions as cores teach us; each answer that turns out to matter becomes a default or a technique-library entry.
 
 ## Step 2: reference set (once per model; reused by every core for that model family)
 
