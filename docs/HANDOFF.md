@@ -65,14 +65,26 @@ engine) by ≥ 20 % on every workload W1–W5 at equal or better KL**, with qual
 - Strata baseline: official-model config `cd /mnt/chonker/projects/strata && .venv/bin/python -m serve.server
   --engine strata --config strata-gsq-iq3s-512k-plebf16-kvfp16-cc40.json --port 8642 --no-api-key` (~13 min to load).
 
-- **Cherry track (Sage A1.5, Vulkan, RX 6900 XT)** — paused, but runnable with `bespoke-infer/tools/sage-serve.sh [PORT]`
-  (builds with `--features vulkan` if needed; ~5 min silent load from /mnt/off; OpenAI API on port 8091; there is no
-  `bespoke` on PATH). Verified working 2026-11-08.
+- **Launching any server (generic):** `bespoke-infer/tools/bespoke-serve.sh <config>` with plain `KEY=value` configs in
+  `bespoke-infer/configs/` (env vars override the file). Generic settings: `BESPOKE_ENGINE` (vulkan|cuda),
+  `BESPOKE_MODEL`, `BESPOKE_NAME`, `BESPOKE_HOST`, `BESPOKE_PORT`, `BESPOKE_CTX` (default 65536),
+  `BESPOKE_MAX_TOKENS` (default 65536 — the owner considers small reply limits nonsense; the CLI default is 65536 too,
+  clamped to the context left), `BESPOKE_THINKING`, `BESPOKE_EXPERT_VRAM_GB` / `BESPOKE_EXPERT_COUNTS` (vulkan),
+  `BESPOKE_NGRAM` (cuda). Owner's rule: launcher settings must be generic inference config, never model-specific names;
+  the web UI will become the primary interface later, but the text/terminal config must make sense on its own.
+- **Cherry (Sage A1.5, Vulkan, RX 6900 XT 16 GB, 31 GB RAM):** `bespoke-infer/tools/bespoke-serve.sh cherry-sage.conf`
+  (`tools/sage-serve.sh` is a shortcut). ~5 min silent load; OpenAI API on 8091. **The Vulkan engine keeps the KV cache
+  in f32** (q8 KV is an MVP item, see docs/MVP.md "Cherry"), so the config is at ctx 65536 / expert VRAM 10 GiB; 262k
+  does not fit yet (a test ran cherry out of RAM). **Cherry has only 31 GB RAM and the owner runs their own servers and
+  apps there: always check for a running bespoke process first and never start a second one** (one start of a second
+  copy got the owner's Claude app OOM-killed on 2026-11-08). VENE and cherry work don't conflict.
 
 ## 5. Where things stand (numbers)
 
-- **MVP serving: done.** OpenAI API with thinking dialects, constrained decoding (llguidance), multi-conversation
+- **MVP serving on VENE: done.** OpenAI API with thinking dialects, constrained decoding (llguidance), multi-conversation
   prompt cache, llama.cpp endpoints, Strata-app parity via the Strata engine protocol (`bespoke strata-engine`).
+- **MVP on cherry: NOT done** (owner: cherry is in the MVP). Gaps in docs/MVP.md "Cherry": q8 KV (today f32!),
+  verification (request matrix + Pi against `vk-serve`), multi-conversation prompt cache for the Vulkan backend, web UI.
 - **W1 (owner's harness):** decode ~63 t/s (Strata ~89), prefill ~1,180 t/s warm (Strata ~1,260).
 - **Depth sweep:** Bespoke prefill flat ~1,020–1,270 t/s from 8k to 60k; Strata 1,040–2,040. Decode at depth
   Bespoke 45–58, Strata 80–98.
@@ -91,27 +103,29 @@ for misses (as Strata does). Status:
   it costs KL** (0.0784 → 0.0856 on 4 reference cases).
 - Diagnosis: ~0.003 KL from int8 activations in the CPU kernel, ~0.0044 from the rounding-only (RTN) Q4L weights,
   which lose to EXL3's full-Hessian encoding in output terms. Also RAM: 51 GB pinned EXL3 + 38 GB Q4L swaps.
-- **Current step:** finding an encoder whose CPU-tier experts don't raise KL (quality first: the tier can't ship until
-  ~neutral). KL (4 reference cases, decode path, CPU tier on layers 0–11 only, cap 1): no tier 0.0784; RTN 0.0877;
-  GPTQ pooled Hessian 1 % damping 0.0907; **GPTQ 10 % damping 0.0829 (best)**; per-expert scaled correlation 0.0874
-  (quant LOG L-003). **Running now:** `scratch/kl_chain2.sh` on VENE: GPTQ with 30 % and 100 % damping on L0–L11
-  (`cpu-tier/v0g30`, `v0g100`), then KL for each, appended to `scratch/kl-chain2.out` (ends with "done"; ~2 h,
-  started 12:18 VENE time, results ~14:00). Then: best damping + f32/int16 activations in the CPU kernel.
+- **Current step:** finding an encoder whose CPU-tier experts don't raise KL (quality first). KL (4 reference cases,
+  decode path, CPU tier on layers 0–11 only, cap 1): no tier 0.0784 (top-1 0.9285); RTN 0.0877; GPTQ pooled Hessian 1 %
+  damping 0.0907; 10 % 0.0829; per-expert scaled correlation 0.0874; **30 % damping 0.0799 (top-1 0.9292) — first
+  near-neutral result** (quant LOG L-003 addenda). Still running at handoff: `scratch/kl_chain2.sh` on VENE is encoding
+  100 % damping (`cpu-tier/v0g100`) then runs its KL; result appended to `scratch/kl-chain2.out` (ends "done", ~13:55
+  VENE time). The chain uses the GPU at the end, so the Bespoke server on VENE stays stopped until "done".
 
 ## 7. Concrete next plans (in order)
 
-1. GPTQ CPU tier: encode `v0g`, KL check vs `v0` (0.0856) and no tier (0.0784). If KL still worse: Hadamard-rotated
-   int8 activations or int16 activations in the CPU kernel; per-expert Hessians for warmer experts.
-2. RAM: stop pinning CPU-tier experts in the EXL3 store (ExpertStore::build skips them) so a wider tier fits; then
-   retest v1-width tier in serving (W1, 2 cases × 1,000 tokens, cap 1).
-3. If the CPU tier wins in serving at ≤ no-tier KL: make it default, log, run full W1–W4 and the depth sweep.
-4. Otherwise / in parallel: WORKPLAN 2.4 host-free round loop (device draft chain, GPU sampling, async cache
-   bookkeeping) — ~2–3 ms per round.
-5. Prefill at depth (Strata 1.5–1.9× ahead at 32–60k): nsys showed exl3_gemm2 1.8 s, attn_rows3 1.8 s, grouped GEMM
-   1.4 s, Hadamard rotations 1.8 s per 16k prompt (cuda L-042) — fuse rotations into GEMMs, faster attention.
-6. Quant kit remainder (WORKPLAN 3.3 HF calibration corpus builder, 3.6 allocator, 3.7 bundles, 3.8 drafter quant).
+1. Read `scratch/kl-chain2.out` (100 % damping). Take the best damping (30 % so far) and encode **all 48 layers** of
+   the 40 % tier with it (`bespoke-quant encode-q4l --gptq --damp 0.3 --stats /mnt/barbara/bespoke/stats/calib-v0h
+   --out /mnt/barbara/bespoke/cpu-tier/v0g30-full`, ~235 s/layer ≈ 3 h, CPU only), then KL with the full tier vs 0.0784.
+2. Close the remaining KL gap: better activation precision in the CPU kernel (Hadamard-rotated int8 or int16
+   activations; `BESPOKE_CPU_REF=1` measures the f32 ceiling).
+3. RAM: stop pinning CPU-tier experts in the EXL3 store (ExpertStore::build skips them) so the tier fits beside it; then
+   serving A/B (W1 2 cases × 1,000 tokens, `BESPOKE_CPU_TIER`, cap 1). Previous serving runs were hurt by swapping.
+4. If the CPU tier wins in serving at ~neutral KL: default on, log, full W1–W4 + depth sweep.
+5. Cherry MVP gaps (docs/MVP.md "Cherry"): **q8 KV first**, then verification, Vulkan prompt cache. Independent of VENE.
+6. WORKPLAN 2.4 host-free round loop; prefill at depth (fuse Hadamard rotations into GEMMs, faster attention; cuda L-042).
+7. Quant kit remainder (3.3 HF calibration corpus builder, 3.6 allocator, 3.7 bundles, 3.8 drafter quant); sequence
+   Phase P (platform) against speed work.
 
-7. **Scope added by the owner (2026-11-08, DESIGN §1a, WORKPLAN Phase P):** Bespoke = feature-complete shared
+8. **Scope added by the owner (2026-11-08, DESIGN §1a, WORKPLAN Phase P):** Bespoke = feature-complete shared
    backend (APIs, caching, grammar, metrics, oracle, quant kit, **own Strata-parity web UI**) + a modular per-machine
    inference core + a growing knowledge base (`docs/kb/`) so new engines reuse past research and code. Not started;
    sequence it against the speed work and record the order in WORKPLAN.
@@ -123,8 +137,12 @@ for misses (as Strata does). Status:
 
 ## 9. Machine state right now
 
-- Bespoke HTTP server on VENE: may be stopped during GPU experiments — check `nvidia-smi` and
-  `scratch/bserve.log`; restart with `veneserve2.sh start` when the GPU is free.
-- Running: `scratch/kl_chain2.sh` (two GPTQ encodes on CPU, then two gpu-forward KL runs on the GPU). Bespoke server is STOPPED until kl-chain2.out says "done" (then `veneserve2.sh start`).
+- **VENE:** `scratch/kl_chain2.sh` running (100 % damping encode, then KL on the GPU; done ~13:55). Bespoke server
+  STOPPED — restart with `BESPOKE_CTX=65536 bash /mnt/chonker/bespoke-data/scratch/veneserve2.sh start` after "done".
+  Strata service inactive. Data on `/mnt/barbara/bespoke/` (models, stats, cpu-tier/{v0,v1,v0-sub,v0g,v0g10,v0gs,v0g30},
+  pcache).
+- **cherry:** no bespoke server running (the owner stopped theirs; my 262k test was stopped by its memory watchdog).
+- Uncommitted changes: none.
 
-_Last updated: 2026-11-08 12:20 VENE time (damping sweep chain running; results ~14:00)._
+_Last updated: 2026-11-08 13:10 VENE time (handoff point: 30 % damping near-neutral; 100 % running; cherry MVP gaps
+recorded)._

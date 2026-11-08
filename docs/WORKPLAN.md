@@ -176,6 +176,14 @@ the GPU-tier encoding (too expensive to reproduce on VENE).
 - [ ] **3.8 Drafter quant sweeps** (lossy allowed; oracle = accepted tokens/s): per-importance
   bits, aggressive formats, approximations for missing drafter experts.
 
+## Phase C: cherry MVP (owner, 2026-11-08; details docs/MVP.md "Cherry")
+
+- [ ] **C.1 q8 KV cache in the Vulkan engine** (today f32; required for 262k context on the 16 GB card).
+- [ ] **C.2 Verification:** request matrix + Pi session against `vk-serve`; check Sage's template vs the grammar /
+  tool-call assumptions.
+- [ ] **C.3 Multi-conversation prompt cache** for the Vulkan backend (checkpoint export/import).
+- [ ] **C.4 Web UI** via Phase P.2.
+
 ## Phase P: platform (scope added by the owner, 2026-11-08; DESIGN §1a)
 
 Not started; to be sequenced against Phases 2–3 (speed stays first order). Steps:
