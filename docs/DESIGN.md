@@ -78,6 +78,45 @@ Footprint notes (weights only, before KV): Sage 1.5 35B-A3B at 4.0 bpw ≈ 17.5 
   where they generalize), so no area already researched or built is redone from scratch. Goal: writing a new bespoke
   inference engine should be as easy, cheap and fast as possible.
 
+### 1b. Program shape (owner, 2026-11-08; supersedes 1a where they differ)
+
+Pinned in a top-down design conversation with the owner. Specifics (contract details etc.) follow in later sections.
+
+- **Three pillars.** (1) **Shell**: the one-size-fits-all serving cruft, mostly set in stone and easy to connect to:
+  web UI, endpoints (OpenAI / llama.cpp style), configuration, logging, core lifecycle; "everything llama.cpp does
+  except the inference code". (2) **Core**: the inference code for one (machine, model) config: the part that is
+  rewritten per machine. (3) **Technique library**: atomic, categorised techniques that make writing cores cheap.
+- **Shell ↔ core contract is text-level structured chat.** The shell sends messages, tools and sampling /
+  speculation config; the core applies the chat template, tokenizes, samples, speculates, manages KV and parses tool
+  calls / thinking back out. Shell and core know nothing about each other beyond the contract. (1a placed templates,
+  tool-call parsing and sampling in the shared backend; that is superseded.) KV / prompt caching is a borderline case:
+  the shell exposes it, the core implements it (usually via the SDK, since it is near-identical across cores).
+- **Out of process.** A core is its own executable; the shell talks to it over a local socket. Per-request latency
+  is negligible; cores may be written in anything and restarted or swapped without restarting the shell. (Replaces
+  the in-process `Backend` trait boundary of 1a.)
+- **The shell manages core lifecycle** (llama-swap style): config lists cores; a request naming a model starts its
+  core. Now: one core active at a time, switching stops the old one first. Later: config-driven residency rules
+  (llama-swap style) or footprint budgeting.
+- **A core is a bundle directory:** core binary, manifest (model, target machine, contract version, footprint,
+  features), tuned params, and **everything uniquely needed to recreate it** (e.g. the tools / versions / calibration
+  references / exact commands behind a custom quant). Weights are either included or referenced by pinned path +
+  content hash, case by case (don't ship tens of GB needlessly).
+- **Core SDK:** shared libraries every core may link (tokenizer, templates, samplers, KV / prompt cache manager,
+  contract server loop, ...), every piece optional.
+- **Technique library = docs**, categorised loosely by type (GPU kernel, CPU kernel, MoE, dense, KV cache,
+  quantization, ...). Each page: what / why / sources / examples / measured effect, linking to its implementations:
+  an SDK module when generic, or a specific core's code to crib from. **Promotion rule:** a technique is first built
+  inside one core; when a second core wants it, it is lifted into the SDK and the page updated. Categories come from
+  the recipe steps of actually building a core on one machine.
+- **Testing tools are part of the program.** Externally measurable things (KLD, top-1, perplexity) go through an
+  optional diagnostic extension of the contract (logprobs / top-logprobs for given text), so they are comparable
+  across cores. Internal things (Hessians, routing traces, quant encoding) are core subcommands built from SDK pieces.
+- **Recipe:** a written playbook for building a core for a (machine, model) first (written while doing it on one
+  machine); then automate its mechanical steps (e.g. `bespoke new-core`). The automation is part of the core design:
+  it saves tokens and gives the agent a clear path.
+- **Bespoke-Harness is just another client of the shell**, no special coupling or access; developed separately,
+  sharing only the per-model-tuning idea.
+
 ## 2. Core problem and principles
 
 The underlying problem is **moving targets**. The motivating case is hermes-agent: the user's machine, model and backend stayed the same, the harness kept changing upstream, and an unchanged model got worse over time (failing tool calls, odd behavior). Hand-maintaining per-machine, per-model backends would hit the same rot from the other side.
