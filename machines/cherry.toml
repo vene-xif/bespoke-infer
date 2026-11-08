@@ -1,0 +1,50 @@
+# Machine profile (docs/recipe/PLAYBOOK.md step 0), written by bespoke-profile. Re-run on hardware / driver changes.
+name = "cherry"
+measured = "2026-11-08T19:45:45+01:00"
+tool_commit = "f5980b1"
+
+[gpu]
+name = "AMD Radeon RX 6900 XT (RADV NAVI21) [pci 03:00.0]"
+driver = "radv Mesa 26.0.8-1ubuntu0.3"
+subgroup_size = 32
+shared_memory_per_workgroup_bytes = 65536
+shader_float16 = true
+shader_int8 = true
+integer_dot_product = true
+memory_heaps = [
+  { gib = 15.60, device_local = false, types = ["HOST_VISIBLE | HOST_COHERENT", "HOST_VISIBLE | HOST_COHERENT | HOST_CACHED", "HOST_VISIBLE | HOST_COHERENT | HOST_CACHED", "HOST_VISIBLE | HOST_COHERENT | DEVICE_COHERENT_AMD | DEVICE_UNCACHED_AMD", "HOST_VISIBLE | HOST_COHERENT | HOST_CACHED | DEVICE_COHERENT_AMD | DEVICE_UNCACHED_AMD"] },
+  { gib = 15.98, device_local = true, types = ["DEVICE_LOCAL", "DEVICE_LOCAL", "DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT", "DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT", "DEVICE_LOCAL | DEVICE_COHERENT_AMD | DEVICE_UNCACHED_AMD", "DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT | DEVICE_COHERENT_AMD | DEVICE_UNCACHED_AMD"] }
+]
+queue_families = [
+  { flags = "GRAPHICS | COMPUTE | TRANSFER | SPARSE_BINDING", count = 1 },
+  { flags = "COMPUTE | TRANSFER | SPARSE_BINDING", count = 4 },
+  { flags = "VIDEO_DECODE_KHR", count = 1 },
+  { flags = "VIDEO_ENCODE_KHR", count = 1 },
+  { flags = "SPARSE_BINDING", count = 1 }
+]
+pcie_link = "PCIe 3.0 x16 (8 GT/s)"  # slowest link between the GPU and the root complex (sysfs)
+# The SDK uses a compute-only family when there is one (async compute: doesn't block the desktop; amdgpu's
+# watchdog there is 60 s instead of 10 s).
+
+[gpu.measured]
+vram_read_gbs = 514.6
+f32_fma_tflops = 17.42
+f16_packed_fma_tflops = 51.00
+host_to_vram_copy_gbs = 13.39
+vram_to_host_copy_gbs = 14.28
+gpu_zero_copy_read_host_gbs = 13.39
+submit_round_trip_us = 51
+
+[cpu]
+model = "AMD Ryzen 5 5500"
+physical_cores = 6
+threads = 12
+isa = ["sse4_2", "avx", "avx2", "fma", "f16c"]
+ram_total_gib = 31.2
+ram_available_gib_at_measure = 19.2
+
+[cpu.measured]
+mem_read_gbs_1_thread = 34.1
+mem_read_gbs_all_threads = 42.9
+f32_fma_gflops_1_thread = 120
+f32_fma_gflops_all_threads = 765

@@ -23,6 +23,7 @@
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2) buffer F16 { float16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v[]; };
 
 float silu_(float x) { return x / (1.0 + exp(-x)); }
 float sigm(float x) { return 1.0 / (1.0 + exp(-x)); }

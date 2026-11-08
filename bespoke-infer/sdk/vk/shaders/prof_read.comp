@@ -1,0 +1,15 @@
+#version 460
+// Machine profile: streaming read bandwidth. Every thread sums vec4s strided by the grid over `n4` vec4s, `passes`
+// times, and writes its sum (so the reads can't be optimised away). Works on any memory the GPU can address (VRAM,
+// or host RAM for zero-copy PCIe reads).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { V4 src; F32 out_; uint n4; uint passes; } pc;
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint stride = gl_NumWorkGroups.x * 256u;
+    vec4 acc = vec4(0.0);
+    for (uint p = 0u; p < pc.passes; ++p)
+        for (uint i = gid; i < pc.n4; i += stride) acc += pc.src.v[i];
+    pc.out_.v[gid] = acc.x + acc.y + acc.z + acc.w;
+}

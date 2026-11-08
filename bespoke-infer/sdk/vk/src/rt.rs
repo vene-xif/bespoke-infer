@@ -34,6 +34,9 @@ pub struct Slice {
     pub addr: u64,
     pub ptr: *mut u8,
     pub bytes: usize,
+    /// The buffer and byte offset it lives in (for transfer commands).
+    pub buf: vk::Buffer,
+    pub off: usize,
 }
 
 unsafe impl Send for Slice {}
@@ -134,7 +137,7 @@ impl Arena {
         if let Some(c) = self.chunks.last_mut() {
             if c.used + bytes <= c.bytes {
                 let ptr = if c.ptr.is_null() { std::ptr::null_mut() } else { unsafe { c.ptr.add(c.used) } };
-                let s = Slice { addr: c.addr + c.used as u64, ptr, bytes };
+                let s = Slice { addr: c.addr + c.used as u64, ptr, bytes, buf: c.buf, off: c.used };
                 c.used += bytes;
                 return Ok(s);
             }
@@ -300,6 +303,29 @@ impl Rec {
                 names.push(self.tag.unwrap_or(p.name));
                 d.cmd_write_timestamp(self.cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, *qp, names.len() as u32);
             }
+        }
+        self.dispatches += 1;
+    }
+
+    /// Copy `bytes` from `src` to `dst` (transfer on the queue; followed by a barrier for shaders and later copies).
+    pub fn copy(&mut self, v: &Vk, src: &Slice, dst: &Slice, bytes: usize) {
+        assert!(bytes <= src.bytes && bytes <= dst.bytes, "copy out of range");
+        let region = [vk::BufferCopy::default().src_offset(src.off as u64).dst_offset(dst.off as u64).size(bytes as u64)];
+        let d = &v.device;
+        unsafe {
+            d.cmd_copy_buffer(self.cb, src.buf, dst.buf, &region);
+            let mb = [vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE)];
+            d.cmd_pipeline_barrier(
+                self.cb,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &mb,
+                &[],
+                &[],
+            );
         }
         self.dispatches += 1;
     }

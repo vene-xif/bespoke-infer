@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["bespoke-infer/crates/oracle", "bespoke-infer/crates/exl3", "bespoke-infer/crates/model", "bespoke-infer/crates/cuda", "bespoke-infer/crates/serve", "bespoke-infer/crates/vulkan", "bespoke-infer/crates/cli", "bespoke-infer/crates/cpu", "bespoke-infer/crates/quant", "bespoke-infer/sdk/weights", "bespoke-infer/sdk/tokenize", "bespoke-infer/sdk/sample", "bespoke-infer/sdk/serve", "bespoke-infer/sdk/vk", "bespoke-infer/cores/skeleton-qwen35-vulkan", "bespoke-infer/shell"]
+members = ["bespoke-infer/crates/oracle", "bespoke-infer/crates/exl3", "bespoke-infer/crates/model", "bespoke-infer/crates/cuda", "bespoke-infer/crates/serve", "bespoke-infer/crates/vulkan", "bespoke-infer/crates/cli", "bespoke-infer/crates/cpu", "bespoke-infer/crates/quant", "bespoke-infer/sdk/weights", "bespoke-infer/sdk/tokenize", "bespoke-infer/sdk/sample", "bespoke-infer/sdk/serve", "bespoke-infer/sdk/vk", "bespoke-infer/cores/skeleton-qwen35-vulkan", "bespoke-infer/shell", "bespoke-infer/tools/profile"]
 # The CUDA crate needs nvcc; it builds on vene only. Elsewhere `cargo build` builds the default members.
 default-members = ["bespoke-infer/crates/oracle", "bespoke-infer/crates/exl3", "bespoke-infer/crates/model", "bespoke-infer/crates/serve", "bespoke-infer/crates/cli", "bespoke-infer/crates/cpu", "bespoke-infer/crates/quant", "bespoke-infer/sdk/weights", "bespoke-infer/sdk/tokenize", "bespoke-infer/sdk/sample", "bespoke-infer/sdk/serve", "bespoke-infer/shell"]
 

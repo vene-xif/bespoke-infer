@@ -1,0 +1,12 @@
+[package]
+name = "bespoke-profile"
+description = "Machine profile (recipe step 0): measured roofline numbers (GPU / PCIe / CPU bandwidth and compute) and device facts -> machines/<name>.toml"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ash = "0.38"
+clap.workspace = true
+bespoke-sdk-vk = { path = "../../sdk/vk" }

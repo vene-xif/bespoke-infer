@@ -246,6 +246,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "bespoke-profile"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ash",
+ "bespoke-sdk-vk",
+ "clap",
+]
+
+[[package]]
 name = "bespoke-quant"
 version = "0.1.0"
 dependencies = [
