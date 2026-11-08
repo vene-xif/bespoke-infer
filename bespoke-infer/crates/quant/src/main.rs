@@ -75,6 +75,10 @@ enum Cmd {
         /// Relative Hessian damping for --gptq.
         #[arg(long, default_value_t = 0.01)]
         damp: f64,
+        /// With --gptq: per-expert Hessians H_e = D_e C D_e (pooled correlation C, D_e = per-expert RMS input,
+        /// pooled toward the layer by --prior).
+        #[arg(long)]
+        scaled: bool,
     },
 }
 
@@ -348,7 +352,7 @@ fn hess_layer(path: &std::path::Path, l: usize, n: usize) -> Result<Vec<f32>> {
     Ok(b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
 }
 
-fn encode_q4l(bf16: PathBuf, stats: PathBuf, fraction: f64, prior: f64, out: PathBuf, layers: Vec<usize>, gptq: bool, damp: f64) -> Result<()> {
+fn encode_q4l(bf16: PathBuf, stats: PathBuf, fraction: f64, prior: f64, out: PathBuf, layers: Vec<usize>, gptq: bool, damp: f64, scaled: bool) -> Result<()> {
     let ckb = Checkpoint::open(&bf16).context("bf16 checkpoint")?;
     let st = Stats::open(&stats)?;
     std::fs::create_dir_all(&out)?;
@@ -364,8 +368,10 @@ fn encode_q4l(bf16: PathBuf, stats: PathBuf, fraction: f64, prior: f64, out: Pat
         pick.sort();
         let us: Option<(Vec<f64>, Vec<f64>)> = if gptq {
             let (h, i) = (st.h, st.inter);
-            let ug = gptq::hinv_upper(&hess_layer(&stats.join("hess_gu.f32"), l, h)?, h, damp);
-            let ud = gptq::hinv_upper(&hess_layer(&stats.join("hess_dn.f32"), l, i)?, i, damp);
+            let (hg, hd) = (hess_layer(&stats.join("hess_gu.f32"), l, h)?, hess_layer(&stats.join("hess_dn.f32"), l, i)?);
+            let (hg, hd) = if scaled { (gptq::correlation(&hg, h), gptq::correlation(&hd, i)) } else { (hg, hd) };
+            let ug = gptq::hinv_upper(&hg, h, damp);
+            let ud = gptq::hinv_upper(&hd, i, damp);
             Some((ug, ud))
         } else {
             None
@@ -378,7 +384,8 @@ fn encode_q4l(bf16: PathBuf, stats: PathBuf, fraction: f64, prior: f64, out: Pat
                     let (mut w, cols) = bf16_slice(&ckb, &format!("{P}.layers.{l}.mlp.experts.{name}"), e, row0, nrows).unwrap();
                     let cb = learned_codebook(&w);
                     if let Some((ug, ud)) = us.as_ref() {
-                        m.push(gptq::gptq_q4l(&mut w, nrows, cols, if down { ud } else { ug }, cb));
+                        let dinv: Option<Vec<f32>> = scaled.then(|| st.imp_pooled(l, e, down, prior).iter().map(|&m| 1.0 / m.sqrt()).collect());
+                        m.push(gptq::gptq_q4l_scaled(&mut w, nrows, cols, if down { ud } else { ug }, dinv.as_deref(), cb));
                     } else {
                         let imp = st.imp_pooled(l, e, down, prior);
                         m.push(Q4Mat::quantize_weighted(&w, nrows, cols, cb, Some(&imp)));
@@ -452,6 +459,6 @@ fn main() -> Result<()> {
     match Cli::parse().cmd {
         Cmd::GptqCheck { bf16, stats, layer, experts, damp } => gptq_check(bf16, stats, layer, experts, damp),
         Cmd::Q4lError { bf16, exl3, layers, experts, stats } => q4l_error(bf16, exl3, layers, experts, stats),
-        Cmd::EncodeQ4l { bf16, stats, fraction, prior, out, layers, gptq, damp } => encode_q4l(bf16, stats, fraction, prior, out, layers, gptq, damp),
+        Cmd::EncodeQ4l { bf16, stats, fraction, prior, out, layers, gptq, damp, scaled } => encode_q4l(bf16, stats, fraction, prior, out, layers, gptq, damp, scaled),
     }
 }

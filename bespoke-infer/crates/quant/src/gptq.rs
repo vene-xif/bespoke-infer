@@ -106,8 +106,26 @@ fn nearest(cb: &[f32; 16], t: f32) -> usize {
     bi
 }
 
+/// Pooled Hessian → correlation C (unit diagonal; dead features isolated).
+pub fn correlation(h: &[f32], n: usize) -> Vec<f32> {
+    let d: Vec<f64> = (0..n).map(|i| (h[i * n + i] as f64).max(0.0).sqrt()).collect();
+    let mut c = vec![0f32; n * n];
+    for i in 0..n {
+        for j in 0..n {
+            c[i * n + j] = if d[i] > 0.0 && d[j] > 0.0 { (h[i * n + j] as f64 / (d[i] * d[j])) as f32 } else if i == j { 1.0 } else { 0.0 };
+        }
+    }
+    c
+}
+
 /// Encode `w` (rows × cols, row-major, modified in place) with the inverse-Hessian factor `u` (cols × cols).
 pub fn gptq_q4l(w: &mut [f32], rows: usize, cols: usize, u: &[f64], codebook: [i8; 16]) -> Q4Mat {
+    gptq_q4l_scaled(w, rows, cols, u, None, codebook)
+}
+
+/// As `gptq_q4l` for H = D C D with `u` the factor of C⁻¹ and `dinv` = 1/d (per input feature): the factor of H⁻¹
+/// is u with column j divided by d_j (per-expert input scales on a pooled correlation; quant LOG L-004).
+pub fn gptq_q4l_scaled(w: &mut [f32], rows: usize, cols: usize, u: &[f64], dinv: Option<&[f32]>, codebook: [i8; 16]) -> Q4Mat {
     let nb = cols / BLOCK;
     let cb: [f32; 16] = codebook.map(|c| c as f32);
     let cmax = cb.iter().fold(0f32, |a, &b| a.max(b.abs()));
@@ -135,7 +153,9 @@ pub fn gptq_q4l(w: &mut [f32], rows: usize, cols: usize, u: &[f64], codebook: [i
                 d_row[r] = hb.to_f32();
             }
         }
-        let ujj = u[j * cols + j] as f32;
+        let sc = |k: usize| dinv.map_or(1.0, |d| d[k]);
+        let ujj = u[j * cols + j] as f32 * sc(j);
+        let urow: Vec<f32> = (j + 1..cols).map(|k| u[j * cols + k] as f32 * sc(k)).collect();
         for r in 0..rows {
             let v = w[r * cols + j];
             let k = nearest(&cb, v / d_row[r]);
@@ -143,9 +163,8 @@ pub fn gptq_q4l(w: &mut [f32], rows: usize, cols: usize, u: &[f64], codebook: [i
             let err = (v - cb[k] * d_row[r]) / ujj;
             // Propagate onto the remaining columns of this row.
             let wr = &mut w[r * cols + j + 1..(r + 1) * cols];
-            let ur = &u[j * cols + j + 1..(j + 1) * cols];
-            for (x, &uu) in wr.iter_mut().zip(ur) {
-                *x -= err * uu as f32;
+            for (x, &uu) in wr.iter_mut().zip(&urow) {
+                *x -= err * uu;
             }
         }
     }
