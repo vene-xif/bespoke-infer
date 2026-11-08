@@ -468,3 +468,23 @@ Entry template:
 - Consequences for the plan: fewer weights decoded per round (draft lm_head over a pruned vocabulary: ~1.1 ms per
   round; phase-1 relaunch overhead), and removing main-stream idle (~9 ms per round) are the levers; kernel ALU
   tricks have little headroom.
+
+## 2.10 / 2.16 · corrected round breakdown (graph-level trace) + CPU tier A/B · 2026-11-08 night
+- **Correction:** the earlier idle numbers came from `nsys --cuda-graph-trace=node`, which inflates graph launches
+  (cuGraphLaunch ~2 ms under node tracing; `BESPOKE_LAUNCH_TIME=1` measures 12–21 µs without it). Drafting is not
+  host-bound. Clean trace (`--cuda-graph-trace=graph`, code_4097, 256 tokens): per round 40.1 ms under nsys (38–39
+  without): **verify graph 32.4 ms**, 2 MTP draft graphs 3.9 ms (~2 ms each incl. a full-vocab lm_head 0.63), host
+  turnaround after verify 1.9 ms, other idle 0.7. Inside verify (node-trace kernel durations): kernels ~27.6 ms
+  (EXL3 GEMVs ~13.5) and ~4.8 ms waiting for staged misses.
+- **CPU tier, GPTQ full tier (v0g30-full) A/B, same session, interleaved:** none 53.4 / 61.9 t/s (plain / spec), cap 1
+  47.3 / 53.9, cap 2 47.4 / 58.3 — **slower**: verify +10 ms per round at cap 1 though the CPU is busy only ~65 µs per
+  post. Reading: on VENE the PCIe staging (~28 GB/s out of DDR4) and the CPU tier (~40 GB/s) share dual-channel DDR4
+  (~45–50 GB/s), plus the spinning workers compete with the engine's host thread. **REJECTED for VENE as is.**
+  Reopen if: misses are no longer staged over PCIe at the same time (e.g. a tier that replaces staging for a layer),
+  or RAM bandwidth grows.
+- Run-to-run variance is real (baseline 58.0 → 63.8 → 61.9 t/s across the evening under the 280 W cap): compare only
+  interleaved runs in one session.
+- Feasibility (honest read): with the pinned EXL3 3.68 bpw quant, GEMVs are INT-decode bound and power-capped. Even
+  removing turnaround (1.9), pruning the draft lm_head (~1.1) and all miss waits (4.8) gives ~31 ms per round ≈ 78 t/s
+  vs the ≥ 107 t/s W1 needs. Decode +20 % likely needs a cheaper-to-decode format and/or lower-bit dense layers (frees
+  VRAM for experts) — owner's call (STATUS). Continuing with the measurable wins meanwhile.

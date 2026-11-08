@@ -7,6 +7,15 @@
 
 ## Now
 
+- **For the owner — decode +20 % with the pinned quant looks out of reach (2026-11-08 night, details WORKLOG).**
+  A speculative round on a 4k code prompt is ~38.5 ms (≈ 62 t/s): verify 32.4 ms (EXL3 GEMVs ~13.5 ms, other kernels
+  ~14, waiting for missed experts ~4.8), two drafts 3.9, host turnaround 1.9. EXL3 GEMVs are bound by the integer work
+  of decoding weights (not bandwidth), and VENE's GPU is power-capped at 280 W (sustained clocks −23 % vs bursts).
+  Removing every idle and the obvious waste still leaves ~31 ms (~78 t/s) vs the ≥ 107 t/s W1 needs. The CPU expert
+  tier makes VENE slower (RAM bandwidth shared with PCIe staging). Likely needed: a cheaper-to-decode weight format
+  and/or lower-bit dense layers (more VRAM for experts) — a quant decision for you; I keep the pinned quant until you
+  say otherwise and continue with the measurable wins (verify picks on the GPU, pruned draft vocabulary, prefill rows).
+
 - **Handoff point (2026-11-08 13:10):** see `docs/HANDOFF.md`. CPU tier: GPTQ with 30 % damping is the first
   near-neutral encoder (KL 0.0799 vs 0.0784 without the tier, layers 0–11). Cherry: KV cache is f32 in the Vulkan engine
   (q8 KV is now an MVP item; 262k doesn't fit until then); generic launcher `tools/bespoke-serve.sh` + `configs/`.
