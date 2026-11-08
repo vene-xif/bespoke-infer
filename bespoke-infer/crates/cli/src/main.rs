@@ -1475,6 +1475,23 @@ where
     let tok = Tokenizer::open(model)?;
     let tpl = ChatTemplate::open(model, None)?;
     let eos_ids: Vec<u32> = ["<|im_end|>", "<|endoftext|>"].iter().filter_map(|t| tok.token_id(t)).collect();
+    // Grammar support (constrained decoding) is built while the engine loads; logits width = config vocab_size.
+    let grammar_thread = {
+        let model = model.to_path_buf();
+        let eos = eos_ids.clone();
+        std::thread::spawn(move || -> Option<std::sync::Arc<bespoke_serve::constrain::GrammarFactory>> {
+            let cfg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(model.join("config.json")).ok()?).ok()?;
+            let nv = cfg.get("text_config").unwrap_or(&cfg).get("vocab_size")?.as_u64()? as usize;
+            let bytes = std::fs::read(model.join("tokenizer.json")).ok()?;
+            match bespoke_serve::constrain::GrammarFactory::new(&bytes, nv, &eos) {
+                Ok(g) => Some(std::sync::Arc::new(g)),
+                Err(e) => {
+                    eprintln!("[serve] constrained decoding unavailable: {e:#}");
+                    None
+                }
+            }
+        })
+    };
     let (jtx, jrx) = std::sync::mpsc::channel();
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
     std::thread::spawn(move || {
@@ -1497,6 +1514,7 @@ where
         default_max_tokens: max_tokens,
         default_thinking: thinking,
         n_ctx: ctx,
+        grammar: grammar_thread.join().ok().flatten(),
     });
     eprintln!("[serve] listening on {addr}");
     tokio::runtime::Runtime::new()?.block_on(serve(state, &addr))

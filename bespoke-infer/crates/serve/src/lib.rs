@@ -1,6 +1,7 @@
 //! Serving layer of Bespoke-Infer: text (tokenizer, chat template), output parsing (reasoning, tool calls), sampling,
 //! and the OpenAI-compatible server (DESIGN §7). Backend-independent: engines plug in through [`Backend`].
 
+pub mod constrain;
 pub mod parse;
 pub mod prompt_cache;
 pub mod request;

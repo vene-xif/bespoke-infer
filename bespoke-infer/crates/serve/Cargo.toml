@@ -15,3 +15,5 @@ tokenizers = { version = "0.23", default-features = false, features = ["onig"] }
 axum = "0.8"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync"] }
 tokio-stream = "0.1"
+llguidance = "1.9.1"
+toktrie_hf_tokenizers = "1.9.1"

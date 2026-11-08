@@ -30,6 +30,8 @@ pub struct Job {
     pub out: tmpsc::UnboundedSender<Result<u32, String>>,
     /// Filled by run_job before the channel closes (llama.cpp-style `timings` in the response).
     pub stats: std::sync::Arc<std::sync::Mutex<Option<JobStats>>>,
+    /// Grammar constraint (response_format / tool_choice), applied to every sampled position.
+    pub constraint: std::sync::Mutex<Option<crate::constrain::Constraint>>,
 }
 
 /// Generation statistics of the last job (for logs / headers).
@@ -141,6 +143,10 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
         // is exactly what plain decoding would sample.
         let (mut rounds, mut drafted, mut accepted) = (0usize, 0usize, 0usize);
         let plen = job.prompt.len() as u64;
+        let mut cons = job.constraint.lock().unwrap();
+        if let Some(c) = cons.as_mut() {
+            c.mask(&mut logits)?;
+        }
         let mut tok = sample(&logits, &job.params, &generated, plen);
         // Speculative sampling (temperature > 0): drafts drawn from the drafter's filtered distribution q, accepted
         // with probability min(1, p/q), a rejection resampled from max(0, p - q): the output distribution is exactly
@@ -153,6 +159,9 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
         'gen: loop {
             if job.stop_ids.contains(&tok) {
                 break;
+            }
+            if let Some(c) = cons.as_mut() {
+                c.commit(tok)?;
             }
             generated.push(tok);
             if job.out.send(Ok(tok)).is_err() || generated.len() >= job.max_tokens {
@@ -177,7 +186,7 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
                 }
                 let mut rows = vec![tok];
                 rows.extend(&drafts);
-                let ls = backend.verify(&rows)?;
+                let mut ls = backend.verify(&rows)?;
                 rounds += 1;
                 drafted += drafts.len();
                 let mut keep = 1;
@@ -185,6 +194,9 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
                 let mut done = false;
                 for (j, &d) in drafts.iter().enumerate() {
                     let pos = plen + generated.len() as u64;
+                    if let Some(c) = cons.as_mut() {
+                        c.mask(&mut ls[j])?;
+                    }
                     let pd = crate::sampler::dist(&ls[j], &job.params, &generated);
                     let (pp, qq) = (prob(&pd, d), prob(&qs[j], d));
                     let u = crate::sampler::uniform(job.params.seed ^ SALT_A, pos);
@@ -194,6 +206,9 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
                         if job.stop_ids.contains(&d) {
                             done = true;
                             break;
+                        }
+                        if let Some(c) = cons.as_mut() {
+                            c.commit(d)?;
                         }
                         generated.push(d);
                         if job.out.send(Ok(d)).is_err() || generated.len() >= job.max_tokens {
@@ -217,17 +232,25 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
                 }
                 tok = match next {
                     Some(t) => t,
-                    None => sample(&ls[keep - 1], &job.params, &generated, plen + generated.len() as u64),
+                    None => {
+                        if let Some(c) = cons.as_mut() {
+                            c.mask(&mut ls[keep - 1])?;
+                        }
+                        sample(&ls[keep - 1], &job.params, &generated, plen + generated.len() as u64)
+                    }
                 };
                 continue;
             }
             let drafts = backend.draft(tok, k)?;
             let mut rows = vec![tok];
             rows.extend(&drafts);
-            let ls = backend.verify(&rows)?;
+            let mut ls = backend.verify(&rows)?;
             rounds += 1;
             drafted += drafts.len();
             let mut keep = 1;
+            if let Some(c) = cons.as_mut() {
+                c.mask(&mut ls[0])?;
+            }
             let mut next = sample(&ls[0], &job.params, &generated, plen + generated.len() as u64);
             let mut done = false;
             for (j, &d) in drafts.iter().enumerate() {
@@ -240,10 +263,16 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
                     done = true;
                     break;
                 }
+                if let Some(c) = cons.as_mut() {
+                    c.commit(d)?;
+                }
                 generated.push(d);
                 if job.out.send(Ok(d)).is_err() || generated.len() >= job.max_tokens {
                     done = true;
                     break;
+                }
+                if let Some(c) = cons.as_mut() {
+                    c.mask(&mut ls[j + 1])?;
                 }
                 next = sample(&ls[j + 1], &job.params, &generated, plen + generated.len() as u64);
             }
@@ -259,11 +288,18 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
         n_drafted = drafted;
         n_accepted = accepted;
     }
+    let mut cons = job.constraint.lock().unwrap();
     for i in 0..if k > 0 { 0 } else { job.max_tokens } {
         let pos = (job.prompt.len() + i) as u64;
+        if let Some(c) = cons.as_mut() {
+            c.mask(&mut logits)?;
+        }
         let tok = sample(&logits, &job.params, &generated, pos);
         if job.stop_ids.contains(&tok) {
             break;
+        }
+        if let Some(c) = cons.as_mut() {
+            c.commit(tok)?;
         }
         generated.push(tok);
         if job.out.send(Ok(tok)).is_err() {
@@ -312,6 +348,8 @@ pub struct AppState {
     pub default_thinking: bool,
     /// Context length (tokens): longer prompts get an OpenAI-style overflow error.
     pub n_ctx: usize,
+    /// Constrained decoding (None: grammar support unavailable; constrained requests get a 400).
+    pub grammar: Option<std::sync::Arc<crate::constrain::GrammarFactory>>,
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
@@ -380,12 +418,13 @@ fn now() -> u64 {
 /// Submit a job; returns the token receiver.
 type StatsSlot = std::sync::Arc<std::sync::Mutex<Option<JobStats>>>;
 
-fn submit(st: &AppState, prompt: Vec<u32>, params: SamplerParams, max_tokens: usize)
+fn submit(st: &AppState, prompt: Vec<u32>, params: SamplerParams, max_tokens: usize, constraint: Option<crate::constrain::Constraint>)
           -> Result<(tmpsc::UnboundedReceiver<Result<u32, String>>, StatsSlot), Response> {
     let (tx, rx) = tmpsc::unbounded_channel();
     let turn_start = st.tok.token_id("<|im_start|>").and_then(|im| prompt.iter().rposition(|&t| t == im));
     let stats: StatsSlot = Default::default();
-    let job = Job { prompt, params, max_tokens, stop_ids: st.eos_ids.clone(), turn_start, out: tx, stats: stats.clone() };
+    let job = Job { prompt, params, max_tokens, stop_ids: st.eos_ids.clone(), turn_start, out: tx, stats: stats.clone(),
+                    constraint: std::sync::Mutex::new(constraint) };
     st.jobs.lock().unwrap().send(job).map_err(|_| err(StatusCode::SERVICE_UNAVAILABLE, "engine worker stopped"))?;
     Ok((rx, stats))
 }
@@ -452,12 +491,38 @@ async fn chat(State(st): State<Arc<AppState>>, Json(req): Json<Value>) -> Respon
     if n_prompt >= st.n_ctx {
         return overflow(n_prompt, st.n_ctx);
     }
-    let params = params_from(&req, &st.defaults);
+    let mut params = params_from(&req, &st.defaults);
+    // Constrained decoding: response_format / tool_choice → grammar; tool_choice "none" forbids starting a call.
+    let toks = st.grammar.as_ref().map(|g| g.toks.clone()).unwrap_or_default();
+    let spec = crate::constrain::Spec {
+        toks: toks.clone(),
+        in_reasoning,
+        response_format: req.get("response_format"),
+        tools,
+        tool_choice: req.get("tool_choice"),
+        parallel_tool_calls: req.get("parallel_tool_calls").and_then(|v| v.as_bool()).unwrap_or(true),
+    };
+    let constraint = match crate::constrain::grammar(&spec) {
+        Ok(None) => None,
+        Ok(Some(lark)) => match st.grammar.as_ref() {
+            Some(g) => match g.constraint(&lark) {
+                Ok(c) => Some(c),
+                Err(e) => return err(StatusCode::BAD_REQUEST, format!("{e:#}")),
+            },
+            None => return err(StatusCode::BAD_REQUEST, "constrained decoding is unavailable on this server"),
+        },
+        Err(e) => return err(StatusCode::BAD_REQUEST, format!("{e:#}")),
+    };
+    if req.get("tool_choice").and_then(|v| v.as_str()) == Some("none") {
+        if let Some(t) = toks.call_start {
+            params.logit_bias.push((t, f32::NEG_INFINITY));
+        }
+    }
     let max_tokens = req.get("max_completion_tokens").or_else(|| req.get("max_tokens")).and_then(|x| x.as_u64()).map(|x| x as usize).unwrap_or(st.default_max_tokens);
     let max_tokens = crate::request::clamp_max_tokens(max_tokens, n_prompt, st.n_ctx);
     let stops = stop_strings(&req);
     let stream = req.get("stream").and_then(|x| x.as_bool()).unwrap_or(false);
-    let (mut rx, stats) = match submit(&st, prompt, params, max_tokens) {
+    let (mut rx, stats) = match submit(&st, prompt, params, max_tokens, constraint) {
         Ok(r) => r,
         Err(r) => return r,
     };
@@ -612,7 +677,7 @@ async fn completions(State(st): State<Arc<AppState>>, Json(req): Json<Value>) ->
     let max_tokens = req.get("max_tokens").and_then(|x| x.as_u64()).map(|x| x as usize).unwrap_or(16);
     let max_tokens = crate::request::clamp_max_tokens(max_tokens, n_prompt, st.n_ctx);
     let stops = stop_strings(&req);
-    let (mut rx, stats) = match submit(&st, prompt, params, max_tokens) {
+    let (mut rx, stats) = match submit(&st, prompt, params, max_tokens, None) {
         Ok(r) => r,
         Err(r) => return r,
     };
@@ -683,7 +748,7 @@ mod tests {
         let mut b = Count { toks: vec![], vocab: 100 };
         let greedy = SamplerParams { temperature: 0.0, ..Default::default() };
         let (tx, mut rx) = tmpsc::unbounded_channel();
-        let job = Job { prompt: vec![1, 2, 3], params: greedy.clone(), max_tokens: 10, stop_ids: vec![7], turn_start: None, out: tx, stats: Default::default() };
+        let job = Job { prompt: vec![1, 2, 3], params: greedy.clone(), max_tokens: 10, stop_ids: vec![7], turn_start: None, out: tx, stats: Default::default(), constraint: Default::default() };
         let s = run_job(&mut b, &job).unwrap();
         let mut got = vec![];
         while let Ok(Ok(t)) = rx.try_recv() {
@@ -693,7 +758,7 @@ mod tests {
         assert_eq!(s.reused_tokens, 0);
         // Next prompt extends what was consumed (1,2,3 + generated 4,5,6 stepped): reuse it.
         let (tx, _rx) = tmpsc::unbounded_channel();
-        let job = Job { prompt: vec![1, 2, 3, 4, 5, 6, 50], params: greedy, max_tokens: 2, stop_ids: vec![], turn_start: None, out: tx, stats: Default::default() };
+        let job = Job { prompt: vec![1, 2, 3, 4, 5, 6, 50], params: greedy, max_tokens: 2, stop_ids: vec![], turn_start: None, out: tx, stats: Default::default(), constraint: Default::default() };
         let s = run_job(&mut b, &job).unwrap();
         assert_eq!(s.reused_tokens, 6);
     }

@@ -100,5 +100,56 @@ last = chunks[-1] if chunks else {}
 check("stream: usage chunk with cached_tokens and timings", code == 200 and "usage" in last
       and "prompt_tokens_details" in last["usage"] and "predicted_per_second" in (last.get("timings") or {}), raw[-400:])
 
+# Constrained decoding (WORKPLAN 1.3).
+TOOLS = [{"type": "function", "function": {"name": "read_file", "description": "Read a file",
+          "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "max_lines": {"type": "integer"}},
+                         "required": ["path"]}}},
+         {"type": "function", "function": {"name": "get_weather", "description": "Weather for a city",
+          "parameters": {"type": "object", "properties": {"city": {"type": "string"},
+                                                          "unit": {"type": "string", "enum": ["c", "f"]}},
+                         "required": ["city", "unit"]}}}]
+ask = [{"role": "user", "content": "Tell me a joke about cats."}]
+for think in (False, True):
+    eff = {} if think else {"reasoning_effort": "none"}
+    code, text = chat({"tools": TOOLS, "tool_choice": "required", **eff}, ask, max_tokens=400 if think else 120)
+    msg = json.loads(text)["choices"][0]["message"] if code == 200 else {}
+    calls = msg.get("tool_calls") or []
+    check(f"tool_choice required forces a call (thinking={think})", code == 200 and len(calls) >= 1, text[:300])
+    code, text = chat({"tools": TOOLS, "tool_choice": {"type": "function", "function": {"name": "get_weather"}}, **eff}, ask,
+                      max_tokens=400 if think else 120)
+    msg = json.loads(text)["choices"][0]["message"] if code == 200 else {}
+    calls = msg.get("tool_calls") or []
+    ok = code == 200 and len(calls) == 1 and calls[0]["function"]["name"] == "get_weather"
+    args = json.loads(calls[0]["function"]["arguments"]) if ok else {}
+    check(f"named tool_choice → that function, enum respected (thinking={think})",
+          ok and args.get("unit") in ("c", "f") and "city" in args, text[:300])
+code, text = chat({"tools": TOOLS, "tool_choice": "none", "reasoning_effort": "none"},
+                  [{"role": "user", "content": "Read the file src/main.rs please."}], max_tokens=60)
+msg = json.loads(text)["choices"][0]["message"] if code == 200 else {}
+check("tool_choice none → no tool call", code == 200 and not msg.get("tool_calls"), text[:300])
+schema = {"type": "object", "properties": {"name": {"type": "string"}, "age": {"type": "integer"}}, "required": ["name", "age"],
+          "additionalProperties": False}
+for think in (False, True):
+    eff = {} if think else {"reasoning_effort": "none"}
+    code, text = chat({"response_format": {"type": "json_schema", "json_schema": {"name": "person", "schema": schema, "strict": True}}, **eff},
+                      [{"role": "user", "content": "Invent a person."}], max_tokens=400 if think else 80)
+    content = json.loads(text)["choices"][0]["message"].get("content") if code == 200 else None
+    try:
+        obj = json.loads(content or "")
+        ok = isinstance(obj, dict) and set(obj) == {"name", "age"} and isinstance(obj["age"], int)
+    except Exception:
+        ok = False
+    check(f"response_format json_schema (thinking={think})", code == 200 and ok, text[:300])
+code, text = chat({"response_format": {"type": "json_object"}, "reasoning_effort": "none"},
+                  [{"role": "user", "content": "Give me a JSON object describing a cat."}], max_tokens=120)
+content = json.loads(text)["choices"][0]["message"].get("content") if code == 200 else None
+try:
+    ok = isinstance(json.loads(content or ""), dict)
+except Exception:
+    ok = False
+check("response_format json_object", code == 200 and ok, text[:300])
+code, text = chat({"tools": TOOLS, "tool_choice": {"type": "function", "function": {"name": "missing"}}})
+check("named tool_choice not in tools → 400", code == 400, f"{code} {text[:200]}")
+
 print(f"\n{len(FAILS)} failed" if FAILS else "\nall passed")
 sys.exit(1 if FAILS else 0)
