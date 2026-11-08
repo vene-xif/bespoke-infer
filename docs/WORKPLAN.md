@@ -168,6 +168,15 @@ Order (biggest first, each: roofline % before / after, identity check, KL when n
   head): union of the tile's QSA-selected key blocks (+ causal / local), per-query masks for unselected blocks, QK and
   PV on mma (f16 in, f32 accumulate; keep the Q hi/lo split for score precision), online softmax per (query, head).
   Check: KL vs current at 4k / 8k / 18k (`gpu-forward --prefill` cases + c8k / c20k), then depth sweep vs Strata.
+- [ ] **2.20 Single-pass prefill with mid-pass checkpoints (W1):** the server prefills in segments to take state
+  checkpoints at the previous / last turn starts (crates/serve/src/server.rs run_job_cached): each big segment is a
+  separate pass that re-streams all non-resident experts (W1 case 8,797 tokens: 3,693 + 5,097 → ~1 s extra), and the
+  ≤ 8-token tail after the last checkpoint costs 124–194 ms on every request. Plan: `prefill` takes checkpoint
+  positions; during the pass each GDN layer saves its conv state (last 3 conv-input rows before the position) and the
+  scan kernel writes S when it crosses the position; PLE history likewise; the snapshots land in the existing
+  `snaps` slots (pos, pinned host buffer) as if `state_snapshot` had run there. Server: one `prefill` call with both
+  positions. Check: identical logits vs the segmented path where numerics allow (KL), checkpoint restore round trip
+  (pcache test), W1.
 - [x] 2.18 Prefill rotations — warp kernels −4.8 % (L-048); batched pool copies and 128-row GEMM tiles rejected (L-050).
 - [-] 3.6b CPU tier serving A/B — REJECTED on VENE (slower: DDR4 shared with PCIe staging; WORKLOG) (v0g30-full, 26 GB fits beside the 51 GB store; RAM fix only for wider tiers) — after
   2.10, since misses are mostly hidden behind compute today.
