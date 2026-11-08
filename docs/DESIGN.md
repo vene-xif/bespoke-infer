@@ -177,6 +177,11 @@ Pinned in a top-down design conversation with the owner. Specifics (contract det
   Anthropic Messages, OpenAI Responses and Ollama are cheap to add later.
 - **Network / auth:** shell binds `0.0.0.0` on a configurable port; optional API keys (none = open, fine on the home
   LAN). Cores bind `127.0.0.1` on shell-assigned ports, reachable only via the shell (or SSH for debugging).
+- **Repo layout (target):** `bespoke-infer/shell/` (shell binary, Rust, reusing pieces of today's bespoke-serve),
+  `bespoke-infer/sdk/` (core SDK crates), `bespoke-infer/cores/<machine>-<model>-<backend>/` (e.g.
+  `vene-flashnext-cuda`, `cherry-sage-vulkan`), `bespoke-infer/tools/` (quant kit, oracle / eval tools),
+  `docs/techniques/` (technique library by category), `docs/recipe/` (playbook). Cores live in the same repo /
+  workspace (SDK via path deps); a bundle pins the source commit it was built from.
 
 ## 2. Core problem and principles
 
