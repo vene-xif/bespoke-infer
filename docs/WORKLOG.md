@@ -488,3 +488,15 @@ Entry template:
   removing turnaround (1.9), pruning the draft lm_head (~1.1) and all miss waits (4.8) gives ~31 ms per round ≈ 78 t/s
   vs the ≥ 107 t/s W1 needs. Decode +20 % likely needs a cheaper-to-decode format and/or lower-bit dense layers (frees
   VRAM for experts) — owner's call (STATUS). Continuing with the measurable wins meanwhile.
+
+## 2.15 / spec · Strata's rounds, draft-length × confidence sweep · 2026-11-08 night
+- Strata (its own log, official model, gsq-iq3s pack, `--spec 4 --spec-min-p 0.70`, adaptive residency every token,
+  `--pcie-frac 0.35`): e.g. "256 generated in 2725 ms, drafts accepted 134 of 169" → 122 rounds of **~22 ms**,
+  1.4 drafts per round, 2.1 tokens per round, 82–94 t/s at 8k–60k. Its round is ~22 ms; ours is ~38 ms.
+- Sweep (code_4097, 512 tokens, same session; k / pmin → spec t/s, ms per round, tokens per round):
+  2 / 0 → 63.3, 38.3, 2.43 (repeat 62.1); **2 / 0.7 → 64.4, 33.4, 2.15**; 3 / 0.7 → 63.3, 37.6, 2.38;
+  4 / 0.7 → 62.8, 40.6, 2.55; 2 / 0.5 → 63.3, 36.9, 2.34; 3 / 0.5 → 60.7, 43.9, 2.67. All within ~±3 % (noise ~2 %).
+  Defaults unchanged. Reading: our base step costs 18.6 ms (54 t/s plain) and extra verify rows ~5–7 ms each;
+  shortening rounds trades tokens for time 1:1. The gap to Strata is the per-token pass cost under this quant
+  (EXL3 trellis decode ~6 int ops per weight vs Strata's IQ3_S + q8 activations through dp4a-style MMVQ), plus its
+  smaller dense layers (more VRAM for experts).

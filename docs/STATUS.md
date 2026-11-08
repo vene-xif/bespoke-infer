@@ -15,6 +15,8 @@
   tier makes VENE slower (RAM bandwidth shared with PCIe staging). Likely needed: a cheaper-to-decode weight format
   and/or lower-bit dense layers (more VRAM for experts) — a quant decision for you; I keep the pinned quant until you
   say otherwise and continue with the measurable wins (verify picks on the GPU, pruned draft vocabulary, prefill rows).
+  Evidence from Strata's own log: its speculative round is ~22 ms (1.4 drafts, 2.1 tokens per round), ours ~38 ms
+  (2.4 tokens); our plain step is 18.6 ms. Draft-length / confidence sweeps move us only ±3 %.
 
 - **Handoff point (2026-11-08 13:10):** see `docs/HANDOFF.md`. CPU tier: GPTQ with 30 % damping is the first
   near-neutral encoder (KL 0.0799 vs 0.0784 without the tier, layers 0–11). Cherry: KV cache is f32 in the Vulkan engine
