@@ -851,3 +851,13 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   5,157 / 5,145 / 5,187 ms (+3.6 %). Same lesson as L-050: larger row tiles in the EXL3 GEMMs cost more (registers,
   occupancy) than the saved trellis decodes. Reverted.
 - **Note:** further EXL3 GEMM work needs hardware counters (Nsight Compute; admin-only on VENE, STATUS request).
+
+## L-054 · Pruned draft vocabulary — REJECTED (neutral)
+
+- **Date:** 2026-11-09
+- **Tried:** `BESPOKE_MTP_VOCAB=N`: the MTP draft head computes only token ids < N (exact first-N outputs; the output
+  Hadamard is per 128-column block). code_4097 spec, interleaved (t/s, acceptance, ms per round): full 69.1 / 67.6,
+  0.79, 37.4 / 38.3; 131072 → 68.7, 0.79, 37.6; 65536 → 68.8 / 68.3, 0.77, 36.8 / 37.1; 32768 → 66.3 / 65.7, 0.70,
+  36.3 / 36.6. Smaller vocabularies lose acceptance faster than they save head time. Reverted.
+- **Note:** full-vocabulary acceptance on this case is now 0.79 (was 0.71): L-052 changed prefill rounding, so the
+  generated text differs — compare speculative runs only within one session.

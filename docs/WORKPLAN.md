@@ -153,7 +153,7 @@ Order (biggest first, each: roofline % before / after, identity check, KL when n
 - [ ] **2.16 Main-stream idle (~9 ms per round):** miss waits 4.2 ms (overlap / CPU tier / prefetch), drafting host
   round trips 2.6 ms and round turnaround 1.8 ms (2.4 host-free round; n-gram rows for draft tokens are computed on
   the host — design needed).
-- [ ] **2.17 Draft lm_head over a pruned vocabulary** (2 × 628 µs per round → ~1.1 ms saved; acceptance check).
+- [-] **2.17 Draft lm_head over a pruned vocabulary** — REJECTED, neutral (L-054). (2 × 628 µs per round → ~1.1 ms saved; acceptance check).
 - [ ] **2.11 Dense projections** (DeltaNet + attention, 11.1 ms incl. recurrence): roofline per projection; multi-row
   EXL3 GEMV efficiency at t = 3.
 - [ ] **2.12 Hyper-connections** (3.5 ms): f16 bytes per round vs time; fusion.
