@@ -85,12 +85,23 @@ Scope and gap list: `docs/MVP.md`. Order chosen so quick wins land first and eac
 - [x] **1.4 llama.cpp native endpoints for Pi** (gap 9): `/tokenize`, `/detokenize`,
   `/apply-template`, `/completion` (`n_predict`, `n_probs` pre-sampling top logprobs), `/props`
   (`chat_template`, `n_ctx`). Test with Pi's `models.classify()` path.
-- [ ] **1.5 Strata app full parity** (gap 10; owner chose full parity): implement `/v1/status` and
-  `/metrics` in Strata's shapes (read Strata's app: `server/inference.mjs`, `supervisor.mjs`,
-  `native-control.mjs`, `monitor-dashboard.mjs`, `agent/engine-progress.mjs`,
-  `agent/engine-speed.mjs`, and Strata's engine for the exact JSON), plus a start/stop adapter so
-  the app can manage Bespoke like a Strata engine. Don't modify the owner's Strata repo without
-  noting it; prefer adapting on Bespoke's side.
+- [~] **1.5 Strata app full parity** (gap 10; owner chose full parity). **Approach (decided 2026-11-08 after reading
+  Strata's code):** the app manages engines through Strata Control, which always runs Strata's own Python server
+  (`serve/server.py --engine strata --config <strata-*.json>`); that server spawns the config's `exe` as
+  `exe --serve <args>` and drives it with a line protocol on stdin/stdout. So Bespoke gets full parity by speaking
+  that protocol: `bespoke strata-engine` (launched through `bespoke-infer/tools/strata-engine.sh`) plus one config file
+  `strata-bespoke-*.json` in the Strata repo root (additive; noted in STATUS). Strata's server then provides every
+  endpoint the app uses (`/v1/status`, `/metrics`, Anthropic `/v1/messages`, conversation cache, monitor), and the app
+  loads/unloads Bespoke like a native engine. Bespoke's own HTTP server stays the front end for Pi and agents.
+  Protocol (from `serve/server.py` `StrataEngine`): handshake `INFO k=v ...` lines then `READY <ctx> stop`; request
+  `GEN <max_new> [key=value ...] <id,id,...>` (keys: temperature, top_p, top_k, min_p, penalty_repeat,
+  penalty_freq, penalty_present, penalty_last_n, seed, logprobs, plus tuning / cache keys to ignore); replies
+  `RESUME <reused>`, `PP <read> <total> <ms> <rate>` (progress, also a heartbeat; the server declares an engine
+  stuck after 90 s of silence), `T <id>`, `LP <logprob> [id:logprob ...]` after each T when logprobs were asked,
+  `DONE <generated> <prompt_tokens> <prompt_ms> <decode_ms> <finish> <drafts_accepted> <drafts_offered> <reused>
+  <hits> <lookups> <ram_blobs> <file_blobs> <file_mb> <prompt_read> <offloaded>`, `ERR <msg>`; control lines `STOP`
+  (mid-request), `QUIT`, `VRAM [reserve_mib]`, `SAVE/RESTORE <path>` (only with `--slot-save-path`). Batch commands
+  (`BCO`, `BSTOP`, `BYIELD`) only with `--batch`: not supported.
 - [ ] **1.6 End-to-end validation.** Pi (coding session with tools, thinking levels, long prompt,
   compaction after overflow, classify), a third-party OpenAI coding agent, Strata's app (chat,
   agent with approvals, monitor). Regression: spec bit-identity check, W1 rerun (no speed loss).
