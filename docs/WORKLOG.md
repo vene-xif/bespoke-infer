@@ -519,3 +519,17 @@ Entry template:
   Reproduce: `BESPOKE_ROT_W={0,1} BESPOKE_PF_TIME=1 BESPOKE_MTP=1 bespoke gpu-spec-eval ... --case code_4097 --prompt
   4097 --n 4`; identity: `gpu-forward --prefill --cases code_4097,agent_code_513 --out DIR` + `cmp`.
 - Next: prefill stall share at 16k; dense GEMM / attention at depth.
+
+## 2.19 · prefill attention on query tiles · 2026-11-09 early
+- cuda LOG L-052: `attn_tile` (4 rows × 12 heads per block, K/V chunk shared by 48 rows, QK + PV on mma, QSA bitmaps,
+  ldmatrix.trans): attention 852 → 394 ms per 8k prefill; c8k prefill −8.2 % (~5,430 → ~4,985 ms, ~1,640 t/s); c20k
+  −4.4 % (~13,800 → ~13,195 ms, ~1,400 t/s); KL vs BF16 0.163 → 0.150 on two cases. Default on (`BESPOKE_PF_ATTN=3` off).
+  Reproduce: `BESPOKE_PF_ATTN={3,} BESPOKE_PF_TIME=total BESPOKE_MTP=1 bespoke gpu-spec-eval --inputs
+  scratch/inputs/c8k2.json --case c8k --prompt 8194 --n 4 ...`; quality: `gpu-forward --prefill --cases
+  code_4097,agent_code_513` + `eval kl`.
+- Also this session (all logged in cuda LOG): L-048 warp rotations (−4.8 %, kept), L-049 decode warp rotations
+  (neutral, reverted), L-050 batched pool copies + 128-row EXL3 GEMM tiles (rejected), L-051 128-token dense GEMM tiles
+  (rejected), `BESPOKE_PF_TIME=total` (prefill timing without per-layer syncs).
+- Prefill now (undisturbed, this session): 4k ~1,330 t/s (before attn_tile), 8k ~1,640, 18.5k ~1,400. Strata (its log):
+  8.4k–10.5k 1,573–1,945; 16.6k 2,040; 33k 1,427–2,012; 61k 1,983. Target ≥ 1.2× → ~1.9–2.4k t/s. Next prefill levers:
+  dense EXL3 GEMM (18 %), grouped expert GEMM (15 %), f16 dense GEMM (11 %), expert-stream waits at depth (12 %).

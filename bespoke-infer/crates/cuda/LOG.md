@@ -823,3 +823,22 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   latency) and can't be seen without ncu (admin-only on VENE). Reverted.
 - **Note:** three bit-identical tiling changes (L-050, L-051) didn't pay; next prefill work targets attention, whose
   K / V traffic (~412 GB per 8k prefill at ~480 GB/s) follows from its one-block-per-query structure (WORKPLAN 2.19).
+
+## L-052 · Prefill attention on query tiles (`attn_tile`)
+
+- **Date:** 2026-11-08
+- **Change:** prefill attention by blocks of (4 consecutive rows × 12 query heads = 48 rows, KV head): keys in chunks of
+  32 positions, each chunk's K and V loaded once for all 48 rows (`attn_rows3` loaded them once per row: ~412 GB per
+  8k prefill); QSA selections become per-row bitmaps (`attn_bitmap`, bit k = key k; dense rows / no-sel = causal
+  mask), chunks nobody selects are skipped without a barrier; QK and PV on mma (f16 in, f32 accumulate, P rounded to
+  f16, single-f16 Q), V^T B-fragments by `ldmatrix.x2.trans` from a row-major V tile, online softmax per row; ~44.5 KB
+  static shared memory. Specialised for hd = 256, 12 query heads per KV head (falls back otherwise).
+  `BESPOKE_PF_ATTN=3` restores `attn_rows3`.
+- **First version** (serial 4-thread mask walk over the sorted `sel` lists + transposed V stores with 32-way bank
+  conflicts): attention 929 ms vs 852 (slower). v2 (bitmaps + ldmatrix.trans): same numerics as v1 (KL 0 between them).
+- **Result:** attention kernel 852 → 394 ms per 8k prefill (+4 ms bitmaps). c8k prefill (interleaved, undisturbed):
+  5,496 / 5,418 / 5,417 / 5,447 ms → 5,079 / 4,980 / 4,969 / 4,990 ms (**−8.2 %, ~1,640 t/s**); c20k (18,491
+  tokens): 13,851 / 13,745 → 13,115 / 13,276 ms (−4.4 %, ~1,400 t/s). Quality (prefill logits, code_4097 +
+  agent_code_513): KL vs BF16 0.1628 → **0.1501**, top-1 0.9223 → 0.9236 (KL 0.049 vs the old kernel: prefill is
+  sensitive to rounding).
+- **Verdict:** ADOPTED (default).

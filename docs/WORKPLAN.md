@@ -162,7 +162,7 @@ Order (biggest first, each: roofline % before / after, identity check, KL when n
 - [ ] **2.15 Drafter wall time** (5.2 ms wall vs ~1.3 GPU: host sync between MTP calls).
 - [ ] **2.18 Prefill rotations** (105 µs of ~590 µs kernel time per token at 4k): fuse expert (and dense) Hadamard
   input / output rotations into the EXL3 GEMMs; then the streaming-stall share at 16k.
-- [ ] **2.19 Prefill attention kernel (biggest prefill lever):** `attn_rows3` = one block per (query, KV head):
+- [x] **2.19 Prefill attention kernel** — done (L-052, prefill −8 % at 8k).** Was: `attn_rows3` = one block per (query, KV head):
   no K / V reuse across queries (~400 GB of traffic per 8k prefill) and P·V on CUDA cores; 104 µs/token at 8k
   (ceiling ~10 µs), growing with depth. Plan: flash-attention-style tiles of 16–64 consecutive queries per (tile, KV
   head): union of the tile's QSA-selected key blocks (+ causal / local), per-query masks for unselected blocks, QK and
