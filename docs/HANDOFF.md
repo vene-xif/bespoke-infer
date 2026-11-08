@@ -65,10 +65,9 @@ engine) by ≥ 20 % on every workload W1–W5 at equal or better KL**, with qual
 - Strata baseline: official-model config `cd /mnt/chonker/projects/strata && .venv/bin/python -m serve.server
   --engine strata --config strata-gsq-iq3s-512k-plebf16-kvfp16-cc40.json --port 8642 --no-api-key` (~13 min to load).
 
-- **Cherry track (Sage A1.5, Vulkan, RX 6900 XT)** — paused, but runnable:
-  `cargo build --release -p bespoke --features vulkan` then
-  `./target/release/bespoke vk-serve --model /mnt/off/30-work/2026-11_bespoke-data/models/Sage-A1.5-exl3-4.0bpw --addr 0.0.0.0:8091 --expert-counts /mnt/off/30-work/2026-11_bespoke-data/calib/sage-route-counts-calib12x192.json`
-  (defaults: ctx 16384, max_tokens 4096, expert VRAM 12.25 GB; ~124 t/s decode short, 650–750 t/s prefill; serve LOG L-003/L-004).
+- **Cherry track (Sage A1.5, Vulkan, RX 6900 XT)** — paused, but runnable with `bespoke-infer/tools/sage-serve.sh [PORT]`
+  (builds with `--features vulkan` if needed; ~5 min silent load from /mnt/off; OpenAI API on port 8091; there is no
+  `bespoke` on PATH). Verified working 2026-11-08.
 
 ## 5. Where things stand (numbers)
 
