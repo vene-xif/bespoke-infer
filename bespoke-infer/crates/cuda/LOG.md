@@ -683,3 +683,20 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
 - **Result (16k prompt, greedy, 64 tokens):** identical output; MoE phase 5,664 → 4,413 ms; prefill 1,161 →
   1,268 t/s.
 - **Verdict:** ADOPTED.
+
+## L-043 · Drafter never stalls (skip non-resident draft experts) — REJECTED; draft-layer score boost — no gain
+
+- **Date:** 2026-11-08
+- **Change tried:** `route_skip_missing` after routing the MTP layer: non-resident selected experts replaced by a
+  resident one of the selection at weight 0, kept weights rescaled to the original total (no copies; verify keeps
+  output exact). `BESPOKE_MTP_BOOST=f`: the draft layer's uses add f × score in the expert cache (its experts are
+  updated once per round vs every row for main layers).
+- **Result:** gpu-spec-eval (512 tokens, k=2): acceptance 0.75 → 0.43 (wiki), 0.73 → 0.56 (code); speculative
+  speed 73 → 52 / 68 → 57 t/s. Server W1 (2 cases × 1,500 tokens, sampled): skip 47–49 t/s vs 59–62 t/s, acceptance
+  0.47–0.57 vs 0.67–0.77. Boost 16: no change alone; with skip, partial recovery (53–54 t/s). Boost 1e12 (pins drafter
+  experts once used): no change alone (56–61 t/s); with skip still 47–50 t/s even at 0.74 acceptance — the
+  substitution itself costs time (not investigated).
+- **Read:** the drafter's misses are frequent and those experts matter for acceptance; residency doesn't settle for
+  them under shared LFU even when boosted.
+- **Verdict:** REJECTED (`BESPOKE_MTP_SKIP=1` / `BESPOKE_MTP_BOOST` kept as opt-in). Reopen if: a quantized drafter
+  (WORKPLAN 3.8) small enough to be fully resident, or a drafter-specific cache.
