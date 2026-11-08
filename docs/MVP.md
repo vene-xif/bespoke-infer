@@ -131,3 +131,21 @@ Pi setup on another machine (for reference): `PI_CODING_AGENT_DIR=<dir>` with `m
 `{"providers": {"bespoke": {"baseUrl": "http://192.168.1.2:8095/v1", "api": "openai-completions", "apiKey": "none",
 "models": [{"id": "qwen3.8-flash-next", "contextWindow": 65536, "maxTokens": 16384, "reasoning": true}]}}}`.
 Pi in `--print` mode reads stdin when it isn't a terminal: run it with `< /dev/null` from scripts.
+
+## Cherry (Sage A1.5, Vulkan engine) — MVP scope (owner, 2026-11-08)
+
+The cherry deployment is part of the MVP, not just VENE. Its MVP gaps (none started):
+
+1. **q8 KV cache.** The Vulkan engine stores K/V as **f32** (`crates/vulkan/src/sage.rs`: `kc`/`vc` allocated as
+   `max_ctx × nkv × hd × 4` bytes) — 4× q8. At 262k that's ~10.7 GiB for Sage's 10 attention layers and doesn't fit
+   the 16 GB card. q8 (int8 + per-block scale, ~2.7 GiB at 262k) is required; the owner wants 262k context on cherry.
+   Change the attention shaders (`attn_prep.comp`, `attn_partial.comp`, `p_attn*.comp`) and the allocation; validate
+   with KL vs references.
+2. **Verification:** run `tools/serve_matrix.py` and a Pi session against `vk-serve` (constrained decoding and tool
+   choice assume Flash-Next-style special tokens / Qwen3-Coder XML calls: confirm Sage's template matches).
+3. **Multi-conversation prompt cache:** implement `checkpoints` / `export_checkpoint` / `import_checkpoint` for the
+   Vulkan backend (today single-conversation prefix reuse only).
+4. **Web UI:** covered by the platform work (WORKPLAN Phase P.2); the Strata-app bridge (`strata-engine`) is CUDA-only.
+
+Launch: `bespoke-infer/tools/bespoke-serve.sh cherry-sage.conf` (generic launcher, settings in
+`bespoke-infer/configs/cherry-sage.conf`; defaults ctx 65536 until q8 KV lands).

@@ -47,3 +47,6 @@
   **0.0829**; per-expert scaled correlation H_e = D_e C D_e, 1 % damping (`v0gs`) 0.0874. Reference: no tier 0.0784,
   RTN 0.0877, GPTQ 1 % 0.0907. Stronger damping halves the tier's added KL vs RTN; next: 30 % / 100 % damping, then
   better activation precision in the CPU kernel (~0.003 of the remaining gap was int8 activations in L-046's test).
+- **Addendum (damping sweep):** GPTQ with **30 % damping** (`v0g30`, CPU tier on layers 0–11): KL **0.0799**,
+  top-1 0.9292 — vs no tier 0.0784 / 0.9285: near-neutral, first acceptable result. 100 % damping (`v0g100`) was still
+  running at handoff (`scratch/kl-chain2.out`).

@@ -58,7 +58,8 @@ enum Cmd {
         /// Maximum context (tokens).
         #[arg(long, default_value_t = 65536)]
         ctx: usize,
-        #[arg(long, default_value_t = 4096)]
+        /// Default reply limit when a request gives none (clamped to the context left).
+        #[arg(long, default_value_t = 65536)]
         max_tokens: usize,
         /// Default for chat_template_kwargs.enable_thinking.
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
@@ -315,7 +316,8 @@ enum Cmd {
         name: String,
         #[arg(long, default_value_t = 16384)]
         ctx: usize,
-        #[arg(long, default_value_t = 4096)]
+        /// Default reply limit when a request gives none (clamped to the context left).
+        #[arg(long, default_value_t = 65536)]
         max_tokens: usize,
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         thinking: bool,
