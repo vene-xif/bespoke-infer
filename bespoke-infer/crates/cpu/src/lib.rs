@@ -164,7 +164,7 @@ pub unsafe fn matmul_rows_avx2(w: &Q4Mat, x: &Q8Act, out: *mut f32, r0: usize, r
             let both = _mm256_set_m128i(_mm_srli_epi16(raw, 4), raw);
             let idx = _mm256_and_si256(both, m4);
             let wq = _mm256_shuffle_epi8(cb2, idx);
-            let ws = _cvtsh_ss(*scales.add(b));
+            let ws = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(*scales.add(b) as i32)));
             let wabs = _mm256_sign_epi8(wq, wq);
             for t in 0..x.t {
                 let xq = _mm256_loadu_si256(x.q.as_ptr().add(t * w.cols + b * BLOCK) as *const __m256i);
