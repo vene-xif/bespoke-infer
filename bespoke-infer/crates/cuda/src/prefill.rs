@@ -21,6 +21,7 @@ pub struct PrefillKernels {
     attn2: CudaFunction,
     /// Tiled tensor-core attention (cuda LOG L-052): BESPOKE_PF_ATTN=tile (opt-in until measured).
     attn_tile: Option<CudaFunction>,
+    attn_bitmap: CudaFunction,
     gdn_norm: CudaFunction,
     dense_reduce: CudaFunction,
     hc_mix: CudaFunction,
@@ -93,6 +94,7 @@ impl PrefillKernels {
             gdn2: f("gdn_seq2")?,
             attn2: f(if std::env::var("BESPOKE_PF_ATTN").as_deref() == Ok("2") { "attn_rows2" } else { "attn_rows3" })?,
             attn_tile: if std::env::var("BESPOKE_PF_ATTN").as_deref() == Ok("tile") { Some(f("attn_tile")?) } else { None },
+            attn_bitmap: f("attn_bitmap")?,
             gdn_norm: f("gdn_norm_rows")?,
             dense_reduce: f("dense_reduce")?,
             hc_mix: f("hc_mix_rows")?,
@@ -1409,9 +1411,18 @@ impl<'a> Engine<'a> {
             }
             let st = &self.layers[l];
             if let (Some(k), true) = (pk.attn_tile.as_ref(), nh == 12 * nkv && hd == 256) {
+                // Selections as per-row bitmaps (bit k = key k), then the tiled kernel.
+                let words = (p0 + t).div_ceil(32);
+                let mut bm = s.alloc_zeros::<u32>(t * words)?;
+                let wi = words as i32;
+                {
+                    let mut b = s.launch_builder(&pk.attn_bitmap);
+                    b.arg(&sel).arg(&ssi).arg(&n_sel).arg(&mut bm).arg(&wi);
+                    unsafe { b.launch(g2(t, 1, 256, 0))? };
+                }
                 let ti = t as i32;
                 let mut b = s.launch_builder(k);
-                b.arg(&q).arg(&gate).arg(st.kcache.as_ref().unwrap()).arg(st.vcache.as_ref().unwrap()).arg(&sel).arg(&ssi).arg(&n_sel)
+                b.arg(&q).arg(&gate).arg(st.kcache.as_ref().unwrap()).arg(st.vcache.as_ref().unwrap()).arg(&bm).arg(&wi)
                     .arg(&mut att).arg(&ti).arg(&nhi).arg(&nkvi).arg(&p0i).arg(&scale);
                 unsafe { b.launch(g2(t.div_ceil(4), nkv, 256, 0))? };
                 return self.exl3_rows(&format!("{p}.o_proj"), &att, t);
@@ -1424,9 +1435,9 @@ impl<'a> Engine<'a> {
         } else {
             let st = &self.layers[l];
             if let (Some(k), true) = (pk.attn_tile.as_ref(), nh == 12 * nkv && hd == 256) {
-                let ti = t as i32;
+                let (ti, zero) = (t as i32, 0i32);
                 let mut b = s.launch_builder(k);
-                b.arg(&q).arg(&gate).arg(st.kcache.as_ref().unwrap()).arg(st.vcache.as_ref().unwrap()).arg(&null).arg(&ssi).arg(&null)
+                b.arg(&q).arg(&gate).arg(st.kcache.as_ref().unwrap()).arg(st.vcache.as_ref().unwrap()).arg(&null).arg(&zero)
                     .arg(&mut att).arg(&ti).arg(&nhi).arg(&nkvi).arg(&p0i).arg(&scale);
                 unsafe { b.launch(g2(t.div_ceil(4), nkv, 256, 0))? };
                 return self.exl3_rows(&format!("{p}.o_proj"), &att, t);

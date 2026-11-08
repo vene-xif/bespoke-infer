@@ -1405,12 +1405,13 @@ extern "C" __global__ void rot_rows_out_g_w(float* __restrict__ y, int n, const 
 
 // ------------------------------------------------------------------------------------------------ tiled attention (2.19)
 // Prefill attention over query tiles (cuda LOG L-052): block (tile of 4 consecutive rows, KV head kh) with G = 12 query
-// heads per KV head -> 48 rows (query qi = row / 12, head g = row % 12); keys walked in chunks of 32 positions in order,
-// each chunk's K and V loaded once for all 48 rows (attn_rows3 re-reads them per row). Each row's key set: sel[t]
-// (sorted ascending: QSA blocks + tail, or 0..pos for dense rows) or 0..pos when sel is null; chunks no row selects
-// are skipped. QK and PV on mma (f16 in, f32 accumulate; P rounded to f16), online softmax per row. 256 threads;
-// warps 0..5 compute scores (warp w: m-tile w / 2, key n-tiles 2(w % 2), +1; Q fragments in registers); all 8 warps
-// do PV (warp w: head dims 32w .. 32w+31). Specialised: hd = 256, G = 12.
+// heads per KV head -> 48 rows (query qi = row / 12, head g = row % 12); keys walked in chunks of 32 positions, each
+// chunk's K and V loaded once for all 48 rows (attn_rows3 re-reads them per row). Row key sets come as bitmaps
+// (attn_bitmap: bit k of row t = key k selected; null = causal 0..pos); chunks no row selects are skipped (uniformly,
+// no barrier). QK and PV on mma (f16 in, f32 accumulate; P rounded to f16; V^T fragments by ldmatrix.trans from a
+// row-major V tile), online softmax per row. 256 threads; warps 0..5 compute scores (warp w: m-tile w / 2, key
+// n-tiles 2(w % 2), +1; Q fragments in registers); all 8 warps do PV (warp w: head dims 32w .. 32w+31).
+// Specialised: hd = 256, G = 12.
 #define TA_Q 4
 #define TA_R 48
 #define TA_CH 32
@@ -1421,31 +1422,38 @@ __device__ __forceinline__ void mma_f16(float* c, uint32_t a0, uint32_t a1, uint
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
+// bm[t * words + k / 32] |= 1 << (k % 32) for every selected key k of row t (bm zeroed before). grid (T), 256 threads.
+extern "C" __global__ void attn_bitmap(const int* __restrict__ sel, int sel_stride, const int* __restrict__ n_sel,
+                                       unsigned* __restrict__ bm, int words)
+{
+    int t = blockIdx.x, n = n_sel[t];
+    const int* sp = sel + (size_t) t * sel_stride;
+    unsigned* row = bm + (size_t) t * words;
+    for (int i = threadIdx.x; i < n; i += blockDim.x)
+    {
+        int k = sp[i];
+        atomicOr(&row[k >> 5], 1u << (k & 31));
+    }
+}
+
 extern "C" __global__ void __launch_bounds__(256) attn_tile(const float* __restrict__ q, const float* __restrict__ gate,
-    const half* __restrict__ kcache, const half* __restrict__ vcache, const int* __restrict__ sel, int sel_stride,
-    const int* __restrict__ n_sel, float* __restrict__ out, int T, int nh, int nkv, int p0, float scale)
+    const half* __restrict__ kcache, const half* __restrict__ vcache, const unsigned* __restrict__ bm, int words,
+    float* __restrict__ out, int T, int nh, int nkv, int p0, float scale)
 {
     constexpr int HD = 256, G = 12;
-    __shared__ __align__(16) half sKV[HD][TA_CH + 8];        // K tile as [key][dim] (first 32 x 264), then V^T [dim][key]
+    __shared__ __align__(16) half sK[TA_CH][HD + 8];
+    __shared__ __align__(16) half sV[TA_CH][HD + 8];
     __shared__ float sS[TA_R][TA_CH + 1];
     __shared__ __align__(16) half sP[TA_R][TA_CH + 8];
     __shared__ float mrun[TA_R], lrun[TA_R], corr[TA_R];
-    __shared__ unsigned mask[TA_Q];
-    __shared__ int ptr[TA_Q], cnt[TA_Q], pos_q[TA_Q], next_k[TA_Q];
     int tile = blockIdx.x, kh = blockIdx.y, tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
     int q4 = lane & 3, gid = lane >> 2;
     int t0 = tile * TA_Q;
-    half (*sK)[HD + 8] = reinterpret_cast<half (*)[HD + 8]>(&sKV[0][0]);   // 32 x 264 view
-    if (tid < TA_Q)
-    {
-        int t = t0 + tid;
-        bool ok = t < T;
-        pos_q[tid] = ok ? p0 + t : -1;
-        cnt[tid] = !ok ? 0 : (sel ? n_sel[t] : p0 + t + 1);
-        ptr[tid] = 0;
-    }
+    int pos[TA_Q];
+#pragma unroll
+    for (int qi = 0; qi < TA_Q; ++qi) pos[qi] = t0 + qi < T ? p0 + t0 + qi : -1;
+    int maxpos = max(max(pos[0], pos[1]), max(pos[2], pos[3]));
     if (tid < TA_R) { mrun[tid] = -FLT_MAX; lrun[tid] = 0.f; }
-    // Q fragments (warps 0..5): m-tile mt = w / 2 (rows 16 mt .. 16 mt + 15), 16 k-steps of 16 dims.
     int mt = w >> 1;
     uint32_t qa[16][4];
     if (w < 6)
@@ -1473,134 +1481,96 @@ extern "C" __global__ void __launch_bounds__(256) attn_tile(const float* __restr
 #pragma unroll
         for (int n = 0; n < 4; ++n) o[m][n][0] = o[m][n][1] = o[m][n][2] = o[m][n][3] = 0.f;
     __syncthreads();
-    int maxpos = max(max(pos_q[0], pos_q[1]), max(pos_q[2], pos_q[3]));
-    int k0 = 0;
-    if (sel)
+    for (int c = 0; c * TA_CH <= maxpos; ++c)
     {
-        // First chunk anyone selects.
-        if (tid < TA_Q) next_k[tid] = cnt[tid] > 0 ? (sel[(size_t) (t0 + tid) * sel_stride] & ~(TA_CH - 1)) : 0x7fffffff;
-        __syncthreads();
-        k0 = min(min(next_k[0], next_k[1]), min(next_k[2], next_k[3]));
-    }
-    while (k0 <= maxpos)
-    {
-        // Per-query masks for keys k0 .. k0 + 31 (and where each query's next selected key lies).
-        if (tid < TA_Q)
+        int k0 = c * TA_CH;
+        unsigned mk[TA_Q];
+#pragma unroll
+        for (int qi = 0; qi < TA_Q; ++qi)
         {
-            unsigned mk = 0;
-            int pq = pos_q[tid];
-            if (pq >= 0)
-            {
-                if (!sel)
-                {
-                    int hi = min(pq - k0, TA_CH - 1);
-                    mk = hi < 0 ? 0u : (hi == 31 ? 0xffffffffu : ((1u << (hi + 1)) - 1u));
-                    next_k[tid] = k0 + TA_CH;
-                }
-                else
-                {
-                    const int* sp = sel + (size_t) (t0 + tid) * sel_stride;
-                    int p = ptr[tid], n = cnt[tid];
-                    while (p < n && sp[p] < k0 + TA_CH) { mk |= 1u << (sp[p] - k0); ++p; }
-                    ptr[tid] = p;
-                    next_k[tid] = p < n ? (sp[p] & ~(TA_CH - 1)) : 0x7fffffff;
-                }
-            }
-            else next_k[tid] = 0x7fffffff;
-            mask[tid] = mk;
+            int pq = pos[qi];
+            unsigned causal = pq < k0 ? 0u : (pq - k0 >= 31 ? 0xffffffffu : ((1u << (pq - k0 + 1)) - 1u));
+            mk[qi] = (pq >= 0 && bm) ? (bm[(size_t) (t0 + qi) * words + c] & causal) : causal;
+        }
+        if ((mk[0] | mk[1] | mk[2] | mk[3]) == 0u) continue;   // uniform across the block
+        for (int i = tid; i < TA_CH * HD / 8; i += 256)
+        {
+            int kl = i / (HD / 8), dc = (i % (HD / 8)) * 8;
+            size_t off = ((size_t) min(k0 + kl, maxpos) * nkv + kh) * HD + dc;
+            *reinterpret_cast<uint4*>(&sK[kl][dc]) = *reinterpret_cast<const uint4*>(kcache + off);
+            *reinterpret_cast<uint4*>(&sV[kl][dc]) = *reinterpret_cast<const uint4*>(vcache + off);
         }
         __syncthreads();
-        int kn = min(min(next_k[0], next_k[1]), min(next_k[2], next_k[3]));
-        if ((mask[0] | mask[1] | mask[2] | mask[3]) != 0u)
+        if (w < 6)
         {
-            // K tile [32 keys][256 dims] (16-byte loads; keys past the cache's valid range are never unmasked).
-            for (int i = tid; i < TA_CH * HD / 8; i += 256)
-            {
-                int kl = i / (HD / 8), dc = (i % (HD / 8)) * 8;
-                int key = min(k0 + kl, maxpos);
-                *reinterpret_cast<uint4*>(&sK[kl][dc]) = *reinterpret_cast<const uint4*>(kcache + ((size_t) key * nkv + kh) * HD + dc);
-            }
-            __syncthreads();
-            if (w < 6)
-            {
 #pragma unroll
-                for (int nn = 0; nn < 2; ++nn)
+            for (int nn = 0; nn < 2; ++nn)
+            {
+                int nt = (w & 1) * 2 + nn;
+                float cc[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+                for (int kk = 0; kk < 16; ++kk)
                 {
-                    int nt = (w & 1) * 2 + nn;
-                    float c[4] = {0.f, 0.f, 0.f, 0.f};
-#pragma unroll
-                    for (int kk = 0; kk < 16; ++kk)
-                    {
-                        const half* kp = &sK[nt * 8 + gid][kk * 16 + 2 * q4];
-                        mma_f16(c, qa[kk][0], qa[kk][1], qa[kk][2], qa[kk][3], *reinterpret_cast<const uint32_t*>(kp), *reinterpret_cast<const uint32_t*>(kp + 8));
-                    }
-                    int r0 = mt * 16 + gid, r1 = r0 + 8, kc = nt * 8 + 2 * q4;
-                    unsigned m0 = mask[r0 / G], m1 = mask[r1 / G];
-                    sS[r0][kc] = (m0 >> kc) & 1u ? c[0] * scale : -FLT_MAX;
-                    sS[r0][kc + 1] = (m0 >> (kc + 1)) & 1u ? c[1] * scale : -FLT_MAX;
-                    sS[r1][kc] = (m1 >> kc) & 1u ? c[2] * scale : -FLT_MAX;
-                    sS[r1][kc + 1] = (m1 >> (kc + 1)) & 1u ? c[3] * scale : -FLT_MAX;
+                    const half* kp = &sK[nt * 8 + gid][kk * 16 + 2 * q4];
+                    mma_f16(cc, qa[kk][0], qa[kk][1], qa[kk][2], qa[kk][3], *reinterpret_cast<const uint32_t*>(kp), *reinterpret_cast<const uint32_t*>(kp + 8));
                 }
+                int r0 = mt * 16 + gid, r1 = r0 + 8, kc = nt * 8 + 2 * q4;
+                unsigned m0 = mk[0], m1 = mk[0];
+#pragma unroll
+                for (int qi = 1; qi < TA_Q; ++qi) { if (r0 / G == qi) m0 = mk[qi]; if (r1 / G == qi) m1 = mk[qi]; }
+                sS[r0][kc] = (m0 >> kc) & 1u ? cc[0] * scale : -FLT_MAX;
+                sS[r0][kc + 1] = (m0 >> (kc + 1)) & 1u ? cc[1] * scale : -FLT_MAX;
+                sS[r1][kc] = (m1 >> kc) & 1u ? cc[2] * scale : -FLT_MAX;
+                sS[r1][kc + 1] = (m1 >> (kc + 1)) & 1u ? cc[3] * scale : -FLT_MAX;
             }
-            __syncthreads();
-            // Online softmax: warp w rows w, w + 8, ..., lane = key.
-            for (int r = w; r < TA_R; r += 8)
+        }
+        __syncthreads();
+        for (int r = w; r < TA_R; r += 8)
+        {
+            float sv = sS[r][lane];
+            float mc = sv;
+            for (int of = 16; of > 0; of >>= 1) mc = fmaxf(mc, __shfl_xor_sync(0xffffffff, mc, of));
+            float mo = mrun[r], M = fmaxf(mo, mc);
+            float e = sv > -FLT_MAX ? expf(sv - M) : 0.f;
+            float se = e;
+            for (int of = 16; of > 0; of >>= 1) se += __shfl_xor_sync(0xffffffff, se, of);
+            sP[r][lane] = __float2half(e);
+            if (lane == 0)
             {
-                float sv = sS[r][lane];
-                float mc = sv;
-                for (int of = 16; of > 0; of >>= 1) mc = fmaxf(mc, __shfl_xor_sync(0xffffffff, mc, of));
-                float mo = mrun[r], M = fmaxf(mo, mc);
-                float e = sv > -FLT_MAX ? expf(sv - M) : 0.f;
-                float se = e;
-                for (int of = 16; of > 0; of >>= 1) se += __shfl_xor_sync(0xffffffff, se, of);
-                sP[r][lane] = __float2half(e);
-                if (lane == 0)
+                float cf = mo > -FLT_MAX ? expf(mo - M) : 0.f;
+                corr[r] = cf;
+                lrun[r] = lrun[r] * cf + se;
+                mrun[r] = M;
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int m = 0; m < 3; ++m)
+        {
+            float c0 = corr[m * 16 + gid], c1 = corr[m * 16 + gid + 8];
+#pragma unroll
+            for (int n = 0; n < 4; ++n) { o[m][n][0] *= c0; o[m][n][1] *= c0; o[m][n][2] *= c1; o[m][n][3] *= c1; }
+#pragma unroll
+            for (int ks = 0; ks < 2; ++ks)
+            {
+                const half* p0p = &sP[m * 16 + gid][ks * 16 + 2 * q4];
+                const half* p1p = &sP[m * 16 + gid + 8][ks * 16 + 2 * q4];
+                uint32_t a0 = *reinterpret_cast<const uint32_t*>(p0p), a1 = *reinterpret_cast<const uint32_t*>(p1p);
+                uint32_t a2 = *reinterpret_cast<const uint32_t*>(p0p + 8), a3 = *reinterpret_cast<const uint32_t*>(p1p + 8);
+#pragma unroll
+                for (int n = 0; n < 4; ++n)
                 {
-                    float cf = mo > -FLT_MAX ? expf(mo - M) : 0.f;
-                    corr[r] = cf;
-                    lrun[r] = lrun[r] * cf + se;
-                    mrun[r] = M;
-                }
-            }
-            // V^T tile [256 dims][32 keys] over the K buffer.
-            for (int i = tid; i < TA_CH * HD / 8; i += 256)
-            {
-                int kl = i / (HD / 8), dc = (i % (HD / 8)) * 8;
-                int key = min(k0 + kl, maxpos);
-                uint4 v = *reinterpret_cast<const uint4*>(vcache + ((size_t) key * nkv + kh) * HD + dc);
-                const half* vh = reinterpret_cast<const half*>(&v);
-#pragma unroll
-                for (int e2 = 0; e2 < 8; ++e2) sKV[dc + e2][kl] = vh[e2];
-            }
-            __syncthreads();
-            // PV: warp w owns dims 32 w .. 32 w + 31 (4 n-tiles), all 3 m-tiles.
-#pragma unroll
-            for (int m = 0; m < 3; ++m)
-            {
-                float c0 = corr[m * 16 + gid], c1 = corr[m * 16 + gid + 8];
-#pragma unroll
-                for (int n = 0; n < 4; ++n) { o[m][n][0] *= c0; o[m][n][1] *= c0; o[m][n][2] *= c1; o[m][n][3] *= c1; }
-#pragma unroll
-                for (int ks = 0; ks < 2; ++ks)
-                {
-                    const half* p0p = &sP[m * 16 + gid][ks * 16 + 2 * q4];
-                    const half* p1p = &sP[m * 16 + gid + 8][ks * 16 + 2 * q4];
-                    uint32_t a0 = *reinterpret_cast<const uint32_t*>(p0p), a1 = *reinterpret_cast<const uint32_t*>(p1p);
-                    uint32_t a2 = *reinterpret_cast<const uint32_t*>(p0p + 8), a3 = *reinterpret_cast<const uint32_t*>(p1p + 8);
-#pragma unroll
-                    for (int n = 0; n < 4; ++n)
-                    {
-                        const half* vp = &sKV[w * 32 + n * 8 + gid][ks * 16 + 2 * q4];
-                        mma_f16(o[m][n], a0, a1, a2, a3, *reinterpret_cast<const uint32_t*>(vp), *reinterpret_cast<const uint32_t*>(vp + 8));
-                    }
+                    // B (16 keys x 8 dims, col layout) from row-major V: ldmatrix x2 trans, rows = keys ks*16 + (lane & 15).
+                    uint32_t b0, b1;
+                    const half* vp = &sV[ks * 16 + (lane & 15)][w * 32 + n * 8];
+                    unsigned sa = (unsigned) __cvta_generic_to_shared(vp);
+                    asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0, %1}, [%2];\n" : "=r"(b0), "=r"(b1) : "r"(sa));
+                    mma_f16(o[m][n], a0, a1, a2, a3, b0, b1);
                 }
             }
         }
-        // Every iteration ends at a barrier: threads 0..3 rewrite mask / next_k / ptr at the top of the next one.
         __syncthreads();
-        k0 = sel ? kn : k0 + TA_CH;
     }
-    // out = o / l * sigmoid(gate) for valid rows.
 #pragma unroll
     for (int m = 0; m < 3; ++m)
 #pragma unroll
