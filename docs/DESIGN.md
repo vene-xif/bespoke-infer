@@ -196,6 +196,13 @@ Pinned in a top-down design conversation with the owner. Specifics (contract det
   MTP head, tied embeddings, 248k vocab; vision ignored). Sage (MoE + expert offload) is step two.
 - **Skeleton precision:** weights converted to f16 at load (RDNA2 has no bf16 math), no quantization; **f16 KV**;
   DeltaNet recurrent state f32 (`mamba_ssm_dtype`).
+- **SDK-first (owner):** use the SDK as much as possible from the start; whatever can be generalised is, and the core
+  calls the SDK for every reusable part. The SDK holds plumbing (tokenizer, chat templates, safetensors loading,
+  oracle / KL, contract server, per-backend runtime) **and a baseline kernel set per backend** (embedding, RMSNorm,
+  f16 GEMV / GEMM, RoPE, full attention + KV cache, Gated DeltaNet conv + recurrent state, SwiGLU, LM head, sampling:
+  generic, shape-configured, correct-before-fast). A core is mostly **wiring** (model config → weights → SDK blocks in
+  the model's order) plus whatever is genuinely model- or machine-specific. Specialised kernels (fused, quantised,
+  machine-tuned) start in a core and are promoted when they generalise (the 1b promotion rule applies to those).
 
 ## 2. Core problem and principles
 
