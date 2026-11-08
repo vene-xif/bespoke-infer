@@ -23,3 +23,15 @@ The general core bootstrapping protocol:
 (`refs/<model>/`); full f32 logits (exact KL, ~1 MB per position at a 248k vocab) on disk under
 `/mnt/barbara/bespoke/refs/<model>/` on VENE, copied to the machine building the core; bundles reference them by hash.
 The reproduction steps are what matter; publishing the logits as a dataset is optional, later.
+
+**Bootstrap milestones (in order, each runnable on its own):**
+
+1. Reference set (venv, script, prompts, logits).
+2. `core forward`: tokenize a prompt, run the GPU forward pass, dump logits. Done when KL passes vs the references.
+   No server yet.
+3. `core generate`: greedy and sampled decode with KV / recurrent state; matches the reference's greedy continuations.
+4. `core serve`: the contract endpoint (`/v1/chat/completions`, `/health`, `/capabilities`) with the chat template;
+   tested with curl and Pi.
+
+When these are done and proven for a core/model, the real implementation (optimization) starts from a known-good
+point.
