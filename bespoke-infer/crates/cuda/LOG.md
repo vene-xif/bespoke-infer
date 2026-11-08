@@ -724,3 +724,20 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   [48][512][640], `counts.json`. CLI `gpu-stats --text FILE --chunk N --max-chunks M --out DIR`. VRAM ~315 MB when on.
 - **Result:** 524k tokens in 447 s. Used by quant LOG L-002.
 - **Verdict:** ADOPTED (off unless BESPOKE_STATS=1 / gpu-stats).
+
+## L-046 · CPU expert tier in single-row decode — first run
+
+- **Date:** 2026-11-08
+- **Change:** `BESPOKE_CPU_TIER=<dir>` loads `L*.q4l` (bespoke-quant encode-q4l; v0 = coldest 40 % per layer by
+  calibration counts, 9,840 experts, 27.2 GB in RAM beside the 51 GB EXL3 store). `moe_build_desc` gives a
+  non-resident CPU-tier expert phase 2 (no staging, no GPU compute); `cpu_post` writes the row and the CPU list to
+  mapped host memory and bumps a device sequence; a spinning worker (bespoke-cpu SpinPool, `BESPOKE_CPU_THREADS`
+  default 6) computes them; `cpu_gather` (after the GPU experts, before the combine) spins on the done sequence and
+  copies the outputs into yd. Graph-safe (sequence lives on the device). Single-row MoE only (plain decode, the MTP
+  layer excluded); verify (multi-row dedup MoE) not yet.
+- **Result (plain decode, BESPOKE_MTP=0, W1 cases 1800000 / 2040000, 1,000 tokens):** without 47.1 / 44.6 t/s, with
+  47.4 / 48.4 t/s (+0.5 % / +8.5 %); warm-up case 44.6 → 33.8 t/s. Output coherent; quality not yet measured.
+- **Next:** count CPU experts per layer and the gather wait; widen the tier to cover the non-resident band (RAM
+  permitting) and compute a layer's CPU experts in parallel across the pool (one expert per thread group) rather
+  than one after another; then the verify path; then KL vs BF16 refs.
+- **Verdict:** KEEP (opt-in) — in progress.

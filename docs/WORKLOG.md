@@ -251,3 +251,11 @@ Entry template:
   mostly xolotl code corpus; the HF corpus builder 3.3 is still to do); statistics at `/mnt/barbara/bespoke/stats/calib-v0`.
 - Measured: weighted error EXL3 0.00831, Q4L learned 0.00616, Q4L learned + importance 0.00545.
 - Next: 3.6b CPU tier in the engine (design written in WORKPLAN).
+
+## 3.6b (in progress) · CPU tier in the engine · 2026-11-08
+- Done: `bespoke-quant encode-q4l` (26 GB at `/mnt/barbara/bespoke/cpu-tier/v0`, ~23 min for 48 layers; quant kit);
+  `crates/cuda/src/cpu_tier.rs`, kernels `cpu_post` / `cpu_gather`, phase-2 descriptors (cuda LOG L-046).
+- Measured: plain decode W1 2 cases: 47.1 / 44.6 → 47.4 / 48.4 t/s with the CPU tier; warm-up case slower.
+  Reproduce: `BESPOKE_MTP=0 BESPOKE_CPU_TIER=/mnt/barbara/bespoke/cpu-tier/v0 bash scratch/veneserve2.sh start`, then
+  `bench_ab.py ... --limit 1000 --bias --warm --cases 1800000,2040000`.
+- Next: instrumentation (CPU experts per layer, gather wait), parallel CPU experts, wider tier, verify path, KL.
