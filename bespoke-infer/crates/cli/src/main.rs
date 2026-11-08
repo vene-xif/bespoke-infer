@@ -719,9 +719,22 @@ fn main() -> Result<()> {
                 eng.state_snapshot()?;
                 let seg = eng.export_checkpoint(a)?;
                 let same = seg == mid[i];
-                all_ok &= same;
                 let first = seg.iter().zip(&mid[i]).position(|(x, y)| x != y);
-                println!("checkpoint at {a}: {} bytes, {} (first difference at byte {:?})", seg.len(), if same { "IDENTICAL" } else { "DIFFERENT" }, first);
+                // The state section (after the 16-byte header and its u64 length) as f32: segmented and single-pass
+                // prefill round differently (dense GEMM k-splits follow the pass length), so compare values.
+                let n = u64::from_le_bytes(seg[16..24].try_into().unwrap()) as usize;
+                let f = |b: &[u8]| b[24..24 + n].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<f32>>();
+                let (x, y) = (f(&seg), f(&mid[i]));
+                let (mut max_abs, mut sum_sq_d, mut sum_sq) = (0f32, 0f64, 0f64);
+                for (a, b) in x.iter().zip(&y) {
+                    max_abs = max_abs.max((a - b).abs());
+                    sum_sq_d += ((a - b) as f64).powi(2);
+                    sum_sq += (*a as f64).powi(2);
+                }
+                let rel = (sum_sq_d / sum_sq.max(1e-30)).sqrt();
+                all_ok &= same || rel < 1e-2;
+                println!("checkpoint at {a}: {} bytes, {} (first difference at byte {:?}); state: {} floats, max |diff| {max_abs:.3e}, relative L2 {rel:.3e}",
+                         seg.len(), if same { "IDENTICAL" } else { "DIFFERENT" }, first, x.len());
             }
             eng.reset()?;
             let lp = eng.prefill(&toks, &rows)?;
