@@ -137,11 +137,18 @@ for misses (as Strata does). Status:
 
 ## 9. Machine state right now
 
-- **Current track (owner, 2026-11-08 evening): VENE speed in the old engine, autonomously, until Strata +20 % on every
-  W1–W5 row** (WORKPLAN "Phase 2 resumed", items 2.10–2.15 + 3.6b). Baseline round breakdown in WORKLOG. Sage on
-  cherry (Phase S.7) is paused at the decisions sheet; skeleton core + shell v0 + web UI done (Phase S).
-- **VENE:** idle between runs; Bespoke server stopped; Strata inactive; GPU free for the agent.
-- **cherry:** `bespoke-shell` may be running (port 8088, owner testing the web UI); it starts / stops its own core.
+- **Current track (owner, 2026-11-08): VENE speed in the old engine, autonomously, until Strata +20 % on every row.**
+  Done this session: decode round breakdown (graph-level nsys; verify ~32 ms of a ~38 ms round; EXL3 GEMV decode-bound
+  under the 280 W cap), CPU tier rejected on VENE, k × min-p sweep (noise), prefill warp rotations −4.8 % (L-048),
+  undisturbed prefill timing (`BESPOKE_PF_TIME=total`: 4k ~1,330 t/s, 8k ~1,500 t/s), two prefill ideas rejected
+  (L-050). **Next: WORKPLAN 2.19 prefill attention kernel** (analysis there). Decode +20 % with the pinned quant looks
+  out of reach — owner decision recorded in STATUS.
+- Tools: `gpu-spec-eval` (`BESPOKE_PROF=ev` phases, `BESPOKE_CUPROF=1` capture of the spec loop), `BESPOKE_CUPROF_PREFILL=N`
+  (capture one prefill), `BESPOKE_PF_TIME=total`, `BESPOKE_LAUNCH_TIME=1`; nsys at /usr/local/bin/nsys (use
+  `--cuda-graph-trace=graph`; node tracing inflates graph launches); traces in /mnt/barbara/bespoke/prof.
+  Identity check: `gpu-forward --prefill --cases code_4097,agent_code_513 --out DIR` + `cmp` against
+  /mnt/barbara/bespoke/prof/rot0 (reference outputs of the current code).
+- **VENE:** idle; Bespoke server stopped; Strata inactive; GPU free for the agent. **cherry:** nothing running.
 - Uncommitted changes: none.
 
-_Last updated: 2026-11-08 ~21:00._
+_Last updated: 2026-11-08 ~23:30._

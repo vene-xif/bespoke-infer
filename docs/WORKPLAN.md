@@ -162,6 +162,13 @@ Order (biggest first, each: roofline % before / after, identity check, KL when n
 - [ ] **2.15 Drafter wall time** (5.2 ms wall vs ~1.3 GPU: host sync between MTP calls).
 - [ ] **2.18 Prefill rotations** (105 µs of ~590 µs kernel time per token at 4k): fuse expert (and dense) Hadamard
   input / output rotations into the EXL3 GEMMs; then the streaming-stall share at 16k.
+- [ ] **2.19 Prefill attention kernel (biggest prefill lever):** `attn_rows3` = one block per (query, KV head):
+  no K / V reuse across queries (~400 GB of traffic per 8k prefill) and P·V on CUDA cores; 104 µs/token at 8k
+  (ceiling ~10 µs), growing with depth. Plan: flash-attention-style tiles of 16–64 consecutive queries per (tile, KV
+  head): union of the tile's QSA-selected key blocks (+ causal / local), per-query masks for unselected blocks, QK and
+  PV on mma (f16 in, f32 accumulate; keep the Q hi/lo split for score precision), online softmax per (query, head).
+  Check: KL vs current at 4k / 8k / 18k (`gpu-forward --prefill` cases + c8k / c20k), then depth sweep vs Strata.
+- [x] 2.18 Prefill rotations — warp kernels −4.8 % (L-048); batched pool copies and 128-row GEMM tiles rejected (L-050).
 - [-] 3.6b CPU tier serving A/B — REJECTED on VENE (slower: DDR4 shared with PCIe staging; WORKLOG) (v0g30-full, 26 GB fits beside the 51 GB store; RAM fix only for wider tiers) — after
   2.10, since misses are mostly hidden behind compute today.
 
