@@ -131,6 +131,18 @@ for this exact job; we can't match that with our resources).
 - BF16 ≈ 250 GB (≈121B expert parameters + dense).
 - Model dims: hidden 2560, expert intermediate 640, 512 experts, 48 layers, vocab 248,320.
 
+### F calibration decisions (2026-11-08)
+
+- **Cold experts**: pool statistics (a cold expert gets its layer's pooled input statistics,
+  blended with its own by token count) **plus** self-generated calibration text from the model
+  where coverage is thin. Both accepted.
+- **Calibration text**: publicly available Hugging Face corpora that fit the workloads, plus
+  general text. No private usage text needed.
+- Tuning and judging halves are disjoint; log the dataset hashes.
+- Candidate mix (proposed, to confirm): code, agentic/tool-use traces, reasoning traces, chat,
+  long documents, general web text, a small multilingual slice; all rendered through the model's
+  chat template so thinking and tool-call formats are covered.
+
 ### F build approach and tier notes (2026-11-08)
 
 - **Profile first.** Measure the real hot/cold expert distribution before fixing the tier design.
