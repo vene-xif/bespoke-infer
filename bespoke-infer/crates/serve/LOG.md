@@ -66,3 +66,33 @@ None.
   33–35 → **36.6 t/s**; prefill 292 t/s on a cold first run (2,048-token passes at this margin; 539 t/s with
   BESPOKE_MARGIN_MIB=3072 and 4,096-token passes). Re-sending the same prompt: 8,807 / 8,814 tokens reused
   (checkpoint at the turn start), 14 s instead of 44 s. The margin is the prefill-vs-decode knob for the tuner.
+
+## L-005 · Request normalization for Pi / Strata / OpenAI agents (WORKPLAN 1.1)
+
+- **Date:** 2026-11-08
+- **Change:** `request.rs`: developer → system; media parts → 400 text-only; thinking controls from every client
+  dialect mapped onto the template's `xhigh | medium | low` (the template raises on anything else, e.g. Strata's
+  agent's `high`); OpenAI-style overflow error (`context_length_exceeded`, Pi-recognisable text) and `max_tokens`
+  clamped to the remaining context; `usage.prompt_tokens_details.cached_tokens`; `repeat_penalty`; timings carry
+  `prompt_per_second` / `predicted_per_second`; `/health`; context length in `/v1/models`.
+- **Result:** `tools/serve_matrix.py` 16/16 on VENE.
+- **Verdict:** ADOPTED.
+
+## L-006 · Multi-conversation prompt cache (WORKPLAN 1.2)
+
+- **Date:** 2026-11-08
+- **Why:** one live sequence plus in-engine checkpoints meant two alternating conversations (subagents, two chats)
+  re-prefilled every turn.
+- **Change:** `prompt_cache.rs` (RAM budget `BESPOKE_PCACHE_RAM_MB`, default 8192; spill dir `BESPOKE_PCACHE_DIR`,
+  default none; disk budget `BESPOKE_PCACHE_DISK_GB`, default 64; LRU; an entry is replaced by a later turn of the
+  same conversation). `run_job_cached`: when a request leaves the live conversation before its latest checkpoint,
+  that checkpoint is exported into the cache; a request extending a cached prefix longer than what the live sequence
+  offers imports it. Backend trait: `checkpoints`, `export_checkpoint`, `import_checkpoint` (CUDA engine:
+  cuda LOG L-040).
+- **Result (`tools/pcache_test.py`, two conversations of ~6.4–6.8k tokens alternating 3 turns, greedy):** turn
+  prefill 5.0–5.3 s without the cache → 0.66–0.78 s from RAM (save 110–125 ms, load 139–164 ms, ~52 KB/token:
+  325–341 MiB per conversation), ~1.5 s from disk spill on `/mnt/barbara`. Greedy outputs vs no cache: 4/6
+  identical; the difference is the usual checkpoint + tail vs whole-prompt prefill arithmetic (same as single-
+  conversation prefix reuse); cache from RAM vs from disk: identical.
+- **Verdict:** ADOPTED. On VENE the serve script sets `BESPOKE_PCACHE_DIR=/mnt/barbara/bespoke/pcache` (empty
+  value disables spill).

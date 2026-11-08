@@ -56,7 +56,7 @@ step by step), then the files listed under "Context".
   fresh-prompt W2 set. Record prefill per prompt and n-gram host time vs the FUSE copy. Decides
   whether 2.x needs read-path code (batched/async row reads, page-cache-friendly layout) or just
   the native copy.
-- [~] **0.3 BF16 download complete and verified** (file count, sizes, safetensors headers parse).
+- [x] **0.3 BF16 download complete and verified** (file count, sizes, safetensors headers parse).
 
 ## Phase 1: MVP, complete end-to-end serving
 
@@ -72,7 +72,7 @@ Scope and gap list: `docs/MVP.md`. Order chosen so quick wins land first and eac
   - sampler: `repeat_penalty` (llama.cpp semantics), `seed: -1` = random;
   - `/v1/models` context length (`meta.n_ctx`, `context_length`); `/health`.
   - Tests: unit tests in `crates/serve`; a request matrix script against a live server.
-- [ ] **1.2 Multi-conversation prompt cache** (gap 7): N cached prompt states (KV + GDN/MTP state)
+- [x] **1.2 Multi-conversation prompt cache** (gap 7): N cached prompt states (KV + GDN/MTP state)
   in host RAM, spilling to `/mnt/barbara`, chosen by longest token-prefix match, LRU eviction; a
   budget knob. Must stay correct with speculative decoding and the expert cache. Measure
   alternating-session re-prefill time before and after.

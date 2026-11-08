@@ -70,7 +70,29 @@ Entry template:
   `/v1/models` carries `context_length`, `max_model_len`, `meta.n_ctx`. `AppState.n_ctx`; cli passes ctx
   through `start_server`. Commit 5a3a7a0. `tools/serve_matrix.py` (reusable matrix).
 - Measured: `python3 tools/serve_matrix.py http://localhost:8095` on VENE: 16/16 pass. Unit tests:
-  `cargo test -p bespoke-serve` (14 incl. 3 new).
+  `cargo test -p bespoke-serve` (11 tests incl. 3 new).
 - Learned: the template raises on any effort other than xhigh/medium/low, so mapping is mandatory.
   `seed: -1` already fell back to random (as_u64 fails on negatives).
 - Next: 1.2 multi-conversation prompt cache.
+
+## 0.3 · BF16 checkpoint · 2026-11-08
+- Done: `hf download Qwen/Qwen3.8-Flash-Next` → `/mnt/barbara/bespoke/models/Qwen3.8-Flash-Next-bf16`.
+- Measured: 143 files, 336 GB, 131 safetensors shards (all listed in the index, all headers parse), 1,658
+  tensors, 180.0B parameters. The total includes the ~51B-parameter n-gram embedding table (320M × 160) and the
+  vision tower; experts are ~121B.
+- Next: used by Phase 3 (statistics, encoders).
+
+## 1.2 · Multi-conversation prompt cache · 2026-11-08
+- Done: engine `export_checkpoint` / `import_checkpoint` (cuda LOG L-040), `crates/serve/src/prompt_cache.rs`,
+  `run_job_cached` (serve LOG L-006), Backend trait methods `checkpoints` / `export_checkpoint` /
+  `import_checkpoint` (default: unsupported, so the Vulkan backend is unaffected). `tools/pcache_test.py`.
+  Commit after 5a3a7a0 ("Multi-conversation prompt cache").
+- Measured: alternating two ~6.5k-token conversations, 3 turns each: 5.0–5.3 s per turn without the cache →
+  0.66–0.78 s (RAM), ~1.5 s (disk spill). Reproduce on VENE:
+  `python3 bespoke-infer/tools/pcache_test.py http://localhost:8095 scratch/pc-corpus.txt 24000`; cache off with
+  `BESPOKE_PCACHE_RAM_MB=0 BESPOKE_PCACHE_DIR= bash scratch/veneserve2.sh start`.
+- Learned: ~52 KB per token of state (attention KV for 12 + MTP layers, indexer keys, GDN state). Greedy output can
+  differ from a whole-prompt prefill (same as ordinary prefix reuse). `${VAR:-default}` in the serve script
+  ignored an empty value; it now uses `${VAR-default}`. A stray spill dir `none/` was created and removed.
+- State: server running on VENE (barbara paths, ctx 65536, cache dir `/mnt/barbara/bespoke/pcache`).
+- Next: 1.3 constrained decoding.

@@ -641,3 +641,14 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   ntfs-3g serialises reads, so more threads don't help there.
 - **Verdict:** ADOPTED. Reopen: gather still runs before the first layer; overlap it with the layer passes, or read
   per layer, if cold-prompt prefill still trails Strata (WORKPLAN 2.7).
+
+## L-040 · Checkpoint export / import (multi-conversation prompt cache)
+
+- **Date:** 2026-11-08
+- **Change:** `Engine::export_checkpoint(pos)` serializes a checkpoint's recurrent state (the pinned snapshot) plus
+  every layer's attention K/V (f16), indexer raw keys and complete block keys for positions `[0, pos)`;
+  `import_checkpoint` grows KV if needed, resets, copies them back, sets `pos` and re-registers the checkpoint.
+  Layout: u64 pos, u64 section count, (u64 length, bytes) per section. Valid only for the same build and model.
+- **Result:** ~52 KB/token (6.4k tokens: 325 MiB); export ~115 ms, import ~150 ms (pageable copies). Serve LOG L-006.
+- **Verdict:** ADOPTED. Reopen: pinned staging or async copies if save/load time matters at 32k+ contexts
+  (~1.7 GB, ~0.6 s each way at current rates).
