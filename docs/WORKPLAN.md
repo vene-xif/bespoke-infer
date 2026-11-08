@@ -1,7 +1,7 @@
 # WORKPLAN: Bespoke on VENE, from 2026-11-08
 
 The ordered plan of work after the quant/prefetch brainstorm with the owner (2026-11-07/08).
-**Any agent can pick this up**: read this file, then `docs/WORKLOG.md` (what was done and learned,
+**Any agent can pick this up**: read `docs/HANDOFF.md` first, then this file, then `docs/WORKLOG.md` (what was done and learned,
 step by step), then the files listed under "Context".
 
 ## How to work this plan (owner's rules)
