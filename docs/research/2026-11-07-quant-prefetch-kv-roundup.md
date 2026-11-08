@@ -143,3 +143,53 @@ Handoff (GPU → CPU → GPU mid-layer, ~48× per token):
   measured negligible; fine to try in the drafter.
 - Scout errors: its per-token throughput maths ("16 µs/token", "330 t/s") is wrong; ignore.
   Handoff latency figures (1–5 µs per flag) are unverified; measure on VENE.
+
+## 7. Cheap quantization, cheaper pipelines, EXL3 tooling, CPU formats (scouts, 2026-11-08)
+
+Cheap and good (no long searches, no training):
+- **any4 / any3** (Meta, arXiv 2507.04610, ICML 2025): a learned 16-entry (or 8-entry) codebook
+  per row (k-means), with tiny calibration. Beats int4/fp4/nf4 at 4 bits. **Important for the CPU
+  tier**: a per-row 16-entry table still decodes with one `pshufb`, since the row's table is just a
+  different register; with row-interleaving it's 4–8 tables. (The CPU-format scout claimed it has
+  no pshufb path; that's wrong.)
+- **SINQ** (Sinkhorn-normalized, data-free, second-axis scales): seconds per model, large gains
+  over plain RTN at ≤4 bits; stacks on other quantizers.
+- **HIGGS** (Hadamard + MSE-optimal grids, data-free; linearity theorem for allocation), **HQQ**
+  (data-free, minutes), **LeanQuant** (loss-aware grids; ~4 h for 123B on one L40S), **CafeQ**
+  (calibration-free learned transforms), **KurTail** (single-GPU rotation; cheaper than SpinQuant).
+- Out on cost: AQLM, PV-tuning, QAT, SpinQuant at full scale.
+
+Cheaper pipeline:
+- Statistics once: diagonal (imatrix-like) or diagonal-plus-low-rank Hessians; per layer, with tail
+  experts' statistics pooled. Full per-expert Hessians are unnecessary and too big.
+- Calibration: imatrix-style statistics plateau around 50k–200k tokens; use expert-balanced
+  sampling (MoEQuant EBSS) and pool cold experts.
+- Proxies: Hessian- or Fisher-weighted per-layer error summed (HIGGS linearity); validate
+  finalists only. Allocation as a multiple-choice knapsack (ILP solves in seconds); greedy for
+  exploration.
+- Stream the BF16 checkpoint layer by layer from NVMe; never hold the full model.
+
+EXL3 / exllamav3:
+- `convert.py` options: `-b` average bits, `-hb` head bits, `-eb` embed bits, MTP bits, `-rcp`
+  per-tensor YAML **recipes** (wildcards; every tensor covered), `-r` resume, checkpoints, custom
+  calibration data (`-cd`, default 250×2048 rows), `-mae` MoE affinity option, output-scale modes.
+  Recipes give the kit per-tensor/per-expert bit control through exllamav3.
+- Cost: 70B in 2–3 h on a 4090; ~121B MoE on a 3090 plausibly 4–8 h (unverified). MoE models
+  supported (Qwen3-235B, GLM, DeepSeek). No documented reuse of Hessians between runs.
+- Quality: EXL3 4.0 bpw KLD ~0.025 vs Q4_K_M 0.040 (larger file); EXL3 5.0 ≈ Q6_K.
+- "SC" (self-calibrated): scouts couldn't verify what it is or costs. Owner: much more expensive;
+  treat the existing quant as not reproducible on VENE.
+- Ampere decode is noted upstream as less tuned.
+
+CPU-tier formats:
+- ik_llama.cpp IQ4_K / IQ5_K (non-linear grids per 16-weight block, super-blocks of 256, `_R4`
+  interleaved variants) clearly beat block-uniform Q4_K/Q5_K at equal bits and decode via `pshufb`.
+- Candidates for our CPU tier: IQ4_K/IQ5_K-style, or **any4-style per-row codebooks** (same decode
+  cost, learned table), with SINQ-style dual scales and optional Hadamard. Quantize with
+  importance-weighted rounding plus light scale search (minutes); GPTQ-style error feedback
+  optional.
+- Scout errors: "EXL3 @ 1.6 bpw", "stock llama.cpp has no CUDA K-quant kernels" and the IQ4_K
+  layout details are wrong; ignore those numbers.
+
+BF16 checkpoint: download of `Qwen/Qwen3.8-Flash-Next` started 2026-11-08 to
+`/mnt/barbara/bespoke/models/Qwen3.8-Flash-Next-bf16` (144 files).
