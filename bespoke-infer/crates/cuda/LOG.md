@@ -785,3 +785,13 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   0.163 on the two cases; 0.049 between the variants) — prefill rounding matters for quality; candidate quality
   toggle later (fewer roundings in rotations / GEMM prologues).
 - **Verdict:** ADOPTED (default on).
+
+## L-049 · Decode warp rotations — REJECTED (neutral)
+
+- **Date:** 2026-11-08
+- **Change tried:** warp-shuffle versions of `rot_in_xb` / `batch_rot_out` / `rot_out_rows` (same grids; warp 0 does
+  the block's H128). Byte-identical decode logits (gpu-forward, en_prose_129 + rust_code_257).
+- **Result:** code_4097 spec, interleaved: 63.1 / 62.2 t/s (old) vs 62.6 / 62.3 (warp) — no gain; decode rotations
+  are a few µs per call inside graphs (latency-bound), unlike prefill's big row batches (L-048).
+- **Verdict:** REJECTED, code reverted. Reopen if: decode rotations are fused into neighbouring kernels (the launch /
+  latency is the cost, not the barriers).
