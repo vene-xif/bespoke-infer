@@ -741,3 +741,10 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   permitting) and compute a layer's CPU experts in parallel across the pool (one expert per thread group) rather
   than one after another; then the verify path; then KL vs BF16 refs.
 - **Verdict:** KEEP (opt-in) — in progress.
+- **Addendum (cap, statistics):** `BESPOKE_CPU_CAP` limits CPU-tier experts per layer per token (shared counter in
+  `moe_build_desc`); `BESPOKE_CPU_STATS=1` prints worker counters. Plain decode, W1 2 cases × 1,000 tokens:
+  no tier 47.1 / 44.6 t/s; cap 1 **50.0 / 49.0** (+6 % / +10 %; 0.29 CPU experts per layer-token, 41 µs busy per
+  post); cap 2 49.5 / 49.3 (0.39, 50 µs); cap 3 47.3 / 47.7 (0.41, 63 µs). Per CPU expert ≈ 140 µs in the engine vs
+  89 µs in the benchmark (contention with the engine's host thread; single-threaded activation quantization / SiLU).
+  Default cap 2 → change to 1. Coverage is the limit: the v0 tier (coldest 40 % by calibration counts) catches only
+  ~0.3 of ~1.4 misses per layer-token.

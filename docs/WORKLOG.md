@@ -259,3 +259,6 @@ Entry template:
   Reproduce: `BESPOKE_MTP=0 BESPOKE_CPU_TIER=/mnt/barbara/bespoke/cpu-tier/v0 bash scratch/veneserve2.sh start`, then
   `bench_ab.py ... --limit 1000 --bias --warm --cases 1800000,2040000`.
 - Next: instrumentation (CPU experts per layer, gather wait), parallel CPU experts, wider tier, verify path, KL.
+- 3.6b update: cap sweep → cap 1 best (+6–10 % plain decode on W1 cases). Limits: tier coverage (0.3 of ~1.4 misses
+  per layer-token) and CPU expert cost in the engine (~140 µs). Next: wider tier (coldest 60–70 %, RAM check: 51 GB
+  pinned EXL3 + Q4L), worker speed (parallel activation prep, pin threads away from the engine thread), verify path.
