@@ -26,6 +26,8 @@ pub struct Job {
     pub stop_ids: Vec<u32>,
     /// Position of the last turn's start (`<|im_start|>`) in a chat prompt: a state checkpoint is taken there.
     pub turn_start: Option<usize>,
+    /// Position of the turn before it (the last user message's `<|im_start|>`): a second checkpoint.
+    pub prev_turn_start: Option<usize>,
     /// Generated token ids (or an error) as they are produced; the channel closes at the end.
     pub out: tmpsc::UnboundedSender<Result<u32, String>>,
     /// Filled by run_job before the channel closes (llama.cpp-style `timings` in the response).
@@ -139,11 +141,20 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
     if let Some(p) = &job.progress {
         p(reuse, job.prompt.len());
     }
-    let hint = job.turn_start.filter(|&h| h > reuse && h < job.prompt.len());
+    let mut reuse_extra = 0usize;
+    // Also checkpoint at the start of the previous turn (the last user message), so a request that edits or replaces
+    // the last message still reuses everything before it.
+    if let Some(h0) = job.prev_turn_start.filter(|&h0| h0 > reuse + 256 && Some(h0) < job.turn_start) {
+        backend.prefill(&job.prompt[reuse..h0])?;
+        backend.snapshot()?;
+        reuse_extra = h0 - reuse;
+    }
+    let reuse_pf = reuse + reuse_extra;
+    let hint = job.turn_start.filter(|&h| h > reuse_pf && h < job.prompt.len());
     let tr = std::time::Instant::now();
     let mut logits = match hint {
         Some(h) => {
-            backend.prefill(&job.prompt[reuse..h])?;
+            backend.prefill(&job.prompt[reuse_pf..h])?;
             let ta = std::time::Instant::now();
             backend.snapshot()?;
             let tb = std::time::Instant::now();
@@ -155,7 +166,7 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
             }
             l
         }
-        None => backend.prefill(&job.prompt[reuse..])?,
+        None => backend.prefill(&job.prompt[reuse_pf..])?,
     };
     let t1 = std::time::Instant::now();
     if let Some(p) = &job.progress {
@@ -465,9 +476,11 @@ pub(crate) fn submit_ext(st: &AppState, prompt: Vec<u32>, params: SamplerParams,
                          constraint: Option<crate::constrain::Constraint>, n_probs: usize)
           -> Result<(tmpsc::UnboundedReceiver<Result<u32, String>>, StatsSlot, ProbsSlot), Response> {
     let (tx, rx) = tmpsc::unbounded_channel();
-    let turn_start = st.tok.token_id("<|im_start|>").and_then(|im| prompt.iter().rposition(|&t| t == im));
+    let im = st.tok.token_id("<|im_start|>");
+    let turn_start = im.and_then(|im| prompt.iter().rposition(|&t| t == im));
+    let prev_turn_start = im.and_then(|im| turn_start.and_then(|ts| prompt[..ts].iter().rposition(|&t| t == im)));
     let stats: StatsSlot = Default::default();
-    let job = Job { prompt, params, max_tokens, stop_ids: st.eos_ids.clone(), turn_start, out: tx, stats: stats.clone(),
+    let job = Job { prompt, params, max_tokens, stop_ids: st.eos_ids.clone(), turn_start, prev_turn_start, out: tx, stats: stats.clone(),
                     constraint: std::sync::Mutex::new(constraint), n_probs, probs: Default::default(), progress: None };
     let probs = job.probs.clone();
     st.jobs.lock().unwrap().send(job).map_err(|_| err(StatusCode::SERVICE_UNAVAILABLE, "engine worker stopped"))?;
@@ -793,7 +806,7 @@ mod tests {
         let mut b = Count { toks: vec![], vocab: 100 };
         let greedy = SamplerParams { temperature: 0.0, ..Default::default() };
         let (tx, mut rx) = tmpsc::unbounded_channel();
-        let job = Job { prompt: vec![1, 2, 3], params: greedy.clone(), max_tokens: 10, stop_ids: vec![7], turn_start: None, out: tx, stats: Default::default(), constraint: Default::default(), n_probs: 0, probs: Default::default(), progress: None };
+        let job = Job { prompt: vec![1, 2, 3], params: greedy.clone(), max_tokens: 10, stop_ids: vec![7], turn_start: None, prev_turn_start: None, out: tx, stats: Default::default(), constraint: Default::default(), n_probs: 0, probs: Default::default(), progress: None };
         let s = run_job(&mut b, &job).unwrap();
         let mut got = vec![];
         while let Ok(Ok(t)) = rx.try_recv() {
@@ -803,7 +816,7 @@ mod tests {
         assert_eq!(s.reused_tokens, 0);
         // Next prompt extends what was consumed (1,2,3 + generated 4,5,6 stepped): reuse it.
         let (tx, _rx) = tmpsc::unbounded_channel();
-        let job = Job { prompt: vec![1, 2, 3, 4, 5, 6, 50], params: greedy, max_tokens: 2, stop_ids: vec![], turn_start: None, out: tx, stats: Default::default(), constraint: Default::default(), n_probs: 0, probs: Default::default(), progress: None };
+        let job = Job { prompt: vec![1, 2, 3, 4, 5, 6, 50], params: greedy, max_tokens: 2, stop_ids: vec![], turn_start: None, prev_turn_start: None, out: tx, stats: Default::default(), constraint: Default::default(), n_probs: 0, probs: Default::default(), progress: None };
         let s = run_job(&mut b, &job).unwrap();
         assert_eq!(s.reused_tokens, 6);
     }

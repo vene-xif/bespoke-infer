@@ -165,6 +165,7 @@ pub fn run(backend: &mut dyn Backend, info: &[(String, String)], ctx: usize, eos
         let stats = Arc::new(Mutex::new(None));
         let probs: Arc<Mutex<Vec<Vec<(u32, f32)>>>> = Default::default();
         let turn_start = turn_start_id.and_then(|im| ids.iter().rposition(|&t| t == im));
+        let prev_turn_start = turn_start_id.and_then(|im| turn_start.and_then(|ts| ids[..ts].iter().rposition(|&t| t == im)));
         let n_prompt = ids.len();
         let job = Job {
             prompt: ids,
@@ -172,6 +173,7 @@ pub fn run(backend: &mut dyn Backend, info: &[(String, String)], ctx: usize, eos
             max_tokens: max_new,
             stop_ids: eos_ids.clone(),
             turn_start,
+            prev_turn_start,
             out: ttx,
             stats: stats.clone(),
             constraint: Default::default(),

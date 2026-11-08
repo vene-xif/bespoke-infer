@@ -82,7 +82,9 @@ def run(a):
             continue
         rec = {"case": c["name"], "kind": c["kind"], "depth": c["depth"], "url": a.url, "time": time.time()}
         if c["kind"] == "append":
-            chat(a.url, c["messages"][:-1] + [{"role": "user", "content": "Reply OK."}], 8)  # warm the base
+            # The conversation so far, as an agent loop would have sent it: the base turn alone (its reply is then
+            # replaced by the fixed assistant message in the measured request, as clients re-send history).
+            chat(a.url, c["messages"][:1], 8)
         r = chat(a.url, c["messages"], a.max_tokens)
         rec.update(r)
         rec["prefill_tok_s"] = rate(r["prompt_n"], r["prompt_ms"])
