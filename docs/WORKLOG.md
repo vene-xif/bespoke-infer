@@ -133,3 +133,24 @@ Entry template:
   caller — a raw /proc loop over ssh killed its own shell once), `scratch/pyenv` (Python with `tokenizers`).
 - State: Strata runtime instance stopped; Bespoke HTTP server running on 8095.
 - Next: 1.6 end-to-end validation (Pi, a third-party agent, the Strata app GUI).
+
+## 1.6 · End-to-end validation · 2026-11-08
+- Done: Pi 1.5.0 installed on cherry in the scratchpad (`npm install --prefix`, config via `PI_CODING_AGENT_DIR`),
+  runner `scratchpad/pi_task.sh` (Pi `--print` needs `< /dev/null`); bug fix found by Pi: string tool-call
+  arguments parsed before templating (commit "Serve: parse string tool-call arguments"); matrix check added (32/32).
+  OpenAI Python SDK check (VENE `scratch/pyenv` now has `openai` too). Client table in `docs/MVP.md`.
+- Measured:
+  - Pi generic compat: bug-fix task passed, 23 s. Pi llama compat + thinking high: fix + new function + tests,
+    69 s, ~12 turns reusing 92–98 % of each prompt. Pi's `isContextOverflow` accepts Bespoke's overflow error.
+  - OpenAI SDK: developer role, strict tool, streamed tool calls, `reasoning_effort: low`, cached tokens on turn 2.
+  - W1 (owner's harness, 4 × 7.3–8.8k prompts, 5,000 tokens): decode 57.7 / 55.0 / 76.3 / 64.5 t/s (mean ~63.4,
+    was ~61.2); prefill 985–1,067 t/s on the first (cold) read of the new barbara n-gram copy; with the rows
+    cached, 1,167–1,192 t/s (was ~1,127): gather 48–56 ms (was ~130 ms). Results `scratch/w1-mvp.jsonl`.
+  - Speculative identity: `gpu-spec-eval --case wiki2_r0 --prompt 512 --n 256 --pmin 0` k=1: 256/256 identical
+    (1.21×), k=2: 256/256 (1.28×).
+- Not done: clicking through the Strata app GUI (needs the owner's app session); the Control runtime path behind
+  its Load button is verified (1.5).
+- Learned: `pkill -f <pattern>` from a shell whose own command line contains the pattern kills that shell (it
+  happened again on cherry, exit 144): use script files (`scratchpad/pi_task.sh`, VENE `scratch/kill_matching.sh`).
+- State: Bespoke HTTP server running on VENE 8095 (barbara paths, ctx 65536).
+- Next: Phase 2 (2.1 depth sweep benchmark).

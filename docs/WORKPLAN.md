@@ -102,7 +102,7 @@ Scope and gap list: `docs/MVP.md`. Order chosen so quick wins land first and eac
   <hits> <lookups> <ram_blobs> <file_blobs> <file_mb> <prompt_read> <offloaded>`, `ERR <msg>`; control lines `STOP`
   (mid-request), `QUIT`, `VRAM [reserve_mib]`, `SAVE/RESTORE <path>` (only with `--slot-save-path`). Batch commands
   (`BCO`, `BSTOP`, `BYIELD`) only with `--batch`: not supported.
-- [ ] **1.6 End-to-end validation.** Pi (coding session with tools, thinking levels, long prompt,
+- [x] **1.6 End-to-end validation.** (Strata app GUI click-through left for the owner)** Pi (coding session with tools, thinking levels, long prompt,
   compaction after overflow, classify), a third-party OpenAI coding agent, Strata's app (chat,
   agent with approvals, monitor). Regression: spec bit-identity check, W1 rerun (no speed loss).
   Write a client compatibility section in `docs/MVP.md`.

@@ -3,10 +3,18 @@
 > Live state of Bespoke development (DESIGN §9a). Updated and pushed at every meaningful step. History lives in git
 > and in module LOG.md files; this file shows only the current state.
 
-**Updated:** 2026-11-08
+**Updated:** 2026-11-08 (MVP serving done)
 
 ## Now
 
+- **MVP serving done (WORKPLAN Phase 1, 2026-11-08).** `bespoke serve` now handles: thinking controls from every
+  client dialect, developer role, text-only refusal, Pi-recognisable context overflow, cached-token usage, a
+  multi-conversation prompt cache (alternating ~6.5k-token conversations: 5 s → 0.7 s per turn), constrained decoding
+  (`response_format`, `tool_choice` via llguidance; ~0 speed cost), llama.cpp endpoints (`/props`, `/tokenize`,
+  `/apply-template`, `/completion` + `n_probs`). Validated with Pi (real coding tasks), the OpenAI SDK, and Strata's
+  server + Control (Bespoke runs as a Strata engine: `strata-bespoke-flashnext.json`). W1 after the changes: decode
+  mean ~63 t/s, prefill ~1,180 t/s with warm n-gram rows; speculative output still bit-identical. **For you:** load
+  "bespoke-flashnext" in the Strata app once to confirm the GUI path. Client table: `docs/MVP.md`.
 - **Work order: `docs/WORKPLAN.md`** (Phase 0 housekeeping → Phase 1 MVP serving → Phase 2 speed → Phase 3 quant
   kit). Step-by-step handoff log: `docs/WORKLOG.md`. MVP scope and client audit: `docs/MVP.md`. Pinned design
   decisions from the 2026-11-07/08 brainstorm: `docs/research/2026-11-08-plan-so-far.md`.
