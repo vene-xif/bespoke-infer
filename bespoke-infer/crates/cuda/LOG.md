@@ -652,3 +652,34 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
 - **Result:** ~52 KB/token (6.4k tokens: 325 MiB); export ~115 ms, import ~150 ms (pageable copies). Serve LOG L-006.
 - **Verdict:** ADOPTED. Reopen: pinned staging or async copies if save/load time matters at 32k+ contexts
   (~1.7 GB, ~0.6 s each way at current rates).
+
+## L-041 · Expert cache in chunks: long prefills and KV growth borrow VRAM
+
+- **Date:** 2026-11-08
+- **Why (depth sweep, WORKPLAN 2.1):** a 16k prompt ran as 8 passes of 2,140 tokens (735 t/s): after KV growth only
+  ~2k tokens of activations fit beside the expert cache, and every pass re-streams the non-resident experts (~1 s).
+  A 32k prompt failed: KV doubling to 64k cells had no VRAM.
+- **Change:** the base pool is allocated in chunks of 128 slots (`BESPOKE_CACHE_CHUNK`). `release_chunks` frees the
+  chunks with the lowest resident score (residents evicted, scores kept in the history); `restore_chunks`
+  re-allocates them (empty) while a margin stays free. Prefill borrows chunks for passes up to 16,384 tokens (floor
+  half the base slots; `BESPOKE_PF_BORROW=0` off) and restores them after (1.5 GB margin); `ensure_kv` releases
+  chunks when the new KV buffers don't fit (floor a quarter). Measured activation memory (`BESPOKE_PF_MEM`, pool
+  off, 8k prompt): ~300 MB + ~59 KB per token; the prefill expert pool's reserve is now 320 MB + 64 KB per token (the
+  old 450 MB + 16 KB per token ran a 16k pass out of memory).
+- **Result (`tools/depth_sweep.py`, ctx 98304):** 8k 1,075–1,087 t/s, 16k 1,065–1,125 (was 735), 32k 1,033–1,049
+  (was OOM), 60k 1,020–1,026. Same manifest on Strata (gsq-iq3s, official model): 8k 762/1,479, 16k 1,040/2,040,
+  32k 1,106/1,427, 60k 1,393/1,983 (first number cold).
+- **Verdict:** ADOPTED.
+
+## L-042 · Prefill MoE combine touches only each chunk's rows
+
+- **Date:** 2026-11-08
+- **Why:** nsys on a 16k prefill (`BESPOKE_CUPROF_PREFILL=16000`, nsys `--capture-range=cudaProfilerApi
+  --capture-range-end=stop-shutdown`): 12.07 s of kernels; `moe_combine_chunk` 1.78 s (14.8 %): each expert chunk
+  scanned all T tokens × k ranks. Others: exl3_gemm2 1.79 s, attn_rows3 1.77 s, exl3_gemm2_grouped 1.44 s,
+  dense_gemm3 1.09 s, rot_rows_in_g 0.78 s, gdn_seq2 0.65 s, rot_rows_out_g 0.51 s, rot_rows_out/in 0.53 s.
+- **Change:** `moe_combine_csr`: per chunk, its rows grouped by token in ascending rank (CSR built with the chunk plan,
+  in the per-layer metadata upload); same summation order, so bit-identical. `BESPOKE_PF_COMBINE=scan` keeps the old.
+- **Result (16k prompt, greedy, 64 tokens):** identical output; MoE phase 5,664 → 4,413 ms; prefill 1,161 →
+  1,268 t/s.
+- **Verdict:** ADOPTED.

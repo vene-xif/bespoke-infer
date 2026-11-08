@@ -171,3 +171,9 @@ Entry template:
 - Fix in progress (cuda LOG L-041): expert cache base pool split into 128-slot chunks; a long prefill releases the
   coldest chunks (floor: half the base slots) for passes up to 16,384 tokens; KV growth releases chunks instead of
   failing (floor: a quarter); released chunks come back empty after the prefill while 1.5 GB stays free.
+- 2.1 update (2026-11-08): chunked cache (L-041) fixed the depth failures; combine fix (L-042) +9 % at 16k. Tools:
+  `BESPOKE_PF_MEM=1` (pass memory peaks), `BESPOKE_CUPROF_PREFILL=N` + nsys (one prefill's kernels; stats via
+  `nsys stats --report cuda_gpu_kern_sum --format csv`), `scratch/greedy16k.py` (greedy bit-identity on a 16k prompt).
+  Server: second checkpoint at the last user turn; depth_sweep append cases now warm with the base turn only (the
+  earlier warm-up with a different last message couldn't be reused by either engine; Strata's append numbers need a
+  rerun with the new warm-up). Strata's own config needs ~13 min to start (FUSE reads).
