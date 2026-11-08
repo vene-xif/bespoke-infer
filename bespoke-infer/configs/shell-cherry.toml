@@ -1,0 +1,15 @@
+# bespoke-shell config for cherry (WORKPLAN S.5). Run: target/release/bespoke-shell bespoke-infer/configs/shell-cherry.toml
+# Paths are relative to this file's directory unless absolute.
+
+[shell]
+host = "0.0.0.0"
+port = 8088
+log_dir = "/mnt/off/bespoke/shell-logs"
+default_effort = "medium"
+# api_keys = ["..."]
+
+[[core]]
+name = "qwen3.5-0.8b-skeleton"
+command = ["../../target/release/skeleton-qwen35-vulkan", "serve", "--model", "/mnt/off/kvpage/models/Qwen3.5-0.8B",
+           "--ctx", "65536", "--addr", "127.0.0.1:{port}", "--name", "{name}"]
+port = 8090

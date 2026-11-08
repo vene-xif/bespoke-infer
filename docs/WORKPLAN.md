@@ -203,7 +203,7 @@ quant kit) continue only as unattended long jobs until the port.
   % of roofline); machine profile tool (measured GPU / PCIe / CPU bandwidth and compute, device facts →
   `machines/<name>.toml`); decisions sheet template (`decisions.toml`, defaults: quality-first, Q4-class weights, 64k
   context, Q8 KV); pinned Pi gate (pinned Pi version, fixed multi-turn tool task, pass criteria, runner script).
-- [ ] **S.5 Shell v0** speaking to the skeleton core; then Sage as the second core (MoE + expert offload).
+- [x] **S.5 Shell v0** speaking to the skeleton core; then Sage as the second core (MoE + expert offload).
 
 ## Phase C: cherry MVP (owner, 2026-11-08; details docs/MVP.md "Cherry")
 

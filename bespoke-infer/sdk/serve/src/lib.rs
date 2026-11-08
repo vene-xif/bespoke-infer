@@ -2,7 +2,8 @@
 //! out; `prefill` defaults to looping `step`) and calls [`run`]. This crate serves:
 //!
 //! - `POST /v1/chat/completions`: the canonical strict OpenAI subset (the shell normalises client dialects). Streaming
-//!   and not; `reasoning_content` and `tool_calls` parsed from the output; thinking via `chat_template_kwargs`.
+//!   and not; `reasoning_content` and `tool_calls` parsed from the output; thinking via canonical `reasoning_effort`
+//!   (`none` | `low` | `medium` | `high`, default medium) → template kwargs `enable_thinking` + `reasoning_effort`.
 //!   Requests needing a capability the core lacks are rejected (400), never emulated.
 //! - `GET /health` (`loading` with stage + progress / `ready` / `failed`), `GET /capabilities`, `GET /metrics`,
 //!   `GET /v1/models`.
@@ -56,8 +57,8 @@ pub struct Info {
     /// HF model directory (tokenizer.json, chat template).
     pub model_dir: PathBuf,
     pub ctx: usize,
-    /// Thinking when the request doesn't say (`chat_template_kwargs.enable_thinking`).
-    pub default_thinking: bool,
+    /// Reasoning effort when the request doesn't say (owner: medium).
+    pub default_effort: String,
     /// Token strings that end generation (e.g. `<|im_end|>`).
     pub stop_tokens: Vec<String>,
     /// Sampler defaults (the model's generation config).
@@ -352,8 +353,17 @@ async fn chat(State(st): State<Arc<AppState>>, Json(req): Json<Value>) -> Respon
     };
     let tools = req.get("tools").filter(|t| t.as_array().is_some_and(|a| !a.is_empty())).cloned();
     let tools = if req.get("tool_choice").and_then(Value::as_str) == Some("none") { None } else { tools };
+    // Canonical thinking control: reasoning_effort (the shell maps every client dialect onto it). Template kwargs:
+    // enable_thinking = effort != none, plus the level for templates that use one. Explicit chat_template_kwargs win.
+    let effort = req.get("reasoning_effort").and_then(Value::as_str).unwrap_or(&st.info.default_effort).to_owned();
+    if !matches!(effort.as_str(), "none" | "low" | "medium" | "high") {
+        return err(StatusCode::BAD_REQUEST, format!("reasoning_effort must be none, low, medium or high (got {effort:?})"));
+    }
     let mut kwargs: Map<String, Value> = req.get("chat_template_kwargs").and_then(Value::as_object).cloned().unwrap_or_default();
-    kwargs.entry("enable_thinking").or_insert(Value::Bool(st.info.default_thinking));
+    kwargs.entry("enable_thinking").or_insert(Value::Bool(effort != "none"));
+    if effort != "none" {
+        kwargs.entry("reasoning_effort").or_insert(Value::String(effort));
+    }
     let prompt_text = match st.tpl.render(&messages, tools.as_ref(), true, &kwargs) {
         Ok(p) => p,
         Err(e) => return err(StatusCode::BAD_REQUEST, format!("{e:#}")),

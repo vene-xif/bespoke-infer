@@ -84,8 +84,9 @@ enum Cmd {
         /// Name clients use for this core.
         #[arg(long, default_value = "qwen3.5-0.8b-skeleton")]
         name: String,
-        #[arg(long)]
-        thinking: bool,
+        /// Default reasoning effort (none | low | medium | high).
+        #[arg(long, default_value = "medium")]
+        effort: String,
     },
     /// Check tokenizer / template against `prompts.json` + the reference set, and greedy continuations.
     CheckGreedy {
@@ -144,12 +145,12 @@ impl bespoke_sdk_serve::Engine for CoreEngine {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    if let Cmd::Serve { model, addr, ctx, name, thinking } = cli.cmd {
+    if let Cmd::Serve { model, addr, ctx, name, effort } = cli.cmd {
         let info = bespoke_sdk_serve::Info {
             model: name,
             model_dir: model.clone(),
             ctx,
-            default_thinking: thinking,
+            default_effort: effort,
             stop_tokens: vec!["<|im_end|>".into(), "<|endoftext|>".into()],
             sampler: bespoke_sdk_sample::SamplerParams::default(),
             extra: json!({"core": "skeleton-qwen35-vulkan"}),

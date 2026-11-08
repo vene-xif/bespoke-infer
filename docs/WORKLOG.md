@@ -384,3 +384,27 @@ Entry template:
   encode 1 h 56 min at ~145 s/layer), KL with the tier (cap 1, 4 cases): **0.0815, top-1 0.9292** vs no tier 0.0784 /
   0.9285 (+0.0031 KL, top-1 unchanged). Layers 0–11 only gave 0.0799. Owner considered a cost of this size acceptable.
 - Next for 3.6b (when VENE work resumes): RAM (don't pin tier experts in the EXL3 store), then the serving A/B.
+
+## Shell v0 (S.5) · 2026-11-08
+- New crate `bespoke-infer/shell` (binary `bespoke-shell <config.toml>`): TOML config (`[shell]` host / port / api_keys /
+  log_dir / default_effort; `[[core]]` name / command with `{port}` `{name}` / port / env / load_timeout_s; paths
+  relative to the config file); core lifecycle (start on first request, one at a time, `/health` polling with load
+  stage, SIGTERM → 20 s → SIGKILL on switch / unload, read lease per request so switches wait for in-flight work,
+  no auto-restart, failed state recorded); dialect normalisation to canonical `reasoning_effort` (Qwen flag,
+  template kwargs, OpenAI effort, OpenRouter `reasoning`, Anthropic `thinking`; `developer` → `system`;
+  `max_completion_tokens` → `max_tokens`; unit tests); `/v1/chat/completions` proxied byte for byte (SSE passthrough;
+  client disconnect closes the core connection → core cancels); `/v1/models`, `/health`; admin API
+  (`GET /admin/cores`, `POST /admin/cores/{name}/load|unload`, `GET /admin/cores/{name}/health`, `GET /admin/metrics`);
+  request log `log_dir/requests.jsonl` (dialect fields rewritten, status, wait / total ms, completed, usage, timings,
+  finish) and per-core output logs `log_dir/core-<name>.log`. Graceful shutdown stops the active core; cores get
+  `PR_SET_PDEATHSIG=SIGTERM`, so even a SIGKILLed shell leaves no orphaned engine (tested).
+- Core side: canonical `reasoning_effort` (none / low / medium / high, default medium per owner) → template kwargs
+  `enable_thinking` + `reasoning_effort`; `skeleton-qwen35-vulkan serve --effort`.
+- Config: `bespoke-infer/configs/shell-cherry.toml` (port 8088, core on 8090, ctx 65536, logs /mnt/off/bespoke/shell-logs).
+- Verified on cherry: lazy start 2.9 s incl. load; dialects mapped (log shows which); default effort medium turns
+  thinking on; streaming + cancellation through the shell (core counts the cancel, log `completed: false`); admin
+  load / unload; SIGTERM and SIGKILL of the shell both leave 0 core processes. **Pi through the shell: task passed in
+  6.4 s** (2 requests; turn 2 reused 1,724 / 1,765 tokens).
+  Run: `target/release/bespoke-shell bespoke-infer/configs/shell-cherry.toml`; Pi: baseUrl `http://127.0.0.1:8088/v1`.
+- v1 list: web UI, cache tiers (blob export / import), llama.cpp extras, traffic recording, bundles (manifest instead
+  of a command line), config-driven residency.
