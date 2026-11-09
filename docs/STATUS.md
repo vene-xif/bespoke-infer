@@ -3,9 +3,15 @@
 > Live state of Bespoke development (DESIGN §9a). Updated and pushed at every meaningful step. History lives in git
 > and in module LOG.md files; this file shows only the current state.
 
-**Updated:** 2026-11-08 (MVP serving done)
+**Updated:** 2026-11-09 (step 0: VENE engine runs as a core behind the shell)
 
 ## Now
+
+- **Step 0 done (2026-11-09):** Flash Next on VENE now runs as core `vene-flashnext-cuda` behind the shell
+  (`bespoke-infer/tools/vene-shell.sh start`, http://192.168.1.2:8095, web UI there too). Verified: logits
+  byte-identical to the old engine, speculative output identical, API matrix all pass, W1 unchanged (prefill
+  1,318–1,444 t/s, decode 54–62 t/s), Pi works, prompt cache works. Working through WORKPLAN steps 1–8 next
+  (simulator first).
 
 - **Prefill progress (2026-11-08/09 night):** tiled tensor-core prefill attention (cuda LOG L-052: attention 2.2×
   faster, better KL) and warp-shuffle rotations (L-048): **8k prefill ~1,640 t/s** (was ~1,500 measured the same

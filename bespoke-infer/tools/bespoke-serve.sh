@@ -38,15 +38,15 @@ ADDR=${BESPOKE_HOST:-0.0.0.0}:${BESPOKE_PORT:-8091}
 CTX=${BESPOKE_CTX:-65536}
 MAXT=${BESPOKE_MAX_TOKENS:-65536}
 THINK=${BESPOKE_THINKING:-true}
-BIN=$DIR/target/release/bespoke
+# cuda = the VENE core binary (cores/vene-flashnext-cuda); on VENE prefer tools/vene-shell.sh (shell + core).
 case "$ENGINE" in
-  vulkan) SUB=vk-serve; FEAT=vulkan ;;
-  cuda) SUB=serve; FEAT=cuda ;;
+  vulkan) BIN=$DIR/target/release/bespoke; SUB=vk-serve; BUILD="-p bespoke --features vulkan" ;;
+  cuda) BIN=$DIR/target/release/vene-flashnext-cuda; SUB=serve; BUILD="-p vene-flashnext-cuda" ;;
   *) echo "BESPOKE_ENGINE must be vulkan or cuda" >&2; exit 1 ;;
 esac
 if ! "$BIN" --help 2>/dev/null | grep -q " $SUB "; then
-  echo "building bespoke ($FEAT) ..."
-  (cd "$DIR" && cargo build --release -p bespoke --features "$FEAT")
+  echo "building $(basename "$BIN") ..."
+  (cd "$DIR" && cargo build --release $BUILD)
 fi
 echo "starting $NAME: engine $ENGINE, ctx $CTX, max reply $MAXT, on $ADDR (loading can take minutes) ..."
 if [ "$ENGINE" = vulkan ]; then

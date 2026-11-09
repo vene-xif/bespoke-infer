@@ -185,6 +185,10 @@ Pinned in a top-down design conversation with the owner. Specifics (contract det
   `vene-flashnext-cuda`, `cherry-sage-vulkan`), `bespoke-infer/tools/` (quant kit, oracle / eval tools),
   `docs/techniques/` (technique library by category), `docs/recipe/` (playbook). Cores live in the same repo /
   workspace (SDK via path deps); a bundle pins the source commit it was built from.
+  **State 2026-11-09:** shell, `sdk/serve` (+ sample, tokenize), `cores/skeleton-qwen35-vulkan`, and
+  `cores/vene-flashnext-cuda` (engine library in `engine/`, binary with serve + CUDA dev commands) exist. Shared
+  libraries `crates/{exl3,model,oracle,quant,cpu,vulkan}` stay under `crates/` until a second core needs them; the
+  `bespoke` CLI (`crates/cli`) keeps oracle / eval / reference / Vulkan / text commands.
 
 #### 1b.3 Skeleton core (owner, 2026-11-08)
 

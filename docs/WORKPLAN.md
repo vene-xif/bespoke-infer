@@ -28,11 +28,11 @@ step by step), then the files listed under "Context".
 - `docs/research/2026-11-08-plan-so-far.md`: pinned design decisions for prefetch, drafter, quant
   kit, calibration, tiers (the source of truth for Phases 2–3).
 - `docs/research/2026-11-07-quant-prefetch-kv-roundup.md`: research behind it (sections 1–7).
-- `bespoke-infer/crates/cuda/LOG.md` (L-001..L-038): engine history and measurements.
+- `bespoke-infer/cores/vene-flashnext-cuda/engine/LOG.md` (L-001..L-056; was crates/cuda): engine history and measurements.
 - Build on VENE: `cd /mnt/chonker/projects/bespoke && source ~/.cargo/env && cargo build --release
-  -p bespoke --features cuda`. Canonical git: VENE `/mnt/chonker/projects/bespoke`; cherry
+  -p vene-flashnext-cuda -p bespoke-shell` (serve: `bespoke-infer/tools/vene-shell.sh start|stop|status`). Canonical git: VENE `/mnt/chonker/projects/bespoke`; cherry
   `/home/vene/Projects/Bespoke` is a working copy.
-- Serve scripts and bench inputs: `/mnt/chonker/bespoke-data/scratch/` (`veneserve2.sh`, `inputs/`,
+- Serve scripts and bench inputs: `/mnt/chonker/bespoke-data/scratch/` (`veneserve2.sh` retired → `bespoke-infer/tools/vene-shell.sh`, `inputs/`,
   xolotl corpus shim). Owner's W1–W5 harness: `vene:/mnt/chonker/projects/backends-ab`.
 - Copies of the model and n-gram table on native btrfs NVMe: `/mnt/barbara/bespoke/models/`.
   BF16 checkpoint downloading to `/mnt/barbara/bespoke/models/Qwen3.8-Flash-Next-bf16`
@@ -149,22 +149,23 @@ later work happens in the new shape. Mapping:
   `sdk/serve`, plus the contract endpoints from the lean v0 (`/health` with loading stage, `/capabilities`,
   `/metrics`, cancellation) and canonical `reasoning_effort`. The engine-facing trait is the old `Backend` (defaults
   for everything optional). Migrate the skeleton core to it. `crates/serve` is removed.
-- [ ] **P0.2 Core crate `cores/vene-flashnext-cuda`:** the engine library moves there (`crates/cuda` → `engine/`), and
+- [x] **P0.2 Core crate (done 2026-11-09, commit f141b69) `cores/vene-flashnext-cuda`:** the engine library moves there (`crates/cuda` → `engine/`), and
   the binary `vene-flashnext-cuda` takes the CUDA commands from the `bespoke` CLI (`serve` = the contract endpoint,
   `gpu-forward`, `gpu-spec-eval`, `gpu-depth`, `gpu-stats`, `gpu-mtp-eval`, `gpu-multi-bench`, `gpu-selftest`,
   `cuda-check`, `cuda-gemv-probe`, `cuda-handoff-probe`, `strata-engine`) with `GpuBackend`. The `bespoke` CLI keeps
   the oracle / reference / Vulkan / text commands.
-- [ ] **P0.3 Shell on VENE:** `bespoke-infer/configs/shell-vene.toml` (core `qwen3.8-flash-next`, ctx 65536, model +
+- [x] **P0.3 Shell on VENE (done 2026-11-09, commit 7d7da41):** `bespoke-infer/configs/shell-vene.toml` (core `qwen3.8-flash-next`, ctx 65536, model +
   n-gram on /mnt/barbara); `tools/veneserve` script → shell.
-- [ ] **P0.4 Verification:** identical KL (gpu-forward via the core), speculative identity, W1 through the shell vs
-  the last W1 numbers, `tools/serve_matrix.py` through the shell, Pi through the shell, prompt-cache test.
-- [ ] **P0.5 Docs:** HANDOFF / CLAUDE.md / DESIGN layout note, retire `veneserve2.sh`, recipe notes on porting.
+- [x] **P0.4 Verification (done 2026-11-09, WORKLOG "Step 0"):** identical KL (gpu-forward via the core), speculative identity, W1 through the shell vs
+  the last W1 numbers, `tools/serve_matrix.py` through the shell, Pi through the shell, prompt-cache test. All pass;
+  the shell needed pass-through for the llama.cpp extras / `/v1/completions` and context length in `/v1/models`.
+- [x] **P0.5 Docs (done 2026-11-09):** HANDOFF / CLAUDE.md / DESIGN layout note, retire `veneserve2.sh`, recipe notes on porting.
 Other crates (`exl3`, `model`, `oracle`, `quant`, `cpu`, `vulkan`) stay under `crates/` as shared libraries for now
 (documented); they move into `sdk/` when a second core needs them.
 
 ### Open problems, priority order (owner review, 2026-11-09) — supersedes the 2.1x ordering below
 
-0. **Port the VENE engine into the new shape first** (owner): Flash Next becomes a core behind the shell (DESIGN 1b),
+0. [x] **Port the VENE engine into the new shape first** (owner; done 2026-11-09, step 0 above): Flash Next becomes a core behind the shell (DESIGN 1b),
    reusing the SDK where it fits. Everything built on the old engine before that is more porting later, so speed
    work waits for the port.
 1. **Expert-placement simulator.** Replay recorded routing traces (`BESPOKE_ROUTE_TRACE`, `tools/route_stats.py`)

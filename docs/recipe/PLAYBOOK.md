@@ -106,3 +106,18 @@ first token, each also as % of the machine's measured roofline (step 0). Same co
 - Order that worked: reference set → token-by-token forward → KL → generate → serve → real client → batched prefill.
 - Copying generic, tested code from the old server into the SDK (sampler, tokenizer, output parser) was cheap.
 - Misleading numbers happen: a forward mode that computes all rows' logits is not prefill speed. Use the standard bench.
+
+## Porting an existing engine into a core (VENE Flash Next, 2026-11-09)
+
+- **Move, don't rewrite.** The engine library moved as a directory (`crates/cuda` → `cores/<core>/engine/`, only
+  path deps changed); the core binary took the engine's CLI commands with a mechanical split of the old CLI
+  (brace-, string- and paren-aware; first attempt mis-cut multi-line signatures). Engine code untouched = identity is
+  checkable.
+- **The SDK server takes the engine through the existing `Backend` trait** (optional features default to
+  unsupported); `contract::run` adds `/health` (loading stage), `/capabilities`, `/metrics`.
+- **Verification set, all must pass before speed work resumes:** logits byte-identical to the pre-port binary on the
+  KL cases (keep the old binary until this passes), speculative decode identical, request matrix through the shell,
+  owner's benchmark through the shell within noise, a real client (Pi), prompt-cache test.
+- **The shell must pass through every endpoint the old server offered** (llama.cpp extras, raw completions) and
+  report context length in `/v1/models`; the request matrix through the shell caught both gaps.
+- Retire old launch scripts by turning them into forwarders to the new launcher so old experiment scripts still run.

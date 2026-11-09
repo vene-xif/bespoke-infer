@@ -567,3 +567,32 @@ Entry template:
   0.68–0.82 before — the generated text changed with the prefill numerics, per-step cost did not).
 - Since the session start (W1 ~1,180 / ~63): prefill +18 % (L-048 rotations, L-052 tiled attention, L-056 RoPE table);
   decode unchanged per step (structural; owner's quant decision).
+
+## Step 0 · VENE engine ported into core/shell (P0.2–P0.5) · 2026-11-09
+- Done: P0.2 core crate `cores/vene-flashnext-cuda` (engine library moved from `crates/cuda` to `engine/`, binary
+  `vene-flashnext-cuda` with `serve` + all CUDA commands; commit f141b69). P0.3 `configs/shell-vene.toml` (shell
+  0.0.0.0:8095, core 127.0.0.1:8096, ctx 65536, `BESPOKE_MTP=1`, pcache dir on barbara) and `tools/vene-shell.sh
+  start|stop|status` (7d7da41). Shell gaps found by the matrix and fixed (cb55a83): pass-through of `/props`,
+  `/tokenize`, `/detokenize`, `/apply-template`, `/completion`, `/v1/completions` to the active core; `/v1/models`
+  reports `context_length` / `max_model_len` / `meta.n_ctx` from the core's cached `/capabilities`.
+- Measured (P0.4, all through the shell unless noted):
+  - `python3 bespoke-infer/tools/serve_matrix.py http://127.0.0.1:8095`: all passed (6 failed before the shell fix).
+  - W1 (`bench_ab.py http://127.0.0.1:8095 scratch/w1-shell.jsonl --limit 5000 --bias --warm`, results
+    `scratch/w1-shell.out`): prefill 1,444 / 1,318 / 1,409 / 1,391 t/s, decode 62.5 / 57.0 / 53.8 / 55.5 t/s — same as
+    the pre-port run (~1,395 / ~55.6).
+  - KL identity (shell stopped; `BESPOKE_MTP=0 … gpu-forward --cases agent_code_513,python_code_513,en_prose_129,
+    rust_code_257`, old `bespoke` vs new `vene-flashnext-cuda`, outputs `scratch/kl-port-*`): logits files
+    byte-identical; both KL 0.078369 vs BF16 refs, top-1 0.9285; new vs old KL 0.
+  - Speculative identity (`gpu-spec-eval --case agent_code_513`, both binaries): 256/256 identical, 90 rounds / 232
+    drafts / 168 accepted in both, 76.1 vs 76.0 t/s.
+  - Pi 1.5.0 on cherry (provider baseUrl `http://192.168.1.2:8095/v1`, "read hello.py and tell me what it prints"):
+    correct answer in 6.9 s, 2 requests (tool call, then answer reusing 1,745 cached tokens).
+  - Prompt cache (`tools/pcache_test.py http://localhost:8095 scratch/pc-corpus.txt 24000`): first turns 5.5 / 5.0 s,
+    later turns 0.58–0.66 s (cached 6.4–6.8k of 6.4–6.8k tokens), as before.
+- P0.5: HANDOFF (layout, build, serve, KL commands, current activity), DESIGN §1b.2 layout state, WORKPLAN, PLAYBOOK
+  "Porting an existing engine into a core". `bespoke-serve.sh` (cuda), `strata-engine.sh`, `run_gpu_forward.sh` now
+  call `vene-flashnext-cuda`; VENE `scratch/veneserve2.sh` forwards to `vene-shell.sh` (old one kept as
+  `veneserve2.sh.retired`); `kl_chain*.sh` use the new binary; the `bespoke` CLI on VENE rebuilt without CUDA commands.
+- Learned: moving the engine as a directory + mechanical CLI split kept identity trivially checkable (byte-identical
+  logits); the request matrix through the shell is the check that catches proxy gaps.
+- Next: WORKPLAN step 1, expert-placement simulator.

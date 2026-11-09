@@ -23,7 +23,7 @@ engine) by ≥ 20 % on every workload W1–W5 at equal or better KL**, with qual
 | `docs/MVP.md` | MVP serving scope, client audit (Pi, Strata app), compatibility table |
 | `docs/research/2026-11-08-plan-so-far.md` | design decisions pinned with the owner (prefetch, drafter, quant kit, tiers, calibration) |
 | `docs/research/2026-11-07-quant-prefetch-kv-roundup.md` | literature research behind those decisions |
-| `bespoke-infer/crates/*/LOG.md` | technical L-numbered entries per module (cuda L-001..L-047, serve L-001..L-009, cpu L-001, quant L-001..) |
+| `bespoke-infer/*/LOG.md` | technical L-numbered entries per module: VENE engine `cores/vene-flashnext-cuda/engine/LOG.md` (L-001..L-056), `sdk/serve/LOG.md` (L-001..L-010), `crates/cpu`, `crates/quant`, `shell/` |
 
 ## 3. Owner's rules (must follow)
 
@@ -45,12 +45,21 @@ engine) by ≥ 20 % on every workload W1–W5 at equal or better KL**, with qual
 - Canonical git: VENE `/mnt/chonker/projects/bespoke` (push from cherry with `git push -q origin main`; the VENE
   checkout updates in place — commit `Cargo.lock` with dependency changes or the push is rejected). Working copy on
   cherry: `/home/vene/Projects/Bespoke`. Commit trailer: `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
-- Build on VENE: `cd /mnt/chonker/projects/bespoke && source ~/.cargo/env && cargo build --release -p bespoke --features cuda`.
-  On cherry: `BESPOKE_SKIP_NVCC=1 cargo check -p bespoke --features cuda` type-checks CUDA code without nvcc;
-  `cargo test -p bespoke-serve`, `-p bespoke-cpu`, `cargo build --release -p bespoke-quant` work locally.
-- Serve on VENE: `BESPOKE_CTX=65536 bash /mnt/chonker/bespoke-data/scratch/veneserve2.sh start|stop` (port 8095,
-  model + n-gram from `/mnt/barbara/bespoke/models/`, prompt-cache spill `/mnt/barbara/bespoke/pcache`; env knobs pass
-  through). Log: `scratch/bserve.log`.
+- **Layout (since step 0, 2026-11-09; DESIGN §1b):** `bespoke-infer/shell/` (binary `bespoke-shell`: web UI, API,
+  core lifecycle), `sdk/` (serve = contract endpoint + server, sample, tokenize), `cores/vene-flashnext-cuda/` (the
+  VENE engine: library `engine/` = crate `bespoke-cuda`, binary `vene-flashnext-cuda` with `serve` and all CUDA
+  commands `gpu-forward`, `gpu-spec-eval`, `gpu-depth`, `gpu-stats`, `gpu-mtp-eval`, `gpu-multi-bench`,
+  `gpu-selftest`, `cuda-*`, `strata-engine`), `cores/skeleton-qwen35-vulkan/` (cherry). The `bespoke` CLI
+  (`crates/cli`) keeps oracle / reference / eval / Vulkan / text commands. `crates/{exl3,model,oracle,quant,cpu,vulkan}`
+  stay as shared libraries until a second core needs them.
+- Build on VENE: `cd /mnt/chonker/projects/bespoke && source ~/.cargo/env && cargo build --release -p vene-flashnext-cuda
+  -p bespoke-shell` (and `-p bespoke` for eval). On cherry: `BESPOKE_SKIP_NVCC=1 cargo check -p vene-flashnext-cuda`
+  type-checks CUDA code without nvcc; `cargo test -p bespoke-sdk-serve`, `-p bespoke-cpu` work locally.
+- Serve on VENE: `bespoke-infer/tools/vene-shell.sh start|stop|status` — builds, starts the shell on :8095 (config
+  `bespoke-infer/configs/shell-vene.toml`: core `qwen3.8-flash-next` on 127.0.0.1:8096, ctx 65536, `BESPOKE_MTP=1`,
+  prompt-cache spill `/mnt/barbara/bespoke/pcache`; engine env knobs go in the config's `env`) and loads the core
+  (~1 min). Logs: `/mnt/barbara/bespoke/shell-logs/` (`shell.log`, `core-qwen3.8-flash-next.log`, `requests.jsonl`).
+  `scratch/veneserve2.sh` is retired (forwards to vene-shell.sh).
 - Data on VENE: EXL3 quant `/mnt/barbara/bespoke/models/Qwen3.8-Flash-Next-exl3-3.68bpw_h6_ng8`; n-gram table
   `.../flash-next-ngram-bf16`; BF16 checkpoint `.../Qwen3.8-Flash-Next-bf16` (336 GB); KL references
   `/mnt/chonker/bespoke-data/refs/flash-next/` (reference logits, corpus, vocab); calibration text
@@ -60,7 +69,7 @@ engine) by ≥ 20 % on every workload W1–W5 at equal or better KL**, with qual
 - Benchmarks: owner's harness `vene:/mnt/chonker/projects/backends-ab` (`bench_ab.py` needs
   `PYTHONPATH=scratch/xolotl/tools`; W1 = `--limit 5000 --bias --warm`); `bespoke-infer/tools/depth_sweep.py`
   (manifest `scratch/inputs/depth-sweep.json`); `tools/serve_matrix.py` (32-check API matrix); KL:
-  `bespoke gpu-forward --cases ... --out DIR` then `bespoke eval kl --reference refs/flash-next/reference
+  `vene-flashnext-cuda gpu-forward --cases ... --out DIR` (shell stopped first) then `bespoke eval kl --reference refs/flash-next/reference
   --candidate DIR --inputs refs/flash-next/corpus/all-cases.json --vocab refs/flash-next/vocab.json`.
 - Strata baseline: official-model config `cd /mnt/chonker/projects/strata && .venv/bin/python -m serve.server
   --engine strata --config strata-gsq-iq3s-512k-plebf16-kvfp16-cc40.json --port 8642 --no-api-key` (~13 min to load).
@@ -85,13 +94,22 @@ engine) by ≥ 20 % on every workload W1–W5 at equal or better KL**, with qual
   prompt cache, llama.cpp endpoints, Strata-app parity via the Strata engine protocol (`bespoke strata-engine`).
 - **MVP on cherry: NOT done** (owner: cherry is in the MVP). Gaps in docs/MVP.md "Cherry": q8 KV (today f32!),
   verification (request matrix + Pi against `vk-serve`), multi-conversation prompt cache for the Vulkan backend, web UI.
-- **W1 (owner's harness):** decode ~63 t/s (Strata ~89), prefill ~1,180 t/s warm (Strata ~1,260).
+- **W1 (owner's harness, 2026-11-09 through the shell):** decode 54–62 t/s (Strata ~89), prefill 1,318–1,444 t/s
+  (Strata ~1,260 in our runs; 1,573–2,040 in Strata's own log, not reproduced).
 - **Depth sweep:** Bespoke prefill flat ~1,020–1,270 t/s from 8k to 60k; Strata 1,040–2,040. Decode at depth
   Bespoke 45–58, Strata 80–98.
 - **Decode is PCIe-bound** (verify misses saturate the link; prefetch can't help — cuda L-029). Drafter tricks
   (skip non-resident experts, longer drafts with confidence cut) measured and rejected for now (cuda L-043, WORKLOG 2.5).
 
 ## 6. What I'm doing right now, and why
+
+**Step 0 (port into core/shell) is done (2026-11-09).** Verified through the shell: serve_matrix all pass, W1 prefill
+1,318–1,444 / decode 54–62 t/s (same as before), gpu-forward logits byte-identical to the pre-port binary (KL 0),
+speculative 256/256 identical, Pi tool task, prompt cache 5 s → 0.6 s. Now on **WORKPLAN steps 1–8** (owner: up to
+step 8), starting with the expert-placement simulator. The text below (3.6b) is history; the CPU tier is re-planned as
+step 3 (Strata-style miss path).
+
+### Earlier activity (2026-11-08)
 
 **Activity: making the CPU expert tier pay (WORKPLAN 3.6b).** The idea (owner-approved design): experts that miss the
 GPU cache are computed on the CPU in a 4.5-bit format (Q4L) instead of being copied over PCIe, adding a second path
@@ -111,6 +129,10 @@ for misses (as Strata does). Status:
   VENE time). The chain uses the GPU at the end, so the Bespoke server on VENE stays stopped until "done".
 
 ## 7. Concrete next plans (in order)
+
+**Current order: WORKPLAN "Open problems, priority order" steps 1–8** (simulator, ncu counters, Strata-style CPU miss
+path, clean Q4L KL, prefill vs Strata on the same prompts, decode base step, W1 fixed costs, prefill pass-length
+dependence). The list below is the older plan, kept for its details.
 
 1. Read `scratch/kl-chain2.out` (100 % damping). Take the best damping (30 % so far) and encode **all 48 layers** of
    the 40 % tier with it (`bespoke-quant encode-q4l --gptq --damp 0.3 --stats /mnt/barbara/bespoke/stats/calib-v0h
@@ -147,7 +169,8 @@ for misses (as Strata does). Status:
   (server: also per-job prefill line), `BESPOKE_LAUNCH_TIME=1`; nsys with `--cuda-graph-trace=graph`; traces in
   /mnt/barbara/bespoke/prof; W1 scripts `scratch/w1_now.sh` (full) and `scratch/w1_pf.sh` / `w1_pf2.sh` (short /
   2 cases with pool lines; edit with a temp copy — sed -i fails on that ntfs mount).
-- **VENE:** idle; Bespoke server stopped; Strata inactive; GPU free. **cherry:** nothing running.
+- **VENE:** shell + core may be running (`vene-shell.sh status`); stop before GPU experiments. Strata inactive.
+  **cherry:** nothing running.
 - Uncommitted changes: none.
 
-_Last updated: 2026-11-09 ~02:00._
+_Last updated: 2026-11-09 (step 0 done)._
