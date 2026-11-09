@@ -3,9 +3,18 @@
 > Live state of Bespoke development (DESIGN §9a). Updated and pushed at every meaningful step. History lives in git
 > and in module LOG.md files; this file shows only the current state.
 
-**Updated:** 2026-11-09 (step 0: VENE engine runs as a core behind the shell)
+**Updated:** 2026-11-10 (WORKPLAN steps 0–8 worked through)
 
 ## Now
+
+- **Steps 0–8 (2026-11-09/10), summary:** W1 through the shell now: prefill mean 1,442 t/s (was ~1,395 yesterday
+  morning), decode 58.6 t/s overall (was ~56; single runs are noisy ±10 %). Strata baseline: prefill ~1,260 in W1,
+  1.4–2.0k on warm depth prompts; decode ~89. Adopted: cache decay 0.98 (L-058), CPU-tier empty-layer skip (L-059),
+  prefill split-K / gate+up fusion / chained rotations (L-061–L-063, 8k prefill −4–5 %), prefill independent of pass
+  length (L-064). Rejected with data: the Strata-style CPU miss path on VENE (L-060: a CPU expert costs 150–700 µs in
+  place vs ~107 µs PCIe), MTP-layer boost, many-block CPU handoff, huge pages for exports. Corrected: decode GEMVs are
+  not integer-decode bound (ncu). Open: Xid 31 bug with elastic slots + prefill pool + borrowing (L-057), per-request
+  fixed costs (step 7: export page faults, 7-token tail, import).
 
 - **Step 2 done (2026-11-09): GPU hardware counters (ncu) work on VENE without sudo** (owner approved the reboot).
 - **Step 1 done (2026-11-09): expert-placement simulator** (`bespoke-infer/tools/placement_sim.py`). Replays routing

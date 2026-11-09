@@ -103,6 +103,12 @@ engine) by ≥ 20 % on every workload W1–W5 at equal or better KL**, with qual
 
 ## 6. What I'm doing right now, and why
 
+**Steps 2–8 done or closed (2026-11-09/10):** counters (ncu works without sudo after a reboot), CPU miss path rejected
+for VENE (L-059/L-060), Q4L quality measured (step 4), prefill vs Strata measured + L-061–L-063, decode base step
+profiled (step 6), fixed costs measured (step 7, partly), prefill pass-length independence (L-064). W1 now prefill
+1,442 / decode 58.6 t/s. Next candidates: Xid 31 (L-057), step 7 remainder (buffer recycling, tail, import), fewer
+decode launches (step 6), exact single-pass prefill with checkpoints (L-055 reopened by L-064).
+
 **Step 1 (expert-placement simulator) is done (2026-11-09)**: `bespoke-infer/tools/placement_sim.py` (stats /
 calib / sweep; params `cores/vene-flashnext-cuda/sim-params.json`; traces and calibration runs in
 `/mnt/barbara/bespoke/sim/`). Decay default now 0.98 (cuda LOG L-058). Open bug: Xid 31 (cuda LOG L-057, WORKPLAN 1b).
