@@ -1046,6 +1046,13 @@ impl<'a> Engine<'a> {
                 t_moe += tm0.elapsed().as_secs_f64();
             }
         }
+        // The copy stream may still be filling pool slots: a layer waits for its copies only when it reads a pooled
+        // expert. The main stream waits for all of them before the pool is freed or borrowed slots return (a late
+        // copy into the freed pool was Xid 31 after elastic_grow trimmed the memory pool, cuda LOG L-057).
+        if pool_total > 0 {
+            let ev = self.copy.record_event(None)?;
+            s.wait(&ev)?;
+        }
         // Free the pool before the head (logits rows can be large); borrowed cache slots return empty.
         if !borrowed.is_empty() {
             s.synchronize()?;

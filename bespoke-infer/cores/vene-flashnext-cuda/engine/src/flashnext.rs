@@ -1147,6 +1147,8 @@ impl<'a> Engine<'a> {
         }
         let s = self.gpu.stream.clone();
         s.synchronize()?;
+        // No copy may still target memory freed into the pool before it is trimmed (unmapped).
+        self.copy.synchronize()?;
         unsafe {
             let mut pool: cudarc::driver::sys::CUmemoryPool = std::ptr::null_mut();
             let mut dev: cudarc::driver::sys::CUdevice = 0;
