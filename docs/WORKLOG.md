@@ -659,3 +659,14 @@ Entry template:
   ≈ +6 t/s at 83.5 GB RAM, and fast decay + CPU tier conflict (admission churn needs H2D copies).
 - Running at handoff: `sim/boost.sh` (MTP-layer boost 1 / 3 / 10 at decay 0.98, to recover the drafting loss).
 - Next: step 2 (ncu counters) once the GPU is idle.
+
+## Step 2 · GPU hardware counters on VENE · 2026-11-09 — staged, waiting for a reboot
+- ncu 2026.1.1 is installed (`/usr/local/cuda/bin/ncu`); the driver restricts counters to admins
+  (`RmProfilingAdminOnly: 1`). Staged `/etc/modprobe.d/nvidia-profiling.conf` (`options nvidia
+  NVreg_RestrictProfilingToAdminUsers=0`) and ran `update-initramfs -u` (the nvidia modules load from the initramfs).
+- Not applied: the modules are held by Xorg (desktop session on tty7), lact (power-limit daemon) and
+  nvidia-persistenced, so it needs a reboot or stopping the display server; the owner's Hermes agent runs in a tmux
+  session there (4 panes, 20 h – 2 days old). Asked the owner in STATUS to reboot when convenient.
+- After reboot: check `/proc/driver/nvidia/params` → `RmProfilingAdminOnly: 0`, `nvidia-smi` power limit 280 W,
+  stop llama-swap / ollama if they started, `ncu --target-processes all -c 1` smoke test on gpu-forward.
+- Next: step 3 (Strata-style CPU miss path), which doesn't need counters.

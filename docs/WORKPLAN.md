@@ -176,7 +176,7 @@ Other crates (`exl3`, `model`, `oracle`, `quant`, `cpu`, `vulkan`) stay under `c
 1b. [ ] **Bug: Xid 31 on a later prefill with elastic slots + prefill pool + borrowing** (found 2026-11-09 by a
    multi-case eval; engine LOG L-057, evidence and bisection there). Fix before more serving-path work; workaround
    `BESPOKE_ELASTIC=0` or one case per eval process.
-2. **Hardware counters on VENE** (owner permission 2026-11-09): enable non-admin profiling for ncu; prerequisite for
+2. [~] **Hardware counters on VENE** (staged 2026-11-09: modprobe option + initramfs; waits for a reboot — the owner's Hermes tmux sessions run there, STATUS) (owner permission 2026-11-09): enable non-admin profiling for ncu; prerequisite for
    kernel work (prefill GEMMs, decode GEMVs).
 3. **Strata-style CPU miss path, keeping our CPU-format (Q4L) copy:** the CPU as the main path for misses, every miss
    split between CPU and PCIe (`--pcie-frac`-like share), computed in parallel with the GPU without blocking; RAM plan
