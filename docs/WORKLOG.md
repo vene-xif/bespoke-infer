@@ -674,3 +674,12 @@ Entry template:
   sm__throughput…,dram__throughput… vene-flashnext-cuda cuda-handoff-probe` reports counters as user vene. The 280 W
   cap is reapplied by lactd (`/etc/lact/config.yaml`, briefly 350 W right after boot). Autostarted at boot and stopped
   again: Strata (user unit, was loading onto the GPU), llama-swap, ollama. dmesg clean (no Xid).
+
+## Step 3a/3b · CPU tier diagnosis and handoff fixes · 2026-11-09
+- See cuda LOG L-059: empty layers no longer round-trip through the CPU; handoff copies use many blocks (logits
+  byte-identical); in place, CPU experts cost 140–210 µs (1.3–1.5× the microbenchmark, DDR shared with PCIe staging
+  costs ~25 % at 1 row) vs ~107 µs per PCIe-staged miss.
+- Simulator with these measured CPU costs (`cpu_us` [145, 152, 180, 210, 230] µs): W1, decay 0.98, 12,000 Q4L experts,
+  balanced per-layer split, staged-only admission → 70.3 t/s vs 64.9 without the tier (+8 %); 17,000 → 64.2 (worse:
+  too many CPU-forced misses). The gain needs the balanced split (3c); the engine's fixed per-layer cap can't get it.
+- Running: `sim/cpu3c.sh` (timing after the many-block handoff).

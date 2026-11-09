@@ -939,3 +939,21 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   (sql 44.3–45.0 all arms; wiki2_r3 39.1–39.2; wiki2_r5 40.8–40.9). Boost REJECTED (stays opt-in, default off): the
   draft layer's experts displace main-layer ones one for one. Absolute times drift between sessions (sql at 0.98:
   43.1 earlier vs 44.3–45.0 now): compare interleaved arms only.
+
+## L-059 · CPU tier handoff: no round trip for empty layers, many-block copies (WORKPLAN 3a/3b)
+- **Diagnosis (3a, `/mnt/barbara/bespoke/sim/cpu3a`, greedy gpu-spec-eval, one case per process, tier v0g30-full):**
+  verify per round off / cap 1 / cap 2 / cap 4 / cap 4 dry (no compute, wrong output): wiki2_r5 31.8 / 34.5 / 30.5 /
+  31.6 / 32.4 ms, sql_code_1025 33.4 / 39.1 / 42.0 / 41.5 / 37.4 ms; drafting +1.5–3 ms with the tier, also dry.
+  64 % of posts carried 0 experts: `cpu_post` published every layer and `cpu_gather` waited for a CPU round trip
+  regardless; the handoff copies ran in one thread block (multi-row round trip ~55 µs, L-044).
+- **Change 1:** posts count first; 0 experts → no input copy, no sequence bump, the wait returns at once.
+  Result (`sim/cpu3b`): no empty posts left; dry overhead remains (+0.6–3.6 ms verify, +2 ms drafting).
+- **Change 2:** `cpu_copy_in` (≤ 64 blocks) before a one-thread `cpu_post*`; one-thread `cpu_wait` then `cpu_copy_out`
+  (≤ 96 blocks) replace the single-block `cpu_gather*` (removed). **Logits byte-identical** to the pre-L-059 binary
+  (gpu-forward with the tier, 4 cases, decay 0.997: KL 0, all files identical). Timing: `sim/cpu3c` (pending).
+- **Finding:** in place, a Q4L expert takes 140–157 µs (1 row) to ~210 µs (4 rows) — 1.3–1.5× the standalone
+  microbenchmark (91 µs; 116 µs while the engine decodes: DDR shared with PCIe staging, ~25 % at 1 row); input / output
+  copies ~1 µs. A PCIe-staged miss costs ~107 µs (simulator fit): a CPU-computed miss only pays where the CPU runs
+  in parallel with a GPU layer that has other work — i.e. a balanced per-layer split, not a fixed cap.
+- **KL note:** tier KL now 0.0927 (decay 0.997) / 0.0856 (0.98) on the 4 cases vs 0.0815 on 2026-11-08 with the same
+  tier: residency (and so which experts run in Q4L) changed with later engine changes — step 4 measures Q4L cleanly.
