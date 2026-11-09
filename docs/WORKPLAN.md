@@ -178,7 +178,7 @@ Other crates (`exl3`, `model`, `oracle`, `quant`, `cpu`, `vulkan`) stay under `c
    `BESPOKE_ELASTIC=0` or one case per eval process.
 2. [x] **Hardware counters on VENE** (done 2026-11-09: modprobe option + initramfs, reboot approved by the owner; ncu works without sudo, WORKLOG "Step 2") (owner permission 2026-11-09): enable non-admin profiling for ncu; prerequisite for
    kernel work (prefill GEMMs, decode GEMVs).
-3. **Strata-style CPU miss path, keeping our CPU-format (Q4L) copy:** the CPU as the main path for misses, every miss
+3. [x] **Strata-style CPU miss path** — REJECTED for VENE now (2026-11-09, cuda LOG L-059 / L-060; reopen conditions there). Original item: **CPU miss path, keeping our CPU-format (Q4L) copy:** the CPU as the main path for misses, every miss
    split between CPU and PCIe (`--pcie-frac`-like share), computed in parallel with the GPU without blocking; RAM plan
    without double copies (experts in the CPU tier aren't also pinned as EXL3); sized with (1).
    **Plan (2026-11-09, from the simulator):** the existing tier (cuda L-046: phase-2 experts posted to spinning CPU
@@ -186,13 +186,13 @@ Other crates (`exl3`, `model`, `oracle`, `quant`, `cpu`, `vulkan`) stay under `c
    the CPU worked ~65 µs per post. Simulator (W1 trace, decay 0.98, CPU costs from microbenchmarks = upper bound):
    12,000 Q4L experts, per-layer balanced split, **only staged experts admitted** (CPU-computed ones would need serial
    H2D copies) → 72 t/s vs 65 without the tier; a fixed Strata-like 35 % PCIe share is worse than balanced.
-   - [ ] 3a Diagnose the 10 ms: greedy deterministic A/B (one case per process; tier off / on, cap 1 / 2 / 4) with
+   - [x] 3a Diagnose the 10 ms (L-059: empty posts, in-place CPU cost 150–700 µs): greedy deterministic A/B (one case per process; tier off / on, cap 1 / 2 / 4) with
      `BESPOKE_CPU_STATS=1` + per-layer gather-wait timing; DDR contention microbench (CPU expert kernel while H2D
      copies run).
-   - [ ] 3b Fix what 3a finds (expected: GPU waiting on late CPU results, worker spin vs the host thread, DDR).
-   - [ ] 3c Balanced per-layer split (CPU takes misses while its estimated time ≤ the PCIe/GPU path) and
+   - [x] 3b Fix what 3a finds (empty-layer skip kept; many-block handoff reverted) (expected: GPU waiting on late CPU results, worker spin vs the host thread, DDR).
+   - [x] 3c Balanced per-layer split (L-060, opt-in, REJECTED: no gain) (CPU takes misses while its estimated time ≤ the PCIe/GPU path) and
      staged-only admission; ledger toggles.
-   - [ ] 3d Calibrate the simulator's CPU costs from 3a–3c, size the tier (RAM: 51 GB EXL3 + Q4L ≤ ~35 GB), held-out
+   - [-] 3d (dropped with 3c's result) Calibrate the simulator's CPU costs from 3a–3c, size the tier (RAM: 51 GB EXL3 + Q4L ≤ ~35 GB), held-out
      deterministic A/B, then W1.
 4. **Q4L quality, clean:** full-model KL with Q4L replacing EXL3 for every expert (f32 and int8 activations) — the
    current +0.003 is diluted (~3–4 % of expert computations).

@@ -683,3 +683,13 @@ Entry template:
   balanced per-layer split, staged-only admission → 70.3 t/s vs 64.9 without the tier (+8 %); 17,000 → 64.2 (worse:
   too many CPU-forced misses). The gain needs the balanced split (3c); the engine's fixed per-layer cap can't get it.
 - Running: `sim/cpu3c.sh` (timing after the many-block handoff).
+
+## Step 3 · Strata-style CPU miss path · 2026-11-09 — REJECTED for VENE now (cuda LOG L-059 / L-060)
+- Kept: the empty-layer skip (no CPU round trip for layers without CPU-tier experts; 64 % of posts were empty).
+- Tried and reverted: many-block handoff copies (byte-identical, slower). Tried, kept opt-in, rejected: balanced
+  per-layer split (`BESPOKE_CPU_FRAC`) and staged-only admission (`BESPOKE_ADMIT_STAGED`): no arm beats the tier off
+  on 3 cases (one held out).
+- Why: in place, a Q4L expert costs 150–700 µs (erratic; 91 µs standalone, 116 µs standalone while the engine
+  decodes) vs ~107 µs per PCIe-staged miss. Reopen conditions in L-060.
+- Simulator: `cpu_us` per-row costs can now be passed in params (in-place measurements give +8 % only with ≲ 110 µs).
+- Next: step 4 (Q4L quality, clean).

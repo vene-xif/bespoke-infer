@@ -957,3 +957,23 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   in parallel with a GPU layer that has other work — i.e. a balanced per-layer split, not a fixed cap.
 - **KL note:** tier KL now 0.0927 (decay 0.997) / 0.0856 (0.98) on the 4 cases vs 0.0815 on 2026-11-08 with the same
   tier: residency (and so which experts run in Q4L) changed with later engine changes — step 4 measures Q4L cleanly.
+- **Update (many-block handoff):** `cpu_copy_in` / `cpu_wait` / `cpu_copy_out` (byte-identical) were **slower** than
+  one block: sql_code_1025 cap 2 verify 48.0 vs 39.2 ms, dry 42.8 vs 34.3 ms (extra launches per layer, mapped
+  writes from many blocks; a first version also read the slot index over PCIe per element and fenced per thread).
+  **Reverted** (commit f9dee51); the empty-layer skip stays.
+
+## L-060 · Balanced per-layer CPU split + staged-only admission — REJECTED for VENE (opt-in toggles kept)
+- **Change:** `BESPOKE_CPU_FRAC=f`: the CPU takes min(cap, round(f · misses)) of a layer's CPU-tier misses, fewest rows
+  first (single-row and dedup multi-row descriptor kernels); `BESPOKE_ADMIT_STAGED=1`: only experts staged this step
+  are admitted to the VRAM cache. Default off (old behaviour unchanged).
+- **Result (`/mnt/barbara/bespoke/sim/cpu3d`, greedy gpu-spec-eval, one case per process, tier v0g30-full; total ms
+  per round):** wiki2_r5 off 40.0 / cap 2 43.1 / f 0.4 43.9 / f 0.4 + staged 46.1 / f 0.3 + staged 31.5;
+  sql_code_1025 41.7 / 50.8 / 50.5 / 48.7 / 54.4; wiki2_r7 (held out) 34.1 / 34.3 / 38.3 / 38.0 / 39.9. The tier
+  changes the text (Q4L numerics), so arms follow different routing / acceptance; the single good arm (wiki2_r5 f 0.3)
+  is not repeated on the other cases. CPU busy per post 213–1,079 µs for ~1.4–1.7 experts: the in-place CPU expert
+  cost is 150–700 µs and erratic, against ~107 µs per PCIe-staged miss.
+- **Verdict:** REJECTED for VENE now. The Strata-style CPU path can't pay while a CPU expert costs more than a staged
+  one; the simulator agrees once fed in-place costs (it needs ≲ 110 µs and a balanced split for +8 %).
+  **Reopen if:** the in-place CPU expert drops to ≲ 100 µs at 1–4 rows and stops varying (worker pinning to physical
+  cores away from the engine's host / n-gram threads, a smaller CPU format such as ~3.5 bits, prefetch of the next
+  expert's weights) — measure with `BESPOKE_CPU_STATS=1` (forward time by rows).
