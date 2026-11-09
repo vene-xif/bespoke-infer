@@ -1,0 +1,22 @@
+[package]
+name = "vene-flashnext-cuda"
+description = "Core: Qwen3.8 Flash Next on VENE (RTX 3090, CUDA) — the contract endpoint (`serve`), the Strata engine protocol, and the engine's evaluation / profiling tools. Engine library in engine/ (bespoke-cuda)."
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "vene-flashnext-cuda"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+bespoke-cuda = { path = "engine" }
+bespoke-exl3 = { path = "../../crates/exl3" }
+bespoke-model = { path = "../../crates/model" }
+bespoke-oracle = { path = "../../crates/oracle" }
+bespoke-serve = { package = "bespoke-sdk-serve", path = "../../sdk/serve" }
+clap.workspace = true
+half.workspace = true
+serde_json.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

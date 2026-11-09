@@ -177,7 +177,6 @@ name = "bespoke"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "bespoke-cuda",
  "bespoke-exl3",
  "bespoke-model",
  "bespoke-oracle",
@@ -2223,6 +2222,22 @@ name = "utf_types"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
+
+[[package]]
+name = "vene-flashnext-cuda"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bespoke-cuda",
+ "bespoke-exl3",
+ "bespoke-model",
+ "bespoke-oracle",
+ "bespoke-sdk-serve",
+ "clap",
+ "half",
+ "serde_json",
+ "tokio",
+]
 
 [[package]]
 name = "version_check"

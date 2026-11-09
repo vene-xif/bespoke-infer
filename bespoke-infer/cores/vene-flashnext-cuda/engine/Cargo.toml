@@ -6,11 +6,11 @@ license.workspace = true
 version.workspace = true
 
 [dependencies]
-bespoke-cpu = { path = "../cpu" }
+bespoke-cpu = { path = "../../../crates/cpu" }
 serde_json.workspace = true
 anyhow.workspace = true
-bespoke-exl3 = { path = "../exl3" }
-bespoke-model = { path = "../model" }
+bespoke-exl3 = { path = "../../../crates/exl3" }
+bespoke-model = { path = "../../../crates/model" }
 cudarc = { version = "0.19", default-features = false, features = ["driver", "nvrtc", "cuda-13020", "dynamic-loading", "std", "f16"] }
 half.workspace = true
 rayon.workspace = true

@@ -7,7 +7,6 @@ version.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-bespoke-cuda = { path = "../cuda", optional = true }
 bespoke-exl3 = { path = "../exl3" }
 half.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
@@ -19,5 +18,4 @@ clap.workspace = true
 serde_json.workspace = true
 
 [features]
-cuda = ["dep:bespoke-cuda"]
 vulkan = ["dep:bespoke-vulkan"]
