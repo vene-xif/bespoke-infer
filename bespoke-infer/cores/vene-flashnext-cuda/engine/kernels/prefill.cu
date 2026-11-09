@@ -1278,35 +1278,6 @@ extern "C" __global__ void moe_combine_csr(const float* __restrict__ ydc, const 
     *o = acc;
 }
 
-// f64 accumulation variant (L-064): products in f32 as above, the token's sum in f64 (order-insensitive in practice;
-// with the fixed expert-id order exactly pass-length independent).
-extern "C" __global__ void moe_combine_csr64(const float* __restrict__ ydc, const int* __restrict__ ent_row,
-                                             const int* __restrict__ ent_w, const int* __restrict__ seg_tok,
-                                             const int* __restrict__ seg_off, const float* __restrict__ w,
-                                             double* __restrict__ out, int h)
-{
-    int g = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= h) return;
-    double* o = out + (size_t) seg_tok[g] * h + i;
-    double acc = *o;
-    for (int e = seg_off[g]; e < seg_off[g + 1]; ++e)
-    {
-        float p = w[ent_w[e]] * ydc[(size_t) ent_row[e] * h + i];
-        acc += (double) p;
-    }
-    *o = acc;
-}
-
-// out[t, i] = (float) (out64[t, i] + sigmoid(sg[t]) * ys[t, i]) — the shared expert and the single rounding to f32.
-extern "C" __global__ void moe_add_shared64(const float* __restrict__ ys, const float* __restrict__ sg, const double* __restrict__ out64,
-                                            float* __restrict__ out, int h, int T)
-{
-    size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= (size_t) T * h) return;
-    float p = sigm(sg[idx / h]) * ys[idx];
-    out[idx] = (float) (out64[idx] + (double) p);
-}
-
 // out[t, i] += sigmoid(sg[t]) * ys[t, i] (shared expert, after the routed chunks).
 extern "C" __global__ void moe_add_shared(const float* __restrict__ ys, const float* __restrict__ sg, float* __restrict__ out, int h, int T)
 {
