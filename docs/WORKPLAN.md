@@ -140,6 +140,28 @@ Design source: plan-so-far sections A, C, D, E.
   switch; ledger toggle. Becomes a technique-library entry (MoE / memory residency) once measured. Reference
   implementation: https://github.com/rafid-dev/Strata-32GB branch `amd-rdna2-flashnext` (a Strata fork).
 
+### Step 0 · Port the VENE engine into the core/shell shape (owner, 2026-11-09)
+
+Goal: Flash Next on VENE runs as a core behind the shell, with today's features and speed (no regression), so all
+later work happens in the new shape. Mapping:
+- [ ] **P0.1 SDK serve v1:** merge the old server (`crates/serve`: speculative decoding loop, multi-conversation prompt
+  cache with checkpoints / export / import, constrained decoding, n_probs, llama.cpp extras, timings / usage) into
+  `sdk/serve`, plus the contract endpoints from the lean v0 (`/health` with loading stage, `/capabilities`,
+  `/metrics`, cancellation) and canonical `reasoning_effort`. The engine-facing trait is the old `Backend` (defaults
+  for everything optional). Migrate the skeleton core to it. `crates/serve` is removed.
+- [ ] **P0.2 Core crate `cores/vene-flashnext-cuda`:** the engine library moves there (`crates/cuda` → `engine/`), and
+  the binary `vene-flashnext-cuda` takes the CUDA commands from the `bespoke` CLI (`serve` = the contract endpoint,
+  `gpu-forward`, `gpu-spec-eval`, `gpu-depth`, `gpu-stats`, `gpu-mtp-eval`, `gpu-multi-bench`, `gpu-selftest`,
+  `cuda-check`, `cuda-gemv-probe`, `cuda-handoff-probe`, `strata-engine`) with `GpuBackend`. The `bespoke` CLI keeps
+  the oracle / reference / Vulkan / text commands.
+- [ ] **P0.3 Shell on VENE:** `bespoke-infer/configs/shell-vene.toml` (core `qwen3.8-flash-next`, ctx 65536, model +
+  n-gram on /mnt/barbara); `tools/veneserve` script → shell.
+- [ ] **P0.4 Verification:** identical KL (gpu-forward via the core), speculative identity, W1 through the shell vs
+  the last W1 numbers, `tools/serve_matrix.py` through the shell, Pi through the shell, prompt-cache test.
+- [ ] **P0.5 Docs:** HANDOFF / CLAUDE.md / DESIGN layout note, retire `veneserve2.sh`, recipe notes on porting.
+Other crates (`exl3`, `model`, `oracle`, `quant`, `cpu`, `vulkan`) stay under `crates/` as shared libraries for now
+(documented); they move into `sdk/` when a second core needs them.
+
 ### Open problems, priority order (owner review, 2026-11-09) — supersedes the 2.1x ordering below
 
 0. **Port the VENE engine into the new shape first** (owner): Flash Next becomes a core behind the shell (DESIGN 1b),
