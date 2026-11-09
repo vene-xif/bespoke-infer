@@ -723,3 +723,11 @@ Entry template:
   append speed: cache decay (0.997 vs 0.98: same), chunk order (`BESPOKE_PF_CHUNK_BY_RESIDENCY`: same).
 - Next (part 2): counter-guided prefill kernels (ncu) — rank kernels of an 8k prefill, then grouped expert GEMM /
   dense GEMM / DeltaNet.
+
+## Step 5 (part 2) · Counter-guided prefill kernels · 2026-11-09
+- 8k prefill kernel ranking (nsys, `prof/pf8k-1109`): exl3_gemm2 21 %, exl3_gemm2_grouped 18 %, dense_gemm3 13 %,
+  attn_tile 9 %, gdn_seq2 8 %, Hadamard rotations ~11 % in four kernels, moe_combine_csr 4 %, rmsnorm 4 %.
+- ncu (application replay — kernel replay failed backing up ~23 GB of VRAM with the 51 GB pinned store):
+  exl3_gemm2 78–79 % SM throughput (EXL3 decode-bound, at its ceiling); dense_gemm3 hc-mix shape at 16 % occupancy
+  (→ L-061, −2.2 %); grouped gate / up at ~1.2 waves (→ L-062, −1.0 %, byte-identical).
+- 8k prefill passes today: ~4,880 → ~4,710 ms (−3.5 %). Next: rotations (~11 %), then attention / DeltaNet.

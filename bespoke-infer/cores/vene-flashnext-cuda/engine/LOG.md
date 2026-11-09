@@ -989,3 +989,16 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   Prefill KL (gpu-forward --prefill, wiki2_r0 / r1, natural_4097, code_4097, 12,400 positions): 164 0.097587, 492
   0.093842 (summation order; not worse).
 - **Verdict:** ADOPTED (default 492).
+
+## L-062 · Prefill: gate + up expert GEMMs in one launch
+- **Evidence (ncu, 8k prefill):** `exl3_gemm2_grouped` gate / up launches (grid 10 × ~70) ran 1.18–1.29 waves per
+  SM at 58–62 % SM throughput; the down launch (40 × 68, 4.7 waves) 75 %. Wave quantization, not the kernel.
+- **Change:** `exl3_gemm2_grouped_gu` (grid 2 · N/64 × n_work): first half of the blocks = gate, second half = up, same
+  body and tiles as the separate launches; both input rotations first, both output rotations after.
+  `BESPOKE_PF_GU_FUSE=0`: two launches.
+- **Result:** prefill logits byte-identical (gpu-forward --prefill, wiki2_r0, code_4097). c8k prefill passes, 2 rounds
+  interleaved: separate 4,750 / 4,782 / 4,754 / 4,782 ms (one cold 5,513 dropped), fused 4,693 / 4,713 / 4,717 /
+  4,724 ms (**−1.0 %**).
+- **Verdict:** ADOPTED (default). Next prefill levers from the same profile: Hadamard rotation kernels ~11 % of
+  prefill kernel time (rot_rows_in_g_w 173 ms, rot_rows_out_g_w 154, rot_rows_out_w 88, rot_rows_in_w 56 at 8k) —
+  fuse into the GEMM loaders or at least rotate x once for gate + up; `exl3_gemm2` is compute-bound (78–79 % SM).
