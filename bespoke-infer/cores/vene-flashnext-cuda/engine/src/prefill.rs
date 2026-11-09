@@ -44,6 +44,8 @@ pub struct PrefillKernels {
     rot_span: usize,
     gemm_g: CudaFunction,
     swiglu: CudaFunction,
+    combine_csr64: CudaFunction,
+    add_shared64: CudaFunction,
     gu_chain: Option<CudaFunction>,
     combine: CudaFunction,
     ple_gate: CudaFunction,
@@ -123,6 +125,8 @@ impl PrefillKernels {
             rot_out_g: f(&rw("rot_rows_out_g"))?,
             gemm_g: f("exl3_gemm_grouped")?,
             swiglu: f("swiglu_flat")?,
+            combine_csr64: f("moe_combine_csr64")?,
+            add_shared64: f("moe_add_shared64")?,
             gu_chain: if rot_w { Some(f("gu_swiglu_rot_g_w")?) } else { None },
             combine: f("moe_combine_rows")?,
             ple_gate: f("ple_gate_rows")?,
@@ -1602,6 +1606,10 @@ impl<'a> Engine<'a> {
         let slot_d = s.clone_htod(&slot_of)?;
         let (ki, ti) = (nr as i32, t as i32);
         let mut out = s.alloc_zeros::<f32>(t * h)?;
+        // f64 accumulation of the routed experts' sum (L-064; BESPOKE_PF_COMBINE_F64=0: f32 into `out`).
+        let f64_acc = std::env::var("BESPOKE_PF_COMBINE_F64").as_deref() != Ok("0")
+            && std::env::var("BESPOKE_PF_COMBINE").as_deref() != Ok("scan");
+        let mut out64: Option<CudaSlice<f64>> = if f64_acc { Some(s.alloc_zeros::<f64>(t * h)?) } else { None };
         let sz = std::mem::size_of::<Desc>();
         // All chunks' metadata (descriptors, row lists, work items) built first and uploaded in one copy (was 8 small
         // synchronous uploads per chunk, the GPU idling between them).
@@ -1864,9 +1872,15 @@ impl<'a> Engine<'a> {
             } else if pl.nseg > 0 {
                 // Only this chunk's rows, per token in rank order (bit-identical to the scan, cuda LOG L-042).
                 let (er, ew, sgt, sgo) = (a(8), a(9), a(10), a(11));
-                let mut b = s.launch_builder(&pk.combine_csr);
-                b.arg(&ydv).arg(&er).arg(&ew).arg(&sgt).arg(&sgo).arg(&wts).arg(&mut out).arg(&hi);
-                unsafe { b.launch(g2(h.div_ceil(128), pl.nseg, 128, 0))? };
+                if let Some(o64) = out64.as_mut() {
+                    let mut b = s.launch_builder(&pk.combine_csr64);
+                    b.arg(&ydv).arg(&er).arg(&ew).arg(&sgt).arg(&sgo).arg(&wts).arg(o64).arg(&hi);
+                    unsafe { b.launch(g2(h.div_ceil(128), pl.nseg, 128, 0))? };
+                } else {
+                    let mut b = s.launch_builder(&pk.combine_csr);
+                    b.arg(&ydv).arg(&er).arg(&ew).arg(&sgt).arg(&sgo).arg(&wts).arg(&mut out).arg(&hi);
+                    unsafe { b.launch(g2(h.div_ceil(128), pl.nseg, 128, 0))? };
+                }
             }
             if pl.staged {
                 // This half's weights are no longer read once the compute stream gets here.
@@ -1893,9 +1907,15 @@ impl<'a> Engine<'a> {
         let gl = self.dense_rows(&format!("{p}.shared_expert_gate.weight"), x, t)?;
         {
             let hi = h as i32;
-            let mut b = s.launch_builder(&pk.add_shared);
-            b.arg(&ysh).arg(&gl).arg(&mut out).arg(&hi).arg(&ti);
-            unsafe { b.launch(flat(t * h))? };
+            if let Some(o64) = out64.as_ref() {
+                let mut b = s.launch_builder(&pk.add_shared64);
+                b.arg(&ysh).arg(&gl).arg(o64).arg(&mut out).arg(&hi).arg(&ti);
+                unsafe { b.launch(flat(t * h))? };
+            } else {
+                let mut b = s.launch_builder(&pk.add_shared);
+                b.arg(&ysh).arg(&gl).arg(&mut out).arg(&hi).arg(&ti);
+                unsafe { b.launch(flat(t * h))? };
+            }
         }
         Ok(out)
     }
