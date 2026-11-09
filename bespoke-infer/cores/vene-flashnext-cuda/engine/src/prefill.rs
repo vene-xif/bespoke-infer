@@ -55,6 +55,7 @@ pub struct PrefillKernels {
     /// EXL3 GEMM v2 (mma, weights decoded into fragments; flashnext module). BESPOKE_PF_GEMM=1: the old one.
     gemm2: Option<CudaFunction>,
     gemm2_g: Option<CudaFunction>,
+    gemm2_gu: Option<CudaFunction>,
     dense3: Option<CudaFunction>,
 }
 
@@ -69,11 +70,12 @@ impl PrefillKernels {
         let combine_csr = f("moe_combine_csr")?;
         let stats_sq = f("moe_stats_sq")?;
         let hess = f("hess_accum")?;
-        let (gemm2, gemm2_g, dense3) = if std::env::var("BESPOKE_PF_GEMM").as_deref() == Ok("1") {
-            (None, None, None)
+        let (gemm2, gemm2_g, gemm2_gu, dense3) = if std::env::var("BESPOKE_PF_GEMM").as_deref() == Ok("1") {
+            (None, None, None, None)
         } else {
             let fm = ctx.load_module(Ptx::from_binary(crate::cubins::FLASHNEXT.to_vec()))?;
-            (Some(fm.load_function("exl3_gemm2")?), Some(fm.load_function("exl3_gemm2_grouped")?), Some(fm.load_function("dense_gemm3")?))
+            (Some(fm.load_function("exl3_gemm2")?), Some(fm.load_function("exl3_gemm2_grouped")?),
+             Some(fm.load_function("exl3_gemm2_grouped_gu")?), Some(fm.load_function("dense_gemm3")?))
         };
         let rot_w = std::env::var("BESPOKE_ROT_W").as_deref() != Ok("0");
         let rw = |name: &str| if rot_w { format!("{name}_w") } else { name.to_owned() };
@@ -86,6 +88,7 @@ impl PrefillKernels {
             add_shared,
             gemm2,
             gemm2_g,
+            gemm2_gu,
             dense3,
             rot_in: f(&rw("rot_rows_in"))?,
             rot_out: f(&rw("rot_rows_out"))?,
@@ -1731,7 +1734,33 @@ impl<'a> Engine<'a> {
             let hi = h as i32;
             let ii = inter as i32;
             let mut ys = vec![];
-            for (dsel, wk) in [(dg_d, wg_d), (du_d, wu_d)] {
+            // Gate + up in one GEMM launch (L-062; BESPOKE_PF_GU_FUSE=0: two launches).
+            if let (Some(gu), true) = (pk.gemm2_gu.as_ref(), std::env::var("BESPOKE_PF_GU_FUSE").as_deref() != Ok("0")) {
+                let mut xrs = vec![];
+                for dsel in [dg_d, du_d] {
+                    let mut xr = tmp::<half::f16>(&s, na * h)?;
+                    let mut b = s.launch_builder(&pk.rot_in_g);
+                    b.arg(x).arg(&hi).arg(&tok_d).arg(&dev_descs).arg(&dsel).arg(&mut xr).arg(&hi);
+                    unsafe { b.launch(g2(h.div_ceil(pk.rot_span), na, 128, 0))? };
+                    xrs.push(xr);
+                }
+                let mut yg = tmp::<f32>(&s, na * inter)?;
+                let mut yu = tmp::<f32>(&s, na * inter)?;
+                let nblk = (inter / 64) as i32;
+                {
+                    let mut b = s.launch_builder(gu);
+                    b.arg(&dev_descs).arg(&wg_d).arg(&wu_d).arg(&xrs[0]).arg(&xrs[1]).arg(&mut yg).arg(&mut yu).arg(&nblk);
+                    unsafe { b.launch(g2(2 * (inter / 64), pl.n_work, 128, 0))? };
+                }
+                for (dsel, y) in [(dg_d, &mut yg), (du_d, &mut yu)] {
+                    let mut b = s.launch_builder(&pk.rot_out_g);
+                    b.arg(y).arg(&ii).arg(&dev_descs).arg(&dsel);
+                    unsafe { b.launch(g2(inter.div_ceil(pk.rot_span), na, 128, 0))? };
+                }
+                ys.push(yg);
+                ys.push(yu);
+            }
+            for (dsel, wk) in if ys.is_empty() { vec![(dg_d, wg_d), (du_d, wu_d)] } else { vec![] } {
                 let mut xr = tmp::<half::f16>(&s, na * h)?;
                 {
                     let mut b = s.launch_builder(&pk.rot_in_g);
