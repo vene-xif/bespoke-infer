@@ -967,6 +967,11 @@ impl<'a> Engine<'a> {
             eprintln!("[prefill pass {t}] expert pool {pool_n} slots (largest per-layer non-resident count {max_missing})");
         }
         let pool_buf = if pool_n > 0 { Some(unsafe { s.alloc::<u8>(pool_n * self.cache.slot_bytes)? }) } else { None };
+        // Experiment (Xid 31 hunt): BESPOKE_PF_POOL_ALLOC_SYNC=1 waits for the stream-ordered pool allocation before
+        // the copy stream writes into it.
+        if pool_n > 0 && std::env::var("BESPOKE_PF_POOL_ALLOC_SYNC").is_ok() {
+            s.synchronize()?;
+        }
         let pool_base = pool_buf.as_ref().map(|b| b.device_ptr(&s).0).unwrap_or(0);
         crate::flashnext::dbg_va("prefill pool", pool_base, pool_n * self.cache.slot_bytes);
         // Short of BESPOKE_PF_POOL_SLOTS (default 448: a layer's whole non-resident set in serving) pool slots: borrow the cache's lowest-score slots for the pass
