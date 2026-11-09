@@ -1169,6 +1169,16 @@ impl<'a> Engine<'a> {
         self.xfer_t = (0.0, 0.0);
         let total = 24 + snap_bytes + secs.iter().map(|x| 8 + x.map_or(0, |y| y.1)).sum::<usize>();
         let mut out: Vec<u8> = Vec::with_capacity(total);
+        // Transparent huge pages for the fresh buffer (VENE: THP "madvise"): first-touch faults on ~400 MB of 4 KiB pages
+        // were most of the export time (W1 step 7: CPU copy 70 ms vs DMA 9 ms).
+        unsafe {
+            let p = out.as_mut_ptr() as usize;
+            let a = (p + 4095) & !4095;
+            let len = (p + total).saturating_sub(a) & !4095;
+            if len > 0 {
+                libc::madvise(a as *mut libc::c_void, len, libc::MADV_HUGEPAGE);
+            }
+        }
         out.extend_from_slice(&(pos as u64).to_le_bytes());
         out.extend_from_slice(&((1 + 4 * self.layers.len()) as u64).to_le_bytes());
         out.extend_from_slice(&(snap_bytes as u64).to_le_bytes());
