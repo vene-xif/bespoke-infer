@@ -3922,7 +3922,8 @@ extern "C" __global__ void cpu_copy_in(const float* __restrict__ x, volatile int
 {
     float* hx = (float*) (host + 256);
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) hx[i] = x[i];
-    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) __threadfence_system();   // one system fence per block, not per thread
 }
 
 // cpu_wait: one thread waits for the CPU's answer to the current sequence (nothing posted: no wait).
@@ -3939,13 +3940,14 @@ extern "C" __global__ void cpu_wait(volatile int* host, const unsigned* __restri
 // cpu_copy_out: expert q's T output rows into yd[slot][row][:] (single-row decode: T = 1, slot = routed rank).
 extern "C" __global__ void cpu_copy_out(volatile int* host, float* __restrict__ yd, int t, int h)
 {
-    int n = host[32];
-    const volatile float* hy = (const volatile float*) (host + 256) + 8 * h;
+    // The count and destination slots are read from host memory (PCIe) once per block, not per element.
+    __shared__ int n, slot[64];
+    if (threadIdx.x == 0) n = min(host[32], 64);
+    __syncthreads();
+    if (threadIdx.x < n) slot[threadIdx.x] = host[33 + 2 * threadIdx.x];
+    __syncthreads();
+    const float* hy = (const float*) (host + 256) + 8 * h;
     size_t th = (size_t) t * h, total = (size_t) n * th;
     for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (size_t) gridDim.x * blockDim.x)
-    {
-        size_t q = i / th, r = i % th;
-        int u = host[33 + 2 * q];
-        yd[(size_t) u * th + r] = hy[i];
-    }
+        yd[(size_t) slot[i / th] * th + i % th] = hy[i];
 }
