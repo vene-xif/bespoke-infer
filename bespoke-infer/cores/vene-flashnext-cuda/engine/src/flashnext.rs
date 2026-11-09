@@ -221,7 +221,7 @@ pub(crate) struct ExpertCache {
     pub(crate) order: std::collections::BTreeSet<(OrdF64, (usize, usize))>,
     /// reference scores of non-resident experts (history survives eviction)
     pub(crate) hist: HashMap<(usize, usize), f64>,
-    /// Score decay per token (BESPOKE_DECAY, default 0.997) and the renormalization period that keeps
+    /// Score decay per cache update (BESPOKE_DECAY, default 0.98, cuda LOG L-058; a verify round is one update) and the renormalization period that keeps
     /// decay^-period finite in f64.
     decay: f64,
     period: usize,
@@ -280,9 +280,9 @@ impl ExpertCache {
             hist: HashMap::new(),
             admit: std::env::var("BESPOKE_ADMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(64),
             clock: 0,
-            decay: std::env::var("BESPOKE_DECAY").ok().and_then(|v| v.parse().ok()).unwrap_or(0.997),
+            decay: std::env::var("BESPOKE_DECAY").ok().and_then(|v| v.parse().ok()).unwrap_or(0.98),
             period: {
-                let d: f64 = std::env::var("BESPOKE_DECAY").ok().and_then(|v| v.parse().ok()).unwrap_or(0.997);
+                let d: f64 = std::env::var("BESPOKE_DECAY").ok().and_then(|v| v.parse().ok()).unwrap_or(0.98);
                 ((250.0 * std::f64::consts::LN_10 / -d.ln()) as usize).clamp(64, 16384)
             },
             hits: 0,

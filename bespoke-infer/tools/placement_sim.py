@@ -3,7 +3,7 @@
 VENE engine's expert tiers and predicts decode time per step, so tier sizes come from calculation instead of runs.
 
 Tiers modelled:
-  VRAM cache   EXL3 experts in slots; the engine's policy (decayed frequency, decay 0.997 per update, admits <= 64 x T
+  VRAM cache   EXL3 experts in slots; the engine's policy (decayed frequency, decay 0.98 per update since cuda LOG L-058, admits <= 64 x T
                misses per step that beat the weakest resident not used this step, history kept for evicted experts;
                a prefill pass >= 1024 tokens evicts the 448 lowest-score residents). Optional static pinned set.
   RAM EXL3     experts that can be staged over PCIe (and admitted into VRAM).
@@ -128,7 +128,7 @@ class Cache:
     (`elastic` of them, lent after every prefill and taken back with their residents before the next one; pushed on
     top of the stack so they fill first), prefill borrowing (free base slots first, then the lowest scores)."""
 
-    def __init__(self, slots, pinned=(), admit=64, decay=0.997, borrow=448, admissible=None, elastic=0):
+    def __init__(self, slots, pinned=(), admit=64, decay=0.98, borrow=448, admissible=None, elastic=0):
         self.pinned = set(pinned)
         self.n_base = max(0, slots - len(self.pinned))
         self.n_elastic = elastic
@@ -274,7 +274,7 @@ def layer_ms(n_res, misses, can_cpu, can_pcie, split, p):
 
 
 def simulate(events, slots, params, pinned=(), q4l=None, exl3=None, split="pcie", borrow=448, phases=False, record=False,
-             elastic=0, decay=0.997, admit=64):
+             elastic=0, decay=0.98, admit=64):
     """q4l / exl3: sets of (layer, expert) with that copy in RAM (None = all for exl3, none for q4l)."""
     q4l = q4l or set()
     cache = Cache(slots, pinned=pinned, borrow=borrow, admissible=exl3, elastic=elastic, decay=decay, admit=admit)
@@ -418,7 +418,9 @@ def calib(prefixes, out, eval_params=None):
         # directory named *noel* ran with BESPOKE_ELASTIC=0.
         m = re.search(r"-m(\d+)$", pre)
         el = 0 if ("noel" in pre or not m) else min(4096, int((int(m.group(1)) - 512) * 2**20 / B_EXL3))
-        ph = [d for d in simulate(ev, lg["slots"], DEFAULT, phases=True, record=True, elastic=el) if d["steps"]]
+        # The calibration runs were recorded with the engine's decay then (0.997; default 0.98 since cuda LOG L-058).
+        dec = float(lg.get("decay") or 0.997)
+        ph = [d for d in simulate(ev, lg["slots"], DEFAULT, phases=True, record=True, elastic=el, decay=dec) if d["steps"]]
         plain = [d for d in ph if not d["drafts"]][-1]
         spec = [d for d in ph if d["drafts"]][-1]
         for name, d, meas in (("plain", plain, lg["plain_ms"]), ("spec", spec, lg["verify_ms"])):
@@ -544,7 +546,7 @@ def main():
     w.add_argument("--exl3", type=lambda v: v.split(","), default=["all"])
     w.add_argument("--split", type=lambda v: v.split(","), default=["pcie"])
     w.add_argument("--elastic", type=lambda v: [int(x) for x in v.split(",")], default=[0])
-    w.add_argument("--decay", type=lambda v: [float(x) for x in v.split(",")], default=[0.997])
+    w.add_argument("--decay", type=lambda v: [float(x) for x in v.split(",")], default=[0.98])
     w.add_argument("--admit", type=lambda v: [int(x) for x in v.split(",")], default=[64])
     w.add_argument("--tokens-per-round", type=float)
     w.add_argument("--draft-ms", type=float, default=0.0, help="per-round drafting + host time added for t/s "

@@ -919,3 +919,18 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   `BESPOKE_ELASTIC=0` or one case per eval process.
 - **Next:** test whether the pool copies race the stream-ordered reuse of the freed elastic memory (allocate the pool
   with `cuMemAlloc` outside the memory pool, or free the elastic pool with a synchronous free); then ncu / sanitizer.
+
+## L-058 · Expert-cache decay 0.997 → 0.98 (found with the placement simulator)
+- **Why:** the decay counts cache updates and a verify round (T = 3 rows) is one update, so 0.997 (L-025, tuned when
+  updates were per token) keeps a ~2.5× longer horizon than intended. `tools/placement_sim.py` (WORKLOG "Step 1")
+  predicted, on the W1 trace, 84.9 → 87.7 % hits and verify −7 % at 0.98–0.99; on independent traces better or neutral.
+- **Held-out test (deterministic, greedy `gpu-spec-eval`, one case per process, 5 cases never used for calibration or
+  for choosing the decay, 1,024-token prompts, 1,024 tokens, arms interleaved ×2; `/mnt/barbara/bespoke/sim/
+  decay-det2`):** verify per round −5.7 / −4.4 / −10.1 / −9.2 / −0.5 % (simulator: −5.8 / −4.3 / −9.5 / −9.7 /
+  −0.5 %); drafting per round +1.7 / +0.5 / +0.8 / +0.1 / +0.2 ms (simulator wrongly predicted cheaper drafting:
+  draft-layer experts are evicted faster and chained drafts aren't in the trace); **total per round −1.1 / −2.4 /
+  −6.7 / −6.9 / −0.1 % (all cases −3.5 %)**. Outputs unchanged (cache policy only; greedy prefixes identical).
+- Sampled W1 A/B (4 cases × 2 runs per arm): too noisy to resolve (same case 34–51 ms/round run to run). Sampled
+  held-out W1 p2 / W2: ms/round 41.6 vs 43.0, 40.7 vs 41.3, 41.0 vs 41.1 (0.98 vs 0.997) — consistent, small.
+- **Verdict:** ADOPTED (default 0.98; `BESPOKE_DECAY` overrides). Next: recover the drafting loss (MTP-layer boost,
+  `BESPOKE_MTP_BOOST`, or a slower decay for the draft layer only).
