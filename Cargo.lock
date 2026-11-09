@@ -205,7 +205,6 @@ dependencies = [
  "bespoke-model",
  "cudarc",
  "half",
- "libc",
  "rayon",
  "safetensors",
  "serde_json",
