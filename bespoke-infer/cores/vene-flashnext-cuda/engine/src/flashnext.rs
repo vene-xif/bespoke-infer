@@ -190,6 +190,14 @@ impl ExpertStore {
     }
 }
 
+/// BESPOKE_DBG_VA=1: print device ranges allocated / freed at run time (debugging copy-engine MMU faults, Xid 31).
+pub(crate) fn dbg_va(what: &str, base: u64, bytes: usize) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var("BESPOKE_DBG_VA").is_ok()) {
+        eprintln!("[va] {what} 0x{base:x}..0x{:x} ({} MiB)", base + bytes as u64, bytes >> 20);
+    }
+}
+
 /// VRAM expert cache: fixed-size slots, decayed-frequency eviction (each use adds 1, scores decay by 0.98 per
 /// token). Scores are kept in a time-invariant unit (a use at token t adds 0.98^-t), so the eviction order never
 /// changes as time passes and the minimum is found in O(log n).
@@ -251,6 +259,7 @@ impl ExpertCache {
             let n = per_chunk.min(slots - c * per_chunk);
             let buf = gpu.stream.alloc_zeros::<u8>(n * slot_bytes)?;
             let base = buf.device_ptr(&gpu.stream).0;
+            dbg_va("cache chunk", base, n * slot_bytes);
             for i in 0..n {
                 slot_host[c * per_chunk + i] = base + (i * slot_bytes) as u64;
             }
@@ -295,6 +304,7 @@ impl ExpertCache {
         }
         let pool = gpu.stream.alloc_zeros::<u8>(slots * self.slot_bytes)?;
         let base = pool.device_ptr(&gpu.stream).0;
+        dbg_va("elastic alloc", base, slots * self.slot_bytes);
         for i in 0..slots {
             self.slot_host[self.n_base + i] = base + (i * self.slot_bytes) as u64;
             self.free.push(self.n_base + i);
@@ -361,6 +371,10 @@ impl ExpertCache {
             for s in lo..hi {
                 self.slot_host[s] = 0;
             }
+            if let Some(b) = self.chunks[c].as_ref() {
+                use cudarc::driver::DevicePtr;
+                dbg_va("cache chunk release", b.device_ptr(&gpu.stream).0, b.len());
+            }
             self.chunks[c] = None;
             released += n * self.slot_bytes;
         }
@@ -388,6 +402,7 @@ impl ExpertCache {
             }
             let Ok(buf) = gpu.stream.alloc_zeros::<u8>(n * self.slot_bytes) else { break };
             let base = buf.device_ptr(&gpu.stream).0;
+            dbg_va("cache chunk restore", base, n * self.slot_bytes);
             for i in 0..n {
                 self.slot_host[c * self.per_chunk + i] = base + (i * self.slot_bytes) as u64;
                 self.free.push(c * self.per_chunk + i);
@@ -415,6 +430,10 @@ impl ExpertCache {
         }
         self.free.retain(|&s| s < nb);
         gpu.stream.synchronize()?;
+        if let Some(p) = self.elastic.as_ref() {
+            use cudarc::driver::DevicePtr;
+            dbg_va("elastic free", p.device_ptr(&gpu.stream).0, p.len());
+        }
         self.elastic = None;
         Ok(())
     }
@@ -888,6 +907,11 @@ impl<'a> Engine<'a> {
         ) -> Result<()> {
             if let Some(o) = b.as_ref() {
                 let mut nb = s.alloc_zeros::<T>(new_n)?;
+                {
+                    use cudarc::driver::DevicePtr;
+                    dbg_va("kv old (freed)", o.device_ptr(s).0, o.len() * std::mem::size_of::<T>());
+                    dbg_va("kv new", nb.device_ptr(s).0, new_n * std::mem::size_of::<T>());
+                }
                 s.memcpy_dtod(&o.slice(0..old_n.min(o.len())), &mut nb.slice_mut(0..old_n.min(o.len())))?;
                 *b = Some(nb);
             }
@@ -1352,6 +1376,10 @@ impl<'a> Engine<'a> {
         let margin = std::env::var("BESPOKE_MARGIN_MIB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1536) << 20;
         let n_stage: usize = std::env::var("BESPOKE_N_STAGE").ok().and_then(|v| v.parse().ok()).unwrap_or(160);
         let stage = s.alloc_zeros::<u8>(n_stage * store.max_expert_bytes)?;
+        {
+            use cudarc::driver::DevicePtr;
+            dbg_va("stage", stage.device_ptr(&s).0, n_stage * store.max_expert_bytes);
+        }
         let budget = expert_budget.min(free.saturating_sub(margin + n_stage * store.max_expert_bytes));
         let mut cache = ExpertCache::new(gpu, store.max_expert_bytes, budget)?;
         if mtp_enabled(ck, &cfg) {

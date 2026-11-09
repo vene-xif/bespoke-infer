@@ -968,6 +968,7 @@ impl<'a> Engine<'a> {
         }
         let pool_buf = if pool_n > 0 { Some(unsafe { s.alloc::<u8>(pool_n * self.cache.slot_bytes)? }) } else { None };
         let pool_base = pool_buf.as_ref().map(|b| b.device_ptr(&s).0).unwrap_or(0);
+        crate::flashnext::dbg_va("prefill pool", pool_base, pool_n * self.cache.slot_bytes);
         // Short of BESPOKE_PF_POOL_SLOTS (default 448: a layer's whole non-resident set in serving) pool slots: borrow the cache's lowest-score slots for the pass
         // (their experts are evicted; the slots come back empty and refill during decode).
         let want: usize = if t >= 1024 && std::env::var("BESPOKE_PF_POOL").as_deref() != Ok("0") {
