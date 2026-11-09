@@ -805,6 +805,8 @@ pub struct Engine<'a> {
     /// Pinned bounce buffer (XFER bytes, allocated on first use) for checkpoint export / import: pageable copies ran
     /// at ~2.5 GB/s (W1 step 7).
     xfer: *mut u8,
+    /// BESPOKE_HOST_TIME: seconds in DMA copies / CPU copies of the last export or import.
+    xfer_t: (f64, f64),
     pub(crate) max_ctx: usize,
     /// Positions the attention KV buffers currently hold (<= max_ctx).
     pub(crate) kv_cap: usize,
@@ -1117,9 +1119,13 @@ impl<'a> Engine<'a> {
         let mut off = 0;
         while off < n {
             let len = XFER.min(n - off);
+            let t0 = std::time::Instant::now();
             let r = unsafe { cudarc::driver::sys::cuMemcpyDtoH_v2(buf as *mut _, src + off as u64, len) };
             ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "d2h: {r:?}");
+            let t1 = std::time::Instant::now();
             unsafe { std::ptr::copy_nonoverlapping(buf, dst.add(off), len) };
+            self.xfer_t.0 += (t1 - t0).as_secs_f64();
+            self.xfer_t.1 += t1.elapsed().as_secs_f64();
             off += len;
         }
         Ok(())
@@ -1131,9 +1137,13 @@ impl<'a> Engine<'a> {
         let mut off = 0;
         while off < n {
             let len = XFER.min(n - off);
+            let t0 = std::time::Instant::now();
             unsafe { std::ptr::copy_nonoverlapping(src.add(off), buf, len) };
+            let t1 = std::time::Instant::now();
             let r = unsafe { cudarc::driver::sys::cuMemcpyHtoD_v2(dst + off as u64, buf as *const _, len) };
             ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "h2d: {r:?}");
+            self.xfer_t.1 += (t1 - t0).as_secs_f64();
+            self.xfer_t.0 += t1.elapsed().as_secs_f64();
             off += len;
         }
         Ok(())
@@ -1156,6 +1166,7 @@ impl<'a> Engine<'a> {
             secs.push(st.block_keys.as_ref().map(|b| (b.device_ptr(&s).0, (pos / ratio * ihd).min(b.len()) * 4)));
         }
         // Sized once and filled by the copies directly (W1 step 7: zero-filling ~400 MB first cost ~1/3 of the export).
+        self.xfer_t = (0.0, 0.0);
         let total = 24 + snap_bytes + secs.iter().map(|x| 8 + x.map_or(0, |y| y.1)).sum::<usize>();
         let mut out: Vec<u8> = Vec::with_capacity(total);
         out.extend_from_slice(&(pos as u64).to_le_bytes());
@@ -1177,6 +1188,9 @@ impl<'a> Engine<'a> {
                 }
             }
         }
+        if std::env::var("BESPOKE_HOST_TIME").is_ok() {
+            eprintln!("[export] {} MiB: DMA {:.1} ms, CPU copy {:.1} ms", out.len() >> 20, self.xfer_t.0 * 1e3, self.xfer_t.1 * 1e3);
+        }
         Ok(out)
     }
 
@@ -1184,6 +1198,7 @@ impl<'a> Engine<'a> {
     /// with a checkpoint there. Returns the position.
     pub fn import_checkpoint(&mut self, data: &[u8]) -> Result<usize> {
         use cudarc::driver::DevicePtr;
+        self.xfer_t = (0.0, 0.0);
         let rd = |o: &mut usize| -> Result<u64> {
             ensure!(*o + 8 <= data.len(), "checkpoint truncated");
             let v = u64::from_le_bytes(data[*o..*o + 8].try_into().unwrap());
@@ -1226,6 +1241,9 @@ impl<'a> Engine<'a> {
         }
         self.pos = pos;
         self.state_snapshot()?;
+        if std::env::var("BESPOKE_HOST_TIME").is_ok() {
+            eprintln!("[import] {} MiB: CPU copy {:.1} ms, DMA {:.1} ms", data.len() >> 20, self.xfer_t.1 * 1e3, self.xfer_t.0 * 1e3);
+        }
         Ok(pos)
     }
 
@@ -1528,6 +1546,7 @@ impl<'a> Engine<'a> {
             last_hs,
             snaps: vec![],
             xfer: std::ptr::null_mut(),
+            xfer_t: (0.0, 0.0),
             exl3_desc_host,
             exl3_rep,
             emb_m_host,

@@ -107,9 +107,10 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
             let te = std::time::Instant::now();
             if let Some(data) = backend.export_checkpoint(h)? {
                 let mb = data.len() as f64 / (1 << 20) as f64;
+                let tx = te.elapsed().as_secs_f64() * 1e3;
                 cache.put(have[..h].to_vec(), data);
                 let (n, ram, disk) = cache.stats();
-                eprintln!("[pcache] saved {h} tokens ({mb:.0} MiB) in {:.0} ms; {n} entries, RAM {} MiB, disk {} MiB",
+                eprintln!("[pcache] saved {h} tokens ({mb:.0} MiB) in {:.0} ms (export {tx:.0}); {n} entries, RAM {} MiB, disk {} MiB",
                           te.elapsed().as_secs_f64() * 1e3, ram >> 20, disk >> 20);
             }
         }
