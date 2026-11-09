@@ -7,6 +7,12 @@
 
 ## Now
 
+- **Step 1 done (2026-11-09): expert-placement simulator** (`bespoke-infer/tools/placement_sim.py`). Replays routing
+  traces through a replica of the engine's expert cache (hit rates within 0.5 pt of the engine) and a cost model
+  (step time error 1–3 % on held-out cases). Its first prediction, a faster cache decay, was confirmed on held-out
+  deterministic runs and adopted: −3.5 % time per decode round (cuda LOG L-058). It also says VRAM for experts is the
+  biggest decode lever (~+3 t/s per 1,000 slots) and sizes the Strata-style CPU tier for step 3.
+
 - **Bug found (2026-11-09), open:** a GPU memory fault (Xid 31) on a later prefill when elastic expert slots, the
   prefill expert pool and borrowed cache slots meet (engine LOG L-057). Seen only in a multi-case eval so far, not in
   serving, but serving uses the same path. Workaround `BESPOKE_ELASTIC=0`.

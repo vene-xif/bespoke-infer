@@ -103,6 +103,11 @@ engine) by ≥ 20 % on every workload W1–W5 at equal or better KL**, with qual
 
 ## 6. What I'm doing right now, and why
 
+**Step 1 (expert-placement simulator) is done (2026-11-09)**: `bespoke-infer/tools/placement_sim.py` (stats /
+calib / sweep; params `cores/vene-flashnext-cuda/sim-params.json`; traces and calibration runs in
+`/mnt/barbara/bespoke/sim/`). Decay default now 0.98 (cuda LOG L-058). Open bug: Xid 31 (cuda LOG L-057, WORKPLAN 1b).
+Use greedy deterministic gpu-spec-eval A/Bs (one case per process) for cache decisions; sampled W1 is too noisy.
+
 **Step 0 (port into core/shell) is done (2026-11-09).** Verified through the shell: serve_matrix all pass, W1 prefill
 1,318–1,444 / decode 54–62 t/s (same as before), gpu-forward logits byte-identical to the pre-port binary (KL 0),
 speculative 256/256 identical, Pi tool task, prompt cache 5 s → 0.6 s. Now on **WORKPLAN steps 1–8** (owner: up to

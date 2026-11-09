@@ -639,3 +639,23 @@ Entry template:
 - Incident: I used `pkill -f` with a pattern from my own command line again (killed my shell; no other effect), and a
   heredoc over ssh broke on an apostrophe (the script body ran on cherry; every command failed on missing paths, no
   engine started). Remote scripts now go through scp.
+
+## Step 1 (closing) · held-out validation and the first adopted result · 2026-11-09
+- Cost model, held out by case (owner: don't overfit): see above (mean 1.0–3.2 %).
+- **Deterministic held-out A/B of the decay prediction** (`sim/decay_det2.sh`: greedy gpu-spec-eval, one case per
+  process, sql_code_1025 / wiki2_r3 / r5 / r7 / r9 — never used for calibration or selection — 1,024 + 1,024
+  tokens, 0.997 / 0.98 interleaved ×2): verify per round measured −5.7 / −4.4 / −10.1 / −9.2 / −0.5 %, simulator
+  −5.8 / −4.3 / −9.5 / −9.7 / −0.5 % — **the verify model holds out of sample**. Drafting got 0.1–1.7 ms slower
+  (simulator said cheaper: it sees only each round's first draft; the draft layer's experts churn faster). Net total
+  per round −1.1 / −2.4 / −6.7 / −6.9 / −0.1 %, **−3.5 % overall → adopted (cuda LOG L-058, default decay 0.98)**.
+  Sampled A/Bs (W1 in-sample, W1 p2 / W2 held out) are consistent but too noisy to resolve 3–4 % (temp-1 text varies
+  a case's ms/round by ±20 % run to run): use greedy deterministic A/Bs for cache-policy decisions.
+- Drafting model added (d_call 1.53 ms per draft + 0.40 ms per first-draft miss; mean error 5 %); still blind to the
+  decay effect on chained drafts.
+- Bug found by the multi-case eval: Xid 31 (cuda LOG L-057, open; WORKPLAN 1b).
+- What the simulator says for the next steps (W1 trace, verify only; CPU-tier numbers are an upper bound):
+  VRAM capacity is the strongest lever (+~3 t/s per 1,000 expert slots; 11,000 slots ≈ 70 t/s), static pinning hurts,
+  a Strata-style CPU tier with ~12,000 Q4L experts (balanced per-layer split, better than a fixed 35 % PCIe share)
+  ≈ +6 t/s at 83.5 GB RAM, and fast decay + CPU tier conflict (admission churn needs H2D copies).
+- Running at handoff: `sim/boost.sh` (MTP-layer boost 1 / 3 / 10 at decay 0.98, to recover the drafting loss).
+- Next: step 2 (ncu counters) once the GPU is idle.
