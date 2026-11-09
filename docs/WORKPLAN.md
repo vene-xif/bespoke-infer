@@ -140,6 +140,30 @@ Design source: plan-so-far sections A, C, D, E.
   switch; ledger toggle. Becomes a technique-library entry (MoE / memory residency) once measured. Reference
   implementation: https://github.com/rafid-dev/Strata-32GB branch `amd-rdna2-flashnext` (a Strata fork).
 
+### Open problems, priority order (owner review, 2026-11-09) — supersedes the 2.1x ordering below
+
+1. **Expert-placement simulator.** Replay recorded routing traces (`BESPOKE_ROUTE_TRACE`, `tools/route_stats.py`)
+   through a model of: pinned hot core, adaptive VRAM slice for travelling experts, CPU tier (Q4L), PCIe share of
+   misses; costs from measurements (PCIe ~85 µs per expert, CPU per expert under the shared ~40–45 GB/s DDR4 budget,
+   GPU compute per layer, 1–2 copies per layer before a decode layer computes). Output: decode time per token per
+   configuration — sizes the tiers by calculation instead of inference runs.
+2. **Hardware counters on VENE** (owner permission 2026-11-09): enable non-admin profiling for ncu; prerequisite for
+   kernel work (prefill GEMMs, decode GEMVs).
+3. **Strata-style CPU miss path, keeping our CPU-format (Q4L) copy:** the CPU as the main path for misses, every miss
+   split between CPU and PCIe (`--pcie-frac`-like share), computed in parallel with the GPU without blocking; RAM plan
+   without double copies (experts in the CPU tier aren't also pinned as EXL3); sized with (1).
+4. **Q4L quality, clean:** full-model KL with Q4L replacing EXL3 for every expert (f32 and int8 activations) — the
+   current +0.003 is diluted (~3–4 % of expert computations).
+5. **Prefill vs Strata, measured on the same prompts** (depth sweep, both engines; Strata's 1,573–2,040 t/s comes only
+   from its log). Then, with counters: grouped expert GEMM (~93 µs/token for ~1.5 µs of math), f16 dense GEMM (~26 % of
+   peak), DeltaNet scan (chunked form).
+6. **Decode base step** (verify ~32 ms vs Strata's ~22 ms round): needs counters; quant format is the owner's call.
+7. **W1 per-request fixed costs:** prompt-cache export ~130 ms at the next request's start; first steps after a big
+   prefill on an emptied expert cache (~100–194 ms).
+8. **Prefill pass-length dependence** (L-055: KL 0.034 between pass lengths): find the op; exact checkpoints / caching.
+9. **Park the MTP head during prefill** (2.9) — after reaching Strata levels without it.
+10. **Expert prefetch / prediction** — future, hard (next-layer prefetch rejected, L-029).
+
 ### Phase 2 resumed (2026-11-08 evening, owner: autonomous until Strata +20 % on every row)
 
 Baseline (code_4097, 512 tokens, k = 2, `BESPOKE_PROF=ev gpu-spec-eval`): plain 46.3 t/s, speculative 58.0 t/s,
