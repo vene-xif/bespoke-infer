@@ -1,7 +1,7 @@
 //! CPU expert tier in the engine (WORKPLAN 3.6b, cuda LOG L-046). Non-resident experts listed in the CPU tier aren't
 //! staged over PCIe: `moe_build_desc` gives them phase 2 (no GPU compute), `cpu_post` puts the layer's input row and
 //! their ids in mapped host memory, a spinning worker computes them with bespoke-cpu while the GPU runs its own
-//! experts, and `cpu_gather` (after the GPU experts) waits for the answer and copies the outputs into place.
+//! experts, and `cpu_wait` + `cpu_copy_out` (after the GPU experts) wait for the answer and copy the outputs into place.
 //!
 //! Host block (i32 / f32 words): [0] post sequence, [16] done sequence, [31] rows T, [32] count, [33..] (slot, cpu id)
 //! pairs, floats from 256: the input rows (T × h, room for 8), from 256 + 8h the outputs (count × T × h).

@@ -46,10 +46,11 @@ RAM_EXL3 = 2.05e6        # mean EXL3 expert in the pinned store (~51 GB for 49 x
 CPU_US = [0, 89, 104, 119, 146, 174]   # 6-thread Q4L expert time by rows (1..5; extrapolated beyond)
 
 
-def cpu_us(rows):
-    if rows < len(CPU_US):
-        return CPU_US[rows]
-    return CPU_US[-1] + (rows - 5) * 28
+def cpu_us(rows, table=None):
+    t = table or CPU_US
+    if rows < len(t):
+        return t[rows]
+    return t[-1] + (rows - len(t) + 1) * 28
 
 
 # ---------------------------------------------------------------- trace
@@ -259,7 +260,7 @@ def layer_ms(n_res, misses, can_cpu, can_pcie, split, p):
         gpu = max(g * (n_res + n_p), tx * n_p + g if n_p else 0.0)
         t = gpu
         if cpu:
-            t = max(t, p["cpu_h"] + sum(cpu_us(r) for r in cpu) * 1e-3,
+            t = max(t, p["cpu_h"] + sum(cpu_us(r, p.get("cpu_us")) for r in cpu) * 1e-3,
                     (B_EXL3 * n_p + B_Q4L * len(cpu)) / p["ddr"] * 1e3)
         return t, n_p, len(cpu)
 
