@@ -693,3 +693,16 @@ Entry template:
   decodes) vs ~107 µs per PCIe-staged miss. Reopen conditions in L-060.
 - Simulator: `cpu_us` per-row costs can now be passed in params (in-place measurements give +8 % only with ≲ 110 µs).
 - Next: step 4 (Q4L quality, clean).
+
+## Step 4 · Q4L quality, clean · 2026-11-09
+- Done: `BESPOKE_CPU_FORCE=1` (every CPU-tier expert computed in Q4L on the CPU, resident or not). Full replacement
+  of every expert isn't possible on VENE (68 GB of Q4L beside the 51 GB pinned EXL3 store), so the 40 % tier
+  (v0g30-full: GPTQ 30 % damping, 9,840 coldest experts) is forced instead and the share of computations is counted.
+- Measured (`/mnt/barbara/bespoke/sim/q4l_kl.sh`, gpu-forward decode path, 4 KL cases, 1,412 positions):
+  EXL3 only KL 0.078369 (top-1 0.9285); Q4L int8 activations 0.081543 (+0.0032, top-1 0.9186); Q4L f32 activations
+  (`BESPOKE_CPU_REF=1`) 0.079389 (+0.0010, top-1 0.9200). Q4L share ≈ 19–22 % of all expert computations (≥ 49,152
+  posts × 2.66 experts over 1,412 × 48 × 10).
+- Read: the 4.5-bit GPTQ Q4L weights are close to EXL3 3.68 bpw for these experts (+0.001 at ~20 %); int8 activations
+  are ~2/3 of the added error. Rough linear extrapolation to every expert: +0.015 (int8) / +0.005 (f32). A CPU tier
+  that pays later should quantize activations more finely (int16, or per-16 blocks / Hadamard-rotated int8).
+- Next: step 5 (prefill vs Strata on the same prompts).

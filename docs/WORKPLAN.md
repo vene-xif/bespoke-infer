@@ -194,7 +194,7 @@ Other crates (`exl3`, `model`, `oracle`, `quant`, `cpu`, `vulkan`) stay under `c
      staged-only admission; ledger toggles.
    - [-] 3d (dropped with 3c's result) Calibrate the simulator's CPU costs from 3a–3c, size the tier (RAM: 51 GB EXL3 + Q4L ≤ ~35 GB), held-out
      deterministic A/B, then W1.
-4. **Q4L quality, clean:** full-model KL with Q4L replacing EXL3 for every expert (f32 and int8 activations) — the
+4. [x] **Q4L quality, clean** (done 2026-11-09, WORKLOG "Step 4": forced 40 % tier ≈ 20 % of computations: +0.0032 KL int8 activations, +0.0010 f32; ~2/3 of the error is the int8 activations). Original: full-model KL with Q4L replacing EXL3 for every expert (f32 and int8 activations) — the
    current +0.003 is diluted (~3–4 % of expert computations).
 5. **Prefill vs Strata, measured on the same prompts** (depth sweep, both engines; Strata's 1,573–2,040 t/s comes only
    from its log). Then, with counters: grouped expert GEMM (~93 µs/token for ~1.5 µs of math), f16 dense GEMM (~26 % of
