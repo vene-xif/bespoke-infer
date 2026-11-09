@@ -106,6 +106,9 @@ impl CpuTier {
                 let dry = std::env::var("BESPOKE_CPU_DRY").is_ok();
                 let (mut posts, mut nexp, mut busy) = (0u64, 0u64, 0f64);
                 let mut hist = [0u64; 11];
+                // Finer stats (BESPOKE_CPU_STATS=1): input read, forward per expert by rows (1..8), output write.
+                let (mut t_in, mut t_out) = (0f64, 0f64);
+                let mut fw = [(0u64, 0f64); 9];
                 while !stop.load(Ordering::Relaxed) {
                     let v = post.load(Ordering::Acquire);
                     if v == last {
@@ -118,14 +121,21 @@ impl CpuTier {
                     unsafe {
                         let rows = (std::ptr::read_volatile(hp.add(31)) as usize).clamp(1, 8);
                         let x = std::slice::from_raw_parts(hp.add(256) as *const f32, rows * h).to_vec();
+                        let t1 = std::time::Instant::now();
+                        t_in += (t1 - t0).as_secs_f64();
                         for q in 0..n {
                             if dry {
                                 std::ptr::write_bytes((hp.add(256) as *mut f32).add(8 * h + q * rows * h), 0, rows * h);
                                 continue;
                             }
                             let id = std::ptr::read_volatile(hp.add(34 + 2 * q)) as usize;
+                            let tf = std::time::Instant::now();
                             let y = if f32_ref { experts[id].forward_f32(&x, rows) } else { experts[id].forward(&pool, &x, rows) };
+                            let tw = std::time::Instant::now();
+                            fw[rows].0 += 1;
+                            fw[rows].1 += (tw - tf).as_secs_f64();
                             std::ptr::copy_nonoverlapping(y.as_ptr(), (hp.add(256) as *mut f32).add(8 * h + q * rows * h), rows * h);
+                            t_out += tw.elapsed().as_secs_f64();
                         }
                     }
                     done.store(v, Ordering::Release);
@@ -137,6 +147,9 @@ impl CpuTier {
                         if posts % 8192 == 0 {
                             eprintln!("[cpu tier] {posts} posts, {:.2} experts/post, {:.1} µs busy/post, hist {:?}", nexp as f64 / posts as f64,
                                       busy * 1e6 / posts as f64, &hist[..4]);
+                            let by: Vec<String> = (1..9).filter(|&r| fw[r].0 > 0).map(|r| format!("T{r}: {} × {:.0} µs", fw[r].0, fw[r].1 * 1e6 / fw[r].0 as f64)).collect();
+                            eprintln!("[cpu tier]   input {:.1} µs/post, output {:.1} µs/expert, forward {}", t_in * 1e6 / posts as f64,
+                                      t_out * 1e6 / nexp.max(1) as f64, by.join(", "));
                         }
                     }
                 }
