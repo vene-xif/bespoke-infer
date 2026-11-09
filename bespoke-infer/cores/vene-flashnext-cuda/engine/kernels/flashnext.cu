@@ -705,16 +705,30 @@ extern "C" __global__ void moe_build_desc(const int* __restrict__ idx, const int
                                           const Exl3Desc* __restrict__ shared3, int l, int n_exp, int nr,
                                           Exl3Desc* __restrict__ gu, Exl3Desc* __restrict__ dn,
                                           int* __restrict__ stage_ctr, int n_stage, unsigned long long stage_dev, int* __restrict__ stage_rec,
-                                          const int* __restrict__ cpu_tab, int cpu_cap)
+                                          const int* __restrict__ cpu_tab, int cpu_cap, int cpu_frac_milli)
 {
     __shared__ int cpu_n;
+    __shared__ int pick[32];
     if (threadIdx.x == 0) cpu_n = 0;
-    __syncthreads();
     // Row blockIdx.x (multi-row MoE): its own idx / stage_rec / descriptor slices.
     idx += blockIdx.x * nr;
     stage_rec += blockIdx.x * nr;
     gu += blockIdx.x * 2 * (nr + 1);
     dn += blockIdx.x * (nr + 1);
+    // Balanced split (cpu_frac_milli >= 0, BESPOKE_CPU_FRAC, cuda LOG L-060): of the layer's M misses the CPU takes
+    // k = min(cap, round(frac * M)) CPU-tier ones; otherwise the first cap CPU-tier misses (L-046).
+    if (cpu_tab && cpu_frac_milli >= 0 && threadIdx.x == 0)
+    {
+        int m = 0;
+        for (int j = 0; j < nr; ++j) { pick[j] = 0; m += resid[(size_t) l * n_exp + idx[j]] < 0; }
+        int k = min(cpu_cap, (m * cpu_frac_milli + 500) / 1000);
+        for (int j = 0; j < nr && k > 0; ++j)
+        {
+            size_t key = (size_t) l * n_exp + idx[j];
+            if (resid[key] < 0 && cpu_tab[key] >= 0) { pick[j] = 1; --k; }
+        }
+    }
+    __syncthreads();
     int t = threadIdx.x;
     if (t > nr) return;
     Exl3Desc g, u, d;
@@ -727,7 +741,8 @@ extern "C" __global__ void moe_build_desc(const int* __restrict__ idx, const int
         unsigned long long to = 0;
         int ph = 0;
         if (slot >= 0) { to = slot_tab[slot]; stage_rec[t] = -2; }
-        else if (cpu_tab && cpu_tab[key] >= 0 && atomicAdd(&cpu_n, 1) < cpu_cap) { stage_rec[t] = -3; ph = 2; }   // CPU tier (cuda LOG L-046)
+        else if (cpu_tab && (cpu_frac_milli >= 0 ? pick[t] == 1 : (cpu_tab[key] >= 0 && atomicAdd(&cpu_n, 1) < cpu_cap)))
+        { stage_rec[t] = -3; ph = 2; }   // CPU tier (cuda LOG L-046 / L-060)
         else
         {
             int ss = atomicAdd(stage_ctr, 1);
@@ -2418,11 +2433,12 @@ extern "C" __global__ void moe_desc_uniq(const int* __restrict__ idx, const int*
                                          Exl3Desc* __restrict__ gu, Exl3Desc* __restrict__ dn, int* __restrict__ pos, int* __restrict__ rec,
                                          int* __restrict__ uniq_id, int* __restrict__ uniq_rec,
                                          int* __restrict__ stage_ctr, int n_stage, unsigned long long stage_dev,
-                                         const int* __restrict__ cpu_tab, int cpu_cap)
+                                         const int* __restrict__ cpu_tab, int cpu_cap, int cpu_frac_milli)
 {
     __shared__ int ids[128];
     __shared__ int nu;
     __shared__ int cpu_n;
+    __shared__ int nrows[128], pick[128];
     if (threadIdx.x == 0) cpu_n = 0;
     __syncthreads();
     int U = t_rows * nr + 1, tid = threadIdx.x;
@@ -2454,6 +2470,24 @@ extern "C" __global__ void moe_desc_uniq(const int* __restrict__ idx, const int*
     }
     __syncthreads();
     if (tid < nq) pos[tid] = slot_of[first_of[tid]];
+    if (tid < 128) { nrows[tid] = 0; pick[tid] = 0; }
+    __syncthreads();
+    if (tid < nq) atomicAdd(&nrows[slot_of[first_of[tid]]], 1);
+    __syncthreads();
+    // Balanced split (L-060): the CPU takes k = min(cap, round(frac * M)) of the layer's M unique misses, the CPU-tier
+    // ones used by the fewest rows first (CPU cost grows with rows, the GPU's barely).
+    if (cpu_tab && cpu_frac_milli >= 0 && tid == 0)
+    {
+        int m = 0;
+        for (int q = 0; q < nu; ++q) m += resid[(size_t) l * n_exp + ids[q]] < 0;
+        int k = min(cpu_cap, (m * cpu_frac_milli + 500) / 1000);
+        for (int r = 1; r <= t_rows && k > 0; ++r)
+            for (int q = 0; q < nu && k > 0; ++q)
+            {
+                size_t key = (size_t) l * n_exp + ids[q];
+                if (nrows[q] == r && resid[key] < 0 && cpu_tab[key] >= 0) { pick[q] = 1; --k; }
+            }
+    }
     __syncthreads();
     if (tid < U)
     {
@@ -2468,7 +2502,8 @@ extern "C" __global__ void moe_desc_uniq(const int* __restrict__ idx, const int*
             unsigned long long to = 0;
             int ph = 0, sr;
             if (slot >= 0) { to = slot_tab[slot]; sr = -2; }
-            else if (cpu_tab && cpu_tab[key] >= 0 && atomicAdd(&cpu_n, 1) < cpu_cap) { sr = -3; ph = 2; }   // CPU tier (L-046)
+            else if (cpu_tab && (cpu_frac_milli >= 0 ? pick[tid] == 1 : (cpu_tab[key] >= 0 && atomicAdd(&cpu_n, 1) < cpu_cap)))
+            { sr = -3; ph = 2; }   // CPU tier (L-046 / L-060)
             else
             {
                 int ss = atomicAdd(stage_ctr, 1);

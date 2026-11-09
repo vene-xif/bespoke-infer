@@ -190,6 +190,18 @@ impl ExpertStore {
     }
 }
 
+fn admit_staged() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("BESPOKE_ADMIT_STAGED").as_deref() == Ok("1"))
+}
+
+/// BESPOKE_CPU_FRAC=f (cuda LOG L-060): balanced CPU / PCIe split of each layer's misses (the CPU takes
+/// min(cap, round(f · misses)) CPU-tier ones, fewest rows first); unset: the first `cap` CPU-tier misses (L-046).
+pub(crate) fn cpu_frac_milli() -> &'static i32 {
+    static V: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    V.get_or_init(|| std::env::var("BESPOKE_CPU_FRAC").ok().and_then(|v| v.parse::<f64>().ok()).map(|f| (f * 1000.0).round() as i32).unwrap_or(-1))
+}
+
 /// BESPOKE_DBG_VA=1: print device ranges allocated / freed at run time (debugging copy-engine MMU faults, Xid 31).
 pub(crate) fn dbg_va(what: &str, base: u64, bytes: usize) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -485,7 +497,11 @@ impl ExpertCache {
                     self.misses += 1;
                     let ns = self.hist.get(&key).copied().unwrap_or(0.0) + gain;
                     self.hist.insert(key, ns);
-                    cand.push((ns, key));
+                    // BESPOKE_ADMIT_STAGED=1 (L-060): only experts staged this step enter the cache (device-to-device);
+                    // CPU-computed misses would need a PCIe copy each.
+                    if !admit_staged() || staged.contains_key(&key) {
+                        cand.push((ns, key));
+                    }
                 }
             }
         }
@@ -2619,7 +2635,7 @@ impl<'a> Engine<'a> {
             b.arg(&idx).arg(&self.resid_dev).arg(&self.sdesc_dev).arg(&self.range_dev).arg(&store_dev).arg(&self.cache.slot_tab)
                 .arg(&slot_bytes).arg(&shared).arg(&li).arg(&nexp).arg(&nri).arg(&ti).arg(&mut gu).arg(&mut dn).arg(&mut pos)
                 .arg(&mut rec).arg(&mut uid).arg(&mut urec).arg(&mut self.stage_ctr).arg(&n_stage).arg(&stage_dev)
-                .arg(&cpu_tab).arg(&cpu_cap);
+                .arg(&cpu_tab).arg(&cpu_cap).arg(cpu_frac_milli());
             unsafe { b.launch(LaunchConfig { grid_dim: (1, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 })? };
         }
         if cpu_on {
@@ -2816,7 +2832,7 @@ impl<'a> Engine<'a> {
             let mut b = s.launch_builder(&self.k.moe_desc);
             b.arg(&idx).arg(&self.resid_dev).arg(&self.sdesc_dev).arg(&self.range_dev).arg(&store_dev).arg(&self.cache.slot_tab)
                 .arg(&slot_bytes).arg(&shared).arg(&li).arg(&nexp).arg(&nri).arg(&mut gu).arg(&mut dn)
-                .arg(&mut self.stage_ctr).arg(&n_stage).arg(&stage_dev).arg(&mut rec).arg(&cpu_tab).arg(&cpu_cap);
+                .arg(&mut self.stage_ctr).arg(&n_stage).arg(&stage_dev).arg(&mut rec).arg(&cpu_tab).arg(&cpu_cap).arg(cpu_frac_milli());
             unsafe { b.launch(grid(t, 32, 0))? };
         }
         let ready = s.record_event(None)?;
@@ -2957,7 +2973,7 @@ impl<'a> Engine<'a> {
             let mut b = s.launch_builder(&self.k.moe_desc);
             b.arg(&idx).arg(&self.resid_dev).arg(&self.sdesc_dev).arg(&self.range_dev).arg(&store_dev).arg(&self.cache.slot_tab)
                 .arg(&slot_bytes).arg(&shared).arg(&li).arg(&nexp).arg(&nri).arg(&mut gu).arg(&mut dn)
-                .arg(&mut self.stage_ctr).arg(&n_stage).arg(&stage_dev).arg(&mut rec).arg(&cpu_tab).arg(&cpu_cap);
+                .arg(&mut self.stage_ctr).arg(&n_stage).arg(&stage_dev).arg(&mut rec).arg(&cpu_tab).arg(&cpu_cap).arg(cpu_frac_milli());
             unsafe { b.launch(grid(1, 32, 0))? };
         }
         let cpu_on = l < c.num_hidden_layers && self.cpu_tier.is_some();
