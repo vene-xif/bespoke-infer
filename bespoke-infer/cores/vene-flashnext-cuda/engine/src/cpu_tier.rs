@@ -102,6 +102,8 @@ impl CpuTier {
                 let stats = std::env::var("BESPOKE_CPU_STATS").is_ok();
                 // BESPOKE_CPU_REF=1: f32 activations (quality reference, slow).
                 let f32_ref = std::env::var("BESPOKE_CPU_REF").is_ok();
+                // BESPOKE_CPU_DRY=1 (diagnostic, wrong output): answer zeros at once — the handoff's own cost.
+                let dry = std::env::var("BESPOKE_CPU_DRY").is_ok();
                 let (mut posts, mut nexp, mut busy) = (0u64, 0u64, 0f64);
                 let mut hist = [0u64; 11];
                 while !stop.load(Ordering::Relaxed) {
@@ -117,6 +119,10 @@ impl CpuTier {
                         let rows = (std::ptr::read_volatile(hp.add(31)) as usize).clamp(1, 8);
                         let x = std::slice::from_raw_parts(hp.add(256) as *const f32, rows * h).to_vec();
                         for q in 0..n {
+                            if dry {
+                                std::ptr::write_bytes((hp.add(256) as *mut f32).add(8 * h + q * rows * h), 0, rows * h);
+                                continue;
+                            }
                             let id = std::ptr::read_volatile(hp.add(34 + 2 * q)) as usize;
                             let y = if f32_ref { experts[id].forward_f32(&x, rows) } else { experts[id].forward(&pool, &x, rows) };
                             std::ptr::copy_nonoverlapping(y.as_ptr(), (hp.add(256) as *mut f32).add(8 * h + q * rows * h), rows * h);
