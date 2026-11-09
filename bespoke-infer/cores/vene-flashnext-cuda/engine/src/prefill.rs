@@ -207,7 +207,10 @@ impl<'a> Engine<'a> {
         let mode = std::env::var("BESPOKE_PF_DENSE").unwrap_or_default();
         if (mode != "v1" && mode != "f32") || w.wtype >= 2 {
             let blocks = out.div_ceil(64) * t.div_ceil(64);
-            let ksplit = (164 / blocks.max(1)).clamp(1, (inp / 512).max(1)).min(16);
+            // Split-K up to ~`target` blocks in all (BESPOKE_PF_DENSE_TARGET, default 164 = 2 per SM; ncu: the hc-mix
+            // projection [1,024 × 10,240 → 320] ran 160 blocks at 16 % achieved occupancy, step 5).
+            let target: usize = std::env::var("BESPOKE_PF_DENSE_TARGET").ok().and_then(|v| v.parse().ok()).unwrap_or(164);
+            let ksplit = (target / blocks.max(1)).clamp(1, (inp / 512).max(1)).min(16);
             let mut part = tmp::<f32>(&s, ksplit * t * out)?;
             let ks = ksplit as i32;
             match (&pk.dense3, w.wtype) {
