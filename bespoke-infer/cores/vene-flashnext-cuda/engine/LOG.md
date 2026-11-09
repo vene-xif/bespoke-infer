@@ -977,3 +977,15 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   **Reopen if:** the in-place CPU expert drops to ≲ 100 µs at 1–4 rows and stops varying (worker pinning to physical
   cores away from the engine's host / n-gram threads, a smaller CPU format such as ~3.5 bits, prefetch of the next
   expert's weights) — measure with `BESPOKE_CPU_STATS=1` (forward time by rows).
+
+## L-061 · Prefill dense GEMM split-K target 164 → 492 blocks (found with ncu)
+- **Evidence (ncu, 8k prefill, step 5):** `dense_gemm3` grid (5,16,2) — the hyper-connection mix projection
+  [1,024 rows × K 10,240 → 320] — 776 launches, 278 ms (6.4 % of prefill kernel time) at 16 % achieved occupancy,
+  21 % SM / 17 % DRAM throughput: 160 blocks of 4 warps ≈ 8 warps per SM. `exl3_gemm2` for comparison runs at
+  78–79 % SM throughput (compute-bound on EXL3 decode).
+- **Change:** `BESPOKE_PF_DENSE_TARGET` (split-K aims at this many blocks in all), default 492 (6 per SM).
+- **Result (c8k prefill passes, gpu-spec-eval, 2 rounds):** 164: 4,862 / 4,864 / 4,888 / 4,920 ms; 328: 4,784 /
+  4,787 / 4,791 / 4,817; **492: 4,758 / 4,775 / 4,772 / 4,805 (−2.2 %)**; 656: 4,801 / 4,823 / 4,806 / 4,840.
+  Prefill KL (gpu-forward --prefill, wiki2_r0 / r1, natural_4097, code_4097, 12,400 positions): 164 0.097587, 492
+  0.093842 (summation order; not worse).
+- **Verdict:** ADOPTED (default 492).
