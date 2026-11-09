@@ -1011,3 +1011,22 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   interleaved: separate 4,718 / 4,749 / 4,758 (one cold 5,710 dropped), chained 4,690 / 4,669 / 4,672 / 4,681 ms
   (**−1.1 %**).
 - **Verdict:** ADOPTED (default). With L-061 / L-062: 8k prefill passes ~4,880 → ~4,680 ms today (−4 %).
+
+## L-064 · Prefill is independent of the pass length (WORKPLAN step 8)
+- **Sources found** (test: logits of positions 0–1,999 of code_4097 from a 2,000-token pass vs a 4,097-token pass,
+  `sim/passlen.py`): before, mean KL 0.0277, no identical row (L-055 measured 0.034). Dense split-K off alone: still
+  no identical row (KL 0.045). (1) **MoE combine order:** `moe_combine_csr` summed a token's experts inside a chunk in
+  rank order into a local sum, then added it to `out` — grouping and order followed the chunk partition, which depends
+  on T. (2) **Dense split-K:** the K-split count followed the row-tile count; the last micro-batch of a pass has fewer
+  rows.
+- **Change:** combine entries per token in chunk-local row order (= ascending expert id), accumulated sequentially into
+  `out` across chunks (chunks are in expert-id order): every token sums its experts in expert-id order for any
+  partition (`BESPOKE_PF_COMBINE_ORDER=rank`: old order within a chunk). Dense split-K computed at 1,024 rows (the
+  micro-batch) from the weight shape only.
+- **Result:** 2,000 of 2,000 rows identical (KL 0) between pass lengths, with split-K on (default target 492).
+  Prefill KL vs BF16, 12 cases (wiki2_r0–r9, natural_4097, code_4097; 29,224 positions): expert-id order 0.0834
+  (p99 1.18), rank order 0.0806 (p99 1.03), f64 accumulation in expert-id order 0.0841 (an almost exact sum is no
+  better: the rank-order difference is rounding variation, which prefill amplifies — L-048 / L-055). f64 accumulation
+  (+1.5 % time) deleted. c8k prefill passes 4,593–4,631 ms (warm), unchanged or faster.
+- **Verdict:** ADOPTED (default). Prefill checkpoints at any position are now exact: a prompt prefilled in segments
+  gives the same logits as in one pass (enables exact mid-pass checkpoints / caching, L-055 reopen).

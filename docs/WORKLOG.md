@@ -764,3 +764,13 @@ Entry template:
 - Next (not done): recycle touched buffers (entries the cache evicts / a pre-faulted spare) so exports skip page faults;
   find the rest of the import time; the tail: route the last few tokens through the same prefill pass where reuse
   doesn't need the turn-start checkpoint, or warm their experts during the main pass.
+
+## Step 8 · Prefill pass-length dependence · 2026-11-09 — FIXED (cuda LOG L-064)
+- Two sources: the MoE combine (rank order inside a chunk + per-chunk local sums: depended on the chunk partition,
+  which depends on T) and the dense split-K count (followed the row tiles; the last micro-batch differs). Fixed: fixed
+  expert-id summation order across chunks; split-K from the weight shape only.
+- Result: positions 0–1,999 identical between a 2,000- and a 4,097-token pass (was mean KL 0.028–0.034, no identical
+  row). Quality: 12-case prefill KL 0.0834 vs 0.0806 (rank order) and 0.0841 (f64 sum) — rounding variation, not a
+  systematic loss. Speed unchanged (c8k ~4,600 ms warm).
+- Consequence: segmented prefill (checkpoints at turn starts) is now exact; the L-055 single-pass-with-checkpoints idea
+  can be reopened for speed only.
