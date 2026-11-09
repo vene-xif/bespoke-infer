@@ -3840,8 +3840,9 @@ extern "C" __global__ void route_skip_missing(int* __restrict__ idx, float* __re
 extern "C" __global__ void cpu_post(const int* __restrict__ stage_rec, const int* __restrict__ idx, const int* __restrict__ cpu_tab,
                                     const float* __restrict__ x, volatile int* host, unsigned* __restrict__ seq, int l, int n_exp, int nr, int h)
 {
-    float* hx = (float*) (host + 256);
-    for (int i = threadIdx.x; i < h; i += blockDim.x) hx[i] = x[i];
+    // A layer without CPU-tier experts posts nothing (count 0, no input copy, no sequence bump): cpu_gather sees the
+    // count and returns at once (cuda LOG L-059; before, every layer paid a CPU round trip).
+    __shared__ int ns;
     if (threadIdx.x == 0)
     {
         int n = 0;
@@ -3849,7 +3850,12 @@ extern "C" __global__ void cpu_post(const int* __restrict__ stage_rec, const int
             if (stage_rec[j] == -3) { host[33 + 2 * n] = j; host[34 + 2 * n] = cpu_tab[(size_t) l * n_exp + idx[j]]; ++n; }
         host[32] = n;
         host[31] = 1;
+        ns = n;
     }
+    __syncthreads();
+    if (ns == 0) { __threadfence_system(); return; }
+    float* hx = (float*) (host + 256);
+    for (int i = threadIdx.x; i < h; i += blockDim.x) hx[i] = x[i];
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) { unsigned s = *seq + 1; *seq = s; __threadfence_system(); host[0] = (int) s; }
@@ -3861,10 +3867,13 @@ extern "C" __global__ void cpu_gather(volatile int* host, const unsigned* __rest
     __shared__ int n;
     if (threadIdx.x == 0)
     {
-        unsigned s = *seq;
-        while ((unsigned) host[16] != s) { __nanosleep(200); }
-        __threadfence_system();
-        n = host[32];
+        n = host[32];   // written by this layer's post (stream order); 0 = nothing was posted
+        if (n > 0)
+        {
+            unsigned s = *seq;
+            while ((unsigned) host[16] != s) { __nanosleep(200); }
+            __threadfence_system();
+        }
     }
     __syncthreads();
     const float* hy = (const float*) (host + 256) + 8 * h;
@@ -3880,8 +3889,7 @@ extern "C" __global__ void cpu_post_rows(const int* __restrict__ uniq_rec, const
                                          const float* __restrict__ x, volatile int* host, unsigned* __restrict__ seq, int l, int n_exp,
                                          int nu_max, int t, int h)
 {
-    float* hx = (float*) (host + 256);
-    for (int i = threadIdx.x; i < t * h; i += blockDim.x) hx[i] = x[i];
+    __shared__ int ns;
     if (threadIdx.x == 0)
     {
         int n = 0;
@@ -3889,7 +3897,12 @@ extern "C" __global__ void cpu_post_rows(const int* __restrict__ uniq_rec, const
             if (uniq_rec[q] == -3) { host[33 + 2 * n] = q; host[34 + 2 * n] = cpu_tab[(size_t) l * n_exp + uniq_id[q]]; ++n; }
         host[32] = n;
         host[31] = t;
+        ns = n;
     }
+    __syncthreads();
+    if (ns == 0) { __threadfence_system(); return; }   // nothing for the CPU (see cpu_post)
+    float* hx = (float*) (host + 256);
+    for (int i = threadIdx.x; i < t * h; i += blockDim.x) hx[i] = x[i];
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) { unsigned s = *seq + 1; *seq = s; __threadfence_system(); host[0] = (int) s; }
@@ -3901,10 +3914,13 @@ extern "C" __global__ void cpu_gather_rows(volatile int* host, const unsigned* _
     __shared__ int n;
     if (threadIdx.x == 0)
     {
-        unsigned s = *seq;
-        while ((unsigned) host[16] != s) { __nanosleep(200); }
-        __threadfence_system();
-        n = host[32];
+        n = host[32];   // written by this layer's post (stream order); 0 = nothing was posted
+        if (n > 0)
+        {
+            unsigned s = *seq;
+            while ((unsigned) host[16] != s) { __nanosleep(200); }
+            __threadfence_system();
+        }
     }
     __syncthreads();
     const float* hy = (const float*) (host + 256) + 8 * h;
