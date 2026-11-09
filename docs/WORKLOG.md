@@ -751,3 +751,16 @@ Entry template:
 - Read: the decode base step is spread over many small, latency-bound kernels plus PCIe staging; levers are fewer
   launches (fuse the small per-layer GEMVs / norms / hc kernels), staging (cache capacity, decay done), and the
   host turnaround — not the GEMV inner loop. Next: step 7.
+
+## Step 7 · W1 per-request fixed costs · 2026-11-09 (partly done)
+- Per fresh ~8k request (`BESPOKE_PF_TIME=total` job lines): previous conversation's checkpoint export at the start
+  of the request ~120 ms (336 MiB), turn-start snapshot 26–37 ms, 7-token tail after the snapshot 80–216 ms
+  (PCIe-bound tiny pass on a cache the prefill emptied); a cached turn's import 154–230 ms. Together ~5 % of W1 prefill.
+- Export breakdown (`BESPOKE_HOST_TIME=1`, new): DMA 9 ms through a pinned bounce buffer (new; neutral in total),
+  CPU copy into the fresh buffer ~70 ms = first-touch page faults, ~40 ms more for the recurrent state written the same
+  way. Skipping the zero-fill: no change. `MADV_HUGEPAGE` on the buffer: 57–65 ms when huge pages were free but 4.3 /
+  8.0 / 14.8 s compaction stalls on others → reverted. Import: copies 42 ms of 154–230 ms.
+- Not found as suspected: the prompt cache's own bookkeeping is cheap (`cache.put` ~0–9 ms).
+- Next (not done): recycle touched buffers (entries the cache evicts / a pre-faulted spare) so exports skip page faults;
+  find the rest of the import time; the tail: route the last few tokens through the same prefill pass where reuse
+  doesn't need the turn-start checkpoint, or warm their experts during the main pass.
