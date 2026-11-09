@@ -282,7 +282,7 @@ def simulate(events, slots, params, pinned=(), q4l=None, exl3=None, split="pcie"
     cur = None
 
     def new_phase():
-        d = {"T": [], "NR": [], "NM": [], "H2D": [], "drafts": 0, "steps": 0, "rows": 0, "ms": 0.0, "hits": 0, "misses": 0, "pcie": 0, "cpu": 0, "admit_h2d": 0,
+        d = {"T": [], "NR": [], "NM": [], "H2D": [], "drafts": 0, "draft_miss": 0, "steps": 0, "rows": 0, "ms": 0.0, "hits": 0, "misses": 0, "pcie": 0, "cpu": 0, "admit_h2d": 0,
              "by_t": Counter(), "ms_by_t": Counter()}
         out.append(d)
         return d
@@ -298,7 +298,9 @@ def simulate(events, slots, params, pinned=(), q4l=None, exl3=None, split="pcie"
             if phases and cur["steps"] and not cur["drafts"]:
                 cur = new_phase()       # gpu-spec-eval: plain steps, then speculative rounds
             cur["drafts"] += 1
-            cache.update([(MTP, e) for e in ev[1]], 1)
+            dk = [(MTP, e) for e in ev[1]]
+            cur["draft_miss"] += sum(1 for k in dk if not cache.resident(k))
+            cache.update(dk, 1)
             continue
         _, t, sets = ev
         ms = params["a0"] + params["a1"] * (t - 1)
@@ -387,9 +389,11 @@ def parse_log(path):
     plain, spec, rounds, drafts, acc = float(m.group(1)), float(m.group(2)), int(m.group(3)), int(m.group(4)), int(m.group(5))
     m = re.search(r"per round: verify ([\d.]+) ms", s)
     verify = float(m.group(1))
+    m = re.search(r"drafting ([\d.]+) ms", s)
+    drafting = float(m.group(1)) if m else None
     m = re.search(r"plain decode cache hit rate ([\d.]+)", s)
     hit = float(m.group(1)) if m else None
-    return {"slots": slots, "plain_ms": 1e3 / plain, "verify_ms": verify, "rounds": rounds, "drafts": drafts,
+    return {"slots": slots, "plain_ms": 1e3 / plain, "verify_ms": verify, "drafting_ms": drafting, "rounds": rounds, "drafts": drafts,
             "accepted": acc, "spec_tps": spec, "plain_hit": hit}
 
 
@@ -408,6 +412,7 @@ def calib(prefixes, out, eval_params=None):
     # fit on per-step, per-layer resident / miss counts. gpu-spec-eval reports its second pass: the last plain phase
     # and the last speculative phase.
     data = []
+    drafts = []           # (run, simulated draft-layer misses per round, measured drafting ms per round)
     for pre, lg, ev in runs:
         # Elastic slots after each prefill: the VRAM left beyond the margin's 512 MiB reserve (max 4,096); runs in a
         # directory named *noel* ran with BESPOKE_ELASTIC=0.
@@ -420,6 +425,9 @@ def calib(prefixes, out, eval_params=None):
             arr = (np.array(d["T"]), np.array(d["NR"]), np.array(d["NM"]), np.array(d["H2D"]))
             hr = d["hits"] / max(1, d["hits"] + d["misses"])
             data.append((pre.split("/")[-1], name, arr, meas, hr, lg["plain_hit"]))
+        if lg["drafting_ms"] is not None:
+            drafts.append((pre.split("/")[-1], spec["draft_miss"] / max(1, spec["drafts"]), lg["drafting_ms"],
+                           lg["drafts"] / lg["rounds"]))
 
     def step_ms(x, arr):
         p = dict(zip(names, x))
@@ -447,6 +455,21 @@ def calib(prefixes, out, eval_params=None):
         print(f"  {run:24s} {name:5s} steps {len(T):4d} T {T.mean():.2f} sim hit {100 * hr:5.1f} %{extra:24s} "
               f"misses/step {NM.sum(1).mean():6.1f}  measured {meas:6.2f} ms  predicted {pr:6.2f} ms")
     print(f"relative error: mean {100 * sum(errs) / len(errs):.1f} %, max {100 * max(errs):.1f} %")
+    # Drafting per round = d_call * (drafts per round) + d_x * (first draft's MTP-layer misses per round): the trace
+    # holds only each round's first draft, whose misses stand in for the round's.
+    if drafts:
+        X = np.array([[k, m] for _, m, _, k in drafts])
+        y = np.array([v for _, _, v, _ in drafts])
+        if eval_params and "d_call" in ep:
+            dc, dx = ep["d_call"], ep["d_x"]
+        else:
+            (dc, dx), *_ = np.linalg.lstsq(X, y, rcond=None)
+        p["d_call"], p["d_x"] = float(dc), float(dx)
+        de = [abs(dc * k + dx * m - v) / v for _, m, v, k in drafts]
+        print(f"drafting: {dc:.2f} ms per draft call + {dx:.3f} ms per draft-layer miss; error mean "
+              f"{100 * np.mean(de):.1f} %, max {100 * max(de):.1f} %")
+        for r, m, v, k in drafts:
+            print(f"  {r:24s} drafts/round {k:4.2f} misses/round {m:5.2f}  measured {v:5.2f}  predicted {dc * k + dx * m:5.2f} ms")
     if out:
         json.dump(p, open(out, "w"), indent=1)
 
@@ -472,7 +495,7 @@ def sweep(a):
     print(f"trace {a.trace}: {len(steps)} steps, {sum(e[1] for e in steps)} rows, prefill passes "
           f"{sum(1 for e in ev if e[0] == 'pf')}; params {p}")
     hdr = f"{'el':>5} {'decay':>6} {'adm':>4} {'slots':>6} {'pin':>5} {'exl3':>6} {'q4l':>6} {'split':>10} {'RAM GB':>6} {'hit %':>6} {'miss/st':>7} " \
-          f"{'pcie/st':>7} {'cpu/st':>6} {'h2d/st':>6} {'ms/step':>7} {'ms/row':>6}"
+          f"{'pcie/st':>7} {'cpu/st':>6} {'h2d/st':>6} {'ms/step':>7} {'ms/row':>6} {'dmiss':>5} {'d ms':>6}"
     if a.tokens_per_round:
         hdr += f" {'t/s':>6}"
     print(hdr)
@@ -492,8 +515,12 @@ def sweep(a):
         line = pre + (f"{slots:6d} {pin:5d} {ex:>6} {q:6d} {split:>10} {ram:6.1f} {100 * d['hits'] / max(1, d['hits'] + d['misses']):6.1f} "
                 f"{d['misses'] / n:7.1f} {d['pcie'] / n:7.1f} {d['cpu'] / n:6.1f} {d['admit_h2d'] / n:6.1f} {d['ms'] / n:7.2f} "
                 f"{d['ms'] / max(1, d['rows']):6.2f}")
+        dms = a.draft_ms
+        if "d_call" in p and d["drafts"] and a.drafts_per_round:
+            dms = p["d_call"] * a.drafts_per_round + p["d_x"] * d["draft_miss"] / d["drafts"] + a.host_ms
+        line += f" {d['draft_miss'] / max(1, d['drafts']):5.2f} {dms:6.2f}"
         if a.tokens_per_round:
-            line += f" {1e3 * a.tokens_per_round / (d['ms'] / n + a.draft_ms):6.1f}"
+            line += f" {1e3 * a.tokens_per_round / (d['ms'] / n + dms):6.1f}"
         print(line, flush=True)
 
 
@@ -520,7 +547,11 @@ def main():
     w.add_argument("--decay", type=lambda v: [float(x) for x in v.split(",")], default=[0.997])
     w.add_argument("--admit", type=lambda v: [int(x) for x in v.split(",")], default=[64])
     w.add_argument("--tokens-per-round", type=float)
-    w.add_argument("--draft-ms", type=float, default=0.0, help="per-round drafting + host time added for t/s")
+    w.add_argument("--draft-ms", type=float, default=0.0, help="per-round drafting + host time added for t/s "
+                   "(used when the parameters have no drafting model)")
+    w.add_argument("--drafts-per-round", type=float, help="drafts per round (from the run's logs) for the drafting model")
+    w.add_argument("--host-ms", type=float, default=1.0, help="per-round host time beside the modelled drafting "
+                   "(rollback + host picks, ~1.0 ms in gpu-spec-eval)")
     a = ap.parse_args()
     if a.cmd == "stats":
         ev = load_trace(a.trace)
