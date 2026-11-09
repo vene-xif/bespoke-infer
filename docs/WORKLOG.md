@@ -735,3 +735,19 @@ Entry template:
   ~4,880 → ~4,680 ms over L-061 / L-062 / L-063. Remaining prefill profile: exl3_gemm2 (compute-bound on EXL3
   decode), grouped GEMM, attention, DeltaNet scan, the dense-projection rotations. Step 5 closed for now; the gap to warm
   Strata (1.1–1.5×) is mostly the EXL3 decode cost of our format.
+
+## Step 6 · Decode base step with counters · 2026-11-09
+- Decode kernel ranking (nsys, greedy speculative phase, wiki2_r5, `prof/dec-1109`): batch_gemv11 42 % (EXL3 GEMVs),
+  moe_stage 28 % (missed experts over PCIe, 230 µs per launch, partly overlapped), then many small kernels (rot_in_xb,
+  gdn_step, hc_*_rows, attention partials ≤ 3 % each).
+- ncu on batch_gemv11 (application replay, graph nodes): large GEMVs (grids 768×1, 160×1×5; 24–46 µs) 54 % SM / 63–66 %
+  DRAM at 1.17–1.22 waves; small ones (~7–8 µs) 27–29 % SM / 18–20 % DRAM (latency-bound); tiny ones (5 µs) 9 % SM.
+  **Correction to STATUS (2026-11-08):** decode GEMVs are not at an integer-decode ceiling (prefill's exl3_gemm2 is, at
+  78–79 % SM); large ones run near two thirds of DRAM bandwidth, small ones are latency-bound.
+- Split-K block target (`BESPOKE_SPLIT_TARGET`, standalone probe on real tensors, T = 1 / 3): 1,312 vs 656 gives q_proj
+  44.1 → 40.8 µs, other projections 0–4 %, 1,968+ slower — ≲ 0.1 ms per verify round; not adopted (changes summation
+  order). End-to-end A/Bs of such changes are confounded: different summation order → different text → different
+  routing (wiki2_r5 −7 %, sql_code_1025 +11 %, both reproducible).
+- Read: the decode base step is spread over many small, latency-bound kernels plus PCIe staging; levers are fewer
+  launches (fuse the small per-layer GEMVs / norms / hc kernels), staging (cache capacity, decay done), and the
+  host turnaround — not the GEMV inner loop. Next: step 7.
