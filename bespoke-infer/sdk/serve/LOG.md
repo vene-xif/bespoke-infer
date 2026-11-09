@@ -157,3 +157,24 @@ None.
   parsing and structured output ("prompt_and_validate"), so Bespoke's llguidance grammars apply only on Bespoke's
   own HTTP server.
 - **Verdict:** ADOPTED. GUI check in WORKPLAN 1.6.
+
+## L-010 · Merged into the SDK: one serving crate for every core (P0.1)
+
+- **Date:** 2026-11-09
+- **Change:** the old `crates/serve` (this LOG's history) becomes `sdk/serve` (`bespoke-sdk-serve`), replacing the lean
+  v0 contract server the skeleton core used. Kept: the `Backend` trait, the job loop (speculative decoding, prompt
+  cache with checkpoints / export / import, constrained decoding, n_probs, timings), llama.cpp extras, the Strata
+  engine protocol, output parsing. Sampler and text are the SDK crates (`sampler` / `text` re-exports; the SDK text
+  crate carries the HF `tojson` fix the old copy lacked). New `contract` module (DESIGN 1b.1): `run(addr, CoreInfo,
+  engine)` binds at once and loads the engine on its own thread with `progress(stage, fraction)` → `/health`
+  (`loading` / `ready` / `failed`, generating endpoints answer 503 until ready), `/capabilities` (contract 1, features,
+  grammar reported from llguidance availability), `/metrics` (required counters + last job's timings).
+- **Bug fixed (found by the contract's cancellation test):** a streamed request kept generating after the client
+  went away — the SSE task ignored failed sends and kept draining the job's token channel, so the worker never saw
+  the disconnect (skeleton: a 3,000-token stream cut after 1 s ran to 1,369 tokens / EOS). The task now stops when the
+  client side is closed; the job ends at its next token (same test: 81 tokens, `cancelled` 1). Non-streamed requests
+  already stopped (the dropped receiver fails the worker's send).
+- **Migrations:** skeleton core implements `Backend` (gains the prompt-reuse logic and constrained decoding for
+  free); the `bespoke` CLI's `start_server` uses `contract::run`.
+- Tests: `cargo test -p bespoke-sdk-serve` 11 passed. Skeleton through the shell on cherry: health, capabilities,
+  chat, thinking, metrics, cancellation verified.

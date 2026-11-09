@@ -1559,61 +1559,24 @@ impl bespoke_serve::Backend for GpuBackend<'_> {
     }
 }
 
-/// Run the OpenAI server around an engine thread. `engine` builds the backend on its own thread (engines borrow
-/// the checkpoint they load), reports readiness, then serves jobs.
+/// Run the contract endpoint (sdk/serve `contract::run`) around an engine thread. `engine` builds the backend on its
+/// own thread (engines borrow the checkpoint they load), reports readiness, then serves jobs.
 #[cfg(any(feature = "cuda", feature = "vulkan"))]
 fn start_server<F>(model: &std::path::Path, name: String, addr: String, ctx: usize, max_tokens: usize, thinking: bool, engine: F) -> Result<()>
 where
     F: FnOnce(std::sync::mpsc::Receiver<bespoke_serve::server::Job>, &dyn Fn()) -> Result<()> + Send + 'static,
 {
-    use bespoke_serve::server::{serve, AppState};
-    use bespoke_serve::text::{ChatTemplate, Tokenizer};
-    let tok = Tokenizer::open(model)?;
-    let tpl = ChatTemplate::open(model, None)?;
-    let eos_ids: Vec<u32> = ["<|im_end|>", "<|endoftext|>"].iter().filter_map(|t| tok.token_id(t)).collect();
-    // Grammar support (constrained decoding) is built while the engine loads; logits width = config vocab_size.
-    let grammar_thread = {
-        let model = model.to_path_buf();
-        let eos = eos_ids.clone();
-        std::thread::spawn(move || -> Option<std::sync::Arc<bespoke_serve::constrain::GrammarFactory>> {
-            let cfg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(model.join("config.json")).ok()?).ok()?;
-            let nv = cfg.get("text_config").unwrap_or(&cfg).get("vocab_size")?.as_u64()? as usize;
-            let bytes = std::fs::read(model.join("tokenizer.json")).ok()?;
-            match bespoke_serve::constrain::GrammarFactory::new(&bytes, nv, &eos) {
-                Ok(g) => Some(std::sync::Arc::new(g)),
-                Err(e) => {
-                    eprintln!("[serve] constrained decoding unavailable: {e:#}");
-                    None
-                }
-            }
-        })
-    };
-    let (jtx, jrx) = std::sync::mpsc::channel();
-    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
-    std::thread::spawn(move || {
-        let rt = ready_tx.clone();
-        let ready = move || {
-            let _ = rt.send(Ok(()));
-        };
-        if let Err(e) = engine(jrx, &ready) {
-            let _ = ready_tx.send(Err(format!("{e:#}")));
-        }
-    });
-    ready_rx.recv()?.map_err(|e| anyhow::anyhow!("engine failed to start: {e}"))?;
-    let state = std::sync::Arc::new(AppState {
-        model_name: name,
-        tpl,
-        tok,
-        jobs: std::sync::Mutex::new(jtx),
-        eos_ids,
-        defaults: bespoke_serve::sampler::SamplerParams::default(),
-        default_max_tokens: max_tokens,
+    let info = bespoke_serve::contract::CoreInfo {
+        name,
+        model_dir: model.to_path_buf(),
+        ctx,
+        max_tokens,
         default_thinking: thinking,
-        n_ctx: ctx,
-        grammar: grammar_thread.join().ok().flatten(),
-    });
-    eprintln!("[serve] listening on {addr}");
-    tokio::runtime::Runtime::new()?.block_on(serve(state, &addr))
+        features: serde_json::json!({"tools": true, "thinking": true, "streaming": true, "logprobs": true, "speculation": true,
+                                     "tokenize": true, "raw_completion": true, "vision": false}),
+        extra: serde_json::json!({}),
+    };
+    bespoke_serve::contract::run(&addr, info, move |jrx, _progress, ready| engine(jrx, ready))
 }
 
 #[cfg(feature = "cuda")]

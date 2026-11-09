@@ -121,24 +121,34 @@ fn read_cases(refs: &std::path::Path) -> Result<Vec<(String, Vec<u32>)>> {
 }
 
 /// The engine handed to the SDK server: one token in, logits out.
+/// The engine behind the SDK server (sdk/serve `Backend`): one sequence, its tokens, one token or a batch at a time.
+/// The server reuses a prompt that extends `tokens()` (live sequence; recurrent state can't rewind, so anything else
+/// resets).
 struct CoreEngine {
     vk: Vk,
     m: model::Model,
+    toks: Vec<u32>,
 }
 
-impl bespoke_sdk_serve::Engine for CoreEngine {
-    fn ctx(&self) -> usize {
-        self.m.ctx
-    }
-    fn reset(&mut self) {
+impl bespoke_sdk_serve::Backend for CoreEngine {
+    fn reset(&mut self) -> Result<()> {
+        self.toks.clear();
         self.m.reset();
+        Ok(())
     }
-    fn step(&mut self, token: u32, pos: usize) -> Result<Vec<f32>> {
+    fn step(&mut self, token: u32) -> Result<Vec<f32>> {
+        let pos = self.toks.len();
         self.m.step(&self.vk, token, pos)?;
+        self.toks.push(token);
         Ok(self.m.logits.read(0, self.m.cfg.vocab))
     }
-    fn prefill(&mut self, tokens: &[u32], start: usize) -> Result<Vec<f32>> {
-        self.m.prefill(&self.vk, tokens, start)?;
+    fn tokens(&self) -> &[u32] {
+        &self.toks
+    }
+    fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        let pos = self.toks.len();
+        self.m.prefill(&self.vk, tokens, pos)?;
+        self.toks.extend_from_slice(tokens);
         Ok(self.m.logits.read(0, self.m.cfg.vocab))
     }
 }
@@ -146,24 +156,28 @@ impl bespoke_sdk_serve::Engine for CoreEngine {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     if let Cmd::Serve { model, addr, ctx, name, effort } = cli.cmd {
-        let info = bespoke_sdk_serve::Info {
-            model: name,
+        let info = bespoke_sdk_serve::contract::CoreInfo {
+            name,
             model_dir: model.clone(),
             ctx,
-            default_effort: effort,
-            stop_tokens: vec!["<|im_end|>".into(), "<|endoftext|>".into()],
-            sampler: bespoke_sdk_sample::SamplerParams::default(),
+            max_tokens: 65536,
+            default_thinking: effort != "none",
+            features: json!({"tools": true, "thinking": true, "streaming": true, "logprobs": true, "speculation": false,
+                             "tokenize": true, "raw_completion": true, "vision": false}),
             extra: json!({"core": "skeleton-qwen35-vulkan"}),
         };
         let device = cli.device.clone();
-        return bespoke_sdk_serve::run(&addr, info, Box::new(move |progress: &dyn Fn(&str, f32)| {
+        return bespoke_sdk_serve::contract::run(&addr, info, move |jobs, progress, ready| {
             progress("vulkan device", 0.0);
             let vk = Vk::new(&device)?;
             progress("weights", 0.1);
             let ck = Checkpoint::open(&model)?;
             let m = model::Model::load(&vk, &ck, ctx)?;
-            Ok(Box::new(CoreEngine { vk, m }) as Box<dyn bespoke_sdk_serve::Engine>)
-        }));
+            let mut backend = CoreEngine { vk, m, toks: vec![] };
+            ready();
+            bespoke_sdk_serve::server::worker_loop(&mut backend, jobs);
+            Ok(())
+        });
     }
     let vk = Vk::new(&cli.device)?;
     eprintln!("device: {}", vk.name);

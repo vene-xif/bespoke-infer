@@ -73,6 +73,9 @@ pub async fn apply_template(State(st): State<Arc<AppState>>, Json(req): Json<Val
 /// llama.cpp `/completion`: `prompt` (string or token ids), `n_predict`, `n_probs` (pre-sampling top log-probs per
 /// generated token, as `completion_probabilities`), the usual sampling fields. Not streamed.
 pub async fn completion(State(st): State<Arc<AppState>>, Json(req): Json<Value>) -> Response {
+    if let Some(r) = crate::server::not_ready(&st) {
+        return r;
+    }
     let prompt: Vec<u32> = match req.get("prompt") {
         Some(Value::String(s)) => match st.tok.encode(s) {
             Ok(p) => p,

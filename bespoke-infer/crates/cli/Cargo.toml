@@ -13,7 +13,7 @@ half.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 bespoke-model = { path = "../model" }
 bespoke-oracle = { path = "../oracle" }
-bespoke-serve = { path = "../serve" }
+bespoke-serve = { package = "bespoke-sdk-serve", path = "../../sdk/serve" }
 bespoke-vulkan = { path = "../vulkan", optional = true }
 clap.workspace = true
 serde_json.workspace = true

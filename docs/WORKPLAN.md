@@ -144,7 +144,7 @@ Design source: plan-so-far sections A, C, D, E.
 
 Goal: Flash Next on VENE runs as a core behind the shell, with today's features and speed (no regression), so all
 later work happens in the new shape. Mapping:
-- [ ] **P0.1 SDK serve v1:** merge the old server (`crates/serve`: speculative decoding loop, multi-conversation prompt
+- [x] **P0.1 SDK serve v1** (done 2026-11-09, sdk/serve LOG L-010; also fixed streamed-request cancellation): merge the old server (`crates/serve`: speculative decoding loop, multi-conversation prompt
   cache with checkpoints / export / import, constrained decoding, n_probs, llama.cpp extras, timings / usage) into
   `sdk/serve`, plus the contract endpoints from the lean v0 (`/health` with loading stage, `/capabilities`,
   `/metrics`, cancellation) and canonical `reasoning_effort`. The engine-facing trait is the old `Backend` (defaults

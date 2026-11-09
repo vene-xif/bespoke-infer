@@ -181,7 +181,7 @@ dependencies = [
  "bespoke-exl3",
  "bespoke-model",
  "bespoke-oracle",
- "bespoke-serve",
+ "bespoke-sdk-serve",
  "bespoke-vulkan",
  "clap",
  "half",
@@ -281,9 +281,13 @@ dependencies = [
  "axum",
  "bespoke-sdk-sample",
  "bespoke-sdk-tokenize",
+ "llguidance",
+ "serde",
  "serde_json",
+ "tokenizers 0.23.2",
  "tokio",
  "tokio-stream",
+ "toktrie_hf_tokenizers",
 ]
 
 [[package]]
@@ -315,23 +319,6 @@ dependencies = [
  "memmap2",
  "safetensors",
  "serde_json",
-]
-
-[[package]]
-name = "bespoke-serve"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "axum",
- "llguidance",
- "minijinja",
- "minijinja-contrib",
- "serde",
- "serde_json",
- "tokenizers 0.23.2",
- "tokio",
- "tokio-stream",
- "toktrie_hf_tokenizers",
 ]
 
 [[package]]

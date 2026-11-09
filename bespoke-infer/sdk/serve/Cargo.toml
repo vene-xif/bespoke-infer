@@ -1,6 +1,6 @@
 [package]
 name = "bespoke-sdk-serve"
-description = "Core SDK: the core side of the shell-core contract (DESIGN 1b.1): canonical OpenAI chat endpoint, health, capabilities, metrics, cancellation, output parsing"
+description = "Core SDK: the core side of the shell-core contract (DESIGN 1b.1) — canonical OpenAI endpoint, health / capabilities / metrics, cancellation, speculative decoding loop, multi-conversation prompt cache, constrained decoding, llama.cpp extras, Strata engine protocol"
 edition.workspace = true
 license.workspace = true
 version.workspace = true
@@ -8,8 +8,14 @@ version.workspace = true
 [dependencies]
 anyhow.workspace = true
 axum = "0.8"
+llguidance = "1.9.1"
+serde.workspace = true
 serde_json.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync"] }
 tokio-stream = "0.1"
+toktrie_hf_tokenizers = "1.9.1"
 bespoke-sdk-sample = { path = "../sample" }
 bespoke-sdk-tokenize = { path = "../tokenize" }
+
+[dev-dependencies]
+tokenizers = { version = "0.23", default-features = false, features = ["onig"] }

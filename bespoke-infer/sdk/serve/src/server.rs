@@ -386,6 +386,8 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
         draft_accepted: n_accepted,
     };
     *job.stats.lock().unwrap() = Some(st.clone());
+    // A closed channel means the client went away (the loops above stop at the next token they can't send).
+    crate::contract::record(&st, job.out.is_closed());
     Ok(st)
 }
 
@@ -402,12 +404,27 @@ pub struct AppState {
     pub n_ctx: usize,
     /// Constrained decoding (None: grammar support unavailable; constrained requests get a 400).
     pub grammar: Option<std::sync::Arc<crate::constrain::GrammarFactory>>,
+    /// Engine load state (`/health`); requests that need the engine get 503 until it is ready.
+    pub health: Arc<std::sync::Mutex<crate::contract::Health>>,
+    /// `/capabilities` body.
+    pub caps: Value,
+}
+
+/// 503 unless the engine is ready.
+pub(crate) fn not_ready(st: &AppState) -> Option<Response> {
+    match &*st.health.lock().unwrap() {
+        crate::contract::Health::Ready => None,
+        crate::contract::Health::Loading { stage, .. } => Some(err(StatusCode::SERVICE_UNAVAILABLE, format!("core is loading ({stage}); see /health"))),
+        crate::contract::Health::Failed(r) => Some(err(StatusCode::SERVICE_UNAVAILABLE, format!("core failed to load: {r}"))),
+    }
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/v1/models", get(models))
         .route("/health", get(health))
+        .route("/capabilities", get(capabilities))
+        .route("/metrics", get(|| async { Json(crate::contract::metrics_json()) }))
         .route("/props", get(crate::llamacpp::props))
         .route("/tokenize", post(crate::llamacpp::tokenize))
         .route("/detokenize", post(crate::llamacpp::detokenize))
@@ -425,8 +442,18 @@ async fn models(State(st): State<Arc<AppState>>) -> Json<Value> {
         "context_length": st.n_ctx, "max_model_len": st.n_ctx, "meta": {"n_ctx": st.n_ctx, "n_ctx_train": st.n_ctx}}]}))
 }
 
-async fn health() -> Json<Value> {
-    Json(json!({"status": "ok"}))
+async fn health(State(st): State<Arc<AppState>>) -> Response {
+    match st.health.lock().unwrap().clone() {
+        crate::contract::Health::Loading { stage, progress } => {
+            (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"status": "loading", "stage": stage, "progress": progress}))).into_response()
+        }
+        crate::contract::Health::Ready => Json(json!({"status": "ready"})).into_response(),
+        crate::contract::Health::Failed(r) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"status": "failed", "reason": r}))).into_response(),
+    }
+}
+
+async fn capabilities(State(st): State<Arc<AppState>>) -> Json<Value> {
+    Json(st.caps.clone())
 }
 
 pub(crate) fn overflow(n_prompt: usize, n_ctx: usize) -> Response {
@@ -539,6 +566,9 @@ fn usage_json(n_prompt: usize, n_gen: usize, s: &Option<JobStats>) -> Value {
 }
 
 async fn chat(State(st): State<Arc<AppState>>, Json(req): Json<Value>) -> Response {
+    if let Some(r) = not_ready(&st) {
+        return r;
+    }
     let Some(messages) = req.get("messages") else { return err(StatusCode::BAD_REQUEST, "messages required") };
     let messages = match crate::request::normalize_messages(messages) {
         Ok(m) => m,
@@ -646,6 +676,11 @@ async fn chat(State(st): State<Arc<AppState>>, Json(req): Json<Value>) -> Respon
                 }
             };
             while let Some(msg) = rx.recv().await {
+                // Client gone (the SSE stream was dropped): stop draining, so the worker's next send fails and the
+                // job ends within one step (contract: cancellation; this task used to drain to the end).
+                if etx.is_closed() {
+                    break;
+                }
                 match msg {
                     Ok(t) => {
                         n_gen += 1;
@@ -732,6 +767,9 @@ async fn chat(State(st): State<Arc<AppState>>, Json(req): Json<Value>) -> Respon
 }
 
 async fn completions(State(st): State<Arc<AppState>>, Json(req): Json<Value>) -> Response {
+    if let Some(r) = not_ready(&st) {
+        return r;
+    }
     let Some(prompt_text) = req.get("prompt").and_then(|p| p.as_str()) else { return err(StatusCode::BAD_REQUEST, "prompt (string) required") };
     let prompt = match st.tok.encode(prompt_text) {
         Ok(p) => p,
