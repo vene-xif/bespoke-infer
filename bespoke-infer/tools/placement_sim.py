@@ -176,7 +176,7 @@ class Cache:
             heapq.heappush(self.heap, x)
         return out
 
-    def update(self, keys, t=1):
+    def update(self, keys, t=1, allow=None):
         """keys: distinct (layer, expert) used by one step. Returns the admitted keys."""
         self.clock += 1
         if self.clock - self.base > self.period:
@@ -195,7 +195,7 @@ class Cache:
                 self.misses += 1
                 ns = self.hist.get(k, 0.0) + gain
                 self.hist[k] = ns
-                if self.admissible is None or k in self.admissible:
+                if (self.admissible is None or k in self.admissible) and (allow is None or k in allow):
                     cand.append((ns, k))
         cand.sort(reverse=True)
         admitted = []
@@ -274,7 +274,7 @@ def layer_ms(n_res, misses, can_cpu, can_pcie, split, p):
 
 
 def simulate(events, slots, params, pinned=(), q4l=None, exl3=None, split="pcie", borrow=448, phases=False, record=False,
-             elastic=0, decay=0.98, admit=64):
+             elastic=0, decay=0.98, admit=64, admit_staged=False):
     """q4l / exl3: sets of (layer, expert) with that copy in RAM (None = all for exl3, none for q4l)."""
     q4l = q4l or set()
     cache = Cache(slots, pinned=pinned, borrow=borrow, admissible=exl3, elastic=elastic, decay=decay, admit=admit)
@@ -333,7 +333,7 @@ def simulate(events, slots, params, pinned=(), q4l=None, exl3=None, split="pcie"
             else:
                 # which ones went to PCIe: the forced ones plus the most-rows ones (layer_ms gives the CPU the fewest)
                 staged.update(k for k, x, c in zip(mk, cp, cc) if x and not c)
-        adm = cache.update(keys, t)
+        adm = cache.update(keys, t, allow=staged if admit_staged else None)
         h2d = sum(1 for k in adm if k not in staged)
         ms += params["t_x"] * h2d
         cur["admit_h2d"] += h2d
@@ -501,9 +501,9 @@ def sweep(a):
     if a.tokens_per_round:
         hdr += f" {'t/s':>6}"
     print(hdr)
-    for el, dec, adm, slots, pin, q, ex, split in itertools.product(a.elastic, a.decay, a.admit, a.slots, a.pin, a.q4l,
-                                                                   a.exl3, a.split):
-        pre = f"{el:5d} {dec:6.4f} {adm:4d} "
+    for el, dec, adm, slots, pin, q, ex, split, ast in itertools.product(a.elastic, a.decay, a.admit, a.slots, a.pin,
+                                                                        a.q4l, a.exl3, a.split, a.admit_staged):
+        pre = f"{el:5d} {dec:6.4f} {adm:4d}{'s' if ast else ' '}"
         q4l = set(order[len(order) - q:]) if q else set()
         exl3 = None if ex == "all" else set(order[:int(ex)])
         if exl3 is not None:
@@ -512,7 +512,8 @@ def sweep(a):
                 print(pre + f"{slots:6d} {pin:5d} {ex:>6} {q:6d} {split:>10}  -- {len(missing)} experts have no copy")
                 continue
         ram = ((NL * NE if exl3 is None else len(exl3)) * RAM_EXL3 + len(q4l) * B_Q4L) / 1e9
-        d = simulate(ev, slots, p, pinned=order[:pin], q4l=q4l, exl3=exl3, split=split, elastic=el, decay=dec, admit=adm)[0]
+        d = simulate(ev, slots, p, pinned=order[:pin], q4l=q4l, exl3=exl3, split=split, elastic=el, decay=dec, admit=adm,
+                     admit_staged=bool(ast))[0]
         n = max(1, d["steps"])
         line = pre + (f"{slots:6d} {pin:5d} {ex:>6} {q:6d} {split:>10} {ram:6.1f} {100 * d['hits'] / max(1, d['hits'] + d['misses']):6.1f} "
                 f"{d['misses'] / n:7.1f} {d['pcie'] / n:7.1f} {d['cpu'] / n:6.1f} {d['admit_h2d'] / n:6.1f} {d['ms'] / n:7.2f} "
@@ -548,6 +549,8 @@ def main():
     w.add_argument("--elastic", type=lambda v: [int(x) for x in v.split(",")], default=[0])
     w.add_argument("--decay", type=lambda v: [float(x) for x in v.split(",")], default=[0.98])
     w.add_argument("--admit", type=lambda v: [int(x) for x in v.split(",")], default=[64])
+    w.add_argument("--admit-staged", type=lambda v: [int(x) for x in v.split(",")], default=[0],
+                   help="1: only experts staged this step may be admitted (no H2D admissions of CPU-computed experts)")
     w.add_argument("--tokens-per-round", type=float)
     w.add_argument("--draft-ms", type=float, default=0.0, help="per-round drafting + host time added for t/s "
                    "(used when the parameters have no drafting model)")

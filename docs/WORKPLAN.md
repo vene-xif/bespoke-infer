@@ -181,6 +181,19 @@ Other crates (`exl3`, `model`, `oracle`, `quant`, `cpu`, `vulkan`) stay under `c
 3. **Strata-style CPU miss path, keeping our CPU-format (Q4L) copy:** the CPU as the main path for misses, every miss
    split between CPU and PCIe (`--pcie-frac`-like share), computed in parallel with the GPU without blocking; RAM plan
    without double copies (experts in the CPU tier aren't also pinned as EXL3); sized with (1).
+   **Plan (2026-11-09, from the simulator):** the existing tier (cuda L-046: phase-2 experts posted to spinning CPU
+   workers, gathered before the combine; verify rows supported) lost ~10 ms per round on VENE (WORKLOG 2.16) though
+   the CPU worked ~65 µs per post. Simulator (W1 trace, decay 0.98, CPU costs from microbenchmarks = upper bound):
+   12,000 Q4L experts, per-layer balanced split, **only staged experts admitted** (CPU-computed ones would need serial
+   H2D copies) → 72 t/s vs 65 without the tier; a fixed Strata-like 35 % PCIe share is worse than balanced.
+   - [ ] 3a Diagnose the 10 ms: greedy deterministic A/B (one case per process; tier off / on, cap 1 / 2 / 4) with
+     `BESPOKE_CPU_STATS=1` + per-layer gather-wait timing; DDR contention microbench (CPU expert kernel while H2D
+     copies run).
+   - [ ] 3b Fix what 3a finds (expected: GPU waiting on late CPU results, worker spin vs the host thread, DDR).
+   - [ ] 3c Balanced per-layer split (CPU takes misses while its estimated time ≤ the PCIe/GPU path) and
+     staged-only admission; ledger toggles.
+   - [ ] 3d Calibrate the simulator's CPU costs from 3a–3c, size the tier (RAM: 51 GB EXL3 + Q4L ≤ ~35 GB), held-out
+     deterministic A/B, then W1.
 4. **Q4L quality, clean:** full-model KL with Q4L replacing EXL3 for every expert (f32 and int8 activations) — the
    current +0.003 is diluted (~3–4 % of expert computations).
 5. **Prefill vs Strata, measured on the same prompts** (depth sweep, both engines; Strata's 1,573–2,040 t/s comes only
