@@ -740,8 +740,12 @@ extern "C" __global__ void moe_build_desc(const int* __restrict__ idx, const int
         int slot = resid[key];
         unsigned long long to = 0;
         int ph = 0;
-        if (slot >= 0) { to = slot_tab[slot]; stage_rec[t] = -2; }
-        else if (cpu_tab && (cpu_frac_milli >= 0 ? pick[t] == 1 : (cpu_tab[key] >= 0 && atomicAdd(&cpu_n, 1) < cpu_cap)))
+        // cpu_frac_milli == 2000 (BESPOKE_CPU_FORCE=1, quality measurement, step 4): every CPU-tier expert runs on the
+        // CPU, resident or not.
+        bool force = cpu_tab && cpu_frac_milli == 2000 && cpu_tab[key] >= 0;
+        if (force) { stage_rec[t] = -3; ph = 2; }
+        else if (slot >= 0) { to = slot_tab[slot]; stage_rec[t] = -2; }
+        else if (cpu_tab && cpu_frac_milli != 2000 && (cpu_frac_milli >= 0 ? pick[t] == 1 : (cpu_tab[key] >= 0 && atomicAdd(&cpu_n, 1) < cpu_cap)))
         { stage_rec[t] = -3; ph = 2; }   // CPU tier (cuda LOG L-046 / L-060)
         else
         {
@@ -2501,8 +2505,10 @@ extern "C" __global__ void moe_desc_uniq(const int* __restrict__ idx, const int*
             int slot = resid[key];
             unsigned long long to = 0;
             int ph = 0, sr;
-            if (slot >= 0) { to = slot_tab[slot]; sr = -2; }
-            else if (cpu_tab && (cpu_frac_milli >= 0 ? pick[tid] == 1 : (cpu_tab[key] >= 0 && atomicAdd(&cpu_n, 1) < cpu_cap)))
+            bool force = cpu_tab && cpu_frac_milli == 2000 && cpu_tab[key] >= 0;   // BESPOKE_CPU_FORCE (step 4)
+            if (force) { sr = -3; ph = 2; }
+            else if (slot >= 0) { to = slot_tab[slot]; sr = -2; }
+            else if (cpu_tab && cpu_frac_milli != 2000 && (cpu_frac_milli >= 0 ? pick[tid] == 1 : (cpu_tab[key] >= 0 && atomicAdd(&cpu_n, 1) < cpu_cap)))
             { sr = -3; ph = 2; }   // CPU tier (L-046 / L-060)
             else
             {

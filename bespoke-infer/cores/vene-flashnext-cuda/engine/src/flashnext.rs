@@ -199,6 +199,10 @@ fn admit_staged() -> bool {
 /// min(cap, round(f · misses)) CPU-tier ones, fewest rows first); unset: the first `cap` CPU-tier misses (L-046).
 pub(crate) fn cpu_frac_milli() -> &'static i32 {
     static V: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    // BESPOKE_CPU_FORCE=1 (2000): every CPU-tier expert on the CPU, resident or not (Q4L quality, WORKPLAN step 4).
+    if std::env::var("BESPOKE_CPU_FORCE").as_deref() == Ok("1") {
+        return V.get_or_init(|| 2000);
+    }
     V.get_or_init(|| std::env::var("BESPOKE_CPU_FRAC").ok().and_then(|v| v.parse::<f64>().ok()).map(|f| (f * 1000.0).round() as i32).unwrap_or(-1))
 }
 
