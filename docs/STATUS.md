@@ -7,6 +7,10 @@
 
 ## Now
 
+- **Bug found (2026-11-09), open:** a GPU memory fault (Xid 31) on a later prefill when elastic expert slots, the
+  prefill expert pool and borrowed cache slots meet (engine LOG L-057). Seen only in a multi-case eval so far, not in
+  serving, but serving uses the same path. Workaround `BESPOKE_ELASTIC=0`.
+
 - **Step 0 done (2026-11-09):** Flash Next on VENE now runs as core `vene-flashnext-cuda` behind the shell
   (`bespoke-infer/tools/vene-shell.sh start`, http://192.168.1.2:8095, web UI there too). Verified: logits
   byte-identical to the old engine, speculative output identical, API matrix all pass, W1 unchanged (prefill

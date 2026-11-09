@@ -898,3 +898,24 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
 - **Addendum (2026-11-09):** prefill HC RMSNorm with 256 instead of 1,024 threads per group (no bit-identity needed
   in prefill): c8k 4,907 / 4,920 / 4,928 / 4,945 ms (1,024) vs 4,907 / 5,097 / 4,897 / 4,928 ms (256) — no gain,
   toggle removed.
+
+## L-057 · Xid 31 (copy-engine MMU fault) on a later prefill with elastic slots + prefill pool + borrowing — OPEN
+- **Symptom (2026-11-09):** `gpu-spec-eval --case A,B --prompt 1024` dies on case B's prefill with
+  `CUDA_ERROR_LAUNCH_FAILED`; dmesg `Xid 31 … MMU Fault: ENGINE CE2 HUBCLIENT_CE0 … FAULT_PDE ACCESS_TYPE_VIRT_WRITE`.
+  Deterministic (every run; decay irrelevant). Case A's two passes (same reset → prefill → snapshot → decode →
+  restore → speculative sequence) pass.
+- **Bisection (2 cases, n 64):** passes with `BESPOKE_ELASTIC=0`, `BESPOKE_PF_POOL=0`, `BESPOKE_PF_POOL_SLOTS=0` (pool
+  allocated, nothing borrowed), `BESPOKE_PF_POOL_RESERVE_MIB=30000` (borrowing only, no allocated pool), and with
+  `CUDA_LAUNCH_BLOCKING=1`. Fails with `BESPOKE_GRAPH=0` and `BESPOKE_PF_POOL_SYNC=1` (earlier: in case A),
+  `BESPOKE_PF_BORROW=0`, and with a sync right after the pool allocation. Needs: elastic slots + allocated prefill pool
+  + borrowed cache slots in the same pass.
+- **Addresses (`BESPOKE_DBG_VA=1`, new):** fault @ 0x8_a4000000, inside case B's prefill pool
+  (0x88b55f400..0x8bfbe7500, 355 slots; ~slot 167) and inside the elastic range freed just before that prefill
+  (0x88795b400..0x8b3b9cd00): the pool is carved from memory the stream-ordered pool kept after the elastic free
+  (`pool_spare`). Borrowed slots (93) are base slots 7262–7447 with valid addresses, no duplicates.
+- **Changes kept (hygiene, did not fix it):** the main stream waits for the copy stream before the prefill pool is freed
+  / borrowed slots return; `elastic_grow` synchronizes the copy stream before trimming the memory pool.
+- **Not seen in serving yet** (three W1 runs today, 5 requests each, same path); risk is real. Workarounds:
+  `BESPOKE_ELASTIC=0` or one case per eval process.
+- **Next:** test whether the pool copies race the stream-ordered reuse of the freed elastic memory (allocate the pool
+  with `cuMemAlloc` outside the memory pool, or free the elastic pool with a synchronous free); then ncu / sanitizer.

@@ -173,6 +173,9 @@ Other crates (`exl3`, `model`, `oracle`, `quant`, `cpu`, `vulkan`) stay under `c
    misses; costs from measurements (PCIe ~85 µs per expert, CPU per expert under the shared ~40–45 GB/s DDR4 budget,
    GPU compute per layer, 1–2 copies per layer before a decode layer computes). Output: decode time per token per
    configuration — sizes the tiers by calculation instead of inference runs.
+1b. [ ] **Bug: Xid 31 on a later prefill with elastic slots + prefill pool + borrowing** (found 2026-11-09 by a
+   multi-case eval; engine LOG L-057, evidence and bisection there). Fix before more serving-path work; workaround
+   `BESPOKE_ELASTIC=0` or one case per eval process.
 2. **Hardware counters on VENE** (owner permission 2026-11-09): enable non-admin profiling for ncu; prerequisite for
    kernel work (prefill GEMMs, decode GEMVs).
 3. **Strata-style CPU miss path, keeping our CPU-format (Q4L) copy:** the CPU as the main path for misses, every miss
