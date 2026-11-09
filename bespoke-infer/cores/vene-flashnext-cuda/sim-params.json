@@ -1,9 +1,9 @@
 {
- "a0": 9.01067039454624,
- "a1": 1.4231277611692288,
- "g": 0.012744767557780123,
- "t_x": 0.12319968932705166,
+ "a0": 10.255897479142327,
+ "a1": 2.1749782609538904,
+ "g": 0.0110550291551548,
+ "t_x": 0.10686563461966837,
  "cpu_h": 0.016,
  "ddr": 45000000000.0,
- "_note": "placement_sim.py cost model, VENE RTX 3090 @280 W, fitted 2026-11-09 on 12 gpu-spec-eval runs (/mnt/barbara/bespoke/sim/calib), mean error 1.1 %. ms units; ddr B/s (not fitted)."
+ "_note": "placement_sim.py cost model, VENE RTX 3090 @280 W, fitted 2026-11-09 on 24 gpu-spec-eval runs (/mnt/barbara/bespoke/sim/calib + calib-noel: 4 cases x 3 cache sizes, elastic on/off), hit rates within 0.5 pt of the engine, step time mean error 1.3 %, max 5 %. ms units; cpu_h, ddr not fitted (microbenchmarks)."
 }

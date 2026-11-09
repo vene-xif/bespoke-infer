@@ -393,7 +393,7 @@ def parse_log(path):
             "accepted": acc, "spec_tps": spec, "plain_hit": hit}
 
 
-def calib(prefixes, out):
+def calib(prefixes, out, eval_params=None):
     from scipy.optimize import least_squares
     runs = []
     for pre in prefixes:
@@ -430,10 +430,14 @@ def calib(prefixes, out):
     def resid(x):
         return [(step_ms(x, arr) - meas) / meas for _, _, arr, meas, _, _ in data]
 
-    x0 = [DEFAULT[n] for n in names]
-    fit = least_squares(resid, x0, bounds=([0, 0, 0, 0], [50, 20, 1, 1]))
+    if eval_params:      # held-out check: predict with given parameters, no fitting
+        ep = json.load(open(eval_params))
+        fit = type("F", (), {"x": [ep[n] for n in names]})
+    else:
+        x0 = [DEFAULT[n] for n in names]
+        fit = least_squares(resid, x0, bounds=([0, 0, 0, 0], [50, 20, 1, 1]))
     p = dict(DEFAULT, **dict(zip(names, fit.x)))
-    print("fit:", {k: round(v, 4) if v < 1e6 else v for k, v in p.items()})
+    print("eval with" if eval_params else "fit:", {k: round(v, 4) if v < 1e6 else v for k, v in p.items()})
     errs = []
     for run, name, arr, meas, hr, ehit in data:
         pr = step_ms(fit.x, arr)
@@ -502,6 +506,7 @@ def main():
     c = sub.add_parser("calib")
     c.add_argument("runs", nargs="+")
     c.add_argument("--out")
+    c.add_argument("--eval", help="parameters JSON: predict the runs without fitting (held-out check)")
     w = sub.add_parser("sweep")
     w.add_argument("trace")
     w.add_argument("--params")
@@ -527,7 +532,7 @@ def main():
         print(f"Belady floor at {a.slots} slots: {m} misses of {n} uses ({100 * (1 - m / n):.1f} % hits), "
               f"{m / max(1, len(st)):.1f} misses/step")
     elif a.cmd == "calib":
-        calib(a.runs, a.out)
+        calib(a.runs, a.out, a.eval)
     else:
         sweep(a)
 

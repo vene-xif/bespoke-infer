@@ -596,3 +596,46 @@ Entry template:
 - Learned: moving the engine as a directory + mechanical CLI split kept identity trivially checkable (byte-identical
   logits); the request matrix through the shell is the check that catches proxy gaps.
 - Next: WORKPLAN step 1, expert-placement simulator.
+
+## Step 1 · Expert-placement simulator · 2026-11-09 (validation of the first prediction still running)
+- Done: `bespoke-infer/tools/placement_sim.py` (`stats` / `calib` / `sweep`). Replays a `BESPOKE_ROUTE_TRACE` through a
+  replica of the engine's expert cache (decayed frequency, admission cap 64 × T, victims not used this step, history
+  kept; slots with identity: free-slot stack, elastic slots lent after each prefill and taken back with their
+  residents before the next, prefill borrowing of 448 lowest slots for passes >= 1024 rows) plus optional static
+  pinning, a RAM Q4L tier computed on the CPU (split `pcie` / `cpu` / `frac:F` = Strata's --pcie-frac / `balance` =
+  per-layer optimum) and RAM accounting. Cost per step = a0 + a1 (T − 1) + Σ_layers max(g · n_gpu, t_x · n_pcie + g,
+  CPU path, DDR bound) + t_x per H2D admission; rounds rebuilt from the trace (a run of rows after a draft record = one
+  verify step). Belady floor in `stats`. Fitted parameters: `cores/vene-flashnext-cuda/sim-params.json`.
+- Calibration (`/mnt/barbara/bespoke/sim/calib.sh`, `calib-noel.sh`): gpu-spec-eval (2 passes, plain + speculative,
+  512 tokens) on agent_code_513 / wiki2_r0 / code_4097 / natural_4097 × margins 1,536 / 5,632 / 9,728 MiB (7,448 /
+  5,714 / 3,980 base slots), with and without elastic slots (24 runs). First grid: the margins didn't change capacity
+  (elastic slots fill the freed VRAM) — found because the replica's hit rates diverged; modelled, plus a grid with
+  `BESPOKE_ELASTIC=0` for real capacity variation (engine hit 64–92 %, steps 17–69 ms).
+  - Replica hit rate vs engine (plain decode): within 0.5 points in all 24 runs.
+  - Fit (all 24): a0 10.3 ms, a1 2.2 ms/row, g 11.1 µs per computed expert, t_x 107 µs per staged miss; step time
+    error mean 1.3 %, max 5 %. **Leave-one-case-out** (owner: don't overfit): held-out case error mean 3.2 / 1.3 /
+    1.7 / 1.0 % (max 7.4 %, the 512-token case); t_x 100–112 µs and g 8.5–12.9 µs across folds.
+  - W1 (out of sample for the cost model; trace `/mnt/barbara/bespoke/sim/w1.bin`, 8,233 rounds of T = 3, 2.48
+    tokens/round): predicted 59.2 t/s vs measured 56.8 (that run).
+- Predictions on the W1 trace (decode t/s with measured drafting 6.4 ms/round; today 84.9 % hits, Belady floor at the
+  same capacity 94.4 %):
+  - Capacity: 4,000 slots 39 · 6,000 51 · **7,448 59** · 9,000 65 · 11,000 70 · 13,000 73 · 16,000 76 — VRAM for
+    experts is the strongest lever (~+3 t/s per 1,000 slots here).
+  - Static pinning of hot experts (ranked on the older independent trace): 1,000 / 2,000 / 4,000 / 6,000 pinned →
+    58.4 / 57.9 / 56.0 / 52.3: organic residency wins (as WORKLOG 2.2 suggested).
+  - Policy: decay 0.98–0.99 → 87.7 % hits, 63.0 t/s (+6–8 %); 0.995 60.4; 0.999 53.9; admission cap 16 / 64 / 256
+    matters little at 0.997. Cause: decay counts updates, and a verify round (T = 3 rows) is one update, so 0.997 is a
+    ~2.5× longer horizon than when it was tuned (L-025).
+  - CPU tier (Q4L, costs from microbenchmarks only — upper bound, not calibrated): 12,000 cold experts in Q4L
+    (83.5 GB RAM with all EXL3) balanced split 65.4 t/s, Strata-like 35 % PCIe 63.8; 17,000 (97 GB) 66.4 / 65.4.
+    Fast decay + CPU tier is worse than either (admission churn of CPU-computed experts needs serial H2D copies).
+- Decay on traces other than W1 (sim): mixed 2.2 trace −11 % ms/row at 0.98; code_4097 / natural_4097 −3 to −12 %;
+  wiki2_r0 neutral; agent_code_513 (big cache) +1 %. Better or neutral off W1 too.
+- Engine A/B, W1 (in-sample), interleaved 0.98 / 0.997 / 0.98 / 0.997: overall 59.2 / 54.7 / 58.7 / 61.8 t/s;
+  ms per round 41.4 / 44.4 / 42.5 / 41.2 — inconclusive: sampled text (temp 1) makes the same case vary 34–51
+  ms/round between runs. Queued on VENE: held-out sampled A/B (W1 p2 offsets, W2 p1+p2, W4;
+  `sim/decay_ab_heldout.sh`) and a deterministic greedy A/B on 5 cases never used for calibration or selection
+  (`sim/decay_det.sh`, traces for predicted-vs-measured delta).
+- Incident: I used `pkill -f` with a pattern from my own command line again (killed my shell; no other effect), and a
+  heredoc over ssh broke on an apostrophe (the script body ran on cherry; every command failed on missing paths, no
+  engine started). Remote scripts now go through scp.

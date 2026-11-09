@@ -168,7 +168,7 @@ Other crates (`exl3`, `model`, `oracle`, `quant`, `cpu`, `vulkan`) stay under `c
 0. [x] **Port the VENE engine into the new shape first** (owner; done 2026-11-09, step 0 above): Flash Next becomes a core behind the shell (DESIGN 1b),
    reusing the SDK where it fits. Everything built on the old engine before that is more porting later, so speed
    work waits for the port.
-1. **Expert-placement simulator.** Replay recorded routing traces (`BESPOKE_ROUTE_TRACE`, `tools/route_stats.py`)
+1. [~] **Expert-placement simulator** (built and calibrated 2026-11-09, `tools/placement_sim.py`, WORKLOG "Step 1"; validating the decay prediction on held-out workloads). Replay recorded routing traces (`BESPOKE_ROUTE_TRACE`, `tools/route_stats.py`)
    through a model of: pinned hot core, adaptive VRAM slice for travelling experts, CPU tier (Q4L), PCIe share of
    misses; costs from measurements (PCIe ~85 µs per expert, CPU per expert under the shared ~40–45 GB/s DDR4 budget,
    GPU compute per layer, 1–2 copies per layer before a decode layer computes). Output: decode time per token per
