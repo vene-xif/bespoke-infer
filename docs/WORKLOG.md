@@ -731,3 +731,7 @@ Entry template:
   exl3_gemm2 78–79 % SM throughput (EXL3 decode-bound, at its ceiling); dense_gemm3 hc-mix shape at 16 % occupancy
   (→ L-061, −2.2 %); grouped gate / up at ~1.2 waves (→ L-062, −1.0 %, byte-identical).
 - 8k prefill passes today: ~4,880 → ~4,710 ms (−3.5 %). Next: rotations (~11 %), then attention / DeltaNet.
+- L-063 (chained gate / up rotations + SwiGLU + down input rotation, byte-identical): −1.1 %. 8k prefill passes
+  ~4,880 → ~4,680 ms over L-061 / L-062 / L-063. Remaining prefill profile: exl3_gemm2 (compute-bound on EXL3
+  decode), grouped GEMM, attention, DeltaNet scan, the dense-projection rotations. Step 5 closed for now; the gap to warm
+  Strata (1.1–1.5×) is mostly the EXL3 decode cost of our format.

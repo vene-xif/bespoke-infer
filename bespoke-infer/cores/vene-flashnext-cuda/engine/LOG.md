@@ -1002,3 +1002,12 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
 - **Verdict:** ADOPTED (default). Next prefill levers from the same profile: Hadamard rotation kernels ~11 % of
   prefill kernel time (rot_rows_in_g_w 173 ms, rot_rows_out_g_w 154, rot_rows_out_w 88, rot_rows_in_w 56 at 8k) —
   fuse into the GEMM loaders or at least rotate x once for gate + up; `exl3_gemm2` is compute-bound (78–79 % SM).
+
+## L-063 · Prefill: gate / up output rotations + SwiGLU + down input rotation in one kernel
+- **Change:** `gu_swiglu_rot_g_w` (per assignment row and 128-chunk: the exact operation sequence of rot_rows_out_g_w
+  ×2, swiglu_flat, rot_rows_in_g_w) replaces four kernels and three f32 round trips per expert chunk when calibration
+  stats / Hessians are off. `BESPOKE_PF_GU_CHAIN=0`: separate kernels.
+- **Result:** prefill logits byte-identical (wiki2_r0, code_4097 vs the pre-L-062 run). c8k prefill passes, 2 rounds
+  interleaved: separate 4,718 / 4,749 / 4,758 (one cold 5,710 dropped), chained 4,690 / 4,669 / 4,672 / 4,681 ms
+  (**−1.1 %**).
+- **Verdict:** ADOPTED (default). With L-061 / L-062: 8k prefill passes ~4,880 → ~4,680 ms today (−4 %).
