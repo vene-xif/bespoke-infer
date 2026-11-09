@@ -3875,7 +3875,7 @@ extern "C" __global__ void route_skip_missing(int* __restrict__ idx, float* __re
 extern "C" __global__ void cpu_post(const int* __restrict__ stage_rec, const int* __restrict__ idx, const int* __restrict__ cpu_tab,
                                     const float* __restrict__ x, volatile int* host, unsigned* __restrict__ seq, int l, int n_exp, int nr, int h)
 {
-    // A layer without CPU-tier experts posts nothing (count 0, no input copy, no sequence bump): cpu_wait / cpu_copy_out see the
+    // A layer without CPU-tier experts posts nothing (count 0, no input copy, no sequence bump): cpu_gather sees the
     // count and returns at once (cuda LOG L-059; before, every layer paid a CPU round trip).
     __shared__ int ns;
     if (threadIdx.x == 0)
@@ -3889,9 +3889,34 @@ extern "C" __global__ void cpu_post(const int* __restrict__ stage_rec, const int
     }
     __syncthreads();
     if (ns == 0) { __threadfence_system(); return; }
-    __threadfence_system();   // the input rows were written by cpu_copy_in (previous kernel, many blocks)
+    float* hx = (float*) (host + 256);
+    for (int i = threadIdx.x; i < h; i += blockDim.x) hx[i] = x[i];
+    __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) { unsigned s = *seq + 1; *seq = s; __threadfence_system(); host[0] = (int) s; }
+}
+
+// Wait until the CPU answered the current sequence, then copy its outputs into the routed experts' output rows.
+extern "C" __global__ void cpu_gather(volatile int* host, const unsigned* __restrict__ seq, float* __restrict__ yd, int nr, int h)
+{
+    __shared__ int n;
+    if (threadIdx.x == 0)
+    {
+        n = host[32];   // written by this layer's post (stream order); 0 = nothing was posted
+        if (n > 0)
+        {
+            unsigned s = *seq;
+            while ((unsigned) host[16] != s) { __nanosleep(200); }
+            __threadfence_system();
+        }
+    }
+    __syncthreads();
+    const float* hy = (const float*) (host + 256) + 8 * h;
+    for (int q = 0; q < n; ++q)
+    {
+        int j = host[33 + 2 * q];
+        for (int i = threadIdx.x; i < h; i += blockDim.x) yd[(size_t) j * h + i] = hy[(size_t) q * h + i];
+    }
 }
 
 // Multi-row (verify) variant: the layer's CPU-tier unique experts (uniq_rec == -3) for all T rows of x.
@@ -3910,44 +3935,33 @@ extern "C" __global__ void cpu_post_rows(const int* __restrict__ uniq_rec, const
         ns = n;
     }
     __syncthreads();
-    if (ns == 0) { __threadfence_system(); return; }   // nothing for the CPU (see cpu_post); rows from cpu_copy_in
+    if (ns == 0) { __threadfence_system(); return; }   // nothing for the CPU (see cpu_post)
+    float* hx = (float*) (host + 256);
+    for (int i = threadIdx.x; i < t * h; i += blockDim.x) hx[i] = x[i];
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) { unsigned s = *seq + 1; *seq = s; __threadfence_system(); host[0] = (int) s; }
 }
 
-// Handoff copies with many blocks (cuda LOG L-059: a single block made a multi-row round trip ~55 µs, L-044).
-// cpu_copy_in: the layer's input rows into the mapped block, before cpu_post / cpu_post_rows (stream order).
-extern "C" __global__ void cpu_copy_in(const float* __restrict__ x, volatile int* host, int n)
+// Wait for the answer, then copy expert q's T output rows into yd[uniq slot][row][:].
+extern "C" __global__ void cpu_gather_rows(volatile int* host, const unsigned* __restrict__ seq, float* __restrict__ yd, int t, int h)
 {
-    float* hx = (float*) (host + 256);
-    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) hx[i] = x[i];
-    __syncthreads();
-    if (threadIdx.x == 0) __threadfence_system();   // one system fence per block, not per thread
-}
-
-// cpu_wait: one thread waits for the CPU's answer to the current sequence (nothing posted: no wait).
-extern "C" __global__ void cpu_wait(volatile int* host, const unsigned* __restrict__ seq)
-{
-    if (threadIdx.x == 0 && host[32] > 0)
+    __shared__ int n;
+    if (threadIdx.x == 0)
     {
-        unsigned s = *seq;
-        while ((unsigned) host[16] != s) { __nanosleep(200); }
-        __threadfence_system();
+        n = host[32];   // written by this layer's post (stream order); 0 = nothing was posted
+        if (n > 0)
+        {
+            unsigned s = *seq;
+            while ((unsigned) host[16] != s) { __nanosleep(200); }
+            __threadfence_system();
+        }
     }
-}
-
-// cpu_copy_out: expert q's T output rows into yd[slot][row][:] (single-row decode: T = 1, slot = routed rank).
-extern "C" __global__ void cpu_copy_out(volatile int* host, float* __restrict__ yd, int t, int h)
-{
-    // The count and destination slots are read from host memory (PCIe) once per block, not per element.
-    __shared__ int n, slot[64];
-    if (threadIdx.x == 0) n = min(host[32], 64);
-    __syncthreads();
-    if (threadIdx.x < n) slot[threadIdx.x] = host[33 + 2 * threadIdx.x];
     __syncthreads();
     const float* hy = (const float*) (host + 256) + 8 * h;
-    size_t th = (size_t) t * h, total = (size_t) n * th;
-    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (size_t) gridDim.x * blockDim.x)
-        yd[(size_t) slot[i / th] * th + i % th] = hy[i];
+    for (int q = 0; q < n; ++q)
+    {
+        int u = host[33 + 2 * q];
+        for (int i = threadIdx.x; i < t * h; i += blockDim.x) yd[(size_t) u * t * h + i] = hy[(size_t) q * t * h + i];
+    }
 }

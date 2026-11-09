@@ -609,10 +609,9 @@ struct Kernels {
     route: CudaFunction,
     route_skip: CudaFunction,
     cpu_post: CudaFunction,
+    cpu_gather: CudaFunction,
     cpu_post_rows: CudaFunction,
-    cpu_copy_in: CudaFunction,
-    cpu_wait: CudaFunction,
-    cpu_copy_out: CudaFunction,
+    cpu_gather_rows: CudaFunction,
     ple_gate: CudaFunction,
     ple_conv: CudaFunction,
     b_rot_in: CudaFunction,
@@ -1259,10 +1258,9 @@ impl<'a> Engine<'a> {
             route: f(if std::env::var("BESPOKE_ROUTE").as_deref() == Ok("1") { "route_topk" } else { "route_topk2" })?,
             route_skip: f("route_skip_missing")?,
             cpu_post: f("cpu_post")?,
+            cpu_gather: f("cpu_gather")?,
             cpu_post_rows: f("cpu_post_rows")?,
-            cpu_copy_in: f("cpu_copy_in")?,
-            cpu_wait: f("cpu_wait")?,
-            cpu_copy_out: f("cpu_copy_out")?,
+            cpu_gather_rows: f("cpu_gather_rows")?,
             ple_gate: f("ple_gate")?,
             ple_conv: f("ple_conv")?,
             b_rot_in: f("batch_rot_in")?,
@@ -2642,13 +2640,9 @@ impl<'a> Engine<'a> {
             let ct = self.cpu_tier.as_mut().unwrap();
             let (li, nexp, numax, ti, hi) = (l as i32, c.num_experts as i32, (u - 1) as i32, t as i32, h as i32);
             let host = ct.host_dev;
-            let n_in = t as i32 * hi;
-            let mut b = s.launch_builder(&self.k.cpu_copy_in);
-            b.arg(x).arg(&host).arg(&n_in);
-            unsafe { b.launch(grid((t * h).div_ceil(256).min(64), 256, 0))? };
             let mut b = s.launch_builder(&self.k.cpu_post_rows);
             b.arg(&urec).arg(&uid).arg(&ct.tab).arg(x).arg(&host).arg(&mut ct.seq).arg(&li).arg(&nexp).arg(&numax).arg(&ti).arg(&hi);
-            unsafe { b.launch(grid(1, 32, 0))? };
+            unsafe { b.launch(grid(1, 256, 0))? };
         }
         self.mark_ev("u_route_desc")?;
         let ready = s.record_event(None)?;
@@ -2774,12 +2768,9 @@ impl<'a> Engine<'a> {
             let ct = self.cpu_tier.as_ref().unwrap();
             let host = ct.host_dev;
             let (ti, hi) = (t as i32, h as i32);
-            let mut b = s.launch_builder(&self.k.cpu_wait);
-            b.arg(&host).arg(&ct.seq);
-            unsafe { b.launch(grid(1, 32, 0))? };
-            let mut b = s.launch_builder(&self.k.cpu_copy_out);
-            b.arg(&host).arg(&mut yd).arg(&ti).arg(&hi);
-            unsafe { b.launch(grid((8 * t * h).div_ceil(256).min(96), 256, 0))? };
+            let mut b = s.launch_builder(&self.k.cpu_gather_rows);
+            b.arg(&host).arg(&ct.seq).arg(&mut yd).arg(&ti).arg(&hi);
+            unsafe { b.launch(grid(1, 256, 0))? };
         }
         let mut out = tmp::<f32>(&s, t * h)?;
         {
@@ -2983,12 +2974,9 @@ impl<'a> Engine<'a> {
             let rec = self.stage_rec.slice(l * nr..(l + 1) * nr);
             let (li, nexp, nri, hi) = (l as i32, c.num_experts as i32, nr as i32, h as i32);
             let host = ct.host_dev;
-            let mut b = s.launch_builder(&self.k.cpu_copy_in);
-            b.arg(x).arg(&host).arg(&hi);
-            unsafe { b.launch(grid(h.div_ceil(256).min(64), 256, 0))? };
             let mut b = s.launch_builder(&self.k.cpu_post);
             b.arg(&rec).arg(&idx).arg(&ct.tab).arg(x).arg(&host).arg(&mut ct.seq).arg(&li).arg(&nexp).arg(&nri).arg(&hi);
-            unsafe { b.launch(grid(1, 32, 0))? };
+            unsafe { b.launch(grid(1, 256, 0))? };
         }
         // Misses are copied on the copy stream while the main stream computes the ready experts (phase 0).
         let ready = s.record_event(None)?;
@@ -3075,14 +3063,10 @@ impl<'a> Engine<'a> {
             // The CPU tier's outputs into their rows of yd (waits for the worker's answer).
             let ct = self.cpu_tier.as_ref().unwrap();
             let host = ct.host_dev;
-            let hi = h as i32;
-            let one = 1i32;
-            let mut b = s.launch_builder(&self.k.cpu_wait);
-            b.arg(&host).arg(&ct.seq);
-            unsafe { b.launch(grid(1, 32, 0))? };
-            let mut b = s.launch_builder(&self.k.cpu_copy_out);
-            b.arg(&host).arg(&mut yd).arg(&one).arg(&hi);
-            unsafe { b.launch(grid((nr * h).div_ceil(256).min(96), 256, 0))? };
+            let (nri, hi) = (nr as i32, h as i32);
+            let mut b = s.launch_builder(&self.k.cpu_gather);
+            b.arg(&host).arg(&ct.seq).arg(&mut yd).arg(&nri).arg(&hi);
+            unsafe { b.launch(grid(1, 256, 0))? };
         }
         let mut out = tmp::<f32>(&self.gpu.stream, h)?;
         let nri = nr as i32;
