@@ -142,6 +142,9 @@ Design source: plan-so-far sections A, C, D, E.
 
 ### Open problems, priority order (owner review, 2026-11-09) — supersedes the 2.1x ordering below
 
+0. **Port the VENE engine into the new shape first** (owner): Flash Next becomes a core behind the shell (DESIGN 1b),
+   reusing the SDK where it fits. Everything built on the old engine before that is more porting later, so speed
+   work waits for the port.
 1. **Expert-placement simulator.** Replay recorded routing traces (`BESPOKE_ROUTE_TRACE`, `tools/route_stats.py`)
    through a model of: pinned hot core, adaptive VRAM slice for travelling experts, CPU tier (Q4L), PCIe share of
    misses; costs from measurements (PCIe ~85 µs per expert, CPU per expert under the shared ~40–45 GB/s DDR4 budget,
