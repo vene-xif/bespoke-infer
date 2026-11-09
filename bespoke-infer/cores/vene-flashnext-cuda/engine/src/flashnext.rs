@@ -206,6 +206,9 @@ pub(crate) fn cpu_frac_milli() -> &'static i32 {
     V.get_or_init(|| std::env::var("BESPOKE_CPU_FRAC").ok().and_then(|v| v.parse::<f64>().ok()).map(|f| (f * 1000.0).round() as i32).unwrap_or(-1))
 }
 
+/// Pinned bounce buffer size for checkpoint export / import.
+const XFER: usize = 32 << 20;
+
 /// BESPOKE_DBG_VA=1: print device ranges allocated / freed at run time (debugging copy-engine MMU faults, Xid 31).
 pub(crate) fn dbg_va(what: &str, base: u64, bytes: usize) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -799,6 +802,9 @@ pub struct Engine<'a> {
     pub(crate) ple_hist: CudaSlice<f32>,
     /// Recurrent-state checkpoints in pinned host memory: (position, buffer, bytes).
     snaps: Vec<(usize, *mut u8, usize)>,
+    /// Pinned bounce buffer (XFER bytes, allocated on first use) for checkpoint export / import: pageable copies ran
+    /// at ~2.5 GB/s (W1 step 7).
+    xfer: *mut u8,
     pub(crate) max_ctx: usize,
     /// Positions the attention KV buffers currently hold (<= max_ctx).
     pub(crate) kv_cap: usize,
@@ -1095,6 +1101,44 @@ impl<'a> Engine<'a> {
     /// while positions `< pos` haven't been overwritten (i.e. until the next reset / divergent prefill). Layout: u64
     /// pos, u64 section count, then (u64 byte length, bytes) per section: state, then k, v, raw keys, block keys per
     /// layer.
+    fn xfer_buf(&mut self) -> Result<*mut u8> {
+        if self.xfer.is_null() {
+            let mut p: *mut std::ffi::c_void = std::ptr::null_mut();
+            let r = unsafe { cudarc::driver::sys::cuMemHostAlloc(&mut p, XFER, 0) };
+            ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "xfer alloc: {r:?}");
+            self.xfer = p as *mut u8;
+        }
+        Ok(self.xfer)
+    }
+
+    /// Device → host through the pinned bounce buffer.
+    fn d2h(&mut self, dst: *mut u8, src: u64, n: usize) -> Result<()> {
+        let buf = self.xfer_buf()?;
+        let mut off = 0;
+        while off < n {
+            let len = XFER.min(n - off);
+            let r = unsafe { cudarc::driver::sys::cuMemcpyDtoH_v2(buf as *mut _, src + off as u64, len) };
+            ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "d2h: {r:?}");
+            unsafe { std::ptr::copy_nonoverlapping(buf, dst.add(off), len) };
+            off += len;
+        }
+        Ok(())
+    }
+
+    /// Host → device through the pinned bounce buffer.
+    fn h2d(&mut self, dst: u64, src: *const u8, n: usize) -> Result<()> {
+        let buf = self.xfer_buf()?;
+        let mut off = 0;
+        while off < n {
+            let len = XFER.min(n - off);
+            unsafe { std::ptr::copy_nonoverlapping(src.add(off), buf, len) };
+            let r = unsafe { cudarc::driver::sys::cuMemcpyHtoD_v2(dst + off as u64, buf as *const _, len) };
+            ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "h2d: {r:?}");
+            off += len;
+        }
+        Ok(())
+    }
+
     pub fn export_checkpoint(&mut self, pos: usize) -> Result<Vec<u8>> {
         use cudarc::driver::DevicePtr;
         let i = self.snaps.iter().position(|x| x.0 == pos).ok_or_else(|| anyhow!("no checkpoint at {pos}"))?;
@@ -1126,8 +1170,8 @@ impl<'a> Engine<'a> {
                     let at = out.len();
                     if n > 0 {
                         // SAFETY: capacity reserved above; the copy writes all n bytes before set_len exposes them.
-                        let r = unsafe { cudarc::driver::sys::cuMemcpyDtoH_v2(out.as_mut_ptr().add(at) as *mut _, dp, n) };
-                        ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "export copy: {r:?}");
+                        let dst = unsafe { out.as_mut_ptr().add(at) };
+                        self.d2h(dst, dp, n)?;
                         unsafe { out.set_len(at + n) };
                     }
                 }
@@ -1159,8 +1203,7 @@ impl<'a> Engine<'a> {
         ensure!(ptrs.iter().map(|x| x.1).sum::<usize>() == n && o + n <= data.len(), "checkpoint state size mismatch");
         let mut so = o;
         for (dp, len) in ptrs {
-            let r = unsafe { cudarc::driver::sys::cuMemcpyHtoD_v2(dp, data[so..].as_ptr() as *const _, len) };
-            ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "import state copy: {r:?}");
+            self.h2d(dp, data[so..].as_ptr(), len)?;
             so += len;
         }
         o += n;
@@ -1177,8 +1220,7 @@ impl<'a> Engine<'a> {
             if n > 0 {
                 let (dp, cap) = d.ok_or_else(|| anyhow!("checkpoint has data for a section this engine lacks"))?;
                 ensure!(n <= cap, "checkpoint section larger than the buffer");
-                let r = unsafe { cudarc::driver::sys::cuMemcpyHtoD_v2(dp, data[o..].as_ptr() as *const _, n) };
-                ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "import copy: {r:?}");
+                self.h2d(dp, data[o..].as_ptr(), n)?;
             }
             o += n;
         }
@@ -1485,6 +1527,7 @@ impl<'a> Engine<'a> {
             logits_dev,
             last_hs,
             snaps: vec![],
+            xfer: std::ptr::null_mut(),
             exl3_desc_host,
             exl3_rep,
             emb_m_host,
