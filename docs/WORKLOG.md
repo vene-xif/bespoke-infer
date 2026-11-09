@@ -670,3 +670,7 @@ Entry template:
 - After reboot: check `/proc/driver/nvidia/params` → `RmProfilingAdminOnly: 0`, `nvidia-smi` power limit 280 W,
   stop llama-swap / ollama if they started, `ncu --target-processes all -c 1` smoke test on gpu-forward.
 - Next: step 3 (Strata-style CPU miss path), which doesn't need counters.
+- **Done (owner approved the reboot, 18:17):** after boot `RmProfilingAdminOnly: 0`; `ncu --metrics
+  sm__throughput…,dram__throughput… vene-flashnext-cuda cuda-handoff-probe` reports counters as user vene. The 280 W
+  cap is reapplied by lactd (`/etc/lact/config.yaml`, briefly 350 W right after boot). Autostarted at boot and stopped
+  again: Strata (user unit, was loading onto the GPU), llama-swap, ollama. dmesg clean (no Xid).

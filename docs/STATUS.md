@@ -7,12 +7,7 @@
 
 ## Now
 
-- **For the owner — please reboot VENE when convenient (step 2, GPU counters).** Staged: `/etc/modprobe.d/nvidia-profiling.conf`
-  (`NVreg_RestrictProfilingToAdminUsers=0`) and a rebuilt initramfs; it takes effect at the next boot. I did not
-  reboot: your Hermes sessions (tmux, 4 panes, up to 2 days old) and the desktop session would be lost, and a live
-  module reload would mean stopping Xorg and lact. After the reboot I check `RmProfilingAdminOnly: 0`, the 280 W cap
-  (lact), and stop llama-swap / ollama (enabled at boot). Until then I continue with step 3.
-
+- **Step 2 done (2026-11-09): GPU hardware counters (ncu) work on VENE without sudo** (owner approved the reboot).
 - **Step 1 done (2026-11-09): expert-placement simulator** (`bespoke-infer/tools/placement_sim.py`). Replays routing
   traces through a replica of the engine's expert cache (hit rates within 0.5 pt of the engine) and a cost model
   (step time error 1–3 % on held-out cases). Its first prediction, a faster cache decay, was confirmed on held-out
