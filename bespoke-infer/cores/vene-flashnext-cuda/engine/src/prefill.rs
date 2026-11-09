@@ -211,7 +211,9 @@ impl<'a> Engine<'a> {
         // v2 (coalesced weights, split-K, deterministic reduce) unless BESPOKE_PF_DENSE=v1 / f32.
         let mode = std::env::var("BESPOKE_PF_DENSE").unwrap_or_default();
         if (mode != "v1" && mode != "f32") || w.wtype >= 2 {
-            let blocks = out.div_ceil(64) * t.div_ceil(64);
+            // The split depends on the weight shape only (blocks counted at 1,024 rows, the prefill micro-batch), so a row's
+            // result doesn't depend on the pass length (cuda LOG L-064; the last micro-batch used to split differently).
+            let blocks = out.div_ceil(64) * 16;
             // Split-K up to ~`target` blocks in all (BESPOKE_PF_DENSE_TARGET, default 492 = 6 per SM, cuda LOG L-061; ncu: the hc-mix
             // projection [1,024 × 10,240 → 320] ran 160 blocks at 16 % achieved occupancy with 164).
             let target: usize = std::env::var("BESPOKE_PF_DENSE_TARGET").ok().and_then(|v| v.parse().ok()).unwrap_or(492);
