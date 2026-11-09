@@ -42,6 +42,7 @@ NL, NE, K = 48, 512, 10
 MTP = NL                 # the MTP layer's cache index
 B_EXL3 = 2.36 * 2**20    # bytes of one EXL3 expert (3.68 bpw mix; slot size)
 B_Q4L = 2.76e6           # bytes of one Q4L expert (cpu LOG L-001)
+RAM_EXL3 = 2.05e6        # mean EXL3 expert in the pinned store (~51 GB for 49 x 512 experts)
 CPU_US = [0, 89, 104, 119, 146, 174]   # 6-thread Q4L expert time by rows (1..5; extrapolated beyond)
 
 
@@ -134,6 +135,7 @@ class Cache:
         self.elastic_on = False
         self.free = list(range(self.n_base - 1, -1, -1))
         self.admit, self.decay, self.borrow_n = admit, decay, borrow
+        self.period = max(64, int(250 * math.log(10) / -math.log(decay)))   # renormalise before 1/d^n overflows
         self.res = {}          # key -> score (reference units)
         self.slot = {}         # key -> slot
         self.hist = {}
@@ -177,7 +179,7 @@ class Cache:
     def update(self, keys, t=1):
         """keys: distinct (layer, expert) used by one step. Returns the admitted keys."""
         self.clock += 1
-        if self.clock - self.base > 20000:
+        if self.clock - self.base > self.period:
             self._renorm()
         gain = (1.0 / self.decay) ** (self.clock - self.base)
         cand = []
@@ -272,10 +274,10 @@ def layer_ms(n_res, misses, can_cpu, can_pcie, split, p):
 
 
 def simulate(events, slots, params, pinned=(), q4l=None, exl3=None, split="pcie", borrow=448, phases=False, record=False,
-             elastic=0):
+             elastic=0, decay=0.997, admit=64):
     """q4l / exl3: sets of (layer, expert) with that copy in RAM (None = all for exl3, none for q4l)."""
     q4l = q4l or set()
-    cache = Cache(slots, pinned=pinned, borrow=borrow, admissible=exl3, elastic=elastic)
+    cache = Cache(slots, pinned=pinned, borrow=borrow, admissible=exl3, elastic=elastic, decay=decay, admit=admit)
     out = []
     cur = None
 
@@ -465,23 +467,25 @@ def sweep(a):
     steps = [e for e in ev if e[0] == "step"]
     print(f"trace {a.trace}: {len(steps)} steps, {sum(e[1] for e in steps)} rows, prefill passes "
           f"{sum(1 for e in ev if e[0] == 'pf')}; params {p}")
-    hdr = f"{'slots':>6} {'pin':>5} {'exl3':>6} {'q4l':>6} {'split':>10} {'RAM GB':>6} {'hit %':>6} {'miss/st':>7} " \
+    hdr = f"{'el':>5} {'decay':>6} {'adm':>4} {'slots':>6} {'pin':>5} {'exl3':>6} {'q4l':>6} {'split':>10} {'RAM GB':>6} {'hit %':>6} {'miss/st':>7} " \
           f"{'pcie/st':>7} {'cpu/st':>6} {'h2d/st':>6} {'ms/step':>7} {'ms/row':>6}"
     if a.tokens_per_round:
         hdr += f" {'t/s':>6}"
     print(hdr)
-    for slots, pin, q, ex, split in itertools.product(a.slots, a.pin, a.q4l, a.exl3, a.split):
+    for el, dec, adm, slots, pin, q, ex, split in itertools.product(a.elastic, a.decay, a.admit, a.slots, a.pin, a.q4l,
+                                                                   a.exl3, a.split):
+        pre = f"{el:5d} {dec:6.4f} {adm:4d} "
         q4l = set(order[len(order) - q:]) if q else set()
         exl3 = None if ex == "all" else set(order[:int(ex)])
         if exl3 is not None:
             missing = [k for k in order if k not in exl3 and k not in q4l]
             if missing:
-                print(f"{slots:6d} {pin:5d} {ex:>6} {q:6d} {split:>10}  -- {len(missing)} experts have no copy")
+                print(pre + f"{slots:6d} {pin:5d} {ex:>6} {q:6d} {split:>10}  -- {len(missing)} experts have no copy")
                 continue
-        ram = ((NL * NE if exl3 is None else len(exl3)) * B_EXL3 + len(q4l) * B_Q4L) / 1e9
-        d = simulate(ev, slots, p, pinned=order[:pin], q4l=q4l, exl3=exl3, split=split)[0]
+        ram = ((NL * NE if exl3 is None else len(exl3)) * RAM_EXL3 + len(q4l) * B_Q4L) / 1e9
+        d = simulate(ev, slots, p, pinned=order[:pin], q4l=q4l, exl3=exl3, split=split, elastic=el, decay=dec, admit=adm)[0]
         n = max(1, d["steps"])
-        line = (f"{slots:6d} {pin:5d} {ex:>6} {q:6d} {split:>10} {ram:6.1f} {100 * d['hits'] / max(1, d['hits'] + d['misses']):6.1f} "
+        line = pre + (f"{slots:6d} {pin:5d} {ex:>6} {q:6d} {split:>10} {ram:6.1f} {100 * d['hits'] / max(1, d['hits'] + d['misses']):6.1f} "
                 f"{d['misses'] / n:7.1f} {d['pcie'] / n:7.1f} {d['cpu'] / n:6.1f} {d['admit_h2d'] / n:6.1f} {d['ms'] / n:7.2f} "
                 f"{d['ms'] / max(1, d['rows']):6.2f}")
         if a.tokens_per_round:
@@ -507,6 +511,9 @@ def main():
     w.add_argument("--q4l", type=lambda v: [int(x) for x in v.split(",")], default=[0])
     w.add_argument("--exl3", type=lambda v: v.split(","), default=["all"])
     w.add_argument("--split", type=lambda v: v.split(","), default=["pcie"])
+    w.add_argument("--elastic", type=lambda v: [int(x) for x in v.split(",")], default=[0])
+    w.add_argument("--decay", type=lambda v: [float(x) for x in v.split(",")], default=[0.997])
+    w.add_argument("--admit", type=lambda v: [int(x) for x in v.split(",")], default=[64])
     w.add_argument("--tokens-per-round", type=float)
     w.add_argument("--draft-ms", type=float, default=0.0, help="per-round drafting + host time added for t/s")
     a = ap.parse_args()
