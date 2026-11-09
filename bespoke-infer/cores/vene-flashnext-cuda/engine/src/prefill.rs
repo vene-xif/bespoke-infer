@@ -44,6 +44,7 @@ pub struct PrefillKernels {
     rot_span: usize,
     gemm_g: CudaFunction,
     swiglu: CudaFunction,
+    gu_chain: Option<CudaFunction>,
     combine: CudaFunction,
     ple_gate: CudaFunction,
     ple_conv: CudaFunction,
@@ -122,6 +123,7 @@ impl PrefillKernels {
             rot_out_g: f(&rw("rot_rows_out_g"))?,
             gemm_g: f("exl3_gemm_grouped")?,
             swiglu: f("swiglu_flat")?,
+            gu_chain: if rot_w { Some(f("gu_swiglu_rot_g_w")?) } else { None },
             combine: f("moe_combine_rows")?,
             ple_gate: f("ple_gate_rows")?,
             ple_conv: f("ple_conv_seq")?,
@@ -1734,6 +1736,11 @@ impl<'a> Engine<'a> {
             let hi = h as i32;
             let ii = inter as i32;
             let mut ys = vec![];
+            // Gate / up rotations + SwiGLU + down input rotation in one kernel (L-063) when nothing needs the activations
+            // (calibration stats / Hessians); BESPOKE_PF_GU_CHAIN=0: separate kernels.
+            let chain = pk.gu_chain.is_some() && self.stats.is_none() && self.hess.is_none()
+                && std::env::var("BESPOKE_PF_GU_CHAIN").as_deref() != Ok("0");
+            let mut xr_down: Option<CudaSlice<half::f16>> = None;
             // Gate + up in one GEMM launch (L-062; BESPOKE_PF_GU_FUSE=0: two launches).
             if let (Some(gu), true) = (pk.gemm2_gu.as_ref(), std::env::var("BESPOKE_PF_GU_FUSE").as_deref() != Ok("0")) {
                 let mut xrs = vec![];
@@ -1752,10 +1759,18 @@ impl<'a> Engine<'a> {
                     b.arg(&dev_descs).arg(&wg_d).arg(&wu_d).arg(&xrs[0]).arg(&xrs[1]).arg(&mut yg).arg(&mut yu).arg(&nblk);
                     unsafe { b.launch(g2(2 * (inter / 64), pl.n_work, 128, 0))? };
                 }
-                for (dsel, y) in [(dg_d, &mut yg), (du_d, &mut yu)] {
-                    let mut b = s.launch_builder(&pk.rot_out_g);
-                    b.arg(y).arg(&ii).arg(&dev_descs).arg(&dsel);
+                if chain {
+                    let mut xr = tmp::<half::f16>(&s, na * inter)?;
+                    let mut b = s.launch_builder(pk.gu_chain.as_ref().unwrap());
+                    b.arg(&yg).arg(&yu).arg(&ii).arg(&dev_descs).arg(&dg_d).arg(&du_d).arg(&dd_d).arg(&mut xr);
                     unsafe { b.launch(g2(inter.div_ceil(pk.rot_span), na, 128, 0))? };
+                    xr_down = Some(xr);
+                } else {
+                    for (dsel, y) in [(dg_d, &mut yg), (du_d, &mut yu)] {
+                        let mut b = s.launch_builder(&pk.rot_out_g);
+                        b.arg(y).arg(&ii).arg(&dev_descs).arg(&dsel);
+                        unsafe { b.launch(g2(inter.div_ceil(pk.rot_span), na, 128, 0))? };
+                    }
                 }
                 ys.push(yg);
                 ys.push(yu);
@@ -1780,39 +1795,45 @@ impl<'a> Engine<'a> {
                 }
                 ys.push(y);
             }
-            let mut act = tmp::<f32>(&s, na * inter)?;
-            let nn = na * inter;
-            {
-                let mut b = s.launch_builder(&pk.swiglu);
-                b.arg(&ys[0]).arg(&ys[1]).arg(&mut act).arg(&nn);
-                unsafe { b.launch(flat(nn))? };
-            }
-            if let Some((_, hd, _)) = self.hess.as_mut() {
-                let mut hv = hd.slice_mut(l * inter * inter..(l + 1) * inter * inter);
-                let (nai, ii_) = (na as i32, inter as i32);
-                let mut b = s.launch_builder(&pk.hess);
-                b.arg(&act).arg(&nai).arg(&ii_).arg(&mut hv);
-                unsafe { b.launch(LaunchConfig { grid_dim: ((inter / 32) as u32, (inter / 32) as u32, 1), block_dim: (32, 8, 1), shared_mem_bytes: 0 })? };
-            }
-            if let Some((gu_acc, dn_acc, _)) = self.stats.as_mut() {
-                let (eid, hi_, ii_) = (a(12), h as i32, inter as i32);
-                let null: u64 = 0;
-                let mut gv = gu_acc.slice_mut(l * c.num_experts * h..(l + 1) * c.num_experts * h);
-                let mut b = s.launch_builder(&pk.stats_sq);
-                b.arg(x).arg(&tok_d).arg(&dg_d).arg(&eid).arg(&mut gv).arg(&hi_);
-                unsafe { b.launch(g2(h / 128, na, 128, 0))? };
-                let mut dv = dn_acc.slice_mut(l * c.num_experts * inter..(l + 1) * c.num_experts * inter);
-                let mut b = s.launch_builder(&pk.stats_sq);
-                b.arg(&act).arg(&null).arg(&dg_d).arg(&eid).arg(&mut dv).arg(&ii_);
-                unsafe { b.launch(g2(inter / 128, na, 128, 0))? };
-            }
-            // Down: rows of `act` are local 0..na; gather is the identity.
-            let mut xr = tmp::<half::f16>(&s, na * inter)?;
-            {
-                let mut b = s.launch_builder(&pk.rot_in_g);
-                b.arg(&act).arg(&ii).arg(&ident_d).arg(&dev_descs).arg(&dd_d).arg(&mut xr).arg(&ii);
-                unsafe { b.launch(g2(inter.div_ceil(pk.rot_span), na, 128, 0))? };
-            }
+            let xr = match xr_down.take() {
+                Some(xr) => xr,
+                None => {
+                    let mut act = tmp::<f32>(&s, na * inter)?;
+                let nn = na * inter;
+                {
+                    let mut b = s.launch_builder(&pk.swiglu);
+                    b.arg(&ys[0]).arg(&ys[1]).arg(&mut act).arg(&nn);
+                    unsafe { b.launch(flat(nn))? };
+                }
+                if let Some((_, hd, _)) = self.hess.as_mut() {
+                    let mut hv = hd.slice_mut(l * inter * inter..(l + 1) * inter * inter);
+                    let (nai, ii_) = (na as i32, inter as i32);
+                    let mut b = s.launch_builder(&pk.hess);
+                    b.arg(&act).arg(&nai).arg(&ii_).arg(&mut hv);
+                    unsafe { b.launch(LaunchConfig { grid_dim: ((inter / 32) as u32, (inter / 32) as u32, 1), block_dim: (32, 8, 1), shared_mem_bytes: 0 })? };
+                }
+                if let Some((gu_acc, dn_acc, _)) = self.stats.as_mut() {
+                    let (eid, hi_, ii_) = (a(12), h as i32, inter as i32);
+                    let null: u64 = 0;
+                    let mut gv = gu_acc.slice_mut(l * c.num_experts * h..(l + 1) * c.num_experts * h);
+                    let mut b = s.launch_builder(&pk.stats_sq);
+                    b.arg(x).arg(&tok_d).arg(&dg_d).arg(&eid).arg(&mut gv).arg(&hi_);
+                    unsafe { b.launch(g2(h / 128, na, 128, 0))? };
+                    let mut dv = dn_acc.slice_mut(l * c.num_experts * inter..(l + 1) * c.num_experts * inter);
+                    let mut b = s.launch_builder(&pk.stats_sq);
+                    b.arg(&act).arg(&null).arg(&dg_d).arg(&eid).arg(&mut dv).arg(&ii_);
+                    unsafe { b.launch(g2(inter / 128, na, 128, 0))? };
+                }
+                // Down: rows of `act` are local 0..na; gather is the identity.
+                let mut xr = tmp::<half::f16>(&s, na * inter)?;
+                {
+                    let mut b = s.launch_builder(&pk.rot_in_g);
+                    b.arg(&act).arg(&ii).arg(&ident_d).arg(&dev_descs).arg(&dd_d).arg(&mut xr).arg(&ii);
+                    unsafe { b.launch(g2(inter.div_ceil(pk.rot_span), na, 128, 0))? };
+                }
+                    xr
+                }
+            };
             let mut ydv = tmp::<f32>(&s, na * h)?;
             {
                 let mut b = s.launch_builder(pk.gemm2_g.as_ref().unwrap_or(&pk.gemm_g));

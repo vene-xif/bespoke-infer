@@ -1423,6 +1423,43 @@ extern "C" __global__ void rot_rows_out_g_w(float* __restrict__ y, int n, const 
                                                  __fmul_rn(__fmul_rn(v[2], 0.08838834764831845f), sv.z), __fmul_rn(__fmul_rn(v[3], 0.08838834764831845f), sv.w));
 }
 
+// Gate / up output rotations + SwiGLU + the down projection's input rotation in one pass (cuda LOG L-063): per
+// assignment row a and 128-wide chunk, the same operations in the same order as rot_rows_out_g_w (gate), rot_rows_out_g_w
+// (up), swiglu_flat and rot_rows_in_g_w (down, identity gather) — bit-identical, without the f32 round trips.
+// grid (ceil(n/512), A), 128 threads; yg / yu [A, n] f32 (GEMM outputs, unrotated), xr [A, n] f16 (down input).
+extern "C" __global__ void gu_swiglu_rot_g_w(const float* __restrict__ yg, const float* __restrict__ yu, int n,
+                                             const Exl3Desc* __restrict__ desc, const int* __restrict__ dg,
+                                             const int* __restrict__ du, const int* __restrict__ dd, half* __restrict__ xr)
+{
+    int lane = threadIdx.x & 31, chunk = blockIdx.x * 4 + (threadIdx.x >> 5), a = blockIdx.y;
+    if (chunk * 128 >= n) return;
+    int off = chunk * 128 + lane * 4;
+    const float c = 0.08838834764831845f;
+    float g[4], u[4];
+    {
+        float4 yv = *reinterpret_cast<const float4*>(yg + (size_t) a * n + off);
+        float4 sv = h4f(desc[dg[a]].svh + off);
+        float v[4] = { yv.x, yv.y, yv.z, yv.w };
+        h128_warp(v, lane);
+        g[0] = __fmul_rn(__fmul_rn(v[0], c), sv.x); g[1] = __fmul_rn(__fmul_rn(v[1], c), sv.y);
+        g[2] = __fmul_rn(__fmul_rn(v[2], c), sv.z); g[3] = __fmul_rn(__fmul_rn(v[3], c), sv.w);
+    }
+    {
+        float4 yv = *reinterpret_cast<const float4*>(yu + (size_t) a * n + off);
+        float4 sv = h4f(desc[du[a]].svh + off);
+        float v[4] = { yv.x, yv.y, yv.z, yv.w };
+        h128_warp(v, lane);
+        u[0] = __fmul_rn(__fmul_rn(v[0], c), sv.x); u[1] = __fmul_rn(__fmul_rn(v[1], c), sv.y);
+        u[2] = __fmul_rn(__fmul_rn(v[2], c), sv.z); u[3] = __fmul_rn(__fmul_rn(v[3], c), sv.w);
+    }
+    float4 sv = h4f(desc[dd[a]].suh + off);
+    float act[4] = { silu_(g[0]) * u[0], silu_(g[1]) * u[1], silu_(g[2]) * u[2], silu_(g[3]) * u[3] };
+    float v[4] = { __fmul_rn(act[0], sv.x), __fmul_rn(act[1], sv.y), __fmul_rn(act[2], sv.z), __fmul_rn(act[3], sv.w) };
+    h128_warp(v, lane);
+    for (int e = 0; e < 4; ++e) v[e] = __fmul_rn(v[e], c);
+    st4h(xr + (size_t) a * n + off, v);
+}
+
 // ------------------------------------------------------------------------------------------------ tiled attention (2.19)
 // Prefill attention over query tiles (cuda LOG L-052): block (tile of 4 consecutive rows, KV head kh) with G = 12 query
 // heads per KV head -> 48 rows (query qi = row / 12, head g = row % 12); keys walked in chunks of 32 positions, each
