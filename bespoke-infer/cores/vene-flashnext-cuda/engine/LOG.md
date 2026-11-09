@@ -934,3 +934,8 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   held-out W1 p2 / W2: ms/round 41.6 vs 43.0, 40.7 vs 41.3, 41.0 vs 41.1 (0.98 vs 0.997) — consistent, small.
 - **Verdict:** ADOPTED (default 0.98; `BESPOKE_DECAY` overrides). Next: recover the drafting loss (MTP-layer boost,
   `BESPOKE_MTP_BOOST`, or a slower decay for the draft layer only).
+- **Addendum (MTP-layer boost at decay 0.98, `sim/boost.sh`, greedy, 3 cases, boost 1 / 3 / 10 interleaved ×2):**
+  drafting −0.3 / −0.4 ms (sql_code_1025 7.0 → 6.7 / 6.6), verify +0.1–0.9 ms, totals per round unchanged
+  (sql 44.3–45.0 all arms; wiki2_r3 39.1–39.2; wiki2_r5 40.8–40.9). Boost REJECTED (stays opt-in, default off): the
+  draft layer's experts displace main-layer ones one for one. Absolute times drift between sessions (sql at 0.98:
+  43.1 earlier vs 44.3–45.0 now): compare interleaved arms only.
