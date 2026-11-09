@@ -1682,7 +1682,15 @@ impl<'a> Engine<'a> {
             let dd: Vec<i32> = dsel_g.iter().map(|d| d + 2 * ne).collect();
             let wu: Vec<Work> = work.iter().map(|w| Work { desc: w.desc + ne, ..*w }).collect();
             let wd: Vec<Work> = work.iter().map(|w| Work { desc: w.desc + 2 * ne, ..*w }).collect();
-            ents.sort_unstable();
+            // Per token in chunk-local row order = ascending expert id (rows are grouped by expert), so with chunks in
+            // expert-id order every token sums its experts in expert-id order whatever the chunk partition (cuda LOG
+            // L-064: rank order inside a chunk made prefill depend on the pass length). BESPOKE_PF_COMBINE_ORDER=rank:
+            // the old order.
+            if std::env::var("BESPOKE_PF_COMBINE_ORDER").as_deref() == Ok("rank") {
+                ents.sort_unstable();
+            } else {
+                ents.sort_unstable_by_key(|x| (x.0, x.2));
+            }
             let ent_row: Vec<i32> = ents.iter().map(|x| x.2).collect();
             let ent_w: Vec<i32> = ents.iter().map(|x| x.0 * nr as i32 + x.1).collect();
             let (mut seg_tok, mut seg_off): (Vec<i32>, Vec<i32>) = (vec![], vec![]);

@@ -1269,10 +1269,13 @@ extern "C" __global__ void moe_combine_csr(const float* __restrict__ ydc, const 
 {
     int g = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= h) return;
-    float acc = 0.f;
+    // Sequential into out (L-064): continuing from the previous chunks' sum, so the grouping doesn't depend on how the
+    // token's experts fall into chunks.
+    float* o = out + (size_t) seg_tok[g] * h + i;
+    float acc = *o;
     for (int e = seg_off[g]; e < seg_off[g + 1]; ++e)
         acc += w[ent_w[e]] * ydc[(size_t) ent_row[e] * h + i];
-    out[(size_t) seg_tok[g] * h + i] += acc;
+    *o = acc;
 }
 
 // out[t, i] += sigmoid(sg[t]) * ys[t, i] (shared expert, after the routed chunks).
