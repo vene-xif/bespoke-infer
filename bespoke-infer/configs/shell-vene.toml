@@ -1,0 +1,21 @@
+# bespoke-shell on VENE (RTX 3090): Qwen3.8 Flash Next core (WORKPLAN P0.3). Clients use port 8095 (the old
+# `bespoke serve` port). Start / stop: tools/vene-shell.sh start|stop.
+
+[shell]
+host = "0.0.0.0"
+port = 8095
+log_dir = "/mnt/barbara/bespoke/shell-logs"
+default_effort = "medium"
+
+[[core]]
+name = "qwen3.8-flash-next"
+command = ["../../target/release/vene-flashnext-cuda", "serve",
+           "--model", "/mnt/barbara/bespoke/models/Qwen3.8-Flash-Next-exl3-3.68bpw_h6_ng8",
+           "--ngram", "/mnt/barbara/bespoke/models/flash-next-ngram-bf16",
+           "--addr", "127.0.0.1:{port}", "--name", "{name}", "--ctx", "65536"]
+port = 8096
+# The 51 GB pinned expert store takes minutes to load.
+load_timeout_s = 1800
+[core.env]
+BESPOKE_MTP = "1"
+BESPOKE_PCACHE_DIR = "/mnt/barbara/bespoke/pcache"
