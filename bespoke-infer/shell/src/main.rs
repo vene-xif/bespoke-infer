@@ -67,6 +67,12 @@ fn main() -> Result<()> {
     let router = Router::new()
         .route("/v1/chat/completions", post(chat))
         .route("/v1/models", get(models))
+        .route("/v1/completions", post(pass_post))
+        .route("/completion", post(pass_post))
+        .route("/tokenize", post(pass_post))
+        .route("/detokenize", post(pass_post))
+        .route("/apply-template", post(pass_post))
+        .route("/props", get(pass_get))
         .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
         .route("/", get(|| async { axum::response::Html(include_str!("../ui/index.html")) }))
         .route("/admin/requests", get(admin_requests))
@@ -98,21 +104,57 @@ fn main() -> Result<()> {
 }
 
 async fn models(State(app): State<Arc<App>>) -> Json<Value> {
-    let data: Vec<Value> = app.cores.cfg.iter().map(|c| json!({"id": c.name, "object": "model", "owned_by": "bespoke"})).collect();
+    // Context length in the shapes clients look for (llama-server `meta.n_ctx`, vLLM `max_model_len`, OpenRouter-style
+    // `context_length`), from the core's /capabilities once it has loaded.
+    let data: Vec<Value> = app
+        .cores
+        .cfg
+        .iter()
+        .map(|c| {
+            let mut m = json!({"id": c.name, "object": "model", "owned_by": "bespoke", "created": 0});
+            if let Some(ctx) = app.cores.caps(&c.name).and_then(|v| v.get("ctx").and_then(Value::as_u64)) {
+                m["context_length"] = json!(ctx);
+                m["max_model_len"] = json!(ctx);
+                m["meta"] = json!({"n_ctx": ctx, "n_ctx_train": ctx});
+            }
+            m
+        })
+        .collect();
     Json(json!({"object": "list", "data": data}))
 }
 
-async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, Json(mut req): Json<Value>) -> Response {
+async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, Json(req): Json<Value>) -> Response {
+    forward(app, headers, "/v1/chat/completions", Some(req), true).await
+}
+
+/// Pass-through endpoints (optional core capabilities: llama.cpp extras, raw completions); the core answers 404 / 400
+/// for what it doesn't support (DESIGN 1b.2).
+async fn pass_post(State(app): State<Arc<App>>, uri: axum::http::Uri, headers: HeaderMap, Json(req): Json<Value>) -> Response {
+    forward(app, headers, uri.path(), Some(req), false).await
+}
+
+async fn pass_get(State(app): State<Arc<App>>, uri: axum::http::Uri, headers: HeaderMap) -> Response {
+    forward(app, headers, uri.path(), None, false).await
+}
+
+/// Forward a request to the core named by its `model` (or the only / active one): POST with `body` (dialects
+/// normalised when `normalize`), GET without. The response streams back unchanged and is logged.
+async fn forward(app: Arc<App>, headers: HeaderMap, path: &str, body: Option<Value>, normalize: bool) -> Response {
     if !authorized(&app, &headers) {
         return err(StatusCode::UNAUTHORIZED, "missing or wrong API key");
     }
     app.requests.fetch_add(1, Ordering::Relaxed);
-    let name = match app.cores.resolve(req.get("model").and_then(Value::as_str)) {
+    let mut req = body;
+    let model = req.as_ref().and_then(|r| r.get("model")).and_then(Value::as_str).map(str::to_owned);
+    let name = match app.cores.resolve(model.as_deref().or(app.cores.active_now().map(|a| a.0).as_deref())) {
         Ok(n) => n,
         Err(e) => return err(StatusCode::NOT_FOUND, format!("{e:#}")),
     };
-    let dialect = dialect::normalize(&mut req, &app.default_effort);
-    let stream = req.get("stream").and_then(Value::as_bool) == Some(true);
+    let dialect = match (normalize, req.as_mut()) {
+        (true, Some(r)) => dialect::normalize(r, &app.default_effort),
+        _ => vec![],
+    };
+    let stream = req.as_ref().and_then(|r| r.get("stream")).and_then(Value::as_bool) == Some(true);
     let t0 = Instant::now();
     let lease = match app.cores.acquire(&name).await {
         Ok(l) => l,
@@ -121,8 +163,12 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, Json(mut req): Js
             return err(StatusCode::SERVICE_UNAVAILABLE, format!("core {name}: {e:#}"));
         }
     };
-    let url = lease.as_ref().unwrap().url("/v1/chat/completions");
-    let resp = match app.cores.http.post(url).json(&req).send().await {
+    let url = lease.as_ref().unwrap().url(path);
+    let sent = match req.as_ref() {
+        Some(r) => app.cores.http.post(url).json(r).send().await,
+        None => app.cores.http.get(url).send().await,
+    };
+    let resp = match sent {
         Ok(r) => r,
         Err(e) => {
             app.failed.fetch_add(1, Ordering::Relaxed);
@@ -131,7 +177,7 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, Json(mut req): Js
     };
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let ctype = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("application/json").to_owned();
-    let entry = json!({"ts": now(), "core": name, "stream": stream, "dialect": dialect, "status": status.as_u16(),
+    let entry = json!({"ts": now(), "core": name, "path": path, "stream": stream, "dialect": dialect, "status": status.as_u16(),
                        "wait_ms": t0.elapsed().as_secs_f64() * 1e3});
     let body = LogStream { inner: Box::pin(resp.bytes_stream()), tail: vec![], done: false, entry, t0, app: app.clone(), _lease: lease };
     Response::builder().status(status).header("content-type", ctype).body(Body::from_stream(body)).unwrap()

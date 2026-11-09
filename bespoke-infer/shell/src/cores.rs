@@ -38,16 +38,22 @@ pub struct Cores {
     pub http: reqwest::Client,
     /// Per-core state for the admin API: "stopped", "loading <stage> <progress>", "ready", "failed: <reason>".
     state: Mutex<BTreeMap<String, String>>,
+    /// Each core's /capabilities, fetched when it became ready (context length for /v1/models, …).
+    caps: Mutex<BTreeMap<String, Value>>,
 }
 
 impl Cores {
     pub fn new(cfg: Vec<CoreCfg>, log_dir: PathBuf) -> Cores {
         let state = cfg.iter().map(|c| (c.name.clone(), "stopped".to_owned())).collect();
-        Cores { cfg, log_dir, active: Arc::new(RwLock::new(None)), http: reqwest::Client::new(), state: Mutex::new(state) }
+        Cores { cfg, log_dir, active: Arc::new(RwLock::new(None)), http: reqwest::Client::new(), state: Mutex::new(state), caps: Mutex::new(BTreeMap::new()) }
     }
 
     fn set_state(&self, name: &str, s: impl Into<String>) {
         self.state.lock().unwrap().insert(name.to_owned(), s.into());
+    }
+
+    pub fn caps(&self, name: &str) -> Option<Value> {
+        self.caps.lock().unwrap().get(name).cloned()
     }
 
     pub fn states(&self) -> Vec<Value> {
@@ -170,7 +176,14 @@ impl Cores {
             if let Ok(resp) = self.http.get(run.url("/health")).timeout(Duration::from_secs(2)).send().await {
                 if let Ok(h) = resp.json::<Value>().await {
                     match h["status"].as_str() {
-                        Some("ready") => return Ok(run),
+                        Some("ready") => {
+                            if let Ok(r) = self.http.get(run.url("/capabilities")).timeout(Duration::from_secs(5)).send().await {
+                                if let Ok(c) = r.json::<Value>().await {
+                                    self.caps.lock().unwrap().insert(name.to_owned(), c);
+                                }
+                            }
+                            return Ok(run);
+                        }
                         Some("failed") => {
                             let reason = h["reason"].as_str().unwrap_or("").to_owned();
                             stop(run).await;
