@@ -4,7 +4,12 @@
 # Extra environment for the core goes in the config's [core.env] (or export BESPOKE_* before start: inherited).
 R=/mnt/chonker/projects/bespoke; L=/mnt/barbara/bespoke/shell-logs; PID=$L/shell.pid
 mkdir -p $L
-stop() { if [ -f $PID ]; then kill "$(cat $PID)" 2>/dev/null; rm -f $PID; for i in $(seq 60); do curl -s -m 1 localhost:8095/health >/dev/null || break; sleep 1; done; fi; }
+# stop waits until the shell is down and the core's process has left the GPU (an exited core can hold its VRAM for
+# tens of seconds while the driver tears the context down; starting another engine then gets a smaller cache).
+stop() {
+  if [ -f $PID ]; then kill "$(cat $PID)" 2>/dev/null; rm -f $PID; for i in $(seq 60); do curl -s -m 1 localhost:8095/health >/dev/null || break; sleep 1; done; fi
+  for i in $(seq 120); do [ -z "$(pgrep -x vene-flashnext-)" ] && break; sleep 1; done
+}
 case "$1" in
   stop) stop ;;
   status) curl -s localhost:8095/admin/cores; echo ;;
