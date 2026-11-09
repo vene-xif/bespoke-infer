@@ -200,7 +200,7 @@ Other crates (`exl3`, `model`, `oracle`, `quant`, `cpu`, `vulkan`) stay under `c
    from its log). Then, with counters: grouped expert GEMM (~93 µs/token for ~1.5 µs of math), f16 dense GEMM (~26 % of
    peak), DeltaNet scan (chunked form).
 6. [x] **Decode base step** (investigated 2026-11-09 with ncu, WORKLOG "Step 6": GEMVs 42 % at ~65 % DRAM / latency-bound small ones, PCIe staging 28 %; no kernel-shape win; levers = fewer launches, staging, host turnaround) (verify ~32 ms vs Strata's ~22 ms round): needs counters; quant format is the owner's call.
-7. **W1 per-request fixed costs:** prompt-cache export ~130 ms at the next request's start; first steps after a big
+7. [~] **W1 per-request fixed costs** (2026-11-09: measured and split — export time is page faults, huge pages rejected; next: buffer recycling, tail, import; WORKLOG "Step 7"). Original: prompt-cache export ~130 ms at the next request's start; first steps after a big
    prefill on an emptied expert cache (~100–194 ms).
 8. **Prefill pass-length dependence** (L-055: KL 0.034 between pass lengths): find the op; exact checkpoints / caching.
 9. **Park the MTP head during prefill** (2.9) — after reaching Strata levels without it.
