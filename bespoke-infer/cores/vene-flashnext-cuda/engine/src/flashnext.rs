@@ -1103,11 +1103,6 @@ impl<'a> Engine<'a> {
         let (kvp, ihd, ratio) = (c.num_key_value_heads * c.head_dim, c.indexer_head_dim, c.indexer_compress_ratio);
         let s = self.gpu.stream.clone();
         s.synchronize()?;
-        let mut out: Vec<u8> = Vec::new();
-        out.extend_from_slice(&(pos as u64).to_le_bytes());
-        out.extend_from_slice(&((1 + 4 * self.layers.len()) as u64).to_le_bytes());
-        out.extend_from_slice(&(snap_bytes as u64).to_le_bytes());
-        out.extend_from_slice(unsafe { std::slice::from_raw_parts(snap_ptr, snap_bytes) });
         // (device pointer, bytes) per section; None sections are written with length 0.
         let mut secs: Vec<Option<(u64, usize)>> = vec![];
         for st in &self.layers {
@@ -1116,16 +1111,24 @@ impl<'a> Engine<'a> {
             secs.push(st.raw_keys.as_ref().map(|b| (b.device_ptr(&s).0, pos * ihd * 4)));
             secs.push(st.block_keys.as_ref().map(|b| (b.device_ptr(&s).0, (pos / ratio * ihd).min(b.len()) * 4)));
         }
+        // Sized once and filled by the copies directly (W1 step 7: zero-filling ~400 MB first cost ~1/3 of the export).
+        let total = 24 + snap_bytes + secs.iter().map(|x| 8 + x.map_or(0, |y| y.1)).sum::<usize>();
+        let mut out: Vec<u8> = Vec::with_capacity(total);
+        out.extend_from_slice(&(pos as u64).to_le_bytes());
+        out.extend_from_slice(&((1 + 4 * self.layers.len()) as u64).to_le_bytes());
+        out.extend_from_slice(&(snap_bytes as u64).to_le_bytes());
+        out.extend_from_slice(unsafe { std::slice::from_raw_parts(snap_ptr, snap_bytes) });
         for sec in secs {
             match sec {
                 None => out.extend_from_slice(&0u64.to_le_bytes()),
                 Some((dp, n)) => {
                     out.extend_from_slice(&(n as u64).to_le_bytes());
                     let at = out.len();
-                    out.resize(at + n, 0);
                     if n > 0 {
-                        let r = unsafe { cudarc::driver::sys::cuMemcpyDtoH_v2(out[at..].as_mut_ptr() as *mut _, dp, n) };
+                        // SAFETY: capacity reserved above; the copy writes all n bytes before set_len exposes them.
+                        let r = unsafe { cudarc::driver::sys::cuMemcpyDtoH_v2(out.as_mut_ptr().add(at) as *mut _, dp, n) };
                         ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "export copy: {r:?}");
+                        unsafe { out.set_len(at + n) };
                     }
                 }
             }
