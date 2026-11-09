@@ -991,6 +991,9 @@ impl<'a> Engine<'a> {
         };
         let mut pool_addr: Vec<u64> = (0..pool_n).map(|i| pool_base + (i * self.cache.slot_bytes) as u64).collect();
         pool_addr.extend(borrowed.iter().map(|&sl| self.cache.slot_host[sl]));
+        for &sl in &borrowed {
+            crate::flashnext::dbg_va(&format!("borrowed slot {sl} (base {})", self.cache.n_base), self.cache.slot_host[sl], self.cache.slot_bytes);
+        }
         pool_addr.truncate(max_missing);
         let pool_total = pool_addr.len();
         if tinfo {
