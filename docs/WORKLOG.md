@@ -706,3 +706,20 @@ Entry template:
   are ~2/3 of the added error. Rough linear extrapolation to every expert: +0.015 (int8) / +0.005 (f32). A CPU tier
   that pays later should quantize activations more finely (int16, or per-16 blocks / Hadamard-rotated int8).
 - Next: step 5 (prefill vs Strata on the same prompts).
+
+## Step 5 (part 1) · Prefill vs Strata on the same prompts, same day · 2026-11-09
+- Done: depth sweep (`tools/depth_sweep.py`, manifest `scratch/inputs/depth-sweep.json`) on Bespoke through the
+  shell (`sim/depth-bespoke-1109.jsonl`) and on Strata's baseline config (`strata-gsq-iq3s-512k-plebf16-kvfp16-cc40`,
+  port 8642, ~90 s to load today; `sim/depth-strata-1109.jsonl`; stopped afterwards).
+- Prefill t/s, Bespoke / Strata (ratio), in run order: code-1@8k 1,370 / 779 (1.76; Strata's first, cold), code-2@16k
+  1,360 / 1,132 (1.20), docs-1@32k 1,269 / 1,219 (1.04), docs-2@61k 1,163 / 1,494 (0.78), logs-1@8k 1,270 / 1,444
+  (0.88), logs-2@16k 1,427 / 2,012 (0.71), code-1@32k 1,270 / 1,403 (0.91), code-2@61k 1,179 / 1,755 (0.67);
+  append turns (cached base) 512@8k 352 / 375, 2048@8k 834 / 796, 512@32k 334 / 442, 2048@32k 789 / 1,077.
+  Decode at depth: Bespoke 48–61, Strata 81–99.
+- Read: Strata's 1.4–2.0k is real but grows over the run (warm-up / adaptive residency); warm, it is 1.1–1.5× our
+  prefill on single prompts. Ours is flat (1,160–1,430) and +20–25 % since Nov 8. Short new turns are PCIe-bound for
+  both engines (~1.3–1.6 s for 552 tokens). Correction: the Nov 8 "append" numbers of both engines were full
+  re-prefills (no reuse, before the warm-up fix), not a regression of today's ~350–900 t/s turns. Ruled out for the
+  append speed: cache decay (0.997 vs 0.98: same), chunk order (`BESPOKE_PF_CHUNK_BY_RESIDENCY`: same).
+- Next (part 2): counter-guided prefill kernels (ncu) — rank kernels of an 8k prefill, then grouped expert GEMM /
+  dense GEMM / DeltaNet.
