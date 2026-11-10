@@ -976,8 +976,19 @@ impl<'a> Engine<'a> {
         if tinfo {
             eprintln!("[prefill pass {t}] expert pool {pool_n} slots (largest per-layer non-resident count {max_missing})");
         }
-        let pool_buf = if pool_n > 0 { Some(unsafe { s.alloc::<u8>(pool_n * self.cache.slot_bytes)? }) } else { None };
-        let pool_base = pool_buf.as_ref().map(|b| b.device_ptr(&s).0).unwrap_or(0);
+        // The pool is a plain synchronous allocation outside the stream-ordered memory pool (cuda LOG L-057): from the
+        // stream-ordered pool, right after the elastic slots' stream-ordered free, part of it was not mapped when the
+        // copy stream's pool copies reached it (Xid 31, copy-engine PDE fault). Trim first so the freed elastic memory
+        // is back with the device.
+        let pool_buf = if pool_n > 0 {
+            s.synchronize()?;
+            self.copy.synchronize()?;
+            trim_mem_pool();
+            Some(RawDevBuf::alloc(pool_n * self.cache.slot_bytes)?)
+        } else {
+            None
+        };
+        let pool_base = pool_buf.as_ref().map(|b| b.ptr).unwrap_or(0);
         crate::flashnext::dbg_va("prefill pool", pool_base, pool_n * self.cache.slot_bytes);
         // Short of BESPOKE_PF_POOL_SLOTS (default 448: a layer's whole non-resident set in serving) pool slots: borrow the cache's lowest-score slots for the pass
         // (their experts are evicted; the slots come back empty and refill during decode).
@@ -1073,7 +1084,7 @@ impl<'a> Engine<'a> {
             s.synchronize()?;
             self.cache.give_back(&borrowed);
         }
-        drop(pool_buf);
+        drop(pool_buf); // synchronizes the context before freeing
         if tm {
             eprintln!("[prefill pass {t}] embed + n-gram host {:.0} ms, mixers {:.0} ms, MoE {:.0} ms", t_emb * 1e3, t_mix * 1e3, t_moe * 1e3);
         }
@@ -1900,5 +1911,42 @@ impl<'a> Engine<'a> {
             unsafe { b.launch(flat(t * h))? };
         }
         Ok(out)
+    }
+}
+
+/// Device memory from `cuMemAlloc` (outside the stream-ordered pool); the context is synchronized before it is freed,
+/// so no copy on any stream can still target it (cuda LOG L-057).
+struct RawDevBuf {
+    ptr: u64,
+}
+
+impl RawDevBuf {
+    fn alloc(bytes: usize) -> Result<RawDevBuf> {
+        let mut p: cudarc::driver::sys::CUdeviceptr = 0;
+        let r = unsafe { cudarc::driver::sys::cuMemAlloc_v2(&mut p, bytes) };
+        ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "prefill pool alloc ({bytes} bytes): {r:?}");
+        crate::flashnext::dbg_va("prefill pool (cuMemAlloc)", p, bytes);
+        Ok(RawDevBuf { ptr: p })
+    }
+}
+
+impl Drop for RawDevBuf {
+    fn drop(&mut self) {
+        unsafe {
+            cudarc::driver::sys::cuCtxSynchronize();
+            cudarc::driver::sys::cuMemFree_v2(self.ptr);
+        }
+    }
+}
+
+/// Return the stream-ordered pool's unused memory to the device (the caller has synchronized).
+fn trim_mem_pool() {
+    unsafe {
+        let mut pool: cudarc::driver::sys::CUmemoryPool = std::ptr::null_mut();
+        let mut dev: cudarc::driver::sys::CUdevice = 0;
+        cudarc::driver::sys::cuCtxGetDevice(&mut dev);
+        if cudarc::driver::sys::cuDeviceGetDefaultMemPool(&mut pool, dev) == cudarc::driver::sys::CUresult::CUDA_SUCCESS {
+            cudarc::driver::sys::cuMemPoolTrimTo(pool, 0);
+        }
     }
 }
