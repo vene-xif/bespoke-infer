@@ -811,3 +811,20 @@ Entry template:
 - Read: DMA pays only when it carries a share small enough to land within the resident compute (~210 µs per layer ≈
   2 experts at 23 GB/s); Strata sends ~35 % of misses that way and computes ~65 % on the CPU. The CPU leg (V.5) is the
   critical path: ≲ 140 µs per expert in place, steadily. DMA kept as an opt-in until the split exists.
+
+## Phase V.5 (part 1) · CPU expert variance found and fixed · 2026-11-10
+- Pinning threads (`BESPOKE_CPU_PIN=2,4,6,8,10 BESPOKE_HOST_CPU=0`, 5 threads): no fix — wiki2_r7 one-row expert
+  150 / 208 / 624 µs across cases and runs, unpinned 161 / 378 / 203.
+- Same configuration, back-to-back processes: 150 → 394 → 660 µs; 158 → 599 → 589 µs. Per-thread pool stats
+  (`BESPOKE_POOL_STATS=1`, new): in slow runs **every** thread is slow (busy 390–446 µs per expert vs 92–140 in a fast
+  run), wake lag ≤ 2 µs → not scheduling, a memory-system effect. Not swap (VmSwap 0), few faults during decode.
+- Cause: RAM ~84 % used by the engine (51 GB pinned EXL3 + 26 GB Q4L heap + buffers) keeps `kcompactd0` at ~100 % of a
+  core during decode, migrating movable pages (~0.5–3.4 M per run); the tier's experts were movable heap pages, and
+  migrating them means TLB shootdowns on every core running a worker.
+- Fix: page-lock the tier's buffers with `cuMemHostRegister` (`BESPOKE_CPU_TIER_PIN`, default on; driver long-term pins
+  are not migrated). Four back-to-back runs: one-row expert 164 / 162 / 163 / 156 µs, four rows 273 / 256 / 258 / 253 µs
+  — variance gone. Cost: registering 59,040 buffers takes 4–40 s at load (the kernel migrates pages before pinning) →
+  next: one pinned arena instead.
+- Remaining gap to the 91 µs microbenchmark: slowest thread ~140 µs (DDR shared with PCIe staging, ~25 %; uneven row
+  split, threads 92–140 µs), ~20 µs serial per expert (activation quantization per expert, three locked dispatches,
+  allocations).
