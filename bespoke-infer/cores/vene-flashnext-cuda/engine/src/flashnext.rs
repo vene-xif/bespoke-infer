@@ -217,6 +217,14 @@ pub(crate) fn dbg_va(what: &str, base: u64, bytes: usize) {
     }
 }
 
+/// BESPOKE_DBG_VA=1: log one raw async copy's destination range (Xid 31 hunt, cuda LOG L-057).
+pub(crate) fn dbg_copy(site: &str, stream: &str, dst: u64, len: usize) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var("BESPOKE_DBG_VA").is_ok()) {
+        eprintln!("[cp] {site} {stream} 0x{dst:x}..0x{:x}", dst + len as u64);
+    }
+}
+
 /// VRAM expert cache: fixed-size slots, decayed-frequency eviction (each use adds 1, scores decay by 0.98 per
 /// token). Scores are kept in a time-invariant unit (a use at token t adds 0.98^-t), so the eviction order never
 /// changes as time passes and the minimum is found in O(log n).
@@ -535,6 +543,7 @@ impl ExpertCache {
             resid[key.0 * n_exp + key.1] = slot as i32;
             let (off, len) = store.ranges[key.0][key.1];
             let dst = self.slot_host[slot];
+            dbg_copy(if staged.contains_key(&key) { "admit-d2d" } else { "admit-h2d" }, "main", dst, len);
             let r = if let Some(&ss) = staged.get(&key) {
                 // Already in VRAM from this token's staging: device-to-device.
                 unsafe { cudarc::driver::sys::cuMemcpyDtoDAsync_v2(dst, stage_dev + (ss * self.slot_bytes) as u64, len, gpu.stream.cu_stream()) }

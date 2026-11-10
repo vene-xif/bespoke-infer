@@ -1015,6 +1015,7 @@ impl<'a> Engine<'a> {
                 for (i, e) in (0..ne).filter(|&e| self.resid_host[l * ne + e] < 0).take(pool_total).enumerate() {
                     let (off, len) = self.store.ranges[l][e];
                     let src = unsafe { self.store.host.add(off) } as *const std::ffi::c_void;
+                    crate::flashnext::dbg_copy("pf-pool", "copy", pool_addr[i], len);
                     let r = unsafe { cudarc::driver::sys::cuMemcpyHtoDAsync_v2(pool_addr[i], src, len, self.copy.cu_stream()) };
                     ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "prefill pool copy: {r:?}");
                     map.insert(e, pool_addr[i] as usize);
@@ -1734,6 +1735,7 @@ impl<'a> Engine<'a> {
                 }
                 for &(dst, off, len) in &pl.copies {
                     let src = unsafe { self.store.host.add(off) } as *const std::ffi::c_void;
+                    crate::flashnext::dbg_copy("pf-stage", "copy", dst, len);
                     let r = unsafe { cudarc::driver::sys::cuMemcpyHtoDAsync_v2(dst, src, len, self.copy.cu_stream()) };
                     ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "prefill expert copy: {r:?}");
                 }
