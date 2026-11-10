@@ -950,44 +950,25 @@ impl<'a> Engine<'a> {
         // L-041); 320 MB + 64 KB per token. The old 450 MB + 16 KB per token ran a 16k-token pass out of memory.
         let reserve: usize = std::env::var("BESPOKE_PF_POOL_RESERVE_MIB").ok().and_then(|v| v.parse::<usize>().ok()).map(|m| m << 20)
             .unwrap_or((320 << 20) + t * 64 * 1024);
-        let pool_n = if t >= 1024 && std::env::var("BESPOKE_PF_POOL").as_deref() != Ok("0") {
-            // Memory released by stream-ordered frees (e.g. the elastic slots just before this prefill) stays reserved
-            // by the pool (and is reused by the pool allocation below): count it as available instead of trimming
-            // (a trim makes every later temporary allocation go back to the driver).
-            let mut pool_spare = 0usize;
-            unsafe {
-                let mut pool: cudarc::driver::sys::CUmemoryPool = std::ptr::null_mut();
-                if cudarc::driver::sys::cuDeviceGetMemPool(&mut pool, 0) == cudarc::driver::sys::CUresult::CUDA_SUCCESS {
-                    let (mut res, mut used) = (0u64, 0u64);
-                    let a = cudarc::driver::sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT;
-                    let b = cudarc::driver::sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_USED_MEM_CURRENT;
-                    if cudarc::driver::sys::cuMemPoolGetAttribute(pool, a, &mut res as *mut u64 as *mut _) == cudarc::driver::sys::CUresult::CUDA_SUCCESS
-                        && cudarc::driver::sys::cuMemPoolGetAttribute(pool, b, &mut used as *mut u64 as *mut _) == cudarc::driver::sys::CUresult::CUDA_SUCCESS
-                    {
-                        pool_spare = res.saturating_sub(used) as usize;
-                    }
-                }
-            }
+        // The pool is a plain synchronous allocation outside the stream-ordered memory pool (cuda LOG L-057): from the
+        // stream-ordered pool, right after the elastic slots' stream-ordered free, part of it was not mapped when the
+        // copy stream's pool copies reached it (Xid 31, copy-engine PDE fault). Both streams are drained and the
+        // stream-ordered pool trimmed first, so its spare memory (e.g. the elastic slots freed just before) is back with
+        // the device and the pool is sized from the real free memory, leaving `reserve` for the pass's temporaries.
+        let use_pool = t >= 1024 && std::env::var("BESPOKE_PF_POOL").as_deref() != Ok("0");
+        let pool_n = if use_pool {
+            s.synchronize()?;
+            self.copy.synchronize()?;
+            trim_mem_pool();
             let (free, _) = cudarc::driver::result::mem_get_info()?;
-            ((free + pool_spare).saturating_sub(reserve) / self.cache.slot_bytes).min(max_missing)
+            (free.saturating_sub(reserve) / self.cache.slot_bytes).min(max_missing)
         } else {
             0
         };
         if tinfo {
             eprintln!("[prefill pass {t}] expert pool {pool_n} slots (largest per-layer non-resident count {max_missing})");
         }
-        // The pool is a plain synchronous allocation outside the stream-ordered memory pool (cuda LOG L-057): from the
-        // stream-ordered pool, right after the elastic slots' stream-ordered free, part of it was not mapped when the
-        // copy stream's pool copies reached it (Xid 31, copy-engine PDE fault). Trim first so the freed elastic memory
-        // is back with the device.
-        let pool_buf = if pool_n > 0 {
-            s.synchronize()?;
-            self.copy.synchronize()?;
-            trim_mem_pool();
-            Some(RawDevBuf::alloc(pool_n * self.cache.slot_bytes)?)
-        } else {
-            None
-        };
+        let pool_buf = if pool_n > 0 { Some(RawDevBuf::alloc(pool_n * self.cache.slot_bytes)?) } else { None };
         let pool_base = pool_buf.as_ref().map(|b| b.ptr).unwrap_or(0);
         crate::flashnext::dbg_va("prefill pool", pool_base, pool_n * self.cache.slot_bytes);
         // Short of BESPOKE_PF_POOL_SLOTS (default 448: a layer's whole non-resident set in serving) pool slots: borrow the cache's lowest-score slots for the pass
