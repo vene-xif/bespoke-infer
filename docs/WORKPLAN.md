@@ -163,6 +163,26 @@ later work happens in the new shape. Mapping:
 Other crates (`exl3`, `model`, `oracle`, `quant`, `cpu`, `vulkan`) stay under `crates/` as shared libraries for now
 (documented); they move into `sdk/` when a second core needs them.
 
+### Phase V · Verify parity with Strata (owner, 2026-11-10)
+
+Goal: our speculative round at or below Strata's cost by copying its methods as one-to-one as our weights allow
+(`docs/research/2026-11-10-strata-decode.md`), plus fast, steady CPU experts. Protocol for every step: greedy
+gpu-spec-eval, one case per process, interleaved arms, cases sql_code_1025 / wiki2_r3 / r5 / r7 / r9 (1,024-token
+prompts); report verify, drafting and total ms per round, tokens per round, plain ms per token; W1 at milestones.
+Strata's reference: ~23.9 ms per window, ~1.4 drafts per window (gsq log).
+- [ ] V.1 Baseline numbers on the protocol (current build); nsys of Strata's window (kernel split, drafting cost).
+- [ ] V.2 Copy-engine DMA for missed experts (Strata #1, DMA half): a host thread reads each layer's routing as soon
+  as the GPU publishes it (doorbell in mapped memory), issues the misses as cuMemcpyAsync on the copy stream into
+  staging slots and a landed flag after them; inside the graph the GPU computes resident experts first and waits on
+  the flag before the staged ones. Replaces `moe_stage` (a copy kernel on the SMs).
+- [ ] V.3 Confidence-gated drafting (Strata #2: draft while the MTP is ≥ p, up to 3; Strata 0.70) — re-tuned on V.2.
+- [ ] V.4 Non-blocking cache refills (Strata #4): admissions on the copy stream, a window never waits for them, swaps
+  used N windows later.
+- [ ] V.5 CPU experts: pin the workers to physical cores away from the engine's host / n-gram threads; find the
+  in-place slowdown (vs the 91 µs microbenchmark) and the variance (213–1,079 µs per post) with perf / per-phase
+  timing; then the CPU share of misses (Strata: 65 %) through the same per-layer plan as V.2.
+- [ ] V.6 Integration, held-out check, W1; document.
+
 ### Open problems, priority order (owner review, 2026-11-09) — supersedes the 2.1x ordering below
 
 0. [x] **Port the VENE engine into the new shape first** (owner; done 2026-11-09, step 0 above): Flash Next becomes a core behind the shell (DESIGN 1b),
