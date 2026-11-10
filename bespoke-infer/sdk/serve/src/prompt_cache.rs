@@ -6,10 +6,12 @@
 //! none: dropped) up to `BESPOKE_PCACHE_DISK_GB` (default 64). Least recently used goes first. An entry whose tokens
 //! are a prefix of a newly saved one (the same conversation, later turn) is replaced.
 
+use crate::CheckpointBlob;
 use std::path::PathBuf;
 
 enum Store {
-    Ram(Vec<u8>),
+    /// In RAM, in whatever storage the backend produced (a Vec, or its pinned arena).
+    Ram(Box<dyn CheckpointBlob>),
     Disk(PathBuf),
 }
 
@@ -78,20 +80,41 @@ impl PromptCache {
         self.entries.iter().any(|e| e.tokens == tokens)
     }
 
-    /// The data of the entry for exactly `tokens`, marking it used.
+    /// The data of the entry for exactly `tokens` (a copy), marking it used.
     pub fn get(&mut self, tokens: &[u32]) -> Option<Vec<u8>> {
+        self.with_entry(tokens, |b| {
+            let mut v = Vec::with_capacity(b.len());
+            b.write_to(&mut v).ok().map(|_| v)
+        })
+        .flatten()
+    }
+
+    /// Run `f` on the entry for exactly `tokens` without copying a RAM entry (W1 step 7: the old clone of a ~336 MiB
+    /// entry cost as much as the import), marking it used; a disk entry is read first.
+    pub fn with_entry<R>(&mut self, tokens: &[u32], f: impl FnOnce(&dyn CheckpointBlob) -> R) -> Option<R> {
         self.clock += 1;
         let clock = self.clock;
         let e = self.entries.iter_mut().find(|e| e.tokens == tokens)?;
         e.used = clock;
         match &e.store {
-            Store::Ram(v) => Some(v.clone()),
-            Store::Disk(p) => std::fs::read(p).ok(),
+            Store::Ram(b) => Some(f(b.as_ref())),
+            Store::Disk(p) => std::fs::read(p).ok().map(|v| f(&v)),
         }
+    }
+
+    /// Spill / drop least recently used RAM entries until `need` more bytes fit the RAM budget (before an export into
+    /// backend storage of that size, e.g. a pinned arena sized like the budget).
+    pub fn make_room(&mut self, need: usize) {
+        self.enforce_with(need);
     }
 
     /// Add an entry (replacing entries whose tokens are a prefix of `tokens`), then enforce the budgets.
     pub fn put(&mut self, tokens: Vec<u32>, data: Vec<u8>) {
+        self.put_blob(tokens, Box::new(data));
+    }
+
+    /// As `put`, for any blob.
+    pub fn put_blob(&mut self, tokens: Vec<u32>, data: Box<dyn CheckpointBlob>) {
         self.clock += 1;
         let mut i = 0;
         while i < self.entries.len() {
@@ -119,14 +142,25 @@ impl PromptCache {
     }
 
     fn enforce(&mut self) {
+        self.enforce_with(0);
+    }
+
+    fn enforce_with(&mut self, need: usize) {
         // RAM over budget: spill (or drop) the least recently used RAM entries.
-        while self.ram_used() > self.ram_budget {
+        while self.ram_used() + need > self.ram_budget {
             let Some(i) = self.lru(|e| matches!(e.store, Store::Ram(_))) else { break };
             let spilled = match (&self.dir, &self.entries[i].store) {
                 (Some(d), Store::Ram(v)) if self.entries[i].bytes <= self.disk_budget => {
                     self.seq += 1;
                     let p = d.join(format!("pc-{}-{}.bin", std::process::id(), self.seq));
-                    std::fs::write(&p, v).ok().map(|_| p)
+                    std::fs::File::create(&p)
+                        .and_then(|f| {
+                            let mut w = std::io::BufWriter::with_capacity(8 << 20, f);
+                            v.write_to(&mut w)?;
+                            std::io::Write::flush(&mut w)
+                        })
+                        .ok()
+                        .map(|_| p)
                 }
                 _ => None,
             };

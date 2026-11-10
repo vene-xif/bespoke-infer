@@ -9,6 +9,7 @@ use std::sync::Arc;
 pub mod flashnext;
 pub mod handoff;
 pub(crate) mod cpu_tier;
+pub mod ckpt;
 pub(crate) mod dma_pump;
 pub mod prefill;
 

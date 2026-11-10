@@ -20,6 +20,30 @@ pub use bespoke_sdk_sample as sampler;
 pub use bespoke_sdk_tokenize as text;
 
 /// What the server needs from an inference engine: one sequence, token by token (M0).
+/// A saved checkpoint's bytes, possibly in backend-owned memory (W1 step 7: the CUDA core keeps them in a pinned
+/// arena it DMAs to and from). The prompt cache stores, spills (`write_to`) and hands them back for import.
+pub trait CheckpointBlob: Send {
+    fn len(&self) -> usize;
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    /// Every byte, in order (disk spill, contiguous fallback).
+    fn write_to(&self, w: &mut dyn std::io::Write) -> std::io::Result<()>;
+    fn as_any(&self) -> &dyn std::any::Any;
+}
+
+impl CheckpointBlob for Vec<u8> {
+    fn len(&self) -> usize {
+        Vec::len(self)
+    }
+    fn write_to(&self, w: &mut dyn std::io::Write) -> std::io::Result<()> {
+        w.write_all(self)
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
 pub trait Backend {
     /// Forget the sequence.
     fn reset(&mut self) -> anyhow::Result<()>;
@@ -48,6 +72,23 @@ pub trait Backend {
     /// Load a state written by `export_checkpoint`; the sequence becomes `tokens` (its length is the state's position).
     fn import_checkpoint(&mut self, _tokens: &[u32], _data: &[u8]) -> anyhow::Result<()> {
         anyhow::bail!("checkpoint import not supported")
+    }
+    /// Bytes `export_checkpoint_blob(pos)` will produce, when known (the cache makes room first).
+    fn checkpoint_bytes(&mut self, _pos: usize) -> Option<usize> {
+        None
+    }
+    /// As `export_checkpoint`, into storage the backend chooses (e.g. pinned memory it can DMA to). Default: a Vec.
+    fn export_checkpoint_blob(&mut self, pos: usize) -> anyhow::Result<Option<Box<dyn CheckpointBlob>>> {
+        Ok(self.export_checkpoint(pos)?.map(|v| Box::new(v) as Box<dyn CheckpointBlob>))
+    }
+    /// As `import_checkpoint`, from any blob (a backend recognises its own by downcasting). Default: contiguous bytes.
+    fn import_checkpoint_blob(&mut self, tokens: &[u32], blob: &dyn CheckpointBlob) -> anyhow::Result<()> {
+        if let Some(v) = blob.as_any().downcast_ref::<Vec<u8>>() {
+            return self.import_checkpoint(tokens, v);
+        }
+        let mut v = Vec::with_capacity(blob.len());
+        blob.write_to(&mut v)?;
+        self.import_checkpoint(tokens, &v)
     }
     /// Speculative decoding: max drafts per round (0: not supported, the default).
     fn spec_k(&self) -> usize {

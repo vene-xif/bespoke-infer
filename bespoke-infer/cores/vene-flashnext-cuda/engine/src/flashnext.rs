@@ -1162,15 +1162,16 @@ impl<'a> Engine<'a> {
         Ok(())
     }
 
-    pub fn export_checkpoint(&mut self, pos: usize) -> Result<Vec<u8>> {
+    /// The checkpoint at `pos`: recurrent-state snapshot (pinned host) and the device sections (k, v, raw keys, block keys
+    /// per layer; None = absent), after the stream has finished.
+    fn checkpoint_layout(&mut self, pos: usize) -> Result<(*const u8, usize, Vec<Option<(u64, usize)>>)> {
         use cudarc::driver::DevicePtr;
         let i = self.snaps.iter().position(|x| x.0 == pos).ok_or_else(|| anyhow!("no checkpoint at {pos}"))?;
-        let (snap_ptr, snap_bytes) = (self.snaps[i].1, self.snaps[i].2);
+        let (snap_ptr, snap_bytes) = (self.snaps[i].1 as *const u8, self.snaps[i].2);
         let c = self.cfg.clone();
         let (kvp, ihd, ratio) = (c.num_key_value_heads * c.head_dim, c.indexer_head_dim, c.indexer_compress_ratio);
         let s = self.gpu.stream.clone();
         s.synchronize()?;
-        // (device pointer, bytes) per section; None sections are written with length 0.
         let mut secs: Vec<Option<(u64, usize)>> = vec![];
         for st in &self.layers {
             secs.push(st.kcache.as_ref().map(|b| (b.device_ptr(&s).0, pos * kvp * 2)));
@@ -1178,13 +1179,25 @@ impl<'a> Engine<'a> {
             secs.push(st.raw_keys.as_ref().map(|b| (b.device_ptr(&s).0, pos * ihd * 4)));
             secs.push(st.block_keys.as_ref().map(|b| (b.device_ptr(&s).0, (pos / ratio * ihd).min(b.len()) * 4)));
         }
-        // Sized once and filled by the copies directly (W1 step 7: zero-filling ~400 MB first cost ~1/3 of the export).
+        Ok((snap_ptr, snap_bytes, secs))
+    }
+
+    /// Bytes of the checkpoint at `pos` once exported.
+    pub fn checkpoint_bytes(&mut self, pos: usize) -> Result<usize> {
+        let (_, snap_bytes, secs) = self.checkpoint_layout(pos)?;
+        Ok(24 + snap_bytes + secs.iter().map(|x| 8 + x.map_or(0, |y| y.1)).sum::<usize>())
+    }
+
+    /// Serialize the sequence state at checkpoint `pos` (WORKPLAN 1.2, multi-conversation prompt cache): the recurrent
+    /// state saved by `state_snapshot` plus every layer's attention KV / indexer keys for positions `[0, pos)`. Valid
+    /// while positions `< pos` haven't been overwritten (i.e. until the next reset / divergent prefill). Layout: u64
+    /// pos, u64 section count, then (u64 byte length, bytes) per section: state, then k, v, raw keys, block keys per
+    /// layer. (Heap copy; the serve path uses `export_checkpoint_pinned`.)
+    pub fn export_checkpoint(&mut self, pos: usize) -> Result<Vec<u8>> {
+        let (snap_ptr, snap_bytes, secs) = self.checkpoint_layout(pos)?;
         self.xfer_t = (0.0, 0.0);
         let total = 24 + snap_bytes + secs.iter().map(|x| 8 + x.map_or(0, |y| y.1)).sum::<usize>();
         let mut out: Vec<u8> = Vec::with_capacity(total);
-        // Most of the export time is first-touch page faults on this fresh buffer (W1 step 7: CPU copy ~70 ms vs DMA 9 ms
-        // for 335 MiB). MADV_HUGEPAGE fixed it when huge pages were free but stalled 4–15 s on compaction: reverted;
-        // recycling touched buffers is the next option.
         out.extend_from_slice(&(pos as u64).to_le_bytes());
         out.extend_from_slice(&((1 + 4 * self.layers.len()) as u64).to_le_bytes());
         out.extend_from_slice(&(snap_bytes as u64).to_le_bytes());
@@ -1204,40 +1217,82 @@ impl<'a> Engine<'a> {
                 }
             }
         }
-        if std::env::var("BESPOKE_HOST_TIME").is_ok() {
-            eprintln!("[export] {} MiB: DMA {:.1} ms, CPU copy {:.1} ms", out.len() >> 20, self.xfer_t.0 * 1e3, self.xfer_t.1 * 1e3);
-        }
         Ok(out)
     }
 
-    /// Load a state written by `export_checkpoint` (same engine build and model): the sequence is then at its `pos`,
-    /// with a checkpoint there. Returns the position.
+    /// The same bytes straight into the pinned prompt-cache arena by DMA (W1 step 7); None when it lacks room.
+    pub fn export_checkpoint_pinned(&mut self, pos: usize, arena: &std::sync::Arc<crate::ckpt::PinnedArena>)
+        -> Result<Option<crate::ckpt::PinnedBlob>> {
+        let (snap_ptr, snap_bytes, secs) = self.checkpoint_layout(pos)?;
+        let total = 24 + snap_bytes + secs.iter().map(|x| 8 + x.map_or(0, |y| y.1)).sum::<usize>();
+        let Some(blob) = arena.alloc(total) else { return Ok(None) };
+        let t0 = std::time::Instant::now();
+        {
+            let mut w = crate::ckpt::BlobWriter::new(&blob);
+            w.bytes(&(pos as u64).to_le_bytes())?;
+            w.bytes(&((1 + 4 * self.layers.len()) as u64).to_le_bytes())?;
+            w.bytes(&(snap_bytes as u64).to_le_bytes())?;
+            w.bytes(unsafe { std::slice::from_raw_parts(snap_ptr, snap_bytes) })?;
+            for sec in secs {
+                match sec {
+                    None => w.bytes(&0u64.to_le_bytes())?,
+                    Some((dp, n)) => {
+                        w.bytes(&(n as u64).to_le_bytes())?;
+                        if n > 0 {
+                            w.device(dp, n)?;
+                        }
+                    }
+                }
+            }
+        }
+        if std::env::var("BESPOKE_HOST_TIME").is_ok() {
+            eprintln!("[export] {} MiB pinned in {:.1} ms", total >> 20, t0.elapsed().as_secs_f64() * 1e3);
+        }
+        Ok(Some(blob))
+    }
+
+    /// Load a state written by `export_checkpoint`.
     pub fn import_checkpoint(&mut self, data: &[u8]) -> Result<usize> {
+        self.import_from(crate::ckpt::CkSource::Slice(data, 0))
+    }
+
+    /// Load a state from the pinned arena (DMA straight from it).
+    pub fn import_checkpoint_pinned(&mut self, blob: &crate::ckpt::PinnedBlob) -> Result<usize> {
+        self.import_from(crate::ckpt::CkSource::Blob(blob, 0))
+    }
+
+    fn import_from(&mut self, mut src: crate::ckpt::CkSource) -> Result<usize> {
         use cudarc::driver::DevicePtr;
-        self.xfer_t = (0.0, 0.0);
-        let rd = |o: &mut usize| -> Result<u64> {
-            ensure!(*o + 8 <= data.len(), "checkpoint truncated");
-            let v = u64::from_le_bytes(data[*o..*o + 8].try_into().unwrap());
-            *o += 8;
-            Ok(v)
-        };
-        let mut o = 0usize;
-        let pos = rd(&mut o)? as usize;
-        let nsec = rd(&mut o)? as usize;
+        let t0 = std::time::Instant::now();
+        let total = src.len();
+        let pos = src.u64()? as usize;
+        let nsec = src.u64()? as usize;
         ensure!(nsec == 1 + 4 * self.layers.len(), "checkpoint has {nsec} sections, engine expects {}", 1 + 4 * self.layers.len());
         self.ensure_kv(pos + 1)?;
         self.reset()?;
         let s = self.gpu.stream.clone();
+        // Bytes of src to device address dp: straight from pinned chunks, else through the bounce buffer.
+        let pinned = src.pinned();
+        let mut put = |eng: &mut Self, src: &mut crate::ckpt::CkSource, dp: u64, n: usize| -> Result<()> {
+            let mut done = 0u64;
+            for (p, len) in src.take(n)? {
+                if pinned {
+                    let r = unsafe { cudarc::driver::sys::cuMemcpyHtoD_v2(dp + done, p as *const _, len) };
+                    ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "checkpoint import copy: {r:?}");
+                } else {
+                    eng.h2d(dp + done, p, len)?;
+                }
+                done += len as u64;
+            }
+            Ok(())
+        };
         // Recurrent state.
-        let n = rd(&mut o)? as usize;
+        let n = src.u64()? as usize;
         let ptrs: Vec<(u64, usize)> = self.state_bufs().iter().map(|b| (b.device_ptr(&s).0, b.len() * 4)).collect();
-        ensure!(ptrs.iter().map(|x| x.1).sum::<usize>() == n && o + n <= data.len(), "checkpoint state size mismatch");
-        let mut so = o;
+        ensure!(ptrs.iter().map(|x| x.1).sum::<usize>() == n, "checkpoint state size mismatch");
         for (dp, len) in ptrs {
-            self.h2d(dp, data[so..].as_ptr(), len)?;
-            so += len;
+            put(self, &mut src, dp, len)?;
         }
-        o += n;
         let mut dsts: Vec<Option<(u64, usize)>> = vec![];
         for st in &self.layers {
             dsts.push(st.kcache.as_ref().map(|b| (b.device_ptr(&s).0, b.len() * 2)));
@@ -1246,19 +1301,18 @@ impl<'a> Engine<'a> {
             dsts.push(st.block_keys.as_ref().map(|b| (b.device_ptr(&s).0, b.len() * 4)));
         }
         for d in dsts {
-            let n = rd(&mut o)? as usize;
-            ensure!(o + n <= data.len(), "checkpoint truncated");
+            let n = src.u64()? as usize;
             if n > 0 {
                 let (dp, cap) = d.ok_or_else(|| anyhow!("checkpoint has data for a section this engine lacks"))?;
                 ensure!(n <= cap, "checkpoint section larger than the buffer");
-                self.h2d(dp, data[o..].as_ptr(), n)?;
+                put(self, &mut src, dp, n)?;
             }
-            o += n;
         }
         self.pos = pos;
         self.state_snapshot()?;
         if std::env::var("BESPOKE_HOST_TIME").is_ok() {
-            eprintln!("[import] {} MiB: CPU copy {:.1} ms, DMA {:.1} ms", data.len() >> 20, self.xfer_t.1 * 1e3, self.xfer_t.0 * 1e3);
+            eprintln!("[import] {} MiB ({}) in {:.1} ms", total >> 20, if pinned { "pinned" } else { "pageable" },
+                      t0.elapsed().as_secs_f64() * 1e3);
         }
         Ok(pos)
     }

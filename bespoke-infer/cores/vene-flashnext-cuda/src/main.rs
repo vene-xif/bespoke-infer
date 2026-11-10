@@ -1066,6 +1066,23 @@ struct GpuBackend<'a> {
     last_verify: usize,
     /// Tokens of the verify being drafted (n-gram read-ahead).
     pending: Vec<u32>,
+    /// Pinned prompt-cache arena (W1 step 7): exports DMA into it, imports DMA from it. None: heap Vecs.
+    arena: Option<std::sync::Arc<bespoke_cuda::ckpt::PinnedArena>>,
+}
+
+/// The engine's pinned checkpoint as a prompt-cache blob.
+struct EngineBlob(bespoke_cuda::ckpt::PinnedBlob);
+
+impl bespoke_serve::CheckpointBlob for EngineBlob {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+    fn write_to(&self, w: &mut dyn std::io::Write) -> std::io::Result<()> {
+        self.0.write_to(w)
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
 }
 
 impl bespoke_serve::Backend for GpuBackend<'_> {
@@ -1195,6 +1212,33 @@ impl bespoke_serve::Backend for GpuBackend<'_> {
         self.spec_ready = false;
         Ok(())
     }
+    fn checkpoint_bytes(&mut self, pos: usize) -> Option<usize> {
+        self.eng.checkpoint_bytes(pos).ok()
+    }
+    fn export_checkpoint_blob(&mut self, pos: usize) -> Result<Option<Box<dyn bespoke_serve::CheckpointBlob>>> {
+        if let Some(a) = self.arena.clone() {
+            if let Some(b) = self.eng.export_checkpoint_pinned(pos, &a)? {
+                return Ok(Some(Box::new(EngineBlob(b))));
+            }
+            eprintln!("[pcache] pinned arena full ({} MiB free): heap export", a.free_bytes() >> 20);
+        }
+        Ok(Some(Box::new(self.eng.export_checkpoint(pos)?)))
+    }
+    fn import_checkpoint_blob(&mut self, tokens: &[u32], blob: &dyn bespoke_serve::CheckpointBlob) -> Result<()> {
+        let pos = if let Some(e) = blob.as_any().downcast_ref::<EngineBlob>() {
+            self.eng.import_checkpoint_pinned(&e.0)?
+        } else if let Some(v) = blob.as_any().downcast_ref::<Vec<u8>>() {
+            self.eng.import_checkpoint(v)?
+        } else {
+            let mut v = Vec::with_capacity(blob.len());
+            blob.write_to(&mut v)?;
+            self.eng.import_checkpoint(&v)?
+        };
+        anyhow::ensure!(pos == tokens.len(), "checkpoint position {pos} != {} tokens", tokens.len());
+        self.toks = tokens.to_vec();
+        self.spec_ready = false;
+        Ok(())
+    }
     fn restore(&mut self, prompt: &[u32], max_pos: usize) -> Result<usize> {
         let best = self
             .eng
@@ -1247,7 +1291,18 @@ fn serve(model: PathBuf, ngram: PathBuf, addr: String, name: String, ctx: usize,
         let store = bespoke_cuda::flashnext::ExpertStore::build(&ck, &cfg)?;
         let ngt = bespoke_model::flashnext::NgramTable::open(&ngram)?;
         let eng = bespoke_cuda::flashnext::Engine::new(&gpu, &ck, &store, cfg, ngt, ctx, usize::MAX)?;
-        let mut backend = GpuBackend { eng, toks: vec![], spec_ready: false, last_verify: 0, pending: vec![] };
+        // Pinned prompt-cache arena: the cache's RAM budget (BESPOKE_PCACHE_RAM_MB, default 8192) plus 512 MiB for chunk
+        // rounding; BESPOKE_PCACHE_PINNED=0 or a zero budget: heap exports.
+        let ram_mb: usize = std::env::var("BESPOKE_PCACHE_RAM_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(8192);
+        let arena = if ram_mb > 0 && std::env::var("BESPOKE_PCACHE_PINNED").as_deref() != Ok("0") {
+            let t0 = std::time::Instant::now();
+            let a = bespoke_cuda::ckpt::PinnedArena::new((ram_mb << 20) + (512 << 20))?;
+            eprintln!("[pcache] pinned arena {} MiB in {:.1} s", a.bytes() >> 20, t0.elapsed().as_secs_f64());
+            Some(a)
+        } else {
+            None
+        };
+        let mut backend = GpuBackend { eng, toks: vec![], spec_ready: false, last_verify: 0, pending: vec![], arena };
         ready();
         bespoke_serve::server::worker_loop(&mut backend, jrx);
         Ok(())
@@ -1266,7 +1321,7 @@ fn strata_engine(model: PathBuf, ngram: PathBuf, ctx: usize) -> Result<()> {
     let store = bespoke_cuda::flashnext::ExpertStore::build(&ck, &cfg)?;
     let ngt = bespoke_model::flashnext::NgramTable::open(&ngram)?;
     let eng = bespoke_cuda::flashnext::Engine::new(&gpu, &ck, &store, cfg, ngt, ctx, usize::MAX)?;
-    let mut backend = GpuBackend { eng, toks: vec![], spec_ready: false, last_verify: 0, pending: vec![] };
+    let mut backend = GpuBackend { eng, toks: vec![], spec_ready: false, last_verify: 0, pending: vec![], arena: None };
     let spec = bespoke_serve::Backend::spec_k(&backend);
     let info = vec![
         ("engine".to_string(), "bespoke".to_string()),

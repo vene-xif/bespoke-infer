@@ -105,10 +105,14 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
     if let Some(h) = checkpoints.iter().copied().max() {
         if common < h && h <= have.len() && !cache.contains(&have[..h]) {
             let te = std::time::Instant::now();
-            if let Some(data) = backend.export_checkpoint(h)? {
+            // Room first (the CUDA core exports into a pinned arena sized like the cache's RAM budget).
+            if let Some(need) = backend.checkpoint_bytes(h) {
+                cache.make_room(need);
+            }
+            if let Some(data) = backend.export_checkpoint_blob(h)? {
                 let mb = data.len() as f64 / (1 << 20) as f64;
                 let tx = te.elapsed().as_secs_f64() * 1e3;
-                cache.put(have[..h].to_vec(), data);
+                cache.put_blob(have[..h].to_vec(), data);
                 let (n, ram, disk) = cache.stats();
                 eprintln!("[pcache] saved {h} tokens ({mb:.0} MiB) in {:.0} ms (export {tx:.0}); {n} entries, RAM {} MiB, disk {} MiB",
                           te.elapsed().as_secs_f64() * 1e3, ram >> 20, disk >> 20);
@@ -120,7 +124,7 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
     // to a state checkpoint inside the common prefix (or reset). At least one prompt token is always fed.
     let reuse = if cached > live_reuse {
         let ti = std::time::Instant::now();
-        match cache.get(&job.prompt[..cached]).map(|d| backend.import_checkpoint(&job.prompt[..cached], &d)) {
+        match cache.with_entry(&job.prompt[..cached], |d| backend.import_checkpoint_blob(&job.prompt[..cached], d)) {
             Some(Ok(())) => {
                 eprintln!("[pcache] loaded {cached} tokens in {:.0} ms", ti.elapsed().as_secs_f64() * 1e3);
                 cached
