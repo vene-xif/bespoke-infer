@@ -774,3 +774,12 @@ Entry template:
   systematic loss. Speed unchanged (c8k ~4,600 ms warm).
 - Consequence: segmented prefill (checkpoints at turn starts) is now exact; the L-055 single-pass-with-checkpoints idea
   can be reopened for speed only.
+
+## KL, EXL3 vs Strata IQ3_S, owner's method · 2026-11-10 (caveat: not a clean comparison)
+- Scored with backends-ab `quant_quality256.compare` (KL(REF||RUN) on REF's top-256, BF16-dataset references), 9 cases,
+  3,126 positions (`/mnt/barbara/bespoke/sim/kl_same_method.py`, our logits converted to the same TSV format):
+  Bespoke EXL3 3.68 bpw (decode path) KL 0.076, top-1 91.7 %, p99 1.03; Strata IQ3_S engine runs (0.1.52 / 0.1.56)
+  0.171, 87.9 %, 2.49; through its server (st56 / sp56) 0.180, 87.5 %, 2.84.
+- **Caveat (owner):** those Strata runs used `strata-sw15-iq3s-ab-baseline`, a finetune ("swift"); against base-model
+  logits its intended changes count as error, so 0.17 overstates IQ3_S's quantization loss. Clean comparison = the gsq
+  (base) IQ3_S config against the same references — not measured yet (owner: no need now).
