@@ -660,6 +660,8 @@ struct Kernels {
     combine_uniq: CudaFunction,
     gemv9_rows: Vec<CudaFunction>,
     moe_stage: CudaFunction,
+    dma_post_rows: CudaFunction,
+    dma_wait: CudaFunction,
     attn_partial: CudaFunction,
     attn_merge: CudaFunction,
     qsa_score: CudaFunction,
@@ -747,6 +749,8 @@ pub struct Engine<'a> {
     /// BESPOKE_CPU_TIER=<dir of L*.q4l>: non-resident experts listed there are computed on the CPU in single-row
     /// decode (WORKPLAN 3.6b, cuda LOG L-046). BESPOKE_CPU_THREADS (default 6).
     pub(crate) cpu_tier: Option<crate::cpu_tier::CpuTier>,
+    /// BESPOKE_STAGE_DMA=1 (Phase V.2): verify-window misses staged by DMA from a host thread instead of `moe_stage`.
+    pub(crate) dma: Option<crate::dma_pump::DmaPump>,
     /// Prefetch study (BESPOKE_PREFETCH_EVAL=1): layer l+1's experts predicted from layer l's MoE input, and the
     /// running (predicted ∩ actual, actual, predicted ∩ actual misses, actual misses) counts.
     pub(crate) pred_idx: CudaSlice<i32>,
@@ -1375,6 +1379,8 @@ impl<'a> Engine<'a> {
             combine_uniq: f("combine_uniq")?,
             gemv9_rows: (1..=8).map(|n| f(&format!("batch_gemv9_rows_{n}"))).collect::<std::result::Result<Vec<_>, _>>()?,
             moe_stage: f("moe_stage")?,
+            dma_post_rows: f("dma_post_rows")?,
+            dma_wait: f("dma_wait")?,
             attn_partial: f("attn_partial")?,
             attn_merge: f("attn_merge")?,
             qsa_score: f("qsa_score")?,
@@ -1471,6 +1477,10 @@ impl<'a> Engine<'a> {
         let margin = std::env::var("BESPOKE_MARGIN_MIB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1536) << 20;
         let n_stage: usize = std::env::var("BESPOKE_N_STAGE").ok().and_then(|v| v.parse().ok()).unwrap_or(160);
         let stage = s.alloc_zeros::<u8>(n_stage * store.max_expert_bytes)?;
+        let stage_ptr = {
+            use cudarc::driver::DevicePtr;
+            stage.device_ptr(&s).0
+        };
         {
             use cudarc::driver::DevicePtr;
             dbg_va("stage", stage.device_ptr(&s).0, n_stage * store.max_expert_bytes);
@@ -1604,6 +1614,12 @@ impl<'a> Engine<'a> {
             hess: if std::env::var("BESPOKE_HESS").as_deref() == Ok("1") {
                 let (nl, h, i) = (cfg.num_hidden_layers, cfg.hidden_size, cfg.moe_intermediate_size);
                 Some((s.alloc_zeros::<f32>(nl * h * h)?, s.alloc_zeros::<f32>(nl * i * i)?, vec![0u64; nl]))
+            } else {
+                None
+            },
+            dma: if std::env::var("BESPOKE_STAGE_DMA").as_deref() == Ok("1") {
+                Some(crate::dma_pump::DmaPump::new(&gpu.ctx, &gpu.stream, store.host, store.ranges.clone(), cfg.num_experts, stage_ptr,
+                                                   store.max_expert_bytes)?)
             } else {
                 None
             },
@@ -2726,20 +2742,30 @@ impl<'a> Engine<'a> {
             unsafe { b.launch(grid(1, 256, 0))? };
         }
         self.mark_ev("u_route_desc")?;
-        let ready = s.record_event(None)?;
-        self.copy.wait(&ready)?;
-        {
-            let (store_dev, stage_dev, slot_bytes) = (self.store.dev, self.stage.device_ptr(&s).0, self.cache.slot_bytes as u64);
-            let (li, nexp) = (l as i32, c.num_experts as i32);
-            let mut b = self.copy.launch_builder(&self.k.moe_stage);
-            b.arg(&uid).arg(&urec).arg(&self.range_dev).arg(&self.range_len_dev).arg(&store_dev).arg(&stage_dev).arg(&slot_bytes).arg(&li).arg(&nexp);
-            let blocks: u32 = std::env::var("BESPOKE_STAGE_BLOCKS").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
-            let cfg = LaunchConfig { grid_dim: (blocks, (u - 1) as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
-            if std::env::var("BESPOKE_STAGE_SKIP").as_deref() != Ok("1") {
-                unsafe { b.launch(cfg)? };
+        // Staging: by DMA from a host thread (Phase V.2, BESPOKE_STAGE_DMA=1) or by the moe_stage copy kernel.
+        let staged = if let Some(dp) = self.dma.as_mut() {
+            let (li, nexp, numax) = (l as i32, c.num_experts as i32, (u - 1) as i32);
+            let ring = dp.ring_dev;
+            let mut b = s.launch_builder(&self.k.dma_post_rows);
+            b.arg(&uid).arg(&urec).arg(&numax).arg(&li).arg(&nexp).arg(&ring).arg(&mut dp.ctr).arg(&mut dp.cur);
+            unsafe { b.launch(grid(1, 32, 0))? };
+            None
+        } else {
+            let ready = s.record_event(None)?;
+            self.copy.wait(&ready)?;
+            {
+                let (store_dev, stage_dev, slot_bytes) = (self.store.dev, self.stage.device_ptr(&s).0, self.cache.slot_bytes as u64);
+                let (li, nexp) = (l as i32, c.num_experts as i32);
+                let mut b = self.copy.launch_builder(&self.k.moe_stage);
+                b.arg(&uid).arg(&urec).arg(&self.range_dev).arg(&self.range_len_dev).arg(&store_dev).arg(&stage_dev).arg(&slot_bytes).arg(&li).arg(&nexp);
+                let blocks: u32 = std::env::var("BESPOKE_STAGE_BLOCKS").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
+                let cfg = LaunchConfig { grid_dim: (blocks, (u - 1) as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+                if std::env::var("BESPOKE_STAGE_SKIP").as_deref() != Ok("1") {
+                    unsafe { b.launch(cfg)? };
+                }
             }
-        }
-        let staged = self.copy.record_event(None)?;
+            Some(self.copy.record_event(None)?)
+        };
         let gu_v = gu.slice(..);
         let dn_v = dn.slice(..);
         let mut xr = tmp::<f32>(&s, 2 * u * t * h)?;
@@ -2776,7 +2802,15 @@ impl<'a> Engine<'a> {
         for phase in [0i32, 1] {
             if phase == 1 {
                 self.mark_ev("u_p0")?;
-                s.wait(&staged)?;
+                match &staged {
+                    Some(ev) => s.wait(ev)?,
+                    None => {
+                        let dp = self.dma.as_ref().unwrap();
+                        let mut b = s.launch_builder(&self.k.dma_wait);
+                        b.arg(&dp.landed).arg(&dp.cur);
+                        unsafe { b.launch(grid(1, 32, 0))? };
+                    }
+                }
                 self.mark_ev("u_wait")?;
             }
             {

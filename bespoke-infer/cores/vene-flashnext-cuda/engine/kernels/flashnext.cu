@@ -3995,3 +3995,46 @@ extern "C" __global__ void cpu_gather_rows(volatile int* host, const unsigned* _
         for (int i = threadIdx.x; i < t * h; i += blockDim.x) yd[(size_t) u * t * h + i] = hy[(size_t) q * t * h + i];
     }
 }
+
+// ------------------------------------------------------------------------------------------------ staging by DMA (Phase V.2)
+// Strata's copy-engine path (docs/research/2026-11-10-strata-decode.md): instead of moe_stage (a copy kernel on the SMs),
+// the layer's staged misses are posted to a host thread that issues them as DMA on its own stream and writes a landed
+// counter after them; the staged experts' GEMVs wait for that counter. Mapped host ring (u32 words): [0] latest post k;
+// record r at 1 + r * DMA_REC: [layer, n, (key = l * n_exp + e, staging slot) * n].
+#define DMA_RING 128
+#define DMA_MAX 64
+#define DMA_REC (2 + 2 * DMA_MAX)
+
+// One thread: post layer l's staged unique experts (uniq_rec >= 0) of a verify window; *cur = this post's k (0: none,
+// the wait passes at once).
+extern "C" __global__ void dma_post_rows(const int* __restrict__ uniq_id, const int* __restrict__ uniq_rec, int nu_max, int l,
+                                         int n_exp, volatile unsigned* host, unsigned* ctr, unsigned* cur)
+{
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    int n = 0;
+    for (int q = 0; q < nu_max && n < DMA_MAX; ++q)
+        if (uniq_rec[q] >= 0) ++n;
+    if (n == 0) { *cur = 0u; return; }
+    unsigned k = *ctr + 1u;
+    *ctr = k;
+    volatile unsigned* rec = host + 1 + (size_t) (k % DMA_RING) * DMA_REC;
+    rec[0] = (unsigned) l;
+    rec[1] = (unsigned) n;
+    int j = 0;
+    for (int q = 0; q < nu_max && j < n; ++q)
+        if (uniq_rec[q] >= 0) { rec[2 + 2 * j] = (unsigned) (l * n_exp + uniq_id[q]); rec[3 + 2 * j] = (unsigned) uniq_rec[q]; ++j; }
+    __threadfence_system();
+    host[0] = k;
+    __threadfence_system();
+    *cur = k;
+}
+
+// One thread: wait until the host's DMA stream has written landed >= *cur (the post's k).
+extern "C" __global__ void dma_wait(const volatile unsigned* landed, const unsigned* cur)
+{
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    unsigned k = *cur;
+    if (k == 0u) return;
+    while (*landed < k) { __nanosleep(64); }
+    __threadfence();
+}
