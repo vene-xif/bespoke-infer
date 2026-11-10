@@ -834,3 +834,8 @@ Entry template:
   stages misses over PCIe from the same RAM: the CPU expert is near memory-bound in place; every miss the CPU takes is
   one PCIe doesn't pull (frees DDR too), which is the point of Strata's split. Quantization per post 14–20 µs
   (single-threaded; next). Running: `sim/v5b` (off / CPU 40 % / CPU 40 % + DMA / CPU 60 % + DMA).
+- V.5 three-way split (`sim/v5b`, 5 cases × 1, page-locked tier, forward_q, staged-only admission, cap 4): per token
+  off 16.47 ms (verify 30.2, drafting 6.2, plain 18.20); CPU 40 % 18.37 (33.0 / 3.7 / 19.10); CPU 40 % + DMA 17.73
+  (38.3 / 4.5 / 19.17); CPU 60 % + DMA 17.76 (38.8 / 4.3 / 19.80). Every CPU arm 8–12 % worse per token, plain too
+  (Q4L changes the text, per-case numbers wander; totals and plain agree). Drafting gets cheaper with the tier, verify
+  dearer by more. Still a loss on our engine.
