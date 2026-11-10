@@ -150,6 +150,13 @@ impl CpuTier {
                             let by: Vec<String> = (1..9).filter(|&r| fw[r].0 > 0).map(|r| format!("T{r}: {} × {:.0} µs", fw[r].0, fw[r].1 * 1e6 / fw[r].0 as f64)).collect();
                             eprintln!("[cpu tier]   input {:.1} µs/post, output {:.1} µs/expert, forward {}", t_in * 1e6 / posts as f64,
                                       t_out * 1e6 / nexp.max(1) as f64, by.join(", "));
+                            if std::env::var("BESPOKE_POOL_STATS").is_ok() {
+                                let per: Vec<String> = (0..pool.busy_ns.len())
+                                    .map(|i| format!("{}:{:.0}/{:.1}", i, pool.busy_ns[i].load(Ordering::Relaxed) as f64 / 1e3 / nexp.max(1) as f64,
+                                                     pool.lag_ns[i].load(Ordering::Relaxed) as f64 / 1e3 / nexp.max(1) as f64))
+                                    .collect();
+                                eprintln!("[cpu tier]   per thread busy/lag µs per expert: {}", per.join(" "));
+                            }
                         }
                     }
                 }

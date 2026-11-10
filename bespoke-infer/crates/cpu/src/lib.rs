@@ -261,6 +261,12 @@ pub struct SpinPool {
     job: Arc<std::sync::Mutex<Option<JobPtr>>>,
     stop: Arc<AtomicBool>,
     handles: Vec<std::thread::JoinHandle<()>>,
+    /// Per participant: nanoseconds working and nanoseconds from the post to its start (BESPOKE_POOL_STATS, Phase V.5).
+    pub busy_ns: Arc<Vec<AtomicU64>>,
+    pub lag_ns: Arc<Vec<AtomicU64>>,
+    t_post: Arc<AtomicU64>,
+    base: std::time::Instant,
+    timing: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -297,9 +303,15 @@ impl SpinPool {
         let job: Arc<std::sync::Mutex<Option<JobPtr>>> = Arc::new(std::sync::Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
         let mut handles = vec![];
+        let busy_ns: Arc<Vec<AtomicU64>> = Arc::new((0..n).map(|_| AtomicU64::new(0)).collect());
+        let lag_ns: Arc<Vec<AtomicU64>> = Arc::new((0..n).map(|_| AtomicU64::new(0)).collect());
+        let t_post = Arc::new(AtomicU64::new(0));
+        let base = std::time::Instant::now();
+        let timing = std::env::var("BESPOKE_POOL_STATS").is_ok();
         for i in 1..n {
             let (epoch, done, job, stop) = (epoch.clone(), done.clone(), job.clone(), stop.clone());
             let pin = pins.get(i).copied();
+            let (busy, lag, tp) = (busy_ns.clone(), lag_ns.clone(), t_post.clone());
             handles.push(std::thread::spawn(move || {
                 if let Some(c) = pin {
                     pin_current_thread(c);
@@ -316,12 +328,19 @@ impl SpinPool {
                     }
                     seen = e;
                     let jp = job.lock().unwrap().unwrap();
-                    unsafe { (*jp.0)(i, n) };
+                    if timing {
+                        let t0 = base.elapsed().as_nanos() as u64;
+                        lag[i].fetch_add(t0.saturating_sub(tp.load(Ordering::Relaxed)), Ordering::Relaxed);
+                        unsafe { (*jp.0)(i, n) };
+                        busy[i].fetch_add(base.elapsed().as_nanos() as u64 - t0, Ordering::Relaxed);
+                    } else {
+                        unsafe { (*jp.0)(i, n) };
+                    }
                     done.fetch_add(1, Ordering::AcqRel);
                 }
             }));
         }
-        SpinPool { n, epoch, done, job, stop, handles }
+        SpinPool { n, epoch, done, job, stop, handles, busy_ns, lag_ns, t_post, base, timing }
     }
 
     pub fn threads(&self) -> usize {
@@ -333,8 +352,17 @@ impl SpinPool {
         let jp = JobPtr(unsafe { std::mem::transmute::<&(dyn Fn(usize, usize) + Sync), &'static (dyn Fn(usize, usize) + Sync)>(f) });
         *self.job.lock().unwrap() = Some(jp);
         self.done.store(0, Ordering::Release);
+        if self.timing {
+            self.t_post.store(self.base.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
         self.epoch.fetch_add(1, Ordering::AcqRel);
-        f(0, self.n);
+        if self.timing {
+            let t0 = self.base.elapsed().as_nanos() as u64;
+            f(0, self.n);
+            self.busy_ns[0].fetch_add(self.base.elapsed().as_nanos() as u64 - t0, Ordering::Relaxed);
+        } else {
+            f(0, self.n);
+        }
         while self.done.load(Ordering::Acquire) < self.n - 1 {
             std::hint::spin_loop();
         }
