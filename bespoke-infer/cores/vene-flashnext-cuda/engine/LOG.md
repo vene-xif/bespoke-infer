@@ -899,7 +899,7 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   in prefill): c8k 4,907 / 4,920 / 4,928 / 4,945 ms (1,024) vs 4,907 / 5,097 / 4,897 / 4,928 ms (256) — no gain,
   toggle removed.
 
-## L-057 · Xid 31 (copy-engine MMU fault) on a later prefill with elastic slots + prefill pool + borrowing — OPEN
+## L-057 · Xid 31 (copy-engine MMU fault) on a later prefill with elastic slots + prefill pool + borrowing — FIXED (2026-11-10)
 - **Symptom (2026-11-09):** `gpu-spec-eval --case A,B --prompt 1024` dies on case B's prefill with
   `CUDA_ERROR_LAUNCH_FAILED`; dmesg `Xid 31 … MMU Fault: ENGINE CE2 HUBCLIENT_CE0 … FAULT_PDE ACCESS_TYPE_VIRT_WRITE`.
   Deterministic (every run; decay irrelevant). Case A's two passes (same reset → prefill → snapshot → decode →
@@ -1030,3 +1030,17 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   (+1.5 % time) deleted. c8k prefill passes 4,593–4,631 ms (warm), unchanged or faster.
 - **Verdict:** ADOPTED (default). Prefill checkpoints at any position are now exact: a prompt prefilled in segments
   gives the same logits as in one pass (enables exact mid-pass checkpoints / caching, L-055 reopen).
+
+- **Fix (2026-11-10):** a single-case reproducer appeared (`BESPOKE_PROF=ev`, one case, 1,024-token prompt; also
+  `BESPOKE_GRAPH=0`). `BESPOKE_DBG_VA=1` now also logs every raw async copy's destination (`[cp]` lines). The faulting
+  write (0x8_dc000000) was a prefill-pool copy (copy stream) straddling a boundary inside the *live* pool allocation
+  (0x8bb376000..0x8f82fdf00, 975 MiB): the stream-ordered allocator, asked right after the elastic slots'
+  stream-ordered free and sized counting that not-yet-released memory, gave a fresh range whose upper part was not
+  mapped (FAULT_PDE) when the copies reached it. Fix: drain both streams, trim the stream-ordered pool, size the pool
+  from the real free memory (the "spare" accounting removed), and allocate it with a synchronous `cuMemAlloc`; its
+  guard synchronizes the context before `cuMemFree`. A first version sized the pool before the trim → intermittent OOM
+  in a later temporary (fixed by sizing after the trim).
+- **Verified:** the profiler reproducer ×2, the 5-case multi-case reproducer ×2, graphs off: all complete, no Xid;
+  prefill logits byte-identical (wiki2_r0, code_4097); API matrix and the full depth sweep through the shell, no Xid
+  (prefill 1,191–1,460 t/s). Cost: warm c8k prefill 4,621–4,674 vs 4,593–4,631 ms (≤ +1 %); the first prefill after
+  load was 7.8 s vs 5.2–5.7 s cold before (not investigated).

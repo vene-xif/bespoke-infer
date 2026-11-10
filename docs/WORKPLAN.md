@@ -173,7 +173,7 @@ Other crates (`exl3`, `model`, `oracle`, `quant`, `cpu`, `vulkan`) stay under `c
    misses; costs from measurements (PCIe ~85 µs per expert, CPU per expert under the shared ~40–45 GB/s DDR4 budget,
    GPU compute per layer, 1–2 copies per layer before a decode layer computes). Output: decode time per token per
    configuration — sizes the tiers by calculation instead of inference runs.
-1b. [ ] **Bug: Xid 31 on a later prefill with elastic slots + prefill pool + borrowing** (found 2026-11-09 by a
+1b. [x] **Bug: Xid 31 on a later prefill with elastic slots + prefill pool + borrowing** (FIXED 2026-11-10, L-057: prefill pool from a synchronous cuMemAlloc after drain + trim) (found 2026-11-09 by a
    multi-case eval; engine LOG L-057, evidence and bisection there). Fix before more serving-path work; workaround
    `BESPOKE_ELASTIC=0` or one case per eval process.
 2. [x] **Hardware counters on VENE** (done 2026-11-09: modprobe option + initramfs, reboot approved by the owner; ncu works without sudo, WORKLOG "Step 2") (owner permission 2026-11-09): enable non-admin profiling for ncu; prerequisite for

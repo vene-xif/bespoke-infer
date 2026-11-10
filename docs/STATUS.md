@@ -13,7 +13,7 @@
   prefill split-K / gate+up fusion / chained rotations (L-061–L-063, 8k prefill −4–5 %), prefill independent of pass
   length (L-064). Rejected with data: the Strata-style CPU miss path on VENE (L-060: a CPU expert costs 150–700 µs in
   place vs ~107 µs PCIe), MTP-layer boost, many-block CPU handoff, huge pages for exports. Corrected: decode GEMVs are
-  not integer-decode bound (ncu). Open: Xid 31 bug with elastic slots + prefill pool + borrowing (L-057), per-request
+  not integer-decode bound (ncu). Xid 31 bug fixed 2026-11-10 (L-057). Open: per-request
   fixed costs (step 7: export page faults, 7-token tail, import).
 
 - **Step 2 done (2026-11-09): GPU hardware counters (ncu) work on VENE without sudo** (owner approved the reboot).
@@ -23,7 +23,7 @@
   deterministic runs and adopted: −3.5 % time per decode round (cuda LOG L-058). It also says VRAM for experts is the
   biggest decode lever (~+3 t/s per 1,000 slots) and sizes the Strata-style CPU tier for step 3.
 
-- **Bug found (2026-11-09), open:** a GPU memory fault (Xid 31) on a later prefill when elastic expert slots, the
+- **Bug FIXED 2026-11-10 (L-057):** a GPU memory fault (Xid 31) on a later prefill when elastic expert slots, the
   prefill expert pool and borrowed cache slots meet (engine LOG L-057). Seen only in a multi-case eval so far, not in
   serving, but serving uses the same path. Workaround `BESPOKE_ELASTIC=0`.
 

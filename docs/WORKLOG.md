@@ -788,3 +788,10 @@ Entry template:
   `kl-ds/ref-all.tsv`); our `kl9-exl3.tsv` scored with the same tool: **EXL3 3.68 bpw KL 0.0714, top-1 91.7 %,
   p99 0.99, PPL 5.431; gsq IQ3_S 0.1428, 87.0 %, 2.11, 5.452** (reference PPL 5.417); swift finetune 0.1566 by the
   same method. Base IQ3_S ≈ 2× our KL; ours lower on every case.
+
+## Xid 31 fixed · 2026-11-10 (cuda LOG L-057)
+- Reproduced on a single case (profiler run), located with new copy-destination logging: a prefill-pool copy into a
+  stream-ordered allocation whose upper part was unmapped. Pool now from a synchronous cuMemAlloc after draining both
+  streams and trimming the memory pool, sized from the real free memory, freed after a context sync. Verified on all
+  reproducers, graphs off, byte-identical prefill logits, API matrix + depth sweep through the shell; ≤ +1 % warm
+  prefill, slower first cold prefill (7.8 s vs ~5.5 s, open).
