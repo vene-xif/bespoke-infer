@@ -828,3 +828,9 @@ Entry template:
 - Remaining gap to the 91 µs microbenchmark: slowest thread ~140 µs (DDR shared with PCIe staging, ~25 %; uneven row
   split, threads 92–140 µs), ~20 µs serial per expert (activation quantization per expert, three locked dispatches,
   allocations).
+- V.5 (part 2): `forward_q` + `matmul2` (activations quantized once per post, gate + up in one dispatch), bit-identical
+  (forced-tier gpu-forward logits = step 4's, 4 cases). In place: four rows 253–273 → 219–223 µs, one row 144–177 µs
+  (noisy). Threads now work 102–164 µs per expert ≈ 23 GB/s together — about the DDR bandwidth left while the GPU
+  stages misses over PCIe from the same RAM: the CPU expert is near memory-bound in place; every miss the CPU takes is
+  one PCIe doesn't pull (frees DDR too), which is the point of Strata's split. Quantization per post 14–20 µs
+  (single-threaded; next). Running: `sim/v5b` (off / CPU 40 % / CPU 40 % + DMA / CPU 60 % + DMA).
