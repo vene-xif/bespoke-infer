@@ -378,6 +378,25 @@ impl Drop for SpinPool {
     }
 }
 
+/// Two matrices of the same shape on the same activations in one pool dispatch (gate + up, Phase V.5): each
+/// participant computes its row range of both. Same per-row arithmetic as two `matmul` calls.
+pub fn matmul2(pool: &SpinPool, w1: &Q4Mat, w2: &Q4Mat, x: &Q8Act, out1: &mut [f32], out2: &mut [f32]) {
+    assert!(w1.rows == w2.rows && w1.cols == w2.cols && x.cols == w1.cols && x.t <= 8);
+    assert!(out1.len() >= x.t * w1.rows && out2.len() >= x.t * w2.rows);
+    let vnni = has_vnni();
+    let (p1, p2) = (out1.as_mut_ptr() as usize, out2.as_mut_ptr() as usize);
+    pool.run(&|i, n| {
+        let per = w1.rows.div_ceil(n).div_ceil(8) * 8;
+        let (r0, r1) = ((i * per).min(w1.rows), ((i + 1) * per).min(w1.rows));
+        if r0 < r1 {
+            unsafe {
+                matmul_rows_avx2(w1, x, p1 as *mut f32, r0, r1, vnni);
+                matmul_rows_avx2(w2, x, p2 as *mut f32, r0, r1, vnni);
+            }
+        }
+    });
+}
+
 /// out[t][r] for all rows, split across the pool.
 pub fn matmul(pool: &SpinPool, w: &Q4Mat, x: &Q8Act, out: &mut [f32]) {
     assert!(out.len() >= x.t * w.rows && x.cols == w.cols && x.t <= 8);
@@ -421,6 +440,20 @@ impl Expert {
     }
 
     /// y[t] = down(silu(gate x[t]) · up x[t]) for T ≤ 8 rows of `x` (hidden wide).
+    /// As `forward` on activations quantized once by the caller (one quantization per post for all its experts) and
+    /// gate + up in one dispatch (Phase V.5). Bit-identical to `forward`.
+    pub fn forward_q(&self, pool: &SpinPool, xq: &Q8Act, t: usize) -> Vec<f32> {
+        let (h, inter) = (self.gate.cols, self.gate.rows);
+        let mut g = vec![0f32; t * inter];
+        let mut u = vec![0f32; t * inter];
+        matmul2(pool, &self.gate, &self.up, xq, &mut g, &mut u);
+        let a: Vec<f32> = g.iter().zip(&u).map(|(&g, &u)| g / (1.0 + (-g).exp()) * u).collect();
+        let aq = Q8Act::quantize(&a, t, inter);
+        let mut y = vec![0f32; t * h];
+        matmul(pool, &self.down, &aq, &mut y);
+        y
+    }
+
     pub fn forward(&self, pool: &SpinPool, x: &[f32], t: usize) -> Vec<f32> {
         let (h, inter) = (self.gate.cols, self.gate.rows);
         let xq = Q8Act::quantize(x, t, h);

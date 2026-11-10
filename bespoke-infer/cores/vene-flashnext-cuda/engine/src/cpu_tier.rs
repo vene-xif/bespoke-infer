@@ -128,6 +128,7 @@ impl CpuTier {
                 let f32_ref = std::env::var("BESPOKE_CPU_REF").is_ok();
                 // BESPOKE_CPU_DRY=1 (diagnostic, wrong output): answer zeros at once — the handoff's own cost.
                 let dry = std::env::var("BESPOKE_CPU_DRY").is_ok();
+                let fwd_old = std::env::var("BESPOKE_CPU_FWD_OLD").is_ok();
                 let (mut posts, mut nexp, mut busy) = (0u64, 0u64, 0f64);
                 let mut hist = [0u64; 11];
                 // Finer stats (BESPOKE_CPU_STATS=1): input read, forward per expert by rows (1..8), output write.
@@ -145,6 +146,8 @@ impl CpuTier {
                     unsafe {
                         let rows = (std::ptr::read_volatile(hp.add(31)) as usize).clamp(1, 8);
                         let x = std::slice::from_raw_parts(hp.add(256) as *const f32, rows * h).to_vec();
+                        // Quantized once per post for all its experts (Phase V.5; BESPOKE_CPU_FWD_OLD=1: per expert).
+                        let xq = (!f32_ref && !fwd_old).then(|| bespoke_cpu::Q8Act::quantize(&x, rows, h));
                         let t1 = std::time::Instant::now();
                         t_in += (t1 - t0).as_secs_f64();
                         for q in 0..n {
@@ -154,7 +157,7 @@ impl CpuTier {
                             }
                             let id = std::ptr::read_volatile(hp.add(34 + 2 * q)) as usize;
                             let tf = std::time::Instant::now();
-                            let y = if f32_ref { experts[id].forward_f32(&x, rows) } else { experts[id].forward(&pool, &x, rows) };
+                            let y = if f32_ref { experts[id].forward_f32(&x, rows) } else { if let Some(q) = &xq { experts[id].forward_q(&pool, q, rows) } else { experts[id].forward(&pool, &x, rows) } };
                             let tw = std::time::Instant::now();
                             fw[rows].0 += 1;
                             fw[rows].1 += (tw - tf).as_secs_f64();
