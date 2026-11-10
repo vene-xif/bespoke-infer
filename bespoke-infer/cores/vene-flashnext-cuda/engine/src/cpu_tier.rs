@@ -19,6 +19,9 @@ pub(crate) struct CpuTier {
     stop: Arc<AtomicBool>,
     worker: Option<std::thread::JoinHandle<()>>,
     pub n_experts: usize,
+    /// Expert buffers page-locked with cuMemHostRegister (BESPOKE_CPU_TIER_PIN, default on; Phase V.5): unregistered on
+    /// drop, before the worker frees them.
+    registered: Vec<usize>,
 }
 
 struct HostPtr(*mut i32);
@@ -75,6 +78,27 @@ impl CpuTier {
             }
         }
         let n_experts = experts.len();
+        // Page-lock every expert buffer through the driver (Phase V.5): heap pages are movable, and with RAM this full
+        // kcompactd kept migrating them while the CPU computed (TLB shootdowns on every core running a worker: in-place
+        // expert time 150 → 400-660 µs in some runs). Driver-pinned (long-term) pages are not migrated.
+        let mut registered = vec![];
+        if std::env::var("BESPOKE_CPU_TIER_PIN").as_deref() != Ok("0") {
+            let t0 = std::time::Instant::now();
+            let mut fail = 0usize;
+            for ex in &experts {
+                for m in [&ex.gate, &ex.up, &ex.down] {
+                    for (ptr, len) in [(m.codes.as_ptr() as usize, m.codes.len()), (m.scales.as_ptr() as usize, m.scales.len() * 2)] {
+                        let r = unsafe { sys::cuMemHostRegister_v2(ptr as *mut _, len, 0) };
+                        if r == sys::CUresult::CUDA_SUCCESS {
+                            registered.push(ptr);
+                        } else {
+                            fail += 1;
+                        }
+                    }
+                }
+            }
+            eprintln!("[cpu tier] page-locked {} buffers in {:.1} s ({fail} failed)", registered.len(), t0.elapsed().as_secs_f64());
+        }
         eprintln!("[cpu tier] {n_experts} experts from {} ({:.1} GB), {threads} threads", dir.display(),
                   experts.iter().map(|e| e.bytes()).sum::<usize>() as f64 / 1e9);
         let tab_dev = s.clone_htod(&tab)?;
@@ -162,12 +186,15 @@ impl CpuTier {
                 }
             })
         };
-        Ok(CpuTier { tab: tab_dev, host_dev: d, seq, stop, worker: Some(worker), n_experts })
+        Ok(CpuTier { tab: tab_dev, host_dev: d, seq, stop, worker: Some(worker), n_experts, registered })
     }
 }
 
 impl Drop for CpuTier {
     fn drop(&mut self) {
+        for &p in &self.registered {
+            unsafe { sys::cuMemHostUnregister(p as *mut _) };
+        }
         self.stop.store(true, Ordering::Relaxed);
         if let Some(w) = self.worker.take() {
             let _ = w.join();
