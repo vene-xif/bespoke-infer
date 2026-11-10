@@ -795,3 +795,19 @@ Entry template:
   streams and trimming the memory pool, sized from the real free memory, freed after a context sync. Verified on all
   reproducers, graphs off, byte-identical prefill logits, API matrix + depth sweep through the shell; ≤ +1 % warm
   prefill, slower first cold prefill (7.8 s vs ~5.5 s, open).
+
+## Phase V.1 / V.2 · baseline and DMA staging · 2026-11-10
+- Done: `tools/verify_ab.py` (protocol driver); V.2 `BESPOKE_STAGE_DMA=1` (`dma_pump.rs`, `dma_post_rows` / `dma_wait`):
+  a host thread issues each verify layer's staged misses as copy-engine DMA, the graph waits on a landed counter;
+  pinning knobs `BESPOKE_CPU_PIN`, `BESPOKE_DMA_CPU`, `BESPOKE_HOST_CPU`; `BESPOKE_DMA_STATS=1`.
+- V.1 baseline (5 cases × 2, `sim/v1`): verify 30.3, drafting 6.2, total 37.3 ms per round, 2.32 tokens per round,
+  16.5 ms per token; plain 18.2 ms per token. Per case 1.40–3.16 tokens per round. (The same build measured ~6 %
+  slower in V.2's interleaved base arm an hour later: compare interleaved arms only.)
+- V.2 A/B (`sim/v2`, interleaved, identical outputs): base verify 32.1 / total 39.1 ms, DMA 32.2 / 39.2 — **no gain**.
+  Phase profile (wiki2_r5): DMA makes the resident GEMVs faster (gate/up 7.26 → 6.46, down 4.34 → 3.59 ms per round:
+  `moe_stage` was taking SM slots) but the wait for staged experts longer (3.40 → 7.17 ms). DMA stats: 23.0 GB/s,
+  ~9 MB (~3.6 experts) per layer post, 380–390 µs to land, host issue 7.5 µs per post; the copy kernel reached
+  ~29 GB/s (zero-copy SM reads beat this card's copy engine).
+- Read: DMA pays only when it carries a share small enough to land within the resident compute (~210 µs per layer ≈
+  2 experts at 23 GB/s); Strata sends ~35 % of misses that way and computes ~65 % on the CPU. The CPU leg (V.5) is the
+  critical path: ≲ 140 µs per expert in place, steadily. DMA kept as an opt-in until the split exists.

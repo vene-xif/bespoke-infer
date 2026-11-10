@@ -170,8 +170,8 @@ Goal: our speculative round at or below Strata's cost by copying its methods as 
 gpu-spec-eval, one case per process, interleaved arms, cases sql_code_1025 / wiki2_r3 / r5 / r7 / r9 (1,024-token
 prompts); report verify, drafting and total ms per round, tokens per round, plain ms per token; W1 at milestones.
 Strata's reference: ~23.9 ms per window, ~1.4 drafts per window (gsq log).
-- [ ] V.1 Baseline numbers on the protocol (current build); nsys of Strata's window (kernel split, drafting cost).
-- [ ] V.2 Copy-engine DMA for missed experts (Strata #1, DMA half): a host thread reads each layer's routing as soon
+- [~] V.1 Baseline numbers on the protocol (done: 37.3 ms per round, 2.32 tokens, 16.5 ms/token); nsys of Strata's window (pending).
+- [~] V.2 Copy-engine DMA for missed experts (built, opt-in; alone no gain: frees SMs −1.55 ms but lands later +3.8 ms at 23 GB/s; pays only as the PCIe leg of a CPU/DMA split) (Strata #1, DMA half): a host thread reads each layer's routing as soon
   as the GPU publishes it (doorbell in mapped memory), issues the misses as cuMemcpyAsync on the copy stream into
   staging slots and a landed flag after them; inside the graph the GPU computes resident experts first and waits on
   the flag before the staged ones. Replaces `moe_stage` (a copy kernel on the SMs).
