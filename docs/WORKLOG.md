@@ -783,3 +783,8 @@ Entry template:
 - **Caveat (owner):** those Strata runs used `strata-sw15-iq3s-ab-baseline`, a finetune ("swift"); against base-model
   logits its intended changes count as error, so 0.17 overstates IQ3_S's quantization loss. Clean comparison = the gsq
   (base) IQ3_S config against the same references — not measured yet (owner: no need now).
+- **Clean comparison (base model):** the owner's gsq regime (`backends-ab/gsq-run-1/kl-gsq-base.tsv`, 2026-11-06,
+  plain gsq IQ3_S, teacher-forced) scored with Strata's own `quant_quality.py compare` (top-64 KL vs
+  `kl-ds/ref-all.tsv`); our `kl9-exl3.tsv` scored with the same tool: **EXL3 3.68 bpw KL 0.0714, top-1 91.7 %,
+  p99 0.99, PPL 5.431; gsq IQ3_S 0.1428, 87.0 %, 2.11, 5.452** (reference PPL 5.417); swift finetune 0.1566 by the
+  same method. Base IQ3_S ≈ 2× our KL; ours lower on every case.
