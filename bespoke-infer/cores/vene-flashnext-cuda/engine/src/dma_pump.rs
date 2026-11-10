@@ -65,6 +65,9 @@ impl DmaPump {
             std::thread::Builder::new().name("dma-pump".into()).spawn(move || {
                 let ptrs = ptrs;
                 let (ring, vals, store) = (ptrs.0, ptrs.1, ptrs.2);
+                if let Some(&c) = bespoke_cpu::cpu_list_env("BESPOKE_DMA_CPU").first() {
+                    bespoke_cpu::pin_current_thread(c);
+                }
                 if ctx.bind_to_thread().is_err() {
                     eprintln!("[dma] cannot bind the CUDA context; staging by DMA is off");
                     return;

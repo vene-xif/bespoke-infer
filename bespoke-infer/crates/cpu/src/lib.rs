@@ -267,9 +267,31 @@ pub struct SpinPool {
 struct JobPtr(*const (dyn Fn(usize, usize) + Sync));
 unsafe impl Send for JobPtr {}
 
+/// Pin the calling thread to one logical CPU (Linux; a no-op elsewhere or on failure). Returns whether it took.
+pub fn pin_current_thread(cpu: usize) -> bool {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_SET(cpu, &mut set);
+        return libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) == 0;
+    }
+    #[allow(unreachable_code)]
+    false
+}
+
+/// A list of logical CPUs from an environment variable ("2,4,6"), empty when unset.
+pub fn cpu_list_env(var: &str) -> Vec<usize> {
+    std::env::var(var).ok().map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect()).unwrap_or_default()
+}
+
 impl SpinPool {
-    /// `n` participants including the calling thread; workers are pinned to cores 1..n when `pin`.
+    /// `n` participants including the calling thread. BESPOKE_CPU_PIN=c0,c1,..: participant i is pinned to logical CPU
+    /// c_i (c0 = the calling thread), Phase V.5.
     pub fn new(n: usize) -> SpinPool {
+        let pins = cpu_list_env("BESPOKE_CPU_PIN");
+        if let Some(&c) = pins.first() {
+            pin_current_thread(c);
+        }
         let epoch = Arc::new(AtomicU64::new(0));
         let done = Arc::new(AtomicUsize::new(0));
         let job: Arc<std::sync::Mutex<Option<JobPtr>>> = Arc::new(std::sync::Mutex::new(None));
@@ -277,7 +299,11 @@ impl SpinPool {
         let mut handles = vec![];
         for i in 1..n {
             let (epoch, done, job, stop) = (epoch.clone(), done.clone(), job.clone(), stop.clone());
+            let pin = pins.get(i).copied();
             handles.push(std::thread::spawn(move || {
+                if let Some(c) = pin {
+                    pin_current_thread(c);
+                }
                 let mut seen = 0u64;
                 loop {
                     let e = epoch.load(Ordering::Acquire);

@@ -1313,6 +1313,10 @@ impl<'a> Engine<'a> {
         max_ctx: usize,
         expert_budget: usize,
     ) -> Result<Self> {
+        // BESPOKE_HOST_CPU=c: pin the engine's (calling) thread to logical CPU c (Phase V.5 thread placement).
+        if let Some(&c) = bespoke_cpu::cpu_list_env("BESPOKE_HOST_CPU").first() {
+            bespoke_cpu::pin_current_thread(c);
+        }
         let module = gpu.ctx.load_module(Ptx::from_binary(cubins::FLASHNEXT.to_vec()))?;
         let f = |n: &str| module.load_function(n);
         let k = Kernels {

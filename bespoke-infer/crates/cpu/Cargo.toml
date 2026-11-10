@@ -7,3 +7,4 @@ version.workspace = true
 
 [dependencies]
 half.workspace = true
+libc = "0.2"
