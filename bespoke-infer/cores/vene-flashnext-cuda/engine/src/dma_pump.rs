@@ -77,6 +77,16 @@ impl DmaPump {
                     return;
                 };
                 let cs = stream.cu_stream();
+                // BESPOKE_DMA_STATS=1: per post, host issue time and (via events, sampled) DMA time / bytes.
+                let dstats = std::env::var("BESPOKE_DMA_STATS").is_ok();
+                let mk = || {
+                    let mut e: sys::CUevent = std::ptr::null_mut();
+                    unsafe { sys::cuEventCreate(&mut e, 0) };
+                    e
+                };
+                let (ev0, ev1) = if dstats { (mk(), mk()) } else { (std::ptr::null_mut(), std::ptr::null_mut()) };
+                let mut pending: Option<usize> = None; // bytes of the sampled post in flight
+                let (mut n_posts, mut issue_s, mut dma_ms, mut dma_bytes, mut dma_n) = (0u64, 0f64, 0f64, 0usize, 0u64);
                 let head = unsafe { &*(ring as *const std::sync::atomic::AtomicU32) };
                 let mut last = 0u32;
                 while !stop.load(Ordering::Relaxed) {
@@ -90,20 +100,50 @@ impl DmaPump {
                         kk = kk.wrapping_add(1);
                         let rec = unsafe { ring.add(1 + (kk as usize % RING) * REC) };
                         let (l, n) = unsafe { (std::ptr::read_volatile(rec) as usize, std::ptr::read_volatile(rec.add(1)) as usize) };
+                        let ti = std::time::Instant::now();
+                        let sample = dstats && pending.is_none();
+                        if sample {
+                            unsafe { sys::cuEventRecord(ev0, cs) };
+                        }
+                        let mut bytes = 0usize;
                         for j in 0..n.min(MAX) {
                             let (key, slot) = unsafe { (std::ptr::read_volatile(rec.add(2 + 2 * j)) as usize,
                                                         std::ptr::read_volatile(rec.add(3 + 2 * j)) as usize) };
                             let (off, len) = ranges[l][key - l * n_exp];
+                            bytes += len;
                             let dst = stage_dev + (slot * slot_bytes) as u64;
                             unsafe { sys::cuMemcpyHtoDAsync_v2(dst, store.add(off) as *const _, len, cs) };
                         }
                         let vp = unsafe { vals.add(kk as usize % RING) };
                         unsafe { std::ptr::write_volatile(vp, kk) };
                         unsafe { sys::cuMemcpyHtoDAsync_v2(landed_dev, vp as *const _, 4, cs) };
+                        if dstats {
+                            if sample {
+                                unsafe { sys::cuEventRecord(ev1, cs) };
+                                pending = Some(bytes);
+                            }
+                            n_posts += 1;
+                            issue_s += ti.elapsed().as_secs_f64();
+                        }
                         stats.0.fetch_add(1, Ordering::Relaxed);
                         stats.1.fetch_add(n as u64, Ordering::Relaxed);
                     }
                     last = k;
+                    if let Some(b) = pending {
+                        if unsafe { sys::cuEventQuery(ev1) } == sys::CUresult::CUDA_SUCCESS {
+                            let mut ms = 0f32;
+                            unsafe { sys::cuEventElapsedTime_v2(&mut ms, ev0, ev1) };
+                            dma_ms += ms as f64;
+                            dma_bytes += b;
+                            dma_n += 1;
+                            pending = None;
+                            if dma_n % 2048 == 0 {
+                                eprintln!("[dma] {n_posts} posts: host issue {:.1} µs/post; sampled {dma_n}: DMA {:.1} µs/post, {:.2} MB/post, {:.1} GB/s",
+                                          issue_s * 1e6 / n_posts as f64, dma_ms * 1e3 / dma_n as f64, dma_bytes as f64 / 1e6 / dma_n as f64,
+                                          dma_bytes as f64 / (dma_ms * 1e-3) / 1e9);
+                            }
+                        }
+                    }
                 }
                 let _ = stream.synchronize();
             })?
