@@ -220,7 +220,7 @@ Strata's reference: ~23.9 ms per window, ~1.4 drafts per window (gsq log).
    from its log). Then, with counters: grouped expert GEMM (~93 µs/token for ~1.5 µs of math), f16 dense GEMM (~26 % of
    peak), DeltaNet scan (chunked form).
 6. [x] **Decode base step** (investigated 2026-11-09 with ncu, WORKLOG "Step 6": GEMVs 42 % at ~65 % DRAM / latency-bound small ones, PCIe staging 28 %; no kernel-shape win; levers = fewer launches, staging, host turnaround) (verify ~32 ms vs Strata's ~22 ms round): needs counters; quant format is the owner's call.
-7. [~] **W1 per-request fixed costs** (2026-11-09: measured and split — export time is page faults, huge pages rejected; next: buffer recycling, tail, import; WORKLOG "Step 7"). Original: prompt-cache export ~130 ms at the next request's start; first steps after a big
+7. [~] **W1 per-request fixed costs** (2026-11-10: pinned prompt-cache arena — export ~120 → 15–18 ms, import 154–230 → 19–20 ms, cached turn 0.6–0.77 → 0.36–0.41 s; open: the 7-token tail after the turn-start snapshot; WORKLOG "Step 7"). Original: prompt-cache export ~130 ms at the next request's start; first steps after a big
    prefill on an emptied expert cache (~100–194 ms).
 8. [x] **Prefill pass-length dependence** (fixed 2026-11-09, cuda LOG L-064: combine order + dense split-K; positions identical across pass lengths) (L-055: KL 0.034 between pass lengths): find the op; exact checkpoints / caching.
 9. **Park the MTP head during prefill** (2.9) — after reaching Strata levels without it.

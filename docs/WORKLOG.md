@@ -839,3 +839,19 @@ Entry template:
   (38.3 / 4.5 / 19.17); CPU 60 % + DMA 17.76 (38.8 / 4.3 / 19.80). Every CPU arm 8–12 % worse per token, plain too
   (Q4L changes the text, per-case numbers wander; totals and plain agree). Drafting gets cheaper with the tier, verify
   dearer by more. Still a loss on our engine.
+
+## Step 7 (continued) · Pinned prompt-cache arena · 2026-11-10
+- Done: `engine/src/ckpt.rs` (`PinnedArena`: one page-locked allocation in 32 MiB chunks, `PinnedBlob`, chunk
+  writer / reader); engine `checkpoint_bytes`, `export_checkpoint_pinned` (device sections DMA'd straight into chunks),
+  `import_from` (one parser over a slice or a blob; pinned chunks DMA straight to the device); SDK `CheckpointBlob`
+  trait (Vec impl), `Backend::{checkpoint_bytes, export_checkpoint_blob, import_checkpoint_blob}` with Vec defaults,
+  `PromptCache::{with_entry (no clone), make_room, put_blob}`, spill through `write_to`; the CUDA core allocates the arena
+  at serve start (BESPOKE_PCACHE_RAM_MB + 512 MiB; `BESPOKE_PCACHE_PINNED=0` off) and falls back to heap exports when
+  it is full.
+- Found on the way: `PromptCache::get` cloned the whole entry (a fresh ~336 MiB Vec) on every import — most of the old
+  import time; `with_entry` removes it for every backend.
+- Measured (`tools/pcache_test.py` through the shell, 2 conversations × 3 turns): export of ~330 MiB 111–121 ms (heap)
+  → **15–18 ms** (pinned); import 154–230 ms (before) / 47 ms (heap, no clone) → **19–20 ms** (pinned); a cached turn's
+  prompt time 0.60–0.77 s → 0.36–0.41 s. Forced spill (`BESPOKE_PCACHE_RAM_MB=400`): entries spill to disk, disk
+  imports take the pageable path (45–53 ms copy, ~155 ms total). Answers identical across heap / pinned / spill on this
+  build (they differ from the pre-L-064 reference, as prefill numerics changed there).
