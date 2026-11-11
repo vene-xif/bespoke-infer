@@ -273,6 +273,16 @@ Design source: plan-so-far section F (decisions pinned 2026-11-08). The kit is a
 CLI and docs, not one-off scripts. exllamav3 may be built and used. The existing SC-EXL3 quant is
 the GPU-tier encoding (too expensive to reproduce on VENE).
 
+- [~] **3.0 Size-parity quant (owner, 2026-11-11):** test and improve on an EXL3 quant about the size of Strata's
+  GSQ-RCO IQ3_S. Sizes without the n-gram table: IQ3_S 54.8 GB (experts 50.3 GB at 3.33 bpw, dense 3.5 GB); ours
+  (turboderp 3.68bpw_h6_ng8) 62.2 GB (experts 55.7 GB, 3.5/4 bpw). Pick: turboderp `3.18bpw_h6_ng8` (54.5 GB; same
+  producer, exllamav3 1.6.3, calibration and head bits; experts 3/3.5 bpw, dense 7 bits as before). Steps:
+  (1) download without `ngram_embedding.safetensors` (we use flash-next-ngram-bf16) to
+  `/mnt/barbara/bespoke/models/Qwen3.8-Flash-Next-exl3-3.18bpw_h6_ng8`; (2) KL, owner's method (9 kl-ds cases,
+  decode path, `quant_quality.py compare` top-64) for 3.18, 3.68 (same build) and gsq IQ3_S; (3) speed: gpu-spec-eval
+  greedy 5 cases (verify_ab protocol) and W1 through the shell (`configs/shell-vene-318.toml`), 3.68 interleaved;
+  (4) WORKLOG + STATUS; the owner decides whether 3.18 becomes the working quant.
+
 - [ ] **3.1 Hot/cold profiling** from 2.2 traces: global hotness distribution, per-session
   settling, VRAM coverage. Decide two vs three tiers with data.
 - [x] **3.2 CPU tier prototype** (done 2026-11-08: viable, 89 µs/expert + 16 µs handoff): AVX2/VNNI kernel (4–5-bit non-uniform codes, `pshufb` lookup,
