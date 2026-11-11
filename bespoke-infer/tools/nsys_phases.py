@@ -8,7 +8,11 @@ first match wins; unmatched kernels go to "other" and are listed so the map can 
 import os, re, sqlite3, statistics, subprocess, sys
 
 BUCKETS = [
-    # Bespoke (flashnext.cu / prefill.cu) and Strata (src/kernels/cuda) kernel names → phase.
+    # Bespoke (flashnext.cu / prefill.cu) and Strata (src/kernels/cuda) kernel names → phase. Our batch_gemv9/10/11
+    # launches mix dense and expert linears (one descriptor batch), so they get their own bucket; the phase split comes
+    # from BESPOKE_PROF=ev (ours) and STRATA_VERIFY_PROFILE (Strata).
+    ("expert staging (SM copy)", r"moe_stage"),
+    ("EXL3 gemv dense+experts", r"batch_gemv(9|10|11)\b|batch_gemv"),
     ("experts", r"moe_|expert|batch_gemv11.*|gemm2_grouped|grouped|gu_kernel|gu_pair|down_kernel|down_pair|down_silu|"
                 r"swiglu_entries|combine|cpu_order|hit_select|ident_hits|add_hits|copy_rows_from_mapped|fetch_blobs|"
                 r"native_mmvq_multi|native_mmvq_wave|native_iq4_xs|native_q2_0|b6_mmvq|dequant_gu|nib_"),
