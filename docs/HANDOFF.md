@@ -173,8 +173,8 @@ dependence). The list below is the older plan, kept for its details.
 - **Current track (owner, 2026-11-08): VENE speed in the old engine, autonomously, until Strata +20 % on every row.**
   Latest: WORKLOG "Session summary 2026-11-09 early" (kept L-048 / L-052; rejected L-049..L-051, L-053..L-055). W1 now:
   prefill ~1,366 t/s (harness; fresh-server singles 1,500–1,570; target 1,512), decode ~59–63 (target 107). Decode +20 %
-  needs the owner's quant decision (STATUS). Next candidates: W1 per-request fixed costs (prompt-cache export ~130 ms
-  at the next request's start; the 7-token tail ~100–194 ms on an emptied cache), then prefill GEMMs if ncu becomes
+  needs the owner's quant decision (STATUS). Next candidates: (W1 per-request fixed costs done 2026-11-11: pinned arena +
+  mid-pass checkpoints, L-065), then prefill GEMMs if ncu becomes
   available, `moe_combine_csr` / `attn_prep_rows` small kernels.
 - Tools: `gpu-spec-eval` (`BESPOKE_PROF=ev`, `BESPOKE_CUPROF=1`), `BESPOKE_CUPROF_PREFILL=N`, `BESPOKE_PF_TIME=total`
   (server: also per-job prefill line), `BESPOKE_LAUNCH_TIME=1`; nsys with `--cuda-graph-trace=graph`; traces in

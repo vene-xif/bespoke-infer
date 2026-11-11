@@ -855,3 +855,15 @@ Entry template:
   prompt time 0.60–0.77 s → 0.36–0.41 s. Forced spill (`BESPOKE_PCACHE_RAM_MB=400`): entries spill to disk, disk
   imports take the pageable path (45–53 ms copy, ~155 ms total). Answers identical across heap / pinned / spill on this
   build (they differ from the pre-L-064 reference, as prefill numerics changed there).
+
+## Step 7 (continued) · Mid-pass checkpoints, one prefill pass · 2026-11-11
+- Done: the stateful prefill kernels capture GDN conv / scan state and PLE history at up to two checkpoint rows per
+  pass; `Backend::prefill_ckpt` (SDK default = old segmented path); the server prefills once with the previous- and
+  last-turn-start checkpoints; `BESPOKE_PF_CKPT=0` off; `gpu-ckpt-check` tool. Engine LOG L-065.
+- Identity: the main model's checkpoint is byte-identical to the segmented path (5 cases, 1 and 2 checkpoints). The MTP
+  layer's last row before a checkpoint differs (filled later by another numeric path).
+- Measured (pcache test, interleaved): fresh ~6.5k prompts 4,049–4,790 → 3,757–3,952 ms; cached turns −10 to −40 ms
+  (server prefill 411–431 → 370–391 ms). The old 7-token tail cost 75–216 ms, but one 75-token pass costs nearly as much
+  as 68 + 7 in two, so cached turns gain less than the tail cost.
+- Test note: the core log is opened without truncation, so a new run overwrites its start and stale lines stay at the
+  end; per-phase `[job]` lines need `BESPOKE_PF_TIME=1`.

@@ -220,7 +220,7 @@ Strata's reference: ~23.9 ms per window, ~1.4 drafts per window (gsq log).
    from its log). Then, with counters: grouped expert GEMM (~93 µs/token for ~1.5 µs of math), f16 dense GEMM (~26 % of
    peak), DeltaNet scan (chunked form).
 6. [x] **Decode base step** (investigated 2026-11-09 with ncu, WORKLOG "Step 6": GEMVs 42 % at ~65 % DRAM / latency-bound small ones, PCIe staging 28 %; no kernel-shape win; levers = fewer launches, staging, host turnaround) (verify ~32 ms vs Strata's ~22 ms round): needs counters; quant format is the owner's call.
-7. [~] **W1 per-request fixed costs** (2026-11-10: pinned prompt-cache arena — export ~120 → 15–18 ms, import 154–230 → 19–20 ms, cached turn 0.6–0.77 → 0.36–0.41 s; open: the 7-token tail after the turn-start snapshot; WORKLOG "Step 7"). Original: prompt-cache export ~130 ms at the next request's start; first steps after a big
+7. [x] **W1 per-request fixed costs** (2026-11-10: pinned prompt-cache arena — export ~120 → 15–18 ms, import 154–230 → 19–20 ms, cached turn 0.6–0.77 → 0.36–0.41 s; 2026-11-11: mid-pass checkpoints, one prefill pass per request — fresh ~6.5k prompt −0.3 to −0.8 s, cached turn −10 to −40 ms (L-065); WORKLOG "Step 7"). Open: cold first prefill after load 7.8 s. Original: prompt-cache export ~130 ms at the next request's start; first steps after a big
    prefill on an emptied expert cache (~100–194 ms).
 8. [x] **Prefill pass-length dependence** (fixed 2026-11-09, cuda LOG L-064: combine order + dense split-K; positions identical across pass lengths) (L-055: KL 0.034 between pass lengths): find the op; exact checkpoints / caching.
 9. **Park the MTP head during prefill** (2.9) — after reaching Strata levels without it.
@@ -254,7 +254,7 @@ Order (biggest first, each: roofline % before / after, identity check, KL when n
   head): union of the tile's QSA-selected key blocks (+ causal / local), per-query masks for unselected blocks, QK and
   PV on mma (f16 in, f32 accumulate; keep the Q hi/lo split for score precision), online softmax per (query, head).
   Check: KL vs current at 4k / 8k / 18k (`gpu-forward --prefill` cases + c8k / c20k), then depth sweep vs Strata.
-- [-] **2.20 Single-pass prefill with mid-pass checkpoints** — REJECTED, no W1 gain (L-055). Was: the server prefills in segments to take state
+- [x] **2.20 Single-pass prefill with mid-pass checkpoints** — DONE 2026-11-11 (L-065, exact since L-064; first attempt REJECTED in L-055). Was: the server prefills in segments to take state
   checkpoints at the previous / last turn starts (crates/serve/src/server.rs run_job_cached): each big segment is a
   separate pass that re-streams all non-resident experts (W1 case 8,797 tokens: 3,693 + 5,097 → ~1 s extra), and the
   ≤ 8-token tail after the last checkpoint costs 124–194 ms on every request. Plan: `prefill` takes checkpoint

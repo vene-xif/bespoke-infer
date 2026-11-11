@@ -1044,3 +1044,27 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   prefill logits byte-identical (wiki2_r0, code_4097); API matrix and the full depth sweep through the shell, no Xid
   (prefill 1,191–1,460 t/s). Cost: warm c8k prefill 4,621–4,674 vs 4,593–4,631 ms (≤ +1 %); the first prefill after
   load was 7.8 s vs 5.2–5.7 s cold before (not investigated).
+
+## L-065 · Mid-pass prefill checkpoints (W1 step 7 tail) · 2026-11-11
+- **Problem:** the server prefilled in segments to take state checkpoints at the previous / last turn start: a fresh
+  prompt took three passes (to the previous turn start, to the last turn start, then a ≤ 8-token tail), and a cached turn
+  two (to the turn start, then the tail). Each pass re-streams the non-resident experts; the tail alone measured
+  75–216 ms per request.
+- **Change:** `prefill_ckpt(tokens, cks)` with up to two checkpoint rows per pass. `conv4_seq`, `gdn_seq2` and
+  `ple_conv_seq` take `(ck, shadow, ck2, shadow2)` and write the state *before* row ck into the shadow buffers (or after
+  the loop when ck == T). Attention KV needs nothing. The snapshots land in the existing `snaps` slots, as if
+  `state_snapshot` had run there. SDK `Backend::prefill_ckpt` defaults to the old segmented path; the server builds
+  `cks` from `prev_turn_start` (when it is more than 256 past the reuse point) and `turn_start`, then prefills once.
+  `BESPOKE_PF_CKPT=0` restores the old path. `gpu-ckpt-check` (`--back`, `--back2`) compares a mid-pass checkpoint with
+  a segmented one.
+- **Identity:** the main model's checkpoint is byte-identical to the segmented one (5 cases, one and two checkpoints;
+  relies on L-064). Only the MTP layer's last row before each checkpoint differs. That row is filled after the next
+  token is known, by a different numeric path; drafts can change, the main model cannot.
+- **Timing** (`tools/pcache_test.py` through the shell, 2 conversations × 3 turns, arms interleaved):
+  - Prompt time from the client, 3 rounds: fresh ~6.5k prompts 4,049–4,790 → **3,757–3,952 ms**. Cached turns with the
+    same input: 39x–42x ms → 399–41x ms (≈ −10 ms).
+  - Server prefill time (`BESPOKE_PF_TIME=1`, 2 rounds): fresh 4,527–5,134 → **4,238–4,443 ms**; cached 75-token turns
+    411–431 → **370–391 ms**.
+  - The cached-turn gain is smaller than the old tail cost: one 75-token pass touches about as many experts as 68 + 7
+    tokens did in two.
+- **Verdict:** ADOPTED (default).

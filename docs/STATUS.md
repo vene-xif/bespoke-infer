@@ -13,8 +13,9 @@
   prefill split-K / gate+up fusion / chained rotations (L-061–L-063, 8k prefill −4–5 %), prefill independent of pass
   length (L-064). Rejected with data: the Strata-style CPU miss path on VENE (L-060: a CPU expert costs 150–700 µs in
   place vs ~107 µs PCIe), MTP-layer boost, many-block CPU handoff, huge pages for exports. Corrected: decode GEMVs are
-  not integer-decode bound (ncu). Xid 31 bug fixed 2026-11-10 (L-057). Open: per-request
-  fixed costs (step 7: export page faults, 7-token tail, import).
+  not integer-decode bound (ncu). Xid 31 bug fixed 2026-11-10 (L-057). Step 7 done: pinned
+  prompt-cache arena (export ~120 → 15–18 ms, import → 19–20 ms) and one prefill pass with mid-pass checkpoints
+  (L-065: fresh ~6.5k prompt −0.3 to −0.8 s, cached turn −10 to −40 ms). Open: cold first prefill after load 7.8 s.
 
 - **Step 2 done (2026-11-09): GPU hardware counters (ncu) work on VENE without sudo** (owner approved the reboot).
 - **Step 1 done (2026-11-09): expert-placement simulator** (`bespoke-infer/tools/placement_sim.py`). Replays routing
