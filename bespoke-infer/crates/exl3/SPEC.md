@@ -10,7 +10,7 @@ Decode EXL3 linears bit-exactly as exllamav3 does, as the reference every GPU EX
 
 ## Scope
 
-- **Bundle(s):** every EXL3 bundle. First: `vene` / Flash Next `3.68bpw_h6_ng8`.
+- **Bundle(s):** every EXL3 bundle. First: `vene` / Flash Next `3.68bpw_h6_ng8`; now `3.18bpw_h6_ng8` (2026-11-11).
 - **Device / API:** CPU.
 - **Architecture:** any EXL3 linear: integer K 1..8, half-integer K 1.5 / 2.5 / 3.5 (mul1), codebooks plain / mcg / mul1.
 - **Shapes:** `[in, out]` multiples of 16 (Hadamard blocks of 128).

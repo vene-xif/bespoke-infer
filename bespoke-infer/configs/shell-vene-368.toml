@@ -1,6 +1,6 @@
 # bespoke-shell on VENE (RTX 3090): Qwen3.8 Flash Next core (WORKPLAN P0.3). Clients use port 8095 (the old
 # `bespoke serve` port). Start / stop: tools/vene-shell.sh start|stop.
-# Variant: the 3.18 bpw quant (size parity with Strata's IQ3_S; BESPOKE_SHELL_CONFIG=.../shell-vene-318.toml).
+# Variant: the previous 3.68 bpw quant (A/Bs; BESPOKE_SHELL_CONFIG=.../shell-vene-368.toml).
 
 [shell]
 host = "0.0.0.0"
@@ -11,7 +11,7 @@ default_effort = "medium"
 [[core]]
 name = "qwen3.8-flash-next"
 command = ["../../target/release/vene-flashnext-cuda", "serve",
-           "--model", "/mnt/barbara/bespoke/models/Qwen3.8-Flash-Next-exl3-3.18bpw_h6_ng8",
+           "--model", "/mnt/barbara/bespoke/models/Qwen3.8-Flash-Next-exl3-3.68bpw_h6_ng8",
            "--ngram", "/mnt/barbara/bespoke/models/flash-next-ngram-bf16",
            "--addr", "127.0.0.1:{port}", "--name", "{name}", "--ctx", "65536"]
 port = 8096

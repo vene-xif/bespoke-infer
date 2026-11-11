@@ -19,7 +19,9 @@
 
 - **Size-parity quant (2026-11-11, WORKLOG "3.0"):** turboderp EXL3 3.18 bpw, 54.5 GB vs IQ3_S 54.8 GB (no n-gram).
   KL (owner's top-64) 0.0948 vs IQ3_S 0.1428 vs our 3.68's 0.0714. Greedy decode −5 % ms/token vs 3.68; W1 decode
-  67.6 vs 61.7 t/s, prefill 1,490 both. Strata W1: ~89 decode. **For the owner:** switch the working quant to 3.18?
+  67.6 vs 61.7 t/s, prefill 1,490 both. Strata W1: ~89 decode. **Owner decision 2026-11-11: switched to 3.18** (shell default, verify_ab, run_*_forward, fetch_quant; 3.68 via
+  `configs/shell-vene-368.toml`). Open: the placement simulator's `sim-params.json` was fitted on 3.68 (2.36 MiB slots) —
+  refit before using it for 3.18 decisions.
 
 - **Step 2 done (2026-11-09): GPU hardware counters (ncu) work on VENE without sudo** (owner approved the reboot).
 - **Step 1 done (2026-11-09): expert-placement simulator** (`bespoke-infer/tools/placement_sim.py`). Replays routing

@@ -17,7 +17,7 @@ import subprocess
 import sys
 
 REPO = "/mnt/chonker/projects/bespoke"
-MODEL = "/mnt/barbara/bespoke/models/Qwen3.8-Flash-Next-exl3-3.68bpw_h6_ng8"
+MODEL = "/mnt/barbara/bespoke/models/Qwen3.8-Flash-Next-exl3-3.18bpw_h6_ng8"
 NGRAM = "/mnt/barbara/bespoke/models/flash-next-ngram-bf16"
 INPUTS = "/mnt/chonker/bespoke-data/refs/flash-next/corpus/all-cases.json"
 CASES = "sql_code_1025,wiki2_r3,wiki2_r5,wiki2_r7,wiki2_r9"

@@ -902,3 +902,7 @@ Entry template:
   - Routed experts: 3.18's average bpw is lower than IQ3_S's 3.33.
   - Net: we read ~0.3–0.4 GB (~7–9 %) more per token, not ~1 GB. The earlier "~5.2 vs ~3.5–3.7 GB" figures
     (STATUS, research note) compared ours *with* routed experts against theirs *without*.
+- **Switched to 3.18 (owner, 2026-11-11).** Shell default config, `verify_ab.py`, `run_gpu_forward.sh` /
+  `run_ref_forward.sh` (`MODEL=` overrides), `fetch_quant.sh` (`BRANCH=`, file list from the HF API, skips the 8-bit
+  n-gram file); 3.68 stays runnable through `configs/shell-vene-368.toml`. Engine SPEC v2 (bundle), DESIGN, HANDOFF.
+  Open: refit `sim-params.json` on 3.18 before using the simulator.

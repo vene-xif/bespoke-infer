@@ -273,7 +273,7 @@ Design source: plan-so-far section F (decisions pinned 2026-11-08). The kit is a
 CLI and docs, not one-off scripts. exllamav3 may be built and used. The existing SC-EXL3 quant is
 the GPU-tier encoding (too expensive to reproduce on VENE).
 
-- [x] **3.0 Size-parity quant (owner, 2026-11-11; done: 3.18 KL 0.0948 vs IQ3_S 0.1428 vs 3.68 0.0714, decode −5 % ms/tok greedy, W1 decode 67.6 vs 61.7, prefill equal; WORKLOG "3.0"; owner picks the working quant):** test and improve on an EXL3 quant about the size of Strata's
+- [x] **3.0 Size-parity quant (owner, 2026-11-11; done: 3.18 KL 0.0948 vs IQ3_S 0.1428 vs 3.68 0.0714, decode −5 % ms/tok greedy, W1 decode 67.6 vs 61.7, prefill equal; WORKLOG "3.0"; owner switched to 3.18 the same day; sim-params refit open):** test and improve on an EXL3 quant about the size of Strata's
   GSQ-RCO IQ3_S. Sizes without the n-gram table: IQ3_S 54.8 GB (experts 50.3 GB at 3.33 bpw, dense 3.5 GB); ours
   (turboderp 3.68bpw_h6_ng8) 62.2 GB (experts 55.7 GB, 3.5/4 bpw). Pick: turboderp `3.18bpw_h6_ng8` (54.5 GB; same
   producer, exllamav3 1.6.3, calibration and head bits; experts 3/3.5 bpw, dense 7 bits as before). Steps:

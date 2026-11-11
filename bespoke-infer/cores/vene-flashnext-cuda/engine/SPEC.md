@@ -2,7 +2,7 @@
 
 > Input artifact (DESIGN §5.4a).
 
-**Version:** 1 · **Status:** adopted · **Owner review:** pending
+**Version:** 2 · **Status:** adopted · **Owner review:** pending
 
 ## Purpose
 
@@ -11,8 +11,8 @@ attention, MoE with an expert cache, PLE, head, sampling, and the decode step as
 
 ## Scope
 
-- **Bundle(s):** `vene` / Qwen3.8-Flash-Next / `turboderp/Qwen3.8-Flash-Next-exl3:3.68bpw_h6_ng8` + official BF16
-  n-gram table.
+- **Bundle(s):** `vene` / Qwen3.8-Flash-Next / `turboderp/Qwen3.8-Flash-Next-exl3:3.18bpw_h6_ng8` + official BF16
+  n-gram table (v2, owner 2026-11-11: size parity with Strata's IQ3_S; v1 was `3.68bpw_h6_ng8`, still runs).
 - **Device / API:** RTX 3090, sm_86, CUDA 13.2 driver API via cudarc; kernels compiled by nvcc to cubins.
 - **Architecture:** `qwen4_exp` text model (M0-PLAN §1).
 - **Shapes:** hidden 2560 (×4 streams), 48 layers (36 GDN + 12 QSA attention), 512 experts top-10 at 640, vocab

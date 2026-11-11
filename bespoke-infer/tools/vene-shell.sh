@@ -2,7 +2,7 @@
 # vene-shell.sh start|stop|status — bespoke-shell on VENE with the Flash Next core (configs/shell-vene.toml), port 8095.
 # start also loads the core (POST /admin/cores/.../load) and waits until it is ready. Replaces scratch/veneserve2.sh.
 # Extra environment for the core goes in the config's [core.env] (or export BESPOKE_* before start: inherited).
-# BESPOKE_SHELL_CONFIG picks another config (default configs/shell-vene.toml).
+# BESPOKE_SHELL_CONFIG picks another config (default configs/shell-vene.toml; e.g. shell-vene-368.toml).
 R=/mnt/chonker/projects/bespoke; L=/mnt/barbara/bespoke/shell-logs; PID=$L/shell.pid
 CFG=${BESPOKE_SHELL_CONFIG:-$R/bespoke-infer/configs/shell-vene.toml}
 mkdir -p $L
