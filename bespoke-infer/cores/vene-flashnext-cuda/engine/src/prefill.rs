@@ -409,6 +409,58 @@ impl<'a> Engine<'a> {
         Ok(self.prefill_impl(tokens, ngram_ids, false)?.pop().unwrap_or_default())
     }
 
+    /// As `prefill`, also taking a state checkpoint at absolute position `ck` (self.pos <= ck <= self.pos + tokens) in
+    /// the same pass (cuda LOG L-065): the stateful kernels write the state as they cross that row, so no second pass
+    /// for the tokens after it. Equal to prefilling up to `ck`, snapshotting and prefilling the rest (prefill is
+    /// independent of the pass length since L-064).
+    pub fn prefill_ckpt(&mut self, tokens: &[u32], ngram_ids: &[Vec<u64>], ck: usize) -> Result<Vec<f32>> {
+        ensure!(ck >= self.pos && ck <= self.pos + tokens.len(), "checkpoint {ck} outside the prefill");
+        ensure!(std::env::var("BESPOKE_PF_GDN").as_deref() != Ok("1"), "mid-pass checkpoints need the gdn_seq2 scan");
+        let s = self.gpu.stream.clone();
+        let mut shadows = vec![];
+        for n in self.state_bufs().iter().map(|b| b.len()).collect::<Vec<_>>() {
+            shadows.push(s.alloc_zeros::<f32>(n)?);
+        }
+        self.pf_ck = Some((ck, shadows));
+        let r = self.prefill(tokens, ngram_ids);
+        let (_, shadows) = self.pf_ck.take().unwrap();
+        let l = r?;
+        let ptrs: Vec<(u64, usize)> = shadows.iter().map(|b| (b.device_ptr(&s).0, b.len() * 4)).collect();
+        self.snapshot_from(ck, ptrs)?;
+        Ok(l)
+    }
+
+    /// (local row, shadow pointer) for a stateful kernel over `t` rows starting at `self.pf_row_abs`, writing state
+    /// buffer number `idx` (state_bufs order); (-1, 0) when there is no checkpoint in this launch.
+    fn ck_args(&self, idx: usize, t: usize) -> (i32, u64) {
+        match &self.pf_ck {
+            Some((ck, sh)) if *ck >= self.pf_row_abs && *ck <= self.pf_row_abs + t => {
+                ((*ck - self.pf_row_abs) as i32, sh[idx].device_ptr(&self.gpu.stream).0)
+            }
+            _ => (-1, 0),
+        }
+    }
+
+    /// Index of layer l's conv (which 0) or recurrent state (which 1) in state_bufs order.
+    fn state_idx(&self, l: usize, which: u8) -> usize {
+        let mut i = 0;
+        for (j, st) in self.layers.iter().enumerate() {
+            if st.conv.is_some() {
+                if j == l && which == 0 {
+                    return i;
+                }
+                i += 1;
+            }
+            if st.s.is_some() {
+                if j == l && which == 1 {
+                    return i;
+                }
+                i += 1;
+            }
+        }
+        i // the PLE history comes after every layer's buffers
+    }
+
     /// As `prefill`, but logits for every position (testing against references).
     pub fn prefill_all(&mut self, tokens: &[u32], ngram_ids: &[Vec<u64>]) -> Result<Vec<Vec<f32>>> {
         self.prefill_impl(tokens, ngram_ids, true)
@@ -1019,6 +1071,7 @@ impl<'a> Engine<'a> {
             let mut i = 0;
             while i < t {
                 let n = ub.min(t - i);
+                self.pf_row_abs = p0 + i;
                 let mut hc_rows = tmp::<f32>(&s, n * row)?;
                 s.memcpy_dtod(&hs.slice(i * row..(i + n) * row), &mut hc_rows)?;
                 if c.ple_layer_ids.contains(&(l + 1)) {
@@ -1243,9 +1296,10 @@ impl<'a> Engine<'a> {
         let w = dget(&self.dense, &format!("{p}.conv1d.weight"))?;
         let mut out = tmp::<f32>(&s, t * hc * h)?;
         let (ch, ti) = ((h * hc) as i32, t as i32);
+        let (ck, shp) = self.ck_args(self.state_idx(usize::MAX, 2), t);
         {
             let mut b = s.launch_builder(&pk.ple_conv);
-            b.arg(&gvn).arg(&gv).arg(&mut self.ple_hist).arg(&w.data).arg(&w.wtype).arg(&mut out).arg(&ch).arg(&ti);
+            b.arg(&gvn).arg(&gv).arg(&mut self.ple_hist).arg(&w.data).arg(&w.wtype).arg(&mut out).arg(&ch).arg(&ti).arg(&ck).arg(&shp);
             unsafe { b.launch(flat(h * hc))? };
         }
         let n = (t * h * hc) as i32;
@@ -1269,10 +1323,12 @@ impl<'a> Engine<'a> {
         let mut conv = tmp::<f32>(&s, t * ch)?;
         let cw = dget(&self.dense, &format!("{p}.conv1d.weight"))?;
         let (chi, ti) = (ch as i32, t as i32);
+        let (ck_c, sh_c) = self.ck_args(self.state_idx(l, 0), t);
+        let (ck_s, sh_s) = self.ck_args(self.state_idx(l, 1), t);
         {
             let st = &mut self.layers[l];
             let mut b = s.launch_builder(&pk.conv4);
-            b.arg(&qkv).arg(st.conv.as_mut().unwrap()).arg(&cw.data).arg(&cw.wtype).arg(&mut conv).arg(&chi).arg(&ti);
+            b.arg(&qkv).arg(st.conv.as_mut().unwrap()).arg(&cw.data).arg(&cw.wtype).arg(&mut conv).arg(&chi).arg(&ti).arg(&ck_c).arg(&sh_c);
             unsafe { b.launch(flat(ch))? };
         }
         let vd = c.linear_num_value_heads * c.linear_value_head_dim;
@@ -1294,7 +1350,7 @@ impl<'a> Engine<'a> {
                 let st = &mut self.layers[l];
                 let mut b = s.launch_builder(&pk.gdn2);
                 b.arg(&conv).arg(&chi).arg(&a).arg(&bb).arg(st.s.as_mut().unwrap()).arg(&a_log.data).arg(&dt.data).arg(&a_log.wtype)
-                    .arg(&mut oraw).arg(&nk).arg(&nv).arg(&ti);
+                    .arg(&mut oraw).arg(&nk).arg(&nv).arg(&ti).arg(&ck_s).arg(&sh_s);
                 unsafe { b.launch(g2(c.linear_num_value_heads, 4, 128, 0))? };
             }
             let mut b = s.launch_builder(&pk.gdn_norm);

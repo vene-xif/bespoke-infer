@@ -815,6 +815,11 @@ pub struct Engine<'a> {
     pub(crate) ple_hist: CudaSlice<f32>,
     /// Recurrent-state checkpoints in pinned host memory: (position, buffer, bytes).
     snaps: Vec<(usize, *mut u8, usize)>,
+    /// Mid-pass checkpoint during a prefill (cuda LOG L-065): the absolute position and device shadows of the state
+    /// buffers (in `state_bufs` order) that the stateful prefill kernels write when they cross that row.
+    pub(crate) pf_ck: Option<(usize, Vec<CudaSlice<f32>>)>,
+    /// Absolute position of the current prefill micro-batch's first row.
+    pub(crate) pf_row_abs: usize,
     /// Pinned bounce buffer (XFER bytes, allocated on first use) for checkpoint export / import: pageable copies ran
     /// at ~2.5 GB/s (W1 step 7).
     xfer: *mut u8,
@@ -1057,12 +1062,19 @@ impl<'a> Engine<'a> {
     /// reused); returns the slot. Attention KV needs no copy: it is positional.
     pub fn state_snapshot(&mut self) -> Result<usize> {
         use cudarc::driver::DevicePtr;
+        let s = self.gpu.stream.clone();
+        let ptrs: Vec<(u64, usize)> = self.state_bufs().iter().map(|b| (b.device_ptr(&s).0, b.len() * 4)).collect();
         let pos = self.pos;
+        self.snapshot_from(pos, ptrs)
+    }
+
+    /// A checkpoint at `pos` from device buffers laid out like `state_bufs` (the live state, or mid-pass shadows).
+    pub(crate) fn snapshot_from(&mut self, pos: usize, ptrs: Vec<(u64, usize)>) -> Result<usize> {
         if let Some(i) = self.snaps.iter().position(|x| x.0 == pos) {
             return Ok(i);
         }
         let s = self.gpu.stream.clone();
-        let bytes: usize = self.state_bufs().iter().map(|b| b.len() * 4).sum();
+        let bytes: usize = ptrs.iter().map(|p| p.1).sum();
         let slot = if self.snaps.len() < 4 {
             let mut p: *mut std::ffi::c_void = std::ptr::null_mut();
             let r = unsafe { cudarc::driver::sys::cuMemHostAlloc(&mut p, bytes, 0) };
@@ -1070,14 +1082,12 @@ impl<'a> Engine<'a> {
             self.snaps.push((pos, p as *mut u8, bytes));
             self.snaps.len() - 1
         } else {
-            let i = 0;
-            let old = self.snaps.remove(i);
+            let old = self.snaps.remove(0);
             self.snaps.push((pos, old.1, old.2));
             self.snaps.len() - 1
         };
         let host = self.snaps[slot].1;
         let mut off = 0usize;
-        let ptrs: Vec<(u64, usize)> = self.state_bufs().iter().map(|b| (b.device_ptr(&s).0, b.len() * 4)).collect();
         for (dp, n) in ptrs {
             let r = unsafe { cudarc::driver::sys::cuMemcpyDtoHAsync_v2(host.add(off) as *mut _, dp, n, s.cu_stream()) };
             ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "snapshot copy: {r:?}");
@@ -1625,6 +1635,8 @@ impl<'a> Engine<'a> {
             logits_dev,
             last_hs,
             snaps: vec![],
+            pf_ck: None,
+            pf_row_abs: 0,
             xfer: std::ptr::null_mut(),
             xfer_t: (0.0, 0.0),
             exl3_desc_host,

@@ -159,15 +159,11 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
     let tr = std::time::Instant::now();
     let mut logits = match hint {
         Some(h) => {
-            backend.prefill(&job.prompt[reuse_pf..h])?;
-            let ta = std::time::Instant::now();
-            backend.snapshot()?;
-            let tb = std::time::Instant::now();
-            let l = backend.prefill(&job.prompt[h..])?;
+            // One pass with a checkpoint at the turn start where the engine supports it (W1 step 7).
+            let l = backend.prefill_ckpt(&job.prompt[reuse_pf..], h - reuse_pf)?;
             if std::env::var("BESPOKE_PF_TIME").is_ok() {
-                eprintln!("[job] restore/reset {:.0} ms, prefill to turn start {:.0} ms, snapshot {:.0} ms, tail ({} tokens) {:.0} ms",
-                          (tr - t0).as_secs_f64() * 1e3, (ta - tr).as_secs_f64() * 1e3, (tb - ta).as_secs_f64() * 1e3,
-                          job.prompt.len() - h, tb.elapsed().as_secs_f64() * 1e3);
+                eprintln!("[job] restore/reset {:.0} ms, prefill with turn-start checkpoint ({} + {} tokens) {:.0} ms",
+                          (tr - t0).as_secs_f64() * 1e3, h - reuse_pf, job.prompt.len() - h, tr.elapsed().as_secs_f64() * 1e3);
             }
             l
         }

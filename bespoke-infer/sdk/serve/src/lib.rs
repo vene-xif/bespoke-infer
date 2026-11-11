@@ -73,6 +73,16 @@ pub trait Backend {
     fn import_checkpoint(&mut self, _tokens: &[u32], _data: &[u8]) -> anyhow::Result<()> {
         anyhow::bail!("checkpoint import not supported")
     }
+    /// Prefill `tokens` with a state checkpoint after the first `ck` of them; returns the last row's logits. Default:
+    /// prefill up to the checkpoint, snapshot, prefill the rest (two passes). Engines that can checkpoint mid-pass
+    /// override it (one pass: the tail after the checkpoint costs no separate pass, W1 step 7).
+    fn prefill_ckpt(&mut self, tokens: &[u32], ck: usize) -> anyhow::Result<Vec<f32>> {
+        if ck > 0 {
+            self.prefill(&tokens[..ck])?;
+        }
+        self.snapshot()?;
+        self.prefill(&tokens[ck..])
+    }
     /// Bytes `export_checkpoint_blob(pos)` will produce, when known (the cache makes room first).
     fn checkpoint_bytes(&mut self, _pos: usize) -> Option<usize> {
         None
