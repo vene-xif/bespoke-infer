@@ -894,3 +894,11 @@ Entry template:
   1,490 t/s, decode **67.6 t/s**; 3.68 prefill 1,491, decode 61.7 (+9.6 %, within W1's acceptance noise in part:
   acceptance 0.67–0.81 vs 0.72–0.83). Strata gsq (owner baseline): decode ~89, prefill ~1,260.
 - Not switched: the working quant is the owner's decision.
+- **Correction (2026-11-11): bytes per token, ours vs IQ3_S.** Header breakdowns (`sim/st_break.py`,
+  `sim/gguf_break.py` with hyper-connections split out). Weights read every token, routed experts excluded:
+  - Ours (3.18 or 3.68): 4.54 GB. Dense 2.57 GB (the safetensors also hold the 0.56 GB vision tower, which text
+    decode never reads), hyper-connections 1.28 GB f16, head 0.48 GB, shared expert 0.21 GB.
+  - IQ3_S: 4.18 GB. Dense 2.23 GB (mostly Q6_K), hyper-connections 1.28 GB bf16, head 0.52 GB, shared expert 0.15 GB.
+  - Routed experts: 3.18's average bpw is lower than IQ3_S's 3.33.
+  - Net: we read ~0.3–0.4 GB (~7–9 %) more per token, not ~1 GB. The earlier "~5.2 vs ~3.5–3.7 GB" figures
+    (STATUS, research note) compared ours *with* routed experts against theirs *without*.

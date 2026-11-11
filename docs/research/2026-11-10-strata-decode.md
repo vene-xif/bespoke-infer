@@ -32,7 +32,7 @@ Ours (same day): verify ~33–36 ms for 3 rows + drafting 6–8 ms → round ~40
 5. **One captured CUDA graph per window size** (2/3/4/5 tokens); the GPU waits on host flags inside the graph
    (`wait_flag_ge_kernel`), the host never sync-waits.
 6. **Cheaper dense work per token:** IQ3_S weights with q8_1 activations (dp4a MMVQ, multi-row kernels on by default
-   on sm_86), ~3.5 GB of dense weights per token (paper) vs our ~5.2 GB (7-bit dense EXL3 + f16 HC + head).
+   on sm_86), ~3.5 GB of dense weights per token (paper) vs our ~5.2 GB (7-bit dense EXL3 + f16 HC + head). **Corrected 2026-11-11:** from the files, non-expert bytes per token are 4.18 GB (IQ3_S) vs 4.54 GB (ours); the 5.2 GB included routed experts.
 7. Extra: prompt-lookup (suffix) drafts where they pay; `STRATA_ROUTE_TAIL_SKIP` (skip misses every row routes at
    rank ≥ 7; approximate) is **off** in the owner's baseline.
 

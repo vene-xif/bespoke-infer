@@ -141,7 +141,7 @@ The owner's re-baseline of Strata on the official model is in (`vene:/mnt/chonke
 
 ### Decode risk: bytes per token (for the owner)
 
-The pinned quant (`3.68bpw_h6_ng8`) keeps the dense layers at **7 bits**. Per token the engine reads ~5.2 GB: dense EXL3 ~2.5 GB, hyper-connection weights (f16) ~1.26 GB, experts ~1 GB, head ~0.5 GB. Strata's IQ3_S build reads roughly ~3.7 GB (≈ 3.4 bpw dense). At the 3090's 936 GB/s that caps plain decode near ~125 t/s even at 70 % efficiency (today: GEMV at ~45–50 % of peak, 17.4 ms per token warm at shallow depth). Beating Strata's ~90–110 t/s by 20 % therefore needs both near-roofline kernels *and* MTP speculation with a cheap verify. If that proves out of reach, the lever is a quant with lower-bit dense layers (better KL than Strata's IQ3_S is still plausible) — your call, not changed without you.
+The pinned quant (`3.68bpw_h6_ng8`) keeps the dense layers at **7 bits**. Per token the engine reads ~5.2 GB: dense EXL3 ~2.5 GB, hyper-connection weights (f16) ~1.26 GB, experts ~1 GB, head ~0.5 GB. Strata's IQ3_S build reads roughly ~3.7 GB (≈ 3.4 bpw dense). **Corrected 2026-11-11 (WORKLOG "3.0"): excluding routed experts we read 4.54 GB vs IQ3_S's 4.18 GB per token (~0.36 GB more); the 5.2 GB figure included routed experts.** At the 3090's 936 GB/s that caps plain decode near ~125 t/s even at 70 % efficiency (today: GEMV at ~45–50 % of peak, 17.4 ms per token warm at shallow depth). Beating Strata's ~90–110 t/s by 20 % therefore needs both near-roofline kernels *and* MTP speculation with a cheap verify. If that proves out of reach, the lever is a quant with lower-bit dense layers (better KL than Strata's IQ3_S is still plausible) — your call, not changed without you.
 
 ## Latest numbers
 
