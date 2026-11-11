@@ -47,6 +47,12 @@ def rows_of(d):
         if w5:
             R[f"W5 {dp} prefill (agg)"] = agg_pf(w5)
             R[f"W5 {dp} decode (agg)"] = agg_dec(w5, "generated_tokens", "decode_ms")
+    groups = {}
+    for r in jl(f"{d}/depth.jsonl"):
+        groups.setdefault((r["kind"], r["depth"]), []).append(r)
+    for (kind, dp), rs in sorted(groups.items()):
+        R[f"Depth {kind} {dp // 1024}k prefill"] = statistics.mean(r["prefill_tok_s"] for r in rs)
+        R[f"Depth {kind} {dp // 1024}k decode"] = statistics.mean(r["decode_tok_s"] for r in rs)
     return R
 
 
