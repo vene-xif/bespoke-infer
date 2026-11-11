@@ -867,3 +867,30 @@ Entry template:
   as 68 + 7 in two, so cached turns gain less than the tail cost.
 - Test note: the core log is opened without truncation, so a new run overwrites its start and stale lines stay at the
   end; per-phase `[job]` lines need `BESPOKE_PF_TIME=1`.
+
+## 3.0 · Size-parity quant: EXL3 3.18 bpw vs 3.68 and IQ3_S · 2026-11-11
+- Sizes without the n-gram table (header parse; `sim/gguf_break.py`, `sim/st_break.py`): GSQ-RCO IQ3_S 54.8 GB
+  (experts 50.3 GB at 3.33 bpw, dense 3.5 GB at ~8 bpw; n-gram 28.8 GB at 4.5 bpw, custom ggml type 42 among the
+  experts); our 3.68 (turboderp `3.68bpw_h6_ng8`) 62.2 GB (experts 55.7 GB, 3.5 / 4 bpw; dense 7 bpw).
+- Picked turboderp `3.18bpw_h6_ng8`: 54.5 GB, the same producer / exllamav3 1.6.3 / calibration / head 6 bits; experts
+  3 / 3.5 bpw, dense 7 bpw as before, MTP 3 bpw. Downloaded without `ngram_embedding.safetensors` to
+  `/mnt/barbara/bespoke/models/Qwen3.8-Flash-Next-exl3-3.18bpw_h6_ng8`. Runs unchanged on the engine (K = 3 kernels
+  exist); 2.07 MiB expert slots → 8,197–8,491 slots vs 7,161–7,418.
+- KL, owner's method (9 kl-ds cases, decode path, `quant_quality.py compare` top-64; `sim/q318.sh`, output
+  `sim/q318.out`):
+
+  | quant | GB | KL | top-1 | p99 | PPL (ref 5.417) |
+  |---|---|---|---|---|---|
+  | EXL3 3.68 | 62.2 | 0.0714 | 91.7 % | 0.99 | 5.431 |
+  | EXL3 3.18 | 54.5 | 0.0948 | 90.3 % | 1.32 | 5.366 |
+  | gsq IQ3_S | 54.8 | 0.1428 | 87.0 % | 2.11 | 5.452 |
+
+  Top-256 method: 3.18 0.102, 3.68 0.076. At equal size, EXL3 KL is ~0.66× IQ3_S's; 3.18 is worse than 3.68 on
+  every case (python_code 0.154 vs 0.109, sql 0.126 vs 0.100).
+- Decode, greedy gpu-spec-eval (verify_ab protocol, 5 cases × 2 reps, interleaved): plain 18.21 → **17.32 ms/tok
+  (−4.9 %)**, hit 86–95 → 89–94 %; speculative 16.49 → 15.61 ms/tok (−5.3 %; acceptance differs per case since the
+  greedy text differs between quants: wiki2_r3 worse, r7 better).
+- W1 through the shell (`configs/shell-vene-318.toml`, sampled, 4 cases × 5,000 tokens, same session): 3.18 prefill
+  1,490 t/s, decode **67.6 t/s**; 3.68 prefill 1,491, decode 61.7 (+9.6 %, within W1's acceptance noise in part:
+  acceptance 0.67–0.81 vs 0.72–0.83). Strata gsq (owner baseline): decode ~89, prefill ~1,260.
+- Not switched: the working quant is the owner's decision.

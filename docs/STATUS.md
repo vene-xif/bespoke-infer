@@ -17,6 +17,10 @@
   prompt-cache arena (export ~120 → 15–18 ms, import → 19–20 ms) and one prefill pass with mid-pass checkpoints
   (L-065: fresh ~6.5k prompt −0.3 to −0.8 s, cached turn −10 to −40 ms). Open: cold first prefill after load 7.8 s.
 
+- **Size-parity quant (2026-11-11, WORKLOG "3.0"):** turboderp EXL3 3.18 bpw, 54.5 GB vs IQ3_S 54.8 GB (no n-gram).
+  KL (owner's top-64) 0.0948 vs IQ3_S 0.1428 vs our 3.68's 0.0714. Greedy decode −5 % ms/token vs 3.68; W1 decode
+  67.6 vs 61.7 t/s, prefill 1,490 both. Strata W1: ~89 decode. **For the owner:** switch the working quant to 3.18?
+
 - **Step 2 done (2026-11-09): GPU hardware counters (ncu) work on VENE without sudo** (owner approved the reboot).
 - **Step 1 done (2026-11-09): expert-placement simulator** (`bespoke-infer/tools/placement_sim.py`). Replays routing
   traces through a replica of the engine's expert cache (hit rates within 0.5 pt of the engine) and a cost model
