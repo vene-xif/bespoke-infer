@@ -817,7 +817,7 @@ pub struct Engine<'a> {
     snaps: Vec<(usize, *mut u8, usize)>,
     /// Mid-pass checkpoint during a prefill (cuda LOG L-065): the absolute position and device shadows of the state
     /// buffers (in `state_bufs` order) that the stateful prefill kernels write when they cross that row.
-    pub(crate) pf_ck: Option<(usize, Vec<CudaSlice<f32>>)>,
+    pub(crate) pf_ck: Vec<(usize, Vec<CudaSlice<f32>>)>,
     /// Absolute position of the current prefill micro-batch's first row.
     pub(crate) pf_row_abs: usize,
     /// Pinned bounce buffer (XFER bytes, allocated on first use) for checkpoint export / import: pageable copies ran
@@ -1635,7 +1635,7 @@ impl<'a> Engine<'a> {
             logits_dev,
             last_hs,
             snaps: vec![],
-            pf_ck: None,
+            pf_ck: vec![],
             pf_row_abs: 0,
             xfer: std::ptr::null_mut(),
             xfer_t: (0.0, 0.0),

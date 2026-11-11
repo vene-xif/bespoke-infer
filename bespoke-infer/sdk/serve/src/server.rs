@@ -146,28 +146,27 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
     if let Some(p) = &job.progress {
         p(reuse, job.prompt.len());
     }
-    let mut reuse_extra = 0usize;
-    // Also checkpoint at the start of the previous turn (the last user message), so a request that edits or replaces
-    // the last message still reuses everything before it.
-    if let Some(h0) = job.prev_turn_start.filter(|&h0| h0 > reuse + 256 && Some(h0) < job.turn_start) {
-        backend.prefill(&job.prompt[reuse..h0])?;
-        backend.snapshot()?;
-        reuse_extra = h0 - reuse;
-    }
-    let reuse_pf = reuse + reuse_extra;
-    let hint = job.turn_start.filter(|&h| h > reuse_pf && h < job.prompt.len());
+    // Checkpoints at the start of the previous turn (the last user message: a request that edits or replaces it still
+    // reuses everything before) and of the last turn (the next request's history diverges there: the assistant's
+    // reply is re-rendered by the template). Engines that can take them inside the pass prefill once (W1 step 7).
     let tr = std::time::Instant::now();
-    let mut logits = match hint {
-        Some(h) => {
-            // One pass with a checkpoint at the turn start where the engine supports it (W1 step 7).
-            let l = backend.prefill_ckpt(&job.prompt[reuse_pf..], h - reuse_pf)?;
-            if std::env::var("BESPOKE_PF_TIME").is_ok() {
-                eprintln!("[job] restore/reset {:.0} ms, prefill with turn-start checkpoint ({} + {} tokens) {:.0} ms",
-                          (tr - t0).as_secs_f64() * 1e3, h - reuse_pf, job.prompt.len() - h, tr.elapsed().as_secs_f64() * 1e3);
-            }
-            l
+    let mut cks: Vec<usize> = vec![];
+    if let Some(h0) = job.prev_turn_start.filter(|&h0| h0 > reuse + 256 && Some(h0) < job.turn_start) {
+        cks.push(h0);
+    }
+    if let Some(h) = job.turn_start.filter(|&h| h > reuse && h < job.prompt.len() && cks.last().is_none_or(|&c| h > c)) {
+        cks.push(h);
+    }
+    let mut logits = if cks.is_empty() {
+        backend.prefill(&job.prompt[reuse..])?
+    } else {
+        let rel: Vec<usize> = cks.iter().map(|&c| c - reuse).collect();
+        let l = backend.prefill_ckpt(&job.prompt[reuse..], &rel)?;
+        if std::env::var("BESPOKE_PF_TIME").is_ok() {
+            eprintln!("[job] restore/reset {:.0} ms, prefill of {} tokens with checkpoints at {:?} {:.0} ms",
+                      (tr - t0).as_secs_f64() * 1e3, job.prompt.len() - reuse, rel, tr.elapsed().as_secs_f64() * 1e3);
         }
-        None => backend.prefill(&job.prompt[reuse_pf..])?,
+        l
     };
     let t1 = std::time::Instant::now();
     if let Some(p) = &job.progress {

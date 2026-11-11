@@ -171,6 +171,9 @@ enum Cmd {
         /// Tokens after the checkpoint.
         #[arg(long, default_value_t = 7)]
         back: usize,
+        /// A second, earlier checkpoint this many tokens before the end (0: none).
+        #[arg(long, default_value_t = 0)]
+        back2: usize,
     },
     /// Greedy speculative decoding (MTP drafts, step_multi2 verify, rollback) vs plain greedy decoding: outputs must
     /// match token for token; reports speed and acceptance (needs `--features cuda`, BESPOKE_MTP=1).
@@ -536,7 +539,7 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
-        Cmd::GpuCkptCheck { model, ngram, inputs, case, prompt, back } => {
+        Cmd::GpuCkptCheck { model, ngram, inputs, case, prompt, back, back2 } => {
             use bespoke_model::flashnext::{ngram_rows_at, Config, NgramTable};
             let ck = bespoke_model::Checkpoint::open(&model)?;
             let cfg = Config::load(&model)?;
@@ -548,18 +551,32 @@ fn main() -> Result<()> {
             let mut eng = bespoke_cuda::flashnext::Engine::new(&gpu, &ck, &store, cfg.clone(), NgramTable::open(&ngram)?, toks.len() + 64, usize::MAX)?;
             let ids: Vec<Vec<u64>> = (0..toks.len()).map(|i| ngram_rows_at(&cfg, &eng.ngram, &toks, i)).collect();
             let at = toks.len() - back;
+            let at0 = (back2 > back).then(|| toks.len() - back2);
             // (a) segmented
             eng.reset()?;
-            eng.prefill(&toks[..at], &ids[..at])?;
-            eng.state_snapshot()?;
+            let mut prev = 0;
+            for c in at0.into_iter().chain([at]) {
+                eng.prefill(&toks[prev..c], &ids[prev..c])?;
+                eng.state_snapshot()?;
+                prev = c;
+            }
             let la = eng.prefill(&toks[at..], &ids[at..])?;
             let ea = eng.export_checkpoint(at)?;
+            let ea0 = match at0 { Some(c) => Some(eng.export_checkpoint(c)?), None => None };
             // (b) one pass
             eng.reset()?;
             let t0 = std::time::Instant::now();
-            let lb = eng.prefill_ckpt(&toks, &ids, at)?;
+            let cks: Vec<usize> = at0.into_iter().chain([at]).collect();
+            let lb = eng.prefill_ckpt(&toks, &ids, &cks)?;
             let tb = t0.elapsed().as_secs_f64();
             let eb = eng.export_checkpoint(at)?;
+            if let (Some(c), Some(a0)) = (at0, ea0) {
+                let b0 = eng.export_checkpoint(c)?;
+                // Compare the earlier checkpoint's main-model bytes (all but the MTP layer's last row: compared whole here,
+                // reported).
+                let d = a0.iter().zip(&b0).filter(|(x, y)| x != y).count();
+                println!("  earlier checkpoint at {c}: {d} of {} bytes differ", a0.len());
+            }
             let same_ck = ea == eb;
             let same_l = la.len() == lb.len() && la.iter().zip(&lb).all(|(x, y)| x.to_bits() == y.to_bits());
             let diff_bytes = ea.iter().zip(&eb).filter(|(x, y)| x != y).count();
@@ -1269,16 +1286,23 @@ impl bespoke_serve::Backend for GpuBackend<'_> {
         self.spec_ready = false;
         self.eng.prefill(tokens, &ids)
     }
-    fn prefill_ckpt(&mut self, tokens: &[u32], ck: usize) -> Result<Vec<f32>> {
-        // One batched pass with the checkpoint taken mid-pass (cuda LOG L-065) when the whole remainder goes through
-        // the batched prefill; short continuations (decode path) and BESPOKE_PF_CKPT=0: two passes.
+    fn prefill_ckpt(&mut self, tokens: &[u32], cks: &[usize]) -> Result<Vec<f32>> {
+        // One batched pass with the checkpoints taken mid-pass (cuda LOG L-065) when the whole remainder goes through
+        // the batched prefill; short continuations (decode path), more than two checkpoints and BESPOKE_PF_CKPT=0:
+        // a pass per segment.
         let min_pf: usize = std::env::var("BESPOKE_PF_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(32);
-        if tokens.len() < min_pf || self.toks.len() != self.eng.pos || std::env::var("BESPOKE_PF_CKPT").as_deref() == Ok("0") {
-            if ck > 0 {
-                bespoke_serve::Backend::prefill(self, &tokens[..ck])?;
+        if tokens.len() < min_pf || cks.len() > 2 || self.toks.len() != self.eng.pos
+            || std::env::var("BESPOKE_PF_CKPT").as_deref() == Ok("0")
+        {
+            let mut prev = 0;
+            for &ck in cks {
+                if ck > prev {
+                    bespoke_serve::Backend::prefill(self, &tokens[prev..ck])?;
+                }
+                bespoke_serve::Backend::snapshot(self)?;
+                prev = ck;
             }
-            bespoke_serve::Backend::snapshot(self)?;
-            return bespoke_serve::Backend::prefill(self, &tokens[ck..]);
+            return bespoke_serve::Backend::prefill(self, &tokens[prev..]);
         }
         let start = self.toks.len();
         self.toks.extend_from_slice(tokens);
@@ -1286,8 +1310,8 @@ impl bespoke_serve::Backend for GpuBackend<'_> {
             .map(|i| bespoke_model::flashnext::ngram_rows_at(&self.eng.cfg, &self.eng.ngram, &self.toks, i))
             .collect();
         self.spec_ready = false;
-        let ck_abs = self.eng.pos + ck;
-        self.eng.prefill_ckpt(tokens, &ids, ck_abs)
+        let abs: Vec<usize> = cks.iter().map(|&c| self.eng.pos + c).collect();
+        self.eng.prefill_ckpt(tokens, &ids, &abs)
     }
     fn snapshot(&mut self) -> Result<()> {
         if self.toks.len() == self.eng.pos {

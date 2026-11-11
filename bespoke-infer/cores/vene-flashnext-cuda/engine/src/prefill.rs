@@ -413,27 +413,36 @@ impl<'a> Engine<'a> {
     /// the same pass (cuda LOG L-065): the stateful kernels write the state as they cross that row, so no second pass
     /// for the tokens after it. Equal to prefilling up to `ck`, snapshotting and prefilling the rest (prefill is
     /// independent of the pass length since L-064).
-    pub fn prefill_ckpt(&mut self, tokens: &[u32], ngram_ids: &[Vec<u64>], ck: usize) -> Result<Vec<f32>> {
-        ensure!(ck >= self.pos && ck <= self.pos + tokens.len(), "checkpoint {ck} outside the prefill");
+    pub fn prefill_ckpt(&mut self, tokens: &[u32], ngram_ids: &[Vec<u64>], cks: &[usize]) -> Result<Vec<f32>> {
+        ensure!(cks.len() <= 2, "at most two checkpoints per prefill");
+        for &ck in cks {
+            ensure!(ck >= self.pos && ck <= self.pos + tokens.len(), "checkpoint {ck} outside the prefill");
+        }
         ensure!(std::env::var("BESPOKE_PF_GDN").as_deref() != Ok("1"), "mid-pass checkpoints need the gdn_seq2 scan");
         let s = self.gpu.stream.clone();
-        let mut shadows = vec![];
-        for n in self.state_bufs().iter().map(|b| b.len()).collect::<Vec<_>>() {
-            shadows.push(s.alloc_zeros::<f32>(n)?);
+        let lens: Vec<usize> = self.state_bufs().iter().map(|b| b.len()).collect();
+        self.pf_ck.clear();
+        for &ck in cks {
+            let mut shadows = vec![];
+            for &n in &lens {
+                shadows.push(s.alloc_zeros::<f32>(n)?);
+            }
+            self.pf_ck.push((ck, shadows));
         }
-        self.pf_ck = Some((ck, shadows));
         let r = self.prefill(tokens, ngram_ids);
-        let (_, shadows) = self.pf_ck.take().unwrap();
+        let cps = std::mem::take(&mut self.pf_ck);
         let l = r?;
-        let ptrs: Vec<(u64, usize)> = shadows.iter().map(|b| (b.device_ptr(&s).0, b.len() * 4)).collect();
-        self.snapshot_from(ck, ptrs)?;
+        for (ck, shadows) in cps {
+            let ptrs: Vec<(u64, usize)> = shadows.iter().map(|b| (b.device_ptr(&s).0, b.len() * 4)).collect();
+            self.snapshot_from(ck, ptrs)?;
+        }
         Ok(l)
     }
 
-    /// (local row, shadow pointer) for a stateful kernel over `t` rows starting at `self.pf_row_abs`, writing state
-    /// buffer number `idx` (state_bufs order); (-1, 0) when there is no checkpoint in this launch.
-    fn ck_args(&self, idx: usize, t: usize) -> (i32, u64) {
-        match &self.pf_ck {
+    /// (local row, shadow pointer) for checkpoint `which` (0 / 1) of a stateful kernel over `t` rows starting at
+    /// `self.pf_row_abs`, writing state buffer number `idx` (state_bufs order); (-1, 0) when not in this launch.
+    fn ck_args(&self, which: usize, idx: usize, t: usize) -> (i32, u64) {
+        match self.pf_ck.get(which) {
             Some((ck, sh)) if *ck >= self.pf_row_abs && *ck <= self.pf_row_abs + t => {
                 ((*ck - self.pf_row_abs) as i32, sh[idx].device_ptr(&self.gpu.stream).0)
             }
@@ -1296,10 +1305,11 @@ impl<'a> Engine<'a> {
         let w = dget(&self.dense, &format!("{p}.conv1d.weight"))?;
         let mut out = tmp::<f32>(&s, t * hc * h)?;
         let (ch, ti) = ((h * hc) as i32, t as i32);
-        let (ck, shp) = self.ck_args(self.state_idx(usize::MAX, 2), t);
+        let pi = self.state_idx(usize::MAX, 2);
+        let ((ck, shp), (ck2, shp2)) = (self.ck_args(0, pi, t), self.ck_args(1, pi, t));
         {
             let mut b = s.launch_builder(&pk.ple_conv);
-            b.arg(&gvn).arg(&gv).arg(&mut self.ple_hist).arg(&w.data).arg(&w.wtype).arg(&mut out).arg(&ch).arg(&ti).arg(&ck).arg(&shp);
+            b.arg(&gvn).arg(&gv).arg(&mut self.ple_hist).arg(&w.data).arg(&w.wtype).arg(&mut out).arg(&ch).arg(&ti).arg(&ck).arg(&shp).arg(&ck2).arg(&shp2);
             unsafe { b.launch(flat(h * hc))? };
         }
         let n = (t * h * hc) as i32;
@@ -1323,12 +1333,13 @@ impl<'a> Engine<'a> {
         let mut conv = tmp::<f32>(&s, t * ch)?;
         let cw = dget(&self.dense, &format!("{p}.conv1d.weight"))?;
         let (chi, ti) = (ch as i32, t as i32);
-        let (ck_c, sh_c) = self.ck_args(self.state_idx(l, 0), t);
-        let (ck_s, sh_s) = self.ck_args(self.state_idx(l, 1), t);
+        let (ic, is) = (self.state_idx(l, 0), self.state_idx(l, 1));
+        let ((ck_c, sh_c), (ck_c2, sh_c2)) = (self.ck_args(0, ic, t), self.ck_args(1, ic, t));
+        let ((ck_s, sh_s), (ck_s2, sh_s2)) = (self.ck_args(0, is, t), self.ck_args(1, is, t));
         {
             let st = &mut self.layers[l];
             let mut b = s.launch_builder(&pk.conv4);
-            b.arg(&qkv).arg(st.conv.as_mut().unwrap()).arg(&cw.data).arg(&cw.wtype).arg(&mut conv).arg(&chi).arg(&ti).arg(&ck_c).arg(&sh_c);
+            b.arg(&qkv).arg(st.conv.as_mut().unwrap()).arg(&cw.data).arg(&cw.wtype).arg(&mut conv).arg(&chi).arg(&ti).arg(&ck_c).arg(&sh_c).arg(&ck_c2).arg(&sh_c2);
             unsafe { b.launch(flat(ch))? };
         }
         let vd = c.linear_num_value_heads * c.linear_value_head_dim;
@@ -1350,7 +1361,7 @@ impl<'a> Engine<'a> {
                 let st = &mut self.layers[l];
                 let mut b = s.launch_builder(&pk.gdn2);
                 b.arg(&conv).arg(&chi).arg(&a).arg(&bb).arg(st.s.as_mut().unwrap()).arg(&a_log.data).arg(&dt.data).arg(&a_log.wtype)
-                    .arg(&mut oraw).arg(&nk).arg(&nv).arg(&ti).arg(&ck_s).arg(&sh_s);
+                    .arg(&mut oraw).arg(&nk).arg(&nv).arg(&ti).arg(&ck_s).arg(&sh_s).arg(&ck_s2).arg(&sh_s2);
                 unsafe { b.launch(g2(c.linear_num_value_heads, 4, 128, 0))? };
             }
             let mut b = s.launch_builder(&pk.gdn_norm);

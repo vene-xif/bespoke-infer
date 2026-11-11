@@ -289,7 +289,8 @@ extern "C" __global__ void hc_inject_rows(float* __restrict__ hs, const float* _
 // Mid-pass checkpoint (cuda LOG L-065): with shadow != null, the state as it is before row ck (0 <= ck <= T) is also
 // written to shadow (same layout as state).
 extern "C" __global__ void conv4_seq(const float* __restrict__ x, float* __restrict__ state, const void* __restrict__ w, int wtype,
-                                     float* __restrict__ y, int ch, int T, int ck, float* __restrict__ shadow)
+                                     float* __restrict__ y, int ch, int T, int ck, float* __restrict__ shadow, int ck2,
+                                     float* __restrict__ shadow2)
 {
     int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= ch) return;
@@ -298,12 +299,14 @@ extern "C" __global__ void conv4_seq(const float* __restrict__ x, float* __restr
     for (int t = 0; t < T; ++t)
     {
         if (shadow && t == ck) { shadow[c * 3] = s0; shadow[c * 3 + 1] = s1; shadow[c * 3 + 2] = s2; }
+        if (shadow2 && t == ck2) { shadow2[c * 3] = s0; shadow2[c * 3 + 1] = s1; shadow2[c * 3 + 2] = s2; }
         float v = x[(size_t) t * ch + c];
         y[(size_t) t * ch + c] = silu_(w0 * s0 + w1 * s1 + w2 * s2 + w3 * v);
         s0 = s1; s1 = s2; s2 = v;
     }
     state[c * 3] = s0; state[c * 3 + 1] = s1; state[c * 3 + 2] = s2;
     if (shadow && ck == T) { shadow[c * 3] = s0; shadow[c * 3 + 1] = s1; shadow[c * 3 + 2] = s2; }
+    if (shadow2 && ck2 == T) { shadow2[c * 3] = s0; shadow2[c * 3 + 1] = s1; shadow2[c * 3 + 2] = s2; }
 }
 
 // Gated delta rule over T tokens for one value head per block (128 threads = value dims; thread j owns column j of
@@ -836,7 +839,7 @@ extern "C" __global__ void ple_gate_rows(const float* __restrict__ keyn, const f
 // Dilated causal conv over T rows with history [ch, 9] (oldest first), SiLU, added to gv. One thread per channel.
 extern "C" __global__ void ple_conv_seq(const float* __restrict__ gvn, const float* __restrict__ gv, float* __restrict__ hist,
                                         const void* __restrict__ w, int wtype, float* __restrict__ out, int ch, int T, int ck,
-                                        float* __restrict__ shadow)
+                                        float* __restrict__ shadow, int ck2, float* __restrict__ shadow2)
 {
     const int K = 4, DIL = 3, HL = (K - 1) * DIL;
     int c = blockIdx.x * blockDim.x + threadIdx.x;
@@ -848,6 +851,8 @@ extern "C" __global__ void ple_conv_seq(const float* __restrict__ gvn, const flo
     {
         if (shadow && t == ck)
             for (int i = 0; i < HL; ++i) shadow[(size_t) c * HL + i] = hs[i];
+        if (shadow2 && t == ck2)
+            for (int i = 0; i < HL; ++i) shadow2[(size_t) c * HL + i] = hs[i];
         float x = gvn[(size_t) t * ch + c];
         float acc = w3 * x + w0 * hs[0] + w1 * hs[3] + w2 * hs[6];
         for (int i = 0; i < HL - 1; ++i) hs[i] = hs[i + 1];
@@ -857,6 +862,8 @@ extern "C" __global__ void ple_conv_seq(const float* __restrict__ gvn, const flo
     for (int i = 0; i < HL; ++i) hist[(size_t) c * HL + i] = hs[i];
     if (shadow && ck == T)
         for (int i = 0; i < HL; ++i) shadow[(size_t) c * HL + i] = hs[i];
+    if (shadow2 && ck2 == T)
+        for (int i = 0; i < HL; ++i) shadow2[(size_t) c * HL + i] = hs[i];
 }
 // Dense f16-weight GEMM with f32 activations on CUDA cores (precision for the hyper-connection mixes, whose
 // activations lose too much when rounded to f16): y[T, out] = x[T, in] . W^T. Block 16x16 threads, 64x64 tile,
@@ -988,7 +995,8 @@ extern "C" __global__ void dense_reduce(const float* __restrict__ part, float* _
 // shuffles. Writes the raw output o; gdn_norm_rows applies the gated RMSNorm afterwards.
 extern "C" __global__ void gdn_seq2(const float* __restrict__ conv, int conv_stride, const float* __restrict__ a, const float* __restrict__ b,
                                     float* __restrict__ S, const void* __restrict__ a_log, const void* __restrict__ dt_bias, int pwtype,
-                                    float* __restrict__ oraw, int nk, int nv, int T, int ck, float* __restrict__ shadow)
+                                    float* __restrict__ oraw, int nk, int nv, int T, int ck, float* __restrict__ shadow, int ck2,
+                                    float* __restrict__ shadow2)
 {
     const int dk = 128, dv = 128;
     __shared__ float q[128], kk[128], red[8];
@@ -1001,11 +1009,15 @@ extern "C" __global__ void gdn_seq2(const float* __restrict__ conv, int conv_str
     for (int i = 0; i < 32; ++i) st[i] = Sh[(part * 32 + i) * dv + col];
     float alog = expf(ldw(a_log, pwtype, hv)), dtb = ldw(dt_bias, pwtype, hv);
     float* Shd = shadow ? shadow + (size_t) hv * dk * dv : nullptr;
+    float* Shd2 = shadow2 ? shadow2 + (size_t) hv * dk * dv : nullptr;
     for (int t = 0; t < T; ++t)
     {
         if (Shd && t == ck)
 #pragma unroll
             for (int i = 0; i < 32; ++i) Shd[(part * 32 + i) * dv + col] = st[i];
+        if (Shd2 && t == ck2)
+#pragma unroll
+            for (int i = 0; i < 32; ++i) Shd2[(part * 32 + i) * dv + col] = st[i];
         const float* cr = conv + (size_t) t * conv_stride;
         float qv = cr[hk * dk + tid], kv = cr[kd + hk * dk + tid];
         float qs = qv * qv, ks = kv * kv;
@@ -1037,6 +1049,9 @@ extern "C" __global__ void gdn_seq2(const float* __restrict__ conv, int conv_str
     if (Shd && ck == T)
 #pragma unroll
         for (int i = 0; i < 32; ++i) Shd[(part * 32 + i) * dv + col] = st[i];
+    if (Shd2 && ck2 == T)
+#pragma unroll
+        for (int i = 0; i < 32; ++i) Shd2[(part * 32 + i) * dv + col] = st[i];
 }
 // Gated RMSNorm of the GDN output per (row, head): out = o / rms(o) * w * sigmoid(z). Grid (T * nv), 128 threads.
 extern "C" __global__ void gdn_norm_rows(const float* __restrict__ oraw, const float* __restrict__ z, const void* __restrict__ norm_w, int pwtype,
