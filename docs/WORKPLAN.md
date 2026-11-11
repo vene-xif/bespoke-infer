@@ -267,6 +267,29 @@ Order (biggest first, each: roofline % before / after, identity check, KL when n
 - [-] 3.6b CPU tier serving A/B — REJECTED on VENE (slower: DDR4 shared with PCIe staging; WORKLOG) (v0g30-full, 26 GB fits beside the 51 GB store; RAM fix only for wider tiers) — after
   2.10, since misses are mostly hidden behind compute today.
 
+## Phase N: Strata parity, profile-driven (owner, 2026-11-11)
+
+Goal: parity or better with Strata (as installed on VENE) on decode AND prefill, every W1–W5 row and the depth sweep,
+on the 3.18bpw_h6_ng8 quant, at our (better) KL. Supersedes the +20 % target for now. Owner's rules for this phase:
+every lagging area is closed incrementally — profile, read what Strata does in its source, copy it or do better;
+**before rejecting a copied Strata method, prove from Strata's source and active config that ours does the same thing**
+(write the "Strata does / we do" table into the LOG entry). Every change is a ledger toggle, A/B'd interleaved, greedy
+identity or unchanged KL, confirmed on held-out cases and full W1–W5 (no overfitting to the profiled prompt).
+
+- [ ] **N.1 Baseline table.** `tools/parity_bench.sh` (the owner's `run_gsq_regime.sh` sequence: W1 p1+p2, W2 p1+p2,
+  W3 4k/8k, W4 ×2, W5 32k/64k; summarizer with STRATA-BASELINE metrics) against Strata (`gsq-base-bench.json`, the
+  owner's base-model config, installed version) and our shell (3.18); plus `depth_sweep.py` on both. Output: the gap
+  table (row, Strata, ours, ratio).
+- [ ] **N.2 Profiles.** nsys (CUDA + OS runtime + CPU sampling, `--cuda-graph-trace=graph`) of both engines at the same
+  points: decode shallow (W1 prompt), decode deep (W5 32k), prefill 8k, prefill 32k+, cached follow-up turn (W3).
+  Phase buckets: dense GEMV/GEMM, routed experts, attention/QSA, GDN, hyper-connections, head, sampling, MTP drafting,
+  expert copies / cache swaps, host gaps (GPU idle). Per token and per round; % of bandwidth for weight kernels.
+- [ ] **N.3 Gap loop.** Largest gap first: Strata-does / we-do table from source → change → A/B → re-profile. Includes
+  revisiting DMA staging (V.2) on 3.18 (smaller experts, higher hit rate) with a method-parity check against Strata's
+  copy-engine path, and re-checking the CPU-expert path's parity (L-060) before relying on its rejection.
+- [ ] **N.4 Confirm** W1–W5 + depth sweep vs Strata, interleaved, after each landed group of changes; stop at parity on
+  every row.
+
 ## Phase 3: quant kit (reusable tool) and tiers
 
 Design source: plan-so-far section F (decisions pinned 2026-11-08). The kit is a proper tool with a
