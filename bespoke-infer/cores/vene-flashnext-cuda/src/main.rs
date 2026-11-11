@@ -563,6 +563,24 @@ fn main() -> Result<()> {
             let same_ck = ea == eb;
             let same_l = la.len() == lb.len() && la.iter().zip(&lb).all(|(x, y)| x.to_bits() == y.to_bits());
             let diff_bytes = ea.iter().zip(&eb).filter(|(x, y)| x != y).count();
+            // Which sections differ (layout: u64 pos, u64 count, then (u64 len, bytes) per section: state, then k, v, raw
+            // keys, block keys per layer).
+            {
+                let rd = |o: usize| u64::from_le_bytes(ea[o..o + 8].try_into().unwrap()) as usize;
+                let nsec = rd(8);
+                let mut o = 16;
+                for si in 0..nsec {
+                    let n = rd(o);
+                    o += 8;
+                    let d = ea[o..o + n].iter().zip(&eb[o..o + n]).filter(|(x, y)| x != y).count();
+                    if d > 0 {
+                        let first = ea[o..o + n].iter().zip(&eb[o..o + n]).position(|(x, y)| x != y).unwrap();
+                        let name = if si == 0 { "state".to_string() } else { format!("layer {} {}", (si - 1) / 4, ["k", "v", "raw keys", "block keys"][(si - 1) % 4]) };
+                        println!("  section {si} ({name}): {d} of {n} bytes differ, first at +{first}");
+                    }
+                    o += n;
+                }
+            }
             println!("{case}: checkpoint at {at} of {}: identical checkpoint {same_ck} ({} bytes, {diff_bytes} differ), identical last logits {same_l}; one pass {:.0} ms",
                      toks.len(), ea.len(), tb * 1e3);
             anyhow::ensure!(same_ck && same_l, "mid-pass checkpoint differs from the segmented one");
