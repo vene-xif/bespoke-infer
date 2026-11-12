@@ -209,6 +209,7 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
         let mut sfx = crate::lookup::SuffixDrafter::new(3, 32);
         let mut pol = crate::lookup::DraftPolicy::default();
         let mut lookup_rounds = 0usize;
+        let (mut lk_props, mut lk_len) = (0usize, 0usize);
         if lookup_on {
             sfx.append(&job.prompt);
         }
@@ -228,6 +229,10 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
             }
             let ts = std::time::Instant::now();
             let (lk, lm) = if lookup_on { (sfx.propose(lmax), sfx.last_match()) } else { (vec![], 0) };
+            if !lk.is_empty() {
+                lk_props += 1;
+                lk_len += lk.len();
+            }
             let use_l = pol.choose(k, lk.len(), lm);
             let acc0 = accepted;
             if spec_sample {
@@ -379,7 +384,7 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
         }
         eprintln!("spec: {rounds} rounds, {drafted} drafts, {accepted} accepted ({:.2} tokens per round){}",
                   generated.len() as f64 / rounds.max(1) as f64,
-                  if lookup_on { format!("; {lookup_rounds} lookup rounds") } else { String::new() });
+                  if lookup_on { format!("; {lookup_rounds} lookup rounds of {lk_props} proposals (mean {:.1} tokens)", lk_len as f64 / lk_props.max(1) as f64) } else { String::new() });
         n_drafted = drafted;
         n_accepted = accepted;
     }
