@@ -1181,3 +1181,11 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   per-output mma order. **Result (`sim/g3`):** logits byte-identical (code_4097, natural_4097); 32k 22.9 / 23.2 vs
   23.0 / 22.3 s, 64k 40.0 / 40.2 vs 37.9 / 38.1 s — no gain (slower at 64k). The decode is not the GEMMs' limit at
   these shapes either (with L-074: neither the tensor pipe nor the decode); ncu next.
+
+## L-079 · Prompt-cache RAM 24 GiB (Strata keeps 40 GiB) — REJECTED, 8 GiB kept
+- **Why:** with 8 GiB, the W5 / depth-sweep 32k–64k checkpoints (1.2–2.3 GB each) spill to disk and resuming them takes
+  1.35–1.8 s vs Strata's ~0.8 s.
+- **Result (`sim/arena`, W5 code-1 32k then 64k, interleaved ×2):** 32k prefill 20.9 / 21.0 s (8 GiB) vs 22.4 / 21.9 s
+  (24 GiB), 64k (resumed 16k) 37.7 / 37.3 vs 37.4 / 37.1 s. The page-locked arena leaves less page cache for the
+  n-gram rows (available 68 → 51 GB), so fresh prompts read more of them from disk. Reopen with a cheaper resume from
+  disk (pinned bounce reads) or the n-gram table in a dedicated RAM cache.
