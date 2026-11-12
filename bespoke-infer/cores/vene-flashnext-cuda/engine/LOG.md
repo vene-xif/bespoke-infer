@@ -1205,3 +1205,32 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   interleaved ×2: v2 23.3 / 37.9 s and 21.6 / 38.7 s; v3 23.0 / 40.4 s and 23.0 / 40.6 s. No gain at 32k, +5 % at
   64k (the prep pass is an extra full read / write of the gate inputs). Kept opt-in. Strata's tensor-core chunked scan
   (0.50 vs our 1.81 s per 32k) is the method to copy instead; reopen as that.
+
+## L-081 · Prefill EXL3 GEMM: cp.async double-buffered activation slabs — KEPT (neutral, identical)
+- **Why (ncu, `exl3_gemm2`, 1k-token chunk):** 56.8 % SM, 9.6 % DRAM, issue busy 36 %, 0.77 eligible of 4.82 active
+  warps, 12.4 cycles per issue; top stall long scoreboard (4.45 per issue), the synchronous slab load before each
+  barrier. Built: the next 64-k slab streams in by cp.async while this one is used (sX 2 × 64 rows, 18 KB).
+- **Result (`sim/slab`):** prefill logits bit-identical (code_4097, natural_4097). W5 code-1 32k 23.1 / 21.6 s, 64k
+  (16k resumed) 38.4 / 38.8 s vs the same build's predecessor 23.3 / 21.6 and 37.9 / 38.7 (sim/gdn3 base arm): no
+  end-to-end change above the ±4 % run-to-run spread. Kept (identical, never slower); the stall moved, the kernel
+  stays latency-bound on the trellis decode + shuffles. A kernel-time comparison (nsys) is needed for the next GEMM
+  step, end-to-end prefill is too noisy for single-kernel changes.
+
+## L-082 · `exl3_gemm2_lb8`: 64 registers, 8 blocks / SM (BESPOKE_PF_G2LB=1) — REJECTED (opt-in)
+- **Why:** 72 registers → 7 blocks of 128 threads per SM: a 1k-token chunk's 640 blocks over 82 × 7 = 574 slots run
+  as 1.1 waves. `__launch_bounds__(128, 8)`: 64 registers, 48 B of spills.
+- **Result (`sim/slab`, interleaved with L-081):** identical logits; 32k 22.0 / 22.1 s, 64k 39.2 / 39.3 s vs 23.1 /
+  21.6 and 38.4 / 38.8: no gain (the spills and the tail cancel). Reopen with a re-tiled kernel that fits 64
+  registers without spilling.
+
+## L-083 · Verify attention batched over the draft rows (attention_rows_core) — ADOPTED (default on)
+- **Why:** the verify step ran the whole decode attention once per row (prep, indexer, block scores, selection,
+  GQA partials, merge: ~6 launches a row, grids of nkv × chunks, a fraction of the 82 SMs). Strata's decode
+  attention is 0.38 s per 512 tokens at 8k vs our 1.07 s.
+- **What:** the same kernels with the row as an extra grid dimension (`*_r` wrappers over shared `__device__`
+  bodies: per-row pointers and scalars, identical arithmetic); the indexer stays per row (a block completing at row r
+  reads the raw keys of earlier rows). Falls back to the per-row loop when the rows straddle the QSA budget or a
+  non-default attention kernel is selected. BESPOKE_ATTN_ROWS=0 restores the loop.
+- **Result (`sim/slab`, greedy gpu-spec-eval, k 4 / pmin 0.7, interleaved ×2):** speculative output identical to
+  plain decoding in all 28 runs; 1k prompts (dense) 14.93 vs 15.16 ms/token (−1.5 %), 4k prompts (QSA) 12.20 vs
+  12.54 (−2.7 %; verify 35.5 vs 36.8 ms per round). The gain grows with depth (more QSA work per row).

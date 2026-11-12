@@ -1079,3 +1079,16 @@ Entry template:
   exl3_gemm3 shared-decode prefill GEMM (BESPOKE_PF_GEMM3=1). Next: results of gdnrows / samp; push + test gemm3
   (KL identity + 32k speed); raise BESPOKE_PCACHE_RAM_MB (big checkpoint imports spill to disk: 1.35–1.8 s vs Strata
   0.8 s); batch verify attention over rows; ncu on prefill GEMMs.
+
+## N.3g · Device candidates, GDN v3, prefill GEMM latency, verify attention over rows · 2026-11-12 night
+- ncu on the prefill GEMMs: `exl3_gemm2` latency-bound (long scoreboard on the slab load, 72 registers → 7 blocks
+  per SM, 1.1 waves for a 1k chunk); `exl3_gemm2_grouped_gu` 75 % SM, 53 % occupancy.
+- L-080 device sampling candidates ADOPTED (sampled W1 +0.9 %, W2 +1.4 %, never worse). L-084 GDN v3 REJECTED
+  (identical, +5 % at 64k). L-081 cp.async slabs kept (identical, neutral end to end), L-082 64-register GEMM
+  REJECTED (neutral). L-083 verify attention over rows ADOPTED (identical; −1.5 % at 1k, −2.7 % at 4k).
+- End-to-end 32k prefill varies ±4 % run to run (21.6–23.3 s on the same build): single-kernel prefill changes
+  need nsys kernel time, not wall time.
+- Built and queued (`sim/gdnc`): our tensor-core chunked GDN scan (BESPOKE_PF_GDNC=1, L-085): Strata's method (WY
+  form, 32-token chunks, state in mma accumulators, one block per value head), own numerics (bf16 hi / lo split
+  products instead of Strata's power-of-two-scaled f16 split). Test: logits diff vs gdn_seq2, KL on 12 cases, 32k /
+  64k speed.
