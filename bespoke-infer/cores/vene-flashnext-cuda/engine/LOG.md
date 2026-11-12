@@ -1092,3 +1092,26 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   (−9.1 % vs the server)**, k3p5 + DHEAD 15.50, k4p7 + DHEAD 14.44. Verify 29.0 → 27.1 ms per round (fewer rows on
   average: fewer distinct experts), 2.24 → 2.33 tokens per round. Spec output identical to plain decoding in all runs.
 - **Verdict:** ADOPTED: BESPOKE_SPEC_K default 4, BESPOKE_SPEC_PMIN default 0.7 (server and core).
+
+## L-069 · In-prompt checkpoints every 16,384 fresh tokens (BESPOKE_PCACHE_EVERY) — ADOPTED
+- **Strata parity:** `--prompt-cache-every 16384` (default): its W5 64k cases resumed 16,384 cached tokens, its 60k
+  depth case 49,152; ours resumed only at turn starts.
+- **Built:** passes end at 16,384-token boundaries of the read (prefill is pass-length independent, L-064) and the
+  state is snapshotted there (snapshot slots 4 → 8, BESPOKE_SNAPS); exported checkpoints carry the earlier states in
+  a trailer (KV once: a prefix of the checkpoint's); the prompt cache keeps each entry's points and resumes at the
+  largest one inside a shared prefix (`import_checkpoint_at`; unit test).
+- **Result (`sim/ckin`, W5 code-1 32k then its 64k variant, greedy 48 tokens):** the 64k prompt resumes 16,384 tokens
+  (`cache_n` 16384) and its output is identical to a run without in-prompt checkpoints (md5 a5c3f1189d); 64k prompt
+  time 51.1 → 40.8 s (−20 %); 32k unchanged (21.7–21.9 s).
+- **Verdict:** ADOPTED (default on). The live path resumes at the snapshot without the prompt cache as well.
+
+## L-070 · Shared expert launched before the routing round trip (BESPOKE_PF_SHARED_EARLY) — REJECTED
+- **Why:** the prefill MoE's host planning per layer (routing DtoH → grouping → 5 MiB metadata upload, ~7 ms per
+  layer per 16k pass) leaves the GPU idle; the shared expert does not depend on the routing.
+- **Result (`sim/ckin`):** 32k prefill 21.80 vs 21.85 s (default) — no gain (the GPU work it moves is too small, or
+  the planning is not the critical path any more). Removed from consideration; code kept opt-in.
+
+## L-071 · Next pass's n-gram rows warmed during the current pass (BESPOKE_PF_WARM) — default on, unmeasured
+- **Why:** the 32k profile showed ~1.2 s of GPU idle between passes while 16k tokens' n-gram rows were read (random
+  NVMe reads). **Test so far invalid:** the ckin arms repeat the same prompts, so the rows were page-cache hot after
+  the first arm (on 21.85 / nowarm 21.77–21.86 s at 32k). Needs prompts with cold rows (distinct W5 cases per arm).
