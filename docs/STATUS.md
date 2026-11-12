@@ -18,19 +18,16 @@
   (L-065: fresh ~6.5k prompt −0.3 to −0.8 s, cached turn −10 to −40 ms). Open: cold first prefill after load 7.8 s.
 
 - **Strata parity (Phase N, 2026-11-12):** baseline gap table, profiles of both engines, and a gap loop (WORKLOG "N.1"
-  – "N.3", cuda LOG L-066 – L-076). Adopted: checkpoints every 16k prompt tokens (W5 64k −29 % wall time per case),
-  n-gram warming between prefill passes (~1.15 s per extra 16k pass on cold rows), QSA block scores on tensor cores
-  (prefill −5 % at 32k, −8 % at 64k), Strata's draft settings k = 4 / cut 0.70 (greedy −9 % per token; the sampled
-  path's cut now starts at the first draft — A/B running), 24 GiB prompt cache. Rejected with method parity checked:
-  pinned draft experts, DMA staging, CPU share on EXL3 (0.55 ms per expert vs Strata's 0.085 on IQ), f16 GEMM
-  accumulation, shared-expert-early, verify GDN rows (not bit-identical). Now (vs best Strata run): decode ~0.62–0.78,
-  fresh-prompt prefill 0.66–0.82, summed prompt time at 16k–60k 1.39–1.51×. In test: shared-decode prefill GEMM v3,
-  two-phase draft picks.
-- **Size-parity quant (2026-11-11, WORKLOG "3.0"):** turboderp EXL3 3.18 bpw, 54.5 GB vs IQ3_S 54.8 GB (no n-gram).
-  KL (owner's top-64) 0.0948 vs IQ3_S 0.1428 vs our 3.68's 0.0714. Greedy decode −5 % ms/token vs 3.68; W1 decode
-  67.6 vs 61.7 t/s, prefill 1,490 both. Strata W1: ~89 decode. **Owner decision 2026-11-11: switched to 3.18** (shell default, verify_ab, run_*_forward, fetch_quant; 3.68 via
-  `configs/shell-vene-368.toml`). Open: the placement simulator's `sim-params.json` was fitted on 3.68 (2.36 MiB slots) —
-  refit before using it for 3.18 decisions.
+  – "N.3g", cuda LOG L-066 – L-086). Adopted: checkpoints every 16k prompt tokens (W5 64k −29 % wall time per case),
+  n-gram warming between prefill passes, QSA block scores on tensor cores (prefill −5 % at 32k, −8 % at 64k),
+  Strata's draft settings k = 4 / cut 0.70 from the first draft (greedy −9 %, sampled W1 +3.5 %), two-phase draft
+  picks (−1.2 %), device sampling candidates (+1 %), verify attention batched over rows (−1.5 % at 1k, −2.7 % at 4k,
+  identical), **our tensor-core chunked GDN prefill scan** (GDN kernel time −60 %, 32k prefill −5.6 %, KL equal).
+  Rejected with method parity checked: pinned draft experts, DMA staging, CPU share on EXL3 (0.55 ms per expert vs
+  Strata's 0.085 on IQ), f16 GEMM accumulation, shared-expert-early, verify GDN rows (not bit-identical), GEMM v3,
+  64-register GEMM, GDN v3, 24 GiB prompt cache. Last full bench (before L-080..L-085): decode ~0.62–0.78 of Strata,
+  fresh-prompt prefill 0.66–0.82, summed prompt time at 16k–60k 1.39–1.51×. In test: int4 draft heads (drafting
+  1.1–1.9 ms per call vs Strata's 0.6; the EXL3 head GEMV alone is 0.64 ms). Full parity re-run after that.
 
 - **Step 2 done (2026-11-09): GPU hardware counters (ncu) work on VENE without sudo** (owner approved the reboot).
 - **Step 1 done (2026-11-09): expert-placement simulator** (`bespoke-infer/tools/placement_sim.py`). Replays routing
