@@ -42,6 +42,10 @@ def rows_of(d):
                 R[f"W3 {b} +{x['delta_req']} turn (new tok/s)"] = x["new_tok_s"]
     w4 = [r for r in jf(f"{d}/w4.json")]
     R["W4 decode (median)"] = med([r["decode_tok_s"] for r in w4]); R["W4 prefill (median)"] = med([r["prompt_tok_s"] for r in w4])
+    # Prompt time per request (lower is better): the rate misleads when the engines reuse different prefixes.
+    for ps in (1, 2):
+        R[f"W4 p{ps} prompt ms (median, lower=better)"] = med([1e3 * r["prompt_tokens"] / r["prompt_tok_s"] for r in w4
+                                                              if r.get("pass") == ps and r.get("prompt_tok_s")])
     for dp in ("32k", "64k"):
         w5 = [r for r in jf(f"{d}/w5-{dp}.json") if not r.get("warmup")]
         if w5:
