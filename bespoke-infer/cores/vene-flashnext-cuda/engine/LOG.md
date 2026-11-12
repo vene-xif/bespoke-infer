@@ -1281,3 +1281,12 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   more to occupancy than they gain. Default: the dense kernel only (BESPOKE_PF_G2SW=0 off, =all also the grouped).
 - Note: L-081's double-buffered slab (18.4 KB) already cut residency from 7 to 5 blocks per SM; a smaller slab
   padding or dynamic shared memory sized by the tensor's KA would recover occupancy for both.
+
+## L-088 · n-gram rows warmed at pass start, gathered at the PLE layer — REJECTED (reverted)
+- **Why:** the pass's n-gram rows are first needed at layer 2 (`ple_layer_ids` [2]); the eager gather at pass start
+  (cold NVMe reads, ~1.2 s per 16k pass) stalls the GPU. Warm them in background threads at pass start, gather at
+  the PLE layer, so the reads overlap the embedding upload, the pool setup and layers 0–1.
+- **Result (`sim/nglazy`, W5 code-1, page cache of the n-gram file dropped before each run, interleaved ×2):** 32k
+  21.61 / 21.88 s (eager) vs 21.70 / 21.68 (lazy); 64k 35.1 / 37.1 vs 36.7 / 37.2. Neutral: layers 0–1 are too short
+  to hide the reads. Reverted. The remaining lever is a smaller first pass (warm the rest during it) or an n-gram RAM
+  cache.
