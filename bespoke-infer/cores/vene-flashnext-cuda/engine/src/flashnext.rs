@@ -3262,9 +3262,6 @@ impl<'a> Engine<'a> {
             let cfg = LaunchConfig { grid_dim: (blocks, nq as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
             unsafe { b.launch(cfg)? };
         }
-        // The temporaries' stream-ordered frees go on this stream before its last event (else a graph capture
-        // ends with unjoined work on it).
-        drop((lg, idx, wts, pidx, prec));
         self.pf_copy_ev = Some(cs.record_event(None)?);
         Ok(())
     }
