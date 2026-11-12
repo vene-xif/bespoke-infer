@@ -906,3 +906,36 @@ Entry template:
   `run_ref_forward.sh` (`MODEL=` overrides), `fetch_quant.sh` (`BRANCH=`, file list from the HF API, skips the 8-bit
   n-gram file); 3.68 stays runnable through `configs/shell-vene-368.toml`. Engine SPEC v2 (bundle), DESIGN, HANDOFF.
   Open: refit `sim-params.json` on 3.18 before using the simulator.
+
+## N.1 · Strata parity baseline: gap table · 2026-11-12
+- Tools: `tools/parity_bench.sh` (the owner's `run_gsq_regime.sh` W1–W5 sequence + depth sweep), `parity_run.sh`
+  (one engine at a time; Strata from `backends-ab/gsq-base-bench.json`, 0.1.56), `parity_summary.py`. Results
+  `/mnt/barbara/bespoke/parity/{strata-1111,bespoke-1111,bespoke-1112}`; owner's Nov 6 run `backends-ab/gsq-run-1`.
+- Strata today vs Nov 6: decode equal (W1 98.7 vs 97.9); prefill ~20 % lower on W1–W3 / W5 (W1 985 vs 1,261). Its
+  PLE read probe said 7,807 rows/s today vs 18,245 then (same disk); cause not established. Strata's own log also
+  shows its prefill rate depends on history: W1 prompts ~1,000 t/s, but W3 8k turn 0 2,010 t/s and a 33k prompt
+  2,104 t/s in the same session. **Target per row = the better of the two Strata runs.**
+- Gap table (ours = bespoke-1112, 3.18 quant; ratio = ours / best Strata):
+
+  | row | best Strata | ours | ratio |
+  |---|---|---|---|
+  | W1 decode / prefill | 98.7 / 1,261 | 68.2 / 1,513 | 0.69 / 1.20 |
+  | W2 decode median / prefill | 88.2 / 1,287 | 64.6 / 1,490 | 0.73 / 1.16 |
+  | W3 4k turn 0 / +64 / +182 / +512 / +1024 / +2048 | 1,128 / 95 / 271 / 478 / 673 / 865 | 1,527 / 138 / 247 / 460 / 692 / 1,069 | 1.35 / 1.44 / 0.91 / 0.96 / 1.03 / 1.24 |
+  | W3 8k turn 0 / +64 / +182 / +512 / +1024 / +2048 | 2,060 / 184 / 265 / 443 / 661 / 839 | 1,572 / 176 / 234 / 426 / 578 / 978 | 0.76 / 0.96 / 0.88 / 0.96 / 0.88 / 1.17 |
+  | W4 decode median | 82.0 | 65.1 | 0.79 |
+  | W4 prompt time p1 / p2 (ms, lower better) | 647 / 98 | 476 / 126 | better / 1.28× slower |
+  | W5 32k prefill / decode | 1,951 / 98.7 | 1,298 / 60.3 | 0.67 / 0.61 |
+  | W5 64k prefill / decode | 2,043 / 89.9 | 1,196 / 58.8 | 0.59 / 0.65 |
+  | depth single 8k / 16k / 32k / 60k prefill | 1,343 / 1,138 / 1,135 / 1,898 | 1,429 / 1,493 / 1,386 / 1,258 | 1.06 / 1.31 / 1.22 / 0.66 |
+  | depth single decode (8k–60k) | 83–96 | 60–61 | ~0.65 |
+  | depth append 8k / 32k prefill | 766 / 784 | 749 / 656 | 0.98 / 0.84 |
+
+  W4's prefill *rate* (ours 0.36×) is an accounting artifact: our cache reused a ~200-token prefix and the rate
+  counts only the 37–71 new tokens; by prompt time ours is faster on pass 1. Summary now has time rows for W4.
+- **Gaps:** decode everywhere (0.61–0.79); prefill at depth (W5, 60k: 0.59–0.67), W3 8k turn 0 (0.76), mid-size appends
+  at 8k / 32k (0.84–0.96), the 7-token cached turn (1.28× slower).
+- **Bug seen:** in bespoke-1111, 3 jobs failed with `CUDA_ERROR_OUT_OF_MEMORY` at job start right after a large job
+  (W5 32k case 6, W5 64k case 5, a depth-sweep append); not reproduced in an isolated W5 32k run nor in bespoke-1112
+  (now with `RUST_LIB_BACKTRACE=1` in the shell configs to catch the site). Free VRAM before prefill passes is
+  ~520–550 MiB. Open.

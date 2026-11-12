@@ -276,7 +276,7 @@ every lagging area is closed incrementally — profile, read what Strata does in
 (write the "Strata does / we do" table into the LOG entry). Every change is a ledger toggle, A/B'd interleaved, greedy
 identity or unchanged KL, confirmed on held-out cases and full W1–W5 (no overfitting to the profiled prompt).
 
-- [ ] **N.1 Baseline table.** `tools/parity_bench.sh` (the owner's `run_gsq_regime.sh` sequence: W1 p1+p2, W2 p1+p2,
+- [x] **N.1 Baseline table** (done 2026-11-12, WORKLOG "N.1": decode 0.61–0.79 everywhere; prefill behind at depth / W3 8k / mid appends / 7-token turn, ahead elsewhere; intermittent OOM open). `tools/parity_bench.sh` (the owner's `run_gsq_regime.sh` sequence: W1 p1+p2, W2 p1+p2,
   W3 4k/8k, W4 ×2, W5 32k/64k; summarizer with STRATA-BASELINE metrics) against Strata (`gsq-base-bench.json`, the
   owner's base-model config, installed version) and our shell (3.18); plus `depth_sweep.py` on both. Output: the gap
   table (row, Strata, ours, ratio).
