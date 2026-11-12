@@ -4292,20 +4292,23 @@ extern "C" __global__ void topk32_part(const float* __restrict__ logits, int n, 
     __shared__ int si[1024];
     int G = gridDim.x, b = blockIdx.x, t = threadIdx.x;
     int c0 = (int) ((long long) n * b / G), c1 = (int) ((long long) n * (b + 1) / G);
-    float v[4] = {-FLT_MAX, -FLT_MAX, -FLT_MAX, -FLT_MAX};
-    int id[4] = {0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff};
+    // Each thread keeps its top kq = 1024 / blockDim.x (4 at 256 threads for draft picks, 8 at 128 for sampling candidates).
+    const int kq = 1024 / blockDim.x;
+    float v[8];
+    int id[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) { v[j] = -FLT_MAX; id[j] = 0x7fffffff; }
     for (int i = c0 + t; i < c1; i += blockDim.x)
     {
         float x = logits[i];
-        if (x > v[3])
+        if (x > v[kq - 1])
         {
-            int j = 3;
+            int j = kq - 1;
             while (j > 0 && x > v[j - 1]) { v[j] = v[j - 1]; id[j] = id[j - 1]; --j; }
             v[j] = x; id[j] = i;
         }
     }
-#pragma unroll
-    for (int j = 0; j < 4; ++j) { sv[t * 4 + j] = v[j]; si[t * 4 + j] = id[j]; }
+    for (int j = 0; j < kq; ++j) { sv[t * kq + j] = v[j]; si[t * kq + j] = id[j]; }
     __syncthreads();
     bitonic_desc(sv, si, 1024);
     if (t < 32) { cv[b * 32 + t] = sv[t]; ci[b * 32 + t] = si[t]; }

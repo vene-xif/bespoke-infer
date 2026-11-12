@@ -1292,6 +1292,13 @@ impl bespoke_serve::Backend for GpuBackend<'_> {
         }
         Ok(Some(self.eng.mtp_draft_topk(prev, offset)?))
     }
+    fn verify_cands(&mut self, toks: &[u32]) -> Result<Option<Vec<Vec<(u32, f32)>>>> {
+        self.eng.cands_mode = true;
+        let r = self.verify(toks);
+        self.eng.cands_mode = false;
+        r?;
+        Ok(Some(std::mem::take(&mut self.eng.last_cands)))
+    }
     fn verify(&mut self, toks: &[u32]) -> Result<Vec<Vec<f32>>> {
         let start = self.toks.len();
         self.toks.extend_from_slice(toks);

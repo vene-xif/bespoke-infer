@@ -126,6 +126,11 @@ pub trait Backend {
     fn verify(&mut self, toks: &[u32]) -> anyhow::Result<Vec<Vec<f32>>> {
         toks.iter().map(|&t| self.step(t)).collect()
     }
+    /// As `verify`, returning each row's top-32 (token, logit) pairs, descending, instead of the full logits (sampling
+    /// candidates computed on the device, N.3); None: unsupported (the caller falls back to `verify`).
+    fn verify_cands(&mut self, _toks: &[u32]) -> anyhow::Result<Option<Vec<Vec<(u32, f32)>>>> {
+        Ok(None)
+    }
     /// Keep only the first `keep` tokens of the last `verify`.
     fn accept(&mut self, _keep: usize) -> anyhow::Result<()> {
         Ok(())

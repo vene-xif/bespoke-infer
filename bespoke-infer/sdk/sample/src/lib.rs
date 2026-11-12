@@ -141,6 +141,32 @@ pub fn dist(logits: &[f32], p: &SamplerParams, history: &[u32]) -> Vec<(u32, f64
     filtered(&l, p)
 }
 
+/// Whether a row's top-32 logits determine `dist` exactly for these parameters (device-side sampling candidates, N.3):
+/// temperature > 0, 1 <= top_k and top_k + the negative logit biases <= 32 (a negative bias can only push a token out
+/// of the top-k), no positive bias, no penalties.
+pub fn cands_exact(p: &SamplerParams) -> bool {
+    p.temperature > 0.0
+        && p.top_k >= 1
+        && p.top_k + p.logit_bias.len() <= 32
+        && p.logit_bias.iter().all(|&(_, b)| b <= 0.0)
+        && p.presence_penalty == 0.0
+        && p.frequency_penalty == 0.0
+        && p.repetition_penalty == 1.0
+}
+
+/// `dist` from a row's top-32 (token, logit) candidates (valid when `cands_exact`): the logit biases applied to the
+/// candidates, then the same top-k / temperature / top-p / min-p chain.
+pub fn dist_cands(cands: &[(u32, f32)], p: &SamplerParams) -> Vec<(u32, f64)> {
+    if p.logit_bias.is_empty() {
+        return dist_from_cands(cands, p);
+    }
+    let c: Vec<(u32, f32)> = cands
+        .iter()
+        .map(|&(t, v)| (t, v + p.logit_bias.iter().filter(|&&(bt, _)| bt == t).map(|&(_, b)| b).sum::<f32>()))
+        .collect();
+    dist_from_cands(&c, p)
+}
+
 /// The same chain over a candidate list (a draft's top-k logits; no penalties).
 pub fn dist_from_cands(cands: &[(u32, f32)], p: &SamplerParams) -> Vec<(u32, f64)> {
     let mut c = cands.to_vec();
@@ -270,6 +296,37 @@ mod top_k_tests {
                 idx.truncate(k);
                 assert_eq!(top_k_ids(&l, k), idx, "n {n} k {k}");
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod cands_tests {
+    use super::*;
+
+    #[test]
+    fn top32_candidates_give_the_full_distribution() {
+        let mut s = 0x2545_f491u32;
+        let mut rnd = || {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            (s % 10_000) as f32 / 1000.0
+        };
+        for case in 0..20 {
+            let logits: Vec<f32> = (0..5000).map(|_| rnd()).collect();
+            let mut p = SamplerParams { temperature: 1.0, top_k: 20, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0,
+                                        frequency_penalty: 0.0, repetition_penalty: 1.0, penalty_last_n: 0, seed: 7,
+                                        logit_bias: vec![] };
+            // The owner's W1 bias: two tokens pushed down by 100 (here: the current top two on odd cases).
+            let mut order: Vec<u32> = (0..logits.len() as u32).collect();
+            order.sort_by(|&a, &b| logits[b as usize].partial_cmp(&logits[a as usize]).unwrap().then(a.cmp(&b)));
+            if case % 2 == 1 {
+                p.logit_bias = vec![(order[0], -100.0), (order[1], -100.0)];
+            }
+            assert!(cands_exact(&p));
+            let cands: Vec<(u32, f32)> = order[..32].iter().map(|&t| (t, logits[t as usize])).collect();
+            assert_eq!(dist(&logits, &p, &[]), dist_cands(&cands, &p), "case {case}");
         }
     }
 }

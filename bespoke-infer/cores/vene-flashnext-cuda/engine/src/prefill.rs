@@ -768,7 +768,12 @@ impl<'a> Engine<'a> {
         self.spec_toks = tokens.to_vec();
         s.synchronize()?;
         let hz3 = std::time::Instant::now();
-        let lg = s.clone_dtoh(&self.logits_m_dev.slice(0..t * c.vocab_size))?;
+        let lg = if self.cands_mode {
+            self.last_cands = self.topk_rows(&self.logits_m_dev, t)?;
+            vec![]
+        } else {
+            s.clone_dtoh(&self.logits_m_dev.slice(0..t * c.vocab_size))?
+        };
         let hz4 = std::time::Instant::now();
         if std::env::var("BESPOKE_HOST_TIME").is_ok() {
             use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -785,6 +790,9 @@ impl<'a> Engine<'a> {
         self.route_rows = tokens.len();
         self.cache_update_main()?;
         self.route_rows = 1;
+        if self.cands_mode {
+            return Ok(vec![vec![]; t]);
+        }
         Ok(lg.chunks(c.vocab_size).map(|r| r.to_vec()).collect())
     }
 

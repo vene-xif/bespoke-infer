@@ -846,6 +846,10 @@ pub struct Engine<'a> {
     /// (BESPOKE_PICK2=1: two-phase pick kernels, only the one the caller reads).
     graphs_mtp: [Option<cudarc::driver::CudaGraph>; 6],
     pub(crate) mtp_mode: usize,
+    /// Sampling candidates instead of full logits (BESPOKE_CANDS, N.3): step / step_multi2 put each row's top-32
+    /// (id, logit) here and return empty logit rows.
+    pub cands_mode: bool,
+    pub last_cands: Vec<Vec<(u32, f32)>>,
     mtp_pick_i: CudaSlice<i32>,
     mtp_pick_f: CudaSlice<f32>,
     mtp_tk_ids: CudaSlice<i32>,
@@ -1825,6 +1829,8 @@ impl<'a> Engine<'a> {
             graphs: [None, None],
             graphs_mtp: std::array::from_fn(|_| None),
             mtp_mode: 0,
+            cands_mode: false,
+            last_cands: vec![],
             mtp_pick_i: s.alloc_zeros::<i32>(1)?,
             mtp_pick_f: s.alloc_zeros::<f32>(1)?,
             mtp_tk_ids: s.alloc_zeros::<i32>(32)?,
@@ -2361,7 +2367,12 @@ impl<'a> Engine<'a> {
             self.step_body()?;
         }
         self.pos += 1;
-        let out = s.clone_dtoh(&self.logits_dev)?;
+        let out = if self.cands_mode {
+            self.last_cands = self.topk_rows(&self.logits_dev, 1)?;
+            vec![]
+        } else {
+            s.clone_dtoh(&self.logits_dev)?
+        };
         self.mark("head")?;
         self.cache_update_main()?;
         self.mark("cache_update")?;
@@ -2691,6 +2702,32 @@ impl<'a> Engine<'a> {
             }
         }
         Ok(ids.into_iter().zip(vals).filter(|(i, _)| *i >= 0 && *i != 0x7fffffff).map(|(i, v)| (self.dmap(i) as u32, v)).collect())
+    }
+
+    /// Each of `t` logit rows' top-32 (id, logit), descending (ties: lower id): two-phase kernels with 8 candidates per
+    /// thread, then 32 ids + logits per row copied to the host instead of the whole vocabulary.
+    pub(crate) fn topk_rows(&self, lg: &CudaSlice<f32>, t: usize) -> Result<Vec<Vec<(u32, f32)>>> {
+        let s = self.gpu.stream.clone();
+        let v = self.cfg.vocab_size;
+        const G: usize = 64;
+        let (mut ids, mut vals) = (tmp::<i32>(&s, t * 32)?, tmp::<f32>(&s, t * 32)?);
+        let (mut cv, mut ci) = (tmp::<f32>(&s, G * 32)?, tmp::<i32>(&s, G * 32)?);
+        let (n, m) = (v as i32, (G * 32) as i32);
+        for r in 0..t {
+            let row = lg.slice(r * v..(r + 1) * v);
+            let mut b = s.launch_builder(&self.k.topk32_part);
+            b.arg(&row).arg(&n).arg(&mut cv).arg(&mut ci);
+            unsafe { b.launch(grid(G, 128, 0))? };
+            let mut oi = ids.slice_mut(r * 32..(r + 1) * 32);
+            let mut ov = vals.slice_mut(r * 32..(r + 1) * 32);
+            let mut b = s.launch_builder(&self.k.topk32_merge);
+            b.arg(&cv).arg(&ci).arg(&m).arg(&mut oi).arg(&mut ov);
+            unsafe { b.launch(grid(1, 1024, 0))? };
+        }
+        let (ih, vh) = (s.clone_dtoh(&ids)?, s.clone_dtoh(&vals)?);
+        Ok((0..t)
+            .map(|r| (0..32).filter(|&j| ih[r * 32 + j] >= 0 && ih[r * 32 + j] != 0x7fffffff).map(|j| (ih[r * 32 + j] as u32, vh[r * 32 + j])).collect())
+            .collect())
     }
 
     /// Two-phase draft picks computing only the pick the caller reads (cuda LOG L-077; default on, BESPOKE_PICK2=0 off).

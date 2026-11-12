@@ -205,6 +205,7 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
         // Prompt-lookup drafts (BESPOKE_LOOKUP=1, WORKPLAN N.3c): a lookup window replaces the MTP's when the policy
         // expects more tokens per ms from it; up to BESPOKE_LOOKUP_MAX drafts (verify windows hold 8 rows).
         let lookup_on = std::env::var("BESPOKE_LOOKUP").as_deref() == Ok("1");
+        let cands_ok = std::env::var("BESPOKE_CANDS").as_deref() != Ok("0") && crate::sampler::cands_exact(&job.params);
         let lmax: usize = std::env::var("BESPOKE_LOOKUP_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(7).min(7);
         let mut sfx = crate::lookup::SuffixDrafter::new(3, 32);
         let mut pol = crate::lookup::DraftPolicy::default();
@@ -271,7 +272,13 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
                 }
                 let mut rows = vec![tok];
                 rows.extend(&drafts);
-                let mut ls = backend.verify(&rows)?;
+                // Sampling candidates on the device when they determine the distribution exactly (BESPOKE_CANDS=0: off):
+                // 32 (token, logit) pairs per row instead of the whole vocabulary.
+                let use_c = cands_ok && cons.is_none();
+                let (mut ls, cs) = match if use_c { backend.verify_cands(&rows)? } else { None } {
+                    Some(c) => (vec![vec![]; rows.len()], Some(c)),
+                    None => (backend.verify(&rows)?, None),
+                };
                 rounds += 1;
                 drafted += drafts.len();
                 let mut keep = 1;
@@ -282,7 +289,10 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
                     if let Some(c) = cons.as_mut() {
                         c.mask(&mut ls[j])?;
                     }
-                    let pd = crate::sampler::dist(&ls[j], &job.params, &generated);
+                    let pd = match &cs {
+                        Some(c) => crate::sampler::dist_cands(&c[j], &job.params),
+                        None => crate::sampler::dist(&ls[j], &job.params, &generated),
+                    };
                     let (pp, qq) = (prob(&pd, d), prob(&qs[j], d));
                     let u = crate::sampler::uniform(job.params.seed ^ SALT_A, pos);
                     if u * qq < pp {
@@ -323,12 +333,16 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
                 }
                 tok = match next {
                     Some(t) => t,
-                    None => {
-                        if let Some(c) = cons.as_mut() {
-                            c.mask(&mut ls[keep - 1])?;
+                    None => match &cs {
+                        Some(c) => crate::sampler::draw(&crate::sampler::dist_cands(&c[keep - 1], &job.params),
+                                                        crate::sampler::uniform(job.params.seed, plen + generated.len() as u64)),
+                        None => {
+                            if let Some(c) = cons.as_mut() {
+                                c.mask(&mut ls[keep - 1])?;
+                            }
+                            sample(&ls[keep - 1], &job.params, &generated, plen + generated.len() as u64)
                         }
-                        sample(&ls[keep - 1], &job.params, &generated, plen + generated.len() as u64)
-                    }
+                    },
                 };
                 continue;
             }
