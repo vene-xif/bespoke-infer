@@ -554,6 +554,70 @@ extern "C" __global__ void qsa_score_rows(const float* __restrict__ iq, const fl
     if (lane == 0) scores[(size_t) t * nb_max + b] = tot * rsqrtf((float) ihd);
 }
 
+// qsa_score_rows on tensor cores (BESPOKE_PF_QSA_TC=1, WORKPLAN N.3f; Strata's block_scores_tc): per tile of 64 query
+// rows x 64 blocks, one f16 GEMM per indexer head (f32 accumulate), relu'd and summed over the heads in registers,
+// stored where b < (p0 + t + 1) / ratio. ihd = 128. grid (ceil(nb_max / 64), ceil(T / 64)), 128 threads.
+extern "C" __global__ void qsa_score_tc(const float* __restrict__ iq, const float* __restrict__ block_keys, float* __restrict__ scores,
+                                        int nb_max, int ih, int ihd, int ratio, int p0, int T)
+{
+    __shared__ __align__(32) half sK[64][136];
+    __shared__ __align__(32) unsigned char sbuf[64 * 136 * 2];   // sQ (half [64][136]) during the GEMMs, then sS (float [4][16][68])
+    half (*sQ)[136] = reinterpret_cast<half (*)[136]>(sbuf);
+    float (*sS)[16][68] = reinterpret_cast<float (*)[16][68]>(sbuf);
+    int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    int b0 = blockIdx.x * 64, t0 = blockIdx.y * 64;
+    int t_last = min(T, t0 + 64) - 1;
+    int nb_last = (p0 + t_last + 1) / ratio;
+    if (b0 >= nb_last) return;
+    for (int i = tid; i < 64 * 128; i += 128)
+    {
+        int r = i >> 7, c = i & 127, b = b0 + r;
+        sK[r][c] = b < nb_last ? __float2half(block_keys[(size_t) b * ihd + c]) : __float2half(0.f);
+    }
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> tot[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) wmma::fill_fragment(tot[j], 0.f);
+    for (int h = 0; h < ih; ++h)
+    {
+        __syncthreads();
+        for (int i = tid; i < 64 * 128; i += 128)
+        {
+            int r = i >> 7, c = i & 127, t = t0 + r;
+            sQ[r][c] = t < T ? __float2half(iq[((size_t) t * ih + h) * ihd + c]) : __float2half(0.f);
+        }
+        __syncthreads();
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) wmma::fill_fragment(acc[j], 0.f);
+#pragma unroll
+        for (int kk = 0; kk < 128; kk += 16)
+        {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> fa;
+            wmma::load_matrix_sync(fa, &sQ[warp * 16][kk], 136);
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+            {
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> fb;
+                wmma::load_matrix_sync(fb, &sK[j * 16][kk], 136);
+                wmma::mma_sync(acc[j], fa, fb, acc[j]);
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            for (int e = 0; e < acc[j].num_elements; ++e) tot[j].x[e] += fmaxf(acc[j].x[e], 0.f);
+    }
+    __syncthreads();   // sQ is dead: its memory becomes sS
+#pragma unroll
+    for (int j = 0; j < 4; ++j) wmma::store_matrix_sync(&sS[warp][0][j * 16], tot[j], 68, wmma::mem_row_major);
+    __syncwarp();
+    const float rs = rsqrtf((float) ihd);
+    for (int e = lane; e < 16 * 64; e += 32)
+    {
+        int r = e >> 6, c = e & 63, t = t0 + warp * 16 + r, b = b0 + c;
+        if (t < T && b < (p0 + t + 1) / ratio) scores[(size_t) t * nb_max + b] = sS[warp][r][c] * rs;
+    }
+}
+
 // Per query row t: top-k blocks of its scores (ties: lower index) -> token positions ascending + the tail.
 // Rows with p + 1 <= budget get the dense list 0..p. grid (T), 1024 threads.
 extern "C" __global__ void qsa_select_rows(const float* __restrict__ scores, int nb_max, int k, int ratio, int p0, int budget,

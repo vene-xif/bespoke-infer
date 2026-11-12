@@ -35,6 +35,7 @@ pub struct PrefillKernels {
     qsa_rows: CudaFunction,
     qsa_blocks: CudaFunction,
     qsa_score: CudaFunction,
+    qsa_score_tc: CudaFunction,
     qsa_select: CudaFunction,
     route: CudaFunction,
     rot_in_g: CudaFunction,
@@ -116,6 +117,7 @@ impl PrefillKernels {
             qsa_rows: f("qsa_rows")?,
             qsa_blocks: f("qsa_blocks")?,
             qsa_score: f("qsa_score_rows")?,
+            qsa_score_tc: f("qsa_score_tc")?,
             qsa_select: if std::env::var("BESPOKE_QSA_SEL").as_deref() == Ok("1") {
                 f("qsa_select_rows")?
             } else {
@@ -1534,9 +1536,16 @@ impl<'a> Engine<'a> {
             let nbi = nb_max as i32;
             {
                 let st = &self.layers[l];
-                let mut b = s.launch_builder(&pk.qsa_score);
-                b.arg(&iq).arg(st.block_keys.as_ref().unwrap()).arg(&mut scores).arg(&nbi).arg(&ihi).arg(&ihdi).arg(&ratioi).arg(&p0i);
-                unsafe { b.launch(g2(nb_max.div_ceil(8).max(1), t, 256, 0))? };
+                if std::env::var("BESPOKE_PF_QSA_TC").as_deref() == Ok("1") && ihd == 128 {
+                    let ti = t as i32;
+                    let mut b = s.launch_builder(&pk.qsa_score_tc);
+                    b.arg(&iq).arg(st.block_keys.as_ref().unwrap()).arg(&mut scores).arg(&nbi).arg(&ihi).arg(&ihdi).arg(&ratioi).arg(&p0i).arg(&ti);
+                    unsafe { b.launch(g2(nb_max.div_ceil(64).max(1), t.div_ceil(64), 128, 0))? };
+                } else {
+                    let mut b = s.launch_builder(&pk.qsa_score);
+                    b.arg(&iq).arg(st.block_keys.as_ref().unwrap()).arg(&mut scores).arg(&nbi).arg(&ihi).arg(&ihdi).arg(&ratioi).arg(&p0i);
+                    unsafe { b.launch(g2(nb_max.div_ceil(8).max(1), t, 256, 0))? };
+                }
             }
             let mut sel = tmp::<i32>(&s, t * sel_stride)?;
             let mut n_sel = tmp::<i32>(&s, t)?;
