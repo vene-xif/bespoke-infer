@@ -8,3 +8,6 @@ version.workspace = true
 [dependencies]
 half.workspace = true
 libc = "0.2"
+
+[dev-dependencies]
+bespoke-exl3 = { path = "../exl3" }

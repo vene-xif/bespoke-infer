@@ -192,6 +192,7 @@ dependencies = [
 name = "bespoke-cpu"
 version = "0.1.0"
 dependencies = [
+ "bespoke-exl3",
  "half",
  "libc",
 ]

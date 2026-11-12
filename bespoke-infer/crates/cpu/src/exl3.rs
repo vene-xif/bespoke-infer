@@ -1,0 +1,331 @@
+//! EXL3 (mul1 codebook) experts on the CPU, AVX2 (WORKPLAN N.3b; cuda LOG L-037 reopen: "an AVX2 prototype reaches
+//! ≤ 0.15 ms per expert"). Strata computes most decode misses on the CPU from the same weights the GPU uses; this is
+//! that path for EXL3: the pinned expert store is read in place, nothing is re-encoded.
+//!
+//! A linear `y = x · W`, `W: [k, n]`, is stored as 16×16 tiles of a circular trellis bitstream (`words` u16 per tile,
+//! u16 pairs read as little-endian u32, bits MSB-first). Trellis step p (0..256) is the 16-bit window ending at
+//! `end_bit(p)`; its value is f16(byte_sum(w · 0x83DCD12D) · k_inv + bias) (exact in f32 + F16C: checked for all 1,021
+//! sums), at tile cell `perm(p)` (exllamav3's tensor-core order). `y = H(H(x ∘ suh) · Ŵ) ∘ svh` with H the normalized
+//! 128-point Hadamard per block.
+//!
+//! Vectorization: the 8 consecutive steps 8t..8t+7 cover rows {r0, r0+1, r0+8, r0+9} (r0 = 2·(t % 4)) × columns
+//! {t/4, t/4 + 8}, and their windows lie within 64 bits of the stream, so one 64-bit load and two variable shifts give
+//! all 8 states (no gathers). Accumulators per t, reduced over lanes once per output tile.
+
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::*;
+
+pub const MUL1_MULT: u32 = 0x83DC_D12D;
+
+/// One EXL3 linear in memory (host pointers into the expert store, or owned test data).
+#[derive(Clone, Copy)]
+pub struct Exl3Lin {
+    pub trellis: *const u16,
+    /// Input / output features.
+    pub k: usize,
+    pub n: usize,
+    /// u16 words per tile: 16·K, or 16·KA + 8 for K = KA + 0.5.
+    pub words: usize,
+    pub suh: *const half::f16,
+    pub svh: *const half::f16,
+}
+
+unsafe impl Send for Exl3Lin {}
+unsafe impl Sync for Exl3Lin {}
+
+/// Exclusive end bit of step `p` in a tile of `words` u16.
+pub fn end_bit(words: usize, p: usize) -> usize {
+    if words % 16 == 0 {
+        (p + 1) * (words / 16)
+    } else {
+        let ka = (words - 8) / 16;
+        let bits2 = 2 * ka + 1;
+        if p % 2 == 1 { (p + 1) / 2 * bits2 } else { p / 2 * bits2 + ka }
+    }
+}
+
+/// In-place normalized Hadamard over each 128-block of `v`.
+pub fn hadamard128_blocks(v: &mut [f32]) {
+    for b in v.chunks_exact_mut(128) {
+        let mut h = 1;
+        while h < 128 {
+            for i in (0..128).step_by(2 * h) {
+                for j in i..i + h {
+                    let (a, c) = (b[j], b[j + h]);
+                    b[j] = a + c;
+                    b[j + h] = a - c;
+                }
+            }
+            h *= 2;
+        }
+        let s = 1.0 / (128f32).sqrt();
+        for x in b {
+            *x *= s;
+        }
+    }
+}
+
+/// Rotated inputs for `rows` rows of `x` (`rows × k`): H(x ∘ suh), then laid out per (row, input tile, t % 4) as the
+/// 8-lane vectors the kernel multiplies with: lanes [x[r0], x[r0+1], x[r0+8], x[r0+9]] twice, r0 = 2·q.
+pub fn prepare_x(lin: &Exl3Lin, x: &[f32], rows: usize) -> Vec<f32> {
+    let k = lin.k;
+    let mut out = vec![0f32; rows * (k / 16) * 4 * 8];
+    let mut xr = vec![0f32; k];
+    for r in 0..rows {
+        for i in 0..k {
+            xr[i] = x[r * k + i] * unsafe { *lin.suh.add(i) }.to_f32();
+        }
+        hadamard128_blocks(&mut xr);
+        for kt in 0..k / 16 {
+            for q in 0..4 {
+                let r0 = 2 * q;
+                let lanes = [r0, r0 + 1, r0 + 8, r0 + 9, r0, r0 + 1, r0 + 8, r0 + 9];
+                let o = ((r * (k / 16) + kt) * 4 + q) * 8;
+                for (j, &rr) in lanes.iter().enumerate() {
+                    out[o + j] = xr[kt * 16 + rr];
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `y[r][n] = Σ_k xr[r][k] · Ŵ[k][n]` for output tiles `[nt0, nt1)` (inner basis: no output rotation), `xv` from
+/// `prepare_x`, `y` holding `rows × n`. AVX2 + FMA + F16C required (`crate::has_avx2`).
+pub fn gemv_inner(lin: &Exl3Lin, xv: &[f32], rows: usize, y: &mut [f32], nt0: usize, nt1: usize) {
+    assert!(rows >= 1 && rows <= 8 && xv.len() >= rows * (lin.k / 16) * 32 && y.len() >= rows * lin.n);
+    unsafe {
+        match rows {
+            1 => gemv_t::<1, 8>(lin, xv, y, nt0, nt1),
+            2 => gemv_t::<2, 4>(lin, xv, y, nt0, nt1),
+            3 => gemv_t::<3, 2>(lin, xv, y, nt0, nt1),
+            4 => gemv_t::<4, 2>(lin, xv, y, nt0, nt1),
+            5 => gemv_t::<5, 1>(lin, xv, y, nt0, nt1),
+            6 => gemv_t::<6, 1>(lin, xv, y, nt0, nt1),
+            7 => gemv_t::<7, 1>(lin, xv, y, nt0, nt1),
+            _ => gemv_t::<8, 1>(lin, xv, y, nt0, nt1),
+        }
+    }
+}
+
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn gemv_t<const R: usize, const G: usize>(lin: &Exl3Lin, xv: &[f32], y: &mut [f32], nt0: usize, nt1: usize) {
+    let _ = G;
+    if nt1 <= nt0 {
+        return;
+    }
+    let (kt_n, tn, wd) = (lin.k / 16, lin.n / 16, lin.words);
+    let nw = wd / 2;
+    let total = wd * 16;
+    // Lane shifts (constant per bitrate: 8t is even) and each step group's start bit.
+    let e0 = end_bit(wd, 0);
+    let sh: [i64; 8] = std::array::from_fn(|j| 48 - (end_bit(wd, j) - e0) as i64);
+    let sh_lo = _mm256_set_epi64x(sh[3], sh[2], sh[1], sh[0]);
+    let sh_hi = _mm256_set_epi64x(sh[7], sh[6], sh[5], sh[4]);
+    let s0: [usize; 32] = std::array::from_fn(|t| (end_bit(wd, 8 * t) + total - 16) % total);
+    let m16 = _mm256_set1_epi64x(0xffff);
+    let pack = _mm256_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7);
+    let mul = _mm256_set1_epi32(MUL1_MULT as i32);
+    let m8 = _mm256_set1_epi32(0x00ff_00ff);
+    let mlo = _mm256_set1_epi32(0xffff);
+    let c1024 = _mm256_set1_epi32(1024);
+    let k_inv = _mm256_set1_ps(half::f16::from_bits(0x1eee).to_f32());
+    let k_bias = _mm256_set1_ps(half::f16::from_bits(0xc931).to_f32());
+    let nn = nt1 - nt0;
+    // Accumulators [tile][row][t] in memory (L1/L2): the tiles of one input row block are contiguous, so the input
+    // tiles go outer and this thread's output tiles inner — sequential reads the prefetcher follows.
+    let mut acc = vec![_mm256_setzero_ps(); nn * R * 8];
+    let mut buf = vec![0u32; nw + 3];
+    let mut chunks = [0u64; 32];
+    for kt in 0..kt_n {
+        let row_base = lin.trellis.add((kt * tn + nt0) * wd) as *const u32;
+        for ni in 0..nn {
+            let tile = row_base.add(ni * nw);
+            for i in 0..nw {
+                buf[i] = std::ptr::read_unaligned(tile.add(i));
+            }
+            buf[nw] = buf[0];
+            buf[nw + 1] = buf[1];
+            buf[nw + 2] = buf[2];
+            for t in 0..32 {
+                let s = s0[t];
+                let (i, b) = (s >> 5, (s & 31) as u32);
+                let hi = ((buf[i] as u64) << 32) | buf[i + 1] as u64;
+                chunks[t] = if b == 0 { hi } else { (hi << b) | (buf[i + 2] >> (32 - b)) as u64 };
+            }
+            let a0 = acc.as_mut_ptr().add(ni * R * 8);
+            // Steps 4c..4c+3 share columns (c, c + 8): their products are summed in registers, one accumulator per c.
+            let mut part = [[_mm256_setzero_ps(); 8]; R];
+            for t in 0..32 {
+                let c = _mm256_set1_epi64x(chunks[t] as i64);
+                let a = _mm256_and_si256(_mm256_srlv_epi64(c, sh_lo), m16);
+                let bb = _mm256_and_si256(_mm256_srlv_epi64(c, sh_hi), m16);
+                let w = _mm256_permutevar8x32_epi32(_mm256_or_si256(a, _mm256_slli_epi64(bb, 32)), pack);
+                let p = _mm256_mullo_epi32(w, mul);
+                let t1 = _mm256_add_epi32(_mm256_and_si256(p, m8), _mm256_and_si256(_mm256_srli_epi32(p, 8), m8));
+                let sum = _mm256_add_epi32(_mm256_and_si256(t1, mlo), _mm256_srli_epi32(t1, 16));
+                let f = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_add_epi32(sum, c1024)), k_inv, k_bias);
+                let v = _mm256_cvtph_ps(_mm256_cvtps_ph::<0>(f));
+                let q = t & 3;
+                for r in 0..R {
+                    let xo = ((r * kt_n + kt) * 4 + q) * 8;
+                    part[r][t >> 2] = _mm256_fmadd_ps(v, _mm256_loadu_ps(xv.as_ptr().add(xo)), part[r][t >> 2]);
+                }
+            }
+            for r in 0..R {
+                for c in 0..8 {
+                    let ap = a0.add(r * 8 + c);
+                    *ap = _mm256_add_ps(*ap, part[r][c]);
+                }
+            }
+        }
+    }
+    for ni in 0..nn {
+        for r in 0..R {
+            let mut cols = [0f32; 16];
+            for c in 0..8 {
+                let mut l = [0f32; 8];
+                _mm256_storeu_ps(l.as_mut_ptr(), acc[(ni * R + r) * 8 + c]);
+                cols[c] += l[0] + l[1] + l[2] + l[3];
+                cols[c + 8] += l[4] + l[5] + l[6] + l[7];
+            }
+            let o = r * lin.n + (nt0 + ni) * 16;
+            y[o..o + 16].copy_from_slice(&cols);
+        }
+    }
+}
+
+/// Output rotation in place: y ← H(y) ∘ svh, per row.
+pub fn finish(lin: &Exl3Lin, y: &mut [f32], rows: usize) {
+    for r in 0..rows {
+        let yr = &mut y[r * lin.n..(r + 1) * lin.n];
+        hadamard128_blocks(yr);
+        for (i, v) in yr.iter_mut().enumerate() {
+            *v *= unsafe { *lin.svh.add(i) }.to_f32();
+        }
+    }
+}
+
+/// One routed expert (gate, up, down) for `rows` rows of `x` (`rows × h`) into `out` (`rows × h`), with `pool`'s
+/// threads splitting each projection's output tiles. `scratch` is reused between calls.
+pub struct Exl3Expert {
+    pub gate: Exl3Lin,
+    pub up: Exl3Lin,
+    pub down: Exl3Lin,
+}
+
+impl Exl3Expert {
+    pub fn forward(&self, pool: &crate::SpinPool, x: &[f32], rows: usize, out: &mut [f32]) {
+        let (h, f) = (self.gate.k, self.gate.n);
+        let xg = prepare_x(&self.gate, x, rows);
+        let xu = if self.up.suh == self.gate.suh { None } else { Some(prepare_x(&self.up, x, rows)) };
+        let xu = xu.as_deref().unwrap_or(&xg);
+        let mut g = vec![0f32; rows * f];
+        let mut u = vec![0f32; rows * f];
+        let tiles = f / 16;
+        {
+            let (gp, up) = (SendPtr(g.as_mut_ptr()), SendPtr(u.as_mut_ptr()));
+            pool.run(&|i, n| {
+                // Gate tiles then up tiles, split evenly across the pool.
+                let all = 2 * tiles;
+                let (a, b) = (all * i / n, all * (i + 1) / n);
+                let (gp, up) = (&gp, &up);
+                for (lo, hi, which) in [(a.min(tiles), b.min(tiles), 0), (a.max(tiles) - tiles, b.max(tiles) - tiles, 1)] {
+                    if lo < hi {
+                        let (lin, xs, yp) = if which == 0 { (&self.gate, &xg[..], gp.0) } else { (&self.up, xu, up.0) };
+                        let y = unsafe { std::slice::from_raw_parts_mut(yp, rows * f) };
+                        gemv_inner(lin, xs, rows, y, lo, hi);
+                    }
+                }
+            });
+        }
+        finish(&self.gate, &mut g, rows);
+        finish(&self.up, &mut u, rows);
+        for (a, &b) in g.iter_mut().zip(&u) {
+            *a = *a / (1.0 + (-*a).exp()) * b;
+        }
+        let xd = prepare_x(&self.down, &g, rows);
+        let dt = h / 16;
+        {
+            let op = SendPtr(out.as_mut_ptr());
+            pool.run(&|i, n| {
+                let (lo, hi) = (dt * i / n, dt * (i + 1) / n);
+                if lo < hi {
+                    let y = unsafe { std::slice::from_raw_parts_mut((&op).0, rows * h) };
+                    gemv_inner(&self.down, &xd, rows, y, lo, hi);
+                }
+            });
+        }
+        finish(&self.down, out, rows);
+    }
+}
+
+struct SendPtr(*mut f32);
+unsafe impl Send for SendPtr {}
+unsafe impl Sync for SendPtr {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use half::f16;
+
+    fn rnd(n: usize, seed: u32) -> Vec<u16> {
+        let mut s = seed;
+        (0..n)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 17;
+                s ^= s << 5;
+                s as u16
+            })
+            .collect()
+    }
+
+    fn check(words: usize, rows: usize) {
+        if !crate::has_avx2() {
+            return;
+        }
+        let (k, n) = (256usize, 128usize);
+        let trellis = rnd((k / 16) * (n / 16) * words, 0x1234_5678 ^ words as u32);
+        let suh: Vec<f16> = (0..k).map(|i| f16::from_f32(if i % 3 == 0 { -1.0 } else { 1.0 })).collect();
+        let svh: Vec<f16> = (0..n).map(|i| f16::from_f32(0.5 + (i % 5) as f32 * 0.1)).collect();
+        let lin = Exl3Lin { trellis: trellis.as_ptr(), k, n, words, suh: suh.as_ptr(), svh: svh.as_ptr() };
+        let x: Vec<f32> = (0..rows * k).map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0).collect();
+        let xv = prepare_x(&lin, &x, rows);
+        let mut y = vec![0f32; rows * n];
+        gemv_inner(&lin, &xv, rows, &mut y, 0, n / 16);
+        finish(&lin, &mut y, rows);
+        // Reference: the EXL3 crate's linear (reconstructed weight, f64-free f32 matvec).
+        let bits = bespoke_exl3::Bits::from_words(words).unwrap();
+        let rl = bespoke_exl3::Linear::new(
+            std::borrow::Cow::Borrowed(&trellis[..]),
+            [k / 16, n / 16, words],
+            std::borrow::Cow::Borrowed(&suh[..]),
+            std::borrow::Cow::Borrowed(&svh[..]),
+            bespoke_exl3::Codebook::Mul1,
+        )
+        .unwrap();
+        let _ = bits;
+        let w = rl.weight();
+        for r in 0..rows {
+            for j in 0..n {
+                let refv: f32 = (0..k).map(|i| x[r * k + i] * w[i * n + j]).sum();
+                let got = y[r * n + j];
+                assert!((got - refv).abs() <= 1e-3 * (1.0 + refv.abs()), "words {words} row {r} col {j}: {got} vs {refv}");
+            }
+        }
+    }
+
+    #[test]
+    fn matches_reference_k3() {
+        check(48, 1);
+        check(48, 3);
+    }
+
+    #[test]
+    fn matches_reference_k3_5() {
+        check(56, 1);
+        check(56, 2);
+        check(56, 4);
+    }
+}

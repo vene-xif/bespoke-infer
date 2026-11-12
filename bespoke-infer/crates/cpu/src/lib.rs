@@ -9,6 +9,7 @@
 //! The kernels read each weight row once for all T activation rows (verify batches), and a persistent spin pool
 //! splits output rows across cores (thread spawns cost tens of µs, far above an expert's budget).
 
+pub mod exl3;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 

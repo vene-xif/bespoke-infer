@@ -1,0 +1,59 @@
+//! Synthetic AVX2 EXL3 expert benchmark (WORKPLAN N.3b): Flash Next expert shapes (gate/up 2560 → 640, down
+//! 640 → 2560), K = 3 (words 48) or 3.5 (56), random trellis, many distinct experts so the weights stream from RAM as
+//! in serving. usage: cpu_exl3_bench [experts=64] [words=48] [rows=1,2,3] [threads=6] [iters=4]
+use bespoke_cpu::exl3::{Exl3Expert, Exl3Lin};
+use bespoke_cpu::SpinPool;
+use half::f16;
+
+fn main() {
+    let a: Vec<String> = std::env::args().collect();
+    let arg = |i: usize, d: &str| a.get(i).cloned().unwrap_or_else(|| d.to_string());
+    let n_exp: usize = arg(1, "64").parse().unwrap();
+    let words: usize = arg(2, "48").parse().unwrap();
+    let rows_list: Vec<usize> = arg(3, "1,2,3").split(',').map(|x| x.parse().unwrap()).collect();
+    let threads: usize = arg(4, "6").parse().unwrap();
+    let iters: usize = arg(5, "4").parse().unwrap();
+    assert!(bespoke_cpu::has_avx2(), "needs AVX2");
+    let (h, f) = (2560usize, 640usize);
+    let tiles = |k: usize, n: usize| (k / 16) * (n / 16) * words;
+    let mut s = 0x9e37_79b9u32;
+    let mut rnd = |n: usize| -> Vec<u16> {
+        (0..n)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 17;
+                s ^= s << 5;
+                s as u16
+            })
+            .collect()
+    };
+    let ones_h: Vec<f16> = (0..h).map(|_| f16::from_f32(1.0)).collect();
+    let ones_f: Vec<f16> = (0..f).map(|_| f16::from_f32(1.0)).collect();
+    let data: Vec<[Vec<u16>; 3]> = (0..n_exp).map(|_| [rnd(tiles(h, f)), rnd(tiles(h, f)), rnd(tiles(f, h))]).collect();
+    let experts: Vec<Exl3Expert> = data
+        .iter()
+        .map(|d| Exl3Expert {
+            gate: Exl3Lin { trellis: d[0].as_ptr(), k: h, n: f, words, suh: ones_h.as_ptr(), svh: ones_f.as_ptr() },
+            up: Exl3Lin { trellis: d[1].as_ptr(), k: h, n: f, words, suh: ones_h.as_ptr(), svh: ones_f.as_ptr() },
+            down: Exl3Lin { trellis: d[2].as_ptr(), k: f, n: h, words, suh: ones_f.as_ptr(), svh: ones_h.as_ptr() },
+        })
+        .collect();
+    let bytes = (2 * tiles(h, f) + tiles(f, h)) * 2;
+    eprintln!("{n_exp} experts of {:.2} MiB (words {words}), {threads} threads", bytes as f64 / 1048576.0);
+    let pool = SpinPool::new(threads);
+    for &rows in &rows_list {
+        let x: Vec<f32> = (0..rows * h).map(|i| ((i * 7919 % 1000) as f32 - 500.0) / 500.0).collect();
+        let mut out = vec![0f32; rows * h];
+        for e in &experts[..n_exp.min(4)] {
+            e.forward(&pool, &x, rows, &mut out);
+        }
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            for e in &experts {
+                e.forward(&pool, &x, rows, &mut out);
+            }
+        }
+        let us = t0.elapsed().as_secs_f64() * 1e6 / (iters * n_exp) as f64;
+        println!("rows {rows}: {us:.1} µs per expert, {:.1} GB/s", bytes as f64 / us / 1e3);
+    }
+}
