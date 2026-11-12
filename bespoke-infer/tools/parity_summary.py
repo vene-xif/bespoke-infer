@@ -55,7 +55,10 @@ def rows_of(d):
     for r in jl(f"{d}/depth.jsonl"):
         groups.setdefault((r["kind"], r["depth"]), []).append(r)
     for (kind, dp), rs in sorted(groups.items()):
-        R[f"Depth {kind} {dp // 1024}k prefill"] = statistics.mean(r["prefill_tok_s"] for r in rs)
+        # Aggregate over the tokens actually read (cached prefixes excluded, as Strata reports): a per-case mean
+        # breaks once a case resumes a cached prefix (a few tokens read over an import's time).
+        R[f"Depth {kind} {dp // 1024}k prefill (agg read)"] = sum(r["prompt_n"] for r in rs) / max(1e-9, sum(r["prompt_ms"] for r in rs) / 1e3)
+        R[f"Depth {kind} {dp // 1024}k prompt ms (sum, lower=better)"] = sum(r["prompt_ms"] for r in rs)
         R[f"Depth {kind} {dp // 1024}k decode"] = statistics.mean(r["decode_tok_s"] for r in rs)
     return R
 
