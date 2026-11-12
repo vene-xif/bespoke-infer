@@ -1080,16 +1080,6 @@ impl<'a> Engine<'a> {
                 emb.extend_from_slice(&e);
             }
         }
-        // L-088: the pass's n-gram rows are first read at the PLE layer; warm them now (page cache, background
-        // threads) and gather there, so cold reads overlap the embedding upload, pool setup and the layers before.
-        // BESPOKE_PF_NG_LAZY=0: gather here, before the layers.
-        let ng_lazy = !c.ple_layer_ids.is_empty() && std::env::var("BESPOKE_PF_NG_LAZY").as_deref() != Ok("0");
-        let nt_ng: usize = std::env::var("BESPOKE_NG_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(32);
-        let _warm_this = if ng_lazy && self.pf_warming.is_none() {
-            Some(self.ngram.warm(ngram_ids.iter().flatten().copied().collect(), nt_ng))
-        } else {
-            None
-        };
         let mut hs = s.clone_htod(&emb)?;
         drop(emb);
         // The previous pass's last row gets its MTP KV now that its next token (this pass's first) is known.
@@ -1102,26 +1092,15 @@ impl<'a> Engine<'a> {
         let mut inj_all = tmp::<f32>(&s, t * hc)?;
         // The pass's n-gram rows, gathered once (every PLE layer reads the same rows).
         let tg = std::time::Instant::now();
-        let mut ng_all = None;
-        let gather_now = |eng: &mut Self, ng_all: &mut Option<CudaSlice<f32>>| -> Result<()> {
-            if ng_all.is_some() || c.ple_layer_ids.is_empty() {
-                return Ok(());
-            }
-            let tg = std::time::Instant::now();
-            *ng_all = Some(s.clone_htod(&eng.gather_ngram(ngram_ids)?)?);
-            if let Some(ids) = eng.pf_warm_next.take() {
-                eng.pf_warming = Some(eng.ngram.warm(ids, nt_ng));
-            }
-            if tm {
-                eprintln!("[prefill pass {t}] n-gram rows gathered in {:.0} ms ({} rows)", tg.elapsed().as_secs_f64() * 1e3,
-                          ngram_ids.iter().map(|r| r.len()).sum::<usize>());
-            }
-            Ok(())
-        };
-        if !ng_lazy {
-            gather_now(self, &mut ng_all)?;
+        let ng_all = if c.ple_layer_ids.is_empty() { None } else { Some(s.clone_htod(&self.gather_ngram(ngram_ids)?)?) };
+        if let Some(ids) = self.pf_warm_next.take() {
+            let nt: usize = std::env::var("BESPOKE_NG_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(32);
+            self.pf_warming = Some(self.ngram.warm(ids, nt));
         }
-        let _ = tg;
+        if tm {
+            eprintln!("[prefill pass {t}] n-gram rows gathered in {:.0} ms ({} rows)", tg.elapsed().as_secs_f64() * 1e3,
+                      ngram_ids.iter().map(|r| r.len()).sum::<usize>());
+        }
         // Prefill expert pool (long passes: nearly every expert of a layer is used): as many slots as the largest
         // per-layer non-resident count, within free VRAM minus a reserve (BESPOKE_PF_POOL_RESERVE_MIB overrides).
         let ne = c.num_experts;
@@ -1205,7 +1184,6 @@ impl<'a> Engine<'a> {
                 let mut hc_rows = tmp::<f32>(&s, n * row)?;
                 s.memcpy_dtod(&hs.slice(i * row..(i + n) * row), &mut hc_rows)?;
                 if c.ple_layer_ids.contains(&(l + 1)) {
-                    gather_now(self, &mut ng_all)?;
                     let d = c.ple_embed_dim;
                     let mut eu = tmp::<f32>(&s, n * d)?;
                     s.memcpy_dtod(&ng_all.as_ref().unwrap().slice(i * d..(i + n) * d), &mut eu)?;
