@@ -950,6 +950,16 @@ extern "C" __global__ void batch_gemv3(const Exl3Desc* __restrict__ desc, const 
 __device__ __forceinline__ void unpack8(uint4 v, int wtype, float* o);
 __device__ __forceinline__ void load_w8(const void* __restrict__ w, int wtype, int row, int in, int out, int v, float* o)
 {
+    if (wtype == 4)
+    {
+        // int4 (+ 8, even index in the low nibble) with one f16 scale per 32 weights of a row (scales after, L-086).
+        const uint8_t* b = (const uint8_t*) w;
+        uint32_t q = ((const uint32_t*) (b + (size_t) row * in / 2))[v];
+        float sc = __half2float(((const half*) (b + (size_t) out * in / 2))[((size_t) row * in + v * 8) >> 5]);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) o[i] = (float) ((int) ((q >> (4 * i)) & 15u) - 8) * sc;
+        return;
+    }
     if (wtype == 3)
     {
         // int8 with one f16 scale per 32 consecutive weights of a row (scales after the int8 block).

@@ -1678,14 +1678,17 @@ impl<'a> Engine<'a> {
         if mtp_enabled(ck, &cfg) {
             if let Ok(path) = std::env::var("BESPOKE_MTP_DHEAD") {
                 let raw = std::fs::read(&path)?;
-                ensure!(raw.len() >= 12 && &raw[..4] == b"BDH1", "{path}: not a draft head");
+                // BDH1: int8, BDH4: int4 (L-086), f16 scale per 32 weights.
+                ensure!(raw.len() >= 12 && (&raw[..4] == b"BDH1" || &raw[..4] == b"BDH4"), "{path}: not a draft head");
+                let q4 = &raw[..4] == b"BDH4";
                 let m = u32::from_le_bytes(raw[4..8].try_into().unwrap()) as usize;
                 let inp = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
-                ensure!(inp == cfg.hidden_size && raw.len() == 12 + 4 * m + m * inp + m * inp / 32 * 2, "{path}: size");
+                let qb = if q4 { m * inp / 2 } else { m * inp };
+                ensure!(inp == cfg.hidden_size && raw.len() == 12 + 4 * m + qb + m * inp / 32 * 2, "{path}: size");
                 let ids: Vec<i32> = raw[12..12 + 4 * m].chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
                 let bytes = &raw[12 + 4 * m..];
                 let words: Vec<u16> = bytes.chunks(2).map(|c| u16::from_le_bytes([c[0], *c.get(1).unwrap_or(&0)])).collect();
-                dense.insert("mtp.draft_head".into(), Dense { data: s.clone_htod(&words)?, wtype: 3, shape: vec![m, inp] });
+                dense.insert("mtp.draft_head".into(), Dense { data: s.clone_htod(&words)?, wtype: if q4 { 4 } else { 3 }, shape: vec![m, inp] });
                 eprintln!("mtp: draft head over {m} tokens ({:.1} MiB)", bytes.len() as f64 / 1048576.0);
                 dvocab = Some(ids);
             }

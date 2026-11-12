@@ -163,10 +163,14 @@ enum Cmd {
     MakeDraftHead {
         #[arg(long)]
         model: PathBuf,
+        /// int32 token ids (Strata's draft_vocab.bin); "all" = the whole vocabulary
         #[arg(long)]
         vocab: PathBuf,
         #[arg(long)]
         out: PathBuf,
+        /// 8 (int8, "BDH1") or 4 (int4, "BDH4"), f16 scale per 32 weights
+        #[arg(long, default_value_t = 8)]
+        bits: u32,
     },
     GpuCkptCheck {
         #[arg(long)]
@@ -550,7 +554,7 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
-        Cmd::MakeDraftHead { model, vocab, out } => make_draft_head(model, vocab, out),
+        Cmd::MakeDraftHead { model, vocab, out, bits } => make_draft_head(model, vocab, out, bits),
         Cmd::GpuCkptCheck { model, ngram, inputs, case, prompt, back, back2 } => {
             use bespoke_model::flashnext::{ngram_rows_at, Config, NgramTable};
             let ck = bespoke_model::Checkpoint::open(&model)?;
@@ -1092,20 +1096,26 @@ fn cuda_check(model: PathBuf, tensors: Vec<String>) -> Result<()> {
     Ok(())
 }
 
-fn make_draft_head(model: PathBuf, vocab: PathBuf, out: PathBuf) -> Result<()> {
-    let raw = std::fs::read(&vocab)?;
-    anyhow::ensure!(raw.len() % 4 == 0 && !raw.is_empty(), "{}: not an int32 list", vocab.display());
-    let ids: Vec<i32> = raw.chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+fn make_draft_head(model: PathBuf, vocab: PathBuf, out: PathBuf, bits: u32) -> Result<()> {
+    anyhow::ensure!(bits == 8 || bits == 4, "bits: 8 or 4");
     let ck = bespoke_model::Checkpoint::open(&model)?;
     let lin = ck.exl3("lm_head")?;
     let (inp, n) = (lin.in_features, lin.out_features);
+    let ids: Vec<i32> = if vocab.as_os_str() == "all" {
+        (0..n as i32).collect()
+    } else {
+        let raw = std::fs::read(&vocab)?;
+        anyhow::ensure!(raw.len() % 4 == 0 && !raw.is_empty(), "{}: not an int32 list", vocab.display());
+        raw.chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+    };
     anyhow::ensure!(inp % 32 == 0, "head in = {inp}");
     anyhow::ensure!(ids.iter().all(|&t| t >= 0 && (t as usize) < n), "token id outside the head ({n} rows)");
     let t0 = std::time::Instant::now();
     let w = lin.weight(); // [in, out]
     eprintln!("lm_head {inp} x {n} reconstructed in {:.1} s", t0.elapsed().as_secs_f64());
     let m = ids.len();
-    let mut q = vec![0u8; m * inp];
+    let qmax = if bits == 8 { 127.0f32 } else { 7.0 };
+    let mut q = vec![0u8; m * inp * bits as usize / 8];
     let mut sc = vec![0u8; m * inp / 32 * 2];
     let mut col = vec![0f32; inp];
     for (r, &t) in ids.iter().enumerate() {
@@ -1115,10 +1125,17 @@ fn make_draft_head(model: PathBuf, vocab: PathBuf, out: PathBuf) -> Result<()> {
         for g in 0..inp / 32 {
             let blk = &col[g * 32..(g + 1) * 32];
             let mx = blk.iter().fold(0f32, |a, &v| a.max(v.abs()));
-            let s16 = half::f16::from_f32(if mx > 0.0 { mx / 127.0 } else { 1.0 });
+            let s16 = half::f16::from_f32(if mx > 0.0 { mx / qmax } else { 1.0 });
             let sf = s16.to_f32();
             for (i, &v) in blk.iter().enumerate() {
-                q[r * inp + g * 32 + i] = ((v / sf).round().clamp(-127.0, 127.0) as i8) as u8;
+                let qi = (v / sf).round().clamp(-qmax, qmax) as i32;
+                let at = r * inp + g * 32 + i;
+                if bits == 8 {
+                    q[at] = (qi as i8) as u8;
+                } else {
+                    // two weights a byte, the even index in the low nibble, stored + 8
+                    q[at / 2] |= ((qi + 8) as u8) << (4 * (at & 1));
+                }
             }
             let at = (r * inp / 32 + g) * 2;
             sc[at..at + 2].copy_from_slice(&s16.to_bits().to_le_bytes());
@@ -1126,7 +1143,7 @@ fn make_draft_head(model: PathBuf, vocab: PathBuf, out: PathBuf) -> Result<()> {
     }
     let mut f = std::io::BufWriter::new(std::fs::File::create(&out)?);
     use std::io::Write;
-    f.write_all(b"BDH1")?;
+    f.write_all(if bits == 8 { b"BDH1" } else { b"BDH4" })?;
     f.write_all(&(m as u32).to_le_bytes())?;
     f.write_all(&(inp as u32).to_le_bytes())?;
     for &t in &ids {
