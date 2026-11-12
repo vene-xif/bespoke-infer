@@ -1048,3 +1048,16 @@ Entry template:
   Speed on cherry (Ryzen 5 5500): 0.51–0.54 ms per expert on 6 threads, 2.8–2.9 ms on 1; the decode alone is
   ~2.6 ns per 8 weights per core (microbenchmark), so ~0.25 ms is the floor here vs Strata's ~0.085 ms on IQ formats.
   Queued on VENE: the kernel bench and the upper bound of the miss path (BESPOKE_STAGE_SKIP=1, wrong output, timing).
+- **Results (2026-11-12 afternoon):**
+  - `sim/n3a2` (clean, 5 cases × 2, ms/token): base 15.75, MTP_PIN 15.84, PIN + DHEAD 15.55, STAGE_DMA 15.96 →
+    PIN rejected (L-066), DHEAD opt-in (L-067), DMA stays rejected — **method parity checked:** our verify computes the
+    resident experts first and the staged ones after their copies land, as Strata does; the remaining difference is
+    Strata's CPU share of the misses.
+  - `sim/n3k`: **Strata's draft settings k = 4, cut p < 0.70: 14.52 vs 15.97 ms/token for the server's k = 2
+    (−9.1 %)**, verify 29.0 → 27.1 ms per round; adopted as the default (L-068). + DHEAD 14.44 (noise).
+  - `sim/n3l` (prompt lookup through the shell, sampled, old k = 2 defaults): W1 63.0–63.7 vs 63.3–63.5 t/s, W2
+    61.8–63.4 vs 64.2–64.3: neutral — only 1–9 lookup rounds per request, where Strata's log shows 46 windows in one
+    512-token W1 request. Proposal counters added to the spec line; to diagnose (rare matches vs the policy refusing).
+  - Built since (toggles, tests queued `sim/n3c`): decode attention v2 (BESPOKE_ATTN_V2), f16 slab accumulation in
+    the prefill EXL3 GEMMs (BESPOKE_PF_H16ACC; our GEMMs sit at the f16-in / f32-accumulate tensor rate, ~35 TFLOPs on
+    GA102, while Strata's int8 MMQ path is not capped there), QSA block scores on tensor cores (BESPOKE_PF_QSA_TC).
