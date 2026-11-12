@@ -755,6 +755,10 @@ pub struct Engine<'a> {
     pub(crate) gpu: &'a Gpu,
     /// Copy stream for staging misses (overlaps the main stream's compute of ready experts).
     pub(crate) copy: Arc<cudarc::driver::CudaStream>,
+    /// Prefetch stream (L-089): predicted-expert copies never queue ahead of a layer's real misses.
+    pub(crate) pfs: Arc<cudarc::driver::CudaStream>,
+    /// The prefetch copies for the next layer (its phase 1 waits for them).
+    pub(crate) pf_copy_ev: Option<cudarc::driver::CudaEvent>,
     pub(crate) store: &'a ExpertStore,
     pub(crate) _module: Arc<CudaModule>,
     pub(crate) k: Kernels,
@@ -1865,6 +1869,8 @@ impl<'a> Engine<'a> {
             pf_off: 0,
             gpu,
             copy: gpu.ctx.new_stream()?,
+            pfs: gpu.ctx.new_stream()?,
+            pf_copy_ev: None,
             store,
             exl3_desc,
             exl3_idx,
@@ -3212,8 +3218,10 @@ impl<'a> Engine<'a> {
     fn prefetch_next(&mut self, l1: usize, t: usize) -> Result<()> {
         use cudarc::driver::DevicePtr;
         let c = self.cfg.clone();
-        let cs = self.copy.clone();
+        let cs = self.pfs.clone();
         let nr = c.num_experts_per_tok;
+        // Only each row's first `kp` router picks (BESPOKE_PREFETCH_K, default 4): fewer wrong guesses on PCIe.
+        let kp: i32 = std::env::var("BESPOKE_PREFETCH_K").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
         let w = self.d(&format!("{}.mlp.gate.weight", layer_name(&c, l1)))?;
         let (out, inp) = (w.shape[0], w.shape.iter().skip(1).product::<usize>());
         let mut lg = tmp::<f32>(&cs, t * out)?;
@@ -3241,7 +3249,7 @@ impl<'a> Engine<'a> {
             let (l1i, nexp, nqi) = (l1 as i32, c.num_experts as i32, nq as i32);
             let mut b = cs.launch_builder(&self.k.pf_plan);
             b.arg(&idx).arg(&self.resid_dev).arg(&mut self.pf_tab).arg(&l1i).arg(&nexp).arg(&nqi).arg(&mut self.stage_ctr).arg(&lim)
-                .arg(&mut pidx).arg(&mut prec);
+                .arg(&mut pidx).arg(&mut prec).arg(&kp);
             unsafe { b.launch(grid(1, 128, 0))? };
         }
         self.pf_ev = Some(cs.record_event(None)?);
@@ -3254,6 +3262,7 @@ impl<'a> Engine<'a> {
             let cfg = LaunchConfig { grid_dim: (blocks, nq as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
             unsafe { b.launch(cfg)? };
         }
+        self.pf_copy_ev = Some(cs.record_event(None)?);
         Ok(())
     }
 
@@ -3277,6 +3286,8 @@ impl<'a> Engine<'a> {
             b.arg(&logits).arg(&n).arg(&k).arg(&mut idx).arg(&mut wts);
             unsafe { b.launch(grid(t, 512, 0))? };
         }
+        // This layer's prefetch copies (L-089, issued during the previous layer): its phase 1 waits for them.
+        let pf_copies = self.pf_copy_ev.take();
         let sz = std::mem::size_of::<Desc>();
         let mut gu = tmp::<u8>(&s, 2 * u * sz)?;
         let mut dn = tmp::<u8>(&s, u * sz)?;
@@ -3327,6 +3338,7 @@ impl<'a> Engine<'a> {
                 s.memcpy_dtod(&x.slice(..t * h), &mut self.pf_x.slice_mut(..t * h))?;
             }
             let ready = s.record_event(None)?;
+            let ready_pf = s.record_event(None)?;
             self.copy.wait(&ready)?;
             {
                 let (store_dev, stage_dev, slot_bytes) = (self.store.dev, self.stage.device_ptr(&s).0, self.cache.slot_bytes as u64);
@@ -3341,6 +3353,7 @@ impl<'a> Engine<'a> {
             }
             let ev = self.copy.record_event(None)?;
             if Self::prefetch_on() && l + 1 < c.num_hidden_layers && (2..=8).contains(&t) {
+                self.pfs.wait(&ready_pf)?;
                 self.prefetch_next(l + 1, t)?;
             }
             Some(ev)
@@ -3381,6 +3394,9 @@ impl<'a> Engine<'a> {
         for phase in [0i32, 1] {
             if phase == 1 {
                 self.mark_ev("u_p0")?;
+                if let Some(ev) = &pf_copies {
+                    s.wait(ev)?;
+                }
                 match &staged {
                     Some(ev) => s.wait(ev)?,
                     None => {

@@ -4757,16 +4757,17 @@ extern "C" __global__ void __launch_bounds__(256) gemv_q4_rows(const uint8_t* __
 // input): each first occurrence that is not resident gets a staging slot (shared counter with the real misses, only
 // below `lim`), recorded in pf_tab[l1][e] for moe_desc_uniq and in (pidx, prec) for moe_stage. 1 block, 128 threads.
 extern "C" __global__ void pf_plan(const int* __restrict__ idx, const int* __restrict__ resid, int* __restrict__ pf_tab, int l1, int n_exp,
-                                   int nq, int* __restrict__ stage_ctr, int lim, int* __restrict__ pidx, int* __restrict__ prec)
+                                   int nq, int* __restrict__ stage_ctr, int lim, int* __restrict__ pidx, int* __restrict__ prec, int kp)
 {
     int q = threadIdx.x;
     if (q >= nq) return;
     int e = idx[q];
+    pidx[q] = e;
+    prec[q] = -1;
+    if (q % 10 >= kp) return;   // nr = 10 picks a row, best first; only the first kp are prefetched
     bool first = true;
     for (int i = 0; i < q; ++i)
         if (idx[i] == e) { first = false; break; }
-    pidx[q] = e;
-    prec[q] = -1;
     size_t key = (size_t) l1 * n_exp + e;
     if (!first || resid[key] >= 0 || pf_tab[key] >= 0) return;
     int ss = atomicAdd(stage_ctr, 1);
