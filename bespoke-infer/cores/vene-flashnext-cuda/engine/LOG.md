@@ -1134,11 +1134,13 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   for DDR. Kernel kept. **Reopen if:** a CPU-friendly encoding of equal KL for the cold experts (quant kit), or a CPU
   with much higher SIMD throughput.
 
-## L-073 · Decode attention v2 (BESPOKE_ATTN_V2): 32-key chunks + one butterfly for all heads — opt-in, KL pending
+## L-073 · Decode attention v2 (BESPOKE_ATTN_V2): 32-key chunks + one butterfly for all heads — opt-in (KL slightly worse)
 - **Why (Strata's attn_chunk):** our partial kernel ran ~64 blocks per row on 82 SMs and reduced each key's dot for
   each of the G = 12 heads separately (60 shuffles per key); v2: ~130 blocks, one transposed reduction (16 shuffles).
 - **Result (`sim/n3attn`, 5 cases × 2):** plain decode 17.45 → 17.22 ms/token (−1.3 %); spec numbers not comparable
-  (the summation order changes the greedy text). KL check queued (`sim/attnkl`).
+  (the summation order changes the greedy text). KL (owner's method, 9 cases, decode path, `sim/attnkl`): 0.0965 vs
+  0.0948, top-1 89.86 vs 90.28 % — slightly worse for −1.3 %: not adopted (quality first). Reopen with the same
+  per-head reduction order as v1 (identical numerics) or as part of a fused verify attention.
 
 ## L-074 · f16 slab accumulation in the prefill EXL3 GEMMs (BESPOKE_PF_H16ACC) — REJECTED
 - **Hypothesis:** the GEMMs are capped by GA102's f16-in / f32-accumulate tensor rate (~35 TFLOPs), f16 accumulation
