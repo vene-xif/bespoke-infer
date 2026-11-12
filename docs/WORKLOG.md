@@ -939,3 +939,37 @@ Entry template:
   (W5 32k case 6, W5 64k case 5, a depth-sweep append); not reproduced in an isolated W5 32k run nor in bespoke-1112
   (now with `RUST_LIB_BACKTRACE=1` in the shell configs to catch the site). Free VRAM before prefill passes is
   ~520–550 MiB. Open.
+
+## N.2 · First profiles, Strata vs ours (graph-level nsys) · 2026-11-12
+- Tools: `tools/prof_points.py` (identical requests, nsys start/stop per point), `prof_run.sh` (Strata via a wrapper
+  config `/mnt/barbara/bespoke/parity/wrap/strata-nsys.json`; ours via `configs/shell-vene-nsys.toml`),
+  `nsys_phases.py`. Reports `/mnt/barbara/bespoke/prof/{strata,bespoke}-1112/`. nsys's agent inside Strata dies after
+  one start/stop, so Strata gets one launch per point (earlier points run unprofiled to set up state). CPU sampling
+  needs perf_event_paranoid ≤ 2 (it is 4; not changed: system setting).
+- **Prefill 8k** (W1 1800000): ours 4.98 s span, GPU busy 84 %, kernels 4.02 s, HtoD 33 GB; Strata 7.93 s, GPU busy
+  **49 %** (idle 4.0 s), kernels 3.52 s, HtoD 45.7 GB. **Prefill 32k** (W5 code-1): ours 26.2 s, busy 84 %, kernels
+  21.35 s, idle 4.1 s, HtoD 69.7 GB; Strata 29.1 s, busy 53 %, kernels **14.69 s**, idle 13.7 s, HtoD 167 GB. In its
+  W5 run the same prompt took 15.7 s (2,091 t/s): Strata's prefill is kernel-bound (~14.7 s) when not host-stalled,
+  and its stall depends on recent history (here: after an 8k decode + a turn; same 28.7 s unprofiled).
+  Kernel time at 32k, ours → Strata: attention 4.21 → 4.26 s (equal); GEMMs (EXL3 dense `exl3_gemm2` 4.20 +
+  `dense_gemm3` 1.78 + experts grouped 2.92 + rotations 1.07 + combine 0.72 ≈ 10.7 s) → (MMQ `mul_mat_q` 3.69 +
+  cuBLAS `Kernel2` 2.44 + bf16 gemm 0.38 + quantize 0.17 + `copy16_group` 0.54 + combine 0.26 ≈ 7.5 s); **GDN scan
+  `gdn_seq2` 1.81 → `gdn_tc_scan` 0.50 s** (tensor-core chunked scan); **QSA scores 0.96 → 0.22 s**
+  (`block_scores_tc`); norms / hyper-connections about equal (ours rmsnorm 0.69 + hc_inject 0.49; Strata gr_write
+  0.80 + gr_mix 0.43). Our GPU idle 4.1 s (16 %).
+- **Decode 8k** (512 tokens, same prompt): ours 7.73 s span (GPU busy 6.96 s = 13.6 ms/token, idle 0.77 s; 616 graph
+  launches, median 1.59 ms; HtoD memcpy 3.2 GB — our misses are copied by the `moe_stage` kernel, not memcpy);
+  Strata 6.15 s (busy 5.68 s = 11.1 ms/token, idle 0.47 s; 935 graph launches, median 0.59 ms; HtoD 10.2 GB by copy
+  engine at 19 GB/s — its adaptive swaps + PCIe share). **Decode 32k**: ours 9.80 s (busy 8.81 s), Strata 7.63 s
+  (6.69 s). Graph-level traces hide kernels inside graphs: node-level traces + Strata's own `STRATA_VERIFY_PROFILE`
+  next.
+- **Follow-up turn (found by a broken test prompt: the corpus is 2.49 M chars, the "512-token" turn was empty):**
+  Strata reused its whole previous reply (8,402 of 8,421 tokens, 19 read, 0.23 s); ours reused only up to the turn
+  start (7,677) and re-prefilled its own 512-token reply (537 tokens, 0.93 s). **Every agent turn re-reads our last
+  reply.** Likely the template renders the previous assistant message differently from the generated tokens
+  (think block); to confirm.
+- **Prefix reuse inside long prompts:** Strata's W5 64k cases reused 16,384 tokens and its 60k depth case 49,152
+  (checkpoints at block boundaries inside a prompt: "2–4 checkpoints" per long prompt); ours reuses only turn starts.
+- **Gap list (ordered):** (1) decode verify cost (busy 13.6 vs 11.1 ms/token, more idle); (2) prefill kernels at depth
+  (GEMMs ~3 s, GDN scan ~1.3 s, QSA scores ~0.7 s per 32k) + our 16 % idle; (3) reply reuse across turns; (4)
+  block-boundary checkpoints inside long prompts; (5) the 7-token turn's fixed cost.
