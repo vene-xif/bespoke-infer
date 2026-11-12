@@ -3025,6 +3025,14 @@ __device__ __forceinline__ void mma16816(float* c, uint32_t a0, uint32_t a1, uin
 
 __device__ __forceinline__ uint32_t h2u(half2 h) { return *reinterpret_cast<uint32_t*>(&h); }
 
+// f16-accumulate mma (2x the f32-accumulate rate on GeForce Ampere): C = 2 regs of half2 (row g cols 2t..2t+1, row g+8).
+__device__ __forceinline__ void mma16816h(uint32_t* c, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1)
+{
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
+                 : "+r"(c[0]), "+r"(c[1])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
 template <int KA, int HALF>
 __device__ __forceinline__ void gemv10_body(const Exl3Desc& d, const half2* __restrict__ sxh, int span8, float (*red)[8][16], int nt,
                                             int kt0, int kt1, float* __restrict__ part, int j, int T, int splits, int split, int part_stride)
@@ -3634,7 +3642,7 @@ extern "C" __global__ void argmax_prob(const float* __restrict__ logits, int n, 
 // (as the v11 GEMV) and applies it to all GT2/8 token groups; activations are staged 4 k-tiles (64 k) at a time.
 #define GT2 64
 #define GK2 64
-template <int KA, int HALF>
+template <int KA, int HALF, bool H16 = false>
 __device__ __forceinline__ void gemm2_body(const Exl3Desc& d, const half* __restrict__ xr, float* __restrict__ y, int T, int m0, int n0,
                                            half (*sX)[GK2 + 8])
 {
@@ -3674,6 +3682,13 @@ __device__ __forceinline__ void gemm2_body(const Exl3Desc& d, const half* __rest
             *(uint4*) &sX[r][cc] = v;
         }
         __syncthreads();
+        // H16 (BESPOKE_PF_H16ACC=1, N.3f): this slab's 4 k-tiles accumulate in f16, then join the f32 sums.
+        uint32_t ch[GT2 / 8][2];
+        if (H16)
+        {
+#pragma unroll
+            for (int g = 0; g < GT2 / 8; ++g) ch[g][0] = ch[g][1] = 0u;
+        }
 #pragma unroll
         for (int kk = 0; kk < GK2 / 16; ++kk)
         {
@@ -3706,7 +3721,17 @@ __device__ __forceinline__ void gemm2_body(const Exl3Desc& d, const half* __rest
             {
                 const half* xs = &sX[g * 8 + gid][kk * 16];
                 uint32_t b0 = *(const uint32_t*) (xs + 2 * q), b1 = *(const uint32_t*) (xs + 8 + 2 * q);
-                mma16816(c[g], a0, a1, a2, a3, b0, b1);
+                if (H16) mma16816h(ch[g], a0, a1, a2, a3, b0, b1);
+                else mma16816(c[g], a0, a1, a2, a3, b0, b1);
+            }
+        }
+        if (H16)
+        {
+#pragma unroll
+            for (int g = 0; g < GT2 / 8; ++g)
+            {
+                float2 lo = __half22float2(*reinterpret_cast<half2*>(&ch[g][0])), hi = __half22float2(*reinterpret_cast<half2*>(&ch[g][1]));
+                c[g][0] += lo.x; c[g][1] += lo.y; c[g][2] += hi.x; c[g][3] += hi.y;
             }
         }
         __syncthreads();
@@ -3719,6 +3744,21 @@ __device__ __forceinline__ void gemm2_body(const Exl3Desc& d, const half* __rest
         int t0 = m0 + g * 8 + 2 * q;
         if (t0 < T) { y[(size_t) t0 * d.n + n] = c[g][0]; y[(size_t) t0 * d.n + n + 8] = c[g][2]; }
         if (t0 + 1 < T) { y[(size_t) (t0 + 1) * d.n + n] = c[g][1]; y[(size_t) (t0 + 1) * d.n + n + 8] = c[g][3]; }
+    }
+}
+
+// exl3_gemm2 with f16 slab accumulation (BESPOKE_PF_H16ACC=1).
+extern "C" __global__ void exl3_gemm2h(const Exl3Desc* __restrict__ desc, const half* __restrict__ xr, float* __restrict__ y, int T)
+{
+    __shared__ __align__(16) half sX[GT2][GK2 + 8];
+    const Exl3Desc d = *desc;
+    int n0 = blockIdx.x * 64, m0 = blockIdx.y * GT2;
+    switch (d.half_k * 16 + d.ka)
+    {
+#define GG(KA, H) case H * 16 + KA: gemm2_body<KA, H, true>(d, xr, y, T, m0, n0, sX); break;
+        GG(2, 0) GG(3, 0) GG(4, 0) GG(5, 0) GG(6, 0) GG(7, 0) GG(8, 0)
+        GG(1, 1) GG(2, 1) GG(3, 1) GG(4, 1)
+#undef GG
     }
 }
 
