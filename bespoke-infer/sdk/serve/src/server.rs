@@ -96,6 +96,12 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
     let common = lcp(&have, &job.prompt);
     let limit = common.min(job.prompt.len() - 1);
     let checkpoints = backend.checkpoints();
+    if std::env::var("BESPOKE_REUSE_DEBUG").is_ok() && common < have.len() && common > 0 {
+        // Where the new prompt leaves the live sequence (reply re-rendered differently? N.3e).
+        let a = common.saturating_sub(4);
+        eprintln!("[reuse] live {} tokens, prompt {}, common {}; live[{a}..] {:?} vs prompt[{a}..] {:?}", have.len(), job.prompt.len(),
+                  common, &have[a..(common + 6).min(have.len())], &job.prompt[a..(common + 6).min(job.prompt.len())]);
+    }
     let live_reuse = if common == have.len() && common < job.prompt.len() {
         common
     } else {
