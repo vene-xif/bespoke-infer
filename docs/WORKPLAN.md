@@ -301,8 +301,8 @@ identity or unchanged KL, confirmed on held-out cases and full W1–W5 (no overf
   - N.3g (2026-11-12 evening, from ncu): prefill `exl3_gemm2` is latency-bound (long-scoreboard stalls on the
     synchronous activation-slab load, 0.77 eligible of 4.82 warps; 72 registers → 7 blocks/SM, so a 1k-token chunk's
     640 blocks run as 1.1 waves): cp.async double-buffered slabs (default) + a 64-register variant
-    (BESPOKE_PF_G2LB=1) A/B. Verify attention batched over the draft rows (one launch per kernel instead of ~6 per
-    row; decode attention was 1.07 vs Strata 0.38 s per 512 tokens), BESPOKE_ATTN_ROWS=0 for the old loop.
+    (BESPOKE_PF_G2LB=1) A/B (L-081 / L-082). Verify attention batched over the draft rows (one launch per kernel instead of ~6 per
+    row; decode attention was 1.07 vs Strata 0.38 s per 512 tokens), BESPOKE_ATTN_ROWS=0 for the old loop (L-083).
   - Original N.3 text: Largest gap first: Strata-does / we-do table from source → change → A/B → re-profile. Includes
   revisiting DMA staging (V.2) on 3.18 (smaller experts, higher hit rate) with a method-parity check against Strata's
   copy-engine path, and re-checking the CPU-expert path's parity (L-060) before relying on its rejection.

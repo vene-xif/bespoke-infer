@@ -701,7 +701,7 @@ struct Kernels {
     attn_partial: CudaFunction,
     attn_merge: CudaFunction,
     qsa_score: CudaFunction,
-    /// Verify-row variants (L-082): one launch for all rows.
+    /// Verify-row variants (L-083): one launch for all rows.
     attn_prep_r: CudaFunction,
     qsa_score_r: CudaFunction,
     qsa_select2_r: CudaFunction,
@@ -3054,7 +3054,7 @@ impl<'a> Engine<'a> {
         Ok(att)
     }
 
-    /// `attention_core` for `t` consecutive rows at positions p0.. in one launch per kernel (cuda LOG L-082): the
+    /// `attention_core` for `t` consecutive rows at positions p0.. in one launch per kernel (cuda LOG L-083): the
     /// indexer runs per row (a completing block reads the raw keys of earlier rows), everything else batched with the
     /// row as an extra grid dimension, the same arithmetic per row. `prm` = row 0's scalars, 8 ints per row. Returns
     /// None (caller loops `attention_core`) unless every row takes the same dense / QSA branch with the default

@@ -86,7 +86,7 @@ impl PrefillKernels {
         } else {
             let fm = ctx.load_module(Ptx::from_binary(crate::cubins::FLASHNEXT.to_vec()))?;
             // BESPOKE_PF_H16ACC=1 (N.3f): the dense EXL3 GEMM accumulates each 64-k slab in f16 (2x mma rate).
-            // BESPOKE_PF_G2LB=1 (L-081): the f32 kernel capped at 64 registers, 8 blocks per SM.
+            // BESPOKE_PF_G2LB=1 (L-082): the f32 kernel capped at 64 registers, 8 blocks per SM.
             let g2name = if std::env::var("BESPOKE_PF_H16ACC").as_deref() == Ok("1") {
                 "exl3_gemm2h"
             } else if std::env::var("BESPOKE_PF_G2LB").as_deref() == Ok("1") {

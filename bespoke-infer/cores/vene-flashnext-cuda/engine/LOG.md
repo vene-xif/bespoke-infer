@@ -1189,3 +1189,11 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   (24 GiB), 64k (resumed 16k) 37.7 / 37.3 vs 37.4 / 37.1 s. The page-locked arena leaves less page cache for the
   n-gram rows (available 68 → 51 GB), so fresh prompts read more of them from disk. Reopen with a cheaper resume from
   disk (pinned bounce reads) or the n-gram table in a dedicated RAM cache.
+
+## L-080 · Sampling candidates on the device (BESPOKE_CANDS, top-32 per verified row) — ADOPTED (default on)
+- **What:** in sampled serving, each verified row returns its top-32 (logit, id) pairs instead of the full logits
+  whenever the sampler's distribution is fully determined by them (`cands_exact`: top-k ≤ 32, or min-p / top-p mass
+  inside the 32); otherwise the full row as before. Unit test: same distribution as the full-logit path.
+- **Result (`sim/cands`, through the shell, owner's sampling, W1 4 × 2000 tokens + W2 6 prompts, interleaved ×2):**
+  W1 68.4 / 63.2 t/s (off) vs 68.5 / 64.3 (on), W2 median 65.1 / 62.7 vs 64.5 / 65.1. +0.9 % W1, +1.4 % W2 — within
+  run-to-run noise but never worse; it removes ~1 MB of DtoH per verify round. Kept on.

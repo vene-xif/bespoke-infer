@@ -354,7 +354,7 @@ __device__ __forceinline__ void attn_prep_body(const float* __restrict__ q_raw, 
 }
 extern "C" __global__ void attn_prep(const float* __restrict__ q_raw, const float* __restrict__ k_raw, const float* __restrict__ v_raw, const void* __restrict__ qn_w, const void* __restrict__ kn_w, int wtype, float* __restrict__ q, float* __restrict__ gate, half* __restrict__ kcache, half* __restrict__ vcache, int nh, int nkv, int hd, int rot, const int* __restrict__ prm, float theta, float eps)
 { attn_prep_body(q_raw, k_raw, v_raw, qn_w, kn_w, wtype, q, gate, kcache, vcache, nh, nkv, hd, rot, prm, theta, eps); }
-// Verify rows (cuda LOG L-082): the decode kernel once per row in one launch, row = the extra grid dimension; each
+// Verify rows (cuda LOG L-083): the decode kernel once per row in one launch, row = the extra grid dimension; each
 // row's pointers offset by its stride, its scalars at prm + 8 * row. Same arithmetic per row as the decode kernel.
 extern "C" __global__ void attn_prep_r(const float* __restrict__ q_raw, const float* __restrict__ k_raw, const float* __restrict__ v_raw,
                                        const void* __restrict__ qn_w, const void* __restrict__ kn_w, int wtype,
@@ -3786,7 +3786,7 @@ __device__ __forceinline__ void gemm2_body(const Exl3Desc& d, const half* __rest
     };
     uint32_t nw0, nw1;
     ldw(0, nw0, nw1);
-    // Activation slabs [GT2 tokens][64 k] double-buffered with cp.async (cuda LOG L-080: the synchronous slab load was the
+    // Activation slabs [GT2 tokens][64 k] double-buffered with cp.async (cuda LOG L-081: the synchronous slab load was the
     // kernel's top stall, long scoreboard): the next slab streams in while this one is used. sX holds 2 * GT2 rows.
     auto load_slab = [&](int k0s, int buf) {
         for (int i = threadIdx.x; i < GT2 * GK2 / 8; i += blockDim.x)
@@ -3907,7 +3907,7 @@ extern "C" __global__ void exl3_gemm2(const Exl3Desc* __restrict__ desc, const h
     }
 }
 
-// exl3_gemm2 capped at 64 registers for 8 blocks per SM (BESPOKE_PF_G2LB=1, cuda LOG L-081): 7 per SM left the
+// exl3_gemm2 capped at 64 registers for 8 blocks per SM (BESPOKE_PF_G2LB=1, cuda LOG L-082): 7 per SM left the
 // 640-block grid of a 1k-token chunk a ~10 %-full second wave.
 extern "C" __global__ void __launch_bounds__(128, 8) exl3_gemm2_lb8(const Exl3Desc* __restrict__ desc, const half* __restrict__ xr, float* __restrict__ y, int T)
 {
