@@ -280,11 +280,25 @@ identity or unchanged KL, confirmed on held-out cases and full W1–W5 (no overf
   W3 4k/8k, W4 ×2, W5 32k/64k; summarizer with STRATA-BASELINE metrics) against Strata (`gsq-base-bench.json`, the
   owner's base-model config, installed version) and our shell (3.18); plus `depth_sweep.py` on both. Output: the gap
   table (row, Strata, ours, ratio).
-- [ ] **N.2 Profiles.** nsys (CUDA + OS runtime + CPU sampling, `--cuda-graph-trace=graph`) of both engines at the same
+- [x] **N.2 Profiles** (done 2026-11-12, WORKLOG "N.2"). nsys (CUDA + OS runtime + CPU sampling, `--cuda-graph-trace=graph`) of both engines at the same
   points: decode shallow (W1 prompt), decode deep (W5 32k), prefill 8k, prefill 32k+, cached follow-up turn (W3).
   Phase buckets: dense GEMV/GEMM, routed experts, attention/QSA, GDN, hyper-connections, head, sampling, MTP drafting,
   expert copies / cache swaps, host gaps (GPU idle). Per token and per round; % of bandwidth for weight kernels.
-- [ ] **N.3 Gap loop.** Largest gap first: Strata-does / we-do table from source → change → A/B → re-profile. Includes
+- [ ] **N.3 Gap loop** — order from N.2 (decode first, largest first):
+  - N.3a **Drafter fully resident** (Strata: dedicated 868 MiB draft layer, 0.6 ms per draft step, 2.1 ms per round;
+    ours ~5.6 ms per round, draft experts compete in the shared cache, L-043 reopen condition): `BESPOKE_MTP_PIN=1`.
+  - N.3b **Miss path**: our SM copy kernel `moe_stage` is 21 % of decode kernel time; Strata sends ~75 % of misses to
+    the CPU (~85 µs per expert, same GGUF weights as the GPU, in parallel with the GPU's hits) and ~25 % by copy-engine
+    DMA. First DMA (V.2 toggle) on 3.18, then the CPU share with method parity (same weights: an AVX2 EXL3 kernel —
+    estimated ~150 µs per expert compute-bound — or an equal-quality CPU format; KL must not rise).
+  - N.3c **Prompt-lookup (suffix) drafts** (Strata `--lookup-max-t 12`, windows up to 12 tokens; on by default).
+  - N.3d **Decode attention / QSA** (ours 1.07 s vs 0.38 s per 512 tokens at 8k: `attn_partial_gqa` 0.34 vs
+    `attn_chunk` 0.13, `qsa_select2` 0.19 vs `block_topk_wide` 0.13).
+  - N.3e **Reply reuse across turns** (we re-prefill our own last reply each turn) and **in-prompt checkpoints every
+    16,384 tokens** (Strata `--prompt-cache-every`).
+  - N.3f **Prefill kernels**: GDN chunked tensor-core scan (1.81 → 0.50 s per 32k), QSA block scores (0.96 → 0.22 s),
+    GEMMs (~10.7 vs ~7.5 s per 32k), our 16 % GPU idle. Target ~2,000–2,100 t/s (Strata kernel-bound).
+  - Original N.3 text: Largest gap first: Strata-does / we-do table from source → change → A/B → re-profile. Includes
   revisiting DMA staging (V.2) on 3.18 (smaller experts, higher hit rate) with a method-parity check against Strata's
   copy-engine path, and re-checking the CPU-expert path's parity (L-060) before relying on its rejection.
 - [ ] **N.4 Confirm** W1–W5 + depth sweep vs Strata, interleaved, after each landed group of changes; stop at parity on
