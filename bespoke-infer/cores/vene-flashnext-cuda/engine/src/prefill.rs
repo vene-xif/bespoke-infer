@@ -1536,7 +1536,8 @@ impl<'a> Engine<'a> {
             let nbi = nb_max as i32;
             {
                 let st = &self.layers[l];
-                if std::env::var("BESPOKE_PF_QSA_TC").as_deref() == Ok("1") && ihd == 128 {
+                // Tensor-core block scores (cuda LOG L-075), default on; BESPOKE_PF_QSA_TC=0: the warp-per-block kernel.
+                if std::env::var("BESPOKE_PF_QSA_TC").as_deref() != Ok("0") && ihd == 128 {
                     let ti = t as i32;
                     let mut b = s.launch_builder(&pk.qsa_score_tc);
                     b.arg(&iq).arg(st.block_keys.as_ref().unwrap()).arg(&mut scores).arg(&nbi).arg(&ihi).arg(&ihdi).arg(&ratioi).arg(&p0i).arg(&ti);

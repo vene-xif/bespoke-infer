@@ -1130,3 +1130,21 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
 - **Verdict:** NOT VIABLE NOW: at ≤ ~1/3 of misses the CPU share is worth ≤ ~4 % and competes with the staging copies
   for DDR. Kernel kept. **Reopen if:** a CPU-friendly encoding of equal KL for the cold experts (quant kit), or a CPU
   with much higher SIMD throughput.
+
+## L-073 · Decode attention v2 (BESPOKE_ATTN_V2): 32-key chunks + one butterfly for all heads — opt-in, KL pending
+- **Why (Strata's attn_chunk):** our partial kernel ran ~64 blocks per row on 82 SMs and reduced each key's dot for
+  each of the G = 12 heads separately (60 shuffles per key); v2: ~130 blocks, one transposed reduction (16 shuffles).
+- **Result (`sim/n3attn`, 5 cases × 2):** plain decode 17.45 → 17.22 ms/token (−1.3 %); spec numbers not comparable
+  (the summation order changes the greedy text). KL check queued (`sim/attnkl`).
+
+## L-074 · f16 slab accumulation in the prefill EXL3 GEMMs (BESPOKE_PF_H16ACC) — REJECTED
+- **Hypothesis:** the GEMMs are capped by GA102's f16-in / f32-accumulate tensor rate (~35 TFLOPs), f16 accumulation
+  runs 2×. **Result (`sim/n3c`):** prefill KL 0.1689 vs 0.1683 (12 cases, neutral), but 32k 22.5 vs 21.9–22.8 s and
+  64k 41.4 vs 39.8–40.7 s: no gain — the EXL3 GEMMs are not tensor-pipe bound (decode / issue / latency; ncu next).
+
+## L-075 · QSA block scores on tensor cores (BESPOKE_PF_QSA_TC) — ADOPTED (default on)
+- **Why (Strata's block_scores_tc):** `qsa_score_rows` (a warp per query × block, 4 shuffle-reduced dots) took 0.96 s of
+  a 32k prefill (Strata 0.22 s); the work is quadratic in the prompt. Built a WMMA kernel: 64 queries × 64 blocks per
+  CTA, one f16 GEMM per indexer head (f32 accumulate), relu + head sum in registers, causal mask on store.
+- **Result (`sim/n3c`):** prefill KL 0.1674 vs 0.1683 (12 cases); 32k 20.87–21.06 vs 21.88–22.83 s (−5 %), 64k
+  (16k resumed) 37.0–37.2 vs 39.8–40.7 s (−8 %); greedy output identical (md5) on both prompts.
