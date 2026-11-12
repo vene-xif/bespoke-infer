@@ -18,6 +18,8 @@ pub struct PrefillKernels {
     dense_f32: CudaFunction,
     dense2: CudaFunction,
     gdn2: CudaFunction,
+    gdn_prep: CudaFunction,
+    gdn_seq3: CudaFunction,
     attn2: CudaFunction,
     /// Tiled tensor-core attention (cuda LOG L-052): default; BESPOKE_PF_ATTN=3 / 2 / 1 for the per-row kernels.
     attn_tile: Option<CudaFunction>,
@@ -110,6 +112,8 @@ impl PrefillKernels {
             dense_f32: f("dense_gemm_f32")?,
             dense2: f("dense_gemm2")?,
             gdn2: f("gdn_seq2")?,
+            gdn_prep: f("gdn_prep")?,
+            gdn_seq3: f("gdn_seq3")?,
             attn2: f(if std::env::var("BESPOKE_PF_ATTN").as_deref() == Ok("2") { "attn_rows2" } else { "attn_rows3" })?,
             attn_tile: if matches!(std::env::var("BESPOKE_PF_ATTN").as_deref(), Ok("3") | Ok("2") | Ok("1")) { None } else { Some(f("attn_tile")?) },
             attn_bitmap: f("attn_bitmap")?,
@@ -1422,7 +1426,25 @@ impl<'a> Engine<'a> {
         } else {
             // Column-parallel scan (registers), then the gated RMSNorm per (row, head).
             let mut oraw = tmp::<f32>(&s, t * vd)?;
-            {
+            if std::env::var("BESPOKE_PF_GDN3").as_deref() == Ok("1") {
+                // v3 (N.3f): normalization / beta / decay for all tokens first, then the barrier-free recurrence.
+                let (nkk, nvv) = (c.linear_num_key_heads, c.linear_num_value_heads);
+                let mut qn = tmp::<f32>(&s, t * nkk * 128)?;
+                let mut kn = tmp::<f32>(&s, t * nkk * 128)?;
+                let mut beta = tmp::<f32>(&s, t * nvv)?;
+                let mut decay = tmp::<f32>(&s, t * nvv)?;
+                {
+                    let mut b = s.launch_builder(&pk.gdn_prep);
+                    b.arg(&conv).arg(&chi).arg(&a).arg(&bb).arg(&a_log.data).arg(&dt.data).arg(&a_log.wtype)
+                        .arg(&mut qn).arg(&mut kn).arg(&mut beta).arg(&mut decay).arg(&nk).arg(&nv);
+                    unsafe { b.launch(g2(t, nkk + nvv, 128, 0))? };
+                }
+                let st = &mut self.layers[l];
+                let mut b = s.launch_builder(&pk.gdn_seq3);
+                b.arg(&conv).arg(&chi).arg(&qn).arg(&kn).arg(&beta).arg(&decay).arg(st.s.as_mut().unwrap())
+                    .arg(&mut oraw).arg(&nk).arg(&nv).arg(&ti).arg(&ck_s).arg(&sh_s).arg(&ck_s2).arg(&sh_s2);
+                unsafe { b.launch(g2(c.linear_num_value_heads, 4, 128, 0))? };
+            } else {
                 let st = &mut self.layers[l];
                 let mut b = s.launch_builder(&pk.gdn2);
                 b.arg(&conv).arg(&chi).arg(&a).arg(&bb).arg(st.s.as_mut().unwrap()).arg(&a_log.data).arg(&dt.data).arg(&a_log.wtype)

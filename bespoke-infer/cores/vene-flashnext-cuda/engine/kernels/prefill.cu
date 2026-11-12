@@ -1117,6 +1117,89 @@ extern "C" __global__ void gdn_seq2(const float* __restrict__ conv, int conv_str
 #pragma unroll
         for (int i = 0; i < 32; ++i) Shd2[(part * 32 + i) * dv + col] = st[i];
 }
+// GDN scan v3 (BESPOKE_PF_GDN3=1, WORKPLAN N.3f): the per-token q / k normalization, beta and decay leave the sequential
+// loop. gdn_prep (grid (T, nk + nv), 128 threads) computes them for all tokens at once with gdn_seq2's exact arithmetic
+// (same reductions in the same order); gdn_seq3 runs only the recurrence, without block barriers (each thread reads its
+// 32 q / k values straight from the prepared rows). Bit-identical to gdn_seq2, checkpoints included.
+extern "C" __global__ void gdn_prep(const float* __restrict__ conv, int conv_stride, const float* __restrict__ a, const float* __restrict__ b,
+                                    const void* __restrict__ a_log, const void* __restrict__ dt_bias, int pwtype,
+                                    float* __restrict__ qn, float* __restrict__ kn, float* __restrict__ beta_o, float* __restrict__ decay_o,
+                                    int nk, int nv)
+{
+    const int dk = 128;
+    __shared__ float red[8];
+    int t = blockIdx.x, h = blockIdx.y, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    if (h < nk)
+    {
+        int kd = nk * dk;
+        const float* cr = conv + (size_t) t * conv_stride;
+        float qv = cr[h * dk + tid], kv = cr[kd + h * dk + tid];
+        float qs = qv * qv, ks = kv * kv;
+        for (int o = 16; o > 0; o >>= 1) { qs += __shfl_xor_sync(0xffffffff, qs, o); ks += __shfl_xor_sync(0xffffffff, ks, o); }
+        if (lane == 0) { red[warp] = qs; red[4 + warp] = ks; }
+        __syncthreads();
+        float qnn = red[0] + red[1] + red[2] + red[3], knn = red[4] + red[5] + red[6] + red[7];
+        qn[((size_t) t * nk + h) * dk + tid] = qv * rsqrtf(qnn + 1e-6f) * rsqrtf((float) dk);
+        kn[((size_t) t * nk + h) * dk + tid] = kv * rsqrtf(knn + 1e-6f);
+    }
+    else if (tid == 0)
+    {
+        int hv = h - nk;
+        float alog = expf(ldw(a_log, pwtype, hv)), dtb = ldw(dt_bias, pwtype, hv);
+        beta_o[(size_t) t * nv + hv] = sigm(b[(size_t) t * nv + hv]);
+        decay_o[(size_t) t * nv + hv] = expf(-alog * softplus_(a[(size_t) t * nv + hv] + dtb));
+    }
+}
+
+extern "C" __global__ void gdn_seq3(const float* __restrict__ conv, int conv_stride, const float* __restrict__ qn, const float* __restrict__ kn,
+                                    const float* __restrict__ beta_i, const float* __restrict__ decay_i, float* __restrict__ S,
+                                    float* __restrict__ oraw, int nk, int nv, int T, int ck, float* __restrict__ shadow, int ck2,
+                                    float* __restrict__ shadow2)
+{
+    const int dk = 128, dv = 128;
+    int hv = blockIdx.x, cg = blockIdx.y, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    int part = lane >> 3, col = cg * 32 + warp * 8 + (lane & 7);
+    int hk = hv / (nv / nk), kd = nk * dk;
+    float* Sh = S + (size_t) hv * dk * dv;
+    float st[32];
+#pragma unroll
+    for (int i = 0; i < 32; ++i) st[i] = Sh[(part * 32 + i) * dv + col];
+    float* Shd = shadow ? shadow + (size_t) hv * dk * dv : nullptr;
+    float* Shd2 = shadow2 ? shadow2 + (size_t) hv * dk * dv : nullptr;
+    for (int t = 0; t < T; ++t)
+    {
+        if (Shd && t == ck)
+#pragma unroll
+            for (int i = 0; i < 32; ++i) Shd[(part * 32 + i) * dv + col] = st[i];
+        if (Shd2 && t == ck2)
+#pragma unroll
+            for (int i = 0; i < 32; ++i) Shd2[(part * 32 + i) * dv + col] = st[i];
+        const float* qr = qn + ((size_t) t * nk + hk) * dk + part * 32;
+        const float* kr = kn + ((size_t) t * nk + hk) * dk + part * 32;
+        float beta = beta_i[(size_t) t * nv + hv], decay = decay_i[(size_t) t * nv + hv];
+        float mem = 0.f;
+#pragma unroll
+        for (int i = 0; i < 32; ++i) { st[i] *= decay; mem += st[i] * kr[i]; }
+        mem += __shfl_xor_sync(0xffffffff, mem, 8);
+        mem += __shfl_xor_sync(0xffffffff, mem, 16);
+        float delta = (conv[(size_t) t * conv_stride + 2 * kd + hv * dv + col] - mem) * beta;
+        float o = 0.f;
+#pragma unroll
+        for (int i = 0; i < 32; ++i) { st[i] += kr[i] * delta; o += st[i] * qr[i]; }
+        o += __shfl_xor_sync(0xffffffff, o, 8);
+        o += __shfl_xor_sync(0xffffffff, o, 16);
+        if (part == 0) oraw[(size_t) t * nv * dv + hv * dv + col] = o;
+    }
+#pragma unroll
+    for (int i = 0; i < 32; ++i) Sh[(part * 32 + i) * dv + col] = st[i];
+    if (Shd && ck == T)
+#pragma unroll
+        for (int i = 0; i < 32; ++i) Shd[(part * 32 + i) * dv + col] = st[i];
+    if (Shd2 && ck2 == T)
+#pragma unroll
+        for (int i = 0; i < 32; ++i) Shd2[(part * 32 + i) * dv + col] = st[i];
+}
+
 // Gated RMSNorm of the GDN output per (row, head): out = o / rms(o) * w * sigmoid(z). Grid (T * nv), 128 threads.
 extern "C" __global__ void gdn_norm_rows(const float* __restrict__ oraw, const float* __restrict__ z, const void* __restrict__ norm_w, int pwtype,
                                          float* __restrict__ out, float eps)
