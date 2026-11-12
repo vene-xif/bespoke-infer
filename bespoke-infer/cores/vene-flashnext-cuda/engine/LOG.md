@@ -1197,3 +1197,11 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
 - **Result (`sim/cands`, through the shell, owner's sampling, W1 4 × 2000 tokens + W2 6 prompts, interleaved ×2):**
   W1 68.4 / 63.2 t/s (off) vs 68.5 / 64.3 (on), W2 median 65.1 / 62.7 vs 64.5 / 65.1. +0.9 % W1, +1.4 % W2 — within
   run-to-run noise but never worse; it removes ~1 MB of DtoH per verify round. Kept on.
+
+## L-084 · Prefill GDN scan v3 (BESPOKE_PF_GDN3=1: per-token prep for all tokens, barrier-free recurrence) — REJECTED
+- **What:** `gdn_prep` computes the q / k normalization, beta and decay of every token up front; `gdn_seq3` runs the
+  recurrence with gdn_seq2's arithmetic and no per-token barriers.
+- **Result (`sim/gdn3`):** prefill logits bit-identical (code_4097, natural_4097). W5 code-1 32k / 64k (16k resumed),
+  interleaved ×2: v2 23.3 / 37.9 s and 21.6 / 38.7 s; v3 23.0 / 40.4 s and 23.0 / 40.6 s. No gain at 32k, +5 % at
+  64k (the prep pass is an extra full read / write of the gate inputs). Kept opt-in. Strata's tensor-core chunked scan
+  (0.50 vs our 1.81 s per 32k) is the method to copy instead; reopen as that.
