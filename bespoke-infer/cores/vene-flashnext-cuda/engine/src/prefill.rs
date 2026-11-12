@@ -100,7 +100,10 @@ impl PrefillKernels {
             } else {
                 "exl3_gemm2"
             };
-            let hx = if g2name == "exl3_gemm2h" { "h" } else { "" };
+            // BESPOKE_PF_G2SW=1 (L-087): the trellis words staged in shared memory (all three f32 kernels).
+            let sw = g2name == "exl3_gemm2" && std::env::var("BESPOKE_PF_G2SW").as_deref() == Ok("1");
+            let g2name = if sw { "exl3_gemm2_sw" } else { g2name };
+            let hx = if g2name == "exl3_gemm2h" { "h" } else if sw { "_sw" } else { "" };
             (Some(fm.load_function(g2name)?), Some(fm.load_function(&format!("exl3_gemm2_grouped{hx}"))?),
              Some(fm.load_function(&format!("exl3_gemm2_grouped_gu{hx}"))?), Some(fm.load_function("dense_gemm3")?))
         };

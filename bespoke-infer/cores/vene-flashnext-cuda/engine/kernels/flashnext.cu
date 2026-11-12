@@ -3767,9 +3767,11 @@ extern "C" __global__ void argmax_prob(const float* __restrict__ logits, int n, 
 // (as the v11 GEMV) and applies it to all GT2/8 token groups; activations are staged 4 k-tiles (64 k) at a time.
 #define GT2 64
 #define GK2 64
-template <int KA, int HALF, bool H16 = false>
+// SW (BESPOKE_PF_G2SW=1, cuda LOG L-087): the slab's trellis words staged in shared memory by cp.async with the
+// activations (double-buffered) and read from there, instead of a one-k-tile register prefetch + shuffles.
+template <int KA, int HALF, bool H16 = false, bool SW = false>
 __device__ __forceinline__ void gemm2_body(const Exl3Desc& d, const half* __restrict__ xr, float* __restrict__ y, int T, int m0, int n0,
-                                           half (*sX)[GK2 + 8])
+                                           half (*sX)[GK2 + 8], uint32_t (*sW)[4][4][64] = nullptr)
 {
     int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     int tiles_n = d.n / 16, tiles_k = d.k / 16;
@@ -3794,8 +3796,8 @@ __device__ __forceinline__ void gemm2_body(const Exl3Desc& d, const half* __rest
             if (nwords > 32) w1 = lane + 32 < nwords ? tp[lane + 32] : 0u;
         }
     };
-    uint32_t nw0, nw1;
-    ldw(0, nw0, nw1);
+    uint32_t nw0 = 0u, nw1 = 0u;
+    if constexpr (!SW) ldw(0, nw0, nw1);
     // Activation slabs [GT2 tokens][64 k] double-buffered with cp.async (cuda LOG L-081: the synchronous slab load was the
     // kernel's top stall, long scoreboard): the next slab streams in while this one is used. sX holds 2 * GT2 rows.
     auto load_slab = [&](int k0s, int buf) {
@@ -3806,6 +3808,18 @@ __device__ __forceinline__ void gemm2_body(const Exl3Desc& d, const half* __rest
             const half* src = ok ? xr + (size_t) (m0 + r) * d.k + k0s + cc : xr;
             uint32_t dst = (uint32_t) __cvta_generic_to_shared(&sX[buf * GT2 + r][cc]);
             asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(dst), "l"(src), "r"(ok ? 16 : 0));
+        }
+        if constexpr (SW)
+        {
+            constexpr int pt = nwords / 4;   // 16-byte pieces a tile
+            for (int p = lane; p < 4 * pt; p += 32)
+            {
+                int kk = p / pt, pc = (p % pt) * 4, kt = k0s / 16 + kk;
+                bool ok = live && kt < tiles_k;
+                const uint32_t* src = ok ? base + ((size_t) kt * tiles_n + nt) * nwords + pc : base;
+                uint32_t dst = (uint32_t) __cvta_generic_to_shared(&sW[buf][warp][kk][pc]);
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(dst), "l"(src), "r"(ok ? 16 : 0));
+            }
         }
         asm volatile("cp.async.commit_group;\n");
     };
@@ -3833,9 +3847,16 @@ __device__ __forceinline__ void gemm2_body(const Exl3Desc& d, const half* __rest
         {
             int kt = k0 / 16 + kk;
             if (kt >= tiles_k) break;
+            uint32_t A, B, C;
+            if constexpr (SW)
+            {
+                const uint32_t* tw = sW[buf][warp][kk];
+                A = tw[wi0]; B = tw[wi1]; C = tw[wi2];
+            }
+            else
+            {
             uint32_t w0 = nw0, w1 = nw1;
             ldw(kt + 1, nw0, nw1);
-            uint32_t A, B, C;
             if (nwords > 32)
             {
                 uint32_t a0 = __shfl_sync(0xffffffff, w0, wi0 & 31), a1 = __shfl_sync(0xffffffff, w1, wi0 & 31);
@@ -3848,6 +3869,7 @@ __device__ __forceinline__ void gemm2_body(const Exl3Desc& d, const half* __rest
                 A = __shfl_sync(0xffffffff, w0, wi0);
                 B = __shfl_sync(0xffffffff, w0, wi1);
                 C = __shfl_sync(0xffffffff, w0, wi2);
+            }
             }
             uint32_t D = __funnelshift_l(B, A, st0), E = __funnelshift_l(C, B, st0), F = C << st0;
             half2 d01 = decode_mul1_2(win16<rel_bit(0, KA, HALF)>(D, E, F), win16<rel_bit(1, KA, HALF)>(D, E, F));
@@ -4133,6 +4155,61 @@ extern "C" __global__ void exl3_gemm2_grouped_guh(const Exl3Desc* __restrict__ d
     switch (d.half_k * 16 + d.ka)
     {
 #define GG(KA, H) case H * 16 + KA: gemm2_body<KA, H, true>(d, xw, yw, wk.rows, 0, n0, sX); break;
+        GG(2, 0) GG(3, 0) GG(4, 0) GG(5, 0) GG(6, 0) GG(7, 0) GG(8, 0)
+        GG(1, 1) GG(2, 1) GG(3, 1) GG(4, 1)
+#undef GG
+        default: __trap();
+    }
+}
+
+// Staged-word variants (BESPOKE_PF_G2SW=1, cuda LOG L-087).
+#define G2SW_SMEM __shared__ __align__(16) half sX[2 * GT2][GK2 + 8]; __shared__ __align__(16) uint32_t sW[2][4][4][64];
+extern "C" __global__ void exl3_gemm2_sw(const Exl3Desc* __restrict__ desc, const half* __restrict__ xr, float* __restrict__ y, int T)
+{
+    G2SW_SMEM
+    const Exl3Desc d = *desc;
+    int n0 = blockIdx.x * 64, m0 = blockIdx.y * GT2;
+    switch (d.half_k * 16 + d.ka)
+    {
+#define GG(KA, H) case H * 16 + KA: gemm2_body<KA, H, false, true>(d, xr, y, T, m0, n0, sX, sW); break;
+        GG(2, 0) GG(3, 0) GG(4, 0) GG(5, 0) GG(6, 0) GG(7, 0) GG(8, 0)
+        GG(1, 1) GG(2, 1) GG(3, 1) GG(4, 1)
+#undef GG
+        default: __trap();
+    }
+}
+extern "C" __global__ void exl3_gemm2_grouped_sw(const Exl3Desc* __restrict__ descs, const WorkG* __restrict__ work,
+                                                 const half* __restrict__ xr, float* __restrict__ y)
+{
+    G2SW_SMEM
+    const WorkG wk = work[blockIdx.y];
+    const Exl3Desc d = descs[wk.desc];
+    int n0 = blockIdx.x * 64;
+    const half* xw = xr + (size_t) wk.row0 * d.k;
+    float* yw = y + (size_t) wk.row0 * d.n;
+    switch (d.half_k * 16 + d.ka)
+    {
+#define GG(KA, H) case H * 16 + KA: gemm2_body<KA, H, false, true>(d, xw, yw, wk.rows, 0, n0, sX, sW); break;
+        GG(2, 0) GG(3, 0) GG(4, 0) GG(5, 0) GG(6, 0) GG(7, 0) GG(8, 0)
+        GG(1, 1) GG(2, 1) GG(3, 1) GG(4, 1)
+#undef GG
+        default: __trap();
+    }
+}
+extern "C" __global__ void exl3_gemm2_grouped_gu_sw(const Exl3Desc* __restrict__ descs, const WorkG* __restrict__ wg,
+                                                    const WorkG* __restrict__ wu, const half* __restrict__ xg,
+                                                    const half* __restrict__ xu, float* __restrict__ yg, float* __restrict__ yu, int nblk)
+{
+    G2SW_SMEM
+    const bool up = blockIdx.x >= nblk;
+    const WorkG wk = (up ? wu : wg)[blockIdx.y];
+    const Exl3Desc d = descs[wk.desc];
+    int n0 = (blockIdx.x - (up ? nblk : 0)) * 64;
+    const half* xw = (up ? xu : xg) + (size_t) wk.row0 * d.k;
+    float* yw = (up ? yu : yg) + (size_t) wk.row0 * d.n;
+    switch (d.half_k * 16 + d.ka)
+    {
+#define GG(KA, H) case H * 16 + KA: gemm2_body<KA, H, false, true>(d, xw, yw, wk.rows, 0, n0, sX, sW); break;
         GG(2, 0) GG(3, 0) GG(4, 0) GG(5, 0) GG(6, 0) GG(7, 0) GG(8, 0)
         GG(1, 1) GG(2, 1) GG(3, 1) GG(4, 1)
 #undef GG
