@@ -19,4 +19,6 @@ port = 8096
 load_timeout_s = 1800
 [core.env]
 BESPOKE_MTP = "1"
+# Backtraces on errors (captured only when an error is created; costs nothing otherwise).
+RUST_LIB_BACKTRACE = "1"
 BESPOKE_PCACHE_DIR = "/mnt/barbara/bespoke/pcache"
