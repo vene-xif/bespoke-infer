@@ -3740,16 +3740,30 @@ __device__ __forceinline__ void gemm2_body(const Exl3Desc& d, const half* __rest
     };
     uint32_t nw0, nw1;
     ldw(0, nw0, nw1);
-    for (int k0 = 0; k0 < d.k; k0 += GK2)
-    {
-        // Activation slab [GT2 tokens][64 k] (uint4 = 8 halves per load).
+    // Activation slabs [GT2 tokens][64 k] double-buffered with cp.async (cuda LOG L-080: the synchronous slab load was the
+    // kernel's top stall, long scoreboard): the next slab streams in while this one is used. sX holds 2 * GT2 rows.
+    auto load_slab = [&](int k0s, int buf) {
         for (int i = threadIdx.x; i < GT2 * GK2 / 8; i += blockDim.x)
         {
             int r = i / (GK2 / 8), cc = (i % (GK2 / 8)) * 8;
-            uint4 v = make_uint4(0u, 0u, 0u, 0u);
-            if (m0 + r < T && k0 + cc < d.k) v = *(const uint4*) (xr + (size_t) (m0 + r) * d.k + k0 + cc);
-            *(uint4*) &sX[r][cc] = v;
+            bool ok = m0 + r < T && k0s + cc < d.k;
+            const half* src = ok ? xr + (size_t) (m0 + r) * d.k + k0s + cc : xr;
+            uint32_t dst = (uint32_t) __cvta_generic_to_shared(&sX[buf * GT2 + r][cc]);
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(dst), "l"(src), "r"(ok ? 16 : 0));
         }
+        asm volatile("cp.async.commit_group;\n");
+    };
+    load_slab(0, 0);
+    for (int k0 = 0, it = 0; k0 < d.k; k0 += GK2, ++it)
+    {
+        const int buf = it & 1;
+        if (k0 + GK2 < d.k)
+        {
+            load_slab(k0 + GK2, buf ^ 1);
+            asm volatile("cp.async.wait_group 1;\n");
+        }
+        else
+            asm volatile("cp.async.wait_group 0;\n");
         __syncthreads();
         // H16 (BESPOKE_PF_H16ACC=1, N.3f): this slab's 4 k-tiles accumulate in f16, then join the f32 sums.
         uint32_t ch[GT2 / 8][2];
@@ -3788,7 +3802,7 @@ __device__ __forceinline__ void gemm2_body(const Exl3Desc& d, const half* __rest
 #pragma unroll
             for (int g = 0; g < GT2 / 8; ++g)
             {
-                const half* xs = &sX[g * 8 + gid][kk * 16];
+                const half* xs = &sX[buf * GT2 + g * 8 + gid][kk * 16];
                 uint32_t b0 = *(const uint32_t*) (xs + 2 * q), b1 = *(const uint32_t*) (xs + 8 + 2 * q);
                 if (H16) mma16816h(ch[g], a0, a1, a2, a3, b0, b1);
                 else mma16816(c[g], a0, a1, a2, a3, b0, b1);
@@ -3819,7 +3833,7 @@ __device__ __forceinline__ void gemm2_body(const Exl3Desc& d, const half* __rest
 // exl3_gemm2 with f16 slab accumulation (BESPOKE_PF_H16ACC=1).
 extern "C" __global__ void exl3_gemm2h(const Exl3Desc* __restrict__ desc, const half* __restrict__ xr, float* __restrict__ y, int T)
 {
-    __shared__ __align__(16) half sX[GT2][GK2 + 8];
+    __shared__ __align__(16) half sX[2 * GT2][GK2 + 8];
     const Exl3Desc d = *desc;
     int n0 = blockIdx.x * 64, m0 = blockIdx.y * GT2;
     switch (d.half_k * 16 + d.ka)
@@ -3834,7 +3848,24 @@ extern "C" __global__ void exl3_gemm2h(const Exl3Desc* __restrict__ desc, const 
 // grid (n/64, ceil(T/64)), 128 threads.
 extern "C" __global__ void exl3_gemm2(const Exl3Desc* __restrict__ desc, const half* __restrict__ xr, float* __restrict__ y, int T)
 {
-    __shared__ __align__(16) half sX[GT2][GK2 + 8];
+    __shared__ __align__(16) half sX[2 * GT2][GK2 + 8];
+    const Exl3Desc d = *desc;
+    int n0 = blockIdx.x * 64, m0 = blockIdx.y * GT2;
+    switch (d.half_k * 16 + d.ka)
+    {
+#define GG(KA, H) case H * 16 + KA: gemm2_body<KA, H>(d, xr, y, T, m0, n0, sX); break;
+        GG(2, 0) GG(3, 0) GG(4, 0) GG(5, 0) GG(6, 0) GG(7, 0) GG(8, 0)
+        GG(1, 1) GG(2, 1) GG(3, 1) GG(4, 1)
+#undef GG
+        default: __trap();
+    }
+}
+
+// exl3_gemm2 capped at 64 registers for 8 blocks per SM (BESPOKE_PF_G2LB=1, cuda LOG L-081): 7 per SM left the
+// 640-block grid of a 1k-token chunk a ~10 %-full second wave.
+extern "C" __global__ void __launch_bounds__(128, 8) exl3_gemm2_lb8(const Exl3Desc* __restrict__ desc, const half* __restrict__ xr, float* __restrict__ y, int T)
+{
+    __shared__ __align__(16) half sX[2 * GT2][GK2 + 8];
     const Exl3Desc d = *desc;
     int n0 = blockIdx.x * 64, m0 = blockIdx.y * GT2;
     switch (d.half_k * 16 + d.ka)
@@ -3971,7 +4002,7 @@ struct WorkG { int desc; int row0; int rows; int pad_; };
 extern "C" __global__ void exl3_gemm2_grouped(const Exl3Desc* __restrict__ descs, const WorkG* __restrict__ work,
                                               const half* __restrict__ xr, float* __restrict__ y)
 {
-    __shared__ __align__(16) half sX[GT2][GK2 + 8];
+    __shared__ __align__(16) half sX[2 * GT2][GK2 + 8];
     const WorkG wk = work[blockIdx.y];
     const Exl3Desc d = descs[wk.desc];
     int n0 = blockIdx.x * 64;
@@ -3991,7 +4022,7 @@ extern "C" __global__ void exl3_gemm2_grouped(const Exl3Desc* __restrict__ descs
 extern "C" __global__ void exl3_gemm2_groupedh(const Exl3Desc* __restrict__ descs, const WorkG* __restrict__ work,
                                               const half* __restrict__ xr, float* __restrict__ y)
 {
-    __shared__ __align__(16) half sX[GT2][GK2 + 8];
+    __shared__ __align__(16) half sX[2 * GT2][GK2 + 8];
     const WorkG wk = work[blockIdx.y];
     const Exl3Desc d = descs[wk.desc];
     int n0 = blockIdx.x * 64;
@@ -4014,7 +4045,7 @@ extern "C" __global__ void exl3_gemm2_grouped_gu(const Exl3Desc* __restrict__ de
                                                  const WorkG* __restrict__ wu, const half* __restrict__ xg,
                                                  const half* __restrict__ xu, float* __restrict__ yg, float* __restrict__ yu, int nblk)
 {
-    __shared__ __align__(16) half sX[GT2][GK2 + 8];
+    __shared__ __align__(16) half sX[2 * GT2][GK2 + 8];
     const bool up = blockIdx.x >= nblk;
     const WorkG wk = (up ? wu : wg)[blockIdx.y];
     const Exl3Desc d = descs[wk.desc];
@@ -4036,7 +4067,7 @@ extern "C" __global__ void exl3_gemm2_grouped_guh(const Exl3Desc* __restrict__ d
                                                  const WorkG* __restrict__ wu, const half* __restrict__ xg,
                                                  const half* __restrict__ xu, float* __restrict__ yg, float* __restrict__ yu, int nblk)
 {
-    __shared__ __align__(16) half sX[GT2][GK2 + 8];
+    __shared__ __align__(16) half sX[2 * GT2][GK2 + 8];
     const bool up = blockIdx.x >= nblk;
     const WorkG wk = (up ? wu : wg)[blockIdx.y];
     const Exl3Desc d = descs[wk.desc];
