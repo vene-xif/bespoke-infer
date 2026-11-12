@@ -1061,3 +1061,13 @@ Entry template:
   - Built since (toggles, tests queued `sim/n3c`): decode attention v2 (BESPOKE_ATTN_V2), f16 slab accumulation in
     the prefill EXL3 GEMMs (BESPOKE_PF_H16ACC; our GEMMs sit at the f16-in / f32-accumulate tensor rate, ~35 TFLOPs on
     GA102, while Strata's int8 MMQ path is not capped there), QSA block scores on tensor cores (BESPOKE_PF_QSA_TC).
+- **Results (2026-11-12 evening):** L-069 in-prompt checkpoints ADOPTED (64k −20 %, exact); L-070 shared-early
+  REJECTED; L-072 CPU share with method parity NOT VIABLE (AVX2 EXL3 547–645 µs per expert on 6 threads vs Strata's
+  ~85 µs on IQ; the whole miss path is worth ≤ 12.5 % of plain decode, BESPOKE_STAGE_SKIP bound); L-073 attention v2
+  −1.3 % plain decode (KL pending); L-074 f16 accumulation REJECTED (no speed gain: the EXL3 GEMMs are not tensor-pipe
+  bound); L-075 QSA block scores on tensor cores ADOPTED (32k −5 %, 64k −8 %, KL neutral, output identical).
+- Verify phase profile (BESPOKE_PROF=ev, k4p7): events are positional, the single-row `a_proj` mark (draft step) also
+  carries the gap after the verify (host round trip); host gaps between verify and draft calls are a real cost
+  (untraced dec8k: GPU idle ~10 % for us vs ~7.6 % for Strata).
+- Queued: cold-row n-gram warming test, lookup diagnosis (proposal counters), attention v2 KL, then the full W1–W5 +
+  depth parity re-run with the new defaults (`parity/bespoke-1112b`).
