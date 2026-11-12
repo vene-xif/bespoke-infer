@@ -22,3 +22,6 @@ BESPOKE_MTP = "1"
 # Backtraces on errors (captured only when an error is created; costs nothing otherwise).
 RUST_LIB_BACKTRACE = "1"
 BESPOKE_PCACHE_DIR = "/mnt/barbara/bespoke/pcache"
+# 24 GiB of page-locked prompt cache (Strata parity: 40 GiB conversation cache; 8 GiB spilled 32k-64k checkpoints to
+# disk, imports 1.35-1.8 s vs Strata 0.8 s). ~67 GB stay available with the core loaded at 8 GiB.
+BESPOKE_PCACHE_RAM_MB = "24576"
