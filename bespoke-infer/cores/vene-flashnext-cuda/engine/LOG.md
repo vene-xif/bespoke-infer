@@ -1068,3 +1068,27 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   - The cached-turn gain is smaller than the old tail cost: one 75-token pass touches about as many experts as 68 + 7
     tokens did in two.
 - **Verdict:** ADOPTED (default).
+
+## L-066 · MTP layer experts pinned (BESPOKE_MTP_PIN) — REJECTED; L-067 draft-head subset (BESPOKE_MTP_DHEAD) — opt-in
+- **Why (Strata parity, WORKPLAN N.3a):** Strata's drafter has a dedicated 868 MiB VRAM region (all draft-layer experts
+  resident) and a draft head over a frequency-chosen 106,299-token subset (`rt/draft_vocab.bin`, 212.9 MiB); its draft
+  step costs 0.6 ms (STRATA_MTP_PROFILE), ours ~1.6–1.9 ms GPU + ~1 ms host per call. L-054 had tried "ids < N" — not
+  Strata's method (frequency subset).
+- **Built:** `ExpertCache::pin_layer` (infinite score, chunks never released); `make-draft-head` (head rows for the
+  subset, reconstructed from EXL3, int8 + f16 scale per 32, 275.7 MiB) + `BESPOKE_MTP_DHEAD` (greedy drafts over the
+  subset via gemv wtype 3, ids mapped back).
+- **Result (`sim/n3a2`, clean, 5 cases × 2, interleaved, ms/token):** base 15.75, PIN 15.84 (+0.6 %: drafting −0.2 ms,
+  verify +0.5 ms from the 512 lost slots), PIN + DHEAD 15.55 (−1.3 %: drafting −1.3 ms per round, acceptance
+  2.37 vs 2.40 tok/round). With Strata's draft settings (L-068): k4p7 14.52 vs k4p7 + DHEAD 14.44 (−0.5 %, noise).
+  Output identical in every run.
+- **Verdict:** PIN REJECTED (the drafter's cost is not its expert misses). DHEAD kept opt-in (within noise for 276 MiB
+  of VRAM); reopen with a smaller int4 subset head or a device-side draft chain.
+
+## L-068 · Draft settings: 4 drafts cut at p < 0.70 (Strata's --spec 4 --spec-min-p 0.70) — ADOPTED
+- **Method parity:** Strata drafts up to 4 MTP tokens while the draft layer is ≥ 70 % sure (~1.4 drafts per window);
+  our server drafted k = 2 always (BESPOKE_SPEC_K default 2, PMIN 0), while gpu-spec-eval defaults to k = 3, pmin 0.5
+  (so earlier A/Bs did not measure the server's setting).
+- **Result (`sim/n3k`, 5 cases × 2, interleaved, ms/token):** k2p0 (server) 15.97, k3p5 (tool) 15.81, **k4p7 14.52
+  (−9.1 % vs the server)**, k3p5 + DHEAD 15.50, k4p7 + DHEAD 14.44. Verify 29.0 → 27.1 ms per round (fewer rows on
+  average: fewer distinct experts), 2.24 → 2.33 tokens per round. Spec output identical to plain decoding in all runs.
+- **Verdict:** ADOPTED: BESPOKE_SPEC_K default 4, BESPOKE_SPEC_PMIN default 0.7 (server and core).

@@ -1255,13 +1255,14 @@ impl bespoke_serve::Backend for GpuBackend<'_> {
         if !self.eng.has_mtp() {
             return 0;
         }
-        std::env::var("BESPOKE_SPEC_K").ok().and_then(|v| v.parse().ok()).unwrap_or(2).min(7)
+        // Default 4 drafts cut at p < 0.70 (Strata's --spec 4 --spec-min-p 0.70; cuda LOG L-068: −9 % per token).
+        std::env::var("BESPOKE_SPEC_K").ok().and_then(|v| v.parse().ok()).unwrap_or(4).min(7)
     }
     fn draft(&mut self, last: u32, k: usize) -> Result<Vec<u32>> {
         if !self.spec_ready {
             return Ok(vec![]);
         }
-        let pmin: f32 = std::env::var("BESPOKE_SPEC_PMIN").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+        let pmin: f32 = std::env::var("BESPOKE_SPEC_PMIN").ok().and_then(|v| v.parse().ok()).unwrap_or(0.7);
         let mut out = vec![];
         let mut prev = last;
         for i in 0..k {
