@@ -973,3 +973,26 @@ Entry template:
 - **Gap list (ordered):** (1) decode verify cost (busy 13.6 vs 11.1 ms/token, more idle); (2) prefill kernels at depth
   (GEMMs ~3 s, GDN scan ~1.3 s, QSA scores ~0.7 s per 32k) + our 16 % idle; (3) reply reuse across turns; (4)
   block-boundary checkpoints inside long prompts; (5) the 7-token turn's fixed cost.
+
+## N.2 (cont.) · Decode breakdown, both engines · 2026-11-12
+- Node-level nsys (`prof/{bespoke,strata}-1112node/dec8k`, kernels inside graphs; inflates both, proportions valid),
+  same 512-token decode after the W1 1800000 prompt. Kernel time ours → Strata: matrix-vector work 4.12 s
+  (`batch_gemv11` 3.79, dense + experts mixed) → 3.58 s (dense mmvq 2.17, experts gu+down 1.10, bf16 0.31);
+  **missed-expert copies by SM kernel `moe_stage` 1.96 s (21 %)** → `fetch_blobs` 0.39 s (+ copy-engine DMA, CPU);
+  attention / QSA 1.07 → 0.38 s; EXL3 rotations 0.57 → activation quantize 0.19 s; hyper-connections 0.82 → 1.34 s
+  (ours better); GDN 0.39 → 0.29 s; Strata's GPU also spins 0.93 s in `wait_flag_ge` (waiting for host plans / CPU).
+- Strata's own profilers (bench mode `strata <args> --tokens-file --stats` with STRATA_VERIFY_PROFILE /
+  STRATA_MTP_PROFILE; `prof/strata-bench`; greedy degenerated into a repetition loop, so only the stage numbers
+  count): **CPU experts 2.72 distinct / 3.09 routed per layer per round, pool 11.2 ms per round → ~85 µs per CPU
+  expert at 25 GB/s** (gate/up 6.57, down 4.16 ms/round), **PCIe share 0.92 distinct experts per layer (90/256 of
+  the misses)**, so the CPU takes ~3/4 of the misses on VENE. **MTP drafting 2.11 ms per round** (0.6 ms per draft
+  step; head GEMV 0.26 ms; its draft layer's experts all in VRAM, 675 MiB) vs ours ~5.6 ms. Prompt-lookup (suffix)
+  drafts on by default (`--lookup-max-t 12`, windows up to 12 tokens). In-prompt checkpoints every 16,384 tokens
+  (`--prompt-cache-every`, default).
+- **Strata's prefill today was PLE-bound:** bench prefill 7,886 tokens in 8.54 s with "ple io ... blocked 5,265.7 ms
+  total" (64,355 SSD reads, p50 21 ms, `--ple-io direct` on the ntfs mount). That explains its 49 % GPU busy in the
+  prefill profiles and today's ~20 % lower prefill vs Nov 6 (probe 7.8k vs 18.2k rows/s). Its kernel-bound prefill is
+  ~2,000–2,100 t/s (W5 code / logs cases): that is the real prefill bar.
+- Our CPU-tier rejection (L-060) was not method parity: Strata computes the CPU share on the same GGUF weights the
+  GPU uses (~3.3 bpw), we used a separate 4-bit encoding (bigger, different numerics); Strata ~85 µs per expert,
+  ours 102–164 µs after V.5.
