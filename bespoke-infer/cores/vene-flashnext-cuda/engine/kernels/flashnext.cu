@@ -3800,6 +3800,26 @@ extern "C" __global__ void exl3_gemm2_grouped(const Exl3Desc* __restrict__ descs
     }
 }
 
+// exl3_gemm2_grouped with f16 slab accumulation (BESPOKE_PF_H16ACC=1).
+extern "C" __global__ void exl3_gemm2_groupedh(const Exl3Desc* __restrict__ descs, const WorkG* __restrict__ work,
+                                              const half* __restrict__ xr, float* __restrict__ y)
+{
+    __shared__ __align__(16) half sX[GT2][GK2 + 8];
+    const WorkG wk = work[blockIdx.y];
+    const Exl3Desc d = descs[wk.desc];
+    int n0 = blockIdx.x * 64;
+    const half* xw = xr + (size_t) wk.row0 * d.k;
+    float* yw = y + (size_t) wk.row0 * d.n;
+    switch (d.half_k * 16 + d.ka)
+    {
+#define GG(KA, H) case H * 16 + KA: gemm2_body<KA, H, true>(d, xw, yw, wk.rows, 0, n0, sX); break;
+        GG(2, 0) GG(3, 0) GG(4, 0) GG(5, 0) GG(6, 0) GG(7, 0) GG(8, 0)
+        GG(1, 1) GG(2, 1) GG(3, 1) GG(4, 1)
+#undef GG
+        default: __trap();
+    }
+}
+
 // Gate + up of one expert chunk in one launch (cuda LOG L-062): grid (2 * N/64, n_work); blocks x < nblk compute the
 // gate projection, the rest the up projection, each exactly as exl3_gemm2_grouped would (same body, same tiles). Two
 // separate launches ran ~1.2 waves per SM each (ncu: 58–62 % SM throughput vs 75 % at 4.7 waves).
@@ -3817,6 +3837,28 @@ extern "C" __global__ void exl3_gemm2_grouped_gu(const Exl3Desc* __restrict__ de
     switch (d.half_k * 16 + d.ka)
     {
 #define GG(KA, H) case H * 16 + KA: gemm2_body<KA, H>(d, xw, yw, wk.rows, 0, n0, sX); break;
+        GG(2, 0) GG(3, 0) GG(4, 0) GG(5, 0) GG(6, 0) GG(7, 0) GG(8, 0)
+        GG(1, 1) GG(2, 1) GG(3, 1) GG(4, 1)
+#undef GG
+        default: __trap();
+    }
+}
+
+// exl3_gemm2_grouped_gu with f16 slab accumulation (BESPOKE_PF_H16ACC=1).
+extern "C" __global__ void exl3_gemm2_grouped_guh(const Exl3Desc* __restrict__ descs, const WorkG* __restrict__ wg,
+                                                 const WorkG* __restrict__ wu, const half* __restrict__ xg,
+                                                 const half* __restrict__ xu, float* __restrict__ yg, float* __restrict__ yu, int nblk)
+{
+    __shared__ __align__(16) half sX[GT2][GK2 + 8];
+    const bool up = blockIdx.x >= nblk;
+    const WorkG wk = (up ? wu : wg)[blockIdx.y];
+    const Exl3Desc d = descs[wk.desc];
+    int n0 = (blockIdx.x - (up ? nblk : 0)) * 64;
+    const half* xw = (up ? xu : xg) + (size_t) wk.row0 * d.k;
+    float* yw = (up ? yu : yg) + (size_t) wk.row0 * d.n;
+    switch (d.half_k * 16 + d.ka)
+    {
+#define GG(KA, H) case H * 16 + KA: gemm2_body<KA, H, true>(d, xw, yw, wk.rows, 0, n0, sX); break;
         GG(2, 0) GG(3, 0) GG(4, 0) GG(5, 0) GG(6, 0) GG(7, 0) GG(8, 0)
         GG(1, 1) GG(2, 1) GG(3, 1) GG(4, 1)
 #undef GG

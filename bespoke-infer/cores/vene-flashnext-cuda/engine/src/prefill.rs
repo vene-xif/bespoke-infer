@@ -77,8 +77,9 @@ impl PrefillKernels {
             let fm = ctx.load_module(Ptx::from_binary(crate::cubins::FLASHNEXT.to_vec()))?;
             // BESPOKE_PF_H16ACC=1 (N.3f): the dense EXL3 GEMM accumulates each 64-k slab in f16 (2x mma rate).
             let g2name = if std::env::var("BESPOKE_PF_H16ACC").as_deref() == Ok("1") { "exl3_gemm2h" } else { "exl3_gemm2" };
-            (Some(fm.load_function(g2name)?), Some(fm.load_function("exl3_gemm2_grouped")?),
-             Some(fm.load_function("exl3_gemm2_grouped_gu")?), Some(fm.load_function("dense_gemm3")?))
+            let hx = if g2name == "exl3_gemm2h" { "h" } else { "" };
+            (Some(fm.load_function(g2name)?), Some(fm.load_function(&format!("exl3_gemm2_grouped{hx}"))?),
+             Some(fm.load_function(&format!("exl3_gemm2_grouped_gu{hx}"))?), Some(fm.load_function("dense_gemm3")?))
         };
         let rot_w = std::env::var("BESPOKE_ROT_W").as_deref() != Ok("0");
         let rw = |name: &str| if rot_w { format!("{name}_w") } else { name.to_owned() };
