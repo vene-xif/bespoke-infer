@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Phase V protocol (WORKPLAN): greedy gpu-spec-eval A/B of decode settings, one case per process, arms interleaved.
 
-Each arm is NAME=ENV (space-separated KEY=VALUE pairs, may be empty; MODEL=DIR picks another model for that arm). For every repetition, every case, every arm:
+Each arm is NAME=ENV (space-separated KEY=VALUE pairs, may be empty; MODEL=DIR picks another model for that arm; K=n / PMIN=p set gpu-spec-eval's --k / --pmin, default 3 / 0.5). For every repetition, every case, every arm:
 one `vene-flashnext-cuda gpu-spec-eval` process; the log is kept under OUT/. Reports per arm and case: plain ms per
 token, verify / drafting / total ms per round, tokens per round, cache hit rate, and whether the speculative output
 matched plain decoding; then per-arm means over cases.
@@ -67,8 +67,9 @@ def main():
                 log = f"{a.out}/{name}-{c}-r{rep}.log"
                 e = dict(os.environ, BESPOKE_MTP="1", **extra, **env)
                 model = e.pop("MODEL", MODEL)
+                kp = [x for key, flag in (("K", "--k"), ("PMIN", "--pmin")) if key in e for x in (flag, e.pop(key))]
                 cmd = [f"{REPO}/target/release/vene-flashnext-cuda", "gpu-spec-eval", "--model", model, "--ngram", NGRAM,
-                       "--inputs", INPUTS, "--case", c, "--prompt", str(a.prompt), "--n", str(a.n)]
+                       "--inputs", INPUTS, "--case", c, "--prompt", str(a.prompt), "--n", str(a.n)] + kp
                 with open(log, "w") as f:
                     subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, env=e, cwd=REPO)
                 r = parse(log)
