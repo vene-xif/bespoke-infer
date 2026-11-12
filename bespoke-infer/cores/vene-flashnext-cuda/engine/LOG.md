@@ -1115,3 +1115,18 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
 - **Why:** the 32k profile showed ~1.2 s of GPU idle between passes while 16k tokens' n-gram rows were read (random
   NVMe reads). **Test so far invalid:** the ckin arms repeat the same prompts, so the rows were page-cache hot after
   the first arm (on 21.85 / nowarm 21.77–21.86 s at 32k). Needs prompts with cold rows (distinct W5 cases per arm).
+
+## L-072 · CPU share of decode misses with method parity (same EXL3 weights, AVX2) — measured, not viable now
+- **Method parity:** Strata computes ~3/4 of its decode misses on the CPU from the GPU's own weights (~85 µs per IQ
+  expert, 25 GB/s); our L-060 used a separate 4-bit encoding (different, larger). Built the parity version: an AVX2
+  kernel over the pinned EXL3 store itself (bespoke-cpu `exl3.rs`: 8 trellis states per 64-bit load, exact f16 values
+  via F16C, sequential tile order; matches the reference at K = 3 / 3.5).
+- **Speed (VENE i5-12400F, `cpu_exl3_bench`, 64 distinct experts):** 547–645 µs per expert on 6 threads (2.7–3.1 ms
+  on 1); same on cherry (Ryzen 5 5500). The trellis decode alone is ~2.6 ns per 8 weights per core (microbenchmark):
+  ~0.25 ms per expert is the floor, 3× Strata's IQ cost. A token's ~48 misses would need ~26 ms of the pool per token.
+- **Upper bound of the miss path (`sim/n3skip`, BESPOKE_STAGE_SKIP=1, wrong output, timing only):** plain decode
+  17.41 → 15.24 ms per token (−12.5 %); verify per round 29.4 → 23.9 ms (spec numbers not comparable: the skipped
+  experts change the text).
+- **Verdict:** NOT VIABLE NOW: at ≤ ~1/3 of misses the CPU share is worth ≤ ~4 % and competes with the staging copies
+  for DDR. Kernel kept. **Reopen if:** a CPU-friendly encoding of equal KL for the cold experts (quant kit), or a CPU
+  with much higher SIMD throughput.
