@@ -701,6 +701,12 @@ struct Kernels {
     attn_partial: CudaFunction,
     attn_merge: CudaFunction,
     qsa_score: CudaFunction,
+    /// Verify-row variants (L-082): one launch for all rows.
+    attn_prep_r: CudaFunction,
+    qsa_score_r: CudaFunction,
+    qsa_select2_r: CudaFunction,
+    attn_partial_gqa_r: CudaFunction,
+    attn_merge_r: CudaFunction,
 }
 
 pub(crate) struct LayerState {
@@ -1598,6 +1604,11 @@ impl<'a> Engine<'a> {
             attn_partial: f("attn_partial")?,
             attn_merge: f("attn_merge")?,
             qsa_score: f("qsa_score")?,
+            attn_prep_r: f("attn_prep_r")?,
+            qsa_score_r: f("qsa_score_r")?,
+            qsa_select2_r: f("qsa_select2_r")?,
+            attn_partial_gqa_r: f("attn_partial_gqa_r")?,
+            attn_merge_r: f("attn_merge_r")?,
         };
         let s = &gpu.stream;
         let mut dense = HashMap::new();
@@ -3041,6 +3052,121 @@ impl<'a> Engine<'a> {
         self.mark_ev("a_core")?;
         let _ = &p;
         Ok(att)
+    }
+
+    /// `attention_core` for `t` consecutive rows at positions p0.. in one launch per kernel (cuda LOG L-082): the
+    /// indexer runs per row (a completing block reads the raw keys of earlier rows), everything else batched with the
+    /// row as an extra grid dimension, the same arithmetic per row. `prm` = row 0's scalars, 8 ints per row. Returns
+    /// None (caller loops `attention_core`) unless every row takes the same dense / QSA branch with the default
+    /// kernels (GQA partials, qsa_select2).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn attention_rows_core(
+        &mut self,
+        l: usize,
+        q_raw: &CudaSlice<f32>,
+        k_raw: &CudaSlice<f32>,
+        v_raw: &CudaSlice<f32>,
+        qk_ix: &CudaSlice<f32>,
+        t: usize,
+        prm: u64,
+        p0: usize,
+    ) -> Result<Option<CudaSlice<f32>>> {
+        let c = self.cfg.clone();
+        let (nh, nkv, hd) = (c.num_attention_heads, c.num_key_value_heads, c.head_dim);
+        let dense = p0 + 1 <= c.indexer_budget;
+        if std::env::var("BESPOKE_ATTN_ROWS").as_deref() == Ok("0")
+            || dense != (p0 + t <= c.indexer_budget)
+            || !(hd == 256 && nh / nkv <= 12)
+            || std::env::var("BESPOKE_ATTN_V2").as_deref() == Ok("1")
+            || std::env::var("BESPOKE_ATTN_GQA").as_deref() == Ok("0")
+            || std::env::var("BESPOKE_QSA_SEL").as_deref() == Ok("1")
+        {
+            return Ok(None);
+        }
+        let p = format!("{}.self_attn", layer_name(&c, l));
+        let s = self.gpu.stream.clone();
+        let rot = (hd as f64 * c.rope_parameters.partial_rotary_factor) as i32;
+        let theta = c.rope_parameters.rope_theta as f32;
+        let eps = c.rms_norm_eps as f32;
+        let mut q = tmp::<f32>(&s, t * nh * hd)?;
+        let mut gate = tmp::<f32>(&s, t * nh * hd)?;
+        let qn = dget(&self.dense, &format!("{p}.q_norm.weight"))?;
+        let kn = dget(&self.dense, &format!("{p}.k_norm.weight"))?;
+        let (nhi, nkvi, hdi) = (nh as i32, nkv as i32, hd as i32);
+        {
+            let st = &mut self.layers[l];
+            let mut b = s.launch_builder(&self.k.attn_prep_r);
+            b.arg(q_raw).arg(k_raw).arg(v_raw).arg(&qn.data).arg(&kn.data).arg(&qn.wtype).arg(&mut q).arg(&mut gate)
+                .arg(st.kcache.as_mut().unwrap()).arg(st.vcache.as_mut().unwrap()).arg(&nhi).arg(&nkvi).arg(&hdi)
+                .arg(&rot).arg(&prm).arg(&theta).arg(&eps);
+            let cfg = LaunchConfig { grid_dim: ((nh + nkv) as u32, t as u32, 1), block_dim: (hd as u32, 1, 1), shared_mem_bytes: (hd * 4) as u32 };
+            unsafe { b.launch(cfg)? };
+        }
+        let (ih, ihd, ratio) = (c.indexer_n_heads, c.indexer_head_dim, c.indexer_compress_ratio);
+        let ni = qk_ix.len() / t;
+        let mut iq = tmp::<f32>(&s, t * ih * ihd)?;
+        let iqn = dget(&self.dense, &format!("{p}.indexer.q_layernorm.weight"))?;
+        let ikn = dget(&self.dense, &format!("{p}.indexer.k_layernorm.weight"))?;
+        let irot = (ihd as f64 * c.rope_parameters.partial_rotary_factor) as i32;
+        let (ihi, ihdi, ratioi) = (ih as i32, ihd as i32, ratio as i32);
+        for r in 0..t {
+            let st = &mut self.layers[l];
+            let prm_r = prm + (r * 8 * 4) as u64;
+            let mut iq_r = iq.slice_mut(r * ih * ihd..(r + 1) * ih * ihd);
+            let qk_r = qk_ix.slice(r * ni..(r + 1) * ni);
+            let mut b = s.launch_builder(&self.k.qsa_index);
+            b.arg(&qk_r).arg(st.raw_keys.as_mut().unwrap()).arg(st.block_keys.as_mut().unwrap())
+                .arg(&iqn.data).arg(&ikn.data).arg(&iqn.wtype).arg(&mut iq_r).arg(&ihi).arg(&ihdi).arg(&ratioi).arg(&irot)
+                .arg(&prm_r).arg(&theta).arg(&eps);
+            let cfg = if Self::qsa_index_old() { grid(1, ihd as u32, ((ih + 1) * ihd * 4) as u32) } else { grid(1, (ih * ihd) as u32, 0) };
+            unsafe { b.launch(cfg)? };
+        }
+        let max_sel = c.indexer_budget + ratio;
+        let mut sel = tmp::<i32>(&s, t * max_sel)?;
+        let max_seli = max_sel as i32;
+        if !dense {
+            let nb_max = self.kv_cap / ratio;
+            let nb_maxi = nb_max as i32;
+            let mut scores = tmp::<f32>(&s, t * nb_max.max(1))?;
+            {
+                let st = &self.layers[l];
+                let mut b = s.launch_builder(&self.k.qsa_score_r);
+                b.arg(&iq).arg(st.block_keys.as_ref().unwrap()).arg(&mut scores).arg(&prm).arg(&ihi).arg(&ihdi).arg(&nb_maxi);
+                let cfg = LaunchConfig { grid_dim: (nb_max.div_ceil(8).max(1) as u32, t as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+                unsafe { b.launch(cfg)? };
+            }
+            let mut n_sel_dev = tmp::<i32>(&s, t)?;
+            let kk = (c.indexer_budget / ratio) as i32;
+            let mut b = s.launch_builder(&self.k.qsa_select2_r);
+            b.arg(&scores).arg(&nb_maxi).arg(&prm).arg(&kk).arg(&ratioi).arg(&mut sel).arg(&max_seli).arg(&mut n_sel_dev);
+            unsafe { b.launch(grid(t, 1024, 0))? };
+        }
+        let nch_max = max_sel.div_ceil(64);
+        let mut pm = tmp::<f32>(&s, t * nh * nch_max)?;
+        let mut pl = tmp::<f32>(&s, t * nh * nch_max)?;
+        let mut pacc = tmp::<f32>(&s, t * nh * nch_max * hd)?;
+        let scale = 1.0f32 / (hd as f32).sqrt();
+        let null: u64 = 0;
+        {
+            let st = &self.layers[l];
+            let mut b = s.launch_builder(&self.k.attn_partial_gqa_r);
+            b.arg(&q).arg(st.kcache.as_ref().unwrap()).arg(st.vcache.as_ref().unwrap());
+            if dense {
+                b.arg(&null);
+            } else {
+                b.arg(&sel);
+            }
+            b.arg(&max_seli).arg(&prm).arg(&mut pm).arg(&mut pl).arg(&mut pacc).arg(&nhi).arg(&nkvi).arg(&hdi).arg(&scale);
+            let cfg = LaunchConfig { grid_dim: (nkv as u32, nch_max as u32, t as u32), block_dim: (hd as u32, 1, 1), shared_mem_bytes: 0 };
+            unsafe { b.launch(cfg)? };
+        }
+        let mut att = tmp::<f32>(&s, t * nh * hd)?;
+        let nchs = nch_max as i32;
+        let mut b = s.launch_builder(&self.k.attn_merge_r);
+        b.arg(&pm).arg(&pl).arg(&pacc).arg(&gate).arg(&mut att).arg(&nchs).arg(&prm).arg(&hdi);
+        let cfg = LaunchConfig { grid_dim: (nh as u32, t as u32, 1), block_dim: (hd as u32, 1, 1), shared_mem_bytes: 0 };
+        unsafe { b.launch(cfg)? };
+        Ok(Some(att))
     }
 
     /// MoE for T rows in one batch (verify step): GPU routing per row, one descriptor build (staging slots shared),

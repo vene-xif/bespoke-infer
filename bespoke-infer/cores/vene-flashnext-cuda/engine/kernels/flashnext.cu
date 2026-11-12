@@ -324,12 +324,12 @@ extern "C" __global__ void gdn_step(const float* __restrict__ conv, const float*
 
 // q_raw [nh, 2*hd] (q | gate per head) -> q [nh, hd] (normed + RoPE), gate [nh, hd]; k_raw [nkv, hd] -> normed +
 // RoPE, written into the KV cache at `pos`. v likewise (copied). One block per head (q heads, then kv heads), hd threads.
-extern "C" __global__ void attn_prep(const float* __restrict__ q_raw, const float* __restrict__ k_raw, const float* __restrict__ v_raw,
+__device__ __forceinline__ void attn_prep_body(const float* __restrict__ q_raw, const float* __restrict__ k_raw, const float* __restrict__ v_raw,
                                      const void* __restrict__ qn_w, const void* __restrict__ kn_w, int wtype,
                                      float* __restrict__ q, float* __restrict__ gate, half* __restrict__ kcache, half* __restrict__ vcache,
                                      int nh, int nkv, int hd, int rot, const int* __restrict__ prm, float theta, float eps)
 {
-    extern __shared__ float s[];
+    extern __shared__ float sp[];
     const int pos = prm[0];
     int hblk = blockIdx.x, d = threadIdx.x;
     bool is_q = hblk < nh;
@@ -338,7 +338,7 @@ extern "C" __global__ void attn_prep(const float* __restrict__ q_raw, const floa
     float ss = bsum(x * x);
     float r = rsqrtf(ss / hd + eps);
     x = x * r * (1.f + ldw(is_q ? qn_w : kn_w, wtype, d));
-    s[d] = x;
+    sp[d] = x;
     __syncthreads();
     int half_r = rot / 2;
     if (d < rot)
@@ -347,10 +347,23 @@ extern "C" __global__ void attn_prep(const float* __restrict__ q_raw, const floa
         double inv = 1.0 / pow((double) theta, (double) (2 * i) / rot);
         double ang = pos * inv;
         float sn = (float) sin(ang), cs = (float) cos(ang);
-        x = d < half_r ? s[d] * cs - s[d + half_r] * sn : s[d] * cs + s[d - half_r] * sn;
+        x = d < half_r ? sp[d] * cs - sp[d + half_r] * sn : sp[d] * cs + sp[d - half_r] * sn;
     }
     if (is_q) { q[hh * hd + d] = x; gate[hh * hd + d] = q_raw[hh * 2 * hd + hd + d]; }
     else { kcache[((size_t) pos * nkv + hh) * hd + d] = __float2half(x); vcache[((size_t) pos * nkv + hh) * hd + d] = __float2half(v_raw[hh * hd + d]); }
+}
+extern "C" __global__ void attn_prep(const float* __restrict__ q_raw, const float* __restrict__ k_raw, const float* __restrict__ v_raw, const void* __restrict__ qn_w, const void* __restrict__ kn_w, int wtype, float* __restrict__ q, float* __restrict__ gate, half* __restrict__ kcache, half* __restrict__ vcache, int nh, int nkv, int hd, int rot, const int* __restrict__ prm, float theta, float eps)
+{ attn_prep_body(q_raw, k_raw, v_raw, qn_w, kn_w, wtype, q, gate, kcache, vcache, nh, nkv, hd, rot, prm, theta, eps); }
+// Verify rows (cuda LOG L-082): the decode kernel once per row in one launch, row = the extra grid dimension; each
+// row's pointers offset by its stride, its scalars at prm + 8 * row. Same arithmetic per row as the decode kernel.
+extern "C" __global__ void attn_prep_r(const float* __restrict__ q_raw, const float* __restrict__ k_raw, const float* __restrict__ v_raw,
+                                       const void* __restrict__ qn_w, const void* __restrict__ kn_w, int wtype,
+                                       float* __restrict__ q, float* __restrict__ gate, half* __restrict__ kcache, half* __restrict__ vcache,
+                                       int nh, int nkv, int hd, int rot, const int* __restrict__ prm, float theta, float eps)
+{
+    int r = blockIdx.y;
+    attn_prep_body(q_raw + (size_t) r * nh * 2 * hd, k_raw + (size_t) r * nkv * hd, v_raw + (size_t) r * nkv * hd, qn_w, kn_w, wtype,
+                   q + (size_t) r * nh * hd, gate + (size_t) r * nh * hd, kcache, vcache, nh, nkv, hd, rot, prm + 8 * r, theta, eps);
 }
 
 // Attention for one query over `n_sel` selected positions (sel == null: positions 0..n_sel-1). One block per q head,
@@ -1062,7 +1075,7 @@ extern "C" __global__ void attn_partial(const float* __restrict__ q, const half*
 }
 
 // Merge the chunks of each head in order, normalize, apply the sigmoid output gate. One block per head, hd threads.
-extern "C" __global__ void attn_merge(const float* __restrict__ pm, const float* __restrict__ pl, const float* __restrict__ pacc,
+__device__ __forceinline__ void attn_merge_body(const float* __restrict__ pm, const float* __restrict__ pl, const float* __restrict__ pacc,
                                       const float* __restrict__ gate, float* __restrict__ out, int nch_stride, const int* __restrict__ prm, int hd)
 {
     int hh = blockIdx.x, d = threadIdx.x;
@@ -1079,10 +1092,18 @@ extern "C" __global__ void attn_merge(const float* __restrict__ pm, const float*
     }
     out[hh * hd + d] = acc / l * sigm(gate[hh * hd + d]);
 }
+extern "C" __global__ void attn_merge(const float* __restrict__ pm, const float* __restrict__ pl, const float* __restrict__ pacc, const float* __restrict__ gate, float* __restrict__ out, int nch_stride, const int* __restrict__ prm, int hd)
+{ attn_merge_body(pm, pl, pacc, gate, out, nch_stride, prm, hd); }
+extern "C" __global__ void attn_merge_r(const float* __restrict__ pm, const float* __restrict__ pl, const float* __restrict__ pacc,
+                                        const float* __restrict__ gate, float* __restrict__ out, int nch_stride, const int* __restrict__ prm, int hd)
+{
+    size_t r = blockIdx.y, nh = gridDim.x, np = nh * nch_stride;
+    attn_merge_body(pm + r * np, pl + r * np, pacc + r * np * hd, gate + r * nh * hd, out + r * nh * hd, nch_stride, prm + 8 * r, hd);
+}
 
 // QSA block scores for n complete blocks: score_b = sum_h relu(q_h · K_b) / sqrt(ihd). One warp per block key;
 // queries (already normed + RoPE'd, [ih * ihd]) from qs. ihd = 128: 4 dims per lane.
-extern "C" __global__ void qsa_score(const float* __restrict__ qs, const float* __restrict__ block_keys, float* __restrict__ scores,
+__device__ __forceinline__ void qsa_score_body(const float* __restrict__ qs, const float* __restrict__ block_keys, float* __restrict__ scores,
                                      const int* __restrict__ prm, int ih, int ihd)
 {
     int b = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
@@ -1097,6 +1118,14 @@ extern "C" __global__ void qsa_score(const float* __restrict__ qs, const float* 
         tot += fmaxf(s, 0.f);
     }
     if (lane == 0) scores[b] = tot * rsqrtf((float) ihd);
+}
+extern "C" __global__ void qsa_score(const float* __restrict__ qs, const float* __restrict__ block_keys, float* __restrict__ scores, const int* __restrict__ prm, int ih, int ihd)
+{ qsa_score_body(qs, block_keys, scores, prm, ih, ihd); }
+extern "C" __global__ void qsa_score_r(const float* __restrict__ qs, const float* __restrict__ block_keys, float* __restrict__ scores,
+                                       const int* __restrict__ prm, int ih, int ihd, int nb_max)
+{
+    int r = blockIdx.y;
+    qsa_score_body(qs + (size_t) r * ih * ihd, block_keys, scores + (size_t) r * nb_max, prm + 8 * r, ih, ihd);
 }
 
 // Copy layer l's staged misses from the pinned store to their staging slots, 16-byte loads. grid (blocks, nr).
@@ -2134,7 +2163,7 @@ extern "C" __global__ void gemv_rows_vt_8(const void* __restrict__ w, int wt, co
 // the G = nh / nkv query heads of the kv head share each K / V row read (attn_partial reads them G times).
 // Same output layout as attn_partial (pm / pl [nh][nch], pacc [nh][nch][hd]); attn_merge combines. hd = 256, G <= 12.
 #define DG 12
-extern "C" __global__ void attn_partial_gqa(const float* __restrict__ q, const half* __restrict__ kcache, const half* __restrict__ vcache,
+__device__ __forceinline__ void attn_partial_gqa_body(const float* __restrict__ q, const half* __restrict__ kcache, const half* __restrict__ vcache,
                                             const int* __restrict__ sel, const int* __restrict__ prm, float* __restrict__ pm, float* __restrict__ pl,
                                             float* __restrict__ pacc, int nh, int nkv, int hd, float scale)
 {
@@ -2207,6 +2236,16 @@ extern "C" __global__ void attn_partial_gqa(const float* __restrict__ q, const h
 #pragma unroll
     for (int g = 0; g < DG; ++g)
         if (g < G) pacc[((size_t) (kh * G + g) * nch + c) * hd + tid] = acc[g];
+}
+extern "C" __global__ void attn_partial_gqa(const float* __restrict__ q, const half* __restrict__ kcache, const half* __restrict__ vcache, const int* __restrict__ sel, const int* __restrict__ prm, float* __restrict__ pm, float* __restrict__ pl, float* __restrict__ pacc, int nh, int nkv, int hd, float scale)
+{ attn_partial_gqa_body(q, kcache, vcache, sel, prm, pm, pl, pacc, nh, nkv, hd, scale); }
+extern "C" __global__ void attn_partial_gqa_r(const float* __restrict__ q, const half* __restrict__ kcache, const half* __restrict__ vcache,
+                                              const int* __restrict__ sel, int sel_stride, const int* __restrict__ prm, float* __restrict__ pm,
+                                              float* __restrict__ pl, float* __restrict__ pacc, int nh, int nkv, int hd, float scale)
+{
+    size_t r = blockIdx.z, np = (size_t) nh * gridDim.y;
+    attn_partial_gqa_body(q + r * nh * hd, kcache, vcache, sel ? sel + r * sel_stride : nullptr, prm + 8 * r, pm + r * np, pl + r * np,
+                          pacc + r * np * hd, nh, nkv, hd, scale);
 }
 
 // Decode attention partials v2 (BESPOKE_ATTN_V2=1, WORKPLAN N.3d; Strata's attn_chunk): chunks of 32 keys (twice the
@@ -3052,6 +3091,13 @@ extern "C" __global__ void qsa_select2(const float* __restrict__ scores, const i
                                        int* __restrict__ sel, int* __restrict__ n_sel)
 {
     qsa_select_core(scores, prm[3], prm[0], k, ratio, sel, n_sel);
+}
+
+extern "C" __global__ void qsa_select2_r(const float* __restrict__ scores, int nb_max, const int* __restrict__ prm, int k, int ratio,
+                                         int* __restrict__ sel, int sel_stride, int* __restrict__ n_sel)
+{
+    int r = blockIdx.x;
+    qsa_select_core(scores + (size_t) r * nb_max, prm[8 * r + 3], prm[8 * r], k, ratio, sel + (size_t) r * sel_stride, n_sel + r);
 }
 
 // Rows variant (prefill / verify): row blockIdx.x at position p0 + row; dense below the budget. 1024 thr.

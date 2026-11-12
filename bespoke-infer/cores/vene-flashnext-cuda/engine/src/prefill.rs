@@ -959,6 +959,9 @@ impl<'a> Engine<'a> {
                 let qk = self.lin_rows(&format!("{p}.indexer.index_qk_proj"), &mixed, t)?;
                 let (nq, nk, ni) = (q_raw.len() / t, k_raw.len() / t, qk.len() / t);
                 let na = c.num_attention_heads * c.head_dim;
+                let att = if let Some(att) = self.attention_rows_core(l, &q_raw, &k_raw, &v_raw, &qk, t, prm_base, p0)? {
+                    att
+                } else {
                 let mut att = tmp::<f32>(&s, t * na)?;
                 for r in 0..t {
                     let a = self.attention_core(
@@ -972,6 +975,8 @@ impl<'a> Engine<'a> {
                     )?;
                     s.memcpy_dtod(&a, &mut att.slice_mut(r * na..(r + 1) * na))?;
                 }
+                att
+                };
                 self.lin_rows(&format!("{p}.o_proj"), &att, t)?
             } else {
                 let p = format!("{P}.layers.{l}.linear_attn");
