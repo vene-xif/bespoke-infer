@@ -1111,10 +1111,13 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
 - **Result (`sim/ckin`):** 32k prefill 21.80 vs 21.85 s (default) — no gain (the GPU work it moves is too small, or
   the planning is not the critical path any more). Removed from consideration; code kept opt-in.
 
-## L-071 · Next pass's n-gram rows warmed during the current pass (BESPOKE_PF_WARM) — default on, unmeasured
+## L-071 · Next pass's n-gram rows warmed during the current pass (BESPOKE_PF_WARM) — ADOPTED (default on)
 - **Why:** the 32k profile showed ~1.2 s of GPU idle between passes while 16k tokens' n-gram rows were read (random
   NVMe reads). **Test so far invalid:** the ckin arms repeat the same prompts, so the rows were page-cache hot after
-  the first arm (on 21.85 / nowarm 21.77–21.86 s at 32k). Needs prompts with cold rows (distinct W5 cases per arm).
+  the first arm (on 21.85 / nowarm 21.77–21.86 s at 32k).
+- **Cold-row test (`sim/warm`, a different W5 32k case per arm, BESPOKE_PF_TIME gather times):** second pass's
+  gather 1,296 ms with warming off vs 120 / 169 ms with it on (first pass 1.1–1.4 s either way: nothing to overlap);
+  later repeats are page-cache hot (117–261 ms both). ~1.15 s saved per extra 16k pass on cold rows.
 
 ## L-072 · CPU share of decode misses with method parity (same EXL3 weights, AVX2) — measured, not viable now
 - **Method parity:** Strata computes ~3/4 of its decode misses on the CPU from the GPU's own weights (~85 µs per IQ
