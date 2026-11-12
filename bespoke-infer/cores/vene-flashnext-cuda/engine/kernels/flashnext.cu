@@ -3847,6 +3847,124 @@ extern "C" __global__ void exl3_gemm2(const Exl3Desc* __restrict__ desc, const h
     }
 }
 
+// EXL3 GEMM v3 (prefill, BESPOKE_PF_GEMM3=1; cuda LOG L-050 reopen): the warps share decoded weight tiles. Block: 8
+// warps over 32 output columns (2 tiles) x 256 tokens. Per 64-k slab each warp decodes ONE of the 2 x 4 weight tiles
+// (its column tile, k-tile) into shared memory as mma A fragments, then applies one column tile to its own 64 tokens
+// (64-row accumulators per warp, as gemm2). Decode per token is 1/4 of gemm2's; the per-output f32 mma order over the
+// k-tiles is gemm2's, so y is bit-identical. grid (ceil(n/32), ceil(T/256)), 256 threads.
+#define G3T 256
+template <int KA, int HALF>
+__device__ __forceinline__ void gemm3_body(const Exl3Desc& d, const half* __restrict__ xr, float* __restrict__ y, int T, int m0, int n0,
+                                           half (*sX)[GK2 + 8], uint32_t (*sA)[4][32][4])
+{
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    int tiles_n = d.n / 16, tiles_k = d.k / 16;
+    // Decode role: column tile dct, k-tile dkk of the slab.  MMA role: column tile mct, token group mg (64 tokens).
+    int dct = warp >> 2, dkk = warp & 3;
+    int mct = warp & 1, mg = warp >> 1;
+    int dnt = n0 / 16 + dct, mnt = n0 / 16 + mct;
+    bool dlive = dnt < tiles_n, mlive = mnt < tiles_n;
+    constexpr int words = HALF ? (2 * KA + 1) * 8 : KA * 16;
+    constexpr int nwords = words >> 1, total = words * 16;
+    int s_first = end_bit(lane * 8, KA, HALF) - 16 + total;
+    int w_first = s_first >> 5, st0 = s_first & 31;
+    int wi0 = w_first % nwords, wi1 = (w_first + 1) % nwords, wi2 = (w_first + 2) % nwords;
+    int q = lane & 3, gid = lane >> 2;
+    float c[GT2 / 8][4];
+#pragma unroll
+    for (int g = 0; g < GT2 / 8; ++g) c[g][0] = c[g][1] = c[g][2] = c[g][3] = 0.f;
+    const uint32_t* base = (const uint32_t*) d.trellis;
+    auto ldw = [&](int kt, uint32_t& w0, uint32_t& w1) {
+        w0 = 0u; w1 = 0u;
+        if (dlive && kt < tiles_k)
+        {
+            const uint32_t* tp = base + ((size_t) kt * tiles_n + dnt) * nwords;
+            w0 = lane < nwords ? tp[lane] : 0u;
+            if (nwords > 32) w1 = lane + 32 < nwords ? tp[lane + 32] : 0u;
+        }
+    };
+    uint32_t nw0, nw1;
+    ldw(dkk, nw0, nw1);
+    for (int k0 = 0; k0 < d.k; k0 += GK2)
+    {
+        for (int i = threadIdx.x; i < G3T * GK2 / 8; i += blockDim.x)
+        {
+            int r = i / (GK2 / 8), cc = (i % (GK2 / 8)) * 8;
+            uint4 v = make_uint4(0u, 0u, 0u, 0u);
+            if (m0 + r < T && k0 + cc < d.k) v = *(const uint4*) (xr + (size_t) (m0 + r) * d.k + k0 + cc);
+            *(uint4*) &sX[r][cc] = v;
+        }
+        {
+            int kt = k0 / 16 + dkk;
+            uint32_t w0 = nw0, w1 = nw1;
+            ldw(kt + GK2 / 16, nw0, nw1);
+            uint32_t A, B, C;
+            if (nwords > 32)
+            {
+                uint32_t a0 = __shfl_sync(0xffffffff, w0, wi0 & 31), a1 = __shfl_sync(0xffffffff, w1, wi0 & 31);
+                uint32_t bb0 = __shfl_sync(0xffffffff, w0, wi1 & 31), bb1 = __shfl_sync(0xffffffff, w1, wi1 & 31);
+                uint32_t c0 = __shfl_sync(0xffffffff, w0, wi2 & 31), c1 = __shfl_sync(0xffffffff, w1, wi2 & 31);
+                A = wi0 >= 32 ? a1 : a0; B = wi1 >= 32 ? bb1 : bb0; C = wi2 >= 32 ? c1 : c0;
+            }
+            else
+            {
+                A = __shfl_sync(0xffffffff, w0, wi0);
+                B = __shfl_sync(0xffffffff, w0, wi1);
+                C = __shfl_sync(0xffffffff, w0, wi2);
+            }
+            uint32_t D = __funnelshift_l(B, A, st0), E = __funnelshift_l(C, B, st0), F = C << st0;
+            half2 d01 = decode_mul1_2(win16<rel_bit(0, KA, HALF)>(D, E, F), win16<rel_bit(1, KA, HALF)>(D, E, F));
+            half2 d23 = decode_mul1_2(win16<rel_bit(2, KA, HALF)>(D, E, F), win16<rel_bit(3, KA, HALF)>(D, E, F));
+            half2 d45 = decode_mul1_2(win16<rel_bit(4, KA, HALF)>(D, E, F), win16<rel_bit(5, KA, HALF)>(D, E, F));
+            half2 d67 = decode_mul1_2(win16<rel_bit(6, KA, HALF)>(D, E, F), win16<rel_bit(7, KA, HALF)>(D, E, F));
+            sA[dct][dkk][lane][0] = h2u(d01);
+            sA[dct][dkk][lane][1] = h2u(d45);
+            sA[dct][dkk][lane][2] = h2u(d23);
+            sA[dct][dkk][lane][3] = h2u(d67);
+        }
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < GK2 / 16; ++kk)
+        {
+            if (k0 / 16 + kk >= tiles_k) break;
+            uint32_t a0 = sA[mct][kk][lane][0], a1 = sA[mct][kk][lane][1], a2 = sA[mct][kk][lane][2], a3 = sA[mct][kk][lane][3];
+#pragma unroll
+            for (int g = 0; g < GT2 / 8; ++g)
+            {
+                const half* xs = &sX[mg * GT2 + g * 8 + gid][kk * 16];
+                uint32_t b0 = *(const uint32_t*) (xs + 2 * q), b1 = *(const uint32_t*) (xs + 8 + 2 * q);
+                mma16816(c[g], a0, a1, a2, a3, b0, b1);
+            }
+        }
+        __syncthreads();
+    }
+    if (!mlive) return;
+    int n = mnt * 16 + gid;
+#pragma unroll
+    for (int g = 0; g < GT2 / 8; ++g)
+    {
+        int t0 = m0 + mg * GT2 + g * 8 + 2 * q;
+        if (t0 < T) { y[(size_t) t0 * d.n + n] = c[g][0]; y[(size_t) t0 * d.n + n + 8] = c[g][2]; }
+        if (t0 + 1 < T) { y[(size_t) (t0 + 1) * d.n + n] = c[g][1]; y[(size_t) (t0 + 1) * d.n + n + 8] = c[g][3]; }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) exl3_gemm3(const Exl3Desc* __restrict__ desc, const half* __restrict__ xr, float* __restrict__ y, int T)
+{
+    __shared__ __align__(16) half sX[G3T][GK2 + 8];
+    __shared__ __align__(16) uint32_t sA[2][4][32][4];
+    const Exl3Desc d = *desc;
+    int n0 = blockIdx.x * 32, m0 = blockIdx.y * G3T;
+    switch (d.half_k * 16 + d.ka)
+    {
+#define GG(KA, H) case H * 16 + KA: gemm3_body<KA, H>(d, xr, y, T, m0, n0, sX, sA); break;
+        GG(2, 0) GG(3, 0) GG(4, 0) GG(5, 0) GG(6, 0) GG(7, 0) GG(8, 0)
+        GG(1, 1) GG(2, 1) GG(3, 1) GG(4, 1)
+#undef GG
+        default: __trap();
+    }
+}
+
 // Grouped GEMM v2: work item (descriptor, first row, rows <= 64) over gathered rows xr [A, K] -> y [A, N].
 // grid (N/64, n_work), 128 threads. Same layout as prefill.cu's exl3_gemm_grouped.
 struct WorkG { int desc; int row0; int rows; int pad_; };

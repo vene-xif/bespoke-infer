@@ -56,6 +56,7 @@ pub struct PrefillKernels {
     add_shared: CudaFunction,
     /// EXL3 GEMM v2 (mma, weights decoded into fragments; flashnext module). BESPOKE_PF_GEMM=1: the old one.
     gemm2: Option<CudaFunction>,
+    gemm3: Option<CudaFunction>,
     gemm2_g: Option<CudaFunction>,
     gemm2_gu: Option<CudaFunction>,
     dense3: Option<CudaFunction>,
@@ -72,6 +73,12 @@ impl PrefillKernels {
         let combine_csr = f("moe_combine_csr")?;
         let stats_sq = f("moe_stats_sq")?;
         let hess = f("hess_accum")?;
+        let gemm3 = if std::env::var("BESPOKE_PF_GEMM").as_deref() == Ok("1") {
+            None
+        } else {
+            let fm = ctx.load_module(Ptx::from_binary(crate::cubins::FLASHNEXT.to_vec()))?;
+            Some(fm.load_function("exl3_gemm3")?)
+        };
         let (gemm2, gemm2_g, gemm2_gu, dense3) = if std::env::var("BESPOKE_PF_GEMM").as_deref() == Ok("1") {
             (None, None, None, None)
         } else {
@@ -92,6 +99,7 @@ impl PrefillKernels {
             hess,
             add_shared,
             gemm2,
+            gemm3,
             gemm2_g,
             gemm2_gu,
             dense3,
@@ -189,9 +197,16 @@ impl<'a> Engine<'a> {
         let d = self.exl3_desc.slice(i * sz..(i + 1) * sz);
         let mut y = tmp::<f32>(&s, t * n)?;
         {
-            let mut b = s.launch_builder(pk.gemm2.as_ref().unwrap_or(&pk.gemm));
-            b.arg(&d).arg(&xr).arg(&mut y).arg(&ti);
-            unsafe { b.launch(g2(n.div_ceil(64), t.div_ceil(64), 128, 0))? };
+            // BESPOKE_PF_GEMM3=1 (L-050 reopen): shared-decode GEMM v3 for passes of at least 256 rows.
+            if let (Some(g3), true) = (pk.gemm3.as_ref(), t >= 256 && std::env::var("BESPOKE_PF_GEMM3").as_deref() == Ok("1")) {
+                let mut b = s.launch_builder(g3);
+                b.arg(&d).arg(&xr).arg(&mut y).arg(&ti);
+                unsafe { b.launch(g2(n.div_ceil(32), t.div_ceil(256), 256, 0))? };
+            } else {
+                let mut b = s.launch_builder(pk.gemm2.as_ref().unwrap_or(&pk.gemm));
+                b.arg(&d).arg(&xr).arg(&mut y).arg(&ti);
+                unsafe { b.launch(g2(n.div_ceil(64), t.div_ceil(64), 128, 0))? };
+            }
         }
         {
             let mut b = s.launch_builder(&pk.rot_out);
