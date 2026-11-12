@@ -9,6 +9,7 @@
 pub mod constrain;
 pub mod contract;
 pub mod llamacpp;
+pub mod lookup;
 pub mod parse;
 pub mod prompt_cache;
 pub mod request;

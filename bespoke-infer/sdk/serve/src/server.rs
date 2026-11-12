@@ -202,6 +202,16 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
         const SALT_A: u64 = 0x2545_f491_4f6c_dd1d;
         const SALT_R: u64 = 0x9e37_79b9_7f4a_7c15;
         let prob = |d: &[(u32, f64)], t: u32| d.iter().find(|x| x.0 == t).map(|x| x.1).unwrap_or(0.0);
+        // Prompt-lookup drafts (BESPOKE_LOOKUP=1, WORKPLAN N.3c): a lookup window replaces the MTP's when the policy
+        // expects more tokens per ms from it; up to BESPOKE_LOOKUP_MAX drafts (verify windows hold 8 rows).
+        let lookup_on = std::env::var("BESPOKE_LOOKUP").as_deref() == Ok("1");
+        let lmax: usize = std::env::var("BESPOKE_LOOKUP_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(7).min(7);
+        let mut sfx = crate::lookup::SuffixDrafter::new(3, 32);
+        let mut pol = crate::lookup::DraftPolicy::default();
+        let mut lookup_rounds = 0usize;
+        if lookup_on {
+            sfx.append(&job.prompt);
+        }
         'gen: loop {
             if job.stop_ids.contains(&tok) {
                 break;
@@ -210,15 +220,27 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
                 c.commit(tok)?;
             }
             generated.push(tok);
+            if lookup_on {
+                sfx.append(&[tok]);
+            }
             if job.out.send(Ok(tok)).is_err() || generated.len() >= job.max_tokens {
                 break;
             }
             let ts = std::time::Instant::now();
+            let (lk, lm) = if lookup_on { (sfx.propose(lmax), sfx.last_match()) } else { (vec![], 0) };
+            let use_l = pol.choose(k, lk.len(), lm);
+            let acc0 = accepted;
             if spec_sample {
                 let mut drafts = vec![];
                 let mut qs = vec![];
                 let mut prev = tok;
-                for j in 0..k {
+                if use_l > 0 {
+                    // Lookup drafts are deterministic: q is a point mass, so a draft is accepted with probability p(d).
+                    drafts = lk[..use_l].to_vec();
+                    qs = drafts.iter().map(|&d| vec![(d, 1.0f64)]).collect();
+                    lookup_rounds += 1;
+                }
+                for j in 0..if use_l > 0 { 0 } else { k } {
                     let Some(c) = backend.draft_topk(prev, j)? else { break };
                     if c.is_empty() {
                         break;
@@ -266,6 +288,9 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
                             c.commit(d)?;
                         }
                         generated.push(d);
+                        if lookup_on {
+                            sfx.append(&[d]);
+                        }
                         if job.out.send(Ok(d)).is_err() || generated.len() >= job.max_tokens {
                             done = true;
                             break;
@@ -282,6 +307,9 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
                 }
                 backend.accept(keep)?;
                 step_s += ts.elapsed().as_secs_f64();
+                if lookup_on {
+                    pol.observe(use_l > 0, rows.len(), accepted - acc0, drafts.len(), lm, ts.elapsed().as_secs_f64() * 1e3);
+                }
                 if done {
                     break 'gen;
                 }
@@ -296,7 +324,12 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
                 };
                 continue;
             }
-            let drafts = backend.draft(tok, k)?;
+            let drafts = if use_l > 0 {
+                lookup_rounds += 1;
+                lk[..use_l].to_vec()
+            } else {
+                backend.draft(tok, k)?
+            };
             let mut rows = vec![tok];
             rows.extend(&drafts);
             let mut ls = backend.verify(&rows)?;
@@ -322,6 +355,9 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
                     c.commit(d)?;
                 }
                 generated.push(d);
+                if lookup_on {
+                    sfx.append(&[d]);
+                }
                 if job.out.send(Ok(d)).is_err() || generated.len() >= job.max_tokens {
                     done = true;
                     break;
@@ -333,13 +369,17 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
             }
             backend.accept(keep)?;
             step_s += ts.elapsed().as_secs_f64();
+            if lookup_on {
+                pol.observe(use_l > 0, rows.len(), accepted - acc0, drafts.len(), lm, ts.elapsed().as_secs_f64() * 1e3);
+            }
             if done {
                 break 'gen;
             }
             tok = next;
         }
-        eprintln!("spec: {rounds} rounds, {drafted} drafts, {accepted} accepted ({:.2} tokens per round)",
-                  generated.len() as f64 / rounds.max(1) as f64);
+        eprintln!("spec: {rounds} rounds, {drafted} drafts, {accepted} accepted ({:.2} tokens per round){}",
+                  generated.len() as f64 / rounds.max(1) as f64,
+                  if lookup_on { format!("; {lookup_rounds} lookup rounds") } else { String::new() });
         n_drafted = drafted;
         n_accepted = accepted;
     }
