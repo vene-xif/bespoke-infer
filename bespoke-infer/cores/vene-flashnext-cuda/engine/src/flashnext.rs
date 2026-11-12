@@ -1089,7 +1089,7 @@ impl<'a> Engine<'a> {
         v
     }
 
-    /// Checkpoint the recurrent state at the current position into pinned host memory (≤ 4 slots, oldest
+    /// Checkpoint the recurrent state at the current position into pinned host memory (≤ BESPOKE_SNAPS slots, oldest
     /// reused); returns the slot. Attention KV needs no copy: it is positional.
     pub fn state_snapshot(&mut self) -> Result<usize> {
         use cudarc::driver::DevicePtr;
@@ -1106,7 +1106,9 @@ impl<'a> Engine<'a> {
         }
         let s = self.gpu.stream.clone();
         let bytes: usize = ptrs.iter().map(|p| p.1).sum();
-        let slot = if self.snaps.len() < 4 {
+        // BESPOKE_SNAPS slots (default 8: turn starts plus in-prompt checkpoints of a long prompt, N.3e).
+        let cap: usize = std::env::var("BESPOKE_SNAPS").ok().and_then(|v| v.parse().ok()).unwrap_or(8).max(2);
+        let slot = if self.snaps.len() < cap {
             let mut p: *mut std::ffi::c_void = std::ptr::null_mut();
             let r = unsafe { cudarc::driver::sys::cuMemHostAlloc(&mut p, bytes, 0) };
             ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "snapshot alloc: {r:?}");
@@ -1223,10 +1225,30 @@ impl<'a> Engine<'a> {
         Ok((snap_ptr, snap_bytes, secs))
     }
 
+    /// Earlier state snapshots stored with the checkpoint at `pos` (in-prompt checkpoints, N.3e): (position, host
+    /// pointer, bytes), ascending. Their KV is a prefix of the checkpoint's, so one export serves every one of them.
+    fn extra_states(&self, pos: usize) -> Vec<(usize, *const u8, usize)> {
+        let mut v: Vec<(usize, *const u8, usize)> =
+            self.snaps.iter().filter(|x| x.0 > 0 && x.0 < pos).map(|x| (x.0, x.1 as *const u8, x.2)).collect();
+        v.sort_by_key(|x| x.0);
+        v
+    }
+
+    /// Positions a checkpoint exported at `pos` can resume from (its extra states, then `pos`).
+    pub fn checkpoint_points(&self, pos: usize) -> Vec<usize> {
+        let mut v: Vec<usize> = self.extra_states(pos).iter().map(|x| x.0).collect();
+        v.push(pos);
+        v
+    }
+
+    fn trailer_bytes(&self, pos: usize) -> usize {
+        8 + self.extra_states(pos).iter().map(|x| 16 + x.2).sum::<usize>()
+    }
+
     /// Bytes of the checkpoint at `pos` once exported.
     pub fn checkpoint_bytes(&mut self, pos: usize) -> Result<usize> {
         let (_, snap_bytes, secs) = self.checkpoint_layout(pos)?;
-        Ok(24 + snap_bytes + secs.iter().map(|x| 8 + x.map_or(0, |y| y.1)).sum::<usize>())
+        Ok(24 + snap_bytes + secs.iter().map(|x| 8 + x.map_or(0, |y| y.1)).sum::<usize>() + self.trailer_bytes(pos))
     }
 
     /// Serialize the sequence state at checkpoint `pos` (WORKPLAN 1.2, multi-conversation prompt cache): the recurrent
@@ -1237,7 +1259,7 @@ impl<'a> Engine<'a> {
     pub fn export_checkpoint(&mut self, pos: usize) -> Result<Vec<u8>> {
         let (snap_ptr, snap_bytes, secs) = self.checkpoint_layout(pos)?;
         self.xfer_t = (0.0, 0.0);
-        let total = 24 + snap_bytes + secs.iter().map(|x| 8 + x.map_or(0, |y| y.1)).sum::<usize>();
+        let total = 24 + snap_bytes + secs.iter().map(|x| 8 + x.map_or(0, |y| y.1)).sum::<usize>() + self.trailer_bytes(pos);
         let mut out: Vec<u8> = Vec::with_capacity(total);
         out.extend_from_slice(&(pos as u64).to_le_bytes());
         out.extend_from_slice(&((1 + 4 * self.layers.len()) as u64).to_le_bytes());
@@ -1258,6 +1280,14 @@ impl<'a> Engine<'a> {
                 }
             }
         }
+        // Trailer: u64 count, then (u64 position, u64 bytes, state) per earlier snapshot (N.3e).
+        let extra = self.extra_states(pos);
+        out.extend_from_slice(&(extra.len() as u64).to_le_bytes());
+        for (p, ptr, n) in extra {
+            out.extend_from_slice(&(p as u64).to_le_bytes());
+            out.extend_from_slice(&(n as u64).to_le_bytes());
+            out.extend_from_slice(unsafe { std::slice::from_raw_parts(ptr, n) });
+        }
         Ok(out)
     }
 
@@ -1265,7 +1295,7 @@ impl<'a> Engine<'a> {
     pub fn export_checkpoint_pinned(&mut self, pos: usize, arena: &std::sync::Arc<crate::ckpt::PinnedArena>)
         -> Result<Option<crate::ckpt::PinnedBlob>> {
         let (snap_ptr, snap_bytes, secs) = self.checkpoint_layout(pos)?;
-        let total = 24 + snap_bytes + secs.iter().map(|x| 8 + x.map_or(0, |y| y.1)).sum::<usize>();
+        let total = 24 + snap_bytes + secs.iter().map(|x| 8 + x.map_or(0, |y| y.1)).sum::<usize>() + self.trailer_bytes(pos);
         let Some(blob) = arena.alloc(total) else { return Ok(None) };
         let t0 = std::time::Instant::now();
         {
@@ -1285,6 +1315,13 @@ impl<'a> Engine<'a> {
                     }
                 }
             }
+            let extra = self.extra_states(pos);
+            w.bytes(&(extra.len() as u64).to_le_bytes())?;
+            for (p, ptr, n) in extra {
+                w.bytes(&(p as u64).to_le_bytes())?;
+                w.bytes(&(n as u64).to_le_bytes())?;
+                w.bytes(unsafe { std::slice::from_raw_parts(ptr, n) })?;
+            }
         }
         if std::env::var("BESPOKE_HOST_TIME").is_ok() {
             eprintln!("[export] {} MiB pinned in {:.1} ms", total >> 20, t0.elapsed().as_secs_f64() * 1e3);
@@ -1294,15 +1331,25 @@ impl<'a> Engine<'a> {
 
     /// Load a state written by `export_checkpoint`.
     pub fn import_checkpoint(&mut self, data: &[u8]) -> Result<usize> {
-        self.import_from(crate::ckpt::CkSource::Slice(data, 0))
+        self.import_from(crate::ckpt::CkSource::Slice(data, 0), None)
     }
 
     /// Load a state from the pinned arena (DMA straight from it).
     pub fn import_checkpoint_pinned(&mut self, blob: &crate::ckpt::PinnedBlob) -> Result<usize> {
-        self.import_from(crate::ckpt::CkSource::Blob(blob, 0))
+        self.import_from(crate::ckpt::CkSource::Blob(blob, 0), None)
     }
 
-    fn import_from(&mut self, mut src: crate::ckpt::CkSource) -> Result<usize> {
+    /// As `import_checkpoint` / `_pinned`, resuming at `target` (one of the checkpoint's points, N.3e): that position's
+    /// state and the first `target` positions of the KV.
+    pub fn import_checkpoint_at(&mut self, data: &[u8], target: usize) -> Result<usize> {
+        self.import_from(crate::ckpt::CkSource::Slice(data, 0), Some(target))
+    }
+
+    pub fn import_checkpoint_pinned_at(&mut self, blob: &crate::ckpt::PinnedBlob, target: usize) -> Result<usize> {
+        self.import_from(crate::ckpt::CkSource::Blob(blob, 0), Some(target))
+    }
+
+    fn import_from(&mut self, mut src: crate::ckpt::CkSource, target: Option<usize>) -> Result<usize> {
         use cudarc::driver::DevicePtr;
         let t0 = std::time::Instant::now();
         let total = src.len();
@@ -1327,13 +1374,29 @@ impl<'a> Engine<'a> {
             }
             Ok(())
         };
-        // Recurrent state.
+        let tgt = target.unwrap_or(pos);
+        ensure!(tgt <= pos, "checkpoint target {tgt} past its end {pos}");
+        // Recurrent state (skipped when resuming at an earlier point: that state is in the trailer).
         let n = src.u64()? as usize;
         let ptrs: Vec<(u64, usize)> = self.state_bufs().iter().map(|b| (b.device_ptr(&s).0, b.len() * 4)).collect();
         ensure!(ptrs.iter().map(|x| x.1).sum::<usize>() == n, "checkpoint state size mismatch");
-        for (dp, len) in ptrs {
-            put(self, &mut src, dp, len)?;
+        if tgt == pos {
+            for &(dp, len) in &ptrs {
+                put(self, &mut src, dp, len)?;
+            }
+        } else {
+            src.take(n)?;
         }
+        let c = self.cfg.clone();
+        let (kvp, ihd, ratio) = (c.num_key_value_heads * c.head_dim, c.indexer_head_dim, c.indexer_compress_ratio);
+        // Bytes of section i (k, v, raw keys, block keys per layer) that cover positions [0, tgt).
+        let want = |i: usize, n: usize| -> usize {
+            match i % 4 {
+                0 | 1 => (tgt * kvp * 2).min(n),
+                2 => (tgt * ihd * 4).min(n),
+                _ => (tgt / ratio * ihd * 4).min(n),
+            }
+        };
         let mut dsts: Vec<Option<(u64, usize)>> = vec![];
         for st in &self.layers {
             dsts.push(st.kcache.as_ref().map(|b| (b.device_ptr(&s).0, b.len() * 2)));
@@ -1341,14 +1404,40 @@ impl<'a> Engine<'a> {
             dsts.push(st.raw_keys.as_ref().map(|b| (b.device_ptr(&s).0, b.len() * 4)));
             dsts.push(st.block_keys.as_ref().map(|b| (b.device_ptr(&s).0, b.len() * 4)));
         }
-        for d in dsts {
+        for (i, d) in dsts.into_iter().enumerate() {
             let n = src.u64()? as usize;
             if n > 0 {
                 let (dp, cap) = d.ok_or_else(|| anyhow!("checkpoint has data for a section this engine lacks"))?;
                 ensure!(n <= cap, "checkpoint section larger than the buffer");
-                put(self, &mut src, dp, n)?;
+                let m = want(i, n);
+                if m > 0 {
+                    put(self, &mut src, dp, m)?;
+                }
+                if m < n {
+                    src.take(n - m)?;
+                }
             }
         }
+        if tgt != pos {
+            // The trailer's state for tgt (exports from before N.3e have no trailer: no earlier points).
+            ensure!(src.off() + 8 <= src.len(), "checkpoint has no state at {tgt}");
+            let ne = src.u64()? as usize;
+            let mut found = false;
+            for _ in 0..ne {
+                let (p, nb) = (src.u64()? as usize, src.u64()? as usize);
+                if p == tgt && !found {
+                    ensure!(nb == n, "checkpoint state size mismatch at {p}");
+                    for &(dp, len) in &ptrs {
+                        put(self, &mut src, dp, len)?;
+                    }
+                    found = true;
+                } else {
+                    src.take(nb)?;
+                }
+            }
+            ensure!(found, "checkpoint has no state at {tgt}");
+        }
+        let pos = tgt;
         self.pos = pos;
         self.state_snapshot()?;
         if std::env::var("BESPOKE_HOST_TIME").is_ok() {

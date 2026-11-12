@@ -31,6 +31,10 @@ pub trait CheckpointBlob: Send {
     /// Every byte, in order (disk spill, contiguous fallback).
     fn write_to(&self, w: &mut dyn std::io::Write) -> std::io::Result<()>;
     fn as_any(&self) -> &dyn std::any::Any;
+    /// Positions this checkpoint can resume from (in-prompt checkpoints, N.3e); empty = only its own end.
+    fn points(&self) -> Vec<usize> {
+        vec![]
+    }
 }
 
 impl CheckpointBlob for Vec<u8> {

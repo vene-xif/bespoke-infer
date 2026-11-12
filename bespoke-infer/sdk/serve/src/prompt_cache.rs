@@ -17,6 +17,8 @@ enum Store {
 
 struct Entry {
     tokens: Vec<u32>,
+    /// Positions the entry can resume from, ascending; the last is tokens.len() (in-prompt checkpoints, N.3e).
+    points: Vec<usize>,
     store: Store,
     bytes: usize,
     used: u64,
@@ -66,12 +68,15 @@ impl PromptCache {
         PromptCache { entries: vec![], clock: 0, ram_budget: ram_bytes, disk_budget: disk_bytes, dir, seq: 0 }
     }
 
-    /// Length of the longest cached entry that is a strict prefix of `prompt` (0: none).
+    /// The longest resumable prefix of `prompt` in the cache (0: none): over every entry, its largest point within
+    /// the entry's common prefix with `prompt` (strictly shorter than `prompt`).
     pub fn best(&self, prompt: &[u32]) -> usize {
         self.entries
             .iter()
-            .filter(|e| e.tokens.len() < prompt.len() && prompt[..e.tokens.len()] == e.tokens[..])
-            .map(|e| e.tokens.len())
+            .filter_map(|e| {
+                let l = e.tokens.iter().zip(prompt).take_while(|(a, b)| a == b).count().min(prompt.len().saturating_sub(1));
+                e.points.iter().copied().filter(|&p| p <= l).max()
+            })
             .max()
             .unwrap_or(0)
     }
@@ -94,7 +99,13 @@ impl PromptCache {
     pub fn with_entry<R>(&mut self, tokens: &[u32], f: impl FnOnce(&dyn CheckpointBlob) -> R) -> Option<R> {
         self.clock += 1;
         let clock = self.clock;
-        let e = self.entries.iter_mut().find(|e| e.tokens == tokens)?;
+        // The entry for exactly `tokens`, or one that extends them with a point at their end (N.3e).
+        let n = tokens.len();
+        let e = self
+            .entries
+            .iter_mut()
+            .filter(|e| e.tokens.len() >= n && e.tokens[..n] == *tokens && e.points.contains(&n))
+            .min_by_key(|e| e.tokens.len())?;
         e.used = clock;
         match &e.store {
             Store::Ram(b) => Some(f(b.as_ref())),
@@ -129,7 +140,12 @@ impl PromptCache {
             }
         }
         let bytes = data.len();
-        self.entries.push(Entry { tokens, store: Store::Ram(data), bytes, used: self.clock });
+        let n = tokens.len();
+        let mut points: Vec<usize> = data.points().into_iter().filter(|&p| p > 0 && p <= n).collect();
+        points.push(n);
+        points.sort_unstable();
+        points.dedup();
+        self.entries.push(Entry { tokens, points, store: Store::Ram(data), bytes, used: self.clock });
         self.enforce();
     }
 
@@ -211,5 +227,46 @@ mod tests {
         assert_eq!(c.get(&[1, 2, 3, 4, 5]).unwrap(), vec![1; 6]);
         assert_eq!(c.best(&[1, 2, 3, 4, 5, 6]), 5);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests_points {
+    use super::*;
+
+    struct Pts(Vec<u8>, Vec<usize>);
+    impl CheckpointBlob for Pts {
+        fn len(&self) -> usize {
+            self.0.len()
+        }
+        fn write_to(&self, w: &mut dyn std::io::Write) -> std::io::Result<()> {
+            w.write_all(&self.0)
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn points(&self) -> Vec<usize> {
+            self.1.clone()
+        }
+    }
+
+    #[test]
+    fn resumes_at_an_inner_point() {
+        let mut c = PromptCache::with_budgets(1 << 20, 0, None);
+        let toks: Vec<u32> = (0..40).collect();
+        c.put_blob(toks.clone(), Box::new(Pts(vec![1; 8], vec![16, 32])));
+        // Shares 20 tokens: the point at 16.
+        let mut p: Vec<u32> = (0..20).collect();
+        p.extend([99, 98, 97]);
+        assert_eq!(c.best(&p), 16);
+        assert_eq!(c.with_entry(&p[..16], |b| b.len()), Some(8));
+        // The whole entry plus more: its end.
+        let mut q = toks.clone();
+        q.push(7);
+        assert_eq!(c.best(&q), 40);
+        // Shares 10 tokens: nothing (no point at or below 10).
+        let mut r: Vec<u32> = (0..10).collect();
+        r.push(500);
+        assert_eq!(c.best(&r), 0);
     }
 }

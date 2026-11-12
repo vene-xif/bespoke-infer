@@ -1222,7 +1222,7 @@ struct GpuBackend<'a> {
 }
 
 /// The engine's pinned checkpoint as a prompt-cache blob.
-struct EngineBlob(bespoke_cuda::ckpt::PinnedBlob);
+struct EngineBlob(bespoke_cuda::ckpt::PinnedBlob, Vec<usize>);
 
 impl bespoke_serve::CheckpointBlob for EngineBlob {
     fn len(&self) -> usize {
@@ -1233,6 +1233,9 @@ impl bespoke_serve::CheckpointBlob for EngineBlob {
     }
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+    fn points(&self) -> Vec<usize> {
+        self.1.clone()
     }
 }
 
@@ -1395,22 +1398,25 @@ impl bespoke_serve::Backend for GpuBackend<'_> {
     }
     fn export_checkpoint_blob(&mut self, pos: usize) -> Result<Option<Box<dyn bespoke_serve::CheckpointBlob>>> {
         if let Some(a) = self.arena.clone() {
+            let points = self.eng.checkpoint_points(pos);
             if let Some(b) = self.eng.export_checkpoint_pinned(pos, &a)? {
-                return Ok(Some(Box::new(EngineBlob(b))));
+                return Ok(Some(Box::new(EngineBlob(b, points))));
             }
             eprintln!("[pcache] pinned arena full ({} MiB free): heap export", a.free_bytes() >> 20);
         }
         Ok(Some(Box::new(self.eng.export_checkpoint(pos)?)))
     }
     fn import_checkpoint_blob(&mut self, tokens: &[u32], blob: &dyn bespoke_serve::CheckpointBlob) -> Result<()> {
+        // Resume at tokens.len(): the checkpoint's end or one of its in-prompt points (N.3e).
+        let at = tokens.len();
         let pos = if let Some(e) = blob.as_any().downcast_ref::<EngineBlob>() {
-            self.eng.import_checkpoint_pinned(&e.0)?
+            self.eng.import_checkpoint_pinned_at(&e.0, at)?
         } else if let Some(v) = blob.as_any().downcast_ref::<Vec<u8>>() {
-            self.eng.import_checkpoint(v)?
+            self.eng.import_checkpoint_at(v, at)?
         } else {
             let mut v = Vec::with_capacity(blob.len());
             blob.write_to(&mut v)?;
-            self.eng.import_checkpoint(&v)?
+            self.eng.import_checkpoint_at(&v, at)?
         };
         anyhow::ensure!(pos == tokens.len(), "checkpoint position {pos} != {} tokens", tokens.len());
         self.toks = tokens.to_vec();

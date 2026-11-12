@@ -569,10 +569,17 @@ impl<'a> Engine<'a> {
             pass = pass.min(fit.max(1024));
         }
         if pass > 0 {
+            // In-prompt checkpoints every BESPOKE_PCACHE_EVERY fresh tokens (default 16,384; 0 = off; Strata's
+            // --prompt-cache-every, WORKPLAN N.3e): passes end at those boundaries (prefill is pass-length independent,
+            // L-064) and the state is snapshotted there, so a later prompt sharing only a prefix can resume inside.
+            let every: usize = std::env::var("BESPOKE_PCACHE_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(16384);
             let mut out = vec![];
             let mut i = 0;
             while i < tokens.len() {
-                let t = pass.min(tokens.len() - i);
+                let mut t = pass.min(tokens.len() - i);
+                if every > 0 {
+                    t = t.min((i / every + 1) * every - i);
+                }
                 let last = i + t == tokens.len();
                 self.pf_off = i;
                 // BESPOKE_PF_MEM=1: the pass's peak device-pool use (stream-ordered allocations) beside free VRAM.
@@ -599,6 +606,9 @@ impl<'a> Engine<'a> {
                     eprintln!("[prefill pass {t}] pool peak {} MiB, free before {} MiB", high >> 20, free0 >> 20);
                 }
                 i += t;
+                if every > 0 && !last && i % every == 0 {
+                    self.state_snapshot()?;
+                }
             }
             return Ok(out);
         }
