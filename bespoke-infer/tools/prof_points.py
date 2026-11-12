@@ -57,6 +57,7 @@ def main():
         # ones are captured. Strata's nsys agent survives one start/stop per launch: one point per launch there.
         m = msgs()
         prof = not only or name in only
+        prof = prof and not os.environ.get("PROF_NO_NSYS")
         if prof:
             subprocess.run(["nsys", "start", f"--session={sess}", "-o", f"{out}/{name}", "-f", "true"], check=True)
         o, r = post(url, m, n)
