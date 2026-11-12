@@ -1165,3 +1165,19 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   (`sim/samp`, W1 4 cases × 2,000 tokens + W2 6 prompts, owner's sampling, 2 reps interleaved): k2p0 61.8 / 61.9 t/s,
   **k4p7 64.6 / 63.2**, k4p7 with the old rule 62.4 / 61.0; W2 median 64.9 / 62.9 vs 65.2 / 64.5 vs 61.6 / 63.6.
   Adopted (+~3.5 % on sampled W1); acceptance 0.73–0.78 vs 0.66–0.70, drafts per token 0.77–0.80 vs 0.83–0.86.
+
+## L-077 · Two-phase draft picks, only the one the caller reads (BESPOKE_PICK2) — ADOPTED (default on)
+- **Why (Strata: argmax + prob 0.013 ms per draft step):** our one-block `topk32_vocab` (0.13 ms) and `argmax_prob`
+  (0.09 ms) ran over the 248k-token head on every draft, both of them, while the greedy path reads only the argmax
+  and the sampled path only the top-32. Built `argmax_part` / `argmax_final` (online softmax per block, ties to the
+  lower id) and `topk32_part` / `topk32_merge` (per-block top-32 from per-thread top-4, then a 2,048-candidate merge);
+  the MTP graph is captured per pick mode.
+- **Result (`sim/n3pick`, k4p7, 5 cases × 2):** drafting 5.2 → 4.7 ms per round, 14.55 → 14.38 ms per token (−1.2 %);
+  spec output identical to plain decoding on every case.
+
+## L-078 · Prefill EXL3 GEMM v3 with shared decode (BESPOKE_PF_GEMM3) — REJECTED
+- **Change (L-050 reopen condition):** 8 warps over 32 columns × 256 tokens, each warp decodes one of the slab's 8
+  weight tiles into shared memory, every warp applies one tile to its 64 tokens: 1/4 of gemm2's decode per token, same
+  per-output mma order. **Result (`sim/g3`):** logits byte-identical (code_4097, natural_4097); 32k 22.9 / 23.2 vs
+  23.0 / 22.3 s, 64k 40.0 / 40.2 vs 37.9 / 38.1 s — no gain (slower at 64k). The decode is not the GEMMs' limit at
+  these shapes either (with L-074: neither the tensor pipe nor the decode); ncu next.

@@ -2693,10 +2693,10 @@ impl<'a> Engine<'a> {
         Ok(ids.into_iter().zip(vals).filter(|(i, _)| *i >= 0 && *i != 0x7fffffff).map(|(i, v)| (self.dmap(i) as u32, v)).collect())
     }
 
-    /// BESPOKE_PICK2=1: two-phase draft picks, computing only the pick the caller reads.
+    /// Two-phase draft picks computing only the pick the caller reads (cuda LOG L-077; default on, BESPOKE_PICK2=0 off).
     fn pick2() -> bool {
         static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *V.get_or_init(|| std::env::var("BESPOKE_PICK2").as_deref() == Ok("1"))
+        *V.get_or_init(|| std::env::var("BESPOKE_PICK2").as_deref() != Ok("0"))
     }
 
     /// A greedy draft's pick index → token id (identity without a draft-head subset).
