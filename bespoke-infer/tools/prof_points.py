@@ -51,9 +51,10 @@ def main():
     points = [("pf8k", lambda: w1, 1), ("dec8k", lambda: w1, 512), ("turn512", turn, 1),
               ("pf32k", lambda: w5c, 1), ("dec32k", lambda: w5c, 512)]
     res = {}
-    for name, msgs, n in points:
-        if only and name not in only and name != "dec8k":
-            continue
+    last = max(i for i, (nm, _, _) in enumerate(points) if not only or nm in only)
+    for name, msgs, n in points[:last + 1]:
+        # Every point up to the last selected one runs (the earlier ones set up caches / the reply); only the selected
+        # ones are captured. Strata's nsys agent survives one start/stop per launch: one point per launch there.
         m = msgs()
         prof = not only or name in only
         if prof:

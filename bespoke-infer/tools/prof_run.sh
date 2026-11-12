@@ -12,11 +12,16 @@ for eng in "$@"; do
   gpu_free || { echo "GPU not free"; exit 1; }
   case $eng in
     strata)
+      # nsys's agent in Strata's process dies after one start/stop: one engine launch per point.
+      for pt in pf8k dec8k turn512 pf32k dec32k; do
+      gpu_free || { echo "GPU not free"; exit 1; }
       systemd-run --user --unit=ab-prof --collect /bin/sh -c "cd /mnt/chonker/projects/strata && exec /mnt/chonker/projects/strata/.venv/bin/python serve/server.py --engine strata --config $W/strata-nsys.json --port 8647" >/dev/null
       for i in $(seq 240); do curl -fsS -m 4 localhost:8647/v1/models >/dev/null 2>&1 && break; sleep 5; done
       echo "[$(date +%T)] strata up"
-      python3 $R/bespoke-infer/tools/prof_points.py http://127.0.0.1:8647 strata $P/strata-$TAG
-      systemctl --user stop ab-prof ;;
+      python3 $R/bespoke-infer/tools/prof_points.py http://127.0.0.1:8647 strata $P/strata-$TAG $pt
+      cp $P/strata-$TAG/points.json $P/strata-$TAG/points-$pt.json 2>/dev/null
+      systemctl --user stop ab-prof; sleep 5
+      done ;;
     bespoke)
       BESPOKE_SHELL_CONFIG=$R/bespoke-infer/configs/shell-vene-nsys.toml $R/bespoke-infer/tools/vene-shell.sh start | tail -1
       echo "[$(date +%T)] bespoke up"
