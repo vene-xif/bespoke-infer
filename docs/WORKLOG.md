@@ -996,3 +996,23 @@ Entry template:
 - Our CPU-tier rejection (L-060) was not method parity: Strata computes the CPU share on the same GGUF weights the
   GPU uses (~3.3 bpw), we used a separate 4-bit encoding (bigger, different numerics); Strata ~85 µs per expert,
   ours 102–164 µs after V.5.
+
+## N.3 (paused by the owner) · state at pause · 2026-11-12 ~03:30
+- **Timing contamination:** from ~02:00 the owner's browser session (Firefox / camoufox, Hermes) used the 3090 for
+  rendering (~35–40 % GPU, 100–176 W with no CUDA job) and ~4–5 CPU cores: GPU graph times rose (plain decode step
+  25.9 vs ~17 ms). A/Bs from 02:20 on (`sim/n3-dma`, `sim/n3a`) are not valid timing evidence; re-run on an idle GPU.
+- **Built, toggles default off (not yet measured cleanly):**
+  - `BESPOKE_MTP_PIN=1` (L-066 pending): all 512 MTP-layer experts permanently resident (1,059 MiB, infinite score,
+    chunks never released). Output identical (256/256). Drafting time not lower under contention.
+  - `BESPOKE_MTP_DHEAD=FILE` + `vene-flashnext-cuda make-draft-head` (L-067 pending): int8 draft head over a token
+    subset (Strata's frequency-chosen `draft_vocab.bin`, 106,299 tokens, 275.7 MiB; L-054 used first-N ids, a method
+    mismatch). Output identical; acceptance 2.68 vs 2.75 tok/round on sql_code_1025 (one run).
+  - `BESPOKE_REUSE_DEBUG=1` (server): where a prompt leaves the live sequence.
+- **Findings:** our draft graph takes ~1.6–1.9 ms GPU per draft (head GEMV ~0.6 ms of it) + ~1 ms host per call;
+  Strata 0.6 ms per draft step. Reply reuse works normally (8,196 of 8,218 reused); the one miss was a reply whose
+  re-tokenization differed mid-reply (rare; fix = splice the generated ids). DMA staging A/B on 3.18 inconclusive
+  (contended; the DMA pump's spinning host thread suffered most).
+- **Next (when resumed):** clean A/Bs of PIN / DHEAD / DMA; N.3c prompt-lookup drafts (Strata: trigram index, min match
+  3, lookup windows up to 12, cost-model policy in `draft_policy.hpp`); N.3b CPU share with method parity; N.3d decode
+  attention; N.3e in-prompt checkpoints; N.3f prefill kernels. Open bug: intermittent OOM at job start (L-057 area).
+- VENE left idle: no engine, no Strata, no benchmark running.
