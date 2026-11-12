@@ -47,7 +47,7 @@ def main():
 
     def turn():
         return w1 + [{"role": "assistant", "content": state["reply"]},
-                     {"role": "user", "content": "Now also read this:\n" + text[2600000:2601800]}]
+                     {"role": "user", "content": "Now also read this:\n" + text[2400000:2401800]}]
     points = [("pf8k", lambda: w1, 1), ("dec8k", lambda: w1, 512), ("turn512", turn, 1),
               ("pf32k", lambda: w5c, 1), ("dec32k", lambda: w5c, 512)]
     res = {}
