@@ -298,6 +298,11 @@ identity or unchanged KL, confirmed on held-out cases and full W1–W5 (no overf
     16,384 tokens** (Strata `--prompt-cache-every`).
   - N.3f **Prefill kernels**: GDN chunked tensor-core scan (1.81 → 0.50 s per 32k), QSA block scores (0.96 → 0.22 s),
     GEMMs (~10.7 vs ~7.5 s per 32k), our 16 % GPU idle. Target ~2,000–2,100 t/s (Strata kernel-bound).
+  - N.3g (2026-11-12 evening, from ncu): prefill `exl3_gemm2` is latency-bound (long-scoreboard stalls on the
+    synchronous activation-slab load, 0.77 eligible of 4.82 warps; 72 registers → 7 blocks/SM, so a 1k-token chunk's
+    640 blocks run as 1.1 waves): cp.async double-buffered slabs (default) + a 64-register variant
+    (BESPOKE_PF_G2LB=1) A/B. Verify attention batched over the draft rows (one launch per kernel instead of ~6 per
+    row; decode attention was 1.07 vs Strata 0.38 s per 512 tokens), BESPOKE_ATTN_ROWS=0 for the old loop.
   - Original N.3 text: Largest gap first: Strata-does / we-do table from source → change → A/B → re-profile. Includes
   revisiting DMA staging (V.2) on 3.18 (smaller experts, higher hit rate) with a method-parity check against Strata's
   copy-engine path, and re-checking the CPU-expert path's parity (L-060) before relying on its rejection.
