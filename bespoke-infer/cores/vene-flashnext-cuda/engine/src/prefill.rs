@@ -1600,6 +1600,10 @@ impl<'a> Engine<'a> {
             b.arg(&logits).arg(&n).arg(&k).arg(&mut idx).arg(&mut wts);
             unsafe { b.launch(g2(t, 1, 512, 0))? };
         }
+        // BESPOKE_PF_SHARED_EARLY=1 (N.3f): the shared expert (independent of the routing) is launched before the
+        // routing's host round trip, so the GPU computes it while the host plans the chunks; added at the end as before.
+        let early = std::env::var("BESPOKE_PF_SHARED_EARLY").as_deref() == Ok("1");
+        let shared_pre = if early { Some(self.shared_rows(&p, x, t)?) } else { None };
         let idx_h = s.clone_dtoh(&idx)?;
         // Assignments grouped by expert (ascending), in token order within an expert.
         let mut by_e: Vec<Vec<(usize, usize)>> = vec![vec![]; c.num_experts];
@@ -1972,6 +1976,27 @@ impl<'a> Engine<'a> {
         self.copy.wait(&tail)?;
         ensure!(row == a_total, "MoE prefill: {row} assignment rows, expected {a_total}");
         // Shared expert over all rows, its gate, and the deterministic combine.
+        let (ysh, gl) = match shared_pre {
+            Some(v) => v,
+            None => self.shared_rows(&p, x, t)?,
+        };
+        let _ = inter;
+        {
+            let hi = h as i32;
+            let mut b = s.launch_builder(&pk.add_shared);
+            b.arg(&ysh).arg(&gl).arg(&mut out).arg(&hi).arg(&ti);
+            unsafe { b.launch(flat(t * h))? };
+        }
+        Ok(out)
+    }
+}
+
+impl Engine<'_> {
+    /// The shared expert's output and its gate logits over `t` rows of layer prefix `p` (`…mlp`).
+    fn shared_rows(&mut self, p: &str, x: &CudaSlice<f32>, t: usize) -> Result<(CudaSlice<f32>, CudaSlice<f32>)> {
+        let pk = self.prefill_k.clone().expect("prefill kernels");
+        let s = self.gpu.stream.clone();
+        let inter = self.cfg.moe_intermediate_size;
         let sg = self.exl3_rows(&format!("{p}.shared_expert.gate_proj"), x, t)?;
         let su = self.exl3_rows(&format!("{p}.shared_expert.up_proj"), x, t)?;
         let mut sa = tmp::<f32>(&s, t * inter)?;
@@ -1983,13 +2008,7 @@ impl<'a> Engine<'a> {
         }
         let ysh = self.exl3_rows(&format!("{p}.shared_expert.down_proj"), &sa, t)?;
         let gl = self.dense_rows(&format!("{p}.shared_expert_gate.weight"), x, t)?;
-        {
-            let hi = h as i32;
-            let mut b = s.launch_builder(&pk.add_shared);
-            b.arg(&ysh).arg(&gl).arg(&mut out).arg(&hi).arg(&ti);
-            unsafe { b.launch(flat(t * h))? };
-        }
-        Ok(out)
+        Ok((ysh, gl))
     }
 }
 
