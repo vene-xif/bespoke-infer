@@ -20,6 +20,8 @@ pub struct PrefillKernels {
     gdn2: CudaFunction,
     gdn_prep: CudaFunction,
     gdn_seq3: CudaFunction,
+    gdnc_prep: CudaFunction,
+    gdnc_scan: CudaFunction,
     attn2: CudaFunction,
     /// Tiled tensor-core attention (cuda LOG L-052): default; BESPOKE_PF_ATTN=3 / 2 / 1 for the per-row kernels.
     attn_tile: Option<CudaFunction>,
@@ -63,6 +65,10 @@ pub struct PrefillKernels {
     gemm2_gu: Option<CudaFunction>,
     dense3: Option<CudaFunction>,
 }
+
+/// gdnc_scan's dynamic shared memory (kernels/prefill.cu GDNC_SMEM) and the chunked scan's super-block (tokens).
+const GDNC_SMEM: u32 = 2 * (4 * 32 * 136) * 2 + 2 * 32 * 16 + 32 * 132 * 4 + 4 * 32 * 40 * 2;
+const GDNC_SB: usize = 2048;
 
 impl PrefillKernels {
     pub fn load(ctx: &Arc<cudarc::driver::CudaContext>) -> Result<PrefillKernels> {
@@ -121,6 +127,13 @@ impl PrefillKernels {
             gdn2: f("gdn_seq2")?,
             gdn_prep: f("gdn_prep")?,
             gdn_seq3: f("gdn_seq3")?,
+            gdnc_prep: f("gdnc_prep")?,
+            gdnc_scan: {
+                let g = f("gdnc_scan")?;
+                // 2 x k / q images + scalars, v, T / P (kernels/prefill.cu GDNC_SMEM).
+                g.set_attribute(cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, GDNC_SMEM as i32)?;
+                g
+            },
             attn2: f(if std::env::var("BESPOKE_PF_ATTN").as_deref() == Ok("2") { "attn_rows2" } else { "attn_rows3" })?,
             attn_tile: if matches!(std::env::var("BESPOKE_PF_ATTN").as_deref(), Ok("3") | Ok("2") | Ok("1")) { None } else { Some(f("attn_tile")?) },
             attn_bitmap: f("attn_bitmap")?,
@@ -1428,6 +1441,7 @@ impl<'a> Engine<'a> {
         let a_log = dget(&self.dense, &format!("{p}.A_log"))?;
         let dt = dget(&self.dense, &format!("{p}.dt_bias"))?;
         let nw = dget(&self.dense, &format!("{p}.norm.weight"))?;
+        let a_wt = a_log.wtype;
         let (nk, nv, eps) = (c.linear_num_key_heads as i32, c.linear_num_value_heads as i32, c.rms_norm_eps as f32);
         if std::env::var("BESPOKE_PF_GDN").as_deref() == Ok("1") {
             let st = &mut self.layers[l];
@@ -1438,7 +1452,9 @@ impl<'a> Engine<'a> {
         } else {
             // Column-parallel scan (registers), then the gated RMSNorm per (row, head).
             let mut oraw = tmp::<f32>(&s, t * vd)?;
-            if std::env::var("BESPOKE_PF_GDN3").as_deref() == Ok("1") {
+            if std::env::var("BESPOKE_PF_GDNC").as_deref() == Ok("1") {
+                self.gdnc(l, &conv, ch, &a, &bb, t, &mut oraw, [(ck_s, sh_s), (ck_s2, sh_s2)])?;
+            } else if std::env::var("BESPOKE_PF_GDN3").as_deref() == Ok("1") {
                 // v3 (N.3f): normalization / beta / decay for all tokens first, then the barrier-free recurrence.
                 let (nkk, nvv) = (c.linear_num_key_heads, c.linear_num_value_heads);
                 let mut qn = tmp::<f32>(&s, t * nkk * 128)?;
@@ -1463,11 +1479,73 @@ impl<'a> Engine<'a> {
                     .arg(&mut oraw).arg(&nk).arg(&nv).arg(&ti).arg(&ck_s).arg(&sh_s).arg(&ck_s2).arg(&sh_s2);
                 unsafe { b.launch(g2(c.linear_num_value_heads, 4, 128, 0))? };
             }
+            let nw = dget(&self.dense, &format!("{p}.norm.weight"))?;
             let mut b = s.launch_builder(&pk.gdn_norm);
-            b.arg(&oraw).arg(&z).arg(&nw.data).arg(&a_log.wtype).arg(&mut out).arg(&eps);
+            b.arg(&oraw).arg(&z).arg(&nw.data).arg(&a_wt).arg(&mut out).arg(&eps);
             unsafe { b.launch(g2(t * c.linear_num_value_heads, 1, 128, 0))? };
         }
         self.exl3_rows(&format!("{p}.out_proj"), &out, t)
+    }
+
+    /// Chunked tensor-core GDN scan (L-085, kernels gdnc_prep / gdnc_scan): super-blocks of GDNC_SB tokens, a prep
+    /// and a scan launch each; the call splits at the checkpoint positions `cks` (token index in this call, -1 none)
+    /// so the scan that ends there also writes the state to that snapshot.
+    #[allow(clippy::too_many_arguments)]
+    fn gdnc(&mut self, l: usize, conv: &CudaSlice<f32>, ch: usize, a: &CudaSlice<f32>, bb: &CudaSlice<f32>, t: usize,
+            oraw: &mut CudaSlice<f32>, cks: [(i32, u64); 2]) -> Result<()> {
+        let pk = self.prefill_k.clone().expect("prefill kernels");
+        let c = self.cfg.clone();
+        let p = format!("{P}.layers.{l}.linear_attn");
+        let s = self.gpu.stream.clone();
+        let a_log = dget(&self.dense, &format!("{p}.A_log"))?;
+        let dt = dget(&self.dense, &format!("{p}.dt_bias"))?;
+        let (nk, nv) = (c.linear_num_key_heads, c.linear_num_value_heads);
+        let nsb = GDNC_SB.min(t.max(1)).div_ceil(32);
+        let mut kq = tmp::<u16>(&s, nsb * nk * 4 * 32 * 128)?;
+        let mut tp = tmp::<u16>(&s, nsb * nv * 4 * 32 * 32)?;
+        let mut sc = tmp::<f32>(&s, nsb * nv * 32 * 4)?;
+        // Segment ends: the checkpoints inside [0, t], then t.
+        let mut ends: Vec<(usize, u64)> = cks.iter().filter(|(k, _)| *k >= 0 && *k as usize <= t).map(|&(k, p)| (k as usize, p)).collect();
+        ends.sort();
+        let (chi, nki, nvi, ti) = (ch as i32, nk as i32, nv as i32, t as i32);
+        let mut pos = 0usize;
+        let mut segs: Vec<(usize, usize, u64)> = vec![];
+        for (e, p) in ends {
+            segs.push((pos, e, p));
+            pos = e;
+        }
+        if pos < t || segs.is_empty() {
+            segs.push((pos, t, 0));
+        }
+        for (b0, b1, snap) in segs {
+            let mut t0 = b0;
+            loop {
+                let n = GDNC_SB.min(b1 - t0);
+                let nch = n.div_ceil(32);
+                let last = t0 + n >= b1;
+                let (t0i, nchi) = (t0 as i32, nch as i32);
+                // Tokens past this super-block count as past the end for the prep (zero-padded chunk tails).
+                let tend = (t0 + n) as i32;
+                if nch > 0 {
+                    let mut b = s.launch_builder(&pk.gdnc_prep);
+                    b.arg(conv).arg(&chi).arg(a).arg(bb).arg(&a_log.data).arg(&dt.data).arg(&a_log.wtype).arg(&nki).arg(&nvi)
+                        .arg(&t0i).arg(&tend).arg(&mut kq).arg(&mut tp).arg(&mut sc);
+                    unsafe { b.launch(g2(nch, nk, 256, 0))? };
+                }
+                let snap_p: u64 = if last { snap } else { 0 };
+                let st = &mut self.layers[l];
+                let mut b = s.launch_builder(&pk.gdnc_scan);
+                b.arg(conv).arg(&chi).arg(&nki).arg(&nvi).arg(&t0i).arg(&nchi).arg(&tend).arg(&kq).arg(&tp).arg(&sc)
+                    .arg(st.s.as_mut().unwrap()).arg(&snap_p).arg(&mut *oraw);
+                unsafe { b.launch(cudarc::driver::LaunchConfig { grid_dim: (nv as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: GDNC_SMEM })? };
+                t0 += n;
+                if last {
+                    break;
+                }
+            }
+        }
+        let _ = ti;
+        Ok(())
     }
 
     /// The MTP layer's K / V (and indexer keys) at positions p0 .. p0 + n for main-model hidden rows `hs` [n][hc*h]
