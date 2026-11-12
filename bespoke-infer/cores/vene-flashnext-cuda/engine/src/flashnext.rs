@@ -667,6 +667,10 @@ struct Kernels {
     gemv11: CudaFunction,
     moe_mid: CudaFunction,
     argmax_prob: CudaFunction,
+    argmax_part: CudaFunction,
+    argmax_final: CudaFunction,
+    topk32_part: CudaFunction,
+    topk32_merge: CudaFunction,
     topk32: CudaFunction,
     b_gemv: CudaFunction,
     b_rot_out: CudaFunction,
@@ -838,7 +842,10 @@ pub struct Engine<'a> {
     pub(crate) pf_pool: Option<(u64, HashMap<usize, usize>, cudarc::driver::CudaEvent)>,
     /// Captured decode steps: [dense attention, QSA attention].
     graphs: [Option<cudarc::driver::CudaGraph>; 2],
-    graphs_mtp: [Option<cudarc::driver::CudaGraph>; 2],
+    /// MTP draft graphs per (attention bucket, pick mode): mode 0 both picks (old kernels), 1 argmax only, 2 top-32 only
+    /// (BESPOKE_PICK2=1: two-phase pick kernels, only the one the caller reads).
+    graphs_mtp: [Option<cudarc::driver::CudaGraph>; 6],
+    pub(crate) mtp_mode: usize,
     mtp_pick_i: CudaSlice<i32>,
     mtp_pick_f: CudaSlice<f32>,
     mtp_tk_ids: CudaSlice<i32>,
@@ -1010,7 +1017,7 @@ impl<'a> Engine<'a> {
         s.synchronize()?;
         self.graphs = [None, None];
         self.graphs_m.clear();
-        self.graphs_mtp = [None, None];
+        self.graphs_mtp = std::array::from_fn(|_| None);
         eprintln!("[kv] attention KV grown {} -> {} positions", old, new_cap);
         self.kv_cap = new_cap;
         Ok(())
@@ -1549,6 +1556,10 @@ impl<'a> Engine<'a> {
             gemv11: f("batch_gemv11")?,
             moe_mid: f("moe_mid")?,
             argmax_prob: f("argmax_prob")?,
+            argmax_part: f("argmax_part")?,
+            argmax_final: f("argmax_final")?,
+            topk32_part: f("topk32_part")?,
+            topk32_merge: f("topk32_merge")?,
             topk32: f("topk32_vocab")?,
             b_gemv: f(match std::env::var("BESPOKE_GEMV").as_deref() {
                 Ok("3") => "batch_gemv3",
@@ -1812,7 +1823,8 @@ impl<'a> Engine<'a> {
             mtp_pend: None,
             pf_pool: None,
             graphs: [None, None],
-            graphs_mtp: [None, None],
+            graphs_mtp: std::array::from_fn(|_| None),
+            mtp_mode: 0,
             mtp_pick_i: s.alloc_zeros::<i32>(1)?,
             mtp_pick_f: s.alloc_zeros::<f32>(1)?,
             mtp_tk_ids: s.alloc_zeros::<i32>(32)?,
@@ -2654,6 +2666,7 @@ impl<'a> Engine<'a> {
 
     /// Greedy MTP draft: (argmax token, its probability), picked on the device (no logits copy).
     pub fn mtp_draft(&mut self, next_token: u32, offset: usize) -> Result<(u32, f32)> {
+        self.mtp_mode = if Self::pick2() { 1 } else { 0 };
         let r = self.mtp_run(next_token, offset, true)?;
         Ok((r[0] as u32, r[1]))
     }
@@ -2661,6 +2674,7 @@ impl<'a> Engine<'a> {
     /// MTP draft's top-32 (token, logit) pairs, descending (approximate top-k; for sampled drafts).
     pub fn mtp_draft_topk(&mut self, next_token: u32, offset: usize) -> Result<Vec<(u32, f32)>> {
         let t0 = std::time::Instant::now();
+        self.mtp_mode = if Self::pick2() { 2 } else { 0 };
         self.mtp_run(next_token, offset, true)?;
         let t1 = std::time::Instant::now();
         let s = self.gpu.stream.clone();
@@ -2677,6 +2691,12 @@ impl<'a> Engine<'a> {
             }
         }
         Ok(ids.into_iter().zip(vals).filter(|(i, _)| *i >= 0 && *i != 0x7fffffff).map(|(i, v)| (self.dmap(i) as u32, v)).collect())
+    }
+
+    /// BESPOKE_PICK2=1: two-phase draft picks, computing only the pick the caller reads.
+    fn pick2() -> bool {
+        static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *V.get_or_init(|| std::env::var("BESPOKE_PICK2").as_deref() == Ok("1"))
     }
 
     /// A greedy draft's pick index → token id (identity without a draft-head subset).
@@ -2714,7 +2734,7 @@ impl<'a> Engine<'a> {
         self.pos = p;
         let graphs_on = greedy_only && self.prof.is_none() && std::env::var("BESPOKE_GRAPH").as_deref() != Ok("0");
         let r = if graphs_on {
-            let bucket = (!dense) as usize;
+            let bucket = (!dense) as usize + 2 * self.mtp_mode;
             let res = (|| -> Result<()> {
                 if self.graphs_mtp[bucket].is_none() {
                     s.begin_capture(cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
@@ -2822,6 +2842,31 @@ impl<'a> Engine<'a> {
             return Ok(Some(lg));
         }
         let n = lg.len() as i32;
+        if Self::pick2() {
+            // Two-phase picks (N.3a), only the one the caller reads (mode 1: argmax + prob, mode 2: top-32).
+            const G: usize = 64;
+            let gi = G as i32;
+            if self.mtp_mode != 2 {
+                let (mut pm, mut ps, mut pi) = (tmp::<f32>(&s, G)?, tmp::<f32>(&s, G)?, tmp::<i32>(&s, G)?);
+                let mut b = s.launch_builder(&self.k.argmax_part);
+                b.arg(&lg).arg(&n).arg(&mut pm).arg(&mut ps).arg(&mut pi);
+                unsafe { b.launch(grid(G, 256, 0))? };
+                let mut b = s.launch_builder(&self.k.argmax_final);
+                b.arg(&pm).arg(&ps).arg(&pi).arg(&gi).arg(&mut self.mtp_pick_i).arg(&mut self.mtp_pick_f);
+                unsafe { b.launch(grid(1, 32, 0))? };
+            }
+            if self.mtp_mode != 1 {
+                let (mut cv, mut ci) = (tmp::<f32>(&s, G * 32)?, tmp::<i32>(&s, G * 32)?);
+                let mut b = s.launch_builder(&self.k.topk32_part);
+                b.arg(&lg).arg(&n).arg(&mut cv).arg(&mut ci);
+                unsafe { b.launch(grid(G, 256, 0))? };
+                let m = (G * 32) as i32;
+                let mut b = s.launch_builder(&self.k.topk32_merge);
+                b.arg(&cv).arg(&ci).arg(&m).arg(&mut self.mtp_tk_ids).arg(&mut self.mtp_tk_vals);
+                unsafe { b.launch(grid(1, 1024, 0))? };
+            }
+            return Ok(None);
+        }
         let mut b = s.launch_builder(&self.k.argmax_prob);
         b.arg(&lg).arg(&n).arg(&mut self.mtp_pick_i).arg(&mut self.mtp_pick_f);
         unsafe { b.launch(grid(1, 1024, 0))? };

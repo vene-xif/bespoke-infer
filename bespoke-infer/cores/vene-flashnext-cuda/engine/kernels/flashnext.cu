@@ -4213,6 +4213,118 @@ extern "C" __global__ void hc_up_mix_rows(const void* __restrict__ w, int wtype,
 // Approximate top-32 of n logits (draft distributions for speculative sampling): each of 1024 threads keeps the
 // best 4 of its strided share, then a bitonic sort of the 4,096 candidates in shared memory (descending, ties to the
 // lower id). One block, 1024 threads; out ids / vals [32].
+// Draft picks over the vocabulary in two phases (N.3a; the one-block argmax_prob / topk32_vocab took ~0.1 ms each per draft,
+// Strata's argmax + prob 0.013 ms). argmax_part: grid G blocks x 256 threads, block b scans its chunk: max, its index
+// (ties: lower index) and sum exp(x - max) (online softmax). argmax_final: one block combines -> out_i, out_f = 1 / z.
+extern "C" __global__ void argmax_part(const float* __restrict__ logits, int n, float* __restrict__ pm, float* __restrict__ ps, int* __restrict__ pi)
+{
+    __shared__ float sm[256];
+    __shared__ int si[256];
+    __shared__ float ss[256];
+    int G = gridDim.x, b = blockIdx.x, t = threadIdx.x;
+    int c0 = (int) ((long long) n * b / G), c1 = (int) ((long long) n * (b + 1) / G);
+    float m = -FLT_MAX, z = 0.f;
+    int mi = 0x7fffffff;
+    for (int i = c0 + t; i < c1; i += blockDim.x)
+    {
+        float x = logits[i];
+        if (x > m) { z = z * expf(m - x) + 1.f; m = x; mi = i; }
+        else z += expf(x - m);
+    }
+    sm[t] = m; si[t] = mi; ss[t] = z;
+    __syncthreads();
+    for (int o = 128; o > 0; o >>= 1)
+    {
+        if (t < o)
+        {
+            float m2 = sm[t + o], z2 = ss[t + o];
+            int i2 = si[t + o];
+            float m1 = sm[t], z1 = ss[t];
+            int i1 = si[t];
+            float M = fmaxf(m1, m2);
+            ss[t] = (m1 == -FLT_MAX ? 0.f : z1 * expf(m1 - M)) + (m2 == -FLT_MAX ? 0.f : z2 * expf(m2 - M));
+            sm[t] = M;
+            si[t] = (m2 > m1 || (m2 == m1 && i2 < i1)) ? i2 : i1;
+        }
+        __syncthreads();
+    }
+    if (t == 0) { pm[b] = sm[0]; ps[b] = ss[0]; pi[b] = si[0]; }
+}
+
+extern "C" __global__ void argmax_final(const float* __restrict__ pm, const float* __restrict__ ps, const int* __restrict__ pi, int G,
+                                        int* __restrict__ out_i, float* __restrict__ out_f)
+{
+    if (threadIdx.x != 0) return;
+    float m = -FLT_MAX;
+    int mi = 0x7fffffff;
+    for (int b = 0; b < G; ++b)
+        if (pm[b] > m || (pm[b] == m && pi[b] < mi)) { m = pm[b]; mi = pi[b]; }
+    float z = 0.f;
+    for (int b = 0; b < G; ++b) if (pm[b] != -FLT_MAX) z += ps[b] * expf(pm[b] - m);
+    out_i[0] = mi;
+    out_f[0] = 1.f / z;
+}
+
+// Top-32 in two phases: topk32_part (grid G x 256): each thread keeps its top 4 over its stride of the block's chunk,
+// the block sorts its 1,024 candidates (bitonic, descending by (value, -id)) and writes its best 32; topk32_merge (one
+// block, 1024 threads) sorts the G * 32 <= 2048 candidates and writes the top 32 (same tie order as topk32_vocab).
+__device__ __forceinline__ void bitonic_desc(float* sv, int* si, int N)
+{
+    for (int size = 2; size <= N; size <<= 1)
+        for (int stride = size >> 1; stride > 0; stride >>= 1)
+        {
+            for (int k = threadIdx.x; k < N / 2; k += blockDim.x)
+            {
+                int lo = 2 * k - (k & (stride - 1)), hi = lo + stride;
+                bool desc = ((lo & size) == 0);
+                float a = sv[lo], b = sv[hi];
+                int ia = si[lo], ib = si[hi];
+                bool a_first = a > b || (a == b && ia < ib);
+                if (a_first != desc) { sv[lo] = b; sv[hi] = a; si[lo] = ib; si[hi] = ia; }
+            }
+            __syncthreads();
+        }
+}
+
+extern "C" __global__ void topk32_part(const float* __restrict__ logits, int n, float* __restrict__ cv, int* __restrict__ ci)
+{
+    __shared__ float sv[1024];
+    __shared__ int si[1024];
+    int G = gridDim.x, b = blockIdx.x, t = threadIdx.x;
+    int c0 = (int) ((long long) n * b / G), c1 = (int) ((long long) n * (b + 1) / G);
+    float v[4] = {-FLT_MAX, -FLT_MAX, -FLT_MAX, -FLT_MAX};
+    int id[4] = {0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff};
+    for (int i = c0 + t; i < c1; i += blockDim.x)
+    {
+        float x = logits[i];
+        if (x > v[3])
+        {
+            int j = 3;
+            while (j > 0 && x > v[j - 1]) { v[j] = v[j - 1]; id[j] = id[j - 1]; --j; }
+            v[j] = x; id[j] = i;
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) { sv[t * 4 + j] = v[j]; si[t * 4 + j] = id[j]; }
+    __syncthreads();
+    bitonic_desc(sv, si, 1024);
+    if (t < 32) { cv[b * 32 + t] = sv[t]; ci[b * 32 + t] = si[t]; }
+}
+
+extern "C" __global__ void topk32_merge(const float* __restrict__ cv, const int* __restrict__ ci, int m, int* __restrict__ out_ids, float* __restrict__ out_vals)
+{
+    __shared__ float sv[2048];
+    __shared__ int si[2048];
+    for (int k = threadIdx.x; k < 2048; k += blockDim.x)
+    {
+        sv[k] = k < m ? cv[k] : -FLT_MAX;
+        si[k] = k < m ? ci[k] : 0x7fffffff;
+    }
+    __syncthreads();
+    bitonic_desc(sv, si, 2048);
+    if (threadIdx.x < 32) { out_ids[threadIdx.x] = si[threadIdx.x]; out_vals[threadIdx.x] = sv[threadIdx.x]; }
+}
+
 extern "C" __global__ void topk32_vocab(const float* __restrict__ logits, int n, int* __restrict__ out_ids, float* __restrict__ out_vals)
 {
     __shared__ float sv[4096];
