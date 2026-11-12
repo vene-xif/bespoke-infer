@@ -2140,6 +2140,117 @@ extern "C" __global__ void attn_partial_gqa(const float* __restrict__ q, const h
         if (g < G) pacc[((size_t) (kh * G + g) * nch + c) * hd + tid] = acc[g];
 }
 
+// Decode attention partials v2 (BESPOKE_ATTN_V2=1, WORKPLAN N.3d; Strata's attn_chunk): chunks of 32 keys (twice the
+// blocks of attn_partial_gqa: ~130 on 82 SMs) and one transposed butterfly per key that reduces all G <= 16 heads'
+// partial dots in 16 shuffles (lane l ends with the head ((l>>4)&1)*8 + ((l>>3)&1)*4 + ((l>>2)&1)*2 + ((l>>1)&1)),
+// instead of G separate 5-shuffle reductions. Same output layout as attn_partial_gqa with nch = ceil(n_sel / 32);
+// combine with attn_merge_ch(chunk = 32). hd = 256, G <= 12.
+#define AC2 32
+extern "C" __global__ void attn_partial_gqa2(const float* __restrict__ q, const half* __restrict__ kcache, const half* __restrict__ vcache,
+                                             const int* __restrict__ sel, const int* __restrict__ prm, float* __restrict__ pm, float* __restrict__ pl,
+                                             float* __restrict__ pacc, int nh, int nkv, int hd, float scale)
+{
+    __shared__ float sc[16][AC2];
+    __shared__ int pos[AC2];
+    const int n_sel = prm[2];
+    int kh = blockIdx.x, c = blockIdx.y, nch = gridDim.y;
+    if (c * AC2 >= n_sel) return;
+    int G = nh / nkv;
+    int tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
+    int t0 = c * AC2, cnt = min(AC2, n_sel - t0);
+    float qa[DG][8];
+#pragma unroll
+    for (int g = 0; g < DG; ++g)
+        if (g < G)
+        {
+            const float4* qp = (const float4*) (q + (kh * G + g) * hd + lane * 8);
+            float4 x = qp[0], y = qp[1];
+            qa[g][0] = x.x; qa[g][1] = x.y; qa[g][2] = x.z; qa[g][3] = x.w; qa[g][4] = y.x; qa[g][5] = y.y; qa[g][6] = y.z; qa[g][7] = y.w;
+        }
+    const int head = ((lane >> 4) & 1) * 8 + ((lane >> 3) & 1) * 4 + ((lane >> 2) & 1) * 2 + ((lane >> 1) & 1);
+    for (int i = 0; i < AC2 / 8; ++i)
+    {
+        int t = w * (AC2 / 8) + i;
+        if (t < cnt)
+        {
+            int j = sel ? sel[t0 + t] : t0 + t;
+            if (lane == 0) pos[t] = j;
+            float4 x, y;
+            kv8(kcache + ((size_t) j * nkv + kh) * hd + lane * 8, x, y);
+            float p[16];
+#pragma unroll
+            for (int g = 0; g < 16; ++g) p[g] = 0.f;
+#pragma unroll
+            for (int g = 0; g < DG; ++g)
+                if (g < G)
+                    p[g] = qa[g][0] * x.x + qa[g][1] * x.y + qa[g][2] * x.z + qa[g][3] * x.w + qa[g][4] * y.x + qa[g][5] * y.y + qa[g][6] * y.z + qa[g][7] * y.w;
+            float r8[8], r4[4], r2[2];
+            const bool h16 = lane & 16, h8 = lane & 8, h4 = lane & 4, h2 = lane & 2;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) r8[k] = (h16 ? p[k + 8] : p[k]) + __shfl_xor_sync(0xffffffff, h16 ? p[k] : p[k + 8], 16);
+#pragma unroll
+            for (int k = 0; k < 4; ++k) r4[k] = (h8 ? r8[k + 4] : r8[k]) + __shfl_xor_sync(0xffffffff, h8 ? r8[k] : r8[k + 4], 8);
+#pragma unroll
+            for (int k = 0; k < 2; ++k) r2[k] = (h4 ? r4[k + 2] : r4[k]) + __shfl_xor_sync(0xffffffff, h4 ? r4[k] : r4[k + 2], 4);
+            float r1 = (h2 ? r2[1] : r2[0]) + __shfl_xor_sync(0xffffffff, h2 ? r2[0] : r2[1], 2);
+            float tot = r1 + __shfl_xor_sync(0xffffffff, r1, 1);
+            if ((lane & 1) == 0 && head < G) sc[head][t] = tot * scale;
+        }
+    }
+    __syncthreads();
+    // Per head: max and exp-weights over the chunk (warp w: heads w, w + 8).
+    for (int g = w; g < G; g += 8)
+    {
+        float a = lane < cnt ? sc[g][lane] : -FLT_MAX;
+        float m = a;
+        for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, o));
+        float ea = lane < cnt ? expf(a - m) : 0.f;
+        float l = ea;
+        for (int o = 16; o > 0; o >>= 1) l += __shfl_xor_sync(0xffffffff, l, o);
+        if (lane < cnt) sc[g][lane] = ea;
+        if (lane == 0)
+        {
+            size_t o = (size_t) (kh * G + g) * nch + c;
+            pm[o] = m;
+            pl[o] = l;
+        }
+    }
+    __syncthreads();
+    float acc[DG];
+#pragma unroll
+    for (int g = 0; g < DG; ++g) acc[g] = 0.f;
+    for (int t = 0; t < cnt; ++t)
+    {
+        float v = __half2float(vcache[((size_t) pos[t] * nkv + kh) * hd + tid]);
+#pragma unroll
+        for (int g = 0; g < DG; ++g)
+            if (g < G) acc[g] += sc[g][t] * v;
+    }
+#pragma unroll
+    for (int g = 0; g < DG; ++g)
+        if (g < G) pacc[((size_t) (kh * G + g) * nch + c) * hd + tid] = acc[g];
+}
+
+// attn_merge for chunks of `chunk` keys (the chunk count from the live n_sel, prm[2]).
+extern "C" __global__ void attn_merge_ch(const float* __restrict__ pm, const float* __restrict__ pl, const float* __restrict__ pacc,
+                                         const float* __restrict__ gate, float* __restrict__ out, int nch_stride, const int* __restrict__ prm, int hd,
+                                         int chunk)
+{
+    int hh = blockIdx.x, d = threadIdx.x;
+    const int nch = (prm[2] + chunk - 1) / chunk;
+    float m = -FLT_MAX;
+    for (int c = 0; c < nch; ++c) m = fmaxf(m, pm[hh * nch_stride + c]);
+    float l = 0.f, acc = 0.f;
+    for (int c = 0; c < nch; ++c)
+    {
+        size_t o = (size_t) hh * nch_stride + c;
+        float f = expf(pm[o] - m);
+        l += pl[o] * f;
+        acc += pacc[o * hd + d] * f;
+    }
+    out[hh * hd + d] = acc / l * sigm(gate[hh * hd + d]);
+}
+
 // Multi-row MoE helpers: y [rows][2ne][n] -> a [rows][ne][n] (silu(gate) * up, phase-filtered by the row's gate desc).
 extern "C" __global__ void moe_swiglu_rows(const float* __restrict__ y, float* __restrict__ a, int ne, int n, int rows,
                                            const Exl3Desc* __restrict__ desc, int phase)

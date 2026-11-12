@@ -674,6 +674,8 @@ struct Kernels {
     b_gemv_rows_t: Vec<CudaFunction>,
     gemv_vt: CudaFunction,
     attn_partial_gqa: CudaFunction,
+    attn_partial_gqa2: CudaFunction,
+    attn_merge_ch: CudaFunction,
     swiglu_rows: CudaFunction,
     combine_rows2: CudaFunction,
     /// Compile-time-T instantiations for T = 2..8 (index T - 2).
@@ -1557,6 +1559,8 @@ impl<'a> Engine<'a> {
             b_gemv_rows_t: (1..=8).map(|n| f(&format!("batch_gemv4_rows_{n}"))).collect::<std::result::Result<Vec<_>, _>>()?,
             gemv_vt: f("gemv_rows_vt")?,
             attn_partial_gqa: f("attn_partial_gqa")?,
+            attn_partial_gqa2: f("attn_partial_gqa2")?,
+            attn_merge_ch: f("attn_merge_ch")?,
             swiglu_rows: f("moe_swiglu_rows")?,
             combine_rows2: f("moe_combine_rows2")?,
             gemv_vt_t: (2..=8).map(|n| f(&format!("gemv_rows_vt_{n}"))).collect::<std::result::Result<Vec<_>, _>>()?,
@@ -2877,7 +2881,10 @@ impl<'a> Engine<'a> {
             unsafe { b.launch(grid(1, 1024, 0))? };
         }
         self.mark_ev("a_qsa")?;
-        let nch_max = max_sel.div_ceil(64);
+        // BESPOKE_ATTN_V2=1 (N.3d): 32-key chunks and one butterfly reduction for all heads (attn_partial_gqa2).
+        let v2 = std::env::var("BESPOKE_ATTN_V2").as_deref() == Ok("1") && hd == 256 && nh / nkv <= 12;
+        let chunk = if v2 { 32 } else { 64 };
+        let nch_max = max_sel.div_ceil(chunk);
         let mut pm = tmp::<f32>(&self.gpu.stream, nh * nch_max)?;
         let mut pl = tmp::<f32>(&self.gpu.stream, nh * nch_max)?;
         let mut pacc = tmp::<f32>(&self.gpu.stream, nh * nch_max * hd)?;
@@ -2887,7 +2894,7 @@ impl<'a> Engine<'a> {
             // GQA-shared partials (K / V read once per kv head) unless BESPOKE_ATTN_GQA=0.
             let gqa = std::env::var("BESPOKE_ATTN_GQA").as_deref() != Ok("0") && hd == 256 && nh / nkv <= 12;
             let st = &self.layers[l];
-            let mut b = s.launch_builder(if gqa { &self.k.attn_partial_gqa } else { &self.k.attn_partial });
+            let mut b = s.launch_builder(if v2 { &self.k.attn_partial_gqa2 } else if gqa { &self.k.attn_partial_gqa } else { &self.k.attn_partial });
             b.arg(&q).arg(st.kcache.as_ref().unwrap()).arg(st.vcache.as_ref().unwrap());
             if dense {
                 b.arg(&null);
@@ -2895,13 +2902,18 @@ impl<'a> Engine<'a> {
                 b.arg(&sel);
             }
             b.arg(&prm).arg(&mut pm).arg(&mut pl).arg(&mut pacc).arg(&nhi).arg(&nkvi).arg(&hdi).arg(&scale);
-            let gx = if gqa { nkv } else { nh };
+            let gx = if gqa || v2 { nkv } else { nh };
             let cfg = LaunchConfig { grid_dim: (gx as u32, nch_max as u32, 1), block_dim: (hd as u32, 1, 1), shared_mem_bytes: 0 };
             unsafe { b.launch(cfg)? };
         }
         let mut att = tmp::<f32>(&self.gpu.stream, nh * hd)?;
         let nchs = nch_max as i32;
-        {
+        if v2 {
+            let ch = chunk as i32;
+            let mut b = s.launch_builder(&self.k.attn_merge_ch);
+            b.arg(&pm).arg(&pl).arg(&pacc).arg(&gate).arg(&mut att).arg(&nchs).arg(&prm).arg(&hdi).arg(&ch);
+            unsafe { b.launch(grid(nh, hd as u32, 0))? };
+        } else {
             let mut b = s.launch_builder(&self.k.attn_merge);
             b.arg(&pm).arg(&pl).arg(&pacc).arg(&gate).arg(&mut att).arg(&nchs).arg(&prm).arg(&hdi);
             unsafe { b.launch(grid(nh, hd as u32, 0))? };
