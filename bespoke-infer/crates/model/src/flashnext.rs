@@ -177,6 +177,29 @@ impl NgramTable {
         });
     }
 
+    /// Read rows `ids` (distinct, file order) on `threads` background threads and discard them: the page cache keeps
+    /// them, so a later `row` of these ids is a memory copy (a prefill's next pass while this one computes, N.3f).
+    pub fn warm(&self, mut ids: Vec<u64>, threads: usize) -> std::thread::JoinHandle<()> {
+        ids.sort_unstable();
+        ids.dedup();
+        ids.retain(|r| !self.sparse.contains_key(r));
+        let files: Vec<File> = (0..threads.max(1)).filter_map(|_| self.file.try_clone().ok()).collect();
+        let dim = self.row_dim;
+        std::thread::spawn(move || {
+            let per = ids.len().div_ceil(files.len().max(1)).max(1);
+            std::thread::scope(|sc| {
+                for (f, ch) in files.iter().zip(ids.chunks(per)) {
+                    sc.spawn(move || {
+                        let mut b = vec![0u8; dim * 2];
+                        for &id in ch {
+                            let _ = f.read_exact_at(&mut b, id * (dim as u64) * 2);
+                        }
+                    });
+                }
+            });
+        })
+    }
+
     pub fn row(&self, r: u64) -> Result<Vec<f32>> {
         if let Some(v) = self.sparse.get(&r) {
             return Ok(v.clone());

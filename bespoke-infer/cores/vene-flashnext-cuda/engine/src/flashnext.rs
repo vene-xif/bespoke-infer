@@ -846,6 +846,9 @@ pub struct Engine<'a> {
     /// Draft-head subset's token ids (BESPOKE_MTP_DHEAD, cuda LOG L-067): greedy drafts are picked over the rows of
     /// the dense weight "mtp.draft_head" and mapped back through this table.
     dvocab: Option<Vec<i32>>,
+    /// The next prefill pass's n-gram row ids, warmed into the page cache once this pass gathered its own (N.3f).
+    pub(crate) pf_warm_next: Option<Vec<u64>>,
+    pub(crate) pf_warming: Option<std::thread::JoinHandle<()>>,
     /// Mid-pass checkpoint during a prefill (cuda LOG L-065): the absolute position and device shadows of the state
     /// buffers (in `state_bufs` order) that the stateful prefill kernels write when they cross that row.
     pub(crate) pf_ck: Vec<(usize, Vec<CudaSlice<f32>>)>,
@@ -1776,6 +1779,8 @@ impl<'a> Engine<'a> {
             last_hs,
             snaps: vec![],
             dvocab,
+            pf_warm_next: None,
+            pf_warming: None,
             pf_ck: vec![],
             pf_row_abs: 0,
             xfer: std::ptr::null_mut(),

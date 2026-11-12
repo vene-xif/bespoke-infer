@@ -575,12 +575,28 @@ impl<'a> Engine<'a> {
             let every: usize = std::env::var("BESPOKE_PCACHE_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(16384);
             let mut out = vec![];
             let mut i = 0;
+            // The next pass's n-gram rows are read into the page cache while this pass computes (BESPOKE_PF_WARM=0
+            // off): cold rows are random NVMe reads, ~1.2 s per 16k tokens, that stalled the GPU between passes.
+            let warm_on = std::env::var("BESPOKE_PF_WARM").as_deref() != Ok("0") && !self.cfg.ple_layer_ids.is_empty();
+            let mut warming: Option<std::thread::JoinHandle<()>> = None;
             while i < tokens.len() {
                 let mut t = pass.min(tokens.len() - i);
                 if every > 0 {
                     t = t.min((i / every + 1) * every - i);
                 }
                 let last = i + t == tokens.len();
+                if let Some(h) = warming.take() {
+                    let _ = h.join();
+                }
+                if warm_on && !last {
+                    // Started by prefill_pass once this pass's own rows are gathered (no contention with them).
+                    let j = i + t;
+                    let mut t2 = pass.min(tokens.len() - j);
+                    if every > 0 {
+                        t2 = t2.min((j / every + 1) * every - j);
+                    }
+                    self.pf_warm_next = Some(ngram_ids[j..j + t2].iter().flatten().copied().collect());
+                }
                 self.pf_off = i;
                 // BESPOKE_PF_MEM=1: the pass's peak device-pool use (stream-ordered allocations) beside free VRAM.
                 let mem = std::env::var("BESPOKE_PF_MEM").is_ok();
@@ -597,6 +613,7 @@ impl<'a> Engine<'a> {
                     0
                 };
                 out.extend(self.prefill_pass(&tokens[i..i + t], &ngram_ids[i..i + t], if all { 2 } else if last { 1 } else { 0 })?);
+                warming = self.pf_warming.take().or(warming);
                 if mem {
                     let mut high = 0u64;
                     unsafe {
@@ -1007,6 +1024,10 @@ impl<'a> Engine<'a> {
         // The pass's n-gram rows, gathered once (every PLE layer reads the same rows).
         let tg = std::time::Instant::now();
         let ng_all = if c.ple_layer_ids.is_empty() { None } else { Some(s.clone_htod(&self.gather_ngram(ngram_ids)?)?) };
+        if let Some(ids) = self.pf_warm_next.take() {
+            let nt: usize = std::env::var("BESPOKE_NG_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(32);
+            self.pf_warming = Some(self.ngram.warm(ids, nt));
+        }
         if tm {
             eprintln!("[prefill pass {t}] n-gram rows gathered in {:.0} ms ({} rows)", tg.elapsed().as_secs_f64() * 1e3,
                       ngram_ids.iter().map(|r| r.len()).sum::<usize>());
