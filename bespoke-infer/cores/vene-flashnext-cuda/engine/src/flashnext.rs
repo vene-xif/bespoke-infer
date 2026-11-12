@@ -370,6 +370,31 @@ impl ExpertCache {
     /// Free whole base chunks until `want` bytes are released or only `floor` base slots remain: the chunks whose
     /// residents have the lowest total score go first; their residents are evicted (scores kept in the history).
     /// Returns the bytes released. Call with no copies in flight into these slots (the caller synchronizes).
+    /// Make every expert of `layer` resident for good (BESPOKE_MTP_PIN, the MTP draft layer; Strata's drafter keeps all
+    /// its experts in dedicated VRAM, cuda LOG L-066): admitted now with an infinite score, so eviction never picks
+    /// them and `release_chunks` never gives their chunks away. Returns the number of slots taken.
+    pub(crate) fn pin_layer(&mut self, gpu: &Gpu, store: &ExpertStore, layer: usize, resid: &mut [i32], n_exp: usize) -> Result<usize> {
+        let mut n = 0;
+        for e in 0..store.ranges[layer].len() {
+            let key = (layer, e);
+            if self.map.contains_key(&key) {
+                continue;
+            }
+            let Some(slot) = self.free.pop() else { anyhow::bail!("no free slot to pin layer {layer} expert {e}") };
+            self.order.insert((OrdF64(f64::INFINITY), key));
+            self.map.insert(key, (slot, f64::INFINITY));
+            self.hist.remove(&key);
+            resid[layer * n_exp + e] = slot as i32;
+            let (off, len) = store.ranges[layer][e];
+            let src = unsafe { store.host.add(off) } as *const std::ffi::c_void;
+            let r = unsafe { cudarc::driver::sys::cuMemcpyHtoDAsync_v2(self.slot_host[slot], src, len, gpu.stream.cu_stream()) };
+            ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "pin copy failed: {r:?}");
+            n += 1;
+        }
+        gpu.stream.synchronize()?;
+        Ok(n)
+    }
+
     pub(crate) fn release_chunks(&mut self, gpu: &Gpu, want: usize, floor: usize, resid: &mut [i32], n_exp: usize) -> Result<usize> {
         let mut score = vec![0f64; self.chunks.len()];
         for (_, &(slot, sc)) in self.map.iter() {
@@ -381,6 +406,9 @@ impl ExpertCache {
         order.sort_by(|&a, &b| score[a].total_cmp(&score[b]));
         let mut released = 0usize;
         for c in order {
+            if score[c].is_infinite() {
+                continue; // holds pinned experts (pin_layer)
+            }
             let n = self.per_chunk.min(self.n_base - c * self.per_chunk);
             if released >= want || self.base_present().saturating_sub(n) < floor {
                 break;
@@ -1591,7 +1619,11 @@ impl<'a> Engine<'a> {
             }
         }
         let shared_dev = s.clone_htod(&desc_bytes(&shared))?;
-        let resid_host = vec![-1i32; nl * ne];
+        let mut resid_host = vec![-1i32; nl * ne];
+        if mtp_enabled(ck, &cfg) && std::env::var("BESPOKE_MTP_PIN").as_deref() == Ok("1") {
+            let n = cache.pin_layer(gpu, &store, cfg.num_hidden_layers, &mut resid_host, ne)?;
+            eprintln!("expert cache: MTP layer pinned, {n} slots ({:.0} MiB)", (n * store.max_expert_bytes) as f64 / 1048576.0);
+        }
         let resid_dev = s.clone_htod(&resid_host)?;
         let route_idx = s.alloc_zeros::<i32>(nl * cfg.num_experts_per_tok)?;
         let route_all = s.alloc_zeros::<i32>(nl * 8 * cfg.num_experts_per_tok)?;
