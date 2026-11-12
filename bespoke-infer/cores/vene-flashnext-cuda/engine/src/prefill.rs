@@ -1452,7 +1452,13 @@ impl<'a> Engine<'a> {
         } else {
             // Column-parallel scan (registers), then the gated RMSNorm per (row, head).
             let mut oraw = tmp::<f32>(&s, t * vd)?;
-            if std::env::var("BESPOKE_PF_GDNC").as_deref() == Ok("1") {
+            // Chunked tensor-core scan (L-085, default from 128 tokens; BESPOKE_PF_GDNC=0 off, =1 at any length).
+            let gdnc = match std::env::var("BESPOKE_PF_GDNC").as_deref() {
+                Ok("0") => false,
+                Ok("1") => true,
+                _ => t >= 128 && std::env::var("BESPOKE_PF_GDN3").as_deref() != Ok("1"),
+            };
+            if gdnc {
                 self.gdnc(l, &conv, ch, &a, &bb, t, &mut oraw, [(ck_s, sh_s), (ck_s2, sh_s2)])?;
             } else if std::env::var("BESPOKE_PF_GDN3").as_deref() == Ok("1") {
                 // v3 (N.3f): normalization / beta / decay for all tokens first, then the barrier-free recurrence.

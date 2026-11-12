@@ -1830,7 +1830,7 @@ extern "C" __global__ void __launch_bounds__(256) attn_tile(const float* __restr
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Chunked GDN scan on the tensor cores (BESPOKE_PF_GDNC, cuda LOG L-085; the method of Strata's gdn_tc_scan, our own
+// Chunked GDN scan on the tensor cores (BESPOKE_PF_GDNC, default from 128 tokens, cuda LOG L-085; the method of Strata's gdn_tc_scan, our own
 // numerics). WY form of the gated delta rule per value head, chunks of 32 tokens, gamma_t = inclusive sum of the
 // log-decays from the chunk start, S0 the state before the chunk ([dk r][dv c]):
 //   A[t][i] = beta_t exp(gamma_t - gamma_i) k_t.k_i (i < t),  T = (I + A)^-1,  P[t][i] = exp(gamma_t - gamma_i) q_t.k_i (i <= t)

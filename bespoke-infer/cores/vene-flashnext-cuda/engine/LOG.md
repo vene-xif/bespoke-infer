@@ -1234,3 +1234,23 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
 - **Result (`sim/slab`, greedy gpu-spec-eval, k 4 / pmin 0.7, interleaved ×2):** speculative output identical to
   plain decoding in all 28 runs; 1k prompts (dense) 14.93 vs 15.16 ms/token (−1.5 %), 4k prompts (QSA) 12.20 vs
   12.54 (−2.7 %; verify 35.5 vs 36.8 ms per round). The gain grows with depth (more QSA work per row).
+
+## L-085 · Chunked tensor-core GDN prefill scan (gdnc_prep + gdnc_scan) — ADOPTED (default from 128 tokens)
+- **Why (Strata's gdn_tc_scan, method parity):** our token-sequential `gdn_seq2` took 1.81 s of a 32k prefill vs
+  Strata's chunked tensor-core scan 0.50 s.
+- **What:** the WY form of the gated delta rule in 32-token chunks (T = (I + A)^-1 by forward substitution, P, D =
+  T Y; see the kernel comment). `gdnc_prep`, a block per (chunk, key head): normalized k / q, T, P, per-token
+  scalars. `gdnc_scan`, a block per value head (8 warps × 16 value columns): the state S^T in m16n8 accumulators,
+  every product an m16n8k16 bf16 mma whose A operand comes straight from the previous accumulators; k / q images
+  double-buffered by cp.async, v / T / P staged for the next chunk after their last read (97.8 KB of shared memory).
+  Own numerics instead of Strata's power-of-two-scaled f16 hi / lo split: bf16 hi / lo split (bf16 keeps f32's
+  exponent, so nothing to scale), three products (hi.hi + hi.lo + lo.hi), f32 accumulation. Super-blocks of 2,048
+  tokens; the call splits at mid-pass checkpoint positions (the scan ending there writes the snapshot).
+  BESPOKE_PF_GDNC=0 restores gdn_seq2.
+- **Result (`sim/gdnc`, `sim/gdnk`):** KL vs BF16 on 12 cases 0.16699 vs 0.16738 (top-1 0.9003 vs 0.9006), no NaN,
+  mean |Δlogit| 0.09–0.16 (reordered sums in a 3-bit model). Kernel time (nsys, code_4097 + natural_4097): 382 ms
+  gdn_seq2 → 152 ms (scan 102 + prep 50), −60 %; all kernels 4,234 → 4,006 ms. W5 code-1 through the shell,
+  interleaved ×2: 32k 21.0 / 21.1 s vs 22.8 / 21.8 (−5.6 %), 64k (16k resumed) 36.8 / 37.5 vs 36.8 / 38.5 (−1.4 %);
+  greedy output identical (md5) at both depths. Remaining vs Strata (~0.72 vs 0.50 s per 32k, extrapolated): the
+  prep (a third of the time; Strata folds k / q images into one prep pass with T / P as we do) and the scan's
+  single-buffered v / T / P.
