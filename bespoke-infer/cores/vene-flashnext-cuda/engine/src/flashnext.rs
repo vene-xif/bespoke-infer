@@ -691,7 +691,6 @@ struct Kernels {
     moe_combine: CudaFunction,
     moe_desc: CudaFunction,
     moe_desc_uniq: CudaFunction,
-    pf_plan: CudaFunction,
     rot_in_rows: CudaFunction,
     rot_out_rows: CudaFunction,
     swiglu_uniq: CudaFunction,
@@ -809,11 +808,6 @@ pub struct Engine<'a> {
     pub(crate) n_stage: usize,
     pub(crate) stage_ctr: CudaSlice<i32>,
     pub(crate) stage_rec: CudaSlice<i32>,
-    /// Expert prefetch (cuda LOG L-089, verify steps): pf_tab[l][e] = staging slot of a prefetched expert this round
-    /// (-1 none, reset per round), pf_x the MoE input copy the side stream reads, pf_ev the plan of the next layer.
-    pub(crate) pf_tab: CudaSlice<i32>,
-    pub(crate) pf_x: CudaSlice<f32>,
-    pub(crate) pf_ev: Option<cudarc::driver::CudaEvent>,
     pub(crate) range_len_dev: CudaSlice<u64>,
     pub(crate) cache: ExpertCache,
     /// Per-token scalars read by kernels [pos, n_vis, n_sel, n_blocks, n_chunks, ..] (device), and pinned staging for
@@ -1601,7 +1595,6 @@ impl<'a> Engine<'a> {
             moe_combine: f("moe_combine")?,
             moe_desc: f("moe_build_desc")?,
             moe_desc_uniq: f("moe_desc_uniq")?,
-            pf_plan: f("pf_plan")?,
             rot_in_rows: f("rot_in_rows")?,
             rot_out_rows: f("rot_out_rows")?,
             swiglu_uniq: f("swiglu_uniq")?,
@@ -1792,8 +1785,6 @@ impl<'a> Engine<'a> {
         let range_len_dev = s.clone_htod(&lens)?;
         let stage_ctr = s.alloc_zeros::<i32>(1)?;
         let stage_rec = s.alloc_zeros::<i32>(nl * cfg.num_experts_per_tok)?;
-        let pf_tab = s.clone_htod(&vec![-1i32; nl * cfg.num_experts])?;
-        let pf_x = s.alloc_zeros::<f32>(8 * cfg.hidden_size)?;
         let pin = |bytes: usize| -> Result<*mut std::ffi::c_void> {
             let mut p: *mut std::ffi::c_void = std::ptr::null_mut();
             let r = unsafe { cudarc::driver::sys::cuMemHostAlloc(&mut p, bytes, 0) };
@@ -1915,9 +1906,6 @@ impl<'a> Engine<'a> {
             n_stage,
             stage_ctr,
             stage_rec,
-            pf_tab,
-            pf_x,
-            pf_ev: None,
             range_len_dev,
             _module: module,
             k,
@@ -2639,7 +2627,7 @@ impl<'a> Engine<'a> {
             .iter()
             .enumerate()
             .filter(|(i, r)| **r >= 0 && i / nr < c.num_hidden_layers)
-            .map(|(i, r)| ((i / nr, routes_flat[i] as usize), (*r & 0xfffff) as usize))
+            .map(|(i, r)| ((i / nr, routes_flat[i] as usize), *r as usize))
             .collect();
         // Multi-row step (BESPOKE_CACHE_ALLROWS=0: last row only): every row's experts, once each per layer.
         let t = self.route_rows;
@@ -2667,7 +2655,7 @@ impl<'a> Engine<'a> {
                         es.push(e);
                     }
                     if r >= 0 {
-                        staged.insert((l, e as usize), (r & 0xfffff) as usize);   // L-089: prefetched = slot + 0x100000
+                        staged.insert((l, e as usize), r as usize);
                     }
                 }
                 routes[l] = es;
@@ -3200,63 +3188,6 @@ impl<'a> Engine<'a> {
     /// The layer's routing record (cache bookkeeping) gets the last row.
     /// Multi-row MoE with expert dedup: each distinct expert of the layer (and the shared one) is read once and applied
     /// to all `t` rows. Bit-identical per row to `moe_multi` / sequential steps. BESPOKE_MOE_DEDUP=0 off.
-    /// Expert prefetch for verify steps (cuda LOG L-089, default on; BESPOKE_PREFETCH=0 off).
-    fn prefetch_on() -> bool {
-        static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *V.get_or_init(|| std::env::var("BESPOKE_PREFETCH").as_deref() != Ok("0"))
-    }
-
-    /// On the copy stream, after this layer's staging copies: layer l1's router on this layer's MoE input (pf_x, t
-    /// rows), the predicted non-resident experts get staging slots (pf_plan) and are copied now (moe_stage), so the
-    /// next layer finds them staged. The next layer waits for the plan (pf_ev) before building its descriptors.
-    fn prefetch_next(&mut self, l1: usize, t: usize) -> Result<()> {
-        use cudarc::driver::DevicePtr;
-        let c = self.cfg.clone();
-        let cs = self.copy.clone();
-        let nr = c.num_experts_per_tok;
-        let w = self.d(&format!("{}.mlp.gate.weight", layer_name(&c, l1)))?;
-        let (out, inp) = (w.shape[0], w.shape.iter().skip(1).product::<usize>());
-        let mut lg = tmp::<f32>(&cs, t * out)?;
-        {
-            let (o, i) = (out as i32, inp as i32);
-            let whole: i32 = (out < 1024) as i32;
-            let mut b = cs.launch_builder(&self.k.gemv_vt_t[t - 2]);
-            b.arg(&w.data).arg(&w.wtype).arg(&self.pf_x).arg(&mut lg).arg(&o).arg(&i).arg(&whole);
-            let blocks = if whole == 1 { out } else { out.div_ceil(8) };
-            unsafe { b.launch(grid(blocks, 256, 0))? };
-        }
-        let mut idx = tmp::<i32>(&cs, t * nr)?;
-        let mut wts = tmp::<f32>(&cs, t * nr)?;
-        {
-            let (n, k) = (c.num_experts as i32, nr as i32);
-            let mut b = cs.launch_builder(&self.k.route);
-            b.arg(&lg).arg(&n).arg(&k).arg(&mut idx).arg(&mut wts);
-            unsafe { b.launch(grid(t, 512, 0))? };
-        }
-        let nq = t * nr;
-        let mut pidx = tmp::<i32>(&cs, nq)?;
-        let mut prec = tmp::<i32>(&cs, nq)?;
-        {
-            let lim: i32 = std::env::var("BESPOKE_PREFETCH_LIM").ok().and_then(|v| v.parse().ok()).unwrap_or(self.n_stage as i32 - 48);
-            let (l1i, nexp, nqi) = (l1 as i32, c.num_experts as i32, nq as i32);
-            let mut b = cs.launch_builder(&self.k.pf_plan);
-            b.arg(&idx).arg(&self.resid_dev).arg(&mut self.pf_tab).arg(&l1i).arg(&nexp).arg(&nqi).arg(&mut self.stage_ctr).arg(&lim)
-                .arg(&mut pidx).arg(&mut prec);
-            unsafe { b.launch(grid(1, 128, 0))? };
-        }
-        self.pf_ev = Some(cs.record_event(None)?);
-        {
-            let (store_dev, stage_dev, slot_bytes) = (self.store.dev, self.stage.device_ptr(&cs).0, self.cache.slot_bytes as u64);
-            let (l1i, nexp) = (l1 as i32, c.num_experts as i32);
-            let mut b = cs.launch_builder(&self.k.moe_stage);
-            b.arg(&pidx).arg(&prec).arg(&self.range_dev).arg(&self.range_len_dev).arg(&store_dev).arg(&stage_dev).arg(&slot_bytes).arg(&l1i).arg(&nexp);
-            let blocks: u32 = std::env::var("BESPOKE_STAGE_BLOCKS").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
-            let cfg = LaunchConfig { grid_dim: (blocks, nq as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
-            unsafe { b.launch(cfg)? };
-        }
-        Ok(())
-    }
-
     pub(crate) fn moe_multi_dedup(&mut self, l: usize, x: &CudaSlice<f32>, t: usize) -> Result<CudaSlice<f32>> {
         use cudarc::driver::DevicePtr;
         let c = self.cfg.clone();
@@ -3292,17 +3223,11 @@ impl<'a> Engine<'a> {
             let n_stage = self.n_stage as i32;
             let cpu_tab: u64 = if cpu_on { self.cpu_tier.as_ref().unwrap().tab.device_ptr(&s).0 } else { 0 };
             let cpu_cap: i32 = std::env::var("BESPOKE_CPU_CAP").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
-            // This layer's prefetch plan (issued on the copy stream during the previous layer) must be in pf_tab.
-            if let Some(ev) = self.pf_ev.take() {
-                s.wait(&ev)?;
-            }
-            let pf_on = Self::prefetch_on() && self.dma.is_none() && l < c.num_hidden_layers;
-            let pf_ptr: u64 = if pf_on { self.pf_tab.device_ptr(&s).0 } else { 0 };
             let mut b = s.launch_builder(&self.k.moe_desc_uniq);
             b.arg(&idx).arg(&self.resid_dev).arg(&self.sdesc_dev).arg(&self.range_dev).arg(&store_dev).arg(&self.cache.slot_tab)
                 .arg(&slot_bytes).arg(&shared).arg(&li).arg(&nexp).arg(&nri).arg(&ti).arg(&mut gu).arg(&mut dn).arg(&mut pos)
                 .arg(&mut rec).arg(&mut uid).arg(&mut urec).arg(&mut self.stage_ctr).arg(&n_stage).arg(&stage_dev)
-                .arg(&cpu_tab).arg(&cpu_cap).arg(cpu_frac_milli()).arg(&pf_ptr);
+                .arg(&cpu_tab).arg(&cpu_cap).arg(cpu_frac_milli());
             unsafe { b.launch(LaunchConfig { grid_dim: (1, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 })? };
         }
         if cpu_on {
@@ -3323,9 +3248,6 @@ impl<'a> Engine<'a> {
             unsafe { b.launch(grid(1, 32, 0))? };
             None
         } else {
-            if Self::prefetch_on() && l + 1 < c.num_hidden_layers && (2..=8).contains(&t) {
-                s.memcpy_dtod(&x.slice(..t * h), &mut self.pf_x.slice_mut(..t * h))?;
-            }
             let ready = s.record_event(None)?;
             self.copy.wait(&ready)?;
             {
@@ -3339,11 +3261,7 @@ impl<'a> Engine<'a> {
                     unsafe { b.launch(cfg)? };
                 }
             }
-            let ev = self.copy.record_event(None)?;
-            if Self::prefetch_on() && l + 1 < c.num_hidden_layers && (2..=8).contains(&t) {
-                self.prefetch_next(l + 1, t)?;
-            }
-            Some(ev)
+            Some(self.copy.record_event(None)?)
         };
         let gu_v = gu.slice(..);
         let dn_v = dn.slice(..);

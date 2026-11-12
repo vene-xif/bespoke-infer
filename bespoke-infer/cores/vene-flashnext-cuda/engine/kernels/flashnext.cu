@@ -1145,7 +1145,7 @@ extern "C" __global__ void moe_stage(const int* __restrict__ idx, const int* __r
 {
     int t = blockIdx.y;
     int ss = stage_rec[t];
-    if (ss < 0 || ss >= 0x100000) return;   // >= 0x100000: prefetched earlier (cuda LOG L-089), already in its slot
+    if (ss < 0) return;
     size_t key = (size_t) l * n_exp + idx[t];
     const uint4* src = store + range_off[key] / 16;
     uint4* dst = stage + (size_t) ss * (slot_bytes / 16);
@@ -2666,7 +2666,7 @@ extern "C" __global__ void moe_desc_uniq(const int* __restrict__ idx, const int*
                                          Exl3Desc* __restrict__ gu, Exl3Desc* __restrict__ dn, int* __restrict__ pos, int* __restrict__ rec,
                                          int* __restrict__ uniq_id, int* __restrict__ uniq_rec,
                                          int* __restrict__ stage_ctr, int n_stage, unsigned long long stage_dev,
-                                         const int* __restrict__ cpu_tab, int cpu_cap, int cpu_frac_milli, const int* __restrict__ pf_tab)
+                                         const int* __restrict__ cpu_tab, int cpu_cap, int cpu_frac_milli)
 {
     __shared__ int ids[128];
     __shared__ int nu;
@@ -2737,11 +2737,6 @@ extern "C" __global__ void moe_desc_uniq(const int* __restrict__ idx, const int*
             bool force = cpu_tab && cpu_frac_milli == 2000 && cpu_tab[key] >= 0;   // BESPOKE_CPU_FORCE (step 4)
             if (force) { sr = -3; ph = 2; }
             else if (slot >= 0) { to = slot_tab[slot]; sr = -2; }
-            else if (pf_tab && pf_tab[key] >= 0)
-            {   // prefetched into staging slot pf_tab[key] during the previous layer (L-089): phase 1, no copy now
-                int ss = pf_tab[key];
-                to = stage_dev + (unsigned long long) ss * slot_bytes; sr = ss + 0x100000; ph = 1;
-            }
             else if (cpu_tab && cpu_frac_milli != 2000 && (cpu_frac_milli >= 0 ? pick[tid] == 1 : (cpu_tab[key] >= 0 && atomicAdd(&cpu_n, 1) < cpu_cap)))
             { sr = -3; ph = 2; }   // CPU tier (L-046 / L-060)
             else
@@ -4751,26 +4746,4 @@ extern "C" __global__ void __launch_bounds__(256) gemv_q4_rows(const uint8_t* __
             if (lane == 0 && r0 + r < out) y[r0 + r] = a;
         }
     }
-}
-
-// Expert prefetch plan (cuda LOG L-089): layer l1's predicted experts (idx [nq], its router on the previous layer's MoE
-// input): each first occurrence that is not resident gets a staging slot (shared counter with the real misses, only
-// below `lim`), recorded in pf_tab[l1][e] for moe_desc_uniq and in (pidx, prec) for moe_stage. 1 block, 128 threads.
-extern "C" __global__ void pf_plan(const int* __restrict__ idx, const int* __restrict__ resid, int* __restrict__ pf_tab, int l1, int n_exp,
-                                   int nq, int* __restrict__ stage_ctr, int lim, int* __restrict__ pidx, int* __restrict__ prec)
-{
-    int q = threadIdx.x;
-    if (q >= nq) return;
-    int e = idx[q];
-    bool first = true;
-    for (int i = 0; i < q; ++i)
-        if (idx[i] == e) { first = false; break; }
-    pidx[q] = e;
-    prec[q] = -1;
-    size_t key = (size_t) l1 * n_exp + e;
-    if (!first || resid[key] >= 0 || pf_tab[key] >= 0) return;
-    int ss = atomicAdd(stage_ctr, 1);
-    if (ss >= lim) return;
-    pf_tab[key] = ss;
-    prec[q] = ss;
 }

@@ -932,14 +932,6 @@ impl<'a> Engine<'a> {
         cp(self.emb_m_dev.device_ptr(&s).0, self.emb_m_host as *const _, t * row * 4)?;
         cp(self.ng_m_dev.device_ptr(&s).0, self.ng_m_host as *const _, t * c.ple_embed_dim * 4)?;
         s.memset_zeros(&mut self.stage_ctr)?;
-        // L-089: this round's prefetch table starts empty (-1).
-        {
-            use cudarc::driver::DevicePtr;
-            let (pt, n) = (self.pf_tab.device_ptr(&s).0, self.pf_tab.len());
-            let r = unsafe { cudarc::driver::sys::cuMemsetD32Async(pt, 0xffff_ffff, n, s.cu_stream()) };
-            ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "pf_tab reset: {r:?}");
-            self.pf_ev = None;
-        }
         // Recurrent state before this step (for speculation rollback).
         {
             let mut snap = self.spec_snap.take().unwrap();
