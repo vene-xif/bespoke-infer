@@ -1290,3 +1290,21 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   21.61 / 21.88 s (eager) vs 21.70 / 21.68 (lazy); 64k 35.1 / 37.1 vs 36.7 / 37.2. Neutral: layers 0–1 are too short
   to hide the reads. Reverted. The remaining lever is a smaller first pass (warm the rest during it) or an n-gram RAM
   cache.
+
+## L-089 · Expert prefetch for verify steps (next layer's router on this layer's MoE input) — REJECTED (reverted)
+- **Why:** BESPOKE_STAGE_SKIP bound (`sim/sblk`, k4p7, 5 cases): verify 29.2 → 22.0 ms per round, drafting 4.0 →
+  1.8 ms without the missed-expert copies — misses now cost ~25 % of decode. PCIe is busy only ~16 % of a round;
+  the cost is serialization (a layer's copies start at its own routing and the layer waits for them). More copy
+  blocks per expert: 4 −2.6 %, 8 −1.9 % (one rep, noise level). Our own method (Strata hides misses with its CPU
+  share instead): predict layer l+1's experts from layer l's MoE input (recall ~0.57 of misses, measured earlier)
+  and stage them while layer l's MoE and layer l+1's mixer run.
+- **Built:** on a side stream after layer l's staging copies: layer l+1's router GEMV + top-k, `pf_plan` (predicted
+  non-resident experts get staging slots from the shared counter, `pf_tab[l+1][e]`), `moe_stage` copies;
+  `moe_desc_uniq` of layer l+1 takes a prefetched slot as staged (phase 1, no copy), records it as slot + 0x100000
+  (host admission D2D as for staged experts). v1 on the copy stream, all 10 picks a row; v2 on its own stream, each
+  row's top K picks.
+- **Result (greedy gpu-spec-eval, 5 cases, interleaved; output identical to plain decoding in every run):** v1 15.46
+  vs 14.71 ms/token (+5 %; verify +0.9, drafting +1.0 ms per round). v2 (sql_code, one rep): verify 30.5 (off) vs
+  32.5 (K 4), 32.8 (K 2), 34.4 (K 10) ms per round; drafting 4.7 vs 5.5–7.6 ms. The extra router / plan / copy
+  work and the wrong guesses' PCIe traffic cost more than the hidden latency. Reverted.
+- **Reopen if:** a much better predictor (recall at small K), or copies by the copy engine without SM work.
