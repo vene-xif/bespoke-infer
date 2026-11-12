@@ -1092,3 +1092,17 @@ Entry template:
   form, 32-token chunks, state in mma accumulators, one block per value head), own numerics (bf16 hi / lo split
   products instead of Strata's power-of-two-scaled f16 split). Test: logits diff vs gdn_seq2, KL on 12 cases, 32k /
   64k speed.
+
+## N.3g (cont.) · GDN chunked scan, draft heads, staged GEMM words, parity re-run · 2026-11-12 evening
+- L-085 chunked tensor-core GDN prefill scan ADOPTED (GDN kernel time −60 %, KL equal, 32k −5.6 %). L-086 int4
+  draft head over Strata's 106k subset ADOPTED in the VENE config (greedy −2.1 %, sampled neutral to +2 %); MTP pin
+  re-checked (works, but verify +0.5 ms per round) REJECTED. L-087 staged trellis words in shared memory ADOPTED for
+  the dense prefill GEMM (−3.8 %, identical; the grouped kernels lose occupancy). L-088 lazy n-gram gather neutral,
+  reverted.
+- Parity re-runs `parity/bespoke-1112c`, `-1112d` (all of the above except L-087 / L-088): W1 decode 70.1 / 70.3
+  (0.71 of Strata, was 63.8), W2 66.7 / 67.1 (0.77), W4 64.3 / 69.9 (0.81–0.88), W5 32k 62.7 (0.68); prefill W1 / W2 /
+  W3 4k ahead (1.4–1.6×), W3 8k turn 0 0.74, W5 32k 0.83, 64k 0.62, depth single 16k–60k 0.64–0.72.
+- Depth-sweep decode rows swing 33–69 t/s per request in both runs (bimodal-looking). GPU log during 1112d: only our
+  process, clocks 840–1890 MHz under the 280 W software power cap (throttle reason 0x4), no other load. Depth A/B
+  with and without the draft head (`sim/depthab`, ×2): means 56.1 / 55.9 vs 55.0 / 55.6, outliers in both arms —
+  per-request variance of short sampled replies, not a regression.
