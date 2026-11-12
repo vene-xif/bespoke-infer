@@ -645,6 +645,8 @@ struct Kernels {
     axpy_gated: CudaFunction,
     add: CudaFunction,
     conv4: CudaFunction,
+    conv4_rows: CudaFunction,
+    gdn_rows: CudaFunction,
     gdn: CudaFunction,
     attn_prep: CudaFunction,
     attn_decode: CudaFunction,
@@ -1526,6 +1528,8 @@ impl<'a> Engine<'a> {
             axpy_gated: f("axpy_gated")?,
             add: f("add_inplace")?,
             conv4: f("conv4_step")?,
+            conv4_rows: f("conv4_rows")?,
+            gdn_rows: f("gdn_rows")?,
             gdn: f("gdn_step")?,
             attn_prep: f("attn_prep")?,
             attn_decode: f("attn_decode")?,
@@ -2435,6 +2439,40 @@ impl<'a> Engine<'a> {
             let mut b = s.launch_builder(&self.k.gdn);
             b.arg(&conv).arg(a).arg(bb).arg(z).arg(st.s.as_mut().unwrap()).arg(&a_log.data).arg(&dt.data).arg(&nw.data)
                 .arg(&a_log.wtype).arg(&mut out).arg(&nk).arg(&nv).arg(&eps);
+            unsafe { b.launch(grid(c.linear_num_value_heads, 128, 0))? };
+        }
+        Ok(out)
+    }
+
+    /// `gdn_core` for `t` rows in two launches (conv4_rows, gdn_rows; bit-identical to `t` gdn_core calls): qkv [t][ch],
+    /// z [t][nv*dv], a / bb [t][nv]; returns out [t][nv*dv].
+    pub(crate) fn gdn_core_rows(&mut self, l: usize, qkv: &CudaSlice<f32>, z: &CudaSlice<f32>, a: &CudaSlice<f32>, bb: &CudaSlice<f32>,
+                                t: usize) -> Result<CudaSlice<f32>> {
+        let c = self.cfg.clone();
+        let p = format!("{P}.layers.{l}.linear_attn");
+        let s = self.gpu.stream.clone();
+        let ch = qkv.len() / t;
+        let mut conv = tmp::<f32>(&self.gpu.stream, t * ch)?;
+        let cw = dget(&self.dense, &format!("{p}.conv1d.weight"))?;
+        let (chi, ti) = (ch as i32, t as i32);
+        {
+            let st = &mut self.layers[l];
+            let mut b = s.launch_builder(&self.k.conv4_rows);
+            b.arg(qkv).arg(st.conv.as_mut().unwrap()).arg(&cw.data).arg(&cw.wtype).arg(&mut conv).arg(&chi).arg(&ti);
+            unsafe { b.launch(cfg1(ch, 256))? };
+        }
+        let vd = c.linear_num_value_heads * c.linear_value_head_dim;
+        let mut out = tmp::<f32>(&self.gpu.stream, t * vd)?;
+        let a_log = dget(&self.dense, &format!("{p}.A_log"))?;
+        let dt = dget(&self.dense, &format!("{p}.dt_bias"))?;
+        let nw = dget(&self.dense, &format!("{p}.norm.weight"))?;
+        ensure!(a_log.wtype == dt.wtype && dt.wtype == nw.wtype, "GDN parameter dtypes differ");
+        let (nk, nv, eps) = (c.linear_num_key_heads as i32, c.linear_num_value_heads as i32, c.rms_norm_eps as f32);
+        {
+            let st = &mut self.layers[l];
+            let mut b = s.launch_builder(&self.k.gdn_rows);
+            b.arg(&conv).arg(&chi).arg(a).arg(bb).arg(z).arg(st.s.as_mut().unwrap()).arg(&a_log.data).arg(&dt.data).arg(&nw.data)
+                .arg(&a_log.wtype).arg(&mut out).arg(&nk).arg(&nv).arg(&eps).arg(&ti);
             unsafe { b.launch(grid(c.linear_num_value_heads, 128, 0))? };
         }
         Ok(out)

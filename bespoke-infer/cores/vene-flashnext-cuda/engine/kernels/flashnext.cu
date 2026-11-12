@@ -214,6 +214,75 @@ extern "C" __global__ void conv4_step(const float* __restrict__ x, float* __rest
     y[c] = silu_(acc);
 }
 
+// conv4_step over T rows in one launch (verify; BESPOKE_GDN_ROWS, WORKPLAN N.3): the same per-row arithmetic in row order,
+// x / y [T][ch]. Bit-identical to T conv4_step launches.
+extern "C" __global__ void conv4_rows(const float* __restrict__ x, float* __restrict__ state, const void* __restrict__ w,
+                                      int wtype, float* __restrict__ y, int ch, int T)
+{
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= ch) return;
+    float s0 = state[c * 3], s1 = state[c * 3 + 1], s2 = state[c * 3 + 2];
+    float w0 = ldw(w, wtype, c * 4), w1 = ldw(w, wtype, c * 4 + 1), w2 = ldw(w, wtype, c * 4 + 2), w3 = ldw(w, wtype, c * 4 + 3);
+    for (int t = 0; t < T; ++t)
+    {
+        float v = x[(size_t) t * ch + c];
+        float acc = w0 * s0 + w1 * s1 + w2 * s2 + w3 * v;
+        s0 = s1; s1 = s2; s2 = v;
+        y[(size_t) t * ch + c] = silu_(acc);
+    }
+    state[c * 3] = s0; state[c * 3 + 1] = s1; state[c * 3 + 2] = s2;
+}
+
+// gdn_step over T rows in one launch: thread j keeps state column j (128 values) in registers across the rows, the
+// per-row arithmetic is gdn_step's in the same order (bit-identical to T gdn_step launches); S read / written once.
+// conv [T][ch], a / b [T][nv], z / out [T][nv * dv].
+extern "C" __global__ void __launch_bounds__(128) gdn_rows(const float* __restrict__ conv, int ch, const float* __restrict__ a,
+                                    const float* __restrict__ b, const float* __restrict__ z, float* __restrict__ S,
+                                    const void* __restrict__ a_log, const void* __restrict__ dt_bias,
+                                    const void* __restrict__ norm_w, int pwtype, float* __restrict__ out,
+                                    int nk, int nv, float eps, int T)
+{
+    const int dk = 128, dv = 128;
+    __shared__ float q[128], kk[128];
+    int hv = blockIdx.x, j = threadIdx.x;
+    int hk = hv / (nv / nk);
+    int kd = nk * dk;
+    float* Sh = S + (size_t) hv * dk * dv;
+    float st[128];
+#pragma unroll
+    for (int i = 0; i < dk; ++i) st[i] = Sh[i * dv + j];
+    const float alog = ldw(a_log, pwtype, hv), dtb = ldw(dt_bias, pwtype, hv), nwj = ldw(norm_w, pwtype, j);
+    for (int t = 0; t < T; ++t)
+    {
+        const float* cv = conv + (size_t) t * ch;
+        q[j] = cv[hk * dk + j];
+        kk[j] = cv[kd + hk * dk + j];
+        __syncthreads();
+        float qn = bsum(q[j] * q[j]), kn = bsum(kk[j] * kk[j]);
+        float qs = rsqrtf(qn + 1e-6f) * rsqrtf((float) dk), ks = rsqrtf(kn + 1e-6f);
+        __syncthreads();
+        q[j] *= qs; kk[j] *= ks;
+        __syncthreads();
+        float v = cv[2 * kd + hv * dv + j];
+        float beta = sigm(b[(size_t) t * nv + hv]);
+        float g = -expf(alog) * softplus_(a[(size_t) t * nv + hv] + dtb);
+        float decay = expf(g);
+        float mem = 0.f;
+#pragma unroll
+        for (int i = 0; i < dk; ++i) { float sv = st[i] * decay; st[i] = sv; mem += sv * kk[i]; }
+        float delta = (v - mem) * beta;
+        float o = 0.f;
+#pragma unroll
+        for (int i = 0; i < dk; ++i) { float sv = st[i] + kk[i] * delta; st[i] = sv; o += sv * q[i]; }
+        float ss = bsum(o * o);
+        float r = rsqrtf(ss / dv + eps);
+        out[(size_t) t * nv * dv + hv * dv + j] = o * r * nwj * sigm(z[(size_t) t * nv * dv + hv * dv + j]);
+        __syncthreads();   // q / kk are rewritten by the next row
+    }
+#pragma unroll
+    for (int i = 0; i < dk; ++i) Sh[i * dv + j] = st[i];
+}
+
 // One block per value head (128 threads = value dims). conv: [q (nk*dk) | k (nk*dk) | v (nv*dv)] after conv+SiLU.
 // S: [nv, dk, dv]. Writes the gated-normed output (sigmoid gate z) into out [nv*dv].
 extern "C" __global__ void gdn_step(const float* __restrict__ conv, const float* __restrict__ a, const float* __restrict__ b,

@@ -955,17 +955,23 @@ impl<'a> Engine<'a> {
                     s.memcpy_dtod(&bb, &mut gi.slice_mut(ob..ob + t * nb))?;
                     self.spec_gdn_in.insert(l, gi);
                 }
-                let mut outs = tmp::<f32>(&s, t * nz)?;
-                for r in 0..t {
-                    let o = self.gdn_core(
-                        l,
-                        &qkv.slice(r * nq..(r + 1) * nq),
-                        &z.slice(r * nz..(r + 1) * nz),
-                        &a.slice(r * nb..(r + 1) * nb),
-                        &bb.slice(r * nb..(r + 1) * nb),
-                    )?;
-                    s.memcpy_dtod(&o, &mut outs.slice_mut(r * nz..(r + 1) * nz))?;
-                }
+                // BESPOKE_GDN_ROWS=1 (N.3): all rows in two launches, state in registers (bit-identical).
+                let outs = if t > 1 && std::env::var("BESPOKE_GDN_ROWS").as_deref() == Ok("1") {
+                    self.gdn_core_rows(l, &qkv, &z, &a, &bb, t)?
+                } else {
+                    let mut outs = tmp::<f32>(&s, t * nz)?;
+                    for r in 0..t {
+                        let o = self.gdn_core(
+                            l,
+                            &qkv.slice(r * nq..(r + 1) * nq),
+                            &z.slice(r * nz..(r + 1) * nz),
+                            &a.slice(r * nb..(r + 1) * nb),
+                            &bb.slice(r * nb..(r + 1) * nb),
+                        )?;
+                        s.memcpy_dtod(&o, &mut outs.slice_mut(r * nz..(r + 1) * nz))?;
+                    }
+                    outs
+                };
                 self.lin_rows(&format!("{p}.out_proj"), &outs, t)?
             };
             self.mark(if attn { "m_attn" } else { "m_gdn" })?;
