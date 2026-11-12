@@ -250,9 +250,12 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
                     if c.is_empty() {
                         break;
                     }
-                    // Confidence cut (BESPOKE_SPEC_PMIN, WORKPLAN 2.5): after the first draft, stop once the drafter's
-                    // top probability (softmax over its candidates) falls below the threshold.
-                    if j > 0 && spec_pmin > 0.0 {
+                    // Confidence cut (BESPOKE_SPEC_PMIN): stop once the drafter's top probability (softmax over its
+                    // candidates) falls below the threshold — from the first draft on, as Strata's --spec-min-p (a window
+                    // may be the verified token alone) and the greedy path (cuda LOG L-068). BESPOKE_SPEC_PMIN_FIRST=0:
+                    // the old rule (always one draft).
+                    let cut_first = std::env::var("BESPOKE_SPEC_PMIN_FIRST").as_deref() != Ok("0");
+                    if (j > 0 || cut_first) && spec_pmin > 0.0 {
                         let m = c.iter().map(|x| x.1).fold(f32::NEG_INFINITY, f32::max);
                         let z: f32 = c.iter().map(|x| (x.1 - m).exp()).sum();
                         if 1.0 / z < spec_pmin {
