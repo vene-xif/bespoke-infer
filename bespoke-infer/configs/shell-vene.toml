@@ -25,3 +25,6 @@ BESPOKE_PCACHE_DIR = "/mnt/barbara/bespoke/pcache"
 # Prompt cache RAM: 8 GiB (default). 24 GiB kept big checkpoints in RAM but cost fresh 32k prefills 5-7 % (less page
 # cache for the n-gram rows; cuda LOG L-079).
 BESPOKE_PCACHE_RAM_MB = "8192"
+# Draft head: int4 rows of Strata's 106k-token frequency subset (146 MiB; cuda LOG L-086: greedy -2.1 % per token,
+# sampled W1 / W2 neutral to +2 %). Made by `vene-flashnext-cuda make-draft-head --bits 4`.
+BESPOKE_MTP_DHEAD = "/mnt/barbara/bespoke/draft-head/strata-106k-q4.bdh"

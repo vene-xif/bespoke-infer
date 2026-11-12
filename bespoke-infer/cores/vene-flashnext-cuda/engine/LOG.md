@@ -1254,3 +1254,19 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   greedy output identical (md5) at both depths. Remaining vs Strata (~0.72 vs 0.50 s per 32k, extrapolated): the
   prep (a third of the time; Strata folds k / q images into one prep pass with T / P as we do) and the scan's
   single-buffered v / T / P.
+
+## L-086 · int4 draft head over Strata's 106k-token subset — ADOPTED (VENE config); MTP pin re-checked — REJECTED
+- **Why (draft step, nsys node trace, code_4097 at 4k):** 1.38 ms of kernels per MTP call vs Strata's 0.6 ms per
+  step: the EXL3 lm_head GEMV 642 µs (248k rows), the missed-expert copy `moe_stage` on the critical path 234–304 µs
+  (the hit experts finish in 66 µs and wait), the rest ~0.45 ms (~70 small kernels).
+- **Built:** `make-draft-head --bits 4` (BDH4: int4 + f16 scale per 32, 146 MiB for 106,299 rows; `--vocab all` for
+  the whole vocabulary, 341 MiB) and `gemv_q4_rows` (16-byte loads, 4 rows a warp, x in padded shared memory;
+  BESPOKE_Q4_GEMV=0 → the generic gemv).
+- **Result (`sim/dh4`, `sim/dh4b`, greedy gpu-spec-eval k4p7, 5 cases × 2, ms/token):** EXL3 head 14.35 / 13.97;
+  int8 106k 14.29; int4 106k 14.11 (generic gemv) / 13.67 (gemv_q4: −2.1 %, drafting 4.7 → 3.5 ms per round,
+  acceptance 2.34 → 2.29 tok/round); int4 full vocabulary 14.41 / 13.84 (no acceptance loss, but 2.3× the bytes).
+  Output identical to plain decoding in all 40 runs. Sampled through the shell (`sim/dhs`, W1 4 × 2000 + W2 6, ×2):
+  W1 65.8 / 67.7 (off) vs 66.7 / 65.9 (on), W2 median 67.5 / 67.7 vs 69.1 / 68.8.
+- **MTP pin with the int4 head (`sim/pin2`):** the pin works (draft kernels 931 → 674 µs per call, moe_stage 239 →
+  1 µs), but verify +0.5 ms per round from the 540 MB of lost cache slots: 13.83 vs 13.70 ms/token. Stays rejected;
+  the L-043 reopen condition (a drafter small enough to be resident) still holds.
