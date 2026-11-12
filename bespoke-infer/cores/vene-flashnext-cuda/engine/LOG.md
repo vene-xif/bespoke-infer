@@ -1160,3 +1160,8 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   512 on 4 of 5 cases; base 512/512 everywhere), so the timing (14.18 vs 14.51 ms/token) is confounded by different
   text. Cause not found (arithmetic intended identical; rollback path recomputes with gdn_step). Opt-in kept.
 - **Reopen:** find the divergence (compare one verify's state against T gdn_step launches on the same inputs).
+- **L-068 update (sampled serving):** the W1–W5 re-run with k = 4 / 0.70 lost on sampled W1 (63.8 vs 68.2 t/s): the
+  sampled path cut only from the second draft. Cut from the first draft (as Strata and the greedy path): shell A/B
+  (`sim/samp`, W1 4 cases × 2,000 tokens + W2 6 prompts, owner's sampling, 2 reps interleaved): k2p0 61.8 / 61.9 t/s,
+  **k4p7 64.6 / 63.2**, k4p7 with the old rule 62.4 / 61.0; W2 median 64.9 / 62.9 vs 65.2 / 64.5 vs 61.6 / 63.6.
+  Adopted (+~3.5 % on sampled W1); acceptance 0.73–0.78 vs 0.66–0.70, drafts per token 0.77–0.80 vs 0.83–0.86.
