@@ -1071,3 +1071,11 @@ Entry template:
   (untraced dec8k: GPU idle ~10 % for us vs ~7.6 % for Strata).
 - Queued: cold-row n-gram warming test, lookup diagnosis (proposal counters), attention v2 KL, then the full W1–W5 +
   depth parity re-run with the new defaults (`parity/bespoke-1112b`).
+- **State at stop (2026-11-12 ~15:15, usage limit):** parity re-run with new defaults (`parity/bespoke-1112b`): W1 decode
+  63.8 (was 68.2: k=4 drafting with the old "cut only after the first draft" rule loses in sampled serving — fixed:
+  cut from the first draft, A/B queued `sim/samp`); W5 64k resumes 16k (−29 % wall time per case); depth rows now
+  aggregate read tokens (fresh-prompt prefill 0.66–0.82 of Strata, summed prompt time 1.39–1.51×). Running / queued on
+  VENE: `sim/gdnrows` (verify GDN in two launches), then `sim/samp`. Committed locally, NOT pushed (nvcc unchecked):
+  exl3_gemm3 shared-decode prefill GEMM (BESPOKE_PF_GEMM3=1). Next: results of gdnrows / samp; push + test gemm3
+  (KL identity + 32k speed); raise BESPOKE_PCACHE_RAM_MB (big checkpoint imports spill to disk: 1.35–1.8 s vs Strata
+  0.8 s); batch verify attention over rows; ncu on prefill GEMMs.
