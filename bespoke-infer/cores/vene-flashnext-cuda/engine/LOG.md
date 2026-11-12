@@ -1153,3 +1153,10 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   CTA, one f16 GEMM per indexer head (f32 accumulate), relu + head sum in registers, causal mask on store.
 - **Result (`sim/n3c`):** prefill KL 0.1674 vs 0.1683 (12 cases); 32k 20.87–21.06 vs 21.88–22.83 s (−5 %), 64k
   (16k resumed) 37.0–37.2 vs 39.8–40.7 s (−8 %); greedy output identical (md5) on both prompts.
+
+## L-076 · Verify GDN over all rows in two launches (BESPOKE_GDN_ROWS) — REJECTED for now (not bit-identical)
+- **Built:** conv4_rows + gdn_rows (state column in registers across the rows, gdn_step's per-row arithmetic).
+- **Result (`sim/n3gdn`, k4p7, 5 cases × 2):** spec output no longer equals plain decoding (identical prefix 77–474 of
+  512 on 4 of 5 cases; base 512/512 everywhere), so the timing (14.18 vs 14.51 ms/token) is confounded by different
+  text. Cause not found (arithmetic intended identical; rollback path recomputes with gdn_step). Opt-in kept.
+- **Reopen:** find the divergence (compare one verify's state against T gdn_step launches on the same inputs).
