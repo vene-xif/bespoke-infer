@@ -4620,3 +4620,53 @@ extern "C" __global__ void dma_wait(const volatile unsigned* landed, const unsig
     while (*landed < k) { __nanosleep(64); }
     __threadfence();
 }
+
+// int4 draft head GEMV (wtype 4: [out][in/2] nibbles + 8, even index low, then f16 scales [out][in/32]; cuda LOG
+// L-086): a lane takes 32 weights (one 16-byte load + its scale) at a time, a warp 4 rows at once (12 loads in flight
+// for in = 2560), x in shared memory padded to 33 floats per 32 (a lane's 32 values on 32 distinct banks).
+// grid: any (rows strided over all warps), 256 threads, dynamic smem (in / 32) * 33 * 4. in % 32 == 0, in <= 4096.
+extern "C" __global__ void __launch_bounds__(256) gemv_q4_rows(const uint8_t* __restrict__ w, const float* __restrict__ x,
+                                                               float* __restrict__ y, int out, int in)
+{
+    extern __shared__ float sxp[];
+    const int nc = in >> 5, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    for (int i = threadIdx.x; i < in; i += blockDim.x) sxp[(i >> 5) * 33 + (i & 31)] = x[i];
+    __syncthreads();
+    const half* sc = (const half*) (w + (size_t) out * in / 2);
+    const int nwarps = gridDim.x * (blockDim.x >> 5);
+    for (int r0 = (blockIdx.x * (blockDim.x >> 5) + warp) * 4; r0 < out; r0 += nwarps * 4)
+    {
+        float acc[4] = {0.f, 0.f, 0.f, 0.f};
+        for (int c = lane; c < nc; c += 32)
+        {
+            uint4 q[4];
+            float s[4];
+#pragma unroll
+            for (int r = 0; r < 4; ++r)
+            {
+                int row = min(r0 + r, out - 1);
+                q[r] = __ldg(((const uint4*) (w + (size_t) row * in / 2)) + c);
+                s[r] = __half2float(sc[(size_t) row * nc + c]);
+            }
+            const float* xc = sxp + c * 33;
+#pragma unroll
+            for (int r = 0; r < 4; ++r)
+            {
+                const uint32_t u[4] = {q[r].x, q[r].y, q[r].z, q[r].w};
+                float t = 0.f;
+#pragma unroll
+                for (int k = 0; k < 4; ++k)
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) t = fmaf((float) ((int) ((u[k] >> (4 * j)) & 15u) - 8), xc[8 * k + j], t);
+                acc[r] = fmaf(s[r], t, acc[r]);
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < 4; ++r)
+        {
+            float a = acc[r];
+            for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffff, a, o);
+            if (lane == 0 && r0 + r < out) y[r0 + r] = a;
+        }
+    }
+}

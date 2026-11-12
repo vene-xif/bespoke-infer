@@ -629,6 +629,7 @@ fn desc_bytes(ds: &[Desc]) -> Vec<u8> {
 
 struct Kernels {
     gemv_rows: CudaFunction,
+    gemv_q4: CudaFunction,
     exl3_gemv: CudaFunction,
     had128: CudaFunction,
     rmsnorm: CudaFunction,
@@ -1529,6 +1530,7 @@ impl<'a> Engine<'a> {
         let f = |n: &str| module.load_function(n);
         let k = Kernels {
             gemv_rows: f("gemv_rows_v")?,
+            gemv_q4: f("gemv_q4_rows")?,
             exl3_gemv: f("exl3_gemv_plain")?,
             had128: f("had128")?,
             rmsnorm: f("rmsnorm_1p_g")?,
@@ -1976,6 +1978,15 @@ impl<'a> Engine<'a> {
         let w = self.d(name)?;
         let (out, inp) = (w.shape[0], w.shape.iter().skip(1).product::<usize>());
         let mut y = tmp::<f32>(&self.gpu.stream, out)?;
+        if w.wtype == 4 && inp % 32 == 0 && inp <= 4096 && std::env::var("BESPOKE_Q4_GEMV").as_deref() != Ok("0") {
+            // int4 draft head (L-086): 16-byte loads, 4 rows a warp; 8 blocks a SM worth of warps.
+            let (o, i) = (out as i32, inp as i32);
+            let mut b = self.gpu.stream.launch_builder(&self.k.gemv_q4);
+            b.arg(&w.data).arg(x).arg(&mut y).arg(&o).arg(&i);
+            let blocks = (82 * 8).min(out.div_ceil(32));
+            unsafe { b.launch(grid(blocks, 256, ((inp / 32) * 33 * 4) as u32))? };
+            return Ok(y);
+        }
         ensure!(inp % 8 == 0, "{name}: in = {inp} not a multiple of 8");
         let (o, i) = (out as i32, inp as i32);
         // Few long rows: a block per row. Many rows: a warp per row.
