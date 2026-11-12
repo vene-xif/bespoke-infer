@@ -1016,3 +1016,35 @@ Entry template:
   3, lookup windows up to 12, cost-model policy in `draft_policy.hpp`); N.3b CPU share with method parity; N.3d decode
   attention; N.3e in-prompt checkpoints; N.3f prefill kernels. Open bug: intermittent OOM at job start (L-057 area).
 - VENE left idle: no engine, no Strata, no benchmark running.
+
+## N.3 (resumed 2026-11-12 11:40) · built, tests queued
+- VENE: the GPU had hung at ~07:27 (Xid 109 CTX SWITCH TIMEOUT / Xid 16) with the owner's maya server stuck on it;
+  `systemctl --user stop maya` could not end it; rebooted with `sudo -n systemctl reboot` (cached credential, no
+  password typed); the shutdown took ~25 min, the box came back by itself. Autostarted Strata stopped; GPU clean.
+- **Clean drafter A/B started** (`sim/n3a2`: base / MTP_PIN / PIN + DHEAD / STAGE_DMA, 5 cases × 2): first numbers —
+  PIN alone no gain (drafting 6.9 vs 7.1 ms, verify +1 ms from the lost slots); DHEAD −1.2 ms drafting per round,
+  acceptance 2.68 vs 2.75 tok/round (sql); DMA ≈ base. Summary pending.
+- **Server draft settings differ from the A/B tool:** the server drafts k = 2 always (BESPOKE_SPEC_K / PMIN 0);
+  gpu-spec-eval defaults to k = 3, pmin 0.5; Strata runs --spec 4 --spec-min-p 0.70 (~1.4 drafts / window). Queued
+  `sim/n3k` (k2p0 / k3p5 / k4p7, with and without DHEAD); `verify_ab.py` arms take K= / PMIN=.
+- **Built (N.3c) prompt-lookup drafts** `BESPOKE_LOOKUP=1` (sdk/serve/src/lookup.rs): Strata's suffix drafter
+  (trigram index, 4 ways, min match 3) and a cost-model policy after its draft_policy.hpp (E/cost per window size,
+  acceptance by match-length bucket, measured round cost per row count, margin 1.05). Unit tests. Queued W1 / W2 A/B
+  through the shell (`sim/n3l`).
+- **Built (N.3e) in-prompt checkpoints** every 16,384 fresh prompt tokens (BESPOKE_PCACHE_EVERY, default on): pass
+  boundaries at those positions + state snapshots (snapshot slots 4 → 8, BESPOKE_SNAPS); checkpoint blobs carry the
+  earlier states in a trailer; the prompt cache stores each entry's points and resumes at the largest point inside a
+  shared prefix (`import_checkpoint_at`). Unit test for the cache. Queued `sim/ckin` (W5 code-1 32k → 64k, greedy
+  identity on / off).
+- **Found + built (N.3f) prefill idle:** in the 32k profile 4.1 s of GPU idle = 2 × ~1.2–1.3 s of n-gram row reads
+  (random NVMe reads, one per pass, gathered synchronously at pass start), 96 × ~7 ms host planning per layer per pass
+  (routing DtoH → group by expert → 5 MiB metadata upload), 97 × ~2.3 ms syncs. Built: `BESPOKE_PF_WARM` (default on:
+  the next pass's rows read into the page cache while this pass computes) and `BESPOKE_PF_SHARED_EARLY=1` (shared
+  expert launched before the routing round trip). Both in `sim/ckin`.
+- **N.3b CPU experts, method parity:** our verify already computes hits first and staged experts after (as Strata);
+  the remaining difference is that Strata's CPU computes ~3/4 of misses from the GPU's own weights. Built an AVX2 EXL3
+  (mul1) kernel in bespoke-cpu (`exl3.rs`: 8 trellis states per 64-bit load + 2 variable shifts, exact f16 values via
+  F16C — checked for all 1,021 byte sums — sequential tile order; matches the reference at K = 3 / 3.5, 1–4 rows).
+  Speed on cherry (Ryzen 5 5500): 0.51–0.54 ms per expert on 6 threads, 2.8–2.9 ms on 1; the decode alone is
+  ~2.6 ns per 8 weights per core (microbenchmark), so ~0.25 ms is the floor here vs Strata's ~0.085 ms on IQ formats.
+  Queued on VENE: the kernel bench and the upper bound of the miss path (BESPOKE_STAGE_SKIP=1, wrong output, timing).
