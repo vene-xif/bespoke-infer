@@ -1270,3 +1270,14 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
 - **MTP pin with the int4 head (`sim/pin2`):** the pin works (draft kernels 931 → 674 µs per call, moe_stage 239 →
   1 µs), but verify +0.5 ms per round from the 540 MB of lost cache slots: 13.83 vs 13.70 ms/token. Stays rejected;
   the L-043 reopen condition (a drafter small enough to be resident) still holds.
+
+## L-087 · Prefill EXL3 GEMM: trellis words staged in shared memory — ADOPTED for the dense GEMM
+- **Why (ncu, L-081):** after the activation slab went async, the remaining long-scoreboard stalls are the trellis
+  word loads (a one-k-tile register prefetch, then 3 shuffles a lane per k-tile).
+- **What:** each 64-k slab's words for the warp's 4 tiles are staged by cp.async with the activations (double
+  buffered, 8 KB) and read from shared memory (no shuffles). 26.6 KB of shared memory a block (3 blocks per SM vs 5).
+- **Result (`sim/g2sw`, nsys, gpu-forward --prefill code_4097 + natural_4097):** logits bit-identical. exl3_gemm2
+  1,101 → 1,059 ms (−3.8 %); grouped_gu 568 → 591 ms (+4 %), grouped 290 → 306 ms (+5.5 %): the expert GEMMs lose
+  more to occupancy than they gain. Default: the dense kernel only (BESPOKE_PF_G2SW=0 off, =all also the grouped).
+- Note: L-081's double-buffered slab (18.4 KB) already cut residency from 7 to 5 blocks per SM; a smaller slab
+  padding or dynamic shared memory sized by the tensor's KA would recover occupancy for both.

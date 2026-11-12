@@ -100,10 +100,13 @@ impl PrefillKernels {
             } else {
                 "exl3_gemm2"
             };
-            // BESPOKE_PF_G2SW=1 (L-087): the trellis words staged in shared memory (all three f32 kernels).
-            let sw = g2name == "exl3_gemm2" && std::env::var("BESPOKE_PF_G2SW").as_deref() == Ok("1");
+            // L-087: the dense GEMM stages its trellis words in shared memory (default; −3.8 %, identical); the
+            // grouped expert GEMMs lose occupancy that way (+4–5 %) and keep the register prefetch.
+            // BESPOKE_PF_G2SW=0 off, =all also the grouped kernels.
+            let swv = std::env::var("BESPOKE_PF_G2SW").ok();
+            let sw = g2name == "exl3_gemm2" && swv.as_deref() != Some("0");
             let g2name = if sw { "exl3_gemm2_sw" } else { g2name };
-            let hx = if g2name == "exl3_gemm2h" { "h" } else if sw { "_sw" } else { "" };
+            let hx = if g2name == "exl3_gemm2h" { "h" } else if sw && swv.as_deref() == Some("all") { "_sw" } else { "" };
             (Some(fm.load_function(g2name)?), Some(fm.load_function(&format!("exl3_gemm2_grouped{hx}"))?),
              Some(fm.load_function(&format!("exl3_gemm2_grouped_gu{hx}"))?), Some(fm.load_function("dense_gemm3")?))
         };

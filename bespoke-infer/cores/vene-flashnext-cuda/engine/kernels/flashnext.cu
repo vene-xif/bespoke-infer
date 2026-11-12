@@ -3767,7 +3767,7 @@ extern "C" __global__ void argmax_prob(const float* __restrict__ logits, int n, 
 // (as the v11 GEMV) and applies it to all GT2/8 token groups; activations are staged 4 k-tiles (64 k) at a time.
 #define GT2 64
 #define GK2 64
-// SW (BESPOKE_PF_G2SW=1, cuda LOG L-087): the slab's trellis words staged in shared memory by cp.async with the
+// SW (cuda LOG L-087; dense GEMM default): the slab's trellis words staged in shared memory by cp.async with the
 // activations (double-buffered) and read from there, instead of a one-k-tile register prefetch + shuffles.
 template <int KA, int HALF, bool H16 = false, bool SW = false>
 __device__ __forceinline__ void gemm2_body(const Exl3Desc& d, const half* __restrict__ xr, float* __restrict__ y, int T, int m0, int n0,
@@ -4162,7 +4162,7 @@ extern "C" __global__ void exl3_gemm2_grouped_guh(const Exl3Desc* __restrict__ d
     }
 }
 
-// Staged-word variants (BESPOKE_PF_G2SW=1, cuda LOG L-087).
+// Staged-word variants (cuda LOG L-087: exl3_gemm2_sw default; the grouped ones with BESPOKE_PF_G2SW=all).
 #define G2SW_SMEM __shared__ __align__(16) half sX[2 * GT2][GK2 + 8]; __shared__ __align__(16) uint32_t sW[2][4][4][64];
 extern "C" __global__ void exl3_gemm2_sw(const Exl3Desc* __restrict__ desc, const half* __restrict__ xr, float* __restrict__ y, int T)
 {
