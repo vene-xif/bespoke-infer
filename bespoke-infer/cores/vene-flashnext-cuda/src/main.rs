@@ -157,6 +157,17 @@ enum Cmd {
     },
     /// Mid-pass checkpoint check (cuda LOG L-065): prefill a case's prompt (a) to `len - back` tokens, snapshot, the rest;
     /// (b) in one pass with the checkpoint at the same position; compares the exported checkpoints and the last logits.
+    /// Draft-head subset for the MTP drafter (cuda LOG L-067, Strata's method): the main head's rows for the token
+    /// ids in VOCAB (int32 LE), reconstructed from EXL3 and stored as int8 with an f16 scale per 32 weights; the
+    /// engine loads it with BESPOKE_MTP_DHEAD=OUT. File: b"BDH1", u32 n, u32 in, i32 ids[n], i8 q[n*in], f16 s[n*in/32].
+    MakeDraftHead {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        vocab: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
     GpuCkptCheck {
         #[arg(long)]
         model: PathBuf,
@@ -539,6 +550,7 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        Cmd::MakeDraftHead { model, vocab, out } => make_draft_head(model, vocab, out),
         Cmd::GpuCkptCheck { model, ngram, inputs, case, prompt, back, back2 } => {
             use bespoke_model::flashnext::{ngram_rows_at, Config, NgramTable};
             let ck = bespoke_model::Checkpoint::open(&model)?;
@@ -1077,6 +1089,52 @@ fn cuda_check(model: PathBuf, tensors: Vec<String>) -> Result<()> {
             (num / den).sqrt()
         );
     }
+    Ok(())
+}
+
+fn make_draft_head(model: PathBuf, vocab: PathBuf, out: PathBuf) -> Result<()> {
+    let raw = std::fs::read(&vocab)?;
+    anyhow::ensure!(raw.len() % 4 == 0 && !raw.is_empty(), "{}: not an int32 list", vocab.display());
+    let ids: Vec<i32> = raw.chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let ck = bespoke_model::Checkpoint::open(&model)?;
+    let lin = ck.exl3("lm_head")?;
+    let (inp, n) = (lin.in_features, lin.out_features);
+    anyhow::ensure!(inp % 32 == 0, "head in = {inp}");
+    anyhow::ensure!(ids.iter().all(|&t| t >= 0 && (t as usize) < n), "token id outside the head ({n} rows)");
+    let t0 = std::time::Instant::now();
+    let w = lin.weight(); // [in, out]
+    eprintln!("lm_head {inp} x {n} reconstructed in {:.1} s", t0.elapsed().as_secs_f64());
+    let m = ids.len();
+    let mut q = vec![0u8; m * inp];
+    let mut sc = vec![0u8; m * inp / 32 * 2];
+    let mut col = vec![0f32; inp];
+    for (r, &t) in ids.iter().enumerate() {
+        for (k, c) in col.iter_mut().enumerate() {
+            *c = w[k * n + t as usize];
+        }
+        for g in 0..inp / 32 {
+            let blk = &col[g * 32..(g + 1) * 32];
+            let mx = blk.iter().fold(0f32, |a, &v| a.max(v.abs()));
+            let s16 = half::f16::from_f32(if mx > 0.0 { mx / 127.0 } else { 1.0 });
+            let sf = s16.to_f32();
+            for (i, &v) in blk.iter().enumerate() {
+                q[r * inp + g * 32 + i] = ((v / sf).round().clamp(-127.0, 127.0) as i8) as u8;
+            }
+            let at = (r * inp / 32 + g) * 2;
+            sc[at..at + 2].copy_from_slice(&s16.to_bits().to_le_bytes());
+        }
+    }
+    let mut f = std::io::BufWriter::new(std::fs::File::create(&out)?);
+    use std::io::Write;
+    f.write_all(b"BDH1")?;
+    f.write_all(&(m as u32).to_le_bytes())?;
+    f.write_all(&(inp as u32).to_le_bytes())?;
+    for &t in &ids {
+        f.write_all(&t.to_le_bytes())?;
+    }
+    f.write_all(&q)?;
+    f.write_all(&sc)?;
+    eprintln!("draft head: {m} of {n} rows, {:.1} MiB -> {}", (q.len() + sc.len()) as f64 / 1048576.0, out.display());
     Ok(())
 }
 

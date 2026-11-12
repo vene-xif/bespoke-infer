@@ -843,6 +843,9 @@ pub struct Engine<'a> {
     pub(crate) ple_hist: CudaSlice<f32>,
     /// Recurrent-state checkpoints in pinned host memory: (position, buffer, bytes).
     snaps: Vec<(usize, *mut u8, usize)>,
+    /// Draft-head subset's token ids (BESPOKE_MTP_DHEAD, cuda LOG L-067): greedy drafts are picked over the rows of
+    /// the dense weight "mtp.draft_head" and mapped back through this table.
+    dvocab: Option<Vec<i32>>,
     /// Mid-pass checkpoint during a prefill (cuda LOG L-065): the absolute position and device shadows of the state
     /// buffers (in `state_bufs` order) that the stateful prefill kernels write when they cross that row.
     pub(crate) pf_ck: Vec<(usize, Vec<CudaSlice<f32>>)>,
@@ -1545,6 +1548,22 @@ impl<'a> Engine<'a> {
             }
             dense.insert(name.clone(), Dense { data: s.clone_htod(&data)?, wtype, shape });
         }
+        let mut dvocab = None;
+        if mtp_enabled(ck, &cfg) {
+            if let Ok(path) = std::env::var("BESPOKE_MTP_DHEAD") {
+                let raw = std::fs::read(&path)?;
+                ensure!(raw.len() >= 12 && &raw[..4] == b"BDH1", "{path}: not a draft head");
+                let m = u32::from_le_bytes(raw[4..8].try_into().unwrap()) as usize;
+                let inp = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
+                ensure!(inp == cfg.hidden_size && raw.len() == 12 + 4 * m + m * inp + m * inp / 32 * 2, "{path}: size");
+                let ids: Vec<i32> = raw[12..12 + 4 * m].chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                let bytes = &raw[12 + 4 * m..];
+                let words: Vec<u16> = bytes.chunks(2).map(|c| u16::from_le_bytes([c[0], *c.get(1).unwrap_or(&0)])).collect();
+                dense.insert("mtp.draft_head".into(), Dense { data: s.clone_htod(&words)?, wtype: 3, shape: vec![m, inp] });
+                eprintln!("mtp: draft head over {m} tokens ({:.1} MiB)", bytes.len() as f64 / 1048576.0);
+                dvocab = Some(ids);
+            }
+        }
         let mut layers = vec![];
         let nlx = n_layers_x(ck, &cfg);
         // Attention KV / indexer keys sized for kv_cap positions (grown on demand up to max_ctx, `ensure_kv`): unused
@@ -1667,6 +1686,7 @@ impl<'a> Engine<'a> {
             logits_dev,
             last_hs,
             snaps: vec![],
+            dvocab,
             pf_ck: vec![],
             pf_row_abs: 0,
             xfer: std::ptr::null_mut(),
@@ -2520,7 +2540,15 @@ impl<'a> Engine<'a> {
                 eprintln!("[mtp draft] run {:.2} ms, top-k copy {:.2} ms (mean of 256; run includes graph + bookkeeping at offset 0)", f(0), f(1));
             }
         }
-        Ok(ids.into_iter().zip(vals).filter(|(i, _)| *i >= 0 && *i != 0x7fffffff).map(|(i, v)| (i as u32, v)).collect())
+        Ok(ids.into_iter().zip(vals).filter(|(i, _)| *i >= 0 && *i != 0x7fffffff).map(|(i, v)| (self.dmap(i) as u32, v)).collect())
+    }
+
+    /// A greedy draft's pick index → token id (identity without a draft-head subset).
+    fn dmap(&self, i: i32) -> i32 {
+        match &self.dvocab {
+            Some(v) if i >= 0 && (i as usize) < v.len() => v[i as usize],
+            _ => i,
+        }
     }
 
     fn mtp_run(&mut self, next_token: u32, offset: usize, greedy_only: bool) -> Result<Vec<f32>> {
@@ -2564,14 +2592,14 @@ impl<'a> Engine<'a> {
             })();
             res.and_then(|_| {
                 let (i, f) = (s.clone_dtoh(&self.mtp_pick_i)?[0], s.clone_dtoh(&self.mtp_pick_f)?[0]);
-                Ok(vec![i as f32, f])
+                Ok(vec![self.dmap(i) as f32, f])
             })
         } else {
             self.mtp_body(greedy_only).and_then(|lg| match lg {
                 Some(lg) => Ok(s.clone_dtoh(&lg)?),
                 None => {
                     let (i, f) = (s.clone_dtoh(&self.mtp_pick_i)?[0], s.clone_dtoh(&self.mtp_pick_f)?[0]);
-                    Ok(vec![i as f32, f])
+                    Ok(vec![self.dmap(i) as f32, f])
                 }
             })
         };
@@ -2652,7 +2680,8 @@ impl<'a> Engine<'a> {
         self.inject(&mut rs, &out, inj.as_ref().unwrap())?;
         s.memcpy_dtod(&rs, &mut self.last_hs)?;
         let (mixed, _) = self.gated_residual("mtp.hyper_connection_mixer", &rs, false)?;
-        let lg = self.lin("lm_head", &mixed)?;
+        // Greedy drafts over the draft-head subset when one is loaded (indices mapped back in mtp_run / topk).
+        let lg = if greedy && self.dvocab.is_some() { self.gemv("mtp.draft_head", &mixed)? } else { self.lin("lm_head", &mixed)? };
         if !greedy {
             return Ok(Some(lg));
         }
