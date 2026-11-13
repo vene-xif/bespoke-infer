@@ -1120,6 +1120,14 @@ impl<'a> Engine<'a> {
     /// One layer-major pass over `tokens` (logits: 0 none, 1 last row, 2 every row). The mixers run in micro-batches
     /// of BESPOKE_UBATCH tokens (recurrent / KV state in order); the MoE of each layer runs once over the whole pass.
     fn prefill_pass(&mut self, tokens: &[u32], ngram_ids: &[Vec<u64>], logits: u8) -> Result<Vec<Vec<f32>>> {
+        // KV streaming (Phase K): one staging copy per layer for the whole pass, dropped when the pass ends.
+        self.kv_pf_end = self.pos + tokens.len();
+        let r = self.prefill_pass_inner(tokens, ngram_ids, logits);
+        self.kv_pf_done();
+        r
+    }
+
+    fn prefill_pass_inner(&mut self, tokens: &[u32], ngram_ids: &[Vec<u64>], logits: u8) -> Result<Vec<Vec<f32>>> {
         let c = self.cfg.clone();
         let (h, hc, t) = (c.hidden_size, c.hc_count, tokens.len());
         let s = self.gpu.stream.clone();
@@ -1639,6 +1647,23 @@ impl<'a> Engine<'a> {
         let row = hc * h;
         let s = self.gpu.stream.clone();
         let ub: usize = std::env::var("BESPOKE_UBATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(1024);
+        // KV streaming (Phase K): the MTP layer's rows share one staging copy (unless a pass already sized one).
+        let own_pf = self.kv_pf_end == 0;
+        if own_pf {
+            self.kv_pf_end = p0 + next.len();
+        }
+        let r = self.mtp_kv_rows_inner(hs, next, p0, ub, row);
+        if own_pf {
+            self.kv_pf_done();
+        }
+        r
+    }
+
+    fn mtp_kv_rows_inner(&mut self, hs: &cudarc::driver::CudaView<f32>, next: &[u32], p0: usize, ub: usize, row: usize) -> Result<()> {
+        let c = self.cfg.clone();
+        let lm = c.num_hidden_layers;
+        let (h, hc) = (c.hidden_size, c.hc_count);
+        let s = self.gpu.stream.clone();
         let mut i = 0;
         while i < next.len() {
             let n = ub.min(next.len() - i);
@@ -1685,8 +1710,8 @@ impl<'a> Engine<'a> {
         let kv_stage = self.kv_stage_in(l, p0, t)?;
         let (kptr, vptr): (u64, u64) = {
             use cudarc::driver::DevicePtr;
-            match kv_stage.as_ref() {
-                Some((k, v)) => (k.device_ptr(&s).0, v.device_ptr(&s).0),
+            match kv_stage {
+                Some(p) => p,
                 None => {
                     let st = &self.layers[l];
                     (st.kcache.as_ref().unwrap().device_ptr(&s).0, st.vcache.as_ref().unwrap().device_ptr(&s).0)
@@ -1794,7 +1819,7 @@ impl<'a> Engine<'a> {
                 b.arg(&q).arg(&gate).arg(&kptr).arg(&vptr).arg(&bm).arg(&wi)
                     .arg(&mut att).arg(&ti).arg(&nhi).arg(&nkvi).arg(&p0i).arg(&scale);
                 unsafe { b.launch(g2(t.div_ceil(4), nkv, 256, 0))? };
-                self.kv_publish(l, p0, t, kv_stage.as_ref())?;
+                self.kv_publish(l, p0, t)?;
                 return self.exl3_rows(&format!("{p}.o_proj"), &att, t);
             }
             let old = std::env::var("BESPOKE_PF_ATTN").as_deref() == Ok("1");
@@ -1809,7 +1834,7 @@ impl<'a> Engine<'a> {
                 b.arg(&q).arg(&gate).arg(&kptr).arg(&vptr).arg(&null).arg(&zero)
                     .arg(&mut att).arg(&ti).arg(&nhi).arg(&nkvi).arg(&p0i).arg(&scale);
                 unsafe { b.launch(g2(t.div_ceil(4), nkv, 256, 0))? };
-                self.kv_publish(l, p0, t, kv_stage.as_ref())?;
+                self.kv_publish(l, p0, t)?;
                 return self.exl3_rows(&format!("{p}.o_proj"), &att, t);
             }
             let old = std::env::var("BESPOKE_PF_ATTN").as_deref() == Ok("1");
@@ -1818,7 +1843,7 @@ impl<'a> Engine<'a> {
                 .arg(&mut att).arg(&nhi).arg(&nkvi).arg(&hdi).arg(&p0i).arg(&scale);
             unsafe { b.launch(if old { g2(nh, t, hd as u32, 0) } else { g2(t, nkv, 256, 0) })? };
         }
-        self.kv_publish(l, p0, t, kv_stage.as_ref())?;
+        self.kv_publish(l, p0, t)?;
         self.exl3_rows(&format!("{p}.o_proj"), &att, t)
     }
 

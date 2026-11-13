@@ -909,6 +909,10 @@ pub struct Engine<'a> {
     pub(crate) kv_tm: Vec<(cudarc::driver::CudaEvent, cudarc::driver::CudaEvent, u8)>,
     /// KV streaming report state: device counters at the last report, per streamed layer, and prefill ms so far.
     pub(crate) kv_last: Vec<[u64; 8]>,
+    /// KV streaming, prefill (Phase K): the live staging copy (layer, cells written into it, capacity, K, V) and the
+    /// running pass's end cell (sizes the copy for the whole pass, so a layer's prefix is staged in once per pass).
+    pub(crate) kv_pf: Option<(usize, usize, usize, CudaSlice<f16>, CudaSlice<f16>)>,
+    pub(crate) kv_pf_end: usize,
     emb_host: *mut f32,
     emb_dev: CudaSlice<f32>,
     ng_host: *mut f32,
@@ -1161,9 +1165,13 @@ impl<'a> Engine<'a> {
                 let mut b = s.launch_builder(&self.k.kv_reset);
                 b.arg(&mut kv.map).arg(&nb).arg(&ns);
                 unsafe { b.launch(grid(128, 256, 0))? };
+                (kv.pf_in, kv.pf_out, kv.pf_passes) = (0, 0, 0);
             }
         }
+        // Device counters and host totals restart together, so the next report counts from zero.
         self.kv_last.clear();
+        self.kv_tm.clear();
+        self.kv_pf_done();
         s.memset_zeros(&mut self.ple_hist)?;
         self.pos = 0;
         self.mtp_pend = None;
@@ -1992,6 +2000,8 @@ impl<'a> Engine<'a> {
             prm_host,
             kv_tm: vec![],
             kv_last: vec![],
+            kv_pf: None,
+            kv_pf_end: 0,
             emb_host,
             emb_dev,
             ng_host,
@@ -3202,19 +3212,27 @@ impl<'a> Engine<'a> {
         Ok(Some(out))
     }
 
-    /// KV streaming, prefill (Phase K, Strata's staging pool): a full-layer identity copy of layer `l`'s K / V for a
-    /// pass of `t` rows at p0, cells [0, p0) staged in from the host copy (DMA on the main stream); the pass's
-    /// attention appends into it and reads it. None when the layer is not streamed. Pair with `kv_publish`.
-    pub(crate) fn kv_stage_in(&mut self, l: usize, p0: usize, t: usize) -> Result<Option<(CudaSlice<f16>, CudaSlice<f16>)>> {
+    /// KV streaming, prefill (Phase K, Strata's staging pool): device pointers (K, V) of a full-layer identity copy of
+    /// layer `l`'s K / V that a pass of `t` rows at p0 appends into and reads; None when the layer is not streamed.
+    /// The copy lives for the whole prefill pass (`kv_pf_end`): consecutive micro-batches of a layer reuse it, so the
+    /// prefix [0, p0) is staged in from the host copy once per layer per pass (DMA on the main stream). Pair every call
+    /// with `kv_publish`.
+    pub(crate) fn kv_stage_in(&mut self, l: usize, p0: usize, t: usize) -> Result<Option<(u64, u64)>> {
         use cudarc::driver::DevicePtr;
         let s = self.gpu.stream.clone();
         let kvp = self.cfg.num_key_value_heads * self.cfg.head_dim;
         let Some(kv) = self.layers[l].kvs.as_ref() else { return Ok(None) };
         ensure!(p0 + t <= kv.cells, "context full: the KV host copy holds {} cells", kv.cells);
+        if let Some((ll, end, cap, k, v)) = self.kv_pf.as_ref() {
+            if *ll == l && *end == p0 && p0 + t <= *cap {
+                return Ok(Some((k.device_ptr(&s).0, v.device_ptr(&s).0)));
+            }
+        }
+        self.kv_pf = None;
         let (hk, hv) = (kv.host_k, kv.host_v);
-        let cells = (p0 + t).div_ceil(KVP) * KVP;
-        let k = tmp::<f16>(&s, cells * kvp)?;
-        let v = tmp::<f16>(&s, cells * kvp)?;
+        let cap = (p0 + t).max(self.kv_pf_end).min(kv.cells).div_ceil(KVP) * KVP;
+        let k = tmp::<f16>(&s, cap * kvp)?;
+        let v = tmp::<f16>(&s, cap * kvp)?;
         let timed = std::env::var("BESPOKE_KV_STATS").is_ok();
         let e0 = if timed { Some(s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?) } else { None };
         if p0 > 0 {
@@ -3228,18 +3246,23 @@ impl<'a> Engine<'a> {
             let e1 = s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
             self.kv_tm.push((e0, e1, 0));
         }
-        let kv = self.layers[l].kvs.as_mut().unwrap();
-        kv.pf_in += (2 * p0 * kvp * 2) as u64;
-        kv.pf_passes += 1;
-        Ok(Some((k, v)))
+        let kvs = self.layers[l].kvs.as_mut().unwrap();
+        kvs.pf_in += (2 * p0 * kvp * 2) as u64;
+        kvs.pf_passes += 1;
+        let ptrs = (k.device_ptr(&s).0, v.device_ptr(&s).0);
+        self.kv_pf = Some((l, p0, cap, k, v));
+        Ok(Some(ptrs))
     }
 
-    /// KV streaming, prefill: the pass's cells [p0, p0 + t) from the staging copy to the host copy (DMA) and the pages
-    /// of [p0, p0 + t) that are resident in the pool refreshed from it (kv_publish), so no slot goes stale.
-    pub(crate) fn kv_publish(&mut self, l: usize, p0: usize, t: usize, stage: Option<&(CudaSlice<f16>, CudaSlice<f16>)>) -> Result<()> {
+    /// KV streaming, prefill: the cells [p0, p0 + t) a pass just wrote into the staging copy go to the host copy (DMA)
+    /// and the resident pool pages of [p0, p0 + t) are refreshed from it (kv_publish), so no slot goes stale.
+    pub(crate) fn kv_publish(&mut self, l: usize, p0: usize, t: usize) -> Result<()> {
         use cudarc::driver::DevicePtr;
-        let Some((stk, stv)) = stage else { return Ok(()) };
         let s = self.gpu.stream.clone();
+        let (stk, stv) = match self.kv_pf.as_ref() {
+            Some((ll, _, _, k, v)) if *ll == l && self.layers[l].kvs.is_some() => (k.device_ptr(&s).0, v.device_ptr(&s).0),
+            _ => return Ok(()),
+        };
         let kvp = self.cfg.num_key_value_heads * self.cfg.head_dim;
         let kv = self.layers[l].kvs.as_ref().unwrap();
         let (hk, hv, map, nb) = (kv.host_k, kv.host_v, kv.map.device_ptr(&s).0, kv.n_blocks as i32);
@@ -3248,16 +3271,15 @@ impl<'a> Engine<'a> {
         let timed = std::env::var("BESPOKE_KV_STATS").is_ok();
         let e0 = if timed { Some(s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?) } else { None };
         let (off, n) = (p0 * kvp * 2, t * kvp * 2);
-        for (h, d) in [(hk, stk.device_ptr(&s).0), (hv, stv.device_ptr(&s).0)] {
+        for (h, d) in [(hk, stk), (hv, stv)] {
             let r = unsafe { cudarc::driver::sys::cuMemcpyDtoHAsync_v2(h.add(off) as *mut _, d + off as u64, n, s.cu_stream()) };
             ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "KV publish: {r:?}");
         }
         let (b0, b1) = (p0 / KVP, (p0 + t).div_ceil(KVP));
         {
-            let (stkp, stvp) = (stk.device_ptr(&s).0, stv.device_ptr(&s).0);
             let (b0i, blk) = (b0 as i32, (KVP * kvp) as i32);
             let mut b = s.launch_builder(&self.k.kv_publish);
-            b.arg(&map).arg(&nb).arg(&stkp).arg(&stvp).arg(&sk).arg(&sv).arg(&b0i).arg(&blk);
+            b.arg(&map).arg(&nb).arg(&stk).arg(&stv).arg(&sk).arg(&sv).arg(&b0i).arg(&blk);
             unsafe { b.launch(grid(b1 - b0, 128, 0))? };
         }
         if let Some(e0) = e0 {
@@ -3265,7 +3287,16 @@ impl<'a> Engine<'a> {
             self.kv_tm.push((e0, e1, 1));
         }
         self.layers[l].kvs.as_mut().unwrap().pf_out += (2 * n) as u64;
+        if let Some(pf) = self.kv_pf.as_mut() {
+            pf.1 = p0 + t;
+        }
         Ok(())
+    }
+
+    /// Drop the prefill staging copy (end of a pass: its VRAM goes back before decoding).
+    pub(crate) fn kv_pf_done(&mut self) {
+        self.kv_pf = None;
+        self.kv_pf_end = 0;
     }
 
     /// Streamed-append arguments of layer `l` for attn_prep / attn_prep_r: (page table, host K, host V), zeros when the
