@@ -1358,7 +1358,6 @@ impl<'a> Engine<'a> {
     /// per layer; None = absent), after the stream has finished.
     fn checkpoint_layout(&mut self, pos: usize) -> Result<(*const u8, usize, Vec<Option<(u64, usize)>>)> {
         use cudarc::driver::DevicePtr;
-        ensure!(!self.layers.iter().any(|st| st.kvs.is_some()), "checkpoint export with KV streaming: not yet (WORKPLAN K.3)");
         let i = self.snaps.iter().position(|x| x.0 == pos).ok_or_else(|| anyhow!("no checkpoint at {pos}"))?;
         let (snap_ptr, snap_bytes) = (self.snaps[i].1 as *const u8, self.snaps[i].2);
         let c = self.cfg.clone();
@@ -1367,8 +1366,15 @@ impl<'a> Engine<'a> {
         s.synchronize()?;
         let mut secs: Vec<Option<(u64, usize)>> = vec![];
         for st in &self.layers {
-            secs.push(st.kcache.as_ref().map(|b| (b.device_ptr(&s).0, pos * kvp * 2)));
-            secs.push(st.vcache.as_ref().map(|b| (b.device_ptr(&s).0, pos * kvp * 2)));
+            // KV streaming (Phase K): a streamed layer's K / V sections are its host copy (device-mapped, same identity
+            // layout), so checkpoints move freely between streamed and resident engines.
+            if let Some(kv) = st.kvs.as_ref() {
+                secs.push(Some((kv.dev_k, pos * kvp * 2)));
+                secs.push(Some((kv.dev_v, pos * kvp * 2)));
+            } else {
+                secs.push(st.kcache.as_ref().map(|b| (b.device_ptr(&s).0, pos * kvp * 2)));
+                secs.push(st.vcache.as_ref().map(|b| (b.device_ptr(&s).0, pos * kvp * 2)));
+            }
             secs.push(st.raw_keys.as_ref().map(|b| (b.device_ptr(&s).0, pos * ihd * 4)));
             secs.push(st.block_keys.as_ref().map(|b| (b.device_ptr(&s).0, (pos / ratio * ihd).min(b.len()) * 4)));
         }
@@ -1547,11 +1553,16 @@ impl<'a> Engine<'a> {
                 _ => (tgt / ratio * ihd * 4).min(n),
             }
         };
-        ensure!(!self.layers.iter().any(|st| st.kvs.is_some()), "checkpoint import with KV streaming: not yet (WORKPLAN K.3)");
         let mut dsts: Vec<Option<(u64, usize)>> = vec![];
         for st in &self.layers {
-            dsts.push(st.kcache.as_ref().map(|b| (b.device_ptr(&s).0, b.len() * 2)));
-            dsts.push(st.vcache.as_ref().map(|b| (b.device_ptr(&s).0, b.len() * 2)));
+            // Streamed layers (Phase K) import into the host copy; reset() above left no page resident.
+            if let Some(kv) = st.kvs.as_ref() {
+                dsts.push(Some((kv.dev_k, kv.cells * kvp * 2)));
+                dsts.push(Some((kv.dev_v, kv.cells * kvp * 2)));
+            } else {
+                dsts.push(st.kcache.as_ref().map(|b| (b.device_ptr(&s).0, b.len() * 2)));
+                dsts.push(st.vcache.as_ref().map(|b| (b.device_ptr(&s).0, b.len() * 2)));
+            }
             dsts.push(st.raw_keys.as_ref().map(|b| (b.device_ptr(&s).0, b.len() * 4)));
             dsts.push(st.block_keys.as_ref().map(|b| (b.device_ptr(&s).0, b.len() * 4)));
         }
