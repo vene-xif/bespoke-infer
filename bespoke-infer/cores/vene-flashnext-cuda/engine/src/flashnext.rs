@@ -677,7 +677,7 @@ struct Kernels {
     hc_up_mix: CudaFunction,
     pub(crate) hc_down_inj_rows: CudaFunction,
     pub(crate) hc_up_mix_rows: CudaFunction,
-    /// Decode gap D.2 (BESPOKE_HC_ROWS2=0: the first versions).
+    /// Decode gap D.2 (BESPOKE_HC_ROWS2=1; rejected, cuda LOG L-107: slower).
     pub(crate) hc_down_inj_rows2: CudaFunction,
     pub(crate) hc_up_mix_rows2: CudaFunction,
     hc_inject: CudaFunction,
@@ -1197,7 +1197,7 @@ impl<'a> Engine<'a> {
         {
             let wi = if combine { Some(self.d(&format!("{p}.block_inject_weight.weight"))?) } else { None };
             let (ii, nd, ni, div, ti) = (inp as i32, n_down as i32, if combine { hc as i32 } else { 0 }, hc as f32, t as i32);
-            let v2 = std::env::var("BESPOKE_HC_ROWS2").as_deref() != Ok("0");
+            let v2 = std::env::var("BESPOKE_HC_ROWS2").as_deref() == Ok("1");
             let mut b = s.launch_builder(if v2 { &self.k.hc_down_inj_rows2 } else { &self.k.hc_down_inj_rows });
             b.arg(&wd.data);
             match wi {
@@ -1216,7 +1216,7 @@ impl<'a> Engine<'a> {
         let mut mixed = tmp::<f32>(s, t * h)?;
         {
             let (ii, hi, hci, ti) = (n_down as i32, h as i32, hc as i32, t as i32);
-            let v2 = std::env::var("BESPOKE_HC_ROWS2").as_deref() != Ok("0") && hc <= 4;
+            let v2 = std::env::var("BESPOKE_HC_ROWS2").as_deref() == Ok("1") && hc <= 4;
             let mut b = s.launch_builder(if v2 { &self.k.hc_up_mix_rows2 } else { &self.k.hc_up_mix_rows });
             b.arg(&wu.data).arg(&wu.wtype).arg(&down).arg(&normed).arg(&mut mixed).arg(&ii).arg(&hi).arg(&hci).arg(&ti);
             unsafe { b.launch(grid(h.div_ceil(8), 256, 0))? };

@@ -1240,3 +1240,20 @@ Entry template:
   rotated-key cache; DCA (Qwen2.5-1M) is exact below the native length → WORKPLAN K.8; LongRoPE2 → K.9.
 - Repo: VENE's canonical tree has someone's uncommitted harness edit, so pushes to main are refused; work goes to branch
   kv-wip, built in the worktree /mnt/barbara/bespoke/wt-kv. Proposed: make the canonical repo bare (owner to decide).
+
+## D · Decode gap: corrected analysis + research synthesis · 2026-11-14
+- D.1 (output rotation fused into the GEMV) and D.2 (HC row kernels) built, bit-identical, both slower — rejected
+  (cuda LOG L-106 / L-107). D.2's premise was a categorization bug in `sim/round_cmp.py` (Strata's HC kernels gr_down /
+  gr_up counted as experts); corrected: our HC 3.05 vs Strata 4.22 ms per round (ours cheaper).
+- Corrected per-round gap at 8k (ours 36.3 vs Strata 23.8 ms): GEMV +4.0 (dense+experts 15.7 vs 11.75), rotations
+  +2.0, attention + QSA +1.2, draft head +0.8, GDN / router / norms +1.3; Strata waits 2.3 ms on its CPU experts.
+- Expert GEMV (verify phase 0) ~250 GB/s vs dense 550–750 GB/s; ncu: the single-row expert GEMVs right after a
+  prefill are long-scoreboard bound and read part of their experts zero-copy over PCIe (cold cache, staging slots
+  exhausted: a transient per request). Steady-state verify GEMV profile (application replay) pending. Working
+  hypothesis: at 3.18 bpw the expert GEMV is trellis-decode bound; candidate: dp4a integer decode (the CPU tier's
+  byte-sum algebra, L-090) with int8 activations per 16.
+- Research (4 Haiku agents, claims checked): no exact rotation algebra without re-quantization (shared suh / svh
+  across consumers or experts = quant-kit work); "absorb suh into W" and "merge across RMSNorm at v_proj → o_proj" are
+  wrong for EXL3 / this architecture. Engineering left: producer-fused input rotations (no duplicated work), RMSNorm
+  folded into the HC down GEMV (exact up to rounding), int8 HC weights. Decode-wide: int8 activations + dp4a GEMVs,
+  cp.async / L2 prefetch, multi-stream concurrency, megakernels (high effort).

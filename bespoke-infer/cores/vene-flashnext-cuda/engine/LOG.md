@@ -1608,3 +1608,11 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   similar). 2–3 % slower: in a CUDA graph a launch gap is ~1 µs, while every GEMV block now pays a device-scope fence
   and an atomic, and the finishing block's tail is serial. Lesson: per-round cost is the work inside the small
   kernels, not their count.
+
+## L-107 · Decode D.2: hyper-connection row kernels restructured — REJECTED (BESPOKE_HC_ROWS2=1 opt-in)
+- **What:** hc_down_inj_rows2 (4 output rows per block so the T x rows are read once per 4 rows) and hc_up_mix_rows2
+  (the hc rows' weight loads issued together); per-output arithmetic unchanged (fingerprints identical).
+- **Result:** kd.sh ms per round 36.2 / 37.3 → 38.1 / 38.2 (8k), 37.9 / 38.2 → 39.0 / 39.1 (32k). nsys (kernel level,
+  deep32k @8k, 128 tokens): hc_up_mix_rows 16.5 → 23.1 µs, hc_down_inj_rows 15.7 → 22.5 µs. 81 blocks with ~70 live
+  floats per thread: lower occupancy and longer latency outweigh the saved L2 reads. Floor: the weights are ~6.5 MB
+  (~7 µs); single-row hc_* take ~10.5 µs. Next: Strata's method (gr_* kernels) before more guessing.
