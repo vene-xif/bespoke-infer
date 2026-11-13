@@ -306,6 +306,17 @@ identity or unchanged KL, confirmed on held-out cases and full W1–W5 (no overf
   - Original N.3 text: Largest gap first: Strata-does / we-do table from source → change → A/B → re-profile. Includes
   revisiting DMA staging (V.2) on 3.18 (smaller experts, higher hit rate) with a method-parity check against Strata's
   copy-engine path, and re-checking the CPU-expert path's parity (L-060) before relying on its rejection.
+- [ ] **N.5 Remaining non-format gaps, biggest measured first** (owner, 2026-11-13: CPU expert share accepted as a
+  format no-go; everything else to Strata parity):
+  - N.5a **Miss path without the CPU share** (~25 % of decode by the STAGE_SKIP bound): per-round counters (staged
+    misses, staging overflow, admissions D2D / H2D, copy throughput); admission cost and churn (BESPOKE_ADMIT);
+    Strata's cache policy (static, routing-frequency ranked, no eviction) vs our LFU; copy speed (SM copy vs DMA —
+    why V.2 did not help).
+  - N.5b **Decode attention** (0.71 vs 0.38 s per 512 tokens at 8k): Strata's `attn_chunk` / `block_topk_wide`.
+  - N.5c **Draft step** (3.5 vs 2.1 ms per round): its miss wait (N.5a) and ~70 small kernels.
+  - N.5d **Prefill at depth:** host gaps between layers (~16 % idle), first-pass n-gram reads (~1.2 s per 16k),
+    GDN prep / buffering (0.7 vs 0.5 s per 32k), GEMM latency.
+  - N.5e Rotations (separate launches around every EXL3 linear).
 - [ ] **N.4 Confirm** W1–W5 + depth sweep vs Strata, interleaved, after each landed group of changes; stop at parity on
   every row.
 
