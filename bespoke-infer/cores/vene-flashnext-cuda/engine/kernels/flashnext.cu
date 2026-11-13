@@ -4578,8 +4578,9 @@ extern "C" __global__ void cpu_post(const int* __restrict__ stage_rec, const int
     }
     __syncthreads();
     if (ns == 0) { __threadfence_system(); return; }
-    float* hx = (float*) (host + 256);
-    for (int i = threadIdx.x; i < h; i += blockDim.x) hx[i] = x[i];
+    // 16-byte stores over PCIe (L-090: 4-byte stores made the post ~4-8 µs)
+    float4* hx = (float4*) (host + 256);
+    for (int i = threadIdx.x; i < h / 4; i += blockDim.x) hx[i] = ((const float4*) x)[i];
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) { unsigned s = *seq + 1; *seq = s; __threadfence_system(); host[0] = (int) s; }
@@ -4600,11 +4601,15 @@ extern "C" __global__ void cpu_gather(volatile int* host, const unsigned* __rest
         }
     }
     __syncthreads();
-    const float* hy = (const float*) (host + 256) + 8 * h;
+    // Every block waited for the answer above; 16-byte reads spread over the grid (L-090: scalar reads from host
+    // memory by one block were PCIe round-trip bound, ~1 µs per 1 KB).
+    const float4* hy = (const float4*) ((const float*) (host + 256) + 8 * h);
+    const int h4 = h / 4;
     for (int q = 0; q < n; ++q)
     {
         int j = host[33 + 2 * q];
-        for (int i = threadIdx.x; i < h; i += blockDim.x) yd[(size_t) j * h + i] = hy[(size_t) q * h + i];
+        for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < h4; i += gridDim.x * blockDim.x)
+            ((float4*) yd)[(size_t) j * h4 + i] = hy[(size_t) q * h4 + i];
     }
 }
 
@@ -4625,8 +4630,8 @@ extern "C" __global__ void cpu_post_rows(const int* __restrict__ uniq_rec, const
     }
     __syncthreads();
     if (ns == 0) { __threadfence_system(); return; }   // nothing for the CPU (see cpu_post)
-    float* hx = (float*) (host + 256);
-    for (int i = threadIdx.x; i < t * h; i += blockDim.x) hx[i] = x[i];
+    float4* hx = (float4*) (host + 256);
+    for (int i = threadIdx.x; i < t * h / 4; i += blockDim.x) hx[i] = ((const float4*) x)[i];
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) { unsigned s = *seq + 1; *seq = s; __threadfence_system(); host[0] = (int) s; }
@@ -4647,11 +4652,13 @@ extern "C" __global__ void cpu_gather_rows(volatile int* host, const unsigned* _
         }
     }
     __syncthreads();
-    const float* hy = (const float*) (host + 256) + 8 * h;
+    const float4* hy = (const float4*) ((const float*) (host + 256) + 8 * h);
+    const int th4 = t * h / 4;
     for (int q = 0; q < n; ++q)
     {
         int u = host[33 + 2 * q];
-        for (int i = threadIdx.x; i < t * h; i += blockDim.x) yd[(size_t) u * t * h + i] = hy[(size_t) q * t * h + i];
+        for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < th4; i += gridDim.x * blockDim.x)
+            ((float4*) yd)[(size_t) u * th4 + i] = hy[(size_t) q * th4 + i];
     }
 }
 

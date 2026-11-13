@@ -3423,7 +3423,7 @@ impl<'a> Engine<'a> {
             let (ti, hi) = (t as i32, h as i32);
             let mut b = s.launch_builder(&self.k.cpu_gather_rows);
             b.arg(&host).arg(&ct.seq).arg(&mut yd).arg(&ti).arg(&hi);
-            unsafe { b.launch(grid(1, 256, 0))? };
+            unsafe { b.launch(grid(16, 256, 0))? };
         }
         let mut out = tmp::<f32>(&s, t * h)?;
         {
@@ -3719,7 +3719,7 @@ impl<'a> Engine<'a> {
             let (nri, hi) = (nr as i32, h as i32);
             let mut b = s.launch_builder(&self.k.cpu_gather);
             b.arg(&host).arg(&ct.seq).arg(&mut yd).arg(&nri).arg(&hi);
-            unsafe { b.launch(grid(1, 256, 0))? };
+            unsafe { b.launch(grid(8, 256, 0))? };
         }
         let mut out = tmp::<f32>(&self.gpu.stream, h)?;
         let nri = nr as i32;
