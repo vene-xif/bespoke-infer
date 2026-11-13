@@ -1674,11 +1674,20 @@ extern "C" __global__ void attn_bitmap(const int* __restrict__ sel, int sel_stri
     }
 }
 
-extern "C" __global__ void __launch_bounds__(256) attn_tile(const float* __restrict__ q, const float* __restrict__ gate,
+// CQ (cuda LOG L-097): the keys come as the compacted union of the tile's selected keys instead of every 32-key
+// window up to the diagonal. QSA selects 4-key blocks scattered over the context, so at depth nearly every window
+// held some row's key and the window walk was close to dense (cost per token growing with depth); the union walk
+// gathers only selected keys (as Strata's prompt_attn_kernel gathers a row's ids). Warp 0 refills a ring of
+// (key | row mask << 28) entries from the bitmaps 16 words at a time; each chunk takes the next 32 entries.
+#define TA_QC 544
+template <bool CQ>
+__device__ __forceinline__ void attn_tile_t(const float* __restrict__ q, const float* __restrict__ gate,
     const half* __restrict__ kcache, const half* __restrict__ vcache, const unsigned* __restrict__ bm, int words,
     float* __restrict__ out, int T, int nh, int nkv, int p0, float scale)
 {
     constexpr int HD = 256, G = 12;
+    __shared__ int qk[CQ ? TA_QC : 1];
+    __shared__ int qhead, qcnt, qwc;
     __shared__ __align__(16) half sK[TA_CH][HD + 8];
     __shared__ __align__(16) half sV[TA_CH][HD + 8];
     __shared__ float sS[TA_R][TA_CH + 1];
@@ -1692,6 +1701,7 @@ extern "C" __global__ void __launch_bounds__(256) attn_tile(const float* __restr
     for (int qi = 0; qi < TA_Q; ++qi) pos[qi] = t0 + qi < T ? p0 + t0 + qi : -1;
     int maxpos = max(max(pos[0], pos[1]), max(pos[2], pos[3]));
     if (tid < TA_R) { mrun[tid] = -FLT_MAX; lrun[tid] = 0.f; }
+    if (tid == 0) { qhead = 0; qcnt = 0; qwc = 0; }
     int mt = w >> 1;
     uint32_t qa[16][4];
     if (w < 6)
@@ -1719,22 +1729,66 @@ extern "C" __global__ void __launch_bounds__(256) attn_tile(const float* __restr
 #pragma unroll
         for (int n = 0; n < 4; ++n) o[m][n][0] = o[m][n][1] = o[m][n][2] = o[m][n][3] = 0.f;
     __syncthreads();
-    for (int c = 0; c * TA_CH <= maxpos; ++c)
+    const int nw = maxpos / 32 + 1;
+    for (int c = 0;; ++c)
     {
-        int k0 = c * TA_CH;
+        int k0 = c * TA_CH, qh = 0, nc = 0;
         unsigned mk[TA_Q];
-#pragma unroll
-        for (int qi = 0; qi < TA_Q; ++qi)
+        if constexpr (CQ)
         {
-            int pq = pos[qi];
-            unsigned causal = pq < k0 ? 0u : (pq - k0 >= 31 ? 0xffffffffu : ((1u << (pq - k0 + 1)) - 1u));
-            mk[qi] = (pq >= 0 && bm) ? (bm[(size_t) (t0 + qi) * words + c] & causal) : causal;
+            if (w == 0)
+            {
+                int cnt = qcnt, wc = qwc;
+                const int h0 = qhead;
+                while (cnt < TA_CH && wc < nw)
+                {
+                    int wi = wc + lane;
+                    unsigned m[TA_Q], u = 0u;
+#pragma unroll
+                    for (int qi = 0; qi < TA_Q; ++qi)
+                    {
+                        int pq = pos[qi], kb = wi * 32;
+                        unsigned causal = pq < kb ? 0u : (pq - kb >= 31 ? 0xffffffffu : ((1u << (pq - kb + 1)) - 1u));
+                        m[qi] = (lane < 16 && wi < nw && pq >= 0) ? (bm[(size_t) (t0 + qi) * words + wi] & causal) : 0u;
+                        u |= m[qi];
+                    }
+                    int pc = __popc(u), inc = pc;
+                    for (int of = 1; of < 32; of <<= 1) { int y = __shfl_up_sync(0xffffffff, inc, of); if (lane >= of) inc += y; }
+                    int at = cnt + inc - pc;
+                    while (u)
+                    {
+                        int b = __ffs(u) - 1;
+                        u &= u - 1;
+                        int mm = (int) (((m[0] >> b) & 1u) | (((m[1] >> b) & 1u) << 1) | (((m[2] >> b) & 1u) << 2) | (((m[3] >> b) & 1u) << 3));
+                        qk[(h0 + at++) % TA_QC] = (wi * 32 + b) | (mm << 28);
+                    }
+                    cnt += __shfl_sync(0xffffffff, inc, 31);
+                    wc += 16;
+                }
+                if (lane == 0) { qcnt = cnt; qwc = wc; }
+            }
+            __syncthreads();
+            qh = qhead;
+            nc = min(qcnt, TA_CH);
+            if (nc == 0) break;   // uniform
         }
-        if ((mk[0] | mk[1] | mk[2] | mk[3]) == 0u) continue;   // uniform across the block
+        else
+        {
+            if (k0 > maxpos) break;
+#pragma unroll
+            for (int qi = 0; qi < TA_Q; ++qi)
+            {
+                int pq = pos[qi];
+                unsigned causal = pq < k0 ? 0u : (pq - k0 >= 31 ? 0xffffffffu : ((1u << (pq - k0 + 1)) - 1u));
+                mk[qi] = (pq >= 0 && bm) ? (bm[(size_t) (t0 + qi) * words + c] & causal) : causal;
+            }
+            if ((mk[0] | mk[1] | mk[2] | mk[3]) == 0u) continue;   // uniform across the block
+        }
         for (int i = tid; i < TA_CH * HD / 8; i += 256)
         {
             int kl = i / (HD / 8), dc = (i % (HD / 8)) * 8;
-            size_t off = ((size_t) min(k0 + kl, maxpos) * nkv + kh) * HD + dc;
+            int key = CQ ? (qk[(qh + min(kl, nc - 1)) % TA_QC] & 0x0fffffff) : min(k0 + kl, maxpos);
+            size_t off = ((size_t) key * nkv + kh) * HD + dc;
             *reinterpret_cast<uint4*>(&sK[kl][dc]) = *reinterpret_cast<const uint4*>(kcache + off);
             *reinterpret_cast<uint4*>(&sV[kl][dc]) = *reinterpret_cast<const uint4*>(vcache + off);
         }
@@ -1753,9 +1807,22 @@ extern "C" __global__ void __launch_bounds__(256) attn_tile(const float* __restr
                     mma_f16(cc, qa[kk][0], qa[kk][1], qa[kk][2], qa[kk][3], *reinterpret_cast<const uint32_t*>(kp), *reinterpret_cast<const uint32_t*>(kp + 8));
                 }
                 int r0 = mt * 16 + gid, r1 = r0 + 8, kc = nt * 8 + 2 * q4;
-                unsigned m0 = mk[0], m1 = mk[0];
+                unsigned m0, m1;
+                if constexpr (CQ)
+                {
+                    // bit j of m: entry j of this chunk selected by the row's query
+                    unsigned e0 = kc < nc ? (unsigned) qk[(qh + kc) % TA_QC] >> 28 : 0u;
+                    unsigned e1 = kc + 1 < nc ? (unsigned) qk[(qh + kc + 1) % TA_QC] >> 28 : 0u;
+                    int s0 = r0 / G, s1 = r1 / G;
+                    m0 = (((e0 >> s0) & 1u) << kc) | (((e1 >> s0) & 1u) << (kc + 1));
+                    m1 = (((e0 >> s1) & 1u) << kc) | (((e1 >> s1) & 1u) << (kc + 1));
+                }
+                else
+                {
+                    m0 = mk[0]; m1 = mk[0];
 #pragma unroll
-                for (int qi = 1; qi < TA_Q; ++qi) { if (r0 / G == qi) m0 = mk[qi]; if (r1 / G == qi) m1 = mk[qi]; }
+                    for (int qi = 1; qi < TA_Q; ++qi) { if (r0 / G == qi) m0 = mk[qi]; if (r1 / G == qi) m1 = mk[qi]; }
+                }
                 sS[r0][kc] = (m0 >> kc) & 1u ? cc[0] * scale : -FLT_MAX;
                 sS[r0][kc + 1] = (m0 >> (kc + 1)) & 1u ? cc[1] * scale : -FLT_MAX;
                 sS[r1][kc] = (m1 >> kc) & 1u ? cc[2] * scale : -FLT_MAX;
@@ -1807,6 +1874,7 @@ extern "C" __global__ void __launch_bounds__(256) attn_tile(const float* __restr
                 }
             }
         }
+        if (CQ && tid == 0) { qhead = (qh + nc) % TA_QC; qcnt -= nc; }
         __syncthreads();
     }
 #pragma unroll
@@ -1828,6 +1896,16 @@ extern "C" __global__ void __launch_bounds__(256) attn_tile(const float* __restr
                 }
         }
 }
+
+extern "C" __global__ void __launch_bounds__(256) attn_tile(const float* __restrict__ q, const float* __restrict__ gate,
+    const half* __restrict__ kcache, const half* __restrict__ vcache, const unsigned* __restrict__ bm, int words,
+    float* __restrict__ out, int T, int nh, int nkv, int p0, float scale)
+{ attn_tile_t<false>(q, gate, kcache, vcache, bm, words, out, T, nh, nkv, p0, scale); }
+
+extern "C" __global__ void __launch_bounds__(256) attn_tile_cq(const float* __restrict__ q, const float* __restrict__ gate,
+    const half* __restrict__ kcache, const half* __restrict__ vcache, const unsigned* __restrict__ bm, int words,
+    float* __restrict__ out, int T, int nh, int nkv, int p0, float scale)
+{ attn_tile_t<true>(q, gate, kcache, vcache, bm, words, out, T, nh, nkv, p0, scale); }
 
 // ---------------------------------------------------------------------------------------------------------------
 // Chunked GDN scan on the tensor cores (BESPOKE_PF_GDNC, default from 128 tokens, cuda LOG L-085; the method of Strata's gdn_tc_scan, our own

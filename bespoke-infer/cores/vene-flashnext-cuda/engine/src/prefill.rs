@@ -25,6 +25,7 @@ pub struct PrefillKernels {
     attn2: CudaFunction,
     /// Tiled tensor-core attention (cuda LOG L-052): default; BESPOKE_PF_ATTN=3 / 2 / 1 for the per-row kernels.
     attn_tile: Option<CudaFunction>,
+    attn_tile_cq: Option<CudaFunction>,
     attn_bitmap: CudaFunction,
     gdn_norm: CudaFunction,
     dense_reduce: CudaFunction,
@@ -149,6 +150,8 @@ impl PrefillKernels {
             },
             attn2: f(if std::env::var("BESPOKE_PF_ATTN").as_deref() == Ok("2") { "attn_rows2" } else { "attn_rows3" })?,
             attn_tile: if matches!(std::env::var("BESPOKE_PF_ATTN").as_deref(), Ok("3") | Ok("2") | Ok("1")) { None } else { Some(f("attn_tile")?) },
+            // Union-compacted key walk for the selected (sparse) rows (cuda LOG L-097), default on; BESPOKE_PF_ATTN_CQ=0: windows.
+            attn_tile_cq: if std::env::var("BESPOKE_PF_ATTN_CQ").as_deref() == Ok("0") { None } else { Some(f("attn_tile_cq")?) },
             attn_bitmap: f("attn_bitmap")?,
             gdn_norm: f("gdn_norm_rows")?,
             dense_reduce: f("dense_reduce")?,
@@ -1746,7 +1749,7 @@ impl<'a> Engine<'a> {
                     unsafe { b.launch(g2(t, 1, 256, 0))? };
                 }
                 let ti = t as i32;
-                let mut b = s.launch_builder(k);
+                let mut b = s.launch_builder(pk.attn_tile_cq.as_ref().unwrap_or(k));
                 b.arg(&q).arg(&gate).arg(st.kcache.as_ref().unwrap()).arg(st.vcache.as_ref().unwrap()).arg(&bm).arg(&wi)
                     .arg(&mut att).arg(&ti).arg(&nhi).arg(&nkvi).arg(&p0i).arg(&scale);
                 unsafe { b.launch(g2(t.div_ceil(4), nkv, 256, 0))? };
