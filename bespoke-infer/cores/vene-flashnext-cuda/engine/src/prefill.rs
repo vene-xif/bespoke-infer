@@ -565,6 +565,19 @@ impl<'a> Engine<'a> {
             }
         }
         self.elastic_grow()?;
+        // Refill the slots the prompt emptied with the best evicted experts (default on; BESPOKE_PF_REFILL=0 off).
+        if std::env::var("BESPOKE_PF_REFILL").as_deref() != Ok("0") {
+            let tr = std::time::Instant::now();
+            let (ne, nl) = (self.cfg.num_experts, self.cfg.num_hidden_layers);
+            let n = self.cache.refill(self.gpu, self.store, &mut self.resid_host, ne, nl)?;
+            if n > 0 {
+                self.gpu.stream.memcpy_htod(&self.resid_host, &mut self.resid_dev)?;
+                if std::env::var("BESPOKE_PF_TIME").is_ok() {
+                    self.gpu.stream.synchronize()?;
+                    eprintln!("[prefill {}] refilled {n} expert-cache slots in {:.0} ms", tokens.len(), tr.elapsed().as_secs_f64() * 1e3);
+                }
+            }
+        }
         if tm {
             eprintln!("[prefill {}] elastic shrink {:.0} ms, passes {:.0} ms, elastic grow {:.0} ms", tokens.len(),
                       (t1 - t0).as_secs_f64() * 1e3, (t2 - t1).as_secs_f64() * 1e3, t2.elapsed().as_secs_f64() * 1e3);

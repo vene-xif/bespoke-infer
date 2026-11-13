@@ -363,6 +363,33 @@ impl ExpertCache {
         out
     }
 
+    /// After a prompt (N.5, Strata's "lent slots refilled" / SlenderEngine's parallel refill): fill every free slot
+    /// with the highest-scoring non-resident experts (the ones the prompt evicted keep their scores in `hist`), by
+    /// HtoD copies on the main stream, so decode does not start with the borrowed part of the cache empty.
+    /// Returns the number of experts admitted.
+    pub(crate) fn refill(&mut self, gpu: &Gpu, store: &ExpertStore, resid: &mut [i32], n_exp: usize, n_layers: usize) -> Result<usize> {
+        if self.free.is_empty() {
+            return Ok(0);
+        }
+        let mut cand: Vec<(f64, (usize, usize))> =
+            self.hist.iter().filter(|(k, _)| k.0 < n_layers && !self.map.contains_key(k)).map(|(k, &v)| (v, *k)).collect();
+        cand.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut n = 0;
+        for (sc, key) in cand {
+            let Some(slot) = self.free.pop() else { break };
+            self.hist.remove(&key);
+            self.order.insert((OrdF64(sc), key));
+            self.map.insert(key, (slot, sc));
+            resid[key.0 * n_exp + key.1] = slot as i32;
+            let (off, len) = store.ranges[key.0][key.1];
+            let src = unsafe { store.host.add(off) } as *const std::ffi::c_void;
+            let r = unsafe { cudarc::driver::sys::cuMemcpyHtoDAsync_v2(self.slot_host[slot], src, len, gpu.stream.cu_stream()) };
+            ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "refill copy failed: {r:?}");
+            n += 1;
+        }
+        Ok(n)
+    }
+
     pub(crate) fn give_back(&mut self, slots: &[usize]) {
         self.free.extend_from_slice(slots);
     }
