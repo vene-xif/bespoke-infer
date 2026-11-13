@@ -1106,3 +1106,23 @@ Entry template:
   process, clocks 840–1890 MHz under the 280 W software power cap (throttle reason 0x4), no other load. Depth A/B
   with and without the draft head (`sim/depthab`, ×2): means 56.1 / 55.9 vs 55.0 / 55.6, outliers in both arms —
   per-request variance of short sampled replies, not a regression.
+
+## N.5a · Miss path: per-round counters, admission, CPU share on the EXL3 store · 2026-11-13
+- Owner (2026-11-13): proceed biggest gap first; the CPU expert share is not a format no-go (nasone32/Strata-EXL3-fork
+  and Ryutaku/Strata run Strata on EXL3). Read both: their CPU path never decodes weights — a mul1 weight is linear
+  in the byte sum of state · 0x83DCD12D, so dot products are integer byte sums × int8 activations (VNNI); "band8" is
+  a tile permutation of the same bits. Their single-GPU numbers (1 × 7900 XTX, 4.05 bpw): 54–59 t/s decode, 1,365
+  t/s at 32k — below ours on comparable hardware; their 85–87 t/s is two GPUs holding nearly every expert.
+- BESPOKE_STAGE_STATS: per verify round ~47–58 distinct misses (GPU only), all staged; ~45–50 admissions per round.
+  Strata takes ~175 misses per round but copies only ~44 (its CPU computes the rest).
+- Built (cuda LOG L-090, opt-in): bespoke-cpu integer EXL3 kernel (row kernel for integer rates, 0.35 cycles a
+  weight on one core, 120 µs per expert on 5 threads, per-16 int8 activations), batched posts, CPU tier on the
+  pinned store (`BESPOKE_CPU_TIER=exl3`, integer-rate experts). Fixed along the way: the half-integer experts'
+  slow fallback dragged the in-engine mean to ~195 µs (now excluded → 139 µs); the tier's host buffer overflowed
+  with every miss on the CPU in a verify window (segfault); post / gather moved 4-byte words over PCIe.
+- Quality: within run-to-run noise (KL vs BF16 at 50 % of misses 0.1153–0.1167 vs 0.1116; a GPU-only summation
+  order change gives 0.1134). Forced CPU in plain and verify: speculative output identical to plain (128/128).
+- Speed so far: CPU-computed misses were admitted into the cache by HtoD copies on the main stream (17–41 per round)
+  and the churn doubled misses — with staged-only admission a 30 % share cuts the round from 30.9 to 27.9 ms
+  (greedy, 5 cases), but greedy outputs diverge between arms and tokens per round swing 1.2–2.9 with the text, so
+  per-token greedy A/Bs can't resolve it. Running the sampled W1 / W2 shell A/B (`sim/cpuw`).
