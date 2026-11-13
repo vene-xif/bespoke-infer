@@ -3900,9 +3900,9 @@ extern "C" __global__ void argmax_prob(const float* __restrict__ logits, int n, 
 #define GK2 64
 // SW (cuda LOG L-087; dense GEMM default): the slab's trellis words staged in shared memory by cp.async with the
 // activations (double-buffered) and read from there, instead of a one-k-tile register prefetch + shuffles.
-template <int KA, int HALF, bool H16 = false, bool SW = false>
+template <int KA, int HALF, bool H16 = false, bool SW = false, int NW = 4>
 __device__ __forceinline__ void gemm2_body(const Exl3Desc& d, const half* __restrict__ xr, float* __restrict__ y, int T, int m0, int n0,
-                                           half (*sX)[GK2 + 8], uint32_t (*sW)[4][4][64] = nullptr)
+                                           half (*sX)[GK2 + 8], uint32_t (*sW)[NW][4][64] = nullptr)
 {
     int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     int tiles_n = d.n / 16, tiles_k = d.k / 16;
@@ -4299,6 +4299,24 @@ extern "C" __global__ void exl3_gemm2_grouped_guh(const Exl3Desc* __restrict__ d
     switch (d.half_k * 16 + d.ka)
     {
 #define GG(KA, H) case H * 16 + KA: gemm2_body<KA, H, true>(d, xw, yw, wk.rows, 0, n0, sX); break;
+        GG(2, 0) GG(3, 0) GG(4, 0) GG(5, 0) GG(6, 0) GG(7, 0) GG(8, 0)
+        GG(1, 1) GG(2, 1) GG(3, 1) GG(4, 1)
+#undef GG
+        default: __trap();
+    }
+}
+
+// exl3_gemm2_sw with 8 warps (128 output columns) per block sharing one activation slab (BESPOKE_PF_G2W8=1, L-095):
+// 34.6 KB of shared memory for 8 warps instead of 26.6 KB for 4 (16 warps an SM instead of 12). grid (n/128, T/64).
+extern "C" __global__ void __launch_bounds__(256) exl3_gemm2_sw8(const Exl3Desc* __restrict__ desc, const half* __restrict__ xr, float* __restrict__ y, int T)
+{
+    __shared__ __align__(16) half sX[2 * GT2][GK2 + 8];
+    __shared__ __align__(16) uint32_t sW[2][8][4][64];
+    const Exl3Desc d = *desc;
+    int n0 = blockIdx.x * 128, m0 = blockIdx.y * GT2;
+    switch (d.half_k * 16 + d.ka)
+    {
+#define GG(KA, H) case H * 16 + KA: gemm2_body<KA, H, false, true, 8>(d, xr, y, T, m0, n0, sX, sW); break;
         GG(2, 0) GG(3, 0) GG(4, 0) GG(5, 0) GG(6, 0) GG(7, 0) GG(8, 0)
         GG(1, 1) GG(2, 1) GG(3, 1) GG(4, 1)
 #undef GG

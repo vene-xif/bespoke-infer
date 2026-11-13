@@ -105,7 +105,9 @@ impl PrefillKernels {
             // BESPOKE_PF_G2SW=0 off, =all also the grouped kernels.
             let swv = std::env::var("BESPOKE_PF_G2SW").ok();
             let sw = g2name == "exl3_gemm2" && swv.as_deref() != Some("0");
-            let g2name = if sw { "exl3_gemm2_sw" } else { g2name };
+            // BESPOKE_PF_G2W8=1 (L-095): the staged-word dense kernel with 8 warps a block.
+            let w8 = sw && std::env::var("BESPOKE_PF_G2W8").as_deref() == Ok("1");
+            let g2name = if w8 { "exl3_gemm2_sw8" } else if sw { "exl3_gemm2_sw" } else { g2name };
             let hx = if g2name == "exl3_gemm2h" { "h" } else if sw && swv.as_deref() == Some("all") { "_sw" } else { "" };
             (Some(fm.load_function(g2name)?), Some(fm.load_function(&format!("exl3_gemm2_grouped{hx}"))?),
              Some(fm.load_function(&format!("exl3_gemm2_grouped_gu{hx}"))?), Some(fm.load_function("dense_gemm3")?))
@@ -235,7 +237,10 @@ impl<'a> Engine<'a> {
             } else {
                 let mut b = s.launch_builder(pk.gemm2.as_ref().unwrap_or(&pk.gemm));
                 b.arg(&d).arg(&xr).arg(&mut y).arg(&ti);
-                unsafe { b.launch(g2(n.div_ceil(64), t.div_ceil(64), 128, 0))? };
+                let w8 = pk.gemm2.is_some() && std::env::var("BESPOKE_PF_G2W8").as_deref() == Ok("1") && std::env::var("BESPOKE_PF_G2SW").as_deref() != Ok("0")
+                    && std::env::var("BESPOKE_PF_H16ACC").as_deref() != Ok("1");
+                let cfg = if w8 { g2(n.div_ceil(128), t.div_ceil(64), 256, 0) } else { g2(n.div_ceil(64), t.div_ceil(64), 128, 0) };
+                unsafe { b.launch(cfg)? };
             }
         }
         {
