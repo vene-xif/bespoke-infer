@@ -919,6 +919,9 @@ pub struct Engine<'a> {
     /// running pass's end cell (sizes the copy for the whole pass, so a layer's prefix is staged in once per pass).
     pub(crate) kv_pf: Option<(usize, usize, usize, usize, CudaSlice<f16>, CudaSlice<f16>)>,
     pub(crate) kv_pf_end: usize,
+    /// KV streaming prefetch (K.2b, Strata's kv_prefetch_after): the next attention layer's staging copy being filled
+    /// on the copy stream (layer, p0, capacity, K, V, ready event).
+    pub(crate) kv_pre: Option<(usize, usize, usize, CudaSlice<f16>, CudaSlice<f16>, cudarc::driver::CudaEvent)>,
     emb_host: *mut f32,
     emb_dev: CudaSlice<f32>,
     ng_host: *mut f32,
@@ -2029,6 +2032,7 @@ impl<'a> Engine<'a> {
             kv_last: vec![],
             kv_pf: None,
             kv_pf_end: 0,
+            kv_pre: None,
             emb_host,
             emb_dev,
             ng_host,
@@ -3258,6 +3262,20 @@ impl<'a> Engine<'a> {
                 return Ok(Some((base(k, *f), base(v, *f))));
             }
         }
+        // A prefetch for this layer and pass (K.2b): the main stream waits for it (the exposed part is timed).
+        if !kv_only && matches!(self.kv_pre.as_ref(), Some(pre) if pre.0 == l && pre.1 == p0 && p0 + t <= pre.2) {
+            let (_, _, cap, k, v, ready) = self.kv_pre.take().unwrap();
+            let timed = std::env::var("BESPOKE_KV_STATS").is_ok();
+            let e0 = if timed { Some(s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?) } else { None };
+            s.wait(&ready)?;
+            if let Some(e0) = e0 {
+                let e1 = s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
+                self.kv_tm.push((e0, e1, 3));
+            }
+            let ptrs = (k.device_ptr(&s).0, v.device_ptr(&s).0);
+            self.kv_pf = Some((l, p0, cap, 0, k, v));
+            return Ok(Some(ptrs));
+        }
         self.kv_pf = None;
         let (hk, hv) = (kv.host_k, kv.host_v);
         let cap = (p0 + t).max(self.kv_pf_end).min(kv.cells).div_ceil(KVP) * KVP;
@@ -3282,6 +3300,52 @@ impl<'a> Engine<'a> {
         let ptrs = (base(&k, from), base(&v, from));
         self.kv_pf = Some((l, p0, cap, from, k, v));
         Ok(Some(ptrs))
+    }
+
+    /// KV streaming prefetch (K.2b, Strata's kv_prefetch_after), called at the start of each layer of a prefill pass
+    /// at p0 after that layer's expert-pool copies are queued: the next streamed attention layer at or after `l`
+    /// gets its staging copy with the prefix [0, p0) by DMA on the copy stream, so it lands during the layers in
+    /// between instead of stalling the main stream at the attention. One staging copy in VRAM at a time (the live
+    /// copy of an earlier layer, whose attention is done, is dropped first). BESPOKE_KV_PREFETCH=0: off.
+    pub(crate) fn kv_prefetch(&mut self, l: usize, p0: usize) -> Result<()> {
+        use cudarc::driver::DevicePtr;
+        if p0 == 0 || self.kv_pre.is_some() || std::env::var("BESPOKE_KV_PREFETCH").as_deref() == Ok("0") {
+            return Ok(());
+        }
+        let n_main = self.cfg.num_hidden_layers;
+        let Some(la) = (l..n_main).find(|&x| self.layers[x].kvs.is_some()) else { return Ok(()) };
+        if matches!(self.kv_pf.as_ref(), Some(pf) if pf.0 == la) {
+            return Ok(());
+        }
+        self.kv_pf = None;
+        let s = self.gpu.stream.clone();
+        let kvp = self.cfg.num_key_value_heads * self.cfg.head_dim;
+        let kv = self.layers[la].kvs.as_ref().unwrap();
+        let (hk, hv) = (kv.host_k, kv.host_v);
+        let cap = p0.max(self.kv_pf_end).min(kv.cells).div_ceil(KVP) * KVP;
+        let k = tmp::<f16>(&s, cap * kvp)?;
+        let v = tmp::<f16>(&s, cap * kvp)?;
+        // The copy stream writes the buffers only after the main stream has them (stream-ordered allocation).
+        let have = s.record_event(None)?;
+        self.copy.wait(&have)?;
+        let timed = std::env::var("BESPOKE_KV_STATS").is_ok();
+        let flags = Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT);
+        let e0 = if timed { Some(self.copy.record_event(flags)?) } else { None };
+        let n = p0 * kvp * 2;
+        for (d, h) in [(k.device_ptr(&s).0, hk), (v.device_ptr(&s).0, hv)] {
+            let r = unsafe { cudarc::driver::sys::cuMemcpyHtoDAsync_v2(d, h as *const _, n, self.copy.cu_stream()) };
+            ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "KV prefetch: {r:?}");
+        }
+        if let Some(e0) = e0 {
+            let e1 = self.copy.record_event(flags)?;
+            self.kv_tm.push((e0, e1, 2));
+        }
+        let ready = self.copy.record_event(None)?;
+        let kvs = self.layers[la].kvs.as_mut().unwrap();
+        kvs.pf_in += (2 * n) as u64;
+        kvs.pf_passes += 1;
+        self.kv_pre = Some((la, p0, cap, k, v, ready));
+        Ok(())
     }
 
     /// KV streaming, prefill: the cells [p0, p0 + t) a pass just wrote into the staging copy go to the host copy (DMA)
@@ -3330,6 +3394,7 @@ impl<'a> Engine<'a> {
     /// Drop the prefill staging copy (end of a pass: its VRAM goes back before decoding).
     pub(crate) fn kv_pf_done(&mut self) {
         self.kv_pf = None;
+        self.kv_pre = None;
         self.kv_pf_end = 0;
     }
 
@@ -3362,11 +3427,12 @@ impl<'a> Engine<'a> {
             return Ok(None);
         }
         s.synchronize()?;
-        let (mut stage_ms, mut pub_ms) = (0f64, 0f64);
+        // ms by kind: 0 stage-in on the main stream, 1 publish, 2 prefetch on the copy stream, 3 main-stream wait for it
+        let mut ms_k = [0f64; 4];
         for (a, b, kind) in self.kv_tm.drain(..) {
-            let ms = a.elapsed_ms(&b)? as f64;
-            if kind == 0 { stage_ms += ms } else { pub_ms += ms }
+            ms_k[kind as usize] += a.elapsed_ms(&b)? as f64;
         }
+        let (stage_ms, pub_ms) = (ms_k[0], ms_k[1]);
         let page = (KVP * self.cfg.num_key_value_heads * self.cfg.head_dim * 2 * 2) as f64;
         let per_layer = std::env::var("BESPOKE_KV_STATS").as_deref() == Ok("2");
         let n_l = self.layers.len();
@@ -3399,7 +3465,7 @@ impl<'a> Engine<'a> {
             return Ok(None);
         }
         Ok(Some(format!(
-            "[kv] decode: {} resolves, {} page lookups, {} misses (hit {:.2} %, {:.1} per resolve, max {} in one), {:.1} MB copied from RAM, {} evictions, overflow {}; prefill: {:.1} MB staged in ({:.1} ms), {:.1} MB published ({:.1} ms), {} slot refreshes{}",
+            "[kv] decode: {} resolves, {} page lookups, {} misses (hit {:.2} %, {:.1} per resolve, max {} in one), {:.1} MB copied from RAM, {} evictions, overflow {}; prefill: {:.1} MB staged in ({:.1} ms blocking + {:.1} ms prefetched on the copy stream, {:.1} ms of it waited for), {:.1} MB published ({:.1} ms), {} slot refreshes{}",
             tot[2],
             tot[1],
             tot[0],
@@ -3411,6 +3477,8 @@ impl<'a> Engine<'a> {
             tot[5],
             tot[6] as f64 / 1e6,
             stage_ms,
+            ms_k[2],
+            ms_k[3],
             tot[7] as f64 / 1e6,
             pub_ms,
             tot[4],

@@ -1242,6 +1242,8 @@ impl<'a> Engine<'a> {
                 let ev = self.copy.record_event(None)?;
                 self.pf_pool = Some((pool_base, map, ev));
             }
+            // KV streaming (K.2b): the next attention layer's prefix, behind this layer's pool copies.
+            self.kv_prefetch(l, p0)?;
             let tl = std::time::Instant::now();
             let mut i = 0;
             while i < t {
