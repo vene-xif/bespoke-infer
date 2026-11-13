@@ -553,7 +553,7 @@ pub fn gemv_inner_q8r(lin: &Exl3Lin, x: &Xq128, rows: usize, y: &mut [f32], nt0:
 
 #[target_feature(enable = "avx2,fma,avxvnni")]
 unsafe fn gemv_q8r_t<const KK: usize, const R: usize>(lin: &Exl3Lin, _plan: &RowPlan, x: &Xq128, y: &mut [f32], nt0: usize, nt1: usize) {
-    let plan: &RowPlanC = &const { row_plan_c(16 * KK) };
+    let _plan: &RowPlanC = &const { row_plan_c(16 * KK) };
     struct P<const K: usize>;
     impl<const K: usize> P<K> {
         const PLAN: RowPlanC = row_plan_c(16 * K);
