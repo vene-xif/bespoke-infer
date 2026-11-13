@@ -1482,3 +1482,27 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   2. **Draft acceptance collapses with depth:** 0.96 at 4k (spec 1.80×) → 0.64 at 32k (1.26×) → 0.63 at 64k (1.18×).
      Strata holds ~0.77 in W1. Falling acceptance cuts tokens/round, a large part of the decode-at-depth t/s gap,
      independent of the miss path.
+
+## L-101 · CONTEXT CORRECTION: the expert cache collapses at long context; L-100 was benched at an unfair 65k
+- **Trigger (owner):** our parity / decode benches run `--ctx 65536`; the owner runs Strata with a **512k fp16 KV
+  cache**. Not apples-to-apples. KV+indexer is 31.5 KiB/token (12 full-attn layers × (2 KV f16 + raw_keys f32 +
+  block_keys f32); flashnext.rs ensure_kv per_pos), grown elastically from the expert cache.
+- **Measured expert cache vs context (serve startup, BESPOKE_KV_INIT=ctx):**
+
+  | context | KV+indexer | expert cache |
+  |---|---|---|
+  | 65536 | ~2 GiB | 14.8 GiB (7,300 slots) |
+  | 262144 (native max) | ~8 GiB | 8.3 GiB (4,130 slots) |
+  | 524288 (Strata's run ctx) | ~17 GiB | **0 slots — "expert cache budget too small", engine won't start** |
+
+- **Consequence:** at 512k our architecture cannot keep *any* expert resident; pure PCIe streaming would be ~175
+  misses/round with no resident experts to overlap the copies behind — catastrophic. So at the context the owner
+  actually runs, **CPU expert compute (or equivalent off-GPU expert streaming) is mandatory, not optional** — exactly
+  Strata's `--pcie-frac 0.35` design. L-100's "miss path is cheap, decode is compute-bound" holds only at ≤~128k
+  where the cache is large; it does **not** describe the 512k regime. The decode-at-depth parity gap is the expert
+  cache collapsing under KV, and CPU compute is the enabling fix.
+- **Levers this exposes:** (1) a cheap CPU expert format (~85 µs/expert like Strata's GGUF; our EXL3 CPU path is
+  652 µs — the real blocker, a Phase-3 quant-kit build); (2) indexer keys are f32 (640 B/layer/token, ~24 % of KV
+  budget) — f16 would save ~2 GiB at 512k; (3) KV paging to RAM (Strata's `--kv-resident` + conversation cache).
+- **Next:** re-baseline parity at matched context (256k where we fit, and document 512k as not-yet-runnable); treat
+  CPU expert compute as the long-context enabler, not a decode micro-opt.

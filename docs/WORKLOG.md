@@ -1194,3 +1194,13 @@ Entry template:
 - STAGE_BLOCKS=1 edge at 4k is a wash at 32k / 64k; not adopted.
 - The decode gap is (1) compute per round (attention proj, GDN, expert GEMVs, HC) and (2) draft acceptance falling
   with depth (0.96 → 0.63), not the miss path. Next discussion: which of these to attack.
+
+## N.5a CORRECTION · context mismatch invalidates the "miss path is cheap" finding · 2026-11-13
+- The owner runs Strata at 512k fp16 KV; our benches ran 65k. At 65k we get a 14.8 GiB expert cache (7,300 experts);
+  that is why L-100 saw 91–98 % hit and cheap overlapped misses. Measured expert cache vs ctx (cuda LOG L-101):
+  65k → 14.8 GiB, 256k → 8.3 GiB (4,130), 512k → 0 slots (engine will not start).
+- At the owner's real context the expert cache collapses and CPU expert compute (or off-GPU streaming) is mandatory,
+  not an optimization — this is Strata's design and the true decode-at-depth gap. L-100 describes only the ≤128k
+  large-cache regime.
+- Action: re-baseline at matched context; the CPU-expert-format work (cheap ~85 µs/expert, Phase-3 quant kit) is the
+  long-context enabler. Also: indexer keys f32 → f16 (~2 GiB at 512k); KV paging to RAM.
