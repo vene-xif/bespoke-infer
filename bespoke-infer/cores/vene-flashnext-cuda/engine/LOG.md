@@ -1594,3 +1594,17 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   card: static YaRN is "potentially impacting performance on shorter texts"; recommends factor 2 for 524,288 tokens and
   enabling it only when long contexts are needed. Kept **off** (quality first) pending the owner; DCA (WORKPLAN K.8)
   is the exact-below-262k alternative.
+
+## L-106 · Decode D.1: output rotation fused into the v11 GEMV (batch_gemv11o) — REJECTED (BESPOKE_GEMV_OUT=1 opt-in)
+- **Why (Phase D profile, prof/{bespoke,strata}-1113dec):** per verify round ours 36.3 vs Strata 23.8 ms at 8k with the
+  same rounds per text; GEMV work at parity (15.7 vs 15.1 ms); ~2,085 serial kernels per round, ~240 of them
+  batch_rot_out / rot_out_rows. Input-rotation fusion stays rejected (L-017: every block would redo it).
+- **What:** the block completing a 128-output chunk (arrival counter per (descriptor, chunk), reset by that block) sums
+  the splits, applies H128 and svh, writes y; same arithmetic and order as batch_rot_out / rot_out_rows. Used for dense
+  single-row (exl3_batch), dense verify rows (lin_rows), expert down (single and dedup). Tail v2: in-register warp
+  Hadamard (h128w), one row per warp.
+- **Result (`sim/kd.sh`, greedy deep32k @8,192 / @32,768, 384 tokens, interleaved ×2):** fingerprints identical; ms per
+  verify round base 36.4 / 37.2 (8k), 38.1 / 38.1 (32k) vs fused 37.6 / 37.8, 38.6 / 38.7 (v1 shared-memory tail was
+  similar). 2–3 % slower: in a CUDA graph a launch gap is ~1 µs, while every GEMV block now pays a device-scope fence
+  and an atomic, and the finishing block's tail is serial. Lesson: per-round cost is the work inside the small
+  kernels, not their count.

@@ -2469,7 +2469,8 @@ impl<'a> Engine<'a> {
     pub(crate) fn gemv11_out(&self, descs: &cudarc::driver::CudaView<u8>, count: usize, n: usize, xr: &CudaSlice<f32>,
                              part: &mut CudaSlice<f32>, splits: i32, phase: i32, t: usize, y: &mut CudaSlice<f32>) -> Result<bool> {
         use cudarc::driver::DevicePtr;
-        if !self.k.v11 || count > 256 || n % 128 != 0 || std::env::var("BESPOKE_GEMV_OUT").as_deref() == Ok("0") {
+        // Off by default (cuda LOG L-106: bit-identical but 2–3 % slower per round); BESPOKE_GEMV_OUT=1 on.
+        if !self.k.v11 || count > 256 || n % 128 != 0 || std::env::var("BESPOKE_GEMV_OUT").as_deref() != Ok("1") {
             return Ok(false);
         }
         let s = &self.gpu.stream;
