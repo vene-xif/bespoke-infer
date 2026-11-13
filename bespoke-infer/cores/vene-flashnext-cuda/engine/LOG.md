@@ -1329,3 +1329,19 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   waits for its CPU expert; break-even needs ≤ ~150 µs inside the engine).
 - **Next:** parallel input prep / output rotation (≈ 30 µs serial per expert now), worker placement vs the engine's
   host thread, multi-row cost (T5 516 µs).
+- **L-090 (cont., 2026-11-13):** kernel work, single core, one 2560×640 GEMV: K a const generic (no runtime
+  divisions) 520 → 403 µs; planar build in registers + row-pair accumulators 403 → 228 µs; all 32 half-rows
+  expanded with literal indices into the compile-time plan 235 → 130 µs. Whole expert, 5 threads: 745 → 120 µs
+  (bench); batched posts (`forward_q8_batch`, every phase split by 128-block) ~118 µs per expert at 3 a batch.
+  Per core our kernel (437 µs / expert) matches Strata's (≈ 510 µs: its 85 µs is 6-thread throughput at ~1.14 rows).
+- In the engine an expert first cost ~195 µs: 16 % of experts are half-integer rate and fell to the step kernel
+  (~600 µs) — the tier now takes integer-rate experts only (139 µs in the engine). Engine contention ruled out (the
+  bench runs 119 µs while the engine decodes), as were PCIe contention (STAGE_SKIP: −7 %) and page size.
+- Quality: every integer-rate expert forced onto the CPU (84 % of expert compute): KL vs BF16 0.1198 vs 0.1116;
+  50 % of misses (≈ 5 % of compute): int8 0.1167, f32 activations 0.1153; a GPU-only control with another summation
+  order 0.1134 (KL vs the GPU run 0.016, larger than the CPU runs' 0.010) — within run-to-run noise of this
+  recurrent 3-bit model.
+- Why every CPU share lost: (1) the GPU spins ~44 µs per verify layer in cpu_gather_rows + 7.6 µs per post; (2) far
+  more: CPU-computed misses were admitted into the cache by HtoD copies on the main stream (17–41 per round, ~2 MB
+  each) and the churn raised misses per round from ~50 to 78–137 (BESPOKE_STAGE_STATS). Strata does not upload what
+  its CPU computes. Testing BESPOKE_ADMIT_STAGED=1 with the CPU shares.
