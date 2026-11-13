@@ -1435,3 +1435,27 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   trellis decodes per token (16 mma per decoded tile instead of 8) looked worth one more test.
 - **Result:** bit-identical; exl3_gemm2_sw4t 896 ms vs exl3_gemm2_sw8 734 ms (+22 %) on code_4097 + natural_4097.
   As L-050: the dense GEMM is not decode-bound. The kernel stays behind the opt-in switch for reference.
+
+## L-100 · N.5a measurement: the staged miss copy is already overlapped in decode — exposed wait is small
+- **Harness:** `sim/misswait.sh`, deterministic greedy `gpu-spec-eval` with `BESPOKE_PROF=ev`. The single-token `moe`
+  path already marks `moe_p0 → s.wait(staged) → moe_wait`, so `moe_wait` (+ the dedup path's `u_wait`) is the exact
+  per-round time the main stream blocks on the miss copy, summed over 48 layers. No code change needed to measure.
+- **Result (natural_4097, 128 greedy tokens, ms/round):**
+
+  | prompt | STAGE_BLOCKS | exposed miss-wait (moe_wait+u_wait) | round | spec t/s | hit rate |
+  |---|---|---|---|---|---|
+  | 1024 | 1 | 0.29 | 26.8 | 62.2 | 98.4 % |
+  | 1024 | 2 (default) | 0.15 | 26.9 | 61.9 | 98.4 % |
+  | 1024 | 4 | 0.07 | 27.8 | 60.0 | 98.4 % |
+  | 4096 | 1 | 3.5 | 44.9 | 86.7 | 91.2 % |
+  | 4096 | 2 | 1.4 | 46.1 | 84.5 | 91.2 % |
+  | 4096 | 4 | 0.08 | 45.9 | 84.8 | 91.2 % |
+
+- **Finding:** the exposed miss copy is 0.1–3.5 ms of a 27–45 ms round, not the ~21 % the stale `moe_stage`
+  kernel-time figure implied — that 21 % is the copy's duration on the copy stream, which overlaps phase-0 compute.
+  The decode round is dominated by compute: attention projections `a_proj` ~7 ms, GDN `m_gdn` ~6.7 ms, expert GEMVs
+  `v_gu_gemv`+`v_dn_gemv` ~8.5 ms, hyper-connections `m_hc` ~4 ms, attention core `m_attn` ~3.8 ms (prompt 4096).
+- **STAGE_BLOCKS=1 candidate:** fewer copy blocks = less SM contention with the GEMVs. At 4k the copy-wait grows
+  (3.5 vs 1.4 ms) but the GEMVs speed up more (`v_gu_gemv` 5.31 vs 5.86), net round 44.9 vs 46.1, spec 86.7 vs 84.5.
+  The sweet spot V.2 overshot by going to DMA (0 SMs, 23 vs 29 GB/s copy). Single run; reps + depth pending.
+- **Caveat:** measured at 91–98 % hit rate (1k / 4k). 32k / 64k (where the parity decode gap is worst) pending.

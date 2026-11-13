@@ -1177,3 +1177,12 @@ Entry template:
     holds the 51 GB pinned model plus only part of the table, L-079), not PCIe (a few KB a token). Lossless
     packing to ~12 bits (~72 GB) would raise the cached fraction. Embedding tables have wide exponent ranges (the
     post's one tensor that didn't fit), so measure before building.
+
+## N.5a · Miss-path measurement, the staged copy is overlapped · 2026-11-13
+- Built `sim/misswait.sh` (deterministic greedy gpu-spec-eval, BESPOKE_PROF=ev). `moe_wait` + `u_wait` = exact
+  per-round exposed staged-copy wait. See cuda LOG L-100 for the table.
+- Headline: at 1k / 4k the main stream blocks on the miss copy for 0.1–3.5 ms of a 27–45 ms round; the copy
+  overlaps phase-0 compute (the "21 % moe_stage" was copy-stream duration, not exposed wall-clock). Decode is
+  compute-bound: attention projections, GDN, expert GEMVs, hyper-connections. Hit rate 98 % (1k) / 91 % (4k).
+- STAGE_BLOCKS=1 (fewer copy SMs) looks ~1–4 % faster than the default 2 at depth; needs reps.
+- Confirming at 32k / 64k next (tokenized depth-sweep docs prompts, `sim/deep-cases.json`).
