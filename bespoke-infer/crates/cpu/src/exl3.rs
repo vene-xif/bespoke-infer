@@ -410,6 +410,24 @@ struct RowPlanC {
     sh: [u32; 32],
 }
 
+const fn ident(l: &[[i32; 8]; 32]) -> [bool; 32] {
+    let mut o = [false; 32];
+    let mut i = 0;
+    while i < 32 {
+        let mut ok = true;
+        let mut c = 0;
+        while c < 8 {
+            if l[i][c] != c as i32 {
+                ok = false;
+            }
+            c += 1;
+        }
+        o[i] = ok;
+        i += 1;
+    }
+    o
+}
+
 const fn row_plan_c(words: usize) -> RowPlanC {
     let kk = words / 16;
     let w32 = words / 2;
@@ -536,17 +554,19 @@ pub fn gemv_inner_q8r(lin: &Exl3Lin, x: &Xq128, rows: usize, y: &mut [f32], nt0:
 #[target_feature(enable = "avx2,fma,avxvnni")]
 unsafe fn gemv_q8r_t<const KK: usize, const R: usize>(lin: &Exl3Lin, _plan: &RowPlan, x: &Xq128, y: &mut [f32], nt0: usize, nt1: usize) {
     let plan: &RowPlanC = &const { row_plan_c(16 * KK) };
+    struct P<const K: usize>;
+    impl<const K: usize> P<K> {
+        const PLAN: RowPlanC = row_plan_c(16 * K);
+        const IDA: [bool; 32] = ident(&Self::PLAN.la);
+        const IDB: [bool; 32] = ident(&Self::PLAN.lb);
+    }
+    #[allow(non_snake_case)]
+    let (PLAN, IDA, IDB) = (P::<KK>::PLAN, P::<KK>::IDA, P::<KK>::IDB);
     let (k, kt_n, tn, wd) = (lin.k, lin.k / 16, lin.n / 16, lin.words);
     debug_assert_eq!(wd, 16 * KK);
     let kk = KK;
     let w32 = 8 * KK;
     let nb = k / 128;
-    let la: [__m256i; 32] = std::array::from_fn(|i| _mm256_loadu_si256(plan.la[i].as_ptr() as *const __m256i));
-    let lb: [__m256i; 32] = std::array::from_fn(|i| _mm256_loadu_si256(plan.lb[i].as_ptr() as *const __m256i));
-    let ida: [bool; 32] = std::array::from_fn(|i| plan.la[i] == [0, 1, 2, 3, 4, 5, 6, 7]);
-    let idb: [bool; 32] = std::array::from_fn(|i| plan.lb[i] == [0, 1, 2, 3, 4, 5, 6, 7]);
-    let shr: [__m256i; 32] = std::array::from_fn(|i| _mm256_set1_epi32(plan.sh[i] as i32));
-    let shl: [__m256i; 32] = std::array::from_fn(|i| _mm256_set1_epi32(32 - plan.sh[i] as i32));
     let mul = _mm256_set1_epi32(MUL1_MULT as i32);
     let m16 = _mm256_set1_epi32(0xffff);
     let c1 = half::f16::from_bits(0x1eee).to_f32();
@@ -583,30 +603,44 @@ unsafe fn gemv_q8r_t<const KK: usize, const R: usize>(lin: &Exl3Lin, _plan: &Row
                     v
                 });
                 let _ = (kk, w32, kt_n);
-                // rows in pairs: the even / odd row accumulators are fixed registers
-                for rp in 0..8 {
-                    for half in 0..2 {
-                        for par in 0..2 {
-                            let row = 2 * rp + par;
-                            let hr = row * 2 + half;
-                            // identity lane orders (most half-rows) need no permute
-                            let bw = if idb[hr] { *preg.get_unchecked(plan.rb[hr]) } else { _mm256_permutevar8x32_epi32(*preg.get_unchecked(plan.rb[hr]), lb[hr]) };
-                            let codes = if plan.sh[hr] <= 16 {
-                                // the window lies inside the second word: the first contributes nothing to the low 16 bits
-                                _mm256_and_si256(_mm256_srlv_epi32(bw, shr[hr]), m16)
+                // All 32 half-rows expanded with literal indices: the const plan folds (register choice, lanes, shift,
+                // single-word windows), the tile stays in registers. Even / odd rows accumulate separately (latency).
+                macro_rules! hrow {
+                    ($row:literal, $half:literal) => {{
+                        const HR: usize = $row * 2 + $half;
+                        let bw = if PLAN.lb[HR][0] == 0 && PLAN.lb[HR][7] == 7 && IDB[HR] {
+                            preg[PLAN.rb[HR]]
+                        } else {
+                            _mm256_permutevar8x32_epi32(preg[PLAN.rb[HR]], _mm256_loadu_si256(PLAN.lb[HR].as_ptr() as *const __m256i))
+                        };
+                        let codes = if PLAN.sh[HR] <= 16 {
+                            _mm256_and_si256(_mm256_srl_epi32(bw, _mm_cvtsi32_si128(PLAN.sh[HR] as i32)), m16)
+                        } else {
+                            let a = if IDA[HR] {
+                                preg[PLAN.ra[HR]]
                             } else {
-                                let a = if ida[hr] { *preg.get_unchecked(plan.ra[hr]) } else { _mm256_permutevar8x32_epi32(*preg.get_unchecked(plan.ra[hr]), la[hr]) };
-                                _mm256_and_si256(_mm256_or_si256(_mm256_srlv_epi32(bw, shr[hr]), _mm256_sllv_epi32(a, shl[hr])), m16)
+                                _mm256_permutevar8x32_epi32(preg[PLAN.ra[HR]], _mm256_loadu_si256(PLAN.la[HR].as_ptr() as *const __m256i))
                             };
-                            let pr = _mm256_mullo_epi32(codes, mul);
-                            let kx = kt * 16 + row;
-                            for r in 0..R {
-                                let xv = _mm256_set1_epi32(*x.dup.get_unchecked(r * k + kx));
-                                acc[r][half * 2 + par] = _mm256_dpbusd_avx_epi32(acc[r][half * 2 + par], pr, xv);
-                            }
+                            _mm256_and_si256(
+                                _mm256_or_si256(
+                                    _mm256_srl_epi32(bw, _mm_cvtsi32_si128(PLAN.sh[HR] as i32)),
+                                    _mm256_sll_epi32(a, _mm_cvtsi32_si128(32 - PLAN.sh[HR] as i32)),
+                                ),
+                                m16,
+                            )
+                        };
+                        let pr = _mm256_mullo_epi32(codes, mul);
+                        let kx = kt * 16 + $row;
+                        for r in 0..R {
+                            let xv = _mm256_set1_epi32(*x.dup.get_unchecked(r * k + kx));
+                            acc[r][$half * 2 + ($row & 1)] = _mm256_dpbusd_avx_epi32(acc[r][$half * 2 + ($row & 1)], pr, xv);
                         }
-                    }
+                    }};
                 }
+                macro_rules! rows {
+                    ($($row:literal)*) => { $( hrow!($row, 0); hrow!($row, 1); )* };
+                }
+                rows!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15);
             }
             for r in 0..R {
                 let f = _mm256_set1_ps(c1 * x.sc[r * nb + b]);
