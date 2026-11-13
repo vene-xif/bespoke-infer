@@ -78,6 +78,7 @@ const GDNC_SB: usize = 2048;
 impl PrefillKernels {
     pub fn load(ctx: &Arc<cudarc::driver::CudaContext>) -> Result<PrefillKernels> {
         let m = ctx.load_module(Ptx::from_binary(crate::cubins::PREFILL.to_vec()))?;
+        crate::flashnext::rope_yarn_set(&m, &ctx.default_stream())?;
         let f = |n: &str| m.load_function(n);
         let gdn = f("gdn_seq")?;
         // The GDN scan keeps a 128 x 128 f32 state (64 KiB) in shared memory.

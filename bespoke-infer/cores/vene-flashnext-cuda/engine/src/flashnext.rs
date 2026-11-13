@@ -786,6 +786,14 @@ pub(crate) struct KvStream {
     pub(crate) host_raw: *mut u8,
     pub(crate) dev_raw: u64,
     pub(crate) cells: usize,
+    /// Cells of the host copy page-locked so far (pinned on demand as the context grows, `kv_host_ensure`): the rest
+    /// of the reservation holds no physical memory, so a 512k context costs no RAM until it is used.
+    pub(crate) reg_cells: usize,
+    /// Registered ranges (pointer) to unregister on drop; empty when the copy was pinned whole (fallback).
+    pub(crate) regs: Vec<*mut u8>,
+    /// Bytes per cell of the K (= V) and raw-key arrays, and the reservation sizes.
+    pub(crate) kv_cell: usize,
+    pub(crate) raw_cell: usize,
     pub(crate) map: CudaSlice<i32>,
     pub(crate) n_blocks: usize,
     pub(crate) n_slots: usize,
@@ -798,23 +806,129 @@ pub(crate) struct KvStream {
 impl Drop for KvStream {
     fn drop(&mut self) {
         unsafe {
-            cudarc::driver::sys::cuMemFreeHost(self.host_k as *mut _);
-            cudarc::driver::sys::cuMemFreeHost(self.host_v as *mut _);
-            cudarc::driver::sys::cuMemFreeHost(self.host_raw as *mut _);
+            for &p in &self.regs {
+                cudarc::driver::sys::cuMemHostUnregister(p as *mut _);
+            }
+            for (p, per) in [(self.host_k, self.kv_cell), (self.host_v, self.kv_cell), (self.host_raw, self.raw_cell)] {
+                std::alloc::dealloc(p, kv_layout(self.cells * per));
+            }
         }
     }
 }
 
-/// Pinned, device-mapped host memory (zero-filled): (host pointer, device pointer).
-fn kv_host_alloc(bytes: usize) -> Result<(*mut u8, u64)> {
+/// RoPE scaling constants for the kernels' `g_rope` (Strata's --rope-scaling / --rope-scale / --yarn-* knobs, ggml
+/// rope_yarn): BESPOKE_ROPE_SCALING=yarn|none, BESPOKE_ROPE_SCALE (factor, default 2), BESPOKE_YARN_ORIG_CTX (default
+/// 262,144, the model's native context), BESPOKE_YARN_EXT_FACTOR (default 1), BESPOKE_YARN_ATTN_FACTOR (1),
+/// BESPOKE_YARN_BETA_FAST / _SLOW (32 / 1). Layout of `struct RopeYarn`: i32 on, then six f32.
+pub(crate) fn rope_yarn_bytes() -> Result<Vec<u8>> {
+    let f = |k: &str, d: f32| -> Result<f32> {
+        match std::env::var(k) {
+            Ok(v) => v.parse::<f32>().map_err(|_| anyhow!("{k}={v}: not a number")),
+            Err(_) => Ok(d),
+        }
+    };
+    let on = match std::env::var("BESPOKE_ROPE_SCALING").as_deref() {
+        Ok("yarn") => true,
+        Ok("none") | Err(_) => false,
+        Ok(v) => anyhow::bail!("BESPOKE_ROPE_SCALING={v}: yarn or none"),
+    };
+    let factor = f("BESPOKE_ROPE_SCALE", 2.0)?;
+    let (ext, attn, bf, bs, orig) = (f("BESPOKE_YARN_EXT_FACTOR", 1.0)?, f("BESPOKE_YARN_ATTN_FACTOR", 1.0)?,
+        f("BESPOKE_YARN_BETA_FAST", 32.0)?, f("BESPOKE_YARN_BETA_SLOW", 1.0)?, f("BESPOKE_YARN_ORIG_CTX", 262144.0)?);
+    if on {
+        ensure!(factor.is_finite() && factor >= 1.0 && ext >= 0.0 && attn > 0.0 && bf > 0.0 && bs > 0.0 && orig >= 1.0,
+            "invalid YaRN knobs (factor >= 1, ext >= 0, attn > 0, betas > 0, orig ctx >= 1)");
+    }
+    let mut b = Vec::with_capacity(28);
+    b.extend((on as i32).to_le_bytes());
+    for x in [1.0 / factor, ext, attn, bf, bs, orig] {
+        b.extend(x.to_le_bytes());
+    }
+    Ok(b)
+}
+
+/// Write the RoPE scaling constants into a loaded kernel module (before any graph is captured).
+pub(crate) fn rope_yarn_set(m: &Arc<cudarc::driver::CudaModule>, s: &Arc<cudarc::driver::CudaStream>) -> Result<()> {
+    let b = rope_yarn_bytes()?;
+    let mut g = m.get_global("g_rope", s)?;
+    ensure!(g.len() == b.len(), "g_rope is {} bytes, expected {}", g.len(), b.len());
+    s.memcpy_htod(&b, &mut g)?;
+    s.synchronize()?;
+    Ok(())
+}
+
+fn kv_layout(bytes: usize) -> std::alloc::Layout {
+    std::alloc::Layout::from_size_align(bytes.max(1), 2 << 20).unwrap()
+}
+
+/// Reserve (not touch) host memory for a KV host copy: a large allocation maps fresh anonymous pages, which hold no
+/// physical memory until written or page-locked.
+fn kv_reserve(bytes: usize) -> Result<*mut u8> {
+    let p = unsafe { std::alloc::alloc(kv_layout(bytes)) };
+    ensure!(!p.is_null(), "KV host copy: cannot reserve {} MiB", bytes >> 20);
+    Ok(p)
+}
+
+/// Page-lock and device-map `len` bytes at `p`; returns the device pointer.
+fn kv_register(p: *mut u8, len: usize) -> Result<u64> {
     use cudarc::driver::sys;
-    let mut p: *mut std::ffi::c_void = std::ptr::null_mut();
-    let r = unsafe { sys::cuMemHostAlloc(&mut p, bytes, sys::CU_MEMHOSTALLOC_DEVICEMAP | sys::CU_MEMHOSTALLOC_PORTABLE) };
-    ensure!(r == sys::CUresult::CUDA_SUCCESS, "KV host copy ({} MiB): cuMemHostAlloc {r:?}", bytes >> 20);
+    let r = unsafe { sys::cuMemHostRegister_v2(p as *mut _, len, sys::CU_MEMHOSTREGISTER_DEVICEMAP | sys::CU_MEMHOSTREGISTER_PORTABLE) };
+    ensure!(r == sys::CUresult::CUDA_SUCCESS, "KV host copy: cuMemHostRegister ({} MiB) {r:?}", len >> 20);
     let mut d: sys::CUdeviceptr = 0;
-    let r = unsafe { sys::cuMemHostGetDevicePointer_v2(&mut d, p, 0) };
+    let r = unsafe { sys::cuMemHostGetDevicePointer_v2(&mut d, p as *mut _, 0) };
     ensure!(r == sys::CUresult::CUDA_SUCCESS, "KV host copy: cuMemHostGetDevicePointer {r:?}");
-    Ok((p as *mut u8, d))
+    Ok(d)
+}
+
+impl KvStream {
+    /// A host copy of `cells` cells: reserved whole, page-locked for the first `first` cells. On-demand pinning needs
+    /// the device address of registered memory to equal its host address (UVA, the usual Linux case), so one
+    /// contiguous range keeps working as later chunks are registered; otherwise the whole copy is pinned now.
+    fn reserve(cells: usize, first: usize, kv_cell: usize, raw_cell: usize, map: CudaSlice<i32>, n_blocks: usize, n_slots: usize) -> Result<KvStream> {
+        let (host_k, host_v, host_raw) = (kv_reserve(cells * kv_cell)?, kv_reserve(cells * kv_cell)?, kv_reserve(cells * raw_cell)?);
+        let mut kv = KvStream {
+            host_k, host_v, host_raw, dev_k: 0, dev_v: 0, dev_raw: 0, cells, reg_cells: 0, regs: vec![], kv_cell, raw_cell,
+            map, n_blocks, n_slots, pf_in: 0, pf_out: 0, pf_passes: 0,
+        };
+        let on_demand = std::env::var("BESPOKE_KV_PIN_ALL").is_err();
+        let d = kv_register(host_k, first.min(cells) * kv_cell)?;
+        kv.regs.push(host_k);
+        if on_demand && d == host_k as u64 {
+            kv.dev_k = d;
+            kv.dev_v = kv_register(host_v, first.min(cells) * kv_cell)?;
+            kv.regs.push(host_v);
+            kv.dev_raw = kv_register(host_raw, first.min(cells) * raw_cell)?;
+            kv.regs.push(host_raw);
+            ensure!(kv.dev_v == host_v as u64 && kv.dev_raw == host_raw as u64, "KV host copy: device addresses differ");
+            kv.reg_cells = first.min(cells);
+        } else {
+            unsafe { cudarc::driver::sys::cuMemHostUnregister(host_k as *mut _) };
+            kv.regs.clear();
+            kv.dev_k = kv_register(host_k, cells * kv_cell)?;
+            kv.dev_v = kv_register(host_v, cells * kv_cell)?;
+            kv.dev_raw = kv_register(host_raw, cells * raw_cell)?;
+            kv.regs = vec![host_k, host_v, host_raw];
+            kv.reg_cells = cells;
+        }
+        Ok(kv)
+    }
+
+    /// Page-lock the host copy up to `need` cells (chunks of at least 64k cells, doubling; whole pages).
+    fn ensure_pinned(&mut self, need: usize) -> Result<()> {
+        if need <= self.reg_cells {
+            return Ok(());
+        }
+        let to = need.max(self.reg_cells * 2).div_ceil(65536).saturating_mul(65536).min(self.cells);
+        let from = self.reg_cells;
+        for (base, per) in [(self.host_k, self.kv_cell), (self.host_v, self.kv_cell), (self.host_raw, self.raw_cell)] {
+            let p = unsafe { base.add(from * per) };
+            let d = kv_register(p, (to - from) * per)?;
+            ensure!(d == p as u64, "KV host copy: device address differs for a later chunk");
+            self.regs.push(p);
+        }
+        self.reg_cells = to;
+        Ok(())
+    }
 }
 
 /// MTP layer on (BESPOKE_MTP=1 and the checkpoint has one): it becomes layer index `num_hidden_layers`.
@@ -1086,6 +1200,12 @@ impl<'a> Engine<'a> {
     /// Grow the attention KV / indexer-key buffers to hold `need` positions (doubling, capped at max_ctx): elastic
     /// expert slots are released first, contents copied, captured graphs dropped (they hold the old pointers).
     pub fn ensure_kv(&mut self, need: usize) -> Result<()> {
+        // KV streaming: the host copy is page-locked on demand (a verify window's margin included).
+        for st in &mut self.layers {
+            if let Some(kv) = st.kvs.as_mut() {
+                kv.ensure_pinned((need + 4096).min(kv.cells))?;
+            }
+        }
         if need <= self.kv_cap {
             return Ok(());
         }
@@ -1678,6 +1798,11 @@ impl<'a> Engine<'a> {
             bespoke_cpu::pin_current_thread(c);
         }
         let module = gpu.ctx.load_module(Ptx::from_binary(cubins::FLASHNEXT.to_vec()))?;
+        rope_yarn_set(&module, &gpu.stream)?;
+        if std::env::var("BESPOKE_ROPE_SCALING").as_deref() == Ok("yarn") {
+            eprintln!("rope: YaRN ×{} (orig ctx {}), static (every position)",
+                std::env::var("BESPOKE_ROPE_SCALE").unwrap_or("2".into()), std::env::var("BESPOKE_YARN_ORIG_CTX").unwrap_or("262144".into()));
+        }
         let f = |n: &str| module.load_function(n);
         let k = Kernels {
             gemv_rows: f("gemv_rows_v")?,
@@ -1880,26 +2005,10 @@ impl<'a> Engine<'a> {
             let max_ctx = kv_cap;
             let kv = if kv_stream { kv_slots * KVP * kvp } else { max_ctx * kvp };
             let kvs = if attn && kv_stream {
-                let bytes = kv_cells * kvp * 2;
-                let (host_k, dev_k) = kv_host_alloc(bytes)?;
-                let (host_v, dev_v) = kv_host_alloc(bytes)?;
-                let (host_raw, dev_raw) = kv_host_alloc(kv_cells * cfg.indexer_head_dim * 4)?;
                 let n_blocks = kv_cells / KVP;
-                Some(KvStream {
-                    host_k,
-                    host_v,
-                    dev_k,
-                    dev_v,
-                    host_raw,
-                    dev_raw,
-                    cells: kv_cells,
-                    map: s.alloc_zeros::<i32>(KV_CTL + n_blocks + 5 * kv_slots)?,
-                    n_blocks,
-                    n_slots: kv_slots,
-                    pf_in: 0,
-                    pf_out: 0,
-                    pf_passes: 0,
-                })
+                let map = s.alloc_zeros::<i32>(KV_CTL + n_blocks + 5 * kv_slots)?;
+                // Pinned on demand from the first 64k cells (or kv_cap); grown by ensure_kv.
+                Some(KvStream::reserve(kv_cells, kv_cap.max(65536), kvp * 2, cfg.indexer_head_dim * 4, map, n_blocks, kv_slots)?)
             } else {
                 None
             };
@@ -1928,7 +2037,7 @@ impl<'a> Engine<'a> {
             let n = layers.iter().filter(|st| st.kvs.is_some()).count();
             let page = KVP * kvp * 2 * 2;
             eprintln!(
-                "[kv] streaming {n} attention layers: {} cells resident each ({} pages, {:.0} MiB VRAM in all), host copy {} cells ({:.2} GiB pinned in all, incl. indexer raw keys)",
+                "[kv] streaming {n} attention layers: {} cells resident each ({} pages, {:.0} MiB VRAM in all), host copy {} cells ({:.2} GiB reserved in all, incl. indexer raw keys; pinned as the context grows)",
                 kv_slots * KVP,
                 kv_slots,
                 (n * kv_slots * page) as f64 / 1048576.0,
@@ -3464,8 +3573,9 @@ impl<'a> Engine<'a> {
         if tot[2] + tot[6] + tot[7] == 0 {
             return Ok(None);
         }
+        let pinned: usize = self.layers.iter().filter_map(|st| st.kvs.as_ref()).map(|kv| kv.reg_cells * (2 * kv.kv_cell + kv.raw_cell)).sum();
         Ok(Some(format!(
-            "[kv] decode: {} resolves, {} page lookups, {} misses (hit {:.2} %, {:.1} per resolve, max {} in one), {:.1} MB copied from RAM, {} evictions, overflow {}; prefill: {:.1} MB staged in ({:.1} ms blocking + {:.1} ms prefetched on the copy stream, {:.1} ms of it waited for), {:.1} MB published ({:.1} ms), {} slot refreshes{}",
+            "[kv] decode: {} resolves, {} page lookups, {} misses (hit {:.2} %, {:.1} per resolve, max {} in one), {:.1} MB copied from RAM, {} evictions, overflow {}; prefill: {:.1} MB staged in ({:.1} ms blocking + {:.1} ms prefetched on the copy stream, {:.1} ms of it waited for), {:.1} MB published ({:.1} ms), {} slot refreshes; host copy pinned {:.2} GiB{}",
             tot[2],
             tot[1],
             tot[0],
@@ -3482,6 +3592,7 @@ impl<'a> Engine<'a> {
             tot[7] as f64 / 1e6,
             pub_ms,
             tot[4],
+            pinned as f64 / (1u64 << 30) as f64,
             lines
         )))
     }

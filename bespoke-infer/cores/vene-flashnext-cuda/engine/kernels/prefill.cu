@@ -6,6 +6,31 @@
 #include <mma.h>
 #include <stdint.h>
 #include <float.h>
+
+// RoPE scaling (YaRN; ggml rope_yarn as in Strata's include/strata/kernels/rope_scaling.hpp): process constants set
+// once at load, before any graph capture (Engine / PrefillKernels write g_rope). on == 0: the trained angles, exactly
+// the code before scaling existed. `ang` = the site's trained angle (pos * inv_freq of pair i), rot = rotated dims.
+struct RopeYarn { int on; float freq_scale, ext_factor, attn_factor, beta_fast, beta_slow, orig_ctx; };
+__constant__ RopeYarn g_rope;
+__device__ __forceinline__ void rope_sc(double ang, int i, int rot, float theta, float& sn, float& cs)
+{
+    if (!g_rope.on) { sn = (float) sin(ang); cs = (float) cos(ang); return; }
+    double a = (double) g_rope.freq_scale * ang, m = g_rope.attn_factor;
+    if (g_rope.ext_factor != 0.f)
+    {
+        // Correction window in pair indices (ggml_rope_yarn_corr_dims): pairs below lo keep the trained angle, above hi
+        // interpolate, the ramp blends; the magnitude correction 1 + 0.1 ln(1 / freq_scale) rides on the correction.
+        const double lb = 2.0 * log((double) theta), pi2 = 6.283185307179586;
+        const double lo = fmax(floor(rot * log((double) g_rope.orig_ctx / ((double) g_rope.beta_fast * pi2)) / lb), 0.0);
+        const double hi = fmin(ceil(rot * log((double) g_rope.orig_ctx / ((double) g_rope.beta_slow * pi2)) / lb), (double) (rot - 1));
+        const double y = ((double) i - lo) / fmax(0.001, hi - lo);
+        const double ramp = (1.0 - fmin(fmax(y, 0.0), 1.0)) * g_rope.ext_factor;
+        a = a * (1.0 - ramp) + ang * ramp;
+        m *= 1.0 + 0.1 * log(1.0 / (double) g_rope.freq_scale);
+    }
+    sn = (float) (sin(a) * m);
+    cs = (float) (cos(a) * m);
+}
 using namespace nvcuda;
 
 __device__ __forceinline__ float sigm(float x) { return 1.f / (1.f + expf(-x)); }
@@ -373,8 +398,7 @@ extern "C" __global__ void rope_cs_rows(float* __restrict__ cs, int T, int p0, i
     if (idx >= T * half_r) return;
     int t = idx / half_r, i = idx % half_r, pos = p0 + t;
     double ang = pos / pow((double) theta, (double) (2 * i) / rot);
-    cs[idx * 2] = (float) cos(ang);
-    cs[idx * 2 + 1] = (float) sin(ang);
+    rope_sc(ang, i, rot, theta, cs[idx * 2 + 1], cs[idx * 2]);
 }
 
 // Per token row t (position p0 + t): q / gate / k / v prep exactly as attn_prep. grid (nh + nkv, T), hd threads.
@@ -408,7 +432,7 @@ extern "C" __global__ void attn_prep_rows(const float* __restrict__ q_raw, const
         else
         {
             double ang = pos / pow((double) theta, (double) (2 * i) / rot);
-            sn = (float) sin(ang); cs = (float) cos(ang);
+            rope_sc(ang, i, rot, theta, sn, cs);
         }
         x = d < half_r ? s[d] * cs - s[d + half_r] * sn : s[d] * cs + s[d - half_r] * sn;
     }
@@ -498,7 +522,8 @@ extern "C" __global__ void qsa_rows(const float* __restrict__ qk_raw, float* __r
         {
             int i = d < half_r ? d : d - half_r;
             double ang = pos / pow((double) theta, (double) (2 * i) / rot);
-            float sn = (float) sin(ang), cs = (float) cos(ang);
+            float sn, cs;
+            rope_sc(ang, i, rot, theta, sn, cs);
             v = d < half_r ? tmp[d] * cs - tmp[d + half_r] * sn : tmp[d] * cs + tmp[d - half_r] * sn;
         }
         iq[(size_t) t * ih * ihd + hh * ihd + d] = v;
@@ -528,7 +553,8 @@ extern "C" __global__ void qsa_blocks(const float* __restrict__ raw_keys, float*
     {
         int i = d < half_r ? d : d - half_r;
         double ang = (b * ratio) / pow((double) theta, (double) (2 * i) / rot);
-        float sn = (float) sin(ang), cs = (float) cos(ang);
+        float sn, cs;
+        rope_sc(ang, i, rot, theta, sn, cs);
         v = d < half_r ? tmp[d] * cs - tmp[d + half_r] * sn : tmp[d] * cs + tmp[d - half_r] * sn;
     }
     block_keys[(size_t) b * ihd + d] = v;
