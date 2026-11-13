@@ -1378,3 +1378,12 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   (off); prompt time sum 174.3 / 172.9 vs 174.6 / 174.3 s. Neutral: with staged-only admission (L-092) and the
   pass sizes here the prompt empties too little of the cache to matter. Depth-sweep decode is now ~64 t/s
   aggregate (1112d: ~55).
+
+## L-094 · Prefill EXL3 GEMMs: activation fragments by ldmatrix.x4 — ADOPTED
+- **Why (ncu `exl3_gemm2_sw`, after L-081 / L-087):** long-scoreboard stalls now minor; the top stalls are wait and
+  short scoreboard (shared-memory loads), with 3 blocks an SM (theoretical occupancy 25 %, 2.69 active / 0.57
+  eligible warps a scheduler); tensor pipe active 42 %, issue slots busy 43 %. The B fragments were 16 LDS.32 per
+  k-tile per warp.
+- **What:** one ldmatrix.m8n8.x4 delivers two token groups' b0 / b1 (4 LDSM per k-tile). Same values, same mma order.
+- **Result (`sim/ldsm`, nsys, gpu-forward --prefill code_4097 + natural_4097):** logits bit-identical; exl3_gemm2_sw
+  1,059 → 988 ms (−6.7 %), grouped_gu 568 → 506 (−11 %), grouped 290 → 266 (−8 %); all kernels 3,960 → 3,757 ms.
