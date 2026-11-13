@@ -9,6 +9,7 @@ Points (prompts from the W1 / W5 material, so both engines see identical text):
   turn512 + the reply and a ~512-token user turn, max_tokens 1    cached follow-up prefill (W3-like)
   pf32k   W5 code-1 at 32k, max_tokens 1                          prefill, cold, deep
   dec32k  the same, max_tokens 512                                decode at 32k
+  pf64k   W5 code-1 at 64k, max_tokens 1                          prefill at depth (resumes the 32k prompt's 16k checkpoint)
 A warm-up request (W1's) runs first, unprofiled.
 """
 import json, os, subprocess, sys, time, urllib.request
@@ -42,6 +43,7 @@ def main():
     w1 = [{"role": "user", "content": "Read this code carefully:\n" + text[1800000:1828800]}]
     w5 = json.load(open("/mnt/chonker/projects/backends-ab/w5-prompts-rafid-clean.json"))
     w5c = next(c for c in w5["cases"] if c["name"] == "code-1")["depths"]["32k"]["messages"]
+    w5c64 = next(c for c in w5["cases"] if c["name"] == "code-1")["depths"]["64k"]["messages"]
     post(url, [{"role": "user", "content": "Read this code carefully:\n" + text[1700000:1728800]}], 512)
     state = {}
 
@@ -49,7 +51,7 @@ def main():
         return w1 + [{"role": "assistant", "content": state["reply"]},
                      {"role": "user", "content": "Now also read this:\n" + text[2400000:2401800]}]
     points = [("pf8k", lambda: w1, 1), ("dec8k", lambda: w1, 512), ("turn512", turn, 1),
-              ("pf32k", lambda: w5c, 1), ("dec32k", lambda: w5c, 512)]
+              ("pf32k", lambda: w5c, 1), ("dec32k", lambda: w5c, 512), ("pf64k", lambda: w5c64, 1)]
     res = {}
     last = max(i for i, (nm, _, _) in enumerate(points) if not only or nm in only)
     for name, msgs, n in points[:last + 1]:
