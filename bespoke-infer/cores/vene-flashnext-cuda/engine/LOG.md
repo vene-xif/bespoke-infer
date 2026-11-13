@@ -1387,3 +1387,12 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
 - **What:** one ldmatrix.m8n8.x4 delivers two token groups' b0 / b1 (4 LDSM per k-tile). Same values, same mma order.
 - **Result (`sim/ldsm`, nsys, gpu-forward --prefill code_4097 + natural_4097):** logits bit-identical; exl3_gemm2_sw
   1,059 → 988 ms (−6.7 %), grouped_gu 568 → 506 (−11 %), grouped 290 → 266 (−8 %); all kernels 3,960 → 3,757 ms.
+
+## L-095 / L-096 · Prefill EXL3 GEMMs with 8 warps a block (128 columns sharing one activation slab) — ADOPTED
+- **Why (ncu, L-094):** the staged-word dense kernel ran 3 blocks of 4 warps an SM (shared memory 26.6 KB a block),
+  its stalls short latencies (wait, short scoreboard) that more warps hide. 8 warps sharing the slab: 34.6 KB for 8
+  warps (16 warps an SM instead of 12); the grouped kernels (register prefetch) 18.4 KB for 8 warps.
+- **Result (nsys, gpu-forward --prefill code_4097 + natural_4097, logits bit-identical in every arm):** dense
+  exl3_gemm2_sw 988 → exl3_gemm2_sw8 741 ms (−25 %); grouped gate + up 500 → 477 (−4.7 %), grouped down 263 →
+  244 (−7 %); all kernels 3,757 → 3,438 ms. With L-094: 3,960 → 3,438 ms (−13 %) since this morning.
+  BESPOKE_PF_G2W8=0 / BESPOKE_PF_GRP8=0 restore the 4-warp kernels.

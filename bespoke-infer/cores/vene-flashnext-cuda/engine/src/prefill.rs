@@ -111,7 +111,7 @@ impl PrefillKernels {
             let w8 = sw && std::env::var("BESPOKE_PF_G2W8").as_deref() != Ok("0");
             let g2name = if w8 { "exl3_gemm2_sw8" } else if sw { "exl3_gemm2_sw" } else { g2name };
             let hx = if g2name == "exl3_gemm2h" { "h" } else if sw && swv.as_deref() == Some("all") { "_sw" } else { "" };
-            let grp8 = hx.is_empty() && std::env::var("BESPOKE_PF_GRP8").as_deref() == Ok("1");
+            let grp8 = hx.is_empty() && std::env::var("BESPOKE_PF_GRP8").as_deref() != Ok("0");
             let hx = if grp8 { "8" } else { hx };
             (Some(fm.load_function(g2name)?), Some(fm.load_function(&format!("exl3_gemm2_grouped{hx}"))?),
              Some(fm.load_function(&format!("exl3_gemm2_grouped_gu{hx}"))?), Some(fm.load_function("dense_gemm3")?), grp8)

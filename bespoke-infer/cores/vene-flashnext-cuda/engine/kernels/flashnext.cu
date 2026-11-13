@@ -4306,7 +4306,7 @@ extern "C" __global__ void exl3_gemm2_grouped_guh(const Exl3Desc* __restrict__ d
     }
 }
 
-// exl3_gemm2_sw with 8 warps (128 output columns) per block sharing one activation slab (BESPOKE_PF_G2W8=1, L-095):
+// exl3_gemm2_sw with 8 warps (128 output columns) per block sharing one activation slab (default; BESPOKE_PF_G2W8=0 off, L-095):
 // 34.6 KB of shared memory for 8 warps instead of 26.6 KB for 4 (16 warps an SM instead of 12). grid (n/128, T/64).
 extern "C" __global__ void __launch_bounds__(256) exl3_gemm2_sw8(const Exl3Desc* __restrict__ desc, const half* __restrict__ xr, float* __restrict__ y, int T)
 {
@@ -4324,7 +4324,7 @@ extern "C" __global__ void __launch_bounds__(256) exl3_gemm2_sw8(const Exl3Desc*
     }
 }
 
-// Grouped expert GEMMs with 8 warps (128 output columns) per block sharing the activation slab (BESPOKE_PF_GRP8=1,
+// Grouped expert GEMMs with 8 warps (128 output columns) per block sharing the activation slab (default; BESPOKE_PF_GRP8=0 off,
 // L-096): grid (N/128, n_work) / (2 * N/128, n_work) for gate + up.
 extern "C" __global__ void __launch_bounds__(256) exl3_gemm2_grouped8(const Exl3Desc* __restrict__ descs, const WorkG* __restrict__ work,
                                                                      const half* __restrict__ xr, float* __restrict__ y)
