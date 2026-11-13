@@ -1345,3 +1345,19 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   more: CPU-computed misses were admitted into the cache by HtoD copies on the main stream (17–41 per round, ~2 MB
   each) and the churn raised misses per round from ~50 to 78–137 (BESPOKE_STAGE_STATS). Strata does not upload what
   its CPU computes. Testing BESPOKE_ADMIT_STAGED=1 with the CPU shares.
+- **L-090 result (2026-11-13, sampled shell A/B `sim/cpuw`, W1 4 × 2000 + W2 6, ×2):** GPU only W1 64.4 / 68.3,
+  W2 68.3 / 68.7; staged-only admission (L-092) 67.9 / 69.9, 68.8 / 70.9; + CPU 30 % of misses 65.5 / 65.8,
+  66.7 / 66.8; 50 % 57.2 / 57.7, 60.1 / 57.9. The CPU share still loses ~5 % against staged-only admission. Read: a
+  layer's 2–3 staged copies run in parallel and are partly latency-bound (2 blocks an expert), so moving one expert
+  to the CPU barely shortens the GPU's phase-1 wait, while the CPU's answer (120–140 µs at 1 row, more with rows)
+  arrives after the copies would have. Kept opt-in (correct: forced CPU in plain and verify gives identical output;
+  quality within noise). Reopen: copies made bandwidth-bound (then fewer copies = shorter wait), or a CPU fast enough
+  to take a layer's every miss.
+
+## L-092 · Staged-only expert admission (BESPOKE_ADMIT_STAGED=1) — ADOPTED (VENE config)
+- **Why (N.5a counters):** besides the D2D admissions from staging slots, misses that were not staged (staging
+  overflow; the CPU tier's) were admitted by HtoD copies on the main stream (~2 MB each, ~100 µs of PCIe), and
+  admissions churn the cache.
+- **Result:** greedy k4p7 (5 cases × 2): 13.53 vs 13.67 ms/token (drafting 2.7 vs 3.5 ms per round); sampled shell
+  W1 67.9 / 69.9 vs 64.4 / 68.3 t/s (+3.8 %), W2 median 68.8 / 70.9 vs 68.3 / 68.7 (+2 %). Output unchanged in kind
+  (residency only).

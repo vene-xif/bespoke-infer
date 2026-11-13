@@ -28,3 +28,6 @@ BESPOKE_PCACHE_RAM_MB = "8192"
 # Draft head: int4 rows of Strata's 106k-token frequency subset (146 MiB; cuda LOG L-086: greedy -2.1 % per token,
 # sampled W1 / W2 neutral to +2 %). Made by `vene-flashnext-cuda make-draft-head --bits 4`.
 BESPOKE_MTP_DHEAD = "/mnt/barbara/bespoke/draft-head/strata-106k-q4.bdh"
+# Admit into the expert cache only experts staged this step (device-to-device); no host-to-device admissions on the
+# main stream (cuda LOG L-092: sampled W1 +3.8 %, W2 +2 %).
+BESPOKE_ADMIT_STAGED = "1"
