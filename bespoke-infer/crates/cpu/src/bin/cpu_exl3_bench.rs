@@ -32,7 +32,27 @@ fn main() {
     };
     let ones_h: Vec<f16> = (0..h).map(|_| f16::from_f32(1.0)).collect();
     let ones_f: Vec<f16> = (0..f).map(|_| f16::from_f32(1.0)).collect();
-    let data: Vec<[Vec<u16>; 3]> = (0..n_exp).map(|_| [rnd(tiles(h, f)), rnd(tiles(h, f)), rnd(tiles(f, h))]).collect();
+    // BESPOKE_BENCH_HUGE=1: the expert data on 2 MB pages (MADV_HUGEPAGE; THP is madvise-only here, so the default
+    // is 4 KB pages, like the engine's cuMemHostAlloc store).
+    let huge = std::env::var("BESPOKE_BENCH_HUGE").is_ok();
+    let mut alloc = |n: usize| -> Vec<u16> {
+        let v = rnd(n);
+        if !huge {
+            return v;
+        }
+        unsafe {
+            let bytes = n * 2;
+            let bytes = (bytes + (2 << 20) - 1) & !((2 << 20) - 1);
+            let p = libc::mmap(std::ptr::null_mut(), bytes + (2 << 20), libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0);
+            assert!(p != libc::MAP_FAILED);
+            let p = ((p as usize + (2 << 20) - 1) & !((2 << 20) - 1)) as *mut libc::c_void;
+            libc::madvise(p, bytes, libc::MADV_HUGEPAGE);
+            std::ptr::copy_nonoverlapping(v.as_ptr(), p as *mut u16, n);
+            Vec::from_raw_parts(p as *mut u16, n, n) // leaked on purpose (never freed by the bench)
+        }
+    };
+    let data: Vec<[Vec<u16>; 3]> = (0..n_exp).map(|_| [alloc(tiles(h, f)), alloc(tiles(h, f)), alloc(tiles(f, h))]).collect();
+    let data = std::mem::ManuallyDrop::new(data);
     let experts: Vec<Exl3Expert> = data
         .iter()
         .map(|d| Exl3Expert {
