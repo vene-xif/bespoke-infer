@@ -4008,13 +4008,26 @@ __device__ __forceinline__ void gemm2_body(const Exl3Desc& d, const half* __rest
             half2 d45 = decode_mul1_2(win16<rel_bit(4, KA, HALF)>(D, E, F), win16<rel_bit(5, KA, HALF)>(D, E, F));
             half2 d67 = decode_mul1_2(win16<rel_bit(6, KA, HALF)>(D, E, F), win16<rel_bit(7, KA, HALF)>(D, E, F));
             uint32_t a0 = h2u(d01), a1 = h2u(d45), a2 = h2u(d23), a3 = h2u(d67);
+            // B fragments of two token groups per ldmatrix.x4 (L-094: 4 LDSM instead of 16 LDS.32 per k-tile; the
+            // short-scoreboard / MIO stalls of the 3-blocks-an-SM staged-word kernel). Same values, same mma order.
+            const int lm_mi = lane >> 3, lm_r = lane & 7;
 #pragma unroll
-            for (int g = 0; g < GT2 / 8; ++g)
+            for (int gp = 0; gp < GT2 / 16; ++gp)
             {
-                const half* xs = &sX[buf * GT2 + g * 8 + gid][kk * 16];
-                uint32_t b0 = *(const uint32_t*) (xs + 2 * q), b1 = *(const uint32_t*) (xs + 8 + 2 * q);
-                if (H16) mma16816h(ch[g], a0, a1, a2, a3, b0, b1);
-                else mma16816(c[g], a0, a1, a2, a3, b0, b1);
+                uint32_t bb[4];
+                const uint32_t ad = (uint32_t) __cvta_generic_to_shared(&sX[buf * GT2 + (2 * gp + (lm_mi >> 1)) * 8 + lm_r][kk * 16 + (lm_mi & 1) * 8]);
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                             : "=r"(bb[0]), "=r"(bb[1]), "=r"(bb[2]), "=r"(bb[3]) : "r"(ad));
+                if (H16)
+                {
+                    mma16816h(ch[2 * gp], a0, a1, a2, a3, bb[0], bb[1]);
+                    mma16816h(ch[2 * gp + 1], a0, a1, a2, a3, bb[2], bb[3]);
+                }
+                else
+                {
+                    mma16816(c[2 * gp], a0, a1, a2, a3, bb[0], bb[1]);
+                    mma16816(c[2 * gp + 1], a0, a1, a2, a3, bb[2], bb[3]);
+                }
             }
         }
         if (H16)
