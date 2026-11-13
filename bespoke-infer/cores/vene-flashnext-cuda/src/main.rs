@@ -672,6 +672,10 @@ fn main() -> Result<()> {
                     plain.push(x);
                 }
                 let t_plain = t0.elapsed().as_secs_f64();
+                // KV streaming (Phase K): the prefill + plain decode counters.
+                if let Some(line) = eng.kv_stats()? {
+                    println!("  plain (with prefill) {line}");
+                }
                 let (ph1, pm1) = eng.cache_stats();
                 let hit_plain = (ph1 - ph0) as f64 / ((ph1 - ph0) + (pm1 - pm0)).max(1) as f64;
                 // Speculative greedy, from the same post-prefill state (BESPOKE_SPEC_REPREFILL=1: prefill again, with
@@ -779,6 +783,9 @@ fn main() -> Result<()> {
                         n_acc as f64 / n_draft.max(1) as f64
                     );
                     println!("  plain decode cache hit rate {:.1} %", 100.0 * hit_plain);
+                    if let Some(line) = eng.kv_stats()? {
+                        println!("  speculative {line}");
+                    }
                     println!("  per round: verify {:.1} ms, rollback + MTP fill {:.1} ms, drafting {:.1} ms ({:.1} ms per MTP call), n-gram rows {:.1} ms, host picks {:.1} ms; total {:.1} ms",
                              t_ver * 1e3 / rounds as f64, t_rb * 1e3 / rounds as f64, t_mtp * 1e3 / rounds as f64,
                              t_mtp * 1e3 / (rounds * k).max(1) as f64, t_rows * 1e3 / rounds as f64, t_pick * 1e3 / rounds as f64,

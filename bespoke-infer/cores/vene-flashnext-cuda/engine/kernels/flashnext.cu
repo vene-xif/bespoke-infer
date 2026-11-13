@@ -4,6 +4,8 @@
 #include <cuda_bf16.h>
 #include <stdint.h>
 #include <float.h>
+// KV streaming page: one indexer block of cells (Phase K; indexer_compress_ratio, checked on the host).
+#define KVP 4
 
 __device__ __forceinline__ float sigm(float x) { return 1.f / (1.f + expf(-x)); }
 __device__ __forceinline__ float silu_(float x) { return x * sigm(x); }
@@ -327,7 +329,8 @@ extern "C" __global__ void gdn_step(const float* __restrict__ conv, const float*
 __device__ __forceinline__ void attn_prep_body(const float* __restrict__ q_raw, const float* __restrict__ k_raw, const float* __restrict__ v_raw,
                                      const void* __restrict__ qn_w, const void* __restrict__ kn_w, int wtype,
                                      float* __restrict__ q, float* __restrict__ gate, half* __restrict__ kcache, half* __restrict__ vcache,
-                                     int nh, int nkv, int hd, int rot, const int* __restrict__ prm, float theta, float eps)
+                                     int nh, int nkv, int hd, int rot, const int* __restrict__ prm, float theta, float eps,
+                                     const int* __restrict__ kvpt, half* __restrict__ hk, half* __restrict__ hv)
 {
     extern __shared__ float sp[];
     const int pos = prm[0];
@@ -350,20 +353,39 @@ __device__ __forceinline__ void attn_prep_body(const float* __restrict__ q_raw, 
         x = d < half_r ? sp[d] * cs - sp[d + half_r] * sn : sp[d] * cs + sp[d - half_r] * sn;
     }
     if (is_q) { q[hh * hd + d] = x; gate[hh * hd + d] = q_raw[hh * 2 * hd + hd + d]; }
-    else { kcache[((size_t) pos * nkv + hh) * hd + d] = __float2half(x); vcache[((size_t) pos * nkv + hh) * hd + d] = __float2half(v_raw[hh * hd + d]); }
+    else
+    {
+        const half kx = __float2half(x), vx = __float2half(v_raw[hh * hd + d]);
+        size_t row = pos;
+        if (kvpt)
+        {
+            // KV streaming (Phase K): the host copy always (identity layout), the VRAM slot only if the block is resident.
+            const size_t hi = ((size_t) pos * nkv + hh) * hd + d;
+            hk[hi] = kx;
+            hv[hi] = vx;
+            const int sl = kvpt[pos / KVP];
+            if (sl < 0) return;
+            row = (size_t) sl * KVP + pos % KVP;
+        }
+        kcache[(row * nkv + hh) * hd + d] = kx;
+        vcache[(row * nkv + hh) * hd + d] = vx;
+    }
 }
-extern "C" __global__ void attn_prep(const float* __restrict__ q_raw, const float* __restrict__ k_raw, const float* __restrict__ v_raw, const void* __restrict__ qn_w, const void* __restrict__ kn_w, int wtype, float* __restrict__ q, float* __restrict__ gate, half* __restrict__ kcache, half* __restrict__ vcache, int nh, int nkv, int hd, int rot, const int* __restrict__ prm, float theta, float eps)
-{ attn_prep_body(q_raw, k_raw, v_raw, qn_w, kn_w, wtype, q, gate, kcache, vcache, nh, nkv, hd, rot, prm, theta, eps); }
+extern "C" __global__ void attn_prep(const float* __restrict__ q_raw, const float* __restrict__ k_raw, const float* __restrict__ v_raw, const void* __restrict__ qn_w, const void* __restrict__ kn_w, int wtype, float* __restrict__ q, float* __restrict__ gate, half* __restrict__ kcache, half* __restrict__ vcache, int nh, int nkv, int hd, int rot, const int* __restrict__ prm, float theta, float eps,
+                                     const int* __restrict__ kvpt, half* __restrict__ hk, half* __restrict__ hv)
+{ attn_prep_body(q_raw, k_raw, v_raw, qn_w, kn_w, wtype, q, gate, kcache, vcache, nh, nkv, hd, rot, prm, theta, eps, kvpt, hk, hv); }
 // Verify rows (cuda LOG L-083): the decode kernel once per row in one launch, row = the extra grid dimension; each
 // row's pointers offset by its stride, its scalars at prm + 8 * row. Same arithmetic per row as the decode kernel.
 extern "C" __global__ void attn_prep_r(const float* __restrict__ q_raw, const float* __restrict__ k_raw, const float* __restrict__ v_raw,
                                        const void* __restrict__ qn_w, const void* __restrict__ kn_w, int wtype,
                                        float* __restrict__ q, float* __restrict__ gate, half* __restrict__ kcache, half* __restrict__ vcache,
-                                       int nh, int nkv, int hd, int rot, const int* __restrict__ prm, float theta, float eps)
+                                       int nh, int nkv, int hd, int rot, const int* __restrict__ prm, float theta, float eps,
+                                       const int* __restrict__ kvpt, half* __restrict__ hk, half* __restrict__ hv)
 {
     int r = blockIdx.y;
     attn_prep_body(q_raw + (size_t) r * nh * 2 * hd, k_raw + (size_t) r * nkv * hd, v_raw + (size_t) r * nkv * hd, qn_w, kn_w, wtype,
-                   q + (size_t) r * nh * hd, gate + (size_t) r * nh * hd, kcache, vcache, nh, nkv, hd, rot, prm + 8 * r, theta, eps);
+                   q + (size_t) r * nh * hd, gate + (size_t) r * nh * hd, kcache, vcache, nh, nkv, hd, rot, prm + 8 * r, theta, eps,
+                   kvpt, hk, hv);
 }
 
 // Attention for one query over `n_sel` selected positions (sel == null: positions 0..n_sel-1). One block per q head,
@@ -5062,4 +5084,197 @@ extern "C" __global__ void __launch_bounds__(256) gemv_q4_rows(const uint8_t* __
             if (lane == 0 && r0 + r < out) y[r0 + r] = a;
         }
     }
+}
+
+
+// ------------------------------------------------------------------------------------------------ KV streaming (Phase K)
+// Strata's method (strata include/strata/kernels/kv_stream.hpp, src/kernels/cuda/kv_stream.cu). A streamed attention
+// layer keeps its AUTHORITATIVE K/V in pinned, device-mapped host memory, identity layout [cell][kv head][hd] f16.
+// VRAM holds `n_slots` pages of KVP cells (the layer's kcache / vcache become the slot pools, same row layout), and
+// pt[block] is the slot holding that block, or -1. After the selection and before the attention, kv_resolve makes
+// every selected block resident: hits get this call's epoch and their clock reference bit, a missing block is claimed
+// once (-1 -> -2), victims come from a CLOCK sweep that never takes a slot this call uses, the table is re-pointed,
+// and kv_copy pulls the missed blocks from the host copy (zero-copy over PCIe). Appends (attn_prep) write the host
+// copy always and the slot only if resident, so nothing goes stale.
+// Ours on top: kv_resolve also writes each row's selection remapped to physical rows (slot * KVP + cell % KVP), so the
+// decode attention kernels read it as an ordinary selection, unchanged (same values, same order: bit-identical).
+// One int buffer per layer: [ctl 32][pt n_blocks][slot_block n_slots][stamp][ref][miss_block][miss_slot].
+// ctl: [0] epoch [1] clock hand [2] blocks placed this call [3] overflow count [4] max placed in one call;
+// u64 at ints 8 misses, 10 lookups, 12 calls, 14 evictions, 16 prefill slot refreshes.
+#define KV_RT 1024
+#define KV_CTL 32
+__device__ __forceinline__ int kv_block_scan(int v, int* warp_sums, int& total)
+{
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    int x = v;
+    for (int o = 1; o < 32; o <<= 1) { const int y = __shfl_up_sync(0xffffffffu, x, o); if (lane >= o) x += y; }
+    if (lane == 31) warp_sums[w] = x;
+    __syncthreads();
+    if (w == 0)
+    {
+        int t = warp_sums[lane];
+        for (int o = 1; o < 32; o <<= 1) { const int y = __shfl_up_sync(0xffffffffu, t, o); if (lane >= o) t += y; }
+        warp_sums[lane] = t;
+    }
+    __syncthreads();
+    total = warp_sums[31];
+    const int excl = x - v + (w > 0 ? warp_sums[w - 1] : 0);
+    __syncthreads();
+    return excl;
+}
+
+// sel: nrows rows of positions at stride sel_stride (null: positions 0 .. n-1, the dense branch); row r's count at
+// prm[8 * r + 2]. sel_out: the same rows remapped to physical slot rows. One block of KV_RT threads; n_slots >= KV_RT.
+extern "C" __global__ void __launch_bounds__(KV_RT) kv_resolve(int* __restrict__ map, int n_blocks, int n_slots,
+    const int* __restrict__ sel, int sel_stride, const int* __restrict__ prm, int nrows, int* __restrict__ sel_out)
+{
+    int* ctl = map;
+    int* pt = map + KV_CTL;
+    int* slot_block = pt + n_blocks;
+    int* stamp = slot_block + n_slots;
+    int* ref = stamp + n_slots;
+    int* miss_block = ref + n_slots;
+    int* miss_slot = miss_block + n_slots;
+    __shared__ int s_nmiss, s_lookups, s_cut, s_evict, s_over;
+    __shared__ int warp_sums[32];
+    const int epoch = ctl[0] + 1;
+    if (threadIdx.x == 0) { s_nmiss = 0; s_lookups = 0; s_evict = 0; s_over = 0; }
+    __syncthreads();
+    // 1. hits take this epoch and their reference bit; a missing block is claimed exactly once (-1 -> -2)
+    int lookups = 0;
+    for (int r = 0; r < nrows; ++r)
+    {
+        const int n = prm[8 * r + 2];
+        const int* ids = sel ? sel + (size_t) r * sel_stride : nullptr;
+        for (int i = threadIdx.x; i < n; i += KV_RT)
+        {
+            const int b = (ids ? ids[i] : i) / KVP;
+            if (i > 0 && (ids ? ids[i - 1] : i - 1) / KVP == b) continue;   // one lookup per run of a block
+            ++lookups;
+            const int sl = pt[b];
+            if (sl >= 0) { stamp[sl] = epoch; ref[sl] = 1; }
+            else if (sl == -1 && atomicCAS(&pt[b], -1, -2) == -1)
+            {
+                const int k = atomicAdd(&s_nmiss, 1);
+                if (k < n_slots) miss_block[k] = b;
+                else { pt[b] = -1; atomicAdd(&s_over, 1); }
+            }
+        }
+    }
+    if (lookups > 0) atomicAdd(&s_lookups, lookups);
+    __syncthreads();
+    // 2. one victim per miss: a clock sweep from the hand; a slot this call uses (stamp == epoch) is never taken, a
+    //    referenced one loses its bit as the hand passes and is taken on the next pass.
+    const int need = min(s_nmiss, n_slots), n = n_slots;
+    int hand = ctl[1], got = 0;
+    for (int scanned = 0; got < need && scanned < 3 * n; scanned += KV_RT)
+    {
+        const int j = (int) (((long long) hand + threadIdx.x) % n);
+        const bool mine = stamp[j] == epoch;
+        const bool cand = !mine && (slot_block[j] < 0 || ref[j] == 0);
+        int total = 0;
+        const int rank = kv_block_scan(cand ? 1 : 0, warp_sums, total);
+        const int want = need - got;
+        if (threadIdx.x == 0) s_cut = KV_RT;
+        __syncthreads();
+        if (cand && rank == want - 1) s_cut = threadIdx.x + 1;
+        __syncthreads();
+        const int cut = s_cut;
+        if (cand && rank < want) { miss_slot[got + rank] = j; stamp[j] = epoch; }
+        else if (threadIdx.x < cut && !mine) ref[j] = 0;
+        got += total < want ? total : want;
+        hand = (int) (((long long) hand + cut) % n);
+        __syncthreads();
+    }
+    // 3. re-point the table; kv_copy fills the slots
+    const int placed = got < need ? got : need;
+    for (int k = threadIdx.x; k < need; k += KV_RT)
+    {
+        const int b = miss_block[k];
+        if (k >= placed) { pt[b] = -1; atomicAdd(&s_over, 1); continue; }
+        const int sl = miss_slot[k];
+        const int old = slot_block[sl];
+        if (old >= 0) { pt[old] = -1; atomicAdd(&s_evict, 1); }
+        slot_block[sl] = b;
+        stamp[sl] = epoch;
+        ref[sl] = 1;
+        pt[b] = sl;
+    }
+    __syncthreads();
+    // 4. (ours) the selections remapped to physical rows for the unchanged attention kernels
+    for (int r = 0; r < nrows; ++r)
+    {
+        const int nr = prm[8 * r + 2];
+        const int* ids = sel ? sel + (size_t) r * sel_stride : nullptr;
+        int* out = sel_out + (size_t) r * sel_stride;
+        for (int i = threadIdx.x; i < nr; i += KV_RT)
+        {
+            const int c = ids ? ids[i] : i;
+            const int sl = pt[c / KVP];
+            out[i] = (sl >= 0 ? sl : 0) * KVP + c % KVP;   // sl < 0 only on overflow (counted; never with a legal n_slots)
+        }
+    }
+    if (threadIdx.x == 0)
+    {
+        ctl[0] = epoch;
+        ctl[1] = hand;
+        ctl[2] = placed;
+        ctl[3] += s_over;
+        ctl[4] = max(ctl[4], placed);
+        unsigned long long* c = reinterpret_cast<unsigned long long*>(ctl + 8);
+        c[0] += (unsigned long long) placed;
+        c[1] += (unsigned long long) s_lookups;
+        c[2] += 1ull;
+        c[3] += (unsigned long long) s_evict;
+    }
+}
+
+// One block per missed block (grid-stride): its K and V pages from the host copy (device-mapped) into its slot.
+// blk = halves of one page (KVP * nkv * hd), a multiple of 8.
+extern "C" __global__ void kv_copy(const int* __restrict__ map, int n_blocks, int n_slots, const half* __restrict__ hk,
+                                   const half* __restrict__ hv, half* __restrict__ sk, half* __restrict__ sv, int blk)
+{
+    const int* miss_block = map + KV_CTL + n_blocks + 3 * n_slots;
+    const int* miss_slot = miss_block + n_slots;
+    const int need = map[2];
+    for (int k = blockIdx.x; k < need; k += gridDim.x)
+    {
+        const size_t b = miss_block[k], sl = miss_slot[k];
+        const uint4* ks = reinterpret_cast<const uint4*>(hk + b * blk);
+        const uint4* vs = reinterpret_cast<const uint4*>(hv + b * blk);
+        uint4* kd = reinterpret_cast<uint4*>(sk + sl * blk);
+        uint4* vd = reinterpret_cast<uint4*>(sv + sl * blk);
+        for (int i = threadIdx.x; i < blk / 8; i += blockDim.x) { kd[i] = ks[i]; vd[i] = vs[i]; }
+    }
+}
+
+// Nothing resident, counters zero (a new sequence). The host copy is not cleared: nothing reads a cell before this
+// sequence has written it (Strata layer.cpp, the same reasoning).
+extern "C" __global__ void kv_reset(int* __restrict__ map, int n_blocks, int n_slots)
+{
+    int* pt = map + KV_CTL;
+    int* slot_block = pt + n_blocks;
+    int* stamp = slot_block + n_slots;
+    int* ref = stamp + n_slots;
+    const long long i0 = (long long) blockIdx.x * blockDim.x + threadIdx.x, st = (long long) gridDim.x * blockDim.x;
+    for (long long i = i0; i < n_blocks; i += st) pt[i] = -1;
+    for (long long i = i0; i < n_slots; i += st) { slot_block[i] = -1; stamp[i] = -1; ref[i] = 0; }
+    if (i0 < KV_CTL) map[i0] = 0;
+}
+
+// Prefill publish (after a pass wrote its cells into the full-layer identity staging copy): every block of [b0, b1)
+// that is resident gets its page from the staging copy (the host copy gets the cells by DMA). grid (b1 - b0), 128 thr.
+extern "C" __global__ void kv_publish(int* __restrict__ map, int n_blocks, const half* __restrict__ stk,
+                                      const half* __restrict__ stv, half* __restrict__ sk, half* __restrict__ sv, int b0, int blk)
+{
+    const int* pt = map + KV_CTL;
+    const size_t b = (size_t) b0 + blockIdx.x;
+    const int sl = pt[b];
+    if (sl < 0) return;
+    const uint4* ks = reinterpret_cast<const uint4*>(stk + b * blk);
+    const uint4* vs = reinterpret_cast<const uint4*>(stv + b * blk);
+    uint4* kd = reinterpret_cast<uint4*>(sk + (size_t) sl * blk);
+    uint4* vd = reinterpret_cast<uint4*>(sv + (size_t) sl * blk);
+    for (int i = threadIdx.x; i < blk / 8; i += blockDim.x) { kd[i] = ks[i]; vd[i] = vs[i]; }
+    if (threadIdx.x == 0) atomicAdd(reinterpret_cast<unsigned long long*>(map + 16), 1ull);
 }

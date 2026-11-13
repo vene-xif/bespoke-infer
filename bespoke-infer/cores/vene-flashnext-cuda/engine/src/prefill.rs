@@ -1685,6 +1685,19 @@ impl<'a> Engine<'a> {
         let qn = dget(&self.dense, &format!("{p}.q_norm.weight"))?;
         let kn = dget(&self.dense, &format!("{p}.k_norm.weight"))?;
         let (nhi, nkvi, hdi, p0i) = (nh as i32, nkv as i32, hd as i32, p0 as i32);
+        // KV streaming (Phase K, Strata's staging pool): a streamed layer's pass appends into and reads a full-layer
+        // identity copy staged in from the host copy; its cells are published back after the attention.
+        let kv_stage = self.kv_stage_in(l, p0, t)?;
+        let (kptr, vptr): (u64, u64) = {
+            use cudarc::driver::DevicePtr;
+            match kv_stage.as_ref() {
+                Some((k, v)) => (k.device_ptr(&s).0, v.device_ptr(&s).0),
+                None => {
+                    let st = &self.layers[l];
+                    (st.kcache.as_ref().unwrap().device_ptr(&s).0, st.vcache.as_ref().unwrap().device_ptr(&s).0)
+                }
+            }
+        };
         {
             // RoPE angles once per row (bit-identical; the per-element double pow / sin / cos cost ~10 ms per layer at 8k).
             let cs_tab = if std::env::var("BESPOKE_PF_ROPE_TAB").as_deref() != Ok("0") {
@@ -1702,7 +1715,7 @@ impl<'a> Engine<'a> {
             let st = &mut self.layers[l];
             let mut b = s.launch_builder(&pk.attn_prep);
             b.arg(&q_raw).arg(&k_raw).arg(&v_raw).arg(&qn.data).arg(&kn.data).arg(&qn.wtype).arg(&mut q).arg(&mut gate)
-                .arg(st.kcache.as_mut().unwrap()).arg(st.vcache.as_mut().unwrap()).arg(&nhi).arg(&nkvi).arg(&hdi).arg(&rot).arg(&p0i)
+                .arg(&kptr).arg(&vptr).arg(&nhi).arg(&nkvi).arg(&hdi).arg(&rot).arg(&p0i)
                 .arg(&theta).arg(&eps);
             match cs_tab.as_ref() {
                 Some(tab) => b.arg(tab),
@@ -1780,14 +1793,15 @@ impl<'a> Engine<'a> {
                 }
                 let ti = t as i32;
                 let mut b = s.launch_builder(pk.attn_tile_cq.as_ref().unwrap_or(k));
-                b.arg(&q).arg(&gate).arg(st.kcache.as_ref().unwrap()).arg(st.vcache.as_ref().unwrap()).arg(&bm).arg(&wi)
+                b.arg(&q).arg(&gate).arg(&kptr).arg(&vptr).arg(&bm).arg(&wi)
                     .arg(&mut att).arg(&ti).arg(&nhi).arg(&nkvi).arg(&p0i).arg(&scale);
                 unsafe { b.launch(g2(t.div_ceil(4), nkv, 256, 0))? };
+                self.kv_publish(l, p0, t, kv_stage.as_ref())?;
                 return self.exl3_rows(&format!("{p}.o_proj"), &att, t);
             }
             let old = std::env::var("BESPOKE_PF_ATTN").as_deref() == Ok("1");
             let mut b = s.launch_builder(if old { &pk.attn } else { &pk.attn2 });
-            b.arg(&q).arg(&gate).arg(st.kcache.as_ref().unwrap()).arg(st.vcache.as_ref().unwrap()).arg(&sel).arg(&ssi).arg(&n_sel)
+            b.arg(&q).arg(&gate).arg(&kptr).arg(&vptr).arg(&sel).arg(&ssi).arg(&n_sel)
                 .arg(&mut att).arg(&nhi).arg(&nkvi).arg(&hdi).arg(&p0i).arg(&scale);
             unsafe { b.launch(if old { g2(nh, t, hd as u32, 0) } else { g2(t, nkv, 256, 0) })? };
         } else {
@@ -1795,17 +1809,19 @@ impl<'a> Engine<'a> {
             if let (Some(k), true) = (pk.attn_tile.as_ref(), nh == 12 * nkv && hd == 256) {
                 let (ti, zero) = (t as i32, 0i32);
                 let mut b = s.launch_builder(k);
-                b.arg(&q).arg(&gate).arg(st.kcache.as_ref().unwrap()).arg(st.vcache.as_ref().unwrap()).arg(&null).arg(&zero)
+                b.arg(&q).arg(&gate).arg(&kptr).arg(&vptr).arg(&null).arg(&zero)
                     .arg(&mut att).arg(&ti).arg(&nhi).arg(&nkvi).arg(&p0i).arg(&scale);
                 unsafe { b.launch(g2(t.div_ceil(4), nkv, 256, 0))? };
+                self.kv_publish(l, p0, t, kv_stage.as_ref())?;
                 return self.exl3_rows(&format!("{p}.o_proj"), &att, t);
             }
             let old = std::env::var("BESPOKE_PF_ATTN").as_deref() == Ok("1");
             let mut b = s.launch_builder(if old { &pk.attn } else { &pk.attn2 });
-            b.arg(&q).arg(&gate).arg(st.kcache.as_ref().unwrap()).arg(st.vcache.as_ref().unwrap()).arg(&null).arg(&ssi).arg(&null)
+            b.arg(&q).arg(&gate).arg(&kptr).arg(&vptr).arg(&null).arg(&ssi).arg(&null)
                 .arg(&mut att).arg(&nhi).arg(&nkvi).arg(&hdi).arg(&p0i).arg(&scale);
             unsafe { b.launch(if old { g2(nh, t, hd as u32, 0) } else { g2(t, nkv, 256, 0) })? };
         }
+        self.kv_publish(l, p0, t, kv_stage.as_ref())?;
         self.exl3_rows(&format!("{p}.o_proj"), &att, t)
     }
 

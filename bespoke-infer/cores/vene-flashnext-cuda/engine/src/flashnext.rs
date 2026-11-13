@@ -741,6 +741,11 @@ struct Kernels {
     qsa_score: CudaFunction,
     /// Verify-row variants (L-083): one launch for all rows.
     attn_prep_r: CudaFunction,
+    // KV streaming (Phase K)
+    pub(crate) kv_resolve: CudaFunction,
+    pub(crate) kv_copy: CudaFunction,
+    pub(crate) kv_reset: CudaFunction,
+    pub(crate) kv_publish: CudaFunction,
     qsa_score_r: CudaFunction,
     qsa_select2_r: CudaFunction,
     attn_partial_gqa_r: CudaFunction,
@@ -758,6 +763,53 @@ pub(crate) struct LayerState {
     pub(crate) vcache: Option<CudaSlice<f16>>,
     pub(crate) raw_keys: Option<CudaSlice<f32>>,
     pub(crate) block_keys: Option<CudaSlice<f32>>,
+    /// KV streaming (Phase K): kcache / vcache are then the VRAM page pool, the authoritative copy is on the host.
+    pub(crate) kvs: Option<KvStream>,
+}
+
+/// Cells per KV streaming page: one indexer block (Phase K; the config's indexer_compress_ratio must match).
+pub(crate) const KVP: usize = 4;
+/// Ints of the device control block at the head of a streamed layer's map (kernels/flashnext.cu KV_CTL).
+pub(crate) const KV_CTL: usize = 32;
+
+/// KV streaming state of one attention layer (Phase K, Strata's method; kernels/flashnext.cu "KV streaming"): the
+/// authoritative K / V in pinned, device-mapped host memory (identity layout [cell][kv head][hd] f16, `cells`
+/// positions); the layer's kcache / vcache hold `n_slots` pages of KVP cells; `map` = [ctl][page table][slot block]
+/// [stamp][ref][miss block][miss slot] (i32).
+pub(crate) struct KvStream {
+    pub(crate) host_k: *mut u8,
+    pub(crate) host_v: *mut u8,
+    pub(crate) dev_k: u64,
+    pub(crate) dev_v: u64,
+    pub(crate) cells: usize,
+    pub(crate) map: CudaSlice<i32>,
+    pub(crate) n_blocks: usize,
+    pub(crate) n_slots: usize,
+    /// Prefill (host-side): bytes staged in from the host copy, bytes published back, passes.
+    pub(crate) pf_in: u64,
+    pub(crate) pf_out: u64,
+    pub(crate) pf_passes: u64,
+}
+
+impl Drop for KvStream {
+    fn drop(&mut self) {
+        unsafe {
+            cudarc::driver::sys::cuMemFreeHost(self.host_k as *mut _);
+            cudarc::driver::sys::cuMemFreeHost(self.host_v as *mut _);
+        }
+    }
+}
+
+/// Pinned, device-mapped host memory (zero-filled): (host pointer, device pointer).
+fn kv_host_alloc(bytes: usize) -> Result<(*mut u8, u64)> {
+    use cudarc::driver::sys;
+    let mut p: *mut std::ffi::c_void = std::ptr::null_mut();
+    let r = unsafe { sys::cuMemHostAlloc(&mut p, bytes, sys::CU_MEMHOSTALLOC_DEVICEMAP | sys::CU_MEMHOSTALLOC_PORTABLE) };
+    ensure!(r == sys::CUresult::CUDA_SUCCESS, "KV host copy ({} MiB): cuMemHostAlloc {r:?}", bytes >> 20);
+    let mut d: sys::CUdeviceptr = 0;
+    let r = unsafe { sys::cuMemHostGetDevicePointer_v2(&mut d, p, 0) };
+    ensure!(r == sys::CUresult::CUDA_SUCCESS, "KV host copy: cuMemHostGetDevicePointer {r:?}");
+    Ok((p as *mut u8, d))
 }
 
 /// MTP layer on (BESPOKE_MTP=1 and the checkpoint has one): it becomes layer index `num_hidden_layers`.
@@ -853,6 +905,10 @@ pub struct Engine<'a> {
     /// them, the embedding row (4 streams) and the n-gram rows: inputs of a captured step come from fixed addresses.
     pub(crate) prm_dev: CudaSlice<i32>,
     prm_host: *mut i32,
+    /// KV streaming (Phase K) prefill timers when BESPOKE_KV_STATS is set: (start, end, kind 0 = stage-in, 1 = publish).
+    pub(crate) kv_tm: Vec<(cudarc::driver::CudaEvent, cudarc::driver::CudaEvent, u8)>,
+    /// KV streaming report state: device counters at the last report, per streamed layer, and prefill ms so far.
+    pub(crate) kv_last: Vec<[u64; 8]>,
     emb_host: *mut f32,
     emb_dev: CudaSlice<f32>,
     ng_host: *mut f32,
@@ -1031,7 +1087,9 @@ impl<'a> Engine<'a> {
         // L-041). The cache keeps at least a quarter of its base slots.
         {
             let kv_layers = self.layers.iter().filter(|st| st.kcache.is_some()).count();
-            let per_pos = kv_layers * (2 * kvp * 2 + ihd * 4 + ihd * 4 / ratio + 4);
+            // Streamed layers (Phase K) keep a fixed VRAM page pool: only the indexer keys grow.
+            let streamed = self.layers.iter().any(|st| st.kvs.is_some());
+            let per_pos = kv_layers * (if streamed { 0 } else { 2 * kvp * 2 } + ihd * 4 + ihd * 4 / ratio + 4);
             let want = new_cap * per_pos + (768 << 20);
             s.synchronize()?;
             let (free, _) = cudarc::driver::result::mem_get_info()?;
@@ -1059,8 +1117,10 @@ impl<'a> Engine<'a> {
             Ok(())
         }
         for st in &mut self.layers {
-            grow(&s, &mut st.kcache, old * kvp, new_cap * kvp)?;
-            grow(&s, &mut st.vcache, old * kvp, new_cap * kvp)?;
+            if st.kvs.is_none() {
+                grow(&s, &mut st.kcache, old * kvp, new_cap * kvp)?;
+                grow(&s, &mut st.vcache, old * kvp, new_cap * kvp)?;
+            }
             grow(&s, &mut st.raw_keys, old * ihd, new_cap * ihd)?;
             grow(&s, &mut st.block_keys, old / ratio * ihd + 1, new_cap / ratio * ihd + 1)?;
         }
@@ -1088,6 +1148,22 @@ impl<'a> Engine<'a> {
                 s.memset_zeros(buf)?;
             }
         }
+        // KV streaming (Phase K): report the finished sequence, then nothing resident (the host copy is not cleared:
+        // nothing reads a cell before the new sequence has written it).
+        if std::env::var("BESPOKE_KV_STATS").is_ok() {
+            if let Some(line) = self.kv_stats()? {
+                eprintln!("{line}");
+            }
+        }
+        for st in &mut self.layers {
+            if let Some(kv) = st.kvs.as_mut() {
+                let (nb, ns) = (kv.n_blocks as i32, kv.n_slots as i32);
+                let mut b = s.launch_builder(&self.k.kv_reset);
+                b.arg(&mut kv.map).arg(&nb).arg(&ns);
+                unsafe { b.launch(grid(128, 256, 0))? };
+            }
+        }
+        self.kv_last.clear();
         s.memset_zeros(&mut self.ple_hist)?;
         self.pos = 0;
         self.mtp_pend = None;
@@ -1273,6 +1349,7 @@ impl<'a> Engine<'a> {
     /// per layer; None = absent), after the stream has finished.
     fn checkpoint_layout(&mut self, pos: usize) -> Result<(*const u8, usize, Vec<Option<(u64, usize)>>)> {
         use cudarc::driver::DevicePtr;
+        ensure!(!self.layers.iter().any(|st| st.kvs.is_some()), "checkpoint export with KV streaming: not yet (WORKPLAN K.3)");
         let i = self.snaps.iter().position(|x| x.0 == pos).ok_or_else(|| anyhow!("no checkpoint at {pos}"))?;
         let (snap_ptr, snap_bytes) = (self.snaps[i].1 as *const u8, self.snaps[i].2);
         let c = self.cfg.clone();
@@ -1461,6 +1538,7 @@ impl<'a> Engine<'a> {
                 _ => (tgt / ratio * ihd * 4).min(n),
             }
         };
+        ensure!(!self.layers.iter().any(|st| st.kvs.is_some()), "checkpoint import with KV streaming: not yet (WORKPLAN K.3)");
         let mut dsts: Vec<Option<(u64, usize)>> = vec![];
         for st in &self.layers {
             dsts.push(st.kcache.as_ref().map(|b| (b.device_ptr(&s).0, b.len() * 2)));
@@ -1646,6 +1724,10 @@ impl<'a> Engine<'a> {
             attn_merge: f("attn_merge")?,
             qsa_score: f("qsa_score")?,
             attn_prep_r: f("attn_prep_r")?,
+            kv_resolve: f("kv_resolve")?,
+            kv_copy: f("kv_copy")?,
+            kv_reset: f("kv_reset")?,
+            kv_publish: f("kv_publish")?,
             qsa_score_r: f("qsa_score_r")?,
             qsa_select2_r: f("qsa_select2_r")?,
             attn_partial_gqa_r: f("attn_partial_gqa_r")?,
@@ -1743,12 +1825,49 @@ impl<'a> Engine<'a> {
         let kv_init: usize = std::env::var("BESPOKE_KV_INIT").ok().and_then(|v| v.parse().ok()).unwrap_or(16384);
         let ratio = cfg.indexer_compress_ratio;
         let kv_cap = kv_init.min(max_ctx).div_ceil(ratio) * ratio;
+        // KV streaming (Phase K, Strata's --kv-resident): BESPOKE_KV_RESIDENT=N cells of each attention layer stay in
+        // VRAM (a page cache), the whole K / V in pinned RAM; 0 / unset: everything in VRAM. A context of N cells or
+        // fewer is not streamed. The pool holds at least the distinct pages of an 8-row verify window and the resolve
+        // block's 1,024 slots.
+        let kv_res: usize = std::env::var("BESPOKE_KV_RESIDENT").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let kv_stream = kv_res > 0 && max_ctx > kv_res;
+        let kvp = cfg.num_key_value_heads * cfg.head_dim;
+        let (kv_slots, kv_cells) = if kv_stream {
+            ensure!(ratio == KVP, "KV streaming pages are {KVP} cells; indexer_compress_ratio is {ratio}");
+            ensure!(max_ctx < 1 << 24, "KV streaming needs a finite max context");
+            let max_sel = cfg.indexer_budget + ratio;
+            (kv_res.div_ceil(KVP).max(1024).max(8 * (max_sel / KVP + 2)), max_ctx.div_ceil(KVP) * KVP)
+        } else {
+            (0, 0)
+        };
         for l in 0..nlx {
             let attn = is_attn(&cfg, l);
             let ch = 2 * cfg.linear_num_key_heads * cfg.linear_key_head_dim + cfg.linear_num_value_heads * cfg.linear_value_head_dim;
             let max_ctx = kv_cap;
-            let kv = max_ctx * cfg.num_key_value_heads * cfg.head_dim;
+            let kv = if kv_stream { kv_slots * KVP * kvp } else { max_ctx * kvp };
+            let kvs = if attn && kv_stream {
+                let bytes = kv_cells * kvp * 2;
+                let (host_k, dev_k) = kv_host_alloc(bytes)?;
+                let (host_v, dev_v) = kv_host_alloc(bytes)?;
+                let n_blocks = kv_cells / KVP;
+                Some(KvStream {
+                    host_k,
+                    host_v,
+                    dev_k,
+                    dev_v,
+                    cells: kv_cells,
+                    map: s.alloc_zeros::<i32>(KV_CTL + n_blocks + 5 * kv_slots)?,
+                    n_blocks,
+                    n_slots: kv_slots,
+                    pf_in: 0,
+                    pf_out: 0,
+                    pf_passes: 0,
+                })
+            } else {
+                None
+            };
             layers.push(LayerState {
+                kvs,
                 conv: (!attn).then(|| s.alloc_zeros::<f32>(ch * 3)).transpose()?,
                 s: (!attn)
                     .then(|| s.alloc_zeros::<f32>(cfg.linear_num_value_heads * cfg.linear_key_head_dim * cfg.linear_value_head_dim))
@@ -1758,6 +1877,26 @@ impl<'a> Engine<'a> {
                 raw_keys: attn.then(|| s.alloc_zeros::<f32>(max_ctx * cfg.indexer_head_dim)).transpose()?,
                 block_keys: attn.then(|| s.alloc_zeros::<f32>(max_ctx / cfg.indexer_compress_ratio * cfg.indexer_head_dim + 1)).transpose()?,
             });
+        }
+        if kv_stream {
+            for st in &mut layers {
+                if let Some(kv) = st.kvs.as_mut() {
+                    let (nb, ns) = (kv.n_blocks as i32, kv.n_slots as i32);
+                    let mut b = s.launch_builder(&k.kv_reset);
+                    b.arg(&mut kv.map).arg(&nb).arg(&ns);
+                    unsafe { b.launch(grid(128, 256, 0))? };
+                }
+            }
+            let n = layers.iter().filter(|st| st.kvs.is_some()).count();
+            let page = KVP * kvp * 2 * 2;
+            eprintln!(
+                "[kv] streaming {n} attention layers: {} cells resident each ({} pages, {:.0} MiB VRAM in all), host copy {} cells ({:.2} GiB pinned in all)",
+                kv_slots * KVP,
+                kv_slots,
+                (n * kv_slots * page) as f64 / 1048576.0,
+                kv_cells,
+                (n * kv_cells * kvp * 2 * 2) as f64 / (1u64 << 30) as f64
+            );
         }
         // Expert cache: whatever VRAM is left after weights and state, minus a margin.
         let (free, _) = cudarc::driver::result::mem_get_info()?;
@@ -1851,6 +1990,8 @@ impl<'a> Engine<'a> {
         Ok(Engine {
             prm_dev,
             prm_host,
+            kv_tm: vec![],
+            kv_last: vec![],
             emb_host,
             emb_dev,
             ng_host,
@@ -3031,6 +3172,178 @@ impl<'a> Engine<'a> {
     /// `prm` = device pointer to the row's scalars [pos, n_vis, n_sel, nb, nch], `pos` its position (host side,
     /// for the dense / QSA choice). Returns the gated attention output [nh * hd].
     #[allow(clippy::too_many_arguments)]
+    /// KV streaming (Phase K): make every page the selections of `nrows` rows name resident in layer `l`'s pool
+    /// (kv_resolve, then kv_copy from the host copy) and return the selections remapped to physical rows for the
+    /// unchanged attention kernels; None when the layer is not streamed. `sel` None = the dense branch (positions
+    /// 0 .. n-1); rows at stride `max_sel`, row r's count at prm[8 r + 2]. Capturable (counts read on the device).
+    pub(crate) fn kv_resolve(&mut self, l: usize, sel: Option<&CudaSlice<i32>>, prm: u64, nrows: usize, max_sel: usize) -> Result<Option<CudaSlice<i32>>> {
+        use cudarc::driver::DevicePtr;
+        let s = self.gpu.stream.clone();
+        let Some(kv) = self.layers[l].kvs.as_ref() else { return Ok(None) };
+        let (map, nb, ns, dk, dv) = (kv.map.device_ptr(&s).0, kv.n_blocks as i32, kv.n_slots as i32, kv.dev_k, kv.dev_v);
+        let st = &self.layers[l];
+        let (sk, sv) = (st.kcache.as_ref().unwrap().device_ptr(&s).0, st.vcache.as_ref().unwrap().device_ptr(&s).0);
+        let mut out = tmp::<i32>(&s, nrows.max(1) * max_sel)?;
+        let selp: u64 = sel.map(|x| x.device_ptr(&s).0).unwrap_or(0);
+        let (stri, nri) = (max_sel as i32, nrows as i32);
+        {
+            let mut b = s.launch_builder(&self.k.kv_resolve);
+            b.arg(&map).arg(&nb).arg(&ns).arg(&selp).arg(&stri).arg(&prm).arg(&nri).arg(&mut out);
+            unsafe { b.launch(grid(1, 1024, 0))? };
+        }
+        self.mark_ev("kv_resolve")?;
+        {
+            let blk = (KVP * self.cfg.num_key_value_heads * self.cfg.head_dim) as i32;
+            let mut b = s.launch_builder(&self.k.kv_copy);
+            b.arg(&map).arg(&nb).arg(&ns).arg(&dk).arg(&dv).arg(&sk).arg(&sv).arg(&blk);
+            unsafe { b.launch(grid(96, 128, 0))? };
+        }
+        self.mark_ev("kv_copy")?;
+        Ok(Some(out))
+    }
+
+    /// KV streaming, prefill (Phase K, Strata's staging pool): a full-layer identity copy of layer `l`'s K / V for a
+    /// pass of `t` rows at p0, cells [0, p0) staged in from the host copy (DMA on the main stream); the pass's
+    /// attention appends into it and reads it. None when the layer is not streamed. Pair with `kv_publish`.
+    pub(crate) fn kv_stage_in(&mut self, l: usize, p0: usize, t: usize) -> Result<Option<(CudaSlice<f16>, CudaSlice<f16>)>> {
+        use cudarc::driver::DevicePtr;
+        let s = self.gpu.stream.clone();
+        let kvp = self.cfg.num_key_value_heads * self.cfg.head_dim;
+        let Some(kv) = self.layers[l].kvs.as_ref() else { return Ok(None) };
+        ensure!(p0 + t <= kv.cells, "context full: the KV host copy holds {} cells", kv.cells);
+        let (hk, hv) = (kv.host_k, kv.host_v);
+        let cells = (p0 + t).div_ceil(KVP) * KVP;
+        let k = tmp::<f16>(&s, cells * kvp)?;
+        let v = tmp::<f16>(&s, cells * kvp)?;
+        let timed = std::env::var("BESPOKE_KV_STATS").is_ok();
+        let e0 = if timed { Some(s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?) } else { None };
+        if p0 > 0 {
+            let n = p0 * kvp * 2;
+            for (d, h) in [(k.device_ptr(&s).0, hk), (v.device_ptr(&s).0, hv)] {
+                let r = unsafe { cudarc::driver::sys::cuMemcpyHtoDAsync_v2(d, h as *const _, n, s.cu_stream()) };
+                ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "KV stage-in: {r:?}");
+            }
+        }
+        if let Some(e0) = e0 {
+            let e1 = s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
+            self.kv_tm.push((e0, e1, 0));
+        }
+        let kv = self.layers[l].kvs.as_mut().unwrap();
+        kv.pf_in += (2 * p0 * kvp * 2) as u64;
+        kv.pf_passes += 1;
+        Ok(Some((k, v)))
+    }
+
+    /// KV streaming, prefill: the pass's cells [p0, p0 + t) from the staging copy to the host copy (DMA) and the pages
+    /// of [p0, p0 + t) that are resident in the pool refreshed from it (kv_publish), so no slot goes stale.
+    pub(crate) fn kv_publish(&mut self, l: usize, p0: usize, t: usize, stage: Option<&(CudaSlice<f16>, CudaSlice<f16>)>) -> Result<()> {
+        use cudarc::driver::DevicePtr;
+        let Some((stk, stv)) = stage else { return Ok(()) };
+        let s = self.gpu.stream.clone();
+        let kvp = self.cfg.num_key_value_heads * self.cfg.head_dim;
+        let kv = self.layers[l].kvs.as_ref().unwrap();
+        let (hk, hv, map, nb) = (kv.host_k, kv.host_v, kv.map.device_ptr(&s).0, kv.n_blocks as i32);
+        let st = &self.layers[l];
+        let (sk, sv) = (st.kcache.as_ref().unwrap().device_ptr(&s).0, st.vcache.as_ref().unwrap().device_ptr(&s).0);
+        let timed = std::env::var("BESPOKE_KV_STATS").is_ok();
+        let e0 = if timed { Some(s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?) } else { None };
+        let (off, n) = (p0 * kvp * 2, t * kvp * 2);
+        for (h, d) in [(hk, stk.device_ptr(&s).0), (hv, stv.device_ptr(&s).0)] {
+            let r = unsafe { cudarc::driver::sys::cuMemcpyDtoHAsync_v2(h.add(off) as *mut _, d + off as u64, n, s.cu_stream()) };
+            ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "KV publish: {r:?}");
+        }
+        let (b0, b1) = (p0 / KVP, (p0 + t).div_ceil(KVP));
+        {
+            let (stkp, stvp) = (stk.device_ptr(&s).0, stv.device_ptr(&s).0);
+            let (b0i, blk) = (b0 as i32, (KVP * kvp) as i32);
+            let mut b = s.launch_builder(&self.k.kv_publish);
+            b.arg(&map).arg(&nb).arg(&stkp).arg(&stvp).arg(&sk).arg(&sv).arg(&b0i).arg(&blk);
+            unsafe { b.launch(grid(b1 - b0, 128, 0))? };
+        }
+        if let Some(e0) = e0 {
+            let e1 = s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
+            self.kv_tm.push((e0, e1, 1));
+        }
+        self.layers[l].kvs.as_mut().unwrap().pf_out += (2 * n) as u64;
+        Ok(())
+    }
+
+    /// Streamed-append arguments of layer `l` for attn_prep / attn_prep_r: (page table, host K, host V), zeros when the
+    /// layer keeps all its KV in VRAM.
+    pub(crate) fn kv_append_args(&self, l: usize) -> (u64, u64, u64) {
+        use cudarc::driver::DevicePtr;
+        match self.layers[l].kvs.as_ref() {
+            Some(kv) => (kv.map.device_ptr(&self.gpu.stream).0 + (KV_CTL * 4) as u64, kv.dev_k, kv.dev_v),
+            None => (0, 0, 0),
+        }
+    }
+
+    /// KV streaming report (Phase K), since the last report: decode resolves (calls, page lookups, misses = pages
+    /// copied from RAM, hit rate, evictions, max misses in one call, overflow) and prefill (MB staged in / published,
+    /// slot refreshes, DMA ms), summed over the streamed layers; BESPOKE_KV_STATS=2 adds one line per layer. None when
+    /// nothing is streamed or nothing happened.
+    pub fn kv_stats(&mut self) -> Result<Option<String>> {
+        let s = self.gpu.stream.clone();
+        if !self.layers.iter().any(|st| st.kvs.is_some()) {
+            return Ok(None);
+        }
+        s.synchronize()?;
+        let (mut stage_ms, mut pub_ms) = (0f64, 0f64);
+        for (a, b, kind) in self.kv_tm.drain(..) {
+            let ms = a.elapsed_ms(&b)? as f64;
+            if kind == 0 { stage_ms += ms } else { pub_ms += ms }
+        }
+        let page = (KVP * self.cfg.num_key_value_heads * self.cfg.head_dim * 2 * 2) as f64;
+        let per_layer = std::env::var("BESPOKE_KV_STATS").as_deref() == Ok("2");
+        let n_l = self.layers.len();
+        if self.kv_last.len() != n_l {
+            self.kv_last = vec![[0u64; 8]; n_l];
+        }
+        let mut tot = [0u64; 8];
+        let (mut max_call, mut lines) = (0u64, String::new());
+        for l in 0..n_l {
+            let Some(kv) = self.layers[l].kvs.as_ref() else { continue };
+            let ctl = s.clone_dtoh(&kv.map.slice(0..KV_CTL))?;
+            let u = |i: usize| (ctl[i] as u32 as u64) | ((ctl[i + 1] as u32 as u64) << 32);
+            // [misses, lookups, calls, evictions, refreshes, overflow, prefill in, prefill out]
+            let cur = [u(8), u(10), u(12), u(14), u(16), ctl[3] as u64, kv.pf_in, kv.pf_out];
+            let mut d = [0u64; 8];
+            for i in 0..8 {
+                d[i] = cur[i].saturating_sub(self.kv_last[l][i]);
+                tot[i] += d[i];
+            }
+            self.kv_last[l] = cur;
+            max_call = max_call.max(ctl[4] as u64);
+            if per_layer && d[2] + d[6] + d[7] > 0 {
+                lines += &format!(
+                    "\n  [kv] layer {l}: calls {}, lookups {}, misses {} ({:.2} %), evictions {}, refreshes {}, overflow {}",
+                    d[2], d[1], d[0], 100.0 * d[0] as f64 / d[1].max(1) as f64, d[3], d[4], d[5]
+                );
+            }
+        }
+        if tot[2] + tot[6] + tot[7] == 0 {
+            return Ok(None);
+        }
+        Ok(Some(format!(
+            "[kv] decode: {} resolves, {} page lookups, {} misses (hit {:.2} %, {:.1} per resolve, max {} in one), {:.1} MB copied from RAM, {} evictions, overflow {}; prefill: {:.1} MB staged in ({:.1} ms), {:.1} MB published ({:.1} ms), {} slot refreshes{}",
+            tot[2],
+            tot[1],
+            tot[0],
+            100.0 * (1.0 - tot[0] as f64 / tot[1].max(1) as f64),
+            tot[0] as f64 / tot[2].max(1) as f64,
+            max_call,
+            tot[0] as f64 * page / 1e6,
+            tot[3],
+            tot[5],
+            tot[6] as f64 / 1e6,
+            stage_ms,
+            tot[7] as f64 / 1e6,
+            pub_ms,
+            tot[4],
+            lines
+        )))
+    }
+
     pub(crate) fn attention_core(
         &mut self,
         l: usize,
@@ -3054,11 +3367,12 @@ impl<'a> Engine<'a> {
         let kn = dget(&self.dense, &format!("{p}.k_norm.weight"))?;
         let (nhi, nkvi, hdi) = (nh as i32, nkv as i32, hd as i32);
         {
+            let (kvpt, hk, hv) = self.kv_append_args(l);
             let st = &mut self.layers[l];
             let mut b = s.launch_builder(&self.k.attn_prep);
             b.arg(q_raw).arg(k_raw).arg(v_raw).arg(&qn.data).arg(&kn.data).arg(&qn.wtype).arg(&mut q).arg(&mut gate)
                 .arg(st.kcache.as_mut().unwrap()).arg(st.vcache.as_mut().unwrap()).arg(&nhi).arg(&nkvi).arg(&hdi)
-                .arg(&rot).arg(&prm).arg(&theta).arg(&eps);
+                .arg(&rot).arg(&prm).arg(&theta).arg(&eps).arg(&kvpt).arg(&hk).arg(&hv);
             unsafe { b.launch(grid(nh + nkv, hd as u32, (hd * 4) as u32))? };
         }
         // QSA indexer: always maintained (raw keys, block keys); selection used once the budget is exceeded.
@@ -3098,6 +3412,8 @@ impl<'a> Engine<'a> {
             unsafe { b.launch(grid(1, 1024, 0))? };
         }
         self.mark_ev("a_qsa")?;
+        // KV streaming (Phase K): the selected pages made resident, the selection remapped to slot rows.
+        let sel_phys = self.kv_resolve(l, if dense { None } else { Some(&sel) }, prm, 1, max_sel)?;
         // BESPOKE_ATTN_V2=1 (N.3d): 32-key chunks and one butterfly reduction for all heads (attn_partial_gqa2).
         let v2 = std::env::var("BESPOKE_ATTN_V2").as_deref() == Ok("1") && hd == 256 && nh / nkv <= 12;
         let chunk = if v2 { 32 } else { 64 };
@@ -3123,7 +3439,9 @@ impl<'a> Engine<'a> {
                 &self.k.attn_partial
             });
             b.arg(&q).arg(st.kcache.as_ref().unwrap()).arg(st.vcache.as_ref().unwrap());
-            if dense {
+            if let Some(sp) = sel_phys.as_ref() {
+                b.arg(sp);
+            } else if dense {
                 b.arg(&null);
             } else {
                 b.arg(&sel);
@@ -3190,11 +3508,12 @@ impl<'a> Engine<'a> {
         let kn = dget(&self.dense, &format!("{p}.k_norm.weight"))?;
         let (nhi, nkvi, hdi) = (nh as i32, nkv as i32, hd as i32);
         {
+            let (kvpt, hk, hv) = self.kv_append_args(l);
             let st = &mut self.layers[l];
             let mut b = s.launch_builder(&self.k.attn_prep_r);
             b.arg(q_raw).arg(k_raw).arg(v_raw).arg(&qn.data).arg(&kn.data).arg(&qn.wtype).arg(&mut q).arg(&mut gate)
                 .arg(st.kcache.as_mut().unwrap()).arg(st.vcache.as_mut().unwrap()).arg(&nhi).arg(&nkvi).arg(&hdi)
-                .arg(&rot).arg(&prm).arg(&theta).arg(&eps);
+                .arg(&rot).arg(&prm).arg(&theta).arg(&eps).arg(&kvpt).arg(&hk).arg(&hv);
             let cfg = LaunchConfig { grid_dim: ((nh + nkv) as u32, t as u32, 1), block_dim: (hd as u32, 1, 1), shared_mem_bytes: (hd * 4) as u32 };
             unsafe { b.launch(cfg)? };
         }
@@ -3237,6 +3556,8 @@ impl<'a> Engine<'a> {
             b.arg(&scores).arg(&nb_maxi).arg(&prm).arg(&kk).arg(&ratioi).arg(&mut sel).arg(&max_seli).arg(&mut n_sel_dev);
             unsafe { b.launch(grid(t, 1024, 0))? };
         }
+        // KV streaming (Phase K): every row's selected pages resident, the selections remapped to slot rows.
+        let sel_phys = self.kv_resolve(l, if dense { None } else { Some(&sel) }, prm, t, max_sel)?;
         let nch_max = max_sel.div_ceil(64);
         let mut pm = tmp::<f32>(&s, t * nh * nch_max)?;
         let mut pl = tmp::<f32>(&s, t * nh * nch_max)?;
@@ -3247,7 +3568,9 @@ impl<'a> Engine<'a> {
             let st = &self.layers[l];
             let mut b = s.launch_builder(if Self::attn_v3() { &self.k.attn_partial_gqa3_r } else { &self.k.attn_partial_gqa_r });
             b.arg(&q).arg(st.kcache.as_ref().unwrap()).arg(st.vcache.as_ref().unwrap());
-            if dense {
+            if let Some(sp) = sel_phys.as_ref() {
+                b.arg(sp);
+            } else if dense {
                 b.arg(&null);
             } else {
                 b.arg(&sel);
