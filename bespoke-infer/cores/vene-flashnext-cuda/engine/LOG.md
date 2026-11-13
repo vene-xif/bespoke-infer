@@ -1396,3 +1396,19 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   exl3_gemm2_sw 988 → exl3_gemm2_sw8 741 ms (−25 %); grouped gate + up 500 → 477 (−4.7 %), grouped down 263 →
   244 (−7 %); all kernels 3,757 → 3,438 ms. With L-094: 3,960 → 3,438 ms (−13 %) since this morning.
   BESPOKE_PF_G2W8=0 / BESPOKE_PF_GRP8=0 restore the 4-warp kernels.
+
+## L-097 · Prefill attention over the compacted union of the selected keys (attn_tile_cq) — ADOPTED
+- **Why (nsys pf64k, prof/bespoke-1113pf64):** attn_tile was 9.58 s, 31.6 % of kernel time at 64k, 196 µs a token
+  at 16–65k context against 118 at 0–32k. The tile (4 queries × 12 heads) walked every 32-key window up to the
+  diagonal and computed every window any of its rows selected; QSA picks 4-key blocks scattered over the context
+  (budget 2048, ratio 4), so at depth nearly every window was touched and the walk was close to dense. Strata's
+  prompt_attn_kernel gathers each row's ids, so its cost per token does not grow with depth.
+- **Change:** attn_tile_cq walks the compacted union of the tile's selected keys instead: warp 0 refills a ring of
+  (key | 4-bit row mask << 28) entries from the bitmaps 16 words at a time (popc + warp scan), each chunk takes
+  the next 32 entries and gathers their K / V rows; score masks come from the entry's row bits. The dense
+  (non-selected) rows keep attn_tile. BESPOKE_PF_ATTN_CQ=0 restores the window walk.
+- **Quality:** code_4097 + natural_4097 KL vs BF16 0.17907 (window walk 0.17911), cq vs window 0.0032 (summation
+  order; the L-090 control was 0.01); greedy W5 code-1 32k / 64k outputs identical (md5 f7b77b97c0 / a5c3f1189d).
+- **Speed:** 4k cases: attention 229 → 155 ms (−32 %). Serving W5 code-1: 64k (48,949 new tokens on 16k reused)
+  32.0–32.9 → 26.4–26.6 s (~1,845 t/s, Strata ~1,936: 0.95); 32k 18.6–19.8 → 16.5–18.3 s (1,780–1,970 t/s,
+  Strata 1,647).
