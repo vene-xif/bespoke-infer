@@ -611,6 +611,8 @@ unsafe fn gemv_q8r_t<const KK: usize, const R: usize>(lin: &Exl3Lin, _plan: &Row
     let kk = KK;
     let w32 = 8 * KK;
     let nb = k / 128;
+    static PF: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let pf = *PF.get_or_init(|| std::env::var("BESPOKE_CPU_PF").ok().and_then(|v| v.parse().ok()).unwrap_or(6));
     let mul = _mm256_set1_epi32(MUL1_MULT as i32);
     let m16 = _mm256_set1_epi32(0xffff);
     let c1 = half::f16::from_bits(0x1eee).to_f32();
@@ -637,6 +639,16 @@ unsafe fn gemv_q8r_t<const KK: usize, const R: usize>(lin: &Exl3Lin, _plan: &Row
             let mut acc = [[_mm256_setzero_si256(); 4]; R];
             for kt in b * 8..b * 8 + 8 {
                 let tile = lin.trellis.add((kt * tn + nt) * wd) as *const __m256i;
+                // The k-stride between a tile and the next is a page or so: the hardware prefetcher does not follow
+                // (cold reads ran ~13 GB/s); fetch PF tiles ahead (BESPOKE_CPU_PF, default 6).
+                if kt + pf < kt_n {
+                    let nx = lin.trellis.add(((kt + pf) * tn + nt) * wd) as *const i8;
+                    let mut o = 0;
+                    while o < 32 * KK {
+                        _mm_prefetch::<_MM_HINT_T0>(nx.add(o));
+                        o += 64;
+                    }
+                }
                 let nat: [__m256i; KK] = std::array::from_fn(|i| _mm256_loadu_si256(tile.add(i)));
                 let preg: [__m256i; KK] = std::array::from_fn(|j| {
                     let mut v = _mm256_setzero_si256();
