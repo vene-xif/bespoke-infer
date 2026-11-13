@@ -337,6 +337,187 @@ unsafe fn gemv_q8_t<const R: usize>(lin: &Exl3Lin, x: &Xq, y: &mut [f32], nt0: u
     }
 }
 
+// ---- row-based integer kernel for integer rates (N.5a; nasone32/Strata-EXL3-fork's avx2_swz2 method) ----
+// A tile row (one input k, 16 output columns) is decoded as two 8-lane half-rows. Under the tensor-core order the
+// half-row's states sit exactly K u32 words apart per column, so their first / second window words form one residue
+// class mod K: with the tile's words in planar order (word w at 8·(w % K) + w / K, built per tile in registers'
+// reach) each is one vpermd of one register, and the window shift is constant per half-row. The 4 product bytes of
+// each state times that k's int8 x (one broadcast dword) are one vpdpbusd; accumulators are integer over each
+// 128-input block (one int8 scale per block), corrected by −510·Σq (w = c1·(s − 510) + c1·1534 + c0).
+
+/// Quantized rotated inputs for the row kernel: `dup` per (row, k) the int8 x replicated in 4 bytes; per (row,
+/// 128-block) `sc` the scale and `sq` Σ q; per row `xs` Σ x.
+pub struct Xq128 {
+    pub dup: Vec<i32>,
+    pub sc: Vec<f32>,
+    pub sq: Vec<i32>,
+    pub xs: Vec<f32>,
+}
+
+pub fn prepare_xq128(lin: &Exl3Lin, x: &[f32], rows: usize) -> Xq128 {
+    let k = lin.k;
+    let nb = k / 128;
+    let mut q = Xq128 { dup: vec![0; rows * k], sc: vec![0.0; rows * nb], sq: vec![0; rows * nb], xs: vec![0.0; rows] };
+    let mut xr = vec![0f32; k];
+    for r in 0..rows {
+        for i in 0..k {
+            xr[i] = x[r * k + i] * unsafe { *lin.suh.add(i) }.to_f32();
+        }
+        hadamard128_blocks(&mut xr);
+        q.xs[r] = xr.iter().sum();
+        for b in 0..nb {
+            let blk = &xr[b * 128..b * 128 + 128];
+            let amax = blk.iter().fold(0f32, |a, &v| a.max(v.abs()));
+            let s = if amax > 0.0 { amax / 127.0 } else { 1.0 };
+            q.sc[r * nb + b] = s;
+            let mut sum = 0i32;
+            for (i, &v) in blk.iter().enumerate() {
+                let qi = (v / s).round().clamp(-127.0, 127.0) as i32;
+                sum += qi;
+                q.dup[r * k + b * 128 + i] = ((qi as u8 as u32) * 0x0101_0101) as i32;
+            }
+            q.sq[r * nb + b] = sum;
+        }
+    }
+    q
+}
+
+/// Per half-row (row 0..16, half 0..1): planar register / lane vector of its first and second window words, and the
+/// shift. Built from `end_bit` for an integer rate (words % 16 == 0); None if the planar property does not hold.
+struct RowPlan {
+    ra: [usize; 32],
+    rb: [usize; 32],
+    la: [[i32; 8]; 32],
+    lb: [[i32; 8]; 32],
+    sh: [u32; 32],
+}
+
+fn row_plan(words: usize) -> Option<RowPlan> {
+    if words % 16 != 0 {
+        return None;
+    }
+    let kk = words / 16; // K: u32 words per column step; tile = 8K u32
+    let w32 = words / 2;
+    let total = words * 16;
+    // inverse tensor-core permutation: cell (row, col) -> step p
+    let mut inv = [0usize; 256];
+    for t in 0..32 {
+        let (r0, c0) = ((t % 4) * 2, t / 4);
+        let cells = [(r0, c0), (r0 + 1, c0), (r0 + 8, c0), (r0 + 9, c0), (r0, c0 + 8), (r0 + 1, c0 + 8), (r0 + 8, c0 + 8), (r0 + 9, c0 + 8)];
+        for (j, &(r, c)) in cells.iter().enumerate() {
+            inv[r * 16 + c] = t * 8 + j;
+        }
+    }
+    let mut p = RowPlan { ra: [0; 32], rb: [0; 32], la: [[0; 8]; 32], lb: [[0; 8]; 32], sh: [0; 32] };
+    for row in 0..16 {
+        for half in 0..2 {
+            let hr = row * 2 + half;
+            for c in 0..8 {
+                let step = inv[row * 16 + half * 8 + c];
+                let b1 = end_bit(words, step) + total;
+                let b0 = b1 - 16;
+                let (wa, wb) = ((b0 / 32) % w32, ((b1 - 1) / 32) % w32);
+                let sh = (((b1 - 1) / 32 + 1) * 32 - b1) as u32;
+                if c == 0 {
+                    p.ra[hr] = wa % kk;
+                    p.rb[hr] = wb % kk;
+                    p.sh[hr] = sh;
+                } else if wa % kk != p.ra[hr] || wb % kk != p.rb[hr] || sh != p.sh[hr] {
+                    return None;
+                }
+                p.la[hr][c] = (wa / kk) as i32;
+                p.lb[hr][c] = (wb / kk) as i32;
+            }
+        }
+    }
+    Some(p)
+}
+
+/// Row-kernel GEMV for integer rates (K = words / 16 ≤ 8), inner basis, output tiles [nt0, nt1). AVX2 + AVX-VNNI.
+/// Returns false (nothing done) for a half-integer rate.
+pub fn gemv_inner_q8r(lin: &Exl3Lin, x: &Xq128, rows: usize, y: &mut [f32], nt0: usize, nt1: usize) -> bool {
+    let Some(plan) = row_plan(lin.words) else { return false };
+    assert!(rows >= 1 && rows <= 8 && lin.k % 128 == 0 && y.len() >= rows * lin.n);
+    unsafe {
+        match rows {
+            1 => gemv_q8r_t::<1>(lin, &plan, x, y, nt0, nt1),
+            2 => gemv_q8r_t::<2>(lin, &plan, x, y, nt0, nt1),
+            3 => gemv_q8r_t::<3>(lin, &plan, x, y, nt0, nt1),
+            4 => gemv_q8r_t::<4>(lin, &plan, x, y, nt0, nt1),
+            5 => gemv_q8r_t::<5>(lin, &plan, x, y, nt0, nt1),
+            6 => gemv_q8r_t::<6>(lin, &plan, x, y, nt0, nt1),
+            7 => gemv_q8r_t::<7>(lin, &plan, x, y, nt0, nt1),
+            _ => gemv_q8r_t::<8>(lin, &plan, x, y, nt0, nt1),
+        }
+    }
+    true
+}
+
+#[target_feature(enable = "avx2,fma,avxvnni")]
+unsafe fn gemv_q8r_t<const R: usize>(lin: &Exl3Lin, plan: &RowPlan, x: &Xq128, y: &mut [f32], nt0: usize, nt1: usize) {
+    let (k, kt_n, tn, wd) = (lin.k, lin.k / 16, lin.n / 16, lin.words);
+    let kk = wd / 16;
+    let w32 = wd / 2;
+    let nb = k / 128;
+    let la: [__m256i; 32] = std::array::from_fn(|i| _mm256_loadu_si256(plan.la[i].as_ptr() as *const __m256i));
+    let lb: [__m256i; 32] = std::array::from_fn(|i| _mm256_loadu_si256(plan.lb[i].as_ptr() as *const __m256i));
+    let mul = _mm256_set1_epi32(MUL1_MULT as i32);
+    let m16 = _mm256_set1_epi32(0xffff);
+    let c1 = half::f16::from_bits(0x1eee).to_f32();
+    let cb = 1534.0 * c1 + half::f16::from_bits(0xc931).to_f32();
+    let mut planar = [0u32; 64];
+    for nt in nt0..nt1 {
+        let mut accf = [[_mm256_setzero_ps(); 2]; R];
+        for b in 0..nb {
+            // two accumulators per half (even / odd tile rows) for latency
+            let mut acc = [[_mm256_setzero_si256(); 4]; R];
+            for kt in b * 8..b * 8 + 8 {
+                let tile = lin.trellis.add((kt * tn + nt) * wd) as *const u32;
+                for w in 0..w32 {
+                    planar[8 * (w % kk) + w / kk] = std::ptr::read_unaligned(tile.add(w));
+                }
+                let preg: [__m256i; 8] = std::array::from_fn(|j| {
+                    if j < kk { _mm256_loadu_si256(planar.as_ptr().add(8 * j) as *const __m256i) } else { _mm256_setzero_si256() }
+                });
+                for row in 0..16 {
+                    let kx = kt * 16 + row;
+                    for half in 0..2 {
+                        let hr = row * 2 + half;
+                        let a = _mm256_permutevar8x32_epi32(preg[plan.ra[hr]], la[hr]);
+                        let bw = _mm256_permutevar8x32_epi32(preg[plan.rb[hr]], lb[hr]);
+                        let s = plan.sh[hr] as i32;
+                        let codes = _mm256_and_si256(
+                            _mm256_or_si256(_mm256_srlv_epi32(bw, _mm256_set1_epi32(s)), _mm256_sllv_epi32(a, _mm256_set1_epi32(32 - s))),
+                            m16,
+                        );
+                        let pr = _mm256_mullo_epi32(codes, mul);
+                        let ai = half * 2 + (row & 1);
+                        for r in 0..R {
+                            let xv = _mm256_set1_epi32(*x.dup.get_unchecked(r * k + kx));
+                            acc[r][ai] = _mm256_dpbusd_avx_epi32(acc[r][ai], pr, xv);
+                        }
+                    }
+                }
+                let _ = kt_n;
+            }
+            for r in 0..R {
+                let f = _mm256_set1_ps(c1 * x.sc[r * nb + b]);
+                let corr = _mm256_set1_epi32(510 * x.sq[r * nb + b]);
+                for half in 0..2 {
+                    let si = _mm256_sub_epi32(_mm256_add_epi32(acc[r][half * 2], acc[r][half * 2 + 1]), corr);
+                    accf[r][half] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(si), f, accf[r][half]);
+                }
+            }
+        }
+        for r in 0..R {
+            let off = _mm256_set1_ps(cb * x.xs[r]);
+            let o = r * lin.n + nt * 16;
+            _mm256_storeu_ps(y.as_mut_ptr().add(o), _mm256_add_ps(accf[r][0], off));
+            _mm256_storeu_ps(y.as_mut_ptr().add(o + 8), _mm256_add_ps(accf[r][1], off));
+        }
+    }
+}
+
 /// Output rotation in place: y ← H(y) ∘ svh, per row.
 pub fn finish(lin: &Exl3Lin, y: &mut [f32], rows: usize) {
     for r in 0..rows {
@@ -401,27 +582,27 @@ impl Exl3Expert {
         finish(&self.down, out, rows);
     }
 
-    /// `forward` on the integer path (int8 activations; N.5a).
+    /// `forward` on the integer path (int8 activations; N.5a): the row kernel for integer rates, the step kernel for
+    /// half-integer ones.
     pub fn forward_q8(&self, pool: &crate::SpinPool, x: &[f32], rows: usize, out: &mut [f32]) {
         let (h, f) = (self.gate.k, self.gate.n);
-        let xg = prepare_xq(&self.gate, x, rows);
-        let xu = if self.up.suh == self.gate.suh { None } else { Some(prepare_xq(&self.up, x, rows)) };
-        let xu = xu.as_ref().unwrap_or(&xg);
+        let pg = QPrep::new(&self.gate, x, rows);
+        let pu = if self.up.suh == self.gate.suh && self.up.words == self.gate.words { None } else { Some(QPrep::new(&self.up, x, rows)) };
+        let pu = pu.as_ref().unwrap_or(&pg);
         let mut g = vec![0f32; rows * f];
         let mut u = vec![0f32; rows * f];
         let tiles = f / 16;
         {
             let (gp, up) = (SendPtr(g.as_mut_ptr()), SendPtr(u.as_mut_ptr()));
             pool.run(&|i, n| {
-                // Gate tiles then up tiles, split evenly across the pool.
                 let all = 2 * tiles;
                 let (a, b) = (all * i / n, all * (i + 1) / n);
                 let (gp, up) = (&gp, &up);
                 for (lo, hi, which) in [(a.min(tiles), b.min(tiles), 0), (a.max(tiles) - tiles, b.max(tiles) - tiles, 1)] {
                     if lo < hi {
-                        let (lin, xs, yp) = if which == 0 { (&self.gate, &xg, gp.0) } else { (&self.up, xu, up.0) };
+                        let (lin, xs, yp) = if which == 0 { (&self.gate, &pg, gp.0) } else { (&self.up, pu, up.0) };
                         let y = unsafe { std::slice::from_raw_parts_mut(yp, rows * f) };
-                        gemv_inner_q8(lin, xs, rows, y, lo, hi);
+                        xs.gemv(lin, rows, y, lo, hi);
                     }
                 }
             });
@@ -431,7 +612,7 @@ impl Exl3Expert {
         for (a, &b) in g.iter_mut().zip(&u) {
             *a = *a / (1.0 + (-*a).exp()) * b;
         }
-        let xd = prepare_xq(&self.down, &g, rows);
+        let pd = QPrep::new(&self.down, &g, rows);
         let dt = h / 16;
         {
             let op = SendPtr(out.as_mut_ptr());
@@ -439,11 +620,31 @@ impl Exl3Expert {
                 let (lo, hi) = (dt * i / n, dt * (i + 1) / n);
                 if lo < hi {
                     let y = unsafe { std::slice::from_raw_parts_mut((&op).0, rows * h) };
-                    gemv_inner_q8(&self.down, &xd, rows, y, lo, hi);
+                    pd.gemv(&self.down, rows, y, lo, hi);
                 }
             });
         }
         finish(&self.down, out, rows);
+    }
+}
+
+/// A projection's quantized input for whichever integer kernel its rate takes.
+enum QPrep {
+    Row(Xq128),
+    Step(Xq),
+}
+
+impl QPrep {
+    fn new(lin: &Exl3Lin, x: &[f32], rows: usize) -> QPrep {
+        if lin.words % 16 == 0 && lin.k % 128 == 0 { QPrep::Row(prepare_xq128(lin, x, rows)) } else { QPrep::Step(prepare_xq(lin, x, rows)) }
+    }
+    fn gemv(&self, lin: &Exl3Lin, rows: usize, y: &mut [f32], nt0: usize, nt1: usize) {
+        match self {
+            QPrep::Row(q) => {
+                assert!(gemv_inner_q8r(lin, q, rows, y, nt0, nt1));
+            }
+            QPrep::Step(q) => gemv_inner_q8(lin, q, rows, y, nt0, nt1),
+        }
     }
 }
 
@@ -525,6 +726,38 @@ mod tests {
             let rel = (num / den).sqrt();
             assert!(rel < 1e-2, "words {words} rows {rows} row {r}: rel L2 {rel}");
         }
+    }
+
+    /// Row kernel (integer rate) vs the f32 kernel.
+    fn check_q8r(words: usize, rows: usize) {
+        if !crate::has_avx2() || !crate::has_vnni() {
+            return;
+        }
+        let (k, n) = (512usize, 256usize);
+        let trellis = rnd((k / 16) * (n / 16) * words, 0x51ed_270b ^ words as u32);
+        let suh: Vec<f16> = (0..k).map(|i| f16::from_f32(if i % 3 == 0 { -0.02 } else { 0.03 })).collect();
+        let svh: Vec<f16> = (0..n).map(|_| f16::from_f32(1.0)).collect();
+        let lin = Exl3Lin { trellis: trellis.as_ptr(), k, n, words, suh: suh.as_ptr(), svh: svh.as_ptr() };
+        let x: Vec<f32> = (0..rows * k).map(|i| ((i * 7919 % 1013) as f32 - 506.0) / 300.0).collect();
+        let (mut y, mut yq) = (vec![0f32; rows * n], vec![0f32; rows * n]);
+        gemv_inner(&lin, &prepare_x(&lin, &x, rows), rows, &mut y, 0, n / 16);
+        assert!(gemv_inner_q8r(&lin, &prepare_xq128(&lin, &x, rows), rows, &mut yq, 0, n / 16));
+        for r in 0..rows {
+            let (a, b) = (&y[r * n..(r + 1) * n], &yq[r * n..(r + 1) * n]);
+            let num: f32 = a.iter().zip(b).map(|(p, q)| (p - q) * (p - q)).sum();
+            let den: f32 = a.iter().map(|p| p * p).sum();
+            let rel = (num / den).sqrt();
+            assert!(rel < 1e-2, "q8r words {words} rows {rows} row {r}: rel L2 {rel}");
+        }
+    }
+
+    #[test]
+    fn q8r_matches_f32() {
+        check_q8r(48, 1);
+        check_q8r(48, 3);
+        check_q8r(32, 2);
+        check_q8r(64, 1);
+        assert!(row_plan(56).is_none());
     }
 
     #[test]
