@@ -325,6 +325,48 @@ identity or unchanged KL, confirmed on held-out cases and full W1–W5 (no overf
 - [ ] **N.4 Confirm** W1–W5 + depth sweep vs Strata, interleaved, after each landed group of changes; stop at parity on
   every row.
 
+## Phase K: KV streaming (owner, 2026-11-13; cuda LOG L-101 / L-102)
+
+Why: at the owner's 512k context our engine cannot start (all KV resident; KV + indexer 31.5 KiB/token crushes the
+expert cache to 0). Strata streams KV: the full K/V in pinned device-mapped RAM, a VRAM pool of pages managed as a
+cache. Method source: strata `include/strata/kernels/kv_stream.hpp`, `src/kernels/cuda/kv_stream.cu`,
+`src/core/layer.cpp` (kv_plan, qsa_kv_resolve), `src/prefill/prefill.cpp` (staging pool, kv_prefetch_after),
+`src/prefill/kernels.cu` (kv_append_kernel). Owner rule: every event measurable.
+
+Strata's method (what we copy): page = 4 cells (one indexer block, both KV heads, K and V); host copy authoritative,
+identity layout; VRAM pool of n_slots pages; page_table[block] = slot or -1 (residency map). Decode: after selection,
+before attention, one 1,024-thread `resolve` kernel marks hits (epoch stamp + clock ref bit), claims each missing block
+once (CAS -1 -> -2), picks victims by a CLOCK sweep that never takes a slot this call uses, re-points the table; a
+`copy` kernel pulls missed blocks from the host copy (zero-copy). Appends write the host copy always and the slot only
+if resident: nothing goes stale. Prefill: per streamed layer a full-layer identity staging pool gets cells [0, p0) from
+host by DMA, prefetched for the next layer on a copy stream; appends write host + staging + resident slots. Min
+window 4,096 cells; default 32,768. Counters in a device ctl array (epoch, hand, misses, overflow, u64 totals).
+
+Ours differs in one place, on purpose: our decode attention kernels already read K/V through a selection list of
+positions, so `resolve` also writes that list remapped to physical rows (slot * 4 + pos % 4) and the attention
+kernels run unchanged. Bit-identical to the resident engine by construction (same values, same order).
+
+- [ ] K.1 Decode streaming (BESPOKE_KV_RESIDENT=N cells, 0 = off): pinned mapped host copy per attention layer
+  (incl. the MTP layer), slot pool, map arrays, `kv_resolve` + `kv_copy` kernels (capturable), remapped selection
+  into the unchanged readers, attn_prep / attn_prep_r write host + resident slot. Gate: greedy decode and verify
+  identical to the resident engine with a small window (forces misses).
+- [ ] K.2 Prefill streaming: staging buffer per layer, stage-in from host (prefetch next layer on the copy stream),
+  publish the pass's cells to host + resident slots. Gate: gpu-forward --prefill logits bit-identical.
+- [ ] K.3 Reset / checkpoints / prompt cache / snapshots on a streamed state (export from the host copy, import into
+  it, map reset).
+- [ ] K.4 Indexer raw keys as a tail window (only the last partial block + the pass are read; 512 B/token/layer f32 =
+  3 GiB at 512k today). Gate: bit-identical.
+- [ ] K.5 VRAM accounting: streamed layers allocate slots only; the expert cache gets the rest. Measure expert cache
+  at 64k / 256k / 512k vs L-101.
+- [ ] K.6 RoPE at 512k: Strata runs `--rope-scaling yarn --rope-scale 2` (native max 262,144). Ours has no YaRN —
+  ask the owner before changing numerics.
+- [ ] K.7 Re-baseline parity at matched context (512k).
+
+Measurability (every event): device counters per layer (calls, block lookups, misses / blocks copied, evictions,
+overflow, prefill blocks staged / published); BESPOKE_PROF=ev marks `kv_resolve`, `kv_copy` (decode) and
+`kv_stage_wait`, `kv_publish` (prefill); kernels named kv_* for nsys; `BESPOKE_KV_STATS=1` prints a per-request
+summary (per layer hit rate, misses per step, MB copied, overflow) plus host-copy RAM and VRAM saved.
+
 ## Phase 3: quant kit (reusable tool) and tiers
 
 Design source: plan-so-far section F (decisions pinned 2026-11-08). The kit is a proper tool with a
