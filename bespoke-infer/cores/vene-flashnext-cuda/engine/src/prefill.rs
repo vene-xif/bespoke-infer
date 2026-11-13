@@ -596,7 +596,9 @@ impl<'a> Engine<'a> {
         // then crosses PCIe once per prompt.
         let mut pass: usize = std::env::var("BESPOKE_PF_PASS").ok().and_then(|v| v.parse().ok()).unwrap_or(16384);
         let _ = margin;
-        if pass > 0 && std::env::var("BESPOKE_PF_PASS").is_err() {
+        // A requested pass size (BESPOKE_PF_PASS) is fitted to VRAM and borrows like the default; BESPOKE_PF_PASS_FORCE=1
+        // takes it as is.
+        if pass > 0 && std::env::var("BESPOKE_PF_PASS_FORCE").is_err() {
             // Fit the pass to free VRAM (activations ~80 KB per token beside a 600 MB reserve; free includes the
             // mempool's spare reservation).
             let (free, _) = cudarc::driver::result::mem_get_info()?;
@@ -620,7 +622,7 @@ impl<'a> Engine<'a> {
             let desired = pass.min(tokens.len());
             if fit < desired && std::env::var("BESPOKE_PF_BORROW").as_deref() != Ok("0") {
                 let n_exp = self.cfg.num_experts;
-                let floor = self.cache.n_base / 2;
+                let floor = self.cache.n_base * std::env::var("BESPOKE_PF_BORROW_FLOOR_PCT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(50) / 100;
                 self.gpu.stream.synchronize()?;
                 let got = self.cache.release_chunks(self.gpu, (desired - fit) * (80 << 10), floor, &mut self.resid_host, n_exp)?;
                 self.gpu.stream.memcpy_htod(&self.resid_host, &mut self.resid_dev)?;
