@@ -3,9 +3,17 @@
 > Live state of Bespoke development (DESIGN §9a). Updated and pushed at every meaningful step. History lives in git
 > and in module LOG.md files; this file shows only the current state.
 
-**Updated:** 2026-11-13 (L-102: KV paging is the long-context enabler)
+**Updated:** 2026-11-13 (Phase K: KV streaming on, 512k context)
 
 ## Now
+
+- **KV streaming works and is on (2026-11-13, cuda LOG L-103 / L-104, WORKPLAN Phase K).** Strata's method, read from
+  its source: whole K / V (+ indexer raw keys) in pinned RAM, a 32k-cell page window per attention layer in VRAM,
+  CLOCK-managed on the device between the QSA selection and the attention; prefill stages each layer's prefix once per
+  pass, prefetched on the copy stream. Bit-identical to the resident engine (token fingerprints, greedy md5s). At the
+  owner's 512k context the expert cache is now 15.3 GiB (was: engine could not start). Cost: ~1 % prefill, ≤ 2 %
+  decode at the smallest window. VENE config now `--ctx 524288` + BESPOKE_KV_RESIDENT=32768. Open: YaRN past 262k
+  (owner decision); parity re-baseline at 512k running.
 
 - **Long-context enabler is KV paging, not CPU compute (2026-11-13, L-102).** Strata pages KV: 32k resident in VRAM
   (`--kv-resident 32768`) + full 512k KV in 40 GiB RAM, streaming the QSA-selected blocks (budget 2048). So its VRAM

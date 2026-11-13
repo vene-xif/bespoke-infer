@@ -352,11 +352,11 @@ kernels run unchanged. Bit-identical to the resident engine by construction (sam
   identical to the resident engine with a small window (forces misses).
 - [x] K.2 Prefill streaming (done, L-103; prefetch on the copy stream = K.2b, open): staging buffer per layer, stage-in from host (prefetch next layer on the copy stream),
   publish the pass's cells to host + resident slots. Gate: gpu-forward --prefill logits bit-identical.
-- [ ] K.3 Reset / checkpoints / prompt cache / snapshots on a streamed state (export from the host copy, import into
+- [x] K.3 (done, L-104) Reset / checkpoints / prompt cache / snapshots on a streamed state (export from the host copy, import into
   it, map reset).
-- [ ] K.4 Indexer raw keys as a tail window (only the last partial block + the pass are read; 512 B/token/layer f32 =
+- [x] K.4 (done differently, L-104: raw keys of streamed layers in pinned RAM) Indexer raw keys as a tail window (only the last partial block + the pass are read; 512 B/token/layer f32 =
   3 GiB at 512k today). Gate: bit-identical.
-- [ ] K.5 VRAM accounting: streamed layers allocate slots only; the expert cache gets the rest. Measure expert cache
+- [x] K.5 (done, L-104: 512k → 15.3 GiB of experts) VRAM accounting: streamed layers allocate slots only; the expert cache gets the rest. Measure expert cache
   at 64k / 256k / 512k vs L-101.
 - [ ] K.6 RoPE at 512k: Strata runs `--rope-scaling yarn --rope-scale 2` (native max 262,144). Ours has no YaRN —
   ask the owner before changing numerics.

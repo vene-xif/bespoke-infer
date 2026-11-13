@@ -1549,3 +1549,25 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
 - **Open (measured):** prefill stage-in runs at ~1.4 GB/s (1.2 GB in 0.85 s at 49k): it queues on the H2D copy
   engine behind the layer's expert-pool copies. Next: prefetch the next attention layer's prefix on the copy stream
   (Strata's kv_prefetch_after) — K.2b. K.3 checkpoints / prompt cache, K.4 raw-key tail, K.5 VRAM at 512k.
+
+## L-104 · KV streaming at 512k: K.2b prefetch, K.3 checkpoints, K.4 raw keys in RAM, K.5 VRAM — ADOPTED (VENE config)
+- **K.2b (Strata's kv_prefetch_after):** at each layer start, after the pool copies are queued, the next streamed
+  attention layer's prefix [0, p0) is staged on the copy stream into its staging copy (one in VRAM at a time); the
+  attention waits on its event. 49k prompt: blocking stage-in 845 ms → 0.1 ms; prefetch 49 ms on the copy stream
+  (~24 GB/s), 0.1 ms of it waited for. Remaining exposed: publish D2H ~68 ms per 49k prompt.
+- **K.3:** a streamed layer's checkpoint K / V sections are its host copy (device-mapped, identical layout): prompt
+  cache entries move freely between streamed and resident engines; import goes into the host copy after reset().
+- **K.4:** streamed layers keep the indexer raw keys (f32, 512 B / cell / layer; only read when a block completes) in
+  pinned mapped RAM: −3.3 GiB VRAM at 512k, kernels unchanged.
+- **K.5, expert cache vs context (serve startup, full context allocated up front, window 32,768):**
+  64k 16.0 GiB (resident 14.8), 256k 15.7 GiB (resident 8.3), **512k 15.3 GiB (resident: 0 slots, engine would not
+  start, L-101)**. Host RAM pinned at 512k: 16.25 GiB (K / V + raw keys). Left per context in VRAM: block keys only.
+- **Identity:** greedy token fingerprints identical to resident on deep32k / deep64k (gate after every step); shell
+  ckin at ctx 524288 + window 32,768: md5 f7b77b97c0 / a5c3f1189d, same as resident.
+- **Cost (`sim/kvab.sh`, ckin through the shell, interleaved ×2, prompt ms):** A resident 64k ctx 16,174 / 16,476
+  (32k), 26,318 / 27,005 (64k on a 16k checkpoint); B streamed 64k ctx 16,388 / 16,493, 26,898 / 27,079 (+0.3–2 %);
+  C streamed 512k ctx 18,678 / 16,949, 27,889 / 27,249 — the first request after start pays for 16 GB more pinned
+  RAM (page cache for the n-gram rows, as L-079); the second is within 3 %.
+- **Adopted:** shell-vene.toml `--ctx 524288`, BESPOKE_KV_RESIDENT=32768 (Strata's setup default), BESPOKE_KV_STATS=1
+  (a per-job [kv] line in the core log). **Open (K.6, owner):** positions past 262,144 (native max) use plain RoPE;
+  Strata runs YaRN ×2 there. Nothing in the benches goes past 64k.

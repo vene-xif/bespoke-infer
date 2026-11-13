@@ -1223,3 +1223,10 @@ Entry template:
   the whole prefix per round.
 - Next: K.2b stage-in prefetch (now ~1.4 GB/s behind the expert-pool copies), K.3 checkpoints / prompt cache, K.4
   raw-key tail, K.5 VRAM at 512k.
+
+## K.2b – K.5 · KV streaming at 512k, adopted · 2026-11-13
+- K.2b prefetch hides the stage-in (845 ms blocking → 0.1 ms on a 49k prompt); K.3 checkpoints through the host copy
+  (shell ckin md5s identical, 16k checkpoint resume works); K.4 raw keys in RAM; K.5 expert cache at 512k 15.3 GiB
+  (resident could not start). A/B through the shell (`sim/kvab.sh`): streaming +0.3–2 % prefill; 512k's 16 GB of
+  pinned RAM costs the first request after start (page cache), then within 3 %. Config switched to 512k + 32k window.
+  cuda LOG L-104. Next: parity re-baseline at 512k (K.7); YaRN question to the owner (K.6).
