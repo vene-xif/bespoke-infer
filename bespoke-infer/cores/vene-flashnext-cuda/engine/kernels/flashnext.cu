@@ -4493,6 +4493,93 @@ extern "C" __global__ void dense_gemm3(const half* __restrict__ w, const float* 
     }
 }
 
+// Prefill HC up-mix fused (cuda LOG L-098): mixed[t, i] = mean_s sigmoid(up[t, s*h + i]) * normed[t, s*h + i] with
+// up = down · W_up^T computed in place (W_up [hc*h, in] f16 / int8, hc = 4): warp s of a block computes the output rows
+// s*h + i0 .. +15 for 64 tokens exactly as dense_gemm3 (ksplit 1) does, the sigmoids meet in shared memory and the
+// mean is taken in hc_mix_rows' order (bit-identical to dense_gemm3 + dense_reduce + hc_mix_rows). The [T, hc*h] up
+// tensor is never written. grid (h / 16, ceil(T / 64)), 128 threads; in % 16 == 0.
+extern "C" __global__ void __launch_bounds__(128) hc_upmix(const half* __restrict__ w, const float* __restrict__ x,
+    const float* __restrict__ normed, float* __restrict__ mixed, int T, int h, int in, int wtype)
+{
+    constexpr int HC = 4;
+    __shared__ __align__(16) half sX[64][64 + 8];
+    __shared__ float sU[HC][64][17];
+    const int out = HC * h;
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, q = lane & 3, gid = lane >> 2;
+    int i0 = blockIdx.x * 16, m0 = blockIdx.y * 64;
+    int r0 = warp * h + i0 + gid, r1 = r0 + 8;
+    const half* w0 = w + (size_t) r0 * in;
+    const half* w1 = w + (size_t) r1 * in;
+    const int8_t* qb = (const int8_t*) w;
+    const half* qs = (const half*) (qb + (size_t) out * in);
+    auto pair = [&](int r, int k) -> uint32_t {
+        if (wtype != 3) return *(const uint32_t*) ((r == r0 ? w0 : w1) + k);
+        size_t idx = (size_t) r * in + k;
+        float sc = __half2float(qs[idx >> 5]);
+        half2 hh = __floats2half2_rn((float) qb[idx] * sc, (float) qb[idx + 1] * sc);
+        return *reinterpret_cast<uint32_t*>(&hh);
+    };
+    float c[8][4];
+#pragma unroll
+    for (int g = 0; g < 8; ++g) c[g][0] = c[g][1] = c[g][2] = c[g][3] = 0.f;
+    for (int k0 = 0; k0 < in; k0 += 64)
+    {
+        uint32_t a[4][4];
+#pragma unroll
+        for (int kk = 0; kk < 4; ++kk)
+        {
+            int k = k0 + kk * 16;
+            bool in_k = k < in;
+            a[kk][0] = in_k ? pair(r0, k + 2 * q) : 0u;
+            a[kk][1] = in_k ? pair(r1, k + 2 * q) : 0u;
+            a[kk][2] = in_k ? pair(r0, k + 8 + 2 * q) : 0u;
+            a[kk][3] = in_k ? pair(r1, k + 8 + 2 * q) : 0u;
+        }
+        for (int i = threadIdx.x; i < 64 * 16; i += blockDim.x)
+        {
+            int r = i / 16, cc = (i % 16) * 4;
+            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (m0 + r < T && k0 + cc < in) v = *(const float4*) (x + (size_t) (m0 + r) * in + k0 + cc);
+            *(half2*) &sX[r][cc] = __floats2half2_rn(v.x, v.y);
+            *(half2*) &sX[r][cc + 2] = __floats2half2_rn(v.z, v.w);
+        }
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < 4; ++kk)
+        {
+            if (k0 + kk * 16 >= in) break;
+#pragma unroll
+            for (int g = 0; g < 8; ++g)
+            {
+                const half* xs = &sX[g * 8 + gid][kk * 16];
+                mma16816(c[g], a[kk][0], a[kk][1], a[kk][2], a[kk][3], *(const uint32_t*) (xs + 2 * q), *(const uint32_t*) (xs + 8 + 2 * q));
+            }
+        }
+        __syncthreads();
+    }
+    // dense_reduce adds the single split to 0.f: the same here (keeps -0.f -> +0.f as it did).
+#pragma unroll
+    for (int g = 0; g < 8; ++g)
+    {
+        int tl = g * 8 + 2 * q;
+        sU[warp][tl][gid] = sigm(0.f + c[g][0]);
+        sU[warp][tl + 1][gid] = sigm(0.f + c[g][1]);
+        sU[warp][tl][gid + 8] = sigm(0.f + c[g][2]);
+        sU[warp][tl + 1][gid + 8] = sigm(0.f + c[g][3]);
+    }
+    __syncthreads();
+    for (int idx = threadIdx.x; idx < 64 * 16; idx += blockDim.x)
+    {
+        int tl = idx / 16, il = idx % 16, t = m0 + tl, i = i0 + il;
+        if (t >= T) continue;
+        const float* nr = normed + (size_t) t * out + i;
+        float a = 0.f;
+#pragma unroll
+        for (int s2 = 0; s2 < HC; ++s2) a += sU[s2][tl][il] * nr[(size_t) s2 * h];
+        mixed[(size_t) t * h + i] = a / HC;
+    }
+}
+
 // Rows versions of hc_down_inj / hc_up_mix (verify, T <= 8): weights read once for all rows; each row's sums in the
 // order of the single-row kernels (bit-identical per row). x rows at stride `in`, outputs at stride n_down / hc / h.
 extern "C" __global__ void hc_down_inj_rows(const void* __restrict__ w_down, const void* __restrict__ w_inj, int wtype,

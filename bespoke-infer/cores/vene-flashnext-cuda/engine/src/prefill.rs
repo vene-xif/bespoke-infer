@@ -67,6 +67,7 @@ pub struct PrefillKernels {
     /// The grouped expert GEMMs are the 8-warp ones (BESPOKE_PF_GRP8, L-096): 128 columns a block.
     grp8: bool,
     dense3: Option<CudaFunction>,
+    hc_upmix: Option<CudaFunction>,
 }
 
 /// gdnc_scan's dynamic shared memory (kernels/prefill.cu GDNC_SMEM) and the chunked scan's super-block (tokens).
@@ -90,8 +91,8 @@ impl PrefillKernels {
             let fm = ctx.load_module(Ptx::from_binary(crate::cubins::FLASHNEXT.to_vec()))?;
             Some(fm.load_function("exl3_gemm3")?)
         };
-        let (gemm2, gemm2_g, gemm2_gu, dense3, grp8) = if std::env::var("BESPOKE_PF_GEMM").as_deref() == Ok("1") {
-            (None, None, None, None, false)
+        let (gemm2, gemm2_g, gemm2_gu, dense3, grp8, hc_upmix) = if std::env::var("BESPOKE_PF_GEMM").as_deref() == Ok("1") {
+            (None, None, None, None, false, None)
         } else {
             let fm = ctx.load_module(Ptx::from_binary(crate::cubins::FLASHNEXT.to_vec()))?;
             // BESPOKE_PF_H16ACC=1 (N.3f): the dense EXL3 GEMM accumulates each 64-k slab in f16 (2x mma rate).
@@ -115,7 +116,9 @@ impl PrefillKernels {
             let grp8 = hx.is_empty() && std::env::var("BESPOKE_PF_GRP8").as_deref() != Ok("0");
             let hx = if grp8 { "8" } else { hx };
             (Some(fm.load_function(g2name)?), Some(fm.load_function(&format!("exl3_gemm2_grouped{hx}"))?),
-             Some(fm.load_function(&format!("exl3_gemm2_grouped_gu{hx}"))?), Some(fm.load_function("dense_gemm3")?), grp8)
+             Some(fm.load_function(&format!("exl3_gemm2_grouped_gu{hx}"))?), Some(fm.load_function("dense_gemm3")?), grp8,
+             // L-098: the HC up projection fused with the mix (default; BESPOKE_PF_UPMIX=0 off).
+             (std::env::var("BESPOKE_PF_UPMIX").as_deref() != Ok("0")).then(|| fm.load_function("hc_upmix")).transpose()?)
         };
         let rot_w = std::env::var("BESPOKE_ROT_W").as_deref() != Ok("0");
         let rw = |name: &str| if rot_w { format!("{name}_w") } else { name.to_owned() };
@@ -132,6 +135,7 @@ impl PrefillKernels {
             gemm2_gu,
             grp8,
             dense3,
+            hc_upmix,
             rot_in: f(&rw("rot_rows_in"))?,
             rot_out: f(&rw("rot_rows_out"))?,
             gemm: f("exl3_gemm")?,
@@ -281,19 +285,25 @@ impl<'a> Engine<'a> {
             // projection [1,024 × 10,240 → 320] ran 160 blocks at 16 % achieved occupancy with 164).
             let target: usize = std::env::var("BESPOKE_PF_DENSE_TARGET").ok().and_then(|v| v.parse().ok()).unwrap_or(492);
             let ksplit = (target / blocks.max(1)).clamp(1, (inp / 512).max(1)).min(16);
-            let mut part = tmp::<f32>(&s, ksplit * t * out)?;
+            // One split: the GEMM writes y directly (dense_reduce was a copy; cuda LOG L-098). BESPOKE_PF_DENSE_COPY=1 keeps it.
+            let direct = ksplit == 1 && std::env::var("BESPOKE_PF_DENSE_COPY").as_deref() != Ok("1");
+            let mut part = if direct { tmp::<f32>(&s, 1)? } else { tmp::<f32>(&s, ksplit * t * out)? };
             let ks = ksplit as i32;
+            let dst = if direct { &mut y } else { &mut part };
             match (&pk.dense3, w.wtype) {
                 (Some(d3), 0 | 3) if inp % 32 == 0 || w.wtype == 0 => {
                     let mut b = s.launch_builder(d3);
-                    b.arg(&w.data).arg(x).arg(&mut part).arg(&ti).arg(&oi).arg(&ii).arg(&ks).arg(&w.wtype);
+                    b.arg(&w.data).arg(x).arg(dst).arg(&ti).arg(&oi).arg(&ii).arg(&ks).arg(&w.wtype);
                     unsafe { b.launch(g3(out.div_ceil(64), t.div_ceil(64), ksplit, 128, 0))? };
                 }
                 _ => {
                     let mut b = s.launch_builder(&pk.dense2);
-                    b.arg(&w.data).arg(x).arg(&mut part).arg(&ti).arg(&oi).arg(&ii).arg(&ks).arg(&w.wtype);
+                    b.arg(&w.data).arg(x).arg(dst).arg(&ti).arg(&oi).arg(&ii).arg(&ks).arg(&w.wtype);
                     unsafe { b.launch(g3(out.div_ceil(64), t.div_ceil(64), ksplit, 128, 0))? };
                 }
+            }
+            if direct {
+                return Ok(y);
             }
             let n = (t * out) as i32;
             let mut b = s.launch_builder(&pk.dense_reduce);
@@ -332,10 +342,19 @@ impl<'a> Engine<'a> {
             b.arg(&mut down).arg(&n).arg(&div);
             unsafe { b.launch(flat(len))? };
         }
-        let up = self.dense_rows(&format!("{p}.input_mix_weight_up.weight"), &down, t)?;
         let mut mixed = tmp::<f32>(&s, t * h)?;
         let (hi, hci, ti) = (h as i32, hc as i32, t as i32);
+        let wup = dget(&self.dense, &format!("{p}.input_mix_weight_up.weight"))?;
+        let win = wup.shape.iter().skip(1).product::<usize>();
+        if let (Some(k), true) = (pk.hc_upmix.as_ref(), hc == 4 && h % 16 == 0 && win % 16 == 0 && matches!(wup.wtype, 0 | 3)
+            && (wup.wtype == 0 || win % 32 == 0) && wup.shape[0] == hc * h)
         {
+            let (ini, wt) = (win as i32, wup.wtype);
+            let mut b = s.launch_builder(k);
+            b.arg(&wup.data).arg(&down).arg(&normed).arg(&mut mixed).arg(&ti).arg(&hi).arg(&ini).arg(&wt);
+            unsafe { b.launch(g2(h / 16, t.div_ceil(64), 128, 0))? };
+        } else {
+            let up = self.dense_rows(&format!("{p}.input_mix_weight_up.weight"), &down, t)?;
             let mut b = s.launch_builder(&pk.hc_mix);
             b.arg(&normed).arg(&up).arg(&mut mixed).arg(&hi).arg(&hci).arg(&ti);
             unsafe { b.launch(flat(t * h))? };
