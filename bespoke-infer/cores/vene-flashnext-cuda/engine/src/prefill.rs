@@ -61,6 +61,7 @@ pub struct PrefillKernels {
     add_shared: CudaFunction,
     /// EXL3 GEMM v2 (mma, weights decoded into fragments; flashnext module). BESPOKE_PF_GEMM=1: the old one.
     gemm2: Option<CudaFunction>,
+    gemm2_t128: Option<CudaFunction>,
     gemm3: Option<CudaFunction>,
     gemm2_g: Option<CudaFunction>,
     gemm2_gu: Option<CudaFunction>,
@@ -130,6 +131,12 @@ impl PrefillKernels {
             hess,
             add_shared,
             gemm2,
+            gemm2_t128: if std::env::var("BESPOKE_PF_G2T").as_deref() == Ok("128") {
+                let fm = ctx.load_module(Ptx::from_binary(crate::cubins::FLASHNEXT.to_vec()))?;
+                Some(fm.load_function("exl3_gemm2_sw4t")?)
+            } else {
+                None
+            },
             gemm3,
             gemm2_g,
             gemm2_gu,
@@ -246,6 +253,10 @@ impl<'a> Engine<'a> {
                 let mut b = s.launch_builder(g3);
                 b.arg(&d).arg(&xr).arg(&mut y).arg(&ti);
                 unsafe { b.launch(g2(n.div_ceil(32), t.div_ceil(256), 256, 0))? };
+            } else if let Some(k) = pk.gemm2_t128.as_ref() {
+                let mut b = s.launch_builder(k);
+                b.arg(&d).arg(&xr).arg(&mut y).arg(&ti);
+                unsafe { b.launch(g2(n.div_ceil(64), t.div_ceil(128), 128, 0))? };
             } else {
                 let mut b = s.launch_builder(pk.gemm2.as_ref().unwrap_or(&pk.gemm));
                 b.arg(&d).arg(&xr).arg(&mut y).arg(&ti);

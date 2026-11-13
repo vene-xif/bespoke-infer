@@ -1412,3 +1412,20 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
 - **Speed:** 4k cases: attention 229 → 155 ms (−32 %). Serving W5 code-1: 64k (48,949 new tokens on 16k reused)
   32.0–32.9 → 26.4–26.6 s (~1,845 t/s, Strata ~1,936: 0.95); 32k 18.6–19.8 → 16.5–18.3 s (1,780–1,970 t/s,
   Strata 1,647).
+
+## L-098 · HC up projection fused with the mix (hc_upmix); ksplit-1 dense GEMMs write y directly — ADOPTED
+- **Why (nsys pf64k after L-097):** per sublayer the HC up projection [T, 320] → [T, 10,240] (dense_gemm3, ksplit 1)
+  wrote 40 MB a micro-batch that dense_reduce then copied (0.48 s at 64k) and hc_mix_rows read once (0.53 s).
+  SlenderEngine fuses the same pair (HC_UPMIX).
+- **Change:** hc_upmix: warp s of a block computes rows s*h + i0 .. +15 for 64 tokens as dense_gemm3 does, the
+  sigmoids meet in shared memory, the mean in hc_mix_rows' order; the up tensor is never written. dense_rows with one
+  split writes y directly. BESPOKE_PF_UPMIX=0 / BESPOKE_PF_DENSE_COPY=1 restore the old path.
+- **Result (gpu-forward --prefill code_4097 + natural_4097):** logits bit-identical; up + reduce + mix 317 → 269 ms;
+  all kernels 3,408 → 3,342 ms (−2 %).
+
+## Note · VENE's 3090 runs gpu-unlock (f16/bf16 MMA with f32 accumulate at full rate, ~125 TF)
+- Roofline numbers here use the unlocked ceiling. The dense EXL3 GEMM (GDN qkv, 1,024 × 2,560 → 10,240) at 0.88 ms
+  is ~61 TF, ~50 % of it. ncu (prof/ncu-sw8, clocks locked 1.67 GHz): exl3_gemm2_sw8 tensor pipe active 61 % of
+  cycles, occupancy 30 % (2 blocks of 8 warps), stalls wait 6.9k / math-pipe throttle 6.0k / barrier 3.1k samples;
+  exl3_gemm2_grouped_gu8 pipe 64 %, occupancy 47 %, math-pipe throttle 10.2k / wait 6.2k / barrier 4.3k. L-074's f16
+  accumulation cannot gain on this card (the unlock already gives f32 accumulation the f16 rate).
