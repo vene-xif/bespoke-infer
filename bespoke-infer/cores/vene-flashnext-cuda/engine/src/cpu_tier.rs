@@ -195,6 +195,16 @@ impl CpuTier {
                         let xq = (!f32_ref && !fwd_old && matches!(experts, Experts::Q4(_))).then(|| bespoke_cpu::Q8Act::quantize(&x, rows, h));
                         let t1 = std::time::Instant::now();
                         t_in += (t1 - t0).as_secs_f64();
+                        // EXL3 (N.5a): the post's experts in one batch (four pool phases for all of them).
+                        if let (Experts::Exl3(ex), false, false) = (&experts, dry, f32_ref) {
+                            let ids: Vec<usize> = (0..n).map(|q| std::ptr::read_volatile(hp.add(34 + 2 * q)) as usize).collect();
+                            let refs: Vec<&Exl3Expert> = ids.iter().map(|&id| &ex[id]).collect();
+                            let tf = std::time::Instant::now();
+                            let outp = std::slice::from_raw_parts_mut((hp.add(256) as *mut f32).add(8 * h), n * rows * h);
+                            bespoke_cpu::exl3::forward_q8_batch(&pool, &refs, &x, rows, outp);
+                            fw[rows].0 += n as u64;
+                            fw[rows].1 += tf.elapsed().as_secs_f64();
+                        } else {
                         for q in 0..n {
                             if dry {
                                 std::ptr::write_bytes((hp.add(256) as *mut f32).add(8 * h + q * rows * h), 0, rows * h);
@@ -217,6 +227,7 @@ impl CpuTier {
                             fw[rows].1 += (tw - tf).as_secs_f64();
                             std::ptr::copy_nonoverlapping(y.as_ptr(), (hp.add(256) as *mut f32).add(8 * h + q * rows * h), rows * h);
                             t_out += tw.elapsed().as_secs_f64();
+                        }
                         }
                     }
                     done.store(v, Ordering::Release);

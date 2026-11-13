@@ -868,6 +868,112 @@ impl PhaseTimer {
     }
 }
 
+/// All of a post's experts at once (N.5a, Strata's organisation: the CPU's throughput comes from many experts per
+/// dispatch, not from splitting one expert): x (`rows × h`) is every expert's input; out[e] (`rows × h`) its output.
+/// Four pool phases for the whole batch — preps (gate / up of every expert), every gate + up tile, rotations + SwiGLU
+/// + down preps (per expert), every down tile, down rotations (per expert) — instead of ~6 barriers per expert.
+pub fn forward_q8_batch(pool: &crate::SpinPool, experts: &[&Exl3Expert], x: &[f32], rows: usize, out: &mut [f32]) {
+    let ne = experts.len();
+    if ne == 0 {
+        return;
+    }
+    let (h, f) = (experts[0].gate.k, experts[0].gate.n);
+    let tm = PhaseTimer::new();
+    struct Cells<T>(Vec<std::cell::UnsafeCell<Option<T>>>);
+    unsafe impl<T> Sync for Cells<T> {}
+    impl<T> Cells<T> {
+        fn at(&self, i: usize) -> *mut Option<T> {
+            self.0[i].get()
+        }
+    }
+    let cell = |n: usize| -> Cells<QPrep> { Cells((0..n).map(|_| std::cell::UnsafeCell::new(None)).collect()) };
+    // phase 1: gate / up preps, one job each
+    let pgu = cell(2 * ne);
+    pool.run(&|i, n| {
+        for j in (2 * ne) * i / n..(2 * ne) * (i + 1) / n {
+            let ex = experts[j / 2];
+            let lin = if j % 2 == 0 { &ex.gate } else { &ex.up };
+            unsafe { *pgu.at(j) = Some(QPrep::new_serial(lin, x, rows)) };
+        }
+    });
+    tm.mark(0);
+    // phase 2: every gate + up tile of every expert, split evenly
+    let tiles = f / 16;
+    let mut gu = vec![0f32; ne * 2 * rows * f];
+    {
+        let gp = SendPtr(gu.as_mut_ptr());
+        let total = ne * 2 * tiles;
+        pool.run(&|i, n| {
+            let gp = &gp;
+            let (a, b) = (total * i / n, total * (i + 1) / n);
+            let mut t = a;
+            while t < b {
+                let pj = t / tiles; // (expert, proj) index
+                let lo = t % tiles;
+                let hi = (lo + (b - t)).min(tiles);
+                let ex = experts[pj / 2];
+                let lin = if pj % 2 == 0 { &ex.gate } else { &ex.up };
+                let y = unsafe { std::slice::from_raw_parts_mut(gp.0.add(pj * rows * f), rows * f) };
+                unsafe { (*pgu.at(pj)).as_ref().unwrap() }.gemv(lin, rows, y, lo, hi);
+                t += hi - lo;
+            }
+        });
+    }
+    tm.mark(1);
+    // phase 3: rotations, SwiGLU and the down prep, one job per expert
+    let pdn = cell(ne);
+    {
+        let gp = SendPtr(gu.as_mut_ptr());
+        pool.run(&|i, n| {
+            let gp = &gp;
+            for e in ne * i / n..ne * (i + 1) / n {
+                let ex = experts[e];
+                let g = unsafe { std::slice::from_raw_parts_mut(gp.0.add(2 * e * rows * f), rows * f) };
+                let u = unsafe { std::slice::from_raw_parts_mut(gp.0.add((2 * e + 1) * rows * f), rows * f) };
+                finish(&ex.gate, g, rows);
+                finish(&ex.up, u, rows);
+                for (a, &b) in g.iter_mut().zip(u.iter()) {
+                    *a = *a / (1.0 + (-*a).exp()) * b;
+                }
+                unsafe { *pdn.at(e) = Some(QPrep::new_serial(&ex.down, g, rows)) };
+            }
+        });
+    }
+    tm.mark(2);
+    tm.mark(3);
+    // phase 4: every down tile, then each expert's output rotation
+    let dt = h / 16;
+    {
+        let op = SendPtr(out.as_mut_ptr());
+        let total = ne * dt;
+        pool.run(&|i, n| {
+            let op = &op;
+            let (a, b) = (total * i / n, total * (i + 1) / n);
+            let mut t = a;
+            while t < b {
+                let e = t / dt;
+                let lo = t % dt;
+                let hi = (lo + (b - t)).min(dt);
+                let y = unsafe { std::slice::from_raw_parts_mut(op.0.add(e * rows * h), rows * h) };
+                unsafe { (*pdn.at(e)).as_ref().unwrap() }.gemv(&experts[e].down, rows, y, lo, hi);
+                t += hi - lo;
+            }
+        });
+    }
+    tm.mark(4);
+    {
+        let op = SendPtr(out.as_mut_ptr());
+        pool.run(&|i, n| {
+            let op = &op;
+            for e in ne * i / n..ne * (i + 1) / n {
+                let y = unsafe { std::slice::from_raw_parts_mut(op.0.add(e * rows * h), rows * h) };
+                finish(&experts[e].down, y, rows);
+            }
+        });
+    }
+    tm.mark(5);
+}
+
 /// A projection's quantized input for whichever integer kernel its rate takes.
 enum QPrep {
     Row(Xq128),
@@ -875,6 +981,10 @@ enum QPrep {
 }
 
 impl QPrep {
+    fn new_serial(lin: &Exl3Lin, x: &[f32], rows: usize) -> QPrep {
+        if lin.words % 16 == 0 && lin.k % 128 == 0 { QPrep::Row(prepare_xq128(lin, x, rows)) } else { QPrep::Step(prepare_xq(lin, x, rows)) }
+    }
+
     fn new(pool: &crate::SpinPool, lin: &Exl3Lin, x: &[f32], rows: usize) -> QPrep {
         if lin.words % 16 == 0 && lin.k % 128 == 0 {
             QPrep::Row(if std::env::var("BESPOKE_CPU_PREP_SERIAL").is_ok() { prepare_xq128(lin, x, rows) } else { prepare_xq128_par(pool, lin, x, rows) })
