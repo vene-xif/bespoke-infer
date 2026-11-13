@@ -1212,3 +1212,14 @@ Entry template:
   attention is already sparse (budget 2048), so we hold far more KV resident than we read.
 - Corrected: the long-context gap is KV paging exploiting QSA sparsity (cuda LOG L-102). CPU expert compute is
   secondary. Scope KV paging next; re-baseline parity at matched context after.
+
+## K.1 / K.2 · KV streaming works, bit-identical · 2026-11-13
+- Read Strata's KV streaming source (kv_stream.hpp/.cu, layer.cpp, prefill.cpp, kernels.cu); built ours (cuda LOG
+  L-103): pinned RAM host copy, 4-cell page pool, kv_resolve / kv_copy (CLOCK), resolve emits the remapped selection so
+  the decode attention kernels are unchanged, prefill staging copy per layer per pass + publish, MTP rows append-only.
+- Gate passed: deep32k / deep64k greedy plain + speculative token fingerprints identical to resident at the minimum
+  window; ≤ 2 % decode cost; all events counted (BESPOKE_KV_STATS).
+- Fixed on the way: a full device clone of raw keys per prefill micro-batch; quadratic re-staging; MTP rows staging
+  the whole prefix per round.
+- Next: K.2b stage-in prefetch (now ~1.4 GB/s behind the expert-pool copies), K.3 checkpoints / prompt cache, K.4
+  raw-key tail, K.5 VRAM at 512k.

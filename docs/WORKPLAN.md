@@ -346,11 +346,11 @@ Ours differs in one place, on purpose: our decode attention kernels already read
 positions, so `resolve` also writes that list remapped to physical rows (slot * 4 + pos % 4) and the attention
 kernels run unchanged. Bit-identical to the resident engine by construction (same values, same order).
 
-- [ ] K.1 Decode streaming (BESPOKE_KV_RESIDENT=N cells, 0 = off): pinned mapped host copy per attention layer
+- [x] K.1 Decode streaming (BESPOKE_KV_RESIDENT=N cells, 0 = off; done 2026-11-13, cuda LOG L-103): pinned mapped host copy per attention layer
   (incl. the MTP layer), slot pool, map arrays, `kv_resolve` + `kv_copy` kernels (capturable), remapped selection
   into the unchanged readers, attn_prep / attn_prep_r write host + resident slot. Gate: greedy decode and verify
   identical to the resident engine with a small window (forces misses).
-- [ ] K.2 Prefill streaming: staging buffer per layer, stage-in from host (prefetch next layer on the copy stream),
+- [x] K.2 Prefill streaming (done, L-103; prefetch on the copy stream = K.2b, open): staging buffer per layer, stage-in from host (prefetch next layer on the copy stream),
   publish the pass's cells to host + resident slots. Gate: gpu-forward --prefill logits bit-identical.
 - [ ] K.3 Reset / checkpoints / prompt cache / snapshots on a streamed state (export from the host copy, import into
   it, map reset).

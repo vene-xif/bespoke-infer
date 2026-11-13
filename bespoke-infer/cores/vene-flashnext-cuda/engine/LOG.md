@@ -1524,3 +1524,28 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   full K/V + raw_keys in RAM, gather the selected ~2048 blocks' K/V into a VRAM working buffer per step. Tractable;
   the attention already consumes a gathered/selected set.
 - **Next:** scope KV paging as the long-context work; re-baseline parity at matched context once it exists.
+
+## L-103 · KV streaming, decode + prefill (Phase K.1 / K.2; BESPOKE_KV_RESIDENT=N) — WORKS, bit-identical (opt-in)
+- **Method (Strata's, read from source: kv_stream.hpp / kv_stream.cu, layer.cpp kv_plan, prefill.cpp staging pool):**
+  the authoritative K / V of every attention layer (13 incl. MTP) in pinned device-mapped RAM, identity layout; the
+  layer's kcache / vcache become a pool of 4-cell pages; page table = residency map. Decode: `kv_resolve` (one
+  1,024-thread block: hits stamped + clock bit, misses claimed once by CAS, victims by a CLOCK sweep that never takes a
+  page this call uses) then `kv_copy` (zero-copy from RAM), between the selection and the attention. Appends
+  (attn_prep / attn_prep_r) write the host copy always, the page only if resident. Prefill: per layer a full-layer
+  identity staging copy, prefix staged in once per pass (reused across the layer's micro-batches), each micro-batch's
+  cells published to RAM (DMA) and to resident pages (`kv_publish`).
+- **Ours on top:** resolve also emits each row's selection remapped to slot rows, so the decode attention kernels run
+  unchanged. MTP KV catch-up rows are append-only (no attention: its output was discarded anyway) and stage only the
+  touched page (was the whole MTP prefix per speculative round: 3.3 GB at 24k, ~1 GiB per round at 512k).
+- **Also fixed:** prefill `qsa_blocks` cloned the layer's whole raw-key buffer (a device copy) every micro-batch to
+  dodge a borrow; now a pointer (bit-identical; part of the 240 GB DtoD in the pf64k profile).
+- **Gate (`sim/kv1.sh`, greedy plain + speculative 256 tokens, token-stream fingerprints):** deep32k @24,576 and
+  deep64k @49,152 (2 / 3 prefill passes), streamed arm at the minimum window (16,480 cells): fingerprints identical to
+  resident (71a2c785… / c5f2773f…), overflow 0. Page hit 96–97.5 % (24k) / 91–93 % (49k), 20–63 pages per resolve.
+  Speed at that minimum window: plain 52.4 → 51.5, 51.5 → 51.6 t/s; speculative 69.6 → 68.8, 56.4 → 57.2 (≤ 2 %).
+- **Measurable events:** device counters per layer (resolves, page lookups, misses, evictions, max per call, overflow,
+  prefill slot refreshes), host totals (MB staged in / published), CUDA-event ms of stage-in and publish, BESPOKE_PROF=ev
+  marks kv_resolve / kv_copy; `BESPOKE_KV_STATS=1` (=2 per layer) prints at each reset, gpu-spec-eval after each run.
+- **Open (measured):** prefill stage-in runs at ~1.4 GB/s (1.2 GB in 0.85 s at 49k): it queues on the H2D copy
+  engine behind the layer's expert-pool copies. Next: prefetch the next attention layer's prefix on the copy stream
+  (Strata's kv_prefetch_after) — K.2b. K.3 checkpoints / prompt cache, K.4 raw-key tail, K.5 VRAM at 512k.
