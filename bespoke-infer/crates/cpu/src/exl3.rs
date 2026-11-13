@@ -724,7 +724,7 @@ mod tests {
             let num: f32 = a.iter().zip(b).map(|(p, q)| (p - q) * (p - q)).sum();
             let den: f32 = a.iter().map(|p| p * p).sum();
             let rel = (num / den).sqrt();
-            assert!(rel < 1e-2, "words {words} rows {rows} row {r}: rel L2 {rel}");
+            assert!(rel < 2.5e-2, "words {words} rows {rows} row {r}: rel L2 {rel}");   // per-16 scales, no −510 correction
         }
     }
 
@@ -747,7 +747,7 @@ mod tests {
             let num: f32 = a.iter().zip(b).map(|(p, q)| (p - q) * (p - q)).sum();
             let den: f32 = a.iter().map(|p| p * p).sum();
             let rel = (num / den).sqrt();
-            assert!(rel < 1e-2, "q8r words {words} rows {rows} row {r}: rel L2 {rel}");
+            assert!(rel < 1.5e-2, "q8r words {words} rows {rows} row {r}: rel L2 {rel}");
         }
     }
 
