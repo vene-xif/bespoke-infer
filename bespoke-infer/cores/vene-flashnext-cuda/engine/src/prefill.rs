@@ -777,7 +777,7 @@ impl<'a> Engine<'a> {
             }
             let attn = c.layer_types[l] == "full_attention";
             let (mixed, inj) = self.gated_residual_rows(&format!("{P}.layers.{l}.attn_hyper_connection"), &hs, t, true)?;
-            let out = if attn { self.attn_rows(l, &mixed, t, p0)? } else { self.gdn_rows(l, &mixed, t)? };
+            let out = if attn { self.attn_rows(l, &mixed, t, p0, false)? } else { self.gdn_rows(l, &mixed, t)? };
             self.inject_rows(&mut hs, &out, inj.as_ref().unwrap(), t)?;
             let (mixed, inj) = self.gated_residual_rows(&format!("{P}.layers.{l}.mlp_hyper_connection"), &hs, t, true)?;
             let mut out = tmp::<f32>(&s, t * h)?;
@@ -1256,7 +1256,7 @@ impl<'a> Engine<'a> {
                     self.ple_rows_dev(l, &mut hc_rows, &eu, n)?;
                 }
                 let (mixed, inj) = self.gated_residual_rows(&format!("{P}.layers.{l}.attn_hyper_connection"), &hc_rows, n, true)?;
-                let out = if attn { self.attn_rows(l, &mixed, n, p0 + i)? } else { self.gdn_rows(l, &mixed, n)? };
+                let out = if attn { self.attn_rows(l, &mixed, n, p0 + i, false)? } else { self.gdn_rows(l, &mixed, n)? };
                 self.inject_rows(&mut hc_rows, &out, inj.as_ref().unwrap(), n)?;
                 let (mixed, inj) = self.gated_residual_rows(&format!("{P}.layers.{l}.mlp_hyper_connection"), &hc_rows, n, true)?;
                 s.memcpy_dtod(&mixed, &mut mixed_all.slice_mut(i * h..(i + n) * h))?;
@@ -1375,7 +1375,7 @@ impl<'a> Engine<'a> {
             }
             let attn = c.layer_types[l] == "full_attention";
             let (mixed, inj) = self.gated_residual_rows(&format!("{P}.layers.{l}.attn_hyper_connection"), &hs, t, true)?;
-            let out = if attn { self.attn_rows(l, &mixed, t, p0)? } else { self.gdn_rows(l, &mixed, t)? };
+            let out = if attn { self.attn_rows(l, &mixed, t, p0, false)? } else { self.gdn_rows(l, &mixed, t)? };
             self.inject_rows(&mut hs, &out, inj.as_ref().unwrap(), t)?;
             let (mixed, inj) = self.gated_residual_rows(&format!("{P}.layers.{l}.mlp_hyper_connection"), &hs, t, true)?;
             let out = self.moe_rows(l, &mixed, t)?;
@@ -1686,13 +1686,15 @@ impl<'a> Engine<'a> {
                 unsafe { b.launch(cfg1(n * row, 256))? };
             }
             let (mixed, _) = self.gated_residual_rows("mtp.layers.0.attn_hyper_connection", &rs, n, true)?;
-            let _ = self.attn_rows(lm, &mixed, n, p0 + i)?;
+            let _ = self.attn_rows(lm, &mixed, n, p0 + i, true)?;
             i += n;
         }
         Ok(())
     }
 
-    fn attn_rows(&mut self, l: usize, x: &CudaSlice<f32>, t: usize, p0: usize) -> Result<CudaSlice<f32>> {
+    /// `kv_only`: append this pass's K / V and indexer keys, skip the attention and output projection (the caller
+    /// discards them: the MTP layer's KV rows); a streamed layer then stages only the touched pages, not the prefix.
+    fn attn_rows(&mut self, l: usize, x: &CudaSlice<f32>, t: usize, p0: usize, kv_only: bool) -> Result<CudaSlice<f32>> {
         let pk = self.prefill_k.clone().expect("prefill kernels");
         let c = self.cfg.clone();
         let p = format!("{}.self_attn", crate::flashnext::layer_name(&c, l));
@@ -1707,7 +1709,7 @@ impl<'a> Engine<'a> {
         let qk_ix = self.exl3_rows(&format!("{p}.indexer.index_qk_proj"), x, t)?;
         // KV streaming (Phase K, Strata's staging pool): a streamed layer's pass appends into and reads a full-layer
         // identity copy staged in from the host copy; its cells are published back after the attention.
-        let kv_stage = self.kv_stage_in(l, p0, t)?;
+        let kv_stage = self.kv_stage_in(l, p0, t, kv_only)?;
         let (kptr, vptr): (u64, u64) = {
             use cudarc::driver::DevicePtr;
             match kv_stage {
@@ -1765,11 +1767,20 @@ impl<'a> Engine<'a> {
         if b1 > b0 {
             let st = &mut self.layers[l];
             let b0i = b0 as i32;
-            let raw = st.raw_keys.as_ref().unwrap().clone();
+            // The raw keys by pointer: a CudaSlice clone here copied the layer's whole raw-key buffer every call.
+            let raw: u64 = {
+                use cudarc::driver::DevicePtr;
+                st.raw_keys.as_ref().unwrap().device_ptr(&s).0
+            };
             let mut b = s.launch_builder(&pk.qsa_blocks);
             b.arg(&raw).arg(st.block_keys.as_mut().unwrap()).arg(&ikn.data).arg(&ikn.wtype).arg(&ihdi).arg(&ratioi).arg(&irot).arg(&b0i)
                 .arg(&theta).arg(&eps);
             unsafe { b.launch(g2(b1 - b0, 1, ihd as u32, 0))? };
+        }
+        if kv_only {
+            // K / V and indexer keys appended; the caller discards the attention (the MTP layer's KV rows).
+            self.kv_publish(l, p0, t)?;
+            return tmp::<f32>(&s, 1);
         }
         let budget = c.indexer_budget;
         let sparse = p0 + t > budget;

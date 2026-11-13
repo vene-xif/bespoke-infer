@@ -909,9 +909,10 @@ pub struct Engine<'a> {
     pub(crate) kv_tm: Vec<(cudarc::driver::CudaEvent, cudarc::driver::CudaEvent, u8)>,
     /// KV streaming report state: device counters at the last report, per streamed layer, and prefill ms so far.
     pub(crate) kv_last: Vec<[u64; 8]>,
-    /// KV streaming, prefill (Phase K): the live staging copy (layer, cells written into it, capacity, K, V) and the
+    /// KV streaming, prefill (Phase K): the live staging copy (layer, cells written into it, capacity, first cell held,
+    /// K, V; device pointers are offset so cell c sits at c * kvp whatever the first cell) and the
     /// running pass's end cell (sizes the copy for the whole pass, so a layer's prefix is staged in once per pass).
-    pub(crate) kv_pf: Option<(usize, usize, usize, CudaSlice<f16>, CudaSlice<f16>)>,
+    pub(crate) kv_pf: Option<(usize, usize, usize, usize, CudaSlice<f16>, CudaSlice<f16>)>,
     pub(crate) kv_pf_end: usize,
     emb_host: *mut f32,
     emb_dev: CudaSlice<f32>,
@@ -3217,28 +3218,31 @@ impl<'a> Engine<'a> {
     /// The copy lives for the whole prefill pass (`kv_pf_end`): consecutive micro-batches of a layer reuse it, so the
     /// prefix [0, p0) is staged in from the host copy once per layer per pass (DMA on the main stream). Pair every call
     /// with `kv_publish`.
-    pub(crate) fn kv_stage_in(&mut self, l: usize, p0: usize, t: usize) -> Result<Option<(u64, u64)>> {
+    pub(crate) fn kv_stage_in(&mut self, l: usize, p0: usize, t: usize, kv_only: bool) -> Result<Option<(u64, u64)>> {
         use cudarc::driver::DevicePtr;
         let s = self.gpu.stream.clone();
         let kvp = self.cfg.num_key_value_heads * self.cfg.head_dim;
         let Some(kv) = self.layers[l].kvs.as_ref() else { return Ok(None) };
         ensure!(p0 + t <= kv.cells, "context full: the KV host copy holds {} cells", kv.cells);
-        if let Some((ll, end, cap, k, v)) = self.kv_pf.as_ref() {
-            if *ll == l && *end == p0 && p0 + t <= *cap {
-                return Ok(Some((k.device_ptr(&s).0, v.device_ptr(&s).0)));
+        // kv_only (no attention reads the prefix): the copy holds only the pages the rows touch.
+        let from = if kv_only { p0 / KVP * KVP } else { 0 };
+        let base = |k: &CudaSlice<f16>, f: usize| k.device_ptr(&s).0 - (f * kvp * 2) as u64;
+        if let Some((ll, end, cap, f, k, v)) = self.kv_pf.as_ref() {
+            if *ll == l && *end == p0 && p0 + t <= *cap && *f <= from {
+                return Ok(Some((base(k, *f), base(v, *f))));
             }
         }
         self.kv_pf = None;
         let (hk, hv) = (kv.host_k, kv.host_v);
         let cap = (p0 + t).max(self.kv_pf_end).min(kv.cells).div_ceil(KVP) * KVP;
-        let k = tmp::<f16>(&s, cap * kvp)?;
-        let v = tmp::<f16>(&s, cap * kvp)?;
+        let k = tmp::<f16>(&s, (cap - from) * kvp)?;
+        let v = tmp::<f16>(&s, (cap - from) * kvp)?;
         let timed = std::env::var("BESPOKE_KV_STATS").is_ok();
         let e0 = if timed { Some(s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?) } else { None };
-        if p0 > 0 {
-            let n = p0 * kvp * 2;
+        if p0 > from {
+            let n = (p0 - from) * kvp * 2;
             for (d, h) in [(k.device_ptr(&s).0, hk), (v.device_ptr(&s).0, hv)] {
-                let r = unsafe { cudarc::driver::sys::cuMemcpyHtoDAsync_v2(d, h as *const _, n, s.cu_stream()) };
+                let r = unsafe { cudarc::driver::sys::cuMemcpyHtoDAsync_v2(d, h.add(from * kvp * 2) as *const _, n, s.cu_stream()) };
                 ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "KV stage-in: {r:?}");
             }
         }
@@ -3247,10 +3251,10 @@ impl<'a> Engine<'a> {
             self.kv_tm.push((e0, e1, 0));
         }
         let kvs = self.layers[l].kvs.as_mut().unwrap();
-        kvs.pf_in += (2 * p0 * kvp * 2) as u64;
+        kvs.pf_in += (2 * (p0 - from) * kvp * 2) as u64;
         kvs.pf_passes += 1;
-        let ptrs = (k.device_ptr(&s).0, v.device_ptr(&s).0);
-        self.kv_pf = Some((l, p0, cap, k, v));
+        let ptrs = (base(&k, from), base(&v, from));
+        self.kv_pf = Some((l, p0, cap, from, k, v));
         Ok(Some(ptrs))
     }
 
@@ -3259,11 +3263,15 @@ impl<'a> Engine<'a> {
     pub(crate) fn kv_publish(&mut self, l: usize, p0: usize, t: usize) -> Result<()> {
         use cudarc::driver::DevicePtr;
         let s = self.gpu.stream.clone();
+        let kvp = self.cfg.num_key_value_heads * self.cfg.head_dim;
+        // Offset base pointers (cell c at c * kvp), as kv_stage_in hands them out.
         let (stk, stv) = match self.kv_pf.as_ref() {
-            Some((ll, _, _, k, v)) if *ll == l && self.layers[l].kvs.is_some() => (k.device_ptr(&s).0, v.device_ptr(&s).0),
+            Some((ll, _, _, f, k, v)) if *ll == l && self.layers[l].kvs.is_some() => {
+                let o = (*f * kvp * 2) as u64;
+                (k.device_ptr(&s).0 - o, v.device_ptr(&s).0 - o)
+            }
             _ => return Ok(()),
         };
-        let kvp = self.cfg.num_key_value_heads * self.cfg.head_dim;
         let kv = self.layers[l].kvs.as_ref().unwrap();
         let (hk, hv, map, nb) = (kv.host_k, kv.host_v, kv.map.device_ptr(&s).0, kv.n_blocks as i32);
         let st = &self.layers[l];
