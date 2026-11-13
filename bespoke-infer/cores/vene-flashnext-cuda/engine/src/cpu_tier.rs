@@ -155,7 +155,8 @@ impl CpuTier {
             Experts::Exl3(v) => v.len(),
         };
         let tab_dev = s.clone_htod(&tab)?;
-        let words = 256 + 8 * h + nr.max(16) * 8 * h;
+        // outputs for up to 8 rows × nr unique experts of a layer (a verify window with every miss on the CPU)
+        let words = 256 + 8 * h + (8 * nr).max(16) * 8 * h;
         let mut p: *mut std::ffi::c_void = std::ptr::null_mut();
         let r = unsafe { sys::cuMemHostAlloc(&mut p, words * 4, sys::CU_MEMHOSTALLOC_DEVICEMAP | sys::CU_MEMHOSTALLOC_PORTABLE) };
         ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuMemHostAlloc: {r:?}");
