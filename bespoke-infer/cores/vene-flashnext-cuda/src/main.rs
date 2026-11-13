@@ -769,6 +769,9 @@ fn main() -> Result<()> {
                         println!("  GPU phases (ms/round, sum {:.2}): {}", tot / rounds as f64, v.join(", "));
                     }
                     let same = out.iter().zip(&plain).take_while(|(a, b)| a == b).count();
+                    // Token-stream fingerprints (FNV-1a over the ids) to compare runs exactly (Phase K: streamed vs resident).
+                    let fnv = |v: &[u32]| v.iter().fold(0xcbf29ce484222325u64, |h, &x| (h ^ x as u64).wrapping_mul(0x100000001b3));
+                    println!("  tokens: plain {:016x}, speculative {:016x}", fnv(&plain), fnv(&out));
                     tot_plain += t_plain;
                     tot_spec += t_spec;
                     tot_rounds += rounds;
