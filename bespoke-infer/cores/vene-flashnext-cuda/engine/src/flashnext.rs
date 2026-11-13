@@ -1892,6 +1892,15 @@ impl<'a> Engine<'a> {
                 None
             },
             cpu_tier: match std::env::var("BESPOKE_CPU_TIER") {
+                // BESPOKE_MAIN_CPUS=0,1 (N.5a): keep the engine's thread off the CPU tier's cores (BESPOKE_CPU_PIN), so a
+                // spinning host thread never shares a core with a pool worker (each barrier waits for the slowest).
+                _ if {
+                    let m = bespoke_cpu::cpu_list_env("BESPOKE_MAIN_CPUS");
+                    if !m.is_empty() && !bespoke_cpu::pin_current_thread_set(&m) {
+                        eprintln!("BESPOKE_MAIN_CPUS: affinity not set");
+                    }
+                    false
+                } => None,
                 Ok(dir) if dir == "exl3" => Some(crate::cpu_tier::CpuTier::open_exl3(
                     &gpu.stream, store, n_layers_x(ck, &cfg), cfg.num_hidden_layers, cfg.num_experts, cfg.num_experts_per_tok, cfg.hidden_size,
                     std::env::var("BESPOKE_CPU_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(6),

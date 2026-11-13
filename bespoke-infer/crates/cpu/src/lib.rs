@@ -286,6 +286,20 @@ pub fn pin_current_thread(cpu: usize) -> bool {
     false
 }
 
+/// Restrict the calling thread to a set of logical CPUs (Linux; no-op elsewhere). Returns whether it took.
+pub fn pin_current_thread_set(cpus: &[usize]) -> bool {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        for &c in cpus {
+            libc::CPU_SET(c, &mut set);
+        }
+        return libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) == 0;
+    }
+    #[allow(unreachable_code)]
+    false
+}
+
 /// A list of logical CPUs from an environment variable ("2,4,6"), empty when unset.
 pub fn cpu_list_env(var: &str) -> Vec<usize> {
     std::env::var(var).ok().map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect()).unwrap_or_default()
