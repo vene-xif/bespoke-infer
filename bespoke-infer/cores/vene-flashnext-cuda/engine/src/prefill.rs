@@ -660,7 +660,14 @@ impl<'a> Engine<'a> {
                     }
                 }
             }
-            let mut fit = (free + spare).saturating_sub(600 << 20) / (80 << 10);
+            // KV streaming (Phase K): one layer's staging copy up to the prompt's end lives beside the pass (it grows with
+            // depth, not with the pass: ~2 KiB per cell for K and V; the W5 64k OOM, L-105).
+            let kv_stage = if self.layers.iter().any(|st| st.kvs.is_some()) {
+                (self.pos + tokens.len()).div_ceil(crate::flashnext::KVP) * crate::flashnext::KVP * self.cfg.num_key_value_heads * self.cfg.head_dim * 2 * 2
+            } else {
+                0
+            };
+            let mut fit = (free + spare).saturating_sub((600 << 20) + kv_stage) / (80 << 10);
             // A long prompt borrows expert-cache chunks for bigger passes (each pass streams every non-resident
             // expert once, ~1 s): down to half the base slots (cuda LOG L-041). BESPOKE_PF_BORROW=0 turns it off.
             let desired = pass.min(tokens.len());
