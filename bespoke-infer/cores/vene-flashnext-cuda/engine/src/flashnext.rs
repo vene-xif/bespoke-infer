@@ -259,6 +259,9 @@ pub(crate) struct ExpertCache {
     pub(crate) admit: usize,
     pub hits: u64,
     pub misses: u64,
+    /// Admissions by source (BESPOKE_STAGE_STATS, N.5a): from this step's staging slots / from the host store.
+    pub adm_d2d: u64,
+    pub adm_h2d: u64,
     /// (layer, factor): that layer's uses add `factor` times the score (the MTP draft layer, BESPOKE_MTP_BOOST: its
     /// experts are updated once per round, against every row for the main layers; cuda LOG L-043).
     pub(crate) boost: Option<(usize, f64)>,
@@ -314,6 +317,8 @@ impl ExpertCache {
             },
             hits: 0,
             misses: 0,
+            adm_d2d: 0,
+            adm_h2d: 0,
             boost: None,
         })
     }
@@ -572,6 +577,11 @@ impl ExpertCache {
             let (off, len) = store.ranges[key.0][key.1];
             let dst = self.slot_host[slot];
             dbg_copy(if staged.contains_key(&key) { "admit-d2d" } else { "admit-h2d" }, "main", dst, len);
+            if staged.contains_key(&key) {
+                self.adm_d2d += 1;
+            } else {
+                self.adm_h2d += 1;
+            }
             let r = if let Some(&ss) = staged.get(&key) {
                 // Already in VRAM from this token's staging: device-to-device.
                 unsafe { cudarc::driver::sys::cuMemcpyDtoDAsync_v2(dst, stage_dev + (ss * self.slot_bytes) as u64, len, gpu.stream.cu_stream()) }
@@ -2667,7 +2677,25 @@ impl<'a> Engine<'a> {
         let h1 = std::time::Instant::now();
         let admit = self.cache.admit;
         self.cache.admit = admit * t.max(1);
+        let stats0 = (self.cache.hits, self.cache.misses, self.cache.adm_d2d, self.cache.adm_h2d, staged.len());
         let r = self.cache.update(self.gpu, self.store, &routes, self.pos, &mut self.resid_host, &staged, stage_dev);
+        if std::env::var("BESPOKE_STAGE_STATS").is_ok() {
+            // N.5a: per verify round, distinct (layer, expert) hits / misses, misses staged this round (the rest ran
+            // from host memory or the CPU), admissions by source; mean of 64 rounds.
+            use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+            static A: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+            let d = [self.cache.hits - stats0.0, self.cache.misses - stats0.1, stats0.4 as u64, self.cache.adm_d2d - stats0.2,
+                     self.cache.adm_h2d - stats0.3, t as u64, 1];
+            for (a, v) in A.iter().zip(d) {
+                a.fetch_add(v, Relaxed);
+            }
+            if A[6].load(Relaxed) >= 64 {
+                let v: Vec<f64> = A.iter().map(|a| a.swap(0, Relaxed) as f64).collect();
+                let n = v[6];
+                eprintln!("[stage stats] per round: rows {:.2}, hits {:.1}, misses {:.1} (staged {:.1}), admitted d2d {:.1} h2d {:.1} (mean of {n})",
+                          v[5] / n, v[0] / n, v[1] / n, v[2] / n, v[3] / n, v[4] / n);
+            }
+        }
         self.cache.admit = admit;
         r?;
         let h2 = std::time::Instant::now();
