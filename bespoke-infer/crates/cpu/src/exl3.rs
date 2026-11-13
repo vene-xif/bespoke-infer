@@ -34,7 +34,7 @@ unsafe impl Send for Exl3Lin {}
 unsafe impl Sync for Exl3Lin {}
 
 /// Exclusive end bit of step `p` in a tile of `words` u16.
-pub fn end_bit(words: usize, p: usize) -> usize {
+pub const fn end_bit(words: usize, p: usize) -> usize {
     if words % 16 == 0 {
         (p + 1) * (words / 16)
     } else {
@@ -396,6 +396,72 @@ fn row_plan(words: usize) -> Option<RowPlan> {
     if words % 16 != 0 {
         return None;
     }
+    let p = row_plan_c(words);
+    if p.ok { Some(RowPlan { ra: p.ra, rb: p.rb, la: p.la, lb: p.lb, sh: p.sh }) } else { None }
+}
+
+/// `row_plan` as a const fn (evaluated per K at compile time by the kernel).
+struct RowPlanC {
+    ok: bool,
+    ra: [usize; 32],
+    rb: [usize; 32],
+    la: [[i32; 8]; 32],
+    lb: [[i32; 8]; 32],
+    sh: [u32; 32],
+}
+
+const fn row_plan_c(words: usize) -> RowPlanC {
+    let kk = words / 16;
+    let w32 = words / 2;
+    let total = words * 16;
+    let mut inv = [0usize; 256];
+    let mut t = 0;
+    while t < 32 {
+        let (r0, c0) = ((t % 4) * 2, t / 4);
+        let rr = [r0, r0 + 1, r0 + 8, r0 + 9, r0, r0 + 1, r0 + 8, r0 + 9];
+        let cc = [c0, c0, c0, c0, c0 + 8, c0 + 8, c0 + 8, c0 + 8];
+        let mut j = 0;
+        while j < 8 {
+            inv[rr[j] * 16 + cc[j]] = t * 8 + j;
+            j += 1;
+        }
+        t += 1;
+    }
+    let mut p = RowPlanC { ok: words % 16 == 0 && kk > 0, ra: [0; 32], rb: [0; 32], la: [[0; 8]; 32], lb: [[0; 8]; 32], sh: [0; 32] };
+    if !p.ok {
+        return p;
+    }
+    let mut hr = 0;
+    while hr < 32 {
+        let (row, half) = (hr / 2, hr % 2);
+        let mut c = 0;
+        while c < 8 {
+            let step = inv[row * 16 + half * 8 + c];
+            let b1 = end_bit(words, step) + total;
+            let b0 = b1 - 16;
+            let (wa, wb) = ((b0 / 32) % w32, ((b1 - 1) / 32) % w32);
+            let sh = (((b1 - 1) / 32 + 1) * 32 - b1) as u32;
+            if c == 0 {
+                p.ra[hr] = wa % kk;
+                p.rb[hr] = wb % kk;
+                p.sh[hr] = sh;
+            } else if wa % kk != p.ra[hr] || wb % kk != p.rb[hr] || sh != p.sh[hr] {
+                p.ok = false;
+            }
+            p.la[hr][c] = (wa / kk) as i32;
+            p.lb[hr][c] = (wb / kk) as i32;
+            c += 1;
+        }
+        hr += 1;
+    }
+    p
+}
+
+#[allow(dead_code)]
+fn row_plan_old(words: usize) -> Option<RowPlan> {
+    if words % 16 != 0 {
+        return None;
+    }
     let kk = words / 16; // K: u32 words per column step; tile = 8K u32
     let w32 = words / 2;
     let total = words * 16;
@@ -468,7 +534,8 @@ pub fn gemv_inner_q8r(lin: &Exl3Lin, x: &Xq128, rows: usize, y: &mut [f32], nt0:
 }
 
 #[target_feature(enable = "avx2,fma,avxvnni")]
-unsafe fn gemv_q8r_t<const KK: usize, const R: usize>(lin: &Exl3Lin, plan: &RowPlan, x: &Xq128, y: &mut [f32], nt0: usize, nt1: usize) {
+unsafe fn gemv_q8r_t<const KK: usize, const R: usize>(lin: &Exl3Lin, _plan: &RowPlan, x: &Xq128, y: &mut [f32], nt0: usize, nt1: usize) {
+    let plan: &RowPlanC = &const { row_plan_c(16 * KK) };
     let (k, kt_n, tn, wd) = (lin.k, lin.k / 16, lin.n / 16, lin.words);
     debug_assert_eq!(wd, 16 * KK);
     let kk = KK;
