@@ -888,24 +888,73 @@ pub fn forward_q8_batch(pool: &crate::SpinPool, experts: &[&Exl3Expert], x: &[f3
         return;
     }
     let (h, f) = (experts[0].gate.k, experts[0].gate.n);
+    // The block-parallel path needs every projection on the row kernel (integer rate, k % 128 == 0); otherwise the
+    // per-expert path.
+    let row_ok = |l: &Exl3Lin| l.words % 16 == 0 && l.k % 128 == 0 && l.n % 128 == 0;
+    if !experts.iter().all(|e| row_ok(&e.gate) && row_ok(&e.up) && row_ok(&e.down)) {
+        let mut tmp = vec![0f32; rows * h];
+        for (q, e) in experts.iter().enumerate() {
+            e.forward_q8(pool, x, rows, &mut tmp);
+            out[q * rows * h..(q + 1) * rows * h].copy_from_slice(&tmp);
+        }
+        return;
+    }
     let tm = PhaseTimer::new();
-    struct Cells<T>(Vec<std::cell::UnsafeCell<Option<T>>>);
-    unsafe impl<T> Sync for Cells<T> {}
-    impl<T> Cells<T> {
-        fn at(&self, i: usize) -> *mut Option<T> {
-            self.0[i].get()
+    let (nbh, nbf) = (h / 128, f / 128);
+    let c1 = half::f16::from_bits(0x1eee).to_f32();
+    let _ = c1;
+    // Quantized inputs, written block by block by whichever thread takes the block.
+    let mk = |k: usize| Xq128 { dup: vec![0; rows * k], sc: vec![0.0; rows * (k / 128)], sq: vec![0; rows * (k / 128)], xs: vec![0.0; rows] };
+    let mut qgu: Vec<Xq128> = (0..2 * ne).map(|_| mk(h)).collect();
+    let mut qdn: Vec<Xq128> = (0..ne).map(|_| mk(f)).collect();
+    let mut bs_gu = vec![0f32; 2 * ne * rows * nbh]; // per-block Σ x (rows' xs = their sum)
+    let mut bs_dn = vec![0f32; ne * rows * nbf];
+    struct Raw<T>(*mut T);
+    unsafe impl<T> Sync for Raw<T> {}
+    unsafe impl<T> Send for Raw<T> {}
+    // One 128-block of a projection's prep: x ∘ suh, H128, int8 with its scale; the block's Σ x into `bs`.
+    unsafe fn prep_block(lin: &Exl3Lin, xin: *const f32, k: usize, r: usize, b: usize, q: *mut Xq128, bs: *mut f32) {
+        let nb = k / 128;
+        let mut blk = [0f32; 128];
+        for (j, v) in blk.iter_mut().enumerate() {
+            let idx = b * 128 + j;
+            *v = *xin.add(r * k + idx) * (*lin.suh.add(idx)).to_f32();
+        }
+        hadamard128_blocks(&mut blk);
+        let amax = blk.iter().fold(0f32, |a, &v| a.max(v.abs()));
+        let s = if amax > 0.0 { amax / 127.0 } else { 1.0 };
+        let (mut sum, mut fs) = (0i32, 0f32);
+        let dup = (*q).dup.as_mut_ptr();
+        for (j, &v) in blk.iter().enumerate() {
+            let qi = (v / s).round().clamp(-127.0, 127.0) as i32;
+            sum += qi;
+            fs += v;
+            *dup.add(r * k + b * 128 + j) = ((qi as u8 as u32) * 0x0101_0101) as i32;
+        }
+        *(*q).sc.as_mut_ptr().add(r * nb + b) = s;
+        *(*q).sq.as_mut_ptr().add(r * nb + b) = sum;
+        *bs.add(r * nb + b) = fs;
+    }
+    // phase 1: gate / up preps, jobs (projection, row, block)
+    {
+        let (qp, bp) = (Raw(qgu.as_mut_ptr()), Raw(bs_gu.as_mut_ptr()));
+        let total = 2 * ne * rows * nbh;
+        pool.run(&|i, n| {
+            let (qp, bp) = (&qp, &bp);
+            for job in total * i / n..total * (i + 1) / n {
+                let (pj, rb) = (job / (rows * nbh), job % (rows * nbh));
+                let (r, b) = (rb / nbh, rb % nbh);
+                let ex = experts[pj / 2];
+                let lin = if pj % 2 == 0 { &ex.gate } else { &ex.up };
+                unsafe { prep_block(lin, x.as_ptr(), h, r, b, qp.0.add(pj), bp.0.add(pj * rows * nbh)) };
+            }
+        });
+        for pj in 0..2 * ne {
+            for r in 0..rows {
+                qgu[pj].xs[r] = bs_gu[(pj * rows + r) * nbh..(pj * rows + r + 1) * nbh].iter().sum();
+            }
         }
     }
-    let cell = |n: usize| -> Cells<QPrep> { Cells((0..n).map(|_| std::cell::UnsafeCell::new(None)).collect()) };
-    // phase 1: gate / up preps, one job each
-    let pgu = cell(2 * ne);
-    pool.run(&|i, n| {
-        for j in (2 * ne) * i / n..(2 * ne) * (i + 1) / n {
-            let ex = experts[j / 2];
-            let lin = if j % 2 == 0 { &ex.gate } else { &ex.up };
-            unsafe { *pgu.at(j) = Some(QPrep::new_serial(lin, x, rows)) };
-        }
-    });
     tm.mark(0);
     // phase 2: every gate + up tile of every expert, split evenly
     let tiles = f / 16;
@@ -913,49 +962,62 @@ pub fn forward_q8_batch(pool: &crate::SpinPool, experts: &[&Exl3Expert], x: &[f3
     {
         let gp = SendPtr(gu.as_mut_ptr());
         let total = ne * 2 * tiles;
+        let qg = &qgu;
         pool.run(&|i, n| {
             let gp = &gp;
             let (a, b) = (total * i / n, total * (i + 1) / n);
             let mut t = a;
             while t < b {
-                let pj = t / tiles; // (expert, proj) index
+                let pj = t / tiles;
                 let lo = t % tiles;
                 let hi = (lo + (b - t)).min(tiles);
                 let ex = experts[pj / 2];
                 let lin = if pj % 2 == 0 { &ex.gate } else { &ex.up };
                 let y = unsafe { std::slice::from_raw_parts_mut(gp.0.add(pj * rows * f), rows * f) };
-                unsafe { (*pgu.at(pj)).as_ref().unwrap() }.gemv(lin, rows, y, lo, hi);
+                assert!(gemv_inner_q8r(lin, &qg[pj], rows, y, lo, hi));
                 t += hi - lo;
             }
         });
     }
     tm.mark(1);
-    // phase 3: rotations, SwiGLU and the down prep, one job per expert
-    let pdn = cell(ne);
+    // phase 3: per (expert, row, 128-block of f): gate / up output rotation, SwiGLU, then that block's down prep
     {
-        let gp = SendPtr(gu.as_mut_ptr());
+        let (gp, qp, bp) = (Raw(gu.as_mut_ptr()), Raw(qdn.as_mut_ptr()), Raw(bs_dn.as_mut_ptr()));
+        let total = ne * rows * nbf;
         pool.run(&|i, n| {
-            let gp = &gp;
-            for e in ne * i / n..ne * (i + 1) / n {
+            let (gp, qp, bp) = (&gp, &qp, &bp);
+            for job in total * i / n..total * (i + 1) / n {
+                let (e, rb) = (job / (rows * nbf), job % (rows * nbf));
+                let (r, b) = (rb / nbf, rb % nbf);
                 let ex = experts[e];
-                let g = unsafe { std::slice::from_raw_parts_mut(gp.0.add(2 * e * rows * f), rows * f) };
-                let u = unsafe { std::slice::from_raw_parts_mut(gp.0.add((2 * e + 1) * rows * f), rows * f) };
-                finish(&ex.gate, g, rows);
-                finish(&ex.up, u, rows);
-                for (a, &b) in g.iter_mut().zip(u.iter()) {
-                    *a = *a / (1.0 + (-*a).exp()) * b;
+                unsafe {
+                    let g = std::slice::from_raw_parts_mut(gp.0.add((2 * e) * rows * f + r * f + b * 128), 128);
+                    let u = std::slice::from_raw_parts_mut(gp.0.add((2 * e + 1) * rows * f + r * f + b * 128), 128);
+                    hadamard128_blocks(g);
+                    hadamard128_blocks(u);
+                    for j in 0..128 {
+                        let gv = g[j] * (*ex.gate.svh.add(b * 128 + j)).to_f32();
+                        let uv = u[j] * (*ex.up.svh.add(b * 128 + j)).to_f32();
+                        g[j] = gv / (1.0 + (-gv).exp()) * uv;
+                    }
+                    prep_block(&ex.down, gp.0.add((2 * e) * rows * f), f, r, b, qp.0.add(e), bp.0.add(e * rows * nbf));
                 }
-                unsafe { *pdn.at(e) = Some(QPrep::new_serial(&ex.down, g, rows)) };
             }
         });
+        for e in 0..ne {
+            for r in 0..rows {
+                qdn[e].xs[r] = bs_dn[(e * rows + r) * nbf..(e * rows + r + 1) * nbf].iter().sum();
+            }
+        }
     }
     tm.mark(2);
     tm.mark(3);
-    // phase 4: every down tile, then each expert's output rotation
+    // phase 4: every down tile
     let dt = h / 16;
     {
         let op = SendPtr(out.as_mut_ptr());
         let total = ne * dt;
+        let qd = &qdn;
         pool.run(&|i, n| {
             let op = &op;
             let (a, b) = (total * i / n, total * (i + 1) / n);
@@ -965,19 +1027,28 @@ pub fn forward_q8_batch(pool: &crate::SpinPool, experts: &[&Exl3Expert], x: &[f3
                 let lo = t % dt;
                 let hi = (lo + (b - t)).min(dt);
                 let y = unsafe { std::slice::from_raw_parts_mut(op.0.add(e * rows * h), rows * h) };
-                unsafe { (*pdn.at(e)).as_ref().unwrap() }.gemv(&experts[e].down, rows, y, lo, hi);
+                assert!(gemv_inner_q8r(&experts[e].down, &qd[e], rows, y, lo, hi));
                 t += hi - lo;
             }
         });
     }
     tm.mark(4);
+    // phase 5: the down output rotation, per (expert, row, block)
     {
-        let op = SendPtr(out.as_mut_ptr());
+        let op = Raw(out.as_mut_ptr());
+        let total = ne * rows * nbh;
         pool.run(&|i, n| {
             let op = &op;
-            for e in ne * i / n..ne * (i + 1) / n {
-                let y = unsafe { std::slice::from_raw_parts_mut(op.0.add(e * rows * h), rows * h) };
-                finish(&experts[e].down, y, rows);
+            for job in total * i / n..total * (i + 1) / n {
+                let (e, rb) = (job / (rows * nbh), job % (rows * nbh));
+                let (r, b) = (rb / nbh, rb % nbh);
+                unsafe {
+                    let y = std::slice::from_raw_parts_mut(op.0.add(e * rows * h + r * h + b * 128), 128);
+                    hadamard128_blocks(y);
+                    for (j, v) in y.iter_mut().enumerate() {
+                        *v *= (*experts[e].down.svh.add(b * 128 + j)).to_f32();
+                    }
+                }
             }
         });
     }
@@ -991,10 +1062,6 @@ enum QPrep {
 }
 
 impl QPrep {
-    fn new_serial(lin: &Exl3Lin, x: &[f32], rows: usize) -> QPrep {
-        if lin.words % 16 == 0 && lin.k % 128 == 0 { QPrep::Row(prepare_xq128(lin, x, rows)) } else { QPrep::Step(prepare_xq(lin, x, rows)) }
-    }
-
     fn new(pool: &crate::SpinPool, lin: &Exl3Lin, x: &[f32], rows: usize) -> QPrep {
         if lin.words % 16 == 0 && lin.k % 128 == 0 {
             QPrep::Row(if std::env::var("BESPOKE_CPU_PREP_SERIAL").is_ok() { prepare_xq128(lin, x, rows) } else { prepare_xq128_par(pool, lin, x, rows) })
@@ -1112,6 +1179,36 @@ mod tests {
             let den: f32 = a.iter().map(|p| p * p).sum();
             let rel = (num / den).sqrt();
             assert!(rel < 1.5e-2, "q8r words {words} rows {rows} row {r}: rel L2 {rel}");
+        }
+    }
+
+    #[test]
+    fn batch_matches_single() {
+        if !crate::has_avx2() || !crate::has_vnni() {
+            return;
+        }
+        let (h, f, words) = (512usize, 256usize, 48usize);
+        let mk = |k: usize, n: usize, seed: u32| rnd((k / 16) * (n / 16) * words, seed);
+        let data: Vec<[Vec<u16>; 3]> = (0..3).map(|e| [mk(h, f, 11 + e), mk(h, f, 23 + e), mk(f, h, 37 + e)]).collect();
+        let sh: Vec<f16> = (0..h).map(|i| f16::from_f32(if i % 3 == 0 { -0.02 } else { 0.03 })).collect();
+        let sf: Vec<f16> = (0..f).map(|i| f16::from_f32(if i % 5 == 0 { -0.04 } else { 0.05 })).collect();
+        let lin = |t: &Vec<u16>, k: usize, n: usize| {
+            let (su, sv) = if k == h { (sh.as_ptr(), sf.as_ptr()) } else { (sf.as_ptr(), sh.as_ptr()) };
+            Exl3Lin { trellis: t.as_ptr(), k, n, words, suh: su, svh: sv }
+        };
+        let ex: Vec<Exl3Expert> = data.iter().map(|d| Exl3Expert { gate: lin(&d[0], h, f), up: lin(&d[1], h, f), down: lin(&d[2], f, h) }).collect();
+        let pool = crate::SpinPool::new(3);
+        let rows = 2;
+        let x: Vec<f32> = (0..rows * h).map(|i| ((i * 7919 % 1013) as f32 - 506.0) / 300.0).collect();
+        let refs: Vec<&Exl3Expert> = ex.iter().collect();
+        let mut ob = vec![0f32; 3 * rows * h];
+        forward_q8_batch(&pool, &refs, &x, rows, &mut ob);
+        for (q, e) in ex.iter().enumerate() {
+            let mut o = vec![0f32; rows * h];
+            e.forward_q8(&pool, &x, rows, &mut o);
+            for (a, b) in o.iter().zip(&ob[q * rows * h..(q + 1) * rows * h]) {
+                assert!((a - b).abs() <= 1e-3 * (1.0 + a.abs()), "expert {q}: {a} vs {b}");
+            }
         }
     }
 
