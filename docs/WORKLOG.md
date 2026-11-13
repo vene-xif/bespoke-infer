@@ -1140,3 +1140,7 @@ Entry template:
 - Checked here: post-prompt refill (L-093, neutral); pre-copied experts no token routes to: 23.8 % at 1k, 20.1 % at
   2k, 9.7 % at 4k tokens (gpu-forward, cold cache) — routed streaming would help short prompts, where we already
   lead Strata; one 32k pass vs two (fitted with borrowing) running; fused hyper-connection read not yet built.
+- One 32k pass (borrowing to fit) vs two 16k passes (`sim/onepass2`, ×2): 20.30 / 20.40 vs 20.31 / 20.55 s —
+  identical: our expert streaming is fully hidden behind compute, so the prompt room's lever (fewer passes) has
+  nothing to win here. Fresh 32k is now 20.3 s (~1,600 t/s, ≈ 0.97 of Strata's W5 32k 1,647); 64k (48,949 new
+  tokens after a 16k checkpoint) 35.2–36.7 s (~1,390 t/s vs 1,936, 0.72): the remaining prefill gap grows with depth.
