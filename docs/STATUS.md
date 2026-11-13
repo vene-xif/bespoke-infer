@@ -3,9 +3,15 @@
 > Live state of Bespoke development (DESIGN §9a). Updated and pushed at every meaningful step. History lives in git
 > and in module LOG.md files; this file shows only the current state.
 
-**Updated:** 2026-11-13 (N.5d prefill at depth)
+**Updated:** 2026-11-13 (N.5a miss path measured / retired)
 
 ## Now
+
+- **Miss path retired as the decode gap (2026-11-13, L-100):** deterministic phase measurement (`sim/misswait*.sh`)
+  shows the staged expert copy is already overlapped behind compute at every depth 1k–64k — the main stream waits on
+  it 0.1–3.5 ms of a 27–45 ms round, hit rate 91–98 % (17 GiB cache). The stale "moe_stage 21 %" was copy-stream
+  duration, not exposed wall-clock. The real decode gaps: (1) compute per round (attention EXL3 GEMVs, GDN, expert
+  GEMVs, HC) and (2) draft acceptance falling with depth (0.96 at 4k → 0.63 at 64k). Discussion of which to attack next.
 
 - **Prefill at depth (2026-11-13):** 32k fresh prefill 16.5–18.3 s (Strata 1,647 t/s: we lead), 64k (48,949 new
   tokens) 26.4–26.6 s (~1,845 t/s, 0.95 of Strata; was 0.72 this morning). Union-compacted prefill attention (L-097),

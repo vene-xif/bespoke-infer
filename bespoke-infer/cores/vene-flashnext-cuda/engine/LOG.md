@@ -1459,3 +1459,26 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   (3.5 vs 1.4 ms) but the GEMVs speed up more (`v_gu_gemv` 5.31 vs 5.86), net round 44.9 vs 46.1, spec 86.7 vs 84.5.
   The sweet spot V.2 overshot by going to DMA (0 SMs, 23 vs 29 GB/s copy). Single run; reps + depth pending.
 - **Caveat:** measured at 91–98 % hit rate (1k / 4k). 32k / 64k (where the parity decode gap is worst) pending.
+
+## L-100 (cont.) · N.5a confirmed at 32k / 64k: miss copy stays overlapped, decode is compute-bound
+- **Result (`sim/misswait_deep.sh`, tokenized depth-sweep docs, 96 greedy tokens, 2 reps, ms/round):**
+
+  | case | hit | STAGE_BLOCKS | exposed (u_wait+moe_wait) | round | spec t/s | accept |
+  |---|---|---|---|---|---|---|
+  | 32k | 92.8 % | 1 | 3.1 / 3.0 | 39.0 / 40.7 | 61.7 / 59.2 | 0.64 |
+  | 32k | 92.8 % | 2 | 1.4 / 1.4 | 39.5 / 40.3 | 61.0 / 59.7 | 0.64 |
+  | 64k | 91.4 % | 1 | 2.7 / 2.7 | 36.1 / 37.3 | 56.8 / 54.9 | 0.63 |
+  | 64k | 91.4 % | 2 | 1.2 / 1.2 | 37.2 / 37.5 | 55.1 / 54.7 | 0.63 |
+
+- **Confirmed:** the exposed miss copy stays small at depth — 1.2–3.1 ms of a 36–41 ms round (3–8 %). Hit rate holds
+  at 91–93 % because the cache is large (8,460 slots, 17 GiB) and decayed-LFU keeps the hot experts resident. The
+  miss path is **not** the decode bottleneck at any depth 1k–64k. **This retires the premise that the miss path is
+  the largest decode gap.**
+- **STAGE_BLOCKS=1 vs 2:** a wash at depth (within run-to-run noise; the 4k edge does not carry to 32k / 64k). Not
+  adopted — kept at the default 2.
+- **Two real decode gaps, both not the miss path:**
+  1. **Compute per round** (all depths): `a_proj` (attention EXL3 GEMVs) ~6 ms, `m_gdn` ~5.5 ms, expert GEMVs
+     `v_gu_gemv`+`v_dn_gemv` ~6 ms, `m_attn` ~3.3 ms, `m_hc` ~3.3 ms. This is the bulk of the round.
+  2. **Draft acceptance collapses with depth:** 0.96 at 4k (spec 1.80×) → 0.64 at 32k (1.26×) → 0.63 at 64k (1.18×).
+     Strata holds ~0.77 in W1. Falling acceptance cuts tokens/round, a large part of the decode-at-depth t/s gap,
+     independent of the miss path.

@@ -1186,3 +1186,11 @@ Entry template:
   compute-bound: attention projections, GDN, expert GEMVs, hyper-connections. Hit rate 98 % (1k) / 91 % (4k).
 - STAGE_BLOCKS=1 (fewer copy SMs) looks ~1–4 % faster than the default 2 at depth; needs reps.
 - Confirming at 32k / 64k next (tokenized depth-sweep docs prompts, `sim/deep-cases.json`).
+
+## N.5a (cont.) · 32k / 64k confirmation · 2026-11-13
+- `sim/misswait_deep.sh` (tokenized depth-sweep docs, `sim/deep-cases.json`, 2 reps). Table in cuda LOG L-100 (cont.).
+- Confirmed at depth: exposed miss-wait 1.2–3.1 ms of a 36–41 ms round; hit rate 91–93 %. The miss path is not the
+  decode bottleneck at any depth 1k–64k — premise retired.
+- STAGE_BLOCKS=1 edge at 4k is a wash at 32k / 64k; not adopted.
+- The decode gap is (1) compute per round (attention proj, GDN, expert GEMVs, HC) and (2) draft acceptance falling
+  with depth (0.96 → 0.63), not the miss path. Next discussion: which of these to attack.
