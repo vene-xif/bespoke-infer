@@ -3696,6 +3696,27 @@ extern "C" __global__ void batch_gemv11(const Exl3Desc* __restrict__ desc, const
     }
 }
 
+// H128 of 128 values held 4 per lane (element 4 * lane + e), the shared-memory butterfly's stages h = 1 .. 64 in order
+// with exact rounding (no FMA contraction): bit-identical to it (prefill.cu h128_warp).
+__device__ __forceinline__ void h128w(float v[4], int lane)
+{
+    float a0 = v[0], a1 = v[1], a2 = v[2], a3 = v[3];
+    v[0] = __fadd_rn(a0, a1); v[1] = __fsub_rn(a0, a1); v[2] = __fadd_rn(a2, a3); v[3] = __fsub_rn(a2, a3);
+    a0 = v[0]; a1 = v[1]; a2 = v[2]; a3 = v[3];
+    v[0] = __fadd_rn(a0, a2); v[1] = __fadd_rn(a1, a3); v[2] = __fsub_rn(a0, a2); v[3] = __fsub_rn(a1, a3);
+#pragma unroll
+    for (int m = 1; m < 32; m <<= 1)
+    {
+        bool up = lane & m;
+#pragma unroll
+        for (int e = 0; e < 4; ++e)
+        {
+            float o = __shfl_xor_sync(0xffffffff, v[e], m);
+            v[e] = up ? __fsub_rn(o, v[e]) : __fadd_rn(v[e], o);
+        }
+    }
+}
+
 // v11 with the output rotation fused (decode gap step 1): after its part rows are written, the block that completes a
 // 128-output chunk (the last of its 8 n-tiles x splits blocks, counted in cnt[j * 2048 + chunk], reset to 0 by that
 // block) sums the splits, applies H128 and svh and writes y — batch_rot_out / rot_out_rows' arithmetic in the same
@@ -3728,26 +3749,25 @@ extern "C" __global__ void batch_gemv11o(const Exl3Desc* __restrict__ desc, cons
     __syncthreads();
     if (!last) return;
     __threadfence();
-    float* sh = &red[0][0][0];
-    const int t = threadIdx.x, off = chunk * 128;
-    for (int r = 0; r < T; ++r)
+    // One row per warp, 4 rows at a time, the Hadamard in registers (h128w: the shared-memory butterfly's operations
+    // in the same order, exact rounding): no block-wide syncs in the tail.
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, off = chunk * 128;
+    for (int r = warp; r < T; r += 4)
     {
         const size_t e = (size_t) j * T + r;
-        float v = 0.f;
-        for (int sp = 0; sp < splits; ++sp) v += __ldcg(&part[(e * splits + sp) * part_stride + off + t]);
-        sh[t] = v;
-        __syncthreads();
-        for (int h = 1; h < 128; h <<= 1)
+        float v[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
         {
-            float a = sh[t], b = sh[t ^ h];
-            __syncthreads();
-            sh[t] = (t & h) ? (b - a) : (a + b);
-            __syncthreads();
+            float a = 0.f;
+            for (int sp = 0; sp < splits; ++sp) a += __ldcg(&part[(e * splits + sp) * part_stride + off + lane * 4 + i]);
+            v[i] = a;
         }
-        y[e * y_stride + off + t] = sh[t] * 0.08838834764831845f * __half2float(d.svh[off + t]);
-        __syncthreads();
+        h128w(v, lane);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) y[e * y_stride + off + lane * 4 + i] = v[i] * 0.08838834764831845f * __half2float(d.svh[off + lane * 4 + i]);
     }
-    if (t == 0) *c = 0;
+    if (threadIdx.x == 0) *c = 0;
 }
 
 // MoE middle, fused: per expert slot j, row r, 128-chunk c of the intermediate dim — gate / up output rotations (sum
