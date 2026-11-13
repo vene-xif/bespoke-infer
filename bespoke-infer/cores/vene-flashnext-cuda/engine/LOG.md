@@ -1370,3 +1370,11 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   decoding in all 28 runs. At these depths partial attention is ~2 % of decode. Recheck at 8k–32k.
 - **Also (bespoke-cpu, L-090):** the half-integer gather kernel: 3.5-bit GEMV 595 → 239 µs, expert 180 µs (5
   threads); tests pass (K 2.5 / 3.5).
+
+## L-093 · Refill the expert cache after a prompt (BESPOKE_PF_REFILL=1) — opt-in (neutral)
+- **Why (Strata "lent slots refilled", SlenderEngine's parallel refill):** slots a prompt borrows or releases come
+  back empty and refill on demand during decode; refill them at once with the best evicted experts (scores in hist).
+- **Result (`sim/refill`, depth sweep through the shell, ×2):** decode aggregate 62.1 / 64.7 (on) vs 64.2 / 64.1
+  (off); prompt time sum 174.3 / 172.9 vs 174.6 / 174.3 s. Neutral: with staged-only admission (L-092) and the
+  pass sizes here the prompt empties too little of the cache to matter. Depth-sweep decode is now ~64 t/s
+  aggregate (1112d: ~55).

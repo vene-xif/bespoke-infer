@@ -565,8 +565,8 @@ impl<'a> Engine<'a> {
             }
         }
         self.elastic_grow()?;
-        // Refill the slots the prompt emptied with the best evicted experts (default on; BESPOKE_PF_REFILL=0 off).
-        if std::env::var("BESPOKE_PF_REFILL").as_deref() != Ok("0") {
+        // Refill the slots the prompt emptied with the best evicted experts (BESPOKE_PF_REFILL=1; neutral, cuda LOG L-093).
+        if std::env::var("BESPOKE_PF_REFILL").as_deref() == Ok("1") {
             let tr = std::time::Instant::now();
             let (ne, nl) = (self.cfg.num_experts, self.cfg.num_hidden_layers);
             let n = self.cache.refill(self.gpu, self.store, &mut self.resid_host, ne, nl)?;
