@@ -3,9 +3,14 @@
 > Live state of Bespoke development (DESIGN §9a). Updated and pushed at every meaningful step. History lives in git
 > and in module LOG.md files; this file shows only the current state.
 
-**Updated:** 2026-11-10 (WORKPLAN steps 0–8 worked through)
+**Updated:** 2026-11-13 (N.5d prefill at depth)
 
 ## Now
+
+- **Prefill at depth (2026-11-13):** 32k fresh prefill 16.5–18.3 s (Strata 1,647 t/s: we lead), 64k (48,949 new
+  tokens) 26.4–26.6 s (~1,845 t/s, 0.95 of Strata; was 0.72 this morning). Union-compacted prefill attention (L-097),
+  8-warp ldmatrix EXL3 GEMMs (L-094 – L-096), fused HC up-mix (L-098). Decode (~0.7 of Strata) is the biggest gap
+  left; full parity re-run next.
 
 - **Steps 0–8 (2026-11-09/10), summary:** W1 through the shell now: prefill mean 1,442 t/s (was ~1,395 yesterday
   morning), decode 58.6 t/s overall (was ~56; single runs are noisy ±10 %). Strata baseline: prefill ~1,260 in W1,

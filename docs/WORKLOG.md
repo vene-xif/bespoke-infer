@@ -1144,3 +1144,17 @@ Entry template:
   identical: our expert streaming is fully hidden behind compute, so the prompt room's lever (fewer passes) has
   nothing to win here. Fresh 32k is now 20.3 s (~1,600 t/s, ≈ 0.97 of Strata's W5 32k 1,647); 64k (48,949 new
   tokens after a 16k checkpoint) 35.2–36.7 s (~1,390 t/s vs 1,936, 0.72): the remaining prefill gap grows with depth.
+
+## N.5d · Prefill GEMMs, attention at depth, HC up-mix · 2026-11-13
+- GEMMs (cuda LOG L-094 – L-096): ldmatrix B fragments, 8-warp dense and grouped EXL3 GEMMs; prefill kernels on the
+  4k cases 3,960 → 3,438 ms, bit-identical. 128-token tiles retried (L-099): +22 %, rejected again.
+- Attention at depth (L-097): attn_tile walked every 32-key window up to the diagonal; QSA's scattered 4-key blocks
+  touched nearly all of them at depth (196 µs a token at 16–65k vs 118 at 0–32k). attn_tile_cq walks the compacted
+  union of the tile's selected keys, as Strata's prompt_attn_kernel gathers ids: pf64k attention 9.58 → 3.57 s; W5
+  code-1 64k 32.0–32.9 → 26.4–26.6 s (~1,845 t/s, 0.95 of Strata), 32k 16.5–18.3 s (Strata 1,647 t/s → we lead);
+  KL equal, greedy output identical.
+- HC up-mix fused (SlenderEngine's HC_UPMIX, L-098) + no copy after one-split dense GEMMs: −2 %, bit-identical.
+- VENE's 3090 runs gpu-unlock (owner, 2026-11-13): f16 MMA with f32 accumulate at full rate (~125 TF). The dense
+  EXL3 GEMM runs ~61 TF; ncu: tensor pipe 61–64 % active, math-pipe throttle among top stalls — near the practical
+  mma.sync ceiling; f16 accumulation can't gain on this card.
+- Next: full parity re-run (new defaults since 1112d), then decode (N.5a miss path, N.5c draft step).

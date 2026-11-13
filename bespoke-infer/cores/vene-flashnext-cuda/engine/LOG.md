@@ -1429,3 +1429,9 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   cycles, occupancy 30 % (2 blocks of 8 warps), stalls wait 6.9k / math-pipe throttle 6.0k / barrier 3.1k samples;
   exl3_gemm2_grouped_gu8 pipe 64 %, occupancy 47 %, math-pipe throttle 10.2k / wait 6.2k / barrier 4.3k. L-074's f16
   accumulation cannot gain on this card (the unlock already gives f32 accumulation the f16 rate).
+
+## L-099 · 128-token dense EXL3 GEMM tiles (exl3_gemm2_sw4t, BESPOKE_PF_G2T=128) — REJECTED (third time)
+- **Why retried:** after L-087/L-094/L-095 the tensor pipe is 61 % active with math-pipe-throttle stalls; halving the
+  trellis decodes per token (16 mma per decoded tile instead of 8) looked worth one more test.
+- **Result:** bit-identical; exl3_gemm2_sw4t 896 ms vs exl3_gemm2_sw8 734 ms (+22 %) on code_4097 + natural_4097.
+  As L-050: the dense GEMM is not decode-bound. The kernel stays behind the opt-in switch for reference.

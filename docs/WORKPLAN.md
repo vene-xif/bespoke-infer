@@ -316,6 +316,8 @@ identity or unchanged KL, confirmed on held-out cases and full W1–W5 (no overf
   - N.5c **Draft step** (3.5 vs 2.1 ms per round): its miss wait (N.5a) and ~70 small kernels.
   - N.5d **Prefill at depth:** host gaps between layers (~16 % idle), first-pass n-gram reads (~1.2 s per 16k),
     GDN prep / buffering (0.7 vs 0.5 s per 32k), GEMM latency.
+    Done 2026-11-13: attention at depth (L-097, 64k 0.72 → 0.95 of Strata), GEMMs (L-094 – L-096), HC up-mix (L-098);
+    GEMM tiling exhausted (L-099; tensor pipe ~61 % on the unlocked 3090).
   - N.5e Rotations (separate launches around every EXL3 linear).
 - [ ] **N.4 Confirm** W1–W5 + depth sweep vs Strata, interleaved, after each landed group of changes; stop at parity on
   every row.
