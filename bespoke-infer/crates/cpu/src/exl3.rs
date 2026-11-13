@@ -637,33 +637,39 @@ unsafe fn gemv_q8r_t<const KK: usize, const R: usize>(lin: &Exl3Lin, _plan: &Row
             _mm256_loadu_si256(v.as_ptr() as *const __m256i)
         })
     });
-    for nt in nt0..nt1 {
-        let mut accf = [[_mm256_setzero_ps(); 2]; R];
-        for b in 0..nb {
-            // two accumulators per half (even / odd tile rows) for latency
+    // Streaming order (N.5a): input-tile rows outermost, this call's output tiles contiguous within each row, so every
+    // read is a sequential run of the native layout (one output tile at a time walked a 3.8 KB k-stride, latency-bound
+    // at ~15 GB/s). Per tile the integer sums go once into float accumulators [tile][row][half] (L1); the −510 part of
+    // the correction is one constant per row.
+    let nn = nt1.saturating_sub(nt0);
+    if nn == 0 {
+        return;
+    }
+    let mut accm = vec![_mm256_setzero_ps(); nn * R * 2];
+    let rowb = (nn * wd * 2 + 63) / 64; // cache lines per input-tile row of this call
+    for kt in 0..kt_n {
+        let b = kt / 8;
+        let fsc: [__m256; R] = std::array::from_fn(|r| _mm256_set1_ps(c1 * x.sc[r * nb + b]));
+        let row_base = lin.trellis.add((kt * tn + nt0) * wd);
+        if kt + 2 < kt_n && pf > 0 {
+            let nx = lin.trellis.add(((kt + 2) * tn + nt0) * wd) as *const i8;
+            for l in 0..rowb {
+                _mm_prefetch::<_MM_HINT_T0>(nx.add(64 * l));
+            }
+        }
+        for ni in 0..nn {
+            let tile = row_base.add(ni * wd) as *const __m256i;
             let mut acc = [[_mm256_setzero_si256(); 4]; R];
-            for kt in b * 8..b * 8 + 8 {
-                let tile = lin.trellis.add((kt * tn + nt) * wd) as *const __m256i;
-                // The k-stride between a tile and the next is a page or so: the hardware prefetcher does not follow
-                // (cold reads ran ~13 GB/s); fetch PF tiles ahead (BESPOKE_CPU_PF, default 6).
-                if kt + pf < kt_n {
-                    let nx = lin.trellis.add(((kt + pf) * tn + nt) * wd) as *const i8;
-                    let mut o = 0;
-                    while o < 32 * KK {
-                        _mm_prefetch::<_MM_HINT_T0>(nx.add(o));
-                        o += 64;
-                    }
+            let nat: [__m256i; KK] = std::array::from_fn(|i| _mm256_loadu_si256(tile.add(i)));
+            let preg: [__m256i; KK] = std::array::from_fn(|j| {
+                let mut v = _mm256_setzero_si256();
+                for src in 0..KK {
+                    let p = _mm256_permutevar8x32_epi32(nat[src], pidx[j][src]);
+                    v = _mm256_blendv_epi8(v, p, pmask[j][src]);
                 }
-                let nat: [__m256i; KK] = std::array::from_fn(|i| _mm256_loadu_si256(tile.add(i)));
-                let preg: [__m256i; KK] = std::array::from_fn(|j| {
-                    let mut v = _mm256_setzero_si256();
-                    for src in 0..KK {
-                        let p = _mm256_permutevar8x32_epi32(nat[src], pidx[j][src]);
-                        v = _mm256_blendv_epi8(v, p, pmask[j][src]);
-                    }
-                    v
-                });
-                let _ = (kk, w32, kt_n);
+                v
+            });
+            let _ = (kk, w32);
                 // All 32 half-rows expanded with literal indices: the const plan folds (register choice, lanes, shift,
                 // single-word windows), the tile stays in registers. Even / odd rows accumulate separately (latency).
                 macro_rules! hrow {
@@ -702,21 +708,25 @@ unsafe fn gemv_q8r_t<const KK: usize, const R: usize>(lin: &Exl3Lin, _plan: &Row
                     ($($row:literal)*) => { $( hrow!($row, 0); hrow!($row, 1); )* };
                 }
                 rows!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15);
-            }
             for r in 0..R {
-                let f = _mm256_set1_ps(c1 * x.sc[r * nb + b]);
-                let corr = _mm256_set1_epi32(510 * x.sq[r * nb + b]);
                 for half in 0..2 {
-                    let si = _mm256_sub_epi32(_mm256_add_epi32(acc[r][half * 2], acc[r][half * 2 + 1]), corr);
-                    accf[r][half] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(si), f, accf[r][half]);
+                    let si = _mm256_add_epi32(acc[r][half * 2], acc[r][half * 2 + 1]);
+                    let a = accm.as_mut_ptr().add((ni * R + r) * 2 + half);
+                    *a = _mm256_fmadd_ps(_mm256_cvtepi32_ps(si), fsc[r], *a);
                 }
             }
         }
-        for r in 0..R {
-            let off = _mm256_set1_ps(cb * x.xs[r]);
-            let o = r * lin.n + nt * 16;
-            _mm256_storeu_ps(y.as_mut_ptr().add(o), _mm256_add_ps(accf[r][0], off));
-            _mm256_storeu_ps(y.as_mut_ptr().add(o + 8), _mm256_add_ps(accf[r][1], off));
+    }
+    for r in 0..R {
+        let mut c510 = 0f32;
+        for b in 0..nb {
+            c510 += x.sc[r * nb + b] * x.sq[r * nb + b] as f32;
+        }
+        let off = _mm256_set1_ps(cb * x.xs[r] - c1 * 510.0 * c510);
+        for ni in 0..nn {
+            let o = r * lin.n + (nt0 + ni) * 16;
+            _mm256_storeu_ps(y.as_mut_ptr().add(o), _mm256_add_ps(accm[(ni * R + r) * 2], off));
+            _mm256_storeu_ps(y.as_mut_ptr().add(o + 8), _mm256_add_ps(accm[(ni * R + r) * 2 + 1], off));
         }
     }
 }
