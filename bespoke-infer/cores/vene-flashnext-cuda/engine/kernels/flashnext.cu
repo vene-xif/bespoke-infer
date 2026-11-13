@@ -4806,6 +4806,122 @@ extern "C" __global__ void hc_up_mix_rows(const void* __restrict__ w, int wtype,
             if (t < T) mixed[(size_t) t * h + i] = m[t] / hc;
 }
 
+// hc_down_inj_rows with HR output rows per block (decode gap D.2): the T x rows are read once per block for HR rows
+// (was: once per row, ~T x 40 KB of L2 traffic per output row). Each row keeps the old thread -> slice assignment,
+// warp tree and warp order (blockDim 256): bit-identical. grid ceil((n_down + n_inj) / HR), 256 threads.
+#define HR 4
+extern "C" __global__ void __launch_bounds__(256) hc_down_inj_rows2(const void* __restrict__ w_down, const void* __restrict__ w_inj, int wtype,
+                                             const float* __restrict__ x, float* __restrict__ down, float* __restrict__ inj,
+                                             int in, int n_down, int n_inj, float div, int T)
+{
+    __shared__ float red[HR][8][8];
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    const int row0 = blockIdx.x * HR, n_all = n_down + n_inj;
+    int nv = in / 8;
+    float acc[HR][8];
+#pragma unroll
+    for (int q = 0; q < HR; ++q)
+#pragma unroll
+        for (int t = 0; t < 8; ++t) acc[q][t] = 0.f;
+    float wf[HR][8];
+    for (int v = threadIdx.x; v < nv; v += blockDim.x)
+    {
+#pragma unroll
+        for (int q = 0; q < HR; ++q)
+        {
+            const int row = row0 + q;
+            if (row >= n_all) break;
+            const bool is_inj = row >= n_down;
+            load_w8(is_inj ? w_inj : w_down, wtype, is_inj ? row - n_down : row, in, is_inj ? n_inj : n_down, v, wf[q]);
+        }
+#pragma unroll
+        for (int t = 0; t < 8; ++t)
+        {
+            if (t >= T) break;
+            const float4 xa = ((const float4*) (x + (size_t) t * in))[2 * v], xb = ((const float4*) (x + (size_t) t * in))[2 * v + 1];
+#pragma unroll
+            for (int q = 0; q < HR; ++q)
+            {
+                if (row0 + q >= n_all) break;
+                acc[q][t] += wf[q][0] * xa.x + wf[q][1] * xa.y + wf[q][2] * xa.z + wf[q][3] * xa.w + wf[q][4] * xb.x + wf[q][5] * xb.y + wf[q][6] * xb.z + wf[q][7] * xb.w;
+            }
+        }
+    }
+#pragma unroll
+    for (int q = 0; q < HR; ++q)
+#pragma unroll
+        for (int t = 0; t < 8; ++t)
+        {
+            if (t >= T) break;
+            float a = acc[q][t];
+            for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffff, a, o);
+            if (lane == 0) red[q][t][warp] = a;
+        }
+    __syncthreads();
+    if (threadIdx.x < HR * T)
+    {
+        const int q = threadIdx.x / T, t = threadIdx.x % T, row = row0 + q;
+        if (row < n_all)
+        {
+            float s = 0.f;
+            for (int i = 0; i < nw; ++i) s += red[q][t][i];
+            if (row >= n_down) inj[t * n_inj + (row - n_down)] = s;
+            else down[t * n_down + row] = silu_(s / div);
+        }
+    }
+}
+
+// hc_up_mix_rows with the hc rows' weight loads issued together (decode gap D.2; was one row after the other, latency-
+// bound). Each output's sums, reductions and the m accumulation keep their order: bit-identical. Same grid / block.
+extern "C" __global__ void hc_up_mix_rows2(const void* __restrict__ w, int wtype, const float* __restrict__ a, const float* __restrict__ normed,
+                                           float* __restrict__ mixed, int in, int h, int hc, int T)
+{
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    int i = blockIdx.x * nw + warp;
+    if (i >= h || hc > 4) return;
+    int nv = in / 8, out = h * hc;
+    float m[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float acc[4][8];
+#pragma unroll
+    for (int s = 0; s < 4; ++s)
+#pragma unroll
+        for (int t = 0; t < 8; ++t) acc[s][t] = 0.f;
+    float wf[4][8];
+    for (int v = lane; v < nv; v += 32)
+    {
+#pragma unroll
+        for (int s = 0; s < 4; ++s)
+            if (s < hc) load_w8(w, wtype, s * h + i, in, out, v, wf[s]);
+#pragma unroll
+        for (int t = 0; t < 8; ++t)
+        {
+            if (t >= T) break;
+            const float4 xa = ((const float4*) (a + (size_t) t * in))[2 * v], xb = ((const float4*) (a + (size_t) t * in))[2 * v + 1];
+#pragma unroll
+            for (int s = 0; s < 4; ++s)
+                if (s < hc) acc[s][t] += wf[s][0] * xa.x + wf[s][1] * xa.y + wf[s][2] * xa.z + wf[s][3] * xa.w + wf[s][4] * xb.x + wf[s][5] * xb.y + wf[s][6] * xb.z + wf[s][7] * xb.w;
+        }
+    }
+#pragma unroll
+    for (int s = 0; s < 4; ++s)
+    {
+        if (s >= hc) break;
+        const int row = s * h + i;
+#pragma unroll
+        for (int t = 0; t < 8; ++t)
+        {
+            if (t >= T) break;
+            float v = acc[s][t];
+            for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffff, v, o);
+            m[t] += sigm(v) * normed[(size_t) t * out + row];
+        }
+    }
+    if (lane == 0)
+#pragma unroll
+        for (int t = 0; t < 8; ++t)
+            if (t < T) mixed[(size_t) t * h + i] = m[t] / hc;
+}
+
 // Approximate top-32 of n logits (draft distributions for speculative sampling): each of 1024 threads keeps the
 // best 4 of its strided share, then a bitonic sort of the 4,096 candidates in shared memory (descending, ties to the
 // lower id). One block, 1024 threads; out ids / vals [32].

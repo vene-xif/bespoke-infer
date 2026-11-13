@@ -677,6 +677,9 @@ struct Kernels {
     hc_up_mix: CudaFunction,
     pub(crate) hc_down_inj_rows: CudaFunction,
     pub(crate) hc_up_mix_rows: CudaFunction,
+    /// Decode gap D.2 (BESPOKE_HC_ROWS2=0: the first versions).
+    pub(crate) hc_down_inj_rows2: CudaFunction,
+    pub(crate) hc_up_mix_rows2: CudaFunction,
     hc_inject: CudaFunction,
     silu_div: CudaFunction,
     swiglu: CudaFunction,
@@ -1194,7 +1197,8 @@ impl<'a> Engine<'a> {
         {
             let wi = if combine { Some(self.d(&format!("{p}.block_inject_weight.weight"))?) } else { None };
             let (ii, nd, ni, div, ti) = (inp as i32, n_down as i32, if combine { hc as i32 } else { 0 }, hc as f32, t as i32);
-            let mut b = s.launch_builder(&self.k.hc_down_inj_rows);
+            let v2 = std::env::var("BESPOKE_HC_ROWS2").as_deref() != Ok("0");
+            let mut b = s.launch_builder(if v2 { &self.k.hc_down_inj_rows2 } else { &self.k.hc_down_inj_rows });
             b.arg(&wd.data);
             match wi {
                 Some(wi) => { b.arg(&wi.data); }
@@ -1206,12 +1210,14 @@ impl<'a> Engine<'a> {
                 None => { b.arg(&null); }
             }
             b.arg(&ii).arg(&nd).arg(&ni).arg(&div).arg(&ti);
-            unsafe { b.launch(grid(n_down + ni as usize, 256, 0))? };
+            let rows = n_down + ni as usize;
+            unsafe { b.launch(grid(if v2 { rows.div_ceil(4) } else { rows }, 256, 0))? };
         }
         let mut mixed = tmp::<f32>(s, t * h)?;
         {
             let (ii, hi, hci, ti) = (n_down as i32, h as i32, hc as i32, t as i32);
-            let mut b = s.launch_builder(&self.k.hc_up_mix_rows);
+            let v2 = std::env::var("BESPOKE_HC_ROWS2").as_deref() != Ok("0") && hc <= 4;
+            let mut b = s.launch_builder(if v2 { &self.k.hc_up_mix_rows2 } else { &self.k.hc_up_mix_rows });
             b.arg(&wu.data).arg(&wu.wtype).arg(&down).arg(&normed).arg(&mut mixed).arg(&ii).arg(&hi).arg(&hci).arg(&ti);
             unsafe { b.launch(grid(h.div_ceil(8), 256, 0))? };
         }
@@ -1847,6 +1853,8 @@ impl<'a> Engine<'a> {
             hc_up_mix: f("hc_up_mix")?,
             hc_down_inj_rows: f("hc_down_inj_rows")?,
             hc_up_mix_rows: f("hc_up_mix_rows")?,
+            hc_down_inj_rows2: f("hc_down_inj_rows2")?,
+            hc_up_mix_rows2: f("hc_up_mix_rows2")?,
             hc_inject: f("hc_inject")?,
             silu_div: f("silu_div")?,
             swiglu: f("swiglu")?,
