@@ -1571,3 +1571,26 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
 - **Adopted:** shell-vene.toml `--ctx 524288`, BESPOKE_KV_RESIDENT=32768 (Strata's setup default), BESPOKE_KV_STATS=1
   (a per-job [kv] line in the core log). **Open (K.6, owner):** positions past 262,144 (native max) use plain RoPE;
   Strata runs YaRN ×2 there. Nothing in the benches goes past 64k.
+
+## L-105 · KV streaming hardening (pass-fit OOM, on-demand pinning, chunk-split copies) + YaRN ×2 measured — YaRN OFF
+- **512k parity run (parity/bespoke-1113kv, vs strata-1111):** prefill W1 1.74×, W2 1.64×, W5 32k 1.07×, depth 0.86–1.44×,
+  W3 4k turn-0 1.60×; decode W1 0.70, W2 0.79, W4 0.90, depth 0.69–0.85. W5 64k did not finish: OOM in the MoE of the
+  second case — the prefill pass fit (free VRAM / 80 KB per token) did not know the KV staging copy (one layer up to
+  the prompt end, ~2 KiB / cell). Fix: the fit reserves it.
+- **First request after a restart:** pinning the 16 GiB host copy at start pushed n-gram rows out of the page cache
+  (+15 % on the first 32k). Now reserved whole (anonymous, no RSS) and page-locked on demand with cuMemHostRegister in
+  64k-cell chunks as ensure_kv grows (UVA: device address = host address, one contiguous range; BESPOKE_KV_PIN_ALL=1
+  pins everything at start). Growth costs 25–180 ms per layer per new chunk (~0.5 s in all, once per crossing).
+  CUDA rejects an async copy spanning two registrations (CUDA_ERROR_INVALID_VALUE, seen on the W5 64k set): every
+  host-copy transfer (stage-in, prefetch, publish, checkpoint export / import) is cut at 32 MiB multiples (chunk
+  boundaries are 64k-cell multiples).
+- **A/B through the shell (`sim/k7.sh`, ckin, ×2):** resident 64k ctx 17,735 / 18,200 (32k), 25,594 / 27,169 (64k);
+  streamed 512k ctx 16,424 / 16,934, 26,741 / 28,407 — first request no slower, 64k +4.5 % (resident's own reps differ
+  6 %). W5 64k set completes (both reps); md5s identical throughout.
+- **YaRN (ggml rope_yarn as Strata: ×2, betas 32 / 1, orig 262,144, mscale 1 + 0.1 ln 2) at all eight RoPE sites**
+  (q / k prep decode + prefill + cos/sin table, indexer queries and block keys decode + prefill; `g_rope` constants,
+  BESPOKE_ROPE_SCALING=yarn). Off: bit-identical (identity gate). **On, KL vs BF16, 9 reference cases (65–4,097
+  tokens): prefill 0.1651 → 0.1931 (+17 %), decode 0.1684 → 0.1849 (+10 %), top-1 0.907 → 0.902.** Qwen3-Next's model
+  card: static YaRN is "potentially impacting performance on shorter texts"; recommends factor 2 for 524,288 tokens and
+  enabling it only when long contexts are needed. Kept **off** (quality first) pending the owner; DCA (WORKPLAN K.8)
+  is the exact-below-262k alternative.

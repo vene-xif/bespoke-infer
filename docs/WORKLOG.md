@@ -1230,3 +1230,13 @@ Entry template:
   (resident could not start). A/B through the shell (`sim/kvab.sh`): streaming +0.3–2 % prefill; 512k's 16 GB of
   pinned RAM costs the first request after start (page cache), then within 3 %. Config switched to 512k + 32k window.
   cuda LOG L-104. Next: parity re-baseline at 512k (K.7); YaRN question to the owner (K.6).
+
+## K.5+ · restart cost, OOM, chunk-split copies, YaRN measured · 2026-11-13
+- 512k parity run: prefill ahead / near parity, decode 0.70–0.90; W5 64k OOM (pass fit ignored the staging copy, fixed).
+- Host copy pinned on demand (first request after restart no longer pays the 16 GiB pin); transfers cut at the
+  registration chunk boundaries (INVALID_VALUE fix). W5 64k set completes; md5s identical.
+- YaRN ×2 set up (Strata-exact), measured KL +17 % prefill / +10 % decode at short context → off pending the owner.
+- Research (3 Haiku agents + the Qwen3-Next model card): static YaRN costs short context; dynamic variants break a
+  rotated-key cache; DCA (Qwen2.5-1M) is exact below the native length → WORKPLAN K.8; LongRoPE2 → K.9.
+- Repo: VENE's canonical tree has someone's uncommitted harness edit, so pushes to main are refused; work goes to branch
+  kv-wip, built in the worktree /mnt/barbara/bespoke/wt-kv. Proposed: make the canonical repo bare (owner to decide).
