@@ -857,6 +857,22 @@ pub(crate) fn rope_yarn_set(m: &Arc<cudarc::driver::CudaModule>, s: &Arc<cudarc:
     Ok(())
 }
 
+/// KV host copies are page-locked in chunks registered separately (`KvStream::ensure_pinned`), every boundary at a
+/// multiple of 65,536 cells, i.e. a multiple of 32 MiB of both the K / V (1 KiB / cell) and raw-key (512 B / cell)
+/// arrays. One async copy may not span two registrations (CUDA_ERROR_INVALID_VALUE), so host-copy transfers are cut
+/// at 32 MiB multiples of their offset in the array: (offset into the piece, length) of `[off, off + n)`.
+pub(crate) const KV_PIN_SPLIT: usize = 32 << 20;
+pub(crate) fn pin_split(off: usize, n: usize) -> Vec<(usize, usize)> {
+    let mut v = vec![];
+    let mut a = off;
+    while a < off + n {
+        let b = ((a / KV_PIN_SPLIT + 1) * KV_PIN_SPLIT).min(off + n);
+        v.push((a - off, b - a));
+        a = b;
+    }
+    v
+}
+
 fn kv_layout(bytes: usize) -> std::alloc::Layout {
     std::alloc::Layout::from_size_align(bytes.max(1), 2 << 20).unwrap()
 }
@@ -891,6 +907,7 @@ impl KvStream {
             map, n_blocks, n_slots, pf_in: 0, pf_out: 0, pf_passes: 0,
         };
         let on_demand = std::env::var("BESPOKE_KV_PIN_ALL").is_err();
+        let first = first.div_ceil(65536) * 65536;
         let d = kv_register(host_k, first.min(cells) * kv_cell)?;
         kv.regs.push(host_k);
         if on_demand && d == host_k as u64 {
@@ -920,6 +937,7 @@ impl KvStream {
         }
         let to = need.max(self.reg_cells * 2).div_ceil(65536).saturating_mul(65536).min(self.cells);
         let from = self.reg_cells;
+        let t0 = std::time::Instant::now();
         for (base, per) in [(self.host_k, self.kv_cell), (self.host_v, self.kv_cell), (self.host_raw, self.raw_cell)] {
             let p = unsafe { base.add(from * per) };
             let d = kv_register(p, (to - from) * per)?;
@@ -927,6 +945,10 @@ impl KvStream {
             self.regs.push(p);
         }
         self.reg_cells = to;
+        if std::env::var("BESPOKE_KV_STATS").is_ok() {
+            eprintln!("[kv] host copy pinned {from} -> {to} cells (+{:.0} MiB for this layer) in {:.0} ms",
+                ((to - from) * (2 * self.kv_cell + self.raw_cell)) as f64 / 1048576.0, t0.elapsed().as_secs_f64() * 1e3);
+        }
         Ok(())
     }
 }
@@ -1651,11 +1673,15 @@ impl<'a> Engine<'a> {
         let mut put = |eng: &mut Self, src: &mut crate::ckpt::CkSource, dp: u64, n: usize| -> Result<()> {
             let mut done = 0u64;
             for (p, len) in src.take(n)? {
-                if pinned {
-                    let r = unsafe { cudarc::driver::sys::cuMemcpyHtoD_v2(dp + done, p as *const _, len) };
-                    ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "checkpoint import copy: {r:?}");
-                } else {
-                    eng.h2d(dp + done, p, len)?;
+                // Cut at the KV host copy's registration boundaries (harmless for device sections).
+                for (o, l) in pin_split(done as usize, len) {
+                    let (d, q) = (dp + done + o as u64, unsafe { p.add(o) });
+                    if pinned {
+                        let r = unsafe { cudarc::driver::sys::cuMemcpyHtoD_v2(d, q as *const _, l) };
+                        ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "checkpoint import copy: {r:?}");
+                    } else {
+                        eng.h2d(d, q, l)?;
+                    }
                 }
                 done += len as u64;
             }
@@ -3395,8 +3421,10 @@ impl<'a> Engine<'a> {
         if p0 > from {
             let n = (p0 - from) * kvp * 2;
             for (d, h) in [(k.device_ptr(&s).0, hk), (v.device_ptr(&s).0, hv)] {
-                let r = unsafe { cudarc::driver::sys::cuMemcpyHtoDAsync_v2(d, h.add(from * kvp * 2) as *const _, n, s.cu_stream()) };
-                ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "KV stage-in: {r:?}");
+                for (o, len) in pin_split(from * kvp * 2, n) {
+                    let r = unsafe { cudarc::driver::sys::cuMemcpyHtoDAsync_v2(d + o as u64, h.add(from * kvp * 2 + o) as *const _, len, s.cu_stream()) };
+                    ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "KV stage-in: {r:?}");
+                }
             }
         }
         if let Some(e0) = e0 {
@@ -3442,8 +3470,10 @@ impl<'a> Engine<'a> {
         let e0 = if timed { Some(self.copy.record_event(flags)?) } else { None };
         let n = p0 * kvp * 2;
         for (d, h) in [(k.device_ptr(&s).0, hk), (v.device_ptr(&s).0, hv)] {
-            let r = unsafe { cudarc::driver::sys::cuMemcpyHtoDAsync_v2(d, h as *const _, n, self.copy.cu_stream()) };
-            ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "KV prefetch: {r:?}");
+            for (o, len) in pin_split(0, n) {
+                let r = unsafe { cudarc::driver::sys::cuMemcpyHtoDAsync_v2(d + o as u64, h.add(o) as *const _, len, self.copy.cu_stream()) };
+                ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "KV prefetch: {r:?}");
+            }
         }
         if let Some(e0) = e0 {
             let e1 = self.copy.record_event(flags)?;
@@ -3479,8 +3509,10 @@ impl<'a> Engine<'a> {
         let e0 = if timed { Some(s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?) } else { None };
         let (off, n) = (p0 * kvp * 2, t * kvp * 2);
         for (h, d) in [(hk, stk), (hv, stv)] {
-            let r = unsafe { cudarc::driver::sys::cuMemcpyDtoHAsync_v2(h.add(off) as *mut _, d + off as u64, n, s.cu_stream()) };
-            ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "KV publish: {r:?}");
+            for (o, len) in pin_split(off, n) {
+                let r = unsafe { cudarc::driver::sys::cuMemcpyDtoHAsync_v2(h.add(off + o) as *mut _, d + (off + o) as u64, len, s.cu_stream()) };
+                ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "KV publish: {r:?}");
+            }
         }
         let (b0, b1) = (p0 / KVP, (p0 + t).div_ceil(KVP));
         {

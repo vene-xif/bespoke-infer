@@ -139,8 +139,11 @@ impl<'a> BlobWriter<'a> {
         ensure!(self.off + n <= self.blob.len, "checkpoint blob overflow");
         let mut done = 0;
         for (p, len) in self.spans(n) {
-            let r = unsafe { sys::cuMemcpyDtoH_v2(p as *mut _, dp + done as u64, len) };
-            ensure!(r == sys::CUresult::CUDA_SUCCESS, "checkpoint export copy: {r:?}");
+            // Cut at the KV host copy's registration boundaries (crate::flashnext::pin_split; harmless for device memory).
+            for (o, l) in crate::flashnext::pin_split(done, len) {
+                let r = unsafe { sys::cuMemcpyDtoH_v2((p as *mut u8).add(o) as *mut _, dp + (done + o) as u64, l) };
+                ensure!(r == sys::CUresult::CUDA_SUCCESS, "checkpoint export copy: {r:?}");
+            }
             done += len;
         }
         self.off += n;
