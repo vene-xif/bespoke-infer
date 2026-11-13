@@ -543,6 +543,8 @@ unsafe fn gemv_q8r_t<const KK: usize, const R: usize>(lin: &Exl3Lin, _plan: &Row
     let nb = k / 128;
     let la: [__m256i; 32] = std::array::from_fn(|i| _mm256_loadu_si256(plan.la[i].as_ptr() as *const __m256i));
     let lb: [__m256i; 32] = std::array::from_fn(|i| _mm256_loadu_si256(plan.lb[i].as_ptr() as *const __m256i));
+    let ida: [bool; 32] = std::array::from_fn(|i| plan.la[i] == [0, 1, 2, 3, 4, 5, 6, 7]);
+    let idb: [bool; 32] = std::array::from_fn(|i| plan.lb[i] == [0, 1, 2, 3, 4, 5, 6, 7]);
     let shr: [__m256i; 32] = std::array::from_fn(|i| _mm256_set1_epi32(plan.sh[i] as i32));
     let shl: [__m256i; 32] = std::array::from_fn(|i| _mm256_set1_epi32(32 - plan.sh[i] as i32));
     let mul = _mm256_set1_epi32(MUL1_MULT as i32);
@@ -587,8 +589,9 @@ unsafe fn gemv_q8r_t<const KK: usize, const R: usize>(lin: &Exl3Lin, _plan: &Row
                         for par in 0..2 {
                             let row = 2 * rp + par;
                             let hr = row * 2 + half;
-                            let a = _mm256_permutevar8x32_epi32(*preg.get_unchecked(plan.ra[hr]), la[hr]);
-                            let bw = _mm256_permutevar8x32_epi32(*preg.get_unchecked(plan.rb[hr]), lb[hr]);
+                            // identity lane orders (most half-rows) need no permute
+                            let a = if ida[hr] { *preg.get_unchecked(plan.ra[hr]) } else { _mm256_permutevar8x32_epi32(*preg.get_unchecked(plan.ra[hr]), la[hr]) };
+                            let bw = if idb[hr] { *preg.get_unchecked(plan.rb[hr]) } else { _mm256_permutevar8x32_epi32(*preg.get_unchecked(plan.rb[hr]), lb[hr]) };
                             let codes = _mm256_and_si256(_mm256_or_si256(_mm256_srlv_epi32(bw, shr[hr]), _mm256_sllv_epi32(a, shl[hr])), m16);
                             let pr = _mm256_mullo_epi32(codes, mul);
                             let kx = kt * 16 + row;
