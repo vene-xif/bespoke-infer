@@ -1680,11 +1680,6 @@ impl<'a> Engine<'a> {
         let k_raw = self.exl3_rows(&format!("{p}.k_proj"), x, t)?;
         let v_raw = self.exl3_rows(&format!("{p}.v_proj"), x, t)?;
         let qk_ix = self.exl3_rows(&format!("{p}.indexer.index_qk_proj"), x, t)?;
-        let mut q = tmp::<f32>(&s, t * nh * hd)?;
-        let mut gate = tmp::<f32>(&s, t * nh * hd)?;
-        let qn = dget(&self.dense, &format!("{p}.q_norm.weight"))?;
-        let kn = dget(&self.dense, &format!("{p}.k_norm.weight"))?;
-        let (nhi, nkvi, hdi, p0i) = (nh as i32, nkv as i32, hd as i32, p0 as i32);
         // KV streaming (Phase K, Strata's staging pool): a streamed layer's pass appends into and reads a full-layer
         // identity copy staged in from the host copy; its cells are published back after the attention.
         let kv_stage = self.kv_stage_in(l, p0, t)?;
@@ -1698,6 +1693,11 @@ impl<'a> Engine<'a> {
                 }
             }
         };
+        let mut q = tmp::<f32>(&s, t * nh * hd)?;
+        let mut gate = tmp::<f32>(&s, t * nh * hd)?;
+        let qn = dget(&self.dense, &format!("{p}.q_norm.weight"))?;
+        let kn = dget(&self.dense, &format!("{p}.k_norm.weight"))?;
+        let (nhi, nkvi, hdi, p0i) = (nh as i32, nkv as i32, hd as i32, p0 as i32);
         {
             // RoPE angles once per row (bit-identical; the per-element double pow / sin / cos cost ~10 ms per layer at 8k).
             let cs_tab = if std::env::var("BESPOKE_PF_ROPE_TAB").as_deref() != Ok("0") {
@@ -1712,7 +1712,6 @@ impl<'a> Engine<'a> {
                 None
             };
             let null: u64 = 0;
-            let st = &mut self.layers[l];
             let mut b = s.launch_builder(&pk.attn_prep);
             b.arg(&q_raw).arg(&k_raw).arg(&v_raw).arg(&qn.data).arg(&kn.data).arg(&qn.wtype).arg(&mut q).arg(&mut gate)
                 .arg(&kptr).arg(&vptr).arg(&nhi).arg(&nkvi).arg(&hdi).arg(&rot).arg(&p0i)
@@ -1780,7 +1779,6 @@ impl<'a> Engine<'a> {
                 b.arg(&scores).arg(&nbi).arg(&kk).arg(&ratioi).arg(&p0i).arg(&bi).arg(&mut sel).arg(&ssi).arg(&mut n_sel);
                 unsafe { b.launch(g2(t, 1, 1024, 0))? };
             }
-            let st = &self.layers[l];
             if let (Some(k), true) = (pk.attn_tile.as_ref(), nh == 12 * nkv && hd == 256) {
                 // Selections as per-row bitmaps (bit k = key k), then the tiled kernel.
                 let words = (p0 + t).div_ceil(32);
@@ -1805,7 +1803,6 @@ impl<'a> Engine<'a> {
                 .arg(&mut att).arg(&nhi).arg(&nkvi).arg(&hdi).arg(&p0i).arg(&scale);
             unsafe { b.launch(if old { g2(nh, t, hd as u32, 0) } else { g2(t, nkv, 256, 0) })? };
         } else {
-            let st = &self.layers[l];
             if let (Some(k), true) = (pk.attn_tile.as_ref(), nh == 12 * nkv && hd == 256) {
                 let (ti, zero) = (t as i32, 0i32);
                 let mut b = s.launch_builder(k);
