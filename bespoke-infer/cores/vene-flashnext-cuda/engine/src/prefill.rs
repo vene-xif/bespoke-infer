@@ -1757,21 +1757,19 @@ impl<'a> Engine<'a> {
         let mut iq = tmp::<f32>(&s, t * ih * ihd)?;
         let (ihi, ihdi, ratioi) = (ih as i32, ihd as i32, ratio as i32);
         {
+            let raw = self.raw_keys_ptr(l);
             let st = &mut self.layers[l];
             let mut b = s.launch_builder(&pk.qsa_rows);
-            b.arg(&qk_ix).arg(st.raw_keys.as_mut().unwrap()).arg(&mut iq).arg(&iqn.data).arg(&iqn.wtype).arg(&ihi).arg(&ihdi)
+            b.arg(&qk_ix).arg(&raw).arg(&mut iq).arg(&iqn.data).arg(&iqn.wtype).arg(&ihi).arg(&ihdi)
                 .arg(&irot).arg(&p0i).arg(&theta).arg(&eps);
             unsafe { b.launch(g2(t, 1, ihd as u32, 0))? };
         }
         let (b0, b1) = (p0 / ratio, (p0 + t) / ratio);
         if b1 > b0 {
+            // The raw keys by pointer: a CudaSlice clone here copied the layer's whole raw-key buffer every call.
+            let raw = self.raw_keys_ptr(l);
             let st = &mut self.layers[l];
             let b0i = b0 as i32;
-            // The raw keys by pointer: a CudaSlice clone here copied the layer's whole raw-key buffer every call.
-            let raw: u64 = {
-                use cudarc::driver::DevicePtr;
-                st.raw_keys.as_ref().unwrap().device_ptr(&s).0
-            };
             let mut b = s.launch_builder(&pk.qsa_blocks);
             b.arg(&raw).arg(st.block_keys.as_mut().unwrap()).arg(&ikn.data).arg(&ikn.wtype).arg(&ihdi).arg(&ratioi).arg(&irot).arg(&b0i)
                 .arg(&theta).arg(&eps);

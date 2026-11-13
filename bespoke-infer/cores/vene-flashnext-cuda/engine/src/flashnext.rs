@@ -781,6 +781,10 @@ pub(crate) struct KvStream {
     pub(crate) host_v: *mut u8,
     pub(crate) dev_k: u64,
     pub(crate) dev_v: u64,
+    /// Indexer raw keys (f32 [cell][ihd]) in pinned, device-mapped RAM too (K.4): written every token, read only when
+    /// a block completes; they took 512 B / cell / layer of VRAM (3.3 GiB at 512k).
+    pub(crate) host_raw: *mut u8,
+    pub(crate) dev_raw: u64,
     pub(crate) cells: usize,
     pub(crate) map: CudaSlice<i32>,
     pub(crate) n_blocks: usize,
@@ -796,6 +800,7 @@ impl Drop for KvStream {
         unsafe {
             cudarc::driver::sys::cuMemFreeHost(self.host_k as *mut _);
             cudarc::driver::sys::cuMemFreeHost(self.host_v as *mut _);
+            cudarc::driver::sys::cuMemFreeHost(self.host_raw as *mut _);
         }
     }
 }
@@ -1094,7 +1099,7 @@ impl<'a> Engine<'a> {
             let kv_layers = self.layers.iter().filter(|st| st.kcache.is_some()).count();
             // Streamed layers (Phase K) keep a fixed VRAM page pool: only the indexer keys grow.
             let streamed = self.layers.iter().any(|st| st.kvs.is_some());
-            let per_pos = kv_layers * (if streamed { 0 } else { 2 * kvp * 2 } + ihd * 4 + ihd * 4 / ratio + 4);
+            let per_pos = kv_layers * (if streamed { 0 } else { 2 * kvp * 2 + ihd * 4 } + ihd * 4 / ratio + 4);
             let want = new_cap * per_pos + (768 << 20);
             s.synchronize()?;
             let (free, _) = cudarc::driver::result::mem_get_info()?;
@@ -1375,7 +1380,10 @@ impl<'a> Engine<'a> {
                 secs.push(st.kcache.as_ref().map(|b| (b.device_ptr(&s).0, pos * kvp * 2)));
                 secs.push(st.vcache.as_ref().map(|b| (b.device_ptr(&s).0, pos * kvp * 2)));
             }
-            secs.push(st.raw_keys.as_ref().map(|b| (b.device_ptr(&s).0, pos * ihd * 4)));
+            match st.kvs.as_ref() {
+                Some(kv) => secs.push(Some((kv.dev_raw, pos * ihd * 4))),
+                None => secs.push(st.raw_keys.as_ref().map(|b| (b.device_ptr(&s).0, pos * ihd * 4))),
+            }
             secs.push(st.block_keys.as_ref().map(|b| (b.device_ptr(&s).0, (pos / ratio * ihd).min(b.len()) * 4)));
         }
         Ok((snap_ptr, snap_bytes, secs))
@@ -1563,7 +1571,10 @@ impl<'a> Engine<'a> {
                 dsts.push(st.kcache.as_ref().map(|b| (b.device_ptr(&s).0, b.len() * 2)));
                 dsts.push(st.vcache.as_ref().map(|b| (b.device_ptr(&s).0, b.len() * 2)));
             }
-            dsts.push(st.raw_keys.as_ref().map(|b| (b.device_ptr(&s).0, b.len() * 4)));
+            match st.kvs.as_ref() {
+                Some(kv) => dsts.push(Some((kv.dev_raw, kv.cells * ihd * 4))),
+                None => dsts.push(st.raw_keys.as_ref().map(|b| (b.device_ptr(&s).0, b.len() * 4))),
+            }
             dsts.push(st.block_keys.as_ref().map(|b| (b.device_ptr(&s).0, b.len() * 4)));
         }
         for (i, d) in dsts.into_iter().enumerate() {
@@ -1869,12 +1880,15 @@ impl<'a> Engine<'a> {
                 let bytes = kv_cells * kvp * 2;
                 let (host_k, dev_k) = kv_host_alloc(bytes)?;
                 let (host_v, dev_v) = kv_host_alloc(bytes)?;
+                let (host_raw, dev_raw) = kv_host_alloc(kv_cells * cfg.indexer_head_dim * 4)?;
                 let n_blocks = kv_cells / KVP;
                 Some(KvStream {
                     host_k,
                     host_v,
                     dev_k,
                     dev_v,
+                    host_raw,
+                    dev_raw,
                     cells: kv_cells,
                     map: s.alloc_zeros::<i32>(KV_CTL + n_blocks + 5 * kv_slots)?,
                     n_blocks,
@@ -1894,7 +1908,8 @@ impl<'a> Engine<'a> {
                     .transpose()?,
                 kcache: attn.then(|| s.alloc_zeros::<f16>(kv)).transpose()?,
                 vcache: attn.then(|| s.alloc_zeros::<f16>(kv)).transpose()?,
-                raw_keys: attn.then(|| s.alloc_zeros::<f32>(max_ctx * cfg.indexer_head_dim)).transpose()?,
+                // Streamed layers keep their raw keys in RAM (KvStream::host_raw).
+                raw_keys: (attn && !kv_stream).then(|| s.alloc_zeros::<f32>(max_ctx * cfg.indexer_head_dim)).transpose()?,
                 block_keys: attn.then(|| s.alloc_zeros::<f32>(max_ctx / cfg.indexer_compress_ratio * cfg.indexer_head_dim + 1)).transpose()?,
             });
         }
@@ -1910,12 +1925,12 @@ impl<'a> Engine<'a> {
             let n = layers.iter().filter(|st| st.kvs.is_some()).count();
             let page = KVP * kvp * 2 * 2;
             eprintln!(
-                "[kv] streaming {n} attention layers: {} cells resident each ({} pages, {:.0} MiB VRAM in all), host copy {} cells ({:.2} GiB pinned in all)",
+                "[kv] streaming {n} attention layers: {} cells resident each ({} pages, {:.0} MiB VRAM in all), host copy {} cells ({:.2} GiB pinned in all, incl. indexer raw keys)",
                 kv_slots * KVP,
                 kv_slots,
                 (n * kv_slots * page) as f64 / 1048576.0,
                 kv_cells,
-                (n * kv_cells * kvp * 2 * 2) as f64 / (1u64 << 30) as f64
+                (n * kv_cells * (kvp * 2 * 2 + cfg.indexer_head_dim * 4)) as f64 / (1u64 << 30) as f64
             );
         }
         // Expert cache: whatever VRAM is left after weights and state, minus a margin.
@@ -3318,6 +3333,15 @@ impl<'a> Engine<'a> {
         self.kv_pf_end = 0;
     }
 
+    /// Device address of layer `l`'s indexer raw keys: the RAM copy when streamed (K.4), else the VRAM buffer.
+    pub(crate) fn raw_keys_ptr(&self, l: usize) -> u64 {
+        use cudarc::driver::DevicePtr;
+        match self.layers[l].kvs.as_ref() {
+            Some(kv) => kv.dev_raw,
+            None => self.layers[l].raw_keys.as_ref().unwrap().device_ptr(&self.gpu.stream).0,
+        }
+    }
+
     /// Streamed-append arguments of layer `l` for attn_prep / attn_prep_r: (page table, host K, host V), zeros when the
     /// layer keeps all its KV in VRAM.
     pub(crate) fn kv_append_args(&self, l: usize) -> (u64, u64, u64) {
@@ -3433,9 +3457,10 @@ impl<'a> Engine<'a> {
         let irot = (ihd as f64 * c.rope_parameters.partial_rotary_factor) as i32;
         let (ihi, ihdi, ratioi) = (ih as i32, ihd as i32, ratio as i32);
         {
+            let raw = self.raw_keys_ptr(l);
             let st = &mut self.layers[l];
             let mut b = s.launch_builder(&self.k.qsa_index);
-            b.arg(qk_ix).arg(st.raw_keys.as_mut().unwrap()).arg(st.block_keys.as_mut().unwrap()).arg(&iqn.data).arg(&ikn.data)
+            b.arg(qk_ix).arg(&raw).arg(st.block_keys.as_mut().unwrap()).arg(&iqn.data).arg(&ikn.data)
                 .arg(&iqn.wtype).arg(&mut iq).arg(&ihi).arg(&ihdi).arg(&ratioi).arg(&irot).arg(&prm).arg(&theta).arg(&eps);
             let cfg = if Self::qsa_index_old() { grid(1, ihd as u32, ((ih + 1) * ihd * 4) as u32) } else { grid(1, (ih * ihd) as u32, 0) };
             unsafe { b.launch(cfg)? };
@@ -3574,13 +3599,14 @@ impl<'a> Engine<'a> {
         let ikn = dget(&self.dense, &format!("{p}.indexer.k_layernorm.weight"))?;
         let irot = (ihd as f64 * c.rope_parameters.partial_rotary_factor) as i32;
         let (ihi, ihdi, ratioi) = (ih as i32, ihd as i32, ratio as i32);
+        let raw = self.raw_keys_ptr(l);
         for r in 0..t {
             let st = &mut self.layers[l];
             let prm_r = prm + (r * 8 * 4) as u64;
             let mut iq_r = iq.slice_mut(r * ih * ihd..(r + 1) * ih * ihd);
             let qk_r = qk_ix.slice(r * ni..(r + 1) * ni);
             let mut b = s.launch_builder(&self.k.qsa_index);
-            b.arg(&qk_r).arg(st.raw_keys.as_mut().unwrap()).arg(st.block_keys.as_mut().unwrap())
+            b.arg(&qk_r).arg(&raw).arg(st.block_keys.as_mut().unwrap())
                 .arg(&iqn.data).arg(&ikn.data).arg(&iqn.wtype).arg(&mut iq_r).arg(&ihi).arg(&ihdi).arg(&ratioi).arg(&irot)
                 .arg(&prm_r).arg(&theta).arg(&eps);
             let cfg = if Self::qsa_index_old() { grid(1, ihd as u32, ((ih + 1) * ihd * 4) as u32) } else { grid(1, (ih * ihd) as u32, 0) };

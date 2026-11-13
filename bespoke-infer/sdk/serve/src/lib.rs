@@ -52,6 +52,10 @@ impl CheckpointBlob for Vec<u8> {
 pub trait Backend {
     /// Forget the sequence.
     fn reset(&mut self) -> anyhow::Result<()>;
+    /// Engine-specific counters for the job just finished, printed under its `job:` line (e.g. KV streaming).
+    fn job_report(&mut self) -> Option<String> {
+        None
+    }
     /// Consume `token` at the next position; return logits for the following position.
     fn step(&mut self, token: u32) -> anyhow::Result<Vec<f32>>;
     /// Tokens consumed so far (the cached prefix).

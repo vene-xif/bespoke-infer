@@ -444,6 +444,9 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
         generated.len() as f64 / (t2 - t1).as_secs_f64().max(1e-9),
         step_s * 1e3 / generated.len().saturating_sub(1).max(1) as f64
     );
+    if let Some(r) = backend.job_report() {
+        eprintln!("{r}");
+    }
     let st = JobStats {
         prompt_tokens: job.prompt.len(),
         reused_tokens: reuse,

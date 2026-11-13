@@ -1272,6 +1272,13 @@ impl bespoke_serve::Backend for GpuBackend<'_> {
         self.spec_ready = false;
         self.eng.reset()
     }
+    fn job_report(&mut self) -> Option<String> {
+        // KV streaming counters for the job (Phase K, BESPOKE_KV_STATS).
+        if std::env::var("BESPOKE_KV_STATS").is_err() {
+            return None;
+        }
+        self.eng.kv_stats().ok().flatten()
+    }
     fn step(&mut self, token: u32) -> Result<Vec<f32>> {
         self.toks.push(token);
         let ids = bespoke_model::flashnext::ngram_rows_at(&self.eng.cfg, &self.eng.ngram, &self.toks, self.toks.len() - 1);
