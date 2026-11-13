@@ -1361,3 +1361,12 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
 - **Result:** greedy k4p7 (5 cases × 2): 13.53 vs 13.67 ms/token (drafting 2.7 vs 3.5 ms per round); sampled shell
   W1 67.9 / 69.9 vs 64.4 / 68.3 t/s (+3.8 %), W2 median 68.8 / 70.9 vs 68.3 / 68.7 (+2 %). Output unchanged in kind
   (residency only).
+
+## L-091 · Decode attention v3 (Strata's attn_chunk_kernel_pre75 method; BESPOKE_ATTN_V3=1) — opt-in (neutral at 1k / 4k)
+- **What:** same blocks and layout as attn_partial_gqa; q heads in shared memory (attn_partial_gqa: 134 registers, one
+  block an SM), two keys a step, one transposed butterfly for all heads, key-major probabilities (three float4 reads
+  a key), four value loads in flight. Single-row and verify-row kernels share the body (verify stays identical).
+- **Result (`sim/attn3`, greedy k4p7, ×2):** 1k 13.65 vs 13.67 ms/token, 4k 12.34 vs 12.31; output identical to plain
+  decoding in all 28 runs. At these depths partial attention is ~2 % of decode. Recheck at 8k–32k.
+- **Also (bespoke-cpu, L-090):** the half-integer gather kernel: 3.5-bit GEMV 595 → 239 µs, expert 180 µs (5
+  threads); tests pass (K 2.5 / 3.5).
