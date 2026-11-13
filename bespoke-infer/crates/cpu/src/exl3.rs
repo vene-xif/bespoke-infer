@@ -438,29 +438,46 @@ fn row_plan(words: usize) -> Option<RowPlan> {
 pub fn gemv_inner_q8r(lin: &Exl3Lin, x: &Xq128, rows: usize, y: &mut [f32], nt0: usize, nt1: usize) -> bool {
     let Some(plan) = row_plan(lin.words) else { return false };
     assert!(rows >= 1 && rows <= 8 && lin.k % 128 == 0 && y.len() >= rows * lin.n);
+    macro_rules! by_rows {
+        ($kk:literal) => {
+            match rows {
+                1 => gemv_q8r_t::<$kk, 1>(lin, &plan, x, y, nt0, nt1),
+                2 => gemv_q8r_t::<$kk, 2>(lin, &plan, x, y, nt0, nt1),
+                3 => gemv_q8r_t::<$kk, 3>(lin, &plan, x, y, nt0, nt1),
+                4 => gemv_q8r_t::<$kk, 4>(lin, &plan, x, y, nt0, nt1),
+                5 => gemv_q8r_t::<$kk, 5>(lin, &plan, x, y, nt0, nt1),
+                6 => gemv_q8r_t::<$kk, 6>(lin, &plan, x, y, nt0, nt1),
+                7 => gemv_q8r_t::<$kk, 7>(lin, &plan, x, y, nt0, nt1),
+                _ => gemv_q8r_t::<$kk, 8>(lin, &plan, x, y, nt0, nt1),
+            }
+        };
+    }
     unsafe {
-        match rows {
-            1 => gemv_q8r_t::<1>(lin, &plan, x, y, nt0, nt1),
-            2 => gemv_q8r_t::<2>(lin, &plan, x, y, nt0, nt1),
-            3 => gemv_q8r_t::<3>(lin, &plan, x, y, nt0, nt1),
-            4 => gemv_q8r_t::<4>(lin, &plan, x, y, nt0, nt1),
-            5 => gemv_q8r_t::<5>(lin, &plan, x, y, nt0, nt1),
-            6 => gemv_q8r_t::<6>(lin, &plan, x, y, nt0, nt1),
-            7 => gemv_q8r_t::<7>(lin, &plan, x, y, nt0, nt1),
-            _ => gemv_q8r_t::<8>(lin, &plan, x, y, nt0, nt1),
+        match lin.words / 16 {
+            2 => by_rows!(2),
+            3 => by_rows!(3),
+            4 => by_rows!(4),
+            5 => by_rows!(5),
+            6 => by_rows!(6),
+            7 => by_rows!(7),
+            8 => by_rows!(8),
+            _ => return false,
         }
     }
     true
 }
 
 #[target_feature(enable = "avx2,fma,avxvnni")]
-unsafe fn gemv_q8r_t<const R: usize>(lin: &Exl3Lin, plan: &RowPlan, x: &Xq128, y: &mut [f32], nt0: usize, nt1: usize) {
+unsafe fn gemv_q8r_t<const KK: usize, const R: usize>(lin: &Exl3Lin, plan: &RowPlan, x: &Xq128, y: &mut [f32], nt0: usize, nt1: usize) {
     let (k, kt_n, tn, wd) = (lin.k, lin.k / 16, lin.n / 16, lin.words);
-    let kk = wd / 16;
-    let w32 = wd / 2;
+    debug_assert_eq!(wd, 16 * KK);
+    let kk = KK;
+    let w32 = 8 * KK;
     let nb = k / 128;
     let la: [__m256i; 32] = std::array::from_fn(|i| _mm256_loadu_si256(plan.la[i].as_ptr() as *const __m256i));
     let lb: [__m256i; 32] = std::array::from_fn(|i| _mm256_loadu_si256(plan.lb[i].as_ptr() as *const __m256i));
+    let shr: [__m256i; 32] = std::array::from_fn(|i| _mm256_set1_epi32(plan.sh[i] as i32));
+    let shl: [__m256i; 32] = std::array::from_fn(|i| _mm256_set1_epi32(32 - plan.sh[i] as i32));
     let mul = _mm256_set1_epi32(MUL1_MULT as i32);
     let m16 = _mm256_set1_epi32(0xffff);
     let c1 = half::f16::from_bits(0x1eee).to_f32();
@@ -474,22 +491,17 @@ unsafe fn gemv_q8r_t<const R: usize>(lin: &Exl3Lin, plan: &RowPlan, x: &Xq128, y
             for kt in b * 8..b * 8 + 8 {
                 let tile = lin.trellis.add((kt * tn + nt) * wd) as *const u32;
                 for w in 0..w32 {
-                    planar[8 * (w % kk) + w / kk] = std::ptr::read_unaligned(tile.add(w));
+                    planar[8 * (w % KK) + w / KK] = std::ptr::read_unaligned(tile.add(w));
                 }
-                let preg: [__m256i; 8] = std::array::from_fn(|j| {
-                    if j < kk { _mm256_loadu_si256(planar.as_ptr().add(8 * j) as *const __m256i) } else { _mm256_setzero_si256() }
-                });
+                let preg: [__m256i; KK] = std::array::from_fn(|j| _mm256_loadu_si256(planar.as_ptr().add(8 * j) as *const __m256i));
+                let _ = kk;
                 for row in 0..16 {
                     let kx = kt * 16 + row;
                     for half in 0..2 {
                         let hr = row * 2 + half;
                         let a = _mm256_permutevar8x32_epi32(preg[plan.ra[hr]], la[hr]);
                         let bw = _mm256_permutevar8x32_epi32(preg[plan.rb[hr]], lb[hr]);
-                        let s = plan.sh[hr] as i32;
-                        let codes = _mm256_and_si256(
-                            _mm256_or_si256(_mm256_srlv_epi32(bw, _mm256_set1_epi32(s)), _mm256_sllv_epi32(a, _mm256_set1_epi32(32 - s))),
-                            m16,
-                        );
+                        let codes = _mm256_and_si256(_mm256_or_si256(_mm256_srlv_epi32(bw, shr[hr]), _mm256_sllv_epi32(a, shl[hr])), m16);
                         let pr = _mm256_mullo_epi32(codes, mul);
                         let ai = half * 2 + (row & 1);
                         for r in 0..R {
