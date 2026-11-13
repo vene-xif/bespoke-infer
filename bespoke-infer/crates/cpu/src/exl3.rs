@@ -772,9 +772,11 @@ impl Exl3Expert {
     /// half-integer ones.
     pub fn forward_q8(&self, pool: &crate::SpinPool, x: &[f32], rows: usize, out: &mut [f32]) {
         let (h, f) = (self.gate.k, self.gate.n);
+        let tm = PhaseTimer::new();
         let pg = QPrep::new(pool, &self.gate, x, rows);
         let pu = if self.up.suh == self.gate.suh && self.up.words == self.gate.words { None } else { Some(QPrep::new(pool, &self.up, x, rows)) };
         let pu = pu.as_ref().unwrap_or(&pg);
+        tm.mark(0);
         let mut g = vec![0f32; rows * f];
         let mut u = vec![0f32; rows * f];
         let tiles = f / 16;
@@ -793,12 +795,15 @@ impl Exl3Expert {
                 }
             });
         }
+        tm.mark(1);
         finish(&self.gate, &mut g, rows);
         finish(&self.up, &mut u, rows);
         for (a, &b) in g.iter_mut().zip(&u) {
             *a = *a / (1.0 + (-*a).exp()) * b;
         }
+        tm.mark(2);
         let pd = QPrep::new(pool, &self.down, &g, rows);
+        tm.mark(3);
         let dt = h / 16;
         {
             let op = SendPtr(out.as_mut_ptr());
@@ -810,7 +815,39 @@ impl Exl3Expert {
                 }
             });
         }
+        tm.mark(4);
         finish(&self.down, out, rows);
+        tm.mark(5);
+    }
+}
+
+/// BESPOKE_CPU_PHASES=1: mean time per `forward_q8` phase (gate / up prep, gate + up GEMV, rotations + SwiGLU, down
+/// prep, down GEMV, down rotation), printed every 4,096 experts.
+struct PhaseTimer {
+    on: bool,
+    t: std::cell::Cell<std::time::Instant>,
+}
+
+static PHASES: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+
+impl PhaseTimer {
+    fn new() -> PhaseTimer {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        PhaseTimer { on: *ON.get_or_init(|| std::env::var("BESPOKE_CPU_PHASES").is_ok()), t: std::cell::Cell::new(std::time::Instant::now()) }
+    }
+    fn mark(&self, i: usize) {
+        if !self.on {
+            return;
+        }
+        use std::sync::atomic::Ordering::Relaxed;
+        let now = std::time::Instant::now();
+        PHASES[i].fetch_add((now - self.t.get()).as_nanos() as u64, Relaxed);
+        self.t.set(now);
+        if i == 5 && PHASES[6].fetch_add(1, Relaxed) % 4096 == 4095 {
+            let v: Vec<String> = (0..6).map(|j| format!("{:.1}", PHASES[j].swap(0, Relaxed) as f64 / 4096e3)).collect();
+            PHASES[6].store(0, Relaxed);
+            eprintln!("[cpu exl3] µs per expert: prep {} | gate+up {} | rot+swiglu {} | prep down {} | down {} | rot down {}", v[0], v[1], v[2], v[3], v[4], v[5]);
+        }
     }
 }
 
