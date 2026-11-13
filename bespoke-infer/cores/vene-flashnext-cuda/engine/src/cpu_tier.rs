@@ -80,8 +80,15 @@ impl CpuTier {
         let mut tab = vec![-1i32; n_layers_x * ne];
         let mut experts = vec![];
         let host = |d: u64| unsafe { store.host.add((d - store.dev) as usize) };
+        let mut skipped = 0usize;
         for l in 0..n_main.min(store.descs.len()) {
             for (e, d3) in store.descs[l].iter().enumerate() {
+                // Only experts the row kernel covers (integer rates): a half-integer expert (16 % of the 3.18 quant)
+                // took the step kernel at ~600 µs and dragged the CPU's mean from ~120 to ~195 µs.
+                if d3.iter().any(|d| d.words % 16 != 0 || d.k % 128 != 0 || d.n % 128 != 0) && std::env::var("BESPOKE_CPU_ALL_RATES").is_err() {
+                    skipped += 1;
+                    continue;
+                }
                 let lin = |d: &crate::flashnext::Desc| Exl3Lin {
                     trellis: host(d.trellis) as *const u16,
                     k: d.k as usize,
@@ -94,7 +101,8 @@ impl CpuTier {
                 experts.push(Exl3Expert { gate: lin(&d3[0]), up: lin(&d3[1]), down: lin(&d3[2]) });
             }
         }
-        eprintln!("[cpu tier] exl3: {} experts in place in the pinned store, {threads} threads", experts.len());
+        eprintln!("[cpu tier] exl3: {} experts in place in the pinned store ({skipped} half-integer-rate ones stay on the GPU), {threads} threads",
+                  experts.len());
         Self::start(s, tab, Experts::Exl3(experts), nr, h, threads, vec![])
     }
 
