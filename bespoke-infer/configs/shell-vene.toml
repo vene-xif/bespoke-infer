@@ -35,3 +35,7 @@ BESPOKE_ADMIT_STAGED = "1"
 # keeps a 32k-cell page window in VRAM and the whole K / V in pinned RAM (16 GiB at 512k). Per-job [kv] counters.
 BESPOKE_KV_RESIDENT = "32768"
 BESPOKE_KV_STATS = "1"
+# RoPE: YaRN ×2 over the native 262,144 like the owner's Strata config (--rope-scaling yarn --rope-scale 2; owner,
+# 2026-11-13). Costs short-context KL (+17 % prefill / +10 % decode vs BF16, cuda LOG L-105); DCA is WORKPLAN K.8.
+BESPOKE_ROPE_SCALING = "yarn"
+BESPOKE_ROPE_SCALE = "2"
