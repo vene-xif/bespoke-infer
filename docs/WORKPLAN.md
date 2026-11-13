@@ -375,6 +375,21 @@ overflow, prefill blocks staged / published); BESPOKE_PROF=ev marks `kv_resolve`
 `kv_stage_wait`, `kv_publish` (prefill); kernels named kv_* for nsys; `BESPOKE_KV_STATS=1` prints a per-request
 summary (per layer hit rate, misses per step, MB copied, overflow) plus host-copy RAM and VRAM saved.
 
+## Phase D: decode gap at matched 512k context (owner, 2026-11-13)
+
+Measured (prof/{bespoke,strata}-1113dec, node trace, per verify round at 8k): same rounds for the same text (0.60
+accepted drafts per output token both); ours 36.3 ms vs Strata 23.8 ms per round. GEMV work at parity (15.7 vs 15.1
+ms); the gap is ~2,085 serial kernels per round (Strata ~1,200 on its main stream + concurrent side streams), their
+gaps, and extra small-kernel work: EXL3 rotations +2.0 ms, hyper-connection rows +2.2, attention + QSA +1.2, draft
+head + sampling +0.8, GDN / router / norms +1.3. Owner: do these three in sequence, then show new decode numbers.
+
+- [ ] D.1 Rotations: output rotation fused into the v11 GEMV (last block per 128-output chunk; bit-identical; input
+  rotation fusion stays rejected, L-017: every block would redo it). Gate: fingerprints identical; ms per round.
+- [ ] D.2 Hyper-connection row kernels near bandwidth (hc_up_mix_rows / hc_down_inj_rows run ~16 µs for ~7 µs of
+  weights) + fused neighbours. Gate: identical outputs (or KL equal if the order must change).
+- [ ] D.3 Fewer launches + concurrency: fuse norms / routing glue / GDN conv+step; draft head on a side stream.
+- [ ] D.4 Decode test: harness `sim/kd.sh` (greedy, fingerprints, ms per round) + W1 / W2 through the shell vs Strata.
+
 ## Phase 3: quant kit (reusable tool) and tiers
 
 Design source: plan-so-far section F (decisions pinned 2026-11-08). The kit is a proper tool with a
