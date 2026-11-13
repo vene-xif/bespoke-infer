@@ -568,6 +568,33 @@ fn row_plan_old(words: usize) -> Option<RowPlan> {
 /// Row-kernel GEMV for integer rates (K = words / 16 ≤ 8), inner basis, output tiles [nt0, nt1). AVX2 + AVX-VNNI.
 /// Returns false (nothing done) for a half-integer rate.
 pub fn gemv_inner_q8r(lin: &Exl3Lin, x: &Xq128, rows: usize, y: &mut [f32], nt0: usize, nt1: usize) -> bool {
+    if lin.words % 16 == 8 && std::env::var("BESPOKE_CPU_HB").as_deref() != Ok("0") {
+        assert!(rows >= 1 && rows <= 8 && lin.k % 128 == 0 && y.len() >= rows * lin.n);
+        macro_rules! by_rows_hb {
+            ($w:literal) => {
+                match rows {
+                    1 => gemv_q8h_t::<$w, 1>(lin, x, y, nt0, nt1),
+                    2 => gemv_q8h_t::<$w, 2>(lin, x, y, nt0, nt1),
+                    3 => gemv_q8h_t::<$w, 3>(lin, x, y, nt0, nt1),
+                    4 => gemv_q8h_t::<$w, 4>(lin, x, y, nt0, nt1),
+                    5 => gemv_q8h_t::<$w, 5>(lin, x, y, nt0, nt1),
+                    6 => gemv_q8h_t::<$w, 6>(lin, x, y, nt0, nt1),
+                    7 => gemv_q8h_t::<$w, 7>(lin, x, y, nt0, nt1),
+                    _ => gemv_q8h_t::<$w, 8>(lin, x, y, nt0, nt1),
+                }
+            };
+        }
+        unsafe {
+            match lin.words {
+                24 => by_rows_hb!(24),
+                40 => by_rows_hb!(40),
+                56 => by_rows_hb!(56),
+                72 => by_rows_hb!(72),
+                _ => return false,
+            }
+        }
+        return true;
+    }
     let Some(plan) = row_plan(lin.words) else { return false };
     assert!(rows >= 1 && rows <= 8 && lin.k % 128 == 0 && y.len() >= rows * lin.n);
     macro_rules! by_rows {
@@ -706,6 +733,151 @@ unsafe fn gemv_q8r_t<const KK: usize, const R: usize>(lin: &Exl3Lin, _plan: &Row
                     ($($row:literal)*) => { $( hrow!($row, 0); hrow!($row, 1); )* };
                 }
                 rows!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15);
+            for r in 0..R {
+                for half in 0..2 {
+                    let si = _mm256_add_epi32(acc[r][half * 2], acc[r][half * 2 + 1]);
+                    let a = accm.as_mut_ptr().add((ni * R + r) * 2 + half);
+                    *a = _mm256_fmadd_ps(_mm256_cvtepi32_ps(si), fsc[r], *a);
+                }
+            }
+        }
+    }
+    for r in 0..R {
+        let mut c510 = 0f32;
+        for t in 0..kt_n {
+            c510 += x.sc[r * kt_n + t] * x.sq[r * kt_n + t] as f32;
+        }
+        let off = _mm256_set1_ps(cb * x.xs[r] - c1 * 510.0 * c510);
+        for ni in 0..nn {
+            let o = r * lin.n + (nt0 + ni) * 16;
+            _mm256_storeu_ps(y.as_mut_ptr().add(o), _mm256_add_ps(accm[(ni * R + r) * 2], off));
+            _mm256_storeu_ps(y.as_mut_ptr().add(o + 8), _mm256_add_ps(accm[(ni * R + r) * 2 + 1], off));
+        }
+    }
+}
+
+// ---- half-integer rates (K = KA + 0.5; N.5a) ----
+// A column step is 32 states = 16·(2KA + 1) bits = (2KA + 1) u16: integral in u16 units though not in u32. Per tile the
+// u16 stream is restored to MSB-first order in an L1 buffer (S[j] = u16[j ^ 1]: our u32 words are little-endian pairs
+// read MSB-first), with a wrap copy; a half-row's 8 windows then sit at S[j0 + (2KA + 1)·c] with one constant offset
+// o = b0 % 16, read by one AVX2 gather of the u32 at u16 index j (little-endian: S[j] | S[j + 1] << 16), a 16-bit
+// rotate and a constant shift. The rest is the row kernel's (mullo, vpdpbusd, per-16 scales, −510 correction).
+
+/// Per half-row of a half-integer tile: the u16 index of column 0's window start and the shift (16 − o) & 15.
+struct HbPlan {
+    ok: bool,
+    j0: [i32; 32],
+    sh: [i32; 32],
+    step: i32,
+}
+
+const fn hb_plan(words: usize) -> HbPlan {
+    let mut p = HbPlan { ok: words % 16 == 8, j0: [0; 32], sh: [0; 32], step: 0 };
+    if !p.ok {
+        return p;
+    }
+    let total = words * 16;
+    let step16 = (words - 8) / 8 + 1; // 2KA + 1
+    p.step = step16 as i32;
+    let mut inv = [0usize; 256];
+    let mut t = 0;
+    while t < 32 {
+        let (r0, c0) = ((t % 4) * 2, t / 4);
+        let rr = [r0, r0 + 1, r0 + 8, r0 + 9, r0, r0 + 1, r0 + 8, r0 + 9];
+        let cc = [c0, c0, c0, c0, c0 + 8, c0 + 8, c0 + 8, c0 + 8];
+        let mut j = 0;
+        while j < 8 {
+            inv[rr[j] * 16 + cc[j]] = t * 8 + j;
+            j += 1;
+        }
+        t += 1;
+    }
+    let mut hr = 0;
+    while hr < 32 {
+        let (row, half) = (hr / 2, hr % 2);
+        let mut c = 0;
+        while c < 8 {
+            let b0 = (end_bit(words, inv[row * 16 + half * 8 + c]) + total - 16) % total;
+            let (j, o) = (b0 / 16, b0 % 16);
+            if c == 0 {
+                p.j0[hr] = j as i32;
+                p.sh[hr] = ((16 - o) % 16) as i32;
+                // o == 0: the window is S[j] alone = the high half after the rotate, shift 16; encoded as 16
+                if o == 0 {
+                    p.sh[hr] = 16;
+                }
+            } else {
+                let exp_j = (p.j0[hr] as usize + c * step16) % words;
+                let sh_c = if o == 0 { 16 } else { (16 - o) % 16 };
+                if j != exp_j || sh_c as i32 != p.sh[hr] {
+                    p.ok = false;
+                }
+            }
+            c += 1;
+        }
+        hr += 1;
+    }
+    p
+}
+
+#[target_feature(enable = "avx2,fma,avxvnni")]
+unsafe fn gemv_q8h_t<const WORDS: usize, const R: usize>(lin: &Exl3Lin, x: &Xq128, y: &mut [f32], nt0: usize, nt1: usize) {
+    struct P<const W: usize>;
+    impl<const W: usize> P<W> {
+        const PLAN: HbPlan = hb_plan(W);
+    }
+    #[allow(non_snake_case)]
+    let PLAN = P::<WORDS>::PLAN;
+    let (k, kt_n, tn) = (lin.k, lin.k / 16, lin.n / 16);
+    debug_assert!(PLAN.ok && lin.words == WORDS);
+    let mul = _mm256_set1_epi32(MUL1_MULT as i32);
+    let m16 = _mm256_set1_epi32(0xffff);
+    let c1 = half::f16::from_bits(0x1eee).to_f32();
+    let cb = 1534.0 * c1 + half::f16::from_bits(0xc931).to_f32();
+    let nn = nt1.saturating_sub(nt0);
+    if nn == 0 {
+        return;
+    }
+    // S-order buffer: WORDS u16 + wrap (8 more), as u32 for the vector writes
+    let mut sbuf = [0u32; 64];
+    let jv: [__m256i; 32] = std::array::from_fn(|hr| {
+        let v: [i32; 8] = std::array::from_fn(|c| ((PLAN.j0[hr] as usize + c * PLAN.step as usize) % WORDS) as i32);
+        _mm256_loadu_si256(v.as_ptr() as *const __m256i)
+    });
+    let mut accm = vec![_mm256_setzero_ps(); nn * R * 2];
+    for kt in 0..kt_n {
+        let fsc: [__m256; R] = std::array::from_fn(|r| _mm256_set1_ps(c1 * x.sc[r * kt_n + kt]));
+        let row_base = lin.trellis.add((kt * tn + nt0) * WORDS);
+        for ni in 0..nn {
+            let tile = row_base.add(ni * WORDS) as *const u32;
+            // S[j] = u16[j ^ 1] <=> as u32 pairs: rotate each word by 16
+            for w in 0..WORDS / 2 {
+                sbuf[w] = std::ptr::read_unaligned(tile.add(w)).rotate_left(16);
+            }
+            for w in 0..4 {
+                sbuf[WORDS / 2 + w] = sbuf[w];
+            }
+            let base = sbuf.as_ptr() as *const i32;
+            let mut acc = [[_mm256_setzero_si256(); 4]; R];
+            macro_rules! hrow {
+                ($row:literal, $half:literal) => {{
+                    const HR: usize = $row * 2 + $half;
+                    // u32 at u16 index j (scale 2): S[j] | S[j + 1] << 16; rotate -> S[j] << 16 | S[j + 1]
+                    let g = _mm256_i32gather_epi32::<2>(base, jv[HR]);
+                    let v = _mm256_or_si256(_mm256_slli_epi32::<16>(g), _mm256_srli_epi32::<16>(g));
+                    let codes = _mm256_and_si256(_mm256_srl_epi32(v, _mm_cvtsi32_si128(PLAN.sh[HR])), m16);
+                    let pr = _mm256_mullo_epi32(codes, mul);
+                    let kx = kt * 16 + $row;
+                    for r in 0..R {
+                        let xv = _mm256_set1_epi32(*x.dup.get_unchecked(r * k + kx));
+                        acc[r][$half * 2 + ($row & 1)] = _mm256_dpbusd_avx_epi32(acc[r][$half * 2 + ($row & 1)], pr, xv);
+                    }
+                }};
+            }
+            macro_rules! rows {
+                ($($row:literal)*) => { $( hrow!($row, 0); hrow!($row, 1); )* };
+            }
+            rows!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15);
             for r in 0..R {
                 for half in 0..2 {
                     let si = _mm256_add_epi32(acc[r][half * 2], acc[r][half * 2 + 1]);
@@ -888,7 +1060,8 @@ pub fn forward_q8_batch(pool: &crate::SpinPool, experts: &[&Exl3Expert], x: &[f3
     let (h, f) = (experts[0].gate.k, experts[0].gate.n);
     // The block-parallel path needs every projection on the row kernel (integer rate, k % 128 == 0); otherwise the
     // per-expert path.
-    let row_ok = |l: &Exl3Lin| l.words % 16 == 0 && l.k % 128 == 0 && l.n % 128 == 0;
+    let hb_on = std::env::var("BESPOKE_CPU_HB").as_deref() != Ok("0");
+    let row_ok = |l: &Exl3Lin| (l.words % 16 == 0 || (hb_on && l.words % 16 == 8)) && l.k % 128 == 0 && l.n % 128 == 0;
     if !experts.iter().all(|e| row_ok(&e.gate) && row_ok(&e.up) && row_ok(&e.down)) {
         let mut tmp = vec![0f32; rows * h];
         for (q, e) in experts.iter().enumerate() {
@@ -1049,7 +1222,8 @@ enum QPrep {
 
 impl QPrep {
     fn new(pool: &crate::SpinPool, lin: &Exl3Lin, x: &[f32], rows: usize) -> QPrep {
-        if lin.words % 16 == 0 && lin.k % 128 == 0 {
+        let hb_on = std::env::var("BESPOKE_CPU_HB").as_deref() != Ok("0");
+        if (lin.words % 16 == 0 || (hb_on && lin.words % 16 == 8)) && lin.k % 128 == 0 {
             QPrep::Row(if std::env::var("BESPOKE_CPU_PREP_SERIAL").is_ok() { prepare_xq128(lin, x, rows) } else { prepare_xq128_par(pool, lin, x, rows) })
         } else {
             QPrep::Step(prepare_xq(lin, x, rows))
@@ -1205,6 +1379,10 @@ mod tests {
         check_q8r(32, 2);
         check_q8r(64, 1);
         assert!(row_plan(56).is_none());
+        // half-integer rates take the gather kernel through the same entry point
+        check_q8r(56, 1);
+        check_q8r(56, 3);
+        check_q8r(40, 2);
     }
 
     #[test]

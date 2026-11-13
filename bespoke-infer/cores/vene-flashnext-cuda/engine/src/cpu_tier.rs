@@ -83,9 +83,11 @@ impl CpuTier {
         let mut skipped = 0usize;
         for l in 0..n_main.min(store.descs.len()) {
             for (e, d3) in store.descs[l].iter().enumerate() {
-                // Only experts the row kernel covers (integer rates): a half-integer expert (16 % of the 3.18 quant)
-                // took the step kernel at ~600 µs and dragged the CPU's mean from ~120 to ~195 µs.
-                if d3.iter().any(|d| d.words % 16 != 0 || d.k % 128 != 0 || d.n % 128 != 0) && std::env::var("BESPOKE_CPU_ALL_RATES").is_err() {
+                // Only experts the row kernels cover: the step kernel (~600 µs) for half-integer experts (16 % of the
+                // 3.18 quant) had dragged the CPU's mean from ~120 to ~195 µs.
+                // Half-integer rates take the gather kernel (BESPOKE_CPU_HB=0: they stay on the GPU).
+                let hb_on = std::env::var("BESPOKE_CPU_HB").as_deref() != Ok("0");
+                if d3.iter().any(|d| (d.words % 16 != 0 && !(hb_on && d.words % 16 == 8)) || d.k % 128 != 0 || d.n % 128 != 0) {
                     skipped += 1;
                     continue;
                 }
