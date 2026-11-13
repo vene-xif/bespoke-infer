@@ -207,12 +207,15 @@ pub struct Xq {
     pub xq: Vec<i8>,
     pub sc: Vec<f32>,
     pub xs: Vec<f32>,
+    /// Per row c1 · 510 · (Σ x − Σ x̂): removes the quantization error's part carried by the byte sums' mean 510.
+    pub corr: Vec<f32>,
 }
 
 pub fn prepare_xq(lin: &Exl3Lin, x: &[f32], rows: usize) -> Xq {
     let k = lin.k;
     let kt_n = k / 16;
-    let mut q = Xq { xq: vec![0i8; rows * kt_n * 4 * 32], sc: vec![0f32; rows * kt_n], xs: vec![0f32; rows] };
+    let mut q = Xq { xq: vec![0i8; rows * kt_n * 4 * 32], sc: vec![0f32; rows * kt_n], xs: vec![0f32; rows], corr: vec![0f32; rows] };
+    let c1 = half::f16::from_bits(0x1eee).to_f32();
     let mut xr = vec![0f32; k];
     for r in 0..rows {
         for i in 0..k {
@@ -225,6 +228,8 @@ pub fn prepare_xq(lin: &Exl3Lin, x: &[f32], rows: usize) -> Xq {
             let amax = blk.iter().fold(0f32, |a, &v| a.max(v.abs()));
             let s = if amax > 0.0 { amax / 127.0 } else { 1.0 };
             q.sc[r * kt_n + kt] = s;
+            let deq: f32 = blk.iter().map(|&v| (v / s).round().clamp(-127.0, 127.0) * s).sum();
+            q.corr[r] += c1 * 510.0 * (blk.iter().sum::<f32>() - deq);
             for qq in 0..4 {
                 let r0 = 2 * qq;
                 let lanes = [r0, r0 + 1, r0 + 8, r0 + 9, r0, r0 + 1, r0 + 8, r0 + 9];
@@ -331,7 +336,7 @@ unsafe fn gemv_q8_t<const R: usize>(lin: &Exl3Lin, x: &Xq, y: &mut [f32], nt0: u
             }
             let o = r * lin.n + (nt0 + ni) * 16;
             for j in 0..16 {
-                y[o + j] = c1 * cols[j] + cb * x.xs[r];
+                y[o + j] = c1 * cols[j] + cb * x.xs[r] + x.corr[r];
             }
         }
     }
@@ -963,7 +968,7 @@ mod tests {
             let num: f32 = a.iter().zip(b).map(|(p, q)| (p - q) * (p - q)).sum();
             let den: f32 = a.iter().map(|p| p * p).sum();
             let rel = (num / den).sqrt();
-            assert!(rel < 2.5e-2, "words {words} rows {rows} row {r}: rel L2 {rel}");   // per-16 scales, no −510 correction
+            assert!(rel < 1e-2, "words {words} rows {rows} row {r}: rel L2 {rel}");
         }
     }
 
