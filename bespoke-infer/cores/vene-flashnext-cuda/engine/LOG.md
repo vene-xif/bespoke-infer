@@ -1506,3 +1506,21 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   budget) — f16 would save ~2 GiB at 512k; (3) KV paging to RAM (Strata's `--kv-resident` + conversation cache).
 - **Next:** re-baseline parity at matched context (256k where we fit, and document 512k as not-yet-runnable); treat
   CPU expert compute as the long-context enabler, not a decode micro-opt.
+
+## L-102 · CORRECTION to L-101: the 512k enabler is KV paging (QSA sparsity), not CPU expert compute
+- **L-101 assumed Strata holds 512k KV in VRAM. It does not.** Strata's config: `--kv-resident 32768`
+  `--conversation-cache-mib 40960` — it keeps a 32k KV window in VRAM and pages the full 512k KV to 40 GiB of RAM,
+  streaming in the QSA-selected blocks. Its VRAM KV footprint is ~0.75 GiB, so its expert cache stays large *and* it
+  runs 512k.
+- **Verified on our side:** no KV paging exists (no host/RAM/offload backing for kcache/vcache; grown elastically
+  from the expert cache, all resident). Decode attention is already sparse (qsa_select, budget 2048) — each query
+  reads ~2048 selected blocks out of the whole context, yet we keep every position resident in VRAM. That is the
+  waste: at 512k the resident KV crushes the expert cache to 0 (L-101's measurement), purely because we don't page.
+- **Corrected conclusion:** the long-context / decode-at-depth gap is **KV paging to RAM exploiting QSA sparsity**
+  (Strata's kv-resident window + conversation cache), not CPU expert compute. With paging our expert cache stays
+  large at 512k, misses stay cheap (the L-100 regime holds), and CPU expert compute is a secondary optimization, not
+  the enabler. L-101's cache-collapse numbers stand; its "CPU compute is mandatory" reading is wrong.
+- **What KV paging needs here:** keep block_keys resident for QSA scoring (~0.8 GiB at 512k, 1/ratio density), keep
+  full K/V + raw_keys in RAM, gather the selected ~2048 blocks' K/V into a VRAM working buffer per step. Tractable;
+  the attention already consumes a gathered/selected set.
+- **Next:** scope KV paging as the long-context work; re-baseline parity at matched context once it exists.

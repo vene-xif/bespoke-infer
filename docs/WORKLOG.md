@@ -1204,3 +1204,11 @@ Entry template:
   large-cache regime.
 - Action: re-baseline at matched context; the CPU-expert-format work (cheap ~85 µs/expert, Phase-3 quant kit) is the
   long-context enabler. Also: indexer keys f32 → f16 (~2 GiB at 512k); KV paging to RAM.
+
+## N.5a CORRECTION 2 · the 512k enabler is KV paging, not CPU compute · 2026-11-13
+- Strata pages KV: `--kv-resident 32768` (32k window in VRAM) + `--conversation-cache-mib 40960` (full KV in RAM),
+  streaming QSA-selected blocks. VRAM KV ~0.75 GiB → big expert cache at 512k.
+- Ours: no KV paging (verified); all KV resident, grown from the expert cache → collapses at 512k (L-101). But decode
+  attention is already sparse (budget 2048), so we hold far more KV resident than we read.
+- Corrected: the long-context gap is KV paging exploiting QSA sparsity (cuda LOG L-102). CPU expert compute is
+  secondary. Scope KV paging next; re-baseline parity at matched context after.

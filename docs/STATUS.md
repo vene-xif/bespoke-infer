@@ -3,10 +3,16 @@
 > Live state of Bespoke development (DESIGN §9a). Updated and pushed at every meaningful step. History lives in git
 > and in module LOG.md files; this file shows only the current state.
 
-**Updated:** 2026-11-13 (L-101 context correction: expert cache collapses at 512k)
+**Updated:** 2026-11-13 (L-102: KV paging is the long-context enabler)
 
 ## Now
 
+- **Long-context enabler is KV paging, not CPU compute (2026-11-13, L-102).** Strata pages KV: 32k resident in VRAM
+  (`--kv-resident 32768`) + full 512k KV in 40 GiB RAM, streaming the QSA-selected blocks (budget 2048). So its VRAM
+  KV is ~0.75 GiB and its expert cache stays large at 512k. Ours has **no KV paging** (verified) — all KV resident,
+  grown from the expert cache, so it collapses at 512k (L-101) even though decode attention reads only ~2048 selected
+  blocks. The gap is KV paging exploiting QSA sparsity; with it, the expert cache stays big and misses stay cheap
+  (L-100 regime), and CPU expert compute is secondary. KV-paging scoping is the next long-context work.
 - **Context correction (2026-11-13, L-101): the expert cache collapses at long context.** Our benches ran 65k ctx
   (14.8 GiB expert cache, 91–98 % hit) while the owner runs Strata at 512k fp16 KV. Measured: 65k → 14.8 GiB experts,
   256k → 8.3 GiB, **512k → 0 slots (engine will not start)**. So L-100's "miss path is cheap / decode is
