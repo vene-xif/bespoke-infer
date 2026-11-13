@@ -1816,6 +1816,21 @@ impl<'a> Engine<'a> {
         let pooled: Vec<usize> = used.iter().copied().filter(|&e| self.resid_host[l * c.num_experts + e] < 0 && in_pool(e)).collect();
         let missing: Vec<usize> = used.iter().copied().filter(|&e| self.resid_host[l * c.num_experts + e] < 0 && !in_pool(e)).collect();
         if let Some(p) = &pool {
+            // BESPOKE_PF_TIME: pre-copied experts no token of the pass routes to (SlenderEngine / upstream PR #4283's
+            // routed streaming question for us).
+            if std::env::var("BESPOKE_PF_TIME").is_ok() {
+                use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+                static C: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+                let unrouted = p.1.keys().filter(|&&e| by_e[e].is_empty()).count();
+                C[0].fetch_add(p.1.len() as u64, Relaxed);
+                C[1].fetch_add(unrouted as u64, Relaxed);
+                if C[2].fetch_add(1, Relaxed) % 48 == 47 {
+                    let (a, u) = (C[0].swap(0, Relaxed), C[1].swap(0, Relaxed));
+                    eprintln!("[prefill pass {t}] pool copies {a}, unrouted {u} ({:.1} %), missing staged later {}", 100.0 * u as f64 / a.max(1) as f64, missing.len());
+                }
+            }
+        }
+        if let Some(p) = &pool {
             if !pooled.is_empty() {
                 s.wait(&p.2)?;
             }
