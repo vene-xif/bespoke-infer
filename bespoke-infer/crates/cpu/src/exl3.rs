@@ -350,8 +350,9 @@ unsafe fn gemv_q8_t<const R: usize>(lin: &Exl3Lin, x: &Xq, y: &mut [f32], nt0: u
 // each state times that k's int8 x (one broadcast dword) are one vpdpbusd; accumulators are integer over each
 // 128-input block (one int8 scale per block), corrected by −510·Σq (w = c1·(s − 510) + c1·1534 + c0).
 
-/// Quantized rotated inputs for the row kernel: `dup` per (row, k) the int8 x replicated in 4 bytes; per (row,
-/// 128-block) `sc` the scale and `sq` Σ q; per row `xs` Σ x.
+/// Quantized rotated inputs for the row kernel: `dup` per (row, k) the int8 x replicated in 4 bytes; per (row, 16-input
+/// tile) `sc` the scale and `sq` Σ q (per-16 scales: the kernel converts its integer sums per tile anyway; per-128
+/// scales cost measurable accuracy, WORKLOG step 4); per row `xs` Σ x.
 pub struct Xq128 {
     pub dup: Vec<i32>,
     pub sc: Vec<f32>,
@@ -359,29 +360,41 @@ pub struct Xq128 {
     pub xs: Vec<f32>,
 }
 
+/// Quantize one rotated 128-block (int8, a scale per 16): dup / sc / sq written at the block's place for row r.
+/// Returns (Σ q unused, Σ x of the block).
+unsafe fn quant_block16(blk: &[f32; 128], k: usize, r: usize, b: usize, dup: *mut i32, sc: *mut f32, sq: *mut i32) -> f32 {
+    let kt_n = k / 16;
+    let mut fs = 0f32;
+    for sub in 0..8 {
+        let v16 = &blk[sub * 16..sub * 16 + 16];
+        let amax = v16.iter().fold(0f32, |a, &v| a.max(v.abs()));
+        let s = if amax > 0.0 { amax / 127.0 } else { 1.0 };
+        let inv = 1.0 / s;
+        let mut sum = 0i32;
+        for (j, &v) in v16.iter().enumerate() {
+            let qi = (v * inv).round().clamp(-127.0, 127.0) as i32;
+            sum += qi;
+            fs += v;
+            *dup.add(r * k + b * 128 + sub * 16 + j) = ((qi as u8 as u32) * 0x0101_0101) as i32;
+        }
+        *sc.add(r * kt_n + b * 8 + sub) = s;
+        *sq.add(r * kt_n + b * 8 + sub) = sum;
+    }
+    fs
+}
+
 pub fn prepare_xq128(lin: &Exl3Lin, x: &[f32], rows: usize) -> Xq128 {
     let k = lin.k;
-    let nb = k / 128;
-    let mut q = Xq128 { dup: vec![0; rows * k], sc: vec![0.0; rows * nb], sq: vec![0; rows * nb], xs: vec![0.0; rows] };
-    let mut xr = vec![0f32; k];
+    let (nb, kt_n) = (k / 128, k / 16);
+    let mut q = Xq128 { dup: vec![0; rows * k], sc: vec![0.0; rows * kt_n], sq: vec![0; rows * kt_n], xs: vec![0.0; rows] };
     for r in 0..rows {
-        for i in 0..k {
-            xr[i] = x[r * k + i] * unsafe { *lin.suh.add(i) }.to_f32();
-        }
-        hadamard128_blocks(&mut xr);
-        q.xs[r] = xr.iter().sum();
         for b in 0..nb {
-            let blk = &xr[b * 128..b * 128 + 128];
-            let amax = blk.iter().fold(0f32, |a, &v| a.max(v.abs()));
-            let s = if amax > 0.0 { amax / 127.0 } else { 1.0 };
-            q.sc[r * nb + b] = s;
-            let mut sum = 0i32;
-            for (i, &v) in blk.iter().enumerate() {
-                let qi = (v / s).round().clamp(-127.0, 127.0) as i32;
-                sum += qi;
-                q.dup[r * k + b * 128 + i] = ((qi as u8 as u32) * 0x0101_0101) as i32;
+            let mut blk = [0f32; 128];
+            for (j, v) in blk.iter_mut().enumerate() {
+                *v = x[r * k + b * 128 + j] * unsafe { *lin.suh.add(b * 128 + j) }.to_f32();
             }
-            q.sq[r * nb + b] = sum;
+            hadamard128_blocks(&mut blk);
+            q.xs[r] += unsafe { quant_block16(&blk, k, r, b, q.dup.as_mut_ptr(), q.sc.as_mut_ptr(), q.sq.as_mut_ptr()) };
         }
     }
     q
@@ -390,8 +403,8 @@ pub fn prepare_xq128(lin: &Exl3Lin, x: &[f32], rows: usize) -> Xq128 {
 /// `prepare_xq128` with the (row, 128-block) pieces split across `pool` (the per-expert prep was ~30 µs serial).
 pub fn prepare_xq128_par(pool: &crate::SpinPool, lin: &Exl3Lin, x: &[f32], rows: usize) -> Xq128 {
     let k = lin.k;
-    let nb = k / 128;
-    let mut q = Xq128 { dup: vec![0; rows * k], sc: vec![0.0; rows * nb], sq: vec![0; rows * nb], xs: vec![0.0; rows] };
+    let (nb, kt_n) = (k / 128, k / 16);
+    let mut q = Xq128 { dup: vec![0; rows * k], sc: vec![0.0; rows * kt_n], sq: vec![0; rows * kt_n], xs: vec![0.0; rows] };
     let mut bsum = vec![0f32; rows * nb];
     {
         struct P(*mut i32, *mut f32, *mut i32, *mut f32);
@@ -400,28 +413,14 @@ pub fn prepare_xq128_par(pool: &crate::SpinPool, lin: &Exl3Lin, x: &[f32], rows:
         let total = rows * nb;
         pool.run(&|i, n| {
             let pp = &pp;
-            let mut blk = [0f32; 128];
             for job in total * i / n..total * (i + 1) / n {
                 let (r, b) = (job / nb, job % nb);
+                let mut blk = [0f32; 128];
                 for (j, v) in blk.iter_mut().enumerate() {
-                    let idx = b * 128 + j;
-                    *v = x[r * k + idx] * unsafe { *lin.suh.add(idx) }.to_f32();
+                    *v = x[r * k + b * 128 + j] * unsafe { *lin.suh.add(b * 128 + j) }.to_f32();
                 }
                 hadamard128_blocks(&mut blk);
-                let amax = blk.iter().fold(0f32, |a, &v| a.max(v.abs()));
-                let s = if amax > 0.0 { amax / 127.0 } else { 1.0 };
-                let (mut sum, mut fs) = (0i32, 0f32);
-                for (j, &v) in blk.iter().enumerate() {
-                    let qi = (v / s).round().clamp(-127.0, 127.0) as i32;
-                    sum += qi;
-                    fs += v;
-                    unsafe { *pp.0.add(r * k + b * 128 + j) = ((qi as u8 as u32) * 0x0101_0101) as i32 };
-                }
-                unsafe {
-                    *pp.1.add(job) = s;
-                    *pp.2.add(job) = sum;
-                    *pp.3.add(job) = fs;
-                }
+                unsafe { *pp.3.add(job) = quant_block16(&blk, k, r, b, pp.0, pp.1, pp.2) };
             }
         });
     }
@@ -615,7 +614,7 @@ unsafe fn gemv_q8r_t<const KK: usize, const R: usize>(lin: &Exl3Lin, _plan: &Row
     debug_assert_eq!(wd, 16 * KK);
     let kk = KK;
     let w32 = 8 * KK;
-    let nb = k / 128;
+    let _nb = k / 128;
     static PF: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let pf = *PF.get_or_init(|| std::env::var("BESPOKE_CPU_PF").ok().and_then(|v| v.parse().ok()).unwrap_or(6));
     let mul = _mm256_set1_epi32(MUL1_MULT as i32);
@@ -648,8 +647,7 @@ unsafe fn gemv_q8r_t<const KK: usize, const R: usize>(lin: &Exl3Lin, _plan: &Row
     let mut accm = vec![_mm256_setzero_ps(); nn * R * 2];
     let rowb = (nn * wd * 2 + 63) / 64; // cache lines per input-tile row of this call
     for kt in 0..kt_n {
-        let b = kt / 8;
-        let fsc: [__m256; R] = std::array::from_fn(|r| _mm256_set1_ps(c1 * x.sc[r * nb + b]));
+        let fsc: [__m256; R] = std::array::from_fn(|r| _mm256_set1_ps(c1 * x.sc[r * kt_n + kt]));
         let row_base = lin.trellis.add((kt * tn + nt0) * wd);
         if kt + 2 < kt_n && pf > 0 {
             let nx = lin.trellis.add(((kt + 2) * tn + nt0) * wd) as *const i8;
@@ -719,8 +717,8 @@ unsafe fn gemv_q8r_t<const KK: usize, const R: usize>(lin: &Exl3Lin, _plan: &Row
     }
     for r in 0..R {
         let mut c510 = 0f32;
-        for b in 0..nb {
-            c510 += x.sc[r * nb + b] * x.sq[r * nb + b] as f32;
+        for t in 0..kt_n {
+            c510 += x.sc[r * kt_n + t] * x.sq[r * kt_n + t] as f32;
         }
         let off = _mm256_set1_ps(cb * x.xs[r] - c1 * 510.0 * c510);
         for ni in 0..nn {
@@ -904,7 +902,7 @@ pub fn forward_q8_batch(pool: &crate::SpinPool, experts: &[&Exl3Expert], x: &[f3
     let c1 = half::f16::from_bits(0x1eee).to_f32();
     let _ = c1;
     // Quantized inputs, written block by block by whichever thread takes the block.
-    let mk = |k: usize| Xq128 { dup: vec![0; rows * k], sc: vec![0.0; rows * (k / 128)], sq: vec![0; rows * (k / 128)], xs: vec![0.0; rows] };
+    let mk = |k: usize| Xq128 { dup: vec![0; rows * k], sc: vec![0.0; rows * (k / 16)], sq: vec![0; rows * (k / 16)], xs: vec![0.0; rows] };
     let mut qgu: Vec<Xq128> = (0..2 * ne).map(|_| mk(h)).collect();
     let mut qdn: Vec<Xq128> = (0..ne).map(|_| mk(f)).collect();
     let mut bs_gu = vec![0f32; 2 * ne * rows * nbh]; // per-block Σ x (rows' xs = their sum)
@@ -921,19 +919,7 @@ pub fn forward_q8_batch(pool: &crate::SpinPool, experts: &[&Exl3Expert], x: &[f3
             *v = *xin.add(r * k + idx) * (*lin.suh.add(idx)).to_f32();
         }
         hadamard128_blocks(&mut blk);
-        let amax = blk.iter().fold(0f32, |a, &v| a.max(v.abs()));
-        let s = if amax > 0.0 { amax / 127.0 } else { 1.0 };
-        let (mut sum, mut fs) = (0i32, 0f32);
-        let dup = (*q).dup.as_mut_ptr();
-        for (j, &v) in blk.iter().enumerate() {
-            let qi = (v / s).round().clamp(-127.0, 127.0) as i32;
-            sum += qi;
-            fs += v;
-            *dup.add(r * k + b * 128 + j) = ((qi as u8 as u32) * 0x0101_0101) as i32;
-        }
-        *(*q).sc.as_mut_ptr().add(r * nb + b) = s;
-        *(*q).sq.as_mut_ptr().add(r * nb + b) = sum;
-        *bs.add(r * nb + b) = fs;
+        *bs.add(r * nb + b) = quant_block16(&blk, k, r, b, (*q).dup.as_mut_ptr(), (*q).sc.as_mut_ptr(), (*q).sq.as_mut_ptr());
     }
     // phase 1: gate / up preps, jobs (projection, row, block)
     {
@@ -1178,7 +1164,7 @@ mod tests {
             let num: f32 = a.iter().zip(b).map(|(p, q)| (p - q) * (p - q)).sum();
             let den: f32 = a.iter().map(|p| p * p).sum();
             let rel = (num / den).sqrt();
-            assert!(rel < 1.5e-2, "q8r words {words} rows {rows} row {r}: rel L2 {rel}");
+            assert!(rel < 6e-3, "q8r words {words} rows {rows} row {r}: rel L2 {rel}");
         }
     }
 
