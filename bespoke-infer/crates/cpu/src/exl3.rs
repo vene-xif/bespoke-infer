@@ -195,6 +195,148 @@ unsafe fn gemv_t<const R: usize, const G: usize>(lin: &Exl3Lin, xv: &[f32], y: &
     }
 }
 
+// ------------------------------------------------------------------------------------------------ integer path
+// (WORKPLAN N.5a, after nasone32/Strata-EXL3-fork's CPU kernel.) A mul1 weight is f16(c1 · (1024 + s) + c0) with
+// s = byte_sum(state · 0x83DCD12D) ∈ [0, 1020]; dropping the final f16 rounding, Σ_k w·x = c1 · Σ_k s·x + (1024 c1 + c0)
+// · Σ_k x. With x quantized to int8 per 16-input tile, Σ s·x is one VNNI vpdpbusd per 8 steps: the 4 bytes of
+// state · M (unsigned) against the step's x replicated in the 4 byte lanes (signed). No float decode, no f16 rounding.
+
+/// Quantized rotated inputs: `xq` per (row, input tile, t % 4) 8 dwords, each the int8 of the lane's x (lanes as in
+/// `prepare_x`) replicated in its 4 bytes; `sc` per (row, input tile) the int8 scale; `xs` per row Σ x (the rotated x).
+pub struct Xq {
+    pub xq: Vec<i8>,
+    pub sc: Vec<f32>,
+    pub xs: Vec<f32>,
+}
+
+pub fn prepare_xq(lin: &Exl3Lin, x: &[f32], rows: usize) -> Xq {
+    let k = lin.k;
+    let kt_n = k / 16;
+    let mut q = Xq { xq: vec![0i8; rows * kt_n * 4 * 32], sc: vec![0f32; rows * kt_n], xs: vec![0f32; rows] };
+    let mut xr = vec![0f32; k];
+    for r in 0..rows {
+        for i in 0..k {
+            xr[i] = x[r * k + i] * unsafe { *lin.suh.add(i) }.to_f32();
+        }
+        hadamard128_blocks(&mut xr);
+        q.xs[r] = xr.iter().sum();
+        for kt in 0..kt_n {
+            let blk = &xr[kt * 16..kt * 16 + 16];
+            let amax = blk.iter().fold(0f32, |a, &v| a.max(v.abs()));
+            let s = if amax > 0.0 { amax / 127.0 } else { 1.0 };
+            q.sc[r * kt_n + kt] = s;
+            for qq in 0..4 {
+                let r0 = 2 * qq;
+                let lanes = [r0, r0 + 1, r0 + 8, r0 + 9, r0, r0 + 1, r0 + 8, r0 + 9];
+                let o = ((r * kt_n + kt) * 4 + qq) * 32;
+                for (j, &rr) in lanes.iter().enumerate() {
+                    let v = (blk[rr] / s).round().clamp(-127.0, 127.0) as i8;
+                    for b in 0..4 {
+                        q.xq[o + 4 * j + b] = v;
+                    }
+                }
+            }
+        }
+    }
+    q
+}
+
+/// The integer twin of `gemv_inner` (inner basis, output tiles [nt0, nt1)). AVX2 + AVX-VNNI (`crate::has_vnni`).
+pub fn gemv_inner_q8(lin: &Exl3Lin, x: &Xq, rows: usize, y: &mut [f32], nt0: usize, nt1: usize) {
+    assert!(rows >= 1 && rows <= 8 && x.xq.len() >= rows * (lin.k / 16) * 128 && y.len() >= rows * lin.n);
+    unsafe {
+        match rows {
+            1 => gemv_q8_t::<1>(lin, x, y, nt0, nt1),
+            2 => gemv_q8_t::<2>(lin, x, y, nt0, nt1),
+            3 => gemv_q8_t::<3>(lin, x, y, nt0, nt1),
+            4 => gemv_q8_t::<4>(lin, x, y, nt0, nt1),
+            5 => gemv_q8_t::<5>(lin, x, y, nt0, nt1),
+            6 => gemv_q8_t::<6>(lin, x, y, nt0, nt1),
+            7 => gemv_q8_t::<7>(lin, x, y, nt0, nt1),
+            _ => gemv_q8_t::<8>(lin, x, y, nt0, nt1),
+        }
+    }
+}
+
+#[target_feature(enable = "avx2,fma,avxvnni")]
+unsafe fn gemv_q8_t<const R: usize>(lin: &Exl3Lin, x: &Xq, y: &mut [f32], nt0: usize, nt1: usize) {
+    if nt1 <= nt0 {
+        return;
+    }
+    let (kt_n, tn, wd) = (lin.k / 16, lin.n / 16, lin.words);
+    let nw = wd / 2;
+    let total = wd * 16;
+    let e0 = end_bit(wd, 0);
+    let sh: [i64; 8] = std::array::from_fn(|j| 48 - (end_bit(wd, j) - e0) as i64);
+    let sh_lo = _mm256_set_epi64x(sh[3], sh[2], sh[1], sh[0]);
+    let sh_hi = _mm256_set_epi64x(sh[7], sh[6], sh[5], sh[4]);
+    let s0: [usize; 32] = std::array::from_fn(|t| (end_bit(wd, 8 * t) + total - 16) % total);
+    let m16 = _mm256_set1_epi64x(0xffff);
+    let pack = _mm256_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7);
+    let mul = _mm256_set1_epi32(MUL1_MULT as i32);
+    let c1 = half::f16::from_bits(0x1eee).to_f32();
+    let cb = 1024.0 * c1 + half::f16::from_bits(0xc931).to_f32();
+    let nn = nt1 - nt0;
+    let mut acc = vec![_mm256_setzero_ps(); nn * R * 8];
+    let mut buf = vec![0u32; nw + 3];
+    let mut chunks = [0u64; 32];
+    for kt in 0..kt_n {
+        let row_base = lin.trellis.add((kt * tn + nt0) * wd) as *const u32;
+        let scl: [__m256; R] = std::array::from_fn(|r| _mm256_set1_ps(x.sc[r * kt_n + kt]));
+        for ni in 0..nn {
+            let tile = row_base.add(ni * nw);
+            for i in 0..nw {
+                buf[i] = std::ptr::read_unaligned(tile.add(i));
+            }
+            buf[nw] = buf[0];
+            buf[nw + 1] = buf[1];
+            buf[nw + 2] = buf[2];
+            for t in 0..32 {
+                let s = s0[t];
+                let (i, b) = (s >> 5, (s & 31) as u32);
+                let hi = ((buf[i] as u64) << 32) | buf[i + 1] as u64;
+                chunks[t] = if b == 0 { hi } else { (hi << b) | (buf[i + 2] >> (32 - b)) as u64 };
+            }
+            let mut part = [[_mm256_setzero_si256(); 8]; R];
+            for t in 0..32 {
+                let c = _mm256_set1_epi64x(chunks[t] as i64);
+                let a = _mm256_and_si256(_mm256_srlv_epi64(c, sh_lo), m16);
+                let bb = _mm256_and_si256(_mm256_srlv_epi64(c, sh_hi), m16);
+                let w = _mm256_permutevar8x32_epi32(_mm256_or_si256(a, _mm256_slli_epi64(bb, 32)), pack);
+                let p = _mm256_mullo_epi32(w, mul);
+                let q = t & 3;
+                for r in 0..R {
+                    let xo = ((r * kt_n + kt) * 4 + q) * 32;
+                    let xv = _mm256_loadu_si256(x.xq.as_ptr().add(xo) as *const __m256i);
+                    part[r][t >> 2] = _mm256_dpbusd_avx_epi32(part[r][t >> 2], p, xv);
+                }
+            }
+            let a0 = acc.as_mut_ptr().add(ni * R * 8);
+            for r in 0..R {
+                for c in 0..8 {
+                    let ap = a0.add(r * 8 + c);
+                    *ap = _mm256_fmadd_ps(_mm256_cvtepi32_ps(part[r][c]), scl[r], *ap);
+                }
+            }
+        }
+    }
+    for ni in 0..nn {
+        for r in 0..R {
+            let mut cols = [0f32; 16];
+            for c in 0..8 {
+                let mut l = [0f32; 8];
+                _mm256_storeu_ps(l.as_mut_ptr(), acc[(ni * R + r) * 8 + c]);
+                cols[c] += l[0] + l[1] + l[2] + l[3];
+                cols[c + 8] += l[4] + l[5] + l[6] + l[7];
+            }
+            let o = r * lin.n + (nt0 + ni) * 16;
+            for j in 0..16 {
+                y[o + j] = c1 * cols[j] + cb * x.xs[r];
+            }
+        }
+    }
+}
+
 /// Output rotation in place: y ← H(y) ∘ svh, per row.
 pub fn finish(lin: &Exl3Lin, y: &mut [f32], rows: usize) {
     for r in 0..rows {
@@ -258,6 +400,51 @@ impl Exl3Expert {
         }
         finish(&self.down, out, rows);
     }
+
+    /// `forward` on the integer path (int8 activations; N.5a).
+    pub fn forward_q8(&self, pool: &crate::SpinPool, x: &[f32], rows: usize, out: &mut [f32]) {
+        let (h, f) = (self.gate.k, self.gate.n);
+        let xg = prepare_xq(&self.gate, x, rows);
+        let xu = if self.up.suh == self.gate.suh { None } else { Some(prepare_xq(&self.up, x, rows)) };
+        let xu = xu.as_ref().unwrap_or(&xg);
+        let mut g = vec![0f32; rows * f];
+        let mut u = vec![0f32; rows * f];
+        let tiles = f / 16;
+        {
+            let (gp, up) = (SendPtr(g.as_mut_ptr()), SendPtr(u.as_mut_ptr()));
+            pool.run(&|i, n| {
+                // Gate tiles then up tiles, split evenly across the pool.
+                let all = 2 * tiles;
+                let (a, b) = (all * i / n, all * (i + 1) / n);
+                let (gp, up) = (&gp, &up);
+                for (lo, hi, which) in [(a.min(tiles), b.min(tiles), 0), (a.max(tiles) - tiles, b.max(tiles) - tiles, 1)] {
+                    if lo < hi {
+                        let (lin, xs, yp) = if which == 0 { (&self.gate, &xg, gp.0) } else { (&self.up, xu, up.0) };
+                        let y = unsafe { std::slice::from_raw_parts_mut(yp, rows * f) };
+                        gemv_inner_q8(lin, xs, rows, y, lo, hi);
+                    }
+                }
+            });
+        }
+        finish(&self.gate, &mut g, rows);
+        finish(&self.up, &mut u, rows);
+        for (a, &b) in g.iter_mut().zip(&u) {
+            *a = *a / (1.0 + (-*a).exp()) * b;
+        }
+        let xd = prepare_xq(&self.down, &g, rows);
+        let dt = h / 16;
+        {
+            let op = SendPtr(out.as_mut_ptr());
+            pool.run(&|i, n| {
+                let (lo, hi) = (dt * i / n, dt * (i + 1) / n);
+                if lo < hi {
+                    let y = unsafe { std::slice::from_raw_parts_mut((&op).0, rows * h) };
+                    gemv_inner_q8(&self.down, &xd, rows, y, lo, hi);
+                }
+            });
+        }
+        finish(&self.down, out, rows);
+    }
 }
 
 struct SendPtr(*mut f32);
@@ -314,6 +501,38 @@ mod tests {
                 assert!((got - refv).abs() <= 1e-3 * (1.0 + refv.abs()), "words {words} row {r} col {j}: {got} vs {refv}");
             }
         }
+    }
+
+    /// Integer path vs the f32 kernel: relative L2 error of each row (int8 activations, no f16 weight rounding).
+    fn check_q8(words: usize, rows: usize) {
+        if !crate::has_avx2() || !crate::has_vnni() {
+            eprintln!("no AVX-VNNI: integer path not tested");
+            return;
+        }
+        let (k, n) = (512usize, 256usize);
+        let trellis = rnd((k / 16) * (n / 16) * words, 0x9e37_79b9 ^ words as u32);
+        let suh: Vec<f16> = (0..k).map(|i| f16::from_f32(if i % 3 == 0 { -0.02 } else { 0.03 })).collect();
+        let svh: Vec<f16> = (0..n).map(|i| f16::from_f32(0.5 + (i % 5) as f32 * 0.1)).collect();
+        let lin = Exl3Lin { trellis: trellis.as_ptr(), k, n, words, suh: suh.as_ptr(), svh: svh.as_ptr() };
+        let x: Vec<f32> = (0..rows * k).map(|i| ((i * 7919 % 1013) as f32 - 506.0) / 300.0).collect();
+        let (mut y, mut yq) = (vec![0f32; rows * n], vec![0f32; rows * n]);
+        gemv_inner(&lin, &prepare_x(&lin, &x, rows), rows, &mut y, 0, n / 16);
+        gemv_inner_q8(&lin, &prepare_xq(&lin, &x, rows), rows, &mut yq, 0, n / 16);
+        for r in 0..rows {
+            let (a, b) = (&y[r * n..(r + 1) * n], &yq[r * n..(r + 1) * n]);
+            let num: f32 = a.iter().zip(b).map(|(p, q)| (p - q) * (p - q)).sum();
+            let den: f32 = a.iter().map(|p| p * p).sum();
+            let rel = (num / den).sqrt();
+            assert!(rel < 1e-2, "words {words} rows {rows} row {r}: rel L2 {rel}");
+        }
+    }
+
+    #[test]
+    fn q8_matches_f32() {
+        check_q8(48, 1);
+        check_q8(48, 3);
+        check_q8(56, 2);
+        check_q8(56, 5);
     }
 
     #[test]

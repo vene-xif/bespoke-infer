@@ -1,6 +1,6 @@
 //! Synthetic AVX2 EXL3 expert benchmark (WORKPLAN N.3b): Flash Next expert shapes (gate/up 2560 → 640, down
 //! 640 → 2560), K = 3 (words 48) or 3.5 (56), random trellis, many distinct experts so the weights stream from RAM as
-//! in serving. usage: cpu_exl3_bench [experts=64] [words=48] [rows=1,2,3] [threads=6] [iters=4]
+//! in serving. usage: cpu_exl3_bench [experts=64] [words=48] [rows=1,2,3] [threads=6] [iters=4] [mode=f32|q8]
 use bespoke_cpu::exl3::{Exl3Expert, Exl3Lin};
 use bespoke_cpu::SpinPool;
 use half::f16;
@@ -13,6 +13,8 @@ fn main() {
     let rows_list: Vec<usize> = arg(3, "1,2,3").split(',').map(|x| x.parse().unwrap()).collect();
     let threads: usize = arg(4, "6").parse().unwrap();
     let iters: usize = arg(5, "4").parse().unwrap();
+    let q8 = arg(6, "f32") == "q8";
+    assert!(!q8 || bespoke_cpu::has_vnni(), "q8 needs AVX-VNNI");
     assert!(bespoke_cpu::has_avx2(), "needs AVX2");
     let (h, f) = (2560usize, 640usize);
     let tiles = |k: usize, n: usize| (k / 16) * (n / 16) * words;
@@ -44,13 +46,14 @@ fn main() {
     for &rows in &rows_list {
         let x: Vec<f32> = (0..rows * h).map(|i| ((i * 7919 % 1000) as f32 - 500.0) / 500.0).collect();
         let mut out = vec![0f32; rows * h];
+        let run = |e: &Exl3Expert, out: &mut Vec<f32>| if q8 { e.forward_q8(&pool, &x, rows, out) } else { e.forward(&pool, &x, rows, out) };
         for e in &experts[..n_exp.min(4)] {
-            e.forward(&pool, &x, rows, &mut out);
+            run(e, &mut out);
         }
         let t0 = std::time::Instant::now();
         for _ in 0..iters {
             for e in &experts {
-                e.forward(&pool, &x, rows, &mut out);
+                run(e, &mut out);
             }
         }
         let us = t0.elapsed().as_secs_f64() * 1e6 / (iters * n_exp) as f64;
