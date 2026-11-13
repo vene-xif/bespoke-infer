@@ -1158,3 +1158,22 @@ Entry template:
   EXL3 GEMM runs ~61 TF; ncu: tensor pipe 61–64 % active, math-pipe throttle among top stalls — near the practical
   mma.sync ceiling; f16 accumulation can't gain on this card.
 - Next: full parity re-run (new defaults since 1112d), then decode (N.5a miss path, N.5c draft step).
+
+## Idea intake · lossless BF16 packing post (BF16_P12, r/LocalLLaMA via owner) · 2026-11-13
+- The post: per-256-weight blocks, sign + 7-bit mantissa byte + 4-bit exponent code against a block base (12.25 bits a
+  weight, bit-exact; outliers listed in the block header), decoded in registers for 1–4 tokens, in a tile kernel for
+  5–16, and for prompts unpacked a cache-sized piece at a time into BF16 for cuBLAS. Claims ~20 % faster decode
+  on a dense 27B BF16 model from 23 % fewer bytes.
+- Not applicable to our quantized weights: EXL3 trellis codes at 3.18 bpw carry no exponent redundancy. As a
+  replacement for EXL3 it would be ~3.9× the bytes (lossless can't go below the weights' entropy, ~12 bits; see the
+  owner Q&A in this session): it fits neither VRAM nor RAM on VENE.
+- Two ideas to test (WORKPLAN N.5f / N.5g):
+  - **Decode-then-GEMM prefill path for dense EXL3 projections:** decode a layer's trellis to f16 once per
+    micro-batch (~52 MB for GDN qkv, ~0.1 ms) and run a pure f16 GEMM (cuBLAS or ours) on the unlocked tensor
+    cores (~125 TF) instead of decoding inside the GEMM (~61 TF now, pipe 61 % busy). Estimate −25 % on dense GEMM
+    time (~20 % of prefill kernels). Not for routed experts (~20 rows each per micro-batch). Bigger micro-batches
+    amortize the decode (the post's 2,048-token chunks).
+  - **Entropy scan of the bf16 n-gram table (96 GB):** its cost is page-cache misses (random disk reads; 125 GB RAM
+    holds the 51 GB pinned model plus only part of the table, L-079), not PCIe (a few KB a token). Lossless
+    packing to ~12 bits (~72 GB) would raise the cached fraction. Embedding tables have wide exponent ranges (the
+    post's one tensor that didn't fit), so measure before building.

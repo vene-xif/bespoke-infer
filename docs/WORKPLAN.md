@@ -319,6 +319,9 @@ identity or unchanged KL, confirmed on held-out cases and full W1–W5 (no overf
     Done 2026-11-13: attention at depth (L-097, 64k 0.72 → 0.95 of Strata), GEMMs (L-094 – L-096), HC up-mix (L-098);
     GEMM tiling exhausted (L-099; tensor pipe ~61 % on the unlocked 3090).
   - N.5e Rotations (separate launches around every EXL3 linear).
+  - N.5f Decode-then-f16-GEMM prefill path for the dense EXL3 projections (decode once per micro-batch, pure f16
+    GEMM on the unlocked tensor cores; WORKLOG "Idea intake · lossless BF16 packing").
+  - N.5g Entropy scan of the bf16 n-gram table; lossless 12-bit packing only if it pays (page-cache fit, not PCIe).
 - [ ] **N.4 Confirm** W1–W5 + depth sweep vs Strata, interleaved, after each landed group of changes; stop at parity on
   every row.
 
