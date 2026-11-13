@@ -382,6 +382,50 @@ pub fn prepare_xq128(lin: &Exl3Lin, x: &[f32], rows: usize) -> Xq128 {
     q
 }
 
+/// `prepare_xq128` with the (row, 128-block) pieces split across `pool` (the per-expert prep was ~30 µs serial).
+pub fn prepare_xq128_par(pool: &crate::SpinPool, lin: &Exl3Lin, x: &[f32], rows: usize) -> Xq128 {
+    let k = lin.k;
+    let nb = k / 128;
+    let mut q = Xq128 { dup: vec![0; rows * k], sc: vec![0.0; rows * nb], sq: vec![0; rows * nb], xs: vec![0.0; rows] };
+    let mut bsum = vec![0f32; rows * nb];
+    {
+        struct P(*mut i32, *mut f32, *mut i32, *mut f32);
+        unsafe impl Sync for P {}
+        let pp = P(q.dup.as_mut_ptr(), q.sc.as_mut_ptr(), q.sq.as_mut_ptr(), bsum.as_mut_ptr());
+        let total = rows * nb;
+        pool.run(&|i, n| {
+            let pp = &pp;
+            let mut blk = [0f32; 128];
+            for job in total * i / n..total * (i + 1) / n {
+                let (r, b) = (job / nb, job % nb);
+                for (j, v) in blk.iter_mut().enumerate() {
+                    let idx = b * 128 + j;
+                    *v = x[r * k + idx] * unsafe { *lin.suh.add(idx) }.to_f32();
+                }
+                hadamard128_blocks(&mut blk);
+                let amax = blk.iter().fold(0f32, |a, &v| a.max(v.abs()));
+                let s = if amax > 0.0 { amax / 127.0 } else { 1.0 };
+                let (mut sum, mut fs) = (0i32, 0f32);
+                for (j, &v) in blk.iter().enumerate() {
+                    let qi = (v / s).round().clamp(-127.0, 127.0) as i32;
+                    sum += qi;
+                    fs += v;
+                    unsafe { *pp.0.add(r * k + b * 128 + j) = ((qi as u8 as u32) * 0x0101_0101) as i32 };
+                }
+                unsafe {
+                    *pp.1.add(job) = s;
+                    *pp.2.add(job) = sum;
+                    *pp.3.add(job) = fs;
+                }
+            }
+        });
+    }
+    for r in 0..rows {
+        q.xs[r] = bsum[r * nb..(r + 1) * nb].iter().sum();
+    }
+    q
+}
+
 /// Per half-row (row 0..16, half 0..1): planar register / lane vector of its first and second window words, and the
 /// shift. Built from `end_bit` for an integer rate (words % 16 == 0); None if the planar property does not hold.
 struct RowPlan {
@@ -728,8 +772,8 @@ impl Exl3Expert {
     /// half-integer ones.
     pub fn forward_q8(&self, pool: &crate::SpinPool, x: &[f32], rows: usize, out: &mut [f32]) {
         let (h, f) = (self.gate.k, self.gate.n);
-        let pg = QPrep::new(&self.gate, x, rows);
-        let pu = if self.up.suh == self.gate.suh && self.up.words == self.gate.words { None } else { Some(QPrep::new(&self.up, x, rows)) };
+        let pg = QPrep::new(pool, &self.gate, x, rows);
+        let pu = if self.up.suh == self.gate.suh && self.up.words == self.gate.words { None } else { Some(QPrep::new(pool, &self.up, x, rows)) };
         let pu = pu.as_ref().unwrap_or(&pg);
         let mut g = vec![0f32; rows * f];
         let mut u = vec![0f32; rows * f];
@@ -754,7 +798,7 @@ impl Exl3Expert {
         for (a, &b) in g.iter_mut().zip(&u) {
             *a = *a / (1.0 + (-*a).exp()) * b;
         }
-        let pd = QPrep::new(&self.down, &g, rows);
+        let pd = QPrep::new(pool, &self.down, &g, rows);
         let dt = h / 16;
         {
             let op = SendPtr(out.as_mut_ptr());
@@ -777,8 +821,12 @@ enum QPrep {
 }
 
 impl QPrep {
-    fn new(lin: &Exl3Lin, x: &[f32], rows: usize) -> QPrep {
-        if lin.words % 16 == 0 && lin.k % 128 == 0 { QPrep::Row(prepare_xq128(lin, x, rows)) } else { QPrep::Step(prepare_xq(lin, x, rows)) }
+    fn new(pool: &crate::SpinPool, lin: &Exl3Lin, x: &[f32], rows: usize) -> QPrep {
+        if lin.words % 16 == 0 && lin.k % 128 == 0 {
+            QPrep::Row(if std::env::var("BESPOKE_CPU_PREP_SERIAL").is_ok() { prepare_xq128(lin, x, rows) } else { prepare_xq128_par(pool, lin, x, rows) })
+        } else {
+            QPrep::Step(prepare_xq(lin, x, rows))
+        }
     }
     fn gemv(&self, lin: &Exl3Lin, rows: usize, y: &mut [f32], nt0: usize, nt1: usize) {
         match self {
