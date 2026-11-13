@@ -361,6 +361,14 @@ kernels run unchanged. Bit-identical to the resident engine by construction (sam
 - [ ] K.6 RoPE at 512k: Strata runs `--rope-scaling yarn --rope-scale 2` (native max 262,144). Ours has no YaRN —
   ask the owner before changing numerics.
 - [ ] K.7 Re-baseline parity at matched context (512k).
+- [ ] K.8 (stretch) **Dual Chunk Attention** (Qwen2.5-1M's method, ChunkLlama arXiv 2402.17463 / Qwen2.5-1M report
+  2501.15383): training-free, exact below the native 262k (no short-text cost, unlike static YaRN), compatible with
+  our rotated-key cache; needs the attention and QSA indexer to score far keys against a differently rotated query
+  (only the 64 rotated dims; ~2k selected keys per query). Gate: KL at short context identical to native RoPE; long-
+  context quality vs YaRN past 262k (needs > 262k eval data).
+- [ ] K.9 (stretch) **LongRoPE2-style searched per-dimension RoPE factors** (arXiv 2502.20082): a per-model offline
+  search against an oracle (fits the factory). Needs long-context eval data past 262k; the strongest published results
+  also fine-tune. Compare with YaRN ×2 on short-text KL and long-context quality.
 
 Measurability (every event): device counters per layer (calls, block lookups, misses / blocks copied, evictions,
 overflow, prefill blocks staged / published); BESPOKE_PROF=ev marks `kv_resolve`, `kv_copy` (decode) and
