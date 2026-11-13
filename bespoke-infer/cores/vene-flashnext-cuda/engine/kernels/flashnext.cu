@@ -2258,6 +2258,137 @@ extern "C" __global__ void attn_partial_gqa_r(const float* __restrict__ q, const
                           pacc + r * np * hd, nh, nkv, hd, scale);
 }
 
+// Decode attention partials v3 (BESPOKE_ATTN_V3, cuda LOG L-091; Strata's attn_chunk_kernel_pre75, the kernel its
+// 3090 runs): same blocks and output layout as attn_partial_gqa (kv head × 64-key chunk, 256 threads, pm / pl /
+// pacc), but the G <= 12 query heads in shared memory (attn_partial_gqa held them in 96 registers: 134 a thread, one
+// block an SM), two keys per step sharing each lane's q loads, one transposed butterfly for all heads' partial dots
+// (16 shuffles instead of G × 5), probabilities stored key-major in the dead q tile so the value loop reads a key's
+// G weights as three float4 broadcasts, and the value loads issued four keys at a time.
+__device__ __forceinline__ float reduce12_t(const float (&part)[16], int lane)
+{
+    float r8[8], r4[4], r2[2];
+    const bool h16 = lane & 16, h8 = lane & 8, h4 = lane & 4, h2 = lane & 2;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) r8[k] = (h16 ? part[k + 8] : part[k]) + __shfl_xor_sync(0xffffffff, h16 ? part[k] : part[k + 8], 16);
+#pragma unroll
+    for (int k = 0; k < 4; ++k) r4[k] = (h8 ? r8[k + 4] : r8[k]) + __shfl_xor_sync(0xffffffff, h8 ? r8[k] : r8[k + 4], 8);
+#pragma unroll
+    for (int k = 0; k < 2; ++k) r2[k] = (h4 ? r4[k + 2] : r4[k]) + __shfl_xor_sync(0xffffffff, h4 ? r4[k] : r4[k + 2], 4);
+    const float r1 = (h2 ? r2[1] : r2[0]) + __shfl_xor_sync(0xffffffff, h2 ? r2[0] : r2[1], 2);
+    return r1 + __shfl_xor_sync(0xffffffff, r1, 1);
+}
+
+__device__ __forceinline__ void attn_partial_gqa3_body(const float* __restrict__ q, const half* __restrict__ kcache,
+                                                      const half* __restrict__ vcache, const int* __restrict__ sel,
+                                                      const int* __restrict__ prm, float* __restrict__ pm, float* __restrict__ pl,
+                                                      float* __restrict__ pacc, int nh, int nkv, int hd, float scale)
+{
+    __shared__ __align__(16) float sq[12][256];   // q heads; then probabilities key-major [64][12]
+    __shared__ float sp[12][ATT_CHUNK];
+    __shared__ int pos[ATT_CHUNK];
+    const int n_sel = prm[2];
+    const int kh = blockIdx.x, c = blockIdx.y, nch = gridDim.y;
+    if (c * ATT_CHUNK >= n_sel) return;
+    const int G = nh / nkv;
+    const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
+    const int t0 = c * ATT_CHUNK, cnt = min(ATT_CHUNK, n_sel - t0);
+    for (int i = tid; i < 12 * 256; i += 256) sq[i >> 8][i & 255] = (i >> 8) < G ? q[(size_t) (kh * G) * hd + i] : 0.f;
+    if (tid < ATT_CHUNK) pos[tid] = tid < cnt ? (sel ? sel[t0 + tid] : t0 + tid) : 0;
+    __syncthreads();
+    const int head = ((lane >> 4) & 1) * 8 + ((lane >> 3) & 1) * 4 + ((lane >> 2) & 1) * 2 + ((lane >> 1) & 1);
+    // scores: warp w takes keys w + 8i, two at a time
+    for (int i = 0; i < ATT_CHUNK / 8; i += 2)
+    {
+        const int ca = w + 8 * i, cb = w + 8 * (i + 1);
+        float ka[8], kb[8];
+        {
+            float4 x, y;
+            kv8(kcache + ((size_t) pos[ca] * nkv + kh) * hd + lane * 8, x, y);
+            ka[0] = x.x; ka[1] = x.y; ka[2] = x.z; ka[3] = x.w; ka[4] = y.x; ka[5] = y.y; ka[6] = y.z; ka[7] = y.w;
+            kv8(kcache + ((size_t) pos[cb] * nkv + kh) * hd + lane * 8, x, y);
+            kb[0] = x.x; kb[1] = x.y; kb[2] = x.z; kb[3] = x.w; kb[4] = y.x; kb[5] = y.y; kb[6] = y.z; kb[7] = y.w;
+        }
+        float pa[16], pb[16];
+#pragma unroll
+        for (int g = 0; g < 12; ++g)
+        {
+            const float4 qa = *reinterpret_cast<const float4*>(&sq[g][lane * 8]);
+            const float4 qb = *reinterpret_cast<const float4*>(&sq[g][lane * 8 + 4]);
+            pa[g] = ka[0] * qa.x + ka[1] * qa.y + ka[2] * qa.z + ka[3] * qa.w + ka[4] * qb.x + ka[5] * qb.y + ka[6] * qb.z + ka[7] * qb.w;
+            pb[g] = kb[0] * qa.x + kb[1] * qa.y + kb[2] * qa.z + kb[3] * qa.w + kb[4] * qb.x + kb[5] * qb.y + kb[6] * qb.z + kb[7] * qb.w;
+        }
+#pragma unroll
+        for (int g = 12; g < 16; ++g) pa[g] = pb[g] = 0.f;
+        const float sa = reduce12_t(pa, lane), sb = reduce12_t(pb, lane);
+        if ((lane & 1) == 0 && head < G)
+        {
+            sp[head][ca] = ca < cnt ? sa * scale : -FLT_MAX;
+            sp[head][cb] = cb < cnt ? sb * scale : -FLT_MAX;
+        }
+    }
+    __syncthreads();
+    float (*spt)[12] = reinterpret_cast<float (*)[12]>(&sq[0][0]);   // probabilities, key-major
+    for (int g = w; g < 12; g += 8)
+    {
+        if (g >= G)
+        {
+            spt[lane][g] = 0.f;
+            spt[lane + 32][g] = 0.f;
+            continue;
+        }
+        const float a = sp[g][lane], b2 = sp[g][lane + 32];
+        float m = fmaxf(a, b2);
+        for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, o));
+        const float ea = lane < cnt ? expf(a - m) : 0.f, eb = lane + 32 < cnt ? expf(b2 - m) : 0.f;
+        float l = ea + eb;
+        for (int o = 16; o > 0; o >>= 1) l += __shfl_xor_sync(0xffffffff, l, o);
+        spt[lane][g] = ea;
+        spt[lane + 32][g] = eb;
+        if (lane == 0)
+        {
+            const size_t o = (size_t) (kh * G + g) * nch + c;
+            pm[o] = m;
+            pl[o] = l;
+        }
+    }
+    __syncthreads();
+    float acc[12];
+#pragma unroll
+    for (int g = 0; g < 12; ++g) acc[g] = 0.f;
+    auto fold = [&](int t, float v) {
+        const float4* w4 = reinterpret_cast<const float4*>(spt[t]);
+        const float4 a0 = w4[0], a1 = w4[1], a2 = w4[2];
+        acc[0] = fmaf(a0.x, v, acc[0]); acc[1] = fmaf(a0.y, v, acc[1]); acc[2] = fmaf(a0.z, v, acc[2]); acc[3] = fmaf(a0.w, v, acc[3]);
+        acc[4] = fmaf(a1.x, v, acc[4]); acc[5] = fmaf(a1.y, v, acc[5]); acc[6] = fmaf(a1.z, v, acc[6]); acc[7] = fmaf(a1.w, v, acc[7]);
+        acc[8] = fmaf(a2.x, v, acc[8]); acc[9] = fmaf(a2.y, v, acc[9]); acc[10] = fmaf(a2.z, v, acc[10]); acc[11] = fmaf(a2.w, v, acc[11]);
+    };
+    const half* vb = vcache + (size_t) kh * hd + tid;
+    const size_t vs = (size_t) nkv * hd;
+    int t = 0;
+    for (; t + 4 <= cnt; t += 4)
+    {
+        const float v0 = __half2float(vb[pos[t] * vs]), v1 = __half2float(vb[pos[t + 1] * vs]);
+        const float v2 = __half2float(vb[pos[t + 2] * vs]), v3 = __half2float(vb[pos[t + 3] * vs]);
+        fold(t, v0); fold(t + 1, v1); fold(t + 2, v2); fold(t + 3, v3);
+    }
+    for (; t < cnt; ++t) fold(t, __half2float(vb[pos[t] * vs]));
+#pragma unroll
+    for (int g = 0; g < 12; ++g)
+        if (g < G) pacc[((size_t) (kh * G + g) * nch + c) * hd + tid] = acc[g];
+}
+extern "C" __global__ void attn_partial_gqa3(const float* __restrict__ q, const half* __restrict__ kcache, const half* __restrict__ vcache,
+                                             const int* __restrict__ sel, const int* __restrict__ prm, float* __restrict__ pm, float* __restrict__ pl,
+                                             float* __restrict__ pacc, int nh, int nkv, int hd, float scale)
+{ attn_partial_gqa3_body(q, kcache, vcache, sel, prm, pm, pl, pacc, nh, nkv, hd, scale); }
+extern "C" __global__ void attn_partial_gqa3_r(const float* __restrict__ q, const half* __restrict__ kcache, const half* __restrict__ vcache,
+                                               const int* __restrict__ sel, int sel_stride, const int* __restrict__ prm, float* __restrict__ pm,
+                                               float* __restrict__ pl, float* __restrict__ pacc, int nh, int nkv, int hd, float scale)
+{
+    size_t r = blockIdx.z, np = (size_t) nh * gridDim.y;
+    attn_partial_gqa3_body(q + r * nh * hd, kcache, vcache, sel ? sel + r * sel_stride : nullptr, prm + 8 * r, pm + r * np, pl + r * np,
+                           pacc + r * np * hd, nh, nkv, hd, scale);
+}
+
 // Decode attention partials v2 (BESPOKE_ATTN_V2=1, WORKPLAN N.3d; Strata's attn_chunk): chunks of 32 keys (twice the
 // blocks of attn_partial_gqa: ~130 on 82 SMs) and one transposed butterfly per key that reduces all G <= 16 heads'
 // partial dots in 16 shuffles (lane l ends with the head ((l>>4)&1)*8 + ((l>>3)&1)*4 + ((l>>2)&1)*2 + ((l>>1)&1)),

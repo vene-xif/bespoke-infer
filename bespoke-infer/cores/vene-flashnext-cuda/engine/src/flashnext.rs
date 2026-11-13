@@ -717,6 +717,8 @@ struct Kernels {
     qsa_score_r: CudaFunction,
     qsa_select2_r: CudaFunction,
     attn_partial_gqa_r: CudaFunction,
+    attn_partial_gqa3: CudaFunction,
+    attn_partial_gqa3_r: CudaFunction,
     attn_merge_r: CudaFunction,
 }
 
@@ -1620,6 +1622,8 @@ impl<'a> Engine<'a> {
             qsa_score_r: f("qsa_score_r")?,
             qsa_select2_r: f("qsa_select2_r")?,
             attn_partial_gqa_r: f("attn_partial_gqa_r")?,
+            attn_partial_gqa3: f("attn_partial_gqa3")?,
+            attn_partial_gqa3_r: f("attn_partial_gqa3_r")?,
             attn_merge_r: f("attn_merge_r")?,
         };
         let s = &gpu.stream;
@@ -3080,7 +3084,17 @@ impl<'a> Engine<'a> {
             // GQA-shared partials (K / V read once per kv head) unless BESPOKE_ATTN_GQA=0.
             let gqa = std::env::var("BESPOKE_ATTN_GQA").as_deref() != Ok("0") && hd == 256 && nh / nkv <= 12;
             let st = &self.layers[l];
-            let mut b = s.launch_builder(if v2 { &self.k.attn_partial_gqa2 } else if gqa { &self.k.attn_partial_gqa } else { &self.k.attn_partial });
+            // BESPOKE_ATTN_V3=1 (L-091): Strata's chunk-kernel method, same layout as attn_partial_gqa.
+            let v3 = gqa && !v2 && Self::attn_v3();
+            let mut b = s.launch_builder(if v2 {
+                &self.k.attn_partial_gqa2
+            } else if v3 {
+                &self.k.attn_partial_gqa3
+            } else if gqa {
+                &self.k.attn_partial_gqa
+            } else {
+                &self.k.attn_partial
+            });
             b.arg(&q).arg(st.kcache.as_ref().unwrap()).arg(st.vcache.as_ref().unwrap());
             if dense {
                 b.arg(&null);
@@ -3204,7 +3218,7 @@ impl<'a> Engine<'a> {
         let null: u64 = 0;
         {
             let st = &self.layers[l];
-            let mut b = s.launch_builder(&self.k.attn_partial_gqa_r);
+            let mut b = s.launch_builder(if Self::attn_v3() { &self.k.attn_partial_gqa3_r } else { &self.k.attn_partial_gqa_r });
             b.arg(&q).arg(st.kcache.as_ref().unwrap()).arg(st.vcache.as_ref().unwrap());
             if dense {
                 b.arg(&null);
@@ -3229,6 +3243,11 @@ impl<'a> Engine<'a> {
     /// The layer's routing record (cache bookkeeping) gets the last row.
     /// Multi-row MoE with expert dedup: each distinct expert of the layer (and the shared one) is read once and applied
     /// to all `t` rows. Bit-identical per row to `moe_multi` / sequential steps. BESPOKE_MOE_DEDUP=0 off.
+    fn attn_v3() -> bool {
+        static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *V.get_or_init(|| std::env::var("BESPOKE_ATTN_V3").as_deref() == Ok("1"))
+    }
+
     pub(crate) fn moe_multi_dedup(&mut self, l: usize, x: &CudaSlice<f32>, t: usize) -> Result<CudaSlice<f32>> {
         use cudarc::driver::DevicePtr;
         let c = self.cfg.clone();
