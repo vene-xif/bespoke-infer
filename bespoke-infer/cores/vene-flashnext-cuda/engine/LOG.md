@@ -1308,3 +1308,24 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   32.5 (K 4), 32.8 (K 2), 34.4 (K 10) ms per round; drafting 4.7 vs 5.5–7.6 ms. The extra router / plan / copy
   work and the wrong guesses' PCIe traffic cost more than the hidden latency. Reverted.
 - **Reopen if:** a much better predictor (recall at small K), or copies by the copy engine without SM work.
+
+## L-090 · CPU share of misses on the EXL3 store, integer kernel (BESPOKE_CPU_TIER=exl3) — IN PROGRESS (opt-in)
+- **Why (N.5a):** misses cost ~25 % of decode (STAGE_SKIP bound); per verify round we take ~100–160 distinct misses
+  (~250 MB over PCIe, BESPOKE_STAGE_STATS) where Strata takes ~175 but copies only ~44 — its CPU computes the rest
+  at ~85 µs per expert. L-072 (CPU EXL3 decoding to f16: 547–645 µs per expert) had called this a format no-go;
+  nasone32/Strata-EXL3-fork (owner's pointer) shows it is not: a mul1 weight is linear in the byte sum of
+  state · 0x83DCD12D, so Σ w·x is integer byte sums times int8 activations — no float decode at all.
+- **Built (bespoke-cpu `exl3.rs`):** `gemv_inner_q8r` for integer rates (84 % of the 3.18 quant's expert
+  projections are K = 3, the rest 3.5 → the step kernel `gemv_inner_q8`): per tile row two 8-lane half-rows; the
+  tile's words rearranged to planar order in registers (vpermd + blend, no store-forwarding stalls) so each
+  half-row's window words are one vpermd (none when the lanes are in order) and one constant shift; one AVX-VNNI
+  vpdpbusd per 8 weights; int8 activations per 128-input (Hadamard) block, integer accumulation, exact −510·Σq
+  correction (rel. L2 vs the f32 kernel ≤ 1 %). The row plan is a compile-time constant per K and all 32 half-rows
+  are expanded with literal indices (macro) — the decisive step: 235 → 130 µs per 2560×640 GEMV on one core
+  (0.35 cycles a weight). Engine: `CpuTier::open_exl3` points every main-layer expert at the pinned store in place.
+- **Numbers (VENE i5-12400F, 6 cores, AVX-VNNI):** one expert (gate + up + down, 1 row) 1 thread 437 µs, 5 threads
+  149 µs cold (bench) / 232 µs inside the engine; Strata 85 µs. Engine A/B (`sim/cpux2`, greedy k4p7, 5 cases):
+  GPU only 13.64 ms/token; one CPU expert per layer 16.18; two 19.98; 25 % split 17.50 — still a loss (each layer
+  waits for its CPU expert; break-even needs ≤ ~150 µs inside the engine).
+- **Next:** parallel input prep / output rotation (≈ 30 µs serial per expert now), worker placement vs the engine's
+  host thread, multi-row cost (T5 516 µs).
