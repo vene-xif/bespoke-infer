@@ -3696,6 +3696,60 @@ extern "C" __global__ void batch_gemv11(const Exl3Desc* __restrict__ desc, const
     }
 }
 
+// v11 with the output rotation fused (decode gap step 1): after its part rows are written, the block that completes a
+// 128-output chunk (the last of its 8 n-tiles x splits blocks, counted in cnt[j * 2048 + chunk], reset to 0 by that
+// block) sums the splits, applies H128 and svh and writes y — batch_rot_out / rot_out_rows' arithmetic in the same
+// order (bit-identical), without their launch. n % 128 == 0. Same grid as batch_gemv11.
+extern "C" __global__ void batch_gemv11o(const Exl3Desc* __restrict__ desc, const uint32_t* __restrict__ xb,
+                                         float* __restrict__ part, int part_stride, int splits, int phase, int T,
+                                         float* __restrict__ y, int y_stride, int* __restrict__ cnt)
+{
+    __shared__ float red[4][8][16];
+    __shared__ int last;
+    int j = blockIdx.y, nt = blockIdx.x, split = blockIdx.z;
+    const Exl3Desc d = desc[j];
+    int tiles_n = d.n / 16, tiles_k = d.k / 16;
+    if (nt >= tiles_n || (phase >= 0 && d.phase != phase)) return;
+    int kt0 = tiles_k * split / splits, kt1 = tiles_k * (split + 1) / splits;
+    const uint2* xbj = (const uint2*) xb + (size_t) j * tiles_k * T * 4;
+    switch (d.half_k * 16 + d.ka)
+    {
+#define G11(KA, H) case H * 16 + KA: gemv11_body<KA, H>(d, xbj, red, nt, kt0, kt1, part, j, T, splits, split, part_stride); break;
+        G11(2, 0) G11(3, 0) G11(4, 0) G11(5, 0) G11(6, 0) G11(7, 0) G11(8, 0)
+        G11(1, 1) G11(2, 1) G11(3, 1) G11(4, 1)
+#undef G11
+        default: __trap();
+    }
+    __threadfence();
+    __syncthreads();
+    const int chunk = nt >> 3;
+    int* c = cnt + (size_t) j * 2048 + chunk;
+    if (threadIdx.x == 0) last = atomicAdd(c, 1) == 8 * splits - 1;
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    float* sh = &red[0][0][0];
+    const int t = threadIdx.x, off = chunk * 128;
+    for (int r = 0; r < T; ++r)
+    {
+        const size_t e = (size_t) j * T + r;
+        float v = 0.f;
+        for (int sp = 0; sp < splits; ++sp) v += __ldcg(&part[(e * splits + sp) * part_stride + off + t]);
+        sh[t] = v;
+        __syncthreads();
+        for (int h = 1; h < 128; h <<= 1)
+        {
+            float a = sh[t], b = sh[t ^ h];
+            __syncthreads();
+            sh[t] = (t & h) ? (b - a) : (a + b);
+            __syncthreads();
+        }
+        y[e * y_stride + off + t] = sh[t] * 0.08838834764831845f * __half2float(d.svh[off + t]);
+        __syncthreads();
+    }
+    if (t == 0) *c = 0;
+}
+
 // MoE middle, fused: per expert slot j, row r, 128-chunk c of the intermediate dim — gate / up output rotations (sum
 // of splits, H128, svh), silu(gate) * up, then the down projection's input rotation (suh, H128) written in the v11
 // fragment layout. Same operations and order as batch_rot_out x2 + swiglu + rot_in_xb (bit-identical).

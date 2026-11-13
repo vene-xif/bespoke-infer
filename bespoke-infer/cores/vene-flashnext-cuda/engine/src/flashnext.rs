@@ -703,6 +703,8 @@ struct Kernels {
     v11: bool,
     rot_in_xb: CudaFunction,
     gemv11: CudaFunction,
+    /// v11 GEMV with the output rotation fused (decode gap step 1).
+    gemv11o: CudaFunction,
     moe_mid: CudaFunction,
     argmax_prob: CudaFunction,
     argmax_part: CudaFunction,
@@ -1048,6 +1050,8 @@ pub struct Engine<'a> {
     prm_host: *mut i32,
     /// KV streaming (Phase K) prefill timers when BESPOKE_KV_STATS is set: (start, end, kind 0 = stage-in, 1 = publish).
     pub(crate) kv_tm: Vec<(cudarc::driver::CudaEvent, cudarc::driver::CudaEvent, u8)>,
+    /// Arrival counters of batch_gemv11o (256 descriptors x 2,048 output chunks; each launch leaves them zero).
+    gemv_cnt: CudaSlice<i32>,
     /// KV streaming report state: device counters at the last report, per streamed layer, and prefill ms so far.
     pub(crate) kv_last: Vec<[u64; 8]>,
     /// KV streaming, prefill (Phase K): the live staging copy (layer, cells written into it, capacity, first cell held,
@@ -1868,6 +1872,7 @@ impl<'a> Engine<'a> {
             v11: std::env::var("BESPOKE_GEMV").is_err(),
             rot_in_xb: f("rot_in_xb")?,
             gemv11: f("batch_gemv11")?,
+            gemv11o: f("batch_gemv11o")?,
             moe_mid: f("moe_mid")?,
             argmax_prob: f("argmax_prob")?,
             argmax_part: f("argmax_part")?,
@@ -2165,6 +2170,7 @@ impl<'a> Engine<'a> {
             prm_host,
             kv_tm: vec![],
             kv_last: vec![],
+            gemv_cnt: gpu.stream.alloc_zeros::<i32>(256 * 2048)?,
             kv_pf: None,
             kv_pf_end: 0,
             kv_pre: None,
@@ -2379,8 +2385,13 @@ impl<'a> Engine<'a> {
         }
         let mut xr = tmp::<f32>(&self.gpu.stream, count * k)?;
         let (splits, mut part) = self.exl3_stage_in(descs, count, k, n, x, x_stride, &mut xr, -1)?;
+        let mut y = tmp::<f32>(&self.gpu.stream, count * n)?;
+        if self.gemv11_out(descs, count, n, &xr, &mut part, splits, -1, 1, &mut y)? {
+            return Ok(y);
+        }
         self.exl3_stage_gemv(descs, count, k, n, &xr, &mut part, splits, -1)?;
-        self.exl3_stage_out(descs, count, n, &part, splits)
+        self.exl3_stage_out_into(descs, count, n, &part, splits, &mut y, -1)?;
+        Ok(y)
     }
 
     fn exl3_splits(&self, count: usize, k: usize, n: usize) -> i32 {
@@ -2449,6 +2460,26 @@ impl<'a> Engine<'a> {
         }
         let splits = self.exl3_splits(count, k, n);
         Ok((splits, tmp::<f32>(s, count * splits as usize * n)?))
+    }
+
+    /// v11 GEMV with the output rotation fused into its last blocks (batch_gemv11o): y[j * T + r] = svh ∘ H128(sum of
+    /// splits), bit-identical to gemv11 + batch_rot_out / rot_out_rows, one launch instead of two. false = not taken
+    /// (pre-v11 kernels, > 256 descriptors, n % 128 != 0, or BESPOKE_GEMV_OUT=0): the caller runs the two kernels.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn gemv11_out(&self, descs: &cudarc::driver::CudaView<u8>, count: usize, n: usize, xr: &CudaSlice<f32>,
+                             part: &mut CudaSlice<f32>, splits: i32, phase: i32, t: usize, y: &mut CudaSlice<f32>) -> Result<bool> {
+        use cudarc::driver::DevicePtr;
+        if !self.k.v11 || count > 256 || n % 128 != 0 || std::env::var("BESPOKE_GEMV_OUT").as_deref() == Ok("0") {
+            return Ok(false);
+        }
+        let s = &self.gpu.stream;
+        let (ni, ti) = (n as i32, t as i32);
+        let cnt = self.gemv_cnt.device_ptr(s).0;
+        let mut b = s.launch_builder(&self.k.gemv11o);
+        b.arg(descs).arg(xr).arg(part).arg(&ni).arg(&splits).arg(&phase).arg(&ti).arg(y).arg(&ni).arg(&cnt);
+        let cfg = LaunchConfig { grid_dim: ((n / 16) as u32, count as u32, splits as u32), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+        unsafe { b.launch(cfg)? };
+        Ok(true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2533,12 +2564,15 @@ impl<'a> Engine<'a> {
             }
             let splits = self.exl3_splits(1, k, n);
             let mut part = tmp::<f32>(s, t * splits as usize * n)?;
+            let mut y = tmp::<f32>(s, t * n)?;
+            if self.gemv11_out(&d1, 1, n, &xr, &mut part, splits, -1, t, &mut y)? {
+                return Ok(y);
+            }
             {
                 let mut b = s.launch_builder(&self.k.gemv11);
                 b.arg(&d1).arg(&xr).arg(&mut part).arg(&ni).arg(&splits).arg(&ph).arg(&ti);
                 unsafe { b.launch(LaunchConfig { grid_dim: ((n / 16) as u32, 1, splits as u32), block_dim: (128, 1, 1), shared_mem_bytes: 0 })? };
             }
-            let mut y = tmp::<f32>(s, t * n)?;
             self.exl3_stage_out_into(&repv, t, n, &part, splits, &mut y, -1)?;
             return Ok(y);
         }
@@ -4028,11 +4062,13 @@ impl<'a> Engine<'a> {
                 b.arg(&gu_v).arg(&dn_v).arg(&gpart).arg(&gsplits).arg(&mut ar).arg(&phase).arg(&ti).arg(&ui);
                 unsafe { b.launch(rows_cfg(inter, u * t))? };
                 self.mark_ev(if phase == 0 { "v_mid" } else { "v_mid_p1" })?;
-                gemv(&dn_v, u, inter, h, &ar, &mut dpart, dsplits, phase)?;
-                self.mark_ev(if phase == 0 { "v_dn_gemv" } else { "v_dn_gemv_p1" })?;
-                let mut b = s.launch_builder(&self.k.rot_out_rows);
-                b.arg(&dn_v).arg(&dpart).arg(&hi).arg(&dsplits).arg(&mut yd).arg(&hi).arg(&phase).arg(&ti);
-                unsafe { b.launch(rows_cfg(h, u * t))? };
+                if !self.gemv11_out(&dn_v, u, h, &ar, &mut dpart, dsplits, phase, t, &mut yd)? {
+                    gemv(&dn_v, u, inter, h, &ar, &mut dpart, dsplits, phase)?;
+                    self.mark_ev(if phase == 0 { "v_dn_gemv" } else { "v_dn_gemv_p1" })?;
+                    let mut b = s.launch_builder(&self.k.rot_out_rows);
+                    b.arg(&dn_v).arg(&dpart).arg(&hi).arg(&dsplits).arg(&mut yd).arg(&hi).arg(&phase).arg(&ti);
+                    unsafe { b.launch(rows_cfg(h, u * t))? };
+                }
                 self.mark_ev(if phase == 0 { "v_dn_rot_out" } else { "v_dn_rot_out_p1" })?;
                 continue;
             }
@@ -4339,9 +4375,11 @@ impl<'a> Engine<'a> {
                 b.arg(&gu_dev).arg(&dn_dev).arg(&gpart).arg(&gsplits).arg(&mut ar).arg(&phase).arg(&one).arg(&nes);
                 unsafe { b.launch(LaunchConfig { grid_dim: ((inter / 128) as u32, ne as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 })? };
                 self.mark_ev("x_mid")?;
-                self.exl3_stage_gemv(&dn_dev, ne, inter, h, &ar, &mut dpart, dsplits, phase)?;
-                self.mark_ev("x_dn_gemv")?;
-                self.exl3_stage_out_into(&dn_dev, ne, h, &dpart, dsplits, &mut yd, phase)?;
+                if !self.gemv11_out(&dn_dev, ne, h, &ar, &mut dpart, dsplits, phase, 1, &mut yd)? {
+                    self.exl3_stage_gemv(&dn_dev, ne, inter, h, &ar, &mut dpart, dsplits, phase)?;
+                    self.mark_ev("x_dn_gemv")?;
+                    self.exl3_stage_out_into(&dn_dev, ne, h, &dpart, dsplits, &mut yd, phase)?;
+                }
                 self.mark_ev("x_dn_rot_out")?;
                 continue;
             }
