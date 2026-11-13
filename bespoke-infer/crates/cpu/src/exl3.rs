@@ -482,35 +482,56 @@ unsafe fn gemv_q8r_t<const KK: usize, const R: usize>(lin: &Exl3Lin, plan: &RowP
     let m16 = _mm256_set1_epi32(0xffff);
     let c1 = half::f16::from_bits(0x1eee).to_f32();
     let cb = 1534.0 * c1 + half::f16::from_bits(0xc931).to_f32();
-    let mut planar = [0u32; 64];
+    // Planar build in registers (no store-forwarding stalls): planar register j, lane l = natural word j + K·l, i.e.
+    // natural register (j + K·l) / 8, lane (j + K·l) % 8 — one vpermd per source register, blended by lane.
+    let pidx: [[__m256i; KK]; KK] = std::array::from_fn(|j| {
+        std::array::from_fn(|src| {
+            let v: [i32; 8] = std::array::from_fn(|l| ((j + KK * l) % 8) as i32);
+            let _ = src;
+            _mm256_loadu_si256(v.as_ptr() as *const __m256i)
+        })
+    });
+    let pmask: [[__m256i; KK]; KK] = std::array::from_fn(|j| {
+        std::array::from_fn(|src| {
+            let v: [i32; 8] = std::array::from_fn(|l| if (j + KK * l) / 8 == src { -1 } else { 0 });
+            _mm256_loadu_si256(v.as_ptr() as *const __m256i)
+        })
+    });
     for nt in nt0..nt1 {
         let mut accf = [[_mm256_setzero_ps(); 2]; R];
         for b in 0..nb {
             // two accumulators per half (even / odd tile rows) for latency
             let mut acc = [[_mm256_setzero_si256(); 4]; R];
             for kt in b * 8..b * 8 + 8 {
-                let tile = lin.trellis.add((kt * tn + nt) * wd) as *const u32;
-                for w in 0..w32 {
-                    planar[8 * (w % KK) + w / KK] = std::ptr::read_unaligned(tile.add(w));
-                }
-                let preg: [__m256i; KK] = std::array::from_fn(|j| _mm256_loadu_si256(planar.as_ptr().add(8 * j) as *const __m256i));
-                let _ = kk;
-                for row in 0..16 {
-                    let kx = kt * 16 + row;
+                let tile = lin.trellis.add((kt * tn + nt) * wd) as *const __m256i;
+                let nat: [__m256i; KK] = std::array::from_fn(|i| _mm256_loadu_si256(tile.add(i)));
+                let preg: [__m256i; KK] = std::array::from_fn(|j| {
+                    let mut v = _mm256_setzero_si256();
+                    for src in 0..KK {
+                        let p = _mm256_permutevar8x32_epi32(nat[src], pidx[j][src]);
+                        v = _mm256_blendv_epi8(v, p, pmask[j][src]);
+                    }
+                    v
+                });
+                let _ = (kk, w32, kt_n);
+                // rows in pairs: the even / odd row accumulators are fixed registers
+                for rp in 0..8 {
                     for half in 0..2 {
-                        let hr = row * 2 + half;
-                        let a = _mm256_permutevar8x32_epi32(preg[plan.ra[hr]], la[hr]);
-                        let bw = _mm256_permutevar8x32_epi32(preg[plan.rb[hr]], lb[hr]);
-                        let codes = _mm256_and_si256(_mm256_or_si256(_mm256_srlv_epi32(bw, shr[hr]), _mm256_sllv_epi32(a, shl[hr])), m16);
-                        let pr = _mm256_mullo_epi32(codes, mul);
-                        let ai = half * 2 + (row & 1);
-                        for r in 0..R {
-                            let xv = _mm256_set1_epi32(*x.dup.get_unchecked(r * k + kx));
-                            acc[r][ai] = _mm256_dpbusd_avx_epi32(acc[r][ai], pr, xv);
+                        for par in 0..2 {
+                            let row = 2 * rp + par;
+                            let hr = row * 2 + half;
+                            let a = _mm256_permutevar8x32_epi32(*preg.get_unchecked(plan.ra[hr]), la[hr]);
+                            let bw = _mm256_permutevar8x32_epi32(*preg.get_unchecked(plan.rb[hr]), lb[hr]);
+                            let codes = _mm256_and_si256(_mm256_or_si256(_mm256_srlv_epi32(bw, shr[hr]), _mm256_sllv_epi32(a, shl[hr])), m16);
+                            let pr = _mm256_mullo_epi32(codes, mul);
+                            let kx = kt * 16 + row;
+                            for r in 0..R {
+                                let xv = _mm256_set1_epi32(*x.dup.get_unchecked(r * k + kx));
+                                acc[r][half * 2 + par] = _mm256_dpbusd_avx_epi32(acc[r][half * 2 + par], pr, xv);
+                            }
                         }
                     }
                 }
-                let _ = kt_n;
             }
             for r in 0..R {
                 let f = _mm256_set1_ps(c1 * x.sc[r * nb + b]);
