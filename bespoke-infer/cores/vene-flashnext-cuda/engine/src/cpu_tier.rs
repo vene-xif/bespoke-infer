@@ -7,6 +7,7 @@
 //! pairs, floats from 256: the input rows (T × h, room for 8), from 256 + 8h the outputs (count × T × h).
 
 use anyhow::{ensure, Context, Result};
+use bespoke_cpu::exl3::{Exl3Expert, Exl3Lin};
 use bespoke_cpu::{Expert, Q4Mat, SpinPool};
 use cudarc::driver::sys;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -61,7 +62,42 @@ fn read_q4l(path: &std::path::Path) -> Result<Vec<(usize, Expert)>> {
     Ok(out)
 }
 
+/// The tier's experts: a separate Q4L encoding (L-046), or the EXL3 store itself (N.5a: the integer kernel on the
+/// GPU's own weights, read in place from the pinned store).
+enum Experts {
+    Q4(Vec<Expert>),
+    Exl3(Vec<Exl3Expert>),
+}
+
+unsafe impl Send for Experts {}
+
 impl CpuTier {
+    /// BESPOKE_CPU_TIER=exl3 (N.5a): every main-layer expert eligible, computed from the pinned EXL3 store with
+    /// bespoke-cpu's integer path (int8 activations; AVX2 + AVX-VNNI). Nothing is copied or re-encoded.
+    pub(crate) fn open_exl3(s: &Arc<cudarc::driver::CudaStream>, store: &crate::flashnext::ExpertStore, n_layers_x: usize, n_main: usize,
+                            ne: usize, nr: usize, h: usize, threads: usize) -> Result<CpuTier> {
+        ensure!(bespoke_cpu::has_avx2() && bespoke_cpu::has_vnni(), "BESPOKE_CPU_TIER=exl3 needs AVX2 + AVX-VNNI");
+        let mut tab = vec![-1i32; n_layers_x * ne];
+        let mut experts = vec![];
+        let host = |d: u64| unsafe { store.host.add((d - store.dev) as usize) };
+        for l in 0..n_main.min(store.descs.len()) {
+            for (e, d3) in store.descs[l].iter().enumerate() {
+                let lin = |d: &crate::flashnext::Desc| Exl3Lin {
+                    trellis: host(d.trellis) as *const u16,
+                    k: d.k as usize,
+                    n: d.n as usize,
+                    words: d.words as usize,
+                    suh: host(d.suh) as *const half::f16,
+                    svh: host(d.svh) as *const half::f16,
+                };
+                tab[l * ne + e] = experts.len() as i32;
+                experts.push(Exl3Expert { gate: lin(&d3[0]), up: lin(&d3[1]), down: lin(&d3[2]) });
+            }
+        }
+        eprintln!("[cpu tier] exl3: {} experts in place in the pinned store, {threads} threads", experts.len());
+        Self::start(s, tab, Experts::Exl3(experts), nr, h, threads, vec![])
+    }
+
     /// Load `dir/L{l}.q4l` for every main layer present; `threads` CPU threads compute (the worker included).
     pub(crate) fn open(s: &Arc<cudarc::driver::CudaStream>, dir: &std::path::Path, n_layers_x: usize, n_main: usize, ne: usize, nr: usize, h: usize,
                        threads: usize) -> Result<CpuTier> {
@@ -101,6 +137,15 @@ impl CpuTier {
         }
         eprintln!("[cpu tier] {n_experts} experts from {} ({:.1} GB), {threads} threads", dir.display(),
                   experts.iter().map(|e| e.bytes()).sum::<usize>() as f64 / 1e9);
+        Self::start(s, tab, Experts::Q4(experts), nr, h, threads, registered)
+    }
+
+    fn start(s: &Arc<cudarc::driver::CudaStream>, tab: Vec<i32>, experts: Experts, nr: usize, h: usize, threads: usize,
+             registered: Vec<usize>) -> Result<CpuTier> {
+        let n_experts = match &experts {
+            Experts::Q4(v) => v.len(),
+            Experts::Exl3(v) => v.len(),
+        };
         let tab_dev = s.clone_htod(&tab)?;
         let words = 256 + 8 * h + nr.max(16) * 8 * h;
         let mut p: *mut std::ffi::c_void = std::ptr::null_mut();
@@ -147,7 +192,7 @@ impl CpuTier {
                         let rows = (std::ptr::read_volatile(hp.add(31)) as usize).clamp(1, 8);
                         let x = std::slice::from_raw_parts(hp.add(256) as *const f32, rows * h).to_vec();
                         // Quantized once per post for all its experts (Phase V.5; BESPOKE_CPU_FWD_OLD=1: per expert).
-                        let xq = (!f32_ref && !fwd_old).then(|| bespoke_cpu::Q8Act::quantize(&x, rows, h));
+                        let xq = (!f32_ref && !fwd_old && matches!(experts, Experts::Q4(_))).then(|| bespoke_cpu::Q8Act::quantize(&x, rows, h));
                         let t1 = std::time::Instant::now();
                         t_in += (t1 - t0).as_secs_f64();
                         for q in 0..n {
@@ -157,7 +202,16 @@ impl CpuTier {
                             }
                             let id = std::ptr::read_volatile(hp.add(34 + 2 * q)) as usize;
                             let tf = std::time::Instant::now();
-                            let y = if f32_ref { experts[id].forward_f32(&x, rows) } else { if let Some(q) = &xq { experts[id].forward_q(&pool, q, rows) } else { experts[id].forward(&pool, &x, rows) } };
+                            let y = match &experts {
+                                Experts::Q4(experts) => {
+                                    if f32_ref { experts[id].forward_f32(&x, rows) } else { if let Some(q) = &xq { experts[id].forward_q(&pool, q, rows) } else { experts[id].forward(&pool, &x, rows) } }
+                                }
+                                Experts::Exl3(experts) => {
+                                    let mut y = vec![0f32; rows * h];
+                                    if f32_ref { experts[id].forward(&pool, &x, rows, &mut y) } else { experts[id].forward_q8(&pool, &x, rows, &mut y) }
+                                    y
+                                }
+                            };
                             let tw = std::time::Instant::now();
                             fw[rows].0 += 1;
                             fw[rows].1 += (tw - tf).as_secs_f64();

@@ -1892,6 +1892,10 @@ impl<'a> Engine<'a> {
                 None
             },
             cpu_tier: match std::env::var("BESPOKE_CPU_TIER") {
+                Ok(dir) if dir == "exl3" => Some(crate::cpu_tier::CpuTier::open_exl3(
+                    &gpu.stream, store, n_layers_x(ck, &cfg), cfg.num_hidden_layers, cfg.num_experts, cfg.num_experts_per_tok, cfg.hidden_size,
+                    std::env::var("BESPOKE_CPU_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(6),
+                )?),
                 Ok(dir) if !dir.is_empty() => Some(crate::cpu_tier::CpuTier::open(
                     &gpu.stream, std::path::Path::new(&dir), n_layers_x(ck, &cfg), cfg.num_hidden_layers, cfg.num_experts,
                     cfg.num_experts_per_tok, cfg.hidden_size,
