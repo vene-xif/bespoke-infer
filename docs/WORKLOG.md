@@ -1126,3 +1126,17 @@ Entry template:
   and the churn doubled misses — with staged-only admission a 30 % share cuts the round from 30.9 to 27.9 ms
   (greedy, 5 cases), but greedy outputs diverge between arms and tokens per round swing 1.2–2.9 with the text, so
   per-token greedy A/Bs can't resolve it. Running the sampled W1 / W2 shell A/B (`sim/cpuw`).
+
+## N.5 · SlenderEngine (rafid-dev, Strata fork) read for ideas · 2026-11-13
+- Machine: i7-14700KF, 32 GB RAM, RTX 4070 Ti 12 GB, two 990 PRO, IQ3_S; experts stream from SSD + a 10 GiB RAM
+  tier. Most of its gains are that regime's I/O: two-SSD mirror, read-through RAM tier, unbuffered in-place reads,
+  in-place prompt stager, kept reader threads, K/V lending, parallel RAM moves. VENE has the whole expert store
+  pinned in RAM, so none of these apply directly. Its decode is upstream's GPU path (no new decode kernels).
+- Its prompt reading (2,145–2,296 t/s at 50K) beats in-RAM Strata on VENE (~1,940–2,000), partly the card (Ada) and
+  partly fewer passes: the "prompt room" lends the drafter's weights and the output head (idle during a prompt) to
+  the chunk's buffers → 10,240-token chunks, 5 passes instead of 6 (+10–19 %); fused hyper-connection up GEMM + mix
+  (+4.3 %, byte-identical); a deeper staging ring (+7 %); upstream PR #4283 routed streaming (3090: 2K +20 %, 32K
+  +5 %) — copy only experts some token routes to.
+- Checked here: post-prompt refill (L-093, neutral); pre-copied experts no token routes to: 23.8 % at 1k, 20.1 % at
+  2k, 9.7 % at 4k tokens (gpu-forward, cold cache) — routed streaming would help short prompts, where we already
+  lead Strata; one 32k pass vs two (fitted with borrowing) running; fused hyper-connection read not yet built.
