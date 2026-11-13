@@ -4324,6 +4324,47 @@ extern "C" __global__ void __launch_bounds__(256) exl3_gemm2_sw8(const Exl3Desc*
     }
 }
 
+// Grouped expert GEMMs with 8 warps (128 output columns) per block sharing the activation slab (BESPOKE_PF_GRP8=1,
+// L-096): grid (N/128, n_work) / (2 * N/128, n_work) for gate + up.
+extern "C" __global__ void __launch_bounds__(256) exl3_gemm2_grouped8(const Exl3Desc* __restrict__ descs, const WorkG* __restrict__ work,
+                                                                     const half* __restrict__ xr, float* __restrict__ y)
+{
+    __shared__ __align__(16) half sX[2 * GT2][GK2 + 8];
+    const WorkG wk = work[blockIdx.y];
+    const Exl3Desc d = descs[wk.desc];
+    int n0 = blockIdx.x * 128;
+    const half* xw = xr + (size_t) wk.row0 * d.k;
+    float* yw = y + (size_t) wk.row0 * d.n;
+    switch (d.half_k * 16 + d.ka)
+    {
+#define GG(KA, H) case H * 16 + KA: gemm2_body<KA, H, false, false, 8>(d, xw, yw, wk.rows, 0, n0, sX); break;
+        GG(2, 0) GG(3, 0) GG(4, 0) GG(5, 0) GG(6, 0) GG(7, 0) GG(8, 0)
+        GG(1, 1) GG(2, 1) GG(3, 1) GG(4, 1)
+#undef GG
+        default: __trap();
+    }
+}
+extern "C" __global__ void __launch_bounds__(256) exl3_gemm2_grouped_gu8(const Exl3Desc* __restrict__ descs, const WorkG* __restrict__ wg,
+                                                                        const WorkG* __restrict__ wu, const half* __restrict__ xg,
+                                                                        const half* __restrict__ xu, float* __restrict__ yg, float* __restrict__ yu, int nblk)
+{
+    __shared__ __align__(16) half sX[2 * GT2][GK2 + 8];
+    const bool up = blockIdx.x >= nblk;
+    const WorkG wk = (up ? wu : wg)[blockIdx.y];
+    const Exl3Desc d = descs[wk.desc];
+    int n0 = (blockIdx.x - (up ? nblk : 0)) * 128;
+    const half* xw = (up ? xu : xg) + (size_t) wk.row0 * d.k;
+    float* yw = (up ? yu : yg) + (size_t) wk.row0 * d.n;
+    switch (d.half_k * 16 + d.ka)
+    {
+#define GG(KA, H) case H * 16 + KA: gemm2_body<KA, H, false, false, 8>(d, xw, yw, wk.rows, 0, n0, sX); break;
+        GG(2, 0) GG(3, 0) GG(4, 0) GG(5, 0) GG(6, 0) GG(7, 0) GG(8, 0)
+        GG(1, 1) GG(2, 1) GG(3, 1) GG(4, 1)
+#undef GG
+        default: __trap();
+    }
+}
+
 // Staged-word variants (cuda LOG L-087: exl3_gemm2_sw default; the grouped ones with BESPOKE_PF_G2SW=all).
 #define G2SW_SMEM __shared__ __align__(16) half sX[2 * GT2][GK2 + 8]; __shared__ __align__(16) uint32_t sW[2][4][4][64];
 extern "C" __global__ void exl3_gemm2_sw(const Exl3Desc* __restrict__ desc, const half* __restrict__ xr, float* __restrict__ y, int T)

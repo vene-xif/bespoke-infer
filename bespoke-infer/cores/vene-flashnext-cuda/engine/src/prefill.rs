@@ -63,6 +63,8 @@ pub struct PrefillKernels {
     gemm3: Option<CudaFunction>,
     gemm2_g: Option<CudaFunction>,
     gemm2_gu: Option<CudaFunction>,
+    /// The grouped expert GEMMs are the 8-warp ones (BESPOKE_PF_GRP8, L-096): 128 columns a block.
+    grp8: bool,
     dense3: Option<CudaFunction>,
 }
 
@@ -87,8 +89,8 @@ impl PrefillKernels {
             let fm = ctx.load_module(Ptx::from_binary(crate::cubins::FLASHNEXT.to_vec()))?;
             Some(fm.load_function("exl3_gemm3")?)
         };
-        let (gemm2, gemm2_g, gemm2_gu, dense3) = if std::env::var("BESPOKE_PF_GEMM").as_deref() == Ok("1") {
-            (None, None, None, None)
+        let (gemm2, gemm2_g, gemm2_gu, dense3, grp8) = if std::env::var("BESPOKE_PF_GEMM").as_deref() == Ok("1") {
+            (None, None, None, None, false)
         } else {
             let fm = ctx.load_module(Ptx::from_binary(crate::cubins::FLASHNEXT.to_vec()))?;
             // BESPOKE_PF_H16ACC=1 (N.3f): the dense EXL3 GEMM accumulates each 64-k slab in f16 (2x mma rate).
@@ -105,12 +107,14 @@ impl PrefillKernels {
             // BESPOKE_PF_G2SW=0 off, =all also the grouped kernels.
             let swv = std::env::var("BESPOKE_PF_G2SW").ok();
             let sw = g2name == "exl3_gemm2" && swv.as_deref() != Some("0");
-            // BESPOKE_PF_G2W8=1 (L-095): the staged-word dense kernel with 8 warps a block.
-            let w8 = sw && std::env::var("BESPOKE_PF_G2W8").as_deref() == Ok("1");
+            // L-095: the staged-word dense kernel with 8 warps a block (default; BESPOKE_PF_G2W8=0 the 4-warp one).
+            let w8 = sw && std::env::var("BESPOKE_PF_G2W8").as_deref() != Ok("0");
             let g2name = if w8 { "exl3_gemm2_sw8" } else if sw { "exl3_gemm2_sw" } else { g2name };
             let hx = if g2name == "exl3_gemm2h" { "h" } else if sw && swv.as_deref() == Some("all") { "_sw" } else { "" };
+            let grp8 = hx.is_empty() && std::env::var("BESPOKE_PF_GRP8").as_deref() == Ok("1");
+            let hx = if grp8 { "8" } else { hx };
             (Some(fm.load_function(g2name)?), Some(fm.load_function(&format!("exl3_gemm2_grouped{hx}"))?),
-             Some(fm.load_function(&format!("exl3_gemm2_grouped_gu{hx}"))?), Some(fm.load_function("dense_gemm3")?))
+             Some(fm.load_function(&format!("exl3_gemm2_grouped_gu{hx}"))?), Some(fm.load_function("dense_gemm3")?), grp8)
         };
         let rot_w = std::env::var("BESPOKE_ROT_W").as_deref() != Ok("0");
         let rw = |name: &str| if rot_w { format!("{name}_w") } else { name.to_owned() };
@@ -125,6 +129,7 @@ impl PrefillKernels {
             gemm3,
             gemm2_g,
             gemm2_gu,
+            grp8,
             dense3,
             rot_in: f(&rw("rot_rows_in"))?,
             rot_out: f(&rw("rot_rows_out"))?,
@@ -237,7 +242,7 @@ impl<'a> Engine<'a> {
             } else {
                 let mut b = s.launch_builder(pk.gemm2.as_ref().unwrap_or(&pk.gemm));
                 b.arg(&d).arg(&xr).arg(&mut y).arg(&ti);
-                let w8 = pk.gemm2.is_some() && std::env::var("BESPOKE_PF_G2W8").as_deref() == Ok("1") && std::env::var("BESPOKE_PF_G2SW").as_deref() != Ok("0")
+                let w8 = pk.gemm2.is_some() && std::env::var("BESPOKE_PF_G2W8").as_deref() != Ok("0") && std::env::var("BESPOKE_PF_G2SW").as_deref() != Ok("0")
                     && std::env::var("BESPOKE_PF_H16ACC").as_deref() != Ok("1");
                 let cfg = if w8 { g2(n.div_ceil(128), t.div_ceil(64), 256, 0) } else { g2(n.div_ceil(64), t.div_ceil(64), 128, 0) };
                 unsafe { b.launch(cfg)? };
@@ -2060,11 +2065,12 @@ impl<'a> Engine<'a> {
                 }
                 let mut yg = tmp::<f32>(&s, na * inter)?;
                 let mut yu = tmp::<f32>(&s, na * inter)?;
-                let nblk = (inter / 64) as i32;
+                let (cw, th) = if pk.grp8 { (128, 256) } else { (64, 128) };
+                let nblk = (inter / cw) as i32;
                 {
                     let mut b = s.launch_builder(gu);
                     b.arg(&dev_descs).arg(&wg_d).arg(&wu_d).arg(&xrs[0]).arg(&xrs[1]).arg(&mut yg).arg(&mut yu).arg(&nblk);
-                    unsafe { b.launch(g2(2 * (inter / 64), pl.n_work, 128, 0))? };
+                    unsafe { b.launch(g2(2 * (inter / cw), pl.n_work, th, 0))? };
                 }
                 if chain {
                     let mut xr = tmp::<half::f16>(&s, na * inter)?;
@@ -2093,7 +2099,8 @@ impl<'a> Engine<'a> {
                 {
                     let mut b = s.launch_builder(pk.gemm2_g.as_ref().unwrap_or(&pk.gemm_g));
                     b.arg(&dev_descs).arg(&wk).arg(&xr).arg(&mut y);
-                    unsafe { b.launch(g2(inter / 64, pl.n_work, 128, 0))? };
+                    let (cw, th) = if pk.grp8 && pk.gemm2_g.is_some() { (128, 256) } else { (64, 128) };
+                    unsafe { b.launch(g2(inter / cw, pl.n_work, th, 0))? };
                 }
                 {
                     let mut b = s.launch_builder(&pk.rot_out_g);
@@ -2145,7 +2152,8 @@ impl<'a> Engine<'a> {
             {
                 let mut b = s.launch_builder(pk.gemm2_g.as_ref().unwrap_or(&pk.gemm_g));
                 b.arg(&dev_descs).arg(&wd_d).arg(&xr).arg(&mut ydv);
-                unsafe { b.launch(g2(h / 64, pl.n_work, 128, 0))? };
+                let (cw, th) = if pk.grp8 && pk.gemm2_g.is_some() { (128, 256) } else { (64, 128) };
+                unsafe { b.launch(g2(h / cw, pl.n_work, th, 0))? };
             }
             {
                 let mut b = s.launch_builder(&pk.rot_out_g);
