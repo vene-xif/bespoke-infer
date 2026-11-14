@@ -1109,6 +1109,8 @@ pub struct Engine<'a> {
     pub(crate) exl3: HashMap<String, Exl3Dev>,
     /// Device copy of every dense EXL3 descriptor, and each tensor's index in it.
     pub(crate) exl3_desc: CudaSlice<u8>,
+    /// D.S.W11 G2: [in_proj_qkv, in_proj_z] descriptor pairs per GDN layer.
+    pub(crate) qz_desc: HashMap<usize, CudaSlice<u8>>,
     pub(crate) exl3_idx: HashMap<String, usize>,
     /// Per-layer MoE descriptor tables, built on the device each token.
     pub(crate) moe_dev: CudaSlice<u8>,
@@ -2316,6 +2318,15 @@ impl<'a> Engine<'a> {
         // Each dense descriptor replicated 8 times (multi-row calls take the first T copies).
         let rep: Vec<Desc> = all.iter().flat_map(|d| std::iter::repeat_n(*d, 8)).collect();
         let exl3_rep = s.clone_htod(&desc_bytes(&rep))?;
+        // D.S.W11 G2: per GDN layer a 2-entry table [in_proj_qkv, in_proj_z] for one count-2 launch (same splits).
+        let mut qz_desc = HashMap::new();
+        for l in 0..cfg.num_hidden_layers {
+            let p = format!("{}.linear_attn", layer_name(&cfg, l));
+            let (qn, zn) = (format!("{p}.in_proj_qkv"), format!("{p}.in_proj_z"));
+            if let (Some(&iq), Some(&iz)) = (exl3_idx.get(&qn), exl3_idx.get(&zn)) {
+                qz_desc.insert(l, s.clone_htod(&desc_bytes(&[exl3_desc_host[iq], exl3_desc_host[iz]]))?);
+            }
+        }
         let moe_slot = MOE_SLOT_DESCS * std::mem::size_of::<Desc>();
         let moe_dev = s.alloc_zeros::<u8>(moe_slot * nlx)?;
         let (nl, ne) = (nlx, cfg.num_experts);
@@ -2431,6 +2442,7 @@ impl<'a> Engine<'a> {
             copy: gpu.ctx.new_stream()?,
             store,
             exl3_desc,
+            qz_desc,
             exl3_idx,
             moe_dev,
             sdesc_dev,
@@ -2890,6 +2902,45 @@ impl<'a> Engine<'a> {
         Ok(y)
     }
 
+    /// D.S.W11 G2: `in_proj_qkv` and `in_proj_z` of GDN layer `l` for `t` rows in one count-2 launch sequence (rot_in_xb,
+    /// GEMV, rot_out_rows) with each tensor's single-row splits — bit-identical per tensor to `lin` / `lin_rows`.
+    /// Returns y [2][t][n_qkv] (z rows at stride n_qkv) and n_qkv, or None when not applicable (BESPOKE_GDN_QZ=0).
+    pub(crate) fn lin_qz(&self, l: usize, x: &CudaSlice<f32>, t: usize) -> Result<Option<(CudaSlice<f32>, usize)>> {
+        if !self.k.v11 || Self::fuse_rot() || std::env::var("BESPOKE_GDN_QZ").as_deref() == Ok("0") || std::env::var("BESPOKE_GEMV_OUT").as_deref() == Ok("1") {
+            return Ok(None);
+        }
+        let Some(d2) = self.qz_desc.get(&l) else { return Ok(None) };
+        let p = format!("{}.linear_attn", layer_name(&self.cfg, l));
+        let (lq, lz) = (&self.exl3[&format!("{p}.in_proj_qkv")], &self.exl3[&format!("{p}.in_proj_z")]);
+        let (k, nq, nz) = (lq.k, lq.n, lz.n);
+        let splits = self.exl3_splits(1, k, nq);
+        if lz.k != k || nz > nq || self.exl3_splits(1, k, nz) != splits || nq % 128 != 0 || nz % 128 != 0 {
+            return Ok(None);
+        }
+        let s = &self.gpu.stream;
+        let d2 = d2.slice(..);
+        let mut xr = tmp::<f32>(s, 2 * t * k)?;
+        let (ki, ni, ph, one, zero, ti, ph0) = (k as i32, nq as i32, -1i32, 1i32, 0i32, t as i32, 0i32);
+        {
+            let mut b = s.launch_builder(&self.k.rot_in_xb);
+            b.arg(&d2).arg(x).arg(&ki).arg(&zero).arg(&one).arg(&mut xr).arg(&ph).arg(&ti);
+            unsafe { b.launch(Self::rot_cfg(LaunchConfig { grid_dim: ((k / 128) as u32, 2 * t as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 }))? };
+        }
+        let mut part = tmp::<f32>(s, 2 * t * splits as usize * nq)?;
+        {
+            let mut b = s.launch_builder(self.gemv_k(1, k, nq));
+            b.arg(&d2).arg(&xr).arg(&mut part).arg(&ni).arg(&splits).arg(&ph).arg(&ti);
+            unsafe { b.launch(LaunchConfig { grid_dim: ((nq / 16) as u32, 2, splits as u32), block_dim: (128, 1, 1), shared_mem_bytes: 0 })? };
+        }
+        let mut y = tmp::<f32>(s, 2 * t * nq)?;
+        {
+            let mut b = s.launch_builder(&self.k.rot_out_rows);
+            b.arg(&d2).arg(&part).arg(&ni).arg(&splits).arg(&mut y).arg(&ni).arg(&ph0).arg(&ti);
+            unsafe { b.launch(Self::rot_cfg(LaunchConfig { grid_dim: ((nq / 128) as u32, 2 * t as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 }))? };
+        }
+        Ok(Some((y, nq)))
+    }
+
     fn lin(&self, name: &str, x: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
         let l = self.exl3.get(name).ok_or_else(|| anyhow!("exl3 {name} not loaded"))?;
         self.exl3_apply(name, l, x)
@@ -3122,19 +3173,32 @@ impl<'a> Engine<'a> {
 
     fn gdn(&mut self, l: usize, x: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
         let p = format!("{P}.layers.{l}.linear_attn");
-        let qkv = self.lin(&format!("{p}.in_proj_qkv"), x)?;
-        let z = self.lin(&format!("{p}.in_proj_z"), x)?;
-        // D.S.W11 G2: in_proj_a and in_proj_b as one GEMV over the merged rows (a, then b; per-row arithmetic unchanged).
+        let nv = self.cfg.linear_num_value_heads;
+        // D.S.W11 G2: in_proj_a + in_proj_b as one GEMV over the merged rows (a, then b; per-row arithmetic unchanged).
         let abn = format!("{p}.in_proj_ab.weight");
-        if self.dense.contains_key(&abn) {
-            let nv = self.cfg.linear_num_value_heads;
-            let ab = self.gemv(&abn, x)?;
-            let out = self.gdn_core(l, &qkv.slice(..), &z.slice(..), &ab.slice(0..nv), &ab.slice(nv..2 * nv))?;
-            return self.lin(&format!("{p}.out_proj"), &out);
-        }
-        let bb = self.gemv(&format!("{p}.in_proj_b.weight"), x)?;
-        let a = self.gemv(&format!("{p}.in_proj_a.weight"), x)?;
-        let out = self.gdn_core(l, &qkv.slice(..), &z.slice(..), &a.slice(..), &bb.slice(..))?;
+        let ab = if self.dense.contains_key(&abn) { Some(self.gemv(&abn, x)?) } else { None };
+        let (a_sep, b_sep) = if ab.is_none() {
+            (Some(self.gemv(&format!("{p}.in_proj_a.weight"), x)?), Some(self.gemv(&format!("{p}.in_proj_b.weight"), x)?))
+        } else {
+            (None, None)
+        };
+        let (av, bv) = match (&ab, &a_sep, &b_sep) {
+            (Some(ab), _, _) => (ab.slice(0..nv), ab.slice(nv..2 * nv)),
+            (None, Some(a), Some(b)) => (a.slice(..), b.slice(..)),
+            _ => unreachable!(),
+        };
+        // D.S.W11 G2: qkv and z in one count-2 launch sequence (views into its output, no copies).
+        let out = match self.lin_qz(l, x, 1)? {
+            Some((y, nq)) => {
+                let nz = self.exl3[&format!("{p}.in_proj_z")].n;
+                self.gdn_core(l, &y.slice(0..nq), &y.slice(nq..nq + nz), &av, &bv)?
+            }
+            None => {
+                let qkv = self.lin(&format!("{p}.in_proj_qkv"), x)?;
+                let z = self.lin(&format!("{p}.in_proj_z"), x)?;
+                self.gdn_core(l, &qkv.slice(..), &z.slice(..), &av, &bv)?
+            }
+        };
         self.lin(&format!("{p}.out_proj"), &out)
     }
 
@@ -3233,7 +3297,7 @@ impl<'a> Engine<'a> {
     /// z [t][nv*dv], a / bb [t][nv]; returns out [t][nv*dv].
     pub(crate) fn gdn_core_rows(&mut self, l: usize, qkv: &cudarc::driver::CudaView<f32>, z: &cudarc::driver::CudaView<f32>,
                                 a: &cudarc::driver::CudaView<f32>, bb: &cudarc::driver::CudaView<f32>, t: usize) -> Result<CudaSlice<f32>> {
-        self.gdn_core_rows_m(l, qkv, z, a, bb, t, false, 0)
+        self.gdn_core_rows_m(l, qkv, z, a, bb, t, false, 0, 0)
     }
 
     /// `gdn_core_rows`; with `verify` (D.S.W11 G1) the conv state and S are not written and the rows' terms go to
@@ -3241,7 +3305,7 @@ impl<'a> Engine<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn gdn_core_rows_m(&mut self, l: usize, qkv: &cudarc::driver::CudaView<f32>, z: &cudarc::driver::CudaView<f32>,
                                   a: &cudarc::driver::CudaView<f32>, bb: &cudarc::driver::CudaView<f32>, t: usize,
-                                  verify: bool, ab_stride: usize) -> Result<CudaSlice<f32>> {
+                                  verify: bool, ab_stride: usize, z_stride: usize) -> Result<CudaSlice<f32>> {
         let c = self.cfg.clone();
         let p = format!("{P}.layers.{l}.linear_attn");
         let s = self.gpu.stream.clone();
@@ -3274,11 +3338,11 @@ impl<'a> Engine<'a> {
         ensure!(a_log.wtype == dt.wtype && dt.wtype == nw.wtype, "GDN parameter dtypes differ");
         let (nk, nv, eps) = (c.linear_num_key_heads as i32, c.linear_num_value_heads as i32, c.rms_norm_eps as f32);
         {
-            let abst = ab_stride as i32;
+            let (abst, zst) = (ab_stride as i32, z_stride as i32);
             let st = &mut self.layers[l];
             let mut b = s.launch_builder(&self.k.gdn_rows);
             b.arg(&conv).arg(&chi).arg(a).arg(bb).arg(z).arg(st.s.as_mut().unwrap()).arg(&a_log.data).arg(&dt.data).arg(&nw.data)
-                .arg(&a_log.wtype).arg(&mut out).arg(&nk).arg(&nv).arg(&eps).arg(&ti).arg(&tp[0]).arg(&tp[1]).arg(&tp[2]).arg(&abst);
+                .arg(&a_log.wtype).arg(&mut out).arg(&nk).arg(&nv).arg(&eps).arg(&ti).arg(&tp[0]).arg(&tp[1]).arg(&tp[2]).arg(&abst).arg(&zst);
             unsafe { b.launch(grid(c.linear_num_value_heads, 128, 0))? };
         }
         Ok(out)

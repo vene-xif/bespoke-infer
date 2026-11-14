@@ -304,8 +304,9 @@ extern "C" __global__ void __launch_bounds__(128) gdn_rows(const float* __restri
                                     const void* __restrict__ a_log, const void* __restrict__ dt_bias,
                                     const void* __restrict__ norm_w, int pwtype, float* __restrict__ out,
                                     int nk, int nv, float eps, int T, float* __restrict__ t_decay,
-                                    float* __restrict__ t_kk, float* __restrict__ t_delta, int ab_stride)
+                                    float* __restrict__ t_kk, float* __restrict__ t_delta, int ab_stride, int z_stride)
 {
+    // z_stride: row stride of z (D.S.W11 G2: z rows of the merged qkv / z launch, stride 10,240); 0 = nv·dv.
     // ab_stride: row stride of a / b (D.S.W11 G2: rows of the merged in_proj_ab GEMV, stride 2·nv); 0 = nv.
     const int abs_ = ab_stride > 0 ? ab_stride : nv;
     // t_decay != nullptr (verify without state writes, D.S.W11 G1): S is not written; each row's terms go to
@@ -352,7 +353,7 @@ extern "C" __global__ void __launch_bounds__(128) gdn_rows(const float* __restri
         for (int i = 0; i < dk; ++i) { float sv = __fmaf_rn(kk[i], delta, st[i]); st[i] = sv; o = __fmaf_rn(sv, q[i], o); }
         float ss = bsum(__fmul_rn(o, o));
         float r = rsqrtf(__fadd_rn(ss / dv, eps));
-        out[(size_t) t * nv * dv + hv * dv + j] = __fmul_rn(__fmul_rn(__fmul_rn(o, r), nwj), sigm(z[(size_t) t * nv * dv + hv * dv + j]));
+        out[(size_t) t * nv * dv + hv * dv + j] = __fmul_rn(__fmul_rn(__fmul_rn(o, r), nwj), sigm(z[(size_t) t * (z_stride > 0 ? z_stride : nv * dv) + hv * dv + j]));
         __syncthreads();   // q / kk are rewritten by the next row
     }
     if (!t_decay)

@@ -1177,14 +1177,23 @@ impl<'a> Engine<'a> {
                 self.lin_rows(&format!("{p}.o_proj"), &att, t)?
             } else {
                 let p = format!("{P}.layers.{l}.linear_attn");
-                let qkv = self.lin_rows(&format!("{p}.in_proj_qkv"), &mixed, t)?;
-                let z = self.lin_rows(&format!("{p}.in_proj_z"), &mixed, t)?;
+                // D.S.W11 G2 (with the G1 verify): qkv and z in one count-2 launch sequence.
+                let qz = if commit && self.dense.contains_key(&format!("{p}.in_proj_ab.weight")) { self.lin_qz(l, &mixed, t)? } else { None };
+                let (qkv, z) = if qz.is_some() {
+                    (tmp::<f32>(&s, 1)?, tmp::<f32>(&s, 1)?)
+                } else {
+                    (self.lin_rows(&format!("{p}.in_proj_qkv"), &mixed, t)?, self.lin_rows(&format!("{p}.in_proj_z"), &mixed, t)?)
+                };
                 // D.S.W11 G2 with the G1 verify: one GEMV over the merged in_proj_ab rows, a / b read at row stride 2·nv.
                 let abn = format!("{p}.in_proj_ab.weight");
                 if commit && self.dense.contains_key(&abn) {
                     let nv = c.linear_num_value_heads;
                     let ab = self.gemv_t(&abn, &mixed, t)?;
-                    let outs = self.gdn_core_rows_m(l, &qkv.slice(..), &z.slice(..), &ab.slice(..), &ab.slice(nv..), t, true, 2 * nv)?;
+                    let outs = match qz.as_ref() {
+                        // qkv rows contiguous at [0, t·nq), z rows at stride nq after them.
+                        Some((y, nq)) => self.gdn_core_rows_m(l, &y.slice(0..t * nq), &y.slice(t * nq..), &ab.slice(..), &ab.slice(nv..), t, true, 2 * nv, *nq)?,
+                        None => self.gdn_core_rows_m(l, &qkv.slice(..), &z.slice(..), &ab.slice(..), &ab.slice(nv..), t, true, 2 * nv, 0)?,
+                    };
                     let o = self.lin_rows(&format!("{p}.out_proj"), &outs, t)?;
                     self.mark("m_gdn")?;
                     self.inject_rows(&mut hs, &o, inj.as_ref().unwrap(), t)?;
@@ -1221,7 +1230,7 @@ impl<'a> Engine<'a> {
                 }
                 // All rows in two launches, state in registers; the single-row path runs the same kernels (L-114).
                 let outs = if Self::gdn_rows_on() {
-                    self.gdn_core_rows_m(l, &qkv.slice(..), &z.slice(..), &a.slice(..), &bb.slice(..), t, commit, 0)?
+                    self.gdn_core_rows_m(l, &qkv.slice(..), &z.slice(..), &a.slice(..), &bb.slice(..), t, commit, 0, 0)?
                 } else {
                     let mut outs = tmp::<f32>(&s, t * nz)?;
                     for r in 0..t {
