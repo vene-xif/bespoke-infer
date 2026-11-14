@@ -3680,7 +3680,10 @@ __device__ __forceinline__ void gemv11_body(const Exl3Desc& d, const uint2* __re
 // rotation), running pointers advanced by a constant stride (no per-tile 64-bit address arithmetic), warp-uniform
 // tail predicates (no divergence blocks), __ldg loads. Same tiles in the same order per warp, same decode and mma:
 // bit-identical to gemv11_body.
-template <int KA, int HALF>
+// MODE (GEMV harness ceilings, sim/gemv bench): 0 the GEMV; 1 load-only (the same loads, no decode / mma: the memory
+// ceiling of this access pattern); 2 decode-only (the first tiles' words reused from registers, perturbed per tile so
+// nothing is hoisted: the decode + mma ceiling with no DRAM traffic).
+template <int KA, int HALF, int MODE = 0>
 __device__ __forceinline__ void gemv12_body(const Exl3Desc& d, const uint2* __restrict__ xbj, float (*red)[8][16], int nt,
                                             int kt0, int kt1, float* __restrict__ part, int j, int T, int splits, int split, int part_stride)
 {
@@ -3713,20 +3716,29 @@ __device__ __forceinline__ void gemv12_body(const Exl3Desc& d, const uint2* __re
         tp += ws;
         xp += xs;
     }
+    uint32_t acc = 0u;
     for (int i = 0; i < cnt; i += PD)
     {
 #pragma unroll
         for (int s = 0; s < PD; ++s)
         {
             if (i + s >= cnt) break;   // warp-uniform
-            const uint32_t w0 = b0[s], w1 = b1[s];
+            const uint32_t w0 = MODE == 2 ? b0[s] ^ (uint32_t) i : b0[s], w1 = MODE == 2 ? b1[s] ^ (uint32_t) i : b1[s];
             const uint2 xc = xv[s];
-            const bool ok = i + s + PD < cnt;
-            b0[s] = (ok && l0) ? __ldg(tp) : 0u;
-            b1[s] = (ok && l1) ? __ldg(tp + 32) : 0u;
-            xv[s] = (ok && has_row) ? __ldg(xp) : make_uint2(0u, 0u);
-            tp += ws;
-            xp += xs;
+            if (MODE != 2)
+            {
+                const bool ok = i + s + PD < cnt;
+                b0[s] = (ok && l0) ? __ldg(tp) : 0u;
+                b1[s] = (ok && l1) ? __ldg(tp + 32) : 0u;
+                xv[s] = (ok && has_row) ? __ldg(xp) : make_uint2(0u, 0u);
+                tp += ws;
+                xp += xs;
+            }
+            if (MODE == 1)
+            {
+                acc ^= w0 ^ w1 ^ xc.x ^ xc.y;
+                continue;
+            }
             uint32_t A, B, C;
             if (nwords > 32)
             {
@@ -3749,6 +3761,7 @@ __device__ __forceinline__ void gemv12_body(const Exl3Desc& d, const uint2* __re
             mma16816(c, h2u(d01), h2u(d45), h2u(d23), h2u(d67), xc.x, xc.y);
         }
     }
+    if (MODE == 1) c[0] = __uint_as_float(acc);
     red[warp][2 * q][g] = c[0];
     red[warp][2 * q + 1][g] = c[1];
     red[warp][2 * q][g + 8] = c[2];
@@ -3761,6 +3774,37 @@ __device__ __forceinline__ void gemv12_body(const Exl3Desc& d, const uint2* __re
         part[((size_t) (j * T + r) * splits + split) * part_stride + nt * 16 + cc] = s;
     }
 }
+
+// The GEMV harness's ceiling kernels (MODE 1 load-only, 2 decode-only); same arguments and grid as batch_gemv11.
+#define G12M_KERNEL(NAME, MODE)                                                                                         \
+extern "C" __global__ void NAME(const Exl3Desc* __restrict__ desc, const uint32_t* __restrict__ xb,                    \
+                                float* __restrict__ part, int part_stride, int splits, int phase, int T)              \
+{                                                                                                                       \
+    __shared__ float red[4][8][16];                                                                                     \
+    int j = blockIdx.y, nt = blockIdx.x, split = blockIdx.z;                                                            \
+    const Exl3Desc d = desc[j];                                                                                         \
+    int tiles_n = d.n / 16, tiles_k = d.k / 16;                                                                         \
+    if (nt >= tiles_n || (phase >= 0 && d.phase != phase)) return;                                                      \
+    int kt0 = tiles_k * split / splits, kt1 = tiles_k * (split + 1) / splits;                                           \
+    const uint2* xbj = (const uint2*) xb + (size_t) j * tiles_k * T * 4;                                                \
+    switch (d.half_k * 16 + d.ka)                                                                                       \
+    {                                                                                                                   \
+        case 2: gemv12_body<2, 0, MODE>(d, xbj, red, nt, kt0, kt1, part, j, T, splits, split, part_stride); break;     \
+        case 3: gemv12_body<3, 0, MODE>(d, xbj, red, nt, kt0, kt1, part, j, T, splits, split, part_stride); break;     \
+        case 4: gemv12_body<4, 0, MODE>(d, xbj, red, nt, kt0, kt1, part, j, T, splits, split, part_stride); break;     \
+        case 5: gemv12_body<5, 0, MODE>(d, xbj, red, nt, kt0, kt1, part, j, T, splits, split, part_stride); break;     \
+        case 6: gemv12_body<6, 0, MODE>(d, xbj, red, nt, kt0, kt1, part, j, T, splits, split, part_stride); break;     \
+        case 7: gemv12_body<7, 0, MODE>(d, xbj, red, nt, kt0, kt1, part, j, T, splits, split, part_stride); break;     \
+        case 8: gemv12_body<8, 0, MODE>(d, xbj, red, nt, kt0, kt1, part, j, T, splits, split, part_stride); break;     \
+        case 17: gemv12_body<1, 1, MODE>(d, xbj, red, nt, kt0, kt1, part, j, T, splits, split, part_stride); break;    \
+        case 18: gemv12_body<2, 1, MODE>(d, xbj, red, nt, kt0, kt1, part, j, T, splits, split, part_stride); break;    \
+        case 19: gemv12_body<3, 1, MODE>(d, xbj, red, nt, kt0, kt1, part, j, T, splits, split, part_stride); break;    \
+        case 20: gemv12_body<4, 1, MODE>(d, xbj, red, nt, kt0, kt1, part, j, T, splits, split, part_stride); break;    \
+        default: __trap();                                                                                              \
+    }                                                                                                                   \
+}
+G12M_KERNEL(gemv_ceil_load, 1)
+G12M_KERNEL(gemv_ceil_decode, 2)
 
 // batch_gemv11 on gemv12_body (default; BESPOKE_GEMV12=0: batch_gemv11). Same arguments and grid.
 extern "C" __global__ void batch_gemv12(const Exl3Desc* __restrict__ desc, const uint32_t* __restrict__ xb,

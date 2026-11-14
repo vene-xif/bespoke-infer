@@ -4621,3 +4621,112 @@ pub fn gemv11_batch_probe(gpu: &Gpu, lins: &[Linear], iters: usize, t: usize, sp
     s.synchronize()?;
     Ok((t0.elapsed().as_secs_f64() * 1e6 / iters as f64, splits))
 }
+
+// ------------------------------------------------------------------------------------------------ GEMV harness (Phase D)
+impl<'a> Engine<'a> {
+    /// GEMV harness (decode gap, WORKPLAN D): the decode GEMV shapes on real weights in isolation — routed experts of
+    /// `layer` copied to VRAM (gate / up: 2U matrices 2560 -> 640, down: U matrices 640 -> 2560) and one dense tensor
+    /// per distinct (k, n) shape, at T = 1 and 3 rows — timing batch_gemv11, batch_gemv12 and the two ceiling kernels
+    /// (load-only: the memory ceiling of the access pattern; decode-only: decode + mma with no DRAM traffic), with a
+    /// bitwise 11 vs 12 check. Prints µs, GB/s of trellis bytes and the percentage of each ceiling.
+    pub fn gemv_bench(&mut self, reps: usize, layer: usize, n_exp: usize) -> Result<()> {
+        use cudarc::driver::DevicePtr;
+        let s = self.gpu.stream.clone();
+        let m = self.gpu.ctx.load_module(Ptx::from_binary(cubins::FLASHNEXT.to_vec()))?;
+        let kern = [("gemv11", m.load_function("batch_gemv11")?), ("gemv12", m.load_function("batch_gemv12")?),
+                    ("ceil_load", m.load_function("gemv_ceil_load")?), ("ceil_decode", m.load_function("gemv_ceil_decode")?)];
+        let mut cases: Vec<(String, Vec<Desc>, usize, usize)> = vec![];
+        // Routed experts of `layer`, copied to VRAM (descriptors re-based like moe_build_desc does).
+        let ranges = &self.store.ranges[layer];
+        let total: usize = ranges.iter().take(n_exp).map(|r| r.1).sum();
+        let mut ebuf = s.alloc_zeros::<u8>(total.max(1))?;
+        let edev = ebuf.device_ptr(&s).0;
+        let (mut gate, mut up, mut down) = (vec![], vec![], vec![]);
+        let mut at = 0usize;
+        for e in 0..n_exp {
+            let (off, len) = ranges[e];
+            let src = unsafe { std::slice::from_raw_parts(self.store.host.add(off), len) };
+            s.memcpy_htod(src, &mut ebuf.slice_mut(at..at + len))?;
+            let (from, to) = (self.store.dev + off as u64, edev + at as u64);
+            let mut d3 = self.store.descs[layer][e];
+            for d in d3.iter_mut() {
+                d.trellis = d.trellis - from + to;
+                d.suh = d.suh - from + to;
+                d.svh = d.svh - from + to;
+                d.phase = 0;
+            }
+            gate.push(d3[0]);
+            up.push(d3[1]);
+            down.push(d3[2]);
+            at += len;
+        }
+        let (k_gu, n_gu, k_dn, n_dn) = (gate[0].k as usize, gate[0].n as usize, down[0].k as usize, down[0].n as usize);
+        let mut gu = gate.clone();
+        gu.extend(up.iter().copied());
+        cases.push((format!("experts gate+up x{} ({k_gu}->{n_gu})", gu.len()), gu, k_gu, n_gu));
+        cases.push((format!("experts down x{} ({k_dn}->{n_dn})", down.len()), down, k_dn, n_dn));
+        // One dense tensor per distinct shape.
+        let mut names: Vec<&String> = self.exl3.keys().collect();
+        names.sort();
+        let mut seen = std::collections::HashSet::new();
+        for nm in names {
+            let lin = &self.exl3[nm];
+            if lin.k % 128 != 0 || lin.n % 128 != 0 || !seen.insert((lin.k, lin.n)) {
+                continue;
+            }
+            let mut d = self.exl3_desc_host[self.exl3_idx[nm]];
+            d.phase = 0;
+            cases.push((format!("dense {nm} ({}->{})", lin.k, lin.n), vec![d], lin.k, lin.n));
+        }
+        println!("{:<70} {:>2} {:>9} {:>9} {:>9} {:>9} {:>7} {:>7} {:>7}  bitwise",
+                 "case", "T", "g11 us", "g12 us", "load us", "dec us", "GB/s", "%load", "%dec");
+        for (name, descs, k, n) in &cases {
+            for t in [1usize, 3] {
+                if *n > 100_000 && t > 1 {
+                    continue;
+                }
+                let count = descs.len();
+                let dd = s.clone_htod(&desc_bytes(descs))?;
+                let tiles_k = k / 16;
+                let xw = count * tiles_k * t * 8;
+                let xh: Vec<u32> = (0..xw).map(|i| 0x2c00_2c00u32 ^ ((i as u32).wrapping_mul(2654435761) & 0x03ff_03ff)).collect();
+                let xb = s.clone_htod(&xh)?;
+                let splits = self.exl3_splits(count, *k, *n);
+                let mut times = [0f64; 4];
+                let mut outs: Vec<Vec<f32>> = vec![];
+                for (ki, (_, f)) in kern.iter().enumerate() {
+                    let mut part = s.alloc_zeros::<f32>(count * t * splits as usize * n)?;
+                    let (ni, ph, ti) = (*n as i32, -1i32, t as i32);
+                    let cfg = LaunchConfig { grid_dim: ((n / 16) as u32, count as u32, splits as u32), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+                    let run = |part: &mut CudaSlice<f32>| -> Result<()> {
+                        let mut b = s.launch_builder(f);
+                        b.arg(&dd).arg(&xb).arg(part).arg(&ni).arg(&splits).arg(&ph).arg(&ti);
+                        unsafe { b.launch(cfg)? };
+                        Ok(())
+                    };
+                    for _ in 0..5 {
+                        run(&mut part)?;
+                    }
+                    let flags = Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT);
+                    let e0 = s.record_event(flags)?;
+                    for _ in 0..reps {
+                        run(&mut part)?;
+                    }
+                    let e1 = s.record_event(flags)?;
+                    s.synchronize()?;
+                    times[ki] = e0.elapsed_ms(&e1)? as f64 * 1e3 / reps as f64;
+                    if ki < 2 {
+                        outs.push(s.clone_dtoh(&part)?);
+                    }
+                }
+                let bytes: f64 = descs.iter().map(|d| (d.k as f64 / 16.0) * (d.n as f64 / 16.0) * d.words as f64 * 2.0).sum();
+                let same = outs[0].iter().zip(&outs[1]).all(|(a, b)| a.to_bits() == b.to_bits());
+                let best = times[0].min(times[1]);
+                println!("{:<70} {:>2} {:>9.1} {:>9.1} {:>9.1} {:>9.1} {:>7.0} {:>6.0}% {:>6.0}%  {}",
+                         name, t, times[0], times[1], times[2], times[3], bytes / best / 1e3, 100.0 * times[2] / best, 100.0 * times[3] / best,
+                         if same { "identical" } else { "DIFFERENT" });
+            }
+        }
+        Ok(())
+    }
+}

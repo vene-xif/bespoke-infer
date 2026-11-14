@@ -246,6 +246,19 @@ enum Cmd {
         ngram: PathBuf,
     },
     /// Run the GPU engine token by token over cases and write logit files (needs `--features cuda`).
+    /// GEMV harness (decode gap): the decode GEMV shapes on real weights in isolation, with memory / decode ceilings.
+    GpuGemvBench {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        ngram: PathBuf,
+        #[arg(long, default_value_t = 200)]
+        reps: usize,
+        #[arg(long, default_value_t = 10)]
+        layer: usize,
+        #[arg(long, default_value_t = 25)]
+        experts: usize,
+    },
     GpuForward {
         #[arg(long)]
         model: PathBuf,
@@ -884,6 +897,15 @@ fn main() -> Result<()> {
                 println!("{err:10.3e}  {name}");
             }
             Ok(())
+        }
+        Cmd::GpuGemvBench { model, ngram, reps, layer, experts } => {
+            use bespoke_model::flashnext::{Config, NgramTable};
+            let ck = bespoke_model::Checkpoint::open(&model)?;
+            let cfg = Config::load(&model)?;
+            let gpu = bespoke_cuda::Gpu::new(0)?;
+            let store = bespoke_cuda::flashnext::ExpertStore::build(&ck, &cfg)?;
+            let mut eng = bespoke_cuda::flashnext::Engine::new(&gpu, &ck, &store, cfg.clone(), NgramTable::open(&ngram)?, 4096, 2usize << 30)?;
+            eng.gemv_bench(reps, layer, experts)
         }
         Cmd::GpuForward { model, ngram, inputs, cases, out, expert_mib, prefill } => gpu_forward(model, ngram, inputs, cases, out, expert_mib, prefill),
         Cmd::Tokenize { model, text } => {
