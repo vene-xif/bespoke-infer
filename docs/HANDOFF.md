@@ -142,7 +142,13 @@ per-expert dequant for the MoE) and serving through the shell (temp config = she
 Strata ~96), prefill 424 t/s at 4k. Unsloth UD-IQ3_XXS: point BESPOKE_GGUF at the shard *directory* (metadata is in
 shard 1); its Q8_0 HC / PLE matrices are dequantized on the CPU at load; 21-case KL running (`sim/g1kl-ud3xxs.log`).
 Scripts: `sim/g1kl.sh` (KL, G= TAG=), `sim/g2.sh` (prefill KL + spec identity), `sim/gs.sh` (shell + speed).
-**Next: speed** — warp-per-row scalar GEMVs and zero-copy expert misses make a verify round 73 ms (EXL3 ~30).
+**Speed (G.S, owner: don't stop before Strata parity; cuda L-129):** unsloth UD-IQ3_XXS served 65.7 t/s at 8k (Strata
+~88–92): gq int8 kernels (BESPOKE_GQ, default on), unique-expert MoE with staged misses + relabel admission (run with
+BESPOKE_ADMIT_STAGED=1, as shell-vene.toml does), CPU tier built but off (BESPOKE_GQ_CPU=0; too slow in the engine).
+Biggest remaining costs per token: miss copies ~5.6 ms, Q6_K dense ~4.9, expert gate/up ~4.5. Next: slot size (one
+oversized layer wastes 18 % of the cache), parallel plan, CPU-tier speed, fusion of the small MoE kernels.
+Tools: `sim/gk.sh` (quick KL + t/s, CASES= EXTRA=), `sim/gp.sh` (nsys of spec-eval), `sim/gs.sh` (shell + served
+points), scratch `unit_check.cu` (unpacker exactness).
 
 **Owner, 2026-11-14 late: VENE GPU released; work the WORKPLAN queue autonomously, VENE only (cherry Phase C / S
 deferred); close finished WORKPLAN boxes as they land; keep HANDOFF current at every step.**

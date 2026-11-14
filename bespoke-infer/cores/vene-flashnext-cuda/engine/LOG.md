@@ -1902,3 +1902,22 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
 - **Unsloth UD-IQ3_XXS** (54.83 GB, same size), 21 cases, decode path: **KL 0.131** (top-1 0.896; 0 non-finite) — better
   than our EXL3 3.18 (0.166 / 0.900) and Strata's GSQ IQ3_S (0.184 / 0.882). Owner (2026-11-14): bring this quant to
   Strata's speed, copying Strata's design where useful; don't stop before parity.
+
+## L-129 · G.S speed, rounds 1–2 (unsloth UD-IQ3_XXS): 34.8 → 65.7 t/s served at 8k (Strata ~88–92)
+- **gq (Strata's MMVQ method, our code):** activations int8 per 32 values (gq_quant), weights unpacked into packed int8
+  + scales, dp4a; dense linears and experts. Round 2: 32-value units (scales / f16 / pointer math once per sub-block),
+  SIMD-in-register unpacking (32-bit loads from 2-aligned blocks, sign bits → byte masks via __vsub4, 8-nibble IQ4
+  codebook by __byte_perm), 16 or 8 lanes per output row. Unpackers bit-exact vs the reference dequant (scratch
+  unit_check.cu on real tensors, all 7 types). KL unchanged within noise (3 cases: 0.093 / 0.212 / 0.165 vs f32 0.093 /
+  0.202 / 0.178).
+- **Experts (Strata's structure):** unique experts per verify window (gq_uniq; each computed once for all its rows),
+  misses staged (gq_plan + moe_stage; relabel admission), copy on the copy stream overlapped with phase 0 + shared.
+- **Measured:** plain decode (sql_code_1025) 28 → 56 t/s; served (seeded ks points) dec8k 28.7 → 15.2 ms per token
+  (65.7 t/s), dec32k 62.6 t/s. Decode-only profile per token: miss copies 5.6 ms, Q6_K dense 4.9 ms (unsloth keeps all
+  dense in Q6_K: 2.8 GB per token, ≥ 3.1 ms at roofline), expert gate/up 4.5, down 1.1, HC ~2, quantize 0.9.
+- **Misses are the biggest cost:** skipping the copies (timing experiment BESPOKE_GQ_NOSTAGE=1) gives 69.8 vs 49 t/s
+  plain; overlap on the copy stream gains nothing measurable. Strata: 88.7 % hits, ~8 % of routed experts on the CPU,
+  only 2.9 % over PCIe (its log) → CPU tier built (bespoke_cpu::gguf: AVX2 + VNNI, 2.4–5.8 ns per 32-value sub-block;
+  gg_cpu.rs handoff; BESPOKE_GQ_CPU=n per layer) — correct (KL), but in the engine ~250–300 µs per expert (cold DRAM
+  reads + contention; 113 µs isolated) > the GPU's layer time → slower (cap 1: 41 t/s, cap 2: 28). Off by default.
+- One layer (IQ4_XS gate) makes slots 2.54 MiB; the rest are ≤ 2.08 MiB (Strata: 8,270 slots vs our ~6,800).
