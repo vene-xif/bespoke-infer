@@ -1,0 +1,338 @@
+//! GGUF weights in the VENE core (WORKPLAN Phase G; tensor map: engine SPEC.md "GGUF weights"). With
+//! `BESPOKE_GGUF=<file or dir>` the main model's weights come from a llama.cpp `qwen4exp` GGUF instead of the EXL3
+//! checkpoint (config, tokenizer, n-gram table and the MTP layer still come from the checkpoint):
+//! - quantized linears (and the BF16 indexer projection) → `GgTensor`, run by the `gguf.cu` GEMVs through `lin`;
+//! - small BF16 / F32 / F16 tensors → the existing `Dense` map under the HF names (norm weights shifted back by −1,
+//!   `ssm_a` = −exp(A_log) mapped back to A_log, GDN V heads un-tiled);
+//! - routed experts → the pinned expert store ([gate rows][up rows][down rows] per expert), run by `gg_moe_*`.
+
+use crate::flashnext::{layer_name, Dense, P};
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use bespoke_model::flashnext::Config;
+use bespoke_sdk_weights::gguf::{GgmlType, Gguf};
+use cudarc::driver::{CudaFunction, CudaModule, CudaSlice, CudaStream};
+use half::{bf16, f16};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+/// `BESPOKE_GGUF`: the GGUF file(s) / directory to load, if set.
+pub fn gguf_paths() -> Option<Vec<PathBuf>> {
+    std::env::var("BESPOKE_GGUF").ok().filter(|s| !s.is_empty()).map(|s| s.split(',').map(PathBuf::from).collect())
+}
+
+pub fn open() -> Result<Option<Gguf>> {
+    let Some(p) = gguf_paths() else { return Ok(None) };
+    let g = Gguf::open(&p)?;
+    ensure!(g.arch() == Some("qwen4exp"), "GGUF architecture {:?}, want qwen4exp", g.arch());
+    Ok(Some(g))
+}
+
+/// Kernel-name suffix of a type the `gguf.cu` kernels implement.
+pub fn suffix(ty: GgmlType) -> Result<&'static str> {
+    use GgmlType::*;
+    Ok(match ty {
+        BF16 => "bf16",
+        Q8_0 => "q8_0",
+        Q2_0 => "q2_0",
+        Q4_K => "q4_k",
+        Q5_K => "q5_k",
+        Q6_K => "q6_k",
+        IQ2_S => "iq2_s",
+        IQ3_XXS => "iq3_xxs",
+        IQ3_S => "iq3_s",
+        IQ4_NL => "iq4_nl",
+        IQ4_XS => "iq4_xs",
+        t => bail!("no GGUF kernels for {t:?}"),
+    })
+}
+
+const TYPES: [GgmlType; 11] = [
+    GgmlType::BF16,
+    GgmlType::Q8_0,
+    GgmlType::Q2_0,
+    GgmlType::Q4_K,
+    GgmlType::Q5_K,
+    GgmlType::Q6_K,
+    GgmlType::IQ2_S,
+    GgmlType::IQ3_XXS,
+    GgmlType::IQ3_S,
+    GgmlType::IQ4_NL,
+    GgmlType::IQ4_XS,
+];
+
+pub struct GgKernels {
+    pub gemv: HashMap<GgmlType, CudaFunction>,
+    pub gu: HashMap<GgmlType, CudaFunction>,
+    pub dn: HashMap<GgmlType, CudaFunction>,
+    pub deq: HashMap<GgmlType, CudaFunction>,
+    pub emb: HashMap<GgmlType, CudaFunction>,
+    pub perm: CudaFunction,
+    pub swiglu: CudaFunction,
+}
+
+impl GgKernels {
+    pub fn load(m: &Arc<CudaModule>) -> Result<GgKernels> {
+        let mut k = GgKernels {
+            gemv: HashMap::new(),
+            gu: HashMap::new(),
+            dn: HashMap::new(),
+            deq: HashMap::new(),
+            emb: HashMap::new(),
+            perm: m.load_function("gg_perm")?,
+            swiglu: m.load_function("gg_swiglu")?,
+        };
+        for t in TYPES {
+            let s = suffix(t)?;
+            k.gemv.insert(t, m.load_function(&format!("gg_gemv_{s}"))?);
+            k.gu.insert(t, m.load_function(&format!("gg_moe_gu_{s}"))?);
+            k.dn.insert(t, m.load_function(&format!("gg_moe_dn_{s}"))?);
+            k.deq.insert(t, m.load_function(&format!("gg_deq_rows_{s}"))?);
+            k.emb.insert(t, m.load_function(&format!("gg_emb_{s}"))?);
+        }
+        Ok(k)
+    }
+}
+
+/// A quantized (or BF16) linear on the device: `n` rows of `k` inputs in its GGUF type.
+pub struct GgTensor {
+    pub data: CudaSlice<u8>,
+    pub ty: GgmlType,
+    pub k: usize,
+    pub n: usize,
+    pub row_bytes: usize,
+    /// The input in the converter's order: x'[i] = x[perm[i]] before the GEMV (GDN out_proj).
+    pub in_perm: Option<CudaSlice<i32>>,
+}
+
+/// Routed experts of one layer in the store: types and byte layout of [gate rows][up rows][down rows].
+#[derive(Clone, Copy, Debug)]
+pub struct GgExpertLayer {
+    pub ty_gu: GgmlType,
+    pub ty_dn: GgmlType,
+    pub gu_row_bytes: usize,
+    pub dn_row_bytes: usize,
+    /// Bytes of the gate (= up) block; up starts at gate_bytes, down at 2 · gate_bytes.
+    pub gate_bytes: usize,
+}
+
+/// Tiled → grouped V-head index map of the converter (`_reorder_v_heads`): tiled position t holds grouped position
+/// perm[t], for nv = nk · nvk heads of hd values.
+pub fn v_tile_perm(nk: usize, nvk: usize, hd: usize) -> Vec<usize> {
+    let mut p = vec![0; nk * nvk * hd];
+    for v in 0..nvk {
+        for k in 0..nk {
+            for d in 0..hd {
+                p[(v * nk + k) * hd + d] = (k * nvk + v) * hd + d;
+            }
+        }
+    }
+    p
+}
+
+/// Rows [base, base + perm.len()) of a row-major byte matrix put back in grouped order: new[base + perm[t]] = old[base + t].
+fn untile_rows(data: &mut [u8], row_bytes: usize, base: usize, perm: &[usize]) {
+    let old = data[base * row_bytes..(base + perm.len()) * row_bytes].to_vec();
+    for (t, &g) in perm.iter().enumerate() {
+        data[(base + g) * row_bytes..(base + g + 1) * row_bytes].copy_from_slice(&old[t * row_bytes..(t + 1) * row_bytes]);
+    }
+}
+
+fn f32s(g: &Gguf, name: &str) -> Result<Vec<f32>> {
+    let t = g.info(name)?;
+    let b = g.bytes(name)?;
+    Ok(match t.ty {
+        GgmlType::F32 => b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect(),
+        GgmlType::F16 => b.chunks_exact(2).map(|c| f16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32()).collect(),
+        GgmlType::BF16 => b.chunks_exact(2).map(|c| bf16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32()).collect(),
+        t => bail!("{name}: {t:?} is not a float tensor"),
+    })
+}
+
+/// f32 → bf16 words; refuses values bf16 can't hold exactly unless `lossy` (all of the model's small tensors are bf16
+/// originally, so a mismatch means a mapping bug).
+fn to_bf16(name: &str, v: &[f32], lossy: bool) -> Result<Vec<u16>> {
+    let mut out = Vec::with_capacity(v.len());
+    for &x in v {
+        let b = bf16::from_f32(x);
+        ensure!(lossy || b.to_f32() == x, "{name}: {x} is not bf16-exact (mapping bug?)");
+        out.push(b.to_bits());
+    }
+    Ok(out)
+}
+
+pub struct GgLoad {
+    pub dense: HashMap<String, Dense>,
+    pub lin: HashMap<String, GgTensor>,
+    /// HF names (and EXL3 prefixes) the GGUF provides: the checkpoint's copies are not uploaded.
+    pub covers: HashSet<String>,
+    /// Embedding table: raw GGUF bytes in pinned, device-mapped memory (device address, type, row bytes).
+    pub emb: (u64, GgmlType, usize),
+}
+
+/// Load every non-expert tensor of the main model (layers 0 .. num_hidden_layers) from the GGUF.
+pub fn load(g: &Gguf, cfg: &Config, s: &Arc<CudaStream>) -> Result<GgLoad> {
+    let mut out = GgLoad { dense: HashMap::new(), lin: HashMap::new(), covers: HashSet::new(), emb: (0, GgmlType::F32, 0) };
+    let (nk, nv, hdv, hdk) = (cfg.linear_num_key_heads, cfg.linear_num_value_heads, cfg.linear_value_head_dim, cfg.linear_key_head_dim);
+    let nvk = nv / nk;
+    // Dense tensor from floats (bf16, shape as the HF tensor).
+    let mut dense_f = |out: &mut GgLoad, hf: &str, v: Vec<f32>, shape: Vec<usize>, shift: f32| -> Result<()> {
+        let v: Vec<f32> = v.iter().map(|x| x - shift).collect();
+        let w = to_bf16(hf, &v, false)?;
+        ensure!(w.len() == shape.iter().product::<usize>(), "{hf}: {} values for shape {shape:?}", w.len());
+        out.dense.insert(hf.to_owned(), Dense { data: s.clone_htod(&w)?, wtype: 1, shape });
+        out.covers.insert(hf.to_owned());
+        Ok(())
+    };
+    // Quantized / BF16 linear (rows optionally un-tiled).
+    let lin = |out: &mut GgLoad, hf: &str, gn: &str, untile: Option<(usize, &[usize])>, in_perm: Option<&[usize]>| -> Result<()> {
+        let t = g.info(gn)?.clone();
+        ensure!(t.dims.len() == 2, "{gn}: dims {:?}", t.dims);
+        suffix(t.ty).with_context(|| gn.to_owned())?;
+        let mut data = g.bytes(gn)?.to_vec();
+        if let Some((base, p)) = untile {
+            untile_rows(&mut data, t.row_bytes(), base, p);
+        }
+        let in_perm = match in_perm {
+            Some(p) => Some(s.clone_htod(&p.iter().map(|&x| x as i32).collect::<Vec<i32>>())?),
+            None => None,
+        };
+        out.lin.insert(hf.to_owned(), GgTensor { data: s.clone_htod(&data)?, ty: t.ty, k: t.dims[0], n: t.dims[1], row_bytes: t.row_bytes(), in_perm });
+        out.covers.insert(format!("{hf}.trellis"));
+        out.covers.insert(hf.to_owned());
+        Ok(())
+    };
+    let pv = v_tile_perm(nk, nvk, hdv);
+    let p1 = v_tile_perm(nk, nvk, 1);
+    let hc_names = [("attn_hyper_connection", "hc_attn"), ("mlp_hyper_connection", "hc_ffn")];
+    for l in 0..cfg.num_hidden_layers {
+        let b = format!("blk.{l}");
+        let hl = layer_name(cfg, l);
+        for (hf, gg) in hc_names {
+            let h = format!("{hl}.{hf}");
+            let n = cfg.hidden_size * cfg.hc_count;
+            dense_f(&mut out, &format!("{h}.hc_norm.weight"), f32s(g, &format!("{b}.{gg}_norm.weight"))?, vec![n], 1.0)?;
+            let dn = f32s(g, &format!("{b}.{gg}_down.weight"))?;
+            dense_f(&mut out, &format!("{h}.input_mix_weight_down.weight"), dn, vec![cfg.hc_lowrank, n], 0.0)?;
+            let up = f32s(g, &format!("{b}.{gg}_up.weight"))?;
+            dense_f(&mut out, &format!("{h}.input_mix_weight_up.weight"), up, vec![n, cfg.hc_lowrank], 0.0)?;
+            let inj = f32s(g, &format!("{b}.{gg}_inject.weight"))?;
+            dense_f(&mut out, &format!("{h}.block_inject_weight.weight"), inj, vec![cfg.hc_count, n], 0.0)?;
+        }
+        // MoE router, shared expert.
+        let m = format!("{hl}.mlp");
+        dense_f(&mut out, &format!("{m}.gate.weight"), f32s(g, &format!("{b}.ffn_gate_inp.weight"))?, vec![cfg.num_experts, cfg.hidden_size], 0.0)?;
+        dense_f(&mut out, &format!("{m}.shared_expert_gate.weight"), f32s(g, &format!("{b}.ffn_gate_inp_shexp.weight"))?, vec![1, cfg.hidden_size], 0.0)?;
+        lin(&mut out, &format!("{m}.shared_expert.gate_proj"), &format!("{b}.ffn_gate_shexp.weight"), None, None)?;
+        lin(&mut out, &format!("{m}.shared_expert.up_proj"), &format!("{b}.ffn_up_shexp.weight"), None, None)?;
+        lin(&mut out, &format!("{m}.shared_expert.down_proj"), &format!("{b}.ffn_down_shexp.weight"), None, None)?;
+        if cfg.layer_types[l] == "full_attention" {
+            let a = format!("{hl}.self_attn");
+            for (hf, gg) in [("q_proj", "attn_q"), ("k_proj", "attn_k"), ("v_proj", "attn_v"), ("o_proj", "attn_output")] {
+                lin(&mut out, &format!("{a}.{hf}"), &format!("{b}.{gg}.weight"), None, None)?;
+            }
+            dense_f(&mut out, &format!("{a}.q_norm.weight"), f32s(g, &format!("{b}.attn_q_norm.weight"))?, vec![cfg.head_dim], 1.0)?;
+            dense_f(&mut out, &format!("{a}.k_norm.weight"), f32s(g, &format!("{b}.attn_k_norm.weight"))?, vec![cfg.head_dim], 1.0)?;
+            let ihd = cfg.indexer_head_dim;
+            dense_f(&mut out, &format!("{a}.indexer.q_layernorm.weight"), f32s(g, &format!("{b}.indexer.q_norm.weight"))?, vec![ihd], 1.0)?;
+            dense_f(&mut out, &format!("{a}.indexer.k_layernorm.weight"), f32s(g, &format!("{b}.indexer.k_norm.weight"))?, vec![ihd], 1.0)?;
+            // index_qk_proj = [q rows; k rows] (the converter split it).
+            let (qi, ki) = (g.info(&format!("{b}.indexer.q_proj.weight"))?.clone(), g.info(&format!("{b}.indexer.k_proj.weight"))?.clone());
+            ensure!(qi.ty == GgmlType::BF16 && ki.ty == GgmlType::BF16 && qi.dims[0] == ki.dims[0], "{b}.indexer projections: {:?} / {:?}", qi.ty, ki.ty);
+            let mut data = g.bytes(&qi.name)?.to_vec();
+            data.extend_from_slice(g.bytes(&ki.name)?);
+            let hf = format!("{a}.indexer.index_qk_proj");
+            out.lin.insert(hf.clone(), GgTensor { data: s.clone_htod(&data)?, ty: GgmlType::BF16, k: qi.dims[0], n: qi.dims[1] + ki.dims[1], row_bytes: qi.row_bytes(), in_perm: None });
+            out.covers.insert(format!("{hf}.trellis"));
+        } else {
+            let a = format!("{hl}.linear_attn");
+            let (qd, kd) = (nk * hdk, nk * hdk);
+            lin(&mut out, &format!("{a}.in_proj_qkv"), &format!("{b}.attn_qkv.weight"), Some((qd + kd, &pv)), None)?;
+            lin(&mut out, &format!("{a}.in_proj_z"), &format!("{b}.attn_gate.weight"), Some((0, &pv)), None)?;
+            lin(&mut out, &format!("{a}.out_proj"), &format!("{b}.ssm_out.weight"), None, Some(&pv))?;
+            let untile_f = |v: Vec<f32>, per: usize, base: usize, p: &[usize]| -> Vec<f32> {
+                let mut o = v.clone();
+                for (t, &gi) in p.iter().enumerate() {
+                    o[(base + gi) * per..(base + gi + 1) * per].copy_from_slice(&v[(base + t) * per..(base + t + 1) * per]);
+                }
+                o
+            };
+            let al = untile_f(f32s(g, &format!("{b}.ssm_alpha.weight"))?, cfg.hidden_size, 0, &p1);
+            dense_f(&mut out, &format!("{a}.in_proj_a.weight"), al, vec![nv, cfg.hidden_size], 0.0)?;
+            let be = untile_f(f32s(g, &format!("{b}.ssm_beta.weight"))?, cfg.hidden_size, 0, &p1);
+            dense_f(&mut out, &format!("{a}.in_proj_b.weight"), be, vec![nv, cfg.hidden_size], 0.0)?;
+            // ssm_a = −exp(A_log) in f32: back to A_log (bf16 originally; checked exact after rounding).
+            let sa = untile_f(f32s(g, &format!("{b}.ssm_a"))?, 1, 0, &p1);
+            let alog: Vec<f32> = sa.iter().map(|&x| bf16::from_f32((-x).ln()).to_f32()).collect();
+            dense_f(&mut out, &format!("{a}.A_log"), alog, vec![nv], 0.0)?;
+            let dt = untile_f(f32s(g, &format!("{b}.ssm_dt.bias"))?, 1, 0, &p1);
+            dense_f(&mut out, &format!("{a}.dt_bias"), dt, vec![nv], 0.0)?;
+            let cv = untile_f(f32s(g, &format!("{b}.ssm_conv1d.weight"))?, cfg.linear_conv_kernel_dim, 2 * nk * hdk, &pv);
+            let ch = 2 * nk * hdk + nv * hdv;
+            dense_f(&mut out, &format!("{a}.conv1d.weight"), cv, vec![ch, 1, cfg.linear_conv_kernel_dim], 0.0)?;
+            dense_f(&mut out, &format!("{a}.norm.weight"), f32s(g, &format!("{b}.ssm_norm.weight"))?, vec![hdv], 0.0)?;
+        }
+        if cfg.ple_layer_ids.contains(&(l + 1)) || g.tensors.contains_key(&format!("{b}.ple_key.weight")) {
+            let p = format!("{hl}.ple");
+            let n = cfg.hidden_size * cfg.hc_count;
+            dense_f(&mut out, &format!("{p}.key_proj.weight"), f32s(g, &format!("{b}.ple_key.weight"))?, vec![n, cfg.hidden_size], 0.0)?;
+            dense_f(&mut out, &format!("{p}.value_proj.weight"), f32s(g, &format!("{b}.ple_value.weight"))?, vec![cfg.hidden_size, cfg.hidden_size], 0.0)?;
+            dense_f(&mut out, &format!("{p}.conv1d.weight"), f32s(g, &format!("{b}.ple_conv1d.weight"))?, vec![n, 1, cfg.ple_conv_kernel_size], 0.0)?;
+            for nm in ["norm_key", "norm_query", "norm_conv"] {
+                dense_f(&mut out, &format!("{p}.{nm}.weight"), f32s(g, &format!("{b}.ple_{nm}.weight"))?, vec![n], 1.0)?;
+            }
+        }
+    }
+    // Final mixer, head, embeddings.
+    let n = cfg.hidden_size * cfg.hc_count;
+    let mx = format!("{P}.hyper_connection_mixer");
+    dense_f(&mut out, &format!("{mx}.hc_norm.weight"), f32s(g, "output_hc_norm.weight")?, vec![n], 1.0)?;
+    dense_f(&mut out, &format!("{mx}.input_mix_weight_down.weight"), f32s(g, "output_hc_down.weight")?, vec![cfg.hc_lowrank, n], 0.0)?;
+    dense_f(&mut out, &format!("{mx}.input_mix_weight_up.weight"), f32s(g, "output_hc_up.weight")?, vec![n, cfg.hc_lowrank], 0.0)?;
+    lin(&mut out, "lm_head", "output.weight", None, None)?;
+    let te = g.info("token_embd.weight")?.clone();
+    suffix(te.ty)?;
+    let bytes = g.bytes("token_embd.weight")?;
+    let mut p: *mut std::ffi::c_void = std::ptr::null_mut();
+    let r = unsafe { cudarc::driver::sys::cuMemHostAlloc(&mut p, bytes.len(), 0x01 | 0x02) };
+    ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "GGUF embedding pin: {r:?}");
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), p as *mut u8, bytes.len()) };
+    let mut d: cudarc::driver::sys::CUdeviceptr = 0;
+    let r = unsafe { cudarc::driver::sys::cuMemHostGetDevicePointer_v2(&mut d, p, 0) };
+    ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "GGUF embedding map: {r:?}");
+    out.emb = (d, te.ty, te.row_bytes());
+    out.covers.insert(format!("{P}.embed_tokens.weight"));
+    Ok(out)
+}
+
+/// The routed experts of layer `l`: types and layout, checked against the config.
+pub fn expert_layer(g: &Gguf, cfg: &Config, l: usize) -> Result<GgExpertLayer> {
+    let b = format!("blk.{l}");
+    let (gt, ut, dt) = (g.info(&format!("{b}.ffn_gate_exps.weight"))?, g.info(&format!("{b}.ffn_up_exps.weight"))?, g.info(&format!("{b}.ffn_down_exps.weight"))?);
+    ensure!(gt.ty == ut.ty, "{b}: gate {:?} vs up {:?}", gt.ty, ut.ty);
+    ensure!(gt.dims == vec![cfg.hidden_size, cfg.moe_intermediate_size, cfg.num_experts], "{b}.ffn_gate_exps dims {:?}", gt.dims);
+    ensure!(dt.dims == vec![cfg.moe_intermediate_size, cfg.hidden_size, cfg.num_experts], "{b}.ffn_down_exps dims {:?}", dt.dims);
+    suffix(gt.ty)?;
+    suffix(dt.ty)?;
+    Ok(GgExpertLayer {
+        ty_gu: gt.ty,
+        ty_dn: dt.ty,
+        gu_row_bytes: gt.row_bytes(),
+        dn_row_bytes: dt.row_bytes(),
+        gate_bytes: gt.row_bytes() * cfg.moe_intermediate_size,
+    })
+}
+
+/// Expert e of layer l: gate, up and down bytes (each `out` rows, contiguous).
+pub fn expert_parts<'g>(g: &'g Gguf, l: usize, e: usize) -> Result<[&'g [u8]; 3]> {
+    let b = format!("blk.{l}");
+    Ok([
+        g.expert_bytes(&format!("{b}.ffn_gate_exps.weight"), e)?,
+        g.expert_bytes(&format!("{b}.ffn_up_exps.weight"), e)?,
+        g.expert_bytes(&format!("{b}.ffn_down_exps.weight"), e)?,
+    ])
+}
+
+pub fn missing(what: &str) -> anyhow::Error {
+    anyhow!("GGUF: {what}")
+}

@@ -66,6 +66,8 @@ pub struct ExpertStore {
     pub(crate) ranges: Vec<Vec<(usize, usize)>>,
     /// Largest expert range (slot size of the VRAM cache).
     pub max_expert_bytes: usize,
+    /// WORKPLAN Phase G: per layer, Some = its experts come from the GGUF ([gate][up][down] rows in the range).
+    pub(crate) gg_layers: Vec<Option<crate::gguf::GgExpertLayer>>,
 }
 
 unsafe impl Send for ExpertStore {}
@@ -103,7 +105,18 @@ impl ExpertStore {
         // Layout pass.
         let mut items = vec![]; // (layer, expert, proj, name)
         let nlx = n_layers_x(ck, cfg);
+        // Phase G: the main layers' experts from the GGUF (BESPOKE_GGUF), the MTP layer's from the checkpoint.
+        let gg = crate::gguf::open()?;
+        let gg_layers: Vec<Option<crate::gguf::GgExpertLayer>> = (0..nlx)
+            .map(|l| match &gg {
+                Some(g) if l < cfg.num_hidden_layers => crate::gguf::expert_layer(g, cfg, l).map(Some),
+                _ => Ok(None),
+            })
+            .collect::<Result<_>>()?;
         for l in 0..nlx {
+            if gg_layers[l].is_some() {
+                continue;
+            }
             let ln = layer_name(cfg, l);
             for e in 0..cfg.num_experts {
                 for (pi, pn) in projs.iter().enumerate() {
@@ -114,6 +127,17 @@ impl ExpertStore {
         let mut offs = vec![];
         let mut total = 0usize;
         let align = |x: usize| x.div_ceil(256) * 256;
+        // GGUF experts first: [gate rows][up rows][down rows] per expert, each expert 256-aligned.
+        let mut gg_offs = vec![vec![0usize; cfg.num_experts]; nlx];
+        for l in 0..nlx {
+            if let Some(gl) = gg_layers[l] {
+                let len = 2 * gl.gate_bytes + gl.dn_row_bytes * cfg.hidden_size;
+                for e in 0..cfg.num_experts {
+                    gg_offs[l][e] = total;
+                    total = align(total + len);
+                }
+            }
+        }
         for (_, _, _, name) in &items {
             let lin = ck.exl3(name)?;
             let t = total;
@@ -153,6 +177,18 @@ impl ExpertStore {
             }
             Ok(())
         })?;
+        if let Some(g) = &gg {
+            let jobs: Vec<(usize, usize)> = (0..nlx).filter(|&l| gg_layers[l].is_some()).flat_map(|l| (0..cfg.num_experts).map(move |e| (l, e))).collect();
+            jobs.par_iter().try_for_each(|&(l, e)| -> Result<()> {
+                let parts = crate::gguf::expert_parts(g, l, e)?;
+                let mut o = base + gg_offs[l][e];
+                for p in parts {
+                    unsafe { std::ptr::copy_nonoverlapping(p.as_ptr(), o as *mut u8, p.len()) };
+                    o += p.len();
+                }
+                Ok(())
+            })?;
+        }
         let mut descs = vec![vec![[Desc::default(); 3]; cfg.num_experts]; nlx];
         for ((l, e, pi, name), &(t, su, sv)) in items.iter().zip(&offs) {
             let lin = ck.exl3(name)?;
@@ -173,16 +209,30 @@ impl ExpertStore {
         }
         let mut ranges = vec![vec![(0usize, 0usize); cfg.num_experts]; nlx];
         let mut max_expert_bytes = 0;
+        let mut item_base = 0usize;
         for l in 0..nlx {
+            if let Some(gl) = gg_layers[l] {
+                let len = 2 * gl.gate_bytes + gl.dn_row_bytes * cfg.hidden_size;
+                for e in 0..cfg.num_experts {
+                    ranges[l][e] = (gg_offs[l][e], len);
+                    max_expert_bytes = max_expert_bytes.max(len);
+                }
+                continue;
+            }
             for e in 0..cfg.num_experts {
-                let i = (l * cfg.num_experts + e) * 3;
+                let i = item_base + e * 3;
                 let start = offs[i].0;
                 let end = if i + 3 < offs.len() { offs[i + 3].0 } else { total };
                 ranges[l][e] = (start, end - start);
                 max_expert_bytes = max_expert_bytes.max(end - start);
             }
+            item_base += cfg.num_experts * 3;
         }
-        Ok(ExpertStore { host: host as *mut u8, dev, bytes: total, descs, ranges, max_expert_bytes })
+        if gg.is_some() {
+            eprintln!("expert store: {} GGUF layers, {:.1} GiB pinned, slot {:.2} MiB", gg_layers.iter().flatten().count(),
+                      total as f64 / (1u64 << 30) as f64, max_expert_bytes as f64 / 1048576.0);
+        }
+        Ok(ExpertStore { host: host as *mut u8, dev, bytes: total, descs, ranges, max_expert_bytes, gg_layers })
     }
 
     pub fn bytes(&self) -> usize {
@@ -192,7 +242,7 @@ impl ExpertStore {
 
 fn admit_staged() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("BESPOKE_ADMIT_STAGED").as_deref() == Ok("1"))
+    *V.get_or_init(|| std::env::var("BESPOKE_ADMIT_STAGED").as_deref() == Ok("1") && crate::gguf::gguf_paths().is_none())
 }
 
 /// BESPOKE_CPU_FRAC=f (cuda LOG L-060): balanced CPU / PCIe split of each layer's misses (the CPU takes
@@ -1330,6 +1380,12 @@ pub struct Engine<'a> {
     /// (BESPOKE_EMB_GPU=0): the host converts and stages the row as before.
     pub(crate) emb_tab: u64,
     pub(crate) emb_bf16: i32,
+    /// WORKPLAN Phase G (BESPOKE_GGUF): GGUF kernels, linears by HF name, embedding (type, row bytes; table in emb_tab),
+    /// per-(layer, expert) store offsets for the expert kernels.
+    pub(crate) gg_k: Option<crate::gguf::GgKernels>,
+    pub(crate) gg_lin: HashMap<String, crate::gguf::GgTensor>,
+    pub(crate) gg_emb: Option<(bespoke_sdk_weights::gguf::GgmlType, usize)>,
+    pub(crate) gg_range: Option<CudaSlice<u64>>,
     mtp_tk_ids: CudaSlice<i32>,
     mtp_tk_vals: CudaSlice<f32>,
     pub(crate) layers: Vec<LayerState>,
@@ -2270,11 +2326,30 @@ impl<'a> Engine<'a> {
         let s = &gpu.stream;
         let mut dense = HashMap::new();
         let mut exl3 = HashMap::new();
+        // Phase G: the main model's non-expert tensors from the GGUF (the checkpoint's copies of them are skipped).
+        let ggl = match crate::gguf::open()? {
+            Some(g) => {
+                let t0 = std::time::Instant::now();
+                let l = crate::gguf::load(&g, &cfg, s)?;
+                eprintln!("gguf: {} linears, {} dense tensors, embedding {:?} ({:.1} s)", l.lin.len(), l.dense.len(), l.emb.1, t0.elapsed().as_secs_f64());
+                Some(l)
+            }
+            None => None,
+        };
+        let gg_covers = |n: &str| ggl.as_ref().is_some_and(|l| l.covers.contains(n));
         // Every non-expert tensor goes to the device once.
         let mut packed = (0usize, 0usize, 0usize, 0usize);
         let mut names: Vec<String> = ck.names().cloned().collect();
         names.sort();
         for name in &names {
+            if gg_covers(name) || name.strip_suffix(".trellis").is_some_and(|p| gg_covers(p)) {
+                continue;
+            }
+            if ggl.is_some() && (name.ends_with(".suh") || name.ends_with(".svh") || name.ends_with(".mul1") || name.ends_with(".mcg"))
+                && gg_covers(&format!("{}.trellis", name.rsplit_once('.').unwrap().0))
+            {
+                continue;
+            }
             if name.contains(".mlp.experts.") || name == &format!("{P}.embed_tokens.weight") || name.contains(".visual.") || (name.starts_with("mtp") && !mtp_enabled(ck, &cfg)) {
                 continue;
             }
@@ -2346,6 +2421,13 @@ impl<'a> Engine<'a> {
             }
             dense.insert(name.clone(), Dense { data: s.clone_htod(&data)?, wtype, shape });
         }
+        let (gg_lin, gg_emb_t) = match ggl {
+            Some(l) => {
+                dense.extend(l.dense);
+                (l.lin, Some(l.emb))
+            }
+            None => (HashMap::new(), None),
+        };
         // D.S.W11 G2: in_proj_a + in_proj_b of each GDN layer concatenated (rows a then b) for one decode / verify GEMV;
         // prefill keeps the separate tensors (unchanged GEMM shapes). BESPOKE_GDN_AB=0: off.
         if std::env::var("BESPOKE_GDN_AB").as_deref() != Ok("0") {
@@ -2581,7 +2663,9 @@ impl<'a> Engine<'a> {
             Ok(p)
         };
         // D.S.W0b: embedding table pinned + device-mapped (1.27 GB host RAM, no VRAM), gathered on the device.
-        let (emb_tab, emb_bf16) = if std::env::var("BESPOKE_EMB_GPU").as_deref() != Ok("0") {
+        let (emb_tab, emb_bf16) = if let Some((d, _, _)) = gg_emb_t {
+            (d, -1)
+        } else if std::env::var("BESPOKE_EMB_GPU").as_deref() != Ok("0") {
             let t = ck.tensor(&format!("{P}.embed_tokens.weight"))?;
             let bf = match t.dtype() {
                 Dtype::BF16 => 1,
@@ -2672,6 +2756,20 @@ impl<'a> Engine<'a> {
             pick_host: pin(8)? as *mut u32,
             emb_tab,
             emb_bf16,
+            gg_k: if gg_emb_t.is_some() {
+                let m = gpu.ctx.load_module(Ptx::from_binary(cubins::GGUF.to_vec()))?;
+                Some(crate::gguf::GgKernels::load(&m)?)
+            } else {
+                None
+            },
+            gg_lin,
+            gg_emb: gg_emb_t.map(|(_, t, rb)| (t, rb)),
+            gg_range: if store.gg_layers.iter().any(|x| x.is_some()) {
+                let offs: Vec<u64> = store.ranges.iter().flat_map(|r| r.iter().map(|&(o, _)| o as u64)).collect();
+                Some(s.clone_htod(&offs)?)
+            } else {
+                None
+            },
             mtp_tk_ids: s.alloc_zeros::<i32>(32)?,
             mtp_tk_vals: s.alloc_zeros::<f32>(32)?,
             prefill_k: Some(crate::prefill::PrefillKernels::load(&gpu.ctx)?),
@@ -3190,6 +3288,9 @@ impl<'a> Engine<'a> {
     }
 
     fn lin(&self, name: &str, x: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
+        if let Some(t) = self.gg_lin.get(name) {
+            return self.gg_apply(t, x, 1);
+        }
         let l = self.exl3.get(name).ok_or_else(|| anyhow!("exl3 {name} not loaded"))?;
         self.exl3_apply(name, l, x)
     }
@@ -3944,6 +4045,9 @@ impl<'a> Engine<'a> {
     /// (D.S.W0b), else the host-staged rows copied in (capturable either way).
     pub(crate) fn emb_stage_into(&self, s: &Arc<cudarc::driver::CudaStream>, prm: u64, out: u64, host: *const f32, rows: usize, hc: usize) -> Result<()> {
         let h = self.cfg.hidden_size;
+        if self.gg_emb.is_some() {
+            return self.gg_emb_into(s, prm, out, rows, hc);
+        }
         if self.emb_tab != 0 {
             let (hi, hci) = (h as i32, hc as i32);
             let mut b = s.launch_builder(&self.k.emb_gather);
@@ -5195,6 +5299,9 @@ impl<'a> Engine<'a> {
     }
 
     fn moe(&mut self, l: usize, x: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
+        if self.store.gg_layers.get(l).is_some_and(|g| g.is_some()) {
+            return self.moe_gg(l, x);
+        }
         let c = self.cfg.clone();
         let p = format!("{}.mlp", layer_name(&c, l));
         let s = self.gpu.stream.clone();
@@ -5843,6 +5950,120 @@ impl<'a> Engine<'a> {
             println!("{line}");
         }
         drop(keep);
+        Ok(())
+    }
+}
+
+/// WORKPLAN Phase G: GGUF weights (BESPOKE_GGUF) — linears, routed experts, embeddings.
+impl<'a> Engine<'a> {
+    /// y = W · x for `rows` rows of a GGUF linear (input permuted first when the tensor asks for it).
+    pub(crate) fn gg_apply(&self, t: &crate::gguf::GgTensor, x: &CudaSlice<f32>, rows: usize) -> Result<CudaSlice<f32>> {
+        let s = &self.gpu.stream;
+        let k = self.gg_k.as_ref().ok_or_else(|| anyhow!("GGUF kernels not loaded"))?;
+        ensure!(rows >= 1 && rows <= 8, "GGUF GEMV: {rows} rows (1..8)");
+        let mut xp_store = None;
+        if let Some(p) = &t.in_perm {
+            let mut xp = tmp::<f32>(s, rows * t.k)?;
+            let (ni, ti) = (t.k as i32, rows as i32);
+            let mut b = s.launch_builder(&k.perm);
+            b.arg(x).arg(p).arg(&ni).arg(&ti).arg(&mut xp);
+            unsafe { b.launch(cfg1(rows * t.k, 256))? };
+            xp_store = Some(xp);
+        }
+        let xin = xp_store.as_ref().unwrap_or(x);
+        let mut y = tmp::<f32>(s, rows * t.n)?;
+        let (rb, ki, ni, xs, ys, ti) = (t.row_bytes as i64, t.k as i32, t.n as i32, t.k as i64, t.n as i64, rows as i32);
+        let mut b = s.launch_builder(&k.gemv[&t.ty]);
+        b.arg(&t.data).arg(&rb).arg(&ki).arg(&ni).arg(xin).arg(&xs).arg(&mut y).arg(&ys).arg(&ti);
+        unsafe { b.launch(grid(t.n.div_ceil(8), 256, 0))? };
+        Ok(y)
+    }
+
+    /// The MoE block of GGUF layer `l` for one row: router → top-k → expert gate/up and down GEMVs (each expert read
+    /// from its cache slot or the pinned store) → shared expert → weighted combine (`moe_combine`).
+    pub(crate) fn moe_gg(&mut self, l: usize, x: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
+        use cudarc::driver::DevicePtr;
+        let c = self.cfg.clone();
+        let p = format!("{}.mlp", layer_name(&c, l));
+        let s = self.gpu.stream.clone();
+        let nr = c.num_experts_per_tok;
+        let (h, inter) = (c.hidden_size, c.moe_intermediate_size);
+        let gl = self.store.gg_layers[l].ok_or_else(|| anyhow!("layer {l}: no GGUF experts"))?;
+        let logits = self.gemv(&format!("{p}.gate.weight"), x)?;
+        let (n, kk) = (c.num_experts as i32, nr as i32);
+        {
+            let mut idx = self.route_idx.slice_mut(l * nr..(l + 1) * nr);
+            let mut wts = self.route_w.slice_mut(l * nr..(l + 1) * nr);
+            let mut b = s.launch_builder(&self.k.route);
+            b.arg(&logits).arg(&n).arg(&kk).arg(&mut idx).arg(&mut wts).arg(&0i32);
+            unsafe { b.launch(grid(1, 512, 0))? };
+        }
+        // Nothing is staged on this path: records -1 (the cache admits by host-to-device copies).
+        {
+            let ptr = self.stage_rec.slice(l * nr..(l + 1) * nr).device_ptr(&s).0;
+            let r = unsafe { cudarc::driver::sys::cuMemsetD32Async(ptr, 0xFFFF_FFFF, nr, s.cu_stream()) };
+            ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "stage_rec reset: {r:?}");
+        }
+        self.mark("moe_route")?;
+        let k = self.gg_k.as_ref().unwrap();
+        let range = self.gg_range.as_ref().unwrap();
+        let mut hbuf = tmp::<f32>(&s, nr * inter)?;
+        let mut yd = tmp::<f32>(&s, (nr + 1) * h)?;
+        let (li, nexp, nri, hi, ii) = (l as i32, c.num_experts as i32, nr as i32, h as i32, inter as i32);
+        let store = self.store.dev;
+        {
+            let idx = self.route_idx.slice(l * nr..(l + 1) * nr);
+            let (gb, rb, xs) = (gl.gate_bytes as i64, gl.gu_row_bytes as i64, 0i64);
+            let mut b = s.launch_builder(&k.gu[&gl.ty_gu]);
+            b.arg(x).arg(&xs).arg(&idx).arg(&self.resid_dev).arg(&self.cache.slot_tab).arg(&store).arg(range).arg(&li).arg(&nexp)
+                .arg(&nri).arg(&gb).arg(&rb).arg(&hi).arg(&ii).arg(&mut hbuf);
+            let cfg = LaunchConfig { grid_dim: (inter.div_ceil(8) as u32, nr as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            unsafe { b.launch(cfg)? };
+        }
+        {
+            let idx = self.route_idx.slice(l * nr..(l + 1) * nr);
+            let (doff, rb) = ((2 * gl.gate_bytes) as i64, gl.dn_row_bytes as i64);
+            let mut ydv = yd.slice_mut(0..nr * h);
+            let mut b = s.launch_builder(&k.dn[&gl.ty_dn]);
+            b.arg(&hbuf).arg(&idx).arg(&self.resid_dev).arg(&self.cache.slot_tab).arg(&store).arg(range).arg(&li).arg(&nexp)
+                .arg(&doff).arg(&rb).arg(&ii).arg(&hi).arg(&mut ydv);
+            let cfg = LaunchConfig { grid_dim: (h.div_ceil(8) as u32, nr as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            unsafe { b.launch(cfg)? };
+        }
+        self.mark("moe_experts")?;
+        // Shared expert (dense GGUF linears), into row nr of yd.
+        let sh = format!("{p}.shared_expert");
+        let (g1, u1) = (self.lin(&format!("{sh}.gate_proj"), x)?, self.lin(&format!("{sh}.up_proj"), x)?);
+        let mut act = tmp::<f32>(&s, g1.len())?;
+        {
+            let ni = g1.len() as i32;
+            let k = self.gg_k.as_ref().unwrap();
+            let mut b = s.launch_builder(&k.swiglu);
+            b.arg(&g1).arg(&u1).arg(&ni).arg(&mut act);
+            unsafe { b.launch(cfg1(g1.len(), 256))? };
+        }
+        let d1 = self.lin(&format!("{sh}.down_proj"), &act)?;
+        s.memcpy_dtod(&d1, &mut yd.slice_mut(nr * h..(nr + 1) * h))?;
+        let g = self.gemv(&format!("{p}.shared_expert_gate.weight"), x)?;
+        let mut out = tmp::<f32>(&s, h)?;
+        {
+            let wts = self.route_w.slice(l * nr..(l + 1) * nr);
+            let mut b = s.launch_builder(&self.k.moe_combine);
+            b.arg(&yd).arg(&wts).arg(&g).arg(&mut out).arg(&nri).arg(&hi);
+            unsafe { b.launch(cfg1(h, 256))? };
+        }
+        self.mark("moe")?;
+        Ok(out)
+    }
+
+    /// Embedding rows from the GGUF table (dequantized on the device; prm[8 r + 7] = token of row r).
+    pub(crate) fn gg_emb_into(&self, s: &Arc<cudarc::driver::CudaStream>, prm: u64, out: u64, rows: usize, hc: usize) -> Result<()> {
+        let (ty, rb) = self.gg_emb.unwrap();
+        let k = self.gg_k.as_ref().unwrap();
+        let (rbi, hi, hci) = (rb as i64, self.cfg.hidden_size as i32, hc as i32);
+        let mut b = s.launch_builder(&k.emb[&ty]);
+        b.arg(&self.emb_tab).arg(&rbi).arg(&prm).arg(&hi).arg(&hci).arg(&out);
+        unsafe { b.launch(grid(rows, 256, 0))? };
         Ok(())
     }
 }

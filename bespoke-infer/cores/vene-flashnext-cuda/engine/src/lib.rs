@@ -7,6 +7,7 @@ use half::f16;
 use std::sync::Arc;
 
 pub mod flashnext;
+pub mod gguf;
 pub mod handoff;
 pub(crate) mod cpu_tier;
 pub mod ckpt;
