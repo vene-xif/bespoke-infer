@@ -1483,3 +1483,5 @@ Entry template:
 - D.6 first check: prefix reuse is the same on both engines (depth sweep cache_n equal). Fresh prompts (cache_n 0):
   Strata 1,896 / 2,311 / 1,711 / 1,984 t/s at 8k / 16k / 32k / 61k vs ours 1,657 / 1,823 / 1,859 / 1,788; Strata's
   first 8k request 925 t/s → L-122's prefill lead was measured against a cold Strata. STATUS corrected.
+- D.7 first read (W1 per request, round a): at equal drafts per round ours costs +4–6 ms (≈ +20 %) more per round than
+  Strata; acceptance close. Node-level profiles of both queued (sim/b11.sh).

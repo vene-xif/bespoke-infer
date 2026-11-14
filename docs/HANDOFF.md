@@ -145,6 +145,8 @@ Status of the D.S queue (all exact; each behind an env switch with the old path 
 - **Running: `sim/b10.sh`** (log `sim/b10-1114.log`, started ~20:25): kd.sh A3 old/new; ks.sh ×2 MTP_TOPK 10/8/6;
   a5b prof / cold / pre; A7 KL (21 cases ×2 paths ×2 arms) + deep64k NLL; nsys at 200k (deep200k) QSA_G off / on;
   page-cache cold / warm ks.sh ×2. Expect ~2 h.
+- **Queued: `sim/b11.sh`** (waits for B10DONE; log `sim/b11-1114.log`): node-level nsys dec8k / dec32k, ours vs Strata
+  (`prof/{bespoke,strata}-d7-1114/`) for the D.7 per-phase gap (W1: +4–6 ms per round at equal drafts).
 
 ## 7. Concrete next plans (in order)
 
