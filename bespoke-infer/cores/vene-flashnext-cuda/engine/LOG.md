@@ -1616,3 +1616,28 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   deep32k @8k, 128 tokens): hc_up_mix_rows 16.5 → 23.1 µs, hc_down_inj_rows 15.7 → 22.5 µs. 81 blocks with ~70 live
   floats per thread: lower occupancy and longer latency outweigh the saved L2 reads. Floor: the weights are ~6.5 MB
   (~7 µs); single-row hc_* take ~10.5 µs. Next: Strata's method (gr_* kernels) before more guessing.
+
+## L-108 · GEMV harness with ceilings; batch_gemv12 (loop-overhead cut) — REJECTED (BESPOKE_GEMV12=1 opt-in)
+- **ncu, steady-state verify (application replay, capture = the speculative loop):** expert gate/up (40,82,1) 62 µs,
+  24.8 MB, issue active 71.5 %; down (160,41,1) 38 µs, issue 69 %; dense ~52 %. SASS of the v11 loop: ~190 instructions
+  per k-tile per lane (8 weights), ~55 of them decode + mma; the rest prefetch-ring register moves, 64-bit address
+  arithmetic, divergence blocks, generic loads.
+- **batch_gemv12:** static prefetch ring, running pointers, uniform tail predicates, __ldg; bit-identical. kd.sh: no
+  gain (37.2–38.3 vs 36.2–38.1 ms per round); nsys: expert gate/up 72.0 vs 68.7 µs. Rejected.
+- **GEMV harness (`gpu-gemv-bench`, docs/recipe/KERNEL-TUNING.md):** real weights (25 experts of layer 10 in VRAM, one
+  dense tensor per shape), T = 1 / 3, bitwise check; ceilings: load-only (same loads, no compute), decode-only (decode
+  + mma from registers, no DRAM), stream (contiguous read of the same bytes). Results (µs, T = 1):
+
+  | shape | gemv11 | load-only | decode-only | stream | % of stream |
+  |---|---|---|---|---|---|
+  | experts gate+up x50 (2560->640) | 78.3 | 61.7 | 46.3 | 37.4 | 48 % |
+  | experts down x25 (640->2560) | 49.2 | 30.4 | 34.0 | 20.2 | 41 % |
+  | dense 2560->10240 | 32.7 | 31.8 | 20.2 | 28.4 | 87 % |
+  | dense 2560->12288 (q_proj) | 44.2 | 44.6 | 25.0 | 33.9 | 77 % |
+  | lm_head 2560->248320 | 886.7 | 565.9 | 457.8 | 540.3 | 64 % |
+  | small 2560->640 / 512 | 5.3–6.0 | 4.3–4.9 | 5.0–5.7 | 2.7–2.9 | ~50 % |
+
+- **Reading:** the expert GEMVs are bound first by the access pattern (load-only 62 µs vs stream 37: each warp fetches
+  one ~96-byte tile then strides a whole tile row), second by decode (46 µs). Dense GEMVs sit at their load-only
+  ceiling. Headroom to the hardware: ~2x on experts, ~1.5x on lm_head; small GEMVs latency-bound. Next: search the
+  work assignment / layout with the load-only bracket (contiguous chunks across concurrent warps), then the decode.
