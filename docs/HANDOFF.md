@@ -132,7 +132,10 @@ Status of the D.S queue (all exact; each behind an env switch with the old path 
 - **Batch 6 (L-123):** seeded same-text A/B → window rule default back to `pmin` (the cost rule is +0.3 ms per token at
   32k, equal at 8k; L-122's win was text noise); post-prompt refill neutral, stays opt-in. Cross-engine rows from L-122
   compared different texts: D.4 must average several seeds per engine.
-- **Next:** install the pmin-default build, then W13 A5 (expert-miss curve after deep prompts), D.4 with several seeds.
+- **pmin-default build installed** (db278fc; serve-only change).
+- **Running:** `sim/b7.sh` (log `sim/b7-1114.log`; W13 A5): `sim/a5.sh` = fresh core per 8k / 32k / 64k prompt (empty
+  prompt-cache dir via a temp config), one seeded 1,400-token sampled reply, `[stage stats]` per 64 rounds; arms base
+  and BESPOKE_PF_REFILL=1. Next: D.4 with several seeds.
 
 ## 7. Concrete next plans (in order)
 
@@ -149,11 +152,11 @@ Status of the D.S queue (all exact; each behind an env switch with the old path 
 
 ## 9. Machine state right now
 
-- **VENE:** GPU idle (b6 finished); Strata inactive. To stop a batch use `scratch/kill_matching.sh`, never
+- **VENE:** GPU in use by `sim/b7.sh` (our shell); Strata inactive. To stop a batch use `scratch/kill_matching.sh`, never
   `pkill -f` / `pgrep -f` with a pattern in your own command line (it killed the agent's shell again on 2026-11-14).
   Untracked, not ours: `bespoke-infer/configs/shell-vene-a8.toml`, `docs/bw1-p1.jsonl`, `target-ab/`;
   `scratch/harness-untracked-1114/` holds the pre-commit copies of the harness docs (identical to 764eb71).
-  Installed binaries: c023b5a.
+  Installed binaries: db278fc.
 - Scripts: `/mnt/barbara/bespoke/sim/` (kd.sh greedy fingerprints + ms/round, arms may set `NGRAM=dir`; ks.sh sampled
   through the shell; q4.sh KL all cases; q8g.sh q8 gates).
 - **cherry:** nothing running.
