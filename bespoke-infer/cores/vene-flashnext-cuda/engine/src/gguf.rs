@@ -17,6 +17,16 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 /// `BESPOKE_GGUF`: the GGUF file(s) / directory to load, if set.
+/// G.S: the expert kernels' row capacity for a call of t rows (kernels/gguf.cu `MQ`).
+pub fn gq_mq(t: usize) -> usize {
+    match t {
+        1 => 1,
+        2 => 2,
+        3 | 4 => 4,
+        _ => 8,
+    }
+}
+
 /// G.S: rows per 256-thread block of the gq kernels (kernels/gguf.cu `gq_lanes`: 16 lanes per row for K >= 2048, else 8).
 pub fn gq_rows_per_block(k: usize) -> usize {
     if k >= 2048 { 16 } else { 32 }
@@ -93,8 +103,9 @@ pub struct GgKernels {
     /// G.S int8-activation (MMVQ-method) GEMVs and the activation quantizer.
     pub gq: HashMap<GgmlType, CudaFunction>,
     pub gq_quant: CudaFunction,
-    pub gq_gu: HashMap<GgmlType, CudaFunction>,
-    pub gq_dn: HashMap<GgmlType, CudaFunction>,
+    /// (type, row capacity 1 / 2 / 4 / 8) → kernel.
+    pub gq_gu: HashMap<(GgmlType, usize), CudaFunction>,
+    pub gq_dn: HashMap<(GgmlType, usize), CudaFunction>,
     pub gq_uniq: CudaFunction,
     pub gq_plan: CudaFunction,
     pub cpu_post: CudaFunction,
@@ -128,8 +139,10 @@ impl GgKernels {
         };
         for t in [GgmlType::Q8_0, GgmlType::Q2_0, GgmlType::Q6_K, GgmlType::IQ2_S, GgmlType::IQ3_XXS, GgmlType::IQ4_NL, GgmlType::IQ4_XS] {
             k.gq.insert(t, m.load_function(&format!("gq_gemv_{}", suffix(t)?))?);
-            k.gq_gu.insert(t, m.load_function(&format!("gq_moe_gu_{}", suffix(t)?))?);
-            k.gq_dn.insert(t, m.load_function(&format!("gq_moe_dn_{}", suffix(t)?))?);
+            for mq in [1usize, 2, 4, 8] {
+                k.gq_gu.insert((t, mq), m.load_function(&format!("gq_moe_gu_{}_{mq}", suffix(t)?))?);
+                k.gq_dn.insert((t, mq), m.load_function(&format!("gq_moe_dn_{}_{mq}", suffix(t)?))?);
+            }
         }
         for t in TYPES {
             let s = suffix(t)?;

@@ -873,7 +873,7 @@ extern "C" __global__ void gq_cpu_gather(volatile int* host, const unsigned* __r
 // hbuf[q][n] = silu(gate_n · x_r) · (up_n · x_r) for every q = r·nr + k routed to unique expert u = blockIdx.y.
 // phase: 0 = experts not being staged (resident or zero-copy), 1 = staged ones (after the copy), 2 = all.
 // hbuf[q][n] = silu(gate_n · x_r) · (up_n · x_r) for every q = r·nr + k routed to unique expert u = blockIdx.y.
-template <int T, int L> __device__ void gq_moe_gu_body(const int* __restrict__ xq, const float* __restrict__ xd, const int* __restrict__ uq,
+template <int T, int L, int MQ> __device__ void gq_moe_gu_body(const int* __restrict__ xq, const float* __restrict__ xd, const int* __restrict__ uq,
                                                        const int* __restrict__ un, const unsigned long long* __restrict__ addr, int nr,
                                                        long gate_bytes, long row_bytes, int K, int N, float* __restrict__ hbuf,
                                                        const int* __restrict__ rec_u, int phase)
@@ -887,10 +887,10 @@ template <int T, int L> __device__ void gq_moe_gu_body(const int* __restrict__ x
     const unsigned char* base = (const unsigned char*) addr[u];
     const unsigned char* grow = base + (size_t) (live ? n : 0) * row_bytes;
     const unsigned char* urow = grow + gate_bytes;
-    int qs[GQ_MAXQ];
+    int qs[MQ];
 #pragma unroll
-    for (int j = 0; j < GQ_MAXQ; ++j) qs[j] = j < cnt ? uq[u * GQ_MAXQ + j] / nr : 0;   // x row of each q
-    float g[GQ_MAXQ] = {0.f}, up[GQ_MAXQ] = {0.f};
+    for (int j = 0; j < MQ; ++j) qs[j] = j < cnt ? uq[u * GQ_MAXQ + j] / nr : 0;   // x row of each q
+    float g[MQ] = {0.f}, up[MQ] = {0.f};
     if (live)
         for (int sb = sl; sb < K / 32; sb += L)
         {
@@ -899,7 +899,7 @@ template <int T, int L> __device__ void gq_moe_gu_body(const int* __restrict__ x
             wunit32<T>(grow, sb, wg, g0, g1);
             wunit32<T>(urow, sb, wu, u0, u1);
 #pragma unroll
-            for (int j = 0; j < GQ_MAXQ; ++j)
+            for (int j = 0; j < MQ; ++j)
             {
                 if (j >= cnt) break;
                 const int* xr = xq + (size_t) qs[j] * (K / 4) + 8 * sb;
@@ -909,24 +909,24 @@ template <int T, int L> __device__ void gq_moe_gu_body(const int* __restrict__ x
             }
         }
 #pragma unroll
-    for (int j = 0; j < GQ_MAXQ; ++j)
+    for (int j = 0; j < MQ; ++j)
     {
         if (j >= cnt) break;
         const float gs = group_sum<L>(g[j]), us = group_sum<L>(up[j]);
         if (live && sl == 0) hbuf[(size_t) uq[u * GQ_MAXQ + j] * N + n] = gs / (1.f + __expf(-gs)) * us;
     }
 }
-template <int T> __device__ void gq_moe_gu_t(const int* __restrict__ xq, const float* __restrict__ xd, const int* __restrict__ uq,
+template <int T, int MQ> __device__ void gq_moe_gu_t(const int* __restrict__ xq, const float* __restrict__ xd, const int* __restrict__ uq,
                                              const int* __restrict__ un, const unsigned long long* __restrict__ addr, int nr,
                                              long gate_bytes, long row_bytes, int K, int N, float* __restrict__ hbuf,
                                              const int* __restrict__ rec_u, int phase)
 {
-    if (gq_lanes(K) == 16) gq_moe_gu_body<T, 16>(xq, xd, uq, un, addr, nr, gate_bytes, row_bytes, K, N, hbuf, rec_u, phase);
-    else gq_moe_gu_body<T, 8>(xq, xd, uq, un, addr, nr, gate_bytes, row_bytes, K, N, hbuf, rec_u, phase);
+    if (gq_lanes(K) == 16) gq_moe_gu_body<T, 16, MQ>(xq, xd, uq, un, addr, nr, gate_bytes, row_bytes, K, N, hbuf, rec_u, phase);
+    else gq_moe_gu_body<T, 8, MQ>(xq, xd, uq, un, addr, nr, gate_bytes, row_bytes, K, N, hbuf, rec_u, phase);
 }
 
 // yd[q][n] = down_n · h_q (h quantized per q row: hq [nq][K/4], hd [nq][K/32]).
-template <int T, int L> __device__ void gq_moe_dn_body(const int* __restrict__ hq, const float* __restrict__ hd, const int* __restrict__ uq,
+template <int T, int L, int MQ> __device__ void gq_moe_dn_body(const int* __restrict__ hq, const float* __restrict__ hd, const int* __restrict__ uq,
                                                        const int* __restrict__ un, const unsigned long long* __restrict__ addr,
                                                        long down_off, long row_bytes, int K, int N, float* __restrict__ yd)
 {
@@ -936,10 +936,10 @@ template <int T, int L> __device__ void gq_moe_dn_body(const int* __restrict__ h
     const int n = blockIdx.x * (256 / L) + threadIdx.x / L, sl = threadIdx.x % L;
     const bool live = n < N;
     const unsigned char* row = (const unsigned char*) addr[u] + down_off + (size_t) (live ? n : 0) * row_bytes;
-    int qs[GQ_MAXQ];
+    int qs[MQ];
 #pragma unroll
-    for (int j = 0; j < GQ_MAXQ; ++j) qs[j] = j < cnt ? uq[u * GQ_MAXQ + j] : 0;
-    float acc[GQ_MAXQ] = {0.f};
+    for (int j = 0; j < MQ; ++j) qs[j] = j < cnt ? uq[u * GQ_MAXQ + j] : 0;
+    float acc[MQ] = {0.f};
     if (live)
         for (int sb = sl; sb < K / 32; sb += L)
         {
@@ -947,37 +947,38 @@ template <int T, int L> __device__ void gq_moe_dn_body(const int* __restrict__ h
             float s0, s1;
             wunit32<T>(row, sb, w, s0, s1);
 #pragma unroll
-            for (int j = 0; j < GQ_MAXQ; ++j)
+            for (int j = 0; j < MQ; ++j)
             {
                 if (j >= cnt) break;
                 dot32(w, hq + (size_t) qs[j] * (K / 4) + 8 * sb, s0, s1, hd[(size_t) qs[j] * (K / 32) + sb], acc[j]);
             }
         }
 #pragma unroll
-    for (int j = 0; j < GQ_MAXQ; ++j)
+    for (int j = 0; j < MQ; ++j)
     {
         if (j >= cnt) break;
         const float v = group_sum<L>(acc[j]);
         if (live && sl == 0) yd[(size_t) qs[j] * N + n] = v;
     }
 }
-template <int T> __device__ void gq_moe_dn_t(const int* __restrict__ hq, const float* __restrict__ hd, const int* __restrict__ uq,
+template <int T, int MQ> __device__ void gq_moe_dn_t(const int* __restrict__ hq, const float* __restrict__ hd, const int* __restrict__ uq,
                                              const int* __restrict__ un, const unsigned long long* __restrict__ addr,
                                              long down_off, long row_bytes, int K, int N, float* __restrict__ yd)
 {
-    if (gq_lanes(K) == 16) gq_moe_dn_body<T, 16>(hq, hd, uq, un, addr, down_off, row_bytes, K, N, yd);
-    else gq_moe_dn_body<T, 8>(hq, hd, uq, un, addr, down_off, row_bytes, K, N, yd);
+    if (gq_lanes(K) == 16) gq_moe_dn_body<T, 16, MQ>(hq, hd, uq, un, addr, down_off, row_bytes, K, N, yd);
+    else gq_moe_dn_body<T, 8, MQ>(hq, hd, uq, un, addr, down_off, row_bytes, K, N, yd);
 }
 
-#define GQ_MOE_KERNELS(NAME, T)                                                                                                   \
-    extern "C" __global__ void gq_moe_gu_##NAME(const int* xq, const float* xd, const int* uq, const int* un,                    \
-                                                const unsigned long long* addr, int nr, long gate_bytes, long row_bytes, int K,  \
-                                                int N, float* hbuf, const int* rec_u, int phase)                                  \
-    { gq_moe_gu_t<T>(xq, xd, uq, un, addr, nr, gate_bytes, row_bytes, K, N, hbuf, rec_u, phase); }                               \
-    extern "C" __global__ void gq_moe_dn_##NAME(const int* hq, const float* hd, const int* uq, const int* un,                    \
-                                                const unsigned long long* addr, long down_off, long row_bytes, int K, int N,     \
-                                                float* yd)                                                                        \
-    { gq_moe_dn_t<T>(hq, hd, uq, un, addr, down_off, row_bytes, K, N, yd); }
+#define GQ_MOE_KERNELS_MQ(NAME, T, MQ)                                                                                            \
+    extern "C" __global__ void __launch_bounds__(256) gq_moe_gu_##NAME##_##MQ(const int* xq, const float* xd, const int* uq,     \
+                                                const int* un, const unsigned long long* addr, int nr, long gate_bytes,         \
+                                                long row_bytes, int K, int N, float* hbuf, const int* rec_u, int phase)         \
+    { gq_moe_gu_t<T, MQ>(xq, xd, uq, un, addr, nr, gate_bytes, row_bytes, K, N, hbuf, rec_u, phase); }                          \
+    extern "C" __global__ void __launch_bounds__(256) gq_moe_dn_##NAME##_##MQ(const int* hq, const float* hd, const int* uq,     \
+                                                const int* un, const unsigned long long* addr, long down_off, long row_bytes,   \
+                                                int K, int N, float* yd)                                                          \
+    { gq_moe_dn_t<T, MQ>(hq, hd, uq, un, addr, down_off, row_bytes, K, N, yd); }
+#define GQ_MOE_KERNELS(NAME, T) GQ_MOE_KERNELS_MQ(NAME, T, 1) GQ_MOE_KERNELS_MQ(NAME, T, 2) GQ_MOE_KERNELS_MQ(NAME, T, 4) GQ_MOE_KERNELS_MQ(NAME, T, 8)
 
 GQ_MOE_KERNELS(q8_0, GT_Q8_0)
 GQ_MOE_KERNELS(q2_0, GT_Q2_0)

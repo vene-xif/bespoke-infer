@@ -6034,8 +6034,8 @@ impl<'a> Engine<'a> {
     /// The MoE block of GGUF layer `l` for one row: router → top-k → expert gate/up and down GEMVs (each expert read
     /// from its cache slot or the pinned store) → shared expert → weighted combine (`moe_combine`).
     pub(crate) fn moe_gg(&mut self, l: usize, x: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
-        if crate::gguf::gq_on() && self.gg_k.as_ref().unwrap().gq_gu.contains_key(&self.store.gg_layers[l].unwrap().ty_gu)
-            && self.gg_k.as_ref().unwrap().gq_dn.contains_key(&self.store.gg_layers[l].unwrap().ty_dn)
+        if crate::gguf::gq_on() && self.gg_k.as_ref().unwrap().gq_gu.contains_key(&(self.store.gg_layers[l].unwrap().ty_gu, 1))
+            && self.gg_k.as_ref().unwrap().gq_dn.contains_key(&(self.store.gg_layers[l].unwrap().ty_dn, 1))
         {
             return self.moe_gq(l, x, 1);
         }
@@ -6122,8 +6122,8 @@ impl<'a> Engine<'a> {
             return self.moe_gg(l, x);
         }
         ensure!(t <= 8, "moe_gg_rows: {t} rows");
-        if crate::gguf::gq_on() && self.gg_k.as_ref().unwrap().gq_gu.contains_key(&self.store.gg_layers[l].unwrap().ty_gu)
-            && self.gg_k.as_ref().unwrap().gq_dn.contains_key(&self.store.gg_layers[l].unwrap().ty_dn)
+        if crate::gguf::gq_on() && self.gg_k.as_ref().unwrap().gq_gu.contains_key(&(self.store.gg_layers[l].unwrap().ty_gu, 1))
+            && self.gg_k.as_ref().unwrap().gq_dn.contains_key(&(self.store.gg_layers[l].unwrap().ty_dn, 1))
         {
             return self.moe_gq(l, x, t);
         }
@@ -6299,7 +6299,7 @@ impl<'a> Engine<'a> {
         let gu = |this: &Self, hbuf: &mut CudaSlice<f32>, phase: i32| -> Result<()> {
             let k = this.gg_k.as_ref().unwrap();
             let (gb, rb) = (gl.gate_bytes as i64, gl.gu_row_bytes as i64);
-            let mut b = s.launch_builder(&k.gq_gu[&gl.ty_gu]);
+            let mut b = s.launch_builder(&k.gq_gu[&(gl.ty_gu, crate::gguf::gq_mq(t))]);
             b.arg(&xq).arg(&xd).arg(&uq).arg(&un).arg(&addr).arg(&nri).arg(&gb).arg(&rb).arg(&hi).arg(&ii).arg(hbuf).arg(&rec_u).arg(&phase);
             unsafe { b.launch(LaunchConfig { grid_dim: (inter.div_ceil(crate::gguf::gq_rows_per_block(h)) as u32, nq as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })? };
             Ok(())
@@ -6326,7 +6326,7 @@ impl<'a> Engine<'a> {
         let mut yd = tmp::<f32>(&s, nq * h)?;
         {
             let (doff, rb) = ((2 * gl.gate_bytes) as i64, gl.dn_row_bytes as i64);
-            let mut b = s.launch_builder(&k.gq_dn[&gl.ty_dn]);
+            let mut b = s.launch_builder(&k.gq_dn[&(gl.ty_dn, crate::gguf::gq_mq(t))]);
             b.arg(&hq).arg(&hd).arg(&uq).arg(&un).arg(&addr).arg(&doff).arg(&rb).arg(&ii).arg(&hi).arg(&mut yd);
             unsafe { b.launch(LaunchConfig { grid_dim: (h.div_ceil(crate::gguf::gq_rows_per_block(inter)) as u32, nq as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })? };
         }
