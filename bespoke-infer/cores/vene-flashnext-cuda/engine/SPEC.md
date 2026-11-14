@@ -52,6 +52,35 @@ Coarse: `Gpu` (context, stream, modules) and, per bundle, a `FlashNext` engine w
 - Prefer launching one kernel over several tables (descriptor tables of count > 1) to launching the same kernel per
   tensor, when the per-tensor arithmetic (splits, tiles, order) stays the same.
 
+## GGUF weights (WORKPLAN Phase G, draft 2026-11-14)
+
+Source of the mapping: llama.cpp `conversion/qwen4exp.py` + `qwen.py` (`_LinearAttentionVReorderBase`,
+`Qwen3NextModel`) — what the GGUF holds relative to the HF checkpoint our EXL3 path reads. Strata's `src/core/layer.cpp`
+consumes the same tensors. GGUF dims are [in, out(, experts)].
+
+| GGUF | HF / ours | transform in the GGUF (undo or honour at load) |
+|---|---|---|
+| `token_embd`, `output` | embed_tokens, lm_head | — (Q6_K) |
+| `blk.N.attn_q/k/v/output`, `attn_q_norm/k_norm` | self_attn.q/k/v/o_proj, q_norm/k_norm | norms +1 |
+| `blk.N.indexer.q_proj` + `k_proj` | indexer.index_qk_proj (split q rows, k rows) | concat back; norms +1 |
+| `blk.N.attn_qkv`, `attn_gate` (GDN layers) | linear_attn.in_proj_qkv, in_proj_z | V heads grouped → tiled (rows) |
+| `blk.N.ssm_alpha/beta` (F32) | in_proj_a / in_proj_b | V heads tiled (rows) |
+| `blk.N.ssm_a` (F32) | A_log | −exp(A_log); V heads tiled |
+| `blk.N.ssm_dt.bias` | dt_bias | V heads tiled |
+| `blk.N.ssm_conv1d` [4, 10240] | conv1d [10240, 1, 4] | squeezed; V channels tiled |
+| `blk.N.ssm_norm` | linear_attn.norm | none (no +1) |
+| `blk.N.ssm_out` | linear_attn.out_proj | **input columns** V-tiled: not undoable in 256-blocks → GDN writes its output in tiled head order (v head j ↔ k head j mod 16) or a gather before out_proj |
+| `blk.N.hc_{attn,ffn}_{up,down,norm,inject}`, `output_hc_*` | hyper-connection params | norms +1 (check per tensor) |
+| `blk.N.ffn_gate_inp` (F32), `ffn_gate_inp_shexp` | mlp.gate, shared_expert_gate | — |
+| `blk.N.ffn_{gate,up}_shexp` (Q6_K), `ffn_down_shexp` (Q8_0) | shared_expert.* | — |
+| `blk.N.ffn_{gate,up,down}_exps` [in, out, 512] | experts.E.* | stacked; slice per expert |
+| `blk.1.ple_{key,value}` (Q8_0), `ple_conv1d`, `ple_norm_*` | ple.* | conv squeezed; norms +1 |
+| `per_layer_token_embd` (shard 4) | ngram_embedding shards | not used: pk12 table |
+| MTP file `blk.48.*`, `blk.48.nextn.{eh_proj,enorm,hnorm,hc_head_*}` | mtp.* | as above |
+
+Load rules: Q8_0 dense → wtype 3 (lossless repack); BF16 → wtype 1; F32 small tensors → f32 buffers where kernels take
+them, else bf16 only if exact; Q6_K / IQ types → new descriptors. Norm weights: kernels compute (1 + w); pass w' − 1.
+
 ## Constraints
 
 - **Memory:** 24 GB VRAM: weights + KV + state + scratch, the rest is expert cache (M0-PLAN §2).
