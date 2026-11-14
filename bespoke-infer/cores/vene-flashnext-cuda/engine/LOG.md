@@ -1852,3 +1852,18 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   `budget / ratio` = 512 blocks, the query's incomplete pool appended as raw tokens ("QSA's forced tail block").
 - Ours (`qsa_select_core`): the same — n = complete blocks, top 512, tail `n·ratio … pos`. Strata / ggml's 2,051-cell
   selection (tail via +1e9, a partial next block) is the deviation, ≤ 3 cells. Verdict: no change; A6 closed.
+
+## L-126 · b10 gate, part 1: A3 exact but slower (stays opt-in); W7 arms crashed → cache bug in duplicate routes, FIXED
+- **A3 `qsa_score_g` (BESPOKE_QSA_G=1)**, kd.sh ×2: fingerprints identical (6dcb66aa… / 70a67ea9…) — exact. ms per round
+  old / new: r1 36.40 / 37.74 (8k), 36.90 / 40.68 (32k); r2 37.84 / 42.37, 40.10 / 48.73 (both arms drifted in r2).
+  Slower, more so with depth: 328 CTAs × 8 warps walk blocks × rows serially, too little parallelism vs the per-row
+  grids. Stays opt-in; the 200k nsys in b10 gives per-kernel times.
+- **W7 BESPOKE_MTP_TOPK=8 / 6**: every request failed. Panic in `ExpertCache::update` (`map.remove(..).unwrap()` on
+  None): `route_cut` fills dropped ranks with the top expert, so one update saw the same key several times, admitted
+  it twice and left a stale `order` entry. Fix (391230d): each (layer, expert) counts once per update — a no-op for
+  normal top-k routing. `BESPOKE_MTP_SKIP` (L-043) substitutes the same way, so its "substitution itself costs time"
+  may have been this bug; W7 and MTP_SKIP re-run in sim/b12.sh.
+- **Baseline drift:** the seeded ks.sh baseline (same text as b6: 233 rounds, 1.67 drafts) ran 16.4 / 17.4–17.7 ms per
+  token vs 12.1 / 12.9–13.0 in b6 (36 vs 26.5 ms per round), while the greedy kd.sh old arm matched earlier (36.4 /
+  36.9). Suspect: the n-gram rows of the generated text — warm in b6 after eight identical seeded runs, evicted since
+  by Strata's D.4 rounds. b10's page-cache section (D.5) tests it.
