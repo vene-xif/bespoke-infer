@@ -123,7 +123,10 @@ with DLDONE). Types: `tools/gguf_types.py`. **G.1 + G.2 done:** reader `sdk/weig
 `gguf.quants.dequantize`, gguf-py at `strata/third_party/llama.cpp/gguf-py`, numpy in strata/.venv). Layout notes:
 GDN qkv / gate = `blk.N.attn_qkv` / `attn_gate`; HC = `hc_{attn,ffn}_{up,down,norm,inject}`; mixer = `output_hc_*`;
 PLE = `blk.1.ple_*`; experts stacked `blk.N.ffn_{gate,up,down}_exps` [in, out, 512]; MTP file = `blk.48.*` + `nextn.*`.
-Next: G.3 loader in the core.
+Download complete (DLDONE): shards 1–3 + `MTP/mtp-Qwen3.8-Flash-Next-Q8_0.gguf`.
+GGUF tensor map with every transform (+1 norms, −exp(A_log), GDN V-head tiling incl. `ssm_out` input columns) is in
+engine SPEC.md "GGUF weights". Next: G.3 loader — G.3a dense (Q8_0 → wtype 3 lossless, BF16 → wtype 1, Q6_K native),
+G.3b expert store from GGUF slices; GDN tiled-order handling decided at G.3a.
 
 **Owner, 2026-11-14 late: VENE GPU released; work the WORKPLAN queue autonomously, VENE only (cherry Phase C / S
 deferred); close finished WORKPLAN boxes as they land; keep HANDOFF current at every step.**
