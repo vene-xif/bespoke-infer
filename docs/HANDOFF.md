@@ -136,7 +136,7 @@ Status of the D.S queue (all exact; each behind an env switch with the old path 
 - **W13 A5 closed (L-124):** post-prompt cache transient is 16 rounds / 0.1–0.3 s per deep prompt → no refill policy.
   The cold start after core load costs ~4 s on the first reply → new item A5b (preload from a hotness profile).
   `BESPOKE_STAGE_STATS=N` = window of N rounds, flushed at prefill, with ms per round.
-- **W13 A3 built, committed locally only (8f462c6, not pushed):** `qsa_score_g` scores all verify rows in one pass over
+- **W13 A3 built, on local branch `a3-qsa` in the cherry working copy (8f462c6, not pushed):** `qsa_score_g` scores all verify rows in one pass over
   the block keys on a fixed 328-CTA grid; bit-identical by construction; needs nvcc build + kd.sh fingerprint gate.
   Held back so the D.4 runs (which rebuild the VENE checkout at every shell start) measure the current defaults.
 - **Running:** `sim/b9.sh` (log `sim/b9-1114.log`): a5b refill arm, then D.4 = `parity_run.sh d4a-1114 bespoke strata`
@@ -146,7 +146,7 @@ Status of the D.S queue (all exact; each behind an env switch with the old path 
 ## 7. Concrete next plans (in order)
 
 1. When b9 ends: `parity_summary.py` over the four D.4 dirs → STATUS table, LOG / WORKLOG; close D.4 or list gaps.
-2. Push 8f462c6, build, kd.sh "old=BESPOKE_QSA_G=0" "new=" (fingerprints identical, ms per round at 8k / 32k), then a
+2. Rebase `a3-qsa` (cherry) onto main, push, build, kd.sh "old=BESPOKE_QSA_G=0" "new=" (fingerprints identical, ms per round at 8k / 32k), then a
    deep (128k) point; flip / close A3.
 3. W13 A5b cache preload at load; A4 (QSA select at 128k–256k, measure first); A6 / A7; A1 on W5 documents.
 4. W3 calibrated a(p) map; W12 X1 leftovers; W7–W9.

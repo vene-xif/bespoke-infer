@@ -529,7 +529,7 @@ W10 M1b / M5 conditional. Together ≈ −3.5 … −5 ms per round (≈ −1.4 
   - [ ] A5b (from L-124) Cold start: the first reply after core load runs ~48 rounds at 2–10× round time (~+4 s). Preload
     the expert cache at load from a decode hotness profile (Strata: `--expert-profile`); gate: first-request ms per
     round vs a warmed core; cache only, exact.
-  - [~] (qsa_score_g built, 8f462c6, BESPOKE_QSA_G=0 off-switch; gate after D.4) A3 Verify QSA scoring in one pass over the block keys for all T rows (`qsa_score_rows`, same per-score
+  - [~] (qsa_score_g built on cherry branch a3-qsa, 8f462c6; BESPOKE_QSA_G=0 off-switch; gate after D.4) A3 Verify QSA scoring in one pass over the block keys for all T rows (`qsa_score_rows`, same per-score
     arithmetic); score grids independent of `kv_cap` (fixed grid, grid-stride over the live block count — today one
     deep request makes every later launch deep-sized). Exact.
   - [ ] A4 QSA select at 128k–256k: measure; if costly, AIR / RadiK-style multi-block first histogram + candidate

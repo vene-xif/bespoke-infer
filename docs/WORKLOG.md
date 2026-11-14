@@ -1449,7 +1449,7 @@ Entry template:
 - A5 (cuda LOG L-124): b7 (fresh core per depth) showed a big first-64-round miss block, but a5b (one warm core)
   shows it was the cold start: post-prompt transient 16 rounds, 0.1–0.3 s per deep prompt → A5 closed, no refill
   policy; new A5b (preload at core load, ~4 s on the first reply).
-- A3: qsa_score_g written (one pass over block keys for all rows, fixed grid), CPU-checked, committed locally (8f462c6),
+- A3: qsa_score_g written (one pass over block keys for all rows, fixed grid), CPU-checked, on cherry branch a3-qsa (8f462c6),
   held back from VENE until D.4 is done; gate = kd.sh fingerprints.
 - parity_run.sh takes STRATA_CFG (a9d8b34). b9 runs D.4: two interleaved W1–W5 + depth-sweep rounds vs Strata at
   256k / int8 KV.
