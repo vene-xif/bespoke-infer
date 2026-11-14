@@ -1899,3 +1899,6 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
     73.5 ms per round, accept 0.71), dec32k 29.8 (33.6 t/s). Prefill 424 t/s at 4k (gpu-forward --prefill).
 - **Speed is the next work:** a verify round costs 73 ms vs ~30 on EXL3: one warp per output row with scalar decode,
   expert misses read zero-copy over PCIe inside the GEMVs, the prefill MoE dequantizes every expert per pass.
+- **Unsloth UD-IQ3_XXS** (54.83 GB, same size), 21 cases, decode path: **KL 0.131** (top-1 0.896; 0 non-finite) — better
+  than our EXL3 3.18 (0.166 / 0.900) and Strata's GSQ IQ3_S (0.184 / 0.882). Owner (2026-11-14): bring this quant to
+  Strata's speed, copying Strata's design where useful; don't stop before parity.

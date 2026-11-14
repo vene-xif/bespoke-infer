@@ -9,7 +9,8 @@
 **Pivot (owner, 2026-11-14 evening): GGUF weights in the VENE core (WORKPLAN Phase G) — now running** (cuda L-128):
 Strata's GSQ-RCO IQ3_S decodes, verifies (speculative == plain, exact), prefills and serves through the shell. KL vs BF16
 on 21 cases 0.184 (our EXL3 3.18 at the same size: 0.166). Speed not yet worked on: 34.8 t/s served at 8k, prefill
-424 t/s at 4k (correctness-first kernels). Unsloth UD-IQ3_XXS (same size) loads too; KL running. EXL3 path unchanged.
+424 t/s at 4k (correctness-first kernels). Unsloth UD-IQ3_XXS (same size): KL 0.131 — best of the three at this size. Owner: bring it to Strata's speed (Phase G
+speed work, in progress). EXL3 path unchanged.
 
 ## Where things stand
 

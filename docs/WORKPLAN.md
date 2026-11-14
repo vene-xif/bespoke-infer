@@ -587,9 +587,14 @@ reference, not a code base (bespoke-infer CLAUDE.md: from-scratch engine).
 - [~] (cuda L-128: decode + verify rows run on the GSQ file, greedy spec == plain exact; correctness-first kernels, 34.8 t/s served at 8k; next: speed — tiled / vectorized GEMVs, staged expert misses, Strata's MMVQ method) G.4 Decode GEMV kernels per format (T = 1..8 rows, expert and dense variants), correctness vs the CPU reference,
   roofline per shape; then the batched expert GEMV in the verify step.
 - [~] (first cut L-128: f16 dequant + dense GEMM for linears, per-expert dequant + GEMM for the MoE; 424 t/s at 4k; real dequant-GEMM kernels next) G.5 Prefill GEMM kernels per format (tensor cores; dequant to f16 tiles).
-- [~] (GSQ: KL 0.184 on 21 cases vs EXL3 3.18 0.166; spec == plain exact; unsloth UD-IQ3_XXS KL running) G.6 Gates: KL vs BF16 on 21 cases (target: well below Strata's IQ3_S 0.1428 on the 9-case set, near or below our
+- [~] (GSQ 0.184, unsloth UD-IQ3_XXS 0.131, EXL3 3.18 0.166 on 21 cases; spec == plain exact) G.6 Gates: KL vs BF16 on 21 cases (target: well below Strata's IQ3_S 0.1428 on the 9-case set, near or below our
   3.18's 0.166 on 21 cases), kd.sh-style greedy fingerprints spec == plain, ms per round vs EXL3 3.18; then D.4 vs
   Strata at the same size.
+- [ ] G.S **Speed to Strata parity on unsloth UD-IQ3_XXS (owner, 2026-11-14 night; don't stop before parity).** Target:
+  Strata's served decode (D.4: W1 96.5 t/s, depth single 77–89, W5 78–84) and prefill (fresh 1,700–2,300 t/s). Order:
+  profile a GGUF verify round; staged expert misses (reuse moe_stage / relabel admission); Strata's GGUF kernel methods
+  (MMVQ-style int8 activations + dp4a, per-type tuned GEMVs); fused / batched expert GEMVs for verify rows; prefill
+  dequant-GEMM kernels; then D.4-style comparison.
 - [ ] G.7 Then: copy Strata's GGUF-side methods directly (its MMVQ-style expert GEMV, its draft layer), GGUF MTP.
 
 ## Phase 3: quant kit (reusable tool) and tiers
