@@ -1087,6 +1087,8 @@ pub struct Engine<'a> {
     pub(crate) logits_m_dev: CudaSlice<f32>,
     pub(crate) hs_m_dev: CudaSlice<f32>,
     pub(crate) graphs_m: HashMap<(usize, usize), cudarc::driver::CudaGraph>,
+    /// Speculation rollback (state restore + GDN / PLE replay) per (rows, kept rows), captured (L-112).
+    pub(crate) graphs_rb: HashMap<(usize, usize), cudarc::driver::CudaGraph>,
     /// Speculation rollback: recurrent state before the last step_multi2 (device copy), that step's per-row GDN
     /// inputs per layer ([qkv | z | a | b] at 8-row capacity) and PLE inputs (hidden rows), its start and length.
     pub(crate) spec_snap: Option<CudaSlice<f32>>,
@@ -1294,6 +1296,7 @@ impl<'a> Engine<'a> {
         s.synchronize()?;
         self.graphs = [None, None];
         self.graphs_m.clear();
+        self.graphs_rb.clear();
         self.graphs_mtp = std::array::from_fn(|_| None);
         eprintln!("[kv] attention KV grown {} -> {} positions", old, new_cap);
         self.kv_cap = new_cap;
@@ -2219,6 +2222,7 @@ impl<'a> Engine<'a> {
             logits_m_dev,
             hs_m_dev,
             graphs_m: HashMap::new(),
+            graphs_rb: HashMap::new(),
             spec_snap: None,
             spec_gdn_in: HashMap::new(),
             spec_ple_hs: None,

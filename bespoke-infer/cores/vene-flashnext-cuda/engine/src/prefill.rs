@@ -928,6 +928,31 @@ impl<'a> Engine<'a> {
         if keep == t {
             return Ok(());
         }
+        // The restore + replay has no position-dependent arguments: one graph per (rows, kept rows) removes ~150 eager
+        // launches and copies per rejected round from the host's clock (L-112). Same kernels in the same order.
+        let graphs_on = self.prof.is_none() && std::env::var("BESPOKE_GRAPH").as_deref() != Ok("0")
+            && std::env::var("BESPOKE_RB_GRAPH").as_deref() != Ok("0");
+        if graphs_on {
+            let s = self.gpu.stream.clone();
+            let key = (t, keep);
+            if !self.graphs_rb.contains_key(&key) {
+                s.begin_capture(cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
+                let r = self.spec_rollback_body(keep);
+                let g = s.end_capture(cudarc::driver::sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH)?;
+                r?;
+                self.graphs_rb.insert(key, g.ok_or_else(|| anyhow!("empty graph"))?);
+            }
+            self.graphs_rb[&key].launch()?;
+        } else {
+            self.spec_rollback_body(keep)?;
+        }
+        self.pos = p0 + keep;
+        self.spec_last = (p0, keep);
+        Ok(())
+    }
+
+    /// spec_rollback's device work: restore the recurrent state, replay the kept rows, copy the last kept hidden state.
+    fn spec_rollback_body(&mut self, keep: usize) -> Result<()> {
         let c = self.cfg.clone();
         let (h, hc) = (c.hidden_size, c.hc_count);
         let row = hc * h;
@@ -978,8 +1003,6 @@ impl<'a> Engine<'a> {
         }
         // The kept rows' last hidden state is the MTP input.
         s.memcpy_dtod(&self.hs_m_dev.slice((keep - 1) * row..keep * row), &mut self.last_hs)?;
-        self.pos = p0 + keep;
-        self.spec_last = (p0, keep);
         Ok(())
     }
 
