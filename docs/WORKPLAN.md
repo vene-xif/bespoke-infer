@@ -447,7 +447,7 @@ drops. Biggest win first (expected ms per output token at 8k; all exact):
     `ple.key_proj` / `value_proj` (65 MB), `linear_attn.in_proj_a/b` (18 MB), `shared_expert_gate` — all verified
     bf16-exact with 5-bit group spread; the W0c packer and `load_w8` decode cover them (check each consumer kernel
     loads through `load_w8`, else add the branch / decode-to-scratch there). ≈ −17 % of ~0.21 GB per forward.
-  - [ ] W0e **HC verify-row kernels at single-row cost** (docs/quant-study/04-hc-rows-kernels.md): `hc_down_inj_rows`
+  - [~] (built 2026-11-14, opt-in BESPOKE_HC_V3=1: split-K down with last-block reduce + 4-stream up-mix, one family for every T; KL + identity + ms gate pending) W0e **HC verify-row kernels at single-row cost** (docs/quant-study/04-hc-rows-kernels.md): `hc_down_inj_rows`
     is L2-bound on activation re-reads (324 blocks × T × 40 KB), `hc_up_mix_rows` latency-bound (streams in sequence);
     rows × split-K tiles with a deterministic last-block reduce, and 4-streams-parallel warps with the activation in
     shared memory; one kernel family for every T (keeps plain-vs-speculative identity; KL-gated vs today). Harness +
@@ -459,11 +459,11 @@ drops. Biggest win first (expected ms per output token at 8k; all exact):
 - [~] (done 2026-11-14: host-gap measurement and parallel n-gram rows, deferred cache update, greedy-draft option, lean draft host path — L-113; open: 4b graph chain) D.S.W1 Cut the per-round fixed cost: host-gap measurement (BESPOKE_HOST_TIME), greedy drafts for sampled
   requests, lean draft chain (4a), graph chain with conditional nodes (4b). −0.6 … −1.2.
 - [ ] D.S.W2 MTP-layer experts resident in VRAM (Strata parity). −0.2 … −0.5.
-- [ ] D.S.W3 Cost-model window rule (cumulative Π p ≥ (c_row + c_draft) / ms per token), after a calibration check.
+- [~] (calibration logging BESPOKE_SPEC_CALIB built; data + rule pending) D.S.W3 Cost-model window rule (cumulative Π p ≥ (c_row + c_draft) / ms per token), after a calibration check.
   −0.3 … −0.8.
 - [ ] D.S.W4 Prompt-lookup on (Strata parity) — A/B on W1–W5.
 - [-] (superseded by D.S.W11 G1) D.S.W5 Cheaper rollback (restore less / per-row GDN state ring). −0.3 … −0.5.
-- [ ] D.S.W6 32k draft head (FR-Spec / VocabTrim). ≈ −0.15.
+- [~] (tools/draft_vocab.py; 40.5k int4 head from Strata's draft_vocab_en.bin built — strata-en40k-q4.bdh; sampled A/B pending) D.S.W6 32k draft head (FR-Spec / VocabTrim). ≈ −0.15.
 - [ ] D.S.W7–W9 Drafter-only expert top-k; fused head GEMV + argmax / priority stream; MTP fine-tune (later).
 Engine review (secondary session, 2026-11-14; sketches, evidence and research in docs/engine-review/, research notes
 `research-2026-11-14.md`). Baseline 39.8–40.5 ms per round at 8k (L-115). All items exact (same per-row arithmetic).
@@ -472,15 +472,15 @@ W10 M1b / M5 conditional. Together ≈ −3.5 … −5 ms per round (≈ −1.4 
 
 - [ ] D.S.W10 **MoE glue in the verify round** (docs/engine-review/01-moe-glue.md). Expected −1.9 … −2.8 ms per round
   with M4.
-  - [ ] M1 Compacted phase 1: `moe_desc_uniq` stages at most P1_MAX unique misses per layer (BESPOKE_P1_MAX, default 8;
+  - [~] (built 1a46b8d, default on, BESPOKE_P1_COMPACT=0 off; batch gate b1gate.sh running) M1 Compacted phase 1: `moe_desc_uniq` stages at most P1_MAX unique misses per layer (BESPOKE_P1_MAX, default 8;
     the rest take the existing zero-copy phase-0 path) and writes a compact slot map; the five phase-1 kernels get
     jmap entry points and launch over 2·P1_MAX tables instead of the full grid (today ~6,500 mostly-exiting blocks per
     rotation). Pre-check: nsys per-kernel `_p1` durations (profiling session). Gate: fingerprints, overflow rate,
     ms per round. −0.8 … −1.2.
-  - [ ] M3 Tail: route / desc kernels write `route_all` / `rec_all` directly (−4 D2D nodes per layer); shared-expert
+  - [~] (built: records straight into route_all / rec_all 07dcca2, router + shared gate one 513-row GEMV; defaults on, gate running) M3 Tail: route / desc kernels write `route_all` / `rec_all` directly (−4 D2D nodes per layer); shared-expert
     gate as row 512 of a 513-row router (f16 concatenation since L-115; one launch fewer per layer; prefill keeps
     today's GEMM shapes via row views). −0.25 … −0.4.
-  - [ ] M4 Admission by relabelling: staging slots are cache slots listed in a device `stage_tab`; admitting a staged
+  - [~] (built: device stage table, relabel in update, staging moved out on chunk release / shrink; default on, BESPOKE_STAGE_RELABEL=0 off; gate running + long-prompt Xid check pending) M4 Admission by relabelling: staging slots are cache slots listed in a device `stage_tab`; admitting a staged
     expert makes its staging slot resident and hands the displaced slot to the staging set — no D2D copy (today 92
     expert copies, 0.72 ms per round on the main stream). Touches the 9 staging-base users (desc / stage kernels,
     admission, prefill chunk staging, DmaPump) and chunk release / elastic shrink (move staging indices out first).
@@ -494,20 +494,20 @@ W10 M1b / M5 conditional. Together ≈ −3.5 … −5 ms per round (≈ −1.4 
     ≥ 2 points of the gap and ≥ 0.5 ms per round predicted.
 - [ ] D.S.W11 **GDN state in the verify round** (docs/engine-review/02-gdn-state.md). Today ≈ 2.0 ms per round of state
   work (gdn_step 1.2, snapshot / restore 0.4, conv and row copies 0.4). Supersedes D.S.W5 and W0f's "Next".
-  - [ ] G1 Verify without state writes + one commit kernel for all 36 layers: `conv4_rows_v` / `gdn_rows_v` keep the
+  - [~] (built d0220c5, opt-in BESPOKE_GDN_COMMIT=1; gate running) G1 Verify without state writes + one commit kernel for all 36 layers: `conv4_rows_v` / `gdn_rows_v` keep the
     state, save per row decay / normalised key / delta / raw qkv rows (~21 MB); `gdn_commit(keep)` replays the kept
     rows element by element with the same two pinned operations (bit-identical state); conv state and PLE history
     shifted from the stored rows; always launched by `spec_rollback` (also keep == t); `gdn_pending` guard on
     snapshots / exports. Drops the 113 MB snapshot buffer. Prereq: W0f gated. Gate: spec == plain identity,
     fingerprints, KL, checkpoint round trip, ms per round. −1.2 … −1.5.
-  - [ ] G2 Same-input projections: `in_proj_qkv` + `in_proj_z` as one count-2 EXL3 launch (both splits 2, gemv16:
+  - [~] (built 88a8d2f / d5cffbd: merged in_proj_ab GEMV, merged qkv / z launch; gate running) G2 Same-input projections: `in_proj_qkv` + `in_proj_z` as one count-2 EXL3 launch (both splits 2, gemv16:
     bit-identical; z read at row stride 10,240); `in_proj_a` + `in_proj_b` as one 96-row dense GEMV (prefill keeps
     two row views). −0.3 … −0.5.
   - [ ] G3 (optional, after G1) Stateless conv fused into `gdn_rows_v`; watch register spills (state in shared memory
     if needed); skip if below run noise. −0.05 … −0.1.
 - [ ] D.S.W12 **Copy nodes in the decode graphs** (docs/engine-review/03-graph-copies.md): 550 D2D copies and 2,350
   kernels per round today; W10 M3 / M4 and W11 G1 remove most copies.
-  - [ ] X1 Rule in engine/SPEC.md (no new D2D nodes in decode / verify graphs; producers write their destinations) +
+  - [~] (rule written in engine/SPEC.md "Graph hygiene"; leftover copies after the re-profile) X1 Rule in engine/SPEC.md (no new D2D nodes in decode / verify graphs; producers write their destinations) +
     leftovers: head writes `logits_dev` / `logits_m_dev` directly, `step_body_multi` works in `hs_m_dev` with the
     embedding rows H2D'd straight into it, `last_hs` handoff. PLE per-row loop left to the PLE review. −0.05 … −0.1.
 - [ ] D.S.W13 **Attention / QSA and decode at depth** (owner: decode drops at depth, Strata's does not;
@@ -515,11 +515,11 @@ W10 M1b / M5 conditional. Together ≈ −3.5 … −5 ms per round (≈ −1.4 
   depth, our draft acceptance falls (W5: 0.77 at 8k → 0.66–0.72 at 32k; Strata flat 0.73–0.78); same-text 8k → 32k
   profile +2.0 ms per round = expert misses +1.46, QSA + KV paging +0.35. Strata's MTP drafter attends densely over its
   last 32,768 cells (`--mtp-window`, no indexer); ours runs QSA. Order: A2.1 + A1.1 → A1.2 → A5 → A3 → A4 → A6 → A7.
-  - [ ] A1 Drafter attention: `gpu-mtp-eval --from N --count M` (teacher-forced acceptance at 4k–64k on long docs);
+  - [~] (tool: gpu-mtp-eval --from N built; measurement pending) A1 Drafter attention: `gpu-mtp-eval --from N --count M` (teacher-forced acceptance at 4k–64k on long docs);
     then BESPOKE_MTP_ATTN = qsa | window:W (Strata: dense over the last W cells; window kernel into the MTP row's
     selection + prm, MTP page pool W + 4·8 + 64 cells) | share (main model's selection; only if window loses). Outputs
     unchanged by construction; gate on acceptance by depth, then W5 tokens per round and t/s.
-  - [ ] A2 Correctness at depth (KL references stop at 4k): NLL by position, prefill and decode paths, 4k–64k (128k /
+  - [~] (tool: gpu-nll built; measurement pending) A2 Correctness at depth (KL references stop at 4k): NLL by position, prefill and decode paths, 4k–64k (128k /
     256k where documents allow), books + code + W5 docs; red flags NLL rising with depth, prefill ≠ decode, steps at
     pass / GDN super-block boundaries; Strata cross-check (prompt logprobs or needles); read `gdnc_*` decay accumulation
     (a llama.cpp GDN decay-clamp bug broke Qwen3-Coder-Next near 80k). Becomes the gate for A3–A7.
