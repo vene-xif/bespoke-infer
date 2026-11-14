@@ -1844,3 +1844,12 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
     post-prompt transient ≈ 16 rounds × 5–20 ms = 0.1–0.3 s per deep prompt (~1 % of a 1,400-token reply).
 - Decision: no post-prompt refill policy (refill-from-history stays opt-in, L-093 / L-123). The cold start is the
   only sizeable cache cost → new item W13 A5b: preload the cache at core load from a decode hotness profile.
+
+## L-125 · W13 A6: QSA selection width — ours matches the reference reading; no change
+- No `modeling_qwen4_exp.py` on cherry / VENE (installed transformers predate qwen4_exp). Reference used: exllamav3
+  (`junkinfer/src/exllamav3/exllamav3/modules/attention_fn/qsa_triton.py`, `dsa_triton.py`), the engine that made the
+  21-case BF16 KL references: scores complete pooled blocks only (bound `(q_pos + 1) // compress_rate`), radix top-k of
+  `budget / ratio` = 512 blocks, the query's incomplete pool appended as raw tokens ("QSA's forced tail block").
+- Ours (`qsa_select_core`): the same — n = complete blocks, top 512, tail `n·ratio … pos`. Strata / ggml's 2,051-cell
+  selection (tail via +1e9, a partial next block) is the deviation, ≤ 3 cells. KL on the 4,097-token cases is at
+  quantization level (L-113 table), consistent with this. Verdict: no change; A6 closed.
