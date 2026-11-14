@@ -394,7 +394,16 @@ head + sampling +0.8, GDN / router / norms +1.3. Owner: do these three in sequen
 - [-] D.2 (rejected, L-107: slower; premise was the categorization bug; rework planned as D.S.W0e) Hyper-connection row kernels near bandwidth (hc_up_mix_rows / hc_down_inj_rows run ~16 µs for ~7 µs of
   weights) + fused neighbours. Gate: identical outputs (or KL equal if the order must change).
 - [-] (superseded by D.S.W10 – W12, 2026-11-14) D.3 Fewer launches + concurrency: fuse norms / routing glue / GDN conv+step; draft head on a side stream.
-- [ ] D.4 Decode test: harness `sim/kd.sh` (greedy, fingerprints, ms per round) + W1 / W2 through the shell vs Strata.
+- [x] (2026-11-14, WORKLOG "D.4": decode 0.79–1.06 of Strata — W1 0.79, depth single 0.82–0.90, W2 / W4 / W5 0.92–1.06;
+  prefill W1 / W2 1.46–1.55, ≥ 16k single prompts 0.76–0.87; our second round 10 % slower — page-cache hypothesis) D.4 Decode test: harness `sim/kd.sh` (greedy, fingerprints, ms per round) + W1 / W2 through the shell vs Strata.
+- [ ] D.5 (from D.4) n-gram table page-cache sensitivity: ks.sh cold (posix_fadvise DONTNEED on ngram-pk12.bin) vs warm
+  (queued in sim/b10.sh); if it explains the 10 %, options: keep the hot rows pinned (frequency subset), async row
+  reads off the critical path, or an fadvise WILLNEED warm-up of the prompt's rows.
+- [ ] D.6 (from D.4) Prefill at ≥ 16k vs Strata (0.76–0.87 in the depth sweep / W5 64k; fresh prompts were +60 % in
+  L-122): first check per request whether Strata reused a cached prefix (prompt_n vs cached tokens in its responses /
+  log) and we didn't; then profile pf16k / pf60k fresh on both.
+- [ ] D.7 (from D.4) Decode W1 (0.79) and depth single prompts (0.82–0.90): per-request ms per round and acceptance vs
+  Strata; W1 draft acceptance 0.76 vs 0.83.
 
 ### Q · q8 KV cache, 256k context, n-gram packing, quant KL (owner, 2026-11-14)
 

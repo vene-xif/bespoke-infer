@@ -136,35 +136,23 @@ Status of the D.S queue (all exact; each behind an env switch with the old path 
 - **W13 A5 closed (L-124):** post-prompt cache transient is 16 rounds / 0.1–0.3 s per deep prompt → no refill policy.
   The cold start after core load costs ~4 s on the first reply → new item A5b (preload from a hotness profile).
   `BESPOKE_STAGE_STATS=N` = window of N rounds, flushed at prefill, with ms per round.
-- **W13 A3 built, on local branch `a3-qsa` in the cherry working copy (8f462c6, not pushed):** `qsa_score_g` scores all verify rows in one pass over
-  the block keys on a fixed 328-CTA grid; bit-identical by construction; needs nvcc build + kd.sh fingerprint gate.
-  Held back so the D.4 runs (which rebuild the VENE checkout at every shell start) measure the current defaults.
-- **W13 A5b built on the same branch (`a3-qsa`, d1282bc):** `BESPOKE_CACHE_PROFILE=<file>` seeds the cache history
-  (scores scaled ≤ 1) and fills all free slots at load; `BESPOKE_CACHE_PROFILE_OUT=<file>` writes the decayed scores
-  after every job (`layer expert score` lines). Gate: make a profile from a W1/W2 run, then cold-start first-reply ms per
-  round with vs without (a5b.sh-style 16-round windows).
-- **W7 built on the same branch (fa5ad36):** `BESPOKE_MTP_TOPK=m` = drafter layer keeps its m highest-weight experts
-  of 10 (route_cut; outputs exact). All branch changes are opt-in now (A3: `BESPOKE_QSA_G=1`, 4ec222d).
-- **W13 A7 probe on the same branch (033cfa3):** `BESPOKE_QSA_F16=1` rounds block keys to fp16 at write (storage stays
-  f32) → KL / NLL gate first; real half-width storage only if neutral. A6 closed (L-125), W12 closed (X1 below noise).
-- **Queued on VENE: `sim/b10.sh`** (waits for B9DONE; log to be started as `sim/b10-1114.log`): build, kd.sh A3
-  old/new fingerprints, ks.sh ×2 MTP_TOPK 10/8/6, A5b profile → cold vs preloaded first reply, A7 KL (21 cases,
-  decode + prefill) + deep64k NLL f32 vs f16 keys, A4 / A3 at depth: kernel-level nsys of greedy spec-eval on the new
-  `deep200k` case (204,800 tokens of the W1 corpus tail, in `sim/deep-cases.json`), QSA_G off / on. **Before starting it:**
-  on cherry `git checkout a3-qsa && git rebase main && git checkout main && git merge --ff-only a3-qsa && git push`,
-  then on VENE `cd sim && setsid nohup bash b10.sh > b10-1114.log 2>&1 < /dev/null &`.
-- **Running:** `sim/b9.sh` (log `sim/b9-1114.log`): a5b refill arm, then D.4 = `parity_run.sh d4a-1114 bespoke strata`
-  and `d4b-1114 strata bespoke` with `STRATA_CFG=parity/wrap/strata-plain.json` (Strata at 256k / int8 KV, no YaRN);
-  results in `/mnt/barbara/bespoke/parity/{bespoke,strata}-d4{a,b}-1114/`, summarize with `parity_summary.py`.
+- **D.4 done (WORKLOG "D.4"):** decode 0.79 (W1) … 1.06 (W4) of Strata, depth single 0.82–0.90; prefill W1 / W2
+  +46–55 %, ≥ 16k single 0.76–0.87. Our round b 10 % slower than round a everywhere → page-cache hypothesis (D.5).
+  New WORKPLAN items D.5 (page cache), D.6 (prefill ≥ 16k; check Strata prefix reuse first), D.7 (W1 / depth decode).
+- **Branch a3-qsa merged into main (108892b), all opt-in:** A3 `BESPOKE_QSA_G=1`, A5b `BESPOKE_CACHE_PROFILE[_OUT]`,
+  W7 `BESPOKE_MTP_TOPK=m`, A7 probe `BESPOKE_QSA_F16=1`. Built on VENE with nvcc (clean).
+- **Running: `sim/b10.sh`** (log `sim/b10-1114.log`, started ~20:25): kd.sh A3 old/new; ks.sh ×2 MTP_TOPK 10/8/6;
+  a5b prof / cold / pre; A7 KL (21 cases ×2 paths ×2 arms) + deep64k NLL; nsys at 200k (deep200k) QSA_G off / on;
+  page-cache cold / warm ks.sh ×2. Expect ~2 h.
 
 ## 7. Concrete next plans (in order)
 
-1. When b9 ends: `parity_summary.py` over the four D.4 dirs → STATUS table, LOG / WORKLOG; close D.4 or list gaps.
-2. Rebase `a3-qsa` (cherry) onto main, push, build, kd.sh "old=BESPOKE_QSA_G=0" "new=" (fingerprints identical, ms per round at 8k / 32k), then a
-   deep (128k) point; flip / close A3.
-3. W13 A5b gate (profile from a serving run, cold first reply with / without); A4 (QSA select at 128k–256k, measure first); A6 / A7; A1 on W5 documents.
-4. W3 calibrated a(p) map; W12 X1 leftovers; W7–W9.
-5. Then Phase 3 (quant kit) / Phase P items that concern VENE; owner's quant decision (STATUS).
+1. Read b10 per section: A3 fingerprints + ms per round (flip default if exact and faster; A3 at 200k from the nsys
+   qsa kernel sums), W7 ms per token / acceptance, A5b first-reply rounds, A7 KL / NLL deltas (if neutral: real f16
+   storage), A4 qsa_select2 cost at 200k, D.5 cold vs warm. LOG L-126+ per item, WORKPLAN boxes, KB entries.
+2. D.6: Strata prefix reuse check in the D.4 request logs, then fresh pf16k / pf60k profiles on both engines.
+3. D.7: W1 / depth-single decode per request vs Strata (acceptance 0.76 vs 0.83 on W1).
+4. W3 calibrated a(p); W10 M5 simulator; then Phase 3 (quant kit) / P items on VENE; owner's quant decision (STATUS).
 
 ## 8. Open items for the owner (also in STATUS)
 
@@ -172,11 +160,11 @@ Status of the D.S queue (all exact; each behind an env switch with the old path 
 
 ## 9. Machine state right now
 
-- **VENE:** GPU in use by `sim/b9.sh` (our shell, then Strata via `ab-parity` systemd user unit); don't start engines. To stop a batch use `scratch/kill_matching.sh`, never
+- **VENE:** GPU in use by `sim/b10.sh` (our engine via the shell and the CLI); Strata inactive. To stop a batch use `scratch/kill_matching.sh`, never
   `pkill -f` / `pgrep -f` with a pattern in your own command line (it killed the agent's shell again on 2026-11-14).
   Untracked, not ours: `bespoke-infer/configs/shell-vene-a8.toml`, `docs/bw1-p1.jsonl`, `target-ab/`;
   `scratch/harness-untracked-1114/` holds the pre-commit copies of the harness docs (identical to 764eb71).
-  Installed binaries: db278fc.
+  Installed binaries: 108892b.
 - Scripts: `/mnt/barbara/bespoke/sim/` (kd.sh greedy fingerprints + ms/round, arms may set `NGRAM=dir`; ks.sh sampled
   through the shell; q4.sh KL all cases; q8g.sh q8 gates).
 - **cherry:** nothing running.

@@ -1461,3 +1461,22 @@ Entry template:
   W11 parent closed. WORKPLAN P.2 no longer mentions the removed Strata bridge.
 - On cherry branch a3-qsa (opt-in, gate in sim/b10.sh after D.4): A3 qsa_score_g, A5b cache profile, W7
   BESPOKE_MTP_TOPK, A7 probe BESPOKE_QSA_F16.
+
+## D.4: full W1–W5 + depth sweep vs Strata at 256k / int8 KV · 2026-11-14 evening
+- `STRATA_CFG=parity/wrap/strata-plain.json bash tools/parity_run.sh d4a-1114 bespoke strata` then `d4b-1114 strata
+  bespoke` (sim/b9.sh); results `/mnt/barbara/bespoke/parity/{bespoke,strata}-d4{a,b}-1114/`, `parity_summary.py`.
+  Ours: default config (3.18, pk12, q8 KV, KV streaming, window rule pmin). Strata 0.1.56, int8 KV, 262,144, no YaRN.
+- Ratios ours / Strata (mean of both rounds per engine; in brackets our round a only):
+  - Decode: W1 0.79 (0.83), W2 0.96 (1.00), W4 1.06 (1.10), W5 32k 0.92 (1.00), W5 64k 0.96 (1.03), depth single
+    8k / 16k / 32k / 60k 0.86 / 0.85 / 0.82 / 0.90 (0.93 / 0.92 / 0.86 / 0.92), depth append 8k 0.91, 32k 1.14.
+  - Prefill: W1 1.55, W2 1.46, W3 4k turn-0 1.31, W5 32k 0.98, W5 64k 0.84, depth single 8k 1.15, 16k 0.76, 32k 0.87,
+    60k 0.81; W3 8k turn-0 0.77; small W3 turns 0.84–0.96 (+64 tokens at 4k 1.37), +2,048 1.20–1.21.
+  - W4: decode 1.06; prefill t/s 0.42 but prompt ms better (p1 433 vs 698) — the two metrics disagree (likely counting
+    cached tokens differently); read prompt ms.
+- **Our round b is ~10 % slower than round a on every row** (decode and prefill). Same expert cache (7,888 vs 7,851
+  slots); engine step mean over ~70 jobs 12.50 → 14.05 ms. After the batch only 9.1 % of ngram-pk12.bin (71.8 GiB)
+  was in the page cache (mincore): round a followed our own runs, round b followed Strata (its model files +
+  40 GiB conversation cache). Hypothesis: n-gram rows from NVMe instead of the page cache. Test queued in sim/b10.sh
+  (ks.sh with the table dropped via posix_fadvise DONTNEED vs warm).
+- Strata's prefill numbers here (16k–60k single 1,950–2,150 t/s) are well above its fresh-prompt prof_points numbers
+  (pf32k 1,175, L-122): check whether the depth sweep / W5 let it reuse cached prefixes that we re-prefill.

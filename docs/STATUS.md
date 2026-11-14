@@ -3,7 +3,7 @@
 > Live state of Bespoke development (DESIGN §9a). This file shows only the current state; history lives in git,
 > `docs/WORKLOG.md` (step by step) and the module LOG.md files. Rewritten 2026-11-14 to match the code.
 
-**Updated:** 2026-11-14 late. **VENE GPU released (owner); working the WORKPLAN queue autonomously on VENE only — cherry
+**Updated:** 2026-11-14 evening (D.4 done). **VENE GPU released (owner); working the WORKPLAN queue autonomously on VENE only — cherry
 (Phase C / S) is deferred by the owner.**
 
 ## Where things stand
@@ -29,9 +29,8 @@ is the bar).
 
 | What | Bespoke | Strata | Source |
 |---|---|---|---|
-| Decode, sampled through the shell, 8k / 32k (256k ctx, 8-bit KV, both engines, same requests, unseeded → texts differ) | 11.3–11.4 / 13.8–14.1 ms per token | 10.8–11.3 / 11.5–12.7 | cuda LOG L-122 |
-| Decode, sampled, seeded (PROF_SEED 1234), default `pmin` window, 8k / 32k | 12.1 / 12.9–13.0 ms per token | (D.4: multi-seed run pending) | cuda LOG L-123 |
-| Prefill, fresh 8k / 32k, same config | 1,880–2,010 / 1,845–1,910 t/s | 1,104 / 1,175 t/s | cuda LOG L-122 |
+| **D.4 full W1–W5 + depth sweep, 256k / 8-bit KV, both rounds averaged (ours / Strata)** | decode W1 75.8 / 96.5 t/s (0.79), W2 0.96, W4 1.06, W5 32k / 64k 0.92 / 0.96, depth single 8k–60k 0.82–0.90; prefill W1 / W2 1.55 / 1.46, W5 64k 0.84, single 16k–60k 0.76–0.87 | see ratio | WORKLOG "D.4" |
+| Decode, sampled, seeded (PROF_SEED 1234), default `pmin` window, 8k / 32k | 12.1 / 12.9–13.0 ms per token | — | cuda LOG L-123 |
 | Decode, greedy speculative 8k / 32k | 68.5 / 68.3 t/s (~40 ms per verify round) | — | sim/kd.sh |
 | Prefill, fresh 32k / 64k (old 512k / fp16 / YaRN config, 2026-11-13) | ahead at 32k; ~0.95 of Strata at 64k | ~1,650 / ~1,950 t/s | WORKLOG N.5d |
 | Last full W1–W5 parity table (2026-11-12, 64k ctx) | decode 0.61–0.79 of Strata; prefill 0.59–1.35 by row | W1 98.7 / 1,261 | WORKLOG N.1 |
@@ -48,30 +47,24 @@ q8 KV costs no measurable KL vs fp16 (decode 0.1650 vs 0.1684; prefill 0.1706 vs
 
 ## The decode gap
 
-At the new config (256k, 8-bit KV) decode looked at parity at 8k and 5–15 % behind at 32k (L-122), but those sampled
-rows compare different texts per engine; the seeded A/B (L-123) showed text alone moves ms per token by ~7 %. D.4 will
-average several seeds per engine. Prefill leads by 60–70 %. Cause: per-round fixed cost — ~2,340 kernels and ~550
-device-to-device copies per verify round (8k profile prof/bespoke-1114dec), not memory bandwidth.
-Planned removals, all exact (WORKPLAN D.S, engine reviews in `docs/engine-review/`): GDN rows gate (W0f), GDN verify
-without state writes + one commit kernel (W11 G1; kernels + engine hooks in 9eb12c6, inert: the prefill.rs wiring is not
-done and the CUDA half has not been compiled yet), MoE glue (W10), copy nodes (W12):
-≈ −3.5…−5 ms per round expected. Decode at depth: our draft acceptance drops with depth, Strata's doesn't (W13:
-drafter attention, correctness past 4k).
+D.4 (2026-11-14, full workloads, 256k / 8-bit KV on both): decode is at 0.79 of Strata on W1, 0.82–0.90 on single deep
+prompts, 0.92–1.06 on W2 / W4 / W5. Prefill leads on W1 / W2 (+46–55 %) but trails on ≥ 16k single prompts (0.76–0.87).
+Our second round ran 10 % slower than the first on every row; the n-gram table's page-cache residency is the suspect
+(9 % resident after Strata's run), test queued (WORKPLAN D.5). Remaining decode work: D.5–D.7, W13 A3 / A4 / A5b,
+W7 (gates running in sim/b10.sh).
 
 Adopted / rejected 2026-11-14: n-gram table packed losslessly (pk12, 78 GB vs 102, identical outputs) adopted;
 dense-weight packing exact but no decode gain → opt-in `BESPOKE_HC_PACK=1` (cuda LOG L-115).
 
 ## Running
 
-VENE: nothing (batch 6 finished, L-123). Landed today, all exact: GDN rows (L-116), merged MoE / GDN glue +
-staging-slot relabelling (L-117), GDN verify without state writes + device embedding gather (L-118) — ~39.6 → ~36.3–37.0
-ms per verify round on the greedy gate text. Window rule: `pmin` stays default (L-123).
+VENE: `sim/b10.sh` — gates for A3 (one-pass QSA scoring), W7 (drafter top-m), A5b (cache preload), A7 probe (f16 block
+keys), A4 measurement at 200k, n-gram page-cache A/B. cherry: nothing of ours.
 
-## Next (WORKPLAN D.S order)
+## Next (WORKPLAN order)
 
-Install the pmin-default build → W13 A5 (expert-miss curve after deep prompts) → D.4 vs Strata with several seeds →
-W13 A3 / A4 / A6 / A7, A1 on W5 documents → W3 calibrated a(p), W12 X1 leftovers, W7–W9 → Phase 3 / P (VENE).
-Cherry waits (owner).
+Read b10 → flip what passes (A3, A5b, W7, A7) → D.5 page cache, D.6 prefill ≥ 16k, D.7 W1 / depth decode → W3
+calibrated window map, W10 M5 → Phase 3 (quant kit) / Phase P on VENE. Cherry waits (owner).
 
 ## Requests to the owner
 
