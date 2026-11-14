@@ -627,33 +627,101 @@ extern "C" __global__ void gq_uniq(const int* __restrict__ idx, int nq, int* __r
     *ucount = U;
 }
 
-// Per unique expert: its address (cache slot, else a claimed staging slot, else zero-copy from the store) and the
-// staging records: rec_u[u] (for moe_stage), rec[q] (for the cache's relabel admission; -1 = not staged).
+// Per unique expert (serially, in order: deterministic): its address — cache slot; else, while `cpu_cap` allows, the
+// CPU tier (rec_u = -2, computed on the host); else a claimed staging slot (rec_u = staging index, rec[q] for the
+// cache's relabel admission); else zero-copy from the store.
 extern "C" __global__ void gq_plan(const int* __restrict__ ue, const int* __restrict__ uq, const int* __restrict__ un, int nq,
                                    const int* __restrict__ resid, const unsigned long long* __restrict__ slot_tab,
                                    const unsigned long long* __restrict__ stage_tab, int* __restrict__ stage_ctr, int n_stage,
                                    unsigned long long store, const unsigned long long* __restrict__ range_off, int l, int n_exp,
-                                   unsigned long long* __restrict__ addr, int* __restrict__ rec_u, int* __restrict__ rec)
+                                   unsigned long long* __restrict__ addr, int* __restrict__ rec_u, int* __restrict__ rec, int cpu_cap)
 {
-    const int u = threadIdx.x;
-    if (u >= nq) return;
-    rec[u] = -1;
-    __syncthreads();
-    const int e = ue[u];
-    rec_u[u] = -1;
-    if (e < 0) return;
-    const int key = l * n_exp + e;
-    const int slot = resid[key];
-    if (slot >= 0) { addr[u] = slot_tab[slot]; return; }
-    const int s = atomicAdd(stage_ctr, 1);
-    if (s < n_stage)
+    if (threadIdx.x != 0) return;
+    for (int q = 0; q < nq; ++q) rec[q] = -1;
+    int ncpu = 0;
+    for (int u = 0; u < nq; ++u)
     {
-        addr[u] = stage_tab[s];
-        rec_u[u] = s;
-        for (int j = 0; j < un[u]; ++j) rec[uq[u * GQ_MAXQ + j]] = s;
+        const int e = ue[u];
+        rec_u[u] = -1;
+        addr[u] = 0;
+        if (e < 0) continue;
+        const int key = l * n_exp + e;
+        const int slot = resid[key];
+        if (slot >= 0) { addr[u] = slot_tab[slot]; continue; }
+        if (ncpu < cpu_cap) { ++ncpu; rec_u[u] = -2; continue; }
+        const int st = *stage_ctr;
+        if (st < n_stage)
+        {
+            *stage_ctr = st + 1;
+            addr[u] = stage_tab[st];
+            rec_u[u] = st;
+            for (int j = 0; j < un[u]; ++j) rec[uq[u * GQ_MAXQ + j]] = st;
+        }
+        else addr[u] = store + range_off[key];
     }
-    else addr[u] = store + range_off[key];
 }
+
+// CPU tier block (ints / floats): [0] post sequence, [16] done sequence, [31] rows t, [32] job count n, [64 + 10 j]
+// job j: [key, count, q0 .. q7]; x at float offset 1024 (t × h), outputs at 1024 + 8 h (row q at q · h).
+#define GQC_X 1024
+extern "C" __global__ void gq_cpu_post(const int* __restrict__ ue, const int* __restrict__ uq, const int* __restrict__ un,
+                                       const int* __restrict__ rec_u, int nq, const float* __restrict__ x, int t, int h, int l,
+                                       int n_exp, volatile int* host, unsigned* __restrict__ seq)
+{
+    __shared__ int ns;
+    if (threadIdx.x == 0)
+    {
+        int n = 0;
+        for (int u = 0; u < nq; ++u)
+            if (rec_u[u] == -2)
+            {
+                host[64 + 10 * n] = l * n_exp + ue[u];
+                host[65 + 10 * n] = un[u];
+                for (int j = 0; j < un[u]; ++j) host[66 + 10 * n + j] = uq[u * GQ_MAXQ + j];
+                ++n;
+            }
+        host[32] = n;
+        host[31] = t;
+        ns = n;
+    }
+    __syncthreads();
+    if (ns == 0) { __threadfence_system(); return; }
+    float4* hx = (float4*) (host + GQC_X);
+    for (int i = threadIdx.x; i < t * h / 4; i += blockDim.x) hx[i] = ((const float4*) x)[i];
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) { const unsigned s2 = *seq + 1; *seq = s2; __threadfence_system(); host[0] = (int) s2; }
+}
+
+// Wait for the CPU's answer to this layer's post, then copy its output rows into yd (row q of each job).
+extern "C" __global__ void gq_cpu_gather(volatile int* host, const unsigned* __restrict__ seq, float* __restrict__ yd, int h)
+{
+    __shared__ int n;
+    if (threadIdx.x == 0)
+    {
+        n = host[32];
+        if (n > 0)
+        {
+            const unsigned s2 = *seq;
+            while ((unsigned) host[16] != s2) { __nanosleep(200); }
+            __threadfence_system();
+        }
+    }
+    __syncthreads();
+    const float4* hy = (const float4*) ((const float*) host + GQC_X + 8 * h);
+    const int h4 = h / 4;
+    for (int jb = 0; jb < n; ++jb)
+    {
+        const int cnt = host[65 + 10 * jb];
+        for (int c = 0; c < cnt; ++c)
+        {
+            const int q = host[66 + 10 * jb + c];
+            for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < h4; i += gridDim.x * blockDim.x)
+                ((float4*) yd)[(size_t) q * h4 + i] = hy[(size_t) q * h4 + i];
+        }
+    }
+}
+
 
 // hbuf[q][n] = silu(gate_n · x_r) · (up_n · x_r) for every q = r·nr + k routed to unique expert u = blockIdx.y.
 // phase: 0 = experts not being staged (resident or zero-copy), 1 = staged ones (after the copy), 2 = all.
@@ -665,6 +733,7 @@ template <int T> __device__ void gq_moe_gu_t(const int* __restrict__ xq, const f
     const int n = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), u = blockIdx.y;
     const int cnt = un[u];
     if (n >= N || cnt == 0) return;
+    if (rec_u[u] == -2) return;   // the CPU tier computes it
     if (phase != 2 && ((rec_u[u] >= 0) != (phase == 1))) return;
     const unsigned char* base = (const unsigned char*) addr[u];
     const unsigned char* grow = base + (size_t) n * row_bytes;
@@ -707,7 +776,7 @@ template <int T> __device__ void gq_moe_dn_t(const int* __restrict__ hq, const f
 {
     const int n = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), u = blockIdx.y;
     const int cnt = un[u];
-    if (n >= N || cnt == 0) return;
+    if (n >= N || cnt == 0 || addr[u] == 0) return;   // addr 0: the CPU tier's
     const unsigned char* row = (const unsigned char*) addr[u] + down_off + (size_t) n * row_bytes;
     int qs[GQ_MAXQ];
 #pragma unroll

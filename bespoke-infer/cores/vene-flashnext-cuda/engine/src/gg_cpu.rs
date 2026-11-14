@@ -1,0 +1,140 @@
+//! GGUF CPU tier (WORKPLAN G.S; Strata's `--pcie-frac` design): up to BESPOKE_GQ_CPU missed experts per layer are
+//! computed on the CPU (bespoke_cpu::gguf, weights read in place from the pinned store) while the GPU runs its own
+//! experts, instead of being copied over PCIe. Handoff as the EXL3 CPU tier (cpu_tier.rs): `gq_cpu_post` publishes the
+//! layer's rows and jobs into mapped host memory and bumps a device sequence; a spinning worker answers; `gq_cpu_gather`
+//! waits for the answer and copies the outputs into place.
+//! Block (i32 / f32 words): [0] post, [16] done, [31] rows t, [32] jobs n, [64 + 10 j] job j = [key, count, q0 .. q7];
+//! x at float 1024 (t × h), outputs at 1024 + 8 h (row q at q · h).
+
+use crate::flashnext::ExpertStore;
+use crate::gguf::GgExpertLayer;
+use anyhow::{ensure, Result};
+use bespoke_cpu::gguf::{GgExp, Job};
+use bespoke_model::flashnext::Config;
+use cudarc::driver::sys;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::Arc;
+
+pub(crate) struct GgCpu {
+    pub(crate) host_dev: u64,
+    pub(crate) seq: cudarc::driver::CudaSlice<u32>,
+    /// Per layer: may its misses go to the CPU (both expert types supported).
+    pub(crate) layer_ok: Vec<bool>,
+    stop: Arc<AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+struct Ptr(*mut i32);
+unsafe impl Send for Ptr {}
+
+fn ty_id(t: bespoke_sdk_weights::gguf::GgmlType) -> u32 {
+    use bespoke_sdk_weights::gguf::GgmlType::*;
+    match t {
+        IQ2_S => 22,
+        IQ3_XXS => 18,
+        IQ4_NL => 20,
+        IQ4_XS => 23,
+        Q2_0 => 42,
+        _ => 0,
+    }
+}
+
+/// BESPOKE_GQ_CPU: misses per layer for the CPU tier (0 = off).
+pub(crate) fn cpu_cap() -> i32 {
+    static V: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("BESPOKE_GQ_CPU").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
+impl GgCpu {
+    pub(crate) fn start(s: &Arc<cudarc::driver::CudaStream>, store: &ExpertStore, cfg: &Config) -> Result<GgCpu> {
+        ensure!(bespoke_cpu::has_avx2() && bespoke_cpu::has_vnni(), "GGUF CPU tier needs AVX2 + AVX-VNNI");
+        let (h, inter, ne, nr) = (cfg.hidden_size, cfg.moe_intermediate_size, cfg.num_experts, cfg.num_experts_per_tok);
+        let words = 1024 + 8 * h + 8 * nr * h + 1024;
+        let mut p: *mut std::ffi::c_void = std::ptr::null_mut();
+        let r = unsafe { sys::cuMemHostAlloc(&mut p, words * 4, sys::CU_MEMHOSTALLOC_DEVICEMAP | sys::CU_MEMHOSTALLOC_PORTABLE) };
+        ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuMemHostAlloc: {r:?}");
+        unsafe { std::ptr::write_bytes(p as *mut u8, 0, words * 4) };
+        let mut d: sys::CUdeviceptr = 0;
+        let r = unsafe { sys::cuMemHostGetDevicePointer_v2(&mut d, p, 0) };
+        ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuMemHostGetDevicePointer: {r:?}");
+        let layers: Vec<Option<GgExpertLayer>> = store.gg_layers.clone();
+        let layer_ok: Vec<bool> = layers
+            .iter()
+            .map(|g| g.is_some_and(|g| bespoke_cpu::gguf::supported(ty_id(g.ty_gu)) && bespoke_cpu::gguf::supported(ty_id(g.ty_dn))))
+            .collect();
+        let ranges: Vec<Vec<(usize, usize)>> = store.ranges.clone();
+        let base = store.host as usize;
+        let threads: usize = std::env::var("BESPOKE_GQ_CPU_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(6);
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker = {
+            let stop = stop.clone();
+            let hp = Ptr(p as *mut i32);
+            std::thread::spawn(move || {
+                let hp = hp;
+                let host = hp.0;
+                let pool = bespoke_cpu::SpinPool::new(threads.max(1));
+                let post = unsafe { &*(host as *const AtomicI32) };
+                let done = unsafe { &*(host.add(16) as *const AtomicI32) };
+                let stats = std::env::var("BESPOKE_CPU_STATS").is_ok();
+                let (mut posts, mut nexp, mut busy) = (0u64, 0u64, 0f64);
+                let mut last = 0i32;
+                while !stop.load(Ordering::Relaxed) {
+                    let v = post.load(Ordering::Acquire);
+                    if v == last {
+                        std::hint::spin_loop();
+                        continue;
+                    }
+                    last = v;
+                    let t0 = std::time::Instant::now();
+                    unsafe {
+                        let t = (std::ptr::read_volatile(host.add(31)) as usize).clamp(1, 8);
+                        let n = std::ptr::read_volatile(host.add(32)) as usize;
+                        let x = std::slice::from_raw_parts(host.add(1024) as *const f32, t * h).to_vec();
+                        let mut jobs = Vec::with_capacity(n);
+                        for j in 0..n {
+                            let key = std::ptr::read_volatile(host.add(64 + 10 * j)) as usize;
+                            let cnt = (std::ptr::read_volatile(host.add(65 + 10 * j)) as usize).min(8);
+                            let qs: Vec<usize> = (0..cnt).map(|c| std::ptr::read_volatile(host.add(66 + 10 * j + c)) as usize).collect();
+                            let (l, e) = (key / ne, key % ne);
+                            let g = layers[l].unwrap();
+                            let ex = GgExp {
+                                base: (base + ranges[l][e].0) as *const u8,
+                                ty_gu: ty_id(g.ty_gu),
+                                ty_dn: ty_id(g.ty_dn),
+                                gu_rb: g.gu_row_bytes,
+                                dn_rb: g.dn_row_bytes,
+                                gate_bytes: g.gate_bytes,
+                            };
+                            jobs.push(Job { e: ex, rows: qs.iter().map(|q| q / nr).collect(), qs });
+                        }
+                        bespoke_cpu::gguf::forward(&pool, &jobs, &x, h, inter, (host.add(1024) as *mut f32).add(8 * h));
+                        if stats {
+                            posts += 1;
+                            nexp += n as u64;
+                            busy += t0.elapsed().as_secs_f64();
+                            if posts % 4096 == 0 {
+                                eprintln!("[gguf cpu tier] {posts} posts, {:.2} experts/post, {:.1} µs/post", nexp as f64 / posts as f64,
+                                          busy * 1e6 / posts as f64);
+                            }
+                        }
+                    }
+                    done.store(v, Ordering::Release);
+                }
+                let _ = ne;
+            })
+        };
+        let seq = s.alloc_zeros::<u32>(1)?;
+        eprintln!("gguf cpu tier: up to {} misses per layer on {threads} threads ({} of {} layers eligible)", cpu_cap(),
+                  layer_ok.iter().filter(|&&b| b).count(), layer_ok.iter().filter(|_| true).count());
+        Ok(GgCpu { host_dev: d, seq, layer_ok, stop, worker: Some(worker) })
+    }
+}
+
+impl Drop for GgCpu {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(w) = self.worker.take() {
+            let _ = w.join();
+        }
+    }
+}

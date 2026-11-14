@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 pub mod flashnext;
 pub mod gguf;
+pub(crate) mod gg_cpu;
 pub mod handoff;
 pub(crate) mod cpu_tier;
 pub mod ckpt;

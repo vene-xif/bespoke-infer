@@ -1389,6 +1389,8 @@ pub struct Engine<'a> {
     pub(crate) gg_range: Option<CudaSlice<u64>>,
     /// moe_gg_rows: the routing weights of the current call (a field so the route launch's borrow ends early).
     pub(crate) gg_wts: Option<CudaSlice<f32>>,
+    /// G.S GGUF CPU tier (BESPOKE_GQ_CPU = misses per layer on the CPU).
+    pub(crate) gg_cpu: Option<crate::gg_cpu::GgCpu>,
     mtp_tk_ids: CudaSlice<i32>,
     mtp_tk_vals: CudaSlice<f32>,
     pub(crate) layers: Vec<LayerState>,
@@ -2778,6 +2780,11 @@ impl<'a> Engine<'a> {
             },
             gg_lin,
             gg_wts: None,
+            gg_cpu: if store.gg_layers.iter().any(|x| x.is_some()) && crate::gguf::gq_on() && crate::gg_cpu::cpu_cap() > 0 {
+                Some(crate::gg_cpu::GgCpu::start(&s, store, &cfg)?)
+            } else {
+                None
+            },
             gg_emb: gg_emb_t.map(|(_, t, rb)| (t, rb)),
             gg_range: if store.gg_layers.iter().any(|x| x.is_some()) {
                 let offs: Vec<u64> = store.ranges.iter().flat_map(|r| r.iter().map(|&(o, _)| o as u64)).collect();
@@ -6237,6 +6244,10 @@ impl<'a> Engine<'a> {
         }
         let mut addr = tmp::<u64>(&s, nq)?;
         let mut rec_u = tmp::<i32>(&s, nq)?;
+        let cpu_cap: i32 = match &self.gg_cpu {
+            Some(c) if c.layer_ok[l] => crate::gg_cpu::cpu_cap(),
+            _ => 0,
+        };
         let store = self.store.dev;
         let (li, nexp, nst) = (l as i32, c.num_experts as i32, self.n_stage as i32);
         {
@@ -6244,12 +6255,22 @@ impl<'a> Engine<'a> {
             let range = self.gg_range.as_ref().unwrap();
             let mut b = s.launch_builder(&k.gq_plan);
             b.arg(&ue).arg(&uq).arg(&un).arg(&nqi).arg(&self.resid_dev).arg(&self.cache.slot_tab).arg(&self.stage_tab_dev)
-                .arg(&mut self.stage_ctr).arg(&nst).arg(&store).arg(range).arg(&li).arg(&nexp).arg(&mut addr).arg(&mut rec_u).arg(&mut rec);
+                .arg(&mut self.stage_ctr).arg(&nst).arg(&store).arg(range).arg(&li).arg(&nexp).arg(&mut addr).arg(&mut rec_u).arg(&mut rec)
+                .arg(&cpu_cap);
             unsafe { b.launch(grid(1, 128, 0))? };
         }
         {
             let (src, mut dst) = (self.rec_all.slice(base + (t - 1) * nr..base + t * nr), self.stage_rec.slice_mut(l * nr..(l + 1) * nr));
             s.memcpy_dtod(&src, &mut dst)?;
+        }
+        // CPU tier: post this layer's rows and CPU jobs now, so the host works while the GPU stages and computes.
+        if cpu_cap > 0 {
+            let c = self.gg_cpu.as_ref().unwrap();
+            let k = self.gg_k.as_ref().unwrap();
+            let (ti, hi2) = (t as i32, h as i32);
+            let mut b = s.launch_builder(&k.cpu_post);
+            b.arg(&ue).arg(&uq).arg(&un).arg(&rec_u).arg(&nqi).arg(x).arg(&ti).arg(&hi2).arg(&li).arg(&nexp).arg(&c.host_dev).arg(&c.seq);
+            unsafe { b.launch(grid(1, 256, 0))? };
         }
         // Misses copied on the copy stream (EXL3 path's overlap): phase 0 (experts not being staged) and the shared
         // expert run meanwhile on the main stream; phase 1 after the copy. BESPOKE_GQ_OVERLAP=0: copy on the main stream.
@@ -6308,6 +6329,14 @@ impl<'a> Engine<'a> {
             let mut b = s.launch_builder(&k.gq_dn[&gl.ty_dn]);
             b.arg(&hq).arg(&hd).arg(&uq).arg(&un).arg(&addr).arg(&doff).arg(&rb).arg(&ii).arg(&hi).arg(&mut yd);
             unsafe { b.launch(LaunchConfig { grid_dim: (h.div_ceil(8) as u32, nq as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })? };
+        }
+        if cpu_cap > 0 {
+            let c = self.gg_cpu.as_ref().unwrap();
+            let k = self.gg_k.as_ref().unwrap();
+            let hi2 = h as i32;
+            let mut b = s.launch_builder(&k.cpu_gather);
+            b.arg(&c.host_dev).arg(&c.seq).arg(&mut yd).arg(&hi2);
+            unsafe { b.launch(grid(8, 256, 0))? };
         }
         self.mark("moe_experts")?;
         let _ = ucount.device_ptr(&s);

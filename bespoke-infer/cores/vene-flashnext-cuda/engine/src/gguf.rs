@@ -92,6 +92,8 @@ pub struct GgKernels {
     pub gq_dn: HashMap<GgmlType, CudaFunction>,
     pub gq_uniq: CudaFunction,
     pub gq_plan: CudaFunction,
+    pub cpu_post: CudaFunction,
+    pub cpu_gather: CudaFunction,
 }
 
 impl GgKernels {
@@ -116,6 +118,8 @@ impl GgKernels {
             gq_dn: HashMap::new(),
             gq_uniq: m.load_function("gq_uniq")?,
             gq_plan: m.load_function("gq_plan")?,
+            cpu_post: m.load_function("gq_cpu_post")?,
+            cpu_gather: m.load_function("gq_cpu_gather")?,
         };
         for t in [GgmlType::Q8_0, GgmlType::Q2_0, GgmlType::Q6_K, GgmlType::IQ2_S, GgmlType::IQ3_XXS, GgmlType::IQ4_NL, GgmlType::IQ4_XS] {
             k.gq.insert(t, m.load_function(&format!("gq_gemv_{}", suffix(t)?))?);
