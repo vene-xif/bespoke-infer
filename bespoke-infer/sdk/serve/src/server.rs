@@ -240,6 +240,8 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
             if spec_sample {
                 let mut drafts = vec![];
                 let mut qs = vec![];
+                // D.S.W3 calibration (BESPOKE_SPEC_CALIB=file): each MTP draft's gate probability (full top-32 estimate).
+                let mut gate_ps: Vec<f32> = vec![];
                 let mut prev = tok;
                 if use_l > 0 {
                     // Lookup drafts are deterministic: q is a point mass, so a draft is accepted with probability p(d).
@@ -263,6 +265,11 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
                         if 1.0 / z < spec_pmin {
                             break;
                         }
+                    }
+                    {
+                        let m = c.iter().map(|x| x.1).fold(f32::NEG_INFINITY, f32::max);
+                        let z: f32 = c.iter().map(|x| (x.1 - m).exp()).sum();
+                        gate_ps.push(1.0 / z);
                     }
                     // BESPOKE_SPEC_DRAFT=greedy (D.S W1.2, Strata's default): the drafter's argmax, q a point mass —
                     // accepted with probability p(d), a rejection drawn from p without d (the residual below): exact.
@@ -332,6 +339,16 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
                     break;
                 }
                 backend.accept(keep)?;
+                if let (Ok(path), false) = (std::env::var("BESPOKE_SPEC_CALIB"), gate_ps.is_empty()) {
+                    // One line per draft: gate probability, draft index, accepted (1 / 0), rows verified, round ms.
+                    use std::io::Write;
+                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+                        let ms = ts.elapsed().as_secs_f64() * 1e3;
+                        for (j, p) in gate_ps.iter().enumerate() {
+                            let _ = writeln!(f, "{p:.5} {j} {} {} {ms:.2}", (j + 1 < keep) as u8, rows.len());
+                        }
+                    }
+                }
                 step_s += ts.elapsed().as_secs_f64();
                 if lookup_on {
                     pol.observe(use_l > 0, rows.len(), accepted - acc0, drafts.len(), lm, ts.elapsed().as_secs_f64() * 1e3);
