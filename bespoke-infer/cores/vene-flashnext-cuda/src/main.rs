@@ -105,6 +105,30 @@ enum Cmd {
         /// Score at most this many positions per case.
         #[arg(long, default_value_t = 512)]
         max: usize,
+        /// Prefill the first `from` tokens, then score (drafter acceptance at depth, WORKPLAN D.S.W13 A1.1).
+        #[arg(long, default_value_t = 0)]
+        from: usize,
+    },
+    /// NLL of the true next token by position (WORKPLAN D.S.W13 A2.1): one prefill pass over a long case, logits at
+    /// every `stride`-th position, mean NLL per `bin` positions; `--decode N` also steps N tokens after the prefill
+    /// at the end and reports their NLL (prefill vs decode path at depth).
+    GpuNll {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        ngram: PathBuf,
+        #[arg(long)]
+        inputs: PathBuf,
+        #[arg(long)]
+        case: String,
+        #[arg(long, default_value_t = 64)]
+        stride: usize,
+        #[arg(long, default_value_t = 4096)]
+        bin: usize,
+        #[arg(long, default_value_t = 0)]
+        max: usize,
+        #[arg(long, default_value_t = 0)]
+        decode: usize,
     },
     /// step_multi vs sequential steps: speed for T = 1..5 and logit agreement (needs `--features cuda`).
     GpuMultiBench {
@@ -365,7 +389,55 @@ fn main() -> Result<()> {
             Ok(())
         }
         Cmd::CudaHandoffProbe { n, iters } => bespoke_cuda::handoff::probe(&bespoke_cuda::Gpu::new(0)?, n, iters),
-        Cmd::GpuMtpEval { model, ngram, inputs, cases, max } => {
+        Cmd::GpuNll { model, ngram, inputs, case, stride, bin, max, decode } => {
+            use bespoke_model::flashnext::{ngram_rows, Config, NgramTable};
+            let ck = bespoke_model::Checkpoint::open(&model)?;
+            let cfg = Config::load(&model)?;
+            let gpu = bespoke_cuda::Gpu::new(0)?;
+            let store = bespoke_cuda::flashnext::ExpertStore::build(&ck, &cfg)?;
+            let inputs = Inputs::open(&inputs)?;
+            let c = inputs.cases.get(&case).ok_or_else(|| anyhow::anyhow!("case {case} not in inputs"))?;
+            let n = if max > 0 { c.token_ids.len().min(max) } else { c.token_ids.len() };
+            let toks = &c.token_ids[..n];
+            let ctx = n + decode + 16;
+            let mut eng = bespoke_cuda::flashnext::Engine::new(&gpu, &ck, &store, cfg.clone(), NgramTable::open(&ngram)?, ctx, usize::MAX)?;
+            let rows = ngram_rows(&cfg, &eng.ngram, toks);
+            let nll = |l: &[f32], t: u32| -> f64 {
+                let m = l.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b)) as f64;
+                let z: f64 = l.iter().map(|&v| (v as f64 - m).exp()).sum();
+                m + z.ln() - l[t as usize] as f64
+            };
+            // Prefill path: the first n - decode tokens in one prefill, logits at every stride-th position.
+            let np = n - decode;
+            let want: Vec<usize> = (0..np - 1).step_by(stride.max(1)).collect();
+            let t0 = std::time::Instant::now();
+            let lg = eng.prefill_at(&toks[..np], &rows[..np], &want)?;
+            eprintln!("prefill {np} tokens in {:.1} s", t0.elapsed().as_secs_f64());
+            let nb = (np + bin - 1) / bin;
+            let (mut sum, mut cnt) = (vec![0f64; nb], vec![0usize; nb]);
+            for (k, &p) in want.iter().enumerate() {
+                let v = nll(&lg[k], toks[p + 1]);
+                sum[p / bin] += v;
+                cnt[p / bin] += 1;
+            }
+            println!("case {case}: prefill path, mean NLL of the next token per {bin}-position bin (stride {stride})");
+            for b in 0..nb {
+                if cnt[b] > 0 {
+                    println!("  {:>7}..{:<7} n {:>4}  nll {:.4}", b * bin, ((b + 1) * bin).min(np), cnt[b], sum[b] / cnt[b] as f64);
+                }
+            }
+            if decode > 0 {
+                // Decode path at depth: step the next tokens one by one after the prefill.
+                let mut s = 0f64;
+                for p in np - 1..n - 1 {
+                    let l = eng.step(toks[p], &rows[p])?;
+                    s += nll(&l, toks[p + 1]);
+                }
+                println!("  decode path, positions {}..{}: mean NLL {:.4} ({} tokens)", np - 1, n - 1, s / decode as f64, decode);
+            }
+            Ok(())
+        }
+        Cmd::GpuMtpEval { model, ngram, inputs, cases, max, from } => {
             use bespoke_model::flashnext::{ngram_rows, Config, NgramTable};
             let ck = bespoke_model::Checkpoint::open(&model)?;
             let cfg = Config::load(&model)?;
@@ -381,11 +453,16 @@ fn main() -> Result<()> {
                 eng.reset()?;
                 let toks = &case.token_ids;
                 let rows = ngram_rows(&cfg, &eng.ngram, toks);
-                let n = toks.len().min(max + 2);
+                let n = toks.len().min(from + max + 2);
+                ensure!(from + 2 < n, "case {id}: {} tokens, --from {from}", toks.len());
+                if from > 0 {
+                    // Depth (A1.1): the prefix through the batched prefill; the MTP layer's KV of the prefix comes with it.
+                    eng.prefill(&toks[..from], &rows[..from])?;
+                }
                 let mut draft: Option<u32> = None;
                 let (mut t_main, mut t_mtp) = (0f64, 0f64);
                 let (mut ct, mut cm, mut cx) = (0usize, 0usize, 0usize);
-                for p in 0..n - 1 {
+                for p in from..n - 1 {
                     let t0 = std::time::Instant::now();
                     let lg = eng.step(toks[p], &rows[p])?;
                     t_main += t0.elapsed().as_secs_f64();
@@ -404,8 +481,8 @@ fn main() -> Result<()> {
                     "[{id}] {ct} drafts: acceptance vs model argmax {:.3}, vs text {:.3}; main {:.1} ms, MTP {:.1} ms per step",
                     cm as f64 / ct.max(1) as f64,
                     cx as f64 / ct.max(1) as f64,
-                    t_main * 1e3 / (n - 1) as f64,
-                    t_mtp * 1e3 / (n - 1) as f64
+                    t_main * 1e3 / (n - 1 - from) as f64,
+                    t_mtp * 1e3 / (n - 1 - from) as f64
                 );
                 tot += ct;
                 acc_model += cm;
