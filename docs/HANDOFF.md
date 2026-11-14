@@ -118,6 +118,9 @@ Status of the D.S queue (all exact; each behind an env switch with the old path 
 - **Done, default on:** W0f GDN rows (L-116, −0.3 … −0.8 ms per round); W10 M3 (records direct + router / shared gate
   merged), W10 M4 (staging relabel), W11 G2 (merged qkv / z, merged a / b) — L-117: together with M4 −0.85 ms per
   round; batch base now 37.8 ms per round at 8k / 32.6 at 32k on the gate's text (was ~39.6 before today's batch).
+- **Done after b2 (L-118; code committed, pushed after b2 ends — vene-shell.sh rebuilds on start):** W11 G1 GDN commit
+  exact and default on (−0.8 … −1.4 ms per round: ~37.0 ms at 8k / 32k on the gate text); W0b kept.
+- **Rejected:** W0e HC v3 (new numerics, +1 ms), W2 MTP pin (+1 ms).
 - **Opt-in (no gain):** W10 M1 compacted phase 1 (`BESPOKE_P1_COMPACT=1`).
 - **Batch 2 running** (`/mnt/barbara/bespoke/sim/b2gate.sh` → `sim/b2gate-1114.log`, build b96e464):
   G1 regate (ple_conv_v now rounds like ple_conv; L-117 found the pinned version diverged), W0b embedding gather
