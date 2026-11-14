@@ -143,6 +143,12 @@ Status of the D.S queue (all exact; each behind an env switch with the old path 
   (scores scaled ≤ 1) and fills all free slots at load; `BESPOKE_CACHE_PROFILE_OUT=<file>` writes the decayed scores
   after every job (`layer expert score` lines). Gate: make a profile from a W1/W2 run, then cold-start first-reply ms per
   round with vs without (a5b.sh-style 16-round windows).
+- **W7 built on the same branch (fa5ad36):** `BESPOKE_MTP_TOPK=m` = drafter layer keeps its m highest-weight experts
+  of 10 (route_cut; outputs exact). All three branch changes are opt-in now (A3: `BESPOKE_QSA_G=1`, 4ec222d).
+- **Queued on VENE: `sim/b10.sh`** (waits for B9DONE; log to be started as `sim/b10-1114.log`): build, kd.sh A3
+  old/new fingerprints, ks.sh ×2 MTP_TOPK 10/8/6, A5b profile → cold vs preloaded first reply. **Before starting it:**
+  on cherry `git checkout a3-qsa && git rebase main && git checkout main && git merge --ff-only a3-qsa && git push`,
+  then on VENE `cd sim && setsid nohup bash b10.sh > b10-1114.log 2>&1 < /dev/null &`.
 - **Running:** `sim/b9.sh` (log `sim/b9-1114.log`): a5b refill arm, then D.4 = `parity_run.sh d4a-1114 bespoke strata`
   and `d4b-1114 strata bespoke` with `STRATA_CFG=parity/wrap/strata-plain.json` (Strata at 256k / int8 KV, no YaRN);
   results in `/mnt/barbara/bespoke/parity/{bespoke,strata}-d4{a,b}-1114/`, summarize with `parity_summary.py`.
