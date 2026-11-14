@@ -60,9 +60,9 @@ dense-weight packing exact but no decode gain → opt-in `BESPOKE_HC_PACK=1` (cu
 
 ## Running
 
-Nothing (VENE GPU on hold). VENE: shell / core stopped, Strata inactive, llama-swap idle. cherry: nothing of ours.
-VENE's installed binaries predate HEAD (built 2026-11-14 ~06:05; 9eb12c6's kernels never compiled): rebuild before the
-next GPU run.
+VENE: the D.S batch gate (`sim/b1gate.sh`: G1 GDN commit, M1 compact phase 1, M3 direct records + merged router, G2
+merged GDN projections, M4 staging relabel; build f93eab9). W0f (GDN rows) passed and is default on (L-116). cherry:
+nothing of ours.
 
 ## Next (when the GPU is released; WORKPLAN D.S order)
 

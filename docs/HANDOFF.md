@@ -111,21 +111,36 @@ engine) by ≥ 20 % on every workload W1–W5 at equal or better KL**, with qual
 
 ## 6. What I'm doing right now, and why
 
-**Owner, 2026-11-14 evening: book-keeping only; do not touch VENE's GPU until the owner says otherwise.**
-Done today: dense packing gated → opt-in (L-115); n-gram pk12 adopted (W0a / Q.3); Q.4 KL for 3.18 / 3.68 / 5.05 on
-all 21 cases and the 3.68 decode test (numbers in STATUS "Latest numbers"); shell-vene-368.toml regenerated; secondary session's
-engine reviews (docs/engine-review/01–04, WORKPLAN D.S.W10–W13) committed; W11 G1 started (9eb12c6, opt-in, WIP).
+**Owner, 2026-11-14 late: VENE GPU released; work the WORKPLAN queue autonomously, VENE only (cherry Phase C / S
+deferred); close finished WORKPLAN boxes as they land; keep HANDOFF current at every step.**
 
-## 7. Concrete next plans (in order, once the GPU is released)
+Status of the D.S queue (all exact; each behind an env switch with the old path one flag away):
+- **W0f GDN rows — DONE, default on** (L-116: KL identical, fingerprints identical, −0.3 … −0.8 ms per round).
+- **Built, gate running** (`/mnt/barbara/bespoke/sim/b1gate.sh` → `sim/b1gate-1114.log`, build f93eab9; arms isolate
+  each change; fingerprints must equal the base arm, identical prefix 384/384 everywhere):
+  - W11 G1 GDN verify without state writes + commit kernel (d0220c5; opt-in `BESPOKE_GDN_COMMIT=1`, needs rows);
+  - W10 M1 compacted MoE phase 1 (1a46b8d; `BESPOKE_P1_COMPACT=0` off, `BESPOKE_P1_MAX` default 8);
+  - W10 M3.1 records straight into route_all / rec_all (07dcca2; `BESPOKE_REC_DIRECT=0` off);
+  - W11 G2.2 merged in_proj_ab GEMV (88a8d2f; `BESPOKE_GDN_AB=0` off) and G2.1 merged qkv / z launch (d5cffbd;
+    `BESPOKE_GDN_QZ=0` off; both used by the G1 verify, AB / QZ also by plain decode);
+  - W10 M4 admission by relabelling staging slots (`BESPOKE_STAGE_RELABEL=0` off);
+  - W10 M3.2 router + shared-expert gate as one 513-row GEMV in the verify (`BESPOKE_ROUTER_SG=0` off).
+- Also built: W12 X1 rule in engine/SPEC.md; W3 calibration logging (`BESPOKE_SPEC_CALIB=file`); W13 tools
+  (`gpu-nll`, `gpu-mtp-eval --from N`); W6 40.5k int4 draft head from Strata's `draft_vocab_en.bin`
+  (`/mnt/barbara/bespoke/draft-head/strata-en40k-q4.bdh`) and `tools/draft_vocab.py`.
 
-1. W0f GDN rows gate: `bash /mnt/barbara/bespoke/sim/gdnr.sh` (kd plain == spec per arm, identical prefix, KL decode +
-   prefill vs `q4-kl-3.18-*.kl`, ms per round); default on if it passes (cuda L-114).
-2. Finish W11 G1 (docs/engine-review/02-gdn-state.md; remaining prefill.rs steps in WORKLOG "Q.4 + W11 G1"): CPU-side
-   work (code, `BESPOKE_SKIP_NVCC=1 cargo check`) can proceed without the GPU; build + gate need it.
-3. Engine-review order: W10 M1 → M4 → G2 → M3 → X1 → M2 (after its nsys profile) → G3; W13 (attention / QSA at depth:
-   A2.1 NLL by position, A1.1 MTP acceptance at depth first).
-4. D.4 decode vs Strata at the new config (W1 / W2 through the shell); owner's quant decision (STATUS).
-5. Cherry Phase C (q8 KV first), Phase P platform, quant kit remainder.
+## 7. Concrete next plans (in order)
+
+1. Read `sim/b1gate-1114.log`: per arm fingerprints / identical prefix / ms per round; flip each passing change to
+   default, LOG entry each, close its WORKPLAN box; anything that fails → opt-in or reverted with the reason.
+2. Gate the remaining risk of M4 under prefill chunk borrowing (W5 32k / 64k through the shell, `dmesg | grep Xid`).
+3. Profile one 8k verify round (nsys node trace) after the batch: remaining copies / kernels; then W10 M2 (routing +
+   descriptor build, per-kernel split first) and W11 G3 (conv fused into the verify kernel).
+4. W13: `gpu-nll --case deep64k` (NLL by position, A2.1) and `gpu-mtp-eval --from 8192/32768/57344` (A1.1); then the
+   drafter-attention arms (A1.2) if acceptance falls with depth.
+5. W2 MTP experts resident (`BESPOKE_MTP_PIN=1` A/B), W4 prompt-lookup A/B, W6 40k head A/B (sampled ks.sh, acceptance
+   + ms per token), W3 calibration from `BESPOKE_SPEC_CALIB` data, W0b + W1 4b device draft chain, W0e HC rows kernels.
+6. D.4 decode vs Strata at 256k / int8 KV (W1 / W2 through the shell); owner's quant decision (STATUS).
 
 ## 8. Open items for the owner (also in STATUS)
 
@@ -133,12 +148,13 @@ engine reviews (docs/engine-review/01–04, WORKPLAN D.S.W10–W13) committed; W
 
 ## 9. Machine state right now
 
-- **VENE:** GPU on hold (owner); nothing running; shell/core stopped; Strata inactive; llama-swap idle (no GPU memory).
+- **VENE:** GPU in use by the batch gate (`sim/b1gate.sh`, kd.sh greedy runs, one engine at a time); shell / core
+  stopped; Strata inactive.
   Untracked, not ours: `bespoke-infer/configs/shell-vene-a8.toml`, `docs/bw1-p1.jsonl`, `target-ab/`;
   `scratch/harness-untracked-1114/` holds the pre-commit copies of the harness docs (identical to 764eb71).
-  Installed binaries predate HEAD (built ~06:05; 9eb12c6's CUDA never compiled): rebuild before the next GPU run.
+  Installed binaries: f93eab9 (built 2026-11-14 for the batch gate; later commits are docs / defaults).
 - Scripts: `/mnt/barbara/bespoke/sim/` (kd.sh greedy fingerprints + ms/round, arms may set `NGRAM=dir`; ks.sh sampled
   through the shell; q4.sh KL all cases; q8g.sh q8 gates).
 - **cherry:** nothing running.
 
-_Last updated: 2026-11-14 evening (Q done, GPU on hold, book-keeping)._
+_Last updated: 2026-11-14 late (GPU released; W0f done; batch gate G1 / M1 / M3 / G2 / M4 running)._
