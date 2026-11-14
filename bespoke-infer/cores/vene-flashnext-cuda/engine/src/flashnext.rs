@@ -1880,7 +1880,8 @@ impl<'a> Engine<'a> {
             v11: std::env::var("BESPOKE_GEMV").is_err(),
             rot_in_xb: f("rot_in_xb")?,
             // Decode gap: the loop-overhead-cut body (bit-identical; BESPOKE_GEMV12=0: the original).
-            gemv11: f(if std::env::var("BESPOKE_GEMV12").as_deref() == Ok("0") { "batch_gemv11" } else { "batch_gemv12" })?,
+            // batch_gemv12 (loop-overhead cut, bit-identical) is slower in the GEMV harness (L-108): opt-in BESPOKE_GEMV12=1.
+            gemv11: f(if std::env::var("BESPOKE_GEMV12").as_deref() == Ok("1") { "batch_gemv12" } else { "batch_gemv11" })?,
             gemv11o: f("batch_gemv11o")?,
             moe_mid: f("moe_mid")?,
             argmax_prob: f("argmax_prob")?,
@@ -4678,8 +4679,10 @@ impl<'a> Engine<'a> {
             d.phase = 0;
             cases.push((format!("dense {nm} ({}->{})", lin.k, lin.n), vec![d], lin.k, lin.n));
         }
-        println!("{:<70} {:>2} {:>9} {:>9} {:>9} {:>9} {:>7} {:>7} {:>7}  bitwise",
-                 "case", "T", "g11 us", "g12 us", "load us", "dec us", "GB/s", "%load", "%dec");
+        let stream_k = m.load_function("gemv_ceil_stream")?;
+        let mut sink = s.alloc_zeros::<u32>(1)?;
+        println!("{:<70} {:>2} {:>9} {:>9} {:>9} {:>9} {:>9} {:>7} {:>7} {:>7} {:>7}  bitwise",
+                 "case", "T", "g11 us", "g12 us", "load us", "dec us", "stream us", "GB/s", "%load", "%dec", "%strm");
         for (name, descs, k, n) in &cases {
             for t in [1usize, 3] {
                 if *n > 100_000 && t > 1 {
@@ -4721,10 +4724,33 @@ impl<'a> Engine<'a> {
                 }
                 let bytes: f64 = descs.iter().map(|d| (d.k as f64 / 16.0) * (d.n as f64 / 16.0) * d.words as f64 * 2.0).sum();
                 let same = outs[0].iter().zip(&outs[1]).all(|(a, b)| a.to_bits() == b.to_bits());
+                // Hardware ceiling: a contiguous read of the same byte count (a scratch buffer of that size).
+                let n16 = (bytes as usize).div_ceil(16);
+                let sbuf = s.alloc_zeros::<u8>(n16 * 16)?;
+                let t_stream = {
+                    let n16u = n16 as u64;
+                    let run = |sink: &mut CudaSlice<u32>| -> Result<()> {
+                        let mut b = s.launch_builder(&stream_k);
+                        b.arg(&sbuf).arg(&n16u).arg(sink);
+                        unsafe { b.launch(grid(82 * 8, 256, 0))? };
+                        Ok(())
+                    };
+                    for _ in 0..5 {
+                        run(&mut sink)?;
+                    }
+                    let flags = Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT);
+                    let e0 = s.record_event(flags)?;
+                    for _ in 0..reps {
+                        run(&mut sink)?;
+                    }
+                    let e1 = s.record_event(flags)?;
+                    s.synchronize()?;
+                    e0.elapsed_ms(&e1)? as f64 * 1e3 / reps as f64
+                };
                 let best = times[0].min(times[1]);
-                println!("{:<70} {:>2} {:>9.1} {:>9.1} {:>9.1} {:>9.1} {:>7.0} {:>6.0}% {:>6.0}%  {}",
-                         name, t, times[0], times[1], times[2], times[3], bytes / best / 1e3, 100.0 * times[2] / best, 100.0 * times[3] / best,
-                         if same { "identical" } else { "DIFFERENT" });
+                println!("{:<70} {:>2} {:>9.1} {:>9.1} {:>9.1} {:>9.1} {:>9.1} {:>7.0} {:>6.0}% {:>6.0}% {:>6.0}%  {}",
+                         name, t, times[0], times[1], times[2], times[3], t_stream, bytes / best / 1e3, 100.0 * times[2] / best,
+                         100.0 * times[3] / best, 100.0 * t_stream / best, if same { "identical" } else { "DIFFERENT" });
             }
         }
         Ok(())

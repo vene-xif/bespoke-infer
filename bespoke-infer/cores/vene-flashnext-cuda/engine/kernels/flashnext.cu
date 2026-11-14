@@ -3803,6 +3803,17 @@ extern "C" __global__ void NAME(const Exl3Desc* __restrict__ desc, const uint32_
         default: __trap();                                                                                              \
     }                                                                                                                   \
 }
+// The hardware ceiling for the harness: a contiguous grid-stride read of n16 16-byte words (XOR-reduced so it is kept).
+extern "C" __global__ void gemv_ceil_stream(const uint4* __restrict__ p, size_t n16, unsigned* __restrict__ out)
+{
+    uint4 a = make_uint4(0, 0, 0, 0);
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n16; i += (size_t) gridDim.x * blockDim.x)
+    {
+        const uint4 v = __ldg(p + i);
+        a.x ^= v.x; a.y ^= v.y; a.z ^= v.z; a.w ^= v.w;
+    }
+    if ((a.x ^ a.y ^ a.z ^ a.w) == 0x9e3779b9u) out[0] = 1u;
+}
 G12M_KERNEL(gemv_ceil_load, 1)
 G12M_KERNEL(gemv_ceil_decode, 2)
 
