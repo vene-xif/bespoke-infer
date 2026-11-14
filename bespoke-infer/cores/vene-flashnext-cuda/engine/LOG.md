@@ -1737,3 +1737,11 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   ≈ 0.7); plain t/s lower with packing in all four pairs (−1 … −3 %). VRAM −250 MB → +124 expert slots, hit rate +0.3 pt.
 - Reading: the HC / router / gate kernels are latency- and L2-bound (c66253c), not DRAM-bound, so 17 % fewer bytes buy
   nothing while the decode adds ALU. Default off; re-measure once W0e reworks the HC rows kernels.
+
+## L-116 · W0f gate: GDN rows family for verify + plain + replay (L-114) — PASSED, default on (BESPOKE_GDN_ROWS=0 off)
+- sim/gdnr.sh (build 510ef3d, serving config 3.18 / q8 KV / 256k / pk12): kd.sh greedy rows0 vs rows ×2 — token
+  fingerprints identical in every run (8k 6dcb66aa…, 32k 70a67ea9…), identical prefix 384/384 in all eight.
+- ms per round: 8k 39.58 / 40.33 → 39.30 / 39.64; 32k 39.87 / 40.21 → 39.19 / 39.41 (−0.3 … −0.8); plain t/s −1 %
+  (single-row decode now runs the rows kernel at T = 1). Speculative serving is the target → default on.
+- KL vs BF16, all 21 cases (32,359 positions), rows = 1: decode 0.166438, prefill 0.158477 — identical to the last
+  digit with rows = 0 (q4-kl-3.18-*.kl).

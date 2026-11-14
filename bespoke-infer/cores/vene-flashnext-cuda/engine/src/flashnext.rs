@@ -3340,11 +3340,11 @@ impl<'a> Engine<'a> {
         Ok(out)
     }
 
-    /// GDN through conv4_rows / gdn_rows for every row count — verify, plain decode, rollback replay (L-114). Opt-in
-    /// (BESPOKE_GDN_ROWS=1) until gated on GPU: speculative == plain identity, KL, ms per round.
+    /// GDN through conv4_rows / gdn_rows for every row count — verify, plain decode, rollback replay (L-114). Default
+    /// on since its gate (L-116: KL identical, speculative == plain, −0.3 … −0.8 ms per round); BESPOKE_GDN_ROWS=0: off.
     pub(crate) fn gdn_rows_on() -> bool {
         static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *V.get_or_init(|| std::env::var("BESPOKE_GDN_ROWS").as_deref() == Ok("1"))
+        *V.get_or_init(|| std::env::var("BESPOKE_GDN_ROWS").as_deref() != Ok("0"))
     }
 
     /// D.S.W11 G1: every GDN layer's S / conv state and the PLE history advanced by the first `keep` rows of the

@@ -452,7 +452,7 @@ drops. Biggest win first (expected ms per output token at 8k; all exact):
     rows × split-K tiles with a deterministic last-block reduce, and 4-streams-parallel warps with the activation in
     shared memory; one kernel family for every T (keeps plain-vs-speculative identity; KL-gated vs today). Harness +
     brackets first. Expected ≈ −0.8 ms per round.
-  - [ ] W0f **GDN rows for verify + plain + rollback (L-114, opt-in BESPOKE_GDN_ROWS=1)**: built (pinned arithmetic,
+  - [x] (gated 2026-11-14, L-116: KL identical, fingerprints identical, −0.3 … −0.8 ms per round → default on) W0f **GDN rows for verify + plain + rollback (L-114, opt-in BESPOKE_GDN_ROWS=1)**: built (pinned arithmetic,
     one kernel family for 1..T rows); gate on GPU: spec == plain identity, fingerprints, KL, ms per round (−0.5 … −0.7
     expected), then default on. Next: Strata-style verify without state writes + one multi-layer commit kernel
     (drops the in-graph snapshot and the restore copies).
