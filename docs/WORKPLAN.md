@@ -435,6 +435,15 @@ drops. Biggest win first (expected ms per output token at 8k; all exact):
     offset → planes S (sign + 7-bit mantissa) / L+H (offset) / B (base per 32), decoded in `load_w8` (all decode HC
     paths use it), prefill > 8 rows decodes to an f16 scratch. Bit-identical by construction. Expected −0.3 … −0.5 ms
     per round, −230 MB VRAM. Design, measured stats and code sketch: docs/quant-study/03-hc-weight-packing.md.
+  - [ ] W0d **Router + PLE projections + small GDN gates in the W0c format**: `mlp.gate` (126 MB per forward + MTP),
+    `ple.key_proj` / `value_proj` (65 MB), `linear_attn.in_proj_a/b` (18 MB), `shared_expert_gate` — all verified
+    bf16-exact with 5-bit group spread; the W0c packer and `load_w8` decode cover them (check each consumer kernel
+    loads through `load_w8`, else add the branch / decode-to-scratch there). ≈ −17 % of ~0.21 GB per forward.
+  - [ ] W0e **HC verify-row kernels at single-row cost** (docs/quant-study/04-hc-rows-kernels.md): `hc_down_inj_rows`
+    is L2-bound on activation re-reads (324 blocks × T × 40 KB), `hc_up_mix_rows` latency-bound (streams in sequence);
+    rows × split-K tiles with a deterministic last-block reduce, and 4-streams-parallel warps with the activation in
+    shared memory; one kernel family for every T (keeps plain-vs-speculative identity; KL-gated vs today). Harness +
+    brackets first. Expected ≈ −0.8 ms per round.
 - [ ] D.S.W1 Cut the per-round fixed cost: host-gap measurement (BESPOKE_HOST_TIME), greedy drafts for sampled
   requests, lean draft chain (4a), graph chain with conditional nodes (4b). −0.6 … −1.2.
 - [ ] D.S.W2 MTP-layer experts resident in VRAM (Strata parity). −0.2 … −0.5.

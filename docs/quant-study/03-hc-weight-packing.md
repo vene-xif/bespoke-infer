@@ -171,8 +171,8 @@ Alternatively key the decoded copy per layer for the whole pass.
 
 ## Extensions (same wtype, after the gate)
 
-- `mlp.gate.weight` (router, [512, 2560] F16 ×48 = 126 MB per forward), `linear_attn.in_proj_a/b` (small),
-  `ple.key_proj` / `value_proj`: pack if the same representability + spread checks pass (the packer decides per
-  tensor). Router + PLE projections ≈ +0.2 GB per forward → another ~−17 % of their time.
+- **Verified 2026-11-14:** `mlp.gate.weight` (router, [512, 2560] ×48 = 126 MB + MTP 2.6 MB), `ple.key_proj` (52 MB),
+  `ple.value_proj` (13 MB), `linear_attn.in_proj_a/b` (18 MB), `shared_expert_gate` — all bf16-exact, all 32-group
+  spreads ≤ 30 → the same packer / decode apply (WORKPLAN D.S.W0d). Check each consumer loads via `load_w8`.
 - Multi-row HC kernels at single-row cost (verify rows: 15.7–16.5 µs vs ~10 µs single-row for the same bytes) — a
   separate kernel item (D.2 lesson: harness + ceilings first); composes with packing.
