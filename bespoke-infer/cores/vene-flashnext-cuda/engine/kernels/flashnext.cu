@@ -4230,7 +4230,7 @@ G14_KERNEL(gemv_br_g14lb10, B14, 10)
 G14_KERNEL(gemv_br_g14lb12, B14, 12)
 #define B15(KA, H) gemv15_body<KA, H>(d, xbj, red, nt, kt0, kt1, part, j, T, splits, split, part_stride)
 G14_KERNEL(gemv_br_g15, B15, 1)
-G14_KERNEL(gemv_br_g15lb7, B15, 7)
+G14_KERNEL(gemv_br_g15lb8, B15, 8)
 #undef B15
 #undef B11
 #undef B14
