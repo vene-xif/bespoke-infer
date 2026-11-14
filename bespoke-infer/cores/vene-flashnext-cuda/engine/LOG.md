@@ -1831,3 +1831,16 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   miss-curve study decides whether a smarter refill is worth it.
 - Cross-engine caveat: our seeded 8k text costs 12.05 ms per token vs 11.3 on L-122's unseeded text, so the L-122
   "8k ≈ parity" row compares different texts. D.4 must average several seeds / requests per engine.
+
+## L-124 · W13 A5: expert-cache transient after deep prompts — small on a warm core; the cold start is the cost
+- `BESPOKE_STAGE_STATS=N` now takes a window (rounds), flushes at every prefill and reports wall ms per round.
+- sim/a5.sh (fresh core per depth, 64-round windows; sim/b7-1114.log): first 64 rounds 362 / 367 / 396 misses per round
+  at 8k / 32k / 64k vs 75–190 later. Confounded: every run started on a freshly loaded core.
+- sim/a5b.sh (one core: warm-up decode, then 8k / 32k / 64k prompts, 16-round windows; sim/b9-1114.log, a5b/base):
+  - cold start (first request after load): 924 / 436 / 205 misses, 230 / 56 / 34 ms per round over rounds 1–48, then
+    20–28 ms → ~4 s extra on the first reply.
+  - after an 8k prompt: 162 misses, 36.7 ms (first 16 rounds), then steady 21–27 ms; after 32k (960 MiB borrowed):
+    132, 31.4 ms; after the 64k turn (48,949 new tokens, 529 MiB borrowed): 287, 43.6 ms, then steady. Cost of the
+    post-prompt transient ≈ 16 rounds × 5–20 ms = 0.1–0.3 s per deep prompt (~1 % of a 1,400-token reply).
+- Decision: no post-prompt refill policy (refill-from-history stays opt-in, L-093 / L-123). The cold start is the
+  only sizeable cache cost → new item W13 A5b: preload the cache at core load from a decode hotness profile.

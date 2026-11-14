@@ -523,10 +523,13 @@ W10 M1b / M5 conditional. Together ≈ −3.5 … −5 ms per round (≈ −1.4 
     256k where documents allow), books + code + W5 docs; red flags NLL rising with depth, prefill ≠ decode, steps at
     pass / GDN super-block boundaries; Strata cross-check (prompt logprobs or needles); read `gdnc_*` decay accumulation
     (a llama.cpp GDN decay-clamp bug broke Qwen3-Coder-Next near 80k). Becomes the gate for A3–A7.
-  - [ ] (L-123: coarse refill-from-history arm −0.04 ms per token, in noise, stays opt-in) A5 Expert cache after a deep prompt: miss curve over the first 512 rounds after 8k / 32k / 64k prompts;
+  - [x] (L-124: on a warm core the transient is 16 rounds, 0.1–0.3 s per deep prompt → no refill policy; refill stays opt-in, L-123) A5 Expert cache after a deep prompt: miss curve over the first 512 rounds after 8k / 32k / 64k prompts;
     simulator: refill from history (L-093) vs prompt-tail routing vs a protected decode-hot reserve; winner as an
     asynchronous copy-stream refill that yields to demand misses. Cache only, exact. −0.5 … −1.5 in the first rounds.
-  - [ ] A3 Verify QSA scoring in one pass over the block keys for all T rows (`qsa_score_rows`, same per-score
+  - [ ] A5b (from L-124) Cold start: the first reply after core load runs ~48 rounds at 2–10× round time (~+4 s). Preload
+    the expert cache at load from a decode hotness profile (Strata: `--expert-profile`); gate: first-request ms per
+    round vs a warmed core; cache only, exact.
+  - [~] (qsa_score_g built, 8f462c6, BESPOKE_QSA_G=0 off-switch; gate after D.4) A3 Verify QSA scoring in one pass over the block keys for all T rows (`qsa_score_rows`, same per-score
     arithmetic); score grids independent of `kv_cap` (fixed grid, grid-stride over the live block count — today one
     deep request makes every later launch deep-sized). Exact.
   - [ ] A4 QSA select at 128k–256k: measure; if costly, AIR / RadiK-style multi-block first histogram + candidate

@@ -133,18 +133,24 @@ Status of the D.S queue (all exact; each behind an env switch with the old path 
   32k, equal at 8k; L-122's win was text noise); post-prompt refill neutral, stays opt-in. Cross-engine rows from L-122
   compared different texts: D.4 must average several seeds per engine.
 - **pmin-default build installed** (db278fc; serve-only change).
-- **Running:** `sim/b7.sh` (log `sim/b7-1114.log`; W13 A5): `sim/a5.sh` = fresh core per 8k / 32k / 64k prompt (empty
-  prompt-cache dir via a temp config), one seeded 1,400-token sampled reply, `[stage stats]` per 64 rounds; arms base
-  and BESPOKE_PF_REFILL=1. Next: D.4 with several seeds.
+- **W13 A5 closed (L-124):** post-prompt cache transient is 16 rounds / 0.1–0.3 s per deep prompt → no refill policy.
+  The cold start after core load costs ~4 s on the first reply → new item A5b (preload from a hotness profile).
+  `BESPOKE_STAGE_STATS=N` = window of N rounds, flushed at prefill, with ms per round.
+- **W13 A3 built, committed locally only (8f462c6, not pushed):** `qsa_score_g` scores all verify rows in one pass over
+  the block keys on a fixed 328-CTA grid; bit-identical by construction; needs nvcc build + kd.sh fingerprint gate.
+  Held back so the D.4 runs (which rebuild the VENE checkout at every shell start) measure the current defaults.
+- **Running:** `sim/b9.sh` (log `sim/b9-1114.log`): a5b refill arm, then D.4 = `parity_run.sh d4a-1114 bespoke strata`
+  and `d4b-1114 strata bespoke` with `STRATA_CFG=parity/wrap/strata-plain.json` (Strata at 256k / int8 KV, no YaRN);
+  results in `/mnt/barbara/bespoke/parity/{bespoke,strata}-d4{a,b}-1114/`, summarize with `parity_summary.py`.
 
 ## 7. Concrete next plans (in order)
 
-1. Rebuild / install with the `pmin` default (serve-only change; kd.sh fingerprint check).
-2. W13 A5: expert-miss curve over the first 512 rounds after 8k / 32k / 64k prompts; simulate refill policies.
-3. D.4: decode W1 / W2 / W5 + prefill through the shell vs Strata at 256k / int8 KV, 3+ seeds per point per engine.
-4. W13 A3 (one-pass verify QSA scoring, kv_cap-independent grids), A4 / A6 / A7 per measurements; A1 on W5 documents.
-5. W3 calibrated a(p) map (full-vocab gate probability); W12 X1 leftovers; W7–W9.
-6. Then Phase 3 (quant kit) / Phase P items that concern VENE; owner's quant decision (STATUS).
+1. When b9 ends: `parity_summary.py` over the four D.4 dirs → STATUS table, LOG / WORKLOG; close D.4 or list gaps.
+2. Push 8f462c6, build, kd.sh "old=BESPOKE_QSA_G=0" "new=" (fingerprints identical, ms per round at 8k / 32k), then a
+   deep (128k) point; flip / close A3.
+3. W13 A5b cache preload at load; A4 (QSA select at 128k–256k, measure first); A6 / A7; A1 on W5 documents.
+4. W3 calibrated a(p) map; W12 X1 leftovers; W7–W9.
+5. Then Phase 3 (quant kit) / Phase P items that concern VENE; owner's quant decision (STATUS).
 
 ## 8. Open items for the owner (also in STATUS)
 
@@ -152,7 +158,7 @@ Status of the D.S queue (all exact; each behind an env switch with the old path 
 
 ## 9. Machine state right now
 
-- **VENE:** GPU in use by `sim/b7.sh` (our shell); Strata inactive. To stop a batch use `scratch/kill_matching.sh`, never
+- **VENE:** GPU in use by `sim/b9.sh` (our shell, then Strata via `ab-parity` systemd user unit); don't start engines. To stop a batch use `scratch/kill_matching.sh`, never
   `pkill -f` / `pgrep -f` with a pattern in your own command line (it killed the agent's shell again on 2026-11-14).
   Untracked, not ours: `bespoke-infer/configs/shell-vene-a8.toml`, `docs/bw1-p1.jsonl`, `target-ab/`;
   `scratch/harness-untracked-1114/` holds the pre-commit copies of the harness docs (identical to 764eb71).
