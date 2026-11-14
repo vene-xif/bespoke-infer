@@ -470,7 +470,7 @@ Engine review (secondary session, 2026-11-14; sketches, evidence and research in
 Order: W0f gate → W11 G1 → W10 M1 → W10 M4 → W11 G2 → W10 M3 → W12 X1 → W10 M2 (after its profile) → W11 G3;
 W10 M1b / M5 conditional. Together ≈ −3.5 … −5 ms per round (≈ −1.4 … −2 ms per output token).
 
-- [ ] D.S.W10 **MoE glue in the verify round** (docs/engine-review/01-moe-glue.md). Expected −1.9 … −2.8 ms per round
+- [~] (M3 / M4 landed, M1 / M2 / M1b closed; M5 simulator left, low priority) D.S.W10 **MoE glue in the verify round** (docs/engine-review/01-moe-glue.md). Expected −1.9 … −2.8 ms per round
   with M4.
   - [-] (L-117: exact, no measurable gain → opt-in BESPOKE_P1_COMPACT=1) M1 Compacted phase 1: `moe_desc_uniq` stages at most P1_MAX unique misses per layer (BESPOKE_P1_MAX, default 8;
     the rest take the existing zero-copy phase-0 path) and writes a compact slot map; the five phase-1 kernels get
@@ -492,7 +492,7 @@ W10 M1b / M5 conditional. Together ≈ −3.5 … −5 ms per round (≈ −1.4 
   - [ ] M5 (simulator only, low priority) Cache-policy headroom: re-trace at the current config, Belady floor vs
     decayed-LFU (W1: 94.4 vs 87.7 %), add DALI- / SeqMoE-style policies to `tools/placement_sim.py`; engine work only if
     ≥ 2 points of the gap and ≥ 0.5 ms per round predicted.
-- [ ] D.S.W11 **GDN state in the verify round** (docs/engine-review/02-gdn-state.md). Today ≈ 2.0 ms per round of state
+- [x] (G1 / G2 landed, G3 closed; L-117 / L-118) D.S.W11 **GDN state in the verify round** (docs/engine-review/02-gdn-state.md). Today ≈ 2.0 ms per round of state
   work (gdn_step 1.2, snapshot / restore 0.4, conv and row copies 0.4). Supersedes D.S.W5 and W0f's "Next".
   - [x] (L-118: exact after the ple_conv_v fix, −0.8 … −1.4 ms per round, default on) G1 Verify without state writes + one commit kernel for all 36 layers: `conv4_rows_v` / `gdn_rows_v` keep the
     state, save per row decay / normalised key / delta / raw qkv rows (~21 MB); `gdn_commit(keep)` replays the kept
