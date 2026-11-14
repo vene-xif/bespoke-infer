@@ -1387,3 +1387,6 @@ Entry template:
   ple_commit + last_hs copy; gdn_settle() (commit all pending) at step / step_multi2 / prefill* / state_snapshot /
   export_checkpoint*, pending cleared at reset / import / state_restore. Then BESPOKE_SKIP_NVCC=1 cargo check, build on
   VENE, gate per docs/engine-review/02-gdn-state.md. Plan + design: that doc (G1).
+- Q.4 results (later): 5.05 KL decode 0.0521 / prefill 0.0507 (top-1 0.943). 3.68 decode test (sim/q368d-1114.log):
+  greedy spec 8k 64.2 vs 3.18 68.5 t/s, 32k 61.5 vs 68.3; sampled through the shell 8k 15.3 vs 13.6 ms/token, 32k
+  15.8–16.8 vs 14.0–14.2 → 3.68 costs ≈ 11–15 % decode for −47 % KL. Quant choice for the owner (STATUS).
