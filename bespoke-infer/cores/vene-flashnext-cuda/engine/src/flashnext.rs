@@ -6251,35 +6251,37 @@ impl<'a> Engine<'a> {
             let (src, mut dst) = (self.rec_all.slice(base + (t - 1) * nr..base + t * nr), self.stage_rec.slice_mut(l * nr..(l + 1) * nr));
             s.memcpy_dtod(&src, &mut dst)?;
         }
+        // Misses copied on the copy stream (EXL3 path's overlap): phase 0 (experts not being staged) and the shared
+        // expert run meanwhile on the main stream; phase 1 after the copy. BESPOKE_GQ_OVERLAP=0: copy on the main stream.
+        let overlap = std::env::var("BESPOKE_GQ_OVERLAP").as_deref() != Ok("0");
         {
             let slot_bytes = self.cache.slot_bytes as u64;
-            let mut b = s.launch_builder(&self.k.moe_stage);
+            let cs = if overlap {
+                let ev = s.record_event(None)?;
+                self.copy.wait(&ev)?;
+                self.copy.clone()
+            } else {
+                s.clone()
+            };
+            let mut b = cs.launch_builder(&self.k.moe_stage);
             b.arg(&ue).arg(&rec_u).arg(&self.range_dev).arg(&self.range_len_dev).arg(&store).arg(&self.stage_tab_dev).arg(&slot_bytes)
                 .arg(&li).arg(&nexp);
             unsafe { b.launch(LaunchConfig { grid_dim: (16, nq as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })? };
         }
+        let copied = if overlap { Some(self.copy.record_event(None)?) } else { None };
         self.mark("moe_stage")?;
         let (xq, xd) = self.gq_quantize(x, h, t)?;
-        let k = self.gg_k.as_ref().unwrap();
         let mut hbuf = tmp::<f32>(&s, nq * inter)?;
         let (nri, hi, ii) = (nr as i32, h as i32, inter as i32);
-        {
+        let gu = |this: &Self, hbuf: &mut CudaSlice<f32>, phase: i32| -> Result<()> {
+            let k = this.gg_k.as_ref().unwrap();
             let (gb, rb) = (gl.gate_bytes as i64, gl.gu_row_bytes as i64);
             let mut b = s.launch_builder(&k.gq_gu[&gl.ty_gu]);
-            b.arg(&xq).arg(&xd).arg(&uq).arg(&un).arg(&addr).arg(&nri).arg(&gb).arg(&rb).arg(&hi).arg(&ii).arg(&mut hbuf);
+            b.arg(&xq).arg(&xd).arg(&uq).arg(&un).arg(&addr).arg(&nri).arg(&gb).arg(&rb).arg(&hi).arg(&ii).arg(hbuf).arg(&rec_u).arg(&phase);
             unsafe { b.launch(LaunchConfig { grid_dim: (inter.div_ceil(8) as u32, nq as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })? };
-        }
-        let (hq, hd) = self.gq_quantize(&hbuf, inter, nq)?;
-        let k = self.gg_k.as_ref().unwrap();
-        let mut yd = tmp::<f32>(&s, nq * h)?;
-        {
-            let (doff, rb) = ((2 * gl.gate_bytes) as i64, gl.dn_row_bytes as i64);
-            let mut b = s.launch_builder(&k.gq_dn[&gl.ty_dn]);
-            b.arg(&hq).arg(&hd).arg(&uq).arg(&un).arg(&addr).arg(&doff).arg(&rb).arg(&ii).arg(&hi).arg(&mut yd);
-            unsafe { b.launch(LaunchConfig { grid_dim: (h.div_ceil(8) as u32, nq as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })? };
-        }
-        self.mark("moe_experts")?;
-        let _ = ucount.device_ptr(&s);
+            Ok(())
+        };
+        gu(self, &mut hbuf, if overlap { 0 } else { 2 })?;
         let sh = format!("{p}.shared_expert");
         let (g1, u1) = (self.lin_rows(&format!("{sh}.gate_proj"), x, t)?, self.lin_rows(&format!("{sh}.up_proj"), x, t)?);
         let mut act = tmp::<f32>(&s, g1.len())?;
@@ -6292,6 +6294,21 @@ impl<'a> Engine<'a> {
         }
         let d1 = self.lin_rows(&format!("{sh}.down_proj"), &act, t)?;
         let sg = self.gemv_t(&format!("{p}.shared_expert_gate.weight"), x, t)?;
+        if let Some(ev) = copied {
+            s.wait(&ev)?;
+            gu(self, &mut hbuf, 1)?;
+        }
+        let (hq, hd) = self.gq_quantize(&hbuf, inter, nq)?;
+        let k = self.gg_k.as_ref().unwrap();
+        let mut yd = tmp::<f32>(&s, nq * h)?;
+        {
+            let (doff, rb) = ((2 * gl.gate_bytes) as i64, gl.dn_row_bytes as i64);
+            let mut b = s.launch_builder(&k.gq_dn[&gl.ty_dn]);
+            b.arg(&hq).arg(&hd).arg(&uq).arg(&un).arg(&addr).arg(&doff).arg(&rb).arg(&ii).arg(&hi).arg(&mut yd);
+            unsafe { b.launch(LaunchConfig { grid_dim: (h.div_ceil(8) as u32, nq as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })? };
+        }
+        self.mark("moe_experts")?;
+        let _ = ucount.device_ptr(&s);
         let mut out = tmp::<f32>(&s, t * h)?;
         {
             let ti = t as i32;

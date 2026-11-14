@@ -117,7 +117,7 @@ impl GgKernels {
             gq_uniq: m.load_function("gq_uniq")?,
             gq_plan: m.load_function("gq_plan")?,
         };
-        for t in [GgmlType::Q8_0, GgmlType::Q6_K, GgmlType::IQ2_S, GgmlType::IQ3_XXS, GgmlType::IQ4_NL, GgmlType::IQ4_XS] {
+        for t in [GgmlType::Q8_0, GgmlType::Q2_0, GgmlType::Q6_K, GgmlType::IQ2_S, GgmlType::IQ3_XXS, GgmlType::IQ4_NL, GgmlType::IQ4_XS] {
             k.gq.insert(t, m.load_function(&format!("gq_gemv_{}", suffix(t)?))?);
             k.gq_gu.insert(t, m.load_function(&format!("gq_moe_gu_{}", suffix(t)?))?);
             k.gq_dn.insert(t, m.load_function(&format!("gq_moe_dn_{}", suffix(t)?))?);

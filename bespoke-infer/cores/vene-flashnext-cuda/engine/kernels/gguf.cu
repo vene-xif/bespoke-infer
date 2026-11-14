@@ -522,6 +522,19 @@ template <> __device__ __forceinline__ float wunit<GT_IQ3_XXS>(const unsigned ch
     return gh(b) * (0.5f + (float) (aux >> 28)) * 0.5f;
 }
 
+template <> __device__ __forceinline__ float wunit<GT_Q2_0>(const unsigned char* __restrict__ row, int u, int* w)
+{
+    const unsigned char* b = row + (u >> 2) * 18;
+    const unsigned char* q = b + 2 + (u & 3) * 4;   // 16 values = 4 bytes of 2-bit codes
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+    {
+        const int c = q[i];
+        w[i] = pack4((c & 3) - 1, ((c >> 2) & 3) - 1, ((c >> 4) & 3) - 1, ((c >> 6) & 3) - 1);
+    }
+    return gh(b);
+}
+
 // acc[r] += Σ_units wscale · xd[r] · dp4a(w, xq[r]) over a row of K values; lanes stride over 16-value units.
 template <int T> __device__ __forceinline__ void gq_row(const unsigned char* __restrict__ row, int K, const int* __restrict__ xq,
                                                         const float* __restrict__ xd, long xqs, long xds, int t, float* acc)
@@ -567,6 +580,7 @@ template <int T> __device__ void gq_gemv_t(const unsigned char* __restrict__ W, 
     { gq_gemv_t<T>(W, row_bytes, K, N, xq, xd, y, ys, t); }
 
 GQ_KERNELS(q8_0, GT_Q8_0)
+GQ_KERNELS(q2_0, GT_Q2_0)
 GQ_KERNELS(q6_k, GT_Q6_K)
 GQ_KERNELS(iq2_s, GT_IQ2_S)
 GQ_KERNELS(iq3_xxs, GT_IQ3_XXS)
@@ -625,13 +639,16 @@ extern "C" __global__ void gq_plan(const int* __restrict__ ue, const int* __rest
 }
 
 // hbuf[q][n] = silu(gate_n · x_r) · (up_n · x_r) for every q = r·nr + k routed to unique expert u = blockIdx.y.
+// phase: 0 = experts not being staged (resident or zero-copy), 1 = staged ones (after the copy), 2 = all.
 template <int T> __device__ void gq_moe_gu_t(const int* __restrict__ xq, const float* __restrict__ xd, const int* __restrict__ uq,
                                              const int* __restrict__ un, const unsigned long long* __restrict__ addr, int nr,
-                                             long gate_bytes, long row_bytes, int K, int N, float* __restrict__ hbuf)
+                                             long gate_bytes, long row_bytes, int K, int N, float* __restrict__ hbuf,
+                                             const int* __restrict__ rec_u, int phase)
 {
     const int n = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), u = blockIdx.y;
     const int cnt = un[u];
     if (n >= N || cnt == 0) return;
+    if (phase != 2 && ((rec_u[u] >= 0) != (phase == 1))) return;
     const unsigned char* base = (const unsigned char*) addr[u];
     const unsigned char* grow = base + (size_t) n * row_bytes;
     const unsigned char* urow = base + gate_bytes + (size_t) n * row_bytes;
@@ -705,14 +722,15 @@ template <int T> __device__ void gq_moe_dn_t(const int* __restrict__ hq, const f
 #define GQ_MOE_KERNELS(NAME, T)                                                                                                   \
     extern "C" __global__ void gq_moe_gu_##NAME(const int* xq, const float* xd, const int* uq, const int* un,                    \
                                                 const unsigned long long* addr, int nr, long gate_bytes, long row_bytes, int K,  \
-                                                int N, float* hbuf)                                                               \
-    { gq_moe_gu_t<T>(xq, xd, uq, un, addr, nr, gate_bytes, row_bytes, K, N, hbuf); }                                             \
+                                                int N, float* hbuf, const int* rec_u, int phase)                                  \
+    { gq_moe_gu_t<T>(xq, xd, uq, un, addr, nr, gate_bytes, row_bytes, K, N, hbuf, rec_u, phase); }                               \
     extern "C" __global__ void gq_moe_dn_##NAME(const int* hq, const float* hd, const int* uq, const int* un,                    \
                                                 const unsigned long long* addr, long down_off, long row_bytes, int K, int N,     \
                                                 float* yd)                                                                        \
     { gq_moe_dn_t<T>(hq, hd, uq, un, addr, down_off, row_bytes, K, N, yd); }
 
 GQ_MOE_KERNELS(q8_0, GT_Q8_0)
+GQ_MOE_KERNELS(q2_0, GT_Q2_0)
 GQ_MOE_KERNELS(q6_k, GT_Q6_K)
 GQ_MOE_KERNELS(iq2_s, GT_IQ2_S)
 GQ_MOE_KERNELS(iq3_xxs, GT_IQ3_XXS)
