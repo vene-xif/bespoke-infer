@@ -427,13 +427,25 @@ fn main() -> Result<()> {
                 }
             }
             if decode > 0 {
-                // Decode path at depth: step the next tokens one by one after the prefill.
-                let mut s = 0f64;
-                for p in np - 1..n - 1 {
+                // Prefill vs decode on the same positions (A2): the whole document through one prefill with logits at the
+                // last `decode` positions, then a fresh prefill of the first np tokens and those positions decoded.
+                let tail: Vec<usize> = (np - 1..n - 1).collect();
+                eng.reset()?;
+                let lp = eng.prefill_at(&toks[..n], &rows[..n], &tail)?;
+                eng.reset()?;
+                eng.prefill(&toks[..np - 1], &rows[..np - 1])?;
+                let (mut sp, mut sd, mut agree, mut dmax) = (0f64, 0f64, 0usize, 0f64);
+                let am = |l: &[f32]| l.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |b, (i, &v)| if v > b.1 { (i, v) } else { b }).0;
+                for (k, &p) in tail.iter().enumerate() {
                     let l = eng.step(toks[p], &rows[p])?;
-                    s += nll(&l, toks[p + 1]);
+                    let (a, b) = (nll(&lp[k], toks[p + 1]), nll(&l, toks[p + 1]));
+                    sp += a;
+                    sd += b;
+                    dmax = dmax.max((a - b).abs());
+                    agree += (am(&lp[k]) == am(&l)) as usize;
                 }
-                println!("  decode path, positions {}..{}: mean NLL {:.4} ({} tokens)", np - 1, n - 1, s / decode as f64, decode);
+                println!("  positions {}..{}: prefill-path NLL {:.4}, decode-path NLL {:.4}, max |diff| {:.4}, argmax agree {}/{}",
+                         np - 1, n - 1, sp / decode as f64, sd / decode as f64, dmax, agree, decode);
             }
             Ok(())
         }
