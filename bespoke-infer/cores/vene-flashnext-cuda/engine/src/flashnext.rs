@@ -4792,12 +4792,16 @@ impl<'a> Engine<'a> {
             }
         }
         // Bracket variants (L-109): the load-only bracket split into its costs, and prefetch depth, on the same grid.
-        let brs = ["gemv11", "gemv_ceil_load", "gemv_br_nox", "gemv_br_load8", "gemv_br_nox8", "gemv_ceil_decode", "gemv_br_dec8",
-                   "gemv_br_g12pd2", "batch_gemv12", "gemv_br_g12pd8"];
+        let brs = ["gemv11", "gemv_ceil_load", "gemv_br_nox", "gemv_ceil_decode", "gemv_br_g11k3", "gemv_br_g11lb10", "gemv_br_g11lb12",
+                   "gemv_br_g14", "gemv_br_g14lb10", "gemv_br_g14lb12"];
         let brf: Vec<CudaFunction> = brs.iter().map(|n| m.load_function(if *n == "gemv11" { "batch_gemv11" } else { n })).collect::<Result<_, _>>()?;
         println!("\nbracket variants, T=1, us (load = x + weights, nox = weights only, 8 = 8 tiles in flight per warp; g12pdN = gemv12 with N in flight)");
         println!("{:<74} {:>3} {}", "case", "spl", brs.iter().map(|n| format!("{:>9}", n.trim_start_matches("gemv_").trim_start_matches("batch_").trim_start_matches("br_").trim_start_matches("ceil_"))).collect::<Vec<_>>().join(""));
         for (name, sets, k, n) in &cases {
+            if sets.iter().flatten().any(|d| d.ka != 3 || d.half_k != 0) {
+                println!("{:<74} (not all ka 3: skipped)", name);
+                continue;
+            }
             let count = sets[0].len();
             let dds: Vec<CudaSlice<u8>> = sets.iter().map(|ds| s.clone_htod(&desc_bytes(ds))).collect::<Result<_, _>>()?;
             let tiles_k = k / 16;
@@ -4806,9 +4810,28 @@ impl<'a> Engine<'a> {
             let splits = self.exl3_splits(count, *k, *n);
             let mut part = s.alloc_zeros::<f32>(count * splits as usize * n)?;
             let (ni, ph, ti) = (*n as i32, -1i32, 1i32);
-            let cfg = LaunchConfig { grid_dim: ((n / 16) as u32, count as u32, splits as u32), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+            let xsm = (tiles_k.div_ceil(splits as usize) * 32) as u32;
+            let cfg = LaunchConfig { grid_dim: ((n / 16) as u32, count as u32, splits as u32), block_dim: (128, 1, 1), shared_mem_bytes: xsm };
             let mut line = format!("{:<74} {:>3}", name, splits);
-            for f in &brf {
+            let mut refo: Option<Vec<f32>> = None;
+            let mut ident = String::new();
+            for (bi, f) in brf.iter().enumerate() {
+                if bi == 0 || brs[bi].contains("_g1") {
+                    // Bitwise identity with gemv11 on set 0, with the NaN negative control.
+                    part = s.clone_htod(&vec![f32::from_bits(0xffff_ffff); count * splits as usize * n])?;
+                    let mut b = s.launch_builder(f);
+                    b.arg(&dds[0]).arg(&xb).arg(&mut part).arg(&ni).arg(&splits).arg(&ph).arg(&ti);
+                    unsafe { b.launch(cfg)? };
+                    let o = s.clone_dtoh(&part)?;
+                    match &refo {
+                        None => refo = Some(o),
+                        Some(r) => {
+                            if o.iter().any(|x| x.to_bits() == 0xffff_ffff) || !o.iter().zip(r).all(|(a, b)| a.to_bits() == b.to_bits()) {
+                                ident += &format!(" {}:DIFF", brs[bi]);
+                            }
+                        }
+                    }
+                }
                 let mut run = |i: usize| -> Result<()> {
                     let mut b = s.launch_builder(f);
                     b.arg(&dds[i % dds.len()]).arg(&xb).arg(&mut part).arg(&ni).arg(&splits).arg(&ph).arg(&ti);
@@ -4826,7 +4849,7 @@ impl<'a> Engine<'a> {
                 s.synchronize()?;
                 line += &format!(" {:>8.1}", e0.elapsed_ms(&e1)? as f64 * 1e3 / reps as f64);
             }
-            println!("{line}");
+            println!("{line} {}", if ident.is_empty() { "identical" } else { &ident });
         }
         // Layout / assignment probes (KERNEL-TUNING step 5): GB/s of reading the same trellis bytes four ways.
         println!("\nload-pattern probes (GB/s of trellis bytes; P0 today, P1 4 n-tiles per warp, P2 = P1 with 16-byte loads, P3 repacked [nt][kt] streams)");
