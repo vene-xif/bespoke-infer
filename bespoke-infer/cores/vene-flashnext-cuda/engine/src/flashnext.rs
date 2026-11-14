@@ -688,6 +688,9 @@ struct Kernels {
     conv4: CudaFunction,
     conv4_rows: CudaFunction,
     gdn_rows: CudaFunction,
+    gdn_commit: CudaFunction,
+    ple_conv_v: CudaFunction,
+    ple_commit: CudaFunction,
     gdn: CudaFunction,
     attn_prep: CudaFunction,
     attn_decode: CudaFunction,
@@ -1200,6 +1203,13 @@ pub struct Engine<'a> {
     pub(crate) spec_gdn_in: HashMap<usize, CudaSlice<f32>>,
     pub(crate) spec_ple_hs: Option<CudaSlice<f32>>,
     pub(crate) spec_last: (usize, usize),
+    /// Verify without state writes (D.S.W11 G1, BESPOKE_GDN_COMMIT=1): per-row terms recorded by the verify
+    /// (layer-major at 8-row capacity: decay [nv], normalised keys [nk·dk], deltas [nv·dv], conv inputs [ch]; PLE inputs
+    /// [8][hc·h]), the device tables of S / conv-state pointers per GDN layer, and the rows of a verify not yet
+    /// committed (`gdn_settle` commits them all before anything else reads the state).
+    pub(crate) g_terms: Option<[CudaSlice<f32>; 5]>,
+    pub(crate) g_ptrs: Option<(CudaSlice<u64>, CudaSlice<u64>)>,
+    pub(crate) gdn_pending: Option<usize>,
     /// Tokens of the last step_multi2 (MTP KV fill of the kept rows).
     pub(crate) spec_toks: Vec<u32>,
     /// Prefill pass boundary: the last row's hidden state and position, whose MTP KV waits for the next token.
@@ -1984,6 +1994,9 @@ impl<'a> Engine<'a> {
             conv4: f("conv4_step")?,
             conv4_rows: f("conv4_rows")?,
             gdn_rows: f("gdn_rows")?,
+            gdn_commit: f("gdn_commit")?,
+            ple_conv_v: f("ple_conv_v")?,
+            ple_commit: f("ple_commit")?,
             gdn: f("gdn_step")?,
             attn_prep: f("attn_prep")?,
             attn_decode: f("attn_decode")?,
@@ -2367,6 +2380,9 @@ impl<'a> Engine<'a> {
             spec_snap: None,
             spec_gdn_in: HashMap::new(),
             spec_ple_hs: None,
+            g_terms: None,
+            g_ptrs: None,
+            gdn_pending: None,
             spec_last: (0, 0),
             spec_toks: vec![],
             mtp_pend: None,
@@ -3016,6 +3032,12 @@ impl<'a> Engine<'a> {
 
     /// The n-gram (PLE) block for one row, from that row's staged table rows `e` [ple_embed_dim].
     pub(crate) fn ple_core(&mut self, l: usize, hs: &mut CudaSlice<f32>, e: &CudaSlice<f32>) -> Result<()> {
+        self.ple_core_m(l, hs, e, None)
+    }
+
+    /// `ple_core`; `row = Some(r)` (verify row r with D.S.W11 G1 on): the conv history is read as [history, verify rows
+    /// before r] and not written, row r's conv input goes to the PLE term buffer for `ple_commit`.
+    pub(crate) fn ple_core_m(&mut self, l: usize, hs: &mut CudaSlice<f32>, e: &CudaSlice<f32>, row: Option<usize>) -> Result<()> {
         let c = self.cfg.clone();
         let (h, hc) = (c.hidden_size, c.hc_count);
         let p = format!("{P}.layers.{l}.ple");
@@ -3035,7 +3057,17 @@ impl<'a> Engine<'a> {
         let w = dget(&self.dense, &format!("{p}.conv1d.weight"))?;
         let mut out = tmp::<f32>(&self.gpu.stream, h * hc)?;
         let ch = (h * hc) as i32;
-        {
+        if Self::gdn_commit_on() {
+            use cudarc::driver::DevicePtr;
+            let rows: u64 = match row {
+                Some(_) => self.g_terms.as_ref().ok_or_else(|| anyhow!("ple verify: term buffers missing"))?[4].device_ptr(&s).0,
+                None => 0,
+            };
+            let r = row.unwrap_or(0) as i32;
+            let mut b = s.launch_builder(&self.k.ple_conv_v);
+            b.arg(&gvn).arg(&gv).arg(&mut self.ple_hist).arg(&rows).arg(&r).arg(&w.data).arg(&w.wtype).arg(&mut out).arg(&ch);
+            unsafe { b.launch(cfg1(h * hc, 256))? };
+        } else {
             let mut b = s.launch_builder(&self.k.ple_conv);
             b.arg(&gvn).arg(&gv).arg(&mut self.ple_hist).arg(&w.data).arg(&w.wtype).arg(&mut out).arg(&ch);
             unsafe { b.launch(cfg1(h * hc, 256))? };
@@ -3108,10 +3140,26 @@ impl<'a> Engine<'a> {
         *V.get_or_init(|| std::env::var("BESPOKE_GDN_ROWS").as_deref() == Ok("1"))
     }
 
+    /// Verify without recurrent-state writes + one commit kernel (D.S.W11 G1; needs BESPOKE_GDN_ROWS=1). Opt-in
+    /// (BESPOKE_GDN_COMMIT=1) until gated.
+    pub(crate) fn gdn_commit_on() -> bool {
+        static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *V.get_or_init(|| Self::gdn_rows_on() && std::env::var("BESPOKE_GDN_COMMIT").as_deref() == Ok("1"))
+    }
+
     /// `gdn_core` for `t` rows in two launches (conv4_rows, gdn_rows; bit-identical to `t` gdn_core calls): qkv [t][ch],
     /// z [t][nv*dv], a / bb [t][nv]; returns out [t][nv*dv].
     pub(crate) fn gdn_core_rows(&mut self, l: usize, qkv: &cudarc::driver::CudaView<f32>, z: &cudarc::driver::CudaView<f32>,
                                 a: &cudarc::driver::CudaView<f32>, bb: &cudarc::driver::CudaView<f32>, t: usize) -> Result<CudaSlice<f32>> {
+        self.gdn_core_rows_m(l, qkv, z, a, bb, t, false)
+    }
+
+    /// `gdn_core_rows`; with `verify` (D.S.W11 G1) the conv state and S are not written and the rows' terms go to
+    /// `g_terms` for `gdn_commit` (same kernels, same arithmetic).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn gdn_core_rows_m(&mut self, l: usize, qkv: &cudarc::driver::CudaView<f32>, z: &cudarc::driver::CudaView<f32>,
+                                  a: &cudarc::driver::CudaView<f32>, bb: &cudarc::driver::CudaView<f32>, t: usize,
+                                  verify: bool) -> Result<CudaSlice<f32>> {
         let c = self.cfg.clone();
         let p = format!("{P}.layers.{l}.linear_attn");
         let s = self.gpu.stream.clone();
@@ -3119,10 +3167,21 @@ impl<'a> Engine<'a> {
         let mut conv = tmp::<f32>(&self.gpu.stream, t * ch)?;
         let cw = dget(&self.dense, &format!("{p}.conv1d.weight"))?;
         let (chi, ti) = (ch as i32, t as i32);
+        // Term pointers of this layer (verify mode) or null.
+        let tp: [u64; 4] = if verify {
+            use cudarc::driver::DevicePtr;
+            let gl = self.cfg.layer_types[..l].iter().filter(|x| *x != "full_attention").count();
+            let (nk, nv, dk, dv) = (c.linear_num_key_heads, c.linear_num_value_heads, c.linear_key_head_dim, c.linear_value_head_dim);
+            let g = self.g_terms.as_ref().ok_or_else(|| anyhow!("gdn verify: term buffers missing"))?;
+            let at = |i: usize, per: usize| g[i].device_ptr(&s).0 + (gl * 8 * per * 4) as u64;
+            [at(0, nv), at(1, nk * dk), at(2, nv * dv), at(3, ch)]
+        } else {
+            [0; 4]
+        };
         {
             let st = &mut self.layers[l];
             let mut b = s.launch_builder(&self.k.conv4_rows);
-            b.arg(qkv).arg(st.conv.as_mut().unwrap()).arg(&cw.data).arg(&cw.wtype).arg(&mut conv).arg(&chi).arg(&ti);
+            b.arg(qkv).arg(st.conv.as_mut().unwrap()).arg(&cw.data).arg(&cw.wtype).arg(&mut conv).arg(&chi).arg(&ti).arg(&tp[3]);
             unsafe { b.launch(cfg1(ch, 256))? };
         }
         let vd = c.linear_num_value_heads * c.linear_value_head_dim;
@@ -3136,7 +3195,7 @@ impl<'a> Engine<'a> {
             let st = &mut self.layers[l];
             let mut b = s.launch_builder(&self.k.gdn_rows);
             b.arg(&conv).arg(&chi).arg(a).arg(bb).arg(z).arg(st.s.as_mut().unwrap()).arg(&a_log.data).arg(&dt.data).arg(&nw.data)
-                .arg(&a_log.wtype).arg(&mut out).arg(&nk).arg(&nv).arg(&eps).arg(&ti);
+                .arg(&a_log.wtype).arg(&mut out).arg(&nk).arg(&nv).arg(&eps).arg(&ti).arg(&tp[0]).arg(&tp[1]).arg(&tp[2]);
             unsafe { b.launch(grid(c.linear_num_value_heads, 128, 0))? };
         }
         Ok(out)

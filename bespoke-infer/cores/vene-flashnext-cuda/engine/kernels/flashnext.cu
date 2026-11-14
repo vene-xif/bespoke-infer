@@ -276,8 +276,10 @@ extern "C" __global__ void conv4_step(const float* __restrict__ x, float* __rest
 
 // conv4_step over T rows in one launch (verify; BESPOKE_GDN_ROWS, WORKPLAN N.3): the same per-row arithmetic in row order,
 // x / y [T][ch]. Bit-identical to T conv4_step launches.
+// raw != nullptr (verify without state writes, WORKPLAN D.S.W11 G1): the state is left as is and each row's input is
+// stored to raw [T][ch] for gdn_commit; same arithmetic either way.
 extern "C" __global__ void conv4_rows(const float* __restrict__ x, float* __restrict__ state, const void* __restrict__ w,
-                                      int wtype, float* __restrict__ y, int ch, int T)
+                                      int wtype, float* __restrict__ y, int ch, int T, float* __restrict__ raw)
 {
     int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= ch) return;
@@ -289,8 +291,9 @@ extern "C" __global__ void conv4_rows(const float* __restrict__ x, float* __rest
         float acc = __fmaf_rn(w3, v, __fmaf_rn(w2, s2, __fmaf_rn(w1, s1, __fmul_rn(w0, s0))));
         s0 = s1; s1 = s2; s2 = v;
         y[(size_t) t * ch + c] = silu_(acc);
+        if (raw) raw[(size_t) t * ch + c] = v;
     }
-    state[c * 3] = s0; state[c * 3 + 1] = s1; state[c * 3 + 2] = s2;
+    if (!raw) { state[c * 3] = s0; state[c * 3 + 1] = s1; state[c * 3 + 2] = s2; }
 }
 
 // gdn_step over T rows in one launch: thread j keeps state column j (128 values) in registers across the rows, the
@@ -300,8 +303,11 @@ extern "C" __global__ void __launch_bounds__(128) gdn_rows(const float* __restri
                                     const float* __restrict__ b, const float* __restrict__ z, float* __restrict__ S,
                                     const void* __restrict__ a_log, const void* __restrict__ dt_bias,
                                     const void* __restrict__ norm_w, int pwtype, float* __restrict__ out,
-                                    int nk, int nv, float eps, int T)
+                                    int nk, int nv, float eps, int T, float* __restrict__ t_decay,
+                                    float* __restrict__ t_kk, float* __restrict__ t_delta)
 {
+    // t_decay != nullptr (verify without state writes, D.S.W11 G1): S is not written; each row's terms go to
+    // t_decay [T][nv], t_kk [T][nk][dk] (normalised keys), t_delta [T][nv][dv] for gdn_commit.
     const int dk = 128, dv = 128;
     __shared__ float q[128], kk[128];
     int hv = blockIdx.x, j = threadIdx.x;
@@ -333,6 +339,12 @@ extern "C" __global__ void __launch_bounds__(128) gdn_rows(const float* __restri
 #pragma unroll
         for (int i = 0; i < dk; ++i) { float sv = __fmul_rn(st[i], decay); st[i] = sv; mem = __fmaf_rn(sv, kk[i], mem); }
         float delta = __fmul_rn(__fsub_rn(v, mem), beta);
+        if (t_decay)
+        {
+            if (j == 0) t_decay[(size_t) t * nv + hv] = decay;
+            if (hv % (nv / nk) == 0) t_kk[((size_t) t * nk + hk) * dk + j] = kk[j];
+            t_delta[((size_t) t * nv + hv) * dv + j] = delta;
+        }
         float o = 0.f;
 #pragma unroll
         for (int i = 0; i < dk; ++i) { float sv = __fmaf_rn(kk[i], delta, st[i]); st[i] = sv; o = __fmaf_rn(sv, q[i], o); }
@@ -341,8 +353,47 @@ extern "C" __global__ void __launch_bounds__(128) gdn_rows(const float* __restri
         out[(size_t) t * nv * dv + hv * dv + j] = __fmul_rn(__fmul_rn(__fmul_rn(o, r), nwj), sigm(z[(size_t) t * nv * dv + hv * dv + j]));
         __syncthreads();   // q / kk are rewritten by the next row
     }
+    if (!t_decay)
+    {
 #pragma unroll
-    for (int i = 0; i < dk; ++i) Sh[i * dv + j] = st[i];
+        for (int i = 0; i < dk; ++i) Sh[i * dv + j] = st[i];
+    }
+}
+
+// Commit of a verify (D.S.W11 G1): every GDN layer's S and conv state advanced by the first `keep` verify rows, from
+// the terms gdn_rows / conv4_rows recorded. Per S element the same two rounded operations per row as gdn_rows
+// (st * decay, then fma(kk, delta, ·)), so the state equals what gdn_rows would have written. Grid (nv, layers), 128
+// threads; per layer l: S = (float*) sp[l], conv state = (float*) cp[l], terms at layer stride (cap rows each).
+extern "C" __global__ void __launch_bounds__(128) gdn_commit(const unsigned long long* __restrict__ sp,
+                                    const unsigned long long* __restrict__ cp, const float* __restrict__ t_decay,
+                                    const float* __restrict__ t_kk, const float* __restrict__ t_delta,
+                                    const float* __restrict__ t_raw, int nk, int nv, int ch, int cap, int keep)
+{
+    const int dk = 128, dv = 128;
+    int hv = blockIdx.x, l = blockIdx.y, j = threadIdx.x;
+    int hk = hv / (nv / nk);
+    const float* dec = t_decay + (size_t) l * cap * nv;
+    const float* kk = t_kk + (size_t) l * cap * nk * dk;
+    const float* del = t_delta + (size_t) l * cap * nv * dv;
+    float* Sh = reinterpret_cast<float*>(sp[l]) + (size_t) hv * dk * dv;
+    float d[8], e[8];
+    for (int t = 0; t < keep; ++t) { d[t] = dec[(size_t) t * nv + hv]; e[t] = del[((size_t) t * nv + hv) * dv + j]; }
+    for (int i = 0; i < dk; ++i)
+    {
+        float s = Sh[i * dv + j];
+        for (int t = 0; t < keep; ++t) s = __fmaf_rn(kk[((size_t) t * nk + hk) * dk + i], e[t], __fmul_rn(s, d[t]));
+        Sh[i * dv + j] = s;
+    }
+    // Conv state: the last 3 of [s0, s1, s2, raw_0 .. raw_{keep-1}], channels strided over the layer's blocks.
+    float* cs = reinterpret_cast<float*>(cp[l]);
+    const float* raw = t_raw + (size_t) l * cap * ch;
+    for (int c = hv * 128 + j; c < ch; c += nv * 128)
+    {
+        float w[11];
+        w[0] = cs[c * 3]; w[1] = cs[c * 3 + 1]; w[2] = cs[c * 3 + 2];
+        for (int t = 0; t < keep; ++t) w[3 + t] = raw[(size_t) t * ch + c];
+        cs[c * 3] = w[keep]; cs[c * 3 + 1] = w[keep + 1]; cs[c * 3 + 2] = w[keep + 2];
+    }
 }
 
 // One block per value head (128 threads = value dims). conv: [q (nk*dk) | k (nk*dk) | v (nv*dv)] after conv+SiLU.
@@ -700,6 +751,43 @@ extern "C" __global__ void ple_conv(const float* __restrict__ gvn, const float* 
     for (int i = 0; i < HL - 1; ++i) hs[i] = hs[i + 1];
     hs[HL - 1] = x;
     out[c] = gv[c] + silu_(acc);
+}
+
+// ple_conv with the history read as [hist, rows[0 .. r)] (verify row r without history writes, D.S.W11 G1; row r's
+// input stored to rows[r]) or, with rows == nullptr, written as ple_conv does (plain decode while the commit path is on).
+// One kernel and pinned arithmetic for both, so verify and plain decode agree bit for bit.
+extern "C" __global__ void ple_conv_v(const float* __restrict__ gvn, const float* __restrict__ gv, float* __restrict__ hist,
+                                      float* __restrict__ rows, int r, const void* __restrict__ w, int wtype,
+                                      float* __restrict__ out, int ch)
+{
+    const int K = 4, DIL = 3, HL = (K - 1) * DIL;
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= ch) return;
+    float* hs = hist + (size_t) c * HL;
+    float x = gvn[c];
+    float acc = __fmul_rn(ldw(w, wtype, c * K + 3), x);
+    for (int j = 0; j < K - 1; ++j)
+    {
+        int back = (K - 1 - j) * DIL;
+        float hv = (rows && back <= r) ? rows[(size_t) (r - back) * ch + c] : hs[HL - back + (rows ? r : 0)];
+        acc = __fmaf_rn(ldw(w, wtype, c * K + j), hv, acc);
+    }
+    if (rows) rows[(size_t) r * ch + c] = x;
+    else { for (int i = 0; i < HL - 1; ++i) hs[i] = hs[i + 1]; hs[HL - 1] = x; }
+    out[c] = __fadd_rn(gv[c], silu_(acc));
+}
+
+// The PLE history advanced by the first `keep` verify rows: the last HL of [hist, rows[0 .. keep)].
+extern "C" __global__ void ple_commit(float* __restrict__ hist, const float* __restrict__ rows, int ch, int keep)
+{
+    const int HL = 9;
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= ch) return;
+    float* hs = hist + (size_t) c * HL;
+    float w[HL + 8];
+    for (int i = 0; i < HL; ++i) w[i] = hs[i];
+    for (int t = 0; t < keep; ++t) w[HL + t] = rows[(size_t) t * ch + c];
+    for (int i = 0; i < HL; ++i) hs[i] = w[keep + i];
 }
 
 // ------------------------------------------------------------------------------------------------ batched EXL3 (MoE)
