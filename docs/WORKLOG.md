@@ -1368,3 +1368,22 @@ Entry template:
 - Plan: docs/engine-review/04-attention-depth.md, WORKPLAN D.S.W13 (A1 drafter attention arms + depth eval, A2
   correctness at depth — never checked past 4k, A3 one-pass verify scoring + kv_cap-independent grids, A4 select,
   A5 post-prefill cache, A6 width parity, A7 f16 block keys). Files left uncommitted for the main session.
+
+## Q.4 + W11 G1 — state at usage limit · 2026-11-14
+- Q.4 KL vs BF16, all 21 reference cases (32,359 positions), serving config (q8 KV, 256k native RoPE, pk12):
+  3.18 decode 0.1664 / prefill 0.1585 (top-1 0.900); 3.68 decode 0.0884 / prefill 0.0857 (top-1 0.920) — 3.68 better
+  on every case. 5.05: first run failed (dir is `_h6_ng6`; q4.sh now globs the quant dir), rerun in progress →
+  /mnt/barbara/bespoke/sim/q4-505-1114.log and q4-kl-5.05-*.kl.
+- Queued after it on VENE (sim/q368d.sh → sim/q368d-1114.log): kd.sh "q318=" "q368=QUANT=3.68" + ks.sh x2 per quant
+  (kd.sh arms may set QUANT=; configs/shell-vene-368.toml regenerated from shell-vene.toml in 1f162c8).
+- Next on GPU: sim/gdnr.sh (W0f gate: kd rows0 vs rows=BESPOKE_GDN_ROWS=1 + KL decode/prefill vs q4-kl-3.18-*).
+- W11 G1 (verify without state writes + gdn_commit) IN PROGRESS, UNCOMMITTED, NOT COMPILED, in the cherry working copy:
+  kernels/flashnext.cu (conv4_rows / gdn_rows take nullable term pointers; new gdn_commit, ple_conv_v, ple_commit) and
+  src/flashnext.rs (kernel handles, g_terms / g_ptrs / gdn_pending fields, gdn_commit_on() = GDN_ROWS=1 &&
+  BESPOKE_GDN_COMMIT=1, gdn_core_rows_m verify mode, ple_core_m row mode). Still to do: prefill.rs — allocate g_terms
+  (5 buffers: decay 36·8·nv, kk 36·8·nk·dk, delta 36·8·nv·dv, raw 36·8·ch, ple 8·hc·h) + g_ptrs tables in spec_buffers;
+  step_body_multi skips snapshot / spec_gdn_in / spec_ple_hs copies and calls gdn_core_rows_m(verify) + ple_core_m(Some(r))
+  when commit is on; spec_rollback always commits (also keep == t) via a body launching gdn_commit (grid nv × 36) +
+  ple_commit + last_hs copy; gdn_settle() (commit all pending) at step / step_multi2 / prefill* / state_snapshot /
+  export_checkpoint*, pending cleared at reset / import / state_restore. Then BESPOKE_SKIP_NVCC=1 cargo check, build on
+  VENE, gate per docs/engine-review/02-gdn-state.md. Plan + design: that doc (G1).
