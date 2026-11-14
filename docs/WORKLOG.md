@@ -1291,3 +1291,18 @@ Entry template:
 - Reading: 3.68 is the EXL3 sweet spot on VENE (−36 % KL, ~same speed at depth, −9…−14 % at 8k). Script sim/q505.sh.
 - D.S W1.1–W1.3 in progress (cuda LOG L-113): parallel n-gram rows, deferred cache update, greedy drafts option,
   lean draft host path.
+
+## Q · q8 KV, 256k, packing — state at usage limit · 2026-11-14
+- Q.1 done: configs 256k, native RoPE; Strata wrappers --kv int8 --max-context 262144, no rope scaling (.bak-1114 kept).
+- Q.2 q8 KV done (default on, BESPOKE_KV_Q8=0 fp16): gates passed — fp16 path reproduces old fingerprints (37261ee9…);
+  q8 streamed == resident (b372af86…), plain == speculative; KL vs BF16 (3.18, native RoPE) decode 0.1650 (fp16 0.1684),
+  prefill 0.1706 (fp16 0.1651). Prompt cache dir now pcache-q8. Script sim/q8g.sh.
+- Q.3 n-gram pk12: engine hook done (NgramTable reads ngram-pk12.bin when present); full pass DONE →
+  /mnt/barbara/bespoke/models/flash-next-ngram-pk12 (2,560,696 exception rows). TODO: `ngram_pack --verify` bf16 vs pk12,
+  then switch --ngram to the pk12 dir (configs + sim scripts), fingerprints + ks.sh.
+- W0c+W0d dense packing (wtype 5) committed in 6e667ef — which also swept in the fork's untested GDN edits (fixed by the
+  fork in 7ed23ac). The packing gate (kd.sh "pack0=BESPOKE_HC_PACK=0" vs "pack=") was started on the contaminated build
+  and killed: RERUN it on the current build (1ff5745, built on VENE).
+- Q.4 pending: KL (prefill + decode, all reference cases) for 3.68 and 5.05 at the new config; decode test 3.68
+  (kd.sh greedy + ks.sh sampled, 8k / 32k) — with --ngram pointing at the pk12 dir once verified.
+- Lesson: stage only own paths (`git add <files>`), never `git add bespoke-infer`, while a fork shares the working copy.
