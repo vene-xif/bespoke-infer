@@ -56,6 +56,40 @@ pub fn block(ty: GgmlType, x: &[u8], y: &mut [f32]) -> Result<()> {
                 y[j] = d * (x[2 + j] as i8) as f32;
             }
         }
+        Q2_0 => {
+            // d @0, qs[16] @2: 2 bits per value, 00 / 01 / 10 / 11 = −1 / 0 / +1 / +2.
+            let d = h(x, 0);
+            for j in 0..64 {
+                let q = (x[2 + j / 4] >> ((j % 4) * 2)) & 3;
+                y[j] = (q as i32 - 1) as f32 * d;
+            }
+        }
+        Q4_K | Q5_K => {
+            // d @0, dmin @2, scales[12] @4; Q5_K: qh[32] @16, qs[128] @48; Q4_K: qs[128] @16.
+            let (d, dmin) = (h(x, 0), h(x, 2));
+            let sm = |j: usize| -> (u8, u8) {
+                let q = &x[4..16];
+                if j < 4 {
+                    (q[j] & 63, q[j + 4] & 63)
+                } else {
+                    ((q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4), (q[j + 4] >> 4) | ((q[j] >> 6) << 4))
+                }
+            };
+            let q5 = ty == Q5_K;
+            let qs0 = if q5 { 48 } else { 16 };
+            for (n, j) in (0..256).step_by(64).enumerate() {
+                let (s1, m1) = sm(2 * n);
+                let (s2, m2) = sm(2 * n + 1);
+                let (d1, mn1, d2, mn2) = (d * s1 as f32, dmin * m1 as f32, d * s2 as f32, dmin * m2 as f32);
+                let (u1, u2) = (1u8 << (2 * n), 2u8 << (2 * n));
+                for l in 0..32 {
+                    let q = x[qs0 + 32 * n + l];
+                    let (hi1, hi2) = if q5 { (if x[16 + l] & u1 != 0 { 16 } else { 0 }, if x[16 + l] & u2 != 0 { 16 } else { 0 }) } else { (0, 0) };
+                    y[j + l] = d1 * ((q & 0xF) as i32 + hi1) as f32 - mn1;
+                    y[j + 32 + l] = d2 * ((q >> 4) as i32 + hi2) as f32 - mn2;
+                }
+            }
+        }
         Q6_K => {
             // ql[128] @0, qh[64] @128, scales i8[16] @192, d @208.
             let d = h(x, 208);
