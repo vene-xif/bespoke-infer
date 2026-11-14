@@ -1425,6 +1425,7 @@ impl<'a> Engine<'a> {
 
     pub fn reset(&mut self) -> Result<()> {
         self.flush_cache()?;
+        self.gdn_pending = None;
         let s = self.gpu.stream.clone();
         for st in &mut self.layers {
             for buf in [&mut st.conv, &mut st.s, &mut st.raw_keys, &mut st.block_keys].into_iter().flatten() {
@@ -1523,6 +1524,7 @@ impl<'a> Engine<'a> {
     /// reused); returns the slot. Attention KV needs no copy: it is positional.
     pub fn state_snapshot(&mut self) -> Result<usize> {
         use cudarc::driver::DevicePtr;
+        self.gdn_settle()?;
         let s = self.gpu.stream.clone();
         let ptrs: Vec<(u64, usize)> = self.state_bufs().iter().map(|b| (b.device_ptr(&s).0, b.len() * 4)).collect();
         let pos = self.pos;
@@ -1568,6 +1570,7 @@ impl<'a> Engine<'a> {
     /// Restore the checkpoint at `pos`; drops later checkpoints (they describe another continuation now).
     pub fn state_restore(&mut self, pos: usize) -> Result<()> {
         use cudarc::driver::DevicePtr;
+        self.gdn_pending = None;
         let i = self.snaps.iter().position(|x| x.0 == pos).ok_or_else(|| anyhow!("no checkpoint at {pos}"))?;
         let s = self.gpu.stream.clone();
         let host = self.snaps[i].1;
@@ -1699,6 +1702,7 @@ impl<'a> Engine<'a> {
     /// layer. (Heap copy; the serve path uses `export_checkpoint_pinned`.)
     pub fn export_checkpoint(&mut self, pos: usize) -> Result<Vec<u8>> {
         self.flush_cache()?;
+        self.gdn_settle()?;
         let (snap_ptr, snap_bytes, secs) = self.checkpoint_layout(pos)?;
         self.xfer_t = (0.0, 0.0);
         let total = 24 + snap_bytes + secs.iter().map(|x| 8 + x.map_or(0, |y| y.1)).sum::<usize>() + self.trailer_bytes(pos);
@@ -1737,6 +1741,7 @@ impl<'a> Engine<'a> {
     pub fn export_checkpoint_pinned(&mut self, pos: usize, arena: &std::sync::Arc<crate::ckpt::PinnedArena>)
         -> Result<Option<crate::ckpt::PinnedBlob>> {
         self.flush_cache()?;
+        self.gdn_settle()?;
         let (snap_ptr, snap_bytes, secs) = self.checkpoint_layout(pos)?;
         let total = 24 + snap_bytes + secs.iter().map(|x| 8 + x.map_or(0, |y| y.1)).sum::<usize>() + self.trailer_bytes(pos);
         let Some(blob) = arena.alloc(total) else { return Ok(None) };
@@ -1775,12 +1780,14 @@ impl<'a> Engine<'a> {
     /// Load a state written by `export_checkpoint`.
     pub fn import_checkpoint(&mut self, data: &[u8]) -> Result<usize> {
         self.flush_cache()?;
+        self.gdn_pending = None;
         self.import_from(crate::ckpt::CkSource::Slice(data, 0), None)
     }
 
     /// Load a state from the pinned arena (DMA straight from it).
     pub fn import_checkpoint_pinned(&mut self, blob: &crate::ckpt::PinnedBlob) -> Result<usize> {
         self.flush_cache()?;
+        self.gdn_pending = None;
         self.import_from(crate::ckpt::CkSource::Blob(blob, 0), None)
     }
 
@@ -1788,11 +1795,13 @@ impl<'a> Engine<'a> {
     /// state and the first `target` positions of the KV.
     pub fn import_checkpoint_at(&mut self, data: &[u8], target: usize) -> Result<usize> {
         self.flush_cache()?;
+        self.gdn_pending = None;
         self.import_from(crate::ckpt::CkSource::Slice(data, 0), Some(target))
     }
 
     pub fn import_checkpoint_pinned_at(&mut self, blob: &crate::ckpt::PinnedBlob, target: usize) -> Result<usize> {
         self.flush_cache()?;
+        self.gdn_pending = None;
         self.import_from(crate::ckpt::CkSource::Blob(blob, 0), Some(target))
     }
 
@@ -2973,6 +2982,7 @@ impl<'a> Engine<'a> {
     /// One decode step: consume `token` at position `self.pos`, with its n-gram table rows, and return logits.
     pub fn step(&mut self, token: u32, ngram_ids: &[u64]) -> Result<Vec<f32>> {
         self.flush_cache()?;
+        self.gdn_settle()?;
         ensure!(self.pos < self.max_ctx, "context full");
         self.ensure_kv(self.pos + 1)?;
         let c = self.cfg.clone();
@@ -3138,6 +3148,39 @@ impl<'a> Engine<'a> {
     pub(crate) fn gdn_rows_on() -> bool {
         static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *V.get_or_init(|| std::env::var("BESPOKE_GDN_ROWS").as_deref() == Ok("1"))
+    }
+
+    /// D.S.W11 G1: every GDN layer's S / conv state and the PLE history advanced by the first `keep` rows of the
+    /// pending verify (gdn_commit + ple_commit; capturable).
+    pub(crate) fn gdn_commit_launch(&mut self, keep: usize) -> Result<()> {
+        use cudarc::driver::DevicePtr;
+        let c = self.cfg.clone();
+        let s = self.gpu.stream.clone();
+        let (sp, cp) = self.g_ptrs.as_ref().ok_or_else(|| anyhow!("gdn commit: pointer tables missing"))?;
+        let g = self.g_terms.as_ref().ok_or_else(|| anyhow!("gdn commit: term buffers missing"))?;
+        let ngl = sp.len();
+        let ch = 2 * c.linear_num_key_heads * c.linear_key_head_dim + c.linear_num_value_heads * c.linear_value_head_dim;
+        let (nk, nv, chi, cap, kp) = (c.linear_num_key_heads as i32, c.linear_num_value_heads as i32, ch as i32, 8i32, keep as i32);
+        {
+            let mut b = s.launch_builder(&self.k.gdn_commit);
+            b.arg(sp).arg(cp).arg(&g[0]).arg(&g[1]).arg(&g[2]).arg(&g[3]).arg(&nk).arg(&nv).arg(&chi).arg(&cap).arg(&kp);
+            unsafe { b.launch(LaunchConfig { grid_dim: (nv as u32, ngl as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 })? };
+        }
+        let pch = (c.hc_count * c.hidden_size) as i32;
+        let rows = g[4].device_ptr(&s).0;
+        let mut b = s.launch_builder(&self.k.ple_commit);
+        b.arg(&mut self.ple_hist).arg(&rows).arg(&pch).arg(&kp);
+        unsafe { b.launch(cfg1(pch as usize, 256))? };
+        Ok(())
+    }
+
+    /// D.S.W11 G1: a verify not yet committed (the backend did not call accept) is committed whole before anything
+    /// else reads or replaces the recurrent state.
+    pub(crate) fn gdn_settle(&mut self) -> Result<()> {
+        if let Some(t) = self.gdn_pending.take() {
+            self.gdn_commit_launch(t)?;
+        }
+        Ok(())
     }
 
     /// Verify without recurrent-state writes + one commit kernel (D.S.W11 G1; needs BESPOKE_GDN_ROWS=1). Opt-in

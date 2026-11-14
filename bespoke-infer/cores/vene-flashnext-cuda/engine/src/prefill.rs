@@ -507,6 +507,7 @@ impl<'a> Engine<'a> {
 
     pub fn prefill(&mut self, tokens: &[u32], ngram_ids: &[Vec<u64>]) -> Result<Vec<f32>> {
         self.flush_cache()?;
+        self.gdn_settle()?;
         Ok(self.prefill_impl(tokens, ngram_ids, false)?.pop().unwrap_or_default())
     }
 
@@ -516,6 +517,7 @@ impl<'a> Engine<'a> {
     /// independent of the pass length since L-064).
     pub fn prefill_ckpt(&mut self, tokens: &[u32], ngram_ids: &[Vec<u64>], cks: &[usize]) -> Result<Vec<f32>> {
         self.flush_cache()?;
+        self.gdn_settle()?;
         ensure!(cks.len() <= 2, "at most two checkpoints per prefill");
         for &ck in cks {
             ensure!(ck >= self.pos && ck <= self.pos + tokens.len(), "checkpoint {ck} outside the prefill");
@@ -575,12 +577,14 @@ impl<'a> Engine<'a> {
     /// As `prefill`, but logits for every position (testing against references).
     pub fn prefill_all(&mut self, tokens: &[u32], ngram_ids: &[Vec<u64>]) -> Result<Vec<Vec<f32>>> {
         self.flush_cache()?;
+        self.gdn_settle()?;
         self.prefill_impl(tokens, ngram_ids, true)
     }
 
     /// As `prefill`, but logits only at `want` (positions within `tokens`, ascending), in that order.
     pub fn prefill_at(&mut self, tokens: &[u32], ngram_ids: &[Vec<u64>], want: &[usize]) -> Result<Vec<Vec<f32>>> {
         self.flush_cache()?;
+        self.gdn_settle()?;
         self.pf_want = Some(want.to_vec());
         let r = self.prefill_impl(tokens, ngram_ids, true);
         self.pf_want = None;
@@ -824,6 +828,7 @@ impl<'a> Engine<'a> {
     /// kernels (positions come from the per-row scalars on the device) so a graph replays at any position.
     pub fn step_multi2(&mut self, tokens: &[u32], ngram_ids: &[Vec<u64>]) -> Result<Vec<Vec<f32>>> {
         self.flush_cache()?;
+        self.gdn_settle()?;
         let c = self.cfg.clone();
         let (h, hc, t) = (c.hidden_size, c.hc_count, tokens.len());
         ensure!((1..=8).contains(&t) && ngram_ids.len() == t, "step_multi2: 1..=8 tokens");
@@ -880,6 +885,10 @@ impl<'a> Engine<'a> {
             self.step_body_multi(t, p0)?;
         }
         let hz2 = std::time::Instant::now();
+        // D.S.W11 G1: the verify left the recurrent state as it was; spec_rollback (or gdn_settle) commits the kept rows.
+        if Self::gdn_commit_on() {
+            self.gdn_pending = Some(t);
+        }
         self.pos += t;
         self.spec_last = (p0, t);
         self.spec_toks = tokens.to_vec();
@@ -916,11 +925,34 @@ impl<'a> Engine<'a> {
 
     /// Allocate the rollback buffers once (outside graph capture).
     fn spec_buffers(&mut self) -> Result<()> {
+        let c = self.cfg.clone();
+        let s = self.gpu.stream.clone();
+        if Self::gdn_commit_on() {
+            // D.S.W11 G1: per-row terms at 8-row capacity (layer-major) and the per-GDN-layer state pointer tables,
+            // instead of the snapshot (113 MB) and the per-layer rollback inputs.
+            if self.g_terms.is_some() {
+                return Ok(());
+            }
+            use cudarc::driver::DevicePtr;
+            let (nk, nv, dk, dv) = (c.linear_num_key_heads, c.linear_num_value_heads, c.linear_key_head_dim, c.linear_value_head_dim);
+            let ch = 2 * nk * dk + nv * dv;
+            let gls: Vec<usize> = (0..c.num_hidden_layers).filter(|&l| c.layer_types[l] != "full_attention").collect();
+            let n = gls.len() * 8;
+            self.g_terms = Some([
+                s.alloc_zeros::<f32>(n * nv)?,
+                s.alloc_zeros::<f32>(n * nk * dk)?,
+                s.alloc_zeros::<f32>(n * nv * dv)?,
+                s.alloc_zeros::<f32>(n * ch)?,
+                s.alloc_zeros::<f32>(8 * c.hc_count * c.hidden_size)?,
+            ]);
+            let sp: Vec<u64> = gls.iter().map(|&l| self.layers[l].s.as_ref().unwrap().device_ptr(&s).0).collect();
+            let cp: Vec<u64> = gls.iter().map(|&l| self.layers[l].conv.as_ref().unwrap().device_ptr(&s).0).collect();
+            self.g_ptrs = Some((s.clone_htod(&sp)?, s.clone_htod(&cp)?));
+            return Ok(());
+        }
         if self.spec_snap.is_some() {
             return Ok(());
         }
-        let c = self.cfg.clone();
-        let s = self.gpu.stream.clone();
         let n: usize = self.state_bufs().iter().map(|b| b.len()).sum();
         self.spec_snap = Some(s.alloc_zeros::<f32>(n)?);
         self.spec_ple_hs = Some(s.alloc_zeros::<f32>(8 * c.hc_count * c.hidden_size)?);
@@ -946,6 +978,33 @@ impl<'a> Engine<'a> {
             let hs = self.hs_m_dev.clone();
             let toks = self.spec_toks[1..keep].to_vec();
             self.mtp_kv_rows(&hs.slice(0..(keep - 1) * row), &toks, p0)?;
+        }
+        if Self::gdn_commit_on() {
+            // D.S.W11 G1: commit the kept rows (also keep == t); one graph per kept-row count.
+            let graphs_on = self.prof.is_none() && std::env::var("BESPOKE_GRAPH").as_deref() != Ok("0");
+            let s = self.gpu.stream.clone();
+            let row = self.cfg.hc_count * self.cfg.hidden_size;
+            if graphs_on {
+                let key = (0usize, keep);
+                if !self.graphs_rb.contains_key(&key) {
+                    s.begin_capture(cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
+                    let r = self.gdn_commit_launch(keep).and_then(|_| {
+                        s.memcpy_dtod(&self.hs_m_dev.slice((keep - 1) * row..keep * row), &mut self.last_hs)?;
+                        Ok(())
+                    });
+                    let g = s.end_capture(cudarc::driver::sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH)?;
+                    r?;
+                    self.graphs_rb.insert(key, g.ok_or_else(|| anyhow!("empty graph"))?);
+                }
+                self.graphs_rb[&key].launch()?;
+            } else {
+                self.gdn_commit_launch(keep)?;
+                s.memcpy_dtod(&self.hs_m_dev.slice((keep - 1) * row..keep * row), &mut self.last_hs)?;
+            }
+            self.gdn_pending = None;
+            self.pos = p0 + keep;
+            self.spec_last = (p0, keep);
+            return self.flush_cache();
         }
         if keep == t {
             return self.flush_cache();
@@ -1050,8 +1109,9 @@ impl<'a> Engine<'a> {
         cp(self.emb_m_dev.device_ptr(&s).0, self.emb_m_host as *const _, t * row * 4)?;
         cp(self.ng_m_dev.device_ptr(&s).0, self.ng_m_host as *const _, t * c.ple_embed_dim * 4)?;
         s.memset_zeros(&mut self.stage_ctr)?;
-        // Recurrent state before this step (for speculation rollback).
-        {
+        // Recurrent state before this step (for speculation rollback; not needed with D.S.W11 G1's commit).
+        let commit = Self::gdn_commit_on();
+        if !commit {
             let mut snap = self.spec_snap.take().unwrap();
             let mut off = 0usize;
             let ptrs: Vec<(u64, usize)> = self.state_bufs().iter().map(|b| (b.device_ptr(&s).0, b.len())).collect();
@@ -1070,7 +1130,7 @@ impl<'a> Engine<'a> {
         self.mark("m_setup")?;
         for l in 0..crate::flashnext::debug_layers(c.num_hidden_layers) {
             if c.ple_layer_ids.contains(&(l + 1)) {
-                {
+                if !commit {
                     let mut ph = self.spec_ple_hs.take().unwrap();
                     s.memcpy_dtod(&hs, &mut ph.slice_mut(0..t * row))?;
                     self.spec_ple_hs = Some(ph);
@@ -1080,7 +1140,7 @@ impl<'a> Engine<'a> {
                     s.memcpy_dtod(&hs.slice(r * row..(r + 1) * row), &mut hr)?;
                     let mut ng = tmp::<f32>(&s, c.ple_embed_dim)?;
                     s.memcpy_dtod(&self.ng_m_dev.slice(r * c.ple_embed_dim..(r + 1) * c.ple_embed_dim), &mut ng)?;
-                    self.ple_core(l, &mut hr, &ng)?;
+                    self.ple_core_m(l, &mut hr, &ng, if commit { Some(r) } else { None })?;
                     s.memcpy_dtod(&hr, &mut hs.slice_mut(r * row..(r + 1) * row))?;
                 }
             }
@@ -1122,7 +1182,7 @@ impl<'a> Engine<'a> {
                 let bb = self.gemv_t(&format!("{p}.in_proj_b.weight"), &mixed, t)?;
                 let a = self.gemv_t(&format!("{p}.in_proj_a.weight"), &mixed, t)?;
                 let (nq, nz, nb) = (qkv.len() / t, z.len() / t, bb.len() / t);
-                {
+                if !commit {
                     let mut gi = self.spec_gdn_in.remove(&l).unwrap();
                     let (oz, oa, ob) = (8 * nq, 8 * nq + 8 * nz, 8 * nq + 8 * nz + 8 * nb);
                     s.memcpy_dtod(&qkv, &mut gi.slice_mut(0..t * nq))?;
@@ -1133,7 +1193,7 @@ impl<'a> Engine<'a> {
                 }
                 // All rows in two launches, state in registers; the single-row path runs the same kernels (L-114).
                 let outs = if Self::gdn_rows_on() {
-                    self.gdn_core_rows(l, &qkv.slice(..), &z.slice(..), &a.slice(..), &bb.slice(..), t)?
+                    self.gdn_core_rows_m(l, &qkv.slice(..), &z.slice(..), &a.slice(..), &bb.slice(..), t, commit)?
                 } else {
                     let mut outs = tmp::<f32>(&s, t * nz)?;
                     for r in 0..t {
