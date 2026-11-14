@@ -5992,7 +5992,7 @@ impl<'a> Engine<'a> {
         }
         let xin = xp_store.as_ref().unwrap_or(x);
         let mut y = tmp::<f32>(s, rows * t.n)?;
-        if crate::gguf::gq_on() {
+        if crate::gguf::gq_on() && t.gq {
             if let Some(f) = k.gq.get(&t.ty) {
                 let (xq, xd) = self.gq_quantize(xin, t.k, rows)?;
                 let (rb, ki, ni, ys, ti) = (t.row_bytes as i64, t.k as i32, t.n as i32, t.n as i64, rows as i32);

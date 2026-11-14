@@ -23,6 +23,10 @@ pub fn gq_on() -> bool {
     *V.get_or_init(|| std::env::var("BESPOKE_GQ").as_deref() != Ok("0"))
 }
 
+fn gq_allowed(hf: &str) -> bool {
+    !std::env::var("BESPOKE_GQ_SKIP").unwrap_or_default().split(',').any(|p| !p.is_empty() && hf.contains(p))
+}
+
 pub fn gguf_paths() -> Option<Vec<PathBuf>> {
     std::env::var("BESPOKE_GGUF").ok().filter(|s| !s.is_empty()).map(|s| s.split(',').map(PathBuf::from).collect())
 }
@@ -130,6 +134,8 @@ pub struct GgTensor {
     pub row_bytes: usize,
     /// The input in the converter's order: x'[i] = x[perm[i]] before the GEMV (GDN out_proj).
     pub in_perm: Option<CudaSlice<i32>>,
+    /// G.S: run with int8 activations (BESPOKE_GQ_SKIP=substr,… keeps matching linears on the f32 path).
+    pub gq: bool,
 }
 
 /// Routed experts of one layer in the store: types and byte layout of [gate rows][up rows][down rows].
@@ -235,7 +241,7 @@ pub fn load(g: &Gguf, cfg: &Config, s: &Arc<CudaStream>, wtype_of: &dyn Fn(&str)
             Some(p) => Some(s.clone_htod(&p.iter().map(|&x| x as i32).collect::<Vec<i32>>())?),
             None => None,
         };
-        out.lin.insert(hf.to_owned(), GgTensor { data: s.clone_htod(&data)?, ty: t.ty, k: t.dims[0], n: t.dims[1], row_bytes: t.row_bytes(), in_perm });
+        out.lin.insert(hf.to_owned(), GgTensor { data: s.clone_htod(&data)?, ty: t.ty, k: t.dims[0], n: t.dims[1], row_bytes: t.row_bytes(), in_perm, gq: gq_allowed(hf) });
         out.covers.insert(format!("{hf}.trellis"));
         out.covers.insert(hf.to_owned());
         Ok(())
@@ -280,7 +286,7 @@ pub fn load(g: &Gguf, cfg: &Config, s: &Arc<CudaStream>, wtype_of: &dyn Fn(&str)
             let mut data = g.bytes(&qi.name)?.to_vec();
             data.extend_from_slice(g.bytes(&ki.name)?);
             let hf = format!("{a}.indexer.index_qk_proj");
-            out.lin.insert(hf.clone(), GgTensor { data: s.clone_htod(&data)?, ty: GgmlType::BF16, k: qi.dims[0], n: qi.dims[1] + ki.dims[1], row_bytes: qi.row_bytes(), in_perm: None });
+            out.lin.insert(hf.clone(), GgTensor { data: s.clone_htod(&data)?, ty: GgmlType::BF16, k: qi.dims[0], n: qi.dims[1] + ki.dims[1], row_bytes: qi.row_bytes(), in_perm: None, gq: gq_allowed(&hf) });
             out.covers.insert(format!("{hf}.trellis"));
         } else {
             let a = format!("{hl}.linear_attn");
