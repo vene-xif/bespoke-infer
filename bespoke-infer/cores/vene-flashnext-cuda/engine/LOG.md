@@ -1697,3 +1697,10 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
 - kd.sh ms per round (old / warp): 8k 35.23, 35.93 / 35.55, 35.69; 32k 37.15, 37.39 / 37.09, 37.15 — noise. The rotation
   gap is not the butterfly's synchronization; next step is a per-kernel nsys breakdown of the rotation launches (count
   and µs per round vs Strata) before another change (recipe step 1 skipped here — the lesson).
+
+## L-112 · Speculation rollback captured as a graph per (rows, kept rows) — NO GAIN (kept; BESPOKE_RB_GRAPH=0 eager)
+- Graph-level nsys (8k greedy spec-eval): per round verify graph 31.1 ms; between verifies 6.0 ms = MTP draft graphs
+  2.6 (2.9 × 0.88 ms) + copies 1.1 (124 D2D restore + 13 D2H) + GPU idle 2.3. Node-level tracing had inflated the
+  idle (5.8 ms) and graph launch host time (0.78 ms; 0.006–0.019 ms without nsys).
+- Rollback graph: fingerprints identical; kd.sh 35.46 / 35.79 vs eager 34.78 / 35.69 ms per round (8k), 37.04 / 37.27
+  vs 36.81 / 37.33 (32k) — noise. The rollback's cost is GPU work, not launch latency.

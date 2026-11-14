@@ -390,6 +390,24 @@ head + sampling +0.8, GDN / router / norms +1.3. Owner: do these three in sequen
 - [ ] D.3 Fewer launches + concurrency: fuse norms / routing glue / GDN conv+step; draft head on a side stream.
 - [ ] D.4 Decode test: harness `sim/kd.sh` (greedy, fingerprints, ms per round) + W1 / W2 through the shell vs Strata.
 
+### D.S · Speculative loop (Strata study 01, 2026-11-14; plan in docs/strata-study/01-speculative-round.md)
+
+Correction to the intro above: rounds are **not** the same — Strata 275 rounds / 1.23 drafts per round, ours 212 /
+2.06 (equal acceptance 0.70). Per output token: ours 15.1 ms vs Strata 12.8 (+18 %), not +53 %. Our fixed cost per
+round (~24 ms) makes long windows good for us, so Strata's window rule must not be copied before the fixed cost
+drops. Biggest win first (expected ms per output token at 8k; all exact):
+
+- [ ] D.S.W1 Cut the per-round fixed cost: host-gap measurement (BESPOKE_HOST_TIME), greedy drafts for sampled
+  requests, lean draft chain (4a), graph chain with conditional nodes (4b). −0.6 … −1.2.
+- [ ] D.S.W2 MTP-layer experts resident in VRAM (Strata parity). −0.2 … −0.5.
+- [ ] D.S.W3 Cost-model window rule (cumulative Π p ≥ (c_row + c_draft) / ms per token), after a calibration check.
+  −0.3 … −0.8.
+- [ ] D.S.W4 Prompt-lookup on (Strata parity) — A/B on W1–W5.
+- [ ] D.S.W5 Cheaper rollback (restore less / per-row GDN state ring). −0.3 … −0.5.
+- [ ] D.S.W6 32k draft head (FR-Spec / VocabTrim). ≈ −0.15.
+- [ ] D.S.W7–W9 Drafter-only expert top-k; fused head GEMV + argmax / priority stream; MTP fine-tune (later).
+- Not doing: tree drafting; verify-pass expert capping (changes the target's output).
+
 ## Phase 3: quant kit (reusable tool) and tiers
 
 Design source: plan-so-far section F (decisions pinned 2026-11-08). The kit is a proper tool with a
