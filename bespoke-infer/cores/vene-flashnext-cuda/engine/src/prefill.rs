@@ -500,6 +500,7 @@ impl<'a> Engine<'a> {
     }
 
     pub fn prefill(&mut self, tokens: &[u32], ngram_ids: &[Vec<u64>]) -> Result<Vec<f32>> {
+        self.flush_cache()?;
         Ok(self.prefill_impl(tokens, ngram_ids, false)?.pop().unwrap_or_default())
     }
 
@@ -508,6 +509,7 @@ impl<'a> Engine<'a> {
     /// for the tokens after it. Equal to prefilling up to `ck`, snapshotting and prefilling the rest (prefill is
     /// independent of the pass length since L-064).
     pub fn prefill_ckpt(&mut self, tokens: &[u32], ngram_ids: &[Vec<u64>], cks: &[usize]) -> Result<Vec<f32>> {
+        self.flush_cache()?;
         ensure!(cks.len() <= 2, "at most two checkpoints per prefill");
         for &ck in cks {
             ensure!(ck >= self.pos && ck <= self.pos + tokens.len(), "checkpoint {ck} outside the prefill");
@@ -566,11 +568,13 @@ impl<'a> Engine<'a> {
 
     /// As `prefill`, but logits for every position (testing against references).
     pub fn prefill_all(&mut self, tokens: &[u32], ngram_ids: &[Vec<u64>]) -> Result<Vec<Vec<f32>>> {
+        self.flush_cache()?;
         self.prefill_impl(tokens, ngram_ids, true)
     }
 
     /// As `prefill`, but logits only at `want` (positions within `tokens`, ascending), in that order.
     pub fn prefill_at(&mut self, tokens: &[u32], ngram_ids: &[Vec<u64>], want: &[usize]) -> Result<Vec<Vec<f32>>> {
+        self.flush_cache()?;
         self.pf_want = Some(want.to_vec());
         let r = self.prefill_impl(tokens, ngram_ids, true);
         self.pf_want = None;
@@ -812,6 +816,7 @@ impl<'a> Engine<'a> {
     /// Batched decode step, graph-captured per (T, QSA bucket): same math as `step_multi`, built from the decode
     /// kernels (positions come from the per-row scalars on the device) so a graph replays at any position.
     pub fn step_multi2(&mut self, tokens: &[u32], ngram_ids: &[Vec<u64>]) -> Result<Vec<Vec<f32>>> {
+        self.flush_cache()?;
         let c = self.cfg.clone();
         let (h, hc, t) = (c.hidden_size, c.hc_count, tokens.len());
         ensure!((1..=8).contains(&t) && ngram_ids.len() == t, "step_multi2: 1..=8 tokens");
@@ -894,7 +899,7 @@ impl<'a> Engine<'a> {
             }
         }
         self.route_rows = tokens.len();
-        self.cache_update_main()?;
+        self.cache_update_deferred()?;
         self.route_rows = 1;
         if self.cands_mode {
             return Ok(vec![vec![]; t]);
@@ -936,7 +941,7 @@ impl<'a> Engine<'a> {
             self.mtp_kv_rows(&hs.slice(0..(keep - 1) * row), &toks, p0)?;
         }
         if keep == t {
-            return Ok(());
+            return self.flush_cache();
         }
         // The restore + replay has no position-dependent arguments: one graph per (rows, kept rows) removes ~150 eager
         // launches and copies per rejected round from the host's clock (L-112). Same kernels in the same order.
@@ -958,7 +963,8 @@ impl<'a> Engine<'a> {
         }
         self.pos = p0 + keep;
         self.spec_last = (p0, keep);
-        Ok(())
+        // The deferred cache update runs on the host while the GPU executes the rollback.
+        self.flush_cache()
     }
 
     /// spec_rollback's device work: restore the recurrent state, replay the kept rows, copy the last kept hidden state.

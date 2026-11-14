@@ -1089,6 +1089,9 @@ pub struct Engine<'a> {
     pub(crate) graphs_m: HashMap<(usize, usize), cudarc::driver::CudaGraph>,
     /// Speculation rollback (state restore + GDN / PLE replay) per (rows, kept rows), captured (L-112).
     pub(crate) graphs_rb: HashMap<(usize, usize), cudarc::driver::CudaGraph>,
+    /// A verify's expert-cache update waiting for `flush_cache` (routes, staged, rows, read start).
+    #[allow(clippy::type_complexity)]
+    pub(crate) cache_pending: Option<(Vec<Vec<i32>>, HashMap<(usize, usize), usize>, usize, std::time::Instant)>,
     /// Speculation rollback: recurrent state before the last step_multi2 (device copy), that step's per-row GDN
     /// inputs per layer ([qkv | z | a | b] at 8-row capacity) and PLE inputs (hidden rows), its start and length.
     pub(crate) spec_snap: Option<CudaSlice<f32>>,
@@ -1309,6 +1312,7 @@ impl<'a> Engine<'a> {
     }
 
     pub fn reset(&mut self) -> Result<()> {
+        self.flush_cache()?;
         let s = self.gpu.stream.clone();
         for st in &mut self.layers {
             for buf in [&mut st.conv, &mut st.s, &mut st.raw_keys, &mut st.block_keys].into_iter().flatten() {
@@ -1581,6 +1585,7 @@ impl<'a> Engine<'a> {
     /// pos, u64 section count, then (u64 byte length, bytes) per section: state, then k, v, raw keys, block keys per
     /// layer. (Heap copy; the serve path uses `export_checkpoint_pinned`.)
     pub fn export_checkpoint(&mut self, pos: usize) -> Result<Vec<u8>> {
+        self.flush_cache()?;
         let (snap_ptr, snap_bytes, secs) = self.checkpoint_layout(pos)?;
         self.xfer_t = (0.0, 0.0);
         let total = 24 + snap_bytes + secs.iter().map(|x| 8 + x.map_or(0, |y| y.1)).sum::<usize>() + self.trailer_bytes(pos);
@@ -1618,6 +1623,7 @@ impl<'a> Engine<'a> {
     /// The same bytes straight into the pinned prompt-cache arena by DMA (W1 step 7); None when it lacks room.
     pub fn export_checkpoint_pinned(&mut self, pos: usize, arena: &std::sync::Arc<crate::ckpt::PinnedArena>)
         -> Result<Option<crate::ckpt::PinnedBlob>> {
+        self.flush_cache()?;
         let (snap_ptr, snap_bytes, secs) = self.checkpoint_layout(pos)?;
         let total = 24 + snap_bytes + secs.iter().map(|x| 8 + x.map_or(0, |y| y.1)).sum::<usize>() + self.trailer_bytes(pos);
         let Some(blob) = arena.alloc(total) else { return Ok(None) };
@@ -1655,21 +1661,25 @@ impl<'a> Engine<'a> {
 
     /// Load a state written by `export_checkpoint`.
     pub fn import_checkpoint(&mut self, data: &[u8]) -> Result<usize> {
+        self.flush_cache()?;
         self.import_from(crate::ckpt::CkSource::Slice(data, 0), None)
     }
 
     /// Load a state from the pinned arena (DMA straight from it).
     pub fn import_checkpoint_pinned(&mut self, blob: &crate::ckpt::PinnedBlob) -> Result<usize> {
+        self.flush_cache()?;
         self.import_from(crate::ckpt::CkSource::Blob(blob, 0), None)
     }
 
     /// As `import_checkpoint` / `_pinned`, resuming at `target` (one of the checkpoint's points, N.3e): that position's
     /// state and the first `target` positions of the KV.
     pub fn import_checkpoint_at(&mut self, data: &[u8], target: usize) -> Result<usize> {
+        self.flush_cache()?;
         self.import_from(crate::ckpt::CkSource::Slice(data, 0), Some(target))
     }
 
     pub fn import_checkpoint_pinned_at(&mut self, blob: &crate::ckpt::PinnedBlob, target: usize) -> Result<usize> {
+        self.flush_cache()?;
         self.import_from(crate::ckpt::CkSource::Blob(blob, 0), Some(target))
     }
 
@@ -2223,6 +2233,7 @@ impl<'a> Engine<'a> {
             hs_m_dev,
             graphs_m: HashMap::new(),
             graphs_rb: HashMap::new(),
+            cache_pending: None,
             spec_snap: None,
             spec_gdn_in: HashMap::new(),
             spec_ple_hs: None,
@@ -2803,6 +2814,7 @@ impl<'a> Engine<'a> {
 
     /// One decode step: consume `token` at position `self.pos`, with its n-gram table rows, and return logits.
     pub fn step(&mut self, token: u32, ngram_ids: &[u64]) -> Result<Vec<f32>> {
+        self.flush_cache()?;
         ensure!(self.pos < self.max_ctx, "context full");
         self.ensure_kv(self.pos + 1)?;
         let c = self.cfg.clone();
@@ -3031,6 +3043,33 @@ impl<'a> Engine<'a> {
     /// Between tokens: routing record of the main layers -> cache admissions (async copies) -> residency table for
     /// the next token. (Multi-row steps record the last row's routing per layer.)
     pub(crate) fn cache_update_main(&mut self) -> Result<()> {
+        let (routes, staged, t, h0) = self.cache_collect()?;
+        self.cache_apply(routes, staged, t, h0)
+    }
+
+    /// After a verify: read its routes now; apply the cache update later (`flush_cache`), right after the rollback is
+    /// launched, so the host bookkeeping overlaps the rollback's GPU work (D.S W1.1). Only staging conflicts with the
+    /// admissions (they copy from this step's staging slots): every path that stages flushes first. BESPOKE_DEFER_CACHE=0:
+    /// immediately.
+    pub(crate) fn cache_update_deferred(&mut self) -> Result<()> {
+        if std::env::var("BESPOKE_DEFER_CACHE").as_deref() == Ok("0") {
+            return self.cache_update_main();
+        }
+        self.flush_cache()?;
+        self.cache_pending = Some(self.cache_collect()?);
+        Ok(())
+    }
+
+    /// Apply a deferred cache update (no-op when none is pending).
+    pub(crate) fn flush_cache(&mut self) -> Result<()> {
+        match self.cache_pending.take() {
+            Some((routes, staged, t, h0)) => self.cache_apply(routes, staged, t, h0),
+            None => Ok(()),
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn cache_collect(&mut self) -> Result<(Vec<Vec<i32>>, HashMap<(usize, usize), usize>, usize, std::time::Instant)> {
         let c = self.cfg.clone();
         let s = self.gpu.stream.clone();
         let nr = c.num_experts_per_tok;
@@ -3111,6 +3150,12 @@ impl<'a> Engine<'a> {
                 routes[l] = es;
             }
         }
+        Ok((routes, staged, t, h0))
+    }
+
+    fn cache_apply(&mut self, routes: Vec<Vec<i32>>, staged: HashMap<(usize, usize), usize>, t: usize, h0: std::time::Instant) -> Result<()> {
+        let s = self.gpu.stream.clone();
+        let ht = std::env::var("BESPOKE_HOST_TIME").is_ok();
         use cudarc::driver::DevicePtr;
         let stage_dev = self.stage.device_ptr(&s).0;
         // The admission cap is per token: a t-row step admits up to t times as many.
@@ -3238,6 +3283,7 @@ impl<'a> Engine<'a> {
     }
 
     fn mtp_run(&mut self, next_token: u32, offset: usize, greedy_only: bool) -> Result<Vec<f32>> {
+        self.flush_cache()?;
         let c = self.cfg.clone();
         let lm = c.num_hidden_layers;
         ensure!(self.layers.len() > lm, "MTP layer not loaded (BESPOKE_MTP=1)");
