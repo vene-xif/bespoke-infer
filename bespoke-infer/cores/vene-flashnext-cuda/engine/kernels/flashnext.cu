@@ -1394,6 +1394,37 @@ extern "C" __global__ void qsa_score_r(const float* __restrict__ qs, const float
     qsa_score_body(qs + (size_t) r * ih * ihd, block_keys, scores + (size_t) r * nb_max, prm + 8 * r, ih, ihd);
 }
 
+// D.S.W13 A3: QSA block scores for all t <= 8 rows in one pass over the block keys (each key read once, not t times),
+// on a fixed grid striding over the live block count (prm[8r+3] per row; grids no longer scale with kv_cap). Same
+// per-score arithmetic as qsa_score_body (head order, butterfly, relu, scale): bit-identical scores.
+extern "C" __global__ void qsa_score_g(const float* __restrict__ qs, const float* __restrict__ block_keys, float* __restrict__ scores,
+                                       const int* __restrict__ prm, int ih, int ihd, int nb_max, int t)
+{
+    int lane = threadIdx.x & 31, warps = gridDim.x * (blockDim.x >> 5);
+    int nb[8], nb_hi = 0;
+#pragma unroll
+    for (int r = 0; r < 8; ++r) { nb[r] = r < t ? prm[8 * r + 3] : 0; nb_hi = max(nb_hi, nb[r]); }
+    for (int b = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5); b < nb_hi; b += warps)
+    {
+        const float4 k = ((const float4*) (block_keys + (size_t) b * ihd))[lane];
+#pragma unroll
+        for (int r = 0; r < 8; ++r)
+        {
+            if (r >= t || b >= nb[r]) continue;
+            const float* q = qs + (size_t) r * ih * ihd;
+            float tot = 0.f;
+            for (int hh = 0; hh < ih; ++hh)
+            {
+                const float4 qv = ((const float4*) (q + hh * ihd))[lane];
+                float s = qv.x * k.x + qv.y * k.y + qv.z * k.z + qv.w * k.w;
+                for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffff, s, o);
+                tot += fmaxf(s, 0.f);
+            }
+            if (lane == 0) scores[(size_t) r * nb_max + b] = tot * rsqrtf((float) ihd);
+        }
+    }
+}
+
 // Copy layer l's staged misses from the pinned store to their staging slots, 16-byte loads. grid (blocks, nr).
 extern "C" __global__ void moe_stage(const int* __restrict__ idx, const int* __restrict__ stage_rec,
                                      const unsigned long long* __restrict__ range_off, const unsigned long long* __restrict__ range_len,

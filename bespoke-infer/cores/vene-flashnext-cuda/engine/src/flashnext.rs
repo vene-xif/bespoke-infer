@@ -831,6 +831,7 @@ struct Kernels {
     pub(crate) kv_reset: CudaFunction,
     pub(crate) kv_publish: CudaFunction,
     qsa_score_r: CudaFunction,
+    qsa_score_g: CudaFunction,
     qsa_select2_r: CudaFunction,
     attn_partial_gqa_r: CudaFunction,
     attn_partial_gqa3: CudaFunction,
@@ -858,6 +859,9 @@ pub(crate) const KV_CTL: usize = 32;
 
 /// q8 KV (WORKPLAN Q.2): a prefill staging copy's VRAM records of K and V (cell c at (c - from) * rec), None for fp16.
 pub(crate) type KvRecs = Option<(CudaSlice<u8>, CudaSlice<u8>)>;
+
+/// qsa_score_g grid: 4 CTAs of 8 warps per SM on the 3090 (82 SMs), striding over the live blocks.
+const QSA_G_CTAS: usize = 328;
 
 /// KV streaming state of one attention layer (Phase K, Strata's method; kernels/flashnext.cu "KV streaming"): the
 /// authoritative K / V in pinned, device-mapped host memory (identity layout [cell][kv head][hd] f16, `cells`
@@ -2231,6 +2235,7 @@ impl<'a> Engine<'a> {
             kv_reset: f("kv_reset")?,
             kv_publish: f("kv_publish")?,
             qsa_score_r: f("qsa_score_r")?,
+            qsa_score_g: f("qsa_score_g")?,
             qsa_select2_r: f("qsa_select2_r")?,
             attn_partial_gqa_r: f("attn_partial_gqa_r")?,
             attn_partial_gqa3: f("attn_partial_gqa3")?,
@@ -2818,6 +2823,12 @@ impl<'a> Engine<'a> {
     /// Expert GEMV k-splits override (experiment): BESPOKE_MOE_SPLITS.
     fn moe_splits() -> Option<i32> {
         std::env::var("BESPOKE_MOE_SPLITS").ok().and_then(|v| v.parse().ok())
+    }
+
+    /// D.S.W13 A3: decode / verify QSA scores in one pass over the block keys on a fixed grid (qsa_score_g; default
+    /// on, BESPOKE_QSA_G=0: the per-row kernels with kv_cap-sized grids).
+    fn qsa_g() -> bool {
+        std::env::var("BESPOKE_QSA_G").as_deref() != Ok("0")
     }
 
     /// qsa_index v1 (heads in sequence, angles per head): BESPOKE_QSA_INDEX=1.
@@ -4518,9 +4529,16 @@ impl<'a> Engine<'a> {
             let mut scores = tmp::<f32>(&self.gpu.stream, nb_max.max(1))?;
             {
                 let st = &self.layers[l];
-                let mut b = s.launch_builder(&self.k.qsa_score);
-                b.arg(&iq).arg(st.block_keys.as_ref().unwrap()).arg(&mut scores).arg(&prm).arg(&ihi).arg(&ihdi);
-                unsafe { b.launch(grid(nb_max.div_ceil(8).max(1), 256, 0))? };
+                if Self::qsa_g() {
+                    let (nb_maxi, one) = (nb_max as i32, 1i32);
+                    let mut b = s.launch_builder(&self.k.qsa_score_g);
+                    b.arg(&iq).arg(st.block_keys.as_ref().unwrap()).arg(&mut scores).arg(&prm).arg(&ihi).arg(&ihdi).arg(&nb_maxi).arg(&one);
+                    unsafe { b.launch(grid(QSA_G_CTAS.min(nb_max.div_ceil(8)).max(1), 256, 0))? };
+                } else {
+                    let mut b = s.launch_builder(&self.k.qsa_score);
+                    b.arg(&iq).arg(st.block_keys.as_ref().unwrap()).arg(&mut scores).arg(&prm).arg(&ihi).arg(&ihdi);
+                    unsafe { b.launch(grid(nb_max.div_ceil(8).max(1), 256, 0))? };
+                }
             }
             let mut n_sel_dev = tmp::<i32>(&self.gpu.stream, 1)?;
             let kk = (c.indexer_budget / ratio) as i32;
@@ -4663,10 +4681,17 @@ impl<'a> Engine<'a> {
             let mut scores = tmp::<f32>(&s, t * nb_max.max(1))?;
             {
                 let st = &self.layers[l];
-                let mut b = s.launch_builder(&self.k.qsa_score_r);
-                b.arg(&iq).arg(st.block_keys.as_ref().unwrap()).arg(&mut scores).arg(&prm).arg(&ihi).arg(&ihdi).arg(&nb_maxi);
-                let cfg = LaunchConfig { grid_dim: (nb_max.div_ceil(8).max(1) as u32, t as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
-                unsafe { b.launch(cfg)? };
+                if Self::qsa_g() && t <= 8 {
+                    let ti = t as i32;
+                    let mut b = s.launch_builder(&self.k.qsa_score_g);
+                    b.arg(&iq).arg(st.block_keys.as_ref().unwrap()).arg(&mut scores).arg(&prm).arg(&ihi).arg(&ihdi).arg(&nb_maxi).arg(&ti);
+                    unsafe { b.launch(grid(QSA_G_CTAS.min(nb_max.div_ceil(8)).max(1), 256, 0))? };
+                } else {
+                    let mut b = s.launch_builder(&self.k.qsa_score_r);
+                    b.arg(&iq).arg(st.block_keys.as_ref().unwrap()).arg(&mut scores).arg(&prm).arg(&ihi).arg(&ihdi).arg(&nb_maxi);
+                    let cfg = LaunchConfig { grid_dim: (nb_max.div_ceil(8).max(1) as u32, t as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+                    unsafe { b.launch(cfg)? };
+                }
             }
             let mut n_sel_dev = tmp::<i32>(&s, t)?;
             let kk = (c.indexer_budget / ratio) as i32;
