@@ -1257,3 +1257,17 @@ Entry template:
   wrong for EXL3 / this architecture. Engineering left: producer-fused input rotations (no duplicated work), RMSNorm
   folded into the HC down GEMV (exact up to rounding), int8 HC weights. Decode-wide: int8 activations + dp4a GEMVs,
   cp.async / L2 prefetch, multi-stream concurrency, megakernels (high effort).
+
+## D · Research round 2 (closed paths excluded) · 2026-11-14
+- Trellis decode: an external report also finds EXL3 expert GEMVs at batch <= 8 compute-bound (~160 GB/s) and exllamav3
+  decode 15–21 % behind llama.cpp — consistent with our 250 GB/s; the lever is instructions per weight. Candidate:
+  dp4a decode path (x · byte_sum in one dp4a on int8 activations, the L-090 algebra). "lop3 fusion" suggestion: the
+  compiler already emits lop3 (check SASS, low expectation).
+- Speculative: prompt-lookup / suffix drafts with MTP (Strata: --lookup-max-t 12; our server has a lookup path — check
+  config); MoE-cost-aware draft length (each verify row widens the expert set). Rejected: intermediate-layer verify
+  (not exact), EAGLE-3 (retraining).
+- MoE offload: steady-state misses are already overlapped (L-100); predictive prefetch / SP-MoE only for the cold-cache
+  spike after each prefill — measure that transient first. Grouped kernels: ours is already one launch per layer.
+- Kernels: radix-select top-k for the QSA indexer; conv1d fused into the GDN step (+ gated norm); smaller draft vocab
+  (FR-Spec / VocabTrim ~32k vs our 106k) with fused GEMV + argmax (draft head 0.9 ms vs Strata 0.07 per round).
+  Discarded: FlashMLA-on-3090 claims (Hopper-only).
