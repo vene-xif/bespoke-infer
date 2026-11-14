@@ -424,24 +424,49 @@ __device__ __forceinline__ int pack4(int a, int b, int c, int d) { return (a & 0
 // Values 16u .. 16u+15 of a row as 4 packed int8 words + their scale.
 template <int T> __device__ __forceinline__ float wunit(const unsigned char* __restrict__ row, int u, int* w);
 
+// SIMD-within-a-register helpers (the MMVQ method): 32-bit loads from 2-byte aligned blocks, sign bits spread into
+// byte masks and applied as (g ^ m) - m per byte, 16-entry codebooks mapped by __byte_perm.
+__device__ __forceinline__ unsigned ld32(const unsigned char* p)
+{
+    const unsigned short* q = (const unsigned short*) p;
+    return q[0] | ((unsigned) q[1] << 16);
+}
+// 4 sign bits → byte masks 0x00 / 0xFF.
+__device__ __forceinline__ unsigned smask4(unsigned b) { return (((b & 15u) * 0x00204081u) & 0x01010101u) * 0xFFu; }
+__device__ __forceinline__ int sapply(unsigned g, unsigned m) { return (int) __vsub4(g ^ m, m); }
+// Bytes of q each hold a nibble n (0..15): the four codebook bytes table[n] (t0..t3 = table bytes 0-3 … 12-15).
+__device__ __forceinline__ int nib_table(unsigned q, unsigned t0, unsigned t1, unsigned t2, unsigned t3)
+{
+    const unsigned x = q & 0x07070707u;
+    const unsigned sel = (x & 7u) | ((x >> 4) & 0x70u) | ((x >> 8) & 0x700u) | ((x >> 12) & 0x7000u);
+    const unsigned lo = __byte_perm(t0, t1, sel), hi = __byte_perm(t2, t3, sel);
+    const unsigned m = (q >> 3) & 0x01010101u;
+    const unsigned k = (m & 1u) | ((m >> 4) & 0x10u) | ((m >> 8) & 0x100u) | ((m >> 12) & 0x1000u);
+    return (int) __byte_perm(lo, hi, 0x3210u + 4u * k);
+}
+__device__ __forceinline__ void iq4_tab(unsigned& t0, unsigned& t1, unsigned& t2, unsigned& t3)
+{
+    const unsigned* t = (const unsigned*) G_KVALUES_IQ4NL;
+    t0 = t[0]; t1 = t[1]; t2 = t[2]; t3 = t[3];
+}
+
 template <> __device__ __forceinline__ float wunit<GT_Q8_0>(const unsigned char* __restrict__ row, int u, int* w)
 {
     const unsigned char* b = row + (u >> 1) * 34;
-    const unsigned short* q = (const unsigned short*) (b + 2 + (u & 1) * 16);
+    const unsigned char* q = b + 2 + (u & 1) * 16;
 #pragma unroll
-    for (int i = 0; i < 4; ++i) w[i] = (int) (q[2 * i] | ((unsigned) q[2 * i + 1] << 16));
+    for (int i = 0; i < 4; ++i) w[i] = (int) ld32(q + 4 * i);
     return gh(b);
 }
 
 template <> __device__ __forceinline__ float wunit<GT_IQ4_NL>(const unsigned char* __restrict__ row, int u, int* w)
 {
     const unsigned char* b = row + (u >> 1) * 18;
-    const unsigned char* q = b + 2;
     const int sh = (u & 1) * 4;
+    unsigned t0, t1, t2, t3;
+    iq4_tab(t0, t1, t2, t3);
 #pragma unroll
-    for (int i = 0; i < 4; ++i)
-        w[i] = pack4(G_KVALUES_IQ4NL[(q[4 * i] >> sh) & 15], G_KVALUES_IQ4NL[(q[4 * i + 1] >> sh) & 15],
-                     G_KVALUES_IQ4NL[(q[4 * i + 2] >> sh) & 15], G_KVALUES_IQ4NL[(q[4 * i + 3] >> sh) & 15]);
+    for (int i = 0; i < 4; ++i) w[i] = nib_table((ld32(b + 2 + 4 * i) >> sh) & 0x0F0F0F0Fu, t0, t1, t2, t3);
     return gh(b);
 }
 
@@ -453,10 +478,10 @@ template <> __device__ __forceinline__ float wunit<GT_IQ4_XS>(const unsigned cha
     const int ls = ((b[4 + ib / 2] >> (4 * (ib % 2))) & 15) | (((shv >> (2 * ib)) & 3) << 4);
     const uint2 q0 = *(const uint2*) (b + 8 + 16 * ib), q1 = *(const uint2*) (b + 16 + 16 * ib);   // 8-aligned (136-byte blocks)
     const unsigned qv[4] = {q0.x, q0.y, q1.x, q1.y};
+    unsigned t0, t1, t2, t3;
+    iq4_tab(t0, t1, t2, t3);
 #pragma unroll
-    for (int i = 0; i < 4; ++i)
-        w[i] = pack4(G_KVALUES_IQ4NL[(qv[i] >> sh) & 15], G_KVALUES_IQ4NL[(qv[i] >> (8 + sh)) & 15],
-                     G_KVALUES_IQ4NL[(qv[i] >> (16 + sh)) & 15], G_KVALUES_IQ4NL[(qv[i] >> (24 + sh)) & 15]);
+    for (int i = 0; i < 4; ++i) w[i] = nib_table((qv[i] >> sh) & 0x0F0F0F0Fu, t0, t1, t2, t3);
     return gh(b) * (float) (ls - 32);
 }
 
@@ -467,11 +492,12 @@ template <> __device__ __forceinline__ float wunit<GT_Q6_K>(const unsigned char*
     const unsigned char* ql = b + 64 * half + ((quarter & 1) ? 32 : 0) + 16 * h;
     const unsigned char* qh = b + 128 + 32 * half + 16 * h;
     const int qs = (quarter >> 1) * 4, hs = 2 * quarter;
-    int v[16];
 #pragma unroll
-    for (int j = 0; j < 16; ++j) v[j] = (((ql[j] >> qs) & 15) | (((qh[j] >> hs) & 3) << 4)) - 32;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) w[i] = pack4(v[4 * i], v[4 * i + 1], v[4 * i + 2], v[4 * i + 3]);
+    for (int i = 0; i < 4; ++i)
+    {
+        const unsigned v = ((ld32(ql + 4 * i) >> qs) & 0x0F0F0F0Fu) | (((ld32(qh + 4 * i) >> hs) & 0x03030303u) << 4);
+        w[i] = (int) __vsub4(v, 0x20202020u);
+    }
     return gh(b + 208) * (float) ((const signed char*) b)[192 + 8 * half + h + 2 * quarter];
 }
 
@@ -480,18 +506,16 @@ template <> __device__ __forceinline__ float wunit<GT_IQ2_S>(const unsigned char
     const unsigned char* b = row + (u >> 4) * 82;
     const int ib32 = (u & 15) >> 1, h = u & 1;
     const int sc = b[74 + ib32];
+    const int qh = b[66 + ib32];
 #pragma unroll
     for (int gi = 0; gi < 2; ++gi)
     {
         const int l = 2 * h + gi;
-        const int idx = b[2 + 4 * ib32 + l] | ((b[66 + ib32] << (8 - 2 * l)) & 0x300);
+        const int idx = b[2 + 4 * ib32 + l] | ((qh << (8 - 2 * l)) & 0x300);
         const unsigned long long g = G_IQ2S_GRID[idx];
-        const unsigned char sg = b[2 + 32 + 4 * ib32 + l];
-        int v[8];
-#pragma unroll
-        for (int j = 0; j < 8; ++j) { const int m = (int) ((g >> (8 * j)) & 255); v[j] = (sg & (1 << j)) ? -m : m; }
-        w[2 * gi] = pack4(v[0], v[1], v[2], v[3]);
-        w[2 * gi + 1] = pack4(v[4], v[5], v[6], v[7]);
+        const unsigned sg = b[2 + 32 + 4 * ib32 + l];
+        w[2 * gi] = sapply((unsigned) g, smask4(sg));
+        w[2 * gi + 1] = sapply((unsigned) (g >> 32), smask4(sg >> 4));
     }
     return gh(b) * (0.5f + (float) (h ? (sc >> 4) : (sc & 15))) * 0.25f;
 }
@@ -500,24 +524,16 @@ template <> __device__ __forceinline__ float wunit<GT_IQ3_XXS>(const unsigned ch
 {
     const unsigned char* b = row + (u >> 4) * 98;
     const int ib32 = (u & 15) >> 1, h = u & 1;
-    const unsigned char* a = b + 2 + 64 + 4 * ib32;
-    const unsigned aux = a[0] | (a[1] << 8) | (a[2] << 16) | ((unsigned) a[3] << 24);
+    const unsigned aux = ld32(b + 2 + 64 + 4 * ib32);
+    const unsigned gi4 = ld32(b + 2 + 8 * ib32 + 4 * h);   // the 4 grid indices of this half
 #pragma unroll
     for (int gi = 0; gi < 2; ++gi)
     {
         const int l = 2 * h + gi;
-        const unsigned char sg = G_KSIGNS_IQ2XS[(aux >> (7 * l)) & 127];
-        const unsigned g1 = G_IQ3XXS_GRID[b[2 + 8 * ib32 + 2 * l]], g2 = G_IQ3XXS_GRID[b[2 + 8 * ib32 + 2 * l + 1]];
-        int v[8];
-#pragma unroll
-        for (int j = 0; j < 4; ++j)
-        {
-            const int m1 = (int) ((g1 >> (8 * j)) & 255), m2 = (int) ((g2 >> (8 * j)) & 255);
-            v[j] = (sg & (1 << j)) ? -m1 : m1;
-            v[j + 4] = (sg & (1 << (j + 4))) ? -m2 : m2;
-        }
-        w[2 * gi] = pack4(v[0], v[1], v[2], v[3]);
-        w[2 * gi + 1] = pack4(v[4], v[5], v[6], v[7]);
+        const unsigned sg = G_KSIGNS_IQ2XS[(aux >> (7 * l)) & 127];
+        const unsigned g1 = G_IQ3XXS_GRID[(gi4 >> (16 * gi)) & 255], g2 = G_IQ3XXS_GRID[(gi4 >> (16 * gi + 8)) & 255];
+        w[2 * gi] = sapply(g1, smask4(sg));
+        w[2 * gi + 1] = sapply(g2, smask4(sg >> 4));
     }
     return gh(b) * (0.5f + (float) (aux >> 28)) * 0.5f;
 }
@@ -525,12 +541,13 @@ template <> __device__ __forceinline__ float wunit<GT_IQ3_XXS>(const unsigned ch
 template <> __device__ __forceinline__ float wunit<GT_Q2_0>(const unsigned char* __restrict__ row, int u, int* w)
 {
     const unsigned char* b = row + (u >> 2) * 18;
-    const unsigned char* q = b + 2 + (u & 3) * 4;   // 16 values = 4 bytes of 2-bit codes
+    const unsigned q4 = ld32(b + 2 + (u & 3) * 4);   // 16 values = 4 bytes of 2-bit codes
 #pragma unroll
     for (int i = 0; i < 4; ++i)
     {
-        const int c = q[i];
-        w[i] = pack4((c & 3) - 1, ((c >> 2) & 3) - 1, ((c >> 4) & 3) - 1, ((c >> 6) & 3) - 1);
+        const unsigned c = (q4 >> (8 * i)) & 255u;
+        const unsigned v = (c | (c << 6) | (c << 12) | (c << 18)) & 0x03030303u;
+        w[i] = (int) __vsub4(v, 0x01010101u);
     }
     return gh(b);
 }
