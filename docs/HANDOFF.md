@@ -103,24 +103,24 @@ engine) by ≥ 20 % on every workload W1–W5 at equal or better KL**, with qual
   8k ≈ 12.7–13.1 ms/token, 32k ≈ 14.5–14.8 (Strata 12.8 at 8k measured at the old 512k/fp16 config — recompare).
   Greedy kd.sh: ~40 ms per verify round (8k and 32k).
 - Decode gap analysis: WORKPLAN Phase D / D.S (per-round fixed cost of ~2,000 small serial kernels, not GEMV bandwidth).
-- KL vs BF16 (3.18, decode path, 9 cases): 0.165 (q8 ≈ fp16). Q.4 (all 21 cases, 3.18 / 3.68 / 5.05) running.
+- KL vs BF16, all 21 cases (decode / prefill): 3.18 0.166 / 0.158, 3.68 0.088 / 0.086, 5.05 0.052 / 0.051.
 
 ## 6. What I'm doing right now, and why
 
-Working WORKPLAN Phase Q then D.S in order (owner, 2026-11-14: "proceed autonomously, successively, carefully"):
-- Done today: dense packing gate (exact, no speed gain → opt-in `BESPOKE_HC_PACK=1`, cuda L-115); n-gram pk12
-  verified and adopted (W0a / Q.3).
-- Running: `sim/q4.sh pk12 3.18 3.68 5.05` on VENE (Q.4 KL, all reference cases, decode + prefill paths), log
-  `/mnt/barbara/bespoke/sim/q4-1114.log`.
+**Owner, 2026-11-14 evening: book-keeping only; do not touch VENE's GPU until the owner says otherwise.**
+Done today: dense packing gated → opt-in (L-115); n-gram pk12 adopted (W0a / Q.3); Q.4 KL for 3.18 / 3.68 / 5.05 on
+all 21 cases and the 3.68 decode test (numbers in STATUS "Now"); shell-vene-368.toml regenerated; secondary session's
+engine reviews (docs/engine-review/01–04, WORKPLAN D.S.W10–W13) committed; W11 G1 started (9eb12c6, opt-in, WIP).
 
-## 7. Concrete next plans (in order)
+## 7. Concrete next plans (in order, once the GPU is released)
 
-1. Q.4: record KL; decode test of 3.68 (kd.sh greedy + ks.sh sampled with `configs/shell-vene-368.toml`, 8k / 32k).
-2. W0f GDN rows gate (cuda L-114, `BESPOKE_GDN_ROWS=1`): kd.sh fingerprints plain == spec, identical prefix, KL
-   decode + prefill vs Q.4's 3.18 numbers, ms per round; default on if it passes.
-3. D.S W0b (embedding gather on device), W0e (HC rows kernels; then re-measure dense packing), W10 (MoE glue, plan by
-   the secondary session in docs/engine-review/01-moe-glue.md), W1–W6.
-4. D.4: decode test vs Strata at the new config (W1 / W2 through the shell).
+1. W0f GDN rows gate: `bash /mnt/barbara/bespoke/sim/gdnr.sh` (kd plain == spec per arm, identical prefix, KL decode +
+   prefill vs `q4-kl-3.18-*.kl`, ms per round); default on if it passes (cuda L-114).
+2. Finish W11 G1 (docs/engine-review/02-gdn-state.md; remaining prefill.rs steps in WORKLOG "Q.4 + W11 G1"): CPU-side
+   work (code, `BESPOKE_SKIP_NVCC=1 cargo check`) can proceed without the GPU; build + gate need it.
+3. Engine-review order: W10 M1 → M4 → G2 → M3 → X1 → M2 (after its nsys profile) → G3; W13 (attention / QSA at depth:
+   A2.1 NLL by position, A1.1 MTP acceptance at depth first).
+4. D.4 decode vs Strata at the new config (W1 / W2 through the shell); owner's quant decision (STATUS).
 5. Cherry Phase C (q8 KV first), Phase P platform, quant kit remainder.
 
 ## 8. Open items for the owner (also in STATUS)
@@ -129,11 +129,11 @@ Working WORKPLAN Phase Q then D.S in order (owner, 2026-11-14: "proceed autonomo
 
 ## 9. Machine state right now
 
-- **VENE:** Q.4 KL job running (GPU busy); shell/core stopped; Strata inactive; llama-swap idle (no GPU memory).
+- **VENE:** GPU on hold (owner); nothing running; shell/core stopped; Strata inactive; llama-swap idle (no GPU memory).
   Untracked, not ours: `bespoke-infer/configs/shell-vene-a8.toml`, `docs/bw1-p1.jsonl`, `target-ab/`;
   `scratch/harness-untracked-1114/` holds the pre-commit copies of the harness docs (identical to 764eb71).
 - Scripts: `/mnt/barbara/bespoke/sim/` (kd.sh greedy fingerprints + ms/round, arms may set `NGRAM=dir`; ks.sh sampled
   through the shell; q4.sh KL all cases; q8g.sh q8 gates).
 - **cherry:** nothing running.
 
-_Last updated: 2026-11-14 (packing gated, pk12 adopted, Q.4 running)._
+_Last updated: 2026-11-14 evening (Q done, GPU on hold, book-keeping)._

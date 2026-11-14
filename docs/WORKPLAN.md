@@ -396,10 +396,10 @@ Owner: KV cache fp16 → q8, context 512k → 256k, YaRN off at 256k (native 262
 configs likewise (`--kv int8 --max-context 262144`, no rope scaling). Then the n-gram packing (D.S.W0a), then a proper
 KL test of 3.68 and 5.05, and a decode test of 3.68.
 
-- [ ] Q.1 Configs: shell-vene*.toml `--ctx 262144`, YaRN env removed; sim scripts (kd.sh, ks.sh, q*.sh) likewise;
+- [x] Q.1 Configs: shell-vene*.toml `--ctx 262144`, YaRN env removed; sim scripts (kd.sh, ks.sh, q*.sh) likewise;
   Strata wrappers strata-nsys / strata-nsys-node / strata-vprof: `--kv int8`, `--max-context 262144`, no
   `--rope-scaling` (owner's start-strata.sh untouched).
-- [ ] Q.2 q8 KV, Strata's format (kv_q8.hpp): int8 codes + one fp16 scale per 64 values per cell per KV head;
+- [x] Q.2 q8 KV, Strata's format (kv_q8.hpp): int8 codes + one fp16 scale per 64 values per cell per KV head;
   scale = fp16(max|x| / 127), code = clamp(rint(x / scale), -127, 127), x' = fp16(code · scale). Only storage changes.
   Ours: the authoritative host copy holds codes + scales (half the host RAM and PCIe bytes); the VRAM page pool and
   the prefill staging copy hold x' (dequantized fp16), so every attention kernel is unchanged and reads exactly
@@ -411,7 +411,7 @@ KL test of 3.68 and 5.05, and a decode test of 3.68.
   Gates: KL vs BF16 (expect ≈ fp16's), greedy fingerprints plain = speculative, prefill-vs-decode consistency,
   W5 depth runs complete.
 - [x] Q.3 N-gram packing: D.S.W0a below (done 2026-11-14).
-- [ ] Q.4 KL test (all reference cases, prefill and decode paths) for 3.68 and 5.05 at the new config; decode test
+- [x] Q.4 (done 2026-11-14, numbers in STATUS) KL test (all reference cases, prefill and decode paths) for 3.68 and 5.05 at the new config; decode test
   (greedy kd + sampled ks, 8k / 32k) for 3.68.
 
  (Strata study 01, 2026-11-14; plan in docs/strata-study/01-speculative-round.md)

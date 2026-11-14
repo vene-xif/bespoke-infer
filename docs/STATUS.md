@@ -3,9 +3,25 @@
 > Live state of Bespoke development (DESIGN §9a). Updated and pushed at every meaningful step. History lives in git
 > and in module LOG.md files; this file shows only the current state.
 
-**Updated:** 2026-11-14 (Phase D: decode GEMVs per shape, kernel-tuning recipe)
+**Updated:** 2026-11-14 evening (Phase Q done; VENE GPU on hold by the owner — book-keeping only)
 
 ## Now
+
+- **VENE GPU on hold (owner, 2026-11-14): no GPU runs until the owner says otherwise.** Book-keeping only.
+- **Phase Q done (2026-11-14).** Serving config is now 256k context, native RoPE, q8 KV (Strata's kv_q8 format,
+  KL ≈ fp16), KV streaming, pk12 n-gram table. Strata's comparison configs match (int8 KV, 262,144, no rope scaling).
+  - KL vs BF16, all 21 reference cases (32,359 positions), decode / prefill path: **3.18 0.166 / 0.158**,
+    **3.68 0.088 / 0.086**, **5.05 0.052 / 0.051** (top-1 0.900 / 0.920 / 0.943). 3.68 beats 3.18 on every case.
+  - Decode 3.68 vs 3.18: greedy speculative 64.2 vs 68.5 t/s (8k), 61.5 vs 68.3 (32k); sampled through the shell
+    15.3 vs 13.6 ms/token (8k), 15.8–16.8 vs 14.0–14.2 (32k). 3.68 costs ≈ 11–15 % decode for −47 % KL.
+  - N-gram table packed losslessly (pk12, 77 GB vs 102; 1M rows verified, identical outputs, same speed warm).
+  - Dense-weight packing (wtype 5): exact but no decode gain (+0.3 ms per round, −250 MB VRAM) → opt-in
+    `BESPOKE_HC_PACK=1` (L-115).
+- **Decode now (3.18, sampled, through the shell):** ≈ 13.5–13.8 ms/token at 8k, ≈ 14.0–14.5 at 32k; greedy ≈ 40 ms
+  per verify round. Strata measured 12.8 ms/token at 8k at the old 512k / fp16 config — to recompare at the new config.
+- **Next (planned, needs the GPU):** W0f GDN-rows gate (script ready), W11 G1 (verify without state writes; code half
+  done, committed opt-in 9eb12c6), then the engine-review order W10 M1 → M4 → G2 → M3 → X1 → M2 → G3 (≈ −3.5 … −5 ms
+  per round expected), then D.4 decode test vs Strata.
 
 - **Decode gap work (Phase D, 2026-11-14, cuda LOG L-106 – L-111).** Same rounds as Strata; each round costs ~36 ms vs
   ~24. Following docs/recipe/KERNEL-TUNING.md: decode GEMVs now chosen per shape (batch_gemv15 expert gate+up,
@@ -202,12 +218,16 @@ See `docs/WORKPLAN.md` (current step marked `[~]`).
 
 ## Requests to the owner
 
+- **Quant decision:** stay on 3.18 (speed) or switch the working quant to 3.68 (KL −47 %, decode −11…−15 %)? Numbers
+  under "Now". 5.05 has the best KL (0.052) but was VRAM/PCIe-bound (~0.6–0.8× of 3.18's decode) in earlier tests.
+- Resume GPU work on VENE when you're ready (on hold since 2026-11-14 evening).
+
 - **FYI, additive changes in your Strata repo (WORKPLAN 1.5):** `strata-bespoke-flashnext.json` (a run config whose
   engine is Bespoke via `bespoke-infer/tools/strata-engine.sh`), a Strata Control profile `bespoke-test`, and its log
   `strata-bespoke-flashnext.log`. The Strata app should now list "bespoke-flashnext" and load it like a native model.
   Delete the file and profile to undo.
 
-- **GPU profiler access on vene (now blocking the prefill GEMM work):** five tiling experiments on the EXL3 / f16
+- ~~GPU profiler access on vene~~ resolved (ncu counters enabled by the owner). Old text: five tiling experiments on the EXL3 / f16
   prefill GEMMs (cuda LOG L-050, L-051, L-053) were bit-identical but not faster; without hardware counters I can't
   see their real limiter. Previously optional: Nsight Compute needs admin (`RmProfilingAdminOnly: 1`). Running `sudo ncu` on the small standalone probe (`bespoke cuda-gemv-probe`, ~30 MB of weights, not the 51 GB engine) was blocked by the harness's permission check. Either allow that command, or set the driver option `NVreg_RestrictProfilingToAdminUsers=0`. Without it, GEMV tuning is empirical.
 
@@ -223,8 +243,4 @@ See `docs/WORKPLAN.md` (current step marked `[~]`).
 
 ## Running in the background on VENE
 
-- All downloads complete: pinned quant, official BF16 n-gram table (320 M rows, 102 GB), full reference set + XeStrata candidates.
-
-- `fetch_refs.sh`: reference set + XeStrata candidates → `bespoke-data/refs/flash-next/`
-- `fetch_quant.sh`: pinned quant → `bespoke-data/models/Qwen3.8-Flash-Next-exl3-3.68bpw_h6_ng8/`
-- `fetch_ngram_table.py`: official BF16 n-gram table → `bespoke-data/models/flash-next-ngram-bf16/`
+- Nothing (GPU on hold by the owner). Shell/core stopped, Strata inactive, llama-swap idle.
