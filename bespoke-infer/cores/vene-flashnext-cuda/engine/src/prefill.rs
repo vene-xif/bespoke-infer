@@ -821,12 +821,18 @@ impl<'a> Engine<'a> {
         let p0 = self.pos;
         let ratio = c.indexer_compress_ratio;
         let hz0 = std::time::Instant::now();
+        let mut t_emb = std::time::Duration::ZERO;
+        let mut t_ng = std::time::Duration::ZERO;
         for (r, &tok) in tokens.iter().enumerate() {
+            let ta = std::time::Instant::now();
             let emb = self.ck.row_f32(&format!("{P}.embed_tokens.weight"), tok as usize)?;
+            let tb = std::time::Instant::now();
             let mut ng = Vec::with_capacity(c.ple_embed_dim);
             for &id in &ngram_ids[r] {
                 ng.extend(self.ngram.row(id)?);
             }
+            t_emb += tb - ta;
+            t_ng += tb.elapsed();
             let n_vis = p0 + r + 1;
             let dense = n_vis <= c.indexer_budget;
             let nb = n_vis / ratio;
@@ -874,13 +880,14 @@ impl<'a> Engine<'a> {
         if std::env::var("BESPOKE_HOST_TIME").is_ok() {
             use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
             static N: AtomicU64 = AtomicU64::new(0);
-            static A: [AtomicU64; 4] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
-            for (i, d) in [hz1 - hz0, hz2 - hz1, hz3 - hz2, hz4 - hz3].iter().enumerate() {
+            static A: [AtomicU64; 6] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+            for (i, d) in [hz1 - hz0, hz2 - hz1, hz3 - hz2, hz4 - hz3, t_emb, t_ng].iter().enumerate() {
                 A[i].fetch_add(d.as_nanos() as u64, Relaxed);
             }
             if N.fetch_add(1, Relaxed) % 64 == 63 {
                 let f = |i: usize| A[i].swap(0, Relaxed) as f64 / 64e6;
-                eprintln!("[step_multi2] host prep {:.2} ms, launch {:.2} ms, GPU wait {:.2} ms, logits copy {:.2} ms", f(0), f(1), f(2), f(3));
+                eprintln!("[step_multi2] host prep {:.2} ms (embedding {:.2}, n-gram rows {:.2}, {} ids per row), launch {:.2} ms, GPU wait {:.2} ms, logits copy {:.2} ms",
+                          f(0), f(4), f(5), ngram_ids[0].len(), f(1), f(2), f(3));
             }
         }
         self.route_rows = tokens.len();
