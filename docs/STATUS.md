@@ -76,15 +76,14 @@ the platform (shell cache tiers, bundles, settings editor) come after, unless th
 - **Release VENE's GPU** when you're ready.
 - **Cherry MVP route:** finish it on the old Vulkan engine (Phase C: q8 KV, behind the shell, export / import cache)
   or as a new Sage core on the SDK (Phase S.7, paused by you)?
-- Click through the Strata app once with "bespoke-flashnext" loaded (the bridge's server + Control path is verified;
-  the GUI isn't). Note: the bridge runs without the shell's engine settings (KV streaming, draft head).
 - The canonical repo on VENE is a non-bare checkout; pushes fail whenever someone has uncommitted edits there
   (2026-11-13 and 2026-11-14). Proposed: make it bare, or keep a separate VENE working tree.
 - `/mnt/chonker` (NTFS via ntfs-3g) took damage from a hard power-off on 2026-11-07; when convenient `chkdsk /f`
   from Windows. Bespoke's repo is intact.
 - Cherry's speed bar (tuned mainline llama.cpp + hot experts + q8 KV on a Sage GGUF) isn't measured; if you have a
   llama.cpp build or a Sage GGUF on cherry, point me to them.
-- FYI, additive in your Strata repo: `strata-bespoke-flashnext.json`, Control profile `bespoke-test` (delete to undo).
+- FYI: the Strata app bridge is removed (2026-11-14); its config and the `bespoke-test` Control profile were moved
+  out of your Strata repo / `~/.config/strata/profiles` to `/mnt/barbara/bespoke/scratch/strata-bridge-removed-1114/`.
 
 ## Decisions changed on evidence (for review)
 

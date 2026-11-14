@@ -13,8 +13,8 @@ the 2026-11-08 version (pre-shell; Strata's app as the web UI) is in git history
 - **Core**: one process per (machine, model), serving the contract on a local port. Cores link the **SDK**
   (`sdk/serve`: OpenAI + llama.cpp endpoints, `/health` / `/capabilities` / `/metrics`, speculative decoding loop,
   prompt cache, llguidance grammar, output parsing, Strata engine protocol; `sdk/sample`, `sdk/tokenize`).
-- **Web UI is Bespoke's own** (DESIGN §1b.2: Chat, Cores, Monitor; **no agent page**, owner). Strata's app is not the
-  UI; it remains usable on VENE through the Strata engine bridge (below).
+- **Web UI is Bespoke's own** (DESIGN §1b.2: Chat, Cores, Monitor; **no agent page**, owner). Strata's app is not a
+  client (the Strata engine bridge was removed on 2026-11-14, owner).
 
 ## Decided scope
 
@@ -65,17 +65,12 @@ Client compatibility (validated 2026-11-08/09; Pi re-checked through the shell a
 | Pi overflow detection / classifier | Bespoke's 400; `/tokenize`, `/apply-template`, `/completion` + `n_probs` | recognised; flow in `tools/serve_matrix.py` |
 | OpenAI Python SDK 2.x | chat completions, streaming | developer role, strict tool, streamed tool calls, effort, cached tokens |
 | Owner's W1–W5 harness (`backends-ab`) | OpenAI endpoint | runs unchanged |
-| Strata app (bridge) | `strata-bespoke-flashnext.json` → `bespoke-infer/tools/strata-engine.sh` → `vene-flashnext-cuda strata-engine` | Strata server + Control runtime verified; **GUI click-through not done** (owner) |
 
-Tests: `tools/serve_matrix.py` (32-check API matrix, run through the shell), `tools/pcache_test.py`,
-`tools/strata_proto_test.py`. Pi setup: `PI_CODING_AGENT_DIR=<dir>` with a `models.json` provider
+Tests: `tools/serve_matrix.py` (32-check API matrix, run through the shell), `tools/pcache_test.py`. Pi setup: `PI_CODING_AGENT_DIR=<dir>` with a `models.json` provider
 (`baseUrl http://192.168.1.2:8095/v1`, `api: openai-completions`, `apiKey: none`, model `qwen3.8-flash-next`,
 `contextWindow 262144`); run Pi with `< /dev/null` from scripts.
 
 Known gaps on VENE (none block the MVP's clients):
-- The Strata bridge doesn't get the shell config's engine env (KV streaming, draft head, admit-staged; q8 KV is the
-  engine default, so it applies, and the handshake reports `kv=int8` since 2026-11-14); its max context comes from the
-  Strata JSON.
 - `/health` shows no load stage / progress during the multi-minute load (the core ignores the progress callback).
 - `/metrics` `extra` is empty: expert hit rate and KV-streaming counters reach only the core log, not the UI.
 - Chat-completions `logprobs` / `top_logprobs` not supported (only `n_probs` on `/completion`); `n > 1` not supported.

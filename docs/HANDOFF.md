@@ -20,7 +20,7 @@ engine) by ≥ 20 % on every workload W1–W5 at equal or better KL**, with qual
 | `docs/WORKPLAN.md` | the ordered plan, step status `[ ] [~] [x] [-]`, decided approaches |
 | `docs/WORKLOG.md` | one entry per finished step: done / measured (with reproduce commands) / learned / next |
 | `docs/STATUS.md` | owner-facing summary and requests to the owner |
-| `docs/MVP.md` | MVP serving scope, client audit (Pi, Strata app), compatibility table |
+| `docs/MVP.md` | MVP serving scope, client audit (Pi, OpenAI SDK, owner's harness), compatibility table |
 | `docs/research/2026-11-08-plan-so-far.md` | design decisions pinned with the owner (prefetch, drafter, quant kit, tiers, calibration) |
 | `docs/research/2026-11-07-quant-prefetch-kv-roundup.md` | literature research behind those decisions |
 | `bespoke-infer/*/LOG.md` | technical L-numbered entries per module: VENE engine `cores/vene-flashnext-cuda/engine/LOG.md` (L-001..L-115), `sdk/serve/LOG.md` (L-001..L-010), `crates/{cpu,exl3,model,oracle,quant,vulkan}/LOG.md` |
@@ -52,7 +52,7 @@ engine) by ≥ 20 % on every workload W1–W5 at equal or better KL**, with qual
   core lifecycle), `sdk/` (serve = contract endpoint + server, sample, tokenize), `cores/vene-flashnext-cuda/` (the
   VENE engine: library `engine/` = crate `bespoke-cuda`, binary `vene-flashnext-cuda` with `serve` and all CUDA
   commands `gpu-forward`, `gpu-spec-eval`, `gpu-depth`, `gpu-stats`, `gpu-mtp-eval`, `gpu-multi-bench`,
-  `gpu-selftest`, `cuda-*`, `strata-engine`), `cores/skeleton-qwen35-vulkan/` (cherry). The `bespoke` CLI
+  `gpu-selftest`, `cuda-*`), `cores/skeleton-qwen35-vulkan/` (cherry). The `bespoke` CLI
   (`crates/cli`) keeps oracle / reference / eval / Vulkan / text commands. `crates/{exl3,model,oracle,quant,cpu,vulkan}`
   stay as shared libraries until a second core needs them.
 - Build on VENE: `cd /mnt/chonker/projects/bespoke && source ~/.cargo/env && cargo build --release -p vene-flashnext-cuda
@@ -98,7 +98,7 @@ engine) by ≥ 20 % on every workload W1–W5 at equal or better KL**, with qual
 ## 5. Where things stand (numbers, 2026-11-14)
 
 - **MVP serving on VENE: done** (OpenAI API, thinking dialects, llguidance constrained decoding, multi-conversation
-  prompt cache, llama.cpp endpoints, Strata-app parity via `strata-engine`). **Cherry MVP: not done** (docs/MVP.md
+  prompt cache, llama.cpp endpoints; the Strata-app bridge was removed 2026-11-14). **Cherry MVP: not done** (docs/MVP.md
   "Cherry": q8 KV first — Vulkan KV is f32 —, verification, Vulkan prompt cache, web UI).
 - Serving config: 256k ctx, native RoPE, q8 KV with KV streaming (32k cells resident per attention layer, full KV in
   pinned RAM), MTP k=4 with confidence cut 0.70, n-gram table pk12.
@@ -129,7 +129,7 @@ engine reviews (docs/engine-review/01–04, WORKPLAN D.S.W10–W13) committed; W
 
 ## 8. Open items for the owner (also in STATUS)
 
-- Click through the Strata app once: load "bespoke-flashnext".
+- Quant decision (3.18 vs 3.68); release of VENE's GPU; cherry MVP route (see STATUS).
 
 ## 9. Machine state right now
 

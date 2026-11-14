@@ -85,7 +85,9 @@ Scope and gap list: `docs/MVP.md`. Order chosen so quick wins land first and eac
 - [x] **1.4 llama.cpp native endpoints for Pi** (gap 9): `/tokenize`, `/detokenize`,
   `/apply-template`, `/completion` (`n_predict`, `n_probs` pre-sampling top logprobs), `/props`
   (`chat_template`, `n_ctx`). Test with Pi's `models.classify()` path.
-- [x] **1.5 Strata app full parity** (gap 10; owner chose full parity). **Approach (decided 2026-11-08 after reading
+- [-] **1.5 Strata app full parity** — **removed 2026-11-14 (owner):** the bridge (`strata-engine`, `sdk/serve` strata
+  module, `tools/strata-engine.sh`, `strata_proto_test.py`, the Strata-repo config and Control profile) is deleted;
+  Bespoke's own web UI in the shell replaced the Strata app as the UI. History below. (gap 10; owner chose full parity). **Approach (decided 2026-11-08 after reading
   Strata's code):** the app manages engines through Strata Control, which always runs Strata's own Python server
   (`serve/server.py --engine strata --config <strata-*.json>`); that server spawns the config's `exe` as
   `exe --serve <args>` and drives it with a line protocol on stdin/stdout. So Bespoke gets full parity by speaking
@@ -152,7 +154,7 @@ later work happens in the new shape. Mapping:
 - [x] **P0.2 Core crate (done 2026-11-09, commit f141b69) `cores/vene-flashnext-cuda`:** the engine library moves there (`crates/cuda` → `engine/`), and
   the binary `vene-flashnext-cuda` takes the CUDA commands from the `bespoke` CLI (`serve` = the contract endpoint,
   `gpu-forward`, `gpu-spec-eval`, `gpu-depth`, `gpu-stats`, `gpu-mtp-eval`, `gpu-multi-bench`, `gpu-selftest`,
-  `cuda-check`, `cuda-gemv-probe`, `cuda-handoff-probe`, `strata-engine`) with `GpuBackend`. The `bespoke` CLI keeps
+  `cuda-check`, `cuda-gemv-probe`, `cuda-handoff-probe`; `strata-engine` until its removal on 2026-11-14) with `GpuBackend`. The `bespoke` CLI keeps
   the oracle / reference / Vulkan / text commands.
 - [x] **P0.3 Shell on VENE (done 2026-11-09, commit 7d7da41):** `bespoke-infer/configs/shell-vene.toml` (core `qwen3.8-flash-next`, ctx 65536, model +
   n-gram on /mnt/barbara); `tools/veneserve` script → shell.
@@ -633,8 +635,7 @@ Not started; to be sequenced against Phases 2–3 (speed stays first order). Ste
 
 - [ ] **P.1 Engine boundary.** Formalize the `Backend` trait as the one per-machine seam: everything an engine must
   provide (step/verify/prefill, checkpoints, drafting, routing traces/stats hooks, metrics) vs everything the shared
-  backend provides. Make `bespoke strata-engine`-style integration and all serving features engine-independent (today
-  some are CUDA-only: strata-engine, prompt-cache export/import).
+  backend provides. Make all serving features engine-independent (today prompt-cache export / import is CUDA-only).
 - [ ] **P.2 Bespoke web UI with Strata parity**, served by Bespoke itself, working with any engine: chat (thinking,
   tools, markdown/code/math), agent with approvals, monitor (speed, cache, VRAM), model/engine management, settings.
   (Strata's app parity via the Strata engine protocol stays as a bridge on VENE.)

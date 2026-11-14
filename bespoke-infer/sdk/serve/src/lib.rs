@@ -2,8 +2,8 @@
 //! (one sequence, token by token; everything else optional with defaults) and calls [`contract::run`]. This crate
 //! provides the canonical OpenAI chat endpoint (plus `/v1/completions` and the llama.cpp extras), `/health` with the
 //! loading stage, `/capabilities`, `/metrics`, cancellation on client disconnect, the speculative decoding loop, the
-//! multi-conversation prompt cache, constrained decoding (llguidance), output parsing (reasoning, tool calls) and the
-//! Strata engine protocol. Client dialects are the shell's job; requests here are the canonical subset (lenient).
+//! multi-conversation prompt cache, constrained decoding (llguidance) and output parsing (reasoning, tool calls).
+//! Client dialects are the shell's job; requests here are the canonical subset (lenient).
 //! Merged from the old `crates/serve` (P0.1, 2026-11-09).
 
 pub mod constrain;
@@ -14,7 +14,6 @@ pub mod parse;
 pub mod prompt_cache;
 pub mod request;
 pub mod server;
-pub mod strata;
 
 /// Sampling (CPU sampler) and text (tokenizer, chat template) are the SDK crates.
 pub use bespoke_sdk_sample as sampler;

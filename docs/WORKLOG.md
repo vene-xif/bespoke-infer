@@ -1407,3 +1407,12 @@ Entry template:
   superseded; DESIGN §1.2 records the owner's 256k native / 8-bit KV decision.
 - Code: the Strata bridge handshake reported `kv=fp16` while the engine runs q8 by default → reports `int8` when q8 is
   on (`kv_q8()` now public); cargo check only.
+
+## Strata app bridge removed (owner) · 2026-11-14
+- Owner: the bridge is outdated (Bespoke's own web UI replaced Strata's app; never GUI-verified; ran without the shell's
+  engine settings). Deleted `sdk/serve/src/strata.rs` (+ `pub mod strata`), the `strata-engine` subcommand and
+  `strata_engine()` in the core's main.rs, `tools/strata-engine.sh`, `tools/strata_proto_test.py`; `kv_q8()` back to
+  pub(crate). `BESPOKE_SKIP_NVCC=1 cargo check` clean, `cargo test -p bespoke-sdk-serve` passes.
+- VENE: `strata-bespoke-flashnext.json` (+ its log) from the Strata repo and the `bespoke-test` Control profile (+ its
+  `.ops` runs) from `~/.config/strata/profiles` moved to `/mnt/barbara/bespoke/scratch/strata-bridge-removed-1114/`.
+- Docs: WORKPLAN 1.5 marked removed, P.1 no longer mentions it; MVP / STATUS / HANDOFF updated.
