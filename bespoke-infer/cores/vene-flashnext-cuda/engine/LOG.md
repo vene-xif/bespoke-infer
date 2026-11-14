@@ -1641,3 +1641,27 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   one ~96-byte tile then strides a whole tile row), second by decode (46 µs). Dense GEMVs sit at their load-only
   ceiling. Headroom to the hardware: ~2x on experts, ~1.5x on lm_head; small GEMVs latency-bound. Next: search the
   work assignment / layout with the load-only bracket (contiguous chunks across concurrent warps), then the decode.
+
+## L-109 · GEMV recipe round: load-pattern probes, bracket split, SASS — gemv13 / gemv14 rejected, gemv15 candidate
+- **Load-pattern probes** (GB/s reading the same trellis bytes; P0 today's tile walk, P1/P2 4 n-tiles per warp 4/16-byte
+  loads, P3 repacked [nt][kt] contiguous streams): experts gate+up 745 / 643 / 755 / 774, down 691 / 557 / 639 / 707,
+  dense 2560->10240 790 / 472 / 632 / 788, lm_head 886 / 875 / 882 / 888. **Layout is not the limit**: today's walk
+  already reads at ~80 % of stream; a repack buys ≤4 %. Rejected as the lever.
+- **gemv13** (each warp's tiles staged into shared memory by cp.async, 8 deep; bit-identical): gate+up 80.8 vs 78.3 µs,
+  down 48.3 vs 49.1. Rejected: more bytes in flight is not what the kernel lacks.
+- **Bracket split** (load-only without the x-fragment loads; PD 8): gate+up load 62.3 → 51.9 without x; PD 8 worse
+  (76.8: 92 registers). gemv12 at PD 2 / 4 / 8: 82.8 / 92.4 / 122.3 µs at 63 / 80 / 109 registers — gemv12's loss
+  (L-108) was occupancy, not its idea.
+- **ncu (gate+up, harness):** v11 issue-bound — 0.75 issued warps per scheduler-cycle, DRAM 52 %, 64 registers →
+  8 blocks / 67 % theoretical occupancy (60 % achieved).
+- **Occupancy is steep:** the same v11 body compiled at 72 registers (7 blocks) runs gate+up 85.6 vs 74.2 µs; forcing
+  10 / 12 blocks spills (86.6 / 99 µs).
+- **SASS (v11 KA 3 loop):** ~88 instructions per k-tile per lane (L-108's ~190 was wrong): ~35 recompute the prefetch
+  addresses (64-bit IMAD.WIDE chains, predicates, branch), ~45 decode (per weight: SHF + LOP mask + IMAD + IDP4A, per
+  pair PRMT + HFMA2), 3 SHFL, 1 HMMA; the weight load is a generic LD, not LDG.
+- **gemv14** (x fragments staged in shared memory once per block): gate+up 74.5, down 47.0 (v11 51.6). Not kept (gemv15
+  is better on every shape).
+- **gemv15** (v11 with running pointers + __ldg; 72 registers; bit-identical), best of 3 interleaved passes, µs:
+  gate+up 74.0 (v11 74.2), down 43.5 (51.6), lm_head 864.6 (899.9), 2560->10240 37.3 (39.3), q_proj 44.4 (43.6),
+  fc_embedding 10.3 (11.6); capped at 64 registers it spills (gate+up 76.0). The instruction cut is real (same code at
+  72 registers is 85.6 µs) but eaten by occupancy on gate+up.

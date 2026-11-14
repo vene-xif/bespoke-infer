@@ -4793,7 +4793,7 @@ impl<'a> Engine<'a> {
         }
         // Bracket variants (L-109): the load-only bracket split into its costs, and prefetch depth, on the same grid.
         let brs = ["gemv11", "gemv_ceil_load", "gemv_br_nox", "gemv_ceil_decode", "gemv_br_g11k3", "gemv_br_g14", "gemv_br_g14lb10",
-                   "gemv_br_g15", "gemv_br_g15lb8"];
+                   "gemv_br_g15", "gemv_br_g16r4", "gemv_br_g16r8", "gemv_br_g16r12"];
         let brf: Vec<CudaFunction> = brs.iter().map(|n| m.load_function(if *n == "gemv11" { "batch_gemv11" } else { n })).collect::<Result<_, _>>()?;
         println!("\nbracket variants, T=1, us (load = x + weights, nox = weights only, 8 = 8 tiles in flight per warp; g12pdN = gemv12 with N in flight)");
         println!("{:<74} {:>3} {}", "case", "spl", brs.iter().map(|n| format!("{:>9}", n.trim_start_matches("gemv_").trim_start_matches("batch_").trim_start_matches("br_").trim_start_matches("ceil_"))).collect::<Vec<_>>().join(""));
@@ -4806,8 +4806,18 @@ impl<'a> Engine<'a> {
             let splits = self.exl3_splits(count, *k, *n);
             let mut part = s.alloc_zeros::<f32>(count * splits as usize * n)?;
             let (ni, ph, ti) = (*n as i32, -1i32, 1i32);
-            let xsm = (tiles_k.div_ceil(splits as usize) * 32) as u32;
-            let cfg = LaunchConfig { grid_dim: ((n / 16) as u32, count as u32, splits as u32), block_dim: (128, 1, 1), shared_mem_bytes: xsm };
+            // Dynamic shared memory per variant: gemv14's x slab, gemv16's ring (4 warps x stages x nwords), else none.
+            let maxw = sets.iter().flatten().map(|d| d.words as usize / 2).max().unwrap_or(0);
+            let smem = |nm: &str| -> u32 {
+                if nm.contains("_g14") {
+                    (tiles_k.div_ceil(splits as usize) * 32) as u32
+                } else if let Some(r) = nm.strip_prefix("gemv_br_g16r") {
+                    (4 * r.parse::<usize>().unwrap() * maxw * 4) as u32
+                } else {
+                    0
+                }
+            };
+            let cfgs: Vec<LaunchConfig> = brs.iter().map(|nm| LaunchConfig { grid_dim: ((n / 16) as u32, count as u32, splits as u32), block_dim: (128, 1, 1), shared_mem_bytes: smem(nm) }).collect();
             let mut line = format!("{:<74} {:>3}", name, splits);
             let mut refo: Option<Vec<f32>> = None;
             let mut ident = String::new();
@@ -4818,7 +4828,7 @@ impl<'a> Engine<'a> {
                     part = s.clone_htod(&vec![f32::from_bits(0xffff_ffff); count * splits as usize * n])?;
                     let mut b = s.launch_builder(f);
                     b.arg(&dds[0]).arg(&xb).arg(&mut part).arg(&ni).arg(&splits).arg(&ph).arg(&ti);
-                    unsafe { b.launch(cfg)? };
+                    unsafe { b.launch(cfgs[bi])? };
                     let o = s.clone_dtoh(&part)?;
                     match &refo {
                         None => refo = Some(o),
@@ -4837,7 +4847,7 @@ impl<'a> Engine<'a> {
                     let mut run = |i: usize| -> Result<()> {
                         let mut b = s.launch_builder(f);
                         b.arg(&dds[i % dds.len()]).arg(&xb).arg(&mut part).arg(&ni).arg(&splits).arg(&ph).arg(&ti);
-                        unsafe { b.launch(cfg)? };
+                        unsafe { b.launch(cfgs[bi])? };
                         Ok(())
                     };
                     for i in 0..5 {
