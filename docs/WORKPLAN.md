@@ -621,7 +621,7 @@ quant kit) continue only as unattended long jobs until the port.
   context, Q8 KV); pinned Pi gate (pinned Pi version, fixed multi-turn tool task, pass criteria, runner script).
 - [x] **S.5 Shell v0** speaking to the skeleton core; then Sage as the second core (MoE + expert offload).
 
-## Phase C: cherry MVP (owner, 2026-11-08; details docs/MVP.md "Cherry")
+## Phase C: cherry MVP (owner, 2026-11-08; details docs/MVP.md "Cherry") — DEFERRED (owner, 2026-11-14: VENE only for now)
 
 - [ ] **C.1 q8 KV cache in the Vulkan engine** (today f32; required for 262k context on the 16 GB card).
 - [ ] **C.2 Verification:** request matrix + Pi session against `vk-serve`; check Sage's template vs the grammar /

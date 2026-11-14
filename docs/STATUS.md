@@ -3,7 +3,8 @@
 > Live state of Bespoke development (DESIGN §9a). This file shows only the current state; history lives in git,
 > `docs/WORKLOG.md` (step by step) and the module LOG.md files. Rewritten 2026-11-14 to match the code.
 
-**Updated:** 2026-11-14 evening. **VENE GPU on hold (owner): no GPU runs until the owner releases it; book-keeping only.**
+**Updated:** 2026-11-14 late. **VENE GPU released (owner); working the WORKPLAN queue autonomously on VENE only — cherry
+(Phase C / S) is deferred by the owner.**
 
 ## Where things stand
 
@@ -73,9 +74,6 @@ the platform (shell cache tiers, bundles, settings editor) come after, unless th
 
 - **Quant decision:** stay on 3.18 (speed) or make 3.68 the working quant (KL −47 %; decode: greedy −6…−10 % t/s,
   sampled +11…+18 % ms per token)?
-- **Release VENE's GPU** when you're ready.
-- **Cherry MVP route:** finish it on the old Vulkan engine (Phase C: q8 KV, behind the shell, export / import cache)
-  or as a new Sage core on the SDK (Phase S.7, paused by you)?
 - The canonical repo on VENE is a non-bare checkout; pushes fail whenever someone has uncommitted edits there
   (2026-11-13 and 2026-11-14). Proposed: make it bare, or keep a separate VENE working tree.
 - `/mnt/chonker` (NTFS via ntfs-3g) took damage from a hard power-off on 2026-11-07; when convenient `chkdsk /f`
