@@ -72,7 +72,7 @@ pub fn bits_of(raw: &[u8]) -> [u16; ROW_DIM] {
 pub struct PackedTable {
     rows: File,
     n_rows: u64,
-    exc_ids: Vec<u64>,
+    exc_ids: std::sync::Arc<Vec<u64>>,
     exc: File,
 }
 
@@ -91,8 +91,19 @@ impl PackedTable {
         let n_exc = u64::from_le_bytes(nb) as usize;
         let mut ids = vec![0u8; n_exc * 8];
         exc.read_exact_at(&mut ids, 8)?;
-        let exc_ids = ids.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+        let exc_ids = std::sync::Arc::new(ids.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect());
         Ok(PackedTable { rows, n_rows, exc_ids, exc })
+    }
+
+    /// A second handle (cloned file descriptors, shared exception index) for reader threads.
+    pub fn try_clone(&self) -> Result<PackedTable> {
+        Ok(PackedTable { rows: self.rows.try_clone()?, n_rows: self.n_rows, exc_ids: self.exc_ids.clone(), exc: self.exc.try_clone()? })
+    }
+
+    /// Read row `r`'s packed bytes and drop them (page-cache warming, as `NgramTable::warm` does for the bf16 file).
+    pub fn touch(&self, r: u64) {
+        let mut b = [0u8; ROW_BYTES];
+        let _ = self.rows.read_exact_at(&mut b, HEADER as u64 + r * ROW_BYTES as u64);
     }
 
     pub fn n_rows(&self) -> u64 {

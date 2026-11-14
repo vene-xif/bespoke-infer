@@ -100,7 +100,7 @@ impl Config {
 /// The n-gram (PLE) embedding table as one raw BF16 file `[rows, 160]` (tools/fetch_ngram_table.py) plus its
 /// hash buffers.
 pub struct NgramTable {
-    file: File,
+    file: NgSrc,
     /// Rows fetched individually (tools/fetch_ngram_rows.py), used where the main file isn't complete yet.
     sparse: BTreeMap<u64, Vec<f32>>,
     /// Byte ranges of the main file that are complete.
@@ -113,7 +113,49 @@ pub struct NgramTable {
     ahead: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u64, Vec<f32>>>>,
 }
 
+/// Where the table's rows are read from: the raw bf16 file, or its lossless pk12 packing (`crate::ngram_pack`,
+/// D.S.W0a: 241 instead of 320 bytes per row, the same f32 values).
+enum NgSrc {
+    Raw(File),
+    Packed(crate::ngram_pack::PackedTable),
+}
+
+impl NgSrc {
+    fn try_clone(&self) -> Option<NgSrc> {
+        match self {
+            NgSrc::Raw(f) => f.try_clone().ok().map(NgSrc::Raw),
+            NgSrc::Packed(p) => p.try_clone().ok().map(NgSrc::Packed),
+        }
+    }
+
+    fn read(&self, id: u64, dim: usize) -> Result<Vec<f32>> {
+        match self {
+            NgSrc::Raw(f) => {
+                let mut b = vec![0u8; dim * 2];
+                f.read_exact_at(&mut b, id * (dim as u64) * 2)?;
+                Ok(b.chunks_exact(2).map(|c| bf16::from_le_bytes([c[0], c[1]]).to_f32()).collect())
+            }
+            NgSrc::Packed(p) => p.row(id),
+        }
+    }
+
+    fn touch(&self, id: u64, dim: usize) {
+        match self {
+            NgSrc::Raw(f) => {
+                let mut b = vec![0u8; dim * 2];
+                let _ = f.read_exact_at(&mut b, id * (dim as u64) * 2);
+            }
+            NgSrc::Packed(p) => p.touch(id),
+        }
+    }
+}
+
 impl NgramTable {
+    /// Whether rows come from the pk12 packing.
+    pub fn packed(&self) -> bool {
+        matches!(self.file, NgSrc::Packed(_))
+    }
+
     pub fn open(dir: &Path) -> Result<NgramTable> {
         let man: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("ngram-bf16.json"))?)?;
         let buf = |name: &str| -> Result<Vec<u64>> {
@@ -140,8 +182,14 @@ impl NgramTable {
                 sparse.insert(*id, row);
             }
         }
+        // The pk12 packing when the directory has one (D.S.W0a), else the bf16 file.
+        let file = if dir.join("ngram-pk12.bin").exists() {
+            NgSrc::Packed(crate::ngram_pack::PackedTable::open(dir)?)
+        } else {
+            NgSrc::Raw(File::open(dir.join("ngram-bf16.bin"))?)
+        };
         let t = NgramTable {
-            file: File::open(dir.join("ngram-bf16.bin"))?,
+            file,
             sparse,
             complete,
             row_dim: 160,
@@ -156,7 +204,7 @@ impl NgramTable {
     /// Read rows `ids` on a background thread into the read-ahead cache (e.g. a speculative step's rows while the GPU
     /// drafts): with the table behind a slow filesystem, `row` then finds them ready.
     pub fn prefetch(&self, ids: Vec<u64>) {
-        let Ok(file) = self.file.try_clone() else { return };
+        let Some(file) = self.file.try_clone() else { return };
         let (ahead, dim) = (self.ahead.clone(), self.row_dim);
         let sparse_hit: Vec<bool> = ids.iter().map(|r| self.sparse.contains_key(r)).collect();
         std::thread::spawn(move || {
@@ -165,14 +213,7 @@ impl NgramTable {
                 let a = ahead.lock().unwrap();
                 ids.into_iter().zip(sparse_hit).filter(|(id, sp)| !sp && !a.contains_key(id)).map(|(id, _)| id).collect()
             };
-            let got: Vec<(u64, Vec<f32>)> = todo
-                .into_par_iter()
-                .filter_map(|id| {
-                    let mut b = vec![0u8; dim * 2];
-                    file.read_exact_at(&mut b, id * (dim as u64) * 2).ok()?;
-                    Some((id, b.chunks_exact(2).map(|c| bf16::from_le_bytes([c[0], c[1]]).to_f32()).collect()))
-                })
-                .collect();
+            let got: Vec<(u64, Vec<f32>)> = todo.into_par_iter().filter_map(|id| Some((id, file.read(id, dim).ok()?))).collect();
             let mut a = ahead.lock().unwrap();
             if a.len() > 4096 {
                 a.clear();
@@ -187,16 +228,15 @@ impl NgramTable {
         ids.sort_unstable();
         ids.dedup();
         ids.retain(|r| !self.sparse.contains_key(r));
-        let files: Vec<File> = (0..threads.max(1)).filter_map(|_| self.file.try_clone().ok()).collect();
+        let files: Vec<NgSrc> = (0..threads.max(1)).filter_map(|_| self.file.try_clone()).collect();
         let dim = self.row_dim;
         std::thread::spawn(move || {
             let per = ids.len().div_ceil(files.len().max(1)).max(1);
             std::thread::scope(|sc| {
                 for (f, ch) in files.iter().zip(ids.chunks(per)) {
                     sc.spawn(move || {
-                        let mut b = vec![0u8; dim * 2];
                         for &id in ch {
-                            let _ = f.read_exact_at(&mut b, id * (dim as u64) * 2);
+                            f.touch(id, dim);
                         }
                     });
                 }
@@ -228,14 +268,14 @@ impl NgramTable {
         if let Some(v) = self.ahead.lock().unwrap().remove(&r) {
             return Ok(v);
         }
-        let off = r * (self.row_dim as u64) * 2;
-        ensure!(
-            self.complete.iter().any(|(a, b)| *a <= off && off + 320 <= *b),
-            "n-gram row {r} is not downloaded yet (fetch it with tools/fetch_ngram_rows.py)"
-        );
-        let mut b = vec![0u8; self.row_dim * 2];
-        self.file.read_exact_at(&mut b, off)?;
-        Ok(b.chunks_exact(2).map(|c| bf16::from_le_bytes([c[0], c[1]]).to_f32()).collect())
+        if let NgSrc::Raw(_) = self.file {
+            let off = r * (self.row_dim as u64) * 2;
+            ensure!(
+                self.complete.iter().any(|(a, b)| *a <= off && off + 320 <= *b),
+                "n-gram row {r} is not downloaded yet (fetch it with tools/fetch_ngram_rows.py)"
+            );
+        }
+        self.file.read(r, self.row_dim)
     }
 }
 

@@ -19,7 +19,25 @@ const CHUNK_ROWS: usize = 1 << 16; // 20 MB of source per chunk
 fn main() -> Result<()> {
     let a: Vec<String> = std::env::args().collect();
     if a.len() < 3 {
-        bail!("usage: ngram_pack IN_DIR OUT_DIR [--rows N]");
+        bail!("usage: ngram_pack IN_DIR OUT_DIR [--rows N] | ngram_pack --verify BF16_DIR PK12_DIR N");
+    }
+    if a[1] == "--verify" {
+        // The engine's reader on both directories: N random rows (plus row 0 and the last) must be bitwise equal.
+        use bespoke_model::flashnext::NgramTable;
+        let (raw, pk) = (NgramTable::open(&PathBuf::from(&a[2]))?, NgramTable::open(&PathBuf::from(&a[3]))?);
+        ensure!(pk.packed() && !raw.packed(), "--verify: want a bf16 directory, then a pk12 directory");
+        let n: usize = a.get(4).map(|x| x.parse()).transpose()?.unwrap_or(100_000);
+        let rows = File::open(PathBuf::from(&a[2]).join("ngram-bf16.bin"))?.metadata()?.len() / RAW_BYTES as u64;
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut ids: Vec<u64> = (0..n).map(|_| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed % rows }).collect();
+        ids.extend([0, rows - 1]);
+        let bad = ids.par_iter().filter(|&&id| {
+            let (x, y) = (raw.row(id).unwrap(), pk.row(id).unwrap());
+            x.iter().zip(&y).any(|(p, q)| p.to_bits() != q.to_bits())
+        }).count();
+        println!("verify: {} rows compared, {bad} differ", ids.len());
+        ensure!(bad == 0, "packed rows differ");
+        return Ok(());
     }
     let (inp, out) = (PathBuf::from(&a[1]), PathBuf::from(&a[2]));
     let limit: Option<u64> = a.iter().position(|x| x == "--rows").map(|i| a[i + 1].parse()).transpose()?;
