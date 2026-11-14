@@ -584,10 +584,10 @@ reference, not a code base (bespoke-infer CLAUDE.md: from-scratch engine).
   the format spec / known vectors); CPU forward check vs our BF16 references on a short case (KL at quant level).
 - [x] (2026-11-14: `engine/src/gguf.rs` + ExpertStore GGUF layers; BESPOKE_GGUF=<file>; config / tokenizer / MTP / n-gram from the EXL3 checkpoint; GSQ IQ3_S loads: 46.8 GiB expert store, 313 linears, 753 dense) G.3 Loader: GGUF dense tensors → device descriptors (new wtypes), routed experts → the pinned expert store (one
   slot = gate + up + down of one expert, same slot API), n-gram from pk12, MTP layer from EXL3 first (GGUF MTP later).
-- [~] (decode T = 1 runs end to end on the GSQ file: en_prose_129 KL 0.109 vs BF16, 0 non-finite, 23 t/s with correctness-first kernels; next: verify rows T ≤ 8 (lin_rows / moe_multi), then speed) G.4 Decode GEMV kernels per format (T = 1..8 rows, expert and dense variants), correctness vs the CPU reference,
+- [~] (cuda L-128: decode + verify rows run on the GSQ file, greedy spec == plain exact; correctness-first kernels, 34.8 t/s served at 8k; next: speed — tiled / vectorized GEMVs, staged expert misses, Strata's MMVQ method) G.4 Decode GEMV kernels per format (T = 1..8 rows, expert and dense variants), correctness vs the CPU reference,
   roofline per shape; then the batched expert GEMV in the verify step.
-- [ ] G.5 Prefill GEMM kernels per format (tensor cores; dequant to f16 tiles).
-- [ ] G.6 Gates: KL vs BF16 on 21 cases (target: well below Strata's IQ3_S 0.1428 on the 9-case set, near or below our
+- [~] (first cut L-128: f16 dequant + dense GEMM for linears, per-expert dequant + GEMM for the MoE; 424 t/s at 4k; real dequant-GEMM kernels next) G.5 Prefill GEMM kernels per format (tensor cores; dequant to f16 tiles).
+- [~] (GSQ: KL 0.184 on 21 cases vs EXL3 3.18 0.166; spec == plain exact; unsloth UD-IQ3_XXS KL running) G.6 Gates: KL vs BF16 on 21 cases (target: well below Strata's IQ3_S 0.1428 on the 9-case set, near or below our
   3.18's 0.166 on 21 cases), kd.sh-style greedy fingerprints spec == plain, ms per round vs EXL3 3.18; then D.4 vs
   Strata at the same size.
 - [ ] G.7 Then: copy Strata's GGUF-side methods directly (its MMVQ-style expert GEMV, its draft layer), GGUF MTP.

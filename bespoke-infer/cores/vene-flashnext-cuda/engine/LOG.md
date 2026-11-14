@@ -1881,3 +1881,21 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   CUDA_ERROR_OUT_OF_MEMORY after the prefill, both arms; the nsys traces hold only prefill kernels (qsa_score_tc 2.1 ms
   and qsa_select_rows2 1.15 ms per call over 2,280 calls). Decode at 200k is untested and may be broken: reproduce
   through the shell; then measure qsa_select at depth.
+
+## L-128 · Phase G: GGUF weights run in the core — decode, exact speculative verify, prefill, serving (correctness-first kernels)
+- **Setup:** `BESPOKE_GGUF=<file or dir>` (engine/src/gguf.rs; kernels/gguf.cu): main-model weights from a llama.cpp
+  `qwen4exp` GGUF, config / tokenizer / n-gram table / MTP layer from the EXL3 checkpoint. Tensor map with every
+  converter transform (SPEC "GGUF weights"); small tensors stored in the checkpoint's dtype (f16 / bf16, as the EXL3 path
+  sees them); quantized linears through `lin` / `lin_rows` (warp-per-row GEMVs, 11 types) or, beyond 8 rows, f16 dequant
+  in 64 MB slabs + the dense GEMM; routed experts in the pinned store ([gate][up][down] rows per expert), read from their
+  cache slot or zero-copy (decode / verify) and dequantized per expert into f16 for the prefill GEMMs; staged-only
+  admission forced off (admissions by H2D copies).
+- **First target, Strata's GSQ-RCO IQ3_S** (54.8 GB; experts IQ4_NL / IQ3_XXS / IQ2_S / IQ3_S / IQ4_XS / Q2_0):
+  - KL vs BF16, 21 cases, decode path: **0.184** (top-1 0.882; 0 non-finite in 32,359 positions). Ours at the same size:
+    EXL3 3.18 0.166 (top-1 0.900); 3.68 0.088. Per case 0.049 (arithmetic) … 0.447 (wiki2_r0).
+  - Prefill path, 5 cases: 0.112 / 0.245 / 0.190 / 0.264 / 0.179 vs decode 0.109 / 0.231 / 0.222 / 0.311 / 0.174.
+  - Greedy speculative == plain: fingerprints identical 384/384 (deep32k @ 8k); 29.7 t/s plain, 34.6 speculative.
+  - Through the shell (temp config + BESPOKE_GGUF): coherent chat; seeded sampled dec8k 28.7 ms per token (34.8 t/s,
+    73.5 ms per round, accept 0.71), dec32k 29.8 (33.6 t/s). Prefill 424 t/s at 4k (gpu-forward --prefill).
+- **Speed is the next work:** a verify round costs 73 ms vs ~30 on EXL3: one warp per output row with scalar decode,
+  expert misses read zero-copy over PCIe inside the GEMVs, the prefill MoE dequantizes every expert per pass.
