@@ -3682,8 +3682,9 @@ __device__ __forceinline__ void gemv11_body(const Exl3Desc& d, const uint2* __re
 // bit-identical to gemv11_body.
 // MODE (GEMV harness ceilings, sim/gemv bench): 0 the GEMV; 1 load-only (the same loads, no decode / mma: the memory
 // ceiling of this access pattern); 2 decode-only (the first tiles' words reused from registers, perturbed per tile so
-// nothing is hoisted: the decode + mma ceiling with no DRAM traffic).
-template <int KA, int HALF, int MODE = 0>
+// nothing is hoisted: the decode + mma ceiling with no DRAM traffic); 3 load-only without the x-fragment loads.
+// PD: tiles in flight per warp.
+template <int KA, int HALF, int MODE = 0, int PD = 4>
 __device__ __forceinline__ void gemv12_body(const Exl3Desc& d, const uint2* __restrict__ xbj, float (*red)[8][16], int nt,
                                             int kt0, int kt1, float* __restrict__ part, int j, int T, int splits, int split, int part_stride)
 {
@@ -3699,7 +3700,6 @@ __device__ __forceinline__ void gemv12_body(const Exl3Desc& d, const uint2* __re
     float c[4] = {0.f, 0.f, 0.f, 0.f};
     const int kf = kt0 + warp;
     const int cnt = kf < kt1 ? (kt1 - kf + 3) >> 2 : 0;
-    constexpr int PD = 4;
     const size_t ws = (size_t) 4 * tiles_n * nwords, xs = (size_t) 4 * T * 4;
     const uint32_t* tp = (const uint32_t*) d.trellis + ((size_t) kf * tiles_n + nt) * nwords + lane;
     const uint2* xp = xbj + ((size_t) kf * T + g) * 4 + q;
@@ -3712,7 +3712,7 @@ __device__ __forceinline__ void gemv12_body(const Exl3Desc& d, const uint2* __re
         const bool ok = s < cnt;
         b0[s] = (ok && l0) ? __ldg(tp) : 0u;
         b1[s] = (ok && l1) ? __ldg(tp + 32) : 0u;
-        xv[s] = (ok && has_row) ? __ldg(xp) : make_uint2(0u, 0u);
+        xv[s] = (ok && has_row && MODE != 3) ? __ldg(xp) : make_uint2(0u, 0u);
         tp += ws;
         xp += xs;
     }
@@ -3730,11 +3730,11 @@ __device__ __forceinline__ void gemv12_body(const Exl3Desc& d, const uint2* __re
                 const bool ok = i + s + PD < cnt;
                 b0[s] = (ok && l0) ? __ldg(tp) : 0u;
                 b1[s] = (ok && l1) ? __ldg(tp + 32) : 0u;
-                xv[s] = (ok && has_row) ? __ldg(xp) : make_uint2(0u, 0u);
+                xv[s] = (ok && has_row && MODE != 3) ? __ldg(xp) : make_uint2(0u, 0u);
                 tp += ws;
                 xp += xs;
             }
-            if (MODE == 1)
+            if (MODE == 1 || MODE == 3)
             {
                 acc ^= w0 ^ w1 ^ xc.x ^ xc.y;
                 continue;
@@ -3761,7 +3761,7 @@ __device__ __forceinline__ void gemv12_body(const Exl3Desc& d, const uint2* __re
             mma16816(c, h2u(d01), h2u(d45), h2u(d23), h2u(d67), xc.x, xc.y);
         }
     }
-    if (MODE == 1) c[0] = __uint_as_float(acc);
+    if (MODE == 1 || MODE == 3) c[0] = __uint_as_float(acc);
     red[warp][2 * q][g] = c[0];
     red[warp][2 * q + 1][g] = c[1];
     red[warp][2 * q][g + 8] = c[2];
@@ -3776,7 +3776,7 @@ __device__ __forceinline__ void gemv12_body(const Exl3Desc& d, const uint2* __re
 }
 
 // The GEMV harness's ceiling kernels (MODE 1 load-only, 2 decode-only); same arguments and grid as batch_gemv11.
-#define G12M_KERNEL(NAME, MODE)                                                                                         \
+#define G12M_KERNEL(NAME, MODE, PD)                                                                                         \
 extern "C" __global__ void NAME(const Exl3Desc* __restrict__ desc, const uint32_t* __restrict__ xb,                    \
                                 float* __restrict__ part, int part_stride, int splits, int phase, int T)              \
 {                                                                                                                       \
@@ -3789,17 +3789,17 @@ extern "C" __global__ void NAME(const Exl3Desc* __restrict__ desc, const uint32_
     const uint2* xbj = (const uint2*) xb + (size_t) j * tiles_k * T * 4;                                                \
     switch (d.half_k * 16 + d.ka)                                                                                       \
     {                                                                                                                   \
-        case 2: gemv12_body<2, 0, MODE>(d, xbj, red, nt, kt0, kt1, part, j, T, splits, split, part_stride); break;     \
-        case 3: gemv12_body<3, 0, MODE>(d, xbj, red, nt, kt0, kt1, part, j, T, splits, split, part_stride); break;     \
-        case 4: gemv12_body<4, 0, MODE>(d, xbj, red, nt, kt0, kt1, part, j, T, splits, split, part_stride); break;     \
-        case 5: gemv12_body<5, 0, MODE>(d, xbj, red, nt, kt0, kt1, part, j, T, splits, split, part_stride); break;     \
-        case 6: gemv12_body<6, 0, MODE>(d, xbj, red, nt, kt0, kt1, part, j, T, splits, split, part_stride); break;     \
-        case 7: gemv12_body<7, 0, MODE>(d, xbj, red, nt, kt0, kt1, part, j, T, splits, split, part_stride); break;     \
-        case 8: gemv12_body<8, 0, MODE>(d, xbj, red, nt, kt0, kt1, part, j, T, splits, split, part_stride); break;     \
-        case 17: gemv12_body<1, 1, MODE>(d, xbj, red, nt, kt0, kt1, part, j, T, splits, split, part_stride); break;    \
-        case 18: gemv12_body<2, 1, MODE>(d, xbj, red, nt, kt0, kt1, part, j, T, splits, split, part_stride); break;    \
-        case 19: gemv12_body<3, 1, MODE>(d, xbj, red, nt, kt0, kt1, part, j, T, splits, split, part_stride); break;    \
-        case 20: gemv12_body<4, 1, MODE>(d, xbj, red, nt, kt0, kt1, part, j, T, splits, split, part_stride); break;    \
+        case 2: gemv12_body<2, 0, MODE, PD>(d, xbj, red, nt, kt0, kt1, part, j, T, splits, split, part_stride); break;     \
+        case 3: gemv12_body<3, 0, MODE, PD>(d, xbj, red, nt, kt0, kt1, part, j, T, splits, split, part_stride); break;     \
+        case 4: gemv12_body<4, 0, MODE, PD>(d, xbj, red, nt, kt0, kt1, part, j, T, splits, split, part_stride); break;     \
+        case 5: gemv12_body<5, 0, MODE, PD>(d, xbj, red, nt, kt0, kt1, part, j, T, splits, split, part_stride); break;     \
+        case 6: gemv12_body<6, 0, MODE, PD>(d, xbj, red, nt, kt0, kt1, part, j, T, splits, split, part_stride); break;     \
+        case 7: gemv12_body<7, 0, MODE, PD>(d, xbj, red, nt, kt0, kt1, part, j, T, splits, split, part_stride); break;     \
+        case 8: gemv12_body<8, 0, MODE, PD>(d, xbj, red, nt, kt0, kt1, part, j, T, splits, split, part_stride); break;     \
+        case 17: gemv12_body<1, 1, MODE, PD>(d, xbj, red, nt, kt0, kt1, part, j, T, splits, split, part_stride); break;    \
+        case 18: gemv12_body<2, 1, MODE, PD>(d, xbj, red, nt, kt0, kt1, part, j, T, splits, split, part_stride); break;    \
+        case 19: gemv12_body<3, 1, MODE, PD>(d, xbj, red, nt, kt0, kt1, part, j, T, splits, split, part_stride); break;    \
+        case 20: gemv12_body<4, 1, MODE, PD>(d, xbj, red, nt, kt0, kt1, part, j, T, splits, split, part_stride); break;    \
         default: __trap();                                                                                              \
     }                                                                                                                   \
 }
@@ -3873,8 +3873,15 @@ __device__ __forceinline__ void gemv_pat_body(const Exl3Desc& d, unsigned* __res
 extern "C" __global__ void __launch_bounds__(128) gemv_pat##P(const Exl3Desc* __restrict__ desc, unsigned* __restrict__ out) \
 { gemv_pat_body<P>(desc[blockIdx.y], out); }
 GEMV_PAT(0) GEMV_PAT(1) GEMV_PAT(2) GEMV_PAT(3)
-G12M_KERNEL(gemv_ceil_load, 1)
-G12M_KERNEL(gemv_ceil_decode, 2)
+G12M_KERNEL(gemv_ceil_load, 1, 4)
+G12M_KERNEL(gemv_ceil_decode, 2, 4)
+// Bracket variants (L-109): which of the load-only bracket's costs bind. Same arguments and grid.
+G12M_KERNEL(gemv_br_nox, 3, 4)
+G12M_KERNEL(gemv_br_load8, 1, 8)
+G12M_KERNEL(gemv_br_nox8, 3, 8)
+G12M_KERNEL(gemv_br_g12pd8, 0, 8)
+G12M_KERNEL(gemv_br_g12pd2, 0, 2)
+G12M_KERNEL(gemv_br_dec8, 2, 8)
 
 // gemv11_body with each warp's trellis tiles staged into shared memory by cp.async, GS deep (harness, L-109: the v11
 // kernel at 78 µs sits far above both its load-pattern floor (41) and its decode ceiling (46): loads and decode do not

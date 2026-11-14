@@ -4791,6 +4791,43 @@ impl<'a> Engine<'a> {
                          100.0 * times[3] / best, 100.0 * t_stream / best, check);
             }
         }
+        // Bracket variants (L-109): the load-only bracket split into its costs, and prefetch depth, on the same grid.
+        let brs = ["gemv11", "gemv_ceil_load", "gemv_br_nox", "gemv_br_load8", "gemv_br_nox8", "gemv_ceil_decode", "gemv_br_dec8",
+                   "gemv_br_g12pd2", "batch_gemv12", "gemv_br_g12pd8"];
+        let brf: Vec<CudaFunction> = brs.iter().map(|n| m.load_function(if *n == "gemv11" { "batch_gemv11" } else { n })).collect::<Result<_, _>>()?;
+        println!("\nbracket variants, T=1, us (load = x + weights, nox = weights only, 8 = 8 tiles in flight per warp; g12pdN = gemv12 with N in flight)");
+        println!("{:<74} {:>3} {}", "case", "spl", brs.iter().map(|n| format!("{:>9}", n.trim_start_matches("gemv_").trim_start_matches("batch_").trim_start_matches("br_").trim_start_matches("ceil_"))).collect::<Vec<_>>().join(""));
+        for (name, sets, k, n) in &cases {
+            let count = sets[0].len();
+            let dds: Vec<CudaSlice<u8>> = sets.iter().map(|ds| s.clone_htod(&desc_bytes(ds))).collect::<Result<_, _>>()?;
+            let tiles_k = k / 16;
+            let xh: Vec<u32> = (0..count * tiles_k * 8).map(|i| 0x2c00_2c00u32 ^ ((i as u32).wrapping_mul(2654435761) & 0x03ff_03ff)).collect();
+            let xb = s.clone_htod(&xh)?;
+            let splits = self.exl3_splits(count, *k, *n);
+            let mut part = s.alloc_zeros::<f32>(count * splits as usize * n)?;
+            let (ni, ph, ti) = (*n as i32, -1i32, 1i32);
+            let cfg = LaunchConfig { grid_dim: ((n / 16) as u32, count as u32, splits as u32), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+            let mut line = format!("{:<74} {:>3}", name, splits);
+            for f in &brf {
+                let mut run = |i: usize| -> Result<()> {
+                    let mut b = s.launch_builder(f);
+                    b.arg(&dds[i % dds.len()]).arg(&xb).arg(&mut part).arg(&ni).arg(&splits).arg(&ph).arg(&ti);
+                    unsafe { b.launch(cfg)? };
+                    Ok(())
+                };
+                for i in 0..5 {
+                    run(i)?;
+                }
+                let e0 = s.record_event(flags)?;
+                for i in 0..reps {
+                    run(i)?;
+                }
+                let e1 = s.record_event(flags)?;
+                s.synchronize()?;
+                line += &format!(" {:>8.1}", e0.elapsed_ms(&e1)? as f64 * 1e3 / reps as f64);
+            }
+            println!("{line}");
+        }
         // Layout / assignment probes (KERNEL-TUNING step 5): GB/s of reading the same trellis bytes four ways.
         println!("\nload-pattern probes (GB/s of trellis bytes; P0 today, P1 4 n-tiles per warp, P2 = P1 with 16-byte loads, P3 repacked [nt][kt] streams)");
         let pats: Vec<CudaFunction> = (0..4).map(|p| m.load_function(&format!("gemv_pat{p}"))).collect::<Result<_, _>>()?;
