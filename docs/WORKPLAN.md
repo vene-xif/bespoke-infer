@@ -485,9 +485,9 @@ W10 M1b / M5 conditional. Together ≈ −3.5 … −5 ms per round (≈ −1.4 
     expert copies, 0.72 ms per round on the main stream). Touches the 9 staging-base users (desc / stage kernels,
     admission, prefill chunk staging, DmaPump) and chunk release / elastic shrink (move staging indices out first).
     Gate: fingerprints, hit rate, W5 32k / 64k with chunk borrowing, no Xid. −0.6 … −0.7.
-  - [ ] M2 Routing + descriptor build (u_route_desc ~24 µs per layer): per-kernel nsys first; then `route_topk2` folded
+  - [-] (closed 2026-11-14: measured split route_topk2 8.2 µs (T blocks in parallel) + moe_desc_uniq 5.9 µs per layer; a fused single-block kernel would serialize the T rows' top-k (~T × 5 µs) and save only one launch — no net gain expected) M2 Routing + descriptor build (u_route_desc ~24 µs per layer): per-kernel nsys first; then `route_topk2` folded
     into `moe_desc_uniq` and/or its dependent loads batched. −0.2 … −0.5.
-  - [ ] M1b (conditional, after M1) Graph IF node skips a layer's phase 1 when it staged nothing; microbenchmark the
+  - [-] (moot: M1 itself showed no gain, L-117) M1b (conditional, after M1) Graph IF node skips a layer's phase 1 when it staged nothing; microbenchmark the
     conditional node's cost first; only if M1's residual phase-1 cost is > 0.3 ms per round. −0.1 … −0.3.
   - [ ] M5 (simulator only, low priority) Cache-policy headroom: re-trace at the current config, Belady floor vs
     decayed-LFU (W1: 94.4 vs 87.7 %), add DALI- / SeqMoE-style policies to `tools/placement_sim.py`; engine work only if
@@ -503,7 +503,7 @@ W10 M1b / M5 conditional. Together ≈ −3.5 … −5 ms per round (≈ −1.4 
   - [x] (L-117: exact; qkv / z −0.3 ms per round, ab neutral; default on, used with G1 in the verify) G2 Same-input projections: `in_proj_qkv` + `in_proj_z` as one count-2 EXL3 launch (both splits 2, gemv16:
     bit-identical; z read at row stride 10,240); `in_proj_a` + `in_proj_b` as one 96-row dense GEMV (prefill keeps
     two row views). −0.3 … −0.5.
-  - [ ] G3 (optional, after G1) Stateless conv fused into `gdn_rows_v`; watch register spills (state in shared memory
+  - [-] (closed: the plan's estimate −0.05 … −0.1 ms is below run noise, its own skip criterion) G3 (optional, after G1) Stateless conv fused into `gdn_rows_v`; watch register spills (state in shared memory
     if needed); skip if below run noise. −0.05 … −0.1.
 - [ ] D.S.W12 **Copy nodes in the decode graphs** (docs/engine-review/03-graph-copies.md): 550 D2D copies and 2,350
   kernels per round today; W10 M3 / M4 and W11 G1 remove most copies.
