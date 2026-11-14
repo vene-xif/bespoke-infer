@@ -572,3 +572,149 @@ GQ_KERNELS(iq2_s, GT_IQ2_S)
 GQ_KERNELS(iq3_xxs, GT_IQ3_XXS)
 GQ_KERNELS(iq4_nl, GT_IQ4_NL)
 GQ_KERNELS(iq4_xs, GT_IQ4_XS)
+
+// ------------------------------------------------------------------------------------------------ gq experts (G.S)
+// Strata's structure: the window's (row, rank) routes deduplicated into unique experts (each computed once for all
+// its rows), misses staged into VRAM slots (records for relabel admission), int8-activation expert GEMVs.
+#define GQ_MAXQ 8   // rows per unique expert (verify windows hold <= 8 rows; an expert appears once per row)
+
+// One thread: idx [nq] → ue [U] expert ids, uq [U][8] the q's routed to it, un [U] their count, *U. Unused entries -1.
+extern "C" __global__ void gq_uniq(const int* __restrict__ idx, int nq, int* __restrict__ ue, int* __restrict__ uq,
+                                   int* __restrict__ un, int* __restrict__ ucount)
+{
+    if (threadIdx.x != 0) return;
+    int U = 0;
+    for (int q = 0; q < nq; ++q)
+    {
+        const int e = idx[q];
+        int u = 0;
+        while (u < U && ue[u] != e) ++u;
+        if (u == U) { ue[U] = e; un[U] = 0; ++U; }
+        if (un[u] < GQ_MAXQ) uq[u * GQ_MAXQ + un[u]++] = q;
+    }
+    for (int u = U; u < nq; ++u) { ue[u] = -1; un[u] = 0; }
+    *ucount = U;
+}
+
+// Per unique expert: its address (cache slot, else a claimed staging slot, else zero-copy from the store) and the
+// staging records: rec_u[u] (for moe_stage), rec[q] (for the cache's relabel admission; -1 = not staged).
+extern "C" __global__ void gq_plan(const int* __restrict__ ue, const int* __restrict__ uq, const int* __restrict__ un, int nq,
+                                   const int* __restrict__ resid, const unsigned long long* __restrict__ slot_tab,
+                                   const unsigned long long* __restrict__ stage_tab, int* __restrict__ stage_ctr, int n_stage,
+                                   unsigned long long store, const unsigned long long* __restrict__ range_off, int l, int n_exp,
+                                   unsigned long long* __restrict__ addr, int* __restrict__ rec_u, int* __restrict__ rec)
+{
+    const int u = threadIdx.x;
+    if (u >= nq) return;
+    rec[u] = -1;
+    __syncthreads();
+    const int e = ue[u];
+    rec_u[u] = -1;
+    if (e < 0) return;
+    const int key = l * n_exp + e;
+    const int slot = resid[key];
+    if (slot >= 0) { addr[u] = slot_tab[slot]; return; }
+    const int s = atomicAdd(stage_ctr, 1);
+    if (s < n_stage)
+    {
+        addr[u] = stage_tab[s];
+        rec_u[u] = s;
+        for (int j = 0; j < un[u]; ++j) rec[uq[u * GQ_MAXQ + j]] = s;
+    }
+    else addr[u] = store + range_off[key];
+}
+
+// hbuf[q][n] = silu(gate_n · x_r) · (up_n · x_r) for every q = r·nr + k routed to unique expert u = blockIdx.y.
+template <int T> __device__ void gq_moe_gu_t(const int* __restrict__ xq, const float* __restrict__ xd, const int* __restrict__ uq,
+                                             const int* __restrict__ un, const unsigned long long* __restrict__ addr, int nr,
+                                             long gate_bytes, long row_bytes, int K, int N, float* __restrict__ hbuf)
+{
+    const int n = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), u = blockIdx.y;
+    const int cnt = un[u];
+    if (n >= N || cnt == 0) return;
+    const unsigned char* base = (const unsigned char*) addr[u];
+    const unsigned char* grow = base + (size_t) n * row_bytes;
+    const unsigned char* urow = base + gate_bytes + (size_t) n * row_bytes;
+    int qs[GQ_MAXQ];
+#pragma unroll
+    for (int j = 0; j < GQ_MAXQ; ++j) qs[j] = j < cnt ? uq[u * GQ_MAXQ + j] : 0;
+    float g[GQ_MAXQ] = {0.f}, up[GQ_MAXQ] = {0.f};
+    const int lane = threadIdx.x & 31;
+    for (int v = lane; v < K / 16; v += 32)
+    {
+        int wg[4], wu[4];
+        const float sg = wunit<T>(grow, v, wg), su = wunit<T>(urow, v, wu);
+#pragma unroll
+        for (int j = 0; j < GQ_MAXQ; ++j)
+        {
+            if (j >= cnt) break;
+            const int r = qs[j] / nr;
+            const int4 xv = *(const int4*) (xq + (size_t) r * (K / 4) + 4 * v);
+            const float dx = xd[(size_t) r * (K / 32) + (v >> 1)];
+            int a = __dp4a(wg[0], xv.x, 0); a = __dp4a(wg[1], xv.y, a); a = __dp4a(wg[2], xv.z, a); a = __dp4a(wg[3], xv.w, a);
+            int b = __dp4a(wu[0], xv.x, 0); b = __dp4a(wu[1], xv.y, b); b = __dp4a(wu[2], xv.z, b); b = __dp4a(wu[3], xv.w, b);
+            g[j] += sg * dx * (float) a;
+            up[j] += su * dx * (float) b;
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < GQ_MAXQ; ++j)
+    {
+        if (j >= cnt) break;
+        const float gs = warp_sum(g[j]), us = warp_sum(up[j]);
+        if (lane == 0) hbuf[(size_t) qs[j] * N + n] = gs / (1.f + __expf(-gs)) * us;
+    }
+}
+
+// yd[q][n] = down_n · h_q (h quantized per q row: hq [nq][K/4], hd [nq][K/32]).
+template <int T> __device__ void gq_moe_dn_t(const int* __restrict__ hq, const float* __restrict__ hd, const int* __restrict__ uq,
+                                             const int* __restrict__ un, const unsigned long long* __restrict__ addr,
+                                             long down_off, long row_bytes, int K, int N, float* __restrict__ yd)
+{
+    const int n = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), u = blockIdx.y;
+    const int cnt = un[u];
+    if (n >= N || cnt == 0) return;
+    const unsigned char* row = (const unsigned char*) addr[u] + down_off + (size_t) n * row_bytes;
+    int qs[GQ_MAXQ];
+#pragma unroll
+    for (int j = 0; j < GQ_MAXQ; ++j) qs[j] = j < cnt ? uq[u * GQ_MAXQ + j] : 0;
+    float acc[GQ_MAXQ] = {0.f};
+    const int lane = threadIdx.x & 31;
+    for (int v = lane; v < K / 16; v += 32)
+    {
+        int w[4];
+        const float sw = wunit<T>(row, v, w);
+#pragma unroll
+        for (int j = 0; j < GQ_MAXQ; ++j)
+        {
+            if (j >= cnt) break;
+            const int4 xv = *(const int4*) (hq + (size_t) qs[j] * (K / 4) + 4 * v);
+            int a = __dp4a(w[0], xv.x, 0); a = __dp4a(w[1], xv.y, a); a = __dp4a(w[2], xv.z, a); a = __dp4a(w[3], xv.w, a);
+            acc[j] += sw * hd[(size_t) qs[j] * (K / 32) + (v >> 1)] * (float) a;
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < GQ_MAXQ; ++j)
+    {
+        if (j >= cnt) break;
+        const float s = warp_sum(acc[j]);
+        if (lane == 0) yd[(size_t) qs[j] * N + n] = s;
+    }
+}
+
+#define GQ_MOE_KERNELS(NAME, T)                                                                                                   \
+    extern "C" __global__ void gq_moe_gu_##NAME(const int* xq, const float* xd, const int* uq, const int* un,                    \
+                                                const unsigned long long* addr, int nr, long gate_bytes, long row_bytes, int K,  \
+                                                int N, float* hbuf)                                                               \
+    { gq_moe_gu_t<T>(xq, xd, uq, un, addr, nr, gate_bytes, row_bytes, K, N, hbuf); }                                             \
+    extern "C" __global__ void gq_moe_dn_##NAME(const int* hq, const float* hd, const int* uq, const int* un,                    \
+                                                const unsigned long long* addr, long down_off, long row_bytes, int K, int N,     \
+                                                float* yd)                                                                        \
+    { gq_moe_dn_t<T>(hq, hd, uq, un, addr, down_off, row_bytes, K, N, yd); }
+
+GQ_MOE_KERNELS(q8_0, GT_Q8_0)
+GQ_MOE_KERNELS(q6_k, GT_Q6_K)
+GQ_MOE_KERNELS(iq2_s, GT_IQ2_S)
+GQ_MOE_KERNELS(iq3_xxs, GT_IQ3_XXS)
+GQ_MOE_KERNELS(iq4_nl, GT_IQ4_NL)
+GQ_MOE_KERNELS(iq4_xs, GT_IQ4_XS)

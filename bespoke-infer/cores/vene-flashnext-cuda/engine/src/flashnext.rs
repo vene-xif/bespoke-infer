@@ -242,7 +242,8 @@ impl ExpertStore {
 
 fn admit_staged() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("BESPOKE_ADMIT_STAGED").as_deref() == Ok("1") && crate::gguf::gguf_paths().is_none())
+    // GGUF with the f32 kernels stages nothing (admissions by H2D copies); the gq expert path stages its misses.
+    *V.get_or_init(|| std::env::var("BESPOKE_ADMIT_STAGED").as_deref() == Ok("1") && (crate::gguf::gguf_paths().is_none() || crate::gguf::gq_on()))
 }
 
 /// BESPOKE_CPU_FRAC=f (cuda LOG L-060): balanced CPU / PCIe split of each layer's misses (the CPU takes
@@ -6026,6 +6027,11 @@ impl<'a> Engine<'a> {
     /// The MoE block of GGUF layer `l` for one row: router → top-k → expert gate/up and down GEMVs (each expert read
     /// from its cache slot or the pinned store) → shared expert → weighted combine (`moe_combine`).
     pub(crate) fn moe_gg(&mut self, l: usize, x: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
+        if crate::gguf::gq_on() && self.gg_k.as_ref().unwrap().gq_gu.contains_key(&self.store.gg_layers[l].unwrap().ty_gu)
+            && self.gg_k.as_ref().unwrap().gq_dn.contains_key(&self.store.gg_layers[l].unwrap().ty_dn)
+        {
+            return self.moe_gq(l, x, 1);
+        }
         use cudarc::driver::DevicePtr;
         let c = self.cfg.clone();
         let p = format!("{}.mlp", layer_name(&c, l));
@@ -6109,6 +6115,11 @@ impl<'a> Engine<'a> {
             return self.moe_gg(l, x);
         }
         ensure!(t <= 8, "moe_gg_rows: {t} rows");
+        if crate::gguf::gq_on() && self.gg_k.as_ref().unwrap().gq_gu.contains_key(&self.store.gg_layers[l].unwrap().ty_gu)
+            && self.gg_k.as_ref().unwrap().gq_dn.contains_key(&self.store.gg_layers[l].unwrap().ty_dn)
+        {
+            return self.moe_gq(l, x, t);
+        }
         let c = self.cfg.clone();
         let p = format!("{}.mlp", layer_name(&c, l));
         let s = self.gpu.stream.clone();
@@ -6176,6 +6187,114 @@ impl<'a> Engine<'a> {
         let sg = self.gemv_t(&format!("{p}.shared_expert_gate.weight"), x, t)?;
         let mut out = tmp::<f32>(&s, t * h)?;
         {
+            let k = self.gg_k.as_ref().unwrap();
+            let mut b = s.launch_builder(&k.combine_rows);
+            b.arg(&yd).arg(&wts).arg(&sg).arg(&d1).arg(&nri).arg(&hi).arg(&ti).arg(&mut out);
+            unsafe { b.launch(cfg1(t * h, 256))? };
+        }
+        self.mark("moe")?;
+        Ok(out)
+    }
+
+    /// G.S: the MoE block of a GGUF layer for t <= 8 rows, Strata's structure: route → unique experts (each computed
+    /// once for all its rows) → plan (cache slot / staging slot + records for relabel admission / zero-copy when the
+    /// staging set is full) → moe_stage copies → int8-activation gate/up and down GEMVs → shared expert → combine.
+    pub(crate) fn moe_gq(&mut self, l: usize, x: &CudaSlice<f32>, t: usize) -> Result<CudaSlice<f32>> {
+        use cudarc::driver::DevicePtr;
+        let c = self.cfg.clone();
+        let p = format!("{}.mlp", layer_name(&c, l));
+        let s = self.gpu.stream.clone();
+        let nr = c.num_experts_per_tok;
+        let nq = t * nr;
+        let (h, inter) = (c.hidden_size, c.moe_intermediate_size);
+        let gl = self.store.gg_layers[l].unwrap();
+        let logits = self.gemv_t(&format!("{p}.gate.weight"), x, t)?;
+        let (n, kk) = (c.num_experts as i32, nr as i32);
+        let base = l * 8 * nr;
+        let mut wts = tmp::<f32>(&s, nq)?;
+        {
+            let mut idx = self.route_all.slice_mut(base..base + nq);
+            let mut b = s.launch_builder(&self.k.route);
+            b.arg(&logits).arg(&n).arg(&kk).arg(&mut idx).arg(&mut wts).arg(&0i32);
+            unsafe { b.launch(grid(t, 512, 0))? };
+        }
+        {
+            let (src, mut dst) = (self.route_all.slice(base + (t - 1) * nr..base + t * nr), self.route_idx.slice_mut(l * nr..(l + 1) * nr));
+            s.memcpy_dtod(&src, &mut dst)?;
+        }
+        self.mark("moe_route")?;
+        let k = self.gg_k.as_ref().unwrap();
+        let mut ue = tmp::<i32>(&s, nq)?;
+        let mut uq = tmp::<i32>(&s, nq * 8)?;
+        let mut un = tmp::<i32>(&s, nq)?;
+        let mut ucount = tmp::<i32>(&s, 1)?;
+        let nqi = nq as i32;
+        {
+            let idx = self.route_all.slice(base..base + nq);
+            let mut b = s.launch_builder(&k.gq_uniq);
+            b.arg(&idx).arg(&nqi).arg(&mut ue).arg(&mut uq).arg(&mut un).arg(&mut ucount);
+            unsafe { b.launch(grid(1, 32, 0))? };
+        }
+        let mut addr = tmp::<u64>(&s, nq)?;
+        let mut rec_u = tmp::<i32>(&s, nq)?;
+        let store = self.store.dev;
+        let (li, nexp, nst) = (l as i32, c.num_experts as i32, self.n_stage as i32);
+        {
+            let mut rec = self.rec_all.slice_mut(base..base + nq);
+            let range = self.gg_range.as_ref().unwrap();
+            let mut b = s.launch_builder(&k.gq_plan);
+            b.arg(&ue).arg(&uq).arg(&un).arg(&nqi).arg(&self.resid_dev).arg(&self.cache.slot_tab).arg(&self.stage_tab_dev)
+                .arg(&mut self.stage_ctr).arg(&nst).arg(&store).arg(range).arg(&li).arg(&nexp).arg(&mut addr).arg(&mut rec_u).arg(&mut rec);
+            unsafe { b.launch(grid(1, 128, 0))? };
+        }
+        {
+            let (src, mut dst) = (self.rec_all.slice(base + (t - 1) * nr..base + t * nr), self.stage_rec.slice_mut(l * nr..(l + 1) * nr));
+            s.memcpy_dtod(&src, &mut dst)?;
+        }
+        {
+            let slot_bytes = self.cache.slot_bytes as u64;
+            let mut b = s.launch_builder(&self.k.moe_stage);
+            b.arg(&ue).arg(&rec_u).arg(&self.range_dev).arg(&self.range_len_dev).arg(&store).arg(&self.stage_tab_dev).arg(&slot_bytes)
+                .arg(&li).arg(&nexp);
+            unsafe { b.launch(LaunchConfig { grid_dim: (16, nq as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })? };
+        }
+        self.mark("moe_stage")?;
+        let (xq, xd) = self.gq_quantize(x, h, t)?;
+        let k = self.gg_k.as_ref().unwrap();
+        let mut hbuf = tmp::<f32>(&s, nq * inter)?;
+        let (nri, hi, ii) = (nr as i32, h as i32, inter as i32);
+        {
+            let (gb, rb) = (gl.gate_bytes as i64, gl.gu_row_bytes as i64);
+            let mut b = s.launch_builder(&k.gq_gu[&gl.ty_gu]);
+            b.arg(&xq).arg(&xd).arg(&uq).arg(&un).arg(&addr).arg(&nri).arg(&gb).arg(&rb).arg(&hi).arg(&ii).arg(&mut hbuf);
+            unsafe { b.launch(LaunchConfig { grid_dim: (inter.div_ceil(8) as u32, nq as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })? };
+        }
+        let (hq, hd) = self.gq_quantize(&hbuf, inter, nq)?;
+        let k = self.gg_k.as_ref().unwrap();
+        let mut yd = tmp::<f32>(&s, nq * h)?;
+        {
+            let (doff, rb) = ((2 * gl.gate_bytes) as i64, gl.dn_row_bytes as i64);
+            let mut b = s.launch_builder(&k.gq_dn[&gl.ty_dn]);
+            b.arg(&hq).arg(&hd).arg(&uq).arg(&un).arg(&addr).arg(&doff).arg(&rb).arg(&ii).arg(&hi).arg(&mut yd);
+            unsafe { b.launch(LaunchConfig { grid_dim: (h.div_ceil(8) as u32, nq as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })? };
+        }
+        self.mark("moe_experts")?;
+        let _ = ucount.device_ptr(&s);
+        let sh = format!("{p}.shared_expert");
+        let (g1, u1) = (self.lin_rows(&format!("{sh}.gate_proj"), x, t)?, self.lin_rows(&format!("{sh}.up_proj"), x, t)?);
+        let mut act = tmp::<f32>(&s, g1.len())?;
+        {
+            let ni = g1.len() as i32;
+            let k = self.gg_k.as_ref().unwrap();
+            let mut b = s.launch_builder(&k.swiglu);
+            b.arg(&g1).arg(&u1).arg(&ni).arg(&mut act);
+            unsafe { b.launch(cfg1(g1.len(), 256))? };
+        }
+        let d1 = self.lin_rows(&format!("{sh}.down_proj"), &act, t)?;
+        let sg = self.gemv_t(&format!("{p}.shared_expert_gate.weight"), x, t)?;
+        let mut out = tmp::<f32>(&s, t * h)?;
+        {
+            let ti = t as i32;
             let k = self.gg_k.as_ref().unwrap();
             let mut b = s.launch_builder(&k.combine_rows);
             b.arg(&yd).arg(&wts).arg(&sg).arg(&d1).arg(&nri).arg(&hi).arg(&ti).arg(&mut out);
