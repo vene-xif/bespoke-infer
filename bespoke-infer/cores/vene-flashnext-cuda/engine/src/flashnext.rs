@@ -706,6 +706,8 @@ struct Kernels {
     v11: bool,
     rot_in_xb: CudaFunction,
     gemv11: CudaFunction,
+    /// batch_gemv15 for the expert gate+up shape (L-110); gemv11 holds batch_gemv16 by default. Both bit-identical to v11.
+    gemv_gu: CudaFunction,
     /// v11 GEMV with the output rotation fused (decode gap step 1).
     gemv11o: CudaFunction,
     moe_mid: CudaFunction,
@@ -1881,7 +1883,14 @@ impl<'a> Engine<'a> {
             rot_in_xb: f("rot_in_xb")?,
             // Decode gap: the loop-overhead-cut body (bit-identical; BESPOKE_GEMV12=0: the original).
             // batch_gemv12 (loop-overhead cut, bit-identical) is slower in the GEMV harness (L-108): opt-in BESPOKE_GEMV12=1.
-            gemv11: f(if std::env::var("BESPOKE_GEMV12").as_deref() == Ok("1") { "batch_gemv12" } else { "batch_gemv11" })?,
+            // GEMV harness winners per shape (L-110, bit-identical): batch_gemv16 everywhere, batch_gemv15 for the expert
+            // gate+up shape. BESPOKE_GEMV_V11=1: the previous batch_gemv11 everywhere; BESPOKE_GEMV12=1: batch_gemv12.
+            gemv11: f(match (std::env::var("BESPOKE_GEMV12").as_deref() == Ok("1"), std::env::var("BESPOKE_GEMV_V11").as_deref() == Ok("1")) {
+                (true, _) => "batch_gemv12",
+                (_, true) => "batch_gemv11",
+                _ => "batch_gemv16",
+            })?,
+            gemv_gu: f(if std::env::var("BESPOKE_GEMV_V11").as_deref() == Ok("1") { "batch_gemv11" } else { "batch_gemv15" })?,
             gemv11o: f("batch_gemv11o")?,
             moe_mid: f("moe_mid")?,
             argmax_prob: f("argmax_prob")?,
@@ -2493,6 +2502,12 @@ impl<'a> Engine<'a> {
         Ok(true)
     }
 
+    /// The v11-family GEMV for a launch shape (L-110): batch_gemv15 for the expert gate+up shape (several tensors, k >= 4n),
+    /// batch_gemv16 otherwise. All bit-identical.
+    fn gemv_k(&self, count: usize, k: usize, n: usize) -> &CudaFunction {
+        if count > 1 && k >= 4 * n { &self.k.gemv_gu } else { &self.k.gemv11 }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn exl3_stage_gemv(&self, descs: &cudarc::driver::CudaView<u8>, count: usize, k: usize, n: usize, xr: &CudaSlice<f32>,
                        part: &mut CudaSlice<f32>, splits: i32, phase: i32) -> Result<()> {
@@ -2500,7 +2515,7 @@ impl<'a> Engine<'a> {
         let (ki, ni) = (k as i32, n as i32);
         if self.k.v11 {
             let one = 1i32;
-            let mut b = s.launch_builder(&self.k.gemv11);
+            let mut b = s.launch_builder(self.gemv_k(count, k, n));
             b.arg(descs).arg(xr).arg(part).arg(&ni).arg(&splits).arg(&phase).arg(&one);
             let cfg = LaunchConfig { grid_dim: ((n / 16) as u32, count as u32, splits as u32), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
             unsafe { b.launch(cfg)? };
@@ -4025,7 +4040,7 @@ impl<'a> Engine<'a> {
             let (ki, ni) = (k as i32, n as i32);
             if v11 {
                 let ti = t as i32;
-                let mut b = s.launch_builder(&self.k.gemv11);
+                let mut b = s.launch_builder(self.gemv_k(count, k, n));
                 b.arg(descs).arg(xr).arg(part).arg(&ni).arg(&splits).arg(&phase).arg(&ti);
                 let cfg = LaunchConfig { grid_dim: ((n / 16) as u32, count as u32, splits as u32), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
                 unsafe { b.launch(cfg)? };

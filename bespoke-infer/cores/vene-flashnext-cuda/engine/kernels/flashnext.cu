@@ -4325,6 +4325,50 @@ G14_KERNEL(gemv_br_g15lb8, B15, 8)
 #undef B11
 #undef B14
 
+// Production GEMVs chosen per shape by the harness (L-110), both bit-identical to batch_gemv11 and with its arguments,
+// grid and launch (no dynamic shared memory): batch_gemv15 for the expert gate+up GEMVs (long k, many tensors),
+// batch_gemv16 (cp.async ring of 2 tiles per warp) for everything else.
+extern "C" __global__ void __launch_bounds__(128) batch_gemv15(const Exl3Desc* __restrict__ desc, const uint32_t* __restrict__ xb,
+                                        float* __restrict__ part, int part_stride, int splits, int phase, int T)
+{
+    __shared__ float red[4][8][16];
+    int j = blockIdx.y, nt = blockIdx.x, split = blockIdx.z;
+    const Exl3Desc d = desc[j];
+    int tiles_n = d.n / 16, tiles_k = d.k / 16;
+    if (nt >= tiles_n || (phase >= 0 && d.phase != phase)) return;
+    int kt0 = tiles_k * split / splits, kt1 = tiles_k * (split + 1) / splits;
+    const uint2* xbj = (const uint2*) xb + (size_t) j * tiles_k * T * 4;
+    switch (d.half_k * 16 + d.ka)
+    {
+#define G15(KA, H) case H * 16 + KA: gemv15_body<KA, H>(d, xbj, red, nt, kt0, kt1, part, j, T, splits, split, part_stride); break;
+        G15(2, 0) G15(3, 0) G15(4, 0) G15(5, 0) G15(6, 0) G15(7, 0) G15(8, 0)
+        G15(1, 1) G15(2, 1) G15(3, 1) G15(4, 1)
+#undef G15
+        default: __trap();
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(128) batch_gemv16(const Exl3Desc* __restrict__ desc, const uint32_t* __restrict__ xb,
+                                        float* __restrict__ part, int part_stride, int splits, int phase, int T)
+{
+    __shared__ float red[4][8][16];
+    __shared__ __align__(16) uint32_t ring[4 * 2 * 64];
+    int j = blockIdx.y, nt = blockIdx.x, split = blockIdx.z;
+    const Exl3Desc d = desc[j];
+    int tiles_n = d.n / 16, tiles_k = d.k / 16;
+    if (nt >= tiles_n || (phase >= 0 && d.phase != phase)) return;
+    int kt0 = tiles_k * split / splits, kt1 = tiles_k * (split + 1) / splits;
+    const uint2* xbj = (const uint2*) xb + (size_t) j * tiles_k * T * 4;
+    switch (d.half_k * 16 + d.ka)
+    {
+#define G16(KA, H) case H * 16 + KA: gemv16_body<KA, H, 2>(d, xbj, red, ring, nt, kt0, kt1, part, j, T, splits, split, part_stride); break;
+        G16(2, 0) G16(3, 0) G16(4, 0) G16(5, 0) G16(6, 0) G16(7, 0) G16(8, 0)
+        G16(1, 1) G16(2, 1) G16(3, 1) G16(4, 1)
+#undef G16
+        default: __trap();
+    }
+}
+
 // H128 of 128 values held 4 per lane (element 4 * lane + e), the shared-memory butterfly's stages h = 1 .. 64 in order
 // with exact rounding (no FMA contraction): bit-identical to it (prefill.cu h128_warp).
 __device__ __forceinline__ void h128w(float v[4], int lane)
