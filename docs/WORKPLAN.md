@@ -408,6 +408,12 @@ head + sampling +0.8, GDN / router / norms +1.3. Owner: do these three in sequen
   ~21 ms per round at ~1.2 drafts, ~24–27 at ~1.8–2.4, ~35 at ~3.8; ours ~30 at ~1.8 → +4–6 ms (≈ +20 %) per round at
   equal drafts; acceptance close (ours 0.70–0.87, Strata 0.69–0.96). The gap is the fixed per-round cost. Next: node-level
   nsys of dec8k / dec32k on both at today's defaults (sim/b11.sh, prof/{bespoke,strata}-d7-1114) → new per-phase table.
+### Q · q8 KV cache, 256k context, n-gram packing, quant KL (owner, 2026-11-14)
+
+Owner: KV cache fp16 → q8, context 512k → 256k, YaRN off at 256k (native 262,144; owner chose), Strata's parity
+configs likewise (`--kv int8 --max-context 262144`, no rope scaling). Then the n-gram packing (D.S.W0a), then a proper
+KL test of 3.68 and 5.05, and a decode test of 3.68.
+
 - [x] Q.1 Configs: shell-vene*.toml `--ctx 262144`, YaRN env removed; sim scripts (kd.sh, ks.sh, q*.sh) likewise;
   Strata wrappers strata-nsys / strata-nsys-node / strata-vprof: `--kv int8`, `--max-context 262144`, no
   `--rope-scaling` (owner's start-strata.sh untouched).
