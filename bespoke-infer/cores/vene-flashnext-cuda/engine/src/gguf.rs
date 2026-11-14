@@ -158,7 +158,12 @@ fn f32s(g: &Gguf, name: &str) -> Result<Vec<f32>> {
         GgmlType::F32 => b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect(),
         GgmlType::F16 => b.chunks_exact(2).map(|c| f16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32()).collect(),
         GgmlType::BF16 => b.chunks_exact(2).map(|c| bf16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32()).collect(),
-        t => bail!("{name}: {t:?} is not a float tensor"),
+        // Quantized small tensors (unsloth stores the HC / PLE matrices as Q8_0): the CPU reference dequant.
+        t => {
+            let mut v = vec![0f32; g.info(name)?.elements()];
+            bespoke_sdk_weights::gguf_dequant::dequant(t, b, &mut v).with_context(|| name.to_owned())?;
+            v
+        }
     })
 }
 
@@ -191,10 +196,13 @@ pub fn load(g: &Gguf, cfg: &Config, s: &Arc<CudaStream>, wtype_of: &dyn Fn(&str)
     let (nk, nv, hdv, hdk) = (cfg.linear_num_key_heads, cfg.linear_num_value_heads, cfg.linear_value_head_dim, cfg.linear_key_head_dim);
     let nvk = nv / nk;
     // Dense tensor from floats (bf16, shape as the HF tensor).
+    // Strict bf16-exactness (a mapping check) unless the file quantizes the small matrices (unsloth: Q8_0 HC / PLE).
+    let lossy_ok = !matches!(g.info("blk.0.hc_attn_up.weight")?.ty, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16);
     let mut dense_f = |out: &mut GgLoad, hf: &str, v: Vec<f32>, shape: Vec<usize>, shift: f32| -> Result<()> {
         let v: Vec<f32> = v.iter().map(|x| x - shift).collect();
         let wt = wtype_of(hf).unwrap_or(1);
-        let w = if wt == 0 { v.iter().map(|&x| f16::from_f32(x).to_bits()).collect() } else { to_bf16(hf, &v, false)? };
+        // Values from a quantized GGUF tensor needn't be bf16-exact: round (lossy) in that case.
+        let w = if wt == 0 { v.iter().map(|&x| f16::from_f32(x).to_bits()).collect() } else { to_bf16(hf, &v, lossy_ok)? };
         ensure!(w.len() == shape.iter().product::<usize>(), "{hf}: {} values for shape {shape:?}", w.len());
         out.dense.insert(hf.to_owned(), Dense { data: s.clone_htod(&w)?, wtype: wt, shape });
         out.covers.insert(hf.to_owned());
