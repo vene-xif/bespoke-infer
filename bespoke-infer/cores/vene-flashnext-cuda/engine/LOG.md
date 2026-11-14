@@ -1704,3 +1704,17 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   idle (5.8 ms) and graph launch host time (0.78 ms; 0.006–0.019 ms without nsys).
 - Rollback graph: fingerprints identical; kd.sh 35.46 / 35.79 vs eager 34.78 / 35.69 ms per round (8k), 37.04 / 37.27
   vs 36.81 / 37.33 (32k) — noise. The rollback's cost is GPU work, not launch latency.
+
+## L-113 · D.S W1.1: host gaps on sampled serving; n-gram rows fetched in parallel; cache update deferred
+- Harness `sim/ks.sh TAG [ENV…]`: the shell at the serving config, prof_points' sampled requests (temperature 1.0,
+  top-p 0.95, top-k 20) without nsys, ms per output token at 8k / 32k. Sampled runs vary ±10 % run to run.
+- BESPOKE_HOST_TIME per verify: host prep 1.1–1.5 ms (embedding 0.01, **n-gram rows 1.0–1.5**: 16 ids per row read
+  one pread at a time from the 102 GB table on NVMe), cache update 0.7–0.9 ms after the verify, logits copy 0.33 ms,
+  MTP draft 1.3 ms wall vs 0.88 GPU.
+- N-gram rows of all verify rows in one parallel batch (`NgramTable::rows`), prefetch reads in parallel: host prep
+  1.1 → 0.16 ms per verify (steady state). Exact (same bytes).
+- Expert-cache update after a verify deferred to just after the rollback launch (`cache_update_deferred` /
+  `flush_cache`; every staging path flushes first). Greedy kd.sh A/B: 36.12–36.41 vs 36.12–36.26 ms per round at 8k —
+  neutral there (the greedy harness has little rollback); fingerprints identical. Kept (exact); sampled A/B pending.
+- Note: a concurrent 84 GB download on the same NVMe slowed speculative decode ~6 % (n-gram reads) — no A/B during
+  heavy disk I/O.
