@@ -17,6 +17,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 /// `BESPOKE_GGUF`: the GGUF file(s) / directory to load, if set.
+/// G.S: int8-activation GEMVs (BESPOKE_GQ=0: the f32 correctness-first kernels).
+pub fn gq_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("BESPOKE_GQ").as_deref() != Ok("0"))
+}
+
 pub fn gguf_paths() -> Option<Vec<PathBuf>> {
     std::env::var("BESPOKE_GGUF").ok().filter(|s| !s.is_empty()).map(|s| s.split(',').map(PathBuf::from).collect())
 }
@@ -75,6 +81,9 @@ pub struct GgKernels {
     pub swiglu_gu: CudaFunction,
     pub scatter_add: CudaFunction,
     pub copy_cols: CudaFunction,
+    /// G.S int8-activation (MMVQ-method) GEMVs and the activation quantizer.
+    pub gq: HashMap<GgmlType, CudaFunction>,
+    pub gq_quant: CudaFunction,
 }
 
 impl GgKernels {
@@ -93,7 +102,12 @@ impl GgKernels {
             swiglu_gu: m.load_function("gg_swiglu_gu")?,
             scatter_add: m.load_function("gg_scatter_add")?,
             copy_cols: m.load_function("gg_copy_cols")?,
+            gq: HashMap::new(),
+            gq_quant: m.load_function("gq_quant")?,
         };
+        for t in [GgmlType::Q8_0, GgmlType::Q6_K, GgmlType::IQ2_S, GgmlType::IQ3_XXS, GgmlType::IQ4_NL, GgmlType::IQ4_XS] {
+            k.gq.insert(t, m.load_function(&format!("gq_gemv_{}", suffix(t)?))?);
+        }
         for t in TYPES {
             let s = suffix(t)?;
             k.gemv.insert(t, m.load_function(&format!("gg_gemv_{s}"))?);

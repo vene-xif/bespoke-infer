@@ -392,3 +392,183 @@ extern "C" __global__ void gg_copy_cols(const float* __restrict__ src, int t, in
     if (i >= (long) t * nc) return;
     dst[(i / nc) * n + n0 + i % nc] = src[i];
 }
+
+// ------------------------------------------------------------------------------------------------ gq: int8 activations
+// G.S (Strata's design, llama.cpp MMVQ method, our code): activations quantized once per call to int8 with one f32
+// scale per 32 values (xq [t][K] int8 as ints, xd [t][K/32]); weights unpacked 16 values at a time into 4 packed int8
+// words + a weight scale; dot by dp4a, applied to every row of the call (weights read once per call).
+
+// x [t][K] f32 → xq [t][K/4] (int8 x4) + xd [t][K/32]. One warp per 32-value block.
+extern "C" __global__ void gq_quant(const float* __restrict__ x, int K, int t, int* __restrict__ xq, float* __restrict__ xd)
+{
+    const int blk = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    const int nb = K / 32;
+    if (blk >= nb * t) return;
+    const float v = x[(size_t) blk * 32 + lane];
+    float a = fabsf(v);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffff, a, o));
+    const float d = a / 127.f;
+    const int q = d > 0.f ? __float2int_rn(v / d) : 0;
+    // pack 4 lanes' bytes into one int (lanes 4i .. 4i+3 → int i of the block)
+    const unsigned b = (unsigned) (q & 0xff);
+    unsigned w = b << (8 * (lane & 3));
+    w |= __shfl_xor_sync(0xffffffff, w, 1);
+    w |= __shfl_xor_sync(0xffffffff, w, 2);
+    if ((lane & 3) == 0) xq[(size_t) blk * 8 + lane / 4] = (int) w;
+    if (lane == 0) xd[blk] = d;
+}
+
+__device__ __forceinline__ int pack4(int a, int b, int c, int d) { return (a & 0xff) | ((b & 0xff) << 8) | ((c & 0xff) << 16) | ((unsigned) (d & 0xff) << 24); }
+
+// Values 16u .. 16u+15 of a row as 4 packed int8 words + their scale.
+template <int T> __device__ __forceinline__ float wunit(const unsigned char* __restrict__ row, int u, int* w);
+
+template <> __device__ __forceinline__ float wunit<GT_Q8_0>(const unsigned char* __restrict__ row, int u, int* w)
+{
+    const unsigned char* b = row + (u >> 1) * 34;
+    const unsigned short* q = (const unsigned short*) (b + 2 + (u & 1) * 16);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) w[i] = (int) (q[2 * i] | ((unsigned) q[2 * i + 1] << 16));
+    return gh(b);
+}
+
+template <> __device__ __forceinline__ float wunit<GT_IQ4_NL>(const unsigned char* __restrict__ row, int u, int* w)
+{
+    const unsigned char* b = row + (u >> 1) * 18;
+    const unsigned char* q = b + 2;
+    const int sh = (u & 1) * 4;
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+        w[i] = pack4(G_KVALUES_IQ4NL[(q[4 * i] >> sh) & 15], G_KVALUES_IQ4NL[(q[4 * i + 1] >> sh) & 15],
+                     G_KVALUES_IQ4NL[(q[4 * i + 2] >> sh) & 15], G_KVALUES_IQ4NL[(q[4 * i + 3] >> sh) & 15]);
+    return gh(b);
+}
+
+template <> __device__ __forceinline__ float wunit<GT_IQ4_XS>(const unsigned char* __restrict__ row, int u, int* w)
+{
+    const unsigned char* b = row + (u >> 4) * 136;
+    const int ib = (u & 15) >> 1, sh = (u & 1) * 4;
+    const int shv = b[2] | (b[3] << 8);
+    const int ls = ((b[4 + ib / 2] >> (4 * (ib % 2))) & 15) | (((shv >> (2 * ib)) & 3) << 4);
+    const uint2 q0 = *(const uint2*) (b + 8 + 16 * ib), q1 = *(const uint2*) (b + 16 + 16 * ib);   // 8-aligned (136-byte blocks)
+    const unsigned qv[4] = {q0.x, q0.y, q1.x, q1.y};
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+        w[i] = pack4(G_KVALUES_IQ4NL[(qv[i] >> sh) & 15], G_KVALUES_IQ4NL[(qv[i] >> (8 + sh)) & 15],
+                     G_KVALUES_IQ4NL[(qv[i] >> (16 + sh)) & 15], G_KVALUES_IQ4NL[(qv[i] >> (24 + sh)) & 15]);
+    return gh(b) * (float) (ls - 32);
+}
+
+template <> __device__ __forceinline__ float wunit<GT_Q6_K>(const unsigned char* __restrict__ row, int u, int* w)
+{
+    const unsigned char* b = row + (u >> 4) * 210;
+    const int sb = (u & 15) >> 1, h = u & 1, half = sb >> 2, quarter = sb & 3;
+    const unsigned char* ql = b + 64 * half + ((quarter & 1) ? 32 : 0) + 16 * h;
+    const unsigned char* qh = b + 128 + 32 * half + 16 * h;
+    const int qs = (quarter >> 1) * 4, hs = 2 * quarter;
+    int v[16];
+#pragma unroll
+    for (int j = 0; j < 16; ++j) v[j] = (((ql[j] >> qs) & 15) | (((qh[j] >> hs) & 3) << 4)) - 32;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) w[i] = pack4(v[4 * i], v[4 * i + 1], v[4 * i + 2], v[4 * i + 3]);
+    return gh(b + 208) * (float) ((const signed char*) b)[192 + 8 * half + h + 2 * quarter];
+}
+
+template <> __device__ __forceinline__ float wunit<GT_IQ2_S>(const unsigned char* __restrict__ row, int u, int* w)
+{
+    const unsigned char* b = row + (u >> 4) * 82;
+    const int ib32 = (u & 15) >> 1, h = u & 1;
+    const int sc = b[74 + ib32];
+#pragma unroll
+    for (int gi = 0; gi < 2; ++gi)
+    {
+        const int l = 2 * h + gi;
+        const int idx = b[2 + 4 * ib32 + l] | ((b[66 + ib32] << (8 - 2 * l)) & 0x300);
+        const unsigned long long g = G_IQ2S_GRID[idx];
+        const unsigned char sg = b[2 + 32 + 4 * ib32 + l];
+        int v[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) { const int m = (int) ((g >> (8 * j)) & 255); v[j] = (sg & (1 << j)) ? -m : m; }
+        w[2 * gi] = pack4(v[0], v[1], v[2], v[3]);
+        w[2 * gi + 1] = pack4(v[4], v[5], v[6], v[7]);
+    }
+    return gh(b) * (0.5f + (float) (h ? (sc >> 4) : (sc & 15))) * 0.25f;
+}
+
+template <> __device__ __forceinline__ float wunit<GT_IQ3_XXS>(const unsigned char* __restrict__ row, int u, int* w)
+{
+    const unsigned char* b = row + (u >> 4) * 98;
+    const int ib32 = (u & 15) >> 1, h = u & 1;
+    const unsigned char* a = b + 2 + 64 + 4 * ib32;
+    const unsigned aux = a[0] | (a[1] << 8) | (a[2] << 16) | ((unsigned) a[3] << 24);
+#pragma unroll
+    for (int gi = 0; gi < 2; ++gi)
+    {
+        const int l = 2 * h + gi;
+        const unsigned char sg = G_KSIGNS_IQ2XS[(aux >> (7 * l)) & 127];
+        const unsigned g1 = G_IQ3XXS_GRID[b[2 + 8 * ib32 + 2 * l]], g2 = G_IQ3XXS_GRID[b[2 + 8 * ib32 + 2 * l + 1]];
+        int v[8];
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+        {
+            const int m1 = (int) ((g1 >> (8 * j)) & 255), m2 = (int) ((g2 >> (8 * j)) & 255);
+            v[j] = (sg & (1 << j)) ? -m1 : m1;
+            v[j + 4] = (sg & (1 << (j + 4))) ? -m2 : m2;
+        }
+        w[2 * gi] = pack4(v[0], v[1], v[2], v[3]);
+        w[2 * gi + 1] = pack4(v[4], v[5], v[6], v[7]);
+    }
+    return gh(b) * (0.5f + (float) (aux >> 28)) * 0.5f;
+}
+
+// acc[r] += Σ_units wscale · xd[r] · dp4a(w, xq[r]) over a row of K values; lanes stride over 16-value units.
+template <int T> __device__ __forceinline__ void gq_row(const unsigned char* __restrict__ row, int K, const int* __restrict__ xq,
+                                                        const float* __restrict__ xd, long xqs, long xds, int t, float* acc)
+{
+    const int lane = threadIdx.x & 31;
+    for (int u = lane; u < K / 16; u += 32)
+    {
+        int w[4];
+        const float ws = wunit<T>(row, u, w);
+#pragma unroll
+        for (int r = 0; r < 8; ++r)
+        {
+            if (r >= t) break;
+            const int4 xv = *(const int4*) (xq + r * xqs + 4 * u);
+            int s = __dp4a(w[0], xv.x, 0);
+            s = __dp4a(w[1], xv.y, s);
+            s = __dp4a(w[2], xv.z, s);
+            s = __dp4a(w[3], xv.w, s);
+            acc[r] += ws * xd[r * xds + (u >> 1)] * (float) s;
+        }
+    }
+}
+
+template <int T> __device__ void gq_gemv_t(const unsigned char* __restrict__ W, long row_bytes, int K, int N, const int* __restrict__ xq,
+                                           const float* __restrict__ xd, float* __restrict__ y, long ys, int t)
+{
+    const int n = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (n >= N) return;
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    gq_row<T>(W + (size_t) n * row_bytes, K, xq, xd, K / 4, K / 32, t, acc);
+#pragma unroll
+    for (int r = 0; r < 8; ++r)
+    {
+        if (r >= t) break;
+        const float s = warp_sum(acc[r]);
+        if ((threadIdx.x & 31) == 0) y[r * ys + n] = s;
+    }
+}
+
+#define GQ_KERNELS(NAME, T)                                                                                                       \
+    extern "C" __global__ void gq_gemv_##NAME(const unsigned char* W, long row_bytes, int K, int N, const int* xq,              \
+                                              const float* xd, float* y, long ys, int t)                                          \
+    { gq_gemv_t<T>(W, row_bytes, K, N, xq, xd, y, ys, t); }
+
+GQ_KERNELS(q8_0, GT_Q8_0)
+GQ_KERNELS(q6_k, GT_Q6_K)
+GQ_KERNELS(iq2_s, GT_IQ2_S)
+GQ_KERNELS(iq3_xxs, GT_IQ3_XXS)
+GQ_KERNELS(iq4_nl, GT_IQ4_NL)
+GQ_KERNELS(iq4_xs, GT_IQ4_XS)

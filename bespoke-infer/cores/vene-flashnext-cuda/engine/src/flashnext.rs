@@ -5992,11 +5992,35 @@ impl<'a> Engine<'a> {
         }
         let xin = xp_store.as_ref().unwrap_or(x);
         let mut y = tmp::<f32>(s, rows * t.n)?;
+        if crate::gguf::gq_on() {
+            if let Some(f) = k.gq.get(&t.ty) {
+                let (xq, xd) = self.gq_quantize(xin, t.k, rows)?;
+                let (rb, ki, ni, ys, ti) = (t.row_bytes as i64, t.k as i32, t.n as i32, t.n as i64, rows as i32);
+                let mut b = s.launch_builder(f);
+                b.arg(&t.data).arg(&rb).arg(&ki).arg(&ni).arg(&xq).arg(&xd).arg(&mut y).arg(&ys).arg(&ti);
+                unsafe { b.launch(grid(t.n.div_ceil(8), 256, 0))? };
+                return Ok(y);
+            }
+        }
         let (rb, ki, ni, xs, ys, ti) = (t.row_bytes as i64, t.k as i32, t.n as i32, t.k as i64, t.n as i64, rows as i32);
         let mut b = s.launch_builder(&k.gemv[&t.ty]);
         b.arg(&t.data).arg(&rb).arg(&ki).arg(&ni).arg(xin).arg(&xs).arg(&mut y).arg(&ys).arg(&ti);
         unsafe { b.launch(grid(t.n.div_ceil(8), 256, 0))? };
         Ok(y)
+    }
+
+    /// G.S: `rows` rows of x [rows][k] → int8 (xq, packed 4 per int) + one f32 scale per 32 values (xd).
+    pub(crate) fn gq_quantize(&self, x: &CudaSlice<f32>, k: usize, rows: usize) -> Result<(CudaSlice<i32>, CudaSlice<f32>)> {
+        let s = &self.gpu.stream;
+        let kk = self.gg_k.as_ref().unwrap();
+        ensure!(k % 32 == 0, "gq_quantize: k = {k}");
+        let mut xq = tmp::<i32>(s, rows * k / 4)?;
+        let mut xd = tmp::<f32>(s, rows * k / 32)?;
+        let (ki, ti) = (k as i32, rows as i32);
+        let mut b = s.launch_builder(&kk.gq_quant);
+        b.arg(x).arg(&ki).arg(&ti).arg(&mut xq).arg(&mut xd);
+        unsafe { b.launch(grid((rows * k / 32).div_ceil(8), 256, 0))? };
+        Ok((xq, xd))
     }
 
     /// The MoE block of GGUF layer `l` for one row: router → top-k → expert gate/up and down GEMVs (each expert read
