@@ -3,9 +3,15 @@
 > Live state of Bespoke development (DESIGN §9a). Updated and pushed at every meaningful step. History lives in git
 > and in module LOG.md files; this file shows only the current state.
 
-**Updated:** 2026-11-13 (Phase K: KV streaming on, 512k context)
+**Updated:** 2026-11-14 (Phase D: decode GEMVs per shape, kernel-tuning recipe)
 
 ## Now
+
+- **Decode gap work (Phase D, 2026-11-14, cuda LOG L-106 – L-111).** Same rounds as Strata; each round costs ~36 ms vs
+  ~24. Following docs/recipe/KERNEL-TUNING.md: decode GEMVs now chosen per shape (batch_gemv15 expert gate+up,
+  batch_gemv16 elsewhere; bit-identical): plain decode +3.5–5 %, speculative ms per round −1 to −3.5 %. Rejected with
+  measurements: fused output rotation, HC rows, gemv12/13/14, layout repack, split-K, warp rotations. Next: per-kernel
+  nsys breakdown of rotations, then attention / QSA, draft head, GDN.
 
 - **KV streaming works and is on (2026-11-13, cuda LOG L-103 / L-104, WORKPLAN Phase K).** Strata's method, read from
   its source: whole K / V (+ indexer raw keys) in pinned RAM, a 32k-cell page window per attention layer in VRAM,
