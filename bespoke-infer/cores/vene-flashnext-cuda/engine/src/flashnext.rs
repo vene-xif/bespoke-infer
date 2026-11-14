@@ -1880,7 +1880,8 @@ impl<'a> Engine<'a> {
             ple_conv: f("ple_conv")?,
             b_rot_in: f("batch_rot_in")?,
             v11: std::env::var("BESPOKE_GEMV").is_err(),
-            rot_in_xb: f("rot_in_xb")?,
+            // One warp per 128-chunk (bit-identical, L-111); BESPOKE_ROT_W=0: the shared-memory butterfly kernels.
+            rot_in_xb: f(if Self::rot_w() { "rot_in_xb_w" } else { "rot_in_xb" })?,
             // Decode gap: the loop-overhead-cut body (bit-identical; BESPOKE_GEMV12=0: the original).
             // batch_gemv12 (loop-overhead cut, bit-identical) is slower in the GEMV harness (L-108): opt-in BESPOKE_GEMV12=1.
             // GEMV harness winners per shape (L-110, bit-identical): batch_gemv16 everywhere, batch_gemv15 for the expert
@@ -1922,7 +1923,7 @@ impl<'a> Engine<'a> {
             moe_desc: f("moe_build_desc")?,
             moe_desc_uniq: f("moe_desc_uniq")?,
             rot_in_rows: f("rot_in_rows")?,
-            rot_out_rows: f("rot_out_rows")?,
+            rot_out_rows: f(if Self::rot_w() { "rot_out_rows_w" } else { "rot_out_rows" })?,
             swiglu_uniq: f("swiglu_uniq")?,
             combine_uniq: f("combine_uniq")?,
             gemv9_rows: (1..=8).map(|n| f(&format!("batch_gemv9_rows_{n}"))).collect::<std::result::Result<Vec<_>, _>>()?,
@@ -2470,7 +2471,7 @@ impl<'a> Engine<'a> {
             let mut b = s.launch_builder(&self.k.rot_in_xb);
             b.arg(descs).arg(x).arg(&zero).arg(&xs).arg(&one).arg(xr).arg(&phase).arg(&one);
             let cfg = LaunchConfig { grid_dim: ((k / 128) as u32, count as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
-            unsafe { b.launch(cfg)? };
+            unsafe { b.launch(Self::rot_cfg(cfg))? };
         } else {
             let mut b = s.launch_builder(&self.k.b_rot_in);
             b.arg(descs).arg(x).arg(&xs).arg(xr).arg(&ki).arg(&phase).arg(&one);
@@ -2500,6 +2501,19 @@ impl<'a> Engine<'a> {
         let cfg = LaunchConfig { grid_dim: ((n / 16) as u32, count as u32, splits as u32), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
         unsafe { b.launch(cfg)? };
         Ok(true)
+    }
+
+    /// Warp-per-chunk rotation kernels (rot_in_xb_w / rot_out_rows_w: 32-thread blocks, same grid). Default on.
+    fn rot_w() -> bool {
+        std::env::var("BESPOKE_ROT_W").as_deref() != Ok("0")
+    }
+
+    /// A rotation kernel's launch config: 32 threads per block for the warp-per-chunk kernels.
+    fn rot_cfg(mut c: LaunchConfig) -> LaunchConfig {
+        if Self::rot_w() {
+            c.block_dim.0 = 32;
+        }
+        c
     }
 
     /// The v11-family GEMV for a launch shape (L-110): batch_gemv15 for the expert gate+up shape (several tensors, k >= 4n),
@@ -2586,7 +2600,7 @@ impl<'a> Engine<'a> {
             {
                 let mut b = s.launch_builder(&self.k.rot_in_xb);
                 b.arg(&d1).arg(x).arg(&ki).arg(&zero).arg(&one).arg(&mut xr).arg(&ph).arg(&ti);
-                unsafe { b.launch(LaunchConfig { grid_dim: ((k / 128) as u32, t as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 })? };
+                unsafe { b.launch(Self::rot_cfg(LaunchConfig { grid_dim: ((k / 128) as u32, t as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 }))? };
             }
             let splits = self.exl3_splits(1, k, n);
             let mut part = tmp::<f32>(s, t * splits as usize * n)?;
@@ -4073,7 +4087,7 @@ impl<'a> Engine<'a> {
                     let one = 1i32;
                     let mut b = s.launch_builder(&self.k.rot_in_xb);
                     b.arg(&gu_v).arg(x).arg(&sr).arg(&sm).arg(&one).arg(&mut xr).arg(&phase).arg(&ti);
-                    unsafe { b.launch(rows_cfg(h, 2 * u * t))? };
+                    unsafe { b.launch(Self::rot_cfg(rows_cfg(h, 2 * u * t)))? };
                 } else {
                     let mut b = s.launch_builder(&self.k.rot_in_rows);
                     b.arg(&gu_v).arg(x).arg(&sr).arg(&sm).arg(&mut xr).arg(&hi).arg(&phase).arg(&ti);
@@ -4093,7 +4107,7 @@ impl<'a> Engine<'a> {
                     self.mark_ev(if phase == 0 { "v_dn_gemv" } else { "v_dn_gemv_p1" })?;
                     let mut b = s.launch_builder(&self.k.rot_out_rows);
                     b.arg(&dn_v).arg(&dpart).arg(&hi).arg(&dsplits).arg(&mut yd).arg(&hi).arg(&phase).arg(&ti);
-                    unsafe { b.launch(rows_cfg(h, u * t))? };
+                    unsafe { b.launch(Self::rot_cfg(rows_cfg(h, u * t)))? };
                 }
                 self.mark_ev(if phase == 0 { "v_dn_rot_out" } else { "v_dn_rot_out_p1" })?;
                 continue;
@@ -4101,7 +4115,7 @@ impl<'a> Engine<'a> {
             {
                 let mut b = s.launch_builder(&self.k.rot_out_rows);
                 b.arg(&gu_v).arg(&gpart).arg(&ii).arg(&gsplits).arg(&mut y).arg(&ii).arg(&phase).arg(&ti);
-                unsafe { b.launch(rows_cfg(inter, 2 * u * t))? };
+                unsafe { b.launch(Self::rot_cfg(rows_cfg(inter, 2 * u * t)))? };
             }
             self.mark_ev(if phase == 0 { "v_gu_rot_out" } else { "v_gu_rot_out_p1" })?;
             {
@@ -4116,7 +4130,7 @@ impl<'a> Engine<'a> {
                     let one = 1i32;
                     let mut b = s.launch_builder(&self.k.rot_in_xb);
                     b.arg(&dn_v).arg(&a).arg(&sr).arg(&sm).arg(&one).arg(&mut ar).arg(&phase).arg(&ti);
-                    unsafe { b.launch(rows_cfg(inter, u * t))? };
+                    unsafe { b.launch(Self::rot_cfg(rows_cfg(inter, u * t)))? };
                 } else {
                     let mut b = s.launch_builder(&self.k.rot_in_rows);
                     b.arg(&dn_v).arg(&a).arg(&sr).arg(&sm).arg(&mut ar).arg(&ii).arg(&phase).arg(&ti);
@@ -4129,7 +4143,7 @@ impl<'a> Engine<'a> {
             {
                 let mut b = s.launch_builder(&self.k.rot_out_rows);
                 b.arg(&dn_v).arg(&dpart).arg(&hi).arg(&dsplits).arg(&mut yd).arg(&hi).arg(&phase).arg(&ti);
-                unsafe { b.launch(rows_cfg(h, u * t))? };
+                unsafe { b.launch(Self::rot_cfg(rows_cfg(h, u * t)))? };
             }
             self.mark_ev(if phase == 0 { "v_dn_rot_out" } else { "v_dn_rot_out_p1" })?;
         }
@@ -4238,7 +4252,7 @@ impl<'a> Engine<'a> {
                         let (zero, one) = (0i32, 1i32);
                         let mut b = s.launch_builder(&self.k.rot_in_xb);
                         b.arg(&gu_v).arg(x).arg(&zero).arg(&xs).arg(&xdiv).arg(&mut xr).arg(&phase).arg(&one);
-                        unsafe { b.launch(cfg)? };
+                        unsafe { b.launch(Self::rot_cfg(cfg))? };
                     } else {
                         let mut b = s.launch_builder(&self.k.b_rot_in);
                         b.arg(&gu_v).arg(x).arg(&xs).arg(&mut xr).arg(&ki).arg(&phase).arg(&xdiv);

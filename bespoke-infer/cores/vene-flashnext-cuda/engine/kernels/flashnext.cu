@@ -4390,6 +4390,53 @@ __device__ __forceinline__ void h128w(float v[4], int lane)
     }
 }
 
+// rot_in_xb / rot_out_rows with one warp per 128-chunk (32-thread blocks, same grid): H128 by h128w (the shared-memory
+// butterfly's stages in order, exact rounding), no __syncthreads. Lane holds elements 4 * lane + e. Bit-identical.
+extern "C" __global__ void __launch_bounds__(32) rot_in_xb_w(const Exl3Desc* __restrict__ desc, const float* __restrict__ x, int s_row,
+                                     int s_mat, int xdiv, uint32_t* __restrict__ xb, int phase, int T)
+{
+    int e = blockIdx.y, j = e / T, r = e % T, lane = threadIdx.x, off = blockIdx.x * 128;
+    const Exl3Desc d = desc[j];
+    if (off >= d.k || (phase >= 0 && d.phase != phase)) return;
+    const float* xr = x + (size_t) r * s_row + (size_t) (j / xdiv) * s_mat + off + 4 * lane;
+    const float4 xv = *reinterpret_cast<const float4*>(xr);
+    const __half* su = d.suh + off + 4 * lane;
+    float v[4] = {xv.x * __half2float(su[0]), xv.y * __half2float(su[1]), xv.z * __half2float(su[2]), xv.w * __half2float(su[3])};
+    h128w(v, lane);
+    int tk = d.k / 16;
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+    {
+        int t = 4 * lane + 2 * i;
+        float v0 = v[2 * i] * 0.08838834764831845f, v1 = v[2 * i + 1] * 0.08838834764831845f;
+        int kk = off + t, kt = kk >> 4, p = (kk & 15) >> 1;
+        half2 hv = __floats2half2_rn(v0, v1);
+        xb[(((size_t) j * tk + kt) * T + r) * 8 + (p & 3) * 2 + (p >> 2)] = *reinterpret_cast<uint32_t*>(&hv);
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(32) rot_out_rows_w(const Exl3Desc* __restrict__ desc, const float* __restrict__ part,
+                                        int part_stride, int splits, float* __restrict__ y, int y_stride, int phase, int T)
+{
+    int e = blockIdx.y, j = e / T, lane = threadIdx.x, off = blockIdx.x * 128;
+    const Exl3Desc d = desc[j];
+    if (off >= d.n || d.phase != phase) return;
+    float v[4] = {0.f, 0.f, 0.f, 0.f};
+    for (int sp = 0; sp < splits; ++sp)
+    {
+        const float4 pv = *reinterpret_cast<const float4*>(part + ((size_t) e * splits + sp) * part_stride + off + 4 * lane);
+        v[0] += pv.x; v[1] += pv.y; v[2] += pv.z; v[3] += pv.w;
+    }
+    h128w(v, lane);
+    float4 o;
+    const __half* sv = d.svh + off + 4 * lane;
+    o.x = v[0] * 0.08838834764831845f * __half2float(sv[0]);
+    o.y = v[1] * 0.08838834764831845f * __half2float(sv[1]);
+    o.z = v[2] * 0.08838834764831845f * __half2float(sv[2]);
+    o.w = v[3] * 0.08838834764831845f * __half2float(sv[3]);
+    *reinterpret_cast<float4*>(y + (size_t) e * y_stride + off + 4 * lane) = o;
+}
+
 // v11 with the output rotation fused (decode gap step 1): after its part rows are written, the block that completes a
 // 128-output chunk (the last of its 8 n-tiles x splits blocks, counted in cnt[j * 2048 + chunk], reset to 0 by that
 // block) sums the splits, applies H128 and svh and writes y — batch_rot_out / rot_out_rows' arithmetic in the same
