@@ -504,6 +504,30 @@ W10 M1b / M5 conditional. Together ≈ −3.5 … −5 ms per round (≈ −1.4 
   - [ ] X1 Rule in engine/SPEC.md (no new D2D nodes in decode / verify graphs; producers write their destinations) +
     leftovers: head writes `logits_dev` / `logits_m_dev` directly, `step_body_multi` works in `hs_m_dev` with the
     embedding rows H2D'd straight into it, `last_hs` handoff. PLE per-row loop left to the PLE review. −0.05 … −0.1.
+- [ ] D.S.W13 **Attention / QSA and decode at depth** (owner: decode drops at depth, Strata's does not;
+  docs/engine-review/04-attention-depth.md, research-2026-11-14b.md). Existing runs: our ms per round is ~flat with
+  depth, our draft acceptance falls (W5: 0.77 at 8k → 0.66–0.72 at 32k; Strata flat 0.73–0.78); same-text 8k → 32k
+  profile +2.0 ms per round = expert misses +1.46, QSA + KV paging +0.35. Strata's MTP drafter attends densely over its
+  last 32,768 cells (`--mtp-window`, no indexer); ours runs QSA. Order: A2.1 + A1.1 → A1.2 → A5 → A3 → A4 → A6 → A7.
+  - [ ] A1 Drafter attention: `gpu-mtp-eval --from N --count M` (teacher-forced acceptance at 4k–64k on long docs);
+    then BESPOKE_MTP_ATTN = qsa | window:W (Strata: dense over the last W cells; window kernel into the MTP row's
+    selection + prm, MTP page pool W + 4·8 + 64 cells) | share (main model's selection; only if window loses). Outputs
+    unchanged by construction; gate on acceptance by depth, then W5 tokens per round and t/s.
+  - [ ] A2 Correctness at depth (KL references stop at 4k): NLL by position, prefill and decode paths, 4k–64k (128k /
+    256k where documents allow), books + code + W5 docs; red flags NLL rising with depth, prefill ≠ decode, steps at
+    pass / GDN super-block boundaries; Strata cross-check (prompt logprobs or needles); read `gdnc_*` decay accumulation
+    (a llama.cpp GDN decay-clamp bug broke Qwen3-Coder-Next near 80k). Becomes the gate for A3–A7.
+  - [ ] A5 Expert cache after a deep prompt: miss curve over the first 512 rounds after 8k / 32k / 64k prompts;
+    simulator: refill from history (L-093) vs prompt-tail routing vs a protected decode-hot reserve; winner as an
+    asynchronous copy-stream refill that yields to demand misses. Cache only, exact. −0.5 … −1.5 in the first rounds.
+  - [ ] A3 Verify QSA scoring in one pass over the block keys for all T rows (`qsa_score_rows`, same per-score
+    arithmetic); score grids independent of `kv_cap` (fixed grid, grid-stride over the live block count — today one
+    deep request makes every later launch deep-sized). Exact.
+  - [ ] A4 QSA select at 128k–256k: measure; if costly, AIR / RadiK-style multi-block first histogram + candidate
+    filter, then the single-block passes on the candidates; exact top-k with the same tie rule.
+  - [ ] A6 Selection width parity: ours 512 blocks + tail vs ggml / Strata 2,051 cells (tail +1e9, partial next block);
+    follow the HF reference; KL ≤ 4k + NLL at depth.
+  - [ ] A7 (optional, after A2) f16 indexer block keys (−215 MB VRAM at 256k, half the scoring traffic); KL + NLL gate.
 - Not doing: tree drafting; verify-pass expert capping (changes the target's output).
 
 ## Phase 3: quant kit (reusable tool) and tiers

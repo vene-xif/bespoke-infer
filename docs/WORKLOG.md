@@ -1354,3 +1354,17 @@ Entry template:
   The bf16 dir stays on disk as the reference. Note: sampled serving at 8k is now ≈ 12.7–13.1 ms/token
   (Strata measured 12.8 earlier at the old config) — to recompare with Strata at 256k / int8 KV in D.4.
 - Running: sim/q4.sh pk12 3.18 3.68 5.05 (Q.4 KL, all 21 cases, decode + prefill).
+
+## D.S.W13 · Engine review 04: attention / QSA and decode at depth (secondary session, plan only) · 2026-11-14
+- Owner: decode drops at depth, Strata's does not. From existing runs only: W5 (same prompts, both engines) — our ms per
+  round ~flat with depth (32.0 at 8k, 32–38 at 32k / 64k), our acceptance falls (0.77 → 0.66–0.72 at 32k), Strata's
+  flat (0.73–0.78); same-text profile 8k → 32k (prof/bespoke-1113dec) +2.0 ms per round = expert misses +1.46 (cache
+  borrowed by the deeper prefill comes back empty), QSA score / select + KV paging +0.35, attention core flat.
+- Strata source: its MTP drafter runs dense attention over the last 32,768 cells (`--mtp-window`, no indexer); ours
+  runs QSA in the MTP layer — prime suspect for the acceptance drop. Main-model QSA matches within ≤ 3 cells (ggml's
+  2,051-cell selection with a +1e9 tail bias vs our 512 blocks + tail).
+- 4 Haiku research agents (drafter attention at depth, sparse indexer kernels, long-context correctness checks,
+  expert cache after prefill): docs/engine-review/research-2026-11-14b.md.
+- Plan: docs/engine-review/04-attention-depth.md, WORKPLAN D.S.W13 (A1 drafter attention arms + depth eval, A2
+  correctness at depth — never checked past 4k, A3 one-pass verify scoring + kv_cap-independent grids, A4 select,
+  A5 post-prefill cache, A6 width parity, A7 f16 block keys). Files left uncommitted for the main session.

@@ -97,11 +97,69 @@ Gate: fingerprints identical; ms per round.
 
 Gate: fingerprints identical (decode and prefill); ms per round.
 
+## M1b · Skip phase 1 entirely when a layer staged nothing (after M1; expected −0.1 … −0.3 ms per round)
+
+After M1 a layer without staged misses still runs five compact phase-1 launches (blocks exit on `p1_n == 0`), plus
+the event wait for the copy stream. CUDA graph conditional nodes (IF; CUDA 12.4+, driver API
+`cuGraphConditionalHandleCreate`, device-side `cudaGraphSetConditional`; research §3) can skip that subgraph:
+`moe_desc_uniq` sets the layer's handle to `p1_n > 0`. Capture: open the conditional node's body graph with
+`cuStreamBeginCaptureToGraph` and record the five launches + the stage-event wait into it. No published overhead
+numbers for a conditional node: microbenchmark first (a graph of 48 IF nodes around 5 trivial kernels, condition 0
+vs 1 vs no node). Check that cudarc 0.19's `sys` exposes the conditional-node types; else declare them. Do only if
+M1's measured residual phase-1 cost is > 0.3 ms per round.
+
+## M4 · Admission by relabelling staging slots (expected −0.6 … −0.7 ms per round)
+
+Evidence (`prof/bespoke-1114dec/dec8k.sqlite`, per round): 76 D2D copies of 1,862,400 B and 16 of 2,169,600 B
+(experts, 7.7–8.4 µs each) = 0.72 ms — `ExpertCache::update` admitting every staged miss (BESPOKE_ADMIT_STAGED=1)
+by copying it from its staging slot into a cache slot on the main stream, between the rollback and the next round's
+drafts. The bytes are already in VRAM; only their slot is wrong.
+
+Design: staging slots become cache slots. The separate `stage` allocation (`n_stage` × `max_expert_bytes`) goes;
+`ExpertCache` reserves `n_stage` of its own slots as the staging set and keeps a device table `stage_tab[n_stage]`
+(u64 addresses, uploaded with `resid_dev`). Admitting a staged expert = the staging slot becomes the expert's
+resident slot, and the slot it displaces (a free slot, else the victim chosen exactly as today) becomes that staging
+index. No copy; same bytes, so outputs are unchanged.
+
+- `ExpertCache`: `stage_slots: Vec<usize>` (taken from `free` at construction, before any admission); `update()`:
+  for a staged key with staging index ss: `new = stage_slots[ss]`; take `repl` = `free.pop()` or the victim (same
+  rule and score test as today; on failure nothing changes); `stage_slots[ss] = repl`; map / order / resid as today
+  with slot `new`. Non-staged (H2D) admissions keep the copy path. `stage_host()` returns the address list.
+- Kernels: `moe_build_desc` / `moe_desc_uniq` take `stage_tab` instead of `stage_dev` and use `to = stage_tab[ss]`;
+  `moe_stage` writes `dst = stage_tab[ss]`. The table pointer is stable, so captured graphs stay valid.
+- Other users of the staging base: prefill's chunk staging (`prefill.rs:2089`, two halves of `n_stage / 2`) uses
+  `slot_host[stage_slots[half * half_slots + si]]`; `DmaPump` gets the address table instead of base + index.
+- Ownership: a staging slot may now sit in any chunk or in the elastic pool. `release_chunks` / `shrink` /
+  `borrow_lowest` must not free or lend a staging slot: before freeing a chunk (or the elastic pool), move every
+  staging index that points into it to a free or lowest-score base slot outside it (staging slots hold nothing
+  between steps — just reassign and evict that slot's resident), then upload `stage_tab`. `release_chunks` already
+  synchronizes; keep that (L-057: never let a copy target memory being freed).
+- Ordering: the staging set may change only between steps — the existing rule "every path that stages flushes the
+  deferred cache update first" (`flush_cache`) already guarantees it; the `stage_tab` upload rides with the
+  `resid_dev` upload on the main stream.
+- VRAM: unchanged (the staging set moves inside the cache; no slots are gained).
+
+Gate: fingerprints identical (greedy kd.sh 8k / 32k), hit rate unchanged (BESPOKE_STAGE_STATS), a long-prompt run that
+borrows / restores chunks and elastic slots (W5 32k / 64k) with `dmesg | grep Xid` clean, ms per round.
+
+Research (§2): SM copy kernels move experts faster than `cudaMemcpyAsync` (consistent with our V.2: 29 vs 23 GB/s),
+so if M4 were dropped the fallback is admissions on the copy stream, overlapping the drafts. The "pointer swap"
+attribution to llama.cpp in the notes is unverified.
+
+## M5 · Cache policy headroom (simulator only; low priority)
+
+`tools/placement_sim.py` already computes a Belady floor: on the W1 trace 94.4 % hits at the cache size where the
+engine policy (decay 0.98) reached 87.7 % (WORKLOG "Step 1" / L-058). Capacity is the strongest lever (~+3 t/s per
+1,000 slots). Before any engine work: re-trace at the current config (3.18, 256k, ~8,400 slots; BESPOKE_ROUTE_TRACE)
+and add two realizable policies to the simulator — a workload-aware recency/frequency mix (DALI-style) and a
+lookahead predictor (SeqMoE-style, n-gram over the routing history). Engine work only if a policy closes ≥ 2 points
+of the Belady gap and the simulator's verify-time model predicts ≥ 0.5 ms per round. Research sources unverified.
+
 ## Order and totals
 
-M1, then M3 (small, exact), then M2 after its measurement. Together ~1.3–2.1 ms per round, i.e. ~0.5–0.9 ms per output
-token at ~2.4 tokens per round (Strata study 01: 2.06 drafts per round at 0.70 acceptance), against the 2.3 ms per
-token gap at 8k.
+M1, M4, M3, then M2 after its measurement; M1b and M5 conditional. M1 + M3 + M2 ~1.3–2.1 ms per round, M4 −0.6 … −0.7
+more: together ~1.9–2.8 ms per round, i.e. ~0.8–1.2 ms per output token at ~2.4 tokens per round (Strata study 01:
+2.06 drafts per round at 0.70 acceptance), against the 2.3 ms per token gap at 8k.
 
 Not in scope here: the expert GEMV body (decode-bound, L-108 … L-110), int8 activations + dp4a (numerics change,
 KL-gated, D research), CPU tier (Phase 3).
