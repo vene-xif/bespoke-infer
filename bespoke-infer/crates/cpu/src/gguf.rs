@@ -38,31 +38,30 @@ pub struct Job {
     pub qs: Vec<usize>,
 }
 
-fn sign_masks() -> &'static [u64; 256] {
-    static M: std::sync::OnceLock<[u64; 256]> = std::sync::OnceLock::new();
-    M.get_or_init(|| {
-        let mut m = [0u64; 256];
-        for (b, v) in m.iter_mut().enumerate() {
-            for j in 0..8 {
-                if b & (1 << j) != 0 {
-                    *v |= 0xFFu64 << (8 * j);
-                }
-            }
-        }
-        m
-    })
+
+/// f16 at p → f32 (F16C).
+#[inline]
+#[target_feature(enable = "avx2,f16c")]
+unsafe fn h16(p: *const u8) -> f32 {
+    _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(u16::from_le_bytes([*p, *p.add(1)]) as i32)))
 }
 
+/// Four sign bytes (one per 8 values: s0 → values 0-7 … s3 → 24-31) → byte masks 0x00 / 0xFF for 32 values, by
+/// broadcast + shuffle + bit test (no table lookups).
 #[inline]
-fn h16(p: *const u8) -> f32 {
-    unsafe { half::f16::from_bits(u16::from_le_bytes([*p, *p.add(1)])).to_f32() }
+#[target_feature(enable = "avx2")]
+unsafe fn sign_mask32(s4: u32) -> __m256i {
+    let v = _mm256_set1_epi32(s4 as i32);
+    let sel = _mm256_set_epi64x(0x0303030303030303, 0x0202020202020202, 0x0101010101010101, 0x0000000000000000);
+    let b = _mm256_shuffle_epi8(v, sel);
+    let bits = _mm256_set1_epi64x(0x8040201008040201u64 as i64);
+    _mm256_cmpeq_epi8(_mm256_and_si256(b, bits), bits)
 }
 
 /// Sub-block `sb` (32 values) of a row: signed int8 weights + the scales of values 0-15 and 16-31.
 #[inline]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,f16c")]
 unsafe fn unpack32(ty: u32, row: *const u8, sb: usize) -> (__m256i, f32, f32) {
-    let sm = sign_masks();
     match ty {
         T_IQ4_NL | T_IQ4_XS => {
             let (q, s) = if ty == T_IQ4_NL {
@@ -87,15 +86,14 @@ unsafe fn unpack32(ty: u32, row: *const u8, sb: usize) -> (__m256i, f32, f32) {
             let b = row.add((sb / 8) * 82);
             let ib32 = sb % 8;
             let qh = *b.add(66 + ib32) as usize;
-            let mut g = [0u64; 4];
-            let mut m = [0u64; 4];
-            for (l, (gv, mv)) in g.iter_mut().zip(m.iter_mut()).enumerate() {
-                let idx = *b.add(2 + 4 * ib32 + l) as usize | ((qh << (8 - 2 * l)) & 0x300);
-                *gv = IQ2S_GRID[idx];
-                *mv = sm[*b.add(2 + 32 + 4 * ib32 + l) as usize];
-            }
-            let gw = _mm256_set_epi64x(g[3] as i64, g[2] as i64, g[1] as i64, g[0] as i64);
-            let mw = _mm256_set_epi64x(m[3] as i64, m[2] as i64, m[1] as i64, m[0] as i64);
+            let qs = b.add(2 + 4 * ib32);
+            let g0 = IQ2S_GRID[*qs as usize | ((qh << 8) & 0x300)];
+            let g1 = IQ2S_GRID[*qs.add(1) as usize | ((qh << 6) & 0x300)];
+            let g2 = IQ2S_GRID[*qs.add(2) as usize | ((qh << 4) & 0x300)];
+            let g3 = IQ2S_GRID[*qs.add(3) as usize | ((qh << 2) & 0x300)];
+            let gw = _mm256_set_epi64x(g3 as i64, g2 as i64, g1 as i64, g0 as i64);
+            let sp = b.add(2 + 32 + 4 * ib32);
+            let mw = sign_mask32(u32::from_le_bytes([*sp, *sp.add(1), *sp.add(2), *sp.add(3)]));
             let w = _mm256_sub_epi8(_mm256_xor_si256(gw, mw), mw);
             let sc = *b.add(74 + ib32) as i32;
             let d = h16(b);
@@ -111,12 +109,12 @@ unsafe fn unpack32(ty: u32, row: *const u8, sb: usize) -> (__m256i, f32, f32) {
             for (j, gv) in g.iter_mut().enumerate() {
                 *gv = IQ3XXS_GRID[*qs.add(j) as usize] as i32;
             }
-            let mut m = [0u64; 4];
-            for (l, mv) in m.iter_mut().enumerate() {
-                *mv = sm[KSIGNS_IQ2XS[((aux >> (7 * l)) & 127) as usize] as usize];
-            }
+            let s4 = KSIGNS_IQ2XS[(aux & 127) as usize] as u32
+                | (KSIGNS_IQ2XS[((aux >> 7) & 127) as usize] as u32) << 8
+                | (KSIGNS_IQ2XS[((aux >> 14) & 127) as usize] as u32) << 16
+                | (KSIGNS_IQ2XS[((aux >> 21) & 127) as usize] as u32) << 24;
             let gw = _mm256_set_epi32(g[7], g[6], g[5], g[4], g[3], g[2], g[1], g[0]);
-            let mw = _mm256_set_epi64x(m[3] as i64, m[2] as i64, m[1] as i64, m[0] as i64);
+            let mw = sign_mask32(s4);
             let w = _mm256_sub_epi8(_mm256_xor_si256(gw, mw), mw);
             let db = h16(b) * (0.5 + (aux >> 28) as f32) * 0.5;
             (w, db, db)
@@ -137,7 +135,7 @@ unsafe fn unpack32(ty: u32, row: *const u8, sb: usize) -> (__m256i, f32, f32) {
 
 /// acc[r] += row · x_r for `nr` rows (xq int8 per row, xd one scale per 32 values).
 #[inline]
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2,fma,f16c")]
 unsafe fn dot_rows(ty: u32, row: *const u8, k: usize, xq: &[*const i8], xd: &[*const f32], acc: &mut [f32]) {
     let nr = xq.len();
     let mut a = [_mm256_setzero_ps(); 8];
