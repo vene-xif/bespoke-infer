@@ -1370,6 +1370,12 @@ impl bespoke_serve::Backend for GpuBackend<'_> {
         self.eng.reset()
     }
     fn job_report(&mut self) -> Option<String> {
+        // D.S.W13 A5b: the expert-cache profile after every job (BESPOKE_CACHE_PROFILE_OUT).
+        if let Ok(p) = std::env::var("BESPOKE_CACHE_PROFILE_OUT") {
+            if let Err(e) = self.eng.cache_profile_save(&p) {
+                eprintln!("cache profile {p}: {e:#}");
+            }
+        }
         // KV streaming counters for the job (Phase K, BESPOKE_KV_STATS).
         if std::env::var("BESPOKE_KV_STATS").is_err() {
             return None;

@@ -2099,6 +2099,18 @@ impl<'a> Engine<'a> {
         Ok(())
     }
 
+    /// D.S.W13 A5b: write the cache's current decayed scores (residents and history) as a profile for
+    /// BESPOKE_CACHE_PROFILE (`layer expert score` per line, best first).
+    pub fn cache_profile_save(&self, path: &str) -> Result<()> {
+        let mut v: Vec<((usize, usize), f64)> = self.cache.map.iter().map(|(k, v)| (*k, v.1)).chain(self.cache.hist.iter().map(|(k, v)| (*k, *v))).collect();
+        v.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let text: String = v.iter().filter(|x| x.1 > 0.0).map(|((l, e), sc)| format!("{l} {e} {sc:.6e}\n")).collect();
+        let tmp = format!("{path}.tmp");
+        std::fs::write(&tmp, text)?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
     pub fn cache_slots(&self) -> usize {
         self.cache.slots()
     }
@@ -2517,6 +2529,26 @@ impl<'a> Engine<'a> {
         if mtp_enabled(ck, &cfg) && std::env::var("BESPOKE_MTP_PIN").as_deref() == Ok("1") {
             let n = cache.pin_layer(gpu, &store, cfg.num_hidden_layers, &mut resid_host, ne)?;
             eprintln!("expert cache: MTP layer pinned, {n} slots ({:.0} MiB)", (n * store.max_expert_bytes) as f64 / 1048576.0);
+        }
+        // D.S.W13 A5b: preload the expert cache from a decode profile (BESPOKE_CACHE_PROFILE, lines `layer expert
+        // score`, written by BESPOKE_CACHE_PROFILE_OUT): the cold first reply otherwise runs ~48 rounds at 2–10× round
+        // time (cuda LOG L-124). Scores enter the history scaled to ≤ 1 (about one hit), so live use overrides them.
+        if let Ok(path) = std::env::var("BESPOKE_CACHE_PROFILE") {
+            let t0 = std::time::Instant::now();
+            let text = std::fs::read_to_string(&path).map_err(|e| anyhow!("cache profile {path}: {e}"))?;
+            let rows: Vec<(usize, usize, f64)> = text.lines().filter_map(|l: &str| {
+                let mut it = l.split_whitespace();
+                Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?, it.next()?.parse().ok()?))
+            }).filter(|r: &(usize, usize, f64)| r.0 < nl && r.1 < ne && r.2 > 0.0).collect();
+            let top = rows.iter().map(|r| r.2).fold(0.0f64, f64::max);
+            for &(l, e, sc) in &rows {
+                if resid_host[l * ne + e] < 0 {
+                    cache.hist.insert((l, e), sc / top);
+                }
+            }
+            let n = cache.refill(gpu, &store, &mut resid_host, ne, nl)?;
+            s.synchronize()?;
+            eprintln!("expert cache: preloaded {n} of {} profiled experts from {path} in {:.0} ms", rows.len(), t0.elapsed().as_secs_f64() * 1e3);
         }
         let resid_dev = s.clone_htod(&resid_host)?;
         let route_idx = s.alloc_zeros::<i32>(nl * cfg.num_experts_per_tok)?;
