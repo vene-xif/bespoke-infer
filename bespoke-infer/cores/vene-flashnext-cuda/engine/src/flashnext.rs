@@ -2617,6 +2617,11 @@ impl<'a> Engine<'a> {
         for l in 0..nl {
             for pn in ["gate_proj", "up_proj", "down_proj"] {
                 let n = format!("{}.mlp.shared_expert.{pn}", layer_name(&cfg, l));
+                // GGUF layers run their shared expert through `lin` (moe_gg): placeholder descriptor.
+                if store.gg_layers.get(l).is_some_and(|g| g.is_some()) {
+                    shared.push(Desc::default());
+                    continue;
+                }
                 shared.push(desc_of(gpu, exl3.get(&n).ok_or_else(|| anyhow!("{n} not loaded"))?));
             }
         }
