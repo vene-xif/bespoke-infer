@@ -4803,7 +4803,7 @@ impl<'a> Engine<'a> {
             let tiles_k = k / 16;
             let xh: Vec<u32> = (0..count * tiles_k * 8).map(|i| 0x2c00_2c00u32 ^ ((i as u32).wrapping_mul(2654435761) & 0x03ff_03ff)).collect();
             let xb = s.clone_htod(&xh)?;
-            let splits = self.exl3_splits(count, *k, *n);
+            let splits = std::env::var("BESPOKE_BENCH_SPLITS").ok().and_then(|v| v.parse::<i32>().ok()).unwrap_or(self.exl3_splits(count, *k, *n));
             let mut part = s.alloc_zeros::<f32>(count * splits as usize * n)?;
             let (ni, ph, ti) = (*n as i32, -1i32, 1i32);
             // Dynamic shared memory per variant: gemv14's x slab, gemv16's ring (4 warps x stages x nwords), else none.
