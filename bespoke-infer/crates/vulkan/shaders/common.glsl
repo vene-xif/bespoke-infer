@@ -32,6 +32,12 @@ layout(buffer_reference, std430, buffer_reference_align = 4) buffer I32 { int v[
 layout(buffer_reference, std430, buffer_reference_align = 2) buffer F16 { float16_t v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v[]; };
 
+// q8 KV (stage S4): int8 values packed 4 per uint, one f32 scale per 32 dims. Byte i of a uint is dim 4*u + i.
+float q8f(uint u, int i) {
+    uint b = (u >> (uint(i) * 8u)) & 255u;
+    return float(int(b) - (b >= 128u ? 256 : 0));
+}
+
 // One EXL3 linear in a batch: W = diag(suh) H W^ H diag(svh); reads x[xrow], writes y[yrow]. 64 bytes.
 struct Desc {
     uint64_t trellis;  // u16 [k/16, n/16, words]

@@ -1,0 +1,271 @@
+//! Sage A1.5 core for CHERRY (WORKPLAN S.7 shape, plan `docs/SAGE-CORE-PLAN.md`).
+//! Thin CLI: `serve` (the SDK contract, for the shell), `gen` (smoke test / gates).
+//! The engine, weights and state live in `bespoke-sage-vk`.
+
+use anyhow::{Context, Result};
+use bespoke_model::Checkpoint;
+use bespoke_sage_vk::{Model, Opts};
+use bespoke_sdk_serve::Backend;
+use clap::{Parser, Subcommand};
+use serde_json::{json, Value};
+use std::io::Write;
+use std::path::PathBuf;
+
+#[derive(Parser)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Serve the core contract (OpenAI-style chat + health / capabilities / metrics).
+    Serve {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long, default_value = "127.0.0.1:8091")]
+        addr: String,
+        #[arg(long, default_value = "sage-a1.5")]
+        name: String,
+        #[arg(long, default_value_t = 262_144)]
+        ctx: usize,
+        #[arg(long, default_value = "6900")]
+        device: String,
+        #[arg(long, default_value_t = 10.0)]
+        expert_gib: f64,
+        /// Routing counts JSON ({"counts": [[...]]}, layers x experts).
+        #[arg(long)]
+        expert_counts: Option<PathBuf>,
+        /// Multi-stage placement `device:l0-l1:expert_gib`, comma separated.
+        #[arg(long)]
+        stages: Option<String>,
+        /// Default reasoning effort (none | low | medium | high).
+        #[arg(long, default_value = "medium")]
+        effort: String,
+    },
+    /// Greedy decode of one prompt (smoke test / gate / bench).
+    Gen {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long, default_value = "")]
+        prompt: String,
+        /// Read the prompt from a file instead (for long-context benchmarks).
+        #[arg(long)]
+        prompt_file: Option<PathBuf>,
+        /// Render the prompt with the chat template as a user message.
+        #[arg(long)]
+        chat: bool,
+        #[arg(long, default_value_t = 128)]
+        max_tokens: usize,
+        /// Repeat the generation this many times and report the median ms/token.
+        #[arg(long, default_value_t = 1)]
+        reps: usize,
+        #[arg(long, default_value_t = 0.0)]
+        temperature: f32,
+        #[arg(long, default_value_t = 0)]
+        seed: u64,
+        #[arg(long, default_value_t = 32_768)]
+        ctx: usize,
+        #[arg(long, default_value = "6900")]
+        device: String,
+        #[arg(long, default_value_t = 10.0)]
+        expert_gib: f64,
+        #[arg(long)]
+        expert_counts: Option<PathBuf>,
+        #[arg(long)]
+        stages: Option<String>,
+    },
+    /// Run oracle cases and write logits in the published layout (`manifest.json` + `<case>.f32`).
+    Forward {
+        #[arg(long)]
+        model: PathBuf,
+        /// The token corpus (`all-cases.json`).
+        #[arg(long)]
+        inputs: PathBuf,
+        #[arg(long, value_delimiter = ',')]
+        cases: Vec<String>,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        ctx: Option<usize>,
+        #[arg(long, default_value = "6900")]
+        device: String,
+        #[arg(long, default_value_t = 10.0)]
+        expert_gib: f64,
+        #[arg(long)]
+        expert_counts: Option<PathBuf>,
+        #[arg(long)]
+        stages: Option<String>,
+    },
+}
+
+fn read_counts(p: Option<PathBuf>) -> Result<Option<Vec<Vec<f64>>>> {
+    let Some(p) = p else { return Ok(None) };
+    let v: Value = serde_json::from_slice(&std::fs::read(&p).with_context(|| format!("reading {}", p.display()))?)?;
+    Ok(Some(serde_json::from_value::<Vec<Vec<f64>>>(v["counts"].clone())?))
+}
+
+/// The engine behind the SDK server: one sequence, tokens in, logits out.
+struct Core<'a> {
+    m: Model<'a>,
+    toks: Vec<u32>,
+}
+
+impl Backend for Core<'_> {
+    fn reset(&mut self) -> Result<()> {
+        self.m.reset();
+        self.toks.clear();
+        Ok(())
+    }
+    fn job_report(&mut self) -> Option<String> {
+        Some(format!("{} dispatches", self.m.dispatches()))
+    }
+    fn step(&mut self, token: u32) -> Result<Vec<f32>> {
+        let logits = self.m.step(token)?;
+        self.toks.push(token);
+        Ok(logits)
+    }
+    fn tokens(&self) -> &[u32] {
+        &self.toks
+    }
+    fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        let logits = self.m.prefill(tokens)?;
+        self.toks.extend_from_slice(tokens);
+        Ok(logits)
+    }
+    fn snapshot(&mut self) -> Result<()> {
+        self.m.snapshot()
+    }
+    fn restore(&mut self, prompt: &[u32], max_pos: usize) -> Result<usize> {
+        let pos = self.m.restore(prompt, max_pos)?;
+        self.toks.truncate(pos);
+        Ok(pos)
+    }
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.cmd {
+        Cmd::Serve { model, addr, name, ctx, device, expert_gib, expert_counts, stages, effort } => {
+            let counts = read_counts(expert_counts)?;
+            let info = bespoke_sdk_serve::contract::CoreInfo {
+                name,
+                model_dir: model.clone(),
+                ctx,
+                max_tokens: 65_536,
+                default_thinking: effort != "none",
+                features: json!({"tools": true, "thinking": true, "streaming": true, "logprobs": false,
+                                 "speculation": false, "tokenize": true, "raw_completion": true, "vision": false}),
+                extra: json!({"core": "cherry-sage-vulkan"}),
+            };
+            let opts = Opts { device, expert_gib, ctx, counts, stages };
+            return bespoke_sdk_serve::contract::run(&addr, info, move |jobs, progress, ready| {
+                progress("checkpoint", 0.0);
+                let ck = Checkpoint::open(&model)?;
+                progress("vulkan device + weights", 0.1);
+                let m = Model::load(&ck, &model, opts)?;
+                eprintln!("[sage] {}", m.describe());
+                let mut backend = Core { m, toks: vec![] };
+                ready();
+                bespoke_sdk_serve::server::worker_loop(&mut backend, jobs);
+                Ok(())
+            });
+        }
+        Cmd::Gen { model, prompt, prompt_file, chat, max_tokens, reps, temperature, seed, ctx, device, expert_gib, expert_counts, stages } => {
+            let tok = bespoke_sdk_tokenize::Tokenizer::open(&model)?;
+            let prompt = match prompt_file {
+                Some(p) => std::fs::read_to_string(&p).with_context(|| format!("reading {}", p.display()))?,
+                None => prompt,
+            };
+            let text = if chat {
+                let tpl = bespoke_sdk_tokenize::ChatTemplate::open(&model, None)?;
+                tpl.render(&json!([{"role": "user", "content": prompt}]), None, true, &serde_json::Map::new())?
+            } else {
+                prompt
+            };
+            let ids = tok.encode(&text)?;
+            let ck = Checkpoint::open(&model)?;
+            let opts = Opts { device, expert_gib, ctx, counts: read_counts(expert_counts)?, stages };
+            let mut m = Model::load(&ck, &model, opts)?;
+            eprintln!("[sage] {} ({} dispatches per step)", m.describe(), m.dispatches());
+            let p = bespoke_sdk_sample::SamplerParams { temperature, seed, ..Default::default() };
+            let mut samples: Vec<f64> = vec![];
+            for rep in 0..reps.max(1) {
+                m.reset();
+                let t0 = std::time::Instant::now();
+                let mut logits = m.prefill(&ids)?;
+                eprintln!("[sage] rep {rep}: prefill {} tokens in {:.2} s", ids.len(), t0.elapsed().as_secs_f64());
+                let (mut out, mut printed) = (Vec::<u32>::new(), 0usize);
+                let t1 = std::time::Instant::now();
+                let mut stdout = std::io::stdout();
+                while out.len() < max_tokens && ids.len() + out.len() + 1 < ctx {
+                    let pos = (ids.len() + out.len()) as u64;
+                    let next = bespoke_sdk_sample::sample(&logits, &p, &out, pos);
+                    if next == m.cfg.eos_token_id {
+                        break;
+                    }
+                    out.push(next);
+                    if reps == 1 {
+                        let s = tok.decode(&out)?;
+                        if !s.ends_with('\u{fffd}') {
+                            write!(stdout, "{}", &s[printed..])?;
+                            stdout.flush()?;
+                            printed = s.len();
+                        }
+                    }
+                    logits = m.step(next)?;
+                }
+                let ms = 1e3 * t1.elapsed().as_secs_f64() / out.len().max(1) as f64;
+                if reps == 1 {
+                    println!();
+                }
+                eprintln!("[sage] rep {rep}: {} tokens, {:.2} ms/token", out.len(), ms);
+                samples.push(ms);
+            }
+            samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let med = samples[samples.len() / 2];
+            eprintln!("[sage] BENCH median {:.2} ms/token over {} reps = {:.1} t/s", med, samples.len(), 1e3 / med);
+        }
+        Cmd::Forward { model, inputs, cases, out, ctx, device, expert_gib, expert_counts, stages } => {
+            use std::io::Write;
+            let inputs = bespoke_oracle::Inputs::open(&inputs)?;
+            let ids: Vec<String> = inputs.cases.keys().filter(|id| cases.is_empty() || cases.contains(id)).cloned().collect();
+            anyhow::ensure!(!ids.is_empty(), "no matching cases");
+            let longest = ids.iter().map(|id| inputs.cases[id].token_ids.len()).max().unwrap_or(0);
+            let opts = Opts { device, expert_gib, ctx: ctx.unwrap_or(longest + 8), counts: read_counts(expert_counts)?, stages };
+            let ck = Checkpoint::open(&model)?;
+            let t0 = std::time::Instant::now();
+            let mut m = Model::load(&ck, &model, opts)?;
+            eprintln!("[sage] loaded in {:.1} s: {}", t0.elapsed().as_secs_f64(), m.describe());
+            std::fs::create_dir_all(&out)?;
+            let vocab = m.cfg.vocab_size;
+            let mut manifest = vec![];
+            for id in &ids {
+                let case = &inputs.cases[id];
+                let positions = case.positions();
+                let t = std::time::Instant::now();
+                let mut f = std::io::BufWriter::new(std::fs::File::create(out.join(format!("{id}.f32")))?);
+                let (mut nonfinite, mut rows) = (0u64, 0usize);
+                m.reset();
+                for (p, &tok) in case.token_ids.iter().enumerate() {
+                    let logits = m.step(tok)?;
+                    if positions.binary_search(&p).is_err() {
+                        continue;
+                    }
+                    nonfinite += logits.iter().filter(|x| !x.is_finite()).count() as u64;
+                    for x in &logits {
+                        f.write_all(&x.to_le_bytes())?;
+                    }
+                    rows += 1;
+                }
+                f.flush()?;
+                let dt = t.elapsed().as_secs_f64();
+                eprintln!("[sage] {id}: {rows} rows in {dt:.1} s ({:.0} t/s), {nonfinite} non-finite", case.token_ids.len() as f64 / dt);
+                manifest.push(json!({"id": id, "logits_file": format!("{id}.f32"), "shape": [rows, vocab],
+                    "nonfinite_count": nonfinite, "positions": positions}));
+            }
+            std::fs::write(out.join("manifest.json"), serde_json::to_vec_pretty(&json!({"engine": "cherry-sage-vulkan", "cases": manifest}))?)?;
+        }
+    }
+    Ok(())
+}

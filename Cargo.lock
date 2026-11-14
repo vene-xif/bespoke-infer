@@ -274,6 +274,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "bespoke-sage-vk"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bespoke-model",
+ "bespoke-vulkan",
+]
+
+[[package]]
 name = "bespoke-sdk-sample"
 version = "0.1.0"
 
@@ -443,6 +452,21 @@ name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
+
+[[package]]
+name = "cherry-sage-vulkan"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bespoke-model",
+ "bespoke-oracle",
+ "bespoke-sage-vk",
+ "bespoke-sdk-sample",
+ "bespoke-sdk-serve",
+ "bespoke-sdk-tokenize",
+ "clap",
+ "serde_json",
+]
 
 [[package]]
 name = "clap"

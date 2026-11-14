@@ -1,0 +1,23 @@
+# bespoke-shell on CHERRY (RX 6900 XT): Sage A1.5 core (cores/cherry-sage-vulkan). Start / stop: tools/sage-shell.sh.
+# Clients use port 8091 (the port the old vk engine used). Plan: docs/SAGE-CORE-PLAN.md.
+#
+# Context: the target is 262,144 with q8 KV (owner, 2026-11-14). The engine still stores KV as f32, and f32 at 262k
+# costs 10.0 GiB (see the plan's memory table), so this config runs 65,536 until stage S4 lands the q8 KV shader.
+
+[shell]
+host = "0.0.0.0"
+port = 8091
+log_dir = "/mnt/off/30-work/2026-11_bespoke-data/shell-logs"
+default_effort = "medium"
+
+[[core]]
+name = "sage-a1.5"
+command = ["../../target/release/cherry-sage-vulkan", "serve",
+           "--model", "/mnt/off/30-work/2026-11_bespoke-data/models/Sage-A1.5-exl3-4.0bpw",
+           "--addr", "127.0.0.1:{port}", "--name", "{name}", "--ctx", "65536",
+           "--device", "6900", "--expert-gib", "10"]
+port = 8092
+# 19 GB of EXL3 weights load over /mnt/off.
+load_timeout_s = 900
+[core.env]
+RUST_LIB_BACKTRACE = "1"

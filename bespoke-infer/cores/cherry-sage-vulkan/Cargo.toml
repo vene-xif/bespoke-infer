@@ -1,0 +1,21 @@
+[package]
+name = "cherry-sage-vulkan"
+description = "Sage A1.5 core for CHERRY (qwen3_5_moe_text, Vulkan): the VENE core's flow without QSA / KV paging / PLE / hyper-connections"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "cherry-sage-vulkan"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+bespoke-sage-vk = { path = "engine" }
+bespoke-model = { path = "../../crates/model" }
+bespoke-oracle = { path = "../../crates/oracle" }
+bespoke-sdk-sample = { path = "../../sdk/sample" }
+bespoke-sdk-serve = { path = "../../sdk/serve" }
+bespoke-sdk-tokenize = { path = "../../sdk/tokenize" }

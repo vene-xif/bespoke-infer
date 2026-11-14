@@ -1,0 +1,11 @@
+[package]
+name = "bespoke-sage-vk"
+description = "Sage A1.5 engine (qwen3_5_moe_text) for CHERRY: weight residency, recurrent + KV state, decode and prefill graphs"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bespoke-model = { path = "../../../crates/model" }
+bespoke-vulkan = { path = "../../../crates/vulkan" }

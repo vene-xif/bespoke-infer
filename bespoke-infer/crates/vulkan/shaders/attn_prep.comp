@@ -2,11 +2,13 @@
 // Attention inputs for one position: per-head (1+w) RMSNorm of q and k, partial RoPE (first `rot` dims, rotate-half,
 // cos/sin precomputed on the host for this position in rope[0..rot/2) / rope[rot/2..rot)), K/V appended to the cache.
 // q_raw is [nh][2*hd] (query, gate). One workgroup (hd threads) per q head, then per kv head.
+// Cache (stage S4): K in f16 packed 2 per uint (scores are exponential in it), V in int8 packed 4 per uint with one
+// f32 scale per 32 dims (V errors average out over the softmax).
 #include "common.glsl"
 layout(local_size_x = 256) in;
-layout(push_constant) uniform P { F32 qraw; F32 kraw; F32 vraw; F32 qn; F32 kn; F32 q; F32 gate; F32 kc; F32 vc; F32 rope;
-                                  int nh; int nkv; int hd; int rot; int pos; float eps; } pc;
-shared float s[256], red[8];
+layout(push_constant) uniform P { F32 qraw; F32 kraw; F32 vraw; F32 qn; F32 kn; F32 q; F32 gate; U32 kc; U32 vc; F32 rope;
+                                  F32 vs; int nh; int nkv; int hd; int rot; int pos; float eps; } pc;
+shared float s[256], sk[256], sv[256], red[8], svb[8];
 void main() {
     int hb = int(gl_WorkGroupID.x), d = int(gl_LocalInvocationID.x);
     bool is_q = hb < pc.nh;
@@ -31,8 +33,29 @@ void main() {
         pc.q.v[hh * pc.hd + d] = x;
         pc.gate.v[hh * pc.hd + d] = pc.qraw.v[hh * 2 * pc.hd + pc.hd + d];
     } else {
-        int o = (pc.pos * pc.nkv + hh) * pc.hd + d;
-        pc.kc.v[o] = x;
-        pc.vc.v[o] = pc.vraw.v[hh * pc.hd + d];
+        sk[d] = x;
+        sv[d] = pc.vraw.v[hh * pc.hd + d];
+        barrier();
+        int b = d >> 5;
+        float mv = 0.0;
+        for (int i = 0; i < 32; ++i) mv = max(mv, abs(sv[b * 32 + i]));
+        float vsc = mv > 0.0 ? mv / 127.0 : 0.0;
+        svb[b] = vsc;
+        if ((d & 31) == 0) pc.vs.v[(pc.pos * pc.nkv + hh) * (pc.hd / 32) + b] = vsc;
+        barrier();
+        int h2 = pc.hd / 2;
+        if (d < h2) {
+            pc.kc.v[((pc.pos * pc.nkv + hh) * pc.hd) / 2 + d] = packHalf2x16(vec2(sk[d * 2], sk[d * 2 + 1]));
+        } else if (d < h2 + pc.hd / 4) {
+            int q = d - h2;
+            float v2 = svb[q >> 3];
+            uint vu = 0u;
+            for (int i = 0; i < 4; ++i) {
+                int dd = q * 4 + i;
+                float vq = v2 > 0.0 ? clamp(round(sv[dd] / v2), -127.0, 127.0) : 0.0;
+                vu |= uint(int(vq) & 255) << (i * 8);
+            }
+            pc.vc.v[((pc.pos * pc.nkv + hh) * pc.hd + q * 4) / 4] = vu;
+        }
     }
 }
