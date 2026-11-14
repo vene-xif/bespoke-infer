@@ -987,3 +987,67 @@ GQ_MOE_KERNELS(iq2_s, GT_IQ2_S)
 GQ_MOE_KERNELS(iq3_xxs, GT_IQ3_XXS)
 GQ_MOE_KERNELS(iq4_nl, GT_IQ4_NL)
 GQ_MOE_KERNELS(iq4_xs, GT_IQ4_XS)
+
+// G.S: gq_uniq + gq_plan in one launch. Parallel: each q loads its expert id and residency; serial (thread 0, shared
+// memory only): dedup into unique experts and assign each (cache / CPU / staging / zero-copy) in order (deterministic);
+// parallel: addresses and records. nq <= 80.
+extern "C" __global__ void gq_uplan(const int* __restrict__ idx, int nq, const int* __restrict__ resid,
+                                    const unsigned long long* __restrict__ slot_tab, const unsigned long long* __restrict__ stage_tab,
+                                    int* __restrict__ stage_ctr, int n_stage, unsigned long long store,
+                                    const unsigned long long* __restrict__ range_off, int l, int n_exp, int* __restrict__ ue,
+                                    int* __restrict__ uq, int* __restrict__ un, unsigned long long* __restrict__ addr,
+                                    int* __restrict__ rec_u, int* __restrict__ rec, int cpu_cap)
+{
+    __shared__ int se[80], sres[80], su[80], sn[80], sq[80 * GQ_MAXQ], smode[80];
+    __shared__ int U;
+    const int tid = threadIdx.x;
+    if (tid < nq) { const int e = idx[tid]; se[tid] = e; sres[tid] = resid[l * n_exp + e]; }
+    __syncthreads();
+    if (tid == 0)
+    {
+        int nu = 0;
+        for (int q = 0; q < nq; ++q)
+        {
+            int u = 0;
+            while (u < nu && su[u] != se[q]) ++u;
+            if (u == nu) { su[nu] = se[q]; sn[nu] = 0; smode[nu] = sres[q]; ++nu; }   // smode: slot (>= 0) or -1
+            if (sn[u] < GQ_MAXQ) sq[u * GQ_MAXQ + sn[u]++] = q;
+        }
+        int ncpu = 0, st = *stage_ctr;
+        for (int u = 0; u < nu; ++u)
+        {
+            if (smode[u] >= 0) continue;                                   // cache slot
+            if (ncpu < cpu_cap) { ++ncpu; smode[u] = -2; continue; }       // CPU tier
+            if (st < n_stage) { smode[u] = -1000 - st; ++st; continue; }   // staging slot st
+            smode[u] = -1;                                                 // zero-copy
+        }
+        *stage_ctr = st;
+        U = nu;
+    }
+    __syncthreads();
+    if (tid < nq)
+    {
+        rec[tid] = -1;
+        const int u = tid;
+        if (u >= U) { ue[u] = -1; un[u] = 0; rec_u[u] = -1; addr[u] = 0; }
+        else
+        {
+            const int m = smode[u], e = su[u];
+            ue[u] = e;
+            un[u] = sn[u];
+            for (int j = 0; j < sn[u]; ++j) uq[u * GQ_MAXQ + j] = sq[u * GQ_MAXQ + j];
+            if (m >= 0) { addr[u] = slot_tab[m]; rec_u[u] = -1; }
+            else if (m == -2) { addr[u] = 0; rec_u[u] = -2; }
+            else if (m <= -1000) { addr[u] = stage_tab[-1000 - m]; rec_u[u] = -1000 - m; }
+            else { addr[u] = store + range_off[(size_t) l * n_exp + e]; rec_u[u] = -1; }
+        }
+    }
+    __syncthreads();
+    // staging records per q (for the cache's relabel admission)
+    if (tid < nq)
+    {
+        const int u = tid;
+        if (u < U && smode[u] <= -1000)
+            for (int j = 0; j < sn[u]; ++j) rec[sq[u * GQ_MAXQ + j]] = -1000 - smode[u];
+    }
+}

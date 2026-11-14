@@ -1209,10 +1209,8 @@ impl<'a> Engine<'a> {
             self.mark("m_hc")?;
             let out = if attn {
                 let p = format!("{P}.layers.{l}.self_attn");
-                let q_raw = self.lin_rows(&format!("{p}.q_proj"), &mixed, t)?;
-                let k_raw = self.lin_rows(&format!("{p}.k_proj"), &mixed, t)?;
-                let v_raw = self.lin_rows(&format!("{p}.v_proj"), &mixed, t)?;
-                let qk = self.lin_rows(&format!("{p}.indexer.index_qk_proj"), &mixed, t)?;
+                let mut pr = self.lins(&[format!("{p}.q_proj"), format!("{p}.k_proj"), format!("{p}.v_proj"), format!("{p}.indexer.index_qk_proj")], &mixed, t)?;
+                let (qk, v_raw, k_raw, q_raw) = (pr.pop().unwrap(), pr.pop().unwrap(), pr.pop().unwrap(), pr.pop().unwrap());
                 let (nq, nk, ni) = (q_raw.len() / t, k_raw.len() / t, qk.len() / t);
                 let na = c.num_attention_heads * c.head_dim;
                 let att = if let Some(att) = self.attention_rows_core(l, &q_raw, &k_raw, &v_raw, &qk, t, prm_base, p0)? {
@@ -1241,7 +1239,11 @@ impl<'a> Engine<'a> {
                 let (qkv, z) = if qz.is_some() {
                     (tmp::<f32>(&s, 1)?, tmp::<f32>(&s, 1)?)
                 } else {
-                    (self.lin_rows(&format!("{p}.in_proj_qkv"), &mixed, t)?, self.lin_rows(&format!("{p}.in_proj_z"), &mixed, t)?)
+                    {
+                        let mut pr = self.lins(&[format!("{p}.in_proj_qkv"), format!("{p}.in_proj_z")], &mixed, t)?;
+                        let z = pr.pop().unwrap();
+                        (pr.pop().unwrap(), z)
+                    }
                 };
                 // D.S.W11 G2 with the G1 verify: one GEMV over the merged in_proj_ab rows, a / b read at row stride 2·nv.
                 let abn = format!("{p}.in_proj_ab.weight");

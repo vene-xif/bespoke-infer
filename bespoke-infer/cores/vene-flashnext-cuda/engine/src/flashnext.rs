@@ -3575,8 +3575,8 @@ impl<'a> Engine<'a> {
                 self.gdn_core(l, &y.slice(0..nq), &y.slice(nq..nq + nz), &av, &bv)?
             }
             None => {
-                let qkv = self.lin(&format!("{p}.in_proj_qkv"), x)?;
-                let z = self.lin(&format!("{p}.in_proj_z"), x)?;
+                let mut pr = self.lins(&[format!("{p}.in_proj_qkv"), format!("{p}.in_proj_z")], x, 1)?;
+                let (z, qkv) = (pr.pop().unwrap(), pr.pop().unwrap());
                 self.gdn_core(l, &qkv.slice(..), &z.slice(..), &av, &bv)?
             }
         };
@@ -4288,10 +4288,8 @@ impl<'a> Engine<'a> {
     fn attention(&mut self, l: usize, x: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
         let c = self.cfg.clone();
         let p = format!("{}.self_attn", layer_name(&c, l));
-        let q_raw = self.lin(&format!("{p}.q_proj"), x)?;
-        let k_raw = self.lin(&format!("{p}.k_proj"), x)?;
-        let v_raw = self.lin(&format!("{p}.v_proj"), x)?;
-        let qk_ix = self.lin(&format!("{p}.indexer.index_qk_proj"), x)?;
+        let mut pr = self.lins(&[format!("{p}.q_proj"), format!("{p}.k_proj"), format!("{p}.v_proj"), format!("{p}.indexer.index_qk_proj")], x, 1)?;
+        let (qk_ix, v_raw, k_raw, q_raw) = (pr.pop().unwrap(), pr.pop().unwrap(), pr.pop().unwrap(), pr.pop().unwrap());
         self.mark_ev("a_proj")?;
         use cudarc::driver::DevicePtr;
         let prm = self.prm_dev.device_ptr(&self.gpu.stream).0;
@@ -6017,6 +6015,36 @@ impl<'a> Engine<'a> {
         Ok(y)
     }
 
+    /// G.S: several linears on the same input (q / k / v / indexer, GDN qkv / z, shared gate / up): the int8 input is
+    /// quantized once for every gq-eligible GGUF linear among them; others go through lin / lin_rows as usual.
+    pub(crate) fn lins(&self, names: &[String], x: &CudaSlice<f32>, rows: usize) -> Result<Vec<CudaSlice<f32>>> {
+        let k = self.gg_k.as_ref();
+        let gq_of = |n: &String| -> Option<&crate::gguf::GgTensor> {
+            let t = self.gg_lin.get(n)?;
+            (crate::gguf::gq_on() && t.gq && t.in_perm.is_none() && k?.gq.contains_key(&t.ty)).then_some(t)
+        };
+        let shared_k = names.iter().filter_map(gq_of).map(|t| t.k).next();
+        let q = match shared_k {
+            Some(kk) if names.iter().filter_map(gq_of).all(|t| t.k == kk) => Some(self.gq_quantize(x, kk, rows)?),
+            _ => None,
+        };
+        let s = &self.gpu.stream;
+        names
+            .iter()
+            .map(|n| match (gq_of(n), &q) {
+                (Some(t), Some((xq, xd))) => {
+                    let mut y = tmp::<f32>(s, rows * t.n)?;
+                    let (rb, ki, ni, ys, ti) = (t.row_bytes as i64, t.k as i32, t.n as i32, t.n as i64, rows as i32);
+                    let mut b = s.launch_builder(&k.unwrap().gq[&t.ty]);
+                    b.arg(&t.data).arg(&rb).arg(&ki).arg(&ni).arg(xq).arg(xd).arg(&mut y).arg(&ys).arg(&ti);
+                    unsafe { b.launch(grid(t.n.div_ceil(crate::gguf::gq_rows_per_block(t.k)), 256, 0))? };
+                    Ok(y)
+                }
+                _ => if rows == 1 { self.lin(n, x) } else { self.lin_rows(n, x, rows) },
+            })
+            .collect()
+    }
+
     /// G.S: `rows` rows of x [rows][k] → int8 (xq, packed 4 per int) + one f32 scale per 32 values (xd).
     pub(crate) fn gq_quantize(&self, x: &CudaSlice<f32>, k: usize, rows: usize) -> Result<(CudaSlice<i32>, CudaSlice<f32>)> {
         let s = &self.gpu.stream;
@@ -6234,14 +6262,8 @@ impl<'a> Engine<'a> {
         let mut ue = tmp::<i32>(&s, nq)?;
         let mut uq = tmp::<i32>(&s, nq * 8)?;
         let mut un = tmp::<i32>(&s, nq)?;
-        let mut ucount = tmp::<i32>(&s, 1)?;
+        let ucount = tmp::<i32>(&s, 1)?;
         let nqi = nq as i32;
-        {
-            let idx = self.route_all.slice(base..base + nq);
-            let mut b = s.launch_builder(&k.gq_uniq);
-            b.arg(&idx).arg(&nqi).arg(&mut ue).arg(&mut uq).arg(&mut un).arg(&mut ucount);
-            unsafe { b.launch(grid(1, 32, 0))? };
-        }
         let mut addr = tmp::<u64>(&s, nq)?;
         let mut rec_u = tmp::<i32>(&s, nq)?;
         let cpu_cap: i32 = match &self.gg_cpu {
@@ -6251,12 +6273,13 @@ impl<'a> Engine<'a> {
         let store = self.store.dev;
         let (li, nexp, nst) = (l as i32, c.num_experts as i32, self.n_stage as i32);
         {
+            let idx = self.route_all.slice(base..base + nq);
             let mut rec = self.rec_all.slice_mut(base..base + nq);
             let range = self.gg_range.as_ref().unwrap();
-            let mut b = s.launch_builder(&k.gq_plan);
-            b.arg(&ue).arg(&uq).arg(&un).arg(&nqi).arg(&self.resid_dev).arg(&self.cache.slot_tab).arg(&self.stage_tab_dev)
-                .arg(&mut self.stage_ctr).arg(&nst).arg(&store).arg(range).arg(&li).arg(&nexp).arg(&mut addr).arg(&mut rec_u).arg(&mut rec)
-                .arg(&cpu_cap);
+            let mut b = s.launch_builder(&k.gq_uplan);
+            b.arg(&idx).arg(&nqi).arg(&self.resid_dev).arg(&self.cache.slot_tab).arg(&self.stage_tab_dev).arg(&mut self.stage_ctr)
+                .arg(&nst).arg(&store).arg(range).arg(&li).arg(&nexp).arg(&mut ue).arg(&mut uq).arg(&mut un).arg(&mut addr)
+                .arg(&mut rec_u).arg(&mut rec).arg(&cpu_cap);
             unsafe { b.launch(grid(1, 128, 0))? };
         }
         {
@@ -6306,7 +6329,8 @@ impl<'a> Engine<'a> {
         };
         gu(self, &mut hbuf, if overlap { 0 } else { 2 })?;
         let sh = format!("{p}.shared_expert");
-        let (g1, u1) = (self.lin_rows(&format!("{sh}.gate_proj"), x, t)?, self.lin_rows(&format!("{sh}.up_proj"), x, t)?);
+        let mut gu2 = self.lins(&[format!("{sh}.gate_proj"), format!("{sh}.up_proj")], x, t)?;
+        let (u1, g1) = (gu2.pop().unwrap(), gu2.pop().unwrap());
         let mut act = tmp::<f32>(&s, g1.len())?;
         {
             let ni = g1.len() as i32;
