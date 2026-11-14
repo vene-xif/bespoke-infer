@@ -17,6 +17,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 /// `BESPOKE_GGUF`: the GGUF file(s) / directory to load, if set.
+/// G.S: rows per 256-thread block of the gq kernels (kernels/gguf.cu `gq_lanes`: 16 lanes per row for K >= 2048, else 8).
+pub fn gq_rows_per_block(k: usize) -> usize {
+    if k >= 2048 { 16 } else { 32 }
+}
+
 /// G.S: int8-activation GEMVs (BESPOKE_GQ=0: the f32 correctness-first kernels).
 pub fn gq_on() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

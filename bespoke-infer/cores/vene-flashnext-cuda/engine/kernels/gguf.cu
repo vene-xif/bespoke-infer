@@ -552,6 +552,118 @@ template <> __device__ __forceinline__ float wunit<GT_Q2_0>(const unsigned char*
     return gh(b);
 }
 
+// ---- 32-value units (G.S round 2): one sub-block per call — pointer math, scales and f16 once per 32 values — as
+// 8 packed int8 words + the scales of values 0-15 (s0) and 16-31 (s1).
+// 8 nibbles of q (bytes b0..b3: low nibbles = values j, high nibbles = values j + 16) through a 16-entry codebook:
+// x = codes of the 4 low nibbles, y = of the 4 high nibbles (selectors use 3 bits; bit 3 picks the table half).
+__device__ __forceinline__ int2 nib8(unsigned q, unsigned t0, unsigned t1, unsigned t2, unsigned t3)
+{
+    const unsigned half = 0x32103210u | ((q & 0x88888888u) >> 1);
+    const unsigned q7 = q & 0x77777777u;
+    const unsigned a = __byte_perm(__byte_perm(t0, t1, q7), __byte_perm(t2, t3, q7), half);
+    const unsigned b = __byte_perm(__byte_perm(t0, t1, q7 >> 16), __byte_perm(t2, t3, q7 >> 16), half >> 16);
+    return make_int2((int) __byte_perm(a, b, 0x6420u), (int) __byte_perm(a, b, 0x7531u));
+}
+
+template <int T> __device__ __forceinline__ void wunit32(const unsigned char* __restrict__ row, int sb, int* w, float& s0, float& s1);
+
+template <> __device__ __forceinline__ void wunit32<GT_Q8_0>(const unsigned char* __restrict__ row, int sb, int* w, float& s0, float& s1)
+{
+    const unsigned char* b = row + sb * 34;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) w[i] = (int) ld32(b + 2 + 4 * i);
+    s0 = s1 = gh(b);
+}
+template <> __device__ __forceinline__ void wunit32<GT_IQ4_NL>(const unsigned char* __restrict__ row, int sb, int* w, float& s0, float& s1)
+{
+    const unsigned char* b = row + sb * 18;
+    unsigned t0, t1, t2, t3;
+    iq4_tab(t0, t1, t2, t3);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) { const int2 v = nib8(ld32(b + 2 + 4 * i), t0, t1, t2, t3); w[i] = v.x; w[i + 4] = v.y; }
+    s0 = s1 = gh(b);
+}
+template <> __device__ __forceinline__ void wunit32<GT_IQ4_XS>(const unsigned char* __restrict__ row, int sb, int* w, float& s0, float& s1)
+{
+    const unsigned char* b = row + (sb >> 3) * 136;
+    const int ib = sb & 7;
+    const int shv = b[2] | (b[3] << 8);
+    const int ls = ((b[4 + ib / 2] >> (4 * (ib % 2))) & 15) | (((shv >> (2 * ib)) & 3) << 4);
+    const uint2 q0 = *(const uint2*) (b + 8 + 16 * ib), q1 = *(const uint2*) (b + 16 + 16 * ib);
+    const unsigned qv[4] = {q0.x, q0.y, q1.x, q1.y};
+    unsigned t0, t1, t2, t3;
+    iq4_tab(t0, t1, t2, t3);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) { const int2 v = nib8(qv[i], t0, t1, t2, t3); w[i] = v.x; w[i + 4] = v.y; }
+    s0 = s1 = gh(b) * (float) (ls - 32);
+}
+template <> __device__ __forceinline__ void wunit32<GT_Q6_K>(const unsigned char* __restrict__ row, int sb, int* w, float& s0, float& s1)
+{
+    const unsigned char* b = row + (sb >> 3) * 210;
+    const int s = sb & 7, half = s >> 2, quarter = s & 3;
+    const unsigned char* ql = b + 64 * half + ((quarter & 1) ? 32 : 0);
+    const unsigned char* qh = b + 128 + 32 * half;
+    const int qs = (quarter >> 1) * 4, hs = 2 * quarter;
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+    {
+        const unsigned v = ((ld32(ql + 4 * i) >> qs) & 0x0F0F0F0Fu) | (((ld32(qh + 4 * i) >> hs) & 0x03030303u) << 4);
+        w[i] = (int) __vsub4(v, 0x20202020u);
+    }
+    const float d = gh(b + 208);
+    const signed char* sc = (const signed char*) b + 192 + 8 * half + 2 * quarter;
+    s0 = d * (float) sc[0];
+    s1 = d * (float) sc[1];
+}
+template <> __device__ __forceinline__ void wunit32<GT_IQ2_S>(const unsigned char* __restrict__ row, int sb, int* w, float& s0, float& s1)
+{
+    const unsigned char* b = row + (sb >> 3) * 82;
+    const int ib32 = sb & 7;
+    const int qh = b[66 + ib32];
+    const unsigned qs4 = ld32(b + 2 + 4 * ib32), sg4 = ld32(b + 2 + 32 + 4 * ib32);
+#pragma unroll
+    for (int l = 0; l < 4; ++l)
+    {
+        const unsigned long long g = G_IQ2S_GRID[((qs4 >> (8 * l)) & 255) | ((qh << (8 - 2 * l)) & 0x300)];
+        const unsigned sg = sg4 >> (8 * l);
+        w[2 * l] = sapply((unsigned) g, smask4(sg));
+        w[2 * l + 1] = sapply((unsigned) (g >> 32), smask4(sg >> 4));
+    }
+    const float d = gh(b) * 0.25f;
+    const int sc = b[74 + ib32];
+    s0 = d * (0.5f + (float) (sc & 15));
+    s1 = d * (0.5f + (float) (sc >> 4));
+}
+template <> __device__ __forceinline__ void wunit32<GT_IQ3_XXS>(const unsigned char* __restrict__ row, int sb, int* w, float& s0, float& s1)
+{
+    const unsigned char* b = row + (sb >> 3) * 98;
+    const int ib32 = sb & 7;
+    const unsigned aux = ld32(b + 2 + 64 + 4 * ib32);
+    const unsigned i0 = ld32(b + 2 + 8 * ib32), i1 = ld32(b + 6 + 8 * ib32);
+#pragma unroll
+    for (int l = 0; l < 4; ++l)
+    {
+        const unsigned iw = l < 2 ? i0 : i1;
+        const int sh = 16 * (l & 1);
+        const unsigned sg = G_KSIGNS_IQ2XS[(aux >> (7 * l)) & 127];
+        w[2 * l] = sapply(G_IQ3XXS_GRID[(iw >> sh) & 255], smask4(sg));
+        w[2 * l + 1] = sapply(G_IQ3XXS_GRID[(iw >> (sh + 8)) & 255], smask4(sg >> 4));
+    }
+    s0 = s1 = gh(b) * (0.5f + (float) (aux >> 28)) * 0.5f;
+}
+template <> __device__ __forceinline__ void wunit32<GT_Q2_0>(const unsigned char* __restrict__ row, int sb, int* w, float& s0, float& s1)
+{
+    const unsigned char* b = row + (sb >> 1) * 18;
+    const unsigned qa = ld32(b + 2 + (sb & 1) * 8), qb = ld32(b + 6 + (sb & 1) * 8);
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+    {
+        const unsigned c = ((i < 4 ? qa : qb) >> (8 * (i & 3))) & 255u;
+        w[i] = (int) __vsub4((c | (c << 6) | (c << 12) | (c << 18)) & 0x03030303u, 0x01010101u);
+    }
+    s0 = s1 = gh(b);
+}
+
 // acc[r] += Σ_units wscale · xd[r] · dp4a(w, xq[r]) over a row of K values; lanes stride over 16-value units.
 template <int T> __device__ __forceinline__ void gq_row(const unsigned char* __restrict__ row, int K, const int* __restrict__ xq,
                                                         const float* __restrict__ xd, long xqs, long xds, int t, float* acc)
@@ -575,20 +687,55 @@ template <int T> __device__ __forceinline__ void gq_row(const unsigned char* __r
     }
 }
 
-template <int T> __device__ void gq_gemv_t(const unsigned char* __restrict__ W, long row_bytes, int K, int N, const int* __restrict__ xq,
-                                           const float* __restrict__ xd, float* __restrict__ y, long ys, int t)
+// L lanes per output row (16 for K >= 2048, else 8): 256 / L rows per block; sums reduced within the lane group.
+__device__ __forceinline__ int gq_lanes(int K) { return K >= 2048 ? 16 : 8; }
+template <int L> __device__ __forceinline__ float group_sum(float v)
 {
-    const int n = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
-    if (n >= N) return;
+#pragma unroll
+    for (int o = L / 2; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffff, v, o);
+    return v;
+}
+__device__ __forceinline__ void dot32(const int* w, const int* __restrict__ xr, float s0, float s1, float dx, float& acc)
+{
+    const int4 x0 = *(const int4*) xr, x1 = *(const int4*) (xr + 4);
+    int a = __dp4a(w[0], x0.x, 0); a = __dp4a(w[1], x0.y, a); a = __dp4a(w[2], x0.z, a); a = __dp4a(w[3], x0.w, a);
+    int c = __dp4a(w[4], x1.x, 0); c = __dp4a(w[5], x1.y, c); c = __dp4a(w[6], x1.z, c); c = __dp4a(w[7], x1.w, c);
+    acc += dx * (s0 * (float) a + s1 * (float) c);
+}
+
+template <int T, int L> __device__ void gq_gemv_body(const unsigned char* __restrict__ W, long row_bytes, int K, int N, const int* __restrict__ xq,
+                                                     const float* __restrict__ xd, float* __restrict__ y, long ys, int t)
+{
+    const int n = blockIdx.x * (256 / L) + threadIdx.x / L, sl = threadIdx.x % L;
+    const bool live = n < N;
+    const unsigned char* row = W + (size_t) (live ? n : 0) * row_bytes;
     float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-    gq_row<T>(W + (size_t) n * row_bytes, K, xq, xd, K / 4, K / 32, t, acc);
+    if (live)
+        for (int sb = sl; sb < K / 32; sb += L)
+        {
+            int w[8];
+            float s0, s1;
+            wunit32<T>(row, sb, w, s0, s1);
+#pragma unroll
+            for (int r = 0; r < 8; ++r)
+            {
+                if (r >= t) break;
+                dot32(w, xq + (size_t) r * (K / 4) + 8 * sb, s0, s1, xd[(size_t) r * (K / 32) + sb], acc[r]);
+            }
+        }
 #pragma unroll
     for (int r = 0; r < 8; ++r)
     {
         if (r >= t) break;
-        const float s = warp_sum(acc[r]);
-        if ((threadIdx.x & 31) == 0) y[r * ys + n] = s;
+        const float v = group_sum<L>(acc[r]);
+        if (live && sl == 0) y[r * ys + n] = v;
     }
+}
+template <int T> __device__ void gq_gemv_t(const unsigned char* __restrict__ W, long row_bytes, int K, int N, const int* __restrict__ xq,
+                                           const float* __restrict__ xd, float* __restrict__ y, long ys, int t)
+{
+    if (gq_lanes(K) == 16) gq_gemv_body<T, 16>(W, row_bytes, K, N, xq, xd, y, ys, t);
+    else gq_gemv_body<T, 8>(W, row_bytes, K, N, xq, xd, y, ys, t);
 }
 
 #define GQ_KERNELS(NAME, T)                                                                                                       \
@@ -725,84 +872,101 @@ extern "C" __global__ void gq_cpu_gather(volatile int* host, const unsigned* __r
 
 // hbuf[q][n] = silu(gate_n · x_r) · (up_n · x_r) for every q = r·nr + k routed to unique expert u = blockIdx.y.
 // phase: 0 = experts not being staged (resident or zero-copy), 1 = staged ones (after the copy), 2 = all.
+// hbuf[q][n] = silu(gate_n · x_r) · (up_n · x_r) for every q = r·nr + k routed to unique expert u = blockIdx.y.
+template <int T, int L> __device__ void gq_moe_gu_body(const int* __restrict__ xq, const float* __restrict__ xd, const int* __restrict__ uq,
+                                                       const int* __restrict__ un, const unsigned long long* __restrict__ addr, int nr,
+                                                       long gate_bytes, long row_bytes, int K, int N, float* __restrict__ hbuf,
+                                                       const int* __restrict__ rec_u, int phase)
+{
+    const int u = blockIdx.y;
+    const int cnt = un[u];
+    if (cnt == 0 || rec_u[u] == -2) return;
+    if (phase != 2 && ((rec_u[u] >= 0) != (phase == 1))) return;
+    const int n = blockIdx.x * (256 / L) + threadIdx.x / L, sl = threadIdx.x % L;
+    const bool live = n < N;
+    const unsigned char* base = (const unsigned char*) addr[u];
+    const unsigned char* grow = base + (size_t) (live ? n : 0) * row_bytes;
+    const unsigned char* urow = grow + gate_bytes;
+    int qs[GQ_MAXQ];
+#pragma unroll
+    for (int j = 0; j < GQ_MAXQ; ++j) qs[j] = j < cnt ? uq[u * GQ_MAXQ + j] / nr : 0;   // x row of each q
+    float g[GQ_MAXQ] = {0.f}, up[GQ_MAXQ] = {0.f};
+    if (live)
+        for (int sb = sl; sb < K / 32; sb += L)
+        {
+            int wg[8], wu[8];
+            float g0, g1, u0, u1;
+            wunit32<T>(grow, sb, wg, g0, g1);
+            wunit32<T>(urow, sb, wu, u0, u1);
+#pragma unroll
+            for (int j = 0; j < GQ_MAXQ; ++j)
+            {
+                if (j >= cnt) break;
+                const int* xr = xq + (size_t) qs[j] * (K / 4) + 8 * sb;
+                const float dx = xd[(size_t) qs[j] * (K / 32) + sb];
+                dot32(wg, xr, g0, g1, dx, g[j]);
+                dot32(wu, xr, u0, u1, dx, up[j]);
+            }
+        }
+#pragma unroll
+    for (int j = 0; j < GQ_MAXQ; ++j)
+    {
+        if (j >= cnt) break;
+        const float gs = group_sum<L>(g[j]), us = group_sum<L>(up[j]);
+        if (live && sl == 0) hbuf[(size_t) uq[u * GQ_MAXQ + j] * N + n] = gs / (1.f + __expf(-gs)) * us;
+    }
+}
 template <int T> __device__ void gq_moe_gu_t(const int* __restrict__ xq, const float* __restrict__ xd, const int* __restrict__ uq,
                                              const int* __restrict__ un, const unsigned long long* __restrict__ addr, int nr,
                                              long gate_bytes, long row_bytes, int K, int N, float* __restrict__ hbuf,
                                              const int* __restrict__ rec_u, int phase)
 {
-    const int n = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), u = blockIdx.y;
-    const int cnt = un[u];
-    if (n >= N || cnt == 0) return;
-    if (rec_u[u] == -2) return;   // the CPU tier computes it
-    if (phase != 2 && ((rec_u[u] >= 0) != (phase == 1))) return;
-    const unsigned char* base = (const unsigned char*) addr[u];
-    const unsigned char* grow = base + (size_t) n * row_bytes;
-    const unsigned char* urow = base + gate_bytes + (size_t) n * row_bytes;
-    int qs[GQ_MAXQ];
-#pragma unroll
-    for (int j = 0; j < GQ_MAXQ; ++j) qs[j] = j < cnt ? uq[u * GQ_MAXQ + j] : 0;
-    float g[GQ_MAXQ] = {0.f}, up[GQ_MAXQ] = {0.f};
-    const int lane = threadIdx.x & 31;
-    for (int v = lane; v < K / 16; v += 32)
-    {
-        int wg[4], wu[4];
-        const float sg = wunit<T>(grow, v, wg), su = wunit<T>(urow, v, wu);
-#pragma unroll
-        for (int j = 0; j < GQ_MAXQ; ++j)
-        {
-            if (j >= cnt) break;
-            const int r = qs[j] / nr;
-            const int4 xv = *(const int4*) (xq + (size_t) r * (K / 4) + 4 * v);
-            const float dx = xd[(size_t) r * (K / 32) + (v >> 1)];
-            int a = __dp4a(wg[0], xv.x, 0); a = __dp4a(wg[1], xv.y, a); a = __dp4a(wg[2], xv.z, a); a = __dp4a(wg[3], xv.w, a);
-            int b = __dp4a(wu[0], xv.x, 0); b = __dp4a(wu[1], xv.y, b); b = __dp4a(wu[2], xv.z, b); b = __dp4a(wu[3], xv.w, b);
-            g[j] += sg * dx * (float) a;
-            up[j] += su * dx * (float) b;
-        }
-    }
-#pragma unroll
-    for (int j = 0; j < GQ_MAXQ; ++j)
-    {
-        if (j >= cnt) break;
-        const float gs = warp_sum(g[j]), us = warp_sum(up[j]);
-        if (lane == 0) hbuf[(size_t) qs[j] * N + n] = gs / (1.f + __expf(-gs)) * us;
-    }
+    if (gq_lanes(K) == 16) gq_moe_gu_body<T, 16>(xq, xd, uq, un, addr, nr, gate_bytes, row_bytes, K, N, hbuf, rec_u, phase);
+    else gq_moe_gu_body<T, 8>(xq, xd, uq, un, addr, nr, gate_bytes, row_bytes, K, N, hbuf, rec_u, phase);
 }
 
 // yd[q][n] = down_n · h_q (h quantized per q row: hq [nq][K/4], hd [nq][K/32]).
-template <int T> __device__ void gq_moe_dn_t(const int* __restrict__ hq, const float* __restrict__ hd, const int* __restrict__ uq,
-                                             const int* __restrict__ un, const unsigned long long* __restrict__ addr,
-                                             long down_off, long row_bytes, int K, int N, float* __restrict__ yd)
+template <int T, int L> __device__ void gq_moe_dn_body(const int* __restrict__ hq, const float* __restrict__ hd, const int* __restrict__ uq,
+                                                       const int* __restrict__ un, const unsigned long long* __restrict__ addr,
+                                                       long down_off, long row_bytes, int K, int N, float* __restrict__ yd)
 {
-    const int n = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), u = blockIdx.y;
+    const int u = blockIdx.y;
     const int cnt = un[u];
-    if (n >= N || cnt == 0 || addr[u] == 0) return;   // addr 0: the CPU tier's
-    const unsigned char* row = (const unsigned char*) addr[u] + down_off + (size_t) n * row_bytes;
+    if (cnt == 0 || addr[u] == 0) return;   // addr 0: the CPU tier's
+    const int n = blockIdx.x * (256 / L) + threadIdx.x / L, sl = threadIdx.x % L;
+    const bool live = n < N;
+    const unsigned char* row = (const unsigned char*) addr[u] + down_off + (size_t) (live ? n : 0) * row_bytes;
     int qs[GQ_MAXQ];
 #pragma unroll
     for (int j = 0; j < GQ_MAXQ; ++j) qs[j] = j < cnt ? uq[u * GQ_MAXQ + j] : 0;
     float acc[GQ_MAXQ] = {0.f};
-    const int lane = threadIdx.x & 31;
-    for (int v = lane; v < K / 16; v += 32)
-    {
-        int w[4];
-        const float sw = wunit<T>(row, v, w);
-#pragma unroll
-        for (int j = 0; j < GQ_MAXQ; ++j)
+    if (live)
+        for (int sb = sl; sb < K / 32; sb += L)
         {
-            if (j >= cnt) break;
-            const int4 xv = *(const int4*) (hq + (size_t) qs[j] * (K / 4) + 4 * v);
-            int a = __dp4a(w[0], xv.x, 0); a = __dp4a(w[1], xv.y, a); a = __dp4a(w[2], xv.z, a); a = __dp4a(w[3], xv.w, a);
-            acc[j] += sw * hd[(size_t) qs[j] * (K / 32) + (v >> 1)] * (float) a;
+            int w[8];
+            float s0, s1;
+            wunit32<T>(row, sb, w, s0, s1);
+#pragma unroll
+            for (int j = 0; j < GQ_MAXQ; ++j)
+            {
+                if (j >= cnt) break;
+                dot32(w, hq + (size_t) qs[j] * (K / 4) + 8 * sb, s0, s1, hd[(size_t) qs[j] * (K / 32) + sb], acc[j]);
+            }
         }
-    }
 #pragma unroll
     for (int j = 0; j < GQ_MAXQ; ++j)
     {
         if (j >= cnt) break;
-        const float s = warp_sum(acc[j]);
-        if (lane == 0) yd[(size_t) qs[j] * N + n] = s;
+        const float v = group_sum<L>(acc[j]);
+        if (live && sl == 0) yd[(size_t) qs[j] * N + n] = v;
     }
+}
+template <int T> __device__ void gq_moe_dn_t(const int* __restrict__ hq, const float* __restrict__ hd, const int* __restrict__ uq,
+                                             const int* __restrict__ un, const unsigned long long* __restrict__ addr,
+                                             long down_off, long row_bytes, int K, int N, float* __restrict__ yd)
+{
+    if (gq_lanes(K) == 16) gq_moe_dn_body<T, 16>(hq, hd, uq, un, addr, down_off, row_bytes, K, N, yd);
+    else gq_moe_dn_body<T, 8>(hq, hd, uq, un, addr, down_off, row_bytes, K, N, yd);
 }
 
 #define GQ_MOE_KERNELS(NAME, T)                                                                                                   \
