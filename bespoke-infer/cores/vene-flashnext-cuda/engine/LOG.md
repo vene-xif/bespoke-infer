@@ -1867,3 +1867,17 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   token vs 12.1 / 12.9–13.0 in b6 (36 vs 26.5 ms per round), while the greedy kd.sh old arm matched earlier (36.4 /
   36.9). Suspect: the n-gram rows of the generated text — warm in b6 after eight identical seeded runs, evicted since
   by Strata's D.4 rounds. b10's page-cache section (D.5) tests it.
+
+## L-127 · b10 gate, part 2: A5b works (in-sample); D.5 page-cache hypothesis refuted; A4 at 200k hit OOM
+- **A5b cache preload** (a5b.sh, profile written by the same workload — in-sample): preloaded 7,863 of 23,037 profiled
+  experts in 661 ms at load; first reply rounds 1–16 / 17–32 / 33–48: 312.6 / 77.3 / 45.9 → 215.3 / 31.3 / 29.8 ms per
+  round, misses 923 → 380 in the first window (≈ −2.5 s). Held-out check (profile from W2 p1) queued in sim/a5h.sh.
+- **D.5 refuted:** ks.sh with ngram-pk12.bin dropped from the page cache (posix_fadvise DONTNEED) vs warm: 13.04 / 13.87
+  vs 12.98 / 13.97 (r1), 13.07 / 13.99 vs 14.55 / 15.73 (r2) ms per token. Cold == warm; the n-gram table isn't the
+  cause. But the same seeded text ran 12.1 (b6), 16.4 (b10 W7 baseline), 13.0 and 14.6 (here) ms per token: an
+  unexplained run-to-run drift up to ~30 % with identical rounds and drafts. Next: log GPU clocks / temperature / power /
+  throttle reasons during runs (nvidia-smi dmon) — every A/B is exposed to it; interleaving arms remains mandatory.
+- **A4 / A3 at 200k:** gpu-spec-eval on deep200k (204,800-token prompt, KV streaming on) failed with
+  CUDA_ERROR_OUT_OF_MEMORY after the prefill, both arms; the nsys traces hold only prefill kernels (qsa_score_tc 2.1 ms
+  and qsa_select_rows2 1.15 ms per call over 2,280 calls). Decode at 200k is untested and may be broken: reproduce
+  through the shell; then measure qsa_select at depth.

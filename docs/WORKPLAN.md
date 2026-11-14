@@ -396,9 +396,14 @@ head + sampling +0.8, GDN / router / norms +1.3. Owner: do these three in sequen
 - [-] (superseded by D.S.W10 – W12, 2026-11-14) D.3 Fewer launches + concurrency: fuse norms / routing glue / GDN conv+step; draft head on a side stream.
 - [x] (2026-11-14, WORKLOG "D.4": decode 0.79–1.06 of Strata — W1 0.79, depth single 0.82–0.90, W2 / W4 / W5 0.92–1.06;
   prefill W1 / W2 1.46–1.55, ≥ 16k single prompts 0.76–0.87; our second round 10 % slower — page-cache hypothesis) D.4 Decode test: harness `sim/kd.sh` (greedy, fingerprints, ms per round) + W1 / W2 through the shell vs Strata.
-- [ ] D.5 (from D.4) n-gram table page-cache sensitivity: ks.sh cold (posix_fadvise DONTNEED on ngram-pk12.bin) vs warm
+- [x] (refuted, cuda L-127: cold == warm; the drift is something else — see D.8) D.5 (from D.4) n-gram table page-cache sensitivity: ks.sh cold (posix_fadvise DONTNEED on ngram-pk12.bin) vs warm
   (queued in sim/b10.sh); if it explains the 10 %, options: keep the hot rows pinned (frequency subset), async row
   reads off the critical path, or an fadvise WILLNEED warm-up of the prompt's rows.
+- [ ] D.8 (from L-126 / L-127) Run-to-run drift: identical seeded text 12.1–16.4 ms per token across runs (same rounds
+  and drafts). Log nvidia-smi dmon (SM / memory clocks, temperature, power, throttle reasons) and host CPU frequency
+  during ks.sh runs; find the cause before trusting any non-interleaved number.
+- [ ] D.9 (from L-127) Decode at 200k: gpu-spec-eval OOM after a 204,800-token prefill (KV streaming on). Reproduce
+  through the shell (the serving path); fix; then W13 A4 (qsa_select cost at depth).
 - [ ] D.6 (from D.4) Prefill vs a warm Strata. Checked: both engines reuse cached prefixes alike (depth sweep cache_n
   equal). Fresh prompts (cache_n 0, D.4 round a): Strata 8k / 16k / 32k / 61k 1,896 / 2,311 / 1,711 / 1,984 t/s, ours
   1,657 / 1,823 / 1,859 / 1,788 (0.87 / 0.79 / 1.09 / 0.90). Strata's first 8k prompt ran 925 t/s: L-122's "+60–70 %"
@@ -545,7 +550,7 @@ W10 M1b / M5 conditional. Together ≈ −3.5 … −5 ms per round (≈ −1.4 
   - [~] (qsa_score_g built on cherry branch a3-qsa, 8f462c6; BESPOKE_QSA_G=0 off-switch; gate after D.4) A3 Verify QSA scoring in one pass over the block keys for all T rows (`qsa_score_rows`, same per-score
     arithmetic); score grids independent of `kv_cap` (fixed grid, grid-stride over the live block count — today one
     deep request makes every later launch deep-sized). Exact.
-  - [ ] (measurement queued in sim/b10.sh: nsys at 200k, deep200k case) A4 QSA select at 128k–256k: measure; if costly, AIR / RadiK-style multi-block first histogram + candidate
+  - [ ] (blocked by D.9: the 200k spec-eval OOMed after prefill, L-127) A4 QSA select at 128k–256k: measure; if costly, AIR / RadiK-style multi-block first histogram + candidate
     filter, then the single-block passes on the candidates; exact top-k with the same tie rule.
   - [x] (closed 2026-11-14, cuda LOG L-125: ours = exllamav3's reading — the BF16 reference engine — complete blocks scored, top budget/ratio = 512, query's incomplete tail as raw tokens; Strata's 2,051 cells is the outlier; no change) A6 Selection width parity: ours 512 blocks + tail vs ggml / Strata 2,051 cells (tail +1e9, partial next block);
     follow the HF reference; KL ≤ 4k + NLL at depth.
