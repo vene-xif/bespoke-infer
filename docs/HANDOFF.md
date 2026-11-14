@@ -117,7 +117,13 @@ Decision: extend `cores/vene-flashnext-cuda` (no fork), new weight types behind 
 must stay identical. Quant: unsloth UD-IQ3_XXS (54.83 GB of weights = Strata's IQ3_S 54.82 GB; the 28.8 GB shard in
 every unsloth / Strata split is the IQ4_NL n-gram table, skipped — we use pk12), downloading to
 `/mnt/barbara/bespoke/models/Qwen3.8-Flash-Next-UD-IQ3_XXS-gguf` (logs download*.log there; `download-final.log` ends
-with DLDONE). Types: `tools/gguf_types.py`. Next: G.1 GGUF reader (new `crates/gguf`), G.2 CPU dequant references.
+with DLDONE). Types: `tools/gguf_types.py`. **G.1 + G.2 done:** reader `sdk/weights/src/gguf.rs`, CPU dequant
+`gguf_dequant.rs` (+ `gguf_tables.rs` generated from ggml-common.h, MIT), bit-exact vs gguf-py on real tensors (check:
+`cargo run --release -p bespoke-sdk-weights --example gguf_dump DIR TENSOR ROWS OUT [EXPERT]` vs
+`gguf.quants.dequantize`, gguf-py at `strata/third_party/llama.cpp/gguf-py`, numpy in strata/.venv). Layout notes:
+GDN qkv / gate = `blk.N.attn_qkv` / `attn_gate`; HC = `hc_{attn,ffn}_{up,down,norm,inject}`; mixer = `output_hc_*`;
+PLE = `blk.1.ple_*`; experts stacked `blk.N.ffn_{gate,up,down}_exps` [in, out, 512]; MTP file = `blk.48.*` + `nextn.*`.
+Next: G.3 loader in the core.
 
 **Owner, 2026-11-14 late: VENE GPU released; work the WORKPLAN queue autonomously, VENE only (cherry Phase C / S
 deferred); close finished WORKPLAN boxes as they land; keep HANDOFF current at every step.**

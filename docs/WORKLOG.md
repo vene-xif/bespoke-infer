@@ -1485,3 +1485,14 @@ Entry template:
   first 8k request 925 t/s → L-122's prefill lead was measured against a cold Strata. STATUS corrected.
 - D.7 first read (W1 per request, round a): at equal drafts per round ours costs +4–6 ms (≈ +20 %) more per round than
   Strata; acceptance close. Node-level profiles of both queued (sim/b11.sh).
+
+## Pivot to GGUF (Phase G): quant download, G.1 reader, G.2 dequant · 2026-11-14 night
+- Owner: beat Strata on speed and quality; EXL3's decode cost is the suspected handicap → run GGUF in the same core
+  (extend, no fork). Size-parity quant: unsloth UD-IQ3_XXS, 54.83 GB of weights (Strata's IQ3_S 54.82 GB; the 28.8 GB
+  shard in both is the IQ4_NL n-gram table — skipped, we use pk12). MTP Q8_0 GGUF downloaded too.
+- Tensor survey (tools/gguf_types.py): experts IQ4_NL / IQ2_S / IQ3_XXS / IQ4_XS, dense Q6_K / Q8_0 / BF16 / F32; no
+  rotations. Strata's GSQ additionally uses IQ3_S, Q2_0, Q4_K, Q5_K.
+- G.1: GGUF v3 reader in sdk/weights (splits, metadata, mmap, per-expert slices; unit test). G.2: CPU dequant for 8
+  types, IQ grids generated from ggml-common.h (MIT); bit-exact vs gguf-py on real tensors of both files.
+- Expert-cache duplicate-route bug found via W7 and fixed (cuda L-126). b11–b13 (EXL3-side gates / profiles) still
+  queued on VENE.

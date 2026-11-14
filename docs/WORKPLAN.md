@@ -570,9 +570,11 @@ head), Q8_0 0.8 (HC matrices, shared-expert down), BF16 (indexer), F32 (router, 
 file adds IQ3_S. Format definitions (block layouts, IQ grids) follow the GGUF spec; ggml (MIT) is the format
 reference, not a code base (bespoke-infer CLAUDE.md: from-scratch engine).
 
-- [ ] G.1 GGUF reader (shared crate): header, KV metadata, tensor infos across splits, mmap / pinned copies; name map
+- [x] (2026-11-14: `sdk/weights/src/gguf.rs`, unit test; unknown types open as `Other`) G.1 GGUF reader (shared crate): header, KV metadata, tensor infos across splits, mmap / pinned copies; name map
   `qwen4exp` (blk.N.attn_q …, stacked `*_exps` [in, out, 512]) → our layer / tensor names; per-expert slices.
-- [ ] G.2 CPU reference dequant for IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, Q6_K, Q8_0, BF16 (Rust, unit-tested against
+- [x] (2026-11-14: `gguf_dequant.rs` + generated `gguf_tables.rs`; bit-exact vs gguf-py on real tensors of the unsloth
+  file — IQ2_S / IQ4_NL / IQ3_XXS / IQ4_XS experts — and Strata's GSQ file — Q6_K, BF16, IQ4_XS, IQ4_NL, IQ3_XXS, IQ2_S,
+  IQ3_S, Q8_0; the end-to-end KL check moves to G.6. Strata's GSQ also uses Q2_0 / Q4_K / Q5_K: not implemented) G.2 CPU reference dequant for IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, Q6_K, Q8_0, BF16 (Rust, unit-tested against
   the format spec / known vectors); CPU forward check vs our BF16 references on a short case (KL at quant level).
 - [ ] G.3 Loader: GGUF dense tensors → device descriptors (new wtypes), routed experts → the pinned expert store (one
   slot = gate + up + down of one expert, same slot API), n-gram from pk12, MTP layer from EXL3 first (GGUF MTP later).
