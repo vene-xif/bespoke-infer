@@ -6,6 +6,9 @@
 **Updated:** 2026-11-14 evening (D.4 done). **VENE GPU released (owner); working the WORKPLAN queue autonomously on VENE only — cherry
 (Phase C / S) is deferred by the owner.**
 
+**Pivot (owner, 2026-11-14 evening):** GGUF weights in the VENE core (WORKPLAN Phase G). Size-parity quant unsloth
+UD-IQ3_XXS (54.83 GB vs Strata's IQ3_S 54.82 GB) downloading; EXL3 path stays for A/B.
+
 ## Where things stand
 
 **VENE: Qwen3.8 Flash Next, CUDA core `vene-flashnext-cuda` behind the shell. MVP serving complete** (docs/MVP.md).

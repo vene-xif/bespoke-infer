@@ -111,6 +111,14 @@ engine) by ≥ 20 % on every workload W1–W5 at equal or better KL**, with qual
 
 ## 6. What I'm doing right now, and why
 
+**PIVOT (owner, 2026-11-14 evening): GGUF weights in the VENE core — WORKPLAN Phase G.** After D.4 (decode 0.79–1.06
+of Strata, fixed per-round cost +4–6 ms, EXL3 rotations ~2 ms of it) the owner chose to run GGUF quants in our core.
+Decision: extend `cores/vene-flashnext-cuda` (no fork), new weight types behind the descriptor seam, EXL3 fingerprints
+must stay identical. Quant: unsloth UD-IQ3_XXS (54.83 GB of weights = Strata's IQ3_S 54.82 GB; the 28.8 GB shard in
+every unsloth / Strata split is the IQ4_NL n-gram table, skipped — we use pk12), downloading to
+`/mnt/barbara/bespoke/models/Qwen3.8-Flash-Next-UD-IQ3_XXS-gguf` (logs download*.log there; `download-final.log` ends
+with DLDONE). Types: `tools/gguf_types.py`. Next: G.1 GGUF reader (new `crates/gguf`), G.2 CPU dequant references.
+
 **Owner, 2026-11-14 late: VENE GPU released; work the WORKPLAN queue autonomously, VENE only (cherry Phase C / S
 deferred); close finished WORKPLAN boxes as they land; keep HANDOFF current at every step.**
 
