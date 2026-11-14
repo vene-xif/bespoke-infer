@@ -60,8 +60,8 @@ dense-weight packing exact but no decode gain → opt-in `BESPOKE_HC_PACK=1` (cu
 
 ## Running
 
-VENE: the D.S batch gate (`sim/b1gate.sh`: G1 GDN commit, M1 compact phase 1, M3 direct records + merged router, G2
-merged GDN projections, M4 staging relabel; build f93eab9). W0f (GDN rows) passed and is default on (L-116). cherry:
+VENE: batch 2 of the D.S queue (`sim/b2gate.sh`). Landed today, all exact: GDN rows (L-116), merged MoE / GDN glue
+and staging-slot relabelling (L-117) — ~39.6 → ~37.8 ms per verify round at 8k on the greedy gate text. cherry:
 nothing of ours.
 
 ## Next (when the GPU is released; WORKPLAN D.S order)

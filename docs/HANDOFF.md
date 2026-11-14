@@ -115,22 +115,16 @@ engine) by ≥ 20 % on every workload W1–W5 at equal or better KL**, with qual
 deferred); close finished WORKPLAN boxes as they land; keep HANDOFF current at every step.**
 
 Status of the D.S queue (all exact; each behind an env switch with the old path one flag away):
-- **W0f GDN rows — DONE, default on** (L-116: KL identical, fingerprints identical, −0.3 … −0.8 ms per round).
-- **Built, gate running** (`/mnt/barbara/bespoke/sim/b1gate.sh` → `sim/b1gate-1114.log`, build f93eab9; arms isolate
-  each change; fingerprints must equal the base arm, identical prefix 384/384 everywhere):
-  - W11 G1 GDN verify without state writes + commit kernel (d0220c5; opt-in `BESPOKE_GDN_COMMIT=1`, needs rows);
-  - W10 M1 compacted MoE phase 1 (1a46b8d; `BESPOKE_P1_COMPACT=0` off, `BESPOKE_P1_MAX` default 8);
-  - W10 M3.1 records straight into route_all / rec_all (07dcca2; `BESPOKE_REC_DIRECT=0` off);
-  - W11 G2.2 merged in_proj_ab GEMV (88a8d2f; `BESPOKE_GDN_AB=0` off) and G2.1 merged qkv / z launch (d5cffbd;
-    `BESPOKE_GDN_QZ=0` off; both used by the G1 verify, AB / QZ also by plain decode);
-  - W10 M4 admission by relabelling staging slots (`BESPOKE_STAGE_RELABEL=0` off);
-  - W10 M3.2 router + shared-expert gate as one 513-row GEMV in the verify (`BESPOKE_ROUTER_SG=0` off).
-- Built after the batch started (not in its binary; gated by `/mnt/barbara/bespoke/sim/b2gate.sh`, prepared): W0e HC
-  v3 kernels (opt-in `BESPOKE_HC_V3=1`, KL-gated), W0b device-side embedding gather (default on, `BESPOKE_EMB_GPU=0`
-  off; fingerprint arm `emb0`), W1 4a one-sync MTP pick read (exact).
-- Also built: W12 X1 rule in engine/SPEC.md; W3 calibration logging (`BESPOKE_SPEC_CALIB=file`); W13 tools
-  (`gpu-nll`, `gpu-mtp-eval --from N`); W6 40.5k int4 draft head from Strata's `draft_vocab_en.bin`
-  (`/mnt/barbara/bespoke/draft-head/strata-en40k-q4.bdh`) and `tools/draft_vocab.py`.
+- **Done, default on:** W0f GDN rows (L-116, −0.3 … −0.8 ms per round); W10 M3 (records direct + router / shared gate
+  merged), W10 M4 (staging relabel), W11 G2 (merged qkv / z, merged a / b) — L-117: together with M4 −0.85 ms per
+  round; batch base now 37.8 ms per round at 8k / 32.6 at 32k on the gate's text (was ~39.6 before today's batch).
+- **Opt-in (no gain):** W10 M1 compacted phase 1 (`BESPOKE_P1_COMPACT=1`).
+- **Batch 2 running** (`/mnt/barbara/bespoke/sim/b2gate.sh` → `sim/b2gate-1114.log`, build b96e464):
+  G1 regate (ple_conv_v now rounds like ple_conv; L-117 found the pinned version diverged), W0b embedding gather
+  (fingerprint arm `emb0`), W0e HC v3 (identity + KL on 21 cases), W2 MTP pin, W13 depth (gpu-nll deep64k,
+  gpu-mtp-eval --from 1k/8k/32k/57k), M4 long-prompt + Xid, sampled ks.sh A/B ×2: default / lookup (W4) / 40k head (W6).
+- Also built: W12 X1 rule in engine/SPEC.md; W3 calibration logging (`BESPOKE_SPEC_CALIB=file`); W1 4a one-sync pick;
+  `tools/draft_vocab.py` + `strata-en40k-q4.bdh` (Strata's 40.5k `draft_vocab_en.bin`).
 
 ## 7. Concrete next plans (in order)
 
@@ -151,13 +145,13 @@ Status of the D.S queue (all exact; each behind an env switch with the old path 
 
 ## 9. Machine state right now
 
-- **VENE:** GPU in use by the batch gate (`sim/b1gate.sh`, kd.sh greedy runs, one engine at a time); shell / core
-  stopped; Strata inactive.
+- **VENE:** GPU in use by batch 2 (`sim/b2gate.sh`; kd.sh / gpu-forward / ks.sh through the shell, one engine at a
+  time); Strata inactive.
   Untracked, not ours: `bespoke-infer/configs/shell-vene-a8.toml`, `docs/bw1-p1.jsonl`, `target-ab/`;
   `scratch/harness-untracked-1114/` holds the pre-commit copies of the harness docs (identical to 764eb71).
-  Installed binaries: f93eab9 (built 2026-11-14 for the batch gate; later commits are docs / defaults).
+  Installed binaries: b96e464.
 - Scripts: `/mnt/barbara/bespoke/sim/` (kd.sh greedy fingerprints + ms/round, arms may set `NGRAM=dir`; ks.sh sampled
   through the shell; q4.sh KL all cases; q8g.sh q8 gates).
 - **cherry:** nothing running.
 
-_Last updated: 2026-11-14 late (GPU released; W0f done; batch gate G1 / M1 / M3 / G2 / M4 running)._
+_Last updated: 2026-11-14 night (b1 applied: W0f / M3 / M4 / G2 on, M1 opt-in; batch 2 running)._
