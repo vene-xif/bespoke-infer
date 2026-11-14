@@ -1432,6 +1432,7 @@ impl<'a> Engine<'a> {
         Ok((mixed, inj))
     }
 
+    /// Rejected (L-118: different numerics and +1 ms per round); kept opt-in for the ledger.
     pub(crate) fn hc_v3_on() -> bool {
         static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *V.get_or_init(|| std::env::var("BESPOKE_HC_V3").as_deref() == Ok("1"))
@@ -3479,11 +3480,11 @@ impl<'a> Engine<'a> {
         Ok(())
     }
 
-    /// Verify without recurrent-state writes + one commit kernel (D.S.W11 G1; needs BESPOKE_GDN_ROWS=1). Opt-in
-    /// (BESPOKE_GDN_COMMIT=1) until gated.
+    /// Verify without recurrent-state writes + one commit kernel (D.S.W11 G1; needs the GDN rows family). Default on
+    /// since its gate (L-118: fingerprints identical, −0.8 … −1.4 ms per round); BESPOKE_GDN_COMMIT=0: snapshot + replay.
     pub(crate) fn gdn_commit_on() -> bool {
         static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *V.get_or_init(|| Self::gdn_rows_on() && std::env::var("BESPOKE_GDN_COMMIT").as_deref() == Ok("1"))
+        *V.get_or_init(|| Self::gdn_rows_on() && std::env::var("BESPOKE_GDN_COMMIT").as_deref() != Ok("0"))
     }
 
     /// `gdn_core` for `t` rows in two launches (conv4_rows, gdn_rows; bit-identical to `t` gdn_core calls): qkv [t][ch],

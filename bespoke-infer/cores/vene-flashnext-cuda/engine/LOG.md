@@ -1757,3 +1757,17 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   comparable); +G2 ab 39.00 39.06 / 33.60 33.73 vs G1 39.00 39.12 / 33.69 33.73 (neutral); +G2 qz 38.65 38.71 / 33.38
   33.47 (−0.3); +M4 relabel + M3.2 merged router 37.79 37.84 / 32.62 32.66 (**−0.85**). M4 / M3.2 / G2 default on;
   M4's long-prompt chunk-borrowing / Xid check in b2.
+
+## L-118 · Batch gate b2 (greedy part): G1 exact and kept, W0b kept, HC v3 and MTP pin rejected
+- sim/b2gate.sh, build b96e464 (b1 defaults: GDN rows, M3, M4, G2), kd.sh greedy ×2.
+- def 37.79 / 38.42 (8k), 38.43 / 38.49 (32k) ms per round; fingerprints 6dcb66aa… / 70a67ea9…, 384/384 everywhere.
+- **W11 G1 (GDN commit), after ple_conv_v was made to round like ple_conv:** fingerprints identical, plain == spec;
+  36.98 / 36.98 and 37.05 / 37.10 → −0.8 … −1.4 ms per round. Default on (BESPOKE_GDN_COMMIT=0 off). The 113 MB snapshot
+  buffer is no longer allocated.
+- **W0b (device embedding gather):** identical fingerprints; off-arm 38.42 / 38.53, 38.38 / 38.49 → neutral to −0.3.
+  Kept (exact; enables device-side draft chains).
+- **W0e HC v3 (split-K down + 4-stream up-mix):** different text (expected: new summation order), plain == spec, but
+  39.07 / 39.13, 39.35 / 39.30 → +1 ms per round. Rejected (opt-in BESPOKE_HC_V3=1 for the ledger). The last-block
+  reduce and the 16-float4 activation arrays cost more than the L2 re-reads they save on this card.
+- **W2 MTP experts pinned (BESPOKE_MTP_PIN=1):** identical text, 39.19 / 39.30, 39.25 / 39.25 → +1 ms per round: the
+  512 pinned MTP experts take ~1 GB of cache from the main layers. Rejected.

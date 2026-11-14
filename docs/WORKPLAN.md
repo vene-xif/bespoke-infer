@@ -433,7 +433,7 @@ drops. Biggest win first (expected ms per output token at 8k; all exact):
     and reader (`crates/model/src/ngram_pack.rs`) written and tested (2M real rows bit-exact, 76.2 % size → 102 →
     ~78 GB). To do: wire `PackedTable` into `NgramTable` (row / rows / prefetch / warm), run the full pass in a quiet
     window (no benchmark: it competes for the NVMe), gate on identical rows + fingerprints + sampled ms per token.
-  - [ ] W0b **Embedding table pinned + GPU-mapped** (bf16 ~1.27 GB host RAM, no VRAM): a gather kernel reads the
+  - [x] (L-118: exact, neutral to −0.3 ms per round, default on) W0b **Embedding table pinned + GPU-mapped** (bf16 ~1.27 GB host RAM, no VRAM): a gather kernel reads the
     token's row on the device (bf16 → f32 exact, same values as `ck.row_f32`) from a device-side token id. Removes the
     host from token → embedding for the step, the verify rows and every MTP draft; prerequisite for the device-side
     draft chain (W1 4b) and a device-side round. Gate: fingerprints identical.
@@ -447,7 +447,7 @@ drops. Biggest win first (expected ms per output token at 8k; all exact):
     `ple.key_proj` / `value_proj` (65 MB), `linear_attn.in_proj_a/b` (18 MB), `shared_expert_gate` — all verified
     bf16-exact with 5-bit group spread; the W0c packer and `load_w8` decode cover them (check each consumer kernel
     loads through `load_w8`, else add the branch / decode-to-scratch there). ≈ −17 % of ~0.21 GB per forward.
-  - [~] (built 2026-11-14, opt-in BESPOKE_HC_V3=1: split-K down with last-block reduce + 4-stream up-mix, one family for every T; KL + identity + ms gate pending) W0e **HC verify-row kernels at single-row cost** (docs/quant-study/04-hc-rows-kernels.md): `hc_down_inj_rows`
+  - [-] (L-118: rejected — new numerics and +1 ms per round; opt-in BESPOKE_HC_V3=1) W0e **HC verify-row kernels at single-row cost** (docs/quant-study/04-hc-rows-kernels.md): `hc_down_inj_rows`
     is L2-bound on activation re-reads (324 blocks × T × 40 KB), `hc_up_mix_rows` latency-bound (streams in sequence);
     rows × split-K tiles with a deterministic last-block reduce, and 4-streams-parallel warps with the activation in
     shared memory; one kernel family for every T (keeps plain-vs-speculative identity; KL-gated vs today). Harness +
@@ -458,7 +458,7 @@ drops. Biggest win first (expected ms per output token at 8k; all exact):
     (drops the in-graph snapshot and the restore copies).
 - [~] (done 2026-11-14: host-gap measurement and parallel n-gram rows, deferred cache update, greedy-draft option, lean draft host path — L-113; open: 4b graph chain) D.S.W1 Cut the per-round fixed cost: host-gap measurement (BESPOKE_HOST_TIME), greedy drafts for sampled
   requests, lean draft chain (4a), graph chain with conditional nodes (4b). −0.6 … −1.2.
-- [ ] D.S.W2 MTP-layer experts resident in VRAM (Strata parity). −0.2 … −0.5.
+- [-] (L-118: BESPOKE_MTP_PIN=1 +1 ms per round — the pinned experts take cache from the main layers; rejected) D.S.W2 MTP-layer experts resident in VRAM (Strata parity). −0.2 … −0.5.
 - [~] (calibration logging BESPOKE_SPEC_CALIB built; data + rule pending) D.S.W3 Cost-model window rule (cumulative Π p ≥ (c_row + c_draft) / ms per token), after a calibration check.
   −0.3 … −0.8.
 - [ ] D.S.W4 Prompt-lookup on (Strata parity) — A/B on W1–W5.
@@ -494,7 +494,7 @@ W10 M1b / M5 conditional. Together ≈ −3.5 … −5 ms per round (≈ −1.4 
     ≥ 2 points of the gap and ≥ 0.5 ms per round predicted.
 - [ ] D.S.W11 **GDN state in the verify round** (docs/engine-review/02-gdn-state.md). Today ≈ 2.0 ms per round of state
   work (gdn_step 1.2, snapshot / restore 0.4, conv and row copies 0.4). Supersedes D.S.W5 and W0f's "Next".
-  - [~] (L-117: not exact — ple_conv_v rounding; fixed, regating in b2; opt-in BESPOKE_GDN_COMMIT=1) G1 Verify without state writes + one commit kernel for all 36 layers: `conv4_rows_v` / `gdn_rows_v` keep the
+  - [x] (L-118: exact after the ple_conv_v fix, −0.8 … −1.4 ms per round, default on) G1 Verify without state writes + one commit kernel for all 36 layers: `conv4_rows_v` / `gdn_rows_v` keep the
     state, save per row decay / normalised key / delta / raw qkv rows (~21 MB); `gdn_commit(keep)` replays the kept
     rows element by element with the same two pinned operations (bit-identical state); conv state and PLE history
     shifted from the stored rows; always launched by `spec_rollback` (also keep == t); `gdn_pending` guard on
