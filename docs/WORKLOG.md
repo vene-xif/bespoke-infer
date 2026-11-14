@@ -1271,3 +1271,14 @@ Entry template:
 - Kernels: radix-select top-k for the QSA indexer; conv1d fused into the GDN step (+ gated norm); smaller draft vocab
   (FR-Spec / VocabTrim ~32k vs our 106k) with fused GEMV + argmax (draft head 0.9 ms vs Strata 0.07 per round).
   Discarded: FlashMLA-on-3090 claims (Hopper-only).
+
+## D · GEMV recipe round (L-109 / L-110) · 2026-11-14
+- Followed docs/recipe/KERNEL-TUNING.md on the decode GEMVs: load-pattern probes (layout not the limit), bracket split
+  (x loads, prefetch depth), ncu (v11 issue-bound at base clock, 64 registers / 8 blocks), SASS count (~88 instructions
+  per k-tile: ~35 address math, ~45 decode). Rejected: gemv13 (cp.async, address math), gemv14 (x in smem), launch-bound
+  forcing (spills), split-K for gate+up, layout repack.
+- Kept: batch_gemv15 (running pointers + __ldg) for the expert gate+up shape, batch_gemv16 (cp.async ring 2 + window
+  words from smem) elsewhere; bit-identical. Harness: gate+up T=3 97 → 70 µs, down 52 → 42, lm_head 905 → 727. End to
+  end: plain +3.5–5 %, speculative -1 to -3.5 % ms per round, fingerprints identical.
+- Recipe gained a pitfalls list (interleaved timing, register cliffs, ncu base clocks, count SASS, per-shape choice).
+- Next: rotations as one warp per 128-chunk (built, A/B running), then attention / QSA, draft head, GDN.

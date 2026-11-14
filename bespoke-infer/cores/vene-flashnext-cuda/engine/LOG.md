@@ -1688,3 +1688,6 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   | shared expert / k_proj / fc_embedding | 1 / 3 | 5.2–10.9 | 4.5–9.0 |
 
 - Selection `gemv_k`: count > 1 && k >= 4n → batch_gemv15, else batch_gemv16. BESPOKE_GEMV_V11=1 restores v11.
+- **End to end (kd.sh, greedy, interleaved x2, serving config):** fingerprints identical (8k 37261ee9…, 32k
+  897d5e55…). Plain decode 57.9 / 56.2 → 59.9 / 59.4 t/s (8k), 51.8 / 51.1 → 53.7 / 53.5 (32k); speculative ms per
+  round 35.98 / 37.10 → 35.55 / 35.79 (8k), 37.68 / 38.11 → 37.15 / 37.33 (32k). Kept (default).
