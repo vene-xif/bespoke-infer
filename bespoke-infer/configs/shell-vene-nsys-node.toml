@@ -14,7 +14,7 @@ name = "qwen3.8-flash-next"
 command = ["/usr/local/bin/nsys", "launch", "--session-new=bespoke", "--trace=cuda,nvtx,osrt", "--cuda-graph-trace=node", "--wait=all",
            "/mnt/chonker/projects/bespoke/target/release/vene-flashnext-cuda", "serve",
            "--model", "/mnt/barbara/bespoke/models/Qwen3.8-Flash-Next-exl3-3.18bpw_h6_ng8",
-           "--ngram", "/mnt/barbara/bespoke/models/flash-next-ngram-bf16",
+           "--ngram", "/mnt/barbara/bespoke/models/flash-next-ngram-pk12",
            "--addr", "127.0.0.1:{port}", "--name", "{name}", "--ctx", "262144"]
 port = 8096
 # The 51 GB pinned expert store takes minutes to load.

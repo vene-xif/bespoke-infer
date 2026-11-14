@@ -8,7 +8,7 @@ B=/mnt/chonker/projects/bespoke/target/release/bespoke
 G=/mnt/chonker/projects/bespoke/target/release/vene-flashnext-cuda
 OUT=$D/runs/$NAME
 mkdir -p $OUT
-$G gpu-forward --model ${MODEL:-/mnt/barbara/bespoke/models/Qwen3.8-Flash-Next-exl3-3.18bpw_h6_ng8} --ngram $D/models/flash-next-ngram-bf16 \
+$G gpu-forward --model ${MODEL:-/mnt/barbara/bespoke/models/Qwen3.8-Flash-Next-exl3-3.18bpw_h6_ng8} --ngram $D/models/flash-next-ngram-pk12 \
   --inputs $D/refs/flash-next/corpus/all-cases.json --cases $CASES --out $OUT/logits ${EXTRA:-} 2>&1 | tee $OUT/forward.log
 echo "== vs BF16 references"
 $B eval kl --reference $D/refs/flash-next/reference --candidate $OUT/logits --inputs $D/refs/flash-next/corpus/all-cases.json \
