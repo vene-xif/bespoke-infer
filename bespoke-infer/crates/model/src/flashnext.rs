@@ -160,20 +160,24 @@ impl NgramTable {
         let (ahead, dim) = (self.ahead.clone(), self.row_dim);
         let sparse_hit: Vec<bool> = ids.iter().map(|r| self.sparse.contains_key(r)).collect();
         std::thread::spawn(move || {
-            for (id, sp) in ids.into_iter().zip(sparse_hit) {
-                if sp || ahead.lock().unwrap().contains_key(&id) {
-                    continue;
-                }
-                let mut b = vec![0u8; dim * 2];
-                if file.read_exact_at(&mut b, id * (dim as u64) * 2).is_ok() {
-                    let v: Vec<f32> = b.chunks_exact(2).map(|c| bf16::from_le_bytes([c[0], c[1]]).to_f32()).collect();
-                    let mut a = ahead.lock().unwrap();
-                    if a.len() > 4096 {
-                        a.clear();
-                    }
-                    a.insert(id, v);
-                }
+            // The ids in parallel: an NVMe serves concurrent reads at about the latency of one (D.S W1.1).
+            let todo: Vec<u64> = {
+                let a = ahead.lock().unwrap();
+                ids.into_iter().zip(sparse_hit).filter(|(id, sp)| !sp && !a.contains_key(id)).map(|(id, _)| id).collect()
+            };
+            let got: Vec<(u64, Vec<f32>)> = todo
+                .into_par_iter()
+                .filter_map(|id| {
+                    let mut b = vec![0u8; dim * 2];
+                    file.read_exact_at(&mut b, id * (dim as u64) * 2).ok()?;
+                    Some((id, b.chunks_exact(2).map(|c| bf16::from_le_bytes([c[0], c[1]]).to_f32()).collect()))
+                })
+                .collect();
+            let mut a = ahead.lock().unwrap();
+            if a.len() > 4096 {
+                a.clear();
             }
+            a.extend(got);
         });
     }
 
@@ -198,6 +202,23 @@ impl NgramTable {
                 }
             });
         })
+    }
+
+    /// `row` of every id, the reads not already in memory issued in parallel (same bytes as `row` one by one).
+    pub fn rows(&self, ids: &[u64]) -> Result<Vec<Vec<f32>>> {
+        let mut out: Vec<Option<Vec<f32>>> = Vec::with_capacity(ids.len());
+        {
+            let mut a = self.ahead.lock().unwrap();
+            for r in ids {
+                out.push(self.sparse.get(r).cloned().or_else(|| a.remove(r)));
+            }
+        }
+        let miss: Vec<usize> = (0..ids.len()).filter(|&i| out[i].is_none()).collect();
+        let got: Vec<Result<Vec<f32>>> = miss.par_iter().map(|&i| self.row(ids[i])).collect();
+        for (i, v) in miss.into_iter().zip(got) {
+            out[i] = Some(v?);
+        }
+        Ok(out.into_iter().map(|v| v.unwrap()).collect())
     }
 
     pub fn row(&self, r: u64) -> Result<Vec<f32>> {

@@ -822,17 +822,20 @@ impl<'a> Engine<'a> {
         let ratio = c.indexer_compress_ratio;
         let hz0 = std::time::Instant::now();
         let mut t_emb = std::time::Duration::ZERO;
-        let mut t_ng = std::time::Duration::ZERO;
+        // Every row's n-gram rows in one parallel batch (D.S W1.1: sequential reads were ~1.1 ms per verify).
+        let tn = std::time::Instant::now();
+        let all_ids: Vec<u64> = ngram_ids.iter().flatten().copied().collect();
+        let mut ng_rows = self.ngram.rows(&all_ids)?.into_iter();
+        let t_ng = tn.elapsed();
         for (r, &tok) in tokens.iter().enumerate() {
             let ta = std::time::Instant::now();
             let emb = self.ck.row_f32(&format!("{P}.embed_tokens.weight"), tok as usize)?;
             let tb = std::time::Instant::now();
             let mut ng = Vec::with_capacity(c.ple_embed_dim);
-            for &id in &ngram_ids[r] {
-                ng.extend(self.ngram.row(id)?);
+            for _ in &ngram_ids[r] {
+                ng.extend(ng_rows.next().unwrap());
             }
             t_emb += tb - ta;
-            t_ng += tb.elapsed();
             let n_vis = p0 + r + 1;
             let dense = n_vis <= c.indexer_budget;
             let nb = n_vis / ratio;
