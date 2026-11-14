@@ -24,6 +24,10 @@ BIAS = {"248044": -100, "248046": -100}
 def post(url, msgs, n):
     body = {"model": "m", "messages": msgs, "max_tokens": n, "reasoning_effort": "none", "stream": False,
             "logit_bias": BIAS, **SAMPLING}
+    # PROF_SEED: fixed sampling seed, so arms of an A/B generate the same text (exact speculative sampling with a
+    # counter-based RNG: the window rule / kernels do not change the tokens) and per-token times compare directly.
+    if os.environ.get("PROF_SEED"):
+        body["seed"] = int(os.environ["PROF_SEED"])
     req = urllib.request.Request(url + "/v1/chat/completions", data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json"})
     t0 = time.monotonic()
