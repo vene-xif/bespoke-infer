@@ -10,8 +10,9 @@ Entry format: **mechanism** · **verdict** (machine / model, LOG ids) · **when 
 Verdict words: ADOPTED (default on) · CONFIG (on in a machine's serving config) · OPT-IN (kept behind a switch,
 not default) · REJECTED (measured, not kept; *reopen if* in the LOG) · OPEN (built, not yet gated).
 
-So far every entry was measured on VENE (RTX 3090, PCIe 4.0, 24 GB) with Qwen3.8 Flash Next (EXL3, 3.18 / 3.68 bpw;
-`cores/vene-flashnext-cuda`, LOG ids `L-nnn` = `engine/LOG.md`). cherry / aux1 (Vulkan) entries come with Phase C / S.
+Unless a file says otherwise, entries were measured on VENE (RTX 3090, PCIe 4.0, 24 GB) with Qwen3.8 Flash Next
+(EXL3, 3.18 / 3.68 bpw; `cores/vene-flashnext-cuda`, LOG ids `L-nnn` = its `engine/LOG.md`). cherry / aux1 (Vulkan,
+Sage A1.5) are in vulkan-amd.md.
 
 | Area | File |
 |---|---|
@@ -21,4 +22,6 @@ So far every entry was measured on VENE (RTX 3090, PCIe 4.0, 24 GB) with Qwen3.8
 | KV cache, KV streaming, QSA sparse attention | [kv-and-attention.md](kv-and-attention.md) |
 | Model-specific layers: GDN, hyper-connections, PLE / n-gram tables | [model-layers.md](model-layers.md) |
 | Serving: graphs, host gaps, prompt cache, checkpoints | [serving.md](serving.md) |
+| Quantization: EXL3 quant choice, CPU-tier encoding | [quantization.md](quantization.md) |
+| Vulkan engine on AMD (cherry, aux1) | [vulkan-amd.md](vulkan-amd.md) |
 | Measurement method (how not to fool yourself) | [methodology.md](methodology.md) |

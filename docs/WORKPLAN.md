@@ -642,7 +642,7 @@ Not started; to be sequenced against Phases 2–3 (speed stays first order). Ste
 - [ ] **P.2 Bespoke web UI with Strata parity**, served by Bespoke itself, working with any engine: chat (thinking,
   tools, markdown/code/math), agent with approvals, monitor (speed, cache, VRAM), model/engine management, settings.
   (The Strata app bridge was removed 2026-11-14; Bespoke's own UI is the only front end.)
-- [~] (seeded 2026-11-14: docs/kb/ index + 7 area files from cuda LOG L-001…L-125 and serve LOG; next: cpu / quant / exl3 / vulkan crate LOGs and the research roundups; each new verdict updates its entry) **P.3 Knowledge base** (`docs/kb/`): one entry per technique — mechanism, when it pays, measured results per
+- [~] (seeded 2026-11-14: docs/kb/ index + 9 area files from the cuda, serve, cpu, quant, exl3 and vulkan LOGs; next: the research roundups; each new verdict updates its entry) **P.3 Knowledge base** (`docs/kb/`): one entry per technique — mechanism, when it pays, measured results per
   machine/model, pitfalls, implementation pointers (crate/module, reusable or not). Seed it from the module LOGs
   (cuda L-001…, serve, cpu, quant) and the research roundups; every future LOG verdict adds or updates an entry.
 - [ ] **P.4 Reusable building blocks:** move what generalizes out of engine crates into shared crates (sampler,
