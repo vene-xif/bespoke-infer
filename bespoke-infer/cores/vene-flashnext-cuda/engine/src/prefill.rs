@@ -233,6 +233,9 @@ impl<'a> Engine<'a> {
         if t <= 8 && std::env::var("BESPOKE_SMALL_T").as_deref() != Ok("0") {
             return self.lin_rows(name, x, t);
         }
+        if let Some(g) = self.gg_lin.get(name) {
+            return self.gg_rows_gemm(name, g, x, t);
+        }
         let pk = self.prefill_k.clone().expect("prefill kernels");
         let s = self.gpu.stream.clone();
         let lin: &Exl3Dev = self.exl3.get(name).ok_or_else(|| anyhow!("exl3 {name} not loaded"))?;
@@ -281,9 +284,40 @@ impl<'a> Engine<'a> {
         if t <= 8 && std::env::var("BESPOKE_SMALL_T").as_deref() != Ok("0") {
             return self.gemv_t(name, x, t);
         }
+        self.dense_rows_w(name, dget(&self.dense, name)?, x, t)
+    }
+
+    /// Phase G: a GGUF linear over t > 8 rows (prefill): the weight dequantized to an f16 scratch, then the dense GEMM
+    /// (input permuted first when the tensor asks for it).
+    pub(crate) fn gg_rows_gemm(&self, name: &str, g: &crate::gguf::GgTensor, x: &CudaSlice<f32>, t: usize) -> Result<CudaSlice<f32>> {
+        let s = self.gpu.stream.clone();
+        let k = self.gg_k.as_ref().ok_or_else(|| anyhow!("GGUF kernels not loaded"))?;
+        let mut w = tmp::<u16>(&s, g.n * g.k)?;
+        {
+            let (rb, ki) = (g.row_bytes as i64, g.k as i32);
+            let mut b = s.launch_builder(&k.deq_f16[&g.ty]);
+            b.arg(&g.data).arg(&rb).arg(&ki).arg(&mut w);
+            unsafe { b.launch(LaunchConfig { grid_dim: (g.n as u32, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 })? };
+        }
+        let xp = match &g.in_perm {
+            Some(p) => {
+                let mut xp = tmp::<f32>(&s, t * g.k)?;
+                let (ni, ti) = (g.k as i32, t as i32);
+                let mut b = s.launch_builder(&k.perm);
+                b.arg(x).arg(p).arg(&ni).arg(&ti).arg(&mut xp);
+                unsafe { b.launch(LaunchConfig { grid_dim: ((t * g.k).div_ceil(256) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })? };
+                Some(xp)
+            }
+            None => None,
+        };
+        let d = crate::flashnext::Dense { data: w, wtype: 0, shape: vec![g.n, g.k] };
+        self.dense_rows_w(name, &d, xp.as_ref().unwrap_or(x), t)
+    }
+
+    /// dense_rows with the weight given (name for messages only).
+    fn dense_rows_w(&self, name: &str, w0: &crate::flashnext::Dense, x: &CudaSlice<f32>, t: usize) -> Result<CudaSlice<f32>> {
         let pk = self.prefill_k.clone().expect("prefill kernels");
         let s = self.gpu.stream.clone();
-        let w0 = dget(&self.dense, name)?;
         // Packed weights (wtype 5, W0c / W0d) decoded to an f16 scratch for the GEMMs (same values).
         let wd = if w0.wtype == 5 { Some(self.w5_f16(w0)?) } else { None };
         let w = wd.as_ref().unwrap_or(w0);
@@ -2027,6 +2061,9 @@ impl<'a> Engine<'a> {
     }
 
     fn moe_rows(&mut self, l: usize, x: &CudaSlice<f32>, t: usize) -> Result<CudaSlice<f32>> {
+        if self.store.gg_layers.get(l).is_some_and(|g| g.is_some()) {
+            return self.moe_rows_gg(l, x, t);
+        }
         let pk = self.prefill_k.clone().expect("prefill kernels");
         let c = self.cfg.clone();
         let p = format!("{P}.layers.{l}.mlp");
@@ -2452,6 +2489,111 @@ impl<'a> Engine<'a> {
 }
 
 impl Engine<'_> {
+    /// Phase G: the prefill MoE of a GGUF layer over t rows. Per used expert (ascending id): its gate + up and down
+    /// weights dequantized to f16 scratch (from its cache slot, this layer's prefill pool, or the pinned store), its rows
+    /// gathered, one dense GEMM over [gate; up], swiglu, the down GEMM, a weighted scatter-add (a token is in at most one
+    /// row per expert; experts in order: deterministic, independent of the cache); then the shared expert.
+    fn moe_rows_gg(&mut self, l: usize, x: &CudaSlice<f32>, t: usize) -> Result<CudaSlice<f32>> {
+        let pk = self.prefill_k.clone().expect("prefill kernels");
+        let c = self.cfg.clone();
+        let p = format!("{P}.layers.{l}.mlp");
+        let s = self.gpu.stream.clone();
+        let (h, inter, nr, ne) = (c.hidden_size, c.moe_intermediate_size, c.num_experts_per_tok, c.num_experts);
+        let gl = self.store.gg_layers[l].unwrap();
+        let logits = self.dense_rows(&format!("{p}.gate.weight"), x, t)?;
+        let mut idx = tmp::<i32>(&s, t * nr)?;
+        let mut wts = tmp::<f32>(&s, t * nr)?;
+        let (n, k) = (ne as i32, nr as i32);
+        {
+            let mut b = s.launch_builder(&pk.route);
+            b.arg(&logits).arg(&n).arg(&k).arg(&mut idx).arg(&mut wts);
+            unsafe { b.launch(g2(t, 1, 512, 0))? };
+        }
+        let idx_h = s.clone_dtoh(&idx)?;
+        let mut by_e: Vec<Vec<(i32, i32)>> = vec![vec![]; ne];
+        for (i, &e) in idx_h.iter().enumerate() {
+            by_e[e as usize].push(((i / nr) as i32, i as i32));
+        }
+        let used: Vec<usize> = (0..ne).filter(|&e| !by_e[e].is_empty()).collect();
+        // All experts' row lists in one upload: rows then weight indices, expert by expert.
+        let mut rows_all: Vec<i32> = vec![];
+        let mut widx_all: Vec<i32> = vec![];
+        let mut span = vec![(0usize, 0usize); ne];
+        for &e in &used {
+            span[e] = (rows_all.len(), by_e[e].len());
+            rows_all.extend(by_e[e].iter().map(|r| r.0));
+            widx_all.extend(by_e[e].iter().map(|r| r.1));
+        }
+        let rows_d = s.clone_htod(&rows_all)?;
+        let widx_d = s.clone_htod(&widx_all)?;
+        let pool = self.pf_pool.take();
+        if let Some(pl) = &pool {
+            s.wait(&pl.2)?;
+        }
+        let mut out = s.alloc_zeros::<f32>(t * h)?;
+        let k = self.gg_k.as_ref().unwrap();
+        let (hi, ii) = (h as i32, inter as i32);
+        for &e in &used {
+            let key = l * ne + e;
+            let base: u64 = if self.resid_host[key] >= 0 {
+                self.cache.slot_host[self.resid_host[key] as usize]
+            } else if let Some(a) = pool.as_ref().and_then(|pl| pl.1.get(&e)) {
+                *a as u64
+            } else {
+                self.store.dev + self.store.ranges[l][e].0 as u64
+            };
+            let mut wgu = tmp::<u16>(&s, 2 * inter * h)?;
+            let mut wd = tmp::<u16>(&s, h * inter)?;
+            {
+                let rb = gl.gu_row_bytes as i64;
+                let mut b = s.launch_builder(&k.deq_f16[&gl.ty_gu]);
+                b.arg(&base).arg(&rb).arg(&hi).arg(&mut wgu);
+                unsafe { b.launch(g2(2 * inter, 1, 128, 0))? };
+                let (db, rb) = (base + 2 * gl.gate_bytes as u64, gl.dn_row_bytes as i64);
+                let mut b = s.launch_builder(&k.deq_f16[&gl.ty_dn]);
+                b.arg(&db).arg(&rb).arg(&ii).arg(&mut wd);
+                unsafe { b.launch(g2(h, 1, 128, 0))? };
+            }
+            let (o, ne_rows) = span[e];
+            let rows = rows_d.slice(o..o + ne_rows);
+            let widx = widx_d.slice(o..o + ne_rows);
+            let mut xe = tmp::<f32>(&s, ne_rows * h)?;
+            let nri = ne_rows as i32;
+            {
+                let mut b = s.launch_builder(&k.gather_rows);
+                b.arg(x).arg(&rows).arg(&nri).arg(&hi).arg(&mut xe);
+                unsafe { b.launch(flat(ne_rows * h))? };
+            }
+            let dgu = crate::flashnext::Dense { data: wgu, wtype: 0, shape: vec![2 * inter, h] };
+            let gu = self.dense_rows_w("gguf expert gate+up", &dgu, &xe, ne_rows)?;
+            let mut act = tmp::<f32>(&s, ne_rows * inter)?;
+            {
+                let mut b = s.launch_builder(&k.swiglu_gu);
+                b.arg(&gu).arg(&nri).arg(&ii).arg(&mut act);
+                unsafe { b.launch(flat(ne_rows * inter))? };
+            }
+            let dd = crate::flashnext::Dense { data: wd, wtype: 0, shape: vec![h, inter] };
+            let ye = self.dense_rows_w("gguf expert down", &dd, &act, ne_rows)?;
+            {
+                let mut b = s.launch_builder(&k.scatter_add);
+                b.arg(&ye).arg(&rows).arg(&widx).arg(&wts).arg(&nri).arg(&hi).arg(&mut out);
+                unsafe { b.launch(flat(ne_rows * h))? };
+            }
+        }
+        // The next layer's pool copies must not overwrite what this layer read.
+        let tail = s.record_event(None)?;
+        self.copy.wait(&tail)?;
+        drop(pool);
+        let (ysh, glg) = self.shared_rows(&p, x, t)?;
+        {
+            let ti = t as i32;
+            let mut b = s.launch_builder(&pk.add_shared);
+            b.arg(&ysh).arg(&glg).arg(&mut out).arg(&hi).arg(&ti);
+            unsafe { b.launch(flat(t * h))? };
+        }
+        Ok(out)
+    }
+
     /// The shared expert's output and its gate logits over `t` rows of layer prefix `p` (`…mlp`).
     fn shared_rows(&mut self, p: &str, x: &CudaSlice<f32>, t: usize) -> Result<(CudaSlice<f32>, CudaSlice<f32>)> {
         let pk = self.prefill_k.clone().expect("prefill kernels");

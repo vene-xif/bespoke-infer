@@ -66,10 +66,14 @@ pub struct GgKernels {
     pub gu: HashMap<GgmlType, CudaFunction>,
     pub dn: HashMap<GgmlType, CudaFunction>,
     pub deq: HashMap<GgmlType, CudaFunction>,
+    pub deq_f16: HashMap<GgmlType, CudaFunction>,
     pub emb: HashMap<GgmlType, CudaFunction>,
     pub perm: CudaFunction,
     pub swiglu: CudaFunction,
     pub combine_rows: CudaFunction,
+    pub gather_rows: CudaFunction,
+    pub swiglu_gu: CudaFunction,
+    pub scatter_add: CudaFunction,
 }
 
 impl GgKernels {
@@ -79,10 +83,14 @@ impl GgKernels {
             gu: HashMap::new(),
             dn: HashMap::new(),
             deq: HashMap::new(),
+            deq_f16: HashMap::new(),
             emb: HashMap::new(),
             perm: m.load_function("gg_perm")?,
             swiglu: m.load_function("gg_swiglu")?,
             combine_rows: m.load_function("gg_combine_rows")?,
+            gather_rows: m.load_function("gg_gather_rows")?,
+            swiglu_gu: m.load_function("gg_swiglu_gu")?,
+            scatter_add: m.load_function("gg_scatter_add")?,
         };
         for t in TYPES {
             let s = suffix(t)?;
@@ -90,6 +98,7 @@ impl GgKernels {
             k.gu.insert(t, m.load_function(&format!("gg_moe_gu_{s}"))?);
             k.dn.insert(t, m.load_function(&format!("gg_moe_dn_{s}"))?);
             k.deq.insert(t, m.load_function(&format!("gg_deq_rows_{s}"))?);
+            k.deq_f16.insert(t, m.load_function(&format!("gg_deq_f16_{s}"))?);
             k.emb.insert(t, m.load_function(&format!("gg_emb_{s}"))?);
         }
         Ok(k)
@@ -172,17 +181,20 @@ pub struct GgLoad {
     pub emb: (u64, GgmlType, usize),
 }
 
-/// Load every non-expert tensor of the main model (layers 0 .. num_hidden_layers) from the GGUF.
-pub fn load(g: &Gguf, cfg: &Config, s: &Arc<CudaStream>) -> Result<GgLoad> {
+/// Load every non-expert tensor of the main model (layers 0 .. num_hidden_layers) from the GGUF. `wtype_of(hf)`: the
+/// dtype the EXL3 checkpoint stores that tensor in (0 f16, 1 bf16): the GGUF copy is stored the same way, so every
+/// kernel sees what it sees on the EXL3 path (f32 → f16 rounds like exllamav3's bf16 → f16 conversion did).
+pub fn load(g: &Gguf, cfg: &Config, s: &Arc<CudaStream>, wtype_of: &dyn Fn(&str) -> Option<i32>) -> Result<GgLoad> {
     let mut out = GgLoad { dense: HashMap::new(), lin: HashMap::new(), covers: HashSet::new(), emb: (0, GgmlType::F32, 0) };
     let (nk, nv, hdv, hdk) = (cfg.linear_num_key_heads, cfg.linear_num_value_heads, cfg.linear_value_head_dim, cfg.linear_key_head_dim);
     let nvk = nv / nk;
     // Dense tensor from floats (bf16, shape as the HF tensor).
     let mut dense_f = |out: &mut GgLoad, hf: &str, v: Vec<f32>, shape: Vec<usize>, shift: f32| -> Result<()> {
         let v: Vec<f32> = v.iter().map(|x| x - shift).collect();
-        let w = to_bf16(hf, &v, false)?;
+        let wt = wtype_of(hf).unwrap_or(1);
+        let w = if wt == 0 { v.iter().map(|&x| f16::from_f32(x).to_bits()).collect() } else { to_bf16(hf, &v, false)? };
         ensure!(w.len() == shape.iter().product::<usize>(), "{hf}: {} values for shape {shape:?}", w.len());
-        out.dense.insert(hf.to_owned(), Dense { data: s.clone_htod(&w)?, wtype: 1, shape });
+        out.dense.insert(hf.to_owned(), Dense { data: s.clone_htod(&w)?, wtype: wt, shape });
         out.covers.insert(hf.to_owned());
         Ok(())
     };

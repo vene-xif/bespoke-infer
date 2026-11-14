@@ -2332,7 +2332,12 @@ impl<'a> Engine<'a> {
         let ggl = match crate::gguf::open()? {
             Some(g) => {
                 let t0 = std::time::Instant::now();
-                let l = crate::gguf::load(&g, &cfg, s)?;
+                let wtype_of = |n: &str| ck.tensor(n).ok().and_then(|t| match t.dtype() {
+                    Dtype::F16 => Some(0),
+                    Dtype::BF16 => Some(1),
+                    _ => None,
+                });
+                let l = crate::gguf::load(&g, &cfg, s, &wtype_of)?;
                 eprintln!("gguf: {} linears, {} dense tensors, embedding {:?} ({:.1} s)", l.lin.len(), l.dense.len(), l.emb.1, t0.elapsed().as_secs_f64());
                 Some(l)
             }

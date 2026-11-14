@@ -296,6 +296,16 @@ template <int T> __device__ void moe_dn(const float* __restrict__ hbuf, const in
             for (int j = 0; j < 8; ++j) out[(size_t) blockIdx.x * K + 8 * c + j] = v[j];                                         \
         }                                                                                                                         \
     }                                                                                                                             \
+    extern "C" __global__ void gg_deq_f16_##NAME(const unsigned char* W, long row_bytes, int K, unsigned short* out)              \
+    {                                                                                                                             \
+        const unsigned char* row = W + (size_t) blockIdx.x * row_bytes;                                                         \
+        for (int c = threadIdx.x; c < K / 8; c += blockDim.x)                                                                    \
+        {                                                                                                                         \
+            float v[8];                                                                                                           \
+            deq8<T>(row, 8 * c, v);                                                                                               \
+            for (int j = 0; j < 8; ++j) out[(size_t) blockIdx.x * K + 8 * c + j] = __half_as_ushort(__float2half_rn(v[j]));     \
+        }                                                                                                                         \
+    }                                                                                                                             \
     extern "C" __global__ void gg_emb_##NAME(const unsigned char* table, long row_bytes, const int* prm, int h, int hc,          \
                                              float* out)                                                                          \
     {                                                                                                                             \
@@ -348,4 +358,29 @@ extern "C" __global__ void gg_combine_rows(const float* __restrict__ yd, const f
     float acc = 0.f;
     for (int k = 0; k < nr; ++k) acc += w[r * nr + k] * yd[(size_t) (r * nr + k) * n + c];
     out[i] = acc + 1.f / (1.f + __expf(-sg[r])) * sh[i];
+}
+
+// Prefill MoE (moe_rows_gg): rows of x gathered per expert, swiglu over [gate | up] rows, weighted scatter-add.
+extern "C" __global__ void gg_gather_rows(const float* __restrict__ x, const int* __restrict__ rows, int n, int h, float* __restrict__ out)
+{
+    const long i = (long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long) n * h) return;
+    out[i] = x[(long) rows[i / h] * h + i % h];
+}
+extern "C" __global__ void gg_swiglu_gu(const float* __restrict__ gu, int n, int inter, float* __restrict__ out)
+{
+    const long i = (long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long) n * inter) return;
+    const long r = i / inter, c = i % inter;
+    const float g = gu[r * 2 * inter + c], u = gu[r * 2 * inter + inter + c];
+    out[i] = g / (1.f + __expf(-g)) * u;
+}
+// out[rows[i]][j] += w[widx[i]] · y[i][j]; a token appears at most once per launch (one expert), launches in order.
+extern "C" __global__ void gg_scatter_add(const float* __restrict__ y, const int* __restrict__ rows, const int* __restrict__ widx,
+                                          const float* __restrict__ w, int n, int h, float* __restrict__ out)
+{
+    const long i = (long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long) n * h) return;
+    const long r = i / h;
+    out[(long) rows[r] * h + i % h] += w[widx[r]] * y[i];
 }
