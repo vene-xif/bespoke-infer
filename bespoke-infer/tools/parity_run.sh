@@ -1,7 +1,8 @@
 #!/bin/bash
 # parity_run.sh TAG [strata|bespoke ...] — parity_bench.sh against Strata (the owner's base-model config,
 # backends-ab/gsq-base-bench.json, port 8647, as run_gsq_regime.sh starts it) and/or our shell (port 8095, the default
-# config or BESPOKE_SHELL_CONFIG), one engine at a time. Results: /mnt/barbara/bespoke/parity/<engine>-<TAG>/. WORKPLAN N.1.
+# config or BESPOKE_SHELL_CONFIG), one engine at a time. STRATA_CFG picks another Strata config (D.4 at 256k / int8 KV:
+# /mnt/barbara/bespoke/parity/wrap/strata-plain.json). Results: /mnt/barbara/bespoke/parity/<engine>-<TAG>/. WORKPLAN N.1.
 set -u
 TAG=$1; shift
 R=/mnt/chonker/projects/bespoke; P=/mnt/barbara/bespoke/parity; AB=/mnt/chonker/projects/backends-ab
@@ -14,7 +15,7 @@ for eng in "$@"; do
   gpu_free || exit 1
   case $eng in
     strata)
-      systemd-run --user --unit=ab-parity --collect /bin/sh -c "cd $STRATA && exec $STRATA/.venv/bin/python serve/server.py --engine strata --config $AB/gsq-base-bench.json --port 8647" >/dev/null
+      systemd-run --user --unit=ab-parity --collect /bin/sh -c "cd $STRATA && exec $STRATA/.venv/bin/python serve/server.py --engine strata --config ${STRATA_CFG:-$AB/gsq-base-bench.json} --port 8647" >/dev/null
       for i in $(seq 180); do curl -fsS -m 4 localhost:8647/v1/models >/dev/null 2>&1 && break; sleep 5; done
       echo "[$(date +%T)] strata up, VRAM free $(nvidia-smi --query-gpu=memory.free --format=csv,noheader)"
       bash $R/bespoke-infer/tools/parity_bench.sh http://127.0.0.1:8647 $P/strata-$TAG
