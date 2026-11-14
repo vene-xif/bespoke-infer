@@ -5754,6 +5754,133 @@ extern "C" __global__ void hc_up_mix_rows(const void* __restrict__ w, int wtype,
             if (t < T) mixed[(size_t) t * h + i] = m[t] / hc;
 }
 
+// HC kernels v3 (D.S.W0e, docs/quant-study/04-hc-rows-kernels.md): one family for every T (1..8), so a row's arithmetic
+// never depends on T (plain == speculative); summation order differs from v1 -> KL-gated. BESPOKE_HC_V3=1.
+//
+// Down / inject: grid (ceil(R / HC3_HR), HC3_KS), 256 threads; R = n_down + n_inj weight rows; block (g, ks) covers rows
+// g*HR .. and the ks-th of KS k-chunks; per (row, t) a fixed-order block sum -> part[(ks * T + t) * R + row]; the last
+// block of row group g (counter cnt[g], reset by it) sums the KS partials in ks order and writes SiLU(s / div) / inj.
+#define HC3_HR 2
+#define HC3_KS 5
+extern "C" __global__ void __launch_bounds__(256) hc_down_inj_v3(const void* __restrict__ w_down, const void* __restrict__ w_inj, int wtype,
+                                          const float* __restrict__ x, float* __restrict__ down, float* __restrict__ inj,
+                                          int in, int n_down, int n_inj, float div, int T, float* __restrict__ part, int* __restrict__ cnt)
+{
+    __shared__ float red[HC3_HR][8][8];
+    __shared__ int last;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int R = n_down + n_inj, g = blockIdx.x, ks = blockIdx.y;
+    const int nv = in / 8, chunk = (nv + HC3_KS - 1) / HC3_KS;
+    const int v0 = ks * chunk, v1 = min(nv, v0 + chunk);
+    float acc[HC3_HR][8];
+#pragma unroll
+    for (int hr = 0; hr < HC3_HR; ++hr)
+#pragma unroll
+        for (int t = 0; t < 8; ++t) acc[hr][t] = 0.f;
+    for (int v = v0 + threadIdx.x; v < v1; v += blockDim.x)
+    {
+        float4 xa[8], xb[8];
+#pragma unroll
+        for (int t = 0; t < 8; ++t)
+            if (t < T) { xa[t] = ((const float4*) (x + (size_t) t * in))[2 * v]; xb[t] = ((const float4*) (x + (size_t) t * in))[2 * v + 1]; }
+#pragma unroll
+        for (int hr = 0; hr < HC3_HR; ++hr)
+        {
+            const int row = g * HC3_HR + hr;
+            if (row >= R) break;
+            const bool is_inj = row >= n_down;
+            float wf[8];
+            load_w8(is_inj ? w_inj : w_down, wtype, is_inj ? row - n_down : row, in, is_inj ? n_inj : n_down, v, wf);
+#pragma unroll
+            for (int t = 0; t < 8; ++t)
+            {
+                if (t >= T) break;
+                acc[hr][t] += wf[0] * xa[t].x + wf[1] * xa[t].y + wf[2] * xa[t].z + wf[3] * xa[t].w
+                            + wf[4] * xb[t].x + wf[5] * xb[t].y + wf[6] * xb[t].z + wf[7] * xb[t].w;
+            }
+        }
+    }
+#pragma unroll
+    for (int hr = 0; hr < HC3_HR; ++hr)
+#pragma unroll
+        for (int t = 0; t < 8; ++t)
+        {
+            if (t >= T) break;
+            float a = acc[hr][t];
+            for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffff, a, o);
+            if (lane == 0) red[hr][t][warp] = a;
+        }
+    __syncthreads();
+    if (threadIdx.x < HC3_HR * T)
+    {
+        const int hr = threadIdx.x / T, t = threadIdx.x % T, row = g * HC3_HR + hr;
+        if (row < R)
+        {
+            float s = 0.f;
+            for (int i = 0; i < 8; ++i) s += red[hr][t][i];
+            part[((size_t) ks * T + t) * R + row] = s;
+        }
+    }
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) last = atomicAdd(&cnt[g], 1) == HC3_KS - 1;
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    if (threadIdx.x < HC3_HR * T)
+    {
+        const int hr = threadIdx.x / T, t = threadIdx.x % T, row = g * HC3_HR + hr;
+        if (row < R)
+        {
+            float s = 0.f;
+            for (int k = 0; k < HC3_KS; ++k) s += ((volatile float*) part)[((size_t) k * T + t) * R + row];
+            if (row >= n_down) inj[t * n_inj + row - n_down] = s;
+            else down[t * n_down + row] = silu_(s / div);
+        }
+    }
+    if (threadIdx.x == 0) cnt[g] = 0;
+}
+
+// Up-mix v3: grid ceil(h / 8), 256 threads; the T down rows (in <= 512 floats each) staged in shared memory; warp ->
+// output i; lane l -> stream s = l / 8, sub-lane q = l % 8 striding the in / 8 vectors; 8-lane tree; stream leaders'
+// sigm(acc) * normed summed in stream order (0, 1, 2, 3) by lane 0. hc == 4.
+extern "C" __global__ void __launch_bounds__(256) hc_up_mix_v3(const void* __restrict__ w, int wtype, const float* __restrict__ a,
+                                        const float* __restrict__ normed, float* __restrict__ mixed, int in, int h, int hc, int T)
+{
+    __shared__ __align__(16) float sa[8 * 512];
+    for (int k = threadIdx.x; k < T * in; k += blockDim.x) sa[k] = a[k];
+    __syncthreads();
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int i = blockIdx.x * 8 + warp;
+    if (i >= h) return;
+    const int st = lane >> 3, q = lane & 7, nv = in / 8, out = h * hc, row = st * h + i;
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    for (int v = q; v < nv; v += 8)
+    {
+        float wf[8];
+        load_w8(w, wtype, row, in, out, v, wf);
+#pragma unroll
+        for (int t = 0; t < 8; ++t)
+        {
+            if (t >= T) break;
+            const float4 xa = ((const float4*) (sa + t * in))[2 * v], xb = ((const float4*) (sa + t * in))[2 * v + 1];
+            acc[t] += wf[0] * xa.x + wf[1] * xa.y + wf[2] * xa.z + wf[3] * xa.w + wf[4] * xb.x + wf[5] * xb.y + wf[6] * xb.z + wf[7] * xb.w;
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < 8; ++t)
+    {
+        if (t >= T) break;
+        float v = acc[t];
+        v += __shfl_xor_sync(0xffffffff, v, 4);
+        v += __shfl_xor_sync(0xffffffff, v, 2);
+        v += __shfl_xor_sync(0xffffffff, v, 1);
+        float m = sigm(v) * normed[(size_t) t * out + row];
+        const float m1 = __shfl_sync(0xffffffff, m, 8), m2 = __shfl_sync(0xffffffff, m, 16), m3 = __shfl_sync(0xffffffff, m, 24);
+        if (lane == 0) mixed[(size_t) t * h + i] = (((m + m1) + m2) + m3) / hc;
+    }
+}
+
 // hc_down_inj_rows with HR output rows per block (decode gap D.2): the T x rows are read once per block for HR rows
 // (was: once per row, ~T x 40 KB of L2 traffic per output row). Each row keeps the old thread -> slice assignment,
 // warp tree and warp order (blockDim 256): bit-identical. grid ceil((n_down + n_inj) / HR), 256 threads.

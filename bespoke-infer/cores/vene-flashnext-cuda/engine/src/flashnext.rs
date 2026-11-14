@@ -822,6 +822,8 @@ struct Kernels {
     // KV streaming (Phase K)
     pub(crate) kv_resolve: CudaFunction,
     pub(crate) kv_copy: CudaFunction,
+    pub(crate) hc_down_inj_v3: CudaFunction,
+    pub(crate) hc_up_mix_v3: CudaFunction,
     pub(crate) w5_to_f16: CudaFunction,
     pub(crate) kv_copy_q8: CudaFunction,
     pub(crate) kv_deq_rows: CudaFunction,
@@ -1375,10 +1377,66 @@ impl<'a> Engine<'a> {
     }
 
     /// Fused gated residual over t <= 8 rows (verify): bit-identical per row to `gated_residual_fused`.
+    /// D.S.W0e: HC down / inject + up-mix v3 for `t` rows (1..8) from the normed streams; one kernel family for every T
+    /// (BESPOKE_HC_V3=1 until gated; summation order differs from v1 -> KL gate).
+    pub(crate) fn hc_v3(&self, p: &str, normed: &CudaSlice<f32>, t: usize, combine: bool) -> Result<(CudaSlice<f32>, Option<CudaSlice<f32>>)> {
+        use cudarc::driver::DevicePtr;
+        let (h, hc) = (self.cfg.hidden_size, self.cfg.hc_count);
+        let s = &self.gpu.stream;
+        let wd = self.d(&format!("{p}.input_mix_weight_down.weight"))?;
+        let wu = self.d(&format!("{p}.input_mix_weight_up.weight"))?;
+        let (n_down, inp) = (wd.shape[0], wd.shape[1]);
+        ensure!(hc == 4 && n_down <= 512 && (1..=8).contains(&t), "{p}: HC v3 assumes hc 4, rank <= 512, 1..8 rows");
+        let mut down = tmp::<f32>(s, t * n_down)?;
+        let mut inj = if combine { Some(tmp::<f32>(s, t * hc)?) } else { None };
+        let null = 0u64;
+        let ni = if combine { hc } else { 0 };
+        let rows = n_down + ni;
+        let (hr, ks) = (2usize, 5usize);
+        let groups = rows.div_ceil(hr);
+        let mut part = tmp::<f32>(s, ks * t * rows)?;
+        // Counters: the last 1,024 ints of gemv_cnt (zero; every last block resets its own).
+        let cnt = self.gemv_cnt.device_ptr(s).0 + ((256 * 2048 - 1024) * 4) as u64;
+        ensure!(groups <= 1024, "{p}: HC v3 counter space");
+        {
+            let wi = if combine { Some(self.d(&format!("{p}.block_inject_weight.weight"))?) } else { None };
+            let (ii, nd, nii, div, ti) = (inp as i32, n_down as i32, ni as i32, hc as f32, t as i32);
+            let mut b = s.launch_builder(&self.k.hc_down_inj_v3);
+            b.arg(&wd.data);
+            match wi {
+                Some(wi) => { b.arg(&wi.data); }
+                None => { b.arg(&null); }
+            }
+            b.arg(&wd.wtype).arg(normed).arg(&mut down);
+            match inj.as_mut() {
+                Some(v) => { b.arg(v); }
+                None => { b.arg(&null); }
+            }
+            b.arg(&ii).arg(&nd).arg(&nii).arg(&div).arg(&ti).arg(&mut part).arg(&cnt);
+            unsafe { b.launch(LaunchConfig { grid_dim: (groups as u32, ks as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })? };
+        }
+        let mut mixed = tmp::<f32>(s, t * h)?;
+        {
+            let (ii, hi, hci, ti) = (n_down as i32, h as i32, hc as i32, t as i32);
+            let mut b = s.launch_builder(&self.k.hc_up_mix_v3);
+            b.arg(&wu.data).arg(&wu.wtype).arg(&down).arg(normed).arg(&mut mixed).arg(&ii).arg(&hi).arg(&hci).arg(&ti);
+            unsafe { b.launch(grid(h.div_ceil(8), 256, 0))? };
+        }
+        Ok((mixed, inj))
+    }
+
+    pub(crate) fn hc_v3_on() -> bool {
+        static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *V.get_or_init(|| std::env::var("BESPOKE_HC_V3").as_deref() == Ok("1"))
+    }
+
     pub(crate) fn gated_residual_rows_fused(&self, p: &str, hs: &CudaSlice<f32>, t: usize, combine: bool) -> Result<(CudaSlice<f32>, Option<CudaSlice<f32>>)> {
         let (h, hc) = (self.cfg.hidden_size, self.cfg.hc_count);
         let s = &self.gpu.stream;
         let normed = self.rmsnorm_t(hs, &format!("{p}.hc_norm.weight"), h, hc * t, HC_NORM_THREADS)?;
+        if Self::hc_v3_on() {
+            return self.hc_v3(p, &normed, t, combine);
+        }
         let wd = self.d(&format!("{p}.input_mix_weight_down.weight"))?;
         let wu = self.d(&format!("{p}.input_mix_weight_up.weight"))?;
         let (n_down, inp) = (wd.shape[0], wd.shape[1]);
@@ -2152,6 +2210,8 @@ impl<'a> Engine<'a> {
             attn_prep_r: f("attn_prep_r")?,
             kv_resolve: f("kv_resolve")?,
             kv_copy: f("kv_copy")?,
+            hc_down_inj_v3: f("hc_down_inj_v3")?,
+            hc_up_mix_v3: f("hc_up_mix_v3")?,
             w5_to_f16: f("w5_to_f16")?,
             kv_copy_q8: f("kv_copy_q8")?,
             kv_deq_rows: f("kv_deq_rows")?,
@@ -3108,6 +3168,11 @@ impl<'a> Engine<'a> {
             unsafe { b.launch(grid(hc, HC_NORM_THREADS, 0))? };
         }
         self.mark_ev("hc_norm")?;
+        if Self::hc_v3_on() {
+            let r = self.hc_v3(p, &normed, 1, combine)?;
+            self.mark_ev("hc_up")?;
+            return Ok(r);
+        }
         let wd = self.d(&format!("{p}.input_mix_weight_down.weight"))?;
         let wu = self.d(&format!("{p}.input_mix_weight_up.weight"))?;
         let (n_down, inp) = (wd.shape[0], wd.shape[1]);
