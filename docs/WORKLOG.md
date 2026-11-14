@@ -1282,3 +1282,12 @@ Entry template:
   end: plain +3.5–5 %, speculative -1 to -3.5 % ms per round, fingerprints identical.
 - Recipe gained a pitfalls list (interleaved timing, register cliffs, ncu base clocks, count SASS, per-shape choice).
 - Next: rotations as one warp per 128-chunk (built, A/B running), then attention / QSA, draft head, GDN.
+
+## Quant comparison 3.18 / 3.68 / 5.05 bpw (turboderp, exllamav3 1.6.3) · 2026-11-14
+- KL vs BF16 (decode path, YaRN, 10,815 positions): 0.185 / 0.119 / 0.132 (per-case average 0.112 / 0.083 / 0.075;
+  5.05 best on 8 of 9 cases, worse than 3.68 only on code_4097: 0.270 vs 0.215 — unexplained, long-context case).
+- Decode t/s (spec-eval greedy, 2 runs): plain 8k 59.5 / 54.3 / 44.2, spec 8k 76.0 / 65.8 / 49.3; plain 32k 53.3 /
+  51.7 / 39.6, spec 32k 63.0 / 62.2 / 41.7. Expert-cache hit 8k 92 / 89 / 85 %. 5.05 (79 GiB) is VRAM/PCIe-bound.
+- Reading: 3.68 is the EXL3 sweet spot on VENE (−36 % KL, ~same speed at depth, −9…−14 % at 8k). Script sim/q505.sh.
+- D.S W1.1–W1.3 in progress (cuda LOG L-113): parallel n-gram rows, deferred cache update, greedy drafts option,
+  lean draft host path.
