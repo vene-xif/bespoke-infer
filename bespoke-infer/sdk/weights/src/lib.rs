@@ -1,6 +1,8 @@
 //! HF checkpoint reading for cores: `config.json` (with a `text_config` section when present) and memory-mapped
 //! safetensors shards, converted to the host types cores upload (f16 weights, f32 small vectors).
 
+pub mod gguf;
+
 use anyhow::{anyhow, bail, Context, Result};
 use half::{bf16, f16};
 use memmap2::Mmap;
