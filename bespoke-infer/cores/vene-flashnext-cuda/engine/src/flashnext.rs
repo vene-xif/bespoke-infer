@@ -2584,7 +2584,8 @@ impl<'a> Engine<'a> {
         eprintln!("expert cache: {} slots of {:.2} MiB ({:.1} GiB)", cache.slots(), store.max_expert_bytes as f64 / 1048576.0, (cache.slots() * store.max_expert_bytes) as f64 / (1u64 << 30) as f64);
         let ple_hist = s.alloc_zeros::<f32>(cfg.hc_count * cfg.hidden_size * (cfg.ple_conv_kernel_size - 1) * cfg.ngram_size)?;
         if std::env::var("BESPOKE_GEMV").as_deref() != Ok("3") {
-            let all_mul1 = exl3.values().all(|d| d.cb == 2) && store.descs.iter().flatten().flatten().all(|d| d.cb == 2);
+            let all_mul1 = exl3.values().all(|d| d.cb == 2)
+                && store.descs.iter().zip(&store.gg_layers).filter(|(_, g)| g.is_none()).flat_map(|(d, _)| d.iter().flatten()).all(|d| d.cb == 2);
             ensure!(all_mul1, "the default GEMV (v9) needs mul1-codebook weights everywhere; set BESPOKE_GEMV=3");
         }
         let mut names: Vec<&String> = exl3.keys().collect();
