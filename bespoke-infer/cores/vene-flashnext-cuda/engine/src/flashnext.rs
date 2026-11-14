@@ -6269,7 +6269,8 @@ impl<'a> Engine<'a> {
                 .arg(&li).arg(&nexp);
             unsafe { b.launch(LaunchConfig { grid_dim: (16, nq as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })? };
         }
-        let copied = if overlap { Some(self.copy.record_event(None)?) } else { None };
+        let nostage = std::env::var("BESPOKE_GQ_NOSTAGE").as_deref() == Ok("1");
+        let copied = if overlap && !nostage { Some(self.copy.record_event(None)?) } else { None };
         self.mark("moe_stage")?;
         let (xq, xd) = self.gq_quantize(x, h, t)?;
         let mut hbuf = tmp::<f32>(&s, nq * inter)?;
