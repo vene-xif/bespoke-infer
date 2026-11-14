@@ -458,6 +458,18 @@ drops. Biggest win first (expected ms per output token at 8k; all exact):
 - [ ] D.S.W5 Cheaper rollback (restore less / per-row GDN state ring). −0.3 … −0.5.
 - [ ] D.S.W6 32k draft head (FR-Spec / VocabTrim). ≈ −0.15.
 - [ ] D.S.W7–W9 Drafter-only expert top-k; fused head GEMV + argmax / priority stream; MTP fine-tune (later).
+- [ ] D.S.W10 **MoE glue in the verify round** (engine review 01, secondary session, 2026-11-14; sketch and evidence:
+  docs/engine-review/01-moe-glue.md). All exact. Expected −1.3 … −2.1 ms per round (≈ −0.5 … −0.9 per output token).
+  - [ ] M1 Compacted phase 1: `moe_desc_uniq` stages at most P1_MAX unique misses per layer (BESPOKE_P1_MAX, default 8;
+    the rest take the existing zero-copy phase-0 path) and writes a compact slot map; the five phase-1 kernels get
+    jmap entry points and launch over 2·P1_MAX tables instead of the full grid (today ~6,500 mostly-exiting blocks per
+    rotation). Pre-check: nsys per-kernel `_p1` durations (profiling session). Gate: fingerprints, overflow rate,
+    ms per round. −0.8 … −1.2.
+  - [ ] M3 Tail: route / desc kernels write `route_all` / `rec_all` directly (−4 D2D nodes per layer); shared-expert
+    gate as row 512 of a packed 513-row router (one launch fewer per layer; prefill keeps today's GEMM shapes via views
+    of the f16 scratch). −0.25 … −0.4.
+  - [ ] M2 Routing + descriptor build (u_route_desc ~24 µs per layer): per-kernel nsys first; then `route_topk2` folded
+    into `moe_desc_uniq` and/or its dependent loads batched. −0.2 … −0.5.
 - Not doing: tree drafting; verify-pass expert capping (changes the target's output).
 
 ## Phase 3: quant kit (reusable tool) and tiers

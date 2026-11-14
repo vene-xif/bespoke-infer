@@ -1316,3 +1316,13 @@ Entry template:
   W0e (HC rows kernels).
 - New script sim/q4.sh (Q.4: KL on all 21 reference cases, decode + prefill, per quant). Next: ngram_pack --verify
   (1M random rows) bf16 vs pk12, switch --ngram, then q4.sh 3.18 3.68 5.05, then the W0f GDN rows gate.
+
+## D.S.W10 · Engine review 01: MoE glue (secondary session, plan only) · 2026-11-14
+- Read the current core (cores/vene-flashnext-cuda after P0.2) and checked a MoE analysis against the code and the
+  existing event profiles (`/mnt/barbara/bespoke/sim/misswait/deep32k-blk2-r1.log`, `sim/ph/default.log`; pre-L-110).
+- Findings: phase 1 (staged misses, ~2 experts per layer) costs 1.8–2.0 ms per round vs ~0.6 work-proportional —
+  every phase-1 kernel launches phase 0's full grid and nearly all blocks exit on the phase check; routing +
+  descriptor build 1.1–1.2 ms per round; MoE tail 0.83–0.89 (incl. 4 D2D record copies per layer). An earlier guess
+  that the phase-1 GEMV k-walk (splits = 1) dominates was wrong: ~15 µs per layer, and splits must match phase 0.
+- Plan: WORKPLAN D.S.W10 (M1 compacted phase 1, M3 tail, M2 routing glue), sketch docs/engine-review/01-moe-glue.md.
+  No code changed, nothing run.
