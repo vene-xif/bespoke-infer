@@ -138,6 +138,34 @@ unsafe fn unpack32(ty: u32, row: *const u8, sb: usize) -> (__m256i, f32, f32) {
 #[target_feature(enable = "avx2,fma,f16c")]
 unsafe fn dot_rows(ty: u32, row: *const u8, k: usize, xq: &[*const i8], xd: &[*const f32], acc: &mut [f32]) {
     let nr = xq.len();
+    if nr == 1 {
+        // One row: four accumulators over consecutive sub-blocks (a single FMA chain was latency-bound).
+        let (x0, d0) = (xq[0], xd[0]);
+        let mut c = [_mm256_setzero_ps(); 4];
+        let nsb = k / 32;
+        let mut sb = 0;
+        while sb < nsb {
+            for (j, cj) in c.iter_mut().enumerate() {
+                let b = sb + j;
+                if b >= nsb {
+                    break;
+                }
+                let (w, s0, s1) = unpack32(ty, row, b);
+                let x = _mm256_loadu_si256(x0.add(b * 32) as *const __m256i);
+                let d = crate::dpbusd(_mm256_sign_epi8(w, w), _mm256_sign_epi8(x, w));
+                let dx = *d0.add(b);
+                let f = _mm256_set_ps(s1 * dx, s1 * dx, s1 * dx, s1 * dx, s0 * dx, s0 * dx, s0 * dx, s0 * dx);
+                *cj = _mm256_fmadd_ps(_mm256_cvtepi32_ps(d), f, *cj);
+            }
+            sb += 4;
+        }
+        let v = _mm256_add_ps(_mm256_add_ps(c[0], c[1]), _mm256_add_ps(c[2], c[3]));
+        let s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+        let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+        let s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+        acc[0] += _mm_cvtss_f32(s);
+        return;
+    }
     let mut a = [_mm256_setzero_ps(); 8];
     for sb in 0..k / 32 {
         let (w, s0, s1) = unpack32(ty, row, sb);
