@@ -54,8 +54,8 @@ q8 KV costs no measurable KL vs fp16 (decode 0.1650 vs 0.1684; prefill 0.1706 vs
 D.4 (2026-11-14, full workloads, 256k / 8-bit KV on both): decode is at 0.79 of Strata on W1, 0.82–0.90 on single deep
 prompts, 0.92–1.06 on W2 / W4 / W5. Prefill: W1 / W2 aggregates +46–55 %, fresh deep prompts vs a warm Strata 0.79–1.09
 (16k worst); L-122's +60–70 % was against a cold Strata.
-Our second round ran 10 % slower than the first on every row; the n-gram table's page-cache residency is the suspect
-(9 % resident after Strata's run), test queued (WORKPLAN D.5). Remaining decode work: D.5–D.7, W13 A3 / A4 / A5b,
+Our second round ran 10 % slower than the first on every row. The n-gram page cache was ruled out (L-127); identical
+seeded runs drift by up to ~30 % between runs for a reason not yet found (WORKPLAN D.8). Remaining decode work: D.5–D.7, W13 A3 / A4 / A5b,
 W7 (gates running in sim/b10.sh).
 
 Adopted / rejected 2026-11-14: n-gram table packed losslessly (pk12, 78 GB vs 102, identical outputs) adopted;
@@ -63,13 +63,13 @@ dense-weight packing exact but no decode gain → opt-in `BESPOKE_HC_PACK=1` (cu
 
 ## Running
 
-VENE: `sim/b10.sh` — gates for A3 (one-pass QSA scoring), W7 (drafter top-m), A5b (cache preload), A7 probe (f16 block
-keys), A4 measurement at 200k, n-gram page-cache A/B. cherry: nothing of ours.
+VENE: `sim/b11.sh` (node-level profiles ours vs Strata, D.7), then b12 (W7 after the cache fix, MTP_SKIP re-check), b13
+(A7 f16-key KL / NLL, A5b held-out). Download of the unsloth UD-IQ3_XXS GGUF (Phase G). cherry: nothing of ours.
 
 ## Next (WORKPLAN order)
 
-Read b10 → flip what passes (A3, A5b, W7, A7) → D.5 page cache, D.6 prefill ≥ 16k, D.7 W1 / depth decode → W3
-calibrated window map, W10 M5 → Phase 3 (quant kit) / Phase P on VENE. Cherry waits (owner).
+Phase G (GGUF in the core): G.3 loader → G.4 decode GEMVs → G.6 KL + speed vs EXL3 and Strata. Alongside: D.8 drift,
+D.9 decode at 200k, D.6 / D.7 from the b11 profiles. Cherry waits (owner).
 
 ## Requests to the owner
 

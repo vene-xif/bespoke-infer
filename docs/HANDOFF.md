@@ -152,8 +152,8 @@ Status of the D.S queue (all exact; each behind an env switch with the old path 
   The cold start after core load costs ~4 s on the first reply → new item A5b (preload from a hotness profile).
   `BESPOKE_STAGE_STATS=N` = window of N rounds, flushed at prefill, with ms per round.
 - **D.4 done (WORKLOG "D.4"):** decode 0.79 (W1) … 1.06 (W4) of Strata, depth single 0.82–0.90; prefill W1 / W2
-  +46–55 %, ≥ 16k single 0.76–0.87. Our round b 10 % slower than round a everywhere → page-cache hypothesis (D.5).
-  New WORKPLAN items D.5 (page cache), D.6 (prefill ≥ 16k; check Strata prefix reuse first), D.7 (W1 / depth decode).
+  +46–55 %, ≥ 16k single 0.76–0.87. Our round b 10 % slower than round a everywhere; page cache ruled out (L-127) → unexplained run-to-run drift (D.8).
+  WORKPLAN items D.5 (page cache, refuted), D.6 (prefill vs warm Strata), D.7 (per-round gap), D.8 (drift), D.9 (200k OOM).
 - **Branch a3-qsa merged into main (108892b), all opt-in:** A3 `BESPOKE_QSA_G=1`, A5b `BESPOKE_CACHE_PROFILE[_OUT]`,
   W7 `BESPOKE_MTP_TOPK=m`, A7 probe `BESPOKE_QSA_F16=1`. Built on VENE with nvcc (clean).
 - **Running: `sim/b10.sh`** (log `sim/b10-1114.log`, started ~20:25): kd.sh A3 old/new; ks.sh ×2 MTP_TOPK 10/8/6;
@@ -162,7 +162,7 @@ Status of the D.S queue (all exact; each behind an env switch with the old path 
 - **b10 so far (cuda LOG L-126):** A3 exact but slower → stays opt-in. W7 arms crashed on a cache bug with repeated
   routes → fixed (391230d). A5b in-sample: first-reply rounds 1–48 312.6 / 77.3 / 45.9 → 215.3 / 31.3 / 29.8 ms (−2.5 s),
   preload 7,863 experts in 661 ms. A7 section failed (quoting) → re-queued as `sim/a7.sh`. Seeded baseline 36 vs 26.5 ms
-  per round vs b6 → D.5 page-cache section at b10's end.
+  per round vs b6. b10 done: page cache refuted, 200k spec-eval OOM (L-127).
 - **Queued after b11:** `sim/b12.sh` (W7 MTP_TOPK 10/8/6 + MTP_SKIP re-check, ks.sh ×2; log b12-1114.log), then
   `sim/b13.sh` (`a7.sh` KL + NLL f32 vs f16 keys; `a5h.sh` held-out A5b: profile from W2 p1, cold vs preloaded a5b).
 - **Queued: `sim/b11.sh`** (waits for B10DONE; log `sim/b11-1114.log`): node-level nsys dec8k / dec32k, ours vs Strata
