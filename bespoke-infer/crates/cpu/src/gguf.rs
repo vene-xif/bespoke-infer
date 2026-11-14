@@ -178,8 +178,9 @@ struct Raw<T>(*mut T);
 unsafe impl<T> Send for Raw<T> {}
 unsafe impl<T> Sync for Raw<T> {}
 
-/// Every job's expert over its rows of x [t][h]: out[q][h] for each job's output slots. Four steps: quantize x;
-/// gate / up rows split over the pool (swiglu into h); quantize h; down rows split over the pool.
+/// Every job's expert over its rows of x [t][h]: out[q][h] for each job's output slots. Two pool phases: gate / up
+/// (each thread owns 32-aligned row ranges of h, so it also quantizes its own blocks of h: no serial step), then
+/// down. Per-job pointer tables are built once (no allocation in the loops).
 pub fn forward(pool: &SpinPool, jobs: &[Job], x: &[f32], h: usize, inter: usize, out: *mut f32) {
     if jobs.is_empty() {
         return;
@@ -190,51 +191,75 @@ pub fn forward(pool: &SpinPool, jobs: &[Job], x: &[f32], h: usize, inter: usize,
     for r in 0..t {
         quantize(&x[r * h..(r + 1) * h], &mut xq[r * h..(r + 1) * h], &mut xd[r * h / 32..(r + 1) * h / 32]);
     }
-    // h rows: one per (job, row), in job order.
     let starts: Vec<usize> = jobs.iter().scan(0, |a, j| { let s = *a; *a += j.rows.len(); Some(s) }).collect();
     let nh = starts.last().unwrap() + jobs.last().unwrap().rows.len();
+    // Pointer tables: x rows per job (gate / up), h rows per job (down).
+    let mut xr = vec![std::ptr::null::<i8>(); nh];
+    let mut dr = vec![std::ptr::null::<f32>(); nh];
+    for (j, job) in jobs.iter().enumerate() {
+        for (c, &r) in job.rows.iter().enumerate() {
+            xr[starts[j] + c] = unsafe { xq.as_ptr().add(r * h) };
+            dr[starts[j] + c] = unsafe { xd.as_ptr().add(r * h / 32) };
+        }
+    }
     let mut hb = vec![0f32; nh * inter];
-    let hp = Raw(hb.as_mut_ptr());
-    let n_gu = jobs.len() * inter;
+    let mut hq = vec![0i8; nh * inter];
+    let mut hd = vec![0f32; nh * inter / 32];
+    let (hp, hqp, hdp) = (Raw(hb.as_mut_ptr()), Raw(hq.as_mut_ptr()), Raw(hd.as_mut_ptr()));
+    let (xrp, drp) = (Raw(xr.as_mut_ptr()), Raw(dr.as_mut_ptr()));
+    // Gate / up: work = (job, 32-row block of h); a thread takes a contiguous range of blocks.
+    let nb = inter / 32;
+    let n_gu = jobs.len() * nb;
     pool.run(&|tid, nt| {
         let (a, b) = (n_gu * tid / nt, n_gu * (tid + 1) / nt);
-        let hp = &hp;
+        let (hp, hqp, hdp, xrp, drp) = (&hp, &hqp, &hdp, &xrp, &drp);
         for i in a..b {
-            let (j, n) = (i / inter, i % inter);
+            let (j, blk) = (i / nb, i % nb);
             let job = &jobs[j];
-            let xr: Vec<*const i8> = job.rows.iter().map(|&r| unsafe { xq.as_ptr().add(r * h) }).collect();
-            let dr: Vec<*const f32> = job.rows.iter().map(|&r| unsafe { xd.as_ptr().add(r * h / 32) }).collect();
-            let (mut g, mut u) = ([0f32; 8], [0f32; 8]);
+            let k = job.rows.len();
+            let s0 = starts[j];
             unsafe {
+                let xr = std::slice::from_raw_parts(xrp.0.add(s0), k);
+                let dr = std::slice::from_raw_parts(drp.0.add(s0), k);
                 let e = &job.e;
-                dot_rows(e.ty_gu, e.base.add(n * e.gu_rb), h, &xr, &dr, &mut g[..xr.len()]);
-                dot_rows(e.ty_gu, e.base.add(e.gate_bytes + n * e.gu_rb), h, &xr, &dr, &mut u[..xr.len()]);
-                for (k, (gv, uv)) in g.iter().zip(&u).take(xr.len()).enumerate() {
-                    *hp.0.add((starts[j] + k) * inter + n) = gv / (1.0 + (-gv).exp()) * uv;
+                for n in blk * 32..blk * 32 + 32 {
+                    let (mut g, mut u) = ([0f32; 8], [0f32; 8]);
+                    dot_rows(e.ty_gu, e.base.add(n * e.gu_rb), h, xr, dr, &mut g[..k]);
+                    dot_rows(e.ty_gu, e.base.add(e.gate_bytes + n * e.gu_rb), h, xr, dr, &mut u[..k]);
+                    for c in 0..k {
+                        *hp.0.add((s0 + c) * inter + n) = g[c] / (1.0 + (-g[c]).exp()) * u[c];
+                    }
+                }
+                // this thread's 32-blocks of h, quantized in place
+                for c in 0..k {
+                    let row = (s0 + c) * inter + blk * 32;
+                    let src = std::slice::from_raw_parts(hp.0.add(row), 32);
+                    let qd = std::slice::from_raw_parts_mut(hqp.0.add(row), 32);
+                    let dd = std::slice::from_raw_parts_mut(hdp.0.add((s0 + c) * nb + blk), 1);
+                    quantize(src, qd, dd);
                 }
             }
         }
     });
-    let mut hq = vec![0i8; nh * inter];
-    let mut hd = vec![0f32; nh * inter / 32];
-    for r in 0..nh {
-        quantize(&hb[r * inter..(r + 1) * inter], &mut hq[r * inter..(r + 1) * inter], &mut hd[r * inter / 32..(r + 1) * inter / 32]);
-    }
+    // h row pointers (quantized), per job row.
+    let mut hr: Vec<*const i8> = (0..nh).map(|i| unsafe { hq.as_ptr().add(i * inter) }).collect();
+    let mut hdr: Vec<*const f32> = (0..nh).map(|i| unsafe { hd.as_ptr().add(i * nb) }).collect();
+    let (hrp, hdrp) = (Raw(hr.as_mut_ptr()), Raw(hdr.as_mut_ptr()));
     let op = Raw(out);
     let n_dn = jobs.len() * h;
     pool.run(&|tid, nt| {
         let (a, b) = (n_dn * tid / nt, n_dn * (tid + 1) / nt);
-        let op = &op;
+        let (op, hrp, hdrp) = (&op, &hrp, &hdrp);
         for i in a..b {
             let (j, n) = (i / h, i % h);
             let job = &jobs[j];
             let k = job.rows.len();
-            let xr: Vec<*const i8> = (0..k).map(|c| unsafe { hq.as_ptr().add((starts[j] + c) * inter) }).collect();
-            let dr: Vec<*const f32> = (0..k).map(|c| unsafe { hd.as_ptr().add((starts[j] + c) * inter / 32) }).collect();
+            let s0 = starts[j];
             let mut y = [0f32; 8];
             unsafe {
                 let e = &job.e;
-                dot_rows(e.ty_dn, e.base.add(2 * e.gate_bytes + n * e.dn_rb), inter, &xr, &dr, &mut y[..k]);
+                let (hrs, hds) = (std::slice::from_raw_parts(hrp.0.add(s0), k), std::slice::from_raw_parts(hdrp.0.add(s0), k));
+                dot_rows(e.ty_dn, e.base.add(2 * e.gate_bytes + n * e.dn_rb), inter, hrs, hds, &mut y[..k]);
                 for (c, &q) in job.qs.iter().enumerate() {
                     *op.0.add(q * h + n) = y[c];
                 }
