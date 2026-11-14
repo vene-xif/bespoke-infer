@@ -4792,8 +4792,8 @@ impl<'a> Engine<'a> {
             }
         }
         // Bracket variants (L-109): the load-only bracket split into its costs, and prefetch depth, on the same grid.
-        let brs = ["gemv11", "gemv_ceil_load", "gemv_br_nox", "gemv_ceil_decode", "gemv_br_g11k3", "gemv_br_g11lb10", "gemv_br_g11lb12",
-                   "gemv_br_g14", "gemv_br_g14lb10", "gemv_br_g14lb12"];
+        let brs = ["gemv11", "gemv_ceil_load", "gemv_br_nox", "gemv_ceil_decode", "gemv_br_g11k3", "gemv_br_g14", "gemv_br_g14lb10",
+                   "gemv_br_g15", "gemv_br_g15lb7"];
         let brf: Vec<CudaFunction> = brs.iter().map(|n| m.load_function(if *n == "gemv11" { "batch_gemv11" } else { n })).collect::<Result<_, _>>()?;
         println!("\nbracket variants, T=1, us (load = x + weights, nox = weights only, 8 = 8 tiles in flight per warp; g12pdN = gemv12 with N in flight)");
         println!("{:<74} {:>3} {}", "case", "spl", brs.iter().map(|n| format!("{:>9}", n.trim_start_matches("gemv_").trim_start_matches("batch_").trim_start_matches("br_").trim_start_matches("ceil_"))).collect::<Vec<_>>().join(""));

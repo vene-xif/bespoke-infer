@@ -3674,6 +3674,95 @@ __device__ __forceinline__ void gemv11_body(const Exl3Desc& d, const uint2* __re
         part[((size_t) (j * T + r) * splits + split) * part_stride + nt * 16 + cc] = s;
     }
 }
+// gemv11_body with running load pointers advanced by a constant stride and __ldg loads (L-109: SASS of v11 spends ~35
+// of ~88 instructions per k-tile recomputing the prefetch addresses with 64-bit multiplies, and its weight load is a
+// generic LD; the kernel is issue-bound). Same structure, registers, tiles, order, decode and mma: bit-identical.
+template <int KA, int HALF>
+__device__ __forceinline__ void gemv15_body(const Exl3Desc& d, const uint2* __restrict__ xbj, float (*red)[8][16], int nt,
+                                            int kt0, int kt1, float* __restrict__ part, int j, int T, int splits, int split, int part_stride)
+{
+    int tiles_n = d.n / 16;
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    constexpr int words = HALF ? (2 * KA + 1) * 8 : KA * 16;
+    constexpr int nwords = words >> 1, total = words * 16;
+    int s_first = end_bit(lane * 8, KA, HALF) - 16 + total;
+    int w_first = s_first >> 5, st0 = s_first & 31;
+    int wi0 = w_first % nwords, wi1 = (w_first + 1) % nwords, wi2 = (w_first + 2) % nwords;
+    int q = lane & 3, g = lane >> 2;
+    bool has_row = g < T;
+    float c[4] = {0.f, 0.f, 0.f, 0.f};
+    const uint32_t* base = (const uint32_t*) d.trellis;
+    int kt = kt0 + warp;
+    constexpr int PD = 4;
+    const size_t ws = (size_t) 4 * tiles_n * nwords, xs = (size_t) 4 * T * 4;
+    const uint32_t* tpn = base + ((size_t) kt * tiles_n + nt) * nwords + lane;
+    const uint2* xpn = xbj + ((size_t) kt * T + g) * 4 + q;
+    const bool l0 = lane < nwords, l1 = nwords > 32 && lane + 32 < nwords;
+    uint32_t b0[PD], b1[PD];
+    uint2 xv[PD];
+#pragma unroll
+    for (int i = 0; i < PD; ++i)
+    {
+        int kq = kt + i * 4;
+        b0[i] = 0u; b1[i] = 0u; xv[i] = make_uint2(0u, 0u);
+        if (kq < kt1)
+        {
+            if (l0) b0[i] = __ldg(tpn);
+            if (l1) b1[i] = __ldg(tpn + 32);
+            if (has_row) xv[i] = __ldg(xpn);
+        }
+        tpn += ws;
+        xpn += xs;
+    }
+    for (; kt < kt1; kt += 4)
+    {
+        uint32_t w0 = b0[0], w1 = b1[0];
+        uint2 xc = xv[0];
+#pragma unroll
+        for (int i = 0; i < PD - 1; ++i) { b0[i] = b0[i + 1]; b1[i] = b1[i + 1]; xv[i] = xv[i + 1]; }
+        int kn = kt + PD * 4;
+        b0[PD - 1] = 0u; b1[PD - 1] = 0u; xv[PD - 1] = make_uint2(0u, 0u);
+        if (kn < kt1)
+        {
+            if (l0) b0[PD - 1] = __ldg(tpn);
+            if (l1) b1[PD - 1] = __ldg(tpn + 32);
+            if (has_row) xv[PD - 1] = __ldg(xpn);
+        }
+        tpn += ws;
+        xpn += xs;
+        uint32_t A, B, C;
+        if (nwords > 32)
+        {
+            uint32_t a0 = __shfl_sync(0xffffffff, w0, wi0 & 31), a1 = __shfl_sync(0xffffffff, w1, wi0 & 31);
+            uint32_t bb0 = __shfl_sync(0xffffffff, w0, wi1 & 31), bb1 = __shfl_sync(0xffffffff, w1, wi1 & 31);
+            uint32_t c0 = __shfl_sync(0xffffffff, w0, wi2 & 31), c1 = __shfl_sync(0xffffffff, w1, wi2 & 31);
+            A = wi0 >= 32 ? a1 : a0; B = wi1 >= 32 ? bb1 : bb0; C = wi2 >= 32 ? c1 : c0;
+        }
+        else
+        {
+            A = __shfl_sync(0xffffffff, w0, wi0);
+            B = __shfl_sync(0xffffffff, w0, wi1);
+            C = __shfl_sync(0xffffffff, w0, wi2);
+        }
+        uint32_t D = __funnelshift_l(B, A, st0), E = __funnelshift_l(C, B, st0), F = C << st0;
+        half2 d01 = decode_mul1_2(win16<rel_bit(0, KA, HALF)>(D, E, F), win16<rel_bit(1, KA, HALF)>(D, E, F));
+        half2 d23 = decode_mul1_2(win16<rel_bit(2, KA, HALF)>(D, E, F), win16<rel_bit(3, KA, HALF)>(D, E, F));
+        half2 d45 = decode_mul1_2(win16<rel_bit(4, KA, HALF)>(D, E, F), win16<rel_bit(5, KA, HALF)>(D, E, F));
+        half2 d67 = decode_mul1_2(win16<rel_bit(6, KA, HALF)>(D, E, F), win16<rel_bit(7, KA, HALF)>(D, E, F));
+        mma16816(c, h2u(d01), h2u(d45), h2u(d23), h2u(d67), xc.x, xc.y);
+    }
+    red[warp][2 * q][g] = c[0];
+    red[warp][2 * q + 1][g] = c[1];
+    red[warp][2 * q][g + 8] = c[2];
+    red[warp][2 * q + 1][g + 8] = c[3];
+    __syncthreads();
+    if (threadIdx.x < 16 * T)
+    {
+        int r = threadIdx.x >> 4, cc = threadIdx.x & 15;
+        float s = red[0][r][cc] + red[1][r][cc] + red[2][r][cc] + red[3][r][cc];
+        part[((size_t) (j * T + r) * splits + split) * part_stride + nt * 16 + cc] = s;
+    }
+}
 // gemv11_body with the block's x fragments staged in shared memory once (L-109 bracket split: the per-tile x loads cost
 // ~10 µs of the expert load ceiling, and their prefetch registers cost occupancy). Same tiles, order, decode and mma:
 // bit-identical. xs: (kt1 - kt0) * T * 4 uint2 of dynamic shared memory.
@@ -4139,6 +4228,10 @@ G14_KERNEL(gemv_br_g11lb12, B11, 12)
 G14_KERNEL(gemv_br_g14, B14, 1)
 G14_KERNEL(gemv_br_g14lb10, B14, 10)
 G14_KERNEL(gemv_br_g14lb12, B14, 12)
+#define B15(KA, H) gemv15_body<KA, H>(d, xbj, red, nt, kt0, kt1, part, j, T, splits, split, part_stride)
+G14_KERNEL(gemv_br_g15, B15, 1)
+G14_KERNEL(gemv_br_g15lb7, B15, 7)
+#undef B15
 #undef B11
 #undef B14
 
