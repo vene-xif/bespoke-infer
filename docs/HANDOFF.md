@@ -38,7 +38,10 @@ engine) by ≥ 20 % on every workload W1–W5 at equal or better KL**, with qual
   killed the agent's own shell three times). Use `scratch/kill_matching.sh GLOB` on VENE (skips itself and its
   caller), or script files on cherry.
 - exllamav3 may be built and used. Quant tooling must be a reusable kit (`bespoke-quant`), not one-off scripts.
-- Keep fp16 KV and the current EXL3 quant for the apples-to-apples comparison until +20 % is met.
+- KV is q8 (Strata's kv_q8 format) at 256k native RoPE since 2026-11-14 (owner); Strata's comparison configs match
+  (`--kv int8 --max-context 262144`). Working quant 3.18 bpw; 3.68 is the measured sweet spot (Q.4 decides).
+- A secondary agent session may share this working copy: stage only your own paths (`git add <files>`), never
+  `git add bespoke-infer`; check `pgrep -x vene-flashnext-` before any GPU run.
 
 ## 4. Machines, repo, build, run
 
@@ -62,7 +65,7 @@ engine) by ≥ 20 % on every workload W1–W5 at equal or better KL**, with qual
   `scratch/veneserve2.sh` is retired (forwards to vene-shell.sh).
 - Data on VENE: EXL3 quant `/mnt/barbara/bespoke/models/Qwen3.8-Flash-Next-exl3-3.18bpw_h6_ng8` (working quant since
   2026-11-11; the previous `...-3.68bpw_h6_ng8` is beside it, shell config `configs/shell-vene-368.toml`); n-gram table
-  `.../flash-next-ngram-bf16`; BF16 checkpoint `.../Qwen3.8-Flash-Next-bf16` (336 GB); KL references
+  `.../flash-next-ngram-pk12` (lossless pk12, 77 GB; the bf16 original `.../flash-next-ngram-bf16` stays as reference); BF16 checkpoint `.../Qwen3.8-Flash-Next-bf16` (336 GB); KL references
   `/mnt/chonker/bespoke-data/refs/flash-next/` (reference logits, corpus, vocab); calibration text
   `scratch/calib-v0.txt`; statistics `/mnt/barbara/bespoke/stats/calib-v0` (diag) and `calib-v0h` (+ pooled
   per-layer Hessians); CPU-tier encodings `/mnt/barbara/bespoke/cpu-tier/v0` (RTN 40 %), `v1` (RTN 60 %), `v0g` (GPTQ,
@@ -89,100 +92,48 @@ engine) by ≥ 20 % on every workload W1–W5 at equal or better KL**, with qual
   apps there: always check for a running bespoke process first and never start a second one** (one start of a second
   copy got the owner's Claude app OOM-killed on 2026-11-08). VENE and cherry work don't conflict.
 
-## 5. Where things stand (numbers)
+## 5. Where things stand (numbers, 2026-11-14)
 
-- **MVP serving on VENE: done.** OpenAI API with thinking dialects, constrained decoding (llguidance), multi-conversation
-  prompt cache, llama.cpp endpoints, Strata-app parity via the Strata engine protocol (`bespoke strata-engine`).
-- **MVP on cherry: NOT done** (owner: cherry is in the MVP). Gaps in docs/MVP.md "Cherry": q8 KV (today f32!),
-  verification (request matrix + Pi against `vk-serve`), multi-conversation prompt cache for the Vulkan backend, web UI.
-- **W1 (owner's harness, 2026-11-09 through the shell):** decode 54–62 t/s (Strata ~89), prefill 1,318–1,444 t/s
-  (Strata ~1,260 in our runs; 1,573–2,040 in Strata's own log, not reproduced).
-- **Depth sweep:** Bespoke prefill flat ~1,020–1,270 t/s from 8k to 60k; Strata 1,040–2,040. Decode at depth
-  Bespoke 45–58, Strata 80–98.
-- **Decode is PCIe-bound** (verify misses saturate the link; prefetch can't help — cuda L-029). Drafter tricks
-  (skip non-resident experts, longer drafts with confidence cut) measured and rejected for now (cuda L-043, WORKLOG 2.5).
+- **MVP serving on VENE: done** (OpenAI API, thinking dialects, llguidance constrained decoding, multi-conversation
+  prompt cache, llama.cpp endpoints, Strata-app parity via `strata-engine`). **Cherry MVP: not done** (docs/MVP.md
+  "Cherry": q8 KV first — Vulkan KV is f32 —, verification, Vulkan prompt cache, web UI).
+- Serving config: 256k ctx, native RoPE, q8 KV with KV streaming (32k cells resident per attention layer, full KV in
+  pinned RAM), MTP k=4 with confidence cut 0.70, n-gram table pk12.
+- Prefill at depth ≈ Strata (ahead at 32k, ~0.95× at 64k). Sampled decode through the shell (sim/ks.sh, 3.18):
+  8k ≈ 12.7–13.1 ms/token, 32k ≈ 14.5–14.8 (Strata 12.8 at 8k measured at the old 512k/fp16 config — recompare).
+  Greedy kd.sh: ~40 ms per verify round (8k and 32k).
+- Decode gap analysis: WORKPLAN Phase D / D.S (per-round fixed cost of ~2,000 small serial kernels, not GEMV bandwidth).
+- KL vs BF16 (3.18, decode path, 9 cases): 0.165 (q8 ≈ fp16). Q.4 (all 21 cases, 3.18 / 3.68 / 5.05) running.
 
 ## 6. What I'm doing right now, and why
 
-**Steps 2–8 done or closed (2026-11-09/10):** counters (ncu works without sudo after a reboot), CPU miss path rejected
-for VENE (L-059/L-060), Q4L quality measured (step 4), prefill vs Strata measured + L-061–L-063, decode base step
-profiled (step 6), fixed costs measured (step 7, partly), prefill pass-length independence (L-064). W1 now prefill
-1,442 / decode 58.6 t/s. Next candidates: Xid 31 (L-057), step 7 remainder (buffer recycling, tail, import), fewer
-decode launches (step 6), exact single-pass prefill with checkpoints (L-055 reopened by L-064).
-
-**Step 1 (expert-placement simulator) is done (2026-11-09)**: `bespoke-infer/tools/placement_sim.py` (stats /
-calib / sweep; params `cores/vene-flashnext-cuda/sim-params.json`; traces and calibration runs in
-`/mnt/barbara/bespoke/sim/`). Decay default now 0.98 (cuda LOG L-058). Open bug: Xid 31 (cuda LOG L-057, WORKPLAN 1b).
-Use greedy deterministic gpu-spec-eval A/Bs (one case per process) for cache decisions; sampled W1 is too noisy.
-
-**Step 0 (port into core/shell) is done (2026-11-09).** Verified through the shell: serve_matrix all pass, W1 prefill
-1,318–1,444 / decode 54–62 t/s (same as before), gpu-forward logits byte-identical to the pre-port binary (KL 0),
-speculative 256/256 identical, Pi tool task, prompt cache 5 s → 0.6 s. Now on **WORKPLAN steps 1–8** (owner: up to
-step 8), starting with the expert-placement simulator. The text below (3.6b) is history; the CPU tier is re-planned as
-step 3 (Strata-style miss path).
-
-### Earlier activity (2026-11-08)
-
-**Activity: making the CPU expert tier pay (WORKPLAN 3.6b).** The idea (owner-approved design): experts that miss the
-GPU cache are computed on the CPU in a 4.5-bit format (Q4L) instead of being copied over PCIe, adding a second path
-for misses (as Strata does). Status:
-
-- Kernel and handoff are fast enough: 89 µs/expert on 6 cores, 16 µs GPU↔CPU round trip (cpu L-001, cuda L-044).
-- Integrated in the engine (single-row decode and verify), opt-in `BESPOKE_CPU_TIER=<dir>`, cap `BESPOKE_CPU_CAP`
-  (default 1), stats `BESPOKE_CPU_STATS=1` (cuda L-046). Plain decode +6–10 %; **in serving it doesn't pay yet and
-  it costs KL** (0.0784 → 0.0856 on 4 reference cases).
-- Diagnosis: ~0.003 KL from int8 activations in the CPU kernel, ~0.0044 from the rounding-only (RTN) Q4L weights,
-  which lose to EXL3's full-Hessian encoding in output terms. Also RAM: 51 GB pinned EXL3 + 38 GB Q4L swaps.
-- **Current step:** finding an encoder whose CPU-tier experts don't raise KL (quality first). KL (4 reference cases,
-  decode path, CPU tier on layers 0–11 only, cap 1): no tier 0.0784 (top-1 0.9285); RTN 0.0877; GPTQ pooled Hessian 1 %
-  damping 0.0907; 10 % 0.0829; per-expert scaled correlation 0.0874; **30 % damping 0.0799 (top-1 0.9292) — first
-  near-neutral result** (quant LOG L-003 addenda). Still running at handoff: `scratch/kl_chain2.sh` on VENE is encoding
-  100 % damping (`cpu-tier/v0g100`) then runs its KL; result appended to `scratch/kl-chain2.out` (ends "done", ~13:55
-  VENE time). The chain uses the GPU at the end, so the Bespoke server on VENE stays stopped until "done".
+Working WORKPLAN Phase Q then D.S in order (owner, 2026-11-14: "proceed autonomously, successively, carefully"):
+- Done today: dense packing gate (exact, no speed gain → opt-in `BESPOKE_HC_PACK=1`, cuda L-115); n-gram pk12
+  verified and adopted (W0a / Q.3).
+- Running: `sim/q4.sh pk12 3.18 3.68 5.05` on VENE (Q.4 KL, all reference cases, decode + prefill paths), log
+  `/mnt/barbara/bespoke/sim/q4-1114.log`.
 
 ## 7. Concrete next plans (in order)
 
-**Current order: WORKPLAN "Open problems, priority order" steps 1–8** (simulator, ncu counters, Strata-style CPU miss
-path, clean Q4L KL, prefill vs Strata on the same prompts, decode base step, W1 fixed costs, prefill pass-length
-dependence). The list below is the older plan, kept for its details.
-
-1. Read `scratch/kl-chain2.out` (100 % damping). Take the best damping (30 % so far) and encode **all 48 layers** of
-   the 40 % tier with it (`bespoke-quant encode-q4l --gptq --damp 0.3 --stats /mnt/barbara/bespoke/stats/calib-v0h
-   --out /mnt/barbara/bespoke/cpu-tier/v0g30-full`, ~235 s/layer ≈ 3 h, CPU only), then KL with the full tier vs 0.0784.
-2. Close the remaining KL gap: better activation precision in the CPU kernel (Hadamard-rotated int8 or int16
-   activations; `BESPOKE_CPU_REF=1` measures the f32 ceiling).
-3. RAM: stop pinning CPU-tier experts in the EXL3 store (ExpertStore::build skips them) so the tier fits beside it; then
-   serving A/B (W1 2 cases × 1,000 tokens, `BESPOKE_CPU_TIER`, cap 1). Previous serving runs were hurt by swapping.
-4. If the CPU tier wins in serving at ~neutral KL: default on, log, full W1–W4 + depth sweep.
-5. Cherry MVP gaps (docs/MVP.md "Cherry"): **q8 KV first**, then verification, Vulkan prompt cache. Independent of VENE.
-6. WORKPLAN 2.4 host-free round loop; prefill at depth (fuse Hadamard rotations into GEMMs, faster attention; cuda L-042).
-7. Quant kit remainder (3.3 HF calibration corpus builder, 3.6 allocator, 3.7 bundles, 3.8 drafter quant); sequence
-   Phase P (platform) against speed work.
-
-8. **Scope added by the owner (2026-11-08, DESIGN §1a, WORKPLAN Phase P):** Bespoke = feature-complete shared
-   backend (APIs, caching, grammar, metrics, oracle, quant kit, **own Strata-parity web UI**) + a modular per-machine
-   inference core + a growing knowledge base (`docs/kb/`) so new engines reuse past research and code. Not started;
-   sequence it against the speed work and record the order in WORKPLAN.
+1. Q.4: record KL; decode test of 3.68 (kd.sh greedy + ks.sh sampled with `configs/shell-vene-368.toml`, 8k / 32k).
+2. W0f GDN rows gate (cuda L-114, `BESPOKE_GDN_ROWS=1`): kd.sh fingerprints plain == spec, identical prefix, KL
+   decode + prefill vs Q.4's 3.18 numbers, ms per round; default on if it passes.
+3. D.S W0b (embedding gather on device), W0e (HC rows kernels; then re-measure dense packing), W10 (MoE glue, plan by
+   the secondary session in docs/engine-review/01-moe-glue.md), W1–W6.
+4. D.4: decode test vs Strata at the new config (W1 / W2 through the shell).
+5. Cherry Phase C (q8 KV first), Phase P platform, quant kit remainder.
 
 ## 8. Open items for the owner (also in STATUS)
 
-- Click through the Strata app once: load "bespoke-flashnext" (added `strata-bespoke-flashnext.json` + Control profile
-  `bespoke-test` in the Strata repo — additive).
+- Click through the Strata app once: load "bespoke-flashnext".
 
 ## 9. Machine state right now
 
-- **Current track (owner, 2026-11-08): VENE speed in the old engine, autonomously, until Strata +20 % on every row.**
-  Latest: WORKLOG "Session summary 2026-11-09 early" (kept L-048 / L-052; rejected L-049..L-051, L-053..L-055). W1 now:
-  prefill ~1,366 t/s (harness; fresh-server singles 1,500–1,570; target 1,512), decode ~59–63 (target 107). Decode +20 %
-  needs the owner's quant decision (STATUS). Next candidates: (W1 per-request fixed costs done 2026-11-11: pinned arena +
-  mid-pass checkpoints, L-065), then prefill GEMMs if ncu becomes
-  available, `moe_combine_csr` / `attn_prep_rows` small kernels.
-- Tools: `gpu-spec-eval` (`BESPOKE_PROF=ev`, `BESPOKE_CUPROF=1`), `BESPOKE_CUPROF_PREFILL=N`, `BESPOKE_PF_TIME=total`
-  (server: also per-job prefill line), `BESPOKE_LAUNCH_TIME=1`; nsys with `--cuda-graph-trace=graph`; traces in
-  /mnt/barbara/bespoke/prof; W1 scripts `scratch/w1_now.sh` (full) and `scratch/w1_pf.sh` / `w1_pf2.sh` (short /
-  2 cases with pool lines; edit with a temp copy — sed -i fails on that ntfs mount).
-- **VENE:** shell + core may be running (`vene-shell.sh status`); stop before GPU experiments. Strata inactive.
-  **cherry:** nothing running.
-- Uncommitted changes: none.
+- **VENE:** Q.4 KL job running (GPU busy); shell/core stopped; Strata inactive; llama-swap idle (no GPU memory).
+  Untracked, not ours: `bespoke-infer/configs/shell-vene-a8.toml`, `docs/bw1-p1.jsonl`, `target-ab/`;
+  `scratch/harness-untracked-1114/` holds the pre-commit copies of the harness docs (identical to 764eb71).
+- Scripts: `/mnt/barbara/bespoke/sim/` (kd.sh greedy fingerprints + ms/round, arms may set `NGRAM=dir`; ks.sh sampled
+  through the shell; q4.sh KL all cases; q8g.sh q8 gates).
+- **cherry:** nothing running.
 
-_Last updated: 2026-11-09 (step 0 done)._
+_Last updated: 2026-11-14 (packing gated, pk12 adopted, Q.4 running)._
