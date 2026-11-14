@@ -397,6 +397,15 @@ Correction to the intro above: rounds are **not** the same — Strata 275 rounds
 round (~24 ms) makes long windows good for us, so Strata's window rule must not be copied before the fixed cost
 drops. Biggest win first (expected ms per output token at 8k; all exact):
 
+- [ ] **D.S.W0 Quick wins — do next (both exact, low effort; details docs/quant-study/02-ngram-table-packing.md):**
+  - [ ] W0a **N-gram (PLE) table packed losslessly (pk12)**: format, packer (`crates/model/src/bin/ngram_pack.rs`)
+    and reader (`crates/model/src/ngram_pack.rs`) written and tested (2M real rows bit-exact, 76.2 % size → 102 →
+    ~78 GB). To do: wire `PackedTable` into `NgramTable` (row / rows / prefetch / warm), run the full pass in a quiet
+    window (no benchmark: it competes for the NVMe), gate on identical rows + fingerprints + sampled ms per token.
+  - [ ] W0b **Embedding table pinned + GPU-mapped** (bf16 ~1.27 GB host RAM, no VRAM): a gather kernel reads the
+    token's row on the device (bf16 → f32 exact, same values as `ck.row_f32`) from a device-side token id. Removes the
+    host from token → embedding for the step, the verify rows and every MTP draft; prerequisite for the device-side
+    draft chain (W1 4b) and a device-side round. Gate: fingerprints identical.
 - [ ] D.S.W1 Cut the per-round fixed cost: host-gap measurement (BESPOKE_HOST_TIME), greedy drafts for sampled
   requests, lean draft chain (4a), graph chain with conditional nodes (4b). −0.6 … −1.2.
 - [ ] D.S.W2 MTP-layer experts resident in VRAM (Strata parity). −0.2 … −0.5.

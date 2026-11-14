@@ -13,6 +13,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 
 pub mod flashnext;
+pub mod ngram_pack;
 
 pub struct Checkpoint {
     pub root: PathBuf,

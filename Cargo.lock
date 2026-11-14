@@ -227,6 +227,7 @@ dependencies = [
  "anyhow",
  "bespoke-exl3",
  "half",
+ "libc",
  "memmap2",
  "rayon",
  "safetensors",

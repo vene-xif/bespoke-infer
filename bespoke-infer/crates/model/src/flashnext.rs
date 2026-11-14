@@ -976,6 +976,7 @@ mod tests {
             head_vocab_sizes: (0..16).map(|h| 20_000_003 + 2 * h as u64).collect(),
             head_offsets: (0..16).map(|h| h as u64 * 20_000_100).collect(),
             layer_multipliers: vec![12_345_678_901, 98_765_432_109, 55_555_555_555],
+            ahead: Default::default(),
         };
         // EOS (9) in a few places, including at the start and twice in a row.
         let toks: Vec<u32> = vec![9, 5, 7, 9, 9, 3, 4, 8, 9, 1, 2, 6, 6, 9, 0, 11];
