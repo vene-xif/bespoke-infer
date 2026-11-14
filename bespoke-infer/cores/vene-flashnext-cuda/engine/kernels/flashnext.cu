@@ -6206,6 +6206,22 @@ extern "C" __global__ void topk32_vocab(const float* __restrict__ logits, int n,
 // not resident is replaced by a resident one of the same selection with weight 0, and the kept weights are rescaled to
 // the original total. No copy is issued; verify keeps the output exact. If none of the selection is resident, nothing
 // changes (the misses are staged as usual). One warp.
+// D.S.W7: drafter-only expert top-m (BESPOKE_MTP_TOPK=m < k): the router's selection is sorted by weight; keep the
+// first m, rescale them to the original total, the rest become the first expert at weight 0 (k-wide buffers kept).
+extern "C" __global__ void route_cut(int* __restrict__ idx, float* __restrict__ w, int k, int m)
+{
+    if (threadIdx.x != 0 || m >= k || m < 1) return;
+    float tot = 0.f, kept = 0.f;
+    for (int j = 0; j < k; ++j) { tot += w[j]; if (j < m) kept += w[j]; }
+    if (kept <= 0.f) return;
+    float sc = tot / kept;
+    for (int j = 0; j < k; ++j)
+    {
+        if (j < m) w[j] *= sc;
+        else { idx[j] = idx[0]; w[j] = 0.f; }
+    }
+}
+
 extern "C" __global__ void route_skip_missing(int* __restrict__ idx, float* __restrict__ w, const int* __restrict__ resid,
                                              int layer, int n_exp, int k)
 {

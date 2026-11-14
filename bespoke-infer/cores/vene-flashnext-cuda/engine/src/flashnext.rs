@@ -765,6 +765,7 @@ struct Kernels {
     qsa_select: CudaFunction,
     route: CudaFunction,
     route_skip: CudaFunction,
+    route_cut: CudaFunction,
     cpu_post: CudaFunction,
     cpu_gather: CudaFunction,
     cpu_post_rows: CudaFunction,
@@ -2173,6 +2174,7 @@ impl<'a> Engine<'a> {
             qsa_select: f(if std::env::var("BESPOKE_QSA_SEL").as_deref() == Ok("1") { "qsa_select" } else { "qsa_select2" })?,
             route: f(if std::env::var("BESPOKE_ROUTE").as_deref() == Ok("1") { "route_topk" } else { "route_topk2" })?,
             route_skip: f("route_skip_missing")?,
+            route_cut: f("route_cut")?,
             cpu_post: f("cpu_post")?,
             cpu_gather: f("cpu_gather")?,
             cpu_post_rows: f("cpu_post_rows")?,
@@ -5196,6 +5198,17 @@ impl<'a> Engine<'a> {
             let mut b = s.launch_builder(&self.k.route);
             b.arg(&logits).arg(&n).arg(&k).arg(&mut idx).arg(&mut wts).arg(&0i32);
             unsafe { b.launch(grid(1, 512, 0))? };
+        }
+        // D.S.W7: BESPOKE_MTP_TOPK=m — the draft layer uses only its m highest-weight experts (drafts change, outputs
+        // stay exact: verify decides).
+        if l >= c.num_hidden_layers {
+            if let Some(m) = std::env::var("BESPOKE_MTP_TOPK").ok().and_then(|v| v.parse::<i32>().ok()).filter(|&m| m >= 1 && m < k) {
+                let mut idx = self.route_idx.slice_mut(l * nr..(l + 1) * nr);
+                let mut wts = self.route_w.slice_mut(l * nr..(l + 1) * nr);
+                let mut b = s.launch_builder(&self.k.route_cut);
+                b.arg(&mut idx).arg(&mut wts).arg(&k).arg(&m);
+                unsafe { b.launch(grid(1, 32, 0))? };
+            }
         }
         // BESPOKE_MTP_SKIP=1: the draft layer never waits for PCIe (REJECTED by default: acceptance drops, cuda LOG L-043).
         if l >= c.num_hidden_layers && std::env::var("BESPOKE_MTP_SKIP").as_deref() == Ok("1") {
