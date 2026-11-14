@@ -1771,3 +1771,13 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   reduce and the 16-float4 activation arrays cost more than the L2 re-reads they save on this card.
 - **W2 MTP experts pinned (BESPOKE_MTP_PIN=1):** identical text, 39.19 / 39.30, 39.25 / 39.25 → +1 ms per round: the
   512 pinned MTP experts take ~1 GB of cache from the main layers. Rejected.
+
+## L-119 · W13 A2.1 / A1.1 first measurements (deep64k, 61,440 tokens; serving config)
+- gpu-nll (prefill path, stride 128, 4,096-position bins): mean NLL per bin 3.16, 2.27, 2.85, 1.88, 1.52, 1.54, 1.55,
+  2.72, 0.73, 1.84, 1.77, 2.32, 1.09, 1.68, 1.20 — content-driven, no rise with depth up to 61k: no correctness red
+  flag on the prefill path. Decode path over the next 256 tokens: 2.08 (other positions; a same-positions prefill vs
+  decode comparison is the next tool option).
+- gpu-mtp-eval --from N --max 512 (teacher-forced, acceptance vs the model's argmax / vs the text): 1k 0.713 / 0.619,
+  8k 0.631 / 0.484, 32k 0.846 / 0.787, 57k 0.756 / 0.631 — tracks content, not depth, on this document; MTP step
+  1.4 → 1.6 ms, main step 18.1 → 21.1 ms from 1k to 57k. No evidence yet that our QSA drafter degrades at depth;
+  W5's lower acceptance at 32k needs the same measurement on W5's own documents before A1.2 (drafter attention arms).
