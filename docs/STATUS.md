@@ -29,7 +29,8 @@ is the bar).
 
 | What | Bespoke | Strata | Source |
 |---|---|---|---|
-| Decode, sampled through the shell, 8k / 32k (pk12, warm; 3 runs each) | 13.1–13.8 / 14.0–14.8 ms per token | 12.8 ms at 8k (old 512k / fp16 / YaRN config) | WORKLOG Q.3 / Q.4, sim/q368d-1114.log, strata-study 01 |
+| Decode, sampled through the shell, 8k / 32k (256k ctx, 8-bit KV, both engines, same requests) | 11.3–11.4 / 13.8–14.1 ms per token (32k with the depth window rule: ~12.4–12.6) | 10.8–11.3 / 11.5–12.7 | cuda LOG L-122 |
+| Prefill, fresh 8k / 32k, same config | 1,880–2,010 / 1,845–1,910 t/s | 1,104 / 1,175 t/s | cuda LOG L-122 |
 | Decode, greedy speculative 8k / 32k | 68.5 / 68.3 t/s (~40 ms per verify round) | — | sim/kd.sh |
 | Prefill, fresh 32k / 64k (old 512k / fp16 / YaRN config, 2026-11-13) | ahead at 32k; ~0.95 of Strata at 64k | ~1,650 / ~1,950 t/s | WORKLOG N.5d |
 | Last full W1–W5 parity table (2026-11-12, 64k ctx) | decode 0.61–0.79 of Strata; prefill 0.59–1.35 by row | W1 98.7 / 1,261 | WORKLOG N.1 |
@@ -46,8 +47,8 @@ q8 KV costs no measurable KL vs fp16 (decode 0.1650 vs 0.1684; prefill 0.1706 vs
 
 ## The decode gap
 
-Per output token at 8k ours is ~2–8 % behind Strata's last measurement (13.1–13.8 vs 12.8 ms, sampled; Strata was measured
-at the old config — recompare at 256k / int8 KV pending, D.4). Cause: per-round fixed cost — ~2,340 kernels and ~550
+At the new config (256k, 8-bit KV, same sampled requests) decode is at parity at 8k (−2 … −4 %) and ~5 % behind at 32k
+with the depth window rule (L-122); prefill leads by 60–70 %. Cause: per-round fixed cost — ~2,340 kernels and ~550
 device-to-device copies per verify round (8k profile prof/bespoke-1114dec), not memory bandwidth.
 Planned removals, all exact (WORKPLAN D.S, engine reviews in `docs/engine-review/`): GDN rows gate (W0f), GDN verify
 without state writes + one commit kernel (W11 G1; kernels + engine hooks in 9eb12c6, inert: the prefill.rs wiring is not
