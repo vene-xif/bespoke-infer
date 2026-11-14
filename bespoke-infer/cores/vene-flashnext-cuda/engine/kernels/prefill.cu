@@ -12,6 +12,38 @@
 // the code before scaling existed. `ang` = the site's trained angle (pos * inv_freq of pair i), rot = rotated dims.
 struct RopeYarn { int on; float freq_scale, ext_factor, attn_factor, beta_fast, beta_slow, orig_ctx; };
 __constant__ RopeYarn g_rope;
+
+// q8 KV cache (WORKPLAN Q.2, Strata's kv_q8.hpp format and arithmetic): int8 codes with one fp16 scale per 64 values
+// of a cell's KV head; scale = fp16_rn(max|x| / 127), code = clamp(rint(x / float(scale)), -127, 127), stored value
+// x' = fp16_rn(code * float(scale)), quantized from the f32 value. g_kvq8 = 1 (set once at load): every K / V write
+// stores x' (attention kernels unchanged) and a streamed layer's host copy holds per-cell records
+// [nkv * hd codes][nkv * hd / 64 fp16 scales]. 0: fp16 K / V, as before.
+__constant__ int g_kvq8;
+#define KVQ_G 64
+__device__ __forceinline__ size_t kvq_rec(int nkv, int hd) { return (size_t) nkv * hd + (size_t) nkv * (hd / KVQ_G) * 2; }
+// x: this thread's value of a 64-thread-aligned group (threads d .. d of a block, group = d / 64); red: 8+ floats of
+// shared memory; every thread of the block must call it (it synchronizes). Returns the code; *sbits the scale bits.
+__device__ __forceinline__ int kvq_quant(float x, int d, float* red, unsigned short* sbits)
+{
+    float a = fabsf(x);
+    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+    __syncthreads();
+    if ((d & 31) == 0) red[d >> 5] = a;
+    __syncthreads();
+    const int w = (d >> 5) & ~1;
+    const float amax = fmaxf(red[w], red[w + 1]);
+    const half sh = __float2half_rn(amax / 127.0f);
+    const float sf = __half2float(sh);
+    int q = 0;
+    if (sf > 0.0f)
+    {
+        q = __float2int_rn(x / sf);
+        q = q < -127 ? -127 : (q > 127 ? 127 : q);
+    }
+    *sbits = __half_as_ushort(sh);
+    return q;
+}
+__device__ __forceinline__ half kvq_deq(int q, unsigned short sbits) { return __float2half_rn((float) q * __half2float(__ushort_as_half(sbits))); }
 __device__ __forceinline__ void rope_sc(double ang, int i, int rot, float theta, float& sn, float& cs)
 {
     if (!g_rope.on) { sn = (float) sin(ang); cs = (float) cos(ang); return; }
@@ -406,7 +438,8 @@ extern "C" __global__ void rope_cs_rows(float* __restrict__ cs, int T, int p0, i
 extern "C" __global__ void attn_prep_rows(const float* __restrict__ q_raw, const float* __restrict__ k_raw, const float* __restrict__ v_raw,
                                           const void* __restrict__ qn_w, const void* __restrict__ kn_w, int wtype,
                                           float* __restrict__ q, float* __restrict__ gate, half* __restrict__ kcache, half* __restrict__ vcache,
-                                          int nh, int nkv, int hd, int rot, int p0, float theta, float eps, const float* __restrict__ cs_tab)
+                                          int nh, int nkv, int hd, int rot, int p0, float theta, float eps, const float* __restrict__ cs_tab,
+                                          unsigned char* __restrict__ krec, unsigned char* __restrict__ vrec)
 {
     __shared__ float s[256];
     __shared__ float red[8];
@@ -443,8 +476,36 @@ extern "C" __global__ void attn_prep_rows(const float* __restrict__ q_raw, const
     }
     else
     {
-        kcache[((size_t) pos * nkv + hh) * hd + d] = __float2half(x);
-        vcache[((size_t) pos * nkv + hh) * hd + d] = __float2half(v_raw[(size_t) t * nkv * hd + hh * hd + d]);
+        const float vf = v_raw[(size_t) t * nkv * hd + hh * hd + d];
+        if (g_kvq8)
+        {
+            // q8 KV (WORKPLAN Q.2): x' into the cache / staging copy; the codes into the records (krec / vrec: cell c at
+            // c * rec; null = none, a resident layer) for the host copy.
+            __shared__ float qred[16];
+            unsigned short sk, sv;
+            const int ck = kvq_quant(x, d, qred, &sk), cv = kvq_quant(vf, d, qred, &sv);
+            kcache[((size_t) pos * nkv + hh) * hd + d] = kvq_deq(ck, sk);
+            vcache[((size_t) pos * nkv + hh) * hd + d] = kvq_deq(cv, sv);
+            if (krec)
+            {
+                const size_t rec = kvq_rec(nkv, hd);
+                unsigned char* rk = krec + (size_t) pos * rec;
+                unsigned char* rv = vrec + (size_t) pos * rec;
+                rk[hh * hd + d] = (unsigned char) (signed char) ck;
+                rv[hh * hd + d] = (unsigned char) (signed char) cv;
+                if ((d & (KVQ_G - 1)) == 0)
+                {
+                    const size_t so = (size_t) nkv * hd + (size_t) (hh * (hd / KVQ_G) + d / KVQ_G) * 2;
+                    *reinterpret_cast<unsigned short*>(rk + so) = sk;
+                    *reinterpret_cast<unsigned short*>(rv + so) = sv;
+                }
+            }
+        }
+        else
+        {
+            kcache[((size_t) pos * nkv + hh) * hd + d] = __float2half(x);
+            vcache[((size_t) pos * nkv + hh) * hd + d] = __float2half(vf);
+        }
     }
 }
 

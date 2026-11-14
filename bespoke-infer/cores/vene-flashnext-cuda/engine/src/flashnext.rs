@@ -751,6 +751,8 @@ struct Kernels {
     // KV streaming (Phase K)
     pub(crate) kv_resolve: CudaFunction,
     pub(crate) kv_copy: CudaFunction,
+    pub(crate) kv_copy_q8: CudaFunction,
+    pub(crate) kv_deq_rows: CudaFunction,
     pub(crate) kv_reset: CudaFunction,
     pub(crate) kv_publish: CudaFunction,
     qsa_score_r: CudaFunction,
@@ -778,6 +780,9 @@ pub(crate) struct LayerState {
 pub(crate) const KVP: usize = 4;
 /// Ints of the device control block at the head of a streamed layer's map (kernels/flashnext.cu KV_CTL).
 pub(crate) const KV_CTL: usize = 32;
+
+/// q8 KV (WORKPLAN Q.2): a prefill staging copy's VRAM records of K and V (cell c at (c - from) * rec), None for fp16.
+pub(crate) type KvRecs = Option<(CudaSlice<u8>, CudaSlice<u8>)>;
 
 /// KV streaming state of one attention layer (Phase K, Strata's method; kernels/flashnext.cu "KV streaming"): the
 /// authoritative K / V in pinned, device-mapped host memory (identity layout [cell][kv head][hd] f16, `cells`
@@ -864,16 +869,42 @@ pub(crate) fn rope_yarn_set(m: &Arc<cudarc::driver::CudaModule>, s: &Arc<cudarc:
     Ok(())
 }
 
+/// q8 KV cache (WORKPLAN Q.2, Strata's kv_q8 format): default on; BESPOKE_KV_Q8=0: fp16 K / V.
+pub(crate) fn kv_q8() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("BESPOKE_KV_Q8").as_deref() != Ok("0"))
+}
+
+/// Bytes of one cell's q8 record of K (= V): nkv * hd codes + nkv * hd / 64 fp16 scales.
+pub(crate) fn kvq_rec(cfg: &Config) -> usize {
+    let kvp = cfg.num_key_value_heads * cfg.head_dim;
+    kvp + kvp / 64 * 2
+}
+
+/// Write the q8-KV switch into a loaded kernel module's `g_kvq8` (before any graph is captured).
+pub(crate) fn kvq8_set(m: &Arc<cudarc::driver::CudaModule>, s: &Arc<cudarc::driver::CudaStream>) -> Result<()> {
+    let b = (kv_q8() as i32).to_le_bytes();
+    let mut g = m.get_global("g_kvq8", s)?;
+    ensure!(g.len() == 4, "g_kvq8 is {} bytes", g.len());
+    s.memcpy_htod(&b, &mut g)?;
+    s.synchronize()?;
+    Ok(())
+}
+
 /// KV host copies are page-locked in chunks registered separately (`KvStream::ensure_pinned`), every boundary at a
 /// multiple of 65,536 cells, i.e. a multiple of 32 MiB of both the K / V (1 KiB / cell) and raw-key (512 B / cell)
 /// arrays. One async copy may not span two registrations (CUDA_ERROR_INVALID_VALUE), so host-copy transfers are cut
 /// at 32 MiB multiples of their offset in the array: (offset into the piece, length) of `[off, off + n)`.
 pub(crate) const KV_PIN_SPLIT: usize = 32 << 20;
 pub(crate) fn pin_split(off: usize, n: usize) -> Vec<(usize, usize)> {
+    pin_split_at(off, n, KV_PIN_SPLIT)
+}
+/// As `pin_split` with cuts at multiples of `chunk` (q8 records: 65,536 cells x 528 B = 33 MiB; any array: 1 MiB).
+pub(crate) fn pin_split_at(off: usize, n: usize, chunk: usize) -> Vec<(usize, usize)> {
     let mut v = vec![];
     let mut a = off;
     while a < off + n {
-        let b = ((a / KV_PIN_SPLIT + 1) * KV_PIN_SPLIT).min(off + n);
+        let b = ((a / chunk + 1) * chunk).min(off + n);
         v.push((a - off, b - a));
         a = b;
     }
@@ -1062,11 +1093,11 @@ pub struct Engine<'a> {
     /// KV streaming, prefill (Phase K): the live staging copy (layer, cells written into it, capacity, first cell held,
     /// K, V; device pointers are offset so cell c sits at c * kvp whatever the first cell) and the
     /// running pass's end cell (sizes the copy for the whole pass, so a layer's prefix is staged in once per pass).
-    pub(crate) kv_pf: Option<(usize, usize, usize, usize, CudaSlice<f16>, CudaSlice<f16>)>,
+    pub(crate) kv_pf: Option<(usize, usize, usize, usize, CudaSlice<f16>, CudaSlice<f16>, KvRecs)>,
     pub(crate) kv_pf_end: usize,
     /// KV streaming prefetch (K.2b, Strata's kv_prefetch_after): the next attention layer's staging copy being filled
     /// on the copy stream (layer, p0, capacity, K, V, ready event).
-    pub(crate) kv_pre: Option<(usize, usize, usize, CudaSlice<f16>, CudaSlice<f16>, cudarc::driver::CudaEvent)>,
+    pub(crate) kv_pre: Option<(usize, usize, usize, CudaSlice<f16>, CudaSlice<f16>, KvRecs, cudarc::driver::CudaEvent)>,
     emb_host: *mut f32,
     emb_dev: CudaSlice<f32>,
     ng_host: *mut f32,
@@ -1538,8 +1569,9 @@ impl<'a> Engine<'a> {
             // KV streaming (Phase K): a streamed layer's K / V sections are its host copy (device-mapped, same identity
             // layout), so checkpoints move freely between streamed and resident engines.
             if let Some(kv) = st.kvs.as_ref() {
-                secs.push(Some((kv.dev_k, pos * kvp * 2)));
-                secs.push(Some((kv.dev_v, pos * kvp * 2)));
+                // q8 KV: the records (kv_cell bytes per cell; WORKPLAN Q.2).
+                secs.push(Some((kv.dev_k, pos * kv.kv_cell)));
+                secs.push(Some((kv.dev_v, pos * kv.kv_cell)));
             } else {
                 secs.push(st.kcache.as_ref().map(|b| (b.device_ptr(&s).0, pos * kvp * 2)));
                 secs.push(st.vcache.as_ref().map(|b| (b.device_ptr(&s).0, pos * kvp * 2)));
@@ -1699,7 +1731,7 @@ impl<'a> Engine<'a> {
             let mut done = 0u64;
             for (p, len) in src.take(n)? {
                 // Cut at the KV host copy's registration boundaries (harmless for device sections).
-                for (o, l) in pin_split(done as usize, len) {
+                for (o, l) in pin_split_at(done as usize, len, 1 << 20) {
                     let (d, q) = (dp + done + o as u64, unsafe { p.add(o) });
                     if pinned {
                         let r = unsafe { cudarc::driver::sys::cuMemcpyHtoD_v2(d, q as *const _, l) };
@@ -1728,9 +1760,11 @@ impl<'a> Engine<'a> {
         let c = self.cfg.clone();
         let (kvp, ihd, ratio) = (c.num_key_value_heads * c.head_dim, c.indexer_head_dim, c.indexer_compress_ratio);
         // Bytes of section i (k, v, raw keys, block keys per layer) that cover positions [0, tgt).
+        // Bytes per cell of each layer's K / V section: q8 records for streamed layers (WORKPLAN Q.2), else fp16.
+        let kv_cell: Vec<usize> = self.layers.iter().map(|st| st.kvs.as_ref().map(|kv| kv.kv_cell).unwrap_or(kvp * 2)).collect();
         let want = |i: usize, n: usize| -> usize {
             match i % 4 {
-                0 | 1 => (tgt * kvp * 2).min(n),
+                0 | 1 => (tgt * kv_cell[i / 4]).min(n),
                 2 => (tgt * ihd * 4).min(n),
                 _ => (tgt / ratio * ihd * 4).min(n),
             }
@@ -1739,8 +1773,8 @@ impl<'a> Engine<'a> {
         for st in &self.layers {
             // Streamed layers (Phase K) import into the host copy; reset() above left no page resident.
             if let Some(kv) = st.kvs.as_ref() {
-                dsts.push(Some((kv.dev_k, kv.cells * kvp * 2)));
-                dsts.push(Some((kv.dev_v, kv.cells * kvp * 2)));
+                dsts.push(Some((kv.dev_k, kv.cells * kv.kv_cell)));
+                dsts.push(Some((kv.dev_v, kv.cells * kv.kv_cell)));
             } else {
                 dsts.push(st.kcache.as_ref().map(|b| (b.device_ptr(&s).0, b.len() * 2)));
                 dsts.push(st.vcache.as_ref().map(|b| (b.device_ptr(&s).0, b.len() * 2)));
@@ -1850,6 +1884,7 @@ impl<'a> Engine<'a> {
         }
         let module = gpu.ctx.load_module(Ptx::from_binary(cubins::FLASHNEXT.to_vec()))?;
         rope_yarn_set(&module, &gpu.stream)?;
+        kvq8_set(&module, &gpu.stream)?;
         if std::env::var("BESPOKE_ROPE_SCALING").as_deref() == Ok("yarn") {
             eprintln!("rope: YaRN ×{} (orig ctx {}), static (every position)",
                 std::env::var("BESPOKE_ROPE_SCALE").unwrap_or("2".into()), std::env::var("BESPOKE_YARN_ORIG_CTX").unwrap_or("262144".into()));
@@ -1949,6 +1984,8 @@ impl<'a> Engine<'a> {
             attn_prep_r: f("attn_prep_r")?,
             kv_resolve: f("kv_resolve")?,
             kv_copy: f("kv_copy")?,
+            kv_copy_q8: f("kv_copy_q8")?,
+            kv_deq_rows: f("kv_deq_rows")?,
             kv_reset: f("kv_reset")?,
             kv_publish: f("kv_publish")?,
             qsa_score_r: f("qsa_score_r")?,
@@ -2072,7 +2109,9 @@ impl<'a> Engine<'a> {
                 let n_blocks = kv_cells / KVP;
                 let map = s.alloc_zeros::<i32>(KV_CTL + n_blocks + 5 * kv_slots)?;
                 // Pinned on demand from the first 64k cells (or kv_cap); grown by ensure_kv.
-                Some(KvStream::reserve(kv_cells, kv_cap.max(65536), kvp * 2, cfg.indexer_head_dim * 4, map, n_blocks, kv_slots)?)
+                // q8 KV: the host copy holds per-cell records (WORKPLAN Q.2).
+                let kv_cell = if kv_q8() { kvq_rec(&cfg) } else { kvp * 2 };
+                Some(KvStream::reserve(kv_cells, kv_cap.max(65536), kv_cell, cfg.indexer_head_dim * 4, map, n_blocks, kv_slots)?)
             } else {
                 None
             };
@@ -3073,7 +3112,6 @@ impl<'a> Engine<'a> {
         let c = self.cfg.clone();
         let s = self.gpu.stream.clone();
         let nr = c.num_experts_per_tok;
-        let ht = std::env::var("BESPOKE_HOST_TIME").is_ok();
         let h0 = std::time::Instant::now();
         let routes_flat = s.clone_dtoh(&self.route_idx)?;
         let mut routes: Vec<Vec<i32>> = routes_flat.chunks(nr).map(|c| c.to_vec()).collect();
@@ -3508,7 +3546,13 @@ impl<'a> Engine<'a> {
             unsafe { b.launch(grid(1, 1024, 0))? };
         }
         self.mark_ev("kv_resolve")?;
-        {
+        if kv_q8() {
+            // q8 records dequantized into the pool (WORKPLAN Q.2).
+            let (nkv, hd) = (self.cfg.num_key_value_heads as i32, self.cfg.head_dim as i32);
+            let mut b = s.launch_builder(&self.k.kv_copy_q8);
+            b.arg(&map).arg(&nb).arg(&ns).arg(&dk).arg(&dv).arg(&sk).arg(&sv).arg(&nkv).arg(&hd);
+            unsafe { b.launch(grid(96, 128, 0))? };
+        } else {
             let blk = (KVP * self.cfg.num_key_value_heads * self.cfg.head_dim) as i32;
             let mut b = s.launch_builder(&self.k.kv_copy);
             b.arg(&map).arg(&nb).arg(&ns).arg(&dk).arg(&dv).arg(&sk).arg(&sv).arg(&blk);
@@ -3532,14 +3576,14 @@ impl<'a> Engine<'a> {
         // kv_only (no attention reads the prefix): the copy holds only the pages the rows touch.
         let from = if kv_only { p0 / KVP * KVP } else { 0 };
         let base = |k: &CudaSlice<f16>, f: usize| k.device_ptr(&s).0 - (f * kvp * 2) as u64;
-        if let Some((ll, end, cap, f, k, v)) = self.kv_pf.as_ref() {
+        if let Some((ll, end, cap, f, k, v, _)) = self.kv_pf.as_ref() {
             if *ll == l && *end == p0 && p0 + t <= *cap && *f <= from {
                 return Ok(Some((base(k, *f), base(v, *f))));
             }
         }
         // A prefetch for this layer and pass (K.2b): the main stream waits for it (the exposed part is timed).
         if !kv_only && matches!(self.kv_pre.as_ref(), Some(pre) if pre.0 == l && pre.1 == p0 && p0 + t <= pre.2) {
-            let (_, _, cap, k, v, ready) = self.kv_pre.take().unwrap();
+            let (_, _, cap, k, v, recs, ready) = self.kv_pre.take().unwrap();
             let timed = std::env::var("BESPOKE_KV_STATS").is_ok();
             let e0 = if timed { Some(s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?) } else { None };
             s.wait(&ready)?;
@@ -3548,7 +3592,10 @@ impl<'a> Engine<'a> {
                 self.kv_tm.push((e0, e1, 3));
             }
             let ptrs = (k.device_ptr(&s).0, v.device_ptr(&s).0);
-            self.kv_pf = Some((l, p0, cap, 0, k, v));
+            if let Some((rk, rv)) = recs.as_ref() {
+                self.kv_deq(rk.device_ptr(&s).0, rv.device_ptr(&s).0, ptrs.0, ptrs.1, 0, p0)?;
+            }
+            self.kv_pf = Some((l, p0, cap, 0, k, v, recs));
             return Ok(Some(ptrs));
         }
         self.kv_pf = None;
@@ -3558,7 +3605,20 @@ impl<'a> Engine<'a> {
         let v = tmp::<f16>(&s, (cap - from) * kvp)?;
         let timed = std::env::var("BESPOKE_KV_STATS").is_ok();
         let e0 = if timed { Some(s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?) } else { None };
-        if p0 > from {
+        let rec = kv.kv_cell;
+        let recs: KvRecs = if kv_q8() { Some((tmp::<u8>(&s, (cap - from) * rec)?, tmp::<u8>(&s, (cap - from) * rec)?)) } else { None };
+        if let (Some((rk, rv)), true) = (recs.as_ref(), p0 > from) {
+            // q8 (WORKPLAN Q.2): the prefix's records by DMA, dequantized into the staging copy.
+            let n = (p0 - from) * rec;
+            for (d, h) in [(rk.device_ptr(&s).0, hk), (rv.device_ptr(&s).0, hv)] {
+                for (o, len) in pin_split_at(from * rec, n, 65536 * rec) {
+                    let r = unsafe { cudarc::driver::sys::cuMemcpyHtoDAsync_v2(d + o as u64, h.add(from * rec + o) as *const _, len, s.cu_stream()) };
+                    ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "KV stage-in (q8): {r:?}");
+                }
+            }
+            let fr = (from * rec) as u64;
+            self.kv_deq(rk.device_ptr(&s).0 - fr, rv.device_ptr(&s).0 - fr, base(&k, from), base(&v, from), from, p0)?;
+        } else if p0 > from {
             let n = (p0 - from) * kvp * 2;
             for (d, h) in [(k.device_ptr(&s).0, hk), (v.device_ptr(&s).0, hv)] {
                 for (o, len) in pin_split(from * kvp * 2, n) {
@@ -3571,12 +3631,41 @@ impl<'a> Engine<'a> {
             let e1 = s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
             self.kv_tm.push((e0, e1, 0));
         }
+        let per = if recs.is_some() { rec } else { kvp * 2 };
         let kvs = self.layers[l].kvs.as_mut().unwrap();
-        kvs.pf_in += (2 * (p0 - from) * kvp * 2) as u64;
+        kvs.pf_in += (2 * (p0 - from) * per) as u64;
         kvs.pf_passes += 1;
         let ptrs = (base(&k, from), base(&v, from));
-        self.kv_pf = Some((l, p0, cap, from, k, v));
+        self.kv_pf = Some((l, p0, cap, from, k, v, recs));
         Ok(Some(ptrs))
+    }
+
+    /// Dequantize q8 records of cells [c0, c1) into fp16 rows (base pointers: cell c at c * rec / c * kvp * 2).
+    fn kv_deq(&self, rk: u64, rv: u64, k: u64, v: u64, c0: usize, c1: usize) -> Result<()> {
+        if c1 <= c0 {
+            return Ok(());
+        }
+        let s = &self.gpu.stream;
+        let (nkv, hd) = (self.cfg.num_key_value_heads as i32, self.cfg.head_dim as i32);
+        let (a, b_) = (c0 as i64, c1 as i64);
+        let mut b = s.launch_builder(&self.k.kv_deq_rows);
+        b.arg(&rk).arg(&rv).arg(&k).arg(&v).arg(&a).arg(&b_).arg(&nkv).arg(&hd);
+        unsafe { b.launch(grid(((c1 - c0) * self.cfg.num_key_value_heads * self.cfg.head_dim).div_ceil(256).min(82 * 16), 256, 0))? };
+        Ok(())
+    }
+
+    /// q8 KV: device record base pointers (K, V; cell c at c * rec) of layer `l`'s live staging copy for attn_prep_rows;
+    /// (0, 0) when none (fp16, or the layer is not streamed).
+    pub(crate) fn kv_stage_rec(&self, l: usize) -> (u64, u64) {
+        use cudarc::driver::DevicePtr;
+        let s = &self.gpu.stream;
+        match self.kv_pf.as_ref() {
+            Some((ll, _, _, f, _, _, Some((rk, rv)))) if *ll == l => {
+                let o = (*f * self.layers[l].kvs.as_ref().map(|kv| kv.kv_cell).unwrap_or(0)) as u64;
+                (rk.device_ptr(s).0 - o, rv.device_ptr(s).0 - o)
+            }
+            _ => (0, 0),
+        }
     }
 
     /// KV streaming prefetch (K.2b, Strata's kv_prefetch_after), called at the start of each layer of a prefill pass
@@ -3598,19 +3687,24 @@ impl<'a> Engine<'a> {
         let s = self.gpu.stream.clone();
         let kvp = self.cfg.num_key_value_heads * self.cfg.head_dim;
         let kv = self.layers[la].kvs.as_ref().unwrap();
-        let (hk, hv) = (kv.host_k, kv.host_v);
+        let (hk, hv, rec) = (kv.host_k, kv.host_v, kv.kv_cell);
         let cap = p0.max(self.kv_pf_end).min(kv.cells).div_ceil(KVP) * KVP;
         let k = tmp::<f16>(&s, cap * kvp)?;
         let v = tmp::<f16>(&s, cap * kvp)?;
+        let recs: KvRecs = if kv_q8() { Some((tmp::<u8>(&s, cap * rec)?, tmp::<u8>(&s, cap * rec)?)) } else { None };
         // The copy stream writes the buffers only after the main stream has them (stream-ordered allocation).
         let have = s.record_event(None)?;
         self.copy.wait(&have)?;
         let timed = std::env::var("BESPOKE_KV_STATS").is_ok();
         let flags = Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT);
         let e0 = if timed { Some(self.copy.record_event(flags)?) } else { None };
-        let n = p0 * kvp * 2;
-        for (d, h) in [(k.device_ptr(&s).0, hk), (v.device_ptr(&s).0, hv)] {
-            for (o, len) in pin_split(0, n) {
+        // q8 (WORKPLAN Q.2): the records; kv_stage_in dequantizes them on the main stream when it takes the copy.
+        let (n, dsts, chunk) = match recs.as_ref() {
+            Some((rk, rv)) => (p0 * rec, [rk.device_ptr(&s).0, rv.device_ptr(&s).0], 65536 * rec),
+            None => (p0 * kvp * 2, [k.device_ptr(&s).0, v.device_ptr(&s).0], KV_PIN_SPLIT),
+        };
+        for (d, h) in [(dsts[0], hk), (dsts[1], hv)] {
+            for (o, len) in pin_split_at(0, n, chunk) {
                 let r = unsafe { cudarc::driver::sys::cuMemcpyHtoDAsync_v2(d + o as u64, h.add(o) as *const _, len, self.copy.cu_stream()) };
                 ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "KV prefetch: {r:?}");
             }
@@ -3623,7 +3717,7 @@ impl<'a> Engine<'a> {
         let kvs = self.layers[la].kvs.as_mut().unwrap();
         kvs.pf_in += (2 * n) as u64;
         kvs.pf_passes += 1;
-        self.kv_pre = Some((la, p0, cap, k, v, ready));
+        self.kv_pre = Some((la, p0, cap, k, v, recs, ready));
         Ok(())
     }
 
@@ -3635,7 +3729,7 @@ impl<'a> Engine<'a> {
         let kvp = self.cfg.num_key_value_heads * self.cfg.head_dim;
         // Offset base pointers (cell c at c * kvp), as kv_stage_in hands them out.
         let (stk, stv) = match self.kv_pf.as_ref() {
-            Some((ll, _, _, f, k, v)) if *ll == l && self.layers[l].kvs.is_some() => {
+            Some((ll, _, _, f, k, v, _)) if *ll == l && self.layers[l].kvs.is_some() => {
                 let o = (*f * kvp * 2) as u64;
                 (k.device_ptr(&s).0 - o, v.device_ptr(&s).0 - o)
             }
@@ -3647,9 +3741,12 @@ impl<'a> Engine<'a> {
         let (sk, sv) = (st.kcache.as_ref().unwrap().device_ptr(&s).0, st.vcache.as_ref().unwrap().device_ptr(&s).0);
         let timed = std::env::var("BESPOKE_KV_STATS").is_ok();
         let e0 = if timed { Some(s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?) } else { None };
-        let (off, n) = (p0 * kvp * 2, t * kvp * 2);
-        for (h, d) in [(hk, stk), (hv, stv)] {
-            for (o, len) in pin_split(off, n) {
+        let (rkb, rvb) = self.kv_stage_rec(l);
+        let rec = self.layers[l].kvs.as_ref().unwrap().kv_cell;
+        // q8 (WORKPLAN Q.2): the cells' records go to the host copy; the staging copy holds x' for the pool pages.
+        let (off, n, srcs, chunk) = if rkb != 0 { (p0 * rec, t * rec, [rkb, rvb], 65536 * rec) } else { (p0 * kvp * 2, t * kvp * 2, [stk, stv], KV_PIN_SPLIT) };
+        for (h, d) in [(hk, srcs[0]), (hv, srcs[1])] {
+            for (o, len) in pin_split_at(off, n, chunk) {
                 let r = unsafe { cudarc::driver::sys::cuMemcpyDtoHAsync_v2(h.add(off + o) as *mut _, d + (off + o) as u64, len, s.cu_stream()) };
                 ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "KV publish: {r:?}");
             }

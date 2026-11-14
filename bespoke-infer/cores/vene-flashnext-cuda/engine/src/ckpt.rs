@@ -140,7 +140,7 @@ impl<'a> BlobWriter<'a> {
         let mut done = 0;
         for (p, len) in self.spans(n) {
             // Cut at the KV host copy's registration boundaries (crate::flashnext::pin_split; harmless for device memory).
-            for (o, l) in crate::flashnext::pin_split(done, len) {
+            for (o, l) in crate::flashnext::pin_split_at(done, len, 1 << 20) {
                 let r = unsafe { sys::cuMemcpyDtoH_v2((p as *mut u8).add(o) as *mut _, dp + (done + o) as u64, l) };
                 ensure!(r == sys::CUresult::CUDA_SUCCESS, "checkpoint export copy: {r:?}");
             }

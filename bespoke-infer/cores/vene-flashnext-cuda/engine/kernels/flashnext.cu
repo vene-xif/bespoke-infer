@@ -10,6 +10,38 @@
 // the code before scaling existed. `ang` = the site's trained angle (pos * inv_freq of pair i), rot = rotated dims.
 struct RopeYarn { int on; float freq_scale, ext_factor, attn_factor, beta_fast, beta_slow, orig_ctx; };
 __constant__ RopeYarn g_rope;
+
+// q8 KV cache (WORKPLAN Q.2, Strata's kv_q8.hpp format and arithmetic): int8 codes with one fp16 scale per 64 values
+// of a cell's KV head; scale = fp16_rn(max|x| / 127), code = clamp(rint(x / float(scale)), -127, 127), stored value
+// x' = fp16_rn(code * float(scale)), quantized from the f32 value. g_kvq8 = 1 (set once at load): every K / V write
+// stores x' (attention kernels unchanged) and a streamed layer's host copy holds per-cell records
+// [nkv * hd codes][nkv * hd / 64 fp16 scales]. 0: fp16 K / V, as before.
+__constant__ int g_kvq8;
+#define KVQ_G 64
+__device__ __forceinline__ size_t kvq_rec(int nkv, int hd) { return (size_t) nkv * hd + (size_t) nkv * (hd / KVQ_G) * 2; }
+// x: this thread's value of a 64-thread-aligned group (threads d .. d of a block, group = d / 64); red: 8+ floats of
+// shared memory; every thread of the block must call it (it synchronizes). Returns the code; *sbits the scale bits.
+__device__ __forceinline__ int kvq_quant(float x, int d, float* red, unsigned short* sbits)
+{
+    float a = fabsf(x);
+    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+    __syncthreads();
+    if ((d & 31) == 0) red[d >> 5] = a;
+    __syncthreads();
+    const int w = (d >> 5) & ~1;
+    const float amax = fmaxf(red[w], red[w + 1]);
+    const half sh = __float2half_rn(amax / 127.0f);
+    const float sf = __half2float(sh);
+    int q = 0;
+    if (sf > 0.0f)
+    {
+        q = __float2int_rn(x / sf);
+        q = q < -127 ? -127 : (q > 127 ? 127 : q);
+    }
+    *sbits = __half_as_ushort(sh);
+    return q;
+}
+__device__ __forceinline__ half kvq_deq(int q, unsigned short sbits) { return __float2half_rn((float) q * __half2float(__ushort_as_half(sbits))); }
 __device__ __forceinline__ void rope_sc(double ang, int i, int rot, float theta, float& sn, float& cs)
 {
     if (!g_rope.on) { sn = (float) sin(ang); cs = (float) cos(ang); return; }
@@ -381,14 +413,43 @@ __device__ __forceinline__ void attn_prep_body(const float* __restrict__ q_raw, 
     if (is_q) { q[hh * hd + d] = x; gate[hh * hd + d] = q_raw[hh * 2 * hd + hd + d]; }
     else
     {
-        const half kx = __float2half(x), vx = __float2half(v_raw[hh * hd + d]);
+        half kx = __float2half(x), vx = __float2half(v_raw[hh * hd + d]);
         size_t row = pos;
+        int ck = 0, cv = 0;
+        unsigned short sk = 0, sv = 0;
+        if (g_kvq8)
+        {
+            // q8 KV: quantize the f32 values (this block = one KV head, hd threads), store x' (Strata kv_append_q8).
+            __shared__ float qred[16];
+            ck = kvq_quant(x, d, qred, &sk);
+            cv = kvq_quant(v_raw[hh * hd + d], d, qred, &sv);
+            kx = kvq_deq(ck, sk);
+            vx = kvq_deq(cv, sv);
+        }
         if (kvpt)
         {
-            // KV streaming (Phase K): the host copy always (identity layout), the VRAM slot only if the block is resident.
-            const size_t hi = ((size_t) pos * nkv + hh) * hd + d;
-            hk[hi] = kx;
-            hv[hi] = vx;
+            // KV streaming (Phase K): the host copy always (identity layout; q8: the cell's record), the VRAM slot only
+            // if the block is resident.
+            if (g_kvq8)
+            {
+                const size_t rec = kvq_rec(nkv, hd);
+                unsigned char* rk = reinterpret_cast<unsigned char*>(hk) + (size_t) pos * rec;
+                unsigned char* rv = reinterpret_cast<unsigned char*>(hv) + (size_t) pos * rec;
+                rk[hh * hd + d] = (unsigned char) (signed char) ck;
+                rv[hh * hd + d] = (unsigned char) (signed char) cv;
+                if ((d & (KVQ_G - 1)) == 0)
+                {
+                    const size_t so = (size_t) nkv * hd + (size_t) (hh * (hd / KVQ_G) + d / KVQ_G) * 2;
+                    *reinterpret_cast<unsigned short*>(rk + so) = sk;
+                    *reinterpret_cast<unsigned short*>(rv + so) = sv;
+                }
+            }
+            else
+            {
+                const size_t hi = ((size_t) pos * nkv + hh) * hd + d;
+                hk[hi] = kx;
+                hv[hi] = vx;
+            }
             const int sl = kvpt[pos / KVP];
             if (sl < 0) return;
             row = (size_t) sl * KVP + pos % KVP;
@@ -6182,6 +6243,48 @@ extern "C" __global__ void kv_copy(const int* __restrict__ map, int n_blocks, in
         uint4* kd = reinterpret_cast<uint4*>(sk + sl * blk);
         uint4* vd = reinterpret_cast<uint4*>(sv + sl * blk);
         for (int i = threadIdx.x; i < blk / 8; i += blockDim.x) { kd[i] = ks[i]; vd[i] = vs[i]; }
+    }
+}
+
+// kv_copy for q8 host records (WORKPLAN Q.2): each missed block's KVP cells dequantized into its slot (x', the values
+// the append stored). grid-stride over missed blocks, 128 threads.
+extern "C" __global__ void kv_copy_q8(const int* __restrict__ map, int n_blocks, int n_slots, const unsigned char* __restrict__ hk,
+                                      const unsigned char* __restrict__ hv, half* __restrict__ sk, half* __restrict__ sv, int nkv, int hd)
+{
+    const int* miss_block = map + KV_CTL + n_blocks + 3 * n_slots;
+    const int* miss_slot = miss_block + n_slots;
+    const int need = map[2];
+    const size_t rec = kvq_rec(nkv, hd), kvp = (size_t) nkv * hd;
+    for (int k = blockIdx.x; k < need; k += gridDim.x)
+    {
+        const size_t b = miss_block[k], sl = miss_slot[k];
+        for (size_t i = threadIdx.x; i < KVP * kvp; i += blockDim.x)
+        {
+            const size_t c = i / kvp, j = i % kvp;
+            const unsigned char* rk = hk + (b * KVP + c) * rec;
+            const unsigned char* rv = hv + (b * KVP + c) * rec;
+            const size_t so = kvp + (j / KVQ_G) * 2;
+            sk[(sl * KVP + c) * kvp + j] = kvq_deq((signed char) rk[j], *reinterpret_cast<const unsigned short*>(rk + so));
+            sv[(sl * KVP + c) * kvp + j] = kvq_deq((signed char) rv[j], *reinterpret_cast<const unsigned short*>(rv + so));
+        }
+    }
+}
+
+// Cells [c0, c1) of q8 records (rec arrays: cell c at c * rec) dequantized into fp16 rows (cell c at c * nkv * hd):
+// the prefill staging copy's prefix after its records arrive (WORKPLAN Q.2). grid-stride, any launch shape.
+extern "C" __global__ void kv_deq_rows(const unsigned char* __restrict__ rk_, const unsigned char* __restrict__ rv_, half* __restrict__ k,
+                                       half* __restrict__ v, long long c0, long long c1, int nkv, int hd)
+{
+    const size_t rec = kvq_rec(nkv, hd), kvp = (size_t) nkv * hd;
+    const size_t n = (size_t) (c1 - c0) * kvp;
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x)
+    {
+        const size_t c = (size_t) c0 + i / kvp, j = i % kvp;
+        const unsigned char* rk = rk_ + c * rec;
+        const unsigned char* rv = rv_ + c * rec;
+        const size_t so = kvp + (j / KVQ_G) * 2;
+        k[c * kvp + j] = kvq_deq((signed char) rk[j], *reinterpret_cast<const unsigned short*>(rk + so));
+        v[c * kvp + j] = kvq_deq((signed char) rv[j], *reinterpret_cast<const unsigned short*>(rv + so));
     }
 }
 

@@ -79,6 +79,7 @@ impl PrefillKernels {
     pub fn load(ctx: &Arc<cudarc::driver::CudaContext>) -> Result<PrefillKernels> {
         let m = ctx.load_module(Ptx::from_binary(crate::cubins::PREFILL.to_vec()))?;
         crate::flashnext::rope_yarn_set(&m, &ctx.default_stream())?;
+        crate::flashnext::kvq8_set(&m, &ctx.default_stream())?;
         let f = |n: &str| m.load_function(n);
         let gdn = f("gdn_seq")?;
         // The GDN scan keeps a 128 x 128 f32 state (64 KiB) in shared memory.
@@ -667,7 +668,8 @@ impl<'a> Engine<'a> {
             // KV streaming (Phase K): one layer's staging copy up to the prompt's end lives beside the pass (it grows with
             // depth, not with the pass: ~2 KiB per cell for K and V; the W5 64k OOM, L-105).
             let kv_stage = if self.layers.iter().any(|st| st.kvs.is_some()) {
-                (self.pos + tokens.len()).div_ceil(crate::flashnext::KVP) * crate::flashnext::KVP * self.cfg.num_key_value_heads * self.cfg.head_dim * 2 * 2
+                (self.pos + tokens.len()).div_ceil(crate::flashnext::KVP) * crate::flashnext::KVP
+                    * (self.cfg.num_key_value_heads * self.cfg.head_dim * 2 + if crate::flashnext::kv_q8() { crate::flashnext::kvq_rec(&self.cfg) } else { 0 }) * 2
             } else {
                 0
             };
@@ -1788,6 +1790,8 @@ impl<'a> Engine<'a> {
                 None
             };
             let null: u64 = 0;
+            // q8 KV: the staging copy's records for the host copy (WORKPLAN Q.2); zeros otherwise.
+            let (krec, vrec) = self.kv_stage_rec(l);
             let mut b = s.launch_builder(&pk.attn_prep);
             b.arg(&q_raw).arg(&k_raw).arg(&v_raw).arg(&qn.data).arg(&kn.data).arg(&qn.wtype).arg(&mut q).arg(&mut gate)
                 .arg(&kptr).arg(&vptr).arg(&nhi).arg(&nkvi).arg(&hdi).arg(&rot).arg(&p0i)
@@ -1796,6 +1800,7 @@ impl<'a> Engine<'a> {
                 Some(tab) => b.arg(tab),
                 None => b.arg(&null),
             };
+            b.arg(&krec).arg(&vrec);
             unsafe { b.launch(g2(nh + nkv, t, hd as u32, 0))? };
         }
         // Indexer: raw keys + queries for the rows, block keys for blocks completed in this ubatch.
