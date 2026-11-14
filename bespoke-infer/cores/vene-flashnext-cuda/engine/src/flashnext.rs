@@ -3227,7 +3227,18 @@ impl<'a> Engine<'a> {
         self.mtp_run(next_token, offset, true)?;
         let t1 = std::time::Instant::now();
         let s = self.gpu.stream.clone();
-        let (ids, vals) = (s.clone_dtoh(&self.mtp_tk_ids)?, s.clone_dtoh(&self.mtp_tk_vals)?);
+        // Both 32-entry rows with one sync (D.S W1.3).
+        let (mut ids, mut vals) = (vec![0i32; 32], vec![0f32; 32]);
+        unsafe {
+            use cudarc::driver::DevicePtr;
+            let st = s.cu_stream();
+            for (dst, src, n) in [(ids.as_mut_ptr() as *mut std::ffi::c_void, self.mtp_tk_ids.device_ptr(&s).0, 128usize),
+                                  (vals.as_mut_ptr() as *mut std::ffi::c_void, self.mtp_tk_vals.device_ptr(&s).0, 128usize)] {
+                let rc = cudarc::driver::sys::cuMemcpyDtoHAsync_v2(dst, src, n, st);
+                ensure!(rc == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "top-k copy: {rc:?}");
+            }
+        }
+        s.synchronize()?;
         if std::env::var("BESPOKE_HOST_TIME").is_ok() {
             use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
             static N: AtomicU64 = AtomicU64::new(0);
@@ -3323,6 +3334,10 @@ impl<'a> Engine<'a> {
                 Ok(())
             })();
             res.and_then(|_| {
+                // Top-32 only (pick2 mode 2): the pick is not computed, nothing to read (D.S W1.3).
+                if self.mtp_mode == 2 && Self::pick2() {
+                    return Ok(vec![]);
+                }
                 let (i, f) = (s.clone_dtoh(&self.mtp_pick_i)?[0], s.clone_dtoh(&self.mtp_pick_f)?[0]);
                 Ok(vec![self.dmap(i) as f32, f])
             })

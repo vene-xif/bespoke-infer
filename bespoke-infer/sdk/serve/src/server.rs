@@ -198,6 +198,7 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
         // the sampler's (BESPOKE_SPEC_SAMPLE=0: exact-match acceptance of greedy drafts instead).
         let spec_sample = job.params.temperature > 0.0 && std::env::var("BESPOKE_SPEC_SAMPLE").as_deref() != Ok("0");
         let spec_pmin: f32 = std::env::var("BESPOKE_SPEC_PMIN").ok().and_then(|v| v.parse().ok()).unwrap_or(0.7);
+        let greedy_drafts = std::env::var("BESPOKE_SPEC_DRAFT").as_deref() == Ok("greedy");
         const SALT_D: u64 = 0x5d4a_11c3_9e37_79b9;
         const SALT_A: u64 = 0x2545_f491_4f6c_dd1d;
         const SALT_R: u64 = 0x9e37_79b9_7f4a_7c15;
@@ -263,9 +264,16 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
                             break;
                         }
                     }
-                    let q = crate::sampler::dist_from_cands(&c, &job.params);
-                    let dpos = plen + generated.len() as u64 + j as u64;
-                    let d = crate::sampler::draw(&q, crate::sampler::uniform(job.params.seed ^ SALT_D, dpos));
+                    // BESPOKE_SPEC_DRAFT=greedy (D.S W1.2, Strata's default): the drafter's argmax, q a point mass —
+                    // accepted with probability p(d), a rejection drawn from p without d (the residual below): exact.
+                    // The candidates are descending, ties by lower id (argmax_final's rule). Default: q-sampled drafts.
+                    let (d, q) = if greedy_drafts {
+                        (c[0].0, vec![(c[0].0, 1.0f64)])
+                    } else {
+                        let q = crate::sampler::dist_from_cands(&c, &job.params);
+                        let dpos = plen + generated.len() as u64 + j as u64;
+                        (crate::sampler::draw(&q, crate::sampler::uniform(job.params.seed ^ SALT_D, dpos)), q)
+                    };
                     drafts.push(d);
                     qs.push(q);
                     prev = d;

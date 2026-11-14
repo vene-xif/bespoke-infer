@@ -1341,9 +1341,11 @@ impl bespoke_serve::Backend for GpuBackend<'_> {
         }
         self.pending.push(prev);
         {
-            let mut all = self.toks.clone();
-            all.extend_from_slice(&self.pending);
-            let ids = bespoke_model::flashnext::ngram_rows_at(&self.eng.cfg, &self.eng.ngram, &all, all.len() - 1);
+            // The history plus the pending rows without cloning it (D.S W1.3: 128 KB per draft at 32k).
+            let n = self.toks.len();
+            self.toks.extend_from_slice(&self.pending);
+            let ids = bespoke_model::flashnext::ngram_rows_at(&self.eng.cfg, &self.eng.ngram, &self.toks, self.toks.len() - 1);
+            self.toks.truncate(n);
             self.eng.ngram.prefetch(ids);
         }
         Ok(Some(self.eng.mtp_draft_topk(prev, offset)?))
