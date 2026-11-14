@@ -199,6 +199,11 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
         let spec_sample = job.params.temperature > 0.0 && std::env::var("BESPOKE_SPEC_SAMPLE").as_deref() != Ok("0");
         let spec_pmin: f32 = std::env::var("BESPOKE_SPEC_PMIN").ok().and_then(|v| v.parse().ok()).unwrap_or(0.7);
         let greedy_drafts = std::env::var("BESPOKE_SPEC_DRAFT").as_deref() == Ok("greedy");
+        // D.S.W3: BESPOKE_SPEC_RULE=cost keeps drafting while the product of the drafts' gate probabilities stays >=
+        // BESPOKE_SPEC_THETA (default 0.36 = (row + draft cost) / ms per token, WORKPLAN D.S.W3); default: the per-draft
+        // BESPOKE_SPEC_PMIN cut. Exact either way (only the window length changes).
+        let cost_rule = std::env::var("BESPOKE_SPEC_RULE").as_deref() == Ok("cost");
+        let theta: f32 = std::env::var("BESPOKE_SPEC_THETA").ok().and_then(|v| v.parse().ok()).unwrap_or(0.36);
         const SALT_D: u64 = 0x5d4a_11c3_9e37_79b9;
         const SALT_A: u64 = 0x2545_f491_4f6c_dd1d;
         const SALT_R: u64 = 0x9e37_79b9_7f4a_7c15;
@@ -259,7 +264,14 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
                     // may be the verified token alone) and the greedy path (cuda LOG L-068). BESPOKE_SPEC_PMIN_FIRST=0:
                     // the old rule (always one draft).
                     let cut_first = std::env::var("BESPOKE_SPEC_PMIN_FIRST").as_deref() != Ok("0");
-                    if (j > 0 || cut_first) && spec_pmin > 0.0 {
+                    if cost_rule {
+                        let m = c.iter().map(|x| x.1).fold(f32::NEG_INFINITY, f32::max);
+                        let z: f32 = c.iter().map(|x| (x.1 - m).exp()).sum();
+                        let chain: f32 = gate_ps.iter().product::<f32>() * (1.0 / z);
+                        if chain < theta {
+                            break;
+                        }
+                    } else if (j > 0 || cut_first) && spec_pmin > 0.0 {
                         let m = c.iter().map(|x| x.1).fold(f32::NEG_INFINITY, f32::max);
                         let z: f32 = c.iter().map(|x| (x.1 - m).exp()).sum();
                         if 1.0 / z < spec_pmin {
