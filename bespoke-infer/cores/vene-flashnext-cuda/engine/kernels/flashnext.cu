@@ -1231,6 +1231,22 @@ __device__ __forceinline__ void unpack8(uint4 v, int wtype, float* o)
 // y[out] = W[out, in] · x, 16-byte vector loads (in % 8 == 0). rows_per_block warps-per-row layout:
 // block_rows > 0: each warp owns one row (blockDim/32 rows per block); block_rows == 0: a whole block per row
 // (long rows, few of them). Fixed-order reductions.
+// Token embeddings on the device (D.S.W0b): row prm[8 r + 7] (the token id) of the pinned, device-mapped embedding
+// table (bf16 or f16), converted exactly to f32 and written hc times: out[(r * hc + st) * h + i]. grid (rows), 256 thr.
+extern "C" __global__ void emb_gather(const unsigned short* __restrict__ table, int bf16, const int* __restrict__ prm,
+                                      int h, int hc, float* __restrict__ out)
+{
+    const int r = blockIdx.x;
+    const size_t id = (size_t) prm[8 * r + 7];
+    const unsigned short* row = table + id * h;
+    for (int i = threadIdx.x; i < h; i += blockDim.x)
+    {
+        const unsigned short b = row[i];
+        const float v = bf16 ? __uint_as_float((unsigned) b << 16) : __half2float(__ushort_as_half(b));
+        for (int st = 0; st < hc; ++st) out[((size_t) r * hc + st) * h + i] = v;
+    }
+}
+
 // wtype 5 -> f16 (exact: every value is f16-representable), one thread per 8 values: the prefill GEMMs read raw f16.
 extern "C" __global__ void w5_to_f16(const void* __restrict__ w, uint4* __restrict__ out, int rows, int in)
 {

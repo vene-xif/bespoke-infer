@@ -847,7 +847,7 @@ impl<'a> Engine<'a> {
         let t_ng = tn.elapsed();
         for (r, &tok) in tokens.iter().enumerate() {
             let ta = std::time::Instant::now();
-            let emb = self.ck.row_f32(&format!("{P}.embed_tokens.weight"), tok as usize)?;
+            let emb = if self.emb_tab == 0 { self.ck.row_f32(&format!("{P}.embed_tokens.weight"), tok as usize)? } else { vec![] };
             let tb = std::time::Instant::now();
             let mut ng = Vec::with_capacity(c.ple_embed_dim);
             for _ in &ngram_ids[r] {
@@ -858,10 +858,12 @@ impl<'a> Engine<'a> {
             let dense = n_vis <= c.indexer_budget;
             let nb = n_vis / ratio;
             let n_sel = if dense { n_vis } else { c.indexer_budget + (n_vis - nb * ratio) };
-            let prm = [(p0 + r) as i32, n_vis as i32, n_sel as i32, nb as i32, n_sel.div_ceil(64) as i32, 0, 0, 0];
+            let prm = [(p0 + r) as i32, n_vis as i32, n_sel as i32, nb as i32, n_sel.div_ceil(64) as i32, 0, 0, tok as i32];
             unsafe {
-                for st in 0..hc {
-                    std::ptr::copy_nonoverlapping(emb.as_ptr(), self.emb_m_host.add((r * hc + st) * h), h);
+                if self.emb_tab == 0 {
+                    for st in 0..hc {
+                        std::ptr::copy_nonoverlapping(emb.as_ptr(), self.emb_m_host.add((r * hc + st) * h), h);
+                    }
                 }
                 std::ptr::copy_nonoverlapping(ng.as_ptr(), self.ng_m_host.add(r * c.ple_embed_dim), ng.len());
                 std::ptr::copy_nonoverlapping(prm.as_ptr(), self.prm_m_host.add(r * 8), 8);
@@ -1107,7 +1109,7 @@ impl<'a> Engine<'a> {
             Ok(())
         };
         cp(self.prm_m_dev.device_ptr(&s).0, self.prm_m_host as *const _, 8 * 8 * 4)?;
-        cp(self.emb_m_dev.device_ptr(&s).0, self.emb_m_host as *const _, t * row * 4)?;
+        self.emb_stage_into(&s, self.prm_m_dev.device_ptr(&s).0, self.emb_m_dev.device_ptr(&s).0, self.emb_m_host, t, c.hc_count)?;
         cp(self.ng_m_dev.device_ptr(&s).0, self.ng_m_host as *const _, t * c.ple_embed_dim * 4)?;
         s.memset_zeros(&mut self.stage_ctr)?;
         // Recurrent state before this step (for speculation rollback; not needed with D.S.W11 G1's commit).

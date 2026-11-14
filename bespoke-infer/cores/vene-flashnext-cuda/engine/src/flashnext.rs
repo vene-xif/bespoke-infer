@@ -822,6 +822,7 @@ struct Kernels {
     // KV streaming (Phase K)
     pub(crate) kv_resolve: CudaFunction,
     pub(crate) kv_copy: CudaFunction,
+    pub(crate) emb_gather: CudaFunction,
     pub(crate) hc_down_inj_v3: CudaFunction,
     pub(crate) hc_up_mix_v3: CudaFunction,
     pub(crate) w5_to_f16: CudaFunction,
@@ -1305,6 +1306,10 @@ pub struct Engine<'a> {
     mtp_pick_f: CudaSlice<f32>,
     /// Pinned [pick id, pick prob bits]: both read with one sync per draft (D.S.W1 4a).
     pick_host: *mut u32,
+    /// D.S.W0b: the embedding table in pinned, device-mapped host memory (device address, bf16 = 1 / f16 = 0); 0 when off
+    /// (BESPOKE_EMB_GPU=0): the host converts and stages the row as before.
+    pub(crate) emb_tab: u64,
+    pub(crate) emb_bf16: i32,
     mtp_tk_ids: CudaSlice<i32>,
     mtp_tk_vals: CudaSlice<f32>,
     pub(crate) layers: Vec<LayerState>,
@@ -2212,6 +2217,7 @@ impl<'a> Engine<'a> {
             attn_prep_r: f("attn_prep_r")?,
             kv_resolve: f("kv_resolve")?,
             kv_copy: f("kv_copy")?,
+            emb_gather: f("emb_gather")?,
             hc_down_inj_v3: f("hc_down_inj_v3")?,
             hc_up_mix_v3: f("hc_up_mix_v3")?,
             w5_to_f16: f("w5_to_f16")?,
@@ -2519,6 +2525,26 @@ impl<'a> Engine<'a> {
             ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "pinned staging: {r:?}");
             Ok(p)
         };
+        // D.S.W0b: embedding table pinned + device-mapped (1.27 GB host RAM, no VRAM), gathered on the device.
+        let (emb_tab, emb_bf16) = if std::env::var("BESPOKE_EMB_GPU").as_deref() != Ok("0") {
+            let t = ck.tensor(&format!("{P}.embed_tokens.weight"))?;
+            let bf = match t.dtype() {
+                Dtype::BF16 => 1,
+                Dtype::F16 => 0,
+                d => anyhow::bail!("embedding dtype {d:?}"),
+            };
+            let bytes = t.data();
+            let mut p: *mut std::ffi::c_void = std::ptr::null_mut();
+            let r = unsafe { cudarc::driver::sys::cuMemHostAlloc(&mut p, bytes.len(), 0x01 | 0x02) };
+            ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "embedding table pin: {r:?}");
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), p as *mut u8, bytes.len()) };
+            let mut d: cudarc::driver::sys::CUdeviceptr = 0;
+            let r = unsafe { cudarc::driver::sys::cuMemHostGetDevicePointer_v2(&mut d, p, 0) };
+            ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "embedding table map: {r:?}");
+            (d, bf)
+        } else {
+            (0u64, 0i32)
+        };
         let prm_host = pin(64)? as *mut i32;
         let emb_host = pin(cfg.hc_count * cfg.hidden_size * 4)? as *mut f32;
         let ng_host = pin(cfg.ple_embed_dim * 4)? as *mut f32;
@@ -2589,6 +2615,8 @@ impl<'a> Engine<'a> {
             mtp_pick_i: s.alloc_zeros::<i32>(1)?,
             mtp_pick_f: s.alloc_zeros::<f32>(1)?,
             pick_host: pin(8)? as *mut u32,
+            emb_tab,
+            emb_bf16,
             mtp_tk_ids: s.alloc_zeros::<i32>(32)?,
             mtp_tk_vals: s.alloc_zeros::<f32>(32)?,
             prefill_k: Some(crate::prefill::PrefillKernels::load(&gpu.ctx)?),
@@ -3232,8 +3260,8 @@ impl<'a> Engine<'a> {
         let c = self.cfg.clone();
         let (h, hc) = (c.hidden_size, c.hc_count);
         let s = self.gpu.stream.clone();
-        // Host side: stage this token's inputs and scalars in pinned memory.
-        let emb = self.ck.row_f32(&format!("{P}.embed_tokens.weight"), token as usize)?;
+        // Host side: stage this token's inputs and scalars in pinned memory (the embedding row only without W0b).
+        let emb = if self.emb_tab == 0 { self.ck.row_f32(&format!("{P}.embed_tokens.weight"), token as usize)? } else { vec![] };
         let mut ng = Vec::with_capacity(c.ple_embed_dim);
         for &id in ngram_ids {
             ng.extend(self.ngram.row(id)?);
@@ -3243,10 +3271,12 @@ impl<'a> Engine<'a> {
         let dense = n_vis <= c.indexer_budget;
         let nb = n_vis / ratio;
         let n_sel = if dense { n_vis } else { c.indexer_budget + (n_vis - nb * ratio) };
-        let prm = [self.pos as i32, n_vis as i32, n_sel as i32, nb as i32, n_sel.div_ceil(64) as i32, 0, 0, 0];
+        let prm = [self.pos as i32, n_vis as i32, n_sel as i32, nb as i32, n_sel.div_ceil(64) as i32, 0, 0, token as i32];
         unsafe {
-            for s_ in 0..hc {
-                std::ptr::copy_nonoverlapping(emb.as_ptr(), self.emb_host.add(s_ * h), h);
+            if self.emb_tab == 0 {
+                for s_ in 0..hc {
+                    std::ptr::copy_nonoverlapping(emb.as_ptr(), self.emb_host.add(s_ * h), h);
+                }
             }
             std::ptr::copy_nonoverlapping(ng.as_ptr(), self.ng_host, ng.len());
             std::ptr::copy_nonoverlapping(prm.as_ptr(), self.prm_host, prm.len());
@@ -3522,7 +3552,7 @@ impl<'a> Engine<'a> {
             Ok(())
         };
         cp(self.prm_dev.device_ptr(&s).0, self.prm_host as *const _, 64)?;
-        cp(self.emb_dev.device_ptr(&s).0, self.emb_host as *const _, self.emb_dev.len() * 4)?;
+        self.emb_stage_into(&s, self.prm_dev.device_ptr(&s).0, self.emb_dev.device_ptr(&s).0, self.emb_host, 1, self.cfg.hc_count)?;
         cp(self.ng_dev.device_ptr(&s).0, self.ng_host as *const _, self.ng_dev.len() * 4)?;
         s.memset_zeros(&mut self.stage_ctr)?;
         self.mark("other")?;
@@ -3838,6 +3868,22 @@ impl<'a> Engine<'a> {
         *V.get_or_init(|| std::env::var("BESPOKE_PICK2").as_deref() != Ok("0"))
     }
 
+    /// Token embeddings into `out` ([rows][hc][h] f32): gathered on the device from the token ids at prm[8 r + 7]
+    /// (D.S.W0b), else the host-staged rows copied in (capturable either way).
+    pub(crate) fn emb_stage_into(&self, s: &Arc<cudarc::driver::CudaStream>, prm: u64, out: u64, host: *const f32, rows: usize, hc: usize) -> Result<()> {
+        let h = self.cfg.hidden_size;
+        if self.emb_tab != 0 {
+            let (hi, hci) = (h as i32, hc as i32);
+            let mut b = s.launch_builder(&self.k.emb_gather);
+            b.arg(&self.emb_tab).arg(&self.emb_bf16).arg(&prm).arg(&hi).arg(&hci).arg(&out);
+            unsafe { b.launch(grid(rows, 256, 0))? };
+            return Ok(());
+        }
+        let r = unsafe { cudarc::driver::sys::cuMemcpyHtoDAsync_v2(out, host as *const _, rows * hc * h * 4, s.cu_stream()) };
+        ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "embedding staging copy: {r:?}");
+        Ok(())
+    }
+
     /// The MTP pick (index, probability): two async copies into pinned memory, one sync (D.S.W1 4a; was two
     /// blocking copies per draft).
     fn read_pick(&self) -> Result<(i32, f32)> {
@@ -3880,8 +3926,8 @@ impl<'a> Engine<'a> {
         let dense = n_vis <= c.indexer_budget;
         let nb = n_vis / ratio;
         let n_sel = if dense { n_vis } else { c.indexer_budget + (n_vis - nb * ratio) };
-        let prm = [p as i32, n_vis as i32, n_sel as i32, nb as i32, n_sel.div_ceil(64) as i32, 0, 0, 0];
-        let emb = self.ck.row_f32(&format!("{P}.embed_tokens.weight"), next_token as usize)?;
+        let prm = [p as i32, n_vis as i32, n_sel as i32, nb as i32, n_sel.div_ceil(64) as i32, 0, 0, next_token as i32];
+        let emb = if self.emb_tab == 0 { self.ck.row_f32(&format!("{P}.embed_tokens.weight"), next_token as usize)? } else { vec![0f32; h] };
         unsafe {
             std::ptr::copy_nonoverlapping(emb.as_ptr(), self.emb_host, h);
             std::ptr::copy_nonoverlapping(prm.as_ptr(), self.prm_host, prm.len());
@@ -3969,7 +4015,7 @@ impl<'a> Engine<'a> {
             Ok(())
         };
         cp(self.prm_dev.device_ptr(&s).0, self.prm_host as *const _, 64)?;
-        cp(self.emb_dev.device_ptr(&s).0, self.emb_host as *const _, h * 4)?;
+        self.emb_stage_into(&s, self.prm_dev.device_ptr(&s).0, self.emb_dev.device_ptr(&s).0, self.emb_host, 1, 1)?;
         s.memset_zeros(&mut self.stage_ctr)?;
         let mut e = tmp::<f32>(&s, h)?;
         s.memcpy_dtod(&self.emb_dev.slice(0..h), &mut e)?;
