@@ -1880,7 +1880,7 @@ impl<'a> Engine<'a> {
             ple_conv: f("ple_conv")?,
             b_rot_in: f("batch_rot_in")?,
             v11: std::env::var("BESPOKE_GEMV").is_err(),
-            // One warp per 128-chunk (bit-identical, L-111); BESPOKE_ROT_W=0: the shared-memory butterfly kernels.
+            // One warp per 128-chunk (bit-identical, no gain, L-111): opt-in BESPOKE_ROT_W=1.
             rot_in_xb: f(if Self::rot_w() { "rot_in_xb_w" } else { "rot_in_xb" })?,
             // Decode gap: the loop-overhead-cut body (bit-identical; BESPOKE_GEMV12=0: the original).
             // batch_gemv12 (loop-overhead cut, bit-identical) is slower in the GEMV harness (L-108): opt-in BESPOKE_GEMV12=1.
@@ -2503,9 +2503,10 @@ impl<'a> Engine<'a> {
         Ok(true)
     }
 
-    /// Warp-per-chunk rotation kernels (rot_in_xb_w / rot_out_rows_w: 32-thread blocks, same grid). Default on.
+    /// Warp-per-chunk rotation kernels (rot_in_xb_w / rot_out_rows_w: 32-thread blocks, same grid). Bit-identical but no
+    /// measurable gain end to end (L-111): opt-in BESPOKE_ROT_W=1.
     fn rot_w() -> bool {
-        std::env::var("BESPOKE_ROT_W").as_deref() != Ok("0")
+        std::env::var("BESPOKE_ROT_W").as_deref() == Ok("1")
     }
 
     /// A rotation kernel's launch config: 32 threads per block for the warp-per-chunk kernels.

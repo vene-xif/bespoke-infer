@@ -1691,3 +1691,9 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
 - **End to end (kd.sh, greedy, interleaved x2, serving config):** fingerprints identical (8k 37261ee9…, 32k
   897d5e55…). Plain decode 57.9 / 56.2 → 59.9 / 59.4 t/s (8k), 51.8 / 51.1 → 53.7 / 53.5 (32k); speculative ms per
   round 35.98 / 37.10 → 35.55 / 35.79 (8k), 37.68 / 38.11 → 37.15 / 37.33 (32k). Kept (default).
+
+## L-111 · Rotations one warp per 128-chunk (rot_in_xb_w / rot_out_rows_w) — NO GAIN (BESPOKE_ROT_W=1 opt-in)
+- h128w shuffle butterfly instead of 14 __syncthreads per chunk, 32-thread blocks, same grid; fingerprints identical.
+- kd.sh ms per round (old / warp): 8k 35.23, 35.93 / 35.55, 35.69; 32k 37.15, 37.39 / 37.09, 37.15 — noise. The rotation
+  gap is not the butterfly's synchronization; next step is a per-kernel nsys breakdown of the rotation launches (count
+  and µs per round vs Strata) before another change (recipe step 1 skipped here — the lesson).
