@@ -399,7 +399,7 @@ head + sampling +0.8, GDN / router / norms +1.3. Owner: do these three in sequen
 - [x] (refuted, cuda L-127: cold == warm; the drift is something else — see D.8) D.5 (from D.4) n-gram table page-cache sensitivity: ks.sh cold (posix_fadvise DONTNEED on ngram-pk12.bin) vs warm
   (queued in sim/b10.sh); if it explains the 10 %, options: keep the hot rows pinned (frequency subset), async row
   reads off the critical path, or an fadvise WILLNEED warm-up of the prompt's rows.
-- [ ] D.8 (from L-126 / L-127) Run-to-run drift: identical seeded text 12.1–16.4 ms per token across runs (same rounds
+- [ ] (owner: VENE was in desktop use during these runs — drift expected; re-check when VENE is idle) D.8 (from L-126 / L-127) Run-to-run drift: identical seeded text 12.1–16.4 ms per token across runs (same rounds
   and drafts). Log nvidia-smi dmon (SM / memory clocks, temperature, power, throttle reasons) and host CPU frequency
   during ks.sh runs; find the cause before trusting any non-interleaved number.
 - [ ] D.9 (from L-127) Decode at 200k: gpu-spec-eval OOM after a 204,800-token prefill (KV streaming on). Reproduce
@@ -567,7 +567,8 @@ Decision: extend `cores/vene-flashnext-cuda` (no fork): GGUF formats become more
 descriptor / wtype seam, chosen per tensor at load; GDN, QSA, KV streaming, expert cache, MTP, HC, PLE / n-gram,
 graphs and serving stay shared. Guard: EXL3 kd.sh fingerprints unchanged by every Phase G change.
 
-Quant: unsloth `UD-IQ3_XXS` = 54.83 GB of weights without the n-gram shard (Strata's GSQ-RCO IQ3_S: 54.82 GB), at
+**First target (owner): Strata's GSQ-RCO IQ3_S** (`/mnt/chonker/projects/Strata-data/models/gsq-iq3s/`, the same file
+Strata serves), then unsloth `UD-IQ3_XXS` = 54.83 GB of weights without the n-gram shard (Strata's GSQ-RCO IQ3_S: 54.82 GB), at
 `/mnt/barbara/bespoke/models/Qwen3.8-Flash-Next-UD-IQ3_XXS-gguf` (shards 1–3; shard 4 = IQ4_NL n-gram table, not
 downloaded: we keep the lossless pk12 table) + `MTP/mtp-Qwen3.8-Flash-Next-Q8_0.gguf`. Tensor types (gguf_types.py):
 experts IQ4_NL 21.2 GB / IQ2_S 14.0 / IQ3_XXS 13.5 / IQ4_XS 0.9; dense Q6_K 3.3 (attention, GDN out, embeddings /
