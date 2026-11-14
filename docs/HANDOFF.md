@@ -136,6 +136,13 @@ is forced off in GGUF mode). Code: `engine/src/gguf.rs` (loader / name map), `ke
 `emb_stage_into`. Running: `sim/g1kl.sh` (21-case KL, decode path; log sim/g1kl-gsq.log). Next: verify rows (T ≤ 8)
 for speculative decoding, then prefill (G.5: dequant-GEMM kernels; the prefill path is all EXL3 GEMMs today), then speed.
 b11–b13 were wrecked by an orphaned engine from b11's nsys run (killed); W7 / A7 / A5b-held-out / D.7 profiles deferred.
+**GGUF RUNS (cuda L-128):** decode, exact speculative verify (greedy spec == plain), prefill (f16 dequant + dense GEMM;
+per-expert dequant for the MoE) and serving through the shell (temp config = shell-vene.toml + `BESPOKE_GGUF = "…"` in
+[core.env]; script `sim/gs.sh`). GSQ IQ3_S: KL 0.184 / 21 cases (EXL3 3.18: 0.166), served 34.8 t/s at 8k (EXL3 ~80,
+Strata ~96), prefill 424 t/s at 4k. Unsloth UD-IQ3_XXS: point BESPOKE_GGUF at the shard *directory* (metadata is in
+shard 1); its Q8_0 HC / PLE matrices are dequantized on the CPU at load; 21-case KL running (`sim/g1kl-ud3xxs.log`).
+Scripts: `sim/g1kl.sh` (KL, G= TAG=), `sim/g2.sh` (prefill KL + spec identity), `sim/gs.sh` (shell + speed).
+**Next: speed** — warp-per-row scalar GEMVs and zero-copy expert misses make a verify round 73 ms (EXL3 ~30).
 
 **Owner, 2026-11-14 late: VENE GPU released; work the WORKPLAN queue autonomously, VENE only (cherry Phase C / S
 deferred); close finished WORKPLAN boxes as they land; keep HANDOFF current at every step.**

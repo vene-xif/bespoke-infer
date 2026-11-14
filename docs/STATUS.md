@@ -6,8 +6,10 @@
 **Updated:** 2026-11-14 evening (D.4 done). **VENE GPU released (owner); working the WORKPLAN queue autonomously on VENE only — cherry
 (Phase C / S) is deferred by the owner.**
 
-**Pivot (owner, 2026-11-14 evening):** GGUF weights in the VENE core (WORKPLAN Phase G). Size-parity quant unsloth
-UD-IQ3_XXS (54.83 GB vs Strata's IQ3_S 54.82 GB) downloading; EXL3 path stays for A/B.
+**Pivot (owner, 2026-11-14 evening): GGUF weights in the VENE core (WORKPLAN Phase G) — now running** (cuda L-128):
+Strata's GSQ-RCO IQ3_S decodes, verifies (speculative == plain, exact), prefills and serves through the shell. KL vs BF16
+on 21 cases 0.184 (our EXL3 3.18 at the same size: 0.166). Speed not yet worked on: 34.8 t/s served at 8k, prefill
+424 t/s at 4k (correctness-first kernels). Unsloth UD-IQ3_XXS (same size) loads too; KL running. EXL3 path unchanged.
 
 ## Where things stand
 

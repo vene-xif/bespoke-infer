@@ -1508,3 +1508,6 @@ Entry template:
   mul1-codebook check and the shared-expert descriptors skip GGUF layers.
 - Result: en_prose_129 decodes, KL 0.109 vs BF16 (EXL3 3.18 0.084), 0 non-finite, 23 t/s. 21-case KL running.
 - b11–b13 failed: an orphaned engine from b11's nsys run held the GPU (killed by PID). Deferred.
+- Verify rows (lin_rows / moe_gg_rows), prefill (gg_rows_gemm with 64 MB slabs; moe_rows_gg), dtype-faithful dense,
+  quantized small tensors (unsloth). GSQ: 21-case KL 0.184; prefill-path KL matches decode; greedy spec == plain
+  384/384; served through the shell at 34.8 t/s (8k) with correct chat output (cuda L-128). Unsloth KL running.
