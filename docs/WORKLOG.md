@@ -1423,3 +1423,18 @@ Entry template:
   N.5f; D.3 → D.S.W10–W12; W0d shipped with W0c (L-115); D.S.W1 partly done (L-113); D.S.W5 → W11 G1.
 - Open after cleanup: 54 boxes; the live queue is D.S (W0f → W11 G1 → W10 M1 → M4 → G2 → M3 → X1 → M2 → G3, W13 in
   parallel), then D.4, then Phase 3 / S / C / P.
+
+## D.S queue resumed (GPU released) · 2026-11-14 late
+- Owner: GPU released, VENE only, work the plan in sequence; WORKPLAN cleaned (24 stale boxes closed, aad231b).
+- W0f gated and default on (cuda L-116): KL identical to the digit on all 21 cases, fingerprints identical, −0.3 … −0.8
+  ms per round.
+- Built (CPU-checked, gate running in sim/b1gate.sh on build f93eab9, arms isolating each change):
+  W11 G1 wiring (verify without GDN / PLE state writes, gdn_commit + ple_commit from spec_rollback / gdn_settle, term
+  buffers replace the 113 MB snapshot); W10 M1 compacted phase 1 (P1_MAX 8 per layer, compact tables + p1_scatter);
+  W10 M3 part 1 (records straight into route_all / rec_all) and part 2 (router + shared-expert gate as one 513-row
+  GEMV); W11 G2 (merged in_proj_ab GEMV, merged qkv / z count-2 launch, gdn_rows strides); W10 M4 (staging slots
+  relabelled into the cache through a device stage table; chunk release / shrink move staging slots out).
+- Tools: W12 X1 rule in engine/SPEC.md; W3 calibration log (BESPOKE_SPEC_CALIB); W13 gpu-nll + gpu-mtp-eval --from;
+  W6 tools/draft_vocab.py (our corpus too narrow: 19.5k distinct tokens) and a 40.5k int4 head from Strata's
+  draft_vocab_en.bin (strata-en40k-q4.bdh) for the A/B.
+- Next: read the batch gate, flip passing defaults, M4 long-prompt / Xid check, re-profile, W13 measurements.
