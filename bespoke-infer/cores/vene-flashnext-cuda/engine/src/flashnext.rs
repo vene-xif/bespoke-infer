@@ -265,6 +265,12 @@ pub(crate) struct ExpertCache {
     /// (layer, factor): that layer's uses add `factor` times the score (the MTP draft layer, BESPOKE_MTP_BOOST: its
     /// experts are updated once per round, against every row for the main layers; cuda LOG L-043).
     pub(crate) boost: Option<(usize, f64)>,
+    /// Staging set (D.S.W10 M4): staging index -> slot. The staging allocation's slots sit after the elastic range
+    /// (`stage_base` ..); with `relabel`, admitting a staged expert makes its staging slot resident and the displaced
+    /// slot (free or victim) becomes that staging index — no copy.
+    pub(crate) stage_slots: Vec<usize>,
+    pub(crate) stage_base: usize,
+    pub(crate) relabel: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, PartialOrd)]
@@ -320,7 +326,51 @@ impl ExpertCache {
             adm_d2d: 0,
             adm_h2d: 0,
             boost: None,
+            stage_slots: vec![],
+            stage_base: slots + 4096,
+            relabel: false,
         })
+    }
+
+    /// Add the staging allocation's `n` slots (at `base`) to the slot table as the initial staging set.
+    pub(crate) fn attach_stage(&mut self, gpu: &Gpu, base: u64, n: usize, relabel: bool) -> Result<()> {
+        ensure!(self.slot_host.len() == self.stage_base, "staging set attached twice");
+        for i in 0..n {
+            self.slot_host.push(base + (i * self.slot_bytes) as u64);
+        }
+        self.stage_slots = (self.stage_base..self.stage_base + n).collect();
+        self.slot_tab = gpu.stream.clone_htod(&self.slot_host)?;
+        self.relabel = relabel;
+        Ok(())
+    }
+
+    /// Device addresses of the staging indices (uploaded to the kernels' stage table).
+    pub(crate) fn stage_addrs(&self) -> Vec<u64> {
+        self.stage_slots.iter().map(|&s| self.slot_host[s]).collect()
+    }
+
+    /// Move every staging index whose slot satisfies `gone` to another slot (a free one, else the lowest-score
+    /// resident outside `gone`; its expert is evicted, score kept): before a chunk or the elastic pool is freed.
+    fn move_stage_out(&mut self, gone: &dyn Fn(usize) -> bool, resid: &mut [i32], n_exp: usize) -> Result<()> {
+        for ss in 0..self.stage_slots.len() {
+            if !gone(self.stage_slots[ss]) {
+                continue;
+            }
+            let repl = if let Some(i) = self.free.iter().position(|&f| !gone(f)) {
+                self.free.swap_remove(i)
+            } else {
+                let Some(&(sc, key)) = self.order.iter().find(|(sc, k)| sc.0.is_finite() && !gone(self.map[k].0)) else {
+                    anyhow::bail!("no slot to move staging index {ss} to")
+                };
+                self.order.remove(&(sc, key));
+                let (slot, score) = self.map.remove(&key).unwrap();
+                self.hist.insert(key, score);
+                resid[key.0 * n_exp + key.1] = -1;
+                slot
+            };
+            self.stage_slots[ss] = repl;
+        }
+        Ok(())
     }
 
     pub fn slots(&self) -> usize {
@@ -446,6 +496,7 @@ impl ExpertCache {
                 break;
             }
             let (lo, hi) = (c * self.per_chunk, c * self.per_chunk + n);
+            self.move_stage_out(&|x| x >= lo && x < hi, resid, n_exp)?;
             let gone: Vec<((usize, usize), (usize, f64))> =
                 self.map.iter().filter(|(_, v)| v.0 >= lo && v.0 < hi).map(|(k, v)| (*k, *v)).collect();
             for (key, (_, sc)) in gone {
@@ -508,14 +559,16 @@ impl ExpertCache {
             return Ok(());
         }
         let nb = self.n_base;
-        let gone: Vec<((usize, usize), (usize, f64))> = self.map.iter().filter(|(_, v)| v.0 >= nb).map(|(k, v)| (*k, *v)).collect();
+        let el = |x: usize| x >= nb && x < nb + 4096;
+        self.move_stage_out(&el, resid, n_exp)?;
+        let gone: Vec<((usize, usize), (usize, f64))> = self.map.iter().filter(|(_, v)| el(v.0)).map(|(k, v)| (*k, *v)).collect();
         for (key, (_, sc)) in gone {
             self.map.remove(&key);
             self.order.remove(&(OrdF64(sc), key));
             self.hist.insert(key, sc);
             resid[key.0 * n_exp + key.1] = -1;
         }
-        self.free.retain(|&s| s < nb);
+        self.free.retain(|&s| !el(s));
         gpu.stream.synchronize()?;
         if let Some(p) = self.elastic.as_ref() {
             use cudarc::driver::DevicePtr;
@@ -535,7 +588,6 @@ impl ExpertCache {
         _pos: usize,
         resid: &mut [i32],
         staged: &HashMap<(usize, usize), usize>,
-        stage_dev: u64,
     ) -> Result<()> {
         self.clock += 1;
         let token = self.clock;
@@ -597,10 +649,25 @@ impl ExpertCache {
                     vslot
                 }
             };
+            // M4: a staged expert keeps its staging slot (relabelled resident); the slot just obtained becomes that
+            // staging index. Same bytes, no copy.
+            let ss = staged.get(&key).copied();
+            let (slot, relabelled) = match ss {
+                Some(ss) if self.relabel => {
+                    let new = self.stage_slots[ss];
+                    self.stage_slots[ss] = slot;
+                    (new, true)
+                }
+                _ => (slot, false),
+            };
             self.hist.remove(&key);
             self.order.insert((OrdF64(ns), key));
             self.map.insert(key, (slot, ns));
             resid[key.0 * n_exp + key.1] = slot as i32;
+            if relabelled {
+                self.adm_d2d += 1;
+                continue;
+            }
             let (off, len) = store.ranges[key.0][key.1];
             let dst = self.slot_host[slot];
             dbg_copy(if staged.contains_key(&key) { "admit-d2d" } else { "admit-h2d" }, "main", dst, len);
@@ -611,7 +678,7 @@ impl ExpertCache {
             }
             let r = if let Some(&ss) = staged.get(&key) {
                 // Already in VRAM from this token's staging: device-to-device.
-                unsafe { cudarc::driver::sys::cuMemcpyDtoDAsync_v2(dst, stage_dev + (ss * self.slot_bytes) as u64, len, gpu.stream.cu_stream()) }
+                unsafe { cudarc::driver::sys::cuMemcpyDtoDAsync_v2(dst, self.slot_host[self.stage_slots[ss]], len, gpu.stream.cu_stream()) }
             } else {
                 let src = unsafe { store.host.add(off) } as *const std::ffi::c_void;
                 unsafe { cudarc::driver::sys::cuMemcpyHtoDAsync_v2(dst, src, len, gpu.stream.cu_stream()) }
@@ -1152,6 +1219,8 @@ pub struct Engine<'a> {
     pub(crate) route_w: CudaSlice<f32>,
     /// Staging for misses: slots in VRAM, a per-token counter, and per-(layer, rank) records (slot / -1 / -2).
     pub(crate) stage: CudaSlice<u8>,
+    /// Staging index -> device address (D.S.W10 M4), read by the descriptor builders and moe_stage.
+    pub(crate) stage_tab_dev: CudaSlice<u64>,
     pub(crate) n_stage: usize,
     pub(crate) stage_ctr: CudaSlice<i32>,
     pub(crate) stage_rec: CudaSlice<i32>,
@@ -1384,6 +1453,7 @@ impl<'a> Engine<'a> {
                 let n_exp = self.cfg.num_experts;
                 let floor = self.cache.n_base / 4;
                 let got = self.cache.release_chunks(self.gpu, want - free, floor, &mut self.resid_host, n_exp)?;
+                self.gpu.stream.memcpy_htod(&self.cache.stage_addrs(), &mut self.stage_tab_dev)?;
                 s.memcpy_htod(&self.resid_host, &mut self.resid_dev)?;
                 eprintln!("[kv] released {} MiB of expert cache for KV growth to {new_cap}", got >> 20);
             }
@@ -1949,6 +2019,7 @@ impl<'a> Engine<'a> {
     pub fn elastic_shrink(&mut self) -> Result<()> {
         let ne = self.cfg.num_experts;
         self.cache.shrink(self.gpu, &mut self.resid_host, ne)?;
+        self.gpu.stream.memcpy_htod(&self.cache.stage_addrs(), &mut self.stage_tab_dev)?;
         let s = self.gpu.stream.clone();
         s.memcpy_htod(&self.resid_host, &mut self.resid_dev)?;
         Ok(())
@@ -2297,6 +2368,11 @@ impl<'a> Engine<'a> {
         }
         let budget = expert_budget.min(free.saturating_sub(margin + n_stage * store.max_expert_bytes));
         let mut cache = ExpertCache::new(gpu, store.max_expert_bytes, budget)?;
+        // D.S.W10 M4: admissions relabel staging slots instead of copying them (BESPOKE_STAGE_RELABEL=0: copies; off with
+        // the DMA pump, which addresses the staging allocation directly).
+        let relabel = std::env::var("BESPOKE_STAGE_RELABEL").as_deref() != Ok("0") && std::env::var("BESPOKE_STAGE_DMA").as_deref() != Ok("1");
+        cache.attach_stage(gpu, stage_ptr, n_stage, relabel)?;
+        let stage_tab_dev = s.clone_htod(&cache.stage_addrs())?;
         if mtp_enabled(ck, &cfg) {
             let f: f64 = std::env::var("BESPOKE_MTP_BOOST").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
             if f != 1.0 {
@@ -2443,6 +2519,7 @@ impl<'a> Engine<'a> {
             store,
             exl3_desc,
             qz_desc,
+            stage_tab_dev,
             exl3_idx,
             moe_dev,
             sdesc_dev,
@@ -3546,14 +3623,12 @@ impl<'a> Engine<'a> {
     fn cache_apply(&mut self, routes: Vec<Vec<i32>>, staged: HashMap<(usize, usize), usize>, t: usize, h0: std::time::Instant) -> Result<()> {
         let s = self.gpu.stream.clone();
         let ht = std::env::var("BESPOKE_HOST_TIME").is_ok();
-        use cudarc::driver::DevicePtr;
-        let stage_dev = self.stage.device_ptr(&s).0;
         // The admission cap is per token: a t-row step admits up to t times as many.
         let h1 = std::time::Instant::now();
         let admit = self.cache.admit;
         self.cache.admit = admit * t.max(1);
         let stats0 = (self.cache.hits, self.cache.misses, self.cache.adm_d2d, self.cache.adm_h2d, staged.len());
-        let r = self.cache.update(self.gpu, self.store, &routes, self.pos, &mut self.resid_host, &staged, stage_dev);
+        let r = self.cache.update(self.gpu, self.store, &routes, self.pos, &mut self.resid_host, &staged);
         if std::env::var("BESPOKE_STAGE_STATS").is_ok() {
             // N.5a: per verify round, distinct (layer, expert) hits / misses, misses staged this round (the rest ran
             // from host memory or the CPU), admissions by source; mean of 64 rounds.
@@ -3575,6 +3650,9 @@ impl<'a> Engine<'a> {
         r?;
         let h2 = std::time::Instant::now();
         s.memcpy_htod(&self.resid_host, &mut self.resid_dev)?;
+        if self.cache.relabel {
+            s.memcpy_htod(&self.cache.stage_addrs(), &mut self.stage_tab_dev)?;
+        }
         if ht {
             use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
             static N: AtomicU64 = AtomicU64::new(0);
@@ -3758,10 +3836,11 @@ impl<'a> Engine<'a> {
                 .filter(|&j| recs[lm * nr + j] >= 0)
                 .map(|j| ((lm, routes_flat[lm * nr + j] as usize), recs[lm * nr + j] as usize))
                 .collect();
-            use cudarc::driver::DevicePtr;
-            let stage_dev = self.stage.device_ptr(&s).0;
-            self.cache.update(self.gpu, self.store, &routes, self.pos, &mut self.resid_host, &staged, stage_dev)?;
+            self.cache.update(self.gpu, self.store, &routes, self.pos, &mut self.resid_host, &staged)?;
             s.memcpy_htod(&self.resid_host, &mut self.resid_dev)?;
+            if self.cache.relabel {
+                s.memcpy_htod(&self.cache.stage_addrs(), &mut self.stage_tab_dev)?;
+            }
             if std::env::var("BESPOKE_HOST_TIME").is_ok() {
                 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
                 static N: AtomicU64 = AtomicU64::new(0);
@@ -4518,14 +4597,13 @@ impl<'a> Engine<'a> {
             let shared = self.shared_dev.slice(l * 3 * sz..(l + 1) * 3 * sz);
             let (store_dev, slot_bytes) = (self.store.dev, self.cache.slot_bytes as u64);
             let (li, nexp, nri, ti) = (l as i32, c.num_experts as i32, nr as i32, t as i32);
-            let stage_dev = self.stage.device_ptr(&s).0;
             let n_stage = self.n_stage as i32;
             let cpu_tab: u64 = if cpu_on { self.cpu_tier.as_ref().unwrap().tab.device_ptr(&s).0 } else { 0 };
             let cpu_cap: i32 = std::env::var("BESPOKE_CPU_CAP").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
             let mut b = s.launch_builder(&self.k.moe_desc_uniq);
             b.arg(&idx_p).arg(&self.resid_dev).arg(&self.sdesc_dev).arg(&self.range_dev).arg(&store_dev).arg(&self.cache.slot_tab)
                 .arg(&slot_bytes).arg(&shared).arg(&li).arg(&nexp).arg(&nri).arg(&ti).arg(&mut gu).arg(&mut dn).arg(&mut pos)
-                .arg(&rec_p).arg(&mut uid).arg(&mut urec).arg(&mut self.stage_ctr).arg(&n_stage).arg(&stage_dev)
+                .arg(&rec_p).arg(&mut uid).arg(&mut urec).arg(&mut self.stage_ctr).arg(&n_stage).arg(&self.stage_tab_dev)
                 .arg(&cpu_tab).arg(&cpu_cap).arg(cpu_frac_milli());
             let p1i = p1 as i32;
             b.arg(&p1i).arg(&mut gu1).arg(&mut dn1).arg(&mut p1j);
@@ -4552,10 +4630,10 @@ impl<'a> Engine<'a> {
             let ready = s.record_event(None)?;
             self.copy.wait(&ready)?;
             {
-                let (store_dev, stage_dev, slot_bytes) = (self.store.dev, self.stage.device_ptr(&s).0, self.cache.slot_bytes as u64);
+                let (store_dev, slot_bytes) = (self.store.dev, self.cache.slot_bytes as u64);
                 let (li, nexp) = (l as i32, c.num_experts as i32);
                 let mut b = self.copy.launch_builder(&self.k.moe_stage);
-                b.arg(&uid).arg(&urec).arg(&self.range_dev).arg(&self.range_len_dev).arg(&store_dev).arg(&stage_dev).arg(&slot_bytes).arg(&li).arg(&nexp);
+                b.arg(&uid).arg(&urec).arg(&self.range_dev).arg(&self.range_len_dev).arg(&store_dev).arg(&self.stage_tab_dev).arg(&slot_bytes).arg(&li).arg(&nexp);
                 let blocks: u32 = std::env::var("BESPOKE_STAGE_BLOCKS").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
                 let cfg = LaunchConfig { grid_dim: (blocks, (u - 1) as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
                 if std::env::var("BESPOKE_STAGE_SKIP").as_deref() != Ok("1") {
@@ -4758,7 +4836,6 @@ impl<'a> Engine<'a> {
     }
 
     pub(crate) fn moe_multi(&mut self, l: usize, x: &CudaSlice<f32>, t: usize) -> Result<CudaSlice<f32>> {
-        use cudarc::driver::DevicePtr;
         let c = self.cfg.clone();
         if t >= 2 && std::env::var("BESPOKE_MOE_DEDUP").as_deref() != Ok("0") {
             return self.moe_multi_dedup(l, x, t);
@@ -4785,23 +4862,22 @@ impl<'a> Engine<'a> {
             let shared = self.shared_dev.slice(l * 3 * sz..(l + 1) * 3 * sz);
             let (store_dev, slot_bytes) = (self.store.dev, self.cache.slot_bytes as u64);
             let (li, nexp, nri) = (l as i32, c.num_experts as i32, nr as i32);
-            let stage_dev = self.stage.device_ptr(&s).0;
             let n_stage = self.n_stage as i32;
             let cpu_tab: u64 = 0; // multi-row MoE: no CPU tier yet
             let cpu_cap: i32 = 0;
             let mut b = s.launch_builder(&self.k.moe_desc);
             b.arg(&idx).arg(&self.resid_dev).arg(&self.sdesc_dev).arg(&self.range_dev).arg(&store_dev).arg(&self.cache.slot_tab)
                 .arg(&slot_bytes).arg(&shared).arg(&li).arg(&nexp).arg(&nri).arg(&mut gu).arg(&mut dn)
-                .arg(&mut self.stage_ctr).arg(&n_stage).arg(&stage_dev).arg(&mut rec).arg(&cpu_tab).arg(&cpu_cap).arg(cpu_frac_milli());
+                .arg(&mut self.stage_ctr).arg(&n_stage).arg(&self.stage_tab_dev).arg(&mut rec).arg(&cpu_tab).arg(&cpu_cap).arg(cpu_frac_milli());
             unsafe { b.launch(grid(t, 32, 0))? };
         }
         let ready = s.record_event(None)?;
         self.copy.wait(&ready)?;
         {
-            let (store_dev, stage_dev, slot_bytes) = (self.store.dev, self.stage.device_ptr(&s).0, self.cache.slot_bytes as u64);
+            let (store_dev, slot_bytes) = (self.store.dev, self.cache.slot_bytes as u64);
             let (li, nexp) = (l as i32, c.num_experts as i32);
             let mut b = self.copy.launch_builder(&self.k.moe_stage);
-            b.arg(&idx).arg(&rec).arg(&self.range_dev).arg(&self.range_len_dev).arg(&store_dev).arg(&stage_dev).arg(&slot_bytes).arg(&li).arg(&nexp);
+            b.arg(&idx).arg(&rec).arg(&self.range_dev).arg(&self.range_len_dev).arg(&store_dev).arg(&self.stage_tab_dev).arg(&slot_bytes).arg(&li).arg(&nexp);
             let blocks: u32 = std::env::var("BESPOKE_STAGE_BLOCKS").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
             let cfg = LaunchConfig { grid_dim: (blocks, (t * nr) as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
             // BESPOKE_STAGE_SKIP=1: timing experiment only (misses compute on stale stage data).
@@ -4924,7 +5000,6 @@ impl<'a> Engine<'a> {
             let (store_dev, slot_bytes) = (self.store.dev, self.cache.slot_bytes as u64);
             let (li, nexp, nri) = (l as i32, c.num_experts as i32, nr as i32);
             use cudarc::driver::DevicePtr;
-            let stage_dev = self.stage.device_ptr(&s).0;
             let n_stage = self.n_stage as i32;
             let mut rec = self.stage_rec.slice_mut(l * nr..(l + 1) * nr);
             // CPU tier (main layers, single row): its experts get phase 2 instead of staging.
@@ -4933,7 +5008,7 @@ impl<'a> Engine<'a> {
             let mut b = s.launch_builder(&self.k.moe_desc);
             b.arg(&idx).arg(&self.resid_dev).arg(&self.sdesc_dev).arg(&self.range_dev).arg(&store_dev).arg(&self.cache.slot_tab)
                 .arg(&slot_bytes).arg(&shared).arg(&li).arg(&nexp).arg(&nri).arg(&mut gu).arg(&mut dn)
-                .arg(&mut self.stage_ctr).arg(&n_stage).arg(&stage_dev).arg(&mut rec).arg(&cpu_tab).arg(&cpu_cap).arg(cpu_frac_milli());
+                .arg(&mut self.stage_ctr).arg(&n_stage).arg(&self.stage_tab_dev).arg(&mut rec).arg(&cpu_tab).arg(&cpu_cap).arg(cpu_frac_milli());
             unsafe { b.launch(grid(1, 32, 0))? };
         }
         let cpu_on = l < c.num_hidden_layers && self.cpu_tier.is_some();
@@ -4951,13 +5026,12 @@ impl<'a> Engine<'a> {
         let ready = s.record_event(None)?;
         self.copy.wait(&ready)?;
         {
-            use cudarc::driver::DevicePtr;
             let idx = self.route_idx.slice(l * nr..(l + 1) * nr);
             let rec = self.stage_rec.slice(l * nr..(l + 1) * nr);
-            let (store_dev, stage_dev, slot_bytes) = (self.store.dev, self.stage.device_ptr(&s).0, self.cache.slot_bytes as u64);
+            let (store_dev, slot_bytes) = (self.store.dev, self.cache.slot_bytes as u64);
             let (li, nexp) = (l as i32, c.num_experts as i32);
             let mut b = self.copy.launch_builder(&self.k.moe_stage);
-            b.arg(&idx).arg(&rec).arg(&self.range_dev).arg(&self.range_len_dev).arg(&store_dev).arg(&stage_dev).arg(&slot_bytes).arg(&li).arg(&nexp);
+            b.arg(&idx).arg(&rec).arg(&self.range_dev).arg(&self.range_len_dev).arg(&store_dev).arg(&self.stage_tab_dev).arg(&slot_bytes).arg(&li).arg(&nexp);
             let blocks: u32 = std::env::var("BESPOKE_STAGE_BLOCKS").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
             let cfg = LaunchConfig { grid_dim: (blocks, nr as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
             if std::env::var("BESPOKE_STAGE_SKIP").as_deref() != Ok("1") {

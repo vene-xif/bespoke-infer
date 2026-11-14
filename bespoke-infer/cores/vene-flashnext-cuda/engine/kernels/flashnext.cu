@@ -991,7 +991,7 @@ extern "C" __global__ void moe_build_desc(const int* __restrict__ idx, const int
                                           unsigned long long store_dev, const unsigned long long* __restrict__ slot_tab, unsigned long long slot_bytes,
                                           const Exl3Desc* __restrict__ shared3, int l, int n_exp, int nr,
                                           Exl3Desc* __restrict__ gu, Exl3Desc* __restrict__ dn,
-                                          int* __restrict__ stage_ctr, int n_stage, unsigned long long stage_dev, int* __restrict__ stage_rec,
+                                          int* __restrict__ stage_ctr, int n_stage, const unsigned long long* __restrict__ stage_tab, int* __restrict__ stage_rec,
                                           const int* __restrict__ cpu_tab, int cpu_cap, int cpu_frac_milli)
 {
     __shared__ int cpu_n;
@@ -1037,7 +1037,7 @@ extern "C" __global__ void moe_build_desc(const int* __restrict__ idx, const int
         else
         {
             int ss = atomicAdd(stage_ctr, 1);
-            if (ss < n_stage) { to = stage_dev + (unsigned long long) ss * slot_bytes; stage_rec[t] = ss; ph = 1; }
+            if (ss < n_stage) { to = stage_tab[ss]; stage_rec[t] = ss; ph = 1; }
             else stage_rec[t] = -1;
         }
         g.phase = u.phase = d.phase = ph;
@@ -1379,14 +1379,15 @@ extern "C" __global__ void qsa_score_r(const float* __restrict__ qs, const float
 // Copy layer l's staged misses from the pinned store to their staging slots, 16-byte loads. grid (blocks, nr).
 extern "C" __global__ void moe_stage(const int* __restrict__ idx, const int* __restrict__ stage_rec,
                                      const unsigned long long* __restrict__ range_off, const unsigned long long* __restrict__ range_len,
-                                     const uint4* __restrict__ store, uint4* __restrict__ stage, unsigned long long slot_bytes, int l, int n_exp)
+                                     const uint4* __restrict__ store, const unsigned long long* __restrict__ stage_tab, unsigned long long slot_bytes, int l, int n_exp)
 {
     int t = blockIdx.y;
     int ss = stage_rec[t];
     if (ss < 0) return;
     size_t key = (size_t) l * n_exp + idx[t];
     const uint4* src = store + range_off[key] / 16;
-    uint4* dst = stage + (size_t) ss * (slot_bytes / 16);
+    // Staging index -> device address (D.S.W10 M4: staging slots are relabelled cache slots).
+    uint4* dst = reinterpret_cast<uint4*>(stage_tab[ss]);
     size_t n = range_len[key] / 16;
     // 4 independent loads in flight per thread: few blocks still keep PCIe busy, leaving SMs to the GEMV.
     size_t stride = (size_t) gridDim.x * blockDim.x;
@@ -3034,7 +3035,7 @@ extern "C" __global__ void moe_desc_uniq(const int* __restrict__ idx, const int*
                                          const Exl3Desc* __restrict__ shared3, int l, int n_exp, int nr, int t_rows,
                                          Exl3Desc* __restrict__ gu, Exl3Desc* __restrict__ dn, int* __restrict__ pos, int* __restrict__ rec,
                                          int* __restrict__ uniq_id, int* __restrict__ uniq_rec,
-                                         int* __restrict__ stage_ctr, int n_stage, unsigned long long stage_dev,
+                                         int* __restrict__ stage_ctr, int n_stage, const unsigned long long* __restrict__ stage_tab,
                                          const int* __restrict__ cpu_tab, int cpu_cap, int cpu_frac_milli,
                                          int p1_max, Exl3Desc* __restrict__ gu1, Exl3Desc* __restrict__ dn1, int* __restrict__ p1_j)
 {
@@ -3120,7 +3121,7 @@ extern "C" __global__ void moe_desc_uniq(const int* __restrict__ idx, const int*
                 else
                 {
                     int ss = atomicAdd(stage_ctr, 1);
-                    if (ss < n_stage) { to = stage_dev + (unsigned long long) ss * slot_bytes; sr = ss; ph = 1; }
+                    if (ss < n_stage) { to = stage_tab[ss]; sr = ss; ph = 1; }
                     else sr = -1;
                     if (p1_max > 0) p1_j[kq] = ph == 1 ? tid : -1;
                 }

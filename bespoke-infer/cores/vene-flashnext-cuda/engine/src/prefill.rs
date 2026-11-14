@@ -691,6 +691,7 @@ impl<'a> Engine<'a> {
                 let floor = self.cache.n_base * std::env::var("BESPOKE_PF_BORROW_FLOOR_PCT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(50) / 100;
                 self.gpu.stream.synchronize()?;
                 let got = self.cache.release_chunks(self.gpu, (desired - fit) * (80 << 10), floor, &mut self.resid_host, n_exp)?;
+                self.gpu.stream.memcpy_htod(&self.cache.stage_addrs(), &mut self.stage_tab_dev)?;
                 self.gpu.stream.memcpy_htod(&self.resid_host, &mut self.resid_dev)?;
                 fit += got / (80 << 10);
                 if std::env::var("BESPOKE_PF_TIME").is_ok() {
@@ -2183,7 +2184,8 @@ impl<'a> Engine<'a> {
             for (ei, &e) in experts.iter().enumerate() {
                 let (off, len) = self.store.ranges[l][e];
                 let to = if staged && needs_copy(e) {
-                    let dst = self.stage.device_ptr(&s).0 + ((half * half_slots + si) * self.cache.slot_bytes) as u64;
+                    // The staging index's current slot (D.S.W10 M4: staging slots move into the cache).
+                    let dst = self.cache.slot_host[self.cache.stage_slots[half * half_slots + si]];
                     si += 1;
                     copies.push((dst, off, len));
                     dst
