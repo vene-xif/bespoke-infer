@@ -41,6 +41,17 @@ Coarse: `Gpu` (context, stream, modules) and, per bundle, a `FlashNext` engine w
   misses over PCIe gen4 ×16 (~25 GB/s). Every kernel reports % of bandwidth (decode) or compute (prefill).
 - **Measured how:** CUDA events, medians of ≥ 20 runs after warm-up, at the 280 W cap.
 
+## Graph hygiene (decode / verify; D.S.W12 X1, 2026-11-14)
+
+- No new device-to-device copy nodes in the decode, verify, draft or rollback graphs: a producer writes its result
+  where the consumer reads it (pass the destination slice, or a row stride, instead of copying a temporary). The
+  8k profile of 2026-11-14 had ~550 D2D copies and ~2,340 kernels per verify round; every copy node costs a launch
+  slot and ~1–8 µs on the main stream.
+- New kernels that touch per-row data take a row stride rather than requiring a contiguous temporary (examples: z /
+  a / b strides of `gdn_rows`, the router's row stride in `route_topk2`, the gate stride of `combine_uniq`).
+- Prefer launching one kernel over several tables (descriptor tables of count > 1) to launching the same kernel per
+  tensor, when the per-tensor arithmetic (splits, tiles, order) stays the same.
+
 ## Constraints
 
 - **Memory:** 24 GB VRAM: weights + KV + state + scratch, the rest is expert cache (M0-PLAN §2).
