@@ -1179,6 +1179,34 @@ impl<'a> Engine<'a> {
                 let p = format!("{P}.layers.{l}.linear_attn");
                 let qkv = self.lin_rows(&format!("{p}.in_proj_qkv"), &mixed, t)?;
                 let z = self.lin_rows(&format!("{p}.in_proj_z"), &mixed, t)?;
+                // D.S.W11 G2 with the G1 verify: one GEMV over the merged in_proj_ab rows, a / b read at row stride 2·nv.
+                let abn = format!("{p}.in_proj_ab.weight");
+                if commit && self.dense.contains_key(&abn) {
+                    let nv = c.linear_num_value_heads;
+                    let ab = self.gemv_t(&abn, &mixed, t)?;
+                    let outs = self.gdn_core_rows_m(l, &qkv.slice(..), &z.slice(..), &ab.slice(..), &ab.slice(nv..), t, true, 2 * nv)?;
+                    let o = self.lin_rows(&format!("{p}.out_proj"), &outs, t)?;
+                    self.mark("m_gdn")?;
+                    self.inject_rows(&mut hs, &o, inj.as_ref().unwrap(), t)?;
+                    let (mixed2, inj2) = self.gated_residual_rows(&format!("{P}.layers.{l}.mlp_hyper_connection"), &hs, t, true)?;
+                    self.mark("m_hc")?;
+                    // As the common tail below (t >= 2 in a verify; BESPOKE_MOE_MULTI=0 keeps the per-row MoE).
+                    let mo = if t > 1 && std::env::var("BESPOKE_MOE_MULTI").as_deref() != Ok("0") {
+                        self.moe_multi(l, &mixed2, t)?
+                    } else {
+                        let mut mo = tmp::<f32>(&s, t * h)?;
+                        for r in 0..t {
+                            let mut xr = tmp::<f32>(&s, h)?;
+                            s.memcpy_dtod(&mixed2.slice(r * h..(r + 1) * h), &mut xr)?;
+                            let y = self.moe_pub(l, &xr)?;
+                            s.memcpy_dtod(&y, &mut mo.slice_mut(r * h..(r + 1) * h))?;
+                        }
+                        mo
+                    };
+                    self.inject_rows(&mut hs, &mo, inj2.as_ref().unwrap(), t)?;
+                    self.mark("m_moe")?;
+                    continue;
+                }
                 let bb = self.gemv_t(&format!("{p}.in_proj_b.weight"), &mixed, t)?;
                 let a = self.gemv_t(&format!("{p}.in_proj_a.weight"), &mixed, t)?;
                 let (nq, nz, nb) = (qkv.len() / t, z.len() / t, bb.len() / t);
@@ -1193,7 +1221,7 @@ impl<'a> Engine<'a> {
                 }
                 // All rows in two launches, state in registers; the single-row path runs the same kernels (L-114).
                 let outs = if Self::gdn_rows_on() {
-                    self.gdn_core_rows_m(l, &qkv.slice(..), &z.slice(..), &a.slice(..), &bb.slice(..), t, commit)?
+                    self.gdn_core_rows_m(l, &qkv.slice(..), &z.slice(..), &a.slice(..), &bb.slice(..), t, commit, 0)?
                 } else {
                     let mut outs = tmp::<f32>(&s, t * nz)?;
                     for r in 0..t {

@@ -304,8 +304,10 @@ extern "C" __global__ void __launch_bounds__(128) gdn_rows(const float* __restri
                                     const void* __restrict__ a_log, const void* __restrict__ dt_bias,
                                     const void* __restrict__ norm_w, int pwtype, float* __restrict__ out,
                                     int nk, int nv, float eps, int T, float* __restrict__ t_decay,
-                                    float* __restrict__ t_kk, float* __restrict__ t_delta)
+                                    float* __restrict__ t_kk, float* __restrict__ t_delta, int ab_stride)
 {
+    // ab_stride: row stride of a / b (D.S.W11 G2: rows of the merged in_proj_ab GEMV, stride 2·nv); 0 = nv.
+    const int abs_ = ab_stride > 0 ? ab_stride : nv;
     // t_decay != nullptr (verify without state writes, D.S.W11 G1): S is not written; each row's terms go to
     // t_decay [T][nv], t_kk [T][nk][dk] (normalised keys), t_delta [T][nv][dv] for gdn_commit.
     const int dk = 128, dv = 128;
@@ -332,8 +334,8 @@ extern "C" __global__ void __launch_bounds__(128) gdn_rows(const float* __restri
         q[j] = __fmul_rn(q[j], qs); kk[j] = __fmul_rn(kk[j], ks);
         __syncthreads();
         float v = cv[2 * kd + hv * dv + j];
-        float beta = sigm(b[(size_t) t * nv + hv]);
-        float g = __fmul_rn(-expf(alog), softplus_(__fadd_rn(a[(size_t) t * nv + hv], dtb)));
+        float beta = sigm(b[(size_t) t * abs_ + hv]);
+        float g = __fmul_rn(-expf(alog), softplus_(__fadd_rn(a[(size_t) t * abs_ + hv], dtb)));
         float decay = expf(g);
         float mem = 0.f;
 #pragma unroll

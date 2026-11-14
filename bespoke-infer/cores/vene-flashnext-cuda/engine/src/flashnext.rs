@@ -2170,6 +2170,23 @@ impl<'a> Engine<'a> {
             }
             dense.insert(name.clone(), Dense { data: s.clone_htod(&data)?, wtype, shape });
         }
+        // D.S.W11 G2: in_proj_a + in_proj_b of each GDN layer concatenated (rows a then b) for one decode / verify GEMV;
+        // prefill keeps the separate tensors (unchanged GEMM shapes). BESPOKE_GDN_AB=0: off.
+        if std::env::var("BESPOKE_GDN_AB").as_deref() != Ok("0") {
+            let names: Vec<String> = dense.keys().filter(|n| n.ends_with(".in_proj_a.weight")).cloned().collect();
+            for an in names {
+                let bn = an.replace(".in_proj_a.weight", ".in_proj_b.weight");
+                let (Some(da), Some(db)) = (dense.get(&an), dense.get(&bn)) else { continue };
+                if da.wtype != 0 || db.wtype != 0 || da.shape != db.shape || da.shape.len() != 2 {
+                    continue;
+                }
+                let (out, inp) = (da.shape[0], da.shape[1]);
+                let mut m = s.alloc_zeros::<u16>(2 * out * inp)?;
+                s.memcpy_dtod(&da.data, &mut m.slice_mut(0..out * inp))?;
+                s.memcpy_dtod(&db.data, &mut m.slice_mut(out * inp..2 * out * inp))?;
+                dense.insert(an.replace(".in_proj_a.weight", ".in_proj_ab.weight"), Dense { data: m, wtype: 0, shape: vec![2 * out, inp] });
+            }
+        }
         if packed.0 + packed.3 > 0 {
             eprintln!("dense packing (wtype 5): {} tensors {:.0} -> {:.0} MiB, {} left as is", packed.0, packed.1 as f64 / 1048576.0,
                       packed.2 as f64 / 1048576.0, packed.3);
@@ -3107,6 +3124,14 @@ impl<'a> Engine<'a> {
         let p = format!("{P}.layers.{l}.linear_attn");
         let qkv = self.lin(&format!("{p}.in_proj_qkv"), x)?;
         let z = self.lin(&format!("{p}.in_proj_z"), x)?;
+        // D.S.W11 G2: in_proj_a and in_proj_b as one GEMV over the merged rows (a, then b; per-row arithmetic unchanged).
+        let abn = format!("{p}.in_proj_ab.weight");
+        if self.dense.contains_key(&abn) {
+            let nv = self.cfg.linear_num_value_heads;
+            let ab = self.gemv(&abn, x)?;
+            let out = self.gdn_core(l, &qkv.slice(..), &z.slice(..), &ab.slice(0..nv), &ab.slice(nv..2 * nv))?;
+            return self.lin(&format!("{p}.out_proj"), &out);
+        }
         let bb = self.gemv(&format!("{p}.in_proj_b.weight"), x)?;
         let a = self.gemv(&format!("{p}.in_proj_a.weight"), x)?;
         let out = self.gdn_core(l, &qkv.slice(..), &z.slice(..), &a.slice(..), &bb.slice(..))?;
@@ -3208,7 +3233,7 @@ impl<'a> Engine<'a> {
     /// z [t][nv*dv], a / bb [t][nv]; returns out [t][nv*dv].
     pub(crate) fn gdn_core_rows(&mut self, l: usize, qkv: &cudarc::driver::CudaView<f32>, z: &cudarc::driver::CudaView<f32>,
                                 a: &cudarc::driver::CudaView<f32>, bb: &cudarc::driver::CudaView<f32>, t: usize) -> Result<CudaSlice<f32>> {
-        self.gdn_core_rows_m(l, qkv, z, a, bb, t, false)
+        self.gdn_core_rows_m(l, qkv, z, a, bb, t, false, 0)
     }
 
     /// `gdn_core_rows`; with `verify` (D.S.W11 G1) the conv state and S are not written and the rows' terms go to
@@ -3216,7 +3241,7 @@ impl<'a> Engine<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn gdn_core_rows_m(&mut self, l: usize, qkv: &cudarc::driver::CudaView<f32>, z: &cudarc::driver::CudaView<f32>,
                                   a: &cudarc::driver::CudaView<f32>, bb: &cudarc::driver::CudaView<f32>, t: usize,
-                                  verify: bool) -> Result<CudaSlice<f32>> {
+                                  verify: bool, ab_stride: usize) -> Result<CudaSlice<f32>> {
         let c = self.cfg.clone();
         let p = format!("{P}.layers.{l}.linear_attn");
         let s = self.gpu.stream.clone();
@@ -3249,10 +3274,11 @@ impl<'a> Engine<'a> {
         ensure!(a_log.wtype == dt.wtype && dt.wtype == nw.wtype, "GDN parameter dtypes differ");
         let (nk, nv, eps) = (c.linear_num_key_heads as i32, c.linear_num_value_heads as i32, c.rms_norm_eps as f32);
         {
+            let abst = ab_stride as i32;
             let st = &mut self.layers[l];
             let mut b = s.launch_builder(&self.k.gdn_rows);
             b.arg(&conv).arg(&chi).arg(a).arg(bb).arg(z).arg(st.s.as_mut().unwrap()).arg(&a_log.data).arg(&dt.data).arg(&nw.data)
-                .arg(&a_log.wtype).arg(&mut out).arg(&nk).arg(&nv).arg(&eps).arg(&ti).arg(&tp[0]).arg(&tp[1]).arg(&tp[2]);
+                .arg(&a_log.wtype).arg(&mut out).arg(&nk).arg(&nv).arg(&eps).arg(&ti).arg(&tp[0]).arg(&tp[1]).arg(&tp[2]).arg(&abst);
             unsafe { b.launch(grid(c.linear_num_value_heads, 128, 0))? };
         }
         Ok(out)
