@@ -129,27 +129,27 @@ Status of the D.S queue (all exact; each behind an env switch with the old path 
 - **Sampled A/Bs were too noisy** (unseeded requests → a different text per run, ±10 %): `prof_points.py` now takes
   `PROF_SEED` and `sim/ks.sh` sets 1234 by default — exact speculative sampling with a counter-based RNG gives the same
   text in every arm. Closed with reasons: W10 M2 / M1b, W11 G3 (WORKPLAN).
-- **Running:** `sim/b6.sh` (log `sim/b6-1114.log`): seeded ks.sh ×2 — rule pmin / cost / auto, auto + post-prompt
-  refill (W13 A5).
+- **Batch 6 (L-123):** seeded same-text A/B → window rule default back to `pmin` (the cost rule is +0.3 ms per token at
+  32k, equal at 8k; L-122's win was text noise); post-prompt refill neutral, stays opt-in. Cross-engine rows from L-122
+  compared different texts: D.4 must average several seeds per engine.
+- **Next:** install the pmin-default build, then W13 A5 (expert-miss curve after deep prompts), D.4 with several seeds.
 
 ## 7. Concrete next plans (in order)
 
-1. Read b3: between-verify host gap per draft (decides W1 4b: worth a persistent-buffer MTP path only if the gaps are
-   large), per-round kernels / D2D copies (W12 leftovers, W10 M2 route / desc split), A2 prefill vs decode.
-2. W3 cost-model window rule: collect `BESPOKE_SPEC_CALIB` data on sampled serving (ks.sh), fit p_top → acceptance,
-   implement `BESPOKE_SPEC_RULE=cost`, A/B.
-3. W11 G3 (conv fused into gdn_rows, optional), W10 M2 if the profile shows ≥ 0.3 ms.
-4. W13: same measurement on W5 documents; A3 / A4 / A6 / A7 per the plan if depth costs show up.
-5. D.4 decode vs Strata at 256k / int8 KV (W1 / W2 through the shell; Strata wrapper configs already switched).
+1. Rebuild / install with the `pmin` default (serve-only change; kd.sh fingerprint check).
+2. W13 A5: expert-miss curve over the first 512 rounds after 8k / 32k / 64k prompts; simulate refill policies.
+3. D.4: decode W1 / W2 / W5 + prefill through the shell vs Strata at 256k / int8 KV, 3+ seeds per point per engine.
+4. W13 A3 (one-pass verify QSA scoring, kv_cap-independent grids), A4 / A6 / A7 per measurements; A1 on W5 documents.
+5. W3 calibrated a(p) map (full-vocab gate probability); W12 X1 leftovers; W7–W9.
 6. Then Phase 3 (quant kit) / Phase P items that concern VENE; owner's quant decision (STATUS).
 
 ## 8. Open items for the owner (also in STATUS)
 
-- Quant decision (3.18 vs 3.68); release of VENE's GPU; cherry MVP route (see STATUS).
+- Quant decision (3.18 vs 3.68); cherry MVP route later (see STATUS).
 
 ## 9. Machine state right now
 
-- **VENE:** GPU in use by `sim/b6.sh` (our shell); Strata inactive. To stop a batch use `scratch/kill_matching.sh`, never
+- **VENE:** GPU idle (b6 finished); Strata inactive. To stop a batch use `scratch/kill_matching.sh`, never
   `pkill -f` / `pgrep -f` with a pattern in your own command line (it killed the agent's shell again on 2026-11-14).
   Untracked, not ours: `bespoke-infer/configs/shell-vene-a8.toml`, `docs/bw1-p1.jsonl`, `target-ab/`;
   `scratch/harness-untracked-1114/` holds the pre-commit copies of the harness docs (identical to 764eb71).

@@ -202,9 +202,9 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
         // D.S.W3: BESPOKE_SPEC_RULE=cost keeps drafting while the product of the drafts' gate probabilities stays >=
         // BESPOKE_SPEC_THETA (default 0.36 = (row + draft cost) / ms per token, WORKPLAN D.S.W3); default: the per-draft
         // BESPOKE_SPEC_PMIN cut. Exact either way (only the window length changes).
-        // Default `auto` (L-122): the cost rule from BESPOKE_SPEC_DEPTH (24,576) tokens of context on, where rounds cost
-        // more and longer windows pay (sampled 32k −1.4 ms per token); the pmin cut below it (8k: the cost rule was slower).
-        let rule = std::env::var("BESPOKE_SPEC_RULE").unwrap_or_else(|_| "auto".into());
+        // `auto` = the cost rule from BESPOKE_SPEC_DEPTH (24,576) tokens of context on, the pmin cut below. Default `pmin`
+        // (L-123: seeded same-text A/B, the cost rule +0.3 ms per token at 32k and equal at 8k; L-122's win was text noise).
+        let rule = std::env::var("BESPOKE_SPEC_RULE").unwrap_or_else(|_| "pmin".into());
         let rule_depth: u64 = std::env::var("BESPOKE_SPEC_DEPTH").ok().and_then(|v| v.parse().ok()).unwrap_or(24576);
         let theta: f32 = std::env::var("BESPOKE_SPEC_THETA").ok().and_then(|v| v.parse().ok()).unwrap_or(0.36);
         const SALT_D: u64 = 0x5d4a_11c3_9e37_79b9;

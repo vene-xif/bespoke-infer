@@ -459,7 +459,7 @@ drops. Biggest win first (expected ms per output token at 8k; all exact):
 - [~] (done 2026-11-14: host gaps, parallel n-gram rows, deferred cache update, greedy-draft option, lean draft host path, one-sync pick — L-113; 4b deferred: serving idle it would remove ~0.4–0.6 ms per round vs a persistent-buffer MTP refactor, L-121) D.S.W1 Cut the per-round fixed cost: host-gap measurement (BESPOKE_HOST_TIME), greedy drafts for sampled
   requests, lean draft chain (4a), graph chain with conditional nodes (4b). −0.6 … −1.2.
 - [-] (L-118: BESPOKE_MTP_PIN=1 +1 ms per round — the pinned experts take cache from the main layers; rejected) D.S.W2 MTP-layer experts resident in VRAM (Strata parity). −0.2 … −0.5.
-- [x] (L-122: cost rule from 24k context on, pmin below — default `auto`; 32k −1.4 ms per token; calibrated a(p) map is a follow-up) D.S.W3 Cost-model window rule (cumulative Π p ≥ (c_row + c_draft) / ms per token), after a calibration check.
+- [x] (L-122 / L-123: rules `pmin` / `cost` / `auto` implemented; seeded same-text A/B: cost +0.3 ms per token at 32k, equal at 8k → default stays `pmin`; calibrated a(p) map is the follow-up) D.S.W3 Cost-model window rule (cumulative Π p ≥ (c_row + c_draft) / ms per token), after a calibration check.
   −0.3 … −0.8.
 - [-] (L-120: sampled A/B worse, 15.0–15.6 vs 11.5–14.3 ms per token — shorter windows; rejected) D.S.W4 Prompt-lookup on (Strata parity) — A/B on W1–W5.
 - [-] (superseded by D.S.W11 G1) D.S.W5 Cheaper rollback (restore less / per-row GDN state ring). −0.3 … −0.5.
@@ -523,7 +523,7 @@ W10 M1b / M5 conditional. Together ≈ −3.5 … −5 ms per round (≈ −1.4 
     256k where documents allow), books + code + W5 docs; red flags NLL rising with depth, prefill ≠ decode, steps at
     pass / GDN super-block boundaries; Strata cross-check (prompt logprobs or needles); read `gdnc_*` decay accumulation
     (a llama.cpp GDN decay-clamp bug broke Qwen3-Coder-Next near 80k). Becomes the gate for A3–A7.
-  - [ ] A5 Expert cache after a deep prompt: miss curve over the first 512 rounds after 8k / 32k / 64k prompts;
+  - [ ] (L-123: coarse refill-from-history arm −0.04 ms per token, in noise, stays opt-in) A5 Expert cache after a deep prompt: miss curve over the first 512 rounds after 8k / 32k / 64k prompts;
     simulator: refill from history (L-093) vs prompt-tail routing vs a protected decode-hot reserve; winner as an
     asynchronous copy-stream refill that yields to demand misses. Cache only, exact. −0.5 … −1.5 in the first rounds.
   - [ ] A3 Verify QSA scoring in one pass over the block keys for all T rows (`qsa_score_rows`, same per-score

@@ -1818,3 +1818,16 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   decode 8k 11.33 / 10.77, 32k 11.51 / 12.68 ms per token; prefill pf8k 1,104 t/s, pf32k 1,175. Ours: decode 8k
   11.27–11.38 (≈ parity, −2 … −4 %), 32k 13.8–14.1 (−15 %; with the depth rule ≈ 12.4–12.6, −5 %); prefill pf8k
   1,880–2,010 t/s, pf32k 1,845–1,910 (+60 … +70 %).
+
+## L-123 · Seeded A/B: window rule default back to `pmin`; post-prompt refill stays opt-in
+- Sampled ks.sh ×2 with PROF_SEED=1234 (same text in every arm; sim/b6-1114.log), ms per token 8k / 32k:
+  pmin 12.11 / 12.88, 12.08 / 13.03; cost 12.06 / 13.37, 12.05 / 13.14; auto 12.08 / 13.30, 12.10 / 13.31;
+  auto + BESPOKE_PF_REFILL=1 12.04 / 13.23, 12.05 / 13.29. At 32k the cost rule runs 191 rounds × 2.73 drafts
+  (accept 0.62, 35.5 ms per round) vs pmin 234 × 1.69 (accept 0.70, 28.4 ms): +0.3 ms per token. At 8k equal.
+- L-122's "cost rule −1.4 ms per token at 32k" came from unseeded requests (a different text per arm). Default
+  BESPOKE_SPEC_RULE back to `pmin`; `cost` / `auto` stay selectable. The calibrated a(p) map (gate over-confident,
+  L-122) is the remaining lever for the rule; without it longer windows don't pay on this hardware.
+- Post-prompt refill (W13 A5's coarse arm, L-093): −0.04 ms per token, inside run-to-run spread → stays opt-in. A5's
+  miss-curve study decides whether a smarter refill is worth it.
+- Cross-engine caveat: our seeded 8k text costs 12.05 ms per token vs 11.3 on L-122's unseeded text, so the L-122
+  "8k ≈ parity" row compares different texts. D.4 must average several seeds / requests per engine.

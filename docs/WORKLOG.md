@@ -1438,3 +1438,8 @@ Entry template:
   W6 tools/draft_vocab.py (our corpus too narrow: 19.5k distinct tokens) and a 40.5k int4 head from Strata's
   draft_vocab_en.bin (strata-en40k-q4.bdh) for the A/B.
 - Next: read the batch gate, flip passing defaults, M4 long-prompt / Xid check, re-profile, W13 measurements.
+
+## Batch 6: seeded window-rule / refill A/B · 2026-11-14 late
+- sim/b6.sh (ks.sh ×2, PROF_SEED 1234, same text per arm): pmin 12.1 / 12.9–13.0 ms per token (8k / 32k), cost
+  12.05 / 13.1–13.4, auto 12.1 / 13.3, auto + refill 12.05 / 13.2–13.3. Default BESPOKE_SPEC_RULE back to `pmin`
+  (server.rs); refill stays opt-in (cuda LOG L-123). WORKPLAN W3 / A5 annotated; STATUS / HANDOFF updated.
