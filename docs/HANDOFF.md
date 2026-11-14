@@ -120,8 +120,11 @@ Status of the D.S queue (all exact; each behind an env switch with the old path 
 - **Rejected / opt-in:** W10 M1 (no gain), W0e HC v3 (+1 ms, new numerics), W2 MTP pin (+1 ms), W4 lookup (worse);
   W6 40k head neutral → config option only.
 - **W13 first measurements** (L-119): NLL by depth flat on deep64k; drafter acceptance tracks content, not depth.
-- **Running:** `sim/b3.sh` (log `sim/b3-1114.log`, build c023b5a): defaults fingerprint, graph-level + node-level nsys
-  of greedy 8k (`/mnt/barbara/bespoke/prof/b3/`), prefill vs decode same-positions NLL (A2).
+- **Batch 3 (L-121):** defaults fingerprint-verified at 36.3–37.0 ms per round; between-verify profile → W1 4b deferred
+  (~0.4–0.6 ms serving idle vs a persistent-buffer MTP refactor); A2 prefill vs decode agree (NLL 1.79 vs 1.81).
+- **Running:** `sim/b4.sh` (log `sim/b4-1114.log`): sampled ks.sh default (with `BESPOKE_SPEC_CALIB` →
+  `sim/calib-1114.txt`) vs W3 cost rule ×2, then D.4-lite: Strata's sampled dec8k / dec32k at 256k / int8 KV ×2
+  (`parity/wrap/strata-plain.json` = the nsys wrapper config without nsys).
 
 ## 7. Concrete next plans (in order)
 
@@ -140,7 +143,7 @@ Status of the D.S queue (all exact; each behind an env switch with the old path 
 
 ## 9. Machine state right now
 
-- **VENE:** GPU in use by batch 3 (`sim/b3.sh`, one engine at a time); Strata inactive.
+- **VENE:** GPU in use by batch 4 (`sim/b4.sh`: our shell, then Strata via prof_run.sh — one engine at a time).
   Untracked, not ours: `bespoke-infer/configs/shell-vene-a8.toml`, `docs/bw1-p1.jsonl`, `target-ab/`;
   `scratch/harness-untracked-1114/` holds the pre-commit copies of the harness docs (identical to 764eb71).
   Installed binaries: c023b5a.

@@ -1791,3 +1791,17 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   40.5k head (Strata's draft_vocab_en): 11.74 / 11.50, 13.28 / 13.28 — means −0.8 / −0.35 ms per token vs default,
   inside the noise; exact either way; it cannot draft CJK (the reference set has Japanese / Chinese cases). Kept as a
   config option (BESPOKE_MTP_DHEAD=…/strata-en40k-q4.bdh), default stays 106k (W6).
+
+## L-121 · Batch 3: defaults verified, between-verify profile, A2 prefill vs decode
+- Defaults (build c023b5a: GDN rows + commit, M3, M4, G2, W0b): kd.sh fingerprints 6dcb66aa… / 70a67ea9…, 36.30 /
+  36.88 ms per round (8k), 36.95 / 37.00 (32k) — this morning's build 39.6 / 39.9.
+- Graph-level nsys, greedy spec-eval 8k (prof/b3/g8k): per round verify graph 34.4 ms (under the profiler); between
+  verifies 5.46 ms = MTP drafts 2.74 (2.95 × 0.93) + commit graph 0.34 + copies 0.26 + eager kernels 0.19 + idle 1.56.
+  Idle by transition: ~1.13 ms per round after the full-logits D2H at the end of a verify (the greedy harness's CPU
+  argmax over 248k logits per row — sampled serving reads 32 device candidates per row instead), ~0.45 ms spread over
+  draft / verify transitions (0.1–0.15 ms each). → W1 4b (device draft chain with conditional nodes, needing the whole
+  MTP path on persistent buffers since conditional bodies cannot hold memory-allocation nodes) would remove ~0.4–0.6 ms
+  per round of serving idle: deferred behind cheaper items.
+- A2 (gpu-nll --decode, deep32k positions 16,383..16,639): prefill-path NLL 1.7914, decode-path 1.8093, argmax agree
+  248 / 256, max |ΔNLL| 1.51 at one position — the two paths' intended numerics difference (f16 prefill GEMMs), no
+  divergence at depth.

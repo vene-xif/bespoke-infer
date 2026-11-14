@@ -456,7 +456,7 @@ drops. Biggest win first (expected ms per output token at 8k; all exact):
     one kernel family for 1..T rows); gate on GPU: spec == plain identity, fingerprints, KL, ms per round (−0.5 … −0.7
     expected), then default on. Next: Strata-style verify without state writes + one multi-layer commit kernel
     (drops the in-graph snapshot and the restore copies).
-- [~] (done 2026-11-14: host-gap measurement and parallel n-gram rows, deferred cache update, greedy-draft option, lean draft host path — L-113; open: 4b graph chain) D.S.W1 Cut the per-round fixed cost: host-gap measurement (BESPOKE_HOST_TIME), greedy drafts for sampled
+- [~] (done 2026-11-14: host gaps, parallel n-gram rows, deferred cache update, greedy-draft option, lean draft host path, one-sync pick — L-113; 4b deferred: serving idle it would remove ~0.4–0.6 ms per round vs a persistent-buffer MTP refactor, L-121) D.S.W1 Cut the per-round fixed cost: host-gap measurement (BESPOKE_HOST_TIME), greedy drafts for sampled
   requests, lean draft chain (4a), graph chain with conditional nodes (4b). −0.6 … −1.2.
 - [-] (L-118: BESPOKE_MTP_PIN=1 +1 ms per round — the pinned experts take cache from the main layers; rejected) D.S.W2 MTP-layer experts resident in VRAM (Strata parity). −0.2 … −0.5.
 - [~] (calibration logging BESPOKE_SPEC_CALIB built; data + rule pending) D.S.W3 Cost-model window rule (cumulative Π p ≥ (c_row + c_draft) / ms per token), after a calibration check.
