@@ -1665,3 +1665,26 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   gate+up 74.0 (v11 74.2), down 43.5 (51.6), lm_head 864.6 (899.9), 2560->10240 37.3 (39.3), q_proj 44.4 (43.6),
   fc_embedding 10.3 (11.6); capped at 64 registers it spills (gate+up 76.0). The instruction cut is real (same code at
   72 registers is 85.6 µs) but eaten by occupancy on gate+up.
+- **gemv16** (cp.async ring per warp + running pointers + the three window words read from shared memory, no shuffles;
+  56 registers; bit-identical): best on dense — ring 2: lm_head 727 vs 905 µs, 2560->10240 32.5 vs 39.8, small GEMVs
+  -10–15 %; deeper rings (4 / 8 / 12) no better. Expert gate+up unmoved (72–82).
+- **Split-K** forced 2 / 4 (wave-quantization hypothesis: 2,000 long blocks at 8 per SM): no gain, decode bracket grows
+  (52 → 56 → 66). Rejected.
+- **Decode floor:** per weight SHF + LOP (window) + IMAD + IDP4A + ½ PRMT + ½ HFMA2; no bit-exact algebra found that
+  removes one (the byte sum needs the masked 16-bit product). Expert gate+up = decode ceiling (52) + imperfect overlap
+  with the load pattern (62).
+
+## L-110 · Per-shape GEMV choice: batch_gemv15 (expert gate+up) + batch_gemv16 (rest), bit-identical, default
+- Bracket table, best of 3 interleaved passes, µs (v11 → chosen):
+
+  | shape | T | v11 | chosen |
+  |---|---|---|---|
+  | experts gate+up x50 2560->640 | 1 / 3 | 74.3 / 97.0 | 68.2 / 69.5 (g15) |
+  | experts down x25 640->2560 | 1 / 3 | 52.1 / 52.5 | 41.4 / 42.5 (g16) |
+  | lm_head 2560->248320 | 1 | 904.8 | 727.0 (g16) |
+  | in_proj_qkv 2560->10240 | 1 / 3 | 39.8 / 39.2 | 32.5 / 33.0 |
+  | q_proj 2560->12288 | 1 / 3 | 43.7 / 47.2 | 43.9 / 44.9 |
+  | out_proj 6144->2560 | 1 / 3 | 24.8 / 25.5 | 23.5 / 24.1 |
+  | shared expert / k_proj / fc_embedding | 1 / 3 | 5.2–10.9 | 4.5–9.0 |
+
+- Selection `gemv_k`: count > 1 && k >= 4n → batch_gemv15, else batch_gemv16. BESPOKE_GEMV_V11=1 restores v11.

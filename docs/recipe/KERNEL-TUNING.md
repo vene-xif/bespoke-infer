@@ -100,6 +100,22 @@ run together, folding scales into the layout) keeps the values and the arithmeti
 is often the only fix for an access-pattern-bound kernel. Test candidate layouts with the load-only bracket first:
 seconds per layout, before any kernel is written around one.
 
+Pitfalls met while searching (L-109 / L-110):
+
+- **Time variants interleaved, best of several passes.** The first variant timed in a row measured up to 40 % slow
+  (clock ramp); three interleaved passes fixed the noise.
+- **Read the register count of every variant** (`cuobjdump --dump-resource-usage`). On a 3090 a 128-thread block at
+  64 registers fits 8 per SM, at 72 only 7: the same code ran 15 % slower. A variant that "should" win but uses more
+  registers can lose to occupancy (gemv12); capping registers below the natural count usually spills and loses more.
+- **ncu locks clocks to base.** At base clock a kernel can be issue-bound while at boost the same kernel is bound by
+  bytes in flight; fewer instructions then win under ncu (gemv15: -20 %) and tie in the harness. Judge with the
+  harness, explain with ncu.
+- **Count the SASS of the hot loop yourself** (`cuobjdump -sass -fun`), between consecutive MMA / FMA anchors, and
+  label each instruction (address math, decode, data movement). Our earlier estimate was off by 2x; the per-tile
+  64-bit address recomputation (~40 % of the loop) was only visible there.
+- **One kernel need not fit all shapes.** The winners differed per shape (long-k many-tensor vs everything else); a
+  per-shape choice of bit-identical variants is cheap to ship.
+
 ## Step 6: bracket against reference implementations
 
 Run the reference implementation of the same format on the same tensors (method parity: here exllamav3's EXL3 GEMV),
