@@ -115,32 +115,24 @@ engine) by ≥ 20 % on every workload W1–W5 at equal or better KL**, with qual
 deferred); close finished WORKPLAN boxes as they land; keep HANDOFF current at every step.**
 
 Status of the D.S queue (all exact; each behind an env switch with the old path one flag away):
-- **Done, default on:** W0f GDN rows (L-116, −0.3 … −0.8 ms per round); W10 M3 (records direct + router / shared gate
-  merged), W10 M4 (staging relabel), W11 G2 (merged qkv / z, merged a / b) — L-117: together with M4 −0.85 ms per
-  round; batch base now 37.8 ms per round at 8k / 32.6 at 32k on the gate's text (was ~39.6 before today's batch).
-- **Done after b2 (L-118; code committed, pushed after b2 ends — vene-shell.sh rebuilds on start):** W11 G1 GDN commit
-  exact and default on (−0.8 … −1.4 ms per round: ~37.0 ms at 8k / 32k on the gate text); W0b kept.
-- **Rejected:** W0e HC v3 (new numerics, +1 ms), W2 MTP pin (+1 ms).
-- **Opt-in (no gain):** W10 M1 compacted phase 1 (`BESPOKE_P1_COMPACT=1`).
-- **Batch 2 running** (`/mnt/barbara/bespoke/sim/b2gate.sh` → `sim/b2gate-1114.log`, build b96e464):
-  G1 regate (ple_conv_v now rounds like ple_conv; L-117 found the pinned version diverged), W0b embedding gather
-  (fingerprint arm `emb0`), W0e HC v3 (identity + KL on 21 cases), W2 MTP pin, W13 depth (gpu-nll deep64k,
-  gpu-mtp-eval --from 1k/8k/32k/57k), M4 long-prompt + Xid, sampled ks.sh A/B ×2: default / lookup (W4) / 40k head (W6).
-- Also built: W12 X1 rule in engine/SPEC.md; W3 calibration logging (`BESPOKE_SPEC_CALIB=file`); W1 4a one-sync pick;
-  `tools/draft_vocab.py` + `strata-en40k-q4.bdh` (Strata's 40.5k `draft_vocab_en.bin`).
+- **Done, default on:** W0f GDN rows (L-116), W10 M3 + M4 (L-117 / L-120), W11 G2 (L-117), W11 G1 GDN commit (L-118),
+  W0b device embedding gather (L-118). Greedy gate text: ~39.6 → ~37.0 ms per verify round at 8k / 32k today.
+- **Rejected / opt-in:** W10 M1 (no gain), W0e HC v3 (+1 ms, new numerics), W2 MTP pin (+1 ms), W4 lookup (worse);
+  W6 40k head neutral → config option only.
+- **W13 first measurements** (L-119): NLL by depth flat on deep64k; drafter acceptance tracks content, not depth.
+- **Running:** `sim/b3.sh` (log `sim/b3-1114.log`, build c023b5a): defaults fingerprint, graph-level + node-level nsys
+  of greedy 8k (`/mnt/barbara/bespoke/prof/b3/`), prefill vs decode same-positions NLL (A2).
 
 ## 7. Concrete next plans (in order)
 
-1. Read `sim/b1gate-1114.log`: per arm fingerprints / identical prefix / ms per round; flip each passing change to
-   default, LOG entry each, close its WORKPLAN box; anything that fails → opt-in or reverted with the reason.
-2. Gate the remaining risk of M4 under prefill chunk borrowing (W5 32k / 64k through the shell, `dmesg | grep Xid`).
-3. Profile one 8k verify round (nsys node trace) after the batch: remaining copies / kernels; then W10 M2 (routing +
-   descriptor build, per-kernel split first) and W11 G3 (conv fused into the verify kernel).
-4. W13: `gpu-nll --case deep64k` (NLL by position, A2.1) and `gpu-mtp-eval --from 8192/32768/57344` (A1.1); then the
-   drafter-attention arms (A1.2) if acceptance falls with depth.
-5. W2 MTP experts resident (`BESPOKE_MTP_PIN=1` A/B), W4 prompt-lookup A/B, W6 40k head A/B (sampled ks.sh, acceptance
-   + ms per token), W3 calibration from `BESPOKE_SPEC_CALIB` data, W0b + W1 4b device draft chain, W0e HC rows kernels.
-6. D.4 decode vs Strata at 256k / int8 KV (W1 / W2 through the shell); owner's quant decision (STATUS).
+1. Read b3: between-verify host gap per draft (decides W1 4b: worth a persistent-buffer MTP path only if the gaps are
+   large), per-round kernels / D2D copies (W12 leftovers, W10 M2 route / desc split), A2 prefill vs decode.
+2. W3 cost-model window rule: collect `BESPOKE_SPEC_CALIB` data on sampled serving (ks.sh), fit p_top → acceptance,
+   implement `BESPOKE_SPEC_RULE=cost`, A/B.
+3. W11 G3 (conv fused into gdn_rows, optional), W10 M2 if the profile shows ≥ 0.3 ms.
+4. W13: same measurement on W5 documents; A3 / A4 / A6 / A7 per the plan if depth costs show up.
+5. D.4 decode vs Strata at 256k / int8 KV (W1 / W2 through the shell; Strata wrapper configs already switched).
+6. Then Phase 3 (quant kit) / Phase P items that concern VENE; owner's quant decision (STATUS).
 
 ## 8. Open items for the owner (also in STATUS)
 
@@ -148,13 +140,12 @@ Status of the D.S queue (all exact; each behind an env switch with the old path 
 
 ## 9. Machine state right now
 
-- **VENE:** GPU in use by batch 2 (`sim/b2gate.sh`; kd.sh / gpu-forward / ks.sh through the shell, one engine at a
-  time); Strata inactive.
+- **VENE:** GPU in use by batch 3 (`sim/b3.sh`, one engine at a time); Strata inactive.
   Untracked, not ours: `bespoke-infer/configs/shell-vene-a8.toml`, `docs/bw1-p1.jsonl`, `target-ab/`;
   `scratch/harness-untracked-1114/` holds the pre-commit copies of the harness docs (identical to 764eb71).
-  Installed binaries: b96e464.
+  Installed binaries: c023b5a.
 - Scripts: `/mnt/barbara/bespoke/sim/` (kd.sh greedy fingerprints + ms/round, arms may set `NGRAM=dir`; ks.sh sampled
   through the shell; q4.sh KL all cases; q8g.sh q8 gates).
 - **cherry:** nothing running.
 
-_Last updated: 2026-11-14 night (b1 applied: W0f / M3 / M4 / G2 on, M1 opt-in; batch 2 running)._
+_Last updated: 2026-11-14 (b2 applied: G1 / W0b on; HC v3, MTP pin, lookup rejected; batch 3 running)._

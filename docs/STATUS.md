@@ -60,9 +60,9 @@ dense-weight packing exact but no decode gain → opt-in `BESPOKE_HC_PACK=1` (cu
 
 ## Running
 
-VENE: batch 2 of the D.S queue (`sim/b2gate.sh`). Landed today, all exact: GDN rows (L-116), merged MoE / GDN glue
-and staging-slot relabelling (L-117) — ~39.6 → ~37.8 ms per verify round at 8k on the greedy gate text. cherry:
-nothing of ours.
+VENE: batch 3 (profiles + A2 check). Landed today, all exact: GDN rows (L-116), merged MoE / GDN glue + staging-slot
+relabelling (L-117), GDN verify without state writes (L-118), device embedding gather — ~39.6 → ~37.0 ms per verify
+round at 8k / 32k on the greedy gate text; sampled 8k ~11.5–13.3 ms per token (noisy). cherry: nothing of ours.
 
 ## Next (when the GPU is released; WORKPLAN D.S order)
 
