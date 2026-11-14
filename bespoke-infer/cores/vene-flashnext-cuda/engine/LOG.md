@@ -1781,3 +1781,13 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   8k 0.631 / 0.484, 32k 0.846 / 0.787, 57k 0.756 / 0.631 — tracks content, not depth, on this document; MTP step
   1.4 → 1.6 ms, main step 18.1 → 21.1 ms from 1k to 57k. No evidence yet that our QSA drafter degrades at depth;
   W5's lower acceptance at 32k needs the same measurement on W5's own documents before A1.2 (drafter attention arms).
+
+## L-120 · Batch gate b2 (rest): M4 long prompts clean, W4 lookup rejected, W6 40k head neutral (not default)
+- M4 under prefill chunk borrowing (ks.sh through the shell, 8k + 32k prompts, relabel on): dec8k 12.51 ms per token,
+  dec32k 13.67; no new Xid. (dmesg holds one Xid 8 from 2026-11-14 00:09, pid 1739128 — before today's changes, during
+  the evening's KL / gate runs; to be watched, not attributed.) M4 closed.
+- Sampled ks.sh ×2 (noisy: default 8k 13.34 vs 11.51 between runs): default 13.34 / 11.51 (8k), 14.28 / 12.98 (32k);
+  lookup (BESPOKE_LOOKUP=1) 13.41 / 15.53, 15.02 / 15.57 — shorter windows, more rounds: rejected (W4).
+  40.5k head (Strata's draft_vocab_en): 11.74 / 11.50, 13.28 / 13.28 — means −0.8 / −0.35 ms per token vs default,
+  inside the noise; exact either way; it cannot draft CJK (the reference set has Japanese / Chinese cases). Kept as a
+  config option (BESPOKE_MTP_DHEAD=…/strata-en40k-q4.bdh), default stays 106k (W6).

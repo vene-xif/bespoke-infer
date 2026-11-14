@@ -461,9 +461,9 @@ drops. Biggest win first (expected ms per output token at 8k; all exact):
 - [-] (L-118: BESPOKE_MTP_PIN=1 +1 ms per round — the pinned experts take cache from the main layers; rejected) D.S.W2 MTP-layer experts resident in VRAM (Strata parity). −0.2 … −0.5.
 - [~] (calibration logging BESPOKE_SPEC_CALIB built; data + rule pending) D.S.W3 Cost-model window rule (cumulative Π p ≥ (c_row + c_draft) / ms per token), after a calibration check.
   −0.3 … −0.8.
-- [ ] D.S.W4 Prompt-lookup on (Strata parity) — A/B on W1–W5.
+- [-] (L-120: sampled A/B worse, 15.0–15.6 vs 11.5–14.3 ms per token — shorter windows; rejected) D.S.W4 Prompt-lookup on (Strata parity) — A/B on W1–W5.
 - [-] (superseded by D.S.W11 G1) D.S.W5 Cheaper rollback (restore less / per-row GDN state ring). −0.3 … −0.5.
-- [~] (tools/draft_vocab.py; 40.5k int4 head from Strata's draft_vocab_en.bin built — strata-en40k-q4.bdh; sampled A/B pending) D.S.W6 32k draft head (FR-Spec / VocabTrim). ≈ −0.15.
+- [x] (L-120: 40.5k head neutral within noise, cannot draft CJK → config option, default stays 106k; tools/draft_vocab.py) D.S.W6 32k draft head (FR-Spec / VocabTrim). ≈ −0.15.
 - [ ] D.S.W7–W9 Drafter-only expert top-k; fused head GEMV + argmax / priority stream; MTP fine-tune (later).
 Engine review (secondary session, 2026-11-14; sketches, evidence and research in docs/engine-review/, research notes
 `research-2026-11-14.md`). Baseline 39.8–40.5 ms per round at 8k (L-115). All items exact (same per-row arithmetic).
@@ -480,7 +480,7 @@ W10 M1b / M5 conditional. Together ≈ −3.5 … −5 ms per round (≈ −1.4 
   - [x] (L-117: exact; with M4 −0.85 ms per round; default on) M3 Tail: route / desc kernels write `route_all` / `rec_all` directly (−4 D2D nodes per layer); shared-expert
     gate as row 512 of a 513-row router (f16 concatenation since L-115; one launch fewer per layer; prefill keeps
     today's GEMM shapes via row views). −0.25 … −0.4.
-  - [~] (L-117: exact, with M3.2 −0.85 ms per round, default on; long-prompt chunk-borrowing / Xid check in b2) M4 Admission by relabelling: staging slots are cache slots listed in a device `stage_tab`; admitting a staged
+  - [x] (L-117 / L-120: exact, with M3.2 −0.85 ms per round, long prompts with chunk borrowing clean; default on) M4 Admission by relabelling: staging slots are cache slots listed in a device `stage_tab`; admitting a staged
     expert makes its staging slot resident and hands the displaced slot to the staging set — no D2D copy (today 92
     expert copies, 0.72 ms per round on the main stream). Touches the 9 staging-base users (desc / stage kernels,
     admission, prefill chunk staging, DmaPump) and chunk release / elastic shrink (move staging indices out first).
