@@ -1851,5 +1851,4 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   21-case BF16 KL references: scores complete pooled blocks only (bound `(q_pos + 1) // compress_rate`), radix top-k of
   `budget / ratio` = 512 blocks, the query's incomplete pool appended as raw tokens ("QSA's forced tail block").
 - Ours (`qsa_select_core`): the same — n = complete blocks, top 512, tail `n·ratio … pos`. Strata / ggml's 2,051-cell
-  selection (tail via +1e9, a partial next block) is the deviation, ≤ 3 cells. KL on the 4,097-token cases is at
-  quantization level (L-113 table), consistent with this. Verdict: no change; A6 closed.
+  selection (tail via +1e9, a partial next block) is the deviation, ≤ 3 cells. Verdict: no change; A6 closed.
