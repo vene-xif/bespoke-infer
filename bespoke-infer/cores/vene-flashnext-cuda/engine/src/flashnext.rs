@@ -1303,6 +1303,8 @@ pub struct Engine<'a> {
     pub last_cands: Vec<Vec<(u32, f32)>>,
     mtp_pick_i: CudaSlice<i32>,
     mtp_pick_f: CudaSlice<f32>,
+    /// Pinned [pick id, pick prob bits]: both read with one sync per draft (D.S.W1 4a).
+    pick_host: *mut u32,
     mtp_tk_ids: CudaSlice<i32>,
     mtp_tk_vals: CudaSlice<f32>,
     pub(crate) layers: Vec<LayerState>,
@@ -2586,6 +2588,7 @@ impl<'a> Engine<'a> {
             last_cands: vec![],
             mtp_pick_i: s.alloc_zeros::<i32>(1)?,
             mtp_pick_f: s.alloc_zeros::<f32>(1)?,
+            pick_host: pin(8)? as *mut u32,
             mtp_tk_ids: s.alloc_zeros::<i32>(32)?,
             mtp_tk_vals: s.alloc_zeros::<f32>(32)?,
             prefill_k: Some(crate::prefill::PrefillKernels::load(&gpu.ctx)?),
@@ -3835,6 +3838,22 @@ impl<'a> Engine<'a> {
         *V.get_or_init(|| std::env::var("BESPOKE_PICK2").as_deref() != Ok("0"))
     }
 
+    /// The MTP pick (index, probability): two async copies into pinned memory, one sync (D.S.W1 4a; was two
+    /// blocking copies per draft).
+    fn read_pick(&self) -> Result<(i32, f32)> {
+        use cudarc::driver::DevicePtr;
+        let s = &self.gpu.stream;
+        unsafe {
+            for (k, src) in [(0usize, self.mtp_pick_i.device_ptr(s).0), (1, self.mtp_pick_f.device_ptr(s).0)] {
+                let r = cudarc::driver::sys::cuMemcpyDtoHAsync_v2(self.pick_host.add(k) as *mut _, src, 4, s.cu_stream());
+                ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "pick copy: {r:?}");
+            }
+        }
+        s.synchronize()?;
+        let (i, f) = unsafe { (*self.pick_host as i32, f32::from_bits(*self.pick_host.add(1))) };
+        Ok((i, f))
+    }
+
     /// A greedy draft's pick index → token id (identity without a draft-head subset).
     fn dmap(&self, i: i32) -> i32 {
         match &self.dvocab {
@@ -3888,7 +3907,7 @@ impl<'a> Engine<'a> {
                 if self.mtp_mode == 2 && Self::pick2() {
                     return Ok(vec![]);
                 }
-                let (i, f) = (s.clone_dtoh(&self.mtp_pick_i)?[0], s.clone_dtoh(&self.mtp_pick_f)?[0]);
+                let (i, f) = self.read_pick()?;
                 Ok(vec![self.dmap(i) as f32, f])
             })
         } else {
