@@ -139,6 +139,10 @@ Status of the D.S queue (all exact; each behind an env switch with the old path 
 - **W13 A3 built, on local branch `a3-qsa` in the cherry working copy (8f462c6, not pushed):** `qsa_score_g` scores all verify rows in one pass over
   the block keys on a fixed 328-CTA grid; bit-identical by construction; needs nvcc build + kd.sh fingerprint gate.
   Held back so the D.4 runs (which rebuild the VENE checkout at every shell start) measure the current defaults.
+- **W13 A5b built on the same branch (`a3-qsa`, d1282bc):** `BESPOKE_CACHE_PROFILE=<file>` seeds the cache history
+  (scores scaled ≤ 1) and fills all free slots at load; `BESPOKE_CACHE_PROFILE_OUT=<file>` writes the decayed scores
+  after every job (`layer expert score` lines). Gate: make a profile from a W1/W2 run, then cold-start first-reply ms per
+  round with vs without (a5b.sh-style 16-round windows).
 - **Running:** `sim/b9.sh` (log `sim/b9-1114.log`): a5b refill arm, then D.4 = `parity_run.sh d4a-1114 bespoke strata`
   and `d4b-1114 strata bespoke` with `STRATA_CFG=parity/wrap/strata-plain.json` (Strata at 256k / int8 KV, no YaRN);
   results in `/mnt/barbara/bespoke/parity/{bespoke,strata}-d4{a,b}-1114/`, summarize with `parity_summary.py`.
@@ -148,7 +152,7 @@ Status of the D.S queue (all exact; each behind an env switch with the old path 
 1. When b9 ends: `parity_summary.py` over the four D.4 dirs → STATUS table, LOG / WORKLOG; close D.4 or list gaps.
 2. Rebase `a3-qsa` (cherry) onto main, push, build, kd.sh "old=BESPOKE_QSA_G=0" "new=" (fingerprints identical, ms per round at 8k / 32k), then a
    deep (128k) point; flip / close A3.
-3. W13 A5b cache preload at load; A4 (QSA select at 128k–256k, measure first); A6 / A7; A1 on W5 documents.
+3. W13 A5b gate (profile from a serving run, cold first reply with / without); A4 (QSA select at 128k–256k, measure first); A6 / A7; A1 on W5 documents.
 4. W3 calibrated a(p) map; W12 X1 leftovers; W7–W9.
 5. Then Phase 3 (quant kit) / Phase P items that concern VENE; owner's quant decision (STATUS).
 
