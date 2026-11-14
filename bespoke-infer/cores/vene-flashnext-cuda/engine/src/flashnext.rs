@@ -2260,6 +2260,23 @@ impl<'a> Engine<'a> {
                 dense.insert(an.replace(".in_proj_a.weight", ".in_proj_ab.weight"), Dense { data: m, wtype: 0, shape: vec![2 * out, inp] });
             }
         }
+        // D.S.W10 M3: the router and the shared-expert gate of each MoE layer concatenated (512 + 1 rows, f16) for one
+        // verify GEMV; prefill and single-row decode keep the separate tensors. BESPOKE_ROUTER_SG=0: off.
+        if std::env::var("BESPOKE_ROUTER_SG").as_deref() != Ok("0") {
+            let names: Vec<String> = dense.keys().filter(|n| n.ends_with(".mlp.gate.weight")).cloned().collect();
+            for gn in names {
+                let sn = gn.replace(".mlp.gate.weight", ".mlp.shared_expert_gate.weight");
+                let (Some(dg), Some(dsg)) = (dense.get(&gn), dense.get(&sn)) else { continue };
+                if dg.wtype != 0 || dsg.wtype != 0 || dg.shape.len() != 2 || dsg.shape.len() != 2 || dg.shape[1] != dsg.shape[1] {
+                    continue;
+                }
+                let (o1, o2, inp) = (dg.shape[0], dsg.shape[0], dg.shape[1]);
+                let mut m = s.alloc_zeros::<u16>((o1 + o2) * inp)?;
+                s.memcpy_dtod(&dg.data, &mut m.slice_mut(0..o1 * inp))?;
+                s.memcpy_dtod(&dsg.data, &mut m.slice_mut(o1 * inp..(o1 + o2) * inp))?;
+                dense.insert(gn.replace(".mlp.gate.weight", ".mlp.gate_sg.weight"), Dense { data: m, wtype: 0, shape: vec![o1 + o2, inp] });
+            }
+        }
         if packed.0 + packed.3 > 0 {
             eprintln!("dense packing (wtype 5): {} tensors {:.0} -> {:.0} MiB, {} left as is", packed.0, packed.1 as f64 / 1048576.0,
                       packed.2 as f64 / 1048576.0, packed.3);
@@ -4564,7 +4581,11 @@ impl<'a> Engine<'a> {
         ensure!(t <= 8 && u <= 128, "dedup MoE: t <= 8");
         // CPU tier (main layers; BESPOKE_CPU_ROWS=0 keeps verify on the GPU).
         let cpu_on = l < c.num_hidden_layers && self.cpu_tier.is_some() && std::env::var("BESPOKE_CPU_ROWS").as_deref() != Ok("0");
-        let logits = self.gemv_t(&format!("{p}.gate.weight"), x, t)?;
+        // D.S.W10 M3: router and shared-expert gate in one GEMV over the merged rows (512 + 1; per-row arithmetic unchanged).
+        let sgn = format!("{p}.gate_sg.weight");
+        let merged = self.dense.contains_key(&sgn);
+        let logits = if merged { self.gemv_t(&sgn, x, t)? } else { self.gemv_t(&format!("{p}.gate.weight"), x, t)? };
+        let ld: i32 = if merged { c.num_experts as i32 + 1 } else { 0 };
         let (n, k) = (c.num_experts as i32, nr as i32);
         let idx = tmp::<i32>(&s, t * nr)?;
         let mut wts = tmp::<f32>(&s, t * nr)?;
@@ -4579,7 +4600,7 @@ impl<'a> Engine<'a> {
         };
         {
             let mut b = s.launch_builder(&self.k.route);
-            b.arg(&logits).arg(&n).arg(&k).arg(&idx_p).arg(&mut wts);
+            b.arg(&logits).arg(&n).arg(&k).arg(&idx_p).arg(&mut wts).arg(&ld);
             unsafe { b.launch(grid(t, 512, 0))? };
         }
         let sz = std::mem::size_of::<Desc>();
@@ -4807,7 +4828,11 @@ impl<'a> Engine<'a> {
             self.mark_ev(if phase == 0 { "v_dn_rot_out" } else { "v_dn_rot_out_p1" })?;
         }
         self.mark_ev("u_p1")?;
-        let g = self.gemv_t(&format!("{p}.shared_expert_gate.weight"), x, t)?;
+        let g_sep = if merged { None } else { Some(self.gemv_t(&format!("{p}.shared_expert_gate.weight"), x, t)?) };
+        let gv = match &g_sep {
+            Some(g) => g.slice(..),
+            None => logits.slice(c.num_experts..),
+        };
         if cpu_on {
             let ct = self.cpu_tier.as_ref().unwrap();
             let host = ct.host_dev;
@@ -4820,7 +4845,7 @@ impl<'a> Engine<'a> {
         {
             let nri = nr as i32;
             let mut b = s.launch_builder(&self.k.combine_uniq);
-            b.arg(&yd).arg(&wts).arg(&g).arg(&pos).arg(&mut out).arg(&nri).arg(&hi).arg(&ti).arg(&ui);
+            b.arg(&yd).arg(&wts).arg(&gv).arg(&pos).arg(&mut out).arg(&nri).arg(&hi).arg(&ti).arg(&ui).arg(&ld);
             unsafe { b.launch(cfg1(t * h, 256))? };
         }
         if direct {
@@ -4851,7 +4876,7 @@ impl<'a> Engine<'a> {
         let mut wts = tmp::<f32>(&s, t * nr)?;
         {
             let mut b = s.launch_builder(&self.k.route);
-            b.arg(&logits).arg(&n).arg(&k).arg(&mut idx).arg(&mut wts);
+            b.arg(&logits).arg(&n).arg(&k).arg(&mut idx).arg(&mut wts).arg(&0i32);
             unsafe { b.launch(grid(t, 512, 0))? };
         }
         let sz = std::mem::size_of::<Desc>();
@@ -4966,7 +4991,7 @@ impl<'a> Engine<'a> {
             let mut idx = self.route_idx.slice_mut(l * nr..(l + 1) * nr);
             let mut wts = self.route_w.slice_mut(l * nr..(l + 1) * nr);
             let mut b = s.launch_builder(&self.k.route);
-            b.arg(&logits).arg(&n).arg(&k).arg(&mut idx).arg(&mut wts);
+            b.arg(&logits).arg(&n).arg(&k).arg(&mut idx).arg(&mut wts).arg(&0i32);
             unsafe { b.launch(grid(1, 512, 0))? };
         }
         // BESPOKE_MTP_SKIP=1: the draft layer never waits for PCIe (REJECTED by default: acceptance drops, cuda LOG L-043).
@@ -4984,7 +5009,7 @@ impl<'a> Engine<'a> {
             let mut idx = self.pred_idx.slice_mut((l + 1) * nr..(l + 2) * nr);
             let mut wts = self.pred_w.slice_mut((l + 1) * nr..(l + 2) * nr);
             let mut b = s.launch_builder(&self.k.route);
-            b.arg(&lg2).arg(&n).arg(&k).arg(&mut idx).arg(&mut wts);
+            b.arg(&lg2).arg(&n).arg(&k).arg(&mut idx).arg(&mut wts).arg(&0i32);
             unsafe { b.launch(grid(1, 512, 0))? };
         }
         let sz = std::mem::size_of::<Desc>();

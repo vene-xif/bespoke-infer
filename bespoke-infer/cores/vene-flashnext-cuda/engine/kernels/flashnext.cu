@@ -666,10 +666,10 @@ extern "C" __global__ void qsa_select(const float* __restrict__ scores, const in
 
 // Softmax over n logits, top-k (ties: lower index), renormalized weights. One block of 512 threads (n <= 512):
 // k rounds of a block-wide (value, index) argmax.
-extern "C" __global__ void route_topk(const float* __restrict__ logits, int n, int k, int* __restrict__ idx, float* __restrict__ wts)
+extern "C" __global__ void route_topk(const float* __restrict__ logits, int n, int k, int* __restrict__ idx, float* __restrict__ wts, int ld)
 {
-    // Row blockIdx.x (multi-row MoE); single-token callers launch one block.
-    logits += (size_t) blockIdx.x * n;
+    // Row blockIdx.x (multi-row MoE); single-token callers launch one block. ld: logits row stride (0 = n).
+    logits += (size_t) blockIdx.x * (ld > 0 ? ld : n);
     idx += blockIdx.x * k;
     wts += blockIdx.x * k;
     __shared__ float rv[32];
@@ -3237,14 +3237,16 @@ extern "C" __global__ void swiglu_uniq(const float* __restrict__ y, float* __res
 
 // out[r] = sum_k w[r][k] yd[pos[r][k]*T + r] + sigmoid(g[r]) yd[(U-1)*T + r] (same order as moe_combine_rows2).
 extern "C" __global__ void combine_uniq(const float* __restrict__ yd, const float* __restrict__ w, const float* __restrict__ g,
-                                        const int* __restrict__ pos, float* __restrict__ out, int nr, int n, int T, int U)
+                                        const int* __restrict__ pos, float* __restrict__ out, int nr, int n, int T, int U, int g_stride)
 {
+    // g_stride: row stride of the shared-expert gate logits (D.S.W10 M3: 513, read from the router's output); 0 = 1.
+    const int gs = g_stride > 0 ? g_stride : 1;
     size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= (size_t) T * n) return;
     int r = idx / n, i = idx % n;
     float acc = 0.f;
     for (int k = 0; k < nr; ++k) acc += w[r * nr + k] * yd[((size_t) pos[r * nr + k] * T + r) * n + i];
-    out[idx] = acc + sigm(g[r]) * yd[((size_t) (U - 1) * T + r) * n + i];
+    out[idx] = acc + sigm(g[(size_t) r * gs]) * yd[((size_t) (U - 1) * T + r) * n + i];
 }
 
 // v9 over T rows: matrix j = blockIdx.y applied to xr rows e = j*T + r (each row's sums as batch_gemv9).
@@ -4770,9 +4772,10 @@ extern "C" __global__ void moe_mid(const Exl3Desc* __restrict__ gu, const Exl3De
 // route_topk with the same selection and weights: per-warp top-k by shuffles (no block barriers), then warp 0 merges
 // the per-warp candidates (the global top-k is the top-k of their union; ties to the lower index throughout).
 // k <= 16, blockDim <= 1024 (nw * k candidates, at most 8 per lane in the merge).
-extern "C" __global__ void route_topk2(const float* __restrict__ logits, int n, int k, int* __restrict__ idx, float* __restrict__ wts)
+extern "C" __global__ void route_topk2(const float* __restrict__ logits, int n, int k, int* __restrict__ idx, float* __restrict__ wts, int ld)
 {
-    logits += (size_t) blockIdx.x * n;
+    // ld: row stride of the logits (D.S.W10 M3: 513 when the shared-expert gate is the router's row 512); 0 = n.
+    logits += (size_t) blockIdx.x * (ld > 0 ? ld : n);
     idx += blockIdx.x * k;
     wts += blockIdx.x * k;
     __shared__ float rv[32];
