@@ -74,6 +74,7 @@ pub struct GgKernels {
     pub gather_rows: CudaFunction,
     pub swiglu_gu: CudaFunction,
     pub scatter_add: CudaFunction,
+    pub copy_cols: CudaFunction,
 }
 
 impl GgKernels {
@@ -91,6 +92,7 @@ impl GgKernels {
             gather_rows: m.load_function("gg_gather_rows")?,
             swiglu_gu: m.load_function("gg_swiglu_gu")?,
             scatter_add: m.load_function("gg_scatter_add")?,
+            copy_cols: m.load_function("gg_copy_cols")?,
         };
         for t in TYPES {
             let s = suffix(t)?;

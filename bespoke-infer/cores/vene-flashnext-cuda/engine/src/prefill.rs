@@ -292,13 +292,6 @@ impl<'a> Engine<'a> {
     pub(crate) fn gg_rows_gemm(&self, name: &str, g: &crate::gguf::GgTensor, x: &CudaSlice<f32>, t: usize) -> Result<CudaSlice<f32>> {
         let s = self.gpu.stream.clone();
         let k = self.gg_k.as_ref().ok_or_else(|| anyhow!("GGUF kernels not loaded"))?;
-        let mut w = tmp::<u16>(&s, g.n * g.k)?;
-        {
-            let (rb, ki) = (g.row_bytes as i64, g.k as i32);
-            let mut b = s.launch_builder(&k.deq_f16[&g.ty]);
-            b.arg(&g.data).arg(&rb).arg(&ki).arg(&mut w);
-            unsafe { b.launch(LaunchConfig { grid_dim: (g.n as u32, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 })? };
-        }
         let xp = match &g.in_perm {
             Some(p) => {
                 let mut xp = tmp::<f32>(&s, t * g.k)?;
@@ -310,8 +303,32 @@ impl<'a> Engine<'a> {
             }
             None => None,
         };
-        let d = crate::flashnext::Dense { data: w, wtype: 0, shape: vec![g.n, g.k] };
-        self.dense_rows_w(name, &d, xp.as_ref().unwrap_or(x), t)
+        let xin = xp.as_ref().unwrap_or(x);
+        // Slabs of output rows bound the f16 scratch (the head: 248,320 rows would need 1.27 GB at once).
+        let slab = ((64usize << 20) / (2 * g.k)).max(64) / 64 * 64;
+        let mut y = if g.n > slab { Some(tmp::<f32>(&s, t * g.n)?) } else { None };
+        let mut n0 = 0;
+        while n0 < g.n {
+            let nc = slab.min(g.n - n0);
+            let mut w = tmp::<u16>(&s, nc * g.k)?;
+            {
+                use cudarc::driver::DevicePtr;
+                let src = g.data.device_ptr(&s).0 + (n0 * g.row_bytes) as u64;
+                let (rb, ki) = (g.row_bytes as i64, g.k as i32);
+                let mut b = s.launch_builder(&k.deq_f16[&g.ty]);
+                b.arg(&src).arg(&rb).arg(&ki).arg(&mut w);
+                unsafe { b.launch(LaunchConfig { grid_dim: (nc as u32, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 })? };
+            }
+            let d = crate::flashnext::Dense { data: w, wtype: 0, shape: vec![nc, g.k] };
+            let yc = self.dense_rows_w(name, &d, xin, t)?;
+            let Some(yy) = y.as_mut() else { return Ok(yc) };
+            let (ti, nci, ni, n0i) = (t as i32, nc as i32, g.n as i32, n0 as i32);
+            let mut b = s.launch_builder(&k.copy_cols);
+            b.arg(&yc).arg(&ti).arg(&nci).arg(yy).arg(&ni).arg(&n0i);
+            unsafe { b.launch(flat(t * nc))? };
+            n0 += nc;
+        }
+        Ok(y.unwrap())
     }
 
     /// dense_rows with the weight given (name for messages only).

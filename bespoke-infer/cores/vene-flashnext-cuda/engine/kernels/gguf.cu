@@ -384,3 +384,11 @@ extern "C" __global__ void gg_scatter_add(const float* __restrict__ y, const int
     const long r = i / h;
     out[(long) rows[r] * h + i % h] += w[widx[r]] * y[i];
 }
+
+// dst[r][n0 + c] = src[r][c] (t rows, nc columns of a row stride-n destination): a column slab's GEMM result.
+extern "C" __global__ void gg_copy_cols(const float* __restrict__ src, int t, int nc, float* __restrict__ dst, int n, int n0)
+{
+    const long i = (long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long) t * nc) return;
+    dst[(i / nc) * n + n0 + i % nc] = src[i];
+}
