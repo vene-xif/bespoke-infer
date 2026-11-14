@@ -1496,3 +1496,15 @@ Entry template:
   types, IQ grids generated from ggml-common.h (MIT); bit-exact vs gguf-py on real tensors of both files.
 - Expert-cache duplicate-route bug found via W7 and fixed (cuda L-126). b11–b13 (EXL3-side gates / profiles) still
   queued on VENE.
+
+## Phase G: the GSQ GGUF decodes in our core · 2026-11-14 night
+- Owner: focus on getting GGUFs running in the core; first target Strata's GSQ-RCO IQ3_S. Drift during desktop use is
+  expected (memory note; re-check D.8 when VENE is idle).
+- GSQ survey: dense Q4_K / Q5_K / Q6_K / IQ4_XS / IQ4_NL / Q8_0, experts IQ4_NL / IQ3_XXS / IQ2_S / IQ3_S / IQ4_XS / Q2_0
+  (id 42), BF16 HC / routers / GDN a-b / indexer / PLE. CPU dequant added for Q2_0 / Q4_K / Q5_K; Q4_K / Q5_K exact vs
+  gguf-py, Q2_0 exact vs ggml's C routine.
+- G.3 loader (`engine/src/gguf.rs`): name map with every converter transform (SPEC "GGUF weights"); expert store from
+  GGUF slices; G.4 first cut (`kernels/gguf.cu`): GEMV / expert / embedding kernels for 11 types. Startup fixes: the
+  mul1-codebook check and the shared-expert descriptors skip GGUF layers.
+- Result: en_prose_129 decodes, KL 0.109 vs BF16 (EXL3 3.18 0.084), 0 non-finite, 23 t/s. 21-case KL running.
+- b11–b13 failed: an orphaned engine from b11's nsys run held the GPU (killed by PID). Deferred.

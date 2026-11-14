@@ -127,6 +127,15 @@ Download complete (DLDONE): shards 1–3 + `MTP/mtp-Qwen3.8-Flash-Next-Q8_0.gguf
 GGUF tensor map with every transform (+1 norms, −exp(A_log), GDN V-head tiling incl. `ssm_out` input columns) is in
 engine SPEC.md "GGUF weights". Next: G.3 loader — G.3a dense (Q8_0 → wtype 3 lossless, BF16 → wtype 1, Q6_K native),
 G.3b expert store from GGUF slices; GDN tiled-order handling decided at G.3a.
+**Owner (2026-11-14 night): focus on GGUF running in the core until it does; first target Strata's GSQ-RCO IQ3_S.**
+**Milestone: the GSQ GGUF decodes end to end in our core** (`BESPOKE_GGUF=<gsq split 1> BESPOKE_MTP=0 gpu-forward …`):
+en_prose_129 KL 0.109 (our EXL3 3.18: 0.084, 3.68: 0.047), 0 non-finite, 23 t/s (correctness-first kernels: one warp per
+row; experts read from cache slots or zero-copy from the pinned store; admissions by H2D copies — staged-only admission
+is forced off in GGUF mode). Code: `engine/src/gguf.rs` (loader / name map), `kernels/gguf.cu` (+ generated
+`gguf_tables.cuh`), `Engine::{gg_apply, moe_gg, gg_emb_into}` at the end of flashnext.rs, dispatch in `lin` / `moe` /
+`emb_stage_into`. Running: `sim/g1kl.sh` (21-case KL, decode path; log sim/g1kl-gsq.log). Next: verify rows (T ≤ 8)
+for speculative decoding, then prefill (G.5: dequant-GEMM kernels; the prefill path is all EXL3 GEMMs today), then speed.
+b11–b13 were wrecked by an orphaned engine from b11's nsys run (killed); W7 / A7 / A5b-held-out / D.7 profiles deferred.
 
 **Owner, 2026-11-14 late: VENE GPU released; work the WORKPLAN queue autonomously, VENE only (cherry Phase C / S
 deferred); close finished WORKPLAN boxes as they land; keep HANDOFF current at every step.**
