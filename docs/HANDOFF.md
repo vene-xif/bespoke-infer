@@ -126,7 +126,11 @@ Status of the D.S queue (all exact; each behind an env switch with the old path 
   Strata at 256k / 8-bit KV: decode 8k ≈ parity, 32k ~5 % behind with the rule; prefill +60–70 %. Strata comparison
   config without nsys: `parity/wrap/strata-plain.json` (run via `POINTS="dec8k dec32k" PROF_NO_NSYS=1
   STRATA_CFG=… tools/prof_run.sh TAG strata`).
-- **Running:** `sim/b5.sh` — confirmation of the `auto` rule (ks.sh ×2).
+- **Sampled A/Bs were too noisy** (unseeded requests → a different text per run, ±10 %): `prof_points.py` now takes
+  `PROF_SEED` and `sim/ks.sh` sets 1234 by default — exact speculative sampling with a counter-based RNG gives the same
+  text in every arm. Closed with reasons: W10 M2 / M1b, W11 G3 (WORKPLAN).
+- **Running:** `sim/b6.sh` (log `sim/b6-1114.log`): seeded ks.sh ×2 — rule pmin / cost / auto, auto + post-prompt
+  refill (W13 A5).
 
 ## 7. Concrete next plans (in order)
 
@@ -145,7 +149,8 @@ Status of the D.S queue (all exact; each behind an env switch with the old path 
 
 ## 9. Machine state right now
 
-- **VENE:** GPU in use by `sim/b5.sh` (our shell); Strata inactive.
+- **VENE:** GPU in use by `sim/b6.sh` (our shell); Strata inactive. To stop a batch use `scratch/kill_matching.sh`, never
+  `pkill -f` / `pgrep -f` with a pattern in your own command line (it killed the agent's shell again on 2026-11-14).
   Untracked, not ours: `bespoke-infer/configs/shell-vene-a8.toml`, `docs/bw1-p1.jsonl`, `target-ab/`;
   `scratch/harness-untracked-1114/` holds the pre-commit copies of the harness docs (identical to 764eb71).
   Installed binaries: c023b5a.
