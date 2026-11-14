@@ -6254,7 +6254,8 @@ impl<'a> Engine<'a> {
         // Misses copied on the copy stream (EXL3 path's overlap): phase 0 (experts not being staged) and the shared
         // expert run meanwhile on the main stream; phase 1 after the copy. BESPOKE_GQ_OVERLAP=0: copy on the main stream.
         let overlap = std::env::var("BESPOKE_GQ_OVERLAP").as_deref() != Ok("0");
-        {
+        // BESPOKE_GQ_NOSTAGE=1: timing experiment only — misses are not copied (their experts compute on stale bytes).
+        if std::env::var("BESPOKE_GQ_NOSTAGE").as_deref() != Ok("1") {
             let slot_bytes = self.cache.slot_bytes as u64;
             let cs = if overlap {
                 let ev = s.record_event(None)?;
