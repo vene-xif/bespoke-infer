@@ -310,3 +310,57 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+
+    /// cargo test --release -p bespoke-cpu gguf::bench -- --ignored --nocapture (on VENE)
+    #[test]
+    #[ignore]
+    fn bench_dot_and_forward() {
+        if !crate::has_vnni() {
+            return;
+        }
+        let (h, inter) = (2560usize, 640usize);
+        let mut s = 1u64;
+        let mut rnd = |n: usize| -> Vec<u8> {
+            (0..n).map(|_| { s = s.wrapping_mul(6364136223846793005).wrapping_add(1); (s >> 33) as u8 }).collect()
+        };
+        for (ty, bb, be) in [(T_IQ2_S, 82usize, 256usize), (T_IQ3_XXS, 98, 256), (T_IQ4_NL, 18, 32), (T_Q2_0, 18, 64)] {
+            let rb = h / be * bb;
+            let w = rnd(rb * 256);
+            let xq = vec![1i8; h];
+            let xd = vec![0.01f32; h / 32];
+            let mut acc = [0f32; 1];
+            let t0 = std::time::Instant::now();
+            for it in 0..20 {
+                for r in 0..256 {
+                    unsafe { dot_rows(ty, w.as_ptr().add(r * rb), h, &[xq.as_ptr()], &[xd.as_ptr()], &mut acc) };
+                }
+                let _ = it;
+            }
+            let ns = t0.elapsed().as_nanos() as f64 / (20.0 * 256.0 * (h / 32) as f64);
+            println!("type {ty}: {ns:.2} ns per 32-value sub-block (single thread, T=1) {}", acc[0]);
+        }
+        // forward over 2 IQ2_S + IQ4_NL experts, 1 row, 1 vs 6 threads
+        let gu_rb = h / 256 * 82;
+        let dn_rb = inter / 32 * 18;
+        let gate_bytes = gu_rb * inter;
+        let ex: Vec<Vec<u8>> = (0..2).map(|_| rnd(2 * gate_bytes + dn_rb * h)).collect();
+        let jobs: Vec<Job> = ex.iter().enumerate().map(|(i, b)| Job {
+            e: GgExp { base: b.as_ptr(), ty_gu: T_IQ2_S, ty_dn: T_IQ4_NL, gu_rb, dn_rb, gate_bytes },
+            rows: vec![0],
+            qs: vec![i],
+        }).collect();
+        let x = vec![0.1f32; h];
+        let mut out = vec![0f32; 2 * h];
+        for th in [1usize, 6] {
+            let pool = SpinPool::new(th);
+            for _ in 0..5 { forward(&pool, &jobs, &x, h, inter, out.as_mut_ptr()); }
+            let t0 = std::time::Instant::now();
+            for _ in 0..50 { forward(&pool, &jobs, &x, h, inter, out.as_mut_ptr()); }
+            println!("forward 2 experts, {th} threads: {:.0} µs per call", t0.elapsed().as_secs_f64() * 1e6 / 50.0);
+        }
+    }
+}
