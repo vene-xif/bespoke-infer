@@ -4636,123 +4636,162 @@ impl<'a> Engine<'a> {
         let m = self.gpu.ctx.load_module(Ptx::from_binary(cubins::FLASHNEXT.to_vec()))?;
         let kern = [("gemv11", m.load_function("batch_gemv11")?), ("gemv12", m.load_function("batch_gemv12")?),
                     ("ceil_load", m.load_function("gemv_ceil_load")?), ("ceil_decode", m.load_function("gemv_ceil_decode")?)];
-        let mut cases: Vec<(String, Vec<Desc>, usize, usize)> = vec![];
-        // Routed experts of `layer`, copied to VRAM (descriptors re-based like moe_build_desc does).
-        let ranges = &self.store.ranges[layer];
-        let total: usize = ranges.iter().take(n_exp).map(|r| r.1).sum();
-        let mut ebuf = s.alloc_zeros::<u8>(total.max(1))?;
-        let edev = ebuf.device_ptr(&s).0;
-        let (mut gate, mut up, mut down) = (vec![], vec![], vec![]);
-        let mut at = 0usize;
-        for e in 0..n_exp {
-            let (off, len) = ranges[e];
-            let src = unsafe { std::slice::from_raw_parts(self.store.host.add(off), len) };
-            s.memcpy_htod(src, &mut ebuf.slice_mut(at..at + len))?;
-            let (from, to) = (self.store.dev + off as u64, edev + at as u64);
-            let mut d3 = self.store.descs[layer][e];
-            for d in d3.iter_mut() {
-                d.trellis = d.trellis - from + to;
-                d.suh = d.suh - from + to;
-                d.svh = d.svh - from + to;
-                d.phase = 0;
+        // Cache-honest (KERNEL-TUNING.md step 4): every case is a list of descriptor sets of the same shape, one per
+        // layer, used in turn by successive repetitions, so the working set is many times the 6 MB L2.
+        let mut cases: Vec<(String, Vec<Vec<Desc>>, usize, usize)> = vec![];
+        let n_l = self.store.ranges.len();
+        let layers: Vec<usize> = (0..8).map(|i| (layer + i * 6) % n_l).collect();
+        let mut keep = vec![];
+        let (mut gu_sets, mut dn_sets) = (vec![], vec![]);
+        for &l in &layers {
+            let ranges = &self.store.ranges[l];
+            let total: usize = ranges.iter().take(n_exp).map(|r| r.1).sum();
+            let mut ebuf = s.alloc_zeros::<u8>(total.max(1))?;
+            let edev = ebuf.device_ptr(&s).0;
+            let (mut gate, mut up, mut down) = (vec![], vec![], vec![]);
+            let mut at = 0usize;
+            for e in 0..n_exp {
+                let (off, len) = ranges[e];
+                let src = unsafe { std::slice::from_raw_parts(self.store.host.add(off), len) };
+                s.memcpy_htod(src, &mut ebuf.slice_mut(at..at + len))?;
+                let (from, to) = (self.store.dev + off as u64, edev + at as u64);
+                let mut d3 = self.store.descs[l][e];
+                for d in d3.iter_mut() {
+                    d.trellis = d.trellis - from + to;
+                    d.suh = d.suh - from + to;
+                    d.svh = d.svh - from + to;
+                    d.phase = 0;
+                }
+                gate.push(d3[0]);
+                up.push(d3[1]);
+                down.push(d3[2]);
+                at += len;
             }
-            gate.push(d3[0]);
-            up.push(d3[1]);
-            down.push(d3[2]);
-            at += len;
+            gate.extend(up);
+            gu_sets.push(gate);
+            dn_sets.push(down);
+            keep.push(ebuf);
         }
-        let (k_gu, n_gu, k_dn, n_dn) = (gate[0].k as usize, gate[0].n as usize, down[0].k as usize, down[0].n as usize);
-        let mut gu = gate.clone();
-        gu.extend(up.iter().copied());
-        cases.push((format!("experts gate+up x{} ({k_gu}->{n_gu})", gu.len()), gu, k_gu, n_gu));
-        cases.push((format!("experts down x{} ({k_dn}->{n_dn})", down.len()), down, k_dn, n_dn));
-        // One dense tensor per distinct shape.
+        let (k_gu, n_gu, k_dn, n_dn) = (gu_sets[0][0].k as usize, gu_sets[0][0].n as usize, dn_sets[0][0].k as usize, dn_sets[0][0].n as usize);
+        cases.push((format!("experts gate+up x{} ({k_gu}->{n_gu}), {} layers", gu_sets[0].len(), gu_sets.len()), gu_sets, k_gu, n_gu));
+        cases.push((format!("experts down x{} ({k_dn}->{n_dn}), {} layers", dn_sets[0].len(), dn_sets.len()), dn_sets, k_dn, n_dn));
+        // Dense: one case per (name with the layer number removed, shape), rotating over every layer's tensor.
         let mut names: Vec<&String> = self.exl3.keys().collect();
         names.sort();
-        let mut seen = std::collections::HashSet::new();
+        let mut groups: Vec<(String, usize, usize, Vec<Desc>)> = vec![];
         for nm in names {
             let lin = &self.exl3[nm];
-            if lin.k % 128 != 0 || lin.n % 128 != 0 || !seen.insert((lin.k, lin.n)) {
+            if lin.k % 128 != 0 || lin.n % 128 != 0 {
                 continue;
             }
+            let key: String = nm.split('.').map(|p| if p.chars().all(|c| c.is_ascii_digit()) { "*" } else { p }).collect::<Vec<_>>().join(".");
             let mut d = self.exl3_desc_host[self.exl3_idx[nm]];
             d.phase = 0;
-            cases.push((format!("dense {nm} ({}->{})", lin.k, lin.n), vec![d], lin.k, lin.n));
+            match groups.iter_mut().find(|g| g.0 == key && g.1 == lin.k && g.2 == lin.n) {
+                Some(g) => g.3.push(d),
+                None => groups.push((key, lin.k, lin.n, vec![d])),
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        for (key, k, n, ds) in groups {
+            if !seen.insert((k, n)) {
+                continue;
+            }
+            let label = format!("dense {key} ({k}->{n}), {} tensors", ds.len());
+            cases.push((label, ds.into_iter().map(|d| vec![d]).collect(), k, n));
         }
         let stream_k = m.load_function("gemv_ceil_stream")?;
         let mut sink = s.alloc_zeros::<u32>(1)?;
-        println!("{:<70} {:>2} {:>9} {:>9} {:>9} {:>9} {:>9} {:>7} {:>7} {:>7} {:>7}  bitwise",
-                 "case", "T", "g11 us", "g12 us", "load us", "dec us", "stream us", "GB/s", "%load", "%dec", "%strm");
-        for (name, descs, k, n) in &cases {
+        println!("{:<74} {:>2} {:>8} {:>8} {:>8} {:>8} {:>8} {:>6} {:>6} {:>6} {:>6}  check",
+                 "case", "T", "g11 us", "g12 us", "load us", "dec us", "strm us", "GB/s", "%load", "%dec", "%strm");
+        let flags = Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT);
+        for (name, sets, k, n) in &cases {
             for t in [1usize, 3] {
                 if *n > 100_000 && t > 1 {
                     continue;
                 }
-                let count = descs.len();
-                let dd = s.clone_htod(&desc_bytes(descs))?;
+                let count = sets[0].len();
+                let dds: Vec<CudaSlice<u8>> = sets.iter().map(|ds| s.clone_htod(&desc_bytes(ds))).collect::<Result<_, _>>()?;
                 let tiles_k = k / 16;
                 let xw = count * tiles_k * t * 8;
                 let xh: Vec<u32> = (0..xw).map(|i| 0x2c00_2c00u32 ^ ((i as u32).wrapping_mul(2654435761) & 0x03ff_03ff)).collect();
                 let xb = s.clone_htod(&xh)?;
                 let splits = self.exl3_splits(count, *k, *n);
+                let plen = count * t * splits as usize * n;
                 let mut times = [0f64; 4];
                 let mut outs: Vec<Vec<f32>> = vec![];
+                let mut check = String::from("ok");
                 for (ki, (_, f)) in kern.iter().enumerate() {
-                    let mut part = s.alloc_zeros::<f32>(count * t * splits as usize * n)?;
+                    let mut part = s.alloc_zeros::<f32>(plen)?;
                     let (ni, ph, ti) = (*n as i32, -1i32, t as i32);
                     let cfg = LaunchConfig { grid_dim: ((n / 16) as u32, count as u32, splits as u32), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
-                    let run = |part: &mut CudaSlice<f32>| -> Result<()> {
+                    let run = |part: &mut CudaSlice<f32>, set: usize| -> Result<()> {
                         let mut b = s.launch_builder(f);
-                        b.arg(&dd).arg(&xb).arg(part).arg(&ni).arg(&splits).arg(&ph).arg(&ti);
+                        b.arg(&dds[set]).arg(&xb).arg(part).arg(&ni).arg(&splits).arg(&ph).arg(&ti);
                         unsafe { b.launch(cfg)? };
                         Ok(())
                     };
-                    for _ in 0..5 {
-                        run(&mut part)?;
+                    if ki < 2 {
+                        // Negative control: NaN bits everywhere, then one run on set 0 must overwrite every element.
+                        s.clone_htod(&vec![f32::from_bits(0xffff_ffff); plen]).map(|v| part = v)?;
+                        run(&mut part, 0)?;
+                        let o = s.clone_dtoh(&part)?;
+                        let missed = o.iter().filter(|x| x.to_bits() == 0xffff_ffff).count();
+                        if missed > 0 {
+                            check = format!("{} unwritten by {}", missed, kern[ki].0);
+                        }
+                        outs.push(o);
                     }
-                    let flags = Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT);
+                    for i in 0..5 {
+                        run(&mut part, i % dds.len())?;
+                    }
                     let e0 = s.record_event(flags)?;
-                    for _ in 0..reps {
-                        run(&mut part)?;
+                    for i in 0..reps {
+                        run(&mut part, i % dds.len())?;
                     }
                     let e1 = s.record_event(flags)?;
                     s.synchronize()?;
                     times[ki] = e0.elapsed_ms(&e1)? as f64 * 1e3 / reps as f64;
-                    if ki < 2 {
-                        outs.push(s.clone_dtoh(&part)?);
-                    }
                 }
-                let bytes: f64 = descs.iter().map(|d| (d.k as f64 / 16.0) * (d.n as f64 / 16.0) * d.words as f64 * 2.0).sum();
-                let same = outs[0].iter().zip(&outs[1]).all(|(a, b)| a.to_bits() == b.to_bits());
-                // Hardware ceiling: a contiguous read of the same byte count (a scratch buffer of that size).
+                if check == "ok" && !outs[0].iter().zip(&outs[1]).all(|(a, b)| a.to_bits() == b.to_bits()) {
+                    check = "DIFFERENT".into();
+                } else if check == "ok" {
+                    check = "identical".into();
+                }
+                let bytes: f64 = sets[0].iter().map(|d| (d.k as f64 / 16.0) * (d.n as f64 / 16.0) * d.words as f64 * 2.0).sum();
+                // Hardware ceiling: contiguous reads of the same byte count, rotating over as many distinct slices as
+                // the case has sets (same cache behaviour).
                 let n16 = (bytes as usize).div_ceil(16);
-                let sbuf = s.alloc_zeros::<u8>(n16 * 16)?;
+                let ns = sets.len();
+                let sbuf = s.alloc_zeros::<u8>(n16 * 16 * ns)?;
+                let sbase = sbuf.device_ptr(&s).0;
                 let t_stream = {
                     let n16u = n16 as u64;
-                    let run = |sink: &mut CudaSlice<u32>| -> Result<()> {
+                    let run = |sink: &mut CudaSlice<u32>, i: usize| -> Result<()> {
+                        let p = sbase + (i % ns * n16 * 16) as u64;
                         let mut b = s.launch_builder(&stream_k);
-                        b.arg(&sbuf).arg(&n16u).arg(sink);
+                        b.arg(&p).arg(&n16u).arg(sink);
                         unsafe { b.launch(grid(82 * 8, 256, 0))? };
                         Ok(())
                     };
-                    for _ in 0..5 {
-                        run(&mut sink)?;
+                    for i in 0..5 {
+                        run(&mut sink, i)?;
                     }
-                    let flags = Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT);
                     let e0 = s.record_event(flags)?;
-                    for _ in 0..reps {
-                        run(&mut sink)?;
+                    for i in 0..reps {
+                        run(&mut sink, i)?;
                     }
                     let e1 = s.record_event(flags)?;
                     s.synchronize()?;
                     e0.elapsed_ms(&e1)? as f64 * 1e3 / reps as f64
                 };
                 let best = times[0].min(times[1]);
-                println!("{:<70} {:>2} {:>9.1} {:>9.1} {:>9.1} {:>9.1} {:>9.1} {:>7.0} {:>6.0}% {:>6.0}% {:>6.0}%  {}",
+                println!("{:<74} {:>2} {:>8.1} {:>8.1} {:>8.1} {:>8.1} {:>8.1} {:>6.0} {:>5.0}% {:>5.0}% {:>5.0}%  {}",
                          name, t, times[0], times[1], times[2], times[3], t_stream, bytes / best / 1e3, 100.0 * times[2] / best,
-                         100.0 * times[3] / best, 100.0 * t_stream / best, if same { "identical" } else { "DIFFERENT" });
+                         100.0 * times[3] / best, 100.0 * t_stream / best, check);
             }
         }
+        drop(keep);
         Ok(())
     }
 }
