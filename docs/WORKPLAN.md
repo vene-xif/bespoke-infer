@@ -532,7 +532,7 @@ W10 M1b / M5 conditional. Together ≈ −3.5 … −5 ms per round (≈ −1.4 
   - [~] (qsa_score_g built on cherry branch a3-qsa, 8f462c6; BESPOKE_QSA_G=0 off-switch; gate after D.4) A3 Verify QSA scoring in one pass over the block keys for all T rows (`qsa_score_rows`, same per-score
     arithmetic); score grids independent of `kv_cap` (fixed grid, grid-stride over the live block count — today one
     deep request makes every later launch deep-sized). Exact.
-  - [ ] A4 QSA select at 128k–256k: measure; if costly, AIR / RadiK-style multi-block first histogram + candidate
+  - [ ] (measurement queued in sim/b10.sh: nsys at 200k, deep200k case) A4 QSA select at 128k–256k: measure; if costly, AIR / RadiK-style multi-block first histogram + candidate
     filter, then the single-block passes on the candidates; exact top-k with the same tie rule.
   - [x] (closed 2026-11-14, cuda LOG L-125: ours = exllamav3's reading — the BF16 reference engine — complete blocks scored, top budget/ratio = 512, query's incomplete tail as raw tokens; Strata's 2,051 cells is the outlier; no change) A6 Selection width parity: ours 512 blocks + tail vs ggml / Strata 2,051 cells (tail +1e9, partial next block);
     follow the HF reference; KL ≤ 4k + NLL at depth.

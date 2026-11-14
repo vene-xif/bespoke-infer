@@ -149,7 +149,8 @@ Status of the D.S queue (all exact; each behind an env switch with the old path 
   f32) → KL / NLL gate first; real half-width storage only if neutral. A6 closed (L-125), W12 closed (X1 below noise).
 - **Queued on VENE: `sim/b10.sh`** (waits for B9DONE; log to be started as `sim/b10-1114.log`): build, kd.sh A3
   old/new fingerprints, ks.sh ×2 MTP_TOPK 10/8/6, A5b profile → cold vs preloaded first reply, A7 KL (21 cases,
-  decode + prefill) + deep64k NLL f32 vs f16 keys. **Before starting it:**
+  decode + prefill) + deep64k NLL f32 vs f16 keys, A4 / A3 at depth: kernel-level nsys of greedy spec-eval on the new
+  `deep200k` case (204,800 tokens of the W1 corpus tail, in `sim/deep-cases.json`), QSA_G off / on. **Before starting it:**
   on cherry `git checkout a3-qsa && git rebase main && git checkout main && git merge --ff-only a3-qsa && git push`,
   then on VENE `cd sim && setsid nohup bash b10.sh > b10-1114.log 2>&1 < /dev/null &`.
 - **Running:** `sim/b9.sh` (log `sim/b9-1114.log`): a5b refill arm, then D.4 = `parity_run.sh d4a-1114 bespoke strata`
