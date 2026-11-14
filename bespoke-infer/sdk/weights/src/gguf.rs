@@ -8,7 +8,8 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
-/// ggml tensor types used by the quants we load (ids from the GGUF spec).
+/// ggml tensor types used by the quants we load (ids from the GGUF spec; ggml names kept for grep-ability).
+#[allow(non_camel_case_types)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GgmlType {
     F32,

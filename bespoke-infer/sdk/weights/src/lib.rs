@@ -2,6 +2,8 @@
 //! safetensors shards, converted to the host types cores upload (f16 weights, f32 small vectors).
 
 pub mod gguf;
+pub mod gguf_dequant;
+pub mod gguf_tables;
 
 use anyhow::{anyhow, bail, Context, Result};
 use half::{bf16, f16};
