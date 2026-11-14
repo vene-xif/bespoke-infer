@@ -144,9 +144,12 @@ Status of the D.S queue (all exact; each behind an env switch with the old path 
   after every job (`layer expert score` lines). Gate: make a profile from a W1/W2 run, then cold-start first-reply ms per
   round with vs without (a5b.sh-style 16-round windows).
 - **W7 built on the same branch (fa5ad36):** `BESPOKE_MTP_TOPK=m` = drafter layer keeps its m highest-weight experts
-  of 10 (route_cut; outputs exact). All three branch changes are opt-in now (A3: `BESPOKE_QSA_G=1`, 4ec222d).
+  of 10 (route_cut; outputs exact). All branch changes are opt-in now (A3: `BESPOKE_QSA_G=1`, 4ec222d).
+- **W13 A7 probe on the same branch (033cfa3):** `BESPOKE_QSA_F16=1` rounds block keys to fp16 at write (storage stays
+  f32) → KL / NLL gate first; real half-width storage only if neutral. A6 closed (L-125), W12 closed (X1 below noise).
 - **Queued on VENE: `sim/b10.sh`** (waits for B9DONE; log to be started as `sim/b10-1114.log`): build, kd.sh A3
-  old/new fingerprints, ks.sh ×2 MTP_TOPK 10/8/6, A5b profile → cold vs preloaded first reply. **Before starting it:**
+  old/new fingerprints, ks.sh ×2 MTP_TOPK 10/8/6, A5b profile → cold vs preloaded first reply, A7 KL (21 cases,
+  decode + prefill) + deep64k NLL f32 vs f16 keys. **Before starting it:**
   on cherry `git checkout a3-qsa && git rebase main && git checkout main && git merge --ff-only a3-qsa && git push`,
   then on VENE `cd sim && setsid nohup bash b10.sh > b10-1114.log 2>&1 < /dev/null &`.
 - **Running:** `sim/b9.sh` (log `sim/b9-1114.log`): a5b refill arm, then D.4 = `parity_run.sh d4a-1114 bespoke strata`

@@ -464,7 +464,7 @@ drops. Biggest win first (expected ms per output token at 8k; all exact):
 - [-] (L-120: sampled A/B worse, 15.0–15.6 vs 11.5–14.3 ms per token — shorter windows; rejected) D.S.W4 Prompt-lookup on (Strata parity) — A/B on W1–W5.
 - [-] (superseded by D.S.W11 G1) D.S.W5 Cheaper rollback (restore less / per-row GDN state ring). −0.3 … −0.5.
 - [x] (L-120: 40.5k head neutral within noise, cannot draft CJK → config option, default stays 106k; tools/draft_vocab.py) D.S.W6 32k draft head (FR-Spec / VocabTrim). ≈ −0.15.
-- [ ] D.S.W7–W9 Drafter-only expert top-k; fused head GEMV + argmax / priority stream; MTP fine-tune (later).
+- [ ] (W7 built: BESPOKE_MTP_TOPK=m on cherry branch a3-qsa, fa5ad36; gate in sim/b10.sh) D.S.W7–W9 Drafter-only expert top-k; fused head GEMV + argmax / priority stream; MTP fine-tune (later).
 Engine review (secondary session, 2026-11-14; sketches, evidence and research in docs/engine-review/, research notes
 `research-2026-11-14.md`). Baseline 39.8–40.5 ms per round at 8k (L-115). All items exact (same per-row arithmetic).
 Order: W0f gate → W11 G1 → W10 M1 → W10 M4 → W11 G2 → W10 M3 → W12 X1 → W10 M2 (after its profile) → W11 G3;
@@ -536,7 +536,7 @@ W10 M1b / M5 conditional. Together ≈ −3.5 … −5 ms per round (≈ −1.4 
     filter, then the single-block passes on the candidates; exact top-k with the same tie rule.
   - [x] (closed 2026-11-14, cuda LOG L-125: ours = exllamav3's reading — the BF16 reference engine — complete blocks scored, top budget/ratio = 512, query's incomplete tail as raw tokens; Strata's 2,051 cells is the outlier; no change) A6 Selection width parity: ours 512 blocks + tail vs ggml / Strata 2,051 cells (tail +1e9, partial next block);
     follow the HF reference; KL ≤ 4k + NLL at depth.
-  - [ ] A7 (optional, after A2) f16 indexer block keys (−215 MB VRAM at 256k, half the scoring traffic); KL + NLL gate.
+  - [~] (numerics probe BESPOKE_QSA_F16=1 on cherry branch a3-qsa, 033cfa3; KL / NLL gate in sim/b10.sh) A7 (optional, after A2) f16 indexer block keys (−215 MB VRAM at 256k, half the scoring traffic); KL + NLL gate.
 - Not doing: tree drafting; verify-pass expert capping (changes the target's output).
 
 ## Phase 3: quant kit (reusable tool) and tiers
