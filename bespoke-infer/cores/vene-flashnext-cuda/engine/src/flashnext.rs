@@ -606,11 +606,17 @@ impl ExpertCache {
         let n_exp = store.descs[0].len();
         let used: std::collections::HashSet<(usize, usize)> =
             routes.iter().enumerate().flat_map(|(l, es)| es.iter().map(move |&e| (l, e as usize))).collect();
-        // Phase 1: hits refresh their score; misses gain score in the history and become candidates.
+        // Phase 1: hits refresh their score; misses gain score in the history and become candidates. Each (layer, expert)
+        // counts once per update: substituted routes (BESPOKE_MTP_TOPK / BESPOKE_MTP_SKIP) repeat an expert, and a key
+        // admitted twice left a stale entry in `order` (a later eviction panicked on the missing map entry).
         let mut cand: Vec<(f64, (usize, usize))> = vec![];
+        let mut seen: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::with_capacity(used.len());
         for (l, es) in routes.iter().enumerate() {
             for &e in es {
                 let key = (l, e as usize);
+                if !seen.insert(key) {
+                    continue;
+                }
                 let gain = match self.boost {
                     Some((bl, f)) if bl == l => gain * f,
                     _ => gain,
