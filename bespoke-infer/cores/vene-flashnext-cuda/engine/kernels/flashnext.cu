@@ -4127,12 +4127,12 @@ extern "C" __global__ void __launch_bounds__(128, MINB) NAME(const Exl3Desc* __r
     const uint2* xbj = (const uint2*) xb + (size_t) j * tiles_k * T * 4;                                                \
     switch (d.half_k * 16 + d.ka)                                                                                       \
     {                                                                                                                   \
-        case 3: BODY; break;                                                                                            \
+        case 2: BODY(2, 0); break; case 3: BODY(3, 0); break; case 4: BODY(4, 0); break; case 5: BODY(5, 0); break; case 6: BODY(6, 0); break; case 7: BODY(7, 0); break; case 8: BODY(8, 0); break; case 17: BODY(1, 1); break; case 18: BODY(2, 1); break; case 19: BODY(3, 1); break; case 20: BODY(4, 1); break; \
         default: __trap();                                                                                              \
     }                                                                                                                   \
 }
-#define B11 gemv11_body<3, 0>(d, xbj, red, nt, kt0, kt1, part, j, T, splits, split, part_stride)
-#define B14 gemv14_body<3, 0>(d, xbj, xs_dyn, red, nt, kt0, kt1, part, j, T, splits, split, part_stride)
+#define B11(KA, H) gemv11_body<KA, H>(d, xbj, red, nt, kt0, kt1, part, j, T, splits, split, part_stride)
+#define B14(KA, H) gemv14_body<KA, H>(d, xbj, xs_dyn, red, nt, kt0, kt1, part, j, T, splits, split, part_stride)
 G14_KERNEL(gemv_br_g11k3, B11, 1)
 G14_KERNEL(gemv_br_g11lb10, B11, 10)
 G14_KERNEL(gemv_br_g11lb12, B11, 12)

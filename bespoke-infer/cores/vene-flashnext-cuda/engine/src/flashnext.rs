@@ -4798,10 +4798,6 @@ impl<'a> Engine<'a> {
         println!("\nbracket variants, T=1, us (load = x + weights, nox = weights only, 8 = 8 tiles in flight per warp; g12pdN = gemv12 with N in flight)");
         println!("{:<74} {:>3} {}", "case", "spl", brs.iter().map(|n| format!("{:>9}", n.trim_start_matches("gemv_").trim_start_matches("batch_").trim_start_matches("br_").trim_start_matches("ceil_"))).collect::<Vec<_>>().join(""));
         for (name, sets, k, n) in &cases {
-            if sets.iter().flatten().any(|d| d.ka != 3 || d.half_k != 0) {
-                println!("{:<74} (not all ka 3: skipped)", name);
-                continue;
-            }
             let count = sets[0].len();
             let dds: Vec<CudaSlice<u8>> = sets.iter().map(|ds| s.clone_htod(&desc_bytes(ds))).collect::<Result<_, _>>()?;
             let tiles_k = k / 16;
