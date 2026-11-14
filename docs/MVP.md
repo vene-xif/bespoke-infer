@@ -1,151 +1,113 @@
 # Bespoke MVP: complete end-to-end serving
 
-Owner's goal (2026-11-08): Bespoke serves the model **completely** as soon as possible, before the
-quant/prefetch work (`docs/research/2026-11-08-plan-so-far.md`). This file pins MVP scope as it's
-decided; update it as answers come in.
+Owner's goal (2026-11-08): Bespoke serves its models **completely**, on VENE (Flash Next) and on cherry (Sage A1.5),
+before the long speed / quant work. This file pins MVP scope and its state. Rewritten 2026-11-14 to match the code;
+the 2026-11-08 version (pre-shell; Strata's app as the web UI) is in git history.
 
-## Decided
+## Shape (DESIGN §1b)
 
-- **Clients that must work**:
-  - **Pi agent** is the baseline: everything Pi does must be supported.
-  - Chat UIs.
-  - Third-party coding agents speaking OpenAI chat completions with tools.
-  - Not Anthropic-API-only clients.
-- **A full web UI like Strata's is part of the MVP: reuse Strata's app** (owner's project at
-  `/mnt/chonker/projects/strata/apps/host`), pointed at Bespoke and adapted where it's coupled to the
-  Strata engine.
-- **Concurrency**: one request at a time, others queue. Keep a cached prompt state per conversation
-  so alternating sessions (e.g. subagents) don't re-prefill. Parallel decoding later.
-- **Vision**: text only for the MVP (vision tower stays skipped).
-- **Deployment**: started manually for now; service setup later.
-- **Strata app integration: full parity** (managed local engine: `/v1/status`, `/metrics`,
-  start/stop adapter). Gap 10 is required.
+- **Shell** (`bespoke-infer/shell`, binary `bespoke-shell <config.toml>`): what clients talk to. One TOML config,
+  cores started on demand (one at a time, SIGTERM → SIGKILL on switch, no orphans), client dialects normalised to one
+  canonical OpenAI subset, streaming passed through, admin API, JSONL request log, per-core logs, and the **web UI**
+  (embedded, served at `/`).
+- **Core**: one process per (machine, model), serving the contract on a local port. Cores link the **SDK**
+  (`sdk/serve`: OpenAI + llama.cpp endpoints, `/health` / `/capabilities` / `/metrics`, speculative decoding loop,
+  prompt cache, llguidance grammar, output parsing, Strata engine protocol; `sdk/sample`, `sdk/tokenize`).
+- **Web UI is Bespoke's own** (DESIGN §1b.2: Chat, Cores, Monitor; **no agent page**, owner). Strata's app is not the
+  UI; it remains usable on VENE through the Strata engine bridge (below).
 
-## Already in the server (2026-11-08)
+## Decided scope
 
-- `/v1/chat/completions` (streaming and not), `/v1/completions`, `/v1/models`.
-- Jinja chat templates (minijinja, HF `apply_chat_template` semantics), `chat_template_kwargs`,
-  `reasoning_effort: none`.
-- `<think>` → `reasoning_content`; Qwen3-Coder XML tool calls → OpenAI `tool_calls` with
-  schema-typed arguments (streaming and non-streaming).
-- Sampler: temperature, top-k, top-p, min-p, presence/frequency penalties, `logit_bias`, seed,
-  stop strings, `max_tokens` / `max_completion_tokens`; usage and llama.cpp-style `timings`.
-- Single-snapshot prefix reuse at turn start; generation stops on client disconnect.
-- Speculative decoding (MTP), exact for greedy and distribution-exact for sampling.
+- Clients: **Pi** (baseline: everything Pi does), chat UIs, third-party coding agents speaking OpenAI chat completions
+  with tools. Not Anthropic-API-only clients.
+- One request at a time, others queue; a cached prompt state per conversation so alternating sessions / subagents
+  don't re-prefill. Parallel decoding later.
+- Text only (vision later). Started manually (service setup later).
+- Context: **VENE 256k** (native RoPE, q8 KV; owner 2026-11-14). **Cherry 262k with q8 KV** (owner 2026-11-08).
+- Launcher / config settings are **generic inference settings**, never model-specific; default reply limit 65,536
+  (clamped to the context left) (owner).
+- Thinking effort default **medium**; the client's setting controls it per request.
 
-## Audit findings (2026-11-08)
+## VENE (Flash Next, CUDA) — MVP complete
 
-Sources: Pi (`badlogic/pi-mono`, packages `ai` and `coding-agent`) and Strata's app
-(`/mnt/chonker/projects/strata/apps/host`). **Strata's agent ("Harness") is built on Pi's `pi-ai`**
-and reaches the local engine with `api: openai-completions`, so Pi compatibility covers it.
+Run: `bespoke-infer/tools/vene-shell.sh start` → shell on :8095 (UI at `http://192.168.1.2:8095/`), core
+`vene-flashnext-cuda` on 127.0.0.1:8096. Config `bespoke-infer/configs/shell-vene.toml` (3.18 bpw, pk12 n-gram table,
+ctx 262,144, q8 KV + KV streaming, MTP k = 4 / cut 0.70, int4 draft head, prompt cache 8 GiB RAM + spill to
+`/mnt/barbara/bespoke/pcache-q8`). `shell-vene-368.toml`: same with the 3.68 bpw quant.
 
-How they call us:
-- Pi, local llama-server compat: `stream: true`, `stream_options.include_usage`, `max_tokens`, no
-  `store`, no developer role, no top-level `reasoning_effort`, `strict` omitted; thinking via
-  `chat_template_kwargs.enable_thinking`. Generic OpenAI compat may send `developer` role,
-  `max_completion_tokens`, `strict: true` tools, `tool_choice`.
-- Strata's agent: `chat_template_kwargs: {enable_thinking, reasoning_effort}` with efforts
-  `low | medium | high` (`max` → `high`). Our template only accepts `xhigh | medium | low`, so
-  `high` currently raises a template exception.
-- Strata chat: `temperature`, `top_p`, `top_k`, `repeat_penalty`, `seed: -1`, `stream_options`;
-  reads `usage.prompt_tokens_details.cached_tokens`, `timings.predicted_per_second`,
-  `timings.prompt_per_second` (optionally `timings.hit_rate`, `timings.pcie_share`).
-- Long prefills: Pi drops SSE comments (Strata raised its idle timeout to 60 min); keep-alive
-  comments are fine.
-- Pi detects context overflow by error text, e.g. "Input length (N) exceeds model's maximum
-  context length (M)."
-- Pi's codemode `models.classify()` on local models uses llama.cpp's native API: `/tokenize`,
-  `/apply-template`, `/completion` with `n_predict: 1` and `n_probs`. Pi's optional `/llama`
-  extension uses llama-server router endpoints (`/models`, `/props`, load/unload).
-- Strata app, managed local engine: `/v1/status` (identifies a Strata worker), `/metrics`
-  (prompt-read progress for the stall watchdog, per-request records, speed and drafting numbers),
-  engine start/stop. As a plain OpenAI "connection" it needs only `/v1/models` and chat
-  completions. `/v1/messages/count_tokens` is optional (null result → nothing blocked).
+Working:
+- `/v1/chat/completions` (streaming and not), `/v1/completions`, `/v1/models` (context length), `/health`.
+- Jinja chat template (HF `apply_chat_template` semantics, HF `tojson`), `chat_template_kwargs`; `<think>` →
+  `reasoning_content`; Qwen3-Coder XML tool calls → OpenAI `tool_calls` (typed arguments, streamed deltas; string
+  `arguments` in history parsed before templating).
+- Thinking controls from every dialect (Qwen flag, template kwargs, OpenAI `reasoning_effort`, OpenRouter `reasoning`,
+  Anthropic `thinking`) → none / low / medium / high; `developer` → `system`; `max_completion_tokens`.
+- Media parts → 400 "text only"; context overflow → 400 with Pi-recognisable text, `max_tokens` clamped.
+- Sampler: temperature, top-k, top-p, min-p, presence / frequency / repeat penalties (+ last-n), `logit_bias`, seed
+  (`-1` = random), stop strings; counter-based RNG (seed, position).
+- Constrained decoding (llguidance): `tool_choice` auto / none / required / named, JSON-schema tool arguments,
+  `response_format` json_object / json_schema; masks per speculative row; ~0 speed cost.
+- Speculative decoding: MTP drafts, exact for greedy and distribution-exact for sampling; prompt-lookup drafts exist
+  (opt-in `BESPOKE_LOOKUP=1`).
+- Prompt reuse: live-sequence extension, checkpoints at the last two turn starts (taken mid-prefill), in-prompt
+  checkpoints every 16k tokens, multi-conversation cache (RAM + disk spill, LRU), `cached_tokens` in usage,
+  llama.cpp-style `timings`.
+- llama.cpp extras (through the shell): `/props`, `/tokenize`, `/detokenize`, `/apply-template`, `/completion`
+  (`n_predict`, `n_probs`).
+- Cancellation: a client disconnect stops generation within a step.
 
-## Missing, needed for the MVP (gap list)
+Client compatibility (validated 2026-11-08/09; Pi re-checked through the shell at the port, 2026-11-09):
 
-Must have:
-1. **Constrained decoding**: `tool_choice` (`auto`, `none`, `required`, named function), strict
-   JSON-schema tool arguments, `response_format` (`json_object`, `json_schema`). Shape: CPU grammar
-   automaton → token mask applied on GPU, masks per draft row.
-2. **Thinking controls**: map top-level `reasoning_effort` and `chat_template_kwargs` efforts
-   (`none/off/minimal` → thinking off; `low`; `medium`; `high/max/xhigh` → `xhigh`) onto the
-   template, so no client value raises.
-3. **Roles and content**: `developer` → `system`; image/video content parts → clean 400 ("text
-   only") instead of rendering vision tokens.
-4. **Context overflow**: 400 with OpenAI-style text ("Input length (N) exceeds model's maximum
-   context length (M).") before any work; clamp `max_tokens` to the remaining context.
-5. **Usage**: `usage.prompt_tokens_details.cached_tokens` (the reused prefix).
-6. **Sampler**: `repeat_penalty` (llama.cpp semantics); `seed: -1` = random.
-7. **Multi-conversation prompt cache**: several cached prompt states (RAM, spill to disk), picked
-   by longest prefix match, so alternating sessions and subagents don't re-prefill.
-8. `/v1/models` entries carry the context length (`meta.n_ctx`, `context_length`); `/health`.
-
-Pi extras ("everything Pi does"):
-9. llama.cpp native endpoints for Pi's classifier: `/tokenize`, `/detokenize`, `/apply-template`,
-   `/completion` (`n_predict`, `n_probs` pre-sampling top logprobs); `/props` (`chat_template`,
-   `n_ctx`).
-
-Strata app (owner chose full parity):
-10. Managed-engine mode: `/v1/status` and `/metrics` in Strata's shapes (live prompt progress,
-    request records, speed/drafting), plus a start/stop adapter. Not needed if Bespoke is added to
-    the app as an OpenAI connection.
-
-Not needed: Anthropic `/v1/messages` (nobody on the list requires it), `n > 1`, vision.
-
-## Open questions
-
-- None right now. Work order: `docs/WORKPLAN.md` Phase 1.
-
-## Strata app: first look at what it expects from an engine (2026-11-08, partial)
-
-- `/v1/chat/completions` with `stream_options: {include_usage: true}`, reading `timings`
-  (`predicted_per_second`, `prompt_per_second`) and cached-token counts.
-- `/v1/status`: how it recognises a Strata worker (vs a bare OpenAI listener).
-- `/metrics` (Strata's own JSON, polled every 2 s; `?requests=all`): live prompt-read progress (the
-  agent's stall watchdog uses it), per-request records, drafting/speed numbers for the Monitor.
-- `/v1/messages` and `/v1/messages/count_tokens` (Anthropic protocol): used by the app's agent
-  (context fitting) and its gateway. To check whether the app's agent talks Anthropic to the local
-  engine directly or translates.
-- `/props` (llama-server style) for vision detection; optional.
-- Engine lifecycle (supervisor / native-control start and stop the Strata engine): needs a Bespoke
-  adapter or manual mode.
-- Full audit pending.
-
-## Client compatibility (WORKPLAN 1.6, 2026-11-08)
-
-| Client | How it connects | Verified |
+| Client | How | Verified |
 |---|---|---|
-| Pi 1.5.0, generic OpenAI compat | `models.json` provider, `api: openai-completions`, base `http://vene:8095/v1` | bug-fix task: read, edit, bash tool calls over several turns; tests pass (23 s) |
-| Pi 1.5.0, llama.cpp-style compat (`thinkingFormat: qwen-chat-template`, `max_tokens`, no developer role / strict) | same | multi-step task (fix + new function + tests), thinking high, ~12 turns, 92–98 % of each prompt reused (69 s) |
-| Pi overflow detection | Pi's `isContextOverflow` on Bespoke's 400 | recognised (compaction triggers) |
-| Pi classifier (`models.classify()`) | `/tokenize`, `/apply-template`, `/completion` + `n_probs` | flow reproduced in `tools/serve_matrix.py` |
-| OpenAI Python SDK (2.x) | `chat.completions` streaming | developer role, strict tool, streamed tool-call deltas, `reasoning_effort`, cached tokens on turn 2 |
-| Strata's server + Strata Control (the Strata app's engine path) | `strata-bespoke-flashnext.json` → `bespoke strata-engine` | `runtime start` + `verify` pass; chat, tools, Anthropic `/v1/messages`, `/v1/status`, `/metrics` |
-| Strata app GUI | Load "bespoke-flashnext" in the Models screen | **not yet clicked through** (needs the owner's app session); the Control runtime path it uses is verified |
+| Pi 1.5.0, generic OpenAI compat | `models.json` provider, `api: openai-completions`, base `http://vene:8095/v1` | multi-turn bug-fix task with read / edit / bash tools |
+| Pi 1.5.0, llama.cpp-style compat (`thinkingFormat: qwen-chat-template`) | same | multi-step task, thinking high, ~12 turns, 92–98 % of each prompt reused |
+| Pi overflow detection / classifier | Bespoke's 400; `/tokenize`, `/apply-template`, `/completion` + `n_probs` | recognised; flow in `tools/serve_matrix.py` |
+| OpenAI Python SDK 2.x | chat completions, streaming | developer role, strict tool, streamed tool calls, effort, cached tokens |
+| Owner's W1–W5 harness (`backends-ab`) | OpenAI endpoint | runs unchanged |
+| Strata app (bridge) | `strata-bespoke-flashnext.json` → `bespoke-infer/tools/strata-engine.sh` → `vene-flashnext-cuda strata-engine` | Strata server + Control runtime verified; **GUI click-through not done** (owner) |
 
-Found and fixed during validation: assistant tool-call `arguments` arrive as a JSON string (OpenAI format) and broke
-the template (`cannot convert value into pairs`); they're now parsed before rendering.
+Tests: `tools/serve_matrix.py` (32-check API matrix, run through the shell), `tools/pcache_test.py`,
+`tools/strata_proto_test.py`. Pi setup: `PI_CODING_AGENT_DIR=<dir>` with a `models.json` provider
+(`baseUrl http://192.168.1.2:8095/v1`, `api: openai-completions`, `apiKey: none`, model `qwen3.8-flash-next`,
+`contextWindow 262144`); run Pi with `< /dev/null` from scripts.
 
-Pi setup on another machine (for reference): `PI_CODING_AGENT_DIR=<dir>` with `models.json`:
-`{"providers": {"bespoke": {"baseUrl": "http://192.168.1.2:8095/v1", "api": "openai-completions", "apiKey": "none",
-"models": [{"id": "qwen3.8-flash-next", "contextWindow": 65536, "maxTokens": 16384, "reasoning": true}]}}}`.
-Pi in `--print` mode reads stdin when it isn't a terminal: run it with `< /dev/null` from scripts.
+Known gaps on VENE (none block the MVP's clients):
+- The Strata bridge doesn't get the shell config's engine env (KV streaming, draft head, admit-staged) and reports
+  `kv=fp16` in its handshake; its max context comes from the Strata JSON.
+- `/health` shows no load stage / progress during the multi-minute load (the core ignores the progress callback).
+- `/metrics` `extra` is empty: expert hit rate and KV-streaming counters reach only the core log, not the UI.
+- Chat-completions `logprobs` / `top_logprobs` not supported (only `n_probs` on `/completion`); `n > 1` not supported.
+- Sampler subset only (no typical-p, top-n-sigma, XTC, Mirostat, DRY, dynamic temperature, GBNF `grammar`).
+- `tool_choice: auto` is not grammar-constrained (calls are parsed after the fact).
 
-## Cherry (Sage A1.5, Vulkan engine) — MVP scope (owner, 2026-11-08)
+## Cherry (Sage A1.5, Vulkan, RX 6900 XT 16 GB, 31 GB RAM) — MVP not complete
 
-The cherry deployment is part of the MVP, not just VENE. Its MVP gaps (none started):
+Today Sage runs on the **old Vulkan engine** (`crates/vulkan` `sage.rs`, CLI `bespoke vk-serve`), started **outside
+the shell** with `bespoke-infer/tools/bespoke-serve.sh cherry-sage.conf` (OpenAI API on :8091). Measured 2026-11-07:
+decode ~124 t/s (benchmark), ~85–90 t/s in the server at ~3k context; prefill 650–750 t/s at 2–3k. `shell-cherry.toml`
+lists only the 0.8B skeleton core.
 
-1. **q8 KV cache.** The Vulkan engine stores K/V as **f32** (`crates/vulkan/src/sage.rs`: `kc`/`vc` allocated as
-   `max_ctx × nkv × hd × 4` bytes) — 4× q8. At 262k that's ~10.7 GiB for Sage's 10 attention layers and doesn't fit
-   the 16 GB card. q8 (int8 + per-block scale, ~2.7 GiB at 262k) is required; the owner wants 262k context on cherry.
-   Change the attention shaders (`attn_prep.comp`, `attn_partial.comp`, `p_attn*.comp`) and the allocation; validate
-   with KL vs references.
-2. **Verification:** run `tools/serve_matrix.py` and a Pi session against `vk-serve` (constrained decoding and tool
-   choice assume Flash-Next-style special tokens / Qwen3-Coder XML calls: confirm Sage's template matches).
-3. **Multi-conversation prompt cache:** implement `checkpoints` / `export_checkpoint` / `import_checkpoint` for the
-   Vulkan backend (today single-conversation prefix reuse only).
-4. **Web UI:** covered by the platform work (WORKPLAN Phase P.2); the Strata-app bridge (`strata-engine`) is CUDA-only.
+**Cherry has 31 GB RAM and the owner runs other servers and apps there: check for a running bespoke process first and
+never start a second one** (a second copy got the owner's Claude app OOM-killed on 2026-11-08).
 
-Launch: `bespoke-infer/tools/bespoke-serve.sh cherry-sage.conf` (generic launcher, settings in
-`bespoke-infer/configs/cherry-sage.conf`; defaults ctx 65536 until q8 KV lands).
+Gaps:
+1. **q8 KV cache** (required for 262k): the engine stores K / V as **f32** (~10.7 GiB at 262k for Sage's 10 attention
+   layers; doesn't fit). Until then the config is ctx 65,536 with 10 GiB of expert VRAM.
+2. **Behind the shell:** `vk-serve` already speaks the core contract (`contract::run`), so it can be a `[[core]]` in a
+   cherry shell config, which also gives cherry the web UI. Its `/capabilities` wrongly claim `speculation` and
+   `logprobs`.
+3. **Multi-conversation prompt cache:** the Vulkan backend has only in-engine snapshot / restore (4 slots); no
+   `checkpoints` / `export` / `import`.
+4. **Verification:** request matrix + a Pi session against it (Sage's template vs the grammar / tool-call assumptions).
+
+Open decision: WORKPLAN Phase S says cherry work is redone in the new shape (a Sage core built on the SDK, S.7, paused
+by the owner 2026-11-08); Phase C as written fixes the old engine. Which one closes the cherry MVP is the owner's call.
+
+## Beyond the MVP (DESIGN §1b; not started unless noted)
+
+- Shell: prompt-cache index and RAM / disk tiers in the shell (DESIGN 1b.1; today inside each core, LRU, spill wiped at
+  start), GDSF eviction, bundle manifests instead of command lines, settings schema + per-core settings editor in the
+  UI, traffic recording, log rotation, Anthropic / Responses / Ollama front-ends, residency rules, N slots.
+- Factory: `bespoke ingest / tune / eval / serve` on text bundles, the optimization ledger (today: env vars in the
+  core), the technique library, recipe tooling (WORKPLAN S.6), machine profiles (only `machines/cherry.toml`).
