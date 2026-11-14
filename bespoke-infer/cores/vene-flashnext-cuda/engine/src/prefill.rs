@@ -283,7 +283,10 @@ impl<'a> Engine<'a> {
         }
         let pk = self.prefill_k.clone().expect("prefill kernels");
         let s = self.gpu.stream.clone();
-        let w = dget(&self.dense, name)?;
+        let w0 = dget(&self.dense, name)?;
+        // Packed weights (wtype 5, W0c / W0d) decoded to an f16 scratch for the GEMMs (same values).
+        let wd = if w0.wtype == 5 { Some(self.w5_f16(w0)?) } else { None };
+        let w = wd.as_ref().unwrap_or(w0);
         ensure!(matches!(w.wtype, 0 | 2 | 3), "{name}: prefill dense GEMM expects f16 or int8 weights");
         let (out, inp) = (w.shape[0], w.shape.iter().skip(1).product::<usize>());
         let mut y = tmp::<f32>(&s, t * out)?;
@@ -357,7 +360,9 @@ impl<'a> Engine<'a> {
         }
         let mut mixed = tmp::<f32>(&s, t * h)?;
         let (hi, hci, ti) = (h as i32, hc as i32, t as i32);
-        let wup = dget(&self.dense, &format!("{p}.input_mix_weight_up.weight"))?;
+        let wup0 = dget(&self.dense, &format!("{p}.input_mix_weight_up.weight"))?;
+        let wupd = if wup0.wtype == 5 { Some(self.w5_f16(wup0)?) } else { None };
+        let wup = wupd.as_ref().unwrap_or(wup0);
         let win = wup.shape.iter().skip(1).product::<usize>();
         if let (Some(k), true) = (pk.hc_upmix.as_ref(), hc == 4 && h % 16 == 0 && win % 16 == 0 && matches!(wup.wtype, 0 | 3)
             && (wup.wtype == 0 || win % 32 == 0) && wup.shape[0] == hc * h)
@@ -1007,14 +1012,20 @@ impl<'a> Engine<'a> {
             if c.layer_types[l] != "full_attention" {
                 let gi = self.spec_gdn_in.remove(&l).unwrap();
                 let (oz, oa, ob) = (8 * nq, 8 * nq + 8 * nz, 8 * nq + 8 * nz + 8 * nb);
-                for r in 0..keep {
-                    let _ = self.gdn_core(
-                        l,
-                        &gi.slice(r * nq..(r + 1) * nq),
-                        &gi.slice(oz + r * nz..oz + (r + 1) * nz),
-                        &gi.slice(oa + r * nb..oa + (r + 1) * nb),
-                        &gi.slice(ob + r * nb..ob + (r + 1) * nb),
-                    )?;
+                if Self::gdn_rows_on() {
+                    // The kept rows in one launch pair (same kernels as the verify and plain decode, L-114).
+                    let _ = self.gdn_core_rows(l, &gi.slice(0..keep * nq), &gi.slice(oz..oz + keep * nz), &gi.slice(oa..oa + keep * nb),
+                                               &gi.slice(ob..ob + keep * nb), keep)?;
+                } else {
+                    for r in 0..keep {
+                        let _ = self.gdn_core(
+                            l,
+                            &gi.slice(r * nq..(r + 1) * nq),
+                            &gi.slice(oz + r * nz..oz + (r + 1) * nz),
+                            &gi.slice(oa + r * nb..oa + (r + 1) * nb),
+                            &gi.slice(ob + r * nb..ob + (r + 1) * nb),
+                        )?;
+                    }
                 }
                 self.spec_gdn_in.insert(l, gi);
             }
@@ -1120,9 +1131,9 @@ impl<'a> Engine<'a> {
                     s.memcpy_dtod(&bb, &mut gi.slice_mut(ob..ob + t * nb))?;
                     self.spec_gdn_in.insert(l, gi);
                 }
-                // BESPOKE_GDN_ROWS=1 (N.3): all rows in two launches, state in registers (bit-identical).
-                let outs = if t > 1 && std::env::var("BESPOKE_GDN_ROWS").as_deref() == Ok("1") {
-                    self.gdn_core_rows(l, &qkv, &z, &a, &bb, t)?
+                // All rows in two launches, state in registers; the single-row path runs the same kernels (L-114).
+                let outs = if Self::gdn_rows_on() {
+                    self.gdn_core_rows(l, &qkv.slice(..), &z.slice(..), &a.slice(..), &bb.slice(..), t)?
                 } else {
                     let mut outs = tmp::<f32>(&s, t * nz)?;
                     for r in 0..t {

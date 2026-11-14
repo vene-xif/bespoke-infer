@@ -70,6 +70,7 @@ __device__ __forceinline__ float softplus_(float x) { return x > 20.f ? x : log1
 
 __device__ __forceinline__ float ldw(const void* w, int wtype, size_t i)
 {
+    if (wtype == 5) __trap(); // packed 2-D weights only reach load_w8 (W0c / W0d)
     return wtype == 0 ? __half2float(((const half*) w)[i]) : __bfloat162float(((const __nv_bfloat16*) w)[i]);
 }
 
@@ -268,7 +269,8 @@ extern "C" __global__ void conv4_step(const float* __restrict__ x, float* __rest
     int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= ch) return;
     float s0 = state[c * 3], s1 = state[c * 3 + 1], s2 = state[c * 3 + 2], v = x[c];
-    float acc = ldw(w, wtype, c * 4) * s0 + ldw(w, wtype, c * 4 + 1) * s1 + ldw(w, wtype, c * 4 + 2) * s2 + ldw(w, wtype, c * 4 + 3) * v;
+    // Pinned arithmetic (L-114): the same fixed ops as conv4_rows, whatever the compiler would contract.
+    float acc = __fmaf_rn(ldw(w, wtype, c * 4 + 3), v, __fmaf_rn(ldw(w, wtype, c * 4 + 2), s2, __fmaf_rn(ldw(w, wtype, c * 4 + 1), s1, __fmul_rn(ldw(w, wtype, c * 4), s0))));
     state[c * 3] = s1; state[c * 3 + 1] = s2; state[c * 3 + 2] = v;
     y[c] = silu_(acc);
 }
@@ -285,7 +287,7 @@ extern "C" __global__ void conv4_rows(const float* __restrict__ x, float* __rest
     for (int t = 0; t < T; ++t)
     {
         float v = x[(size_t) t * ch + c];
-        float acc = w0 * s0 + w1 * s1 + w2 * s2 + w3 * v;
+        float acc = __fmaf_rn(w3, v, __fmaf_rn(w2, s2, __fmaf_rn(w1, s1, __fmul_rn(w0, s0))));
         s0 = s1; s1 = s2; s2 = v;
         y[(size_t) t * ch + c] = silu_(acc);
     }
@@ -317,25 +319,27 @@ extern "C" __global__ void __launch_bounds__(128) gdn_rows(const float* __restri
         q[j] = cv[hk * dk + j];
         kk[j] = cv[kd + hk * dk + j];
         __syncthreads();
-        float qn = bsum(q[j] * q[j]), kn = bsum(kk[j] * kk[j]);
-        float qs = rsqrtf(qn + 1e-6f) * rsqrtf((float) dk), ks = rsqrtf(kn + 1e-6f);
+        // Every float op pinned (__fmul_rn / __fmaf_rn / __fadd_rn / __fsub_rn): under --use_fast_math the compiler may
+        // otherwise contract a product into a neighbouring add differently per kernel (cuda LOG L-076 / L-114).
+        float qn = bsum(__fmul_rn(q[j], q[j])), kn = bsum(__fmul_rn(kk[j], kk[j]));
+        float qs = __fmul_rn(rsqrtf(__fadd_rn(qn, 1e-6f)), rsqrtf((float) dk)), ks = rsqrtf(__fadd_rn(kn, 1e-6f));
         __syncthreads();
-        q[j] *= qs; kk[j] *= ks;
+        q[j] = __fmul_rn(q[j], qs); kk[j] = __fmul_rn(kk[j], ks);
         __syncthreads();
         float v = cv[2 * kd + hv * dv + j];
         float beta = sigm(b[(size_t) t * nv + hv]);
-        float g = -expf(alog) * softplus_(a[(size_t) t * nv + hv] + dtb);
+        float g = __fmul_rn(-expf(alog), softplus_(__fadd_rn(a[(size_t) t * nv + hv], dtb)));
         float decay = expf(g);
         float mem = 0.f;
 #pragma unroll
-        for (int i = 0; i < dk; ++i) { float sv = st[i] * decay; st[i] = sv; mem += sv * kk[i]; }
-        float delta = (v - mem) * beta;
+        for (int i = 0; i < dk; ++i) { float sv = __fmul_rn(st[i], decay); st[i] = sv; mem = __fmaf_rn(sv, kk[i], mem); }
+        float delta = __fmul_rn(__fsub_rn(v, mem), beta);
         float o = 0.f;
 #pragma unroll
-        for (int i = 0; i < dk; ++i) { float sv = st[i] + kk[i] * delta; st[i] = sv; o += sv * q[i]; }
-        float ss = bsum(o * o);
-        float r = rsqrtf(ss / dv + eps);
-        out[(size_t) t * nv * dv + hv * dv + j] = o * r * nwj * sigm(z[(size_t) t * nv * dv + hv * dv + j]);
+        for (int i = 0; i < dk; ++i) { float sv = __fmaf_rn(kk[i], delta, st[i]); st[i] = sv; o = __fmaf_rn(sv, q[i], o); }
+        float ss = bsum(__fmul_rn(o, o));
+        float r = rsqrtf(__fadd_rn(ss / dv, eps));
+        out[(size_t) t * nv * dv + hv * dv + j] = __fmul_rn(__fmul_rn(__fmul_rn(o, r), nwj), sigm(z[(size_t) t * nv * dv + hv * dv + j]));
         __syncthreads();   // q / kk are rewritten by the next row
     }
 #pragma unroll
@@ -358,25 +362,26 @@ extern "C" __global__ void gdn_step(const float* __restrict__ conv, const float*
     q[j] = conv[hk * dk + j];
     kk[j] = conv[kd + hk * dk + j];
     __syncthreads();
-    float qn = bsum(q[j] * q[j]), kn = bsum(kk[j] * kk[j]);
-    float qs = rsqrtf(qn + 1e-6f) * rsqrtf((float) dk), ks = rsqrtf(kn + 1e-6f);
+    // Pinned float ops, identical to gdn_rows (L-114).
+    float qn = bsum(__fmul_rn(q[j], q[j])), kn = bsum(__fmul_rn(kk[j], kk[j]));
+    float qs = __fmul_rn(rsqrtf(__fadd_rn(qn, 1e-6f)), rsqrtf((float) dk)), ks = rsqrtf(__fadd_rn(kn, 1e-6f));
     __syncthreads();
-    q[j] *= qs; kk[j] *= ks;
+    q[j] = __fmul_rn(q[j], qs); kk[j] = __fmul_rn(kk[j], ks);
     __syncthreads();
     float v = conv[2 * kd + hv * dv + j];
     float beta = sigm(b[hv]);
-    float g = -expf(ldw(a_log, pwtype, hv)) * softplus_(a[hv] + ldw(dt_bias, pwtype, hv));
+    float g = __fmul_rn(-expf(ldw(a_log, pwtype, hv)), softplus_(__fadd_rn(a[hv], ldw(dt_bias, pwtype, hv))));
     float decay = expf(g);
     float* Sh = S + (size_t) hv * dk * dv;
     float mem = 0.f;
-    for (int i = 0; i < dk; ++i) { float sv = Sh[i * dv + j] * decay; Sh[i * dv + j] = sv; mem += sv * kk[i]; }
-    float delta = (v - mem) * beta;
+    for (int i = 0; i < dk; ++i) { float sv = __fmul_rn(Sh[i * dv + j], decay); Sh[i * dv + j] = sv; mem = __fmaf_rn(sv, kk[i], mem); }
+    float delta = __fmul_rn(__fsub_rn(v, mem), beta);
     float o = 0.f;
-    for (int i = 0; i < dk; ++i) { float sv = Sh[i * dv + j] + kk[i] * delta; Sh[i * dv + j] = sv; o += sv * q[i]; }
+    for (int i = 0; i < dk; ++i) { float sv = __fmaf_rn(kk[i], delta, Sh[i * dv + j]); Sh[i * dv + j] = sv; o = __fmaf_rn(sv, q[i], o); }
     // Gated RMSNorm over the head (plain weight), sigmoid(z).
-    float ss = bsum(o * o);
-    float r = rsqrtf(ss / dv + eps);
-    out[hv * dv + j] = o * r * ldw(norm_w, pwtype, j) * sigm(z[hv * dv + j]);
+    float ss = bsum(__fmul_rn(o, o));
+    float r = rsqrtf(__fadd_rn(ss / dv, eps));
+    out[hv * dv + j] = __fmul_rn(__fmul_rn(__fmul_rn(o, r), ldw(norm_w, pwtype, j)), sigm(z[hv * dv + j]));
 }
 
 // ------------------------------------------------------------------------------------------------ attention + QSA
@@ -1061,6 +1066,27 @@ extern "C" __global__ void batch_gemv3(const Exl3Desc* __restrict__ desc, const 
 __device__ __forceinline__ void unpack8(uint4 v, int wtype, float* o);
 __device__ __forceinline__ void load_w8(const void* __restrict__ w, int wtype, int row, int in, int out, int v, float* o)
 {
+    if (wtype == 5)
+    {
+        // Dense f16 weights of bf16 origin packed losslessly (WORKPLAN D.S.W0c / W0d, docs/quant-study/03): planes
+        // S = sign << 7 | 7-bit mantissa, a 5-bit exponent offset (L low nibble + H bit) from a per-32 base, offset
+        // 31 = +-0. Decodes to the exact f32 of the f16 original, bit for bit.
+        const uint8_t* b = (const uint8_t*) w;
+        const size_t N = (size_t) out * in, i = (size_t) row * in + (size_t) v * 8;
+        const uint2 sv = *(const uint2*) (b + i);
+        const uint32_t lo = *(const uint32_t*) (b + N + i / 2);
+        const uint32_t hi = b[N + N / 2 + i / 8];
+        const uint32_t base = b[N + N / 2 + N / 8 + i / 32];
+        const uint8_t* sb = (const uint8_t*) &sv;
+#pragma unroll
+        for (int k = 0; k < 8; ++k)
+        {
+            const uint32_t off = ((lo >> (4 * k)) & 15u) | (((hi >> k) & 1u) << 4), sm = sb[k];
+            const uint32_t bits = ((sm & 0x80u) << 8) | (off == 31u ? 0u : ((base + off) << 7) | (sm & 0x7fu));
+            o[k] = __uint_as_float(bits << 16);
+        }
+        return;
+    }
     if (wtype == 4)
     {
         // int4 (+ 8, even index in the low nibble) with one f16 scale per 32 weights of a row (scales after, L-086).
@@ -1116,6 +1142,18 @@ __device__ __forceinline__ void unpack8(uint4 v, int wtype, float* o)
 // y[out] = W[out, in] · x, 16-byte vector loads (in % 8 == 0). rows_per_block warps-per-row layout:
 // block_rows > 0: each warp owns one row (blockDim/32 rows per block); block_rows == 0: a whole block per row
 // (long rows, few of them). Fixed-order reductions.
+// wtype 5 -> f16 (exact: every value is f16-representable), one thread per 8 values: the prefill GEMMs read raw f16.
+extern "C" __global__ void w5_to_f16(const void* __restrict__ w, uint4* __restrict__ out, int rows, int in)
+{
+    const size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x, nv = (size_t) rows * in / 8;
+    if (idx >= nv) return;
+    const int row = idx / (in / 8), v = idx % (in / 8);
+    float f[8];
+    load_w8(w, 5, row, in, rows, v, f);
+    half2 h[4] = {__floats2half2_rn(f[0], f[1]), __floats2half2_rn(f[2], f[3]), __floats2half2_rn(f[4], f[5]), __floats2half2_rn(f[6], f[7])};
+    out[idx] = *reinterpret_cast<uint4*>(h);
+}
+
 extern "C" __global__ void gemv_rows_v(const void* __restrict__ w, int wtype, const float* __restrict__ x,
                                        float* __restrict__ y, int out, int in, int whole_block)
 {

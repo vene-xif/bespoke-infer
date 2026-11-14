@@ -70,6 +70,7 @@ __device__ __forceinline__ float silu_(float x) { return x * sigm(x); }
 __device__ __forceinline__ float softplus_(float x) { return x > 20.f ? x : log1pf(expf(x)); }
 __device__ __forceinline__ float ldw(const void* w, int wtype, size_t i)
 {
+    if (wtype == 5) __trap(); // packed 2-D weights only reach load_w8 (W0c / W0d)
     return wtype == 0 ? __half2float(((const half*) w)[i]) : __bfloat162float(((const __nv_bfloat16*) w)[i]);
 }
 

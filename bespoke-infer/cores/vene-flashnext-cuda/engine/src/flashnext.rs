@@ -18,7 +18,7 @@ pub(crate) const P: &str = "model.language_model";
 /// A small dense tensor on the device in its stored 16-bit format.
 pub(crate) struct Dense {
     pub(crate) data: CudaSlice<u16>,
-    pub(crate) wtype: i32, // 0 f16, 1 bf16, 2 int8 per row (f32 row scales appended)
+    pub(crate) wtype: i32, // 0 f16, 1 bf16, 2 int8 per row (f32 row scales appended), 3 int8 per 32, 4 int4, 5 packed (W0c)
     pub(crate) shape: Vec<usize>,
 }
 
@@ -751,6 +751,7 @@ struct Kernels {
     // KV streaming (Phase K)
     pub(crate) kv_resolve: CudaFunction,
     pub(crate) kv_copy: CudaFunction,
+    pub(crate) w5_to_f16: CudaFunction,
     pub(crate) kv_copy_q8: CudaFunction,
     pub(crate) kv_deq_rows: CudaFunction,
     pub(crate) kv_reset: CudaFunction,
@@ -867,6 +868,76 @@ pub(crate) fn rope_yarn_set(m: &Arc<cudarc::driver::CudaModule>, s: &Arc<cudarc:
     s.memcpy_htod(&b, &mut g)?;
     s.synchronize()?;
     Ok(())
+}
+
+/// Dense 2-D weights packed as wtype 5 (D.S.W0c / W0d): every consumer reads them through load_w8 (decode) or the
+/// prefill GEMMs' f16 scratch (dense_rows / hc_upmix).
+fn pack13_name(name: &str) -> bool {
+    name.contains("hyper_connection")
+        || name.ends_with(".mlp.gate.weight")
+        || name.ends_with(".ple.key_proj.weight")
+        || name.ends_with(".ple.value_proj.weight")
+        || name.ends_with(".in_proj_a.weight")
+        || name.ends_with(".in_proj_b.weight")
+        || name.ends_with(".shared_expert_gate.weight")
+}
+
+/// f16 / bf16 (wtype 0 / 1) weights of bf16 values -> wtype 5 planes (S, L, H, B; docs/quant-study/03); None when a
+/// value is not exactly bf16, a 32-group spans more than 30 exponents or in % 32 != 0 (the tensor then stays as is).
+fn pack13(src: &[u16], wtype: i32, out: usize, inp: usize) -> Option<Vec<u16>> {
+    let n = out * inp;
+    if inp % 32 != 0 || n == 0 {
+        return None;
+    }
+    let mut b = vec![0u8; n * 53 / 32 + 1];
+    let (sp, lp, hp, bp) = (0, n, n + n / 2, n + n / 2 + n / 8);
+    for g in 0..n / 32 {
+        let mut bf = [0u16; 32];
+        for k in 0..32 {
+            let x = src[g * 32 + k];
+            let u = if wtype == 1 {
+                x
+            } else {
+                let v = half::f16::from_bits(x).to_f32();
+                let u = (v.to_bits() >> 16) as u16;
+                if half::bf16::from_bits(u).to_f32().to_bits() != v.to_bits() {
+                    return None;
+                }
+                u
+            };
+            // NaN / inf would not round-trip through the offset scheme.
+            if (u >> 7) & 0xff == 0xff {
+                return None;
+            }
+            bf[k] = u;
+        }
+        let nz = |u: u16| u & 0x7fff != 0;
+        let (lo, hi) = bf.iter().filter(|&&u| nz(u)).map(|&u| ((u >> 7) & 0xff) as u32).fold((255u32, 0u32), |(l, h), e| (l.min(e), h.max(e)));
+        let base = if lo == 255 { 0 } else { lo };
+        if lo != 255 && hi - base > 30 {
+            return None;
+        }
+        // A bf16 subnormal has exponent 0: offset from base 0 is fine; the decode rebuilds the same bits.
+        b[bp + g] = base as u8;
+        for k in 0..32 {
+            let (i, u) = (g * 32 + k, bf[k]);
+            let off = if nz(u) { ((u >> 7) & 0xff) as u32 - base } else { 31 };
+            b[sp + i] = (((u >> 8) & 0x80) | (u & 0x7f)) as u8;
+            b[lp + i / 2] |= ((off & 15) as u8) << (4 * (i & 1));
+            b[hp + i / 8] |= (((off >> 4) & 1) as u8) << (i & 7);
+        }
+    }
+    // Self-check: decode every value back (same rule as load_w8) and compare with the source's f32 bits.
+    for i in 0..n {
+        let (sm, base) = (b[sp + i] as u32, b[bp + i / 32] as u32);
+        let off = ((b[lp + i / 2] as u32 >> (4 * (i & 1))) & 15) | (((b[hp + i / 8] as u32 >> (i & 7)) & 1) << 4);
+        let bits = ((sm & 0x80) << 8) | if off == 31 { 0 } else { ((base + off) << 7) | (sm & 0x7f) };
+        let want = if wtype == 1 { half::bf16::from_bits(src[i]).to_f32() } else { half::f16::from_bits(src[i]).to_f32() };
+        if f32::from_bits(bits << 16).to_bits() != want.to_bits() {
+            return None;
+        }
+    }
+    Some(b.chunks(2).map(|c| u16::from_le_bytes([c[0], *c.get(1).unwrap_or(&0)])).collect())
 }
 
 /// q8 KV cache (WORKPLAN Q.2, Strata's kv_q8 format): default on; BESPOKE_KV_Q8=0: fp16 K / V.
@@ -1984,6 +2055,7 @@ impl<'a> Engine<'a> {
             attn_prep_r: f("attn_prep_r")?,
             kv_resolve: f("kv_resolve")?,
             kv_copy: f("kv_copy")?,
+            w5_to_f16: f("w5_to_f16")?,
             kv_copy_q8: f("kv_copy_q8")?,
             kv_deq_rows: f("kv_deq_rows")?,
             kv_reset: f("kv_reset")?,
@@ -1999,6 +2071,7 @@ impl<'a> Engine<'a> {
         let mut dense = HashMap::new();
         let mut exl3 = HashMap::new();
         // Every non-expert tensor goes to the device once.
+        let mut packed = (0usize, 0usize, 0usize, 0usize);
         let mut names: Vec<String> = ck.names().cloned().collect();
         names.sort();
         for name in &names {
@@ -2057,7 +2130,24 @@ impl<'a> Engine<'a> {
                 dense.insert(name.clone(), Dense { data: s.clone_htod(&words)?, wtype: 3, shape });
                 continue;
             }
+            // Lossless packing (wtype 5, WORKPLAN D.S.W0c / W0d): the hyper-connection matrices, the routers, the PLE
+            // projections, the GDN a / b gates and the shared-expert gates hold bf16 values; 13.25 bits instead of 16,
+            // bit-identical. BESPOKE_HC_PACK=0: off.
+            if wtype == 0 && shape.len() == 2 && pack13_name(name) && std::env::var("BESPOKE_HC_PACK").as_deref() != Ok("0") {
+                if let Some(w) = pack13(&data, wtype, shape[0], shape[1]) {
+                    packed.0 += 1;
+                    packed.1 += data.len() * 2;
+                    packed.2 += w.len() * 2;
+                    dense.insert(name.clone(), Dense { data: s.clone_htod(&w)?, wtype: 5, shape });
+                    continue;
+                }
+                packed.3 += 1;
+            }
             dense.insert(name.clone(), Dense { data: s.clone_htod(&data)?, wtype, shape });
+        }
+        if packed.0 + packed.3 > 0 {
+            eprintln!("dense packing (wtype 5): {} tensors {:.0} -> {:.0} MiB, {} left as is", packed.0, packed.1 as f64 / 1048576.0,
+                      packed.2 as f64 / 1048576.0, packed.3);
         }
         let mut dvocab = None;
         if mtp_enabled(ck, &cfg) {
@@ -2618,6 +2708,18 @@ impl<'a> Engine<'a> {
     }
 
     /// Dense y[r] = W · x[r] for T <= 8 rows (f32 activations, weights read once).
+    /// A packed (wtype 5) dense weight decoded to an f16 scratch copy (the prefill GEMMs read raw f16; exact).
+    pub(crate) fn w5_f16(&self, w: &Dense) -> Result<Dense> {
+        let s = &self.gpu.stream;
+        let (out, inp) = (w.shape[0], w.shape.iter().skip(1).product::<usize>());
+        let mut d = tmp::<u16>(s, out * inp)?;
+        let (o, i) = (out as i32, inp as i32);
+        let mut b = s.launch_builder(&self.k.w5_to_f16);
+        b.arg(&w.data).arg(&mut d).arg(&o).arg(&i);
+        unsafe { b.launch(grid((out * inp / 8).div_ceil(256), 256, 0))? };
+        Ok(Dense { data: d, wtype: 0, shape: w.shape.clone() })
+    }
+
     pub(crate) fn gemv_t(&self, name: &str, x: &CudaSlice<f32>, t: usize) -> Result<CudaSlice<f32>> {
         let w = self.d(name)?;
         let (out, inp) = (w.shape[0], w.shape.iter().skip(1).product::<usize>());
@@ -2963,6 +3065,11 @@ impl<'a> Engine<'a> {
         a: &cudarc::driver::CudaView<f32>,
         bb: &cudarc::driver::CudaView<f32>,
     ) -> Result<CudaSlice<f32>> {
+        // One kernel family for 1 and T rows (L-114): plain decode, rollback replay and the verify all run the same
+        // compiled arithmetic, so speculative output equals plain decoding by construction.
+        if Self::gdn_rows_on() {
+            return self.gdn_core_rows(l, qkv, z, a, bb, 1);
+        }
         let c = self.cfg.clone();
         let p = format!("{P}.layers.{l}.linear_attn");
         let s = self.gpu.stream.clone();
@@ -2993,10 +3100,17 @@ impl<'a> Engine<'a> {
         Ok(out)
     }
 
+    /// GDN through conv4_rows / gdn_rows for every row count (L-114; BESPOKE_GDN_ROWS=0: the single-row kernels and
+    /// a per-row loop, as before).
+    pub(crate) fn gdn_rows_on() -> bool {
+        static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *V.get_or_init(|| std::env::var("BESPOKE_GDN_ROWS").as_deref() != Ok("0"))
+    }
+
     /// `gdn_core` for `t` rows in two launches (conv4_rows, gdn_rows; bit-identical to `t` gdn_core calls): qkv [t][ch],
     /// z [t][nv*dv], a / bb [t][nv]; returns out [t][nv*dv].
-    pub(crate) fn gdn_core_rows(&mut self, l: usize, qkv: &CudaSlice<f32>, z: &CudaSlice<f32>, a: &CudaSlice<f32>, bb: &CudaSlice<f32>,
-                                t: usize) -> Result<CudaSlice<f32>> {
+    pub(crate) fn gdn_core_rows(&mut self, l: usize, qkv: &cudarc::driver::CudaView<f32>, z: &cudarc::driver::CudaView<f32>,
+                                a: &cudarc::driver::CudaView<f32>, bb: &cudarc::driver::CudaView<f32>, t: usize) -> Result<CudaSlice<f32>> {
         let c = self.cfg.clone();
         let p = format!("{P}.layers.{l}.linear_attn");
         let s = self.gpu.stream.clone();
