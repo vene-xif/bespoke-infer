@@ -1306,3 +1306,13 @@ Entry template:
 - Q.4 pending: KL (prefill + decode, all reference cases) for 3.68 and 5.05 at the new config; decode test 3.68
   (kd.sh greedy + ks.sh sampled, 8k / 32k) — with --ngram pointing at the pk12 dir once verified.
 - Lesson: stage only own paths (`git add <files>`), never `git add bespoke-infer`, while a fork shares the working copy.
+
+## Q · Dense-packing gate rerun on the clean build · 2026-11-14
+- Committed the harness design doc + SIREN log (764eb71; VENE's identical untracked copies moved to
+  scratch/harness-untracked-1114 so the push could update the tree). Rebuilt vene-flashnext-cuda at 764eb71.
+- kd.sh "pack0=BESPOKE_HC_PACK=0" "pack=" (sim/kd-pack-1114b.log): fingerprints identical everywhere (8k 6dcb66aa…,
+  32k 70a67ea9…). Speed: packing ≈ +0.3 ms per round (noise ≈ 0.7), plain −1…−3 % in all pairs; VRAM −250 MB (+124
+  slots, +0.3 pt hit). Decision (ledger rule): packing default OFF, BESPOKE_HC_PACK=1 opt-in; LOG L-115. Re-measure after
+  W0e (HC rows kernels).
+- New script sim/q4.sh (Q.4: KL on all 21 reference cases, decode + prefill, per quant). Next: ngram_pack --verify
+  (1M random rows) bf16 vs pk12, switch --ngram, then q4.sh 3.18 3.68 5.05, then the W0f GDN rows gate.

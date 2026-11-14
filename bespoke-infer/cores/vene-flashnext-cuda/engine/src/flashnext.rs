@@ -2132,8 +2132,9 @@ impl<'a> Engine<'a> {
             }
             // Lossless packing (wtype 5, WORKPLAN D.S.W0c / W0d): the hyper-connection matrices, the routers, the PLE
             // projections, the GDN a / b gates and the shared-expert gates hold bf16 values; 13.25 bits instead of 16,
-            // bit-identical. BESPOKE_HC_PACK=0: off.
-            if wtype == 0 && shape.len() == 2 && pack13_name(name) && std::env::var("BESPOKE_HC_PACK").as_deref() != Ok("0") {
+            // bit-identical. Opt-in (BESPOKE_HC_PACK=1): gated 2026-11-14, identical fingerprints, −250 MB VRAM, but
+            // decode ~0.3 ms per round slower (the HC kernels are latency-bound); re-measure after W0e.
+            if wtype == 0 && shape.len() == 2 && pack13_name(name) && std::env::var("BESPOKE_HC_PACK").as_deref() == Ok("1") {
                 if let Some(w) = pack13(&data, wtype, shape[0], shape[1]) {
                     packed.0 += 1;
                     packed.1 += data.len() * 2;

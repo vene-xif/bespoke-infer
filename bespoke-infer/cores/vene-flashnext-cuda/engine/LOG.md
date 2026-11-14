@@ -1729,3 +1729,11 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   construction). `gdn_rows` spills 22 registers (was 31). Single-row kernels unchanged (default path bit-identical).
 - Gate (needs the GPU): spec_eval identical prefix 100 %, kd.sh fingerprints plain == spec, KL vs BF16 within noise,
   ms per round (expected −0.5 … −0.7). Then default on.
+
+## L-115 · Dense packing (wtype 5, D.S.W0c + W0d) gated — EXACT, NO SPEED GAIN (BESPOKE_HC_PACK=1 opt-in)
+- kd.sh at the serving config (3.18, q8 KV, 256k native RoPE, KV streaming), build 764eb71, pack off vs on × 2:
+  fingerprints identical in every run (8k 6dcb66aac862409e, 32k 70a67ea9266ea044).
+- ms per round 8k 39.81 / 40.51 off vs 40.45 / 40.51 on; 32k 39.87 / 40.21 off vs 40.10 / 40.50 on (≈ +0.3 on, run noise
+  ≈ 0.7); plain t/s lower with packing in all four pairs (−1 … −3 %). VRAM −250 MB → +124 expert slots, hit rate +0.3 pt.
+- Reading: the HC / router / gate kernels are latency- and L2-bound (c66253c), not DRAM-bound, so 17 % fewer bytes buy
+  nothing while the decode adds ALU. Default off; re-measure once W0e reworks the HC rows kernels.
