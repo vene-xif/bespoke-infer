@@ -1,7 +1,7 @@
 # Hyper-connection weights: lossless packing (wtype 5, "hcpk13")
 
-2026-11-14, forked session. Status: measured + designed + code paths verified against the tree at `6f225ab`;
-**not implemented**. WORKPLAN: D.S.W0c.
+2026-11-14, forked session. Status: measured + designed + code paths verified against the tree at `6f225ab` + format verified bit-exact on all
+298 HC tensors (numpy mirror); **engine change not implemented**. WORKPLAN: D.S.W0c.
 
 ## Why
 
@@ -20,6 +20,9 @@ matrix once — **1.32 GB of f16 weights per forward**, comparable to the routed
 - In the bf16 domain (105M values, 7 layers): exponent entropy 2.90 bits; 84 exact zeros. Exponent spread within
   groups of 32: **every group ≤ 31** (4-bit offsets would need an exception path for 0.22 % of groups; groups of 8 /
   16 also need exceptions at 4 bits).
+- **Format check (2026-11-14):** a numpy mirror of the packer and of the `load_w8` decode below, run over **all 298
+  2-D HC tensors**: every tensor packs (no fallback: all values bf16-exact, all 32-group spreads ≤ 30) and decodes to
+  the same f32 bits as the f16 original; size **82.81 %**.
 - Ideal entropy-coded size: 1 + 7 + 2.9 ≈ 10.9 bits (68 %) — variable-length, not worth the GEMV complexity.
 
 ## Format: wtype 5, 13.25 bits per value (82.8 %), no exception path
