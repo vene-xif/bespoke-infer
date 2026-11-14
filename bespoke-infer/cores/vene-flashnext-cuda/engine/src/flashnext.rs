@@ -4791,6 +4791,37 @@ impl<'a> Engine<'a> {
                          100.0 * times[3] / best, 100.0 * t_stream / best, check);
             }
         }
+        // Layout / assignment probes (KERNEL-TUNING step 5): GB/s of reading the same trellis bytes four ways.
+        println!("\nload-pattern probes (GB/s of trellis bytes; P0 today, P1 4 n-tiles per warp, P2 = P1 with 16-byte loads, P3 repacked [nt][kt] streams)");
+        let pats: Vec<CudaFunction> = (0..4).map(|p| m.load_function(&format!("gemv_pat{p}"))).collect::<Result<_, _>>()?;
+        for (name, sets, k, n) in &cases {
+            let count = sets[0].len();
+            let dds: Vec<CudaSlice<u8>> = sets.iter().map(|ds| s.clone_htod(&desc_bytes(ds))).collect::<Result<_, _>>()?;
+            let bytes: f64 = sets[0].iter().map(|d| (d.k as f64 / 16.0) * (d.n as f64 / 16.0) * d.words as f64 * 2.0).sum();
+            let mut line = format!("{:<74}", name);
+            for (p, f) in pats.iter().enumerate() {
+                let gx = if p == 1 || p == 2 { n / 64 } else { n / 16 };
+                let cfg = LaunchConfig { grid_dim: (gx as u32, count as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+                let run = |i: usize, sink: &mut CudaSlice<u32>| -> Result<()> {
+                    let mut b = s.launch_builder(f);
+                    b.arg(&dds[i % dds.len()]).arg(sink);
+                    unsafe { b.launch(cfg)? };
+                    Ok(())
+                };
+                for i in 0..5 {
+                    run(i, &mut sink)?;
+                }
+                let e0 = s.record_event(flags)?;
+                for i in 0..reps {
+                    run(i, &mut sink)?;
+                }
+                let e1 = s.record_event(flags)?;
+                s.synchronize()?;
+                let us = e0.elapsed_ms(&e1)? as f64 * 1e3 / reps as f64;
+                line += &format!("  P{p} {:>4.0}", bytes / us / 1e3);
+            }
+            println!("{line}");
+        }
         drop(keep);
         Ok(())
     }

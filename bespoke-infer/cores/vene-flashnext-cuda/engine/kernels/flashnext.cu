@@ -3814,6 +3814,65 @@ extern "C" __global__ void gemv_ceil_stream(const uint4* __restrict__ p, size_t 
     }
     if ((a.x ^ a.y ^ a.z ^ a.w) == 0x9e3779b9u) out[0] = 1u;
 }
+// Load-pattern probes (KERNEL-TUNING step 5: data layout is a knob): read every trellis word of each descriptor with
+// pattern P, XOR-reduced (bandwidth depends only on the addresses, so P3's repacked order is simulated in place).
+// P0 today: block = n-tile, warp w reads tile (kt, nt) for kt = w, w+4, .. (one ~96-byte tile per warp load).
+// P1: block = 4 adjacent n-tiles, warp reads the 4 tiles at one kt (contiguous, 32-bit loads).
+// P2: as P1 with 16-byte loads.
+// P3: repacked [n-tile][k-tile]: block = n-tile, warp w streams its contiguous quarter of the k range, 16-byte loads,
+//     4 in flight per lane. grid P0 / P3 (tiles_n, count), P1 / P2 (tiles_n / 4, count); 128 threads.
+template <int P>
+__device__ __forceinline__ void gemv_pat_body(const Exl3Desc& d, unsigned* __restrict__ out)
+{
+    const int tiles_n = d.n / 16, tiles_k = d.k / 16, nw = d.words / 2;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const uint32_t* base = (const uint32_t*) d.trellis;
+    uint32_t acc = 0u;
+    if (P == 0)
+    {
+        const int nt = blockIdx.x;
+        for (int kt = warp; kt < tiles_k; kt += 4)
+        {
+            const uint32_t* tp = base + ((size_t) kt * tiles_n + nt) * nw;
+            if (lane < nw) acc ^= __ldg(tp + lane);
+            if (lane + 32 < nw) acc ^= __ldg(tp + lane + 32);
+        }
+    }
+    else if (P == 1 || P == 2)
+    {
+        const int nt0 = blockIdx.x * 4, len = 4 * nw;
+        for (int kt = warp; kt < tiles_k; kt += 4)
+        {
+            const uint32_t* tp = base + ((size_t) kt * tiles_n + nt0) * nw;
+            if (P == 1)
+                for (int i = lane; i < len; i += 32) acc ^= __ldg(tp + i);
+            else
+                for (int i = lane; i < len / 4; i += 32) { const uint4 v = __ldg((const uint4*) tp + i); acc ^= v.x ^ v.y ^ v.z ^ v.w; }
+        }
+    }
+    else
+    {
+        const int nt = blockIdx.x, r = (tiles_k + 3) / 4;
+        const int k0 = warp * r, k1 = min(tiles_k, k0 + r);
+        if (k0 < k1)
+        {
+            const uint4* tp = (const uint4*) (base + ((size_t) nt * tiles_k + k0) * nw);
+            const int n4 = (k1 - k0) * nw / 4;
+            int i = lane;
+            for (; i + 96 < n4; i += 128)
+            {
+                const uint4 a = __ldg(tp + i), b = __ldg(tp + i + 32), c = __ldg(tp + i + 64), e = __ldg(tp + i + 96);
+                acc ^= a.x ^ a.y ^ a.z ^ a.w ^ b.x ^ b.y ^ b.z ^ b.w ^ c.x ^ c.y ^ c.z ^ c.w ^ e.x ^ e.y ^ e.z ^ e.w;
+            }
+            for (; i < n4; i += 32) { const uint4 v = __ldg(tp + i); acc ^= v.x ^ v.y ^ v.z ^ v.w; }
+        }
+    }
+    if (acc == 0x9e3779b9u) out[0] = 1u;
+}
+#define GEMV_PAT(P) \
+extern "C" __global__ void __launch_bounds__(128) gemv_pat##P(const Exl3Desc* __restrict__ desc, unsigned* __restrict__ out) \
+{ gemv_pat_body<P>(desc[blockIdx.y], out); }
+GEMV_PAT(0) GEMV_PAT(1) GEMV_PAT(2) GEMV_PAT(3)
 G12M_KERNEL(gemv_ceil_load, 1)
 G12M_KERNEL(gemv_ceil_decode, 2)
 
