@@ -1718,3 +1718,14 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   neutral there (the greedy harness has little rollback); fingerprints identical. Kept (exact); sampled A/B pending.
 - Note: a concurrent 84 GB download on the same NVMe slowed speculative decode ~6 % (n-gram reads) — no A/B during
   heavy disk I/O.
+
+## L-114 · GDN rows (L-076 reopen): pinned arithmetic + one kernel family for 1..T rows — BUILT, NOT YET GATED (opt-in)
+- Cause hypothesis for L-076's spec ≠ plain: under `--use_fast_math` (fmad) the compiler may contract a product into a
+  neighbouring add differently in `gdn_step` (state via global memory) and `gdn_rows` (state in registers), and in
+  `bsum(x*x)` next to the shuffle adds. Source-level arithmetic is identical; SASS op counts are equal.
+- Fix: every float op in `conv4_rows` / `gdn_rows` pinned (`__fmul_rn` / `__fmaf_rn` / `__fadd_rn` / `__fsub_rn`);
+  with BESPOKE_GDN_ROWS=1, `gdn_core` (plain decode, small prefill chunks) runs `gdn_core_rows(…, 1)` and the rollback
+  replays the kept rows in one launch → the verify, plain decode and replay share one compiled arithmetic (identity by
+  construction). `gdn_rows` spills 22 registers (was 31). Single-row kernels unchanged (default path bit-identical).
+- Gate (needs the GPU): spec_eval identical prefix 100 %, kd.sh fingerprints plain == spec, KL vs BF16 within noise,
+  ms per round (expected −0.5 … −0.7). Then default on.
