@@ -3032,13 +3032,18 @@ extern "C" __global__ void moe_desc_uniq(const int* __restrict__ idx, const int*
                                          Exl3Desc* __restrict__ gu, Exl3Desc* __restrict__ dn, int* __restrict__ pos, int* __restrict__ rec,
                                          int* __restrict__ uniq_id, int* __restrict__ uniq_rec,
                                          int* __restrict__ stage_ctr, int n_stage, unsigned long long stage_dev,
-                                         const int* __restrict__ cpu_tab, int cpu_cap, int cpu_frac_milli)
+                                         const int* __restrict__ cpu_tab, int cpu_cap, int cpu_frac_milli,
+                                         int p1_max, Exl3Desc* __restrict__ gu1, Exl3Desc* __restrict__ dn1, int* __restrict__ p1_j)
 {
+    // p1_max > 0 (D.S.W10 M1, compacted phase 1): at most p1_max staged experts per layer (later misses stay phase 0,
+    // read zero-copy from the pinned store, the same arithmetic); the staged ones also go to compact tables gu1 [gate
+    // 0..p1_max | up p1_max..2 p1_max], dn1 [p1_max] with p1_j[k] = their uniq slot (-1 / phase 7 when unused).
     __shared__ int ids[128];
     __shared__ int nu;
     __shared__ int cpu_n;
+    __shared__ int lp1;
     __shared__ int nrows[128], pick[128];
-    if (threadIdx.x == 0) cpu_n = 0;
+    if (threadIdx.x == 0) { cpu_n = 0; lp1 = 0; }
     __syncthreads();
     int U = t_rows * nr + 1, tid = threadIdx.x;
     // First-occurrence dedup in parallel (same slot order as a sequential scan): entry q is new if no earlier entry
@@ -3107,9 +3112,15 @@ extern "C" __global__ void moe_desc_uniq(const int* __restrict__ idx, const int*
             { sr = -3; ph = 2; }   // CPU tier (L-046 / L-060)
             else
             {
-                int ss = atomicAdd(stage_ctr, 1);
-                if (ss < n_stage) { to = stage_dev + (unsigned long long) ss * slot_bytes; sr = ss; ph = 1; }
-                else sr = -1;
+                const int kq = p1_max > 0 ? atomicAdd(&lp1, 1) : 0;
+                if (p1_max > 0 && kq >= p1_max) sr = -1;   // over the layer's compact capacity: zero-copy, phase 0
+                else
+                {
+                    int ss = atomicAdd(stage_ctr, 1);
+                    if (ss < n_stage) { to = stage_dev + (unsigned long long) ss * slot_bytes; sr = ss; ph = 1; }
+                    else sr = -1;
+                    if (p1_max > 0) p1_j[kq] = ph == 1 ? tid : -1;
+                }
             }
             uniq_id[tid] = e;
             uniq_rec[tid] = sr;
@@ -3140,6 +3151,31 @@ extern "C" __global__ void moe_desc_uniq(const int* __restrict__ idx, const int*
     }
     __syncthreads();
     if (tid < t_rows * nr) rec[tid] = uniq_rec[pos[tid]];
+    if (p1_max > 0 && tid < p1_max)
+    {
+        // Compact phase-1 tables: entry k = the k-th staged expert's descriptors, else a skipped (phase 7) entry.
+        const int n1 = min(lp1, p1_max);
+        const int j = tid < n1 ? p1_j[tid] : -1;
+        if (tid >= n1) p1_j[tid] = -1;
+        Exl3Desc g, u, d;
+        if (j >= 0) { g = gu[j]; u = gu[U + j]; d = dn[j]; }
+        else { g = shared3[0]; u = shared3[1]; d = shared3[2]; g.phase = u.phase = d.phase = 7; }
+        gu1[tid] = g;
+        gu1[p1_max + tid] = u;
+        dn1[tid] = d;
+    }
+}
+
+// Compacted phase 1 (D.S.W10 M1): the down outputs of the compact entries into their uniq slots' rows of yd
+// (entry k -> slot p1_j[k]; rows e = slot * T + r). grid (p1_max * T), 256 threads.
+extern "C" __global__ void p1_scatter(const float* __restrict__ yc, float* __restrict__ yd, const int* __restrict__ p1_j, int T, int h)
+{
+    const int k = blockIdx.x / T, r = blockIdx.x % T;
+    const int j = p1_j[k];
+    if (j < 0) return;
+    const float* src = yc + ((size_t) k * T + r) * h;
+    float* dst = yd + ((size_t) j * T + r) * h;
+    for (int i = threadIdx.x; i < h; i += blockDim.x) dst[i] = src[i];
 }
 
 // xr[e] = H128(x_e ∘ suh_{e/T}), x_e = x + (e % T) * s_row + (e / T) * s_mat. grid (k/128, U*T), 128 thr.

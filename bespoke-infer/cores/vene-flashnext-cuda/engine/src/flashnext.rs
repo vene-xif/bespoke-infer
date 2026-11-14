@@ -738,6 +738,7 @@ struct Kernels {
     moe_combine: CudaFunction,
     moe_desc: CudaFunction,
     moe_desc_uniq: CudaFunction,
+    p1_scatter: CudaFunction,
     rot_in_rows: CudaFunction,
     rot_out_rows: CudaFunction,
     swiglu_uniq: CudaFunction,
@@ -2063,6 +2064,7 @@ impl<'a> Engine<'a> {
             moe_combine: f("moe_combine")?,
             moe_desc: f("moe_build_desc")?,
             moe_desc_uniq: f("moe_desc_uniq")?,
+            p1_scatter: f("p1_scatter")?,
             rot_in_rows: f("rot_in_rows")?,
             rot_out_rows: f(if Self::rot_w() { "rot_out_rows_w" } else { "rot_out_rows" })?,
             swiglu_uniq: f("swiglu_uniq")?,
@@ -2604,6 +2606,18 @@ impl<'a> Engine<'a> {
     }
 
     /// MoE middle fused (gate / up rot_out + swiglu + down rot_in; v11 only). BESPOKE_MID_FUSE=0 off.
+    /// Compacted phase 1 capacity per layer (D.S.W10 M1): BESPOKE_P1_MAX (default 8); 0 or BESPOKE_P1_COMPACT=0: the
+    /// full-grid phase-1 launches.
+    pub(crate) fn p1_max() -> usize {
+        static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *V.get_or_init(|| {
+            if std::env::var("BESPOKE_P1_COMPACT").as_deref() == Ok("0") {
+                return 0;
+            }
+            std::env::var("BESPOKE_P1_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(8).min(64)
+        })
+    }
+
     fn mid_fuse() -> bool {
         std::env::var("BESPOKE_MID_FUSE").as_deref() != Ok("0")
     }
@@ -4366,6 +4380,11 @@ impl<'a> Engine<'a> {
         let mut rec = tmp::<i32>(&s, t * nr)?;
         let mut uid = tmp::<i32>(&s, u)?;
         let mut urec = tmp::<i32>(&s, u)?;
+        // Compacted phase 1 (D.S.W10 M1): at most P1 staged experts per layer, phase 1 on P1-entry tables.
+        let p1 = if self.k.v11 && Self::mid_fuse() && std::env::var("BESPOKE_GEMV_OUT").as_deref() != Ok("1") { Self::p1_max() } else { 0 };
+        let mut gu1 = tmp::<u8>(&s, (2 * p1).max(1) * sz)?;
+        let mut dn1 = tmp::<u8>(&s, p1.max(1) * sz)?;
+        let mut p1j = tmp::<i32>(&s, p1.max(1))?;
         {
             let shared = self.shared_dev.slice(l * 3 * sz..(l + 1) * 3 * sz);
             let (store_dev, slot_bytes) = (self.store.dev, self.cache.slot_bytes as u64);
@@ -4379,6 +4398,8 @@ impl<'a> Engine<'a> {
                 .arg(&slot_bytes).arg(&shared).arg(&li).arg(&nexp).arg(&nri).arg(&ti).arg(&mut gu).arg(&mut dn).arg(&mut pos)
                 .arg(&mut rec).arg(&mut uid).arg(&mut urec).arg(&mut self.stage_ctr).arg(&n_stage).arg(&stage_dev)
                 .arg(&cpu_tab).arg(&cpu_cap).arg(cpu_frac_milli());
+            let p1i = p1 as i32;
+            b.arg(&p1i).arg(&mut gu1).arg(&mut dn1).arg(&mut p1j);
             unsafe { b.launch(LaunchConfig { grid_dim: (1, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 })? };
         }
         if cpu_on {
@@ -4448,6 +4469,57 @@ impl<'a> Engine<'a> {
             Ok(())
         };
         for phase in [0i32, 1] {
+            if phase == 1 && p1 > 0 {
+                // Compacted phase 1: the same kernels, splits and per-expert arithmetic on the P1-entry tables, then the
+                // down outputs scattered into their slots' rows (bit-identical to the full-grid launches).
+                self.mark_ev("u_p0")?;
+                match &staged {
+                    Some(ev) => s.wait(ev)?,
+                    None => {
+                        let dp = self.dma.as_ref().unwrap();
+                        let mut b = s.launch_builder(&self.k.dma_wait);
+                        b.arg(&dp.landed).arg(&dp.cur);
+                        unsafe { b.launch(grid(1, 32, 0))? };
+                    }
+                }
+                self.mark_ev("u_wait")?;
+                let (g1, d1) = (gu1.slice(..), dn1.slice(..));
+                let mut xr1 = tmp::<f32>(&s, 2 * p1 * t * h)?;
+                let mut gp1 = tmp::<f32>(&s, 2 * p1 * t * gsplits as usize * inter)?;
+                let mut ar1 = tmp::<f32>(&s, p1 * t * inter)?;
+                let mut dp1 = tmp::<f32>(&s, p1 * t * dsplits as usize * h)?;
+                let mut yd1 = tmp::<f32>(&s, p1 * t * h)?;
+                let p1i = p1 as i32;
+                {
+                    let (sr, sm, one) = (h as i32, 0i32, 1i32);
+                    let mut b = s.launch_builder(&self.k.rot_in_xb);
+                    b.arg(&g1).arg(x).arg(&sr).arg(&sm).arg(&one).arg(&mut xr1).arg(&phase).arg(&ti);
+                    unsafe { b.launch(Self::rot_cfg(rows_cfg(h, 2 * p1 * t)))? };
+                }
+                self.mark_ev("v_gu_rot_in_p1")?;
+                gemv(&g1, 2 * p1, h, inter, &xr1, &mut gp1, gsplits, phase)?;
+                self.mark_ev("v_gu_gemv_p1")?;
+                {
+                    let mut b = s.launch_builder(&self.k.moe_mid);
+                    b.arg(&g1).arg(&d1).arg(&gp1).arg(&gsplits).arg(&mut ar1).arg(&phase).arg(&ti).arg(&p1i);
+                    unsafe { b.launch(rows_cfg(inter, p1 * t))? };
+                }
+                self.mark_ev("v_mid_p1")?;
+                gemv(&d1, p1, inter, h, &ar1, &mut dp1, dsplits, phase)?;
+                self.mark_ev("v_dn_gemv_p1")?;
+                {
+                    let mut b = s.launch_builder(&self.k.rot_out_rows);
+                    b.arg(&d1).arg(&dp1).arg(&hi).arg(&dsplits).arg(&mut yd1).arg(&hi).arg(&phase).arg(&ti);
+                    unsafe { b.launch(Self::rot_cfg(rows_cfg(h, p1 * t)))? };
+                }
+                {
+                    let mut b = s.launch_builder(&self.k.p1_scatter);
+                    b.arg(&yd1).arg(&mut yd).arg(&p1j).arg(&ti).arg(&hi);
+                    unsafe { b.launch(grid(p1 * t, 256, 0))? };
+                }
+                self.mark_ev("v_dn_rot_out_p1")?;
+                continue;
+            }
             if phase == 1 {
                 self.mark_ev("u_p0")?;
                 match &staged {
