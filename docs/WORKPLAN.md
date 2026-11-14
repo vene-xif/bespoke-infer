@@ -505,9 +505,9 @@ W10 M1b / M5 conditional. Together ≈ −3.5 … −5 ms per round (≈ −1.4 
     two row views). −0.3 … −0.5.
   - [-] (closed: the plan's estimate −0.05 … −0.1 ms is below run noise, its own skip criterion) G3 (optional, after G1) Stateless conv fused into `gdn_rows_v`; watch register spills (state in shared memory
     if needed); skip if below run noise. −0.05 … −0.1.
-- [ ] D.S.W12 **Copy nodes in the decode graphs** (docs/engine-review/03-graph-copies.md): 550 D2D copies and 2,350
+- [x] (M3 / M4 / G1 removed most copies; X1 closed) D.S.W12 **Copy nodes in the decode graphs** (docs/engine-review/03-graph-copies.md): 550 D2D copies and 2,350
   kernels per round today; W10 M3 / M4 and W11 G1 remove most copies.
-  - [~] (rule written in engine/SPEC.md "Graph hygiene"; leftover copies after the re-profile) X1 Rule in engine/SPEC.md (no new D2D nodes in decode / verify graphs; producers write their destinations) +
+  - [x] (rule written in engine/SPEC.md "Graph hygiene"; leftovers closed 2026-11-14: 3 copies per round, emb → hs, hs → hs_m_dev, logits t × vocab ≈ 4 MB, ~20–30 µs of ~36 ms — below run noise, the G3 criterion; removing them needs hs_m_dev ownership rework) X1 Rule in engine/SPEC.md (no new D2D nodes in decode / verify graphs; producers write their destinations) +
     leftovers: head writes `logits_dev` / `logits_m_dev` directly, `step_body_multi` works in `hs_m_dev` with the
     embedding rows H2D'd straight into it, `last_hs` handoff. PLE per-row loop left to the PLE review. −0.05 … −0.1.
 - [ ] D.S.W13 **Attention / QSA and decode at depth** (owner: decode drops at depth, Strata's does not;
