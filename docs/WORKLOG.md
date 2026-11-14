@@ -1453,3 +1453,11 @@ Entry template:
   held back from VENE until D.4 is done; gate = kd.sh fingerprints.
 - parity_run.sh takes STRATA_CFG (a9d8b34). b9 runs D.4: two interleaved W1–W5 + depth-sweep rounds vs Strata at
   256k / int8 KV.
+
+## P.3 knowledge base seeded; A6 / W12 closed; A7 probe + W7 built · 2026-11-14 evening
+- docs/kb/: README (format, verdict words, index) + expert-cache, speculative-decoding, kernels, kv-and-attention,
+  model-layers, serving, methodology — distilled from cuda LOG L-001…L-125 and the serve LOG, citing LOG ids.
+- W13 A6 closed (cuda L-125: our QSA selection = exllamav3's reference reading). W12 closed (X1 leftovers below noise).
+  W11 parent closed. WORKPLAN P.2 no longer mentions the removed Strata bridge.
+- On cherry branch a3-qsa (opt-in, gate in sim/b10.sh after D.4): A3 qsa_score_g, A5b cache profile, W7
+  BESPOKE_MTP_TOPK, A7 probe BESPOKE_QSA_F16.
