@@ -14,3 +14,17 @@ General-purpose harnesses (hermes-agent was the motivating case) are tuned one-s
 - **The eval suite is made of real failures.** Log real sessions and turn every observed failure into a fixed, seeded, checkable test case. Keep a held-out split so tuning can't overfit. Prefer short deterministic tasks; evals run on slow hardware.
 - **Keep the prompt layout stable** (system prompt, tool schemas, skills in a fixed canonical order at the start of the context) so the backend's prefix and disk caches hit. This is the harness's only contribution to caching: being a predictable client.
 - **Backend-agnostic at the API boundary.** Talk to Bespoke-Infer through the defined API, and keep it usable against any OpenAI-compatible server (llama.cpp etc.). Backend-specific extras (cache-pinning hints) are optional capabilities, not requirements.
+
+See `DESIGN.md` in this directory for the full workspace, UI, and interaction architecture.
+
+<!-- SIREN block. Append verbatim to the project's AGENTS.md (and CLAUDE.md if used). -->
+
+## Documentation — SIREN (mandatory)
+
+This project uses a SIREN decision log at `decisions-SIREN/`.
+
+**Before making any change:** read `decisions-SIREN/index.md`. It lists active issues, resolved decisions, and which domain file holds the detail. Do not re-investigate a problem listed as RESOLVED. Do not re-propose an idea listed as REJECTED. If your conclusion contradicts a RESOLVED entry, that entry wins until you measure evidence that overturns it — then RETRACT it per the retraction rules, never silently override.
+
+**After making a change:** add a dated entry (`## YYYY-MM-DD: title`, Problem / Fix / Why / Commit) to the right `current/<domain>.md`, newest first, and add a one-line summary to the Resolved list in `index.md`. Update active-issue rows the moment their state changes. The live-doc mandate: record a verified fact when it is verified, not at session end.
+
+Files: `index.md` = index + active issues · `current/<domain>.md` = decisions · `archive/` = history · `SIREN.md` = this project's operating rules.
