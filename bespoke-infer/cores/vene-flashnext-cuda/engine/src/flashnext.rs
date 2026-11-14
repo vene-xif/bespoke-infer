@@ -2859,10 +2859,10 @@ impl<'a> Engine<'a> {
         std::env::var("BESPOKE_MOE_SPLITS").ok().and_then(|v| v.parse().ok())
     }
 
-    /// D.S.W13 A3: decode / verify QSA scores in one pass over the block keys on a fixed grid (qsa_score_g; default
-    /// on, BESPOKE_QSA_G=0: the per-row kernels with kv_cap-sized grids).
+    /// D.S.W13 A3: decode / verify QSA scores in one pass over the block keys on a fixed grid (qsa_score_g;
+    /// BESPOKE_QSA_G=1 until gated; otherwise the per-row kernels with kv_cap-sized grids).
     fn qsa_g() -> bool {
-        std::env::var("BESPOKE_QSA_G").as_deref() != Ok("0")
+        std::env::var("BESPOKE_QSA_G").as_deref() == Ok("1")
     }
 
     /// qsa_index v1 (heads in sequence, angles per head): BESPOKE_QSA_INDEX=1.
