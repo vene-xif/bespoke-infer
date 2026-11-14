@@ -2798,7 +2798,14 @@ impl<'a> Engine<'a> {
             pf_want: None,
             pf_off: 0,
             gpu,
-            copy: gpu.ctx.new_stream()?,
+            // BESPOKE_COPY_PRIORITY=1 (G.S): the staging-copy stream at the highest priority, so its blocks start as soon as
+            // it is launched instead of queueing behind the main stream's kernels (phase 1 waits for it).
+            copy: if std::env::var("BESPOKE_COPY_PRIORITY").as_deref() == Ok("1") {
+                let (_least, greatest) = cudarc::driver::result::stream::get_priority_range()?;
+                gpu.ctx.new_stream_with_priority(greatest)?
+            } else {
+                gpu.ctx.new_stream()?
+            },
             store,
             exl3_desc,
             qz_desc,
