@@ -145,6 +145,12 @@ Status of the D.S queue (all exact; each behind an env switch with the old path 
 - **Running: `sim/b10.sh`** (log `sim/b10-1114.log`, started ~20:25): kd.sh A3 old/new; ks.sh ×2 MTP_TOPK 10/8/6;
   a5b prof / cold / pre; A7 KL (21 cases ×2 paths ×2 arms) + deep64k NLL; nsys at 200k (deep200k) QSA_G off / on;
   page-cache cold / warm ks.sh ×2. Expect ~2 h.
+- **b10 so far (cuda LOG L-126):** A3 exact but slower → stays opt-in. W7 arms crashed on a cache bug with repeated
+  routes → fixed (391230d). A5b in-sample: first-reply rounds 1–48 312.6 / 77.3 / 45.9 → 215.3 / 31.3 / 29.8 ms (−2.5 s),
+  preload 7,863 experts in 661 ms. A7 section failed (quoting) → re-queued as `sim/a7.sh`. Seeded baseline 36 vs 26.5 ms
+  per round vs b6 → D.5 page-cache section at b10's end.
+- **Queued after b11:** `sim/b12.sh` (W7 MTP_TOPK 10/8/6 + MTP_SKIP re-check, ks.sh ×2; log b12-1114.log), then
+  `sim/b13.sh` (`a7.sh` KL + NLL f32 vs f16 keys; `a5h.sh` held-out A5b: profile from W2 p1, cold vs preloaded a5b).
 - **Queued: `sim/b11.sh`** (waits for B10DONE; log `sim/b11-1114.log`): node-level nsys dec8k / dec32k, ours vs Strata
   (`prof/{bespoke,strata}-d7-1114/`) for the D.7 per-phase gap (W1: +4–6 ms per round at equal drafts).
 
