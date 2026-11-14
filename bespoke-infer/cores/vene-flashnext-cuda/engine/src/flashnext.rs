@@ -2820,12 +2820,13 @@ impl<'a> Engine<'a> {
     }
 
     /// MoE middle fused (gate / up rot_out + swiglu + down rot_in; v11 only). BESPOKE_MID_FUSE=0 off.
-    /// Compacted phase 1 capacity per layer (D.S.W10 M1): BESPOKE_P1_MAX (default 8); 0 or BESPOKE_P1_COMPACT=0: the
-    /// full-grid phase-1 launches.
+    /// Compacted phase 1 capacity per layer (D.S.W10 M1): BESPOKE_P1_MAX (default 8) with BESPOKE_P1_COMPACT=1; else
+    /// the full-grid phase-1 launches.
     pub(crate) fn p1_max() -> usize {
         static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
         *V.get_or_init(|| {
-            if std::env::var("BESPOKE_P1_COMPACT").as_deref() == Ok("0") {
+            // Opt-in since the batch gate (L-117: exact, no measurable gain): BESPOKE_P1_COMPACT=1.
+            if std::env::var("BESPOKE_P1_COMPACT").as_deref() != Ok("1") {
                 return 0;
             }
             std::env::var("BESPOKE_P1_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(8).min(64)

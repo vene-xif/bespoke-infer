@@ -768,16 +768,18 @@ extern "C" __global__ void ple_conv_v(const float* __restrict__ gvn, const float
     if (c >= ch) return;
     float* hs = hist + (size_t) c * HL;
     float x = gvn[c];
-    float acc = __fmul_rn(ldw(w, wtype, c * K + 3), x);
+    // The same expressions as ple_conv (not pinned ops): the batch gate (L-117) showed the pinned version rounding
+    // differently from ple_conv, so plain decode with the commit path on diverged from the default build.
+    float acc = ldw(w, wtype, c * K + 3) * x;
     for (int j = 0; j < K - 1; ++j)
     {
         int back = (K - 1 - j) * DIL;
         float hv = (rows && back <= r) ? rows[(size_t) (r - back) * ch + c] : hs[HL - back + (rows ? r : 0)];
-        acc = __fmaf_rn(ldw(w, wtype, c * K + j), hv, acc);
+        acc += ldw(w, wtype, c * K + j) * hv;
     }
     if (rows) rows[(size_t) r * ch + c] = x;
     else { for (int i = 0; i < HL - 1; ++i) hs[i] = hs[i + 1]; hs[HL - 1] = x; }
-    out[c] = __fadd_rn(gv[c], silu_(acc));
+    out[c] = gv[c] + silu_(acc);
 }
 
 // The PLE history advanced by the first `keep` verify rows: the last HL of [hist, rows[0 .. keep)].

@@ -472,15 +472,15 @@ W10 M1b / M5 conditional. Together ≈ −3.5 … −5 ms per round (≈ −1.4 
 
 - [ ] D.S.W10 **MoE glue in the verify round** (docs/engine-review/01-moe-glue.md). Expected −1.9 … −2.8 ms per round
   with M4.
-  - [~] (built 1a46b8d, default on, BESPOKE_P1_COMPACT=0 off; batch gate b1gate.sh running) M1 Compacted phase 1: `moe_desc_uniq` stages at most P1_MAX unique misses per layer (BESPOKE_P1_MAX, default 8;
+  - [-] (L-117: exact, no measurable gain → opt-in BESPOKE_P1_COMPACT=1) M1 Compacted phase 1: `moe_desc_uniq` stages at most P1_MAX unique misses per layer (BESPOKE_P1_MAX, default 8;
     the rest take the existing zero-copy phase-0 path) and writes a compact slot map; the five phase-1 kernels get
     jmap entry points and launch over 2·P1_MAX tables instead of the full grid (today ~6,500 mostly-exiting blocks per
     rotation). Pre-check: nsys per-kernel `_p1` durations (profiling session). Gate: fingerprints, overflow rate,
     ms per round. −0.8 … −1.2.
-  - [~] (built: records straight into route_all / rec_all 07dcca2, router + shared gate one 513-row GEMV; defaults on, gate running) M3 Tail: route / desc kernels write `route_all` / `rec_all` directly (−4 D2D nodes per layer); shared-expert
+  - [x] (L-117: exact; with M4 −0.85 ms per round; default on) M3 Tail: route / desc kernels write `route_all` / `rec_all` directly (−4 D2D nodes per layer); shared-expert
     gate as row 512 of a 513-row router (f16 concatenation since L-115; one launch fewer per layer; prefill keeps
     today's GEMM shapes via row views). −0.25 … −0.4.
-  - [~] (built: device stage table, relabel in update, staging moved out on chunk release / shrink; default on, BESPOKE_STAGE_RELABEL=0 off; gate running + long-prompt Xid check pending) M4 Admission by relabelling: staging slots are cache slots listed in a device `stage_tab`; admitting a staged
+  - [~] (L-117: exact, with M3.2 −0.85 ms per round, default on; long-prompt chunk-borrowing / Xid check in b2) M4 Admission by relabelling: staging slots are cache slots listed in a device `stage_tab`; admitting a staged
     expert makes its staging slot resident and hands the displaced slot to the staging set — no D2D copy (today 92
     expert copies, 0.72 ms per round on the main stream). Touches the 9 staging-base users (desc / stage kernels,
     admission, prefill chunk staging, DmaPump) and chunk release / elastic shrink (move staging indices out first).
@@ -494,13 +494,13 @@ W10 M1b / M5 conditional. Together ≈ −3.5 … −5 ms per round (≈ −1.4 
     ≥ 2 points of the gap and ≥ 0.5 ms per round predicted.
 - [ ] D.S.W11 **GDN state in the verify round** (docs/engine-review/02-gdn-state.md). Today ≈ 2.0 ms per round of state
   work (gdn_step 1.2, snapshot / restore 0.4, conv and row copies 0.4). Supersedes D.S.W5 and W0f's "Next".
-  - [~] (built d0220c5, opt-in BESPOKE_GDN_COMMIT=1; gate running) G1 Verify without state writes + one commit kernel for all 36 layers: `conv4_rows_v` / `gdn_rows_v` keep the
+  - [~] (L-117: not exact — ple_conv_v rounding; fixed, regating in b2; opt-in BESPOKE_GDN_COMMIT=1) G1 Verify without state writes + one commit kernel for all 36 layers: `conv4_rows_v` / `gdn_rows_v` keep the
     state, save per row decay / normalised key / delta / raw qkv rows (~21 MB); `gdn_commit(keep)` replays the kept
     rows element by element with the same two pinned operations (bit-identical state); conv state and PLE history
     shifted from the stored rows; always launched by `spec_rollback` (also keep == t); `gdn_pending` guard on
     snapshots / exports. Drops the 113 MB snapshot buffer. Prereq: W0f gated. Gate: spec == plain identity,
     fingerprints, KL, checkpoint round trip, ms per round. −1.2 … −1.5.
-  - [~] (built 88a8d2f / d5cffbd: merged in_proj_ab GEMV, merged qkv / z launch; gate running) G2 Same-input projections: `in_proj_qkv` + `in_proj_z` as one count-2 EXL3 launch (both splits 2, gemv16:
+  - [x] (L-117: exact; qkv / z −0.3 ms per round, ab neutral; default on, used with G1 in the verify) G2 Same-input projections: `in_proj_qkv` + `in_proj_z` as one count-2 EXL3 launch (both splits 2, gemv16:
     bit-identical; z read at row stride 10,240); `in_proj_a` + `in_proj_b` as one 96-row dense GEMV (prefill keeps
     two row views). −0.3 … −0.5.
   - [ ] G3 (optional, after G1) Stateless conv fused into `gdn_rows_v`; watch register spills (state in shared memory

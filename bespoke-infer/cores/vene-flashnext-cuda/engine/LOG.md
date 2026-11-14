@@ -1745,3 +1745,15 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   (single-row decode now runs the rows kernel at T = 1). Speculative serving is the target → default on.
 - KL vs BF16, all 21 cases (32,359 positions), rows = 1: decode 0.166438, prefill 0.158477 — identical to the last
   digit with rows = 0 (q4-kl-3.18-*.kl).
+
+## L-117 · Batch gate b1 (G1, M1, M3, G2, M4) — M3 / G2 / M4 kept, M1 no gain (opt-in), G1 not exact yet (fixed, regating)
+- sim/b1gate.sh, build f93eab9, kd.sh greedy, arms cumulative over base (GDN rows on everywhere), ×2 interleaved.
+- Fingerprints identical to base (8k 6dcb66aa…, 32k 70a67ea9…), plain == speculative, identical prefix 384/384 in every
+  run of m1, m13; G1 arms consistent among themselves (plain == spec, 384/384) but a different text
+  (4aa78e57… / 23da00d4…): with the commit path on, plain decode ran `ple_conv_v` (pinned ops) instead of `ple_conv`
+  (contracted fmas) → different rounding. Fixed: `ple_conv_v` now uses ple_conv's expressions; G1 regated in b2.
+- ms per round (8k / 32k, two runs each): base 38.96 39.75 / 39.25 39.58; M1 39.24 39.47 / 39.25 39.36 (no gain →
+  opt-in BESPOKE_P1_COMPACT=1); +M3.1 39.07 39.13 / 39.81 39.08 (neutral, kept: fewer copies); G1 text differs (not
+  comparable); +G2 ab 39.00 39.06 / 33.60 33.73 vs G1 39.00 39.12 / 33.69 33.73 (neutral); +G2 qz 38.65 38.71 / 33.38
+  33.47 (−0.3); +M4 relabel + M3.2 merged router 37.79 37.84 / 32.62 32.66 (**−0.85**). M4 / M3.2 / G2 default on;
+  M4's long-prompt chunk-borrowing / Xid check in b2.
