@@ -123,7 +123,8 @@ Status of the D.S queue (all exact; each behind an env switch with the old path 
 - **Batch 3 (L-121):** defaults fingerprint-verified at 36.3–37.0 ms per round; between-verify profile → W1 4b deferred
   (~0.4–0.6 ms serving idle vs a persistent-buffer MTP refactor); A2 prefill vs decode agree (NLL 1.79 vs 1.81).
 - **Batch 4 (L-122):** W3 depth window rule (default `auto`: cost rule from 24k context, pmin below); D.4-lite vs
-  Strata at 256k / 8-bit KV: decode 8k ≈ parity, 32k ~5 % behind with the rule; prefill +60–70 %. Strata comparison
+  Strata at 256k / 8-bit KV: decode 8k ≈ parity, 32k ~5 % behind with the rule; prefill +60–70 % (superseded by D.4: texts differed and Strata
+  was cold). Strata comparison
   config without nsys: `parity/wrap/strata-plain.json` (run via `POINTS="dec8k dec32k" PROF_NO_NSYS=1
   STRATA_CFG=… tools/prof_run.sh TAG strata`).
 - **Sampled A/Bs were too noisy** (unseeded requests → a different text per run, ±10 %): `prof_points.py` now takes

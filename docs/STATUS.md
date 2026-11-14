@@ -32,6 +32,7 @@ is the bar).
 | **D.4 full W1–W5 + depth sweep, 256k / 8-bit KV, both rounds averaged (ours / Strata)** | decode W1 75.8 / 96.5 t/s (0.79), W2 0.96, W4 1.06, W5 32k / 64k 0.92 / 0.96, depth single 8k–60k 0.82–0.90; prefill W1 / W2 1.55 / 1.46, W5 64k 0.84, single 16k–60k 0.76–0.87 | see ratio | WORKLOG "D.4" |
 | Decode, sampled, seeded (PROF_SEED 1234), default `pmin` window, 8k / 32k | 12.1 / 12.9–13.0 ms per token | — | cuda LOG L-123 |
 | Decode, greedy speculative 8k / 32k | 68.5 / 68.3 t/s (~40 ms per verify round) | — | sim/kd.sh |
+| Prefill, fresh 8k / 16k / 32k / 61k, warm engines (D.4 depth sweep, cache_n 0) | 1,657 / 1,823 / 1,859 / 1,788 t/s | 1,896 / 2,311 / 1,711 / 1,984 t/s | WORKLOG "D.4" (L-122's Strata 1,104 / 1,175 were cold first requests) |
 | Prefill, fresh 32k / 64k (old 512k / fp16 / YaRN config, 2026-11-13) | ahead at 32k; ~0.95 of Strata at 64k | ~1,650 / ~1,950 t/s | WORKLOG N.5d |
 | Last full W1–W5 parity table (2026-11-12, 64k ctx) | decode 0.61–0.79 of Strata; prefill 0.59–1.35 by row | W1 98.7 / 1,261 | WORKLOG N.1 |
 
@@ -48,7 +49,8 @@ q8 KV costs no measurable KL vs fp16 (decode 0.1650 vs 0.1684; prefill 0.1706 vs
 ## The decode gap
 
 D.4 (2026-11-14, full workloads, 256k / 8-bit KV on both): decode is at 0.79 of Strata on W1, 0.82–0.90 on single deep
-prompts, 0.92–1.06 on W2 / W4 / W5. Prefill leads on W1 / W2 (+46–55 %) but trails on ≥ 16k single prompts (0.76–0.87).
+prompts, 0.92–1.06 on W2 / W4 / W5. Prefill: W1 / W2 aggregates +46–55 %, fresh deep prompts vs a warm Strata 0.79–1.09
+(16k worst); L-122's +60–70 % was against a cold Strata.
 Our second round ran 10 % slower than the first on every row; the n-gram table's page-cache residency is the suspect
 (9 % resident after Strata's run), test queued (WORKPLAN D.5). Remaining decode work: D.5–D.7, W13 A3 / A4 / A5b,
 W7 (gates running in sim/b10.sh).

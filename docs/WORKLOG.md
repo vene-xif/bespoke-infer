@@ -1480,3 +1480,6 @@ Entry template:
   (ks.sh with the table dropped via posix_fadvise DONTNEED vs warm).
 - Strata's prefill numbers here (16k–60k single 1,950–2,150 t/s) are well above its fresh-prompt prof_points numbers
   (pf32k 1,175, L-122): check whether the depth sweep / W5 let it reuse cached prefixes that we re-prefill.
+- D.6 first check: prefix reuse is the same on both engines (depth sweep cache_n equal). Fresh prompts (cache_n 0):
+  Strata 1,896 / 2,311 / 1,711 / 1,984 t/s at 8k / 16k / 32k / 61k vs ours 1,657 / 1,823 / 1,859 / 1,788; Strata's
+  first 8k request 925 t/s → L-122's prefill lead was measured against a cold Strata. STATUS corrected.

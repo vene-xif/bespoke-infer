@@ -399,9 +399,11 @@ head + sampling +0.8, GDN / router / norms +1.3. Owner: do these three in sequen
 - [ ] D.5 (from D.4) n-gram table page-cache sensitivity: ks.sh cold (posix_fadvise DONTNEED on ngram-pk12.bin) vs warm
   (queued in sim/b10.sh); if it explains the 10 %, options: keep the hot rows pinned (frequency subset), async row
   reads off the critical path, or an fadvise WILLNEED warm-up of the prompt's rows.
-- [ ] D.6 (from D.4) Prefill at ≥ 16k vs Strata (0.76–0.87 in the depth sweep / W5 64k; fresh prompts were +60 % in
-  L-122): first check per request whether Strata reused a cached prefix (prompt_n vs cached tokens in its responses /
-  log) and we didn't; then profile pf16k / pf60k fresh on both.
+- [ ] D.6 (from D.4) Prefill vs a warm Strata. Checked: both engines reuse cached prefixes alike (depth sweep cache_n
+  equal). Fresh prompts (cache_n 0, D.4 round a): Strata 8k / 16k / 32k / 61k 1,896 / 2,311 / 1,711 / 1,984 t/s, ours
+  1,657 / 1,823 / 1,859 / 1,788 (0.87 / 0.79 / 1.09 / 0.90). Strata's first 8k prompt ran 925 t/s: L-122's "+60–70 %"
+  compared against a cold Strata. Next: nsys pf16k on both engines warm; per-phase gap (MoE GEMMs, GDN scan,
+  attention, n-gram gather).
 - [ ] D.7 (from D.4) Decode W1 (0.79) and depth single prompts (0.82–0.90): per-request ms per round and acceptance vs
   Strata; W1 draft acceptance 0.76 vs 0.83.
 
