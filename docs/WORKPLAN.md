@@ -430,6 +430,11 @@ drops. Biggest win first (expected ms per output token at 8k; all exact):
     token's row on the device (bf16 → f32 exact, same values as `ck.row_f32`) from a device-side token id. Removes the
     host from token → embedding for the step, the verify rows and every MTP draft; prerequisite for the device-side
     draft chain (W1 4b) and a device-side round. Gate: fingerprints identical.
+  - [ ] W0c **Hyper-connection weights packed losslessly (wtype 5, 13.25 bits, 83 %)**: all 659M HC values (1.32 GB
+    read per forward) are bf16 values stored as f16 (verified exhaustively), every 32-group fits a 5-bit exponent
+    offset → planes S (sign + 7-bit mantissa) / L+H (offset) / B (base per 32), decoded in `load_w8` (all decode HC
+    paths use it), prefill > 8 rows decodes to an f16 scratch. Bit-identical by construction. Expected −0.3 … −0.5 ms
+    per round, −230 MB VRAM. Design, measured stats and code sketch: docs/quant-study/03-hc-weight-packing.md.
 - [ ] D.S.W1 Cut the per-round fixed cost: host-gap measurement (BESPOKE_HOST_TIME), greedy drafts for sampled
   requests, lean draft chain (4a), graph chain with conditional nodes (4b). −0.6 … −1.2.
 - [ ] D.S.W2 MTP-layer experts resident in VRAM (Strata parity). −0.2 … −0.5.
