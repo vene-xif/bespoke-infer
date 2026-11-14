@@ -408,6 +408,7 @@ head + sampling +0.8, GDN / router / norms +1.3. Owner: do these three in sequen
   ~21 ms per round at ~1.2 drafts, ~24–27 at ~1.8–2.4, ~35 at ~3.8; ours ~30 at ~1.8 → +4–6 ms (≈ +20 %) per round at
   equal drafts; acceptance close (ours 0.70–0.87, Strata 0.69–0.96). The gap is the fixed per-round cost. Next: node-level
   nsys of dec8k / dec32k on both at today's defaults (sim/b11.sh, prof/{bespoke,strata}-d7-1114) → new per-phase table.
+
 ### Q · q8 KV cache, 256k context, n-gram packing, quant KL (owner, 2026-11-14)
 
 Owner: KV cache fp16 → q8, context 512k → 256k, YaRN off at 256k (native 262,144; owner chose), Strata's parity
