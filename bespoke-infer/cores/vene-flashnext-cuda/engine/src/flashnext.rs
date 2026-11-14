@@ -1879,7 +1879,8 @@ impl<'a> Engine<'a> {
             b_rot_in: f("batch_rot_in")?,
             v11: std::env::var("BESPOKE_GEMV").is_err(),
             rot_in_xb: f("rot_in_xb")?,
-            gemv11: f("batch_gemv11")?,
+            // Decode gap: the loop-overhead-cut body (bit-identical; BESPOKE_GEMV12=0: the original).
+            gemv11: f(if std::env::var("BESPOKE_GEMV12").as_deref() == Ok("0") { "batch_gemv11" } else { "batch_gemv12" })?,
             gemv11o: f("batch_gemv11o")?,
             moe_mid: f("moe_mid")?,
             argmax_prob: f("argmax_prob")?,

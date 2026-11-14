@@ -3675,6 +3675,114 @@ __device__ __forceinline__ void gemv11_body(const Exl3Desc& d, const uint2* __re
     }
 }
 
+// gemv11_body with the loop overhead cut (decode gap: the expert GEMVs are issue-bound, ncu L-108; SASS showed ~190
+// instructions per k-tile per lane, ~55 of them decode + mma): a statically indexed prefetch ring (no register
+// rotation), running pointers advanced by a constant stride (no per-tile 64-bit address arithmetic), warp-uniform
+// tail predicates (no divergence blocks), __ldg loads. Same tiles in the same order per warp, same decode and mma:
+// bit-identical to gemv11_body.
+template <int KA, int HALF>
+__device__ __forceinline__ void gemv12_body(const Exl3Desc& d, const uint2* __restrict__ xbj, float (*red)[8][16], int nt,
+                                            int kt0, int kt1, float* __restrict__ part, int j, int T, int splits, int split, int part_stride)
+{
+    const int tiles_n = d.n / 16;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    constexpr int words = HALF ? (2 * KA + 1) * 8 : KA * 16;
+    constexpr int nwords = words >> 1, total = words * 16;
+    const int s_first = end_bit(lane * 8, KA, HALF) - 16 + total;
+    const int w_first = s_first >> 5, st0 = s_first & 31;
+    const int wi0 = w_first % nwords, wi1 = (w_first + 1) % nwords, wi2 = (w_first + 2) % nwords;
+    const int q = lane & 3, g = lane >> 2;
+    const bool has_row = g < T;
+    float c[4] = {0.f, 0.f, 0.f, 0.f};
+    const int kf = kt0 + warp;
+    const int cnt = kf < kt1 ? (kt1 - kf + 3) >> 2 : 0;
+    constexpr int PD = 4;
+    const size_t ws = (size_t) 4 * tiles_n * nwords, xs = (size_t) 4 * T * 4;
+    const uint32_t* tp = (const uint32_t*) d.trellis + ((size_t) kf * tiles_n + nt) * nwords + lane;
+    const uint2* xp = xbj + ((size_t) kf * T + g) * 4 + q;
+    const bool l0 = lane < nwords, l1 = nwords > 32 && lane + 32 < nwords;
+    uint32_t b0[PD], b1[PD];
+    uint2 xv[PD];
+#pragma unroll
+    for (int s = 0; s < PD; ++s)
+    {
+        const bool ok = s < cnt;
+        b0[s] = (ok && l0) ? __ldg(tp) : 0u;
+        b1[s] = (ok && l1) ? __ldg(tp + 32) : 0u;
+        xv[s] = (ok && has_row) ? __ldg(xp) : make_uint2(0u, 0u);
+        tp += ws;
+        xp += xs;
+    }
+    for (int i = 0; i < cnt; i += PD)
+    {
+#pragma unroll
+        for (int s = 0; s < PD; ++s)
+        {
+            if (i + s >= cnt) break;   // warp-uniform
+            const uint32_t w0 = b0[s], w1 = b1[s];
+            const uint2 xc = xv[s];
+            const bool ok = i + s + PD < cnt;
+            b0[s] = (ok && l0) ? __ldg(tp) : 0u;
+            b1[s] = (ok && l1) ? __ldg(tp + 32) : 0u;
+            xv[s] = (ok && has_row) ? __ldg(xp) : make_uint2(0u, 0u);
+            tp += ws;
+            xp += xs;
+            uint32_t A, B, C;
+            if (nwords > 32)
+            {
+                uint32_t a0 = __shfl_sync(0xffffffff, w0, wi0 & 31), a1 = __shfl_sync(0xffffffff, w1, wi0 & 31);
+                uint32_t bb0 = __shfl_sync(0xffffffff, w0, wi1 & 31), bb1 = __shfl_sync(0xffffffff, w1, wi1 & 31);
+                uint32_t c0 = __shfl_sync(0xffffffff, w0, wi2 & 31), c1 = __shfl_sync(0xffffffff, w1, wi2 & 31);
+                A = wi0 >= 32 ? a1 : a0; B = wi1 >= 32 ? bb1 : bb0; C = wi2 >= 32 ? c1 : c0;
+            }
+            else
+            {
+                A = __shfl_sync(0xffffffff, w0, wi0);
+                B = __shfl_sync(0xffffffff, w0, wi1);
+                C = __shfl_sync(0xffffffff, w0, wi2);
+            }
+            uint32_t D = __funnelshift_l(B, A, st0), E = __funnelshift_l(C, B, st0), F = C << st0;
+            half2 d01 = decode_mul1_2(win16<rel_bit(0, KA, HALF)>(D, E, F), win16<rel_bit(1, KA, HALF)>(D, E, F));
+            half2 d23 = decode_mul1_2(win16<rel_bit(2, KA, HALF)>(D, E, F), win16<rel_bit(3, KA, HALF)>(D, E, F));
+            half2 d45 = decode_mul1_2(win16<rel_bit(4, KA, HALF)>(D, E, F), win16<rel_bit(5, KA, HALF)>(D, E, F));
+            half2 d67 = decode_mul1_2(win16<rel_bit(6, KA, HALF)>(D, E, F), win16<rel_bit(7, KA, HALF)>(D, E, F));
+            mma16816(c, h2u(d01), h2u(d45), h2u(d23), h2u(d67), xc.x, xc.y);
+        }
+    }
+    red[warp][2 * q][g] = c[0];
+    red[warp][2 * q + 1][g] = c[1];
+    red[warp][2 * q][g + 8] = c[2];
+    red[warp][2 * q + 1][g + 8] = c[3];
+    __syncthreads();
+    if (threadIdx.x < 16 * T)
+    {
+        int r = threadIdx.x >> 4, cc = threadIdx.x & 15;
+        float s = red[0][r][cc] + red[1][r][cc] + red[2][r][cc] + red[3][r][cc];
+        part[((size_t) (j * T + r) * splits + split) * part_stride + nt * 16 + cc] = s;
+    }
+}
+
+// batch_gemv11 on gemv12_body (default; BESPOKE_GEMV12=0: batch_gemv11). Same arguments and grid.
+extern "C" __global__ void batch_gemv12(const Exl3Desc* __restrict__ desc, const uint32_t* __restrict__ xb,
+                                        float* __restrict__ part, int part_stride, int splits, int phase, int T)
+{
+    __shared__ float red[4][8][16];
+    int j = blockIdx.y, nt = blockIdx.x, split = blockIdx.z;
+    const Exl3Desc d = desc[j];
+    int tiles_n = d.n / 16, tiles_k = d.k / 16;
+    if (nt >= tiles_n || (phase >= 0 && d.phase != phase)) return;
+    int kt0 = tiles_k * split / splits, kt1 = tiles_k * (split + 1) / splits;
+    const uint2* xbj = (const uint2*) xb + (size_t) j * tiles_k * T * 4;
+    switch (d.half_k * 16 + d.ka)
+    {
+#define G12(KA, H) case H * 16 + KA: gemv12_body<KA, H>(d, xbj, red, nt, kt0, kt1, part, j, T, splits, split, part_stride); break;
+        G12(2, 0) G12(3, 0) G12(4, 0) G12(5, 0) G12(6, 0) G12(7, 0) G12(8, 0)
+        G12(1, 1) G12(2, 1) G12(3, 1) G12(4, 1)
+#undef G12
+        default: __trap();
+    }
+}
+
 // grid (n/16, count, splits), 128 threads, no dynamic smem. xb from rot_in_xb (same T, count).
 extern "C" __global__ void batch_gemv11(const Exl3Desc* __restrict__ desc, const uint32_t* __restrict__ xb,
                                         float* __restrict__ part, int part_stride, int splits, int phase, int T)
