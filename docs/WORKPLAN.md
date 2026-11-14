@@ -120,21 +120,21 @@ Design source: plan-so-far sections A, C, D, E.
   calibration-like mix (serves Phases 2 and 3). Drafter usage histogram (skew, hot set size).
 - [-] **2.3 Drafter: never stall** (REJECTED: acceptance drops, cuda LOG L-043) (skip non-resident drafter experts, renormalize), top-k sweep,
   pinning of the drafter's hot set. Oracle: accepted tokens/s over full rounds.
-- [ ] **2.4 Host-free round loop**: device-side draft chain (one sync per round), async cache
+- [-] (superseded by D.S.W1 4a / 4b, 2026-11-14) **2.4 Host-free round loop**: device-side draft chain (one sync per round), async cache
   bookkeeping, GPU-side sampling and acceptance (must compose with 1.3 grammar masks).
-- [ ] **2.5 Draft length**: temperature-calibrated confidence cut, then a cost-aware cut using
+- [-] (superseded by D.S.W3 cost-model window, 2026-11-14) **2.5 Draft length**: temperature-calibrated confidence cut, then a cost-aware cut using
   expected miss cost; then (if needed) a tiny acceptance predictor (inputs: drafter hidden state,
   draft probabilities, position, recent acceptance). Re-test k = 3/4.
 - **Reprioritized 2026-11-08:** decode verify is PCIe-bandwidth-bound (cuda LOG L-029: ~175 misses × 2.36 MB per
   3-row verify keep the link busy; prefetch only moves copies earlier on a saturated link). Prefetch (2.6) and longer
   drafts wait; next is the CPU tier prototype (3.2), which adds a second path for misses (DDR4 in parallel with
   PCIe), as Strata does. 2.4 (host-free loop) follows.
-- [ ] **2.6 Prefetch** (deferred: see above): draft-informed prefetch for verify; same-layer tiny-net expert predictor
+- [-] (superseded: prefetch rejected L-029; post-prefill refill is D.S.W13 A5, policy study W10 M5) **2.6 Prefetch** (deferred: see above): draft-informed prefetch for verify; same-layer tiny-net expert predictor
   (optionally 2–3 layers ahead); router-score-aware eviction; token-ID tables for prefill planning;
   prompt-seeded cache and per-session cache scores (restore with prompt-cache states from 1.2).
-- [ ] **2.7 Prefill gaps**: whatever 0.2 and 2.1 show (n-gram read path, prefill at depth vs
+- [-] (superseded by N.5d, done 2026-11-13) **2.7 Prefill gaps**: whatever 0.2 and 2.1 show (n-gram read path, prefill at depth vs
   Strata, W3 small-batch turns).
-- [ ] **2.8 Re-run W1–W5** against Strata; update STATUS.
+- [-] (merged into D.4) **2.8 Re-run W1–W5** against Strata; update STATUS.
 - [ ] **2.9 Park the MTP head during prefill (owner's tip, 2026-11-08; untried, cheap):** move the MTP draft head's
   weights out of VRAM (to pinned RAM) while a long prefill runs, and bring them back before decode. Reported by
   someone else to give faster prefill: the freed VRAM goes to the chunked expert cache / prefill workspace (cuda
@@ -172,18 +172,18 @@ Goal: our speculative round at or below Strata's cost by copying its methods as 
 gpu-spec-eval, one case per process, interleaved arms, cases sql_code_1025 / wiki2_r3 / r5 / r7 / r9 (1,024-token
 prompts); report verify, drafting and total ms per round, tokens per round, plain ms per token; W1 at milestones.
 Strata's reference: ~23.9 ms per window, ~1.4 drafts per window (gsq log).
-- [~] V.1 Baseline numbers on the protocol (done: 37.3 ms per round, 2.32 tokens, 16.5 ms/token); nsys of Strata's window (pending).
-- [~] V.2 Copy-engine DMA for missed experts (built, opt-in; alone no gain: frees SMs −1.55 ms but lands later +3.8 ms at 23 GB/s; pays only as the PCIe leg of a CPU/DMA split) (Strata #1, DMA half): a host thread reads each layer's routing as soon
+- [x] V.1 Baseline numbers on the protocol (done: 37.3 ms per round, 2.32 tokens, 16.5 ms/token); nsys of Strata's window (done later: prof/strata-1113dec).
+- [-] V.2 (rejected as a default: no gain alone; kept opt-in) Copy-engine DMA for missed experts (built, opt-in; alone no gain: frees SMs −1.55 ms but lands later +3.8 ms at 23 GB/s; pays only as the PCIe leg of a CPU/DMA split) (Strata #1, DMA half): a host thread reads each layer's routing as soon
   as the GPU publishes it (doorbell in mapped memory), issues the misses as cuMemcpyAsync on the copy stream into
   staging slots and a landed flag after them; inside the graph the GPU computes resident experts first and waits on
   the flag before the staged ones. Replaces `moe_stage` (a copy kernel on the SMs).
-- [ ] V.3 Confidence-gated drafting (Strata #2: draft while the MTP is ≥ p, up to 3; Strata 0.70) — re-tuned on V.2.
-- [ ] V.4 Non-blocking cache refills (Strata #4): admissions on the copy stream, a window never waits for them, swaps
+- [x] (done: BESPOKE_SPEC_PMIN 0.70 from the first draft, L-068; window rule refinement is D.S.W3) V.3 Confidence-gated drafting (Strata #2: draft while the MTP is ≥ p, up to 3; Strata 0.70) — re-tuned on V.2.
+- [-] (superseded: staged-only admission L-092, admission by relabelling D.S.W10 M4) V.4 Non-blocking cache refills (Strata #4): admissions on the copy stream, a window never waits for them, swaps
   used N windows later.
-- [ ] V.5 CPU experts: pin the workers to physical cores away from the engine's host / n-gram threads; find the
+- [-] (rejected: CPU expert tier slower on VENE, L-059 / L-060; CPU share accepted as a format no-go by the owner 2026-11-13) V.5 CPU experts: pin the workers to physical cores away from the engine's host / n-gram threads; find the
   in-place slowdown (vs the 91 µs microbenchmark) and the variance (213–1,079 µs per post) with perf / per-phase
   timing; then the CPU share of misses (Strata: 65 %) through the same per-layer plan as V.2.
-- [ ] V.6 Integration, held-out check, W1; document.
+- [-] (closed with Phase V; integration continues in D.S / D.4) V.6 Integration, held-out check, W1; document.
 
 ### Open problems, priority order (owner review, 2026-11-09) — supersedes the 2.1x ordering below
 
@@ -236,19 +236,19 @@ Baseline (code_4097, 512 tokens, k = 2, `BESPOKE_PROF=ev gpu-spec-eval`): plain 
 1.1); DeltaNet mixer 6.1; attention projections 5.0; hyper-connections 3.5; attention core 4.2 (index 1.8, core 1.5,
 QSA 0.9); visible miss wait 2.1; routing / descriptors / setup 2.7; drafter ~1.3 GPU (5.2 ms wall).
 Order (biggest first, each: roofline % before / after, identity check, KL when numerics change):
-- [~] **2.10 Verify expert GEMVs** — analysed (WORKLOG): EXL3 decode is INT-ALU bound (~1 T weights/s burst) and the
+- [x] (done: Phase D GEMV work L-108 – L-110; phase-1 relaunch is D.S.W10 M1) **2.10 Verify expert GEMVs** — analysed (WORKLOG): EXL3 decode is INT-ALU bound (~1 T weights/s burst) and the
   GPU is power-capped at 280 W (sustained −23 %); cost ∝ weights decoded. Remaining: phase-1 relaunch of full grids.
-- [ ] **2.16 Main-stream idle (~9 ms per round):** miss waits 4.2 ms (overlap / CPU tier / prefetch), drafting host
+- [-] (superseded by D.S.W1 host gaps, L-113) **2.16 Main-stream idle (~9 ms per round):** miss waits 4.2 ms (overlap / CPU tier / prefetch), drafting host
   round trips 2.6 ms and round turnaround 1.8 ms (2.4 host-free round; n-gram rows for draft tokens are computed on
   the host — design needed).
 - [-] **2.17 Draft lm_head over a pruned vocabulary** — REJECTED, neutral (L-054). (2 × 628 µs per round → ~1.1 ms saved; acceptance check).
-- [ ] **2.11 Dense projections** (DeltaNet + attention, 11.1 ms incl. recurrence): roofline per projection; multi-row
+- [-] (superseded: per-shape GEMVs L-110, same-input projections D.S.W11 G2) **2.11 Dense projections** (DeltaNet + attention, 11.1 ms incl. recurrence): roofline per projection; multi-row
   EXL3 GEMV efficiency at t = 3.
-- [ ] **2.12 Hyper-connections** (3.5 ms): f16 bytes per round vs time; fusion.
-- [ ] **2.13 Attention core at depth** (4.2 ms at 4k; grows with depth).
-- [ ] **2.14 Small-kernel overhead** (routing, descriptors, setup, 2.7 ms): fuse / graph.
-- [ ] **2.15 Drafter wall time** (5.2 ms wall vs ~1.3 GPU: host sync between MTP calls).
-- [ ] **2.18 Prefill rotations** (105 µs of ~590 µs kernel time per token at 4k): fuse expert (and dense) Hadamard
+- [-] (superseded: HC now cheaper than Strata's; rows kernels D.S.W0e) **2.12 Hyper-connections** (3.5 ms): f16 bytes per round vs time; fusion.
+- [-] (superseded by D.S.W13) **2.13 Attention core at depth** (4.2 ms at 4k; grows with depth).
+- [-] (superseded by D.S.W10 / W12) **2.14 Small-kernel overhead** (routing, descriptors, setup, 2.7 ms): fuse / graph.
+- [-] (superseded by D.S.W1 / W2) **2.15 Drafter wall time** (5.2 ms wall vs ~1.3 GPU: host sync between MTP calls).
+- [-] (duplicate of the done 2.18 entry below, L-048) **2.18 Prefill rotations** (105 µs of ~590 µs kernel time per token at 4k): fuse expert (and dense) Hadamard
   input / output rotations into the EXL3 GEMMs; then the streaming-stall share at 16k.
 - [x] **2.19 Prefill attention kernel** — done (L-052, prefill −8 % at 8k).** Was: `attn_rows3` = one block per (query, KV head):
   no K / V reuse across queries (~400 GB of traffic per 8k prefill) and P·V on CUDA cores; 104 µs/token at 8k
@@ -286,7 +286,7 @@ identity or unchanged KL, confirmed on held-out cases and full W1–W5 (no overf
   points: decode shallow (W1 prompt), decode deep (W5 32k), prefill 8k, prefill 32k+, cached follow-up turn (W3).
   Phase buckets: dense GEMV/GEMM, routed experts, attention/QSA, GDN, hyper-connections, head, sampling, MTP drafting,
   expert copies / cache swaps, host gaps (GPU idle). Per token and per round; % of bandwidth for weight kernels.
-- [ ] **N.3 Gap loop** — order from N.2 (decode first, largest first):
+- [x] (worked through 2026-11-12/13: N.3c lookup exists opt-in → D.S.W4, N.3e / N.3g done, N.3a → D.S.W2, N.3b / N.3d / N.3f → N.5 and D.S) **N.3 Gap loop** — order from N.2 (decode first, largest first):
   - N.3a **Drafter fully resident** (Strata: dedicated 868 MiB draft layer, 0.6 ms per draft step, 2.1 ms per round;
     ours ~5.6 ms per round, draft experts compete in the shared cache, L-043 reopen condition): `BESPOKE_MTP_PIN=1`.
   - N.3b **Miss path**: our SM copy kernel `moe_stage` is 21 % of decode kernel time; Strata sends ~75 % of misses to
@@ -308,7 +308,7 @@ identity or unchanged KL, confirmed on held-out cases and full W1–W5 (no overf
   - Original N.3 text: Largest gap first: Strata-does / we-do table from source → change → A/B → re-profile. Includes
   revisiting DMA staging (V.2) on 3.18 (smaller experts, higher hit rate) with a method-parity check against Strata's
   copy-engine path, and re-checking the CPU-expert path's parity (L-060) before relying on its rejection.
-- [ ] **N.5 Remaining non-format gaps, biggest measured first** (owner, 2026-11-13: CPU expert share accepted as a
+- [~] (N.5a → D.S.W10, N.5b → D.S.W13, N.5c → D.S.W1 / W2, N.5d done, N.5e rejected L-111 / rotations stay separate, N.5g done as pk12; open: N.5f) **N.5 Remaining non-format gaps, biggest measured first** (owner, 2026-11-13: CPU expert share accepted as a
   format no-go; everything else to Strata parity):
   - N.5a **Miss path without the CPU share** (~25 % of decode by the STAGE_SKIP bound): per-round counters (staged
     misses, staging overflow, admissions D2D / H2D, copy throughput); admission cost and churn (BESPOKE_ADMIT);
@@ -324,7 +324,7 @@ identity or unchanged KL, confirmed on held-out cases and full W1–W5 (no overf
   - N.5f Decode-then-f16-GEMM prefill path for the dense EXL3 projections (decode once per micro-batch, pure f16
     GEMM on the unlocked tensor cores; WORKLOG "Idea intake · lossless BF16 packing").
   - N.5g Entropy scan of the bf16 n-gram table; lossless 12-bit packing only if it pays (page-cache fit, not PCIe).
-- [ ] **N.4 Confirm** W1–W5 + depth sweep vs Strata, interleaved, after each landed group of changes; stop at parity on
+- [-] (merged into D.4) **N.4 Confirm** W1–W5 + depth sweep vs Strata, interleaved, after each landed group of changes; stop at parity on
   every row.
 
 ## Phase K: KV streaming (owner, 2026-11-13; cuda LOG L-101 / L-102)
@@ -393,7 +393,7 @@ head + sampling +0.8, GDN / router / norms +1.3. Owner: do these three in sequen
   rotation fusion stays rejected, L-017: every block would redo it). Gate: fingerprints identical; ms per round.
 - [-] D.2 (rejected, L-107: slower; premise was the categorization bug; rework planned as D.S.W0e) Hyper-connection row kernels near bandwidth (hc_up_mix_rows / hc_down_inj_rows run ~16 µs for ~7 µs of
   weights) + fused neighbours. Gate: identical outputs (or KL equal if the order must change).
-- [ ] D.3 Fewer launches + concurrency: fuse norms / routing glue / GDN conv+step; draft head on a side stream.
+- [-] (superseded by D.S.W10 – W12, 2026-11-14) D.3 Fewer launches + concurrency: fuse norms / routing glue / GDN conv+step; draft head on a side stream.
 - [ ] D.4 Decode test: harness `sim/kd.sh` (greedy, fingerprints, ms per round) + W1 / W2 through the shell vs Strata.
 
 ### Q · q8 KV cache, 256k context, n-gram packing, quant KL (owner, 2026-11-14)
@@ -443,7 +443,7 @@ drops. Biggest win first (expected ms per output token at 8k; all exact):
     offset → planes S (sign + 7-bit mantissa) / L+H (offset) / B (base per 32), decoded in `load_w8` (all decode HC
     paths use it), prefill > 8 rows decodes to an f16 scratch. Bit-identical by construction. Expected −0.3 … −0.5 ms
     per round, −230 MB VRAM. Design, measured stats and code sketch: docs/quant-study/03-hc-weight-packing.md.
-  - [ ] W0d **Router + PLE projections + small GDN gates in the W0c format**: `mlp.gate` (126 MB per forward + MTP),
+  - [x] (shipped with W0c in 6e667ef, gated with it in L-115: exact, opt-in BESPOKE_HC_PACK=1) W0d **Router + PLE projections + small GDN gates in the W0c format**: `mlp.gate` (126 MB per forward + MTP),
     `ple.key_proj` / `value_proj` (65 MB), `linear_attn.in_proj_a/b` (18 MB), `shared_expert_gate` — all verified
     bf16-exact with 5-bit group spread; the W0c packer and `load_w8` decode cover them (check each consumer kernel
     loads through `load_w8`, else add the branch / decode-to-scratch there). ≈ −17 % of ~0.21 GB per forward.
@@ -456,13 +456,13 @@ drops. Biggest win first (expected ms per output token at 8k; all exact):
     one kernel family for 1..T rows); gate on GPU: spec == plain identity, fingerprints, KL, ms per round (−0.5 … −0.7
     expected), then default on. Next: Strata-style verify without state writes + one multi-layer commit kernel
     (drops the in-graph snapshot and the restore copies).
-- [ ] D.S.W1 Cut the per-round fixed cost: host-gap measurement (BESPOKE_HOST_TIME), greedy drafts for sampled
+- [~] (done 2026-11-14: host-gap measurement and parallel n-gram rows, deferred cache update, greedy-draft option, lean draft host path — L-113; open: 4b graph chain) D.S.W1 Cut the per-round fixed cost: host-gap measurement (BESPOKE_HOST_TIME), greedy drafts for sampled
   requests, lean draft chain (4a), graph chain with conditional nodes (4b). −0.6 … −1.2.
 - [ ] D.S.W2 MTP-layer experts resident in VRAM (Strata parity). −0.2 … −0.5.
 - [ ] D.S.W3 Cost-model window rule (cumulative Π p ≥ (c_row + c_draft) / ms per token), after a calibration check.
   −0.3 … −0.8.
 - [ ] D.S.W4 Prompt-lookup on (Strata parity) — A/B on W1–W5.
-- [ ] D.S.W5 Cheaper rollback (restore less / per-row GDN state ring). −0.3 … −0.5.
+- [-] (superseded by D.S.W11 G1) D.S.W5 Cheaper rollback (restore less / per-row GDN state ring). −0.3 … −0.5.
 - [ ] D.S.W6 32k draft head (FR-Spec / VocabTrim). ≈ −0.15.
 - [ ] D.S.W7–W9 Drafter-only expert top-k; fused head GEMV + argmax / priority stream; MTP fine-tune (later).
 Engine review (secondary session, 2026-11-14; sketches, evidence and research in docs/engine-review/, research notes

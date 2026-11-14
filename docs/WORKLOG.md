@@ -1416,3 +1416,10 @@ Entry template:
 - VENE: `strata-bespoke-flashnext.json` (+ its log) from the Strata repo and the `bespoke-test` Control profile (+ its
   `.ops` runs) from `~/.config/strata/profiles` moved to `/mnt/barbara/bespoke/scratch/strata-bridge-removed-1114/`.
 - Docs: WORKPLAN 1.5 marked removed, P.1 no longer mentions it; MVP / STATUS / HANDOFF updated.
+
+## WORKPLAN cleanup (owner: work the plan in sequence, close finished items) · 2026-11-14
+- Closed 24 stale boxes with pointers: Phase 2 (2.4–2.8, 2.10–2.16, duplicate 2.18) → D.S / L-108–L-113; Phase V (V.1
+  done, V.3 done L-068, V.2 / V.4 / V.5 / V.6 rejected or superseded); N.3 worked through, N.4 → D.4, N.5 open only for
+  N.5f; D.3 → D.S.W10–W12; W0d shipped with W0c (L-115); D.S.W1 partly done (L-113); D.S.W5 → W11 G1.
+- Open after cleanup: 54 boxes; the live queue is D.S (W0f → W11 G1 → W10 M1 → M4 → G2 → M3 → X1 → M2 → G3, W13 in
+  parallel), then D.4, then Phase 3 / S / C / P.
