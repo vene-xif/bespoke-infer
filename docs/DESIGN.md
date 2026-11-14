@@ -17,7 +17,7 @@ The thing being built is the **factory**: the oracles, search loops, ledger and 
 
 **Concurrency is in scope**, at modest levels: subagents, and parallel eval runs during tuning. Large-scale serving is not.
 
-**Concurrency is decided at tuning time, per bundle (2026-11-06).** The aspiration ("holy grail") is one main agent at full context (262k; 512k on `vene`) plus ~4 concurrent subagents. It is a *potential* target, not a requirement. Tuning measures the feasible mixes (main context × subagent count × subagent context × per-stream t/s) and pins the chosen operating point in the bundle.
+**Concurrency is decided at tuning time, per bundle (2026-11-06).** The aspiration ("holy grail") is one main agent at full context (262k; 512k on `vene`) plus ~4 concurrent subagents. (`vene`: 256k native since 2026-11-14, see §1.2.) It is a *potential* target, not a requirement. Tuning measures the feasible mixes (main context × subagent count × subagent context × per-stream t/s) and pins the chosen operating point in the bundle.
 
 Rough budget for Sage (10 attention layers × 2 KV heads × 256 dims; 30 Gated DeltaNet layers):
 - KV per token: 20 KiB f16, 10.6 KiB q8_0, 8.1 KiB KVarN-6. Main agent at 262k: 2.85 GB q8_0, 2.18 GB KVarN-6. Four subagents at 32k each: 1.4 / 1.1 GB.
@@ -58,7 +58,10 @@ Target OS: **Linux only.**
 
 We make our own quants only if a genuinely strong technique requires it and needs little compute.
 
-**Context length (decided 2026-11-06):** every resident targets its trained context, **262,144 tokens**. The exception is Flash Next on `vene`, which targets **524,288** via **YaRN, factor 2**. That's what `vene` runs today: Strata with `--rope-scaling yarn --rope-scale 2 --max-context 524288`, model file `Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S`, fp16 KV with `--kv-resident 32768` (KV streaming), MTP with 4 drafts. Consequences:
+**Context length (decided 2026-11-06):** every resident targets its trained context, **262,144 tokens**. The exception is Flash Next on `vene`, which targets **524,288** via **YaRN, factor 2**. That's what `vene` runs today: Strata with `--rope-scaling yarn --rope-scale 2 --max-context 524288`, model file `Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S`, fp16 KV with `--kv-resident 32768` (KV streaming), MTP with 4 drafts. **Changed 2026-11-14 (owner):** Flash Next on `vene` targets **262,144 with native RoPE and 8-bit KV**
+(ours: Strata's kv_q8 format; Strata `--kv int8 --max-context 262144`), on both engines; YaRN ×2 to 524,288 stays an
+option (`BESPOKE_ROPE_SCALING=yarn`, it costs short-context KL), DCA / LongRoPE2 are stretch items (WORKPLAN K.8 / K.9).
+The consequences below apply only if 512k returns. Consequences:
 - The RoPE scaling method and factor are part of the bundle.
 - Quality gates for `vene` need rows beyond 262k, generated with the same YaRN settings, because no published reference goes there.
 - The oracle's long rows cover 32k / 128k / 262k everywhere, plus 512k on `vene`.
@@ -565,7 +568,7 @@ Interchangeable logic covering what goes *into* the messages:
    - `bespoke eval <bundle>`: run the oracle (numerical KL, speed workloads W1–W5, determinism checks) and record results in the manifest.
    - `bespoke serve <bundle>`: start the OpenAI-compatible server from the bundle. Specialist code and parameters are meant to come out of the factory's loop, not be hand-maintained (principle 2).
 
-**First bundle (decided 2026-11-06): `vene` + Qwen 3.8 Flash Next**, 512k context taken on faith for now. Not yet validated by our own references beyond 4k.
+**First bundle (decided 2026-11-06): `vene` + Qwen 3.8 Flash Next**, 512k context taken on faith for now (256k native since 2026-11-14). Not yet validated by our own references beyond 4k.
 
 What that bundle starts from:
 - **No prior art of our own:** all JunkInfer kernels are Vulkan, and `vene` is CUDA. Flash Next's QSA (trained sparse attention with an indexer), its 512 routed experts and its 48-layer hybrid stack are new architecture work.

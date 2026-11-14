@@ -73,8 +73,9 @@ Tests: `tools/serve_matrix.py` (32-check API matrix, run through the shell), `to
 `contextWindow 262144`); run Pi with `< /dev/null` from scripts.
 
 Known gaps on VENE (none block the MVP's clients):
-- The Strata bridge doesn't get the shell config's engine env (KV streaming, draft head, admit-staged) and reports
-  `kv=fp16` in its handshake; its max context comes from the Strata JSON.
+- The Strata bridge doesn't get the shell config's engine env (KV streaming, draft head, admit-staged; q8 KV is the
+  engine default, so it applies, and the handshake reports `kv=int8` since 2026-11-14); its max context comes from the
+  Strata JSON.
 - `/health` shows no load stage / progress during the multi-minute load (the core ignores the progress callback).
 - `/metrics` `extra` is empty: expert hit rate and KV-streaming counters reach only the core log, not the UI.
 - Chat-completions `logprobs` / `top_logprobs` not supported (only `n_probs` on `/completion`); `n > 1` not supported.

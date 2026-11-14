@@ -944,7 +944,7 @@ fn pack13(src: &[u16], wtype: i32, out: usize, inp: usize) -> Option<Vec<u16>> {
 }
 
 /// q8 KV cache (WORKPLAN Q.2, Strata's kv_q8 format): default on; BESPOKE_KV_Q8=0: fp16 K / V.
-pub(crate) fn kv_q8() -> bool {
+pub fn kv_q8() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("BESPOKE_KV_Q8").as_deref() != Ok("0"))
 }

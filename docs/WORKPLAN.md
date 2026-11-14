@@ -43,8 +43,8 @@ step by step), then the files listed under "Context".
 - MVP: Bespoke serves the model completely (Pi, coding agents, Strata's app with full parity).
 - Speed: beat Strata by ≥ 20 % on every W1–W5 measure at equal or better KL (Strata W1: ~89 t/s
   decode, ~1,260 t/s prefill; ~2,000 t/s prefill at depth per the owner).
-- Keep fp16 KV and the current quant for the apples-to-apples comparison until the +20 % target is
-  met (KV quant is Phase 4).
+- Comparison config (owner, 2026-11-14): both engines at 256k native RoPE with 8-bit KV (ours q8 = Strata's kv_q8
+  format, Strata `--kv int8`); the earlier "keep fp16 KV until +20 %" rule is superseded (WORKPLAN Q).
 
 ---
 
@@ -358,9 +358,9 @@ kernels run unchanged. Bit-identical to the resident engine by construction (sam
   3 GiB at 512k today). Gate: bit-identical.
 - [x] K.5 (done, L-104: 512k → 15.3 GiB of experts) VRAM accounting: streamed layers allocate slots only; the expert cache gets the rest. Measure expert cache
   at 64k / 256k / 512k vs L-101.
-- [ ] K.6 RoPE at 512k: Strata runs `--rope-scaling yarn --rope-scale 2` (native max 262,144). Ours has no YaRN —
-  ask the owner before changing numerics.
-- [ ] K.7 Re-baseline parity at matched context (512k).
+- [x] K.6 RoPE at 512k (done 2026-11-13, L-105): YaRN ×2 implemented Strata-exact (`BESPOKE_ROPE_SCALING=yarn`); on at
+  512k by owner choice, off since 2026-11-14 (256k native, WORKPLAN Q).
+- [-] K.7 Re-baseline parity at matched context (512k) — superseded: context is 256k since 2026-11-14; D.4 recompares there.
 - [ ] K.8 (stretch) **Dual Chunk Attention** (Qwen2.5-1M's method, ChunkLlama arXiv 2402.17463 / Qwen2.5-1M report
   2501.15383): training-free, exact below the native 262k (no short-text cost, unlike static YaRN), compatible with
   our rotated-key cache; needs the attention and QSA indexer to score far keys against a differently rotated query
@@ -377,15 +377,19 @@ summary (per layer hit rate, misses per step, MB copied, overflow) plus host-cop
 
 ## Phase D: decode gap at matched 512k context (owner, 2026-11-13)
 
+Corrections since (2026-11-14): the GEMV split below was wrong (round_cmp filed Strata's gr_* HC kernels as experts):
+GEMV is +4.0 ms (15.7 vs 11.75) and our HC is cheaper than Strata's (3.05 vs 3.77 + 0.45 glue); rounds are not the same
+(Strata 275 vs ours 212 for 512 tokens, D.S intro). Context is now 256k (WORKPLAN Q).
+
 Measured (prof/{bespoke,strata}-1113dec, node trace, per verify round at 8k): same rounds for the same text (0.60
 accepted drafts per output token both); ours 36.3 ms vs Strata 23.8 ms per round. GEMV work at parity (15.7 vs 15.1
 ms); the gap is ~2,085 serial kernels per round (Strata ~1,200 on its main stream + concurrent side streams), their
 gaps, and extra small-kernel work: EXL3 rotations +2.0 ms, hyper-connection rows +2.2, attention + QSA +1.2, draft
 head + sampling +0.8, GDN / router / norms +1.3. Owner: do these three in sequence, then show new decode numbers.
 
-- [ ] D.1 Rotations: output rotation fused into the v11 GEMV (last block per 128-output chunk; bit-identical; input
+- [-] D.1 (rejected, L-106: bit-identical, 2–3 % slower per round; opt-in BESPOKE_GEMV_OUT=1) Rotations: output rotation fused into the v11 GEMV (last block per 128-output chunk; bit-identical; input
   rotation fusion stays rejected, L-017: every block would redo it). Gate: fingerprints identical; ms per round.
-- [ ] D.2 Hyper-connection row kernels near bandwidth (hc_up_mix_rows / hc_down_inj_rows run ~16 µs for ~7 µs of
+- [-] D.2 (rejected, L-107: slower; premise was the categorization bug; rework planned as D.S.W0e) Hyper-connection row kernels near bandwidth (hc_up_mix_rows / hc_down_inj_rows run ~16 µs for ~7 µs of
   weights) + fused neighbours. Gate: identical outputs (or KL equal if the order must change).
 - [ ] D.3 Fewer launches + concurrency: fuse norms / routing glue / GDN conv+step; draft head on a side stream.
 - [ ] D.4 Decode test: harness `sim/kd.sh` (greedy, fingerprints, ms per round) + W1 / W2 through the shell vs Strata.
@@ -423,7 +427,7 @@ drops. Biggest win first (expected ms per output token at 8k; all exact):
 
 - [ ] **D.S.W0 Quick wins — do next (both exact, low effort; details docs/quant-study/02-ngram-table-packing.md):**
   - [x] W0a **done 2026-11-14: verify 1M rows bit-exact, kd fingerprints identical, ms/round and warm prefill within noise;
-    configs + tools + kd.sh read /mnt/barbara/bespoke/models/flash-next-ngram-pk12 (77 GB vs 102).** N-gram (PLE) table packed losslessly (pk12): format, packer (`crates/model/src/bin/ngram_pack.rs`)
+    configs + tools + kd.sh read /mnt/barbara/bespoke/models/flash-next-ngram-pk12 (78 GB vs 102).** N-gram (PLE) table packed losslessly (pk12): format, packer (`crates/model/src/bin/ngram_pack.rs`)
     and reader (`crates/model/src/ngram_pack.rs`) written and tested (2M real rows bit-exact, 76.2 % size → 102 →
     ~78 GB). To do: wire `PackedTable` into `NgramTable` (row / rows / prefetch / warm), run the full pass in a quiet
     window (no benchmark: it competes for the NVMe), gate on identical rows + fingerprints + sampled ms per token.

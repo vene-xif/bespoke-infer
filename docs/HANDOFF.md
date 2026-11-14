@@ -23,7 +23,7 @@ engine) by ≥ 20 % on every workload W1–W5 at equal or better KL**, with qual
 | `docs/MVP.md` | MVP serving scope, client audit (Pi, Strata app), compatibility table |
 | `docs/research/2026-11-08-plan-so-far.md` | design decisions pinned with the owner (prefetch, drafter, quant kit, tiers, calibration) |
 | `docs/research/2026-11-07-quant-prefetch-kv-roundup.md` | literature research behind those decisions |
-| `bespoke-infer/*/LOG.md` | technical L-numbered entries per module: VENE engine `cores/vene-flashnext-cuda/engine/LOG.md` (L-001..L-056), `sdk/serve/LOG.md` (L-001..L-010), `crates/cpu`, `crates/quant`, `shell/` |
+| `bespoke-infer/*/LOG.md` | technical L-numbered entries per module: VENE engine `cores/vene-flashnext-cuda/engine/LOG.md` (L-001..L-115), `sdk/serve/LOG.md` (L-001..L-010), `crates/{cpu,exl3,model,oracle,quant,vulkan}/LOG.md` |
 
 ## 3. Owner's rules (must follow)
 
@@ -33,7 +33,7 @@ engine) by ≥ 20 % on every workload W1–W5 at equal or better KL**, with qual
 - VENE: never two bespoke GPU engine processes at once (each pins ~51 GB); no sudo-wrapped engine runs; never put
   the sudo password anywhere; don't change mounts/system config; may stop strata.service / llama-swap / ollama; don't
   bulk-delete shared /tmp. Scratch: `/mnt/chonker/bespoke-data/scratch/` (ntfs-3g, slow) and `/mnt/barbara/bespoke/`
-  (native btrfs NVMe, fast, 2.8 TB free).
+  (native btrfs NVMe, fast, ~1.3 TB free on 2026-11-14).
 - **Never `pkill -f` / `pgrep -f` / raw `/proc` loops with a pattern that appears in your own command line** (it has
   killed the agent's own shell three times). Use `scratch/kill_matching.sh GLOB` on VENE (skips itself and its
   caller), or script files on cherry.
@@ -59,13 +59,13 @@ engine) by ≥ 20 % on every workload W1–W5 at equal or better KL**, with qual
   -p bespoke-shell` (and `-p bespoke` for eval). On cherry: `BESPOKE_SKIP_NVCC=1 cargo check -p vene-flashnext-cuda`
   type-checks CUDA code without nvcc; `cargo test -p bespoke-sdk-serve`, `-p bespoke-cpu` work locally.
 - Serve on VENE: `bespoke-infer/tools/vene-shell.sh start|stop|status` — builds, starts the shell on :8095 (config
-  `bespoke-infer/configs/shell-vene.toml`: core `qwen3.8-flash-next` on 127.0.0.1:8096, ctx 65536, `BESPOKE_MTP=1`,
-  prompt-cache spill `/mnt/barbara/bespoke/pcache`; engine env knobs go in the config's `env`) and loads the core
+  `bespoke-infer/configs/shell-vene.toml`: core `qwen3.8-flash-next` on 127.0.0.1:8096, ctx 262144 (native RoPE, q8 KV,
+  KV streaming), `BESPOKE_MTP=1`, prompt-cache spill `/mnt/barbara/bespoke/pcache-q8`; engine env knobs go in the config's `env`) and loads the core
   (~1 min). Logs: `/mnt/barbara/bespoke/shell-logs/` (`shell.log`, `core-qwen3.8-flash-next.log`, `requests.jsonl`).
   `scratch/veneserve2.sh` is retired (forwards to vene-shell.sh).
 - Data on VENE: EXL3 quant `/mnt/barbara/bespoke/models/Qwen3.8-Flash-Next-exl3-3.18bpw_h6_ng8` (working quant since
   2026-11-11; the previous `...-3.68bpw_h6_ng8` is beside it, shell config `configs/shell-vene-368.toml`); n-gram table
-  `.../flash-next-ngram-pk12` (lossless pk12, 77 GB; the bf16 original `.../flash-next-ngram-bf16` stays as reference); BF16 checkpoint `.../Qwen3.8-Flash-Next-bf16` (336 GB); KL references
+  `.../flash-next-ngram-pk12` (lossless pk12, 78 GB / 73 GiB; the bf16 original `.../flash-next-ngram-bf16` stays as reference); BF16 checkpoint `.../Qwen3.8-Flash-Next-bf16` (336 GB); KL references
   `/mnt/chonker/bespoke-data/refs/flash-next/` (reference logits, corpus, vocab); calibration text
   `scratch/calib-v0.txt`; statistics `/mnt/barbara/bespoke/stats/calib-v0` (diag) and `calib-v0h` (+ pooled
   per-layer Hessians); CPU-tier encodings `/mnt/barbara/bespoke/cpu-tier/v0` (RTN 40 %), `v1` (RTN 60 %), `v0g` (GPTQ,
@@ -77,6 +77,9 @@ engine) by ≥ 20 % on every workload W1–W5 at equal or better KL**, with qual
   --candidate DIR --inputs refs/flash-next/corpus/all-cases.json --vocab refs/flash-next/vocab.json`.
 - Strata baseline: official-model config `cd /mnt/chonker/projects/strata && .venv/bin/python -m serve.server
   --engine strata --config strata-gsq-iq3s-512k-plebf16-kvfp16-cc40.json --port 8642 --no-api-key` (~1.5–3 min to load; one cold start through ntfs-3g once took ~13 min).
+  That is the owner's own 512k / fp16 server config; parity and profiling runs use the wrapper configs
+  `/mnt/barbara/bespoke/parity/wrap/strata-nsys.json`, `strata-nsys-node.json`, `strata-vprof.json`, at `--kv int8
+  --max-context 262144` without rope scaling since 2026-11-14 (`.bak-1114` = the previous 512k versions).
 
 - **Launching any server (generic):** `bespoke-infer/tools/bespoke-serve.sh <config>` with plain `KEY=value` configs in
   `bespoke-infer/configs/` (env vars override the file). Generic settings: `BESPOKE_ENGINE` (vulkan|cuda),
@@ -100,16 +103,17 @@ engine) by ≥ 20 % on every workload W1–W5 at equal or better KL**, with qual
 - Serving config: 256k ctx, native RoPE, q8 KV with KV streaming (32k cells resident per attention layer, full KV in
   pinned RAM), MTP k=4 with confidence cut 0.70, n-gram table pk12.
 - Prefill at depth ≈ Strata (ahead at 32k, ~0.95× at 64k). Sampled decode through the shell (sim/ks.sh, 3.18):
-  8k ≈ 12.7–13.1 ms/token, 32k ≈ 14.5–14.8 (Strata 12.8 at 8k measured at the old 512k/fp16 config — recompare).
+  8k 13.1–13.8 ms/token, 32k 14.0–14.8 (pk12, warm runs; Strata 12.8 at 8k measured at the old 512k/fp16 config —
+  recompare).
   Greedy kd.sh: ~40 ms per verify round (8k and 32k).
-- Decode gap analysis: WORKPLAN Phase D / D.S (per-round fixed cost of ~2,000 small serial kernels, not GEMV bandwidth).
+- Decode gap analysis: WORKPLAN Phase D / D.S (per-round fixed cost: ~2,340 kernels and ~550 D2D copies per round, not GEMV bandwidth).
 - KL vs BF16, all 21 cases (decode / prefill): 3.18 0.166 / 0.158, 3.68 0.088 / 0.086, 5.05 0.052 / 0.051.
 
 ## 6. What I'm doing right now, and why
 
 **Owner, 2026-11-14 evening: book-keeping only; do not touch VENE's GPU until the owner says otherwise.**
 Done today: dense packing gated → opt-in (L-115); n-gram pk12 adopted (W0a / Q.3); Q.4 KL for 3.18 / 3.68 / 5.05 on
-all 21 cases and the 3.68 decode test (numbers in STATUS "Now"); shell-vene-368.toml regenerated; secondary session's
+all 21 cases and the 3.68 decode test (numbers in STATUS "Latest numbers"); shell-vene-368.toml regenerated; secondary session's
 engine reviews (docs/engine-review/01–04, WORKPLAN D.S.W10–W13) committed; W11 G1 started (9eb12c6, opt-in, WIP).
 
 ## 7. Concrete next plans (in order, once the GPU is released)
@@ -132,6 +136,7 @@ engine reviews (docs/engine-review/01–04, WORKPLAN D.S.W10–W13) committed; W
 - **VENE:** GPU on hold (owner); nothing running; shell/core stopped; Strata inactive; llama-swap idle (no GPU memory).
   Untracked, not ours: `bespoke-infer/configs/shell-vene-a8.toml`, `docs/bw1-p1.jsonl`, `target-ab/`;
   `scratch/harness-untracked-1114/` holds the pre-commit copies of the harness docs (identical to 764eb71).
+  Installed binaries predate HEAD (built ~06:05; 9eb12c6's CUDA never compiled): rebuild before the next GPU run.
 - Scripts: `/mnt/barbara/bespoke/sim/` (kd.sh greedy fingerprints + ms/round, arms may set `NGRAM=dir`; ks.sh sampled
   through the shell; q4.sh KL all cases; q8g.sh q8 gates).
 - **cherry:** nothing running.

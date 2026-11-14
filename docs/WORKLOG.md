@@ -1390,3 +1390,20 @@ Entry template:
 - Q.4 results (later): 5.05 KL decode 0.0521 / prefill 0.0507 (top-1 0.943). 3.68 decode test (sim/q368d-1114.log):
   greedy spec 8k 64.2 vs 3.18 68.5 t/s, 32k 61.5 vs 68.3; sampled through the shell 8k 15.3 vs 13.6 ms/token, 32k
   15.8–16.8 vs 14.0–14.2 → 3.68 costs ≈ 11–15 % decode for −47 % KL. Quant choice for the owner (STATUS).
+
+## Docs audit against sources and result logs (book-keeping; GPU on hold) · 2026-11-14
+- Checked every number in STATUS / HANDOFF / MVP / new WORKPLAN items against the result files on VENE (read only:
+  sim/q4-1114.log, q4-505-1114.log, q368d-1114.log, kd-pack-1114b.log, ngram-verify-1114.log, kd/*, prof/bespoke-1114dec)
+  and the code (env defaults, toggles, routes). Confirmed: all KL numbers (21 cases, 32,359 positions), pack gate
+  (fingerprints, +124 slots, 1460 → 1209 MiB), pk12 verify (1,000,002 rows, 0 differ), greedy 68.5 / 68.3 t/s,
+  per-round counts (2,339 kernels, 547 D2D copies, 92 admission copies = 0.72 ms, 38 × 3 MiB state copies), Strata
+  `--mtp-window` 32,768, L-114 / L-115 toggles opt-in in code, MVP features (routes, 16,384-token in-prompt checkpoints).
+- Corrected: sampled decode ranges (8k 13.1–13.8, 32k 14.0–14.8 ms per token, pk12 warm); 3.68 decode cost stated per
+  metric (greedy −6 / −10 % t/s, sampled +11…+18 % ms per token — "−11…−15 %" mixed them); 5.05 0.65–0.75× was measured
+  at the old config; prefill row labelled with its old config; "~2,000 kernels" → ~2,340 kernels + ~550 copies; gap
+  to Strata ~2–8 %; W11 G1 is inert (no prefill.rs wiring) and its CUDA half never compiled (VENE build 06:05 <
+  9eb12c6 11:43); pk12 is 78 GB (73 GiB), not 77; HANDOFF LOG ranges, ctx 262144, pcache-q8, free disk, Strata parity
+  configs; WORKPLAN K.6 [x] (YaRN existed), K.7 / D.1 / D.2 [-], Phase D intro corrections, fp16-KV target line
+  superseded; DESIGN §1.2 records the owner's 256k native / 8-bit KV decision.
+- Code: the Strata bridge handshake reported `kv=fp16` while the engine runs q8 by default → reports `int8` when q8 is
+  on (`kv_q8()` now public); cargo check only.

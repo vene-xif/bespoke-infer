@@ -1576,7 +1576,8 @@ fn strata_engine(model: PathBuf, ngram: PathBuf, ctx: usize) -> Result<()> {
     let info = vec![
         ("engine".to_string(), "bespoke".to_string()),
         ("version".to_string(), env!("CARGO_PKG_VERSION").to_string()),
-        ("kv".to_string(), "fp16".to_string()),
+        // The KV storage the engine actually uses, in Strata's names (`--kv fp16 | int8`; q8 = Strata's kv_q8 format).
+        ("kv".to_string(), if bespoke_cuda::flashnext::kv_q8() { "int8" } else { "fp16" }.to_string()),
         ("spec".to_string(), spec.to_string()),
         ("max_context".to_string(), ctx.to_string()),
     ];
