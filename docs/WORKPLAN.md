@@ -410,7 +410,7 @@ KL test of 3.68 and 5.05, and a decode test of 3.68.
   streaming (all attention layers stream at 256k). Env BESPOKE_KV_Q8 (default on after the gates; 0 = fp16).
   Gates: KL vs BF16 (expect ≈ fp16's), greedy fingerprints plain = speculative, prefill-vs-decode consistency,
   W5 depth runs complete.
-- [ ] Q.3 N-gram packing: D.S.W0a below.
+- [x] Q.3 N-gram packing: D.S.W0a below (done 2026-11-14).
 - [ ] Q.4 KL test (all reference cases, prefill and decode paths) for 3.68 and 5.05 at the new config; decode test
   (greedy kd + sampled ks, 8k / 32k) for 3.68.
 
@@ -422,7 +422,8 @@ round (~24 ms) makes long windows good for us, so Strata's window rule must not 
 drops. Biggest win first (expected ms per output token at 8k; all exact):
 
 - [ ] **D.S.W0 Quick wins — do next (both exact, low effort; details docs/quant-study/02-ngram-table-packing.md):**
-  - [ ] W0a **N-gram (PLE) table packed losslessly (pk12)**: format, packer (`crates/model/src/bin/ngram_pack.rs`)
+  - [x] W0a **done 2026-11-14: verify 1M rows bit-exact, kd fingerprints identical, ms/round and warm prefill within noise;
+    configs + tools + kd.sh read /mnt/barbara/bespoke/models/flash-next-ngram-pk12 (77 GB vs 102).** N-gram (PLE) table packed losslessly (pk12): format, packer (`crates/model/src/bin/ngram_pack.rs`)
     and reader (`crates/model/src/ngram_pack.rs`) written and tested (2M real rows bit-exact, 76.2 % size → 102 →
     ~78 GB). To do: wire `PackedTable` into `NgramTable` (row / rows / prefetch / warm), run the full pass in a quiet
     window (no benchmark: it competes for the NVMe), gate on identical rows + fingerprints + sampled ms per token.
@@ -458,18 +459,51 @@ drops. Biggest win first (expected ms per output token at 8k; all exact):
 - [ ] D.S.W5 Cheaper rollback (restore less / per-row GDN state ring). −0.3 … −0.5.
 - [ ] D.S.W6 32k draft head (FR-Spec / VocabTrim). ≈ −0.15.
 - [ ] D.S.W7–W9 Drafter-only expert top-k; fused head GEMV + argmax / priority stream; MTP fine-tune (later).
-- [ ] D.S.W10 **MoE glue in the verify round** (engine review 01, secondary session, 2026-11-14; sketch and evidence:
-  docs/engine-review/01-moe-glue.md). All exact. Expected −1.3 … −2.1 ms per round (≈ −0.5 … −0.9 per output token).
+Engine review (secondary session, 2026-11-14; sketches, evidence and research in docs/engine-review/, research notes
+`research-2026-11-14.md`). Baseline 39.8–40.5 ms per round at 8k (L-115). All items exact (same per-row arithmetic).
+Order: W0f gate → W11 G1 → W10 M1 → W10 M4 → W11 G2 → W10 M3 → W12 X1 → W10 M2 (after its profile) → W11 G3;
+W10 M1b / M5 conditional. Together ≈ −3.5 … −5 ms per round (≈ −1.4 … −2 ms per output token).
+
+- [ ] D.S.W10 **MoE glue in the verify round** (docs/engine-review/01-moe-glue.md). Expected −1.9 … −2.8 ms per round
+  with M4.
   - [ ] M1 Compacted phase 1: `moe_desc_uniq` stages at most P1_MAX unique misses per layer (BESPOKE_P1_MAX, default 8;
     the rest take the existing zero-copy phase-0 path) and writes a compact slot map; the five phase-1 kernels get
     jmap entry points and launch over 2·P1_MAX tables instead of the full grid (today ~6,500 mostly-exiting blocks per
     rotation). Pre-check: nsys per-kernel `_p1` durations (profiling session). Gate: fingerprints, overflow rate,
     ms per round. −0.8 … −1.2.
   - [ ] M3 Tail: route / desc kernels write `route_all` / `rec_all` directly (−4 D2D nodes per layer); shared-expert
-    gate as row 512 of a packed 513-row router (one launch fewer per layer; prefill keeps today's GEMM shapes via views
-    of the f16 scratch). −0.25 … −0.4.
+    gate as row 512 of a 513-row router (f16 concatenation since L-115; one launch fewer per layer; prefill keeps
+    today's GEMM shapes via row views). −0.25 … −0.4.
+  - [ ] M4 Admission by relabelling: staging slots are cache slots listed in a device `stage_tab`; admitting a staged
+    expert makes its staging slot resident and hands the displaced slot to the staging set — no D2D copy (today 92
+    expert copies, 0.72 ms per round on the main stream). Touches the 9 staging-base users (desc / stage kernels,
+    admission, prefill chunk staging, DmaPump) and chunk release / elastic shrink (move staging indices out first).
+    Gate: fingerprints, hit rate, W5 32k / 64k with chunk borrowing, no Xid. −0.6 … −0.7.
   - [ ] M2 Routing + descriptor build (u_route_desc ~24 µs per layer): per-kernel nsys first; then `route_topk2` folded
     into `moe_desc_uniq` and/or its dependent loads batched. −0.2 … −0.5.
+  - [ ] M1b (conditional, after M1) Graph IF node skips a layer's phase 1 when it staged nothing; microbenchmark the
+    conditional node's cost first; only if M1's residual phase-1 cost is > 0.3 ms per round. −0.1 … −0.3.
+  - [ ] M5 (simulator only, low priority) Cache-policy headroom: re-trace at the current config, Belady floor vs
+    decayed-LFU (W1: 94.4 vs 87.7 %), add DALI- / SeqMoE-style policies to `tools/placement_sim.py`; engine work only if
+    ≥ 2 points of the gap and ≥ 0.5 ms per round predicted.
+- [ ] D.S.W11 **GDN state in the verify round** (docs/engine-review/02-gdn-state.md). Today ≈ 2.0 ms per round of state
+  work (gdn_step 1.2, snapshot / restore 0.4, conv and row copies 0.4). Supersedes D.S.W5 and W0f's "Next".
+  - [ ] G1 Verify without state writes + one commit kernel for all 36 layers: `conv4_rows_v` / `gdn_rows_v` keep the
+    state, save per row decay / normalised key / delta / raw qkv rows (~21 MB); `gdn_commit(keep)` replays the kept
+    rows element by element with the same two pinned operations (bit-identical state); conv state and PLE history
+    shifted from the stored rows; always launched by `spec_rollback` (also keep == t); `gdn_pending` guard on
+    snapshots / exports. Drops the 113 MB snapshot buffer. Prereq: W0f gated. Gate: spec == plain identity,
+    fingerprints, KL, checkpoint round trip, ms per round. −1.2 … −1.5.
+  - [ ] G2 Same-input projections: `in_proj_qkv` + `in_proj_z` as one count-2 EXL3 launch (both splits 2, gemv16:
+    bit-identical; z read at row stride 10,240); `in_proj_a` + `in_proj_b` as one 96-row dense GEMV (prefill keeps
+    two row views). −0.3 … −0.5.
+  - [ ] G3 (optional, after G1) Stateless conv fused into `gdn_rows_v`; watch register spills (state in shared memory
+    if needed); skip if below run noise. −0.05 … −0.1.
+- [ ] D.S.W12 **Copy nodes in the decode graphs** (docs/engine-review/03-graph-copies.md): 550 D2D copies and 2,350
+  kernels per round today; W10 M3 / M4 and W11 G1 remove most copies.
+  - [ ] X1 Rule in engine/SPEC.md (no new D2D nodes in decode / verify graphs; producers write their destinations) +
+    leftovers: head writes `logits_dev` / `logits_m_dev` directly, `step_body_multi` works in `hs_m_dev` with the
+    embedding rows H2D'd straight into it, `last_hs` handoff. PLE per-row loop left to the PLE review. −0.05 … −0.1.
 - Not doing: tree drafting; verify-pass expert capping (changes the target's output).
 
 ## Phase 3: quant kit (reusable tool) and tiers

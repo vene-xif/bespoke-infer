@@ -1326,3 +1326,31 @@ Entry template:
   that the phase-1 GEMV k-walk (splits = 1) dominates was wrong: ~15 µs per layer, and splits must match phase 0.
 - Plan: WORKPLAN D.S.W10 (M1 compacted phase 1, M3 tail, M2 routing glue), sketch docs/engine-review/01-moe-glue.md.
   No code changed, nothing run.
+
+## D.S.W10–W12 · Engine review 02 / 03 + research round (secondary session, plan only) · 2026-11-14
+- GDN checked against `prof/bespoke-1114dec/dec8k.sqlite` (existing; no new profiling): per round 132 `gdn_step`
+  (9.1 µs each, ~690 GB/s: bandwidth-bound, not occupancy), 38 × 3 MiB state snapshot / restore copies, conv / row /
+  rollback-input copies — ≈ 2.0 ms of GDN state work. Also 92 expert admission D2D copies (0.72 ms) and 550 D2D copy
+  nodes / 2,350 kernels per round in all.
+- 4 Haiku research agents (GDN speculative state, MoE offloading, CUDA graphs with variable work, same-input
+  projection fusion): summarized with reliability flags in docs/engine-review/research-2026-11-14.md (two claims
+  echoed the prompts; one contradicted our L-108 data).
+- Plans written: docs/engine-review/02-gdn-state.md (G1 verify without state writes + one commit kernel, G2 batched
+  projections, G3 fused conv), 03-graph-copies.md (X1), 01-moe-glue.md extended (M1b conditional IF node, M4
+  admission by relabelling staging slots, M5 cache-policy simulator study). WORKPLAN D.S.W10–W12 with an order.
+- Corrections: M4 frees no VRAM (the staging set moves inside the cache); X1's own share is small (~0.05 ms) once
+  M3 / G1 remove their copies. Files left uncommitted for the main session (owner's instruction).
+
+## Q.3 · N-gram table pk12 adopted · 2026-11-14
+- `ngram_pack --verify` bf16 vs pk12, 1,000,002 random rows (+ first/last): 0 differ, 37 s (sim/ngram-verify-1114.log).
+  The packer also self-checks every row at encode.
+- kd.sh "ng16=NGRAM=…bf16" "pk12=" (kd.sh now takes NGRAM=dir per arm, default pk12; backup kd.sh.bak-1114):
+  fingerprints identical (8k 6dcb66aa…, 32k 70a67ea9…); ms/round 8k 39.75 / 40.81 vs 40.45 / 40.63, 32k 40.10 / 40.33
+  vs 40.33 / 40.39 — noise.
+- ks.sh sampled through the shell: bf16 8k 12.65 ms/token (33.7 ms/round), 32k 14.50 (33.4); pk12 cold 13.95 / 14.72
+  with prefill −6…−7 % (cold page cache of the new file); pk12 warm rerun 13.11 / 14.81 (29.1 / 33.4 ms/round),
+  prefill 8k 4.43 s vs 4.29, 32k 17.93 vs 18.12. Per-token numbers move with drafts per round (sampled text differs).
+- Switched (35d0fb8): shell-vene*.toml, run_ref_forward.sh, run_gpu_forward.sh, verify_ab.py → flash-next-ngram-pk12.
+  The bf16 dir stays on disk as the reference. Note: sampled serving at 8k is now ≈ 12.7–13.1 ms/token
+  (Strata measured 12.8 earlier at the old config) — to recompare with Strata at 256k / int8 KV in D.4.
+- Running: sim/q4.sh pk12 3.18 3.68 5.05 (Q.4 KL, all 21 cases, decode + prefill).
