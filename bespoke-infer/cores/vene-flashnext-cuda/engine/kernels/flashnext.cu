@@ -269,8 +269,7 @@ extern "C" __global__ void conv4_step(const float* __restrict__ x, float* __rest
     int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= ch) return;
     float s0 = state[c * 3], s1 = state[c * 3 + 1], s2 = state[c * 3 + 2], v = x[c];
-    // Pinned arithmetic (L-114): the same fixed ops as conv4_rows, whatever the compiler would contract.
-    float acc = __fmaf_rn(ldw(w, wtype, c * 4 + 3), v, __fmaf_rn(ldw(w, wtype, c * 4 + 2), s2, __fmaf_rn(ldw(w, wtype, c * 4 + 1), s1, __fmul_rn(ldw(w, wtype, c * 4), s0))));
+    float acc = ldw(w, wtype, c * 4) * s0 + ldw(w, wtype, c * 4 + 1) * s1 + ldw(w, wtype, c * 4 + 2) * s2 + ldw(w, wtype, c * 4 + 3) * v;
     state[c * 3] = s1; state[c * 3 + 1] = s2; state[c * 3 + 2] = v;
     y[c] = silu_(acc);
 }
@@ -362,26 +361,25 @@ extern "C" __global__ void gdn_step(const float* __restrict__ conv, const float*
     q[j] = conv[hk * dk + j];
     kk[j] = conv[kd + hk * dk + j];
     __syncthreads();
-    // Pinned float ops, identical to gdn_rows (L-114).
-    float qn = bsum(__fmul_rn(q[j], q[j])), kn = bsum(__fmul_rn(kk[j], kk[j]));
-    float qs = __fmul_rn(rsqrtf(__fadd_rn(qn, 1e-6f)), rsqrtf((float) dk)), ks = rsqrtf(__fadd_rn(kn, 1e-6f));
+    float qn = bsum(q[j] * q[j]), kn = bsum(kk[j] * kk[j]);
+    float qs = rsqrtf(qn + 1e-6f) * rsqrtf((float) dk), ks = rsqrtf(kn + 1e-6f);
     __syncthreads();
-    q[j] = __fmul_rn(q[j], qs); kk[j] = __fmul_rn(kk[j], ks);
+    q[j] *= qs; kk[j] *= ks;
     __syncthreads();
     float v = conv[2 * kd + hv * dv + j];
     float beta = sigm(b[hv]);
-    float g = __fmul_rn(-expf(ldw(a_log, pwtype, hv)), softplus_(__fadd_rn(a[hv], ldw(dt_bias, pwtype, hv))));
+    float g = -expf(ldw(a_log, pwtype, hv)) * softplus_(a[hv] + ldw(dt_bias, pwtype, hv));
     float decay = expf(g);
     float* Sh = S + (size_t) hv * dk * dv;
     float mem = 0.f;
-    for (int i = 0; i < dk; ++i) { float sv = __fmul_rn(Sh[i * dv + j], decay); Sh[i * dv + j] = sv; mem = __fmaf_rn(sv, kk[i], mem); }
-    float delta = __fmul_rn(__fsub_rn(v, mem), beta);
+    for (int i = 0; i < dk; ++i) { float sv = Sh[i * dv + j] * decay; Sh[i * dv + j] = sv; mem += sv * kk[i]; }
+    float delta = (v - mem) * beta;
     float o = 0.f;
-    for (int i = 0; i < dk; ++i) { float sv = __fmaf_rn(kk[i], delta, Sh[i * dv + j]); Sh[i * dv + j] = sv; o = __fmaf_rn(sv, q[i], o); }
+    for (int i = 0; i < dk; ++i) { float sv = Sh[i * dv + j] + kk[i] * delta; Sh[i * dv + j] = sv; o += sv * q[i]; }
     // Gated RMSNorm over the head (plain weight), sigmoid(z).
-    float ss = bsum(__fmul_rn(o, o));
-    float r = rsqrtf(__fadd_rn(ss / dv, eps));
-    out[hv * dv + j] = __fmul_rn(__fmul_rn(__fmul_rn(o, r), ldw(norm_w, pwtype, j)), sigm(z[hv * dv + j]));
+    float ss = bsum(o * o);
+    float r = rsqrtf(ss / dv + eps);
+    out[hv * dv + j] = o * r * ldw(norm_w, pwtype, j) * sigm(z[hv * dv + j]);
 }
 
 // ------------------------------------------------------------------------------------------------ attention + QSA

@@ -3100,11 +3100,11 @@ impl<'a> Engine<'a> {
         Ok(out)
     }
 
-    /// GDN through conv4_rows / gdn_rows for every row count (L-114; BESPOKE_GDN_ROWS=0: the single-row kernels and
-    /// a per-row loop, as before).
+    /// GDN through conv4_rows / gdn_rows for every row count — verify, plain decode, rollback replay (L-114). Opt-in
+    /// (BESPOKE_GDN_ROWS=1) until gated on GPU: speculative == plain identity, KL, ms per round.
     pub(crate) fn gdn_rows_on() -> bool {
         static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *V.get_or_init(|| std::env::var("BESPOKE_GDN_ROWS").as_deref() != Ok("0"))
+        *V.get_or_init(|| std::env::var("BESPOKE_GDN_ROWS").as_deref() == Ok("1"))
     }
 
     /// `gdn_core` for `t` rows in two launches (conv4_rows, gdn_rows; bit-identical to `t` gdn_core calls): qkv [t][ch],
