@@ -3339,11 +3339,42 @@ impl<'a> Engine<'a> {
     }
 
     #[allow(clippy::type_complexity)]
+    /// D.S.W10 M3: verify rounds write routing / staging records only into route_all / rec_all (not route_idx /
+    /// stage_rec); off when a debug consumer reads the single-row copies (route trace, prefetch eval) or with
+    /// BESPOKE_CACHE_ALLROWS=0 / BESPOKE_REC_DIRECT=0.
+    pub(crate) fn rec_direct(&self) -> bool {
+        self.route_trace.is_none()
+            && std::env::var("BESPOKE_PREFETCH_EVAL").is_err()
+            && std::env::var("BESPOKE_CACHE_ALLROWS").as_deref() != Ok("0")
+            && std::env::var("BESPOKE_REC_DIRECT").as_deref() != Ok("0")
+    }
+
     fn cache_collect(&mut self) -> Result<(Vec<Vec<i32>>, HashMap<(usize, usize), usize>, usize, std::time::Instant)> {
         let c = self.cfg.clone();
         let s = self.gpu.stream.clone();
         let nr = c.num_experts_per_tok;
         let h0 = std::time::Instant::now();
+        if self.route_rows > 1 && self.route_rows <= 8 && self.rec_direct() {
+            // A verify round (M3): every row's experts and staging records from route_all / rec_all only.
+            let t = self.route_rows;
+            let (all, rec) = (s.clone_dtoh(&self.route_all)?, s.clone_dtoh(&self.rec_all)?);
+            let mut routes: Vec<Vec<i32>> = vec![vec![]; self.layers.len()];
+            let mut staged: HashMap<(usize, usize), usize> = HashMap::new();
+            for l in 0..c.num_hidden_layers {
+                let mut es: Vec<i32> = vec![];
+                for q in 0..t * nr {
+                    let (e, r) = (all[l * 8 * nr + q], rec[l * 8 * nr + q]);
+                    if !es.contains(&e) {
+                        es.push(e);
+                    }
+                    if r >= 0 {
+                        staged.insert((l, e as usize), r as usize);
+                    }
+                }
+                routes[l] = es;
+            }
+            return Ok((routes, staged, t, h0));
+        }
         let routes_flat = s.clone_dtoh(&self.route_idx)?;
         let mut routes: Vec<Vec<i32>> = routes_flat.chunks(nr).map(|c| c.to_vec()).collect();
         // The MTP layer (if any) did not run in this step: its routing slot is stale.
@@ -4366,18 +4397,26 @@ impl<'a> Engine<'a> {
         let cpu_on = l < c.num_hidden_layers && self.cpu_tier.is_some() && std::env::var("BESPOKE_CPU_ROWS").as_deref() != Ok("0");
         let logits = self.gemv_t(&format!("{p}.gate.weight"), x, t)?;
         let (n, k) = (c.num_experts as i32, nr as i32);
-        let mut idx = tmp::<i32>(&s, t * nr)?;
+        let idx = tmp::<i32>(&s, t * nr)?;
         let mut wts = tmp::<f32>(&s, t * nr)?;
+        let rec = tmp::<i32>(&s, t * nr)?;
+        // D.S.W10 M3: the routing / staging records straight into this layer's route_all / rec_all rows (no D2D copies).
+        let direct = self.rec_direct();
+        let (idx_p, rec_p): (u64, u64) = if direct {
+            let o = (l * 8 * nr * 4) as u64;
+            (self.route_all.device_ptr(&s).0 + o, self.rec_all.device_ptr(&s).0 + o)
+        } else {
+            (idx.device_ptr(&s).0, rec.device_ptr(&s).0)
+        };
         {
             let mut b = s.launch_builder(&self.k.route);
-            b.arg(&logits).arg(&n).arg(&k).arg(&mut idx).arg(&mut wts);
+            b.arg(&logits).arg(&n).arg(&k).arg(&idx_p).arg(&mut wts);
             unsafe { b.launch(grid(t, 512, 0))? };
         }
         let sz = std::mem::size_of::<Desc>();
         let mut gu = tmp::<u8>(&s, 2 * u * sz)?;
         let mut dn = tmp::<u8>(&s, u * sz)?;
         let mut pos = tmp::<i32>(&s, t * nr)?;
-        let mut rec = tmp::<i32>(&s, t * nr)?;
         let mut uid = tmp::<i32>(&s, u)?;
         let mut urec = tmp::<i32>(&s, u)?;
         // Compacted phase 1 (D.S.W10 M1): at most P1 staged experts per layer, phase 1 on P1-entry tables.
@@ -4394,9 +4433,9 @@ impl<'a> Engine<'a> {
             let cpu_tab: u64 = if cpu_on { self.cpu_tier.as_ref().unwrap().tab.device_ptr(&s).0 } else { 0 };
             let cpu_cap: i32 = std::env::var("BESPOKE_CPU_CAP").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
             let mut b = s.launch_builder(&self.k.moe_desc_uniq);
-            b.arg(&idx).arg(&self.resid_dev).arg(&self.sdesc_dev).arg(&self.range_dev).arg(&store_dev).arg(&self.cache.slot_tab)
+            b.arg(&idx_p).arg(&self.resid_dev).arg(&self.sdesc_dev).arg(&self.range_dev).arg(&store_dev).arg(&self.cache.slot_tab)
                 .arg(&slot_bytes).arg(&shared).arg(&li).arg(&nexp).arg(&nri).arg(&ti).arg(&mut gu).arg(&mut dn).arg(&mut pos)
-                .arg(&mut rec).arg(&mut uid).arg(&mut urec).arg(&mut self.stage_ctr).arg(&n_stage).arg(&stage_dev)
+                .arg(&rec_p).arg(&mut uid).arg(&mut urec).arg(&mut self.stage_ctr).arg(&n_stage).arg(&stage_dev)
                 .arg(&cpu_tab).arg(&cpu_cap).arg(cpu_frac_milli());
             let p1i = p1 as i32;
             b.arg(&p1i).arg(&mut gu1).arg(&mut dn1).arg(&mut p1j);
@@ -4615,6 +4654,9 @@ impl<'a> Engine<'a> {
             let mut b = s.launch_builder(&self.k.combine_uniq);
             b.arg(&yd).arg(&wts).arg(&g).arg(&pos).arg(&mut out).arg(&nri).arg(&hi).arg(&ti).arg(&ui);
             unsafe { b.launch(cfg1(t * h, 256))? };
+        }
+        if direct {
+            return Ok(out);
         }
         s.memcpy_dtod(&idx.slice((t - 1) * nr..t * nr), &mut self.route_idx.slice_mut(l * nr..(l + 1) * nr))?;
         s.memcpy_dtod(&rec.slice((t - 1) * nr..t * nr), &mut self.stage_rec.slice_mut(l * nr..(l + 1) * nr))?;
