@@ -27,6 +27,8 @@ pub enum GgmlType {
     IQ4_NL,
     IQ4_XS,
     I32,
+    /// A type this reader doesn't know (its tensors can't be read; the rest of the file still opens).
+    Other(u32),
 }
 
 impl GgmlType {
@@ -48,7 +50,7 @@ impl GgmlType {
             23 => IQ4_XS,
             26 => I32,
             30 => BF16,
-            _ => bail!("unsupported ggml type id {id}"),
+            _ => Other(id),
         })
     }
 
@@ -69,6 +71,7 @@ impl GgmlType {
             IQ3_S => (256, 110),
             IQ4_NL => (32, 18),
             IQ4_XS => (256, 136),
+            Other(_) => (1, 0),
         }
     }
 
@@ -241,12 +244,14 @@ impl Gguf {
     /// The raw (quantized) bytes of a tensor.
     pub fn bytes(&self, name: &str) -> Result<&[u8]> {
         let t = self.info(name)?;
+        ensure!(!matches!(t.ty, GgmlType::Other(_)), "{name}: unsupported ggml type {:?}", t.ty);
         Ok(&self.maps[t.shard][t.offset..t.offset + t.nbytes])
     }
 
     /// Expert `e` of a stacked expert tensor ([in, out, n_experts]): its `out` rows, contiguous.
     pub fn expert_bytes(&self, name: &str, e: usize) -> Result<&[u8]> {
         let t = self.info(name)?;
+        ensure!(!matches!(t.ty, GgmlType::Other(_)), "{name}: unsupported ggml type {:?}", t.ty);
         ensure!(t.dims.len() == 3 && e < t.dims[2], "{name}: not a stacked expert tensor or expert {e} out of range");
         let per = t.row_bytes() * t.dims[1];
         let o = t.offset + e * per;
