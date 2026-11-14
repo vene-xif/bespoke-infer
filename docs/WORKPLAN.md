@@ -459,7 +459,7 @@ drops. Biggest win first (expected ms per output token at 8k; all exact):
 - [~] (done 2026-11-14: host gaps, parallel n-gram rows, deferred cache update, greedy-draft option, lean draft host path, one-sync pick — L-113; 4b deferred: serving idle it would remove ~0.4–0.6 ms per round vs a persistent-buffer MTP refactor, L-121) D.S.W1 Cut the per-round fixed cost: host-gap measurement (BESPOKE_HOST_TIME), greedy drafts for sampled
   requests, lean draft chain (4a), graph chain with conditional nodes (4b). −0.6 … −1.2.
 - [-] (L-118: BESPOKE_MTP_PIN=1 +1 ms per round — the pinned experts take cache from the main layers; rejected) D.S.W2 MTP-layer experts resident in VRAM (Strata parity). −0.2 … −0.5.
-- [~] (calibration logging BESPOKE_SPEC_CALIB built; data + rule pending) D.S.W3 Cost-model window rule (cumulative Π p ≥ (c_row + c_draft) / ms per token), after a calibration check.
+- [x] (L-122: cost rule from 24k context on, pmin below — default `auto`; 32k −1.4 ms per token; calibrated a(p) map is a follow-up) D.S.W3 Cost-model window rule (cumulative Π p ≥ (c_row + c_draft) / ms per token), after a calibration check.
   −0.3 … −0.8.
 - [-] (L-120: sampled A/B worse, 15.0–15.6 vs 11.5–14.3 ms per token — shorter windows; rejected) D.S.W4 Prompt-lookup on (Strata parity) — A/B on W1–W5.
 - [-] (superseded by D.S.W11 G1) D.S.W5 Cheaper rollback (restore less / per-row GDN state ring). −0.3 … −0.5.

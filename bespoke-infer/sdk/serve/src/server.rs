@@ -202,7 +202,10 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
         // D.S.W3: BESPOKE_SPEC_RULE=cost keeps drafting while the product of the drafts' gate probabilities stays >=
         // BESPOKE_SPEC_THETA (default 0.36 = (row + draft cost) / ms per token, WORKPLAN D.S.W3); default: the per-draft
         // BESPOKE_SPEC_PMIN cut. Exact either way (only the window length changes).
-        let cost_rule = std::env::var("BESPOKE_SPEC_RULE").as_deref() == Ok("cost");
+        // Default `auto` (L-122): the cost rule from BESPOKE_SPEC_DEPTH (24,576) tokens of context on, where rounds cost
+        // more and longer windows pay (sampled 32k −1.4 ms per token); the pmin cut below it (8k: the cost rule was slower).
+        let rule = std::env::var("BESPOKE_SPEC_RULE").unwrap_or_else(|_| "auto".into());
+        let rule_depth: u64 = std::env::var("BESPOKE_SPEC_DEPTH").ok().and_then(|v| v.parse().ok()).unwrap_or(24576);
         let theta: f32 = std::env::var("BESPOKE_SPEC_THETA").ok().and_then(|v| v.parse().ok()).unwrap_or(0.36);
         const SALT_D: u64 = 0x5d4a_11c3_9e37_79b9;
         const SALT_A: u64 = 0x2545_f491_4f6c_dd1d;
@@ -264,7 +267,8 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
                     // may be the verified token alone) and the greedy path (cuda LOG L-068). BESPOKE_SPEC_PMIN_FIRST=0:
                     // the old rule (always one draft).
                     let cut_first = std::env::var("BESPOKE_SPEC_PMIN_FIRST").as_deref() != Ok("0");
-                    if cost_rule {
+                    let at = plen + generated.len() as u64;
+                    if rule == "cost" || (rule == "auto" && at >= rule_depth) {
                         let m = c.iter().map(|x| x.1).fold(f32::NEG_INFINITY, f32::max);
                         let z: f32 = c.iter().map(|x| (x.1 - m).exp()).sum();
                         let chain: f32 = gate_ps.iter().product::<f32>() * (1.0 / z);

@@ -1805,3 +1805,16 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
 - A2 (gpu-nll --decode, deep32k positions 16,383..16,639): prefill-path NLL 1.7914, decode-path 1.8093, argmax agree
   248 / 256, max |ΔNLL| 1.51 at one position — the two paths' intended numerics difference (f16 prefill GEMMs), no
   divergence at depth.
+
+## L-122 · Batch 4: W3 cost rule by depth (default `auto`), D.4-lite vs Strata at 256k / int8 KV
+- Sampled ks.sh ×2 (ms per token): default 11.38 / 11.27 (8k), 13.76 / 14.06 (32k); cost rule θ 0.36 (cumulative gate
+  probability) 11.81 / 12.50, 12.64 / 12.37 — longer windows (2.7–3.0 drafts) lose at 8k, win −1.4 ms per token at 32k.
+  New default BESPOKE_SPEC_RULE=auto: pmin cut below 24,576 tokens of context, cost rule from there (Strata buckets its
+  policy by context too). Exact (window length only). `pmin` / `cost` force one rule.
+- Calibration (sim/calib-1114.txt, 2,392 drafts, q-sampled): the top-32 gate estimate is over-confident — p 0.70–0.95 →
+  accepted 0.49–0.62, p ≥ 0.95 → 0.81; by draft index 0.85 / 0.74 / 0.65 / 0.56. A calibrated map a(p) is the next
+  refinement of the rule (with the full-vocab gate probability, plan step 1).
+- D.4-lite, Strata 0.1.56 at `--kv int8 --max-context 262144` (parity/wrap/strata-plain.json), same prof_points requests:
+  decode 8k 11.33 / 10.77, 32k 11.51 / 12.68 ms per token; prefill pf8k 1,104 t/s, pf32k 1,175. Ours: decode 8k
+  11.27–11.38 (≈ parity, −2 … −4 %), 32k 13.8–14.1 (−15 %; with the depth rule ≈ 12.4–12.6, −5 %); prefill pf8k
+  1,880–2,010 t/s, pf32k 1,845–1,910 (+60 … +70 %).
