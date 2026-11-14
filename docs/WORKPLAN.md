@@ -552,6 +552,38 @@ W10 M1b / M5 conditional. Together ≈ −3.5 … −5 ms per round (≈ −1.4 
   - [~] (numerics probe BESPOKE_QSA_F16=1 on cherry branch a3-qsa, 033cfa3; KL / NLL gate in sim/b10.sh) A7 (optional, after A2) f16 indexer block keys (−215 MB VRAM at 256k, half the scoring traffic); KL + NLL gate.
 - Not doing: tree drafting; verify-pass expert capping (changes the target's output).
 
+## Phase G: GGUF weights in the VENE core (owner, 2026-11-14 evening — pivot)
+
+Owner: beat Strata on speed *and* quality; EXL3's decode cost (trellis + Hadamard rotations, ~2 ms per round in
+rotations alone) is the suspected main handicap. Run GGUF quants in the same core so EXL3 vs GGUF can be A/B'd with
+everything else identical, and Strata's GGUF-side methods can be copied directly.
+
+Decision: extend `cores/vene-flashnext-cuda` (no fork): GGUF formats become more weight types behind the existing
+descriptor / wtype seam, chosen per tensor at load; GDN, QSA, KV streaming, expert cache, MTP, HC, PLE / n-gram,
+graphs and serving stay shared. Guard: EXL3 kd.sh fingerprints unchanged by every Phase G change.
+
+Quant: unsloth `UD-IQ3_XXS` = 54.83 GB of weights without the n-gram shard (Strata's GSQ-RCO IQ3_S: 54.82 GB), at
+`/mnt/barbara/bespoke/models/Qwen3.8-Flash-Next-UD-IQ3_XXS-gguf` (shards 1–3; shard 4 = IQ4_NL n-gram table, not
+downloaded: we keep the lossless pk12 table) + `MTP/mtp-Qwen3.8-Flash-Next-Q8_0.gguf`. Tensor types (gguf_types.py):
+experts IQ4_NL 21.2 GB / IQ2_S 14.0 / IQ3_XXS 13.5 / IQ4_XS 0.9; dense Q6_K 3.3 (attention, GDN out, embeddings /
+head), Q8_0 0.8 (HC matrices, shared-expert down), BF16 (indexer), F32 (router, norms, GDN small tensors). Strata's GSQ
+file adds IQ3_S. Format definitions (block layouts, IQ grids) follow the GGUF spec; ggml (MIT) is the format
+reference, not a code base (bespoke-infer CLAUDE.md: from-scratch engine).
+
+- [ ] G.1 GGUF reader (shared crate): header, KV metadata, tensor infos across splits, mmap / pinned copies; name map
+  `qwen4exp` (blk.N.attn_q …, stacked `*_exps` [in, out, 512]) → our layer / tensor names; per-expert slices.
+- [ ] G.2 CPU reference dequant for IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, Q6_K, Q8_0, BF16 (Rust, unit-tested against
+  the format spec / known vectors); CPU forward check vs our BF16 references on a short case (KL at quant level).
+- [ ] G.3 Loader: GGUF dense tensors → device descriptors (new wtypes), routed experts → the pinned expert store (one
+  slot = gate + up + down of one expert, same slot API), n-gram from pk12, MTP layer from EXL3 first (GGUF MTP later).
+- [ ] G.4 Decode GEMV kernels per format (T = 1..8 rows, expert and dense variants), correctness vs the CPU reference,
+  roofline per shape; then the batched expert GEMV in the verify step.
+- [ ] G.5 Prefill GEMM kernels per format (tensor cores; dequant to f16 tiles).
+- [ ] G.6 Gates: KL vs BF16 on 21 cases (target: well below Strata's IQ3_S 0.1428 on the 9-case set, near or below our
+  3.18's 0.166 on 21 cases), kd.sh-style greedy fingerprints spec == plain, ms per round vs EXL3 3.18; then D.4 vs
+  Strata at the same size.
+- [ ] G.7 Then: copy Strata's GGUF-side methods directly (its MMVQ-style expert GEMV, its draft layer), GGUF MTP.
+
 ## Phase 3: quant kit (reusable tool) and tiers
 
 Design source: plan-so-far section F (decisions pinned 2026-11-08). The kit is a proper tool with a
