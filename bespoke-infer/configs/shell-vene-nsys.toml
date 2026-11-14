@@ -15,7 +15,7 @@ command = ["/usr/local/bin/nsys", "launch", "--session-new=bespoke", "--trace=cu
            "/mnt/chonker/projects/bespoke/target/release/vene-flashnext-cuda", "serve",
            "--model", "/mnt/barbara/bespoke/models/Qwen3.8-Flash-Next-exl3-3.18bpw_h6_ng8",
            "--ngram", "/mnt/barbara/bespoke/models/flash-next-ngram-bf16",
-           "--addr", "127.0.0.1:{port}", "--name", "{name}", "--ctx", "524288"]
+           "--addr", "127.0.0.1:{port}", "--name", "{name}", "--ctx", "262144"]
 port = 8096
 # The 51 GB pinned expert store takes minutes to load.
 load_timeout_s = 1800
@@ -29,9 +29,7 @@ BESPOKE_PCACHE_DIR = "/mnt/barbara/bespoke/pcache"
 BESPOKE_PCACHE_RAM_MB = "8192"
 # Draft head (cuda LOG L-086), as configs/shell-vene.toml.
 BESPOKE_MTP_DHEAD = "/mnt/barbara/bespoke/draft-head/strata-106k-q4.bdh"
-# Kept equal to shell-vene.toml (Phase K streaming at 512k, YaRN x2, staged-only admission).
+# Kept equal to shell-vene.toml (Phase K streaming at 256k, native RoPE, staged-only admission).
 BESPOKE_ADMIT_STAGED = "1"
 BESPOKE_KV_RESIDENT = "32768"
 BESPOKE_KV_STATS = "1"
-BESPOKE_ROPE_SCALING = "yarn"
-BESPOKE_ROPE_SCALE = "2"

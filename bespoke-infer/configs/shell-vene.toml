@@ -13,7 +13,7 @@ name = "qwen3.8-flash-next"
 command = ["../../target/release/vene-flashnext-cuda", "serve",
            "--model", "/mnt/barbara/bespoke/models/Qwen3.8-Flash-Next-exl3-3.18bpw_h6_ng8",
            "--ngram", "/mnt/barbara/bespoke/models/flash-next-ngram-bf16",
-           "--addr", "127.0.0.1:{port}", "--name", "{name}", "--ctx", "524288"]
+           "--addr", "127.0.0.1:{port}", "--name", "{name}", "--ctx", "262144"]
 port = 8096
 # The 51 GB pinned expert store takes minutes to load.
 load_timeout_s = 1800
@@ -31,11 +31,9 @@ BESPOKE_MTP_DHEAD = "/mnt/barbara/bespoke/draft-head/strata-106k-q4.bdh"
 # Admit into the expert cache only experts staged this step (device-to-device); no host-to-device admissions on the
 # main stream (cuda LOG L-092: sampled W1 +3.8 %, W2 +2 %).
 BESPOKE_ADMIT_STAGED = "1"
-# KV streaming (Phase K, cuda LOG L-103 / L-104): the context is 512k like the owner's Strata run; each attention layer
-# keeps a 32k-cell page window in VRAM and the whole K / V in pinned RAM (16 GiB at 512k). Per-job [kv] counters.
+# KV streaming (Phase K, cuda LOG L-103 / L-104): context 256k (owner, 2026-11-14; was 512k); each attention layer
+# keeps a 32k-cell page window in VRAM and the whole K / V in pinned RAM. Per-job [kv] counters.
 BESPOKE_KV_RESIDENT = "32768"
 BESPOKE_KV_STATS = "1"
-# RoPE: YaRN ×2 over the native 262,144 like the owner's Strata config (--rope-scaling yarn --rope-scale 2; owner,
-# 2026-11-13). Costs short-context KL (+17 % prefill / +10 % decode vs BF16, cuda LOG L-105); DCA is WORKPLAN K.8.
-BESPOKE_ROPE_SCALING = "yarn"
-BESPOKE_ROPE_SCALE = "2"
+# RoPE: native at 256k (the model's 262,144; owner, 2026-11-14). YaRN x2 (BESPOKE_ROPE_SCALING=yarn,
+# BESPOKE_ROPE_SCALE=2) only for contexts past 262k: it costs short-context KL (cuda LOG L-105).
