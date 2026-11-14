@@ -592,6 +592,7 @@ impl<'a> Engine<'a> {
     }
 
     fn prefill_impl(&mut self, tokens: &[u32], ngram_ids: &[Vec<u64>], all: bool) -> Result<Vec<Vec<f32>>> {
+        self.stage_stats_report(", before a prefill");
         ensure!(!tokens.is_empty() && tokens.len() == ngram_ids.len(), "prefill: bad input");
         ensure!(self.pos + tokens.len() <= self.max_ctx, "context full");
         self.ensure_kv(self.pos + tokens.len())?;
@@ -639,6 +640,10 @@ impl<'a> Engine<'a> {
         if tm {
             eprintln!("[prefill {}] elastic shrink {:.0} ms, passes {:.0} ms, elastic grow {:.0} ms", tokens.len(),
                       (t1 - t0).as_secs_f64() * 1e3, (t2 - t1).as_secs_f64() * 1e3, t2.elapsed().as_secs_f64() * 1e3);
+        }
+        // The stage-stats window after a prompt times decode rounds only.
+        if let Some(st) = self.stage_stats.as_mut() {
+            st.2 = std::time::Instant::now();
         }
         r
     }

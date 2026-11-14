@@ -1200,6 +1200,10 @@ pub struct Engine<'a> {
     /// main layer's experts; 1 = a draft: the MTP layer's experts; 2 = a prefill pass: one layer's per-expert row
     /// counts), u8 layer count or layer, u16 entry count, then u16 entries (kind 2: u32 counts).
     pub(crate) route_trace: Option<std::io::BufWriter<std::fs::File>>,
+    /// BESPOKE_STAGE_STATS[=N] (N.5a, W13 A5): per-round cache counters [hits, misses, staged, adm d2d, adm h2d, rows,
+    /// rounds], reported as means every N rounds (default 64) and at every prefill (partial window), with the window's
+    /// wall time per round.
+    pub(crate) stage_stats: Option<([u64; 7], u64, std::time::Instant)>,
     /// BESPOKE_STATS=1: calibration statistics from prefill (WORKPLAN 3.4): per (layer, expert) sums of squares of the
     /// gate/up input features [L][E][H], of the down input features [L][E][I], and routed row counts [L][E].
     pub stats: Option<(CudaSlice<f32>, CudaSlice<f32>, Vec<u64>)>,
@@ -2679,6 +2683,7 @@ impl<'a> Engine<'a> {
             } else {
                 None
             },
+            stage_stats: std::env::var("BESPOKE_STAGE_STATS").ok().map(|v| ([0; 7], v.parse().unwrap_or(64).max(1), std::time::Instant::now())),
             route_trace: std::env::var("BESPOKE_ROUTE_TRACE").ok().and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok()).map(std::io::BufWriter::new),
             pred_idx,
             pred_w,
@@ -3737,6 +3742,19 @@ impl<'a> Engine<'a> {
         Ok((routes, staged, t, h0))
     }
 
+    /// Prints and clears the stage-stats window (BESPOKE_STAGE_STATS); `tag` marks a partial window.
+    pub(crate) fn stage_stats_report(&mut self, tag: &str) {
+        let Some(st) = self.stage_stats.as_mut() else { return };
+        let v: Vec<f64> = st.0.iter().map(|&a| a as f64).collect();
+        let n = v[6];
+        if n > 0.0 {
+            eprintln!("[stage stats] per round: rows {:.2}, hits {:.1}, misses {:.1} (staged {:.1}), admitted d2d {:.1} h2d {:.1}, {:.1} ms (mean of {n}{tag})",
+                      v[5] / n, v[0] / n, v[1] / n, v[2] / n, v[3] / n, v[4] / n, st.2.elapsed().as_secs_f64() * 1e3 / n);
+        }
+        st.0 = [0; 7];
+        st.2 = std::time::Instant::now();
+    }
+
     fn cache_apply(&mut self, routes: Vec<Vec<i32>>, staged: HashMap<(usize, usize), usize>, t: usize, h0: std::time::Instant) -> Result<()> {
         let s = self.gpu.stream.clone();
         let ht = std::env::var("BESPOKE_HOST_TIME").is_ok();
@@ -3746,21 +3764,17 @@ impl<'a> Engine<'a> {
         self.cache.admit = admit * t.max(1);
         let stats0 = (self.cache.hits, self.cache.misses, self.cache.adm_d2d, self.cache.adm_h2d, staged.len());
         let r = self.cache.update(self.gpu, self.store, &routes, self.pos, &mut self.resid_host, &staged);
-        if std::env::var("BESPOKE_STAGE_STATS").is_ok() {
+        if self.stage_stats.is_some() {
             // N.5a: per verify round, distinct (layer, expert) hits / misses, misses staged this round (the rest ran
-            // from host memory or the CPU), admissions by source; mean of 64 rounds.
-            use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-            static A: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+            // from host memory or the CPU), admissions by source.
             let d = [self.cache.hits - stats0.0, self.cache.misses - stats0.1, stats0.4 as u64, self.cache.adm_d2d - stats0.2,
                      self.cache.adm_h2d - stats0.3, t as u64, 1];
-            for (a, v) in A.iter().zip(d) {
-                a.fetch_add(v, Relaxed);
+            let st = self.stage_stats.as_mut().unwrap();
+            for (a, v) in st.0.iter_mut().zip(d) {
+                *a += v;
             }
-            if A[6].load(Relaxed) >= 64 {
-                let v: Vec<f64> = A.iter().map(|a| a.swap(0, Relaxed) as f64).collect();
-                let n = v[6];
-                eprintln!("[stage stats] per round: rows {:.2}, hits {:.1}, misses {:.1} (staged {:.1}), admitted d2d {:.1} h2d {:.1} (mean of {n})",
-                          v[5] / n, v[0] / n, v[1] / n, v[2] / n, v[3] / n, v[4] / n);
+            if st.0[6] >= st.1 {
+                self.stage_stats_report("");
             }
         }
         self.cache.admit = admit;
