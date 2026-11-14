@@ -873,7 +873,7 @@ extern "C" __global__ void gq_cpu_gather(volatile int* host, const unsigned* __r
 // hbuf[q][n] = silu(gate_n · x_r) · (up_n · x_r) for every q = r·nr + k routed to unique expert u = blockIdx.y.
 // phase: 0 = experts not being staged (resident or zero-copy), 1 = staged ones (after the copy), 2 = all.
 // hbuf[q][n] = silu(gate_n · x_r) · (up_n · x_r) for every q = r·nr + k routed to unique expert u = blockIdx.y.
-template <int T, int L, int MQ> __device__ void gq_moe_gu_body(const int* __restrict__ xq, const float* __restrict__ xd, const int* __restrict__ uq,
+template <int T, int L, int MQ, int KK> __device__ void gq_moe_gu_body(const int* __restrict__ xq, const float* __restrict__ xd, const int* __restrict__ uq,
                                                        const int* __restrict__ un, const unsigned long long* __restrict__ addr, int nr,
                                                        long gate_bytes, long row_bytes, int K, int N, float* __restrict__ hbuf,
                                                        const int* __restrict__ rec_u, int phase)
@@ -891,9 +891,13 @@ template <int T, int L, int MQ> __device__ void gq_moe_gu_body(const int* __rest
 #pragma unroll
     for (int j = 0; j < MQ; ++j) qs[j] = j < cnt ? uq[u * GQ_MAXQ + j] / nr : 0;   // x row of each q
     float g[MQ] = {0.f}, up[MQ] = {0.f};
+    constexpr int NI = KK > 0 ? KK / 32 / L : 1;
     if (live)
-        for (int sb = sl; sb < K / 32; sb += L)
+#pragma unroll
+        for (int it = 0; it < (KK > 0 ? NI : (K / 32 + L - 1) / L); ++it)
         {
+            const int sb = sl + it * L;
+            if (KK == 0 && sb >= K / 32) break;
             int wg[8], wu[8];
             float g0, g1, u0, u1;
             wunit32<T>(grow, sb, wg, g0, g1);
@@ -921,12 +925,14 @@ template <int T, int MQ> __device__ void gq_moe_gu_t(const int* __restrict__ xq,
                                              long gate_bytes, long row_bytes, int K, int N, float* __restrict__ hbuf,
                                              const int* __restrict__ rec_u, int phase)
 {
-    if (gq_lanes(K) == 16) gq_moe_gu_body<T, 16, MQ>(xq, xd, uq, un, addr, nr, gate_bytes, row_bytes, K, N, hbuf, rec_u, phase);
-    else gq_moe_gu_body<T, 8, MQ>(xq, xd, uq, un, addr, nr, gate_bytes, row_bytes, K, N, hbuf, rec_u, phase);
+    // Flash Next's hidden size (2,560) specialized: the loop unrolls and every lane issues all its loads early.
+    if (K == 2560) gq_moe_gu_body<T, 16, MQ, 2560>(xq, xd, uq, un, addr, nr, gate_bytes, row_bytes, K, N, hbuf, rec_u, phase);
+    else if (gq_lanes(K) == 16) gq_moe_gu_body<T, 16, MQ, 0>(xq, xd, uq, un, addr, nr, gate_bytes, row_bytes, K, N, hbuf, rec_u, phase);
+    else gq_moe_gu_body<T, 8, MQ, 0>(xq, xd, uq, un, addr, nr, gate_bytes, row_bytes, K, N, hbuf, rec_u, phase);
 }
 
 // yd[q][n] = down_n · h_q (h quantized per q row: hq [nq][K/4], hd [nq][K/32]).
-template <int T, int L, int MQ> __device__ void gq_moe_dn_body(const int* __restrict__ hq, const float* __restrict__ hd, const int* __restrict__ uq,
+template <int T, int L, int MQ, int KK> __device__ void gq_moe_dn_body(const int* __restrict__ hq, const float* __restrict__ hd, const int* __restrict__ uq,
                                                        const int* __restrict__ un, const unsigned long long* __restrict__ addr,
                                                        long down_off, long row_bytes, int K, int N, float* __restrict__ yd)
 {
@@ -940,9 +946,13 @@ template <int T, int L, int MQ> __device__ void gq_moe_dn_body(const int* __rest
 #pragma unroll
     for (int j = 0; j < MQ; ++j) qs[j] = j < cnt ? uq[u * GQ_MAXQ + j] : 0;
     float acc[MQ] = {0.f};
+    constexpr int NI = KK > 0 ? (KK / 32 + L - 1) / L : 1;
     if (live)
-        for (int sb = sl; sb < K / 32; sb += L)
+#pragma unroll
+        for (int it = 0; it < (KK > 0 ? NI : (K / 32 + L - 1) / L); ++it)
         {
+            const int sb = sl + it * L;
+            if (sb >= K / 32) break;
             int w[8];
             float s0, s1;
             wunit32<T>(row, sb, w, s0, s1);
@@ -965,8 +975,10 @@ template <int T, int MQ> __device__ void gq_moe_dn_t(const int* __restrict__ hq,
                                              const int* __restrict__ un, const unsigned long long* __restrict__ addr,
                                              long down_off, long row_bytes, int K, int N, float* __restrict__ yd)
 {
-    if (gq_lanes(K) == 16) gq_moe_dn_body<T, 16, MQ>(hq, hd, uq, un, addr, down_off, row_bytes, K, N, yd);
-    else gq_moe_dn_body<T, 8, MQ>(hq, hd, uq, un, addr, down_off, row_bytes, K, N, yd);
+    // the expert intermediate size (640) specialized
+    if (K == 640) gq_moe_dn_body<T, 8, MQ, 640>(hq, hd, uq, un, addr, down_off, row_bytes, K, N, yd);
+    else if (gq_lanes(K) == 16) gq_moe_dn_body<T, 16, MQ, 0>(hq, hd, uq, un, addr, down_off, row_bytes, K, N, yd);
+    else gq_moe_dn_body<T, 8, MQ, 0>(hq, hd, uq, un, addr, down_off, row_bytes, K, N, yd);
 }
 
 #define GQ_MOE_KERNELS_MQ(NAME, T, MQ)                                                                                            \
