@@ -4634,7 +4634,7 @@ impl<'a> Engine<'a> {
         use cudarc::driver::DevicePtr;
         let s = self.gpu.stream.clone();
         let m = self.gpu.ctx.load_module(Ptx::from_binary(cubins::FLASHNEXT.to_vec()))?;
-        let kern = [("gemv11", m.load_function("batch_gemv11")?), ("gemv12", m.load_function("batch_gemv12")?),
+        let kern = [("gemv11", m.load_function("batch_gemv11")?), ("gemv13", m.load_function("batch_gemv13")?),
                     ("ceil_load", m.load_function("gemv_ceil_load")?), ("ceil_decode", m.load_function("gemv_ceil_decode")?)];
         // Cache-honest (KERNEL-TUNING.md step 4): every case is a list of descriptor sets of the same shape, one per
         // layer, used in turn by successive repetitions, so the working set is many times the 6 MB L2.
@@ -4703,7 +4703,7 @@ impl<'a> Engine<'a> {
         let stream_k = m.load_function("gemv_ceil_stream")?;
         let mut sink = s.alloc_zeros::<u32>(1)?;
         println!("{:<74} {:>2} {:>8} {:>8} {:>8} {:>8} {:>8} {:>6} {:>6} {:>6} {:>6}  check",
-                 "case", "T", "g11 us", "g12 us", "load us", "dec us", "strm us", "GB/s", "%load", "%dec", "%strm");
+                 "case", "T", "g11 us", "g13 us", "load us", "dec us", "strm us", "GB/s", "%load", "%dec", "%strm");
         let flags = Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT);
         for (name, sets, k, n) in &cases {
             for t in [1usize, 3] {

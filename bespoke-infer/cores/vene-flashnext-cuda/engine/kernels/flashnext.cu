@@ -3876,6 +3876,110 @@ GEMV_PAT(0) GEMV_PAT(1) GEMV_PAT(2) GEMV_PAT(3)
 G12M_KERNEL(gemv_ceil_load, 1)
 G12M_KERNEL(gemv_ceil_decode, 2)
 
+// gemv11_body with each warp's trellis tiles staged into shared memory by cp.async, GS deep (harness, L-109: the v11
+// kernel at 78 µs sits far above both its load-pattern floor (41) and its decode ceiling (46): loads and decode do not
+// overlap — ~4 tiles in flight per warp, held in registers that also cap occupancy). Same tiles in the same order per
+// warp, same decode and mma: bit-identical to gemv11_body. Shared: 4 warps x GS stages x 64 u32.
+#define GS 8
+template <int KA, int HALF>
+__device__ __forceinline__ void gemv13_body(const Exl3Desc& d, const uint2* __restrict__ xbj, float (*red)[8][16], uint32_t (*sw)[GS][64],
+                                            int nt, int kt0, int kt1, float* __restrict__ part, int j, int T, int splits, int split, int part_stride)
+{
+    const int tiles_n = d.n / 16;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    constexpr int words = HALF ? (2 * KA + 1) * 8 : KA * 16;
+    constexpr int nwords = words >> 1, total = words * 16, n16 = nwords / 4;
+    const int s_first = end_bit(lane * 8, KA, HALF) - 16 + total;
+    const int w_first = s_first >> 5, st0 = s_first & 31;
+    const int wi0 = w_first % nwords, wi1 = (w_first + 1) % nwords, wi2 = (w_first + 2) % nwords;
+    const int q = lane & 3, g = lane >> 2;
+    const bool has_row = g < T;
+    float c[4] = {0.f, 0.f, 0.f, 0.f};
+    const int kf = kt0 + warp;
+    const int cnt = kf < kt1 ? (kt1 - kf + 3) >> 2 : 0;
+    const size_t ws = (size_t) 4 * tiles_n * nwords, xs = (size_t) 4 * T * 4;
+    const uint32_t* tbase = (const uint32_t*) d.trellis + ((size_t) kf * tiles_n + nt) * nwords;
+    const uint2* xp = xbj + ((size_t) kf * T + g) * 4 + q;
+    uint32_t (*ring)[64] = sw[warp];
+    auto issue = [&](int i) {
+        if (i < cnt && lane < n16)
+        {
+            const uint32_t dst = (uint32_t) __cvta_generic_to_shared(&ring[i % GS][lane * 4]);
+            const uint32_t* src = tbase + (size_t) i * ws + lane * 4;
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(dst), "l"(src));
+        }
+        asm volatile("cp.async.commit_group;\n");
+    };
+#pragma unroll
+    for (int i = 0; i < GS - 1; ++i) issue(i);
+    uint2 xn = (0 < cnt && has_row) ? __ldg(xp) : make_uint2(0u, 0u);
+    for (int i = 0; i < cnt; ++i)
+    {
+        issue(i + GS - 1);
+        asm volatile("cp.async.wait_group %0;\n" :: "n"(GS - 1));
+        __syncwarp();
+        const uint32_t w0 = lane < nwords ? ring[i % GS][lane] : 0u;
+        const uint32_t w1 = (nwords > 32 && lane + 32 < nwords) ? ring[i % GS][lane + 32] : 0u;
+        __syncwarp();
+        const uint2 xc = xn;
+        xn = (i + 1 < cnt && has_row) ? __ldg(xp + (size_t) (i + 1) * xs) : make_uint2(0u, 0u);
+        uint32_t A, B, C;
+        if (nwords > 32)
+        {
+            uint32_t a0 = __shfl_sync(0xffffffff, w0, wi0 & 31), a1 = __shfl_sync(0xffffffff, w1, wi0 & 31);
+            uint32_t bb0 = __shfl_sync(0xffffffff, w0, wi1 & 31), bb1 = __shfl_sync(0xffffffff, w1, wi1 & 31);
+            uint32_t c0 = __shfl_sync(0xffffffff, w0, wi2 & 31), c1 = __shfl_sync(0xffffffff, w1, wi2 & 31);
+            A = wi0 >= 32 ? a1 : a0; B = wi1 >= 32 ? bb1 : bb0; C = wi2 >= 32 ? c1 : c0;
+        }
+        else
+        {
+            A = __shfl_sync(0xffffffff, w0, wi0);
+            B = __shfl_sync(0xffffffff, w0, wi1);
+            C = __shfl_sync(0xffffffff, w0, wi2);
+        }
+        uint32_t D = __funnelshift_l(B, A, st0), E = __funnelshift_l(C, B, st0), F = C << st0;
+        half2 d01 = decode_mul1_2(win16<rel_bit(0, KA, HALF)>(D, E, F), win16<rel_bit(1, KA, HALF)>(D, E, F));
+        half2 d23 = decode_mul1_2(win16<rel_bit(2, KA, HALF)>(D, E, F), win16<rel_bit(3, KA, HALF)>(D, E, F));
+        half2 d45 = decode_mul1_2(win16<rel_bit(4, KA, HALF)>(D, E, F), win16<rel_bit(5, KA, HALF)>(D, E, F));
+        half2 d67 = decode_mul1_2(win16<rel_bit(6, KA, HALF)>(D, E, F), win16<rel_bit(7, KA, HALF)>(D, E, F));
+        mma16816(c, h2u(d01), h2u(d45), h2u(d23), h2u(d67), xc.x, xc.y);
+    }
+    asm volatile("cp.async.wait_group 0;\n");
+    red[warp][2 * q][g] = c[0];
+    red[warp][2 * q + 1][g] = c[1];
+    red[warp][2 * q][g + 8] = c[2];
+    red[warp][2 * q + 1][g + 8] = c[3];
+    __syncthreads();
+    if (threadIdx.x < 16 * T)
+    {
+        int r = threadIdx.x >> 4, cc = threadIdx.x & 15;
+        float s = red[0][r][cc] + red[1][r][cc] + red[2][r][cc] + red[3][r][cc];
+        part[((size_t) (j * T + r) * splits + split) * part_stride + nt * 16 + cc] = s;
+    }
+}
+
+// batch_gemv11 on gemv13_body (cp.async-staged tiles). Same arguments and grid.
+extern "C" __global__ void __launch_bounds__(128) batch_gemv13(const Exl3Desc* __restrict__ desc, const uint32_t* __restrict__ xb,
+                                        float* __restrict__ part, int part_stride, int splits, int phase, int T)
+{
+    __shared__ float red[4][8][16];
+    __shared__ __align__(16) uint32_t sw[4][GS][64];
+    int j = blockIdx.y, nt = blockIdx.x, split = blockIdx.z;
+    const Exl3Desc d = desc[j];
+    int tiles_n = d.n / 16, tiles_k = d.k / 16;
+    if (nt >= tiles_n || (phase >= 0 && d.phase != phase)) return;
+    int kt0 = tiles_k * split / splits, kt1 = tiles_k * (split + 1) / splits;
+    const uint2* xbj = (const uint2*) xb + (size_t) j * tiles_k * T * 4;
+    switch (d.half_k * 16 + d.ka)
+    {
+#define G13(KA, H) case H * 16 + KA: gemv13_body<KA, H>(d, xbj, red, sw, nt, kt0, kt1, part, j, T, splits, split, part_stride); break;
+        G13(2, 0) G13(3, 0) G13(4, 0) G13(5, 0) G13(6, 0) G13(7, 0) G13(8, 0)
+        G13(1, 1) G13(2, 1) G13(3, 1) G13(4, 1)
+#undef G13
+        default: __trap();
+    }
+}
+
 // batch_gemv11 on gemv12_body (default; BESPOKE_GEMV12=0: batch_gemv11). Same arguments and grid.
 extern "C" __global__ void batch_gemv12(const Exl3Desc* __restrict__ desc, const uint32_t* __restrict__ xb,
                                         float* __restrict__ part, int part_stride, int splits, int phase, int T)
