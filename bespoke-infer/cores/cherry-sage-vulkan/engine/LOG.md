@@ -55,3 +55,20 @@
   At 7k depth the honest number is 53 t/s.
 - **Verdict:** ADOPTED for the serving config.
 - **Next:** 80 t/s needs less traffic per token, not better placement. Speculation (S3) is the lever.
+
+## L-004 · VRAM accounting: the 262k cache costs 28 %, and the heap was silently over-subscribed
+
+- **Date:** 2026-11-14
+- **Finding 1 (context, at equal residency):** ctx 32,768 and 65,536 with 7,436 experts both give **13.85 ms/token
+  (72.2 t/s)**; ctx 262,144 with the same 7,436 experts gives **18.45 ms/token (54.2 t/s)**. Same expert count, same
+  prompt depth, same KV bytes touched — so the drop is not read volume.
+- **Finding 2 (my own error):** at 262k, 4 GiB of KV + 11 GiB of experts + 2.9 GB of weights = 18.6 GB on a 15.35 GiB
+  budget. The device heap was over-subscribed and the driver paged buffers to system memory. `check_vram` printed the
+  warning at load and I filtered it out of the logs.
+- **Change:** `load_experts` now loads hottest-first and queries `VK_EXT_memory_budget` per expert. `expert-vram-gib`
+  became an upper bound: the engine stops admitting to VRAM when the heap is within 512 MiB of its budget.
+- **Result with the clamp**, ctx 262,144, budget 12 GiB: **15.00 / 15.35 GiB, 5,791 experts resident, 19.25 ms/token
+  (51.9 t/s)**. Kept: predictable, no silent paging, no OOM risk. It costs 2 t/s against the over-subscribed run.
+- **Reading:** at 262k the cache spends 4 GiB of a 15.35 GiB card, which is ~28 % of decode. Shrinking it further
+  (K int8 at per-16 scales, 1.34 GiB) buys roughly +850 experts and does not close the gap.
+- **Verdict:** ADOPTED (safety). The 262k target still needs fewer passes per token — S3, the MTP head.

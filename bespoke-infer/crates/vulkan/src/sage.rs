@@ -126,6 +126,8 @@ pub struct SageEngine<'a> {
     pub route_counts: Vec<Vec<u64>>,
     pub route_hits: u64,
     resident: Vec<Vec<bool>>,
+    /// Per-(layer, expert) use counts that ordered the placement (empty: index order).
+    counts: Vec<Vec<f64>>,
     pf: Option<PrefillBufs>,
     /// BF16 embedding table in host memory (GTT), gathered on the GPU; token ids for the gather.
     embed: Slice,
@@ -459,6 +461,7 @@ impl<'a> SageEngine<'a> {
             route_counts: vec![vec![0; ne]; nl],
             route_hits: 0,
             resident,
+            counts: counts.clone().unwrap_or_default(),
             pf: None,
             embed,
             ids,
@@ -476,26 +479,38 @@ impl<'a> SageEngine<'a> {
     /// in host memory.
     fn load_experts(&mut self) -> Result<()> {
         let ne = self.cfg.num_experts;
-        for pass_vram in [true, false] {
-            for li in 0..self.layers.len() {
-                let l = self.spec.layers.start + li;
-                for e in 0..ne {
-                    if self.resident[li][e] != pass_vram {
-                        continue;
-                    }
-                    for (j, proj) in ["gate_proj", "up_proj", "down_proj"].iter().enumerate() {
-                        let lin = self._ck.exl3(&format!("{P}.layers.{l}.mlp.experts.{e}.{proj}"))?;
-                        let arena = if pass_vram { &mut self.dev } else { &mut self.host };
-                        let t = arena.alloc(&self.vk, lin.trellis.len() * 2)?;
-                        t.write(0, &lin.trellis[..]);
-                        let su = arena.alloc(&self.vk, lin.suh.len() * 2)?;
-                        su.write(0, &lin.suh[..]);
-                        let sv = arena.alloc(&self.vk, lin.svh.len() * 2)?;
-                        sv.write(0, &lin.svh[..]);
-                        self.layers[li].tmpl.write_bytes((e * 3 + j) * DESC_BYTES, &desc_bytes(t.addr, su.addr, sv.addr, &lin, 0, 0));
-                    }
-                    if pass_vram { self.expert_vram += 1 } else { self.expert_host += 1 }
-                }
+        // Hottest first: when the device heap runs short mid-load, the experts that fall to host memory are the
+        // coldest ones. `expert_vram_bytes` is an upper bound, not a demand — silently over-subscribing the heap makes
+        // the driver page buffers to system memory and every read of them costs PCIe.
+        let mut order: Vec<(usize, usize)> = (0..self.layers.len()).flat_map(|li| (0..ne).map(move |e| (li, e))).collect();
+        if self.counts.is_empty() {
+            order.sort_by_key(|(li, e)| (*li, *e));
+        } else {
+            order.sort_by(|a, b| self.counts[a.0][a.1].partial_cmp(&self.counts[b.0][b.1]).unwrap().reverse().then(a.cmp(b)));
+        }
+        let margin = 512u64 << 20;
+        for (li, e) in order {
+            let l = self.spec.layers.start + li;
+            let room = match self.vk.device_heap_usage() {
+                Some((used, budget)) => used + margin < budget,
+                None => self.resident[li][e],
+            };
+            let pass_vram = self.resident[li][e] && room;
+            for (j, proj) in ["gate_proj", "up_proj", "down_proj"].iter().enumerate() {
+                let lin = self._ck.exl3(&format!("{P}.layers.{l}.mlp.experts.{e}.{proj}"))?;
+                let arena = if pass_vram { &mut self.dev } else { &mut self.host };
+                let t = arena.alloc(&self.vk, lin.trellis.len() * 2)?;
+                t.write(0, &lin.trellis[..]);
+                let su = arena.alloc(&self.vk, lin.suh.len() * 2)?;
+                su.write(0, &lin.suh[..]);
+                let sv = arena.alloc(&self.vk, lin.svh.len() * 2)?;
+                sv.write(0, &lin.svh[..]);
+                self.layers[li].tmpl.write_bytes((e * 3 + j) * DESC_BYTES, &desc_bytes(t.addr, su.addr, sv.addr, &lin, 0, 0));
+            }
+            if pass_vram {
+                self.expert_vram += 1;
+            } else {
+                self.expert_host += 1;
             }
         }
         Ok(())
@@ -560,6 +575,34 @@ impl<'a> SageEngine<'a> {
         self.copy_pieces(slot.addr, true)?;
         self.snaps.push((pos, slot));
         Ok(())
+    }
+
+    /// Snapshot positions currently held (the prompt cache's key).
+    pub fn snap_positions(&self) -> Vec<usize> {
+        self.snaps.iter().map(|(p, _)| *p).collect()
+    }
+
+    /// The recurrent-state bytes of the snapshot at `pos`, for the shell's prompt cache.
+    pub fn export_snap(&self, pos: usize) -> Option<Vec<u8>> {
+        let (_, s) = self.snaps.iter().find(|(p, _)| *p == pos)?;
+        // SAFETY: the slot is host-visible memory this arena owns, `bytes` long, and is not written here.
+        Some(unsafe { std::slice::from_raw_parts(s.ptr, s.bytes) }.to_vec())
+    }
+
+    /// Install a snapshot at `pos` from bytes written by `export_snap` (same model, same layer shapes).
+    pub fn import_snap(&mut self, pos: usize, data: &[u8]) -> Result<()> {
+        self.snaps.retain(|(p, _)| *p != pos);
+        let slot = self.host.alloc(&self.vk, data.len())?;
+        ensure!(slot.bytes == data.len(), "state slot {} != {} bytes", slot.bytes, data.len());
+        slot.write_bytes(0, data);
+        self.snaps.push((pos, slot));
+        self.snaps.sort_by_key(|(p, _)| *p);
+        Ok(())
+    }
+
+    /// Drop every sequence-state snapshot.
+    pub fn clear_snaps(&mut self) {
+        self.snaps.clear();
     }
 
     /// Restore the latest checkpoint at a position <= `max_pos` whose tokens are a prefix of `prompt`; returns the
@@ -1277,6 +1320,47 @@ impl<'a> SagePipeline<'a> {
 
     pub fn tokens(&self) -> &[u32] {
         &self.stages[0].tokens
+    }
+
+    /// Positions with a snapshot of the recurrent state (the prompt cache's keys).
+    pub fn snap_positions(&self) -> Vec<usize> {
+        self.stages[0].snap_positions()
+    }
+
+    /// Serialize every stage's snapshot at `pos`: u64 stage count, then (u64 length, bytes) per stage.
+    pub fn export_snap(&self, pos: usize) -> Option<Vec<u8>> {
+        let parts: Vec<Vec<u8>> = self.stages.iter().map(|s| s.export_snap(pos)).collect::<Option<_>>()?;
+        let mut out = Vec::with_capacity(8 + parts.iter().map(|p| p.len() + 8).sum::<usize>());
+        out.extend_from_slice(&(parts.len() as u64).to_le_bytes());
+        for p in parts {
+            out.extend_from_slice(&(p.len() as u64).to_le_bytes());
+            out.extend_from_slice(&p);
+        }
+        Some(out)
+    }
+
+    /// Install a snapshot written by `export_snap` at `pos`. Callers then `restore(prompt, pos)` to load it.
+    pub fn import_snap(&mut self, pos: usize, data: &[u8]) -> Result<()> {
+        ensure!(data.len() >= 8, "snapshot header");
+        let n = u64::from_le_bytes(data[..8].try_into().unwrap()) as usize;
+        ensure!(n == self.stages.len(), "snapshot covers {n} stages, this build has {}", self.stages.len());
+        let mut off = 8usize;
+        for s in &mut self.stages {
+            ensure!(off + 8 <= data.len(), "snapshot truncated");
+            let len = u64::from_le_bytes(data[off..off + 8].try_into().unwrap()) as usize;
+            off += 8;
+            ensure!(off + len <= data.len(), "snapshot truncated");
+            s.import_snap(pos, &data[off..off + len])?;
+            off += len;
+        }
+        Ok(())
+    }
+
+    /// Drop every snapshot (a new conversation replaces the cache's keys).
+    pub fn clear_snaps(&mut self) {
+        for s in &mut self.stages {
+            s.clear_snaps();
+        }
     }
 
     pub fn reset(&mut self) {
