@@ -10,6 +10,7 @@
 //! splits output rows across cores (thread spawns cost tens of µs, far above an expert's budget).
 
 pub mod exl3;
+pub mod gguf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -235,7 +236,7 @@ pub unsafe fn matmul_rows_avx2(w: &Q4Mat, x: &Q8Act, out: *mut f32, r0: usize, r
 /// u8 × s8 dot products into 8 i32 lanes (`vpdpbusd`, AVX-VNNI, VEX-encoded).
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn dpbusd(u: std::arch::x86_64::__m256i, s: std::arch::x86_64::__m256i) -> std::arch::x86_64::__m256i {
+pub(crate) unsafe fn dpbusd(u: std::arch::x86_64::__m256i, s: std::arch::x86_64::__m256i) -> std::arch::x86_64::__m256i {
     use std::arch::x86_64::*;
     let mut acc = _mm256_setzero_si256();
     std::arch::asm!("{{vex}} vpdpbusd {acc}, {u}, {s}", acc = inout(ymm_reg) acc, u = in(ymm_reg) u, s = in(ymm_reg) s,

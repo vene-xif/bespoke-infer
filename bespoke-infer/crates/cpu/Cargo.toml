@@ -8,6 +8,7 @@ version.workspace = true
 [dependencies]
 half.workspace = true
 libc = "0.2"
+bespoke-sdk-weights = { path = "../../sdk/weights" }
 
 [dev-dependencies]
 bespoke-exl3 = { path = "../exl3" }
