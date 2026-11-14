@@ -69,6 +69,7 @@ pub struct GgKernels {
     pub emb: HashMap<GgmlType, CudaFunction>,
     pub perm: CudaFunction,
     pub swiglu: CudaFunction,
+    pub combine_rows: CudaFunction,
 }
 
 impl GgKernels {
@@ -81,6 +82,7 @@ impl GgKernels {
             emb: HashMap::new(),
             perm: m.load_function("gg_perm")?,
             swiglu: m.load_function("gg_swiglu")?,
+            combine_rows: m.load_function("gg_combine_rows")?,
         };
         for t in TYPES {
             let s = suffix(t)?;

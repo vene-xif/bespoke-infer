@@ -337,3 +337,15 @@ extern "C" __global__ void gg_swiglu(const float* __restrict__ g, const float* _
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = g[i] / (1.f + __expf(-g[i])) * u[i];
 }
+
+// Multi-row MoE combine: out[r][i] = Σ_k w[r nr + k] · yd[r nr + k][i] + σ(sg[r]) · sh[r][i].
+extern "C" __global__ void gg_combine_rows(const float* __restrict__ yd, const float* __restrict__ w, const float* __restrict__ sg,
+                                           const float* __restrict__ sh, int nr, int n, int t, float* __restrict__ out)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n * t) return;
+    const int r = i / n, c = i % n;
+    float acc = 0.f;
+    for (int k = 0; k < nr; ++k) acc += w[r * nr + k] * yd[(size_t) (r * nr + k) * n + c];
+    out[i] = acc + 1.f / (1.f + __expf(-sg[r])) * sh[i];
+}

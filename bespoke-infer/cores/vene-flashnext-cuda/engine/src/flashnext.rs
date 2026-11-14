@@ -1386,6 +1386,8 @@ pub struct Engine<'a> {
     pub(crate) gg_lin: HashMap<String, crate::gguf::GgTensor>,
     pub(crate) gg_emb: Option<(bespoke_sdk_weights::gguf::GgmlType, usize)>,
     pub(crate) gg_range: Option<CudaSlice<u64>>,
+    /// moe_gg_rows: the routing weights of the current call (a field so the route launch's borrow ends early).
+    pub(crate) gg_wts: Option<CudaSlice<f32>>,
     mtp_tk_ids: CudaSlice<i32>,
     mtp_tk_vals: CudaSlice<f32>,
     pub(crate) layers: Vec<LayerState>,
@@ -2769,6 +2771,7 @@ impl<'a> Engine<'a> {
                 None
             },
             gg_lin,
+            gg_wts: None,
             gg_emb: gg_emb_t.map(|(_, t, rb)| (t, rb)),
             gg_range: if store.gg_layers.iter().any(|x| x.is_some()) {
                 let offs: Vec<u64> = store.ranges.iter().flat_map(|r| r.iter().map(|&(o, _)| o as u64)).collect();
@@ -3163,6 +3166,9 @@ impl<'a> Engine<'a> {
         ensure!((1..=8).contains(&t), "lin_rows: 1..=8 rows, got {t}");
         if t == 1 {
             return self.lin(name, x);
+        }
+        if let Some(g) = self.gg_lin.get(name) {
+            return self.gg_apply(g, x, t);
         }
         let s = &self.gpu.stream;
         let lin = self.exl3.get(name).ok_or_else(|| anyhow!("exl3 {name} not loaded"))?;
@@ -5187,6 +5193,9 @@ impl<'a> Engine<'a> {
     }
 
     pub(crate) fn moe_multi(&mut self, l: usize, x: &CudaSlice<f32>, t: usize) -> Result<CudaSlice<f32>> {
+        if self.store.gg_layers.get(l).is_some_and(|g| g.is_some()) {
+            return self.moe_gg_rows(l, x, t);
+        }
         let c = self.cfg.clone();
         if t >= 2 && std::env::var("BESPOKE_MOE_DEDUP").as_deref() != Ok("0") {
             return self.moe_multi_dedup(l, x, t);
@@ -6057,6 +6066,91 @@ impl<'a> Engine<'a> {
             let mut b = s.launch_builder(&self.k.moe_combine);
             b.arg(&yd).arg(&wts).arg(&g).arg(&mut out).arg(&nri).arg(&hi);
             unsafe { b.launch(cfg1(h, 256))? };
+        }
+        self.mark("moe")?;
+        Ok(out)
+    }
+
+    /// The MoE block of GGUF layer `l` for t <= 8 rows (verify): every row's routing into route_all (records −1:
+    /// nothing staged), the last row's into route_idx / stage_rec, then the expert kernels over t · nr (row, rank)
+    /// pairs, the shared expert over the t rows and a per-row combine.
+    pub(crate) fn moe_gg_rows(&mut self, l: usize, x: &CudaSlice<f32>, t: usize) -> Result<CudaSlice<f32>> {
+        use cudarc::driver::DevicePtr;
+        if t == 1 {
+            return self.moe_gg(l, x);
+        }
+        ensure!(t <= 8, "moe_gg_rows: {t} rows");
+        let c = self.cfg.clone();
+        let p = format!("{}.mlp", layer_name(&c, l));
+        let s = self.gpu.stream.clone();
+        let nr = c.num_experts_per_tok;
+        let (h, inter) = (c.hidden_size, c.moe_intermediate_size);
+        let gl = self.store.gg_layers[l].ok_or_else(|| anyhow!("layer {l}: no GGUF experts"))?;
+        let logits = self.gemv_t(&format!("{p}.gate.weight"), x, t)?;
+        let (n, kk) = (c.num_experts as i32, nr as i32);
+        let base = l * 8 * nr;
+        {
+            let mut idx = self.route_all.slice_mut(base..base + t * nr);
+            let mut wts = tmp::<f32>(&s, t * nr)?;
+            let mut b = s.launch_builder(&self.k.route);
+            b.arg(&logits).arg(&n).arg(&kk).arg(&mut idx).arg(&mut wts).arg(&0i32);
+            unsafe { b.launch(grid(t, 512, 0))? };
+            self.gg_wts = Some(wts);
+        }
+        for (buf, off, len) in [(self.rec_all.slice(base..base + t * nr).device_ptr(&s).0, 0, t * nr),
+                                (self.stage_rec.slice(l * nr..(l + 1) * nr).device_ptr(&s).0, 0, nr)] {
+            let r = unsafe { cudarc::driver::sys::cuMemsetD32Async(buf + off, 0xFFFF_FFFF, len, s.cu_stream()) };
+            ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "record reset: {r:?}");
+        }
+        {
+            let (src, mut dst) = (self.route_all.slice(base + (t - 1) * nr..base + t * nr), self.route_idx.slice_mut(l * nr..(l + 1) * nr));
+            s.memcpy_dtod(&src, &mut dst)?;
+        }
+        self.mark("moe_route")?;
+        let wts = self.gg_wts.take().unwrap();
+        let k = self.gg_k.as_ref().unwrap();
+        let range = self.gg_range.as_ref().unwrap();
+        let mut hbuf = tmp::<f32>(&s, t * nr * inter)?;
+        let mut yd = tmp::<f32>(&s, t * nr * h)?;
+        let (li, nexp, nri, hi, ii, ti) = (l as i32, c.num_experts as i32, nr as i32, h as i32, inter as i32, t as i32);
+        let store = self.store.dev;
+        {
+            let idx = self.route_all.slice(base..base + t * nr);
+            let (gb, rb, xs) = (gl.gate_bytes as i64, gl.gu_row_bytes as i64, h as i64);
+            let mut b = s.launch_builder(&k.gu[&gl.ty_gu]);
+            b.arg(x).arg(&xs).arg(&idx).arg(&self.resid_dev).arg(&self.cache.slot_tab).arg(&store).arg(range).arg(&li).arg(&nexp)
+                .arg(&nri).arg(&gb).arg(&rb).arg(&hi).arg(&ii).arg(&mut hbuf);
+            let cfg = LaunchConfig { grid_dim: (inter.div_ceil(8) as u32, (t * nr) as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            unsafe { b.launch(cfg)? };
+        }
+        {
+            let idx = self.route_all.slice(base..base + t * nr);
+            let (doff, rb) = ((2 * gl.gate_bytes) as i64, gl.dn_row_bytes as i64);
+            let mut b = s.launch_builder(&k.dn[&gl.ty_dn]);
+            b.arg(&hbuf).arg(&idx).arg(&self.resid_dev).arg(&self.cache.slot_tab).arg(&store).arg(range).arg(&li).arg(&nexp)
+                .arg(&doff).arg(&rb).arg(&ii).arg(&hi).arg(&mut yd);
+            let cfg = LaunchConfig { grid_dim: (h.div_ceil(8) as u32, (t * nr) as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            unsafe { b.launch(cfg)? };
+        }
+        self.mark("moe_experts")?;
+        let sh = format!("{p}.shared_expert");
+        let (g1, u1) = (self.lin_rows(&format!("{sh}.gate_proj"), x, t)?, self.lin_rows(&format!("{sh}.up_proj"), x, t)?);
+        let mut act = tmp::<f32>(&s, g1.len())?;
+        {
+            let ni = g1.len() as i32;
+            let k = self.gg_k.as_ref().unwrap();
+            let mut b = s.launch_builder(&k.swiglu);
+            b.arg(&g1).arg(&u1).arg(&ni).arg(&mut act);
+            unsafe { b.launch(cfg1(g1.len(), 256))? };
+        }
+        let d1 = self.lin_rows(&format!("{sh}.down_proj"), &act, t)?;
+        let sg = self.gemv_t(&format!("{p}.shared_expert_gate.weight"), x, t)?;
+        let mut out = tmp::<f32>(&s, t * h)?;
+        {
+            let k = self.gg_k.as_ref().unwrap();
+            let mut b = s.launch_builder(&k.combine_rows);
+            b.arg(&yd).arg(&wts).arg(&sg).arg(&d1).arg(&nri).arg(&hi).arg(&ti).arg(&mut out);
+            unsafe { b.launch(cfg1(t * h, 256))? };
         }
         self.mark("moe")?;
         Ok(out)
