@@ -17,6 +17,10 @@ __constant__ RopeYarn g_rope;
 // stores x' (attention kernels unchanged) and a streamed layer's host copy holds per-cell records
 // [nkv * hd codes][nkv * hd / 64 fp16 scales]. 0: fp16 K / V, as before.
 __constant__ int g_kvq8;
+// D.S.W13 A7 probe: g_qsaf16 = 1 (BESPOKE_QSA_F16=1, set once at load) rounds every pooled block key to fp16 at its write
+// (stored as f32): the numerics of f16 block keys for the KL / NLL gate before the storage itself is halved.
+__constant__ int g_qsaf16;
+__device__ __forceinline__ float qsa_bk(float v) { return g_qsaf16 ? __half2float(__float2half_rn(v)) : v; }
 #define KVQ_G 64
 __device__ __forceinline__ size_t kvq_rec(int nkv, int hd) { return (size_t) nkv * hd + (size_t) nkv * (hd / KVQ_G) * 2; }
 // x: this thread's value of a 64-thread-aligned group (threads d .. d of a block, group = d / 64); red: 8+ floats of
@@ -612,7 +616,7 @@ extern "C" __global__ void qsa_index(const float* __restrict__ qk_raw, float* __
             rope_sc(ang, i, rot, theta, sn, cs);
             v = d < half_r ? tmp[d] * cs - tmp[d + half_r] * sn : tmp[d] * cs + tmp[d - half_r] * sn;
         }
-        block_keys[(size_t) b * ihd + d] = v;
+        block_keys[(size_t) b * ihd + d] = qsa_bk(v);
         __syncthreads();
     }
     for (int hh = 0; hh < ih; ++hh) q_out[hh * ihd + d] = qs[hh * ihd + d];
@@ -4970,7 +4974,7 @@ extern "C" __global__ void qsa_index2(const float* __restrict__ qk_raw, float* _
         float sn = sn_s[1][d], cs = cs_s[1][d];
         kv = d < half_r ? tmp[d] * cs - tmp[d + half_r] * sn : tmp[d] * cs + tmp[d - half_r] * sn;
     }
-    block_keys[(size_t) b * ihd + d] = kv;
+    block_keys[(size_t) b * ihd + d] = qsa_bk(kv);
 }
 
 // Greedy pick on device: out_i[0] = argmax (ties: lower index), out_f[0] = its softmax probability. One block, 1024 thr.

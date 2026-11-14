@@ -1031,12 +1031,17 @@ pub(crate) fn kvq_rec(cfg: &Config) -> usize {
     kvp + kvp / 64 * 2
 }
 
-/// Write the q8-KV switch into a loaded kernel module's `g_kvq8` (before any graph is captured).
+/// Write the q8-KV switch (`g_kvq8`) and the A7 probe switch (`g_qsaf16`) into a loaded kernel module (before any
+/// graph is captured).
 pub(crate) fn kvq8_set(m: &Arc<cudarc::driver::CudaModule>, s: &Arc<cudarc::driver::CudaStream>) -> Result<()> {
     let b = (kv_q8() as i32).to_le_bytes();
     let mut g = m.get_global("g_kvq8", s)?;
     ensure!(g.len() == 4, "g_kvq8 is {} bytes", g.len());
     s.memcpy_htod(&b, &mut g)?;
+    // D.S.W13 A7 probe: fp16-rounded QSA block keys (BESPOKE_QSA_F16=1; numerics only, storage stays f32).
+    let f = ((std::env::var("BESPOKE_QSA_F16").as_deref() == Ok("1")) as i32).to_le_bytes();
+    let mut g = m.get_global("g_qsaf16", s)?;
+    s.memcpy_htod(&f, &mut g)?;
     s.synchronize()?;
     Ok(())
 }
