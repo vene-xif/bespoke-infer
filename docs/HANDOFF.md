@@ -125,6 +125,9 @@ Status of the D.S queue (all exact; each behind an env switch with the old path 
     `BESPOKE_GDN_QZ=0` off; both used by the G1 verify, AB / QZ also by plain decode);
   - W10 M4 admission by relabelling staging slots (`BESPOKE_STAGE_RELABEL=0` off);
   - W10 M3.2 router + shared-expert gate as one 513-row GEMV in the verify (`BESPOKE_ROUTER_SG=0` off).
+- Built after the batch started (not in its binary; gated by `/mnt/barbara/bespoke/sim/b2gate.sh`, prepared): W0e HC
+  v3 kernels (opt-in `BESPOKE_HC_V3=1`, KL-gated), W0b device-side embedding gather (default on, `BESPOKE_EMB_GPU=0`
+  off; fingerprint arm `emb0`), W1 4a one-sync MTP pick read (exact).
 - Also built: W12 X1 rule in engine/SPEC.md; W3 calibration logging (`BESPOKE_SPEC_CALIB=file`); W13 tools
   (`gpu-nll`, `gpu-mtp-eval --from N`); W6 40.5k int4 draft head from Strata's `draft_vocab_en.bin`
   (`/mnt/barbara/bespoke/draft-head/strata-en40k-q4.bdh`) and `tools/draft_vocab.py`.
