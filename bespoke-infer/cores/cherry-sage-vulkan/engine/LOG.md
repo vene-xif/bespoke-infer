@@ -72,3 +72,23 @@
 - **Reading:** at 262k the cache spends 4 GiB of a 15.35 GiB card, which is ~28 % of decode. Shrinking it further
   (K int8 at per-16 scales, 1.34 GiB) buys roughly +850 experts and does not close the gap.
 - **Verdict:** ADOPTED (safety). The 262k target still needs fewer passes per token — S3, the MTP head.
+
+## L-005 · S3 part 1: the MTP head runs and agrees with the main model on 38 % of positions
+
+- **Date:** 2026-11-14
+- **Change:** `Engine::mtp_step` — the `mtp.*` tensors loaded into the last stage (fc 2h→h, one attention layer with its
+  own KV in the K-f16/V-int8 format, 256 experts + shared expert through the same descriptor path), plus a `rmsnorm`
+  pipe for the fc input. New `cherry-sage-vulkan mtp-check` measures top-1 agreement per position.
+- **Wiring (found the hard way):**
+  - The qkv batch writes each projection into its own row of `ych` floats (desc `yrow` 0/1/2). My first cut packed
+    them back to back and under-allocated the buffer — the head then agreed on **0 of 308** positions.
+  - The fc input order is **embedding first, hidden second**: `[RMSNorm(emb(x_p)); RMSNorm(h_p)]`. Hidden-first
+    agrees on **0 of 382**; embed-first on **146 of 382**.
+- **Result:** top-1 agreement against the main model's actual next token, 382 positions of `ja_prose_129` +
+  `rust_code_257`: **38.2 %** (arithmetic_65: 35.9 %). Feeding the *next* token's embedding instead predicts two
+  ahead at 32 % — so the head's contract is (h_p, emb(x_p)) → x_{p+1}.
+- **Not yet done:** the draft + verify loop (verify T ≤ 8 through the prefill path, GDN state committed only for the
+  accepted prefix, MTP KV filled during prefill). Until that runs there is no speed number.
+- **Verdict:** OPEN (head wired, acceptance measured; the loop decides).
+- **Reopen if:** acceptance stays under ~50 % after the KV is warmed over a long context — a 1-layer drafter at 4 bpw
+  may simply be this weak.

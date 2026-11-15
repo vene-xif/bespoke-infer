@@ -77,6 +77,16 @@ impl<'a> Model<'a> {
         self.eng.snapshot()
     }
 
+    /// The last stage carries an MTP draft head.
+    pub fn has_mtp(&self) -> bool {
+        self.eng.has_mtp()
+    }
+
+    /// One MTP draft step at `pos`: logits for the next token, from the head plus its own KV.
+    pub fn mtp_step(&mut self, tok: u32, pos: usize) -> Result<Vec<f32>> {
+        self.eng.mtp_step(tok, pos)
+    }
+
     /// Roll back to the newest checkpoint at a position <= `max_pos` that prefixes `prompt`.
     pub fn restore(&mut self, prompt: &[u32], max_pos: usize) -> Result<usize> {
         self.eng.restore(prompt, max_pos)

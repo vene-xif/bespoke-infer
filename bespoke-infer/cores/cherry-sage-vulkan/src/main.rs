@@ -97,6 +97,25 @@ enum Cmd {
         #[arg(long)]
         stages: Option<String>,
     },
+    /// Measure the MTP draft head: top-1 agreement with the main model's actual next token, per position.
+    MtpCheck {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        inputs: PathBuf,
+        #[arg(long, value_delimiter = ',')]
+        cases: Vec<String>,
+        #[arg(long, default_value = "6900")]
+        device: String,
+        #[arg(long, default_value_t = 9.0)]
+        expert_gib: f64,
+        #[arg(long)]
+        expert_counts: Option<PathBuf>,
+        #[arg(long)]
+        ctx: Option<usize>,
+        #[arg(long)]
+        stages: Option<String>,
+    },
 }
 
 fn read_counts(p: Option<PathBuf>) -> Result<Option<Vec<Vec<f64>>>> {
@@ -265,6 +284,63 @@ fn main() -> Result<()> {
                     "nonfinite_count": nonfinite, "positions": positions}));
             }
             std::fs::write(out.join("manifest.json"), serde_json::to_vec_pretty(&json!({"engine": "cherry-sage-vulkan", "cases": manifest}))?)?;
+        }
+        Cmd::MtpCheck { model, inputs, cases, device, expert_gib, expert_counts, ctx, stages } => {
+            let inputs = bespoke_oracle::Inputs::open(&inputs)?;
+            let ids: Vec<String> = inputs.cases.keys().filter(|id| cases.is_empty() || cases.contains(id)).cloned().collect();
+            anyhow::ensure!(!ids.is_empty(), "no matching cases");
+            let longest = ids.iter().map(|id| inputs.cases[id].token_ids.len()).max().unwrap_or(0);
+            let ck = Checkpoint::open(&model)?;
+            let opts = Opts { device, expert_gib, ctx: ctx.unwrap_or(longest + 8), counts: read_counts(expert_counts)?, stages };
+            let mut m = Model::load(&ck, &model, opts)?;
+            eprintln!("[sage] {} (MTP head: {})", m.describe(), m.has_mtp());
+            anyhow::ensure!(m.has_mtp(), "this checkpoint has no MTP head");
+            let (mut agree, mut total) = (0usize, 0usize);
+            let mut hits = [0usize; 5];
+            let mut hits2 = [0usize; 5];
+            for id in &ids {
+                let case = &inputs.cases[id];
+                m.reset();
+                let toks = &case.token_ids;
+                let mut logits = m.prefill(&toks[..1])?;
+                let (mut a, mut t) = (0usize, 0usize);
+                for p in 1..toks.len() - 1 {
+                    logits = m.step(toks[p])?;
+                    let ml = m.mtp_step(toks[p], p)?;
+                    let ml2 = m.mtp_step(toks[p + 1], p)?;
+                    let best = ml.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |b, (j, &x)| if x > b.1 { (j, x) } else { b }).0 as u32;
+                    let best2 = ml2.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |b, (j, &x)| if x > b.1 { (j, x) } else { b }).0 as u32;
+                    for d in 1..=4 {
+                        if p + d < toks.len() {
+                            if best == toks[p + d] {
+                                hits[d] += 1;
+                            }
+                            if best2 == toks[p + d] {
+                                hits2[d] += 1;
+                            }
+                        }
+                    }
+                    if std::env::var("BESPOKE_MTP_DEBUG").is_ok() && t < 3 {
+                        let mut top: Vec<(usize, f32)> = ml.iter().enumerate().map(|(j, &x)| (j, x)).collect();
+                        top.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+                        let mut mtop: Vec<(usize, f32)> = logits.iter().enumerate().map(|(j, &x)| (j, x)).collect();
+                        mtop.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+                        eprintln!("[mtpdbg] p={p} want={} mtp_top={:?} main_top={:?} mtp_max={:.3} main_max={:.3}",
+                            toks[p + 1], &top[..5], &mtop[..3], top[0].1, mtop[0].1);
+                    }
+                    if best == toks[p + 1] {
+                        a += 1;
+                    }
+                    t += 1;
+                }
+                let _ = logits;
+                eprintln!("[sage] {id}: MTP top-1 {a}/{t}");
+                agree += a;
+                total += t;
+            }
+            eprintln!("[sage] MTP top-1 agreement {:.4} ({agree}/{total})", agree as f64 / total.max(1) as f64);
+            eprintln!("[sage] offset hits +1..+4: {:?} of {total}", &hits[1..]);
+            eprintln!("[sage] offset hits (embed next token) +1..+4: {:?} of {total}", &hits2[1..]);
         }
     }
     Ok(())

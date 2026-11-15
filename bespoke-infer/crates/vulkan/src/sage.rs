@@ -25,6 +25,7 @@ struct Pipes {
     attn_prep: Pipe,
     attn_partial: Pipe,
     attn_merge: Pipe,
+    rmsnorm: Pipe,
     route: Pipe,
     gu_out: Pipe,
     moe_out: Pipe,
@@ -137,6 +138,31 @@ pub struct SageEngine<'a> {
     pub spec: StageSpec,
     /// Hidden rows out of a stage without the head (readback).
     hout: Slice,
+    /// MTP draft head (last stage only; `None` when the checkpoint has no `mtp.*` tensors).
+    mtp: Option<Mtp>,
+    mtp_in: Slice,
+    mtp_y: Slice,
+    mtp_qkv: Slice,
+    mtp_logits: Slice,
+}
+
+/// MTP draft head (`mtp.*`): fc over [RMSNorm(h); RMSNorm(embed(x))], then one attention + MoE layer, then the head.
+struct Mtp {
+    fc: Batch,
+    qkv: Batch,
+    o: Batch,
+    pre_e: Slice,
+    pre_h: Slice,
+    in_norm: Slice,
+    post_norm: Slice,
+    norm: Slice,
+    qn: Slice,
+    kn: Slice,
+    kc: Slice,
+    vc: Slice,
+    vs: Slice,
+    router_w: Slice,
+    tmpl: Slice,
 }
 
 /// What a pipeline stage holds.
@@ -252,6 +278,7 @@ impl<'a> SageEngine<'a> {
             attn_prep: p("attn_prep", "attn_prep", 112)?,
             attn_partial: p("attn_partial", "attn_partial", 72)?,
             attn_merge: p("attn_merge", "attn_merge", 48)?,
+            rmsnorm: p("rmsnorm", "rmsnorm", 40)?,
             route: p("route", "route", 56)?,
             gu_out: p("gu_out", "gu_out", 48)?,
             moe_out: p("moe_out", "moe_out", 64)?,
@@ -399,6 +426,71 @@ impl<'a> SageEngine<'a> {
             }
             layers.push(Layer { in_norm, post_norm, mixer, router_w, tmpl });
         }
+        // MTP draft head: only the stage that owns the head drafts, and only when the checkpoint has the tensors.
+        let mtp = if spec.head && ck.tensor("mtp.fc.mul1").is_ok() {
+            let ych_mtp = (nh * 2 * hd).max(2 * nkv * hd);
+            let (rw, _) = ck.f32s("mtp.layers.0.mlp.gate.weight")?;
+            let (sw, _) = ck.f32s("mtp.layers.0.mlp.shared_expert_gate.weight")?;
+            let rws: Vec<half::f16> = rw.iter().chain(&sw).map(|&v| half::f16::from_f32(v)).collect();
+            let router_w = dev.alloc(&vk, rws.len() * 2)?;
+            router_w.write(0, &rws);
+            let tmpl = dev.alloc(&vk, (ne + 1) * 3 * DESC_BYTES)?;
+            for (j, proj) in ["gate_proj", "up_proj", "down_proj"].iter().enumerate() {
+                let d = lin_up(&mut dev, &vk, &format!("mtp.layers.0.mlp.shared_expert.{proj}"), 0, 0)?;
+                tmpl.write_bytes((ne * 3 + j) * DESC_BYTES, &d);
+            }
+            // The 256 MTP experts follow the same admission rule as the main ones: VRAM while the heap allows.
+            let margin = 512u64 << 20;
+            for e_ in 0..ne {
+                let room = match vk.device_heap_usage() {
+                    Some((used, budget)) => used + margin * 4 < budget,
+                    None => true,
+                };
+                let arena = if room { &mut dev } else { &mut host };
+                for (j, proj) in ["gate_proj", "up_proj", "down_proj"].iter().enumerate() {
+                    let lin = ck.exl3(&format!("mtp.layers.0.mlp.experts.{e_}.{proj}"))?;
+                    let t = arena.alloc(&vk, lin.trellis.len() * 2)?;
+                    t.write(0, &lin.trellis[..]);
+                    let su = arena.alloc(&vk, lin.suh.len() * 2)?;
+                    su.write(0, &lin.suh[..]);
+                    let sv = arena.alloc(&vk, lin.svh.len() * 2)?;
+                    sv.write(0, &lin.svh[..]);
+                    tmpl.write_bytes((e_ * 3 + j) * DESC_BYTES, &desc_bytes(t.addr, su.addr, sv.addr, &lin, 0, 0));
+                }
+            }
+            let a = "mtp.layers.0.self_attn";
+            let q = lin_up(&mut dev, &vk, &format!("{a}.q_proj"), 0, 0)?;
+            let kk = lin_up(&mut dev, &vk, &format!("{a}.k_proj"), 0, 1)?;
+            let vv = lin_up(&mut dev, &vk, &format!("{a}.v_proj"), 0, 2)?;
+            let mqkv = batch(&mut dev, &vk, &[(q, hid, nh * 2 * hd), (kk, hid, nkv * hd), (vv, hid, nkv * hd)])?;
+            let mo_lin = lin_up(&mut dev, &vk, &format!("{a}.o_proj"), 0, 0)?;
+            let mo = batch(&mut dev, &vk, &[(mo_lin, nh * hd, hid)])?;
+            let fc_lin = lin_up(&mut dev, &vk, "mtp.fc", 0, 0)?;
+            let mfc = batch(&mut dev, &vk, &[(fc_lin, 2 * hid, hid)])?;
+            Some(Mtp {
+                fc: mfc,
+                qkv: mqkv,
+                o: mo,
+                pre_e: f32_dev(&mut dev, &vk, "mtp.pre_fc_norm_embedding.weight")?,
+                pre_h: f32_dev(&mut dev, &vk, "mtp.pre_fc_norm_hidden.weight")?,
+                in_norm: f32_dev(&mut dev, &vk, "mtp.layers.0.input_layernorm.weight")?,
+                post_norm: f32_dev(&mut dev, &vk, "mtp.layers.0.post_attention_layernorm.weight")?,
+                norm: f32_dev(&mut dev, &vk, "mtp.norm.weight")?,
+                qn: f32_dev(&mut dev, &vk, &format!("{a}.q_norm.weight"))?,
+                kn: f32_dev(&mut dev, &vk, &format!("{a}.k_norm.weight"))?,
+                kc: dev.alloc(&vk, max_ctx * nkv * hd * 2)?,
+                vc: dev.alloc(&vk, max_ctx * nkv * hd)?,
+                vs: dev.alloc(&vk, max_ctx * nkv * (hd / 32) * 4)?,
+                router_w,
+                tmpl,
+            })
+        } else {
+            None
+        };
+        let mtp_in = dev.alloc(&vk, 2 * hid * 4)?;
+        let mtp_y = dev.alloc(&vk, hid * 4)?;
+        let mtp_qkv = dev.alloc(&vk, 3 * (nh * 2 * hd).max(2 * nkv * hd) * 4)?;
+        let mtp_logits = rb.alloc(&vk, cfg.vocab_size * 4)?;
         let final_norm = f32_dev(&mut dev, &vk, &format!("{P}.norm.weight"))?;
         let embed = if spec.embed {
             let et = ck.tensor(&format!("{P}.embed_tokens.weight"))?;
@@ -468,6 +560,11 @@ impl<'a> SageEngine<'a> {
             snaps: vec![],
             spec,
             hout,
+            mtp,
+            mtp_in,
+            mtp_y,
+            mtp_qkv,
+            mtp_logits,
         };
         let mut e = e;
         e.load_experts()?;
@@ -878,6 +975,94 @@ impl<'a> SageEngine<'a> {
             return Ok(self.hout.read::<f32>(0, hid));
         }
         Ok(self.logits.read::<f32>(0, c.vocab_size))
+    }
+
+    /// One MTP draft step: `tok` was consumed by the main model at `pos` (so `self.h` holds h_pos). Returns the head's
+    /// logits for the next token. The MTP layer keeps its own KV, so call this at every position you intend to draft at.
+    pub fn mtp_step(&mut self, tok: u32, pos: usize) -> Result<Vec<f32>> {
+        ensure!(pos < self.max_ctx, "context full ({})", self.max_ctx);
+        let c = self.cfg.clone();
+        let (hid, ne, k, inter) = (c.hidden_size, c.num_experts, c.num_experts_per_tok, c.moe_intermediate_size);
+        let (nh, nkv, hd) = (c.num_attention_heads, c.num_key_value_heads, c.head_dim);
+        let rot = (hd as f64 * c.rope_parameters.partial_rotary_factor) as usize;
+        let eps = c.rms_norm_eps as f32;
+        let (fc, o, qkv) = {
+            let m = self.mtp.as_ref().ok_or_else(|| anyhow::anyhow!("this checkpoint has no MTP head"))?;
+            (m.fc, m.o, m.qkv)
+        };
+        let (pre_e, pre_h, in_norm, post_norm, norm_w, qn, kn, kc, vc, vs, router_w, tmpl) = {
+            let m = self.mtp.as_ref().unwrap();
+            (m.pre_e.addr, m.pre_h.addr, m.in_norm.addr, m.post_norm.addr, m.norm.addr, m.qn.addr, m.kn.addr,
+             m.kc.addr, m.vc.addr, m.vs.addr, m.router_w.addr, m.tmpl.addr)
+        };
+        let head = self.head;
+        // RoPE for this position.
+        let half = rot / 2;
+        let mut cs = vec![0f32; rot];
+        for i in 0..half {
+            let inv = 1.0 / c.rope_parameters.rope_theta.powf((2 * i) as f64 / rot as f64);
+            let a = pos as f64 * inv;
+            cs[i] = a.cos() as f32;
+            cs[half + i] = a.sin() as f32;
+        }
+        self.rope.write(0, &cs);
+        self.ids.write(0, &[tok as i32]);
+        let (in2, y, qfull) = (self.mtp_in.addr, self.mtp_y.addr, self.mtp_qkv.addr);
+        // The batch writes each projection into its own row of `ych` floats (desc yrow 0, 1, 2).
+        let ych = (nh * 2 * hd).max(2 * nkv * hd);
+        let kv_off = (ych * 4) as u64;
+        let vv_off = (2 * ych * 4) as u64;
+        self.rec.begin(&self.vk)?;
+        // 1. fc input = [RMSNorm(h, pre_h); RMSNorm(embed(tok), pre_e)] (BESPOKE_MTP_FLIP=1 swaps the halves).
+        let flip = std::env::var("BESPOKE_MTP_FLIP").is_ok();
+        let h_off = if flip { (hid * 4) as u64 } else { 0 };
+        let e_off = if flip { 0 } else { (hid * 4) as u64 };
+        self.rec.dispatch(&self.vk, &self.pipes.rmsnorm,
+            &Push::new().ptr(self.h.addr).ptr(in2 + h_off).ptr(pre_h).i(hid as i32).f(eps).i(1).i(0), (1, 1, 1));
+        self.rec.dispatch(&self.vk, &self.pipes.embed,
+            &Push::new().ptr(self.embed.addr).ptr(self.ids.addr).ptr(in2 + e_off).i(hid as i32),
+            (((hid as u32) / 256).max(1), 1, 1));
+        self.rec.dispatch(&self.vk, &self.pipes.rmsnorm,
+            &Push::new().ptr(in2 + e_off).ptr(in2 + e_off).ptr(pre_e).i(hid as i32).f(eps).i(1).i(0),
+            (1, 1, 1));
+        // 2. fc: 2*hidden -> hidden.
+        self.exl3("gemv_mtp_fc", fc, In { x: in2, stride: 2 * hid, norm: None }, Out::Write { y, stride: hid });
+        // 3. one attention layer.
+        self.exl3("gemv_mtp_qkv", qkv, In { x: y, stride: hid, norm: Some((in_norm, self.xn.addr)) }, Out::Write { y: qfull, stride: (nh * 2 * hd).max(2 * nkv * hd) });
+        let ych = (nh * 2 * hd).max(2 * nkv * hd);
+        self.rec.dispatch(&self.vk, &self.pipes.attn_prep, &Push::new()
+            .ptr(qfull).ptr(qfull + kv_off).ptr(qfull + vv_off).ptr(qn).ptr(kn).ptr(self.q.addr).ptr(self.gate.addr)
+            .ptr(kc).ptr(vc).ptr(self.rope.addr).ptr(vs)
+            .i(nh as i32).i(nkv as i32).i(hd as i32).i(rot as i32).i(pos as i32).f(eps), ((nh + nkv) as u32, 1, 1));
+        let n = pos + 1;
+        let scale = 1.0 / (hd as f32).sqrt();
+        self.rec.dispatch(&self.vk, &self.pipes.attn_partial, &Push::new()
+            .ptr(self.q.addr).ptr(kc).ptr(vc).ptr(vs).ptr(self.pm.addr).ptr(self.pl.addr).ptr(self.pacc.addr)
+            .i(nh as i32).i(nkv as i32).i(n as i32).f(scale), (n.div_ceil(64) as u32, nkv as u32, 1));
+        self.rec.dispatch(&self.vk, &self.pipes.attn_merge, &Push::new()
+            .ptr(self.pm.addr).ptr(self.pl.addr).ptr(self.pacc.addr).ptr(self.gate.addr).ptr(self.mix.addr).i(n as i32),
+            (nh as u32, 1, 1));
+        self.exl3("gemv_mtp_o", o, In { x: self.mix.addr, stride: nh * hd, norm: None }, Out::Add { y, stride: hid });
+        let _ = ych;
+        // 4. MoE (256 experts + shared expert, the same descriptor path as the main layers).
+        self.dense(router_w, y, self.rlog.addr, ne + 1, hid, Some(post_norm));
+        self.rec.dispatch(&self.vk, &self.pipes.route, &Push::new()
+            .ptr(self.rlog.addr).ptr(tmpl).ptr(self.gu_desc.addr).ptr(self.dn_desc.addr).ptr(self.wts.addr)
+            .ptr(self.idx.addr).i(ne as i32).i(k as i32), (1, 1, 1));
+        let gu = Batch { desc: self.gu_desc.addr, n: 2 * k + 2, k_max: hid, n_max: inter };
+        self.exl3("gemv_mtp_gu", gu, In { x: y, stride: hid, norm: Some((post_norm, self.xn.addr)) }, Out::GuAct { act: self.act.addr, rows: k + 1 });
+        let dn = Batch { desc: self.dn_desc.addr, n: k + 1, k_max: inter, n_max: hid };
+        let sg = self.rlog.addr + (ne * 4) as u64;
+        self.exl3("gemv_mtp_dn", dn, In { x: self.act.addr, stride: inter, norm: None }, Out::Moe { h: y, wts: self.wts.addr, sg, k });
+        // 5. Norm + head.
+        self.exl3("gemv_mtp_head", head, In { x: y, stride: hid, norm: Some((norm_w, self.xn.addr)) }, Out::Write { y: self.mtp_logits.addr, stride: c.vocab_size });
+        self.rec.run(&self.vk)?;
+        Ok(self.mtp_logits.read::<f32>(0, c.vocab_size))
+    }
+
+    /// True when this stage carries an MTP head.
+    pub fn has_mtp(&self) -> bool {
+        self.mtp.is_some()
     }
 
     /// Accumulated GPU time per pipeline (BESPOKE_PROF=1): (name, total ms, count).
@@ -1320,6 +1505,16 @@ impl<'a> SagePipeline<'a> {
 
     pub fn tokens(&self) -> &[u32] {
         &self.stages[0].tokens
+    }
+
+    /// The last stage carries an MTP draft head.
+    pub fn has_mtp(&self) -> bool {
+        self.stages.last().is_some_and(|s| s.has_mtp())
+    }
+
+    /// One MTP draft step at `pos` (after the main model consumed `tok` there).
+    pub fn mtp_step(&mut self, tok: u32, pos: usize) -> Result<Vec<f32>> {
+        self.stages.last_mut().ok_or_else(|| anyhow::anyhow!("empty pipeline"))?.mtp_step(tok, pos)
     }
 
     /// Positions with a snapshot of the recurrent state (the prompt cache's keys).
