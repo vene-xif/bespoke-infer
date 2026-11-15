@@ -2552,7 +2552,127 @@ impl Engine<'_> {
         let mut out = s.alloc_zeros::<f32>(t * h)?;
         let k = self.gg_k.as_ref().unwrap();
         let (hi, ii) = (h as i32, inter as i32);
-        for &e in &used {
+        // G.S3 P1 (Strata's grouped expert GEMM): one gather, one gate+up GEMM, one SwiGLU, one down GEMM and one
+        // per-token combine over every used expert (BESPOKE_PF_GROUPED=0: the per-expert loop below).
+        let grouped = std::env::var("BESPOKE_PF_GROUPED").as_deref() != Ok("0")
+            && k.moe_gemm.contains_key(&gl.ty_gu) && k.moe_gemm.contains_key(&gl.ty_dn) && h % 64 == 0 && inter % 64 == 0;
+        if grouped {
+            // experts in chunks of at most BESPOKE_PF_GROUP_ROWS gathered rows (default 8,192: ~230 MB of buffers)
+            let max_rows: usize = std::env::var("BESPOKE_PF_GROUP_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(8192);
+            let mut chunks: Vec<Vec<usize>> = vec![vec![]];
+            let mut nrows = 0;
+            for &e in &used {
+                if nrows > 0 && nrows + span[e].1 > max_rows {
+                    chunks.push(vec![]);
+                    nrows = 0;
+                }
+                chunks.last_mut().unwrap().push(e);
+                nrows += span[e].1;
+            }
+            for ch in &chunks {
+                let o0 = span[ch[0]].0;
+                let rt: usize = ch.iter().map(|&e| span[e].1).sum();
+                let mut wgu: Vec<u64> = vec![];
+                let mut wdn: Vec<u64> = vec![];
+                let mut r0s: Vec<i32> = vec![];
+                let mut rns: Vec<i32> = vec![];
+                // experts neither resident nor in the prefill pool: one bulk H2D copy each into chunk scratch first (the
+                // GEMM's small decode loads would each cross PCIe from the mapped store)
+                let zc: Vec<usize> = ch.iter().copied()
+                    .filter(|&e| self.resid_host[l * ne + e] < 0 && !pool.as_ref().is_some_and(|pl| pl.1.contains_key(&e)))
+                    .collect();
+                let sb = self.cache.slot_bytes;
+                let scratch = tmp::<u8>(&s, zc.len().max(1) * sb)?;
+                let sbase = scratch.device_ptr(&s).0;
+                let mut zaddr = HashMap::new();
+                for (i, &e) in zc.iter().enumerate() {
+                    let (off, len) = self.store.ranges[l][e];
+                    let dst = sbase + (i * sb) as u64;
+                    let r = unsafe { cudarc::driver::sys::cuMemcpyHtoDAsync_v2(dst, self.store.host.add(off) as *const std::ffi::c_void, len, s.cu_stream()) };
+                    ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "grouped prefill staging copy: {r:?}");
+                    zaddr.insert(e, dst);
+                }
+                for &e in ch {
+                    let key = l * ne + e;
+                    let base: u64 = if self.resid_host[key] >= 0 {
+                        self.cache.slot_host[self.resid_host[key] as usize]
+                    } else if let Some(a) = pool.as_ref().and_then(|pl| pl.1.get(&e)) {
+                        *a as u64
+                    } else {
+                        zaddr[&e]
+                    };
+                    let db = match &self.gg_dn[l] {
+                        Some(d) => d.device_ptr(&s).0 + (e * gl.dn_row_bytes * h) as u64,
+                        None => base + 2 * gl.gate_bytes as u64,
+                    };
+                    let (o, n) = span[e];
+                    let mut m = 0;
+                    while m < n {
+                        wgu.push(base);
+                        wdn.push(db);
+                        r0s.push((o - o0 + m) as i32);
+                        rns.push((n - m).min(64) as i32);
+                        m += 64;
+                    }
+                }
+                // GgWork records: {u64 w, i32 row0, i32 rows} = 4 u32 words each
+                let pack = |w: &[u64]| -> Vec<u32> {
+                    w.iter().zip(r0s.iter().zip(&rns)).flat_map(|(&a, (&r0, &rn))| [a as u32, (a >> 32) as u32, r0 as u32, rn as u32]).collect()
+                };
+                let (work_gu, work_dn) = (s.clone_htod(&pack(&wgu))?, s.clone_htod(&pack(&wdn))?);
+                let nw = wgu.len() as u32;
+                let rti = rt as i32;
+                let rows_c = rows_d.slice(o0..o0 + rt);
+                let mut xe = tmp::<f32>(&s, rt * h)?;
+                {
+                    let mut b = s.launch_builder(&k.gather_rows);
+                    b.arg(x).arg(&rows_c).arg(&rti).arg(&hi).arg(&mut xe);
+                    unsafe { b.launch(flat(rt * h))? };
+                }
+                let mut gu = tmp::<f32>(&s, rt * 2 * inter)?;
+                {
+                    let (n2, rb) = ((2 * inter) as i32, gl.gu_row_bytes as i64);
+                    let mut b = s.launch_builder(&k.moe_gemm[&gl.ty_gu]);
+                    b.arg(&work_gu).arg(&xe).arg(&mut gu).arg(&n2).arg(&hi).arg(&rb);
+                    unsafe { b.launch(LaunchConfig { grid_dim: ((2 * inter / 64) as u32, nw, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 })? };
+                }
+                drop(xe);
+                let mut act = tmp::<f32>(&s, rt * inter)?;
+                {
+                    let mut b = s.launch_builder(&k.swiglu_gu);
+                    b.arg(&gu).arg(&rti).arg(&ii).arg(&mut act);
+                    unsafe { b.launch(flat(rt * inter))? };
+                }
+                drop(gu);
+                let mut ye = tmp::<f32>(&s, rt * h)?;
+                {
+                    let rb = gl.dn_row_bytes as i64;
+                    let mut b = s.launch_builder(&k.moe_gemm[&gl.ty_dn]);
+                    b.arg(&work_dn).arg(&act).arg(&mut ye).arg(&hi).arg(&ii).arg(&rb);
+                    unsafe { b.launch(LaunchConfig { grid_dim: ((h / 64) as u32, nw, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 })? };
+                }
+                // token t's rows of this chunk in ascending expert order; weights indexed by the global row
+                let mut tok_rows = vec![-1i32; t * nr];
+                let mut fill = vec![0usize; t];
+                for &e in ch {
+                    let (o, n) = span[e];
+                    for j in 0..n {
+                        let tt = rows_all[o + j] as usize;
+                        tok_rows[tt * nr + fill[tt]] = (o - o0 + j) as i32;
+                        fill[tt] += 1;
+                    }
+                }
+                let tok_d = s.clone_htod(&tok_rows)?;
+                let widx_c = widx_d.slice(o0..o0 + rt);
+                {
+                    let (ti, ki) = (t as i32, nr as i32);
+                    let mut b = s.launch_builder(&k.combine_tok);
+                    b.arg(&ye).arg(&tok_d).arg(&widx_c).arg(&wts).arg(&ti).arg(&ki).arg(&hi).arg(&mut out);
+                    unsafe { b.launch(flat(t * h))? };
+                }
+            }
+        }
+        for &e in if grouped { &[][..] } else { &used[..] } {
             let key = l * ne + e;
             let base: u64 = if self.resid_host[key] >= 0 {
                 self.cache.slot_host[self.resid_host[key] as usize]
