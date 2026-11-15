@@ -2613,7 +2613,7 @@ impl Engine<'_> {
         // G.S3 P1 (Strata's grouped expert GEMM): one gather, one gate+up GEMM, one SwiGLU, one down GEMM and one
         // per-token combine over every used expert (BESPOKE_PF_GROUPED=0: the per-expert loop below).
         let grouped = std::env::var("BESPOKE_PF_GROUPED").as_deref() != Ok("0")
-            && k.moe_gemm.contains_key(&gl.ty_gu) && k.moe_gemm.contains_key(&gl.ty_dn) && h % 64 == 0 && inter % 64 == 0;
+            && k.moe_gemm3.contains_key(&gl.ty_gu) && k.moe_gemm3.contains_key(&gl.ty_dn) && h % 128 == 0 && (2 * inter) % 128 == 0;
         if grouped {
             // experts in chunks of at most BESPOKE_PF_GROUP_ROWS gathered rows (default 8,192: ~230 MB of buffers)
             let max_rows: usize = std::env::var("BESPOKE_PF_GROUP_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(8192);
@@ -2666,8 +2666,8 @@ impl Engine<'_> {
                         None => base + 2 * gl.gate_bytes as u64,
                     };
                     let (o, n) = span[e];
-                    // experts with >= 96 rows: 128-row tiles for gg_moe_gemm2 (listed first), the rest 64-row tiles
-                    let big = n >= 96;
+                    // experts with >= 64 rows: 128-row tiles for gg_moe_gemm3 (listed first), the rest 64-row tiles (gemmh)
+                    let big = n >= 64;
                     let step = if big { 128 } else { 64 };
                     let mut m = 0;
                     while m < n {
@@ -2709,26 +2709,40 @@ impl Engine<'_> {
                 };
                 let rti = rt as i32;
                 let rows_c = rows_d.slice(o0..o0 + rt);
-                let mut xe = tmp::<f32>(&s, rt * h)?;
+                // gathered rows and the SwiGLU product in f16: gemm3 (big items) stages them by cp.async, gemmh reads them
+                let mut xe = tmp::<u16>(&s, rt * h)?;
                 {
-                    let mut b = s.launch_builder(&k.gather_rows);
+                    let mut b = s.launch_builder(&k.gather_h);
                     b.arg(x).arg(&rows_c).arg(&rti).arg(&hi).arg(&mut xe);
                     unsafe { b.launch(flat(rt * h))? };
                 }
+                let launch_h = |b_fn: &CudaFunction, work: &CudaSlice<u32>, off: u32, n_items: u32, xin: &CudaSlice<u16>, yout: &mut CudaSlice<f32>,
+                                nn: usize, kk: usize, rb: i64, threads: u32, bn: usize| -> Result<()> {
+                    if n_items == 0 {
+                        return Ok(());
+                    }
+                    let w = work.slice((off as usize) * 4..);
+                    let (ni, ki) = (nn as i32, kk as i32);
+                    let mut b = s.launch_builder(b_fn);
+                    b.arg(&w).arg(xin).arg(yout).arg(&ni).arg(&ki).arg(&rb);
+                    unsafe { b.launch(LaunchConfig { grid_dim: ((nn / bn) as u32, n_items, 1), block_dim: (threads, 1, 1), shared_mem_bytes: 0 })? };
+                    Ok(())
+                };
+                let _ = &launch;
                 let mut gu = tmp::<f32>(&s, rt * 2 * inter)?;
-                launch(&k.moe_gemm2[&gl.ty_gu], &work_gu, 0, nbig, &xe, &mut gu, 2 * inter, h, gl.gu_row_bytes as i64, 256)?;
-                launch(&k.moe_gemm[&gl.ty_gu], &work_gu, nbig, nsmall, &xe, &mut gu, 2 * inter, h, gl.gu_row_bytes as i64, 128)?;
+                launch_h(&k.moe_gemm3[&gl.ty_gu], &work_gu, 0, nbig, &xe, &mut gu, 2 * inter, h, gl.gu_row_bytes as i64, 256, 128)?;
+                launch_h(&k.moe_gemmh[&gl.ty_gu], &work_gu, nbig, nsmall, &xe, &mut gu, 2 * inter, h, gl.gu_row_bytes as i64, 128, 64)?;
                 drop(xe);
-                let mut act = tmp::<f32>(&s, rt * inter)?;
+                let mut act = tmp::<u16>(&s, rt * inter)?;
                 {
-                    let mut b = s.launch_builder(&k.swiglu_gu);
+                    let mut b = s.launch_builder(&k.swiglu_h);
                     b.arg(&gu).arg(&rti).arg(&ii).arg(&mut act);
                     unsafe { b.launch(flat(rt * inter))? };
                 }
                 drop(gu);
                 let mut ye = tmp::<f32>(&s, rt * h)?;
-                launch(&k.moe_gemm2[&gl.ty_dn], &work_dn, 0, nbig, &act, &mut ye, h, inter, gl.dn_row_bytes as i64, 256)?;
-                launch(&k.moe_gemm[&gl.ty_dn], &work_dn, nbig, nsmall, &act, &mut ye, h, inter, gl.dn_row_bytes as i64, 128)?;
+                launch_h(&k.moe_gemm3[&gl.ty_dn], &work_dn, 0, nbig, &act, &mut ye, h, inter, gl.dn_row_bytes as i64, 256, 128)?;
+                launch_h(&k.moe_gemmh[&gl.ty_dn], &work_dn, nbig, nsmall, &act, &mut ye, h, inter, gl.dn_row_bytes as i64, 128, 64)?;
                 // token t's rows of this chunk in ascending expert order; weights indexed by the global row
                 let mut tok_rows = vec![-1i32; t * nr];
                 let mut fill = vec![0usize; t];

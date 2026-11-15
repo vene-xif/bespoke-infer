@@ -110,6 +110,11 @@ pub struct GgKernels {
     /// G.S3 P1: grouped expert GEMM (prefill) by weight type, and the per-token combine.
     pub moe_gemm: HashMap<GgmlType, CudaFunction>,
     pub moe_gemm2: HashMap<GgmlType, CudaFunction>,
+    /// cuda L-140: grouped GEMMs on f16 gathered rows — gemm3 (128 × 128 tiles, ldmatrix) and gemmh (64 × 64).
+    pub moe_gemm3: HashMap<GgmlType, CudaFunction>,
+    pub moe_gemmh: HashMap<GgmlType, CudaFunction>,
+    pub gather_h: CudaFunction,
+    pub swiglu_h: CudaFunction,
     pub combine_tok: CudaFunction,
     /// G.S3 P1: f16 tensor-core GEMM (prefill dense projections) and the f32 → f16 conversion of its input.
     pub hgemm: CudaFunction,
@@ -145,6 +150,10 @@ impl GgKernels {
             gq_guq: HashMap::new(),
             moe_gemm: HashMap::new(),
             moe_gemm2: HashMap::new(),
+            moe_gemm3: HashMap::new(),
+            moe_gemmh: HashMap::new(),
+            gather_h: m.load_function("gg_gather_rows_h")?,
+            swiglu_h: m.load_function("gg_swiglu_gu_h")?,
             combine_tok: m.load_function("gg_combine_tok")?,
             hgemm: m.load_function("gg_hgemm")?,
             to_f16: m.load_function("gg_f32_to_f16")?,
@@ -159,6 +168,8 @@ impl GgKernels {
         for t in [GgmlType::Q8_0, GgmlType::Q2_0, GgmlType::Q6_K, GgmlType::IQ2_S, GgmlType::IQ3_XXS, GgmlType::IQ4_NL, GgmlType::IQ4_XS] {
             k.moe_gemm.insert(t, m.load_function(&format!("gg_moe_gemm_{}", suffix(t)?))?);
             k.moe_gemm2.insert(t, m.load_function(&format!("gg_moe_gemm2_{}", suffix(t)?))?);
+            k.moe_gemm3.insert(t, m.load_function(&format!("gg_moe_gemm3_{}", suffix(t)?))?);
+            k.moe_gemmh.insert(t, m.load_function(&format!("gg_moe_gemmh_{}", suffix(t)?))?);
             k.gq.insert(t, m.load_function(&format!("gq_gemv_{}", suffix(t)?))?);
             for mq in [1usize, 2, 4, 8] {
                 k.gq_gu.insert((t, mq), m.load_function(&format!("gq_moe_gu_{}_{mq}", suffix(t)?))?);

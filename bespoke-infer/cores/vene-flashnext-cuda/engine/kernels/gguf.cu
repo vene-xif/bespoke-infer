@@ -1263,7 +1263,7 @@ __device__ __forceinline__ void gg_mma16816(float* c, uint32_t a0, uint32_t a1, 
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
-template <int T> __device__ void gg_moe_gemm_body(const GgWork* __restrict__ work, const float* __restrict__ x, float* __restrict__ y,
+template <int T, typename XT = float> __device__ void gg_moe_gemm_body(const GgWork* __restrict__ work, const XT* __restrict__ x, float* __restrict__ y,
                                                   int N, int K, long row_bytes)
 {
     __shared__ __align__(16) half sX[64][64 + 8];
@@ -1274,7 +1274,7 @@ template <int T> __device__ void gg_moe_gemm_body(const GgWork* __restrict__ wor
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, q = lane & 3, gid = lane >> 2;
     const int n0 = blockIdx.x * 64;
     const unsigned char* W = (const unsigned char*) wk.w;
-    const float* xw = x + (size_t) wk.row0 * K;
+    const XT* xw = x + (size_t) wk.row0 * K;
     const int rr = threadIdx.x >> 1, hh = threadIdx.x & 1;   // this thread's weight unit: row rr, half hh of the K step
     const unsigned char* wrow = W + (size_t) (n0 + rr) * row_bytes;
     float c[8][4];
@@ -1299,10 +1299,15 @@ template <int T> __device__ void gg_moe_gemm_body(const GgWork* __restrict__ wor
         for (int i = threadIdx.x; i < 64 * 16; i += blockDim.x)
         {
             const int r = i / 16, cc = (i % 16) * 4;
-            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-            if (r < wk.rows) v = *(const float4*) (xw + (size_t) r * K + k0 + cc);
-            *(half2*) &sX[r][cc] = __floats2half2_rn(v.x, v.y);
-            *(half2*) &sX[r][cc + 2] = __floats2half2_rn(v.z, v.w);
+            if constexpr (sizeof(XT) == 2)
+                *(uint2*) &sX[r][cc] = r < wk.rows ? *(const uint2*) (xw + (size_t) r * K + k0 + cc) : make_uint2(0u, 0u);
+            else
+            {
+                float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+                if (r < wk.rows) v = *(const float4*) (xw + (size_t) r * K + k0 + cc);
+                *(half2*) &sX[r][cc] = __floats2half2_rn(v.x, v.y);
+                *(half2*) &sX[r][cc + 2] = __floats2half2_rn(v.z, v.w);
+            }
         }
         __syncthreads();
 #pragma unroll
@@ -1549,4 +1554,139 @@ extern "C" __global__ void gg_f32_to_f16(const float* __restrict__ x, long n, ha
 {
     const long i = (long) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] = __float2half_rn(x[i]);
+}
+
+// gg_moe_gemm3 (G.S3 P1, cuda L-140): the grouped expert GEMM on gg_hgemm's structure — tile 128 tokens × 128 outputs × 32
+// k, 256 threads (warps 2 × 4, warp tile 64 × 32), ldmatrix fragments; x rows already gathered as f16 and staged by
+// cp.async, the weight tile decoded from the quantized blob (threads 0-127: one 32-value unit each) one K step ahead.
+// Work items of up to 128 rows; N % 128 == 0, K % 32 == 0. y f32 [row0 + t][N].
+template <int T> __device__ void gg_moe_gemm3_body(const GgWork* __restrict__ work, const half* __restrict__ x, float* __restrict__ y,
+                                                   int N, int K, long row_bytes)
+{
+    constexpr int BM = 128, BN = 128, BK = 32, PAD = 8;
+    __shared__ __align__(16) half sA[2][BM][BK + PAD];
+    __shared__ __align__(16) half sB[2][BN][BK + PAD];
+    __shared__ unsigned long long tab[GqTab<T>::words];
+    gq_tab_load<T>(tab);
+    const GgWork wk = work[blockIdx.y];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int n0 = blockIdx.x * BN;
+    const int wm = (warp >> 2) * 64, wn = (warp & 3) * 32;
+    const half* xw = x + (size_t) wk.row0 * K;
+    const unsigned char* wrow = (const unsigned char*) wk.w + (size_t) (n0 + (tid & 127)) * row_bytes;
+    const bool dec = tid < 128;
+    float c[4][4][4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) c[i][j][0] = c[i][j][1] = c[i][j][2] = c[i][j][3] = 0.f;
+    int w8[8];
+    float s0 = 0.f, s1 = 0.f;
+    auto load_x = [&](int b, int k0) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i)
+        {
+            const int ch = tid + i * 256, r = ch >> 2, cc = (ch & 3) * 8;
+            const bool p = r < wk.rows;
+            cp_async16(&sA[b][r][cc], xw + (size_t) (p ? r : 0) * K + k0 + cc, p);
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+    };
+    auto store_w = [&](int b) {
+        if (!dec) return;
+        half2* dst = (half2*) &sB[b][tid][0];
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+        {
+            const float s = i < 4 ? s0 : s1;
+            dst[2 * i] = __floats2half2_rn(s * (float) (signed char) (w8[i]), s * (float) (signed char) (w8[i] >> 8));
+            dst[2 * i + 1] = __floats2half2_rn(s * (float) (signed char) (w8[i] >> 16), s * (float) (signed char) (w8[i] >> 24));
+        }
+    };
+    __syncthreads();   // tab
+    load_x(0, 0);
+    if (dec) wunit32m<T>(wrow, 0, w8, s0, s1, tab);
+    store_w(0);
+    int b = 0;
+    for (int k0 = 0; k0 < K; k0 += BK)
+    {
+        const bool more = k0 + BK < K;
+        if (more)
+        {
+            load_x(b ^ 1, k0 + BK);
+            if (dec) wunit32m<T>(wrow, (k0 + BK) >> 5, w8, s0, s1, tab);
+            asm volatile("cp.async.wait_group 1;\n" ::);
+        }
+        else asm volatile("cp.async.wait_group 0;\n" ::);
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < BK; kk += 16)
+        {
+            uint32_t a[4][4], bb[2][4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+                ldm_x4(a[i][0], a[i][1], a[i][2], a[i][3], &sA[b][wm + i * 16 + (lane & 15)][kk + (lane >> 4) * 8]);
+#pragma unroll
+            for (int j = 0; j < 2; ++j)
+                ldm_x4(bb[j][0], bb[j][1], bb[j][2], bb[j][3], &sB[b][wn + j * 16 + (lane & 7) + ((lane >> 4) << 3)][kk + ((lane >> 3) & 1) * 8]);
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    gg_mma16816(c[i][j], a[i][0], a[i][1], a[i][2], a[i][3], bb[j >> 1][(j & 1) * 2], bb[j >> 1][(j & 1) * 2 + 1]);
+        }
+        if (more) store_w(b ^ 1);
+        __syncthreads();
+        b ^= 1;
+    }
+    const int gid = lane >> 2, q = lane & 3;
+    float* yw = y + (size_t) wk.row0 * N;
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+        {
+            const int r = wm + i * 16 + gid, cn = n0 + wn + j * 8 + 2 * q;
+            if (r < wk.rows) { yw[(size_t) r * N + cn] = c[i][j][0]; yw[(size_t) r * N + cn + 1] = c[i][j][1]; }
+            if (r + 8 < wk.rows) { yw[(size_t) (r + 8) * N + cn] = c[i][j][2]; yw[(size_t) (r + 8) * N + cn + 1] = c[i][j][3]; }
+        }
+}
+#define GG_MOE_GEMMH(NAME, T)                                                                                                    \
+    extern "C" __global__ void __launch_bounds__(128) gg_moe_gemmh_##NAME(const GgWork* work, const half* x, float* y, int N,   \
+                                                                           int K, long row_bytes)                                 \
+    { gg_moe_gemm_body<T, half>(work, x, y, N, K, row_bytes); }
+GG_MOE_GEMMH(iq2_s, GT_IQ2_S)
+GG_MOE_GEMMH(iq3_xxs, GT_IQ3_XXS)
+GG_MOE_GEMMH(iq4_xs, GT_IQ4_XS)
+GG_MOE_GEMMH(iq4_nl, GT_IQ4_NL)
+GG_MOE_GEMMH(q2_0, GT_Q2_0)
+GG_MOE_GEMMH(q6_k, GT_Q6_K)
+GG_MOE_GEMMH(q8_0, GT_Q8_0)
+
+#define GG_MOE_GEMM3(NAME, T)                                                                                                    \
+    extern "C" __global__ void __launch_bounds__(256) gg_moe_gemm3_##NAME(const GgWork* work, const half* x, float* y, int N,   \
+                                                                           int K, long row_bytes)                                 \
+    { gg_moe_gemm3_body<T>(work, x, y, N, K, row_bytes); }
+GG_MOE_GEMM3(iq2_s, GT_IQ2_S)
+GG_MOE_GEMM3(iq3_xxs, GT_IQ3_XXS)
+GG_MOE_GEMM3(iq4_xs, GT_IQ4_XS)
+GG_MOE_GEMM3(iq4_nl, GT_IQ4_NL)
+GG_MOE_GEMM3(q2_0, GT_Q2_0)
+GG_MOE_GEMM3(q6_k, GT_Q6_K)
+GG_MOE_GEMM3(q8_0, GT_Q8_0)
+
+// gathered rows as f16 (gg_gather_rows' f16 twin), and SwiGLU of [gate | up] rows into f16
+extern "C" __global__ void gg_gather_rows_h(const float* __restrict__ x, const int* __restrict__ rows, int n, int h, half* __restrict__ out)
+{
+    const long i = (long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long) n * h) return;
+    out[i] = __float2half_rn(x[(long) rows[i / h] * h + i % h]);
+}
+extern "C" __global__ void gg_swiglu_gu_h(const float* __restrict__ gu, int n, int inter, half* __restrict__ out)
+{
+    const long i = (long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long) n * inter) return;
+    const long r = i / inter, c = i % inter;
+    const float g = gu[r * 2 * inter + c], u = gu[r * 2 * inter + inter + c];
+    out[i] = __float2half_rn(g / (1.f + __expf(-g)) * u);
 }
