@@ -116,6 +116,7 @@ pub struct GgKernels {
     pub gather_h: CudaFunction,
     pub swiglu_h: CudaFunction,
     pub combine_tok: CudaFunction,
+    pub combine_tok4: CudaFunction,
     /// G.S3 P1: f16 tensor-core GEMM (prefill dense projections) and the f32 → f16 conversion of its input.
     pub hgemm: CudaFunction,
     pub to_f16: CudaFunction,
@@ -155,6 +156,7 @@ impl GgKernels {
             gather_h: m.load_function("gg_gather_rows_h")?,
             swiglu_h: m.load_function("gg_swiglu_gu_h")?,
             combine_tok: m.load_function("gg_combine_tok")?,
+            combine_tok4: m.load_function("gg_combine_tok4")?,
             hgemm: m.load_function("gg_hgemm")?,
             to_f16: m.load_function("gg_f32_to_f16")?,
             gq_dn: HashMap::new(),

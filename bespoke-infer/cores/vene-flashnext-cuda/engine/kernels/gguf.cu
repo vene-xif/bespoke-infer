@@ -1690,3 +1690,41 @@ extern "C" __global__ void gg_swiglu_gu_h(const float* __restrict__ gu, int n, i
     const float g = gu[r * 2 * inter + c], u = gu[r * 2 * inter + inter + c];
     out[i] = __float2half_rn(g / (1.f + __expf(-g)) * u);
 }
+
+// gg_combine_tok, one 256-thread block per token: its row list and weights read once into shared memory, columns by
+// float4; the same additions in the same order (bit-identical). h % 4 == 0.
+extern "C" __global__ void __launch_bounds__(256) gg_combine_tok4(const float* __restrict__ y, const int* __restrict__ tok_rows,
+                                                                  const int* __restrict__ widx, const float* __restrict__ w, int k, int h,
+                                                                  float* __restrict__ out)
+{
+    __shared__ int sr[16];
+    __shared__ float sw[16];
+    __shared__ int sn;
+    const int t = blockIdx.x;
+    if (threadIdx.x == 0)
+    {
+        int n = 0;
+        for (int j = 0; j < k; ++j)
+        {
+            const int r = tok_rows[(size_t) t * k + j];
+            if (r < 0) break;
+            sr[n] = r;
+            sw[n] = w[widx[r]];
+            ++n;
+        }
+        sn = n;
+    }
+    __syncthreads();
+    const int n = sn;
+    for (int c = threadIdx.x * 4; c < h; c += blockDim.x * 4)
+    {
+        float4 a = *(float4*) (out + (size_t) t * h + c);
+        for (int j = 0; j < n; ++j)
+        {
+            const float4 v = *(const float4*) (y + (size_t) sr[j] * h + c);
+            const float ww = sw[j];
+            a.x += ww * v.x; a.y += ww * v.y; a.z += ww * v.z; a.w += ww * v.w;
+        }
+        *(float4*) (out + (size_t) t * h + c) = a;
+    }
+}

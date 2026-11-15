@@ -2781,7 +2781,12 @@ impl Engine<'_> {
                 }
                 let tok_d = s.clone_htod(&tok_rows)?;
                 let widx_c = widx_d.slice(o0..o0 + rt);
-                {
+                if h % 4 == 0 && nr <= 16 {
+                    let ki = nr as i32;
+                    let mut b = s.launch_builder(&k.combine_tok4);
+                    b.arg(&ye).arg(&tok_d).arg(&widx_c).arg(&wts).arg(&ki).arg(&hi).arg(&mut out);
+                    unsafe { b.launch(LaunchConfig { grid_dim: (t as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })? };
+                } else {
                     let (ti, ki) = (t as i32, nr as i32);
                     let mut b = s.launch_builder(&k.combine_tok);
                     b.arg(&ye).arg(&tok_d).arg(&widx_c).arg(&wts).arg(&ti).arg(&ki).arg(&hi).arg(&mut out);
