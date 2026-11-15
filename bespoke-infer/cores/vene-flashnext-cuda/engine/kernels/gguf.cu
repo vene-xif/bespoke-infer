@@ -1343,6 +1343,109 @@ GG_MOE_GEMM(q2_0, GT_Q2_0)
 GG_MOE_GEMM(q6_k, GT_Q6_K)
 GG_MOE_GEMM(q8_0, GT_Q8_0)
 
+// gg_moe_gemm v2 (cuda L-139): 256 threads, tile 64 outputs × 128 tokens, K step 32 double-buffered (the next step's
+// weight unit decoded in registers and its x values loaded before this step's mma); work items of up to 128 rows.
+// Same products and summation order as gg_moe_gemm (bit-identical); for experts with many rows (prefill chunks).
+template <int T> __device__ void gg_moe_gemm2_body(const GgWork* __restrict__ work, const float* __restrict__ x, float* __restrict__ y,
+                                                  int N, int K, long row_bytes)
+{
+    __shared__ __align__(16) half sW[2][64][32 + 8];
+    __shared__ __align__(16) half sX[2][128][32 + 8];
+    __shared__ unsigned long long tab[GqTab<T>::words];
+    gq_tab_load<T>(tab);
+    const GgWork wk = work[blockIdx.y];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, q = lane & 3, gid = lane >> 2;
+    const int n0 = blockIdx.x * 64;
+    const int wn = (warp & 3) * 16, wm = (warp >> 2) * 64;
+    const unsigned char* W = (const unsigned char*) wk.w;
+    const float* xw = x + (size_t) wk.row0 * K;
+    const bool dec = threadIdx.x < 64;
+    const int rr = threadIdx.x & 63, hh = 0;
+    const unsigned char* wrow = W + (size_t) (n0 + rr) * row_bytes;
+    float c[8][4];
+#pragma unroll
+    for (int g = 0; g < 8; ++g) c[g][0] = c[g][1] = c[g][2] = c[g][3] = 0.f;
+    int w8[8];
+    float s0 = 0.f, s1 = 0.f;
+    float4 xv[4];
+    __syncthreads();
+    auto fetch = [&](int k0) {
+        if (dec) wunit32m<T>(wrow, k0 >> 5, w8, s0, s1, tab);
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+        {
+            const int i = threadIdx.x + j * 256, r = i / 8, cc = (i % 8) * 4;
+            xv[j] = r < wk.rows ? *(const float4*) (xw + (size_t) r * K + k0 + cc) : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+    };
+    auto store = [&](int b) {
+        if (dec)
+        {
+            half2* dst = (half2*) &sW[b][rr][0];
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+            {
+                const float s = i < 4 ? s0 : s1;
+                dst[2 * i] = __floats2half2_rn(s * (float) (signed char) (w8[i]), s * (float) (signed char) (w8[i] >> 8));
+                dst[2 * i + 1] = __floats2half2_rn(s * (float) (signed char) (w8[i] >> 16), s * (float) (signed char) (w8[i] >> 24));
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+        {
+            const int i = threadIdx.x + j * 256, r = i / 8, cc = (i % 8) * 4;
+            *(half2*) &sX[b][r][cc] = __floats2half2_rn(xv[j].x, xv[j].y);
+            *(half2*) &sX[b][r][cc + 2] = __floats2half2_rn(xv[j].z, xv[j].w);
+        }
+    };
+    fetch(0);
+    store(0);
+    __syncthreads();
+    int b = 0;
+    for (int k0 = 0; k0 < K; k0 += 32)
+    {
+        const bool more = k0 + 32 < K;
+        if (more) fetch(k0 + 32);
+#pragma unroll
+        for (int kk = 0; kk < 2; ++kk)
+        {
+            const half* wa = &sW[b][wn + gid][kk * 16];
+            const half* wb = &sW[b][wn + gid + 8][kk * 16];
+            const uint32_t a0 = *(const uint32_t*) (wa + 2 * q), a1 = *(const uint32_t*) (wb + 2 * q);
+            const uint32_t a2 = *(const uint32_t*) (wa + 8 + 2 * q), a3 = *(const uint32_t*) (wb + 8 + 2 * q);
+#pragma unroll
+            for (int g = 0; g < 8; ++g)
+            {
+                const half* xs = &sX[b][wm + g * 8 + gid][kk * 16];
+                gg_mma16816(c[g], a0, a1, a2, a3, *(const uint32_t*) (xs + 2 * q), *(const uint32_t*) (xs + 8 + 2 * q));
+            }
+        }
+        if (more) store(b ^ 1);
+        __syncthreads();
+        b ^= 1;
+    }
+    const int r0 = n0 + wn + gid, r1 = r0 + 8;
+    float* yw = y + (size_t) wk.row0 * N;
+#pragma unroll
+    for (int g = 0; g < 8; ++g)
+    {
+        const int t0 = wm + g * 8 + 2 * q;
+        if (t0 < wk.rows) { yw[(size_t) t0 * N + r0] = c[g][0]; yw[(size_t) t0 * N + r1] = c[g][2]; }
+        if (t0 + 1 < wk.rows) { yw[(size_t) (t0 + 1) * N + r0] = c[g][1]; yw[(size_t) (t0 + 1) * N + r1] = c[g][3]; }
+    }
+}
+#define GG_MOE_GEMM2(NAME, T)                                                                                                    \
+    extern "C" __global__ void __launch_bounds__(256) gg_moe_gemm2_##NAME(const GgWork* work, const float* x, float* y, int N,  \
+                                                                           int K, long row_bytes)                                 \
+    { gg_moe_gemm2_body<T>(work, x, y, N, K, row_bytes); }
+GG_MOE_GEMM2(iq2_s, GT_IQ2_S)
+GG_MOE_GEMM2(iq3_xxs, GT_IQ3_XXS)
+GG_MOE_GEMM2(iq4_xs, GT_IQ4_XS)
+GG_MOE_GEMM2(iq4_nl, GT_IQ4_NL)
+GG_MOE_GEMM2(q2_0, GT_Q2_0)
+GG_MOE_GEMM2(q6_k, GT_Q6_K)
+GG_MOE_GEMM2(q8_0, GT_Q8_0)
+
 // out[t] += Σ_j w[widx[j]] · y[row j] over token t's rows in ascending expert order (tok_rows[t * k + j], -1 = none):
 // the order of the per-expert scatter-adds (deterministic, independent of the work split).
 extern "C" __global__ void gg_combine_tok(const float* __restrict__ y, const int* __restrict__ tok_rows, const int* __restrict__ widx,

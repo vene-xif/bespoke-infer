@@ -109,6 +109,7 @@ pub struct GgKernels {
     pub gq_guq: HashMap<(GgmlType, usize), CudaFunction>,
     /// G.S3 P1: grouped expert GEMM (prefill) by weight type, and the per-token combine.
     pub moe_gemm: HashMap<GgmlType, CudaFunction>,
+    pub moe_gemm2: HashMap<GgmlType, CudaFunction>,
     pub combine_tok: CudaFunction,
     pub gq_dn: HashMap<(GgmlType, usize), CudaFunction>,
     pub gq_uniq: CudaFunction,
@@ -140,6 +141,7 @@ impl GgKernels {
             gq_gu: HashMap::new(),
             gq_guq: HashMap::new(),
             moe_gemm: HashMap::new(),
+            moe_gemm2: HashMap::new(),
             combine_tok: m.load_function("gg_combine_tok")?,
             gq_dn: HashMap::new(),
             gq_uniq: m.load_function("gq_uniq")?,
@@ -151,6 +153,7 @@ impl GgKernels {
         };
         for t in [GgmlType::Q8_0, GgmlType::Q2_0, GgmlType::Q6_K, GgmlType::IQ2_S, GgmlType::IQ3_XXS, GgmlType::IQ4_NL, GgmlType::IQ4_XS] {
             k.moe_gemm.insert(t, m.load_function(&format!("gg_moe_gemm_{}", suffix(t)?))?);
+            k.moe_gemm2.insert(t, m.load_function(&format!("gg_moe_gemm2_{}", suffix(t)?))?);
             k.gq.insert(t, m.load_function(&format!("gq_gemv_{}", suffix(t)?))?);
             for mq in [1usize, 2, 4, 8] {
                 k.gq_gu.insert((t, mq), m.load_function(&format!("gq_moe_gu_{}_{mq}", suffix(t)?))?);

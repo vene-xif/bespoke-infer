@@ -2592,6 +2592,8 @@ impl Engine<'_> {
                     ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "grouped prefill staging copy: {r:?}");
                     zaddr.insert(e, dst);
                 }
+                let mut big_items: Vec<(u64, u64, i32, i32)> = vec![];
+                let mut small_items: Vec<(u64, u64, i32, i32)> = vec![];
                 for &e in ch {
                     let key = l * ne + e;
                     let base: u64 = if self.resid_host[key] >= 0 {
@@ -2606,14 +2608,26 @@ impl Engine<'_> {
                         None => base + 2 * gl.gate_bytes as u64,
                     };
                     let (o, n) = span[e];
+                    // experts with >= 96 rows: 128-row tiles for gg_moe_gemm2 (listed first), the rest 64-row tiles
+                    let big = n >= 96;
+                    let step = if big { 128 } else { 64 };
                     let mut m = 0;
                     while m < n {
-                        wgu.push(base);
-                        wdn.push(db);
-                        r0s.push((o - o0 + m) as i32);
-                        rns.push((n - m).min(64) as i32);
-                        m += 64;
+                        let rec = (base, db, (o - o0 + m) as i32, (n - m).min(step) as i32);
+                        if big {
+                            big_items.push(rec);
+                        } else {
+                            small_items.push(rec);
+                        }
+                        m += step;
                     }
+                }
+                let nbig = big_items.len() as u32;
+                for &(a, d, r0, rn) in big_items.iter().chain(small_items.iter()) {
+                    wgu.push(a);
+                    wdn.push(d);
+                    r0s.push(r0);
+                    rns.push(rn);
                 }
                 // GgWork records: {u64 w, i32 row0, i32 rows} = 4 u32 words each
                 let pack = |w: &[u64]| -> Vec<u32> {
@@ -2621,6 +2635,20 @@ impl Engine<'_> {
                 };
                 let (work_gu, work_dn) = (s.clone_htod(&pack(&wgu))?, s.clone_htod(&pack(&wdn))?);
                 let nw = wgu.len() as u32;
+                let nsmall = nw - nbig;
+                // one grouped launch per tile kind: gg_moe_gemm2 over the big items, gg_moe_gemm over the rest
+                let launch = |b_fn: &CudaFunction, work: &CudaSlice<u32>, off: u32, n_items: u32, xin: &CudaSlice<f32>, yout: &mut CudaSlice<f32>,
+                              nn: usize, kk: usize, rb: i64, threads: u32| -> Result<()> {
+                    if n_items == 0 {
+                        return Ok(());
+                    }
+                    let w = work.slice((off as usize) * 4..);
+                    let (ni, ki) = (nn as i32, kk as i32);
+                    let mut b = s.launch_builder(b_fn);
+                    b.arg(&w).arg(xin).arg(yout).arg(&ni).arg(&ki).arg(&rb);
+                    unsafe { b.launch(LaunchConfig { grid_dim: ((nn / 64) as u32, n_items, 1), block_dim: (threads, 1, 1), shared_mem_bytes: 0 })? };
+                    Ok(())
+                };
                 let rti = rt as i32;
                 let rows_c = rows_d.slice(o0..o0 + rt);
                 let mut xe = tmp::<f32>(&s, rt * h)?;
@@ -2630,12 +2658,8 @@ impl Engine<'_> {
                     unsafe { b.launch(flat(rt * h))? };
                 }
                 let mut gu = tmp::<f32>(&s, rt * 2 * inter)?;
-                {
-                    let (n2, rb) = ((2 * inter) as i32, gl.gu_row_bytes as i64);
-                    let mut b = s.launch_builder(&k.moe_gemm[&gl.ty_gu]);
-                    b.arg(&work_gu).arg(&xe).arg(&mut gu).arg(&n2).arg(&hi).arg(&rb);
-                    unsafe { b.launch(LaunchConfig { grid_dim: ((2 * inter / 64) as u32, nw, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 })? };
-                }
+                launch(&k.moe_gemm2[&gl.ty_gu], &work_gu, 0, nbig, &xe, &mut gu, 2 * inter, h, gl.gu_row_bytes as i64, 256)?;
+                launch(&k.moe_gemm[&gl.ty_gu], &work_gu, nbig, nsmall, &xe, &mut gu, 2 * inter, h, gl.gu_row_bytes as i64, 128)?;
                 drop(xe);
                 let mut act = tmp::<f32>(&s, rt * inter)?;
                 {
@@ -2645,12 +2669,8 @@ impl Engine<'_> {
                 }
                 drop(gu);
                 let mut ye = tmp::<f32>(&s, rt * h)?;
-                {
-                    let rb = gl.dn_row_bytes as i64;
-                    let mut b = s.launch_builder(&k.moe_gemm[&gl.ty_dn]);
-                    b.arg(&work_dn).arg(&act).arg(&mut ye).arg(&hi).arg(&ii).arg(&rb);
-                    unsafe { b.launch(LaunchConfig { grid_dim: ((h / 64) as u32, nw, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 })? };
-                }
+                launch(&k.moe_gemm2[&gl.ty_dn], &work_dn, 0, nbig, &act, &mut ye, h, inter, gl.dn_row_bytes as i64, 256)?;
+                launch(&k.moe_gemm[&gl.ty_dn], &work_dn, nbig, nsmall, &act, &mut ye, h, inter, gl.dn_row_bytes as i64, 128)?;
                 // token t's rows of this chunk in ascending expert order; weights indexed by the global row
                 let mut tok_rows = vec![-1i32; t * nr];
                 let mut fill = vec![0usize; t];
