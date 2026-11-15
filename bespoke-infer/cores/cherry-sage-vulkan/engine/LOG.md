@@ -440,3 +440,22 @@ the keys, with the K tile staged in shared memory.
 
 Both are recorded because they price the remaining work: the attention restructure is worth at least 8 % before the
 register relief it unlocks, and the GEMM needs a different decomposition rather than a wider tile.
+
+## L-016 — The precision cliff is a boundary, not a threshold; flush tricks are exhausted
+
+Two f16 accumulator sets alternating per q: 5.66 s, **22/24 verify**. ACC_FLUSH 16 with a single set: 6.29 s, 24/24.
+Those two carry the same 16-addition chain per accumulator, and they disagree. So f16 accumulation accuracy near this
+boundary is decided by summation order, not by chain length, and a single 24/24 result is not evidence that a fast
+configuration is safe.
+
+Consequence: every flush-cadence variant sits within noise of the tolerance edge, and none of them can be shipped on
+argmax agreement. The fast end of the range (5.6 s) needs a mixed-precision scheme that keeps a wider accumulator — for
+example two f16 partials summed in f32 every 8 pairs with a compensated add — or accept the ~5 % quality risk
+explicitly. Not something to decide unilaterally.
+
+**Every cheap avenue is now measured.** Tile geometry (rows 32/64/128, cols 64/128), k-step 32/64, flush cadence
+4/8/16/32 and two-accumulator splits, MoE kernel choice (gemv vs tiled GEMM), MoE chunk rows, ubatch 256-4608 including
+its VRAM cliff, expert residency 6-11 GiB, barrier structure, host routing. The survivors are in the shipped build;
+the rest are recorded above with the number that rejected them.
+
+State: **6.17 s = 1,164 tok/s**, 52/52 tests, 24/24 verify.
