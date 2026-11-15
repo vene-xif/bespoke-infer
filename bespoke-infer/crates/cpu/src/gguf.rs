@@ -371,6 +371,30 @@ mod bench {
             let ns = t0.elapsed().as_nanos() as f64 / (20.0 * 256.0 * (h / 32) as f64);
             println!("type {ty}: {ns:.2} ns per 32-value sub-block (single thread, T=1) {}", acc[0]);
         }
+        // cold: 64 distinct IQ2_S + IQ4_NL experts (~128 MB, > L3) cycled one per call, 1 row
+        {
+            let gu_rb = h / 256 * 82;
+            let dn_rb = inter / 32 * 18;
+            let gate_bytes = gu_rb * inter;
+            let ex: Vec<Vec<u8>> = (0..64).map(|_| rnd(2 * gate_bytes + dn_rb * h)).collect();
+            let x = vec![0.1f32; h];
+            let mut out = vec![0f32; h];
+            let th: usize = std::env::var("BESPOKE_GQ_CPU_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
+            let pool = SpinPool::new(th);
+            for rows in [1usize, 2] {
+                let xr = vec![0.1f32; rows * h];
+                let mut outr = vec![0f32; rows * h];
+                let t0 = std::time::Instant::now();
+                for i in 0..256 {
+                    let b = &ex[i % 64];
+                    let job = Job { e: GgExp { base: b.as_ptr(), ty_gu: T_IQ2_S, ty_dn: T_IQ4_NL, gu_rb, dn_rb, gate_bytes },
+                                    rows: (0..rows).collect(), qs: (0..rows).collect() };
+                    forward(&pool, std::slice::from_ref(&job), &xr, h, inter, outr.as_mut_ptr());
+                }
+                println!("cold expert, {rows} row(s), {th} threads: {:.0} us per expert", t0.elapsed().as_secs_f64() * 1e6 / 256.0);
+            }
+            let _ = (&x, &mut out);
+        }
         // forward over 2 IQ2_S + IQ4_NL experts, 1 row, 1 vs 6 threads
         let gu_rb = h / 256 * 82;
         let dn_rb = inter / 32 * 18;
