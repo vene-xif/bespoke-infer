@@ -396,16 +396,26 @@ impl<'a> Engine<'a> {
                 b.arg(&xs).arg(&n).arg(&mut x16);
                 unsafe { b.launch(LaunchConfig { grid_dim: ((m * k).div_ceil(256) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })? };
             }
+            // hg7 (cuda L-164): 128x256x4. BESPOKE_PF_HG7=rule: 128x128x3 (two blocks per SM) unless long K or short M — wins
+            // in isolation on wide-N shapes, not resolvable served; =0: gg_hgemm4. All three give the same outputs.
+            let hg7v = std::env::var("BESPOKE_PF_HG7").unwrap_or_default();
+            let hg7 = hg7v != "0";
+            let bn = if hg7v == "rule" && !(k >= 4096 || m < 1024) { 128 } else { 256 };
             let mut sg = Hg4Segs { s: [Hg4Seg { w: 0, y: 0, n: 0, tile0: 0, ldy: 0, n_off: 0 }; 4], ns: segs.len() as i32, _pad: 0 };
             let mut tiles = 0i32;
             for (i, &(w, y, n, ldy, n_off)) in segs.iter().enumerate() {
                 sg.s[i] = Hg4Seg { w, y: y + (t0 * ldy * 4) as u64, n: n as i32, tile0: tiles, ldy: ldy as i32, n_off: n_off as i32 };
-                tiles += n.div_ceil(256) as i32;
+                tiles += n.div_ceil(bn) as i32;
             }
             let (mi, ki) = (m as i32, k as i32);
-            let mut b = s.launch_builder(&gk.hgemm4);
+            let (f, threads, smem) = match (hg7, bn) {
+                (false, _) => (&gk.hgemm4, 256, 98304),
+                (true, 256) => (&gk.hg7_256, 256, 98304),
+                _ => (&gk.hg7_128, 128, 49152),
+            };
+            let mut b = s.launch_builder(f);
             b.arg(&x16).arg(&sg).arg(&mi).arg(&ki).arg(&tiles).arg(&p);
-            unsafe { b.launch(LaunchConfig { grid_dim: ((m.div_ceil(128) * tiles as usize) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 98304 })? };
+            unsafe { b.launch(LaunchConfig { grid_dim: ((m.div_ceil(128) * tiles as usize) as u32, 1, 1), block_dim: (threads, 1, 1), shared_mem_bytes: smem })? };
             t0 += m;
         }
         Ok(())

@@ -128,7 +128,8 @@ launches (L-151); Strata's verify profiler stamps only its first row group.
 1. N-gram: **owner — no part of the table in RAM** (preload removed, no hot store, no Q8; cuda L-160). The NV2 drive is
    at its random-read limit (~200k/s), which our gather reaches; only overlap is left. Fresh-prompt bench: sim/fng.sh.
    Exception the owner allowed: a ≤500 MiB hot set (BESPOKE_NG_HOT_MIB, ngram-hot.bin, cuda L-161): −2 % on fresh prompts.
-2. Dense GEMM: hg5 is in (cuda L-162: beats cuBLAS on wide N, trails at N = 1024); next the narrow-N case and f16
+2. Dense GEMM: hg7 is in (cuda L-164: 6 / 7 shapes ahead of cuBLAS isolated, served within noise; bench method: 3 s
+   warm-up + round-robin median under `flock /mnt/barbara/bespoke/gpu.lock`). Before: hg5 (cuda L-162: beats cuBLAS on wide N, trails at N = 1024); next the narrow-N case and f16
    producers. (Old note: benchmark hg5 (session scratchpad `hg5.h` / `hgcb2.h`, /tmp/ggcu on VENE; CUTLASS reference headers in
    the syvai-vllm venv's flashinfer package) vs gg_hgemm4 and cuBLAS — done.)
 3. Decode: port Strata's verify orchestration (src/core/verify.cpp around the experts layer: flags A / B / CPU, groups,
@@ -139,6 +140,8 @@ launches (L-151); Strata's verify profiler stamps only its first row group.
 ## 8. Open items for the owner (also in STATUS)
 
 - Quant decision (3.18 vs 3.68); cherry MVP route later (see STATUS).
+- GPU lock: every GPU run (bench, engine, nsys, builds) under `flock /mnt/barbara/bespoke/gpu.lock` — a forked session
+  (ef42a0) works on decode on VENE in parallel.
 - A second Claude session works on cherry (cherry-sage-vulkan) and commits with a broad `git add` — it has swept this
   session's uncommitted files into its commits twice (d0a343e, b964fe0) and does not push.
 

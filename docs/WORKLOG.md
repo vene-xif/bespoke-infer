@@ -1629,3 +1629,7 @@ Entry template:
   cpu_gguf_bench; pool stats in the GGUF tier (cuda L-163). Peer session [704128] owns the dense GEMM work; all GPU runs
   go through `flock /mnt/barbara/bespoke/gpu.lock`.
 - Measured: decode −3.4 % (noisy machine), CPU expert 4-7 % faster.
+
+## G.S4 · hg7 dense GEMM tile family · 2026-11-16
+- Done: hg7 (cuda L-164), default 128x256x4, bit-identical; real-shape bench with thermal warm-up + round-robin median.
+- Measured: isolated, ahead of cuBLAS on 6 of 7 real shapes (516-row tail −5 %); served within noise.

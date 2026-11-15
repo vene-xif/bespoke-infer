@@ -2593,3 +2593,144 @@ template <int NCOLS> __device__ __forceinline__ void mmvq_q6k_body(const unsigne
 #define MMVQ_Q6K(N) extern "C" __global__ void __launch_bounds__(128, 1) mmvq_q6k_c##N(const unsigned char* w, long rb, const MmQ81* x, \
     float* y, long ys, int n_in, int n_out) { mmvq_q6k_body<N>(w, rb, x, y, ys, n_in, n_out); }
 MMVQ_Q6K(1) MMVQ_Q6K(2) MMVQ_Q6K(3) MMVQ_Q6K(4) MMVQ_Q6K(5) MMVQ_Q6K(6) MMVQ_Q6K(7) MMVQ_Q6K(8)
+
+// hg7 (cuda L-164): the gg_hgemm4 mainloop as a tile family (BM x BN of 64 x 64 warp tiles, ST stages) with CUTLASS's
+// address discipline — every LDSM / LDGSTS address one base register plus an immediate (the swizzle is invariant under
+// the fragment / copy row steps), no zfill predicates (clamped rows only feed outputs that are never stored). Fewer
+// instructions and lower power than hgemm4 (which throttles harder under the 280 W cap); bit-identical outputs.
+// prefill.rs runs 128x256x4 (one block per SM); 128x128x3 (two per SM) opt-in (BESPOKE_PF_HG7=rule).
+__device__ __forceinline__ void cp16u(uint32_t s, const void* g) { asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(s), "l"(g)); }
+__device__ __forceinline__ void ldm4u(uint32_t* r, uint32_t s)
+{
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(s));
+}
+template <int BM, int BN, int ST, bool SERP = true, bool UNR = true>
+__device__ __forceinline__ void hg7_body(const half* __restrict__ x, Hg4Segs sg, int M, int K, int TN, int P)
+{
+    constexpr int BK = 32, WN = BN / 64, T = (BM / 64) * (BN / 64) * 32, NA = BM * 4 / T, NB = BN * 4 / T;
+    constexpr int SA = BM * BK * 2, SB = BN * BK * 2, RS = (T / 4) * 64;   // stage bytes, copy row-step bytes
+    extern __shared__ __align__(128) half smem[];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int tm = (M + BM - 1) / BM;
+    const int b = blockIdx.x, per = P * tm, panel = b / per, rr = b % per, pw = min(P, TN - panel * P);
+    const int m0 = (rr / pw) * BM, ntg = panel * P + rr % pw;
+    int si = 0;
+#pragma unroll
+    for (int j = 1; j < 4; ++j) if (j < sg.ns && ntg >= sg.s[j].tile0) si = j;
+    const half* __restrict__ w = sg.s[0].w;
+    float* __restrict__ y = sg.s[0].y;
+    int N = sg.s[0].n, tile0 = 0, ldy = sg.s[0].ldy, n_off = sg.s[0].n_off;
+#pragma unroll
+    for (int j = 1; j < 4; ++j)
+        if (j == si) { w = sg.s[j].w; y = sg.s[j].y; N = sg.s[j].n; tile0 = sg.s[j].tile0; ldy = sg.s[j].ldy; n_off = sg.s[j].n_off; }
+    const int n0 = (ntg - tile0) * BN;
+    const int wm = (warp / WN) * 64, wn = (warp % WN) * 64;
+    const uint32_t sa = (uint32_t) __cvta_generic_to_shared(smem), sb = sa + ST * SA;
+    const int r0 = tid >> 2, cc = tid & 3;
+    const uint32_t dA = sa + hg4_sw(r0, cc) * 2, dB = sb + hg4_sw(r0, cc) * 2;
+    const char* gA[NA];
+    const char* gB[NB];
+#pragma unroll
+    for (int i = 0; i < NA; ++i) gA[i] = (const char*) (x + (size_t) min(m0 + r0 + i * (T / 4), M - 1) * K + cc * 8);
+#pragma unroll
+    for (int i = 0; i < NB; ++i) gB[i] = (const char*) (w + (size_t) min(n0 + r0 + i * (T / 4), N - 1) * K + cc * 8);
+    const int ra = wm + (lane & 15), ca = lane >> 4, rb = wn + (lane & 7) + ((lane >> 4) << 3), cb = (lane >> 3) & 1;
+    const uint32_t fA0 = sa + hg4_sw(ra, ca) * 2, fA1 = sa + hg4_sw(ra, ca + 2) * 2;
+    const uint32_t fB0 = sb + hg4_sw(rb, cb) * 2, fB1 = sb + hg4_sw(rb, cb + 2) * 2;
+    float c[4][8][4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) c[i][j][0] = c[i][j][1] = c[i][j][2] = c[i][j][3] = 0.f;
+    uint32_t af[2][4][4], bf[2][4][4];
+#define HG7_LD(buf, st, kh) { \
+        _Pragma("unroll") for (int i = 0; i < 4; ++i) ldm4u(af[buf][i], ((kh) ? fA1 : fA0) + (st) * SA + i * 1024); \
+        _Pragma("unroll") for (int j = 0; j < 4; ++j) ldm4u(bf[buf][j], ((kh) ? fB1 : fB0) + (st) * SB + j * 1024); }
+#define HG7_CA(st, ko) { _Pragma("unroll") for (int i = 0; i < NA; ++i) cp16u(dA + (st) * SA + i * RS, gA[i] + (ko)); }
+#define HG7_CB(st, ko, i0, i1) { _Pragma("unroll") for (int i = (i0); i < (i1); ++i) cp16u(dB + (st) * SB + i * RS, gB[i] + (ko)); }
+#define HG7_MMA(buf) { \
+        _Pragma("unroll") for (int i = 0; i < 4; ++i) \
+        _Pragma("unroll") for (int jj = 0; jj < 8; ++jj) { const int j = (SERP && (i & 1)) ? 7 - jj : jj; \
+            gg_mma16816(c[i][j], af[buf][i][0], af[buf][i][1], af[buf][i][2], af[buf][i][3], bf[buf][j >> 1][(j & 1) * 2], bf[buf][j >> 1][(j & 1) * 2 + 1]); } }
+    const int nk = K / BK;
+#pragma unroll
+    for (int s = 0; s < ST - 1; ++s)
+    {
+        if (s < nk) { HG7_CA(s, (size_t) s * BK * 2); HG7_CB(s, (size_t) s * BK * 2, 0, NB); }
+        asm volatile("cp.async.commit_group;\n" ::);
+    }
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(ST - 2));
+    __syncthreads();
+    HG7_LD(0, 0, 0);
+    size_t ko = (size_t) (ST - 1) * BK * 2;   // byte offset of the next k tile to copy
+    if constexpr (UNR)
+    {
+        for (int kt0 = 0; kt0 < nk; kt0 += ST)
+        {
+#pragma unroll
+            for (int s = 0; s < ST; ++s)
+            {
+                const int kt = kt0 + s;
+                if (kt >= nk) break;
+                const int sn = (s + ST - 1) % ST;
+                const bool more = kt + ST - 1 < nk;
+                HG7_LD(1, s, 1);
+                if (more) { HG7_CA(sn, ko); HG7_CB(sn, ko, 0, NB / 2); }
+                HG7_MMA(0);
+                if (more) HG7_CB(sn, ko, NB / 2, NB);
+                ko += BK * 2;
+                asm volatile("cp.async.commit_group;\n" ::);
+                asm volatile("cp.async.wait_group %0;\n" ::"n"(ST - 2));
+                __syncthreads();
+                if (kt + 1 < nk) HG7_LD(0, (s + 1) % ST, 0);
+                HG7_MMA(1);
+            }
+        }
+    }
+    else
+    {
+        for (int kt = 0; kt < nk; ++kt)
+        {
+            const int s = kt % ST, sn = (kt + ST - 1) % ST, s1 = (kt + 1) % ST;
+            const bool more = kt + ST - 1 < nk;
+            HG7_LD(1, s, 1);
+            if (more) { HG7_CA(sn, ko); HG7_CB(sn, ko, 0, NB / 2); }
+            HG7_MMA(0);
+            if (more) HG7_CB(sn, ko, NB / 2, NB);
+            ko += BK * 2;
+            asm volatile("cp.async.commit_group;\n" ::);
+            asm volatile("cp.async.wait_group %0;\n" ::"n"(ST - 2));
+            __syncthreads();
+            if (kt + 1 < nk) HG7_LD(0, s1, 0);
+            HG7_MMA(1);
+        }
+    }
+#undef HG7_LD
+#undef HG7_CA
+#undef HG7_CB
+#undef HG7_MMA
+    const int gid = lane >> 2, q = lane & 3;
+    const bool vec = ((ldy | n_off) & 1) == 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+        {
+            const int r = m0 + wm + i * 16 + gid, cn = n0 + wn + j * 8 + 2 * q;
+            if (cn >= N) continue;
+#pragma unroll
+            for (int hh = 0; hh < 2; ++hh)
+            {
+                const int rw = r + hh * 8;
+                if (rw >= M) continue;
+                float* yp = y + (size_t) rw * ldy + n_off + cn;
+                if (vec && cn + 1 < N) *(float2*) yp = make_float2(c[i][j][hh * 2], c[i][j][hh * 2 + 1]);
+                else { yp[0] = c[i][j][hh * 2]; if (cn + 1 < N) yp[1] = c[i][j][hh * 2 + 1]; }
+            }
+        }
+}
+#define HG7K(NAME, BM, BN, ST) \
+    extern "C" __global__ void __launch_bounds__((BM / 64) * (BN / 64) * 32) NAME(const half* __restrict__ x, Hg4Segs sg, int M, int K, int TN, int P) \
+    { hg7_body<BM, BN, ST, false, false>(x, sg, M, K, TN, P); }
+HG7K(gg_hg7_256, 128, 256, 4)
+HG7K(gg_hg7_128, 128, 128, 3)

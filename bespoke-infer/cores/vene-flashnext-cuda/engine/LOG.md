@@ -2423,3 +2423,22 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   cpu_gguf_bench (new: real expert shapes, streamed) rows 1 93 → 88 µs, rows 3 128-152 → 123 µs per expert, identical
   checksums; default on (BESPOKE_IQ_GATHER=0: scalar).
 - Next: with the CPU faster, re-test a higher CPU share (cap 3 / Strata's ~76 % of misses) to cut PCIe staging.
+
+## L-164 · hg7: the dense prefill GEMM as a tile family with CUTLASS's address discipline (default 128x256x4)
+- Real shapes (pf8k, BESPOKE_HG4_SHAPES debug print): mostly M = 1024 micro-batches — 1024×6144→2560 (672 calls),
+  1024×2560→10240+6144 (504), 1024×2560→12288+512+512+640 (168), 4096×640→2560, 4096×2560→640+640, tails 716 / 516.
+- Bench (/tmp/ggcu b6: 3 s thermal warm-up, round-robin ~30 ms windows, median; the 3090 throttles under 280 W, so a
+  back-to-back bench favours whichever runs first — earlier numbers were also polluted by a second session's runs):
+  cuBLAS picks cutlass 128x128_32x4 / 256x128_32x3; at locked clocks it ran 47.7M instructions vs hgemm4 58.9M and
+  sustained 1.62 GHz where ours dropped to 1.33 GHz.
+- hg7 (kernels/gguf.cu hg7_body<BM, BN, ST>): every LDSM / LDGSTS address = one base register + immediate (the swizzle
+  is invariant under the 16-row fragment and T/4-row copy steps; k16 = separate base), no zfill (clamped rows only feed
+  unstored outputs), 45M instructions. Unrolling by the stage count and serpentine MMA order measured worse / neutral.
+  Bit-identical (bench maxdiff 0; pfab outputs "same", KL 0.149291).
+- Sustained medians vs cuBLAS, best tile per shape (two clean runs): 1024×6144 309-312 vs 321-328 µs (256);
+  1024 wide 902-911 vs 922-931 (128x3); 12288-segs 776-798 vs 792-802 (128x3); 4096×640 165-171 vs 192 (128x3);
+  640+640 275-284 vs 282-286 (128x3); 716×6144 293-296 vs 323-326 (256); 516-row tail 619-630 vs 581-597 (LOSS, 4-6 %;
+  64-row tiles, 3 stages, panel width 1-64 and an M-tail split all worse). Old hgemm4: 20-40 % behind cuBLAS sustained.
+- Served (interleaved ×2, noisy: load 5-9 from a second session): hgemm4 2,366 / 2,478, hg7-256 2,418 / 2,493, rule
+  (128x3 for K < 4096 and M ≥ 1024) 2,319 / 2,476 tok/s pf8k / pf32k — within noise. Default hg7 128x256x4;
+  BESPOKE_PF_HG7=rule opts into the 128x128x3 choice, =0 restores hgemm4.

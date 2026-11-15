@@ -614,6 +614,7 @@ reference, not a code base (bespoke-infer CLAUDE.md: from-scratch engine).
     - [x] N-gram: double buffer done (L-159). Owner: no n-gram table in RAM (preload removed, L-160); the drive is at its
       IOPS limit already, so Direct I/O buys nothing. Remaining lever: overlap (first gather vs early layers).
     - [x] P3a hg5 in gg_hgemm4 (L-162, bit-identical, +5-9 % isolated). Open: narrow-N wave quantization, f16 producers.
+    - [x] P3b hg7 tile family (L-164): beats cuBLAS on 6 / 7 real shapes isolated, 516-row tail −5 %; served within noise.
     - [ ] P3 dense GEMM (rest): hg5 (CUTLASS features: precomputed iterators, split cp.async issue, vector epilogue) vs hgemm4 /
       cuBLAS, wire in; f16 producers for the dense inputs (0.18 s per pf32k).
     - [ ] D2 decode: port Strata's verify orchestration (row-group pipelining, host-planned CPU / PCIe split, flat fast

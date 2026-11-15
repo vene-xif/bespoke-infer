@@ -126,6 +126,8 @@ pub struct GgKernels {
     pub hgemm_f: CudaFunction,
     pub hgemm_fm: CudaFunction,
     pub hgemm4: CudaFunction,
+    pub hg7_256: CudaFunction,
+    pub hg7_128: CudaFunction,
     pub combine_tok4l: CudaFunction,
     pub hc_upmix2: CudaFunction,
     pub hc_upmix2r: CudaFunction,
@@ -204,6 +206,16 @@ impl GgKernels {
             hgemm4: {
                 let f = m.load_function("gg_hgemm4")?;
                 f.set_attribute(cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 98304)?;
+                f
+            },
+            hg7_256: {
+                let f = m.load_function("gg_hg7_256")?;
+                f.set_attribute(cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 98304)?;
+                f
+            },
+            hg7_128: {
+                let f = m.load_function("gg_hg7_128")?;
+                f.set_attribute(cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 49152)?;
                 f
             },
             gq_dn: HashMap::new(),
