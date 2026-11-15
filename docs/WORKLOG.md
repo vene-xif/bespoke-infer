@@ -1559,3 +1559,7 @@ Entry template:
 - Measured: see cuda L-137. Multi-seed mean ms per token: ours 12.9-13.6 (~75 t/s), Strata 10.75 (~93 t/s). Gap ~5 ms
   per round at equal drafts.
 
+## G.S · CPU tier on Strata's arithmetic · 2026-11-15
+- Done: maddubs + vpdpwssd per-256 CPU kernels, scale and sign tables; bundle at cap 2 (cuda L-138).
+- Measured: multi-seed 12.66 ms per token (~79 t/s) vs Strata 10.75 (~93); KL 0.1338 (21 cases).
+

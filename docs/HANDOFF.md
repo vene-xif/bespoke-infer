@@ -152,8 +152,8 @@ preload.
 **G.S1 (cuda L-131): served 74.8 t/s at 8k, 70 at 32k** — the oversized IQ4_XS layer (47) keeps its downs static in
 VRAM, slots 2.54 → 2.07 MiB (6,242 → 8,200; Strata 8,270); KL identical; BESPOKE_GG_DN_STATIC=0 reverts. gs.sh EXTRA
 now reaches the core's env. Next: G.S2 CPU tier, profile preload, then the dense Q6_K cost.
-**cuda L-137 (current): GGUF bundle = configs/shell-vene-gguf.toml** (unsloth UD-IQ3_XXS, fused gate/up kernel, CPU tier
-cap 1 with Strata's core pinning; 21-case KL 0.1335). Multi-seed served mean ~75 t/s (12.9-13.6 ms per token) vs
+**cuda L-138 (current): GGUF bundle = configs/shell-vene-gguf.toml** (unsloth UD-IQ3_XXS, fused gate/up kernel, CPU tier
+cap 2 on Strata's CPU arithmetic and core pinning; 21-case KL 0.1338). Multi-seed served mean ~79 t/s (12.66 ms per token) vs
 Strata ~93 t/s on the same quant; seed-1234 numbers alone are misleading (68-84 t/s spread). Gap: ~5 ms per verify
 round at equal drafts. Next: per-round work (expert kernels beside the staging copy, CPU tier speed toward ~60 µs per
 expert in the engine, small kernels).

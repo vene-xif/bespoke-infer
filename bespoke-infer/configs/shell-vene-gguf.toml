@@ -20,9 +20,9 @@ load_timeout_s = 1800
 [core.env]
 # GGUF bundle (WORKPLAN Phase G, cuda L-131..L-137): unsloth UD-IQ3_XXS main model (shards 1-3), the checkpoint's MTP.
 BESPOKE_GGUF = "/mnt/barbara/bespoke/models/Qwen3.8-Flash-Next-UD-IQ3_XXS-gguf/UD-IQ3_XXS"
-# CPU tier: one missed expert per layer on 5 pinned workers, the engine's own threads on cores 0-1 (Strata's layout):
-# rounds -3..-5 %, 21-case KL 0.1322 -> 0.1335 (cuda L-137).
-BESPOKE_GQ_CPU = "1"
+# CPU tier: two missed experts per layer on 5 pinned workers, the engine's own threads on cores 0-1 (Strata's layout);
+# multi-seed 13.6 -> 12.7 ms per token, 21-case KL 0.1322 -> 0.1338 (cuda L-138).
+BESPOKE_GQ_CPU = "2"
 BESPOKE_GQ_CPU_THREADS = "5"
 BESPOKE_CPU_PIN = "2,4,6,8,10"
 BESPOKE_HOST_CPUS = "0,1"

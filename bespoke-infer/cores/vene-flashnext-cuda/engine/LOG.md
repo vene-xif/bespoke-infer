@@ -2053,3 +2053,13 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   no gain; default stays 0.7. At equal drafts (~1.5) our round is ~27.5 ms vs Strata's ~22.5: the gap is ~5 ms per
   round of per-round work.
 
+## L-138 · G.S: CPU tier on Strata's arithmetic; bundle at cap 2
+- bespoke_cpu::gguf super-block types back to per-256 activations, now with Strata's CPU arithmetic: per 32 values and
+  row maddubs(|w|, x·sign) → vpdpwssd with an int16 scale vector (IQ2_S from a 256-entry table, Strata's ScaleVecs),
+  i32 over the super-block, one f32 FMA per super-block; IQ3_XXS signs from a 128 × u64 even-signs table (one
+  set_epi64x of four loads). Single thread per 32 values: IQ2_S 2.94 → 2.14 ns, IQ3_XXS 3.21 → 2.42, IQ4_XS 1.67 → 1.19.
+  Cold expert 97 → 82 µs, warm 69 → 55 (2 rows 95 → 72). In the engine: 104 µs per one-expert post (was 150), 174
+  per two-expert post (was 214).
+- Served multi-seed (11 / 22 / 33, dec8k + dec32k mean ms per token): cap 1 12.74, cap 2 12.66 (no tier 12.9-13.6;
+  Strata 10.75). 21-case KL: cap 1 0.1331, cap 2 0.1338 (no tier 0.1322). configs/shell-vene-gguf.toml → cap 2.
+
