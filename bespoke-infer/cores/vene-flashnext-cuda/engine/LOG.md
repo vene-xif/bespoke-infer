@@ -1955,3 +1955,18 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   interleaved, 2 rounds each): dec8k 66.9 / 66.7 → 75.3 / 74.3 t/s, dec32k 63.5 / 62.1 → 71.0 / 69.4 t/s (31.1 vs
   34.9 ms per round). Same text in every arm (219 / 211 rounds).
 - Note: gs.sh's EXTRA now goes into the temp config's [core.env] (before, it only reached the shell, not the core).
+
+## L-132 · G.S2: CPU tier kernel 230 → 89 µs per cold expert; still a loss in the engine (stays off)
+- bespoke_cpu::gguf rewritten ggml-style: activations per 256 for the super-block types with integer accumulation of
+  (dpbusd × int scale) over the super-block, signs applied to x only (vpsignb with mask | 1), IQ4_NL two blocks per step
+  (one FMA chain was latency-bound: 3.8 → 1.3 ns per 32), Q2_0 against x stored stride-4 permuted per 64 (srlv + and,
+  Σq·x − Σx), AVX2 quantize (scalar round() was libm: 6.7 µs per row → 1.0), down rows four at a time (IQ4_NL).
+  BESPOKE_CPU_PHASES=1 prints phase times, BESPOKE_CPU_PF=n prefetch (no effect; default 2).
+- Single thread per 32 values: IQ2_S 4.8 → 2.4 ns, IQ3_XXS 5.8 → 2.7, IQ4_XS 1.3, IQ4_NL 2.4 → 1.3, Q2_0 2.9 → 1.7.
+  Cold expert (IQ2_S + IQ4_NL, 64 cycled), 6 pinned threads: 230 → 89 µs (warm 62; Strata ~85). Raw 6-thread reads of a
+  cold 2 MB region take 109-121 µs (17-19 GB/s; huge pages no better): the tier is at this box's DRAM limit.
+- Engine (served, seeded): cap 1 unpinned 38.4 ms per round, cap 1 on 5 pinned threads 35.8, cap 2 40.4 vs 31.1 off;
+  166-227 µs per post (DMA staging competes for host DRAM). KL (gk 3 cases) 0.1812 vs 0.1738: per-256 activation
+  scales cost quality. Off by default; reopen if: per-32 activation scales at the same speed and PCIe misses stop
+  dominating DRAM.
+

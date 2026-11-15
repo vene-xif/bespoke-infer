@@ -1519,3 +1519,10 @@ Entry template:
   dec32k 62.8 → 70.2 t/s (`G=<unsloth dir> TAG=… EXTRA="BESPOKE_GG_DN_STATIC=0|1" sim/gs.sh`).
 - Learned: a stray backgrounded `grep -r` over sim/ ran on VENE for 8 minutes during runs — check `ps` before timing.
 
+## G.S2 · CPU tier kernel · 2026-11-15
+- Done: bespoke_cpu::gguf ggml-style rewrite (super-block integer accumulation, SIMD quantize, IQ4_NL unroll, 4-row
+  down, Q2_0 permuted x); tests dot_matches_reference + dot4_and_quantize pass on VENE.
+- Measured: cold expert 230 → 89 µs (6 pinned threads; `BESPOKE_GQ_CPU_THREADS=6 BESPOKE_CPU_PIN=0,2,4,6,8,10 cargo
+  test --release -p bespoke-cpu gguf::bench -- --ignored --nocapture`); raw cold 2 MB read 109 µs → DRAM-bound.
+  Served with the tier on: 35.8-40.4 ms per round vs 31.1 off; KL 0.1812 vs 0.1738. Off by default (cuda L-132).
+

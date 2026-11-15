@@ -599,7 +599,7 @@ reference, not a code base (bespoke-infer CLAUDE.md: from-scratch engine).
     the rest are ≤ 2.08 MiB. Oversize layers keep their down matrices in a static VRAM array (470 MB) and cache gate + up
     only → 2.08 MiB slots, ~+19 % slots net (Strata: 8,270 slots in the same VRAM). Gate: KL identical, served misses
     per round and ms per token.
-  - [ ] G.S2 (from L-130) CPU tier ≤ 100 µs per expert (cold, in the engine): per-256 activation scales with integer
+  - [x] G.S2 (cuda L-132: kernel 230 → 89 µs per cold expert = DRAM limit; in the engine still slower and KL +0.007 → stays off) CPU tier ≤ 100 µs per expert (cold, in the engine): per-256 activation scales with integer
     accumulation, one pool barrier, prefetch; then served A/B with BESPOKE_GQ_CPU 1 / 2.
 - [ ] G.7 Then: copy Strata's GGUF-side methods directly (its MMVQ-style expert GEMV, its draft layer), GGUF MTP.
 
