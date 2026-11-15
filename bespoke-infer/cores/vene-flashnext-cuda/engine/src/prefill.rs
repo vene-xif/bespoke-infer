@@ -511,7 +511,15 @@ impl<'a> Engine<'a> {
         let wupd = if wup0.wtype == 5 { Some(self.w5_f16(wup0)?) } else { None };
         let wup = wupd.as_ref().unwrap_or(wup0);
         let win = wup.shape.iter().skip(1).product::<usize>();
-        if let (Some(k), true) = (pk.hc_upmix.as_ref(), hc == 4 && h % 16 == 0 && win % 16 == 0 && matches!(wup.wtype, 0 | 3)
+        // hc_upmix2 (ldmatrix / cp.async tiles of 128 tokens; bit-identical) for f16 weights over many rows (BESPOKE_PF_UPMIX2=0: off)
+        if let (Some(gk), true) = (self.gg_k.as_ref(), hc == 4 && h % 32 == 0 && win % 32 == 0 && wup.wtype == 0 && wup.shape[0] == hc * h
+            && t >= 256 && std::env::var("BESPOKE_PF_UPMIX2").as_deref() != Ok("0"))
+        {
+            let ini = win as i32;
+            let mut b = s.launch_builder(&gk.hc_upmix2);
+            b.arg(&wup.data).arg(&down).arg(&normed).arg(&mut mixed).arg(&ti).arg(&hi).arg(&ini);
+            unsafe { b.launch(LaunchConfig { grid_dim: ((h / 32) as u32, t.div_ceil(128) as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 67584 })? };
+        } else if let (Some(k), true) = (pk.hc_upmix.as_ref(), hc == 4 && h % 16 == 0 && win % 16 == 0 && matches!(wup.wtype, 0 | 3)
             && (wup.wtype == 0 || win % 32 == 0) && wup.shape[0] == hc * h)
         {
             let (ini, wt) = (win as i32, wup.wtype);

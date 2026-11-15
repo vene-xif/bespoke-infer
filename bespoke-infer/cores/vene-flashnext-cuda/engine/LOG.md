@@ -2098,4 +2098,6 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   cleared at each layer, at the layer's MoE and after the prefill — holding it into the MoE ran gpu-forward out of
   memory); gg_hgemm2f reads f32 activations (converted in registers, no f32 → f16 pass). KL identical. Served (second
   runs): pf8k ~1,920, turn512 ~600, pf32k ~1,920 tok/s (Strata 2,593 / 660 / 2,758).
+- hc_upmix2 (the prefill HC up-mix on the gg_hgemm structure: 128 tokens × 4 streams × 32 columns, ldmatrix,
+  cp.async; same mma sequence and epilogue, bit-identical): 257 → 154 ms per pf8k.
 

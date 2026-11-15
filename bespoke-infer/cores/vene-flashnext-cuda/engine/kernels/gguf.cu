@@ -1901,3 +1901,112 @@ extern "C" __global__ void __launch_bounds__(256) gg_hgemm2f(const float* __rest
             }
         }
 }
+
+// hc_upmix2 (G.S3 P1, cuda L-140): flashnext.cu's hc_upmix on the gg_hgemm structure — tile 128 tokens × 128 W rows
+// (4 streams × 32 hidden columns i0..i0+31; warp w's 32 rows are stream w & 3), K step 32, 2-stage pipeline (W by
+// cp.async, x through registers), ldmatrix, the same mma sequence per output (k ascending in 16s) and the same epilogue
+// (sigmoid of 0 + up, mean over the streams in order): bit-identical. W f16 [4h, in]; dynamic smem 67,584 bytes.
+__device__ __forceinline__ float gg_sigm(float x) { return 1.f / (1.f + expf(-x)); }
+extern "C" __global__ void __launch_bounds__(256) hc_upmix2(const half* __restrict__ w, const float* __restrict__ x,
+    const float* __restrict__ normed, float* __restrict__ mixed, int T, int h, int in)
+{
+    constexpr int HC = 4, BM = 128, BN = 128, BK = 32, LD = BK + 8;
+    extern __shared__ __align__(16) unsigned char gsm[];
+    half* sA = (half*) gsm;                    // [2][BM][LD]
+    half* sB = sA + 2 * BM * LD;               // [2][BN][LD]
+    float* sU = (float*) gsm;                  // [HC][BM][33] after the loop
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int i0 = blockIdx.x * 32, m0 = blockIdx.y * BM;
+    const int wm = (warp >> 2) * 64, wn = (warp & 3) * 32;
+    float c[4][4][4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) c[i][j][0] = c[i][j][1] = c[i][j][2] = c[i][j][3] = 0.f;
+    float4 xr[4];
+    auto fetch_x = [&](int k0) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+        {
+            const int ch = tid + i * 256, r = ch >> 3, cc = (ch & 7) * 4;
+            xr[i] = (m0 + r < T && k0 < in) ? *(const float4*) (x + (size_t) (m0 + r) * in + k0 + cc) : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+    };
+    auto store_x = [&](int st) {
+        half* a = sA + st * BM * LD;
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+        {
+            const int ch = tid + i * 256, r = ch >> 3, cc = (ch & 7) * 4;
+            *(half2*) (a + r * LD + cc) = __floats2half2_rn(xr[i].x, xr[i].y);
+            *(half2*) (a + r * LD + cc + 2) = __floats2half2_rn(xr[i].z, xr[i].w);
+        }
+    };
+    auto load_w = [&](int st, int k0) {
+        half* b = sB + st * BN * LD;
+#pragma unroll
+        for (int i = 0; i < 2; ++i)
+        {
+            const int ch = tid + i * 256, r = ch >> 2, cc = (ch & 3) * 8;
+            const int grow = (r >> 5) * h + i0 + (r & 31);
+            cp_async16(b + r * LD + cc, w + (size_t) grow * in + k0 + cc, k0 < in);
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+    };
+    const int nk = in / BK;
+    fetch_x(0); store_x(0); load_w(0, 0);
+    int b = 0;
+    for (int kt = 0; kt < nk; ++kt)
+    {
+        const bool more = kt + 1 < nk;
+        if (more) { fetch_x((kt + 1) * BK); load_w(b ^ 1, (kt + 1) * BK); asm volatile("cp.async.wait_group 1;\n" ::); }
+        else asm volatile("cp.async.wait_group 0;\n" ::);
+        __syncthreads();
+        const half* a = sA + b * BM * LD;
+        const half* bw = sB + b * BN * LD;
+#pragma unroll
+        for (int kk = 0; kk < BK; kk += 16)
+        {
+            uint32_t af[4][4], bf[2][4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+                ldm_x4(af[i][0], af[i][1], af[i][2], af[i][3], a + (wm + i * 16 + (lane & 15)) * LD + kk + (lane >> 4) * 8);
+#pragma unroll
+            for (int j = 0; j < 2; ++j)
+                ldm_x4(bf[j][0], bf[j][1], bf[j][2], bf[j][3], bw + (wn + j * 16 + (lane & 7) + ((lane >> 4) << 3)) * LD + kk + ((lane >> 3) & 1) * 8);
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    gg_mma16816(c[i][j], af[i][0], af[i][1], af[i][2], af[i][3], bf[j >> 1][(j & 1) * 2], bf[j >> 1][(j & 1) * 2 + 1]);
+        }
+        if (more) store_x(b ^ 1);
+        __syncthreads();
+        b ^= 1;
+    }
+    // epilogue: sU[s][t][j] = sigmoid(0 + up), then mixed = Σ_s sU · normed / HC (s ascending)
+    const int gid = lane >> 2, q = lane & 3, s = warp & 3;
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+        {
+            const int r = wm + i * 16 + gid, jj = j * 8 + 2 * q;
+            sU[(s * BM + r) * 33 + jj] = gg_sigm(0.f + c[i][j][0]);
+            sU[(s * BM + r) * 33 + jj + 1] = gg_sigm(0.f + c[i][j][1]);
+            sU[(s * BM + r + 8) * 33 + jj] = gg_sigm(0.f + c[i][j][2]);
+            sU[(s * BM + r + 8) * 33 + jj + 1] = gg_sigm(0.f + c[i][j][3]);
+        }
+    __syncthreads();
+    const int out = HC * h;
+    for (int idx = tid; idx < BM * 32; idx += 256)
+    {
+        const int tl = idx >> 5, jl = idx & 31, t = m0 + tl, i = i0 + jl;
+        if (t >= T) continue;
+        const float* nr = normed + (size_t) t * out + i;
+        float acc = 0.f;
+#pragma unroll
+        for (int s2 = 0; s2 < HC; ++s2) acc += sU[(s2 * BM + tl) * 33 + jl] * nr[(size_t) s2 * h];
+        mixed[(size_t) t * h + i] = acc / HC;
+    }
+}
