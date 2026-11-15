@@ -10,7 +10,7 @@
 Strata's GSQ-RCO IQ3_S decodes, verifies (speculative == plain, exact), prefills and serves through the shell. KL vs BF16
 on 21 cases 0.184 (our EXL3 3.18 at the same size: 0.166). Speed not yet worked on: 34.8 t/s served at 8k, prefill
 424 t/s at 4k (correctness-first kernels). Unsloth UD-IQ3_XXS (same size): KL 0.131 — best of the three at this size. Owner: bring it to Strata's speed (Phase G
-speed work, in progress): served 74.8 t/s at 8k (cuda L-131; Strata ~88–92). EXL3 path unchanged.
+speed work, in progress): served 77.7 t/s at 8k, 72.9 at 32k (cuda L-133; Strata on the same unsloth quant: 94.8 / 96.4). EXL3 path unchanged.
 
 ## Where things stand
 

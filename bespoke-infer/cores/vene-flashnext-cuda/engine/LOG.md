@@ -1970,3 +1970,21 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   scales cost quality. Off by default; reopen if: per-32 activation scales at the same speed and PCIe misses stop
   dominating DRAM.
 
+## L-133 · G.S: Strata runs the unsloth quant at 95 t/s; expert kernels lose the shared tile → served 77.7 t/s
+- **Target re-measured on the same weights:** Strata with a pack built for UD-IQ3_XXS (tools/iq_pack.py --compat-bf16;
+  shard 4 = the PLE table, downloaded; wrapper parity/wrap/strata-ud3xxs.json, otherwise strata-plain's flags): dec8k
+  94.8 t/s (29.1 ms per round, 2.12 drafts, accept 0.83), dec32k 96.4 (22.1 ms, 1.57 drafts). Same session, its GSQ:
+  100.8 / 85.3. The quant is not what limits us.
+- **Per-row cost is the gap:** our rounds grow ~9 ms per verify row vs Strata's ~5 (intercepts ~10 ms both). The CPU
+  tier with instant answers (BESPOKE_CPU_FAKE=1 timing switch) did not shorten rounds → PCIe misses are not the limiter;
+  L-130's misses ↔ round time link was rows.
+- **Expert kernels far from roofline** (gq_bench.cu microbenchmark, synthetic experts in 2.07 MiB slots, rotating sets):
+  gate/up IQ2_S 291-373 GB/s, down IQ4_NL 416-533, vs a plain read of the same bytes 655-805. L-130's shared-memory row
+  tile (52 KB per block → one block per SM, load and compute serialized) was the main loss; divergent IQ2_S / IQ3_XXS
+  codebook lookups from L1 the next (now in shared memory). New: gate/up 18.9 / 43.8 / 48.9 µs (T1 / T3 / T4, was 28.8 /
+  60.0 / 67.6), down (8 lanes, no tile) 15.9 / 30.1 / 35.7 (was 17.7 / 36.3 / 41.5). Per-type checks vs the original
+  unpackers exact (tcheck.cu); engine KL identical (0.173774).
+- Down at 4 lanes per row (64 rows per block) measured ~3 % faster and matched the reference in isolation, but changed
+  engine KL to 0.1952 — unexplained; 8 lanes kept.
+- Served (seeded): dec8k 74.8 → 77.7 t/s (30.1 ms per round), dec32k 70.2 → 72.9. Strata on the same quant: 94.8 / 96.4.
+

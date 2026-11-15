@@ -76,6 +76,7 @@ impl GgCpu {
                 let post = unsafe { &*(host as *const AtomicI32) };
                 let done = unsafe { &*(host.add(16) as *const AtomicI32) };
                 let stats = std::env::var("BESPOKE_CPU_STATS").is_ok();
+                let fake = std::env::var("BESPOKE_CPU_FAKE").as_deref() == Ok("1");
                 let (mut posts, mut nexp, mut busy) = (0u64, 0u64, 0f64);
                 let mut last = 0i32;
                 while !stop.load(Ordering::Relaxed) {
@@ -107,7 +108,10 @@ impl GgCpu {
                             };
                             jobs.push(Job { e: ex, rows: qs.iter().map(|q| q / nr).collect(), qs });
                         }
-                        bespoke_cpu::gguf::forward(&pool, &jobs, &x, h, inter, (host.add(1024) as *mut f32).add(8 * h));
+                        // BESPOKE_CPU_FAKE=1: timing experiment only — answer without computing (outputs stale).
+                        if !fake {
+                            bespoke_cpu::gguf::forward(&pool, &jobs, &x, h, inter, (host.add(1024) as *mut f32).add(8 * h));
+                        }
                         if stats {
                             posts += 1;
                             nexp += n as u64;

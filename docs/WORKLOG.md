@@ -1526,3 +1526,12 @@ Entry template:
   test --release -p bespoke-cpu gguf::bench -- --ignored --nocapture`); raw cold 2 MB read 109 µs → DRAM-bound.
   Served with the tier on: 35.8-40.4 ms per round vs 31.1 off; KL 0.1812 vs 0.1738. Off by default (cuda L-132).
 
+## G.S · Strata on the unsloth quant; expert kernels without the shared tile · 2026-11-15
+- Done: Strata pack + wrapper for UD-IQ3_XXS (`/mnt/chonker/projects/Strata-data/packs/ud-iq3xxs`,
+  `/mnt/barbara/bespoke/parity/wrap/strata-ud3xxs.json`; shard 4 in `…-gguf/shard4/`, Strata's shard set symlinked in
+  `…-gguf/strata-set/` — our BESPOKE_GGUF dir keeps shards 1-3 only). gq MoE kernels: no shared row tile, codebooks in
+  shared memory (cuda L-133). Bench: `/tmp/ggcu/gq_bench.cu` (copy in the session scratchpad), per-type check `tcheck.cu`.
+- Measured: Strata on UD-IQ3_XXS 94.8 / 96.4 t/s (dec8k / dec32k; `PROF_SEED=1234 POINTS="dec8k dec32k" PROF_NO_NSYS=1
+  STRATA_CFG=…/strata-ud3xxs.json bespoke-infer/tools/prof_run.sh s-ud3xxs strata`). Ours 77.7 / 72.9, KL identical.
+- Learned: our round grows ~9 ms per verify row vs Strata's ~5; the expert kernels were at 45 % of the read ceiling.
+
