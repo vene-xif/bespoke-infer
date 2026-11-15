@@ -2203,3 +2203,16 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   shapes. Engine: all f16 dense GEMM paths (GGUF cached / slab, checkpoint dense, shared-input); 4-case prefill
   byte-equal. BESPOKE_PF_HG4=0: gg_hgemm2f; BESPOKE_PF_HG4_P, BESPOKE_PF_HG4_ROWS.
 - Served (interleaved, 2 each): pf8k 3,353-3,578 vs 3,579-3,585 ms; pf32k 14,358-14,711 vs 14,994-15,219 ms.
+
+## L-147 · G.S3 P1: compact per-chunk combine, residual rows in place, GDN qkv + z in one launch
+- pf32k trace after L-146 (cold table): 428 ms of gaps between each chunk's last down GEMM and its combine (1,925
+  chunks): the host built and copied a t × nr token→row table per chunk (O(t × chunks); 16k passes ~20 chunks per
+  layer) and gg_combine_tok4 ran over every token. gg_combine_tok4l: the chunk's touched tokens only (~40 %), rows in
+  the full table's order; host loop with one HashMap lookup per expert. Bit-identical. BESPOKE_PF_COMBL=0: old.
+- The mixer micro-batch's residual rows are used in place in hs through a non-owning alias (HsAlias: leaked on drop)
+  instead of copied out and back (~94 MB of device copies per micro-batch, 335 ms per pf32k). Bit-identical.
+  BESPOKE_PF_HS_ALIAS=0: copies.
+- GDN in_proj_qkv + in_proj_z through gg_rows_gemm_multi (one x conversion and launch). Bit-identical.
+- gg_f32_to_f16 for the hgemm4 inputs: 202 ms per pf32k (5,152 launches) — next: f16 from the producers.
+- Served (interleaved, 2 each, all three on vs off): pf8k 3,296-3,428 vs 3,405-3,437 ms; pf32k 14,040-14,193 vs
+  14,482-14,642 ms; turn512 621-634 (noisy).

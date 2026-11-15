@@ -1773,8 +1773,17 @@ impl<'a> Engine<'a> {
             while i < t {
                 let n = ub.min(t - i);
                 self.pf_row_abs = p0 + i;
-                let mut hc_rows = tmp::<f32>(&s, n * row)?;
-                s.memcpy_dtod(&hs.slice(i * row..(i + n) * row), &mut hc_rows)?;
+                // The micro-batch's residual rows worked on in place in hs (cuda L-147: copying them out and back was ~94 MB
+                // of device copies per micro-batch, ~0.33 s per pf32k). BESPOKE_PF_HS_ALIAS=0: a copy as before.
+                let alias = std::env::var("BESPOKE_PF_HS_ALIAS").as_deref() != Ok("0");
+                let mut hc_rows = if alias {
+                    use cudarc::driver::DevicePtr;
+                    HsAlias::new(&s, hs.device_ptr(&s).0 + (i * row * 4) as u64, n * row)
+                } else {
+                    let mut r = tmp::<f32>(&s, n * row)?;
+                    s.memcpy_dtod(&hs.slice(i * row..(i + n) * row), &mut r)?;
+                    HsAlias::owned(r)
+                };
                 if c.ple_layer_ids.contains(&(l + 1)) {
                     if ng_all.is_none() {
                         ng_ready(self, &mut ng_all)?;
@@ -1795,7 +1804,10 @@ impl<'a> Engine<'a> {
                 };
                 s.memcpy_dtod(&mixed, &mut mixed_all.slice_mut(i * h..(i + n) * h))?;
                 s.memcpy_dtod(inj.as_ref().unwrap(), &mut inj_all.slice_mut(i * hc..(i + n) * hc))?;
-                s.memcpy_dtod(&hc_rows, &mut hs.slice_mut(i * row..(i + n) * row))?;
+                if !alias {
+                    s.memcpy_dtod(&*hc_rows, &mut hs.slice_mut(i * row..(i + n) * row))?;
+                }
+                drop(hc_rows);
                 i += n;
             }
             if tm {
@@ -1967,6 +1979,41 @@ struct HgSegs {
 }
 unsafe impl cudarc::driver::DeviceRepr for HgSegs {}
 
+/// A device range of another allocation used as a CudaSlice (never freed: leaked on drop), or an owned slice.
+struct HsAlias {
+    s: Option<CudaSlice<f32>>,
+    alias: bool,
+}
+impl HsAlias {
+    fn new(st: &std::sync::Arc<cudarc::driver::CudaStream>, ptr: u64, len: usize) -> HsAlias {
+        // SAFETY: `ptr .. ptr + 4 len` lies inside a live allocation that outlives this alias (the caller's hs).
+        HsAlias { s: Some(unsafe { st.upgrade_device_ptr::<f32>(ptr, len) }), alias: true }
+    }
+    fn owned(x: CudaSlice<f32>) -> HsAlias {
+        HsAlias { s: Some(x), alias: false }
+    }
+}
+impl std::ops::Deref for HsAlias {
+    type Target = CudaSlice<f32>;
+    fn deref(&self) -> &CudaSlice<f32> {
+        self.s.as_ref().unwrap()
+    }
+}
+impl std::ops::DerefMut for HsAlias {
+    fn deref_mut(&mut self) -> &mut CudaSlice<f32> {
+        self.s.as_mut().unwrap()
+    }
+}
+impl Drop for HsAlias {
+    fn drop(&mut self) {
+        if let Some(x) = self.s.take() {
+            if self.alias {
+                x.leak();
+            }
+        }
+    }
+}
+
 /// gg_hgemm4's segment table (kernels/gguf.cu Hg4Seg / Hg4Segs), passed by value.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -2083,8 +2130,14 @@ impl<'a> Engine<'a> {
         let c = self.cfg.clone();
         let p = format!("{P}.layers.{l}.linear_attn");
         let s = self.gpu.stream.clone();
-        let qkv = self.exl3_rows(&format!("{p}.in_proj_qkv"), x, t)?;
-        let z = self.exl3_rows(&format!("{p}.in_proj_z"), x, t)?;
+        let names = [format!("{p}.in_proj_qkv"), format!("{p}.in_proj_z")];
+        let (qkv, z) = match self.gg_rows_gemm_multi(&names, x, t)? {
+            Some(mut v) => {
+                let z = v.pop().unwrap();
+                (v.pop().unwrap(), z)
+            }
+            None => (self.exl3_rows(&names[0], x, t)?, self.exl3_rows(&names[1], x, t)?),
+        };
         let bb = self.dense_rows(&format!("{p}.in_proj_b.weight"), x, t)?;
         let a = self.dense_rows(&format!("{p}.in_proj_a.weight"), x, t)?;
         let ch = qkv.len() / t;
@@ -3137,6 +3190,43 @@ impl Engine<'_> {
                 for g in 0..4 {
                     let (f, th, bn) = if g % 2 == 0 { (&k.moe_gemm3[&gl.ty_dn], 256, 128) } else { (&k.moe_gemmh[&gl.ty_dn], 128, 64) };
                     launch_h(f, &work_dn, offs[g], cnt[g], &act, &mut ye, h, inter, gl.dn_row_bytes as i64, th, bn)?;
+                }
+                // the chunk's touched tokens only (first-touch order) with their rows in the same order as the full table
+                // (cuda L-147: the t × nr table per chunk cost host time and a combine over every token). BESPOKE_PF_COMBL=0: off.
+                if h % 4 == 0 && nr <= 16 && std::env::var("BESPOKE_PF_COMBL").as_deref() != Ok("0") {
+                    let mut slot = vec![-1i32; t];
+                    let mut toks: Vec<i32> = Vec::new();
+                    let mut rows_c: Vec<i32> = Vec::new();
+                    let mut fill_c: Vec<u8> = Vec::new();
+                    for &e in ch {
+                        let (o, n) = span[e];
+                        let le = loc[&e];
+                        for j in 0..n {
+                            let tt = rows_all[o + j] as usize;
+                            let si = if slot[tt] < 0 {
+                                slot[tt] = toks.len() as i32;
+                                toks.push(tt as i32);
+                                rows_c.extend(std::iter::repeat(-1).take(nr));
+                                fill_c.push(0);
+                                toks.len() - 1
+                            } else {
+                                slot[tt] as usize
+                            };
+                            rows_c[si * nr + fill_c[si] as usize] = (le + j) as i32;
+                            fill_c[si] += 1;
+                        }
+                    }
+                    if !toks.is_empty() {
+                        let nt = toks.len();
+                        toks.extend_from_slice(&rows_c);
+                        let td = s.clone_htod(&toks)?;
+                        let (ki, widx_c) = (nr as i32, &ch_widx_d);
+                        let (tl, tr) = (td.slice(..nt), td.slice(nt..));
+                        let mut b = s.launch_builder(&k.combine_tok4l);
+                        b.arg(&ye).arg(&tl).arg(&tr).arg(widx_c).arg(&wts).arg(&ki).arg(&hi).arg(&mut out);
+                        unsafe { b.launch(LaunchConfig { grid_dim: (nt as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })? };
+                    }
+                    continue;
                 }
                 // token t's rows of this chunk in ascending expert order; weights indexed by the global row
                 let mut tok_rows = vec![-1i32; t * nr];

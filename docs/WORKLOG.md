@@ -1600,3 +1600,8 @@ Entry template:
 - Done: Strata pf32k / pf8k nsys traces on UD-IQ3_XXS (prof/strata-ud-pf); gg_hgemm4, a cutlass-style dense f16 GEMM
   (cuda L-146), bit-identical.
 - Measured: served pf8k 3.35-3.58 s (2,148-2,292 tok/s), pf32k 14.36-14.71 s (2,214-2,268 tok/s).
+
+## G.S3 P1 · combine, in-place residual rows · 2026-11-15
+- Done: compact per-chunk combine, hs alias in the mixer micro-batches, GDN qkv + z in one launch (cuda L-147).
+- Measured: served pf8k 3.30-3.43 s (2,240-2,330 tok/s), pf32k 14.04-14.19 s (2,295-2,320), turn512 ~620-630.
+  Strata 2,593 / 660 / 2,758. VENE was swapping (7.5 GB) and compacting memory during part of the session (drift).

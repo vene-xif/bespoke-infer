@@ -126,6 +126,7 @@ pub struct GgKernels {
     pub hgemm_f: CudaFunction,
     pub hgemm_fm: CudaFunction,
     pub hgemm4: CudaFunction,
+    pub combine_tok4l: CudaFunction,
     pub hc_upmix2: CudaFunction,
     pub stage_part: CudaFunction,
     /// cuda L-141: two-rows-per-lane-group GEMVs (Q6_K / Q8_0) by (type, lanes 16 / 32).
@@ -193,6 +194,7 @@ impl GgKernels {
                 f.set_attribute(cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 92160)?;
                 f
             },
+            combine_tok4l: m.load_function("gg_combine_tok4l")?,
             hgemm4: {
                 let f = m.load_function("gg_hgemm4")?;
                 f.set_attribute(cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 98304)?;

@@ -1738,6 +1738,45 @@ extern "C" __global__ void __launch_bounds__(256) gg_combine_tok4(const float* _
     }
 }
 
+// gg_combine_tok4l (cuda L-147): gg_combine_tok4 over a chunk's touched tokens only — block i adds the rows
+// tok_rows[i * k ..] (-1 ends) into token toks[i]. Same additions in the same order (bit-identical); a chunk of the
+// grouped MoE touches ~40 % of the pass's tokens, and the full t × k table was built and copied per chunk.
+extern "C" __global__ void __launch_bounds__(256) gg_combine_tok4l(const float* __restrict__ y, const int* __restrict__ toks,
+                                                                   const int* __restrict__ tok_rows, const int* __restrict__ widx,
+                                                                   const float* __restrict__ w, int k, int h, float* __restrict__ out)
+{
+    __shared__ int sr[16];
+    __shared__ float sw[16];
+    __shared__ int sn;
+    const int t = toks[blockIdx.x];
+    if (threadIdx.x == 0)
+    {
+        int n = 0;
+        for (int j = 0; j < k; ++j)
+        {
+            const int r = tok_rows[(size_t) blockIdx.x * k + j];
+            if (r < 0) break;
+            sr[n] = r;
+            sw[n] = w[widx[r]];
+            ++n;
+        }
+        sn = n;
+    }
+    __syncthreads();
+    const int n = sn;
+    for (int c = threadIdx.x * 4; c < h; c += blockDim.x * 4)
+    {
+        float4 a = *(float4*) (out + (size_t) t * h + c);
+        for (int j = 0; j < n; ++j)
+        {
+            const float4 v = *(const float4*) (y + (size_t) sr[j] * h + c);
+            const float ww = sw[j];
+            a.x += ww * v.x; a.y += ww * v.y; a.z += ww * v.z; a.w += ww * v.w;
+        }
+        *(float4*) (out + (size_t) t * h + c) = a;
+    }
+}
+
 // gg_hgemm2 (cuda L-140): as gg_hgemm with 128 tokens × 256 outputs × 32 k tiles, 3-stage cp.async pipeline in dynamic
 // shared memory (3 × (128 + 256) × 40 halves = 92,160 bytes), 8 warps of 64 × 64. Same arguments.
 extern "C" __global__ void __launch_bounds__(256) gg_hgemm2(const half* __restrict__ x, const half* __restrict__ w, float* __restrict__ y,
