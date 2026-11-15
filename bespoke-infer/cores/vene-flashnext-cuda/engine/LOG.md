@@ -2111,4 +2111,8 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
 - Node trace of the bundle (dec8k): GPU busy 27.0 ms per round (Strata 20.6): moe_stage 5.7 (was 9.4 before the CPU
   tier), dense Q6_K GEMV 5.6, gq_cpu_gather waits 1.7, expert kernels ~4.7, HC ~3.2, uplan 0.86. Kernels other than
   the staging copy ~21.5 ms (Strata ~19); the rest is the staging copy on our critical path (Strata ~1.5 ms).
+- Staging copy split per layer (gq_stage_part): gate + up bytes first with their own event, then the down rows; phase
+  1's gate / up starts while the down rows still cross PCIe. Identical outputs; greedy spec 69.4-69.9 → 70.4-71.3 t/s,
+  plain +2 %. BESPOKE_GQ_SPLIT_STAGE=0: one copy.
+- Tried: CPU tier on 10 SMT workers (cores 2-11): no faster than 5 (the kernel is compute-bound per core).
 

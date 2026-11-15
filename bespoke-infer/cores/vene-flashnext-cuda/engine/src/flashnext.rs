@@ -6383,6 +6383,9 @@ impl<'a> Engine<'a> {
         // expert run meanwhile on the main stream; phase 1 after the copy. BESPOKE_GQ_OVERLAP=0: copy on the main stream.
         let overlap = std::env::var("BESPOKE_GQ_OVERLAP").as_deref() != Ok("0");
         // BESPOKE_GQ_NOSTAGE=1: timing experiment only — misses are not copied (their experts compute on stale bytes).
+        // BESPOKE_GQ_SPLIT_STAGE=0: one copy per staged expert (the gate / up event is then the full copy's)
+        let split_stage = overlap && std::env::var("BESPOKE_GQ_SPLIT_STAGE").as_deref() != Ok("0");
+        let mut gu_copied: Option<cudarc::driver::CudaEvent> = None;
         if std::env::var("BESPOKE_GQ_NOSTAGE").as_deref() != Ok("1") {
             let slot_bytes = self.cache.slot_bytes as u64;
             let cs = if overlap {
@@ -6392,13 +6395,29 @@ impl<'a> Engine<'a> {
             } else {
                 s.clone()
             };
-            let mut b = cs.launch_builder(&self.k.moe_stage);
-            b.arg(&ue).arg(&rec_u).arg(&self.range_dev).arg(&self.range_len_dev).arg(&store).arg(&self.stage_tab_dev).arg(&slot_bytes)
-                .arg(&li).arg(&nexp);
             // BESPOKE_STAGE_BLOCKS: blocks per staged expert (default 4: PCIe stays saturated and the concurrent expert
             // kernels keep their SMs; 16 cost 4-5 % served, cuda L-134).
             let sb: u32 = std::env::var("BESPOKE_STAGE_BLOCKS").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
-            unsafe { b.launch(LaunchConfig { grid_dim: (sb, nq as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })? };
+            if split_stage {
+                // gate + up bytes first (their own event), then the down rows (cuda L-141)
+                let k = self.gg_k.as_ref().unwrap();
+                let st = self.store.dev;
+                let (lo, mid, hi) = (0u64, (2 * gl.gate_bytes) as u64, u64::MAX);
+                for (a, bnd) in [(lo, mid), (mid, hi)] {
+                    let mut b = cs.launch_builder(&k.stage_part);
+                    b.arg(&ue).arg(&rec_u).arg(&self.range_dev).arg(&self.range_len_dev).arg(&st).arg(&self.stage_tab_dev).arg(&li).arg(&nexp)
+                        .arg(&a).arg(&bnd);
+                    unsafe { b.launch(LaunchConfig { grid_dim: (sb, nq as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })? };
+                    if a == 0 {
+                        gu_copied = Some(cs.record_event(None)?);
+                    }
+                }
+            } else {
+                let mut b = cs.launch_builder(&self.k.moe_stage);
+                b.arg(&ue).arg(&rec_u).arg(&self.range_dev).arg(&self.range_len_dev).arg(&store).arg(&self.stage_tab_dev).arg(&slot_bytes)
+                    .arg(&li).arg(&nexp);
+                unsafe { b.launch(LaunchConfig { grid_dim: (sb, nq as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })? };
+            }
         }
         let nostage = std::env::var("BESPOKE_GQ_NOSTAGE").as_deref() == Ok("1");
         let copied = if overlap && !nostage { Some(self.copy.record_event(None)?) } else { None };
@@ -6479,11 +6498,17 @@ impl<'a> Engine<'a> {
         let d1 = self.lin_rows(&format!("{sh}.down_proj"), &act, t)?;
         let sg = self.gemv_t(&format!("{p}.shared_expert_gate.weight"), x, t)?;
         if let Some(ev) = copied {
-            s.wait(&ev)?;
-            if fuse {
+            if let Some(g) = gu_copied.as_ref().filter(|_| fuse) {
+                s.wait(g)?;
+                guq(self, &mut hq_f, &mut hd_f, 1)?;
+                s.wait(&ev)?;
+                dn(self, &hbuf, Some((&hq_f, &hd_f)), &mut yd, 1)?;
+            } else if fuse {
+                s.wait(&ev)?;
                 guq(self, &mut hq_f, &mut hd_f, 1)?;
                 dn(self, &hbuf, Some((&hq_f, &hd_f)), &mut yd, 1)?;
             } else {
+                s.wait(&ev)?;
                 gu(self, &mut hbuf, 1)?;
                 dn(self, &hbuf, None, &mut yd, 1)?;
             }

@@ -2143,3 +2143,30 @@ extern "C" __global__ void gq_uplan2(const int* __restrict__ idx, int nq, const 
     }
     (void) sres;
 }
+
+// gq_stage_part (G.S3 D1): moe_stage for bytes [lo, min(hi, len)) of each staged expert (gate + up first, then down,
+// so phase 1's gate / up starts while the down rows still cross PCIe). Grid (blocks per expert, nq), 256 threads.
+extern "C" __global__ void gq_stage_part(const int* __restrict__ idx, const int* __restrict__ stage_rec,
+                                         const unsigned long long* __restrict__ range_off, const unsigned long long* __restrict__ range_len,
+                                         const unsigned char* __restrict__ store, const unsigned long long* __restrict__ stage_tab,
+                                         int l, int n_exp, unsigned long long lo, unsigned long long hi)
+{
+    const int t = blockIdx.y;
+    const int ss = stage_rec[t];
+    if (ss < 0) return;
+    const size_t key = (size_t) l * n_exp + idx[t];
+    const unsigned long long len = range_len[key];
+    const unsigned long long e = hi < len ? hi : len;
+    if (lo >= e) return;
+    const uint4* src = (const uint4*) (store + range_off[key] + lo);
+    uint4* dst = (uint4*) ((unsigned char*) stage_tab[ss] + lo);
+    const size_t n = (e - lo) / 16;
+    const size_t stride = (size_t) gridDim.x * blockDim.x;
+    size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    for (; i + 3 * stride < n; i += 4 * stride)
+    {
+        const uint4 a = src[i], b = src[i + stride], c = src[i + 2 * stride], d = src[i + 3 * stride];
+        dst[i] = a; dst[i + stride] = b; dst[i + 2 * stride] = c; dst[i + 3 * stride] = d;
+    }
+    for (; i < n; i += stride) dst[i] = src[i];
+}
