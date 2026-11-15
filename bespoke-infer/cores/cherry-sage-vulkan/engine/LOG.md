@@ -424,3 +424,19 @@ the inner loop is limited by occupancy and instruction issue per output, not by 
 
 Standing measurement: **6.13 s = 1,172 tok/s** for the 7,183-token prompt, from 13.73 s at the start of this campaign
 (2.24x), with `cargo test --workspace` 52/52 and `verify-check` 24/24.
+
+## L-015 — Two rewrites attempted, both rejected on measurement
+
+**128-row GEMM tile (from 64).** Doubles the weight reuse per decoded tile, so it should have been the cheapest win
+available. Measured **7.46 s against 6.13 s, and `verify-check` fell to 22/24** — slower and wrong. The packed
+accumulator set grows to 32 registers and the workgroup has fewer, larger items, so occupancy drops; the accuracy change
+comes from the same f16 accumulation landing on different partial sums. Reverted.
+
+**Attention with four q heads per workgroup.** The intent was to halve the 64 registers that eight heads of q occupy.
+A grid-only change measured **5.71 s against 6.22 s (8 % faster)** — but it is undefined behaviour: the softmax phase
+assigns one head per subgroup (`h = w`, w = 0..7) and only four heads exist, so subgroups 4-7 index past `acc[]`. It
+also hung `verify-check` for 79 minutes. Reverted. The correct form needs each subgroup to own one head and cooperate on
+the keys, with the K tile staged in shared memory.
+
+Both are recorded because they price the remaining work: the attention restructure is worth at least 8 % before the
+register relief it unlocks, and the GEMM needs a different decomposition rather than a wider tile.
