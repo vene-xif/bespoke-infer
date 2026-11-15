@@ -165,6 +165,7 @@ pub struct SageEngine<'a> {
     sp_score: Slice,
     sp_sel: Slice,
     sp_on: bool,
+    sp_stage: usize,
     sp_frac: f32,
     sp_min: usize,
     sp_sink: usize,
@@ -627,6 +628,7 @@ impl<'a> SageEngine<'a> {
             sp_score,
             sp_sel,
             sp_on: sparse_on,
+            sp_stage: std::env::var("SAGE_SP_STAGE").ok().and_then(|v| v.parse().ok()).unwrap_or(9),
             sp_frac: std::env::var("SAGE_SP_FRAC").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0),
             sp_min: std::env::var("SAGE_SP_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
             sp_sink: std::env::var("SAGE_SP_SINK").ok().and_then(|v| v.parse().ok()).unwrap_or(1),
@@ -1189,6 +1191,9 @@ impl<'a> SageEngine<'a> {
                 .ptr(kc).ptr(vc).ptr(vs).ptr(mu).ptr(vr).ptr(vm).ptr(cn)
                 .i(nkv as i32).i(n as i32).i(pages as i32).i((npages - 1) as i32), (1, nkv as u32, 1));
         }
+        if self.sp_stage <= 1 {
+            return None;   // bisection: statistics only
+        }
         let forced = self.sp_sink + self.sp_recent;
         let budget = ((npages as f32 * self.sp_frac) as usize).max(self.sp_min).min(pages);
         let nsel = (budget + forced).min(npages);
@@ -1202,6 +1207,9 @@ impl<'a> SageEngine<'a> {
             .ptr(self.sp_score.addr).ptr(self.sp_sel.addr)
             .i(nkv as i32).i(npages as i32).i(pages as i32).i(budget as i32)
             .i(self.sp_sink as i32).i(self.sp_recent as i32), (nkv as u32, 1, 1));
+        if self.sp_stage <= 3 {
+            return None;   // bisection: statistics + scoring + selection
+        }
         // 4. Exact attention over the selected pages.
         let nbatch = npages.div_ceil(256);
         let nch = nsel + nbatch;
@@ -1210,6 +1218,9 @@ impl<'a> SageEngine<'a> {
             .ptr(self.sp_sel.addr)
             .i(nh as i32).i(nkv as i32).i(n as i32).i(nch as i32).i(pages as i32).f(scale),
             (nsel as u32, nkv as u32, 1));
+        if self.sp_stage <= 4 {
+            return None;   // bisection: exact pass without the tail
+        }
         // 5. Mean-V tail over the dropped pages, one partial per 256-page batch.
         self.rec.dispatch(&self.vk, &self.pipes.sp_tail, &Push::new()
             .ptr(mu).ptr(vr).ptr(cn).ptr(self.sp_score.addr).ptr(self.sp_sel.addr).ptr(vm)

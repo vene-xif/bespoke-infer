@@ -25,8 +25,11 @@ void main() {
     }
     barrier();
     int npages = (pc.n + 31) / 32;
-    int p = b * PB + t;
-    bool use = p < npages && (selm[t / 32] & (1u << (t % 32))) == 0u;
+    int praw = b * PB + t;
+    // Clamped index: a ternary evaluates both sides in SPIR-V, so an unclamped `p` would read past the metadata
+    // buffers for every lane beyond the context. `use` keeps the original test.
+    int p = min(praw, max(npages - 1, 0));
+    bool use = praw < npages && (selm[t / 32] & (1u << (t % 32))) == 0u;
     float cnt = use ? pc.cn.v[pc.max_pages + p] : 0.0;
     int so = (kh * pc.max_pages + p) * 16;
     for (int g = 0; g < G; ++g) w[g][t] = (use && cnt > 0.0) ? pc.score.v[so + g] : -1e30;
@@ -54,7 +57,7 @@ void main() {
     int dw = (t >> 1);
     int pend = min(PB, max(npages - b * PB, 0));
     for (int i = 0; i < pend; ++i) {
-        vec2 mv = vec2(unpackHalf2x16(pc.vm.v[dw * pc.max_pages + b * PB + i]));
+        vec2 mv = vec2(unpackHalf2x16(pc.vm.v[dw * pc.max_pages + b * PB + i]));   // i < pend <= npages, in range
         float y = (t & 1) != 0 ? mv.y : mv.x;
         for (int g = 0; g < G; ++g) acc[g] += w[g][i] * y;
     }

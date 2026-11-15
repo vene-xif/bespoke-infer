@@ -31,7 +31,7 @@ void main() {
     uint forced = min(sink, n) + min(recent, n - min(sink, n));
     uint k = min(n, uint(pc.budget) + forced);
     uint per = (n + 255u) / 256u, p0 = uint(t) * per, p1 = min(n, p0 + per);
-    for (uint p = p0 + t; p < n; p += 256u) keys[p] = key_of(p, n, sink, recent, so);
+    for (uint p = p0; p < p1; ++p) keys[p] = key_of(p, n, sink, recent, so);
     barrier();
     if (t == 0) { sh_prefix = 0u; sh_remain = k; }
     uint mask_ = 0u;

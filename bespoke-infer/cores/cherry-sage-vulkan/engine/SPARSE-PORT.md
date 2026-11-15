@@ -51,11 +51,33 @@ Prime suspects, both with non-trivial concurrency:
 
 `sp_meta` and `sp_score` are per-dimension loops with no barrier structure and are unlikely culprits.
 
+## Bisection result (2026-11-15)
+
+`SAGE_SP_STAGE` gates the passes: 1 = statistics only, 3 = + scoring + selection, 4 = + exact pass, 9 = all.
+
+| stage | result |
+|---|---|
+| 3 | passes, correct dense output, 18.32 ms/token — metadata, scoring and selection are sound |
+| 4 | passes, 18.56 ms/token — `sp_partial` is sound (device stays alive) |
+| 9 | **device lost** — `sp_tail` is the fault |
+
+Also fixed this round: `sp_topk` filled `keys[]` from `p0 + t` instead of `p0`, writing up to 2295 into a 2056-entry
+shared array (out-of-bounds LDS above ~1800 pages).
+
+Tried and did not fix the stage-9 fault: clamping the page index in `sp_tail` before the metadata reads (a ternary
+evaluates both sides in SPIR-V, so lanes past the context read beyond the metadata buffers). Still device-lost, so
+the out-of-bounds read was not the cause, or not the only one.
+
+Remaining suspects inside `sp_tail`: the cross-cluster reduction (`gm[g]`/`gl[g]` are single shared floats written by
+all 8 clusters — a race, and the value read back can be garbage), and the selected-page bitmap loop, which trusts
+`sel[ob]` without a bounds check.
+
 ## Next step
 
-Add `SAGE_SP_STAGE=meta|score|topk|partial|tail` to `sparse_attn` so a single binary enables the passes one at a time —
-no rebuild per bisection step. Then compare each kernel against a CPU reimplementation on one 32-key page before any
-whole-model run.
+`sp_tail` is where the work resumes. Make `gm`/`gl` per-cluster arrays (`gm[G][8]`) and reduce them properly, and
+bound `sel[ob]` against `max_pages` before the bitmap loop. To prove the rest independently, add a stage 5 that writes
+zeros from `sp_tail` instead of estimating: if that survives, the merge and `sp_partial` are clean and the fault is
+inside the tail's arithmetic.
 
 Then the gates, in order:
 1. `SAGE_SP_FRAC=1.0` must reproduce the dense output exactly. Nothing below this counts as progress.
