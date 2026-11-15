@@ -2269,3 +2269,16 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   the GGUF prefill depends on the pass length — likely the per-expert kernel choice by row count (gemm3 for >= 64
   rows, the 64 × 64 f16-input kernel below) and the prompt CPU share (< 3,072 tokens). Open item: make the expert
   kernels agree per row (or fix the choice by expert, not by pass), then re-run the check.
+
+## L-153 · G.S3: probes without a win (logged so they are not repeated)
+- Mixer micro-batch 2,048 with the PLE block in 1,024-row sub-chunks: still OOM (now in the GDN chunk scan's scratch)
+  inside the 1.5 GB margin, also in gpu-forward. More margin costs decode cache slots: stays at 1,024.
+- gg_hgemm4 raster: weight tiles fastest inside a panel (current) beats tokens fastest at every large shape
+  (8,192 × 10,240: 85.4 vs 79.0 TF; 16,384 × 12,288: 77.6 vs 66.8); panel width 2 / 4 / 8 within ±2 %.
+- Decode staging blocks per expert (BESPOKE_STAGE_BLOCKS) 2 / 4 / 8, greedy deep32k ×2: 77.2 / 76.8, 77.4 / 76.7,
+  76.0 / 75.9 t/s — 4 stays. Served multi-seed decode differences of 1-2 % are below the run-to-run spread (±1 ms per
+  token per run): use greedy gpu-spec-eval for decode A/Bs.
+- gq_gemv (v1) and gq_gemv2 with 16 lanes and R = 1 are the same kernel in effect (identical outputs, equal speed).
+- Prefill attention: a per-token kernel like Strata's prompt_attn_i8v3 pays off with int8 K / V only — with f16 K / V it
+  reads ~2× the bytes per token of our 4-token union walk (Strata reads 1 MB per token and KV head in int8; our union
+  ~0.97 MB in f16). Tied to the prefill KV format.
