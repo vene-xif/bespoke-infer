@@ -289,6 +289,75 @@ impl<'a> Engine<'a> {
         self.dense_rows_w(name, dget(&self.dense, name)?, x, t)
     }
 
+    /// The GGUF weight `name` dequantized to f16 in the pass's weight cache (BESPOKE_PF_WCACHE_MIB, default 160; cleared
+    /// per layer and before the MoE); false when it does not fit.
+    fn gg_wcache(&self, name: &str, g: &crate::gguf::GgTensor) -> Result<bool> {
+        use cudarc::driver::DevicePtr;
+        let s = self.gpu.stream.clone();
+        let k = self.gg_k.as_ref().ok_or_else(|| anyhow!("GGUF kernels not loaded"))?;
+        let wbytes = g.n * g.k * 2;
+        let budget = std::env::var("BESPOKE_PF_WCACHE_MIB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(160) << 20;
+        let mut wc = self.pf_wcache.borrow_mut();
+        if !wc.0.contains_key(name) && wc.1 + wbytes <= budget {
+            let mut w = tmp::<u16>(&s, g.n * g.k)?;
+            let src = g.data.device_ptr(&s).0;
+            let (rb, ki) = (g.row_bytes as i64, g.k as i32);
+            let mut b = s.launch_builder(&k.deq_f16[&g.ty]);
+            b.arg(&src).arg(&rb).arg(&ki).arg(&mut w);
+            unsafe { b.launch(LaunchConfig { grid_dim: (g.n as u32, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 })? };
+            wc.0.insert(name.to_string(), w);
+            wc.1 += wbytes;
+        }
+        Ok(wc.0.contains_key(name))
+    }
+
+    /// Several GGUF linears over the same rows in one gg_hgemm2fm launch (cuda L-144; bit-identical to one call each):
+    /// None when any is not on the cached f16 path (the caller then runs them one by one). BESPOKE_PF_HGM=0: off.
+    pub(crate) fn gg_rows_gemm_multi(&self, names: &[String], x: &CudaSlice<f32>, t: usize) -> Result<Option<Vec<CudaSlice<f32>>>> {
+        use cudarc::driver::DevicePtr;
+        if names.len() > 4 || t < 256 || t > hgemm_max_rows() || std::env::var("BESPOKE_PF_HGM").as_deref() == Ok("0")
+            || std::env::var("BESPOKE_PF_HGEMM").as_deref() == Ok("0") {
+            return Ok(None);
+        }
+        let Some(k) = self.gg_k.as_ref() else { return Ok(None) };
+        let mut gs: Vec<&crate::gguf::GgTensor> = vec![];
+        for n in names {
+            let Some(g) = self.gg_lin.get(n) else { return Ok(None) };
+            if g.in_perm.is_some() || g.k % 32 != 0 || !k.deq_f16.contains_key(&g.ty) || gs.first().is_some_and(|g0| g0.k != g.k) {
+                return Ok(None);
+            }
+            gs.push(g);
+        }
+        for (n, g) in names.iter().zip(&gs) {
+            if !self.gg_wcache(n, g)? {
+                return Ok(None);
+            }
+        }
+        let s = self.gpu.stream.clone();
+        let kk = gs[0].k;
+        let ys: Vec<CudaSlice<f32>> = gs.iter().map(|g| tmp::<f32>(&s, t * g.n)).collect::<Result<_>>()?;
+        let wc = self.pf_wcache.borrow();
+        let tc = hg_tc(t);
+        let mut t0 = 0;
+        while t0 < t {
+            let m = tc.min(t - t0);
+            let mut sg = HgSegs { s: [HgSeg { w: 0, y: 0, n: 0, tile0: 0 }; 4], ns: names.len() as i32, _pad: 0 };
+            let mut tiles = 0;
+            for (i, (n, g)) in names.iter().zip(&gs).enumerate() {
+                sg.s[i] = HgSeg { w: wc.0[n.as_str()].device_ptr(&s).0, y: ys[i].device_ptr(&s).0 + (t0 * g.n * 4) as u64, n: g.n as i32, tile0: tiles };
+                tiles += g.n.div_ceil(256) as i32;
+            }
+            let xs = x.slice(t0 * kk..(t0 + m) * kk);
+            let (mi, ki) = (m as i32, kk as i32);
+            let mut b = s.launch_builder(&k.hgemm_fm);
+            b.arg(&xs).arg(&sg).arg(&mi).arg(&ki);
+            unsafe { b.launch(LaunchConfig { grid_dim: (tiles as u32, m.div_ceil(128) as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 92160 })? };
+            t0 += m;
+        }
+        drop(wc);
+        Ok(Some(ys))
+    }
+
     /// Phase G: a GGUF linear over t > 8 rows (prefill): the weight dequantized to an f16 scratch, then the dense GEMM
     /// (input permuted first when the tensor asks for it).
     pub(crate) fn gg_rows_gemm(&self, name: &str, g: &crate::gguf::GgTensor, x: &CudaSlice<f32>, t: usize) -> Result<CudaSlice<f32>> {
@@ -312,28 +381,15 @@ impl<'a> Engine<'a> {
         // cp.async, ldmatrix) writing the slab's columns in place. BESPOKE_PF_HGEMM=0: off.
         if t >= 256 && t <= hgemm_max_rows() && g.k % 32 == 0 && std::env::var("BESPOKE_PF_HGEMM").as_deref() != Ok("0") && k.deq_f16.contains_key(&g.ty) {
             use cudarc::driver::DevicePtr;
-            // x converted per chunk of 1,024 tokens (serving VRAM is tight while the prefill pool holds cache slots)
-            const TC: usize = 1024;
+            // one launch over all rows (x is read as f32 in place; the old 1,024-token chunks starved narrow outputs of
+            // blocks: 640 columns × 1,024 rows = 24 blocks; cuda L-144). BESPOKE_PF_HG_TC: chunk rows.
+            #[allow(non_snake_case)]
+            let TC: usize = hg_tc(t);
             let mut y = tmp::<f32>(&s, t * g.n)?;
             let slab = ((16usize << 20) / (2 * g.k)).max(128) / 128 * 128;   // 16 MB: the peak must stay inside the serving margin
             // the whole matrix dequantized once per layer of the pass when it fits the cache budget (BESPOKE_PF_WCACHE_MIB,
             // default 160): every micro-batch reuses it; otherwise per 16 MB slab per call
-            let wbytes = g.n * g.k * 2;
-            let budget = std::env::var("BESPOKE_PF_WCACHE_MIB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(160) << 20;
-            let cached = {
-                let mut wc = self.pf_wcache.borrow_mut();
-                if !wc.0.contains_key(name) && wc.1 + wbytes <= budget {
-                    let mut w = tmp::<u16>(&s, g.n * g.k)?;
-                    let src = g.data.device_ptr(&s).0;
-                    let (rb, ki) = (g.row_bytes as i64, g.k as i32);
-                    let mut b = s.launch_builder(&k.deq_f16[&g.ty]);
-                    b.arg(&src).arg(&rb).arg(&ki).arg(&mut w);
-                    unsafe { b.launch(LaunchConfig { grid_dim: (g.n as u32, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 })? };
-                    wc.0.insert(name.to_string(), w);
-                    wc.1 += wbytes;
-                }
-                wc.0.contains_key(name)
-            };
+            let cached = self.gg_wcache(name, g)?;
             let slab = if cached { g.n } else { slab };
             let mut n0 = 0;
             while n0 < g.n {
@@ -425,7 +481,8 @@ impl<'a> Engine<'a> {
         // (only wide outputs: the checkpoint's narrow matrices — HC down 320, router 512 — fill the GPU only with split-K)
         if w.wtype == 0 && t >= 256 && out >= 2048 && inp % 32 == 0 && std::env::var("BESPOKE_PF_HGEMM").as_deref() != Ok("0") {
             if let Some(k) = self.gg_k.as_ref() {
-                const TC: usize = 1024;
+                #[allow(non_snake_case)]
+                let TC: usize = hg_tc(t);
                 let mut t0 = 0;
                 while t0 < t {
                     let tc = TC.min(t - t0);
@@ -1821,6 +1878,30 @@ impl<'a> Engine<'a> {
     }
 }
 
+/// gg_hgemm2fm's segment table (kernels/gguf.cu HgSeg / HgSegs), passed by value.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct HgSeg {
+    w: u64,
+    y: u64,
+    n: i32,
+    tile0: i32,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct HgSegs {
+    s: [HgSeg; 4],
+    ns: i32,
+    _pad: i32,
+}
+unsafe impl cudarc::driver::DeviceRepr for HgSegs {}
+
+/// Rows per gg_hgemm2f launch (BESPOKE_PF_HG_TC; default: all rows).
+#[allow(non_snake_case)]
+fn hg_tc(t: usize) -> usize {
+    std::env::var("BESPOKE_PF_HG_TC").ok().and_then(|v| v.parse().ok()).filter(|&v: &usize| v > 0).unwrap_or(t).min(t.max(1))
+}
+
 /// The n-gram table rows of `ids` (per token, concatenated), the distinct rows read on many threads.
 pub(crate) fn gather_ngram_rows(ng: &bespoke_model::flashnext::NgramTable, d: usize, ids: &[Vec<u64>]) -> Result<Vec<f32>> {
     {
@@ -2117,10 +2198,17 @@ impl<'a> Engine<'a> {
         let rot = (hd as f64 * c.rope_parameters.partial_rotary_factor) as i32;
         let theta = c.rope_parameters.rope_theta as f32;
         let eps = c.rms_norm_eps as f32;
-        let q_raw = self.exl3_rows(&format!("{p}.q_proj"), x, t)?;
-        let k_raw = self.exl3_rows(&format!("{p}.k_proj"), x, t)?;
-        let v_raw = self.exl3_rows(&format!("{p}.v_proj"), x, t)?;
-        let qk_ix = self.exl3_rows(&format!("{p}.indexer.index_qk_proj"), x, t)?;
+        let names = [format!("{p}.q_proj"), format!("{p}.k_proj"), format!("{p}.v_proj"), format!("{p}.indexer.index_qk_proj")];
+        let (q_raw, k_raw, v_raw, qk_ix) = match self.gg_rows_gemm_multi(&names, x, t)? {
+            Some(mut v) => {
+                let qk = v.pop().unwrap();
+                let vv = v.pop().unwrap();
+                let kk = v.pop().unwrap();
+                (v.pop().unwrap(), kk, vv, qk)
+            }
+            None => (self.exl3_rows(&names[0], x, t)?, self.exl3_rows(&names[1], x, t)?, self.exl3_rows(&names[2], x, t)?,
+                     self.exl3_rows(&names[3], x, t)?),
+        };
         // KV streaming (Phase K, Strata's staging pool): a streamed layer's pass appends into and reads a full-layer
         // identity copy staged in from the host copy; its cells are published back after the attention.
         let kv_stage = self.kv_stage_in(l, p0, t, kv_only)?;
@@ -3069,8 +3157,14 @@ impl Engine<'_> {
         let pk = self.prefill_k.clone().expect("prefill kernels");
         let s = self.gpu.stream.clone();
         let inter = self.cfg.moe_intermediate_size;
-        let sg = self.exl3_rows(&format!("{p}.shared_expert.gate_proj"), x, t)?;
-        let su = self.exl3_rows(&format!("{p}.shared_expert.up_proj"), x, t)?;
+        let names = [format!("{p}.shared_expert.gate_proj"), format!("{p}.shared_expert.up_proj")];
+        let (sg, su) = match self.gg_rows_gemm_multi(&names, x, t)? {
+            Some(mut v) => {
+                let u = v.pop().unwrap();
+                (v.pop().unwrap(), u)
+            }
+            None => (self.exl3_rows(&names[0], x, t)?, self.exl3_rows(&names[1], x, t)?),
+        };
         let mut sa = tmp::<f32>(&s, t * inter)?;
         let nn = t * inter;
         {

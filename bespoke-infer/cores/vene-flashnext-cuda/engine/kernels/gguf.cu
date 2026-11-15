@@ -1819,15 +1819,14 @@ extern "C" __global__ void __launch_bounds__(256) gg_hgemm2(const half* __restri
 
 // gg_hgemm2f: gg_hgemm2 with f32 activations — the x tile is read as float4 into registers one stage ahead, converted
 // and stored to shared memory (no separate f32 → f16 pass); weights keep the cp.async pipeline. Same arithmetic.
-extern "C" __global__ void __launch_bounds__(256) gg_hgemm2f(const float* __restrict__ x, const half* __restrict__ w, float* __restrict__ y,
-                                                             int M, int N, int K, int ldy, int n_off)
+__device__ __forceinline__ void hgemm2f_body(const float* __restrict__ x, const half* __restrict__ w, float* __restrict__ y,
+                                             int M, int N, int K, int ldy, int n_off, int m0, int n0)
 {
     constexpr int BM = 128, BN = 256, BK = 32, LD = BK + 8, ST = 3;
     extern __shared__ __align__(16) half smem[];
     half* sA = smem;
     half* sB = smem + ST * BM * LD;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    const int m0 = blockIdx.y * BM, n0 = blockIdx.x * BN;
     const int wm = (warp >> 2) * 64, wn = (warp & 3) * 64;
     float c[4][8][4];
 #pragma unroll
@@ -1909,6 +1908,26 @@ extern "C" __global__ void __launch_bounds__(256) gg_hgemm2f(const float* __rest
                 if (r + 8 < M) { y[(size_t) (r + 8) * ldy + n_off + cn] = c[i][j][2]; if (cn + 1 < N) y[(size_t) (r + 8) * ldy + n_off + cn + 1] = c[i][j][3]; }
             }
         }
+}
+
+extern "C" __global__ void __launch_bounds__(256) gg_hgemm2f(const float* __restrict__ x, const half* __restrict__ w, float* __restrict__ y,
+                                                             int M, int N, int K, int ldy, int n_off)
+{
+    hgemm2f_body(x, w, y, M, N, K, ldy, n_off, blockIdx.y * 128, blockIdx.x * 256);
+}
+
+// gg_hgemm2fm (cuda L-144): gg_hgemm2f over up to 4 weights that share x (e.g. q / k / v / indexer projections): one
+// launch, blockIdx.x walks the weights' 256-column tiles in order; each weight writes its own [M, n] output. Per-output
+// arithmetic as gg_hgemm2f (bit-identical); narrow weights (k / v: 2 tiles) no longer run alone on a few SMs.
+struct HgSeg { const half* w; float* y; int n, tile0; };
+struct HgSegs { HgSeg s[4]; int ns; };
+extern "C" __global__ void __launch_bounds__(256) gg_hgemm2fm(const float* __restrict__ x, HgSegs sg, int M, int K)
+{
+    int i = 0;
+#pragma unroll
+    for (int j = 1; j < 4; ++j) if (j < sg.ns && (int) blockIdx.x >= sg.s[j].tile0) i = j;
+    const HgSeg g = sg.s[i];
+    hgemm2f_body(x, g.w, g.y, M, g.n, K, g.n, 0, blockIdx.y * 128, ((int) blockIdx.x - g.tile0) * 256);
 }
 
 // hc_upmix2 (G.S3 P1, cuda L-140): flashnext.cu's hc_upmix on the gg_hgemm structure — tile 128 tokens × 128 W rows

@@ -2159,3 +2159,18 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   added (BESPOKE_PLE_GGUF=<shard 4>; mapped, rows dequantized as ggml); `ngram_pack --compare-gguf`: rel RMS 7.6 %,
   scale 0.997 vs pk12. 21-case KL (decode path, no CPU tier): 0.1334 → 0.1425 (wiki2_r7 0.117 → 0.196, r2 0.178 →
   0.209). REJECTED as default (quality first); kept as an option. Reopen if: a better-quantized table of that size.
+
+## L-144 · G.S3 P1: dense GEMMs — whole-pass launches, shared-input weights in one launch; the power cap
+- The 3090 runs at its 280 W limit during sustained tensor GEMMs: SM clock 2,100 → ~1,215 MHz (throttle reason SW power
+  cap), so the sustained f16 ceiling is ~93 TF, not 142 (mma microbench: 141 TF at 8 warps per SM in short runs).
+  gg_hgemm2f sustains 54.5 TF at 8,192 × 10,240 × 2,560 (f16 x: 58.8): ~60 % of the power-limited peak. ncu: tensor
+  pipe 43 % active, barrier and math-throttle stalls. Tried (bench, bit-identical): one barrier per k step (no gain),
+  16 warps of 64 × 32 (≤ 128 registers; +12 % at 1,024 × 10,240, −3 % at 8,192), M-fastest grid (+10 % / −10 % by
+  shape). None kept. Under the cap, fewer bytes per FLOP is what pays (f16 x +8 % sustained).
+- Per-micro-batch shapes (BESPOKE_PF_SHAPES, since removed): GDN qkv 10,240 / z 6,144 / out 2,560 (k 6,144); attention q
+  12,288 / k 512 / v 512 / indexer 640 / o 2,560; shared expert gate / up 640, down 2,560 (k 640) over all rows in
+  1,024-row chunks. Narrow outputs ran on 16-24 blocks (82 SMs): ~27 TF.
+- gg_hgemm2f launches cover all rows (the 1,024-row chunks were for the old f16 x copy; BESPOKE_PF_HG_TC chunks).
+  gg_hgemm2fm: up to 4 weights sharing x in one launch (attention q / k / v / indexer; shared gate / up); per-output
+  arithmetic unchanged. Both bit-identical (4-case prefill byte-equal). BESPOKE_PF_HGM=0: one launch per weight.
+  Served (interleaved, runs 2-4): pf8k 3,577 vs 3,623-3,641 ms, pf32k 15,128 vs 15,278-15,692 ms (+1.5-3 %).

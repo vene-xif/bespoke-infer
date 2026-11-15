@@ -1586,3 +1586,8 @@ Entry template:
   reader from the GGUF (off: KL +0.009). cuda L-143. sim/pfab.sh: 4-case prefill KL A/B with byte comparison.
 - Measured: served pf8k ~2,050-2,080, pf32k ~2,030-2,080 tok/s (warm); cold-cache first passes still wait on the
   n-gram reads (0.5-1.4 s).
+
+## G.S3 P1 · dense GEMM launches · 2026-11-15
+- Done: whole-pass gg_hgemm2f launches, gg_hgemm2fm for shared-input weights (cuda L-144); found the 280 W power cap
+  sets the sustained tensor ceiling (~1.2 GHz under GEMMs).
+- Measured: served pf8k ~3.58 s (2,148 tok/s), pf32k ~15.1 s (2,153 tok/s) best runs; bit-identical outputs.
