@@ -55,13 +55,48 @@ Read that as two separate bars:
 2. **Quality bar.** At a real budget (FRAC 0.5) the port should land near 0.001 at 261k — roughly the size of the
    quantisation error already in the KV cache, and no worse than the old 16k-key bound by a wide margin.
 
+## Status of each pass
+
+| pass | state |
+|---|---|
+| `sp_meta` (page statistics) | works, verified |
+| `sp_score` (log-mass) | works, verified |
+| `sp_topk` (radix select) | works — selection readback shows the expected page list |
+| `sp_partial` (exact pass) | works, verified against the dense chunk partials |
+| `sp_tail` (mean-V tail) | **works** — the earlier 11 permission faults were the first cluster-race version, gone after the rewrite |
+| `attn_merge` with explicit `nch` | works |
+
+Bugs fixed to get here, in order: selection-list stride in `sp_partial`; 34 KB static shared memory in `sp_topk`
+(RDNA2 allows 32 KB); out-of-bounds writes to the page-count array (`max_pages + p` in a `pages`-word buffer) in three
+shaders; `sp_topk` filling its key array from `p0 + t` instead of `p0`; a stale `attn_merge.comp` on CHERRY that still
+derived `nch` from `n`; and the tail's cross-cluster reduction, replaced with plain shared-memory trees.
+
+Two operational traps worth remembering: an empty environment variable still counts as *set* for `env::var(..).is_ok()`
+(that silently ran both arms of an A/B once), and `pkill -f <pattern>` kills the ssh shell running the command when the
+pattern appears in its own command line.
+
+Note that `SAGE_SP_FRAC` has no effect below roughly 160 tokens: the forced sink and recent pages already cover every
+page, so the budget never bites. Measure the budget on cases longer than that.
+
 ## Current measured state
 
 | config | KL mean | top-1 |
 |---|---|---|
 | dense vs dense (same binary, two runs) | 0.000000 | 1.0000 |
 | sparse FRAC=1.0 vs dense, before the merge fix | 0.584 | 0.776 |
-| sparse FRAC=1.0 vs dense, after the merge fix | 0.0015 | 1.0000 |
+| sparse FRAC=1.0 vs dense, after the merge fix (129-token cases) | 0.0015 | 1.0000 |
+| sparse FRAC=1.0 vs dense (513-token cases) | 0.0017 | 0.9864 |
+| sparse FRAC=0.5, tail off (513-token cases) | 0.0105 | 0.9766 |
+| sparse FRAC=0.5, tail on (513-token cases) | 0.0074 | 0.9825 |
+
+The tail is worth about 30 % of the half-budget error. Below ~160 tokens the budget does not bite at all, so those
+numbers only span the 24 % of keys actually dropped at 513 tokens — not comparable to JunkInfer's 50 % budget at 261k.
+
+On the 0.0017 baseline at full budget: the sparse and dense kernels compute the same scores, but not bit-identically
+(1.2e-4 relative on the same key at row 33). The upstream hidden state already differs by then, because earlier layers
+ran sparse attention in that process. That difference is then amplified by discrete expert-routing flips downstream —
+which is why 90 of 129 rows differ while top-1 stays intact. JunkInfer's 0.0001 is dense-vs-dense through the *same*
+code path, so it does not measure this chunking effect at all.
 
 The engine is bit-deterministic (repeated runs are identical), so any residual difference is systematic. At FRAC=1.0
 the remaining 0.0015 is not acceptable against bar 1 — the next step is to confirm whether it originates in the
