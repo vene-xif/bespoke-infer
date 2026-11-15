@@ -125,3 +125,42 @@
   15.35 GiB at 262k).
 - **Reopen if:** the verify path is rebuilt so that many rows share one expert fetch (batched decode with expert
   pre-gather), which would change the per-row cost structurally.
+
+## L-007 · Depth is the binding cost at 262k, and it is attention
+
+- **Date:** 2026-11-15
+- **What was wrong before:** every earlier "262k" number used a ~7k prompt, so it measured a 262k *cache allocation*,
+  not 262k of attention. Differences between those runs came from VRAM pressure and expert residency, not depth.
+- **Measured** (`gen`, ctx 65536 and identical residency 6,760 VRAM / 3,480 host on both runs):
+
+  | prompt tokens | ms/token | t/s |
+  |---|---|---|
+  | 676 | 12.08 | 82.8 |
+  | 40,623 | 15.93 | 62.8 |
+
+  Slope: **0.096 µs per cached key per token**, i.e. ~9.6 ns per 1,000 keys per layer-token across the 10 dense
+  attention layers. Linear in depth, so ~25 ms of added cost at 262,144 keys.
+- **Projection:** decode at true 262k depth ≈ 37 ms/token, ~27 t/s. The 80 t/s target needs ≤ 12.5 ms, so attention
+  would have to cost almost nothing.
+- **Headroom in the kernel:** per layer-token at 262k the QK+PV work is ~4.3 GFLOP; the measured 2.5 ms/layer implies
+  ~1.7 TFLOP/s, about 7 % of the card's f16 peak. A well-built flash-style kernel could plausibly take the attention
+  term from 25 ms to 3–6 ms — worth 60–66 t/s at 262k, still short of 80.
+- **Consequence:** 80 t/s at a true 262k context needs sparse attention (the QSA machinery the plan lists as a
+  non-goal), or a shorter context. This is the decision point, not an implementation detail.
+- **Confirmation** (`gen`, ctx 262144, 158,837-token prompt, expert_gib 7): **48.12 ms/token, 20.8 t/s**, 4,732 experts
+  resident. The attention slope alone predicts 27.3 ms at that depth; the remaining ~21 ms is the shrunken expert heap,
+  because a 262k KV cache takes 4 GiB of the 15.35 GiB and evicts ~2,000 expert slots.
+- **Corrected depth table** (t/s, same machine, honest about what was actually cached):
+
+  | depth | ms/token | t/s |
+  |---|---|---|
+  | 676 | 12.08 | 82.8 |
+  | 40,623 | 15.93 | 62.8 |
+  | 65,536 (extrapolated from the slope) | ~18.3 | ~55 |
+  | 158,837 (measured) | 48.12 | 20.8 |
+  | 262,144 (extrapolated) | ~58 | ~17 |
+
+  The earlier "83.9 t/s at 65k" was a 7k prompt against a 65k cache — a shallow number, not a 65k-depth number.
+- **Two walls, not one:** attention cost grows linearly with depth, and the KV cache steals the VRAM that keeps experts
+  resident. A perfect attention kernel alone lands ~28 t/s at 262k because the heap penalty remains. Reaching 80 t/s
+  there needs sparse attention *and* a KV cache several times smaller than the current 4 GiB.

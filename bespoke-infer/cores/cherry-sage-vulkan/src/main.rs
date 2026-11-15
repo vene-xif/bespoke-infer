@@ -235,9 +235,9 @@ fn main() -> Result<()> {
                 name,
                 model_dir: model.clone(),
                 ctx,
-                max_tokens: 65_536,
+                max_tokens: ctx,
                 default_thinking: effort != "none",
-                features: json!({"tools": true, "thinking": true, "streaming": true, "logprobs": false,
+                features: json!({"tools": true, "thinking": true, "streaming": true, "logprobs": true,
                                  "speculation": false, "tokenize": true, "raw_completion": true, "vision": false}),
                 extra: json!({"core": "cherry-sage-vulkan"}),
             };
