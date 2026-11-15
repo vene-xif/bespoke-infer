@@ -48,7 +48,6 @@ unsafe fn h16(p: *const u8) -> f32 {
 
 static G_IQ2S: [u64; 1024] = IQ2S_GRID;
 static G_IQ3XXS: [u32; 256] = IQ3XXS_GRID;
-static G_KSIGNS: [u8; 128] = KSIGNS_IQ2XS;
 static G_KV4: [i8; 16] = KVALUES_IQ4NL;
 
 /// u8 × s8 dot products accumulated into 8 i32 lanes (`vpdpbusd`, AVX-VNNI, VEX-encoded).
@@ -60,6 +59,52 @@ unsafe fn dpbusd_acc(acc: __m256i, u: __m256i, s: __m256i) -> __m256i {
                     options(pure, nomem, nostack));
     acc
 }
+
+/// i16 × i16 pair products accumulated into 8 i32 lanes (`vpdpwssd`, AVX-VNNI, VEX-encoded).
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn dpwssd_acc(acc: __m256i, a: __m256i, b: __m256i) -> __m256i {
+    let mut acc = acc;
+    std::arch::asm!("{{vex}} vpdpwssd {acc}, {a}, {b}", acc = inout(ymm_reg) acc, a = in(ymm_reg) a, b = in(ymm_reg) b,
+                    options(pure, nomem, nostack));
+    acc
+}
+
+/// IQ2_S scale byte → the int16 scale vector of its 32-value half for maddubs pairs: lanes 0-7 = 2·(b & 15) + 1
+/// (values 0-15), 8-15 = 2·(b >> 4) + 1 (Strata's ScaleVecs table: one load instead of a shift / set chain).
+static S16_IQ2S: [[i16; 16]; 256] = {
+    let mut t = [[0i16; 16]; 256];
+    let mut b = 0;
+    while b < 256 {
+        let mut l = 0;
+        while l < 8 {
+            t[b][l] = (2 * (b & 15) + 1) as i16;
+            t[b][l + 8] = (2 * (b >> 4) + 1) as i16;
+            l += 1;
+        }
+        b += 1;
+    }
+    t
+};
+
+/// ksigns_iq2xs index (7 bits) → the vpsignb source of its 8 values: byte k = 0xFF where bit k of the sign byte is set,
+/// else 0x01 (Strata's EvenSigns / ggml's keven_signs_q2xs).
+static EVEN_SIGNS: [u64; 128] = {
+    let mut t = [0u64; 128];
+    let mut i = 0;
+    while i < 128 {
+        let s = KSIGNS_IQ2XS[i] as u64;
+        let mut r = 0u64;
+        let mut k = 0;
+        while k < 8 {
+            r |= (if (s >> k) & 1 == 1 { 0xFFu64 } else { 0x01u64 }) << (8 * k);
+            k += 1;
+        }
+        t[i] = r;
+        i += 1;
+    }
+    t
+};
 
 /// Four sign bytes (one per 8 values: s0 → values 0-7 … s3 → 24-31) → byte masks 0x00 / 0xFF for 32 values, by
 /// broadcast + shuffle + bit test (no table lookups).
@@ -91,7 +136,8 @@ unsafe fn iq4_32(q: *const u8) -> __m256i {
 }
 
 /// Sub-block `ib` (32 values) of a 256-value super-block at `b` (IQ2_S / IQ3_XXS / IQ4_XS): unsigned magnitudes `u`,
-/// a sign source `sg` (x · sign(sg) by vpsignb) and the integer scale per i32 lane (lanes 0-3 = values 0-15).
+/// a sign source `sg` (x · sign(sg) by vpsignb) and the integer scale per i16 lane of a maddubs result (lanes 0-7 =
+/// values 0-15).
 #[inline]
 #[target_feature(enable = "avx2")]
 unsafe fn unpack_sb(ty: u32, b: *const u8, ib: usize) -> (__m256i, __m256i, __m256i) {
@@ -106,27 +152,22 @@ unsafe fn unpack_sb(ty: u32, b: *const u8, ib: usize) -> (__m256i, __m256i, __m2
             let g3 = *G_IQ2S.get_unchecked(*qs.add(3) as usize | ((qh << 2) & 0x300));
             let u = _mm256_set_epi64x(g3 as i64, g2 as i64, g1 as i64, g0 as i64);
             let sg = _mm256_or_si256(sign_mask32(rd32(b.add(34 + 4 * ib))), one);
-            let sc = *b.add(74 + ib) as i32;
-            let (s0, s1) = (2 * (sc & 15) + 1, 2 * (sc >> 4) + 1);
-            (u, sg, _mm256_set_epi32(s1, s1, s1, s1, s0, s0, s0, s0))
+            (u, sg, _mm256_loadu_si256(S16_IQ2S.get_unchecked(*b.add(74 + ib) as usize).as_ptr() as *const __m256i))
         }
         T_IQ3_XXS => {
             let aux = rd32(b.add(66 + 4 * ib));
             let qs = b.add(2 + 8 * ib);
             let g = |j: usize| *G_IQ3XXS.get_unchecked(*qs.add(j) as usize) as i32;
             let u = _mm256_set_epi32(g(7), g(6), g(5), g(4), g(3), g(2), g(1), g(0));
-            let s4 = *G_KSIGNS.get_unchecked((aux & 127) as usize) as u32
-                | (*G_KSIGNS.get_unchecked(((aux >> 7) & 127) as usize) as u32) << 8
-                | (*G_KSIGNS.get_unchecked(((aux >> 14) & 127) as usize) as u32) << 16
-                | (*G_KSIGNS.get_unchecked(((aux >> 21) & 127) as usize) as u32) << 24;
-            let sg = _mm256_or_si256(sign_mask32(s4), one);
-            (u, sg, _mm256_set1_epi32(2 * (aux >> 28) as i32 + 1))
+            let es = |j: u32| *EVEN_SIGNS.get_unchecked(((aux >> (7 * j)) & 127) as usize) as i64;
+            let sg = _mm256_set_epi64x(es(3), es(2), es(1), es(0));
+            (u, sg, _mm256_set1_epi16(2 * (aux >> 28) as i16 + 1))
         }
         T_IQ4_XS => {
             let shv = u16::from_le_bytes([*b.add(2), *b.add(3)]) as i32;
             let ls = ((*b.add(4 + ib / 2) as i32 >> (4 * (ib % 2))) & 15) | (((shv >> (2 * ib)) & 3) << 4);
             let w = iq4_32(b.add(8 + 16 * ib));
-            (_mm256_sign_epi8(w, w), w, _mm256_set1_epi32(ls - 32))
+            (_mm256_sign_epi8(w, w), w, _mm256_set1_epi16((ls - 32) as i16))
         }
         _ => unreachable!(),
     }
@@ -142,11 +183,13 @@ fn sb_layout(ty: u32) -> (usize, f32) {
     }
 }
 
-/// Activation block size: 32 for every type — the GPU gq kernels' format (int8 per 32 values with one scale), so a
-/// miss computed here matches the same expert on the GPU up to summation order (per-256 scales cost KL and acceptance,
-/// cuda L-135).
-pub fn qb_of(_ty: u32) -> usize {
-    32
+/// Activation block size: 256 for the super-block types (Strata's CPU arithmetic: q8_K-like activations, integer sums
+/// over the super-block; cuda L-138), 32 for IQ4_NL / Q2_0 (the down projections, K = 640).
+pub fn qb_of(ty: u32) -> usize {
+    match ty {
+        T_IQ2_S | T_IQ3_XXS | T_IQ4_XS => 256,
+        _ => 32,
+    }
 }
 
 /// One quantized activation row: int8 values, one scale per qb values, i32 sums per 32 values (Q2_0's offset).
@@ -183,29 +226,33 @@ unsafe fn hsum_f(v: __m256) -> f32 {
 unsafe fn dot_n<const N: usize>(ty: u32, row: *const u8, k: usize, x: &[XRow], acc: &mut [f32]) {
     match ty {
         T_IQ2_S | T_IQ3_XXS | T_IQ4_XS => {
-            // per sub-block: (dpbusd × int scale) → f32 × (d · factor · x scale); even / odd sub-blocks in two
-            // accumulator sets (one FMA chain was latency-bound)
+            // Strata's arithmetic: per 32 values and row, maddubs(|w|, x · sign) → i16 pairs, vpdpwssd with the int16
+            // scale vector into i32 over the super-block (even / odd sub-blocks in two chains); one f32 FMA per
+            // super-block and row (x scale per 256)
             let (bb, fac) = sb_layout(ty);
-            let mut a = [_mm256_setzero_ps(); N];
-            let mut a2 = [_mm256_setzero_ps(); N];
+            let mut out = [0f32; N];
             for sbk in 0..k / 256 {
                 let b = row.add(sbk * bb);
-                let d = h16(b) * fac;
+                let mut is = [_mm256_setzero_si256(); N];
+                let mut is2 = [_mm256_setzero_si256(); N];
                 for ib in (0..8).step_by(2) {
                     let (u0, sg0, sc0) = unpack_sb(ty, b, ib);
                     let (u1, sg1, sc1) = unpack_sb(ty, b, ib + 1);
                     for r in 0..N {
                         let xp = x[r].q.add(sbk * 256 + ib * 32);
-                        let p0 = dpbusd_acc(_mm256_setzero_si256(), u0, _mm256_sign_epi8(_mm256_loadu_si256(xp as *const __m256i), sg0));
-                        let p1 = dpbusd_acc(_mm256_setzero_si256(), u1, _mm256_sign_epi8(_mm256_loadu_si256(xp.add(32) as *const __m256i), sg1));
-                        let xd = x[r].d.add(sbk * 8 + ib);
-                        a[r] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_mullo_epi32(p0, sc0)), _mm256_set1_ps(d * *xd), a[r]);
-                        a2[r] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_mullo_epi32(p1, sc1)), _mm256_set1_ps(d * *xd.add(1)), a2[r]);
+                        let p0 = _mm256_maddubs_epi16(u0, _mm256_sign_epi8(_mm256_loadu_si256(xp as *const __m256i), sg0));
+                        let p1 = _mm256_maddubs_epi16(u1, _mm256_sign_epi8(_mm256_loadu_si256(xp.add(32) as *const __m256i), sg1));
+                        is[r] = dpwssd_acc(is[r], p0, sc0);
+                        is2[r] = dpwssd_acc(is2[r], p1, sc1);
                     }
+                }
+                let d = h16(b) * fac;
+                for r in 0..N {
+                    out[r] += hsum_i(_mm256_add_epi32(is[r], is2[r])) as f32 * d * *x[r].d.add(sbk);
                 }
             }
             for r in 0..N {
-                acc[r] += hsum_f(_mm256_add_ps(a[r], a2[r]));
+                acc[r] += out[r];
             }
         }
         T_IQ4_NL => {
