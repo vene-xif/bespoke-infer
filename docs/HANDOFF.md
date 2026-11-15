@@ -95,137 +95,36 @@ engine) by ≥ 20 % on every workload W1–W5 at equal or better KL**, with qual
   apps there: always check for a running bespoke process first and never start a second one** (one start of a second
   copy got the owner's Claude app OOM-killed on 2026-11-08). VENE and cherry work don't conflict.
 
-## 5. Where things stand (numbers, 2026-11-14)
+## 5. Where things stand (numbers, 2026-11-15, GGUF bundle `configs/shell-vene-gguf.toml`)
 
-- **MVP serving on VENE: done** (OpenAI API, thinking dialects, llguidance constrained decoding, multi-conversation
-  prompt cache, llama.cpp endpoints; the Strata-app bridge was removed 2026-11-14). **Cherry MVP: not done** (docs/MVP.md
-  "Cherry": q8 KV first — Vulkan KV is f32 —, verification, Vulkan prompt cache, web UI).
-- Serving config: 256k ctx, native RoPE, q8 KV with KV streaming (32k cells resident per attention layer, full KV in
-  pinned RAM), MTP k=4 with confidence cut 0.70, n-gram table pk12.
-- Prefill at depth ≈ Strata (ahead at 32k, ~0.95× at 64k). Sampled decode through the shell (sim/ks.sh, 3.18):
-  8k 13.1–13.8 ms/token, 32k 14.0–14.8 (pk12, warm runs; Strata 12.8 at 8k measured at the old 512k/fp16 config —
-  recompare).
-  Greedy kd.sh: ~40 ms per verify round (8k and 32k).
-- Decode gap analysis: WORKPLAN Phase D / D.S (per-round fixed cost: ~2,340 kernels and ~550 D2D copies per round, not GEMV bandwidth).
-- KL vs BF16, all 21 cases (decode / prefill): 3.18 0.166 / 0.158, 3.68 0.088 / 0.086, 5.05 0.052 / 0.051.
+- Main model: unsloth UD-IQ3_XXS GGUF in our core (Phase G). Serving bundle: CPU tier cap 2 on 5 pinned workers, MTP,
+  n-gram table pk12 (lossless; the GGUF's own IQ4_NL table costs 21-case KL +0.009, rejected, cuda L-143).
+- **vs Strata on the same quant** (served, seeded, warm; sim/pfs.sh, sim/ds.sh): prefill pf8k ~3.25-3.40 s (2,260-2,370
+  tok/s; Strata 2,593), turn512 ~615-640 (660), pf32k ~13.8-14.2 s (2,300-2,360; 2,758). Decode ~12.6-13.4 ms/token
+  multi-seed (~75-80 t/s; Strata 10.75 ms = ~93 t/s).
+- Prefill KL (4 cases, sim/pfab.sh) 0.149291 — every G.S3 prefill step since L-142 is byte-identical.
+- 21-case decode KL (no CPU tier) 0.1334.
 
 ## 6. What I'm doing right now, and why
 
-**PIVOT (owner, 2026-11-14 evening): GGUF weights in the VENE core — WORKPLAN Phase G.** After D.4 (decode 0.79–1.06
-of Strata, fixed per-round cost +4–6 ms, EXL3 rotations ~2 ms of it) the owner chose to run GGUF quants in our core.
-Decision: extend `cores/vene-flashnext-cuda` (no fork), new weight types behind the descriptor seam, EXL3 fingerprints
-must stay identical. Quant: unsloth UD-IQ3_XXS (54.83 GB of weights = Strata's IQ3_S 54.82 GB; the 28.8 GB shard in
-every unsloth / Strata split is the IQ4_NL n-gram table, skipped — we use pk12), downloading to
-`/mnt/barbara/bespoke/models/Qwen3.8-Flash-Next-UD-IQ3_XXS-gguf` (logs download*.log there; `download-final.log` ends
-with DLDONE). Types: `tools/gguf_types.py`. **G.1 + G.2 done:** reader `sdk/weights/src/gguf.rs`, CPU dequant
-`gguf_dequant.rs` (+ `gguf_tables.rs` generated from ggml-common.h, MIT), bit-exact vs gguf-py on real tensors (check:
-`cargo run --release -p bespoke-sdk-weights --example gguf_dump DIR TENSOR ROWS OUT [EXPERT]` vs
-`gguf.quants.dequantize`, gguf-py at `strata/third_party/llama.cpp/gguf-py`, numpy in strata/.venv). Layout notes:
-GDN qkv / gate = `blk.N.attn_qkv` / `attn_gate`; HC = `hc_{attn,ffn}_{up,down,norm,inject}`; mixer = `output_hc_*`;
-PLE = `blk.1.ple_*`; experts stacked `blk.N.ffn_{gate,up,down}_exps` [in, out, 512]; MTP file = `blk.48.*` + `nextn.*`.
-Download complete (DLDONE): shards 1–3 + `MTP/mtp-Qwen3.8-Flash-Next-Q8_0.gguf`.
-GGUF tensor map with every transform (+1 norms, −exp(A_log), GDN V-head tiling incl. `ssm_out` input columns) is in
-engine SPEC.md "GGUF weights". Next: G.3 loader — G.3a dense (Q8_0 → wtype 3 lossless, BF16 → wtype 1, Q6_K native),
-G.3b expert store from GGUF slices; GDN tiled-order handling decided at G.3a.
-**Owner (2026-11-14 night): focus on GGUF running in the core until it does; first target Strata's GSQ-RCO IQ3_S.**
-**Milestone: the GSQ GGUF decodes end to end in our core** (`BESPOKE_GGUF=<gsq split 1> BESPOKE_MTP=0 gpu-forward …`):
-en_prose_129 KL 0.109 (our EXL3 3.18: 0.084, 3.68: 0.047), 0 non-finite, 23 t/s (correctness-first kernels: one warp per
-row; experts read from cache slots or zero-copy from the pinned store; admissions by H2D copies — staged-only admission
-is forced off in GGUF mode). Code: `engine/src/gguf.rs` (loader / name map), `kernels/gguf.cu` (+ generated
-`gguf_tables.cuh`), `Engine::{gg_apply, moe_gg, gg_emb_into}` at the end of flashnext.rs, dispatch in `lin` / `moe` /
-`emb_stage_into`. Running: `sim/g1kl.sh` (21-case KL, decode path; log sim/g1kl-gsq.log). Next: verify rows (T ≤ 8)
-for speculative decoding, then prefill (G.5: dequant-GEMM kernels; the prefill path is all EXL3 GEMMs today), then speed.
-b11–b13 were wrecked by an orphaned engine from b11's nsys run (killed); W7 / A7 / A5b-held-out / D.7 profiles deferred.
-**GGUF RUNS (cuda L-128):** decode, exact speculative verify (greedy spec == plain), prefill (f16 dequant + dense GEMM;
-per-expert dequant for the MoE) and serving through the shell (temp config = shell-vene.toml + `BESPOKE_GGUF = "…"` in
-[core.env]; script `sim/gs.sh`). GSQ IQ3_S: KL 0.184 / 21 cases (EXL3 3.18: 0.166), served 34.8 t/s at 8k (EXL3 ~80,
-Strata ~96), prefill 424 t/s at 4k. Unsloth UD-IQ3_XXS: point BESPOKE_GGUF at the shard *directory* (metadata is in
-shard 1); its Q8_0 HC / PLE matrices are dequantized on the CPU at load; 21-case KL running (`sim/g1kl-ud3xxs.log`).
-Scripts: `sim/g1kl.sh` (KL, G= TAG=), `sim/g2.sh` (prefill KL + spec identity), `sim/gs.sh` (shell + speed).
-**Speed (G.S, owner: don't stop before Strata parity; cuda L-129):** unsloth UD-IQ3_XXS served 65.7 t/s at 8k (Strata
-~88–92): gq int8 kernels (BESPOKE_GQ, default on), unique-expert MoE with staged misses + relabel admission (run with
-BESPOKE_ADMIT_STAGED=1, as shell-vene.toml does), CPU tier built but off (BESPOKE_GQ_CPU=0; too slow in the engine).
-**Round 3 (cuda L-130): served 67.9 t/s at 8k; the verify round is PCIe-bound on misses** (~150 per round, ~25 GB/s
-saturated, staging copy 350 µs per layer > its overlap window). GGUF defaults now: 320 staging slots. Next: CPU tier
-≤ 100 µs per expert (now 330-350 in the engine), more cache slots (2.54 MiB slots forced by one IQ4_XS layer), profile
-preload.
-**G.S1 (cuda L-131): served 74.8 t/s at 8k, 70 at 32k** — the oversized IQ4_XS layer (47) keeps its downs static in
-VRAM, slots 2.54 → 2.07 MiB (6,242 → 8,200; Strata 8,270); KL identical; BESPOKE_GG_DN_STATIC=0 reverts. gs.sh EXTRA
-now reaches the core's env. Next: G.S2 CPU tier, profile preload, then the dense Q6_K cost.
-**cuda L-139..L-142 (prefill, current): served pf8k ~2,000-2,100 / turn512 ~600 / pf32k ~2,000-2,080 tok/s** (Strata 2,593 / 660 /
-2,758): grouped expert GEMMs, gg_hgemm, prompt CPU share. `sim/pfs.sh` measures them with the bundle config.
-**Decode (L-140): greedy deterministic A/Bs now (gpu-spec-eval, CPU tier off) — served multi-seed is too noisy for
-<3 % effects. Done: two-rows GEMV, parallel uplan, split staging copy (+1.5 % each-ish). Gap: staging copy on the
-critical path (~5.5 ms per round vs Strata ~1.5 ms), CPU tier compute-bound at ~87 µs per expert in the engine.
-Prefill gap: GEMMs (~1.8 s vs Strata's ~0.86 s int8 MMQ at 8k; our int8 MMQ study parked at 60 TOPS, L-141), HC,
-gather / combine, the start gap.**
-**cuda L-138 (current): GGUF bundle = configs/shell-vene-gguf.toml** (unsloth UD-IQ3_XXS, fused gate/up kernel, CPU tier
-cap 2 on Strata's CPU arithmetic and core pinning; 21-case KL 0.1338). Multi-seed served mean ~79 t/s (12.66 ms per token) vs
-Strata ~93 t/s on the same quant; seed-1234 numbers alone are misleading (68-84 t/s spread). Gap: ~5 ms per verify
-round at equal drafts. Next: per-round work (expert kernels beside the staging copy, CPU tier speed toward ~60 µs per
-expert in the engine, small kernels).
-**cuda L-135: CPU tier handoff fixed (gather polled stale mapped memory, ~100 µs per layer) but the tier still loses served (host DRAM shared with DMA staging; KL +0.005 at cap 2) — off.**
-**cuda L-134: served 81.5 / 76.5 t/s** (staging copy on 4 blocks per expert; per-round budget vs Strata in L-134:
-expert kernels, gq_quant count and speed, moe_stage volume are the gaps). `sim/gen_prof.py` reads prof_points captures.
-**cuda L-133: Strata runs the same unsloth quant at 94.8 / 96.4 t/s (dec8k / dec32k)** — the real target. Ours 77.7 / 72.9
-after the expert kernels lost L-130's shared tile (KL identical). Our round grows ~9 ms per verify row vs Strata's ~5:
-the per-row work (expert kernels ~65 % of read ceiling, small kernels, dense Q6_K) is the gap, not PCIe (CPU-tier fake
-test). Next: expert kernels toward the ceiling, fewer small kernels (gq_quant / uplan / route ~4 ms per round), dense
-Q6_K GEMV, then the drafter (Strata drafts 2.12 at 0.83 vs our 1.76 at 0.76 on dec8k).
-Tools: `sim/gk.sh` (quick KL + t/s, CASES= EXTRA=), `sim/gp.sh` (nsys of spec-eval), `sim/gs.sh` (shell + served
-points), scratch `unit_check.cu` (unpacker exactness).
+**G.S3 (owner 2026-11-15): reach Strata parity on decode AND prefill, copying Strata's design for each bottleneck.**
+Prefill steps landed today (cuda LOG L-143..L-148, all bit-identical): HC inject+norm fusion, n-gram gather on a thread
+at 256 reads in flight, whole-pass dense launches + shared-input weights in one launch, gg_hgemm4 (cutlass-style dense
+GEMM, 84-91 TF sustained vs 56-72), compact per-chunk MoE combine, residual rows in place, HC with f16 normalized rows.
+Strata's own pf32k / pf8k kernel traces on this quant: `/mnt/barbara/bespoke/prof/strata-ud-pf/` (L-146 has the map).
 
-**Owner, 2026-11-14 late: VENE GPU released; work the WORKPLAN queue autonomously, VENE only (cherry Phase C / S
-deferred); close finished WORKPLAN boxes as they land; keep HANDOFF current at every step.**
-
-Status of the D.S queue (all exact; each behind an env switch with the old path one flag away):
-- **Done, default on:** W0f GDN rows (L-116), W10 M3 + M4 (L-117 / L-120), W11 G2 (L-117), W11 G1 GDN commit (L-118),
-  W0b device embedding gather (L-118). Greedy gate text: ~39.6 → ~37.0 ms per verify round at 8k / 32k today.
-- **Rejected / opt-in:** W10 M1 (no gain), W0e HC v3 (+1 ms, new numerics), W2 MTP pin (+1 ms), W4 lookup (worse);
-  W6 40k head neutral → config option only.
-- **W13 first measurements** (L-119): NLL by depth flat on deep64k; drafter acceptance tracks content, not depth.
-- **Batch 3 (L-121):** defaults fingerprint-verified at 36.3–37.0 ms per round; between-verify profile → W1 4b deferred
-  (~0.4–0.6 ms serving idle vs a persistent-buffer MTP refactor); A2 prefill vs decode agree (NLL 1.79 vs 1.81).
-- **Batch 4 (L-122):** W3 depth window rule (default `auto`: cost rule from 24k context, pmin below); D.4-lite vs
-  Strata at 256k / 8-bit KV: decode 8k ≈ parity, 32k ~5 % behind with the rule; prefill +60–70 % (superseded by D.4: texts differed and Strata
-  was cold). Strata comparison
-  config without nsys: `parity/wrap/strata-plain.json` (run via `POINTS="dec8k dec32k" PROF_NO_NSYS=1
-  STRATA_CFG=… tools/prof_run.sh TAG strata`).
-- **Sampled A/Bs were too noisy** (unseeded requests → a different text per run, ±10 %): `prof_points.py` now takes
-  `PROF_SEED` and `sim/ks.sh` sets 1234 by default — exact speculative sampling with a counter-based RNG gives the same
-  text in every arm. Closed with reasons: W10 M2 / M1b, W11 G3 (WORKPLAN).
-- **Batch 6 (L-123):** seeded same-text A/B → window rule default back to `pmin` (the cost rule is +0.3 ms per token at
-  32k, equal at 8k; L-122's win was text noise); post-prompt refill neutral, stays opt-in. Cross-engine rows from L-122
-  compared different texts: D.4 must average several seeds per engine.
-- **pmin-default build installed** (db278fc; serve-only change).
-- **W13 A5 closed (L-124):** post-prompt cache transient is 16 rounds / 0.1–0.3 s per deep prompt → no refill policy.
-  The cold start after core load costs ~4 s on the first reply → new item A5b (preload from a hotness profile).
-  `BESPOKE_STAGE_STATS=N` = window of N rounds, flushed at prefill, with ms per round.
-- **D.4 done (WORKLOG "D.4"):** decode 0.79 (W1) … 1.06 (W4) of Strata, depth single 0.82–0.90; prefill W1 / W2
-  +46–55 %, ≥ 16k single 0.76–0.87. Our round b 10 % slower than round a everywhere; page cache ruled out (L-127) → unexplained run-to-run drift (D.8).
-  WORKPLAN items D.5 (page cache, refuted), D.6 (prefill vs warm Strata), D.7 (per-round gap), D.8 (drift), D.9 (200k OOM).
-- **Branch a3-qsa merged into main (108892b), all opt-in:** A3 `BESPOKE_QSA_G=1`, A5b `BESPOKE_CACHE_PROFILE[_OUT]`,
-  W7 `BESPOKE_MTP_TOPK=m`, A7 probe `BESPOKE_QSA_F16=1`. Built on VENE with nvcc (clean).
-- **Running: `sim/b10.sh`** (log `sim/b10-1114.log`, started ~20:25): kd.sh A3 old/new; ks.sh ×2 MTP_TOPK 10/8/6;
-  a5b prof / cold / pre; A7 KL (21 cases ×2 paths ×2 arms) + deep64k NLL; nsys at 200k (deep200k) QSA_G off / on;
-  page-cache cold / warm ks.sh ×2. Expect ~2 h.
-- **b10 so far (cuda LOG L-126):** A3 exact but slower → stays opt-in. W7 arms crashed on a cache bug with repeated
-  routes → fixed (391230d). A5b in-sample: first-reply rounds 1–48 312.6 / 77.3 / 45.9 → 215.3 / 31.3 / 29.8 ms (−2.5 s),
-  preload 7,863 experts in 661 ms. A7 section failed (quoting) → re-queued as `sim/a7.sh`. Seeded baseline 36 vs 26.5 ms
-  per round vs b6. b10 done: page cache refuted, 200k spec-eval OOM (L-127).
-- **Queued after b11:** `sim/b12.sh` (W7 MTP_TOPK 10/8/6 + MTP_SKIP re-check, ks.sh ×2; log b12-1114.log), then
-  `sim/b13.sh` (`a7.sh` KL + NLL f32 vs f16 keys; `a5h.sh` held-out A5b: profile from W2 p1, cold vs preloaded a5b).
-- **Queued: `sim/b11.sh`** (waits for B10DONE; log `sim/b11-1114.log`): node-level nsys dec8k / dec32k, ours vs Strata
-  (`prof/{bespoke,strata}-d7-1114/`) for the D.7 per-phase gap (W1: +4–6 ms per round at equal drafts).
+Key facts found: the 3090 is power-capped (280 W → ~1.2 GHz under tensor GEMMs); Strata's experts (int8 MMQ) and ours
+are at parity (3.8 s per pf32k); our cold 77 GB n-gram table falls out of the page cache between sessions (Strata's
+28.8 GB stays); the decode cache hit rate is comparable to Strata's (82-87 % unique per round).
 
 ## 7. Concrete next plans (in order)
 
-1. Read b10 per section: A3 fingerprints + ms per round (flip default if exact and faster; A3 at 200k from the nsys
-   qsa kernel sums), W7 ms per token / acceptance, A5b first-reply rounds, A7 KL / NLL deltas (if neutral: real f16
-   storage), A4 qsa_select2 cost at 200k, D.5 cold vs warm. LOG L-126+ per item, WORKPLAN boxes, KB entries.
-2. D.6: Strata prefix reuse check in the D.4 request logs, then fresh pf16k / pf60k profiles on both engines.
-3. D.7: W1 / depth-single decode per request vs Strata (acceptance 0.76 vs 0.83 on W1).
-4. W3 calibrated a(p); W10 M5 simulator; then Phase 3 (quant kit) / P items on VENE; owner's quant decision (STATUS).
+1. Prefill pf32k remaining gap (~2.3 s): attention 1.94 s vs Strata 1.47 (our 4-token tile walks a key union 1.8-1.95×
+   a row's selection; Strata: per-token blocks over int8 KV — L-147 stats); GDN 1.04 vs 0.69 s; f16 conversions before
+   gg_hgemm4 0.2 s (have the producers write f16); idle ~1 s warm (routing host sync 0.15 s, staging waits).
+2. Decode (~28 vs ~22.5 ms per round): Q6_K GEMVs at t = 3 run 360-590 GB/s vs ~800 read ceiling (gemv_bench); staged
+   copies (55-100 experts / round over PCIe) partly exposed behind phase 0; CPU tier share smaller than Strata's.
+3. Then D.8 drift re-check, D.9 decode at 200k (OOM), G.7.
 
 ## 8. Open items for the owner (also in STATUS)
 
@@ -233,13 +132,13 @@ Status of the D.S queue (all exact; each behind an env switch with the old path 
 
 ## 9. Machine state right now
 
-- **VENE:** GPU in use by `sim/b10.sh` (our engine via the shell and the CLI); Strata inactive. To stop a batch use `scratch/kill_matching.sh`, never
-  `pkill -f` / `pgrep -f` with a pattern in your own command line (it killed the agent's shell again on 2026-11-14).
-  Untracked, not ours: `bespoke-infer/configs/shell-vene-a8.toml`, `docs/bw1-p1.jsonl`, `target-ab/`;
-  `scratch/harness-untracked-1114/` holds the pre-commit copies of the harness docs (identical to 764eb71).
-  Installed binaries: 108892b.
-- Scripts: `/mnt/barbara/bespoke/sim/` (kd.sh greedy fingerprints + ms/round, arms may set `NGRAM=dir`; ks.sh sampled
-  through the shell; q4.sh KL all cases; q8g.sh q8 gates).
-- **cherry:** nothing running.
+- **VENE:** nothing of ours running; Strata inactive. VENE swapped ~7.5 GB and ran memory compaction during parts of
+  2026-11-15 (served numbers drift ±5 %; interleave A/Bs). Untracked, not ours: `bespoke-infer/configs/shell-vene-a8.toml`,
+  `docs/bw1-p1.jsonl`. Never `pkill -f` / `pgrep -f` with a pattern from your own command line.
+- Scripts (`/mnt/barbara/bespoke/sim/`): pfs.sh (served prefill points, bundle config), ds.sh (served decode, bundle
+  config, SEED=), pfab.sh (4-case prefill KL A/B + byte compare), ngcold.sh (evict the n-gram table, then pfs), g1kl.sh
+  (21-case KL; pass G= the unsloth dir). gs.sh defaults to Strata's GSQ IQ3_S on shell-vene.toml — not the bundle.
+- nsys configs for the bundle: `/mnt/barbara/bespoke/prof/gguf-nsys.toml` (graph) and `gguf-nsys-node.toml` (node).
+- **cherry:** nothing of ours running. /tmp is a 16 GB tmpfs (other sessions' files use ~12 GB).
 
-_Last updated: 2026-11-14 (b2 applied: G1 / W0b on; HC v3, MTP pin, lookup rejected; batch 3 running)._
+_Last updated: 2026-11-15 (G.S3 prefill L-143..L-148)._

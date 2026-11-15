@@ -66,13 +66,13 @@ dense-weight packing exact but no decode gain → opt-in `BESPOKE_HC_PACK=1` (cu
 
 ## Running
 
-VENE: `sim/b11.sh` (node-level profiles ours vs Strata, D.7), then b12 (W7 after the cache fix, MTP_SKIP re-check), b13
-(A7 f16-key KL / NLL, A5b held-out). Download of the unsloth UD-IQ3_XXS GGUF (Phase G). cherry: nothing of ours.
+Nothing on VENE (G.S3 work between runs). cherry: nothing of ours.
 
-## Next (WORKPLAN order)
+## Now (G.S3, owner 2026-11-15: parity with Strata on decode and prefill)
 
-Phase G (GGUF in the core): G.3 loader → G.4 decode GEMVs → G.6 KL + speed vs EXL3 and Strata. Alongside: D.8 drift,
-D.9 decode at 200k, D.6 / D.7 from the b11 profiles. Cherry waits (owner).
+Same quant (unsloth UD-IQ3_XXS), served: prefill pf8k 2,260-2,370 tok/s (Strata 2,593), turn512 615-640 (660), pf32k
+2,300-2,360 (2,758); decode ~75-80 t/s (93). Today's prefill steps are byte-identical in output (cuda L-143..L-148): from
+pf8k ~2,050 / pf32k ~2,050. Next: attention and GDN at depth, f16 producers, decode GEMVs at t = 3 (HANDOFF §7).
 
 ## Requests to the owner
 
