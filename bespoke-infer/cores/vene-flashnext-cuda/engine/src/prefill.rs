@@ -337,6 +337,13 @@ impl<'a> Engine<'a> {
         let kk = gs[0].k;
         let ys: Vec<CudaSlice<f32>> = gs.iter().map(|g| tmp::<f32>(&s, t * g.n)).collect::<Result<_>>()?;
         let wc = self.pf_wcache.borrow();
+        if hg4_on() {
+            let segs: Vec<(u64, u64, usize, usize, usize)> = names.iter().zip(&gs).zip(&ys)
+                .map(|((n, g), y)| (wc.0[n.as_str()].device_ptr(&s).0, y.device_ptr(&s).0, g.n, g.n, 0)).collect();
+            drop(wc);
+            self.hg4_rows(x, kk, t, &segs)?;
+            return Ok(Some(ys));
+        }
         let tc = hg_tc(t);
         let mut t0 = 0;
         while t0 < t {
@@ -356,6 +363,42 @@ impl<'a> Engine<'a> {
         }
         drop(wc);
         Ok(Some(ys))
+    }
+
+    /// gg_hgemm4 over the `t` rows of f32 `x` [t, k] for up to 4 f16 weights sharing x — segments (weight pointer,
+    /// output pointer at row 0, n, ldy, column offset). x goes to f16 per chunk of at most BESPOKE_PF_HG4_ROWS rows
+    /// (default 4,096: the scratch stays inside the serving margin), the rounding gg_hgemm2f does in its loads.
+    fn hg4_rows(&self, x: &CudaSlice<f32>, k: usize, t: usize, segs: &[(u64, u64, usize, usize, usize)]) -> Result<()> {
+        let s = self.gpu.stream.clone();
+        let gk = self.gg_k.as_ref().ok_or_else(|| anyhow!("GGUF kernels not loaded"))?;
+        ensure!(!segs.is_empty() && segs.len() <= 4 && k % 32 == 0, "hg4_rows: {} segments, k {k}", segs.len());
+        let rows: usize = std::env::var("BESPOKE_PF_HG4_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(4096);
+        let tc = hg_tc(t).min(rows.max(128));
+        let p: i32 = std::env::var("BESPOKE_PF_HG4_P").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
+        let mut x16 = tmp::<u16>(&s, tc * k)?;
+        let mut t0 = 0;
+        while t0 < t {
+            let m = tc.min(t - t0);
+            {
+                let xs = x.slice(t0 * k..(t0 + m) * k);
+                let n = (m * k) as i64;
+                let mut b = s.launch_builder(&gk.to_f16);
+                b.arg(&xs).arg(&n).arg(&mut x16);
+                unsafe { b.launch(LaunchConfig { grid_dim: ((m * k).div_ceil(256) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })? };
+            }
+            let mut sg = Hg4Segs { s: [Hg4Seg { w: 0, y: 0, n: 0, tile0: 0, ldy: 0, n_off: 0 }; 4], ns: segs.len() as i32, _pad: 0 };
+            let mut tiles = 0i32;
+            for (i, &(w, y, n, ldy, n_off)) in segs.iter().enumerate() {
+                sg.s[i] = Hg4Seg { w, y: y + (t0 * ldy * 4) as u64, n: n as i32, tile0: tiles, ldy: ldy as i32, n_off: n_off as i32 };
+                tiles += n.div_ceil(256) as i32;
+            }
+            let (mi, ki) = (m as i32, k as i32);
+            let mut b = s.launch_builder(&gk.hgemm4);
+            b.arg(&x16).arg(&sg).arg(&mi).arg(&ki).arg(&tiles).arg(&p);
+            unsafe { b.launch(LaunchConfig { grid_dim: ((m.div_ceil(128) * tiles as usize) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 98304 })? };
+            t0 += m;
+        }
+        Ok(())
     }
 
     /// Phase G: a GGUF linear over t > 8 rows (prefill): the weight dequantized to an f16 scratch, then the dense GEMM
@@ -408,6 +451,12 @@ impl<'a> Engine<'a> {
                     wslab = w;
                     &wslab
                 };
+                if hg4_on() {
+                    let yp = y.device_ptr(&s).0;
+                    self.hg4_rows(xin, g.k, t, &[(w.device_ptr(&s).0, yp, nc, g.n, n0)])?;
+                    n0 += nc;
+                    continue;
+                }
                 let mut t0 = 0;
                 while t0 < t {
                     let tc = TC.min(t - t0);
@@ -480,6 +529,12 @@ impl<'a> Engine<'a> {
         // G.S3 P1: f16 weights over many rows → gg_hgemm (x to f16 in 1,024-row chunks; per-row results independent of t).
         // (only wide outputs: the checkpoint's narrow matrices — HC down 320, router 512 — fill the GPU only with split-K)
         if w.wtype == 0 && t >= 256 && out >= 2048 && inp % 32 == 0 && std::env::var("BESPOKE_PF_HGEMM").as_deref() != Ok("0") {
+            if hg4_on() && self.gg_k.is_some() {
+                use cudarc::driver::DevicePtr;
+                let (wp, yp) = (w.data.device_ptr(&s).0, y.device_ptr(&s).0);
+                self.hg4_rows(x, inp, t, &[(wp, yp, out, out, 0)])?;
+                return Ok(y);
+            }
             if let Some(k) = self.gg_k.as_ref() {
                 #[allow(non_snake_case)]
                 let TC: usize = hg_tc(t);
@@ -1911,6 +1966,31 @@ struct HgSegs {
     _pad: i32,
 }
 unsafe impl cudarc::driver::DeviceRepr for HgSegs {}
+
+/// gg_hgemm4's segment table (kernels/gguf.cu Hg4Seg / Hg4Segs), passed by value.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Hg4Seg {
+    w: u64,
+    y: u64,
+    n: i32,
+    tile0: i32,
+    ldy: i32,
+    n_off: i32,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Hg4Segs {
+    s: [Hg4Seg; 4],
+    ns: i32,
+    _pad: i32,
+}
+unsafe impl cudarc::driver::DeviceRepr for Hg4Segs {}
+
+/// gg_hgemm4 on (cuda L-146) unless BESPOKE_PF_HG4=0 (then gg_hgemm2f / 2fm).
+fn hg4_on() -> bool {
+    std::env::var("BESPOKE_PF_HG4").as_deref() != Ok("0")
+}
 
 /// Rows per gg_hgemm2f launch (BESPOKE_PF_HG_TC; default: all rows).
 #[allow(non_snake_case)]

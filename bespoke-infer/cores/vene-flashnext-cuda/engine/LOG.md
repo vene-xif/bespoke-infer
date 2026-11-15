@@ -2186,3 +2186,20 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   first 8 prompts, then a synchronous copy) and elastic grow 23 ms. The pf8k nsys window's "first kernel +120 ms" is
   the client-side window start (the previous request's decode copies), not engine time.
 - Served (warm, this build): pf8k 3,486-3,526 ms (2,180-2,204 tok/s), turn512 ~600, pf32k 15.56-15.76 s.
+
+## L-146 · G.S3 P1: gg_hgemm4 — cutlass's sm80 mainloop for the dense f16 GEMMs
+- Strata's pf32k (nsys, same quant): kernels 11.03 s in an 11.74 s window. mul_mat_q (int8 MMQ) runs only the experts
+  (IQ2_S / IQ4_NL / IQ3_XXS / Q2_0 / IQ4_XS / Q8_0: 3.80 s; ours 3.77 s — parity); the Q6_K attention / GDN / shared
+  projections go through cuBLAS's cutlass_80_tensorop_s16816gemm_f16_256x128_32x3 (1.89 s, ~100 TF), the BF16 HC
+  matrices through bf16 cutlass / cuBLAS (~0.86 s). Ours: gg_hgemm2f + 2fm 3.21 s (~59 TF) for the same ~190 TFLOP.
+- cuBLAS f16 at our shapes, sustained (bench): 92-97 TF, byte-identical to gg_hgemm2f at two of three shapes. ncu vs
+  gg_hgemm2 (same tile 128 × 256 × 32, 8 warps, 1 block per SM): tensor pipe 89 % vs 43 %, DRAM reads 0.65 vs
+  3.35 GB (our N-fastest grid read every weight tile from DRAM once per wave), 235 M vs 329 M instructions, 0 vs 990 k
+  shared bank conflicts, barrier stalls 0.63 vs 7.08.
+- gg_hgemm4: the same tile with both operands by cp.async (x converted to f16 per ≤ 4,096-row chunk first: same
+  rounding), 64-B shared rows XOR-swizzled per 16-B chunk, 4 stages (98 KB), warp fragments double-buffered across
+  the k step and the barrier, one barrier per k tile, panel raster (P = 4 weight tiles), up to 4 weights sharing x.
+  Bench sustained: 84-91 TF (gg_hgemm2f 56-72), bit-identical. Panel raster alone on gg_hgemm2f: +10-20 % on large
+  shapes. Engine: all f16 dense GEMM paths (GGUF cached / slab, checkpoint dense, shared-input); 4-case prefill
+  byte-equal. BESPOKE_PF_HG4=0: gg_hgemm2f; BESPOKE_PF_HG4_P, BESPOKE_PF_HG4_ROWS.
+- Served (interleaved, 2 each): pf8k 3,353-3,578 vs 3,579-3,585 ms; pf32k 14,358-14,711 vs 14,994-15,219 ms.

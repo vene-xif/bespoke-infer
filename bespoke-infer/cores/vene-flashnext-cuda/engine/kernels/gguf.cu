@@ -1930,6 +1930,118 @@ extern "C" __global__ void __launch_bounds__(256) gg_hgemm2fm(const float* __res
     hgemm2f_body(x, g.w, g.y, M, g.n, K, g.n, 0, blockIdx.y * 128, ((int) blockIdx.x - g.tile0) * 256);
 }
 
+// gg_hgemm4 (cuda L-146): the dense f16 GEMM on cutlass's sm80 256x128_32x3 mainloop (what Strata's prefill runs through
+// cuBLAS): tile 128 tokens × 256 weight rows × 32 k, 4 stages, both operands by cp.async (f16 x), shared rows of 64 B
+// XOR-swizzled per 16-B chunk (no padding; conflict-free cp.async and ldmatrix), warp fragments double-buffered across
+// the k step and the stage barrier, one barrier per k tile, blocks rastered in panels of P weight tiles (L2 reuse: the
+// N-fastest grid read every weight tile from DRAM once per wave, 5× cutlass's DRAM bytes). Up to 4 weights sharing x
+// (segments; the panel raster runs over their tiles in order). Per output: k ascending in 16s with mma.m16n8k16 —
+// gg_hgemm2f's arithmetic (bit-identical). Sustained at the 280 W cap: 84-91 TF (gg_hgemm2f 56-72, cuBLAS 92-97).
+// Dynamic smem 98,304 bytes; K % 32 == 0.
+struct Hg4Seg { const half* w; float* y; int n, tile0, ldy, n_off; };
+struct Hg4Segs { Hg4Seg s[4]; int ns; };
+__device__ __forceinline__ int hg4_sw(int r, int c) { return r * 32 + ((c ^ ((r >> 1) & 3)) << 3); }
+extern "C" __global__ void __launch_bounds__(256) gg_hgemm4(const half* __restrict__ x, Hg4Segs sg, int M, int K, int TN, int P)
+{
+    constexpr int BM = 128, BN = 256, BK = 32, ST = 4;
+    extern __shared__ __align__(128) half smem[];
+    half* sA = smem;
+    half* sB = smem + ST * BM * BK;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int tm = (M + BM - 1) / BM;
+    const int b = blockIdx.x, per = P * tm, panel = b / per, rr = b % per, pw = min(P, TN - panel * P);
+    const int m0 = (rr / pw) * BM, ntg = panel * P + rr % pw;
+    int si = 0;
+#pragma unroll
+    for (int j = 1; j < 4; ++j) if (j < sg.ns && ntg >= sg.s[j].tile0) si = j;
+    const half* __restrict__ w = sg.s[0].w;
+    float* __restrict__ y = sg.s[0].y;
+    int N = sg.s[0].n, tile0 = 0, ldy = sg.s[0].ldy, n_off = sg.s[0].n_off;
+#pragma unroll
+    for (int j = 1; j < 4; ++j)
+        if (j == si) { w = sg.s[j].w; y = sg.s[j].y; N = sg.s[j].n; tile0 = sg.s[j].tile0; ldy = sg.s[j].ldy; n_off = sg.s[j].n_off; }
+    const int n0 = (ntg - tile0) * BN;
+    const int wm = (warp >> 2) * 64, wn = (warp & 3) * 64;
+    float c[4][8][4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) c[i][j][0] = c[i][j][1] = c[i][j][2] = c[i][j][3] = 0.f;
+    auto load = [&](int st, int kt) {
+        const int k0 = kt * BK;
+        half* a = sA + st * BM * BK;
+        half* bb = sB + st * BN * BK;
+#pragma unroll
+        for (int i = 0; i < 2; ++i)
+        {
+            const int ch = tid + i * 256, r = ch >> 2, cc = ch & 3;
+            const bool p = m0 + r < M;
+            cp_async16(a + hg4_sw(r, cc), x + (size_t) (p ? m0 + r : 0) * K + k0 + cc * 8, p);
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+        {
+            const int ch = tid + i * 256, r = ch >> 2, cc = ch & 3;
+            const bool p = n0 + r < N;
+            cp_async16(bb + hg4_sw(r, cc), w + (size_t) (p ? n0 + r : 0) * K + k0 + cc * 8, p);
+        }
+    };
+    uint32_t af[2][4][4], bf[2][4][4];
+    auto ldfrag = [&](int buf, int st, int kk) {
+        const half* a = sA + st * BM * BK;
+        const half* bb = sB + st * BN * BK;
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+            ldm_x4(af[buf][i][0], af[buf][i][1], af[buf][i][2], af[buf][i][3], a + hg4_sw(wm + i * 16 + (lane & 15), (kk >> 3) + (lane >> 4)));
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            ldm_x4(bf[buf][j][0], bf[buf][j][1], bf[buf][j][2], bf[buf][j][3],
+                   bb + hg4_sw(wn + j * 16 + (lane & 7) + ((lane >> 4) << 3), (kk >> 3) + ((lane >> 3) & 1)));
+    };
+    auto mma = [&](int buf) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+#pragma unroll
+            for (int j = 0; j < 8; ++j)
+                gg_mma16816(c[i][j], af[buf][i][0], af[buf][i][1], af[buf][i][2], af[buf][i][3], bf[buf][j >> 1][(j & 1) * 2], bf[buf][j >> 1][(j & 1) * 2 + 1]);
+    };
+    const int nk = K / BK;
+#pragma unroll
+    for (int s = 0; s < ST - 1; ++s)
+    {
+        if (s < nk) load(s, s);
+        asm volatile("cp.async.commit_group;\n" ::);
+    }
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(ST - 2));
+    __syncthreads();
+    ldfrag(0, 0, 0);
+    for (int kt = 0; kt < nk; ++kt)
+    {
+        const int st = kt % ST, kn = kt + ST - 1;
+        if (kn < nk) load(kn % ST, kn);
+        asm volatile("cp.async.commit_group;\n" ::);
+        ldfrag(1, st, 16);
+        mma(0);
+        asm volatile("cp.async.wait_group %0;\n" ::"n"(ST - 2));
+        __syncthreads();
+        if (kt + 1 < nk) ldfrag(0, (kt + 1) % ST, 0);
+        mma(1);
+    }
+    const int gid = lane >> 2, q = lane & 3;
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+        {
+            const int r = m0 + wm + i * 16 + gid, cn = n0 + wn + j * 8 + 2 * q;
+            if (cn < N)
+            {
+                if (r < M) { y[(size_t) r * ldy + n_off + cn] = c[i][j][0]; if (cn + 1 < N) y[(size_t) r * ldy + n_off + cn + 1] = c[i][j][1]; }
+                if (r + 8 < M) { y[(size_t) (r + 8) * ldy + n_off + cn] = c[i][j][2]; if (cn + 1 < N) y[(size_t) (r + 8) * ldy + n_off + cn + 1] = c[i][j][3]; }
+            }
+        }
+}
+
 // hc_upmix2 (G.S3 P1, cuda L-140): flashnext.cu's hc_upmix on the gg_hgemm structure — tile 128 tokens × 128 W rows
 // (4 streams × 32 hidden columns i0..i0+31; warp w's 32 rows are stream w & 3), K step 32, 2-stage pipeline (W by
 // cp.async, x through registers), ldmatrix, the same mma sequence per output (k ascending in 16s) and the same epilogue
