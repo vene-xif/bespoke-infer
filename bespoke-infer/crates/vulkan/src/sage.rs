@@ -26,6 +26,7 @@ struct Pipes {
     attn_partial: Pipe,
     attn_merge: Pipe,
     rmsnorm: Pipe,
+    argmax: Pipe,
     route: Pipe,
     gu_out: Pipe,
     moe_out: Pipe,
@@ -140,6 +141,10 @@ pub struct SageEngine<'a> {
     hout: Slice,
     /// MTP draft head (last stage only; `None` when the checkpoint has no `mtp.*` tensors).
     mtp: Option<Mtp>,
+    /// Set to the row count for one verify pass: the prefill path then writes every row's logits and its argmax.
+    verify_rows: usize,
+    verify_logits: Slice,
+    verify_out: Slice,
     mtp_in: Slice,
     mtp_y: Slice,
     mtp_qkv: Slice,
@@ -279,6 +284,7 @@ impl<'a> SageEngine<'a> {
             attn_partial: p("attn_partial", "attn_partial", 72)?,
             attn_merge: p("attn_merge", "attn_merge", 48)?,
             rmsnorm: p("rmsnorm", "rmsnorm", 40)?,
+            argmax: p("argmax", "argmax", 20)?,
             route: p("route", "route", 56)?,
             gu_out: p("gu_out", "gu_out", 48)?,
             moe_out: p("moe_out", "moe_out", 64)?,
@@ -491,6 +497,8 @@ impl<'a> SageEngine<'a> {
         let mtp_y = dev.alloc(&vk, hid * 4)?;
         let mtp_qkv = dev.alloc(&vk, 3 * (nh * 2 * hd).max(2 * nkv * hd) * 4)?;
         let mtp_logits = rb.alloc(&vk, cfg.vocab_size * 4)?;
+        let verify_logits = dev.alloc(&vk, 8 * cfg.vocab_size * 4)?;
+        let verify_out = rb.alloc(&vk, 8 * 4)?;
         let final_norm = f32_dev(&mut dev, &vk, &format!("{P}.norm.weight"))?;
         let embed = if spec.embed {
             let et = ck.tensor(&format!("{P}.embed_tokens.weight"))?;
@@ -565,6 +573,9 @@ impl<'a> SageEngine<'a> {
             mtp_y,
             mtp_qkv,
             mtp_logits,
+            verify_rows: 0,
+            verify_logits,
+            verify_out,
         };
         let mut e = e;
         e.load_experts()?;
@@ -1065,6 +1076,18 @@ impl<'a> SageEngine<'a> {
         self.mtp.is_some()
     }
 
+    /// Consume `tokens` (T ≤ 8) on the prefill path and return each row's greedy token — one verify pass.
+    /// The caller owns the rollback: the sequence advances by `tokens.len()` regardless of what is accepted.
+    pub fn prefill_verify(&mut self, tokens: &[u32]) -> Result<Vec<u32>> {
+        ensure!(!tokens.is_empty() && tokens.len() <= 8, "verify pass of {} rows", tokens.len());
+        ensure!(self.tokens.len() + tokens.len() <= self.max_ctx, "context full ({})", self.max_ctx);
+        self.verify_rows = tokens.len();
+        let r = self.prefill_stage(tokens, None).map(|_| ());
+        self.verify_rows = 0;
+        r?;
+        Ok(self.verify_out.read::<i32>(0, tokens.len()).into_iter().map(|x| x as u32).collect())
+    }
+
     /// Accumulated GPU time per pipeline (BESPOKE_PROF=1): (name, total ms, count).
     pub fn profile(&self) -> Vec<(&'static str, f64, usize)> {
         let mut v: Vec<_> = self.rec.prof_ns.iter().map(|(k, (ns, n))| (*k, ns / 1e6, *n)).collect();
@@ -1331,10 +1354,19 @@ impl<'a> SageEngine<'a> {
             }
             if l == n_layers {
                 if self.spec.head {
-                    // Final norm + head on the last row (decode path).
                     let head = self.head;
                     let (fnorm, xn) = (self.final_norm.addr, self.xn.addr);
-                    self.exl3("gemv_head", head, In { x: fl(&pf.h, (t_n - 1) * hid), stride: hid, norm: Some((fnorm, xn)) }, Out::Write { y: self.logits.addr, stride: c.vocab_size });
+                    if self.verify_rows > 0 {
+                        // Verify pass: every row's logits, then one argmax per row.
+                        let base = self.verify_logits.addr;
+                        for r in 0..t_n {
+                            self.exl3("gemv_head", head, In { x: fl(&pf.h, r * hid), stride: hid, norm: Some((fnorm, xn)) }, Out::Write { y: base + (r * c.vocab_size * 4) as u64, stride: c.vocab_size });
+                        }
+                        self.rec.dispatch(&self.vk, &self.pipes.argmax, &Push::new().ptr(base).ptr(self.verify_out.addr).i(c.vocab_size as i32), (t_n as u32, 1, 1));
+                    } else {
+                        // Final norm + head on the last row (decode path).
+                        self.exl3("gemv_head", head, In { x: fl(&pf.h, (t_n - 1) * hid), stride: hid, norm: Some((fnorm, xn)) }, Out::Write { y: self.logits.addr, stride: c.vocab_size });
+                    }
                 } else {
                     self.copy_rows(pf.h.addr, self.hout.addr, t_n * hid);
                 }
@@ -1515,6 +1547,11 @@ impl<'a> SagePipeline<'a> {
     /// One MTP draft step at `pos` (after the main model consumed `tok` there).
     pub fn mtp_step(&mut self, tok: u32, pos: usize) -> Result<Vec<f32>> {
         self.stages.last_mut().ok_or_else(|| anyhow::anyhow!("empty pipeline"))?.mtp_step(tok, pos)
+    }
+
+    /// One verify pass over T ≤ 8 rows: each row's greedy token (single-stage pipelines; see `prefill_verify`).
+    pub fn prefill_verify(&mut self, tokens: &[u32]) -> Result<Vec<u32>> {
+        self.stages.last_mut().ok_or_else(|| anyhow::anyhow!("empty pipeline"))?.prefill_verify(tokens)
     }
 
     /// Positions with a snapshot of the recurrent state (the prompt cache's keys).

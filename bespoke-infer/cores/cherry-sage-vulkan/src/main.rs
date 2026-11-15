@@ -97,6 +97,23 @@ enum Cmd {
         #[arg(long)]
         stages: Option<String>,
     },
+    /// Check the verify pass: every row's greedy token against the decode path on the same tokens.
+    VerifyCheck {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        inputs: PathBuf,
+        #[arg(long, value_delimiter = ',')]
+        cases: Vec<String>,
+        #[arg(long, default_value = "6900")]
+        device: String,
+        #[arg(long, default_value_t = 9.0)]
+        expert_gib: f64,
+        #[arg(long)]
+        expert_counts: Option<PathBuf>,
+        #[arg(long)]
+        stages: Option<String>,
+    },
     /// Measure the MTP draft head: top-1 agreement with the main model's actual next token, per position.
     MtpCheck {
         #[arg(long)]
@@ -284,6 +301,34 @@ fn main() -> Result<()> {
                     "nonfinite_count": nonfinite, "positions": positions}));
             }
             std::fs::write(out.join("manifest.json"), serde_json::to_vec_pretty(&json!({"engine": "cherry-sage-vulkan", "cases": manifest}))?)?;
+        }
+        Cmd::VerifyCheck { model, inputs, cases, device, expert_gib, expert_counts, stages } => {
+            let inputs = bespoke_oracle::Inputs::open(&inputs)?;
+            let ids: Vec<String> = inputs.cases.keys().filter(|id| cases.is_empty() || cases.contains(id)).cloned().collect();
+            anyhow::ensure!(!ids.is_empty(), "no matching cases");
+            let ck = Checkpoint::open(&model)?;
+            let opts = Opts { device, expert_gib, ctx: 4096, counts: read_counts(expert_counts)?, stages };
+            let mut m = Model::load(&ck, &model, opts)?;
+            let argmax = |v: &[f32]| -> u32 {
+                v.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |b, (j, &x)| if x > b.1 { (j, x) } else { b }).0 as u32
+            };
+            let (mut ok, mut tot) = (0usize, 0usize);
+            for id in &ids {
+                let toks = &inputs.cases[id].token_ids;
+                let t = toks.len().min(8);
+                m.reset();
+                let ver = m.prefill_verify(&toks[..t])?;
+                m.reset();
+                let mut dec = vec![];
+                for &tk in &toks[..t] {
+                    dec.push(argmax(&m.step(tk)?));
+                }
+                let same = ver.iter().zip(&dec).filter(|(a, b)| a == b).count();
+                eprintln!("[sage] {id}: verify rows {same}/{t} match the decode path (ver {:?} dec {:?})", &ver, &dec);
+                ok += same;
+                tot += t;
+            }
+            eprintln!("[sage] verify vs decode: {ok}/{tot} rows identical");
         }
         Cmd::MtpCheck { model, inputs, cases, device, expert_gib, expert_counts, ctx, stages } => {
             let inputs = bespoke_oracle::Inputs::open(&inputs)?;

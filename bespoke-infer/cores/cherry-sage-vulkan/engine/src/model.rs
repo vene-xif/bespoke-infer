@@ -87,6 +87,11 @@ impl<'a> Model<'a> {
         self.eng.mtp_step(tok, pos)
     }
 
+    /// One verify pass over T ≤ 8 rows: each row's greedy token.
+    pub fn prefill_verify(&mut self, tokens: &[u32]) -> Result<Vec<u32>> {
+        self.eng.prefill_verify(tokens)
+    }
+
     /// Roll back to the newest checkpoint at a position <= `max_pos` that prefixes `prompt`.
     pub fn restore(&mut self, prompt: &[u32], max_pos: usize) -> Result<usize> {
         self.eng.restore(prompt, max_pos)

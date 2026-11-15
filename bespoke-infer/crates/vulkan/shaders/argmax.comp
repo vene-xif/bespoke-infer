@@ -1,0 +1,35 @@
+#version 460
+// Argmax of one logits row per workgroup (greedy verification of drafted rows): out[g] = argmax(logits[g*n .. g*n+n)).
+// Ties go to the lower index, matching the host's `>` fold in the sampler.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { I32 logits; I32 out_; int n; } pc;
+shared float sv[256];
+shared int si[256];
+void main() {
+    int g = int(gl_WorkGroupID.x), t = int(gl_LocalInvocationID.x);
+    float best = -3.0e38;
+    int bi = 0;
+    for (int i = t; i < pc.n; i += 256) {
+        float x = uintBitsToFloat(uint(pc.logits.v[g * pc.n + i]));
+        if (x > best) {
+            best = x;
+            bi = i;
+        }
+    }
+    sv[t] = best;
+    si[t] = bi;
+    barrier();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (t < s) {
+            if (sv[t + s] > sv[t]) {
+                sv[t] = sv[t + s];
+                si[t] = si[t + s];
+            }
+        }
+        barrier();
+    }
+    if (t == 0) {
+        pc.out_.v[g] = si[0];
+    }
+}
