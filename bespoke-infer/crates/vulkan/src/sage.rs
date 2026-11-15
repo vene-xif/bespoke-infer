@@ -479,7 +479,6 @@ impl<'a> SageEngine<'a> {
         }
         // MTP draft head: only the stage that owns the head drafts, and only when the checkpoint has the tensors.
         let mtp = if spec.head && ck.tensor("mtp.fc.mul1").is_ok() {
-            let ych_mtp = (nh * 2 * hd).max(2 * nkv * hd);
             let (rw, _) = ck.f32s("mtp.layers.0.mlp.gate.weight")?;
             let (sw, _) = ck.f32s("mtp.layers.0.mlp.shared_expert_gate.weight")?;
             let rws: Vec<half::f16> = rw.iter().chain(&sw).map(|&v| half::f16::from_f32(v)).collect();

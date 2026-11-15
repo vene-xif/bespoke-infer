@@ -405,7 +405,6 @@ fn main() -> Result<()> {
                     let mut logits = m.prefill(toks)?;
                     m.mtp_fill(0, toks.len())?;
                     let mut pos = toks.len();
-                    let mut last = *toks.last().unwrap();
                     let mut emitted: Vec<u32> = vec![];
                     let (mut acc, mut rounds) = (0usize, 0usize);
                     let (mut t_draft, mut t_save, mut t_verify, mut t_replay) = (0f64, 0f64, 0f64, 0f64);
@@ -453,7 +452,6 @@ fn main() -> Result<()> {
                             m.mtp_fill(save_pos, n + 1)?;
                             t_replay += ts.elapsed().as_secs_f64();
                         }
-                        last = *emitted.last().unwrap();
                         emitted.truncate(max_tokens);
                     }
                     let el = t0.elapsed().as_secs_f64();
