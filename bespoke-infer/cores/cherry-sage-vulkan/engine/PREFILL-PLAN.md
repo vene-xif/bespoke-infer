@@ -78,6 +78,42 @@ constraints the kernel has to be written to; several of them invalidate what I w
    GPU idle. Prefill dispatches 6 kernels × 40 layers × ubatches; fusion is worth pursuing, but after the FLOP
    rate is fixed.
 
+## 2a. Verified on this card — two of the four claims fail
+
+The section above came from a V620 (72 CU, 32 GB GDDR6). This card is a 6900 XT (80 CU, 16 GB, ~2.45 GHz). Measured
+here with `cargo run --release --example micro -- 20000 1280` (8 independent chains, operands from push constants so
+nothing folds, 5 timed dispatches, median):
+
+| Kernel | wave | TFLOP/s | note |
+|---|---|---:|---|
+| scalar `v_fma_f32` | 32 | **21.7** | baseline |
+| scalar `v_fma_f32` | 64 | **22.8** | +5 % |
+| packed `v_pk_fma_f16` | 32 | **49.8** | |
+| packed `v_pk_fma_f16` | 64 | **48.0** | −4 % |
+| `dot(f16vec2, f16vec2)` | 32 | **33.8** | **compiles to packed FMA, not dot2** |
+
+**Claim 1 — `v_dot2_f32_f16` at 38 TFLOP/s, best issuer: does not reproduce, and is unreachable from Vulkan GLSL.**
+`RADV_DEBUG=asm` on the dot kernel shows **zero** `v_dot2_f32_f16` instructions; ACO lowers `dot()` to
+`v_pk_fma_f16` plus a cross-lane `v_add_f16_sdwa`, at 33.8 TFLOP/s. The whole engine disassembly contains zero dot2
+instructions. There is no GLSL or SPIR-V route to that opcode without HIP builtins or hand-written ISA.
+**Consequence: S1 as written is dead.** It cannot retire the precision cliff, because the instruction it needs is not
+reachable from this shader language.
+
+**Claim 2 — wave64 is +36 % on ALU-bound loops: does not reproduce.** RADV honours the requested subgroup size
+(the kernel reports its own `gl_SubgroupSize`: 32 → 32, 64 → 64). On this inner-loop shape wave64 is **+5 % on f32 and
+−4 % on packed f16**. A wash. **S3 is dropped.**
+
+**Claim 3 — packed f16 measures 49.8 TFLOP/s here, against 33.9 on the V620.** That is better than the published
+figure and better than the 38 quoted for dot2. So the arithmetic ceiling is real and high: **the 19.8 TFLOP/s that
+4,000 tok/s requires is 40 % of the measured packed-f16 rate.** The current engine delivers 5.8 TFLOP/s — **12 %** of
+what this microbenchmark shows the silicon can do. The gap is kernel efficiency, not instruction choice.
+
+**Claim 4 — dequantise-then-GEMM ~3× at M ≥ 256: still unverified here.** It was measured for Triton vs
+rocBLAS+dequant, not for this engine's Vulkan path. Proxy evidence from the existing ablation: trellis decode is 13 %
+of a 6.5 s pass, so decode elimination alone is bounded at 13 %. The 3× claim implies the win is in the *tiling freedom*
+that decode-once unlocks, not the decode itself. **S2 must be built with an A/B that separates the two**, or it will
+look like a failure at 13 % and be abandoned.
+
 ## 3. The steps, in order
 
 Each step is one change, measured against the same 7,183-token prompt, gated on `verify-check` and the suite.
@@ -89,7 +125,17 @@ prompt length. This settles what an excellent kernel actually delivers on this c
 validates 4,000 as a target or moves it. Cheap, and it stops the next month of work from being aimed at a
 number produced by a different machine or a different quant. **Do this first.**
 
-### S1 — Replace the f16 FMA chain with `v_dot2_f32_f16` (highest value, smallest change)
+### S1 — REVISED: f32 accumulation without `v_dot2_f32_f16`
+**The original S1 is dead (2a): the opcode is unreachable from GLSL.** What survives is the requirement: f32-quality
+accumulation at packed-f16 rate (49.8 TFLOP/s). Options, in order of preference:
+(a) two-accumulator compensated f16 (split the k-reduction, sum in f32) — measured at 5.66 s and 22/24, needs a KL gate
+to judge rather than argmax;
+(b) `v_fma_mix_f32` (f16 product, f32 accumulate) — half the rate, ~22 TFLOP/s ceiling, but exact enough for anything;
+(c) Dekker-style two-term split of the input, doubling work to 25 TFLOP/s effective.
+The point of S2 is that a dense GEMM against a pre-decoded f16 scratch can afford (b) and still hit 19.8 TFLOP/s if it
+runs at 90 % of peak. Decide after S2, not before.
+
+### S1-old — Replace the f16 FMA chain with `v_dot2_f32_f16` (DEAD, see 2a)
 Swap the inner loop's `HV2 fma` on f16 pairs for a dot2 with an f32 accumulator. Removes `ACC_FLUSH`, `acc16`,
 `acc16b` and the whole precision-cliff family of problems in one move, and buys ~12 % issue rate at the same
 time. Expected **+8-15 %** and it retires L-013/L-016. Risk: GLSL may not lower `dot(f16vec2, f16vec2)` to
@@ -102,10 +148,8 @@ group. Kills the 13 % decode immediately and unlocks the tiling in S3/S4, becaus
 the trellis registers. This is where the measured **~3×** lives. Expected **1.5-2.5×** on the 2.54 s GEMM path.
 Risk: VRAM. 15.35 GiB card, 11 GiB of experts resident; the scratch must be budgeted against `pf_bytes`.
 
-### S3 — wave64 workgroups
-One wave64 per workgroup instead of two wave32, +36 % on ALU-bound loops if the measurement generalises to this
-inner loop. Cheap to test: it is a compile-time local-size and index change. Expected **+10-20 %** on the GEMM.
-Risk: reductions and subgroup ops in `p_attn` assume wave32; GEMM only for the first attempt.
+### S3 — DROPPED: wave64
+Measured on this card at +5 % for f32 and −4 % for packed f16 (2a). Not worth a code path.
 
 ### S4 — Settle the register blocking against the occupancy table
 Target **64 VGPRs = 16 waves**. That is 32 f32 accumulators per thread, so 8×4 outputs, not 8×8. Compare

@@ -1,0 +1,18 @@
+#version 460
+// rdna-only — f16 arithmetic throughput; the GCN build has no f16 ALU. Arithmetic throughput microbenchmark: packed fp16 FMA (v_pk_fma_f16), 4 flops per instruction. Same structure as
+// ml_f32 so instruction rates are directly comparable.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { F32 out_; int iters; float m; float c; } pc;
+void main() {
+    f16vec2 m2 = f16vec2(float16_t(pc.m)), c2 = f16vec2(float16_t(pc.c));
+    f16vec2 a0 = f16vec2(1.0hf), a1 = f16vec2(1.1hf), a2 = f16vec2(1.2hf), a3 = f16vec2(1.3hf);
+    f16vec2 a4 = f16vec2(1.4hf), a5 = f16vec2(1.5hf), a6 = f16vec2(1.6hf), a7 = f16vec2(1.7hf);
+    for (int k = 0; k < pc.iters; ++k) {
+        a0 = fma(a0, m2, c2); a1 = fma(a1, m2, c2); a2 = fma(a2, m2, c2); a3 = fma(a3, m2, c2);
+        a4 = fma(a4, m2, c2); a5 = fma(a5, m2, c2); a6 = fma(a6, m2, c2); a7 = fma(a7, m2, c2);
+    }
+    pc.out_.v[gl_GlobalInvocationID.x & 1023u] =
+        float(a0.x + a0.y) + float(a1.x + a1.y) + float(a2.x + a2.y) + float(a3.x + a3.y) +
+        float(a4.x + a4.y) + float(a5.x + a5.y) + float(a6.x + a6.y) + float(a7.x + a7.y);
+}
