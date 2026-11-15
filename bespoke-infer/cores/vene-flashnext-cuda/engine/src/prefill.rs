@@ -304,6 +304,23 @@ impl<'a> Engine<'a> {
             None => None,
         };
         let xin = xp.as_ref().unwrap_or(x);
+        // G.S3 P1: the quantized weight read in place by the grouped GEMM (tiles decoded in shared memory; the matrix as
+        // one "expert", tokens in 128-row tiles): no f16 dequant pass. BESPOKE_PF_DENSE_Q=0: the f16 slab path below.
+        if std::env::var("BESPOKE_PF_DENSE_Q").as_deref() != Ok("0") && g.n % 64 == 0 && g.k % 64 == 0 {
+            if let Some(f) = k.moe_gemm2.get(&g.ty) {
+                use cudarc::driver::DevicePtr;
+                let base = g.data.device_ptr(&s).0;
+                let items: Vec<u32> = (0..t).step_by(128)
+                    .flat_map(|m0| [base as u32, (base >> 32) as u32, m0 as u32, (t - m0).min(128) as u32]).collect();
+                let work = s.clone_htod(&items)?;
+                let mut y = tmp::<f32>(&s, t * g.n)?;
+                let (ni, ki, rb) = (g.n as i32, g.k as i32, g.row_bytes as i64);
+                let mut b = s.launch_builder(f);
+                b.arg(&work).arg(xin).arg(&mut y).arg(&ni).arg(&ki).arg(&rb);
+                unsafe { b.launch(LaunchConfig { grid_dim: ((g.n / 64) as u32, t.div_ceil(128) as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })? };
+                return Ok(y);
+            }
+        }
         // Slabs of output rows bound the f16 scratch (the head: 248,320 rows would need 1.27 GB at once).
         let slab = ((64usize << 20) / (2 * g.k)).max(64) / 64 * 64;
         let mut y = if g.n > slab { Some(tmp::<f32>(&s, t * g.n)?) } else { None };
