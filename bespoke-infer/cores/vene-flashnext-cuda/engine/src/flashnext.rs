@@ -1258,6 +1258,9 @@ pub struct Engine<'a> {
     /// prefill_at: positions whose logits are wanted, and the current pass's offset.
     pub(crate) pf_want: Option<Vec<usize>>,
     pub(crate) pf_off: usize,
+    /// G.S3 P1: this layer's GGUF dense weights dequantized to f16 once for all of a prefill pass's micro-batches
+    /// (cleared at each layer of the pass; bytes held in .1).
+    pub(crate) pf_wcache: std::cell::RefCell<(HashMap<String, CudaSlice<u16>>, usize)>,
     pub(crate) gpu: &'a Gpu,
     /// Copy stream for staging misses (overlaps the main stream's compute of ready experts).
     pub(crate) copy: Arc<cudarc::driver::CudaStream>,
@@ -2850,6 +2853,7 @@ impl<'a> Engine<'a> {
             prefill_k: Some(crate::prefill::PrefillKernels::load(&gpu.ctx)?),
             pf_want: None,
             pf_off: 0,
+            pf_wcache: std::cell::RefCell::new((HashMap::new(), 0)),
             gpu,
             // BESPOKE_COPY_PRIORITY=1 (G.S): the staging-copy stream at the highest priority, so its blocks start as soon as
             // it is launched instead of queueing behind the main stream's kernels (phase 1 waits for it).

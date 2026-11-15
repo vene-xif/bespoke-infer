@@ -315,17 +315,42 @@ impl<'a> Engine<'a> {
             let mut xh = tmp::<u16>(&s, TC.min(t) * g.k)?;
             let mut y = tmp::<f32>(&s, t * g.n)?;
             let slab = ((16usize << 20) / (2 * g.k)).max(128) / 128 * 128;   // 16 MB: the peak must stay inside the serving margin
+            // the whole matrix dequantized once per layer of the pass when it fits the cache budget (BESPOKE_PF_WCACHE_MIB,
+            // default 160): every micro-batch reuses it; otherwise per 16 MB slab per call
+            let wbytes = g.n * g.k * 2;
+            let budget = std::env::var("BESPOKE_PF_WCACHE_MIB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(160) << 20;
+            let cached = {
+                let mut wc = self.pf_wcache.borrow_mut();
+                if !wc.0.contains_key(name) && wc.1 + wbytes <= budget {
+                    let mut w = tmp::<u16>(&s, g.n * g.k)?;
+                    let src = g.data.device_ptr(&s).0;
+                    let (rb, ki) = (g.row_bytes as i64, g.k as i32);
+                    let mut b = s.launch_builder(&k.deq_f16[&g.ty]);
+                    b.arg(&src).arg(&rb).arg(&ki).arg(&mut w);
+                    unsafe { b.launch(LaunchConfig { grid_dim: (g.n as u32, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 })? };
+                    wc.0.insert(name.to_string(), w);
+                    wc.1 += wbytes;
+                }
+                wc.0.contains_key(name)
+            };
+            let slab = if cached { g.n } else { slab };
             let mut n0 = 0;
             while n0 < g.n {
                 let nc = slab.min(g.n - n0);
-                let mut w = tmp::<u16>(&s, nc * g.k)?;
-                {
+                let wslab;
+                let wc_ref = self.pf_wcache.borrow();
+                let w: &CudaSlice<u16> = if cached {
+                    &wc_ref.0[name]
+                } else {
+                    let mut w = tmp::<u16>(&s, nc * g.k)?;
                     let src = g.data.device_ptr(&s).0 + (n0 * g.row_bytes) as u64;
                     let (rb, ki) = (g.row_bytes as i64, g.k as i32);
                     let mut b = s.launch_builder(&k.deq_f16[&g.ty]);
                     b.arg(&src).arg(&rb).arg(&ki).arg(&mut w);
                     unsafe { b.launch(LaunchConfig { grid_dim: (nc as u32, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 })? };
-                }
+                    wslab = w;
+                    &wslab
+                };
                 let mut t0 = 0;
                 while t0 < t {
                     let tc = TC.min(t - t0);
@@ -339,7 +364,7 @@ impl<'a> Engine<'a> {
                     let mut ys = y.slice_mut(t0 * g.n..(t0 + tc) * g.n);
                     let (mi, nci, ki, ldy, n0i) = (tc as i32, nc as i32, g.k as i32, g.n as i32, n0 as i32);
                     let mut b = s.launch_builder(&k.hgemm);
-                    b.arg(&xh).arg(&w).arg(&mut ys).arg(&mi).arg(&nci).arg(&ki).arg(&ldy).arg(&n0i);
+                    b.arg(&xh).arg(w).arg(&mut ys).arg(&mi).arg(&nci).arg(&ki).arg(&ldy).arg(&n0i);
                     unsafe { b.launch(LaunchConfig { grid_dim: (nc.div_ceil(256) as u32, tc.div_ceil(128) as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 92160 })? };
                     t0 += tc;
                 }
@@ -744,6 +769,7 @@ impl<'a> Engine<'a> {
             crate::profiler(true);
         }
         let r = self.prefill_impl_inner(tokens, ngram_ids, all);
+        { let mut wc = self.pf_wcache.borrow_mut(); wc.0.clear(); wc.1 = 0; }   // no dequantized weights held into decode
         if prof {
             self.gpu.stream.synchronize()?;
             crate::profiler(false);
@@ -1528,6 +1554,7 @@ impl<'a> Engine<'a> {
             eprintln!("[prefill pass {t}] pool: {pool_n} allocated + {} borrowed cache slots", borrowed.len());
         }
         for l in 0..crate::flashnext::debug_layers(c.num_hidden_layers) {
+            { let mut wc = self.pf_wcache.borrow_mut(); wc.0.clear(); wc.1 = 0; }
             let attn = c.layer_types[l] == "full_attention";
             if pool_total > 0 {
                 // The previous layer's MoE has read the pool once the main stream gets here; copy this layer's
