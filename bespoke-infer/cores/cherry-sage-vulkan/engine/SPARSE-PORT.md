@@ -78,6 +78,17 @@ pattern appears in its own command line.
 Note that `SAGE_SP_FRAC` has no effect below roughly 160 tokens: the forced sink and recent pages already cover every
 page, so the budget never bites. Measure the budget on cases longer than that.
 
+## The key floor (added after a bad number)
+
+JunkInfer's decode budget is `max(64k keys, 50 % of context)`. I first copied the fraction and dropped the floor, and
+measured 4,104 tokens at half budget: **KL 0.65**, worsening with depth. That is the configuration, not the code — at a
+short context half the keys carry most of the attention mass, so dropping them is catastrophic. With the floor
+(`SAGE_SP_MIN_KEYS`, default 65,536) the same run selects every page and comes out **bit-identical** to the full-budget
+arm: KL 0.060069, max 15.015522, top-1 0.9766, to six decimals on both.
+
+Consequence: below ~128k keys the budget never bites, so sparse costs nothing in quality. Its value is entirely at
+128k+ context, which is exactly the regime the depth measurements say is expensive.
+
 ## Current measured state
 
 | config | KL mean | top-1 |
@@ -88,6 +99,9 @@ page, so the budget never bites. Measure the budget on cases longer than that.
 | sparse FRAC=1.0 vs dense (513-token cases) | 0.0017 | 0.9864 |
 | sparse FRAC=0.5, tail off (513-token cases) | 0.0105 | 0.9766 |
 | sparse FRAC=0.5, tail on (513-token cases) | 0.0074 | 0.9825 |
+| sparse FRAC=1.0 vs dense, 4,104 tokens | 0.0601 mean, 0.0003-0.005 typical block | 0.9766 |
+| sparse FRAC=0.5 + floor, 4,104 tokens | identical to the full-budget arm | 0.9766 |
+| sparse FRAC=0.5, no floor, 4,104 tokens | 0.654 | 0.9342 |
 
 The tail is worth about 30 % of the half-budget error. Below ~160 tokens the budget does not bite at all, so those
 numbers only span the 24 % of keys actually dropped at 513 tokens — not comparable to JunkInfer's 50 % budget at 261k.
@@ -97,6 +111,10 @@ On the 0.0017 baseline at full budget: the sparse and dense kernels compute the 
 ran sparse attention in that process. That difference is then amplified by discrete expert-routing flips downstream —
 which is why 90 of 129 rows differ while top-1 stays intact. JunkInfer's 0.0001 is dense-vs-dense through the *same*
 code path, so it does not measure this chunking effect at all.
+
+The 4,104-token mean of 0.0601 is misleading on its own: 63 of 64 blocks sit between 0.0003 and 0.005, and one block
+(rows 3968-4032, max 1.66) contributes almost the whole mean. That is the signature of a single expert-routing decision
+flipping, not of cumulative drift — the block after it recovers to 0.0003. Report the distribution, not the mean.
 
 The engine is bit-deterministic (repeated runs are identical), so any residual difference is systematic. At FRAC=1.0
 the remaining 0.0015 is not acceptable against bar 1 — the next step is to confirm whether it originates in the

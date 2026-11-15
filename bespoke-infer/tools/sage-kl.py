@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """KL divergence between two sets of core logits (the sparse-vs-dense gate).
 
-Reads <case>.f32 + manifest.json from two output dirs, per position computes KL(a||b) over softmax and top-1 agreement.
+Reads <case>.f32 + manifest.json from two output dirs and, per position, computes KL(a||b) over softmax plus top-1
+agreement. Rows are streamed in blocks: a 4,104-row case is 3.8 GB per side, and loading both as float64 exhausts a
+31 GB box.
+
+    tools/sage-kl.py <ref-dir> <candidate-dir> <case>[,<case>...]
 """
 import json
 import sys
@@ -9,34 +13,40 @@ from pathlib import Path
 
 import numpy as np
 
+BLOCK = 64
 
-def load(dirpath: Path, case: str, positions: int, vocab: int) -> np.ndarray:
-    raw = np.fromfile(dirpath / f"{case}.f32", dtype=np.float32)
-    return raw.reshape(positions, vocab)
+
+def kl_rows(a_path: Path, b_path: Path, rows: int, vocab: int) -> tuple[np.ndarray, int]:
+    a = np.memmap(a_path, dtype=np.float32, mode="r", shape=(rows, vocab))
+    b = np.memmap(b_path, dtype=np.float32, mode="r", shape=(rows, vocab))
+    out = np.empty(rows, dtype=np.float64)
+    matches = 0
+    for s in range(0, rows, BLOCK):
+        e = min(s + BLOCK, rows)
+        x = np.asarray(a[s:e], dtype=np.float64)
+        y = np.asarray(b[s:e], dtype=np.float64)
+        px = np.exp(x - x.max(-1, keepdims=True))
+        px /= px.sum(-1, keepdims=True)
+        py = np.exp(y - y.max(-1, keepdims=True))
+        py /= py.sum(-1, keepdims=True)
+        out[s:e] = np.sum(px * (np.log(px + 1e-30) - np.log(py + 1e-30)), axis=-1)
+        matches += int((x.argmax(-1) == y.argmax(-1)).sum())
+    return out, matches
 
 
 def main() -> int:
     a_dir, b_dir, cases = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3].split(",")
     man_a = {c["id"]: c for c in json.loads((a_dir / "manifest.json").read_text())["cases"]}
-    kls, tops = [], []
+    all_kl, tops = [], []
     for case in cases:
         meta = man_a[case]
-        pos, vocab = int(meta["shape"][0]), int(meta["shape"][1])
-        a = load(a_dir, case, pos, vocab).astype(np.float64)
-        b = load(b_dir, case, pos, vocab).astype(np.float64)
-        la = a - a.max(-1, keepdims=True)
-        lb = b - b.max(-1, keepdims=True)
-        pa = np.exp(la)
-        pa /= pa.sum(-1, keepdims=True)
-        pb = np.exp(lb)
-        pb /= pb.sum(-1, keepdims=True)
-        kl = np.sum(pa * (np.log(pa + 1e-30) - np.log(pb + 1e-30)), axis=-1)
-        top = (a.argmax(-1) == b.argmax(-1)).mean()
-        kls.append(kl)
-        tops.append(top)
-        print(f"{case:>18}  KL mean {kl.mean():.6f}  p99 {np.percentile(kl, 99):.6f}  max {kl.max():.6f}  top-1 {top:.4f}")
-    allk = np.concatenate(kls)
-    print(f"{'TOTAL':>18}  KL mean {allk.mean():.6f}  p99 {np.percentile(allk, 99):.6f}  top-1 {float(np.mean(tops)):.4f}")
+        rows, vocab = int(meta["shape"][0]), int(meta["shape"][1])
+        kl, match = kl_rows(a_dir / f"{case}.f32", b_dir / f"{case}.f32", rows, vocab)
+        all_kl.append(kl)
+        tops.append(match / rows)
+        print(f"{case:>18}  KL mean {kl.mean():.6f}  p99 {np.percentile(kl, 99):.6f}  max {kl.max():.6f}  top-1 {match / rows:.4f}")
+    joined = np.concatenate(all_kl)
+    print(f"{'TOTAL':>18}  KL mean {joined.mean():.6f}  p99 {np.percentile(joined, 99):.6f}  top-1 {float(np.mean(tops)):.4f}  rows {joined.size}")
     return 0
 
 

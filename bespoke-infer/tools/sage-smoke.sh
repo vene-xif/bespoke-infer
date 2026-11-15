@@ -12,7 +12,7 @@ MODEL="${SAGE_MODEL:-/mnt/off/30-work/2026-11_bespoke-data/models/Sage-A1.5-exl3
 COUNTS="${SAGE_COUNTS:-/mnt/off/30-work/2026-11_bespoke-data/calib/sage-route-counts-junkinfer-26k.json}"
 CTX="${SAGE_CTX:-1024}"
 GIB="${SAGE_EXPERT_GIB:-9}"
-BIN="${SAGE_BIN:-./target/release/cherry-sage-vulkan}"
+BIN="${SAGE_BIN:-$(cd "$(dirname "$0")/../.." && pwd)/target/release/cherry-sage-vulkan}"
 LOG="/tmp/sage-smoke-server.log"
 
 fail() { echo "FAIL: $*" >&2; echo "--- server log ---" >&2; tail -40 "$LOG" >&2 || true; kill "$PID" 2>/dev/null || true; exit 1; }
@@ -33,7 +33,9 @@ echo "health: ok"
 
 CAP=$(curl -fsS "http://127.0.0.1:$PORT/capabilities") || fail "/capabilities"
 echo "capabilities: $CAP"
-case "$CAP" in *'"tokenize": true'*) ;; *) fail "capabilities missing tokenize:true" ;; esac
+CAPC=$(printf '%s' "$CAP" | tr -d ' ')
+case "$CAPC" in *'"tokenize":true'*) ;; *) fail "capabilities missing tokenize:true" ;; esac
+case "$CAPC" in *'"logprobs":true'*) ;; *) fail "capabilities missing logprobs:true" ;; esac
 
 BODY=$(curl -fsS -X POST "http://127.0.0.1:$PORT/v1/chat/completions" \
     -H 'content-type: application/json' \
