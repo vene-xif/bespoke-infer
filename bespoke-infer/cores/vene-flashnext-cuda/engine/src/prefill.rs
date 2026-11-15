@@ -1159,7 +1159,11 @@ impl<'a> Engine<'a> {
                     if every > 0 {
                         t2 = t2.min((j / every + 1) * every - j);
                     }
-                    self.pf_warm_next = Some(ngram_ids[j..j + t2].iter().flatten().copied().collect());
+                    if std::env::var("BESPOKE_PF_NG_NEXT").as_deref() != Ok("0") {
+                        self.pf_next_ids = Some(ngram_ids[j..j + t2].to_vec());
+                    } else {
+                        self.pf_warm_next = Some(ngram_ids[j..j + t2].iter().flatten().copied().collect());
+                    }
                 }
                 self.pf_off = i;
                 // BESPOKE_PF_MEM=1: the pass's peak device-pool use (stream-ordered allocations) beside free VRAM.
@@ -1774,8 +1778,17 @@ impl<'a> Engine<'a> {
         let mut ng_job = None;
         let mut ng_all = None;
         if !c.ple_layer_ids.is_empty() {
-            let handle = if std::env::var("BESPOKE_PF_NG_ASYNC").as_deref() != Ok("0") { self.ngram.try_clone() } else { None };
-            if let Some(tab) = handle {
+            // the rows gathered during the previous pass (Strata's second buffer), when they are this pass's
+            if let Some((k, h)) = self.pf_next_rows.take() {
+                if ngram_ids.first() == Some(&k) {
+                    ng_job = Some(h);
+                } else {
+                    let _ = h.join();
+                }
+            }
+            let handle = if ng_job.is_some() { None } else if std::env::var("BESPOKE_PF_NG_ASYNC").as_deref() != Ok("0") { self.ngram.try_clone() } else { None };
+            if ng_job.is_some() {
+            } else if let Some(tab) = handle {
                 let (ids, d) = (ngram_ids.to_vec(), c.ple_embed_dim);
                 ng_job = Some(std::thread::spawn(move || gather_ngram_rows(&tab, d, &ids)));
             } else {
@@ -1796,6 +1809,13 @@ impl<'a> Engine<'a> {
             if let Some(ids) = eng.pf_warm_next.take() {
                 let nt: usize = std::env::var("BESPOKE_NG_WARM_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(32);
                 eng.pf_warming = Some(eng.ngram.warm(ids, nt));
+            }
+            // the next pass's rows into the second buffer while this pass computes (Strata's double buffering)
+            if let Some(ids) = eng.pf_next_ids.take() {
+                if let Some(tab) = eng.ngram.try_clone() {
+                    let (k, d) = (ids[0].clone(), eng.cfg.ple_embed_dim);
+                    eng.pf_next_rows = Some((k, std::thread::spawn(move || gather_ngram_rows(&tab, d, &ids))));
+                }
             }
             Ok(())
         };
@@ -3155,9 +3175,10 @@ impl Engine<'_> {
         }
         // The shared expert (independent of the routing) is queued before the routing's host round trip, so the GPU
         // computes it while the host plans the chunks (cuda L-158: ~1.5 ms of idle GPU per layer at 16k rows); still
-        // added last. BESPOKE_PF_SHARED_EARLY=0: at the end.
+        // added last. BESPOKE_PF_SHARED_EARLY=1: early (default: at the end).
         let routed = s.record_event(None)?;
-        let shared_pre = if std::env::var("BESPOKE_PF_SHARED_EARLY").as_deref() != Ok("0") { Some(self.shared_rows(&p, x, t)?) } else { None };
+        // (opt-in: holding its t × h output through the MoE ran 16k-row passes out of memory in serving, cuda L-159)
+        let shared_pre = if std::env::var("BESPOKE_PF_SHARED_EARLY").as_deref() == Ok("1") { Some(self.shared_rows(&p, x, t)?) } else { None };
         // the routing comes back on the copy stream (right after the router), not behind the shared expert's GEMMs
         let idx_h = if shared_pre.is_some() {
             self.copy.wait(&routed)?;

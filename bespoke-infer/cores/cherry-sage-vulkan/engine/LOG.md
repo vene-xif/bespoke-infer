@@ -409,3 +409,18 @@ setting is 10 % faster again and is the one to revisit only if a proper KL check
 Kernel times after this change (5.62 s build for comparison, 6.24 s shipped): `p_gemm` 1,486 -> 937 ms, MoE gate/up
 1,310 -> 1,071 ms, MoE down 679 -> 532 ms. `p_attn` (1,090 ms) is now the largest single kernel, followed by the MoE
 rotate passes (764 ms).
+
+## L-014 — Barrier structure tested directly: not the constraint
+
+Two attempts to cut the two barriers per k-step, both measured:
+
+- Double-buffered shared memory (fill next while multiplying current, one barrier per step): the statement macro that
+  made it readable does not survive glslang's preprocessor, and the inline form duplicated 40 lines. Not pursued.
+- **k-step 32 -> 64** (4 k-tiles per step, same 16 KB of shared): **6.22 -> 6.13 s, 24/24 verify.** Kept, but 1.4 %.
+
+A 1.4 % return for halving the barrier count settles the question: barriers are not where the multiply loses its other
+half. Combined with L-012's ablation (multiply 68 %, load 19 %, decode 13 %) and L-013's ISA dump, the picture is that
+the inner loop is limited by occupancy and instruction issue per output, not by synchronisation or by the trellis.
+
+Standing measurement: **6.13 s = 1,172 tok/s** for the 7,183-token prompt, from 13.73 s at the start of this campaign
+(2.24x), with `cargo test --workspace` 52/52 and `verify-check` 24/24.

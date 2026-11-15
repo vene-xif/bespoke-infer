@@ -121,6 +121,8 @@ enum NgSrc {
     /// A GGUF's `per_layer_token_embd.weight` (IQ4_NL [160, rows]: 90 bytes per row) at this byte offset — the GGUF
     /// quant's own table, as Strata reads it (`--ple-gguf`; cuda L-143): 28.8 GB, stays in the page cache.
     Iq4(std::sync::Arc<memmap2::Mmap>, u64),
+    /// ggml Q8_0 rows (ngram-q8.bin, `ngram_pack --to-q8`; 170 B a row, fits in RAM: cuda L-159), mapped.
+    Q8(std::sync::Arc<memmap2::Mmap>),
 }
 
 const IQ4_ROW: usize = 90;
@@ -131,6 +133,7 @@ impl NgSrc {
             NgSrc::Raw(f) => f.try_clone().ok().map(NgSrc::Raw),
             NgSrc::Packed(p) => p.try_clone().ok().map(NgSrc::Packed),
             NgSrc::Iq4(m, o) => Some(NgSrc::Iq4(m.clone(), *o)),
+            NgSrc::Q8(m) => Some(NgSrc::Q8(m.clone())),
         }
     }
 
@@ -150,6 +153,18 @@ impl NgSrc {
                 bespoke_sdk_weights::gguf_dequant::dequant(bespoke_sdk_weights::gguf::GgmlType::IQ4_NL, &m[a..a + IQ4_ROW], &mut y)?;
                 Ok(y)
             }
+            NgSrc::Q8(m) => {
+                let a = 24 + id as usize * 170;
+                ensure!(a + 170 <= m.len(), "n-gram row {id} out of range");
+                let mut y = vec![0f32; dim];
+                for (bi, b) in m[a..a + 170].chunks_exact(34).enumerate() {
+                    let d = half::f16::from_le_bytes([b[0], b[1]]).to_f32();
+                    for j in 0..32 {
+                        y[bi * 32 + j] = d * (b[2 + j] as i8) as f32;
+                    }
+                }
+                Ok(y)
+            }
         }
     }
 
@@ -164,6 +179,12 @@ impl NgSrc {
                 let a = (*o + id * IQ4_ROW as u64) as usize;
                 if a + IQ4_ROW <= m.len() {
                     std::hint::black_box(m[a] ^ m[a + IQ4_ROW - 1]);
+                }
+            }
+            NgSrc::Q8(m) => {
+                let a = 24 + id as usize * 170;
+                if a + 170 <= m.len() {
+                    std::hint::black_box(m[a] ^ m[a + 169]);
                 }
             }
         }
@@ -215,6 +236,13 @@ impl NgramTable {
             let m = unsafe { memmap2::Mmap::map(&f)? };
             let _ = m.advise(memmap2::Advice::Random);
             NgSrc::Iq4(std::sync::Arc::new(m), t.offset as u64)
+        } else if std::env::var("BESPOKE_NG_FMT").as_deref() == Ok("q8") && dir.join("ngram-q8.bin").exists() {
+            let f = File::open(dir.join("ngram-q8.bin"))?;
+            // SAFETY: model files are read-only inputs, not modified while mapped.
+            let m = unsafe { memmap2::Mmap::map(&f)? };
+            ensure!(&m[0..8] == b"BSPKQ8\0\0", "ngram-q8.bin: bad magic");
+            let _ = m.advise(memmap2::Advice::Random);
+            NgSrc::Q8(std::sync::Arc::new(m))
         } else if dir.join("ngram-pk12.bin").exists() {
             NgSrc::Packed(crate::ngram_pack::PackedTable::open(dir)?)
         } else {
@@ -246,6 +274,80 @@ impl NgramTable {
             layer_multipliers: self.layer_multipliers.clone(),
             ahead: self.ahead.clone(),
         })
+    }
+
+    /// Strata's table preload (its `--ple-io ram` residency policy, cuda L-159): read the table files into the page
+    /// cache on `threads` threads, 64 MB pieces, up to `budget` bytes in all (the exception file first, then the rows
+    /// from the start: rows are spread uniformly, so a share of the file is that share of the reads), in the background.
+    pub fn preload(&self, budget: u64, threads: usize) -> Option<std::thread::JoinHandle<(u64, f64)>> {
+        use std::os::unix::io::AsRawFd;
+        let files: Vec<File> = match &self.file {
+            NgSrc::Packed(p) => p.files().ok()?,
+            NgSrc::Raw(f) => vec![f.try_clone().ok()?],
+            NgSrc::Iq4(..) => return None,
+            NgSrc::Q8(_) => vec![],
+        };
+        if let NgSrc::Q8(m) = &self.file {
+            // mapped: fault the pages in (Strata's multi-threaded touch), up to the budget
+            let m = m.clone();
+            return Some(std::thread::spawn(move || {
+                let t0 = std::time::Instant::now();
+                let len = (m.len() as u64).min(budget) as usize;
+                let _ = m.advise(memmap2::Advice::WillNeed);
+                const PIECE: usize = 64 << 20;
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                std::thread::scope(|sc| {
+                    for _ in 0..threads.max(1) {
+                        sc.spawn(|| {
+                            let mut acc = 0u8;
+                            loop {
+                                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let a = i * PIECE;
+                                if a >= len { break; }
+                                let e = (a + PIECE).min(len);
+                                let mut p = a;
+                                while p < e { acc ^= m[p]; p += 4096; }
+                            }
+                            std::hint::black_box(acc);
+                        });
+                    }
+                });
+                (len as u64, t0.elapsed().as_secs_f64())
+            }));
+        }
+        Some(std::thread::spawn(move || {
+            let t0 = std::time::Instant::now();
+            const PIECE: u64 = 64 << 20;
+            let mut jobs: Vec<(usize, u64, u64)> = vec![];
+            let mut left = budget;
+            for (fi, f) in files.iter().enumerate() {
+                let len = f.metadata().map(|m| m.len()).unwrap_or(0).min(left);
+                unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, len as i64, libc::POSIX_FADV_WILLNEED) };
+                let mut o = 0;
+                while o < len {
+                    jobs.push((fi, o, PIECE.min(len - o)));
+                    o += PIECE;
+                }
+                left -= len;
+            }
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let done = std::sync::atomic::AtomicU64::new(0);
+            std::thread::scope(|sc| {
+                for _ in 0..threads.max(1) {
+                    sc.spawn(|| {
+                        let mut buf = vec![0u8; PIECE as usize];
+                        loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&(fi, o, n)) = jobs.get(i) else { break };
+                            if files[fi].read_exact_at(&mut buf[..n as usize], o).is_ok() {
+                                done.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
+                    });
+                }
+            });
+            (done.load(std::sync::atomic::Ordering::Relaxed), t0.elapsed().as_secs_f64())
+        }))
     }
 
     /// Read rows `ids` on a background thread into the read-ahead cache (e.g. a speculative step's rows while the GPU

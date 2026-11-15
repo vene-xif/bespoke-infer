@@ -20,8 +20,8 @@ layout(local_size_x = 256) in;
 struct Work { int desc; int row0; int nrows; int pad; };
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer Works { Work w[]; };
 layout(push_constant) uniform P { Descs desc; Works work; F32 xr; F32 yraw; int xr_stride; int y_stride; } pc;
-shared HV2 Ws[16][GEMM_COLS];      // [k pair][column] : (w[k], w[k+1])
-shared HV2 Xs[GEMM_ROWS][16];      // [row][k pair]    : (x[k], x[k+1])
+shared HV2 Ws[32][GEMM_COLS];      // [k pair][column] : (w[k], w[k+1]), 64 k per step
+shared HV2 Xs[GEMM_ROWS][32];      // [row][k pair]    : (x[k], x[k+1]), 64 k per step
 void main() {
     Work wk = pc.work.w[gl_WorkGroupID.y];
     Desc d = pc.desc.d[wk.desc];
@@ -41,22 +41,23 @@ void main() {
         for (int j = 0; j < 2; ++j) { acc16[i][j] = HVZ; acc32[i][j] = vec2(0.0); }
     }
     bool col_ok = n0 + dn * 16 < d.n;
-    for (int kt = 0; kt < tiles_k; kt += 2) {
+    for (int kt = 0; kt < tiles_k; kt += 4) {
         // weights: the two k-tiles of this step, one 16-column n-tile per subgroup
-        if (kt + dk < tiles_k && col_ok) {
-            HV2 o[4];
-            decode_tile(tw, ((kt + dk) * tiles_n + n0 / 16 + dn) * tile_u32, d, o);
-            int kp = (dk * 16 + r0) / 2, cb = dn * 16;
-            Ws[kp][cb + c] = o[0];        Ws[kp + 4][cb + c] = o[1];
-            Ws[kp][cb + c + 8] = o[2];    Ws[kp + 4][cb + c + 8] = o[3];
-        } else {
-            int kp = (dk * 16 + r0) / 2, cb = dn * 16;
-            Ws[kp][cb + c] = HVZ;      Ws[kp + 4][cb + c] = HVZ;
-            Ws[kp][cb + c + 8] = HVZ;  Ws[kp + 4][cb + c + 8] = HVZ;
+        for (int hb = 0; hb < 2; ++hb) {
+            int k2 = kt + dk + hb * 2, kp2 = (hb * 32 + dk * 16 + r0) / 2, cb = dn * 16;
+            if (k2 < tiles_k && col_ok) {
+                HV2 o[4];
+                decode_tile(tw, (k2 * tiles_n + n0 / 16 + dn) * tile_u32, d, o);
+                Ws[kp2][cb + c] = o[0];        Ws[kp2 + 4][cb + c] = o[1];
+                Ws[kp2][cb + c + 8] = o[2];    Ws[kp2 + 4][cb + c + 8] = o[3];
+            } else {
+                Ws[kp2][cb + c] = HVZ;      Ws[kp2 + 4][cb + c] = HVZ;
+                Ws[kp2][cb + c + 8] = HVZ;  Ws[kp2 + 4][cb + c + 8] = HVZ;
+            }
         }
-        // inputs: GEMM_ROWS rows x 32 k, packed two k per element
-        for (int i = t; i < GEMM_ROWS * 16; i += 256) {
-            int r = i >> 4, kp = i & 15;
+        // inputs: GEMM_ROWS rows x 64 k, packed two k per element
+        for (int i = t; i < GEMM_ROWS * 32; i += 256) {
+            int r = i >> 5, kp = i & 31;
             int k0 = kt * 16 + kp * 2, k1 = k0 + 1;
             float a = (r < wk.nrows && k0 < d.k) ? pc.xr.v[(wk.row0 + r) * pc.xr_stride + k0] : 0.0;
             float b = (r < wk.nrows && k1 < d.k) ? pc.xr.v[(wk.row0 + r) * pc.xr_stride + k1] : 0.0;
@@ -67,7 +68,7 @@ void main() {
 #endif
         }
         barrier();
-        for (int q = 0; q < 8; ++q) {            // 2 k-pairs = 4 k per step
+        for (int q = 0; q < 16; ++q) {           // 2 k-pairs = 4 k per step, 64 k total
             HV2 wa = Ws[q * 2][cp], wb = Ws[q * 2 + 1][cp];
             HV2 wc = Ws[q * 2][cp + 32], wd = Ws[q * 2 + 1][cp + 32];
             for (int i = 0; i < RPT; ++i) {

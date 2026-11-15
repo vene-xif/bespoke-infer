@@ -1433,6 +1433,10 @@ pub struct Engine<'a> {
     /// The next prefill pass's n-gram row ids, warmed into the page cache once this pass gathered its own (N.3f).
     pub(crate) pf_warm_next: Option<Vec<u64>>,
     pub(crate) pf_warming: Option<std::thread::JoinHandle<()>>,
+    /// Strata's double-buffered PLE rows (cuda L-159): the next pass's n-gram ids, and the gather of their rows started
+    /// during this pass (keyed by the pass's first row of ids).
+    pub(crate) pf_next_ids: Option<Vec<Vec<u64>>>,
+    pub(crate) pf_next_rows: Option<(Vec<u64>, std::thread::JoinHandle<Result<Vec<f32>>>)>,
     /// Mid-pass checkpoint during a prefill (cuda LOG L-065): the absolute position and device shadows of the state
     /// buffers (in `state_bufs` order) that the stateful prefill kernels write when they cross that row.
     pub(crate) pf_ck: Vec<(usize, Vec<CudaSlice<f32>>)>,
@@ -2790,6 +2794,8 @@ impl<'a> Engine<'a> {
             dvocab,
             pf_warm_next: None,
             pf_warming: None,
+            pf_next_ids: None,
+            pf_next_rows: None,
             pf_ck: vec![],
             pf_row_abs: 0,
             xfer: std::ptr::null_mut(),

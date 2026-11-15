@@ -1647,6 +1647,30 @@ fn serve(model: PathBuf, ngram: PathBuf, addr: String, name: String, ctx: usize,
         } else {
             None
         };
+        // Strata's n-gram table preload (cuda L-159): after everything pinned, as much of the table as the RAM then
+        // available allows (MemAvailable minus BESPOKE_NG_PRELOAD_RESERVE_GIB, default 16) into the page cache on 16 threads,
+        // in the background. BESPOKE_NG_PRELOAD=0: off.
+        if std::env::var("BESPOKE_NG_PRELOAD").as_deref() != Ok("0") {
+            let avail = std::fs::read_to_string("/proc/meminfo").ok().and_then(|m| m.lines()
+                .find(|l| l.starts_with("MemAvailable:")).and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok())).unwrap_or(0) << 10;
+            let reserve: u64 = std::env::var("BESPOKE_NG_PRELOAD_RESERVE_GIB").ok().and_then(|v| v.parse().ok()).unwrap_or(16) << 30;
+            let budget = avail.saturating_sub(reserve);
+            if let Some(h) = eng.ngram.preload(budget, 16) {
+                eprintln!("[ngram] preloading up to {:.1} GiB of the table into the page cache ({:.1} GiB available)",
+                          budget as f64 / (1u64 << 30) as f64, avail as f64 / (1u64 << 30) as f64);
+                // before serving, as Strata loads its table at start (BESPOKE_NG_PRELOAD=async: in the background)
+                let report = move || {
+                    if let Ok((b, s)) = h.join() {
+                        eprintln!("[ngram] preloaded {:.1} GiB in {s:.1} s", b as f64 / (1u64 << 30) as f64);
+                    }
+                };
+                if std::env::var("BESPOKE_NG_PRELOAD").as_deref() == Ok("async") {
+                    std::thread::spawn(report);
+                } else {
+                    report();
+                }
+            }
+        }
         let mut backend = GpuBackend { eng, toks: vec![], spec_ready: false, last_verify: 0, pending: vec![], arena };
         ready();
         bespoke_serve::server::worker_loop(&mut backend, jrx);
