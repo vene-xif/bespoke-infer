@@ -956,11 +956,13 @@ template <int T, int MQ> __device__ void gq_moe_gu_t(const int* __restrict__ xq,
 // yd[q][n] = down_n · h_q (h quantized per q row: hq [nq][K/4], hd [nq][K/32]).
 template <int T, int L, int MQ, int KK> __device__ void gq_moe_dn_body(const int* __restrict__ hq, const float* __restrict__ hd, const int* __restrict__ uq,
                                                        const int* __restrict__ un, const unsigned long long* __restrict__ addr,
-                                                       long down_off, long row_bytes, int K, int N, float* __restrict__ yd)
+                                                       long down_off, long row_bytes, int K, int N, float* __restrict__ yd,
+                                                       const int* __restrict__ rec_u, int phase)
 {
     const int u = blockIdx.y;
     const int cnt = un[u];
     if (cnt == 0 || addr[u] == 0) return;   // addr 0: the CPU tier's
+    if (phase != 2 && ((rec_u[u] >= 0) != (phase == 1))) return;
     const int n = blockIdx.x * (256 / L) + threadIdx.x / L, sl = threadIdx.x % L;
     const bool live = n < N;
     const unsigned char* row;
@@ -1008,12 +1010,13 @@ template <int T, int L, int MQ, int KK> __device__ void gq_moe_dn_body(const int
 }
 template <int T, int MQ> __device__ void gq_moe_dn_t(const int* __restrict__ hq, const float* __restrict__ hd, const int* __restrict__ uq,
                                              const int* __restrict__ un, const unsigned long long* __restrict__ addr,
-                                             long down_off, long row_bytes, int K, int N, float* __restrict__ yd)
+                                             long down_off, long row_bytes, int K, int N, float* __restrict__ yd,
+                                             const int* __restrict__ rec_u, int phase)
 {
     // the expert intermediate size (640) specialized
-    if (K == 640) gq_moe_dn_body<T, 8, MQ, 640>(hq, hd, uq, un, addr, down_off, row_bytes, K, N, yd);
-    else if (gq_lanes(K) == 16) gq_moe_dn_body<T, 16, MQ, 0>(hq, hd, uq, un, addr, down_off, row_bytes, K, N, yd);
-    else gq_moe_dn_body<T, 8, MQ, 0>(hq, hd, uq, un, addr, down_off, row_bytes, K, N, yd);
+    if (K == 640) gq_moe_dn_body<T, 8, MQ, 640>(hq, hd, uq, un, addr, down_off, row_bytes, K, N, yd, rec_u, phase);
+    else if (gq_lanes(K) == 16) gq_moe_dn_body<T, 16, MQ, 0>(hq, hd, uq, un, addr, down_off, row_bytes, K, N, yd, rec_u, phase);
+    else gq_moe_dn_body<T, 8, MQ, 0>(hq, hd, uq, un, addr, down_off, row_bytes, K, N, yd, rec_u, phase);
 }
 
 #define GQ_MOE_KERNELS_MQ(NAME, T, MQ)                                                                                            \
@@ -1023,8 +1026,8 @@ template <int T, int MQ> __device__ void gq_moe_dn_t(const int* __restrict__ hq,
     { gq_moe_gu_t<T, MQ>(xq, xd, uq, un, addr, nr, gate_bytes, row_bytes, K, N, hbuf, rec_u, phase); }                          \
     extern "C" __global__ void __launch_bounds__(256) gq_moe_dn_##NAME##_##MQ(const int* hq, const float* hd, const int* uq,     \
                                                 const int* un, const unsigned long long* addr, long down_off, long row_bytes,   \
-                                                int K, int N, float* yd)                                                          \
-    { gq_moe_dn_t<T, MQ>(hq, hd, uq, un, addr, down_off, row_bytes, K, N, yd); }
+                                                int K, int N, float* yd, const int* rec_u, int phase)                             \
+    { gq_moe_dn_t<T, MQ>(hq, hd, uq, un, addr, down_off, row_bytes, K, N, yd, rec_u, phase); }
 #define GQ_MOE_KERNELS(NAME, T) GQ_MOE_KERNELS_MQ(NAME, T, 1) GQ_MOE_KERNELS_MQ(NAME, T, 2) GQ_MOE_KERNELS_MQ(NAME, T, 4) GQ_MOE_KERNELS_MQ(NAME, T, 8)
 
 GQ_MOE_KERNELS(q8_0, GT_Q8_0)

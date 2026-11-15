@@ -6339,7 +6339,20 @@ impl<'a> Engine<'a> {
             unsafe { b.launch(LaunchConfig { grid_dim: (inter.div_ceil(crate::gguf::gq_rows_per_block(h)) as u32, nq as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: smem })? };
             Ok(())
         };
+        let mut yd = tmp::<f32>(&s, nq * h)?;
+        let dn = |this: &Self, hbuf: &CudaSlice<f32>, yd: &mut CudaSlice<f32>, phase: i32| -> Result<()> {
+            let (hq, hd) = this.gq_quantize(hbuf, inter, nq)?;
+            let k = this.gg_k.as_ref().unwrap();
+            let (doff, rb) = ((2 * gl.gate_bytes) as i64, gl.dn_row_bytes as i64);
+            let mut b = s.launch_builder(&k.gq_dn[&(gl.ty_dn, crate::gguf::gq_mq(t))]);
+            b.arg(&hq).arg(&hd).arg(&uq).arg(&un).arg(&addr).arg(&doff).arg(&rb).arg(&ii).arg(&hi).arg(yd).arg(&rec_u).arg(&phase);
+            let smem = if inter == 640 { (crate::gguf::gq_rows_per_block(inter) * gl.dn_row_bytes) as u32 } else { 0 };
+            unsafe { b.launch(LaunchConfig { grid_dim: (h.div_ceil(crate::gguf::gq_rows_per_block(inter)) as u32, nq as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: smem })? };
+            Ok(())
+        };
+        // Phase 0 (experts not being staged): gate / up and their down projection both run inside the copy's window.
         gu(self, &mut hbuf, if overlap { 0 } else { 2 })?;
+        dn(self, &hbuf, &mut yd, if overlap { 0 } else { 2 })?;
         let sh = format!("{p}.shared_expert");
         let mut gu2 = self.lins(&[format!("{sh}.gate_proj"), format!("{sh}.up_proj")], x, t)?;
         let (u1, g1) = (gu2.pop().unwrap(), gu2.pop().unwrap());
@@ -6356,16 +6369,7 @@ impl<'a> Engine<'a> {
         if let Some(ev) = copied {
             s.wait(&ev)?;
             gu(self, &mut hbuf, 1)?;
-        }
-        let (hq, hd) = self.gq_quantize(&hbuf, inter, nq)?;
-        let k = self.gg_k.as_ref().unwrap();
-        let mut yd = tmp::<f32>(&s, nq * h)?;
-        {
-            let (doff, rb) = ((2 * gl.gate_bytes) as i64, gl.dn_row_bytes as i64);
-            let mut b = s.launch_builder(&k.gq_dn[&(gl.ty_dn, crate::gguf::gq_mq(t))]);
-            b.arg(&hq).arg(&hd).arg(&uq).arg(&un).arg(&addr).arg(&doff).arg(&rb).arg(&ii).arg(&hi).arg(&mut yd);
-            let smem = if inter == 640 { (crate::gguf::gq_rows_per_block(inter) * gl.dn_row_bytes) as u32 } else { 0 };
-            unsafe { b.launch(LaunchConfig { grid_dim: (h.div_ceil(crate::gguf::gq_rows_per_block(inter)) as u32, nq as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: smem })? };
+            dn(self, &hbuf, &mut yd, 1)?;
         }
         if cpu_cap > 0 {
             let c = self.gg_cpu.as_ref().unwrap();
