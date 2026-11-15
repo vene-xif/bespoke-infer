@@ -1,0 +1,47 @@
+#version 460
+// rdna-only — does the 8x8 register-blocking gain survive realistic GEMM traffic? Same two blockings as ml_mix, but
+// each iteration also streams 32 B of "weights" from global memory and does trellis-shaped nibble extraction.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { F32 out_; U32 gw; int iters; int mode; } pc;
+shared float xs[4096];
+shared float ws[4096];
+void main() {
+    for (uint i = gl_LocalInvocationIndex; i < 4096u; i += 256u) {
+        xs[i] = float(i & 7u) * 0.5 + 0.25;
+        ws[i] = float(i & 3u) * 0.25 + 0.125;
+    }
+    barrier();
+    uint t = gl_LocalInvocationIndex, rg = t >> 5u, cp = t & 31u;
+    int xb = int(rg * 8u) * 32 + int(cp), wb = int(cp) * 8;
+    float a[64];
+    for (int i = 0; i < 64; ++i) a[i] = 0.5 + 0.01 * float(i);
+    float x[8], w[8];
+    uint gwbase = gl_GlobalInvocationID.x * 8u;
+    for (int k = 0; k < pc.iters; ++k) {
+        // 32 B of weight traffic per thread per iteration, coalesced across the wave
+        uint o = (gwbase + uint(k) * 8192u) & 0xFFFFFFu;
+        uint g0 = pc.gw.v[o], g1 = pc.gw.v[o + 1u], g2 = pc.gw.v[o + 2u], g3 = pc.gw.v[o + 3u];
+        uint g4 = pc.gw.v[o + 4u], g5 = pc.gw.v[o + 5u], g6 = pc.gw.v[o + 6u], g7 = pc.gw.v[o + 7u];
+        // trellis-shaped decode: 32 nibble extracts
+        float d = float((g0 & 15u) + ((g1 >> 4) & 15u) + ((g2 >> 8) & 15u) + ((g3 >> 12) & 15u) +
+                        (g4 & 15u) + ((g5 >> 4) & 15u) + ((g6 >> 8) & 15u) + ((g7 >> 12) & 15u));
+        if (pc.mode == 0) {
+            for (int j = 0; j < 4; ++j) w[j] = ws[wb + j];
+            for (int i = 0; i < 8; ++i) {
+                for (int j = 0; j < 2; ++j) x[j] = xs[xb + i * 32 + j];
+                for (int j = 0; j < 2; ++j) x[j + 2] = xs[xb + i * 32 + j + 16];
+                for (int j = 0; j < 4; ++j) a[i * 4 + j] = fma(x[j], w[j], a[i * 4 + j]);
+            }
+        } else {
+            for (int j = 0; j < 8; ++j) w[j] = ws[wb + j];
+            for (int i = 0; i < 8; ++i) x[i] = xs[xb + i * 32];
+            for (int i = 0; i < 8; ++i)
+                for (int j = 0; j < 8; ++j) a[i * 8 + j] = fma(x[i], w[j], a[i * 8 + j]);
+        }
+        a[0] += d * 1e-12;
+    }
+    float s = 0.0;
+    for (int i = 0; i < 64; ++i) s += a[i];
+    pc.out_.v[gl_GlobalInvocationID.x & 1023u] = s;
+}

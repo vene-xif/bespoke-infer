@@ -71,7 +71,10 @@ buffering.
 Register cost: 64 outputs. Held as packed f16 accumulators along k plus an f32 flush pair, that is 32 HV2 + 32 f32
 ≈ 64-96 VGPRs, which lands in the **8-16 wave/SIMD** occupancy band — the same band the current kernel occupies.
 
-**Measured** (`micro mix 20000`, shader `ml_mix`, identical accumulator count, only the ratio changes):
+**Measured three ways.** Isolated (`micro mix`, shader `ml_mix`), then with realistic traffic (`micro real`, shader
+`ml_real`: 32 B of global weight streaming per thread per iteration plus trellis-shaped nibble extraction).
+
+Isolated:
 
 | Mode | LDS loads/FMA | Achieved FMA rate | vs no-load peak |
 |---|---|---|---|
@@ -79,13 +82,23 @@ Register cost: 64 outputs. Held as packed f16 accumulators along k plus an f32 f
 | 1 | 0.250 (8×8) | **9,689 GFMA/s** | **95 %** |
 | 2 | 0 (reference) | 10,224 GFMA/s | 100 % |
 
-**2.30× from register blocking alone, and it puts the loop at 95 % of the arithmetic peak.** The hypothesis is
-confirmed, not merely plausible. On the GEMM path that is 2.54 s → 1.1 s, and it is the single largest remaining
-lever. This is also exactly what llama.cpp's `mmq` does, and why it reaches high utilisation at these shapes.
+**2.30× from register blocking alone, at 95 % of the arithmetic peak.**
 
-Caveat to keep honest: this microbenchmark has no global weight traffic and no trellis decode. The real kernel keeps
-the 13 % decode and the 19 % input load, so the delivered gain will be smaller than 2.30× — the projection in §9 uses
-1.5-2.3× for that reason.
+With realistic traffic (`micro real`):
+
+| Mode | LDS loads/FMA | Achieved | vs mode 0 |
+|---|---|---|---|
+| 0 | 0.625 (today) | 2,120 GFMA/s | 1.00× |
+| 1 | 0.250 (8×8) | 4,196 GFMA/s | **1.98×** |
+
+So the gain degrades from 2.30× to **1.98×** once global weight streaming and decode work are in the loop — still
+essentially double, and above the 1.5× floor the projection assumed. Use **2×** for planning. On the GEMM path that is
+2.54 s → 1.28 s, and it remains the single largest lever.
+
+**Rejected on integrity grounds:** an 8×16 blocking variant reported 16,588 GFMA/s, which is **1.5× the card's own
+measured f32 peak** and above even the no-load reference in the same run. That cannot be real; the counting or the
+compiler's output is wrong and I have not isolated which. Do not use it, and do not conclude anything about blockings
+beyond 8×8 from it.
 
 ## 3. Lazy KV allocation frees 4.3 GB of VRAM for experts
 
@@ -177,10 +190,20 @@ Against L3 at ~1,890 GB/s that is a floor of **210 ms**, and against DRAM at 519
 attention time is 1,090 ms, so the kernel is memory-bound, as those numbers say, with latency and the two barriers
 per key chunk on top.
 
-**The fix is the same retile, for a different reason: reuse, not reductions.** Stage K/V for 64 keys in shared and let
-one workgroup score **4 query rows** against them. K/V traffic falls by 4× (396 GB → 99 GB), which puts the floor at
-~52-190 ms. That is where a 2-3× on attention comes from. Keep one reduction per score — the measurement says that
-part is already optimal.
+**The fix is the same retile, for a different reason: reuse, not reductions. Measured** (`micro kv`, shader
+`ml_kvreuse`, T=4,096, 2 kv heads, keys staged 64 at a time in shared, R query rows per workgroup):
+
+| Rows per workgroup | K bytes read | ms | GB/s | speedup |
+|---|---|---|---|---|
+| 1 (today) | 8.59 GB | 29.59 | 290 | 1.00× |
+| 2 | 4.30 GB | 16.48 | 261 | 1.79× |
+| 4 | 2.15 GB | 15.30 | 141 | **1.93×** |
+| 8 | 1.08 GB | 15.36 | 70 | 1.93× (no further gain) |
+
+The traffic does fall by 4×, but time falls only **1.93×**, because at R=4 the workgroup becomes arithmetic-bound
+(achieved bandwidth halves to 141 GB/s). R=8 halves traffic again and changes nothing. **Plan on 1.9× on attention, not
+2-3×**, and stop at 4 rows: extra rows cost shared memory and buy nothing. Keep one reduction per score — that part is
+already optimal.
 
 ## 6. Chunked (parallel) GDN scan
 
@@ -219,10 +242,10 @@ Full budget for 4,000 tok/s is 1.80 s: GEMM ≤ 1.0 s (31 TFLOP/s = 63 % of pack
 | Lever | Section | Expected | New total |
 |---|---|---|---|
 | today | — | — | 6.17 s |
-| 8×8 register blocking | §2 | **2.30× measured** in isolation; 1.5-2.3× projected on the GEMM path | 3.6-4.5 s |
+| 8×8 register blocking | §2 | **1.98× measured with realistic traffic** (2.30× isolated) | 3.6-4.5 s |
 | Lazy KV | §3 | **~1.0 s** (host expert traffic 14.4 GB at 12.4 GB/s) | 2.8-3.4 s |
 | Layer-major scheduling | §4 | **~0.8 s** (expert passes x4 -> x1, 3.5x less traffic) | 2.0-2.6 s |
-| Attention retile (K/V reuse, not reduction batching) | §5 | 2-3× on attention | 2.7-3.9 s |
+| Attention retile (K/V reuse, 4 rows) | §5 | **1.93× measured** | 2.7-3.9 s |
 | Rotate overlap | §7 | 0.2-0.4 s | 2.5-3.7 s |
 | Chunked GDN | §6 | 0.2-0.3 s | 2.3-3.5 s |
 | Trellis layout | §8 | unknown, 0-10 % | 2.2-3.5 s |

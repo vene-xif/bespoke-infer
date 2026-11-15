@@ -24,6 +24,74 @@ fn main() -> anyhow::Result<()> {
     let simd_clk = 320.0 * 2.45e9;
     println!("{}  subgroup={}  iters={}  groups={}", vk.name, vk.subgroup_size, iters, groups);
 
+    if args.first().map(|a| a == "real").unwrap_or(false) {
+        let mut wbuf = Arena::new(Place::DeviceOnly, 72 << 20);
+        let gw = wbuf.alloc(&vk, 64 << 20)?;
+        println!("{:<6} {:>9} {:>10} {:>10} {:>9}", "mode", "lds/fma", "GFMA/s", "GB/s", "vs mode0");
+        let mut base = 0.0;
+        for (mode, loads, fmas, label) in [(0, 20.0, 32.0, "0.625"), (1, 16.0, 64.0, "0.250")] {
+            let p = vk.pipe("ml_real", spirv::ML_REAL, 24, 32)?;
+            let mut rec = Rec::new(&vk)?;
+            let push = || Push::new().ptr(out.addr).ptr(gw.addr).i(iters).i(mode);
+            rec.begin(&vk)?;
+            rec.dispatch(&vk, &p, &push(), (groups, 1, 1));
+            rec.run(&vk)?;
+            let mut ts = vec![];
+            for _ in 0..5 {
+                rec.begin(&vk)?;
+                rec.dispatch(&vk, &p, &push(), (groups, 1, 1));
+                let t0 = std::time::Instant::now();
+                rec.run(&vk)?;
+                ts.push(t0.elapsed().as_secs_f64());
+            }
+            let t = median(ts);
+            let fma = threads * iters as f64 * fmas;
+            let gbs = threads * iters as f64 * 32.0 / t / 1e9;
+            if mode == 0 { base = fma / t; }
+            println!("{mode:<6} {label:>9} {:>10.1} {:>10.1} {:>9}", fma / t / 1e9, gbs,
+                     format!("{:.2}x", (fma / t) / base));
+        }
+        wbuf.free_all(&vk);
+        dev.free_all(&vk);
+        return Ok(());
+    }
+    if args.first().map(|a| a == "kv").unwrap_or(false) {
+        let t_n = 4096i32;
+        let nkv = 2i32;
+        let bytes = (t_n * nkv * 256 * 2) as usize;
+        let mut kbuf = Arena::new(Place::DeviceOnly, bytes + (1 << 20));
+        let kc = kbuf.alloc(&vk, bytes)?;
+        println!("{:<6} {:>9} {:>12} {:>10} {:>8}", "rows", "K bytes", "ms", "GB/s", "scale");
+        let mut base = 0.0;
+        for rows in [1i32, 2, 4, 8] {
+            let p = vk.pipe("ml_kvreuse", spirv::ML_KVREUSE, 32, 32)?;
+            let mut rec = Rec::new(&vk)?;
+            let push = || Push::new().ptr(kc.addr).ptr(out.addr).i(nkv).i(rows).i(t_n).i(0);
+            let grid = ((t_n / rows) as u32, nkv as u32, 1);
+            rec.begin(&vk)?;
+            rec.dispatch(&vk, &p, &push(), grid);
+            rec.run(&vk)?;
+            let mut ts = vec![];
+            for _ in 0..5 {
+                rec.begin(&vk)?;
+                rec.dispatch(&vk, &p, &push(), grid);
+                let t0 = std::time::Instant::now();
+                rec.run(&vk)?;
+                ts.push(t0.elapsed().as_secs_f64());
+            }
+            let t = median(ts);
+            // K bytes actually read: each workgroup walks up to its last row's position
+            let groups_n = (t_n / rows) as f64;
+            let keys: f64 = (0..(t_n / rows) as i64).map(|g| ((g + 1) * rows as i64).min(t_n as i64) as f64).sum();
+            let gb = keys * nkv as f64 * 512.0 / 1e9;
+            if rows == 1 { base = t; }
+            println!("{rows:<6} {gb:>9.2} {:>12.2} {:>10.1} {:>8.2}x", t * 1e3, gb / t,
+                     format!("{:.2}x", base / t));
+        }
+        kbuf.free_all(&vk);
+        dev.free_all(&vk);
+        return Ok(());
+    }
     if args.first().map(|a| a == "ldsb").unwrap_or(false) {
         let p = vk.pipe("ml_ldsb", spirv::ML_LDSB, 20, 32)?;
         let mut rec = Rec::new(&vk)?;
@@ -107,7 +175,7 @@ fn main() -> anyhow::Result<()> {
     if args.first().map(|a| a == "mix").unwrap_or(false) {
         // Load:FMA ratio experiment: same accumulator count, different shared-load pressure.
         println!("{:<6} {:>8} {:>8} {:>10} {:>9} {:>7}", "mode", "lds/fma", "lds", "fma", "GFMA/s", "ms");
-        for (mode, loads, fmas, label) in [(0, 20.0, 32.0, "0.625"), (1, 16.0, 64.0, "0.250"), (2, 0.0, 32.0, "0")] {
+        for (mode, loads, fmas, label) in [(0, 20.0, 32.0, "0.625"), (1, 16.0, 64.0, "0.250"), (2, 24.0, 128.0, "0.188"), (3, 0.0, 32.0, "0")] {
             let p = vk.pipe("ml_mix", spirv::ML_MIX, 20, 32)?;
             let mut rec = Rec::new(&vk)?;
             let push = || Push::new().ptr(out.addr).i(iters).i(mode).f(0.0);

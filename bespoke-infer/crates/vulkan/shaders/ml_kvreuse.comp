@@ -1,0 +1,46 @@
+#version 460
+// rdna-only — attention K/V read pattern: does processing R query rows per staged key tile cut K/V traffic?
+// One workgroup = R query rows x 8 q heads for one kv head. Keys are read from global once per workgroup, into shared
+// when R > 1 so all R rows reuse them. Same arithmetic per row either way.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { U32 kc; F32 out_; int nkv; int rows; int n; int pos0; } pc;
+shared uint ks[64][128];    // 64 keys x 256 dims of f16, 32 KB
+void main() {
+    uint t = gl_LocalInvocationID.x, lane = LANE, w = VW;
+    uint kh = gl_WorkGroupID.y;
+    int row0 = int(gl_WorkGroupID.x) * pc.rows;
+    vec4 qa = vec4(1.0 + float(lane) * 0.001), qb = vec4(1.0);
+    float acc = 0.0;
+    for (int key0 = 0; key0 < pc.pos0 + row0 + pc.rows; key0 += 64) {
+        if (pc.rows > 1) {
+            // stage 64 keys of this kv head once, all rows reuse them
+            for (int i = int(t); i < 64 * 128; i += 256) {
+                int kk = i >> 7, dd = i & 127;
+                ks[kk][dd] = pc.kc.v[((key0 + kk) * pc.nkv + int(kh)) * 128 + dd];
+            }
+            barrier();
+        }
+        for (int r = 0; r < pc.rows; ++r) {
+            for (int h = 0; h < 8; ++h) {
+                for (int i = 0; i < 8; ++i) {
+                    int kl = int(w) * 8 + i, key = key0 + kl;
+                    if (key < pc.pos0 + row0 + r + 1) {
+                        vec4 ka, kb4;
+                        if (pc.rows > 1) {
+                            ka = vec4(unpackHalf2x16(ks[kl][lane * 8u]), unpackHalf2x16(ks[kl][lane * 8u + 1u]));
+                            kb4 = vec4(unpackHalf2x16(ks[kl][lane * 8u + 2u]), unpackHalf2x16(ks[kl][lane * 8u + 3u]));
+                        } else {
+                            int kb = ((key * pc.nkv + int(kh)) * 256 + int(lane) * 8) / 2;
+                            ka = vec4(unpackHalf2x16(pc.kc.v[kb]), unpackHalf2x16(pc.kc.v[kb + 1]));
+                            kb4 = vec4(unpackHalf2x16(pc.kc.v[kb + 2]), unpackHalf2x16(pc.kc.v[kb + 3]));
+                        }
+                        acc += add32(dot(qa, ka) + dot(qb, kb4)) * 1e-9;
+                    }
+                }
+            }
+        }
+        if (pc.rows > 1) barrier();
+    }
+    if (gl_LocalInvocationID.x == 0u) pc.out_.v[gl_WorkGroupID.x & 1023u] = acc;
+}

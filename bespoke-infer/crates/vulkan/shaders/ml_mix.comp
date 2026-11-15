@@ -7,12 +7,10 @@
 layout(local_size_x = 256) in;
 layout(push_constant) uniform P { F32 out_; int iters; int mode; float pad; } pc;
 shared float xs[4096];
-shared float ws[4096];
+shared float ws[8192];
 void main() {
-    for (uint i = gl_LocalInvocationIndex; i < 4096u; i += 256u) {
-        xs[i] = float(i & 7u) * 0.5 + 0.25;
-        ws[i] = float(i & 3u) * 0.25 + 0.125;
-    }
+    for (uint i = gl_LocalInvocationIndex; i < 4096u; i += 256u) xs[i] = float(i & 7u) * 0.5 + 0.25;
+    for (uint i = gl_LocalInvocationIndex; i < 8192u; i += 256u) ws[i] = float(i & 3u) * 0.25 + 0.125;
     barrier();
     uint t = gl_LocalInvocationIndex, rg = t >> 5u, cp = t & 31u;
     int xb = int(rg * 8u) * 32 + int(cp), wb = int(cp) * 8;
@@ -33,6 +31,12 @@ void main() {
             for (int i = 0; i < 8; ++i) x[i] = xs[xb + i * 32];
             for (int i = 0; i < 8; ++i)
                 for (int j = 0; j < 8; ++j) a[i * 8 + j] = fma(x[i], w[j], a[i * 8 + j]);
+        } else if (mode == 2) {
+            // 8 rows x 16 cols = 128 accumulators: double the reuse of 8x8, at double the register cost
+            for (int j = 0; j < 16; ++j) w[j] = ws[wb + j];
+            for (int i = 0; i < 8; ++i) x[i] = xs[xb + i * 32];
+            for (int i = 0; i < 8; ++i)
+                for (int j = 0; j < 16; ++j) a[(i & 3) * 16 + j] = fma(x[i], w[j], a[(i & 3) * 16 + j]);
         } else {
             for (int i = 0; i < 8; ++i) x[i] = a[i];
             for (int i = 0; i < 8; ++i)
