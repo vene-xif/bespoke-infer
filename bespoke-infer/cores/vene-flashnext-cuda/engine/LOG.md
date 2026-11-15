@@ -2329,3 +2329,12 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   (kernels/gguf.cu, not wired): in isolation equal to our gq_gemv2 R1 (t3 10,240 rows 36.5 vs 36.5 µs; t5 ours
   faster) — the dense gap is in-engine, not the kernel.
 - Order of work: staging (Strata's CPU / PCIe split of the misses), dense in-engine, attention, routing, experts.
+
+## L-157 · G.S4 D2: decode attention on Strata's kernel by default; matched decode baseline
+- Matched baseline (sim/sds.sh vs sim/ds.sh, seeds 11 / 22 / 33, dec8k + dec32k): Strata 10.25 / 10.99 / 10.94 / 10.59 /
+  10.45 / 10.69 ms per token (mean 10.65 = 93.9 t/s); ours ~12.2 (pmin 0.7: 12.25 mean). Gap 14.6 %.
+- attn_partial_gqa3 (L-091's port of Strata's attn_chunk_kernel_pre75) at depth: greedy deep32k 77.2 / 78.4 vs 76.2 /
+  75.7 t/s, identical tokens → default on (BESPOKE_ATTN_V3=0: the old kernel).
+- Probes: Strata-like CPU share (BESPOKE_GQ_CPU=8, BESPOKE_CPU_FRAC 0.65 / 0.75): +20 % per token (the GPU waits for
+  the CPU); draft confidence cut BESPOKE_SPEC_PMIN 0.7 / 0.8 / 0.85: 12.25 / 12.30 / 12.17 ms per token (fewer drafts,
+  higher acceptance, same per-token cost).

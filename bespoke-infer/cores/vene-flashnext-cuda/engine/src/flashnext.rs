@@ -4974,7 +4974,8 @@ impl<'a> Engine<'a> {
     /// to all `t` rows. Bit-identical per row to `moe_multi` / sequential steps. BESPOKE_MOE_DEDUP=0 off.
     fn attn_v3() -> bool {
         static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *V.get_or_init(|| std::env::var("BESPOKE_ATTN_V3").as_deref() == Ok("1"))
+        // default on since cuda L-157 (deep32k greedy +2-3 %, identical tokens); BESPOKE_ATTN_V3=0: attn_partial_gqa
+        *V.get_or_init(|| std::env::var("BESPOKE_ATTN_V3").as_deref() != Ok("0"))
     }
 
     pub(crate) fn moe_multi_dedup(&mut self, l: usize, x: &CudaSlice<f32>, t: usize) -> Result<CudaSlice<f32>> {
