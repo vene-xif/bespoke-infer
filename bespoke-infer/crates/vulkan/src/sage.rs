@@ -135,6 +135,11 @@ pub struct SageEngine<'a> {
     logits: Slice,
     rec: Rec,
     pub max_ctx: usize,
+    /// KV slots actually allocated (<= max_ctx). Kept separate from `max_ctx` so that a large declared context does
+    /// not force a multi-gigabyte eager KV allocation, which would evict experts to host memory. Expert weights read
+    /// over PCIe cost ~42x what the same bytes cost in VRAM, so KV capacity is the single most expensive thing to
+    /// over-allocate during prefill.
+    kv_cap: usize,
     pub tokens: Vec<u32>,
     pub expert_vram: usize,
     pub expert_host: usize,
@@ -298,6 +303,13 @@ impl<'a> SageEngine<'a> {
         ensure!(cfg.head_dim == 256 && cfg.linear_key_head_dim == 128 && cfg.linear_value_head_dim == 128, "head dims");
         ensure!(cfg.linear_conv_kernel_dim == 4 && cfg.num_experts <= 256 && cfg.num_experts % 32 == 0 && cfg.num_experts_per_tok < 16, "shape");
         let vk = Vk::new(gpu)?;
+        // Physical KV capacity. SAGE_KV_CAP bounds it below `max_ctx`; the logical context limit is unchanged, and a
+        // sequence that would exceed the capacity is rejected with a clear message rather than corrupting the cache.
+        let kv_cap = std::env::var("SAGE_KV_CAP")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(|v| v.clamp(4096, max_ctx))
+            .unwrap_or(max_ctx);
         let gcn = vk.subgroup_size == 64;
         let sgsz = vk.subgroup_size;
         let p = |name: &'static str, file: &str, push: u32| {
@@ -332,7 +344,7 @@ impl<'a> SageEngine<'a> {
             p_conv: p("p_conv", "p_conv_seq", 48)?,
             p_gdn: p("p_gdn", "p_gdn_seq", 96)?,
             p_attn_prep: p("p_attn_prep", "p_attn_prep", 120)?,
-            p_attn: p("p_attn", "p_attn", 64)?,
+            p_attn: p("p_attn", "p_attn", 68)?,
             p_combine: p("p_combine", "p_combine", 48)?,
             embed: p("embed", "embed", 32)?,
             copy: p("copy", "copy", 24)?,
@@ -416,11 +428,11 @@ impl<'a> SageEngine<'a> {
                 let o = lin_up(&mut dev, &vk, &format!("{ap}.o_proj"), 0, 0)?;
                 let o = batch(&mut dev, &vk, &[(o, nh * hd, hid)])?;
                 // KV cache (stage S4): K f16 (2 bytes/dim), V int8 (1 byte/dim) with one f32 scale per 32 dims.
-                let kc = dev.alloc(&vk, max_ctx * nkv * hd * 2)?;
-                let vc = dev.alloc(&vk, max_ctx * nkv * hd)?;
-                let vs = dev.alloc(&vk, max_ctx * nkv * (hd / 32) * 4)?;
+                let kc = dev.alloc(&vk, kv_cap * nkv * hd * 2)?;
+                let vc = dev.alloc(&vk, kv_cap * nkv * hd)?;
+                let vs = dev.alloc(&vk, kv_cap * nkv * (hd / 32) * 4)?;
                 let sp = if sparse_on {
-                    let pages = max_ctx.div_ceil(32);
+                    let pages = kv_cap.div_ceil(32);
                     Some(SpMeta {
                         mu: dev.alloc(&vk, 128 * pages * 4)?,
                         vr: dev.alloc(&vk, 128 * pages * 4)?,
@@ -533,9 +545,9 @@ impl<'a> SageEngine<'a> {
                 norm: f32_dev(&mut dev, &vk, "mtp.norm.weight")?,
                 qn: f32_dev(&mut dev, &vk, &format!("{a}.q_norm.weight"))?,
                 kn: f32_dev(&mut dev, &vk, &format!("{a}.k_norm.weight"))?,
-                kc: dev.alloc(&vk, max_ctx * nkv * hd * 2)?,
-                vc: dev.alloc(&vk, max_ctx * nkv * hd)?,
-                vs: dev.alloc(&vk, max_ctx * nkv * (hd / 32) * 4)?,
+                kc: dev.alloc(&vk, kv_cap * nkv * hd * 2)?,
+                vc: dev.alloc(&vk, kv_cap * nkv * hd)?,
+                vs: dev.alloc(&vk, kv_cap * nkv * (hd / 32) * 4)?,
                 router_w,
                 tmpl,
             })
@@ -548,8 +560,8 @@ impl<'a> SageEngine<'a> {
         let mtp_logits = rb.alloc(&vk, cfg.vocab_size * 4)?;
         let verify_logits = dev.alloc(&vk, 8 * cfg.vocab_size * 4)?;
         let verify_out = rb.alloc(&vk, 8 * 4)?;
-        let sp_score = dev.alloc(&vk, (nkv * max_ctx.div_ceil(32) * 16).max(16) * 4)?;
-        let sp_sel = dev.alloc(&vk, (nkv * (max_ctx.div_ceil(32) + 1)).max(8) * 4)?;
+        let sp_score = dev.alloc(&vk, (nkv * kv_cap.div_ceil(32) * 16).max(16) * 4)?;
+        let sp_sel = dev.alloc(&vk, (nkv * (kv_cap.div_ceil(32) + 1)).max(8) * 4)?;
         let final_norm = f32_dev(&mut dev, &vk, &format!("{P}.norm.weight"))?;
         let embed = if spec.embed {
             let et = ck.tensor(&format!("{P}.embed_tokens.weight"))?;
@@ -571,9 +583,9 @@ impl<'a> SageEngine<'a> {
 
         let f = |dev: &mut Arena, n: usize| dev.alloc(&vk, n * 4);
         let ych = (2 * kd + vd).max(nh * 2 * hd);
-        let sp_pages = max_ctx.div_ceil(32);
+        let sp_pages = kv_cap.div_ceil(32);
         // Sparse decode keeps one partial per selected page (plus tail batches), which outgrows the dense 64-key chunks.
-        let nch = max_ctx.div_ceil(64).max(if sparse_on { sp_pages + sp_pages.div_ceil(256) } else { 0 });
+        let nch = kv_cap.div_ceil(64).max(if sparse_on { sp_pages + sp_pages.div_ceil(256) } else { 0 });
         let e = Self {
             h: f(&mut dev, hid)?,
             xn: f(&mut dev, hid)?,
@@ -607,6 +619,7 @@ impl<'a> SageEngine<'a> {
             final_norm,
             head,
             cfg: cfg.clone(),
+            kv_cap,
             max_ctx,
             tokens: vec![],
             expert_vram: 0,
@@ -884,6 +897,7 @@ impl<'a> SageEngine<'a> {
     pub fn step_stage(&mut self, token: u32, hidden: Option<&[f32]>) -> Result<Vec<f32>> {
         let pos = self.tokens.len();
         ensure!(pos < self.max_ctx, "context full ({})", self.max_ctx);
+        ensure!(pos < self.kv_cap, "KV capacity {} reached; raise SAGE_KV_CAP", self.kv_cap);
         let c = self.cfg.clone();
         let hid = c.hidden_size;
         self.ids.write(0, &[token as i32]);
@@ -1102,6 +1116,7 @@ impl<'a> SageEngine<'a> {
 
     fn mtp_step_at(&mut self, tok: u32, pos: usize, hsrc: Option<u64>) -> Result<(Vec<f32>, Vec<f32>)> {
         ensure!(pos < self.max_ctx, "context full ({})", self.max_ctx);
+        ensure!(pos < self.kv_cap, "KV capacity {} reached; raise SAGE_KV_CAP", self.kv_cap);
         let c = self.cfg.clone();
         let (hid, ne, k, inter) = (c.hidden_size, c.num_experts, c.num_experts_per_tok, c.moe_intermediate_size);
         let (nh, nkv, hd) = (c.num_attention_heads, c.num_key_value_heads, c.head_dim);
@@ -1261,6 +1276,7 @@ impl<'a> SageEngine<'a> {
     pub fn prefill_verify(&mut self, tokens: &[u32]) -> Result<(Vec<u32>, Vec<f32>)> {
         ensure!(!tokens.is_empty() && tokens.len() <= 8, "verify pass of {} rows", tokens.len());
         ensure!(self.tokens.len() + tokens.len() <= self.max_ctx, "context full ({})", self.max_ctx);
+        ensure!(self.tokens.len() + tokens.len() <= self.kv_cap, "KV capacity {} reached; raise SAGE_KV_CAP", self.kv_cap);
         let t_n = tokens.len();
         let vocab = self.cfg.vocab_size;
         self.verify_rows = t_n;
@@ -1345,6 +1361,7 @@ impl<'a> SageEngine<'a> {
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
         ensure!(!tokens.is_empty(), "empty prefill");
         ensure!(self.tokens.len() + tokens.len() <= self.max_ctx, "context full ({})", self.max_ctx);
+        ensure!(self.tokens.len() + tokens.len() <= self.kv_cap, "KV capacity {} reached; raise SAGE_KV_CAP", self.kv_cap);
         let u = self.ubatch_of();
         let mut out = vec![];
         for chunk in tokens.chunks(u) {
@@ -1738,7 +1755,7 @@ impl<'a> SageEngine<'a> {
                             ((nh + nkv) as u32, t_n as u32, 1),
                         );
                         let scale = 1.0 / (hd as f32).sqrt();
-                        rec.dispatch(v, &pp.p_attn, &Push::new().ptr(pf.q.addr).ptr(kc).ptr(vc).ptr(vs).ptr(pf.gate.addr).ptr(pf.mix.addr).i(nh as i32).i(nkv as i32).i(pos0 as i32).f(scale), (t_n as u32, nkv as u32, 1));
+                        rec.dispatch(v, &pp.p_attn, &Push::new().ptr(pf.q.addr).ptr(kc).ptr(vc).ptr(vs).ptr(pf.gate.addr).ptr(pf.mix.addr).i(nh as i32).i(nkv as i32).i(pos0 as i32).f(scale).i(t_n as i32), (t_n.div_ceil(4) as u32, nkv as u32, 1));
                         let od = nh * hd;
                         rec.dispatch(v, &pp.p_rot_in, &Push::new().ptr(o.desc).ptr(m1).ptr(pf.mix.addr).ptr(pf.xr.addr).ptr(0).i(od as i32).i(od as i32).i(0).f(eps), ((od / 128) as u32, n1 as u32, 1));
                         rec.dispatch(v, &pp.p_gemm, &Push::new().ptr(o.desc).ptr(w1).ptr(pf.xr.addr).ptr(pf.yraw.addr).i(od as i32).i(hid as i32), (hid.div_ceil(64) as u32, nw1 as u32, 1));
