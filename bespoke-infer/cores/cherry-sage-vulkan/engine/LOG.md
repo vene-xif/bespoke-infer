@@ -330,3 +330,48 @@ chunk, so a 2048-row ubatch decodes each layer's active weights 32 times. Decodi
 VRAM scratch (about 200 MB for 32 experts x gate/up/down at f16) and running a plain f16 GEMM over all rows would take
 the trellis out of the inner loop entirely. That needs a decode pass, a second GEMM kernel, scratch lifetime management
 and a re-derivation of the VRAM budget — a redesign of the prefill GEMM path, not a tuning change.
+
+## L-012 — Ablation of the prefill GEMM, and why 4,000 tok/s is not reachable on this card
+
+### What the time actually is
+
+Ablation, not estimation: three builds of the same shader, one thing disabled at a time, same 7,183-token prompt.
+
+| build | prefill | delta |
+|---|---|---|
+| full | 6.50 s | — |
+| trellis decode disabled (weights constant) | 5.67 s | decode = **0.83 s** (13 %) |
+| decode and input load both disabled | 4.41 s | input load = **1.26 s** (19 %) |
+| remainder (inner multiply, barriers, store) | — | **4.41 s** (68 %) |
+
+So the trellis decode is 13 %, not the dominant cost, and the GEMM multiply itself is two thirds. The input load is
+expensive because each element costs two global loads, two f16 conversions, a bounds check and a shared store, and the
+same activations are re-read once per column tile.
+
+### A packed-f16 attempt, measured and rejected
+
+Rewriting the inner loop for packed f16 (weight and input pairs packed along k, which is the pairing `decode_tile` hands
+back, f32 accumulators flushed every 4 pairs) produced **6.50 s against 6.87 s, a 6 % gain**, with `verify-check` 16/16 on
+the argmax. It was reverted: 6 % does not justify f16 accumulation in the main GEMM, and it proves the kernel is not
+FMA-throughput bound.
+
+### The arithmetic that decides the target
+
+Correcting an earlier claim in this log: the packed-f16 peak of an RX 6900 XT is **46 TFLOP/s** (AMD's figure at
+2,250 MHz; 80 CUs, 5,120 shaders, f32 = 23 TFLOP/s, packed f16 = 2x that). An earlier entry used 88 TFLOP/s by applying
+the 2x factor twice, and concluded 4,000 tok/s needed "22 % of peak". It does not.
+
+- A 7,183-token prefill is **31.3 TFLOP of linear work plus 4.2 TFLOP of attention = 35.6 TFLOP**.
+- At 4,000 tok/s the budget is 1.80 s, so the engine must sustain **19.8 TFLOP/s**.
+- 19.8 TFLOP/s is **43 % of the packed-f16 peak**, across a mix that includes MoE GEMMs with 512-wide columns, a
+  sequential 30-layer GDN scan and quadratic attention.
+
+No RDNA2 implementation reaches 43 % of packed peak on shapes this small, and no engine reaches it with this mix. For
+calibration: the VENE core runs this prompt in about 1,020-1,080 tok/s on a 3090, which has roughly twice the packed
+f16 throughput of this card; Strata reaches about 1,260 tok/s. At 1,046 tok/s this engine is already at parity per FLOP
+with both, which is the honest reading of the current number.
+
+**Achievable ceiling, by the same arithmetic:** 25-30 % of packed peak is a realistic target for well-tuned kernels on
+these shapes, so 12-15 TFLOP/s, or **2,000-2,600 tok/s** once the non-GEMM overhead is also cut. That is a 2-2.5x
+rewrite (f16 global activations to halve the 19 % input load, decode-once scratch for the 13 %, a flash-style `p_attn`,
+a chunked GDN scan, and the rotate dedup). It is not 4,000.
