@@ -15,7 +15,23 @@ use cudarc::driver::sys;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::Arc;
 
+/// G.S3 P1 (Strata's prompt CPU share): a prefill task for the worker — jobs over host rows `x` (t × h), outputs into
+/// `out` (row q at q · h). flag: 0 idle, 1 posted, 2 done.
+pub(crate) struct PfTask {
+    pub(crate) jobs: Vec<Job>,
+    pub(crate) x: Vec<f32>,
+    pub(crate) out: Vec<f32>,
+}
+pub(crate) struct PfSlot {
+    flag: AtomicI32,
+    task: std::sync::Mutex<Option<PfTask>>,
+}
+
 pub(crate) struct GgCpu {
+    pub(crate) pf: Arc<PfSlot>,
+    layers: Vec<Option<GgExpertLayer>>,
+    ranges: Vec<Vec<(usize, usize)>>,
+    base: usize,
     pub(crate) host_dev: u64,
     pub(crate) seq: cudarc::driver::CudaSlice<u32>,
     /// Per layer: may its misses go to the CPU (both expert types supported).
@@ -74,8 +90,11 @@ impl GgCpu {
         let base = store.host as usize;
         let threads: usize = std::env::var("BESPOKE_GQ_CPU_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(6);
         let stop = Arc::new(AtomicBool::new(false));
+        let pf = Arc::new(PfSlot { flag: AtomicI32::new(0), task: std::sync::Mutex::new(None) });
+        let (layers2, ranges2) = (layers.clone(), ranges.clone());
         let worker = {
             let stop = stop.clone();
+            let pf = pf.clone();
             let hp = Ptr(p as *mut i32);
             std::thread::spawn(move || {
                 let hp = hp;
@@ -92,6 +111,15 @@ impl GgCpu {
                 while !stop.load(Ordering::Relaxed) {
                     let v = post.load(Ordering::Acquire);
                     if v == last {
+                        if pf.flag.load(Ordering::Acquire) == 1 {
+                            let mut g = pf.task.lock().unwrap();
+                            if let Some(t) = g.as_mut() {
+                                let outp = t.out.as_mut_ptr();
+                                bespoke_cpu::gguf::forward(&pool, &t.jobs, &t.x, h, inter, outp);
+                            }
+                            drop(g);
+                            pf.flag.store(2, Ordering::Release);
+                        }
                         std::hint::spin_loop();
                         continue;
                     }
@@ -165,7 +193,35 @@ impl GgCpu {
         let seq = s.alloc_zeros::<u32>(1)?;
         eprintln!("gguf cpu tier: up to {} misses per layer on {threads} threads ({} of {} layers eligible)", cpu_cap(),
                   layer_ok.iter().filter(|&&b| b).count(), layer_ok.iter().filter(|_| true).count());
-        Ok(GgCpu { host_dev: d, seq, layer_ok, stop, worker: Some(worker) })
+        Ok(GgCpu { pf, layers: layers2, ranges: ranges2, base, host_dev: d, seq, layer_ok, stop, worker: Some(worker) })
+    }
+
+    /// Expert (l, e) as a CPU job's weights (in the pinned store).
+    pub(crate) fn exp(&self, l: usize, e: usize) -> GgExp {
+        let g = self.layers[l].unwrap();
+        GgExp {
+            base: (self.base + self.ranges[l][e].0) as *const u8,
+            ty_gu: ty_id(g.ty_gu),
+            ty_dn: ty_id(g.ty_dn),
+            gu_rb: g.gu_row_bytes,
+            dn_rb: g.dn_row_bytes,
+            gate_bytes: g.gate_bytes,
+        }
+    }
+
+    /// Hand a prefill task to the worker (it runs between decode posts).
+    pub(crate) fn pf_post(&self, task: PfTask) {
+        *self.pf.task.lock().unwrap() = Some(task);
+        self.pf.flag.store(1, Ordering::Release);
+    }
+
+    /// Wait for the posted prefill task and take it back (outputs in `out`).
+    pub(crate) fn pf_wait(&self) -> PfTask {
+        while self.pf.flag.load(Ordering::Acquire) != 2 {
+            std::hint::spin_loop();
+        }
+        self.pf.flag.store(0, Ordering::Release);
+        self.pf.task.lock().unwrap().take().unwrap()
     }
 }
 

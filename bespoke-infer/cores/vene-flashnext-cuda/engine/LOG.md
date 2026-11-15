@@ -2063,3 +2063,28 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
 - Served multi-seed (11 / 22 / 33, dec8k + dec32k mean ms per token): cap 1 12.74, cap 2 12.66 (no tier 12.9-13.6;
   Strata 10.75). 21-case KL: cap 1 0.1331, cap 2 0.1338 (no tier 0.1322). configs/shell-vene-gguf.toml → cap 2.
 
+## L-139 · G.S3 P1: GGUF prefill rebuilt on grouped GEMMs, an f16 tensor-core GEMM and Strata's prompt CPU share
+- Targets (Strata on UD-IQ3_XXS, seeded served points): pf8k 2,593 tok/s, turn512 660, pf32k 2,758. Ours at the start
+  of P1: 968 / 169 / 1,208 (per-expert dequant + small dense_gemm3 GEMMs: ~50k GEMMs of ~128 rows at <10 % of the
+  tensor cores).
+- gg_moe_gemm (grouped expert GEMM: one launch per layer and projection, quantized 64 × 64 weight tiles decoded into
+  shared memory, mma.m16n8k16): prefill KL identical; experts beyond the prefill pool staged by bulk DMA first (the
+  GEMM's small decode loads from mapped host memory were 5× slower). Chunked at 8,192 rows. pf8k 1,434.
+- v2 (256 threads, 128-token tiles, double buffering) 26 → 39 TFLOPS; v3 on the gg_hgemm structure (ldmatrix, x
+  gathered as f16 and staged by cp.async, weight tile decoded one K step ahead) 59-62 TFLOPS, bit-identical; v3 for
+  experts with >= 64 rows, an f16-input 64 × 64 kernel for the rest.
+- gg_hgemm (f16 tensor-core GEMM: 128 × 128 × 32 tiles, cp.async double buffering, ldmatrix, f32 accumulation;
+  59-74 TFLOPS) for the GGUF dense projections (weights dequantized per 16 MB slab, x converted per 1,024 rows) in
+  passes of 256-4,096 rows; 64 MB slabs / whole-pass f16 x broke the serving VRAM margin (OOM in the next request).
+  Checkpoint dense matrices through gg_hgemm only at >= 2,048 outputs (narrow ones need dense_gemm3's split-K).
+- Per-token combine: one block per token, float4, same order (bit-identical). Grouped staging copies on the copy stream
+  with the resident experts' gate / up first.
+- Strata's prompt CPU share: passes < 3,072 tokens with experts beyond the pool send BESPOKE_PF_CPU_FRAC (0.45) of
+  them, fewest rows first, to the CPU tier's workers (a prefill task slot in the worker loop; x copied down once at
+  the routing sync; outputs uploaded into their rows before the combine). Prefill KL, 21 cases: 0.1305 → 0.1308 (the
+  8 cases under 1,024 tokens move +0.004 on average, as Strata reports for its share). turn512 417 → ~590 tok/s
+  (frac 0.5: 600, 0.6: 355 — the CPU becomes the bottleneck).
+- Served now: pf8k ~1,700-1,840 tok/s, turn512 ~590, pf32k ~1,760-1,850 (Strata 2,593 / 660 / 2,758). Node profile
+  pf8k: ours GPU busy 3.6-4.0 s vs Strata 2.5 s; remaining gaps HC (~0.25 s), GEMMs (~0.3 s), gather / combine,
+  GDN, a ~0.2 s host gap at the start (embedding + n-gram).
+

@@ -1563,3 +1563,10 @@ Entry template:
 - Done: maddubs + vpdpwssd per-256 CPU kernels, scale and sign tables; bundle at cap 2 (cuda L-138).
 - Measured: multi-seed 12.66 ms per token (~79 t/s) vs Strata 10.75 (~93); KL 0.1338 (21 cases).
 
+## G.S3 P1 · GGUF prefill · 2026-11-15
+- Done: grouped expert GEMMs (v1/v3 + f16-input variant), gg_hgemm, quantized dense via hgemm / grouped GEMM,
+  per-token combine, overlapped staging, prompt CPU share (cuda L-139). Scripts: sim/pfs.sh (served pf8k / turn512 /
+  pf32k with the bundle config), bench sources in the session scratchpad (mg_bench.cu, hg_bench.cu).
+- Measured: pf8k 968 → ~1,750 tok/s, turn512 169 → ~590, pf32k 1,208 → ~1,800 (Strata 2,593 / 660 / 2,758). Prefill
+  KL unchanged except the CPU share's +0.0004 overall.
+

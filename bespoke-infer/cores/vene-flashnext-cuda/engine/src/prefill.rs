@@ -2664,9 +2664,39 @@ impl Engine<'_> {
                 let mut rns: Vec<i32> = vec![];
                 // experts neither resident nor in the prefill pool: one bulk H2D copy each into chunk scratch first (the
                 // GEMM's small decode loads would each cross PCIe from the mapped store)
-                let zc: Vec<usize> = ch.iter().copied()
+                let mut zc: Vec<usize> = ch.iter().copied()
                     .filter(|&e| self.resid_host[l * ne + e] < 0 && !pool.as_ref().is_some_and(|pl| pl.1.contains_key(&e)))
                     .collect();
+                // Strata's prompt CPU share (cuda L-142): in a short pass (one chunk, < BESPOKE_PF_CPU_MAX tokens, default
+                // 3,072) the CPU tier's workers compute a share (BESPOKE_PF_CPU_FRAC, default 0.45) of the experts that would
+                // otherwise cross PCIe, fewest rows first, while the GPU copies and computes the rest.
+                let cpu_max: usize = std::env::var("BESPOKE_PF_CPU_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(3072);
+                let cpu_frac: f64 = std::env::var("BESPOKE_PF_CPU_FRAC").ok().and_then(|v| v.parse().ok()).unwrap_or(0.45);
+                let mut cpu_e: Vec<usize> = vec![];
+                if let Some(gc) = self.gg_cpu.as_ref().filter(|gc| gc.layer_ok[l] && chunks.len() == 1 && t < cpu_max && cpu_frac > 0.0) {
+                    let mut by_rows = zc.clone();
+                    by_rows.sort_by_key(|&e| (span[e].1, e));
+                    let n_cpu = ((zc.len() as f64) * cpu_frac).round() as usize;
+                    cpu_e = by_rows.into_iter().take(n_cpu).collect();
+                    cpu_e.sort();
+                    zc.retain(|e| !cpu_e.contains(e));
+                    let xh = s.clone_dtoh(x)?;
+                    let mut jobs = vec![];
+                    for &e in &cpu_e {
+                        let (o, n) = span[e];
+                        let mut j0 = 0;
+                        while j0 < n {
+                            let j1 = (j0 + 8).min(n);
+                            jobs.push(bespoke_cpu::gguf::Job {
+                                e: gc.exp(l, e),
+                                rows: (j0..j1).map(|j| rows_all[o + j] as usize).collect(),
+                                qs: (j0..j1).map(|j| o - o0 + j).collect(),
+                            });
+                            j0 = j1;
+                        }
+                    }
+                    gc.pf_post(crate::gg_cpu::PfTask { jobs, x: xh, out: vec![0f32; rt * h] });
+                }
                 let sb = self.cache.slot_bytes;
                 let scratch = tmp::<u8>(&s, zc.len().max(1) * sb)?;
                 let sbase = scratch.device_ptr(&s).0;
@@ -2685,6 +2715,9 @@ impl Engine<'_> {
                 // work items in four groups: resident big / small, then staged big / small
                 let mut items: [Vec<(u64, u64, i32, i32)>; 4] = [vec![], vec![], vec![], vec![]];
                 for &e in ch {
+                    if cpu_e.binary_search(&e).is_ok() {
+                        continue;
+                    }
                     let key = l * ne + e;
                     let base: u64 = if self.resid_host[key] >= 0 {
                         self.cache.slot_host[self.resid_host[key] as usize]
@@ -2777,6 +2810,16 @@ impl Engine<'_> {
                 for g in 0..4 {
                     let (f, th, bn) = if g % 2 == 0 { (&k.moe_gemm3[&gl.ty_dn], 256, 128) } else { (&k.moe_gemmh[&gl.ty_dn], 128, 64) };
                     launch_h(f, &work_dn, offs[g], cnt[g], &act, &mut ye, h, inter, gl.dn_row_bytes as i64, th, bn)?;
+                }
+                // the CPU share's rows into ye (its experts' rows are contiguous)
+                if !cpu_e.is_empty() {
+                    let task = self.gg_cpu.as_ref().unwrap().pf_wait();
+                    for &e in &cpu_e {
+                        let (o, n) = span[e];
+                        let a = (o - o0) * h;
+                        let mut dst = ye.slice_mut(a..a + n * h);
+                        s.memcpy_htod(&task.out[a..a + n * h], &mut dst)?;
+                    }
                 }
                 // token t's rows of this chunk in ascending expert order; weights indexed by the global row
                 let mut tok_rows = vec![-1i32; t * nr];
