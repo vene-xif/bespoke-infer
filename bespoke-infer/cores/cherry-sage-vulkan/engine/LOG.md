@@ -92,3 +92,36 @@
 - **Verdict:** OPEN (head wired, acceptance measured; the loop decides).
 - **Reopen if:** acceptance stays under ~50 % after the KV is warmed over a long context — a 1-layer drafter at 4 bpw
   may simply be this weak.
+
+## L-006 · S3 part 3: MTP speculation is measured and rejected — the verify pass costs what a decode step costs
+
+- **Date:** 2026-11-15
+- **Change:** the draft + verify + rewind loop (`spec` subcommand): chained drafts off the head's own hidden, one
+  prefill pass over k+1 rows, GPU argmax per row, GDN state saved to a VRAM slot before each verify and reloaded with a
+  short replay on partial acceptance. The verify pass itself is exact: 16/16 rows identical to the decode path.
+- **Measured per call** (`bench`, 512-token depth, 6,760 experts resident):
+
+  | path                   | cost      |
+  |------------------------|-----------|
+  | step (decode)          | 24.7 ms   |
+  | prefill, 1 row         | 42.2 ms   |
+  | verify, 5 rows         | 105.7 ms  |
+  | MTP draft step         | 3.4 ms    |
+
+  So one verified row costs **15.9 ms** against 19–25 ms for a plain decode step.
+- **Why:** the MoE expert fetch dominates and does not amortise at small T. A batch of 5 rows routes to nearly the same
+  expert set as a batch of 1. The 2.58 ms/row I measured on a 7,183-row prefill is not the T≈5 number — at that size
+  every expert is touched and the traffic spreads over thousands of rows.
+- **Consequence:** even at 100 % acceptance, k=7 yields 8 tokens per ~150 ms = 18.8 ms/token, no better than decode.
+  Speculation can only pay when a verified row is much cheaper than a decoded token, which needs batches far larger
+  than any plausible draft length.
+- **Verdict:** REJECTED. The MTP head stays in the tree (it is exact and costs nothing when unused); the loop does not
+  ship as a speed path.
+- **Where the remaining time is:** at equal expert residency (7,436), 65k decodes at 13.9 ms/token and 262k at 18.45.
+  So roughly **4.5 ms** of the 262k figure is attention over the deeper cache; the other ~14 ms is expert traffic plus
+  fixed work. The 83.9 t/s at 65k came with 8,112 experts resident — the gap to 262k is mostly VRAM, not only attention.
+- **Consequence for the target:** removing the attention term entirely would leave ~14 ms/token = 71 t/s. 80 t/s at
+  262k needs both a cheaper attention path and more experts resident, and the second is a VRAM problem (KV takes 4 of
+  15.35 GiB at 262k).
+- **Reopen if:** the verify path is rebuilt so that many rows share one expert fetch (batched decode with expert
+  pre-gather), which would change the per-row cost structurally.

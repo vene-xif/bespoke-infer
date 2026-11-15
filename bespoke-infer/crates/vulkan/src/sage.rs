@@ -145,6 +145,8 @@ pub struct SageEngine<'a> {
     verify_rows: usize,
     verify_logits: Slice,
     verify_out: Slice,
+    /// VRAM slot holding the GDN state for speculation rewinds.
+    sstate: Option<Slice>,
     mtp_in: Slice,
     mtp_y: Slice,
     mtp_qkv: Slice,
@@ -576,6 +578,7 @@ impl<'a> SageEngine<'a> {
             verify_rows: 0,
             verify_logits,
             verify_out,
+            sstate: None,
         };
         let mut e = e;
         e.load_experts()?;
@@ -991,6 +994,35 @@ impl<'a> SageEngine<'a> {
     /// One MTP draft step: `tok` was consumed by the main model at `pos` (so `self.h` holds h_pos). Returns the head's
     /// logits for the next token. The MTP layer keeps its own KV, so call this at every position you intend to draft at.
     pub fn mtp_step(&mut self, tok: u32, pos: usize) -> Result<Vec<f32>> {
+        self.mtp_step_h(tok, pos, None).map(|(l, _)| l)
+    }
+
+    /// As `mtp_step`, but with an explicit input hidden (chained drafts feed the head's own output back) and the head's
+    /// output hidden returned alongside the logits.
+    pub fn mtp_step_h(&mut self, tok: u32, pos: usize, hidden: Option<&[f32]>) -> Result<(Vec<f32>, Vec<f32>)> {
+        if let Some(hv) = hidden {
+            let hid = self.cfg.hidden_size;
+            self.h.write(0, &hv[..hid]);
+        }
+        self.mtp_step_at(tok, pos, None)
+    }
+
+    /// Bring the head's KV level with positions `pos0 .. pos0+rows` of the last prefill: row `r` of the prefill hidden
+    /// buffer is the h at position `pos0 + r`. Without this the head attends over a hole and drafts degrade.
+    pub fn mtp_fill(&mut self, pos0: usize, rows: usize) -> Result<()> {
+        if self.mtp.is_none() {
+            return Ok(());
+        }
+        let hid = self.cfg.hidden_size;
+        let base = self.pf.as_ref().map(|p| p.h.addr).ok_or_else(|| anyhow::anyhow!("mtp_fill: no prefill buffer"))?;
+        for r in 0..rows {
+            let tok = self.tokens[pos0 + r];
+            self.mtp_step_at(tok, pos0 + r, Some(base + (r * hid * 4) as u64))?;
+        }
+        Ok(())
+    }
+
+    fn mtp_step_at(&mut self, tok: u32, pos: usize, hsrc: Option<u64>) -> Result<(Vec<f32>, Vec<f32>)> {
         ensure!(pos < self.max_ctx, "context full ({})", self.max_ctx);
         let c = self.cfg.clone();
         let (hid, ne, k, inter) = (c.hidden_size, c.num_experts, c.num_experts_per_tok, c.moe_intermediate_size);
@@ -1029,7 +1061,7 @@ impl<'a> SageEngine<'a> {
         let h_off = if flip { (hid * 4) as u64 } else { 0 };
         let e_off = if flip { 0 } else { (hid * 4) as u64 };
         self.rec.dispatch(&self.vk, &self.pipes.rmsnorm,
-            &Push::new().ptr(self.h.addr).ptr(in2 + h_off).ptr(pre_h).i(hid as i32).f(eps).i(1).i(0), (1, 1, 1));
+            &Push::new().ptr(hsrc.unwrap_or(self.h.addr)).ptr(in2 + h_off).ptr(pre_h).i(hid as i32).f(eps).i(1).i(0), (1, 1, 1));
         self.rec.dispatch(&self.vk, &self.pipes.embed,
             &Push::new().ptr(self.embed.addr).ptr(self.ids.addr).ptr(in2 + e_off).i(hid as i32),
             (((hid as u32) / 256).max(1), 1, 1));
@@ -1068,7 +1100,9 @@ impl<'a> SageEngine<'a> {
         // 5. Norm + head.
         self.exl3("gemv_mtp_head", head, In { x: y, stride: hid, norm: Some((norm_w, self.xn.addr)) }, Out::Write { y: self.mtp_logits.addr, stride: c.vocab_size });
         self.rec.run(&self.vk)?;
-        Ok(self.mtp_logits.read::<f32>(0, c.vocab_size))
+        let logits = self.mtp_logits.read::<f32>(0, c.vocab_size);
+        let hout = self.mtp_y.read::<f32>(0, hid);
+        Ok((logits, hout))
     }
 
     /// True when this stage carries an MTP head.
@@ -1078,14 +1112,40 @@ impl<'a> SageEngine<'a> {
 
     /// Consume `tokens` (T ≤ 8) on the prefill path and return each row's greedy token — one verify pass.
     /// The caller owns the rollback: the sequence advances by `tokens.len()` regardless of what is accepted.
-    pub fn prefill_verify(&mut self, tokens: &[u32]) -> Result<Vec<u32>> {
+    pub fn prefill_verify(&mut self, tokens: &[u32]) -> Result<(Vec<u32>, Vec<f32>)> {
         ensure!(!tokens.is_empty() && tokens.len() <= 8, "verify pass of {} rows", tokens.len());
         ensure!(self.tokens.len() + tokens.len() <= self.max_ctx, "context full ({})", self.max_ctx);
-        self.verify_rows = tokens.len();
+        let t_n = tokens.len();
+        let vocab = self.cfg.vocab_size;
+        self.verify_rows = t_n;
         let r = self.prefill_stage(tokens, None).map(|_| ());
         self.verify_rows = 0;
         r?;
-        Ok(self.verify_out.read::<i32>(0, tokens.len()).into_iter().map(|x| x as u32).collect())
+        let rows = self.verify_out.read::<i32>(0, t_n).into_iter().map(|x| x as u32).collect();
+        let last = self.verify_logits.read::<f32>((t_n - 1) * vocab, vocab);
+        Ok((rows, last))
+    }
+
+    /// Save the recurrent (GDN) state into a VRAM slot — the speculation loop rewinds with this.
+    pub fn state_save(&mut self) -> Result<()> {
+        if self.sstate.is_none() {
+            let bytes: usize = self.state_pieces().iter().map(|p| p.1).sum();
+            self.sstate = Some(self.host.alloc(&self.vk, bytes)?);
+        }
+        let slot = self.sstate.as_ref().map(|s| s.addr).unwrap_or(0);
+        self.copy_pieces(slot, true)
+    }
+
+    /// Reload the state saved by `state_save`.
+    pub fn state_load(&mut self) -> Result<()> {
+        let slot = self.sstate.as_ref().ok_or_else(|| anyhow::anyhow!("state_load without state_save"))?.addr;
+        self.copy_pieces(slot, false)
+    }
+
+    /// Drop everything after `pos` from the sequence bookkeeping (the KV rows are simply rewritten).
+    pub fn truncate(&mut self, pos: usize) {
+        self.tokens.truncate(pos);
+        self.snaps.retain(|(p, _)| *p <= pos);
     }
 
     /// Accumulated GPU time per pipeline (BESPOKE_PROF=1): (name, total ms, count).
@@ -1550,8 +1610,39 @@ impl<'a> SagePipeline<'a> {
     }
 
     /// One verify pass over T ≤ 8 rows: each row's greedy token (single-stage pipelines; see `prefill_verify`).
-    pub fn prefill_verify(&mut self, tokens: &[u32]) -> Result<Vec<u32>> {
+    pub fn prefill_verify(&mut self, tokens: &[u32]) -> Result<(Vec<u32>, Vec<f32>)> {
         self.stages.last_mut().ok_or_else(|| anyhow::anyhow!("empty pipeline"))?.prefill_verify(tokens)
+    }
+
+    /// Bring the MTP head's KV level with positions `pos0 .. pos0+rows` of the last prefill.
+    pub fn mtp_fill(&mut self, pos0: usize, rows: usize) -> Result<()> {
+        self.stages.last_mut().ok_or_else(|| anyhow::anyhow!("empty pipeline"))?.mtp_fill(pos0, rows)
+    }
+
+    /// Chained draft step: the head's logits and its own output hidden.
+    pub fn mtp_step_h(&mut self, tok: u32, pos: usize, hidden: Option<&[f32]>) -> Result<(Vec<f32>, Vec<f32>)> {
+        self.stages.last_mut().ok_or_else(|| anyhow::anyhow!("empty pipeline"))?.mtp_step_h(tok, pos, hidden)
+    }
+
+    /// Save / reload the recurrent state (speculation rewind).
+    pub fn state_save(&mut self) -> Result<()> {
+        for s in &mut self.stages {
+            s.state_save()?;
+        }
+        Ok(())
+    }
+
+    pub fn state_load(&mut self) -> Result<()> {
+        for s in &mut self.stages {
+            s.state_load()?;
+        }
+        Ok(())
+    }
+
+    pub fn truncate(&mut self, pos: usize) {
+        for s in &mut self.stages {
+            s.truncate(pos);
+        }
     }
 
     /// Positions with a snapshot of the recurrent state (the prompt cache's keys).

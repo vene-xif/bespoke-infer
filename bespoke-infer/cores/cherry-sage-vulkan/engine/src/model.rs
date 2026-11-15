@@ -87,9 +87,32 @@ impl<'a> Model<'a> {
         self.eng.mtp_step(tok, pos)
     }
 
-    /// One verify pass over T ≤ 8 rows: each row's greedy token.
-    pub fn prefill_verify(&mut self, tokens: &[u32]) -> Result<Vec<u32>> {
+    /// One verify pass over T ≤ 8 rows: each row's greedy token, plus the last row's logits.
+    pub fn prefill_verify(&mut self, tokens: &[u32]) -> Result<(Vec<u32>, Vec<f32>)> {
         self.eng.prefill_verify(tokens)
+    }
+
+    /// Bring the MTP head's KV level with positions `pos0 .. pos0+rows` of the last prefill.
+    pub fn mtp_fill(&mut self, pos0: usize, rows: usize) -> Result<()> {
+        self.eng.mtp_fill(pos0, rows)
+    }
+
+    /// Chained draft step: the head's logits and its own output hidden.
+    pub fn mtp_step_h(&mut self, tok: u32, pos: usize, hidden: Option<&[f32]>) -> Result<(Vec<f32>, Vec<f32>)> {
+        self.eng.mtp_step_h(tok, pos, hidden)
+    }
+
+    /// Save / reload the recurrent state (speculation rewind).
+    pub fn state_save(&mut self) -> Result<()> {
+        self.eng.state_save()
+    }
+
+    pub fn state_load(&mut self) -> Result<()> {
+        self.eng.state_load()
+    }
+
+    pub fn truncate(&mut self, pos: usize) {
+        self.eng.truncate(pos)
     }
 
     /// Roll back to the newest checkpoint at a position <= `max_pos` that prefixes `prompt`.
