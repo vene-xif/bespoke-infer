@@ -5636,6 +5636,77 @@ extern "C" __global__ void dense_gemm3(const half* __restrict__ w, const float* 
     }
 }
 
+// dense_gemm3h (cuda L-148): dense_gemm3 with x already f16 (the HC norm writes its rows as f16; same values as
+// dense_gemm3's own rounding, bit-identical).
+extern "C" __global__ void dense_gemm3h(const half* __restrict__ w, const half* __restrict__ x, float* __restrict__ part, int T, int out, int in,
+                                       int ksplit, int wtype)
+{
+    __shared__ __align__(16) half sX[64][64 + 8];
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, q = lane & 3, gid = lane >> 2;
+    int n0 = blockIdx.x * 64, m0 = blockIdx.y * 64, z = blockIdx.z;
+    int kchunk = ((in + ksplit - 1) / ksplit + 63) / 64 * 64;
+    int kb = z * kchunk, ke = min(in, kb + kchunk);
+    int r0 = n0 + warp * 16 + gid, r1 = r0 + 8;
+    const half* w0 = w + (size_t) min(r0, out - 1) * in;
+    const half* w1 = w + (size_t) min(r1, out - 1) * in;
+    // wtype 3: int8 rows + f16 scale per 32 weights (pairs dequantized to half2 for the A fragment).
+    const int8_t* qb = (const int8_t*) w;
+    const half* qs = (const half*) (qb + (size_t) out * in);
+    auto pair = [&](int r, int k) -> uint32_t {
+        if (wtype != 3) return *(const uint32_t*) ((r == r0 ? w0 : w1) + k);
+        size_t idx = (size_t) min(r, out - 1) * in + k;
+        float sc = __half2float(qs[idx >> 5]);
+        half2 h = __floats2half2_rn((float) qb[idx] * sc, (float) qb[idx + 1] * sc);
+        return *reinterpret_cast<uint32_t*>(&h);
+    };
+    bool v0 = r0 < out, v1 = r1 < out;
+    float c[8][4];
+#pragma unroll
+    for (int g = 0; g < 8; ++g) c[g][0] = c[g][1] = c[g][2] = c[g][3] = 0.f;
+    for (int k0 = kb; k0 < ke; k0 += 64)
+    {
+        uint32_t a[4][4];
+#pragma unroll
+        for (int kk = 0; kk < 4; ++kk)
+        {
+            int k = k0 + kk * 16;
+            bool in_k = k < ke;
+            a[kk][0] = (v0 && in_k) ? pair(r0, k + 2 * q) : 0u;
+            a[kk][1] = (v1 && in_k) ? pair(r1, k + 2 * q) : 0u;
+            a[kk][2] = (v0 && in_k) ? pair(r0, k + 8 + 2 * q) : 0u;
+            a[kk][3] = (v1 && in_k) ? pair(r1, k + 8 + 2 * q) : 0u;
+        }
+        for (int i = threadIdx.x; i < 64 * 16; i += blockDim.x)
+        {
+            int r = i / 16, cc = (i % 16) * 4;
+            uint2 v = make_uint2(0u, 0u);
+            if (m0 + r < T && k0 + cc < ke) v = *(const uint2*) (x + (size_t) (m0 + r) * in + k0 + cc);
+            *(uint2*) &sX[r][cc] = v;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < 4; ++kk)
+        {
+            if (k0 + kk * 16 >= ke) break;
+#pragma unroll
+            for (int g = 0; g < 8; ++g)
+            {
+                const half* xs = &sX[g * 8 + gid][kk * 16];
+                mma16816(c[g], a[kk][0], a[kk][1], a[kk][2], a[kk][3], *(const uint32_t*) (xs + 2 * q), *(const uint32_t*) (xs + 8 + 2 * q));
+            }
+        }
+        __syncthreads();
+    }
+    float* y = part + (size_t) z * T * out;
+#pragma unroll
+    for (int g = 0; g < 8; ++g)
+    {
+        int t0 = m0 + g * 8 + 2 * q;
+        if (t0 < T) { if (v0) y[(size_t) t0 * out + r0] = c[g][0]; if (v1) y[(size_t) t0 * out + r1] = c[g][2]; }
+        if (t0 + 1 < T) { if (v0) y[(size_t) (t0 + 1) * out + r0] = c[g][1]; if (v1) y[(size_t) (t0 + 1) * out + r1] = c[g][3]; }
+    }
+}
+
 // Prefill HC up-mix fused (cuda LOG L-098): mixed[t, i] = mean_s sigmoid(up[t, s*h + i]) * normed[t, s*h + i] with
 // up = down · W_up^T computed in place (W_up [hc*h, in] f16 / int8, hc = 4): warp s of a block computes the output rows
 // s*h + i0 .. +15 for 64 tokens exactly as dense_gemm3 (ksplit 1) does, the sigmoids meet in shared memory and the

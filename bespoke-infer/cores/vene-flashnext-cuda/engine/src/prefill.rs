@@ -32,6 +32,7 @@ pub struct PrefillKernels {
     hc_mix: CudaFunction,
     hc_inject: CudaFunction,
     hc_inject_norm: CudaFunction,
+    hc_norm16: CudaFunction,
     conv4: CudaFunction,
     gdn: CudaFunction,
     attn_prep: CudaFunction,
@@ -69,6 +70,7 @@ pub struct PrefillKernels {
     /// The grouped expert GEMMs are the 8-warp ones (BESPOKE_PF_GRP8, L-096): 128 columns a block.
     grp8: bool,
     dense3: Option<CudaFunction>,
+    dense3h: Option<CudaFunction>,
     hc_upmix: Option<CudaFunction>,
 }
 
@@ -95,8 +97,8 @@ impl PrefillKernels {
             let fm = ctx.load_module(Ptx::from_binary(crate::cubins::FLASHNEXT.to_vec()))?;
             Some(fm.load_function("exl3_gemm3")?)
         };
-        let (gemm2, gemm2_g, gemm2_gu, dense3, grp8, hc_upmix) = if std::env::var("BESPOKE_PF_GEMM").as_deref() == Ok("1") {
-            (None, None, None, None, false, None)
+        let (gemm2, gemm2_g, gemm2_gu, (dense3, dense3h), grp8, hc_upmix) = if std::env::var("BESPOKE_PF_GEMM").as_deref() == Ok("1") {
+            (None, None, None, (None, None), false, None)
         } else {
             let fm = ctx.load_module(Ptx::from_binary(crate::cubins::FLASHNEXT.to_vec()))?;
             // BESPOKE_PF_H16ACC=1 (N.3f): the dense EXL3 GEMM accumulates each 64-k slab in f16 (2x mma rate).
@@ -120,7 +122,7 @@ impl PrefillKernels {
             let grp8 = hx.is_empty() && std::env::var("BESPOKE_PF_GRP8").as_deref() != Ok("0");
             let hx = if grp8 { "8" } else { hx };
             (Some(fm.load_function(g2name)?), Some(fm.load_function(&format!("exl3_gemm2_grouped{hx}"))?),
-             Some(fm.load_function(&format!("exl3_gemm2_grouped_gu{hx}"))?), Some(fm.load_function("dense_gemm3")?), grp8,
+             Some(fm.load_function(&format!("exl3_gemm2_grouped_gu{hx}"))?), (Some(fm.load_function("dense_gemm3")?), Some(fm.load_function("dense_gemm3h")?)), grp8,
              // L-098: the HC up projection fused with the mix (default; BESPOKE_PF_UPMIX=0 off).
              (std::env::var("BESPOKE_PF_UPMIX").as_deref() != Ok("0")).then(|| fm.load_function("hc_upmix")).transpose()?)
         };
@@ -145,6 +147,7 @@ impl PrefillKernels {
             gemm2_gu,
             grp8,
             dense3,
+            dense3h,
             hc_upmix,
             rot_in: f(&rw("rot_rows_in"))?,
             rot_out: f(&rw("rot_rows_out"))?,
@@ -172,6 +175,7 @@ impl PrefillKernels {
             hc_mix: f("hc_mix_rows")?,
             hc_inject: f("hc_inject_rows")?,
             hc_inject_norm: f("hc_inject_norm_rows")?,
+            hc_norm16: f("hc_norm16_rows")?,
             conv4: f("conv4_seq")?,
             gdn,
             attn_prep: f("attn_prep_rows")?,
@@ -673,6 +677,108 @@ impl<'a> Engine<'a> {
         }
         let inj = if combine { Some(self.dense_rows(&format!("{p}.block_inject_weight.weight"), &normed, t)?) } else { None };
         Ok((mixed, inj))
+    }
+
+    /// dense_rows_w's split-K path (dense_gemm3) for f16 rows: same blocks, split and order (bit-identical to the f32
+    /// rows rounded inside dense_gemm3). None when that path does not apply (the caller falls back).
+    fn dense_rows_h(&self, name: &str, x: &CudaSlice<u16>, t: usize) -> Result<Option<CudaSlice<f32>>> {
+        let pk = self.prefill_k.clone().expect("prefill kernels");
+        let s = self.gpu.stream.clone();
+        let w0 = dget(&self.dense, name)?;
+        let wd = if w0.wtype == 5 { Some(self.w5_f16(w0)?) } else { None };
+        let w = wd.as_ref().unwrap_or(w0);
+        let (out, inp) = (w.shape[0], w.shape.iter().skip(1).product::<usize>());
+        let mode = std::env::var("BESPOKE_PF_DENSE").unwrap_or_default();
+        let Some(d3) = pk.dense3h.as_ref() else { return Ok(None) };
+        if (mode == "v1" || mode == "f32") || !matches!(w.wtype, 0 | 3) || !(inp % 32 == 0 || w.wtype == 0) || (w.wtype == 0 && t >= 256 && out >= 2048) {
+            return Ok(None);
+        }
+        let mut y = tmp::<f32>(&s, t * out)?;
+        let (ti, oi, ii) = (t as i32, out as i32, inp as i32);
+        let blocks = out.div_ceil(64) * 16;
+        let target: usize = std::env::var("BESPOKE_PF_DENSE_TARGET").ok().and_then(|v| v.parse().ok()).unwrap_or(492);
+        let ksplit = (target / blocks.max(1)).clamp(1, (inp / 512).max(1)).min(16);
+        let direct = ksplit == 1 && std::env::var("BESPOKE_PF_DENSE_COPY").as_deref() != Ok("1");
+        let mut part = if direct { tmp::<f32>(&s, 1)? } else { tmp::<f32>(&s, ksplit * t * out)? };
+        let ks = ksplit as i32;
+        {
+            let dst = if direct { &mut y } else { &mut part };
+            let mut b = s.launch_builder(d3);
+            b.arg(&w.data).arg(x).arg(dst).arg(&ti).arg(&oi).arg(&ii).arg(&ks).arg(&w.wtype);
+            unsafe { b.launch(g3(out.div_ceil(64), t.div_ceil(64), ksplit, 128, 0))? };
+        }
+        if !direct {
+            let n = (t * out) as i32;
+            let mut b = s.launch_builder(&pk.dense_reduce);
+            b.arg(&part).arg(&mut y).arg(&n).arg(&ks);
+            unsafe { b.launch(flat(t * out))? };
+        }
+        Ok(Some(y))
+    }
+
+    /// The hyper-connection read with f16 normalized rows (cuda L-148, Strata's gr_write_norm_rs / gr_mix_r): norm (after
+    /// the inject when `out` is given) → row scales + f16 rows, down and inject GEMMs on the f16 rows, the up-mix
+    /// recomputing the normalized values from hs. Bit-identical to the f32-row path. None: not applicable (fall back
+    /// before anything ran). BESPOKE_PF_HC16=0: off.
+    fn hc16_rows(&self, p: &str, hs: &mut CudaSlice<f32>, out_inj: Option<(&CudaSlice<f32>, &CudaSlice<f32>)>, t: usize)
+                 -> Result<Option<(CudaSlice<f32>, Option<CudaSlice<f32>>)>> {
+        if t < 256 || std::env::var("BESPOKE_PF_HC16").as_deref() == Ok("0") {
+            return Ok(None);
+        }
+        let pk = self.prefill_k.clone().expect("prefill kernels");
+        let Some(gk) = self.gg_k.as_ref() else { return Ok(None) };
+        let (h, hc) = (self.cfg.hidden_size, self.cfg.hc_count);
+        let wn = dget(&self.dense, &format!("{p}.hc_norm.weight"))?;
+        let wup0 = dget(&self.dense, &format!("{p}.input_mix_weight_up.weight"))?;
+        let wdn = dget(&self.dense, &format!("{p}.input_mix_weight_down.weight"))?;
+        let wij = dget(&self.dense, &format!("{p}.block_inject_weight.weight"))?;
+        let ok_w = |w: &crate::flashnext::Dense| matches!(w.wtype, 0 | 3 | 5);
+        if pk.dense3h.is_none() || !matches!(wn.wtype, 0 | 1) || !ok_w(wdn) || !ok_w(wij) || hc != 4 || h % 32 != 0 {
+            return Ok(None);
+        }
+        let wupd = if wup0.wtype == 5 { Some(self.w5_f16(wup0)?) } else { None };
+        let wup = wupd.as_ref().unwrap_or(wup0);
+        let win = wup.shape.iter().skip(1).product::<usize>();
+        if !(wup.wtype == 0 && win % 32 == 0 && wup.shape[0] == hc * h) {
+            return Ok(None);
+        }
+        let s = self.gpu.stream.clone();
+        let mut rs = tmp::<f32>(&s, t * hc)?;
+        let mut xn = tmp::<u16>(&s, t * hc * h)?;
+        {
+            let (hi, hci, eps) = (h as i32, hc as i32, self.cfg.rms_norm_eps as f32);
+            let null: u64 = 0;
+            let mut b = s.launch_builder(&pk.hc_norm16);
+            b.arg(&mut *hs).arg(&null);
+            match out_inj {
+                Some((o, i)) => { b.arg(o).arg(i); }
+                None => { b.arg(&null).arg(&null); }
+            }
+            b.arg(&hi).arg(&hci).arg(&wn.data).arg(&wn.wtype).arg(&eps).arg(&mut rs).arg(&mut xn);
+            unsafe { b.launch(LaunchConfig { grid_dim: ((t * hc) as u32, 1, 1), block_dim: (crate::flashnext::HC_NORM_THREADS, 1, 1), shared_mem_bytes: 0 })? };
+        }
+        let Some(mut down) = self.dense_rows_h(&format!("{p}.input_mix_weight_down.weight"), &xn, t)? else {
+            anyhow::bail!("{p}: hc16 down projection not on the split-K path");
+        };
+        let (len, div) = (down.len(), hc as f32);
+        let n = len as i32;
+        {
+            let silu = self.k_silu_div();
+            let mut b = s.launch_builder(&silu);
+            b.arg(&mut down).arg(&n).arg(&div);
+            unsafe { b.launch(flat(len))? };
+        }
+        let mut mixed = tmp::<f32>(&s, t * h)?;
+        {
+            let (hi, ti, ini) = (h as i32, t as i32, win as i32);
+            let mut b = s.launch_builder(&gk.hc_upmix2r);
+            b.arg(&wup.data).arg(&down).arg(&*hs).arg(&rs).arg(&wn.data).arg(&wn.wtype).arg(&mut mixed).arg(&ti).arg(&hi).arg(&ini);
+            unsafe { b.launch(LaunchConfig { grid_dim: ((h / 32) as u32, t.div_ceil(128) as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 67584 })? };
+        }
+        let Some(inj) = self.dense_rows_h(&format!("{p}.block_inject_weight.weight"), &xn, t)? else {
+            anyhow::bail!("{p}: hc16 inject projection not on the split-K path");
+        };
+        Ok(Some((mixed, Some(inj))))
     }
 
     fn inject_rows(&self, hs: &mut CudaSlice<f32>, out: &CudaSlice<f32>, inj: &CudaSlice<f32>, t: usize) -> Result<()> {
@@ -1793,10 +1899,18 @@ impl<'a> Engine<'a> {
                     s.memcpy_dtod(&ng_all.as_ref().unwrap().slice(i * d..(i + n) * d), &mut eu)?;
                     self.ple_rows_dev(l, &mut hc_rows, &eu, n)?;
                 }
-                let (mixed, inj) = self.gated_residual_rows(&format!("{P}.layers.{l}.attn_hyper_connection"), &hc_rows, n, true)?;
+                let pa = format!("{P}.layers.{l}.attn_hyper_connection");
+                let (mixed, inj) = match self.hc16_rows(&pa, &mut hc_rows, None, n)? {
+                    Some(r) => r,
+                    None => self.gated_residual_rows(&pa, &hc_rows, n, true)?,
+                };
                 let out = if attn { self.attn_rows(l, &mixed, n, p0 + i, false)? } else { self.gdn_rows(l, &mixed, n)? };
                 // (n ≤ 8 keeps the verify-row fused residual, bit-identical to decode)
-                let (mixed, inj) = if n > 8 && std::env::var("BESPOKE_PF_INJNORM").as_deref() != Ok("0") {
+                let pm = format!("{P}.layers.{l}.mlp_hyper_connection");
+                let h16 = self.hc16_rows(&pm, &mut hc_rows, Some((&out, inj.as_ref().unwrap())), n)?;
+                let (mixed, inj) = if let Some(r) = h16 {
+                    r
+                } else if n > 8 && std::env::var("BESPOKE_PF_INJNORM").as_deref() != Ok("0") {
                     self.inject_gated_rows(&mut hc_rows, None, &out, inj.as_ref().unwrap(), &format!("{P}.layers.{l}.mlp_hyper_connection"), n, true)?
                 } else {
                     self.inject_rows(&mut hc_rows, &out, inj.as_ref().unwrap(), n)?;
@@ -2477,6 +2591,24 @@ impl<'a> Engine<'a> {
                     let mut b = s.launch_builder(&pk.attn_bitmap);
                     b.arg(&sel).arg(&ssi).arg(&n_sel).arg(&mut bm).arg(&wi);
                     unsafe { b.launch(g2(t, 1, 256, 0))? };
+                }
+                if std::env::var("BESPOKE_PF_ATTN_STATS").is_ok() {
+                    // per-row selected keys vs the 4-token tile's union (the CQ kernel's key walk)
+                    let h = s.clone_dtoh(&bm)?;
+                    let (mut rows, mut uni) = (0u64, 0u64);
+                    for tile in 0..t.div_ceil(4) {
+                        for wd in 0..words {
+                            let mut u = 0u32;
+                            for qi in 0..4.min(t - tile * 4) {
+                                let v = h[(tile * 4 + qi) * words + wd];
+                                rows += v.count_ones() as u64;
+                                u |= v;
+                            }
+                            uni += u.count_ones() as u64;
+                        }
+                    }
+                    eprintln!("[attn stats] layer {l} p0 {p0} t {t}: {:.0} keys per row, {:.0} per 4-token union ({:.2}x a row)",
+                              rows as f64 / t as f64, uni as f64 / t.div_ceil(4) as f64, uni as f64 * 4.0 / rows as f64);
                 }
                 let ti = t as i32;
                 let mut b = s.launch_builder(pk.attn_tile_cq.as_ref().unwrap_or(k));

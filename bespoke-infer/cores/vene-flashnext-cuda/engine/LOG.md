@@ -2216,3 +2216,13 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
 - gg_f32_to_f16 for the hgemm4 inputs: 202 ms per pf32k (5,152 launches) — next: f16 from the producers.
 - Served (interleaved, 2 each, all three on vs off): pf8k 3,296-3,428 vs 3,405-3,437 ms; pf32k 14,040-14,193 vs
   14,482-14,642 ms; turn512 621-634 (noisy).
+
+## L-148 · G.S3 P1: HC read with f16 normalized rows (Strata's gr_write_norm_rs / gr_mix_r)
+- hc_norm16_rows: the hyper-connection norm (after the inject for the mlp half) writes per-row rsqrt scales and the
+  normalized rows as f16 instead of f32; dense_gemm3h (dense_gemm3 on f16 x) runs the down and inject projections on
+  them (dense_gemm3 rounded the f32 rows identically); hc_upmix2r recomputes the normalized values from hs · rs ·
+  (1 + w) in its epilogue (the norm's expression). Bit-identical (4-case prefill byte-equal; nsys: hc_norm16_rows /
+  dense_gemm3h / hc_upmix2r replace rmsnorm_1p_g / dense_gemm3 / hc_upmix2 in the mixer). Micro-batches of >= 256
+  rows. BESPOKE_PF_HC16=0: f32 rows.
+- Served (interleaved, 2 each): pf8k 3,254-3,404 vs 3,287-3,334 ms, pf32k 13,805-14,054 vs 13,913-14,179 ms
+  (noise-level); 42 MB less scratch per micro-batch (f32 normed rows).

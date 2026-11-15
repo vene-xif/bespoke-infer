@@ -363,6 +363,32 @@ __device__ float pf_bsum(float v)
 // hs += out · 2 sigmoid(inj / hc) and y = hs / rms · (1 + w) — the same values, sum order and reduction as the two
 // kernels (bit-identical). Grid T · hc, 1,024 threads. `src` (when non-null) is the pre-inject residual read instead of
 // hs (hs is then written fresh: the next layer's copy-in fused).
+// hc_norm16_rows (cuda L-148, Strata's gr_write_norm_rs): the hyper-connection norm writing the row's rsqrt scale and
+// the normalized row as f16 (what the down / inject GEMMs read; dense_gemm3 rounded the f32 rows the same way) instead
+// of f32 rows; hc_upmix2r recomputes the f32 value from hs · rs · (1 + w). With `out`: the inject first (as
+// hc_inject_norm_rows; `src`: residual read from there, hs written). Same reduction as rmsnorm_1p_g (bit-identical).
+extern "C" __global__ void __launch_bounds__(1024) hc_norm16_rows(float* __restrict__ hs, const float* __restrict__ src,
+    const float* __restrict__ out, const float* __restrict__ inj, int h, int hc, const void* __restrict__ w, int wtype,
+    float eps, float* __restrict__ rs, half* __restrict__ xn)
+{
+    const int g = blockIdx.x, t = g / hc, s = g % hc;
+    const float* xs = (src ? src : hs) + (size_t) g * h;
+    float* hw = hs + (size_t) g * h;
+    float ss = 0.f;
+    if (out)
+    {
+        const float sg = sigm(inj[t * hc + s] / hc);
+        for (int i = threadIdx.x; i < h; i += blockDim.x) { const float v = xs[i] + out[(size_t) t * h + i] * 2.f * sg; hw[i] = v; ss += v * v; }
+    }
+    else
+        for (int i = threadIdx.x; i < h; i += blockDim.x) { const float v = xs[i]; ss += v * v; }
+    ss = pf_bsum(ss);
+    const float r = rsqrtf(ss / h + eps);
+    if (threadIdx.x == 0) rs[g] = r;
+    const float* rd = out ? hw : xs;
+    for (int i = threadIdx.x; i < h; i += blockDim.x) xn[(size_t) g * h + i] = __float2half_rn(rd[i] * r * (1.f + ldw(w, wtype, (size_t) s * h + i)));
+}
+
 extern "C" __global__ void __launch_bounds__(1024) hc_inject_norm_rows(float* __restrict__ hs, const float* __restrict__ src,
     const float* __restrict__ out, const float* __restrict__ inj, int h, int hc, const void* __restrict__ w, int wtype,
     float eps, float* __restrict__ y)
