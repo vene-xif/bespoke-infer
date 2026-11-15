@@ -1,0 +1,41 @@
+#version 460
+// Sparse decode: per-page log-mass estimate for the 8 query heads of one kv head (JunkInfer attn_score, SEL=1 path).
+// est = scale (q . mu) + 0.5 scale^2 (q^2 . var) + log(count): the Gaussian log-moment of the page's key distribution.
+// Lane = page; the metadata is dim-major so the lanes read coalesced. Out: score[page][16] = 8 estimates, 8 bounds.
+// Grid (ceil(pages/64), nkv).
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(push_constant) uniform P {
+    F32 q; U32 mu; U32 vr; F32 cn; F32 score; int nkv; int n; int max_pages; float scale; float vk;
+} pc;
+const int G = 8;
+
+void main() {
+    int kh = int(gl_WorkGroupID.y), lane = int(gl_LocalInvocationID.x);
+    int p = int(gl_WorkGroupID.x) * 64 + lane;
+    if (p >= pc.max_pages) return;
+    int P_ = pc.max_pages;
+    int npages = (pc.n + 31) / 32;
+    float cnt = p < npages ? pc.cn.v[P_ + p] : 0.0;   // pages past the context hold uninitialised memory
+    // q[g] for the 8 query heads of this kv head; each lane loads the same 256 floats (wave-uniform).
+    int base = kh * G * 256;
+    float e0[G], e1[G], e2[G];
+    for (int g = 0; g < G; ++g) { e0[g] = 0.0; e1[g] = 0.0; e2[g] = 0.0; }
+    for (int d2 = 0; d2 < 128; ++d2) {
+        vec2 mv = vec2(unpackHalf2x16(pc.mu.v[d2 * P_ + p]));
+        vec2 vv = vec2(unpackHalf2x16(pc.vr.v[d2 * P_ + p]));
+        int da = 2 * d2, db = 2 * d2 + 1;
+        for (int g = 0; g < G; ++g) {
+            float qa = pc.q.v[base + g * 256 + da], qb = pc.q.v[base + g * 256 + db];
+            e0[g] += qa * mv.x + qb * mv.y;
+            e2[g] += qa * qa * vv.x + qb * qb * vv.y;
+            e1[g] += abs(qa) * mv.x + abs(qb) * mv.y;
+        }
+    }
+    int so = (kh * pc.max_pages + p) * 16;
+    for (int g = 0; g < G; ++g) {
+        float est = (cnt > 0.0 && p < npages) ? pc.scale * e0[g] + 0.5 * pc.scale * pc.scale * pc.vk * e2[g] + log(cnt) : -1e30;
+        pc.score.v[so + g] = est;
+        pc.score.v[so + 8 + g] = e0[g] + e1[g];   // radius bound (Quest), unused by the default ranking
+    }
+}

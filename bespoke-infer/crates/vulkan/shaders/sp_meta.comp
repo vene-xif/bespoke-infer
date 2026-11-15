@@ -1,0 +1,56 @@
+#version 460
+// Sparse decode: page statistics (JunkInfer attn_meta, ported to this engine's KV layout).
+// One page = 32 cells. Per (layer, kv head, page) this writes the mean K, the per-dim K variance and the mean V, all in
+// the basis the cache stores (our K is f16 post-RoPE, so no un-rotation is needed — llama.cpp's H_256 mixing does not
+// apply here). Layout, dim-major so the scoring pass reads lanes = pages coalesced:
+//   MU [128][P] uvec2 (f16 pairs) | VR [128][P] | VM [128][P] | CN [P] f32
+// Grid (npages, nkv); thread d = dim; threads < 128 pack the f16 pairs.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P {
+    U32 kc; U32 vc; F32 vs; U32 mu; U32 vr; U32 vm; F32 cn;
+    int nkv; int n; int max_pages; int base_page;
+} pc;
+shared float sk[256], sk2[256], sv[256];
+
+void main() {
+    int p = pc.base_page + int(gl_WorkGroupID.x), kh = int(gl_WorkGroupID.y), d = int(gl_LocalInvocationID.x);
+    if (p >= pc.max_pages) return;
+    int k0 = p * 32;
+    float ak = 0.0, ak2 = 0.0, av = 0.0, cnt = 0.0;
+    for (int i = 0; i < 32; ++i) {
+        int key = k0 + i;
+        if (key >= pc.n) break;
+        int src = (key * pc.nkv + kh) * 256 + d;      // element index of dim d
+        uint w = pc.kc.v[src >> 1];
+        float k = (src & 1) != 0 ? vec2(unpackHalf2x16(w)).y : vec2(unpackHalf2x16(w)).x;
+        float v = q8f(pc.vc.v[src >> 2], src & 3) * pc.vs.v[(key * pc.nkv + kh) * 8 + (d >> 5)];
+        ak += k;
+        ak2 += k * k;
+        av += v;
+        cnt += 1.0;
+    }
+    sk[d] = ak;
+    sk2[d] = ak2;
+    sv[d] = av;
+    barrier();
+    if (d < 128) {
+        int P_ = pc.max_pages;
+        float c0 = 0.0;
+        // both dims of this thread's pair share the page's cell count
+        float inv = 0.0;
+        {
+            int key = k0;
+            c0 = 0.0;
+            for (int i = 0; i < 32; ++i) { if (key + i < pc.n) c0 += 1.0; }
+            inv = c0 > 0.0 ? 1.0 / c0 : 0.0;
+        }
+        float m0 = sk[2 * d] * inv, m1 = sk[2 * d + 1] * inv;
+        float v0 = max(sk2[2 * d] * inv - m0 * m0, 0.0), v1 = max(sk2[2 * d + 1] * inv - m1 * m1, 0.0);
+        float y0 = sv[2 * d] * inv, y1 = sv[2 * d + 1] * inv;
+        pc.mu.v[d * P_ + p] = packHalf2x16(vec2(m0, m1));
+        pc.vr.v[d * P_ + p] = packHalf2x16(vec2(v0, v1));
+        pc.vm.v[d * P_ + p] = packHalf2x16(vec2(y0, y1));
+        if (d == 0) pc.cn.v[P_ + p] = c0;
+    }
+}

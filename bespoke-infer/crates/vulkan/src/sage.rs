@@ -27,6 +27,11 @@ struct Pipes {
     attn_merge: Pipe,
     rmsnorm: Pipe,
     argmax: Pipe,
+    sp_meta: Pipe,
+    sp_score: Pipe,
+    sp_topk: Pipe,
+    sp_partial: Pipe,
+    sp_tail: Pipe,
     route: Pipe,
     gu_out: Pipe,
     moe_out: Pipe,
@@ -75,7 +80,16 @@ struct Batch {
 
 enum Mixer {
     Gdn { inp: Batch, ab_w: Slice, conv_w: Slice, conv_state: Slice, s: Slice, a_log: Slice, dt_bias: Slice, norm_w: Slice, out: Batch },
-    Attn { qkv: Batch, qn: Slice, kn: Slice, kc: Slice, vc: Slice, vs: Slice, o: Batch },
+    Attn { qkv: Batch, qn: Slice, kn: Slice, kc: Slice, vc: Slice, vs: Slice, o: Batch, sp: Option<SpMeta> },
+}
+
+/// Sparse-attention page statistics for one layer (JunkInfer attn_meta layout, dim-major f16 pairs).
+struct SpMeta {
+    mu: Slice,
+    vr: Slice,
+    vm: Slice,
+    cn: Slice,
+    pages: usize,
 }
 
 struct Layer {
@@ -147,6 +161,14 @@ pub struct SageEngine<'a> {
     verify_out: Slice,
     /// VRAM slot holding the GDN state for speculation rewinds.
     sstate: Option<Slice>,
+    /// Sparse decode: per-page scores, the selection list, and the budget knobs (SAGE_SPARSE_* env).
+    sp_score: Slice,
+    sp_sel: Slice,
+    sp_on: bool,
+    sp_frac: f32,
+    sp_min: usize,
+    sp_sink: usize,
+    sp_recent: usize,
     mtp_in: Slice,
     mtp_y: Slice,
     mtp_qkv: Slice,
@@ -284,9 +306,14 @@ impl<'a> SageEngine<'a> {
             gdn: p("gdn", "gdn", 80)?,
             attn_prep: p("attn_prep", "attn_prep", 112)?,
             attn_partial: p("attn_partial", "attn_partial", 72)?,
-            attn_merge: p("attn_merge", "attn_merge", 48)?,
+            attn_merge: p("attn_merge", "attn_merge", 52)?,
             rmsnorm: p("rmsnorm", "rmsnorm", 40)?,
             argmax: p("argmax", "argmax", 20)?,
+            sp_meta: p("sp_meta", "sp_meta", 72)?,
+            sp_score: p("sp_score", "sp_score", 64)?,
+            sp_topk: p("sp_topk", "sp_topk", 40)?,
+            sp_partial: p("sp_partial", "sp_partial", 88)?,
+            sp_tail: p("sp_tail", "sp_tail", 96)?,
             route: p("route", "route", 56)?,
             gu_out: p("gu_out", "gu_out", 48)?,
             moe_out: p("moe_out", "moe_out", 64)?,
@@ -367,6 +394,7 @@ impl<'a> SageEngine<'a> {
                 (0..nl).map(|_| (0..ne).map(|e| e < per).collect()).collect()
             }
         };
+        let sparse_on = std::env::var("SAGE_SPARSE").map(|v| v != "0").unwrap_or(false);
         let mut layers = vec![];
         for l in spec.layers.clone() {
             let lp = format!("{P}.layers.{l}");
@@ -384,6 +412,18 @@ impl<'a> SageEngine<'a> {
                 let kc = dev.alloc(&vk, max_ctx * nkv * hd * 2)?;
                 let vc = dev.alloc(&vk, max_ctx * nkv * hd)?;
                 let vs = dev.alloc(&vk, max_ctx * nkv * (hd / 32) * 4)?;
+                let sp = if sparse_on {
+                    let pages = max_ctx.div_ceil(32);
+                    Some(SpMeta {
+                        mu: dev.alloc(&vk, 128 * pages * 4)?,
+                        vr: dev.alloc(&vk, 128 * pages * 4)?,
+                        vm: dev.alloc(&vk, 128 * pages * 4)?,
+                        cn: dev.alloc(&vk, pages * 4)?,
+                        pages,
+                    })
+                } else {
+                    None
+                };
                 Mixer::Attn {
                     qkv,
                     qn: f32_dev(&mut dev, &vk, &format!("{ap}.q_norm.weight"))?,
@@ -392,6 +432,7 @@ impl<'a> SageEngine<'a> {
                     vc,
                     vs,
                     o,
+                    sp,
                 }
             } else {
                 let gp = format!("{lp}.linear_attn");
@@ -501,6 +542,8 @@ impl<'a> SageEngine<'a> {
         let mtp_logits = rb.alloc(&vk, cfg.vocab_size * 4)?;
         let verify_logits = dev.alloc(&vk, 8 * cfg.vocab_size * 4)?;
         let verify_out = rb.alloc(&vk, 8 * 4)?;
+        let sp_score = dev.alloc(&vk, (nkv * max_ctx.div_ceil(32) * 16).max(16) * 4)?;
+        let sp_sel = dev.alloc(&vk, (nkv * (max_ctx.div_ceil(32) + 1)).max(8) * 4)?;
         let final_norm = f32_dev(&mut dev, &vk, &format!("{P}.norm.weight"))?;
         let embed = if spec.embed {
             let et = ck.tensor(&format!("{P}.embed_tokens.weight"))?;
@@ -522,7 +565,9 @@ impl<'a> SageEngine<'a> {
 
         let f = |dev: &mut Arena, n: usize| dev.alloc(&vk, n * 4);
         let ych = (2 * kd + vd).max(nh * 2 * hd);
-        let nch = max_ctx.div_ceil(64);
+        let sp_pages = max_ctx.div_ceil(32);
+        // Sparse decode keeps one partial per selected page (plus tail batches), which outgrows the dense 64-key chunks.
+        let nch = max_ctx.div_ceil(64).max(if sparse_on { sp_pages + sp_pages.div_ceil(256) } else { 0 });
         let e = Self {
             h: f(&mut dev, hid)?,
             xn: f(&mut dev, hid)?,
@@ -579,6 +624,13 @@ impl<'a> SageEngine<'a> {
             verify_logits,
             verify_out,
             sstate: None,
+            sp_score,
+            sp_sel,
+            sp_on: sparse_on,
+            sp_frac: std::env::var("SAGE_SP_FRAC").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0),
+            sp_min: std::env::var("SAGE_SP_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
+            sp_sink: std::env::var("SAGE_SP_SINK").ok().and_then(|v| v.parse().ok()).unwrap_or(1),
+            sp_recent: std::env::var("SAGE_SP_RECENT").ok().and_then(|v| v.parse().ok()).unwrap_or(4),
         };
         let mut e = e;
         e.load_experts()?;
@@ -892,7 +944,8 @@ impl<'a> SageEngine<'a> {
                     );
                     self.exl3("gemv_gdn_out", out, In { x: self.mix.addr, stride: vd, norm: None }, Out::Add { y: h, stride: hid });
                 }
-                Mixer::Attn { qkv, qn, kn, kc, vc, vs, o } => {
+                Mixer::Attn { qkv, qn, kn, kc, vc, vs, o, sp } => {
+                    let spv = sp.as_ref().map(|s| (s.mu.addr, s.vr.addr, s.vm.addr, s.cn.addr, s.pages));
                     let (qkv, o) = (*qkv, *o);
                     let (qn, kn, kc, vc) = (qn.addr, kn.addr, kc.addr, vc.addr);
                     let vs = vs.addr;
@@ -922,27 +975,31 @@ impl<'a> SageEngine<'a> {
                     );
                     let n = pos + 1;
                     let scale = 1.0 / (hd as f32).sqrt();
-                    self.rec.dispatch(
-                        &self.vk,
-                        &self.pipes.attn_partial,
-                        &Push::new()
-                            .ptr(self.q.addr)
-                            .ptr(kc)
-                            .ptr(vc)
-                            .ptr(vs)
-                            .ptr(self.pm.addr)
-                            .ptr(self.pl.addr)
-                            .ptr(self.pacc.addr)
-                            .i(nh as i32)
-                            .i(nkv as i32)
-                            .i(n as i32)
-                            .f(scale),
-                        (n.div_ceil(64) as u32, nkv as u32, 1),
-                    );
+                    let slots = spv.and_then(|t| self.sparse_attn(t, kc, vc, vs, n, nkv, nh, hd, scale));
+                    if slots.is_none() {
+                        self.rec.dispatch(
+                            &self.vk,
+                            &self.pipes.attn_partial,
+                            &Push::new()
+                                .ptr(self.q.addr)
+                                .ptr(kc)
+                                .ptr(vc)
+                                .ptr(vs)
+                                .ptr(self.pm.addr)
+                                .ptr(self.pl.addr)
+                                .ptr(self.pacc.addr)
+                                .i(nh as i32)
+                                .i(nkv as i32)
+                                .i(n as i32)
+                                .f(scale),
+                            (n.div_ceil(64) as u32, nkv as u32, 1),
+                        );
+                    }
                     self.rec.dispatch(
                         &self.vk,
                         &self.pipes.attn_merge,
-                        &Push::new().ptr(self.pm.addr).ptr(self.pl.addr).ptr(self.pacc.addr).ptr(self.gate.addr).ptr(self.mix.addr).i(n as i32),
+                        &Push::new().ptr(self.pm.addr).ptr(self.pl.addr).ptr(self.pacc.addr).ptr(self.gate.addr).ptr(self.mix.addr)
+                            .i(n as i32).i(slots.unwrap_or(n.div_ceil(64)) as i32),
                         (nh as u32, 1, 1),
                     );
                     self.exl3("gemv_attn_o", o, In { x: self.mix.addr, stride: nh * hd, norm: None }, Out::Add { y: h, stride: hid });
@@ -1083,7 +1140,8 @@ impl<'a> SageEngine<'a> {
             .ptr(self.q.addr).ptr(kc).ptr(vc).ptr(vs).ptr(self.pm.addr).ptr(self.pl.addr).ptr(self.pacc.addr)
             .i(nh as i32).i(nkv as i32).i(n as i32).f(scale), (n.div_ceil(64) as u32, nkv as u32, 1));
         self.rec.dispatch(&self.vk, &self.pipes.attn_merge, &Push::new()
-            .ptr(self.pm.addr).ptr(self.pl.addr).ptr(self.pacc.addr).ptr(self.gate.addr).ptr(self.mix.addr).i(n as i32),
+            .ptr(self.pm.addr).ptr(self.pl.addr).ptr(self.pacc.addr).ptr(self.gate.addr).ptr(self.mix.addr)
+            .i(n as i32).i(n.div_ceil(64) as i32),
             (nh as u32, 1, 1));
         self.exl3("gemv_mtp_o", o, In { x: self.mix.addr, stride: nh * hd, norm: None }, Out::Add { y, stride: hid });
         let _ = ych;
@@ -1108,6 +1166,57 @@ impl<'a> SageEngine<'a> {
     /// True when this stage carries an MTP head.
     pub fn has_mtp(&self) -> bool {
         self.mtp.is_some()
+    }
+
+    /// Sparse decode attention for one layer: refresh the page that just completed, score every page, select, run the
+    /// exact pass over the selected pages and add the mean-V tail for the rest. Returns the merge's partial count.
+    #[allow(clippy::too_many_arguments)]
+    fn sparse_attn(&mut self, sp: (u64, u64, u64, u64, usize), kc: u64, vc: u64, vs: u64,
+                   n: usize, nkv: usize, nh: usize, hd: usize, scale: f32) -> Option<usize> {
+        let _ = hd;
+        if !self.sp_on {
+            return None;
+        }
+        let (mu, vr, vm, cn, pages) = sp;
+        let npages = n.div_ceil(32).min(pages);
+        // The selection kernel keeps its page keys in static shared memory: 2048 pages = 64k keys.
+        if npages == 0 || npages > 2048 {
+            return None;
+        }
+        // 1. Statistics for the page this position just completed (one workgroup, 32 cells).
+        if n % 32 == 0 {
+            self.rec.dispatch(&self.vk, &self.pipes.sp_meta, &Push::new()
+                .ptr(kc).ptr(vc).ptr(vs).ptr(mu).ptr(vr).ptr(vm).ptr(cn)
+                .i(nkv as i32).i(n as i32).i(pages as i32).i((npages - 1) as i32), (1, nkv as u32, 1));
+        }
+        let forced = self.sp_sink + self.sp_recent;
+        let budget = ((npages as f32 * self.sp_frac) as usize).max(self.sp_min).min(pages);
+        let nsel = (budget + forced).min(npages);
+        // 2. Page log-mass estimate per query head.
+        self.rec.dispatch(&self.vk, &self.pipes.sp_score, &Push::new()
+            .ptr(self.q.addr).ptr(mu).ptr(vr).ptr(cn).ptr(self.sp_score.addr)
+            .i(nkv as i32).i(n as i32).i(pages as i32).f(scale).f(0.5),
+            (npages.div_ceil(64) as u32, nkv as u32, 1));
+        // 3. Selection: the budget's best pages plus the forced sink and recent pages.
+        self.rec.dispatch(&self.vk, &self.pipes.sp_topk, &Push::new()
+            .ptr(self.sp_score.addr).ptr(self.sp_sel.addr)
+            .i(nkv as i32).i(npages as i32).i(pages as i32).i(budget as i32)
+            .i(self.sp_sink as i32).i(self.sp_recent as i32), (nkv as u32, 1, 1));
+        // 4. Exact attention over the selected pages.
+        let nbatch = npages.div_ceil(256);
+        let nch = nsel + nbatch;
+        self.rec.dispatch(&self.vk, &self.pipes.sp_partial, &Push::new()
+            .ptr(self.q.addr).ptr(kc).ptr(vc).ptr(vs).ptr(self.pm.addr).ptr(self.pl.addr).ptr(self.pacc.addr)
+            .ptr(self.sp_sel.addr)
+            .i(nh as i32).i(nkv as i32).i(n as i32).i(nch as i32).i(pages as i32).f(scale),
+            (nsel as u32, nkv as u32, 1));
+        // 5. Mean-V tail over the dropped pages, one partial per 256-page batch.
+        self.rec.dispatch(&self.vk, &self.pipes.sp_tail, &Push::new()
+            .ptr(mu).ptr(vr).ptr(cn).ptr(self.sp_score.addr).ptr(self.sp_sel.addr).ptr(vm)
+            .ptr(self.pm.addr).ptr(self.pl.addr).ptr(self.pacc.addr)
+            .i(nkv as i32).i(n as i32).i(pages as i32).i(nch as i32).i(nsel as i32).i(nsel as i32),
+            (nbatch as u32, nkv as u32, 1));
+        Some(nch)
     }
 
     /// Consume `tokens` (T ≤ 8) on the prefill path and return each row's greedy token — one verify pass.
@@ -1242,6 +1351,38 @@ impl<'a> SageEngine<'a> {
         r?;
         self.tokens.extend_from_slice(toks);
         let _ = t_n;
+        let n = self.tokens.len();
+        self.sp_refresh_all(n)?;
+        Ok(())
+    }
+
+    /// (Re)build the sparse page statistics for every complete page up to `n` keys, for every attention layer.
+    fn sp_refresh_all(&mut self, n: usize) -> Result<()> {
+        if !self.sp_on {
+            return Ok(());
+        }
+        let nkv = self.cfg.num_key_value_heads;
+        let pages_max = self.max_ctx.div_ceil(32);
+        let npages = (n / 32).min(pages_max);
+        if npages == 0 {
+            return Ok(());
+        }
+        let specs: Vec<(u64, u64, u64, u64, u64, u64, u64)> = self
+            .layers
+            .iter()
+            .filter_map(|l| match &l.mixer {
+                Mixer::Attn { kc, vc, vs, sp: Some(s), .. } => {
+                    Some((kc.addr, vc.addr, vs.addr, s.mu.addr, s.vr.addr, s.vm.addr, s.cn.addr))
+                }
+                _ => None,
+            })
+            .collect();
+        for (kc, vc, vs, mu, vr, vm, cn) in specs {
+            self.rec.dispatch(&self.vk, &self.pipes.sp_meta, &Push::new()
+                .ptr(kc).ptr(vc).ptr(vs).ptr(mu).ptr(vr).ptr(vm).ptr(cn)
+                .i(nkv as i32).i(n as i32).i(pages_max as i32).i(0),
+                (npages as u32, nkv as u32, 1));
+        }
         Ok(())
     }
 
@@ -1465,7 +1606,7 @@ impl<'a> SageEngine<'a> {
                         rec.dispatch(v, &pp.p_gemm, &Push::new().ptr(out.desc).ptr(w1).ptr(pf.xr.addr).ptr(pf.yraw.addr).i(vd as i32).i(hid as i32), (hid.div_ceil(64) as u32, nw1 as u32, 1));
                         rec.dispatch(v, &pp.p_rot_out, &Push::new().ptr(out.desc).ptr(m1).ptr(pf.yraw.addr).ptr(pf.h.addr).i(hid as i32).i(hid as i32).i(1), ((hid / 128) as u32, n1 as u32, 1));
                     }
-                    Mixer::Attn { qkv, qn, kn, kc, vc, vs, o } => {
+                    Mixer::Attn { qkv, qn, kn, kc, vc, vs, o, .. } => {
                         let (qkv, o) = (*qkv, *o);
                         let (qn, kn, kc, vc) = (qn.addr, kn.addr, kc.addr, vc.addr);
                         let vs = vs.addr;

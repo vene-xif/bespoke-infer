@@ -1,0 +1,79 @@
+#version 460
+// Sparse decode: page selection for one kv head (JunkInfer attn_topk, ported). Keeps the `budget` best pages by
+// max-over-heads estimated log mass, plus the forced sink and recent pages, with a 4-pass 8-bit radix select on an
+// order-preserving float key. The list comes out in page order (deterministic): sel[0] = count, sel[1 + i] = page.
+// Grid (nkv).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P {
+    F32 score; U32 sel; int nkv; int n; int max_pages; int budget; int sink; int recent;
+} pc;
+shared uint hist[256];
+shared uint keys[2056u];
+shared uint sh_prefix, sh_remain;
+shared uint scan_a[256], scan_b[256];
+
+uint key_of(uint p, uint n, uint sink, uint recent, uint so) {
+    if (p < sink || p + recent >= n) return 0xFFFFFFFFu;   // forced, never competes
+    float sv = -3.4e38;
+    for (int g = 0; g < 8; ++g) sv = max(sv, pc.score.v[(so + p) * 16u + uint(g)]);
+    uint u = floatBitsToUint(sv);
+    uint k = (u & 0x80000000u) != 0u ? ~u : (u | 0x80000000u);   // order-preserving
+    return min(k, 0xFFFFFFFEu);
+}
+
+void main() {
+    int kh = int(gl_WorkGroupID.x), t = int(gl_LocalInvocationID.x);
+    uint n = uint(pc.n), sink = uint(pc.sink), recent = uint(pc.recent);
+    if (n == 0u || n > 2048u) { if (t == 0) pc.sel.v[kh * (pc.max_pages + 1)] = 0u; return; }
+    uint so = uint(kh) * uint(pc.max_pages);
+    uint ob = uint(kh) * uint(pc.max_pages + 1);
+    uint forced = min(sink, n) + min(recent, n - min(sink, n));
+    uint k = min(n, uint(pc.budget) + forced);
+    uint per = (n + 255u) / 256u, p0 = uint(t) * per, p1 = min(n, p0 + per);
+    for (uint p = p0 + t; p < n; p += 256u) keys[p] = key_of(p, n, sink, recent, so);
+    barrier();
+    if (t == 0) { sh_prefix = 0u; sh_remain = k; }
+    uint mask_ = 0u;
+    barrier();
+    for (int sh = 24; sh >= 0; sh -= 8) {
+        hist[t] = 0u;
+        barrier();
+        uint pre = sh_prefix;
+        for (uint p = p0; p < p1; ++p) {
+            uint ky = keys[p];
+            if ((ky & mask_) == pre) atomicAdd(hist[(ky >> uint(sh)) & 255u], 1u);
+        }
+        barrier();
+        uint rem = sh_remain;
+        scan_a[t] = hist[t];
+        barrier();
+        for (uint o = 1u; o < 256u; o <<= 1) { uint v = uint(t) + o < 256u ? scan_a[uint(t) + o] : 0u; barrier(); scan_a[t] += v; barrier(); }
+        uint above = uint(t) < 255u ? scan_a[uint(t) + 1u] : 0u;
+        if (scan_a[t] >= rem && above < rem) {
+            sh_remain = rem - above;
+            sh_prefix = pre | (uint(t) << uint(sh));
+        }
+        mask_ |= 255u << uint(sh);
+        barrier();
+    }
+    uint T = sh_prefix, eq_take = sh_remain;
+    uint n_gt = 0u, n_eq = 0u;
+    for (uint p = p0; p < p1; ++p) { uint ky = keys[p]; n_gt += uint(ky > T); n_eq += uint(ky == T); }
+    scan_a[t] = n_eq;
+    barrier();
+    for (uint o = 1u; o < 256u; o <<= 1) { uint v = uint(t) >= o ? scan_a[uint(t) - o] : 0u; barrier(); scan_a[t] += v; barrier(); }
+    uint eq_before = scan_a[t] - n_eq;
+    uint eq_mine = eq_before >= eq_take ? 0u : min(n_eq, eq_take - eq_before);
+    scan_b[t] = n_gt + eq_mine;
+    barrier();
+    for (uint o = 1u; o < 256u; o <<= 1) { uint v = uint(t) >= o ? scan_b[uint(t) - o] : 0u; barrier(); scan_b[t] += v; barrier(); }
+    uint w = scan_b[t] - (n_gt + eq_mine), e_used = 0u;
+    for (uint p = p0; p < p1; ++p) {
+        uint ky = keys[p];
+        bool take = ky > T;
+        if (ky == T && e_used < eq_mine) { take = true; ++e_used; }
+        if (take) pc.sel.v[ob + 1u + w++] = p;
+    }
+    if (t == 255) pc.sel.v[ob] = scan_b[255];
+}
