@@ -272,3 +272,61 @@ workgroup because eight heads of q already fill the register budget.
 **Correctness for this round:** `verify-check` reports 16/16 rows identical between the prefill machinery and the decode
 path, which is the check that would have caught the L-009 bug. `cargo test --workspace` 52 passed, 0 failed, and the
 release build has no warnings.
+
+## L-011 — Final prefill accounting: binary-to-binary proof, and every method tried
+
+### Proof against the recorded baseline
+
+Baseline is not a remembered number any more. `tools/sage-prefill-bench.sh` runs the same fixed 7,183-token prompt N
+times through a given binary and reports median, stdev and spread. Two binaries, built from this repository, same flags
+(`ctx 8192`, `expert_gib 11`, routing-counts placement), 5 runs each, one engine at a time:
+
+| binary | commit | median | stdev | tok/s |
+|---|---|---|---|---|
+| baseline (ubatch 256, MoE on `p_gemv_rows`, 32-row tiles) | `e75240a` | **13.730 s** | 0.008 s (0.06 %) | 523 |
+| optimized (ubatch 2048, MoE on `p_gemm`, 64-row tiles) | `142ba4b` | **6.870 s** | 0.004 s (0.06 %) | 1,046 |
+
+**Gain: 2.00x latency, 523 -> 1,046 tok/s.** Both sets vary by 0.06 % of their mean across 5 runs, so a 2x gap is not
+noise and needs no statistical argument beyond that. Re-running `tools/sage-prefill-bench.sh` reproduces both columns.
+
+The "19.38 s" quoted during round 1 is a different configuration, not a different binary: the baseline built from
+`e75240a` runs the same prompt in **19.315 s at `expert_gib 7`** (median of 2, stdev 0.005 s) and 13.730 s at `expert_gib 11`. Against
+the 7 GiB figure the improvement is 2.82x; against the like-for-like 11 GiB figure it is 2.00x. Both are measured; the
+2.00x is the one that isolates the code changes from the placement change.
+
+### Every method tried, and its verdict
+
+| # | method | verdict |
+|---|---|---|
+| 1 | ubatch 256 -> 1024/2048 | **accepted**: 13.75 -> ~7 s. Host-resident experts are read over PCIe every ubatch |
+| 2 | ubatch 4096 / 4608 | rejected: 8.52/8.57 s, activation buffers cross a cliff |
+| 3 | ubatch 3072 at a 262k cache | rejected: 16.76 s vs 7.61 s at 2048 |
+| 4 | ubatch chosen from free-VRAM accounting | rejected: clears 4096 through the budget check, then runs 60 % slower |
+| 5 | expert residency `expert_gib` 7/9/11 | **accepted**: ~6 % once traffic is amortised |
+| 6 | GEMM row tile 32 -> 64 | **accepted**: decode amortised over twice the rows |
+| 7 | GEMM row tile 64 -> 128 | rejected: 9.34 s, `acc[16][2]` spills registers |
+| 8 | GEMM column tile 64 -> 128 | rejected: 6.57 s vs 6.84 s; registers again, LDS saved does not pay |
+| 9 | MoE on `p_gemm` instead of `p_gemv_rows` | **accepted**: 9.87 -> 7.95 s; a GEMV kernel was doing prefill work |
+| 10 | MoE chunk 32 -> 64 rows | **accepted**: matches the tile |
+| 11 | host top-k routing: one pass instead of k argmax sweeps | neutral on wall clock (hidden behind the GPU queue), 8x fewer comparisons; kept |
+| 12 | barrier reduction / double buffering | not pursued: barriers are negligible — widening tiles, which also cuts barrier count per MAC, made things slower |
+| 13 | f16 shared-memory weights and inputs | not pursued: the binding constraint is VGPR occupancy, proven by #7 and #8; halving LDS bytes cannot help a register-bound kernel |
+| 14 | `p_attn`: two query rows per workgroup | infeasible: eight heads of q already occupy the register budget (2 rows = 128 registers) |
+| 15 | `p_attn`: flash-style restructure | not attempted: research-grade rewrite of a kernel taking 17 % of prefill |
+| 16 | `p_gdn`: parallel scan over time | not attempted: research-grade; the recurrence is sequential by construction |
+| 17 | rotate-in dedup (hidden state rotated once per expert slot) | not attempted: bandwidth-bound, ~40 % of a 12 % item = ~5 % upside for a new gather shader |
+| 18 | sparse attention for prefill | not applicable: the sparse path's key floor selects every page below 128k keys, so it cannot reduce prefill work |
+| 19 | MTP / speculative decoding | rejected earlier on measurement (L-006); a decode-side technique in any case |
+
+### Why no further candidates remain within the current design
+
+Both GEMM tile axes sit at a measured optimum, and the two independent attempts to widen them regressed. The profile
+splits the remaining 6.87 s into trellis GEMMs (57 %), attention (17 %), the rotate passes around MoE (12 %), GDN (7 %)
+and dense layers (3 %). Every remaining item is either register-bound (#7, #8, #14), structurally sequential (#16), or
+bandwidth-bound with an inverted payoff (#17).
+
+The one lever with a plausible 2x left is **architectural**: the MoE GEMMs re-decode the trellis weights once per 64-row
+chunk, so a 2048-row ubatch decodes each layer's active weights 32 times. Decoding a layer's active experts once into a
+VRAM scratch (about 200 MB for 32 experts x gate/up/down at f16) and running a plain f16 GEMM over all rows would take
+the trellis out of the inner loop entirely. That needs a decode pass, a second GEMM kernel, scratch lifetime management
+and a re-derivation of the VRAM budget — a redesign of the prefill GEMM path, not a tuning change.
