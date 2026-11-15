@@ -1852,7 +1852,10 @@ impl<'a> Engine<'a> {
         if tinfo {
             eprintln!("[prefill pass {t}] pool: {pool_n} allocated + {} borrowed cache slots", borrowed.len());
         }
-        for l in 0..crate::flashnext::debug_layers(c.num_hidden_layers) {
+        // The previous layer's MoE output while its inject into hs waits for this layer's first norm (cuda L-149).
+        let mut pend: Option<CudaSlice<f32>> = None;
+        let n_layers = crate::flashnext::debug_layers(c.num_hidden_layers);
+        for l in 0..n_layers {
             { let mut wc = self.pf_wcache.borrow_mut(); wc.0.clear(); wc.1 = 0; }
             let attn = c.layer_types[l] == "full_attention";
             if pool_total > 0 {
@@ -1900,10 +1903,22 @@ impl<'a> Engine<'a> {
                     self.ple_rows_dev(l, &mut hc_rows, &eu, n)?;
                 }
                 let pa = format!("{P}.layers.{l}.attn_hyper_connection");
-                let (mixed, inj) = match self.hc16_rows(&pa, &mut hc_rows, None, n)? {
+                // the previous layer's pending inject for these rows (its MoE output, its mlp inject logits in inj_all)
+                let pin = pend.as_ref().map(|po| {
+                    use cudarc::driver::DevicePtr;
+                    (HsAlias::new(&s, po.device_ptr(&s).0 + (i * h * 4) as u64, n * h),
+                     HsAlias::new(&s, inj_all.device_ptr(&s).0 + (i * hc * 4) as u64, n * hc))
+                });
+                let (mixed, inj) = match self.hc16_rows(&pa, &mut hc_rows, pin.as_ref().map(|(o, j)| (&**o, &**j)), n)? {
                     Some(r) => r,
-                    None => self.gated_residual_rows(&pa, &hc_rows, n, true)?,
+                    None => {
+                        if let Some((o, j)) = pin.as_ref() {
+                            self.inject_rows(&mut hc_rows, o, j, n)?;
+                        }
+                        self.gated_residual_rows(&pa, &hc_rows, n, true)?
+                    }
                 };
+                drop(pin);
                 let out = if attn { self.attn_rows(l, &mixed, n, p0 + i, false)? } else { self.gdn_rows(l, &mixed, n)? };
                 // (n ≤ 8 keeps the verify-row fused residual, bit-identical to decode)
                 let pm = format!("{P}.layers.{l}.mlp_hyper_connection");
@@ -1935,7 +1950,15 @@ impl<'a> Engine<'a> {
             }
             let out = self.moe_rows(l, &mixed_all, t)?;
             self.pf_pool = None;
-            self.inject_rows(&mut hs, &out, &inj_all, t)?;
+            // The inject into hs runs inside the next layer's first norm per micro-batch (cuda L-149: one pass over hs
+            // less per layer) unless the next layer starts with a PLE block or this is the last layer.
+            // BESPOKE_PF_INJ_NEXT=0: here.
+            if l + 1 < n_layers && !c.ple_layer_ids.contains(&(l + 2)) && std::env::var("BESPOKE_PF_INJ_NEXT").as_deref() != Ok("0") {
+                pend = Some(out);
+            } else {
+                self.inject_rows(&mut hs, &out, &inj_all, t)?;
+                pend = None;
+            }
             if tm {
                 s.synchronize()?;
                 t_moe += tm0.elapsed().as_secs_f64();

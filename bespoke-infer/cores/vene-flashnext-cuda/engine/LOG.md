@@ -2226,3 +2226,16 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   rows. BESPOKE_PF_HC16=0: f32 rows.
 - Served (interleaved, 2 each): pf8k 3,254-3,404 vs 3,287-3,334 ms, pf32k 13,805-14,054 vs 13,913-14,179 ms
   (noise-level); 42 MB less scratch per micro-batch (f32 normed rows).
+
+## L-149 · G.S3 P1: post-MoE inject folded into the next layer's first norm; chunk size and micro-batch probes
+- The MoE output's inject into hs (hc_inject_rows over all rows, 0.21 s per pf32k) now runs inside the next layer's
+  attention-HC norm per micro-batch (hc_norm16_rows with out / inj; the inject_rows fallback when HC16 does not apply);
+  the layer before a PLE layer and the last layer inject as before. Bit-identical. Served (interleaved, 2 each):
+  pf8k 3,279-3,381 vs 3,304-3,322 ms, pf32k 13,944-14,120 vs 13,848-14,078 (noise-level). BESPOKE_PF_INJ_NEXT=0: old.
+- Probes (not kept): MoE chunks of 16,384 rows (BESPOKE_PF_GROUP_ROWS) byte-identical but slower (pf8k 3,462 vs 3,264
+  ms), 32,768 OOM; mixer micro-batch 2,048 (BESPOKE_UBATCH) OOMs in the PLE block within the 1.5 GB serving margin even
+  with a 1.8 GB pool reserve. gg_combine_tok4l still 517 ms per pf32k: the cost is each chunk re-reading / re-writing
+  the touched tokens' output rows (~20 chunks per layer at 16k), not the token count (Strata combines once per layer).
+- Decode (bundle config, sim/ds.sh): Strata's profile preload (BESPOKE_CACHE_PROFILE=sim/strata-profile.txt) 13.37 vs
+  12.94 ms per token mean of 6 (no gain); stage stats on the bundle: hits ~850, misses 120-190 per round (82-87 %
+  unique), 55-100 staged. sim/gs.sh defaults to Strata's GSQ IQ3_S on shell-vene.toml (not this bundle).
