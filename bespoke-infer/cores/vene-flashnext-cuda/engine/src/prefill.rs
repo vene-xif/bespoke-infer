@@ -1146,7 +1146,11 @@ impl<'a> Engine<'a> {
                 }
                 let last = i + t == tokens.len();
                 if let Some(h) = warming.take() {
+                    let tj = std::time::Instant::now();
                     let _ = h.join();
+                    if std::env::var("BESPOKE_PF_TIME").is_ok() {
+                        eprintln!("[prefill] warm join {:.1} ms", tj.elapsed().as_secs_f64() * 1e3);
+                    }
                 }
                 if warm_on && !last {
                     // Started by prefill_pass once this pass's own rows are gathered (no contention with them).
@@ -1738,7 +1742,11 @@ impl<'a> Engine<'a> {
                 prm[8 * r + 7] = tok as i32;
             }
             let prm_d = s.clone_htod(&prm)?;
+            let ta = std::time::Instant::now();
             let hs = tmp::<f32>(&s, t * row)?;
+            if tinfo {
+                eprintln!("[prefill pass {t}] hs alloc {:.1} ms ({} MiB)", ta.elapsed().as_secs_f64() * 1e3, (t * row * 4) >> 20);
+            }
             self.gg_emb_into(&s, prm_d.device_ptr(&s).0, hs.device_ptr(&s).0, t, hc)?;
             hs
         } else {
@@ -3145,6 +3153,10 @@ impl Engine<'_> {
             b.arg(&logits).arg(&n).arg(&k).arg(&mut idx).arg(&mut wts);
             unsafe { b.launch(g2(t, 1, 512, 0))? };
         }
+        // The shared expert (independent of the routing) is queued before the routing's host round trip, so the GPU
+        // computes it while the host plans the chunks (cuda L-158: ~1.5 ms of idle GPU per layer at 16k rows); still
+        // added last. BESPOKE_PF_SHARED_EARLY=0: at the end.
+        let shared_pre = if std::env::var("BESPOKE_PF_SHARED_EARLY").as_deref() != Ok("0") { Some(self.shared_rows(&p, x, t)?) } else { None };
         let idx_h = s.clone_dtoh(&idx)?;
         let mut by_e: Vec<Vec<(i32, i32)>> = vec![vec![]; ne];
         for (i, &e) in idx_h.iter().enumerate() {
@@ -3512,7 +3524,10 @@ impl Engine<'_> {
         let tail = s.record_event(None)?;
         self.copy.wait(&tail)?;
         drop(pool);
-        let (ysh, glg) = self.shared_rows(&p, x, t)?;
+        let (ysh, glg) = match shared_pre {
+            Some(v) => v,
+            None => self.shared_rows(&p, x, t)?,
+        };
         {
             let ti = t as i32;
             let mut b = s.launch_builder(&pk.add_shared);

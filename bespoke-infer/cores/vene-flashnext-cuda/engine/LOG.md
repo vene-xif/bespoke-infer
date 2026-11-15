@@ -2338,3 +2338,17 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
 - Probes: Strata-like CPU share (BESPOKE_GQ_CPU=8, BESPOKE_CPU_FRAC 0.65 / 0.75): +20 % per token (the GPU waits for
   the CPU); draft confidence cut BESPOKE_SPEC_PMIN 0.7 / 0.8 / 0.85: 12.25 / 12.30 / 12.17 ms per token (fewer drafts,
   higher acceptance, same per-token cost).
+
+## L-158 · G.S4: step-by-step prefill map vs Strata (pf32k); shared expert before the routing round trip
+- tools/catpf.py (pf32k, ours prof/bespoke-pf32k5 warm-ish, Strata prof/strata-ud-pf): window 13,436 vs 11,743 ms;
+  idle 1,366 vs 709 · dense f16 GEMM incl. f32→f16 2,512 vs ~1,890 (Strata: cuBLAS / cutlass f16 256x128_32x3) · HC
+  ~2,050 vs ~1,850 (its bf16 HC GEMMs counted) · GDN 868 vs 697 · routing 109 vs 10 · attention 1,454 vs 1,474 (parity
+  since L-154) · experts 4,716 vs 4,844 (ours faster).
+- Idle, by cause: n-gram gather waits 646 ms (323 per 16k pass; each fresh engine start pins ~60 GB and our 77 GB
+  lossless table drops out of the page cache — Strata's 28.8 GB IQ4_NL table stays resident; 256 reads in flight is
+  the NVMe ceiling) · MoE host planning 142 ms (route → plan with an idle GPU, 1.5 ms per layer at 16k) · pass start
+  ~66 ms per pass (host side: hs alloc 0.6 ms, warm join 0 — the GPU-side gap is the stream-ordered pool mapping fresh
+  memory after a trim) · ~170 ms of small per-chunk / micro-batch host gaps.
+- moe_rows_gg: the shared expert is queued before the routing's host round trip (it does not need the routing; added
+  last as before): byte-identical (4-case prefill). BESPOKE_PF_SHARED_EARLY=0: at the end. BESPOKE_PF_TIME prints the
+  pass hs allocation and the warm-thread join.
