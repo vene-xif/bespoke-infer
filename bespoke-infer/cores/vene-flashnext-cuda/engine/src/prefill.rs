@@ -401,7 +401,8 @@ impl<'a> Engine<'a> {
         let mut y = tmp::<f32>(&s, t * out)?;
         let (ti, oi, ii) = (t as i32, out as i32, inp as i32);
         // G.S3 P1: f16 weights over many rows → gg_hgemm (x to f16 in 1,024-row chunks; per-row results independent of t).
-        if w.wtype == 0 && t >= 256 && inp % 32 == 0 && std::env::var("BESPOKE_PF_HGEMM").as_deref() != Ok("0") {
+        // (only wide outputs: the checkpoint's narrow matrices — HC down 320, router 512 — fill the GPU only with split-K)
+        if w.wtype == 0 && t >= 256 && out >= 2048 && inp % 32 == 0 && std::env::var("BESPOKE_PF_HGEMM").as_deref() != Ok("0") {
             if let Some(k) = self.gg_k.as_ref() {
                 const TC: usize = 1024;
                 let mut xh = tmp::<u16>(&s, TC.min(t) * inp)?;
