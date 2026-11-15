@@ -212,3 +212,63 @@ amortised, the bottleneck moves to the GEMM.
 
 Note that the MoE gate/up tag is misleading in the profile: while the old gemv path ran, its time was still reported as
 `p_moe_gemm_gu`. Read the tags as "the MoE GEMM dispatch", not as the pipeline that actually executed.
+
+## L-009 — The row-tile/chunk coupling bug, and why the harness missed it
+
+The host builds `p_gemm` work items of `mr` rows; the shader computes rows `rg*RPT .. +RPT-1` of its `GEMM_ROWS` tile.
+When `mr > GEMM_ROWS` the tail of every chunk is **never written**, and nothing reports it.
+
+- **Symptom:** prefill measured *faster* — 5.80 s against 6.87 s for the same prompt — because it was doing half the
+  arithmetic. A silent wrong answer that looks like an optimization is the worst failure mode available here.
+- **Why the harness missed it:** `forward` steps the decode path and never dispatches `p_gemm`, so the KL comparison
+  against the pre-optimization dump stayed at 0.000000 while prefill was broken. A KL of zero proved the decode path was
+  untouched and nothing else. `verify-check` is the gate that matters: it runs the prefill machinery and compares its
+  rows against the decode path.
+- **Rule:** `mr` must never exceed `GEMM_ROWS`. The knob is clamped, and both work-list builders (`chunks` for the
+  attention/GDN projections, `chunks8` for MoE) now read the same `mr`, because a mismatch in either one reintroduces
+  the bug.
+- **Corollary for measurement:** a prefill number is only meaningful when paired with a correctness check on the same
+  configuration. Speed alone cannot distinguish "faster" from "skipped half the work".
+
+## L-010 — Prefill optimization round 2: rejections, one real default, and the ceiling
+
+Round 1 reached 6.84 s for the 7,183-token model card. Round 2 tried to go further and mostly proved where the
+ceiling is. Every number below is a single change against the same prompt, one engine at a time.
+
+Accepted:
+
+| change | effect |
+|---|---|
+| ubatch default 256 → 2048 **in code** | round 1 measured this as an env knob; it is now what the engine does |
+| MoE chunk 32 → 64 rows for both builders | the attention/GDN and MoE work lists now share one `mr` |
+| host top-k routing: one pass, not k argmax sweeps | 8x fewer comparisons per token; no wall-clock change (the work was hidden behind the GPU queue) |
+
+Rejected on measurement:
+
+| attempt | result | why |
+|---|---|---|
+| 128-row GEMM tile | 9.34 s | `acc[16][2]` spills registers, occupancy collapses |
+| 128-column GEMM tile | 6.57 s / 6.34 s vs 6.84 / 6.66 | wider tile costs more than the LDS savings |
+| ubatch 4096 / 4608 | 8.52 s / 8.57 s | activation buffers cross a cliff |
+| ubatch 3072 at a 262k cache | 16.76 s vs 7.61 s at 2048 | same cliff, different point |
+| adaptive ubatch from free-VRAM accounting | picks 4096 at 8k/11 GiB → 8.52 s | the accounting does not predict the cliff |
+
+The cliff is real and reproducible but its position does not follow from the arithmetic: 4096 fits the budget check at
+8k with 11 GiB of experts and still runs 60 % slower, while at 7 GiB of experts it is the fastest option measured. A
+fixed 2048 is the only size that behaved well in every configuration tested.
+
+Both tile axes are now at a measured optimum, and the reason is register pressure rather than shared-memory bandwidth.
+That kills the obvious next moves (wider tiles, f16 shared storage) because they all trade registers for LDS at a point
+where registers are already the binding constraint.
+
+**What is left, and what it costs.** The MoE gate/up and down GEMMs re-decode the trellis weights once per 64-row chunk,
+so a 2048-row ubatch decodes each layer's active weights 32 times. Decoding a layer's active expert weights once into a
+VRAM scratch and running a plain f16 GEMM over all rows would remove the trellis from the inner loop entirely. That is
+the one remaining lever with a plausible 2x on the 33 % of prefill the MoE GEMMs take, and it needs a new scratch buffer,
+a decode pass and a second GEMM kernel — a redesign, not a tweak. The other costs are structural: `p_gdn` is a
+sequential scan (one workgroup per value head, state in registers), and `p_attn` cannot hold two query rows per
+workgroup because eight heads of q already fill the register budget.
+
+**Correctness for this round:** `verify-check` reports 16/16 rows identical between the prefill machinery and the decode
+path, which is the check that would have caught the L-009 bug. `cargo test --workspace` 52 passed, 0 failed, and the
+release build has no warnings.

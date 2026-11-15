@@ -145,6 +145,8 @@ pub struct SageEngine<'a> {
     /// Per-(layer, expert) use counts that ordered the placement (empty: index order).
     counts: Vec<Vec<f64>>,
     pf: Option<PrefillBufs>,
+    /// Micro-batch size chosen once at first prefill (see `ubatch`).
+    pf_u: Option<usize>,
     /// BF16 embedding table in host memory (GTT), gathered on the GPU; token ids for the gather.
     embed: Slice,
     ids: Slice,
@@ -614,6 +616,7 @@ impl<'a> SageEngine<'a> {
             resident,
             counts: counts.clone().unwrap_or_default(),
             pf: None,
+            pf_u: None,
             embed,
             ids,
             snaps: vec![],
@@ -1342,7 +1345,7 @@ impl<'a> SageEngine<'a> {
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
         ensure!(!tokens.is_empty(), "empty prefill");
         ensure!(self.tokens.len() + tokens.len() <= self.max_ctx, "context full ({})", self.max_ctx);
-        let u = Self::ubatch();
+        let u = self.ubatch_of();
         let mut out = vec![];
         for chunk in tokens.chunks(u) {
             out = self.prefill_stage(chunk, None)?;
@@ -1350,15 +1353,82 @@ impl<'a> SageEngine<'a> {
         Ok(out)
     }
 
-    /// Micro-batch size of the batched prefill (`BESPOKE_UBATCH`, default 256).
-    pub fn ubatch() -> usize {
-        std::env::var("BESPOKE_UBATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(256).min(4096)
+    /// Bytes of prefill activation buffers for micro-batch `u`. Mirrors `pf_bufs`; the `slots = u * (k + 1)` terms
+    /// dominate, so this grows roughly linearly with `u`.
+    fn pf_bytes(c: &Config, u: usize) -> u64 {
+        let (hid, k, inter) = (c.hidden_size, c.num_experts_per_tok, c.moe_intermediate_size);
+        let slots = u * (k + 1);
+        let (kd, vd) = (c.linear_num_key_heads * 128, c.linear_num_value_heads * 128);
+        let (nh, hd) = (c.num_attention_heads, c.head_dim);
+        let ych = (2 * kd + vd).max(nh * 2 * hd);
+        let rot = (hd as f64 * c.rope_parameters.partial_rotary_factor) as usize;
+        let e = |n: usize| n as u64 * 4;
+        e(u * hid)
+            + e((2 * slots * hid).max(u * vd.max(nh * hd)).max(3 * u * hid))
+            + e((3 * u * ych).max(2 * slots * inter).max(slots * hid))
+            + e(3 * u * ych)
+            + e(u * (2 * kd + vd))
+            + e(u * 2 * c.linear_num_value_heads)
+            + e(u * vd.max(nh * hd))
+            + e(u * nh * hd)
+            + e(u * nh * hd)
+            + e(u * rot)
+            + e(u * (c.num_experts + 1))
+            + e(slots * inter)
+            + e(slots * hid)
+            + e(slots)
+            + e(slots)
+            + (64 * u.max(64) * 16) as u64
+            + (((3 * slots / 8 + 4 * (c.num_experts + 1) + 16 * u / 32 + 64) * 16) as u64)
+    }
+
+    /// Prefill micro-batch rows, chosen from the VRAM actually free at load time.
+    ///
+    /// Bigger is better up to a point: host-resident experts are read over PCIe on every ubatch, so 2048 amortises that
+    /// traffic 8x better than 256 did (19.38 s -> 10.94 s on a 7,183-token model card). Past the point where the
+    /// activation buffers stop fitting, the driver silently pages them to system memory and prefill collapses: 3072 at
+    /// a 262k cache costs 16.76 s against 7.00 s at 2048, and 4096 at 8k costs 8.52 s against 5.29 s at 3584.
+    ///
+    /// The shape of the cliff does not follow the VRAM arithmetic, so the default is the fixed 2048 measured safe in
+    /// every configuration tried (8k and 262k, 7-11 GiB of experts). Selecting the size from free VRAM was implemented
+    /// and rejected: at 8k with 11 GiB of experts it clears 4096 through the budget check and then runs at 8.52 s
+    /// against 5.29 s, so the accounting is not a reliable predictor. 3584 is 9 % faster at short context and remains
+    /// available through BESPOKE_UBATCH for anyone who has measured their own configuration.
+    /// Cached micro-batch size. It must be computed once: allocating the buffers changes the free-VRAM reading, so
+    /// recomputing after `pf_bufs` would return a smaller value than the chunk already handed in.
+    fn ubatch_of(&mut self) -> usize {
+        if let Some(u) = self.pf_u {
+            return u;
+        }
+        let u = Self::ubatch(&self.vk, &self.cfg);
+        self.pf_u = Some(u);
+        u
+    }
+
+    pub fn ubatch(vk: &Vk, c: &Config) -> usize {
+        const RESERVE: u64 = 384 << 20;
+        let cands = std::env::var("BESPOKE_UBATCH")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(|v| vec![v.min(8192)])
+            .unwrap_or_else(|| vec![2048]);
+        let _ = (vk, c);
+        let free = match vk.device_heap_usage() {
+            Some((used, budget)) => budget.saturating_sub(used),
+            None => return *cands.first().unwrap_or(&2048),
+        };
+        for &u in &cands {
+            if Self::pf_bytes(c, u) + RESERVE <= free {
+                return u;
+            }
+        }
+        *cands.last().unwrap_or(&256)
     }
 
     /// One prefill micro-batch of this stage (`toks.len() <= ubatch()`): input = embeddings (first stage) or the
     /// previous stage's hidden rows; output = logits after the last token (last stage) or the hidden rows.
     pub fn prefill_stage(&mut self, toks: &[u32], hidden: Option<&[f32]>) -> Result<Vec<f32>> {
-        let u = Self::ubatch();
+        let u = self.ubatch_of();
         ensure!(!toks.is_empty() && toks.len() <= u, "prefill chunk of {} (ubatch {u})", toks.len());
         ensure!(self.tokens.len() + toks.len() <= self.max_ctx, "context full ({})", self.max_ctx);
         self.pf_bufs(u)?;
@@ -1478,15 +1548,16 @@ impl<'a> SageEngine<'a> {
                     (pf.works.addr + (off * 16) as u64, works.len() - off)
                 }};
             }
-            // Chunks of 64 rows for (desc, row0, n) — matches p_gemm's 64-row workgroup tile.
-            let chunks = |desc: i32, row0: usize, n: usize| -> Vec<[i32; 4]> {
-                (0..n.div_ceil(64)).map(|i| [desc, (row0 + i * 64) as i32, (n - i * 64).min(64) as i32, 0]).collect()
-            };
             // MoE GEMM kernel: the LDS-tiled GEMM by default; BESPOKE_PF_MOE=gemv restores the old 8-row gemv path.
             // Measured on the 7,183-token model card: gemv 9.87 s, gemm 7.95 s prefill, so the gemv path is now opt-in.
             let moe_rows = std::env::var("BESPOKE_PF_MOE").map(|v| v == "gemv").unwrap_or(false);
-            // `p_gemm`'s workgroup tile is GEMM_ROWS (64) rows; a larger chunk would silently drop rows, so clamp.
+            // Rows per work item. This MUST NOT exceed GEMM_ROWS in p_gemm.comp: the shader computes rows
+            // rg*RPT .. +RPT-1 of its tile, so a bigger chunk leaves the tail of every chunk silently unwritten —
+            // which costs nothing visibly and halves the measured prefill time. Both builders use it for that reason.
             let mr = if moe_rows { 8 } else { std::env::var("BESPOKE_PF_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(64).min(64) };
+            let chunks = |desc: i32, row0: usize, n: usize| -> Vec<[i32; 4]> {
+                (0..n.div_ceil(mr)).map(|i| [desc, (row0 + i * mr) as i32, (n - i * mr).min(mr) as i32, 0]).collect()
+            };
             let chunks8 = |desc: i32, row0: usize, n: usize| -> Vec<[i32; 4]> {
                 (0..n.div_ceil(mr)).map(|i| [desc, (row0 + i * mr) as i32, (n - i * mr).min(mr) as i32, 0]).collect()
             };
@@ -1503,20 +1574,24 @@ impl<'a> SageEngine<'a> {
                     .map(|t| {
                         let row = &lg[t * (ne + 1)..(t + 1) * (ne + 1)];
                         let mx = row[..ne].iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-                        let mut ex: Vec<f32> = row[..ne].iter().map(|v| (v - mx).exp()).collect();
+                        let ex: Vec<f32> = row[..ne].iter().map(|v| (v - mx).exp()).collect();
                         let z: f32 = ex.iter().sum();
-                        let mut sel = Vec::with_capacity(k);
-                        for _ in 0..k {
-                            let (mut bi, mut bv) = (0usize, -1f32);
-                            for (e, &v) in ex.iter().enumerate() {
-                                if v > bv {
-                                    bv = v;
-                                    bi = e;
-                                }
+                        // Top-k in one pass. Selecting k experts by k repeated argmax passes costs k*ne comparisons per
+                        // token; maintaining a descending list of at most k costs ne plus a few moves, and gives the
+                        // same answer — including the rule that ties go to the lower expert id, because an equal value
+                        // is inserted after the ones already held.
+                        let mut sel: Vec<(usize, f32)> = Vec::with_capacity(k);
+                        for (e, &v) in ex.iter().enumerate() {
+                            if sel.len() == k && v <= sel[k - 1].1 {
+                                continue;
                             }
-                            sel.push((bi, bv / z));
-                            ex[bi] = -2.0;
+                            let at = sel.iter().position(|&(_, s)| s < v).unwrap_or(sel.len());
+                            sel.insert(at, (e, v));
+                            if sel.len() > k {
+                                sel.pop();
+                            }
                         }
+                        let sel: Vec<(usize, f32)> = sel.into_iter().map(|(e, v)| (e, v / z)).collect();
                         let tot: f32 = sel.iter().map(|x| x.1).sum();
                         (sel.into_iter().map(|(e, p)| (e, p / tot)).collect(), 1.0 / (1.0 + (-row[ne]).exp()))
                     })
@@ -1879,7 +1954,8 @@ impl<'a> SagePipeline<'a> {
 
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
         let mut out = vec![];
-        for chunk in tokens.chunks(SageEngine::ubatch()) {
+        let u = self.stages[0].ubatch_of();
+        for chunk in tokens.chunks(u) {
             let mut x = self.stages[0].prefill_stage(chunk, None)?;
             for s in &mut self.stages[1..] {
                 x = s.prefill_stage(chunk, Some(&x))?;
