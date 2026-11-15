@@ -112,6 +112,12 @@ ran sparse attention in that process. That difference is then amplified by discr
 which is why 90 of 129 rows differ while top-1 stays intact. JunkInfer's 0.0001 is dense-vs-dense through the *same*
 code path, so it does not measure this chunking effect at all.
 
+Throughput on the same 4,104-token case, one run each: dense 96.3 s (43 rows/s), full-budget sparse 98.8 s (42),
+half-budget-with-floor sparse 98.9 s (41). Sparse is **2-3 % slower** here, which is the correct result and not a
+regression: with the 64k key floor the sparse path selects every page, so it does the same attention work as dense plus
+the scoring and selection passes, and buys nothing. The speed only appears above 128k keys, where the read actually
+shrinks — unmeasured for the reason above.
+
 The 4,104-token mean of 0.0601 is misleading on its own: 63 of 64 blocks sit between 0.0003 and 0.005, and one block
 (rows 3968-4032, max 1.66) contributes almost the whole mean. That is the signature of a single expert-routing decision
 flipping, not of cumulative drift — the block after it recovers to 0.0003. Report the distribution, not the mean.
