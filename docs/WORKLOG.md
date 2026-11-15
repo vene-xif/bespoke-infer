@@ -1541,3 +1541,9 @@ Entry template:
   strata bespoke`; analysis `sim/gen_prof.py REP POINTS.json dec8k`). BESPOKE_STAGE_BLOCKS default 16 → 4.
 - Measured: served 81.5 / 76.5 t/s (dec8k / dec32k), exact. Per-round budget table in cuda L-134.
 
+## G.S · CPU tier handoff and format · 2026-11-15
+- Done: gq_cpu_gather system-scope polling; CPU kernels on int8-per-32 activations; forward_matches_reference test;
+  BESPOKE_CPU_CHECK=1 (worker re-runs each job alone, debug). sim/g1kl.sh takes EXTRA.
+- Measured: 21-case KL cap 0 0.1322 / cap 2 0.1372; served cap 0 81.1 / 76.1, cap 1 74.5 / 75.6, cap 2 78.4 / 73.9.
+  Tier stays off (cuda L-135).
+

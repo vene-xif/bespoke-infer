@@ -152,6 +152,7 @@ preload.
 **G.S1 (cuda L-131): served 74.8 t/s at 8k, 70 at 32k** — the oversized IQ4_XS layer (47) keeps its downs static in
 VRAM, slots 2.54 → 2.07 MiB (6,242 → 8,200; Strata 8,270); KL identical; BESPOKE_GG_DN_STATIC=0 reverts. gs.sh EXTRA
 now reaches the core's env. Next: G.S2 CPU tier, profile preload, then the dense Q6_K cost.
+**cuda L-135: CPU tier handoff fixed (gather polled stale mapped memory, ~100 µs per layer) but the tier still loses served (host DRAM shared with DMA staging; KL +0.005 at cap 2) — off.**
 **cuda L-134: served 81.5 / 76.5 t/s** (staging copy on 4 blocks per expert; per-round budget vs Strata in L-134:
 expert kernels, gq_quant count and speed, moe_stage volume are the gaps). `sim/gen_prof.py` reads prof_points captures.
 **cuda L-133: Strata runs the same unsloth quant at 94.8 / 96.4 t/s (dec8k / dec32k)** — the real target. Ours 77.7 / 72.9

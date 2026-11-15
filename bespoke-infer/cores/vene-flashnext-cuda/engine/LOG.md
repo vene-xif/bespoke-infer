@@ -1999,3 +1999,17 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   ~100 blocks parked on PCIe latency) shares the SMs. BESPOKE_STAGE_BLOCKS (default now 4): served dec8k 77.7 → 81.5
   t/s, dec32k 72.9 → 76.5 (2 blocks: 80.7 / 76.7; 8: 79.1 / 73.9). Exact (same bytes copied).
 
+## L-135 · G.S: CPU tier handoff fixed, GPU activation format; still a loss in served (stays off)
+- gq_cpu_gather polled the done flag with volatile loads of mapped host memory: ~100 µs per layer (4.8 ms per round)
+  even with instant CPU answers (BESPOKE_CPU_FAKE=1 trace). Now ld.acquire.sys polling, job table read once into shared
+  memory, outputs by ld.relaxed.sys: the fake-tier round drops 32.5 → 28.5 ms (busy 24.3; no tier 30.6).
+- CPU kernels now take the GPU's activation format (int8 per 32 values): float accumulation per sub-block of
+  (dpbusd × int scale); Q2_0 in natural layout (pshufb replication + per-position field select). Test
+  forward_matches_reference (3 jobs, 3 rows, 4 type pairs) vs an f32 reference: ~1 % relative error, like the GPU's
+  int8 path. Cold expert 95 µs (per-256 version 89).
+- Quality: 21-case KL cap 0 0.1322, cap 2 0.1372 (macro 0.1188 / 0.1227). The 3-case gk set is dominated by tail
+  positions and moves ±0.02 under any numeric perturbation — use the 21-case set for CPU-tier verdicts.
+- Served (seeded): cap 0 81.1 / 76.1 t/s (dec8k / dec32k), cap 1 74.5 / 75.6 (169 µs per one-expert post vs 95 µs
+  isolated: DMA staging competes for host DRAM), cap 2 78.4 / 73.9; acceptance 0.70-0.72 with the tier vs 0.76.
+  Off by default. Reopen if: host DRAM contention drops (fewer staged misses) or acceptance with the tier matches.
+
