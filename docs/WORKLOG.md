@@ -1605,3 +1605,7 @@ Entry template:
 - Done: compact per-chunk combine, hs alias in the mixer micro-batches, GDN qkv + z in one launch (cuda L-147).
 - Measured: served pf8k 3.30-3.43 s (2,240-2,330 tok/s), pf32k 14.04-14.19 s (2,295-2,320), turn512 ~620-630.
   Strata 2,593 / 660 / 2,758. VENE was swapping (7.5 GB) and compacting memory during part of the session (drift).
+
+## G.S4 P2 · int8 prefill attention · 2026-11-15
+- Done: owner goal +10 % over Strata on prefill and decode (WORKPLAN G.S4); attn_q8 on the q8 records (cuda L-154).
+- Measured: pf32k ~13.2 s (~2,470 tok/s), KL +0.0025 on 4k cases (q8 rounding of the pass's own keys).

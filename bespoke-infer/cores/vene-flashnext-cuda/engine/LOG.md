@@ -2282,3 +2282,19 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
 - Prefill attention: a per-token kernel like Strata's prompt_attn_i8v3 pays off with int8 K / V only — with f16 K / V it
   reads ~2× the bytes per token of our 4-token union walk (Strata reads 1 MB per token and KV head in int8; our union
   ~0.97 MB in f16). Tied to the prefill KV format.
+
+## L-154 · G.S4 P2: int8 prefill attention on the q8 KV records (Strata's prompt_attn_i8v3 method)
+- The KV store is q8 (records: 512 int8 codes + 8 fp16 scales per 64 values per cell); prefill attention used to
+  dequantize the prefix into an f16 staging copy and attend the pass's own rows in f16 before publishing them.
+  attn_prep_rows already writes the pass's records into the record staging, so attn_q8 reads records only: a
+  128-thread block per (row, KV head) over the row's own selection (no 4-token union), warp w = dims 64w.. = one scale
+  group, scores as f16 mma on the exact codes × the group's K scale summed over warps, online softmax by rows, p.v with
+  the V scale folded into p, per-warp cp.async K / V slices (K(c+1) during softmax / p.v, V(c+1) during scores).
+  145 registers, 32 KB smem, 3 blocks per SM. Sparse rows (beyond the selection budget) only; the dense rows keep the
+  f16 tile kernel. BESPOKE_PF_ATTN_Q8=0: the f16 tile kernel.
+- KL (4 cases, gpu-forward with BESPOKE_KV_RESIDENT=1024 so the q8 store is used): 0.149291 → 0.151767 — all of it in
+  the 4k cases (code 0.2329 → 0.2355, natural 0.0602 → 0.0629): the pass's own keys are now attended as q8, as decode
+  and every later pass see them (a prefix beyond the first pass was q8 in both arms). NB: gpu-forward streams (and so
+  uses q8 at all) only when max context > BESPOKE_KV_RESIDENT.
+- Served (interleaved, 2 each): pf32k 13,142-13,246 vs 13,467-13,725 ms (~−3 %); pf8k 3,260-3,406 vs 3,222-3,261
+  (neutral; most of an 8k prompt is under the budget); turn512 unchanged within noise.
