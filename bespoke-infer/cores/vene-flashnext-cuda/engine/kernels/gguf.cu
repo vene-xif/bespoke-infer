@@ -1070,6 +1070,89 @@ template <int T, int MQ> __device__ void gq_moe_dn_t(const int* __restrict__ hq,
     else gq_moe_dn_body<T, 8, MQ, 0>(hq, hd, uq, un, addr, down_off, row_bytes, K, N, yd, rec_u, phase);
 }
 
+// G.S (Strata's native_gu_swiglu design): gate / up, SwiGLU and the int8 quantization of h in one launch. 512 threads
+// = 32 row groups of 16 lanes = 32 consecutive hidden columns of one unique expert: exactly one 32-value quantization
+// block of each of its rows q, so the block quantizes h itself (gq_quant's arithmetic) and writes hq [q][N/4] /
+// hd [q][N/32] for the down kernel — no f32 h round trip, no separate quantize launch per phase.
+template <int T, int MQ> __device__ void gq_moe_guq_body(const int* __restrict__ xq, const float* __restrict__ xd, const int* __restrict__ uq,
+                                                         const int* __restrict__ un, const unsigned long long* __restrict__ addr, int nr,
+                                                         long gate_bytes, long row_bytes, int K, int N, int* __restrict__ hq,
+                                                         float* __restrict__ hd, const int* __restrict__ rec_u, int phase)
+{
+    constexpr int L = 16, KK = 2560;
+    const int u = blockIdx.y;
+    const int cnt = un[u];
+    if (cnt == 0 || rec_u[u] == -2) return;
+    if (phase != 2 && ((rec_u[u] >= 0) != (phase == 1))) return;
+    __shared__ unsigned long long tab[GqTab<T>::words];
+    __shared__ float sh[MQ][32];
+    gq_tab_load<T>(tab);
+    __syncthreads();
+    const int g = threadIdx.x / L, sl = threadIdx.x % L;
+    const int n = blockIdx.x * 32 + g;
+    const unsigned char* base = (const unsigned char*) addr[u];
+    const unsigned char* grow = base + (size_t) n * row_bytes;
+    const unsigned char* urow = grow + gate_bytes;
+    int qs[MQ];
+#pragma unroll
+    for (int j = 0; j < MQ; ++j) qs[j] = j < cnt ? uq[u * GQ_MAXQ + j] / nr : 0;
+    float gs[MQ] = {0.f}, us[MQ] = {0.f};
+    constexpr int NI = KK / 32 / L;
+#pragma unroll
+    for (int it = 0; it < NI; ++it)
+    {
+        const int sb = sl + it * L;
+        int wg[8], wu[8];
+        float g0, g1, u0, u1;
+        wunit32m<T>(grow, sb, wg, g0, g1, tab);
+        wunit32m<T>(urow, sb, wu, u0, u1, tab);
+#pragma unroll
+        for (int j = 0; j < MQ; ++j)
+        {
+            if (j >= cnt) break;
+            const int* xr = xq + (size_t) qs[j] * (KK / 4) + 8 * sb;
+            const float dx = xd[(size_t) qs[j] * (KK / 32) + sb];
+            dot32(wg, xr, g0, g1, dx, gs[j]);
+            dot32(wu, xr, u0, u1, dx, us[j]);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < MQ; ++j)
+    {
+        if (j >= cnt) break;
+        const float a = group_sum<L>(gs[j]), b = group_sum<L>(us[j]);
+        if (sl == 0) sh[j][g] = a / (1.f + __expf(-a)) * b;
+    }
+    __syncthreads();
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    if (warp < cnt && warp < MQ)
+    {
+        const float v = sh[warp][lane];
+        float m = fabsf(v);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, o));
+        const float d = m / 127.f;
+        const int q = d > 0.f ? __float2int_rn(v / d) : 0;
+        unsigned w = (unsigned) (q & 0xff) << (8 * (lane & 3));
+        w |= __shfl_xor_sync(0xffffffff, w, 1);
+        w |= __shfl_xor_sync(0xffffffff, w, 2);
+        const size_t row = (size_t) uq[u * GQ_MAXQ + warp];
+        if ((lane & 3) == 0) hq[row * (N / 4) + blockIdx.x * 8 + lane / 4] = (int) w;
+        if (lane == 0) hd[row * (N / 32) + blockIdx.x] = d;
+    }
+}
+#define GQ_GUQ_KERNEL(NAME, T, MQ)                                                                                                  \
+    extern "C" __global__ void __launch_bounds__(512) gq_moe_guq_##NAME##_##MQ(const int* xq, const float* xd, const int* uq,     \
+                                                const int* un, const unsigned long long* addr, int nr, long gate_bytes,         \
+                                                long row_bytes, int K, int N, int* hq, float* hd, const int* rec_u, int phase)  \
+    { gq_moe_guq_body<T, MQ>(xq, xd, uq, un, addr, nr, gate_bytes, row_bytes, K, N, hq, hd, rec_u, phase); }
+#define GQ_GUQ_KERNELS(NAME, T) GQ_GUQ_KERNEL(NAME, T, 1) GQ_GUQ_KERNEL(NAME, T, 2) GQ_GUQ_KERNEL(NAME, T, 4) GQ_GUQ_KERNEL(NAME, T, 8)
+GQ_GUQ_KERNELS(iq2_s, GT_IQ2_S)
+GQ_GUQ_KERNELS(iq3_xxs, GT_IQ3_XXS)
+GQ_GUQ_KERNELS(iq4_xs, GT_IQ4_XS)
+GQ_GUQ_KERNELS(iq4_nl, GT_IQ4_NL)
+GQ_GUQ_KERNELS(q2_0, GT_Q2_0)
+
 #define GQ_MOE_KERNELS_MQ(NAME, T, MQ)                                                                                            \
     extern "C" __global__ void __launch_bounds__(256) gq_moe_gu_##NAME##_##MQ(const int* xq, const float* xd, const int* uq,     \
                                                 const int* un, const unsigned long long* addr, int nr, long gate_bytes,         \

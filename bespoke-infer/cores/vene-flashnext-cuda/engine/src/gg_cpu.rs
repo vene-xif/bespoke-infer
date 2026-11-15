@@ -48,6 +48,14 @@ pub(crate) fn cpu_cap() -> i32 {
 impl GgCpu {
     pub(crate) fn start(s: &Arc<cudarc::driver::CudaStream>, store: &ExpertStore, cfg: &Config) -> Result<GgCpu> {
         ensure!(bespoke_cpu::has_avx2() && bespoke_cpu::has_vnni(), "GGUF CPU tier needs AVX2 + AVX-VNNI");
+        // BESPOKE_HOST_CPUS=0,1 (Strata's host-core pinning): the engine's own threads (this one and those it starts
+        // later) stay off the pool workers' cores, so no worker is preempted mid-barrier.
+        if let Ok(v) = std::env::var("BESPOKE_HOST_CPUS") {
+            let cpus: Vec<usize> = v.split(',').filter_map(|c| c.trim().parse().ok()).collect();
+            if !cpus.is_empty() {
+                bespoke_cpu::pin_current_thread_set(&cpus);
+            }
+        }
         let (h, inter, ne, nr) = (cfg.hidden_size, cfg.moe_intermediate_size, cfg.num_experts, cfg.num_experts_per_tok);
         let words = 1024 + 8 * h + 8 * nr * h + 1024;
         let mut p: *mut std::ffi::c_void = std::ptr::null_mut();
@@ -78,6 +86,7 @@ impl GgCpu {
                 let stats = std::env::var("BESPOKE_CPU_STATS").is_ok();
                 let fake = std::env::var("BESPOKE_CPU_FAKE").as_deref() == Ok("1");
                 let check = std::env::var("BESPOKE_CPU_CHECK").as_deref() == Ok("1");
+                let fake_us: u64 = std::env::var("BESPOKE_CPU_FAKE_US").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
                 let (mut posts, mut nexp, mut busy) = (0u64, 0u64, 0f64);
                 let mut last = 0i32;
                 while !stop.load(Ordering::Relaxed) {
@@ -112,6 +121,12 @@ impl GgCpu {
                         // BESPOKE_CPU_FAKE=1: timing experiment only — answer without computing (outputs stale).
                         if !fake {
                             bespoke_cpu::gguf::forward(&pool, &jobs, &x, h, inter, (host.add(1024) as *mut f32).add(8 * h));
+                        } else if fake_us > 0 {
+                            // BESPOKE_CPU_FAKE_US: the fake answer arrives after this many µs per expert (break-even study)
+                            let until = t0 + std::time::Duration::from_micros(fake_us * jobs.len() as u64);
+                            while std::time::Instant::now() < until {
+                                std::hint::spin_loop();
+                            }
                         }
                         // BESPOKE_CPU_CHECK=1 (debug): each job again on its own; report differences from the batched run.
                         if check && jobs.len() > 1 {

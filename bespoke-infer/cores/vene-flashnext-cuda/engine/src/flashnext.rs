@@ -6397,6 +6397,19 @@ impl<'a> Engine<'a> {
         };
         let mut hbuf = tmp::<f32>(&s, nq * inter)?;
         let (nri, hi, ii) = (nr as i32, h as i32, inter as i32);
+        // Fused gate / up + SwiGLU + quantize (Strata's native_gu_swiglu design; BESPOKE_GQ_FUSE=0: separate kernels).
+        let fuse = h == 2560 && inter % 32 == 0 && std::env::var("BESPOKE_GQ_FUSE").as_deref() != Ok("0")
+            && self.gg_k.as_ref().unwrap().gq_guq.contains_key(&(gl.ty_gu, crate::gguf::gq_mq(t)));
+        let mut hq_f = tmp::<i32>(&s, if fuse { nq * inter / 4 } else { 1 })?;
+        let mut hd_f = tmp::<f32>(&s, if fuse { nq * inter / 32 } else { 1 })?;
+        let guq = |this: &Self, hq: &mut CudaSlice<i32>, hd: &mut CudaSlice<f32>, phase: i32| -> Result<()> {
+            let k = this.gg_k.as_ref().unwrap();
+            let (gb, rb) = (gl.gate_bytes as i64, gl.gu_row_bytes as i64);
+            let mut b = s.launch_builder(&k.gq_guq[&(gl.ty_gu, crate::gguf::gq_mq(t))]);
+            b.arg(&xq).arg(&xd).arg(&uq).arg(&un).arg(&addr).arg(&nri).arg(&gb).arg(&rb).arg(&hi).arg(&ii).arg(hq).arg(hd).arg(&rec_u).arg(&phase);
+            unsafe { b.launch(LaunchConfig { grid_dim: ((inter / 32) as u32, nq as u32, 1), block_dim: (512, 1, 1), shared_mem_bytes: 0 })? };
+            Ok(())
+        };
         let gu = |this: &Self, hbuf: &mut CudaSlice<f32>, phase: i32| -> Result<()> {
             let k = this.gg_k.as_ref().unwrap();
             let (gb, rb) = (gl.gate_bytes as i64, gl.gu_row_bytes as i64);
@@ -6406,18 +6419,30 @@ impl<'a> Engine<'a> {
             Ok(())
         };
         let mut yd = tmp::<f32>(&s, nq * h)?;
-        let dn = |this: &Self, hbuf: &CudaSlice<f32>, yd: &mut CudaSlice<f32>, phase: i32| -> Result<()> {
-            let (hq, hd) = this.gq_quantize(hbuf, inter, nq)?;
+        let dn = |this: &Self, hbuf: &CudaSlice<f32>, fq: Option<(&CudaSlice<i32>, &CudaSlice<f32>)>, yd: &mut CudaSlice<f32>, phase: i32| -> Result<()> {
+            let qd;
+            let (hq, hd) = match fq {
+                Some(p) => p,
+                None => {
+                    qd = this.gq_quantize(hbuf, inter, nq)?;
+                    (&qd.0, &qd.1)
+                }
+            };
             let k = this.gg_k.as_ref().unwrap();
             let (doff, rb) = (if dn_addr.is_some() { 0 } else { (2 * gl.gate_bytes) as i64 }, gl.dn_row_bytes as i64);
             let mut b = s.launch_builder(&k.gq_dn[&(gl.ty_dn, crate::gguf::gq_mq(t))]);
-            b.arg(&hq).arg(&hd).arg(&uq).arg(&un).arg(dn_addr.as_ref().unwrap_or(&addr)).arg(&doff).arg(&rb).arg(&ii).arg(&hi).arg(yd).arg(&rec_u).arg(&phase);
+            b.arg(hq).arg(hd).arg(&uq).arg(&un).arg(dn_addr.as_ref().unwrap_or(&addr)).arg(&doff).arg(&rb).arg(&ii).arg(&hi).arg(yd).arg(&rec_u).arg(&phase);
             unsafe { b.launch(LaunchConfig { grid_dim: (h.div_ceil(crate::gguf::gq_rows_per_block(inter)) as u32, nq as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })? };
             Ok(())
         };
         // Phase 0 (experts not being staged): gate / up and their down projection both run inside the copy's window.
-        gu(self, &mut hbuf, if overlap { 0 } else { 2 })?;
-        dn(self, &hbuf, &mut yd, if overlap { 0 } else { 2 })?;
+        if fuse {
+            guq(self, &mut hq_f, &mut hd_f, if overlap { 0 } else { 2 })?;
+            dn(self, &hbuf, Some((&hq_f, &hd_f)), &mut yd, if overlap { 0 } else { 2 })?;
+        } else {
+            gu(self, &mut hbuf, if overlap { 0 } else { 2 })?;
+            dn(self, &hbuf, None, &mut yd, if overlap { 0 } else { 2 })?;
+        }
         let sh = format!("{p}.shared_expert");
         let mut gu2 = self.lins(&[format!("{sh}.gate_proj"), format!("{sh}.up_proj")], x, t)?;
         let (u1, g1) = (gu2.pop().unwrap(), gu2.pop().unwrap());
@@ -6433,8 +6458,13 @@ impl<'a> Engine<'a> {
         let sg = self.gemv_t(&format!("{p}.shared_expert_gate.weight"), x, t)?;
         if let Some(ev) = copied {
             s.wait(&ev)?;
-            gu(self, &mut hbuf, 1)?;
-            dn(self, &hbuf, &mut yd, 1)?;
+            if fuse {
+                guq(self, &mut hq_f, &mut hd_f, 1)?;
+                dn(self, &hbuf, Some((&hq_f, &hd_f)), &mut yd, 1)?;
+            } else {
+                gu(self, &mut hbuf, 1)?;
+                dn(self, &hbuf, None, &mut yd, 1)?;
+            }
         }
         if cpu_cap > 0 {
             let c = self.gg_cpu.as_ref().unwrap();

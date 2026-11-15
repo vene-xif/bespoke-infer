@@ -105,6 +105,8 @@ pub struct GgKernels {
     pub gq_quant: CudaFunction,
     /// (type, row capacity 1 / 2 / 4 / 8) → kernel.
     pub gq_gu: HashMap<(GgmlType, usize), CudaFunction>,
+    /// Fused gate / up + SwiGLU + int8 quantization of h (512 threads, K = 2,560), by (type, row capacity).
+    pub gq_guq: HashMap<(GgmlType, usize), CudaFunction>,
     pub gq_dn: HashMap<(GgmlType, usize), CudaFunction>,
     pub gq_uniq: CudaFunction,
     pub gq_plan: CudaFunction,
@@ -133,6 +135,7 @@ impl GgKernels {
             gq: HashMap::new(),
             gq_quant: m.load_function("gq_quant")?,
             gq_gu: HashMap::new(),
+            gq_guq: HashMap::new(),
             gq_dn: HashMap::new(),
             gq_uniq: m.load_function("gq_uniq")?,
             gq_plan: m.load_function("gq_plan")?,
@@ -146,6 +149,9 @@ impl GgKernels {
             for mq in [1usize, 2, 4, 8] {
                 k.gq_gu.insert((t, mq), m.load_function(&format!("gq_moe_gu_{}_{mq}", suffix(t)?))?);
                 k.gq_dn.insert((t, mq), m.load_function(&format!("gq_moe_dn_{}_{mq}", suffix(t)?))?);
+                if matches!(t, GgmlType::IQ2_S | GgmlType::IQ3_XXS | GgmlType::IQ4_XS | GgmlType::IQ4_NL | GgmlType::Q2_0) {
+                    k.gq_guq.insert((t, mq), m.load_function(&format!("gq_moe_guq_{}_{mq}", suffix(t)?))?);
+                }
             }
         }
         for t in TYPES {
