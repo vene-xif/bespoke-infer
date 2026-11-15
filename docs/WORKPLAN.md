@@ -601,6 +601,10 @@ reference, not a code base (bespoke-infer CLAUDE.md: from-scratch engine).
     per round and ms per token.
   - [x] G.S2 (cuda L-132: kernel 230 → 89 µs per cold expert = DRAM limit; in the engine still slower and KL +0.007 → stays off) CPU tier ≤ 100 µs per expert (cold, in the engine): per-256 activation scales with integer
     accumulation, one pool barrier, prefetch; then served A/B with BESPOKE_GQ_CPU 1 / 2.
+  - [ ] G.S3 (owner 2026-11-15: work until parity, decode AND prefill; copy Strata's design for a bottleneck)
+    - [ ] P1 Prefill: measure pf8k / pf32k / turn512 vs Strata (2,642 tok/s at 8k on the same quant); copy Strata's
+      prefill design (its CPU share for prompt chunks, chunking, grouped expert GEMMs) where it is the bottleneck.
+    - [ ] D1 Decode: CPU tier to ~60 µs per expert in the engine; expert kernels beside the staging copy; small kernels.
 - [ ] G.7 Then: copy Strata's GGUF-side methods directly (its MMVQ-style expert GEMV, its draft layer), GGUF MTP.
 
 ## Phase 3: quant kit (reusable tool) and tiers
