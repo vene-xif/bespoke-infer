@@ -120,6 +120,7 @@ pub struct GgKernels {
     /// G.S3 P1: f16 tensor-core GEMM (prefill dense projections) and the f32 → f16 conversion of its input.
     pub hgemm: CudaFunction,
     pub to_f16: CudaFunction,
+    pub hgemm_f: CudaFunction,
     pub gq_dn: HashMap<(GgmlType, usize), CudaFunction>,
     pub gq_uniq: CudaFunction,
     pub gq_plan: CudaFunction,
@@ -164,6 +165,11 @@ impl GgKernels {
                 f
             },
             to_f16: m.load_function("gg_f32_to_f16")?,
+            hgemm_f: {
+                let f = m.load_function("gg_hgemm2f")?;
+                f.set_attribute(cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 92160)?;
+                f
+            },
             gq_dn: HashMap::new(),
             gq_uniq: m.load_function("gq_uniq")?,
             gq_plan: m.load_function("gq_plan")?,

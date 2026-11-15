@@ -2094,4 +2094,8 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   after the GPU experts'); chunks use compact row lists (the first per-layer version wrote out of bounds → non-finite
   logits, caught by the KL run). Prefill KL: share off = baseline exactly; share on moves short cases -0.004..+0.006.
   Served: pf8k ~1,740, turn512 ~575, pf32k ~1,705-1,710 tok/s.
+- Per-layer cache of dequantized GGUF dense weights for all micro-batches of a pass (BESPOKE_PF_WCACHE_MIB, 160;
+  cleared at each layer, at the layer's MoE and after the prefill — holding it into the MoE ran gpu-forward out of
+  memory); gg_hgemm2f reads f32 activations (converted in registers, no f32 → f16 pass). KL identical. Served (second
+  runs): pf8k ~1,920, turn512 ~600, pf32k ~1,920 tok/s (Strata 2,593 / 660 / 2,758).
 

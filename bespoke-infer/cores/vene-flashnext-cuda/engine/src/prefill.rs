@@ -312,7 +312,6 @@ impl<'a> Engine<'a> {
             use cudarc::driver::DevicePtr;
             // x converted per chunk of 1,024 tokens (serving VRAM is tight while the prefill pool holds cache slots)
             const TC: usize = 1024;
-            let mut xh = tmp::<u16>(&s, TC.min(t) * g.k)?;
             let mut y = tmp::<f32>(&s, t * g.n)?;
             let slab = ((16usize << 20) / (2 * g.k)).max(128) / 128 * 128;   // 16 MB: the peak must stay inside the serving margin
             // the whole matrix dequantized once per layer of the pass when it fits the cache budget (BESPOKE_PF_WCACHE_MIB,
@@ -354,17 +353,12 @@ impl<'a> Engine<'a> {
                 let mut t0 = 0;
                 while t0 < t {
                     let tc = TC.min(t - t0);
-                    {
-                        let xs = xin.slice(t0 * g.k..(t0 + tc) * g.k);
-                        let nn = (tc * g.k) as i64;
-                        let mut b = s.launch_builder(&k.to_f16);
-                        b.arg(&xs).arg(&nn).arg(&mut xh);
-                        unsafe { b.launch(flat(tc * g.k))? };
-                    }
+                    // f32 x read and converted inside the GEMM (gg_hgemm2f)
+                    let xs = xin.slice(t0 * g.k..(t0 + tc) * g.k);
                     let mut ys = y.slice_mut(t0 * g.n..(t0 + tc) * g.n);
                     let (mi, nci, ki, ldy, n0i) = (tc as i32, nc as i32, g.k as i32, g.n as i32, n0 as i32);
-                    let mut b = s.launch_builder(&k.hgemm);
-                    b.arg(&xh).arg(w).arg(&mut ys).arg(&mi).arg(&nci).arg(&ki).arg(&ldy).arg(&n0i);
+                    let mut b = s.launch_builder(&k.hgemm_f);
+                    b.arg(&xs).arg(w).arg(&mut ys).arg(&mi).arg(&nci).arg(&ki).arg(&ldy).arg(&n0i);
                     unsafe { b.launch(LaunchConfig { grid_dim: (nc.div_ceil(256) as u32, tc.div_ceil(128) as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 92160 })? };
                     t0 += tc;
                 }
@@ -430,21 +424,14 @@ impl<'a> Engine<'a> {
         if w.wtype == 0 && t >= 256 && out >= 2048 && inp % 32 == 0 && std::env::var("BESPOKE_PF_HGEMM").as_deref() != Ok("0") {
             if let Some(k) = self.gg_k.as_ref() {
                 const TC: usize = 1024;
-                let mut xh = tmp::<u16>(&s, TC.min(t) * inp)?;
                 let mut t0 = 0;
                 while t0 < t {
                     let tc = TC.min(t - t0);
-                    {
-                        let xs = x.slice(t0 * inp..(t0 + tc) * inp);
-                        let nn = (tc * inp) as i64;
-                        let mut b = s.launch_builder(&k.to_f16);
-                        b.arg(&xs).arg(&nn).arg(&mut xh);
-                        unsafe { b.launch(flat(tc * inp))? };
-                    }
+                    let xs = x.slice(t0 * inp..(t0 + tc) * inp);
                     let mut ys = y.slice_mut(t0 * out..(t0 + tc) * out);
                     let (mi, ni, ki, ldy, n0i) = (tc as i32, out as i32, inp as i32, out as i32, 0i32);
-                    let mut b = s.launch_builder(&k.hgemm);
-                    b.arg(&xh).arg(&w.data).arg(&mut ys).arg(&mi).arg(&ni).arg(&ki).arg(&ldy).arg(&n0i);
+                    let mut b = s.launch_builder(&k.hgemm_f);
+                    b.arg(&xs).arg(&w.data).arg(&mut ys).arg(&mi).arg(&ni).arg(&ki).arg(&ldy).arg(&n0i);
                     unsafe { b.launch(LaunchConfig { grid_dim: (out.div_ceil(256) as u32, tc.div_ceil(128) as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 92160 })? };
                     t0 += tc;
                 }
@@ -2626,6 +2613,8 @@ impl Engine<'_> {
     /// gathered, one dense GEMM over [gate; up], swiglu, the down GEMM, a weighted scatter-add (a token is in at most one
     /// row per expert; experts in order: deterministic, independent of the cache); then the shared expert.
     fn moe_rows_gg(&mut self, l: usize, x: &CudaSlice<f32>, t: usize) -> Result<CudaSlice<f32>> {
+        // the layer's mixers are done: their cached f16 weights make room for the MoE's buffers
+        { let mut wc = self.pf_wcache.borrow_mut(); wc.0.clear(); wc.1 = 0; }
         let pk = self.prefill_k.clone().expect("prefill kernels");
         let c = self.cfg.clone();
         let p = format!("{P}.layers.{l}.mlp");
