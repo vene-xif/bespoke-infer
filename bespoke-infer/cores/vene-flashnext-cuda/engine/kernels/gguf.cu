@@ -2479,3 +2479,101 @@ GG_MOE_GEMMG(iq4_nl, GT_IQ4_NL)
 GG_MOE_GEMMG(q2_0, GT_Q2_0)
 GG_MOE_GEMMG(q6_k, GT_Q6_K)
 GG_MOE_GEMMG(q8_0, GT_Q8_0)
+
+// ---- Strata's decode MMVQ for Q6_K (cuda L-156; its native_mmvq.cu b6_mmvq_rows_kernel + q8_1 activations, ggml's
+// layout): 128 threads (4 warps) per block of ROWS = 2 weight rows; thread tid takes 8 values (iqs = tid % 32) of every
+// fourth super-block; each activation column's fragment is loaded once per super-block and reused for both rows; the
+// cross-warp and warp sums as Strata's. NCOLS = the verify window's rows (1..8).
+struct MmQ81 { __half2 ds; int8_t qs[32]; };
+__device__ __forceinline__ float mm_warp_sum(float x) { for (int o = 16; o > 0; o >>= 1) x += __shfl_xor_sync(0xffffffff, x, o); return x; }
+__device__ __forceinline__ float mm_warp_max(float x) { for (int o = 16; o > 0; o >>= 1) x = fmaxf(x, __shfl_xor_sync(0xffffffff, x, o)); return x; }
+__device__ __forceinline__ float mm_finite(float v) { return fabsf(v) > 65504.f ? copysignf(65504.f, v) : v; }
+// q8_1 image of n values (n % 32 == 0): d = amax / 127 and the block's raw sum as fp16 (clamped finite), q = round(x / d).
+extern "C" __global__ void __launch_bounds__(256) mm_q81_quant(const float* __restrict__ x, int n, MmQ81* __restrict__ y)
+{
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i >= n) return;
+    const float xi = x[i];
+    const float amax = mm_warp_max(fabsf(xi));
+    const float sum = mm_warp_sum(xi);
+    const float d = mm_finite(amax / 127.0f);
+    int8_t q = 0;
+    if (amax != 0.f) { const float qq = roundf(__fdividef(xi, d)); q = (int8_t) (qq > 127.f ? 127.f : qq < -127.f ? -127.f : qq); }
+    y[i / 32].qs[i % 32] = q;
+    if (i % 32 == 0) y[i / 32].ds = __halves2half2(__float2half(mm_finite(d)), __float2half(mm_finite(sum)));
+}
+__device__ __forceinline__ int mm_ld2(const void* p, int i32) { const uint16_t* x = (const uint16_t*) p; return x[2 * i32] | (x[2 * i32 + 1] << 16); }
+template <int NCOLS> __device__ __forceinline__ void mmvq_q6k_body(const unsigned char* __restrict__ w, long row_bytes,
+    const MmQ81* __restrict__ x, float* __restrict__ y, long ys, int n_in, int n_out)
+{
+    constexpr int ROWS = 2, WARPS = 4, BPI = WARPS;
+    const int tid = 32 * threadIdx.y + threadIdx.x, row0 = ROWS * blockIdx.x, bpr = n_in / 256, xstr = n_in / 32;
+    const int iqs = tid % 32;
+    const int off = 4 * (iqs / 16) + (iqs % 16) / 8, so = 8 * (iqs / 16) + (iqs % 16) / 4, vsh = 2 * ((iqs % 16) / 8);
+    float tmp[NCOLS][ROWS];
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j)
+#pragma unroll
+        for (int i = 0; i < ROWS; ++i) tmp[j][i] = 0.f;
+    for (int kbx = tid / 32; kbx < bpr; kbx += BPI)
+    {
+        int u[NCOLS][2]; float d8[NCOLS][2];
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j)
+        {
+            const MmQ81* xb = x + (size_t) j * xstr + kbx * 8;
+#pragma unroll
+            for (int q = 0; q < 2; ++q) { u[j][q] = ((const int*) xb[off + 2 * q].qs)[iqs % 8]; d8[j][q] = __low2float(xb[off + 2 * q].ds); }
+        }
+#pragma unroll
+        for (int i = 0; i < ROWS; ++i)
+        {
+            if (row0 + i >= n_out) continue;
+            const unsigned char* blk = w + (size_t) (row0 + i) * row_bytes + (size_t) kbx * 210;   // ql 128, qh 64, scales 16, d
+            const int vl = mm_ld2(blk, iqs);
+            const int vh = mm_ld2(blk + 128, 8 * (iqs / 16) + iqs % 8) >> vsh;
+            const int8_t* sc = (const int8_t*) (blk + 192) + so;
+            const int sc0 = sc[0], sc1 = sc[4];
+            const float d = __half2float(*(const __half*) (blk + 208));
+            int vi[2];
+#pragma unroll
+            for (int q = 0; q < 2; ++q)
+            {
+                const int vil = (vl >> (4 * q)) & 0x0f0f0f0f;
+                const int vih = ((vh >> (4 * q)) << 4) & 0x30303030;
+                vi[q] = __vsubss4(vil | vih, 0x20202020);
+            }
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j)
+            {
+                float sumf = 0.f;
+                sumf += d8[j][0] * (__dp4a(vi[0], u[j][0], 0) * sc0);
+                sumf += d8[j][1] * (__dp4a(vi[1], u[j][1], 0) * sc1);
+                tmp[j][i] += d * sumf;
+            }
+        }
+    }
+    __shared__ float partial[WARPS - 1][NCOLS][ROWS][32];
+    if (threadIdx.y > 0)
+    {
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j)
+#pragma unroll
+            for (int i = 0; i < ROWS; ++i) partial[threadIdx.y - 1][j][i][threadIdx.x] = tmp[j][i];
+    }
+    __syncthreads();
+    if (threadIdx.y > 0) return;
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j)
+#pragma unroll
+        for (int i = 0; i < ROWS; ++i)
+        {
+#pragma unroll
+            for (int l = 0; l < WARPS - 1; ++l) tmp[j][i] += partial[l][j][i][threadIdx.x];
+            tmp[j][i] = mm_warp_sum(tmp[j][i]);
+            if (threadIdx.x == i && row0 + i < n_out) y[(size_t) j * ys + row0 + i] = tmp[j][i];
+        }
+}
+#define MMVQ_Q6K(N) extern "C" __global__ void __launch_bounds__(128, 1) mmvq_q6k_c##N(const unsigned char* w, long rb, const MmQ81* x, \
+    float* y, long ys, int n_in, int n_out) { mmvq_q6k_body<N>(w, rb, x, y, ys, n_in, n_out); }
+MMVQ_Q6K(1) MMVQ_Q6K(2) MMVQ_Q6K(3) MMVQ_Q6K(4) MMVQ_Q6K(5) MMVQ_Q6K(6) MMVQ_Q6K(7) MMVQ_Q6K(8)

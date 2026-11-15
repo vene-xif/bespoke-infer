@@ -2315,3 +2315,17 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
 - Shared expert on a side stream inside the verify graph (stream override for the GEMV helpers, fork / join by
   events): greedy deep32k 75.3 / 74.6 vs 79.1 / 77.6 t/s (−4 %, identical tokens). Reverted.
 - sim/ds.sh / pfs.sh: EXTRA now replaces keys already in the bundle (a duplicate TOML key failed the shell start).
+
+## L-156 · G.S4: step-by-step decode map vs Strata (owner method: every step ≥ Strata's, else port Strata's method)
+- Strata on VENE with STRATA_VERIFY_PROFILE + STRATA_DECODE_TIMING (wrap/strata-dtime-ud3xxs.json, sim/sds.sh = the
+  Strata twin of sim/ds.sh): dec8k 86.4 / dec32k 83.0 t/s (seed 11, profiler on), pf8k 2,520, pf32k 2,817. Window:
+  verify 22-25 ms = GPU-reach wait ~12 + per-layer host ~9-12 (its CPU pool); per layer-window CPU experts 2.27
+  (2.75 rows), VRAM hits 21.1, PCIe 0.70; ~30 background swaps per window; CPU ~105-110 µs per expert (ours ~95).
+- tools/catprof.py (node traces, per round, function categories; ours prof/bespoke-dec8k-n, Strata prof/strata-d7ud):
+  staging 7.53 vs 3.05 · dense GEMVs 9.15 vs 6.85 · attention 2.23 vs 1.10 · expert kernels 6.80 vs 6.03 · routing /
+  plan 0.89 vs 0.25 · CPU wait 1.87 vs 1.77 · GDN 0.87 vs 0.93 · HC 3.06 vs 3.81 (ours faster) · total 33.5 vs 25.0.
+  (ours ~2.9 verify rows per round vs Strata ~2.5.)
+- Strata's Q6_K decode MMVQ (b6_mmvq_rows: 2 rows per block, 4 warps, q8_1 activations) ported as mmvq_q6k_c1..8
+  (kernels/gguf.cu, not wired): in isolation equal to our gq_gemv2 R1 (t3 10,240 rows 36.5 vs 36.5 µs; t5 ours
+  faster) — the dense gap is in-engine, not the kernel.
+- Order of work: staging (Strata's CPU / PCIe split of the misses), dense in-engine, attention, routing, experts.
