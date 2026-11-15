@@ -2013,3 +2013,20 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   isolated: DMA staging competes for host DRAM), cap 2 78.4 / 73.9; acceptance 0.70-0.72 with the tier vs 0.76.
   Off by default. Reopen if: host DRAM contention drops (fewer staged misses) or acceptance with the tier matches.
 
+## L-136 · G.S: MTP dense from unsloth's Q8_0 MTP GGUF; cache policy vs Strata; CPU-tier window — no wins
+- BESPOKE_GGUF_MTP=<mtp gguf>: the MTP layer's non-expert tensors from unsloth's Q8_0 MTP GGUF (blk.48 + nextn.*;
+  eh_proj split by input halves, embedding half first — the swapped order drafts nothing; the MTP shared expert and
+  routed experts stay the checkpoint's EXL3). Greedy deep32k: 155 vs 157 drafts accepted → MTP precision is not the
+  drafter's limit. Kept as an option.
+- Draft stats are text-dependent, not a drafter gap: dec8k ours 1.76 drafts / 0.76 vs Strata 2.12 / 0.83, but dec32k
+  ours 1.93 / 0.74 vs Strata 1.57 / 0.72 (tokens per round 2.43 vs 2.13). Same sampling params (top_k 20, top_p 0.95).
+- Strata's cache on this quant: 8,045 slots, pre-filled from its routing-frequency profile, "no eviction" plus adaptive
+  swaps; 91.0 % hits per route, 8.8 % CPU, 2.3 % PCIe. Its profile converted to ours (sim/strata-profile.txt) with
+  BESPOKE_ADMIT=0 (static): 70 % hits (unique experts per layer), 44 ms per round; with our admission (decay 0.98):
+  88 %, 29.7 ms; decay 0.999: 85 %, 32-34 ms. Our dynamic policy stays. (Our stage stats count unique experts per
+  layer; Strata counts per route — per route our hit rate is comparable.)
+- CPU tier window (fake-tier trace): post → gather median 117 µs (p10 71, p90 457). Sustained DRAM read is 39-42 GB/s
+  (a cold 2 MB burst 53 µs; the Rust raw-read test of L-132 was flawed) → our CPU tier is compute-bound (warm expert
+  67 µs on 6 threads, IQ2_S 2.9 ns per 32 values; SIMD index + vpgatherqq: no gain). To pay it needs ~2 experts in
+  ~120 µs in the engine. Parked.
+

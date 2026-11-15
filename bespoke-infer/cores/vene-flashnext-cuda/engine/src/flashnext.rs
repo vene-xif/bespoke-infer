@@ -2367,7 +2367,13 @@ impl<'a> Engine<'a> {
                     Dtype::BF16 => Some(1),
                     _ => None,
                 });
-                let l = crate::gguf::load(&g, &cfg, s, &wtype_of)?;
+                let mut l = crate::gguf::load(&g, &cfg, s, &wtype_of)?;
+                // BESPOKE_GGUF_MTP: the MTP layer's dense tensors from unsloth's Q8_0 MTP GGUF (experts stay the checkpoint's).
+                if let Ok(mp) = std::env::var("BESPOKE_GGUF_MTP") {
+                    let gm = bespoke_sdk_weights::gguf::Gguf::open(&[std::path::PathBuf::from(&mp)])?;
+                    crate::gguf::load_mtp(&gm, &cfg, s, &wtype_of, &mut l)?;
+                    eprintln!("gguf: MTP dense tensors from {mp}");
+                }
                 eprintln!("gguf: {} linears, {} dense tensors, embedding {:?} ({:.1} s)", l.lin.len(), l.dense.len(), l.emb.1, t0.elapsed().as_secs_f64());
                 Some(l)
             }

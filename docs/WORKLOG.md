@@ -1547,3 +1547,9 @@ Entry template:
 - Measured: 21-case KL cap 0 0.1322 / cap 2 0.1372; served cap 0 81.1 / 76.1, cap 1 74.5 / 75.6, cap 2 78.4 / 73.9.
   Tier stays off (cuda L-135).
 
+## G.S · MTP GGUF dense, cache policy, CPU-tier window · 2026-11-15
+- Done: BESPOKE_GGUF_MTP loader (gguf::load_mtp); Strata profile → sim/strata-profile.txt; Strata verify-profiler
+  wrapper parity/wrap/strata-vprof-ud3xxs.json.
+- Measured / learned: see cuda L-136 (no speed change). Next: kernel-level savings (dense multi-row GEMV, expert
+  kernels toward the read ceiling, gq_uplan, gq_quant count), ~3-4 ms per round estimated.
+

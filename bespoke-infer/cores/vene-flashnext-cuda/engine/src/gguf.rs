@@ -249,11 +249,28 @@ pub struct GgLoad {
 /// kernel sees what it sees on the EXL3 path (f32 → f16 rounds like exllamav3's bf16 → f16 conversion did).
 pub fn load(g: &Gguf, cfg: &Config, s: &Arc<CudaStream>, wtype_of: &dyn Fn(&str) -> Option<i32>) -> Result<GgLoad> {
     let mut out = GgLoad { dense: HashMap::new(), lin: HashMap::new(), covers: HashSet::new(), emb: (0, GgmlType::F32, 0) };
+    let layers: Vec<(usize, String, bool)> =
+        (0..cfg.num_hidden_layers).map(|l| (l, layer_name(cfg, l), cfg.layer_types[l] == "full_attention")).collect();
+    load_into(g, cfg, s, wtype_of, &layers, true, &mut out)?;
+    Ok(out)
+}
+
+/// The MTP layer's non-expert tensors from unsloth's MTP GGUF (BESPOKE_GGUF_MTP; `blk.48` + `nextn.*`) into `out`: the
+/// layer as a full-attention layer named mtp.layers.0, nextn.eh_proj split by input halves into fc_embedding /
+/// fc_hidden (embedding half first; BESPOKE_MTP_EH_SWAP=1 swaps), enorm / hnorm / hc_head_* as the MTP norms and mixer.
+/// The MTP experts stay the checkpoint's.
+pub fn load_mtp(g: &Gguf, cfg: &Config, s: &Arc<CudaStream>, wtype_of: &dyn Fn(&str) -> Option<i32>, out: &mut GgLoad) -> Result<()> {
+    let l = cfg.num_hidden_layers;
+    load_into(g, cfg, s, wtype_of, &[(l, "mtp.layers.0".to_string(), true)], false, out)
+}
+
+fn load_into(g: &Gguf, cfg: &Config, s: &Arc<CudaStream>, wtype_of: &dyn Fn(&str) -> Option<i32>, layers: &[(usize, String, bool)],
+             head: bool, out: &mut GgLoad) -> Result<()> {
     let (nk, nv, hdv, hdk) = (cfg.linear_num_key_heads, cfg.linear_num_value_heads, cfg.linear_value_head_dim, cfg.linear_key_head_dim);
     let nvk = nv / nk;
     // Dense tensor from floats (bf16, shape as the HF tensor).
     // Strict bf16-exactness (a mapping check) unless the file quantizes the small matrices (unsloth: Q8_0 HC / PLE).
-    let lossy_ok = !matches!(g.info("blk.0.hc_attn_up.weight")?.ty, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16);
+    let lossy_ok = !matches!(g.info(&format!("blk.{}.hc_attn_up.weight", layers[0].0))?.ty, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16);
     let mut dense_f = |out: &mut GgLoad, hf: &str, v: Vec<f32>, shape: Vec<usize>, shift: f32| -> Result<()> {
         let v: Vec<f32> = v.iter().map(|x| x - shift).collect();
         let wt = wtype_of(hf).unwrap_or(1);
@@ -285,37 +302,41 @@ pub fn load(g: &Gguf, cfg: &Config, s: &Arc<CudaStream>, wtype_of: &dyn Fn(&str)
     let pv = v_tile_perm(nk, nvk, hdv);
     let p1 = v_tile_perm(nk, nvk, 1);
     let hc_names = [("attn_hyper_connection", "hc_attn"), ("mlp_hyper_connection", "hc_ffn")];
-    for l in 0..cfg.num_hidden_layers {
+    for (l, hl, full) in layers {
+        let (l, full) = (*l, *full);
         let b = format!("blk.{l}");
-        let hl = layer_name(cfg, l);
+        let hl = hl.clone();
         for (hf, gg) in hc_names {
             let h = format!("{hl}.{hf}");
             let n = cfg.hidden_size * cfg.hc_count;
-            dense_f(&mut out, &format!("{h}.hc_norm.weight"), f32s(g, &format!("{b}.{gg}_norm.weight"))?, vec![n], 1.0)?;
+            dense_f(out, &format!("{h}.hc_norm.weight"), f32s(g, &format!("{b}.{gg}_norm.weight"))?, vec![n], 1.0)?;
             let dn = f32s(g, &format!("{b}.{gg}_down.weight"))?;
-            dense_f(&mut out, &format!("{h}.input_mix_weight_down.weight"), dn, vec![cfg.hc_lowrank, n], 0.0)?;
+            dense_f(out, &format!("{h}.input_mix_weight_down.weight"), dn, vec![cfg.hc_lowrank, n], 0.0)?;
             let up = f32s(g, &format!("{b}.{gg}_up.weight"))?;
-            dense_f(&mut out, &format!("{h}.input_mix_weight_up.weight"), up, vec![n, cfg.hc_lowrank], 0.0)?;
+            dense_f(out, &format!("{h}.input_mix_weight_up.weight"), up, vec![n, cfg.hc_lowrank], 0.0)?;
             let inj = f32s(g, &format!("{b}.{gg}_inject.weight"))?;
-            dense_f(&mut out, &format!("{h}.block_inject_weight.weight"), inj, vec![cfg.hc_count, n], 0.0)?;
+            dense_f(out, &format!("{h}.block_inject_weight.weight"), inj, vec![cfg.hc_count, n], 0.0)?;
         }
         // MoE router, shared expert.
         let m = format!("{hl}.mlp");
-        dense_f(&mut out, &format!("{m}.gate.weight"), f32s(g, &format!("{b}.ffn_gate_inp.weight"))?, vec![cfg.num_experts, cfg.hidden_size], 0.0)?;
-        dense_f(&mut out, &format!("{m}.shared_expert_gate.weight"), f32s(g, &format!("{b}.ffn_gate_inp_shexp.weight"))?, vec![1, cfg.hidden_size], 0.0)?;
-        lin(&mut out, &format!("{m}.shared_expert.gate_proj"), &format!("{b}.ffn_gate_shexp.weight"), None, None)?;
-        lin(&mut out, &format!("{m}.shared_expert.up_proj"), &format!("{b}.ffn_up_shexp.weight"), None, None)?;
-        lin(&mut out, &format!("{m}.shared_expert.down_proj"), &format!("{b}.ffn_down_shexp.weight"), None, None)?;
-        if cfg.layer_types[l] == "full_attention" {
+        dense_f(out, &format!("{m}.gate.weight"), f32s(g, &format!("{b}.ffn_gate_inp.weight"))?, vec![cfg.num_experts, cfg.hidden_size], 0.0)?;
+        dense_f(out, &format!("{m}.shared_expert_gate.weight"), f32s(g, &format!("{b}.ffn_gate_inp_shexp.weight"))?, vec![1, cfg.hidden_size], 0.0)?;
+        // (the MTP layer's shared expert runs with its routed experts through the checkpoint's EXL3 descriptors)
+        if l < cfg.num_hidden_layers {
+            lin(out, &format!("{m}.shared_expert.gate_proj"), &format!("{b}.ffn_gate_shexp.weight"), None, None)?;
+            lin(out, &format!("{m}.shared_expert.up_proj"), &format!("{b}.ffn_up_shexp.weight"), None, None)?;
+            lin(out, &format!("{m}.shared_expert.down_proj"), &format!("{b}.ffn_down_shexp.weight"), None, None)?;
+        }
+        if full {
             let a = format!("{hl}.self_attn");
             for (hf, gg) in [("q_proj", "attn_q"), ("k_proj", "attn_k"), ("v_proj", "attn_v"), ("o_proj", "attn_output")] {
-                lin(&mut out, &format!("{a}.{hf}"), &format!("{b}.{gg}.weight"), None, None)?;
+                lin(out, &format!("{a}.{hf}"), &format!("{b}.{gg}.weight"), None, None)?;
             }
-            dense_f(&mut out, &format!("{a}.q_norm.weight"), f32s(g, &format!("{b}.attn_q_norm.weight"))?, vec![cfg.head_dim], 1.0)?;
-            dense_f(&mut out, &format!("{a}.k_norm.weight"), f32s(g, &format!("{b}.attn_k_norm.weight"))?, vec![cfg.head_dim], 1.0)?;
+            dense_f(out, &format!("{a}.q_norm.weight"), f32s(g, &format!("{b}.attn_q_norm.weight"))?, vec![cfg.head_dim], 1.0)?;
+            dense_f(out, &format!("{a}.k_norm.weight"), f32s(g, &format!("{b}.attn_k_norm.weight"))?, vec![cfg.head_dim], 1.0)?;
             let ihd = cfg.indexer_head_dim;
-            dense_f(&mut out, &format!("{a}.indexer.q_layernorm.weight"), f32s(g, &format!("{b}.indexer.q_norm.weight"))?, vec![ihd], 1.0)?;
-            dense_f(&mut out, &format!("{a}.indexer.k_layernorm.weight"), f32s(g, &format!("{b}.indexer.k_norm.weight"))?, vec![ihd], 1.0)?;
+            dense_f(out, &format!("{a}.indexer.q_layernorm.weight"), f32s(g, &format!("{b}.indexer.q_norm.weight"))?, vec![ihd], 1.0)?;
+            dense_f(out, &format!("{a}.indexer.k_layernorm.weight"), f32s(g, &format!("{b}.indexer.k_norm.weight"))?, vec![ihd], 1.0)?;
             // index_qk_proj = [q rows; k rows] (the converter split it).
             let (qi, ki) = (g.info(&format!("{b}.indexer.q_proj.weight"))?.clone(), g.info(&format!("{b}.indexer.k_proj.weight"))?.clone());
             ensure!(qi.ty == GgmlType::BF16 && ki.ty == GgmlType::BF16 && qi.dims[0] == ki.dims[0], "{b}.indexer projections: {:?} / {:?}", qi.ty, ki.ty);
@@ -327,9 +348,9 @@ pub fn load(g: &Gguf, cfg: &Config, s: &Arc<CudaStream>, wtype_of: &dyn Fn(&str)
         } else {
             let a = format!("{hl}.linear_attn");
             let (qd, kd) = (nk * hdk, nk * hdk);
-            lin(&mut out, &format!("{a}.in_proj_qkv"), &format!("{b}.attn_qkv.weight"), Some((qd + kd, &pv)), None)?;
-            lin(&mut out, &format!("{a}.in_proj_z"), &format!("{b}.attn_gate.weight"), Some((0, &pv)), None)?;
-            lin(&mut out, &format!("{a}.out_proj"), &format!("{b}.ssm_out.weight"), None, Some(&pv))?;
+            lin(out, &format!("{a}.in_proj_qkv"), &format!("{b}.attn_qkv.weight"), Some((qd + kd, &pv)), None)?;
+            lin(out, &format!("{a}.in_proj_z"), &format!("{b}.attn_gate.weight"), Some((0, &pv)), None)?;
+            lin(out, &format!("{a}.out_proj"), &format!("{b}.ssm_out.weight"), None, Some(&pv))?;
             let untile_f = |v: Vec<f32>, per: usize, base: usize, p: &[usize]| -> Vec<f32> {
                 let mut o = v.clone();
                 for (t, &gi) in p.iter().enumerate() {
@@ -338,38 +359,67 @@ pub fn load(g: &Gguf, cfg: &Config, s: &Arc<CudaStream>, wtype_of: &dyn Fn(&str)
                 o
             };
             let al = untile_f(f32s(g, &format!("{b}.ssm_alpha.weight"))?, cfg.hidden_size, 0, &p1);
-            dense_f(&mut out, &format!("{a}.in_proj_a.weight"), al, vec![nv, cfg.hidden_size], 0.0)?;
+            dense_f(out, &format!("{a}.in_proj_a.weight"), al, vec![nv, cfg.hidden_size], 0.0)?;
             let be = untile_f(f32s(g, &format!("{b}.ssm_beta.weight"))?, cfg.hidden_size, 0, &p1);
-            dense_f(&mut out, &format!("{a}.in_proj_b.weight"), be, vec![nv, cfg.hidden_size], 0.0)?;
+            dense_f(out, &format!("{a}.in_proj_b.weight"), be, vec![nv, cfg.hidden_size], 0.0)?;
             // ssm_a = −exp(A_log) in f32: back to A_log (bf16 originally; checked exact after rounding).
             let sa = untile_f(f32s(g, &format!("{b}.ssm_a"))?, 1, 0, &p1);
             let alog: Vec<f32> = sa.iter().map(|&x| bf16::from_f32((-x).ln()).to_f32()).collect();
-            dense_f(&mut out, &format!("{a}.A_log"), alog, vec![nv], 0.0)?;
+            dense_f(out, &format!("{a}.A_log"), alog, vec![nv], 0.0)?;
             let dt = untile_f(f32s(g, &format!("{b}.ssm_dt.bias"))?, 1, 0, &p1);
-            dense_f(&mut out, &format!("{a}.dt_bias"), dt, vec![nv], 0.0)?;
+            dense_f(out, &format!("{a}.dt_bias"), dt, vec![nv], 0.0)?;
             let cv = untile_f(f32s(g, &format!("{b}.ssm_conv1d.weight"))?, cfg.linear_conv_kernel_dim, 2 * nk * hdk, &pv);
             let ch = 2 * nk * hdk + nv * hdv;
-            dense_f(&mut out, &format!("{a}.conv1d.weight"), cv, vec![ch, 1, cfg.linear_conv_kernel_dim], 0.0)?;
-            dense_f(&mut out, &format!("{a}.norm.weight"), f32s(g, &format!("{b}.ssm_norm.weight"))?, vec![hdv], 0.0)?;
+            dense_f(out, &format!("{a}.conv1d.weight"), cv, vec![ch, 1, cfg.linear_conv_kernel_dim], 0.0)?;
+            dense_f(out, &format!("{a}.norm.weight"), f32s(g, &format!("{b}.ssm_norm.weight"))?, vec![hdv], 0.0)?;
         }
-        if cfg.ple_layer_ids.contains(&(l + 1)) || g.tensors.contains_key(&format!("{b}.ple_key.weight")) {
-            let p = format!("{hl}.ple");
-            let n = cfg.hidden_size * cfg.hc_count;
-            dense_f(&mut out, &format!("{p}.key_proj.weight"), f32s(g, &format!("{b}.ple_key.weight"))?, vec![n, cfg.hidden_size], 0.0)?;
-            dense_f(&mut out, &format!("{p}.value_proj.weight"), f32s(g, &format!("{b}.ple_value.weight"))?, vec![cfg.hidden_size, cfg.hidden_size], 0.0)?;
-            dense_f(&mut out, &format!("{p}.conv1d.weight"), f32s(g, &format!("{b}.ple_conv1d.weight"))?, vec![n, 1, cfg.ple_conv_kernel_size], 0.0)?;
-            for nm in ["norm_key", "norm_query", "norm_conv"] {
-                dense_f(&mut out, &format!("{p}.{nm}.weight"), f32s(g, &format!("{b}.ple_{nm}.weight"))?, vec![n], 1.0)?;
+        if g.tensors.contains_key(&format!("{b}.nextn.eh_proj.weight")) {
+            let h = cfg.hidden_size;
+            let n = h * cfg.hc_count;
+            dense_f(out, "mtp.pre_fc_norm_embedding.weight", f32s(g, &format!("{b}.nextn.enorm.weight"))?, vec![h], 1.0)?;
+            dense_f(out, "mtp.pre_fc_norm_hidden.weight", f32s(g, &format!("{b}.nextn.hnorm.weight"))?, vec![n], 1.0)?;
+            let mx = "mtp.hyper_connection_mixer";
+            dense_f(out, &format!("{mx}.hc_norm.weight"), f32s(g, &format!("{b}.nextn.hc_head_norm.weight"))?, vec![n], 1.0)?;
+            dense_f(out, &format!("{mx}.input_mix_weight_down.weight"), f32s(g, &format!("{b}.nextn.hc_head_down.weight"))?, vec![cfg.hc_lowrank, n], 0.0)?;
+            dense_f(out, &format!("{mx}.input_mix_weight_up.weight"), f32s(g, &format!("{b}.nextn.hc_head_up.weight"))?, vec![n, cfg.hc_lowrank], 0.0)?;
+            let t = g.info(&format!("{b}.nextn.eh_proj.weight"))?.clone();
+            ensure!(t.dims == vec![2 * h, h], "nextn.eh_proj dims {:?}", t.dims);
+            let (be, bb) = t.ty.block();
+            let half = h / be * bb;
+            let data = g.bytes(&t.name)?;
+            let swap = std::env::var("BESPOKE_MTP_EH_SWAP").as_deref() == Ok("1");
+            for (i, hf) in ["mtp.fc_embedding", "mtp.fc_hidden"].iter().enumerate() {
+                let part = if swap { 1 - i } else { i };
+                let mut v = Vec::with_capacity(h * half);
+                for r in 0..h {
+                    v.extend_from_slice(&data[r * 2 * half + part * half..r * 2 * half + (part + 1) * half]);
+                }
+                out.lin.insert(hf.to_string(), GgTensor { data: s.clone_htod(&v)?, ty: t.ty, k: h, n: h, row_bytes: half, in_perm: None, gq: gq_allowed(hf) });
+                out.covers.insert(format!("{hf}.trellis"));
+                out.covers.insert(hf.to_string());
             }
         }
+        if (l < cfg.num_hidden_layers && cfg.ple_layer_ids.contains(&(l + 1))) || g.tensors.contains_key(&format!("{b}.ple_key.weight")) {
+            let p = format!("{hl}.ple");
+            let n = cfg.hidden_size * cfg.hc_count;
+            dense_f(out, &format!("{p}.key_proj.weight"), f32s(g, &format!("{b}.ple_key.weight"))?, vec![n, cfg.hidden_size], 0.0)?;
+            dense_f(out, &format!("{p}.value_proj.weight"), f32s(g, &format!("{b}.ple_value.weight"))?, vec![cfg.hidden_size, cfg.hidden_size], 0.0)?;
+            dense_f(out, &format!("{p}.conv1d.weight"), f32s(g, &format!("{b}.ple_conv1d.weight"))?, vec![n, 1, cfg.ple_conv_kernel_size], 0.0)?;
+            for nm in ["norm_key", "norm_query", "norm_conv"] {
+                dense_f(out, &format!("{p}.{nm}.weight"), f32s(g, &format!("{b}.ple_{nm}.weight"))?, vec![n], 1.0)?;
+            }
+        }
+    }
+    if !head {
+        return Ok(());
     }
     // Final mixer, head, embeddings.
     let n = cfg.hidden_size * cfg.hc_count;
     let mx = format!("{P}.hyper_connection_mixer");
-    dense_f(&mut out, &format!("{mx}.hc_norm.weight"), f32s(g, "output_hc_norm.weight")?, vec![n], 1.0)?;
-    dense_f(&mut out, &format!("{mx}.input_mix_weight_down.weight"), f32s(g, "output_hc_down.weight")?, vec![cfg.hc_lowrank, n], 0.0)?;
-    dense_f(&mut out, &format!("{mx}.input_mix_weight_up.weight"), f32s(g, "output_hc_up.weight")?, vec![n, cfg.hc_lowrank], 0.0)?;
-    lin(&mut out, "lm_head", "output.weight", None, None)?;
+    dense_f(out, &format!("{mx}.hc_norm.weight"), f32s(g, "output_hc_norm.weight")?, vec![n], 1.0)?;
+    dense_f(out, &format!("{mx}.input_mix_weight_down.weight"), f32s(g, "output_hc_down.weight")?, vec![cfg.hc_lowrank, n], 0.0)?;
+    dense_f(out, &format!("{mx}.input_mix_weight_up.weight"), f32s(g, "output_hc_up.weight")?, vec![n, cfg.hc_lowrank], 0.0)?;
+    lin(out, "lm_head", "output.weight", None, None)?;
     let te = g.info("token_embd.weight")?.clone();
     suffix(te.ty)?;
     let bytes = g.bytes("token_embd.weight")?;
@@ -382,7 +432,7 @@ pub fn load(g: &Gguf, cfg: &Config, s: &Arc<CudaStream>, wtype_of: &dyn Fn(&str)
     ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "GGUF embedding map: {r:?}");
     out.emb = (d, te.ty, te.row_bytes());
     out.covers.insert(format!("{P}.embed_tokens.weight"));
-    Ok(out)
+    Ok(())
 }
 
 /// The routed experts of layer `l`: types and layout, checked against the config.
