@@ -2247,3 +2247,13 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   except that case; BESPOKE_GQ_GEMV2_R=2 restores R = 2.
 - Greedy deep32k (gpu-spec-eval, ×2): same rounds / drafts / accepted, speculative = plain 384 / 384; 77.8 / 76.6 →
   78.1 / 77.4 t/s (+0.4-1 %; smaller than in isolation).
+
+## L-151 · G.S3 D1: decode "launch gaps" were a node-tracing artifact; verify graph split — REJECTED
+- A node-level nsys decode trace (`--cuda-graph-trace=node`) showed ~1.8 ms per round of main-stream idle after the
+  verify's first nodes: cuGraphLaunch took ~1.9 ms for the ~1,900-node verify graph (~1 µs per node; the 71-node MTP
+  graph ~117 µs). Splitting the verify into 4 graphs over layer ranges (hs kept in hs_m_dev) gave identical tokens and
+  no speed (greedy deep32k 78.5 / 77.6 vs 79.2 / 78.0 t/s). BESPOKE_HOST_TIME on the served path: steady-state launch
+  0.02 ms with one graph or four — node-level tracing instruments every node and inflates launches. Reverted.
+  Rule: take host-gap numbers from graph-level traces or BESPOKE_HOST_TIME, kernel times from node-level traces.
+- Real decode host costs (BESPOKE_HOST_TIME, served dec8k): verify host prep 0.05-0.4 ms (n-gram rows prefetched),
+  cache update ~0.4-0.5 ms + reads ~0.2 ms per round, logits copy ~0.3 ms.
