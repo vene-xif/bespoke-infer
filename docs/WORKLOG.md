@@ -1553,3 +1553,9 @@ Entry template:
 - Measured / learned: see cuda L-136 (no speed change). Next: kernel-level savings (dense multi-row GEMV, expert
   kernels toward the read ceiling, gq_uplan, gq_quant count), ~3-4 ms per round estimated.
 
+## G.S · fused gate/up, host pinning, GGUF bundle config, multi-seed calibration · 2026-11-15
+- Done: gq_moe_guq (fused gate/up + SwiGLU + quantize, default on), BESPOKE_HOST_CPUS, BESPOKE_CPU_FAKE_US,
+  configs/shell-vene-gguf.toml (GGUF bundle, CPU tier cap 1); sim/gs.sh takes SEED=.
+- Measured: see cuda L-137. Multi-seed mean ms per token: ours 12.9-13.6 (~75 t/s), Strata 10.75 (~93 t/s). Gap ~5 ms
+  per round at equal drafts.
+

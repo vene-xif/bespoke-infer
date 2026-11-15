@@ -2030,3 +2030,26 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   67 µs on 6 threads, IQ2_S 2.9 ns per 32 values; SIMD index + vpgatherqq: no gain). To pay it needs ~2 experts in
   ~120 µs in the engine. Parked.
 
+## L-137 · G.S: Strata's design copied — fused gate/up + SwiGLU + quantize; host-core pinning; CPU-tier break-even
+- Strata's kernel map on this quant (node trace): its gr_* kernels are the HC path (~3.8 ms per round vs our ~3.2);
+  dense ≈ equal; experts native_gu_swiglu + native_down_multi ~3.4 ms vs our ~6.75 — but in isolation our gate / up
+  (~480-520 GB/s) matches Strata's per-call rate; ours runs slower in the engine beside the staging copy (Strata runs its
+  small PCIe share after the VRAM experts). Strata's split verify (two row groups) is opt-in and off.
+- gq_moe_guq_<type>_<MQ> (Strata's native_gu_swiglu design): 512 threads = 32 hidden columns of one unique expert =
+  one int8 block of each row, so the block forms silu(g)·u and quantizes it (gq_quant's arithmetic) for the down
+  kernel: no f32 h round trip, no quantize launch per phase. KL bit-identical (0.173774). Served 80.2 / 74.7 →
+  81.3 / 76.5 and 80.1 / 76.0 (~+1 %). Default on (BESPOKE_GQ_FUSE=0: off).
+- CPU-tier break-even (BESPOKE_CPU_FAKE_US = spin per expert, greedy deep32k): no tier 73.0 t/s spec; fake 0 µs
+  77.7, 40 µs 78.4, 60 µs 77.5, 80 µs 76.4 → the tier pays below ~80 µs per expert in the engine (≤ ~+6 %).
+- BESPOKE_HOST_CPUS=0,1 (Strata pins its host thread to core 0, aux threads to 1, workers 2-10): the engine's own
+  threads stay off the pool's cores. One-expert post 169 → 150 µs, two experts 286 → 214 µs. Served (repeated, same
+  texts per arm): cap 1 28.4-28.5 / 30.5-30.6 ms per round vs cap 0 29.2-29.3 / 32.0 (dec8k / dec32k).
+- 21-case KL with the CPU tier at cap 1 (+ host pinning): 0.1335 vs 0.1322 (cap 2: 0.1372). configs/shell-vene-gguf.toml
+  = the GGUF bundle (shell-vene + unsloth UD-IQ3_XXS + CPU tier cap 1, workers 2-10, host 0-1); end-to-end chat OK.
+- **Seed matters:** served points vary 68-84 t/s across seeds on our side (text-dependent drafting); with the CPU
+  tier the text also depends on cache history. Multi-seed (11 / 22 / 33), dec8k + dec32k mean ms per token: ours cap 0
+  13.59 (12.9 without one 37 ms-per-round outlier), cap 1 12.92; Strata 10.75 (89-96 t/s, steady, ~22-23 ms per round
+  at ~1.5 drafts). Draft cut BESPOKE_SPEC_PMIN 0.8: 13.25, 0.85: 13.14 (fewer drafts, cheaper rounds, fewer tokens) —
+  no gain; default stays 0.7. At equal drafts (~1.5) our round is ~27.5 ms vs Strata's ~22.5: the gap is ~5 ms per
+  round of per-round work.
+

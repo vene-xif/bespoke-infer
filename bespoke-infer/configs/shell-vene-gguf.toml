@@ -1,0 +1,47 @@
+# GGUF variant of shell-vene.toml (unsloth UD-IQ3_XXS). bespoke-shell on VENE (RTX 3090): Qwen3.8 Flash Next core (WORKPLAN P0.3). Clients use port 8095 (the old
+# `bespoke serve` port). Start / stop: tools/vene-shell.sh start|stop.
+# Quant: 3.18bpw_h6_ng8 (owner, 2026-11-11; size parity with Strata's IQ3_S). 3.68: configs/shell-vene-368.toml.
+
+[shell]
+host = "0.0.0.0"
+port = 8095
+log_dir = "/mnt/barbara/bespoke/shell-logs"
+default_effort = "medium"
+
+[[core]]
+name = "qwen3.8-flash-next"
+command = ["../../target/release/vene-flashnext-cuda", "serve",
+           "--model", "/mnt/barbara/bespoke/models/Qwen3.8-Flash-Next-exl3-3.18bpw_h6_ng8",
+           "--ngram", "/mnt/barbara/bespoke/models/flash-next-ngram-pk12",
+           "--addr", "127.0.0.1:{port}", "--name", "{name}", "--ctx", "262144"]
+port = 8096
+# The 51 GB pinned expert store takes minutes to load.
+load_timeout_s = 1800
+[core.env]
+# GGUF bundle (WORKPLAN Phase G, cuda L-131..L-137): unsloth UD-IQ3_XXS main model (shards 1-3), the checkpoint's MTP.
+BESPOKE_GGUF = "/mnt/barbara/bespoke/models/Qwen3.8-Flash-Next-UD-IQ3_XXS-gguf/UD-IQ3_XXS"
+# CPU tier: one missed expert per layer on 5 pinned workers, the engine's own threads on cores 0-1 (Strata's layout):
+# rounds -3..-5 %, 21-case KL 0.1322 -> 0.1335 (cuda L-137).
+BESPOKE_GQ_CPU = "1"
+BESPOKE_GQ_CPU_THREADS = "5"
+BESPOKE_CPU_PIN = "2,4,6,8,10"
+BESPOKE_HOST_CPUS = "0,1"
+BESPOKE_MTP = "1"
+# Backtraces on errors (captured only when an error is created; costs nothing otherwise).
+RUST_LIB_BACKTRACE = "1"
+BESPOKE_PCACHE_DIR = "/mnt/barbara/bespoke/pcache-q8"  # q8 KV checkpoints (WORKPLAN Q.2); fp16 ones in pcache/
+# Prompt cache RAM: 8 GiB (default). 24 GiB kept big checkpoints in RAM but cost fresh 32k prefills 5-7 % (less page
+# cache for the n-gram rows; cuda LOG L-079).
+BESPOKE_PCACHE_RAM_MB = "8192"
+# Draft head: int4 rows of Strata's 106k-token frequency subset (146 MiB; cuda LOG L-086: greedy -2.1 % per token,
+# sampled W1 / W2 neutral to +2 %). Made by `vene-flashnext-cuda make-draft-head --bits 4`.
+BESPOKE_MTP_DHEAD = "/mnt/barbara/bespoke/draft-head/strata-106k-q4.bdh"
+# Admit into the expert cache only experts staged this step (device-to-device); no host-to-device admissions on the
+# main stream (cuda LOG L-092: sampled W1 +3.8 %, W2 +2 %).
+BESPOKE_ADMIT_STAGED = "1"
+# KV streaming (Phase K, cuda LOG L-103 / L-104): context 256k (owner, 2026-11-14; was 512k); each attention layer
+# keeps a 32k-cell page window in VRAM and the whole K / V in pinned RAM. Per-job [kv] counters.
+BESPOKE_KV_RESIDENT = "32768"
+BESPOKE_KV_STATS = "1"
+# RoPE: native at 256k (the model's 262,144; owner, 2026-11-14). YaRN x2 (BESPOKE_ROPE_SCALING=yarn,
+# BESPOKE_ROPE_SCALE=2) only for contexts past 262k: it costs short-context KL (cuda LOG L-105).
