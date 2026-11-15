@@ -186,11 +186,13 @@ without reducing work. Tell-tale to check first: run the rotate pass alone and c
 
 ## 8. Check the trellis read pattern against the 128-byte fetch granularity
 
-The same-card profile measures **128 B fetch granularity**, with a fully proportional penalty for sparse access. The
-trellis decode reads weight tiles as scattered `u32`s. If a wave's reads do not cover at least 128 contiguous bytes per
-access group, bandwidth is wasted in direct proportion. This is unmeasured here and cheap to check: instrument the
-decode path, or reason from the tile strides. If it is bad, re-laying the checkpoint out in tile order **on disk** is a
-one-time transform of 19 GB and pays for itself on every load.
+The same-card profile measures **128 B fetch granularity**, with a fully proportional penalty for sparse access.
+
+**Closed by inspection, no change needed.** A trellis tile is `tile_u32 = d.words >> 1` words, and one tile holds 16
+rows × 16 columns of 4-bit weights = 256 weights = 128 bytes = exactly one fetch granule. Consecutive `n` tiles are
+contiguous, and the eight subgroups in a workgroup each read one `dn`-offset tile, so a wave covers 8 × 128 B = 1 KB of
+contiguous weight memory. The decode path already matches the hardware's granularity; re-laying the checkpoint out
+would buy nothing.
 
 ## 9. Revised arithmetic
 
