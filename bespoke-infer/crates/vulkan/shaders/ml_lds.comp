@@ -1,0 +1,19 @@
+#version 460
+// rdna-only — LDS bank-conflict microbenchmark. Lane n reads s[n * stride + k * 32], so a stride of 1 spreads the wave
+// across 32 distinct banks and a stride of 32 puts every lane on one bank.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { F32 out_; int iters; int stride; float pad; } pc;
+shared float s[4096];
+void main() {
+    uint t = gl_LocalInvocationIndex;
+    for (uint i = t; i < 4096u; i += 256u) s[i] = float(i & 255u) * 0.5;
+    barrier();
+    uint base = (t & 31u) * uint(pc.stride);
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+    for (int k = 0; k < pc.iters; ++k) {
+        uint o = (base + uint(k) * 32u) & 4095u;
+        a0 += s[o]; a1 += s[(o + 1u) & 4095u]; a2 += s[(o + 2u) & 4095u]; a3 += s[(o + 3u) & 4095u];
+    }
+    pc.out_.v[gl_GlobalInvocationID.x & 1023u] = a0 + a1 + a2 + a3;
+}

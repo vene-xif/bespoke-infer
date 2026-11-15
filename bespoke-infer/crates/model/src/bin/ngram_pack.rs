@@ -44,6 +44,59 @@ fn main() -> Result<()> {
         println!("compare: {n} rows, rel RMS {:.4e}, scale (q·x / x·x) {:.5}", (e2 / r2).sqrt(), xy / r2);
         return Ok(());
     }
+    if a[1] == "--hot" {
+        // `--hot PK12_DIR IDS`: the hot set (cuda L-161) from IDS (u32 LE row ids, hottest first, tools/ngram_hot.py):
+        // PK12_DIR/ngram-hot.bin with those rows' bytes copied from ngram-pk12.bin.
+        let dir = PathBuf::from(&a[2]);
+        std::env::set_var("BESPOKE_NG_HOT_MIB", "0");
+        let tab = PackedTable::open(&dir)?;
+        let raw = std::fs::read(&a[3])?;
+        let ids: Vec<u32> = raw.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        let mut seen = ids.clone();
+        seen.sort_unstable();
+        ensure!(seen.windows(2).all(|w| w[0] < w[1]) && seen.last().map_or(true, |&x| (x as u64) < tab.n_rows()), "ids: duplicate / out of range");
+        let rows: Vec<[u8; ROW_BYTES]> = ids.par_iter().map(|&r| {
+            let mut b = [0u8; ROW_BYTES];
+            tab.table_row(r as u64, &mut b).map(|_| b)
+        }).collect::<std::io::Result<_>>()?;
+        let tmp = dir.join("ngram-hot.bin.tmp");
+        let mut w = BufWriter::with_capacity(32 << 20, File::create(&tmp)?);
+        let mut h = [0u8; HEADER];
+        h[0..8].copy_from_slice(HOT_MAGIC);
+        h[8..16].copy_from_slice(&tab.n_rows().to_le_bytes());
+        h[16..24].copy_from_slice(&(ids.len() as u64).to_le_bytes());
+        w.write_all(&h)?;
+        w.write_all(&raw[..ids.len() * 4])?;
+        for b in &rows {
+            w.write_all(b)?;
+        }
+        w.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+        std::fs::rename(&tmp, dir.join("ngram-hot.bin"))?;
+        println!("hot set: {} rows ({:.0} MiB)", ids.len(), (ids.len() * (ROW_BYTES + 4)) as f64 / (1u64 << 20) as f64);
+        return Ok(());
+    }
+    if a[1] == "--hot-verify" {
+        // `--hot-verify PK12_DIR [N]`: every hot row plus N random rows, read as the engine serves them (hot set
+        // first), must equal the table file's bytes.
+        let dir = PathBuf::from(&a[2]);
+        let tab = PackedTable::open(&dir)?;
+        ensure!(tab.hot_rows() > 0, "no hot set loaded from {}", dir.display());
+        let n: usize = a.get(3).map(|x| x.parse()).transpose()?.unwrap_or(1_000_000);
+        let rows = tab.n_rows();
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut ids: Vec<u64> = (0..n).map(|_| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed % rows }).collect();
+        let raw = std::fs::read(dir.join("ngram-hot.bin"))?;
+        ids.extend(raw[HEADER..HEADER + tab.hot_rows() * 4].chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap()) as u64));
+        let bad = ids.par_iter().filter(|&&id| {
+            let (mut x, mut y) = ([0u8; ROW_BYTES], [0u8; ROW_BYTES]);
+            tab.table_row(id, &mut x).unwrap();
+            tab.served_row(id, &mut y).unwrap();
+            x != y
+        }).count();
+        println!("hot-verify: {} rows compared ({} hot), {bad} differ", ids.len(), tab.hot_rows());
+        ensure!(bad == 0, "hot rows differ");
+        return Ok(());
+    }
     if a[1] == "--verify" {
         // The engine's reader on both directories: N random rows (plus row 0 and the last) must be bitwise equal.
         use bespoke_model::flashnext::NgramTable;

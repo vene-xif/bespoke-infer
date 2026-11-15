@@ -314,6 +314,18 @@ enum Cmd {
         #[arg(long, value_delimiter = ',')]
         cases: Vec<String>,
     },
+    /// Tokenize a text file and write every n-gram table row id it needs (u64 LE, heads per token in order): input to
+    /// tools/ngram_hot.py, which ranks rows for the hot set (cuda L-161).
+    NgramIds {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        ngram: PathBuf,
+        #[arg(long)]
+        text: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// EXL3 tools.
     Exl3 {
         #[command(subcommand)]
@@ -1012,6 +1024,17 @@ fn main() -> Result<()> {
             for r in rows {
                 println!("{r}");
             }
+            Ok(())
+        }
+        Cmd::NgramIds { model, ngram, text, out } => {
+            let cfg = bespoke_model::flashnext::Config::load(&model)?;
+            let table = bespoke_model::flashnext::NgramTable::open(&ngram)?;
+            let tok = bespoke_serve::text::Tokenizer::open(&model)?;
+            let ids = tok.encode(&std::fs::read_to_string(&text)?)?;
+            let rows = bespoke_model::flashnext::ngram_rows(&cfg, &table, &ids);
+            let bytes: Vec<u8> = rows.iter().flatten().flat_map(|r| r.to_le_bytes()).collect();
+            std::fs::write(&out, bytes)?;
+            eprintln!("{} tokens, {} rows", ids.len(), rows.iter().map(|r| r.len()).sum::<usize>());
             Ok(())
         }
         Cmd::RefForward { model, ngram, inputs, cases, out } => ref_forward(model, ngram, inputs, cases, out),

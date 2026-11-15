@@ -1,0 +1,12 @@
+#version 460
+// rdna-only — 72 KiB of shared memory, to test whether a workgroup can exceed the documented 64 KiB cap.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { F32 out_; int iters; int stride; float pad; } pc;
+shared float s[16384];
+void main() {
+    s[gl_LocalInvocationIndex] = float(gl_LocalInvocationIndex & 255u) * 0.5;
+    s[16383u] = 1.0;
+    barrier();
+    pc.out_.v[gl_GlobalInvocationID.x & 1023u] = s[(gl_LocalInvocationIndex + 1u) & 255u] + s[16383u];
+}

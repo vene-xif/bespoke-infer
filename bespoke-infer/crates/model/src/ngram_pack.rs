@@ -68,12 +68,71 @@ pub fn bits_of(raw: &[u8]) -> [u16; ROW_DIM] {
     b
 }
 
+/// The hot set (`ngram-hot.bin`, cuda L-161): the rows training text uses most, hottest first, of which the top
+/// BESPOKE_NG_HOT_MIB (default and cap 500 MiB, 0 = none) are held in memory, so a fresh prompt's most common rows skip
+/// the disk. Lossless: the same packed bytes as `ngram-pk12.bin`.
+///
+/// ```text
+/// header (32 B)  magic BSPKHOT2, table rows (u64), rows in the file (u64), 8 reserved bytes
+/// ids            u32 LE per row, hottest first
+/// rows           241 bytes per row, same order
+/// ```
+pub const HOT_MAGIC: &[u8; 8] = b"BSPKHOT2";
+pub const HOT_MIB_MAX: u64 = 500;
+
+pub struct HotSet {
+    /// ascending, with `rows` in the same order
+    ids: Vec<u32>,
+    rows: Vec<u8>,
+}
+
+impl HotSet {
+    pub fn load(path: &Path, n_rows: u64, budget: u64) -> Result<HotSet> {
+        let f = File::open(path)?;
+        let mut h = [0u8; HEADER];
+        f.read_exact_at(&mut h, 0)?;
+        ensure!(&h[0..8] == HOT_MAGIC, "{}: bad magic", path.display());
+        ensure!(u64::from_le_bytes(h[8..16].try_into().unwrap()) == n_rows, "{}: table row count", path.display());
+        let n_file = u64::from_le_bytes(h[16..24].try_into().unwrap());
+        let n = n_file.min(budget / (ROW_BYTES as u64 + 4)) as usize;
+        let mut raw = vec![0u8; n * 4];
+        f.read_exact_at(&mut raw, HEADER as u64)?;
+        let ranked: Vec<u32> = raw.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        let mut rrows = vec![0u8; n * ROW_BYTES];
+        f.read_exact_at(&mut rrows, HEADER as u64 + n_file * 4)?;
+        let mut o: Vec<usize> = (0..n).collect();
+        o.sort_unstable_by_key(|&i| ranked[i]);
+        let ids: Vec<u32> = o.iter().map(|&i| ranked[i]).collect();
+        ensure!(ids.windows(2).all(|w| w[0] < w[1]) && ids.last().map_or(true, |&x| (x as u64) < n_rows), "{}: ids", path.display());
+        let mut rows = vec![0u8; n * ROW_BYTES];
+        for (k, &i) in o.iter().enumerate() {
+            rows[k * ROW_BYTES..(k + 1) * ROW_BYTES].copy_from_slice(&rrows[i * ROW_BYTES..(i + 1) * ROW_BYTES]);
+        }
+        Ok(HotSet { ids, rows })
+    }
+
+    pub fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.rows.len() + self.ids.len() * 4
+    }
+
+    fn get(&self, r: u64) -> Option<&[u8]> {
+        let r = u32::try_from(r).ok()?;
+        let k = self.ids.binary_search(&r).ok()?;
+        Some(&self.rows[k * ROW_BYTES..(k + 1) * ROW_BYTES])
+    }
+}
+
 /// Read access to a packed table (same rows, same bits as the bf16 file).
 pub struct PackedTable {
     rows: File,
     n_rows: u64,
     exc_ids: std::sync::Arc<Vec<u64>>,
     exc: File,
+    hot: Option<std::sync::Arc<HotSet>>,
 }
 
 impl PackedTable {
@@ -92,18 +151,54 @@ impl PackedTable {
         let mut ids = vec![0u8; n_exc * 8];
         exc.read_exact_at(&mut ids, 8)?;
         let exc_ids = std::sync::Arc::new(ids.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect());
-        Ok(PackedTable { rows, n_rows, exc_ids, exc })
+        let mib = std::env::var("BESPOKE_NG_HOT_MIB").ok().and_then(|v| v.parse().ok()).unwrap_or(HOT_MIB_MAX).min(HOT_MIB_MAX);
+        let hp = dir.join("ngram-hot.bin");
+        let hot = if mib > 0 && hp.exists() {
+            let t0 = std::time::Instant::now();
+            let h = HotSet::load(&hp, n_rows, mib << 20)?;
+            eprintln!("[ngram] hot set: {} rows, {} MiB in memory ({:.1} s)", h.len(), h.bytes() >> 20, t0.elapsed().as_secs_f64());
+            Some(std::sync::Arc::new(h))
+        } else {
+            None
+        };
+        Ok(PackedTable { rows, n_rows, exc_ids, exc, hot })
+    }
+
+    /// Row `r`'s 241 packed bytes: from the hot set when it holds the row, else from the table file.
+    fn packed_row(&self, r: u64, b: &mut [u8; ROW_BYTES]) -> std::io::Result<()> {
+        if let Some(x) = self.hot.as_ref().and_then(|h| h.get(r)) {
+            b.copy_from_slice(x);
+            return Ok(());
+        }
+        self.table_row(r, b)
+    }
+
+    /// Row `r`'s bytes from the table file itself (building and verifying the hot set).
+    pub fn table_row(&self, r: u64, b: &mut [u8; ROW_BYTES]) -> std::io::Result<()> {
+        self.rows.read_exact_at(b, HEADER as u64 + r * ROW_BYTES as u64)
+    }
+
+    /// Row `r`'s bytes as `row` reads them (the hot set first).
+    pub fn served_row(&self, r: u64, b: &mut [u8; ROW_BYTES]) -> std::io::Result<()> {
+        self.packed_row(r, b)
+    }
+
+    pub fn hot_rows(&self) -> usize {
+        self.hot.as_ref().map_or(0, |h| h.len())
     }
 
     /// A second handle (cloned file descriptors, shared exception index) for reader threads.
     pub fn try_clone(&self) -> Result<PackedTable> {
-        Ok(PackedTable { rows: self.rows.try_clone()?, n_rows: self.n_rows, exc_ids: self.exc_ids.clone(), exc: self.exc.try_clone()? })
+        Ok(PackedTable { rows: self.rows.try_clone()?, n_rows: self.n_rows, exc_ids: self.exc_ids.clone(), exc: self.exc.try_clone()?, hot: self.hot.clone() })
     }
 
     /// Read row `r`'s packed bytes and drop them (page-cache warming, as `NgramTable::warm` does for the bf16 file).
     pub fn touch(&self, r: u64) {
+        if self.hot.as_ref().is_some_and(|h| h.get(r).is_some()) {
+            return;
+        }
         let mut b = [0u8; ROW_BYTES];
-        let _ = self.rows.read_exact_at(&mut b, HEADER as u64 + r * ROW_BYTES as u64);
+        let _ = self.table_row(r, &mut b);
     }
 
     pub fn n_rows(&self) -> u64 {
@@ -114,7 +209,7 @@ impl PackedTable {
     pub fn row(&self, r: u64) -> Result<Vec<f32>> {
         ensure!(r < self.n_rows, "n-gram row {r} out of range");
         let mut b = [0u8; ROW_BYTES];
-        self.rows.read_exact_at(&mut b, HEADER as u64 + r * ROW_BYTES as u64)?;
+        self.packed_row(r, &mut b)?;
         let bits = if b[0] == EXC {
             let i = self.exc_ids.binary_search(&r).map_err(|_| anyhow::anyhow!("n-gram row {r}: exception missing"))?;
             let mut raw = [0u8; RAW_BYTES];
