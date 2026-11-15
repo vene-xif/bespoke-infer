@@ -1488,9 +1488,13 @@ impl bespoke_serve::Backend for GpuBackend<'_> {
         }
         let start = self.toks.len();
         self.toks.extend_from_slice(tokens);
+        let ti = std::time::Instant::now();
         let ids: Vec<Vec<u64>> = (start..self.toks.len())
             .map(|i| bespoke_model::flashnext::ngram_rows_at(&self.eng.cfg, &self.eng.ngram, &self.toks, i))
             .collect();
+        if std::env::var("BESPOKE_PF_TIME").is_ok() {
+            eprintln!("[prefill {}] n-gram ids {:.1} ms", tokens.len(), ti.elapsed().as_secs_f64() * 1e3);
+        }
         self.spec_ready = false;
         self.eng.prefill(tokens, &ids)
     }
@@ -1514,12 +1518,22 @@ impl bespoke_serve::Backend for GpuBackend<'_> {
         }
         let start = self.toks.len();
         self.toks.extend_from_slice(tokens);
+        let ti = std::time::Instant::now();
         let ids: Vec<Vec<u64>> = (start..self.toks.len())
             .map(|i| bespoke_model::flashnext::ngram_rows_at(&self.eng.cfg, &self.eng.ngram, &self.toks, i))
             .collect();
+        let tm = std::env::var("BESPOKE_PF_TIME").is_ok();
+        if tm {
+            eprintln!("[prefill {}] n-gram ids {:.1} ms ({} checkpoints)", tokens.len(), ti.elapsed().as_secs_f64() * 1e3, cks.len());
+        }
         self.spec_ready = false;
         let abs: Vec<usize> = cks.iter().map(|&c| self.eng.pos + c).collect();
-        self.eng.prefill_ckpt(tokens, &ids, &abs)
+        let tp = std::time::Instant::now();
+        let r = self.eng.prefill_ckpt(tokens, &ids, &abs);
+        if tm {
+            eprintln!("[prefill {}] prefill_ckpt {:.1} ms", tokens.len(), tp.elapsed().as_secs_f64() * 1e3);
+        }
+        r
     }
     fn snapshot(&mut self) -> Result<()> {
         if self.toks.len() == self.eng.pos {

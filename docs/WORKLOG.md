@@ -1591,3 +1591,7 @@ Entry template:
 - Done: whole-pass gg_hgemm2f launches, gg_hgemm2fm for shared-input weights (cuda L-144); found the 280 W power cap
   sets the sustained tensor ceiling (~1.2 GHz under GEMMs).
 - Measured: served pf8k ~3.58 s (2,148 tok/s), pf32k ~15.1 s (2,153 tok/s) best runs; bit-identical outputs.
+
+## G.S3 P1 · cold n-gram gather · 2026-11-15
+- Done: gather at 256 reads in flight (cuda L-145), sim/ngcold.sh (cold-table served runs), PF_TIME step timings.
+- Measured: served pf8k ~3.49-3.53 s (2,180-2,204 tok/s) warm, ~3.70 s cold; pf32k ~15.6 s; turn512 ~600.

@@ -745,8 +745,13 @@ impl<'a> Engine<'a> {
     }
 
     pub fn prefill(&mut self, tokens: &[u32], ngram_ids: &[Vec<u64>]) -> Result<Vec<f32>> {
+        let ta = std::time::Instant::now();
         self.flush_cache()?;
+        let tb = std::time::Instant::now();
         self.gdn_settle()?;
+        if std::env::var("BESPOKE_PF_TIME").is_ok() {
+            eprintln!("[prefill {}] flush_cache {:.1} ms, gdn_settle {:.1} ms", tokens.len(), (tb - ta).as_secs_f64() * 1e3, tb.elapsed().as_secs_f64() * 1e3);
+        }
         Ok(self.prefill_impl(tokens, ngram_ids, false)?.pop().unwrap_or_default())
     }
 
@@ -763,6 +768,7 @@ impl<'a> Engine<'a> {
         }
         ensure!(std::env::var("BESPOKE_PF_GDN").as_deref() != Ok("1"), "mid-pass checkpoints need the gdn_seq2 scan");
         let s = self.gpu.stream.clone();
+        let t_sh = std::time::Instant::now();
         let lens: Vec<usize> = self.state_bufs().iter().map(|b| b.len()).collect();
         self.pf_ck.clear();
         for &ck in cks {
@@ -772,12 +778,18 @@ impl<'a> Engine<'a> {
             }
             self.pf_ck.push((ck, shadows));
         }
+        let ta = std::time::Instant::now();
         let r = self.prefill(tokens, ngram_ids);
+        let tb = std::time::Instant::now();
         let cps = std::mem::take(&mut self.pf_ck);
         let l = r?;
         for (ck, shadows) in cps {
             let ptrs: Vec<(u64, usize)> = shadows.iter().map(|b| (b.device_ptr(&s).0, b.len() * 4)).collect();
             self.snapshot_from(ck, ptrs)?;
+        }
+        if std::env::var("BESPOKE_PF_TIME").is_ok() {
+            eprintln!("[prefill {}] checkpoint shadows {:.1} ms, prefill {:.1} ms, snapshots {:.1} ms", tokens.len(),
+                      (ta - t_sh).as_secs_f64() * 1e3, (tb - ta).as_secs_f64() * 1e3, tb.elapsed().as_secs_f64() * 1e3);
         }
         Ok(l)
     }
@@ -831,10 +843,14 @@ impl<'a> Engine<'a> {
     }
 
     fn prefill_impl(&mut self, tokens: &[u32], ngram_ids: &[Vec<u64>], all: bool) -> Result<Vec<Vec<f32>>> {
+        let tq = std::time::Instant::now();
         self.stage_stats_report(", before a prefill");
         ensure!(!tokens.is_empty() && tokens.len() == ngram_ids.len(), "prefill: bad input");
         ensure!(self.pos + tokens.len() <= self.max_ctx, "context full");
         self.ensure_kv(self.pos + tokens.len())?;
+        if std::env::var("BESPOKE_PF_TIME").is_ok() {
+            eprintln!("[prefill {}] stage report + ensure_kv {:.1} ms", tokens.len(), tq.elapsed().as_secs_f64() * 1e3);
+        }
         // The elastic expert slots give their VRAM back for the prefill's temporaries, and return after it.
         let tm = std::env::var("BESPOKE_PF_TIME").is_ok();
         let t0 = std::time::Instant::now();
@@ -1603,7 +1619,7 @@ impl<'a> Engine<'a> {
                 }
             }
             if let Some(ids) = eng.pf_warm_next.take() {
-                let nt: usize = std::env::var("BESPOKE_NG_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(32);
+                let nt: usize = std::env::var("BESPOKE_NG_WARM_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(32);
                 eng.pf_warming = Some(eng.ngram.warm(ids, nt));
             }
             Ok(())
@@ -1905,9 +1921,10 @@ fn hg_tc(t: usize) -> usize {
 /// The n-gram table rows of `ids` (per token, concatenated), the distinct rows read on many threads.
 pub(crate) fn gather_ngram_rows(ng: &bespoke_model::flashnext::NgramTable, d: usize, ids: &[Vec<u64>]) -> Result<Vec<f32>> {
     {
-        // Cold rows are random 320-byte reads, so throughput is set by how many are in flight: read each distinct
-        // row once (prompts repeat n-grams), in file order, on many threads (BESPOKE_NG_THREADS, default 32), then
-        // scatter. 6 threads of per-token reads ran ~20K rows/s on ntfs-3g and ~45K rows/s on native NVMe (WORKLOG 0.2).
+        // Cold rows are random 241-byte reads, so throughput is set by how many are in flight: read each distinct
+        // row once (prompts repeat n-grams), in file order, on many threads (BESPOKE_NG_THREADS, default 256; 32 → 256
+        // in flight: cold 8k gather 565 → 307 ms, cuda L-145), then scatter. 6 threads of per-token reads ran ~20K rows/s
+        // on ntfs-3g and ~45K rows/s on native NVMe (WORKLOG 0.2).
         let flat: Vec<u64> = ids.iter().flatten().copied().collect();
         let mut uniq = flat.clone();
         uniq.sort_unstable();
@@ -1915,7 +1932,7 @@ pub(crate) fn gather_ngram_rows(ng: &bespoke_model::flashnext::NgramTable, d: us
         let row_dim = ng.row_dim;
         debug_assert!(ids.iter().all(|r| r.len() * row_dim == d));
         let mut rows = vec![0f32; uniq.len() * row_dim];
-        let nt: usize = std::env::var("BESPOKE_NG_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(32);
+        let nt: usize = std::env::var("BESPOKE_NG_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(256);
         let per = uniq.len().div_ceil(nt).max(1);
         std::thread::scope(|sc| -> Result<()> {
             let mut hs = vec![];

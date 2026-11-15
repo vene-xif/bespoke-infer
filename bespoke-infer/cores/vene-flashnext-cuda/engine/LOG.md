@@ -2174,3 +2174,15 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   gg_hgemm2fm: up to 4 weights sharing x in one launch (attention q / k / v / indexer; shared gate / up); per-output
   arithmetic unchanged. Both bit-identical (4-case prefill byte-equal). BESPOKE_PF_HGM=0: one launch per weight.
   Served (interleaved, runs 2-4): pf8k 3,577 vs 3,623-3,641 ms, pf32k 15,128 vs 15,278-15,692 ms (+1.5-3 %).
+
+## L-145 · G.S3 P1: cold n-gram gather at 256 reads in flight; where the rest of a served prefill goes
+- Cold rows (pk12, 77 GB: falls out of the page cache between sessions; Strata's 28.8 GB IQ4_NL table stays in) are
+  NVMe-IOPS-bound: gather ready at 565 ms (32 threads) → 368 (128) → ~310 (256 / 512) for an 8k prompt; 512 threads
+  slowed layer 0's host side. Default BESPOKE_NG_THREADS 256 (next-pass warming keeps 32: BESPOKE_NG_WARM_THREADS).
+  Served with the table evicted first (sim/ngcold.sh, posix_fadvise DONTNEED on the table only): pf8k 3,887-3,945 →
+  3,684-3,707 ms; pf32k's first pass (rows not warmed by the warm-up) waits 537-692 ms (was ~1.4 s).
+- BESPOKE_PF_TIME lines for the steps around a served prefill: n-gram ids 0.6 ms, flush / settle / ensure_kv ~0,
+  passes, then the prompt-cache state snapshot 37 ms (cuMemHostAlloc of a fresh ~100 MB pinned slot for each of the
+  first 8 prompts, then a synchronous copy) and elastic grow 23 ms. The pf8k nsys window's "first kernel +120 ms" is
+  the client-side window start (the previous request's decode copies), not engine time.
+- Served (warm, this build): pf8k 3,486-3,526 ms (2,180-2,204 tok/s), turn512 ~600, pf32k 15.56-15.76 s.
