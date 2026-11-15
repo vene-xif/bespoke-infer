@@ -125,8 +125,8 @@ launches (L-151); Strata's verify profiler stamps only its first row group.
 
 ## 7. Concrete next plans (in order)
 
-1. N-gram (lossless): measure the preload on fresh prompts and set its default; port Strata's Direct reader (O_DIRECT,
-   256 in flight, 1M-row cache) and shrink the exposed first gather.
+1. N-gram: **owner — no part of the table in RAM** (preload removed, no hot store, no Q8; cuda L-160). The NV2 drive is
+   at its random-read limit (~200k/s), which our gather reaches; only overlap is left. Fresh-prompt bench: sim/fng.sh.
 2. Dense GEMM: benchmark hg5 (session scratchpad `hg5.h` / `hgcb2.h`, /tmp/ggcu on VENE; CUTLASS reference headers in
    the syvai-vllm venv's flashinfer package) vs gg_hgemm4 and cuBLAS; wire in; f16 producers for the dense inputs.
 3. Decode: port Strata's verify orchestration (src/core/verify.cpp around the experts layer: flags A / B / CPU, groups,

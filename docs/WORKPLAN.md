@@ -611,8 +611,8 @@ reference, not a code base (bespoke-infer CLAUDE.md: from-scratch engine).
     source first). Lossless n-gram table only.
     - [x] P2 int8 prefill attention on the q8 KV store (cuda L-154; KL +0.0025 on 4k cases).
     - [x] Step maps (L-156 decode, L-158 prefill); decode attention on Strata's kernel (L-157).
-    - [~] N-gram: double buffer done (L-159); preload opt-in pending a fresh-prompt measurement; then Strata's Direct
-      reader (O_DIRECT, deep queue, row cache) and a smaller exposed first gather.
+    - [x] N-gram: double buffer done (L-159). Owner: no n-gram table in RAM (preload removed, L-160); the drive is at its
+      IOPS limit already, so Direct I/O buys nothing. Remaining lever: overlap (first gather vs early layers).
     - [ ] P3 dense GEMM: hg5 (CUTLASS features: precomputed iterators, split cp.async issue, vector epilogue) vs hgemm4 /
       cuBLAS, wire in; f16 producers for the dense inputs (0.18 s per pf32k).
     - [ ] D2 decode: port Strata's verify orchestration (row-group pipelining, host-planned CPU / PCIe split, flat fast

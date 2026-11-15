@@ -95,11 +95,6 @@ impl PackedTable {
         Ok(PackedTable { rows, n_rows, exc_ids, exc })
     }
 
-    /// The row and exception files (cloned descriptors) for a page-cache preload.
-    pub fn files(&self) -> Result<Vec<File>> {
-        Ok(vec![self.exc.try_clone()?, self.rows.try_clone()?])
-    }
-
     /// A second handle (cloned file descriptors, shared exception index) for reader threads.
     pub fn try_clone(&self) -> Result<PackedTable> {
         Ok(PackedTable { rows: self.rows.try_clone()?, n_rows: self.n_rows, exc_ids: self.exc_ids.clone(), exc: self.exc.try_clone()? })

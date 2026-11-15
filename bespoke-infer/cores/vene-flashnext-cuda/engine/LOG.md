@@ -2375,3 +2375,15 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   MoE (~168 MB at 16k rows) ran 16k-row passes out of memory inside the 1.5 GB serving margin (HTTP 500s); served speed
   was neutral, unverified by trace (copy-stream read-back may wait behind pool copies). BESPOKE_PF_SHARED_EARLY=1 opts in.
 - NB: another session on cherry commits with a broad add; this work landed inside its commit b964fe0.
+
+## L-160 · Fresh-prompt n-gram cost; preload removed (owner: no n-gram table in RAM)
+- New fresh-prompt bench (sim/fng.sh + sim/fresh.py: table evicted, never-seen corpus slices): 8k prompts 1,700-2,050 tok/s
+  vs 2,400 on the repeated benchmark; first-pass n-gram waits 125-490 ms. Preload of 44.9 GiB: +2-10 % on three of four.
+- The table's drive (Kingston NV2, DRAM-less, btrfs on LVM) tops out at ~185-210k random 4K reads/s whatever the method
+  (fio: O_DIRECT io_uring QD256, buffered psync ×256, buffered io_uring); our 256-thread gather already runs at ~208k
+  rows/s, so Strata's Direct reader (O_DIRECT, 256 in flight) cannot be faster here.
+- Studied, then dropped on the owner's word: a frequency-ranked hot-row copy (~140M training tokens of wildchat / hermes /
+  code, no benchmark text) — 43 GiB served ~88-91 % of fresh rows vs ~58 % for the file-order preload.
+- Owner decision: no part of the n-gram table resident in RAM (no preload, no hot store, no Q8). The preload code is
+  removed. Fresh-prompt cost must come down by overlap: rows are first needed at ple_layer_ids (an early layer), per
+  micro-batch.

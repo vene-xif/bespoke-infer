@@ -250,51 +250,6 @@ impl NgramTable {
         })
     }
 
-    /// Strata's table preload (its `--ple-io ram` residency policy, cuda L-159): read the table files into the page
-    /// cache on `threads` threads, 64 MB pieces, up to `budget` bytes in all (the exception file first, then the rows
-    /// from the start: rows are spread uniformly, so a share of the file is that share of the reads), in the background.
-    pub fn preload(&self, budget: u64, threads: usize) -> Option<std::thread::JoinHandle<(u64, f64)>> {
-        use std::os::unix::io::AsRawFd;
-        let files: Vec<File> = match &self.file {
-            NgSrc::Packed(p) => p.files().ok()?,
-            NgSrc::Raw(f) => vec![f.try_clone().ok()?],
-            NgSrc::Iq4(..) => return None,
-        };
-        Some(std::thread::spawn(move || {
-            let t0 = std::time::Instant::now();
-            const PIECE: u64 = 64 << 20;
-            let mut jobs: Vec<(usize, u64, u64)> = vec![];
-            let mut left = budget;
-            for (fi, f) in files.iter().enumerate() {
-                let len = f.metadata().map(|m| m.len()).unwrap_or(0).min(left);
-                unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, len as i64, libc::POSIX_FADV_WILLNEED) };
-                let mut o = 0;
-                while o < len {
-                    jobs.push((fi, o, PIECE.min(len - o)));
-                    o += PIECE;
-                }
-                left -= len;
-            }
-            let next = std::sync::atomic::AtomicUsize::new(0);
-            let done = std::sync::atomic::AtomicU64::new(0);
-            std::thread::scope(|sc| {
-                for _ in 0..threads.max(1) {
-                    sc.spawn(|| {
-                        let mut buf = vec![0u8; PIECE as usize];
-                        loop {
-                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            let Some(&(fi, o, n)) = jobs.get(i) else { break };
-                            if files[fi].read_exact_at(&mut buf[..n as usize], o).is_ok() {
-                                done.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
-                            }
-                        }
-                    });
-                }
-            });
-            (done.load(std::sync::atomic::Ordering::Relaxed), t0.elapsed().as_secs_f64())
-        }))
-    }
-
     /// Read rows `ids` on a background thread into the read-ahead cache (e.g. a speculative step's rows while the GPU
     /// drafts): with the table behind a slow filesystem, `row` then finds them ready.
     pub fn prefetch(&self, ids: Vec<u64>) {
