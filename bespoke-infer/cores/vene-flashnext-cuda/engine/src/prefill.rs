@@ -1484,7 +1484,9 @@ impl<'a> Engine<'a> {
         // copy stream's pool copies reached it (Xid 31, copy-engine PDE fault). Both streams are drained and the
         // stream-ordered pool trimmed first, so its spare memory (e.g. the elastic slots freed just before) is back with
         // the device and the pool is sized from the real free memory, leaving `reserve` for the pass's temporaries.
-        let use_pool = t >= 1024 && std::env::var("BESPOKE_PF_POOL").as_deref() != Ok("0");
+        // BESPOKE_PF_POOL_MIN: smallest pass that streams its non-resident experts through the pool (default 1,024).
+        let pool_min: usize = std::env::var("BESPOKE_PF_POOL_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(1024);
+        let use_pool = t >= pool_min && std::env::var("BESPOKE_PF_POOL").as_deref() != Ok("0");
         let pool_n = if use_pool {
             s.synchronize()?;
             self.copy.synchronize()?;
@@ -1502,7 +1504,7 @@ impl<'a> Engine<'a> {
         crate::flashnext::dbg_va("prefill pool", pool_base, pool_n * self.cache.slot_bytes);
         // Short of BESPOKE_PF_POOL_SLOTS (default 448: a layer's whole non-resident set in serving) pool slots: borrow the cache's lowest-score slots for the pass
         // (their experts are evicted; the slots come back empty and refill during decode).
-        let want: usize = if t >= 1024 && std::env::var("BESPOKE_PF_POOL").as_deref() != Ok("0") {
+        let want: usize = if t >= pool_min && std::env::var("BESPOKE_PF_POOL").as_deref() != Ok("0") {
             std::env::var("BESPOKE_PF_POOL_SLOTS").ok().and_then(|v| v.parse().ok()).unwrap_or(448)
         } else {
             0
@@ -2669,15 +2671,19 @@ impl Engine<'_> {
                 let scratch = tmp::<u8>(&s, zc.len().max(1) * sb)?;
                 let sbase = scratch.device_ptr(&s).0;
                 let mut zaddr = HashMap::new();
+                // the copies run on the copy stream while the resident experts' gate / up GEMM runs (cuda L-141)
+                let alloc_ev = s.record_event(None)?;
+                self.copy.wait(&alloc_ev)?;
                 for (i, &e) in zc.iter().enumerate() {
                     let (off, len) = self.store.ranges[l][e];
                     let dst = sbase + (i * sb) as u64;
-                    let r = unsafe { cudarc::driver::sys::cuMemcpyHtoDAsync_v2(dst, self.store.host.add(off) as *const std::ffi::c_void, len, s.cu_stream()) };
+                    let r = unsafe { cudarc::driver::sys::cuMemcpyHtoDAsync_v2(dst, self.store.host.add(off) as *const std::ffi::c_void, len, self.copy.cu_stream()) };
                     ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "grouped prefill staging copy: {r:?}");
                     zaddr.insert(e, dst);
                 }
-                let mut big_items: Vec<(u64, u64, i32, i32)> = vec![];
-                let mut small_items: Vec<(u64, u64, i32, i32)> = vec![];
+                let staged_ev = self.copy.record_event(None)?;
+                // work items in four groups: resident big / small, then staged big / small
+                let mut items: [Vec<(u64, u64, i32, i32)>; 4] = [vec![], vec![], vec![], vec![]];
                 for &e in ch {
                     let key = l * ne + e;
                     let base: u64 = if self.resid_host[key] >= 0 {
@@ -2695,19 +2701,16 @@ impl Engine<'_> {
                     // experts with >= 64 rows: 128-row tiles for gg_moe_gemm3 (listed first), the rest 64-row tiles (gemmh)
                     let big = n >= 64;
                     let step = if big { 128 } else { 64 };
+                    let grp = (if zaddr.contains_key(&e) { 2 } else { 0 }) + (!big) as usize;
                     let mut m = 0;
                     while m < n {
-                        let rec = (base, db, (o - o0 + m) as i32, (n - m).min(step) as i32);
-                        if big {
-                            big_items.push(rec);
-                        } else {
-                            small_items.push(rec);
-                        }
+                        items[grp].push((base, db, (o - o0 + m) as i32, (n - m).min(step) as i32));
                         m += step;
                     }
                 }
-                let nbig = big_items.len() as u32;
-                for &(a, d, r0, rn) in big_items.iter().chain(small_items.iter()) {
+                let cnt: Vec<u32> = items.iter().map(|v| v.len() as u32).collect();
+                let offs: Vec<u32> = cnt.iter().scan(0, |a, &c| { let o = *a; *a += c; Some(o) }).collect();
+                for &(a, d, r0, rn) in items.iter().flatten() {
                     wgu.push(a);
                     wdn.push(d);
                     r0s.push(r0);
@@ -2718,8 +2721,7 @@ impl Engine<'_> {
                     w.iter().zip(r0s.iter().zip(&rns)).flat_map(|(&a, (&r0, &rn))| [a as u32, (a >> 32) as u32, r0 as u32, rn as u32]).collect()
                 };
                 let (work_gu, work_dn) = (s.clone_htod(&pack(&wgu))?, s.clone_htod(&pack(&wdn))?);
-                let nw = wgu.len() as u32;
-                let nsmall = nw - nbig;
+                let _nw = wgu.len() as u32;
                 // one grouped launch per tile kind: gg_moe_gemm2 over the big items, gg_moe_gemm over the rest
                 let launch = |b_fn: &CudaFunction, work: &CudaSlice<u32>, off: u32, n_items: u32, xin: &CudaSlice<f32>, yout: &mut CudaSlice<f32>,
                               nn: usize, kk: usize, rb: i64, threads: u32| -> Result<()> {
@@ -2756,8 +2758,13 @@ impl Engine<'_> {
                 };
                 let _ = &launch;
                 let mut gu = tmp::<f32>(&s, rt * 2 * inter)?;
-                launch_h(&k.moe_gemm3[&gl.ty_gu], &work_gu, 0, nbig, &xe, &mut gu, 2 * inter, h, gl.gu_row_bytes as i64, 256, 128)?;
-                launch_h(&k.moe_gemmh[&gl.ty_gu], &work_gu, nbig, nsmall, &xe, &mut gu, 2 * inter, h, gl.gu_row_bytes as i64, 128, 64)?;
+                for g in 0..4 {
+                    if g == 2 {
+                        s.wait(&staged_ev)?;
+                    }
+                    let (f, th, bn) = if g % 2 == 0 { (&k.moe_gemm3[&gl.ty_gu], 256, 128) } else { (&k.moe_gemmh[&gl.ty_gu], 128, 64) };
+                    launch_h(f, &work_gu, offs[g], cnt[g], &xe, &mut gu, 2 * inter, h, gl.gu_row_bytes as i64, th, bn)?;
+                }
                 drop(xe);
                 let mut act = tmp::<u16>(&s, rt * inter)?;
                 {
@@ -2767,8 +2774,10 @@ impl Engine<'_> {
                 }
                 drop(gu);
                 let mut ye = tmp::<f32>(&s, rt * h)?;
-                launch_h(&k.moe_gemm3[&gl.ty_dn], &work_dn, 0, nbig, &act, &mut ye, h, inter, gl.dn_row_bytes as i64, 256, 128)?;
-                launch_h(&k.moe_gemmh[&gl.ty_dn], &work_dn, nbig, nsmall, &act, &mut ye, h, inter, gl.dn_row_bytes as i64, 128, 64)?;
+                for g in 0..4 {
+                    let (f, th, bn) = if g % 2 == 0 { (&k.moe_gemm3[&gl.ty_dn], 256, 128) } else { (&k.moe_gemmh[&gl.ty_dn], 128, 64) };
+                    launch_h(f, &work_dn, offs[g], cnt[g], &act, &mut ye, h, inter, gl.dn_row_bytes as i64, th, bn)?;
+                }
                 // token t's rows of this chunk in ascending expert order; weights indexed by the global row
                 let mut tok_rows = vec![-1i32; t * nr];
                 let mut fill = vec![0usize; t];
