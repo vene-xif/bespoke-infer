@@ -1618,3 +1618,8 @@ Entry template:
 - Measured: matched decode Strata 10.65 ms/token vs ours ~12.2; prefill pf8k ~2,380-2,440 vs 2,520, pf32k ~2,450-2,520
   vs 2,817 (Strata today, profilers on). Remaining gaps: decode staging +4.5 ms / round, dense GEMVs +2.3 (in-engine),
   routing +0.6; prefill n-gram waits, dense GEMM +620 ms, HC +200, GDN +170, routing +100, pass-start mapping ~+130.
+
+## G.S4 · n-gram fresh-prompt cost, hot set · 2026-11-15
+- Done: fresh-prompt bench (sim/fng.sh); drive measured at its IOPS limit; preload removed (owner: table not in RAM);
+  500 MiB hot set (owner's cap) built, byte-verified, on by default (cuda L-160, L-161).
+- Measured: fresh prompts −2.1 % total time with the hot set (interleaved ×2).

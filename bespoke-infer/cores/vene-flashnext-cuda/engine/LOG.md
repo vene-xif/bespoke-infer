@@ -2387,3 +2387,14 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
 - Owner decision: no part of the n-gram table resident in RAM (no preload, no hot store, no Q8). The preload code is
   removed. Fresh-prompt cost must come down by overlap: rows are first needed at ple_layer_ids (an early layer), per
   micro-batch.
+
+## L-161 · N-gram hot set: 500 MiB of the most-used rows in memory (owner: cap 500 MB, configurable)
+- Owner allowed a hot tier of at most ~500 MB. `tools/ngram_hot.py` ranks rows by use over ~140M training tokens
+  (hermes agent traces, wildchat, Python / Rust / C++ code, markdown — no benchmark text; calib-v0 contains W1 / W5 and is
+  excluded) via the new `vene-flashnext-cuda ngram-ids`; `ngram_pack --hot` writes ngram-hot.bin (ids hottest first,
+  then the rows' pk12 bytes); the engine keeps the top BESPOKE_NG_HOT_MIB (default = cap 500, 0 = off) in one buffer
+  with a sorted id index (2.14M rows, 0.4 s at open). `ngram_pack --hot-verify`: 3.14M rows byte-identical (lossless).
+- Offline: 100 / 250 / 500 MiB serve 16-19 / 22-25 / 26-29 % of fresh prompts' row reads (W1, W5 text).
+- Served, fresh slices, table evicted, interleaved ×2 (sim/fng.sh): 4 prompts (48k tokens) 23.21 / 23.08 s → 22.72 /
+  22.58 s (−2.1 %), 7 of 8 faster. Kept on. (A "map" of the table cannot help: a row's offset is id × 241 already;
+  the cost is the drive's ~200k random reads/s.) Training texts and hot-ids.u32: /mnt/barbara/bespoke/ngstat/.
