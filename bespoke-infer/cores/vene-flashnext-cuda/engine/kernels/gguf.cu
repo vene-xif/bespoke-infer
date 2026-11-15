@@ -1981,6 +1981,9 @@ extern "C" __global__ void __launch_bounds__(256) gg_hgemm2fm(const float* __res
 struct Hg4Seg { const half* w; float* y; int n, tile0, ldy, n_off; };
 struct Hg4Segs { Hg4Seg s[4]; int ns; };
 __device__ __forceinline__ int hg4_sw(int r, int c) { return r * 32 + ((c ^ ((r >> 1) & 3)) << 3); }
+// hg5 (cuda L-162): CUTLASS's iterator features on this mainloop — per-thread precomputed smem / global offsets (the
+// k = 16 fragment offset is the k = 0 one XOR 16), the next stage's cp.async issued in two halves across the two warp
+// MMA steps (copy_tiles_and_advance), float2 epilogue stores. Same per-output arithmetic as before (bit-identical).
 extern "C" __global__ void __launch_bounds__(256) gg_hgemm4(const half* __restrict__ x, Hg4Segs sg, int M, int K, int TN, int P)
 {
     constexpr int BM = 128, BN = 256, BK = 32, ST = 4;
@@ -2002,41 +2005,46 @@ extern "C" __global__ void __launch_bounds__(256) gg_hgemm4(const half* __restri
         if (j == si) { w = sg.s[j].w; y = sg.s[j].y; N = sg.s[j].n; tile0 = sg.s[j].tile0; ldy = sg.s[j].ldy; n_off = sg.s[j].n_off; }
     const int n0 = (ntg - tile0) * BN;
     const int wm = (warp >> 2) * 64, wn = (warp & 3) * 64;
+    // copy iterators: A 2 chunks, B 4 chunks per thread; fixed smem offsets, global pointers advanced by BK
+    const half* ga[2]; int da[2]; bool pa[2];
+    const half* gb[4]; int db[4]; bool pb[4];
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+    {
+        const int ch = tid + i * 256, r = ch >> 2, cc = ch & 3;
+        pa[i] = m0 + r < M; da[i] = hg4_sw(r, cc); ga[i] = x + (size_t) (pa[i] ? m0 + r : 0) * K + cc * 8;
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+    {
+        const int ch = tid + i * 256, r = ch >> 2, cc = ch & 3;
+        pb[i] = n0 + r < N; db[i] = hg4_sw(r, cc); gb[i] = w + (size_t) (pb[i] ? n0 + r : 0) * K + cc * 8;
+    }
+    // fragment iterators: k = 0 offsets; k = 16 is offset ^ 16
+    int fa[4], fb[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) fa[i] = hg4_sw(wm + i * 16 + (lane & 15), lane >> 4);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) fb[j] = hg4_sw(wn + j * 16 + (lane & 7) + ((lane >> 4) << 3), (lane >> 3) & 1);
     float c[4][8][4];
 #pragma unroll
     for (int i = 0; i < 4; ++i)
 #pragma unroll
         for (int j = 0; j < 8; ++j) c[i][j][0] = c[i][j][1] = c[i][j][2] = c[i][j][3] = 0.f;
-    auto load = [&](int st, int kt) {
-        const int k0 = kt * BK;
-        half* a = sA + st * BM * BK;
-        half* bb = sB + st * BN * BK;
+    auto copy_a = [&](int st, int kt) { half* a = sA + st * BM * BK;
 #pragma unroll
-        for (int i = 0; i < 2; ++i)
-        {
-            const int ch = tid + i * 256, r = ch >> 2, cc = ch & 3;
-            const bool p = m0 + r < M;
-            cp_async16(a + hg4_sw(r, cc), x + (size_t) (p ? m0 + r : 0) * K + k0 + cc * 8, p);
-        }
+        for (int i = 0; i < 2; ++i) cp_async16(a + da[i], ga[i] + kt * BK, pa[i]); };
+    auto copy_b = [&](int st, int kt, int i0, int i1) { half* bb = sB + st * BN * BK;
 #pragma unroll
-        for (int i = 0; i < 4; ++i)
-        {
-            const int ch = tid + i * 256, r = ch >> 2, cc = ch & 3;
-            const bool p = n0 + r < N;
-            cp_async16(bb + hg4_sw(r, cc), w + (size_t) (p ? n0 + r : 0) * K + k0 + cc * 8, p);
-        }
-    };
+        for (int i = 0; i < 4; ++i) if (i >= i0 && i < i1) cp_async16(bb + db[i], gb[i] + kt * BK, pb[i]); };
     uint32_t af[2][4][4], bf[2][4][4];
-    auto ldfrag = [&](int buf, int st, int kk) {
+    auto ldfrag = [&](int buf, int st, int kx) {
         const half* a = sA + st * BM * BK;
         const half* bb = sB + st * BN * BK;
 #pragma unroll
-        for (int i = 0; i < 4; ++i)
-            ldm_x4(af[buf][i][0], af[buf][i][1], af[buf][i][2], af[buf][i][3], a + hg4_sw(wm + i * 16 + (lane & 15), (kk >> 3) + (lane >> 4)));
+        for (int i = 0; i < 4; ++i) ldm_x4(af[buf][i][0], af[buf][i][1], af[buf][i][2], af[buf][i][3], a + (fa[i] ^ kx));
 #pragma unroll
-        for (int j = 0; j < 4; ++j)
-            ldm_x4(bf[buf][j][0], bf[buf][j][1], bf[buf][j][2], bf[buf][j][3],
-                   bb + hg4_sw(wn + j * 16 + (lane & 7) + ((lane >> 4) << 3), (kk >> 3) + ((lane >> 3) & 1)));
+        for (int j = 0; j < 4; ++j) ldm_x4(bf[buf][j][0], bf[buf][j][1], bf[buf][j][2], bf[buf][j][3], bb + (fb[j] ^ kx));
     };
     auto mma = [&](int buf) {
 #pragma unroll
@@ -2049,7 +2057,7 @@ extern "C" __global__ void __launch_bounds__(256) gg_hgemm4(const half* __restri
 #pragma unroll
     for (int s = 0; s < ST - 1; ++s)
     {
-        if (s < nk) load(s, s);
+        if (s < nk) { copy_a(s, s); copy_b(s, s, 0, 4); }
         asm volatile("cp.async.commit_group;\n" ::);
     }
     asm volatile("cp.async.wait_group %0;\n" ::"n"(ST - 2));
@@ -2057,27 +2065,35 @@ extern "C" __global__ void __launch_bounds__(256) gg_hgemm4(const half* __restri
     ldfrag(0, 0, 0);
     for (int kt = 0; kt < nk; ++kt)
     {
-        const int st = kt % ST, kn = kt + ST - 1;
-        if (kn < nk) load(kn % ST, kn);
-        asm volatile("cp.async.commit_group;\n" ::);
+        const int st = kt % ST, kn = kt + ST - 1, sn = kn % ST;
+        const bool more = kn < nk;
         ldfrag(1, st, 16);
+        if (more) { copy_a(sn, kn); copy_b(sn, kn, 0, 2); }      // first half of the next stage's copies
         mma(0);
+        if (more) copy_b(sn, kn, 2, 4);                        // second half
+        asm volatile("cp.async.commit_group;\n" ::);
         asm volatile("cp.async.wait_group %0;\n" ::"n"(ST - 2));
         __syncthreads();
         if (kt + 1 < nk) ldfrag(0, (kt + 1) % ST, 0);
         mma(1);
     }
     const int gid = lane >> 2, q = lane & 3;
+    const bool vec = ((ldy | n_off) & 1) == 0;
 #pragma unroll
     for (int i = 0; i < 4; ++i)
 #pragma unroll
         for (int j = 0; j < 8; ++j)
         {
             const int r = m0 + wm + i * 16 + gid, cn = n0 + wn + j * 8 + 2 * q;
-            if (cn < N)
+            if (cn >= N) continue;
+#pragma unroll
+            for (int hh = 0; hh < 2; ++hh)
             {
-                if (r < M) { y[(size_t) r * ldy + n_off + cn] = c[i][j][0]; if (cn + 1 < N) y[(size_t) r * ldy + n_off + cn + 1] = c[i][j][1]; }
-                if (r + 8 < M) { y[(size_t) (r + 8) * ldy + n_off + cn] = c[i][j][2]; if (cn + 1 < N) y[(size_t) (r + 8) * ldy + n_off + cn + 1] = c[i][j][3]; }
+                const int rw = r + hh * 8;
+                if (rw >= M) continue;
+                float* yp = y + (size_t) rw * ldy + n_off + cn;
+                if (vec && cn + 1 < N) *(float2*) yp = make_float2(c[i][j][hh * 2], c[i][j][hh * 2 + 1]);
+                else { yp[0] = c[i][j][hh * 2]; if (cn + 1 < N) yp[1] = c[i][j][hh * 2 + 1]; }
             }
         }
 }

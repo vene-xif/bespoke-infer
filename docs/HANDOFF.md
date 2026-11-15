@@ -128,8 +128,9 @@ launches (L-151); Strata's verify profiler stamps only its first row group.
 1. N-gram: **owner — no part of the table in RAM** (preload removed, no hot store, no Q8; cuda L-160). The NV2 drive is
    at its random-read limit (~200k/s), which our gather reaches; only overlap is left. Fresh-prompt bench: sim/fng.sh.
    Exception the owner allowed: a ≤500 MiB hot set (BESPOKE_NG_HOT_MIB, ngram-hot.bin, cuda L-161): −2 % on fresh prompts.
-2. Dense GEMM: benchmark hg5 (session scratchpad `hg5.h` / `hgcb2.h`, /tmp/ggcu on VENE; CUTLASS reference headers in
-   the syvai-vllm venv's flashinfer package) vs gg_hgemm4 and cuBLAS; wire in; f16 producers for the dense inputs.
+2. Dense GEMM: hg5 is in (cuda L-162: beats cuBLAS on wide N, trails at N = 1024); next the narrow-N case and f16
+   producers. (Old note: benchmark hg5 (session scratchpad `hg5.h` / `hgcb2.h`, /tmp/ggcu on VENE; CUTLASS reference headers in
+   the syvai-vllm venv's flashinfer package) vs gg_hgemm4 and cuBLAS — done.)
 3. Decode: port Strata's verify orchestration (src/core/verify.cpp around the experts layer: flags A / B / CPU, groups,
    fetch_blobs; src/program/generate.cpp pcie_frac).
 4. Smaller prefill gaps (HC, GDN prep, routing host time, pass-start mapping, per-chunk host gaps).

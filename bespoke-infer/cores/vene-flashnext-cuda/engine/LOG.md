@@ -2398,3 +2398,11 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
 - Served, fresh slices, table evicted, interleaved ×2 (sim/fng.sh): 4 prompts (48k tokens) 23.21 / 23.08 s → 22.72 /
   22.58 s (−2.1 %), 7 of 8 faster. Kept on. (A "map" of the table cannot help: a row's offset is id × 241 already;
   the cost is the drive's ~200k random reads/s.) Training texts and hot-ids.u32: /mnt/barbara/bespoke/ngstat/.
+
+## L-162 · Dense prefill GEMM: CUTLASS iterator features (hg5) in gg_hgemm4
+- Per-thread precomputed smem / global copy offsets, the k = 16 fragment offset as k = 0 XOR 16, the next stage's
+  cp.async split in two halves across the two warp MMA steps (CUTLASS copy_tiles_and_advance), float2 epilogue stores.
+  Same arithmetic: bit-identical to the old hgemm4 (bench maxdiff 0; pfab outputs "same").
+- Isolated (3090, nvcc 13.2): 4096×8192×2560 hg4 104 → 114 TF (cuBLAS 99); 16384×2560×4096 100 → 107 (cuBLAS 94);
+  8192×1024×2560 85 → 90 (cuBLAS 106: 4 N tiles, wave quantization at one 96 KB block per SM — open).
+- Served: pf32k 2,483 / 2,562 (was 2,450-2,520), pf8k 2,345 / 2,392 (noise band).
