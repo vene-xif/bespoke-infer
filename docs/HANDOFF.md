@@ -152,7 +152,7 @@ preload.
 **G.S1 (cuda L-131): served 74.8 t/s at 8k, 70 at 32k** — the oversized IQ4_XS layer (47) keeps its downs static in
 VRAM, slots 2.54 → 2.07 MiB (6,242 → 8,200; Strata 8,270); KL identical; BESPOKE_GG_DN_STATIC=0 reverts. gs.sh EXTRA
 now reaches the core's env. Next: G.S2 CPU tier, profile preload, then the dense Q6_K cost.
-**cuda L-139..L-141 (prefill, current): served pf8k ~1,950 / turn512 ~580 / pf32k ~1,970 tok/s** (Strata 2,593 / 660 /
+**cuda L-139..L-142 (prefill, current): served pf8k ~2,000-2,100 / turn512 ~600 / pf32k ~2,000-2,080 tok/s** (Strata 2,593 / 660 /
 2,758): grouped expert GEMMs, gg_hgemm, prompt CPU share. `sim/pfs.sh` measures them with the bundle config.
 **Decode (L-140): greedy deterministic A/Bs now (gpu-spec-eval, CPU tier off) — served multi-seed is too noisy for
 <3 % effects. Done: two-rows GEMV, parallel uplan, split staging copy (+1.5 % each-ish). Gap: staging copy on the

@@ -113,6 +113,9 @@ pub struct GgKernels {
     /// cuda L-140: grouped GEMMs on f16 gathered rows — gemm3 (128 × 128 tiles, ldmatrix) and gemmh (64 × 64).
     pub moe_gemm3: HashMap<GgmlType, CudaFunction>,
     pub moe_gemmh: HashMap<GgmlType, CudaFunction>,
+    /// cuda L-142: the same with x rows gathered on the fly through a row-index table
+    pub moe_gemm3g: HashMap<GgmlType, CudaFunction>,
+    pub moe_gemmhg: HashMap<GgmlType, CudaFunction>,
     pub gather_h: CudaFunction,
     pub swiglu_h: CudaFunction,
     pub combine_tok: CudaFunction,
@@ -159,6 +162,8 @@ impl GgKernels {
             moe_gemm3: HashMap::new(),
             gq2: HashMap::new(),
             moe_gemmh: HashMap::new(),
+            moe_gemm3g: HashMap::new(),
+            moe_gemmhg: HashMap::new(),
             gather_h: m.load_function("gg_gather_rows_h")?,
             swiglu_h: m.load_function("gg_swiglu_gu_h")?,
             combine_tok: m.load_function("gg_combine_tok")?,
@@ -195,6 +200,8 @@ impl GgKernels {
             k.moe_gemm2.insert(t, m.load_function(&format!("gg_moe_gemm2_{}", suffix(t)?))?);
             k.moe_gemm3.insert(t, m.load_function(&format!("gg_moe_gemm3_{}", suffix(t)?))?);
             k.moe_gemmh.insert(t, m.load_function(&format!("gg_moe_gemmh_{}", suffix(t)?))?);
+            k.moe_gemm3g.insert(t, m.load_function(&format!("gg_moe_gemm3g_{}", suffix(t)?))?);
+            k.moe_gemmhg.insert(t, m.load_function(&format!("gg_moe_gemmhg_{}", suffix(t)?))?);
             k.gq.insert(t, m.load_function(&format!("gq_gemv_{}", suffix(t)?))?);
             for mq in [1usize, 2, 4, 8] {
                 k.gq_gu.insert((t, mq), m.load_function(&format!("gq_moe_gu_{}_{mq}", suffix(t)?))?);

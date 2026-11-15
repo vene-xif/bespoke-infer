@@ -2135,3 +2135,8 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   super-block (2 IMAD per element per sub-block) on 128×64 tiles: 46-51 TOPS (decode per 64 tokens doubles, 173
   registers). Parked for good: matching ggml MMQ needs its design (large tiles, high occupancy, low per-element cost).
 
+## L-142 · G.S3 P1: the gate / up GEMMs gather their rows on the fly
+- The layer input converted to f16 once per layer; gg_moe_gemm3g / gemmhg stage x rows through the chunk's token list
+  (no gathered f16 copy of every routed row: ~100 ms per pf8k and a rows × 5 KB buffer). Bit-identical (KL equal).
+  Served: pf8k 1,892 / 2,103, pf32k 1,963 / 2,076, turn512 ~600 tok/s (first / second run after start).
+

@@ -1264,7 +1264,7 @@ __device__ __forceinline__ void gg_mma16816(float* c, uint32_t a0, uint32_t a1, 
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 template <int T, typename XT = float> __device__ void gg_moe_gemm_body(const GgWork* __restrict__ work, const XT* __restrict__ x, float* __restrict__ y,
-                                                  int N, int K, long row_bytes)
+                                                  int N, int K, long row_bytes, const int* __restrict__ gidx = nullptr)
 {
     __shared__ __align__(16) half sX[64][64 + 8];
     __shared__ __align__(16) half sW[64][64 + 8];
@@ -1274,7 +1274,8 @@ template <int T, typename XT = float> __device__ void gg_moe_gemm_body(const GgW
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, q = lane & 3, gid = lane >> 2;
     const int n0 = blockIdx.x * 64;
     const unsigned char* W = (const unsigned char*) wk.w;
-    const XT* xw = x + (size_t) wk.row0 * K;
+    __shared__ int srow[64];
+    if (threadIdx.x < 64) srow[threadIdx.x] = threadIdx.x < wk.rows ? (gidx ? gidx[wk.row0 + threadIdx.x] : wk.row0 + threadIdx.x) : 0;
     const int rr = threadIdx.x >> 1, hh = threadIdx.x & 1;   // this thread's weight unit: row rr, half hh of the K step
     const unsigned char* wrow = W + (size_t) (n0 + rr) * row_bytes;
     float c[8][4];
@@ -1300,11 +1301,11 @@ template <int T, typename XT = float> __device__ void gg_moe_gemm_body(const GgW
         {
             const int r = i / 16, cc = (i % 16) * 4;
             if constexpr (sizeof(XT) == 2)
-                *(uint2*) &sX[r][cc] = r < wk.rows ? *(const uint2*) (xw + (size_t) r * K + k0 + cc) : make_uint2(0u, 0u);
+                *(uint2*) &sX[r][cc] = r < wk.rows ? *(const uint2*) (x + (size_t) srow[r] * K + k0 + cc) : make_uint2(0u, 0u);
             else
             {
                 float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-                if (r < wk.rows) v = *(const float4*) (xw + (size_t) r * K + k0 + cc);
+                if (r < wk.rows) v = *(const float4*) (x + (size_t) srow[r] * K + k0 + cc);
                 *(half2*) &sX[r][cc] = __floats2half2_rn(v.x, v.y);
                 *(half2*) &sX[r][cc + 2] = __floats2half2_rn(v.z, v.w);
             }
@@ -1561,7 +1562,7 @@ extern "C" __global__ void gg_f32_to_f16(const float* __restrict__ x, long n, ha
 // cp.async, the weight tile decoded from the quantized blob (threads 0-127: one 32-value unit each) one K step ahead.
 // Work items of up to 128 rows; N % 128 == 0, K % 32 == 0. y f32 [row0 + t][N].
 template <int T> __device__ void gg_moe_gemm3_body(const GgWork* __restrict__ work, const half* __restrict__ x, float* __restrict__ y,
-                                                   int N, int K, long row_bytes)
+                                                   int N, int K, long row_bytes, const int* __restrict__ gidx = nullptr)
 {
     constexpr int BM = 128, BN = 128, BK = 32, PAD = 8;
     __shared__ __align__(16) half sA[2][BM][BK + PAD];
@@ -1572,7 +1573,7 @@ template <int T> __device__ void gg_moe_gemm3_body(const GgWork* __restrict__ wo
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int n0 = blockIdx.x * BN;
     const int wm = (warp >> 2) * 64, wn = (warp & 3) * 32;
-    const half* xw = x + (size_t) wk.row0 * K;
+    // gidx (cuda L-142): x row r of the item is x[gidx[row0 + r]] (rows gathered on the fly from the layer input)
     const unsigned char* wrow = (const unsigned char*) wk.w + (size_t) (n0 + (tid & 127)) * row_bytes;
     const bool dec = tid < 128;
     float c[4][4][4];
@@ -1588,7 +1589,8 @@ template <int T> __device__ void gg_moe_gemm3_body(const GgWork* __restrict__ wo
         {
             const int ch = tid + i * 256, r = ch >> 2, cc = (ch & 3) * 8;
             const bool p = r < wk.rows;
-            cp_async16(&sA[b][r][cc], xw + (size_t) (p ? r : 0) * K + k0 + cc, p);
+            const int xr = p ? (gidx ? gidx[wk.row0 + r] : wk.row0 + r) : 0;   // L1-cached
+            cp_async16(&sA[b][r][cc], x + (size_t) xr * K + k0 + cc, p);
         }
         asm volatile("cp.async.commit_group;\n" ::);
     };
@@ -1663,6 +1665,13 @@ GG_MOE_GEMMH(q2_0, GT_Q2_0)
 GG_MOE_GEMMH(q6_k, GT_Q6_K)
 GG_MOE_GEMMH(q8_0, GT_Q8_0)
 
+#define GG_MOE_GEMMG(NAME, T)                                                                                                    \
+    extern "C" __global__ void __launch_bounds__(256) gg_moe_gemm3g_##NAME(const GgWork* work, const half* x, float* y, int N,  \
+                                                                            int K, long row_bytes, const int* gidx)               \
+    { gg_moe_gemm3_body<T>(work, x, y, N, K, row_bytes, gidx); }                                                                \
+    extern "C" __global__ void __launch_bounds__(128) gg_moe_gemmhg_##NAME(const GgWork* work, const half* x, float* y, int N,  \
+                                                                            int K, long row_bytes, const int* gidx)               \
+    { gg_moe_gemm_body<T, half>(work, x, y, N, K, row_bytes, gidx); }
 #define GG_MOE_GEMM3(NAME, T)                                                                                                    \
     extern "C" __global__ void __launch_bounds__(256) gg_moe_gemm3_##NAME(const GgWork* work, const half* x, float* y, int N,   \
                                                                            int K, long row_bytes)                                 \
@@ -2170,3 +2179,10 @@ extern "C" __global__ void gq_stage_part(const int* __restrict__ idx, const int*
     }
     for (; i < n; i += stride) dst[i] = src[i];
 }
+GG_MOE_GEMMG(iq2_s, GT_IQ2_S)
+GG_MOE_GEMMG(iq3_xxs, GT_IQ3_XXS)
+GG_MOE_GEMMG(iq4_xs, GT_IQ4_XS)
+GG_MOE_GEMMG(iq4_nl, GT_IQ4_NL)
+GG_MOE_GEMMG(q2_0, GT_Q2_0)
+GG_MOE_GEMMG(q6_k, GT_Q6_K)
+GG_MOE_GEMMG(q8_0, GT_Q8_0)

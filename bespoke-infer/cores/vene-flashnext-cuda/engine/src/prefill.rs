@@ -2721,6 +2721,14 @@ impl Engine<'_> {
                     gc.pf_post(crate::gg_cpu::PfTask { jobs, x: xh, out: vec![0f32; cpu_rows.len() * h] });
                 }
             }
+            // the layer input once in f16: the gate / up GEMMs gather their rows from it through the chunk's token list
+            let mut x16 = tmp::<u16>(&s, t * h)?;
+            {
+                let nn = (t * h) as i64;
+                let mut b = s.launch_builder(&k.to_f16);
+                b.arg(x).arg(&nn).arg(&mut x16);
+                unsafe { b.launch(flat(t * h))? };
+            }
             let mut chunks: Vec<Vec<usize>> = vec![vec![]];
             let (mut nrows, mut nst) = (0, 0);
             for &e in used.iter().filter(|e| cpu_e.binary_search(e).is_err()) {
@@ -2830,13 +2838,7 @@ impl Engine<'_> {
                 };
                 let rti = rt as i32;
                 let rows_c = &ch_tok_d;
-                // gathered rows and the SwiGLU product in f16: gemm3 (big items) stages them by cp.async, gemmh reads them
-                let mut xe = tmp::<u16>(&s, rt * h)?;
-                {
-                    let mut b = s.launch_builder(&k.gather_h);
-                    b.arg(x).arg(rows_c).arg(&rti).arg(&hi).arg(&mut xe);
-                    unsafe { b.launch(flat(rt * h))? };
-                }
+                let _ = rows_c;
                 let launch_h = |b_fn: &CudaFunction, work: &CudaSlice<u32>, off: u32, n_items: u32, xin: &CudaSlice<u16>, yout: &mut CudaSlice<f32>,
                                 nn: usize, kk: usize, rb: i64, threads: u32, bn: usize| -> Result<()> {
                     if n_items == 0 {
@@ -2855,10 +2857,17 @@ impl Engine<'_> {
                     if g == 2 {
                         s.wait(&staged_ev)?;
                     }
-                    let (f, th, bn) = if g % 2 == 0 { (&k.moe_gemm3[&gl.ty_gu], 256, 128) } else { (&k.moe_gemmh[&gl.ty_gu], 128, 64) };
-                    launch_h(f, &work_gu, offs[g], cnt[g], &xe, &mut gu, 2 * inter, h, gl.gu_row_bytes as i64, th, bn)?;
+                    if cnt[g] == 0 {
+                        continue;
+                    }
+                    // x rows gathered on the fly from x16 through the chunk's token list (no gathered copy)
+                    let (f, th, bn) = if g % 2 == 0 { (&k.moe_gemm3g[&gl.ty_gu], 256, 128) } else { (&k.moe_gemmhg[&gl.ty_gu], 128, 64) };
+                    let w = work_gu.slice((offs[g] as usize) * 4..);
+                    let (n2, rb) = ((2 * inter) as i32, gl.gu_row_bytes as i64);
+                    let mut b = s.launch_builder(f);
+                    b.arg(&w).arg(&x16).arg(&mut gu).arg(&n2).arg(&hi).arg(&rb).arg(&ch_tok_d);
+                    unsafe { b.launch(LaunchConfig { grid_dim: ((2 * inter / bn) as u32, cnt[g], 1), block_dim: (th, 1, 1), shared_mem_bytes: 0 })? };
                 }
-                drop(xe);
                 let mut act = tmp::<u16>(&s, rt * inter)?;
                 {
                     let mut b = s.launch_builder(&k.swiglu_h);
