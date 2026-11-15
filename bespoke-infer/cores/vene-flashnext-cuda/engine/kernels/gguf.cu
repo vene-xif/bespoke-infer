@@ -2306,7 +2306,8 @@ extern "C" __global__ void __launch_bounds__(256) hc_upmix2r(const half* __restr
     }
 }
 
-// gq_gemv2 (G.S3 D1, cuda L-141): the gq GEMV with R = 2 output rows per lane group (rows n0 + j · G): x is loaded once
+// gq_gemv2 (G.S3 D1, cuda L-141): the gq GEMV with R = 2 output rows per lane group (the _1L variants: R = 1, twice
+// the blocks — faster at the decode shapes where R = 2 starved the SMs, cuda L-150; same per-row arithmetic) (rows n0 + j · G): x is loaded once
 // per sub-block and row and used for both weight rows (halves the x traffic that bounds the multi-row GEMV). L lanes per
 // row (16: same partition and order as gq_gemv for K >= 2,048 — bit-identical; 32 for the long-K projections).
 template <int T, int L, int R> __device__ void gq_gemv2_body(const unsigned char* __restrict__ W, long row_bytes, int K, int N,
@@ -2355,7 +2356,13 @@ template <int T, int L, int R> __device__ void gq_gemv2_body(const unsigned char
     { gq_gemv2_body<T, 16, 2>(W, row_bytes, K, N, xq, xd, y, ys, t); }                                                         \
     extern "C" __global__ void __launch_bounds__(256) gq_gemv2_##NAME##_32(const unsigned char* W, long row_bytes, int K, int N, \
                                                    const int* xq, const float* xd, float* y, long ys, int t)                   \
-    { gq_gemv2_body<T, 32, 2>(W, row_bytes, K, N, xq, xd, y, ys, t); }
+    { gq_gemv2_body<T, 32, 2>(W, row_bytes, K, N, xq, xd, y, ys, t); } \
+    extern "C" __global__ void __launch_bounds__(256) gq_gemv2_##NAME##_116(const unsigned char* W, long row_bytes, int K, int N, \
+                                                   const int* xq, const float* xd, float* y, long ys, int t)                   \
+    { gq_gemv2_body<T, 16, 1>(W, row_bytes, K, N, xq, xd, y, ys, t); }                                                         \
+    extern "C" __global__ void __launch_bounds__(256) gq_gemv2_##NAME##_132(const unsigned char* W, long row_bytes, int K, int N, \
+                                                   const int* xq, const float* xd, float* y, long ys, int t)                   \
+    { gq_gemv2_body<T, 32, 1>(W, row_bytes, K, N, xq, xd, y, ys, t); }
 GQ_GEMV2(q6_k, GT_Q6_K)
 GQ_GEMV2(q8_0, GT_Q8_0)
 

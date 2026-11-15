@@ -2239,3 +2239,11 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
 - Decode (bundle config, sim/ds.sh): Strata's profile preload (BESPOKE_CACHE_PROFILE=sim/strata-profile.txt) 13.37 vs
   12.94 ms per token mean of 6 (no gain); stage stats on the bundle: hits ~850, misses 120-190 per round (82-87 %
   unique), 55-100 staged. sim/gs.sh defaults to Strata's GSQ IQ3_S on shell-vene.toml (not this bundle).
+
+## L-150 · G.S3 D1: gq_gemv2 with R = 1 for the decode shapes
+- gemv_bench (Q6_K): R = 1 (one output row per lane group, twice the blocks) vs the engine's R = 2, outputs identical:
+  2560 × 10240 t3 39.6 → 36.5 µs, 2560 × 12288 t3 59.8 → 47.8, 6144 × 2560 t3 29.3 → 23.3, t1 −10…−20 % (R = 2
+  starved the SMs; its halved x traffic only wins at 16 lanes, t5, 10,240 outputs: 47.5 vs 51.0). Dispatch: R = 1
+  except that case; BESPOKE_GQ_GEMV2_R=2 restores R = 2.
+- Greedy deep32k (gpu-spec-eval, ×2): same rounds / drafts / accepted, speculative = plain 384 / 384; 77.8 / 76.6 →
+  78.1 / 77.4 t/s (+0.4-1 %; smaller than in isolation).

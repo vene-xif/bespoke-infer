@@ -6057,8 +6057,11 @@ impl<'a> Engine<'a> {
         let v2 = std::env::var("BESPOKE_GQ_GEMV2").as_deref() != Ok("0");
         let lanes = if t.k >= 4096 { 32 } else if rows >= 3 && t.n >= 4096 { 16 } else { 0 };
         if v2 && lanes > 0 && t.k % 32 == 0 {
-            if let Some(f2) = k.gq2.get(&(t.ty, lanes)) {
-                let per = 256 / lanes * 2;
+            // R = 1 (twice the blocks, same arithmetic; cuda L-150) except 16 lanes at >= 5 rows on <= 10,240 outputs, where
+            // R = 2's halved x traffic still wins. BESPOKE_GQ_GEMV2_R=2: always R = 2.
+            let r1 = std::env::var("BESPOKE_GQ_GEMV2_R").as_deref() != Ok("2") && !(lanes == 16 && rows >= 5 && t.n <= 10240);
+            if let Some(f2) = k.gq2.get(&(t.ty, if r1 { lanes + 100 } else { lanes })) {
+                let per = 256 / lanes * if r1 { 1 } else { 2 };
                 let mut b = s.launch_builder(f2);
                 b.arg(&t.data).arg(&rb).arg(&ki).arg(&ni).arg(xq).arg(xd).arg(y).arg(&ys).arg(&ti);
                 unsafe { b.launch(grid(t.n.div_ceil(per), 256, 0))? };

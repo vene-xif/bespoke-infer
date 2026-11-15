@@ -232,7 +232,8 @@ impl GgKernels {
             }
         }
         for t in [GgmlType::Q6_K, GgmlType::Q8_0] {
-            for l in [16usize, 32] {
+            // lanes 16 / 32 with R = 2; 116 / 132: the same lanes with R = 1 (cuda L-150)
+            for l in [16usize, 32, 116, 132] {
                 k.gq2.insert((t, l), m.load_function(&format!("gq_gemv2_{}_{l}", suffix(t)?))?);
             }
         }
