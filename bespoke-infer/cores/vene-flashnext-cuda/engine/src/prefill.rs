@@ -1462,15 +1462,28 @@ impl<'a> Engine<'a> {
         // Pool / borrowing lines also with BESPOKE_PF_TIME=total (no syncs involved).
         let tinfo = std::env::var("BESPOKE_PF_TIME").is_ok();
         let t_start = std::time::Instant::now();
-        let mut emb = Vec::with_capacity(t * row);
-        for &tok in tokens {
-            let e = self.ck.row_f32(&format!("{P}.embed_tokens.weight"), tok as usize)?;
-            for _ in 0..hc {
-                emb.extend_from_slice(&e);
+        // GGUF: the embedding rows gathered on the device from the pinned GGUF table (as decode does; cuda L-141) instead
+        // of host rows from the checkpoint replicated per stream and copied (~300 MB for 8k tokens). BESPOKE_PF_EMB_DEV=0: host.
+        let mut hs = if self.gg_emb.is_some() && std::env::var("BESPOKE_PF_EMB_DEV").as_deref() != Ok("0") {
+            use cudarc::driver::DevicePtr;
+            let mut prm = vec![0i32; t * 8];
+            for (r, &tok) in tokens.iter().enumerate() {
+                prm[8 * r + 7] = tok as i32;
             }
-        }
-        let mut hs = s.clone_htod(&emb)?;
-        drop(emb);
+            let prm_d = s.clone_htod(&prm)?;
+            let hs = tmp::<f32>(&s, t * row)?;
+            self.gg_emb_into(&s, prm_d.device_ptr(&s).0, hs.device_ptr(&s).0, t, hc)?;
+            hs
+        } else {
+            let mut emb = Vec::with_capacity(t * row);
+            for &tok in tokens {
+                let e = self.ck.row_f32(&format!("{P}.embed_tokens.weight"), tok as usize)?;
+                for _ in 0..hc {
+                    emb.extend_from_slice(&e);
+                }
+            }
+            s.clone_htod(&emb)?
+        };
         // The previous pass's last row gets its MTP KV now that its next token (this pass's first) is known.
         if let Some((hrow, pp)) = self.mtp_pend.take() {
             self.mtp_kv_rows(&hrow.slice(..), &tokens[..1], pp)?;
