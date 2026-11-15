@@ -1056,8 +1056,8 @@ mod tests {
     fn incremental_ngram_ids_match_full() {
         let c = cfg();
         let t = NgramTable {
-            file: File::open("/dev/null").unwrap(),
-            sparse: BTreeMap::new(),
+            file: NgSrc::Raw(File::open("/dev/null").unwrap()),
+            sparse: std::sync::Arc::new(BTreeMap::new()),
             complete: vec![],
             row_dim: 160,
             head_vocab_sizes: (0..16).map(|h| 20_000_003 + 2 * h as u64).collect(),
