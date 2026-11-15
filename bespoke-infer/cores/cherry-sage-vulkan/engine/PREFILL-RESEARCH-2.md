@@ -1,0 +1,198 @@
+# Prefill research, round 2: structural options
+
+Written 2026-11-16. Complements `PREFILL-PLAN.md`. Everything here is either measured on this machine or arithmetic
+from measured numbers. Section 1 lists what is already settled so it does not get re-proposed.
+
+---
+
+## 1. Explicitly excluded — already tried, measured, or decided
+
+| Excluded | Reason, and where it is recorded |
+|---|---|
+| `v_dot2_f32_f16` inner loop | Not reachable from GLSL; 0 instructions emitted (PREFILL-PLAN §2) |
+| wave64 workgroups | +5 % f32 / −4 % packed f16, measured |
+| f32 accumulation to dodge precision | 21.7 TFLOP/s peak vs 19.8 needed = 91 % of peak |
+| Wider tiles by adding **rows** | 128 rows measured 7.46 s vs 6.13 s, 22/24 |
+| 128-column tiles (at the old blocking) | 6.34-6.58 s vs 5.49-5.81 s, measured twice |
+| >64 KiB LDS per workgroup | 72 KiB kills the process |
+| Power-of-two LDS strides | 4-way 1.9×, 8-way 3.8×, 32-way 14.8× |
+| f16 flush-cadence tuning | Summation-order noise (L-016) |
+| Adaptive ubatch from free-VRAM accounting | Does not predict the driver's cliff |
+| MoE on `p_gemv_rows` instead of the tiled GEMM | 9.87 s vs 7.95 s, measured |
+| Ubatch sweep beyond 3584 | VRAM cliff; 4096 = 8.52 s at gib 11 |
+| Expert residency sweep | gib 11 optimal (10.26 s vs 10.94 at gib 7) |
+| Host routing micro-optimisation | Zero wall-clock change; hides behind the GPU queue |
+| int8/int4 requantisation of weights | Quality constraint: EXL3 4.0 bpw by decision |
+| MTP speculation | Verify row 15.9 ms vs decode 19-25 ms |
+| Output caching, layer skipping, precision trimming | Parity constraint |
+| llama.cpp as a calibration target | Excluded by user decision; the requirement is to beat it, not match it |
+| Attention block-triangular skipping | **Already implemented**: `p_attn.comp` caps the key loop at `n = pos0 + row + 1` per row |
+
+Also excluded because it does not apply at prefill sizes:
+
+- **Persistent megakernel / dispatch fusion.** Prefill issues about 6 kernels × 40 layers × 4 ubatches ≈ 960
+  dispatches plus rotate passes. At a measured 3.11 µs per launch that is **~3 ms, or 0.05 % of 6.17 s.** The vLLM
+  profile that found 26 % idle from launch overhead was measuring *decode* (2,553 kernels per token). Irrelevant here;
+  do not spend time on it.
+- **Split-K for the dense GEMMs.** At M = 2,048 and N up to 9,216 there is already more parallelism than the GPU can
+  hold. Split-K applies to the MoE shape only (kept in the plan as S5).
+
+## 2. The headline: the GEMM is LDS-bandwidth-bound, and the fix is columns, not rows
+
+Count the inner loop of the shipped kernel (`p_gemm.comp`, k-step 64, 64×64 tile, 256 threads). Per thread, per
+k-pair group of 4 k values:
+
+    4 shared loads of weights  (Ws[q*2][cp], Ws[q*2+1][cp], Ws[q*2][cp+32], Ws[q*2+1][cp+32])
+    16 shared loads of inputs  (RPT=8 rows x 2 k-pairs)
+    32 packed FMAs             (8 rows x 4)
+    => 20 shared loads per 32 FMAs = 0.625 loads per FMA
+
+Now the hardware budget, measured (PREFILL-PLAN §2 and the same-card profile): **LDS serves 32 banks × 4 B =
+128 B per cycle per CU**, which is exactly one wave-wide 4-byte load per CU cycle. A CU has **4 SIMD32s**, each able
+to issue 1 instruction per cycle. So per CU cycle: 4 arithmetic issues possible, but only **1 shared-memory load**.
+
+For the loop above, per 52 instructions: issuance needs 52/4 = **13 cycles**, LDS needs **20 cycles**.
+**LDS is the binding constraint at 65 % over budget**, which is why the kernel sits at 25 % of packed peak and why
+every attempt to add rows made it worse — a wider row tile adds accumulator registers and *no* improvement in the
+load:FMA ratio, because the column count per thread stayed at 2.
+
+**The fix is more output columns per thread (register blocking), giving each loaded weight more reuse:**
+
+| Blocking | Outputs/thread | LDS loads/FMA | LDS demand vs 25 % budget |
+|---|---|---|---|
+| 8 rows × 2 cols (today) | 16 | 0.625 | 38 % — over budget |
+| 8 × 4 | 32 | 0.375 | 23 % — at budget |
+| **8 × 8** | **64** | **0.250** | **15 % — under budget, FMA-bound** |
+
+8×8 at 256 threads means a **128 × 128 tile** (16 thread-rows × 8, 16 thread-cols × 8). LDS per k-step of 8 k-pairs:
+`Xs[128][8]` = 4 KB and `Ws[8][128]` = 4 KB = 8 KB total, well inside the 64 KiB cap, leaving room for double
+buffering.
+
+Register cost: 64 outputs. Held as packed f16 accumulators along k plus an f32 flush pair, that is 32 HV2 + 32 f32
+≈ 64-96 VGPRs, which lands in the **8-16 wave/SIMD** occupancy band — the same band the current kernel occupies.
+
+**Measured** (`micro mix 20000`, shader `ml_mix`, identical accumulator count, only the ratio changes):
+
+| Mode | LDS loads/FMA | Achieved FMA rate | vs no-load peak |
+|---|---|---|---|
+| 0 | 0.625 (today) | **4,215 GFMA/s** | 41 % |
+| 1 | 0.250 (8×8) | **9,689 GFMA/s** | **95 %** |
+| 2 | 0 (reference) | 10,224 GFMA/s | 100 % |
+
+**2.30× from register blocking alone, and it puts the loop at 95 % of the arithmetic peak.** The hypothesis is
+confirmed, not merely plausible. On the GEMM path that is 2.54 s → 1.1 s, and it is the single largest remaining
+lever. This is also exactly what llama.cpp's `mmq` does, and why it reaches high utilisation at these shapes.
+
+Caveat to keep honest: this microbenchmark has no global weight traffic and no trellis decode. The real kernel keeps
+the 13 % decode and the 19 % input load, so the delivered gain will be smaller than 2.30× — the projection in §9 uses
+1.5-2.3× for that reason.
+
+## 3. Lazy KV allocation frees 4.3 GB of VRAM for experts
+
+Measured in `sage.rs` (lines 419-421, 536-538): the KV cache is allocated at `max_ctx = 262,144` for every attention
+layer, up front, regardless of the prompt.
+
+| Buffer | Per layer | × 10 layers |
+|---|---|---|
+| K (f16) | 268 MB | 2.68 GB |
+| V (int8) | 134 MB | 1.34 GB |
+| V scales (f32/32 dims) | 17 MB | 0.17 GB |
+| Sparse metadata | 12.6 MB | 0.13 GB |
+| **Total** | **432 MB** | **4.32 GB** |
+
+At the 7,183-token prompt those buffers need **115 MB**. So **4.2 GB of the 15.35 GiB card sits unused during the
+whole prefill** — 27 % of VRAM. At 1.57 MB per expert, that is **2,672 experts**, on top of the ~4,876 resident at
+`expert-gib 11` out of 7,680.
+
+Consequence: host-resident experts drop from 37 % toward ~2 %. The gib-7 → gib-11 experiment (5,508 → 2,804 host)
+bought 0.68 s; freeing another 2,672 should buy at least as much again, and possibly the removal of the ubatch-4096
+cliff (which is a VRAM-pressure cliff).
+
+**Implementation:** size KV from the actual sequence plus a growth margin, and reallocate-and-copy when a decode
+extends past it. Growth is rare and cheap (115 MB copy). Trade-off: a reallocation during decode must not fragment the
+arena, so allocate a growth-doubling policy with headroom.
+
+## 4. Layer-major scheduling — analysed, and it does **not** pay
+
+The engine loops chunk-major: `for chunk in tokens.chunks(u) { for l in 0..40 { ... } }`. Weights are therefore
+streamed **four times** per prompt. The obvious inversion (one pass per layer, all tokens) would cut that to one — but
+it also multiplies expert diversity:
+
+| Schedule | Active experts per layer | Weight bytes read per layer | Per prompt (30 MoE layers) |
+|---|---|---|---|
+| ubatch 2048 (today) | ~26 per chunk × 4 chunks = 104 | 163 MB | 4.9 GB |
+| all 7,183 tokens | ~256 (every expert) | 402 MB | 12.1 GB |
+
+Layer-major reads **2.5× more expert weight bytes**. It only pays if the experts are already VRAM-resident, in which
+case DRAM traffic (12 GB at 506 GB/s = 24 ms) is irrelevant and the win is purely larger GEMMs (M ≈ 224 per expert
+instead of 79). Verdict: **do not invert the loop.** Revisit only after section 3 makes almost all experts resident,
+and then as a separate measured experiment, not as a premise.
+
+## 5. Attention sits at 8 % of peak — the constraint is the key loop, not the registers alone
+
+`p_attn` does 4.2 TFLOP (already causal — the key loop is capped per row) in 1.09 s = **3.9 TFLOP/s = 8 % of packed
+peak.** Per chunk of 64 keys the workgroup does: 8 subgroups × 8 keys × 8 heads, each a 256-dim dot through
+`add32` (5 shuffle steps per score). Per score: 64 multiplies for 256 dims across 32 lanes plus a 5-step reduction —
+so **reduction instructions are ~40 % of the arithmetic**, and half the score work is masked keys in the diagonal
+chunks.
+
+That is not fixable by register budget alone. The structural options, none of them in the current plan:
+
+- **Score a 2D tile instead of a 1D row**: stage 64 keys × 256 dims of K in shared (32 KB as f16, inside the cap) and
+  let each subgroup compute 4 query rows against them, amortising the reduction over 4 scores instead of 1.
+- **Keep the reduction but feed it more work per step**: with K in shared, each lane can hold 4 partial dots from
+  different keys and reduce all four with one shuffle sequence using `subgroupClusteredAdd` on a `vec4`.
+- **Skip fully-masked diagonal groups more aggressively** than the current per-key `n` test — but that is a minor
+  effect next to the first two.
+
+Expected if the amortisation works: **2-3× on attention** (1.09 s → 0.4-0.55 s). This is now the second-largest lever
+after the GEMM, and it is independent of it.
+
+## 6. Chunked (parallel) GDN scan
+
+`p_gdn` is 30 layers of a sequential recurrence over tokens, 447 ms. A chunked formulation — the standard gated-delta
+approach — turns the intra-chunk part into matrix products and the inter-chunk part into a state carry, which is how
+Mamba-2 fast kernels get parallelism out of an inherently sequential op. At the prefill sizes here (7,183 tokens, 30
+layers) the intra-chunk work becomes the bulk and runs at GEMM efficiency instead of elementwise efficiency.
+
+Expected **0.2-0.3 s** (447 ms → 150-250 ms). Effort: high, it is a new kernel and a new state layout. Third priority.
+
+## 7. Overlap the memory-bound passes with the compute-bound ones
+
+`p_moe` (elementwise rotates) is 764 ms and 13 % of the prompt; it moves bytes and does almost no arithmetic. The GEMM
+path is the opposite. RDNA2 exposes two async compute queues, and Vulkan can submit the rotate chain for layer *l+1*
+concurrently with the GEMMs of layer *l* on a second queue with semaphore dependencies.
+
+Expected **0.2-0.4 s** if the queues interleave well; risk that they do not, because both compete for the same LDS and
+L2. Cheap to prototype (one extra queue and two semaphores), and it is the only idea here that reduces wall-clock
+without reducing work. Tell-tale to check first: run the rotate pass alone and confirm it is memory-bound.
+
+## 8. Check the trellis read pattern against the 128-byte fetch granularity
+
+The same-card profile measures **128 B fetch granularity**, with a fully proportional penalty for sparse access. The
+trellis decode reads weight tiles as scattered `u32`s. If a wave's reads do not cover at least 128 contiguous bytes per
+access group, bandwidth is wasted in direct proportion. This is unmeasured here and cheap to check: instrument the
+decode path, or reason from the tile strides. If it is bad, re-laying the checkpoint out in tile order **on disk** is a
+one-time transform of 19 GB and pays for itself on every load.
+
+## 9. Revised arithmetic
+
+Full budget for 4,000 tok/s is 1.80 s: GEMM ≤ 1.0 s (31 TFLOP/s = 63 % of packed peak), attention ≤ 0.30 s
+(14 TFLOP/s = 28 % of peak), everything else ≤ 0.5 s.
+
+| Lever | Section | Expected | New total |
+|---|---|---|---|
+| today | — | — | 6.17 s |
+| 8×8 register blocking | §2 | **2.30× measured** in isolation; 1.5-2.3× projected on the GEMM path | 3.6-4.5 s |
+| Lazy KV | §3 | 0.3-0.7 s | 3.2-4.2 s |
+| Attention retile | §5 | 2-3× on attention | 2.7-3.9 s |
+| Rotate overlap | §7 | 0.2-0.4 s | 2.5-3.7 s |
+| Chunked GDN | §6 | 0.2-0.3 s | 2.3-3.5 s |
+| Trellis layout | §8 | unknown, 0-10 % | 2.2-3.5 s |
+
+Order by leverage per unit effort: **§2 (register blocking) → §3 (lazy KV) → §7 (overlap) → §5 (attention retile) →
+§6 (GDN) → §8**. Sections 2 and 3 together are probably enough to pass 2,000 tok/s; 4,000 needs all six and the GEMM
+at the top of its range.
+
+Note what is *not* on this list: nothing here changes the semantics of the model, the quantisation, or the features.
+Every item is a scheduling, tiling, or allocation change.

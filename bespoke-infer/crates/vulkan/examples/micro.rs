@@ -24,6 +24,32 @@ fn main() -> anyhow::Result<()> {
     let simd_clk = 320.0 * 2.45e9;
     println!("{}  subgroup={}  iters={}  groups={}", vk.name, vk.subgroup_size, iters, groups);
 
+    if args.first().map(|a| a == "mix").unwrap_or(false) {
+        // Load:FMA ratio experiment: same accumulator count, different shared-load pressure.
+        println!("{:<6} {:>8} {:>8} {:>10} {:>9} {:>7}", "mode", "lds/fma", "lds", "fma", "GFMA/s", "ms");
+        for (mode, loads, fmas, label) in [(0, 20.0, 32.0, "0.625"), (1, 16.0, 64.0, "0.250"), (2, 0.0, 32.0, "0")] {
+            let p = vk.pipe("ml_mix", spirv::ML_MIX, 20, 32)?;
+            let mut rec = Rec::new(&vk)?;
+            let push = || Push::new().ptr(out.addr).i(iters).i(mode).f(0.0);
+            rec.begin(&vk)?;
+            rec.dispatch(&vk, &p, &push(), (groups, 1, 1));
+            rec.run(&vk)?;
+            let mut ts = vec![];
+            for _ in 0..5 {
+                rec.begin(&vk)?;
+                rec.dispatch(&vk, &p, &push(), (groups, 1, 1));
+                let t0 = std::time::Instant::now();
+                rec.run(&vk)?;
+                ts.push(t0.elapsed().as_secs_f64());
+            }
+            let t = median(ts);
+            let fma_total = threads * iters as f64 * fmas;
+            let lds_total = threads * iters as f64 * loads;
+            println!("{mode:<6} {label:>8} {:>8.2e} {:>10.2e} {:>9.1} {:>7.2}", lds_total / t, fma_total / t, fma_total / t / 1e9, t * 1e3);
+        }
+        dev.free_all(&vk);
+        return Ok(());
+    }
     if args.first().map(|a| a == "cap").unwrap_or(false) {
         match vk.pipe("ml_cap", spirv::ML_CAP, 20, 32) {
             Ok(p) => {
