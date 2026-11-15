@@ -2298,3 +2298,20 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   uses q8 at all) only when max context > BESPOKE_KV_RESIDENT.
 - Served (interleaved, 2 each): pf32k 13,142-13,246 vs 13,467-13,725 ms (~−3 %); pf8k 3,260-3,406 vs 3,222-3,261
   (neutral; most of an 8k prompt is under the budget); turn512 unchanged within noise.
+
+## L-155 · G.S4 D2: decode probes against Strata's round structure — none kept
+- Strata dec8k (node trace, prof/strata-d7ud): 2,176 kernels per round (≈ ours), kernel time 25.0 ms per round in
+  20.6 ms busy (ours ~33.5 in ~28.5). Its main stream carries 12.2 ms; experts (native_gu_swiglu / down_multi) and its
+  PCIe fetch (fetch_blobs 2.8 ms per round) run on side streams. Per category vs ours: dense GEMVs ≈ equal, expert
+  kernels ≈ equal (~5.2-5.5 ms), HC ours 2.8 vs 3.8, CPU-wait spin ≈ equal (1.5) — the difference is the staging:
+  gq_stage_part 6.9 ms per round vs ~2.8 (we stage ~55-100 experts a round over PCIe, Strata ~33 routes; similar
+  total misses, but its CPU serves ~80 % of them, ours ~45 %).
+- BESPOKE_PROF=ev (greedy, CPU tier off): moe_experts 14.6 of 33.8 ms per round (event-inflated).
+- Background promotions (Strata's adaptive swaps: this round's non-staged misses copied host→device on the copy
+  stream after the rollback launch, the next forward waits): 5-13 per round pass the score test; unique hit rate
+  83-89 % with or without — CPU-served misses are mostly one-off. Reverted.
+- CPU tier cap 2 / 3 / 4 (sim/ds.sh, 3 seeds × dec8k / dec32k): 12.99 / 12.93 / 13.97 ms per token. The tier costs
+  ~95 µs per expert (170.6 µs per post at 1.76 experts, 225.3 at 2.36; BESPOKE_CPU_STATS) — IQ codebook decode bound.
+- Shared expert on a side stream inside the verify graph (stream override for the GEMV helpers, fork / join by
+  events): greedy deep32k 75.3 / 74.6 vs 79.1 / 77.6 t/s (−4 %, identical tokens). Reverted.
+- sim/ds.sh / pfs.sh: EXTRA now replaces keys already in the bundle (a duplicate TOML key failed the shell start).
