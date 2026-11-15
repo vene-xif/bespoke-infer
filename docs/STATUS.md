@@ -70,9 +70,10 @@ Nothing on VENE (G.S3 work between runs). cherry: nothing of ours.
 
 ## Now (G.S3, owner 2026-11-15: parity with Strata on decode and prefill)
 
-Same quant (unsloth UD-IQ3_XXS), served: prefill pf8k 2,260-2,370 tok/s (Strata 2,593), turn512 615-640 (660), pf32k
-2,300-2,360 (2,758); decode ~75-80 t/s (93). Today's prefill steps are byte-identical in output (cuda L-143..L-148): from
-pf8k ~2,050 / pf32k ~2,050. Next: attention and GDN at depth, f16 producers, decode GEMVs at t = 3 (HANDOFF §7).
+Same quant (unsloth UD-IQ3_XXS), served: prefill pf8k 2,260-2,400 tok/s (Strata 2,593), turn512 615-645 (660), pf32k
+2,300-2,400 (2,758); decode ~75-80 t/s (93). Today's prefill steps are byte-identical in output (cuda L-143..L-152): from
+pf8k ~2,050 / pf32k ~2,050. Next: prefill attention at depth, GDN prep, decode expert path (HANDOFF §7). Found: GGUF
+prefill depends on pass length (pre-existing, L-152) — to fix.
 
 ## Requests to the owner
 

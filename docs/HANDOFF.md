@@ -99,8 +99,8 @@ engine) by ≥ 20 % on every workload W1–W5 at equal or better KL**, with qual
 
 - Main model: unsloth UD-IQ3_XXS GGUF in our core (Phase G). Serving bundle: CPU tier cap 2 on 5 pinned workers, MTP,
   n-gram table pk12 (lossless; the GGUF's own IQ4_NL table costs 21-case KL +0.009, rejected, cuda L-143).
-- **vs Strata on the same quant** (served, seeded, warm; sim/pfs.sh, sim/ds.sh): prefill pf8k ~3.25-3.40 s (2,260-2,370
-  tok/s; Strata 2,593), turn512 ~615-640 (660), pf32k ~13.8-14.2 s (2,300-2,360; 2,758). Decode ~12.6-13.4 ms/token
+- **vs Strata on the same quant** (served, seeded, warm; sim/pfs.sh, sim/ds.sh): prefill pf8k ~3.2-3.4 s (2,260-2,400
+  tok/s; Strata 2,593), turn512 ~615-645 (660), pf32k ~13.6-14.1 s (2,300-2,400; 2,758). Decode ~12.5-13.4 ms/token
   multi-seed (~75-80 t/s; Strata 10.75 ms = ~93 t/s).
 - Prefill KL (4 cases, sim/pfab.sh) 0.149291 — every G.S3 prefill step since L-142 is byte-identical.
 - 21-case decode KL (no CPU tier) 0.1334.
@@ -119,12 +119,17 @@ are at parity (3.8 s per pf32k); our cold 77 GB n-gram table falls out of the pa
 
 ## 7. Concrete next plans (in order)
 
-1. Prefill pf32k remaining gap (~2.3 s): attention 1.94 s vs Strata 1.47 (our 4-token tile walks a key union 1.8-1.95×
-   a row's selection; Strata: per-token blocks over int8 KV — L-147 stats); GDN 1.04 vs 0.69 s; f16 conversions before
-   gg_hgemm4 0.2 s (have the producers write f16); idle ~1 s warm (routing host sync 0.15 s, staging waits).
-2. Decode (~28 vs ~22.5 ms per round): Q6_K GEMVs at t = 3 run 360-590 GB/s vs ~800 read ceiling (gemv_bench); staged
-   copies (55-100 experts / round over PCIe) partly exposed behind phase 0; CPU tier share smaller than Strata's.
-3. Then D.8 drift re-check, D.9 decode at 200k (OOM), G.7.
+1. Prefill attention at depth (attn_tile_cq 1.62 s per pf32k vs Strata's prompt_attn_i8v3 0.98): K / V chunks are
+   gathered synchronously (global → registers → shared, then a barrier) — pipeline the gathers with cp.async
+   (double-buffered chunks or 16-key chunks), and/or cut the 4-token union walk (1.8-1.95× a row's keys, L-147 stats).
+2. GDN prep (gdnc_prep 0.20 s vs Strata 0.08) and the f16 conversions before gg_hgemm4 (0.18 s per pf32k: have the
+   producers write f16); dense small-K GEMMs (shared down, K 640) on gg_hgemm4 are prologue-heavy.
+3. GGUF prefill pass-length dependence (L-152): the later checkpoint / last logits differ between one pass and
+   segmented passes — make the expert kernels agree per row (gemm3 vs the 64 × 64 kernel) and re-run gpu-ckpt-check.
+4. Decode (~28 vs ~22.5 ms per round, ~78-80 vs 93 t/s): node-level traces inflate graph launches (L-151) — use
+   BESPOKE_HOST_TIME / graph-level traces for host gaps. Expert path in-engine (~8 ms per round incl. CPU-tier wait
+   1.5 ms) vs Strata's ~3.4 ms + CPU share; study Strata's verify profiler (wrap/strata-vprof-ud3xxs.json) per phase.
+5. Then D.8 drift re-check, D.9 decode at 200k (OOM), G.7.
 
 ## 8. Open items for the owner (also in STATUS)
 
@@ -141,4 +146,4 @@ are at parity (3.8 s per pf32k); our cold 77 GB n-gram table falls out of the pa
 - nsys configs for the bundle: `/mnt/barbara/bespoke/prof/gguf-nsys.toml` (graph) and `gguf-nsys-node.toml` (node).
 - **cherry:** nothing of ours running. /tmp is a 16 GB tmpfs (other sessions' files use ~12 GB).
 
-_Last updated: 2026-11-15 (G.S3 prefill L-143..L-148)._
+_Last updated: 2026-11-15 (G.S3 L-143..L-152)._
