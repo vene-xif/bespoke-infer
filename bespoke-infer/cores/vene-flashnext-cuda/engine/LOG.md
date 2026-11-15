@@ -2356,3 +2356,22 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   stream it waited for the early shared expert. Byte-identical. Served (runs 2-4 of an interleaved set; the first run
   after a build is always slow — cold n-gram table): pf8k 3,198 vs 3,222 / 3,242 ms, pf32k 13,164 vs 13,135 / 13,251
   (noise-level). Kept (hides host planning in the trace).
+
+## L-159 · G.S4: Strata's n-gram methods (double buffer, preload); Q8_0 table rejected; shared expert early opt-in
+- Strata's source (src/prefill/prefill.cpp ple_gather / ple_land, src/kernels/ngram.cpp): chunk-major prefill; a chunk's
+  PLE rows are gathered on a thread into one of two pinned buffers — the first chunk's beside layer 0, every later
+  chunk's during the whole previous chunk. Table reads: PleIo::Direct (O_DIRECT, 256 in flight, 1M-row cache) by
+  default; its residency policy picks `--ple-io ram` when table + expert arena fit the free RAM (our parity runs: 26.8 GiB
+  table, faulted in on 16 threads in 8.9 s at start, not locked — RLIMIT_MEMLOCK — so reclaimable).
+- Ported: (1) the next pass's rows gathered in full on a thread during the current pass (second buffer; was page-cache
+  warming only): pf32k second-pass wait 77-135 → ~46 ms. BESPOKE_PF_NG_NEXT=0: warming. (2) NgramTable::preload: the
+  table files read into the page cache on 16 threads (64 MB pieces, fadvise WILLNEED) up to MemAvailable minus
+  BESPOKE_NG_PRELOAD_RESERVE_GIB (16) after everything is pinned, before serving: 46.7 GiB (~60 % of the 77 GB lossless
+  table) in 16.5 s. On the repeated-prompt benchmark it hurt (it evicts rows earlier runs cached; pass-1 waits 337-538
+  vs 161-188 ms, pf32k ~2 % slower) — opt-in (BESPOKE_NG_PRELOAD=1 / async) until measured on fresh prompts.
+- Q8_0 table (ggml blocks, 170 B a row, 54.4 GB — would fit in RAM for a full preload): 21-case KL 0.1334 → 0.1367
+  (+0.0034; IQ4_NL +0.0092). REJECTED by the owner (lossless only); converter and reader removed.
+- Shared expert before the routing round trip (L-158): default back to off — holding its rows × 2,560 output through the
+  MoE (~168 MB at 16k rows) ran 16k-row passes out of memory inside the 1.5 GB serving margin (HTTP 500s); served speed
+  was neutral, unverified by trace (copy-stream read-back may wait behind pool copies). BESPOKE_PF_SHARED_EARLY=1 opts in.
+- NB: another session on cherry commits with a broad add; this work landed inside its commit b964fe0.

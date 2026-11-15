@@ -1609,3 +1609,12 @@ Entry template:
 ## G.S4 P2 · int8 prefill attention · 2026-11-15
 - Done: owner goal +10 % over Strata on prefill and decode (WORKPLAN G.S4); attn_q8 on the q8 records (cuda L-154).
 - Measured: pf32k ~13.2 s (~2,470 tok/s), KL +0.0025 on 4k cases (q8 rounding of the pass's own keys).
+
+## G.S4 · step maps vs Strata, decode attention, n-gram methods · 2026-11-15
+- Done: owner method — profile both engines step by step, port Strata's method wherever ours is slower (cuda
+  L-156..L-159). tools/catprof.py (decode) and tools/catpf.py (prefill) step maps; sim/sds.sh (Strata twin of ds.sh);
+  decode attention on Strata's kernel by default; Strata's double-buffered n-gram rows; table preload (opt-in);
+  Q8_0 table built, measured, rejected (lossless only); shared expert early made opt-in.
+- Measured: matched decode Strata 10.65 ms/token vs ours ~12.2; prefill pf8k ~2,380-2,440 vs 2,520, pf32k ~2,450-2,520
+  vs 2,817 (Strata today, profilers on). Remaining gaps: decode staging +4.5 ms / round, dense GEMVs +2.3 (in-engine),
+  routing +0.6; prefill n-gram waits, dense GEMM +620 ms, HC +200, GDN +170, routing +100, pass-start mapping ~+130.

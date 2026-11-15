@@ -607,9 +607,18 @@ reference, not a code base (bespoke-infer CLAUDE.md: from-scratch engine).
     - [ ] D1 Decode: CPU tier to ~60 µs per expert in the engine; expert kernels beside the staging copy; small kernels.
   - [ ] G.S4 (owner 2026-11-15: stable, consistent +10 % over Strata on prefill AND decode; targets pf8k >= 2,850,
     turn512 >= 726, pf32k >= 3,035 tok/s, decode >= ~102 t/s multi-seed; KL gated). Order:
-    - [ ] P2 int8 prefill attention on the q8 KV store (Strata's prompt_attn_i8v3 design; drops kv_deq staging).
-    - [ ] P3 HC down / router on a split-K tensor-core GEMM; f16 producers for the dense inputs; GDN prep.
-    - [ ] D2 decode expert path per phase vs Strata; staging / CPU-tier balance; cache capacity (margin).
+    Owner method (2026-11-15): step maps of both engines; every step >= Strata's, else port Strata's method (read its
+    source first). Lossless n-gram table only.
+    - [x] P2 int8 prefill attention on the q8 KV store (cuda L-154; KL +0.0025 on 4k cases).
+    - [x] Step maps (L-156 decode, L-158 prefill); decode attention on Strata's kernel (L-157).
+    - [~] N-gram: double buffer done (L-159); preload opt-in pending a fresh-prompt measurement; then Strata's Direct
+      reader (O_DIRECT, deep queue, row cache) and a smaller exposed first gather.
+    - [ ] P3 dense GEMM: hg5 (CUTLASS features: precomputed iterators, split cp.async issue, vector epilogue) vs hgemm4 /
+      cuBLAS, wire in; f16 producers for the dense inputs (0.18 s per pf32k).
+    - [ ] D2 decode: port Strata's verify orchestration (row-group pipelining, host-planned CPU / PCIe split, flat fast
+      PCIe fetch) — staging is +4.5 ms per round.
+    - [ ] P4 smaller prefill gaps: HC, GDN prep, routing host time, pass-start pool mapping, per-chunk host gaps.
+    - [ ] Re-measure both engines (ds / sds, pfs), then +10 %.
 - [ ] G.7 Then: copy Strata's GGUF-side methods directly (its MMVQ-style expert GEMV, its draft layer), GGUF MTP.
 
 ## Phase 3: quant kit (reusable tool) and tiers

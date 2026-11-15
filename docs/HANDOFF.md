@@ -95,55 +95,64 @@ engine) by ≥ 20 % on every workload W1–W5 at equal or better KL**, with qual
   apps there: always check for a running bespoke process first and never start a second one** (one start of a second
   copy got the owner's Claude app OOM-killed on 2026-11-08). VENE and cherry work don't conflict.
 
-## 5. Where things stand (numbers, 2026-11-15, GGUF bundle `configs/shell-vene-gguf.toml`)
+## 5. Where things stand (numbers, 2026-11-15 evening, GGUF bundle `configs/shell-vene-gguf.toml`)
 
-- Main model: unsloth UD-IQ3_XXS GGUF in our core (Phase G). Serving bundle: CPU tier cap 2 on 5 pinned workers, MTP,
-  n-gram table pk12 (lossless; the GGUF's own IQ4_NL table costs 21-case KL +0.009, rejected, cuda L-143).
-- **vs Strata on the same quant** (served, seeded, warm; sim/pfs.sh, sim/ds.sh): prefill pf8k ~3.2-3.4 s (2,260-2,400
-  tok/s; Strata 2,593), turn512 ~615-645 (660), pf32k ~13.6-14.1 s (2,300-2,400; 2,758). Decode ~12.5-13.4 ms/token
-  multi-seed (~75-80 t/s; Strata 10.75 ms = ~93 t/s).
-- Prefill KL (4 cases, sim/pfab.sh) 0.149291 — every G.S3 prefill step since L-142 is byte-identical.
-- 21-case decode KL (no CPU tier) 0.1334.
+- Main model: unsloth UD-IQ3_XXS GGUF in our core (Phase G). Bundle: CPU tier cap 2 on 5 pinned workers, MTP, KV q8
+  (stored; streamed, 32k cells resident), n-gram table pk12 (**lossless only — owner**; IQ4_NL +0.0092 and Q8_0 +0.0034
+  21-case KL both rejected).
+- **Matched vs Strata (same quant, seeds, points; sim/ds.sh + sim/sds.sh, sim/pfs.sh):** decode ~12.2 ms/token (~82 t/s)
+  vs Strata 10.65 (~94); pf8k ~2,380-2,440 vs 2,520; pf32k ~2,450-2,520 vs 2,817; turn512 ~620-650 vs ~676 (NB Strata's
+  turn512 prefills ~1,030 tokens, ours ~520 — not like for like).
+- Prefill KL (4 cases, sim/pfab.sh) 0.149291 (f16 KV path) / 0.151767 with the q8 store's int8 attention (L-154).
+  21-case decode KL (no CPU tier) 0.1334.
 
 ## 6. What I'm doing right now, and why
 
-**G.S3 (owner 2026-11-15): reach Strata parity on decode AND prefill, copying Strata's design for each bottleneck.**
-Prefill steps landed today (cuda LOG L-143..L-148, all bit-identical): HC inject+norm fusion, n-gram gather on a thread
-at 256 reads in flight, whole-pass dense launches + shared-input weights in one launch, gg_hgemm4 (cutlass-style dense
-GEMM, 84-91 TF sustained vs 56-72), compact per-chunk MoE combine, residual rows in place, HC with f16 normalized rows.
-Strata's own pf32k / pf8k kernel traces on this quant: `/mnt/barbara/bespoke/prof/strata-ud-pf/` (L-146 has the map).
+**G.S4 (owner 2026-11-15): parity, then stable +10 %, on prefill AND decode. Method (owner, firm): profile both engines
+step by step; wherever ours is slower, read Strata's source and port its method — never report a gap without having
+checked how Strata does it.** Step maps: decode `tools/catprof.py` (cuda L-156), prefill `tools/catpf.py` (L-158).
 
-Key facts found: the 3090 is power-capped (280 W → ~1.2 GHz under tensor GEMMs); Strata's experts (int8 MMQ) and ours
-are at parity (3.8 s per pf32k); our cold 77 GB n-gram table falls out of the page cache between sessions (Strata's
-28.8 GB stays); the decode cache hit rate is comparable to Strata's (82-87 % unique per round).
+At or ahead of Strata: prefill attention (int8 on the q8 records, L-154), prefill experts, decode attention (Strata's
+kernel, L-157), decode HC, GDN in decode, CPU wait. Behind: decode PCIe staging (+4.5 ms per round: we stage ~2× the
+experts; Strata pipelines row groups so one group's PCIe / CPU wait overlaps the other's compute, plans the CPU / PCIe
+split on the host, fetches the PCIe share in one flat fast copy), decode dense GEMVs (+2.3 ms in-engine; equal in
+isolation), prefill n-gram waits, dense GEMM (+620 ms; Strata = cuBLAS cutlass 256x128_32x3 at ~100 TF, ours ~82 TF
+in-engine), HC +200, GDN +170, routing +100, pass-start pool mapping ~+130 ms.
+
+Facts that matter: the 3090 is power-capped (280 W, ~1.2 GHz under tensor GEMMs); served A/Bs drift ±2-5 % and the
+first run after a build is slow (cold n-gram table) — interleave and discard it; node-level nsys traces inflate graph
+launches (L-151); Strata's verify profiler stamps only its first row group.
 
 ## 7. Concrete next plans (in order)
 
-1. Prefill attention at depth (attn_tile_cq 1.62 s per pf32k vs Strata's prompt_attn_i8v3 0.98): K / V chunks are
-   gathered synchronously (global → registers → shared, then a barrier) — pipeline the gathers with cp.async
-   (double-buffered chunks or 16-key chunks), and/or cut the 4-token union walk (1.8-1.95× a row's keys, L-147 stats).
-2. GDN prep (gdnc_prep 0.20 s vs Strata 0.08) and the f16 conversions before gg_hgemm4 (0.18 s per pf32k: have the
-   producers write f16); dense small-K GEMMs (shared down, K 640) on gg_hgemm4 are prologue-heavy.
-3. GGUF prefill pass-length dependence (L-152): the later checkpoint / last logits differ between one pass and
-   segmented passes — make the expert kernels agree per row (gemm3 vs the 64 × 64 kernel) and re-run gpu-ckpt-check.
-4. Decode (~28 vs ~22.5 ms per round, ~78-80 vs 93 t/s): node-level traces inflate graph launches (L-151) — use
-   BESPOKE_HOST_TIME / graph-level traces for host gaps. Expert path in-engine (~8 ms per round incl. CPU-tier wait
-   1.5 ms) vs Strata's ~3.4 ms + CPU share; study Strata's verify profiler (wrap/strata-vprof-ud3xxs.json) per phase.
-5. Then D.8 drift re-check, D.9 decode at 200k (OOM), G.7.
+1. N-gram (lossless): measure the preload on fresh prompts and set its default; port Strata's Direct reader (O_DIRECT,
+   256 in flight, 1M-row cache) and shrink the exposed first gather.
+2. Dense GEMM: benchmark hg5 (session scratchpad `hg5.h` / `hgcb2.h`, /tmp/ggcu on VENE; CUTLASS reference headers in
+   the syvai-vllm venv's flashinfer package) vs gg_hgemm4 and cuBLAS; wire in; f16 producers for the dense inputs.
+3. Decode: port Strata's verify orchestration (src/core/verify.cpp around the experts layer: flags A / B / CPU, groups,
+   fetch_blobs; src/program/generate.cpp pcie_frac).
+4. Smaller prefill gaps (HC, GDN prep, routing host time, pass-start mapping, per-chunk host gaps).
+5. Re-measure both engines; then +10 %. Later: GGUF prefill pass-length dependence (L-152), D.8 / D.9, G.7.
 
 ## 8. Open items for the owner (also in STATUS)
 
 - Quant decision (3.18 vs 3.68); cherry MVP route later (see STATUS).
+- A second Claude session works on cherry (cherry-sage-vulkan) and commits with a broad `git add` — it has swept this
+  session's uncommitted files into its commits twice (d0a343e, b964fe0) and does not push.
 
 ## 9. Machine state right now
 
-- **VENE:** nothing of ours running; Strata inactive. VENE swapped ~7.5 GB and ran memory compaction during parts of
-  2026-11-15 (served numbers drift ±5 %; interleave A/Bs). Untracked, not ours: `bespoke-infer/configs/shell-vene-a8.toml`,
+- **VENE:** nothing of ours running; Strata inactive. A stray `crates/vulkan/shaders/p_gemm.comp` edit was stashed
+  there (`git stash list`, "stray p_gemm.comp change …"). Untracked, not ours: `bespoke-infer/configs/shell-vene-a8.toml`,
   `docs/bw1-p1.jsonl`. Never `pkill -f` / `pgrep -f` with a pattern from your own command line.
-- Scripts (`/mnt/barbara/bespoke/sim/`): pfs.sh (served prefill points, bundle config), ds.sh (served decode, bundle
-  config, SEED=), pfab.sh (4-case prefill KL A/B + byte compare), ngcold.sh (evict the n-gram table, then pfs), g1kl.sh
-  (21-case KL; pass G= the unsloth dir). gs.sh defaults to Strata's GSQ IQ3_S on shell-vene.toml — not the bundle.
-- nsys configs for the bundle: `/mnt/barbara/bespoke/prof/gguf-nsys.toml` (graph) and `gguf-nsys-node.toml` (node).
+- Data: `/mnt/barbara/bespoke/models/flash-next-ngram-q8/` (54.4 GB, rejected Q8_0 table) can be deleted.
+- Scripts (`/mnt/barbara/bespoke/sim/`): pfs.sh (served prefill points), ds.sh (served decode, SEED=), sds.sh (Strata,
+  same protocol; CFG= wrapper config), pfab.sh (4-case prefill KL A/B + byte compare; pass BESPOKE_KV_RESIDENT=1024 to
+  exercise the q8 store), ngcold.sh (evict the n-gram table, then pfs), g1kl.sh / g1kl2.sh (21-case KL; G= unsloth dir,
+  NGD= table dir), catprof.py / catpf.py (also in bespoke-infer/tools). EXTRA="K=V" replaces bundle keys. gs.sh is the
+  old GSQ script, not the bundle.
+- nsys configs: `/mnt/barbara/bespoke/prof/gguf-nsys.toml` (graph), `gguf-nsys-node.toml` (node). Strata configs in
+  `/mnt/barbara/bespoke/parity/wrap/` (strata-ud3xxs.json; strata-dtime-ud3xxs.json = decode timing + verify profile).
 - **cherry:** nothing of ours running. /tmp is a 16 GB tmpfs (other sessions' files use ~12 GB).
 
-_Last updated: 2026-11-15 (G.S3 L-143..L-152)._
+_Last updated: 2026-11-15 evening (G.S4 L-154..L-159)._
