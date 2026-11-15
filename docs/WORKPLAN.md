@@ -595,7 +595,7 @@ reference, not a code base (bespoke-infer CLAUDE.md: from-scratch engine).
   profile a GGUF verify round; staged expert misses (reuse moe_stage / relabel admission); Strata's GGUF kernel methods
   (MMVQ-style int8 activations + dp4a, per-type tuned GEMVs); fused / batched expert GEMVs for verify rows; prefill
   dequant-GEMM kernels; then D.4-style comparison.
-  - [ ] G.S1 (from L-130) Slot size: one layer's experts (IQ4_XS gate/up + IQ4_NL down, 2.54 MiB) force 2.54 MiB slots;
+  - [x] G.S1 (cuda L-131: 8,200 slots, served dec8k 66.8 → 74.8 t/s, KL identical) Slot size: one layer's experts (IQ4_XS gate/up + IQ4_NL down, 2.54 MiB) force 2.54 MiB slots;
     the rest are ≤ 2.08 MiB. Oversize layers keep their down matrices in a static VRAM array (470 MB) and cache gate + up
     only → 2.08 MiB slots, ~+19 % slots net (Strata: 8,270 slots in the same VRAM). Gate: KL identical, served misses
     per round and ms per token.

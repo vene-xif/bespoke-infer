@@ -1941,3 +1941,17 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
 - Next: CPU tier to ≤ 100 µs per expert (per-256 activation scales with integer accumulation, one pool barrier,
   prefetch, measured on cold experts), more cache slots (one IQ4_XS layer forces 2.54 MiB slots: Strata has 8,270 slots
   vs our ~6,450), Strata's profile preload.
+
+## L-131 · G.S1: static downs for the oversized layer → 2.07 MiB slots, served +12 %
+- Expert sizes (unsloth UD-IQ3_XXS, per expert): IQ2_S + IQ4_NL 1.88 MiB (23 layers), IQ2_S + Q2_0 1.44 (3),
+  IQ3_XXS + IQ4_NL 2.08 (21), IQ4_XS + IQ4_NL 2.54 (layer 47). The one IQ4_XS layer set the slot size for all.
+- Change: ExpertStore picks the slot size S that maximizes (budget − static downs) / S over candidate sizes; every GGUF
+  layer above S keeps its down matrices statically in VRAM (`Engine::gg_dn`, 450 MiB for layer 47, allocated before
+  the cache budget), its ranges cover gate + up only (copies, cache, prefill pool, DMA pump all follow the ranges; the
+  CPU tier still reads the full expert in the pinned store). `gq_dn_static` builds the per-unique-expert down
+  addresses; prefill's moe_rows_gg reads downs there. A first rule (static above 1.1 × median) picked 22 layers → OOM.
+  BESPOKE_GG_DN_STATIC=0: off. The f32 (non-gq) expert paths refuse static layers.
+- Result: 6,242 → 8,200 slots (Strata: 8,270). KL identical (gk 3 cases: 0.173774 both). Served (seeded points,
+  interleaved, 2 rounds each): dec8k 66.9 / 66.7 → 75.3 / 74.3 t/s, dec32k 63.5 / 62.1 → 71.0 / 69.4 t/s (31.1 vs
+  34.9 ms per round). Same text in every arm (219 / 211 rounds).
+- Note: gs.sh's EXTRA now goes into the temp config's [core.env] (before, it only reached the shell, not the core).

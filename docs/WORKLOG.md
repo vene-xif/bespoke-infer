@@ -1511,3 +1511,11 @@ Entry template:
 - Verify rows (lin_rows / moe_gg_rows), prefill (gg_rows_gemm with 64 MB slabs; moe_rows_gg), dtype-faithful dense,
   quantized small tensors (unsloth). GSQ: 21-case KL 0.184; prefill-path KL matches decode; greedy spec == plain
   384/384; served through the shell at 34.8 t/s (8k) with correct chat output (cuda L-128). Unsloth KL running.
+
+## G.S1 · static downs for the oversized GGUF layer · 2026-11-15
+- Done: ExpertStore chooses the slot size maximizing slot count; layer 47's downs static in VRAM (Engine::gg_dn,
+  gq_dn_static kernel, prefill reads them). gs.sh passes EXTRA into [core.env].
+- Measured: slots 6,242 → 8,200; gk KL 0.173774 both arms; served seeded A/B interleaved ×2: dec8k 66.8 → 74.8 t/s,
+  dec32k 62.8 → 70.2 t/s (`G=<unsloth dir> TAG=… EXTRA="BESPOKE_GG_DN_STATIC=0|1" sim/gs.sh`).
+- Learned: a stray backgrounded `grep -r` over sim/ ran on VENE for 8 minutes during runs — check `ps` before timing.
+

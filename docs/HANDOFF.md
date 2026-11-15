@@ -149,6 +149,9 @@ BESPOKE_ADMIT_STAGED=1, as shell-vene.toml does), CPU tier built but off (BESPOK
 saturated, staging copy 350 µs per layer > its overlap window). GGUF defaults now: 320 staging slots. Next: CPU tier
 ≤ 100 µs per expert (now 330-350 in the engine), more cache slots (2.54 MiB slots forced by one IQ4_XS layer), profile
 preload.
+**G.S1 (cuda L-131): served 74.8 t/s at 8k, 70 at 32k** — the oversized IQ4_XS layer (47) keeps its downs static in
+VRAM, slots 2.54 → 2.07 MiB (6,242 → 8,200; Strata 8,270); KL identical; BESPOKE_GG_DN_STATIC=0 reverts. gs.sh EXTRA
+now reaches the core's env. Next: G.S2 CPU tier, profile preload, then the dense Q6_K cost.
 Tools: `sim/gk.sh` (quick KL + t/s, CASES= EXTRA=), `sim/gp.sh` (nsys of spec-eval), `sim/gs.sh` (shell + served
 points), scratch `unit_check.cu` (unpacker exactness).
 
