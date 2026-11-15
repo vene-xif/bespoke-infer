@@ -400,6 +400,31 @@ impl<'a> Engine<'a> {
         let (out, inp) = (w.shape[0], w.shape.iter().skip(1).product::<usize>());
         let mut y = tmp::<f32>(&s, t * out)?;
         let (ti, oi, ii) = (t as i32, out as i32, inp as i32);
+        // G.S3 P1: f16 weights over many rows → gg_hgemm (x to f16 in 1,024-row chunks; per-row results independent of t).
+        if w.wtype == 0 && t >= 256 && inp % 32 == 0 && std::env::var("BESPOKE_PF_HGEMM").as_deref() != Ok("0") {
+            if let Some(k) = self.gg_k.as_ref() {
+                const TC: usize = 1024;
+                let mut xh = tmp::<u16>(&s, TC.min(t) * inp)?;
+                let mut t0 = 0;
+                while t0 < t {
+                    let tc = TC.min(t - t0);
+                    {
+                        let xs = x.slice(t0 * inp..(t0 + tc) * inp);
+                        let nn = (tc * inp) as i64;
+                        let mut b = s.launch_builder(&k.to_f16);
+                        b.arg(&xs).arg(&nn).arg(&mut xh);
+                        unsafe { b.launch(flat(tc * inp))? };
+                    }
+                    let mut ys = y.slice_mut(t0 * out..(t0 + tc) * out);
+                    let (mi, ni, ki, ldy, n0i) = (tc as i32, out as i32, inp as i32, out as i32, 0i32);
+                    let mut b = s.launch_builder(&k.hgemm);
+                    b.arg(&xh).arg(&w.data).arg(&mut ys).arg(&mi).arg(&ni).arg(&ki).arg(&ldy).arg(&n0i);
+                    unsafe { b.launch(LaunchConfig { grid_dim: (out.div_ceil(128) as u32, tc.div_ceil(128) as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })? };
+                    t0 += tc;
+                }
+                return Ok(y);
+            }
+        }
         // v2 (coalesced weights, split-K, deterministic reduce) unless BESPOKE_PF_DENSE=v1 / f32.
         let mode = std::env::var("BESPOKE_PF_DENSE").unwrap_or_default();
         if (mode != "v1" && mode != "f32") || w.wtype >= 2 {
