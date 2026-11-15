@@ -152,8 +152,13 @@ preload.
 **G.S1 (cuda L-131): served 74.8 t/s at 8k, 70 at 32k** — the oversized IQ4_XS layer (47) keeps its downs static in
 VRAM, slots 2.54 → 2.07 MiB (6,242 → 8,200; Strata 8,270); KL identical; BESPOKE_GG_DN_STATIC=0 reverts. gs.sh EXTRA
 now reaches the core's env. Next: G.S2 CPU tier, profile preload, then the dense Q6_K cost.
-**cuda L-139 (prefill, current): served pf8k ~1,920 / turn512 ~600 / pf32k ~1,920 tok/s** (Strata 2,593 / 660 /
+**cuda L-139..L-141 (prefill, current): served pf8k ~1,950 / turn512 ~580 / pf32k ~1,970 tok/s** (Strata 2,593 / 660 /
 2,758): grouped expert GEMMs, gg_hgemm, prompt CPU share. `sim/pfs.sh` measures them with the bundle config.
+**Decode (L-140): greedy deterministic A/Bs now (gpu-spec-eval, CPU tier off) — served multi-seed is too noisy for
+<3 % effects. Done: two-rows GEMV, parallel uplan, split staging copy (+1.5 % each-ish). Gap: staging copy on the
+critical path (~5.5 ms per round vs Strata ~1.5 ms), CPU tier compute-bound at ~87 µs per expert in the engine.
+Prefill gap: GEMMs (~1.8 s vs Strata's ~0.86 s int8 MMQ at 8k; our int8 MMQ study parked at 60 TOPS, L-141), HC,
+gather / combine, the start gap.**
 **cuda L-138 (current): GGUF bundle = configs/shell-vene-gguf.toml** (unsloth UD-IQ3_XXS, fused gate/up kernel, CPU tier
 cap 2 on Strata's CPU arithmetic and core pinning; 21-case KL 0.1338). Multi-seed served mean ~79 t/s (12.66 ms per token) vs
 Strata ~93 t/s on the same quant; seed-1234 numbers alone are misleading (68-84 t/s spread). Gap: ~5 ms per verify

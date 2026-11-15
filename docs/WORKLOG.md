@@ -1575,3 +1575,8 @@ Entry template:
 - Measured: greedy plain decode +2 %, spec +1 %; served multi-seed ~79 t/s (noise-limited). Prefill (L-139 follow-ups):
   hc_upmix2, weight cache, f32-input hgemm → pf8k ~1,920 / turn512 ~600 / pf32k ~1,920.
 
+## G.S3 · int8 MMQ study, device embedding · 2026-11-15
+- Done: tensor-throughput microbench (int8 = 2× f16 here), int8 grouped expert GEMM variants (bench only; parked at
+  ~60 TOPS — occupancy-bound), device embedding gather in GGUF prefill (cuda L-141).
+- Measured: served pf8k ~1,950 / turn512 ~580 / pf32k ~1,970 tok/s; decode ~79 t/s multi-seed.
+

@@ -2116,3 +2116,18 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   plain +2 %. BESPOKE_GQ_SPLIT_STAGE=0: one copy.
 - Tried: CPU tier on 10 SMT workers (cores 2-11): no faster than 5 (the kernel is compute-bound per core).
 
+## L-141 · G.S3: int8 MMQ study (parked), device embedding in prefill, measured state
+- Tensor throughput on this 3090 (unlocked): int8 m16n8k32 283.6 TOPS, int8 m16n8k16 283.1 (k16 at full rate), f16
+  f32-acc 141.9 — int8 is 2× and per-16 scales cost nothing in mma shape. Strata's prefill mul_mat_q (ggml MMQ) covers
+  experts and dense in ~0.86 s at 8k where our f16 GEMMs spend ~1.8 s.
+- gg_moe_mmq study (bench only, scratchpad mmq.h / mmq_bench.cu): weights decoded to int8 + integer sub-scales,
+  x int8 per 32, mma.m16n8k16.s8 per half, c0·is0 + c1·is1 in int32, one f32 scale per block. 128×128×32: 50-52
+  TOPS; K step 64 (all threads decode): 60.5 (= our f16 gemm3 59); 2 blocks per SM via 128-register cap: spills,
+  13 TOPS; 128×64 tiles: 47-51. ncu (K64): 8 warps per SM (190 registers, 57 KB smem), issue slots 42 %, latency-
+  bound. Matching ggml MMQ needs a deeper redesign (more warps per SM at a large tile). Parked; reopen for prefill GEMMs.
+- GGUF prefill embedding from the pinned GGUF table on the device (decode already used it; was host rows from the
+  checkpoint replicated per stream, ~300 MB copied for 8k): pf8k ~1,870-2,000, pf32k ~1,920-2,010 tok/s. KL mixed
+  (−0.003…+0.022 per case; prefill now matches decode's embedding).
+- Remaining pf8k idle: one ~257 ms gap at the start (host n-gram gather 115 ms at 32 threads, I/O-bound; pool setup
+  borrowing 448 slots; layer 0 waits its pool copies).
+
