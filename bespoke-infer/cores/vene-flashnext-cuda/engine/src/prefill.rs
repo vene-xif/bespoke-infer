@@ -32,6 +32,8 @@ pub struct PrefillKernels {
     hc_mix: CudaFunction,
     hc_inject: CudaFunction,
     hc_inject_norm: CudaFunction,
+    conv4_par: CudaFunction,
+    conv4_state: CudaFunction,
     hc_norm16: CudaFunction,
     conv4: CudaFunction,
     gdn: CudaFunction,
@@ -177,6 +179,8 @@ impl PrefillKernels {
             hc_inject_norm: f("hc_inject_norm_rows")?,
             hc_norm16: f("hc_norm16_rows")?,
             conv4: f("conv4_seq")?,
+            conv4_par: f("conv4_par")?,
+            conv4_state: f("conv4_state")?,
             gdn,
             attn_prep: f("attn_prep_rows")?,
             rope_cs: f("rope_cs_rows")?,
@@ -2284,7 +2288,18 @@ impl<'a> Engine<'a> {
         let (ic, is) = (self.state_idx(l, 0), self.state_idx(l, 1));
         let ((ck_c, sh_c), (ck_c2, sh_c2)) = (self.ck_args(0, ic, t), self.ck_args(1, ic, t));
         let ((ck_s, sh_s), (ck_s2, sh_s2)) = (self.ck_args(0, is, t), self.ck_args(1, is, t));
-        {
+        // conv4_par + conv4_state (cuda L-152: parallel over time, identical outputs) unless BESPOKE_PF_CONV_PAR=0.
+        if std::env::var("BESPOKE_PF_CONV_PAR").as_deref() != Ok("0") {
+            let st = &mut self.layers[l];
+            {
+                let mut b = s.launch_builder(&pk.conv4_par);
+                b.arg(&qkv).arg(st.conv.as_ref().unwrap()).arg(&cw.data).arg(&cw.wtype).arg(&mut conv).arg(&chi).arg(&ti);
+                unsafe { b.launch(g2(ch.div_ceil(256), t.div_ceil(16), 256, 0))? };
+            }
+            let mut b = s.launch_builder(&pk.conv4_state);
+            b.arg(&qkv).arg(st.conv.as_mut().unwrap()).arg(&chi).arg(&ti).arg(&ck_c).arg(&sh_c).arg(&ck_c2).arg(&sh_c2);
+            unsafe { b.launch(flat(ch))? };
+        } else {
             let st = &mut self.layers[l];
             let mut b = s.launch_builder(&pk.conv4);
             b.arg(&qkv).arg(st.conv.as_mut().unwrap()).arg(&cw.data).arg(&cw.wtype).arg(&mut conv).arg(&chi).arg(&ti).arg(&ck_c).arg(&sh_c).arg(&ck_c2).arg(&sh_c2);

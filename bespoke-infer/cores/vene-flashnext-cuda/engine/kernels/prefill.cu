@@ -436,6 +436,41 @@ extern "C" __global__ void conv4_seq(const float* __restrict__ x, float* __restr
     if (shadow2 && ck2 == T) { shadow2[c * 3] = s0; shadow2[c * 3 + 1] = s1; shadow2[c * 3 + 2] = s2; }
 }
 
+// conv4_par (cuda L-152): conv4_seq's outputs in parallel over (time chunk, channel) — output t needs only inputs
+// t-3 .. t (the rolling state stands in for t < 3); the same expression per output (bit-identical). conv4_seq ran one
+// thread per channel over all T rows (40 blocks for 10,240 channels: latency-bound). The state and the checkpoint
+// shadows are written afterwards by conv4_state (the old state is read here). grid (ceil(ch / 256), ceil(T / 16)).
+extern "C" __global__ void conv4_par(const float* __restrict__ x, const float* __restrict__ state, const void* __restrict__ w, int wtype,
+                                     float* __restrict__ y, int ch, int T)
+{
+    constexpr int TT = 16;
+    const int c = blockIdx.x * blockDim.x + threadIdx.x, t0 = blockIdx.y * TT;
+    if (c >= ch) return;
+    const float w0 = ldw(w, wtype, c * 4), w1 = ldw(w, wtype, c * 4 + 1), w2 = ldw(w, wtype, c * 4 + 2), w3 = ldw(w, wtype, c * 4 + 3);
+    auto in = [&](int t) -> float { return t >= 0 ? x[(size_t) t * ch + c] : state[c * 3 + 3 + t]; };
+    float s0 = in(t0 - 3), s1 = in(t0 - 2), s2 = in(t0 - 1);
+    const int te = min(T, t0 + TT);
+    for (int t = t0; t < te; ++t)
+    {
+        const float v = x[(size_t) t * ch + c];
+        y[(size_t) t * ch + c] = silu_(w0 * s0 + w1 * s1 + w2 * s2 + w3 * v);
+        s0 = s1; s1 = s2; s2 = v;
+    }
+}
+// conv4_state: the rolling state after T rows (and as it was before rows ck / ck2 into the shadows), from the inputs
+// and the old state — what conv4_seq writes. One thread per channel; runs after conv4_par.
+extern "C" __global__ void conv4_state(const float* __restrict__ x, float* __restrict__ state, int ch, int T, int ck,
+                                       float* __restrict__ shadow, int ck2, float* __restrict__ shadow2)
+{
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= ch) return;
+    const float o0 = state[c * 3], o1 = state[c * 3 + 1], o2 = state[c * 3 + 2];
+    auto at = [&](int t) -> float { return t >= 0 ? x[(size_t) t * ch + c] : (t == -3 ? o0 : t == -2 ? o1 : o2); };
+    if (shadow && ck >= 0 && ck <= T) { shadow[c * 3] = at(ck - 3); shadow[c * 3 + 1] = at(ck - 2); shadow[c * 3 + 2] = at(ck - 1); }
+    if (shadow2 && ck2 >= 0 && ck2 <= T) { shadow2[c * 3] = at(ck2 - 3); shadow2[c * 3 + 1] = at(ck2 - 2); shadow2[c * 3 + 2] = at(ck2 - 1); }
+    state[c * 3] = at(T - 3); state[c * 3 + 1] = at(T - 2); state[c * 3 + 2] = at(T - 1);
+}
+
 // Gated delta rule over T tokens for one value head per block (128 threads = value dims; thread j owns column j of
 // the 128 x 128 state, kept in registers... in shared memory: 64 KB). Same per-step math as gdn_step.
 extern "C" __global__ void gdn_seq(const float* __restrict__ conv, int conv_stride, const float* __restrict__ a, const float* __restrict__ b,

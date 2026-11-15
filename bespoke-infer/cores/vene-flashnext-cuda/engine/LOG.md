@@ -2257,3 +2257,15 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   Rule: take host-gap numbers from graph-level traces or BESPOKE_HOST_TIME, kernel times from node-level traces.
 - Real decode host costs (BESPOKE_HOST_TIME, served dec8k): verify host prep 0.05-0.4 ms (n-gram rows prefetched),
   cache update ~0.4-0.5 ms + reads ~0.2 ms per round, logits copy ~0.3 ms.
+
+## L-152 · G.S3 P1: GDN conv parallel over time; GGUF prefill is not pass-length independent (pre-existing)
+- conv4_par: conv4_seq's outputs over (16-row chunk, channel) — each output needs inputs t-3..t only (old state for
+  t < 3), same expression; conv4_state writes the checkpoint shadows and the new state afterwards. conv4_seq ran one
+  thread per channel over all rows (40 blocks: 211 µs per 1,024-row micro-batch, ~400 GB/s). 4-case prefill byte-equal;
+  gpu-ckpt-check gives the same result as conv4_seq (below). BESPOKE_PF_CONV_PAR=0: conv4_seq. Served (interleaved, 2
+  each): pf8k 3,219-3,395 vs 3,205-3,231 ms, pf32k 13,569-13,813 vs 13,572-13,819 (noise-level).
+- gpu-ckpt-check (code_4097, checkpoints at 1,497 and 3,097, GGUF): the earlier checkpoint is byte-identical between
+  one pass and segmented passes, the later one and the last logits differ (101,022,933 bytes; the same with conv4_seq):
+  the GGUF prefill depends on the pass length — likely the per-expert kernel choice by row count (gemm3 for >= 64
+  rows, the 64 × 64 f16-input kernel below) and the prompt CPU share (< 3,072 tokens). Open item: make the expert
+  kernels agree per row (or fix the choice by expert, not by pass), then re-run the check.
