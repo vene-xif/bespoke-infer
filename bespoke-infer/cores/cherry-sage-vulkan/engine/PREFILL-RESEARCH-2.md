@@ -104,6 +104,12 @@ At the 7,183-token prompt those buffers need **115 MB**. So **4.2 GB of the 15.3
 whole prefill** — 27 % of VRAM. At 1.57 MB per expert, that is **2,672 experts**, on top of the ~4,876 resident at
 `expert-gib 11` out of 7,680.
 
+**Measured, and it makes this lever more urgent than written** (`micro bw`): VRAM reads at **519.2 GB/s**, GTT
+(host memory over PCIe) at **12.4 GB/s** — a **42× penalty** for every host-resident expert the GEMM touches. The
+external profile quoted 7.1 GB/s on an x8 root port; this card's port is Gen4 x16 and reaches 12.4.
+Empirical anchor for the payoff: moving 2,704 experts from GTT to VRAM (`expert-gib 7` -> `11`) bought **0.68 s**.
+Lazy KV moves a comparable 2,672, so expect **~0.65 s, about 10 %**.
+
 Consequence: host-resident experts drop from 37 % toward ~2 %. The gib-7 → gib-11 experiment (5,508 → 2,804 host)
 bought 0.68 s; freeing another 2,672 should buy at least as much again, and possibly the removal of the ubatch-4096
 cliff (which is a VRAM-pressure cliff).
@@ -131,22 +137,33 @@ and then as a separate measured experiment, not as a premise.
 ## 5. Attention sits at 8 % of peak — the constraint is the key loop, not the registers alone
 
 `p_attn` does 4.2 TFLOP (already causal — the key loop is capped per row) in 1.09 s = **3.9 TFLOP/s = 8 % of packed
-peak.** Per chunk of 64 keys the workgroup does: 8 subgroups × 8 keys × 8 heads, each a 256-dim dot through
-`add32` (5 shuffle steps per score). Per score: 64 multiplies for 256 dims across 32 lanes plus a 5-step reduction —
-so **reduction instructions are ~40 % of the arithmetic**, and half the score work is masked keys in the diagonal
-chunks.
+peak.**
 
-That is not fixable by register budget alone. The structural options, none of them in the current plan:
+**The reduction-amortisation mechanism I proposed here is falsified** (`micro red`). Two variants, same shapes:
+one 32-lane reduction per score, versus four scores reduced together as a `vec4`:
 
-- **Score a 2D tile instead of a 1D row**: stage 64 keys × 256 dims of K in shared (32 KB as f16, inside the cap) and
-  let each subgroup compute 4 query rows against them, amortising the reduction over 4 scores instead of 1.
-- **Keep the reduction but feed it more work per step**: with K in shared, each lane can hold 4 partial dots from
-  different keys and reduce all four with one shuffle sequence using `subgroupClusteredAdd` on a `vec4`.
-- **Skip fully-masked diagonal groups more aggressively** than the current per-key `n` test — but that is a minor
-  effect next to the first two.
+| Variant | scores/s | relative |
+|---|---|---|
+| 1 reduction per score (today) | **3.20e12** | 1.00× |
+| 4 scores per vec4 reduction | 9.29e11 | **0.29× — 3.4× worse** |
 
-Expected if the amortisation works: **2-3× on attention** (1.09 s → 0.4-0.55 s). This is now the second-largest lever
-after the GEMM, and it is independent of it.
+The score path with 8 dims per lane already runs at **~22 TFLOP/s, i.e. the f32 arithmetic peak** (3.2e12 scores/s ×
+7 flops). So the reduction is *not* 40 % of the arithmetic, and packing reductions into a vec4 costs more than it
+saves — a vec4 subgroup add is four shuffle sequences, not one. Both halves of the original claim were wrong.
+
+**The real limit is K/V re-reads from memory.** Per (row, key) pair the kernel reads 1,024 B of K (2 kv heads × 256
+dims × f16) and 512 B of V (int8). The triangular sum over 7,183 rows is 25.8e6 pairs per layer:
+
+    25.8e6 pairs x 1,536 B x 10 layers = 396 GB of K/V traffic per prefill
+
+Against L3 at ~1,890 GB/s that is a floor of **210 ms**, and against DRAM at 519 GB/s it is **763 ms**. Measured
+attention time is 1,090 ms, so the kernel is memory-bound, as those numbers say, with latency and the two barriers
+per key chunk on top.
+
+**The fix is the same retile, for a different reason: reuse, not reductions.** Stage K/V for 64 keys in shared and let
+one workgroup score **4 query rows** against them. K/V traffic falls by 4× (396 GB → 99 GB), which puts the floor at
+~52-190 ms. That is where a 2-3× on attention comes from. Keep one reduction per score — the measurement says that
+part is already optimal.
 
 ## 6. Chunked (parallel) GDN scan
 
@@ -184,8 +201,8 @@ Full budget for 4,000 tok/s is 1.80 s: GEMM ≤ 1.0 s (31 TFLOP/s = 63 % of pack
 |---|---|---|---|
 | today | — | — | 6.17 s |
 | 8×8 register blocking | §2 | **2.30× measured** in isolation; 1.5-2.3× projected on the GEMM path | 3.6-4.5 s |
-| Lazy KV | §3 | 0.3-0.7 s | 3.2-4.2 s |
-| Attention retile | §5 | 2-3× on attention | 2.7-3.9 s |
+| Lazy KV | §3 | **~0.65 s** (GTT is 12.4 GB/s vs 519 in VRAM) | 3.2-4.2 s |
+| Attention retile (K/V reuse, not reduction batching) | §5 | 2-3× on attention | 2.7-3.9 s |
 | Rotate overlap | §7 | 0.2-0.4 s | 2.5-3.7 s |
 | Chunked GDN | §6 | 0.2-0.3 s | 2.3-3.5 s |
 | Trellis layout | §8 | unknown, 0-10 % | 2.2-3.5 s |

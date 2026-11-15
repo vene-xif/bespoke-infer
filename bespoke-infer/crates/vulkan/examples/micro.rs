@@ -24,6 +24,63 @@ fn main() -> anyhow::Result<()> {
     let simd_clk = 320.0 * 2.45e9;
     println!("{}  subgroup={}  iters={}  groups={}", vk.name, vk.subgroup_size, iters, groups);
 
+    if args.first().map(|a| a == "bw").unwrap_or(false) {
+        let mb: usize = 512 << 20;
+        for (place, label) in [(Place::DeviceOnly, "VRAM"), (Place::Host, "GTT (PCIe)")] {
+            let mut big = Arena::new(place, mb + (16 << 20));
+            let buf = big.alloc(&vk, mb)?;
+            let p = vk.pipe("ml_bw", spirv::ML_BW, 24, 32)?;
+            let n = (mb / 4 - 8) as i32;
+            let it = 4000i32;
+            let mut rec = Rec::new(&vk)?;
+            let push = || Push::new().ptr(buf.addr).ptr(out.addr).i(n).i(it);
+            rec.begin(&vk)?;
+            rec.dispatch(&vk, &p, &push(), (groups, 1, 1));
+            rec.run(&vk)?;
+            let mut ts = vec![];
+            for _ in 0..5 {
+                rec.begin(&vk)?;
+                rec.dispatch(&vk, &p, &push(), (groups, 1, 1));
+                let t0 = std::time::Instant::now();
+                rec.run(&vk)?;
+                ts.push(t0.elapsed().as_secs_f64());
+            }
+            let t = median(ts);
+            let bytes = threads * it as f64 * 16.0;
+            println!("{label:<11} {:>8.1} GB/s  ({:.2} ms)", bytes / t / 1e9, t * 1e3);
+            big.free_all(&vk);
+        }
+        dev.free_all(&vk);
+        return Ok(());
+    }
+    if args.first().map(|a| a == "red").unwrap_or(false) {
+        println!("{:<6} {:>10} {:>12}", "mode", "scores/s", "vs mode0");
+        let mut base = 0.0;
+        for (mode, label) in [(0, "1-per-reduce"), (1, "vec4-batched")] {
+            let p = vk.pipe("ml_red", spirv::ML_RED, 20, 32)?;
+            let mut rec = Rec::new(&vk)?;
+            let push = || Push::new().ptr(out.addr).i(iters).i(mode).f(0.0);
+            rec.begin(&vk)?;
+            rec.dispatch(&vk, &p, &push(), (groups, 1, 1));
+            rec.run(&vk)?;
+            let mut ts = vec![];
+            for _ in 0..5 {
+                rec.begin(&vk)?;
+                rec.dispatch(&vk, &p, &push(), (groups, 1, 1));
+                let t0 = std::time::Instant::now();
+                rec.run(&vk)?;
+                ts.push(t0.elapsed().as_secs_f64());
+            }
+            let t = median(ts);
+            // mode 0 makes 8 scores per iteration, mode 1 makes 4
+            let scores = threads * iters as f64 * if mode == 0 { 8.0 } else { 4.0 };
+            let rate = scores / t;
+            if mode == 0 { base = rate; }
+            println!("{mode:<6} {:>10.2e} {:>12}", rate, format!("{:.2}x", rate / base));
+        }
+        dev.free_all(&vk);
+        return Ok(());
+    }
     if args.first().map(|a| a == "mix").unwrap_or(false) {
         // Load:FMA ratio experiment: same accumulator count, different shared-load pressure.
         println!("{:<6} {:>8} {:>8} {:>10} {:>9} {:>7}", "mode", "lds/fma", "lds", "fma", "GFMA/s", "ms");

@@ -1,0 +1,25 @@
+#version 460
+// rdna-only — cost of the cross-lane reduction in the attention score path.
+//   mode 0: one 32-lane reduction per score (what p_attn does today)
+//   mode 1: four scores reduced together as a vec4 (what a 4-row retile would do)
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { F32 out_; int iters; int mode; float pad; } pc;
+void main() {
+    vec4 qa = vec4(1.0 + float(LANE) * 0.001);
+    vec4 qb = vec4(1.0);
+    vec4 ka = vec4(0.5), kb = vec4(0.25), kc = vec4(0.125), kd = vec4(0.75);
+    float acc = 0.0;
+    for (int k = 0; k < pc.iters; ++k) {
+        qa *= 1.0001;
+        if (pc.mode == 0) {
+            for (int i = 0; i < 8; ++i) acc += add32(dot(qa, ka) + dot(qb, kb));
+        } else {
+            vec4 s4 = vec4(dot(qa, ka) + dot(qb, kb), dot(qa, kc) + dot(qb, kd),
+                           dot(qa, kb) + dot(qb, kc), dot(qa, kd) + dot(qb, ka));
+            vec4 r = subgroupClusteredAdd(s4, 32);
+            acc += r.x + r.y + r.z + r.w;
+        }
+    }
+    pc.out_.v[gl_GlobalInvocationID.x & 1023u] = acc;
+}

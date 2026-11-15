@@ -1,0 +1,17 @@
+#version 460
+// rdna-only — streaming read bandwidth: 4 consecutive u32 per lane per iteration, so a wave covers 512 contiguous
+// bytes per load instruction (>= the 128 B fetch granularity, no waste).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { U32 src; F32 out_; int n; int iters; } pc;
+void main() {
+    uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x * 4u;
+    uint base = gl_GlobalInvocationID.x * 4u;
+    float s = 0.0;
+    for (int k = 0; k < pc.iters; ++k) {
+        uint a = (base + uint(k) * stride) % uint(pc.n);
+        uint v0 = pc.src.v[a], v1 = pc.src.v[a + 1u], v2 = pc.src.v[a + 2u], v3 = pc.src.v[a + 3u];
+        s += float(v0 ^ v1 ^ v2 ^ v3);
+    }
+    pc.out_.v[gl_GlobalInvocationID.x & 1023u] = s;
+}
