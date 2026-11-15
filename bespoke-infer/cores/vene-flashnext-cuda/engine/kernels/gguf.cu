@@ -902,31 +902,46 @@ extern "C" __global__ void gq_cpu_post(const int* __restrict__ ue, const int* __
     if (threadIdx.x == 0) { const unsigned s2 = *seq + 1; *seq = s2; __threadfence_system(); host[0] = (int) s2; }
 }
 
-// Wait for the CPU's answer to this layer's post, then copy its output rows into yd (row q of each job).
+// Wait for the CPU's answer to this layer's post, then copy its output rows into yd (row q of each job). The done flag is
+// polled with system-scope acquire loads (a volatile poll of mapped host memory could sit on a stale line: ~100 µs per
+// layer even with instant answers, cuda L-135); the job table is read from host memory once, into shared memory.
+__device__ __forceinline__ int ld_acquire_sys(const volatile int* p)
+{
+    int v;
+    asm volatile("ld.acquire.sys.global.b32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    return v;
+}
 extern "C" __global__ void gq_cpu_gather(volatile int* host, const unsigned* __restrict__ seq, float* __restrict__ yd, int h)
 {
-    __shared__ int n;
+    __shared__ int n, meta[8 * 10];
     if (threadIdx.x == 0)
     {
-        n = host[32];
+        n = ld_acquire_sys(host + 32);
         if (n > 0)
         {
             const unsigned s2 = *seq;
-            while ((unsigned) host[16] != s2) { __nanosleep(200); }
-            __threadfence_system();
+            while ((unsigned) ld_acquire_sys(host + 16) != s2) __nanosleep(64);
         }
     }
+    __syncthreads();
+    for (int i = threadIdx.x; i < 10 * n; i += blockDim.x) meta[i] = ld_acquire_sys(host + 64 + i);
     __syncthreads();
     const float4* hy = (const float4*) ((const float*) host + GQC_X + 8 * h);
     const int h4 = h / 4;
     for (int jb = 0; jb < n; ++jb)
     {
-        const int cnt = host[65 + 10 * jb];
+        const int cnt = meta[10 * jb + 1];
         for (int c = 0; c < cnt; ++c)
         {
-            const int q = host[66 + 10 * jb + c];
+            const int q = meta[10 * jb + 2 + c];
             for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < h4; i += gridDim.x * blockDim.x)
-                ((float4*) yd)[(size_t) q * h4 + i] = hy[(size_t) q * h4 + i];
+            {
+                // system-scope loads: the same host addresses are rewritten by the CPU every layer
+                float4 v;
+                asm volatile("ld.relaxed.sys.global.v4.f32 {%0, %1, %2, %3}, [%4];"
+                             : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(hy + (size_t) q * h4 + i) : "memory");
+                ((float4*) yd)[(size_t) q * h4 + i] = v;
+            }
         }
     }
 }

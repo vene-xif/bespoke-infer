@@ -77,6 +77,7 @@ impl GgCpu {
                 let done = unsafe { &*(host.add(16) as *const AtomicI32) };
                 let stats = std::env::var("BESPOKE_CPU_STATS").is_ok();
                 let fake = std::env::var("BESPOKE_CPU_FAKE").as_deref() == Ok("1");
+                let check = std::env::var("BESPOKE_CPU_CHECK").as_deref() == Ok("1");
                 let (mut posts, mut nexp, mut busy) = (0u64, 0u64, 0f64);
                 let mut last = 0i32;
                 while !stop.load(Ordering::Relaxed) {
@@ -111,6 +112,25 @@ impl GgCpu {
                         // BESPOKE_CPU_FAKE=1: timing experiment only — answer without computing (outputs stale).
                         if !fake {
                             bespoke_cpu::gguf::forward(&pool, &jobs, &x, h, inter, (host.add(1024) as *mut f32).add(8 * h));
+                        }
+                        // BESPOKE_CPU_CHECK=1 (debug): each job again on its own; report differences from the batched run.
+                        if check && jobs.len() > 1 {
+                            let outp = (host.add(1024) as *const f32).add(8 * h);
+                            for (j, job) in jobs.iter().enumerate() {
+                                let mut sc = vec![0f32; 64 * h];
+                                let one = Job { e: job.e, rows: job.rows.clone(), qs: job.qs.clone() };
+                                bespoke_cpu::gguf::forward(&pool, std::slice::from_ref(&one), &x, h, inter, sc.as_mut_ptr());
+                                for &q in &job.qs {
+                                    let (mut d, mut m) = (0f32, 0f32);
+                                    for i in 0..h {
+                                        d = d.max((sc[q * h + i] - *outp.add(q * h + i)).abs());
+                                        m = m.max(sc[q * h + i].abs());
+                                    }
+                                    if d > 1e-4 * m.max(1e-6) {
+                                        eprintln!("[cpu check] post {posts}: job {j}/{} q {q} rows {:?}: max diff {d} (max {m})", jobs.len(), job.rows);
+                                    }
+                                }
+                            }
                         }
                         if stats {
                             posts += 1;

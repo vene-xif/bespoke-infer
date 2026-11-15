@@ -142,14 +142,11 @@ fn sb_layout(ty: u32) -> (usize, f32) {
     }
 }
 
-/// Activation block size for a weight type (the x quantization granularity): 256 for the super-block types (integer
-/// accumulation over the super-block), 32 for IQ4_NL, 64 for Q2_0 (whose x is stored stride-4 permuted per 64).
-pub fn qb_of(ty: u32) -> usize {
-    match ty {
-        T_IQ2_S | T_IQ3_XXS | T_IQ4_XS => 256,
-        T_IQ4_NL => 32,
-        _ => 64,
-    }
+/// Activation block size: 32 for every type — the GPU gq kernels' format (int8 per 32 values with one scale), so a
+/// miss computed here matches the same expert on the GPU up to summation order (per-256 scales cost KL and acceptance,
+/// cuda L-135).
+pub fn qb_of(_ty: u32) -> usize {
+    32
 }
 
 /// One quantized activation row: int8 values, one scale per qb values, i32 sums per 32 values (Q2_0's offset).
@@ -186,26 +183,29 @@ unsafe fn hsum_f(v: __m256) -> f32 {
 unsafe fn dot_n<const N: usize>(ty: u32, row: *const u8, k: usize, x: &[XRow], acc: &mut [f32]) {
     match ty {
         T_IQ2_S | T_IQ3_XXS | T_IQ4_XS => {
+            // per sub-block: (dpbusd × int scale) → f32 × (d · factor · x scale); even / odd sub-blocks in two
+            // accumulator sets (one FMA chain was latency-bound)
             let (bb, fac) = sb_layout(ty);
-            let mut out = [0f32; N];
+            let mut a = [_mm256_setzero_ps(); N];
+            let mut a2 = [_mm256_setzero_ps(); N];
             for sbk in 0..k / 256 {
                 let b = row.add(sbk * bb);
-                let mut is = [_mm256_setzero_si256(); N];
-                for ib in 0..8 {
-                    let (u, sg, sc) = unpack_sb(ty, b, ib);
-                    for r in 0..N {
-                        let xv = _mm256_loadu_si256(x[r].q.add(sbk * 256 + ib * 32) as *const __m256i);
-                        let p = dpbusd_acc(_mm256_setzero_si256(), u, _mm256_sign_epi8(xv, sg));
-                        is[r] = _mm256_add_epi32(is[r], _mm256_mullo_epi32(p, sc));
-                    }
-                }
                 let d = h16(b) * fac;
-                for r in 0..N {
-                    out[r] += hsum_i(is[r]) as f32 * d * *x[r].d.add(sbk);
+                for ib in (0..8).step_by(2) {
+                    let (u0, sg0, sc0) = unpack_sb(ty, b, ib);
+                    let (u1, sg1, sc1) = unpack_sb(ty, b, ib + 1);
+                    for r in 0..N {
+                        let xp = x[r].q.add(sbk * 256 + ib * 32);
+                        let p0 = dpbusd_acc(_mm256_setzero_si256(), u0, _mm256_sign_epi8(_mm256_loadu_si256(xp as *const __m256i), sg0));
+                        let p1 = dpbusd_acc(_mm256_setzero_si256(), u1, _mm256_sign_epi8(_mm256_loadu_si256(xp.add(32) as *const __m256i), sg1));
+                        let xd = x[r].d.add(sbk * 8 + ib);
+                        a[r] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_mullo_epi32(p0, sc0)), _mm256_set1_ps(d * *xd), a[r]);
+                        a2[r] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_mullo_epi32(p1, sc1)), _mm256_set1_ps(d * *xd.add(1)), a2[r]);
+                    }
                 }
             }
             for r in 0..N {
-                acc[r] += out[r];
+                acc[r] += hsum_f(_mm256_add_ps(a[r], a2[r]));
             }
         }
         T_IQ4_NL => {
@@ -249,25 +249,33 @@ unsafe fn dot_n<const N: usize>(ty: u32, row: *const u8, k: usize, x: &[XRow], a
             }
         }
         T_Q2_0 => {
-            // value j of a 64-block at byte j/4, bits 2(j%4): (q >> 0 / 2 / 4 / 6) & 3 = values 4i / 4i+1 / 4i+2 / 4i+3,
-            // matching x permuted stride-4 per 64; weight q - 1 → dot = Σ q·x − Σ x.
-            let m3 = _mm256_set1_epi8(3);
-            let (sh0, sh1) = (_mm256_set_epi64x(2, 2, 0, 0), _mm256_set_epi64x(6, 6, 4, 4));
+            // value j of a 64-block at byte j/4, bits 2(j%4): each byte replicated to its four positions (pshufb), the
+            // four 2-bit fields selected by position; weight q - 1 → dot = Σ q·x − Σ x (sums per 32 values)
+            let rep_idx = _mm256_setr_epi8(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7);
+            let pos = _mm256_set1_epi32(0xC030_0C03u32 as i32);
+            let mul = _mm256_set1_epi32(0x0104_1040);   // per byte: 64 >> (2 · pos) as a multiplier, then >> 6
             let mut a = [_mm256_setzero_ps(); N];
             let mut corr = [0f32; N];
             for blk in 0..k / 64 {
                 let b = row.add(blk * 18);
-                let v = _mm256_broadcastsi128_si256(_mm_loadu_si128(b.add(2) as *const __m128i));
-                let w0 = _mm256_and_si256(_mm256_srlv_epi64(v, sh0), m3);
-                let w1 = _mm256_and_si256(_mm256_srlv_epi64(v, sh1), m3);
                 let d = h16(b);
-                for r in 0..N {
-                    let xp = x[r].q.add(blk * 64);
-                    let p = dpbusd_acc(_mm256_setzero_si256(), w0, _mm256_loadu_si256(xp as *const __m256i));
-                    let p = dpbusd_acc(p, w1, _mm256_loadu_si256(xp.add(32) as *const __m256i));
-                    let f = d * *x[r].d.add(blk);
-                    a[r] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), _mm256_set1_ps(f), a[r]);
-                    corr[r] += f * (*x[r].s.add(2 * blk) + *x[r].s.add(2 * blk + 1)) as f32;
+                for half in 0..2 {
+                    let q8 = _mm_loadl_epi64(b.add(2 + 8 * half) as *const __m128i);
+                    let v = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(q8), rep_idx);
+                    // (v & field) moved to bits 6-7 by an unsigned multiply per byte (maddubs-free: 16-bit lanes)
+                    let f = _mm256_and_si256(v, pos);
+                    let lo = _mm256_mullo_epi16(_mm256_and_si256(f, _mm256_set1_epi16(0x00FF)), _mm256_and_si256(mul, _mm256_set1_epi16(0x00FF)));
+                    let hi = _mm256_mullo_epi16(_mm256_srli_epi16(f, 8), _mm256_srli_epi16(mul, 8));
+                    let w = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(lo, 6), _mm256_set1_epi16(0x0003)),
+                                            _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(hi, 6), _mm256_set1_epi16(0x0003)), 8));
+                    for r in 0..N {
+                        let sb = blk * 2 + half;
+                        let xv = _mm256_loadu_si256(x[r].q.add(sb * 32) as *const __m256i);
+                        let p = dpbusd_acc(_mm256_setzero_si256(), w, xv);
+                        let fsc = d * *x[r].d.add(sb);
+                        a[r] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), _mm256_set1_ps(fsc), a[r]);
+                        corr[r] += fsc * *x[r].s.add(sb) as f32;
+                    }
                 }
             }
             for r in 0..N {
@@ -306,7 +314,6 @@ unsafe fn quantize_avx2(ty: u32, x: &[f32], q: &mut [i8], d: &mut [f32], s: &mut
     let absm = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffff));
     let perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
     let ones = _mm256_set1_epi8(1);
-    let mut tmp = [0i8; 64];
     for b in 0..x.len() / qb {
         let xs = x.as_ptr().add(b * qb);
         let mut m = _mm256_setzero_ps();
@@ -322,20 +329,7 @@ unsafe fn quantize_avx2(ty: u32, x: &[f32], q: &mut [i8], d: &mut [f32], s: &mut
             let v = |i: usize| _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(xs.add(c + 8 * i)), inv));
             let p = _mm256_packs_epi16(_mm256_packs_epi32(v(0), v(1)), _mm256_packs_epi32(v(2), v(3)));
             let p = _mm256_permutevar8x32_epi32(p, perm);
-            if ty == T_Q2_0 {
-                _mm256_storeu_si256(tmp.as_mut_ptr().add(c % 64) as *mut __m256i, p);
-                if c % 64 == 32 {
-                    // stride-4 permute of the 64-block
-                    let o = qo.add(c - 32);
-                    for cl in 0..4 {
-                        for i in 0..16 {
-                            *o.add(16 * cl + i) = tmp[4 * i + cl];
-                        }
-                    }
-                }
-            } else {
-                _mm256_storeu_si256(qo.add(c) as *mut __m256i, p);
-            }
+            _mm256_storeu_si256(qo.add(c) as *mut __m256i, p);
         }
     }
     for (i, o) in s.iter_mut().enumerate().take(x.len() / 32) {
@@ -578,11 +572,9 @@ mod tests {
             let mut xd = vec![0f32; k / qb];
             let mut xs = vec![0i32; k / 32];
             quantize(ty, &x, &mut xq, &mut xd, &mut xs);
-            // xq in natural order (Q2_0's is stride-4 permuted per 64)
             let xn: Vec<f32> = (0..k)
                 .map(|i| {
-                    let p = if ty == T_Q2_0 { (i / 64) * 64 + 16 * (i % 4) + (i % 64) / 4 } else { i };
-                    xq[p] as f32 * xd[i / qb]
+                    xq[i] as f32 * xd[i / qb]
                 })
                 .collect();
             let refv: f32 = (0..k).map(|i| w[i] * xn[i]).sum();
@@ -626,6 +618,79 @@ mod tests4 {
             let mut a = [0f32; 1];
             unsafe { dot_rows(T_IQ4_NL, w.as_ptr().add(j * rb), k, &[xr], &mut a) };
             assert!((a[0] - y4[j]).abs() <= 1e-4 * a[0].abs().max(1.0), "row {j}: {} vs {}", y4[j], a[0]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests_forward {
+    use super::*;
+    use bespoke_sdk_weights::gguf::GgmlType;
+    use bespoke_sdk_weights::gguf_dequant::dequant;
+
+    /// forward() over 3 jobs (rows {0, 2}, {1}, {0, 1, 2}) of t = 3 input rows vs an f32 reference from dequantized
+    /// weights (relative error of the outputs: int8 activations allow ~1 %).
+    #[test]
+    fn forward_matches_reference() {
+        if !crate::has_vnni() {
+            return;
+        }
+        let (h, inter, t) = (2560usize, 640usize, 3usize);
+        for (tg, gg, td, gd) in [(T_IQ2_S, GgmlType::IQ2_S, T_IQ4_NL, GgmlType::IQ4_NL), (T_IQ3_XXS, GgmlType::IQ3_XXS, T_IQ4_NL, GgmlType::IQ4_NL),
+                                 (T_IQ4_XS, GgmlType::IQ4_XS, T_IQ4_NL, GgmlType::IQ4_NL), (T_IQ2_S, GgmlType::IQ2_S, T_Q2_0, GgmlType::Q2_0)] {
+            let (beg, bbg) = gg.block();
+            let (bed, bbd) = gd.block();
+            let (gu_rb, dn_rb) = (h / beg * bbg, inter / bed * bbd);
+            let gate_bytes = gu_rb * inter;
+            let mut st = 11u64 + tg as u64;
+            let mut rnd = || { st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (st >> 33) as u32 };
+            let pool = SpinPool::new(3);
+            let mut exps: Vec<Vec<u8>> = vec![];
+            for _ in 0..3 {
+                let mut b = vec![0u8; 2 * gate_bytes + dn_rb * h];
+                for v in b.iter_mut() { *v = rnd() as u8; }
+                let dg = half::f16::from_f32(0.002).to_bits().to_le_bytes();
+                for o in (0..2 * gate_bytes).step_by(bbg) { b[o..o + 2].copy_from_slice(&dg); }
+                for o in (2 * gate_bytes..2 * gate_bytes + dn_rb * h).step_by(bbd) { b[o..o + 2].copy_from_slice(&dg); }
+                exps.push(b);
+            }
+            let x: Vec<f32> = (0..t * h).map(|_| (rnd() % 2001) as f32 / 1000.0 - 1.0).collect();
+            let rows = [vec![0usize, 2], vec![1], vec![0, 1, 2]];
+            let mut q = 0;
+            let jobs: Vec<Job> = (0..3).map(|j| {
+                let qs: Vec<usize> = rows[j].iter().map(|_| { q += 1; q - 1 }).collect();
+                Job { e: GgExp { base: exps[j].as_ptr(), ty_gu: tg, ty_dn: td, gu_rb, dn_rb, gate_bytes }, rows: rows[j].clone(), qs }
+            }).collect();
+            let mut out = vec![0f32; q * h];
+            forward(&pool, &jobs, &x, h, inter, out.as_mut_ptr());
+            // reference
+            for (j, job) in jobs.iter().enumerate() {
+                let b = &exps[j];
+                let mut wg = vec![0f32; inter * h];
+                let mut wu = vec![0f32; inter * h];
+                let mut wd = vec![0f32; h * inter];
+                dequant(gg, &b[..gate_bytes], &mut wg).unwrap();
+                dequant(gg, &b[gate_bytes..2 * gate_bytes], &mut wu).unwrap();
+                dequant(gd, &b[2 * gate_bytes..], &mut wd).unwrap();
+                for (c, &r) in job.rows.iter().enumerate() {
+                    let xr = &x[r * h..(r + 1) * h];
+                    let hv: Vec<f32> = (0..inter).map(|n| {
+                        let g: f32 = (0..h).map(|i| wg[n * h + i] * xr[i]).sum();
+                        let u: f32 = (0..h).map(|i| wu[n * h + i] * xr[i]).sum();
+                        g / (1.0 + (-g).exp()) * u
+                    }).collect();
+                    let (mut num, mut den) = (0f64, 0f64);
+                    for n in 0..h {
+                        let y: f32 = (0..inter).map(|i| wd[n * inter + i] * hv[i]).sum();
+                        let o = out[job.qs[c] * h + n];
+                        num += ((o - y) as f64).powi(2);
+                        den += (y as f64).powi(2);
+                    }
+                    let rel = (num / den.max(1e-30)).sqrt();
+                    eprintln!("types {tg}/{td} job {j} row {r}: relative error {rel:.5}");
+                    assert!(rel < 0.03, "types {tg}/{td} job {j} row {r}: relative error {rel:.4}");
+                }
+            }
         }
     }
 }
