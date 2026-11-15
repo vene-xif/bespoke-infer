@@ -182,7 +182,8 @@ impl GgKernels {
             gq_dn: HashMap::new(),
             gq_uniq: m.load_function("gq_uniq")?,
             gq_plan: m.load_function("gq_plan")?,
-            gq_uplan: m.load_function("gq_uplan")?,
+            // gq_uplan2 (parallel dedup, identical outputs) unless BESPOKE_GQ_UPLAN2=0
+            gq_uplan: m.load_function(if std::env::var("BESPOKE_GQ_UPLAN2").as_deref() == Ok("0") { "gq_uplan" } else { "gq_uplan2" })?,
             gq_dn_static: m.load_function("gq_dn_static")?,
             cpu_post: m.load_function("gq_cpu_post")?,
             cpu_gather: m.load_function("gq_cpu_gather")?,

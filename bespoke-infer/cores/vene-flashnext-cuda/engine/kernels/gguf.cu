@@ -2063,3 +2063,83 @@ template <int T, int L, int R> __device__ void gq_gemv2_body(const unsigned char
     { gq_gemv2_body<T, 32, 2>(W, row_bytes, K, N, xq, xd, y, ys, t); }
 GQ_GEMV2(q6_k, GT_Q6_K)
 GQ_GEMV2(q8_0, GT_Q8_0)
+
+// gq_uplan2 (G.S3 D1): gq_uplan with the dedup in parallel — each q finds its expert's first occurrence and its rank
+// among that expert's rows; thread 0 only walks the (<= 80) leaders for the unique order and the cache / CPU / staging /
+// zero-copy assignment (the same order and counters as gq_uplan: identical outputs).
+extern "C" __global__ void gq_uplan2(const int* __restrict__ idx, int nq, const int* __restrict__ resid,
+                                     const unsigned long long* __restrict__ slot_tab, const unsigned long long* __restrict__ stage_tab,
+                                     int* __restrict__ stage_ctr, int n_stage, unsigned long long store,
+                                     const unsigned long long* __restrict__ range_off, int l, int n_exp, int* __restrict__ ue,
+                                     int* __restrict__ uq, int* __restrict__ un, unsigned long long* __restrict__ addr,
+                                     int* __restrict__ rec_u, int* __restrict__ rec, int cpu_cap)
+{
+    __shared__ int se[128], lead[128], rank[128], uof[128], su[128], sn[128], smode[128], sres[128];
+    __shared__ int U;
+    const int tid = threadIdx.x;
+    if (tid < nq) se[tid] = idx[tid];
+    __syncthreads();
+    if (tid < nq)
+    {
+        const int e = se[tid];
+        int f = tid, r = 0;
+        for (int q = 0; q < tid; ++q)
+            if (se[q] == e) { if (r == 0) f = q; ++r; }
+        lead[tid] = f;
+        rank[tid] = r;
+    }
+    __syncthreads();
+    if (tid == 0)
+    {
+        int nu = 0, ncpu = 0, st = *stage_ctr;
+        for (int q = 0; q < nq; ++q)
+        {
+            if (lead[q] != q) continue;
+            const int e = se[q];
+            uof[q] = nu;
+            su[nu] = e;
+            const int m = resid[l * n_exp + e];
+            int mode;
+            if (m >= 0) mode = m;
+            else if (ncpu < cpu_cap) { ++ncpu; mode = -2; }
+            else if (st < n_stage) { mode = -1000 - st; ++st; }
+            else mode = -1;
+            smode[nu] = mode;
+            sn[nu] = 0;
+            ++nu;
+        }
+        *stage_ctr = st;
+        U = nu;
+    }
+    __syncthreads();
+    // row lists: q goes to its leader's unique slot at its rank (capped as gq_uplan: GQ_MAXQ)
+    if (tid < nq)
+    {
+        const int u = uof[lead[tid]];
+        if (rank[tid] < GQ_MAXQ) { uq[u * GQ_MAXQ + rank[tid]] = tid; atomicAdd(&sn[u], 1); }
+    }
+    __syncthreads();
+    if (tid < nq)
+    {
+        rec[tid] = -1;
+        const int u = tid;
+        if (u >= U) { ue[u] = -1; un[u] = 0; rec_u[u] = -1; addr[u] = 0; }
+        else
+        {
+            const int m = smode[u], e = su[u];
+            ue[u] = e;
+            un[u] = sn[u];
+            if (m >= 0) { addr[u] = slot_tab[m]; rec_u[u] = -1; }
+            else if (m == -2) { addr[u] = 0; rec_u[u] = -2; }
+            else if (m <= -1000) { addr[u] = stage_tab[-1000 - m]; rec_u[u] = -1000 - m; }
+            else { addr[u] = store + range_off[(size_t) l * n_exp + e]; rec_u[u] = -1; }
+        }
+    }
+    __syncthreads();
+    if (tid < nq)
+    {
+        const int u = uof[lead[tid]];
+        if (smode[u] <= -1000) rec[tid] = -1000 - smode[u];
+    }
+    (void) sres;
+}

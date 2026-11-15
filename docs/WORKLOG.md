@@ -1570,3 +1570,8 @@ Entry template:
 - Measured: pf8k 968 → ~1,750 tok/s, turn512 169 → ~590, pf32k 1,208 → ~1,800 (Strata 2,593 / 660 / 2,758). Prefill
   KL unchanged except the CPU share's +0.0004 overall.
 
+## G.S3 D1 · decode kernels · 2026-11-15
+- Done: gq_gemv2 (default on, BESPOKE_GQ_GEMV2=0 off), gq_uplan2 (default, BESPOKE_GQ_UPLAN2=0 off). cuda L-140.
+- Measured: greedy plain decode +2 %, spec +1 %; served multi-seed ~79 t/s (noise-limited). Prefill (L-139 follow-ups):
+  hc_upmix2, weight cache, f32-input hgemm → pf8k ~1,920 / turn512 ~600 / pf32k ~1,920.
+

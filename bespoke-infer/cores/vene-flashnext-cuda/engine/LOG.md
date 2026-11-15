@@ -2101,3 +2101,14 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
 - hc_upmix2 (the prefill HC up-mix on the gg_hgemm structure: 128 tokens × 4 streams × 32 columns, ldmatrix,
   cp.async; same mma sequence and epilogue, bit-identical): 257 → 154 ms per pf8k.
 
+## L-140 · G.S3 D1: decode — two-rows-per-lane-group GEMV, parallel uplan; where the round goes now
+- gq_gemv2 (R = 2 output rows per lane group; x loaded once for both): 32 lanes for K >= 4,096 (o_proj / ssm_out),
+  16 lanes (bit-identical) for >= 3 rows and >= 4,096 outputs. Greedy deterministic plain decode 53.7 → 54.8 t/s;
+  KL (gk) 0.1738 → 0.1728. Served multi-seed A/B with the CPU tier was inconclusive (text noise ±1 ms per token):
+  decode A/Bs now use greedy gpu-spec-eval with the tier off (same text per arm when outputs are identical).
+- gq_uplan2: the expert dedup in parallel (first occurrence and rank per row), thread 0 only walks the leaders;
+  identical outputs (same rounds / drafts); spec 68.5-69.1 → 69.1-70.1 t/s.
+- Node trace of the bundle (dec8k): GPU busy 27.0 ms per round (Strata 20.6): moe_stage 5.7 (was 9.4 before the CPU
+  tier), dense Q6_K GEMV 5.6, gq_cpu_gather waits 1.7, expert kernels ~4.7, HC ~3.2, uplan 0.86. Kernels other than
+  the staging copy ~21.5 ms (Strata ~19); the rest is the staging copy on our critical path (Strata ~1.5 ms).
+
