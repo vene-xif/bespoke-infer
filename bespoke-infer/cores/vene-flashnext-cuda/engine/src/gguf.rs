@@ -122,6 +122,8 @@ pub struct GgKernels {
     pub to_f16: CudaFunction,
     pub hgemm_f: CudaFunction,
     pub hc_upmix2: CudaFunction,
+    /// cuda L-141: two-rows-per-lane-group GEMVs (Q6_K / Q8_0) by (type, lanes 16 / 32).
+    pub gq2: HashMap<(GgmlType, usize), CudaFunction>,
     pub gq_dn: HashMap<(GgmlType, usize), CudaFunction>,
     pub gq_uniq: CudaFunction,
     pub gq_plan: CudaFunction,
@@ -154,6 +156,7 @@ impl GgKernels {
             moe_gemm: HashMap::new(),
             moe_gemm2: HashMap::new(),
             moe_gemm3: HashMap::new(),
+            gq2: HashMap::new(),
             moe_gemmh: HashMap::new(),
             gather_h: m.load_function("gg_gather_rows_h")?,
             swiglu_h: m.load_function("gg_swiglu_gu_h")?,
@@ -196,6 +199,11 @@ impl GgKernels {
                 if matches!(t, GgmlType::IQ2_S | GgmlType::IQ3_XXS | GgmlType::IQ4_XS | GgmlType::IQ4_NL | GgmlType::Q2_0) {
                     k.gq_guq.insert((t, mq), m.load_function(&format!("gq_moe_guq_{}_{mq}", suffix(t)?))?);
                 }
+            }
+        }
+        for t in [GgmlType::Q6_K, GgmlType::Q8_0] {
+            for l in [16usize, 32] {
+                k.gq2.insert((t, l), m.load_function(&format!("gq_gemv2_{}_{l}", suffix(t)?))?);
             }
         }
         for t in TYPES {

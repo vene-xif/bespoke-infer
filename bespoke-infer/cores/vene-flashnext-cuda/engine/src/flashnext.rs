@@ -6047,6 +6047,30 @@ impl<'a> Engine<'a> {
 /// WORKPLAN Phase G: GGUF weights (BESPOKE_GGUF) — linears, routed experts, embeddings.
 impl<'a> Engine<'a> {
     /// y = W · x for `rows` rows of a GGUF linear (input permuted first when the tensor asks for it).
+    /// One gq GEMV over `rows` quantized rows: the two-rows-per-lane-group kernels where they measured faster (cuda
+    /// L-141: K >= 4,096 → 32 lanes; >= 3 rows and >= 4,096 outputs → 16 lanes, bit-identical), else gq_gemv.
+    pub(crate) fn gq_gemv_launch(&self, t: &crate::gguf::GgTensor, f: &cudarc::driver::CudaFunction, xq: &CudaSlice<i32>,
+                                 xd: &CudaSlice<f32>, y: &mut CudaSlice<f32>, rows: usize) -> Result<()> {
+        let s = &self.gpu.stream;
+        let k = self.gg_k.as_ref().unwrap();
+        let (rb, ki, ni, ys, ti) = (t.row_bytes as i64, t.k as i32, t.n as i32, t.n as i64, rows as i32);
+        let v2 = std::env::var("BESPOKE_GQ_GEMV2").as_deref() != Ok("0");
+        let lanes = if t.k >= 4096 { 32 } else if rows >= 3 && t.n >= 4096 { 16 } else { 0 };
+        if v2 && lanes > 0 && t.k % 32 == 0 {
+            if let Some(f2) = k.gq2.get(&(t.ty, lanes)) {
+                let per = 256 / lanes * 2;
+                let mut b = s.launch_builder(f2);
+                b.arg(&t.data).arg(&rb).arg(&ki).arg(&ni).arg(xq).arg(xd).arg(y).arg(&ys).arg(&ti);
+                unsafe { b.launch(grid(t.n.div_ceil(per), 256, 0))? };
+                return Ok(());
+            }
+        }
+        let mut b = s.launch_builder(f);
+        b.arg(&t.data).arg(&rb).arg(&ki).arg(&ni).arg(xq).arg(xd).arg(y).arg(&ys).arg(&ti);
+        unsafe { b.launch(grid(t.n.div_ceil(crate::gguf::gq_rows_per_block(t.k)), 256, 0))? };
+        Ok(())
+    }
+
     pub(crate) fn gg_apply(&self, t: &crate::gguf::GgTensor, x: &CudaSlice<f32>, rows: usize) -> Result<CudaSlice<f32>> {
         let s = &self.gpu.stream;
         let k = self.gg_k.as_ref().ok_or_else(|| anyhow!("GGUF kernels not loaded"))?;
@@ -6065,10 +6089,7 @@ impl<'a> Engine<'a> {
         if crate::gguf::gq_on() && t.gq {
             if let Some(f) = k.gq.get(&t.ty) {
                 let (xq, xd) = self.gq_quantize(xin, t.k, rows)?;
-                let (rb, ki, ni, ys, ti) = (t.row_bytes as i64, t.k as i32, t.n as i32, t.n as i64, rows as i32);
-                let mut b = s.launch_builder(f);
-                b.arg(&t.data).arg(&rb).arg(&ki).arg(&ni).arg(&xq).arg(&xd).arg(&mut y).arg(&ys).arg(&ti);
-                unsafe { b.launch(grid(t.n.div_ceil(crate::gguf::gq_rows_per_block(t.k)), 256, 0))? };
+                self.gq_gemv_launch(t, f, &xq, &xd, &mut y, rows)?;
                 return Ok(y);
             }
         }
@@ -6098,10 +6119,7 @@ impl<'a> Engine<'a> {
             .map(|n| match (gq_of(n), &q) {
                 (Some(t), Some((xq, xd))) => {
                     let mut y = tmp::<f32>(s, rows * t.n)?;
-                    let (rb, ki, ni, ys, ti) = (t.row_bytes as i64, t.k as i32, t.n as i32, t.n as i64, rows as i32);
-                    let mut b = s.launch_builder(&k.unwrap().gq[&t.ty]);
-                    b.arg(&t.data).arg(&rb).arg(&ki).arg(&ni).arg(xq).arg(xd).arg(&mut y).arg(&ys).arg(&ti);
-                    unsafe { b.launch(grid(t.n.div_ceil(crate::gguf::gq_rows_per_block(t.k)), 256, 0))? };
+                    self.gq_gemv_launch(t, &k.unwrap().gq[&t.ty], xq, xd, &mut y, rows)?;
                     Ok(y)
                 }
                 _ => if rows == 1 { self.lin(n, x) } else { self.lin_rows(n, x, rows) },

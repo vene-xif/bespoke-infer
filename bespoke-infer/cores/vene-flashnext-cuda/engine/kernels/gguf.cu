@@ -2010,3 +2010,56 @@ extern "C" __global__ void __launch_bounds__(256) hc_upmix2(const half* __restri
         mixed[(size_t) t * h + i] = acc / HC;
     }
 }
+
+// gq_gemv2 (G.S3 D1, cuda L-141): the gq GEMV with R = 2 output rows per lane group (rows n0 + j · G): x is loaded once
+// per sub-block and row and used for both weight rows (halves the x traffic that bounds the multi-row GEMV). L lanes per
+// row (16: same partition and order as gq_gemv for K >= 2,048 — bit-identical; 32 for the long-K projections).
+template <int T, int L, int R> __device__ void gq_gemv2_body(const unsigned char* __restrict__ W, long row_bytes, int K, int N,
+    const int* __restrict__ xq, const float* __restrict__ xd, float* __restrict__ y, long ys, int t)
+{
+    constexpr int G = 256 / L;
+    const int g = threadIdx.x / L, sl = threadIdx.x % L;
+    const int n0 = blockIdx.x * G * R + g;
+    float acc[R][8];
+#pragma unroll
+    for (int j = 0; j < R; ++j)
+#pragma unroll
+        for (int r = 0; r < 8; ++r) acc[j][r] = 0.f;
+    const unsigned char* row[R];
+#pragma unroll
+    for (int j = 0; j < R; ++j) row[j] = W + (size_t) min(n0 + j * G, N - 1) * row_bytes;
+    for (int sb = sl; sb < K / 32; sb += L)
+    {
+        int w[R][8];
+        float s0[R], s1[R];
+#pragma unroll
+        for (int j = 0; j < R; ++j) wunit32<T>(row[j], sb, w[j], s0[j], s1[j]);
+#pragma unroll
+        for (int r = 0; r < 8; ++r)
+        {
+            if (r >= t) break;
+            const int* xr = xq + (size_t) r * (K / 4) + 8 * sb;
+            const float dx = xd[(size_t) r * (K / 32) + sb];
+#pragma unroll
+            for (int j = 0; j < R; ++j) dot32(w[j], xr, s0[j], s1[j], dx, acc[j][r]);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < R; ++j)
+#pragma unroll
+        for (int r = 0; r < 8; ++r)
+        {
+            if (r >= t) break;
+            const float v = group_sum<L>(acc[j][r]);
+            if (sl == 0 && n0 + j * G < N) y[r * ys + n0 + j * G] = v;
+        }
+}
+#define GQ_GEMV2(NAME, T)                                                                                                        \
+    extern "C" __global__ void __launch_bounds__(256) gq_gemv2_##NAME##_16(const unsigned char* W, long row_bytes, int K, int N, \
+                                                   const int* xq, const float* xd, float* y, long ys, int t)                   \
+    { gq_gemv2_body<T, 16, 2>(W, row_bytes, K, N, xq, xd, y, ys, t); }                                                         \
+    extern "C" __global__ void __launch_bounds__(256) gq_gemv2_##NAME##_32(const unsigned char* W, long row_bytes, int K, int N, \
+                                                   const int* xq, const float* xd, float* y, long ys, int t)                   \
+    { gq_gemv2_body<T, 32, 2>(W, row_bytes, K, N, xq, xd, y, ys, t); }
+GQ_GEMV2(q6_k, GT_Q6_K)
+GQ_GEMV2(q8_0, GT_Q8_0)
