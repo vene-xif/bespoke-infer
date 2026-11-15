@@ -21,53 +21,6 @@ fn main() -> Result<()> {
     if a.len() < 3 {
         bail!("usage: ngram_pack IN_DIR OUT_DIR [--rows N] | ngram_pack --verify BF16_DIR PK12_DIR N");
     }
-    if a[1] == "--to-q8" {
-        // `--to-q8 SRC_DIR OUT_DIR`: the table as ggml Q8_0 rows (5 blocks of [f16 d, 32 × int8], 170 B a row; d = amax / 127,
-        // q = round(x / d)) in OUT_DIR/ngram-q8.bin (24-byte header: magic, rows, row bytes), the JSON / sparse files copied.
-        // A 54 GB table that fits in RAM beside the expert store (Strata's Q8_0 option; cuda L-159).
-        use bespoke_model::flashnext::NgramTable;
-        let (src, out) = (PathBuf::from(&a[2]), PathBuf::from(&a[3]));
-        std::fs::create_dir_all(&out)?;
-        for f in ["ngram-bf16.json", "sparse-rows.json", "sparse-rows.bin"] {
-            if src.join(f).exists() {
-                std::fs::copy(src.join(f), out.join(f))?;
-            }
-        }
-        let tab = NgramTable::open(&src)?;
-        let n_rows: u64 = 320_001_536;
-        let mut w = BufWriter::with_capacity(64 << 20, File::create(out.join("ngram-q8.bin"))?);
-        let mut h = [0u8; 24];
-        h[0..8].copy_from_slice(b"BSPKQ8\0\0");
-        h[8..16].copy_from_slice(&n_rows.to_le_bytes());
-        h[16..20].copy_from_slice(&170u32.to_le_bytes());
-        w.write_all(&h)?;
-        let t0 = std::time::Instant::now();
-        let mut r0 = 0u64;
-        while r0 < n_rows {
-            let n = (CHUNK_ROWS as u64).min(n_rows - r0);
-            let blocks: Vec<Vec<u8>> = (r0..r0 + n).into_par_iter().map(|r| {
-                let v = tab.row(r).expect("row");
-                let mut o = Vec::with_capacity(170);
-                for b in v.chunks_exact(32) {
-                    let amax = b.iter().fold(0f32, |m, x| m.max(x.abs()));
-                    let d = amax / 127.0;
-                    let id = if d != 0.0 { 1.0 / d } else { 0.0 };
-                    o.extend_from_slice(&half::f16::from_f32(d).to_le_bytes());
-                    o.extend(b.iter().map(|x| (x * id).round().clamp(-127.0, 127.0) as i8 as u8));
-                }
-                o
-            }).collect();
-            for b in &blocks {
-                w.write_all(b)?;
-            }
-            r0 += n;
-            if r0 % (64 * CHUNK_ROWS as u64) == 0 || r0 == n_rows {
-                eprintln!("to-q8: {r0} / {n_rows} rows, {:.0} s", t0.elapsed().as_secs_f64());
-            }
-        }
-        w.flush()?;
-        return Ok(());
-    }
     if a[1] == "--compare-gguf" {
         // `--compare-gguf PK12_DIR GGUF [N]`: the GGUF's IQ4_NL rows (BESPOKE_PLE_GGUF) against the lossless table:
         // relative RMS error and the least-squares scale ratio over N random rows (a layout or scaling mismatch shows).

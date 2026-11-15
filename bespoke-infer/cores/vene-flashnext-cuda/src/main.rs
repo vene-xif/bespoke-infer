@@ -1649,8 +1649,9 @@ fn serve(model: PathBuf, ngram: PathBuf, addr: String, name: String, ctx: usize,
         };
         // Strata's n-gram table preload (cuda L-159): after everything pinned, as much of the table as the RAM then
         // available allows (MemAvailable minus BESPOKE_NG_PRELOAD_RESERVE_GIB, default 16) into the page cache on 16 threads,
-        // in the background. BESPOKE_NG_PRELOAD=0: off.
-        if std::env::var("BESPOKE_NG_PRELOAD").as_deref() != Ok("0") {
+        // in the background. Opt-in (BESPOKE_NG_PRELOAD=1, or =async) until measured on fresh prompts: a partial preload of
+        // the lossless table evicts rows earlier prompts cached (cuda L-159).
+        if matches!(std::env::var("BESPOKE_NG_PRELOAD").as_deref(), Ok("1") | Ok("async")) {
             let avail = std::fs::read_to_string("/proc/meminfo").ok().and_then(|m| m.lines()
                 .find(|l| l.starts_with("MemAvailable:")).and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok())).unwrap_or(0) << 10;
             let reserve: u64 = std::env::var("BESPOKE_NG_PRELOAD_RESERVE_GIB").ok().and_then(|v| v.parse().ok()).unwrap_or(16) << 30;
