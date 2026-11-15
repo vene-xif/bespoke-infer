@@ -36,6 +36,41 @@ un-rotation is needed.
 3. `sp_score` trusted metadata for pages past the context, which is uninitialised VRAM → garbage mass, selected
    garbage pages, exact pass read keys beyond the cache.
 
+## KL targets (JunkInfer's measured levels — the bar to clear)
+
+From `engineering-SIREN/current/features/sparse-attention.md`, KL vs our dense full-attention output, code text, last
+1024 positions:
+
+| what | 64k | 100k | 130k | 261k |
+|---|---|---|---|---|
+| dense vs dense (reference noise) | 0.0001 | 0.0001 | 0.0001 | 0.0002 |
+| q8_0 KV vs f16 KV (precision floor) | ~0.001-0.0015 | | | |
+| sparse, default: SEL=1 + FRAC 0.5 | 0.0001 | 0.0009 | 0.0008 | **0.0011** |
+| sparse, old default: 16k keys, bound | 0.0028 | 0.0066 | 0.0115 | 0.0177 |
+| end to end (sparse prefill + sparse decode) | 0.0010 | 0.0010 | 0.00125 | 0.00165 |
+
+Read that as two separate bars:
+1. **Correctness bar.** With every page selected the sparse path must reproduce dense attention to reference noise,
+   i.e. ~0.0001. Anything above ~0.0003 means a bug, not tuning.
+2. **Quality bar.** At a real budget (FRAC 0.5) the port should land near 0.001 at 261k — roughly the size of the
+   quantisation error already in the KV cache, and no worse than the old 16k-key bound by a wide margin.
+
+## Current measured state
+
+| config | KL mean | top-1 |
+|---|---|---|
+| dense vs dense (same binary, two runs) | 0.000000 | 1.0000 |
+| sparse FRAC=1.0 vs dense, before the merge fix | 0.584 | 0.776 |
+| sparse FRAC=1.0 vs dense, after the merge fix | 0.0015 | 1.0000 |
+
+The engine is bit-deterministic (repeated runs are identical), so any residual difference is systematic. At FRAC=1.0
+the remaining 0.0015 is not acceptable against bar 1 — the next step is to confirm whether it originates in the
+attention output itself or is amplified downstream by discrete expert-routing flips.
+
+Also fixed this round: `attn_merge` now takes an explicit `nch` (the copy on CHERRY was stale and still derived
+`nch = ceil(n/64)`, so sparse merged only slot 0 — that alone was the 0.584), and the three shaders indexed the page
+count array at `max_pages + p` in a buffer only `pages` words long.
+
 ## Open fault
 
 `SAGE_SPARSE=1` hangs on the first sparse dispatch — reproducibly at `ctx 1024`, prompt "Paris is", 4 tokens, and at

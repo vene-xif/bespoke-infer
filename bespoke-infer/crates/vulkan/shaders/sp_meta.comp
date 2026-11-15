@@ -51,6 +51,6 @@ void main() {
         pc.mu.v[d * P_ + p] = packHalf2x16(vec2(m0, m1));
         pc.vr.v[d * P_ + p] = packHalf2x16(vec2(v0, v1));
         pc.vm.v[d * P_ + p] = packHalf2x16(vec2(y0, y1));
-        if (d == 0) pc.cn.v[P_ + p] = c0;
+        if (d == 0) pc.cn.v[p] = c0;
     }
 }

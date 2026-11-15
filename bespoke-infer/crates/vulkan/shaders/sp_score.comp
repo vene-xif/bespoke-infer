@@ -16,7 +16,7 @@ void main() {
     if (p >= pc.max_pages) return;
     int P_ = pc.max_pages;
     int npages = (pc.n + 31) / 32;
-    float cnt = p < npages ? pc.cn.v[P_ + p] : 0.0;   // pages past the context hold uninitialised memory
+    float cnt = p < npages ? pc.cn.v[p] : 0.0;   // pages past the context hold uninitialised memory
     // q[g] for the 8 query heads of this kv head; each lane loads the same 256 floats (wave-uniform).
     int base = kh * G * 256;
     float e0[G], e1[G], e2[G];

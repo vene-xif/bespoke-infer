@@ -1,7 +1,8 @@
 #version 460
 // Sparse decode: tail estimate for pages the selection dropped (JunkInfer attn_bg). An unselected page is not
-// discarded: it contributes its estimated mass exp(est) with the value mean_v, which is what the mean-V tail means.
-// Workgroup = (256 pages, kv head); thread = dim. Writes one partial per (kv head, batch) after the exact slots.
+// discarded: it contributes its estimated mass exp(est) with the value mean_v, which is what a mean-V tail means.
+// Workgroup = (256 pages, kv head); thread = page when scoring, thread = dim when accumulating. Reductions are plain
+// shared-memory trees with explicit barriers: no clustered intrinsics, so no cross-cluster race or partial reduction.
 #include "common.glsl"
 layout(local_size_x = 256) in;
 layout(push_constant) uniform P {
@@ -11,53 +12,69 @@ layout(push_constant) uniform P {
 const int G = 8, PB = 256, HD = 256;
 shared uint selm[PB / 32];
 shared float w[G][PB];
+shared float red[G][PB];
 shared float gm[G], gl[G];
 
 void main() {
     int b = int(gl_WorkGroupID.x), kh = int(gl_WorkGroupID.y), t = int(gl_LocalInvocationID.x);
+    int npages = (pc.n + 31) / 32;
+    int ob = kh * (pc.max_pages + 1);
+    int nsel = clamp(int(pc.sel.v[ob]), 0, pc.max_pages);
     if (t < PB / 32) selm[t] = 0u;
     barrier();
-    int ob = kh * (pc.max_pages + 1);
-    int nsel = int(pc.sel.v[ob]);
     for (int i = t; i < nsel; i += 256) {
-        int p = int(pc.sel.v[ob + 1 + i]);
-        if (p >= b * PB && p < (b + 1) * PB) atomicOr(selm[(p - b * PB) / 32], 1u << (p % 32));
+        int q = int(pc.sel.v[ob + 1 + i]);
+        if (q >= b * PB && q < (b + 1) * PB) atomicOr(selm[(q - b * PB) / 32], 1u << (q % 32));
     }
     barrier();
-    int npages = (pc.n + 31) / 32;
-    int praw = b * PB + t;
-    // Clamped index: a ternary evaluates both sides in SPIR-V, so an unclamped `p` would read past the metadata
-    // buffers for every lane beyond the context. `use` keeps the original test.
-    int p = min(praw, max(npages - 1, 0));
-    bool use = praw < npages && (selm[t / 32] & (1u << (t % 32))) == 0u;
-    float cnt = use ? pc.cn.v[pc.max_pages + p] : 0.0;
-    int so = (kh * pc.max_pages + p) * 16;
-    for (int g = 0; g < G; ++g) w[g][t] = (use && cnt > 0.0) ? pc.score.v[so + g] : -1e30;
+    {
+        int praw = b * PB + t;
+        // Clamped index: a ternary evaluates both sides in SPIR-V, so an unclamped page would read past the metadata.
+        int p = min(praw, max(npages - 1, 0));
+        bool use = praw < npages && (selm[t / 32] & (1u << (t % 32))) == 0u;
+        float cnt = use ? pc.cn.v[p] : 0.0;
+        int so = (kh * pc.max_pages + p) * 16;
+        for (int g = 0; g < G; ++g) red[g][t] = (use && cnt > 0.0) ? pc.score.v[so + g] : -1e30;
+    }
     barrier();
-    // per head: max and log-sum over the batch (subgroup reductions, then 8 subgroups)
+    for (int g = 0; g < G; ++g) w[g][t] = red[g][t];
+    barrier();
+    // Per head: max over all 256 pages in the batch.
+    for (int o = 128; o > 0; o >>= 1) {
+        if (t < o) {
+            for (int g = 0; g < G; ++g) red[g][t] = max(red[g][t], red[g][t + o]);
+        }
+        barrier();
+    }
+    for (int g = 0; g < G; ++g) gm[g] = red[g][0];
+    barrier();
+    // Weights, then their sum, same tree.
     for (int g = 0; g < G; ++g) {
-        float x = w[g][t];
-        float m = max32(x);
-        if (LANE == 0) { gm[g] = m; }
-        barrier();
-        float e = x > -1e29 ? exp(x - gm[g]) : 0.0;
-        float l = add32(e);
-        if (LANE == 0) gl[g] = l;
-        barrier();
+        float e = w[g][t] > -1e29 ? exp(w[g][t] - gm[g]) : 0.0;
         w[g][t] = e;
+        red[g][t] = e;
+    }
+    barrier();
+    for (int o = 128; o > 0; o >>= 1) {
+        if (t < o) {
+            for (int g = 0; g < G; ++g) red[g][t] += red[g][t + o];
+        }
         barrier();
-        if (t == 0) {
+    }
+    if (t == 0) {
+        for (int g = 0; g < G; ++g) {
             pc.pm.v[(kh * G + g) * pc.nch + pc.tail0 + b] = gm[g];
-            pc.pl.v[(kh * G + g) * pc.nch + pc.tail0 + b] = gl[g];
+            pc.pl.v[(kh * G + g) * pc.nch + pc.tail0 + b] = red[g][0];
         }
     }
-    // thread = dim: acc[g] = sum over the batch of mass * mean_v[dim]
+    barrier();
+    // Thread = dim: acc[g] = sum over the batch of mass * mean_v[dim].
     float acc[G];
     for (int g = 0; g < G; ++g) acc[g] = 0.0;
-    int dw = (t >> 1);
+    int dw = t >> 1;
     int pend = min(PB, max(npages - b * PB, 0));
     for (int i = 0; i < pend; ++i) {
-        vec2 mv = vec2(unpackHalf2x16(pc.vm.v[dw * pc.max_pages + b * PB + i]));   // i < pend <= npages, in range
+        vec2 mv = vec2(unpackHalf2x16(pc.vm.v[dw * pc.max_pages + b * PB + i]));
         float y = (t & 1) != 0 ? mv.y : mv.x;
         for (int g = 0; g < G; ++g) acc[g] += w[g][i] * y;
     }

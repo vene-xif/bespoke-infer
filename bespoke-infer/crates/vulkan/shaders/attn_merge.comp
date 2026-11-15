@@ -1,12 +1,13 @@
 #version 460
-// Merge attention chunks (64 keys each); out = softmax-weighted V * sigmoid(gate). Grid (nh), hd = 256 threads.
+// Merge attention partials; out = softmax-weighted V * sigmoid(gate). Grid (nh), hd = 256 threads.
+// `nch` is explicit: the dense path passes ceil(n/64) 64-key chunks, the sparse path one slot per selected page.
 #include "common.glsl"
 layout(local_size_x = 256) in;
-layout(push_constant) uniform P { F32 pm; F32 pl; F32 pacc; F32 gate; F32 out_; int n; } pc;
+layout(push_constant) uniform P { F32 pm; F32 pl; F32 pacc; F32 gate; F32 out_; int n; int nch; } pc;
 void main() {
     const int hd = 256;
     int h = int(gl_WorkGroupID.x), t = int(gl_LocalInvocationID.x);
-    int nch = (pc.n + 63) / 64;
+    int nch = pc.nch;
     float M = -1e30;
     for (int c = 0; c < nch; ++c) M = max(M, pc.pm.v[h * nch + c]);
     float L = 0.0, acc = 0.0;
