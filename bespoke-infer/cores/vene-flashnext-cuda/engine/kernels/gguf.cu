@@ -1463,3 +1463,90 @@ extern "C" __global__ void gg_combine_tok(const float* __restrict__ y, const int
     }
     out[i] = a;
 }
+
+// ------------------------------------------------------------------------------------------------ f16 GEMM (prefill)
+// G.S3 P1: y[m][n] = Σ_k x[m][k] · w[n][k] (x tokens f16 [M, K], w weights f16 [N, K], y f32 [M, N] row stride ldy, columns
+// from n_off). Tile 128 tokens × 128 outputs × 32 k, 256 threads (warps 2 × 4, warp tile 64 × 32), cp.async double
+// buffering, ldmatrix fragments, mma.m16n8k16 f32 accumulation. K % 32 == 0; M, N any (guarded).
+__device__ __forceinline__ void cp_async16(void* smem, const void* gmem, bool pred)
+{
+    const unsigned s = (unsigned) __cvta_generic_to_shared(smem);
+    const int n = pred ? 16 : 0;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(s), "l"(gmem), "r"(n));
+}
+__device__ __forceinline__ void ldm_x4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* p)
+{
+    const unsigned s = (unsigned) __cvta_generic_to_shared(p);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n" : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(s));
+}
+extern "C" __global__ void __launch_bounds__(256) gg_hgemm(const half* __restrict__ x, const half* __restrict__ w, float* __restrict__ y,
+                                                           int M, int N, int K, int ldy, int n_off)
+{
+    constexpr int BM = 128, BN = 128, BK = 32, PAD = 8;
+    __shared__ __align__(16) half sA[2][BM][BK + PAD];
+    __shared__ __align__(16) half sB[2][BN][BK + PAD];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int m0 = blockIdx.y * BM, n0 = blockIdx.x * BN;
+    const int wm = (warp >> 2) * 64, wn = (warp & 3) * 32;
+    float c[4][4][4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) c[i][j][0] = c[i][j][1] = c[i][j][2] = c[i][j][3] = 0.f;
+    auto load = [&](int b, int k0) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i)
+        {
+            const int ch = tid + i * 256, r = ch >> 2, cc = (ch & 3) * 8;
+            const bool pa = m0 + r < M, pb = n0 + r < N;
+            cp_async16(&sA[b][r][cc], x + (size_t) (pa ? m0 + r : 0) * K + k0 + cc, pa);
+            cp_async16(&sB[b][r][cc], w + (size_t) (pb ? n0 + r : 0) * K + k0 + cc, pb);
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+    };
+    load(0, 0);
+    int b = 0;
+    for (int k0 = 0; k0 < K; k0 += BK)
+    {
+        if (k0 + BK < K) { load(b ^ 1, k0 + BK); asm volatile("cp.async.wait_group 1;\n" ::); }
+        else asm volatile("cp.async.wait_group 0;\n" ::);
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < BK; kk += 16)
+        {
+            uint32_t a[4][4], bb[2][4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+                ldm_x4(a[i][0], a[i][1], a[i][2], a[i][3], &sA[b][wm + i * 16 + (lane & 15)][kk + (lane >> 4) * 8]);
+#pragma unroll
+            for (int j = 0; j < 2; ++j)
+                ldm_x4(bb[j][0], bb[j][1], bb[j][2], bb[j][3], &sB[b][wn + j * 16 + (lane & 7) + ((lane >> 4) << 3)][kk + ((lane >> 3) & 1) * 8]);
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    gg_mma16816(c[i][j], a[i][0], a[i][1], a[i][2], a[i][3], bb[j >> 1][(j & 1) * 2], bb[j >> 1][(j & 1) * 2 + 1]);
+        }
+        __syncthreads();
+        b ^= 1;
+    }
+    const int gid = lane >> 2, q = lane & 3;
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+        {
+            const int r = m0 + wm + i * 16 + gid, cn = n0 + wn + j * 8 + 2 * q;
+            if (cn < N)
+            {
+                if (r < M) { y[(size_t) r * ldy + n_off + cn] = c[i][j][0]; if (cn + 1 < N) y[(size_t) r * ldy + n_off + cn + 1] = c[i][j][1]; }
+                if (r + 8 < M) { y[(size_t) (r + 8) * ldy + n_off + cn] = c[i][j][2]; if (cn + 1 < N) y[(size_t) (r + 8) * ldy + n_off + cn + 1] = c[i][j][3]; }
+            }
+        }
+}
+// x f32 → f16 (n values)
+extern "C" __global__ void gg_f32_to_f16(const float* __restrict__ x, long n, half* __restrict__ y)
+{
+    const long i = (long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = __float2half_rn(x[i]);
+}

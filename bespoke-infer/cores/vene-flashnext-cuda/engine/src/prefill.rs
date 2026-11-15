@@ -306,6 +306,47 @@ impl<'a> Engine<'a> {
         let xin = xp.as_ref().unwrap_or(x);
         // G.S3 P1: the quantized weight read in place by the grouped GEMM (tiles decoded in shared memory; the matrix as
         // one "expert", tokens in 128-row tiles): no f16 dequant pass. BESPOKE_PF_DENSE_Q=0: the f16 slab path below.
+        // G.S3 P1: many rows — weights dequantized once per 64 MB slab, x converted to f16 once, gg_hgemm (128 × 128 tiles,
+        // cp.async, ldmatrix) writing the slab's columns in place. BESPOKE_PF_HGEMM=0: off.
+        if t >= 256 && t <= hgemm_max_rows() && g.k % 32 == 0 && std::env::var("BESPOKE_PF_HGEMM").as_deref() != Ok("0") && k.deq_f16.contains_key(&g.ty) {
+            use cudarc::driver::DevicePtr;
+            // x converted per chunk of 1,024 tokens (serving VRAM is tight while the prefill pool holds cache slots)
+            const TC: usize = 1024;
+            let mut xh = tmp::<u16>(&s, TC.min(t) * g.k)?;
+            let mut y = tmp::<f32>(&s, t * g.n)?;
+            let slab = ((16usize << 20) / (2 * g.k)).max(128) / 128 * 128;   // 16 MB: the peak must stay inside the serving margin
+            let mut n0 = 0;
+            while n0 < g.n {
+                let nc = slab.min(g.n - n0);
+                let mut w = tmp::<u16>(&s, nc * g.k)?;
+                {
+                    let src = g.data.device_ptr(&s).0 + (n0 * g.row_bytes) as u64;
+                    let (rb, ki) = (g.row_bytes as i64, g.k as i32);
+                    let mut b = s.launch_builder(&k.deq_f16[&g.ty]);
+                    b.arg(&src).arg(&rb).arg(&ki).arg(&mut w);
+                    unsafe { b.launch(LaunchConfig { grid_dim: (nc as u32, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 })? };
+                }
+                let mut t0 = 0;
+                while t0 < t {
+                    let tc = TC.min(t - t0);
+                    {
+                        let xs = xin.slice(t0 * g.k..(t0 + tc) * g.k);
+                        let nn = (tc * g.k) as i64;
+                        let mut b = s.launch_builder(&k.to_f16);
+                        b.arg(&xs).arg(&nn).arg(&mut xh);
+                        unsafe { b.launch(flat(tc * g.k))? };
+                    }
+                    let mut ys = y.slice_mut(t0 * g.n..(t0 + tc) * g.n);
+                    let (mi, nci, ki, ldy, n0i) = (tc as i32, nc as i32, g.k as i32, g.n as i32, n0 as i32);
+                    let mut b = s.launch_builder(&k.hgemm);
+                    b.arg(&xh).arg(&w).arg(&mut ys).arg(&mi).arg(&nci).arg(&ki).arg(&ldy).arg(&n0i);
+                    unsafe { b.launch(LaunchConfig { grid_dim: (nc.div_ceil(128) as u32, tc.div_ceil(128) as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })? };
+                    t0 += tc;
+                }
+                n0 += nc;
+            }
+            return Ok(y);
+        }
         if std::env::var("BESPOKE_PF_DENSE_Q").as_deref() != Ok("0") && g.n % 64 == 0 && g.k % 64 == 0 {
             if let Some(f) = k.moe_gemm2.get(&g.ty) {
                 use cudarc::driver::DevicePtr;
@@ -2829,4 +2870,11 @@ fn trim_mem_pool() {
             cudarc::driver::sys::cuMemPoolTrimTo(pool, 0);
         }
     }
+}
+
+/// BESPOKE_PF_HGEMM_MAX: largest pass (rows) for the f16 dense GEMM path (default 4,096; larger passes keep the
+/// quantized-tile path — serving VRAM is tight during long prefills).
+fn hgemm_max_rows() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("BESPOKE_PF_HGEMM_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(4096))
 }

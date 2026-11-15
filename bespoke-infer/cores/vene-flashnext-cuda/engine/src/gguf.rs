@@ -111,6 +111,9 @@ pub struct GgKernels {
     pub moe_gemm: HashMap<GgmlType, CudaFunction>,
     pub moe_gemm2: HashMap<GgmlType, CudaFunction>,
     pub combine_tok: CudaFunction,
+    /// G.S3 P1: f16 tensor-core GEMM (prefill dense projections) and the f32 → f16 conversion of its input.
+    pub hgemm: CudaFunction,
+    pub to_f16: CudaFunction,
     pub gq_dn: HashMap<(GgmlType, usize), CudaFunction>,
     pub gq_uniq: CudaFunction,
     pub gq_plan: CudaFunction,
@@ -143,6 +146,8 @@ impl GgKernels {
             moe_gemm: HashMap::new(),
             moe_gemm2: HashMap::new(),
             combine_tok: m.load_function("gg_combine_tok")?,
+            hgemm: m.load_function("gg_hgemm")?,
+            to_f16: m.load_function("gg_f32_to_f16")?,
             gq_dn: HashMap::new(),
             gq_uniq: m.load_function("gq_uniq")?,
             gq_plan: m.load_function("gq_plan")?,
