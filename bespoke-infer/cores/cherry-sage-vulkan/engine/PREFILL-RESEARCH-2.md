@@ -118,21 +118,38 @@ cliff (which is a VRAM-pressure cliff).
 extends past it. Growth is rare and cheap (115 MB copy). Trade-off: a reallocation during decode must not fragment the
 arena, so allocate a growth-doubling policy with headroom.
 
-## 4. Layer-major scheduling — analysed, and it does **not** pay
+## 4. Layer-major scheduling — REVERSED: it is a 3.5x traffic reduction, not a trap
 
-The engine loops chunk-major: `for chunk in tokens.chunks(u) { for l in 0..40 { ... } }`. Weights are therefore
-streamed **four times** per prompt. The obvious inversion (one pass per layer, all tokens) would cut that to one — but
-it also multiplies expert diversity:
+Earlier I rejected inverting the loop on the grounds that a bigger batch activates more distinct experts. **That premise
+was wrong, and the routing data says so.** Counted from `calib/sage-route-counts-junkinfer-26k.json` (26,281 tokens,
+40 layers, 256 experts, 8 slots per token), using the per-layer expert frequencies to compute the expected number of
+distinct experts touched:
 
-| Schedule | Active experts per layer | Weight bytes read per layer | Per prompt (30 MoE layers) |
-|---|---|---|---|
-| ubatch 2048 (today) | ~26 per chunk × 4 chunks = 104 | 163 MB | 4.9 GB |
-| all 7,183 tokens | ~256 (every expert) | 402 MB | 12.1 GB |
+| Batch | Distinct experts per layer, mean (min-max) |
+|---|---|
+| 2,048 tokens | **206** (185-249) |
+| 7,183 tokens | **233** (213-255) |
 
-Layer-major reads **2.5× more expert weight bytes**. It only pays if the experts are already VRAM-resident, in which
-case DRAM traffic (12 GB at 506 GB/s = 24 ms) is irrelevant and the win is purely larger GEMMs (M ≈ 224 per expert
-instead of 79). Verdict: **do not invert the loop.** Revisit only after section 3 makes almost all experts resident,
-and then as a separate measured experiment, not as a premise.
+Routing is close to uniform, so a 3.5x larger batch raises diversity by only 13 %. Meanwhile the current chunk-major
+schedule re-reads that near-identical set once per chunk:
+
+| Schedule | Expert weight bytes per layer | Per prompt (30 MoE layers) |
+|---|---|---|
+| chunk-major, 4 x 2,048 (today) | 4 x 206 x 1.57 MB = **1.29 GB** | **38.8 GB** |
+| layer-major, 1 x 7,183 | 233 x 1.57 MB = **0.37 GB** | **11.0 GB** |
+
+**3.5x less expert traffic.** And the traffic model finally agrees with the measurement: at `expert-gib 11`, 37 % of
+experts sit in host memory, so 0.37 x 38.8 GB = 14.4 GB crosses PCIe at the measured 12.4 GB/s = **1.16 s**. Reducing
+the host fraction from 72 % (`gib 7`) to 37 % (`gib 11`) predicts a 0.56 s saving; the measured saving was 0.68 s.
+Consistent.
+
+**Revised verdict: layer-major is a first-order lever (~0.8 s, 13 %), second only to the GEMM retile.** Cost: all
+tokens' activations must be live across a layer (7,183 x 2,048 x 2 B = 29 MB per tensor) and the MoE gather becomes
+57,464 slots (235 MB at f16). Both are affordable; both must be budgeted against the 15.35 GiB card.
+
+Combined with section 3 this is the same lever twice: layer-major cuts expert *passes* by 3.5x, lazy KV cuts the
+*fraction* that crosses PCIe from 37 % toward 2 %. Together they take expert traffic from 14.4 GB per prompt to well
+under 1 GB.
 
 ## 5. Attention sits at 8 % of peak — the constraint is the key loop, not the registers alone
 
@@ -203,7 +220,8 @@ Full budget for 4,000 tok/s is 1.80 s: GEMM ≤ 1.0 s (31 TFLOP/s = 63 % of pack
 |---|---|---|---|
 | today | — | — | 6.17 s |
 | 8×8 register blocking | §2 | **2.30× measured** in isolation; 1.5-2.3× projected on the GEMM path | 3.6-4.5 s |
-| Lazy KV | §3 | **~0.65 s** (GTT is 12.4 GB/s vs 519 in VRAM) | 3.2-4.2 s |
+| Lazy KV | §3 | **~1.0 s** (host expert traffic 14.4 GB at 12.4 GB/s) | 2.8-3.4 s |
+| Layer-major scheduling | §4 | **~0.8 s** (expert passes x4 -> x1, 3.5x less traffic) | 2.0-2.6 s |
 | Attention retile (K/V reuse, not reduction batching) | §5 | 2-3× on attention | 2.7-3.9 s |
 | Rotate overlap | §7 | 0.2-0.4 s | 2.5-3.7 s |
 | Chunked GDN | §6 | 0.2-0.3 s | 2.3-3.5 s |

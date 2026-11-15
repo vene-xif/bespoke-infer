@@ -1,0 +1,20 @@
+#version 460
+// rdna-only — pure LDS bandwidth ceiling: N independent shared loads per iteration, no arithmetic dependence.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { F32 out_; int iters; int lane_loads; float pad; } pc;
+shared float s[4096];
+void main() {
+    for (uint i = gl_LocalInvocationIndex; i < 4096u; i += 256u) s[i] = float(i & 63u) * 0.25;
+    barrier();
+    uint b = gl_LocalInvocationIndex * 4u;
+    float acc = 0.0;
+    float v0 = 0.0, v1 = 0.0, v2 = 0.0, v3 = 0.0, v4 = 0.0, v5 = 0.0, v6 = 0.0, v7 = 0.0;
+    for (int k = 0; k < pc.iters; ++k) {
+        uint o = (b + uint(k) * 1024u) & 4095u;
+        v0 = s[o]; v1 = s[(o + 256u) & 4095u]; v2 = s[(o + 512u) & 4095u]; v3 = s[(o + 768u) & 4095u];
+        v4 = s[(o + 1024u) & 4095u]; v5 = s[(o + 1280u) & 4095u]; v6 = s[(o + 1536u) & 4095u]; v7 = s[(o + 1792u) & 4095u];
+        acc += v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7;
+    }
+    pc.out_.v[gl_GlobalInvocationID.x & 1023u] = acc;
+}

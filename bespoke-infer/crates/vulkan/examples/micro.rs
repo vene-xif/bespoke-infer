@@ -24,6 +24,29 @@ fn main() -> anyhow::Result<()> {
     let simd_clk = 320.0 * 2.45e9;
     println!("{}  subgroup={}  iters={}  groups={}", vk.name, vk.subgroup_size, iters, groups);
 
+    if args.first().map(|a| a == "ldsb").unwrap_or(false) {
+        let p = vk.pipe("ml_ldsb", spirv::ML_LDSB, 20, 32)?;
+        let mut rec = Rec::new(&vk)?;
+        let push = || Push::new().ptr(out.addr).i(iters).i(8).f(0.0);
+        rec.begin(&vk)?;
+        rec.dispatch(&vk, &p, &push(), (groups, 1, 1));
+        rec.run(&vk)?;
+        let mut ts = vec![];
+        for _ in 0..5 {
+            rec.begin(&vk)?;
+            rec.dispatch(&vk, &p, &push(), (groups, 1, 1));
+            let t0 = std::time::Instant::now();
+            rec.run(&vk)?;
+            ts.push(t0.elapsed().as_secs_f64());
+        }
+        let t = median(ts);
+        let lane_loads = threads * iters as f64 * 8.0;
+        let wave_loads = lane_loads / 32.0;
+        println!("LDS: {:.2e} lane-loads/s = {:.2e} wave-loads/s = {:.3} wave-loads per CU-cycle",
+            lane_loads / t, wave_loads / t, wave_loads / t / (80.0 * 2.45e9));
+        dev.free_all(&vk);
+        return Ok(());
+    }
     if args.first().map(|a| a == "bw").unwrap_or(false) {
         let mb: usize = 512 << 20;
         for (place, label) in [(Place::DeviceOnly, "VRAM"), (Place::Host, "GTT (PCIe)")] {
