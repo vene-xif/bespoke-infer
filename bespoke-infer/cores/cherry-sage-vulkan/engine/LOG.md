@@ -143,8 +143,10 @@
 - **Projection:** decode at true 262k depth ≈ 37 ms/token, ~27 t/s. The 80 t/s target needs ≤ 12.5 ms, so attention
   would have to cost almost nothing.
 - **Headroom in the kernel:** per layer-token at 262k the QK+PV work is ~4.3 GFLOP; the measured 2.5 ms/layer implies
-  ~1.7 TFLOP/s, about 7 % of the card's f16 peak. A well-built flash-style kernel could plausibly take the attention
-  term from 25 ms to 3–6 ms — worth 60–66 t/s at 262k, still short of 80.
+  ~1.7 TFLOP/s, about 7 % of the card's f16 peak. Compute is not the wall, though — memory is. One token at 262k depth
+  reads K (262,144 × 2 kv heads × 256 dims × 2 B = 268 MB) and V (134 MB) per attention layer: **4.0 GB across the 10
+  attention layers**, or ~9 ms at the card's realistic 450 GB/s. That is a floor no kernel can go below while every key
+  is read.
 - **Consequence:** 80 t/s at a true 262k context needs sparse attention (the QSA machinery the plan lists as a
   non-goal), or a shorter context. This is the decision point, not an implementation detail.
 - **Confirmation** (`gen`, ctx 262144, 158,837-token prompt, expert_gib 7): **48.12 ms/token, 20.8 t/s**, 4,732 experts
