@@ -1050,7 +1050,7 @@ impl<'a> SageEngine<'a> {
             return Ok(self.hout.read::<f32>(0, hid));
         }
         if let Ok(path) = std::env::var("BESPOKE_SP_DUMP") {
-            if pos == 41 {
+            if pos == 33 {
                 let pm = self.pm.read::<f32>(0, 16);
                 let pl = self.pl.read::<f32>(0, 16);
                 let acc = self.pacc.read::<f32>(0, 8);
@@ -1212,8 +1212,8 @@ impl<'a> SageEngine<'a> {
             eprintln!("[spdbg] npages={npages} prev_count={:?} prev_pages={:?}", sel[0], &sel[1..]);
         }
         let forced = self.sp_sink + self.sp_recent;
-        let budget = ((npages as f32 * self.sp_frac) as usize).max(self.sp_min).min(pages);
-        let nsel = (budget + forced).min(npages);
+        let nsel = sp_nsel(npages, pages, self.sp_frac, self.sp_min, forced);
+        let budget = nsel.saturating_sub(forced);
         // 2. Page log-mass estimate per query head.
         self.rec.dispatch(&self.vk, &self.pipes.sp_score, &Push::new()
             .ptr(self.q.addr).ptr(mu).ptr(vr).ptr(cn).ptr(self.sp_score.addr)
@@ -1908,5 +1908,43 @@ impl Drop for SageEngine<'_> {
         self.dev.free_all(&self.vk);
         self.host.free_all(&self.vk);
         self.rb.free_all(&self.vk);
+    }
+}
+
+/// Selected page count for one decode step: the fraction budget (floored at `min`), plus the forced sink and recent
+/// pages, capped at the number of pages that exist. Pure so it can be tested without a device.
+pub(crate) fn sp_nsel(npages: usize, pages: usize, frac: f32, min: usize, forced: usize) -> usize {
+    let budget = ((npages as f32 * frac) as usize).max(min).min(pages);
+    (budget + forced).min(npages)
+}
+
+#[cfg(test)]
+mod sparse_tests {
+    use super::sp_nsel;
+
+    #[test]
+    fn full_budget_selects_every_page() {
+        assert_eq!(sp_nsel(129, 8192, 1.0, 0, 5), 129);
+        assert_eq!(sp_nsel(1, 8192, 1.0, 0, 5), 1);
+    }
+
+    #[test]
+    fn half_budget_adds_the_forced_pages() {
+        assert_eq!(sp_nsel(129, 8192, 0.5, 0, 5), 69);
+        assert_eq!(sp_nsel(4096, 8192, 0.5, 0, 5), 2053);
+    }
+
+    #[test]
+    fn forced_pages_cover_short_contexts() {
+        // The sink + recent window alone already covers everything, which is why the budget knob does nothing
+        // below ~160 tokens.
+        assert_eq!(sp_nsel(3, 8192, 0.1, 0, 5), 3);
+        assert_eq!(sp_nsel(1, 8192, 0.0, 0, 5), 1);
+    }
+
+    #[test]
+    fn budget_respects_the_floor_and_the_page_cap() {
+        assert_eq!(sp_nsel(100, 8192, 0.0, 32, 0), 32);
+        assert_eq!(sp_nsel(100, 64, 1.0, 0, 0), 64);
     }
 }
