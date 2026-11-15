@@ -102,7 +102,7 @@ impl Config {
 pub struct NgramTable {
     file: NgSrc,
     /// Rows fetched individually (tools/fetch_ngram_rows.py), used where the main file isn't complete yet.
-    sparse: BTreeMap<u64, Vec<f32>>,
+    sparse: std::sync::Arc<BTreeMap<u64, Vec<f32>>>,
     /// Byte ranges of the main file that are complete.
     complete: Vec<(u64, u64)>,
     pub row_dim: usize,
@@ -118,13 +118,19 @@ pub struct NgramTable {
 enum NgSrc {
     Raw(File),
     Packed(crate::ngram_pack::PackedTable),
+    /// A GGUF's `per_layer_token_embd.weight` (IQ4_NL [160, rows]: 90 bytes per row) at this byte offset — the GGUF
+    /// quant's own table, as Strata reads it (`--ple-gguf`; cuda L-143): 28.8 GB, stays in the page cache.
+    Iq4(std::sync::Arc<memmap2::Mmap>, u64),
 }
+
+const IQ4_ROW: usize = 90;
 
 impl NgSrc {
     fn try_clone(&self) -> Option<NgSrc> {
         match self {
             NgSrc::Raw(f) => f.try_clone().ok().map(NgSrc::Raw),
             NgSrc::Packed(p) => p.try_clone().ok().map(NgSrc::Packed),
+            NgSrc::Iq4(m, o) => Some(NgSrc::Iq4(m.clone(), *o)),
         }
     }
 
@@ -136,6 +142,14 @@ impl NgSrc {
                 Ok(b.chunks_exact(2).map(|c| bf16::from_le_bytes([c[0], c[1]]).to_f32()).collect())
             }
             NgSrc::Packed(p) => p.row(id),
+            NgSrc::Iq4(m, o) => {
+                debug_assert_eq!(dim, 160);
+                let a = (*o + id * IQ4_ROW as u64) as usize;
+                ensure!(a + IQ4_ROW <= m.len(), "n-gram row {id} out of range");
+                let mut y = vec![0f32; dim];
+                bespoke_sdk_weights::gguf_dequant::dequant(bespoke_sdk_weights::gguf::GgmlType::IQ4_NL, &m[a..a + IQ4_ROW], &mut y)?;
+                Ok(y)
+            }
         }
     }
 
@@ -146,6 +160,12 @@ impl NgSrc {
                 let _ = f.read_exact_at(&mut b, id * (dim as u64) * 2);
             }
             NgSrc::Packed(p) => p.touch(id),
+            NgSrc::Iq4(m, o) => {
+                let a = (*o + id * IQ4_ROW as u64) as usize;
+                if a + IQ4_ROW <= m.len() {
+                    std::hint::black_box(m[a] ^ m[a + IQ4_ROW - 1]);
+                }
+            }
         }
     }
 }
@@ -182,15 +202,27 @@ impl NgramTable {
                 sparse.insert(*id, row);
             }
         }
-        // The pk12 packing when the directory has one (D.S.W0a), else the bf16 file.
-        let file = if dir.join("ngram-pk12.bin").exists() {
+        // BESPOKE_PLE_GGUF: a GGUF's own IQ4_NL table (cuda L-143); else the pk12 packing when the directory has one
+        // (D.S.W0a), else the bf16 file. (The hash buffers come from the directory in every case.)
+        let file = if let Some(p) = std::env::var_os("BESPOKE_PLE_GGUF") {
+            let g = bespoke_sdk_weights::gguf::Gguf::open_path(Path::new(&p))?;
+            let t = g.info("per_layer_token_embd.weight")?;
+            ensure!(t.ty == bespoke_sdk_weights::gguf::GgmlType::IQ4_NL && t.dims[0] == 160 && t.row_bytes() == IQ4_ROW,
+                    "{}: per_layer_token_embd.weight is {:?} {:?}, expected IQ4_NL [160, rows]", p.to_string_lossy(), t.ty, t.dims);
+            // mapped (rows are memory reads, no syscall each); random access, no read-ahead
+            let f = File::open(&g.paths[t.shard])?;
+            // SAFETY: model files are read-only inputs, not modified while mapped.
+            let m = unsafe { memmap2::Mmap::map(&f)? };
+            let _ = m.advise(memmap2::Advice::Random);
+            NgSrc::Iq4(std::sync::Arc::new(m), t.offset as u64)
+        } else if dir.join("ngram-pk12.bin").exists() {
             NgSrc::Packed(crate::ngram_pack::PackedTable::open(dir)?)
         } else {
             NgSrc::Raw(File::open(dir.join("ngram-bf16.bin"))?)
         };
         let t = NgramTable {
             file,
-            sparse,
+            sparse: std::sync::Arc::new(sparse),
             complete,
             row_dim: 160,
             head_vocab_sizes: buf("ngram_heads_vocab_sizes")?,
@@ -199,6 +231,21 @@ impl NgramTable {
             ahead: Default::default(),
         };
         Ok(t)
+    }
+
+    /// An independent handle on the same table (same file / mapping, shared read-ahead cache), e.g. for a prefill
+    /// pass's gather on another thread while the GPU starts (cuda L-143).
+    pub fn try_clone(&self) -> Option<NgramTable> {
+        Some(NgramTable {
+            file: self.file.try_clone()?,
+            sparse: self.sparse.clone(),
+            complete: self.complete.clone(),
+            row_dim: self.row_dim,
+            head_vocab_sizes: self.head_vocab_sizes.clone(),
+            head_offsets: self.head_offsets.clone(),
+            layer_multipliers: self.layer_multipliers.clone(),
+            ahead: self.ahead.clone(),
+        })
     }
 
     /// Read rows `ids` on a background thread into the read-ahead cache (e.g. a speculative step's rows while the GPU

@@ -1580,3 +1580,9 @@ Entry template:
   ~60 TOPS — occupancy-bound), device embedding gather in GGUF prefill (cuda L-141).
 - Measured: served pf8k ~1,950 / turn512 ~580 / pf32k ~1,970 tok/s; decode ~79 t/s multi-seed.
 
+
+## G.S3 P1 · HC fusion, async n-gram gather · 2026-11-15
+- Done: hc_inject_norm_rows (bit-identical), n-gram gather on a thread joined at the first PLE layer, IQ4_NL PLE table
+  reader from the GGUF (off: KL +0.009). cuda L-143. sim/pfab.sh: 4-case prefill KL A/B with byte comparison.
+- Measured: served pf8k ~2,050-2,080, pf32k ~2,030-2,080 tok/s (warm); cold-cache first passes still wait on the
+  n-gram reads (0.5-1.4 s).

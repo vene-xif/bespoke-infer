@@ -345,6 +345,45 @@ extern "C" __global__ void hc_inject_rows(float* __restrict__ hs, const float* _
     hs[idx] += out[t * h + i] * 2.f * sigm(inj[t * hc + s] / hc);
 }
 
+// flashnext.cu's bsum (same reduction tree)
+__device__ float pf_bsum(float v)
+{
+    __shared__ float part[32];
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffff, v, o);
+    __syncthreads();
+    if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = v;
+    __syncthreads();
+    float s = 0.f;
+    for (int i = 0; i < (int) (blockDim.x >> 5); ++i) s += part[i];
+    __syncthreads();
+    return s;
+}
+
+// hc_inject_rows fused with the next rmsnorm_1p_g (cuda L-143): per (row, stream) group of h values,
+// hs += out · 2 sigmoid(inj / hc) and y = hs / rms · (1 + w) — the same values, sum order and reduction as the two
+// kernels (bit-identical). Grid T · hc, 1,024 threads. `src` (when non-null) is the pre-inject residual read instead of
+// hs (hs is then written fresh: the next layer's copy-in fused).
+extern "C" __global__ void __launch_bounds__(1024) hc_inject_norm_rows(float* __restrict__ hs, const float* __restrict__ src,
+    const float* __restrict__ out, const float* __restrict__ inj, int h, int hc, const void* __restrict__ w, int wtype,
+    float eps, float* __restrict__ y)
+{
+    const int g = blockIdx.x, t = g / hc, s = g % hc;
+    const float sg = sigm(inj[t * hc + s] / hc);
+    const float* xs = (src ? src : hs) + (size_t) g * h;
+    float* hw = hs + (size_t) g * h;
+    float ss = 0.f;
+    for (int i = threadIdx.x; i < h; i += blockDim.x)
+    {
+        const float v = xs[i] + out[(size_t) t * h + i] * 2.f * sg;   // hc_inject_rows' order
+        hw[i] = v;
+        ss += v * v;
+    }
+    ss = pf_bsum(ss);
+    const float r = rsqrtf(ss / h + eps);
+    for (int i = threadIdx.x; i < h; i += blockDim.x)
+        y[(size_t) g * h + i] = hw[i] * r * (1.f + ldw(w, wtype, (size_t) s * h + i));
+}
+
 // ------------------------------------------------------------------------------------------------ GDN prefill
 
 // Causal depthwise conv (kernel 4) over T rows with rolling state [ch, 3], SiLU. One thread per channel, loop t.

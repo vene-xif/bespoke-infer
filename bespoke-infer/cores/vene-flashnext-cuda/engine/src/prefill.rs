@@ -31,6 +31,7 @@ pub struct PrefillKernels {
     dense_reduce: CudaFunction,
     hc_mix: CudaFunction,
     hc_inject: CudaFunction,
+    hc_inject_norm: CudaFunction,
     conv4: CudaFunction,
     gdn: CudaFunction,
     attn_prep: CudaFunction,
@@ -170,6 +171,7 @@ impl PrefillKernels {
             dense_reduce: f("dense_reduce")?,
             hc_mix: f("hc_mix_rows")?,
             hc_inject: f("hc_inject_rows")?,
+            hc_inject_norm: f("hc_inject_norm_rows")?,
             conv4: f("conv4_seq")?,
             gdn,
             attn_prep: f("attn_prep_rows")?,
@@ -492,10 +494,35 @@ impl<'a> Engine<'a> {
         if t <= 8 && std::env::var("BESPOKE_HC_FUSE").as_deref() != Ok("0") {
             return self.gated_residual_rows_fused(p, hs, t, combine);
         }
+        let (h, hc) = (self.cfg.hidden_size, self.cfg.hc_count);
+        let normed = self.rmsnorm_t(hs, &format!("{p}.hc_norm.weight"), h, hc * t, crate::flashnext::HC_NORM_THREADS)?;
+        self.gated_residual_rows_normed(p, normed, t, combine)
+    }
+
+    /// The previous sublayer's inject fused with this gated residual's norm (cuda L-143): hs += out · 2 sigmoid(inj / hc)
+    /// and its rmsnorm in one pass (`src`: read the residual from there and write hs fresh), then the gated residual on
+    /// the normed rows. Bit-identical to inject_rows + gated_residual_rows.
+    fn inject_gated_rows(&self, hs: &mut CudaSlice<f32>, src: Option<&CudaSlice<f32>>, out: &CudaSlice<f32>, inj: &CudaSlice<f32>, p: &str,
+                         t: usize, combine: bool) -> Result<(CudaSlice<f32>, Option<CudaSlice<f32>>)> {
+        let pk = self.prefill_k.clone().expect("prefill kernels");
+        let (h, hc) = (self.cfg.hidden_size, self.cfg.hc_count);
+        let w = crate::flashnext::dget(&self.dense, &format!("{p}.hc_norm.weight"))?;
+        let mut normed = tmp::<f32>(&self.gpu.stream, t * hc * h)?;
+        let (hi, hci, eps) = (h as i32, hc as i32, self.cfg.rms_norm_eps as f32);
+        let srcp: u64 = match src {
+            Some(x) => { use cudarc::driver::DevicePtr; x.device_ptr(&self.gpu.stream).0 }
+            None => 0,
+        };
+        let mut b = self.gpu.stream.launch_builder(&pk.hc_inject_norm);
+        b.arg(hs).arg(&srcp).arg(out).arg(inj).arg(&hi).arg(&hci).arg(&w.data).arg(&w.wtype).arg(&eps).arg(&mut normed);
+        unsafe { b.launch(LaunchConfig { grid_dim: ((t * hc) as u32, 1, 1), block_dim: (crate::flashnext::HC_NORM_THREADS, 1, 1), shared_mem_bytes: 0 })? };
+        self.gated_residual_rows_normed(p, normed, t, combine)
+    }
+
+    fn gated_residual_rows_normed(&self, p: &str, normed: CudaSlice<f32>, t: usize, combine: bool) -> Result<(CudaSlice<f32>, Option<CudaSlice<f32>>)> {
         let pk = self.prefill_k.clone().expect("prefill kernels");
         let s = self.gpu.stream.clone();
         let (h, hc) = (self.cfg.hidden_size, self.cfg.hc_count);
-        let normed = self.rmsnorm_t(hs, &format!("{p}.hc_norm.weight"), h, hc * t, crate::flashnext::HC_NORM_THREADS)?;
         let mut down = self.dense_rows(&format!("{p}.input_mix_weight_down.weight"), &normed, t)?;
         let (len, div) = (down.len(), hc as f32);
         let n = len as i32;
@@ -1494,14 +1521,41 @@ impl<'a> Engine<'a> {
         let mut inj_all = tmp::<f32>(&s, t * hc)?;
         // The pass's n-gram rows, gathered once (every PLE layer reads the same rows).
         let tg = std::time::Instant::now();
-        let ng_all = if c.ple_layer_ids.is_empty() { None } else { Some(s.clone_htod(&self.gather_ngram(ngram_ids)?)?) };
-        if let Some(ids) = self.pf_warm_next.take() {
-            let nt: usize = std::env::var("BESPOKE_NG_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(32);
-            self.pf_warming = Some(self.ngram.warm(ids, nt));
+        // On a thread from here (Strata reads a chunk's PLE rows while the GPU runs; cuda L-143): the first PLE layer
+        // joins it, so the rows' reads overlap the layers before it. BESPOKE_PF_NG_ASYNC=0: gathered here.
+        let mut ng_job = None;
+        let mut ng_all = None;
+        if !c.ple_layer_ids.is_empty() {
+            let handle = if std::env::var("BESPOKE_PF_NG_ASYNC").as_deref() != Ok("0") { self.ngram.try_clone() } else { None };
+            if let Some(tab) = handle {
+                let (ids, d) = (ngram_ids.to_vec(), c.ple_embed_dim);
+                ng_job = Some(std::thread::spawn(move || gather_ngram_rows(&tab, d, &ids)));
+            } else {
+                ng_all = Some(s.clone_htod(&self.gather_ngram(ngram_ids)?)?);
+            }
         }
-        if tm {
-            eprintln!("[prefill pass {t}] n-gram rows gathered in {:.0} ms ({} rows)", tg.elapsed().as_secs_f64() * 1e3,
-                      ngram_ids.iter().map(|r| r.len()).sum::<usize>());
+        let n_ng: usize = ngram_ids.iter().map(|r| r.len()).sum();
+        let mut ng_ready = |eng: &mut Self, ng_all: &mut Option<CudaSlice<f32>>| -> Result<()> {
+            if let Some(h) = ng_job.take() {
+                let tw = std::time::Instant::now();
+                let rows = h.join().map_err(|_| anyhow!("n-gram gather thread panicked"))??;
+                *ng_all = Some(eng.gpu.stream.clone_htod(&rows)?);
+                if tinfo {
+                    eprintln!("[prefill pass {t}] n-gram rows ready at {:.0} ms ({n_ng} rows; waited {:.0} ms)",
+                              tg.elapsed().as_secs_f64() * 1e3, tw.elapsed().as_secs_f64() * 1e3);
+                }
+            }
+            if let Some(ids) = eng.pf_warm_next.take() {
+                let nt: usize = std::env::var("BESPOKE_NG_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(32);
+                eng.pf_warming = Some(eng.ngram.warm(ids, nt));
+            }
+            Ok(())
+        };
+        if ng_all.is_some() || c.ple_layer_ids.is_empty() {
+            ng_ready(self, &mut ng_all)?;
+            if tinfo && ng_all.is_some() {
+                eprintln!("[prefill pass {t}] n-gram rows gathered in {:.0} ms ({n_ng} rows)", tg.elapsed().as_secs_f64() * 1e3);
+            }
         }
         // Prefill expert pool (long passes: nearly every expert of a layer is used): as many slots as the largest
         // per-layer non-resident count, within free VRAM minus a reserve (BESPOKE_PF_POOL_RESERVE_MIB overrides).
@@ -1534,6 +1588,9 @@ impl<'a> Engine<'a> {
             eprintln!("[prefill pass {t}] expert pool {pool_n} slots (largest per-layer non-resident count {max_missing})");
         }
         let pool_buf = if pool_n > 0 { Some(RawDevBuf::alloc(pool_n * self.cache.slot_bytes)?) } else { None };
+        if tinfo {
+            eprintln!("[prefill pass {t}] pool ready at {:.0} ms (embedding {:.0} ms)", t_start.elapsed().as_secs_f64() * 1e3, t_emb * 1e3);
+        }
         let pool_base = pool_buf.as_ref().map(|b| b.ptr).unwrap_or(0);
         crate::flashnext::dbg_va("prefill pool", pool_base, pool_n * self.cache.slot_bytes);
         // Short of BESPOKE_PF_POOL_SLOTS (default 448: a layer's whole non-resident set in serving) pool slots: borrow the cache's lowest-score slots for the pass
@@ -1591,6 +1648,9 @@ impl<'a> Engine<'a> {
                 let mut hc_rows = tmp::<f32>(&s, n * row)?;
                 s.memcpy_dtod(&hs.slice(i * row..(i + n) * row), &mut hc_rows)?;
                 if c.ple_layer_ids.contains(&(l + 1)) {
+                    if ng_all.is_none() {
+                        ng_ready(self, &mut ng_all)?;
+                    }
                     let d = c.ple_embed_dim;
                     let mut eu = tmp::<f32>(&s, n * d)?;
                     s.memcpy_dtod(&ng_all.as_ref().unwrap().slice(i * d..(i + n) * d), &mut eu)?;
@@ -1598,8 +1658,13 @@ impl<'a> Engine<'a> {
                 }
                 let (mixed, inj) = self.gated_residual_rows(&format!("{P}.layers.{l}.attn_hyper_connection"), &hc_rows, n, true)?;
                 let out = if attn { self.attn_rows(l, &mixed, n, p0 + i, false)? } else { self.gdn_rows(l, &mixed, n)? };
-                self.inject_rows(&mut hc_rows, &out, inj.as_ref().unwrap(), n)?;
-                let (mixed, inj) = self.gated_residual_rows(&format!("{P}.layers.{l}.mlp_hyper_connection"), &hc_rows, n, true)?;
+                // (n ≤ 8 keeps the verify-row fused residual, bit-identical to decode)
+                let (mixed, inj) = if n > 8 && std::env::var("BESPOKE_PF_INJNORM").as_deref() != Ok("0") {
+                    self.inject_gated_rows(&mut hc_rows, None, &out, inj.as_ref().unwrap(), &format!("{P}.layers.{l}.mlp_hyper_connection"), n, true)?
+                } else {
+                    self.inject_rows(&mut hc_rows, &out, inj.as_ref().unwrap(), n)?;
+                    self.gated_residual_rows(&format!("{P}.layers.{l}.mlp_hyper_connection"), &hc_rows, n, true)?
+                };
                 s.memcpy_dtod(&mixed, &mut mixed_all.slice_mut(i * h..(i + n) * h))?;
                 s.memcpy_dtod(inj.as_ref().unwrap(), &mut inj_all.slice_mut(i * hc..(i + n) * hc))?;
                 s.memcpy_dtod(&hc_rows, &mut hs.slice_mut(i * row..(i + n) * row))?;
@@ -1746,20 +1811,31 @@ impl<'a> Engine<'a> {
     /// The n-gram table rows of `ids` (per token, concatenated), read with 6 threads (each row is a pread through
     /// the filesystem; one at a time they dominated the PLE blocks when the table is not in the page cache).
     fn gather_ngram(&self, ids: &[Vec<u64>]) -> Result<Vec<f32>> {
+        gather_ngram_rows(&self.ngram, self.cfg.ple_embed_dim, ids)
+    }
+
+    fn ple_rows(&mut self, l: usize, hs: &mut CudaSlice<f32>, ids: &[Vec<u64>]) -> Result<()> {
+        let e = self.gather_ngram(ids)?;
+        let e = self.gpu.stream.clone_htod(&e)?;
+        self.ple_rows_dev(l, hs, &e, ids.len())
+    }
+}
+
+/// The n-gram table rows of `ids` (per token, concatenated), the distinct rows read on many threads.
+pub(crate) fn gather_ngram_rows(ng: &bespoke_model::flashnext::NgramTable, d: usize, ids: &[Vec<u64>]) -> Result<Vec<f32>> {
+    {
         // Cold rows are random 320-byte reads, so throughput is set by how many are in flight: read each distinct
         // row once (prompts repeat n-grams), in file order, on many threads (BESPOKE_NG_THREADS, default 32), then
         // scatter. 6 threads of per-token reads ran ~20K rows/s on ntfs-3g and ~45K rows/s on native NVMe (WORKLOG 0.2).
-        let d = self.cfg.ple_embed_dim;
         let flat: Vec<u64> = ids.iter().flatten().copied().collect();
         let mut uniq = flat.clone();
         uniq.sort_unstable();
         uniq.dedup();
-        let row_dim = self.ngram.row_dim;
+        let row_dim = ng.row_dim;
         debug_assert!(ids.iter().all(|r| r.len() * row_dim == d));
         let mut rows = vec![0f32; uniq.len() * row_dim];
         let nt: usize = std::env::var("BESPOKE_NG_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(32);
         let per = uniq.len().div_ceil(nt).max(1);
-        let ng = &self.ngram;
         std::thread::scope(|sc| -> Result<()> {
             let mut hs = vec![];
             for (chunk_ids, chunk_r) in uniq.chunks(per).zip(rows.chunks_mut(per * row_dim)) {
@@ -1783,12 +1859,9 @@ impl<'a> Engine<'a> {
         }
         Ok(e)
     }
+}
 
-    fn ple_rows(&mut self, l: usize, hs: &mut CudaSlice<f32>, ids: &[Vec<u64>]) -> Result<()> {
-        let e = self.gather_ngram(ids)?;
-        let e = self.gpu.stream.clone_htod(&e)?;
-        self.ple_rows_dev(l, hs, &e, ids.len())
-    }
+impl<'a> Engine<'a> {
 
     /// The PLE block over t rows from their n-gram table rows already on the device (`e` [t][ple_embed_dim]).
     fn ple_rows_dev(&mut self, l: usize, hs: &mut CudaSlice<f32>, e: &CudaSlice<f32>, t: usize) -> Result<()> {

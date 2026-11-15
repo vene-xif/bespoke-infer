@@ -2140,3 +2140,22 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   (no gathered f16 copy of every routed row: ~100 ms per pf8k and a rows × 5 KB buffer). Bit-identical (KL equal).
   Served: pf8k 1,892 / 2,103, pf32k 1,963 / 2,076, turn512 ~600 tok/s (first / second run after start).
 
+
+## L-143 · G.S3 P1: HC inject fused with the next norm, n-gram gather off the critical path, the GGUF's PLE table (off)
+- hc_inject_norm_rows (Strata's gr_write_norm_rs): the attention / GDN output's inject into the residual and the mlp
+  hyper-connection's rmsnorm in one pass (hc_inject_rows' arithmetic order, rmsnorm_1p_g's reduction), for micro-batches
+  of > 8 rows (≤ 8 keep the verify-row fused residual). Bit-identical (4-case prefill outputs byte-equal; KL 0.149291).
+  BESPOKE_PF_INJNORM=0: unfused. Served pf8k ~+1 % (noise-level).
+- Start of a pass (pf8k nsys): 119 ms before the first kernel, then a 186 ms gap after the embedding (the host n-gram
+  gather); BESPOKE_PF_TIME now prints the gather and pool timings in any mode. Warm page cache: 113 ms at 8k, 236-296
+  ms per 16k pass; cold (first time a prompt's rows are read): 412-690 ms at 8k, 1,356 ms at 16k.
+- Gather on a thread from the pass start (Strata reads a chunk's PLE rows while the GPU runs); the first PLE layer
+  (layer 1 here, ple_layer_ids [2]) joins it; next-pass warming starts after the join as before. NgramTable::try_clone
+  (sparse rows behind an Arc). Warm: waits 113 → 41 ms (8k), 236-296 → 84-87 ms (16k passes). Served A/B (interleaved,
+  2 each): pf8k 3,700-4,004 vs 3,701-3,729 ms (first async run cold), pf32k 15,680-16,397 vs 15,778-16,068 ms.
+  BESPOKE_PF_NG_ASYNC=0: gathered in place.
+- Strata's same-quant run reads the unsloth set's shard 4 (per_layer_token_embd IQ4_NL [160, 320,001,536], 90 bytes
+  per row, 28.8 GB: stays in the page cache) where we read the lossless pk12 table (241 bytes per row, 77 GB). Reader
+  added (BESPOKE_PLE_GGUF=<shard 4>; mapped, rows dequantized as ggml); `ngram_pack --compare-gguf`: rel RMS 7.6 %,
+  scale 0.997 vs pk12. 21-case KL (decode path, no CPU tier): 0.1334 → 0.1425 (wiki2_r7 0.117 → 0.196, r2 0.178 →
+  0.209). REJECTED as default (quality first); kept as an option. Reopen if: a better-quantized table of that size.

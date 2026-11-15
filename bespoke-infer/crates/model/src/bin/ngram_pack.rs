@@ -21,6 +21,29 @@ fn main() -> Result<()> {
     if a.len() < 3 {
         bail!("usage: ngram_pack IN_DIR OUT_DIR [--rows N] | ngram_pack --verify BF16_DIR PK12_DIR N");
     }
+    if a[1] == "--compare-gguf" {
+        // `--compare-gguf PK12_DIR GGUF [N]`: the GGUF's IQ4_NL rows (BESPOKE_PLE_GGUF) against the lossless table:
+        // relative RMS error and the least-squares scale ratio over N random rows (a layout or scaling mismatch shows).
+        use bespoke_model::flashnext::NgramTable;
+        let pk = NgramTable::open(&PathBuf::from(&a[2]))?;
+        std::env::set_var("BESPOKE_PLE_GGUF", &a[3]);
+        let q = NgramTable::open(&PathBuf::from(&a[2]))?;
+        let n: usize = a.get(4).map(|x| x.parse()).transpose()?.unwrap_or(20_000);
+        let rows = 320_001_536u64;
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let ids: Vec<u64> = (0..n).map(|_| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed % rows }).collect();
+        let (mut e2, mut r2, mut xy) = (0f64, 0f64, 0f64);
+        for &id in &ids {
+            let (x, y) = (pk.row(id)?, q.row(id)?);
+            for (p, q) in x.iter().zip(&y) {
+                e2 += ((p - q) as f64).powi(2);
+                r2 += (*p as f64).powi(2);
+                xy += *p as f64 * *q as f64;
+            }
+        }
+        println!("compare: {n} rows, rel RMS {:.4e}, scale (q·x / x·x) {:.5}", (e2 / r2).sqrt(), xy / r2);
+        return Ok(());
+    }
     if a[1] == "--verify" {
         // The engine's reader on both directories: N random rows (plus row 0 and the last) must be bitwise equal.
         use bespoke_model::flashnext::NgramTable;

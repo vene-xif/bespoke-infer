@@ -228,6 +228,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bespoke-exl3",
+ "bespoke-sdk-weights",
  "half",
  "libc",
  "memmap2",
