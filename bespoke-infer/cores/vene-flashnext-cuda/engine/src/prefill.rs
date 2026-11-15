@@ -340,7 +340,7 @@ impl<'a> Engine<'a> {
                     let (mi, nci, ki, ldy, n0i) = (tc as i32, nc as i32, g.k as i32, g.n as i32, n0 as i32);
                     let mut b = s.launch_builder(&k.hgemm);
                     b.arg(&xh).arg(&w).arg(&mut ys).arg(&mi).arg(&nci).arg(&ki).arg(&ldy).arg(&n0i);
-                    unsafe { b.launch(LaunchConfig { grid_dim: (nc.div_ceil(128) as u32, tc.div_ceil(128) as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })? };
+                    unsafe { b.launch(LaunchConfig { grid_dim: (nc.div_ceil(256) as u32, tc.div_ceil(128) as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 92160 })? };
                     t0 += tc;
                 }
                 n0 += nc;
@@ -420,7 +420,7 @@ impl<'a> Engine<'a> {
                     let (mi, ni, ki, ldy, n0i) = (tc as i32, out as i32, inp as i32, out as i32, 0i32);
                     let mut b = s.launch_builder(&k.hgemm);
                     b.arg(&xh).arg(&w.data).arg(&mut ys).arg(&mi).arg(&ni).arg(&ki).arg(&ldy).arg(&n0i);
-                    unsafe { b.launch(LaunchConfig { grid_dim: (out.div_ceil(128) as u32, tc.div_ceil(128) as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })? };
+                    unsafe { b.launch(LaunchConfig { grid_dim: (out.div_ceil(256) as u32, tc.div_ceil(128) as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 92160 })? };
                     t0 += tc;
                 }
                 return Ok(y);
@@ -2645,41 +2645,26 @@ impl Engine<'_> {
         if grouped {
             // experts in chunks of at most BESPOKE_PF_GROUP_ROWS gathered rows (default 8,192: ~230 MB of buffers)
             let max_rows: usize = std::env::var("BESPOKE_PF_GROUP_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(8192);
-            let mut chunks: Vec<Vec<usize>> = vec![vec![]];
-            let mut nrows = 0;
-            for &e in &used {
-                if nrows > 0 && nrows + span[e].1 > max_rows {
-                    chunks.push(vec![]);
-                    nrows = 0;
-                }
-                chunks.last_mut().unwrap().push(e);
-                nrows += span[e].1;
-            }
-            for ch in &chunks {
-                let o0 = span[ch[0]].0;
-                let rt: usize = ch.iter().map(|&e| span[e].1).sum();
-                let mut wgu: Vec<u64> = vec![];
-                let mut wdn: Vec<u64> = vec![];
-                let mut r0s: Vec<i32> = vec![];
-                let mut rns: Vec<i32> = vec![];
-                // experts neither resident nor in the prefill pool: one bulk H2D copy each into chunk scratch first (the
-                // GEMM's small decode loads would each cross PCIe from the mapped store)
-                let mut zc: Vec<usize> = ch.iter().copied()
+            // ... and at most BESPOKE_PF_GROUP_STAGED (default 128) experts needing a staging slot (neither resident nor in
+            // the pool): the staging scratch stays bounded (~200 MB) whatever the pass
+            let max_staged: usize = std::env::var("BESPOKE_PF_GROUP_STAGED").ok().and_then(|v| v.parse().ok()).unwrap_or(128);
+            // Strata's prompt CPU share (cuda L-139): in a short pass (< BESPOKE_PF_CPU_MAX tokens, default 3,072) the CPU
+            // tier's workers compute a share (BESPOKE_PF_CPU_FRAC, default 0.45) of the layer's experts that would otherwise
+            // cross PCIe, fewest rows first, as one task while the GPU copies and computes the rest; their contributions
+            // are added after the GPU experts' (deterministic for a given cache state, as the share itself).
+            let cpu_max: usize = std::env::var("BESPOKE_PF_CPU_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(3072);
+            let cpu_frac: f64 = std::env::var("BESPOKE_PF_CPU_FRAC").ok().and_then(|v| v.parse().ok()).unwrap_or(0.45);
+            let mut cpu_e: Vec<usize> = vec![];
+            let mut cpu_rows: Vec<usize> = vec![];   // global gathered rows of the CPU experts, compact order
+            if let Some(gc) = self.gg_cpu.as_ref().filter(|gc| gc.layer_ok[l] && t < cpu_max && cpu_frac > 0.0) {
+                let mut cand: Vec<usize> = used.iter().copied()
                     .filter(|&e| self.resid_host[l * ne + e] < 0 && !pool.as_ref().is_some_and(|pl| pl.1.contains_key(&e)))
                     .collect();
-                // Strata's prompt CPU share (cuda L-142): in a short pass (one chunk, < BESPOKE_PF_CPU_MAX tokens, default
-                // 3,072) the CPU tier's workers compute a share (BESPOKE_PF_CPU_FRAC, default 0.45) of the experts that would
-                // otherwise cross PCIe, fewest rows first, while the GPU copies and computes the rest.
-                let cpu_max: usize = std::env::var("BESPOKE_PF_CPU_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(3072);
-                let cpu_frac: f64 = std::env::var("BESPOKE_PF_CPU_FRAC").ok().and_then(|v| v.parse().ok()).unwrap_or(0.45);
-                let mut cpu_e: Vec<usize> = vec![];
-                if let Some(gc) = self.gg_cpu.as_ref().filter(|gc| gc.layer_ok[l] && chunks.len() == 1 && t < cpu_max && cpu_frac > 0.0) {
-                    let mut by_rows = zc.clone();
-                    by_rows.sort_by_key(|&e| (span[e].1, e));
-                    let n_cpu = ((zc.len() as f64) * cpu_frac).round() as usize;
-                    cpu_e = by_rows.into_iter().take(n_cpu).collect();
-                    cpu_e.sort();
-                    zc.retain(|e| !cpu_e.contains(e));
+                let n_cpu = ((cand.len() as f64) * cpu_frac).round() as usize;
+                cand.sort_by_key(|&e| (span[e].1, e));
+                cpu_e = cand.into_iter().take(n_cpu).collect();
+                cpu_e.sort();
+                if !cpu_e.is_empty() {
                     let xh = s.clone_dtoh(x)?;
                     let mut jobs = vec![];
                     for &e in &cpu_e {
@@ -2690,13 +2675,51 @@ impl Engine<'_> {
                             jobs.push(bespoke_cpu::gguf::Job {
                                 e: gc.exp(l, e),
                                 rows: (j0..j1).map(|j| rows_all[o + j] as usize).collect(),
-                                qs: (j0..j1).map(|j| o - o0 + j).collect(),
+                                qs: (j0..j1).map(|j| cpu_rows.len() + j).collect(),
                             });
                             j0 = j1;
                         }
+                        cpu_rows.extend(o..o + n);
                     }
-                    gc.pf_post(crate::gg_cpu::PfTask { jobs, x: xh, out: vec![0f32; rt * h] });
+                    gc.pf_post(crate::gg_cpu::PfTask { jobs, x: xh, out: vec![0f32; cpu_rows.len() * h] });
                 }
+            }
+            let mut chunks: Vec<Vec<usize>> = vec![vec![]];
+            let (mut nrows, mut nst) = (0, 0);
+            for &e in used.iter().filter(|e| cpu_e.binary_search(e).is_err()) {
+                let staged = self.resid_host[l * ne + e] < 0 && !pool.as_ref().is_some_and(|pl| pl.1.contains_key(&e));
+                if nrows > 0 && (nrows + span[e].1 > max_rows || (staged && nst >= max_staged)) {
+                    chunks.push(vec![]);
+                    nrows = 0;
+                    nst = 0;
+                }
+                chunks.last_mut().unwrap().push(e);
+                nrows += span[e].1;
+                nst += staged as usize;
+            }
+            for ch in &chunks {
+                // the chunk's rows, compact (its experts need not be adjacent in the gathered order: CPU experts are out)
+                let rt: usize = ch.iter().map(|&e| span[e].1).sum();
+                let mut loc: HashMap<usize, usize> = HashMap::new();
+                let mut ch_tok: Vec<i32> = Vec::with_capacity(rt);
+                let mut ch_widx: Vec<i32> = Vec::with_capacity(rt);
+                for &e in ch {
+                    let (o, n) = span[e];
+                    loc.insert(e, ch_tok.len());
+                    ch_tok.extend_from_slice(&rows_all[o..o + n]);
+                    ch_widx.extend_from_slice(&widx_all[o..o + n]);
+                }
+                let (ch_tok_d, ch_widx_d) = (s.clone_htod(&ch_tok)?, s.clone_htod(&ch_widx)?);
+                let mut wgu: Vec<u64> = vec![];
+                let mut wdn: Vec<u64> = vec![];
+                let mut r0s: Vec<i32> = vec![];
+                let mut rns: Vec<i32> = vec![];
+                // experts neither resident nor in the prefill pool: one bulk H2D copy each into chunk scratch first (the
+                // GEMM's small decode loads would each cross PCIe from the mapped store)
+                let mut zc: Vec<usize> = ch.iter().copied()
+                    .filter(|&e| self.resid_host[l * ne + e] < 0 && !pool.as_ref().is_some_and(|pl| pl.1.contains_key(&e)))
+                    .collect();
+                zc.retain(|e| cpu_e.binary_search(e).is_err());
                 let sb = self.cache.slot_bytes;
                 let scratch = tmp::<u8>(&s, zc.len().max(1) * sb)?;
                 let sbase = scratch.device_ptr(&s).0;
@@ -2737,7 +2760,7 @@ impl Engine<'_> {
                     let grp = (if zaddr.contains_key(&e) { 2 } else { 0 }) + (!big) as usize;
                     let mut m = 0;
                     while m < n {
-                        items[grp].push((base, db, (o - o0 + m) as i32, (n - m).min(step) as i32));
+                        items[grp].push((base, db, (loc[&e] + m) as i32, (n - m).min(step) as i32));
                         m += step;
                     }
                 }
@@ -2769,12 +2792,12 @@ impl Engine<'_> {
                     Ok(())
                 };
                 let rti = rt as i32;
-                let rows_c = rows_d.slice(o0..o0 + rt);
+                let rows_c = &ch_tok_d;
                 // gathered rows and the SwiGLU product in f16: gemm3 (big items) stages them by cp.async, gemmh reads them
                 let mut xe = tmp::<u16>(&s, rt * h)?;
                 {
                     let mut b = s.launch_builder(&k.gather_h);
-                    b.arg(x).arg(&rows_c).arg(&rti).arg(&hi).arg(&mut xe);
+                    b.arg(x).arg(rows_c).arg(&rti).arg(&hi).arg(&mut xe);
                     unsafe { b.launch(flat(rt * h))? };
                 }
                 let launch_h = |b_fn: &CudaFunction, work: &CudaSlice<u32>, off: u32, n_items: u32, xin: &CudaSlice<u16>, yout: &mut CudaSlice<f32>,
@@ -2811,16 +2834,6 @@ impl Engine<'_> {
                     let (f, th, bn) = if g % 2 == 0 { (&k.moe_gemm3[&gl.ty_dn], 256, 128) } else { (&k.moe_gemmh[&gl.ty_dn], 128, 64) };
                     launch_h(f, &work_dn, offs[g], cnt[g], &act, &mut ye, h, inter, gl.dn_row_bytes as i64, th, bn)?;
                 }
-                // the CPU share's rows into ye (its experts' rows are contiguous)
-                if !cpu_e.is_empty() {
-                    let task = self.gg_cpu.as_ref().unwrap().pf_wait();
-                    for &e in &cpu_e {
-                        let (o, n) = span[e];
-                        let a = (o - o0) * h;
-                        let mut dst = ye.slice_mut(a..a + n * h);
-                        s.memcpy_htod(&task.out[a..a + n * h], &mut dst)?;
-                    }
-                }
                 // token t's rows of this chunk in ascending expert order; weights indexed by the global row
                 let mut tok_rows = vec![-1i32; t * nr];
                 let mut fill = vec![0usize; t];
@@ -2828,23 +2841,43 @@ impl Engine<'_> {
                     let (o, n) = span[e];
                     for j in 0..n {
                         let tt = rows_all[o + j] as usize;
-                        tok_rows[tt * nr + fill[tt]] = (o - o0 + j) as i32;
+                        tok_rows[tt * nr + fill[tt]] = (loc[&e] + j) as i32;
                         fill[tt] += 1;
                     }
                 }
                 let tok_d = s.clone_htod(&tok_rows)?;
-                let widx_c = widx_d.slice(o0..o0 + rt);
+                let widx_c = &ch_widx_d;
                 if h % 4 == 0 && nr <= 16 {
                     let ki = nr as i32;
                     let mut b = s.launch_builder(&k.combine_tok4);
-                    b.arg(&ye).arg(&tok_d).arg(&widx_c).arg(&wts).arg(&ki).arg(&hi).arg(&mut out);
+                    b.arg(&ye).arg(&tok_d).arg(widx_c).arg(&wts).arg(&ki).arg(&hi).arg(&mut out);
                     unsafe { b.launch(LaunchConfig { grid_dim: (t as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })? };
                 } else {
                     let (ti, ki) = (t as i32, nr as i32);
                     let mut b = s.launch_builder(&k.combine_tok);
-                    b.arg(&ye).arg(&tok_d).arg(&widx_c).arg(&wts).arg(&ti).arg(&ki).arg(&hi).arg(&mut out);
+                    b.arg(&ye).arg(&tok_d).arg(widx_c).arg(&wts).arg(&ti).arg(&ki).arg(&hi).arg(&mut out);
                     unsafe { b.launch(flat(t * h))? };
                 }
+            }
+            if !cpu_e.is_empty() {
+            let task = self.gg_cpu.as_ref().unwrap().pf_wait();
+            let nc = cpu_rows.len();
+            let ycpu = s.clone_htod(&task.out)?;
+            let widx_c: Vec<i32> = cpu_rows.iter().map(|&r| widx_all[r]).collect();
+            let widx_cd = s.clone_htod(&widx_c)?;
+            let mut tok_rows = vec![-1i32; t * nr];
+            let mut fill = vec![0usize; t];
+            for (c, &r) in cpu_rows.iter().enumerate() {
+                let tt = rows_all[r] as usize;
+                tok_rows[tt * nr + fill[tt]] = c as i32;
+                fill[tt] += 1;
+            }
+            let tok_d = s.clone_htod(&tok_rows)?;
+            let ki = nr as i32;
+            let mut b = s.launch_builder(&k.combine_tok4);
+            b.arg(&ycpu).arg(&tok_d).arg(&widx_cd).arg(&wts).arg(&ki).arg(&hi).arg(&mut out);
+            unsafe { b.launch(LaunchConfig { grid_dim: (t as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })? };
+            let _ = nc;
             }
         }
         for &e in if grouped { &[][..] } else { &used[..] } {
@@ -2973,5 +3006,5 @@ fn trim_mem_pool() {
 /// quantized-tile path — serving VRAM is tight during long prefills).
 fn hgemm_max_rows() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("BESPOKE_PF_HGEMM_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(4096))
+    *V.get_or_init(|| std::env::var("BESPOKE_PF_HGEMM_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(1 << 20))
 }

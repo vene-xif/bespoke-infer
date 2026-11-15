@@ -157,7 +157,12 @@ impl GgKernels {
             swiglu_h: m.load_function("gg_swiglu_gu_h")?,
             combine_tok: m.load_function("gg_combine_tok")?,
             combine_tok4: m.load_function("gg_combine_tok4")?,
-            hgemm: m.load_function("gg_hgemm")?,
+            hgemm: {
+                // gg_hgemm2: 128 × 256 tiles, 3 stages (92,160 bytes of dynamic shared memory)
+                let f = m.load_function("gg_hgemm2")?;
+                f.set_attribute(cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 92160)?;
+                f
+            },
             to_f16: m.load_function("gg_f32_to_f16")?,
             gq_dn: HashMap::new(),
             gq_uniq: m.load_function("gq_uniq")?,

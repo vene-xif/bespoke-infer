@@ -2087,4 +2087,11 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
 - Served now: pf8k ~1,700-1,840 tok/s, turn512 ~590, pf32k ~1,760-1,850 (Strata 2,593 / 660 / 2,758). Node profile
   pf8k: ours GPU busy 3.6-4.0 s vs Strata 2.5 s; remaining gaps HC (~0.25 s), GEMMs (~0.3 s), gather / combine,
   GDN, a ~0.2 s host gap at the start (embedding + n-gram).
+- Follow-ups: gg_hgemm2 (128 × 256 tiles, 3-stage cp.async in 92 KB dynamic shared memory; 60-86 TFLOPS,
+  bit-identical) replaces gg_hgemm; the f16 dense path no longer capped at 4,096 rows. A first-request OOM (gdn_rows)
+  traced to unbounded staging scratch: chunks now also end at BESPOKE_PF_GROUP_STAGED (128) staged experts (3 × 3
+  served runs, no failures). The CPU share is chosen per layer before chunking (one task; its contributions added
+  after the GPU experts'); chunks use compact row lists (the first per-layer version wrote out of bounds → non-finite
+  logits, caught by the KL run). Prefill KL: share off = baseline exactly; share on moves short cases -0.004..+0.006.
+  Served: pf8k ~1,740, turn512 ~575, pf32k ~1,705-1,710 tok/s.
 

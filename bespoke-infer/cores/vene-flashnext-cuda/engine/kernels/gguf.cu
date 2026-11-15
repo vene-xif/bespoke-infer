@@ -1728,3 +1728,82 @@ extern "C" __global__ void __launch_bounds__(256) gg_combine_tok4(const float* _
         *(float4*) (out + (size_t) t * h + c) = a;
     }
 }
+
+// gg_hgemm2 (cuda L-140): as gg_hgemm with 128 tokens × 256 outputs × 32 k tiles, 3-stage cp.async pipeline in dynamic
+// shared memory (3 × (128 + 256) × 40 halves = 92,160 bytes), 8 warps of 64 × 64. Same arguments.
+extern "C" __global__ void __launch_bounds__(256) gg_hgemm2(const half* __restrict__ x, const half* __restrict__ w, float* __restrict__ y,
+                                                            int M, int N, int K, int ldy, int n_off)
+{
+    constexpr int BM = 128, BN = 256, BK = 32, LD = BK + 8, ST = 3;
+    extern __shared__ __align__(16) half smem[];
+    half* sA = smem;                       // [ST][BM][LD]
+    half* sB = smem + ST * BM * LD;        // [ST][BN][LD]
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int m0 = blockIdx.y * BM, n0 = blockIdx.x * BN;
+    const int wm = (warp >> 2) * 64, wn = (warp & 3) * 64;
+    float c[4][8][4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) c[i][j][0] = c[i][j][1] = c[i][j][2] = c[i][j][3] = 0.f;
+    auto load = [&](int st, int k0) {
+        half* a = sA + st * BM * LD;
+        half* b = sB + st * BN * LD;
+#pragma unroll
+        for (int i = 0; i < 2; ++i)
+        {
+            const int ch = tid + i * 256, r = ch >> 2, cc = (ch & 3) * 8;
+            const bool p = m0 + r < M && k0 < K;
+            cp_async16(a + r * LD + cc, x + (size_t) (p ? m0 + r : 0) * K + (k0 < K ? k0 : 0) + cc, p);
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+        {
+            const int ch = tid + i * 256, r = ch >> 2, cc = (ch & 3) * 8;
+            const bool p = n0 + r < N && k0 < K;
+            cp_async16(b + r * LD + cc, w + (size_t) (p ? n0 + r : 0) * K + (k0 < K ? k0 : 0) + cc, p);
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+    };
+    const int nk = K / BK;
+    load(0, 0);
+    load(1, BK);
+    for (int kt = 0; kt < nk; ++kt)
+    {
+        load((kt + 2) % ST, (kt + 2) * BK);   // past the end: an empty (predicated-off) group keeps the count
+        asm volatile("cp.async.wait_group 2;\n" ::);
+        __syncthreads();
+        const half* a = sA + (kt % ST) * BM * LD;
+        const half* b = sB + (kt % ST) * BN * LD;
+#pragma unroll
+        for (int kk = 0; kk < BK; kk += 16)
+        {
+            uint32_t af[4][4], bf[4][4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+                ldm_x4(af[i][0], af[i][1], af[i][2], af[i][3], a + (wm + i * 16 + (lane & 15)) * LD + kk + (lane >> 4) * 8);
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+                ldm_x4(bf[j][0], bf[j][1], bf[j][2], bf[j][3], b + (wn + j * 16 + (lane & 7) + ((lane >> 4) << 3)) * LD + kk + ((lane >> 3) & 1) * 8);
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 8; ++j)
+                    gg_mma16816(c[i][j], af[i][0], af[i][1], af[i][2], af[i][3], bf[j >> 1][(j & 1) * 2], bf[j >> 1][(j & 1) * 2 + 1]);
+        }
+        __syncthreads();
+    }
+    const int gid = lane >> 2, q = lane & 3;
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+        {
+            const int r = m0 + wm + i * 16 + gid, cn = n0 + wn + j * 8 + 2 * q;
+            if (cn < N)
+            {
+                if (r < M) { y[(size_t) r * ldy + n_off + cn] = c[i][j][0]; if (cn + 1 < N) y[(size_t) r * ldy + n_off + cn + 1] = c[i][j][1]; }
+                if (r + 8 < M) { y[(size_t) (r + 8) * ldy + n_off + cn] = c[i][j][2]; if (cn + 1 < N) y[(size_t) (r + 8) * ldy + n_off + cn + 1] = c[i][j][3]; }
+            }
+        }
+}
