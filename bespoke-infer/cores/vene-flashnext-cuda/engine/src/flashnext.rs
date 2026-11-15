@@ -6367,7 +6367,10 @@ impl<'a> Engine<'a> {
             let mut b = cs.launch_builder(&self.k.moe_stage);
             b.arg(&ue).arg(&rec_u).arg(&self.range_dev).arg(&self.range_len_dev).arg(&store).arg(&self.stage_tab_dev).arg(&slot_bytes)
                 .arg(&li).arg(&nexp);
-            unsafe { b.launch(LaunchConfig { grid_dim: (16, nq as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })? };
+            // BESPOKE_STAGE_BLOCKS: blocks per staged expert (default 4: PCIe stays saturated and the concurrent expert
+            // kernels keep their SMs; 16 cost 4-5 % served, cuda L-134).
+            let sb: u32 = std::env::var("BESPOKE_STAGE_BLOCKS").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
+            unsafe { b.launch(LaunchConfig { grid_dim: (sb, nq as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })? };
         }
         let nostage = std::env::var("BESPOKE_GQ_NOSTAGE").as_deref() == Ok("1");
         let copied = if overlap && !nostage { Some(self.copy.record_event(None)?) } else { None };

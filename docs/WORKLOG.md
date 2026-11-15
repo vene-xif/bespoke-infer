@@ -1535,3 +1535,9 @@ Entry template:
   STRATA_CFG=…/strata-ud3xxs.json bespoke-infer/tools/prof_run.sh s-ud3xxs strata`). Ours 77.7 / 72.9, KL identical.
 - Learned: our round grows ~9 ms per verify row vs Strata's ~5; the expert kernels were at 45 % of the read ceiling.
 
+## G.S · node-level comparison; staging grid · 2026-11-15
+- Done: node-level traces of both engines on UD-IQ3_XXS (`STRATA_CFG=…/wrap/strata-nsys-node-ud3xxs.json
+  BESPOKE_CFG=/mnt/barbara/bespoke/parity/shell-vene-nsys-node-ud.toml POINTS=dec8k PROF_SEED=1234 tools/prof_run.sh d7ud
+  strata bespoke`; analysis `sim/gen_prof.py REP POINTS.json dec8k`). BESPOKE_STAGE_BLOCKS default 16 → 4.
+- Measured: served 81.5 / 76.5 t/s (dec8k / dec32k), exact. Per-round budget table in cuda L-134.
+

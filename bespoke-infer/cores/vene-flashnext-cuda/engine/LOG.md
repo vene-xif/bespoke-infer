@@ -1988,3 +1988,14 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   engine KL to 0.1952 — unexplained; 8 lanes kept.
 - Served (seeded): dec8k 74.8 → 77.7 t/s (30.1 ms per round), dec32k 70.2 → 72.9. Strata on the same quant: 94.8 / 96.4.
 
+## L-134 · G.S: node-level comparison with Strata on the same quant; staging copy on 4 blocks per expert → 81.5 t/s
+- Node-level nsys of both engines at dec8k on UD-IQ3_XXS (prof/{strata,bespoke}-d7ud; sim/gen_prof.py: per-round kernel
+  budget of the generation window). Per round (traced): Strata 23.6 ms, busy 20.6, 2,176 kernels; ours 32.7 ms, busy
+  29.5, 2,025 kernels. Ours: moe_stage 9.5 ms (copy stream; Strata fetch_blobs 2.8 + 1.9 ms memcpy, ~2.4× less over
+  PCIe), expert kernels ~9.9 (Strata ~6.8; our MQ 8 calls 173-185 µs in the trace vs 64 µs isolated), gq_quant 1.75
+  (337 calls at 5.2 µs; Strata's quantize 161 at 1.7 µs), dense GEMVs ~7.5 (Strata ~6.8), HC ~2.6 (2.1), uplan 0.83.
+  Our main stream alone carries 25.6 ms per round. Strata spreads work over ~4 streams.
+- The expert kernels run 1.8-2.7× slower in the engine than isolated: the staging copy (16 blocks per staged expert,
+  ~100 blocks parked on PCIe latency) shares the SMs. BESPOKE_STAGE_BLOCKS (default now 4): served dec8k 77.7 → 81.5
+  t/s, dec32k 72.9 → 76.5 (2 blocks: 80.7 / 76.7; 8: 79.1 / 73.9). Exact (same bytes copied).
+
