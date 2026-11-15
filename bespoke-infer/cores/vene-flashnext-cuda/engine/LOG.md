@@ -2406,3 +2406,20 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
 - Isolated (3090, nvcc 13.2): 4096×8192×2560 hg4 104 → 114 TF (cuBLAS 99); 16384×2560×4096 100 → 107 (cuBLAS 94);
   8192×1024×2560 85 → 90 (cuBLAS 106: 4 N tiles, wave quantization at one 96 KB block per SM — open).
 - Served: pf32k 2,483 / 2,562 (was 2,450-2,520), pf8k 2,345 / 2,392 (noise band).
+
+## L-163 · Decode staging: where Strata's advantage is; CPU tier on Strata's task split and gathered decode
+- Strata's verify (src/core/verify.cpp) splits a window into two row groups only with --spec-split (opt-in, "exact but
+  slower"; not in the parity config): G = 1 there — row-group pipelining is NOT its edge.
+- BESPOKE_STAGE_STATS by rows (dec8k): hit rates match Strata's (ours 87 % at 3 rows, Strata 87.6 % at ~2.5); the gap is
+  the split of the misses — Strata per layer-window 2.27 CPU / 0.70 PCIe, ours at 3 rows 1.80 / 1.52 (cap 2), at 5 rows
+  2.13 / 3.23 (25 % of our rounds verify 5 rows). Staging time = PCIe experts × 2.08 MiB at PCIe speed.
+- Our CPU tier in-engine: ~300 µs per post (1.76 experts; gate/up 216, down 82, prep 4) vs ~95 µs per expert isolated.
+  BESPOKE_POOL_STATS (now printed by the GGUF tier): one participant ~280 µs while the others ~190 — a different core
+  each run (machine load; load average ~9 with the peer session), and the static split waits for it.
+- Ported Strata's pool split ("tasks/phase 18" for 6 participants): each phase dealt in BESPOKE_CPU_TASKS (default 3) ×
+  participants chunks from a counter (0 = static). Served A/B ×2 (seed 11, dec8k + dec32k): static 13.44 / 13.56,
+  11.74 / 13.33 vs dealt 12.33 / 13.11, 12.61 / 12.24 ms/token (−3.4 %); posts 303 / 218 → 227 / 235 µs.
+- Ported Strata's gathered IQ3_XXS decode (iq_avx2.cpp Fmt32<118>: vpgatherdd grid, vpgatherdq even signs):
+  cpu_gguf_bench (new: real expert shapes, streamed) rows 1 93 → 88 µs, rows 3 128-152 → 123 µs per expert, identical
+  checksums; default on (BESPOKE_IQ_GATHER=0: scalar).
+- Next: with the CPU faster, re-test a higher CPU share (cap 3 / Strata's ~76 % of misses) to cut PCIe staging.

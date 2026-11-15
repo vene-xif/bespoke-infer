@@ -154,6 +154,16 @@ unsafe fn unpack_sb(ty: u32, b: *const u8, ib: usize) -> (__m256i, __m256i, __m2
             let sg = _mm256_or_si256(sign_mask32(rd32(b.add(34 + 4 * ib))), one);
             (u, sg, _mm256_loadu_si256(S16_IQ2S.get_unchecked(*b.add(74 + ib) as usize).as_ptr() as *const __m256i))
         }
+        T_IQ3_XXS if iq_gather() => {
+            // Strata's gathered decode (iq_avx2.cpp Fmt32<118>): the eight grid words by one vpgatherdd, the four
+            // even-sign masks by one vpgatherdq — the same words in the same lanes as the scalar decode below
+            let aux = rd32(b.add(66 + 4 * ib));
+            let qs = b.add(2 + 8 * ib);
+            let u = _mm256_i32gather_epi32::<4>(G_IQ3XXS.as_ptr() as *const i32, _mm256_cvtepu8_epi32(_mm_loadl_epi64(qs as *const __m128i)));
+            let idx = _mm_and_si128(_mm_srlv_epi32(_mm_set1_epi32(aux as i32), _mm_setr_epi32(0, 7, 14, 21)), _mm_set1_epi32(127));
+            let sg = _mm256_i32gather_epi64::<8>(EVEN_SIGNS.as_ptr() as *const i64, idx);
+            (u, sg, _mm256_set1_epi16(2 * (aux >> 28) as i16 + 1))
+        }
         T_IQ3_XXS => {
             let aux = rd32(b.add(66 + 4 * ib));
             let qs = b.add(2 + 8 * ib);
@@ -465,10 +475,13 @@ pub fn forward(pool: &SpinPool, jobs: &[Job], x: &[f32], h: usize, inter: usize,
     let nu = inter / GU_UNIT;
     let n_gu = jobs.len() * nu;
     let pf = pf_rows();
+    // Strata's pool split (its "tasks/phase"): each phase in more chunks than participants, taken from a counter, so a
+    // slow or preempted participant holds up only its last chunk, not a fixed share (BESPOKE_CPU_TASKS = chunks per
+    // participant, default 3; 0 = the static split). Same per-output arithmetic either way.
+    let ctr = std::sync::atomic::AtomicUsize::new(0);
     pool.run(&|tid, nt| {
-        let (a, b) = (n_gu * tid / nt, n_gu * (tid + 1) / nt);
         let hp = &hp;
-        for i in a..b {
+        each_chunk(&ctr, n_gu, tid, nt, &|a, b| for i in a..b {
             let (j, un) = (i / nu, i % nu);
             let job = &jobs[j];
             let k = job.rows.len();
@@ -489,13 +502,13 @@ pub fn forward(pool: &SpinPool, jobs: &[Job], x: &[f32], h: usize, inter: usize,
                     }
                 }
             }
-        }
+        });
     });
     let t_2 = std::time::Instant::now();
     let op = Raw(out);
     let n_dn = jobs.len() * h;
-    pool.run(&|tid, nt| {
-        let (a, b) = (n_dn * tid / nt, n_dn * (tid + 1) / nt);
+    let ctr = std::sync::atomic::AtomicUsize::new(0);
+    pool.run(&|tid, nt| each_chunk(&ctr, n_dn, tid, nt, &|a, b| {
         if a >= b {
             return;
         }
@@ -544,7 +557,7 @@ pub fn forward(pool: &SpinPool, jobs: &[Job], x: &[f32], h: usize, inter: usize,
                 }
             }
         }
-    });
+    }));
     if tm {
         use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
         static ST: [AtomicU64; 4] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
@@ -572,6 +585,31 @@ unsafe fn prefetch(p: *const u8, len: usize) {
         _mm_prefetch(p.add(o) as *const i8, _MM_HINT_T0);
         o += 64;
     }
+}
+
+/// Participant `tid` of `nt`: the chunks of 0..n it takes (`f(a, b)` each) — counter-dealt chunks
+/// (BESPOKE_CPU_TASKS per participant), or its static share when that is 0.
+fn each_chunk(ctr: &std::sync::atomic::AtomicUsize, n: usize, tid: usize, nt: usize, f: &dyn Fn(usize, usize)) {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let per = *V.get_or_init(|| std::env::var("BESPOKE_CPU_TASKS").ok().and_then(|v| v.parse().ok()).unwrap_or(3));
+    if per == 0 {
+        return f(n * tid / nt, n * (tid + 1) / nt);
+    }
+    let t = (per * nt).min(n.max(1));
+    loop {
+        let c = ctr.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if c >= t {
+            return;
+        }
+        f(n * c / t, n * (c + 1) / t);
+    }
+}
+
+/// IQ3_XXS super-blocks decoded with gathers (Strata's STRATA_IQ256_GATHER; cuda L-163: 4-7 % per expert, same bits);
+/// BESPOKE_IQ_GATHER=0: the scalar decode.
+fn iq_gather() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("BESPOKE_IQ_GATHER").as_deref() != Ok("0"))
 }
 
 /// BESPOKE_CPU_PHASES=1: per-phase times of `forward` (every 256 calls, stderr).

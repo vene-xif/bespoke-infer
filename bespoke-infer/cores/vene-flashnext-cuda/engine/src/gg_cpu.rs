@@ -182,6 +182,12 @@ impl GgCpu {
                             if posts % 4096 == 0 {
                                 eprintln!("[gguf cpu tier] {posts} posts, {:.2} experts/post, {:.1} µs/post", nexp as f64 / posts as f64,
                                           busy * 1e6 / posts as f64);
+                                if pool.busy_ns.iter().any(|b| b.load(Ordering::Relaxed) > 0) {
+                                    // BESPOKE_POOL_STATS: per participant (0 = this thread) µs busy / µs late per post
+                                    let per: Vec<String> = (0..pool.busy_ns.len()).map(|i| format!("{:.0}/{:.0}",
+                                        pool.busy_ns[i].swap(0, Ordering::Relaxed) as f64 / 4096e3, pool.lag_ns[i].swap(0, Ordering::Relaxed) as f64 / 4096e3)).collect();
+                                    eprintln!("[gguf cpu tier]   workers busy/late µs per post: {}", per.join(" "));
+                                }
                             }
                         }
                     }
