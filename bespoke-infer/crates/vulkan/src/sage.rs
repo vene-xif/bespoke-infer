@@ -169,6 +169,9 @@ pub struct SageEngine<'a> {
     sp_tail_on: bool,
     sp_frac: f32,
     sp_min: usize,
+    /// Keep at least this many keys regardless of the fraction (JunkInfer's `JI_SPARSE` floor, 64k by default). Below
+    /// that context the sparse path selects every page, so it costs nothing in quality.
+    sp_min_keys: usize,
     sp_sink: usize,
     sp_recent: usize,
     mtp_in: Slice,
@@ -632,6 +635,7 @@ impl<'a> SageEngine<'a> {
             sp_tail_on: std::env::var("SAGE_SP_TAIL").map(|v| v != "0").unwrap_or(false),
             sp_frac: std::env::var("SAGE_SP_FRAC").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0),
             sp_min: std::env::var("SAGE_SP_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
+            sp_min_keys: std::env::var("SAGE_SP_MIN_KEYS").ok().and_then(|v| v.parse().ok()).unwrap_or(65_536),
             sp_sink: std::env::var("SAGE_SP_SINK").ok().and_then(|v| v.parse().ok()).unwrap_or(1),
             sp_recent: std::env::var("SAGE_SP_RECENT").ok().and_then(|v| v.parse().ok()).unwrap_or(4),
         };
@@ -1211,7 +1215,8 @@ impl<'a> SageEngine<'a> {
             eprintln!("[spdbg] npages={npages} prev_count={:?} prev_pages={:?}", sel[0], &sel[1..]);
         }
         let forced = self.sp_sink + self.sp_recent;
-        let nsel = sp_nsel(npages, pages, self.sp_frac, self.sp_min, forced);
+        let floor_pages = self.sp_min_keys.div_ceil(32).max(self.sp_min);
+        let nsel = sp_nsel(npages, pages, self.sp_frac, floor_pages, forced);
         let budget = nsel.saturating_sub(forced);
         // 2. Page log-mass estimate per query head.
         self.rec.dispatch(&self.vk, &self.pipes.sp_score, &Push::new()
@@ -1931,6 +1936,15 @@ mod sparse_tests {
     fn half_budget_adds_the_forced_pages() {
         assert_eq!(sp_nsel(129, 8192, 0.5, 0, 5), 69);
         assert_eq!(sp_nsel(4096, 8192, 0.5, 0, 5), 2053);
+    }
+
+    #[test]
+    fn key_floor_keeps_everything_below_64k_tokens() {
+        // JunkInfer's JI_SPARSE floor: 65,536 keys = 2048 pages, so any context under that selects every page and the
+        // fraction never bites. At 4,104 tokens (129 pages) with a 0.5 fraction the floor must still win.
+        let floor = 65_536usize.div_ceil(32);
+        assert_eq!(sp_nsel(129, 8192, 0.5, floor, 5), 129);
+        assert_eq!(sp_nsel(4096, 8192, 0.5, floor, 5), 2048 + 5);
     }
 
     #[test]
