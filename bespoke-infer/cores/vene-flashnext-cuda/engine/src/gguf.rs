@@ -109,6 +109,7 @@ pub struct GgKernels {
     pub gq_uniq: CudaFunction,
     pub gq_plan: CudaFunction,
     pub gq_uplan: CudaFunction,
+    pub gq_dn_static: CudaFunction,
     pub cpu_post: CudaFunction,
     pub cpu_gather: CudaFunction,
 }
@@ -136,6 +137,7 @@ impl GgKernels {
             gq_uniq: m.load_function("gq_uniq")?,
             gq_plan: m.load_function("gq_plan")?,
             gq_uplan: m.load_function("gq_uplan")?,
+            gq_dn_static: m.load_function("gq_dn_static")?,
             cpu_post: m.load_function("gq_cpu_post")?,
             cpu_gather: m.load_function("gq_cpu_gather")?,
         };

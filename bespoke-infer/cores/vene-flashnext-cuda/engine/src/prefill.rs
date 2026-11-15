@@ -2568,7 +2568,11 @@ impl Engine<'_> {
                 let mut b = s.launch_builder(&k.deq_f16[&gl.ty_gu]);
                 b.arg(&base).arg(&rb).arg(&hi).arg(&mut wgu);
                 unsafe { b.launch(g2(2 * inter, 1, 128, 0))? };
-                let (db, rb) = (base + 2 * gl.gate_bytes as u64, gl.dn_row_bytes as i64);
+                let db = match &self.gg_dn[l] {
+                    Some(d) => d.device_ptr(&s).0 + (e * gl.dn_row_bytes * h) as u64,
+                    None => base + 2 * gl.gate_bytes as u64,
+                };
+                let rb = gl.dn_row_bytes as i64;
                 let mut b = s.launch_builder(&k.deq_f16[&gl.ty_dn]);
                 b.arg(&db).arg(&rb).arg(&ii).arg(&mut wd);
                 unsafe { b.launch(g2(h, 1, 128, 0))? };

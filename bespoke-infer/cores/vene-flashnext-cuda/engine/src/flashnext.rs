@@ -68,6 +68,9 @@ pub struct ExpertStore {
     pub max_expert_bytes: usize,
     /// WORKPLAN Phase G: per layer, Some = its experts come from the GGUF ([gate][up][down] rows in the range).
     pub(crate) gg_layers: Vec<Option<crate::gguf::GgExpertLayer>>,
+    /// G.S1: per layer, true = an oversized GGUF layer whose down matrices live statically in VRAM (Engine::gg_dn); its
+    /// ranges cover gate + up only, so the cache slot is sized by the other layers.
+    pub(crate) gg_dn_static: Vec<bool>,
 }
 
 unsafe impl Send for ExpertStore {}
@@ -208,11 +211,32 @@ impl ExpertStore {
             };
         }
         let mut ranges = vec![vec![(0usize, 0usize); cfg.num_experts]; nlx];
+        // G.S1: the slot size S maximizing the cache's slot count (budget B − static downs) / S, where every GGUF layer
+        // whose expert exceeds S keeps its down matrices statically in VRAM (its gate + up must fit S). B: an estimate of
+        // the cache budget (BESPOKE_GG_DN_BUDGET_MIB, default 16 GiB). BESPOKE_GG_DN_STATIC=0: off.
+        let gg_len = |gl: &crate::gguf::GgExpertLayer| 2 * gl.gate_bytes + gl.dn_row_bytes * cfg.hidden_size;
+        let static_on = crate::gguf::gq_on() && std::env::var("BESPOKE_GG_DN_STATIC").as_deref() != Ok("0");
+        let bud: f64 = std::env::var("BESPOKE_GG_DN_BUDGET_MIB").ok().and_then(|v| v.parse().ok()).unwrap_or(16384.0) * 1048576.0;
+        let ggl: Vec<crate::gguf::GgExpertLayer> = gg_layers.iter().flatten().copied().collect();
+        let best_s = if static_on && !ggl.is_empty() {
+            let mut cands: Vec<usize> = ggl.iter().flat_map(|g| [gg_len(g), 2 * g.gate_bytes]).collect();
+            cands.sort();
+            cands.dedup();
+            let max_gu = ggl.iter().map(|g| 2 * g.gate_bytes).max().unwrap();
+            let slots = |sz: usize| {
+                let st: usize = ggl.iter().filter(|g| gg_len(g) > sz).map(|g| g.dn_row_bytes * cfg.hidden_size * cfg.num_experts).sum();
+                (bud - st as f64) / sz as f64
+            };
+            cands.into_iter().filter(|&sz| sz >= max_gu).max_by(|&a, &b| slots(a).total_cmp(&slots(b))).unwrap()
+        } else {
+            usize::MAX
+        };
+        let gg_dn_static: Vec<bool> = gg_layers.iter().map(|g| g.is_some_and(|g| gg_len(&g) > best_s)).collect();
         let mut max_expert_bytes = 0;
         let mut item_base = 0usize;
         for l in 0..nlx {
             if let Some(gl) = gg_layers[l] {
-                let len = 2 * gl.gate_bytes + gl.dn_row_bytes * cfg.hidden_size;
+                let len = if gg_dn_static[l] { 2 * gl.gate_bytes } else { 2 * gl.gate_bytes + gl.dn_row_bytes * cfg.hidden_size };
                 for e in 0..cfg.num_experts {
                     ranges[l][e] = (gg_offs[l][e], len);
                     max_expert_bytes = max_expert_bytes.max(len);
@@ -229,10 +253,11 @@ impl ExpertStore {
             item_base += cfg.num_experts * 3;
         }
         if gg.is_some() {
-            eprintln!("expert store: {} GGUF layers, {:.1} GiB pinned, slot {:.2} MiB", gg_layers.iter().flatten().count(),
-                      total as f64 / (1u64 << 30) as f64, max_expert_bytes as f64 / 1048576.0);
+            eprintln!("expert store: {} GGUF layers, {:.1} GiB pinned, slot {:.2} MiB, static downs in layers {:?}",
+                      gg_layers.iter().flatten().count(), total as f64 / (1u64 << 30) as f64, max_expert_bytes as f64 / 1048576.0,
+                      (0..nlx).filter(|&l| gg_dn_static[l]).collect::<Vec<_>>());
         }
-        Ok(ExpertStore { host: host as *mut u8, dev, bytes: total, descs, ranges, max_expert_bytes, gg_layers })
+        Ok(ExpertStore { host: host as *mut u8, dev, bytes: total, descs, ranges, max_expert_bytes, gg_layers, gg_dn_static })
     }
 
     pub fn bytes(&self) -> usize {
@@ -1387,6 +1412,8 @@ pub struct Engine<'a> {
     pub(crate) gg_lin: HashMap<String, crate::gguf::GgTensor>,
     pub(crate) gg_emb: Option<(bespoke_sdk_weights::gguf::GgmlType, usize)>,
     pub(crate) gg_range: Option<CudaSlice<u64>>,
+    /// G.S1: per layer, the static VRAM down matrices of an oversized GGUF layer (expert e at e · dn_row_bytes · hidden).
+    pub(crate) gg_dn: Vec<Option<CudaSlice<u8>>>,
     /// moe_gg_rows: the routing weights of the current call (a field so the route launch's borrow ends early).
     pub(crate) gg_wts: Option<CudaSlice<f32>>,
     /// G.S GGUF CPU tier (BESPOKE_GQ_CPU = misses per layer on the CPU).
@@ -2565,6 +2592,22 @@ impl<'a> Engine<'a> {
                 (n * kv_cells * (kvp * 2 * 2 + cfg.indexer_head_dim * 4)) as f64 / (1u64 << 30) as f64
             );
         }
+        // G.S1: static downs of oversized GGUF layers (before the cache takes what is left).
+        let gg_dn: Vec<Option<CudaSlice<u8>>> = (0..store.gg_layers.len())
+            .map(|l| -> Result<Option<CudaSlice<u8>>> {
+                if !store.gg_dn_static[l] {
+                    return Ok(None);
+                }
+                let gl = store.gg_layers[l].unwrap();
+                let db = gl.dn_row_bytes * cfg.hidden_size;
+                let mut v = vec![0u8; db * cfg.num_experts];
+                for e in 0..cfg.num_experts {
+                    let src = unsafe { std::slice::from_raw_parts(store.host.add(store.ranges[l][e].0 + 2 * gl.gate_bytes), db) };
+                    v[e * db..(e + 1) * db].copy_from_slice(src);
+                }
+                Ok(Some(s.clone_htod(&v)?))
+            })
+            .collect::<Result<_>>()?;
         // Expert cache: whatever VRAM is left after weights and state, minus a margin.
         let (free, _) = cudarc::driver::result::mem_get_info()?;
         let margin = std::env::var("BESPOKE_MARGIN_MIB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1536) << 20;
@@ -2789,6 +2832,7 @@ impl<'a> Engine<'a> {
                 None
             },
             gg_emb: gg_emb_t.map(|(_, t, rb)| (t, rb)),
+            gg_dn,
             gg_range: if store.gg_layers.iter().any(|x| x.is_some()) {
                 let offs: Vec<u64> = store.ranges.iter().flat_map(|r| r.iter().map(|&(o, _)| o as u64)).collect();
                 Some(s.clone_htod(&offs)?)
@@ -6077,6 +6121,7 @@ impl<'a> Engine<'a> {
         {
             return self.moe_gq(l, x, 1);
         }
+        ensure!(self.gg_dn[l].is_none(), "layer {l}: static downs need the gq kernels");
         use cudarc::driver::DevicePtr;
         let c = self.cfg.clone();
         let p = format!("{}.mlp", layer_name(&c, l));
@@ -6165,6 +6210,7 @@ impl<'a> Engine<'a> {
         {
             return self.moe_gq(l, x, t);
         }
+        ensure!(self.gg_dn[l].is_none(), "layer {l}: static downs need the gq kernels");
         let c = self.cfg.clone();
         let p = format!("{}.mlp", layer_name(&c, l));
         let s = self.gpu.stream.clone();
@@ -6327,6 +6373,19 @@ impl<'a> Engine<'a> {
         let copied = if overlap && !nostage { Some(self.copy.record_event(None)?) } else { None };
         self.mark("moe_stage")?;
         let (xq, xd) = self.gq_quantize(x, h, t)?;
+        // G.S1: an oversized layer's downs are static in VRAM: per unique expert, its down address there.
+        let dn_addr = match &self.gg_dn[l] {
+            Some(d) => {
+                let mut da = tmp::<u64>(&s, nq)?;
+                let (base, db) = (d.device_ptr(&s).0, (gl.dn_row_bytes * h) as i64);
+                let k = self.gg_k.as_ref().unwrap();
+                let mut b = s.launch_builder(&k.gq_dn_static);
+                b.arg(&ue).arg(&addr).arg(&nqi).arg(&base).arg(&db).arg(&mut da);
+                unsafe { b.launch(grid(1, 128, 0))? };
+                Some(da)
+            }
+            None => None,
+        };
         let mut hbuf = tmp::<f32>(&s, nq * inter)?;
         let (nri, hi, ii) = (nr as i32, h as i32, inter as i32);
         let gu = |this: &Self, hbuf: &mut CudaSlice<f32>, phase: i32| -> Result<()> {
@@ -6343,9 +6402,9 @@ impl<'a> Engine<'a> {
         let dn = |this: &Self, hbuf: &CudaSlice<f32>, yd: &mut CudaSlice<f32>, phase: i32| -> Result<()> {
             let (hq, hd) = this.gq_quantize(hbuf, inter, nq)?;
             let k = this.gg_k.as_ref().unwrap();
-            let (doff, rb) = ((2 * gl.gate_bytes) as i64, gl.dn_row_bytes as i64);
+            let (doff, rb) = (if dn_addr.is_some() { 0 } else { (2 * gl.gate_bytes) as i64 }, gl.dn_row_bytes as i64);
             let mut b = s.launch_builder(&k.gq_dn[&(gl.ty_dn, crate::gguf::gq_mq(t))]);
-            b.arg(&hq).arg(&hd).arg(&uq).arg(&un).arg(&addr).arg(&doff).arg(&rb).arg(&ii).arg(&hi).arg(yd).arg(&rec_u).arg(&phase);
+            b.arg(&hq).arg(&hd).arg(&uq).arg(&un).arg(dn_addr.as_ref().unwrap_or(&addr)).arg(&doff).arg(&rb).arg(&ii).arg(&hi).arg(yd).arg(&rec_u).arg(&phase);
             let smem = if inter == 640 { (crate::gguf::gq_rows_per_block(inter) * gl.dn_row_bytes) as u32 } else { 0 };
             unsafe { b.launch(LaunchConfig { grid_dim: (h.div_ceil(crate::gguf::gq_rows_per_block(inter)) as u32, nq as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: smem })? };
             Ok(())

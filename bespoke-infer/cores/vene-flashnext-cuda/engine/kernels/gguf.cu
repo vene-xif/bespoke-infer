@@ -1037,6 +1037,15 @@ GQ_MOE_KERNELS(iq2_s, GT_IQ2_S)
 GQ_MOE_KERNELS(iq3_xxs, GT_IQ3_XXS)
 GQ_MOE_KERNELS(iq4_nl, GT_IQ4_NL)
 GQ_MOE_KERNELS(iq4_xs, GT_IQ4_XS)
+// G.S1: down addresses of an oversized layer's experts, static in VRAM (expert e at base + e · bytes); 0 where the
+// expert is the CPU tier's (addr 0) or the slot is unused.
+extern "C" __global__ void gq_dn_static(const int* __restrict__ ue, const unsigned long long* __restrict__ addr, int nq,
+                                        unsigned long long base, long bytes, unsigned long long* __restrict__ out)
+{
+    for (int u = threadIdx.x; u < nq; u += blockDim.x)
+        out[u] = (ue[u] >= 0 && addr[u] != 0) ? base + (unsigned long long) ue[u] * bytes : 0ull;
+}
+
 
 // G.S: gq_uniq + gq_plan in one launch. Parallel: each q loads its expert id and residency; serial (thread 0, shared
 // memory only): dedup into unique experts and assign each (cache / CPU / staging / zero-copy) in order (deterministic);
