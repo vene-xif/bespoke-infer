@@ -145,8 +145,10 @@ Scripts: `sim/g1kl.sh` (KL, G= TAG=), `sim/g2.sh` (prefill KL + spec identity), 
 **Speed (G.S, owner: don't stop before Strata parity; cuda L-129):** unsloth UD-IQ3_XXS served 65.7 t/s at 8k (Strata
 ~88–92): gq int8 kernels (BESPOKE_GQ, default on), unique-expert MoE with staged misses + relabel admission (run with
 BESPOKE_ADMIT_STAGED=1, as shell-vene.toml does), CPU tier built but off (BESPOKE_GQ_CPU=0; too slow in the engine).
-Biggest remaining costs per token: miss copies ~5.6 ms, Q6_K dense ~4.9, expert gate/up ~4.5. Next: slot size (one
-oversized layer wastes 18 % of the cache), parallel plan, CPU-tier speed, fusion of the small MoE kernels.
+**Round 3 (cuda L-130): served 67.9 t/s at 8k; the verify round is PCIe-bound on misses** (~150 per round, ~25 GB/s
+saturated, staging copy 350 µs per layer > its overlap window). GGUF defaults now: 320 staging slots. Next: CPU tier
+≤ 100 µs per expert (now 330-350 in the engine), more cache slots (2.54 MiB slots forced by one IQ4_XS layer), profile
+preload.
 Tools: `sim/gk.sh` (quick KL + t/s, CASES= EXTRA=), `sim/gp.sh` (nsys of spec-eval), `sim/gs.sh` (shell + served
 points), scratch `unit_check.cu` (unpacker exactness).
 

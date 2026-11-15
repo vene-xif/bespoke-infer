@@ -1921,3 +1921,23 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   gg_cpu.rs handoff; BESPOKE_GQ_CPU=n per layer) — correct (KL), but in the engine ~250–300 µs per expert (cold DRAM
   reads + contention; 113 µs isolated) > the GPU's layer time → slower (cap 1: 41 t/s, cap 2: 28). Off by default.
 - One layer (IQ4_XS gate) makes slots 2.54 MiB; the rest are ≤ 2.08 MiB (Strata: 8,270 slots vs our ~6,800).
+
+## L-130 · G.S round 3: the verify round is PCIe-bound on misses; staging overflow fixed; served 68 t/s at 8k
+- Changes (all KL-identical where order-only): lins() quantizes a shared input once (q/k/v/indexer, qkv/z, shared
+  gate/up); gq_uplan fuses uniq + plan; expert kernels templated on row capacity (1/2/4/8 → 48-64 instead of 96
+  registers) and specialized on K (2,560 / 640, unrolled); weight tiles streamed into shared memory with coalesced
+  16-byte loads; resident experts' down projection moved into the copy window (gu0 → dn0 → shared → wait → gu1 → dn1);
+  **320 staging slots per step in GGUF mode** (160 overflowed into zero-copy in verify windows: spec 58.7 → 62.6 t/s).
+- Served (seeded points): dec8k 15.2 → 14.7 ms per token (67.9 t/s), dec32k 63.8 t/s. Strata ~88–92.
+- **Diagnosis:** served verify rounds have 110–260 misses (~150; hit ~85 %): ~375 MB over PCIe per round. The staging
+  copy overlaps main-stream kernels 93 % of its time (trace) but averages 350 µs per layer = 8.75 MB at ~25 GB/s —
+  PCIe saturated; the layer's phase 1 waits for it. Round time tracks misses (gpu-spec-eval: 59 misses → 29 ms per
+  round, ≈ Strata; 300+ → 46-48 ms). Expert-kernel speedups therefore barely move served speed.
+- Not helping: copy-stream priority (graph nodes), admission cap 256, post-prompt refill, the CPU tier (served: cap 1
+  62 t/s, cap 2 48 t/s — 330-350 µs per CPU expert in the engine vs ~100 µs for the same expert's PCIe copy; a CPU
+  expert must beat its copy to pay; Strata's CPU path is ~85 µs per expert).
+- Earlier "misses cost 6 ms" (BESPOKE_GQ_NOSTAGE) was wrong: stale staging bytes change the routing. Cache-size
+  sensitivity in plain decode was nil because per-layer copy latency, not volume, dominated at T = 1.
+- Next: CPU tier to ≤ 100 µs per expert (per-256 activation scales with integer accumulation, one pool barrier,
+  prefetch, measured on cold experts), more cache slots (one IQ4_XS layer forces 2.54 MiB slots: Strata has 8,270 slots
+  vs our ~6,450), Strata's profile preload.
