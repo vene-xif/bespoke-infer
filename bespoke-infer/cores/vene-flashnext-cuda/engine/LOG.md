@@ -2352,3 +2352,7 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
 - moe_rows_gg: the shared expert is queued before the routing's host round trip (it does not need the routing; added
   last as before): byte-identical (4-case prefill). BESPOKE_PF_SHARED_EARLY=0: at the end. BESPOKE_PF_TIME prints the
   pass hs allocation and the warm-thread join.
+- Follow-up: the routing read-back went to the copy stream (after an event right behind the router) — on the main
+  stream it waited for the early shared expert. Byte-identical. Served (runs 2-4 of an interleaved set; the first run
+  after a build is always slow — cold n-gram table): pf8k 3,198 vs 3,222 / 3,242 ms, pf32k 13,164 vs 13,135 / 13,251
+  (noise-level). Kept (hides host planning in the trace).
