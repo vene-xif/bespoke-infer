@@ -885,8 +885,30 @@ template <int T, int L, int MQ, int KK> __device__ void gq_moe_gu_body(const int
     const int n = blockIdx.x * (256 / L) + threadIdx.x / L, sl = threadIdx.x % L;
     const bool live = n < N;
     const unsigned char* base = (const unsigned char*) addr[u];
-    const unsigned char* grow = base + (size_t) (live ? n : 0) * row_bytes;
-    const unsigned char* urow = grow + gate_bytes;
+    const unsigned char* grow;
+    const unsigned char* urow;
+    if constexpr (KK > 0)
+    {
+        // The block's 256 / L consecutive rows of gate and up are contiguous and 16-byte aligned: streamed into shared
+        // memory with coalesced 16-byte loads, then unpacked from there (GGUF blocks are only 2-byte aligned).
+        extern __shared__ uint4 gq_tile[];
+        constexpr int RB = 256 / L;
+        const int n0 = blockIdx.x * RB;
+        const int rows = min(RB, N - n0);
+        const int words = rows * (int) row_bytes / 16;
+        const uint4* gs = (const uint4*) (base + (size_t) n0 * row_bytes);
+        const uint4* us = (const uint4*) (base + gate_bytes + (size_t) n0 * row_bytes);
+        uint4* tu = gq_tile + RB * row_bytes / 16;
+        for (int i = threadIdx.x; i < words; i += 256) { gq_tile[i] = gs[i]; tu[i] = us[i]; }
+        __syncthreads();
+        grow = (const unsigned char*) gq_tile + (size_t) (live ? n - n0 : 0) * row_bytes;
+        urow = (const unsigned char*) tu + (size_t) (live ? n - n0 : 0) * row_bytes;
+    }
+    else
+    {
+        grow = base + (size_t) (live ? n : 0) * row_bytes;
+        urow = grow + gate_bytes;
+    }
     int qs[MQ];
 #pragma unroll
     for (int j = 0; j < MQ; ++j) qs[j] = j < cnt ? uq[u * GQ_MAXQ + j] / nr : 0;   // x row of each q
@@ -941,7 +963,20 @@ template <int T, int L, int MQ, int KK> __device__ void gq_moe_dn_body(const int
     if (cnt == 0 || addr[u] == 0) return;   // addr 0: the CPU tier's
     const int n = blockIdx.x * (256 / L) + threadIdx.x / L, sl = threadIdx.x % L;
     const bool live = n < N;
-    const unsigned char* row = (const unsigned char*) addr[u] + down_off + (size_t) (live ? n : 0) * row_bytes;
+    const unsigned char* row;
+    if constexpr (KK > 0)
+    {
+        extern __shared__ uint4 gq_tile[];
+        constexpr int RB = 256 / L;
+        const int n0 = blockIdx.x * RB;
+        const int rows = min(RB, N - n0);
+        const int words = rows * (int) row_bytes / 16;
+        const uint4* src = (const uint4*) ((const unsigned char*) addr[u] + down_off + (size_t) n0 * row_bytes);
+        for (int i = threadIdx.x; i < words; i += 256) gq_tile[i] = src[i];
+        __syncthreads();
+        row = (const unsigned char*) gq_tile + (size_t) (live ? n - n0 : 0) * row_bytes;
+    }
+    else row = (const unsigned char*) addr[u] + down_off + (size_t) (live ? n : 0) * row_bytes;
     int qs[MQ];
 #pragma unroll
     for (int j = 0; j < MQ; ++j) qs[j] = j < cnt ? uq[u * GQ_MAXQ + j] : 0;

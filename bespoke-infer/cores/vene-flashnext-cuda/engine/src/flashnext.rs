@@ -6334,7 +6334,9 @@ impl<'a> Engine<'a> {
             let (gb, rb) = (gl.gate_bytes as i64, gl.gu_row_bytes as i64);
             let mut b = s.launch_builder(&k.gq_gu[&(gl.ty_gu, crate::gguf::gq_mq(t))]);
             b.arg(&xq).arg(&xd).arg(&uq).arg(&un).arg(&addr).arg(&nri).arg(&gb).arg(&rb).arg(&hi).arg(&ii).arg(hbuf).arg(&rec_u).arg(&phase);
-            unsafe { b.launch(LaunchConfig { grid_dim: (inter.div_ceil(crate::gguf::gq_rows_per_block(h)) as u32, nq as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })? };
+            // K = 2,560: the kernel stages its gate + up row tile in shared memory (kernels/gguf.cu gq_tile).
+            let smem = if h == 2560 { (2 * crate::gguf::gq_rows_per_block(h) * gl.gu_row_bytes) as u32 } else { 0 };
+            unsafe { b.launch(LaunchConfig { grid_dim: (inter.div_ceil(crate::gguf::gq_rows_per_block(h)) as u32, nq as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: smem })? };
             Ok(())
         };
         gu(self, &mut hbuf, if overlap { 0 } else { 2 })?;
@@ -6362,7 +6364,8 @@ impl<'a> Engine<'a> {
             let (doff, rb) = ((2 * gl.gate_bytes) as i64, gl.dn_row_bytes as i64);
             let mut b = s.launch_builder(&k.gq_dn[&(gl.ty_dn, crate::gguf::gq_mq(t))]);
             b.arg(&hq).arg(&hd).arg(&uq).arg(&un).arg(&addr).arg(&doff).arg(&rb).arg(&ii).arg(&hi).arg(&mut yd);
-            unsafe { b.launch(LaunchConfig { grid_dim: (h.div_ceil(crate::gguf::gq_rows_per_block(inter)) as u32, nq as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })? };
+            let smem = if inter == 640 { (crate::gguf::gq_rows_per_block(inter) * gl.dn_row_bytes) as u32 } else { 0 };
+            unsafe { b.launch(LaunchConfig { grid_dim: (h.div_ceil(crate::gguf::gq_rows_per_block(inter)) as u32, nq as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: smem })? };
         }
         if cpu_cap > 0 {
             let c = self.gg_cpu.as_ref().unwrap();
