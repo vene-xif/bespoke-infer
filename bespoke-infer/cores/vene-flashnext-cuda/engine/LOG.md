@@ -2130,4 +2130,8 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   (−0.003…+0.022 per case; prefill now matches decode's embedding).
 - Remaining pf8k idle: one ~257 ms gap at the start (host n-gram gather 115 ms at 32 threads, I/O-bound; pool setup
   borrowing 448 slots; layer 0 waits its pool copies).
+- int8 MMQ follow-ups (bench): 16 warps × 32×32 warp tiles 48-56 TOPS; ncu on the K64 version: IMMA pipe 22.6 %
+  active, 15.4 instructions per int8 mma (per-element scaling); per-256 activations with int32 accumulation over the
+  super-block (2 IMAD per element per sub-block) on 128×64 tiles: 46-51 TOPS (decode per 64 tokens doubles, 173
+  registers). Parked for good: matching ggml MMQ needs its design (large tiles, high occupancy, low per-element cost).
 
