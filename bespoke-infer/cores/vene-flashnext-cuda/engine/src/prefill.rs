@@ -3156,8 +3156,15 @@ impl Engine<'_> {
         // The shared expert (independent of the routing) is queued before the routing's host round trip, so the GPU
         // computes it while the host plans the chunks (cuda L-158: ~1.5 ms of idle GPU per layer at 16k rows); still
         // added last. BESPOKE_PF_SHARED_EARLY=0: at the end.
+        let routed = s.record_event(None)?;
         let shared_pre = if std::env::var("BESPOKE_PF_SHARED_EARLY").as_deref() != Ok("0") { Some(self.shared_rows(&p, x, t)?) } else { None };
-        let idx_h = s.clone_dtoh(&idx)?;
+        // the routing comes back on the copy stream (right after the router), not behind the shared expert's GEMMs
+        let idx_h = if shared_pre.is_some() {
+            self.copy.wait(&routed)?;
+            self.copy.clone_dtoh(&idx)?
+        } else {
+            s.clone_dtoh(&idx)?
+        };
         let mut by_e: Vec<Vec<(i32, i32)>> = vec![vec![]; ne];
         for (i, &e) in idx_h.iter().enumerate() {
             by_e[e as usize].push(((i / nr) as i32, i as i32));

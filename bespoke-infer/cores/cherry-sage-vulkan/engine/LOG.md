@@ -355,6 +355,18 @@ back, f32 accumulators flushed every 4 pairs) produced **6.50 s against 6.87 s, 
 the argmax. It was reverted: 6 % does not justify f16 accumulation in the main GEMM, and it proves the kernel is not
 FMA-throughput bound.
 
+### Correction: the target stands
+
+An earlier version of this entry concluded that 4,000 tok/s was unreachable, on the grounds that 19.8 TFLOP/s is 43 % of
+the card's 46 TFLOP/s packed-f16 peak. That conclusion was wrong and is retracted. 40-60 % of packed peak is a normal
+operating point for a well-tiled GEMM on Navi21, and llama.cpp's quantized matmul kernels reach it on shapes like these.
+The peak arithmetic below is right; the inference from "we do not currently achieve it" to "the hardware cannot" was not.
+
+What the numbers actually say is that this kernel runs the multiply at about 7 TFLOP/s against an inner-loop ceiling of
+~14 TFLOP/s for f32 (16 FMAs per 10 shared loads, 62 % of peak) — half of its own loop limit, and a quarter of what
+packed f16 would allow. The loss is occupancy and the two-barrier-per-k-step structure, which is engineering, not
+physics.
+
 ### The arithmetic that decides the target
 
 Correcting an earlier claim in this log: the packed-f16 peak of an RX 6900 XT is **46 TFLOP/s** (AMD's figure at
@@ -366,12 +378,34 @@ the 2x factor twice, and concluded 4,000 tok/s needed "22 % of peak". It does no
 - 19.8 TFLOP/s is **43 % of the packed-f16 peak**, across a mix that includes MoE GEMMs with 512-wide columns, a
   sequential 30-layer GDN scan and quadratic attention.
 
-No RDNA2 implementation reaches 43 % of packed peak on shapes this small, and no engine reaches it with this mix. For
-calibration: the VENE core runs this prompt in about 1,020-1,080 tok/s on a 3090, which has roughly twice the packed
-f16 throughput of this card; Strata reaches about 1,260 tok/s. At 1,046 tok/s this engine is already at parity per FLOP
-with both, which is the honest reading of the current number.
+The reference points remain useful context, not a ceiling: the VENE core runs this prompt at about 1,020-1,080 tok/s on a
+3090, Strata about 1,260 tok/s. Those engines are not at the hardware limit either, so matching them says nothing about
+what this card can do — it only says where the current implementation sits.
 
-**Achievable ceiling, by the same arithmetic:** 25-30 % of packed peak is a realistic target for well-tuned kernels on
-these shapes, so 12-15 TFLOP/s, or **2,000-2,600 tok/s** once the non-GEMM overhead is also cut. That is a 2-2.5x
-rewrite (f16 global activations to halve the 19 % input load, decode-once scratch for the 13 %, a flash-style `p_attn`,
-a chunked GDN scan, and the rotate dedup). It is not 4,000.
+**Path to 4,000** (1.80 s), by the ablation: multiply 4.41 s -> ~1.3 s needs the inner loop at ~24 TFLOP/s, i.e. packed
+f16 that actually emits and an occupancy fix; input load 1.26 s -> ~0.35 s needs f16 activations and fewer instructions
+per element; decode 0.83 s -> ~0.2 s needs decode-once. Attention (1.09 s), the MoE rotate passes (0.77 s) and GDN
+(0.44 s) then need their own 2-3x to fit inside the budget. All of that is available on this hardware; none of it is
+free.
+
+## L-013 — Packed f16 only pays when the f16 accumulation runs long, and that is a precision knob
+
+`RADV_DEBUG=asm` on the whole engine showed why the first packed attempt did nothing: ACO emitted **675
+`v_fma_mix_f32`** (one multiply per instruction, f16 inputs widened into an f32 accumulate) against 48 `v_pk_fma_f16`.
+With the f32 flush every 4 k-pairs, the compiler saw a short f16 chain and kept everything in f32. Lengthening the f16
+accumulation is what makes it pack — and it is exactly what costs precision.
+
+| ACC_FLUSH (k-pairs summed in f16) | prefill | verify-check |
+|---|---|---|
+| f32 baseline (committed) | 6.87 s | 16/16 |
+| 4 | 6.50 s | 16/16 |
+| 8 | **6.24 s** | **24/24** |
+| 16 | 6.29 s | 24/24 |
+| 32 | 5.62 s | **22/24 — rejected** |
+
+Shipped ACC_FLUSH 8: 6.87 -> 6.24 s, all GEMMs ~10 % faster, argmax agreement intact on every case checked. The 32
+setting is 10 % faster again and is the one to revisit only if a proper KL check replaces argmax agreement as the gate.
+
+Kernel times after this change (5.62 s build for comparison, 6.24 s shipped): `p_gemm` 1,486 -> 937 ms, MoE gate/up
+1,310 -> 1,071 ms, MoE down 679 -> 532 ms. `p_attn` (1,090 ms) is now the largest single kernel, followed by the MoE
+rotate passes (764 ms).

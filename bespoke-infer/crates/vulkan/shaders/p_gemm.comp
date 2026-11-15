@@ -1,21 +1,27 @@
 #version 460
 // Prefill EXL3 GEMM on rotated inputs: for each work item (desc, rows row0 .. row0+nrows-1 of xr, <= GEMM_ROWS),
-// yraw[row][n-block] = xr[row] . W^[:, n-block]. Workgroup = GEMM_ROWS rows x GEMM_COLS columns; per step 2 k-tiles x 4
-// n-tiles are decoded into shared memory (one tile per subgroup) and reused by all rows. Grid (ceil(n/GEMM_COLS), n_work).
+// yraw[row][n-block] = xr[row] . W^[:, n-block]. Workgroup = GEMM_ROWS rows x GEMM_COLS columns.
 //
-// GEMM_ROWS must match the row chunk size the host builds work items with (`mr`, BESPOKE_PF_ROWS), or rows past the tile
-// are silently never computed. 64x64 measured fastest: 128 rows spills registers (9.34 s vs 6.87 s on the 7,183-token
-// model card) and 128 columns is slower again (6.57 s vs 5.80 s), so both tile axes are at their measured optimum.
+// decode_tile hands back weight *pairs along k* (rows r0, r0+1 of the tile, same column), so one 32-bit register holds
+// two consecutive k of one column, and an input pair packs the same way. That turns the inner loop into packed f16 FMAs
+// (two multiplies per instruction on RDNA2) with f32 accumulators flushed every ACC_FLUSH k-pairs. The GCN build has no
+// f16 arithmetic, so HV2 is vec2 there and the same code runs with f32 maths.
 #include "common.glsl"
 #include "exl3dec.glsl"
 layout(local_size_x = 256) in;
 #define GEMM_ROWS 64
 #define GEMM_COLS 64
+#define ACC_FLUSH 8
+#ifdef GCN
+#define HVZ vec2(0.0)
+#else
+#define HVZ HV2(0.0hf)
+#endif
 struct Work { int desc; int row0; int nrows; int pad; };
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer Works { Work w[]; };
 layout(push_constant) uniform P { Descs desc; Works work; F32 xr; F32 yraw; int xr_stride; int y_stride; } pc;
-shared float Ws[32][GEMM_COLS];
-shared float Xs[GEMM_ROWS][33];
+shared HV2 Ws[16][GEMM_COLS];      // [k pair][column] : (w[k], w[k+1])
+shared HV2 Xs[GEMM_ROWS][16];      // [row][k pair]    : (x[k], x[k+1])
 void main() {
     Work wk = pc.work.w[gl_WorkGroupID.y];
     Desc d = pc.desc.d[wk.desc];
@@ -25,51 +31,66 @@ void main() {
     int tiles_n = d.n / 16, tiles_k = d.k / 16;
     int tile_u32 = d.words >> 1;
     U32 tw = U32(d.trellis);
-    // decode assignment: subgroup sg -> k-tile (sg >> 2) of the pair, n-tile (sg & 3)
     int dk = sg >> 2, dn = sg & 3;
     int r0 = (lane & 3) * 2, c = lane >> 2;
-    // compute assignment: columns 2*cp, 2*cp+1; rows rg*8 .. rg*8+7
-    int cp = t & 31, rg = t >> 5;
-    const int RPT = GEMM_ROWS / 8;   // rows per thread
-    float acc[RPT][2];
-    for (int i = 0; i < RPT; ++i) { acc[i][0] = 0.0; acc[i][1] = 0.0; }
+    int cp = t & 31, rg = t >> 5;              // column, row group of 8
+    const int RPT = GEMM_ROWS / 8;
+    HV2 acc16[RPT][2];
+    vec2 acc32[RPT][2];
+    for (int i = 0; i < RPT; ++i) {
+        for (int j = 0; j < 2; ++j) { acc16[i][j] = HVZ; acc32[i][j] = vec2(0.0); }
+    }
     bool col_ok = n0 + dn * 16 < d.n;
     for (int kt = 0; kt < tiles_k; kt += 2) {
-        // weights
+        // weights: the two k-tiles of this step, one 16-column n-tile per subgroup
         if (kt + dk < tiles_k && col_ok) {
             HV2 o[4];
             decode_tile(tw, ((kt + dk) * tiles_n + n0 / 16 + dn) * tile_u32, d, o);
-            int rb = dk * 16, cb = dn * 16;
-            Ws[rb + r0][cb + c] = float(o[0].x);       Ws[rb + r0 + 1][cb + c] = float(o[0].y);
-            Ws[rb + r0 + 8][cb + c] = float(o[1].x);   Ws[rb + r0 + 9][cb + c] = float(o[1].y);
-            Ws[rb + r0][cb + c + 8] = float(o[2].x);   Ws[rb + r0 + 1][cb + c + 8] = float(o[2].y);
-            Ws[rb + r0 + 8][cb + c + 8] = float(o[3].x); Ws[rb + r0 + 9][cb + c + 8] = float(o[3].y);
+            int kp = (dk * 16 + r0) / 2, cb = dn * 16;
+            Ws[kp][cb + c] = o[0];        Ws[kp + 4][cb + c] = o[1];
+            Ws[kp][cb + c + 8] = o[2];    Ws[kp + 4][cb + c + 8] = o[3];
         } else {
-            int rb = dk * 16, cb = dn * 16;
-            for (int i = 0; i < 8; ++i) Ws[rb + (i & 1) + ((i & 2) != 0 ? 8 : 0) + r0][cb + c + ((i & 4) != 0 ? 8 : 0)] = 0.0;
+            int kp = (dk * 16 + r0) / 2, cb = dn * 16;
+            Ws[kp][cb + c] = HVZ;      Ws[kp + 4][cb + c] = HVZ;
+            Ws[kp][cb + c + 8] = HVZ;  Ws[kp + 4][cb + c + 8] = HVZ;
         }
-        // inputs: GEMM_ROWS rows x 32 k
-        for (int i = t; i < GEMM_ROWS * 32; i += 256) {
-            int r = i >> 5, kk = i & 31;
-            int kg = kt * 16 + kk;
-            Xs[r][kk] = (r < wk.nrows && kg < d.k) ? pc.xr.v[(wk.row0 + r) * pc.xr_stride + kg] : 0.0;
+        // inputs: GEMM_ROWS rows x 32 k, packed two k per element
+        for (int i = t; i < GEMM_ROWS * 16; i += 256) {
+            int r = i >> 4, kp = i & 15;
+            int k0 = kt * 16 + kp * 2, k1 = k0 + 1;
+            float a = (r < wk.nrows && k0 < d.k) ? pc.xr.v[(wk.row0 + r) * pc.xr_stride + k0] : 0.0;
+            float b = (r < wk.nrows && k1 < d.k) ? pc.xr.v[(wk.row0 + r) * pc.xr_stride + k1] : 0.0;
+#ifdef GCN
+            Xs[r][kp] = vec2(a, b);
+#else
+            Xs[r][kp] = HV2(float16_t(a), float16_t(b));
+#endif
         }
         barrier();
-        for (int kk = 0; kk < 32; ++kk) {
-            vec2 w = vec2(Ws[kk][2 * cp], Ws[kk][2 * cp + 1]);
+        for (int q = 0; q < 8; ++q) {            // 2 k-pairs = 4 k per step
+            HV2 wa = Ws[q * 2][cp], wb = Ws[q * 2 + 1][cp];
+            HV2 wc = Ws[q * 2][cp + 32], wd = Ws[q * 2 + 1][cp + 32];
             for (int i = 0; i < RPT; ++i) {
-                float x = Xs[rg * RPT + i][kk];
-                acc[i][0] += x * w.x;
-                acc[i][1] += x * w.y;
+                HV2 x0 = Xs[rg * RPT + i][q * 2], x1 = Xs[rg * RPT + i][q * 2 + 1];
+                acc16[i][0] = fma(x0, wa, acc16[i][0]);
+                acc16[i][1] = fma(x0, wc, acc16[i][1]);
+                acc16[i][0] = fma(x1, wb, acc16[i][0]);
+                acc16[i][1] = fma(x1, wd, acc16[i][1]);
+            }
+            if ((q & (ACC_FLUSH / 2 - 1)) == ACC_FLUSH / 2 - 1) {
+                for (int i = 0; i < RPT; ++i) {
+                    for (int j = 0; j < 2; ++j) { acc32[i][j] += vec2(acc16[i][j]); acc16[i][j] = HVZ; }
+                }
             }
         }
         barrier();
     }
+    for (int i = 0; i < RPT; ++i) for (int j = 0; j < 2; ++j) acc32[i][j] += vec2(acc16[i][j]);
     for (int i = 0; i < RPT; ++i) {
-        int r = rg * RPT + i, col = n0 + 2 * cp;
+        int r = rg * RPT + i, col = n0 + cp;
         if (r < wk.nrows && col < d.n) {
-            pc.yraw.v[(wk.row0 + r) * pc.y_stride + col] = acc[i][0];
-            pc.yraw.v[(wk.row0 + r) * pc.y_stride + col + 1] = acc[i][1];
+            pc.yraw.v[(wk.row0 + r) * pc.y_stride + col] = acc32[i][0].x + acc32[i][0].y;
+            if (col + 32 < d.n) pc.yraw.v[(wk.row0 + r) * pc.y_stride + col + 32] = acc32[i][1].x + acc32[i][1].y;
         }
     }
 }
