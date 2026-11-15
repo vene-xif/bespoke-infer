@@ -308,6 +308,12 @@ fn main() -> Result<()> {
             samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
             let med = samples[samples.len() / 2];
             eprintln!("[sage] BENCH median {:.2} ms/token over {} reps = {:.1} t/s", med, samples.len(), 1e3 / med);
+            if std::env::var("BESPOKE_PROF").is_ok() {
+                eprintln!("[sage] GPU time by pipeline (descending):");
+                for (name, ms, n) in m.profile().iter().take(14) {
+                    eprintln!("  {name:<20} {ms:9.1} ms  {n:7} dispatches");
+                }
+            }
         }
         Cmd::Forward { model, inputs, cases, out, ctx, device, expert_gib, expert_counts, stages } => {
             use std::io::Write;

@@ -2089,6 +2089,179 @@ __device__ __forceinline__ void attn_tile_t(const float* __restrict__ q, const f
         }
 }
 
+// attn_q8 (cuda L-154, Strata's prompt_attn_i8v3 method on our q8 KV records): one 128-thread block per (row,
+// KV head) over that row's own selected keys (no tile union). Warp w owns dims 64w..64w+63 = one scale group of the
+// record (512 int8 codes, then 8 fp16 scales per cell): scores per warp as f16 mma on the exact int8 codes, times
+// the group's K scale, summed over the 4 warps in order; the online softmax by rows (3 per warp); p.v per warp with
+// the V scale folded into p. Each warp gathers only its own K / V slices (cp.async, one stage each: K(c+1) during
+// softmax(c) and p.v(c), V(c+1) during scores(c+1)). grid (T, nkv), 128 threads.
+__device__ __forceinline__ uint32_t pack_q8(float lo, float hi)
+{
+    __half2 h = __floats2half2_rn(lo, hi);
+    return *reinterpret_cast<uint32_t*>(&h);
+}
+__device__ __forceinline__ uint32_t q8_h2(int lo, int hi)
+{
+    __half2 h = __halves2half2(__int2half_rn(lo), __int2half_rn(hi));
+    return *reinterpret_cast<uint32_t*>(&h);
+}
+__device__ __forceinline__ void q8_cp16(void* dst, const void* src)
+{
+    uint32_t d = (uint32_t) __cvta_generic_to_shared(dst);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(d), "l"(src));
+}
+extern "C" __global__ void __launch_bounds__(128, 3) attn_q8(const float* __restrict__ q, const float* __restrict__ gate,
+    const unsigned char* __restrict__ rk, const unsigned char* __restrict__ rv, const int* __restrict__ sel, int sel_stride,
+    const int* __restrict__ n_sel, float* __restrict__ out, int nh, int nkv, int p0, float scale)
+{
+    constexpr int HD = 256, G = 12, CH = 32, KR = 80;
+    __shared__ __align__(16) signed char sK[4][CH][KR];
+    __shared__ __align__(16) signed char sV[4][CH][KR];
+    __shared__ float sks[4][CH], svs[4][CH];
+    __shared__ float part[4][16][CH + 1];
+    __shared__ float sP[16][CH + 1];
+    __shared__ float mrun[16], lrun[16], corr[16];
+    const int t = blockIdx.x, kh = blockIdx.y, tid = threadIdx.x, lane = tid & 31, w = tid >> 5, gid = lane >> 2, q4 = lane & 3;
+    const int kvp = nkv * HD, rec = kvp + kvp / 64 * 2, pos = p0 + t;
+    const int n = n_sel[t];
+    const int* sl = sel + (size_t) t * sel_stride;
+    const int nch = (n + CH - 1) / CH;
+    // q fragments of this warp's 64 dims (rows = the 12 heads, 12..15 zero)
+    uint32_t qa[4][4];
+    {
+        const float* qb = q + ((size_t) t * nh + kh * G) * HD + 64 * w;
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks)
+        {
+            const int d = ks * 16 + 2 * q4;
+            const int r0 = gid, r1 = gid + 8;
+            qa[ks][0] = pack_q8(r0 < G ? qb[(size_t) r0 * HD + d] : 0.f, r0 < G ? qb[(size_t) r0 * HD + d + 1] : 0.f);
+            qa[ks][1] = pack_q8(r1 < G ? qb[(size_t) r1 * HD + d] : 0.f, r1 < G ? qb[(size_t) r1 * HD + d + 1] : 0.f);
+            qa[ks][2] = pack_q8(r0 < G ? qb[(size_t) r0 * HD + d + 8] : 0.f, r0 < G ? qb[(size_t) r0 * HD + d + 9] : 0.f);
+            qa[ks][3] = pack_q8(r1 < G ? qb[(size_t) r1 * HD + d + 8] : 0.f, r1 < G ? qb[(size_t) r1 * HD + d + 9] : 0.f);
+        }
+    }
+    if (tid < 16) { mrun[tid] = -FLT_MAX; lrun[tid] = 0.f; }
+    const int goff = kh * HD + 64 * w;            // this warp's codes in a record
+    const int soff = kvp + (kh * 4 + w) * 2;      // its scale
+    auto key_of = [&](int c, int i) -> int { const int j = c * CH + i; return sl[j < n ? j : n - 1]; };
+    auto gather = [&](signed char (*dst)[KR], float* ds, const unsigned char* base, int c) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+        {
+            const int i = lane + 32 * j, kk = i >> 2, pc = i & 3;
+            q8_cp16(&dst[kk][pc * 16], base + (size_t) key_of(c, kk) * rec + goff + pc * 16);
+        }
+        ds[lane] = __half2float(*reinterpret_cast<const __half*>(base + (size_t) key_of(c, lane) * rec + soff));
+        asm volatile("cp.async.commit_group;\n" ::);
+    };
+    float o[8][4];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.f;
+    gather(sK[w], sks[w], rk, 0);
+    gather(sV[w], svs[w], rv, 0);
+    __syncthreads();
+    for (int c = 0; c < nch; ++c)
+    {
+        asm volatile("cp.async.wait_group 1;\n" ::);
+        __syncwarp();
+        // partial scores of this warp's dims: [16 rows][32 keys]
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt)
+        {
+            float cc[4] = {0.f, 0.f, 0.f, 0.f};
+            const signed char* kr = sK[w][nt * 8 + gid];
+#pragma unroll
+            for (int ks = 0; ks < 4; ++ks)
+            {
+                const int d = ks * 16 + 2 * q4;
+                const uint32_t b0 = q8_h2(kr[d], kr[d + 1]), b1 = q8_h2(kr[d + 8], kr[d + 9]);
+                mma_f16(cc, qa[ks][0], qa[ks][1], qa[ks][2], qa[ks][3], b0, b1);
+            }
+            const int kc = nt * 8 + 2 * q4;
+            const float s0 = sks[w][kc], s1 = sks[w][kc + 1];
+            part[w][gid][kc] = cc[0] * s0; part[w][gid][kc + 1] = cc[1] * s1;
+            part[w][gid + 8][kc] = cc[2] * s0; part[w][gid + 8][kc + 1] = cc[3] * s1;
+        }
+        __syncwarp();
+        if (c + 1 < nch) gather(sK[w], sks[w], rk, c + 1);
+        else asm volatile("cp.async.commit_group;\n" ::);
+        __syncthreads();
+        // online softmax: warp w rows 3w .. 3w+2, lane = key
+        const int key = c * CH + lane;
+        const bool valid = key < n && sl[key < n ? key : 0] <= pos;
+#pragma unroll
+        for (int rr = 0; rr < 3; ++rr)
+        {
+            const int r = 3 * w + rr;
+            const float sv_ = (part[0][r][lane] + part[1][r][lane] + part[2][r][lane] + part[3][r][lane]) * scale;
+            float x = valid ? sv_ : -FLT_MAX;
+            float mx = x;
+            for (int of = 16; of > 0; of >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, of));
+            const float mo = mrun[r], mn = fmaxf(mo, mx);
+            const float pv = valid ? __expf(x - mn) : 0.f;
+            float sum = pv;
+            for (int of = 16; of > 0; of >>= 1) sum += __shfl_xor_sync(0xffffffff, sum, of);
+            sP[r][lane] = pv;
+            if (lane == 0)
+            {
+                const float cr = __expf(mo - mn);
+                corr[r] = cr;
+                lrun[r] = lrun[r] * cr + sum;
+                mrun[r] = mn;
+            }
+        }
+        __syncthreads();
+        asm volatile("cp.async.wait_group 1;\n" ::);
+        __syncwarp();
+        {
+            const float c0 = gid < G ? corr[gid] : 1.f, c1 = gid + 8 < G ? corr[gid + 8] : 1.f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) { o[j][0] *= c0; o[j][1] *= c0; o[j][2] *= c1; o[j][3] *= c1; }
+#pragma unroll
+            for (int ks = 0; ks < 2; ++ks)
+            {
+                const int k0 = ks * 16 + 2 * q4;
+                const float v0 = svs[w][k0], v1 = svs[w][k0 + 1], v8 = svs[w][k0 + 8], v9 = svs[w][k0 + 9];
+                const int r0 = gid, r1 = gid + 8;
+                const uint32_t a0 = pack_q8(r0 < G ? sP[r0][k0] * v0 : 0.f, r0 < G ? sP[r0][k0 + 1] * v1 : 0.f);
+                const uint32_t a1 = pack_q8(r1 < G ? sP[r1][k0] * v0 : 0.f, r1 < G ? sP[r1][k0 + 1] * v1 : 0.f);
+                const uint32_t a2 = pack_q8(r0 < G ? sP[r0][k0 + 8] * v8 : 0.f, r0 < G ? sP[r0][k0 + 9] * v9 : 0.f);
+                const uint32_t a3 = pack_q8(r1 < G ? sP[r1][k0 + 8] * v8 : 0.f, r1 < G ? sP[r1][k0 + 9] * v9 : 0.f);
+#pragma unroll
+                for (int j = 0; j < 8; ++j)
+                {
+                    const int dcol = j * 8 + gid;
+                    const uint32_t b0 = q8_h2(sV[w][k0][dcol], sV[w][k0 + 1][dcol]);
+                    const uint32_t b1 = q8_h2(sV[w][k0 + 8][dcol], sV[w][k0 + 9][dcol]);
+                    mma_f16(o[j], a0, a1, a2, a3, b0, b1);
+                }
+            }
+        }
+        __syncwarp();
+        if (c + 1 < nch) gather(sV[w], svs[w], rv, c + 1);
+        else asm volatile("cp.async.commit_group;\n" ::);
+    }
+    asm volatile("cp.async.wait_group 0;\n" ::);
+    // out = o / l * sigmoid(gate)
+#pragma unroll
+    for (int hh = 0; hh < 2; ++hh)
+    {
+        const int r = gid + hh * 8;
+        if (r >= G) continue;
+        const float inv = lrun[r] > 0.f ? 1.f / lrun[r] : 0.f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+#pragma unroll
+            for (int e = 0; e < 2; ++e)
+            {
+                const int d = 64 * w + j * 8 + 2 * q4 + e;
+                const size_t oi = ((size_t) t * nh + kh * G + r) * HD + d;
+                out[oi] = o[j][hh * 2 + e] * inv * sigm(gate[oi]);
+            }
+    }
+}
+
 extern "C" __global__ void __launch_bounds__(256) attn_tile(const float* __restrict__ q, const float* __restrict__ gate,
     const half* __restrict__ kcache, const half* __restrict__ vcache, const unsigned* __restrict__ bm, int words,
     float* __restrict__ out, int T, int nh, int nkv, int p0, float scale)

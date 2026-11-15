@@ -54,6 +54,11 @@ impl<'a> Model<'a> {
         self.eng.dispatches()
     }
 
+    /// Per-pipeline GPU time `(name, ms, dispatches)`, descending. Populated when `BESPOKE_PROF=1`.
+    pub fn profile(&self) -> Vec<(&'static str, f64, usize)> {
+        self.eng.profile()
+    }
+
     pub fn reset(&mut self) {
         self.eng.reset();
     }

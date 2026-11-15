@@ -1478,13 +1478,15 @@ impl<'a> SageEngine<'a> {
                     (pf.works.addr + (off * 16) as u64, works.len() - off)
                 }};
             }
-            // Chunks of 32 rows for (desc, row0, n).
+            // Chunks of 64 rows for (desc, row0, n) — matches p_gemm's 64-row workgroup tile.
             let chunks = |desc: i32, row0: usize, n: usize| -> Vec<[i32; 4]> {
-                (0..n.div_ceil(32)).map(|i| [desc, (row0 + i * 32) as i32, (n - i * 32).min(32) as i32, 0]).collect()
+                (0..n.div_ceil(64)).map(|i| [desc, (row0 + i * 64) as i32, (n - i * 64).min(64) as i32, 0]).collect()
             };
-            // MoE GEMM kernel: multi-row gemv (8-row items) or the LDS-tiled GEMM (32-row items). BESPOKE_PF_MOE.
-            let moe_rows = std::env::var("BESPOKE_PF_MOE").map(|v| v != "gemm").unwrap_or(true);
-            let mr = if moe_rows { 8 } else { 32 };
+            // MoE GEMM kernel: the LDS-tiled GEMM by default; BESPOKE_PF_MOE=gemv restores the old 8-row gemv path.
+            // Measured on the 7,183-token model card: gemv 9.87 s, gemm 7.95 s prefill, so the gemv path is now opt-in.
+            let moe_rows = std::env::var("BESPOKE_PF_MOE").map(|v| v == "gemv").unwrap_or(false);
+            // `p_gemm`'s workgroup tile is GEMM_ROWS (64) rows; a larger chunk would silently drop rows, so clamp.
+            let mr = if moe_rows { 8 } else { std::env::var("BESPOKE_PF_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(64).min(64) };
             let chunks8 = |desc: i32, row0: usize, n: usize| -> Vec<[i32; 4]> {
                 (0..n.div_ceil(mr)).map(|i| [desc, (row0 + i * mr) as i32, (n - i * mr).min(mr) as i32, 0]).collect()
             };

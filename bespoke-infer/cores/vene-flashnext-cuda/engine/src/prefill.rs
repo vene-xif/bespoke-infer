@@ -32,6 +32,7 @@ pub struct PrefillKernels {
     hc_mix: CudaFunction,
     hc_inject: CudaFunction,
     hc_inject_norm: CudaFunction,
+    attn_q8: CudaFunction,
     conv4_par: CudaFunction,
     conv4_state: CudaFunction,
     hc_norm16: CudaFunction,
@@ -177,6 +178,7 @@ impl PrefillKernels {
             hc_mix: f("hc_mix_rows")?,
             hc_inject: f("hc_inject_rows")?,
             hc_inject_norm: f("hc_inject_norm_rows")?,
+            attn_q8: f("attn_q8")?,
             hc_norm16: f("hc_norm16_rows")?,
             conv4: f("conv4_seq")?,
             conv4_par: f("conv4_par")?,
@@ -2619,6 +2621,17 @@ impl<'a> Engine<'a> {
                 let mut b = s.launch_builder(&pk.qsa_select);
                 b.arg(&scores).arg(&nbi).arg(&kk).arg(&ratioi).arg(&p0i).arg(&bi).arg(&mut sel).arg(&ssi).arg(&mut n_sel);
                 unsafe { b.launch(g2(t, 1, 1024, 0))? };
+            }
+            // int8 attention on the q8 records (cuda L-154, Strata's prompt_attn_i8v3 method): per row over its own
+            // selection, no f16 copy needed. BESPOKE_PF_ATTN_Q8=0: the f16 tile kernel.
+            let (krec, vrec) = self.kv_stage_rec(l);
+            if krec != 0 && nh == 12 * nkv && hd == 256 && std::env::var("BESPOKE_PF_ATTN_Q8").as_deref() != Ok("0") {
+                let mut b = s.launch_builder(&pk.attn_q8);
+                b.arg(&q).arg(&gate).arg(&krec).arg(&vrec).arg(&sel).arg(&ssi).arg(&n_sel)
+                    .arg(&mut att).arg(&nhi).arg(&nkvi).arg(&p0i).arg(&scale);
+                unsafe { b.launch(g2(t, nkv, 128, 0))? };
+                self.kv_publish(l, p0, t)?;
+                return self.exl3_rows(&format!("{p}.o_proj"), &att, t);
             }
             if let (Some(k), true) = (pk.attn_tile.as_ref(), nh == 12 * nkv && hd == 256) {
                 // Selections as per-row bitmaps (bit k = key k), then the tiled kernel.

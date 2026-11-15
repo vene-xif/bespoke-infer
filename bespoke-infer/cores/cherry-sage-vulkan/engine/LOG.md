@@ -166,3 +166,49 @@
 - **Two walls, not one:** attention cost grows linearly with depth, and the KV cache steals the VRAM that keeps experts
   resident. A perfect attention kernel alone lands ~28 t/s at 262k because the heap penalty remains. Reaching 80 t/s
   there needs sparse attention *and* a KV cache several times smaller than the current 4 GiB.
+
+## L-008 — Prefill optimization round 1: 371 → 1,046 tok/s (2.8×)
+
+Measured on the 7,183-token model card prompt, ctx 8192, routing-counts placement, one run each. Every row is a single
+change from the row above it.
+
+| step | prefill | tok/s | note |
+|---|---|---|---|
+| baseline shipped config | 19.38 s | 371 | ubatch 256, MoE on `p_gemv_rows`, 32-row GEMM tiles |
+| `BESPOKE_UBATCH=2048` | 10.94 s | 657 | 29 ubatches → 4; host-expert PCIe traffic amortised |
+| `--expert-gib 11` | 10.26 s | 700 | 7,436 experts resident instead of 4,732 |
+| 64-row GEMM tile | 9.87 s | 728 | decode amortised over twice the rows |
+| MoE on `p_gemm` not `p_gemv_rows` | 7.95 s | 903 | a GEMV kernel was doing prefill work |
+| MoE chunk 32 → 64 rows | **6.87 s** | **1,046** | matches the new tile |
+
+Rejected on measurement, not taste:
+
+| attempt | result | why |
+|---|---|---|
+| `BESPOKE_UBATCH=4096` | 9.62 s | activation buffers grow; worse than 2048 |
+| 128-row GEMM tile | 9.34 s | `acc[16][2]` spills registers, occupancy falls |
+| 96-row chunk with a 64-row shader | invalid | would silently drop rows; knob now clamped |
+
+**Correctness:** the restructured GEMM reproduces the pre-optimization output exactly — KL 0.000000, top-1 1.0000 over
+all 4,104 rows of `long_4104`. Chunk size does not change the accumulation order within a row, so bit-identity is the
+expected result rather than a coincidence.
+
+**Why the ubatch change dominates:** host-resident experts are read straight over PCIe from GTT, not copied into VRAM.
+At ubatch 256 a 7,183-token prompt is 29 ubatches, and each one re-reads the ~54 % of experts that live in host memory.
+At 2048 it is four passes. This also explains why raising residency afterwards bought only 6 % — once the traffic is
+amortised, the bottleneck moves to the GEMM.
+
+**Profile after this round** (6.87 s total, GPU 6.4 s):
+
+| kernel | ms | share |
+|---|---|---|
+| `p_gemm` (attention projections) | 1,577 | 24 % |
+| MoE gate+up | 1,423 | 22 % |
+| `p_attn` (causal attention) | 1,097 | 17 % |
+| `p_moe` (rotate in/out around MoE) | 771 | 12 % |
+| MoE down | 743 | 11 % |
+| `p_gdn` | 451 | 7 % |
+| `p_dense` | 229 | 3 % |
+
+Note that the MoE gate/up tag is misleading in the profile: while the old gemv path ran, its time was still reported as
+`p_moe_gemm_gu`. Read the tags as "the MoE GEMM dispatch", not as the pipeline that actually executed.
