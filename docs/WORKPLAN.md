@@ -605,6 +605,11 @@ reference, not a code base (bespoke-infer CLAUDE.md: from-scratch engine).
     - [ ] P1 Prefill: measure pf8k / pf32k / turn512 vs Strata (2,642 tok/s at 8k on the same quant); copy Strata's
       prefill design (its CPU share for prompt chunks, chunking, grouped expert GEMMs) where it is the bottleneck.
     - [ ] D1 Decode: CPU tier to ~60 µs per expert in the engine; expert kernels beside the staging copy; small kernels.
+  - [ ] G.S4 (owner 2026-11-15: stable, consistent +10 % over Strata on prefill AND decode; targets pf8k >= 2,850,
+    turn512 >= 726, pf32k >= 3,035 tok/s, decode >= ~102 t/s multi-seed; KL gated). Order:
+    - [ ] P2 int8 prefill attention on the q8 KV store (Strata's prompt_attn_i8v3 design; drops kv_deq staging).
+    - [ ] P3 HC down / router on a split-K tensor-core GEMM; f16 producers for the dense inputs; GDN prep.
+    - [ ] D2 decode expert path per phase vs Strata; staging / CPU-tier balance; cache capacity (margin).
 - [ ] G.7 Then: copy Strata's GGUF-side methods directly (its MMVQ-style expert GEMV, its draft layer), GGUF MTP.
 
 ## Phase 3: quant kit (reusable tool) and tiers
