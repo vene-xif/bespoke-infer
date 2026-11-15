@@ -279,6 +279,10 @@ pub(crate) fn cpu_frac_milli() -> &'static i32 {
     if std::env::var("BESPOKE_CPU_FORCE").as_deref() == Ok("1") {
         return V.get_or_init(|| 2000);
     }
+    // BESPOKE_PCIE_FRAC=f (Strata's --pcie-frac, cuda L-165): PCIe takes floor(f · misses), the CPU the rest (up to the cap)
+    if let Some(f) = std::env::var("BESPOKE_PCIE_FRAC").ok().and_then(|v| v.parse::<f64>().ok()) {
+        return V.get_or_init(|| 10000 + (f.clamp(0.0, 1.0) * 1000.0).round() as i32);
+    }
     V.get_or_init(|| std::env::var("BESPOKE_CPU_FRAC").ok().and_then(|v| v.parse::<f64>().ok()).map(|f| (f * 1000.0).round() as i32).unwrap_or(-1))
 }
 

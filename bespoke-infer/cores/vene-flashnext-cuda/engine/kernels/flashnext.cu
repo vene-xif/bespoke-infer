@@ -1014,7 +1014,9 @@ extern "C" __global__ void moe_build_desc(const int* __restrict__ idx, const int
     {
         int m = 0;
         for (int j = 0; j < nr; ++j) { pick[j] = 0; m += resid[(size_t) l * n_exp + idx[j]] < 0; }
-        int k = min(cpu_cap, (m * cpu_frac_milli + 500) / 1000);
+        // cpu_frac_milli >= 10000: Strata's --pcie-frac rule (BESPOKE_PCIE_FRAC = (v - 10000) / 1000, cuda L-165): PCIe takes
+        // floor(M * frac), the CPU the rest
+        int k = min(cpu_cap, cpu_frac_milli >= 10000 ? m - m * (cpu_frac_milli - 10000) / 1000 : (m * cpu_frac_milli + 500) / 1000);
         for (int j = 0; j < nr && k > 0; ++j)
         {
             size_t key = (size_t) l * n_exp + idx[j];
@@ -3141,7 +3143,9 @@ extern "C" __global__ void moe_desc_uniq(const int* __restrict__ idx, const int*
     {
         int m = 0;
         for (int q = 0; q < nu; ++q) m += resid[(size_t) l * n_exp + ids[q]] < 0;
-        int k = min(cpu_cap, (m * cpu_frac_milli + 500) / 1000);
+        // cpu_frac_milli >= 10000: Strata's --pcie-frac rule (BESPOKE_PCIE_FRAC = (v - 10000) / 1000, cuda L-165): PCIe takes
+        // floor(M * frac), the CPU the rest
+        int k = min(cpu_cap, cpu_frac_milli >= 10000 ? m - m * (cpu_frac_milli - 10000) / 1000 : (m * cpu_frac_milli + 500) / 1000);
         for (int r = 1; r <= t_rows && k > 0; ++r)
             for (int q = 0; q < nu && k > 0; ++q)
             {

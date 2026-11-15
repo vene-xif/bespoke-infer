@@ -2442,3 +2442,12 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
 - Served (interleaved ×2, noisy: load 5-9 from a second session): hgemm4 2,366 / 2,478, hg7-256 2,418 / 2,493, rule
   (128x3 for K < 4096 and M ≥ 1024) 2,319 / 2,476 tok/s pf8k / pf32k — within noise. Default hg7 128x256x4;
   BESPOKE_PF_HG7=rule opts into the 128x128x3 choice, =0 restores hgemm4.
+
+## L-165 · Decode miss split: Strata's --pcie-frac rule tried (rejected), CPU cap 3 ≈ cap 2
+- Strata (src/core/expert_source.cpp): per layer, PCIe takes floor(M · pcie_frac) of the M misses (the last in routing
+  order), the CPU all the rest, uncapped. Added as BESPOKE_PCIE_FRAC (opt-in; the CPU takes M − floor(M · f) up to the
+  cap, fewest rows first).
+- Served A/B ×3 (seed 11, dec8k + dec32k mean, ms/token; CPU tier with L-163): cap 2 12.22 / 12.19 / 12.19; cap 3
+  12.65 / 12.10 / 12.09; pcie_frac 0.35 + cap 8 17.0 / 16.8 / 15.2 (CPU 4.77 experts / post, ~490 µs; hits per layer
+  17.3 → 16.0 as CPU-served experts are not admitted to the cache). Default stays cap 2.
+- Open: our rounds verify more rows (1.9 drafts / round vs Strata ~1.5), which drives the misses; compare draft-stop rules.
