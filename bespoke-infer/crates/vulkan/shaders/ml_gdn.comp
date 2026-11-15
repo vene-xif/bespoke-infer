@@ -1,0 +1,45 @@
+#version 460
+// rdna-only — is the sequential state scan really latency-bound, and what does a chunked (parallel-prefix) form buy?
+// h_t = a_t * h_{t-1} + b_t, per feature. Layout is [feature][token] so each thread walks contiguous memory.
+//   pass 0: one thread per feature walks all T (a chunk of 1)
+//   pass 1: one workgroup per (feature, chunk): compute the chunk product and its local result
+//   pass 2: one thread per feature: scan the C chunk states
+//   pass 3: one workgroup per (feature, chunk): replay with the correct entry state, keep only the final
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(push_constant) uniform P { F32 a; F32 b; F32 h; F32 chunk_out; F32 chunk_in; int T; int F; int C; int pass; } pc;
+void main() {
+    int f = int(gl_WorkGroupID.x), c = int(gl_WorkGroupID.y);
+    int per = (pc.T + pc.C - 1) / pc.C;
+    int t0 = c * per, t1 = min(t0 + per, pc.T);
+    if (pc.pass == 0) {
+        if (f >= pc.F) return;
+        float h = 1.0;
+        for (int t = 0; t < pc.T; ++t) h = pc.a.v[f * pc.T + t] * h + pc.b.v[f * pc.T + t];
+        pc.h.v[f] = h;
+    } else if (pc.pass == 1) {
+        if (f >= pc.F || t0 >= t1) return;
+        float prod = 1.0, loc = 0.0;
+        for (int t = t0; t < t1; ++t) {
+            float at = pc.a.v[f * pc.T + t], bt = pc.b.v[f * pc.T + t];
+            prod *= at;
+            loc = at * loc + bt;
+        }
+        pc.chunk_out.v[f * pc.C + c] = prod;      // product over the chunk
+        pc.chunk_in.v[f * pc.C + c] = loc;        // local result from zero entry state
+    } else if (pc.pass == 2) {
+        if (f >= pc.F) return;
+        float h = 1.0;
+        for (int i = 0; i < pc.C; ++i) {
+            float prod = pc.chunk_out.v[f * pc.C + i], loc = pc.chunk_in.v[f * pc.C + i];
+            pc.chunk_in.v[f * pc.C + i] = h;      // stash the entry state for the replay
+            h = prod * h + loc;
+        }
+        pc.h.v[f] = h;
+    } else {
+        if (f >= pc.F || t0 >= t1) return;
+        float h = pc.chunk_in.v[f * pc.C + c];
+        for (int t = t0; t < t1; ++t) h = pc.a.v[f * pc.T + t] * h + pc.b.v[f * pc.T + t];
+        if (c == pc.C - 1) pc.h.v[f] = h;
+    }
+}

@@ -205,14 +205,33 @@ The traffic does fall by 4×, but time falls only **1.93×**, because at R=4 the
 2-3×**, and stop at 4 rows: extra rows cost shared memory and buy nothing. Keep one reduction per score — that part is
 already optimal.
 
-## 6. Chunked (parallel) GDN scan
+## 6. Chunked (parallel) GDN scan — estimate WITHDRAWN, the microbenchmark cannot represent it
 
-`p_gdn` is 30 layers of a sequential recurrence over tokens, 447 ms. A chunked formulation — the standard gated-delta
-approach — turns the intra-chunk part into matrix products and the inter-chunk part into a state carry, which is how
-Mamba-2 fast kernels get parallelism out of an inherently sequential op. At the prefill sizes here (7,183 tokens, 30
-layers) the intra-chunk work becomes the bulk and runs at GEMM efficiency instead of elementwise efficiency.
+Built it anyway (`micro gdn`, shader `ml_gdn`): h_t = a_t h_{t-1} + b_t per feature, T = 7,183, F = 2,048, layout
+[feature][token], four passes (sequential baseline, per-chunk product/local, chunk-state scan, replay).
 
-Expected **0.2-0.3 s** (447 ms → 150-250 ms). Effort: high, it is a new kernel and a new state layout. Third priority.
+| Form | Time | Per layer (30 layers) |
+|---|---|---|
+| sequential, C = 1 | 5.49 ms | 183 us |
+| chunked, C = 64 (3 passes) | **11.00 ms** | 367 us |
+
+Two things follow, and both cut against the original claim:
+
+1. **Chunking a plain recurrence is 2x slower**, not faster — the prefix passes add a second walk over the same data plus
+   a serial scan over 64 chunk states, and the sequential version was never latency-bound at this shape.
+2. **The modelled recurrence is ~80x cheaper than the real `p_gdn`**, which costs 15 ms per layer against the 183 us
+   measured here. So `p_gdn` is dominated by work this benchmark does not contain — the convolution, the gates and the
+   per-token matrix operations — and no conclusion about chunking the real kernel can be drawn from it.
+
+**Verdict: the 0.2-0.3 s estimate in the earlier version of this document was unfounded. Withdrawn.** The real kernel
+has to be read before anything is claimed about it, and the "sequential scan" framing was probably wrong about why it
+costs 447 ms.
+
+## 7b. Queue overlap — not testable in the current harness
+
+`rt.rs` creates a single device queue, so two command buffers cannot be in flight at once and concurrency cannot be
+measured. Testing it needs a second queue at device creation (a small change to `lib.rs`, but it touches core setup) plus
+semaphore dependencies in the recorder. Until then the 0.2-0.4 s estimate is unsupported rather than verified.
 
 ## 7. Overlap the memory-bound passes with the compute-bound ones
 
@@ -246,8 +265,8 @@ Full budget for 4,000 tok/s is 1.80 s: GEMM ≤ 1.0 s (31 TFLOP/s = 63 % of pack
 | Lazy KV | §3 | **~1.0 s** (host expert traffic 14.4 GB at 12.4 GB/s) | 2.8-3.4 s |
 | Layer-major scheduling | §4 | **~0.8 s** (expert passes x4 -> x1, 3.5x less traffic) | 2.0-2.6 s |
 | Attention retile (K/V reuse, 4 rows) | §5 | **1.93× measured** | 2.7-3.9 s |
-| Rotate overlap | §7 | 0.2-0.4 s | 2.5-3.7 s |
-| Chunked GDN | §6 | 0.2-0.3 s | 2.3-3.5 s |
+| Rotate overlap | §7 | 0.2-0.4 s, **untestable in this harness** | — |
+| Chunked GDN | §6 | **WITHDAWN** — microbenchmark cannot represent the kernel | — |
 | Trellis layout | §8 | unknown, 0-10 % | 2.2-3.5 s |
 
 Order by leverage per unit effort: **§2 (register blocking) → §3 (lazy KV) → §7 (overlap) → §5 (attention retile) →

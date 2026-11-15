@@ -24,6 +24,39 @@ fn main() -> anyhow::Result<()> {
     let simd_clk = 320.0 * 2.45e9;
     println!("{}  subgroup={}  iters={}  groups={}", vk.name, vk.subgroup_size, iters, groups);
 
+    if args.first().map(|a| a == "gdn").unwrap_or(false) {
+        // sequential scan vs chunked prefix over the same math
+        let (tf, ff) = (7183usize, 2048usize);
+        let mut gbuf = Arena::new(Place::Device, 2 * tf * ff * 4 + (16 << 20));
+        let av = gbuf.alloc(&vk, tf * ff * 4)?;
+        let bv = gbuf.alloc(&vk, tf * ff * 4)?;
+        av.write::<f32>(0, &vec![0.9995f32; tf * ff]);
+        bv.write::<f32>(0, &vec![0.001f32; tf * ff]);
+        let hv = gbuf.alloc(&vk, ff * 4)?;
+        let co = gbuf.alloc(&vk, 64 * ff * 4)?;
+        let ci = gbuf.alloc(&vk, 64 * ff * 4)?;
+        let p = vk.pipe("ml_gdn", spirv::ML_GDN, 56, 32)?;
+        let mut rec = Rec::new(&vk)?;
+        for (label, c, passes) in [("sequential (C=1)", 1usize, vec![0usize]), ("chunked C=64", 64usize, vec![1, 2, 3])] {
+            let mut ts = vec![];
+            for _ in 0..3 {
+                rec.begin(&vk)?;
+                let t0 = std::time::Instant::now();
+                for pass in &passes {
+                    let push = Push::new().ptr(av.addr).ptr(bv.addr).ptr(hv.addr).ptr(co.addr).ptr(ci.addr)
+                        .i(tf as i32).i(ff as i32).i(c as i32).i(*pass as i32);
+                    rec.dispatch(&vk, &p, &push, (ff as u32, c as u32, 1));
+                }
+                rec.run(&vk)?;
+                ts.push(t0.elapsed().as_secs_f64());
+            }
+            let t = median(ts);
+            println!("{label:<18} {:>8.2} ms   ({:.1} us per layer over 30)", t * 1e3, t * 1e6 / 30.0);
+        }
+        gbuf.free_all(&vk);
+        dev.free_all(&vk);
+        return Ok(());
+    }
     if args.first().map(|a| a == "real").unwrap_or(false) {
         let mut wbuf = Arena::new(Place::DeviceOnly, 72 << 20);
         let gw = wbuf.alloc(&vk, 64 << 20)?;
