@@ -50,11 +50,11 @@ once it was measured on the critical path, per layer, controlling for confounder
 | PLE flag (graph launched before the n-gram read) | OPT-IN | the read is 0.05 ms per verify step here |
 | More n-gram reader threads / io_uring | not useful | the table's drive (Kingston NV2) caps at ~190k IOPS; we read at ~185k |
 
-**Where the decode gap is (2026-11-16):** layers that stage a missed expert over PCIe (~24 per round, +120-180 µs
-each on the critical path). Strata stages only ~0.7 experts per layer-window: its CPU pool takes ~65 % of the misses
-while its main stream keeps working. Open levers: fewer staged experts per layer — a larger CPU share (needs the CPU's latency hidden behind more
-concurrent GPU work, as Strata does) and fewer misses (adaptation, A2); a faster staging copy (the zero-copy copy
-runs ~14 GB/s in heavy windows; copy-engine DMA lost on per-post latency).
+**Where the decode gap is (2026-11-16, final measurement of the day):** not in staging — Strata fetches over PCIe in
+as many layers (22.2 vs 23.8 per round) at the same cost (384 vs 392 µs). We lose ~40 µs in each non-staged layer (158 vs
+117 µs) and 3.1 ms per round waiting for our CPU tier (~181 µs per layer for ~1.8 experts; Strata's CPU rows are
+ready when its GPU finishes). Lesson: split the hot path by cause **in both engines** before porting — two days of
+staging work (DMA, mapped, blocks, slot sizes) targeted a cost the reference pays too.
 
 ## Pitfalls hit (so the next agent doesn't)
 

@@ -1933,3 +1933,13 @@ Entry template:
   neutral. Strata's per-layer CPU share is hidden behind its concurrent PCIe fetch + main-stream work — the next step is
   measuring Strata's per-layer CPU wait and staged-layer count from its trace the same way as ours (S5 sqlite), then
   matching the overlap structure.
+- Strata's trace split the same way (route → combine, fetch_blobs > 20 µs = fetched): fetched 22.2 layers per round,
+  span 384 µs; not fetched 28.4 per round, 117 µs. Ours: staged 23.8 per round, 392 µs (route → CPU gather start);
+  not staged 24.2, 158 µs; plus the CPU gather wait 3.1 ms per round. **Staging is not where we lose** — Strata stages
+  as many layers at the same cost. The gap: ~40 µs per non-staged layer and our CPU tier answering late (Strata's CPU
+  rows are ready when its GPU finishes even in 117 µs layers; our tier takes ~181 µs per post of 1.77 experts, ~20 GB/s
+  of weights — DDR4-3200 dual channel allows ~45; the forward already splits all of a layer's experts' units across
+  the pool from a counter, as Strata's). Next: Strata's per-layer CPU latency from its trace (doorbell → its rows'
+  wait), our tier's per-post phases (BESPOKE_CPU_STATS / BESPOKE_POOL_STATS: busy / late per worker) — is it compute- or
+  memory-bound, and why slower than its pool; then the ~40 µs per non-staged layer (route + uplan + cpu_post ~21 µs
+  before our experts start vs Strata's route_multi + doorbell ~10 µs).
