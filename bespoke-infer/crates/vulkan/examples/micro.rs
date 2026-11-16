@@ -88,6 +88,33 @@ fn main() -> anyhow::Result<()> {
         dev.free_all(&vk);
         return Ok(());
     }
+    if args.first().map(|a| a == "mfma").unwrap_or(false) {
+        // KHR_cooperative_matrix: 16x16x16 f16 x f16 -> f32 per subgroup per step (RDNA2 v_mfma).
+        let mut sbuf = Arena::new(Place::Device, 4096);
+        let scratch = sbuf.alloc(&vk, 2048)?;
+        let vals: Vec<f32> = (0..512u32).map(|i| 1.0f32 + ((i * 37 + 11) % 256) as f32 * 0.001).collect();
+        scratch.write::<f32>(0, &vals);
+        let p = vk.pipe("ml_mfma", spirv::ML_MFMA, 28, 32)?;
+        let mut rec = Rec::new(&vk)?;
+        let push = || Push::new().ptr(scratch.addr).ptr(out.addr).i(iters).f(0.0).f(0.0);
+        rec.begin(&vk)?;
+        rec.dispatch(&vk, &p, &push(), (groups, 1, 1));
+        rec.run(&vk)?;
+        let mut ts = vec![];
+        for _ in 0..5 {
+            rec.begin(&vk)?;
+            rec.dispatch(&vk, &p, &push(), (groups, 1, 1));
+            let t0 = std::time::Instant::now();
+            rec.run(&vk)?;
+            ts.push(t0.elapsed().as_secs_f64());
+        }
+        let t = median(ts);
+        let flops = groups as f64 * iters as f64 * 16.0 * 16.0 * 16.0 * 2.0;
+        println!("mfma 16x16x16 f16->f32: {:>10.1} TFLOP/s  ({} groups x {} iters, {:>8.2} ms)", flops / t / 1e12, groups, iters, t * 1e3);
+        sbuf.free_all(&vk);
+        dev.free_all(&vk);
+        return Ok(());
+    }
     if args.first().map(|a| a == "kv").unwrap_or(false) {
         let t_n = 4096i32;
         let nkv = 2i32;

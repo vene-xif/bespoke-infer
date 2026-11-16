@@ -1,0 +1,26 @@
+#version 460
+// rdna-only — Cooperative-matrix (RDNA2 v_mfma) arithmetic microbenchmark: repeated 16x16x16 f16 x f16 -> f32
+// matrix multiply-accumulate, one subgroup per workgroup. Operands load as f32 matrices and convert
+// to f16 (the engine's pushes cannot carry an F16 pointer, and f16 requires its own storage block),
+// then the converted matrices loop through coopMatMulAdd; C is stored so the loop survives.
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float32 : require
+#extension GL_KHR_memory_scope_semantics : require
+#include "common.glsl"
+layout(local_size_x = 32) in;
+layout(push_constant) uniform P { F32 scratch; F32 out_; int iters; float m; float c; } pc;
+void main() {
+    coopmat<float32_t, gl_ScopeWorkgroup, 16, 16, gl_MatrixUseA> a32;
+    coopmat<float32_t, gl_ScopeWorkgroup, 16, 16, gl_MatrixUseB> b32;
+    coopMatLoad(a32, pc.scratch.v, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(b32, pc.scratch.v, 256, 16, gl_CooperativeMatrixLayoutRowMajor);
+    coopmat<float16_t, gl_ScopeWorkgroup, 16, 16, gl_MatrixUseA> a = coopmat<float16_t, gl_ScopeWorkgroup, 16, 16, gl_MatrixUseA>(a32);
+    coopmat<float16_t, gl_ScopeWorkgroup, 16, 16, gl_MatrixUseB> b = coopmat<float16_t, gl_ScopeWorkgroup, 16, 16, gl_MatrixUseB>(b32);
+    coopmat<float32_t, gl_ScopeWorkgroup, 16, 16, gl_MatrixUseAccumulator> c;
+    c = coopmat<float32_t, gl_ScopeWorkgroup, 16, 16, gl_MatrixUseAccumulator>(float32_t(0.0));
+    for (int k = 0; k < pc.iters; ++k) {
+        c = coopMatMulAdd(a, b, c);
+    }
+    coopMatStore(c, pc.out_.v, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+}

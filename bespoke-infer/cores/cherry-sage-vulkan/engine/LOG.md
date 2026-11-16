@@ -499,3 +499,24 @@ each gated on the global K load, which is not prefetched across chunk boundaries
 Next, cheapest first: (1) K prefetch across the chunk boundary in p_attn - local,
 no numerics change; (2) rocprof/RGP on p_attn for a real stall breakdown instead
 of another cycle model. Stop guessing variants; three have been tried (L-017).
+L-019  VK_KHR_cooperative_matrix is advertised but unusable on this stack
+
+llama.cpp current Vulkan attention runs on cooperative matrix (tensor MMA, their
+flash_attn_cm2.comp: coopMatMulAdd over 16x16x16 f16 tiles, gl_ScopeWorkgroup). On
+this machine RADV exposes the extension (revision 2, compute stage, feature true),
+and glslang compiles the GLSL after three gotchas: gl_Scope* needs GL_KHR_memory_
+scope_semantics; coopMatLoad/Store take the runtime ARRAY member (pc.x.v), not the
+reference struct; an F16 pointer is illegal in push constants, so operands load as
+f32 matrices and convert to f16 (llama.cpp does the same). A microbench (ml_mfma,
+BESPOKE-: micro mfma) then failed in the ACO assembler:
+
+  Unsupported opcode: v_wmma_f32_16x16x16_f16   (aco_assembler.cpp)
+
+So on gfx10.3 + RADV the tensor path is closed at the driver level, whatever the
+extension says. The attainable attention ceiling on this stack is the packed-FMA
+path already measured at 49.8 TFLOP/s. The 13x gap p_attn shows against that peak
+is latency and ILP, not a missing instruction: next experiments are K prefetch
+across chunk boundaries and a larger chunk (CH=128) for barrier amortisation. Also
+strategic: 262k dense attention is ~1.4 PFLOP/pass, so even a 4x faster p_attn
+cannot reach 4,000 tok/s there - the in-tree sparse path plus paged KV is how that
+gap closes, and the GPU routing work made it measurable for the first time.
