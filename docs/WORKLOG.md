@@ -1927,3 +1927,9 @@ Entry template:
   failed (unjoined copy stream → join once before end_capture, fixed), then served dec8k 13.8 / 13.8 vs 12.0 / 11.4 ms,
   dec32k 15.2 / 14.8 vs 12.8 / 11.7; faulted without the CPU tier. REJECTED, disabled in code. KB entry
   docs/kb/parity-hunting.md (method, verdicts, pitfalls) and tools/parity/ written.
+- CPU share / adaptation on the deterministic bench with the CPU tier (plain t/s, 2 reps): cap 2 55.5 / 57.3, cap 3 50.8
+  / 51.5, cap 4 46.5 / 47.0, cap 2 + BESPOKE_ADAPT 56.3 / 56.6, cap 3 + adapt 54.3 / 51.0; speculative with cap 2 ~80
+  vs ~74 without the tier. A larger CPU share puts its latency (~100 µs per expert) on the critical path; adaptation is
+  neutral. Strata's per-layer CPU share is hidden behind its concurrent PCIe fetch + main-stream work — the next step is
+  measuring Strata's per-layer CPU wait and staged-layer count from its trace the same way as ours (S5 sqlite), then
+  matching the overlap structure.

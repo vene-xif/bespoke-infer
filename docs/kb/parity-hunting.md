@@ -40,6 +40,7 @@ once it was measured on the critical path, per layer, controlling for confounder
 | PDL (programmatic dependent launch) | n/a on sm_86 | Strata itself enables it only on sm_90+ |
 | Copy-engine staging (dma_pump on the GGUF path) | OPT-IN (BESPOKE_STAGE_DMA=1) | bit-identical, slower: 68.7 vs 73.6 t/s |
 | Compute the PCIe share from the mapped store (BESPOKE_GQ_MAPPED) | REJECTED (disabled in code) | served dec8k 13.8 vs 11.4-12.0 ms; faulted without the CPU tier |
+| Larger CPU share (cap 3 / 4) / adaptation (A2) | REJECTED here / neutral | dbench plain 51 / 47 vs 56 t/s (cap 2); adapt ±1 % |
 | Register cap 3 blocks/SM, 1/2-row expert kernels | ADOPTED (BESPOKE_GQ_LB3=0 off) | +0.6 %; the 4/8-row variants spill 216-680 B under the cap |
 | Stage blocks per staged expert | default 4 | 1 / 2 / 8 all slower |
 | Size-classed cache slots | not built | only ~5 % more slots (3 small layers); not the lever |
