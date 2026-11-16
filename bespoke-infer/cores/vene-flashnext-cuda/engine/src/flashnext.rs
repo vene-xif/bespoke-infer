@@ -1815,6 +1815,7 @@ impl<'a> Engine<'a> {
                 let floor = self.cache.n_base / 4;
                 let got = self.cache.release_chunks(self.gpu, want - free, floor, &mut self.resid_host, n_exp)?;
                 self.gpu.stream.memcpy_htod(&self.cache.stage_addrs(), &mut self.stage_tab_dev)?;
+                if let Some(d) = self.dma.as_ref() { d.set_addrs(&self.cache.stage_addrs()); }
                 s.memcpy_htod(&self.resid_host, &mut self.resid_dev)?;
                 eprintln!("[kv] released {} MiB of expert cache for KV growth to {new_cap}", got >> 20);
             }
@@ -2381,6 +2382,7 @@ impl<'a> Engine<'a> {
         let ne = self.cfg.num_experts;
         self.cache.shrink(self.gpu, &mut self.resid_host, ne)?;
         self.gpu.stream.memcpy_htod(&self.cache.stage_addrs(), &mut self.stage_tab_dev)?;
+        if let Some(d) = self.dma.as_ref() { d.set_addrs(&self.cache.stage_addrs()); }
         let s = self.gpu.stream.clone();
         s.memcpy_htod(&self.resid_host, &mut self.resid_dev)?;
         Ok(())
@@ -3094,8 +3096,10 @@ impl<'a> Engine<'a> {
                 None
             },
             dma: if std::env::var("BESPOKE_STAGE_DMA").as_deref() == Ok("1") {
-                Some(crate::dma_pump::DmaPump::new(&gpu.ctx, &gpu.stream, store.host, store.ranges.clone(), cfg.num_experts, stage_ptr,
-                                                   store.max_expert_bytes)?)
+                let d = crate::dma_pump::DmaPump::new(&gpu.ctx, &gpu.stream, store.host, store.ranges.clone(), cfg.num_experts, stage_ptr,
+                                                      store.max_expert_bytes)?;
+                d.set_addrs(&cache.stage_addrs());
+                Some(d)
             } else {
                 None
             },
@@ -4247,6 +4251,7 @@ impl<'a> Engine<'a> {
         s.memcpy_htod(&self.resid_host, &mut self.resid_dev)?;
         if self.cache.relabel {
             s.memcpy_htod(&self.cache.stage_addrs(), &mut self.stage_tab_dev)?;
+            if let Some(d) = self.dma.as_ref() { d.set_addrs(&self.cache.stage_addrs()); }
         }
         if ht {
             use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -4473,6 +4478,7 @@ impl<'a> Engine<'a> {
             s.memcpy_htod(&self.resid_host, &mut self.resid_dev)?;
             if self.cache.relabel {
                 s.memcpy_htod(&self.cache.stage_addrs(), &mut self.stage_tab_dev)?;
+                if let Some(d) = self.dma.as_ref() { d.set_addrs(&self.cache.stage_addrs()); }
             }
             if std::env::var("BESPOKE_HOST_TIME").is_ok() {
                 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -6764,7 +6770,18 @@ impl<'a> Engine<'a> {
         // BESPOKE_GQ_SPLIT_STAGE=0: one copy per staged expert (the gate / up event is then the full copy's)
         let split_stage = overlap && std::env::var("BESPOKE_GQ_SPLIT_STAGE").as_deref() != Ok("0");
         let mut gu_copied: Option<cudarc::driver::CudaEvent> = None;
-        if std::env::var("BESPOKE_GQ_NOSTAGE").as_deref() != Ok("1") {
+        // Copy-engine staging (BESPOKE_STAGE_DMA=1, the EXL3 path's dma_pump, Strata's DMA share): the layer's staged
+        // experts are posted to the pump thread, which copies them with cuMemcpyHtoDAsync (no SMs, ~23 GB/s); phase 1
+        // waits for its landed counter. The zero-copy stage kernel ran ~6 GB/s and its wait sat on the critical path of
+        // half the layers (S5 trace: 392 vs 158 us from routing to the CPU gather).
+        let dma_on = self.dma.is_some() && std::env::var("BESPOKE_GQ_NOSTAGE").as_deref() != Ok("1");
+        if dma_on {
+            let dp = self.dma.as_mut().unwrap();
+            let ring = dp.ring_dev;
+            let mut b = s.launch_builder(&self.k.dma_post_rows);
+            b.arg(&ue).arg(&rec_u).arg(&nqi).arg(&li).arg(&nexp).arg(&ring).arg(&mut dp.ctr).arg(&mut dp.cur);
+            unsafe { b.launch(grid(1, 32, 0))? };
+        } else if std::env::var("BESPOKE_GQ_NOSTAGE").as_deref() != Ok("1") {
             let slot_bytes = self.cache.slot_bytes as u64;
             let cs = if overlap {
                 let ev = s.record_event(None)?;
@@ -6798,7 +6815,7 @@ impl<'a> Engine<'a> {
             }
         }
         let nostage = std::env::var("BESPOKE_GQ_NOSTAGE").as_deref() == Ok("1");
-        let copied = if overlap && !nostage { Some(self.copy.record_event(None)?) } else { None };
+        let copied = if overlap && !nostage && !dma_on { Some(self.copy.record_event(None)?) } else { None };
         self.mark("moe_stage")?;
         let (xq, xd) = self.gq_quantize(x, h, t)?;
         // G.S1: an oversized layer's downs are static in VRAM: per unique expert, its down address there.
@@ -6898,7 +6915,22 @@ impl<'a> Engine<'a> {
             let ev = ss.record_event(None)?;
             s.wait(&ev)?;
         }
-        if let Some(ev) = copied {
+        if dma_on {
+            // the pump has landed this layer's post (dma_wait spins on its counter), then the staged experts
+            {
+                let dp = self.dma.as_ref().unwrap();
+                let mut b = s.launch_builder(&self.k.dma_wait);
+                b.arg(&dp.landed).arg(&dp.cur);
+                unsafe { b.launch(grid(1, 32, 0))? };
+            }
+            if fuse {
+                guq(self, &mut hq_f, &mut hd_f, 1)?;
+                dn(self, &hbuf, Some((&hq_f, &hd_f)), &mut yd, 1)?;
+            } else {
+                gu(self, &mut hbuf, 1)?;
+                dn(self, &hbuf, None, &mut yd, 1)?;
+            }
+        } else if let Some(ev) = copied {
             if let Some(g) = gu_copied.as_ref().filter(|_| fuse) {
                 s.wait(g)?;
                 guq(self, &mut hq_f, &mut hd_f, 1)?;

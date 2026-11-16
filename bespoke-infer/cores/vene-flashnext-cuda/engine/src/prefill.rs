@@ -1166,6 +1166,7 @@ impl<'a> Engine<'a> {
                 self.gpu.stream.synchronize()?;
                 let got = self.cache.release_chunks(self.gpu, (desired - fit) * (80 << 10), floor, &mut self.resid_host, n_exp)?;
                 self.gpu.stream.memcpy_htod(&self.cache.stage_addrs(), &mut self.stage_tab_dev)?;
+                if let Some(d) = self.dma.as_ref() { d.set_addrs(&self.cache.stage_addrs()); }
                 self.gpu.stream.memcpy_htod(&self.resid_host, &mut self.resid_dev)?;
                 fit += got / (80 << 10);
                 if std::env::var("BESPOKE_PF_TIME").is_ok() {
