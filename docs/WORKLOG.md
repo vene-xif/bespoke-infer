@@ -1850,3 +1850,24 @@ Entry template:
     (the read is 0.05 ms).
 - Next: gate results (shared fork, pinned uploads, GDN TC, MMVQ), then expert-kernel efficiency per entry, routing (A6),
   attention at 8k, draft head.
+
+## Deterministic decode bench; fork / MMVQ / register cap; n-gram drive ceiling · 2026-11-16 evening
+- Tool: `sim/dbench.sh` (gpu-spec-eval greedy, deep32k case at 8,192 tokens, 384 tokens, MTP + int4 draft head, no CPU
+  tier): identical rounds / drafts across arms, so only speed differs (served A/Bs vary ±1 ms per token with the seed:
+  the CPU tier's numerics depend on cache history, so the generated text differs between arms).
+- Measured (speculative t/s, reps): base 70.3-71.2; shared-expert fork OFF 73.4-73.8 (the port costs ~4 % here →
+  default off, BESPOKE_SH_FORK=1 opt-in); MMVQ 66.7 / 66.8 and plain 54.6 vs 55.9 (slower; decode KL 0.1358 vs 0.1329 →
+  rejected, opt-in); guq __launch_bounds__(512, 3) for the 1- / 2-row variants (ncu: 52 regs, 2 blocks / SM, 67 %
+  occupancy, 1.22 waves, 21-53 % of DRAM bandwidth; the 4- / 8-row variants spill 216-680 B under the cap) +0.6 % →
+  default on (BESPOKE_GQ_LB3=0 off).
+- GDN tensor-core Gram prep (Strata's): prefill KL 0.153252 vs 0.151823 (jitter class), pf32k 2,474 vs 2,458 → on.
+  Pinned prefill uploads: byte-identical, no measurable gain (kept). Shared fork (served): KL bit-identical.
+- N-gram table drive: the table is on a Kingston NV2 4 TB (DRAM-less, LVM vgbarbara). fio on the table file: 186k IOPS
+  (4 KiB, io_uring, O_DIRECT, QD 256 or 4 x 64), 169-193k (512 B), 193k (256 buffered psync jobs) — our gather already
+  runs at the drive's ceiling (~185k rows/s); io_uring / O_DIRECT can't help. Cold cost (table evicted with
+  posix_fadvise): pf8k 2,300 vs ~2,390 warm, pf32k ~2,368 vs ~2,465 (~4 %). Research (3 agents): Engram keeps its table
+  in DRAM (not allowed here); co-location layouts need a 1.3 GB id remap (over budget); multi-turn rows are already
+  covered by the prompt cache. Options for the owner: the table on the WD SN850X (~1M IOPS; today NTFS via ntfs-3g) on a
+  native filesystem.
+- Process note: a queued gate's done-marker was never written (a shell syntax error in a skipped step) and the GPU
+  queue idled ~3 h; later chains print their marker unconditionally.
