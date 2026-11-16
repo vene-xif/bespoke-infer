@@ -1165,6 +1165,33 @@ pub(crate) fn rope_yarn_set(m: &Arc<cudarc::driver::CudaModule>, s: &Arc<cudarc:
     Ok(())
 }
 
+/// BESPOKE_ROUTER_DUMP=<file> (WORKPLAN Q2 gate): per GGUF-path MoE call, the router input rows and our router logits,
+/// appended as records [u32 layer, u32 rows, u32 hidden, u32 experts, f32 x[rows][hidden], f32 logits[rows][experts]];
+/// tools/router_check.py recomputes the router in f64 from the file's weights and compares the top-k sets. Stops after
+/// BESPOKE_ROUTER_DUMP_MAX rows (default 50,000 layer-rows).
+fn router_dump(s: &Arc<cudarc::driver::CudaStream>, l: usize, x: &CudaSlice<f32>, logits: &CudaSlice<f32>, t: usize) -> Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static PATH: std::sync::OnceLock<Option<(String, usize)>> = std::sync::OnceLock::new();
+    static ROWS: AtomicUsize = AtomicUsize::new(0);
+    let Some((path, max)) = PATH.get_or_init(|| {
+        std::env::var("BESPOKE_ROUTER_DUMP").ok().map(|p| (p, std::env::var("BESPOKE_ROUTER_DUMP_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(50_000)))
+    }) else { return Ok(()) };
+    if ROWS.fetch_add(t, Ordering::Relaxed) >= *max {
+        return Ok(());
+    }
+    let (xv, lv): (Vec<f32>, Vec<f32>) = (s.clone_dtoh(x)?, s.clone_dtoh(logits)?);
+    let (h, e) = (xv.len() / t, lv.len() / t);
+    let mut f = std::io::BufWriter::new(std::fs::OpenOptions::new().create(true).append(true).open(path)?);
+    for v in [l, t, h, e] {
+        f.write_all(&(v as u32).to_le_bytes())?;
+    }
+    for v in xv.iter().take(t * h).chain(lv.iter().take(t * e)) {
+        f.write_all(&v.to_le_bytes())?;
+    }
+    Ok(())
+}
+
 /// The HC down + inject kernels' packed weight type (kernels/flashnext.cu hc_wt): down's type, inject's type + 1 above.
 fn hc_wtype(wd: &Dense, wi: Option<&Dense>) -> i32 {
     wd.wtype | wi.map_or(0, |wi| (wi.wtype + 1) << 8)
@@ -6482,6 +6509,7 @@ impl<'a> Engine<'a> {
         let (h, inter) = (c.hidden_size, c.moe_intermediate_size);
         let gl = self.store.gg_layers[l].unwrap();
         let logits = self.gemv_t(&format!("{p}.gate.weight"), x, t)?;
+        router_dump(&s, l, x, &logits, t)?;
         let (n, kk) = (c.num_experts as i32, nr as i32);
         let base = l * 8 * nr;
         let mut wts = tmp::<f32>(&s, nq)?;
