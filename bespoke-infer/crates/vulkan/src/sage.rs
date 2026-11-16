@@ -1668,7 +1668,9 @@ impl<'a> SageEngine<'a> {
                 self.rec.dispatch(&self.vk, &self.pipes.route, &Push::new()
                     .ptr(pf.rlog.addr).ptr(tmpl).ptr(self.gu_desc.addr).ptr(self.dn_desc.addr)
                     .ptr(pf.wts.addr).ptr(pf.rows.addr).i(ne as i32).i(k as i32).i(0), (t_n as u32, 1, 1));
-                // Submit before the readback: Slice::read does not flush the recorder, and route.comp was just
+                // p_build: build gu_desc, dn_desc, rows, wts on GPU.
+
+                // Submit before the readback:
                 // recorded into the current command buffer. Without this the host reads the buffer's previous
                 // contents - all zeros on the first pass - and routes every token to no expert at all.
                 let _tff = std::time::Instant::now();
