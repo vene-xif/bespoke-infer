@@ -592,7 +592,10 @@ impl<'a> Engine<'a> {
             let dst = if direct { &mut y } else { &mut part };
             match (&pk.dense3, w.wtype) {
                 (_, 1) => {
-                    let mut b = s.launch_builder(&pk.dense2_bf);
+                    // BESPOKE_PF_BF16X=0: f16 activations (bf16 weights converted per element, exact except f16
+                    // underflow of the tiniest values) instead of bf16 MMA (bf16-rounded activations, the reference's).
+                    let f16x = std::env::var("BESPOKE_PF_BF16X").as_deref() == Ok("0");
+                    let mut b = s.launch_builder(if f16x { &pk.dense2 } else { &pk.dense2_bf });
                     b.arg(&w.data).arg(x).arg(dst).arg(&ti).arg(&oi).arg(&ii).arg(&ks).arg(&w.wtype);
                     unsafe { b.launch(g3(out.div_ceil(64), t.div_ceil(64), ksplit, 128, 0))? };
                 }

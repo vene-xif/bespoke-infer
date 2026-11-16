@@ -1205,6 +1205,7 @@ __device__ __forceinline__ void dense_gemm2_t(const E* __restrict__ w, const flo
                     const int8_t* b = (const int8_t*) w;
                     wv = to_e<E>((float) b[(size_t) (n0 + o) * in + k0 + c] * ((const float*) (b + (size_t) out * in))[n0 + o]);
                 }
+                else if (wtype == 1) wv = to_e<E>(__bfloat162float(((const __nv_bfloat16*) w)[(size_t) (n0 + o) * in + k0 + c]));
                 else wv = w[(size_t) (n0 + o) * in + k0 + c];
             }
             sB[c][o] = wv;
