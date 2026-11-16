@@ -1915,3 +1915,11 @@ Entry template:
   are ~1.5 MiB, wasting ~28 % of their slots; size-matched slots would hold ~8,900 experts in the same VRAM. Strata
   also pre-fills its cache from an expert profile (expert-profile.bin, ranked (layer, expert) pairs).
 - Next: size-classed expert cache slots (two classes by layer format), then profile pre-fill / adaptation (A2).
+- Correction (same night): with correct block sizes only layers 8 / 10 / 13 (IQ2_S + Q2_0, 0.72 of a slot) are small;
+  most IQ2_S layers carry an IQ4_NL down (0.91); layer 47 (IQ4_XS gate/up) is larger than a slot (its downs are static).
+  Size-matched slots would add only ~5 % (~8,200 slots, ≈ Strata's 8,045) — not the lever.
+- The lever is the miss split: Strata ~3.0 misses per layer-window, ~2.27 on its CPU pool and ~0.7 over PCIe; ours ~3.8,
+  CPU cap 2 (1.77 per post at ~181 µs) and the rest staged (~120-180 µs on the critical path per staged layer, ~24
+  layers per round). Next: our CPU tier's per-expert cost vs Strata's pool (it runs a layer's CPU experts in parallel
+  at ~105-110 µs each), then a higher CPU share; and misses (A2 adaptation with Strata's parameters; route-trace replay
+  `sim/route-trace.bin` to size the effect).
