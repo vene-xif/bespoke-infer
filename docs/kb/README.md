@@ -18,9 +18,11 @@ Sage A1.5) are in vulkan-amd.md.
 | Area | File |
 |---|---|
 | Expert cache, residency, CPU tier, prefetch | [expert-cache.md](expert-cache.md) |
+| Expert prefetching (RPP) | [expert-prefetching.md](expert-prefetching.md) |
 | Speculative decoding (MTP drafting, windows, sampling) | [speculative-decoding.md](speculative-decoding.md) |
 | Decode GEMV, EXL3 kernels, rotations, prefill GEMMs | [kernels.md](kernels.md) |
 | KV cache, KV streaming, QSA sparse attention | [kv-and-attention.md](kv-and-attention.md) |
+| Sparse attention gates (post-training) | [sparse-attention-gates.md](sparse-attention-gates.md) |
 | Model-specific layers: GDN, hyper-connections, PLE / n-gram tables | [model-layers.md](model-layers.md) |
 | Serving: graphs, host gaps, prompt cache, checkpoints | [serving.md](serving.md) |
 | Quantization: EXL3 quant choice, CPU-tier encoding | [quantization.md](quantization.md) |

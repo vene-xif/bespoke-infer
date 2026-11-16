@@ -55,6 +55,54 @@ the depth (L-012). A miss costs one PCIe copy (~25 GB/s).
 - **When it pays:** a cheap CPU format (≤ ~0.1 ms per expert, Strata's GGUF ~85 µs) and a cache too small to hold the
   hot set. **Pitfall:** L-101 claimed it was mandatory at 512k; wrong: KV paging was the fix (L-102).
 
+## Cache-aware routing (research)
+
+### CECAR (NeurIPS 2026 poster)
+- **Mechanism:** ML-based cache policy predicts expected reuse distance per expert. Routes tokens toward
+  experts likely to remain cacheable. Prioritizes experts with smaller predicted reuse distances.
+  Replaces Belady-style eviction (fundamentally bounded) with learned reuse-distance prediction.
+- **Results:** 12.5 tokens/s on Qwen3-30B-A3B with 16 GB VRAM, experts fetched from SSD. 4.5× speedup
+  over conventional MoE inference. Exceeds decode speed of baselines that keep entire model in DRAM.
+- **For Bespoke:** Directly addresses expert cache eviction on CHERRY (Sage 35B-A3B offloaded to SSD).
+  Candidate ledger already lists CECAR for expert cache track. Requires training reuse-distance predictor
+  on routing data.
+- **Caveats:** Poster (not full paper). Tested on Qwen3-30B-A3B (similar scale to Sage 35B-A3B). ML
+  model adds overhead per routing decision.
+- **Source:** NeurIPS 2026 poster 152287. No code released.
+
+### Prefetch-Steered Routing (PSR, arXiv 2610.34721)
+- **Mechanism:** Routing conditions on a deterministic logical cache. At most n experts predicted by
+  the next layer's router are inserted per layer/token. Physical copies affect only latency, not routing
+  decisions. Solves the timing-dependence problem: cache-aware routing + async prefetching makes outputs
+  depend on transfer timing, so harnesses that don't simulate timing no longer evaluate the deployed model.
+- **Results:** OLMoE-1B-7B: 2.2-2.3× faster than exact routing with LRU. Moonlight-16B-A3B: 1.9×.
+  Qwen3.6-35B-A3B: keeps advantage on likelihood benchmarks but not speed (copies cheap relative to
+  computation). Speculative decoding with block-level expert selection was 2.1-2.9× faster than any
+  autoregressive configuration.
+- **For Bespoke:** Batch-1 focused (matches our serving model). Tested on Qwen3.6-35B-A3B (same scale
+  as Sage 35B-A3B). Deterministic — no training needed. The speculative decoding + block-level expert
+  selection finding is relevant to the dflash/dspine future plan.
+- **Caveats:** Batch-1 only. Qwen3.6-35B-A3B speed advantage lost (copies cheap relative to compute).
+  Speculative decoding comparison used 64 prompts only.
+- **Source:** arXiv 2610.34721 (2026). Batch-1 offloading engine with CUDA graphs.
+
+### Cache-Aware Joint Router Adaptation (arXiv 2609.04895)
+- **Mechanism:** Model-side post-training of lightweight auxiliary routers (Temporal Router, Spatio Router)
+  jointly with the MoE backbone. Native Top-K routing preserved — auxiliary routers only control
+  residency. Temporal Router: post-access retention (no proactive transfers). Spatio-Temporal: adds
+  pre-access refinement (proactive loads).
+- **Results:** Temporal Router improves hit rate and reduces traffic. Full mode: +1.15-18.03 adjusted hit
+  rate points, -4.6-53.3% traffic on Qwen3. Joint post-training achieves substantially higher coverage
+  than auxiliary-only.
+- **For Bespoke:** Model-side approach — requires full-model post-training (expensive). Not worth it
+  unless Belady-style eviction + ExpertFlow RPP + CECAR all prove insufficient.
+- **Caveats:** "Results establish neither wall-clock speedup nor energy savings" (simulation only).
+  Requires full-model post-training. Only tested on Qwen3 and GPT-OSS. Cache capacity sensitivity
+  studied only on Qwen3/GSM8K.
+- **Source:** arXiv 2609.04895 (2026). Not adopted — cost too high for uncertain benefit.
+
+---
+
 ## GGUF bundle (UD-IQ3_XXS, from L-128)
 - **CPU expert tier on GGUF:** CONFIG (bundle: `BESPOKE_GQ_CPU=2` on 5 pinned workers `2,4,6,8,10`, Strata's layout).
   The i-quant CPU kernels make it viable where the EXL3 encoding was not (above).

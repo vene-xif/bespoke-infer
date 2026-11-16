@@ -7,6 +7,58 @@
 - **Pitfall:** a verify step that isn't graph-captured is launch-bound (L-008). Hybrid models (GDN recurrent state) need
   exact rollback: see model-layers.md (GDN commit).
 
+## Adaptive candidate length (SpecDec++)
+- **Mechanism (arXiv 2405.19715):** Augment the draft model with a trained acceptance prediction head. The head predicts
+  the conditional acceptance probability of each candidate token. Stop speculating when the cumulative rejection
+  probability exceeds a threshold. Theoretically grounded: formalizes candidate length selection as a Markov Decision
+  Process, proves optimal policy is a threshold policy.
+- **Training:** Weighted BCE (addresses class imbalance — most tokens accepted) + token mixing (randomly mix target
+  and draft tokens to increase sparse training signal). Head is a small linear projection on draft hidden states.
+- **Results:** 2.04x on Alpaca (7.2% over baseline SD), 2.26x on GSM8K (9.4%), 2.23x on HumanEval (11.1%).
+  Llama-2-chat 7B & 70B.
+- **Advantage over SV:** No companion model overhead. Prediction head is tiny. Works at all batch sizes (SV is best
+  at 32-80). Plug-and-play with any SD implementation.
+- **For Bespoke:** Could add prediction head to MTP draft. Training requires collecting accept/reject labels from
+  MTP speculation rounds. MTP acceptance dynamics may differ from standard SD (higher alignment), so head needs
+  MTP-specific training.
+- **Status:** CANDIDATE. Requires dflash/dspine separate draft model for full applicability, or adaptation to MTP.
+- **Source:** arXiv 2405.19715 (Huang et al., 2024, COLM 2025). Code: github.com/Kaffaljidhmah2/SpecDec_pp.
+
+## Adaptive generation threshold (AdaSD Gen-Only)
+- **Mechanism (arXiv 2512.11280):** Entropy-based adaptive stopping for candidate token generation. Stop generating
+  when the draft token's entropy exceeds a threshold. Threshold = mean entropy of previously rejected tokens.
+  Updates dynamically during inference. No training, no model changes, no hyperparameters.
+- **Key distinction:** Gen-Only variant keeps exact verification (lossless). Verify-Only variant relaxes
+  acceptance via JS distance (causes < 2% accuracy degradation — skip this part).
+- **Results:** Gen-Only achieves 17-42% speedup over Vanilla SD while maintaining accuracy. No training
+  needed. Works with off-the-shelf models.
+- **For Bespoke:** Zero-cost, lossless addition to MTP speculation. The entropy threshold adapts automatically.
+  Applies to MTP draft head (entropy of draft token distribution). No changes to verify logic.
+- **Status:** CANDIDATE. Zero-cost first step — try before SpecDec++ (which needs training).
+- **Source:** arXiv 2512.11280 (2025). No code released (Hugging Face implementation).
+- **Caveats:** MMLU shows limited speedup (short outputs). Qwen 2.5 can over-generate candidates. The
+  full AdaSD (with Verify-Only) trades accuracy for speed — skip Verify-Only for quality-critical serving.
+
+## Margin-based lossy verification (AdaptiveSpec)
+
+- **Mechanism (arXiv 2609.02897):** Two training-free adaptations to EAGLE-3 speculative decoding.
+  (1) Margin-based lossy verification: promote a mismatched draft token when the ratio of target's
+  probability on the drafted token to its top-1 probability exceeds threshold κ. No training, no
+  lookahead window, no trained module. (2) Dynamic draft tree shaping: adjust draft tree depth/width/
+  node count per step based on Draft Confidence Score (DCS = draft top-1 probability × rolling
+  acceptance rate). Genuinely contracts/expands compute.
+- **Results:** 17-56% speedup over EAGLE-3. 93-109% accuracy recovery. Dynamic-only (lossless):
+  +21.4% speedup, 100% accuracy. Combined: +38% average, 98% accuracy recovery.
+- **Advantage over AdaSD Verify-Only:** Simpler (one ratio, one threshold vs JS distance). Better
+  accuracy recovery (93-109% vs < 2% degradation). Training-free.
+- **For Bespoke:** The margin rule is transferable to MTP verification: promote a mismatched token
+  when target's probability on it is close to top-1. Training-free. The dynamic tree shaping
+  doesn't apply (MTP uses linear chains, not trees).
+- **Status:** CANDIDATE. Zero-cost first step alongside AdaSD Gen-Only.
+- **Source:** arXiv 2609.02897 (Urbán et al., 2026). Implemented on SGLang.
+- **Caveats:** EAGLE-3 specific (tree drafting). Margin threshold κ needs per-model tuning.
+  Training-free but not parameter-free (κ, d divisor).
+
 ## Draft window: how many drafts per round
 - **Per-draft confidence cut** (draft while the drafter's top probability ≥ p, up to k): ADOPTED, k = 4, p = 0.70
   (Strata's values; L-068).

@@ -357,6 +357,29 @@ per block, so it hides fully behind compute.
 V3 optimize the tower's speed at 1,024 and 2,048 tokens alike (attention grows with the square of the patch count).
 Video (`<|video_pad|>`, temporal patches > 1) is out of scope until asked for.
 
+## R · Research / viability checks (owner, 2026-11-16 — past main goals)
+
+- [ ] R1 **IndexCache cross-layer reuse on QSA** (research/viability, zero-cost first step). Flash Next has 12
+      full-attention layers with QSA indexers. IndexCache (arXiv 2603.12201) shows top-k selections are 70-100%
+      correlated across adjacent layers, so most indexer computations are redundant. Training-free greedy search:
+      start all-12-F, flip layers to S one at a time keeping the flip that minimizes LM loss, until ~3 F remain.
+      Cost: 66 forward passes, no weight updates, no training. Potential savings: eliminate 9 of 12 O(L²)
+      indexer passes. Run on VENE with a representative calibration set (long-context prompts, 32k-256k).
+      If loss-neutral, adopt the pattern. If not, try training-aware multi-layer distillation during the next
+      training run. KB: docs/kb/sparse-attention-gates.md (QFN-specific section). This composes with the
+      SeerAttention gate plan (fewer indexers to replace).
+
+- [ ] R2 **Expert prefetching via RPP** (research/viability). Train a 7.21 MB routing path predictor for Sage
+      35B-A3B that forecasts expert activations across all MoE layers before any MoE layer executes.
+      Based on ExpertFlow (arXiv 2410.17954, v2 Apr 2026). Data collection: 10,000 sequences at 256 tokens
+      (~3-6 hours GPU). RPP training: minutes to hours. 90%+ accuracy expected. Complements existing
+      expert cache (Belady-style eviction). KB: docs/kb/expert-prefetching.md.
+
+- [ ] R3 **AdaSD Gen-Only adaptive generation threshold** (research/viability, zero-cost). Entropy-based adaptive
+      stopping for MTP candidate generation. Threshold = mean entropy of previously rejected tokens. No training,
+      no model changes, no hyperparameters. Gen-Only variant keeps exact verification (lossless). 17-42% speedup
+      expected. Zero-cost first step — try before SpecDec++ (which needs training). KB: docs/kb/speculative-decoding.md.
+
 ## L · Low priority — no blockers, do when convenient (owner, 2026-11-16)
 
 Not on the parity path; CPU / disk work that may run between tracks, never during a benchmark (packing reads and
