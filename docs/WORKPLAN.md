@@ -34,6 +34,15 @@ every finished step (see HANDOFF §3).
       have. Gates: tools/serve_matrix.py (all 32 checks, on the GGUF bundle), a Pi session, unit tests in constrain.rs,
       no measurable speed cost (spec rows masked as today).
 
+## Execution order (owner, 2026-11-16)
+
+1. Q1 grammar-constrained `tool_choice: auto` (above).
+2. **Decode plan:** A0 fresh step map → A1 drafter (A1.1 matched-text test, then A1.2 / A1.3 as the result says) →
+   A5 dense Q6_K GEMVs (Strata's MMVQ in-engine, launches) → A6 routing. Details in track A below.
+3. **MTP parking during prefill** (Strata's "prompt room", moved into parity by the owner): B5 below — shares its
+   work with A1.3 (all 512 MTP experts resident in decode, their VRAM lent to prefill).
+4. Then the rest of A / B / C in their listed order; D only after parity + 10 %.
+
 ## M · Measurement
 
 - [x] Matched decode (sim/ds.sh vs sim/sds.sh, dec8k / dec32k) and prefill (sim/pfs.sh, pf8k / turn512 / pf32k).
@@ -105,6 +114,10 @@ mapping ~+130, host gaps ~170. Attention and experts at parity or better.
 - [ ] B2 HC, GDN prep, routing host time, pass-start mapping, per-chunk host gaps — each against Strata's source.
 - [ ] B3 N-gram reads: table on disk, drive at its IOPS limit (L-160) — overlap only (first-pass gather vs early layers).
 - [ ] B4 GGUF prefill pass-length dependence (L-152).
+- [ ] B5 **MTP parking during prefill** (owner's idea 2026-11-08; Strata does it — src/core/mtp.cpp experts_lend /
+      experts_reclaim, the prompt path's "room" slots are the MTP experts' bytes): release the MTP layer's experts
+      (and draft head) VRAM to the prefill expert pool during long prefills, restore in place before decode (graphs
+      keep their addresses); gate on pf8k / pf32k / turn512 and the first decode round's latency.
 
 ## C · Long context → parity → +10 % (alongside A / B)
 
@@ -124,9 +137,7 @@ mapping ~+130, host gaps ~170. Attention and experts at parity or better.
 - [ ] D2 **KVarN as a candidate layout in D1's search** (arXiv 2606.03458: Hadamard rotation + dual-axis variance
       normalization, 2-4 bits; JunkInfer's KVarN-6 KL 0.00136). Slower per cell but smaller; per-layer KVarN inside an
       autoquant search is, as far as we know, new (research roundup 2026-11-07).
-- [ ] D3 **Park the MTP head during prefill** (owner's tip 2026-11-08, archive 2.9): release the MTP layer / draft head
-      VRAM to the prefill expert pool during long prefills, restore before decode; gate on pf8k / pf32k / turn512 and
-      the first decode round's latency.
+- (D3 MTP parking moved into parity work as B5 — owner, 2026-11-16: it is a Strata mechanism.)
 
 ## Parked (not on this plan)
 
