@@ -1871,3 +1871,20 @@ Entry template:
   native filesystem.
 - Process note: a queued gate's done-marker was never written (a shell syntax error in a skipped step) and the GPU
   queue idled ~3 h; later chains print their marker unconditionally.
+
+## Decode gap map and next step · 2026-11-16 night
+- Where decode is still slower (nsys dec8k, ms per round, ours vs Strata; our rounds verify more rows, 2.49 vs 2.20
+  tokens): expert GEMVs 7.0 vs 3.4 (biggest; same unique-expert count per layer-round ~22-24 on the GPU in both, so
+  ~2x per expert); staging copy kernels 8.5 vs 4.7 (mostly overlapped); CPU-tier waits 3.5 vs 2.9; GPU idle 4.9 vs 3.3;
+  routing 0.87 vs 0.25; attention 1.6 vs 1.1; draft head 0.34 vs ~0. Dense + HC GEMVs together: ours faster (8.6 vs 13.2).
+- Round timeline (ours): verify graph 17-33 ms (1,772-1,942 kernels), candidates top-k 0.4 ms, then per draft step an
+  MTP graph of 70 kernels (0.7-0.9 ms) with 0.1-0.2 ms host gaps; a 0.5-2.4 ms gap inside / before the verify graph
+  (no memcpy behind it; graph launch latency of ~1,900 nodes: BESPOKE_HOST_TIME launch 0.2-1.35 ms).
+- Tried for the expert kernels: register cap (1/2-row variants, +0.6 %, on), IQ3_XXS tables from global memory
+  (Strata's default; neutral, opt-in BESPOKE_GQ_IQ3_GLOBAL=1). ncu (1-row): 52 regs, 2 blocks/SM, 1.22 waves, 21-53 %
+  of DRAM bandwidth. VENE drifts between runs (kswapd / kcompactd active under the 60 GB pin): only compare arms of one
+  interleaved run.
+- Next (the biggest decode lever): port Strata's own expert kernels (iq_kernels.cu native_gu_swiglu_kernel +
+  native_down_multi_kernel with q8_1 activations, Fmt / Split<22 IQ2_S, 18 IQ3_XXS>, row_dot2_80_sub16, stage_iq_grid)
+  as alternative kernels behind a toggle, compare on identical inputs (isolation + sim/dbench.sh); use theirs if faster.
+  Then: verify-graph launch latency (split the graph), routing in one launch, draft steps chained on the device.

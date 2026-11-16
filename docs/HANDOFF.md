@@ -121,6 +121,9 @@ different agent, Bespoke-Harness is out of scope, the web UI comes after the cor
 | peak VRAM | ~24.2 GB | 23.4 GB | |
 
 Decode gap = per-round cost (staging, experts, routing, dense; see WORKLOG S5); the drafter is better than Strata's.
+**2026-11-16 night:** decode work in progress — see WORKLOG "Decode gap map and next step": the expert GEMVs are ~2x
+slower per expert than Strata's (next: port its native_gu_swiglu / native_down_multi and compare); benchmark decode
+changes with `sim/dbench.sh` (deterministic greedy gpu-spec-eval, arms interleaved; served A/Bs are ±1 ms noisy).
 The older numbers below predate Q1–Q3 and the S pass.
 
 - Main model: unsloth UD-IQ3_XXS GGUF in our core (Phase G). Bundle: CPU tier cap 2 on 5 pinned workers (2,4,6,8,10),
