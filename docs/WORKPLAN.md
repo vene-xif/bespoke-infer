@@ -312,8 +312,10 @@ per block, so it hides fully behind compute.
       (cold and repeat), VRAM held idle and during the encode, decode t/s after an image, text-only pf / ds unchanged
       (matched scripts), at 1,024 and 2,048 image tokens. LOG entries, HANDOFF §5, STATUS.
 
-**Open, decide during the work:** the default token cap (1,024 as Strata, or 2,048 as HyperQwen — V9 measures both);
-video (`<|video_pad|>`, temporal patches > 1) is out of scope until asked for.
+**Decided (owner, 2026-11-16):** the merged design above; image-token cap **default 1,024, configurable**
+(`BESPOKE_VISION_MAX_TOKENS`). Encode speed is a priority — caps above 1,024 were slow in the owner's experience, so V2 /
+V3 optimize the tower's speed at 1,024 and 2,048 tokens alike (attention grows with the square of the patch count).
+Video (`<|video_pad|>`, temporal patches > 1) is out of scope until asked for.
 
 ## Parked (not on this plan)
 
