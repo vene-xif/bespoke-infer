@@ -576,3 +576,21 @@ next step is rocprof/RGP on the 21.5k workload for the real timeline.
 Ranked plan: (1) rocprof timeline -> locate the 31 s; (2) p_attn K prefetch +
 CH=128; (3) GEMM 8x8 retile (1.98x measured, unapplied); (4) decode profile +
 fix to ~110 t/s; (5) layer-major expert scheduling, paged KV, sparse for 262k.
+L-020 addendum  size-matched llama.cpp baseline inverts the parity picture
+
+Downloaded na0x2c6/Sage-A1.5-GGUF IQ4_XS-exps (18.0 GB, same base model as our
+19.0 GB EXL3 4.0bpw) and ran llama-bench on CHERRY: pp512 258.9 t/s, pp4096
+254.1 t/s, tg128 46.7 t/s. The 12 GB Q4_K_M baseline (1973/1853/110) was an
+artifact: that quant fits the 15.35 GiB VRAM entirely, while an 18-19 GB model
+spills ~2.7 GB and streams non-resident weights over PCIe, collapsing llama.cpp
+prefill 7.7x and decode 2.4x.
+
+At matched size our engine is ahead on every axis: prefill 4.1x at short ctx
+(1049 vs 259), 1.4x at 21.5k tokens (366 vs ~254), decode 1.18x (55.0 vs 46.7).
+Caveat: llama.cpp IQ dequant is heavier than its Q4_K path, so part of the tg
+gap is quant type, not size; the pp collapse is size-driven.
+
+Revised goal: not llama.cpp parity - the engine is already past it at matched
+bytes. The target is the long-context collapse: 1049 -> 158 t/s from 7k to 43k
+tokens. L-020 phase plan unchanged: rocprof timeline for the unexplained 31 s,
+then p_attn prefetch/CH=128, GEMM retile, decode, layer-major, paged KV, sparse.
