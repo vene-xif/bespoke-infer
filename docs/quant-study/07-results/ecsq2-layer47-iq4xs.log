@@ -1,0 +1,19 @@
+layer 47: experts [np.int64(242), np.int64(70), np.int64(27), np.int64(264), np.int64(485), np.int64(233), np.int64(299), np.int64(49), np.int64(479), np.int64(137), np.int64(205), np.int64(451), np.int64(467), np.int64(55), np.int64(203), np.int64(217)]
+
+gate: unsloth IQ4_XS 4.2500 bpw — weighted error 0.00564 (plain 0.00694)
+  ecsq + Huffman, variable groups (+ ~0.1 index)        3.000 bpw  weighted 0.02473  +338.3 % vs unsloth
+  ecsq, fixed 3.000-bit groups (rate-controlled)        3.000 bpw  weighted 0.02708  +379.9 % vs unsloth
+  ecsq + Huffman, variable groups (+ ~0.1 index)        4.250 bpw  weighted 0.00423   -25.0 % vs unsloth
+  ecsq, fixed 4.250-bit groups (rate-controlled)        4.250 bpw  weighted 0.00463   -17.9 % vs unsloth
+
+up: unsloth IQ4_XS 4.2500 bpw — weighted error 0.00551 (plain 0.00671)
+  ecsq + Huffman, variable groups (+ ~0.1 index)        3.000 bpw  weighted 0.02490  +351.9 % vs unsloth
+  ecsq, fixed 3.000-bit groups (rate-controlled)        3.000 bpw  weighted 0.02741  +397.4 % vs unsloth
+  ecsq + Huffman, variable groups (+ ~0.1 index)        4.250 bpw  weighted 0.00426   -22.6 % vs unsloth
+  ecsq, fixed 4.250-bit groups (rate-controlled)        4.250 bpw  weighted 0.00468   -15.0 % vs unsloth
+
+down: unsloth IQ4_NL 4.5000 bpw — weighted error 0.00472 (plain 0.00685)
+  ecsq + Huffman, variable groups (+ ~0.1 index)        3.000 bpw  weighted 0.02866  +506.8 % vs unsloth
+  ecsq, fixed 3.000-bit groups (rate-controlled)        3.000 bpw  weighted 0.03133  +563.4 % vs unsloth
+  ecsq + Huffman, variable groups (+ ~0.1 index)        4.500 bpw  weighted 0.00339   -28.2 % vs unsloth
+  ecsq, fixed 4.500-bit groups (rate-controlled)        4.500 bpw  weighted 0.00368   -22.1 % vs unsloth

@@ -54,3 +54,31 @@ KL of a substituted model: ecsq-quantized experts (dequantized back to BF16) in 
 `python3 bespoke-infer/tools/ecsq_test.py LAYER 16 [path/to/gguf_tables.cuh]` on VENE (reads the BF16 checkpoint,
 the UD-IQ3_XXS GGUF and `/mnt/barbara/bespoke/stats/calib-v0`; ~5 min per layer on the CPU). Logs in
 [07-results/](07-results/).
+
+## Follow-up (same day): trellis, fixed-size groups, IQ4_XS
+
+`tools/ecsq_test2.py`; EXL3 weights reconstructed with `bespoke exl3 dump` from our EXL3 3.18 checkpoint (its
+experts are 3.0 bpw + F16 row / column scales = 3.03). Weighted error relative to unsloth's encoding of the same
+16 experts:
+
+| Matrix (unsloth format) | EXL3 trellis 3.03 bpw | ecsq variable groups, same bpw | ecsq **fixed-size groups** (rate-controlled), same bpw |
+|---|---|---|---|
+| L30 gate (IQ3_XXS 3.06) | **−36.7 %** | −28.0 % (at 3.00: −22.3 %) | −21.1 % (at 3.00: −14.9 %) |
+| L30 up (IQ3_XXS 3.06) | **−36.4 %** | −27.8 % (at 3.00: −22.1 %) | −20.8 % (at 3.00: −14.6 %) |
+| L30 down (IQ4_NL 4.5) | (3.03 bpw: +233 %) | −44.8 % | −40.1 % |
+| L47 gate (**IQ4_XS** 4.25) | — | −25.0 % | −17.9 % |
+| L47 up (IQ4_XS 4.25) | — | −22.6 % | −15.0 % |
+| L47 down (IQ4_NL 4.5) | — | −28.2 % | −22.1 % |
+
+- **Trellis wins at 3 bits:** EXL3's fixed-rate trellis code beats both entropy-coded variants by a wide margin, and
+  it is the GPU-friendly route (fixed rate, decoded in our own kernels since the EXL3 era).
+- **Fixed-size groups keep about two thirds of the entropy-coding gain:** every 256-weight group gets the same bit
+  budget and the encoder picks the group's step to fit — fixed addresses, no offset index, groups decode
+  independently.
+- **The IQ4_NL gain is partly IQ4_NL's 0.5-bpw scales:** against IQ4_XS (same codebook, cheaper scales) the gain is
+  −23 to −25 %, about the same ~0.2 bits as at 2.5–3 bits; against IQ4_NL it varies by layer (−28 % at L47, −45 % at
+  L30).
+- **Allocation is a separate lever:** our EXL3 3.18 experts beat IQ3_XXS per weight, yet the UD-IQ3_XXS bundle had
+  the better model KL (0.131 vs 0.166) — UD gives the down projections 4.5 bpw (3 bits there is 3–5× the error) and
+  other tensors more bits. A better coder *with* UD's allocation is the combination to test (KL), not "everything at
+  4.5 bpw" (larger than the bundle).

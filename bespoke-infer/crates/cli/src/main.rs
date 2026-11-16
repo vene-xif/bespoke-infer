@@ -199,6 +199,16 @@ enum Exl3 {
         #[arg(long)]
         tensor: String,
     },
+    /// Reconstruct EXL3 linears to f32 (`[in, out]` row-major each, concatenated) for offline error studies.
+    Dump {
+        #[arg(long)]
+        model: PathBuf,
+        /// Comma-separated tensor prefixes.
+        #[arg(long)]
+        tensors: String,
+        #[arg(long)]
+        out: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -226,6 +236,7 @@ enum Eval {
 fn main() -> Result<()> {
     match Cli::parse().cmd {
         Cmd::Exl3 { what: Exl3::Compare { a, b, tensor } } => exl3_compare(a, b, tensor),
+        Cmd::Exl3 { what: Exl3::Dump { model, tensors, out } } => exl3_dump(model, tensors, out),
         #[cfg(feature = "vulkan")]
         Cmd::VkServe { model, addr, name, ctx, max_tokens, thinking, device, expert_vram_gb, expert_counts, stages } => {
             vk_serve(model, addr, name, ctx, max_tokens, thinking, device, expert_vram_gb, expert_counts, stages)
@@ -413,6 +424,21 @@ fn eval_kl(
     );
     if let Some(path) = output {
         std::fs::write(path, serde_json::to_string_pretty(&report)? + "\n")?;
+    }
+    Ok(())
+}
+
+fn exl3_dump(model: PathBuf, tensors: String, out: PathBuf) -> Result<()> {
+    use std::io::Write;
+    let ck = bespoke_model::Checkpoint::open(&model)?;
+    let mut f = std::io::BufWriter::new(std::fs::File::create(&out)?);
+    for t in tensors.split(',') {
+        let l = ck.exl3(t)?;
+        let w = l.weight();
+        eprintln!("{t}: [{} x {}] K={}", l.in_features, l.out_features, l.bits.as_f32());
+        for x in w {
+            f.write_all(&x.to_le_bytes())?;
+        }
     }
     Ok(())
 }
