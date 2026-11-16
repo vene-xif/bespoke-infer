@@ -46,6 +46,7 @@ struct Pipes {
     p_attn: Pipe,
     p_attn_qt: Pipe,
     p_combine: Pipe,
+    p_build: Pipe,
     embed: Pipe,
     copy: Pipe,
 }
@@ -235,6 +236,7 @@ struct PrefillBufs {
     down: Slice,
     rows: Slice,
     wts: Slice,
+    combined_counts: Slice,
     maps: Slice,
     works: Slice,
 }
@@ -348,6 +350,7 @@ impl<'a> SageEngine<'a> {
             p_attn: p("p_attn", "p_attn", 64)?,
             p_attn_qt: p("p_attn_qt", "p_attn_qt", 68)?,
             p_combine: p("p_combine", "p_combine", 48)?,
+            p_build: p("p_build", "p_build", 64)?,
             embed: p("embed", "embed", 32)?,
             copy: p("copy", "copy", 24)?,
         };
@@ -1421,6 +1424,7 @@ impl<'a> SageEngine<'a> {
             down: f(d, slots * hid)?,
             rows: f(d, slots)?,
             wts: f(d, slots)?,
+            combined_counts: f(d, 2 * (c.num_experts + 1))?,
             maps: d.alloc(v, 64 * u.max(64) * 16)?,
             works: d.alloc(v, (3 * slots / 8 + 4 * (c.num_experts + 1) + 16 * u / 32 + 64) * 16)?,
         };
@@ -1665,9 +1669,16 @@ impl<'a> SageEngine<'a> {
                 // writes idx and wts per token. The host only groups rows by expert, exactly as before, so the
                 // MoE GEMM descriptors are unchanged. This replaces a 44 MB per-layer readback - 1.77 GB per
                 // 43k-token pass, ~145 s at the measured 12.4 GB/s GTT rate - with 3.1 MB per layer.
+                pf.combined_counts.write(0, &vec![0i32; 2 * (ne + 1)]);
                 self.rec.dispatch(&self.vk, &self.pipes.route, &Push::new()
-                    .ptr(pf.rlog.addr).ptr(tmpl).ptr(self.gu_desc.addr).ptr(self.dn_desc.addr)
+                    .ptr(pf.rlog.addr).ptr(tmpl).ptr(self.gu_desc.addr).ptr(pf.combined_counts.addr)
                     .ptr(pf.wts.addr).ptr(pf.rows.addr).i(ne as i32).i(k as i32).i(0), (t_n as u32, 1, 1));
+                // Submit route.comp, read back counts + ids.
+                self.rec.run(&self.vk)?;
+                self.rec.begin(&self.vk)?;
+                let orig_counts: Vec<i32> = pf.combined_counts.read(0, ne + 1);
+                let (v, pp, rec) = (&self.vk, &self.pipes, &mut self.rec);
+                rec.tag = if rec.profiling() { Some("p_moe") } else { None };
                 // Submit before the readback: Slice::read does not flush the recorder, and route.comp was just
                 // recorded into the current command buffer. Without this the host reads the buffer's previous
                 // contents - all zeros on the first pass - and routes every token to no expert at all.
