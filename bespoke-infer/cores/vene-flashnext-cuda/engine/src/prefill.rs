@@ -1322,25 +1322,36 @@ impl<'a> Engine<'a> {
         let ratio = c.indexer_compress_ratio;
         let hz0 = std::time::Instant::now();
         let mut t_emb = std::time::Duration::ZERO;
+        // Strata's PLE flag (BESPOKE_PLE_FLAG=0: off): with graphs, the n-gram rows are read after the launch while the
+        // graph runs the layers before the PLE layer (ple_wait holds it there); otherwise first, as before.
+        let graphs_pre = self.prof.is_none() && std::env::var("BESPOKE_GRAPH").as_deref() != Ok("0")
+            && (p0 + 1 <= c.indexer_budget) == (p0 + t <= c.indexer_budget);
+        let defer = graphs_pre && !c.ple_layer_ids.is_empty() && std::env::var("BESPOKE_PLE_FLAG").as_deref() != Ok("0");
+        self.ple_defer = defer;
+        if defer {
+            self.ple_ctr = self.ple_ctr.wrapping_add(1);
+        }
         // Every row's n-gram rows in one parallel batch (D.S W1.1: sequential reads were ~1.1 ms per verify).
         let tn = std::time::Instant::now();
         let all_ids: Vec<u64> = ngram_ids.iter().flatten().copied().collect();
-        let mut ng_rows = self.ngram.rows(&all_ids)?.into_iter();
-        let t_ng = tn.elapsed();
+        let mut ng_rows = if defer { vec![].into_iter() } else { self.ngram.rows(&all_ids)?.into_iter() };
+        let mut t_ng = tn.elapsed();
         for (r, &tok) in tokens.iter().enumerate() {
             let ta = std::time::Instant::now();
             let emb = if self.emb_tab == 0 { self.ck.row_f32(&format!("{P}.embed_tokens.weight"), tok as usize)? } else { vec![] };
             let tb = std::time::Instant::now();
             let mut ng = Vec::with_capacity(c.ple_embed_dim);
-            for _ in &ngram_ids[r] {
-                ng.extend(ng_rows.next().unwrap());
+            if !defer {
+                for _ in &ngram_ids[r] {
+                    ng.extend(ng_rows.next().unwrap());
+                }
             }
             t_emb += tb - ta;
             let n_vis = p0 + r + 1;
             let dense = n_vis <= c.indexer_budget;
             let nb = n_vis / ratio;
             let n_sel = if dense { n_vis } else { c.indexer_budget + (n_vis - nb * ratio) };
-            let prm = [(p0 + r) as i32, n_vis as i32, n_sel as i32, nb as i32, n_sel.div_ceil(64) as i32, 0, 0, tok as i32];
+            let prm = [(p0 + r) as i32, n_vis as i32, n_sel as i32, nb as i32, n_sel.div_ceil(64) as i32, if r == 0 { self.ple_ctr } else { 0 }, 0, tok as i32];
             unsafe {
                 if self.emb_tab == 0 {
                     for st in 0..hc {
@@ -1369,6 +1380,31 @@ impl<'a> Engine<'a> {
                 self.graphs_m.insert(key, g.ok_or_else(|| anyhow!("empty graph"))?);
             }
             self.graphs_m[&key].launch()?;
+            if defer {
+                // the rows while the graph runs, then the flag (after the rows are visible: release ordering)
+                let tn = std::time::Instant::now();
+                let rows = match self.ngram.rows(&all_ids) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        // never leave the graph spinning: raise the flag, then fail
+                        unsafe { std::ptr::write_volatile(self.ple_flag, self.ple_ctr) };
+                        let _ = s.synchronize();
+                        return Err(e);
+                    }
+                };
+                let mut it = rows.into_iter();
+                for r in 0..t {
+                    let mut ng = Vec::with_capacity(c.ple_embed_dim);
+                    for _ in &ngram_ids[r] {
+                        ng.extend(it.next().unwrap());
+                    }
+                    unsafe { std::ptr::copy_nonoverlapping(ng.as_ptr(), self.ng_m_host.add(r * c.ple_embed_dim), ng.len()) };
+                }
+                std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                unsafe { std::ptr::write_volatile(self.ple_flag, self.ple_ctr) };
+                std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                t_ng = tn.elapsed();
+            }
         } else {
             self.step_body_multi(t, p0)?;
         }
@@ -1595,7 +1631,9 @@ impl<'a> Engine<'a> {
         };
         cp(self.prm_m_dev.device_ptr(&s).0, self.prm_m_host as *const _, 8 * 8 * 4)?;
         self.emb_stage_into(&s, self.prm_m_dev.device_ptr(&s).0, self.emb_m_dev.device_ptr(&s).0, self.emb_m_host, t, c.hc_count)?;
-        cp(self.ng_m_dev.device_ptr(&s).0, self.ng_m_host as *const _, t * c.ple_embed_dim * 4)?;
+        if !self.ple_defer {
+            cp(self.ng_m_dev.device_ptr(&s).0, self.ng_m_host as *const _, t * c.ple_embed_dim * 4)?;
+        }
         s.memset_zeros(&mut self.stage_ctr)?;
         // Recurrent state before this step (for speculation rollback; not needed with D.S.W11 G1's commit).
         let commit = Self::gdn_commit_on();
@@ -1618,6 +1656,14 @@ impl<'a> Engine<'a> {
         self.mark("m_setup")?;
         for l in 0..crate::flashnext::debug_layers(c.num_hidden_layers) {
             if c.ple_layer_ids.contains(&(l + 1)) {
+                if self.ple_defer {
+                    // Strata's PLE flag: wait here (not before the embedding) for the host's n-gram rows, then copy them
+                    let (fl, pb) = (self.ple_flag_dev, prm_base);
+                    let mut b = s.launch_builder(&self.k.ple_wait);
+                    b.arg(&fl).arg(&pb);
+                    unsafe { b.launch(cudarc::driver::LaunchConfig { grid_dim: (1, 1, 1), block_dim: (1, 1, 1), shared_mem_bytes: 0 })? };
+                    cp(self.ng_m_dev.device_ptr(&s).0, self.ng_m_host as *const _, t * c.ple_embed_dim * 4)?;
+                }
                 if !commit {
                     let mut ph = self.spec_ple_hs.take().unwrap();
                     s.memcpy_dtod(&hs, &mut ph.slice_mut(0..t * row))?;

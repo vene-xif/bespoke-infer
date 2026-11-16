@@ -947,7 +947,7 @@ fn desc_bytes(ds: &[Desc]) -> Vec<u8> {
     v
 }
 
-struct Kernels {
+pub(crate) struct Kernels {
     gemv_rows: CudaFunction,
     gemv_q4: CudaFunction,
     exl3_gemv: CudaFunction,
@@ -957,6 +957,7 @@ struct Kernels {
     hc_inject_norm: CudaFunction,
     pub(crate) add_bcast: CudaFunction,
     hc_down_inj: CudaFunction,
+    pub(crate) ple_wait: CudaFunction,
     hc_up_mix: CudaFunction,
     pub(crate) hc_down_inj_rows: CudaFunction,
     pub(crate) hc_up_mix_rows: CudaFunction,
@@ -1532,6 +1533,11 @@ pub struct Engine<'a> {
     pub(crate) emb_m_host: *mut f32,
     pub(crate) ng_m_host: *mut f32,
     pub(crate) prm_m_host: *mut i32,
+    /// Strata's PLE flag (BESPOKE_PLE_FLAG, default on with graphs): mapped host flag, its device address, the round number.
+    pub(crate) ple_flag: *mut i32,
+    pub(crate) ple_flag_dev: u64,
+    pub(crate) ple_ctr: i32,
+    pub(crate) ple_defer: bool,
     pub(crate) emb_m_dev: CudaSlice<f32>,
     pub(crate) ng_m_dev: CudaSlice<f32>,
     pub(crate) prm_m_dev: CudaSlice<i32>,
@@ -2431,6 +2437,7 @@ impl<'a> Engine<'a> {
             hc_inject_norm: f("hc_inject_norm")?,
             add_bcast: f("add_bcast_streams")?,
             hc_down_inj: f("hc_down_inj")?,
+            ple_wait: f("ple_wait")?,
             hc_up_mix: f("hc_up_mix")?,
             hc_down_inj_rows: f("hc_down_inj_rows")?,
             hc_up_mix_rows: f("hc_up_mix_rows")?,
@@ -2948,6 +2955,16 @@ impl<'a> Engine<'a> {
         let emb_m_host = pin(8 * cfg.hc_count * cfg.hidden_size * 4)? as *mut f32;
         let ng_m_host = pin(8 * cfg.ple_embed_dim.max(1) * 4)? as *mut f32;
         let prm_m_host = pin(8 * 8 * 4)? as *mut i32;
+        let (ple_flag, ple_flag_dev) = {
+            let mut p: *mut std::ffi::c_void = std::ptr::null_mut();
+            let r = unsafe { cudarc::driver::sys::cuMemHostAlloc(&mut p, 64, cudarc::driver::sys::CU_MEMHOSTALLOC_DEVICEMAP | cudarc::driver::sys::CU_MEMHOSTALLOC_PORTABLE) };
+            ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "PLE flag: {r:?}");
+            unsafe { std::ptr::write_volatile(p as *mut i32, 0) };
+            let mut d: cudarc::driver::sys::CUdeviceptr = 0;
+            let r = unsafe { cudarc::driver::sys::cuMemHostGetDevicePointer_v2(&mut d, p, 0) };
+            ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "PLE flag device pointer: {r:?}");
+            (p as *mut i32, d)
+        };
         let emb_m_dev = s.alloc_zeros::<f32>(8 * cfg.hc_count * cfg.hidden_size)?;
         let ng_m_dev = s.alloc_zeros::<f32>(8 * cfg.ple_embed_dim.max(1))?;
         let prm_m_dev = s.alloc_zeros::<i32>(8 * 8)?;
@@ -2984,6 +3001,10 @@ impl<'a> Engine<'a> {
             emb_m_host,
             ng_m_host,
             prm_m_host,
+            ple_flag,
+            ple_flag_dev,
+            ple_ctr: 0,
+            ple_defer: false,
             emb_m_dev,
             ng_m_dev,
             prm_m_dev,

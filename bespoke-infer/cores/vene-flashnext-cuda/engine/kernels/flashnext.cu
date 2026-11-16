@@ -1239,6 +1239,16 @@ __device__ __forceinline__ void unpack8(uint4 v, int wtype, float* o)
 // y[out] = W[out, in] · x, 16-byte vector loads (in % 8 == 0). rows_per_block warps-per-row layout:
 // block_rows > 0: each warp owns one row (blockDim/32 rows per block); block_rows == 0: a whole block per row
 // (long rows, few of them). Fixed-order reductions.
+// Strata's PLE flag (verify.cpp: the window graph's one host wait): the verify graph runs the embedding and the layers
+// before the PLE layer while the host reads the rows' n-gram entries; this one-thread kernel holds the stream until the
+// host has written them and raised the mapped flag to this round's number (prm[5] of row 0).
+extern "C" __global__ void ple_wait(const volatile int* __restrict__ flag, const int* __restrict__ prm)
+{
+    const int want = prm[5];
+    while (*flag - want < 0) __nanosleep(256);
+    __threadfence_system();
+}
+
 // Token embeddings on the device (D.S.W0b): row prm[8 r + 7] (the token id) of the pinned, device-mapped embedding
 // table (bf16 or f16), converted exactly to f32 and written hc times: out[(r * hc + st) * h + i]. grid (rows), 256 thr.
 extern "C" __global__ void emb_gather(const unsigned short* __restrict__ table, int bf16, const int* __restrict__ prm,
