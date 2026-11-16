@@ -92,6 +92,37 @@ lookup-table variant; reported on par with scalar codes — as recalled, not re-
   inputs), scalar mul1 vs the 2-weight hash vs a 2-weight 512-entry LUT, at 2, 2.5, 3 bpw: error vs rate. Then a GPU
   GEMV prototype for the op count, then an AVX-VNNI CPU kernel.
 
+## MACaQ (huawei-csl/MACaQ, arXiv 2611.10649 — read 2026-11-16, owner's pointer)
+
+Apache-2.0. Two separable pieces: (1) an **activation basis change** — per-channel scales + block-Hadamard (block 64)
+applied to activations at runtime, the inverse folded into the weights, every linear independent (needs its own
+runtime; their llama.cpp fork); (2) **flip-refinement** — Hessian-aware coordinate descent that moves single codes to
+an *adjacent* representable value (a neighbouring level, a sign flip, a neighbouring grid point; for IQ3_XXS a
+parity-coupled pair of sign flips) when `tr(E H Eᵀ)` drops, block scales and formats unchanged. **MACaQ-R** is (2)
+alone on an existing GGUF: standard llama.cpp reads the result. Reported: Qwen3.6-35B-A3B unsloth UD-Q4_K_XL KL
+0.01573 → 0.01337 (−15 %) at the same 22.36 GB. Their Flash-Next recipe (full MACaQ) is uniform IQ4_XS ≈ 125 GB with
+unsloth's UD-IQ4_XS GGUF as the calibration teacher.
+
+**GGUF path — the cheapest quality win we know of:** flip-refine our own UD-IQ3_XXS bundle in place. Same formats,
+same block scales, same basis → **our GGUF core reads it with no engine change**; only the codes improve. Coverage
+from MACaQ's codec library (`llamacpp/refine/gguf_codecs.py`): IQ3_XXS (grid + parity-coupled signs,
+`block_refine.py`), IQ4_NL / IQ4_XS (product VQ, `product_refine.py`), Q6_K (dense tensors, embed / head) — **not
+IQ2_S** (gate / up of ~half the layers; the library has IQ2_XXS / IQ2_XS only) and not the type-42 down projections of
+layers 8 / 10 / 13. The released MACaQ-R command enables only Q4_K / Q5_K / Q6_K, so the IQ refiners need wiring (or
+our own port, Apache-2.0 with attribution). Needs per-layer Hessians from calibration (BF16 checkpoint on VENE + a
+teacher for the activations) and the 21-case KL gate. Composes with WORKPLAN Q2 / Q3 (router / HC exactness).
+- Full MACaQ on GGUF (activation transforms) would need a runtime transform per linear in our core (we have
+  Hadamard kernels from the EXL3 era) and a re-quantization — larger change, unclear win over refinement alone.
+
+**EXL3 path:** (1) the basis change adds little — EXL3 already rotates both sides (input / output sign flips +
+Hadamard, input-channel scales); (2) flip-refinement does not transfer directly: a trellis code's bits are coupled
+(changing one weight's bits changes the states of the following weights). The analogue would be a post-LDLQ
+**block coordinate descent over tiles** — re-run each tile's Viterbi against a target corrected by the *final* errors
+of all other tiles (LDLQ only feeds back errors of rows already done, in one direction), iterated; EXL3 today
+polishes only the scales afterwards (`refit_scales`). Speculative; measurable with the same offline Viterbi as the
+vector-trellis test.
+- Not relevant here: MACaQ's MXFP4 W4A4 mode (4-bit activations; no FP4 tensor cores on the 3090).
+
 ## First experiments (when the track starts)
 
 1. **Allocation readout:** the exact per-tensor formats / bpw of UD-IQ3_XXS (tools/gguf_inventory.py does it).
