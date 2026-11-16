@@ -541,6 +541,105 @@ pub fn forward(pool: &SpinPool, jobs: &[Job], x: &[f32], h: usize, inter: usize,
     let nu = inter / GU_UNIT;
     let n_gu = jobs.len() * nu;
     let pf = pf_rows();
+    if pipe() {
+        // One pool pass, no barrier between gate / up and down (BESPOKE_CPU_PIPE, default on): tasks are dealt from one
+        // counter in the order gu(0), gu(1), dn(0), gu(2), dn(1) … dn(last), so a job's down rows (DRAM-bound) run
+        // beside the next job's gate / up rows (compute-bound) instead of after all of them. The participant that
+        // finishes a job's last gate / up unit quantizes its h rows once; that job's down tasks wait for it. No deadlock:
+        // every gu task of job j is dealt before any dn task of j, and gu tasks never wait.
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let (gc, dc) = pipe_chunks();
+        let nj = jobs.len();
+        let (gt, dt) = (nu.div_ceil(gc), h.div_ceil(dc));
+        let mut tasks: Vec<(bool, u32, u32)> = Vec::with_capacity(nj * (gt + dt));
+        tasks.extend((0..gt).map(|c| (false, 0u32, c as u32)));
+        for j in 0..nj {
+            if j + 1 < nj {
+                tasks.extend((0..gt).map(|c| (false, j as u32 + 1, c as u32)));
+            }
+            tasks.extend((0..dt).map(|c| (true, j as u32, c as u32)));
+        }
+        let done: Vec<AtomicUsize> = (0..nj).map(|_| AtomicUsize::new(0)).collect();
+        let ready: Vec<AtomicBool> = (0..nj).map(|_| AtomicBool::new(false)).collect();
+        let mut hq = vec![0i8; nh * inter];
+        let mut hd = vec![0f32; nh * inter / qd];
+        let mut hs = vec![0i32; nh * inter / 32];
+        let hr: Vec<XRow> = (0..nh)
+            .map(|c| unsafe { XRow { q: hq.as_ptr().add(c * inter), d: hd.as_ptr().add(c * inter / qd), s: hs.as_ptr().add(c * inter / 32) } })
+            .collect();
+        let (hqp, hdp, hsp) = (Raw(hq.as_mut_ptr()), Raw(hd.as_mut_ptr()), Raw(hs.as_mut_ptr()));
+        let op = Raw(out);
+        let ctr = AtomicUsize::new(0);
+        pool.run(&|_, _| {
+            let (hp, op, hqp, hdp, hsp) = (&hp, &op, &hqp, &hdp, &hsp);
+            loop {
+                let ti = ctr.fetch_add(1, Ordering::Relaxed);
+                let Some(&(dn, j, c)) = tasks.get(ti) else { break };
+                let (j, c) = (j as usize, c as usize);
+                let job = &jobs[j];
+                let (k, s0, e) = (job.rows.len(), starts[j], &job.e);
+                if !dn {
+                    let (u0, u1) = (c * gc, ((c + 1) * gc).min(nu));
+                    let xs = &xr[s0..s0 + k];
+                    for n in u0 * GU_UNIT..u1 * GU_UNIT {
+                        let (mut g, mut u) = ([0f32; 8], [0f32; 8]);
+                        unsafe {
+                            dot_rows(e.ty_gu, e.base.add(n * e.gu_rb), h, xs, &mut g[..k]);
+                            dot_rows(e.ty_gu, e.base.add(e.gate_bytes + n * e.gu_rb), h, xs, &mut u[..k]);
+                            for r in 0..k {
+                                *hp.0.add((s0 + r) * inter + n) = g[r] / (1.0 + (-g[r]).exp()) * u[r];
+                            }
+                        }
+                    }
+                    if done[j].fetch_add(u1 - u0, Ordering::AcqRel) + (u1 - u0) == nu {
+                        for r in s0..s0 + k {
+                            unsafe {
+                                let src = std::slice::from_raw_parts(hp.0.add(r * inter), inter);
+                                quantize(ty_dn, src, std::slice::from_raw_parts_mut(hqp.0.add(r * inter), inter),
+                                         std::slice::from_raw_parts_mut(hdp.0.add(r * inter / qd), inter / qd),
+                                         std::slice::from_raw_parts_mut(hsp.0.add(r * inter / 32), inter / 32));
+                            }
+                        }
+                        ready[j].store(true, Ordering::Release);
+                    }
+                } else {
+                    while !ready[j].load(Ordering::Acquire) {
+                        std::hint::spin_loop();
+                    }
+                    let (n0, n1) = (c * dc, ((c + 1) * dc).min(h));
+                    let mut n = n0;
+                    while n < n1 {
+                        unsafe {
+                            if k == 1 && e.ty_dn == T_IQ4_NL && n + 4 <= n1 {
+                                let mut y4 = [0f32; 4];
+                                _mm_storeu_ps(y4.as_mut_ptr(), dot4_iq4nl(e.base.add(2 * e.gate_bytes + n * e.dn_rb), e.dn_rb, inter, &hr[s0]));
+                                std::ptr::copy_nonoverlapping(y4.as_ptr(), op.0.add(job.qs[0] * h + n), 4);
+                                n += 4;
+                                continue;
+                            }
+                            let mut y = [0f32; 8];
+                            dot_rows(e.ty_dn, e.base.add(2 * e.gate_bytes + n * e.dn_rb), inter, &hr[s0..s0 + k], &mut y[..k]);
+                            for (r, &q) in job.qs.iter().enumerate() {
+                                *op.0.add(q * h + n) = y[r];
+                            }
+                        }
+                        n += 1;
+                    }
+                }
+            }
+        });
+        if tm {
+            use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+            static ST: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+            ST[0].fetch_add((t_1 - t_0).as_nanos() as u64, Relaxed);
+            ST[1].fetch_add(t_1.elapsed().as_nanos() as u64, Relaxed);
+            if ST[2].fetch_add(1, Relaxed) % 256 == 255 {
+                let f = |i: usize| ST[i].swap(0, Relaxed) as f64 / 256e3;
+                eprintln!("[gguf cpu forward] µs per call: prep {:.1}, pipelined gate/up + down {:.1}", f(0), f(1));
+            }
+        }
+        return;
+    }
     // Strata's pool split (its "tasks/phase"): each phase in more chunks than participants, taken from a counter, so a
     // slow or preempted participant holds up only its last chunk, not a fixed share (BESPOKE_CPU_TASKS = chunks per
     // participant, default 3; 0 = the static split). Same per-output arithmetic either way.
@@ -636,6 +735,22 @@ pub fn forward(pool: &SpinPool, jobs: &[Job], x: &[f32], h: usize, inter: usize,
             eprintln!("[gguf cpu forward] µs per call: prep {:.1}, gate/up {:.1}, down {:.1}", f(0), f(1), f(2));
         }
     }
+}
+
+/// BESPOKE_CPU_PIPE=0: the two-phase forward (gate / up for all jobs, barrier, down); default the pipelined pass.
+fn pipe() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("BESPOKE_CPU_PIPE").as_deref() != Ok("0"))
+}
+
+/// Pipelined pass task sizes: BESPOKE_CPU_PIPE_GU gate / up units (GU_UNIT rows each) per task (default 4),
+/// BESPOKE_CPU_PIPE_DN down rows per task (default 256).
+fn pipe_chunks() -> (usize, usize) {
+    static V: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        let g = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).filter(|&v: &usize| v > 0).unwrap_or(d);
+        (g("BESPOKE_CPU_PIPE_GU", 4), g("BESPOKE_CPU_PIPE_DN", 256))
+    })
 }
 
 /// BESPOKE_CPU_PF=n: software prefetch n rows ahead at each row's start (gate / up rows; 4n rows for the down) — 0 =

@@ -11,7 +11,7 @@ for seed in ${SEEDS:-11 22}; do for arm in "$@"; do
   [ -n "$COLD" ] && python3 /mnt/barbara/bespoke/sim/ngcold.py
   flock /mnt/barbara/bespoke/gpu.lock bash -c "
   if [ -n \"\$(pgrep -x vene-flashnext-)\" ]; then echo another engine; exit 1; fi
-  sed -e \"s#\\\"../../target/release/#\\\"$T/#\" -e \"s#^BESPOKE_PCACHE_DIR = .*#BESPOKE_PCACHE_DIR = \\\"$O/pc\\\"#\" $W/bespoke-infer/configs/shell-vene-gguf.toml > $O/shell.toml
+  sed -e \"s#\\\"../../target/release/#\\\"$T/#\" -e \"s#^BESPOKE_PCACHE_DIR = .*#BESPOKE_PCACHE_DIR = \\\"$O/pc\\\"#\" -e \"s#^log_dir = .*#log_dir = \\\"$O\\\"#\" $W/bespoke-infer/configs/shell-vene-gguf.toml > $O/shell.toml
   python3 /mnt/barbara/bespoke/sim/ablcfg.py $O/shell.toml \"$envs\"
   env $(echo ${envs//,/ } | tr + ,) $T/bespoke-shell $O/shell.toml > $O/shell.log 2>&1 & SP=\$!
   for i in \$(seq 60); do curl -s -m 1 localhost:8095/health >/dev/null && break; sleep 1; done
