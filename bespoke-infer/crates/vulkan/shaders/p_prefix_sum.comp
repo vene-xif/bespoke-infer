@@ -1,0 +1,29 @@
+#version 460
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { I32 counts; I32 offsets; int n; } pc;
+shared int s[256];
+void main() {
+    int i = int(gl_LocalInvocationID.x);
+    int n = pc.n;
+    // Load counts into shared memory
+    s[i] = (i < n) ? pc.counts.v[i] : 0;
+    barrier();
+    // Exclusive prefix sum (Hillis-Steele)
+    for (int stride = 1; stride < n; stride <<= 1) {
+        int val = (i >= stride) ? s[i - stride] : 0;
+        barrier();
+        if (i < n) s[i] += val;
+        barrier();
+    }
+    // Write offsets (exclusive: offset[i] = sum of counts[0..i-1])
+    // After the loop, s[i] = sum of counts[0..i]. Exclusive = s[i] - counts[i].
+    if (i < n) {
+        int excl = s[i] - pc.counts.v[i];
+        pc.offsets.v[i] = excl;
+    }
+    // Also write total at offsets[n]
+    if (i == 0) {
+        pc.offsets.v[n] = s[n-1];
+    }
+}

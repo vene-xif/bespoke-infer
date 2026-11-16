@@ -48,6 +48,7 @@ struct Pipes {
     p_combine: Pipe,
     p_scatter: Pipe,
     p_build: Pipe,
+    p_prefix_sum: Pipe,
     embed: Pipe,
     copy: Pipe,
 }
@@ -355,6 +356,7 @@ impl<'a> SageEngine<'a> {
             p_combine: p("p_combine", "p_combine", 48)?,
             p_scatter: p("p_scatter", "p_scatter", 64)?,
             p_build: p("p_build", "p_build", 64)?,
+            p_prefix_sum: p("p_prefix_sum", "p_prefix_sum", 64)?,
             embed: p("embed", "embed", 32)?,
             copy: p("copy", "copy", 24)?,
         };
