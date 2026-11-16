@@ -128,6 +128,10 @@ pub struct GgKernels {
     pub hgemm4: CudaFunction,
     pub hg7_256: CudaFunction,
     pub hg7_128: CudaFunction,
+    /// bf16 variants (WORKPLAN Q2 / B4: the exact router / gate GEMMs of prefill) and the activation conversion.
+    pub hg7bf_256: CudaFunction,
+    pub hg7bf_128: CudaFunction,
+    pub to_bf16: CudaFunction,
     pub combine_tok4l: CudaFunction,
     pub hc_upmix2: CudaFunction,
     pub hc_upmix2r: CudaFunction,
@@ -218,6 +222,17 @@ impl GgKernels {
                 f.set_attribute(cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 49152)?;
                 f
             },
+            hg7bf_256: {
+                let f = m.load_function("gg_hg7bf_256")?;
+                f.set_attribute(cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 98304)?;
+                f
+            },
+            hg7bf_128: {
+                let f = m.load_function("gg_hg7bf_128")?;
+                f.set_attribute(cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 49152)?;
+                f
+            },
+            to_bf16: m.load_function("gg_f32_to_bf16")?,
             gq_dn: HashMap::new(),
             gq_uniq: m.load_function("gq_uniq")?,
             gq_plan: m.load_function("gq_plan")?,

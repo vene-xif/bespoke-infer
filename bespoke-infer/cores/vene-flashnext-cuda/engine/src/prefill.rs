@@ -382,6 +382,11 @@ impl<'a> Engine<'a> {
     /// output pointer at row 0, n, ldy, column offset). x goes to f16 per chunk of at most BESPOKE_PF_HG4_ROWS rows
     /// (default 4,096: the scratch stays inside the serving margin), the rounding gg_hgemm2f does in its loads.
     fn hg4_rows(&self, x: &CudaSlice<f32>, k: usize, t: usize, segs: &[(u64, u64, usize, usize, usize)]) -> Result<()> {
+        self.hg4_rows_t(x, k, t, segs, false)
+    }
+
+    /// hg4_rows over bf16 weights (`bf`: x rounded to bf16, bf16 MMA) or f16 ones.
+    fn hg4_rows_t(&self, x: &CudaSlice<f32>, k: usize, t: usize, segs: &[(u64, u64, usize, usize, usize)], bf: bool) -> Result<()> {
         let s = self.gpu.stream.clone();
         let gk = self.gg_k.as_ref().ok_or_else(|| anyhow!("GGUF kernels not loaded"))?;
         ensure!(!segs.is_empty() && segs.len() <= 4 && k % 32 == 0, "hg4_rows: {} segments, k {k}", segs.len());
@@ -395,7 +400,7 @@ impl<'a> Engine<'a> {
             {
                 let xs = x.slice(t0 * k..(t0 + m) * k);
                 let n = (m * k) as i64;
-                let mut b = s.launch_builder(&gk.to_f16);
+                let mut b = s.launch_builder(if bf { &gk.to_bf16 } else { &gk.to_f16 });
                 b.arg(&xs).arg(&n).arg(&mut x16);
                 unsafe { b.launch(LaunchConfig { grid_dim: ((m * k).div_ceil(256) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })? };
             }
@@ -411,7 +416,9 @@ impl<'a> Engine<'a> {
                 tiles += n.div_ceil(bn) as i32;
             }
             let (mi, ki) = (m as i32, k as i32);
-            let (f, threads, smem) = match (hg7, bn) {
+            let (f, threads, smem) = match (hg7 || bf, bn) {
+                (true, 256) if bf => (&gk.hg7bf_256, 256, 98304),
+                (true, _) if bf => (&gk.hg7bf_128, 128, 49152),
                 (false, _) => (&gk.hgemm4, 256, 98304),
                 (true, 256) => (&gk.hg7_256, 256, 98304),
                 _ => (&gk.hg7_128, 128, 49152),
@@ -590,6 +597,15 @@ impl<'a> Engine<'a> {
             let mut part = if direct { tmp::<f32>(&s, 1)? } else { tmp::<f32>(&s, ksplit * t * out)? };
             let ks = ksplit as i32;
             let dst = if direct { &mut y } else { &mut part };
+            // Q2 / B4: bf16 weights over many rows on the hg7 tile GEMM (bf16 MMA; BESPOKE_PF_BF_HG=0: dense_gemm2_bf).
+            if w.wtype == 1 && t >= 256 && inp % 32 == 0 && self.gg_k.is_some() && std::env::var("BESPOKE_PF_BF_HG").as_deref() != Ok("0")
+                && std::env::var("BESPOKE_PF_BF16X").as_deref() != Ok("0")
+            {
+                use cudarc::driver::DevicePtr;
+                let (wp, yp) = (w.data.device_ptr(&s).0, y.device_ptr(&s).0);
+                self.hg4_rows_t(x, inp, t, &[(wp, yp, out, out, 0)], true)?;
+                return Ok(y);
+            }
             match (&pk.dense3, w.wtype) {
                 (_, 1) => {
                     // BESPOKE_PF_BF16X=0: f16 activations (bf16 weights converted per element, exact except f16

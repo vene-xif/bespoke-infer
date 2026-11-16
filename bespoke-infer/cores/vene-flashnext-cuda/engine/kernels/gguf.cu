@@ -1264,6 +1264,13 @@ __device__ __forceinline__ void gg_mma16816(float* c, uint32_t a0, uint32_t a1, 
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
+// bf16 operands (WORKPLAN Q2: the exact router / gate weights on the fast GEMM path).
+__device__ __forceinline__ void gg_mma16816_bf(float* c, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1)
+{
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
 template <int T, typename XT = float> __device__ void gg_moe_gemm_body(const GgWork* __restrict__ work, const XT* __restrict__ x, float* __restrict__ y,
                                                   int N, int K, long row_bytes, const int* __restrict__ gidx = nullptr)
 {
@@ -2604,7 +2611,7 @@ __device__ __forceinline__ void ldm4u(uint32_t* r, uint32_t s)
 {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(s));
 }
-template <int BM, int BN, int ST, bool SERP = true, bool UNR = true>
+template <int BM, int BN, int ST, bool SERP = true, bool UNR = true, bool BF = false>
 __device__ __forceinline__ void hg7_body(const half* __restrict__ x, Hg4Segs sg, int M, int K, int TN, int P)
 {
     constexpr int BK = 32, WN = BN / 64, T = (BM / 64) * (BN / 64) * 32, NA = BM * 4 / T, NB = BN * 4 / T;
@@ -2651,7 +2658,7 @@ __device__ __forceinline__ void hg7_body(const half* __restrict__ x, Hg4Segs sg,
 #define HG7_MMA(buf) { \
         _Pragma("unroll") for (int i = 0; i < 4; ++i) \
         _Pragma("unroll") for (int jj = 0; jj < 8; ++jj) { const int j = (SERP && (i & 1)) ? 7 - jj : jj; \
-            gg_mma16816(c[i][j], af[buf][i][0], af[buf][i][1], af[buf][i][2], af[buf][i][3], bf[buf][j >> 1][(j & 1) * 2], bf[buf][j >> 1][(j & 1) * 2 + 1]); } }
+            if constexpr (BF) gg_mma16816_bf(c[i][j], af[buf][i][0], af[buf][i][1], af[buf][i][2], af[buf][i][3], bf[buf][j >> 1][(j & 1) * 2], bf[buf][j >> 1][(j & 1) * 2 + 1]); else gg_mma16816(c[i][j], af[buf][i][0], af[buf][i][1], af[buf][i][2], af[buf][i][3], bf[buf][j >> 1][(j & 1) * 2], bf[buf][j >> 1][(j & 1) * 2 + 1]); } }
     const int nk = K / BK;
 #pragma unroll
     for (int s = 0; s < ST - 1; ++s)
@@ -2734,3 +2741,14 @@ __device__ __forceinline__ void hg7_body(const half* __restrict__ x, Hg4Segs sg,
     { hg7_body<BM, BN, ST, false, false>(x, sg, M, K, TN, P); }
 HG7K(gg_hg7_256, 128, 256, 4)
 HG7K(gg_hg7_128, 128, 128, 3)
+// bf16 x and W (the bit patterns travel as half through the same tiles; only the MMA differs)
+#define HG7KB(NAME, BM, BN, ST) \
+    extern "C" __global__ void __launch_bounds__((BM / 64) * (BN / 64) * 32) NAME(const half* __restrict__ x, Hg4Segs sg, int M, int K, int TN, int P) \
+    { hg7_body<BM, BN, ST, false, false, true>(x, sg, M, K, TN, P); }
+HG7KB(gg_hg7bf_256, 128, 256, 4)
+HG7KB(gg_hg7bf_128, 128, 128, 3)
+extern "C" __global__ void gg_f32_to_bf16(const float* __restrict__ x, long n, __nv_bfloat16* __restrict__ y)
+{
+    const long i = (long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = __float2bfloat16(x[i]);
+}
