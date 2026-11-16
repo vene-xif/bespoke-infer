@@ -23,12 +23,27 @@ void main() {
     for (int h = 0; h < G; ++h) acc[h] = 0.0;
     barrier();
     for (int key0 = 0; key0 < n; key0 += CH) {
+        // Prefetch K for the first key so the load overlaps with the first dot.
+        int kl0 = w * 8, key0p = key0 + kl0;
+        vec4 ka_next = vec4(0.0), kb4_next = vec4(0.0);
+        bool has_next = (key0p < n);
+        if (has_next) {
+            int kb = ((key0p * pc.nkv + kh) * HD + lane * 8) / 2;
+            ka_next = vec4(unpackHalf2x16(pc.kc.v[kb]), unpackHalf2x16(pc.kc.v[kb + 1]));
+            kb4_next = vec4(unpackHalf2x16(pc.kc.v[kb + 2]), unpackHalf2x16(pc.kc.v[kb + 3]));
+        }
         for (int i = 0; i < 8; ++i) {
             int kl = w * 8 + i, key = key0 + kl;
+            vec4 ka = ka_next, kb4 = kb4_next;
+            // Prefetch K for the next key while computing the current dot.
+            int kl_next = w * 8 + i + 1, key_next = key0 + kl_next;
+            bool has_next2 = (i + 1 < 8) && (key_next < n);
+            if (has_next2) {
+                int kb = ((key_next * pc.nkv + kh) * HD + lane * 8) / 2;
+                ka_next = vec4(unpackHalf2x16(pc.kc.v[kb]), unpackHalf2x16(pc.kc.v[kb + 1]));
+                kb4_next = vec4(unpackHalf2x16(pc.kc.v[kb + 2]), unpackHalf2x16(pc.kc.v[kb + 3]));
+            }
             if (key < n) {
-                int kb = ((key * pc.nkv + kh) * HD + lane * 8) / 2;
-                vec4 ka = vec4(unpackHalf2x16(pc.kc.v[kb]), unpackHalf2x16(pc.kc.v[kb + 1]));
-                vec4 kb4 = vec4(unpackHalf2x16(pc.kc.v[kb + 2]), unpackHalf2x16(pc.kc.v[kb + 3]));
                 for (int h = 0; h < G; ++h) {
                     float s = add32(dot(qa[h], ka) + dot(qb[h], kb4));
                     if (lane == 0) sc[h][kl] = s * pc.scale;
