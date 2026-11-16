@@ -56,6 +56,42 @@ the **lossless BF16 ladder** (quant-study 06) instead:
 - Not worth it: the trellis bits themselves (fixed-rate codes use their bits fully, ~uniform) and the F16 `suh` /
   `svh` scales (~1 % of a tensor, mantissas incompressible: ~0.1–0.2 % saving).
 
+## Faster-decoding trellis: the vector trellis (2026-11-16)
+
+Goal: EXL3's coding quality at IQ-format decode speed on the GPU and better than IQ on the CPU.
+
+**Where EXL3 decode loses today** (our logs): every weight needs its own decode — a 16-bit window at an unaligned bit
+offset, a 32-bit multiply, a byte sum, a convert. IQ formats amortize one grid lookup over 4–8 weights.
+- GPU: at ~3 bpw the 3090's bandwidth leaves ~3 integer ops per weight; IQ3 needs ~1–1.5, mul1 ~3–4 on the integer
+  path (more with float decode) → EXL3-era expert GEMVs at 260–400 GB/s vs 600–770 for dense shapes (cuda L-020
+  era), prefill GEMMs latency-bound on the decode (L-081). Back-of-envelope op counts, not measured per format.
+- CPU: the integer mul1 kernel (L-090: Σw·x from byte sums of `state · 0x83DCD12D` × int8 activations, one
+  vpdpbusd per 8 weights) already **matches Strata's IQ3_S per core** (437 vs ≈ 510 µs per expert); the engine loss
+  came from half-integer experts on a ~600 µs fallback, ~30 µs serial rotation / prep per expert and hand-off costs.
+
+**Same quants, no quality change (engineering):** transcode the trellis to a SIMD-friendly layout at load (lossless,
+same size — removes L-090's per-tile vpermd / blend); integer rates only where the CPU computes (an allocation
+constraint); parallel Hadamard / input prep.
+
+**The vector trellis (needs re-quantization):** each trellis step emits **2 weights** (QTIP's "HYB" idea is the
+lookup-table variant; reported on par with scalar codes — as recalled, not re-checked). With a mul1-style hash, one
+32-bit product gives weight A from bytes 0–1 and weight B from bytes 2–3:
+- decode: half the window extracts and multiplies per weight — ~2 int ops per weight on the GPU (inside the ~3-op
+  budget → bandwidth-bound like IQ, at fewer bytes than IQ3_XXS / IQ3_S); on the CPU one vpdpbusd lane serves 2
+  weights → 16 weights per instruction, one vpmulld per 16 weights → ~2× today's kernel, i.e. ~2× IQ per core;
+- **encode time ≈ unchanged:** EXL3's Viterbi already evaluates exactly 2^16 states per step for any K (it tracks
+  2^(16−K) edges, each minimizing over the 2^K new bits — `quantize_tiles_kernel.cuh`); a 2-weight step tracks
+  2^(16−2K) edges over 2^(2K) choices = still 2^16 evaluations (each ~1.5× the work: two values, two errors) over
+  half as many steps → ~0.75–1× today's encode cost (an early estimate of 4× here was wrong — corrected the same day
+  against the kernel). At K = 4 the inner minimum (256-way) must be split across threads — implementation only;
+- **quality risks (unmeasured):** (1) values are sums of 2 bytes — a triangular, not near-Gaussian, marginal;
+  (2) the trellis keeps 16 − 2K state bits between steps instead of 16 − K (10 vs 13 at K = 3) — a weaker code;
+  (3) it degenerates as 2K approaches 16, so it is a **low-rate** code (≤ ~4 bpw); higher-rate tensors stay scalar;
+  a larger state restores memory but costs 4× evaluations per 2 bits.
+- **First test (offline, no engine):** our own Viterbi over the same regularized tiles (EXL3's regularize + LDLQ
+  inputs), scalar mul1 vs the 2-weight hash vs a 2-weight 512-entry LUT, at 2, 2.5, 3 bpw: error vs rate. Then a GPU
+  GEMV prototype for the op count, then an AVX-VNNI CPU kernel.
+
 ## First experiments (when the track starts)
 
 1. **Allocation readout:** the exact per-tensor formats / bpw of UD-IQ3_XXS (tools/gguf_inventory.py does it).
