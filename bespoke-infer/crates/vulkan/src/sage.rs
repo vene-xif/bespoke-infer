@@ -333,7 +333,7 @@ impl<'a> SageEngine<'a> {
             sp_topk: p("sp_topk", "sp_topk", 40)?,
             sp_partial: p("sp_partial", "sp_partial", 88)?,
             sp_tail: p("sp_tail", "sp_tail", 96)?,
-            route: p("route", "route", 56)?,
+            route: p("route", "route", 60)?,
             gu_out: p("gu_out", "gu_out", 48)?,
             moe_out: p("moe_out", "moe_out", 64)?,
             p_rot_in: p("p_rot_in", "p_rot_in", 64)?,
@@ -1102,7 +1102,8 @@ impl<'a> SageEngine<'a> {
                     .ptr(self.wts.addr)
                     .ptr(self.idx.addr + (l * 16 * 4) as u64)
                     .i(ne as i32)
-                    .i(k as i32),
+                    .i(k as i32)
+                    .i(1),
                 (1, 1, 1),
             );
             let gu = Batch { desc: self.gu_desc.addr, n: 2 * k + 2, k_max: hid, n_max: inter };
@@ -1253,7 +1254,7 @@ impl<'a> SageEngine<'a> {
         self.dense(router_w, y, self.rlog.addr, ne + 1, hid, Some(post_norm));
         self.rec.dispatch(&self.vk, &self.pipes.route, &Push::new()
             .ptr(self.rlog.addr).ptr(tmpl).ptr(self.gu_desc.addr).ptr(self.dn_desc.addr).ptr(self.wts.addr)
-            .ptr(self.idx.addr).i(ne as i32).i(k as i32), (1, 1, 1));
+            .ptr(self.idx.addr).i(ne as i32).i(k as i32).i(1), (1, 1, 1));
         let gu = Batch { desc: self.gu_desc.addr, n: 2 * k + 2, k_max: hid, n_max: inter };
         self.exl3("gemv_mtp_gu", gu, In { x: y, stride: hid, norm: Some((post_norm, self.xn.addr)) }, Out::GuAct { act: self.act.addr, rows: k + 1 });
         let dn = Batch { desc: self.dn_desc.addr, n: k + 1, k_max: inter, n_max: hid };
@@ -1651,45 +1652,39 @@ impl<'a> SageEngine<'a> {
             if l > 0 {
                 let lp = l - 1;
                 let (tmpl, post_norm) = (self.layers[lp].tmpl.addr, self.layers[lp].post_norm.addr);
-                let lg: Vec<f32> = pf.rlog.read(0, t_n * (ne + 1));
-                // Host routing (same rule as the decode router: softmax, top-k, ties to the lower id, renormalized).
-                // Per token (parallel): top-k by repeated argmax (ties to the lower id), weights, shared gate.
-                use rayon::prelude::*;
-                let routed: Vec<(Vec<(usize, f32)>, f32)> = (0..t_n)
-                    .into_par_iter()
-                    .map(|t| {
-                        let row = &lg[t * (ne + 1)..(t + 1) * (ne + 1)];
-                        let mx = row[..ne].iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-                        let ex: Vec<f32> = row[..ne].iter().map(|v| (v - mx).exp()).collect();
-                        let z: f32 = ex.iter().sum();
-                        // Top-k in one pass. Selecting k experts by k repeated argmax passes costs k*ne comparisons per
-                        // token; maintaining a descending list of at most k costs ne plus a few moves, and gives the
-                        // same answer — including the rule that ties go to the lower expert id, because an equal value
-                        // is inserted after the ones already held.
-                        let mut sel: Vec<(usize, f32)> = Vec::with_capacity(k);
-                        for (e, &v) in ex.iter().enumerate() {
-                            if sel.len() == k && v <= sel[k - 1].1 {
-                                continue;
-                            }
-                            let at = sel.iter().position(|&(_, s)| s < v).unwrap_or(sel.len());
-                            sel.insert(at, (e, v));
-                            if sel.len() > k {
-                                sel.pop();
-                            }
-                        }
-                        let sel: Vec<(usize, f32)> = sel.into_iter().map(|(e, v)| (e, v / z)).collect();
-                        let tot: f32 = sel.iter().map(|x| x.1).sum();
-                        (sel.into_iter().map(|(e, p)| (e, p / tot)).collect(), 1.0 / (1.0 + (-row[ne]).exp()))
-                    })
-                    .collect();
+                // GPU routing: route.comp (the decode router, extended to one workgroup per token) does the
+                // softmax, the top-k with lowest-id ties, the renormalisation and the shared-expert gate, and
+                // writes idx and wts per token. The host only groups rows by expert, exactly as before, so the
+                // MoE GEMM descriptors are unchanged. This replaces a 44 MB per-layer readback - 1.77 GB per
+                // 43k-token pass, ~145 s at the measured 12.4 GB/s GTT rate - with 3.1 MB per layer.
+                self.rec.dispatch(&self.vk, &self.pipes.route, &Push::new()
+                    .ptr(pf.rlog.addr).ptr(tmpl).ptr(self.gu_desc.addr).ptr(self.dn_desc.addr)
+                    .ptr(pf.wts.addr).ptr(pf.rows.addr).i(ne as i32).i(k as i32).i(0), (t_n as u32, 1, 1));
+                // Submit before the readback: Slice::read does not flush the recorder, and route.comp was just
+                // recorded into the current command buffer. Without this the host reads the buffer's previous
+                // contents - all zeros on the first pass - and routes every token to no expert at all.
+                self.rec.run(&self.vk)?;
+                // Reopen: Rec::run ends the command buffer and Rec::begin owns the reset, so the rest of this
+                // layer's kernels (the MoE of layer lp) must record into a fresh buffer or the next Rec::run
+                // calls vkEndCommandBuffer on an already-ended one and the driver faults.
+                self.rec.begin(&self.vk)?;
+                let ids: Vec<i32> = pf.rows.read(0, t_n * (k + 1));
+                let ws: Vec<f32> = pf.wts.read(0, t_n * (k + 1));
+                if std::env::var("BESPOKE_DBG_ROUTE").is_ok() && lp == 0 {
+                    eprintln!("[dbg] t_n={} ne={} k={} ids[0..12]={:?} ws[0..12]={:?}", t_n, ne, k, &ids[..12.min(ids.len())], &ws[..12.min(ws.len())]);
+                }
                 let mut by_e: Vec<Vec<(usize, usize, f32)>> = vec![vec![]; ne + 1];
-                for (t, (sel, sg)) in routed.iter().enumerate() {
-                    for (sl, &(e, w)) in sel.iter().enumerate() {
-                        by_e[e].push((t, sl, w));
-                        self.route_counts[lp][e] += 1;
-                        self.route_hits += self.resident[lp][e] as u64;
+                for t in 0..t_n {
+                    let base = t * (k + 1);
+                    for sl in 0..k {
+                        let e = ids[base + sl] as usize;
+                        if e < ne {   // never index with an unvalidated GPU id
+                            by_e[e].push((t, sl, ws[base + sl]));
+                            self.route_counts[lp][e] += 1;
+                            self.route_hits += self.resident[lp][e] as u64;
+                        }
                     }
-                    by_e[ne].push((t, k, *sg));
+                    by_e[ne].push((t, k, ws[base + k]));
                 }
                 let slots = t_n * (k + 1);
                 // Rows grouped by expert: gate rows r, up rows slots + r.
