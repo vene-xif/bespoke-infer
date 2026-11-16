@@ -616,3 +616,10 @@ Corrected apples-to-apples at ~18-19 GB, long prompts:
   vs 540). The moe-cache does not outperform plain ncmoe on this box in the
   config tested - user expected it to; worth one retry with different sizes
   and --moe-cache-cpu-share before concluding.
+L-020 addendum 3b  llama-bench with nogttspill + ncmoe 8 (8 threads): pp512
+637.5 t/s, pp4096 626.0 t/s, tg128 60.8 t/s. Slightly above the server-timed
+numbers (540/54.6 at 6 threads, 19k-token prompts). Corrected standing:
+  short ctx: ours 1.65x ahead (1049 vs 637)
+  ~20k tok:  llama.cpp ~1.4-1.7x ahead (366 vs 535-626)
+  decode:    llama.cpp ~10% ahead (55.0 vs 60.8)
+The behind-on-long-prefill gap and the tie-ish decode are the two targets.
