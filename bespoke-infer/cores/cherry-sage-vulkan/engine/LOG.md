@@ -623,3 +623,12 @@ numbers (540/54.6 at 6 threads, 19k-token prompts). Corrected standing:
   ~20k tok:  llama.cpp ~1.4-1.7x ahead (366 vs 535-626)
   decode:    llama.cpp ~10% ahead (55.0 vs 60.8)
 The behind-on-long-prefill gap and the tie-ish decode are the two targets.
+L-022  p_attn CH=128 (halve barriers) regresses 2.1x
+
+Doubled the chunk size from 64 to 128 keys per chunk in p_attn to halve
+barrier synchronisation. 21.5k prefill: 58.84 s (CH=64) -> 125.42 s (CH=128).
+The larger sc array ([8][128] = 4 KB vs 2 KB) and the 4-value softmax
+per lane increase register pressure and reduce occupancy. The barrier count
+halves but the per-barrier work doubles, and the occupancy loss dominates.
+Reverted to CH=64. L-017 and L-021 now joined by L-022: microbench wins
+do not transfer to the real kernel.
