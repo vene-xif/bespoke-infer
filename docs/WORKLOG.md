@@ -1657,3 +1657,11 @@ Entry template:
   the stray order list retitled §9b), root CLAUDE.md (harness out of scope, current focus), VENE engine SPEC v3 (GGUF
   bundle, parity / +10 % targets, measurement), HANDOFF §1-4 (goal, scope, model, data paths, Strata parity baseline,
   other sessions, cherry), knowledge base (GGUF-era verdicts L-143..L-167), M0-PLAN / MVP marked historical / scoped.
+
+## Planning session with the owner · 2026-11-16 (paused)
+- Done (docs only): execution order; Q1 grammar-constrained tool_choice auto; section S current-state pass; concrete
+  decode plan (A0 / A1 drafter with matched-text test first / A5 Q6_K MMVQ / A6 routing); concrete prefill plan
+  (B1-B8 from reading Strata's prefill.cpp vs our prefill.rs); MTP parking moved into parity (B5); track D after
+  parity + 10 % (D1 per-layer KV autoquant, D2 KVarN, D4 vision with Strata's on-demand design and a HyperQwen-style
+  RAM-resident tower). Merged the cherry agent's branch (834b56b). Docs pass (b1690c5).
+- Next: the owner wants to continue the discussion before any execution (HANDOFF §6).

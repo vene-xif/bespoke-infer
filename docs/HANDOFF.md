@@ -120,36 +120,27 @@ different agent, Bespoke-Harness is out of scope, the web UI comes after the cor
 
 ## 6. What I'm doing right now, and why
 
-**G.S4 (owner): parity, then stable +10 %, prefill AND decode, by copying Strata's methods (read its source first).**
-**Current focus (owner 2026-11-16): the decode gap's two Strata mechanisms we never ported — reach parity there:**
+**Planning session with the owner (2026-11-16), paused for usage — nothing is being executed.** The owner rewrote the
+plan with me (`docs/WORKPLAN.md`, read it top to bottom) and **explicitly wants to keep discussing before execution
+starts** — open the next session by resuming the discussion, not by running Q1. Topics already settled and written down:
+scope (VENE engine only), execution order (Q1 tool-call grammar → S current-state pass → decode plan A → MTP parking
+B5 → rest of A / B / C → D after parity + 10 %), the concrete decode plan (A0 / A1 / A5 / A6), the concrete prefill
+plan (B1-B8, from a code comparison with Strata), the S pass (inputs, tooling, depth sweep 32k-200k, drafter on
+identical text, step maps, 200k OOM reproduction), and the post-parity track D (per-layer KV autoquant + KVarN, vision
+with two designs). Last open thread: the owner asked about Strata's image generation (answered: serve/images.py,
+sd-cli + Qwen-Image-2.1-Turbo, a side feature) and added the HyperQwen-style second vision design (D4).
 
-1. **Expert cache adaptation.** Strata re-ranks its VRAM expert cache every step by decayed usage and swaps in the
-   background (parity config: `--adapt-every 1 --adapt-swaps 160 --adapt-decay 0.97`; ~30 swaps per window), whoever
-   computed the expert. Ours admits only experts staged over PCIe, so CPU-served experts never get cached: giving the
-   CPU Strata's share (L-165, BESPOKE_PCIE_FRAC=0.35) dropped hits 17.3 → 16.0 per layer and the CPU drowned
-   (4.8 experts / layer vs Strata's 2.3). Our earlier "background promotions" rejection was never checked against
-   Strata's adaptation — it does not stand.
-2. **Draft policy.** We verify ~1.9 drafts per round (~2.9 rows; 25 % of rounds at 5 rows) vs Strata ~1.5 (~2.5 rows)
-   with nominally the same `--spec 4 --spec-min-p 0.70`. Our draft-stop rule is our own, never compared with Strata's
-   loop (src/core/mtp.cpp, src/program/generate.cpp). More rows → more distinct experts → more misses → ~2× PCIe staging.
-
-Then Strata's miss split (floor(M · pcie_frac) to PCIe, the rest to the CPU, uncapped; src/core/expert_source.cpp)
-makes sense on top. Known per-round decode map (L-156): staging 7.53 vs 3.05 ms, dense GEMVs 9.15 vs 6.85 (kernels equal
-in isolation), attention 2.23 → fixed (L-157), experts 6.80 vs 6.03, routing 0.89 vs 0.25, HC ours faster.
-
-Corrections on record: Strata does NOT pipeline row groups in the parity config (`--spec-split` is opt-in, G = 1; L-163).
-Our CPU tier now uses Strata's dealt pool split and gathered IQ3_XXS decode (L-163: ~98 µs per expert in-engine at cap 3,
-was ~170).
-
-Facts that matter: the 3090 is power-capped (280 W); node-level nsys traces inflate graph launches (L-151); Strata's
-verify profiler stamps only its first row group.
+Key facts from the session: L-136 already showed draft statistics are text-dependent and Q8_0 MTP weights changed
+nothing — prove a drafter gap on identical text (S4 / A1.1) before porting Strata's MTP; Strata parks its MTP experts
+during prefill ("prompt room"); Strata's prefill keeps routing on the GPU (ours syncs to the host 48× per pass);
+Strata re-reads its own reply on follow-up turns (we keep decode state — an advantage); Strata's vision encoder is an
+on-demand llama.cpp process with 2 GiB borrowed from its expert cache.
 
 ## 7. Concrete next plans
 
-**The workplan was rewritten on 2026-11-16 (owner): `docs/WORKPLAN.md` — VENE engine only, model fixed (unsloth
-UD-IQ3_XXS), three tracks to parity then +10 %: A decode, B prefill, C long context (32k / 64k / 128k / 200k; the 200k
-OOM is a show-stopper).** The old plan is `docs/archive/WORKPLAN-2026-11-16.md`. Next up: A1 (Strata's drafter vs ours),
-M1 (depth matrix script), C1 (200k OOM).
+`docs/WORKPLAN.md` "Execution order" is the plan. Built and opt-in from this session (not defaults): BESPOKE_ADAPT
+(L-166), BESPOKE_SPEC_STRATA (L-167), BESPOKE_PCIE_FRAC (L-165). Known bug: CUDA OOM on the next prefill when the CPU
+cap > 2 (A4).
 
 ## 8. Open items for the owner (also in STATUS)
 
@@ -179,4 +170,4 @@ M1 (depth matrix script), C1 (200k OOM).
   `/mnt/barbara/bespoke/parity/wrap/` (strata-ud3xxs.json; strata-dtime-ud3xxs.json = decode timing + verify profile).
 - **cherry:** nothing of ours running. /tmp is a 16 GB tmpfs. Docs worktree: /home/vene/Projects/Bespoke-wt.
 
-_Last updated: 2026-11-16 (new WORKPLAN; L-160..L-167)._
+_Last updated: 2026-11-16 late (planning session with the owner, paused; L-160..L-167)._

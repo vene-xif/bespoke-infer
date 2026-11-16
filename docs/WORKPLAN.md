@@ -212,6 +212,10 @@ reaches the layer.
       embeddings cached on disk by image hash; the engine takes embeddings plus a per-cell (t, h, w) rotary table
       (`--vision`). Ours: our own encoder forward (from-scratch rule: no llama.cpp), the same on-demand / borrowed-VRAM
       pattern and hash cache, 3-D rotary positions in attention, OpenAI `image_url` parts in the shell.
+      **Second design, also to build (owner, 2026-11-16): inspired by the HyperQwen vLLM fork** — the vision tower's
+      weights stay in (pinned) RAM and a small fixed VRAM budget (owner's figure: ~300 MB for Qwen 27B) is reserved for
+      the tower's forward passes (weights streamed through it layer by layer). Not researched yet: read the fork's code
+      before designing; compare both designs on VRAM held, first-image latency and decode impact.
 - (D3 MTP parking moved into parity work as B5 — owner, 2026-11-16: it is a Strata mechanism.)
 
 ## Parked (not on this plan)
