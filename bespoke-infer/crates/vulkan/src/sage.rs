@@ -81,7 +81,7 @@ struct Batch {
 
 enum Mixer {
     Gdn { inp: Batch, ab_w: Slice, conv_w: Slice, conv_state: Slice, s: Slice, a_log: Slice, dt_bias: Slice, norm_w: Slice, out: Batch },
-    Attn { qkv: Batch, qn: Slice, kn: Slice, kc: Slice, vc: Slice, vs: Slice, o: Batch, sp: Option<SpMeta> },
+    Attn { qkv: Batch, qn: Slice, kn: Slice, kc: Slice, ks: Slice, vc: Slice, vs: Slice, o: Batch, sp: Option<SpMeta> },
 }
 
 /// Sparse-attention page statistics for one layer (JunkInfer attn_meta layout, dim-major f16 pairs).
@@ -201,6 +201,7 @@ struct Mtp {
     qn: Slice,
     kn: Slice,
     kc: Slice,
+    ks: Slice,
     vc: Slice,
     vs: Slice,
     router_w: Slice,
@@ -324,8 +325,8 @@ impl<'a> SageEngine<'a> {
             dense: p("dense", "dense_gemv", 48)?,
             conv4: p("conv4", "conv4", 40)?,
             gdn: p("gdn", "gdn", 80)?,
-            attn_prep: p("attn_prep", "attn_prep", 112)?,
-            attn_partial: p("attn_partial", "attn_partial", 72)?,
+            attn_prep: p("attn_prep", "attn_prep", 120)?,
+            attn_partial: p("attn_partial", "attn_partial", 80)?,
             attn_merge: p("attn_merge", "attn_merge", 52)?,
             rmsnorm: p("rmsnorm", "rmsnorm", 40)?,
             argmax: p("argmax", "argmax", 20)?,
@@ -344,8 +345,8 @@ impl<'a> SageEngine<'a> {
             p_dense: p("p_dense", "p_dense", 64)?,
             p_conv: p("p_conv", "p_conv_seq", 48)?,
             p_gdn: p("p_gdn", "p_gdn_seq", 96)?,
-            p_attn_prep: p("p_attn_prep", "p_attn_prep", 120)?,
-            p_attn: p("p_attn", "p_attn", 64)?,
+            p_attn_prep: p("p_attn_prep", "p_attn_prep", 128)?,
+            p_attn: p("p_attn", "p_attn", 72)?,
             p_attn_qt: p("p_attn_qt", "p_attn_qt", 68)?,
             p_combine: p("p_combine", "p_combine", 48)?,
             embed: p("embed", "embed", 32)?,
@@ -429,8 +430,9 @@ impl<'a> SageEngine<'a> {
                 let qkv = batch(&mut dev, &vk, &[(q, hid, nh * 2 * hd), (kk, hid, nkv * hd), (v, hid, nkv * hd)])?;
                 let o = lin_up(&mut dev, &vk, &format!("{ap}.o_proj"), 0, 0)?;
                 let o = batch(&mut dev, &vk, &[(o, nh * hd, hid)])?;
-                // KV cache (stage S4): K f16 (2 bytes/dim), V int8 (1 byte/dim) with one f32 scale per 32 dims.
-                let kc = dev.alloc(&vk, kv_cap * nkv * hd * 2)?;
+                // KV cache (stage S5): K int8 (1 byte/dim), V int8 (1 byte/dim), one f32 scale per 32 dims each.
+                let kc = dev.alloc(&vk, kv_cap * nkv * hd)?;
+                let ks = dev.alloc(&vk, kv_cap * nkv * (hd / 32) * 4)?;
                 let vc = dev.alloc(&vk, kv_cap * nkv * hd)?;
                 let vs = dev.alloc(&vk, kv_cap * nkv * (hd / 32) * 4)?;
                 let sp = if sparse_on {
@@ -450,6 +452,7 @@ impl<'a> SageEngine<'a> {
                     qn: f32_dev(&mut dev, &vk, &format!("{ap}.q_norm.weight"))?,
                     kn: f32_dev(&mut dev, &vk, &format!("{ap}.k_norm.weight"))?,
                     kc,
+                    ks,
                     vc,
                     vs,
                     o,
@@ -547,7 +550,8 @@ impl<'a> SageEngine<'a> {
                 norm: f32_dev(&mut dev, &vk, "mtp.norm.weight")?,
                 qn: f32_dev(&mut dev, &vk, &format!("{a}.q_norm.weight"))?,
                 kn: f32_dev(&mut dev, &vk, &format!("{a}.k_norm.weight"))?,
-                kc: dev.alloc(&vk, kv_cap * nkv * hd * 2)?,
+                kc: dev.alloc(&vk, kv_cap * nkv * hd)?,
+                ks: dev.alloc(&vk, kv_cap * nkv * (hd / 32) * 4)?,
                 vc: dev.alloc(&vk, kv_cap * nkv * hd)?,
                 vs: dev.alloc(&vk, kv_cap * nkv * (hd / 32) * 4)?,
                 router_w,
@@ -918,7 +922,7 @@ impl<'a> SageEngine<'a> {
         {
             let n_attn = self.layers.iter().filter(|l| matches!(&l.mixer, Mixer::Attn { .. })).count();
             let want = n_attn as u64
-                * (cap as u64 * nkv as u64 * hd as u64 * 2
+                * (cap as u64 * nkv as u64 * hd as u64
                     + cap as u64 * nkv as u64 * hd as u64
                     + cap as u64 * nkv as u64 * (hd as u64 / 32) * 4);
             if let Some((used, budget)) = self.vk.device_heap_usage() {
@@ -934,20 +938,22 @@ impl<'a> SageEngine<'a> {
                 .filter(|&l| matches!(&layers[l].mixer, Mixer::Attn { .. }))
                 .collect();
             for l in attn {
-                let (ok, ov, os) = match &layers[l].mixer {
-                    Mixer::Attn { kc, vc, vs, .. } => (*kc, *vc, *vs),
+                let (ok, oks, ov, os) = match &layers[l].mixer {
+                    Mixer::Attn { kc, ks, vc, vs, .. } => (*kc, *ks, *vc, *vs),
                     Mixer::Gdn { .. } => unreachable!(),
                 };
-                let nk = dev.alloc(vk, cap * nkv * hd * 2).context("growing KV cache (K)")?;
+                let nk = dev.alloc(vk, cap * nkv * hd).context("growing KV cache (K)")?;
+                let nks = dev.alloc(vk, cap * nkv * (hd / 32) * 4).context("growing KV cache (K scales)")?;
                 let nv = dev.alloc(vk, cap * nkv * hd).context("growing KV cache (V)")?;
                 let ns = dev.alloc(vk, cap * nkv * (hd / 32) * 4).context("growing KV cache (scales)")?;
                 if live > 0 {
-                    nk.write_bytes(0, &ok.read::<u8>(0, live * nkv * hd * 2));
+                    nk.write_bytes(0, &ok.read::<u8>(0, live * nkv * hd));
+                    nks.write_bytes(0, &oks.read::<u8>(0, live * nkv * (hd / 32) * 4));
                     nv.write_bytes(0, &ov.read::<u8>(0, live * nkv * hd));
                     ns.write_bytes(0, &os.read::<u8>(0, live * nkv * (hd / 32) * 4));
                 }
-                if let Mixer::Attn { kc, vc, vs, .. } = &mut layers[l].mixer {
-                    *kc = nk; *vc = nv; *vs = ns;
+                if let Mixer::Attn { kc, ks, vc, vs, .. } = &mut layers[l].mixer {
+                    *kc = nk; *ks = nks; *vc = nv; *vs = ns;
                 }
             }
         }
@@ -1030,10 +1036,11 @@ impl<'a> SageEngine<'a> {
                     );
                     self.exl3("gemv_gdn_out", out, In { x: self.mix.addr, stride: vd, norm: None }, Out::Add { y: h, stride: hid });
                 }
-                Mixer::Attn { qkv, qn, kn, kc, vc, vs, o, sp } => {
+                Mixer::Attn { qkv, qn, kn, kc, ks, vc, vs, o, sp } => {
                     let spv = sp.as_ref().map(|s| (s.mu.addr, s.vr.addr, s.vm.addr, s.cn.addr, s.pages));
                     let (qkv, o) = (*qkv, *o);
                     let (qn, kn, kc, vc) = (qn.addr, kn.addr, kc.addr, vc.addr);
+                    let ks = ks.addr;
                     let vs = vs.addr;
                     self.exl3("gemv_attn_qkv", qkv, normed, Out::Write { y, stride: ych });
                     self.rec.dispatch(
@@ -1048,6 +1055,7 @@ impl<'a> SageEngine<'a> {
                             .ptr(self.q.addr)
                             .ptr(self.gate.addr)
                             .ptr(kc)
+                            .ptr(ks)
                             .ptr(vc)
                             .ptr(self.rope.addr)
                             .ptr(vs)
@@ -1069,6 +1077,7 @@ impl<'a> SageEngine<'a> {
                             &Push::new()
                                 .ptr(self.q.addr)
                                 .ptr(kc)
+                                .ptr(ks)
                                 .ptr(vc)
                                 .ptr(vs)
                                 .ptr(self.pm.addr)
@@ -1197,10 +1206,10 @@ impl<'a> SageEngine<'a> {
             let m = self.mtp.as_ref().ok_or_else(|| anyhow::anyhow!("this checkpoint has no MTP head"))?;
             (m.fc, m.o, m.qkv)
         };
-        let (pre_e, pre_h, in_norm, post_norm, norm_w, qn, kn, kc, vc, vs, router_w, tmpl) = {
+        let (pre_e, pre_h, in_norm, post_norm, norm_w, qn, kn, kc, ks, vc, vs, router_w, tmpl) = {
             let m = self.mtp.as_ref().unwrap();
             (m.pre_e.addr, m.pre_h.addr, m.in_norm.addr, m.post_norm.addr, m.norm.addr, m.qn.addr, m.kn.addr,
-             m.kc.addr, m.vc.addr, m.vs.addr, m.router_w.addr, m.tmpl.addr)
+             m.kc.addr, m.ks.addr, m.vc.addr, m.vs.addr, m.router_w.addr, m.tmpl.addr)
         };
         let head = self.head;
         // RoPE for this position.
@@ -1239,12 +1248,12 @@ impl<'a> SageEngine<'a> {
         let ych = (nh * 2 * hd).max(2 * nkv * hd);
         self.rec.dispatch(&self.vk, &self.pipes.attn_prep, &Push::new()
             .ptr(qfull).ptr(qfull + kv_off).ptr(qfull + vv_off).ptr(qn).ptr(kn).ptr(self.q.addr).ptr(self.gate.addr)
-            .ptr(kc).ptr(vc).ptr(self.rope.addr).ptr(vs)
+            .ptr(kc).ptr(ks).ptr(vc).ptr(self.rope.addr).ptr(vs)
             .i(nh as i32).i(nkv as i32).i(hd as i32).i(rot as i32).i(pos as i32).f(eps), ((nh + nkv) as u32, 1, 1));
         let n = pos + 1;
         let scale = 1.0 / (hd as f32).sqrt();
         self.rec.dispatch(&self.vk, &self.pipes.attn_partial, &Push::new()
-            .ptr(self.q.addr).ptr(kc).ptr(vc).ptr(vs).ptr(self.pm.addr).ptr(self.pl.addr).ptr(self.pacc.addr)
+            .ptr(self.q.addr).ptr(kc).ptr(ks).ptr(vc).ptr(vs).ptr(self.pm.addr).ptr(self.pl.addr).ptr(self.pacc.addr)
             .i(nh as i32).i(nkv as i32).i(n as i32).f(scale), (n.div_ceil(64) as u32, nkv as u32, 1));
         self.rec.dispatch(&self.vk, &self.pipes.attn_merge, &Push::new()
             .ptr(self.pm.addr).ptr(self.pl.addr).ptr(self.pacc.addr).ptr(self.gate.addr).ptr(self.mix.addr)
@@ -1564,7 +1573,7 @@ impl<'a> SageEngine<'a> {
             .layers
             .iter()
             .filter_map(|l| match &l.mixer {
-                Mixer::Attn { kc, vc, vs, sp: Some(s), .. } => {
+                Mixer::Attn { kc, ks, vc, vs, sp: Some(s), .. } => {
                     Some((kc.addr, vc.addr, vs.addr, s.mu.addr, s.vr.addr, s.vm.addr, s.cn.addr))
                 }
                 _ => None,
@@ -1810,9 +1819,10 @@ impl<'a> SageEngine<'a> {
                         rec.dispatch(v, &pp.p_gemm, &Push::new().ptr(out.desc).ptr(w1).ptr(pf.xr.addr).ptr(pf.yraw.addr).i(vd as i32).i(hid as i32), (hid.div_ceil(64) as u32, nw1 as u32, 1));
                         rec.dispatch(v, &pp.p_rot_out, &Push::new().ptr(out.desc).ptr(m1).ptr(pf.yraw.addr).ptr(pf.h.addr).i(hid as i32).i(hid as i32).i(1), ((hid / 128) as u32, n1 as u32, 1));
                     }
-                    Mixer::Attn { qkv, qn, kn, kc, vc, vs, o, .. } => {
+                    Mixer::Attn { qkv, qn, kn, kc, ks, vc, vs, o, .. } => {
                         let (qkv, o) = (*qkv, *o);
                         let (qn, kn, kc, vc) = (qn.addr, kn.addr, kc.addr, vc.addr);
+                        let ks = ks.addr;
                         let vs = vs.addr;
                         let (mi, ni) = map!(ident(3));
                         let (mo, no) = map!(ident_out(3));
@@ -1826,7 +1836,7 @@ impl<'a> SageEngine<'a> {
                         rec.dispatch(
                             v,
                             &pp.p_attn_prep,
-                            &Push::new().ptr(pf.y.addr).ptr(fl(&pf.y, u * ych)).ptr(fl(&pf.y, 2 * u * ych)).ptr(qn).ptr(kn).ptr(pf.q.addr).ptr(pf.gate.addr).ptr(kc).ptr(vc).ptr(pf.rope.addr).ptr(vs)
+                            &Push::new().ptr(pf.y.addr).ptr(fl(&pf.y, u * ych)).ptr(fl(&pf.y, 2 * u * ych)).ptr(qn).ptr(kn).ptr(pf.q.addr).ptr(pf.gate.addr).ptr(kc).ptr(ks).ptr(vc).ptr(pf.rope.addr).ptr(vs)
                                 .i(nh as i32).i(nkv as i32).i(hd as i32).i(rot as i32).i(pos0 as i32).f(eps).i(ych as i32),
                             ((nh + nkv) as u32, t_n as u32, 1),
                         );
@@ -1839,7 +1849,7 @@ impl<'a> SageEngine<'a> {
                             let r = ar.min(4);
                             rec.dispatch(v, &pp.p_attn_qt, &Push::new().ptr(pf.q.addr).ptr(kc).ptr(vc).ptr(vs).ptr(pf.gate.addr).ptr(pf.mix.addr).i(nh as i32).i(nkv as i32).i(pos0 as i32).f(scale).i(r as i32), (t_n.div_ceil(r) as u32, nkv as u32, 1));
                         } else {
-                            rec.dispatch(v, &pp.p_attn, &Push::new().ptr(pf.q.addr).ptr(kc).ptr(vc).ptr(vs).ptr(pf.gate.addr).ptr(pf.mix.addr).i(nh as i32).i(nkv as i32).i(pos0 as i32).f(scale), (t_n as u32, nkv as u32, 1));
+                            rec.dispatch(v, &pp.p_attn, &Push::new().ptr(pf.q.addr).ptr(kc).ptr(ks).ptr(vc).ptr(vs).ptr(pf.gate.addr).ptr(pf.mix.addr).i(nh as i32).i(nkv as i32).i(pos0 as i32).f(scale), (t_n as u32, nkv as u32, 1));
                         }
                         let od = nh * hd;
                         rec.dispatch(v, &pp.p_rot_in, &Push::new().ptr(o.desc).ptr(m1).ptr(pf.mix.addr).ptr(pf.xr.addr).ptr(0).i(od as i32).i(od as i32).i(0).f(eps), ((od / 128) as u32, n1 as u32, 1));

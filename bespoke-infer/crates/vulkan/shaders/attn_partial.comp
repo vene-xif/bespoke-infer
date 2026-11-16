@@ -5,7 +5,7 @@
 // Out: pm/pl [nh][nch], pacc [nh][nch][hd] (nch = ceil(n / 64)). Grid (nch, nkv).
 #include "common.glsl"
 layout(local_size_x = 256) in;
-layout(push_constant) uniform P { F32 q; U32 kc; U32 vc; F32 vs; F32 pm; F32 pl; F32 pacc; int nh; int nkv; int n; float scale; } pc;
+layout(push_constant) uniform P { F32 q; U32 kc; F32 ks; U32 vc; F32 vs; F32 pm; F32 pl; F32 pacc; int nh; int nkv; int n; float scale; } pc;
 const int G = 8, HD = 256, CH = 64;
 shared float sc[G][CH];
 void main() {
@@ -22,12 +22,14 @@ void main() {
     for (int i = 0; i < 8; ++i) {
         int kl = w * 8 + i, key = key0 + kl;
         if (key < pc.n) {
-            int kb = ((key * pc.nkv + kh) * HD + lane * 8) / 2;
-            vec4 ka = vec4(unpackHalf2x16(pc.kc.v[kb]), unpackHalf2x16(pc.kc.v[kb + 1]));
-            vec4 kb4 = vec4(unpackHalf2x16(pc.kc.v[kb + 2]), unpackHalf2x16(pc.kc.v[kb + 3]));
+            // q8_0 dequant (llama.cpp convention): unpackSnorm4x8(u) == c/127; ksc folded with pc.scale.
+            int base = (key * pc.nkv + kh) * HD + lane * 8;
+            float ksc127 = pc.ks.v[((key * pc.nkv + kh) * (HD / 32)) + (lane / 4)] * (127.0 * pc.scale);
+            vec4 ka = unpackSnorm4x8(pc.kc.v[base / 4]);
+            vec4 kb4 = unpackSnorm4x8(pc.kc.v[base / 4 + 1]);
             for (int h = 0; h < G; ++h) {
                 float s = add32(dot(qa[h], ka) + dot(qb[h], kb4));
-                if (lane == 0) sc[h][kl] = s * pc.scale;
+                if (lane == 0) sc[h][kl] = s * ksc127;
             }
         } else if (lane == 0) {
             for (int h = 0; h < G; ++h) sc[h][kl] = -1e30;

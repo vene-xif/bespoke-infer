@@ -5,9 +5,9 @@
 // f32 scale per 32 dims.
 #include "common.glsl"
 layout(local_size_x = 256) in;
-layout(push_constant) uniform P { F32 qraw; F32 kraw; F32 vraw; F32 qn; F32 kn; F32 q; F32 gate; U32 kc; U32 vc; F32 rope;
+layout(push_constant) uniform P { F32 qraw; F32 kraw; F32 vraw; F32 qn; F32 kn; F32 q; F32 gate; U32 kc; F32 ks; U32 vc; F32 rope;
                                   F32 vs; int nh; int nkv; int hd; int rot; int pos0; float eps; int raw_stride; } pc;
-shared float s[256], sk[256], sv[256], red[8], svb[8];
+shared float s[256], sk[256], sv[256], red[8], svb[8], skb[8];
 void main() {
     int hb = int(gl_WorkGroupID.x), row = int(gl_WorkGroupID.y), d = int(gl_LocalInvocationID.x);
     bool is_q = hb < pc.nh;
@@ -44,10 +44,26 @@ void main() {
         svb[b] = vsc;
         if ((d & 31) == 0) pc.vs.v[((pc.pos0 + row) * pc.nkv + hh) * (pc.hd / 32) + b] = vsc;
         barrier();
+        // K block scale (per 32 dims), same convention as V.
+        int bk = d >> 5;
+        float mk = 0.0;
+        for (int i = 0; i < 32; ++i) mk = max(mk, abs(sk[bk * 32 + i]));
+        skb[bk] = mk > 0.0 ? mk / 127.0 : 0.0;
+        if ((d & 31) == 0) pc.ks.v[((pc.pos0 + row) * pc.nkv + hh) * (pc.hd / 32) + bk] = skb[bk];
+        barrier();
         int h2 = pc.hd / 2;
-        if (d < h2) {
-            pc.kc.v[(((pc.pos0 + row) * pc.nkv + hh) * pc.hd) / 2 + d] = packHalf2x16(vec2(sk[d * 2], sk[d * 2 + 1]));
-        } else if (d < h2 + pc.hd / 4) {
+        // K int8: 4 dims per uint, thread d writes dims d*4..d*4+3.
+        if (d < pc.hd / 4) {
+            float k2 = skb[d >> 3];
+            uint ku = 0u;
+            for (int i = 0; i < 4; ++i) {
+                int dd = d * 4 + i;
+                float kq = k2 > 0.0 ? clamp(round(sk[dd] / k2), -127.0, 127.0) : 0.0;
+                ku |= uint(int(kq) & 255) << (i * 8);
+            }
+            pc.kc.v[(((pc.pos0 + row) * pc.nkv + hh) * pc.hd + d * 4) / 4] = ku;
+        }
+        if (d >= h2 && d < h2 + pc.hd / 4) {  // V int8 (unchanged math, branch now excludes d < h2)
             int q = d - h2;
             float v2 = svb[q >> 3];
             uint vu = 0u;
