@@ -1322,11 +1322,11 @@ impl<'a> Engine<'a> {
         let ratio = c.indexer_compress_ratio;
         let hz0 = std::time::Instant::now();
         let mut t_emb = std::time::Duration::ZERO;
-        // Strata's PLE flag (BESPOKE_PLE_FLAG=0: off): with graphs, the n-gram rows are read after the launch while the
+        // Strata's PLE flag (BESPOKE_PLE_FLAG=1, opt-in until gated): with graphs, the n-gram rows are read after the launch while the
         // graph runs the layers before the PLE layer (ple_wait holds it there); otherwise first, as before.
         let graphs_pre = self.prof.is_none() && std::env::var("BESPOKE_GRAPH").as_deref() != Ok("0")
             && (p0 + 1 <= c.indexer_budget) == (p0 + t <= c.indexer_budget);
-        let defer = graphs_pre && !c.ple_layer_ids.is_empty() && std::env::var("BESPOKE_PLE_FLAG").as_deref() != Ok("0");
+        let defer = graphs_pre && !c.ple_layer_ids.is_empty() && std::env::var("BESPOKE_PLE_FLAG").as_deref() == Ok("1");
         self.ple_defer = defer;
         if defer {
             self.ple_ctr = self.ple_ctr.wrapping_add(1);
