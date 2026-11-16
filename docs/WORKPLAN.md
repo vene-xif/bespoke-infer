@@ -304,11 +304,16 @@ per block, so it hides fully behind compute.
       image count and byte limits; advertise vision in `/v1/models` and the llama.cpp-compatible props. Gates:
       `tools/serve_matrix.py` + new checks (OCR round-trip, two images in order, the same image twice, an image in a
       later turn hitting the cache, too many / too large refused cleanly), a Pi session with an image.
-- [ ] V8 **Packed tower (opt-in, ledger; formats and measured trade-offs in quant-study 06 — pf3z 70 % decodes at
-      452 GB/s on the tower, faster than a copy; pk12 = R1):** was "pk12 tower": the host store packed (75.7 %, ~849 → ~643 MiB), slots receive packed blocks
-      (~22 MiB) and the GEMM's B-operand load decodes them (one add, one shift). Expected: speed neutral (copy already
-      hidden), −15 MiB VRAM, −206 MiB host RAM. Variant to compare: the whole packed tower resident in the MTP room for
-      the encode (one bulk copy) when room ≥ packed tower + workspace. Adopt only on a measured win.
+- [ ] V8 **Packed tower (opt-in, ledger) — format pf3z** (quant-study 06, R2; owner 2026-11-16: no reason not to):
+      the host store in pf3z (measured on this tower: 70.3 %, ~849 → ~597 MiB; decode 452 GB/s on the 3090, bit-exact).
+      Not huf (67.2 %, only ~27 MiB smaller, decodes at 209 GB/s) and not pk4 (76 %, no GPU advantage). Streaming:
+      the copy stream moves packed blocks (~20.5 MiB) into one packed slot; a pf3z decode kernel writes the block into
+      the BF16 slot the GEMMs read (~0.06 ms per block, ≤ 1.7 ms per image if not overlapped — overlap it on the copy
+      stream); later, decoding inside the GEMM's B-operand load (ZipServ's fused GEMM) removes the BF16 slot. Variant:
+      the whole packed tower resident in the MTP room for the encode (597 MiB + the ~154 MiB workspace ≈ 750 MiB ≤
+      ≈ 1.04 GiB of today's MTP slots; not with a 675 MiB Strata-format MTP blob) — one bulk copy, no streaming.
+      Gates: output bit-identical to the unpacked tower; encode time within noise at 1,024 / 2,048 tokens; host RAM,
+      VRAM and copy bytes recorded.
 - [ ] V9 **Measure and report** vs Strata's sidecar (`strata-vision`, elastic 2 GiB, 120 s idle): first-image latency
       (cold and repeat), VRAM held idle and during the encode, decode t/s after an image, text-only pf / ds unchanged
       (matched scripts), at 1,024 and 2,048 image tokens. LOG entries, HANDOFF §5, STATUS.
@@ -317,6 +322,24 @@ per block, so it hides fully behind compute.
 (`BESPOKE_VISION_MAX_TOKENS`). Encode speed is a priority — caps above 1,024 were slow in the owner's experience, so V2 /
 V3 optimize the tower's speed at 1,024 and 2,048 tokens alike (attention grows with the square of the patch count).
 Video (`<|video_pad|>`, temporal patches > 1) is out of scope until asked for.
+
+## L · Low priority — no blockers, do when convenient (owner, 2026-11-16)
+
+Not on the parity path; CPU / disk work that may run between tracks, never during a benchmark (packing reads and
+writes ~180 GB on the NVMe that serves the n-gram reads — quiet window only, as for pk12).
+
+- [ ] L1 **n-gram table in Huffman pages, 4 KiB-aligned** (quant-study 06, R3p; lossless, replaces pk12 on disk).
+      Layout: **19 rows per 4,096-byte page, page-aligned** — 19 u16 row offsets, the 19 rows' sign+mantissa bytes
+      (19 × 160, fixed positions) and their exponent codes (per-table canonical Huffman, length-limited to 12 bits, one
+      4096-entry decode table). A row read = exactly one 4 KiB block (pk12's unaligned 241-byte rows straddle two
+      blocks ~6 % of the time). Pages over budget (0.18 % measured) spill: a page bitmap (~2 MB in RAM) + their rows
+      as pk12 in a side file. Measured on the 128M-value sample (`bespoke-infer/tools/bf16pack/ng4k.py` on the `ngram` data set): **67.5 % of BF16,
+      ~69 GB instead of 78 GB.** Decode on the gather thread (~160 table lookups per row, negligible next to the read).
+      Work: packer + reader in `crates/model/src/ngram_pack.rs` (new format beside pk12, kept as the fallback), the
+      engine's n-gram gather (cuda L-145 / L-160 / L-161 paths) and the hot set (L-161: its in-memory rows unchanged).
+      Gates: every row decodes to the BF16 original (full pass, as the pk12 packer does); prefill outputs byte-identical
+      (sim/pfab.sh) and decode fingerprints identical; fresh-prompt prefill (sim/fng.sh, interleaved ×2) no slower;
+      disk size recorded. Delete the pk12 table only after the gates pass.
 
 ## Parked (not on this plan)
 

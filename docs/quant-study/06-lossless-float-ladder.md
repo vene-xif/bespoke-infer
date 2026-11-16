@@ -172,3 +172,19 @@ python3 bespoke-infer/tools/bf16pack/example.py tower 3 100     # the worked exa
 
 Each run prints, per format: bits per value, % of the original, CPU and GPU decode GB/s, `cpu+gpu` when both decodes
 matched the original bit for bit, the size breakdown, and notes.
+
+## Addendum: R3p on disk, 4 KiB-aligned (for the n-gram table, WORKPLAN L1)
+
+The R3p pages above are 3,504 bytes and hold only exponent codes; on disk, a row read must stay inside one 4 KiB
+block and bring its sign+mantissa bytes with it (the table is read at the drive's IOPS limit, cuda L-160). Measured
+on the same n-gram sample (`ng4k.py`): pages of R rows in 4,096 aligned bytes, each row = u16 offset + 160
+sign+mantissa bytes + its exponent codes (mean 214.2 B):
+
+| Rows per 4 KiB page | Bytes per row | Pages spilled | Size vs BF16 | Full table |
+|---|---|---|---|---|
+| 16 | 256.0 | 0.012 % | 80.0 % | 81.9 GB |
+| 18 | 227.6 | 0.011 % | 71.1 % | 72.8 GB |
+| **19** | **215.6** | **0.178 %** | **67.5 %** | **69.1 GB** |
+| pk12 today (unaligned) | 241 | — | 75.3 % | 78 GB |
+
+19 rows per page: every row is one aligned 4 KiB read (pk12 rows straddle two blocks ~6 % of the time).
