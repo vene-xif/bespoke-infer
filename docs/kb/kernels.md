@@ -46,3 +46,22 @@ EXL3 weights are trellis-coded, with Hadamard rotations on the input and output 
 ## CPU expert kernels (GGUF)
 - AVX-VNNI i-quant rows, decoded once per 32 values for all verify rows (already Strata's scheme); gathered IQ3_XXS
   decode ADOPTED (L-163). `target/release/cpu_gguf_bench` measures them on real expert shapes streamed from RAM.
+- **At the hardware limit (cpu L-002, cuda L-168):** one core spends 8.75 cycles per 32-value IQ3_XXS sub-block at one
+  row vs 8.30 for the decode alone (two gathers: `vpgatherdd` 4.4 + `vpgatherdq` 3.3 cycles on Golden Cove); per extra
+  row 1.5 cycles. Five threads sit at the roofline knee (one thread needs ~7.6 GB/s, DRAM gives ~40). Ours = Strata's
+  per core (205 / 222 / 261 µs vs 194-230 / 228 / 256 at 1 / 2 / 3 rows).
+- **What got it there:** decode monomorphized per type (no runtime type `match` / `OnceLock` per sub-block); one
+  sub-block decoded at a time and applied to every row; f32 vector accumulators with one hsum per row; Strata's
+  per-block prefetch 2 KB ahead; `vpdpwssd` in `asm!` (see pitfall); pipelined pool pass (no gate/up → down barrier, h
+  quantized once per job: −4 % served).
+- **Pitfall — LLVM and VNNI:** `_mm256_dpwssd_avx_epi32` is lowered to `vpmaddwd` + `vpaddd` (two port 0/1 uops instead of
+  one), after which the scheduler hoists all eight gathers of a super-block with spills: +15-30 % on the row kernel.
+  Keep `vpdpwssd` in `asm!` (opaque, one uop). `vpdpbusd` has no split form and is safe as an intrinsic. Always read the
+  disassembly of a hot SIMD loop next to the reference's (GCC kept Strata's loop as written).
+- **Pitfall — measure the bench's premise:** "the down phase is DRAM-bound, prefetch its weights during the compute-bound
+  gate/up" (BESPOKE_CPU_DNPF) made gate/up +22 µs and down no faster: both phases share the same DRAM ceiling at five
+  threads. Check per-thread busy (BESPOKE_POOL_STATS) and the stream ceiling (`tools/parity/cpu/stream.c`) first.
+- **Worth of a faster CPU tier:** BESPOKE_CPU_FAKE_US sweep — hidden up to ~50 µs per expert, then ~0.02 ms per round per
+  µs per expert; the tier now costs ~1 ms per round in total. Measured but not built: 6th core −11 % (needs the GPU host
+  thread to compute while waiting, Strata's design), SMT −3.5 %, one gather from a 16 KB signed [sign nibble][grid]
+  table −4 % decode / −17 % per-row ops. Rejected: signs by pdep + parity (vector ports are the bound, +9 %).

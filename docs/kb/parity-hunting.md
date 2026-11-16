@@ -49,6 +49,9 @@ once it was measured on the critical path, per layer, controlling for confounder
 | Pinned uploads in the prefill MoE chunk loop | ADOPTED (harmless) | byte-identical, no measurable gain |
 | PLE flag (graph launched before the n-gram read) | OPT-IN | the read is 0.05 ms per verify step here |
 | More n-gram reader threads / io_uring | not useful | the table's drive (Kingston NV2) caps at ~190k IOPS; we read at ~185k |
+| Strata's host thread as a 6th CPU-tier participant (pool pinned 0/1 + 2..10) | REJECTED as tried | shares core 0 with the GPU host thread: dec32k +5-10 %; bench says a free 6th core is −11 % per expert |
+| CPU-tier row kernel brought to Strata's per-core speed (cpu L-002) | ADOPTED | one core 263 → 205 µs (1 row); 5-thread post −14..−20 %; served −12 % per expert; decode within noise (tier worth ~1 ms/round, L-168) |
+| Pipelined CPU pool pass (no gate/up → down barrier) | ADOPTED (BESPOKE_CPU_PIPE=0 off) | served post −4 % |
 
 **Where the decode gap is (2026-11-16, final measurement of the day):** not in staging — Strata fetches over PCIe in
 as many layers (22.2 vs 23.8 per round) at the same cost (384 vs 392 µs). We lose ~40 µs in each non-staged layer (158 vs
@@ -77,7 +80,13 @@ staging work (DMA, mapped, blocks, slot sizes) targeted a cost the reference pay
   exports them is a silent no-op (the 2026-11-16 "CPU tier off" arm matched base to the digit). `tools/parity/abl.sh`
   now writes arm values into the run's config copy (`ablcfg.py`).
 - **`pgrep -f` / `pkill -f` with a pattern that also appears in your own command line** matches itself.
-- **Hardware facts first**: before optimizing an I/O path, measure the device ceiling (`fio` on the actual file).
+- **Hardware facts first**: before optimizing an I/O path, measure the device ceiling (`fio` on the actual file). For a
+  CPU kernel: the DRAM stream ceiling and the cycle cost of its key instructions (`tools/parity/cpu/{stream,ports}.c`).
+- **Before speeding up a stage, measure what it is worth**: a fake mode that answers after a set delay (BESPOKE_CPU_FAKE_US)
+  gives the slope and the knee. The CPU tier's −12 % per expert was invisible in decode because it was ~1 ms per round in
+  total; a day of node traces had attributed 3.1 ms of GPU waiting to it.
+- **Compare compiled code, not source**: Strata's and our row kernels were the same algorithm; LLVM split `vpdpwssd` and
+  re-materialized gather masks where GCC did not (kernels.md, CPU expert kernels).
 
 ## Pointers
 

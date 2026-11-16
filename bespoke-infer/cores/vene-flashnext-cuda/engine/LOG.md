@@ -2482,3 +2482,29 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   13.29 / 12.41; + adapt 12.42 / 12.16, 13.51 / 12.13 — no gain yet. Next: what Strata's MTP (Strata-data/mtp/rt) does
   differently (WORKPLAN A1).
 - Bug seen (WORKPLAN A4): CUDA OOM on the turn512 prefill after a decode whenever the CPU cap > 2.
+
+## L-168 · CPU tier: kernel at the gather limit, pipelined pass; what a faster CPU tier is worth (fake-latency sweep)
+
+- **Date:** 2026-11-17. Kernel work and hardware ceilings: `crates/cpu/LOG.md` L-002 (`tools/parity/cpu`).
+- **Served post (BESPOKE_CPU_STATS):** 177.3 µs per post at 1.75 experts (101 µs each, commit 5f23ab3) → 155.7-157.4 at
+  1.75 (89 µs each, ab5a6e6). In a post (kern4, PHASES): ~13 µs assembly outside `forward`, 2.5 µs x quantization,
+  then the pool; workers busy 139 of ~152 µs in the pool.
+- **What the CPU post time is worth (abl kern2, BESPOKE_CPU_FAKE=1 + BESPOKE_CPU_FAKE_US: the post answers after N µs
+  per expert without computing; identical text across fake arms, so ms per round compares):**
+
+  | fake µs/expert | dec8k s11 | dec8k s22 | dec32k s11 | dec32k s22 (ms / round) |
+  |---|---|---|---|---|
+  | 0 | 23.8 | 25.6 | 26.5 | 27.2 |
+  | 50 | 23.8 | 25.6 | 26.5 | 27.2 |
+  | 100 | 24.9 | 26.6 | 27.2 | 28.2 |
+
+  Up to ~50 µs per expert (~90 µs per post) the CPU tier is fully hidden behind the GPU's own work in the layer; past it
+  ~0.02 ms per round per µs per expert. At today's 89 µs per expert the tier costs ~0.8-1 ms per round (~4 %) over an
+  instant one: the cap on every remaining CPU-tier trick (6th core via the host thread, SMT, one-gather decode —
+  together ≲ 0.5 ms per round).
+- **Served decode A/B old vs new kernel (kern1, ×3 seeds):** dec8k 11.42 vs 11.46, dec32k 11.84 vs 11.83 ms/token
+  means — within seed noise (±0.5), as the sweep predicts for −12 µs per expert.
+- **Read:** the CPU tier is no longer where the decode gap to Strata is (it was 3.1 ms of GPU wait per round on
+  2026-11-16 by node trace; the sweep bounds the remaining CPU-attributable cost at ~1 ms). Next: the GPU side of the
+  non-staged layers (~40 µs per layer, route + uplan + post vs Strata's route + doorbell) and the staged layers.
+- **Verdict:** ADOPTED (cpu L-002).

@@ -1967,3 +1967,18 @@ Strata's iq256 multi-token kernel (native_gu_rows_impl, nt ≥ 2) amortizes the 
 **Resume here:** read Strata `src/kernels/cpu/native_expert.cpp` (native_gu_rows_impl L371, native_down_rows_impl
 L517), `iq_avx2.cpp`, `iq_avx2_rows.inl` against ours `crates/cpu/src/gguf.rs` (forward / dot_n / unpack_sb); port
 the multi-token decode, then the single-token path; re-run both benches (commands above, under the gpu.lock).
+
+## 2026-11-17 · CPU tier at the hardware limit; what it is worth (cpu L-002, cuda L-168)
+
+- One core, IQ3_XXS gate/up rows: 263 / 307 / 371 µs (1 / 2 / 3 rows) → 205 / 222 / 261, Strata 194-230 / 228 / 256.
+  Causes found by comparing disassembly with Strata's GCC build: runtime type dispatch in the hot loop, LLVM splitting
+  `vpdpwssd` (now `asm!`), per-super-block hsums. Down rows were already at parity.
+- Hardware: the kernel runs at 8.75 cycles per sub-block vs 8.30 for the decode alone (two gathers): at the gather
+  limit. Five threads at the roofline knee (DRAM ~40 GB/s measured, 51.2 theoretical; 38 GB/s demanded).
+- 5-thread post −14..−20 % (bench); pipelined pool pass −4 % (served); served post 177 → 156 µs (−12 % per expert).
+- Served decode unchanged within noise. Fake-latency sweep: the CPU tier is hidden up to ~50 µs per expert and costs
+  ~1 ms per round in total now — every remaining CPU trick (6th core via the host thread −11 %, SMT −3.5 %,
+  one-gather decode ~6-8 %) is worth ≲ 0.5 ms per round.
+- Tools: `bespoke-infer/tools/parity/cpu/` (Strata split / hot bench, port and stream microbenchmarks); `abl.sh` gained
+  per-arm `TGT=` (A/B another build) and per-run log dirs. Old build kept at `/mnt/barbara/bespoke/wt-old` (5f23ab3).
+- Next: the GPU side of the decode gap (non-staged layers ~40 µs each; staged layers), not the CPU tier.
