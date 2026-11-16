@@ -6784,9 +6784,10 @@ impl<'a> Engine<'a> {
         let sh = format!("{p}.shared_expert");
         // Strata's shared-expert fork (verify.cpp sh_fork, default on CUDA): the shared expert on its own stream while the
         // routed experts' phase 0 runs; joined before phase 1 / the combine. Its buffers are freed on that stream only
-        // after the combine (re-join below), so no free races its reader inside the graph. BESPOKE_SH_FORK=0: in line.
+        // after the combine (re-join below), so no free races its reader inside the graph. Opt-in (BESPOKE_SH_FORK=1):
+        // deterministic greedy bench 2026-11-16 (gpu-spec-eval 8k, 5 reps) 70.3-71.2 t/s with it vs 73.4-73.8 without.
         let shn = [format!("{sh}.gate_proj"), format!("{sh}.up_proj"), format!("{sh}.down_proj")];
-        let fork = std::env::var("BESPOKE_SH_FORK").as_deref() != Ok("0") && shn.iter().all(|n| self.gg_lin.contains_key(n));
+        let fork = std::env::var("BESPOKE_SH_FORK").as_deref() == Ok("1") && shn.iter().all(|n| self.gg_lin.contains_key(n));
         let ss = if fork { self.sh_stream.clone() } else { s.clone() };
         if fork {
             let ev = s.record_event(None)?;
