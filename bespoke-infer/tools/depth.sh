@@ -20,8 +20,12 @@ if [ "$ENGINE" = strata ]; then
   URL=http://127.0.0.1:8647
   for i in $(seq 240); do curl -fsS -m 4 $URL/v1/models >/dev/null 2>&1 && break; sleep 5; done
 else
-  cd $W/bespoke-infer/configs
-  $W/target/release/bespoke-shell ${CFG:-$W/bespoke-infer/configs/shell-vene-gguf.toml} > $O/shell.log 2>&1 &
+  # Cold prefills: an empty prompt-cache spill directory per run (the bundle's pcache-q8 persists checkpoints on disk,
+  # so a repeated prompt would resume from one).
+  rm -rf $O/pc; mkdir -p $O/pc
+  sed -e "s#\"../../target/release/#\"$W/target/release/#" -e "s#^BESPOKE_PCACHE_DIR = .*#BESPOKE_PCACHE_DIR = \"$O/pc\"#" \
+      ${CFG:-$W/bespoke-infer/configs/shell-vene-gguf.toml} > $O/shell.toml
+  $W/target/release/bespoke-shell $O/shell.toml > $O/shell.log 2>&1 &
   SP=$!
   URL=http://127.0.0.1:8095
   for i in $(seq 60); do curl -s -m 1 $URL/health >/dev/null && break; sleep 1; done
@@ -31,7 +35,7 @@ PROF_SEED=$SEED MODE=$MODE python3 $T/depth_points.py $URL $O $POINTS > $O/point
 if [ "$ENGINE" = strata ]; then
   journalctl --user -u ab-prof --no-pager -o cat > $O/engine.log 2>/dev/null; systemctl --user stop ab-prof
 else
-  cp /mnt/barbara/bespoke/shell-logs/core-qwen3.8-flash-next.log $O/engine.log 2>/dev/null; kill $SP
+  cp /mnt/barbara/bespoke/shell-logs/core-qwen3.8-flash-next.log $O/engine.log 2>/dev/null; kill $SP; rm -rf $O/pc
 fi
 for i in $(seq 120); do [ -z "$(pgrep -x vene-flashnext-)" ] && [ "$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits)" -lt 1000 ] && break; sleep 2; done
 kill $SMI
