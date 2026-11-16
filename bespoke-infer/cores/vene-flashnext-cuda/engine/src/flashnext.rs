@@ -3715,6 +3715,9 @@ impl<'a> Engine<'a> {
         let bucket = (!dense) as usize;
         if graphs_on {
             if self.graphs[bucket].is_none() {
+                if vram_log_on() {
+                    vram_log(&format!("decode graph capture (bucket {bucket}, pos {})", self.pos));
+                }
                 s.begin_capture(cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
                 let r = self.step_body();
                 let g = s.end_capture(cudarc::driver::sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH)?;
@@ -4381,6 +4384,9 @@ impl<'a> Engine<'a> {
             let bucket = (!dense) as usize + 2 * self.mtp_mode;
             let res = (|| -> Result<()> {
                 if self.graphs_mtp[bucket].is_none() {
+                    if vram_log_on() {
+                        vram_log(&format!("draft graph capture (bucket {bucket})"));
+                    }
                     s.begin_capture(cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
                     let r = self.mtp_body(true);
                     let g = s.end_capture(cudarc::driver::sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH)?;
@@ -5754,9 +5760,33 @@ impl<'a> Engine<'a> {
 }
 
 /// An uninitialized device buffer from the stream-ordered pool (every temporary here is fully written before use).
+#[track_caller]
 pub(crate) fn tmp<T: cudarc::driver::DeviceRepr>(stream: &Arc<cudarc::driver::CudaStream>, n: usize) -> Result<CudaSlice<T>> {
+    let at = std::panic::Location::caller();
     // SAFETY: callers write every element before reading it.
-    Ok(unsafe { stream.alloc::<T>(n)? })
+    match unsafe { stream.alloc::<T>(n) } {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            // WORKPLAN S2: an OOM names its buffer.
+            if vram_log_on() {
+                vram_log(&format!("ALLOC FAILED {} MiB at {}:{}", (n * std::mem::size_of::<T>()) as f64 / 1048576.0, at.file(), at.line()));
+            }
+            Err(anyhow!("device alloc of {} bytes at {}:{}: {e}", n * std::mem::size_of::<T>(), at.file(), at.line()))
+        }
+    }
+}
+
+/// BESPOKE_VRAM_LOG=1 (WORKPLAN S2): free / used VRAM at prefill start / end, before each graph capture and on any
+/// failed `tmp` allocation (with its size and call site).
+pub(crate) fn vram_log_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("BESPOKE_VRAM_LOG").as_deref() == Ok("1"))
+}
+
+pub(crate) fn vram_log(site: &str) {
+    if let Ok((free, total)) = cudarc::driver::result::mem_get_info() {
+        eprintln!("[vram] {site}: free {} MiB, used {} MiB", free >> 20, (total - free) >> 20);
+    }
 }
 
 pub(crate) fn dget<'m>(dense: &'m HashMap<String, Dense>, name: &str) -> Result<&'m Dense> {

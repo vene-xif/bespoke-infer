@@ -1331,6 +1331,9 @@ impl<'a> Engine<'a> {
         let key = (t, (!first_dense) as usize);
         if graphs_on {
             if !self.graphs_m.contains_key(&key) {
+                if crate::flashnext::vram_log_on() {
+                    crate::flashnext::vram_log(&format!("verify graph capture ({t} rows, pos {p0})"));
+                }
                 s.begin_capture(cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
                 let r = self.step_body_multi(t, p0);
                 let g = s.end_capture(cudarc::driver::sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH)?;
@@ -1738,8 +1741,14 @@ impl<'a> Engine<'a> {
     fn prefill_pass(&mut self, tokens: &[u32], ngram_ids: &[Vec<u64>], logits: u8) -> Result<Vec<Vec<f32>>> {
         // KV streaming (Phase K): one staging copy per layer for the whole pass, dropped when the pass ends.
         self.kv_pf_end = self.pos + tokens.len();
+        if crate::flashnext::vram_log_on() {
+            crate::flashnext::vram_log(&format!("prefill pass start (pos {}, {} tokens)", self.pos, tokens.len()));
+        }
         let r = self.prefill_pass_inner(tokens, ngram_ids, logits);
         self.kv_pf_done();
+        if crate::flashnext::vram_log_on() {
+            crate::flashnext::vram_log(&format!("prefill pass end (pos {}){}", self.pos, if r.is_err() { " FAILED" } else { "" }));
+        }
         r
     }
 
