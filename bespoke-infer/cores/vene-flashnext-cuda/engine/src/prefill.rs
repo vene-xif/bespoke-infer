@@ -164,7 +164,8 @@ impl PrefillKernels {
             gdn2: f("gdn_seq2")?,
             gdn_prep: f("gdn_prep")?,
             gdn_seq3: f("gdn_seq3")?,
-            gdnc_prep: f("gdnc_prep")?,
+            // Strata's gdn_tc_prep: the chunk's Gram products on the tensor cores (BESPOKE_PF_GDN_TC=0: the FFMA form)
+            gdnc_prep: f(if std::env::var("BESPOKE_PF_GDN_TC").as_deref() == Ok("0") { "gdnc_prep" } else { "gdnc_prep_tc" })?,
             gdnc_scan: {
                 let g = f("gdnc_scan")?;
                 // 2 x k / q images + scalars, v, T / P (kernels/prefill.cu GDNC_SMEM).

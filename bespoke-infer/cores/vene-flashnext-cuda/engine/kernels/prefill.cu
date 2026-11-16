@@ -2339,7 +2339,23 @@ __device__ __forceinline__ void mma3(float* c, const uint32_t* ah, const uint32_
 // grid (nch, nk), 256 threads. Tokens t0 + ch * 32 .. of the call (< T). Outputs per chunk:
 //   kq [ch][kh][4: k hi, k lo, q hi, q lo][32][128] bf16; tp [ch][vh][4: T hi, T lo, P hi, P lo][32][32] bf16;
 //   sc [ch][vh][32] float4 (beta, exp(gamma), exp(gamma_L - gamma), exp(gamma_L)). Past T: zero k / q / beta, gate 0.
-extern "C" __global__ void __launch_bounds__(256) gdnc_prep(const float* __restrict__ conv, int conv_stride, const float* __restrict__ a,
+__device__ __forceinline__ void mma_f16(float* c, const uint32_t* a, uint32_t b0, uint32_t b1)
+{
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+// x0, x1 (x 2^8) -> f16 hi / lo pairs packed as m16n8k16 operand registers (Strata's gdn_tc split)
+__device__ __forceinline__ void f16_split2(float x0, float x1, uint32_t& h, uint32_t& l)
+{
+    x0 *= 256.f; x1 *= 256.f;
+    const __half h0 = __float2half_rn(x0), h1 = __float2half_rn(x1);
+    const __half l0 = __float2half_rn(x0 - __half2float(h0)), l1 = __float2half_rn(x1 - __half2float(h1));
+    h = (uint32_t) __half_as_ushort(h0) | ((uint32_t) __half_as_ushort(h1) << 16);
+    l = (uint32_t) __half_as_ushort(l0) | ((uint32_t) __half_as_ushort(l1) << 16);
+}
+template <bool TC>
+__device__ __forceinline__ void gdnc_prep_body(const float* __restrict__ conv, int conv_stride, const float* __restrict__ a,
                                                             const float* __restrict__ b, const void* __restrict__ a_log,
                                                             const void* __restrict__ dt_bias, int pwtype, int nk, int nv, int t0, int T,
                                                             __nv_bfloat16* __restrict__ kq, __nv_bfloat16* __restrict__ tp, float4* __restrict__ sc)
@@ -2378,6 +2394,46 @@ extern "C" __global__ void __launch_bounds__(256) gdnc_prep(const float* __restr
             bf_split(sq[t][r], h, l); o[2 * GC * 128 + p] = h; o[3 * GC * 128 + p] = l;
         }
     }
+    if constexpr (TC)
+    {   // Strata's gdn_tc_prep_kernel: the Gram products on the tensor cores — f16 hi / lo images x 2^8, three products
+        // (lo.hi, hi.lo, hi.hi) per m16n8k16 step, f32 accumulators (within ~3 x 2^-22 of the FFMA form). Warp w: matrix
+        // w >> 2 (0: k_t.k_i, 1: q_t.k_i), m-tile (w >> 1) & 1, n-tiles 2 (w & 1) and 2 (w & 1) + 1.
+        const int gsel = warp >> 2, mt = (warp >> 1) & 1, nt0 = (warp & 1) * 2, gid = lane >> 2, t4 = lane & 3;
+        float (*ar)[129] = gsel ? sq : sk;
+        float acc[2][4] = {};
+        const int r0 = mt * 16 + gid;
+#pragma unroll
+        for (int ks = 0; ks < 8; ++ks)
+        {
+            const int k0 = ks * 16 + t4 * 2;
+            uint32_t ah[4], al[4];
+            f16_split2(ar[r0][k0], ar[r0][k0 + 1], ah[0], al[0]);
+            f16_split2(ar[r0 + 8][k0], ar[r0 + 8][k0 + 1], ah[1], al[1]);
+            f16_split2(ar[r0][k0 + 8], ar[r0][k0 + 9], ah[2], al[2]);
+            f16_split2(ar[r0 + 8][k0 + 8], ar[r0 + 8][k0 + 9], ah[3], al[3]);
+#pragma unroll
+            for (int j = 0; j < 2; ++j)
+            {
+                const int nn = (nt0 + j) * 8 + gid;
+                uint32_t bh0, bl0, bh1, bl1;
+                f16_split2(sk[nn][k0], sk[nn][k0 + 1], bh0, bl0);
+                f16_split2(sk[nn][k0 + 8], sk[nn][k0 + 9], bh1, bl1);
+                mma_f16(acc[j], al, bh0, bh1);
+                mma_f16(acc[j], ah, bl0, bl1);
+                mma_f16(acc[j], ah, bh0, bh1);
+            }
+        }
+        float (*dst)[GC + 1] = gsel ? sqk : skk;
+#pragma unroll
+        for (int j = 0; j < 2; ++j)
+        {
+            const int col = (nt0 + j) * 8 + t4 * 2;
+            const float u = 1.f / 65536.f;
+            dst[r0][col] = acc[j][0] * u; dst[r0][col + 1] = acc[j][1] * u;
+            dst[r0 + 8][col] = acc[j][2] * u; dst[r0 + 8][col + 1] = acc[j][3] * u;
+        }
+    }
+    else
     {   // lane i, rows warp + 8m: k_t.k_i and q_t.k_i
         float kk[4] = {}, qk[4] = {};
         for (int r = 0; r < 128; ++r)
@@ -2433,6 +2489,13 @@ extern "C" __global__ void __launch_bounds__(256) gdnc_prep(const float* __restr
     }
     sc[((size_t) ch * nv + vh) * GC + i] = make_float4(bt, expf(gam), expf(gl - gam), expf(gl));
 }
+#define GDNC_PREP_K(NAME, TC) \
+    extern "C" __global__ void __launch_bounds__(256) NAME(const float* __restrict__ conv, int conv_stride, const float* __restrict__ a, \
+        const float* __restrict__ b, const void* __restrict__ a_log, const void* __restrict__ dt_bias, int pwtype, int nk, int nv, int t0, \
+        int T, __nv_bfloat16* __restrict__ kq, __nv_bfloat16* __restrict__ tp, float4* __restrict__ sc) \
+    { gdnc_prep_body<TC>(conv, conv_stride, a, b, a_log, dt_bias, pwtype, nk, nv, t0, T, kq, tp, sc); }
+GDNC_PREP_K(gdnc_prep, false)
+GDNC_PREP_K(gdnc_prep_tc, true)
 
 __device__ __forceinline__ void gc_cp16(void* dst, const void* src)
 {
