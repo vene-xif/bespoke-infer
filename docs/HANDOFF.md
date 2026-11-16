@@ -107,6 +107,22 @@ different agent, Bespoke-Harness is out of scope, the web UI comes after the cor
 
 ## 5. Where things stand (numbers, 2026-11-16, GGUF bundle `configs/shell-vene-gguf.toml`)
 
+**Current state after Q1–Q3 + the S pass (2026-11-16, branch `wip/vene-plan`, WORKLOG "S · Current-state pass"):**
+
+| Point | Ours | Strata | Gap |
+|---|---|---|---|
+| dec8k ms/token (4–5 seeds) | 11.12 ± 0.17 | 10.33 ± 0.13 | +7.6 % |
+| dec32k ms/token | 12.42 ± 0.43 | 10.68 ± 0.13 | +16 % |
+| pf8k / pf32k tok/s | 2,366 / 2,401 | 2,506 / 2,744 | −6 / −12 % |
+| pf64k / pf128k tok/s (1 run) | 2,303 / 2,218 | 2,789 / 2,555 | −17 / −13 % |
+| dec64k / dec128k ms/token (2–3 runs, noisy) | ~12.3 / ~13.0 | ~11.3 / ~11.9 | ~+9 % |
+| 200k | prefill OOM (C1, partly fixed) | 2,418 tok/s, ~12.0 ms | — |
+| tokens per round (greedy, identical text) | 2.49 / 2.49 / 2.15 | 2.35 / 2.14 / 2.03 | ours better |
+| peak VRAM | ~24.2 GB | 23.4 GB | |
+
+Decode gap = per-round cost (staging, experts, routing, dense; see WORKLOG S5); the drafter is better than Strata's.
+The older numbers below predate Q1–Q3 and the S pass.
+
 - Main model: unsloth UD-IQ3_XXS GGUF in our core (Phase G). Bundle: CPU tier cap 2 on 5 pinned workers (2,4,6,8,10),
   MTP, KV q8 (stored; streamed, 32k cells resident), n-gram table pk12 (**lossless; on disk** — only a ≤500 MiB hot set
   in memory, BESPOKE_NG_HOT_MIB, L-161).

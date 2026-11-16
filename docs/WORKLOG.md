@@ -1772,3 +1772,43 @@ Entry template:
   the file has it, checked at load) without measurable quality change; the HC Q8_0 halves the decode HC reads.
 - Not done: Q2 (2) the MTP layer's router from an exact source (EXL3 checkpoint F16 still; affects drafts only).
 - Next: S pass (Strata half running since 07:58; Bespoke half `sim/oqueue.sh` launched).
+
+## S · Current-state pass (S1–S7) · 2026-11-16
+- Done: S1 inputs (`tools/depth_inputs.py` → `sim/depth-inputs.json`: 8k / 32k / 64k / 128k / 200k, distinct cold
+  prefixes); S2 tools (`tools/depth_points.py`, `tools/depth.sh` with 1 Hz nvidia-smi, NSYS=node|graph captures,
+  fresh prompt-cache dir per run; engine `BESPOKE_VRAM_LOG=1`); S3 depth sweeps both engines (seeds 11 / 22); S4
+  greedy matched text + seeds 11–55 at dec8k / dec32k; S5 nsys step maps (dec8k / dec128k node, pf32k / pf128k
+  graph) both engines; S6 the 200k reproduction. Engine = branch `wip/vene-plan` (Q1–Q3 in). All outputs in
+  `/mnt/barbara/bespoke/sim/depth/` and `sim/gs/s4-*`.
+- Measured (sampled, temperature 1.0):
+  - dec8k / dec32k, 4–5 seeds: ours 11.12 ± 0.17 / 12.42 ± 0.43 ms/token, Strata 10.33 ± 0.13 / 10.68 ± 0.13
+    (+7.6 % / +16 %). pf8k / pf32k: ours 2,366 / 2,401 tok/s, Strata 2,506 / 2,744 (−5.6 % / −12.5 %).
+  - Depth (single 512-token decodes; seeds 11 / 22, noisy): decode 32k / 64k / 128k ours ~13.2 / 12.3 / 13.0 ms,
+    Strata ~12.0 / 11.3 / 11.9 (s22 slower than s11 on both); 200k Strata 11.5 / 12.5. Prefill (our clean run, no
+    stats flags) 32k / 64k / 128k 2,280 / 2,303 / 2,218 tok/s vs Strata 2,830 / 2,789 / 2,555 (−19 / −17 / −13 %);
+    200k Strata 2,418. Peak VRAM ours ~24.2 GB, Strata 23.4 GB. Strata's prompt_n is ~+470 tokens at 128k / 200k
+    (its template). BESPOKE_PF_TIME (per-layer syncs) slows our prefill ~10 %: stats runs aren't speed numbers.
+  - **A1.1 drafter verdict (S4, greedy, identical text):** ours needs 6–14 % *fewer* rounds (32k 205 vs 218, 64k 206
+    vs 239, 128k 238 vs 252 — 128k texts diverge after 47 chars); ms per round ours 33.4 / 29.9 / 30.1 vs 26.2 /
+    22.7 / 22.2. The drafter is not the gap; per-round cost is (+27–35 %). Per the decision rule: skip A1.2 / A1.3
+    as gap-closers, go to staging / A5 / A6.
+  - S5 decode per round (nsys node traces, ms; ours vs Strata): dec8k staging 8.46 vs 4.71, experts 7.47 vs 6.11,
+    dense 8.59 vs 8.03, cpu_wait 3.47 vs 2.86, routing 0.87 vs 0.25, attention 1.57 vs 1.12, draft head 0.34 vs 0.02,
+    HC 2.71 vs 3.79 (ours faster). dec128k: staging 5.54 vs 3.18, experts 6.57 vs 5.85, dense 8.14 vs 6.88, attention
+    3.12 vs 2.53, routing 0.87 vs 0.26. Attention grows with depth at the same rate in both (+1.55 vs +1.41 ms).
+  - S5 prefill (graph traces, ms): pf32k window 14,118 vs 11,552 — experts 4,533 vs 4,694 and attention 1,409 vs
+    1,424 at parity; HC 1,980 vs 1,088; dense (ours hg7 1,886 + dense_gemm2_bf 879 + …) 3,033 vs 2,672; GDN 837 vs
+    680; idle 2,057 vs 876. pf128k: attention 8,265 vs 9,256 (ours better), HC 8,251 vs 4,363, dense ~12,760 vs
+    11,317, idle 4,171 vs 3,099. New: the Q2 bf16 router / gate GEMM (`dense_gemm2_bf`, plain WMMA) takes 879 ms at
+    pf32k — a B4 target (Q2's served A/B was equal, so no regression).
+  - **S6 / C1:** reproduced: the 200k prompt fails in prefill (HTTP 500), first at the pass from 131,072.
+    BESPOKE_VRAM_LOG named it: the shared expert's output (`gg_rows_gemm` y, 160 MiB) with ~190 MiB free. Causes:
+    the prefill expert pool's reserve omitted depth-dependent buffers — the KV-streaming staging copy (~3.1 KB per
+    cell) and the QSA block scores (ub × ctx / 4 floats) — fixed (committed); with both, every 16k pass up to
+    196,608 succeeds when the pool is small, and decode after a 200k prompt runs (13.17 ms/token at 204,642;
+    verify / draft graph captures fine). Still failing: a pass at 147,456 when free VRAM has drifted down
+    (~2.48 → 2.13 GB at pass start, 1.39 → 0.56 GB at pass end): the pass size is fitted once per prompt with 80 KB
+    per token; needs a depth-aware per-pass fit (C1 proper).
+- Next: C1 (depth-aware pass size), then the decode plan re-ordered by S5: staging (+3.8 ms/round) → experts / A7
+  (+1.4) → A6 routing (+0.6) → A5 dense (+0.6..1.3) → draft head (+0.3); prefill: HC (B7 / B3), host idle (B1 / B2),
+  dense (B4 incl. dense_gemm2_bf).
