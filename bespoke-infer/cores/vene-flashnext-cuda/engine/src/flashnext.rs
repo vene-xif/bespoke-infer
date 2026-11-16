@@ -6288,6 +6288,34 @@ impl<'a> Engine<'a> {
         Ok(())
     }
 
+    /// A5.1: x [rows][k] → q8_1 blocks (36 bytes per 32 values) for mmvq_q6k.
+    pub(crate) fn q81_quantize(&self, x: &CudaSlice<f32>, k: usize, rows: usize) -> Result<CudaSlice<u8>> {
+        let s = &self.gpu.stream;
+        let kk = self.gg_k.as_ref().unwrap();
+        let n = rows * k;
+        let mut q = tmp::<u8>(s, n / 32 * 36)?;
+        let ni = n as i32;
+        let mut b = s.launch_builder(&kk.q81_quant);
+        b.arg(x).arg(&ni).arg(&mut q);
+        unsafe { b.launch(grid(n.div_ceil(256), 256, 0))? };
+        Ok(q)
+    }
+
+    /// A5.1: a Q6_K linear over 1..8 rows through mmvq_q6k (2 rows per block, 128 threads).
+    pub(crate) fn mmvq_launch(&self, t: &crate::gguf::GgTensor, xq: &CudaSlice<u8>, y: &mut CudaSlice<f32>, rows: usize) -> Result<()> {
+        let s = &self.gpu.stream;
+        let kk = self.gg_k.as_ref().unwrap();
+        let (rb, ys, ki, ni) = (t.row_bytes as i64, t.n as i64, t.k as i32, t.n as i32);
+        let mut b = s.launch_builder(&kk.mmvq_q6k[rows - 1]);
+        b.arg(&t.data).arg(&rb).arg(xq).arg(y).arg(&ys).arg(&ki).arg(&ni);
+        unsafe { b.launch(grid(t.n.div_ceil(2), 128, 0))? };
+        Ok(())
+    }
+
+    fn mmvq_ok(t: &crate::gguf::GgTensor) -> bool {
+        crate::gguf::mmvq_on() && t.ty == bespoke_sdk_weights::gguf::GgmlType::Q6_K && t.in_perm.is_none() && t.k % 256 == 0
+    }
+
     pub(crate) fn gg_apply(&self, t: &crate::gguf::GgTensor, x: &CudaSlice<f32>, rows: usize) -> Result<CudaSlice<f32>> {
         let s = &self.gpu.stream;
         let k = self.gg_k.as_ref().ok_or_else(|| anyhow!("GGUF kernels not loaded"))?;
@@ -6303,6 +6331,11 @@ impl<'a> Engine<'a> {
         }
         let xin = xp_store.as_ref().unwrap_or(x);
         let mut y = tmp::<f32>(s, rows * t.n)?;
+        if Self::mmvq_ok(t) {
+            let q = self.q81_quantize(xin, t.k, rows)?;
+            self.mmvq_launch(t, &q, &mut y, rows)?;
+            return Ok(y);
+        }
         if crate::gguf::gq_on() && t.gq {
             if let Some(f) = k.gq.get(&t.ty) {
                 let (xq, xd) = self.gq_quantize(xin, t.k, rows)?;
@@ -6331,9 +6364,19 @@ impl<'a> Engine<'a> {
             _ => None,
         };
         let s = &self.gpu.stream;
+        // A5.1: the q8_1 image of x once for every Q6_K linear among them (Strata's QDEDUP)
+        let q81 = match names.iter().filter_map(|n| self.gg_lin.get(n)).find(|t| Self::mmvq_ok(t)) {
+            Some(t) => Some((t.k, self.q81_quantize(x, t.k, rows)?)),
+            None => None,
+        };
         names
             .iter()
             .map(|n| match (gq_of(n), &q) {
+                (Some(t), _) if Self::mmvq_ok(t) && q81.as_ref().is_some_and(|(k, _)| *k == t.k) => {
+                    let mut y = tmp::<f32>(s, rows * t.n)?;
+                    self.mmvq_launch(t, &q81.as_ref().unwrap().1, &mut y, rows)?;
+                    Ok(y)
+                }
                 (Some(t), Some((xq, xd))) => {
                     let mut y = tmp::<f32>(s, rows * t.n)?;
                     self.gq_gemv_launch(t, &k.unwrap().gq[&t.ty], xq, xd, &mut y, rows)?;

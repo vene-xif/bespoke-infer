@@ -33,6 +33,12 @@ pub fn gq_rows_per_block(k: usize) -> usize {
 }
 
 /// G.S: int8-activation GEMVs (BESPOKE_GQ=0: the f32 correctness-first kernels).
+/// A5.1: Q6_K linears (decode / verify, 1..8 rows) through Strata's MMVQ with q8_1 activations (BESPOKE_MMVQ=1).
+pub fn mmvq_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("BESPOKE_MMVQ").as_deref() == Ok("1"))
+}
+
 pub fn gq_on() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("BESPOKE_GQ").as_deref() != Ok("0"))
@@ -103,6 +109,9 @@ pub struct GgKernels {
     /// G.S int8-activation (MMVQ-method) GEMVs and the activation quantizer.
     pub gq: HashMap<GgmlType, CudaFunction>,
     pub gq_quant: CudaFunction,
+    /// A5.1 (BESPOKE_MMVQ=1): Strata's Q6_K decode MMVQ (mmvq_q6k_c1..8, L-156) and its q8_1 activation quantizer.
+    pub mmvq_q6k: Vec<CudaFunction>,
+    pub q81_quant: CudaFunction,
     /// (type, row capacity 1 / 2 / 4 / 8) → kernel.
     pub gq_gu: HashMap<(GgmlType, usize), CudaFunction>,
     /// Fused gate / up + SwiGLU + int8 quantization of h (512 threads, K = 2,560), by (type, row capacity).
@@ -165,6 +174,8 @@ impl GgKernels {
             copy_cols: m.load_function("gg_copy_cols")?,
             gq: HashMap::new(),
             gq_quant: m.load_function("gq_quant")?,
+            mmvq_q6k: (1..=8).map(|c| m.load_function(&format!("mmvq_q6k_c{c}"))).collect::<Result<Vec<_>, _>>()?,
+            q81_quant: m.load_function("mm_q81_quant")?,
             gq_gu: HashMap::new(),
             gq_guq: HashMap::new(),
             moe_gemm: HashMap::new(),
