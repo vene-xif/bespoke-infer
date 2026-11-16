@@ -1,0 +1,22 @@
+layer 21: 16 experts (routed-row counts 18794..142333)
+
+gate: unsloth IQ2_S 2.5625 bpw (corr with BF16 0.9669)
+  format                                    bpw   rel MSE  weighted  vs unsloth (weighted)
+  unsloth IQ2_S                           2.562   0.06838   0.06646
+  ecsq + Huffman (H=2.527)                2.562   0.04902   0.04927   -25.9 %
+  ecsq + 2-bit window + escapes (6.2 %)   2.563   0.12893   0.12966   +95.1 %
+  fixed 2-bit uniform (clip 2.00 rms)     2.062   0.12097   0.12210   +83.7 %
+
+up  : unsloth IQ2_S 2.5625 bpw (corr with BF16 0.9669)
+  format                                    bpw   rel MSE  weighted  vs unsloth (weighted)
+  unsloth IQ2_S                           2.562   0.06846   0.06614
+  ecsq + Huffman (H=2.526)                2.562   0.04903   0.04907   -25.8 %
+  ecsq + 2-bit window + escapes (6.2 %)   2.563   0.12894   0.12903   +95.1 %
+  fixed 2-bit uniform (clip 2.00 rms)     2.062   0.12090   0.12190   +84.3 %
+
+down: unsloth IQ4_NL 4.5000 bpw (corr with BF16 0.9970)
+  format                                    bpw   rel MSE  weighted  vs unsloth (weighted)
+  unsloth IQ4_NL                          4.500   0.00583   0.00572
+  ecsq + Huffman (H=4.471)                4.500   0.00317   0.00320   -44.2 %
+  ecsq + 4-bit window + escapes (5.4 %)   4.500   0.00549   0.00554    -3.1 %
+  fixed 4-bit uniform (clip 2.75 rms)     4.062   0.01174   0.01233  +115.4 %

@@ -1720,3 +1720,11 @@ Entry template:
 - Learned: Strata stores the router BF16 (exact) and multiplies a BF16-rounded activation (as the reference does);
   its HC Q8_0 read is default-on only on two AMD targets.
 - Next: Q2 / Q3 after Q1, before the S pass.
+
+## Entropy-coded quantization probe (owner question, no engine change) · 2026-11-16
+- Done: tools/ecsq_test.py — unsloth's IQ3_XXS / IQ2_S / IQ4_NL expert encodings vs uniform quantization +
+  Huffman at equal bits, on the same BF16 expert weights (layers 30 and 21, 16 experts). docs/quant-study/07.
+- Measured (importance-weighted weight error): ecsq −26 % vs IQ2_S, −28 % vs IQ3_XXS, −44 / −45 % vs IQ4_NL; a
+  fixed-width window + escapes code fails at these rates (+95–152 %). ≈ 8–9 % fewer bytes at equal weight error.
+- Learned: the gain is real at the weight level but needs variable-length decoding in the expert GEMV; not KL-tested.
+- Next: nothing scheduled (model fixed); a KL test with substituted experts would be the next step if pursued.
