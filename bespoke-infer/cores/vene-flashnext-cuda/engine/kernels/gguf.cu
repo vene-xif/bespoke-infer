@@ -2490,6 +2490,15 @@ extern "C" __global__ void gq_uplan2(const int* __restrict__ idx, int nq, const 
     (void) sres;
 }
 
+// BESPOKE_GQ_MAPPED (Strata's mapped PCIe share): staged experts (rec_u >= 0) computed straight from the pinned,
+// device-mapped store — the expert kernels read their bytes over PCIe while they compute, no wait for a staging copy.
+extern "C" __global__ void gq_addr_mapped(const int* __restrict__ ue, const int* __restrict__ rec_u, unsigned long long* __restrict__ addr,
+                                          const unsigned long long* __restrict__ range_off, unsigned long long store, int l, int n_exp, int nq)
+{
+    const int u = blockIdx.x * blockDim.x + threadIdx.x;
+    if (u < nq && rec_u[u] >= 0 && ue[u] >= 0) addr[u] = store + range_off[(size_t) l * n_exp + ue[u]];
+}
+
 // gq_stage_part (G.S3 D1): moe_stage for bytes [lo, min(hi, len)) of each staged expert (gate + up first, then down,
 // so phase 1's gate / up starts while the down rows still cross PCIe). Grid (blocks per expert, nq), 256 threads.
 extern "C" __global__ void gq_stage_part(const int* __restrict__ idx, const int* __restrict__ stage_rec,

@@ -6816,6 +6816,19 @@ impl<'a> Engine<'a> {
         }
         let nostage = std::env::var("BESPOKE_GQ_NOSTAGE").as_deref() == Ok("1");
         let copied = if overlap && !nostage && !dma_on { Some(self.copy.record_event(None)?) } else { None };
+        // BESPOKE_GQ_MAPPED=1 (Strata's mapped PCIe share): phase 1 reads the staged experts from the mapped store, so it
+        // does not wait for the copy; the copy still lands in the staging slots for admission (the graph completes —
+        // copy stream included — before the cache update admits them).
+        let mapped = std::env::var("BESPOKE_GQ_MAPPED").as_deref() == Ok("1") && !dma_on && copied.is_some();
+        if mapped {
+            let k = self.gg_k.as_ref().unwrap();
+            let st = self.store.dev;
+            let mut b = s.launch_builder(&k.addr_mapped);
+            b.arg(&ue).arg(&rec_u).arg(&mut addr).arg(&self.range_dev).arg(&st).arg(&li).arg(&nexp).arg(&nqi);
+            unsafe { b.launch(grid(nq.div_ceil(128), 128, 0))? };
+        }
+        let copied = if mapped { None } else { copied };
+        let gu_copied = if mapped { None } else { gu_copied };
         self.mark("moe_stage")?;
         let (xq, xd) = self.gq_quantize(x, h, t)?;
         // G.S1: an oversized layer's downs are static in VRAM: per unique expert, its down address there.
@@ -6923,6 +6936,15 @@ impl<'a> Engine<'a> {
                 b.arg(&dp.landed).arg(&dp.cur);
                 unsafe { b.launch(grid(1, 32, 0))? };
             }
+            if fuse {
+                guq(self, &mut hq_f, &mut hd_f, 1)?;
+                dn(self, &hbuf, Some((&hq_f, &hd_f)), &mut yd, 1)?;
+            } else {
+                gu(self, &mut hbuf, 1)?;
+                dn(self, &hbuf, None, &mut yd, 1)?;
+            }
+        } else if mapped {
+            // staged experts straight from the mapped store: no wait
             if fuse {
                 guq(self, &mut hq_f, &mut hd_f, 1)?;
                 dn(self, &hbuf, Some((&hq_f, &hd_f)), &mut yd, 1)?;

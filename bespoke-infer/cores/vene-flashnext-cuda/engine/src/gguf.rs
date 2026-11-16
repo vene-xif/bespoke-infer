@@ -145,6 +145,7 @@ pub struct GgKernels {
     pub hc_upmix2: CudaFunction,
     pub hc_upmix2r: CudaFunction,
     pub stage_part: CudaFunction,
+    pub addr_mapped: CudaFunction,
     /// cuda L-141: two-rows-per-lane-group GEMVs (Q6_K / Q8_0) by (type, lanes 16 / 32).
     pub gq2: HashMap<(GgmlType, usize), CudaFunction>,
     pub gq_dn: HashMap<(GgmlType, usize), CudaFunction>,
@@ -197,6 +198,7 @@ impl GgKernels {
             },
             to_f16: m.load_function("gg_f32_to_f16")?,
             stage_part: m.load_function("gq_stage_part")?,
+            addr_mapped: m.load_function("gq_addr_mapped")?,
             hc_upmix2r: {
                 let f = m.load_function("hc_upmix2r")?;
                 f.set_attribute(cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 67584)?;
