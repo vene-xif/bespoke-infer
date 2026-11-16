@@ -42,6 +42,17 @@ fn main() {
             }
         }
     }
+    if std::env::var("BESPOKE_GQ_HOT").is_ok() {
+        // hot mode: gate / up rows 0..64 of expert 0 (125 KB, L2-resident), kernel only
+        let e = GgExp { base: buf.as_ptr(), ty_gu: T_IQ3_XXS, ty_dn: T_IQ4_NL, gu_rb, dn_rb, gate_bytes };
+        for &rows in &rows_list {
+            let x: Vec<f32> = (0..rows * h).map(|i| ((i * 7919 % 1000) as f32 / 500.0) - 1.0).collect();
+            bespoke_cpu::gguf::bench_gu_rows(&e, &x, h, 64, 200);
+            let ns = bespoke_cpu::gguf::bench_gu_rows(&e, &x, h, 64, 2000);
+            println!("hot rows {rows}: {:.2} µs per 64 gate+up rows ({:.1} µs scaled to 640)", ns / 1e3, ns / 1e3 * 10.0);
+        }
+        return;
+    }
     let pool = SpinPool::new(threads);
     for &rows in &rows_list {
         let x: Vec<f32> = (0..rows * h).map(|i| ((i * 7919 % 1000) as f32 / 500.0) - 1.0).collect();

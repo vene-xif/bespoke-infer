@@ -50,19 +50,20 @@ static G_IQ2S: [u64; 1024] = IQ2S_GRID;
 static G_IQ3XXS: [u32; 256] = IQ3XXS_GRID;
 static G_KV4: [i8; 16] = KVALUES_IQ4NL;
 
-/// u8 × s8 dot products accumulated into 8 i32 lanes (`vpdpbusd`, AVX-VNNI, VEX-encoded).
+/// u8 × s8 dot products accumulated into 8 i32 lanes (`vpdpbusd`, AVX-VNNI, VEX-encoded; by intrinsic: LLVM has no
+/// equivalent pair to split it into).
 #[inline]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,avxvnni")]
 unsafe fn dpbusd_acc(acc: __m256i, u: __m256i, s: __m256i) -> __m256i {
-    let mut acc = acc;
-    std::arch::asm!("{{vex}} vpdpbusd {acc}, {u}, {s}", acc = inout(ymm_reg) acc, u = in(ymm_reg) u, s = in(ymm_reg) s,
-                    options(pure, nomem, nostack));
-    acc
+    _mm256_dpbusd_avx_epi32(acc, u, s)
 }
 
-/// i16 × i16 pair products accumulated into 8 i32 lanes (`vpdpwssd`, AVX-VNNI, VEX-encoded).
+/// i16 × i16 pair products accumulated into 8 i32 lanes (`vpdpwssd`, AVX-VNNI, VEX-encoded) — by asm!, deliberately:
+/// LLVM lowers the intrinsic to vpmaddwd + vpaddd (two port 0/1 uops instead of one, on the ports the dot products
+/// are bound by) and then hoists the super-block's gathers ahead of the arithmetic with spills; GCC keeps Strata's
+/// loop as written (measured: IQ3_XXS gate / up rows).
 #[inline]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,avxvnni")]
 unsafe fn dpwssd_acc(acc: __m256i, a: __m256i, b: __m256i) -> __m256i {
     let mut acc = acc;
     std::arch::asm!("{{vex}} vpdpwssd {acc}, {a}, {b}", acc = inout(ymm_reg) acc, a = in(ymm_reg) a, b = in(ymm_reg) b,
@@ -140,9 +141,9 @@ unsafe fn iq4_32(q: *const u8) -> __m256i {
 /// values 0-15).
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn unpack_sb(ty: u32, b: *const u8, ib: usize) -> (__m256i, __m256i, __m256i) {
+unsafe fn unpack_sb<const TY: u32, const G: bool>(b: *const u8, ib: usize, ones: __m256i) -> (__m256i, __m256i, __m256i) {
     let one = _mm256_set1_epi8(1);
-    match ty {
+    match TY {
         T_IQ2_S => {
             let qh = *b.add(66 + ib) as usize;
             let qs = b.add(2 + 4 * ib);
@@ -154,14 +155,18 @@ unsafe fn unpack_sb(ty: u32, b: *const u8, ib: usize) -> (__m256i, __m256i, __m2
             let sg = _mm256_or_si256(sign_mask32(rd32(b.add(34 + 4 * ib))), one);
             (u, sg, _mm256_loadu_si256(S16_IQ2S.get_unchecked(*b.add(74 + ib) as usize).as_ptr() as *const __m256i))
         }
-        T_IQ3_XXS if iq_gather() => {
+        T_IQ3_XXS if G => {
             // Strata's gathered decode (iq_avx2.cpp Fmt32<118>): the eight grid words by one vpgatherdd, the four
             // even-sign masks by one vpgatherdq — the same words in the same lanes as the scalar decode below
             let aux = rd32(b.add(66 + 4 * ib));
             let qs = b.add(2 + 8 * ib);
-            let u = _mm256_i32gather_epi32::<4>(G_IQ3XXS.as_ptr() as *const i32, _mm256_cvtepu8_epi32(_mm_loadl_epi64(qs as *const __m128i)));
+            // masked gathers with an opaque all-ones mask (`ones`, loaded once per row): the gather clobbers its mask,
+            // and LLVM re-creates a constant one with vpcmpeqd (a port 0/1 uop, the ports the dot products need) before
+            // every gather; from a register it is a vmovdqa, which the renamer eliminates (GCC's code for Strata)
+            let z = _mm256_setzero_si256();
+            let u = _mm256_mask_i32gather_epi32::<4>(z, G_IQ3XXS.as_ptr() as *const i32, _mm256_cvtepu8_epi32(_mm_loadl_epi64(qs as *const __m128i)), ones);
             let idx = _mm_and_si128(_mm_srlv_epi32(_mm_set1_epi32(aux as i32), _mm_setr_epi32(0, 7, 14, 21)), _mm_set1_epi32(127));
-            let sg = _mm256_i32gather_epi64::<8>(EVEN_SIGNS.as_ptr() as *const i64, idx);
+            let sg = _mm256_mask_i32gather_epi64::<8>(z, EVEN_SIGNS.as_ptr() as *const i64, idx, ones);
             (u, sg, _mm256_set1_epi16(2 * (aux >> 28) as i16 + 1))
         }
         T_IQ3_XXS => {
@@ -230,41 +235,67 @@ unsafe fn hsum_f(v: __m256) -> f32 {
     _mm_cvtss_f32(s)
 }
 
-/// acc[r] += row · x_r for N rows; k values (the row's type sets the x layout, see qb_of).
+/// The 256-value super-block types, decode monomorphized per type (and gathered or not): no type dispatch or switch
+/// read inside the row loop. Strata's arithmetic: per 32 values and row, maddubs(|w|, x · sign) → i16 pairs,
+/// vpdpwssd with the int16 scale vector into i32 over the super-block (even / odd sub-blocks in two chains); one f32
+/// FMA per super-block and row (x scale per 256).
 #[inline]
-#[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn dot_n<const N: usize>(ty: u32, row: *const u8, k: usize, x: &[XRow], acc: &mut [f32]) {
-    match ty {
-        T_IQ2_S | T_IQ3_XXS | T_IQ4_XS => {
-            // Strata's arithmetic: per 32 values and row, maddubs(|w|, x · sign) → i16 pairs, vpdpwssd with the int16
-            // scale vector into i32 over the super-block (even / odd sub-blocks in two chains); one f32 FMA per
-            // super-block and row (x scale per 256)
-            let (bb, fac) = sb_layout(ty);
-            let mut out = [0f32; N];
-            for sbk in 0..k / 256 {
-                let b = row.add(sbk * bb);
-                let mut is = [_mm256_setzero_si256(); N];
-                let mut is2 = [_mm256_setzero_si256(); N];
-                for ib in (0..8).step_by(2) {
-                    let (u0, sg0, sc0) = unpack_sb(ty, b, ib);
-                    let (u1, sg1, sc1) = unpack_sb(ty, b, ib + 1);
-                    for r in 0..N {
-                        let xp = x[r].q.add(sbk * 256 + ib * 32);
-                        let p0 = _mm256_maddubs_epi16(u0, _mm256_sign_epi8(_mm256_loadu_si256(xp as *const __m256i), sg0));
-                        let p1 = _mm256_maddubs_epi16(u1, _mm256_sign_epi8(_mm256_loadu_si256(xp.add(32) as *const __m256i), sg1));
-                        is[r] = dpwssd_acc(is[r], p0, sc0);
-                        is2[r] = dpwssd_acc(is2[r], p1, sc1);
-                    }
-                }
-                let d = h16(b) * fac;
-                for r in 0..N {
-                    out[r] += hsum_i(_mm256_add_epi32(is[r], is2[r])) as f32 * d * *x[r].d.add(sbk);
-                }
-            }
+#[target_feature(enable = "avx2,fma,f16c,avxvnni")]
+unsafe fn dot_sb<const N: usize, const TY: u32, const G: bool>(row: *const u8, k: usize, x: &[XRow], acc: &mut [f32]) {
+    let (bb, fac) = sb_layout(TY);
+    let mut xq = [std::ptr::null::<i8>(); N];
+    let mut xd = [std::ptr::null::<f32>(); N];
+    for r in 0..N {
+        xq[r] = x[r].q;
+        xd[r] = x[r].d;
+    }
+    // Strata's row_dot shape: one 32-value sub-block decoded at a time and applied to every row; integer chains per
+    // row (two for a lone row: its 8-step dpwssd chain is otherwise latency-bound), an f32 vector accumulator per row
+    // (cvt + FMA per super-block), one horizontal sum per row at the end — not per super-block.
+    const fn chains(n: usize) -> usize {
+        if n == 1 { 2 } else { 1 }
+    }
+    let a = chains(N);
+    let ones = std::hint::black_box(_mm256_set1_epi32(-1));
+    let mut accf = [_mm256_setzero_ps(); N];
+    let pfb = pf_bytes();
+    for sbk in 0..k / 256 {
+        let b = row.add(sbk * bb);
+        if pfb > 0 {
+            // Strata's rows_ahead: two lines a fixed distance ahead per block, spread over the row (not a burst per row)
+            _mm_prefetch(b.add(pfb) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(b.add(pfb + 64) as *const i8, _MM_HINT_T0);
+        }
+        let mut is = [[_mm256_setzero_si256(); 2]; N];
+        for ib in 0..8 {
+            let (u, sg, sc) = unpack_sb::<TY, G>(b, ib, ones);
             for r in 0..N {
-                acc[r] += out[r];
+                let xv = _mm256_loadu_si256(xq[r].add(sbk * 256 + ib * 32) as *const __m256i);
+                let p = _mm256_maddubs_epi16(u, _mm256_sign_epi8(xv, sg));
+                let c = ib % a;
+                is[r][c] = dpwssd_acc(is[r][c], p, sc);
             }
         }
+        let d = h16(b) * fac;
+        for r in 0..N {
+            let i = if a == 2 { _mm256_add_epi32(is[r][0], is[r][1]) } else { is[r][0] };
+            accf[r] = _mm256_fmadd_ps(_mm256_set1_ps(d * *xd[r].add(sbk)), _mm256_cvtepi32_ps(i), accf[r]);
+        }
+    }
+    for r in 0..N {
+        acc[r] += hsum_f(accf[r]);
+    }
+}
+
+/// acc[r] += row · x_r for N rows; k values (the row's type sets the x layout, see qb_of).
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c,avxvnni")]
+unsafe fn dot_n<const N: usize>(ty: u32, row: *const u8, k: usize, x: &[XRow], acc: &mut [f32]) {
+    match ty {
+        T_IQ2_S => dot_sb::<N, T_IQ2_S, false>(row, k, x, acc),
+        T_IQ3_XXS if iq_gather() => dot_sb::<N, T_IQ3_XXS, true>(row, k, x, acc),
+        T_IQ3_XXS => dot_sb::<N, T_IQ3_XXS, false>(row, k, x, acc),
+        T_IQ4_XS => dot_sb::<N, T_IQ4_XS, false>(row, k, x, acc),
         T_IQ4_NL => {
             // two blocks per step, two accumulator sets (one FMA chain per block was latency-bound)
             let tab = _mm_loadu_si128(G_KV4.as_ptr() as *const __m128i);
@@ -273,8 +304,12 @@ unsafe fn dot_n<const N: usize>(ty: u32, row: *const u8, k: usize, x: &[XRow], a
             let mut a2 = [_mm256_setzero_ps(); N];
             let nb = k / 32;
             let mut blk = 0;
+            let pfb = pf_bytes();
             while blk + 2 <= nb {
                 let b = row.add(blk * 18);
+                if pfb > 0 {
+                    _mm_prefetch(b.add(pfb) as *const i8, _MM_HINT_T0);
+                }
                 let r0 = _mm_loadu_si128(b.add(2) as *const __m128i);
                 let r1 = _mm_loadu_si128(b.add(20) as *const __m128i);
                 let w0 = _mm256_set_m128i(_mm_shuffle_epi8(tab, _mm_and_si128(_mm_srli_epi16(r0, 4), m4)), _mm_shuffle_epi8(tab, _mm_and_si128(r0, m4)));
@@ -365,7 +400,7 @@ fn quantize(ty: u32, x: &[f32], q: &mut [i8], d: &mut [f32], s: &mut [i32]) {
     unsafe { quantize_avx2(ty, x, q, d, s) }
 }
 
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2,fma,avxvnni")]
 unsafe fn quantize_avx2(ty: u32, x: &[f32], q: &mut [i8], d: &mut [f32], s: &mut [i32]) {
     let qb = qb_of(ty);
     let absm = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffff));
@@ -416,7 +451,7 @@ unsafe fn hsum4(a: __m256, b: __m256, c: __m256, d: __m256) -> __m128 {
 
 /// Four consecutive IQ4_NL rows (row bytes rb) · one activation row (x per 32): y[0..4].
 #[inline]
-#[target_feature(enable = "avx2,fma,f16c")]
+#[target_feature(enable = "avx2,fma,f16c,avxvnni")]
 unsafe fn dot4_iq4nl(row: *const u8, rb: usize, k: usize, x: &XRow) -> __m128 {
     let tab = _mm_loadu_si128(G_KV4.as_ptr() as *const __m128i);
     let m4 = _mm_set1_epi8(15);
@@ -433,6 +468,37 @@ unsafe fn dot4_iq4nl(row: *const u8, rb: usize, k: usize, x: &XRow) -> __m128 {
         }
     }
     hsum4(a[0], a[1], a[2], a[3])
+}
+
+/// Bench hook (cpu_gguf_bench hot mode): gate / up rows 0..nr of one expert for the given activation rows, the
+/// kernels only (no pool, no SiLU, no allocation) — compute cost with the weights cache-resident.
+pub fn bench_gu_rows(e: &GgExp, x: &[f32], h: usize, nr: usize, iters: usize) -> f64 {
+    let t = x.len() / h;
+    let qg = qb_of(e.ty_gu);
+    let mut xq = vec![0i8; t * h];
+    let mut xd = vec![0f32; t * h / qg];
+    let mut xs = vec![0i32; t * h / 32];
+    for r in 0..t {
+        quantize(e.ty_gu, &x[r * h..(r + 1) * h], &mut xq[r * h..(r + 1) * h], &mut xd[r * h / qg..(r + 1) * h / qg],
+                 &mut xs[r * h / 32..(r + 1) * h / 32]);
+    }
+    let xr: Vec<XRow> = (0..t).map(|r| unsafe { XRow { q: xq.as_ptr().add(r * h), d: xd.as_ptr().add(r * h / qg), s: xs.as_ptr().add(r * h / 32) } }).collect();
+    let mut sink = 0f32;
+    let t0 = std::time::Instant::now();
+    for _ in 0..iters {
+        for n in 0..nr {
+            let mut g = [0f32; 8];
+            let mut u = [0f32; 8];
+            unsafe {
+                dot_rows(e.ty_gu, e.base.add(n * e.gu_rb), h, &xr, &mut g[..t]);
+                dot_rows(e.ty_gu, e.base.add(e.gate_bytes + n * e.gu_rb), h, &xr, &mut u[..t]);
+            }
+            sink += g[0] + u[t - 1];
+        }
+    }
+    let ns = t0.elapsed().as_nanos() as f64 / iters as f64;
+    std::hint::black_box(sink);
+    ns
 }
 
 struct Raw<T>(*mut T);
@@ -572,10 +638,25 @@ pub fn forward(pool: &SpinPool, jobs: &[Job], x: &[f32], h: usize, inter: usize,
     }
 }
 
-/// BESPOKE_CPU_PF=n: software prefetch n rows ahead (gate / up rows; 4n rows for the down) — 0 = off.
+/// BESPOKE_CPU_PF=n: software prefetch n rows ahead at each row's start (gate / up rows; 4n rows for the down) — 0 =
+/// off (the default since the per-block prefetch below).
 fn pf_rows() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("BESPOKE_CPU_PF").ok().and_then(|v| v.parse().ok()).unwrap_or(2))
+    *V.get_or_init(|| std::env::var("BESPOKE_CPU_PF").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
+/// BESPOKE_CPU_PFB=bytes: per-block prefetch this far ahead inside a row's dot (Strata's STRATA_IQ_PREFETCH, default
+/// 2048); 0 = off.
+#[inline]
+fn pf_bytes() -> usize {
+    static V: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+    let v = V.load(std::sync::atomic::Ordering::Relaxed);
+    if v != usize::MAX {
+        return v;
+    }
+    let v = std::env::var("BESPOKE_CPU_PFB").ok().and_then(|v| v.parse().ok()).unwrap_or(2048);
+    V.store(v, std::sync::atomic::Ordering::Relaxed);
+    v
 }
 
 #[inline]
@@ -605,8 +686,9 @@ fn each_chunk(ctr: &std::sync::atomic::AtomicUsize, n: usize, tid: usize, nt: us
     }
 }
 
-/// IQ3_XXS super-blocks decoded with gathers (Strata's STRATA_IQ256_GATHER; cuda L-163: 4-7 % per expert, same bits);
-/// BESPOKE_IQ_GATHER=0: the scalar decode.
+/// IQ3_XXS super-blocks decoded with gathers (Strata's STRATA_IQ256_GATHER; cuda L-163, same bits); BESPOKE_IQ_GATHER=0:
+/// the scalar decode. (Signs by pdep + parity on the scalar ports instead of the second gather measured 9 % slower at
+/// one row: the vector ports are the bound, and the expansion costs more of them than the gather.)
 fn iq_gather() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("BESPOKE_IQ_GATHER").as_deref() != Ok("0"))
