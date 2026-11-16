@@ -28,3 +28,4 @@ Sage A1.5) are in vulkan-amd.md.
 | Quantization: EXL3 quant choice, CPU-tier encoding | [quantization.md](quantization.md) |
 | Vulkan engine on AMD (cherry, aux1) | [vulkan-amd.md](vulkan-amd.md) |
 | Measurement method (how not to fool yourself) | [methodology.md](methodology.md) |
+| Finding a speed gap against a reference engine (parity hunting) | [parity-hunting.md](parity-hunting.md) |
