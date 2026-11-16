@@ -1743,3 +1743,32 @@ Entry template:
   tools: auto 13.06 / 11.68 vs none 14.46 / 13.30 ms/token (no cost; noise). Reproduce: `flock gpu.lock sim/wtq1.sh`.
 - Not done: a Pi session (no Pi client on VENE) — the serve matrix covers the Pi-relevant request shapes.
 - Next: Q2.
+
+## Q2 · Exact float tensors, Q3 · HC from the file's Q8_0 · 2026-11-16
+- Done (branch `wip/vene-plan`, worktree `/mnt/barbara/bespoke/wt-plan`):
+  - Q2: gguf.rs stores every float tensor bf16 and fails the load on a non-exact value (router, shared gate, GDN
+    in_proj_a / b, conv1d, dt_bias / A_log, all norms; exceptions: Q8_0 PLE key / value). **The norms are not genuine
+    F32**: the file stores 1 + w; after the −1 shift they are 100 % bf16-exact (`sim/q2norms.py`), so no F32 path is
+    needed. Merged router+shared-gate / in_proj_ab GEMVs accept bf16; prefill `dense_gemm2_bf` (bf16 MMA; template
+    of dense_gemm2). Toggles BESPOKE_EXACT_FLOATS=0 (old), BESPOKE_PF_BF16X=0 (f16 activations for these GEMMs).
+  - Q3: HC down / up of every layer, the output mixer and the MTP-GGUF mixer copied from the file's Q8_0 blocks as
+    wtype 3 (int8 + f16 scale per 32, byte for byte); HC norm / inject exact bf16; the down+inject kernels take a
+    packed weight type (down | (inject + 1) << 8). Prefill reads HC weights through an f16 scratch copy
+    (`w5_to_f16` generalized: the values the old f16 copies held) so the f16 HC prefill kernels stay
+    (BESPOKE_PF_HC_F16=0 off; without it prefill was −9 %). Toggle BESPOKE_GG_HC_Q8=0.
+  - Gate tooling: BESPOKE_ROUTER_DUMP (needs BESPOKE_GRAPH=0: decode runs in CUDA graphs) + tools/router_check.py.
+- Measured (scripts `/mnt/barbara/bespoke/sim/wtq2.sh`, `wtq3.sh`, `wtq2b.sh`; outputs in `sim/q2/`):
+  - 21-case decode KL: old 0.13336 · Q2 0.13199 · Q2+Q3 0.13288 (top-1 0.8948 / 0.8944 / 0.8972) — equal.
+  - 4-case prefill KL: old 0.14929 · Q2 0.15190 · Q2 with f16 activations 0.15277 · Q2+Q3 (f16 HC scratch) 0.15190
+    (bit-identical to Q2). The f16-activation arm runs the old values through a different kernel and lands +0.0035:
+    this metric moves ~0.003 with summation order alone, so Q2's +0.0026 is numerical jitter.
+  - Routing agreement vs an f64 router from the file's weights (2 × 513 tokens, 49,248 layer-rows): old, Q2 and
+    Q2+Q3 all 100 % equal top-10 sets; |logit error| mean 2.7e-7, max 4.6e-6 (old) / 3.8e-6 (Q2).
+  - Served speed, seed 11 (dec ms/token, pf tok/s; means of 2 runs): old dec8k 12.97 dec32k 13.15 pf8k ~2,320 pf32k
+    ~2,425; Q2 12.59 / 13.75 / ~2,350 / ~2,425; Q2+Q3 12.58 / 12.37 / ~2,280 / ~2,365 (pre-fix Q3 builds: 11.20 /
+    12.27 decode). Q3 decode −6..−8 % across all its runs (decode run-to-run noise ~±0.8 ms). Expert cache 7,493 →
+    7,770 slots (+0.58 GiB) in the served bundle.
+- Learned: the F16 router never flipped a routing decision on these cases — Q2 is a correctness guarantee (stored as
+  the file has it, checked at load) without measurable quality change; the HC Q8_0 halves the decode HC reads.
+- Not done: Q2 (2) the MTP layer's router from an exact source (EXL3 checkpoint F16 still; affects drafts only).
+- Next: S pass (Strata half running since 07:58; Bespoke half `sim/oqueue.sh` launched).
