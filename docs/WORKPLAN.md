@@ -206,6 +206,12 @@ reaches the layer.
 - [ ] D2 **KVarN as a candidate layout in D1's search** (arXiv 2606.03458: Hadamard rotation + dual-axis variance
       normalization, 2-4 bits; JunkInfer's KVarN-6 KL 0.00136). Slower per cell but smaller; per-layer KVarN inside an
       autoquant search is, as far as we know, new (research roundup 2026-11-07).
+- [ ] D4 **Vision** (owner, 2026-11-16: after parity + 10 %). Strata's design (serve/server.py `Vision`, configs'
+      "vision" section): a separate encoder (`strata-vision` = llama.cpp mtmd + the BF16 mmproj, ~870 MB) started on the
+      first image and stopped after 120 s idle (`elastic`), the engine's expert cache keeping 2 GiB free while it runs;
+      embeddings cached on disk by image hash; the engine takes embeddings plus a per-cell (t, h, w) rotary table
+      (`--vision`). Ours: our own encoder forward (from-scratch rule: no llama.cpp), the same on-demand / borrowed-VRAM
+      pattern and hash cache, 3-D rotary positions in attention, OpenAI `image_url` parts in the shell.
 - (D3 MTP parking moved into parity work as B5 — owner, 2026-11-16: it is a Strata mechanism.)
 
 ## Parked (not on this plan)
