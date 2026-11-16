@@ -480,3 +480,22 @@ p_attn_qt stays behind BESPOKE_ATTN_R (default off; the shipped path is unchange
 and 24/24). The promising direction per the profile is not tiling but the inner
 dot: p_attn does f32 dots on unpacked values at 3.7 TFLOP/s against a measured
 49.8 TFLOP/s packed-f16 peak on this die.
+L-018  p_attn is latency-bound, not throughput-bound; next steps reframed
+
+The kernel-time profile at 21,549 tokens (BESPOKE_PROF=1, 58.70 s wall): p_attn
+10,101 ms over 110 dispatches, MoE+GEMMs ~11.7 s, everything else small. Kernel
+sum ~24.9 s against the wall - ~34 s of GPU idle on host work between layers.
+
+p_attn arithmetic at 21.5k is ~37 TFLOP, so 3.7 TFLOP/s = 17% of the measured
+21.7 TFLOP/s f32 peak. A packed-f16 rewrite of the score dot is NOT the fix: K
+elements are used once per lane, so every packed FMA pays a fresh f32->f16 convert
+(the GEMM wins because operands are staged once and reused many times), and the
+f16x2 partials must flush back to the per-key scalar (4 more ops per dot).
+
+A cycle model of the kernel says it should run ~60x faster than measured, so the
+bound is latency: per chunk each warp runs 64 dependent add32 subgroup reductions,
+each gated on the global K load, which is not prefetched across chunk boundaries.
+
+Next, cheapest first: (1) K prefetch across the chunk boundary in p_attn - local,
+no numerics change; (2) rocprof/RGP on p_attn for a real stall breakdown instead
+of another cycle model. Stop guessing variants; three have been tried (L-017).
