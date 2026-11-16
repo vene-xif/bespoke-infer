@@ -992,6 +992,10 @@ fn main() -> Result<()> {
             let gpu = bespoke_cuda::Gpu::new(0)?;
             let store = bespoke_cuda::flashnext::ExpertStore::build(&ck, &cfg)?;
             let mut eng = bespoke_cuda::flashnext::Engine::new(&gpu, &ck, &store, cfg.clone(), NgramTable::open(&ngram)?, 4096, 2usize << 30)?;
+            // BESPOKE_GQ_BENCH_T=t (GGUF bundle): the decode expert kernels in isolation (Strata's native_expert_bench twin)
+            if let Some(t) = std::env::var("BESPOKE_GQ_BENCH_T").ok().and_then(|v| v.parse().ok()) {
+                return eng.gq_expert_bench(layer, experts, t, reps);
+            }
             eng.gemv_bench(reps, layer, experts)
         }
         Cmd::GpuForward { model, ngram, inputs, cases, out, expert_mib, prefill } => gpu_forward(model, ngram, inputs, cases, out, expert_mib, prefill),

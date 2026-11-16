@@ -6012,6 +6012,79 @@ impl<'a> Engine<'a> {
     /// per distinct (k, n) shape, at T = 1 and 3 rows — timing batch_gemv11, batch_gemv12 and the two ceiling kernels
     /// (load-only: the memory ceiling of the access pattern; decode-only: decode + mma with no DRAM traffic), with a
     /// bitwise 11 vs 12 check. Prints µs, GB/s of trellis bytes and the percentage of each ceiling.
+    /// Isolated decode expert kernels on real GGUF rows (the counterpart of Strata's native_expert_bench): `g` experts
+    /// of layer `l` copied to VRAM, `t` tokens per expert (rows of an 8-token window), fused gate/up + down in one phase,
+    /// `iters` timed calls. Prints µs per call and GB/s over the experts' bytes.
+    pub fn gq_expert_bench(&mut self, l: usize, g: usize, t: usize, iters: usize) -> Result<()> {
+        use cudarc::driver::DevicePtr;
+        let c = self.cfg.clone();
+        let (h, inter, nr) = (c.hidden_size, c.moe_intermediate_size, c.num_experts_per_tok);
+        let gl = self.store.gg_layers[l].ok_or_else(|| anyhow!("layer {l}: not a GGUF expert layer"))?;
+        ensure!(g >= 1 && g <= 128 && (1..=8).contains(&t), "1..=128 experts, 1..=8 tokens");
+        let s = self.gpu.stream.clone();
+        let k = self.gg_k.as_ref().unwrap();
+        let mq = crate::gguf::gq_mq(t);
+        let slot = self.store.ranges[l].iter().map(|r| r.1).max().unwrap();
+        let mut buf = s.alloc_zeros::<u8>(g * slot)?;
+        let mut addr = vec![0u64; g];
+        let mut bytes = 0usize;
+        for u in 0..g {
+            let e = (u * 37 + 11) % c.num_experts;   // spread over the layer's experts
+            let (off, len) = self.store.ranges[l][e];
+            let host = unsafe { std::slice::from_raw_parts(self.store.host.add(off), len) };
+            s.memcpy_htod(host, &mut buf.slice_mut(u * slot..u * slot + len))?;
+            addr[u] = buf.device_ptr(&s).0 + (u * slot) as u64;
+            bytes += len;
+        }
+        // q = row * nr + slot of the row's routing; entry j of expert u: row (u + j) % 8 (distinct tokens of a window)
+        let rows = 8usize;
+        let mut uq = vec![0i32; g * 8];
+        for u in 0..g {
+            for j in 0..t {
+                uq[u * 8 + j] = (((u + j) % rows) * nr + (u % nr)) as i32;
+            }
+        }
+        let uq_d = s.clone_htod(&uq)?;
+        let un_d = s.clone_htod(&vec![t as i32; g])?;
+        let addr_d = s.clone_htod(&addr)?;
+        let rec_d = s.clone_htod(&vec![-1i32; g])?;
+        let x: Vec<f32> = (0..rows * h).map(|i| ((i * 2654435761usize) % 1000) as f32 / 500.0 - 1.0).collect();
+        let x_d = s.clone_htod(&x)?;
+        let (xq, xd) = self.gq_quantize(&x_d, h, rows)?;
+        let nq = rows * nr;
+        let mut hq = s.alloc_zeros::<i32>(nq * inter / 4)?;
+        let mut hd = s.alloc_zeros::<f32>(nq * inter / 32)?;
+        let mut yd = s.alloc_zeros::<f32>(nq * h)?;
+        let (nri, hi, ii, ph) = (nr as i32, h as i32, inter as i32, 2i32);
+        let (gb, rb, db, doff) = (gl.gate_bytes as i64, gl.gu_row_bytes as i64, gl.dn_row_bytes as i64, (2 * gl.gate_bytes) as i64);
+        let f_gu = &k.gq_guq[&(gl.ty_gu, mq)];
+        let f_dn = &k.gq_dn[&(gl.ty_dn, mq)];
+        let mut run = |only_gu: bool| -> Result<()> {
+            let mut b = s.launch_builder(f_gu);
+            b.arg(&xq).arg(&xd).arg(&uq_d).arg(&un_d).arg(&addr_d).arg(&nri).arg(&gb).arg(&rb).arg(&hi).arg(&ii).arg(&mut hq).arg(&mut hd).arg(&rec_d).arg(&ph);
+            unsafe { b.launch(LaunchConfig { grid_dim: ((inter / 32) as u32, g as u32, 1), block_dim: (512, 1, 1), shared_mem_bytes: 0 })? };
+            if !only_gu {
+                let mut b = s.launch_builder(f_dn);
+                b.arg(&hq).arg(&hd).arg(&uq_d).arg(&un_d).arg(&addr_d).arg(&doff).arg(&db).arg(&ii).arg(&hi).arg(&mut yd).arg(&rec_d).arg(&ph);
+                unsafe { b.launch(LaunchConfig { grid_dim: (h.div_ceil(crate::gguf::gq_rows_per_block(inter)) as u32, g as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })? };
+            }
+            Ok(())
+        };
+        for only_gu in [false, true] {
+            for _ in 0..10 { run(only_gu)?; }
+            s.synchronize()?;
+            let e0 = s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
+            for _ in 0..iters { run(only_gu)?; }
+            let e1 = s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
+            e1.synchronize()?;
+            let us = e0.elapsed_ms(&e1)? as f64 * 1e3 / iters as f64;
+            let b = if only_gu { 2 * g * gl.gate_bytes } else { bytes };
+            println!("layer {l} ({:?} gate/up, {:?} down): {g} experts x {t} tokens, {}: {us:.1} us per call, {:.0} GB/s",
+                     gl.ty_gu, gl.ty_dn, if only_gu { "gate/up only" } else { "gate/up + down" }, b as f64 / us / 1e3);
+        }
+        Ok(())
+    }
+
     pub fn gemv_bench(&mut self, reps: usize, layer: usize, n_exp: usize) -> Result<()> {
         use cudarc::driver::DevicePtr;
         let s = self.gpu.stream.clone();
