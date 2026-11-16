@@ -3388,16 +3388,22 @@ impl<'a> Engine<'a> {
     }
 
     /// Dense y[r] = W · x[r] for T <= 8 rows (f32 activations, weights read once).
-    /// A packed (wtype 5) dense weight decoded to an f16 scratch copy (the prefill GEMMs read raw f16; exact).
+    /// A packed (wtype 5) dense weight decoded to an f16 scratch copy (the prefill GEMMs read raw f16; exact); also
+    /// the HC's wtype 3 / bf16 weights (WORKPLAN Q3: prefill reads the values the old f16 copies held).
     pub(crate) fn w5_f16(&self, w: &Dense) -> Result<Dense> {
         let s = &self.gpu.stream;
         let (out, inp) = (w.shape[0], w.shape.iter().skip(1).product::<usize>());
         let mut d = tmp::<u16>(s, out * inp)?;
         let (o, i) = (out as i32, inp as i32);
         let mut b = s.launch_builder(&self.k.w5_to_f16);
-        b.arg(&w.data).arg(&mut d).arg(&o).arg(&i);
+        b.arg(&w.data).arg(&mut d).arg(&o).arg(&i).arg(&w.wtype);
         unsafe { b.launch(grid((out * inp / 8).div_ceil(256), 256, 0))? };
         Ok(Dense { data: d, wtype: 0, shape: w.shape.clone() })
+    }
+
+    /// Prefill reads this weight through an f16 scratch copy: packed (5), or an HC weight not stored as f16 (Q3).
+    pub(crate) fn pf_f16(name: &str, w: &Dense) -> bool {
+        w.wtype == 5 || (name.contains("hyper_connection") && matches!(w.wtype, 1 | 3) && std::env::var("BESPOKE_PF_HC_F16").as_deref() != Ok("0"))
     }
 
     pub(crate) fn gemv_t(&self, name: &str, x: &CudaSlice<f32>, t: usize) -> Result<CudaSlice<f32>> {

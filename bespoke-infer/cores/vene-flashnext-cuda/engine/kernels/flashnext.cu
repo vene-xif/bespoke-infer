@@ -1255,14 +1255,16 @@ extern "C" __global__ void emb_gather(const unsigned short* __restrict__ table, 
     }
 }
 
-// wtype 5 -> f16 (exact: every value is f16-representable), one thread per 8 values: the prefill GEMMs read raw f16.
-extern "C" __global__ void w5_to_f16(const void* __restrict__ w, uint4* __restrict__ out, int rows, int in)
+// wtype 5 / 3 / 1 -> f16, one thread per 8 values: the prefill GEMMs read raw f16. wtype 5: exact (every value is
+// f16-representable); wtype 3 (HC from the file's Q8_0, WORKPLAN Q3) and the HC's bf16 inject: q * scale rounded to f16 —
+// the same values the old dequantized f16 copies held, so prefill keeps its f16 HC kernels and numerics.
+extern "C" __global__ void w5_to_f16(const void* __restrict__ w, uint4* __restrict__ out, int rows, int in, int wtype)
 {
     const size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x, nv = (size_t) rows * in / 8;
     if (idx >= nv) return;
     const int row = idx / (in / 8), v = idx % (in / 8);
     float f[8];
-    load_w8(w, 5, row, in, rows, v, f);
+    load_w8(w, wtype, row, in, rows, v, f);
     half2 h[4] = {__floats2half2_rn(f[0], f[1]), __floats2half2_rn(f[2], f[3]), __floats2half2_rn(f[4], f[5]), __floats2half2_rn(f[6], f[7])};
     out[idx] = *reinterpret_cast<uint4*>(h);
 }

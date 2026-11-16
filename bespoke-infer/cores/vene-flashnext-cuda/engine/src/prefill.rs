@@ -543,7 +543,7 @@ impl<'a> Engine<'a> {
         let pk = self.prefill_k.clone().expect("prefill kernels");
         let s = self.gpu.stream.clone();
         // Packed weights (wtype 5, W0c / W0d) decoded to an f16 scratch for the GEMMs (same values).
-        let wd = if w0.wtype == 5 { Some(self.w5_f16(w0)?) } else { None };
+        let wd = if Self::pf_f16(name, w0) { Some(self.w5_f16(w0)?) } else { None };
         let w = wd.as_ref().unwrap_or(w0);
         ensure!(matches!(w.wtype, 0..=3), "{name}: prefill dense GEMM expects f16, bf16 or int8 weights");
         let (out, inp) = (w.shape[0], w.shape.iter().skip(1).product::<usize>());
@@ -678,7 +678,7 @@ impl<'a> Engine<'a> {
         let mut mixed = tmp::<f32>(&s, t * h)?;
         let (hi, hci, ti) = (h as i32, hc as i32, t as i32);
         let wup0 = dget(&self.dense, &format!("{p}.input_mix_weight_up.weight"))?;
-        let wupd = if wup0.wtype == 5 { Some(self.w5_f16(wup0)?) } else { None };
+        let wupd = if Self::pf_f16(p, wup0) { Some(self.w5_f16(wup0)?) } else { None };
         let wup = wupd.as_ref().unwrap_or(wup0);
         let win = wup.shape.iter().skip(1).product::<usize>();
         // hc_upmix2 (ldmatrix / cp.async tiles of 128 tokens; bit-identical) for f16 weights over many rows (BESPOKE_PF_UPMIX2=0: off)
@@ -712,7 +712,7 @@ impl<'a> Engine<'a> {
         let pk = self.prefill_k.clone().expect("prefill kernels");
         let s = self.gpu.stream.clone();
         let w0 = dget(&self.dense, name)?;
-        let wd = if w0.wtype == 5 { Some(self.w5_f16(w0)?) } else { None };
+        let wd = if Self::pf_f16(name, w0) { Some(self.w5_f16(w0)?) } else { None };
         let w = wd.as_ref().unwrap_or(w0);
         let (out, inp) = (w.shape[0], w.shape.iter().skip(1).product::<usize>());
         let mode = std::env::var("BESPOKE_PF_DENSE").unwrap_or_default();
@@ -759,11 +759,11 @@ impl<'a> Engine<'a> {
         let wup0 = dget(&self.dense, &format!("{p}.input_mix_weight_up.weight"))?;
         let wdn = dget(&self.dense, &format!("{p}.input_mix_weight_down.weight"))?;
         let wij = dget(&self.dense, &format!("{p}.block_inject_weight.weight"))?;
-        let ok_w = |w: &crate::flashnext::Dense| matches!(w.wtype, 0 | 3 | 5);
+        let ok_w = |w: &crate::flashnext::Dense| matches!(w.wtype, 0 | 3 | 5) || Self::pf_f16(p, w);
         if pk.dense3h.is_none() || !matches!(wn.wtype, 0 | 1) || !ok_w(wdn) || !ok_w(wij) || hc != 4 || h % 32 != 0 {
             return Ok(None);
         }
-        let wupd = if wup0.wtype == 5 { Some(self.w5_f16(wup0)?) } else { None };
+        let wupd = if Self::pf_f16(p, wup0) { Some(self.w5_f16(wup0)?) } else { None };
         let wup = wupd.as_ref().unwrap_or(wup0);
         let win = wup.shape.iter().skip(1).product::<usize>();
         if !(wup.wtype == 0 && win % 32 == 0 && wup.shape[0] == hc * h) {
