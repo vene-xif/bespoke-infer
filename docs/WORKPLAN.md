@@ -37,7 +37,8 @@ every finished step (see HANDOFF §3).
 ## Execution order (owner, 2026-11-16)
 
 1. Q1 grammar-constrained `tool_choice: auto` (above).
-2. **Decode plan:** A0 fresh step map → A1 drafter (A1.1 matched-text test, then A1.2 / A1.3 as the result says) →
+2. **Current-state pass** (owner: one pass): A0 fresh step map together with M1 / C2 depth sweeps (32k / 64k /
+   128k / 200k, prefill and decode, both engines; reproduces or clears C1). Then the **decode plan:** A1 drafter (A1.1 matched-text test, then A1.2 / A1.3 as the result says) →
    A5 dense Q6_K GEMVs (Strata's MMVQ in-engine, launches) → A6 routing. Details in track A below.
 3. **MTP parking during prefill** (Strata's "prompt room", moved into parity by the owner): B5 below — shares its
    work with A1.3 (all 512 MTP experts resident in decode, their VRAM lent to prefill).
