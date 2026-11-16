@@ -540,3 +540,23 @@ Conclusion stands, now on external as well as our own evidence: the tensor path 
 closed on RDNA2 + RADV. Attention ceiling on this stack is the packed-FMA path
 (49.8 TFLOP/s measured). Remaining levers: K prefetch across chunk boundaries,
 CH=128 barrier amortisation, then the in-tree sparse path for long context.
+L-019 addendum 2  llama.cpp resolves the RDNA2 coopmat question empirically
+
+Built llama.cpp v1.0.0 Vulkan on CHERRY with the stock update script (glslc
+supports KHR coopmat, so GGML_VULKAN_COOPMAT_GLSLC_SUPPORT is compiled in - the
+coopmat code IS in the binary, the extension is advertised, the feature is true).
+llama-bench with flash attention reports the device as:
+
+  AMD Radeon RX 6900 XT (RADV NAVI21) (radv) | matrix cores: none
+
+Their shape validation finds no usable matrix core mode and disables coopmat with
+"No suitable matrix core mode found. Disabling matrix cores." - so llama.cpp on
+this RDNA2 card runs plain-FMA attention, the same ceiling we are on. FA on and
+FA with GGML_VK_DISABLE_COOPMAT=1 time identically (276 t/s tg128 both), and the
+prefill numbers (10.9k t/s at pp1024) are plain-shader numbers for a 1.2B Q8_0.
+
+Net: the machine-specific measurements, the Mesa-dev statement, and llama.cpp
+agree. A custom RADV only matters here if someone patches ACO to lower coopmat to
+RDNA2 native v_mfma. Practical carry-over: if this engine ever grows coopmat
+kernels, gate them at device setup with shape validation and a plain fallback,
+exactly as llama.cpp does, so a bad driver advert never reaches the assembler.
