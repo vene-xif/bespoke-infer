@@ -560,3 +560,19 @@ agree. A custom RADV only matters here if someone patches ACO to lower coopmat t
 RDNA2 native v_mfma. Practical carry-over: if this engine ever grows coopmat
 kernels, gate them at device setup with shape validation and a plain fallback,
 exactly as llama.cpp does, so a bad driver advert never reaches the assembler.
+L-020  parity baseline + the unexplained 31 s
+
+llama.cpp v1.0.0 Vulkan on CHERRY, qwen35moe 35B-A3B Q4_K_M (same arch as Sage A1.5):
+pp512 1973 t/s, pp4096 1853 t/s, tg128 110 t/s. Engine: pp 1049 t/s short ctx,
+366 at 21.5k, 158 at 43k, decode 55 t/s. Parity = ~2x prefill+decode, ~12x long ctx.
+
+BESPOKE_PF_TIME per chunk at 21,549 tok (11 chunks, full residency): host
+record/route ~225 ms/chunk = 2.5 s/pass; GPU wait grows 1453 -> 2733 ms/chunk
+(attention depth); kernel sum 2.26 s/chunk. Wall ~5.3 s/chunk. Kernels + host
+accounts for ~27 s of the 58.7 s wall - ~31 s of GPU activity is neither counted
+kernel time nor host work. Host-side theories are exhausted (three wrong tonight);
+next step is rocprof/RGP on the 21.5k workload for the real timeline.
+
+Ranked plan: (1) rocprof timeline -> locate the 31 s; (2) p_attn K prefetch +
+CH=128; (3) GEMM 8x8 retile (1.98x measured, unapplied); (4) decode profile +
+fix to ~110 t/s; (5) layer-major expert scheduling, paged KV, sparse for 262k.
