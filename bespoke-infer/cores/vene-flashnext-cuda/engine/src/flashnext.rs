@@ -6348,7 +6348,8 @@ impl<'a> Engine<'a> {
         let (rb, ys, ki, ni) = (t.row_bytes as i64, t.n as i64, t.k as i32, t.n as i32);
         let mut b = s.launch_builder(&kk.mmvq_q6k[rows - 1]);
         b.arg(&t.data).arg(&rb).arg(xq).arg(y).arg(&ys).arg(&ki).arg(&ni);
-        unsafe { b.launch(grid(t.n.div_ceil(2), 128, 0))? };
+        // 4 warps as threadIdx.y (the kernel's tid = 32 y + x, cross-warp sums by y)
+        unsafe { b.launch(cudarc::driver::LaunchConfig { grid_dim: (t.n.div_ceil(2) as u32, 1, 1), block_dim: (32, 4, 1), shared_mem_bytes: 0 })? };
         Ok(())
     }
 
