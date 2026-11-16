@@ -1863,8 +1863,17 @@ impl<'a> Engine<'a> {
         // Reserve for what the pass still allocates (mixer micro-batches, MoE chunk buffers, per-token MoE outputs /
         // router logits). Measured with BESPOKE_PF_MEM (pool off, 8k prompt): ~300 MB + ~59 KB per token (cuda LOG
         // L-041); 320 MB + 64 KB per token. The old 450 MB + 16 KB per token ran a 16k-token pass out of memory.
+        // KV streaming (C1, 2026-11-16): the layer's staging copy up to the pass's end is allocated after the pool, and grows
+        // with depth (~3.1 KB per cell with q8 records: ~460 MB at 147k) — left out, the first pass past 131,072 of a
+        // 200k prompt ran out of memory in the shared expert's output (BESPOKE_VRAM_LOG named prefill.rs gg_rows_gemm).
+        let kv_stage = if self.layers.iter().any(|st| st.kvs.is_some()) {
+            self.kv_pf_end.max(p0 + t).div_ceil(crate::flashnext::KVP) * crate::flashnext::KVP
+                * (c.num_key_value_heads * c.head_dim * 2 + if crate::flashnext::kv_q8() { crate::flashnext::kvq_rec(&c) } else { 0 }) * 2
+        } else {
+            0
+        };
         let reserve: usize = std::env::var("BESPOKE_PF_POOL_RESERVE_MIB").ok().and_then(|v| v.parse::<usize>().ok()).map(|m| m << 20)
-            .unwrap_or((320 << 20) + t * 64 * 1024);
+            .unwrap_or((320 << 20) + t * 64 * 1024 + kv_stage);
         // The pool is a plain synchronous allocation outside the stream-ordered memory pool (cuda LOG L-057): from the
         // stream-ordered pool, right after the elastic slots' stream-ordered free, part of it was not mapped when the
         // copy stream's pool copies reached it (Xid 31, copy-engine PDE fault). Both streams are drained and the
