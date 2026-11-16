@@ -46,7 +46,6 @@ struct Pipes {
     p_attn: Pipe,
     p_attn_qt: Pipe,
     p_combine: Pipe,
-    p_build: Pipe,
     embed: Pipe,
     copy: Pipe,
 }
@@ -236,7 +235,6 @@ struct PrefillBufs {
     down: Slice,
     rows: Slice,
     wts: Slice,
-    combined_counts: Slice,
     maps: Slice,
     works: Slice,
 }
@@ -350,7 +348,6 @@ impl<'a> SageEngine<'a> {
             p_attn: p("p_attn", "p_attn", 64)?,
             p_attn_qt: p("p_attn_qt", "p_attn_qt", 68)?,
             p_combine: p("p_combine", "p_combine", 48)?,
-            p_build: p("p_build", "p_build", 64)?,
             embed: p("embed", "embed", 32)?,
             copy: p("copy", "copy", 24)?,
         };
@@ -1424,7 +1421,6 @@ impl<'a> SageEngine<'a> {
             down: f(d, slots * hid)?,
             rows: f(d, slots)?,
             wts: f(d, slots)?,
-            combined_counts: f(d, 2 * (c.num_experts + 1))?,
             maps: d.alloc(v, 64 * u.max(64) * 16)?,
             works: d.alloc(v, (3 * slots / 8 + 4 * (c.num_experts + 1) + 16 * u / 32 + 64) * 16)?,
         };
@@ -1672,9 +1668,7 @@ impl<'a> SageEngine<'a> {
                 self.rec.dispatch(&self.vk, &self.pipes.route, &Push::new()
                     .ptr(pf.rlog.addr).ptr(tmpl).ptr(self.gu_desc.addr).ptr(self.dn_desc.addr)
                     .ptr(pf.wts.addr).ptr(pf.rows.addr).i(ne as i32).i(k as i32).i(0), (t_n as u32, 1, 1));
-                // p_build: build gu_desc, dn_desc, rows, wts on GPU.
-
-                // Submit before the readback:
+                // Submit before the readback: Slice::read does not flush the recorder, and route.comp was just
                 // recorded into the current command buffer. Without this the host reads the buffer's previous
                 // contents - all zeros on the first pass - and routes every token to no expert at all.
                 let _tff = std::time::Instant::now();
