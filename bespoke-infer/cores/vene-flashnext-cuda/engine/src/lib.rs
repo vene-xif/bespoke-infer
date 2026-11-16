@@ -14,6 +14,7 @@ pub(crate) mod cpu_tier;
 pub mod ckpt;
 pub(crate) mod dma_pump;
 pub mod prefill;
+pub mod upload;
 
 pub(crate) mod cubins {
     include!(concat!(env!("OUT_DIR"), "/cubins.rs"));

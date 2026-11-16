@@ -1434,6 +1434,8 @@ pub struct Engine<'a> {
     /// the combine. `st_over` redirects the GGUF GEMV helpers to it while the branch is recorded.
     pub(crate) sh_stream: Arc<cudarc::driver::CudaStream>,
     pub(crate) st_over: std::cell::RefCell<Option<Arc<cudarc::driver::CudaStream>>>,
+    /// Pinned uploads for the prefill MoE's per-chunk tables (no stream sync per upload; upload.rs).
+    pub(crate) pf_up: std::cell::RefCell<crate::upload::HtodRing>,
     pub(crate) store: &'a ExpertStore,
     pub(crate) _module: Arc<CudaModule>,
     pub(crate) k: Kernels,
@@ -3048,6 +3050,7 @@ impl<'a> Engine<'a> {
             },
             sh_stream: gpu.ctx.new_stream()?,
             st_over: std::cell::RefCell::new(None),
+            pf_up: std::cell::RefCell::new(crate::upload::HtodRing::new()),
             store,
             exl3_desc,
             qz_desc,

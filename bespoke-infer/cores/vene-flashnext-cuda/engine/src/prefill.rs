@@ -3230,6 +3230,16 @@ impl Engine<'_> {
         let s = self.gpu.stream.clone();
         let (h, inter, nr, ne) = (c.hidden_size, c.moe_intermediate_size, c.num_experts_per_tok, c.num_experts);
         let gl = self.store.gg_layers[l].unwrap();
+        // per-chunk tables through pinned memory (BESPOKE_PF_PINNED_UP=0: clone_htod, a stream sync per upload)
+        let pinned_up = std::env::var("BESPOKE_PF_PINNED_UP").as_deref() != Ok("0");
+        if pinned_up {
+            self.pf_up.borrow_mut().begin()?;
+        }
+        fn up_impl<T: cudarc::driver::DeviceRepr + Copy>(ring: &std::cell::RefCell<crate::upload::HtodRing>, on: bool,
+                                                         s: &std::sync::Arc<cudarc::driver::CudaStream>, v: &[T]) -> Result<CudaSlice<T>> {
+            if on { ring.borrow_mut().upload(s, v) } else { Ok(s.clone_htod(v)?) }
+        }
+        macro_rules! up { ($s:expr, $v:expr) => { up_impl(&self.pf_up, pinned_up, $s, $v) }; }
         let logits = self.dense_rows(&format!("{p}.gate.weight"), x, t)?;
         let mut idx = tmp::<i32>(&s, t * nr)?;
         let mut wts = tmp::<f32>(&s, t * nr)?;
@@ -3266,8 +3276,8 @@ impl Engine<'_> {
             rows_all.extend(by_e[e].iter().map(|r| r.0));
             widx_all.extend(by_e[e].iter().map(|r| r.1));
         }
-        let rows_d = s.clone_htod(&rows_all)?;
-        let widx_d = s.clone_htod(&widx_all)?;
+        let rows_d = up!(&s, &rows_all)?;
+        let widx_d = up!(&s, &widx_all)?;
         let pool = self.pf_pool.take();
         if let Some(pl) = &pool {
             s.wait(&pl.2)?;
@@ -3354,7 +3364,7 @@ impl Engine<'_> {
                     ch_tok.extend_from_slice(&rows_all[o..o + n]);
                     ch_widx.extend_from_slice(&widx_all[o..o + n]);
                 }
-                let (ch_tok_d, ch_widx_d) = (s.clone_htod(&ch_tok)?, s.clone_htod(&ch_widx)?);
+                let (ch_tok_d, ch_widx_d) = (up!(&s, &ch_tok)?, up!(&s, &ch_widx)?);
                 let mut wgu: Vec<u64> = vec![];
                 let mut wdn: Vec<u64> = vec![];
                 let mut r0s: Vec<i32> = vec![];
@@ -3421,7 +3431,7 @@ impl Engine<'_> {
                 let pack = |w: &[u64]| -> Vec<u32> {
                     w.iter().zip(r0s.iter().zip(&rns)).flat_map(|(&a, (&r0, &rn))| [a as u32, (a >> 32) as u32, r0 as u32, rn as u32]).collect()
                 };
-                let (work_gu, work_dn) = (s.clone_htod(&pack(&wgu))?, s.clone_htod(&pack(&wdn))?);
+                let (work_gu, work_dn) = (up!(&s, &pack(&wgu))?, up!(&s, &pack(&wdn))?);
                 let _nw = wgu.len() as u32;
                 // one grouped launch per tile kind: gg_moe_gemm2 over the big items, gg_moe_gemm over the rest
                 let launch = |b_fn: &CudaFunction, work: &CudaSlice<u32>, off: u32, n_items: u32, xin: &CudaSlice<f32>, yout: &mut CudaSlice<f32>,
@@ -3508,7 +3518,7 @@ impl Engine<'_> {
                     if !toks.is_empty() {
                         let nt = toks.len();
                         toks.extend_from_slice(&rows_c);
-                        let td = s.clone_htod(&toks)?;
+                        let td = up!(&s, &toks)?;
                         let (ki, widx_c) = (nr as i32, &ch_widx_d);
                         let (tl, tr) = (td.slice(..nt), td.slice(nt..));
                         let mut b = s.launch_builder(&k.combine_tok4l);
@@ -3528,7 +3538,7 @@ impl Engine<'_> {
                         fill[tt] += 1;
                     }
                 }
-                let tok_d = s.clone_htod(&tok_rows)?;
+                let tok_d = up!(&s, &tok_rows)?;
                 let widx_c = &ch_widx_d;
                 if h % 4 == 0 && nr <= 16 {
                     let ki = nr as i32;
@@ -3545,9 +3555,9 @@ impl Engine<'_> {
             if !cpu_e.is_empty() {
             let task = self.gg_cpu.as_ref().unwrap().pf_wait();
             let nc = cpu_rows.len();
-            let ycpu = s.clone_htod(&task.out)?;
+            let ycpu = up!(&s, &task.out)?;
             let widx_c: Vec<i32> = cpu_rows.iter().map(|&r| widx_all[r]).collect();
-            let widx_cd = s.clone_htod(&widx_c)?;
+            let widx_cd = up!(&s, &widx_c)?;
             let mut tok_rows = vec![-1i32; t * nr];
             let mut fill = vec![0usize; t];
             for (c, &r) in cpu_rows.iter().enumerate() {
@@ -3555,7 +3565,7 @@ impl Engine<'_> {
                 tok_rows[tt * nr + fill[tt]] = c as i32;
                 fill[tt] += 1;
             }
-            let tok_d = s.clone_htod(&tok_rows)?;
+            let tok_d = up!(&s, &tok_rows)?;
             let ki = nr as i32;
             let mut b = s.launch_builder(&k.combine_tok4);
             b.arg(&ycpu).arg(&tok_d).arg(&widx_cd).arg(&wts).arg(&ki).arg(&hi).arg(&mut out);
