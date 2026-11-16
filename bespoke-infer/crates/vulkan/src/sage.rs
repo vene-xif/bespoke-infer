@@ -310,7 +310,7 @@ impl<'a> SageEngine<'a> {
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .map(|v| v.clamp(4096, max_ctx))
-            .unwrap_or_else(|| max_ctx.min(8192));
+            .unwrap_or_else(|| max_ctx.min(32768));
         let gcn = vk.subgroup_size == 64;
         let sgsz = vk.subgroup_size;
         let p = |name: &'static str, file: &str, push: u32| {
@@ -1519,8 +1519,11 @@ impl<'a> SageEngine<'a> {
         let u = self.ubatch_of();
         ensure!(!toks.is_empty() && toks.len() <= u, "prefill chunk of {} (ubatch {u})", toks.len());
         ensure!(self.tokens.len() + toks.len() <= self.max_ctx, "context full ({})", self.max_ctx);
+        let _t_kv = std::time::Instant::now();
         self.kv_grow(self.tokens.len() + toks.len())?;
         self.pf_bufs(u)?;
+        let _kv_ms = _t_kv.elapsed().as_secs_f64()*1e3;
+        if _kv_ms > 10.0 { eprintln!("[kv_grow] {} tokens in {:.1} ms", toks.len(), _kv_ms); }
         let hid = self.cfg.hidden_size;
         if !self.spec.embed {
             let x = hidden.ok_or_else(|| anyhow::anyhow!("stage without embedding needs the hidden input"))?;
@@ -1539,7 +1542,9 @@ impl<'a> SageEngine<'a> {
         let t_n = toks.len();
         let pos0 = self.tokens.len();
         let pf = self.pf.take().unwrap();
+        let _t = std::time::Instant::now();
         let r = self.prefill_ubatch_inner(&pf, &c, toks, pos0);
+        eprintln!("[chunk_time] {} tokens in {:.1} ms", toks.len(), _t.elapsed().as_secs_f64()*1e3);
         self.pf = Some(pf);
         r?;
         self.tokens.extend_from_slice(toks);
