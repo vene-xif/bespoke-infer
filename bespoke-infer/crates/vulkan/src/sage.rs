@@ -1519,11 +1519,8 @@ impl<'a> SageEngine<'a> {
         let u = self.ubatch_of();
         ensure!(!toks.is_empty() && toks.len() <= u, "prefill chunk of {} (ubatch {u})", toks.len());
         ensure!(self.tokens.len() + toks.len() <= self.max_ctx, "context full ({})", self.max_ctx);
-        let _t_kv = std::time::Instant::now();
         self.kv_grow(self.tokens.len() + toks.len())?;
         self.pf_bufs(u)?;
-        let _kv_ms = _t_kv.elapsed().as_secs_f64()*1e3;
-        if _kv_ms > 10.0 { eprintln!("[kv_grow] {} tokens in {:.1} ms", toks.len(), _kv_ms); }
         let hid = self.cfg.hidden_size;
         if !self.spec.embed {
             let x = hidden.ok_or_else(|| anyhow::anyhow!("stage without embedding needs the hidden input"))?;
