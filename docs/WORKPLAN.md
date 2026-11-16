@@ -37,12 +37,49 @@ every finished step (see HANDOFF §3).
 ## Execution order (owner, 2026-11-16)
 
 1. Q1 grammar-constrained `tool_choice: auto` (above).
-2. **Current-state pass** (owner: one pass): A0 fresh step map together with M1 / C2 depth sweeps (32k / 64k /
-   128k / 200k, prefill and decode, both engines; reproduces or clears C1). Then the **decode plan:** A1 drafter (A1.1 matched-text test, then A1.2 / A1.3 as the result says) →
+2. **Current-state pass S** (owner: one pass — section S below): the A0 step map, the depth sweeps (M1 / C2), the
+   drafter's matched-text test (A1.1) and the 200k reproduction (C1). Then the **decode plan:** A1 drafter (A1.1 matched-text test, then A1.2 / A1.3 as the result says) →
    A5 dense Q6_K GEMVs (Strata's MMVQ in-engine, launches) → A6 routing. Details in track A below.
 3. **MTP parking during prefill** (Strata's "prompt room", moved into parity by the owner): B5 below — shares its
    work with A1.3 (all 512 MTP experts resident in decode, their VRAM lent to prefill).
 4. Then the rest of A / B / C in their listed order; D only after parity + 10 %.
+
+## S · Current-state pass (one pass, before the decode plan; owner 2026-11-16)
+
+Goal: one consistent picture of both engines on current main — every point the plan targets, the per-round step maps,
+the drafter on identical text, and the 200k crash. Nothing gets optimized in this pass.
+
+- [ ] S1 **Inputs** (no GPU): 32k = W5 code-1 32k, 64k = W5 code-1 64k (backends-ab/w5-prompts-rafid-clean.json);
+      128k and 200k = `sim/deep200k.txt` truncated to exactly 131,072 / 204,800 prompt tokens by our tokenizer (both
+      engines get the same text; check Strata's prompt_n matches within the template's few tokens). 8k / dec8k as
+      prof_points. Every depth point is a cold prefill of a distinct prompt, then 512 decoded tokens on that prefix.
+- [ ] S2 **Tooling** (no GPU):
+  - `tools/depth_points.py` (prof_points' protocol and sampling, temperature 1.0, owner's EOS bias): points
+    pf/dec at 32k, 64k, 128k, 200k; MODE=greedy (temperature 0) for S4; per point prompt_n / prompt_ms, predicted_ms,
+    rounds, drafts, accepted; beside it a 1 Hz `nvidia-smi` sampler (VRAM used, SM clock, power, throttle reasons) →
+    peak VRAM per point and a drift record.
+  - `sim/depth.sh` (ENGINE=bespoke|strata, SEED, MODE, R=tree, POINTS): ours with the bundle config, Strata with
+    `parity/wrap/strata-ud3xxs.json` (or the dtime variant for its per-window timing); one engine at a time under the
+    GPU lock; copies the engine log next to the points.
+  - Engine instrumentation: `BESPOKE_VRAM_LOG=1` prints free / used VRAM at prefill start / end, before the first
+    verify / draft graph, and on any allocation failure (with the requested size and site), so an OOM names its buffer.
+- [ ] S3 **Depth sweep** (GPU): both engines × seeds 11 and 22, all points, sampled. Our runs with BESPOKE_STAGE_STATS,
+      BESPOKE_CPU_STATS, BESPOKE_PF_TIME, KV stats; Strata with decode timing.
+- [ ] S4 **Drafter on identical text (A1.1)**: MODE=greedy, both engines, dec8k / dec32k / 64k / 128k (same text up to
+      numerical ties) → drafts / round, acceptance, tokens / round; plus sampled seeds 33 / 44 / 55 at dec8k / dec32k
+      for the means. Decision rule as A1.1.
+- [ ] S5 **Step maps (A0)**: nsys node traces of dec8k and dec128k for both engines → catprof per category and per
+      kernel (as A5 / A6); graph-level traces of pf32k and pf128k for both → catpf. Output: which categories grow with
+      depth faster in ours than in Strata's (attention / QSA indexer + select, KV streaming, staging, MTP-layer
+      attention, host gaps).
+- [ ] S6 **C1 reproduction**: the 200k point through the serving path with BESPOKE_VRAM_LOG=1. If it fails: the
+      failing allocation (from the log), the VRAM budget at that moment (expert cache, prefill pool, KV window, MTP KV,
+      graphs), and which of the suspects it is — a context-sized buffer at the prefill → decode switch (verify / draft
+      graph capture, QSA score / select scratch, MTP-layer K/V) or KV growth past the 32k window. Fix in C1.
+- [ ] S7 **Report**: LOG entry + HANDOFF §5 table — per depth: prefill tok/s, decode ms/token, tokens / round, drafts /
+      round, acceptance, peak VRAM, both engines, Δ %; step maps 8k vs 128k side by side; the drafter verdict; C1 status.
+      Then re-order tracks A / B / C by the measured gaps. Expected GPU time ~3-4 h (load ~1.5 min per run; a 200k
+      prefill ~80-90 s per engine).
 
 ## M · Measurement
 
