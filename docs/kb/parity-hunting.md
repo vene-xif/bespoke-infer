@@ -74,6 +74,6 @@ while its main stream keeps working. Open lever: compute the PCIe share straight
 
 ## Pointers
 
-Tools: `bespoke-infer/tools/{depth.sh,depth_points.py,depth_inputs.py,router_check.py}`; VENE `sim/{abl.sh,dbench.sh,
+Tools: `bespoke-infer/tools/{depth.sh,depth_points.py,depth_inputs.py,router_check.py}`; `bespoke-infer/tools/parity/{abl.sh,dbench.sh,
 crit.py,catprof2.py,catpf.py,ngcold.py,fio-ng.sh,xbench*.sh}`; engine switches listed above; `gpu-gemv-bench`
 BESPOKE_GQ_BENCH_T; BESPOKE_VRAM_LOG, BESPOKE_ROUTER_DUMP, BESPOKE_ROUTE_TRACE, BESPOKE_HOST_TIME.
