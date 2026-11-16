@@ -1645,3 +1645,9 @@ Entry template:
   VENE engine only, model fixed, tracks A decode / B prefill / C long context, each parity then +10 %; measurement M1 /
   M2. Committed the opt-in adaptive tier (BESPOKE_ADAPT, L-166) and Strata draft rule (BESPOKE_SPEC_STRATA, L-167).
 - Next: A1, M1, C1.
+
+## Merge: cherry-sage-prefill · 2026-11-16
+- Merged the cherry agent's branch (/home/vene/sagework/Bespoke, 61295db..57530a7: SAGE_KV_CAP override, paged-KV
+  design, attention dispatch restored, lazy KV growth — 262k prefill 23.94 → 6.20 s) as 834b56b; bespoke-vulkan and
+  cherry-sage-vulkan check clean. Not merged: that agent's two uncommitted, in-flight edits (crates/model/src/lib.rs
+  load warm pass, crates/vulkan/src/sage.rs VRAM pre-check) — theirs to commit after verification.
