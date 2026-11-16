@@ -1430,6 +1430,10 @@ pub struct Engine<'a> {
     pub(crate) gpu: &'a Gpu,
     /// Copy stream for staging misses (overlaps the main stream's compute of ready experts).
     pub(crate) copy: Arc<cudarc::driver::CudaStream>,
+    /// Strata's shared-expert fork (verify.cpp sh_fork): the decode MoE's shared expert on its own stream, joined before
+    /// the combine. `st_over` redirects the GGUF GEMV helpers to it while the branch is recorded.
+    pub(crate) sh_stream: Arc<cudarc::driver::CudaStream>,
+    pub(crate) st_over: std::cell::RefCell<Option<Arc<cudarc::driver::CudaStream>>>,
     pub(crate) store: &'a ExpertStore,
     pub(crate) _module: Arc<CudaModule>,
     pub(crate) k: Kernels,
@@ -3042,6 +3046,8 @@ impl<'a> Engine<'a> {
             } else {
                 gpu.ctx.new_stream()?
             },
+            sh_stream: gpu.ctx.new_stream()?,
+            st_over: std::cell::RefCell::new(None),
             store,
             exl3_desc,
             qz_desc,
@@ -3177,13 +3183,14 @@ impl<'a> Engine<'a> {
 
     /// y = W · x for a torch-layout dense weight.
     fn gemv(&self, name: &str, x: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
+        let st = self.st();
         let w = self.d(name)?;
         let (out, inp) = (w.shape[0], w.shape.iter().skip(1).product::<usize>());
-        let mut y = tmp::<f32>(&self.gpu.stream, out)?;
+        let mut y = tmp::<f32>(&st, out)?;
         if w.wtype == 4 && inp % 32 == 0 && inp <= 4096 && std::env::var("BESPOKE_Q4_GEMV").as_deref() != Ok("0") {
             // int4 draft head (L-086): 16-byte loads, 4 rows a warp; 8 blocks a SM worth of warps.
             let (o, i) = (out as i32, inp as i32);
-            let mut b = self.gpu.stream.launch_builder(&self.k.gemv_q4);
+            let mut b = st.launch_builder(&self.k.gemv_q4);
             b.arg(&w.data).arg(x).arg(&mut y).arg(&o).arg(&i);
             let blocks = (82 * 8).min(out.div_ceil(32));
             unsafe { b.launch(grid(blocks, 256, ((inp / 32) * 33 * 4) as u32))? };
@@ -3193,7 +3200,7 @@ impl<'a> Engine<'a> {
         let (o, i) = (out as i32, inp as i32);
         // Few long rows: a block per row. Many rows: a warp per row.
         let whole: i32 = (out < 1024) as i32;
-        let mut b = self.gpu.stream.launch_builder(&self.k.gemv_rows);
+        let mut b = st.launch_builder(&self.k.gemv_rows);
         b.arg(&w.data).arg(&w.wtype).arg(x).arg(&mut y).arg(&o).arg(&i).arg(&whole);
         let blocks = if whole == 1 { out } else { out.div_ceil(8) };
         unsafe { b.launch(grid(blocks, 256, 0))? };
@@ -3407,16 +3414,17 @@ impl<'a> Engine<'a> {
     }
 
     pub(crate) fn gemv_t(&self, name: &str, x: &CudaSlice<f32>, t: usize) -> Result<CudaSlice<f32>> {
+        let st = self.st();
         let w = self.d(name)?;
         let (out, inp) = (w.shape[0], w.shape.iter().skip(1).product::<usize>());
         ensure!(inp % 8 == 0 && (1..=8).contains(&t), "{name}: gemv_t shape");
         if t == 1 {
             return self.gemv(name, x);
         }
-        let mut y = tmp::<f32>(&self.gpu.stream, t * out)?;
+        let mut y = tmp::<f32>(&st, t * out)?;
         let (o, i) = (out as i32, inp as i32);
         let whole: i32 = (out < 1024) as i32;
-        let mut b = self.gpu.stream.launch_builder(&self.k.gemv_vt_t[t - 2]);
+        let mut b = st.launch_builder(&self.k.gemv_vt_t[t - 2]);
         b.arg(&w.data).arg(&w.wtype).arg(x).arg(&mut y).arg(&o).arg(&i).arg(&whole);
         let blocks = if whole == 1 { out } else { out.div_ceil(8) };
         unsafe { b.launch(grid(blocks, 256, 0))? };
@@ -6260,12 +6268,18 @@ impl<'a> Engine<'a> {
 
 /// WORKPLAN Phase G: GGUF weights (BESPOKE_GGUF) — linears, routed experts, embeddings.
 impl<'a> Engine<'a> {
+    /// The stream GGUF GEMV helpers launch on: the main stream, or a branch's while one is recorded (`st_over`).
+    pub(crate) fn st(&self) -> Arc<cudarc::driver::CudaStream> {
+        self.st_over.borrow().clone().unwrap_or_else(|| self.gpu.stream.clone())
+    }
+
     /// y = W · x for `rows` rows of a GGUF linear (input permuted first when the tensor asks for it).
     /// One gq GEMV over `rows` quantized rows: the two-rows-per-lane-group kernels where they measured faster (cuda
     /// L-141: K >= 4,096 → 32 lanes; >= 3 rows and >= 4,096 outputs → 16 lanes, bit-identical), else gq_gemv.
     pub(crate) fn gq_gemv_launch(&self, t: &crate::gguf::GgTensor, f: &cudarc::driver::CudaFunction, xq: &CudaSlice<i32>,
                                  xd: &CudaSlice<f32>, y: &mut CudaSlice<f32>, rows: usize) -> Result<()> {
-        let s = &self.gpu.stream;
+        let s_own = self.st();
+        let s = &s_own;
         let k = self.gg_k.as_ref().unwrap();
         let (rb, ki, ni, ys, ti) = (t.row_bytes as i64, t.k as i32, t.n as i32, t.n as i64, rows as i32);
         let v2 = std::env::var("BESPOKE_GQ_GEMV2").as_deref() != Ok("0");
@@ -6290,7 +6304,8 @@ impl<'a> Engine<'a> {
 
     /// A5.1: x [rows][k] → q8_1 blocks (36 bytes per 32 values) for mmvq_q6k.
     pub(crate) fn q81_quantize(&self, x: &CudaSlice<f32>, k: usize, rows: usize) -> Result<CudaSlice<u8>> {
-        let s = &self.gpu.stream;
+        let s_own = self.st();
+        let s = &s_own;
         let kk = self.gg_k.as_ref().unwrap();
         let n = rows * k;
         let mut q = tmp::<u8>(s, n / 32 * 36)?;
@@ -6303,7 +6318,8 @@ impl<'a> Engine<'a> {
 
     /// A5.1: a Q6_K linear over 1..8 rows through mmvq_q6k (2 rows per block, 128 threads).
     pub(crate) fn mmvq_launch(&self, t: &crate::gguf::GgTensor, xq: &CudaSlice<u8>, y: &mut CudaSlice<f32>, rows: usize) -> Result<()> {
-        let s = &self.gpu.stream;
+        let s_own = self.st();
+        let s = &s_own;
         let kk = self.gg_k.as_ref().unwrap();
         let (rb, ys, ki, ni) = (t.row_bytes as i64, t.n as i64, t.k as i32, t.n as i32);
         let mut b = s.launch_builder(&kk.mmvq_q6k[rows - 1]);
@@ -6317,7 +6333,8 @@ impl<'a> Engine<'a> {
     }
 
     pub(crate) fn gg_apply(&self, t: &crate::gguf::GgTensor, x: &CudaSlice<f32>, rows: usize) -> Result<CudaSlice<f32>> {
-        let s = &self.gpu.stream;
+        let s_own = self.st();
+        let s = &s_own;
         let k = self.gg_k.as_ref().ok_or_else(|| anyhow!("GGUF kernels not loaded"))?;
         ensure!(rows >= 1 && rows <= 8, "GGUF GEMV: {rows} rows (1..8)");
         let mut xp_store = None;
@@ -6363,7 +6380,8 @@ impl<'a> Engine<'a> {
             Some(kk) if names.iter().filter_map(gq_of).all(|t| t.k == kk) => Some(self.gq_quantize(x, kk, rows)?),
             _ => None,
         };
-        let s = &self.gpu.stream;
+        let s_own = self.st();
+        let s = &s_own;
         // A5.1: the q8_1 image of x once for every Q6_K linear among them (Strata's QDEDUP)
         let q81 = match names.iter().filter_map(|n| self.gg_lin.get(n)).find(|t| Self::mmvq_ok(t)) {
             Some(t) => Some((t.k, self.q81_quantize(x, t.k, rows)?)),
@@ -6389,7 +6407,8 @@ impl<'a> Engine<'a> {
 
     /// G.S: `rows` rows of x [rows][k] → int8 (xq, packed 4 per int) + one f32 scale per 32 values (xd).
     pub(crate) fn gq_quantize(&self, x: &CudaSlice<f32>, k: usize, rows: usize) -> Result<(CudaSlice<i32>, CudaSlice<f32>)> {
-        let s = &self.gpu.stream;
+        let s_own = self.st();
+        let s = &s_own;
         let kk = self.gg_k.as_ref().unwrap();
         ensure!(k % 32 == 0, "gq_quantize: k = {k}");
         let mut xq = tmp::<i32>(s, rows * k / 4)?;
@@ -6737,6 +6756,17 @@ impl<'a> Engine<'a> {
             unsafe { b.launch(LaunchConfig { grid_dim: (h.div_ceil(crate::gguf::gq_rows_per_block(inter)) as u32, nq as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })? };
             Ok(())
         };
+        let sh = format!("{p}.shared_expert");
+        // Strata's shared-expert fork (verify.cpp sh_fork, default on CUDA): the shared expert on its own stream while the
+        // routed experts' phase 0 runs; joined before phase 1 / the combine. Its buffers are freed on that stream only
+        // after the combine (re-join below), so no free races its reader inside the graph. BESPOKE_SH_FORK=0: in line.
+        let shn = [format!("{sh}.gate_proj"), format!("{sh}.up_proj"), format!("{sh}.down_proj")];
+        let fork = std::env::var("BESPOKE_SH_FORK").as_deref() != Ok("0") && shn.iter().all(|n| self.gg_lin.contains_key(n));
+        let ss = if fork { self.sh_stream.clone() } else { s.clone() };
+        if fork {
+            let ev = s.record_event(None)?;
+            ss.wait(&ev)?;
+        }
         // Phase 0 (experts not being staged): gate / up and their down projection both run inside the copy's window.
         if fuse {
             guq(self, &mut hq_f, &mut hd_f, if overlap { 0 } else { 2 })?;
@@ -6745,19 +6775,30 @@ impl<'a> Engine<'a> {
             gu(self, &mut hbuf, if overlap { 0 } else { 2 })?;
             dn(self, &hbuf, None, &mut yd, if overlap { 0 } else { 2 })?;
         }
-        let sh = format!("{p}.shared_expert");
-        let mut gu2 = self.lins(&[format!("{sh}.gate_proj"), format!("{sh}.up_proj")], x, t)?;
-        let (u1, g1) = (gu2.pop().unwrap(), gu2.pop().unwrap());
-        let mut act = tmp::<f32>(&s, g1.len())?;
-        {
-            let ni = g1.len() as i32;
-            let k = self.gg_k.as_ref().unwrap();
-            let mut b = s.launch_builder(&k.swiglu);
-            b.arg(&g1).arg(&u1).arg(&ni).arg(&mut act);
-            unsafe { b.launch(cfg1(g1.len(), 256))? };
+        if fork {
+            *self.st_over.borrow_mut() = Some(ss.clone());
         }
-        let d1 = self.lin_rows(&format!("{sh}.down_proj"), &act, t)?;
-        let sg = self.gemv_t(&format!("{p}.shared_expert_gate.weight"), x, t)?;
+        let shared = (|| -> Result<_> {
+            let mut gu2 = self.lins(&shn[..2], x, t)?;
+            let (u1, g1) = (gu2.pop().unwrap(), gu2.pop().unwrap());
+            let mut act = tmp::<f32>(&ss, g1.len())?;
+            {
+                let ni = g1.len() as i32;
+                let k = self.gg_k.as_ref().unwrap();
+                let mut b = ss.launch_builder(&k.swiglu);
+                b.arg(&g1).arg(&u1).arg(&ni).arg(&mut act);
+                unsafe { b.launch(cfg1(g1.len(), 256))? };
+            }
+            let d1 = self.lin_rows(&shn[2], &act, t)?;
+            let sg = self.gemv_t(&format!("{p}.shared_expert_gate.weight"), x, t)?;
+            Ok((d1, sg, vec![g1, u1, act]))
+        })();
+        *self.st_over.borrow_mut() = None;
+        let (d1, sg, sh_tmp) = shared?;
+        if fork {
+            let ev = ss.record_event(None)?;
+            s.wait(&ev)?;
+        }
         if let Some(ev) = copied {
             if let Some(g) = gu_copied.as_ref().filter(|_| fuse) {
                 s.wait(g)?;
@@ -6791,6 +6832,14 @@ impl<'a> Engine<'a> {
             let mut b = s.launch_builder(&k.combine_rows);
             b.arg(&yd).arg(&wts).arg(&sg).arg(&d1).arg(&nri).arg(&hi).arg(&ti).arg(&mut out);
             unsafe { b.launch(cfg1(t * h, 256))? };
+        }
+        if fork {
+            // the branch's buffers are freed on its stream after the combine read them, then the branch rejoins
+            let ev = s.record_event(None)?;
+            ss.wait(&ev)?;
+            drop((d1, sg, sh_tmp));
+            let ev = ss.record_event(None)?;
+            s.wait(&ev)?;
         }
         self.mark("moe")?;
         Ok(out)
