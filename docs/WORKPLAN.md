@@ -24,6 +24,16 @@ every finished step (see HANDOFF §3).
 - Every optimization is a toggle with measured speed / memory / quality; defaults change only on a measured win.
 - VENE: GPU work under `flock /mnt/barbara/bespoke/gpu.lock`; one engine at a time; build in your own worktree.
 
+## 0 · Quick wins (do first)
+
+- [ ] Q1 **Grammar-constrained `tool_choice: auto`** (owner, 2026-11-16). Today only `required` / named tool choices and
+      `response_format` are constrained (sdk/serve/src/constrain.rs); `auto` calls are parsed after the fact, so a
+      malformed call (bad JSON, wrong argument types, unknown tool) can reach the client. Grammar: free text (and
+      reasoning), then zero or more well-formed calls of the declared tools — the strict part entered on the model's
+      tool-call opener (llama.cpp's "lazy grammar" idea), with llguidance and the per-request Lark grammar we already
+      have. Gates: tools/serve_matrix.py (all 32 checks, on the GGUF bundle), a Pi session, unit tests in constrain.rs,
+      no measurable speed cost (spec rows masked as today).
+
 ## M · Measurement
 
 - [x] Matched decode (sim/ds.sh vs sim/sds.sh, dec8k / dec32k) and prefill (sim/pfs.sh, pf8k / turn512 / pf32k).
