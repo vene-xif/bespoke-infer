@@ -85,6 +85,18 @@ mapping ~+130, host gaps ~170. Attention and experts at parity or better.
       single-pass verify scoring, f16 indexer keys) — port Strata's method where slower.
 - [ ] C4 Prefill at depth (64k-200k) and decode at depth to parity, then +10 %.
 
+## D · After parity + 10 % on A / B / C (owner, 2026-11-16: not before)
+
+- [ ] D1 **Per-layer KV quantization** (RadianceMemory's autoquant, DESIGN §5.3, CARRYOVER R2): per attention layer,
+      K and V separately, the cheapest layout whose KL stays within noise of q8 (tune / held-out split). Smaller KV →
+      more cells in the VRAM window, less streaming at depth, more VRAM for the expert cache.
+- [ ] D2 **KVarN as a candidate layout in D1's search** (arXiv 2606.03458: Hadamard rotation + dual-axis variance
+      normalization, 2-4 bits; JunkInfer's KVarN-6 KL 0.00136). Slower per cell but smaller; per-layer KVarN inside an
+      autoquant search is, as far as we know, new (research roundup 2026-11-07).
+- [ ] D3 **Park the MTP head during prefill** (owner's tip 2026-11-08, archive 2.9): release the MTP layer / draft head
+      VRAM to the prefill expert pool during long prefills, restore before decode; gate on pf8k / pf32k / turn512 and
+      the first decode round's latency.
+
 ## Parked (not on this plan)
 
 - Web UI (owner: after the core work). Harness (out of scope). Cherry (other agent). Quant kit / quant choice.
