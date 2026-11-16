@@ -1825,3 +1825,28 @@ Entry template:
   the 8k-pass prefill: ~340 MiB free.
 - Next (C1 proper, open): measure the pool's reserved vs used per pass (BESPOKE_PF_MEM) and trim / size per pass, so
   deep prompts keep 16k passes (fewer expert re-streams; Strata 2,418 tok/s at 200k).
+
+## Parity push, afternoon · 2026-11-16 (decode / prefill ports; gates queued on VENE)
+- Housekeeping: committed the other session's docs on VENE main (WORKPLAN R1, KB files, paper survey) and merged
+  `wip/vene-plan` into main (owner OK); builds keep running from the worktree (`/mnt/barbara/bespoke/wt-plan`).
+- Decode, measured: a verify step is ~27 ms of GPU time; host prep 0.05 ms (n-gram rows 0.03-0.09 ms), launch 0.2-1.3 ms,
+  logits copy 0.3 ms (BESPOKE_HOST_TIME). The gap is inside the graph. Union-of-streams busy per round (nsys dec8k):
+  ours 29.65 ms vs Strata 23.43; both overlap ~5.5 ms of kernels. Expert kernels: same launch count (96/round) but ~1.9x
+  the blocks (our grid y = rows x 10 in both phases; empty phase launches cost ~2 us) and ~2x the time per round
+  (7.0 vs 3.4 ms; our design is already Strata's native_gu_swiglu port). Q6_K dense 5.6 vs 3.65 ms. Staging copy:
+  L-12x's finding holds — mostly hidden behind phase 0.
+- Ablations (abl.sh, seeds 11 / 22; decode noise ~±0.6 ms): CPU tier off worse at 32k (13.42 vs 11.76); STAGE_BLOCKS 16
+  worse; Strata's draft rule (BESPOKE_SPEC_STRATA) worse (dec32k 14.34 / 13.01 vs 12.47 / 12.40); n-gram reader threads
+  256 / 512 / 1024 equal. PDL (Strata's launch_pdl) is sm_90+ only in Strata — not used on the 3090: nothing to port.
+- Ported (toggles; gates in the VENE queue `sim/*.sh`):
+  - B4: bf16 hg7 tile GEMM for the exact router / gate prefill GEMMs (was a WMMA kernel, 879 ms at pf32k under nsys):
+    prefill KL 0.151823 (vs 0.151897), pf32k +3 % — default on.
+  - A5.1: Strata's Q6_K MMVQ wired (BESPOKE_MMVQ=1; first run gave non-finite logits — block shape (32, 4) fixed; re-gate).
+  - Strata's shared-expert fork (decode MoE: shared expert on its own stream, joined before phase 1; BESPOKE_SH_FORK=0).
+  - Prefill MoE: per-chunk tables through a pinned upload ring (pageable clone_htod synced the stream ~5x per chunk:
+    ~530 ms of GPU idle per pf32k; BESPOKE_PF_PINNED_UP=0).
+  - Prefill GDN: Strata's tensor-core Gram products in the chunk prep (gdnc_prep_tc; BESPOKE_PF_GDN_TC=0).
+  - Strata's PLE flag (graph launched before the n-gram read; BESPOKE_PLE_FLAG=1) — kept opt-in, not worth it here
+    (the read is 0.05 ms).
+- Next: gate results (shared fork, pinned uploads, GDN TC, MMVQ), then expert-kernel efficiency per entry, routing (A6),
+  attention at 8k, draft head.
