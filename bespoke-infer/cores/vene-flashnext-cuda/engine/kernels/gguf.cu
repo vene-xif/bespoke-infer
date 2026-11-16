@@ -1148,7 +1148,15 @@ template <int T, int MQ> __device__ void gq_moe_guq_body(const int* __restrict__
                                                 const int* un, const unsigned long long* addr, int nr, long gate_bytes,         \
                                                 long row_bytes, int K, int N, int* hq, float* hd, const int* rec_u, int phase)  \
     { gq_moe_guq_body<T, MQ>(xq, xd, uq, un, addr, nr, gate_bytes, row_bytes, K, N, hq, hd, rec_u, phase); }
-#define GQ_GUQ_KERNELS(NAME, T) GQ_GUQ_KERNEL(NAME, T, 1) GQ_GUQ_KERNEL(NAME, T, 2) GQ_GUQ_KERNEL(NAME, T, 4) GQ_GUQ_KERNEL(NAME, T, 8)
+// ncu 2026-11-16: 52 registers x 512 threads = 2 blocks per SM (67 % occupancy), 1.22 waves, 21-53 % of DRAM bandwidth.
+// The _lb3 twins cap registers so 3 blocks fit per SM (BESPOKE_GQ_LB3=1).
+#define GQ_GUQ_KERNEL3(NAME, T, MQ)                                                                                                 \
+    extern "C" __global__ void __launch_bounds__(512, 3) gq_moe_guq_##NAME##_##MQ##_lb3(const int* xq, const float* xd, const int* uq, \
+                                                const int* un, const unsigned long long* addr, int nr, long gate_bytes,         \
+                                                long row_bytes, int K, int N, int* hq, float* hd, const int* rec_u, int phase)  \
+    { gq_moe_guq_body<T, MQ>(xq, xd, uq, un, addr, nr, gate_bytes, row_bytes, K, N, hq, hd, rec_u, phase); }
+#define GQ_GUQ_KERNELS(NAME, T) GQ_GUQ_KERNEL(NAME, T, 1) GQ_GUQ_KERNEL(NAME, T, 2) GQ_GUQ_KERNEL(NAME, T, 4) GQ_GUQ_KERNEL(NAME, T, 8) \
+    GQ_GUQ_KERNEL3(NAME, T, 1) GQ_GUQ_KERNEL3(NAME, T, 2) GQ_GUQ_KERNEL3(NAME, T, 4) GQ_GUQ_KERNEL3(NAME, T, 8)
 GQ_GUQ_KERNELS(iq2_s, GT_IQ2_S)
 GQ_GUQ_KERNELS(iq3_xxs, GT_IQ3_XXS)
 GQ_GUQ_KERNELS(iq4_xs, GT_IQ4_XS)
