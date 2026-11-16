@@ -34,7 +34,7 @@ every finished step (see HANDOFF §3).
       have. Gates: tools/serve_matrix.py (all 32 checks, on the GGUF bundle), a Pi session, unit tests in constrain.rs,
       no measurable speed cost (spec rows masked as today).
 
-- [ ] Q2 **Router and the other float tensors exactly as in the file — never rounded** (owner, 2026-11-16: the router
+- [~] Q2 **Router and the other float tensors exactly as in the file — never rounded** (owner, 2026-11-16: the router
       must never be quantized in any way). Verified 2026-11-16 (`bespoke-infer/tools/gguf_float_check.py`): the GGUF
       stores the router (`ffn_gate_inp`, 48 × 512 × 2560), the shared-expert gate, GDN `ssm_alpha` / `ssm_beta` (our
       in_proj_a / b), HC inject and the conv1d weights as F32 holding **100 % BF16-exact** values; `gguf.rs`
@@ -50,10 +50,15 @@ every finished step (see HANDOFF §3).
       needs a BF16 path (the 3090 runs BF16 MMA at full rate with f32 accumulation) or an f32 path for these narrow
       matrices; (4) the activation side: ours multiplies f32 activations, Strata (copying the reference) rounds the
       activation to BF16 (`moe_route`: "the fp16 activation here … flips a selection") — A/B f32 vs BF16 activation.
+      **Correction (2026-11-16, measured):** the norm vectors are not genuine F32 — the file stores 1 + w (llama.cpp's
+      fold) and after the loader's −1 shift they are 100 % BF16-exact; so every float tensor is stored BF16 (no F32 path).
+      Built: gguf.rs stores all of them BF16 and fails the load on a non-exact value (except HC → Q3 and the Q8_0 PLE
+      key / value); merged GEMVs accept BF16; prefill `dense_gemm2_bf` (BF16 MMA). (2) MTP router and (4) activation A/B
+      not done yet. Toggle BESPOKE_EXACT_FLOATS=0.
       Gates: routing agreement (top-10 sets per token) with a reference router computed in f64 from the file's
       weights on the 21 cases; 21-case decode KL and 4-case prefill KL not worse (expected: equal or better); speed
       within noise. Do before the S pass (it changes the baseline).
-- [ ] Q3 **HC matrices from the file's own Q8_0 bytes** (no dequantize-and-round at load). Verified 2026-11-16: the
+- [~] Q3 **HC matrices from the file's own Q8_0 bytes** (no dequantize-and-round at load). Verified 2026-11-16: the
       GGUF stores the four HC projections per layer (and output_hc) as Q8_0 (~0.64 GB); `gguf.rs` dequantizes them
       and stores **16-bit dense copies (~1.26 GB of VRAM, all read every forward)**, and the F16 rounding changes
       76–79 % of the values (relative error ≤ 4.9e-4) — we do not run the file's weights. Q8_0's numbers (int8 × one
