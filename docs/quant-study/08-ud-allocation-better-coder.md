@@ -40,6 +40,22 @@ cache slots).
 | Down projections at 3 bpw have 3–5× the error of IQ4_NL at 4.5 | Allocation sensitivity per tensor kind (KL per bit) |
 | EXL3 decodes at GEMV speed on our GPU (the EXL3-era engine) | Decode cost of fixed-group entropy coding inside a GEMV |
 
+## Lossless parts of a quant (owner, 2026-11-16)
+
+Whatever coder the quantized tensors get, the parts a quant leaves at 16 bits — or quantizes lossily today — take
+the **lossless BF16 ladder** (quant-study 06) instead:
+
+- **Token embedding** (248,320 × 2,560 BF16 ≈ 1.27 GB; EXL3 keeps it at 16 bits by default, `--embed_bits`, or
+  trellis-codes it lossily): read one row per token, the n-gram table's access pattern — pk4 (~76 %, any row, no
+  index, the cheapest decode) or 4 KiB Huffman row pages (~67 %, L1's layout) when it lives on disk / in RAM;
+  exact, so no calibration effect on the layers after it.
+- **N-gram (PLE) table**: lossless (pk12 / L1's Huffman pages), never EXL3's default lossy `--ngram_bits`.
+- **Vision tower** (BF16 by default): pf3z, as D4 V8.
+- **MTP layers when kept unquantized** (`--mtp_bits 16`), and any other BF16 tensor kept exact: the ladder applies.
+- **Router and float vectors**: exact BF16 / F32 (WORKPLAN Q2) — EXL3 stores the router F16, the same rounding.
+- Not worth it: the trellis bits themselves (fixed-rate codes use their bits fully, ~uniform) and the F16 `suh` /
+  `svh` scales (~1 % of a tensor, mantissas incompressible: ~0.1–0.2 % saving).
+
 ## First experiments (when the track starts)
 
 1. **Allocation readout:** the exact per-tensor formats / bpw of UD-IQ3_XXS (tools/gguf_inventory.py does it).
