@@ -1539,9 +1539,7 @@ impl<'a> SageEngine<'a> {
         let t_n = toks.len();
         let pos0 = self.tokens.len();
         let pf = self.pf.take().unwrap();
-        let _t = std::time::Instant::now();
         let r = self.prefill_ubatch_inner(&pf, &c, toks, pos0);
-        eprintln!("[chunk_time] {} tokens in {:.1} ms", toks.len(), _t.elapsed().as_secs_f64()*1e3);
         self.pf = Some(pf);
         r?;
         self.tokens.extend_from_slice(toks);
