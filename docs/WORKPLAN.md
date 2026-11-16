@@ -26,7 +26,7 @@ every finished step (see HANDOFF §3).
 
 ## 0 · Quick wins (do first)
 
-- [ ] Q1 **Grammar-constrained `tool_choice: auto`** (owner, 2026-11-16). Today only `required` / named tool choices and
+- [x] Q1 **Grammar-constrained `tool_choice: auto`** (owner, 2026-11-16). Today only `required` / named tool choices and
       `response_format` are constrained (sdk/serve/src/constrain.rs); `auto` calls are parsed after the fact, so a
       malformed call (bad JSON, wrong argument types, unknown tool) can reach the client. Grammar: free text (and
       reasoning), then zero or more well-formed calls of the declared tools — the strict part entered on the model's
@@ -34,7 +34,7 @@ every finished step (see HANDOFF §3).
       have. Gates: tools/serve_matrix.py (all 32 checks, on the GGUF bundle), a Pi session, unit tests in constrain.rs,
       no measurable speed cost (spec rows masked as today).
 
-- [ ] Q2 **Router and the other float tensors exactly as in the file — never rounded** (owner, 2026-11-16: the router
+- [x] Q2 **Router and the other float tensors exactly as in the file — never rounded** (owner, 2026-11-16: the router
       must never be quantized in any way). Verified 2026-11-16 (`bespoke-infer/tools/gguf_float_check.py`): the GGUF
       stores the router (`ffn_gate_inp`, 48 × 512 × 2560), the shared-expert gate, GDN `ssm_alpha` / `ssm_beta` (our
       in_proj_a / b), HC inject and the conv1d weights as F32 holding **100 % BF16-exact** values; `gguf.rs`
@@ -50,10 +50,16 @@ every finished step (see HANDOFF §3).
       needs a BF16 path (the 3090 runs BF16 MMA at full rate with f32 accumulation) or an f32 path for these narrow
       matrices; (4) the activation side: ours multiplies f32 activations, Strata (copying the reference) rounds the
       activation to BF16 (`moe_route`: "the fp16 activation here … flips a selection") — A/B f32 vs BF16 activation.
+      **Correction (2026-11-16, measured):** the norm vectors are not genuine F32 — the file stores 1 + w (llama.cpp's
+      fold) and after the loader's −1 shift they are 100 % BF16-exact; so every float tensor is stored BF16 (no F32 path).
+      Built: gguf.rs stores all of them BF16 and fails the load on a non-exact value (except HC → Q3 and the Q8_0 PLE
+      key / value); merged GEMVs accept BF16; prefill `dense_gemm2_bf` (BF16 MMA). Toggle BESPOKE_EXACT_FLOATS=0.
+      Result (WORKLOG 2026-11-16): KL equal, routing 100 % vs f64, speed equal; (4) f16 vs BF16 activations equal in KL
+      (BF16 kept). Open: (2) the MTP router from an exact source (drafts only).
       Gates: routing agreement (top-10 sets per token) with a reference router computed in f64 from the file's
       weights on the 21 cases; 21-case decode KL and 4-case prefill KL not worse (expected: equal or better); speed
       within noise. Do before the S pass (it changes the baseline).
-- [ ] Q3 **HC matrices from the file's own Q8_0 bytes** (no dequantize-and-round at load). Verified 2026-11-16: the
+- [x] Q3 **HC matrices from the file's own Q8_0 bytes** (no dequantize-and-round at load). Verified 2026-11-16: the
       GGUF stores the four HC projections per layer (and output_hc) as Q8_0 (~0.64 GB); `gguf.rs` dequantizes them
       and stores **16-bit dense copies (~1.26 GB of VRAM, all read every forward)**, and the F16 rounding changes
       76–79 % of the values (relative error ≤ 4.9e-4) — we do not run the file's weights. Q8_0's numbers (int8 × one
@@ -78,16 +84,21 @@ every finished step (see HANDOFF §3).
    work with A1.3 (all 512 MTP experts resident in decode, their VRAM lent to prefill).
 4. Then the rest of A / B / C in their listed order; D only after parity + 10 %.
 
-## S · Current-state pass (one pass, before the decode plan; owner 2026-11-16)
+## S · Current-state pass (one pass, before the decode plan; owner 2026-11-16) — done 2026-11-16 (WORKLOG)
+
+**Re-ordered by S5 (2026-11-16):** decode gap per round = staging +3.8 ms (8k) / +2.4 (128k), experts +1.4 / +0.7,
+dense +0.6 / +1.3, routing +0.6, draft head +0.3; the drafter is better than Strata's (A1.1). Order: C1 → staging
+(A2 / A3 and Strata's staging path) → A7 experts → A6 routing → A5 dense. Prefill: HC (B7 / B3, +0.9 s at pf32k),
+host idle (B1 / B2, +1.2 s), dense (B4 incl. the Q2 dense_gemm2_bf, 879 ms), GDN (+0.16 s).
 
 Goal: one consistent picture of both engines on current main — every point the plan targets, the per-round step maps,
 the drafter on identical text, and the 200k crash. Nothing gets optimized in this pass.
 
-- [ ] S1 **Inputs** (no GPU): 32k = W5 code-1 32k, 64k = W5 code-1 64k (backends-ab/w5-prompts-rafid-clean.json);
+- [x] S1 **Inputs** (no GPU): 32k = W5 code-1 32k, 64k = W5 code-1 64k (backends-ab/w5-prompts-rafid-clean.json);
       128k and 200k = `sim/deep200k.txt` truncated to exactly 131,072 / 204,800 prompt tokens by our tokenizer (both
       engines get the same text; check Strata's prompt_n matches within the template's few tokens). 8k / dec8k as
       prof_points. Every depth point is a cold prefill of a distinct prompt, then 512 decoded tokens on that prefix.
-- [ ] S2 **Tooling** (no GPU):
+- [x] S2 **Tooling** (no GPU):
   - `tools/depth_points.py` (prof_points' protocol and sampling, temperature 1.0, owner's EOS bias): points
     pf/dec at 32k, 64k, 128k, 200k; MODE=greedy (temperature 0) for S4; per point prompt_n / prompt_ms, predicted_ms,
     rounds, drafts, accepted; beside it a 1 Hz `nvidia-smi` sampler (VRAM used, SM clock, power, throttle reasons) →
@@ -97,20 +108,20 @@ the drafter on identical text, and the 200k crash. Nothing gets optimized in thi
     GPU lock; copies the engine log next to the points.
   - Engine instrumentation: `BESPOKE_VRAM_LOG=1` prints free / used VRAM at prefill start / end, before the first
     verify / draft graph, and on any allocation failure (with the requested size and site), so an OOM names its buffer.
-- [ ] S3 **Depth sweep** (GPU): both engines × seeds 11 and 22, all points, sampled. Our runs with BESPOKE_STAGE_STATS,
+- [x] S3 **Depth sweep** (GPU): both engines × seeds 11 and 22, all points, sampled. Our runs with BESPOKE_STAGE_STATS,
       BESPOKE_CPU_STATS, BESPOKE_PF_TIME, KV stats; Strata with decode timing.
-- [ ] S4 **Drafter on identical text (A1.1)**: MODE=greedy, both engines, dec8k / dec32k / 64k / 128k (same text up to
+- [x] S4 **Drafter on identical text (A1.1)**: MODE=greedy, both engines, dec8k / dec32k / 64k / 128k (same text up to
       numerical ties) → drafts / round, acceptance, tokens / round; plus sampled seeds 33 / 44 / 55 at dec8k / dec32k
       for the means. Decision rule as A1.1.
-- [ ] S5 **Step maps (A0)**: nsys node traces of dec8k and dec128k for both engines → catprof per category and per
+- [x] S5 **Step maps (A0)**: nsys node traces of dec8k and dec128k for both engines → catprof per category and per
       kernel (as A5 / A6); graph-level traces of pf32k and pf128k for both → catpf. Output: which categories grow with
       depth faster in ours than in Strata's (attention / QSA indexer + select, KV streaming, staging, MTP-layer
       attention, host gaps).
-- [ ] S6 **C1 reproduction**: the 200k point through the serving path with BESPOKE_VRAM_LOG=1. If it fails: the
+- [x] S6 **C1 reproduction**: the 200k point through the serving path with BESPOKE_VRAM_LOG=1. If it fails: the
       failing allocation (from the log), the VRAM budget at that moment (expert cache, prefill pool, KV window, MTP KV,
       graphs), and which of the suspects it is — a context-sized buffer at the prefill → decode switch (verify / draft
       graph capture, QSA score / select scratch, MTP-layer K/V) or KV growth past the 32k window. Fix in C1.
-- [ ] S7 **Report**: LOG entry + HANDOFF §5 table — per depth: prefill tok/s, decode ms/token, tokens / round, drafts /
+- [x] S7 **Report**: LOG entry + HANDOFF §5 table — per depth: prefill tok/s, decode ms/token, tokens / round, drafts /
       round, acceptance, peak VRAM, both engines, Δ %; step maps 8k vs 128k side by side; the drafter verdict; C1 status.
       Then re-order tracks A / B / C by the measured gaps. Expected GPU time ~3-4 h (load ~1.5 min per run; a 200k
       prefill ~80-90 s per engine).
@@ -137,7 +148,8 @@ changed nothing (greedy 155 vs 157 drafts accepted). The drafter must be compare
 - [ ] A0 **Fresh step map** of current main for both engines (node traces, same seed, sim/ds.sh / sds.sh + catprof.py
       per kernel): the 2026-11-15 traces predate the CPU-tier, adapt and draft-rule work.
 - [ ] A1 **Drafter** (owner: likely the biggest difference — prove it first).
-  - [ ] A1.1 Matched-text comparison, both engines: (i) greedy target on the same prompts (dec8k, dec32k, 4 W5
+  - [x] A1.1 Matched-text comparison, both engines (2026-11-16, S4: ours 6–14 % fewer rounds on identical greedy
+        text; per-round cost +27–35 % — the drafter is not the gap; WORKLOG S entry): (i) greedy target on the same prompts (dec8k, dec32k, 4 W5
         documents) — same text, so drafts / round, acceptance and tokens / round compare directly; (ii) sampled at
         seeds 11 / 22 / 33 / 44 / 55, means. Decision: tokens per round within ~3 % → the drafter is not the gap; effort
         goes to per-round cost (A5 / A6 / staging).
@@ -225,7 +237,10 @@ reaches the layer.
 
 ## C · Long context → parity → +10 % (alongside A / B)
 
-- [ ] C1 **Show-stopper:** OOM after a ~200k-token prefill (archive D.9, L-127; was gpu-spec-eval, KV streaming on).
+- [~] C1 **Show-stopper:** OOM after a ~200k-token prefill (S6, 2026-11-16: reproduced and diagnosed — the prefill
+      pool reserve omitted the KV staging copy and the QSA scores (fixed); remaining: free VRAM drifts down over the
+      passes and the pass size is fitted once per prompt → interim: 8k passes past 128k (200k prefills 2,044 tok/s and
+      decodes, 2026-11-16); open: the root cause, to get 16k passes back at depth) (archive D.9, L-127; was gpu-spec-eval, KV streaming on).
       Reproduce on the GGUF bundle at 200k, fix.
 - [ ] C2 Depth matrix (M1) both engines; find the steps that scale worse than Strata's (attention / QSA indexer and
       select, KV streaming, staging at depth).

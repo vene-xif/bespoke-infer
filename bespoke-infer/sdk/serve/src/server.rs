@@ -32,7 +32,8 @@ pub struct Job {
     pub out: tmpsc::UnboundedSender<Result<u32, String>>,
     /// Filled by run_job before the channel closes (llama.cpp-style `timings` in the response).
     pub stats: std::sync::Arc<std::sync::Mutex<Option<JobStats>>>,
-    /// Grammar constraint (response_format / tool_choice), applied to every sampled position.
+    /// Grammar constraint (response_format / tool_choice), applied to every sampled position (a lazy one from its
+    /// trigger on).
     pub constraint: std::sync::Mutex<Option<crate::constrain::Constraint>>,
     /// llama.cpp `n_probs`: record the top-n pre-sampling log-probabilities of each emitted token's position into
     /// `probs` (speculation is off for such jobs).
@@ -326,7 +327,9 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
                 rows.extend(&drafts);
                 // Sampling candidates on the device when they determine the distribution exactly (BESPOKE_CANDS=0: off):
                 // 32 (token, logit) pairs per row instead of the whole vocabulary.
-                let use_c = cands_ok && cons.is_none();
+                // A dormant lazy grammar (tool_choice auto) masks nothing, unless a draft enters it this round.
+                let use_c = cands_ok
+                    && cons.as_ref().is_none_or(|c| !c.active() && !drafts.iter().any(|&d| c.enters_on(d)));
                 let (mut ls, cs) = match if use_c { backend.verify_cands(&rows)? } else { None } {
                     Some(c) => (vec![vec![]; rows.len()], Some(c)),
                     None => (backend.verify(&rows)?, None),
@@ -735,9 +738,9 @@ async fn chat(State(st): State<Arc<AppState>>, Json(req): Json<Value>) -> Respon
     };
     let constraint = match crate::constrain::grammar(&spec) {
         Ok(None) => None,
-        Ok(Some(lark)) => match st.grammar.as_ref() {
-            Some(g) => match g.constraint(&lark) {
-                Ok(c) => Some(c),
+        Ok(Some(b)) => match st.grammar.as_ref() {
+            Some(g) => match g.constraint(&b.lark) {
+                Ok(c) => Some(c.with_lazy(b.lazy)),
                 Err(e) => return err(StatusCode::BAD_REQUEST, format!("{e:#}")),
             },
             None => return err(StatusCode::BAD_REQUEST, "constrained decoding is unavailable on this server"),

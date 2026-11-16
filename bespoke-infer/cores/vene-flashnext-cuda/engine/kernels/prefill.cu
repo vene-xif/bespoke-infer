@@ -1165,11 +1165,17 @@ extern "C" __global__ void dense_gemm_f32(const half* __restrict__ w, const floa
 // Dense f16-weight GEMM, tensor cores, v2: weights loaded coalesced (consecutive threads read consecutive k of one
 // output row), 32-wide k steps, split-K over blockIdx.z into partials part[z][T][out] (summed by dense_reduce, so the
 // result is deterministic). y = x . W^T, x [T, in] f32 (rounded to f16 for the MMA), W [out, in] f16.
+// Template over the MMA element type E: half (f16 / int8 weights) or __nv_bfloat16 (bf16 weights, wtype 1, WORKPLAN Q2:
+// the router / gates multiplied exactly as stored; x rounded to bf16 like the reference's bf16 activations).
 #define DK 32
-extern "C" __global__ void dense_gemm2(const half* __restrict__ w, const float* __restrict__ x, float* __restrict__ part, int T, int out, int in, int ksplit, int wtype)
+template <typename E> __device__ __forceinline__ E to_e(float v);
+template <> __device__ __forceinline__ half to_e<half>(float v) { return __float2half(v); }
+template <> __device__ __forceinline__ __nv_bfloat16 to_e<__nv_bfloat16>(float v) { return __float2bfloat16(v); }
+template <typename E>
+__device__ __forceinline__ void dense_gemm2_t(const E* __restrict__ w, const float* __restrict__ x, float* __restrict__ part, int T, int out, int in, int ksplit, int wtype)
 {
-    __shared__ __align__(32) half sA[GM][DK + 8];
-    __shared__ __align__(32) half sB[DK][GN + 8];
+    __shared__ __align__(32) E sA[GM][DK + 8];
+    __shared__ __align__(32) E sB[DK][GN + 8];
     __shared__ float sC[4][16][16];
     int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     int n0 = blockIdx.x * GN, m0 = blockIdx.y * GM, z = blockIdx.z;
@@ -1186,19 +1192,20 @@ extern "C" __global__ void dense_gemm2(const half* __restrict__ w, const float* 
         for (int i = threadIdx.x; i < GM * DK; i += blockDim.x)
         {
             int r = i / DK, c = i % DK;
-            sA[r][c] = (m0 + r < T && k0 + c < ke) ? __float2half(x[(size_t) (m0 + r) * in + k0 + c]) : __float2half(0.f);
+            sA[r][c] = (m0 + r < T && k0 + c < ke) ? to_e<E>(x[(size_t) (m0 + r) * in + k0 + c]) : to_e<E>(0.f);
         }
         for (int i = threadIdx.x; i < GN * DK; i += blockDim.x)
         {
             int o = i / DK, c = i % DK;  // o: output row of W, c: k (contiguous in memory)
-            half wv = __float2half(0.f);
+            E wv = to_e<E>(0.f);
             if (n0 + o < out && k0 + c < ke)
             {
                 if (wtype == 2)
                 {
                     const int8_t* b = (const int8_t*) w;
-                    wv = __float2half((float) b[(size_t) (n0 + o) * in + k0 + c] * ((const float*) (b + (size_t) out * in))[n0 + o]);
+                    wv = to_e<E>((float) b[(size_t) (n0 + o) * in + k0 + c] * ((const float*) (b + (size_t) out * in))[n0 + o]);
                 }
+                else if (wtype == 1) wv = to_e<E>(__bfloat162float(((const __nv_bfloat16*) w)[(size_t) (n0 + o) * in + k0 + c]));
                 else wv = w[(size_t) (n0 + o) * in + k0 + c];
             }
             sB[c][o] = wv;
@@ -1209,12 +1216,12 @@ extern "C" __global__ void dense_gemm2(const half* __restrict__ w, const float* 
 #pragma unroll
             for (int a = 0; a < 2; ++a)
             {
-                wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> fa;
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, E, wmma::row_major> fa;
                 wmma::load_matrix_sync(fa, &sA[wm + a * 16][kk], DK + 8);
 #pragma unroll
                 for (int b = 0; b < 2; ++b)
                 {
-                    wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> fb;
+                    wmma::fragment<wmma::matrix_b, 16, 16, 16, E, wmma::row_major> fb;
                     wmma::load_matrix_sync(fb, &sB[kk][wn + b * 16], GN + 8);
                     wmma::mma_sync(acc[a][b], fa, fb, acc[a][b]);
                 }
@@ -1236,6 +1243,14 @@ extern "C" __global__ void dense_gemm2(const half* __restrict__ w, const float* 
             }
             __syncwarp();
         }
+}
+extern "C" __global__ void dense_gemm2(const half* __restrict__ w, const float* __restrict__ x, float* __restrict__ part, int T, int out, int in, int ksplit, int wtype)
+{
+    dense_gemm2_t<half>(w, x, part, T, out, in, ksplit, wtype);
+}
+extern "C" __global__ void dense_gemm2_bf(const __nv_bfloat16* __restrict__ w, const float* __restrict__ x, float* __restrict__ part, int T, int out, int in, int ksplit, int wtype)
+{
+    dense_gemm2_t<__nv_bfloat16>(w, x, part, T, out, in, ksplit, wtype);
 }
 extern "C" __global__ void dense_reduce(const float* __restrict__ part, float* __restrict__ y, int n, int ksplit)
 {

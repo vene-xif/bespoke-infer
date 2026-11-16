@@ -1165,6 +1165,38 @@ pub(crate) fn rope_yarn_set(m: &Arc<cudarc::driver::CudaModule>, s: &Arc<cudarc:
     Ok(())
 }
 
+/// BESPOKE_ROUTER_DUMP=<file> (WORKPLAN Q2 gate): per GGUF-path MoE call, the router input rows and our router logits,
+/// appended as records [u32 layer, u32 rows, u32 hidden, u32 experts, f32 x[rows][hidden], f32 logits[rows][experts]];
+/// tools/router_check.py recomputes the router in f64 from the file's weights and compares the top-k sets. Stops after
+/// BESPOKE_ROUTER_DUMP_MAX rows (default 50,000 layer-rows).
+fn router_dump(s: &Arc<cudarc::driver::CudaStream>, l: usize, x: &CudaSlice<f32>, logits: &CudaSlice<f32>, t: usize) -> Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static PATH: std::sync::OnceLock<Option<(String, usize)>> = std::sync::OnceLock::new();
+    static ROWS: AtomicUsize = AtomicUsize::new(0);
+    let Some((path, max)) = PATH.get_or_init(|| {
+        std::env::var("BESPOKE_ROUTER_DUMP").ok().map(|p| (p, std::env::var("BESPOKE_ROUTER_DUMP_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(50_000)))
+    }) else { return Ok(()) };
+    if ROWS.fetch_add(t, Ordering::Relaxed) >= *max {
+        return Ok(());
+    }
+    let (xv, lv): (Vec<f32>, Vec<f32>) = (s.clone_dtoh(x)?, s.clone_dtoh(logits)?);
+    let (h, e) = (xv.len() / t, lv.len() / t);
+    let mut f = std::io::BufWriter::new(std::fs::OpenOptions::new().create(true).append(true).open(path)?);
+    for v in [l, t, h, e] {
+        f.write_all(&(v as u32).to_le_bytes())?;
+    }
+    for v in xv.iter().take(t * h).chain(lv.iter().take(t * e)) {
+        f.write_all(&v.to_le_bytes())?;
+    }
+    Ok(())
+}
+
+/// The HC down + inject kernels' packed weight type (kernels/flashnext.cu hc_wt): down's type, inject's type + 1 above.
+fn hc_wtype(wd: &Dense, wi: Option<&Dense>) -> i32 {
+    wd.wtype | wi.map_or(0, |wi| (wi.wtype + 1) << 8)
+}
+
 /// Dense 2-D weights packed as wtype 5 (D.S.W0c / W0d): every consumer reads them through load_w8 (decode) or the
 /// prefill GEMMs' f16 scratch (dense_rows / hc_upmix).
 fn pack13_name(name: &str) -> bool {
@@ -1663,7 +1695,8 @@ impl<'a> Engine<'a> {
                 Some(wi) => { b.arg(&wi.data); }
                 None => { b.arg(&null); }
             }
-            b.arg(&wd.wtype).arg(normed).arg(&mut down);
+            let wtp = hc_wtype(wd, wi);
+            b.arg(&wtp).arg(normed).arg(&mut down);
             match inj.as_mut() {
                 Some(v) => { b.arg(v); }
                 None => { b.arg(&null); }
@@ -1710,7 +1743,8 @@ impl<'a> Engine<'a> {
                 Some(wi) => { b.arg(&wi.data); }
                 None => { b.arg(&null); }
             }
-            b.arg(&wd.wtype).arg(&normed).arg(&mut down);
+            let wtp = hc_wtype(wd, wi);
+            b.arg(&wtp).arg(&normed).arg(&mut down);
             match inj.as_mut() {
                 Some(v) => { b.arg(v); }
                 None => { b.arg(&null); }
@@ -2619,31 +2653,33 @@ impl<'a> Engine<'a> {
             for an in names {
                 let bn = an.replace(".in_proj_a.weight", ".in_proj_b.weight");
                 let (Some(da), Some(db)) = (dense.get(&an), dense.get(&bn)) else { continue };
-                if da.wtype != 0 || db.wtype != 0 || da.shape != db.shape || da.shape.len() != 2 {
+                if !matches!(da.wtype, 0 | 1) || db.wtype != da.wtype || da.shape != db.shape || da.shape.len() != 2 {
                     continue;
                 }
                 let (out, inp) = (da.shape[0], da.shape[1]);
                 let mut m = s.alloc_zeros::<u16>(2 * out * inp)?;
                 s.memcpy_dtod(&da.data, &mut m.slice_mut(0..out * inp))?;
                 s.memcpy_dtod(&db.data, &mut m.slice_mut(out * inp..2 * out * inp))?;
-                dense.insert(an.replace(".in_proj_a.weight", ".in_proj_ab.weight"), Dense { data: m, wtype: 0, shape: vec![2 * out, inp] });
+                let wtype = da.wtype;
+                dense.insert(an.replace(".in_proj_a.weight", ".in_proj_ab.weight"), Dense { data: m, wtype, shape: vec![2 * out, inp] });
             }
         }
-        // D.S.W10 M3: the router and the shared-expert gate of each MoE layer concatenated (512 + 1 rows, f16) for one
+        // D.S.W10 M3: the router and the shared-expert gate of each MoE layer concatenated (512 + 1 rows, f16 / bf16) for one
         // verify GEMV; prefill and single-row decode keep the separate tensors. BESPOKE_ROUTER_SG=0: off.
         if std::env::var("BESPOKE_ROUTER_SG").as_deref() != Ok("0") {
             let names: Vec<String> = dense.keys().filter(|n| n.ends_with(".mlp.gate.weight")).cloned().collect();
             for gn in names {
                 let sn = gn.replace(".mlp.gate.weight", ".mlp.shared_expert_gate.weight");
                 let (Some(dg), Some(dsg)) = (dense.get(&gn), dense.get(&sn)) else { continue };
-                if dg.wtype != 0 || dsg.wtype != 0 || dg.shape.len() != 2 || dsg.shape.len() != 2 || dg.shape[1] != dsg.shape[1] {
+                if !matches!(dg.wtype, 0 | 1) || dsg.wtype != dg.wtype || dg.shape.len() != 2 || dsg.shape.len() != 2 || dg.shape[1] != dsg.shape[1] {
                     continue;
                 }
                 let (o1, o2, inp) = (dg.shape[0], dsg.shape[0], dg.shape[1]);
                 let mut m = s.alloc_zeros::<u16>((o1 + o2) * inp)?;
                 s.memcpy_dtod(&dg.data, &mut m.slice_mut(0..o1 * inp))?;
                 s.memcpy_dtod(&dsg.data, &mut m.slice_mut(o1 * inp..(o1 + o2) * inp))?;
-                dense.insert(gn.replace(".mlp.gate.weight", ".mlp.gate_sg.weight"), Dense { data: m, wtype: 0, shape: vec![o1 + o2, inp] });
+                let wtype = dg.wtype;
+                dense.insert(gn.replace(".mlp.gate.weight", ".mlp.gate_sg.weight"), Dense { data: m, wtype, shape: vec![o1 + o2, inp] });
             }
         }
         if packed.0 + packed.3 > 0 {
@@ -3352,16 +3388,22 @@ impl<'a> Engine<'a> {
     }
 
     /// Dense y[r] = W · x[r] for T <= 8 rows (f32 activations, weights read once).
-    /// A packed (wtype 5) dense weight decoded to an f16 scratch copy (the prefill GEMMs read raw f16; exact).
+    /// A packed (wtype 5) dense weight decoded to an f16 scratch copy (the prefill GEMMs read raw f16; exact); also
+    /// the HC's wtype 3 / bf16 weights (WORKPLAN Q3: prefill reads the values the old f16 copies held).
     pub(crate) fn w5_f16(&self, w: &Dense) -> Result<Dense> {
         let s = &self.gpu.stream;
         let (out, inp) = (w.shape[0], w.shape.iter().skip(1).product::<usize>());
         let mut d = tmp::<u16>(s, out * inp)?;
         let (o, i) = (out as i32, inp as i32);
         let mut b = s.launch_builder(&self.k.w5_to_f16);
-        b.arg(&w.data).arg(&mut d).arg(&o).arg(&i);
+        b.arg(&w.data).arg(&mut d).arg(&o).arg(&i).arg(&w.wtype);
         unsafe { b.launch(grid((out * inp / 8).div_ceil(256), 256, 0))? };
         Ok(Dense { data: d, wtype: 0, shape: w.shape.clone() })
+    }
+
+    /// Prefill reads this weight through an f16 scratch copy: packed (5), or an HC weight not stored as f16 (Q3).
+    pub(crate) fn pf_f16(name: &str, w: &Dense) -> bool {
+        w.wtype == 5 || (name.contains("hyper_connection") && matches!(w.wtype, 1 | 3) && std::env::var("BESPOKE_PF_HC_F16").as_deref() != Ok("0"))
     }
 
     pub(crate) fn gemv_t(&self, name: &str, x: &CudaSlice<f32>, t: usize) -> Result<CudaSlice<f32>> {
@@ -3608,9 +3650,6 @@ impl<'a> Engine<'a> {
         let mut inj = if combine { Some(tmp::<f32>(s, hc)?) } else { None };
         {
             let wi = if combine { Some(self.d(&format!("{p}.block_inject_weight.weight"))?) } else { None };
-            if let Some(wi) = wi {
-                ensure!(wi.wtype == wd.wtype, "{p}: inject / down weight types differ");
-            }
             let (ii, nd, ni, div) = (inp as i32, n_down as i32, if combine { hc as i32 } else { 0 }, hc as f32);
             let null = 0u64;
             let mut b = s.launch_builder(&self.k.hc_down_inj);
@@ -3619,7 +3658,8 @@ impl<'a> Engine<'a> {
                 Some(wi) => { b.arg(&wi.data); }
                 None => { b.arg(&null); }
             }
-            b.arg(&wd.wtype).arg(&normed).arg(&mut down);
+            let wtp = hc_wtype(wd, wi);
+            b.arg(&wtp).arg(&normed).arg(&mut down);
             match inj.as_mut() {
                 Some(v) => { b.arg(v); }
                 None => { b.arg(&null); }
@@ -3681,6 +3721,9 @@ impl<'a> Engine<'a> {
         let bucket = (!dense) as usize;
         if graphs_on {
             if self.graphs[bucket].is_none() {
+                if vram_log_on() {
+                    vram_log(&format!("decode graph capture (bucket {bucket}, pos {})", self.pos));
+                }
                 s.begin_capture(cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
                 let r = self.step_body();
                 let g = s.end_capture(cudarc::driver::sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH)?;
@@ -4347,6 +4390,9 @@ impl<'a> Engine<'a> {
             let bucket = (!dense) as usize + 2 * self.mtp_mode;
             let res = (|| -> Result<()> {
                 if self.graphs_mtp[bucket].is_none() {
+                    if vram_log_on() {
+                        vram_log(&format!("draft graph capture (bucket {bucket})"));
+                    }
                     s.begin_capture(cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
                     let r = self.mtp_body(true);
                     let g = s.end_capture(cudarc::driver::sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH)?;
@@ -5720,9 +5766,33 @@ impl<'a> Engine<'a> {
 }
 
 /// An uninitialized device buffer from the stream-ordered pool (every temporary here is fully written before use).
+#[track_caller]
 pub(crate) fn tmp<T: cudarc::driver::DeviceRepr>(stream: &Arc<cudarc::driver::CudaStream>, n: usize) -> Result<CudaSlice<T>> {
+    let at = std::panic::Location::caller();
     // SAFETY: callers write every element before reading it.
-    Ok(unsafe { stream.alloc::<T>(n)? })
+    match unsafe { stream.alloc::<T>(n) } {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            // WORKPLAN S2: an OOM names its buffer.
+            if vram_log_on() {
+                vram_log(&format!("ALLOC FAILED {} MiB at {}:{}", (n * std::mem::size_of::<T>()) as f64 / 1048576.0, at.file(), at.line()));
+            }
+            Err(anyhow!("device alloc of {} bytes at {}:{}: {e}", n * std::mem::size_of::<T>(), at.file(), at.line()))
+        }
+    }
+}
+
+/// BESPOKE_VRAM_LOG=1 (WORKPLAN S2): free / used VRAM at prefill start / end, before each graph capture and on any
+/// failed `tmp` allocation (with its size and call site).
+pub(crate) fn vram_log_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("BESPOKE_VRAM_LOG").as_deref() == Ok("1"))
+}
+
+pub(crate) fn vram_log(site: &str) {
+    if let Ok((free, total)) = cudarc::driver::result::mem_get_info() {
+        eprintln!("[vram] {site}: free {} MiB, used {} MiB", free >> 20, (total - free) >> 20);
+    }
 }
 
 pub(crate) fn dget<'m>(dense: &'m HashMap<String, Dense>, name: &str) -> Result<&'m Dense> {
@@ -6475,6 +6545,7 @@ impl<'a> Engine<'a> {
         let (h, inter) = (c.hidden_size, c.moe_intermediate_size);
         let gl = self.store.gg_layers[l].unwrap();
         let logits = self.gemv_t(&format!("{p}.gate.weight"), x, t)?;
+        router_dump(&s, l, x, &logits, t)?;
         let (n, kk) = (c.num_experts as i32, nr as i32);
         let base = l * 8 * nr;
         let mut wts = tmp::<f32>(&s, nq)?;

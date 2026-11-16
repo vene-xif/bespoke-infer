@@ -1,5 +1,5 @@
 //! Constrained decoding (WORKPLAN 1.3): `response_format` (JSON object / JSON schema) and `tool_choice`
-//! (`required`, a named function) become a Lark grammar for llguidance; its token mask is applied to the logits before
+//! (`required`, a named function, and `auto` lazily) become a Lark grammar for llguidance; its token mask is applied to the logits before
 //! every sample (host-side for now; GPU-side masks come with WORKPLAN 2.4). Speculative decoding needs nothing special:
 //! each verified row is masked with the grammar state after the rows before it, and drafts the mask rules out are
 //! simply rejected.
@@ -8,6 +8,11 @@
 //! `<tool_call>\n<function=NAME>\n<parameter=P>\nVALUE\n</parameter>\n...</function>\n</tool_call>`, string values
 //! raw, other values JSON. When the prompt ends inside `<think>`, the grammar first lets the model reason freely up to
 //! `</think>`.
+//!
+//! `tool_choice: auto` (with tools, no `response_format`) is *lazy* (llama.cpp's lazy-grammar idea, WORKPLAN Q1): the
+//! constraint stays dormant — no mask, no cost — through free text and reasoning, and is entered when the model emits
+//! the `<tool_call>` token after reasoning; from there only well-formed calls of the declared tools (then the end of
+//! the reply) are allowed.
 
 use anyhow::{anyhow, Result};
 use llguidance::api::TopLevelGrammar;
@@ -62,18 +67,54 @@ impl GrammarFactory {
         if let Some(e) = m.get_error() {
             return Err(anyhow!("grammar: {e}"));
         }
-        Ok(Constraint { m })
+        Ok(Constraint { m, lazy: None })
     }
+}
+
+/// Entry point of a lazy grammar: the grammar starts at `trigger` (`<tool_call>`), which arms only after `think_end`
+/// when the prompt ends inside reasoning.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Lazy {
+    pub trigger: u32,
+    pub think_end: Option<u32>,
+}
+
+/// A grammar for a request: Lark source, and the trigger when it is lazy.
+#[derive(Debug)]
+pub struct Built {
+    pub lark: String,
+    pub lazy: Option<Lazy>,
 }
 
 /// One request's grammar state.
 pub struct Constraint {
     m: Matcher,
+    /// Dormant lazy grammar (None once entered, or for an eager grammar).
+    lazy: Option<Lazy>,
 }
 
 impl Constraint {
+    /// Make the grammar lazy (see the module doc).
+    pub fn with_lazy(mut self, lazy: Option<Lazy>) -> Self {
+        self.lazy = lazy;
+        self
+    }
+
+    /// Whether masks apply now (false while a lazy grammar is dormant).
+    pub fn active(&self) -> bool {
+        self.lazy.is_none()
+    }
+
+    /// Whether committing `tok` would enter the grammar (so the following positions need masks).
+    pub fn enters_on(&self, tok: u32) -> bool {
+        self.lazy.is_some_and(|l| l.think_end.is_none() && tok == l.trigger)
+    }
+
     /// Set every token the grammar doesn't allow next to -inf.
     pub fn mask(&mut self, logits: &mut [f32]) -> Result<()> {
+        if self.lazy.is_some() {
+            return Ok(());
+        }
         let v = self.m.compute_mask_or_eos().map_err(|e| anyhow!("grammar mask: {e}"))?;
         for (i, l) in logits.iter_mut().enumerate() {
             if !v.is_allowed(i as u32) {
@@ -85,6 +126,18 @@ impl Constraint {
 
     /// Advance the grammar by an emitted token.
     pub fn commit(&mut self, tok: u32) -> Result<()> {
+        if let Some(l) = self.lazy.as_mut() {
+            if l.think_end.is_some_and(|t| t == tok) {
+                l.think_end = None;
+            } else if l.think_end.is_none() && tok == l.trigger {
+                self.lazy = None;
+            } else {
+                return Ok(());
+            }
+            if self.lazy.is_some() {
+                return Ok(());
+            }
+        }
         self.m.consume_token(tok).map_err(|e| anyhow!("grammar: token {tok} rejected: {e}"))
     }
 }
@@ -173,9 +226,9 @@ fn tool_rules(i: usize, tool: &Value, toks: &SpecialToks, rules: &mut Vec<String
     Ok(rule)
 }
 
-/// The Lark grammar for a request, or None when nothing is constrained (`tool_choice` auto/none and no
-/// `response_format`).
-pub fn grammar(spec: &Spec) -> Result<Option<String>> {
+/// The grammar for a request, or None when nothing is constrained (`tool_choice` none, auto without tools, or a
+/// model without a `<tool_call>` token; no `response_format`).
+pub fn grammar(spec: &Spec) -> Result<Option<Built>> {
     let schema = match spec.response_format {
         Some(rf) => response_schema(rf)?,
         None => None,
@@ -193,12 +246,20 @@ pub fn grammar(spec: &Spec) -> Result<Option<String>> {
         }
         _ => (false, None),
     };
-    if !force_calls && schema.is_none() {
+    let auto = !force_calls
+        && schema.is_none()
+        && !tools.is_empty()
+        && spec.tool_choice.is_none_or(|t| t.as_str() == Some("auto") || t.is_object());
+    let lazy = match (auto, spec.toks.call_start) {
+        (true, Some(trigger)) => Some(Lazy { trigger, think_end: if spec.in_reasoning { spec.toks.think_end } else { None } }),
+        _ => None,
+    };
+    if !force_calls && schema.is_none() && lazy.is_none() {
         return Ok(None);
     }
     let mut rules: Vec<String> = vec![];
     let mut alts: Vec<String> = vec![];
-    if force_calls {
+    if force_calls || lazy.is_some() {
         let chosen: Vec<(usize, &Value)> = tools
             .iter()
             .enumerate()
@@ -226,7 +287,10 @@ pub fn grammar(spec: &Spec) -> Result<Option<String>> {
         alts.push("json_body".into());
     }
     let body = alts.join(" | ");
-    let start = if spec.in_reasoning {
+    let start = if lazy.is_some() {
+        // Entered at `<tool_call>`, after any reasoning and text: the calls are the rest of the reply.
+        format!("start: {body}")
+    } else if spec.in_reasoning {
         rules.push("think_text: /(.|\\n)*/".into());
         rules.push("ws: /[ \\t\\r\\n]*/".into());
         format!("start: think_text {} ws ({body})", SpecialToks::piece(spec.toks.think_end, "</think>"))
@@ -235,7 +299,7 @@ pub fn grammar(spec: &Spec) -> Result<Option<String>> {
     };
     let mut g = vec![start];
     g.extend(rules);
-    Ok(Some(g.join("\n") + "\n"))
+    Ok(Some(Built { lark: g.join("\n") + "\n", lazy }))
 }
 
 pub type SharedFactory = Arc<GrammarFactory>;
@@ -253,15 +317,25 @@ mod tests {
     fn grammar_shapes() {
         assert!(grammar(&spec(None, None, None, true)).unwrap().is_none());
         let rf = json!({"type": "json_schema", "json_schema": {"name": "x", "schema": {"type": "object", "properties": {"a": {"type": "integer"}}}}});
-        let g = grammar(&spec(Some(&rf), None, None, true)).unwrap().unwrap();
+        let g = grammar(&spec(Some(&rf), None, None, true)).unwrap().unwrap().lark;
         assert!(g.starts_with("start: think_text \"</think>\" ws (json_body)"), "{g}");
         let tools = json!([{"type": "function", "function": {"name": "read", "parameters": {"type": "object",
             "properties": {"path": {"type": "string"}, "lines": {"type": "integer"}}, "required": ["path"]}}}]);
         let tc = json!("required");
-        let g = grammar(&spec(None, Some(&tools), Some(&tc), false)).unwrap().unwrap();
+        let g = grammar(&spec(None, Some(&tools), Some(&tc), false)).unwrap().unwrap().lark;
         assert!(g.contains("p_0_0 p_0_1?"), "{g}");
         let named = json!({"type": "function", "function": {"name": "nope"}});
         assert!(grammar(&spec(None, Some(&tools), Some(&named), false)).is_err());
+        // auto: lazy, only with a <tool_call> token; "none" stays unconstrained.
+        assert!(grammar(&spec(None, Some(&tools), None, true)).unwrap().is_none());
+        let mut sp = spec(None, Some(&tools), None, true);
+        sp.toks = SpecialToks { think_end: Some(7), call_start: Some(8), call_end: Some(9) };
+        let b = grammar(&sp).unwrap().unwrap();
+        assert_eq!(b.lazy, Some(Lazy { trigger: 8, think_end: Some(7) }));
+        assert!(b.lark.starts_with("start: calls\n"), "{}", b.lark);
+        let none = json!("none");
+        sp.tool_choice = Some(&none);
+        assert!(grammar(&sp).unwrap().is_none());
     }
 
     /// End to end with the real tokenizer (set BESPOKE_TEST_TOKENIZER to a tokenizer.json): grammars compile and a
@@ -277,7 +351,7 @@ mod tests {
         let tc = json!("required");
         let mut sp = spec(None, Some(&tools), Some(&tc), true);
         sp.toks = f.toks.clone();
-        let g = grammar(&sp).unwrap().unwrap();
+        let g = grammar(&sp).unwrap().unwrap().lark;
         let mut c = f.constraint(&g).unwrap();
         let reply = "Let me look.\n</think>\n\n<tool_call>\n<function=read>\n<parameter=path>\nsrc/main.rs\n</parameter>\n<parameter=lines>\n40\n</parameter>\n</function>\n</tool_call>";
         let ids = tk.encode(reply, false).unwrap().get_ids().to_vec();
@@ -294,9 +368,53 @@ mod tests {
         assert!(l[248046].is_finite());
         // EOS ids plus "\n" (a parallel call may follow).
         assert!(l.iter().filter(|x| x.is_finite()).count() <= 3, "only EOS / newline after a complete call");
+        // tool_choice auto: dormant through reasoning and text (anything goes, even a stray JSON brace), entered at
+        // <tool_call>; a malformed call is masked.
+        let mut sp = spec(None, Some(&tools), None, true);
+        sp.toks = f.toks.clone();
+        let b = grammar(&sp).unwrap().unwrap();
+        let mut c = f.constraint(&b.lark).unwrap().with_lazy(b.lazy);
+        let text = "I'll read <tool_call> it.\n</think>\n\nSure { let me look.\n\n";
+        let call = "<tool_call>\n<function=read>\n<parameter=path>\nsrc/main.rs\n</parameter>\n</function>\n</tool_call>";
+        for &t in tk.encode(text, false).unwrap().get_ids() {
+            assert!(!c.active());
+            l.iter_mut().for_each(|x| *x = 0.0);
+            c.mask(&mut l).unwrap();
+            assert!(l.iter().all(|x| x.is_finite()));
+            c.commit(t).unwrap();
+        }
+        let ids = tk.encode(call, false).unwrap().get_ids().to_vec();
+        assert!(c.enters_on(ids[0]));
+        for &t in &ids {
+            l.iter_mut().for_each(|x| *x = 0.0);
+            c.mask(&mut l).unwrap();
+            assert!(l[t as usize].is_finite(), "token {t} ({:?}) masked", tk.decode(&[t], false));
+            c.commit(t).unwrap();
+            assert!(c.active());
+        }
+        l.iter_mut().for_each(|x| *x = 0.0);
+        c.mask(&mut l).unwrap();
+        assert!(l[248046].is_finite());
+        // An unknown function name is masked right after the opener.
+        let mut c = f.constraint(&b.lark).unwrap().with_lazy(b.lazy);
+        for &t in tk.encode("ok\n</think>\n\n", false).unwrap().get_ids() {
+            c.commit(t).unwrap();
+        }
+        let bad = tk.encode("<tool_call>\n<function=write>", false).unwrap().get_ids().to_vec();
+        let mut blocked = false;
+        for &t in &bad {
+            l.iter_mut().for_each(|x| *x = 0.0);
+            c.mask(&mut l).unwrap();
+            if !l[t as usize].is_finite() {
+                blocked = true;
+                break;
+            }
+            c.commit(t).unwrap();
+        }
+        assert!(blocked, "an undeclared tool must be masked");
         // JSON object response.
         let rf = json!({"type": "json_object"});
-        let g = grammar(&spec(Some(&rf), None, None, false)).unwrap().unwrap();
+        let g = grammar(&spec(Some(&rf), None, None, false)).unwrap().unwrap().lark;
         let mut c = f.constraint(&g).unwrap();
         for &t in tk.encode("{\"a\": 1}", false).unwrap().get_ids() {
             l.iter_mut().for_each(|x| *x = 0.0);

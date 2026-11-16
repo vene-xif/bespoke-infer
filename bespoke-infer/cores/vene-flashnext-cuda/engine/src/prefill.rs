@@ -17,6 +17,8 @@ pub struct PrefillKernels {
     dense: CudaFunction,
     dense_f32: CudaFunction,
     dense2: CudaFunction,
+    /// dense_gemm2 on bf16 weights (wtype 1, WORKPLAN Q2: router / gates exactly as stored).
+    dense2_bf: CudaFunction,
     gdn2: CudaFunction,
     gdn_prep: CudaFunction,
     gdn_seq3: CudaFunction,
@@ -158,6 +160,7 @@ impl PrefillKernels {
             dense: f("dense_gemm")?,
             dense_f32: f("dense_gemm_f32")?,
             dense2: f("dense_gemm2")?,
+            dense2_bf: f("dense_gemm2_bf")?,
             gdn2: f("gdn_seq2")?,
             gdn_prep: f("gdn_prep")?,
             gdn_seq3: f("gdn_seq3")?,
@@ -540,9 +543,9 @@ impl<'a> Engine<'a> {
         let pk = self.prefill_k.clone().expect("prefill kernels");
         let s = self.gpu.stream.clone();
         // Packed weights (wtype 5, W0c / W0d) decoded to an f16 scratch for the GEMMs (same values).
-        let wd = if w0.wtype == 5 { Some(self.w5_f16(w0)?) } else { None };
+        let wd = if Self::pf_f16(name, w0) { Some(self.w5_f16(w0)?) } else { None };
         let w = wd.as_ref().unwrap_or(w0);
-        ensure!(matches!(w.wtype, 0 | 2 | 3), "{name}: prefill dense GEMM expects f16 or int8 weights");
+        ensure!(matches!(w.wtype, 0..=3), "{name}: prefill dense GEMM expects f16, bf16 or int8 weights");
         let (out, inp) = (w.shape[0], w.shape.iter().skip(1).product::<usize>());
         let mut y = tmp::<f32>(&s, t * out)?;
         let (ti, oi, ii) = (t as i32, out as i32, inp as i32);
@@ -574,7 +577,7 @@ impl<'a> Engine<'a> {
         }
         // v2 (coalesced weights, split-K, deterministic reduce) unless BESPOKE_PF_DENSE=v1 / f32.
         let mode = std::env::var("BESPOKE_PF_DENSE").unwrap_or_default();
-        if (mode != "v1" && mode != "f32") || w.wtype >= 2 {
+        if (mode != "v1" && mode != "f32") || w.wtype >= 1 {
             // The split depends on the weight shape only (blocks counted at 1,024 rows, the prefill micro-batch), so a row's
             // result doesn't depend on the pass length (cuda LOG L-064; the last micro-batch used to split differently).
             let blocks = out.div_ceil(64) * 16;
@@ -588,6 +591,14 @@ impl<'a> Engine<'a> {
             let ks = ksplit as i32;
             let dst = if direct { &mut y } else { &mut part };
             match (&pk.dense3, w.wtype) {
+                (_, 1) => {
+                    // BESPOKE_PF_BF16X=0: f16 activations (bf16 weights converted per element, exact except f16
+                    // underflow of the tiniest values) instead of bf16 MMA (bf16-rounded activations, the reference's).
+                    let f16x = std::env::var("BESPOKE_PF_BF16X").as_deref() == Ok("0");
+                    let mut b = s.launch_builder(if f16x { &pk.dense2 } else { &pk.dense2_bf });
+                    b.arg(&w.data).arg(x).arg(dst).arg(&ti).arg(&oi).arg(&ii).arg(&ks).arg(&w.wtype);
+                    unsafe { b.launch(g3(out.div_ceil(64), t.div_ceil(64), ksplit, 128, 0))? };
+                }
                 (Some(d3), 0 | 3) if inp % 32 == 0 || w.wtype == 0 => {
                     let mut b = s.launch_builder(d3);
                     b.arg(&w.data).arg(x).arg(dst).arg(&ti).arg(&oi).arg(&ii).arg(&ks).arg(&w.wtype);
@@ -667,7 +678,7 @@ impl<'a> Engine<'a> {
         let mut mixed = tmp::<f32>(&s, t * h)?;
         let (hi, hci, ti) = (h as i32, hc as i32, t as i32);
         let wup0 = dget(&self.dense, &format!("{p}.input_mix_weight_up.weight"))?;
-        let wupd = if wup0.wtype == 5 { Some(self.w5_f16(wup0)?) } else { None };
+        let wupd = if Self::pf_f16(p, wup0) { Some(self.w5_f16(wup0)?) } else { None };
         let wup = wupd.as_ref().unwrap_or(wup0);
         let win = wup.shape.iter().skip(1).product::<usize>();
         // hc_upmix2 (ldmatrix / cp.async tiles of 128 tokens; bit-identical) for f16 weights over many rows (BESPOKE_PF_UPMIX2=0: off)
@@ -701,7 +712,7 @@ impl<'a> Engine<'a> {
         let pk = self.prefill_k.clone().expect("prefill kernels");
         let s = self.gpu.stream.clone();
         let w0 = dget(&self.dense, name)?;
-        let wd = if w0.wtype == 5 { Some(self.w5_f16(w0)?) } else { None };
+        let wd = if Self::pf_f16(name, w0) { Some(self.w5_f16(w0)?) } else { None };
         let w = wd.as_ref().unwrap_or(w0);
         let (out, inp) = (w.shape[0], w.shape.iter().skip(1).product::<usize>());
         let mode = std::env::var("BESPOKE_PF_DENSE").unwrap_or_default();
@@ -748,11 +759,11 @@ impl<'a> Engine<'a> {
         let wup0 = dget(&self.dense, &format!("{p}.input_mix_weight_up.weight"))?;
         let wdn = dget(&self.dense, &format!("{p}.input_mix_weight_down.weight"))?;
         let wij = dget(&self.dense, &format!("{p}.block_inject_weight.weight"))?;
-        let ok_w = |w: &crate::flashnext::Dense| matches!(w.wtype, 0 | 3 | 5);
+        let ok_w = |w: &crate::flashnext::Dense| matches!(w.wtype, 0 | 3 | 5) || Self::pf_f16(p, w);
         if pk.dense3h.is_none() || !matches!(wn.wtype, 0 | 1) || !ok_w(wdn) || !ok_w(wij) || hc != 4 || h % 32 != 0 {
             return Ok(None);
         }
-        let wupd = if wup0.wtype == 5 { Some(self.w5_f16(wup0)?) } else { None };
+        let wupd = if Self::pf_f16(p, wup0) { Some(self.w5_f16(wup0)?) } else { None };
         let wup = wupd.as_ref().unwrap_or(wup0);
         let win = wup.shape.iter().skip(1).product::<usize>();
         if !(wup.wtype == 0 && win % 32 == 0 && wup.shape[0] == hc * h) {
@@ -1092,6 +1103,14 @@ impl<'a> Engine<'a> {
         // then crosses PCIe once per prompt.
         let mut pass: usize = std::env::var("BESPOKE_PF_PASS").ok().and_then(|v| v.parse().ok()).unwrap_or(16384);
         let _ = margin;
+        // C1 (2026-11-16): prompts ending past BESPOKE_PF_DEEP (131,072) prefill in BESPOKE_PF_PASS_DEEP-token passes
+        // (default 8,192): free VRAM drifts down over deep 16k passes (the stream-ordered pool's reservation grows with
+        // the depth-sized temporaries) and the 200k prompt's pass at 147,456 ran out of memory; with 8k passes the
+        // 200k prompt prefills (2,042 tok/s) and decodes. Pass length doesn't change the result (L-064).
+        let deep: usize = std::env::var("BESPOKE_PF_DEEP").ok().and_then(|v| v.parse().ok()).unwrap_or(131072);
+        if self.pos + tokens.len() > deep {
+            pass = pass.min(std::env::var("BESPOKE_PF_PASS_DEEP").ok().and_then(|v| v.parse().ok()).unwrap_or(8192));
+        }
         // A requested pass size (BESPOKE_PF_PASS) is fitted to VRAM and borrows like the default; BESPOKE_PF_PASS_FORCE=1
         // takes it as is.
         if pass > 0 && std::env::var("BESPOKE_PF_PASS_FORCE").is_err() {
@@ -1323,6 +1342,9 @@ impl<'a> Engine<'a> {
         let key = (t, (!first_dense) as usize);
         if graphs_on {
             if !self.graphs_m.contains_key(&key) {
+                if crate::flashnext::vram_log_on() {
+                    crate::flashnext::vram_log(&format!("verify graph capture ({t} rows, pos {p0})"));
+                }
                 s.begin_capture(cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
                 let r = self.step_body_multi(t, p0);
                 let g = s.end_capture(cudarc::driver::sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH)?;
@@ -1730,8 +1752,14 @@ impl<'a> Engine<'a> {
     fn prefill_pass(&mut self, tokens: &[u32], ngram_ids: &[Vec<u64>], logits: u8) -> Result<Vec<Vec<f32>>> {
         // KV streaming (Phase K): one staging copy per layer for the whole pass, dropped when the pass ends.
         self.kv_pf_end = self.pos + tokens.len();
+        if crate::flashnext::vram_log_on() {
+            crate::flashnext::vram_log(&format!("prefill pass start (pos {}, {} tokens)", self.pos, tokens.len()));
+        }
         let r = self.prefill_pass_inner(tokens, ngram_ids, logits);
         self.kv_pf_done();
+        if crate::flashnext::vram_log_on() {
+            crate::flashnext::vram_log(&format!("prefill pass end (pos {}){}", self.pos, if r.is_err() { " FAILED" } else { "" }));
+        }
         r
     }
 
@@ -1843,8 +1871,20 @@ impl<'a> Engine<'a> {
         // Reserve for what the pass still allocates (mixer micro-batches, MoE chunk buffers, per-token MoE outputs /
         // router logits). Measured with BESPOKE_PF_MEM (pool off, 8k prompt): ~300 MB + ~59 KB per token (cuda LOG
         // L-041); 320 MB + 64 KB per token. The old 450 MB + 16 KB per token ran a 16k-token pass out of memory.
+        // KV streaming (C1, 2026-11-16): the layer's staging copy up to the pass's end is allocated after the pool, and grows
+        // with depth (~3.1 KB per cell with q8 records: ~460 MB at 147k) — left out, the first pass past 131,072 of a
+        // 200k prompt ran out of memory in the shared expert's output (BESPOKE_VRAM_LOG named prefill.rs gg_rows_gemm).
+        let kv_stage = if self.layers.iter().any(|st| st.kvs.is_some()) {
+            self.kv_pf_end.max(p0 + t).div_ceil(crate::flashnext::KVP) * crate::flashnext::KVP
+                * (c.num_key_value_heads * c.head_dim * 2 + if crate::flashnext::kv_q8() { crate::flashnext::kvq_rec(&c) } else { 0 }) * 2
+        } else {
+            0
+        };
+        // The QSA block scores of an attention micro-batch (ub rows × context / ratio floats) grow with depth too (~200 MB
+        // at 200k; the 200k prompt's last pass ran out of memory there once the staging copy was counted).
+        let qsa_scores = if p0 + t > c.indexer_budget { ub.min(t) * (p0 + t) / c.indexer_compress_ratio.max(1) * 4 } else { 0 };
         let reserve: usize = std::env::var("BESPOKE_PF_POOL_RESERVE_MIB").ok().and_then(|v| v.parse::<usize>().ok()).map(|m| m << 20)
-            .unwrap_or((320 << 20) + t * 64 * 1024);
+            .unwrap_or((320 << 20) + t * 64 * 1024 + kv_stage + qsa_scores);
         // The pool is a plain synchronous allocation outside the stream-ordered memory pool (cuda LOG L-057): from the
         // stream-ordered pool, right after the elastic slots' stream-ordered free, part of it was not mapped when the
         // copy stream's pool copies reached it (Xid 31, copy-engine PDE fault). Both streams are drained and the

@@ -372,13 +372,49 @@ fn load_into(g: &Gguf, cfg: &Config, s: &Arc<CudaStream>, wtype_of: &dyn Fn(&str
     // Dense tensor from floats (bf16, shape as the HF tensor).
     // Strict bf16-exactness (a mapping check) unless the file quantizes the small matrices (unsloth: Q8_0 HC / PLE).
     let lossy_ok = !matches!(g.info(&format!("blk.{}.hc_attn_up.weight", layers[0].0))?.ty, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16);
+    // WORKPLAN Q2 (owner: the router is never rounded): every float tensor whose values are bf16-exact (after the norm
+    // shift: llama.cpp stores Qwen norms as 1 + w) is stored as bf16, bit-exact — the router, shared-expert gate, GDN
+    // in_proj_a / b, conv1d, dt_bias / A_log, all norm vectors. Measured 2026-11-16: all of the file's F32 tensors are.
+    // Exceptions keep the checkpoint's dtype: the hyper-connection tensors (Q3) and tensors the file itself quantizes
+    // (PLE key / value Q8_0). A non-exact value elsewhere is a mapping bug and fails the load.
+    // BESPOKE_EXACT_FLOATS=0: the old storage (the checkpoint's dtype, f16 rounding) for A/B.
+    let exact_on = std::env::var("BESPOKE_EXACT_FLOATS").as_deref() != Ok("0");
+    // WORKPLAN Q3: the HC down / up projections run from the file's own Q8_0 bytes as wtype 3 (int8 rows, then one f16
+    // scale per 32 weights — Q8_0's numbers exactly, re-laid out), their norm and inject exact bf16 (as Q2).
+    // BESPOKE_GG_HC_Q8=0: the old 16-bit dequantized copies.
+    let hc_q8 = exact_on && std::env::var("BESPOKE_GG_HC_Q8").as_deref() != Ok("0")
+        && g.info(&format!("blk.{}.hc_attn_up.weight", layers[0].0))?.ty == GgmlType::Q8_0;
     let mut dense_f = |out: &mut GgLoad, hf: &str, v: Vec<f32>, shape: Vec<usize>, shift: f32| -> Result<()> {
         let v: Vec<f32> = v.iter().map(|x| x - shift).collect();
-        let wt = wtype_of(hf).unwrap_or(1);
+        let keep = (hf.contains("hyper_connection") && !hc_q8) || hf.ends_with(".ple.key_proj.weight") || hf.ends_with(".ple.value_proj.weight");
+        let wt = if exact_on && !keep { 1 } else { wtype_of(hf).unwrap_or(1) };
         // Values from a quantized GGUF tensor needn't be bf16-exact: round (lossy) in that case.
-        let w = if wt == 0 { v.iter().map(|&x| f16::from_f32(x).to_bits()).collect() } else { to_bf16(hf, &v, lossy_ok)? };
+        let w = if wt == 0 { v.iter().map(|&x| f16::from_f32(x).to_bits()).collect() } else { to_bf16(hf, &v, lossy_ok && (keep || !exact_on))? };
         ensure!(w.len() == shape.iter().product::<usize>(), "{hf}: {} values for shape {shape:?}", w.len());
         out.dense.insert(hf.to_owned(), Dense { data: s.clone_htod(&w)?, wtype: wt, shape });
+        out.covers.insert(hf.to_owned());
+        Ok(())
+    };
+    // Q3: a Q8_0 matrix [out, in] as wtype 3; falls back to dense_f when the file's tensor isn't Q8_0.
+    let hc_mat = |out: &mut GgLoad, dense_f: &mut dyn FnMut(&mut GgLoad, &str, Vec<f32>, Vec<usize>, f32) -> Result<()>, hf: &str, gn: &str,
+                  shape: Vec<usize>| -> Result<()> {
+        let t = g.info(gn)?;
+        if !hc_q8 || t.ty != GgmlType::Q8_0 {
+            return dense_f(out, hf, f32s(g, gn)?, shape, 0.0);
+        }
+        let (o, i) = (shape[0], shape[1]);
+        ensure!(t.elements() == o * i && i % 32 == 0, "{gn}: {} values for shape {shape:?}", t.elements());
+        let b = g.bytes(gn)?;
+        let ng = o * i / 32;
+        ensure!(b.len() == ng * 34, "{gn}: {} bytes, expected {}", b.len(), ng * 34);
+        let mut bytes = vec![0u8; o * i + ng * 2];
+        for k in 0..ng {
+            let blk = &b[k * 34..(k + 1) * 34];
+            bytes[o * i + k * 2..o * i + k * 2 + 2].copy_from_slice(&blk[..2]);
+            bytes[k * 32..(k + 1) * 32].copy_from_slice(&blk[2..]);
+        }
+        let words: Vec<u16> = bytes.chunks(2).map(|c| u16::from_le_bytes([c[0], *c.get(1).unwrap_or(&0)])).collect();
+        out.dense.insert(hf.to_owned(), Dense { data: s.clone_htod(&words)?, wtype: 3, shape });
         out.covers.insert(hf.to_owned());
         Ok(())
     };
@@ -411,10 +447,8 @@ fn load_into(g: &Gguf, cfg: &Config, s: &Arc<CudaStream>, wtype_of: &dyn Fn(&str
             let h = format!("{hl}.{hf}");
             let n = cfg.hidden_size * cfg.hc_count;
             dense_f(out, &format!("{h}.hc_norm.weight"), f32s(g, &format!("{b}.{gg}_norm.weight"))?, vec![n], 1.0)?;
-            let dn = f32s(g, &format!("{b}.{gg}_down.weight"))?;
-            dense_f(out, &format!("{h}.input_mix_weight_down.weight"), dn, vec![cfg.hc_lowrank, n], 0.0)?;
-            let up = f32s(g, &format!("{b}.{gg}_up.weight"))?;
-            dense_f(out, &format!("{h}.input_mix_weight_up.weight"), up, vec![n, cfg.hc_lowrank], 0.0)?;
+            hc_mat(out, &mut dense_f, &format!("{h}.input_mix_weight_down.weight"), &format!("{b}.{gg}_down.weight"), vec![cfg.hc_lowrank, n])?;
+            hc_mat(out, &mut dense_f, &format!("{h}.input_mix_weight_up.weight"), &format!("{b}.{gg}_up.weight"), vec![n, cfg.hc_lowrank])?;
             let inj = f32s(g, &format!("{b}.{gg}_inject.weight"))?;
             dense_f(out, &format!("{h}.block_inject_weight.weight"), inj, vec![cfg.hc_count, n], 0.0)?;
         }
@@ -481,8 +515,8 @@ fn load_into(g: &Gguf, cfg: &Config, s: &Arc<CudaStream>, wtype_of: &dyn Fn(&str
             dense_f(out, "mtp.pre_fc_norm_hidden.weight", f32s(g, &format!("{b}.nextn.hnorm.weight"))?, vec![n], 1.0)?;
             let mx = "mtp.hyper_connection_mixer";
             dense_f(out, &format!("{mx}.hc_norm.weight"), f32s(g, &format!("{b}.nextn.hc_head_norm.weight"))?, vec![n], 1.0)?;
-            dense_f(out, &format!("{mx}.input_mix_weight_down.weight"), f32s(g, &format!("{b}.nextn.hc_head_down.weight"))?, vec![cfg.hc_lowrank, n], 0.0)?;
-            dense_f(out, &format!("{mx}.input_mix_weight_up.weight"), f32s(g, &format!("{b}.nextn.hc_head_up.weight"))?, vec![n, cfg.hc_lowrank], 0.0)?;
+            hc_mat(out, &mut dense_f, &format!("{mx}.input_mix_weight_down.weight"), &format!("{b}.nextn.hc_head_down.weight"), vec![cfg.hc_lowrank, n])?;
+            hc_mat(out, &mut dense_f, &format!("{mx}.input_mix_weight_up.weight"), &format!("{b}.nextn.hc_head_up.weight"), vec![n, cfg.hc_lowrank])?;
             let t = g.info(&format!("{b}.nextn.eh_proj.weight"))?.clone();
             ensure!(t.dims == vec![2 * h, h], "nextn.eh_proj dims {:?}", t.dims);
             let (be, bb) = t.ty.block();
@@ -518,8 +552,8 @@ fn load_into(g: &Gguf, cfg: &Config, s: &Arc<CudaStream>, wtype_of: &dyn Fn(&str
     let n = cfg.hidden_size * cfg.hc_count;
     let mx = format!("{P}.hyper_connection_mixer");
     dense_f(out, &format!("{mx}.hc_norm.weight"), f32s(g, "output_hc_norm.weight")?, vec![n], 1.0)?;
-    dense_f(out, &format!("{mx}.input_mix_weight_down.weight"), f32s(g, "output_hc_down.weight")?, vec![cfg.hc_lowrank, n], 0.0)?;
-    dense_f(out, &format!("{mx}.input_mix_weight_up.weight"), f32s(g, "output_hc_up.weight")?, vec![n, cfg.hc_lowrank], 0.0)?;
+    hc_mat(out, &mut dense_f, &format!("{mx}.input_mix_weight_down.weight"), "output_hc_down.weight", vec![cfg.hc_lowrank, n])?;
+    hc_mat(out, &mut dense_f, &format!("{mx}.input_mix_weight_up.weight"), "output_hc_up.weight", vec![n, cfg.hc_lowrank])?;
     lin(out, "lm_head", "output.weight", None, None)?;
     let te = g.info("token_embd.weight")?.clone();
     suffix(te.ty)?;
