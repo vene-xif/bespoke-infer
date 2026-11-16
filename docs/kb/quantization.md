@@ -31,15 +31,16 @@
 - VENE runs the **unsloth UD-IQ3_XXS GGUF** for the foreseeable future (21-case KL 0.131 vs EXL3 3.18's 0.166 and
   Strata's GSQ IQ3_S 0.184 at the same size, archive Phase G). No quant work on the current plan.
 
-## Lossless BF16 packing (exponent redundancy) — the size / speed ladder
-- **Mechanism:** sign and mantissa are incompressible (1.0 + 6.97 bits); the exponent carries ~2.6 bits given the
-  group's scale, because below the bulk every exponent step holds half the values of the one above (smooth density
-  near zero). Floor ≈ 66 % of BF16; Huffman reaches it within 0.04 bits, so the real cost is random access.
-- **Ladder (n-gram / vision tower):** hcpk13 5-bit groups of 32, no exceptions (HC: 82.8 %) · **pk12** 4-bit rows of
-  160 (75.5 / 75.7 %, CONFIG for the n-gram table) · PFOR-3 3-bit + escapes (70.3 / 69.9–71.8 %) · Huffman in 64-row
-  fixed pages (67.4 / 70.0 %) · Huffman tiles + offset index (— / ~67.1 %) · floor (65.8 / 66.4 %).
-- **When it pays:** bytes-bound storage or streams (disk size, page cache, PCIe / DRAM-bound weight streams). Not on
-  latency / L2-bound kernels (L-115) or IOPS-bound random disk reads (L-160).
-- **Dead ends:** mantissa | exponent, column or neighbour conditioning, ANS over Huffman (≤ 0.05 bits each).
-- **Pointers:** quant-study/05-bf16-lossless-packing.md (all numbers, formats, reproduce commands); pk12
-  `crates/model/src/ngram_pack.rs`; tools `bespoke-infer/tools/bf16_*.py`.
+## Lossless BF16 / FP16 packing (exponent redundancy) — the tested ladder
+- **Mechanism:** sign and mantissa are incompressible; the exponent carries ~2.6 bits. Floor 65.5–66 % (BF16),
+  84 % (genuine FP16). Only the exponent is coded; sign+mantissa bytes stay verbatim at fixed addresses.
+- **Ladder (verified bit-exact CPU + GPU on 1.55B real values; size · RTX 3090 decode · CPU per core):**
+  R0 BF16-exact FP16 → BF16 (FP16 only; exact round-trip test) · R1 **pk4** (pk12) 76 % · ~400 GB/s · 2.5 GB/s, any
+  value, no directory · R2 **pf3z** (ZipServ layout) 70 % · 411–468 GB/s (faster than a copy) · 1.5 GB/s, 10k-value
+  superblocks · R3 **huf** 67 % · ~210 GB/s · 0.85 GB/s, any 160-group · R3p **hufpg** 67 % on the n-gram table, no RAM
+  index (disk tables only).
+- **Dropped (measured):** fixed width without exceptions, per-tensor palette, row-anchored 3-bit, rANS, exponent pairs.
+- **When it pays:** bytes-bound storage / transfers / streams; not latency- or L2-bound kernels (L-115) or IOPS-bound
+  random disk reads (L-160).
+- **Pointers:** quant-study/06-lossless-float-ladder.md (tested ladder, trade-offs, reproduce), 05 (mechanism,
+  literature); tool `bespoke-infer/tools/bf16pack/`; pk12 `crates/model/src/ngram_pack.rs`.

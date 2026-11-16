@@ -304,7 +304,8 @@ per block, so it hides fully behind compute.
       image count and byte limits; advertise vision in `/v1/models` and the llama.cpp-compatible props. Gates:
       `tools/serve_matrix.py` + new checks (OCR round-trip, two images in order, the same image twice, an image in a
       later turn hitting the cache, too many / too large refused cleanly), a Pi session with an image.
-- [ ] V8 **pk12 tower (opt-in, ledger):** the host store packed (75.7 %, ~849 → ~643 MiB), slots receive packed blocks
+- [ ] V8 **Packed tower (opt-in, ledger; formats and measured trade-offs in quant-study 06 — pf3z 70 % decodes at
+      452 GB/s on the tower, faster than a copy; pk12 = R1):** was "pk12 tower": the host store packed (75.7 %, ~849 → ~643 MiB), slots receive packed blocks
       (~22 MiB) and the GEMM's B-operand load decodes them (one add, one shift). Expected: speed neutral (copy already
       hidden), −15 MiB VRAM, −206 MiB host RAM. Variant to compare: the whole packed tower resident in the MTP room for
       the encode (one bulk copy) when room ≥ packed tower + workspace. Adopt only on a measured win.

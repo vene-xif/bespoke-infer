@@ -1,0 +1,50 @@
+{
+ "tensors": [
+  {
+   "name": "encoder.block.0.layer.0.SelfAttention.k.weight",
+   "n": 16777216,
+   "cols": 4096
+  },
+  {
+   "name": "encoder.block.0.layer.0.SelfAttention.o.weight",
+   "n": 16777216,
+   "cols": 4096
+  },
+  {
+   "name": "encoder.block.0.layer.0.SelfAttention.q.weight",
+   "n": 16777216,
+   "cols": 4096
+  },
+  {
+   "name": "encoder.block.0.layer.0.SelfAttention.relative_attention_bias.weight",
+   "n": 2048,
+   "cols": 64
+  },
+  {
+   "name": "encoder.block.0.layer.0.SelfAttention.v.weight",
+   "n": 16777216,
+   "cols": 4096
+  },
+  {
+   "name": "encoder.block.0.layer.1.DenseReluDense.wi_0.weight",
+   "n": 41943040,
+   "cols": 4096
+  },
+  {
+   "name": "encoder.block.0.layer.1.DenseReluDense.wi_1.weight",
+   "n": 41943040,
+   "cols": 4096
+  },
+  {
+   "name": "encoder.block.0.layer.1.DenseReluDense.wo.weight",
+   "n": 41943040,
+   "cols": 10240
+  },
+  {
+   "name": "encoder.block.1.layer.0.SelfAttention.k.weight",
+   "n": 7057408,
+   "cols": 4096
+  }
+ ],
+ "dtype": "fp16"
+}

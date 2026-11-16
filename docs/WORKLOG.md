@@ -1693,3 +1693,18 @@ Entry template:
   tile instead of per row. Conditioning on mantissa, column, neighbour, or ANS instead of Huffman: ≤ 0.05 bits each.
   ZipServ (ASPLOS '26) is our R3 rung, fused into a tensor-core GEMM, 1.31× over cuBLAS in decode on an RTX 4090.
 - Next: nothing scheduled; the owner decides whether any rung goes on the plan.
+
+## Lossless float ladder, tested (owner request, no engine change) · 2026-11-16
+- Done: `bespoke-infer/tools/bf16pack/` — extract.py (real data sets), bf16pack.cu (10 formats: encoder, CPU decoder,
+  GPU decoder, bit-exact verification, sizes, speeds), example.py (worked example). Five data sets, 1.55B values:
+  vision tower, Flash Next BF16 (dense / embed / lm_head / experts), n-gram table, SAM 3.1 (genuine FP16), T5-XXL
+  (BF16-exact FP16). Written up as docs/quant-study/06-lossless-float-ladder.md (+ 06-results/ logs, manifests,
+  example); 05 marked superseded for the ladder; KB entry updated.
+- Measured (BF16; size · GPU decode · CPU/core): pk4 75.8–76.1 % · 380–415 GB/s · 2.3–2.5; pf3z 70.1–70.3 % · 452–468
+  · 1.5; huf 66.9–67.3 % · 209–228 · 0.85; hufpg 67.1 % on the n-gram table (no RAM index); floor 65.5–66.0 %; raw copy
+  419–422 GB/s. Genuine FP16: 94.1 / 89.0 / 85.6 %, floor 84.3 %. BF16-exact FP16 packs like BF16 (T5: 70.3 / 67.1 %).
+  All decodes bit-exact on CPU and GPU. Reproduce: doc §Reproduce.
+- Learned: fixed width without exceptions, palettes, row-anchored 3-bit, rANS and pair coding are dominated (measured);
+  "BF16-exact" must be tested by round trip (FP16 subnormals); pf3z decodes faster than a raw copy on the 3090.
+- Next: nothing scheduled; candidates for the owner — hufpg for the n-gram table (78 → ~69 GB on disk), pf3z for any
+  BF16 weights we stream on the GPU (vision tower V8 in WORKPLAN D4).

@@ -1,0 +1,31 @@
+tensor v.blk.0.ffn_down.weight (4958208 values), group 100: values 0..7 of 160
+
+value        bf16    sign exponent mantissa   sign+mantissa byte
+-2.792358e-03  0xbb37  1    118      0x37       0xb7
++2.374649e-04  0x3979  0    114      0x79       0x79
+-3.417969e-03  0xbb60  1    118      0x60       0xe0
++6.591797e-03  0x3bd8  0    119      0x58       0x58
+-1.165771e-02  0xbc3f  1    120      0x3f       0xbf
+-4.547119e-03  0xbb95  1    119      0x15       0x95
++1.213074e-03  0x3a9f  0    117      0x1f       0x1f
++2.282715e-02  0x3cbb  0    121      0x3b       0x3b
+
+group exponents: min 113, max 122, spread 9
+
+pk4 (pk12): base = group min, 4-bit offset e - base (spread <= 15, else the group is stored raw)
+  base byte 0x71; offsets [5, 1, 5, 6, 7, 6, 4, 8] -> 12 bits per value (+ 8 bits per group)
+
+pf3z: per-tensor window of 7 exponents [116, 122] covers 95.97 % of the tensor;
+  code = e - window + 1 (1..7), 0 = escape (exponent byte appended to the escape list)
+  codes [3, 0, 3, 4, 5, 4, 2, 6] escapes [114] -> 11 bits per value + 8 per escape
+
+huf: canonical Huffman code of this tensor's exponents, 2.810 bits average (entropy 2.761):
+  exponent 120: 27.75 %  code 01
+  exponent 119: 21.38 %  code 00
+  exponent 121: 19.40 %  code 10
+  exponent 118: 12.44 %  code 110
+  exponent 117:  6.52 %  code 11101
+  exponent 122:  5.17 %  code 11110
+  exponent 116:  3.31 %  code 11100
+  exponent 115:  1.67 %  code 111110
+  the 8 values: 110 11111101 110 00 01 00 11101 10 -> 27 bits for 8 exponents (raw: 64)

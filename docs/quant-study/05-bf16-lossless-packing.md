@@ -1,5 +1,9 @@
 # Lossless BF16 packing: the technique and its size / speed ladder
 
+> **Superseded for the ladder itself by [06-lossless-float-ladder.md](06-lossless-float-ladder.md)** (every rung
+> implemented and verified bit-exact on CPU and GPU, five data sets, decode speeds measured). This file keeps the
+> mechanism, the analysis and the literature; its ladder numbers were analytical estimates.
+
 2026-11-16, with the owner. Status: **analysis and design only.** Two rungs exist in code: pk12 (n-gram table, cuda
 L-115 / quant-study 02) and hcpk13 (HC weights, quant-study 03). The other rungs are measured on real data and
 described here, but not built. Read this before packing any BF16 (or bf16-exact f16) data.
