@@ -286,7 +286,7 @@ impl Rec {
             d.cmd_dispatch(self.cb, groups.0, groups.1, groups.2);
             let mb = [vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
+                .dst_access_mask(vk::AccessFlags::SHADER_READ)];
             d.cmd_pipeline_barrier(
                 self.cb,
                 vk::PipelineStageFlags::COMPUTE_SHADER,
