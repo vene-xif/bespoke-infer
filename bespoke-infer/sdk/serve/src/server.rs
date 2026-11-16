@@ -44,6 +44,13 @@ pub struct Job {
 }
 
 /// Top-`n` (token, log-probability) of a logit row (log-softmax over the whole row).
+/// BESPOKE_SPEC_STRATA=1 (cuda L-167): Strata's draft rule — its --spec N is the verify window (N rows, N - 1 drafts),
+/// the first draft always, the next while the one before had p >= --spec-min-p.
+pub fn spec_strata() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("BESPOKE_SPEC_STRATA").as_deref() == Ok("1"))
+}
+
 pub fn top_logprobs(logits: &[f32], n: usize) -> Vec<(u32, f32)> {
     let m = logits.iter().copied().filter(|x| x.is_finite()).fold(f32::NEG_INFINITY, f32::max);
     let lse = m + logits.iter().filter(|x| x.is_finite()).map(|&x| ((x - m) as f64).exp()).sum::<f64>().ln() as f32;
@@ -257,7 +264,15 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
                     qs = drafts.iter().map(|&d| vec![(d, 1.0f64)]).collect();
                     lookup_rounds += 1;
                 }
-                for j in 0..if use_l > 0 { 0 } else { k } {
+                // Strata's drafts (BESPOKE_SPEC_STRATA, cuda L-167): the draft layer's argmax with its full-softmax probability
+                // (MtpDrafter::draft; the backend's greedy `draft` applies its window rule) — q a point mass, so a draft
+                // is accepted with probability p(d) against the sampled target, as Strata's exact match of its sample.
+                let strata_drafts = spec_strata() && use_l == 0 && k > 0;
+                if strata_drafts {
+                    drafts = backend.draft(tok, k)?;
+                    qs = drafts.iter().map(|&d| vec![(d, 1.0f64)]).collect();
+                }
+                for j in 0..if use_l > 0 || strata_drafts { 0 } else { k } {
                     let Some(c) = backend.draft_topk(prev, j)? else { break };
                     if c.is_empty() {
                         break;
@@ -273,6 +288,12 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
                         let z: f32 = c.iter().map(|x| (x.1 - m).exp()).sum();
                         let chain: f32 = gate_ps.iter().product::<f32>() * (1.0 / z);
                         if chain < theta {
+                            break;
+                        }
+                    } else if spec_strata() {
+                        // Strata's rule (src/core/mtp.cpp MtpDrafter::draft, cuda L-167): the first draft always; draft j
+                        // only while draft j - 1 had the drafter's top probability >= --spec-min-p
+                        if j > 0 && spec_pmin > 0.0 && gate_ps[j - 1] < spec_pmin {
                             break;
                         }
                     } else if (j > 0 || cut_first) && spec_pmin > 0.0 {

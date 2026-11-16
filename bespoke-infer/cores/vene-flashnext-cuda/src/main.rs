@@ -1415,8 +1415,10 @@ impl bespoke_serve::Backend for GpuBackend<'_> {
         if !self.eng.has_mtp() {
             return 0;
         }
-        // Default 4 drafts cut at p < 0.70 (Strata's --spec 4 --spec-min-p 0.70; cuda LOG L-068: −9 % per token).
-        std::env::var("BESPOKE_SPEC_K").ok().and_then(|v| v.parse().ok()).unwrap_or(4).min(7)
+        // Default 4 drafts cut at p < 0.70 (cuda LOG L-068: −9 % per token). BESPOKE_SPEC_STRATA=1 (cuda L-167): Strata's
+        // rule — its --spec 4 is the verify WINDOW (4 rows = 3 drafts), see sdk/serve spec_strata().
+        let def = if bespoke_serve::server::spec_strata() { 3 } else { 4 };
+        std::env::var("BESPOKE_SPEC_K").ok().and_then(|v| v.parse().ok()).unwrap_or(def).min(7)
     }
     fn draft(&mut self, last: u32, k: usize) -> Result<Vec<u32>> {
         if !self.spec_ready {
@@ -1425,8 +1427,18 @@ impl bespoke_serve::Backend for GpuBackend<'_> {
         let pmin: f32 = std::env::var("BESPOKE_SPEC_PMIN").ok().and_then(|v| v.parse().ok()).unwrap_or(0.7);
         let mut out = vec![];
         let mut prev = last;
+        let strata = bespoke_serve::server::spec_strata();
         for i in 0..k {
             let (t, p) = self.eng.mtp_draft(prev, i)?;
+            if strata {
+                // Strata's MtpDrafter::draft: every draft is proposed; the next is drafted only while this one has p >= min-p
+                out.push(t);
+                prev = t;
+                if p < pmin {
+                    break;
+                }
+                continue;
+            }
             if p < pmin {
                 break;
             }

@@ -2451,3 +2451,34 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   12.65 / 12.10 / 12.09; pcie_frac 0.35 + cap 8 17.0 / 16.8 / 15.2 (CPU 4.77 experts / post, ~490 µs; hits per layer
   17.3 → 16.0 as CPU-served experts are not admitted to the cache). Default stays cap 2.
 - Open: our rounds verify more rows (1.9 drafts / round vs Strata ~1.5), which drives the misses; compare draft-stop rules.
+
+## L-166 · Strata's adaptive expert tier (BESPOKE_ADAPT, opt-in): works, neutral alone
+- Strata (src/program/generate.cpp adapt(); parity config --adapt-every 1 --adapt-swaps 160 --adapt-decay 0.97,
+  --adapt-min-gain 1.5): decayed usage of every routed expert, per layer the hottest non-resident (count >= 2) against
+  the coldest residents while cand >= victim + 1.5, all layers sorted by gain, <= 160 swaps; the victim leaves the
+  table at once (the CPU serves it), the newcomer's H2D copy runs on its own stream and becomes resident when landed.
+- Ours (ExpertCache::adapt_round / settle): the same on our decayed scores (0.98 / round, counted once per round per
+  expert), BESPOKE_ADAPT_SWAPS / _MIN / _GAIN (160 / 2.0 / 1.5); the copies wait on an event of the main stream (queued
+  work may still read the victim's slot); every slot-moving path (borrow / refill / pin / release / shrink) settles first.
+  Our previous policy only admitted experts staged over PCIe (BESPOKE_ADMIT_STAGED, L-092): CPU-served misses never
+  entered the cache.
+- A/B ×2 (seed 11, dec8k + dec32k mean ms/token): base 12.60 / 12.12; adapt cap 2 12.59 / 12.20; adapt cap 3 12.84 /
+  12.39; adapt + pcie_frac 0.35 (cap 8) 13.39 / 13.85 (was 17.0 / 16.8 without adapt: hits hold at ~17.3 per layer,
+  PCIe 0.44 per layer — below Strata's 0.70 — but the CPU gets 4.0 experts / layer vs Strata's 2.27, as our misses
+  stay at ~3.8 per layer vs ~3.0). ~7k swaps per session at cap 2.
+
+## L-167 · Strata's draft rule (BESPOKE_SPEC_STRATA, opt-in): ported; our drafter is the difference
+- Strata (src/core/mtp.cpp MtpDrafter::draft): --spec N is the verify WINDOW (N rows, N - 1 drafts); the first draft is
+  always proposed; draft j is drafted and proposed while draft j - 1 had p >= --spec-min-p; p = the draft layer's
+  full-softmax probability of its argmax; drafts are argmax (coupled sampling off), verified by exact match against the
+  target's seeded sample. Ours had 4 drafts (5 rows), cut the first draft too, and gated each draft on its own p; the
+  sampled path's p was a softmax over the top-32 logits only (overstated). Strata mode: K = 3, its rule, argmax drafts
+  with the full-softmax p (the greedy draft graph) as point-mass proposals — accepted with p(d), the same law as an
+  exact match of a sample.
+- Strata's own dec8k: 512 tokens in 233 rounds, 1.58 drafts / round, 76 % accepted, 23.0 ms / round (its log: 343-369
+  drafts per 512 tokens; suffix windows negligible). Ours with its rule: 2.2-2.3 drafts / round at 57-63 % — our draft
+  layer is more confident than Strata's for the same rule.
+- A/B ×2 (top-32 p, then full-softmax p; mean ms/token): base 12.32 / 12.90, 11.99 / 12.30; Strata rule 12.63 / 12.12,
+  13.29 / 12.41; + adapt 12.42 / 12.16, 13.51 / 12.13 — no gain yet. Next: what Strata's MTP (Strata-data/mtp/rt) does
+  differently (WORKPLAN A1).
+- Bug seen (WORKPLAN A4): CUDA OOM on the turn512 prefill after a decode whenever the CPU cap > 2.

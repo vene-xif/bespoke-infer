@@ -1639,3 +1639,9 @@ Entry template:
   25-40 % slower — owner: that means we copied it wrong. Its split rests on Strata's cache adaptation (CPU-served experts
   still get cached) and its draft policy (fewer rows). HANDOFF §3 / §5-§9, STATUS, WORKPLAN (D2b / D2c / D2d) updated.
 - Next: D2b cache adaptation, D2c draft policy — parity.
+
+## New workplan · 2026-11-16
+- Done: owner planning session — old WORKPLAN archived (docs/archive/WORKPLAN-2026-11-16.md); new docs/WORKPLAN.md:
+  VENE engine only, model fixed, tracks A decode / B prefill / C long context, each parity then +10 %; measurement M1 /
+  M2. Committed the opt-in adaptive tier (BESPOKE_ADAPT, L-166) and Strata draft rule (BESPOKE_SPEC_STRATA, L-167).
+- Next: A1, M1, C1.

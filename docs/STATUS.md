@@ -68,12 +68,11 @@ dense-weight packing exact but no decode gain → opt-in `BESPOKE_HC_PACK=1` (cu
 
 Nothing on VENE (G.S3 work between runs). cherry: nothing of ours.
 
-## Now (G.S4: parity then +10 % on decode and prefill, copying Strata's methods)
+## Now (new workplan, owner 2026-11-16)
 
-Matched vs Strata (same quant): decode ~82 t/s vs ~94 (~13 % behind); pf8k ~2,400 vs 2,520 tok/s; pf32k ~2,500 vs
-2,817. Done since 2026-11-15: hg5 / hg7 dense GEMM (bit-identical), CPU tier on Strata's pool split + gathered decode,
-500 MiB n-gram hot set. Focus now (owner 2026-11-16): the two decode mechanisms of Strata's we never ported — expert-cache
-adaptation and the draft policy — to parity. Details: HANDOFF §6-7, cuda LOG L-160..L-165.
+VENE engine only, model fixed (unsloth UD-IQ3_XXS). Goal: parity with Strata, then +10 %, on decode, prefill and both
+at depth (32k-200k). Matched today: decode ~82 t/s vs ~94 (~13 % behind); pf8k ~2,400 vs 2,520; pf32k ~2,500 vs 2,817.
+Next: Strata's drafter vs ours (A1), depth matrix (M1), the 200k OOM (C1). Plan: docs/WORKPLAN.md.
 
 ## Requests to the owner
 

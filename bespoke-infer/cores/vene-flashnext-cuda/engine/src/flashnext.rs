@@ -351,7 +351,22 @@ pub(crate) struct ExpertCache {
     pub(crate) stage_slots: Vec<usize>,
     pub(crate) stage_base: usize,
     pub(crate) relabel: bool,
+    /// Strata's adaptive tier (BESPOKE_ADAPT=1, cuda L-166; its --adapt-swaps / --adapt-min-gain): after an update, up to
+    /// `adapt_swaps` of the most-used non-resident experts replace the least-used residents of their layer when their
+    /// decayed score beats the victim's by `adapt_gain` (and is at least `adapt_min`). The victim leaves the residency
+    /// table at once (the CPU / PCIe serve it meanwhile); the newcomer is copied from the pinned store on `adapt_stream`
+    /// (after the work already queued on the main stream, which may still read the victim's slot) and becomes resident
+    /// when the copy has landed. One round in flight at a time; every slot-moving path settles it first.
+    pub(crate) adapt_stream: Option<std::sync::Arc<cudarc::driver::CudaStream>>,
+    adapt_ev: [cudarc::driver::sys::CUevent; 2],
+    /// (key, slot) copies in flight
+    pending: Vec<((usize, usize), usize)>,
+    adapt_swaps: usize,
+    adapt_min: f64,
+    adapt_gain: f64,
+    pub swaps: u64,
 }
+unsafe impl Send for ExpertCache {}
 
 #[derive(Clone, Copy, PartialEq, PartialOrd)]
 struct OrdF64(f64);
@@ -409,7 +424,115 @@ impl ExpertCache {
             stage_slots: vec![],
             stage_base: slots + 4096,
             relabel: false,
+            adapt_stream: None,
+            adapt_ev: [std::ptr::null_mut(); 2],
+            pending: vec![],
+            adapt_swaps: std::env::var("BESPOKE_ADAPT_SWAPS").ok().and_then(|v| v.parse().ok()).unwrap_or(160),
+            adapt_min: std::env::var("BESPOKE_ADAPT_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(2.0),
+            adapt_gain: std::env::var("BESPOKE_ADAPT_GAIN").ok().and_then(|v| v.parse().ok()).unwrap_or(1.5),
+            swaps: 0,
         })
+    }
+
+    /// BESPOKE_ADAPT=1: the adaptive tier on its own low-priority stream.
+    pub(crate) fn enable_adapt(&mut self, gpu: &Gpu) -> Result<()> {
+        use cudarc::driver::sys;
+        let (least, _greatest) = cudarc::driver::result::stream::get_priority_range()?;
+        self.adapt_stream = Some(gpu.ctx.new_stream_with_priority(least)?);
+        for e in self.adapt_ev.iter_mut() {
+            let r = unsafe { sys::cuEventCreate(e, sys::CUevent_flags::CU_EVENT_DISABLE_TIMING as u32) };
+            ensure!(r == sys::CUresult::CUDA_SUCCESS, "adapt event: {r:?}");
+        }
+        Ok(())
+    }
+
+    /// The adaptive tier's copies in flight: when they have landed (or `wait`: once they have), their experts become
+    /// resident. Returns whether nothing is in flight any more.
+    fn settle(&mut self, wait: bool, resid: &mut [i32], n_exp: usize) -> Result<bool> {
+        use cudarc::driver::sys;
+        if self.pending.is_empty() {
+            return Ok(true);
+        }
+        let r = unsafe { if wait { sys::cuEventSynchronize(self.adapt_ev[1]) } else { sys::cuEventQuery(self.adapt_ev[1]) } };
+        if r == sys::CUresult::CUDA_ERROR_NOT_READY {
+            return Ok(false);
+        }
+        ensure!(r == sys::CUresult::CUDA_SUCCESS, "adapt copies: {r:?}");
+        for (key, slot) in std::mem::take(&mut self.pending) {
+            // the score kept growing in the history while the copy flew
+            let sc = self.hist.remove(&key).unwrap_or(0.0);
+            self.order.insert((OrdF64(sc), key));
+            self.map.insert(key, (slot, sc));
+            resid[key.0 * n_exp + key.1] = slot as i32;
+        }
+        Ok(true)
+    }
+
+    /// One adaptive round (see `adapt_stream`); `gain` is the current update's score unit.
+    fn adapt_round(&mut self, gpu: &Gpu, store: &ExpertStore, gain: f64, resid: &mut [i32], n_exp: usize) -> Result<()> {
+        use cudarc::driver::sys;
+        let Some(st) = self.adapt_stream.clone() else { return Ok(()) };
+        if !self.pending.is_empty() {
+            return Ok(());
+        }
+        let n_l = store.ranges.len();
+        let (min, margin) = (self.adapt_min * gain, self.adapt_gain * gain);
+        let mut cand: Vec<Vec<(f64, usize)>> = vec![vec![]; n_l];
+        for (&(l, e), &sc) in self.hist.iter() {
+            if sc >= min && l < n_l {
+                cand[l].push((sc, e));
+            }
+        }
+        let mut vict: Vec<Vec<(f64, usize)>> = vec![vec![]; n_l];
+        for (&(l, e), &(_, sc)) in self.map.iter() {
+            if l < n_l && !cand[l].is_empty() {
+                vict[l].push((sc, e));
+            }
+        }
+        let mut swaps: Vec<(f64, usize, usize, usize)> = vec![];
+        for l in 0..n_l {
+            if cand[l].is_empty() || vict[l].is_empty() {
+                continue;
+            }
+            cand[l].sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+            vict[l].sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+            for (c, v) in cand[l].iter().zip(vict[l].iter()) {
+                if c.0 < v.0 + margin {
+                    break;
+                }
+                swaps.push((c.0 - v.0, l, c.1, v.1));
+            }
+        }
+        if swaps.is_empty() {
+            return Ok(());
+        }
+        swaps.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+        swaps.truncate(self.adapt_swaps);
+        // the copies start after everything queued on the main stream so far (it may still read the victims' slots)
+        unsafe {
+            let r = sys::cuEventRecord(self.adapt_ev[0], gpu.stream.cu_stream());
+            ensure!(r == sys::CUresult::CUDA_SUCCESS, "adapt fence: {r:?}");
+            let r = sys::cuStreamWaitEvent(st.cu_stream(), self.adapt_ev[0], 0);
+            ensure!(r == sys::CUresult::CUDA_SUCCESS, "adapt wait: {r:?}");
+        }
+        for &(_, l, ein, eout) in &swaps {
+            let vkey = (l, eout);
+            let Some((slot, vsc)) = self.map.remove(&vkey) else { continue };
+            self.order.remove(&(OrdF64(vsc), vkey));
+            self.hist.insert(vkey, vsc);
+            resid[l * n_exp + eout] = -1;
+            let (off, len) = store.ranges[l][ein];
+            let dst = self.slot_host[slot];
+            dbg_copy("adapt-h2d", "adapt", dst, len);
+            let src = unsafe { store.host.add(off) } as *const std::ffi::c_void;
+            let r = unsafe { sys::cuMemcpyHtoDAsync_v2(dst, src, len, st.cu_stream()) };
+            ensure!(r == sys::CUresult::CUDA_SUCCESS, "adapt copy: {r:?}");
+            self.pending.push(((l, ein), slot));
+        }
+        self.swaps += self.pending.len() as u64;
+        let r = unsafe { sys::cuEventRecord(self.adapt_ev[1], st.cu_stream()) };
+        ensure!(r == sys::CUresult::CUDA_SUCCESS, "adapt record: {r:?}");
+        Ok(())
     }
 
     /// Add the staging allocation's `n` slots (at `base`) to the slot table as the initial staging set.
@@ -480,6 +603,7 @@ impl ExpertCache {
     /// Evict the `n` lowest-score residents (base slots only) and hand their slots out (prefill pool); they are
     /// returned empty with `give_back`.
     pub(crate) fn borrow_lowest(&mut self, n: usize, resid: &mut [i32], n_exp: usize) -> Vec<usize> {
+        let _ = self.settle(true, resid, n_exp);
         let mut out: Vec<usize> = self.free.iter().copied().filter(|&s| s < self.n_base).take(n).collect();
         self.free.retain(|s| !out.contains(s));
         while out.len() < n {
@@ -498,6 +622,7 @@ impl ExpertCache {
     /// HtoD copies on the main stream, so decode does not start with the borrowed part of the cache empty.
     /// Returns the number of experts admitted.
     pub(crate) fn refill(&mut self, gpu: &Gpu, store: &ExpertStore, resid: &mut [i32], n_exp: usize, n_layers: usize) -> Result<usize> {
+        self.settle(true, resid, n_exp)?;
         if self.free.is_empty() {
             return Ok(0);
         }
@@ -536,6 +661,7 @@ impl ExpertCache {
     /// its experts in dedicated VRAM, cuda LOG L-066): admitted now with an infinite score, so eviction never picks
     /// them and `release_chunks` never gives their chunks away. Returns the number of slots taken.
     pub(crate) fn pin_layer(&mut self, gpu: &Gpu, store: &ExpertStore, layer: usize, resid: &mut [i32], n_exp: usize) -> Result<usize> {
+        self.settle(true, resid, n_exp)?;
         let mut n = 0;
         for e in 0..store.ranges[layer].len() {
             let key = (layer, e);
@@ -558,6 +684,7 @@ impl ExpertCache {
     }
 
     pub(crate) fn release_chunks(&mut self, gpu: &Gpu, want: usize, floor: usize, resid: &mut [i32], n_exp: usize) -> Result<usize> {
+        self.settle(true, resid, n_exp)?;
         let mut score = vec![0f64; self.chunks.len()];
         for (_, &(slot, sc)) in self.map.iter() {
             if slot < self.n_base {
@@ -635,6 +762,7 @@ impl ExpertCache {
     }
 
     fn shrink(&mut self, gpu: &Gpu, resid: &mut [i32], n_exp: usize) -> Result<()> {
+        self.settle(true, resid, n_exp)?;
         if self.elastic.is_none() {
             return Ok(());
         }
@@ -684,6 +812,7 @@ impl ExpertCache {
             self.order = self.map.iter().map(|(k, v)| (OrdF64(v.1), *k)).collect();
         }
         let n_exp = store.descs[0].len();
+        self.settle(false, resid, n_exp)?;
         let used: std::collections::HashSet<(usize, usize)> =
             routes.iter().enumerate().flat_map(|(l, es)| es.iter().map(move |&e| (l, e as usize))).collect();
         // Phase 1: hits refresh their score; misses gain score in the history and become candidates. Each (layer, expert)
@@ -712,7 +841,7 @@ impl ExpertCache {
                     self.hist.insert(key, ns);
                     // BESPOKE_ADMIT_STAGED=1 (L-060): only experts staged this step enter the cache (device-to-device);
                     // CPU-computed misses would need a PCIe copy each.
-                    if !admit_staged() || staged.contains_key(&key) {
+                    if (!admit_staged() || staged.contains_key(&key)) && !self.pending.iter().any(|p| p.0 == key) {
                         cand.push((ns, key));
                     }
                 }
@@ -771,6 +900,7 @@ impl ExpertCache {
             };
             ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "expert copy failed: {r:?}");
         }
+        self.adapt_round(gpu, store, gain, resid, n_exp)?;
         Ok(())
     }
 }
@@ -2643,6 +2773,9 @@ impl<'a> Engine<'a> {
         }
         let budget = expert_budget.min(free.saturating_sub(margin + n_stage * store.max_expert_bytes));
         let mut cache = ExpertCache::new(gpu, store.max_expert_bytes, budget)?;
+        if std::env::var("BESPOKE_ADAPT").as_deref() == Ok("1") {
+            cache.enable_adapt(gpu)?;
+        }
         // D.S.W10 M4: admissions relabel staging slots instead of copying them (BESPOKE_STAGE_RELABEL=0: copies; off with
         // the DMA pump, which addresses the staging allocation directly).
         let relabel = std::env::var("BESPOKE_STAGE_RELABEL").as_deref() != Ok("0") && std::env::var("BESPOKE_STAGE_DMA").as_deref() != Ok("1");
@@ -4004,8 +4137,8 @@ impl<'a> Engine<'a> {
         let v: Vec<f64> = st.0.iter().map(|&a| a as f64).collect();
         let n = v[6];
         if n > 0.0 {
-            eprintln!("[stage stats] per round: rows {:.2}, hits {:.1}, misses {:.1} (staged {:.1}), admitted d2d {:.1} h2d {:.1}, {:.1} ms (mean of {n}{tag})",
-                      v[5] / n, v[0] / n, v[1] / n, v[2] / n, v[3] / n, v[4] / n, st.2.elapsed().as_secs_f64() * 1e3 / n);
+            eprintln!("[stage stats] per round: rows {:.2}, hits {:.1}, misses {:.1} (staged {:.1}), admitted d2d {:.1} h2d {:.1}, {:.1} ms (mean of {n}{tag}), adapt swaps {}",
+                      v[5] / n, v[0] / n, v[1] / n, v[2] / n, v[3] / n, v[4] / n, st.2.elapsed().as_secs_f64() * 1e3 / n, self.cache.swaps);
         }
         st.0 = [0; 7];
         st.2 = std::time::Instant::now();

@@ -140,19 +140,16 @@ was ~170).
 Facts that matter: the 3090 is power-capped (280 W); node-level nsys traces inflate graph launches (L-151); Strata's
 verify profiler stamps only its first row group.
 
-## 7. Concrete next plans (in order)
+## 7. Concrete next plans
 
-1. Decode: Strata's expert-cache adaptation (read its adapter: decayed usage, swap budget per step, background copies;
-   then ours — may be better, e.g. admitting CPU-served experts too).
-2. Decode: Strata's draft-stop / depth rule (exact semantics of --spec-min-p and how many drafts it proposes).
-3. Re-test the miss split (cap / BESPOKE_PCIE_FRAC) on top of 1-2; then the dense GEMV in-engine gap and routing.
-4. Prefill: served effect of hg7 (L-164); smaller gaps (HC, GDN prep, routing host time, pass-start mapping, host gaps);
-   n-gram: table on disk, NV2 at its IOPS limit — only overlap left (fresh-prompt bench sim/fng.sh).
-5. Re-measure both engines; then +10 %. Later: GGUF prefill pass-length dependence (L-152), D.8 / D.9, G.7.
+**The workplan was rewritten on 2026-11-16 (owner): `docs/WORKPLAN.md` — VENE engine only, model fixed (unsloth
+UD-IQ3_XXS), three tracks to parity then +10 %: A decode, B prefill, C long context (32k / 64k / 128k / 200k; the 200k
+OOM is a show-stopper).** The old plan is `docs/archive/WORKPLAN-2026-11-16.md`. Next up: A1 (Strata's drafter vs ours),
+M1 (depth matrix script), C1 (200k OOM).
 
 ## 8. Open items for the owner (also in STATUS)
 
-- Quant decision (3.18 vs 3.68); cherry MVP route later (see STATUS).
+- Out of scope (owner 2026-11-16): cherry (another agent builds it), Bespoke-Harness, quant choice; web UI later.
 - Other sessions: a forked session did the dense GEMM work (hg5 / hg7, L-162 / L-164); session [5a6994] does read-only
   studies (docs/strata-study, docs/quant-study). A session on cherry (cherry-sage-vulkan) commits with a broad `git add`
   (swept files into d0a343e, b964fe0) — stage only your own paths.
@@ -178,4 +175,4 @@ verify profiler stamps only its first row group.
   `/mnt/barbara/bespoke/parity/wrap/` (strata-ud3xxs.json; strata-dtime-ud3xxs.json = decode timing + verify profile).
 - **cherry:** nothing of ours running. /tmp is a 16 GB tmpfs. Docs worktree: /home/vene/Projects/Bespoke-wt.
 
-_Last updated: 2026-11-16 (G.S4 L-160..L-165; focus: cache adaptation + draft policy)._
+_Last updated: 2026-11-16 (new WORKPLAN; L-160..L-167)._
