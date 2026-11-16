@@ -1728,3 +1728,18 @@ Entry template:
   fixed-width window + escapes code fails at these rates (+95–152 %). ≈ 8–9 % fewer bytes at equal weight error.
 - Learned: the gain is real at the weight level but needs variable-length decoding in the expert GEMV; not KL-tested.
 - Next: nothing scheduled (model fixed); a KL test with substituted experts would be the next step if pursued.
+
+## Q1 · Grammar-constrained `tool_choice: auto` · 2026-11-16
+- Done: `auto` (tools given, no `response_format`) now gets a lazy grammar (sdk/serve/src/constrain.rs `Lazy`,
+  `Built`): dormant — no mask computed — through reasoning and free text; entered when the model emits the
+  `<tool_call>` token after `</think>`; from there only well-formed calls of the declared tools (typed / enum
+  arguments, parallel calls if allowed) and then the end of the reply. server.rs: the device-candidate verify path
+  stays on while the grammar is dormant, unless a draft of the round enters it. Models without a `<tool_call>` token:
+  unconstrained as before. Built in a worktree (`/mnt/barbara/bespoke/wt-plan`, branch `wip/vene-plan`: the VENE
+  checkout holds another session's uncommitted docs, so pushes to main are refused until they commit).
+- Measured: unit tests 14/14 + real-tokenizer test (dormant through a stray `<tool_call>` inside reasoning, call
+  accepted token by token, undeclared tool masked); tools/serve_matrix.py all pass on the GGUF bundle; probe
+  (`/mnt/barbara/bespoke/sim/q1probe.py`, 12 requests, 6 seeds): 18 auto calls, 0 malformed; 700-token text reply with
+  tools: auto 13.06 / 11.68 vs none 14.46 / 13.30 ms/token (no cost; noise). Reproduce: `flock gpu.lock sim/wtq1.sh`.
+- Not done: a Pi session (no Pi client on VENE) — the serve matrix covers the Pi-relevant request shapes.
+- Next: Q2.

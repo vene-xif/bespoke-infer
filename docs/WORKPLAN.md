@@ -26,7 +26,7 @@ every finished step (see HANDOFF §3).
 
 ## 0 · Quick wins (do first)
 
-- [ ] Q1 **Grammar-constrained `tool_choice: auto`** (owner, 2026-11-16). Today only `required` / named tool choices and
+- [x] Q1 **Grammar-constrained `tool_choice: auto`** (owner, 2026-11-16). Today only `required` / named tool choices and
       `response_format` are constrained (sdk/serve/src/constrain.rs); `auto` calls are parsed after the fact, so a
       malformed call (bad JSON, wrong argument types, unknown tool) can reach the client. Grammar: free text (and
       reasoning), then zero or more well-formed calls of the declared tools — the strict part entered on the model's
