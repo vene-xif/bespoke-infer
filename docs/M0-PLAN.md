@@ -1,5 +1,7 @@
 # M0 plan: Qwen3.8-Flash-Next on `vene`
 
+> **Historical (2026-11-16):** M0 was met; the EXL3-era plan. Current plan: `docs/WORKPLAN.md`.
+
 > The plan for milestone M0 (DESIGN §9): Bespoke-Infer serves the official Flash Next on `vene` at **≥ 50 t/s decode
 > and ≥ 500 t/s prefill** on W1–W5, with chat, tools and prefix caching over the OpenAI API, correct against the
 > references. Agent-written (2026-11-06), owner reviews afterwards. Modules get their own `SPEC.md` + `LOG.md` when

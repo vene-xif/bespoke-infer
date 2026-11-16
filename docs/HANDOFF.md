@@ -8,22 +8,24 @@ something here disagrees with `docs/WORKPLAN.md` / `docs/WORKLOG.md`, the newer 
 A model-optimization factory for the owner's homelab. The active track is **Bespoke-Infer**, a from-scratch Rust +
 CUDA inference engine for **Qwen3.8 Flash Next** (48 layers: 36 Gated DeltaNet + 12 attention, 512 experts top-10 +
 shared expert, hyper-connections with 4 streams, MTP draft head, n-gram/PLE table) on **VENE** (RTX 3090 24 GB,
-i5-12400F 6P/12T AVX2+VNNI, 128 GB DDR4-3200, PCIe 4.0). Goal set by the owner: **beat Strata (the owner's other
-engine) by ≥ 20 % on every workload W1–W5 at equal or better KL**, with quality first. Read `CLAUDE.md`,
-`bespoke-infer/CLAUDE.md`, `docs/DESIGN.md` for principles.
+i5-12400F 6P/12T AVX2+VNNI, 128 GB DDR4-3200, PCIe 4.0), running the **unsloth UD-IQ3_XXS GGUF** in our own kernels.
+Goal (owner, 2026-11-16): **parity with Strata (the owner's other engine) on the same quant, then a stable +10 %, on
+decode, prefill and both at depth (32k-200k)**, quality first. Scope: the VENE engine only — cherry is built by a
+different agent, Bespoke-Harness is out of scope, the web UI comes after the core work. Read `CLAUDE.md`,
+`bespoke-infer/CLAUDE.md`, `docs/DESIGN.md` (its top box lists the current decisions) for principles.
 
 ## 2. Documents (in reading order)
 
 | File | What it holds |
 |---|---|
 | `docs/HANDOFF.md` | this file: current activity, why, next steps, state of machines |
-| `docs/WORKPLAN.md` | the ordered plan, step status `[ ] [~] [x] [-]`, decided approaches |
+| `docs/WORKPLAN.md` | the plan since 2026-11-16 (tracks M / A / B / C), step status `[ ] [~] [x] [-]`; the old plan: `docs/archive/WORKPLAN-2026-11-16.md` |
 | `docs/WORKLOG.md` | one entry per finished step: done / measured (with reproduce commands) / learned / next |
 | `docs/STATUS.md` | owner-facing summary and requests to the owner |
-| `docs/MVP.md` | MVP serving scope, client audit (Pi, OpenAI SDK, owner's harness), compatibility table |
+| `docs/MVP.md` | MVP serving scope, client audit (Pi, OpenAI SDK), compatibility table (its cherry part: other agent) |
 | `docs/research/2026-11-08-plan-so-far.md` | design decisions pinned with the owner (prefetch, drafter, quant kit, tiers, calibration) |
 | `docs/research/2026-11-07-quant-prefetch-kv-roundup.md` | literature research behind those decisions |
-| `bespoke-infer/*/LOG.md` | technical L-numbered entries per module: VENE engine `cores/vene-flashnext-cuda/engine/LOG.md` (L-001..L-115), `sdk/serve/LOG.md` (L-001..L-010), `crates/{cpu,exl3,model,oracle,quant,vulkan}/LOG.md` |
+| `bespoke-infer/*/LOG.md` | technical L-numbered entries per module: VENE engine `cores/vene-flashnext-cuda/engine/LOG.md` (L-001..L-167), `sdk/serve/LOG.md` (L-001..L-010), `crates/{cpu,exl3,model,oracle,quant,vulkan}/LOG.md` |
 
 ## 3. Owner's rules (must follow)
 
@@ -37,11 +39,13 @@ engine) by ≥ 20 % on every workload W1–W5 at equal or better KL**, with qual
 - **Never `pkill -f` / `pgrep -f` / raw `/proc` loops with a pattern that appears in your own command line** (it has
   killed the agent's own shell three times). Use `scratch/kill_matching.sh GLOB` on VENE (skips itself and its
   caller), or script files on cherry.
-- exllamav3 may be built and used. Quant tooling must be a reusable kit (`bespoke-quant`), not one-off scripts.
+- **Model fixed: unsloth UD-IQ3_XXS GGUF** (owner, 2026-11-16: no quant decisions for the foreseeable future).
 - KV is q8 (Strata's kv_q8 format) at 256k native RoPE since 2026-11-14 (owner); Strata's comparison configs match
-  (`--kv int8 --max-context 262144`). Working quant 3.18 bpw; 3.68 is the measured sweet spot (Q.4 decides).
-- A secondary agent session may share this working copy: stage only your own paths (`git add <files>`), never
-  `git add bespoke-infer`; check `pgrep -x vene-flashnext-` before any GPU run.
+  (`--kv int8 --max-context 262144`). The n-gram table stays lossless and on disk (≤ 500 MiB hot set in memory).
+  The target is sampled as the benchmarks run it (temperature 1.0), never greedy; drafts may be argmax like Strata's.
+- Other sessions: the cherry agent works in its own clone (`/home/vene/sagework/Bespoke`, merged into main when it
+  hands work over); VENE sessions build in their own worktrees. Stage only your own paths (`git add <files>`); check
+  `pgrep -x vene-flashnext-` and take the GPU lock before any GPU run.
 - **Copy Strata's whole mechanism, not one knob of it (owner, 2026-11-16).** A Strata setting with the same name in our
   engine is not Strata's method: its parts depend on each other (the miss split relies on its cache adaptation and its
   draft policy). Before calling a Strata method slower for us, port what it rests on. Ours may differ or be better —
@@ -58,20 +62,22 @@ engine) by ≥ 20 % on every workload W1–W5 at equal or better KL**, with qual
   core lifecycle), `sdk/` (serve = contract endpoint + server, sample, tokenize), `cores/vene-flashnext-cuda/` (the
   VENE engine: library `engine/` = crate `bespoke-cuda`, binary `vene-flashnext-cuda` with `serve` and all CUDA
   commands `gpu-forward`, `gpu-spec-eval`, `gpu-depth`, `gpu-stats`, `gpu-mtp-eval`, `gpu-multi-bench`,
-  `gpu-selftest`, `cuda-*`), `cores/skeleton-qwen35-vulkan/` (cherry). The `bespoke` CLI
+  `gpu-selftest`, `cuda-*`, `ngram-ids`), `cores/cherry-sage-vulkan/` (cherry; other agent). The `bespoke` CLI
   (`crates/cli`) keeps oracle / reference / eval / Vulkan / text commands. `crates/{exl3,model,oracle,quant,cpu,vulkan}`
   stay as shared libraries until a second core needs them.
 - Build on VENE: `cd /mnt/chonker/projects/bespoke && source ~/.cargo/env && cargo build --release -p vene-flashnext-cuda
   -p bespoke-shell` (and `-p bespoke` for eval). On cherry: `BESPOKE_SKIP_NVCC=1 cargo check -p vene-flashnext-cuda`
   type-checks CUDA code without nvcc; `cargo test -p bespoke-sdk-serve`, `-p bespoke-cpu` work locally.
-- Serve on VENE: `bespoke-infer/tools/vene-shell.sh start|stop|status` — builds, starts the shell on :8095 (config
-  `bespoke-infer/configs/shell-vene.toml`: core `qwen3.8-flash-next` on 127.0.0.1:8096, ctx 262144 (native RoPE, q8 KV,
+- Serve on VENE: `bespoke-infer/tools/vene-shell.sh start|stop|status` — builds, starts the shell on :8095 (the
+  GGUF bundle: `BESPOKE_SHELL_CONFIG=bespoke-infer/configs/shell-vene-gguf.toml`; the default `configs/shell-vene.toml`
+  is the older EXL3 bundle: core `qwen3.8-flash-next` on 127.0.0.1:8096, ctx 262144 (native RoPE, q8 KV,
   KV streaming), `BESPOKE_MTP=1`, prompt-cache spill `/mnt/barbara/bespoke/pcache-q8`; engine env knobs go in the config's `env`) and loads the core
   (~1 min). Logs: `/mnt/barbara/bespoke/shell-logs/` (`shell.log`, `core-qwen3.8-flash-next.log`, `requests.jsonl`).
   `scratch/veneserve2.sh` is retired (forwards to vene-shell.sh).
-- Data on VENE: EXL3 quant `/mnt/barbara/bespoke/models/Qwen3.8-Flash-Next-exl3-3.18bpw_h6_ng8` (working quant since
-  2026-11-11; the previous `...-3.68bpw_h6_ng8` is beside it, shell config `configs/shell-vene-368.toml`); n-gram table
-  `.../flash-next-ngram-pk12` (lossless pk12, 78 GB / 73 GiB; the bf16 original `.../flash-next-ngram-bf16` stays as reference); BF16 checkpoint `.../Qwen3.8-Flash-Next-bf16` (336 GB); KL references
+- Data on VENE: **GGUF `/mnt/barbara/bespoke/models/Qwen3.8-Flash-Next-UD-IQ3_XXS-gguf/UD-IQ3_XXS`** (the bundle's
+  model; Strata's copy of the same files in `.../strata-set/`); older EXL3 quants `.../Qwen3.8-Flash-Next-exl3-3.18bpw_h6_ng8`
+  and `...-3.68bpw_h6_ng8` (the GGUF bundle still reads its tokenizer / config from the 3.18 directory); n-gram table
+  `.../flash-next-ngram-pk12` (lossless pk12, 78 GB / 73 GiB, + `ngram-hot.bin` hot set, L-161; the bf16 original `.../flash-next-ngram-bf16` stays as reference); BF16 checkpoint `.../Qwen3.8-Flash-Next-bf16` (336 GB); KL references
   `/mnt/chonker/bespoke-data/refs/flash-next/` (reference logits, corpus, vocab); calibration text
   `scratch/calib-v0.txt`; statistics `/mnt/barbara/bespoke/stats/calib-v0` (diag) and `calib-v0h` (+ pooled
   per-layer Hessians); CPU-tier encodings `/mnt/barbara/bespoke/cpu-tier/v0` (RTN 40 %), `v1` (RTN 60 %), `v0g` (GPTQ,
@@ -81,7 +87,9 @@ engine) by ≥ 20 % on every workload W1–W5 at equal or better KL**, with qual
   (manifest `scratch/inputs/depth-sweep.json`); `tools/serve_matrix.py` (32-check API matrix); KL:
   `vene-flashnext-cuda gpu-forward --cases ... --out DIR` (shell stopped first) then `bespoke eval kl --reference refs/flash-next/reference
   --candidate DIR --inputs refs/flash-next/corpus/all-cases.json --vocab refs/flash-next/vocab.json`.
-- Strata baseline: official-model config `cd /mnt/chonker/projects/strata && .venv/bin/python -m serve.server
+- Strata baseline for parity (since 2026-11-15): `sim/sds.sh` with `parity/wrap/strata-ud3xxs.json` (same UD-IQ3_XXS
+  quant, `--kv int8 --max-context 262144`, its parity flags); `strata-dtime-ud3xxs.json` adds decode timing and the
+  verify profiler. Older: official-model config `cd /mnt/chonker/projects/strata && .venv/bin/python -m serve.server
   --engine strata --config strata-gsq-iq3s-512k-plebf16-kvfp16-cc40.json --port 8642 --no-api-key` (~1.5–3 min to load; one cold start through ntfs-3g once took ~13 min).
   That is the owner's own 512k / fp16 server config; parity and profiling runs use the wrapper configs
   `/mnt/barbara/bespoke/parity/wrap/strata-nsys.json`, `strata-nsys-node.json`, `strata-vprof.json`, at `--kv int8
@@ -94,12 +102,8 @@ engine) by ≥ 20 % on every workload W1–W5 at equal or better KL**, with qual
   clamped to the context left), `BESPOKE_THINKING`, `BESPOKE_EXPERT_VRAM_GB` / `BESPOKE_EXPERT_COUNTS` (vulkan),
   `BESPOKE_NGRAM` (cuda). Owner's rule: launcher settings must be generic inference config, never model-specific names;
   the web UI will become the primary interface later, but the text/terminal config must make sense on its own.
-- **Cherry (Sage A1.5, Vulkan, RX 6900 XT 16 GB, 31 GB RAM):** `bespoke-infer/tools/bespoke-serve.sh cherry-sage.conf`
-  (`tools/sage-serve.sh` is a shortcut). ~5 min silent load; OpenAI API on 8091. **The Vulkan engine keeps the KV cache
-  in f32** (q8 KV is an MVP item, see docs/MVP.md "Cherry"), so the config is at ctx 65536 / expert VRAM 10 GiB; 262k
-  does not fit yet (a test ran cherry out of RAM). **Cherry has only 31 GB RAM and the owner runs their own servers and
-  apps there: always check for a running bespoke process first and never start a second one** (one start of a second
-  copy got the owner's Claude app OOM-killed on 2026-11-08). VENE and cherry work don't conflict.
+- **Cherry:** built by a different agent (own clone `/home/vene/sagework/Bespoke`); not this plan. If you ever touch
+  it: cherry has only 31 GB RAM and the owner runs their own apps there — never start a second engine process.
 
 ## 5. Where things stand (numbers, 2026-11-16, GGUF bundle `configs/shell-vene-gguf.toml`)
 

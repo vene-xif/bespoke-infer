@@ -1,5 +1,7 @@
 # Bespoke MVP: complete end-to-end serving
 
+> **Note (2026-11-16):** the cherry part of this document belongs to the agent building cherry; the VENE engine follows `docs/WORKPLAN.md`.
+
 Owner's goal (2026-11-08): Bespoke serves its models **completely**, on VENE (Flash Next) and on cherry (Sage A1.5),
 before the long speed / quant work. This file pins MVP scope and its state. Rewritten 2026-11-14 to match the code;
 the 2026-11-08 version (pre-shell; Strata's app as the web UI) is in git history.

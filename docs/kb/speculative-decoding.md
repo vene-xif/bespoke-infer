@@ -39,3 +39,11 @@
 - **Verify attention batched over draft rows:** ADOPTED (L-083).
 - **Rollback captured as a graph per (rows, kept):** no gain (L-112), kept.
 - **Verify-pass expert capping:** not doing — it changes the target's output.
+
+## Strata's draft rule (GGUF, L-167)
+- **Mechanism (Strata src/core/mtp.cpp):** `--spec N` is the verify window (N rows = N − 1 drafts); the first draft is
+  always proposed, draft j only while draft j − 1 had the draft layer's full-softmax p ≥ `--spec-min-p`; argmax drafts,
+  verified by exact match against the seeded target sample. **Pitfall:** our old reading (4 drafts, first draft cut,
+  each draft gated on its own p) and a draft p from a softmax over the top-32 logits only (overstates it).
+- **Verdict:** OPT-IN (`BESPOKE_SPEC_STRATA`). Ported exactly, we still draft 2.2 per round at ~60 % vs Strata's ~1.5 at
+  76 % (dec8k: 233 rounds, 23.0 ms per round): our draft layer is more confident than Strata's. Open: WORKPLAN A1.

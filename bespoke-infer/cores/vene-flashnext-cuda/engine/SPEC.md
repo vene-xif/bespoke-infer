@@ -2,17 +2,20 @@
 
 > Input artifact (DESIGN §5.4a).
 
-**Version:** 2 · **Status:** adopted · **Owner review:** pending
+**Version:** 3 · **Status:** adopted · **Owner review:** pending
 
 ## Purpose
 
-All GPU work of the `vene` / Qwen3.8-Flash-Next bundle: EXL3 linears, hyper-connections, Gated DeltaNet, QSA
-attention, MoE with an expert cache, PLE, head, sampling, and the decode step as one CUDA graph.
+All GPU work of the `vene` / Qwen3.8-Flash-Next bundle: GGUF (and EXL3) linears, hyper-connections, Gated DeltaNet,
+QSA attention, MoE with an expert cache and a CPU expert tier, PLE, head, sampling, MTP speculation, and the decode /
+verify step as CUDA graphs.
 
 ## Scope
 
-- **Bundle(s):** `vene` / Qwen3.8-Flash-Next / `turboderp/Qwen3.8-Flash-Next-exl3:3.18bpw_h6_ng8` + official BF16
-  n-gram table (v2, owner 2026-11-11: size parity with Strata's IQ3_S; v1 was `3.68bpw_h6_ng8`, still runs).
+- **Bundle(s):** `vene` / Qwen3.8-Flash-Next / unsloth **UD-IQ3_XXS GGUF** (shards 1-3 + the checkpoint's MTP) +
+  the official n-gram table in lossless pk12 packing on disk (≤ 500 MiB hot set in memory); KV q8 at 262,144 tokens,
+  native RoPE, KV streaming; config `bespoke-infer/configs/shell-vene-gguf.toml` (v3, owner 2026-11-14 / 16). v2 was
+  `turboderp/Qwen3.8-Flash-Next-exl3:3.18bpw_h6_ng8` (still runs; `configs/shell-vene.toml`).
 - **Device / API:** RTX 3090, sm_86, CUDA 13.2 driver API via cudarc; kernels compiled by nvcc to cubins.
 - **Architecture:** `qwen4_exp` text model (M0-PLAN §1).
 - **Shapes:** hidden 2560 (×4 streams), 48 layers (36 GDN + 12 QSA attention), 512 experts top-10 at 640, vocab
@@ -36,10 +39,13 @@ Coarse: `Gpu` (context, stream, modules) and, per bundle, a `FlashNext` engine w
 
 ## Performance
 
-- **Targets (M0):** ≥ 50 t/s decode and ≥ 500 t/s prefill on W1–W5.
+- **Targets (v3, owner 2026-11-16):** parity with Strata on the same quant, then a stable +10 %, on decode
+  (dec8k / dec32k), prefill (pf8k / pf32k) and both at 32k / 64k / 128k / 200k (`docs/WORKPLAN.md`). M0's
+  ≥ 50 / ≥ 500 t/s were met.
 - **Roofline ceiling:** decode bytes/token ≈ 3.2 GB dense + 0.48 GB head + hits × 1.03 GB experts at ~936 GB/s;
   misses over PCIe gen4 ×16 (~25 GB/s). Every kernel reports % of bandwidth (decode) or compute (prefill).
-- **Measured how:** CUDA events, medians of ≥ 20 runs after warm-up, at the 280 W cap.
+- **Measured how:** kernels — CUDA events, round-robin medians after warm-up, at the 280 W cap; served — the matched
+  scripts (sim/ds.sh vs sds.sh, sim/pfs.sh), interleaved A/B, ≥ 2-3 reps, under the VENE GPU lock.
 
 ## Graph hygiene (decode / verify; D.S.W12 X1, 2026-11-14)
 

@@ -35,3 +35,14 @@ EXL3 weights are trellis-coded, with Hadamard rotations on the input and output 
 - **Rule** (engine/SPEC.md "Graph hygiene"): no new D2D copy nodes in decode / verify graphs; producers write into
   their destinations. Removing copies and kernels was worth ~3 ms per round in total (W10 / W11 / W12, L-116–L-118).
 - **Dense-weight packing (wtype 5):** exact, no speed gain → OPT-IN (L-115).
+
+## GGUF prefill dense GEMM (L-146 → L-162 → L-164)
+- **CUTLASS features in our own kernel** (no cuBLAS link): per-thread precomputed offsets, the next stage's cp.async
+  split across the warp MMA steps, vector epilogue (hg5, L-162: +5-9 % isolated, bit-identical); hg7 tile family
+  (L-164: beats cuBLAS on 6 of 7 real prefill shapes isolated). ADOPTED. Bench real shapes (mostly M = 1024
+  micro-batches) round-robin after a thermal warm-up: back-to-back runs favour whichever runs first on a 280 W card.
+- **Strata's Q6_K decode MMVQ** port: equal to ours in isolation (L-156), not wired; the decode dense gap is in-engine.
+
+## CPU expert kernels (GGUF)
+- AVX-VNNI i-quant rows, decoded once per 32 values for all verify rows (already Strata's scheme); gathered IQ3_XXS
+  decode ADOPTED (L-163). `target/release/cpu_gguf_bench` measures them on real expert shapes streamed from RAM.

@@ -2,6 +2,18 @@
 
 Distilled from the founding design discussion (2026-11-06). This is the reference for architectural decisions. If something here turns out wrong, change this document deliberately rather than drifting away from it in code.
 
+> **Current state (owner decisions through 2026-11-16) — these override older text below where they differ:**
+> - **Active work: the VENE engine only** (`bespoke-infer/cores/vene-flashnext-cuda`). `cherry` is built by a different
+>   agent (its own tree; merged into main from time to time). **Bespoke-Harness is out of scope** (that project took a
+>   different path); §6 is kept as history. Our own web UI is an eventual goal after the core work.
+> - **`vene` model: official Qwen3.8 Flash Next as the unsloth UD-IQ3_XXS GGUF**, loaded by our own GGUF kernels in the
+>   VENE core (pivot 2026-11-14, WORKPLAN-archive Phase G) — not EXL3. No quant decisions for the foreseeable future.
+> - Context **262,144, native RoPE, q8 KV** (Strata's kv_q8 format), KV streaming with a 32k-cell VRAM window.
+> - The n-gram (PLE) table stays **lossless and on disk** (pk12 packing); only a ≤ 500 MiB hot set lives in memory.
+> - **Bar:** parity with Strata on the same quant, then a stable **+10 %** on decode, prefill, and both at depth
+>   (32k-200k). (The founding "+20 % on W1-W5" and the cutover rule in §9a apply once that bar is met.)
+> - Method: copy Strata's whole mechanism where ours is slower (read its source first); ours may differ or be better.
+
 ---
 
 ## 1. Purpose and scope
@@ -49,7 +61,7 @@ Target OS: **Linux only.**
 | `cherry` | — | **Sage 1.5 35B-A3B** (Qwen 3.6 finetune, MoE) EXL3 4.0 bpw to start (decided 2026-11-06). Qwen 3.8 27B (dense) EXL3 3.0 bpw remains a later option |
 | `aux1` | — | Sage 1.5 35B-A3B EXL3 4.0 bpw (`InternScience/Sage-A1.5`; JunkInfer served `jyohukuchan/Sage-A1.5-exl3-4.0bpw`) |
 
-**Quant format direction: EXL3.** It is cheaper to produce than the current GGUF quants.
+**Quant format direction: EXL3.** It is cheaper to produce than the current GGUF quants. **Superseded on `vene` (owner, 2026-11-14):** the unsloth UD-IQ3_XXS GGUF in our own GGUF kernels (KL 0.131 vs EXL3 3.18's 0.166 at the same size); EXL3 paths remain in the code.
 
 **Quants are plug and play (decided 2026-11-06).** Each bundle pins **one** quant size. The engine must load and run **any** EXL3 checkpoint of a supported architecture unchanged: any bits per weight, including fractional and mixed per-tensor widths as in turboderp's self-calibrated quants (e.g. K=1.5 experts), and any head and n-gram-table widths (the `hN` / `ngN` suffixes in turboderp's names, e.g. H4/NG3 = 4-bit LM head, 3-bit n-gram table). Consequences:
 - Kernels are templates over the bit width, not one kernel per quant.
@@ -277,7 +289,7 @@ Also looked at (2026-11-06): MLC-LLM (TVM-compiled, no partial offload, own quan
 
 **Borrow their ideas, not their code:** a branch-aware prefix cache, cheap always-on grammar constraints, speculative decoding.
 
-**Weights: EXL3.** Bespoke-Infer carries its own EXL3 (trellis) kernels. JunkInfer's working Vulkan EXL3 kernels are the design to port.
+**Weights: EXL3.** Bespoke-Infer carries its own EXL3 (trellis) kernels. JunkInfer's working Vulkan EXL3 kernels are the design to port. On `vene` since 2026-11-14: GGUF (i-quants, K-quants) with our own CUDA kernels; see the VENE engine SPEC.
 
 **GPU API per machine (decided 2026-11-06):**
 
@@ -495,6 +507,8 @@ An exploratory idea, not part of the initial build. A small (~0.5–1.5B) code m
 
 ## 6. Bespoke-Harness
 
+> Out of scope since 2026-11-16 (owner: the harness project took a different path). Kept as the record of the design.
+
 ### 6.1 Role
 
 The agent loop, tool execution, session state, subagent orchestration, and per-model prompt *content*. It does **not** implement decoding, caching or KV management (§4.4). It does not apply chat templates or parse tool calls either: it sends OpenAI chat messages plus `tools`, and receives `tool_calls` (§7).
@@ -650,7 +664,7 @@ Plan (agent's choice; the owner may veto):
 
 **Reporting (decided 2026-11-06):** a live `docs/STATUS.md` in the repo holds the current state, latest numbers (before → after), what's running, the next step, open requests to the owner, and changed decisions. It's updated and pushed at every meaningful step. No notifications.
 
-## 10. Open questions
+### 9b. Original order of work (2026-11-06; superseded by `docs/WORKPLAN.md`)
 
 **Order (rewritten 2026-11-06; the detailed M0 plan with module SPECs supersedes this outline when written):**
 1. **Oracle first:** reference ingestion (published Flash-Next set, tune / held-out split), KL / top-1 harness, Strata re-baseline on the official model (owner runs it), W1–W5 runner.
@@ -663,20 +677,6 @@ Plan (agent's choice; the owner may veto):
 7. **`cherry`** (Sage 1.5, RX 6900 XT, Vulkan), **last**. First measure a baseline, then **beat it by 100 %** (2× on every measure) at equal or better KL. **Baseline (decided 2026-11-06): tuned mainline llama.cpp (Vulkan)** with its hot (device) expert cache enabled, on a Sage GGUF of equivalent bpw (closest to our EXL3 4.0 bpw), q8_0 KV cache. Placement, expert-cache size, ubatch and threads are tuned for the card, and the config is recorded. llama.cpp is only a measuring stick here, not a dependency. There's a lot of unused headroom on this card.
 8. **Harness** (deferred): eval suite from real failures, tuning mode.
 9. Later: non-prefix KV reuse, own quants if warranted, the tiny-model mutator.
-
-## 9a. Working agreement for autonomous development (decided 2026-11-06)
-
-The owner watches but ideally doesn't intervene. Standing permissions on `vene`, no need to ask:
-- install toolchains: rustup (user-level), CUDA toolkit / nvcc matching the driver, apt build deps via sudo;
-- download model and reference files needed for bundles, to `/mnt/chonker`;
-- reboot `vene` to recover a hung GPU (Xid 79). Strata stays stopped afterwards;
-- stop GPU users that hold VRAM during benchmarks (`strata.service`, llama-swap, ollama) and leave them stopped. The owner restarts them.
-
-On `cherry` and `aux1` (once work reaches them), also without asking:
-- use `cherry`'s RX 6900 XT for Vulkan development and benchmarks. It's shared with an ASR service, so check what's running first;
-- stop `junkinfer.service` on `aux1` to use both RX 580s, and leave it stopped;
-- remote-reboot `aux1` to recover a hung Polaris GPU. A card that fails to enumerate after a hang needs a cold power cycle by the owner (JunkInfer experience);
-- install rustup, the Vulkan SDK / shader tools and apt build deps (sudo) on either machine.
 
 ## 10. Open questions
 

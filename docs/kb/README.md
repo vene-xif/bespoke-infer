@@ -11,7 +11,8 @@ Verdict words: ADOPTED (default on) · CONFIG (on in a machine's serving config)
 not default) · REJECTED (measured, not kept; *reopen if* in the LOG) · OPEN (built, not yet gated).
 
 Unless a file says otherwise, entries were measured on VENE (RTX 3090, PCIe 4.0, 24 GB) with Qwen3.8 Flash Next
-(EXL3, 3.18 / 3.68 bpw; `cores/vene-flashnext-cuda`, LOG ids `L-nnn` = its `engine/LOG.md`). cherry / aux1 (Vulkan,
+(`cores/vene-flashnext-cuda`, LOG ids `L-nnn` = its `engine/LOG.md`): EXL3 3.18 / 3.68 bpw up to ~L-127, the unsloth
+UD-IQ3_XXS GGUF from L-128 on (the bundle since 2026-11-14; sections marked "GGUF"). cherry / aux1 (Vulkan,
 Sage A1.5) are in vulkan-amd.md.
 
 | Area | File |

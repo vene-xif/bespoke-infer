@@ -1651,3 +1651,9 @@ Entry template:
   design, attention dispatch restored, lazy KV growth — 262k prefill 23.94 → 6.20 s) as 834b56b; bespoke-vulkan and
   cherry-sage-vulkan check clean. Not merged: that agent's two uncommitted, in-flight edits (crates/model/src/lib.rs
   load warm pass, crates/vulkan/src/sage.rs VRAM pre-check) — theirs to commit after verification.
+
+## Docs pass · 2026-11-16
+- Done: DESIGN.md (current-decisions box at the top; EXL3 / harness sections marked superseded; duplicate §9a removed,
+  the stray order list retitled §9b), root CLAUDE.md (harness out of scope, current focus), VENE engine SPEC v3 (GGUF
+  bundle, parity / +10 % targets, measurement), HANDOFF §1-4 (goal, scope, model, data paths, Strata parity baseline,
+  other sessions, cherry), knowledge base (GGUF-era verdicts L-143..L-167), M0-PLAN / MVP marked historical / scoped.

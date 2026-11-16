@@ -33,3 +33,12 @@ Every entry here came from a wrong conclusion that a better measurement later ov
 ## Profile before optimizing
 - nsys per round (graph-level and node-level), ncu per kernel (stall reasons), ceilings harnesses for GEMVs (L-108).
   Estimate the saving first and skip changes below run noise (W11 G3, W12 X1 leftovers).
+
+## Copy the whole mechanism (owner, 2026-11-16)
+- A Strata knob transplanted alone (its miss split, its draft rule) can make us slower because it rests on other parts
+  (cache adaptation, draft calibration). Before calling a Strata method slower, port what it depends on (L-165-L-167).
+
+## Shared machine, shared GPU
+- VENE is also the owner's desktop and runs several agent sessions: take `flock /mnt/barbara/bespoke/gpu.lock` for any
+  GPU run (benches, engines, nsys, builds); expect ±5 % served noise; interleave, ≥ 2-3 reps.
+- Kernel benches on a power-capped card: thermal warm-up, then round-robin medians (order bias, L-164).

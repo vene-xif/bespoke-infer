@@ -26,3 +26,7 @@
   without the tier).
 - **Engine verdict:** the CPU tier stays opt-in on VENE (expert-cache.md); the encoder work feeds the Phase 3 quant
   kit.
+
+## Current choice (owner, 2026-11-16)
+- VENE runs the **unsloth UD-IQ3_XXS GGUF** for the foreseeable future (21-case KL 0.131 vs EXL3 3.18's 0.166 and
+  Strata's GSQ IQ3_S 0.184 at the same size, archive Phase G). No quant work on the current plan.

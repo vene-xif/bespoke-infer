@@ -54,3 +54,20 @@ the depth (L-012). A miss costs one PCIe copy (~25 GB/s).
   CPU expert on the EXL3 encoding costs more than a staged GPU copy; at ≤ 1/3 of misses it's worth ≤ ~4 %.
 - **When it pays:** a cheap CPU format (≤ ~0.1 ms per expert, Strata's GGUF ~85 µs) and a cache too small to hold the
   hot set. **Pitfall:** L-101 claimed it was mandatory at 512k; wrong: KV paging was the fix (L-102).
+
+## GGUF bundle (UD-IQ3_XXS, from L-128)
+- **CPU expert tier on GGUF:** CONFIG (bundle: `BESPOKE_GQ_CPU=2` on 5 pinned workers `2,4,6,8,10`, Strata's layout).
+  The i-quant CPU kernels make it viable where the EXL3 encoding was not (above).
+- **Dealt pool split** (Strata's "tasks/phase"): ADOPTED (L-163; `BESPOKE_CPU_TASKS`, default 3 chunks per participant).
+  A static split waits for the slowest core; on a shared desktop machine one core runs ~45 % slow. −3.4 % per token.
+- **Gathered IQ3_XXS decode** (Strata's Fmt32<118>): ADOPTED (L-163; `BESPOKE_IQ_GATHER=0` off): 4-7 % per expert,
+  same bits. In-engine ~98 µs per expert at cap 3 (was ~170).
+- **Strata's miss split** (PCIe takes floor(M · pcie_frac), the CPU the rest, uncapped): OPT-IN (L-165;
+  `BESPOKE_PCIE_FRAC`). Alone 25-40 % slower: it rests on Strata's cache adaptation and its smaller verify windows.
+  CPU cap 3 ≈ cap 2. A cap > 2 currently triggers a CUDA OOM on the next prefill (WORKPLAN A4).
+- **Adaptive tier** (Strata's `--adapt-swaps` / `--adapt-min-gain`: background swaps of hot non-resident experts for cold
+  residents, copies on their own stream, residency on landing): OPT-IN (L-166; `BESPOKE_ADAPT`). Keeps hits up when the
+  CPU serves many misses; neutral alone. **Pitfall:** the copies must wait for the main stream's queued work (it may
+  still read the victim's slot) and every slot-moving path must settle in-flight copies first.
+- **Admission of staged experts only:** CONFIG (L-092, `BESPOKE_ADMIT_STAGED=1`): H2D admissions on the main stream
+  cost ~3.8 %; the adaptive tier is the off-critical-path way to admit CPU-served experts.
