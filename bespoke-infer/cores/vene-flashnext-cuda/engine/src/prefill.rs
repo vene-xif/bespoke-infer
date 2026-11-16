@@ -1103,6 +1103,14 @@ impl<'a> Engine<'a> {
         // then crosses PCIe once per prompt.
         let mut pass: usize = std::env::var("BESPOKE_PF_PASS").ok().and_then(|v| v.parse().ok()).unwrap_or(16384);
         let _ = margin;
+        // C1 (2026-11-16): prompts ending past BESPOKE_PF_DEEP (131,072) prefill in BESPOKE_PF_PASS_DEEP-token passes
+        // (default 8,192): free VRAM drifts down over deep 16k passes (the stream-ordered pool's reservation grows with
+        // the depth-sized temporaries) and the 200k prompt's pass at 147,456 ran out of memory; with 8k passes the
+        // 200k prompt prefills (2,042 tok/s) and decodes. Pass length doesn't change the result (L-064).
+        let deep: usize = std::env::var("BESPOKE_PF_DEEP").ok().and_then(|v| v.parse().ok()).unwrap_or(131072);
+        if self.pos + tokens.len() > deep {
+            pass = pass.min(std::env::var("BESPOKE_PF_PASS_DEEP").ok().and_then(|v| v.parse().ok()).unwrap_or(8192));
+        }
         // A requested pass size (BESPOKE_PF_PASS) is fitted to VRAM and borrows like the default; BESPOKE_PF_PASS_FORCE=1
         // takes it as is.
         if pass > 0 && std::env::var("BESPOKE_PF_PASS_FORCE").is_err() {
