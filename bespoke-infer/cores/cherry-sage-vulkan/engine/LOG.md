@@ -594,3 +594,25 @@ Revised goal: not llama.cpp parity - the engine is already past it at matched
 bytes. The target is the long-context collapse: 1049 -> 158 t/s from 7k to 43k
 tokens. L-020 phase plan unchanged: rocprof timeline for the unexplained 31 s,
 then p_attn prefetch/CH=128, GEMM retile, decode, layer-major, paged KV, sparse.
+L-020 addendum 3  corrected llama.cpp baseline - proper expert offload
+
+The earlier 254-259 t/s numbers were an improper run: default -ngl 99 on an 18 GB
+model lets RADV bounce buffers into GTT silently (no nogttspill) and no explicit
+expert offload. Re-measured with RADV_PERFTEST=nogttspill and --n-cpu-moe N
+swept, fresh unique-prefix prompts through llama-server (llama-bench lacks
+these flags; prefix caching invalidated by unique nonces):
+
+  ncmoe 4 : pp 357.0 t/s, tg 17.3 t/s   (rest overflows; per-buffer OOM fallback)
+  ncmoe 8 : pp 542.8 / 535.4 t/s, tg 54.6 t/s   <- best
+  ncmoe 12: pp 434.7 t/s, tg 42.7 t/s
+  ncmoe 8 + --moe-cache-mib 12288: pp 272.3 t/s warm, tg 37.2 t/s
+          (cache is 2x WORSE than plain ncmoe here; one config tested)
+
+Corrected apples-to-apples at ~18-19 GB, long prompts:
+  llama.cpp proper:  pp ~540 t/s, tg 54.6 t/s
+  our engine:        pp 366 t/s at 21.5k, decode 55.0 t/s
+  -> llama.cpp 1.5x ahead on long prefill; decode a tie. The 4x-ahead claim
+  built on the improper run is retracted. We are ~2x ahead at short ctx (1049
+  vs 540). The moe-cache does not outperform plain ncmoe on this box in the
+  config tested - user expected it to; worth one retry with different sizes
+  and --moe-cache-cpu-share before concluding.
