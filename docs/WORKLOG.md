@@ -1943,3 +1943,27 @@ Entry template:
   wait), our tier's per-post phases (BESPOKE_CPU_STATS / BESPOKE_POOL_STATS: busy / late per worker) — is it compute- or
   memory-bound, and why slower than its pool; then the ~40 µs per non-staged layer (route + uplan + cpu_post ~21 µs
   before our experts start vs Strata's route_multi + doorbell ~10 µs).
+
+## 2026-11-16 23:40 · CPU tier: 6th participant rejected; per-expert CPU kernels head to head (gap found)
+
+**Pool A/B** (sim/pool6.out, served, seeds 11/22/33, arms written into the config copy): 6 participants (Strata's
+host-drains layout, pins 1|0,2,4,6,8,10) are no better at dec8k and 5-10 % worse at dec32k (12.4-13.0 vs 11.1-12.2 ms/t).
+CPU tier off: dec8k 11.0-12.5 vs base 10.9-12.0 → the tier is worth ~0.6 ms/t. Participant count is not the gap.
+
+**Per-expert CPU cost, identical shape** (IQ3_XXS gate/up 2560→640, IQ4_NL down, 2.18 MB/expert streamed from DRAM;
+ours `cpu_gguf_bench`, Strata `build/kq_cpu_bench --pairs iq3_xxs/iq4_nl`, built with `.venv/bin/ninja kq_cpu_bench`):
+
+| rows per expert | ours 1 thread (core 2) | Strata 1 thread | ours 5 threads, µs/expert | Strata 5 threads, µs/expert |
+|---|---|---|---|---|
+| 1 | 345 µs | 316 µs | 87.3 | 73.6 (368/5) |
+| 2 | 440 µs | 355 µs | 103.1 | 78.6 |
+| 3 | 521 µs | 427 µs | 122.1 | 94.4 |
+
+Ours is 9-24 % slower per core and 19-31 % slower at 5 threads. The multi-row gap (+85-95 µs per core) is the largest:
+Strata's iq256 multi-token kernel (native_gu_rows_impl, nt ≥ 2) amortizes the weight decode across tokens better than our
+`dot_n`. Caveat: Strata's bench gives each thread whole experts (throughput), ours splits each post across the pool
+(latency, includes the phase barrier and x quantization) — the 1-thread rows are the clean comparison.
+
+**Resume here:** read Strata `src/kernels/cpu/native_expert.cpp` (native_gu_rows_impl L371, native_down_rows_impl
+L517), `iq_avx2.cpp`, `iq_avx2_rows.inl` against ours `crates/cpu/src/gguf.rs` (forward / dot_n / unpack_sb); port
+the multi-token decode, then the single-token path; re-run both benches (commands above, under the gpu.lock).
