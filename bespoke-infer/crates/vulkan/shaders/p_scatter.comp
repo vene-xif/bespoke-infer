@@ -1,0 +1,27 @@
+#version 460
+#include "common.glsl"
+layout(local_size_x = 64) in;
+struct Scatter { int t; int sl; float w; int pad; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Scatters { Scatter s[]; };
+layout(push_constant) uniform P { I32 ids; F32 ws; I32 offsets; Scatters scatter; int n; int k; int t_n; } pc;
+void main() {
+    if (VW != 0) return;
+    int lane = int(LANE);
+    int tok = int(gl_WorkGroupID.x);
+    if (tok >= pc.t_n) return;
+    int base = tok * (pc.k + 1);
+    for (int sl = lane; sl < pc.k; sl += 64) {
+        int e = pc.ids.v[base + sl];
+        if (e < 0 || e >= pc.n) continue;
+        int slot = atomicAdd(pc.offsets.v[e], 1);
+        pc.scatter.s[slot].t = tok;
+        pc.scatter.s[slot].sl = sl;
+        pc.scatter.s[slot].w = pc.ws.v[base + sl];
+    }
+    if (lane == 0) {
+        int slot = atomicAdd(pc.offsets.v[pc.n], 1);
+        pc.scatter.s[slot].t = tok;
+        pc.scatter.s[slot].sl = pc.k;
+        pc.scatter.s[slot].w = pc.ws.v[base + pc.k];
+    }
+}
