@@ -239,7 +239,8 @@ reaches the layer.
 
 - [~] C1 **Show-stopper:** OOM after a ~200k-token prefill (S6, 2026-11-16: reproduced and diagnosed — the prefill
       pool reserve omitted the KV staging copy and the QSA scores (fixed); remaining: free VRAM drifts down over the
-      passes and the pass size is fitted once per prompt → a depth-aware per-pass fit; decode after 200k works) (archive D.9, L-127; was gpu-spec-eval, KV streaming on).
+      passes and the pass size is fitted once per prompt → interim: 8k passes past 128k (200k prefills 2,044 tok/s and
+      decodes, 2026-11-16); open: the root cause, to get 16k passes back at depth) (archive D.9, L-127; was gpu-spec-eval, KV streaming on).
       Reproduce on the GGUF bundle at 200k, fix.
 - [ ] C2 Depth matrix (M1) both engines; find the steps that scale worse than Strata's (attention / QSA indexer and
       select, KV streaming, staging at depth).

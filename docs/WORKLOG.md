@@ -1812,3 +1812,16 @@ Entry template:
 - Next: C1 (depth-aware pass size), then the decode plan re-ordered by S5: staging (+3.8 ms/round) → experts / A7
   (+1.4) → A6 routing (+0.6) → A5 dense (+0.6..1.3) → draft head (+0.3); prefill: HC (B7 / B3), host idle (B1 / B2),
   dense (B4 incl. dense_gemm2_bf).
+
+## C1 · 200k show-stopper (interim fix) · 2026-11-16
+- Done: three prefill changes (branch `wip/vene-plan`): the prefill expert-pool reserve counts the KV-streaming staging
+  copy and the QSA block scores (both grow with depth); prompts ending past 131,072 (BESPOKE_PF_DEEP) prefill in
+  8,192-token passes (BESPOKE_PF_PASS_DEEP; output-identical, L-064).
+- Measured: the 200k point (204,642 prompt tokens) through the serving path, defaults: prefill 2,044 tok/s (Strata
+  2,418, −15 %), decode 14.36 ms/token (Strata ~12.0), peak 24.3 GB; verify / draft graph captures at 204k fine.
+  With 16k passes it still fails (VRAM log): free VRAM at pass start drifts 2.48 → 2.13 GB and at pass end 1.39 →
+  0.56 GB over the deep passes (the KV is grown once to the prompt's end before the first pass, so it is not the KV
+  doubling); most likely the stream-ordered pool keeping larger depth-sized temporaries reserved. Margin at the end of
+  the 8k-pass prefill: ~340 MiB free.
+- Next (C1 proper, open): measure the pool's reserved vs used per pass (BESPOKE_PF_MEM) and trim / size per pass, so
+  deep prompts keep 16k passes (fewer expert re-streams; Strata 2,418 tok/s at 200k).
