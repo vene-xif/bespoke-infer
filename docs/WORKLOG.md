@@ -1680,3 +1680,16 @@ Entry template:
   the encode borrows through `release_chunks`. Every rope site in our engine takes the cell index as the angle
   position — M-RoPE needs angle and cell separated (masks / QSA stay on cells).
 - Next: owner continues the planning discussion (HANDOFF §6); D4 waits for parity + 10 %.
+
+## BF16 packing research (owner discussion, no engine change) · 2026-11-16
+- Done: measured the size / speed ladder of lossless BF16 packing on the vision tower (444M values) and a 128M-value
+  n-gram table sample; read the related work (ZipServ, Unweight, DFloat11, tile-aligned rANS, NeuralZip, ZipNN,
+  DietGPU, ECF8, ENEC). Written up as docs/quant-study/05-bf16-lossless-packing.md, KB entry in kb/quantization.md,
+  scripts bespoke-infer/tools/bf16_{exp,why,schemes,pages,tensor}.py.
+- Measured: floor 65.8 % (n-gram) / 66.4 % (tower); pk12 75.5 / 75.7 %; PFOR-3 (3-bit + 4-bit escapes) 70.3 / 69.9 %;
+  Huffman in 64-row fixed pages 67.4 % (n-gram), per-tensor tables 70.0 % (tower); Huffman tiles + index ~67.1 %
+  (tower). Huffman is within 0.03-0.04 bits of the exponent entropy. Reproduce: commands in the doc, §9.
+- Learned: the gap to the floor is the price of fixed-size units, not coding inefficiency; fix the size per page /
+  tile instead of per row. Conditioning on mantissa, column, neighbour, or ANS instead of Huffman: ≤ 0.05 bits each.
+  ZipServ (ASPLOS '26) is our R3 rung, fused into a tensor-core GEMM, 1.31× over cuBLAS in decode on an RTX 4090.
+- Next: nothing scheduled; the owner decides whether any rung goes on the plan.

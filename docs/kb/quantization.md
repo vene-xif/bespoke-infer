@@ -30,3 +30,16 @@
 ## Current choice (owner, 2026-11-16)
 - VENE runs the **unsloth UD-IQ3_XXS GGUF** for the foreseeable future (21-case KL 0.131 vs EXL3 3.18's 0.166 and
   Strata's GSQ IQ3_S 0.184 at the same size, archive Phase G). No quant work on the current plan.
+
+## Lossless BF16 packing (exponent redundancy) — the size / speed ladder
+- **Mechanism:** sign and mantissa are incompressible (1.0 + 6.97 bits); the exponent carries ~2.6 bits given the
+  group's scale, because below the bulk every exponent step holds half the values of the one above (smooth density
+  near zero). Floor ≈ 66 % of BF16; Huffman reaches it within 0.04 bits, so the real cost is random access.
+- **Ladder (n-gram / vision tower):** hcpk13 5-bit groups of 32, no exceptions (HC: 82.8 %) · **pk12** 4-bit rows of
+  160 (75.5 / 75.7 %, CONFIG for the n-gram table) · PFOR-3 3-bit + escapes (70.3 / 69.9–71.8 %) · Huffman in 64-row
+  fixed pages (67.4 / 70.0 %) · Huffman tiles + offset index (— / ~67.1 %) · floor (65.8 / 66.4 %).
+- **When it pays:** bytes-bound storage or streams (disk size, page cache, PCIe / DRAM-bound weight streams). Not on
+  latency / L2-bound kernels (L-115) or IOPS-bound random disk reads (L-160).
+- **Dead ends:** mantissa | exponent, column or neighbour conditioning, ANS over Huffman (≤ 0.05 bits each).
+- **Pointers:** quant-study/05-bf16-lossless-packing.md (all numbers, formats, reproduce commands); pk12
+  `crates/model/src/ngram_pack.rs`; tools `bespoke-infer/tools/bf16_*.py`.
