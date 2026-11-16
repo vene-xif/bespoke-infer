@@ -1,4 +1,13 @@
 #version 460
+// MoE router. Grid (T,1): workgroup tok handles token tok's logits row (stride n+1; decode is T=1).
+// One 32-lane cluster does the work (64: a full GCN wave), no barriers: softmax over n <= 256 logits
+// (n/32 per lane), top-k by repeated subgroup argmax (ties to the lower index), renormalized weights.
+// wdesc != 0 (decode) also writes the per-token EXL3 descriptor batches from the per-layer templates
+// tmpl[(e * 3 + proj)] (proj 0 gate, 1 up, 2 down; e == n is the shared expert):
+//   gu[j] = gate_j (y row j), gu[k+1+j] = up_j (row k+1+j), gu[k] / gu[2k+1] = shared gate / up;
+//   dn[j] = down_j (x row j, y row j), dn[k] = shared down.
+// wts is k+1 per token: slot k carries sigmoid(logits[n]), the shared-expert gate, so a caller that
+// reads wts back does not need a second readback for the gate.
 #include "common.glsl"
 layout(local_size_x = 64) in;
 layout(push_constant) uniform P { F32 logits; Descs tmpl; Descs gu; Descs dn; F32 wts; I32 idx; int n; int k; int wdesc; } pc;
@@ -24,6 +33,7 @@ void main() {
     int my_e = -1;
     float my_w = 0.0, tot = 0.0;
     for (int jj = 0; jj < pc.k; ++jj) {
+        // lane-local best (lowest index on ties: i ascending, element index i * 32 + lane)
         float bv = -2.0;
         int bi = 1 << 30;
         for (int i = 0; i < 8; ++i)
@@ -52,10 +62,6 @@ void main() {
         if (lane < k) {
             pc.wts.v[tok * (k + 1) + lane] = my_w / tot;
             pc.idx.v[tok * (k + 1) + lane] = my_e;
-            if (pc.wdesc == 0) {
-                I32 cnt = I32(pc.dn);
-                atomicAdd(cnt.v[my_e], 1);
-            }
         } else {
             pc.wts.v[tok * (k + 1) + k] = sigm(pc.logits.v[tok * st + pc.n]);
         }
