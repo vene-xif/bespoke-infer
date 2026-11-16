@@ -46,9 +46,6 @@ struct Pipes {
     p_attn: Pipe,
     p_attn_qt: Pipe,
     p_combine: Pipe,
-    p_scatter: Pipe,
-    p_build: Pipe,
-    p_prefix_sum: Pipe,
     embed: Pipe,
     copy: Pipe,
 }
@@ -238,9 +235,6 @@ struct PrefillBufs {
     down: Slice,
     rows: Slice,
     wts: Slice,
-    scatter: Slice,
-    bcounts: Slice,
-    counts: Slice,
     maps: Slice,
     works: Slice,
 }
@@ -354,9 +348,6 @@ impl<'a> SageEngine<'a> {
             p_attn: p("p_attn", "p_attn", 64)?,
             p_attn_qt: p("p_attn_qt", "p_attn_qt", 68)?,
             p_combine: p("p_combine", "p_combine", 48)?,
-            p_scatter: p("p_scatter", "p_scatter", 64)?,
-            p_build: p("p_build", "p_build", 64)?,
-            p_prefix_sum: p("p_prefix_sum", "p_prefix_sum", 64)?,
             embed: p("embed", "embed", 32)?,
             copy: p("copy", "copy", 24)?,
         };
@@ -1430,9 +1421,6 @@ impl<'a> SageEngine<'a> {
             down: f(d, slots * hid)?,
             rows: f(d, slots)?,
             wts: f(d, slots)?,
-            counts: f(d, c.num_experts + 1)?,
-            scatter: d.alloc(v, u * (k + 1) * 16)?,
-            bcounts: f(d, c.num_experts + 1)?,
             maps: d.alloc(v, 64 * u.max(64) * 16)?,
             works: d.alloc(v, (3 * slots / 8 + 4 * (c.num_experts + 1) + 16 * u / 32 + 64) * 16)?,
         };
@@ -1626,6 +1614,11 @@ impl<'a> SageEngine<'a> {
         let fl = |x: &Slice, i: usize| x.addr + (i * 4) as u64;
         let n_layers = self.layers.len();
         let t_emb = t_start.elapsed().as_secs_f64();
+        // Granular per-layer timing (BESPOKE_GRANULAR=1). Accumulated per chunk and printed at chunk end.
+        let mut t_first_fence = 0.0f64;
+        let mut t_host_between = 0.0f64;
+        let mut t_moe_fence = 0.0f64;
+        let mut t_mixer = 0.0f64;
         for l in 0..=n_layers {
             let t_l = std::time::Instant::now();
             self.rec.begin(&self.vk)?;
@@ -1663,6 +1656,7 @@ impl<'a> SageEngine<'a> {
                 (0..n.div_ceil(mr)).map(|i| [desc, (row0 + i * mr) as i32, (n - i * mr).min(mr) as i32, 0]).collect()
             };
             // ---- MoE of layer l-1 (routing from the previous submission's router logits)
+            let mut _th_opt: Option<std::time::Instant> = None;
             if l > 0 {
                 let lp = l - 1;
                 let (tmpl, post_norm) = (self.layers[lp].tmpl.addr, self.layers[lp].post_norm.addr);
@@ -1671,19 +1665,20 @@ impl<'a> SageEngine<'a> {
                 // writes idx and wts per token. The host only groups rows by expert, exactly as before, so the
                 // MoE GEMM descriptors are unchanged. This replaces a 44 MB per-layer readback - 1.77 GB per
                 // 43k-token pass, ~145 s at the measured 12.4 GB/s GTT rate - with 3.1 MB per layer.
-                pf.counts.write(0, &vec![0i32; ne + 1]);
                 self.rec.dispatch(&self.vk, &self.pipes.route, &Push::new()
-                    .ptr(pf.rlog.addr).ptr(tmpl).ptr(self.gu_desc.addr).ptr(pf.counts.addr)
+                    .ptr(pf.rlog.addr).ptr(tmpl).ptr(self.gu_desc.addr).ptr(self.dn_desc.addr)
                     .ptr(pf.wts.addr).ptr(pf.rows.addr).i(ne as i32).i(k as i32).i(0), (t_n as u32, 1, 1));
                 // Submit before the readback: Slice::read does not flush the recorder, and route.comp was just
                 // recorded into the current command buffer. Without this the host reads the buffer's previous
                 // contents - all zeros on the first pass - and routes every token to no expert at all.
+                let _tff = std::time::Instant::now();
                 self.rec.run(&self.vk)?;
+                t_first_fence += _tff.elapsed().as_secs_f64();
                 // Reopen: Rec::run ends the command buffer and Rec::begin owns the reset, so the rest of this
                 // layer's kernels (the MoE of layer lp) must record into a fresh buffer or the next Rec::run
                 // calls vkEndCommandBuffer on an already-ended one and the driver faults.
                 self.rec.begin(&self.vk)?;
-                let _th = std::time::Instant::now();
+                _th_opt = Some(std::time::Instant::now());
                 let ids: Vec<i32> = pf.rows.read(0, t_n * (k + 1));
                 let ws: Vec<f32> = pf.wts.read(0, t_n * (k + 1));
                 if std::env::var("BESPOKE_DBG_ROUTE").is_ok() && lp == 0 {
@@ -1780,6 +1775,7 @@ impl<'a> SageEngine<'a> {
                     self.copy_rows(pf.h.addr, self.hout.addr, t_n * hid);
                 }
             } else {
+                let _tm = std::time::Instant::now();
                 // ---- mixer of layer l
                 let in_norm = self.layers[l].in_norm.addr;
                 let ident = |nd: usize| -> Vec<[i32; 4]> { (0..nd).flat_map(|j| (0..t_n).map(move |t| [j as i32, t as i32, (j * u + t) as i32, 0])).collect() };
@@ -1851,6 +1847,7 @@ impl<'a> SageEngine<'a> {
                         rec.dispatch(v, &pp.p_rot_out, &Push::new().ptr(o.desc).ptr(m1).ptr(pf.yraw.addr).ptr(pf.h.addr).i(hid as i32).i(hid as i32).i(1), ((hid / 128) as u32, n1 as u32, 1));
                     }
                 }
+                t_mixer += _tm.elapsed().as_secs_f64();
                 // Router logits for the host (next submission routes them).
                 let (router_w, post_norm) = (self.layers[l].router_w.addr, self.layers[l].post_norm.addr);
                 self.rec.dispatch(
@@ -1860,7 +1857,7 @@ impl<'a> SageEngine<'a> {
                     ((ne + 1).div_ceil(8) as u32, t_n as u32, 1),
                 );
             }
-            // (granular timing removed)
+            if let Some(th) = _th_opt { t_host_between += th.elapsed().as_secs_f64(); }
             ensure!(maps.len() * 16 <= pf.maps.bytes && works.len() * 16 <= pf.works.bytes, "prefill map arena too small");
             let mb: Vec<i32> = maps.iter().flatten().copied().collect();
             pf.maps.write(0, &mb);
@@ -1869,10 +1866,14 @@ impl<'a> SageEngine<'a> {
             t_rec += t_l.elapsed().as_secs_f64();
             let t_r = std::time::Instant::now();
             self.rec.run(&self.vk)?;
+            t_moe_fence += t_r.elapsed().as_secs_f64();
             t_run += t_r.elapsed().as_secs_f64();
         }
         if tm {
             eprintln!("[prefill {t_n}] embed {:.1} ms, host record/route {:.1} ms, GPU wait {:.1} ms", t_emb * 1e3, t_rec * 1e3, t_run * 1e3);
+        }
+        if std::env::var("BESPOKE_GRANULAR").is_ok() {
+            eprintln!("[granular {t_n}] first_fence={:.1}ms host_between={:.1}ms moe_fence={:.1}ms mixer={:.1}ms total={:.1}ms", t_first_fence*1e3, t_host_between*1e3, t_moe_fence*1e3, t_mixer*1e3, (t_first_fence+t_host_between+t_moe_fence+t_mixer)*1e3);
         }
         Ok(())
     }
