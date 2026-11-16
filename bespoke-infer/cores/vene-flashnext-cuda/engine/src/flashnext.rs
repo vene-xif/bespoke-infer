@@ -2619,31 +2619,33 @@ impl<'a> Engine<'a> {
             for an in names {
                 let bn = an.replace(".in_proj_a.weight", ".in_proj_b.weight");
                 let (Some(da), Some(db)) = (dense.get(&an), dense.get(&bn)) else { continue };
-                if da.wtype != 0 || db.wtype != 0 || da.shape != db.shape || da.shape.len() != 2 {
+                if !matches!(da.wtype, 0 | 1) || db.wtype != da.wtype || da.shape != db.shape || da.shape.len() != 2 {
                     continue;
                 }
                 let (out, inp) = (da.shape[0], da.shape[1]);
                 let mut m = s.alloc_zeros::<u16>(2 * out * inp)?;
                 s.memcpy_dtod(&da.data, &mut m.slice_mut(0..out * inp))?;
                 s.memcpy_dtod(&db.data, &mut m.slice_mut(out * inp..2 * out * inp))?;
-                dense.insert(an.replace(".in_proj_a.weight", ".in_proj_ab.weight"), Dense { data: m, wtype: 0, shape: vec![2 * out, inp] });
+                let wtype = da.wtype;
+                dense.insert(an.replace(".in_proj_a.weight", ".in_proj_ab.weight"), Dense { data: m, wtype, shape: vec![2 * out, inp] });
             }
         }
-        // D.S.W10 M3: the router and the shared-expert gate of each MoE layer concatenated (512 + 1 rows, f16) for one
+        // D.S.W10 M3: the router and the shared-expert gate of each MoE layer concatenated (512 + 1 rows, f16 / bf16) for one
         // verify GEMV; prefill and single-row decode keep the separate tensors. BESPOKE_ROUTER_SG=0: off.
         if std::env::var("BESPOKE_ROUTER_SG").as_deref() != Ok("0") {
             let names: Vec<String> = dense.keys().filter(|n| n.ends_with(".mlp.gate.weight")).cloned().collect();
             for gn in names {
                 let sn = gn.replace(".mlp.gate.weight", ".mlp.shared_expert_gate.weight");
                 let (Some(dg), Some(dsg)) = (dense.get(&gn), dense.get(&sn)) else { continue };
-                if dg.wtype != 0 || dsg.wtype != 0 || dg.shape.len() != 2 || dsg.shape.len() != 2 || dg.shape[1] != dsg.shape[1] {
+                if !matches!(dg.wtype, 0 | 1) || dsg.wtype != dg.wtype || dg.shape.len() != 2 || dsg.shape.len() != 2 || dg.shape[1] != dsg.shape[1] {
                     continue;
                 }
                 let (o1, o2, inp) = (dg.shape[0], dsg.shape[0], dg.shape[1]);
                 let mut m = s.alloc_zeros::<u16>((o1 + o2) * inp)?;
                 s.memcpy_dtod(&dg.data, &mut m.slice_mut(0..o1 * inp))?;
                 s.memcpy_dtod(&dsg.data, &mut m.slice_mut(o1 * inp..(o1 + o2) * inp))?;
-                dense.insert(gn.replace(".mlp.gate.weight", ".mlp.gate_sg.weight"), Dense { data: m, wtype: 0, shape: vec![o1 + o2, inp] });
+                let wtype = dg.wtype;
+                dense.insert(gn.replace(".mlp.gate.weight", ".mlp.gate_sg.weight"), Dense { data: m, wtype, shape: vec![o1 + o2, inp] });
             }
         }
         if packed.0 + packed.3 > 0 {

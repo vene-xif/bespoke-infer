@@ -372,11 +372,19 @@ fn load_into(g: &Gguf, cfg: &Config, s: &Arc<CudaStream>, wtype_of: &dyn Fn(&str
     // Dense tensor from floats (bf16, shape as the HF tensor).
     // Strict bf16-exactness (a mapping check) unless the file quantizes the small matrices (unsloth: Q8_0 HC / PLE).
     let lossy_ok = !matches!(g.info(&format!("blk.{}.hc_attn_up.weight", layers[0].0))?.ty, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16);
+    // WORKPLAN Q2 (owner: the router is never rounded): every float tensor whose values are bf16-exact (after the norm
+    // shift: llama.cpp stores Qwen norms as 1 + w) is stored as bf16, bit-exact — the router, shared-expert gate, GDN
+    // in_proj_a / b, conv1d, dt_bias / A_log, all norm vectors. Measured 2026-11-16: all of the file's F32 tensors are.
+    // Exceptions keep the checkpoint's dtype: the hyper-connection tensors (Q3) and tensors the file itself quantizes
+    // (PLE key / value Q8_0). A non-exact value elsewhere is a mapping bug and fails the load.
+    // BESPOKE_EXACT_FLOATS=0: the old storage (the checkpoint's dtype, f16 rounding) for A/B.
+    let exact_on = std::env::var("BESPOKE_EXACT_FLOATS").as_deref() != Ok("0");
     let mut dense_f = |out: &mut GgLoad, hf: &str, v: Vec<f32>, shape: Vec<usize>, shift: f32| -> Result<()> {
         let v: Vec<f32> = v.iter().map(|x| x - shift).collect();
-        let wt = wtype_of(hf).unwrap_or(1);
+        let keep = hf.contains("hyper_connection") || hf.ends_with(".ple.key_proj.weight") || hf.ends_with(".ple.value_proj.weight");
+        let wt = if exact_on && !keep { 1 } else { wtype_of(hf).unwrap_or(1) };
         // Values from a quantized GGUF tensor needn't be bf16-exact: round (lossy) in that case.
-        let w = if wt == 0 { v.iter().map(|&x| f16::from_f32(x).to_bits()).collect() } else { to_bf16(hf, &v, lossy_ok)? };
+        let w = if wt == 0 { v.iter().map(|&x| f16::from_f32(x).to_bits()).collect() } else { to_bf16(hf, &v, lossy_ok && (keep || !exact_on))? };
         ensure!(w.len() == shape.iter().product::<usize>(), "{hf}: {} values for shape {shape:?}", w.len());
         out.dense.insert(hf.to_owned(), Dense { data: s.clone_htod(&w)?, wtype: wt, shape });
         out.covers.insert(hf.to_owned());

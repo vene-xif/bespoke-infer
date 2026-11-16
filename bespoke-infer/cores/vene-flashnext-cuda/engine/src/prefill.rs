@@ -17,6 +17,8 @@ pub struct PrefillKernels {
     dense: CudaFunction,
     dense_f32: CudaFunction,
     dense2: CudaFunction,
+    /// dense_gemm2 on bf16 weights (wtype 1, WORKPLAN Q2: router / gates exactly as stored).
+    dense2_bf: CudaFunction,
     gdn2: CudaFunction,
     gdn_prep: CudaFunction,
     gdn_seq3: CudaFunction,
@@ -158,6 +160,7 @@ impl PrefillKernels {
             dense: f("dense_gemm")?,
             dense_f32: f("dense_gemm_f32")?,
             dense2: f("dense_gemm2")?,
+            dense2_bf: f("dense_gemm2_bf")?,
             gdn2: f("gdn_seq2")?,
             gdn_prep: f("gdn_prep")?,
             gdn_seq3: f("gdn_seq3")?,
@@ -542,7 +545,7 @@ impl<'a> Engine<'a> {
         // Packed weights (wtype 5, W0c / W0d) decoded to an f16 scratch for the GEMMs (same values).
         let wd = if w0.wtype == 5 { Some(self.w5_f16(w0)?) } else { None };
         let w = wd.as_ref().unwrap_or(w0);
-        ensure!(matches!(w.wtype, 0 | 2 | 3), "{name}: prefill dense GEMM expects f16 or int8 weights");
+        ensure!(matches!(w.wtype, 0..=3), "{name}: prefill dense GEMM expects f16, bf16 or int8 weights");
         let (out, inp) = (w.shape[0], w.shape.iter().skip(1).product::<usize>());
         let mut y = tmp::<f32>(&s, t * out)?;
         let (ti, oi, ii) = (t as i32, out as i32, inp as i32);
@@ -574,7 +577,7 @@ impl<'a> Engine<'a> {
         }
         // v2 (coalesced weights, split-K, deterministic reduce) unless BESPOKE_PF_DENSE=v1 / f32.
         let mode = std::env::var("BESPOKE_PF_DENSE").unwrap_or_default();
-        if (mode != "v1" && mode != "f32") || w.wtype >= 2 {
+        if (mode != "v1" && mode != "f32") || w.wtype >= 1 {
             // The split depends on the weight shape only (blocks counted at 1,024 rows, the prefill micro-batch), so a row's
             // result doesn't depend on the pass length (cuda LOG L-064; the last micro-batch used to split differently).
             let blocks = out.div_ceil(64) * 16;
@@ -588,6 +591,11 @@ impl<'a> Engine<'a> {
             let ks = ksplit as i32;
             let dst = if direct { &mut y } else { &mut part };
             match (&pk.dense3, w.wtype) {
+                (_, 1) => {
+                    let mut b = s.launch_builder(&pk.dense2_bf);
+                    b.arg(&w.data).arg(x).arg(dst).arg(&ti).arg(&oi).arg(&ii).arg(&ks).arg(&w.wtype);
+                    unsafe { b.launch(g3(out.div_ceil(64), t.div_ceil(64), ksplit, 128, 0))? };
+                }
                 (Some(d3), 0 | 3) if inp % 32 == 0 || w.wtype == 0 => {
                     let mut b = s.launch_builder(d3);
                     b.arg(&w.data).arg(x).arg(dst).arg(&ti).arg(&oi).arg(&ii).arg(&ks).arg(&w.wtype);
