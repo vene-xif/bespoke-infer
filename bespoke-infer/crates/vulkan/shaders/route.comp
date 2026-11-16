@@ -52,6 +52,11 @@ void main() {
         if (lane < k) {
             pc.wts.v[tok * (k + 1) + lane] = my_w / tot;
             pc.idx.v[tok * (k + 1) + lane] = my_e;
+            // Count per expert. During prefill (wdesc==0), dn slot is reused as counts buffer.
+            if (pc.wdesc == 0) {
+                I32 cnt = I32(pc.dn);
+                atomicAdd(cnt.v[my_e], 1);
+            }
         } else {
             pc.wts.v[tok * (k + 1) + k] = sigm(pc.logits.v[tok * st + pc.n]);
         }
