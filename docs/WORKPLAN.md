@@ -34,9 +34,43 @@ every finished step (see HANDOFF §3).
       have. Gates: tools/serve_matrix.py (all 32 checks, on the GGUF bundle), a Pi session, unit tests in constrain.rs,
       no measurable speed cost (spec rows masked as today).
 
+- [ ] Q2 **Router and the other float tensors exactly as in the file — never rounded** (owner, 2026-11-16: the router
+      must never be quantized in any way). Verified 2026-11-16 (`bespoke-infer/tools/gguf_float_check.py`): the GGUF
+      stores the router (`ffn_gate_inp`, 48 × 512 × 2560), the shared-expert gate, GDN `ssm_alpha` / `ssm_beta` (our
+      in_proj_a / b), HC inject and the conv1d weights as F32 holding **100 % BF16-exact** values; `gguf.rs`
+      `dense_f` stores them as **F16** (the EXL3 checkpoint's dtype) **without an exactness check** — 0.030 % of router
+      values change (the smallest flush toward zero), in_proj_a / b 0.09 / 0.04 %. The norm vectors (hc_norm, q / k
+      norms, indexer norms) are genuine F32 (only 7–67 % BF16-exact) and are rounded to F16 / BF16 too. The MTP
+      layer's router comes from the EXL3 checkpoint, already F16.
+      Change: (1) store BF16-exact tensors as BF16 (exact, same size) and genuine-F32 vectors as F32 (KBs);
+      `dense_f` refuses a lossy conversion of these names; (2) the MTP layer's router / gates from an exact source
+      (the BF16 checkpoint or the MTP GGUF), not the EXL3 F16; (3) every reader accepts BF16: decode GEMVs already do
+      (`ldw`); the merged router + shared-gate GEMV (D.S.W10 M3, requires wtype 0) and the merged in_proj_ab
+      (D.S.W11 G2) must accept wtype 1; the prefill dense GEMM accepts only F16 / int8 (`dense_rows_w` ensure) and
+      needs a BF16 path (the 3090 runs BF16 MMA at full rate with f32 accumulation) or an f32 path for these narrow
+      matrices; (4) the activation side: ours multiplies f32 activations, Strata (copying the reference) rounds the
+      activation to BF16 (`moe_route`: "the fp16 activation here … flips a selection") — A/B f32 vs BF16 activation.
+      Gates: routing agreement (top-10 sets per token) with a reference router computed in f64 from the file's
+      weights on the 21 cases; 21-case decode KL and 4-case prefill KL not worse (expected: equal or better); speed
+      within noise. Do before the S pass (it changes the baseline).
+- [ ] Q3 **HC matrices from the file's own Q8_0 bytes** (no dequantize-and-round at load). Verified 2026-11-16: the
+      GGUF stores the four HC projections per layer (and output_hc) as Q8_0 (~0.64 GB); `gguf.rs` dequantizes them
+      and stores **16-bit dense copies (~1.26 GB of VRAM, all read every forward)**, and the F16 rounding changes
+      76–79 % of the values (relative error ≤ 4.9e-4) — we do not run the file's weights. Q8_0's numbers (int8 × one
+      F16 scale per 32) are exactly our wtype 3 (int8 rows + F16 scale per 32, L-014 / L-034: load_w8, the fused HC
+      kernels, dense_gemm3 read it) — so: load the Q8_0 blocks as wtype 3 byte-for-byte (re-laid out, no rounding).
+      Check every HC reader added since (L-148 hc_norm16_rows / dense_gemm3h / hc_upmix2r, the verify and MTP
+      paths) handles wtype 3, or extend it. Note: L-034's KL loss came from quantizing the *original* F16 HC to int8;
+      here the file is already Q8_0, so this removes a rounding instead of adding one. Strata on NVIDIA reads a BF16
+      dequantized copy by default; its `STRATA_HC_Q8` (the file's Q8_0) is default-on only on gfx12 / gfx1151
+      (decode +2.5–10 %). Expected: ~−630 MB VRAM (~300 more expert-cache slots), HC reads halved.
+      Gates: 21-case decode KL and 4-case prefill KL not worse beyond noise; decode / prefill matched benchmarks;
+      VRAM and slot count recorded. Do before the S pass.
+
 ## Execution order (owner, 2026-11-16)
 
-1. Q1 grammar-constrained `tool_choice: auto` (above).
+1. Q1 grammar-constrained `tool_choice: auto` (above), then Q2 (exact router / float tensors) and Q3 (HC from
+   the file's Q8_0) — both change the baseline, so they precede the S pass.
 2. **Current-state pass S** (owner: one pass — section S below): the A0 step map, the depth sweeps (M1 / C2), the
    drafter's matched-text test (A1.1) and the 200k reproduction (C1). Then the **decode plan:** A1 drafter (A1.1 matched-text test, then A1.2 / A1.3 as the result says) →
    A5 dense Q6_K GEMVs (Strata's MMVQ in-engine, launches) → A6 routing. Details in track A below.

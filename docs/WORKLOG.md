@@ -1708,3 +1708,15 @@ Entry template:
   "BF16-exact" must be tested by round trip (FP16 subnormals); pf3z decodes faster than a raw copy on the 3090.
 - Next: nothing scheduled; candidates for the owner — hufpg for the n-gram table (78 → ~69 GB on disk), pf3z for any
   BF16 weights we stream on the GPU (vision tower V8 in WORKPLAN D4).
+
+## Float tensors of the GGUF bundle (owner question, no engine change) · 2026-11-16
+- Done: inventoried the GGUF bundle (tools/gguf_inventory.py), checked BF16-exactness of its F32 tensors
+  (tools/gguf_f32_bf16exact.py) and what our load path does to them (tools/gguf_float_check.py); read Strata's router
+  and HC handling. Planned as WORKPLAN Q2 (exact router / float tensors) and Q3 (HC from the file's Q8_0).
+- Measured: 99 % of the 50 GiB is quantized; floats 0.33 GiB. Router / shared gate / ssm_alpha / ssm_beta / HC inject
+  / conv1d: F32 holding 100 % BF16-exact values; our F16 storage changes 0.030 % (router), 0.09 / 0.04 % (in_proj_a /
+  b). HC: Q8_0 in the file, stored by us as 16-bit dense (~1.26 GB VRAM), F16 rounding changes 76–79 % of values.
+  Expert blocks' order-0 entropy: IQ3_XXS 97.6 %, IQ2_S 97.5 %, IQ4_NL ~95 % of their bits — lossless coding not worth it.
+- Learned: Strata stores the router BF16 (exact) and multiplies a BF16-rounded activation (as the reference does);
+  its HC Q8_0 read is default-on only on two AMD targets.
+- Next: Q2 / Q3 after Q1, before the S pass.
