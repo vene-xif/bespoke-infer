@@ -683,7 +683,7 @@ template <int T> __device__ __forceinline__ void gq_tab_load(unsigned long long*
         for (int i = threadIdx.x; i < 128; i += blockDim.x) sg[i] = G_KSIGNS_IQ2XS[i];
     }
 }
-template <int T> __device__ __forceinline__ void wunit32m(const unsigned char* __restrict__ row, int sb, int* w, float& s0, float& s1,
+template <int T, bool G = false> __device__ __forceinline__ void wunit32m(const unsigned char* __restrict__ row, int sb, int* w, float& s0, float& s1,
                                                           const unsigned long long* tab)
 {
     if constexpr (T == GT_IQ2_S)
@@ -707,8 +707,10 @@ template <int T> __device__ __forceinline__ void wunit32m(const unsigned char* _
     }
     else if constexpr (T == GT_IQ3_XXS)
     {
-        const unsigned* grid = (const unsigned*) tab;
-        const unsigned char* ks = (const unsigned char*) (tab + 128);
+        // G: the codebook and sign tables read through L1 from global memory (Strata's default for IQ3 in its grouped
+        // expert kernels: staging them per block was 3-13 % slower on a 3090 Ti)
+        const unsigned* grid = G ? G_IQ3XXS_GRID : (const unsigned*) tab;
+        const unsigned char* ks = G ? G_KSIGNS_IQ2XS : (const unsigned char*) (tab + 128);
         const unsigned char* b = row + (sb >> 3) * 98;
         const int ib32 = sb & 7;
         const unsigned aux = ld32(b + 2 + 64 + 4 * ib32);
@@ -1076,7 +1078,7 @@ template <int T, int MQ> __device__ void gq_moe_dn_t(const int* __restrict__ hq,
 // = 32 row groups of 16 lanes = 32 consecutive hidden columns of one unique expert: exactly one 32-value quantization
 // block of each of its rows q, so the block quantizes h itself (gq_quant's arithmetic) and writes hq [q][N/4] /
 // hd [q][N/32] for the down kernel — no f32 h round trip, no separate quantize launch per phase.
-template <int T, int MQ> __device__ void gq_moe_guq_body(const int* __restrict__ xq, const float* __restrict__ xd, const int* __restrict__ uq,
+template <int T, int MQ, bool G = false> __device__ void gq_moe_guq_body(const int* __restrict__ xq, const float* __restrict__ xd, const int* __restrict__ uq,
                                                          const int* __restrict__ un, const unsigned long long* __restrict__ addr, int nr,
                                                          long gate_bytes, long row_bytes, int K, int N, int* __restrict__ hq,
                                                          float* __restrict__ hd, const int* __restrict__ rec_u, int phase)
@@ -1088,8 +1090,11 @@ template <int T, int MQ> __device__ void gq_moe_guq_body(const int* __restrict__
     if (phase != 2 && ((rec_u[u] >= 0) != (phase == 1))) return;
     __shared__ unsigned long long tab[GqTab<T>::words];
     __shared__ float sh[MQ][32];
-    gq_tab_load<T>(tab);
-    __syncthreads();
+    if constexpr (!G)
+    {
+        gq_tab_load<T>(tab);
+        __syncthreads();
+    }
     const int g = threadIdx.x / L, sl = threadIdx.x % L;
     const int n = blockIdx.x * 32 + g;
     const unsigned char* base = (const unsigned char*) addr[u];
@@ -1106,8 +1111,8 @@ template <int T, int MQ> __device__ void gq_moe_guq_body(const int* __restrict__
         const int sb = sl + it * L;
         int wg[8], wu[8];
         float g0, g1, u0, u1;
-        wunit32m<T>(grow, sb, wg, g0, g1, tab);
-        wunit32m<T>(urow, sb, wu, u0, u1, tab);
+        wunit32m<T, G>(grow, sb, wg, g0, g1, tab);
+        wunit32m<T, G>(urow, sb, wu, u0, u1, tab);
 #pragma unroll
         for (int j = 0; j < MQ; ++j)
         {
@@ -1159,6 +1164,14 @@ template <int T, int MQ> __device__ void gq_moe_guq_body(const int* __restrict__
     GQ_GUQ_KERNEL3(NAME, T, 1) GQ_GUQ_KERNEL3(NAME, T, 2) GQ_GUQ_KERNEL3(NAME, T, 4) GQ_GUQ_KERNEL3(NAME, T, 8)
 GQ_GUQ_KERNELS(iq2_s, GT_IQ2_S)
 GQ_GUQ_KERNELS(iq3_xxs, GT_IQ3_XXS)
+// IQ3_XXS gate / up with the tables in global memory (BESPOKE_GQ_IQ3_GLOBAL=1), plain and register-capped
+#define GQ_GUQ_KERNEL_G(MQ, LB, SFX)                                                                                                \
+    extern "C" __global__ void __launch_bounds__(512, LB) gq_moe_guq_iq3_xxs_##MQ##SFX(const int* xq, const float* xd, const int* uq, \
+                                                const int* un, const unsigned long long* addr, int nr, long gate_bytes,         \
+                                                long row_bytes, int K, int N, int* hq, float* hd, const int* rec_u, int phase)  \
+    { gq_moe_guq_body<GT_IQ3_XXS, MQ, true>(xq, xd, uq, un, addr, nr, gate_bytes, row_bytes, K, N, hq, hd, rec_u, phase); }
+GQ_GUQ_KERNEL_G(1, 1, _g) GQ_GUQ_KERNEL_G(2, 1, _g) GQ_GUQ_KERNEL_G(4, 1, _g) GQ_GUQ_KERNEL_G(8, 1, _g)
+GQ_GUQ_KERNEL_G(1, 3, _lb3_g) GQ_GUQ_KERNEL_G(2, 3, _lb3_g)
 GQ_GUQ_KERNELS(iq4_xs, GT_IQ4_XS)
 GQ_GUQ_KERNELS(iq4_nl, GT_IQ4_NL)
 GQ_GUQ_KERNELS(q2_0, GT_Q2_0)

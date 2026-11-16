@@ -268,7 +268,8 @@ impl GgKernels {
                     // only the 1- / 2-row variants: capped at 3 blocks per SM the 4- / 8-row ones spill (216-680 bytes)
                     // (default on: deterministic bench +0.6 %, 3 reps; BESPOKE_GQ_LB3=0: off)
                     let lb3 = if mq <= 2 && std::env::var("BESPOKE_GQ_LB3").as_deref() != Ok("0") { "_lb3" } else { "" };
-                    k.gq_guq.insert((t, mq), m.load_function(&format!("gq_moe_guq_{}_{mq}{lb3}", suffix(t)?))?);
+                    let g = if t == GgmlType::IQ3_XXS && std::env::var("BESPOKE_GQ_IQ3_GLOBAL").as_deref() == Ok("1") { "_g" } else { "" };
+                    k.gq_guq.insert((t, mq), m.load_function(&format!("gq_moe_guq_{}_{mq}{lb3}{g}", suffix(t)?))?);
                 }
             }
         }
