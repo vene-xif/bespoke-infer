@@ -3,6 +3,8 @@
 #   ENGINE=bespoke|strata  SEED= (default 11)  MODE=greedy (temperature 0, S4)  POINTS= (default 32k,64k,128k,200k)
 #   TAG= (output dir name)  W= repo checkout / worktree whose binaries and configs run (default the canonical one)
 #   CFG= Strata wrapper config (default parity/wrap/strata-ud3xxs.json) or the Bespoke shell config (default the GGUF bundle)
+#   NSYS=node|graph + CAPTURE=pf128k,dec128k,...: the engine runs under `nsys launch` (cuda-graph-trace NSYS) and those
+#   points are captured (S5 step maps; Strata allows one capture per launch), exported to sqlite next to points.json
 # Run under the GPU lock: flock /mnt/barbara/bespoke/gpu.lock bespoke-infer/tools/depth.sh. One engine at a time.
 # Output: /mnt/barbara/bespoke/sim/depth/$TAG/{points.json, points.log, smi.csv, engine.log, summary.txt}.
 set -u
@@ -15,8 +17,16 @@ if [ -n "$(pgrep -x vene-flashnext-)" ] || [ -n "$(pgrep -x bespoke-shell)" ] ||
 [ -f /mnt/barbara/bespoke/sim/depth-inputs.json ] || /mnt/barbara/bespoke/venv-tools/bin/python $T/depth_inputs.py /mnt/barbara/bespoke/sim/depth-inputs.json
 nvidia-smi --query-gpu=timestamp,memory.used,clocks.sm,power.draw,clocks_throttle_reasons.active --format=csv,noheader -l 1 > $O/smi.csv &
 SMI=$!
+NS="/usr/local/bin/nsys launch --session-new=$ENGINE --trace=cuda,nvtx,osrt --cuda-graph-trace=${NSYS:-node} --wait=all"
+if [ -n "${NSYS:-}" ]; then export PROF_SESSION=$ENGINE PROF_CAPTURE=${CAPTURE:-}; fi
 if [ "$ENGINE" = strata ]; then
-  systemd-run --user --unit=ab-prof --collect /bin/sh -c "cd /mnt/chonker/projects/strata && exec .venv/bin/python serve/server.py --engine strata --config ${CFG:-/mnt/barbara/bespoke/parity/wrap/strata-ud3xxs.json} --port 8647" >/dev/null
+  SC=${CFG:-/mnt/barbara/bespoke/parity/wrap/strata-ud3xxs.json}
+  if [ -n "${NSYS:-}" ]; then
+    printf '#!/bin/sh\nexec %s /mnt/chonker/projects/strata/engine/strata "$@"\n' "$NS" > $O/strata-nsys.sh; chmod +x $O/strata-nsys.sh
+    python3 -c "import json,sys; c=json.load(open(sys.argv[1])); c['exe']=sys.argv[2]; json.dump(c,open(sys.argv[3],'w'),indent=1)" $SC $O/strata-nsys.sh $O/strata.json
+    SC=$O/strata.json
+  fi
+  systemd-run --user --unit=ab-prof --collect /bin/sh -c "cd /mnt/chonker/projects/strata && exec .venv/bin/python serve/server.py --engine strata --config $SC --port 8647" >/dev/null
   URL=http://127.0.0.1:8647
   for i in $(seq 240); do curl -fsS -m 4 $URL/v1/models >/dev/null 2>&1 && break; sleep 5; done
 else
@@ -25,6 +35,10 @@ else
   rm -rf $O/pc; mkdir -p $O/pc
   sed -e "s#\"../../target/release/#\"$W/target/release/#" -e "s#^BESPOKE_PCACHE_DIR = .*#BESPOKE_PCACHE_DIR = \"$O/pc\"#" \
       ${CFG:-$W/bespoke-infer/configs/shell-vene-gguf.toml} > $O/shell.toml
+  if [ -n "${NSYS:-}" ]; then
+    NSA=$(echo "$NS" | sed 's/ /", "/g')
+    sed -i "s#\"$W/target/release/vene-flashnext-cuda\"#\"$NSA\", \"$W/target/release/vene-flashnext-cuda\"#" $O/shell.toml
+  fi
   $W/target/release/bespoke-shell $O/shell.toml > $O/shell.log 2>&1 &
   SP=$!
   URL=http://127.0.0.1:8095
@@ -39,6 +53,7 @@ else
 fi
 for i in $(seq 120); do [ -z "$(pgrep -x vene-flashnext-)" ] && [ "$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits)" -lt 1000 ] && break; sleep 2; done
 kill $SMI
+for f in $O/*.nsys-rep; do [ -f "$f" ] && nsys export -t sqlite -f true -o ${f%.nsys-rep}.sqlite $f > /dev/null 2>&1; done
 python3 - "$O" > $O/summary.txt <<'PY'
 import json, sys, datetime
 o = sys.argv[1]; p = json.load(open(f"{o}/points.json"))
