@@ -1872,8 +1872,11 @@ impl<'a> Engine<'a> {
         } else {
             0
         };
+        // The QSA block scores of an attention micro-batch (ub rows × context / ratio floats) grow with depth too (~200 MB
+        // at 200k; the 200k prompt's last pass ran out of memory there once the staging copy was counted).
+        let qsa_scores = if p0 + t > c.indexer_budget { ub.min(t) * (p0 + t) / c.indexer_compress_ratio.max(1) * 4 } else { 0 };
         let reserve: usize = std::env::var("BESPOKE_PF_POOL_RESERVE_MIB").ok().and_then(|v| v.parse::<usize>().ok()).map(|m| m << 20)
-            .unwrap_or((320 << 20) + t * 64 * 1024 + kv_stage);
+            .unwrap_or((320 << 20) + t * 64 * 1024 + kv_stage + qsa_scores);
         // The pool is a plain synchronous allocation outside the stream-ordered memory pool (cuda LOG L-057): from the
         // stream-ordered pool, right after the elastic slots' stream-ordered free, part of it was not mapped when the
         // copy stream's pool copies reached it (Xid 31, copy-engine PDE fault). Both streams are drained and the
