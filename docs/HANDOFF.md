@@ -128,7 +128,10 @@ B5 → rest of A / B / C → D after parity + 10 %), the concrete decode plan (A
 plan (B1-B8, from a code comparison with Strata), the S pass (inputs, tooling, depth sweep 32k-200k, drafter on
 identical text, step maps, 200k OOM reproduction), and the post-parity track D (per-layer KV autoquant + KVarN, vision
 with two designs). Last open thread: the owner asked about Strata's image generation (answered: serve/images.py,
-sd-cli + Qwen-Image-2.1-Turbo, a side feature) and added the HyperQwen-style second vision design (D4).
+sd-cli + Qwen-Image-2.1-Turbo, a side feature) and added the HyperQwen-style second vision design (D4). Then (same day, later session) the vision design was researched
+and written as WORKPLAN "D4 · Vision plan" (V0-V9): HyperQwen's tower offload read from source, all model / Strata /
+engine facts verified; one merged design (own streamed BF16 tower, encode in borrowed VRAM, nothing held between
+images). Still after parity + 10 %.
 
 Key facts from the session: L-136 already showed draft statistics are text-dependent and Q8_0 MTP weights changed
 nothing — prove a drafter gap on identical text (S4 / A1.1) before porting Strata's MTP; Strata parks its MTP experts

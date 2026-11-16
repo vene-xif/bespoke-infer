@@ -1665,3 +1665,18 @@ Entry template:
   parity + 10 % (D1 per-layer KV autoquant, D2 KVarN, D4 vision with Strata's on-demand design and a HyperQwen-style
   RAM-resident tower). Merged the cherry agent's branch (834b56b). Docs pass (b1690c5).
 - Next: the owner wants to continue the discussion before any execution (HANDOFF §6).
+
+## D4 · vision plan (planning with the owner, no execution) · 2026-11-16
+- Done: read HyperQwen's vision offload (PR #36 patch + vLLM 0.33.0 `offloader/uva.py`): pinned host weights, each
+  module copied on the compute stream for its own forward, no prefetch — the +37 ms is the whole copy serialized; its
+  ~300 MB peak is mostly activations. Verified the tower, M-RoPE, image tokens, preprocessor and Strata's GENI /
+  mrope path from the checkpoint config, the mmproj header, Strata's source and our engine; wrote WORKPLAN "D4 ·
+  Vision plan" (V0-V9: own BF16 tower, streamed with a copy stream, encode in borrowed VRAM — B5's MTP room first —
+  nothing held between images, hash cache, M-RoPE table, image spans in cache keys, API, pk12 opt-in, Strata baseline).
+- Measured: mmproj (Strata-data) 865.5 MiB BF16, blocks 29.1 MiB each, merger 63 MiB; pk12-style lossless 75.7 %
+  (exponent entropy 2.63 bits). Reproduce: `python3 bespoke-infer/tools/bf16_exp.py
+  /mnt/chonker/projects/Strata-data/mmproj/mmproj-Qwen3.8-Flash-Next-BF16.gguf 160` (needs numpy).
+- Learned: our MTP experts are not pinned in the GGUF bundle, so the "MTP room" exists only with A1.3 / B5; until then
+  the encode borrows through `release_chunks`. Every rope site in our engine takes the cell index as the angle
+  position — M-RoPE needs angle and cell separated (masks / QSA stay on cells).
+- Next: owner continues the planning discussion (HANDOFF §6); D4 waits for parity + 10 %.
