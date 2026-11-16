@@ -520,3 +520,23 @@ across chunk boundaries and a larger chunk (CH=128) for barrier amortisation. Al
 strategic: 262k dense attention is ~1.4 PFLOP/pass, so even a 4x faster p_attn
 cannot reach 4,000 tok/s there - the in-tree sparse path plus paged KV is how that
 gap closes, and the GPU routing work made it measurable for the first time.
+L-019 addendum  coopmat verdict double-checked; custom-RADV memory resolved
+
+Follow-up to L-019 after questioning whether the unsupported-opcode finding was a
+toolchain mistake on our side. Three checks: (1) the f32 coopMatMulAdd shape
+assembles but SIGSEGVs inside libvulkan_radeon.so on dispatch (dmesg, cores in the
+driver, no amdgpu fault ring) - so even the f32 lowering is broken, not just the
+f16 wmma opcode; (2) a Mesa developer on the Phoronix cooperative-matrix thread
+states plainly that only RDNA3 has the WMMA hardware the RADV path lowers to, and
+RDNA2 is excluded - v_mfma on RDNA2 is reachable only through ROCm/HIP, which
+RADV does not use; (3) the custom RADV from the July llama.cpp sessions was built
+into /usr/local here, never worked, and was removed on 2026-07-16 per session
+history; no build or ICD of it survives, and the active driver is stock Mesa
+26.0.8 - the same driver llama.cpp Vulkan uses. The vulkaninfo advertisement of
+the extension on this card is a driver bug in its own right: it exposes a feature
+whose shaders cannot be assembled.
+
+Conclusion stands, now on external as well as our own evidence: the tensor path is
+closed on RDNA2 + RADV. Attention ceiling on this stack is the packed-FMA path
+(49.8 TFLOP/s measured). Remaining levers: K prefetch across chunk boundaries,
+CH=128 barrier amortisation, then the in-tree sparse path for long context.

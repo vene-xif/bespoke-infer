@@ -15,12 +15,11 @@ void main() {
     coopmat<float32_t, gl_ScopeWorkgroup, 16, 16, gl_MatrixUseB> b32;
     coopMatLoad(a32, pc.scratch.v, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
     coopMatLoad(b32, pc.scratch.v, 256, 16, gl_CooperativeMatrixLayoutRowMajor);
-    coopmat<float16_t, gl_ScopeWorkgroup, 16, 16, gl_MatrixUseA> a = coopmat<float16_t, gl_ScopeWorkgroup, 16, 16, gl_MatrixUseA>(a32);
-    coopmat<float16_t, gl_ScopeWorkgroup, 16, 16, gl_MatrixUseB> b = coopmat<float16_t, gl_ScopeWorkgroup, 16, 16, gl_MatrixUseB>(b32);
     coopmat<float32_t, gl_ScopeWorkgroup, 16, 16, gl_MatrixUseAccumulator> c;
     c = coopmat<float32_t, gl_ScopeWorkgroup, 16, 16, gl_MatrixUseAccumulator>(float32_t(0.0));
+    // f32 x f32 -> f32: on gfx10.3 this should lower to the native v_mfma_f32_16x16x4_f32 matrix op.
     for (int k = 0; k < pc.iters; ++k) {
-        c = coopMatMulAdd(a, b, c);
+        c = coopMatMulAdd(a32, b32, c);
     }
     coopMatStore(c, pc.out_.v, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
 }
