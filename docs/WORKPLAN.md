@@ -375,7 +375,16 @@ writes ~180 GB on the NVMe that serves the n-gram reads — quiet window only, a
       (sim/pfab.sh) and decode fingerprints identical; fresh-prompt prefill (sim/fng.sh, interleaved ×2) no slower;
       disk size recorded. Delete the pk12 table only after the gates pass.
 
+## Future: quantization track (owner, 2026-11-16 — after enough inference-time improvements; not before)
+
+The owner's direction: Bespoke **will** move on to quantization once enough inference-time work is in. Lead idea:
+**UD's bit allocation with a better coder** — keep unsloth UD-IQ3_XXS's per-tensor allocation (the reason it beats our
+EXL3 3.18 on KL), replace the coder with EXL3-style trellis (fixed rate, fast GPU decode; −36 % weight error vs
+IQ3_XXS at ~3 bpw) or fixed-group entropy-coded uniform (−15..−21 %). Idea, lineage and first experiments:
+`docs/quant-study/08-ud-allocation-better-coder.md`; EXL3 quantizer internals: `docs/quant-study/09`.
+
 ## Parked (not on this plan)
 
-- Web UI (owner: after the core work). Harness (out of scope). Cherry (other agent). Quant kit / quant choice.
+- Web UI (owner: after the core work). Harness (out of scope). Cherry (other agent). Quant kit / quant choice (until the
+  quantization track above starts).
 - Archived ideas not carried over (EXL3-era branch work, K.8 / K.9 stretch items): see the archive if needed.
