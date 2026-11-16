@@ -380,7 +380,10 @@ writes ~180 GB on the NVMe that serves the n-gram reads — quiet window only, a
 The owner's direction: Bespoke **will** move on to quantization once enough inference-time work is in. Lead idea:
 **UD's bit allocation with a better coder** — keep unsloth UD-IQ3_XXS's per-tensor allocation (the reason it beats our
 EXL3 3.18 on KL), replace the coder with EXL3-style trellis (fixed rate, fast GPU decode; −36 % weight error vs
-IQ3_XXS at ~3 bpw) or fixed-group entropy-coded uniform (−15..−21 %). Idea, lineage and first experiments:
+IQ3_XXS at ~3 bpw) or fixed-group entropy-coded uniform (−15..−21 %). Two paths (owner, 2026-11-16): **GGUF** —
+flip-refinement of the bundle in place (MACaQ-R's method; same formats, no engine change), lossless embedding / n-gram
+table; **EXL3** — UD's allocation as a recipe, a post-LDLQ coordinate-descent pass over tiles, the vector trellis.
+Idea, lineage and first experiments:
 `docs/quant-study/08-ud-allocation-better-coder.md`; EXL3 quantizer internals: `docs/quant-study/09`.
 
 ## Parked (not on this plan)

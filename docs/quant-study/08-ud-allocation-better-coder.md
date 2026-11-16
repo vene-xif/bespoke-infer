@@ -125,14 +125,40 @@ vector-trellis test.
 
 ## First experiments (when the track starts)
 
-1. **Allocation readout:** the exact per-tensor formats / bpw of UD-IQ3_XXS (tools/gguf_inventory.py does it).
-2. **EXL3 at UD's allocation:** quantize the experts with the EXL3 pipeline at per-tensor bitrates matching UD (down
-   ~4.5, gate / up ~2.5–3.1, dense ~6.5 / 8.5); 21-case KL vs UD-IQ3_XXS at equal size. Needs the EXL3 quantizer
-   understood in detail (quant-study 09) and its calibration (Hessians) on our corpus.
-3. **Allocation search:** KL sensitivity per tensor kind and layer (bits where KL per byte is highest), then re-allocate
-   at constant size.
-4. **Entropy-coded variant** only where trellis does not apply (CPU-tier encodings, storage / transfer formats).
-5. Engine: the expert path must read the chosen coder (EXL3 kernels exist from the EXL3 era; mixed per-tensor rates
-   need checking).
+Two paths, decided by the owner 2026-11-16; both end at the 21-case decode KL and 4-case prefill KL vs the current
+bundle at equal size.
+
+**GGUF path** (the bundle's own formats; no engine change unless noted)
+
+- G1. **Allocation readout:** the exact per-tensor formats / bpw of UD-IQ3_XXS (`tools/gguf_inventory.py`).
+- G2. **Flip-refinement of the bundle in place (MACaQ-R method, owner 2026-11-16):** Hessian-aware coordinate
+  descent over single codes (adjacent level / sign / grid point; IQ3_XXS parity-coupled sign pairs), block scales and
+  formats unchanged — the engine reads the result as is. Covers IQ3_XXS, IQ4_NL, IQ4_XS, Q6_K via MACaQ's codec
+  library (Apache-2.0; wire its IQ refiners or port them, with attribution); **IQ2_S needs a refiner of our own**
+  (MACaQ has IQ2_XXS / IQ2_XS only), and the type-42 tensors of layers 8 / 10 / 13 too. Inputs: per-layer Hessians
+  from calibration (BF16 checkpoint + a teacher for the activations; MACaQ used unsloth's UD-IQ4_XS as teacher for
+  Flash Next), our calibration corpus; WORKPLAN Q2 / Q3 (router / HC exact) first. Measure per tensor: Hessian
+  objective before / after; per model: KL.
+- G3. **Lossless parts** of the GGUF (embedding, n-gram table) per "Lossless parts of a quant" above.
+
+**EXL3 path** (our own trellis quants)
+
+- E1. **EXL3 at UD's allocation:** quantize with the EXL3 pipeline at per-tensor bitrates matching UD (recipe file:
+  down ~4.5, gate / up ~2.5–3.1, dense ~6 / 8) — 21-case KL vs UD-IQ3_XXS at equal size. Needs quant-study 09's
+  pipeline and calibration (Hessians) on our corpus.
+- E2. **Post-LDLQ pass over tiles (owner 2026-11-16):** after LDLQ, iterate block coordinate descent over the 16 × 16
+  tiles — re-run each tile's Viterbi against its target corrected by the **final** errors of all other tiles in the
+  Hessian metric (LDLQ feeds back only the errors of rows already quantized, in one direction), keep a tile's new
+  path only when `tr(E H Eᵀ)` drops; then refit the scales as EXL3 does. Offline first: our own Viterbi on real
+  regularized tiles + Hessians of a few tensors — proxy error per sweep, then encode time per sweep (each sweep
+  costs about one more trellis encode of the tensor).
+- E3. **Vector trellis** (above): offline codebook test (scalar mul1 vs 2-weight hash vs 2-weight LUT at 2 / 2.5 /
+  3 bpw), then a GPU GEMV prototype, then an AVX-VNNI CPU kernel.
+- E4. **Allocation search:** KL sensitivity per tensor kind and layer (EXL3's sc_measure / sc_optimize method,
+  untested on MoE upstream), then re-allocate at constant size.
+- E5. Engine: the expert path reads the chosen coder (EXL3 kernels exist from the EXL3 era; mixed per-tensor rates,
+  half-integer K and any new codebook need checking); SIMD-friendly trellis layout transcoded at load.
+
+**Either path:** entropy-coded uniform only where neither applies (CPU-tier encodings, storage / transfer formats).
 
 Pointers: quant-study 06 / 07, tools `ecsq_test.py`, `ecsq_test2.py`, `bespoke exl3 dump`.
