@@ -42,6 +42,12 @@ engine) by ≥ 20 % on every workload W1–W5 at equal or better KL**, with qual
   (`--kv int8 --max-context 262144`). Working quant 3.18 bpw; 3.68 is the measured sweet spot (Q.4 decides).
 - A secondary agent session may share this working copy: stage only your own paths (`git add <files>`), never
   `git add bespoke-infer`; check `pgrep -x vene-flashnext-` before any GPU run.
+- **Copy Strata's whole mechanism, not one knob of it (owner, 2026-11-16).** A Strata setting with the same name in our
+  engine is not Strata's method: its parts depend on each other (the miss split relies on its cache adaptation and its
+  draft policy). Before calling a Strata method slower for us, port what it rests on. Ours may differ or be better —
+  but theirs demonstrably works, so "theirs is slower here" is a sign we copied it wrong.
+- GPU lock: every GPU run on VENE (benches, engines, nsys, CUDA builds) under `flock /mnt/barbara/bespoke/gpu.lock` —
+  other sessions run on VENE too.
 
 ## 4. Machines, repo, build, run
 
@@ -95,69 +101,81 @@ engine) by ≥ 20 % on every workload W1–W5 at equal or better KL**, with qual
   apps there: always check for a running bespoke process first and never start a second one** (one start of a second
   copy got the owner's Claude app OOM-killed on 2026-11-08). VENE and cherry work don't conflict.
 
-## 5. Where things stand (numbers, 2026-11-15 evening, GGUF bundle `configs/shell-vene-gguf.toml`)
+## 5. Where things stand (numbers, 2026-11-16, GGUF bundle `configs/shell-vene-gguf.toml`)
 
-- Main model: unsloth UD-IQ3_XXS GGUF in our core (Phase G). Bundle: CPU tier cap 2 on 5 pinned workers, MTP, KV q8
-  (stored; streamed, 32k cells resident), n-gram table pk12 (**lossless only — owner**; IQ4_NL +0.0092 and Q8_0 +0.0034
-  21-case KL both rejected).
+- Main model: unsloth UD-IQ3_XXS GGUF in our core (Phase G). Bundle: CPU tier cap 2 on 5 pinned workers (2,4,6,8,10),
+  MTP, KV q8 (stored; streamed, 32k cells resident), n-gram table pk12 (**lossless; on disk** — only a ≤500 MiB hot set
+  in memory, BESPOKE_NG_HOT_MIB, L-161).
 - **Matched vs Strata (same quant, seeds, points; sim/ds.sh + sim/sds.sh, sim/pfs.sh):** decode ~12.2 ms/token (~82 t/s)
-  vs Strata 10.65 (~94); pf8k ~2,380-2,440 vs 2,520; pf32k ~2,450-2,520 vs 2,817; turn512 ~620-650 vs ~676 (NB Strata's
-  turn512 prefills ~1,030 tokens, ours ~520 — not like for like).
+  vs Strata 10.65 (~94), **~13 % behind**; pf8k ~2,350-2,440 vs 2,520; pf32k ~2,480-2,560 vs 2,817; turn512 ~620-650
+  vs ~676 (Strata's turn512 prefills ~1,030 tokens, ours ~520 — not like for like). Not at parity on either.
 - Prefill KL (4 cases, sim/pfab.sh) 0.149291 (f16 KV path) / 0.151767 with the q8 store's int8 attention (L-154).
   21-case decode KL (no CPU tier) 0.1334.
+- Served runs swing ±5 % (machine shared with the owner's desktop and other sessions; load average ~9 at times):
+  interleave A/Bs, ≥ 2-3 reps, discard the first run after a build.
 
 ## 6. What I'm doing right now, and why
 
-**G.S4 (owner 2026-11-15): parity, then stable +10 %, on prefill AND decode. Method (owner, firm): profile both engines
-step by step; wherever ours is slower, read Strata's source and port its method — never report a gap without having
-checked how Strata does it.** Step maps: decode `tools/catprof.py` (cuda L-156), prefill `tools/catpf.py` (L-158).
+**G.S4 (owner): parity, then stable +10 %, prefill AND decode, by copying Strata's methods (read its source first).**
+**Current focus (owner 2026-11-16): the decode gap's two Strata mechanisms we never ported — reach parity there:**
 
-At or ahead of Strata: prefill attention (int8 on the q8 records, L-154), prefill experts, decode attention (Strata's
-kernel, L-157), decode HC, GDN in decode, CPU wait. Behind: decode PCIe staging (+4.5 ms per round: we stage ~2× the
-experts; Strata pipelines row groups so one group's PCIe / CPU wait overlaps the other's compute, plans the CPU / PCIe
-split on the host, fetches the PCIe share in one flat fast copy), decode dense GEMVs (+2.3 ms in-engine; equal in
-isolation), prefill n-gram waits, dense GEMM (+620 ms; Strata = cuBLAS cutlass 256x128_32x3 at ~100 TF, ours ~82 TF
-in-engine), HC +200, GDN +170, routing +100, pass-start pool mapping ~+130 ms.
+1. **Expert cache adaptation.** Strata re-ranks its VRAM expert cache every step by decayed usage and swaps in the
+   background (parity config: `--adapt-every 1 --adapt-swaps 160 --adapt-decay 0.97`; ~30 swaps per window), whoever
+   computed the expert. Ours admits only experts staged over PCIe, so CPU-served experts never get cached: giving the
+   CPU Strata's share (L-165, BESPOKE_PCIE_FRAC=0.35) dropped hits 17.3 → 16.0 per layer and the CPU drowned
+   (4.8 experts / layer vs Strata's 2.3). Our earlier "background promotions" rejection was never checked against
+   Strata's adaptation — it does not stand.
+2. **Draft policy.** We verify ~1.9 drafts per round (~2.9 rows; 25 % of rounds at 5 rows) vs Strata ~1.5 (~2.5 rows)
+   with nominally the same `--spec 4 --spec-min-p 0.70`. Our draft-stop rule is our own, never compared with Strata's
+   loop (src/core/mtp.cpp, src/program/generate.cpp). More rows → more distinct experts → more misses → ~2× PCIe staging.
 
-Facts that matter: the 3090 is power-capped (280 W, ~1.2 GHz under tensor GEMMs); served A/Bs drift ±2-5 % and the
-first run after a build is slow (cold n-gram table) — interleave and discard it; node-level nsys traces inflate graph
-launches (L-151); Strata's verify profiler stamps only its first row group.
+Then Strata's miss split (floor(M · pcie_frac) to PCIe, the rest to the CPU, uncapped; src/core/expert_source.cpp)
+makes sense on top. Known per-round decode map (L-156): staging 7.53 vs 3.05 ms, dense GEMVs 9.15 vs 6.85 (kernels equal
+in isolation), attention 2.23 → fixed (L-157), experts 6.80 vs 6.03, routing 0.89 vs 0.25, HC ours faster.
+
+Corrections on record: Strata does NOT pipeline row groups in the parity config (`--spec-split` is opt-in, G = 1; L-163).
+Our CPU tier now uses Strata's dealt pool split and gathered IQ3_XXS decode (L-163: ~98 µs per expert in-engine at cap 3,
+was ~170).
+
+Facts that matter: the 3090 is power-capped (280 W); node-level nsys traces inflate graph launches (L-151); Strata's
+verify profiler stamps only its first row group.
 
 ## 7. Concrete next plans (in order)
 
-1. N-gram: **owner — no part of the table in RAM** (preload removed, no hot store, no Q8; cuda L-160). The NV2 drive is
-   at its random-read limit (~200k/s), which our gather reaches; only overlap is left. Fresh-prompt bench: sim/fng.sh.
-   Exception the owner allowed: a ≤500 MiB hot set (BESPOKE_NG_HOT_MIB, ngram-hot.bin, cuda L-161): −2 % on fresh prompts.
-2. Dense GEMM: hg7 is in (cuda L-164: 6 / 7 shapes ahead of cuBLAS isolated, served within noise; bench method: 3 s
-   warm-up + round-robin median under `flock /mnt/barbara/bespoke/gpu.lock`). Before: hg5 (cuda L-162: beats cuBLAS on wide N, trails at N = 1024); next the narrow-N case and f16
-   producers. (Old note: benchmark hg5 (session scratchpad `hg5.h` / `hgcb2.h`, /tmp/ggcu on VENE; CUTLASS reference headers in
-   the syvai-vllm venv's flashinfer package) vs gg_hgemm4 and cuBLAS — done.)
-3. Decode: port Strata's verify orchestration (src/core/verify.cpp around the experts layer: flags A / B / CPU, groups,
-   fetch_blobs; src/program/generate.cpp pcie_frac).
-4. Smaller prefill gaps (HC, GDN prep, routing host time, pass-start mapping, per-chunk host gaps).
+1. Decode: Strata's expert-cache adaptation (read its adapter: decayed usage, swap budget per step, background copies;
+   then ours — may be better, e.g. admitting CPU-served experts too).
+2. Decode: Strata's draft-stop / depth rule (exact semantics of --spec-min-p and how many drafts it proposes).
+3. Re-test the miss split (cap / BESPOKE_PCIE_FRAC) on top of 1-2; then the dense GEMV in-engine gap and routing.
+4. Prefill: served effect of hg7 (L-164); smaller gaps (HC, GDN prep, routing host time, pass-start mapping, host gaps);
+   n-gram: table on disk, NV2 at its IOPS limit — only overlap left (fresh-prompt bench sim/fng.sh).
 5. Re-measure both engines; then +10 %. Later: GGUF prefill pass-length dependence (L-152), D.8 / D.9, G.7.
 
 ## 8. Open items for the owner (also in STATUS)
 
 - Quant decision (3.18 vs 3.68); cherry MVP route later (see STATUS).
-- GPU lock: every GPU run (bench, engine, nsys, builds) under `flock /mnt/barbara/bespoke/gpu.lock` — a forked session
-  (ef42a0) works on decode on VENE in parallel.
-- A second Claude session works on cherry (cherry-sage-vulkan) and commits with a broad `git add` — it has swept this
-  session's uncommitted files into its commits twice (d0a343e, b964fe0) and does not push.
+- Other sessions: a forked session did the dense GEMM work (hg5 / hg7, L-162 / L-164); session [5a6994] does read-only
+  studies (docs/strata-study, docs/quant-study). A session on cherry (cherry-sage-vulkan) commits with a broad `git add`
+  (swept files into d0a343e, b964fe0) — stage only your own paths.
+- One unexplained CUDA OOM in a served decode run on 2026-11-15 ~23:5x (not reproduced; the serving VRAM margin is thin).
 
 ## 9. Machine state right now
 
-- **VENE:** nothing of ours running; Strata inactive. A stray `crates/vulkan/shaders/p_gemm.comp` edit was stashed
-  there (`git stash list`, "stray p_gemm.comp change …"). Untracked, not ours: `bespoke-infer/configs/shell-vene-a8.toml`,
-  `docs/bw1-p1.jsonl`. Never `pkill -f` / `pgrep -f` with a pattern from your own command line.
-- Data: `/mnt/barbara/bespoke/models/flash-next-ngram-q8/` (54.4 GB, rejected Q8_0 table) can be deleted.
+- **VENE:** nothing of ours running; Strata inactive. The shared checkout /mnt/chonker/projects/bespoke is main (clean);
+  my worktree /mnt/chonker/projects/bespoke-ef42a0 (detached, own target/) is where I build — ds.sh / pfs.sh take
+  `R=<tree>`. Push refuses while the shared checkout is dirty (updateInstead); then push a side branch or
+  `git merge --ff-only` from the worktree commit inside the shared checkout. Untracked, not ours:
+  `bespoke-infer/configs/shell-vene-a8.toml`, `docs/bw1-p1.jsonl`. Never `pkill -f` / `pgrep -f` with a pattern from
+  your own command line, nor `pkill -x b6` (other sessions' benches).
+- Data: `/mnt/barbara/bespoke/models/flash-next-ngram-q8/` (54.4 GB, rejected Q8_0 table) can be deleted;
+  `/mnt/barbara/bespoke/ngstat/` = hot-set training texts + hot-ids.u32.
 - Scripts (`/mnt/barbara/bespoke/sim/`): pfs.sh (served prefill points), ds.sh (served decode, SEED=), sds.sh (Strata,
-  same protocol; CFG= wrapper config), pfab.sh (4-case prefill KL A/B + byte compare; pass BESPOKE_KV_RESIDENT=1024 to
-  exercise the q8 store), ngcold.sh (evict the n-gram table, then pfs), g1kl.sh / g1kl2.sh (21-case KL; G= unsloth dir,
-  NGD= table dir), catprof.py / catpf.py (also in bespoke-infer/tools). EXTRA="K=V" replaces bundle keys. gs.sh is the
-  old GSQ script, not the bundle.
+  same protocol; CFG= wrapper config), pfab.sh (4-case prefill KL A/B + byte compare), fng.sh + fresh.py (fresh-prompt
+  prefill, table evicted), ngcold.sh, g1kl.sh / g1kl2.sh (21-case KL), tasksab.sh / capab.sh / splitab.sh (the L-163 /
+  L-165 A/Bs), catprof.py / catpf.py (also in bespoke-infer/tools). EXTRA="K=V" replaces bundle keys. Engine stats:
+  BESPOKE_STAGE_STATS (hits / misses / staged per round), BESPOKE_CPU_STATS + BESPOKE_POOL_STATS (CPU tier per post and
+  per participant), BESPOKE_CPU_PHASES. CPU bench: `target/release/cpu_gguf_bench`.
 - nsys configs: `/mnt/barbara/bespoke/prof/gguf-nsys.toml` (graph), `gguf-nsys-node.toml` (node). Strata configs in
   `/mnt/barbara/bespoke/parity/wrap/` (strata-ud3xxs.json; strata-dtime-ud3xxs.json = decode timing + verify profile).
-- **cherry:** nothing of ours running. /tmp is a 16 GB tmpfs (other sessions' files use ~12 GB).
+- **cherry:** nothing of ours running. /tmp is a 16 GB tmpfs. Docs worktree: /home/vene/Projects/Bespoke-wt.
 
-_Last updated: 2026-11-15 evening (G.S4 L-154..L-159)._
+_Last updated: 2026-11-16 (G.S4 L-160..L-165; focus: cache adaptation + draft policy)._

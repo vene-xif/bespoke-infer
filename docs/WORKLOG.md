@@ -1633,3 +1633,9 @@ Entry template:
 ## G.S4 · hg7 dense GEMM tile family · 2026-11-16
 - Done: hg7 (cuda L-164), default 128x256x4, bit-identical; real-shape bench with thermal warm-up + round-robin median.
 - Measured: isolated, ahead of cuBLAS on 6 of 7 real shapes (516-row tail −5 %); served within noise.
+
+## G.S4 D2 · miss split A/B; owner: copy Strata's whole mechanism · 2026-11-16
+- Done: BESPOKE_PCIE_FRAC (Strata's split rule, opt-in) and a 9-run A/B (L-165): cap 3 ≈ cap 2; Strata's rule alone
+  25-40 % slower — owner: that means we copied it wrong. Its split rests on Strata's cache adaptation (CPU-served experts
+  still get cached) and its draft policy (fewer rows). HANDOFF §3 / §5-§9, STATUS, WORKPLAN (D2b / D2c / D2d) updated.
+- Next: D2b cache adaptation, D2c draft policy — parity.

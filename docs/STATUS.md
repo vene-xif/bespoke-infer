@@ -68,12 +68,12 @@ dense-weight packing exact but no decode gain → opt-in `BESPOKE_HC_PACK=1` (cu
 
 Nothing on VENE (G.S3 work between runs). cherry: nothing of ours.
 
-## Now (G.S4, owner 2026-11-15: parity then +10 % on decode and prefill; step-by-step, copying Strata's methods)
+## Now (G.S4: parity then +10 % on decode and prefill, copying Strata's methods)
 
-Matched vs Strata (same quant): decode ~82 t/s vs ~94; pf8k ~2,400 vs 2,520 tok/s; pf32k ~2,480 vs 2,817. At or ahead:
-prefill attention and experts, decode attention / HC / GDN. Next: n-gram reads (lossless only), dense GEMM with CUTLASS
-features, Strata's decode verify orchestration (staging is the largest decode gap). Details: HANDOFF §6-7, cuda LOG
-L-154..L-159.
+Matched vs Strata (same quant): decode ~82 t/s vs ~94 (~13 % behind); pf8k ~2,400 vs 2,520 tok/s; pf32k ~2,500 vs
+2,817. Done since 2026-11-15: hg5 / hg7 dense GEMM (bit-identical), CPU tier on Strata's pool split + gathered decode,
+500 MiB n-gram hot set. Focus now (owner 2026-11-16): the two decode mechanisms of Strata's we never ported — expert-cache
+adaptation and the draft policy — to parity. Details: HANDOFF §6-7, cuda LOG L-160..L-165.
 
 ## Requests to the owner
 

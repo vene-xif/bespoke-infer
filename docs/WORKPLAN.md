@@ -617,7 +617,12 @@ reference, not a code base (bespoke-infer CLAUDE.md: from-scratch engine).
     - [x] P3b hg7 tile family (L-164): beats cuBLAS on 6 / 7 real shapes isolated, 516-row tail −5 %; served within noise.
     - [ ] P3 dense GEMM (rest): hg5 (CUTLASS features: precomputed iterators, split cp.async issue, vector epilogue) vs hgemm4 /
       cuBLAS, wire in; f16 producers for the dense inputs (0.18 s per pf32k).
-    - [ ] D2 decode: port Strata's verify orchestration (row-group pipelining, host-planned CPU / PCIe split, flat fast
+    - [x] D2a CPU tier: Strata's dealt pool split + gathered IQ3_XXS decode (L-163). Miss split rule (L-165): opt-in,
+      worse alone — it rests on D2b / D2c.
+    - [ ] D2b Strata's expert-cache adaptation (decayed usage, swaps per step, background; CPU-served experts count).
+    - [ ] D2c Strata's draft-stop / depth rule (we verify ~1.9 drafts / round vs ~1.5).
+    - [ ] D2d miss split re-test on top of D2b / D2c; dense GEMV in-engine gap; routing.
+    - (old) D2 decode: port Strata's verify orchestration (row-group pipelining, host-planned CPU / PCIe split, flat fast
       PCIe fetch) — staging is +4.5 ms per round.
     - [ ] P4 smaller prefill gaps: HC, GDN prep, routing host time, pass-start pool mapping, per-chunk host gaps.
     - [ ] Re-measure both engines (ds / sds, pfs), then +10 %.
