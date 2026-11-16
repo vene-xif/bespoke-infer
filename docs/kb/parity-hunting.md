@@ -72,6 +72,10 @@ staging work (DMA, mapped, blocks, slot sizes) targeted a cost the reference pay
   interleaved run.
 - **Queued gates**: a chain of `until grep -q DONE` waiters stalls silently if one step fails before printing its
   marker (a shell syntax error idled the GPU 3 h) — print markers unconditionally and check for failures.
+- **A/B arms through the environment vs the bundle config**: keys the shell config sets in `[core.env]` (BESPOKE_GQ_CPU,
+  _THREADS, BESPOKE_CPU_PIN, BESPOKE_HOST_CPUS, BESPOKE_MTP, …) win over the inherited environment — an arm that only
+  exports them is a silent no-op (the 2026-11-16 "CPU tier off" arm matched base to the digit). `tools/parity/abl.sh`
+  now writes arm values into the run's config copy (`ablcfg.py`).
 - **`pgrep -f` / `pkill -f` with a pattern that also appears in your own command line** matches itself.
 - **Hardware facts first**: before optimizing an I/O path, measure the device ceiling (`fio` on the actual file).
 

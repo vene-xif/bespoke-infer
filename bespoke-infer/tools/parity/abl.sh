@@ -10,7 +10,8 @@ for seed in ${SEEDS:-11 22}; do for arm in "$@"; do
   flock /mnt/barbara/bespoke/gpu.lock bash -c "
   if [ -n \"\$(pgrep -x vene-flashnext-)\" ]; then echo another engine; exit 1; fi
   sed -e \"s#\\\"../../target/release/#\\\"$W/target/release/#\" -e \"s#^BESPOKE_PCACHE_DIR = .*#BESPOKE_PCACHE_DIR = \\\"$O/pc\\\"#\" $W/bespoke-infer/configs/shell-vene-gguf.toml > $O/shell.toml
-  env ${envs//,/ } $W/target/release/bespoke-shell $O/shell.toml > $O/shell.log 2>&1 & SP=\$!
+  python3 /mnt/barbara/bespoke/sim/ablcfg.py $O/shell.toml \"$envs\"
+  env $(echo ${envs//,/ } | tr + ,) $W/target/release/bespoke-shell $O/shell.toml > $O/shell.log 2>&1 & SP=\$!
   for i in \$(seq 60); do curl -s -m 1 localhost:8095/health >/dev/null && break; sleep 1; done
   curl -s -m 1900 -X POST localhost:8095/admin/cores/qwen3.8-flash-next/load >/dev/null
   PROF_SEED=$seed PROF_NO_NSYS=1 python3 $W/bespoke-infer/tools/prof_points.py http://127.0.0.1:8095 x $O $POINTS > $O/points.log 2>&1
