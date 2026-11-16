@@ -3019,6 +3019,13 @@ extern "C" __global__ void __launch_bounds__(1024) hc_inject_norm(float* __restr
 
 // Rows [0, n_down) of w_down -> down[r] = silu(dot / div); rows of w_inj (n_inj, may be 0) -> inj[r] = dot.
 // A block per row (whole-block reduction as gemv_rows_v). grid n_down + n_inj, 256 thr.
+// HC down + inject kernels: `wtype` packs the down weight's type (low byte) and the inject weight's type + 1 (next
+// byte, 0 = same as down) — WORKPLAN Q3: down / up int8 from the file's Q8_0 (wtype 3), inject exact bf16 (wtype 1).
+__device__ __forceinline__ int hc_wt(int packed, bool inj)
+{
+    const int i = packed >> 8;
+    return inj && i ? i - 1 : (packed & 255);
+}
 extern "C" __global__ void hc_down_inj(const void* __restrict__ w_down, const void* __restrict__ w_inj, int wtype,
                                        const float* __restrict__ x, float* __restrict__ down, float* __restrict__ inj,
                                        int in, int n_down, int n_inj, float div)
@@ -3034,7 +3041,7 @@ extern "C" __global__ void hc_down_inj(const void* __restrict__ w_down, const vo
     float wf[8];
     for (int v = threadIdx.x; v < nv; v += blockDim.x)
     {
-        load_w8(w, wtype, r, in, out, v, wf);
+        load_w8(w, hc_wt(wtype, is_inj), r, in, out, v, wf);
         const float4 xa = ((const float4*) x)[2 * v], xb = ((const float4*) x)[2 * v + 1];
         acc += wf[0] * xa.x + wf[1] * xa.y + wf[2] * xa.z + wf[3] * xa.w + wf[4] * xb.x + wf[5] * xb.y + wf[6] * xb.z + wf[7] * xb.w;
     }
@@ -5815,7 +5822,7 @@ extern "C" __global__ void hc_down_inj_rows(const void* __restrict__ w_down, con
     float wf[8];
     for (int v = threadIdx.x; v < nv; v += blockDim.x)
     {
-        load_w8(w, wtype, r, in, out, v, wf);
+        load_w8(w, hc_wt(wtype, is_inj), r, in, out, v, wf);
 #pragma unroll
         for (int t = 0; t < 8; ++t)
         {
@@ -5918,7 +5925,7 @@ extern "C" __global__ void __launch_bounds__(256) hc_down_inj_v3(const void* __r
             if (row >= R) break;
             const bool is_inj = row >= n_down;
             float wf[8];
-            load_w8(is_inj ? w_inj : w_down, wtype, is_inj ? row - n_down : row, in, is_inj ? n_inj : n_down, v, wf);
+            load_w8(is_inj ? w_inj : w_down, hc_wt(wtype, is_inj), is_inj ? row - n_down : row, in, is_inj ? n_inj : n_down, v, wf);
 #pragma unroll
             for (int t = 0; t < 8; ++t)
             {
@@ -6035,7 +6042,7 @@ extern "C" __global__ void __launch_bounds__(256) hc_down_inj_rows2(const void* 
             const int row = row0 + q;
             if (row >= n_all) break;
             const bool is_inj = row >= n_down;
-            load_w8(is_inj ? w_inj : w_down, wtype, is_inj ? row - n_down : row, in, is_inj ? n_inj : n_down, v, wf[q]);
+            load_w8(is_inj ? w_inj : w_down, hc_wt(wtype, is_inj), is_inj ? row - n_down : row, in, is_inj ? n_inj : n_down, v, wf[q]);
         }
 #pragma unroll
         for (int t = 0; t < 8; ++t)

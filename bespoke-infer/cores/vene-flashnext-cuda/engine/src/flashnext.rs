@@ -1165,6 +1165,11 @@ pub(crate) fn rope_yarn_set(m: &Arc<cudarc::driver::CudaModule>, s: &Arc<cudarc:
     Ok(())
 }
 
+/// The HC down + inject kernels' packed weight type (kernels/flashnext.cu hc_wt): down's type, inject's type + 1 above.
+fn hc_wtype(wd: &Dense, wi: Option<&Dense>) -> i32 {
+    wd.wtype | wi.map_or(0, |wi| (wi.wtype + 1) << 8)
+}
+
 /// Dense 2-D weights packed as wtype 5 (D.S.W0c / W0d): every consumer reads them through load_w8 (decode) or the
 /// prefill GEMMs' f16 scratch (dense_rows / hc_upmix).
 fn pack13_name(name: &str) -> bool {
@@ -1663,7 +1668,8 @@ impl<'a> Engine<'a> {
                 Some(wi) => { b.arg(&wi.data); }
                 None => { b.arg(&null); }
             }
-            b.arg(&wd.wtype).arg(normed).arg(&mut down);
+            let wtp = hc_wtype(wd, wi);
+            b.arg(&wtp).arg(normed).arg(&mut down);
             match inj.as_mut() {
                 Some(v) => { b.arg(v); }
                 None => { b.arg(&null); }
@@ -1710,7 +1716,8 @@ impl<'a> Engine<'a> {
                 Some(wi) => { b.arg(&wi.data); }
                 None => { b.arg(&null); }
             }
-            b.arg(&wd.wtype).arg(&normed).arg(&mut down);
+            let wtp = hc_wtype(wd, wi);
+            b.arg(&wtp).arg(&normed).arg(&mut down);
             match inj.as_mut() {
                 Some(v) => { b.arg(v); }
                 None => { b.arg(&null); }
@@ -3610,9 +3617,6 @@ impl<'a> Engine<'a> {
         let mut inj = if combine { Some(tmp::<f32>(s, hc)?) } else { None };
         {
             let wi = if combine { Some(self.d(&format!("{p}.block_inject_weight.weight"))?) } else { None };
-            if let Some(wi) = wi {
-                ensure!(wi.wtype == wd.wtype, "{p}: inject / down weight types differ");
-            }
             let (ii, nd, ni, div) = (inp as i32, n_down as i32, if combine { hc as i32 } else { 0 }, hc as f32);
             let null = 0u64;
             let mut b = s.launch_builder(&self.k.hc_down_inj);
@@ -3621,7 +3625,8 @@ impl<'a> Engine<'a> {
                 Some(wi) => { b.arg(&wi.data); }
                 None => { b.arg(&null); }
             }
-            b.arg(&wd.wtype).arg(&normed).arg(&mut down);
+            let wtp = hc_wtype(wd, wi);
+            b.arg(&wtp).arg(&normed).arg(&mut down);
             match inj.as_mut() {
                 Some(v) => { b.arg(v); }
                 None => { b.arg(&null); }
