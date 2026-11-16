@@ -573,6 +573,7 @@ impl<'a> SageEngine<'a> {
             host.alloc(&vk, 16)?
         };
         let ids = dev.alloc(&vk, 4 * 4096)?;
+        ids.zero();
         let head = if spec.head {
             let hd_ = lin_up(&mut dev, &vk, "lm_head", 0, 0)?;
             batch(&mut dev, &vk, &[(hd_, hid, cfg.vocab_size)])?
@@ -603,7 +604,11 @@ impl<'a> SageEngine<'a> {
             gu_desc: dev.alloc(&vk, (2 * k + 2) * DESC_BYTES)?,
             dn_desc: dev.alloc(&vk, (k + 1) * DESC_BYTES)?,
             wts: f(&mut dev, 16)?,
-            idx: f(&mut dev, 16 * cfg.num_hidden_layers)?,
+            idx: {
+                let s = f(&mut dev, 16 * cfg.num_hidden_layers)?;
+                s.zero();
+                s
+            },
             act: f(&mut dev, (k + 1) * inter)?,
             xr: f(&mut dev, 1 << 16)?,
             part: f(&mut dev, 1 << 22)?,
@@ -906,6 +911,21 @@ impl<'a> SageEngine<'a> {
         ensure!(cap >= need, "sequence needs {need} KV slots but max_ctx is {}", self.max_ctx);
         let (nkv, hd) = (self.cfg.num_key_value_heads, self.cfg.head_dim);
         let live = self.tokens.len().min(self.kv_cap);
+        // Refuse before allocating rather than blocking in the driver: growing KV competes with expert weights that
+        // are already resident, and vkAllocateMemory can wait forever instead of returning an error.
+        {
+            let n_attn = self.layers.iter().filter(|l| matches!(&l.mixer, Mixer::Attn { .. })).count();
+            let want = n_attn as u64
+                * (cap as u64 * nkv as u64 * hd as u64 * 2
+                    + cap as u64 * nkv as u64 * hd as u64
+                    + cap as u64 * nkv as u64 * (hd as u64 / 32) * 4);
+            if let Some((used, budget)) = self.vk.device_heap_usage() {
+                let free = budget.saturating_sub(used);
+                ensure!(want <= free,
+                    "growing the KV cache to {cap} slots needs {} MB but only {} MB of VRAM is free; lower --expert-gib or set SAGE_KV_CAP",
+                    want >> 20, free >> 20);
+            }
+        }
         {
             let SageEngine { dev, vk, layers, .. } = self;
             let attn: Vec<usize> = (0..layers.len())
@@ -1101,9 +1121,17 @@ impl<'a> SageEngine<'a> {
         self.tokens.push(token);
         let ids: Vec<i32> = self.idx.read(0, 16 * self.layers.len());
         for l in 0..self.layers.len() {
+            let n_exp = self.route_counts[l].len();
             for &e in &ids[l * 16..l * 16 + k] {
-                self.route_counts[l][e as usize] += 1;
-                self.route_hits += self.resident[l][e as usize] as u64;
+                // Expert ids come back from the GPU. Never trust them as indices: an id that was not written (the
+                // router writes k per layer, the buffer holds 16) or a negative value cast to usize used to panic
+                // here, or worse, corrupt a neighbour's counts.
+                let ei = e as usize;
+                if ei >= n_exp {
+                    continue;
+                }
+                self.route_counts[l][ei] += 1;
+                self.route_hits += self.resident[l][ei] as u64;
             }
         }
         if !self.spec.head {
