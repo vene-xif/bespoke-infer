@@ -1374,8 +1374,10 @@ impl<'a> Engine<'a> {
                 if crate::flashnext::vram_log_on() {
                     crate::flashnext::vram_log(&format!("verify graph capture ({t} rows, pos {p0})"));
                 }
+                self.copy_tail.borrow_mut().take();
                 s.begin_capture(cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
                 let r = self.step_body_multi(t, p0);
+                let _ = self.join_copy();
                 let g = s.end_capture(cudarc::driver::sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH)?;
                 r?;
                 self.graphs_m.insert(key, g.ok_or_else(|| anyhow!("empty graph"))?);
@@ -1512,11 +1514,13 @@ impl<'a> Engine<'a> {
             if graphs_on {
                 let key = (0usize, keep);
                 if !self.graphs_rb.contains_key(&key) {
+                    self.copy_tail.borrow_mut().take();
                     s.begin_capture(cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
                     let r = self.gdn_commit_launch(keep).and_then(|_| {
                         s.memcpy_dtod(&self.hs_m_dev.slice((keep - 1) * row..keep * row), &mut self.last_hs)?;
                         Ok(())
                     });
+                    let _ = self.join_copy();
                     let g = s.end_capture(cudarc::driver::sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH)?;
                     r?;
                     self.graphs_rb.insert(key, g.ok_or_else(|| anyhow!("empty graph"))?);
@@ -1542,8 +1546,10 @@ impl<'a> Engine<'a> {
             let s = self.gpu.stream.clone();
             let key = (t, keep);
             if !self.graphs_rb.contains_key(&key) {
+                self.copy_tail.borrow_mut().take();
                 s.begin_capture(cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
                 let r = self.spec_rollback_body(keep);
+                let _ = self.join_copy();
                 let g = s.end_capture(cudarc::driver::sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH)?;
                 r?;
                 self.graphs_rb.insert(key, g.ok_or_else(|| anyhow!("empty graph"))?);

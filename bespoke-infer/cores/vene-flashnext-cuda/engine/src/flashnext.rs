@@ -1437,6 +1437,8 @@ pub struct Engine<'a> {
     pub(crate) st_over: std::cell::RefCell<Option<Arc<cudarc::driver::CudaStream>>>,
     /// Pinned uploads for the prefill MoE's per-chunk tables (no stream sync per upload; upload.rs).
     pub(crate) pf_up: std::cell::RefCell<crate::upload::HtodRing>,
+    /// BESPOKE_GQ_MAPPED: the copy stream's last staging copy, joined once before the step ends (not per layer).
+    pub(crate) copy_tail: std::cell::RefCell<Option<cudarc::driver::CudaEvent>>,
     pub(crate) store: &'a ExpertStore,
     pub(crate) _module: Arc<CudaModule>,
     pub(crate) k: Kernels,
@@ -3074,6 +3076,7 @@ impl<'a> Engine<'a> {
             sh_stream: gpu.ctx.new_stream()?,
             st_over: std::cell::RefCell::new(None),
             pf_up: std::cell::RefCell::new(crate::upload::HtodRing::new()),
+            copy_tail: std::cell::RefCell::new(None),
             store,
             exl3_desc,
             qz_desc,
@@ -3760,8 +3763,10 @@ impl<'a> Engine<'a> {
                 if vram_log_on() {
                     vram_log(&format!("decode graph capture (bucket {bucket}, pos {})", self.pos));
                 }
+                self.copy_tail.borrow_mut().take();
                 s.begin_capture(cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
                 let r = self.step_body();
+                let _ = self.join_copy();
                 let g = s.end_capture(cudarc::driver::sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH)?;
                 r?;
                 self.graphs[bucket] = Some(g.ok_or_else(|| anyhow!("empty graph"))?);
@@ -4430,8 +4435,10 @@ impl<'a> Engine<'a> {
                     if vram_log_on() {
                         vram_log(&format!("draft graph capture (bucket {bucket})"));
                     }
+                    self.copy_tail.borrow_mut().take();
                     s.begin_capture(cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
                     let r = self.mtp_body(true);
+                    let _ = self.join_copy();
                     let g = s.end_capture(cudarc::driver::sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH)?;
                     r?;
                     self.graphs_mtp[bucket] = Some(g.ok_or_else(|| anyhow!("empty graph"))?);
@@ -6371,6 +6378,15 @@ impl<'a> Engine<'a> {
 
 /// WORKPLAN Phase G: GGUF weights (BESPOKE_GGUF) — linears, routed experts, embeddings.
 impl<'a> Engine<'a> {
+    /// Join the copy stream's outstanding staging copies (BESPOKE_GQ_MAPPED) into the main stream: before a captured
+    /// graph ends, every forked stream must rejoin.
+    pub(crate) fn join_copy(&self) -> Result<()> {
+        if let Some(ev) = self.copy_tail.borrow_mut().take() {
+            self.gpu.stream.wait(&ev)?;
+        }
+        Ok(())
+    }
+
     /// The stream GGUF GEMV helpers launch on: the main stream, or a branch's while one is recorded (`st_over`).
     pub(crate) fn st(&self) -> Arc<cudarc::driver::CudaStream> {
         self.st_over.borrow().clone().unwrap_or_else(|| self.gpu.stream.clone())
@@ -6826,6 +6842,9 @@ impl<'a> Engine<'a> {
             let mut b = s.launch_builder(&k.addr_mapped);
             b.arg(&ue).arg(&rec_u).arg(&mut addr).arg(&self.range_dev).arg(&st).arg(&li).arg(&nexp).arg(&nqi);
             unsafe { b.launch(grid(nq.div_ceil(128), 128, 0))? };
+        }
+        if mapped {
+            *self.copy_tail.borrow_mut() = Some(self.copy.record_event(None)?);
         }
         let copied = if mapped { None } else { copied };
         let gu_copied = if mapped { None } else { gu_copied };
