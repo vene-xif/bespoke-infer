@@ -1888,3 +1888,14 @@ Entry template:
   native_down_multi_kernel with q8_1 activations, Fmt / Split<22 IQ2_S, 18 IQ3_XXS>, row_dot2_80_sub16, stage_iq_grid)
   as alternative kernels behind a toggle, compare on identical inputs (isolation + sim/dbench.sh); use theirs if faster.
   Then: verify-graph launch latency (split the graph), routing in one launch, draft steps chained on the device.
+
+## Expert kernels head to head with Strata (isolated, real GGUF rows) · 2026-11-16 night
+- Tool: `gpu-gemv-bench` with BESPOKE_GQ_BENCH_T=t (ours) vs Strata's `build/native_expert_bench <shard 2> L 24 T 0 0
+  300` (built with its .venv ninja), same layers, 24 experts, T tokens per expert.
+- Measured (µs per call, gate/up + down; Strata: all steps incl. its SwiGLU / q8_1): layer 10 (IQ2_S / Q2_0) T 1-4
+  ours 65.8 / 84.4 / 105.8 / 119.8 vs Strata 80.6 / 92.5 / 121.9 / 147.5; layer 30 (IQ3_XXS / IQ4_NL) ours 80.3 /
+  89.8 / 104.1 / 116.3 vs 81.2 / 94.5 / 111.4 / 136.1. Our expert kernels are equal or faster in isolation.
+- Learned: the 2x expert time per round in the node traces is context, not the kernels — most likely SM contention
+  with our zero-copy staging kernels (7.9 ms of kernel time per round; Strata moves part of its PCIe share with the
+  copy engine, ~3.2 ms DMA per round). Next: stage-block sweep on sim/dbench.sh, then copy-engine staging (the EXL3
+  path's dma_pump, Phase V.2) for the GGUF path.
