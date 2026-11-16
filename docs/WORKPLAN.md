@@ -147,11 +147,42 @@ changed nothing (greedy 155 vs 157 drafts accepted). The drafter must be compare
 Known pf32k gaps (L-158): n-gram waits, dense GEMM +620 ms, HC +200, GDN prep +170, routing +100, pass-start pool
 mapping ~+130, host gaps ~170. Attention and experts at parity or better.
 
-- [ ] B1 Served effect of hg7 (L-164) on pf8k / pf32k; the narrow-N / M-tail shapes; f16 producers for the dense
-      inputs.
-- [ ] B2 HC, GDN prep, routing host time, pass-start mapping, per-chunk host gaps — each against Strata's source.
-- [ ] B3 N-gram reads: table on disk, drive at its IOPS limit (L-160) — overlap only (first-pass gather vs early layers).
-- [ ] B4 GGUF prefill pass-length dependence (L-152).
+Code comparison (2026-11-16, Strata src/prefill/prefill.cpp vs our engine/src/prefill.rs; no new measurements):
+Strata reads a prompt chunk-major in 8,192-token chunks with a persistent 384-slot expert ring; from that chunk size on
+an issuer thread streams every non-resident expert of every layer in a fixed order (entry k into slot k % ring, issued
+once entry k − ring is consumed), so copies run continuously through the attention halves. Ours is layer-major in
+passes of up to 16k rows; each layer's non-resident set streams into a pool while that layer's mixers run (also
+routing-independent), but the pool is allocated per pass and each layer's copies start only when the main stream
+reaches the layer.
+
+- [ ] B1 **Routing on the device** (routing +100 ms, most host gaps ~170 ms at pf32k): our MoE reads the routing back
+      at every layer (`s.clone_dtoh(&idx)` in prefill.rs, a full sync, 48 per pass) to group tokens by expert on the
+      host; Strata stays stream-ordered (`route` → `mmq::group` on the GPU → grouped expert GEMMs). Port: a GPU counting
+      sort by expert (counts, offsets, token lists) feeding the grouped expert kernels from device-side lists (grid over
+      all experts, empty ones exit), stats / traces read once per pass. Output-identical (same per-expert token order).
+- [ ] B2 **Persistent ring + continuous issue** (pass start ~130 ms): we drain both streams, trim the memory pool,
+      query free VRAM and allocate the pool synchronously at every pass start; Strata's ring is persistent (borrowed
+      cache slots + the MTP experts' VRAM, B5). Port: allocate / borrow the ring once per prompt (or keep it), and issue
+      copies one ring ahead across layer boundaries (slot reuse guarded by per-slot consumed events) instead of
+      layer-start → layer-end.
+- [ ] B3 **f16 producers** (dense GEMM input conversion, ~0.18 s per pf32k, and the GDN norm pass): Strata's HC writes
+      the mixed activation in f32, bf16 and f16 at once (`gr_mix_r` / `gr_upmix` outputs mixed / mixed_bf / mixed_h) and
+      its projections read f16 directly; its GDN recurrence applies the gated norm and writes f16 (`y_h`) for the out
+      projection. Ours converts f32 → f16 in `hg4_rows` before every dense GEMM and runs the gated RMSNorm as its own
+      pass writing f32. Port: HC / mixer kernels emit the f16 copy; the chunked GDN scan fuses the gated norm and
+      writes f16; the GEMMs take f16 input directly.
+- [ ] B4 **Dense GEMM** (+620 ms in L-158, before hg5 / hg7): served effect of hg7 (L-164) in S5; then the remaining
+      shapes (narrow N / M tails; peer session's hg7 work).
+- [ ] B6 **N-gram first pass**: the first pass's gather is exposed (later passes hidden by the double buffer, L-159);
+      Strata's first chunk is ≤ 8,192 tokens (and its table is in RAM — not allowed for us). Port: a smaller first pass
+      (e.g. 4,096 rows) so the exposed gather is short, then full passes; measure the extra pass's cost (L-152).
+- [ ] B7 **HC / GDN kernels** (+200 / +170 ms in L-158): after B1-B3, compare per kernel with Strata's sequence (HC:
+      gr_norm_rs → bf16 down GEMM → gr_silu → gr_upmix (up + mix fused) → inject GEMM → gr_mix_r; GDN: qkv / gate from
+      f16, alpha / beta bf16 GEMMs, gdn_gates, gdn_conv, recurrence with fused norm) using S5's step map.
+- [ ] B8 **Pass structure and turn-sized prefills**: Strata's prompt CPU share (on for chunks ≤ 3,072 tokens; its log:
+      answers differ slightly, mean KL ~0.004-0.01) vs ours (G.S3 PfTask) — compare at turn sizes. turn512 is not like
+      for like: Strata re-reads its own reply (checkpoint at the prompt's end: reused 7,687, read 1,032), we keep the
+      decode state (reused 8,196, read 520) — compare at equal tokens read, and keep our advantage.
 - [ ] B5 **MTP parking during prefill** (owner's idea 2026-11-08; Strata does it — src/core/mtp.cpp experts_lend /
       experts_reclaim, the prompt path's "room" slots are the MTP experts' bytes): release the MTP layer's experts
       (and draft head) VRAM to the prefill expert pool during long prefills, restore in place before decode (graphs
