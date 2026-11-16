@@ -309,7 +309,7 @@ impl<'a> SageEngine<'a> {
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .map(|v| v.clamp(4096, max_ctx))
-            .unwrap_or(max_ctx);
+            .unwrap_or_else(|| max_ctx.min(8192));
         let gcn = vk.subgroup_size == 64;
         let sgsz = vk.subgroup_size;
         let p = |name: &'static str, file: &str, push: u32| {
@@ -894,9 +894,49 @@ impl<'a> SageEngine<'a> {
 
     /// One decode step of this stage: input = the embedding of `token` (first stage) or `hidden` from the previous
     /// stage; output = logits (last stage) or the hidden state.
+    /// Grow the KV cache so it holds at least `need` slots. The cache is allocated small and grown to what the
+    /// sequence actually reaches, because a 262k eager allocation costs 4.19 GB and evicts experts to host memory,
+    /// where reads run at 12.4 GB/s instead of 519 GB/s. Old buffers are left to the arena (bump allocator, no
+    /// per-slice free): growth jumps straight to the size needed, so at most one previous generation is stranded.
+    fn kv_grow(&mut self, need: usize) -> Result<()> {
+        if need <= self.kv_cap {
+            return Ok(());
+        }
+        let cap = need.next_power_of_two().min(self.max_ctx);
+        ensure!(cap >= need, "sequence needs {need} KV slots but max_ctx is {}", self.max_ctx);
+        let (nkv, hd) = (self.cfg.num_key_value_heads, self.cfg.head_dim);
+        let live = self.tokens.len().min(self.kv_cap);
+        {
+            let SageEngine { dev, vk, layers, .. } = self;
+            let attn: Vec<usize> = (0..layers.len())
+                .filter(|&l| matches!(&layers[l].mixer, Mixer::Attn { .. }))
+                .collect();
+            for l in attn {
+                let (ok, ov, os) = match &layers[l].mixer {
+                    Mixer::Attn { kc, vc, vs, .. } => (*kc, *vc, *vs),
+                    Mixer::Gdn { .. } => unreachable!(),
+                };
+                let nk = dev.alloc(vk, cap * nkv * hd * 2).context("growing KV cache (K)")?;
+                let nv = dev.alloc(vk, cap * nkv * hd).context("growing KV cache (V)")?;
+                let ns = dev.alloc(vk, cap * nkv * (hd / 32) * 4).context("growing KV cache (scales)")?;
+                if live > 0 {
+                    nk.write_bytes(0, &ok.read::<u8>(0, live * nkv * hd * 2));
+                    nv.write_bytes(0, &ov.read::<u8>(0, live * nkv * hd));
+                    ns.write_bytes(0, &os.read::<u8>(0, live * nkv * (hd / 32) * 4));
+                }
+                if let Mixer::Attn { kc, vc, vs, .. } = &mut layers[l].mixer {
+                    *kc = nk; *vc = nv; *vs = ns;
+                }
+            }
+        }
+        self.kv_cap = cap;
+        Ok(())
+    }
+
     pub fn step_stage(&mut self, token: u32, hidden: Option<&[f32]>) -> Result<Vec<f32>> {
         let pos = self.tokens.len();
         ensure!(pos < self.max_ctx, "context full ({})", self.max_ctx);
+        self.kv_grow(pos + 1)?;
         ensure!(pos < self.kv_cap, "KV capacity {} reached; raise SAGE_KV_CAP", self.kv_cap);
         let c = self.cfg.clone();
         let hid = c.hidden_size;
@@ -1448,6 +1488,7 @@ impl<'a> SageEngine<'a> {
         let u = self.ubatch_of();
         ensure!(!toks.is_empty() && toks.len() <= u, "prefill chunk of {} (ubatch {u})", toks.len());
         ensure!(self.tokens.len() + toks.len() <= self.max_ctx, "context full ({})", self.max_ctx);
+        self.kv_grow(self.tokens.len() + toks.len())?;
         self.pf_bufs(u)?;
         let hid = self.cfg.hidden_size;
         if !self.spec.embed {
