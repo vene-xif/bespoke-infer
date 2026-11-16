@@ -6835,7 +6835,10 @@ impl<'a> Engine<'a> {
         // BESPOKE_GQ_MAPPED=1 (Strata's mapped PCIe share): phase 1 reads the staged experts from the mapped store, so it
         // does not wait for the copy; the copy still lands in the staging slots for admission (the graph completes —
         // copy stream included — before the cache update admits them).
-        let mapped = std::env::var("BESPOKE_GQ_MAPPED").as_deref() == Ok("1") && !dma_on && copied.is_some();
+        // REJECTED 2026-11-16 (KB parity-hunting): served dec8k 13.8 vs 11.4-12.0 ms, dec32k 14.8-15.2 vs 11.7-12.8 — the
+        // expert kernels' small loads over PCIe are far slower than copying first; without the CPU tier it faulted
+        // (illegal address). Disabled; the code stays for the record.
+        let mapped = false && std::env::var("BESPOKE_GQ_MAPPED").as_deref() == Ok("1") && !dma_on && copied.is_some();
         if mapped {
             let k = self.gg_k.as_ref().unwrap();
             let st = self.store.dev;

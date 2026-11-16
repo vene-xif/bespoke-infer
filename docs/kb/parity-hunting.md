@@ -39,6 +39,7 @@ once it was measured on the critical path, per layer, controlling for confounder
 | Strata's IQ3 tables in global memory | OPT-IN (BESPOKE_GQ_IQ3_GLOBAL=1) | neutral |
 | PDL (programmatic dependent launch) | n/a on sm_86 | Strata itself enables it only on sm_90+ |
 | Copy-engine staging (dma_pump on the GGUF path) | OPT-IN (BESPOKE_STAGE_DMA=1) | bit-identical, slower: 68.7 vs 73.6 t/s |
+| Compute the PCIe share from the mapped store (BESPOKE_GQ_MAPPED) | REJECTED (disabled in code) | served dec8k 13.8 vs 11.4-12.0 ms; faulted without the CPU tier |
 | Register cap 3 blocks/SM, 1/2-row expert kernels | ADOPTED (BESPOKE_GQ_LB3=0 off) | +0.6 %; the 4/8-row variants spill 216-680 B under the cap |
 | Stage blocks per staged expert | default 4 | 1 / 2 / 8 all slower |
 | Size-classed cache slots | not built | only ~5 % more slots (3 small layers); not the lever |
@@ -50,8 +51,9 @@ once it was measured on the critical path, per layer, controlling for confounder
 
 **Where the decode gap is (2026-11-16):** layers that stage a missed expert over PCIe (~24 per round, +120-180 µs
 each on the critical path). Strata stages only ~0.7 experts per layer-window: its CPU pool takes ~65 % of the misses
-while its main stream keeps working. Open lever: compute the PCIe share straight from the mapped store
-(BESPOKE_GQ_MAPPED, being gated), raise the CPU share, cut misses (adaptation).
+while its main stream keeps working. Open levers: fewer staged experts per layer — a larger CPU share (needs the CPU's latency hidden behind more
+concurrent GPU work, as Strata does) and fewer misses (adaptation, A2); a faster staging copy (the zero-copy copy
+runs ~14 GB/s in heavy windows; copy-engine DMA lost on per-post latency).
 
 ## Pitfalls hit (so the next agent doesn't)
 

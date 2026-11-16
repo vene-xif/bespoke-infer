@@ -1923,3 +1923,7 @@ Entry template:
   layers per round). Next: our CPU tier's per-expert cost vs Strata's pool (it runs a layer's CPU experts in parallel
   at ~105-110 µs each), then a higher CPU share; and misses (A2 adaptation with Strata's parameters; route-trace replay
   `sim/route-trace.bin` to size the effect).
+- Mapped PCIe share (BESPOKE_GQ_MAPPED: staged experts computed from the device-mapped store, no wait): first capture
+  failed (unjoined copy stream → join once before end_capture, fixed), then served dec8k 13.8 / 13.8 vs 12.0 / 11.4 ms,
+  dec32k 15.2 / 14.8 vs 12.8 / 11.7; faulted without the CPU tier. REJECTED, disabled in code. KB entry
+  docs/kb/parity-hunting.md (method, verdicts, pitfalls) and tools/parity/ written.
