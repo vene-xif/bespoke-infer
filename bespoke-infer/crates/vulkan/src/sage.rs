@@ -44,6 +44,7 @@ struct Pipes {
     p_gdn: Pipe,
     p_attn_prep: Pipe,
     p_attn: Pipe,
+    p_attn_qt: Pipe,
     p_combine: Pipe,
     embed: Pipe,
     copy: Pipe,
@@ -345,6 +346,7 @@ impl<'a> SageEngine<'a> {
             p_gdn: p("p_gdn", "p_gdn_seq", 96)?,
             p_attn_prep: p("p_attn_prep", "p_attn_prep", 120)?,
             p_attn: p("p_attn", "p_attn", 64)?,
+            p_attn_qt: p("p_attn_qt", "p_attn_qt", 68)?,
             p_combine: p("p_combine", "p_combine", 48)?,
             embed: p("embed", "embed", 32)?,
             copy: p("copy", "copy", 24)?,
@@ -1819,7 +1821,16 @@ impl<'a> SageEngine<'a> {
                             ((nh + nkv) as u32, t_n as u32, 1),
                         );
                         let scale = 1.0 / (hd as f32).sqrt();
-                        rec.dispatch(v, &pp.p_attn, &Push::new().ptr(pf.q.addr).ptr(kc).ptr(vc).ptr(vs).ptr(pf.gate.addr).ptr(pf.mix.addr).i(nh as i32).i(nkv as i32).i(pos0 as i32).f(scale), (t_n as u32, nkv as u32, 1));
+                        // BESPOKE_ATTN_R=2|4: the row-tiled kernel (p_attn_qt) stages q once and K/V per chunk in
+                        // shared memory so R rows reuse them, dividing the O(n^2) K/V traffic by R. Default 0 = the
+                        // one-row-per-workgroup p_attn, unchanged.
+                        let ar: usize = std::env::var("BESPOKE_ATTN_R").ok().and_then(|x| x.parse().ok()).unwrap_or(0);
+                        if ar >= 2 {
+                            let r = ar.min(4);
+                            rec.dispatch(v, &pp.p_attn_qt, &Push::new().ptr(pf.q.addr).ptr(kc).ptr(vc).ptr(vs).ptr(pf.gate.addr).ptr(pf.mix.addr).i(nh as i32).i(nkv as i32).i(pos0 as i32).f(scale).i(r as i32), (t_n.div_ceil(r) as u32, nkv as u32, 1));
+                        } else {
+                            rec.dispatch(v, &pp.p_attn, &Push::new().ptr(pf.q.addr).ptr(kc).ptr(vc).ptr(vs).ptr(pf.gate.addr).ptr(pf.mix.addr).i(nh as i32).i(nkv as i32).i(pos0 as i32).f(scale), (t_n as u32, nkv as u32, 1));
+                        }
                         let od = nh * hd;
                         rec.dispatch(v, &pp.p_rot_in, &Push::new().ptr(o.desc).ptr(m1).ptr(pf.mix.addr).ptr(pf.xr.addr).ptr(0).i(od as i32).i(od as i32).i(0).f(eps), ((od / 128) as u32, n1 as u32, 1));
                         rec.dispatch(v, &pp.p_gemm, &Push::new().ptr(o.desc).ptr(w1).ptr(pf.xr.addr).ptr(pf.yraw.addr).i(od as i32).i(hid as i32), (hid.div_ceil(64) as u32, nw1 as u32, 1));

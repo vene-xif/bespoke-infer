@@ -459,3 +459,24 @@ its VRAM cliff, expert residency 6-11 GiB, barrier structure, host routing. The 
 the rest are recorded above with the number that rejected them.
 
 State: **6.17 s = 1,164 tok/s**, 52/52 tests, 24/24 verify.
+L-017  p_attn_qt: row-tiled attention loses in situ
+
+Ported the ml_kvreuse staged-K pattern (R rows share each staged key chunk,
+microbench 1.79x at R=2 / 1.93x at R=4) into a real kernel with the online softmax,
+q staged in LDS and K/V staged per chunk. Three variants at 21,549 tokens, ctx
+32768, full residency, against the 58.84 s p_attn baseline:
+
+  R=4, CH=32, q f32 LDS        101.39 s   (0.58x - LDS ~63 KiB, 1 workgroup/CU)
+  R=4, CH=32, q f16 LDS         75.35 s   (0.78x)
+  R=4, CH=16, q f16 LDS         62.49 s   (0.94x - closest, still behind)
+
+Correct at every step that measured (24/24 after fixing the CH=16 score-write
+overrun; 14/24 before it). The traffic win is real but the softmax/AV phases need
+scores and per-row state in LDS, which caps occupancy at 1-2 workgroups per CU, and
+the extra barriers per chunk tax the short chunks. The microbench measured K traffic
+with a synthetic q and no softmax - it did not represent the kernel it predicted.
+
+p_attn_qt stays behind BESPOKE_ATTN_R (default off; the shipped path is unchanged
+and 24/24). The promising direction per the profile is not tiling but the inner
+dot: p_attn does f32 dots on unpacked values at 3.7 TFLOP/s against a measured
+49.8 TFLOP/s packed-f16 peak on this die.
