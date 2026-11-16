@@ -1899,3 +1899,19 @@ Entry template:
   with our zero-copy staging kernels (7.9 ms of kernel time per round; Strata moves part of its PCIe share with the
   copy engine, ~3.2 ms DMA per round). Next: stage-block sweep on sim/dbench.sh, then copy-engine staging (the EXL3
   path's dma_pump, Phase V.2) for the GGUF path.
+
+## The decode gap located: staged layers; cache slot size · 2026-11-16 night
+- Per-layer timeline (nsys dec8k, routing → combine): ours 16.34 ms per round in MoE spans (median 299 µs) vs Strata
+  11.85 (median 175 µs); everything between MoEs ours 12.22 vs Strata 14.88 (ours faster). The whole decode gap is
+  inside the MoE step.
+- Within the MoE, by window size (MQ) and whether the layer stages a miss over PCIe (route → CPU gather start): MQ1 92
+  vs 270 µs, MQ2 120 vs 292, MQ4 290 vs 408, MQ8 316 vs 446; staged layers ~23.8 per round → ~3.5-4 ms per round. The
+  CPU gather wait itself is 3.1 ms per round (median 38 µs, p90 171).
+- Copy-engine staging (BESPOKE_STAGE_DMA=1, ported to the GGUF path, bit-identical): slower (dbench 68.6-68.7 vs
+  73.4-73.7 t/s; served dec32k 13.1 / 12.7 vs 12.1 / 11.7) — the pump's per-post latency outweighs its bandwidth. Kept
+  opt-in. Stage blocks 1 / 2 / 8: the default 4 is best.
+- Fewer misses is the lever: Strata's cache holds 8,045 experts in 15.28 GiB (~1.94 MiB average: variable-size blobs);
+  ours 7,770 slots of 2.08 MiB (the largest expert: IQ3_XXS gate/up + IQ4_NL down). Our IQ2_S / Q2_0 layers' experts
+  are ~1.5 MiB, wasting ~28 % of their slots; size-matched slots would hold ~8,900 experts in the same VRAM. Strata
+  also pre-fills its cache from an expert profile (expert-profile.bin, ranked (layer, expert) pairs).
+- Next: size-classed expert cache slots (two classes by layer format), then profile pre-fill / adaptation (A2).
