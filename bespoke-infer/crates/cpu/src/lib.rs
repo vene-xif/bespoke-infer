@@ -22,6 +22,16 @@ pub fn ab_arm() -> u8 {
     AB_ARM.load(Ordering::Relaxed)
 }
 
+/// BESPOKE_AB_FEATURE=a,b,…: host-side variants under test, on in arm 1. Verify graphs are captured per arm, so a
+/// choice made at capture (a kernel, a launch shape) switches with the arm too.
+pub fn ab_feature(name: &str) -> bool {
+    static F: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    ab_arm() == 1
+        && F.get_or_init(|| std::env::var("BESPOKE_AB_FEATURE").map(|v| v.split(',').map(|x| x.trim().to_string()).collect()).unwrap_or_default())
+            .iter()
+            .any(|x| x == name)
+}
+
 pub const BLOCK: usize = 32;
 /// llama.cpp's IQ4_NL grid.
 pub const IQ4NL: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];

@@ -4935,6 +4935,66 @@ extern "C" __global__ void route_topk2(const float* __restrict__ logits, int n, 
     }
 }
 
+// route_topk2's outputs, bit for bit, one warp per row (Strata's route_multi layout: 8 rows per 256-thread block, 16
+// logits per lane in registers, no shared memory or block barriers). n == 512, k <= 16. The softmax sum keeps
+// route_topk2's order: lane l's value i is thread l + 32 i there (warp i), so the 16 per-warp tree sums are added in
+// warp order as bsum does; the picks are the global top-k by (p desc, index asc), as route_topk2's two-level merge.
+extern "C" __global__ void __launch_bounds__(256) route_warp(const float* __restrict__ logits, int n, int k, int* __restrict__ idx,
+                                                         float* __restrict__ wts, int ld, int rows)
+{
+    const int r = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (r >= rows) return;
+    logits += (size_t) r * (ld > 0 ? ld : n);
+    float v[16];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) v[i] = logits[lane + 32 * i];
+    float m = v[0];
+#pragma unroll
+    for (int i = 1; i < 16; ++i) m = fmaxf(m, v[i]);
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, o));
+    float e[16], z = 0.f;
+#pragma unroll
+    for (int i = 0; i < 16; ++i)
+    {
+        e[i] = expf(v[i] - m);
+        float w = e[i];
+        for (int o = 16; o > 0; o >>= 1) w += __shfl_xor_sync(0xffffffff, w, o);
+        z += w;
+    }
+    float p[16];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) p[i] = e[i] / z;
+    float sel = 0.f, tot = 0.f;
+    int myi = 0;
+    for (int j = 0; j < k; ++j)
+    {
+        float bv = p[0];
+        int bi = lane;
+#pragma unroll
+        for (int i = 1; i < 16; ++i)
+            if (p[i] > bv) { bv = p[i]; bi = lane + 32 * i; }
+        for (int o = 16; o > 0; o >>= 1)
+        {
+            const float ov = __shfl_xor_sync(0xffffffff, bv, o);
+            const int oi = __shfl_xor_sync(0xffffffff, bi, o);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if ((bi & 31) == lane)
+        {
+#pragma unroll
+            for (int i = 0; i < 16; ++i)
+                if (i == (bi >> 5)) p[i] = -1.f;
+        }
+        tot += bv;
+        if (j == lane) { sel = bv; myi = bi; }
+    }
+    if (lane < k)
+    {
+        idx[(size_t) r * k + lane] = myi;
+        wts[(size_t) r * k + lane] = sel / tot;
+    }
+}
+
 // qsa_index with the heads in parallel (blockDim = ih * ihd, ihd = 128, ih <= 8) and the rotary angles computed once
 // per position (were: per head, in double). Per-head RMS reductions in the order bsum uses over 128 threads.
 extern "C" __global__ void qsa_index2(const float* __restrict__ qk_raw, float* __restrict__ raw_keys, float* __restrict__ block_keys,

@@ -43,6 +43,8 @@ def main():
     res = {}
     for d in depths:
         for name, n in ((f"pf{d}", 1), (f"dec{d}", int(os.environ.get("DEC_N", "512")))):
+            if os.environ.get("SKIP_PF") and n == 1:   # SKIP_PF=1: decD cold (its own prefill, no cached prefix)
+                continue
             sess, cap = os.environ.get("PROF_SESSION"), os.environ.get("PROF_CAPTURE", "").split(",")
             prof = bool(sess) and name in cap
             if prof:
@@ -50,7 +52,9 @@ def main():
             try:
                 o, r = post(url, inputs[d], n)
                 if n > 1:
-                    r["text_head"] = (o["choices"][0]["message"].get("content") or "")[:200]
+                    txt = o["choices"][0]["message"].get("content") or ""
+                    r["text_head"] = txt[:200]
+                    open(f"{out}/{name}.txt", "w").write(txt)
             except Exception as e:  # an OOM / crash at depth is a result (C1), not a reason to lose the others
                 r = {"error": repr(e)[:500]}
             if prof:

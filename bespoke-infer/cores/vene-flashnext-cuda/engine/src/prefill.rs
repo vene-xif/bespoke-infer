@@ -1400,7 +1400,8 @@ impl<'a> Engine<'a> {
         let first_dense = p0 + 1 <= c.indexer_budget;
         let last_dense = p0 + t <= c.indexer_budget;
         let graphs_on = self.prof.is_none() && std::env::var("BESPOKE_GRAPH").as_deref() != Ok("0") && first_dense == last_dense;
-        let key = (t, (!first_dense) as usize);
+        // one graph set per in-run A/B arm (BESPOKE_AB): capture-time choices follow the arm
+        let key = (t, (!first_dense) as usize + 2 * bespoke_cpu::ab_arm() as usize);
         if graphs_on {
             if !self.graphs_m.contains_key(&key) {
                 if crate::flashnext::vram_log_on() {

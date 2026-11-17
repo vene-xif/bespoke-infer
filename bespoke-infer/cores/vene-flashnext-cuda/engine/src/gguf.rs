@@ -23,7 +23,10 @@ use std::sync::Arc;
 /// occupancy). None: the bucket kernels (gq_mq).
 pub fn gq_chunk(t: usize) -> Option<usize> {
     static C: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    let c = *C.get_or_init(|| std::env::var("BESPOKE_GQ_CHUNK").ok().and_then(|v| v.parse().ok()).filter(|&c: &usize| c == 2 || c == 4).unwrap_or(0));
+    // default 4 (Strata's GRP_NC; cuda L-176: in-run A/B T5 −2.5 % / −5.8 %); BESPOKE_GQ_CHUNK=0 off
+    let c = *C.get_or_init(|| std::env::var("BESPOKE_GQ_CHUNK").ok().and_then(|v| v.parse().ok()).filter(|&c: &usize| c == 0 || c == 2 || c == 4).unwrap_or(4));
+    // BESPOKE_AB_FEATURE=chunk4: arm 1 walks rows 4 at a time (Strata's GRP_NC)
+    let c = if bespoke_cpu::ab_feature("chunk4") { 4 } else { c };
     (c > 0 && t > c).then_some(c)
 }
 

@@ -2608,3 +2608,19 @@ over separate runs carry ±1 ms per round, so 1-5 % effects were unresolvable.
 - Strata's own overlaps on this card (its bench, back to back): STRATA_SIDE_MIXER=0 +3.6-5 %, STRATA_SH_STREAM=0 ~+2 %.
 - nsys node traces inflate small kernels by a few µs each: per-kernel sums made our QSA path look 2× Strata's; the
   in-graph stamps show it level. Use stamps for small-kernel stages.
+
+## L-176 · Chunked 4-row expert kernels default (Strata's GRP_NC); route_warp (Strata's router layout), bit-identical
+- Verify graphs are now captured per in-run A/B arm (key (T, dense + 2·arm)), so capture-time choices are A/B-able:
+  BESPOKE_AB_FEATURE=chunk4 / routewarp.
+- BESPOKE_GQ_CHUNK default 4 (was off, L-171): windows wider than 4 rows walk each expert's rows 4 at a time, as
+  Strata's native_gu_swiglu (GRP_NC = 4, a runtime 1/2/3/4-entry branch). In-run A/B, served, 1,536 tokens: T5 −2.5 %
+  (dec8k, n ≈ 93 per arm) and −5.8 % (dec32k). T1-T4 (unaffected) moved ±6-13 % between arms: the noise floor of
+  medians over 30-60 windows.
+- route_warp: the router top-k one warp per row (Strata's route_multi: 16 logits per lane, no shared memory), 8 rows per
+  block; same softmax sum order as route_topk2 (per-warp trees added in warp order) and the same picks / weights:
+  BESPOKE_ROUTE_CHECK=1 (no graphs) 0 differing ids / weights in 10,240 layer calls. Default (BESPOKE_ROUTE=1 / 2: the
+  old kernels). 7.9 → ~4.6 µs per layer call at 3 rows (Strata's).
+- Greedy 2,048 tokens back to back after both: Strata 9.11 / 9.63 ms/token (dec8k / dec32k), the port 11.17 / 12.05.
+- Open lead: at 32k our greedy acceptance 0.73-0.76 vs Strata 0.82; a decode after a cached prefix ran 2.33-2.39
+  tokens / round vs 2.60-2.61 cold (two pairs; texts differ after ~280 chars, so not yet a matched comparison).
+  tools/depth_points.py: SKIP_PF=1 (cold decD), each decD's text saved as decD.txt.

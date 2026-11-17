@@ -1471,6 +1471,7 @@ pub(crate) struct Kernels {
     qsa_index: CudaFunction,
     qsa_select: CudaFunction,
     route: CudaFunction,
+    route_warp: CudaFunction,
     route_skip: CudaFunction,
     route_cut: CudaFunction,
     cpu_post: CudaFunction,
@@ -2141,6 +2142,16 @@ pub(crate) const HC_NORM_THREADS: u32 = 1024;
 
 pub(crate) fn cfg1(n: usize, threads: u32) -> LaunchConfig {
     LaunchConfig { grid_dim: ((n as u32).div_ceil(threads), 1, 1), block_dim: (threads, 1, 1), shared_mem_bytes: 0 }
+}
+
+/// Router top-k on `route_warp` (Strata's one warp per row; route_topk2's outputs bit for bit): 512 experts, k <= 16,
+/// unless BESPOKE_ROUTE is set (1: route_topk, 2: route_topk2) or the in-run A/B's arm 0 under
+/// BESPOKE_AB_FEATURE=routewarp.
+fn route_warp_on(n: i32, k: i32) -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *V.get_or_init(|| std::env::var("BESPOKE_ROUTE").is_err());
+    let ab = std::env::var("BESPOKE_AB_FEATURE").is_ok_and(|v| v.split(',').any(|x| x == "routewarp"));
+    n == 512 && k <= 16 && on && (!ab || bespoke_cpu::ab_feature("routewarp"))
 }
 
 fn grid(blocks: usize, threads: u32, smem: u32) -> LaunchConfig {
@@ -2963,6 +2974,7 @@ impl<'a> Engine<'a> {
             qsa_index: f(if Self::qsa_index_old() { "qsa_index" } else { "qsa_index2" })?,
             qsa_select: f(if std::env::var("BESPOKE_QSA_SEL").as_deref() == Ok("1") { "qsa_select" } else { "qsa_select2" })?,
             route: f(if std::env::var("BESPOKE_ROUTE").as_deref() == Ok("1") { "route_topk" } else { "route_topk2" })?,
+            route_warp: f("route_warp")?,
             route_skip: f("route_skip_missing")?,
             route_cut: f("route_cut")?,
             cpu_post: f("cpu_post")?,
@@ -5926,9 +5938,14 @@ impl<'a> Engine<'a> {
             (idx.device_ptr(&s).0, rec.device_ptr(&s).0)
         };
         {
-            let mut b = s.launch_builder(&self.k.route);
+            let rw = route_warp_on(n, k);
+            let rows_rw = t as i32;
+            let mut b = s.launch_builder(if rw { &self.k.route_warp } else { &self.k.route });
             b.arg(&logits).arg(&n).arg(&k).arg(&idx_p).arg(&mut wts).arg(&ld);
-            unsafe { b.launch(grid(t, 512, 0))? };
+            if rw {
+                b.arg(&rows_rw);
+            }
+            unsafe { b.launch(if rw { grid((t as usize).div_ceil(8), 256, 0) } else { grid(t, 512, 0) })? };
         }
         let sz = std::mem::size_of::<Desc>();
         let mut gu = tmp::<u8>(&s, 2 * u * sz)?;
@@ -6205,9 +6222,14 @@ impl<'a> Engine<'a> {
         let mut idx = tmp::<i32>(&s, t * nr)?;
         let mut wts = tmp::<f32>(&s, t * nr)?;
         {
-            let mut b = s.launch_builder(&self.k.route);
+            let rw = route_warp_on(n, k);
+            let rows_rw = t as i32;
+            let mut b = s.launch_builder(if rw { &self.k.route_warp } else { &self.k.route });
             b.arg(&logits).arg(&n).arg(&k).arg(&mut idx).arg(&mut wts).arg(&0i32);
-            unsafe { b.launch(grid(t, 512, 0))? };
+            if rw {
+                b.arg(&rows_rw);
+            }
+            unsafe { b.launch(if rw { grid((t as usize).div_ceil(8), 256, 0) } else { grid(t, 512, 0) })? };
         }
         let sz = std::mem::size_of::<Desc>();
         let mut gu = tmp::<u8>(&s, t * 2 * ne * sz)?;
@@ -6323,9 +6345,14 @@ impl<'a> Engine<'a> {
         {
             let mut idx = self.route_idx.slice_mut(l * nr..(l + 1) * nr);
             let mut wts = self.route_w.slice_mut(l * nr..(l + 1) * nr);
-            let mut b = s.launch_builder(&self.k.route);
+            let rw = route_warp_on(n, k);
+            let rows_rw = 1 as i32;
+            let mut b = s.launch_builder(if rw { &self.k.route_warp } else { &self.k.route });
             b.arg(&logits).arg(&n).arg(&k).arg(&mut idx).arg(&mut wts).arg(&0i32);
-            unsafe { b.launch(grid(1, 512, 0))? };
+            if rw {
+                b.arg(&rows_rw);
+            }
+            unsafe { b.launch(if rw { grid((1 as usize).div_ceil(8), 256, 0) } else { grid(1, 512, 0) })? };
         }
         // D.S.W7: BESPOKE_MTP_TOPK=m — the draft layer uses only its m highest-weight experts (drafts change, outputs
         // stay exact: verify decides).
@@ -6352,9 +6379,14 @@ impl<'a> Engine<'a> {
             let lg2 = self.gemv(&format!("{}.mlp.gate.weight", layer_name(&c, l + 1)), x)?;
             let mut idx = self.pred_idx.slice_mut((l + 1) * nr..(l + 2) * nr);
             let mut wts = self.pred_w.slice_mut((l + 1) * nr..(l + 2) * nr);
-            let mut b = s.launch_builder(&self.k.route);
+            let rw = route_warp_on(n, k);
+            let rows_rw = 1 as i32;
+            let mut b = s.launch_builder(if rw { &self.k.route_warp } else { &self.k.route });
             b.arg(&lg2).arg(&n).arg(&k).arg(&mut idx).arg(&mut wts).arg(&0i32);
-            unsafe { b.launch(grid(1, 512, 0))? };
+            if rw {
+                b.arg(&rows_rw);
+            }
+            unsafe { b.launch(if rw { grid((1 as usize).div_ceil(8), 256, 0) } else { grid(1, 512, 0) })? };
         }
         let sz = std::mem::size_of::<Desc>();
         let slot = MOE_SLOT_DESCS * sz;
@@ -7251,9 +7283,14 @@ impl<'a> Engine<'a> {
         {
             let mut idx = self.route_idx.slice_mut(l * nr..(l + 1) * nr);
             let mut wts = self.route_w.slice_mut(l * nr..(l + 1) * nr);
-            let mut b = s.launch_builder(&self.k.route);
+            let rw = route_warp_on(n, kk);
+            let rows_rw = 1 as i32;
+            let mut b = s.launch_builder(if rw { &self.k.route_warp } else { &self.k.route });
             b.arg(&logits).arg(&n).arg(&kk).arg(&mut idx).arg(&mut wts).arg(&0i32);
-            unsafe { b.launch(grid(1, 512, 0))? };
+            if rw {
+                b.arg(&rows_rw);
+            }
+            unsafe { b.launch(if rw { grid((1 as usize).div_ceil(8), 256, 0) } else { grid(1, 512, 0) })? };
         }
         // Nothing is staged on this path: records -1 (the cache admits by host-to-device copies).
         {
@@ -7340,9 +7377,14 @@ impl<'a> Engine<'a> {
         {
             let mut idx = self.route_all.slice_mut(base..base + t * nr);
             let mut wts = tmp::<f32>(&s, t * nr)?;
-            let mut b = s.launch_builder(&self.k.route);
+            let rw = route_warp_on(n, kk);
+            let rows_rw = t as i32;
+            let mut b = s.launch_builder(if rw { &self.k.route_warp } else { &self.k.route });
             b.arg(&logits).arg(&n).arg(&kk).arg(&mut idx).arg(&mut wts).arg(&0i32);
-            unsafe { b.launch(grid(t, 512, 0))? };
+            if rw {
+                b.arg(&rows_rw);
+            }
+            unsafe { b.launch(if rw { grid((t as usize).div_ceil(8), 256, 0) } else { grid(t, 512, 0) })? };
             self.gg_wts = Some(wts);
         }
         for (buf, off, len) in [(self.rec_all.slice(base..base + t * nr).device_ptr(&s).0, 0, t * nr),
@@ -7424,9 +7466,32 @@ impl<'a> Engine<'a> {
         let mut wts = tmp::<f32>(&s, nq)?;
         {
             let mut idx = self.route_all.slice_mut(base..base + nq);
-            let mut b = s.launch_builder(&self.k.route);
+            let rw = route_warp_on(n, kk);
+            let rows_rw = t as i32;
+            let mut b = s.launch_builder(if rw { &self.k.route_warp } else { &self.k.route });
             b.arg(&logits).arg(&n).arg(&kk).arg(&mut idx).arg(&mut wts).arg(&0i32);
-            unsafe { b.launch(grid(t, 512, 0))? };
+            if rw {
+                b.arg(&rows_rw);
+            }
+            unsafe { b.launch(if rw { grid((t as usize).div_ceil(8), 256, 0) } else { grid(t, 512, 0) })? };
+            // BESPOKE_ROUTE_CHECK=1 (debug, no graphs: BESPOKE_GRAPH=0): route_topk2 on the same logits, outputs compared
+            if rw && std::env::var("BESPOKE_ROUTE_CHECK").as_deref() == Ok("1") {
+                let mut i2 = tmp::<i32>(&s, nq)?;
+                let mut w2 = tmp::<f32>(&s, nq)?;
+                let mut b = s.launch_builder(&self.k.route);
+                b.arg(&logits).arg(&n).arg(&kk).arg(&mut i2).arg(&mut w2).arg(&0i32);
+                unsafe { b.launch(grid(t, 512, 0))? };
+                let (a, bb) = (s.clone_dtoh(&idx)?, s.clone_dtoh(&i2)?);
+                let (wa, wb) = (s.clone_dtoh(&wts)?, s.clone_dtoh(&w2)?);
+                let bad = a.iter().zip(&bb).filter(|(x, y)| x != y).count() + wa.iter().zip(&wb).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+                use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+                static N: AtomicU64 = AtomicU64::new(0);
+                static B: AtomicU64 = AtomicU64::new(0);
+                B.fetch_add(bad as u64, Relaxed);
+                if N.fetch_add(1, Relaxed) % 2048 == 2047 {
+                    eprintln!("[route check] 2048 layer calls: {} differing ids / weights", B.swap(0, Relaxed));
+                }
+            }
         }
         // The last row's routing / staging record into route_idx / stage_rec: only read by single-row steps' cache update
         // and debug consumers (verify rounds read route_all / rec_all, rec_direct). BESPOKE_MOE_LASTROW=0 skips the two
