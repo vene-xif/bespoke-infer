@@ -258,6 +258,16 @@ reaches the layer.
       autoquant search is, as far as we know, new (research roundup 2026-11-07).
 - [ ] D4 **Vision** (owner, 2026-11-16: after parity + 10 %) — plan below ("D4 · Vision plan").
 - (D3 MTP parking moved into parity work as B5 — owner, 2026-11-16: it is a Strata mechanism.)
+- [ ] D5 **Ideas mined from the Strata forks** (owner, 2026-11-17: after Strata parity — until then no new clever
+      solutions, only our existing plumbing brought to Strata's level). Source: `bespoke-infer/tools/parity/forks/`
+      (RESULTS-2026-11-17.md; both forks built on VENE under `/mnt/barbara/bespoke/forks/`).
+  - [ ] D5.1 **Decode without PCIe staging** (adamant / Basalt): every cache miss goes to the CPU tier, `pcie=0.0%` on
+        every decode request, 87-91 % cache hits; adamant decodes ~4 % faster than Strata at 32k on VENE. Our stamps show
+        the PCIe stage copy slows the resident experts beside it by 44-55 % (cuda L-170).
+  - [ ] D5.2 **Smaller expert-cache slots** (adamant): 8,518 slots in 16.21 GiB (1.95 MiB per slot) vs our 7,770 of
+        2.08 MiB.
+  - [ ] D5.3 **adamant's tuned MTP drafter** (`mtp/dense` of the official packs, a self-distilled draft layer; the
+        Basalt repo's `convert/mtp/rt/dense.bin`, ~116 MB — ask before downloading).
 
 ### D4 · Vision plan (researched with the owner, 2026-11-16)
 
@@ -423,6 +433,8 @@ flip-refinement of the bundle in place (MACaQ-R's method; same formats, no engin
 table; **EXL3** — UD's allocation as a recipe, a post-LDLQ coordinate-descent pass over tiles, the vector trellis.
 Idea, lineage and first experiments:
 `docs/quant-study/08-ud-allocation-better-coder.md`; EXL3 quantizer internals: `docs/quant-study/09`.
+- [ ] **Basalt's / adamant's own quant** (owner, 2026-11-17: look into after parity): the GSQ-RCO IQ3_S packs Basalt ships
+      (`Qwen3.8-FN-GSQ-RCO-IQ3_S.basalt`) and its pack format (`docs/model-file.md` in nixcat-dev/adamant).
 
 ## Parked (not on this plan)
 
