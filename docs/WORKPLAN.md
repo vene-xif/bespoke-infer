@@ -24,6 +24,37 @@ every finished step (see HANDOFF §3).
 - Every optimization is a toggle with measured speed / memory / quality; defaults change only on a measured win.
 - VENE: GPU work under `flock /mnt/barbara/bespoke/gpu.lock`; one engine at a time; build in your own worktree.
 
+## P · Decode parity — TOP PRIORITY (2026-11-18, after cuda L-182..L-184)
+
+Standing at L-184 (same session, ms/token ours vs Strata): sampled dec8k 11.3 vs 10.5, dec32k 12.5-13.2 vs 10.9-11.0;
+greedy dec8k 10.4-10.7 vs 9.1-9.4, dec32k 11.1-11.7 vs 9.7-10.1. Per round at parity under nsys graph tracing. Build
+with `cargo build --release -p vene-flashnext-cuda` (plain builds skip the CUDA crate); prove A/Bs with `spinctl`.
+
+- [ ] P1 **What Strata gains untraced (~2.5 ms / round).** Under graph tracing both engines' rounds match; untraced
+      Strata is ~2.5-2.9 ms per round faster, we are not. Measure both untraced at fixed widths with in-graph stamps only
+      (per-round GPU busy vs idle, gaps between graphs); read Strata's verify.cpp window loop for cross-round overlap
+      (draft beside commit, early next-window launch, side branches); port what we lack.
+      Done when: untraced fixed-width windows within ±0.5 ms of Strata's (16.1 / 20.9 / 24.1 / 28.3 ms at T1..T4).
+- [ ] P2 **32k KV-streaming overflow.** Per 1024 tokens at 32k: 765 MB re-copied from RAM, 207 evictions, overflow 619
+      (masked pages — a correctness issue too). Size the pool for prompt + generation or match Strata's ring sizing.
+      Done when: overflow and evictions 0 at 32k; in-run A/B + KL pass.
+- [ ] P3 **CPU tier at 32k sampled.** 94 µs per expert vs Strata 81 (32k greedy: 80 vs 80). Find what runs beside the
+      CPU window only on the sampled path (n-gram prefetch I/O, sampler host work, KV copies); pin or defer it.
+      Done when: ≤ 82 µs per expert at 32k sampled.
+- [ ] P4 **Router + plan stage (~0.5 ms / window at T4).** Ours ~33 µs per layer vs ~21. Faster router GEMV (bf16
+      512 × 2560, now a block per row, ~10 µs); the doorbell's activation copy to host on a side stream beside the
+      router GEMV instead of one block inside the fused head.
+      Done when: router + plan stamps ≤ 1.02 ms per window at T4; bit-identical or KL-passed; in-run A/B wins.
+- [ ] P5 **GDN in_proj_ab (+0.18 ms / window).** The bf16 multi-row GEMV (block per output row, every block re-reads all
+      T activation rows) → several output rows per block, as Strata's multi-row mmvf.
+      Done when: "G ab proj" ≤ 0.1 ms per window at T4; token-exact on dbench.
+- [ ] P6 **QSA attention core (+0.3-0.4 ms / window at T4).** Our indexer score / select / attention kernels vs
+      Strata's block_scores_rows / block_topk_wide / attn_chunk at equal widths (its qsa_rows_bench + ours); port
+      what loses. Done when: "Q attention core" at T4 within 0.1 ms of Strata's at 8k and 32k.
+- [ ] P7 **Final served verification (gate).** Interleaved served A/B vs Strata — sampled (the target metric) and
+      greedy, seeds 11 / 22, 8k and 32k, ≥ 2 reps; KL on every adopted non-identical change; LOG / STATUS updated.
+      Parity = ours ≤ Strata on every point.
+
 ## 0 · Quick wins (do first)
 
 - [x] Q1 **Grammar-constrained `tool_choice: auto`** (owner, 2026-11-16). Today only `required` / named tool choices and
