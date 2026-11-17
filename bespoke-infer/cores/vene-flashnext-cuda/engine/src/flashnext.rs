@@ -1549,6 +1549,8 @@ pub(crate) struct Kernels {
     ab_spin: CudaFunction,
     topk32_part_rows: CudaFunction,
     topk32_merge_rows: CudaFunction,
+    ple_gate_rows: CudaFunction,
+    ple_conv_rows: CudaFunction,
     qsa_score_g: CudaFunction,
     qsa_select2_r: CudaFunction,
     attn_partial_gqa_r: CudaFunction,
@@ -3090,6 +3092,8 @@ impl<'a> Engine<'a> {
             ab_spin: f("ab_spin")?,
             topk32_part_rows: f("topk32_part_rows")?,
             topk32_merge_rows: f("topk32_merge_rows")?,
+            ple_gate_rows: f("ple_gate_rows")?,
+            ple_conv_rows: f("ple_conv_rows")?,
             qsa_score_g: f("qsa_score_g")?,
             qsa_select2_r: f("qsa_select2_r")?,
             attn_partial_gqa_r: f("attn_partial_gqa_r")?,
@@ -4456,6 +4460,44 @@ impl<'a> Engine<'a> {
         let mut b = s.launch_builder(&self.k.add);
         b.arg(hs).arg(&out).arg(&n);
         unsafe { b.launch(cfg1(h * hc, 256))? };
+        Ok(())
+    }
+
+    /// cuda L-183: ple_core_m for all t verify rows at once (commit path): projections over the rows (gemv_t), norms
+    /// over t · hc groups, ple_gate_rows, ple_conv_rows, one add — the per-row arithmetic of t ple_core_m calls.
+    /// hs [t][hc · h] updated in place, e [t][ple_embed_dim].
+    pub(crate) fn ple_core_rows(&mut self, l: usize, hs: &mut CudaSlice<f32>, e: &CudaSlice<f32>, t: usize) -> Result<()> {
+        use cudarc::driver::DevicePtr;
+        let c = self.cfg.clone();
+        let (h, hc) = (c.hidden_size, c.hc_count);
+        let p = format!("{P}.layers.{l}.ple");
+        let s = self.gpu.stream.clone();
+        let key = self.gemv_t(&format!("{p}.key_proj.weight"), e, t)?;
+        let value = self.gemv_t(&format!("{p}.value_proj.weight"), e, t)?;
+        let keyn = self.rmsnorm(&key, &format!("{p}.norm_key.weight"), h, t * hc)?;
+        let qn = self.rmsnorm(hs, &format!("{p}.norm_query.weight"), h, t * hc)?;
+        let mut gv = tmp::<f32>(&s, t * h * hc)?;
+        let hi = h as i32;
+        {
+            let mut b = s.launch_builder(&self.k.ple_gate_rows);
+            b.arg(&keyn).arg(&qn).arg(&value).arg(&mut gv).arg(&hi);
+            unsafe { b.launch(LaunchConfig { grid_dim: (hc as u32, t as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })? };
+        }
+        let gvn = self.rmsnorm(&gv, &format!("{p}.norm_conv.weight"), h, t * hc)?;
+        let w = dget(&self.dense, &format!("{p}.conv1d.weight"))?;
+        let mut out = tmp::<f32>(&s, t * h * hc)?;
+        let ch = (h * hc) as i32;
+        let rows = self.g_terms.as_ref().ok_or_else(|| anyhow!("ple verify: term buffers missing"))?[4].device_ptr(&s).0;
+        let ti = t as i32;
+        {
+            let mut b = s.launch_builder(&self.k.ple_conv_rows);
+            b.arg(&gvn).arg(&gv).arg(&self.ple_hist).arg(&rows).arg(&ti).arg(&w.data).arg(&w.wtype).arg(&mut out).arg(&ch);
+            unsafe { b.launch(cfg1(t * h * hc, 256))? };
+        }
+        let n = (t * h * hc) as i32;
+        let mut b = s.launch_builder(&self.k.add);
+        b.arg(hs).arg(&out).arg(&n);
+        unsafe { b.launch(cfg1(t * h * hc, 256))? };
         Ok(())
     }
 

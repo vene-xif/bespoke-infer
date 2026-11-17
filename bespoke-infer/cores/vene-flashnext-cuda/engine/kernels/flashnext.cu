@@ -786,6 +786,49 @@ extern "C" __global__ void ple_conv_v(const float* __restrict__ gvn, const float
     out[c] = gv[c] + silu_(acc);
 }
 
+// cuda L-183: ple_gate for the t rows of a verify in one launch (grid (hc, t)); row r's keyn / qn / gv at r * hc * h,
+// its value at r * h. The same arithmetic as ple_gate per row.
+extern "C" __global__ void ple_gate_rows(const float* __restrict__ keyn, const float* __restrict__ qn, const float* __restrict__ value,
+                                         float* __restrict__ gv, int h)
+{
+    const size_t r = blockIdx.y, hc = gridDim.x;
+    keyn += r * hc * h;
+    qn += r * hc * h;
+    value += r * h;
+    gv += r * hc * h;
+    int st = blockIdx.x;
+    float acc = 0.f;
+    for (int i = threadIdx.x; i < h; i += blockDim.x) acc += keyn[st * h + i] * qn[st * h + i];
+    float g = bsum(acc) / sqrtf((float) h);
+    g = sqrtf(fmaxf(fabsf(g), 1e-6f)) * (g > 0.f ? 1.f : (g < 0.f ? -1.f : 0.f));
+    float sg = sigm(g);
+    for (int i = threadIdx.x; i < h; i += blockDim.x) gv[st * h + i] = sg * value[i];
+}
+
+// cuda L-183: ple_conv_v for all t verify rows in one launch: row r's taps reach back into this window's earlier rows'
+// inputs (gvn rows r - back, which ple_conv_v read from `rows` after earlier launches stored them) or the committed
+// history; the same expressions in the same order, rows[r] stored as before.
+extern "C" __global__ void ple_conv_rows(const float* __restrict__ gvn, const float* __restrict__ gv, const float* __restrict__ hist,
+                                         float* __restrict__ rows, int t, const void* __restrict__ w, int wtype,
+                                         float* __restrict__ out, int ch)
+{
+    const int K = 4, DIL = 3, HL = (K - 1) * DIL;
+    long i = (long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long) t * ch) return;
+    const int r = (int) (i / ch), c = (int) (i % ch);
+    const float* hs = hist + (size_t) c * HL;
+    float x = gvn[(size_t) r * ch + c];
+    float acc = ldw(w, wtype, c * K + 3) * x;
+    for (int j = 0; j < K - 1; ++j)
+    {
+        int back = (K - 1 - j) * DIL;
+        float hv = back <= r ? gvn[(size_t) (r - back) * ch + c] : hs[HL - back + r];
+        acc += ldw(w, wtype, c * K + j) * hv;
+    }
+    rows[(size_t) r * ch + c] = x;
+    out[(size_t) r * ch + c] = gv[(size_t) r * ch + c] + silu_(acc);
+}
+
 // The PLE history advanced by the first `keep` verify rows: the last HL of [hist, rows[0 .. keep)].
 extern "C" __global__ void ple_commit(float* __restrict__ hist, const float* __restrict__ rows, int ch, int keep)
 {

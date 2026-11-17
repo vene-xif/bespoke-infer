@@ -1737,13 +1737,20 @@ impl<'a> Engine<'a> {
                     s.memcpy_dtod(&hs, &mut ph.slice_mut(0..t * row))?;
                     self.spec_ple_hs = Some(ph);
                 }
-                for r in 0..t {
-                    let mut hr = tmp::<f32>(&s, row)?;
-                    s.memcpy_dtod(&hs.slice(r * row..(r + 1) * row), &mut hr)?;
-                    let mut ng = tmp::<f32>(&s, c.ple_embed_dim)?;
-                    s.memcpy_dtod(&self.ng_m_dev.slice(r * c.ple_embed_dim..(r + 1) * c.ple_embed_dim), &mut ng)?;
-                    self.ple_core_m(l, &mut hr, &ng, if commit { Some(r) } else { None })?;
-                    s.memcpy_dtod(&hr, &mut hs.slice_mut(r * row..(r + 1) * row))?;
+                // cuda L-183: all rows at once (ple_core_rows; BESPOKE_PLE_ROWS=0 or feature plerow: row by row)
+                if commit && t > 1 && std::env::var("BESPOKE_PLE_ROWS").as_deref() != Ok("0") && !bespoke_cpu::ab_feature("plerow") {
+                    let mut ng = tmp::<f32>(&s, t * c.ple_embed_dim)?;
+                    s.memcpy_dtod(&self.ng_m_dev.slice(0..t * c.ple_embed_dim), &mut ng)?;
+                    self.ple_core_rows(l, &mut hs, &ng, t)?;
+                } else {
+                    for r in 0..t {
+                        let mut hr = tmp::<f32>(&s, row)?;
+                        s.memcpy_dtod(&hs.slice(r * row..(r + 1) * row), &mut hr)?;
+                        let mut ng = tmp::<f32>(&s, c.ple_embed_dim)?;
+                        s.memcpy_dtod(&self.ng_m_dev.slice(r * c.ple_embed_dim..(r + 1) * c.ple_embed_dim), &mut ng)?;
+                        self.ple_core_m(l, &mut hr, &ng, if commit { Some(r) } else { None })?;
+                        s.memcpy_dtod(&hr, &mut hs.slice_mut(r * row..(r + 1) * row))?;
+                    }
                 }
             }
             self.mark("m_ple")?;
