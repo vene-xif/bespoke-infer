@@ -1455,6 +1455,19 @@ impl bespoke_serve::Backend for GpuBackend<'_> {
         }
         Ok(out)
     }
+    fn draft_exact(&mut self, last: u32, n: usize) -> Result<Vec<u32>> {
+        if !self.spec_ready {
+            return Ok(vec![]);
+        }
+        let mut out = vec![];
+        let mut prev = last;
+        for i in 0..n {
+            let (t, _) = self.eng.mtp_draft(prev, i)?;
+            out.push(t);
+            prev = t;
+        }
+        Ok(out)
+    }
     fn draft_topk(&mut self, prev: u32, offset: usize) -> Result<Option<Vec<(u32, f32)>>> {
         if !self.spec_ready || !self.eng.has_mtp() {
             return Ok(None);

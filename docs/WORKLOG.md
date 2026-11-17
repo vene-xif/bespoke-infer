@@ -2059,3 +2059,6 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
 - MoE head fused into one kernel (gq_route_plan, bit-identical): −3..5 % per window at T2..T4.
 - Next: fewer dependent graph nodes on the MoE critical path (gather/combine, hits launch pair, quantize), router GEMV,
   then re-compare served against Strata.
+- (cuda L-183) Greedy decode copied full logits whenever a logit bias was set (the benches bias the thinking tags):
+  device picks now honour non-positive biases exactly. Greedy dec8k 10.08, dec32k 11.12 ms/token vs Strata 9.2-9.6 /
+  9.9. Remaining: QSA attention / GDN projections / PLE per row, MTP drafting, accept (0.37 ms vs Strata 0.01).

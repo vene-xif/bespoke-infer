@@ -2745,3 +2745,19 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
   reverted.
 - Remaining vs Strata (sampled fixed-width windows): T1 19.2 vs 16.8, T2 20.9 vs 21.6, T3 26.2 vs 24.9, T4 31.0 vs 29.5
   ms (before the fused head).
+
+## L-183 · Greedy decode: device picks under logit bias; window timing on the greedy path
+- The greedy serve path never fed DecTiming; it does now (draft / verify / accept loop / accept), and
+  BESPOKE_SPEC_T_CYCLE now forces window widths there too (`Backend::draft_exact`).
+- The benches (and chat clients) send `logit_bias` −100 on the thinking tags; any bias disabled the greedy device picks,
+  so every verify copied all rows' full logits (0.45 ms) and argmaxed 248k floats per row on the host (0.29 ms before
+  the accept loop + 0.39 ms in it per round). Non-positive biases (< 32 of them) keep the device picks exact — tokens
+  outside a row's top 32 cannot win — so the picks now apply the bias to the candidates (the sampled path's
+  `cands_exact` rule). Host accept loop 0.69 → 0.003 ms per round; greedy served dec8k 11.0-11.5 → 10.08, dec32k
+  ~12.1 → 11.12 ms/token (Strata same session 9.21-9.61 / 9.86).
+- Ruled out on the way (host): token sends 6 µs per round; CUDA spin / yield / block: no difference in host costs;
+  NVIDIA IRQ on CPU 7, TSC clocksource. GPU runs at its software power cap (throttle 0x4, ~275 W) on both engines:
+  clocks 1.5-1.85 GHz between runs, hence ±10 % run-to-run — only interleaved or in-run comparisons count.
+- Strata's draft rule (`specstrata`) in-run: worse (more drafts, lower acceptance): 8k 11.47 vs 11.62, 32k 12.02 vs
+  12.61 ms/token. Stage stamps, greedy fixed T (stamped): T2 / T3 / T4 17.9 / 22.2 / 27.3 vs Strata 19.4 / 22.6 / 27.3 ms;
+  MoE 15.2 vs 15.6, hc 3.7 vs 4.9, GDN projections +0.64, QSA attention core +0.32, PLE ~+0.5 at T4.

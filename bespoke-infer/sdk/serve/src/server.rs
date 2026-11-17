@@ -233,13 +233,18 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
             sfx.append(&job.prompt);
         }
         let mut dt = DecTiming::default();
+        let (mut send_s, mut pre_loop_s, mut loop_s) = (0f64, 0f64, 0f64);
         let ab_period: Option<usize> = std::env::var("BESPOKE_AB").ok().and_then(|v| v.parse().ok()).filter(|&p: &usize| p >= 1);
         let t_cycle: Vec<usize> = std::env::var("BESPOKE_SPEC_T_CYCLE")
             .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).filter(|&t: &usize| t >= 1).collect())
             .unwrap_or_default();
+        // Non-positive logit biases keep the device picks exact (cuda L-183): every token outside a row's top 32 has a
+        // logit <= the 32nd's, so with at least one unbiased candidate the biased argmax is among the candidates
+        // (the bench and chat clients bias the thinking tags by -100: the host path copied every row's full logits).
+        let bias_ok = job.params.logit_bias.iter().all(|&(_, b)| b <= 0.0) && job.params.logit_bias.len() < 32;
         let greedy_dev = cons.is_none()
             && job.params.temperature <= 0.0
-            && job.params.logit_bias.is_empty()
+            && bias_ok
             && job.params.presence_penalty == 0.0
             && job.params.frequency_penalty == 0.0
             && job.params.repetition_penalty == 1.0
@@ -445,19 +450,43 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
                 };
                 continue;
             }
+            // BESPOKE_SPEC_T_CYCLE on the greedy path too: exactly T - 1 drafts this round (a T = 1 round drafts once and drops it)
+            let forced_g: Option<usize> = t_cycle.get(rounds % t_cycle.len().max(1)).map(|&t| t.saturating_sub(1).min(k));
             let drafts = if use_l > 0 {
                 lookup_rounds += 1;
                 lk[..use_l].to_vec()
+            } else if let Some(d) = forced_g {
+                let mut v = backend.draft_exact(tok, d.max(1))?;
+                v.truncate(d);
+                v
             } else {
                 backend.draft(tok, k)?
             };
             let mut rows = vec![tok];
             rows.extend(&drafts);
+            let tv0 = std::time::Instant::now();
             // Plain greedy (no grammar, bias or penalty): each row's argmax is its device-side top candidate (descending,
             // ties by the lower id — the host argmax's rule), so no full-vocabulary logits cross to the host
             // (BESPOKE_GREEDY_DEV=0: the host path). Strata picks on the device as well.
-            let picks: Option<Vec<u32>> = if greedy_dev { backend.verify_cands(&rows)?.map(|c| c.iter().map(|r| r[0].0).collect()) } else { None };
+            // each row: the max of logit + bias over its candidates (descending, ties by the lower id): sample()'s argmax
+            let bias = &job.params.logit_bias;
+            let pick = |r: &Vec<(u32, f32)>| -> u32 {
+                if bias.is_empty() {
+                    return r[0].0;
+                }
+                let mut best = (r[0].0, f32::NEG_INFINITY);
+                for &(t, v) in r {
+                    let v = v + bias.iter().filter(|b| b.0 == t).map(|b| b.1).sum::<f32>();
+                    if v > best.1 || (v == best.1 && t < best.0) {
+                        best = (t, v);
+                    }
+                }
+                best.0
+            };
+            let picks: Option<Vec<u32>> = if greedy_dev { backend.verify_cands(&rows)?.map(|c| c.iter().map(pick).collect()) } else { None };
             let mut ls = if picks.is_some() { vec![] } else { backend.verify(&rows)? };
+            let tv1 = std::time::Instant::now();
+            dt.add(&[(tv0 - ts).as_secs_f64(), (tv1 - tv0).as_secs_f64()], rows.len());
             rounds += 1;
             drafted += drafts.len();
             let mut keep = 1;
@@ -468,6 +497,8 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
                 Some(p) => p[0],
                 None => sample(&ls[0], &job.params, &generated, plen + generated.len() as u64),
             };
+            let tl0 = std::time::Instant::now();
+            pre_loop_s += (tl0 - tv1).as_secs_f64();
             let mut done = false;
             for (j, &d) in drafts.iter().enumerate() {
                 if next != d {
@@ -486,7 +517,10 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
                 if lookup_on {
                     sfx.append(&[d]);
                 }
-                if job.out.send(Ok(d)).is_err() || generated.len() >= job.max_tokens {
+                let tsend = std::time::Instant::now();
+                let gone = job.out.send(Ok(d)).is_err();
+                send_s += tsend.elapsed().as_secs_f64();
+                if gone || generated.len() >= job.max_tokens {
                     done = true;
                     break;
                 }
@@ -498,7 +532,11 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
                     None => sample(&ls[j + 1], &job.params, &generated, plen + generated.len() as u64),
                 };
             }
+            let ta0 = std::time::Instant::now();
+            loop_s += (ta0 - tl0).as_secs_f64();
             backend.accept(keep)?;
+            // BESPOKE_DEC_TIMING on the greedy path too: sample = the host's accept loop (token sends included)
+            dt.add_tail((ta0 - tv1).as_secs_f64(), ta0.elapsed().as_secs_f64(), keep, ts.elapsed().as_secs_f64());
             step_s += ts.elapsed().as_secs_f64();
             if lookup_on {
                 pol.observe(use_l > 0, rows.len(), accepted - acc0, drafts.len(), lm, ts.elapsed().as_secs_f64() * 1e3);
@@ -508,8 +546,9 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
             }
             tok = next;
         }
-        eprintln!("spec: {rounds} rounds, {drafted} drafts, {accepted} accepted ({:.2} tokens per round){}",
-                  generated.len() as f64 / rounds.max(1) as f64,
+        eprintln!("spec: {rounds} rounds, {drafted} drafts, {accepted} accepted ({:.2} tokens per round), token sends {:.3} ms, pre-loop {:.3} ms, loop {:.3} ms per round{}",
+                  generated.len() as f64 / rounds.max(1) as f64, send_s * 1e3 / rounds.max(1) as f64, pre_loop_s * 1e3 / rounds.max(1) as f64,
+                  loop_s * 1e3 / rounds.max(1) as f64,
                   if lookup_on { format!("; {lookup_rounds} lookup rounds of {lk_props} proposals (mean {:.1} tokens)", lk_len as f64 / lk_props.max(1) as f64) } else { String::new() });
         n_drafted = drafted;
         n_accepted = accepted;

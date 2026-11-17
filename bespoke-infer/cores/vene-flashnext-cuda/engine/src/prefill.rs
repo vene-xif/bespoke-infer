@@ -1342,9 +1342,11 @@ impl<'a> Engine<'a> {
     /// Batched decode step, graph-captured per (T, QSA bucket): same math as `step_multi`, built from the decode
     /// kernels (positions come from the per-row scalars on the device) so a graph replays at any position.
     pub fn step_multi2(&mut self, tokens: &[u32], ngram_ids: &[Vec<u64>]) -> Result<Vec<Vec<f32>>> {
+        let hzp = std::time::Instant::now();
         self.flush_cache()?;
         self.cache_land()?;
         self.gdn_settle()?;
+        let t_pre = hzp.elapsed();
         let c = self.cfg.clone();
         let (h, hc, t) = (c.hidden_size, c.hc_count, tokens.len());
         ensure!((1..=8).contains(&t) && ngram_ids.len() == t, "step_multi2: 1..=8 tokens");
@@ -1464,22 +1466,23 @@ impl<'a> Engine<'a> {
             s.clone_dtoh(&self.logits_m_dev.slice(0..t * c.vocab_size))?
         };
         let hz4 = std::time::Instant::now();
+        self.route_rows = tokens.len();
+        self.cache_update_deferred()?;
+        self.route_rows = 1;
         if std::env::var("BESPOKE_HOST_TIME").is_ok() {
             use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
             static N: AtomicU64 = AtomicU64::new(0);
-            static A: [AtomicU64; 6] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
-            for (i, d) in [hz1 - hz0, hz2 - hz1, hz3 - hz2, hz4 - hz3, t_emb, t_ng].iter().enumerate() {
+            static A: [AtomicU64; 8] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+                                        AtomicU64::new(0), AtomicU64::new(0)];
+            for (i, d) in [hz1 - hz0, hz2 - hz1, hz3 - hz2, hz4 - hz3, t_emb, t_ng, t_pre, hz4.elapsed()].iter().enumerate() {
                 A[i].fetch_add(d.as_nanos() as u64, Relaxed);
             }
             if N.fetch_add(1, Relaxed) % 64 == 63 {
                 let f = |i: usize| A[i].swap(0, Relaxed) as f64 / 64e6;
-                eprintln!("[step_multi2] host prep {:.2} ms (embedding {:.2}, n-gram rows {:.2}, {} ids per row), launch {:.2} ms, GPU wait {:.2} ms, logits copy {:.2} ms",
-                          f(0), f(4), f(5), ngram_ids[0].len(), f(1), f(2), f(3));
+                eprintln!("[step_multi2] flush/land/settle {:.2} ms, host prep {:.2} ms (embedding {:.2}, n-gram rows {:.2}, {} ids per row), launch {:.2} ms, GPU wait {:.2} ms, logits copy {:.2} ms, cache update {:.2} ms",
+                          f(6), f(0), f(4), f(5), ngram_ids[0].len(), f(1), f(2), f(3), f(7));
             }
         }
-        self.route_rows = tokens.len();
-        self.cache_update_deferred()?;
-        self.route_rows = 1;
         if self.cands_mode {
             return Ok(vec![vec![]; t]);
         }
