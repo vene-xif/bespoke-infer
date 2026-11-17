@@ -12,7 +12,7 @@ use anyhow::{ensure, Result};
 use bespoke_cpu::gguf::{GgExp, Job};
 use bespoke_model::flashnext::Config;
 use cudarc::driver::sys;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::Arc;
 
 /// G.S3 P1 (Strata's prompt CPU share): a prefill task for the worker — jobs over host rows `x` (t × h), outputs into
@@ -36,9 +36,6 @@ pub(crate) struct GgCpu {
     pub(crate) seq: cudarc::driver::CudaSlice<u32>,
     /// Per layer: may its misses go to the CPU (both expert types supported).
     pub(crate) layer_ok: Vec<bool>,
-    /// BESPOKE_CPU_EARLY: the engine's host residency table ([layer][expert] slot or < 0), the worker's plan input — the
-    /// same values gq_uplan2 reads from the device copy (uploaded before every step, unchanged while a step runs).
-    pub(crate) resid: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
@@ -58,10 +55,12 @@ fn ty_id(t: bespoke_sdk_weights::gguf::GgmlType) -> u32 {
     }
 }
 
-/// BESPOKE_CPU_EARLY=1: doorbell posts (gq_cpu_doorbell right after routing; the worker plans its jobs).
+/// Doorbell posts (gq_cpu_doorbell right after routing; the worker plans its jobs; BESPOKE_CPU_EARLY=0: the plan-then-post
+/// path). Served A/B ×3 2026-11-17 (cuda L-169): same-text seeds −0.13 ms per round (predicted −0.15), within noise;
+/// BESPOKE_CPU_EARLY_CHECK=1 found 0 plan mismatches in 30,720 layer posts.
 pub(crate) fn cpu_early() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("BESPOKE_CPU_EARLY").as_deref() == Ok("1"))
+    *V.get_or_init(|| std::env::var("BESPOKE_CPU_EARLY").as_deref() != Ok("0"))
 }
 
 /// BESPOKE_GQ_CPU: misses per layer for the CPU tier (0 = off).
@@ -101,11 +100,9 @@ impl GgCpu {
         let stop = Arc::new(AtomicBool::new(false));
         let pf = Arc::new(PfSlot { flag: AtomicI32::new(0), task: std::sync::Mutex::new(None) });
         let (layers2, ranges2) = (layers.clone(), ranges.clone());
-        let resid = Arc::new(AtomicUsize::new(0));
         let worker = {
             let stop = stop.clone();
             let pf = pf.clone();
-            let resid = resid.clone();
             let hp = Ptr(p as *mut i32);
             std::thread::spawn(move || {
                 let hp = hp;
@@ -143,26 +140,27 @@ impl GgCpu {
                             // q order (at most 8) — and write the job table for gq_cpu_gather
                             let l = std::ptr::read_volatile(host.add(34)) as usize;
                             let nq = (std::ptr::read_volatile(host.add(35)) as usize).min(80);
-                            let rp = resid.load(Ordering::Acquire) as *const i32;
                             let cap = cpu_cap().max(0) as usize;
-                            let mut lead: Vec<(usize, Vec<i32>)> = Vec::with_capacity(nq);
+                            // (expert, missing from VRAM, rows): the miss bit is the device table's (gq_cpu_doorbell)
+                            let mut lead: Vec<(usize, bool, Vec<i32>)> = Vec::with_capacity(nq);
                             for q in 0..nq {
-                                let e = std::ptr::read_volatile(host.add(900 + q)) as usize;
+                                let w = std::ptr::read_volatile(host.add(900 + q));
+                                let (e, miss) = ((w & 0xffff) as usize, (w >> 16) & 1 == 1);
                                 match lead.iter_mut().find(|u| u.0 == e) {
                                     Some(u) => {
-                                        if u.1.len() < 8 {
-                                            u.1.push(q as i32);
+                                        if u.2.len() < 8 {
+                                            u.2.push(q as i32);
                                         }
                                     }
-                                    None => lead.push((e, vec![q as i32])),
+                                    None => lead.push((e, miss, vec![q as i32])),
                                 }
                             }
                             let mut n = 0usize;
-                            for (e, qs) in &lead {
+                            for (e, miss, qs) in &lead {
                                 if n >= cap {
                                     break;
                                 }
-                                if *rp.add(l * ne + e) < 0 {
+                                if *miss {
                                     std::ptr::write_volatile(host.add(64 + 10 * n), (l * ne + e) as i32);
                                     std::ptr::write_volatile(host.add(65 + 10 * n), qs.len() as i32);
                                     for (c, &q) in qs.iter().enumerate() {
@@ -246,7 +244,7 @@ impl GgCpu {
         let seq = s.alloc_zeros::<u32>(1)?;
         eprintln!("gguf cpu tier: up to {} misses per layer on {threads} threads ({} of {} layers eligible)", cpu_cap(),
                   layer_ok.iter().filter(|&&b| b).count(), layer_ok.iter().filter(|_| true).count());
-        Ok(GgCpu { pf, layers: layers2, ranges: ranges2, base, host_dev: d, seq, layer_ok, resid, stop, worker: Some(worker) })
+        Ok(GgCpu { pf, layers: layers2, ranges: ranges2, base, host_dev: d, seq, layer_ok, stop, worker: Some(worker) })
     }
 
     /// Expert (l, e) as a CPU job's weights (in the pinned store).

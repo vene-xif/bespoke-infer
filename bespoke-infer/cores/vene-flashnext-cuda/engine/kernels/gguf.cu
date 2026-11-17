@@ -907,15 +907,21 @@ extern "C" __global__ void gq_cpu_post(const int* __restrict__ ue, const int* __
     if (threadIdx.x == 0) { const unsigned s2 = *seq + 1; *seq = s2; __threadfence_system(); host[0] = (int) s2; }
 }
 
-// BESPOKE_CPU_EARLY (Strata's doorbell_publish): right after routing — before the plan — the layer's raw routing (nq expert
-// ids at GQC_RAW) and x go to the mapped block and the sequence is bumped; the worker plans its own jobs (the first
-// cpu_cap misses in leader order: gq_uplan2's rule, from the host copy of the same residency table) and writes the job
-// table for gq_cpu_gather. The CPU starts ~13 µs earlier per layer (the plan + post kernels and their gaps).
+// BESPOKE_CPU_EARLY (Strata's doorbell_publish): right after routing — before the plan — the layer's raw routing and x
+// go to the mapped block and the sequence is bumped; the worker plans its own jobs (the first cpu_cap misses in leader
+// order: gq_uplan2's rule) and writes the job table for gq_cpu_gather. Each word at GQC_RAW is the expert id with bit 16
+// set when it is not resident, read from the same device residency table gq_uplan2 reads in this graph (the host copy
+// can be mid-update while a step runs: a deferred cache update, measured as a nondeterministic plan). The CPU starts
+// ~13 µs earlier per layer (the plan + post kernels and their gaps).
 #define GQC_RAW 900
 extern "C" __global__ void gq_cpu_doorbell(const int* __restrict__ idx, int nq, const float* __restrict__ x, int t, int h, int l,
-                                           volatile int* host, unsigned* __restrict__ seq)
+                                           const int* __restrict__ resid, int n_exp, volatile int* host, unsigned* __restrict__ seq)
 {
-    for (int i = threadIdx.x; i < nq; i += blockDim.x) host[GQC_RAW + i] = idx[i];
+    for (int i = threadIdx.x; i < nq; i += blockDim.x)
+    {
+        const int e = idx[i];
+        host[GQC_RAW + i] = e | (resid[l * n_exp + e] < 0 ? 1 << 16 : 0);
+    }
     if (threadIdx.x == 0) { host[31] = t; host[33] = 1; host[34] = l; host[35] = nq; }
     float4* hx = (float4*) (host + GQC_X);
     for (int i = threadIdx.x; i < t * h / 4; i += blockDim.x) hx[i] = ((const float4*) x)[i];
@@ -934,7 +940,8 @@ __device__ __forceinline__ int ld_acquire_sys(const volatile int* p)
     return v;
 }
 extern "C" __global__ void gq_cpu_gather(volatile int* host, const unsigned* __restrict__ seq, float* __restrict__ yd, int h,
-                                         int wait_always)
+                                         int wait_always, const int* __restrict__ ue, const int* __restrict__ rec_u, int nq, int l,
+                                         int n_exp, unsigned* __restrict__ check_err)
 {
     __shared__ int n, meta[8 * 10];
     if (threadIdx.x == 0)
@@ -959,6 +966,21 @@ extern "C" __global__ void gq_cpu_gather(volatile int* host, const unsigned* __r
     __syncthreads();
     for (int i = threadIdx.x; i < 10 * n; i += blockDim.x) meta[i] = ld_acquire_sys(host + 64 + i);
     __syncthreads();
+    if (check_err && blockIdx.x == 0 && threadIdx.x == 0)
+    {
+        // BESPOKE_CPU_EARLY_CHECK: the worker's own plan (job table) = this graph's gq_uplan2 CPU set (rec_u == -2)?
+        int ng = 0, bad = 0;
+        for (int u = 0; u < nq; ++u)
+            if (rec_u[u] == -2)
+            {
+                ++ng;
+                int f = 0;
+                for (int j = 0; j < n; ++j) f |= meta[10 * j] == l * n_exp + ue[u];
+                bad |= !f;
+            }
+        if (bad || ng != n) atomicAdd(check_err, 1u);
+        atomicAdd(check_err + 1, 1u);
+    }
     const float4* hy = (const float4*) ((const float*) host + GQC_X + 8 * h);
     const int h4 = h / 4;
     for (int jb = 0; jb < n; ++jb)
@@ -2811,3 +2833,157 @@ extern "C" __global__ void gg_f32_to_bf16(const float* __restrict__ x, long n, _
     const long i = (long) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] = __float2bfloat16(x[i]);
 }
+
+// BESPOKE_GQ_CHUNK (cuda L-170): the fused gate / up and down bodies walking an expert's rows MQ at a time, for wide
+// windows on a small-MQ kernel (decode experts hold ~1.5 rows; the 8-row kernel's registers cost occupancy). Separate
+// copies: the loop in the original bodies made the capped 2-row kernel spill (396 B) and the 8-row one (72 B).
+template <int T, int MQ, bool G = false> __device__ void gq_moe_guq_body_c(const int* __restrict__ xq, const float* __restrict__ xd, const int* __restrict__ uq,
+                                                         const int* __restrict__ un, const unsigned long long* __restrict__ addr, int nr,
+                                                         long gate_bytes, long row_bytes, int K, int N, int* __restrict__ hq,
+                                                         float* __restrict__ hd, const int* __restrict__ rec_u, int phase)
+{
+    constexpr int L = 16, KK = 2560;
+    const int u = blockIdx.y;
+    const int cnt = un[u];
+    if (cnt == 0 || rec_u[u] == -2) return;
+    if (phase != 2 && ((rec_u[u] >= 0) != (phase == 1))) return;
+    __shared__ unsigned long long tab[GqTab<T>::words];
+    __shared__ float sh[MQ][32];
+    if constexpr (!G)
+    {
+        gq_tab_load<T>(tab);
+        __syncthreads();
+    }
+    const int g = threadIdx.x / L, sl = threadIdx.x % L;
+    const int n = blockIdx.x * 32 + g;
+    const unsigned char* base = (const unsigned char*) addr[u];
+    const unsigned char* grow = base + (size_t) n * row_bytes;
+    const unsigned char* urow = grow + gate_bytes;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    // the expert's rows MQ at a time (BESPOKE_GQ_CHUNK: a small-MQ kernel for wide windows — decode experts hold ~1.5 rows,
+    // and the 8-row kernel's registers cost occupancy); one pass when cnt <= MQ, each row's arithmetic unchanged
+    for (int j0 = 0; j0 < cnt; j0 += MQ)
+    {
+        const int cc = cnt - j0 < MQ ? cnt - j0 : MQ;
+        int qs[MQ];
+#pragma unroll
+        for (int j = 0; j < MQ; ++j) qs[j] = j < cc ? uq[u * GQ_MAXQ + j0 + j] / nr : 0;
+        float gs[MQ] = {0.f}, us[MQ] = {0.f};
+        constexpr int NI = KK / 32 / L;
+#pragma unroll
+        for (int it = 0; it < NI; ++it)
+        {
+            const int sb = sl + it * L;
+            int wg[8], wu[8];
+            float g0, g1, u0, u1;
+            wunit32m<T, G>(grow, sb, wg, g0, g1, tab);
+            wunit32m<T, G>(urow, sb, wu, u0, u1, tab);
+#pragma unroll
+            for (int j = 0; j < MQ; ++j)
+            {
+                if (j >= cc) break;
+                const int* xr = xq + (size_t) qs[j] * (KK / 4) + 8 * sb;
+                const float dx = xd[(size_t) qs[j] * (KK / 32) + sb];
+                dot32(wg, xr, g0, g1, dx, gs[j]);
+                dot32(wu, xr, u0, u1, dx, us[j]);
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < MQ; ++j)
+        {
+            if (j >= cc) break;
+            const float a = group_sum<L>(gs[j]), b = group_sum<L>(us[j]);
+            if (sl == 0) sh[j][g] = a / (1.f + __expf(-a)) * b;
+        }
+        __syncthreads();
+        if (warp < cc && warp < MQ)
+        {
+            const float v = sh[warp][lane];
+            float m = fabsf(v);
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, o));
+            const float d = m / 127.f;
+            const int q = d > 0.f ? __float2int_rn(v / d) : 0;
+            unsigned w = (unsigned) (q & 0xff) << (8 * (lane & 3));
+            w |= __shfl_xor_sync(0xffffffff, w, 1);
+            w |= __shfl_xor_sync(0xffffffff, w, 2);
+            const size_t row = (size_t) uq[u * GQ_MAXQ + j0 + warp];
+            if ((lane & 3) == 0) hq[row * (N / 4) + blockIdx.x * 8 + lane / 4] = (int) w;
+            if (lane == 0) hd[row * (N / 32) + blockIdx.x] = d;
+        }
+        __syncthreads();   // sh is rewritten by the next chunk
+    }
+}
+template <int T, int L, int MQ, int KK> __device__ void gq_moe_dn_body_c(const int* __restrict__ hq, const float* __restrict__ hd, const int* __restrict__ uq,
+                                                       const int* __restrict__ un, const unsigned long long* __restrict__ addr,
+                                                       long down_off, long row_bytes, int K, int N, float* __restrict__ yd,
+                                                       const int* __restrict__ rec_u, int phase)
+{
+    const int u = blockIdx.y;
+    const int cnt = un[u];
+    if (cnt == 0 || addr[u] == 0) return;   // addr 0: the CPU tier's
+    if (phase != 2 && ((rec_u[u] >= 0) != (phase == 1))) return;
+    __shared__ unsigned long long tab[GqTab<T>::words];
+    gq_tab_load<T>(tab);
+    __syncthreads();
+    const int n = blockIdx.x * (256 / L) + threadIdx.x / L, sl = threadIdx.x % L;
+    const bool live = n < N;
+    const unsigned char* row = (const unsigned char*) addr[u] + down_off + (size_t) (live ? n : 0) * row_bytes;
+    // the expert's rows MQ at a time (BESPOKE_GQ_CHUNK, as gq_moe_guq_body)
+    for (int j0 = 0; j0 < cnt; j0 += MQ)
+    {
+        const int cc = cnt - j0 < MQ ? cnt - j0 : MQ;
+        int qs[MQ];
+#pragma unroll
+        for (int j = 0; j < MQ; ++j) qs[j] = j < cc ? uq[u * GQ_MAXQ + j0 + j] : 0;
+        float acc[MQ] = {0.f};
+        constexpr int NI = KK > 0 ? (KK / 32 + L - 1) / L : 1;
+        if (live)
+#pragma unroll
+            for (int it = 0; it < (KK > 0 ? NI : (K / 32 + L - 1) / L); ++it)
+            {
+                const int sb = sl + it * L;
+                if (sb >= K / 32) break;
+                int w[8];
+                float s0, s1;
+                wunit32m<T>(row, sb, w, s0, s1, tab);
+#pragma unroll
+                for (int j = 0; j < MQ; ++j)
+                {
+                    if (j >= cc) break;
+                    dot32(w, hq + (size_t) qs[j] * (K / 4) + 8 * sb, s0, s1, hd[(size_t) qs[j] * (K / 32) + sb], acc[j]);
+                }
+            }
+#pragma unroll
+        for (int j = 0; j < MQ; ++j)
+        {
+            if (j >= cc) break;
+            const float v = group_sum<L>(acc[j]);
+            if (live && sl == 0) yd[(size_t) qs[j] * N + n] = v;
+        }
+    }
+}
+template <int T, int MQ> __device__ void gq_moe_dn_t_c(const int* __restrict__ hq, const float* __restrict__ hd, const int* __restrict__ uq,
+                                               const int* __restrict__ un, const unsigned long long* __restrict__ addr,
+                                               long down_off, long row_bytes, int K, int N, float* __restrict__ yd,
+                                               const int* __restrict__ rec_u, int phase)
+{
+    if (K == 640) gq_moe_dn_body_c<T, 8, MQ, 640>(hq, hd, uq, un, addr, down_off, row_bytes, K, N, yd, rec_u, phase);
+    else if (gq_lanes(K) == 16) gq_moe_dn_body_c<T, 16, MQ, 0>(hq, hd, uq, un, addr, down_off, row_bytes, K, N, yd, rec_u, phase);
+    else gq_moe_dn_body_c<T, 8, MQ, 0>(hq, hd, uq, un, addr, down_off, row_bytes, K, N, yd, rec_u, phase);
+}
+#define GQ_CHUNK_KERNELS_MQ(NAME, T, MQ)                                                                                          \
+    extern "C" __global__ void __launch_bounds__(512) gq_moe_guq_##NAME##_##MQ##_c(const int* xq, const float* xd, const int* uq, \
+                                                const int* un, const unsigned long long* addr, int nr, long gate_bytes,         \
+                                                long row_bytes, int K, int N, int* hq, float* hd, const int* rec_u, int phase)  \
+    { gq_moe_guq_body_c<T, MQ>(xq, xd, uq, un, addr, nr, gate_bytes, row_bytes, K, N, hq, hd, rec_u, phase); }                  \
+    extern "C" __global__ void __launch_bounds__(256) gq_moe_dn_##NAME##_##MQ##_c(const int* hq, const float* hd, const int* uq,  \
+                                                const int* un, const unsigned long long* addr, long down_off, long row_bytes,   \
+                                                int K, int N, float* yd, const int* rec_u, int phase)                             \
+    { gq_moe_dn_t_c<T, MQ>(hq, hd, uq, un, addr, down_off, row_bytes, K, N, yd, rec_u, phase); }
+#define GQ_CHUNK_KERNELS(NAME, T) GQ_CHUNK_KERNELS_MQ(NAME, T, 2) GQ_CHUNK_KERNELS_MQ(NAME, T, 4)
+GQ_CHUNK_KERNELS(iq2_s, GT_IQ2_S)
+GQ_CHUNK_KERNELS(iq3_xxs, GT_IQ3_XXS)
+GQ_CHUNK_KERNELS(iq4_xs, GT_IQ4_XS)
+GQ_CHUNK_KERNELS(iq4_nl, GT_IQ4_NL)
+GQ_CHUNK_KERNELS(q2_0, GT_Q2_0)

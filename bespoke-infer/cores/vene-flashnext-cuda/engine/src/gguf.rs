@@ -18,6 +18,15 @@ use std::sync::Arc;
 
 /// `BESPOKE_GGUF`: the GGUF file(s) / directory to load, if set.
 /// G.S: the expert kernels' row capacity for a call of t rows (kernels/gguf.cu `MQ`).
+/// BESPOKE_GQ_CHUNK=c (2 or 4): windows wider than c run the fused gate / up and down experts on the chunked c-row
+/// kernels (`_c`: an expert's rows c at a time; decode experts hold ~1.5 rows and the 8-row kernel's registers cost
+/// occupancy). None: the bucket kernels (gq_mq).
+pub fn gq_chunk(t: usize) -> Option<usize> {
+    static C: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let c = *C.get_or_init(|| std::env::var("BESPOKE_GQ_CHUNK").ok().and_then(|v| v.parse().ok()).filter(|&c: &usize| c == 2 || c == 4).unwrap_or(0));
+    (c > 0 && t > c).then_some(c)
+}
+
 pub fn gq_mq(t: usize) -> usize {
     match t {
         1 => 1,
@@ -155,6 +164,9 @@ pub struct GgKernels {
     pub gq_dn_static: CudaFunction,
     pub cpu_post: CudaFunction,
     pub cpu_doorbell: CudaFunction,
+    /// chunked fused gate / up and down kernels, (type, c) for c in {2, 4} (BESPOKE_GQ_CHUNK)
+    pub gq_guq_c: HashMap<(GgmlType, usize), CudaFunction>,
+    pub gq_dn_c: HashMap<(GgmlType, usize), CudaFunction>,
     pub cpu_gather: CudaFunction,
 }
 
@@ -180,6 +192,8 @@ impl GgKernels {
             q81_quant: m.load_function("mm_q81_quant")?,
             gq_gu: HashMap::new(),
             gq_guq: HashMap::new(),
+            gq_guq_c: HashMap::new(),
+            gq_dn_c: HashMap::new(),
             moe_gemm: HashMap::new(),
             moe_gemm2: HashMap::new(),
             moe_gemm3: HashMap::new(),
@@ -274,6 +288,10 @@ impl GgKernels {
                     let lb3 = if mq <= 2 && std::env::var("BESPOKE_GQ_LB3").as_deref() != Ok("0") { "_lb3" } else { "" };
                     let g = if t == GgmlType::IQ3_XXS && std::env::var("BESPOKE_GQ_IQ3_GLOBAL").as_deref() == Ok("1") { "_g" } else { "" };
                     k.gq_guq.insert((t, mq), m.load_function(&format!("gq_moe_guq_{}_{mq}{lb3}{g}", suffix(t)?))?);
+                    if mq == 2 || mq == 4 {
+                        k.gq_guq_c.insert((t, mq), m.load_function(&format!("gq_moe_guq_{}_{mq}_c", suffix(t)?))?);
+                        k.gq_dn_c.insert((t, mq), m.load_function(&format!("gq_moe_dn_{}_{mq}_c", suffix(t)?))?);
+                    }
                 }
             }
         }

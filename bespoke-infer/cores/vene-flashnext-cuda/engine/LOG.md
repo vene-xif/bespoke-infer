@@ -2508,3 +2508,32 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   2026-11-16 by node trace; the sweep bounds the remaining CPU-attributable cost at ~1 ms). Next: the GPU side of the
   non-staged layers (~40 µs per layer, route + uplan + post vs Strata's route + doorbell) and the staged layers.
 - **Verdict:** ADOPTED (cpu L-002).
+
+## L-169 · Doorbell CPU post (BESPOKE_CPU_EARLY) — ADOPTED (default on)
+- **Strata's design (verify.cpp doorbell_publish):** right after routing, `gq_cpu_doorbell` publishes the layer's raw
+  routing and x; the CPU worker plans its own jobs (the first cpu_cap misses in leader order, gq_uplan2's rule) and writes
+  the job table; `gq_cpu_gather` waits for the answer before reading it. Each routing word carries a miss bit read from
+  the device residency table the GPU's planner uses in the same graph — the first version read the host table, which a
+  deferred cache update can change mid-step.
+- **Correctness:** BESPOKE_CPU_EARLY_CHECK=1 (gather compares the worker's plan with gq_uplan2's CPU set): 0 mismatches in
+  30,720 layer posts. Output text is timing-dependent with or without it (which experts are GPU- vs CPU-computed varies
+  with timing; base itself differed between runs of one seed).
+- **Speed (served ×3, same-text seeds, ms per round):** dec8k 25.2 / 25.2, 27.4 / 27.1; dec32k 27.6 / 27.8, 29.0 / 28.6 —
+  −0.13 ms per round (predicted −0.15 from the fake-latency slope, L-168), within noise. Stamps: route + plan + post
+  2.22 → 1.86 ms per window at T5.
+
+## L-170 · Stage copy beside the resident experts: contention proven, overlap kept (BESPOKE_GQ_STAGE_AT, opt-in)
+- Stamps (L-168 instrumentation): resident-expert stage per distinct hit expert, unstaged / staged layers (same hit
+  experts per layer): T3 3.91 / 5.64 µs, T5 4.39 / 6.65 µs (+44-55 %); shared expert 39.8 / 51.0 µs at T5.
+- Causal test, BESPOKE_GQ_STAGE_AT=1 (copy after the resident experts) / 2 (after the shared expert, Strata's order):
+  staged layers' cost per hit expert falls to the unstaged level (T5 4.30 / 4.24 vs 4.32), the shared expert too in mode 2
+  — but the MoE per window rises (T5 17.34 → 19.51 / 20.58 ms; window medians ~37.0 → 39.2 / 40.1 ms): the exposed copy
+  (waitB 0.43 → 3.8-5.4 ms) costs more than the contention. Verdict: overlap (mode 0) kept; modes 1 / 2 REJECTED.
+
+## L-171 · Chunked small-bucket expert kernels for wide windows (BESPOKE_GQ_CHUNK) — opt-in, no measurable gain served
+- The 8-row bucket (T5) costs registers / occupancy, not arithmetic (the loops stop at the expert's rows). `_c` kernels walk
+  an expert's rows c at a time (separate copies: the loop in the originals spilled 396 B / 72 B).
+- Isolated (32 experts, T5, `BESPOKE_GQ_BENCH_R`): chunk 2 −10..−12 % at 1-2 rows, +17..+39 % at 3-5; chunk 4 −2..−11 % at
+  1-3 rows, +16..+23 % at 5. Served stamps: hit stage per expert at T5 4.33 → 4.07 µs (chunk 4), T3 / T4 worse with chunk 2.
+- Served A/B ×3 (chunk 4, same-text seeds): ms per round +0.8 / −0.1 / −0.2 (dec8k), +0.9 / −1.3 (dec32k): within noise.
+  Kept opt-in; the bucket's cost is real per kernel but ~0.15 ms per window.

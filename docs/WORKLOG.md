@@ -2024,3 +2024,12 @@ BESPOKE_CPU_EARLY (doorbell CPU post, Strata's design) is built, opt-in, NOT mea
 
 Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy contention, the 8-row bucket), drafting
 (0.95 ms bookkeeping + 0.55 ms copies per draft) and accept (0.44 ms) host costs on the critical path.
+
+## 2026-11-17 · Steps 1-2 measured; forks set up (cuda L-169..L-171)
+- Doorbell CPU post adopted as default (correct by an in-graph plan check; ≈ −0.1 ms per round, within noise).
+- Step 1 (stage-copy contention): proven causal (deferring the copy restores the resident experts' per-expert cost) but
+  the overlap still wins by 2-3 ms per T5 window; reorder rejected.
+- Step 2 (8-row bucket): chunked kernels better per kernel, not measurable served; opt-in.
+- Forks: UnbiasedStrata (PolyStrata 0.1.45 engines, llama.cpp front end) built for sm_86; adamant (Basalt 0.2.1) built for
+  sm_86 and our UD-IQ3_XXS converted to a .basalt pack from local files with Strata's drafter tensors (verified against
+  adamant's SHA256 list) — `tools/parity/forks/run_fork.sh` runs both on depth.sh's client and inputs.
