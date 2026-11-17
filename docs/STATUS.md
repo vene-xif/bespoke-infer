@@ -3,14 +3,19 @@
 > Live state of Bespoke development (DESIGN §9a). Current state only; history lives in git, `docs/WORKLOG.md` and the
 > module LOG.md files. Rewritten 2026-11-16 with the new workplan.
 
-**Updated:** 2026-11-16. Plan: `docs/WORKPLAN.md` (VENE engine only; old plan in `docs/archive/`).
+**Updated:** 2026-11-17. Plan: `docs/WORKPLAN.md` (VENE engine only; old plan in `docs/archive/`).
 
 ## Now
 
 Model fixed: unsloth UD-IQ3_XXS GGUF in the VENE core, bundle `configs/shell-vene-gguf.toml` (KV q8, 256k context,
 CPU expert tier, MTP, lossless n-gram table on disk + 500 MiB hot set). Goal: parity with Strata on the same quant, then
-+10 %, on decode, prefill, and both at depth (32k / 64k / 128k / 200k). Next: Strata's drafter vs ours (A1), the depth
-matrix (M1), the 200k OOM (C1).
++10 %, on decode, prefill, and both at depth (32k / 64k / 128k / 200k).
+
+2026-11-17: WORKPLAN A-S (owner: port Strata's whole decode MoE pipeline, verify stage by stage). Pipeline, decode cache
+policy and sized slots ported (opt-in, cuda L-172..L-174); fixed-width windows now within 13-34 % of Strata per width
+(was more), served level with our default. Open: Strata's sm_86 default switches outside the MoE (A-S6: SIDE_MIXER,
+ATTN_DAILY, GR_UP75, QSA_ROWS — the ~6 ms per T5 window outside the MoE), the MoE stage gaps (A-S7), greedy
+comparisons (A-S8).
 
 ## Numbers (matched scripts, same quant, 2026-11-16)
 

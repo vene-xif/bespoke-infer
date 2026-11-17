@@ -212,9 +212,12 @@ pcie-frac fixed 0.35 → pcie_num 90):
       our kernels — SIDE_MIXER=2 (mixer input work on graph branches), ATTN_DAILY (decode attention), GR_UP75 (HC read),
       GU_SWIGLU (grouped gate/up + SwiGLU + q8_1 in one kernel), QSA_ROWS (indexer block scores ≤ 4 queries),
       B6_MMVQ_ROWS; ADAPT_NOWAIT / LAG (done, A-S4), CPU_IQ_ALL_EXACT1 (CPU kernels still at parity, L-174).
+      Already ours: GU_SWIGLU (gq_moe_guq, G.S), B6_MMVQ_ROWS (mmvq_q6k). Not yet audited, all outside the MoE (where
+      ~6 ms of the T5 gap is): SIDE_MIXER=2, ATTN_DAILY, GR_UP75, QSA_ROWS.
 - [ ] A-S7 Remaining stage gaps at T5 (L-174): fetch 9.86 vs 7.22 ms, VRAM hits 5.59 vs 4.60, shared 1.88 vs 1.40, PCIe
       grp 1.19 vs 0.60; outside the MoE ~18 vs ~12 ms per T5 window (draft, attention / GDN, head).
-- [ ] A-S8 Cache comparisons in greedy mode (sampled text moves miss counts run to run), both engines; MTP experts'
+- [ ] A-S8 Cache comparisons in greedy mode (sampled text moves miss counts run to run; greedy does not hold our forced
+      widths yet: T5 53 / T1 34 / T2 26 windows), both engines back to back (VENE drifts ~10 % within hours); MTP experts'
       storage (Strata Q2_0, 675 MiB; ours 512 slots).
 - Served (×2): the full port is level with our default per round (dec8k 25.1 / 26.9 vs 24.9 / 25.8 ms); opt-in.
 
