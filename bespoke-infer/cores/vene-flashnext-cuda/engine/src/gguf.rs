@@ -169,6 +169,7 @@ pub struct GgKernels {
     pub gq_guq_c: HashMap<(GgmlType, usize), CudaFunction>,
     pub gq_dn_c: HashMap<(GgmlType, usize), CudaFunction>,
     pub cpu_gather: CudaFunction,
+    pub cpu_wait: CudaFunction,
 }
 
 impl GgKernels {
@@ -272,6 +273,7 @@ impl GgKernels {
             cpu_doorbell: m.load_function("gq_cpu_doorbell")?,
             fetch_full: m.load_function("gq_fetch_full")?,
             cpu_gather: m.load_function("gq_cpu_gather")?,
+            cpu_wait: m.load_function("gq_cpu_wait")?,
         };
         for t in [GgmlType::Q8_0, GgmlType::Q2_0, GgmlType::Q6_K, GgmlType::IQ2_S, GgmlType::IQ3_XXS, GgmlType::IQ4_NL, GgmlType::IQ4_XS] {
             k.moe_gemm.insert(t, m.load_function(&format!("gg_moe_gemm_{}", suffix(t)?))?);

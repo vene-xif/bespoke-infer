@@ -3,7 +3,7 @@
 Strata), prof_points' protocol: owner's sampling (temperature 1.0) and EOS bias, PROF_SEED fixed seed; MODE=greedy for
 temperature 0 (S4, identical text on both engines). Inputs: depth_inputs.py's JSON (DEPTH_INPUTS, default
 /mnt/barbara/bespoke/sim/depth-inputs.json). For each depth D in POINTS (default 32k,64k,128k,200k): pfD = a cold prefill
-(max_tokens 1), then decD = 512 tokens on the same messages (prefix cached). A short warm-up request runs first.
+(max_tokens 1), then decD = 512 tokens (DEC_N) on the same messages (prefix cached). A short warm-up request runs first.
 PROF_SESSION=<nsys session> + PROF_CAPTURE=pfD,decD,...: those points run between `nsys start/stop` into
 OUT_DIR/<point>.nsys-rep (engine launched under `nsys launch --session-new=...`; Strata's agent allows one capture per
 launch). Writes OUT_DIR/points.json: per point prompt_n / prompt_ms, predicted_n / predicted_ms, drafts / accepted, and its wall
@@ -42,7 +42,7 @@ def main():
     post(url, [{"role": "user", "content": "Say hello in five words."}], 16)
     res = {}
     for d in depths:
-        for name, n in ((f"pf{d}", 1), (f"dec{d}", 512)):
+        for name, n in ((f"pf{d}", 1), (f"dec{d}", int(os.environ.get("DEC_N", "512")))):
             sess, cap = os.environ.get("PROF_SESSION"), os.environ.get("PROF_CAPTURE", "").split(",")
             prof = bool(sess) and name in cap
             if prof:

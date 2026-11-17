@@ -232,6 +232,7 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
             sfx.append(&job.prompt);
         }
         let mut dt = DecTiming::default();
+        let ab_period: Option<usize> = std::env::var("BESPOKE_AB").ok().and_then(|v| v.parse().ok()).filter(|&p: &usize| p >= 1);
         let t_cycle: Vec<usize> = std::env::var("BESPOKE_SPEC_T_CYCLE")
             .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).filter(|&t: &usize| t >= 1).collect())
             .unwrap_or_default();
@@ -344,6 +345,11 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
                 // A dormant lazy grammar (tool_choice auto) masks nothing, unless a draft enters it this round.
                 let use_c = cands_ok
                     && cons.as_ref().is_none_or(|c| !c.active() && !drafts.iter().any(|&d| c.enters_on(d)));
+                if let Some(p) = ab_period {
+                    let arm = ((rounds / p) % 2) as u8;
+                    bespoke_cpu::AB_ARM.store(arm, std::sync::atomic::Ordering::Relaxed);
+                    dt.cur_arm = arm as usize;
+                }
                 let tv0 = std::time::Instant::now();
                 let (mut ls, cs) = match if use_c { backend.verify_cands(&rows)? } else { None } {
                     Some(c) => (vec![vec![]; rows.len()], Some(c)),
@@ -1042,6 +1048,9 @@ struct DecTiming {
     /// expert cache and skew the means)
     samples: [Vec<(f64, f64)>; 9],
     cur_v: f64,
+    /// BESPOKE_AB: per arm, per window rows T, window seconds (medians per arm)
+    ab: [[Vec<f64>; 9]; 2],
+    cur_arm: usize,
 }
 
 impl DecTiming {
@@ -1066,6 +1075,7 @@ impl DecTiming {
         b[3] += total;
         b[4] += kept as f64;
         self.samples[self.cur_t].push((total, self.cur_v));
+        self.ab[self.cur_arm][self.cur_t].push(total);
     }
 }
 
@@ -1101,5 +1111,21 @@ impl Drop for DecTiming {
             med += &format!(" T{t}: window {:.2}, verify {:.2};", w[w.len() / 2] * 1e3, vf[vf.len() / 2] * 1e3);
         }
         eprintln!("[decode timing] per window width, medians (ms):{med}");
+        if std::env::var("BESPOKE_AB").is_ok() {
+            let mut ab = String::new();
+            for t in 1..9 {
+                let m = |v: &Vec<f64>| -> Option<f64> {
+                    let mut w = v.clone();
+                    w.sort_by(|a, b| a.total_cmp(b));
+                    (!w.is_empty()).then(|| w[w.len() / 2] * 1e3)
+                };
+                if let (Some(a), Some(b)) = (m(&self.ab[0][t]), m(&self.ab[1][t])) {
+                    ab += &format!(" T{t}: arm0 {a:.2} (n={}) arm1 {b:.2} (n={}) {:+.1} %;", self.ab[0][t].len(), self.ab[1][t].len(), (b / a - 1.0) * 100.0);
+                }
+            }
+            let tot = |k: usize| -> (f64, usize) { let v: Vec<f64> = self.ab[k].iter().flatten().copied().collect(); (v.iter().sum::<f64>(), v.len()) };
+            let (a, b) = (tot(0), tot(1));
+            eprintln!("[decode timing] A/B window medians (ms):{ab} mean window arm0 {:.2} arm1 {:.2}", a.0 * 1e3 / a.1.max(1) as f64, b.0 * 1e3 / b.1.max(1) as f64);
+        }
     }
 }

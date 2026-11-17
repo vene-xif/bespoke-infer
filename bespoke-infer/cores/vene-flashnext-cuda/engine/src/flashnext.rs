@@ -1362,6 +1362,69 @@ impl LayerTs {
     }
 }
 
+/// BESPOKE_MIX_TS=N (measurement, WORKPLAN A-S7): a sequential log of GPU timer stamps through a verify window's
+/// whole layer stack (`Engine::mts`, multi-row windows), each named at the graph's capture; the time since the
+/// previous stamp goes to the stamp's name, per window width — Strata's STRATA_VERIFY_PROFILE stages outside the MoE
+/// (GDN[...] / QSA[...] mixer parts, hc0 / hc1, head). Reported every N windows.
+pub(crate) struct MixTs {
+    pub(crate) buf: CudaSlice<u64>,
+    pub(crate) names: Vec<&'static str>,
+    pub(crate) i: usize,
+    every: u64,
+    steps: u64,
+    /// [rows] per name (ns summed), [rows] windows
+    sum: Vec<Vec<f64>>,
+    win: Vec<u64>,
+}
+pub(crate) const MTS_N: usize = 2048;
+
+impl MixTs {
+    fn collect(&mut self, s: &Arc<cudarc::driver::CudaStream>, rows: usize) -> Result<()> {
+        let v = s.clone_dtoh(&self.buf)?;
+        s.memset_zeros(&mut self.buf)?;
+        let n = self.names.len().min(MTS_N);
+        if n < 2 || v[0] == 0 {
+            return Ok(());
+        }
+        let r = rows.min(8);
+        let mut uniq: Vec<&'static str> = vec![];
+        for &nm in &self.names[..n] {
+            if !uniq.contains(&nm) {
+                uniq.push(nm);
+            }
+        }
+        for x in self.sum.iter_mut() {
+            x.resize(uniq.len(), 0.0);
+        }
+        let mut prev = v[0];
+        for i in 1..n {
+            let t = v[2 * i];
+            if t == 0 || t < prev {
+                continue;
+            }
+            let k = uniq.iter().position(|&u| u == self.names[i]).unwrap();
+            self.sum[r][k] += (t - prev) as f64;
+            prev = t;
+        }
+        self.win[r] += 1;
+        self.steps += 1;
+        if self.steps % self.every == 0 {
+            for rr in 1..9 {
+                let w = self.win[rr];
+                if w == 0 {
+                    continue;
+                }
+                let tot: f64 = self.sum[rr].iter().sum();
+                let parts: Vec<String> = uniq.iter().zip(&self.sum[rr]).map(|(nm, x)| format!("{nm} {:.3}", x / 1e6 / w as f64)).collect();
+                eprintln!("[mix ts] T{rr} (n={w}): {} | total {:.2} ms/window", parts.join(", "), tot / 1e6 / w as f64);
+            }
+            self.sum.iter_mut().for_each(|x| x.iter_mut().for_each(|y| *y = 0.0));
+            self.win.iter_mut().for_each(|x| *x = 0);
+        }
+        Ok(())
+    }
+}
+
 /// A stamp at point `p` of layer `l` on stream `s` (BESPOKE_LAYER_TS).
 fn lts_mark(ts: &mut Option<LayerTs>, k: &Kernels, ctr: &CudaSlice<i32>, s: &Arc<cudarc::driver::CudaStream>, l: usize, p: usize) -> Result<()> {
     if let Some(ts) = ts.as_mut() {
@@ -1892,6 +1955,8 @@ pub struct Engine<'a> {
     /// BESPOKE_LAYER_TS[=N] (measurement): per MoE layer, GPU timer marks at the router and after the combine (with the
     /// staging counter) → span distributions per (rows, staged) without a profiler, reported every N verify steps.
     pub(crate) layer_ts: Option<LayerTs>,
+    /// BESPOKE_MIX_TS[=N]: see `MixTs`
+    pub(crate) mix_ts: Option<MixTs>,
     /// BESPOKE_CPU_EARLY_CHECK=1 (debug): [plan mismatches, layers checked] of the doorbell posts' CPU plans against
     /// gq_uplan2's, reported every verify step's cache collect when non-zero.
     pub(crate) early_check: Option<CudaSlice<u32>>,
@@ -3556,6 +3621,11 @@ impl<'a> Engine<'a> {
             resid_host,
             route_idx,
             early_check: if std::env::var("BESPOKE_CPU_EARLY_CHECK").as_deref() == Ok("1") { Some(s.alloc_zeros::<u32>(2)?) } else { None },
+            mix_ts: match std::env::var("BESPOKE_MIX_TS") {
+                Ok(v) => Some(MixTs { buf: s.alloc_zeros::<u64>(2 * MTS_N)?, names: vec![], i: 0, every: v.parse().unwrap_or(256).max(1),
+                                      steps: 0, sum: vec![vec![]; 9], win: vec![0; 9] }),
+                Err(_) => None,
+            },
             layer_ts: match std::env::var("BESPOKE_LAYER_TS") {
                 Ok(v) => Some(LayerTs::new(&s, nl, cfg.num_hidden_layers, v.parse().unwrap_or(256).max(1))?),
                 Err(_) => None,
@@ -3637,6 +3707,26 @@ impl<'a> Engine<'a> {
     }
 
     /// Charge the time since the last mark to `cat` (no-op unless profiling).
+    /// BESPOKE_MIX_TS: the next stamp of the window's sequence, named `cat` (the names are taken at the first capture;
+    /// every capture runs the same sequence).
+    pub(crate) fn mts(&mut self, cat: &'static str) -> Result<()> {
+        let Some(m) = self.mix_ts.as_mut() else { return Ok(()) };
+        let slot = m.i;
+        m.i += 1;
+        if slot >= MTS_N {
+            return Ok(());
+        }
+        if m.names.len() <= slot {
+            m.names.push(cat);
+        }
+        let s = self.gpu.stream.clone();
+        let sl = slot as i32;
+        let mut b = s.launch_builder(&self.k.ts_mark);
+        b.arg(&mut m.buf).arg(&sl).arg(&self.stage_ctr);
+        unsafe { b.launch(grid(1, 1, 0))? };
+        Ok(())
+    }
+
     pub(crate) fn mark(&mut self, cat: &'static str) -> Result<()> {
         if self.prof_ev.is_some() {
             self.mark_ev(cat)?;
@@ -4569,6 +4659,10 @@ impl<'a> Engine<'a> {
     /// copies still in flight (`apply_pending(false)`; no new round starts until they land); BESPOKE_ADAPT_WAIT=1
     /// waits (its `apply_pending(true)`, the other cards' default).
     pub(crate) fn cache_land(&mut self) -> Result<()> {
+        // the in-run A/B arm for kernels that read it at run time (BESPOKE_AB)
+        if let Some(g) = self.gg_cpu.as_ref() {
+            unsafe { std::ptr::write_volatile(g.ab_host, bespoke_cpu::ab_arm() as u32) };
+        }
         if !self.cache.strata || (self.cache.pending.is_empty() && !self.cache.resid_dirty) {
             return Ok(());
         }
@@ -4627,6 +4721,9 @@ impl<'a> Engine<'a> {
             let rows = self.route_rows;
             if let Some(ts) = self.layer_ts.as_mut() {
                 ts.collect(&s, rows)?;
+            }
+            if let Some(m) = self.mix_ts.as_mut() {
+                m.collect(&s, rows)?;
             }
         }
         if let Some(e) = self.early_check.as_ref() {
@@ -7370,6 +7467,10 @@ impl<'a> Engine<'a> {
         // main stream after the resident experts, the shared expert on its own stream joined before the combine
         // (BESPOKE_MOE_SERIAL=1: in line, as Strata's STRATA_VERIFY_PROFILE runs it, for stage-by-stage comparison)
         let pn: i32 = crate::gg_cpu::pcie_num().unwrap_or(-1);
+        let (abp, pnb): (u64, i32) = match (crate::gg_cpu::pcie_num_b(), self.gg_cpu.as_ref()) {
+            (Some(b), Some(g)) if pn >= 0 => (g.ab_dev, b),
+            _ => (0, pn),
+        };
         let strata = pn >= 0;
         {
             let idx = self.route_all.slice(base..base + nq);
@@ -7378,7 +7479,7 @@ impl<'a> Engine<'a> {
             let mut b = s.launch_builder(&k.gq_uplan);
             b.arg(&idx).arg(&nqi).arg(&self.resid_dev).arg(&self.cache.slot_tab).arg(&self.stage_tab_dev).arg(&mut self.stage_ctr)
                 .arg(&nst).arg(&store).arg(range).arg(&li).arg(&nexp).arg(&mut ue).arg(&mut uq).arg(&mut un).arg(&mut addr)
-                .arg(&mut rec_u).arg(&mut rec).arg(&cpu_cap).arg(&pn);
+                .arg(&mut rec_u).arg(&mut rec).arg(&cpu_cap).arg(&pn).arg(&abp).arg(&pnb);
             unsafe { b.launch(grid(1, 128, 0))? };
         }
         if last_row {
@@ -7691,9 +7792,17 @@ impl<'a> Engine<'a> {
                 (Some(e), true) => e.device_ptr(&s).0,
                 _ => 0,
             };
+            let w1 = crate::gg_cpu::cpu_wait1();
+            let dmp: u64 = if early && w1 > 0 { c.dm.device_ptr(&s).0 } else { 0 };
+            if dmp != 0 {
+                let abp: u64 = if w1 == 2 { c.ab_dev } else { 0 };
+                let mut b = s.launch_builder(&k.cpu_wait);
+                b.arg(&c.host_dev).arg(&c.seq).arg(&dmp).arg(&abp);
+                unsafe { b.launch(grid(1, 256, 0))? };
+            }
             let mut b = s.launch_builder(&k.cpu_gather);
             b.arg(&c.host_dev).arg(&c.seq).arg(&mut yd).arg(&hi2).arg(&wait_always).arg(&ue).arg(&rec_u).arg(&nqi3).arg(&li3)
-                .arg(&ne3).arg(&chk);
+                .arg(&ne3).arg(&chk).arg(&dmp);
             unsafe { b.launch(grid(8, 256, 0))? };
         }
         lts_mark(&mut self.layer_ts, &self.k, &self.stage_ctr, &s, l, 6)?;

@@ -11,8 +11,16 @@
 
 pub mod exl3;
 pub mod gguf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
+
+/// BESPOKE_AB=P (measurement): an in-run A/B. The server flips this arm (0 / 1) every P verify windows and reports its
+/// decode timing per arm, so both arms share one engine run (VENE drifts ~10 % within hours: separate runs cannot
+/// resolve 1-3 % effects). Code under test reads `ab_arm()`.
+pub static AB_ARM: AtomicU8 = AtomicU8::new(0);
+pub fn ab_arm() -> u8 {
+    AB_ARM.load(Ordering::Relaxed)
+}
 
 pub const BLOCK: usize = 32;
 /// llama.cpp's IQ4_NL grid.
@@ -328,6 +336,7 @@ impl SpinPool {
             let (epoch, done, job, stop) = (epoch.clone(), done.clone(), job.clone(), stop.clone());
             let pin = pins.get(i).copied();
             let (busy, lag, tp) = (busy_ns.clone(), lag_ns.clone(), t_post.clone());
+            let skip: Option<usize> = std::env::var("BESPOKE_AB_POOL_SKIP").ok().and_then(|v| v.parse().ok());
             handles.push(std::thread::spawn(move || {
                 if let Some(c) = pin {
                     pin_current_thread(c);
@@ -343,6 +352,11 @@ impl SpinPool {
                         continue;
                     }
                     seen = e;
+                    // BESPOKE_AB_POOL_SKIP=i: participant i sits out in arm 0 (the tasks are dealt from a shared counter)
+                    if skip == Some(i) && ab_arm() == 0 {
+                        done.fetch_add(1, Ordering::AcqRel);
+                        continue;
+                    }
                     let jp = job.lock().unwrap().unwrap();
                     if timing {
                         let t0 = base.elapsed().as_nanos() as u64;

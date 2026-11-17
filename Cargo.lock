@@ -293,6 +293,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "bespoke-cpu",
  "bespoke-sdk-sample",
  "bespoke-sdk-tokenize",
  "llguidance",

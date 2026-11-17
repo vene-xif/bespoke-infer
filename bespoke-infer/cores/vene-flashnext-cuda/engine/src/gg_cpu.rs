@@ -27,6 +27,9 @@ pub(crate) struct PfSlot {
     task: std::sync::Mutex<Option<PfTask>>,
 }
 
+// the raw pointers are to pinned host memory shared with the worker thread and the GPU
+unsafe impl Send for GgCpu {}
+
 pub(crate) struct GgCpu {
     pub(crate) pf: Arc<PfSlot>,
     layers: Vec<Option<GgExpertLayer>>,
@@ -34,6 +37,12 @@ pub(crate) struct GgCpu {
     base: usize,
     pub(crate) host_dev: u64,
     pub(crate) seq: cudarc::driver::CudaSlice<u32>,
+    /// gq_cpu_wait's copy of the answer's job table (BESPOKE_CPU_WAIT1): [n, 10 n entries]
+    pub(crate) dm: cudarc::driver::CudaSlice<i32>,
+    /// The in-run A/B arm (bespoke_cpu::ab_arm) in mapped host memory, read by kernels at run time (a captured graph
+    /// cannot switch kernels per window): host pointer and device address.
+    pub(crate) ab_host: *mut u32,
+    pub(crate) ab_dev: u64,
     /// Per layer: may its misses go to the CPU (both expert types supported).
     pub(crate) layer_ok: Vec<bool>,
     stop: Arc<AtomicBool>,
@@ -63,6 +72,17 @@ pub(crate) fn cpu_early() -> bool {
     *V.get_or_init(|| std::env::var("BESPOKE_CPU_EARLY").as_deref() != Ok("0"))
 }
 
+/// BESPOKE_CPU_WAIT1: Strata's one-thread wait for the CPU's answer (gq_cpu_wait) — 0 off, 1 on, 2 = the in-run A/B
+/// arm decides (BESPOKE_CPU_WAIT1=ab).
+pub(crate) fn cpu_wait1() -> u8 {
+    static V: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *V.get_or_init(|| match std::env::var("BESPOKE_CPU_WAIT1").as_deref() {
+        Ok("1") => 1,
+        Ok("ab") => 2,
+        _ => 0,
+    })
+}
+
 /// BESPOKE_MOE_PIPE=strata (WORKPLAN A-S): Strata's decode MoE pipeline — its split of a layer's misses (the last
 /// (nmiss · pcie_num) >> 8 in routing order staged, every other one on the CPU, no cap; BESPOKE_PCIE_FRAC, default
 /// Strata's served 0.35 → 90 / 256), the full-width fetch after the resident experts, the shared expert on its own
@@ -75,6 +95,12 @@ pub(crate) fn pcie_num() -> Option<i32> {
             ((f * 256.0 + 0.5) as i32).clamp(0, 256)
         })
     })
+}
+
+/// BESPOKE_PCIE_FRAC_B (measurement): the PCIe share of A/B arm 1 (BESPOKE_AB), in both planners.
+pub(crate) fn pcie_num_b() -> Option<i32> {
+    static V: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("BESPOKE_PCIE_FRAC_B").ok().and_then(|v| v.parse::<f64>().ok()).map(|f| ((f * 256.0 + 0.5) as i32).clamp(0, 256)))
 }
 
 /// BESPOKE_GQ_CPU: misses per layer for the CPU tier (0 = off).
@@ -170,7 +196,11 @@ impl GgCpu {
                                 }
                             }
                             // Strata's split (pcie_num): the first nmiss - ((nmiss · pcie_num) >> 8) misses, no cap
-                            let cap = match pcie_num() {
+                            let pn_now = match pcie_num_b() {
+                                Some(b) if bespoke_cpu::ab_arm() == 1 => Some(b),
+                                _ => pcie_num(),
+                            };
+                            let cap = match pn_now {
                                 Some(pn) => {
                                     let nmiss = lead.iter().filter(|u| u.1).count();
                                     nmiss - ((nmiss * pn as usize) >> 8)
@@ -266,7 +296,15 @@ impl GgCpu {
         let seq = s.alloc_zeros::<u32>(1)?;
         eprintln!("gguf cpu tier: up to {} misses per layer on {threads} threads ({} of {} layers eligible)", cpu_cap(),
                   layer_ok.iter().filter(|&&b| b).count(), layer_ok.iter().filter(|_| true).count());
-        Ok(GgCpu { pf, layers: layers2, ranges: ranges2, base, host_dev: d, seq, layer_ok, stop, worker: Some(worker) })
+        let dm = s.alloc_zeros::<i32>(1 + 80 * 10)?;
+        let mut ap: *mut std::ffi::c_void = std::ptr::null_mut();
+        let r = unsafe { sys::cuMemHostAlloc(&mut ap, 64, sys::CU_MEMHOSTALLOC_DEVICEMAP | sys::CU_MEMHOSTALLOC_PORTABLE) };
+        ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuMemHostAlloc: {r:?}");
+        unsafe { std::ptr::write_bytes(ap as *mut u8, 0, 64) };
+        let mut ad: sys::CUdeviceptr = 0;
+        let r = unsafe { sys::cuMemHostGetDevicePointer_v2(&mut ad, ap, 0) };
+        ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuMemHostGetDevicePointer: {r:?}");
+        Ok(GgCpu { pf, layers: layers2, ranges: ranges2, base, host_dev: d, seq, dm, ab_host: ap as *mut u32, ab_dev: ad, layer_ok, stop, worker: Some(worker) })
     }
 
     /// Expert (l, e) as a CPU job's weights (in the pinned store).

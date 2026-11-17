@@ -5,7 +5,7 @@ stream), mean start and end offset from the route kernel's start, mean duration.
 are left out (tails reported separately by moespan)."""
 import sqlite3, sys, collections, bisect, statistics
 f, eng, want_rows, want_staged = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4] == "1"
-M = {"bespoke": dict(begin=("route_topk",), end=("gg_combine_rows",), staged=("gq_stage_part", "moe_stage")),
+M = {"bespoke": dict(begin=("route_topk",), end=("gg_combine_rows",), staged=("gq_stage_part", "moe_stage", "gq_fetch_full")),
      "strata": dict(begin=("route_multi", "route"), end=("combine_k10",), staged=("fetch_blobs_kernel",))}[eng]
 isn = lambda n, p: any(n == x or n.startswith(x) for x in p)
 c = sqlite3.connect(f)

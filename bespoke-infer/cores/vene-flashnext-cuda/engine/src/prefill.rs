@@ -1693,7 +1693,12 @@ impl<'a> Engine<'a> {
         s.memcpy_dtod(&self.emb_m_dev.slice(0..t * row), &mut hs)?;
         let prm_base = self.prm_m_dev.device_ptr(&s).0;
         self.mark("m_setup")?;
+        if let Some(m) = self.mix_ts.as_mut() {
+            m.i = 0;
+        }
+        self.mts("start")?;
         for l in 0..crate::flashnext::debug_layers(c.num_hidden_layers) {
+            let qsa = c.layer_types[l] == "full_attention";
             if c.ple_layer_ids.contains(&(l + 1)) {
                 if self.ple_defer {
                     // Strata's PLE flag: wait here (not before the embedding) for the host's n-gram rows, then copy them
@@ -1718,13 +1723,16 @@ impl<'a> Engine<'a> {
                 }
             }
             self.mark("m_ple")?;
+            self.mts("ple")?;
             let attn = c.layer_types[l] == "full_attention";
             let (mixed, inj) = self.gated_residual_rows(&format!("{P}.layers.{l}.attn_hyper_connection"), &hs, t, true)?;
             self.mark("m_hc")?;
+            self.mts(if qsa { "Q hc0 norm+down" } else { "G hc0 norm+down" })?;
             let out = if attn {
                 let p = format!("{P}.layers.{l}.self_attn");
                 let mut pr = self.lins(&[format!("{p}.q_proj"), format!("{p}.k_proj"), format!("{p}.v_proj"), format!("{p}.indexer.index_qk_proj")], &mixed, t)?;
                 let (qk, v_raw, k_raw, q_raw) = (pr.pop().unwrap(), pr.pop().unwrap(), pr.pop().unwrap(), pr.pop().unwrap());
+                self.mts("Q q/k/v/idx proj")?;
                 let (nq, nk, ni) = (q_raw.len() / t, k_raw.len() / t, qk.len() / t);
                 let na = c.num_attention_heads * c.head_dim;
                 let att = if let Some(att) = self.attention_rows_core(l, &q_raw, &k_raw, &v_raw, &qk, t, prm_base, p0)? {
@@ -1745,7 +1753,10 @@ impl<'a> Engine<'a> {
                 }
                 att
                 };
-                self.lin_rows(&format!("{p}.o_proj"), &att, t)?
+                self.mts("Q attention core")?;
+                let o = self.lin_rows(&format!("{p}.o_proj"), &att, t)?;
+                self.mts("Q out-proj")?;
+                o
             } else {
                 let p = format!("{P}.layers.{l}.linear_attn");
                 // D.S.W11 G2 (with the G1 verify): qkv and z in one count-2 launch sequence.
@@ -1764,16 +1775,21 @@ impl<'a> Engine<'a> {
                 if commit && self.dense.contains_key(&abn) {
                     let nv = c.linear_num_value_heads;
                     let ab = self.gemv_t(&abn, &mixed, t)?;
+                    self.mts("G qkv/z/ab proj")?;
                     let outs = match qz.as_ref() {
                         // qkv rows contiguous at [0, t·nq), z rows at stride nq after them.
                         Some((y, nq)) => self.gdn_core_rows_m(l, &y.slice(0..t * nq), &y.slice(t * nq..), &ab.slice(..), &ab.slice(nv..), t, true, 2 * nv, *nq)?,
                         None => self.gdn_core_rows_m(l, &qkv.slice(..), &z.slice(..), &ab.slice(..), &ab.slice(nv..), t, true, 2 * nv, 0)?,
                     };
+                    self.mts("G conv+rec core")?;
                     let o = self.lin_rows(&format!("{p}.out_proj"), &outs, t)?;
+                    self.mts("G out-proj")?;
                     self.mark("m_gdn")?;
                     self.inject_rows(&mut hs, &o, inj.as_ref().unwrap(), t)?;
+                    self.mts("G hc0 up")?;
                     let (mixed2, inj2) = self.gated_residual_rows(&format!("{P}.layers.{l}.mlp_hyper_connection"), &hs, t, true)?;
                     self.mark("m_hc")?;
+                    self.mts("G hc1 norm+down")?;
                     // As the common tail below (t >= 2 in a verify; BESPOKE_MOE_MULTI=0 keeps the per-row MoE).
                     let mo = if t > 1 && std::env::var("BESPOKE_MOE_MULTI").as_deref() != Ok("0") {
                         self.moe_multi(l, &mixed2, t)?
@@ -1787,7 +1803,9 @@ impl<'a> Engine<'a> {
                         }
                         mo
                     };
+                    self.mts("G moe")?;
                     self.inject_rows(&mut hs, &mo, inj2.as_ref().unwrap(), t)?;
+                    self.mts("G hc1 up")?;
                     self.mark("m_moe")?;
                     continue;
                 }
@@ -1824,8 +1842,10 @@ impl<'a> Engine<'a> {
             };
             self.mark(if attn { "m_attn" } else { "m_gdn" })?;
             self.inject_rows(&mut hs, &out, inj.as_ref().unwrap(), t)?;
+            self.mts(if qsa { "Q hc0 up" } else { "G hc0 up" })?;
             let (mixed, inj) = self.gated_residual_rows(&format!("{P}.layers.{l}.mlp_hyper_connection"), &hs, t, true)?;
             self.mark("m_hc")?;
+            self.mts(if qsa { "Q hc1 norm+down" } else { "G hc1 norm+down" })?;
             let mo = if t > 1 && std::env::var("BESPOKE_MOE_MULTI").as_deref() != Ok("0") {
                 self.moe_multi(l, &mixed, t)?
             } else {
@@ -1838,14 +1858,18 @@ impl<'a> Engine<'a> {
                 }
                 mo
             };
+            self.mts(if qsa { "Q moe" } else { "G moe" })?;
             self.inject_rows(&mut hs, &mo, inj.as_ref().unwrap(), t)?;
+            self.mts(if qsa { "Q hc1 up" } else { "G hc1 up" })?;
             self.mark("m_moe")?;
         }
         s.memcpy_dtod(&hs, &mut self.hs_m_dev.slice_mut(0..t * row))?;
         s.memcpy_dtod(&hs.slice((t - 1) * row..t * row), &mut self.last_hs)?;
         let (mixed, _) = self.gated_residual_rows(&format!("{P}.hyper_connection_mixer"), &hs, t, false)?;
+        self.mts("head hc")?;
         let lg = self.lin_rows("lm_head", &mixed, t)?;
         s.memcpy_dtod(&lg, &mut self.logits_m_dev.slice_mut(0..t * c.vocab_size))?;
+        self.mts("head lm")?;
         Ok(())
     }
 

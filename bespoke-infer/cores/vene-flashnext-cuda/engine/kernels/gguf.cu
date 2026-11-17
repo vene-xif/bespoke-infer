@@ -939,12 +939,44 @@ __device__ __forceinline__ int ld_acquire_sys(const volatile int* p)
     asm volatile("ld.acquire.sys.global.b32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
     return v;
 }
+// Strata's wait (wait_flag_ge_kernel <<<1, 1>>>, then a copy): ONE thread polls the worker's answer in mapped host
+// memory (gq_cpu_gather polled from each of its 8 blocks), then the block copies the job table into device memory dm
+// (dm[0] = n, dm[1 ..] = the table) for gq_cpu_gather. BESPOKE_CPU_WAIT1; `ab` (BESPOKE_CPU_WAIT1=ab, the in-run A/B
+// arm): arm 0 leaves dm[0] = -1 and the gather waits itself.
+extern "C" __global__ void gq_cpu_wait(volatile int* host, const unsigned* __restrict__ seq, int* __restrict__ dm,
+                                       const volatile unsigned* ab)
+{
+    __shared__ int n;
+    if (ab && *ab == 0)
+    {
+        if (threadIdx.x == 0) dm[0] = -1;
+        return;
+    }
+    if (threadIdx.x == 0)
+    {
+        const unsigned s2 = *seq;
+        while ((unsigned) ld_acquire_sys(host + 16) != s2) __nanosleep(64);
+        n = ld_acquire_sys(host + 32);
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < 10 * n; i += blockDim.x) dm[1 + i] = ld_acquire_sys(host + 64 + i);
+    if (threadIdx.x == 0) dm[0] = n;
+}
+
 extern "C" __global__ void gq_cpu_gather(volatile int* host, const unsigned* __restrict__ seq, float* __restrict__ yd, int h,
                                          int wait_always, const int* __restrict__ ue, const int* __restrict__ rec_u, int nq, int l,
-                                         int n_exp, unsigned* __restrict__ check_err)
+                                         int n_exp, unsigned* __restrict__ check_err, const int* __restrict__ dm)
 {
     __shared__ int n, meta[80 * 10];   // up to 80 CPU jobs (Strata's split has no CPU cap)
-    if (threadIdx.x == 0)
+    const int dn = dm ? dm[0] : -1;
+    if (dn >= 0)
+    {
+        // gq_cpu_wait waited and copied the table
+        if (threadIdx.x == 0) n = dn;
+        __syncthreads();
+        for (int i = threadIdx.x; i < 10 * n; i += blockDim.x) meta[i] = dm[1 + i];
+    }
+    else if (threadIdx.x == 0)
     {
         if (wait_always)
         {
@@ -964,7 +996,8 @@ extern "C" __global__ void gq_cpu_gather(volatile int* host, const unsigned* __r
         }
     }
     __syncthreads();
-    for (int i = threadIdx.x; i < 10 * n; i += blockDim.x) meta[i] = ld_acquire_sys(host + 64 + i);
+    if (dn < 0)
+        for (int i = threadIdx.x; i < 10 * n; i += blockDim.x) meta[i] = ld_acquire_sys(host + 64 + i);
     __syncthreads();
     if (check_err && blockIdx.x == 0 && threadIdx.x == 0)
     {
@@ -1263,8 +1296,10 @@ extern "C" __global__ void gq_uplan(const int* __restrict__ idx, int nq, const i
                                     int* __restrict__ stage_ctr, int n_stage, unsigned long long store,
                                     const unsigned long long* __restrict__ range_off, int l, int n_exp, int* __restrict__ ue,
                                     int* __restrict__ uq, int* __restrict__ un, unsigned long long* __restrict__ addr,
-                                    int* __restrict__ rec_u, int* __restrict__ rec, int cpu_cap, int pcie_num)
+                                    int* __restrict__ rec_u, int* __restrict__ rec, int cpu_cap, int pcie_num, const volatile unsigned* ab, int pcie_num_b)
 {
+    // in-run A/B (BESPOKE_PCIE_FRAC_B): arm 1 plans with the other PCIe share
+    if (ab && *ab == 1u) pcie_num = pcie_num_b;
     __shared__ int se[80], sres[80], su[80], sn[80], sq[80 * GQ_MAXQ], smode[80];
     __shared__ int U;
     const int tid = threadIdx.x;
@@ -2469,8 +2504,10 @@ extern "C" __global__ void gq_uplan2(const int* __restrict__ idx, int nq, const 
                                      int* __restrict__ stage_ctr, int n_stage, unsigned long long store,
                                      const unsigned long long* __restrict__ range_off, int l, int n_exp, int* __restrict__ ue,
                                      int* __restrict__ uq, int* __restrict__ un, unsigned long long* __restrict__ addr,
-                                     int* __restrict__ rec_u, int* __restrict__ rec, int cpu_cap, int pcie_num)
+                                     int* __restrict__ rec_u, int* __restrict__ rec, int cpu_cap, int pcie_num, const volatile unsigned* ab, int pcie_num_b)
 {
+    // in-run A/B (BESPOKE_PCIE_FRAC_B): arm 1 plans with the other PCIe share
+    if (ab && *ab == 1u) pcie_num = pcie_num_b;
     __shared__ int se[128], lead[128], rank[128], uof[128], su[128], sn[128], smode[128], sres[128];
     __shared__ int U;
     const int tid = threadIdx.x;

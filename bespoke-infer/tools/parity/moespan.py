@@ -6,7 +6,7 @@ vs side streams). Spin-wait kernels (ours gq_cpu_gather, Strata wait_flag_ge_ker
 import sqlite3, sys, collections, bisect
 f, eng, rounds = sys.argv[1], sys.argv[2], float(sys.argv[3])
 top = int(sys.argv[4]) if len(sys.argv) > 4 else 18
-M = {"bespoke": dict(begin=("route_topk",), end=("gg_combine_rows",), staged=("gq_stage_part", "moe_stage"), spin=("gq_cpu_gather",)),
+M = {"bespoke": dict(begin=("route_topk",), end=("gg_combine_rows",), staged=("gq_stage_part", "moe_stage", "gq_fetch_full"), spin=("gq_cpu_gather",)),
      "strata": dict(begin=("route_multi", "route"), end=("combine_k10",), staged=("fetch_blobs_kernel",), spin=("wait_flag_ge_kernel",))}[eng]
 c = sqlite3.connect(f)
 K = c.execute("select k.start, k.end, k.streamId, s.value, k.gridX, k.gridY from CUPTI_ACTIVITY_KIND_KERNEL k join StringIds s on s.id=k.shortName order by k.start").fetchall()

@@ -15,6 +15,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync"]
 tokio-stream = "0.1"
 toktrie_hf_tokenizers = "1.9.1"
 bespoke-sdk-sample = { path = "../sample" }
+bespoke-cpu = { path = "../../crates/cpu" }
 bespoke-sdk-tokenize = { path = "../tokenize" }
 
 [dev-dependencies]

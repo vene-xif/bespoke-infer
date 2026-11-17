@@ -2586,3 +2586,25 @@ dec32k 27.7 / 27.9 vs 28.3 / 28.1. The port is at our default's speed, not past 
   (+2.5 %), 335 vs 355 (2 rows), 410 vs 428 (3 rows) — still at parity.
 - Remaining per-stage gaps at T5 (ours vs Strata profiled): fetch 9.86 vs 7.22, VRAM hits 5.59 vs 4.60, shared 1.88 vs
   1.40, PCIe grp 1.19 vs 0.60; outside the MoE ~18 vs ~12 ms per T5 window.
+
+## L-175 · In-run A/B (BESPOKE_AB) and non-MoE stamps (BESPOKE_MIX_TS); four Strata-side checks, none adopted
+VENE drifts 5-10 % within hours (Strata's own fixed-width bench: 33.12 vs 30.59 ms at T5 an hour apart) and served A/Bs
+over separate runs carry ±1 ms per round, so 1-5 % effects were unresolvable.
+- BESPOKE_AB=P: the server flips an arm (bespoke_cpu::AB_ARM) every P verify windows and reports window medians per arm
+  and width; the engine mirrors the arm into mapped memory (GgCpu::ab_dev) for kernels inside captured graphs.
+  tools/depth_points.py DEC_N=N decodes N tokens (default 512).
+- BESPOKE_MIX_TS=N: in-graph stamps through the whole verify layer stack at Strata's STRATA_VERIFY_PROFILE boundaries
+  outside the MoE (GDN / QSA mixer parts, hc0 / hc1, head). T5, back to back with Strata's profile: GDN mixer 4.80 vs
+  4.66 ms, QSA mixer 3.23 vs 2.84, hyper-connections 3.90 vs 5.02, head (+ our PLE) 1.49 vs 1.16 — non-MoE level
+  (13.4 vs 13.7); MoE 26.8 vs 20.2 (that run's CPU wait 10.9 ms; others 2.1).
+- Greedy, 2,048 tokens, back to back: Strata 9.08 / 9.50 ms/token, our port 10.94, our default 10.88 (15-20 % behind).
+- A/Bs in-run (served traffic unless noted; mean window, T5):
+  - 6th CPU pool participant on core 0 (Strata's 5 workers + host): fixed widths −6..−12 %, served 2,048 tokens
+    30.60 → 30.49 ms (T5 −4.5 %, T4 +10.9 %): neutral. Not adopted.
+  - Strata's one-thread CPU wait (gq_cpu_wait, BESPOKE_CPU_WAIT1; ours polled from 8 blocks): 35.10 → 35.40, T1 −5.9 %,
+    T5 0.0: neutral. Opt-in.
+  - PCIe share 0 (all misses on the CPU, adamant's split): dec8k +7.3 % (T5 +5.8 %), dec32k +1.7 %: worse. Share 0.6:
+    dec8k −3.6 %, dec32k +3.1 %: neutral. Strata's 0.35 kept (BESPOKE_PCIE_FRAC_B for these A/Bs).
+- Strata's own overlaps on this card (its bench, back to back): STRATA_SIDE_MIXER=0 +3.6-5 %, STRATA_SH_STREAM=0 ~+2 %.
+- nsys node traces inflate small kernels by a few µs each: per-kernel sums made our QSA path look 2× Strata's; the
+  in-graph stamps show it level. Use stamps for small-kernel stages.
