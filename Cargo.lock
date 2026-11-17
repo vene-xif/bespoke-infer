@@ -2259,6 +2259,7 @@ name = "vene-flashnext-cuda"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bespoke-cpu",
  "bespoke-cuda",
  "bespoke-exl3",
  "bespoke-model",
