@@ -195,17 +195,28 @@ verify each stage against Strata's own per-stage numbers (`STRATA_VERIFY_PROFILE
 `BESPOKE_LAYER_TS` at the same boundaries) before any end-to-end verdict. A stage slower than Strata's = a wrong port.
 Strata's pipeline on VENE (verify.cpp pre / post, expert_source.cpp plan; G = 1, device plan off, PCIe mode "kernel",
 pcie-frac fixed 0.35 → pcie_num 90):
-- [ ] A-S1 Split rule: misses in routing order; the last m = (nmiss · 90) >> 8 to PCIe, every other miss to the CPU (no
+- [x] A-S1 Split rule: misses in routing order; the last m = (nmiss · 90) >> 8 to PCIe, every other miss to the CPU (no
       cap); a PCIe expert without a staging slot stays on the CPU.
-- [ ] A-S2 Order on the main stream: route → plan → doorbell → (shared expert forked late, own stream) → quantize x →
+- [x] A-S2 Order on the main stream: route → plan → doorbell → (shared expert forked late, own stream) → quantize x →
       VRAM-hit experts → full-width fetch of the PCIe share (Strata's fetch_blobs: 384 × 256 threads, serial) → PCIe
       experts → wait + copy the CPU rows → join → combine.
-- [ ] A-S3 Stamps at Strata's boundaries (router+plan+bell, shared+quant, VRAM hits, fetch, PCIe grp, waitCPU,
+- [x] A-S3 Stamps at Strata's boundaries (router+plan+bell, shared+quant, VRAM hits, fetch, PCIe grp, waitCPU,
       copy+combine) with a serial mode matching its profile mode; per-T comparison with its T-cycle profile.
 - Deviation (stated): the plan is computed by the same rule on the GPU (planner) and by the CPU worker from the doorbell
   (as BESPOKE_CPU_EARLY, checked by BESPOKE_CPU_EARLY_CHECK) instead of on the host and published back (flag A: Strata
-  waits ~6 µs per layer for it). Our expert cache policy (admission of staged experts) is unchanged (cache, not
-  pipeline).
+  waits ~6 µs per layer for it).
+- [x] A-S4 Strata's decode cache policy (cuda L-173): profile fill, MTP pinned, no admissions, usage per routed entry,
+      its swap rule + decay, copies landing at a window's start, no wait (its sm_86 default), lent slots refilled.
+- [x] A-S5 Sized slots (L-174): 7,770 → 8,377 slots in the same VRAM.
+- [ ] A-S6 Strata's sm_86 default switches (src/core/nv_defaults.cpp) are part of what it runs here: check each against
+      our kernels — SIDE_MIXER=2 (mixer input work on graph branches), ATTN_DAILY (decode attention), GR_UP75 (HC read),
+      GU_SWIGLU (grouped gate/up + SwiGLU + q8_1 in one kernel), QSA_ROWS (indexer block scores ≤ 4 queries),
+      B6_MMVQ_ROWS; ADAPT_NOWAIT / LAG (done, A-S4), CPU_IQ_ALL_EXACT1 (CPU kernels still at parity, L-174).
+- [ ] A-S7 Remaining stage gaps at T5 (L-174): fetch 9.86 vs 7.22 ms, VRAM hits 5.59 vs 4.60, shared 1.88 vs 1.40, PCIe
+      grp 1.19 vs 0.60; outside the MoE ~18 vs ~12 ms per T5 window (draft, attention / GDN, head).
+- [ ] A-S8 Cache comparisons in greedy mode (sampled text moves miss counts run to run), both engines; MTP experts'
+      storage (Strata Q2_0, 675 MiB; ours 512 slots).
+- Served (×2): the full port is level with our default per round (dec8k 25.1 / 26.9 vs 24.9 / 25.8 ms); opt-in.
 
 ## B · Prefill → parity → +10 %
 

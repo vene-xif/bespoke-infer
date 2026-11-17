@@ -232,6 +232,9 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
             sfx.append(&job.prompt);
         }
         let mut dt = DecTiming::default();
+        let t_cycle: Vec<usize> = std::env::var("BESPOKE_SPEC_T_CYCLE")
+            .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).filter(|&t: &usize| t >= 1).collect())
+            .unwrap_or_default();
         'gen: loop {
             if job.stop_ids.contains(&tok) {
                 break;
@@ -274,7 +277,11 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
                     drafts = backend.draft(tok, k)?;
                     qs = drafts.iter().map(|&d| vec![(d, 1.0f64)]).collect();
                 }
-                for j in 0..if use_l > 0 || strata_drafts { 0 } else { k } {
+                // BESPOKE_SPEC_T_CYCLE=1,2,3,4,5 (bench only; Strata's STRATA_SPEC_T_CYCLE): every window exactly T rows, T cycling
+                // per round — T - 1 drafts, no confidence cut — so one run measures the cost of each verify width
+                let forced: Option<usize> = t_cycle.get(rounds % t_cycle.len().max(1)).map(|&t| t.saturating_sub(1).min(k));
+                // (a T = 1 window still drafts once and drops it: the draft layer's own context is filled where it drafts)
+                for j in 0..if use_l > 0 || strata_drafts { 0 } else { forced.map_or(k, |d| d.max(1)) } {
                     let Some(c) = backend.draft_topk(prev, j)? else { break };
                     if c.is_empty() {
                         break;
@@ -285,7 +292,8 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
                     // the old rule (always one draft).
                     let cut_first = std::env::var("BESPOKE_SPEC_PMIN_FIRST").as_deref() != Ok("0");
                     let at = plen + generated.len() as u64;
-                    if rule == "cost" || (rule == "auto" && at >= rule_depth) {
+                    if forced.is_some() {
+                    } else if rule == "cost" || (rule == "auto" && at >= rule_depth) {
                         let m = c.iter().map(|x| x.1).fold(f32::NEG_INFINITY, f32::max);
                         let z: f32 = c.iter().map(|x| (x.1 - m).exp()).sum();
                         let chain: f32 = gate_ps.iter().product::<f32>() * (1.0 / z);
@@ -323,6 +331,11 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
                     drafts.push(d);
                     qs.push(q);
                     prev = d;
+                }
+                if let Some(d) = forced {
+                    drafts.truncate(d);
+                    qs.truncate(d);
+                    gate_ps.truncate(d);
                 }
                 let mut rows = vec![tok];
                 rows.extend(&drafts);

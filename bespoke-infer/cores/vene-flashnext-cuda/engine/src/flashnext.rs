@@ -365,6 +365,32 @@ pub(crate) struct ExpertCache {
     adapt_min: f64,
     adapt_gain: f64,
     pub swaps: u64,
+    /// BESPOKE_CACHE_POLICY=strata (WORKPLAN A-S; Strata's decode cache, generate.cpp `adapt` / expert_source.cpp's
+    /// usage count): the slots are filled in the rank order of Strata's profile (`rank`, BESPOKE_CACHE_STRP), nothing
+    /// is admitted, and the adaptive tier alone moves experts: `usage` gains 1 per routed entry (every row of a verify,
+    /// rejected ones too) and is multiplied by `adapt_decay` (BESPOKE_ADAPT_DECAY, Strata's --adapt-decay 0.97) after
+    /// each round. A prompt's borrowed slots are given their experts back afterwards (Strata's lent-slot refill).
+    pub(crate) strata: bool,
+    pub(crate) usage: Vec<f32>,
+    pub(crate) rank: Vec<(usize, usize)>,
+    /// main layers (the adaptive tier's range; the MTP layer is pinned)
+    pub(crate) n_main: usize,
+    adapt_decay: f32,
+    /// Strata policy: the host residency table changed since the last upload (it goes up at the next window's
+    /// launch, after the round's copies have landed: an upload behind them on the copy engine held the draft up)
+    pub(crate) resid_dirty: bool,
+    /// when the round in flight was queued (BESPOKE_HOST_TIME's landing report)
+    adapt_t0: Option<std::time::Instant>,
+    /// Base chunk c holds the slots chunk_lo[c] .. chunk_lo[c + 1], `chunk_bytes[c]` bytes; base slot s sits at
+    /// `slot_off[s]` in its chunk. Uniform slots unless `relayout_sized` carved the chunks per layer.
+    pub(crate) chunk_lo: Vec<usize>,
+    pub(crate) chunk_bytes: Vec<usize>,
+    pub(crate) slot_off: Vec<usize>,
+    /// Strata's sized slots (its `open_sized`; WORKPLAN A-S): the layer a base slot is sized for, -1 for any layer
+    /// (uniform slots: the elastic pool, a cache that was never carved). Empty when not carved.
+    pub(crate) slot_layer: Vec<i32>,
+    /// base chunks lent whole to a prompt's pool, carved uniform meanwhile (`borrow_lowest` with sized slots)
+    lent: Vec<usize>,
 }
 unsafe impl Send for ExpertCache {}
 
@@ -397,7 +423,16 @@ impl ExpertCache {
             chunks.push(Some(buf));
         }
         let slot_tab = gpu.stream.clone_htod(&slot_host)?;
+        let nch = chunks.len();
+        let chunk_lo: Vec<usize> = (0..=nch).map(|c| (c * per_chunk).min(slots)).collect();
+        let chunk_bytes: Vec<usize> = (0..nch).map(|c| (chunk_lo[c + 1] - chunk_lo[c]) * slot_bytes).collect();
+        let slot_off: Vec<usize> = (0..slots).map(|i| (i % per_chunk) * slot_bytes).collect();
         Ok(ExpertCache {
+            chunk_lo,
+            chunk_bytes,
+            slot_off,
+            slot_layer: vec![],
+            lent: vec![],
             chunks,
             per_chunk,
             slot_bytes,
@@ -431,6 +466,13 @@ impl ExpertCache {
             adapt_min: std::env::var("BESPOKE_ADAPT_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(2.0),
             adapt_gain: std::env::var("BESPOKE_ADAPT_GAIN").ok().and_then(|v| v.parse().ok()).unwrap_or(1.5),
             swaps: 0,
+            strata: std::env::var("BESPOKE_CACHE_POLICY").as_deref() == Ok("strata"),
+            usage: vec![],
+            rank: vec![],
+            n_main: 0,
+            adapt_decay: std::env::var("BESPOKE_ADAPT_DECAY").ok().and_then(|v| v.parse().ok()).unwrap_or(0.97),
+            resid_dirty: false,
+            adapt_t0: None,
         })
     }
 
@@ -470,9 +512,7 @@ impl ExpertCache {
 
     /// One adaptive round (see `adapt_stream`); `gain` is the current update's score unit.
     fn adapt_round(&mut self, gpu: &Gpu, store: &ExpertStore, gain: f64, resid: &mut [i32], n_exp: usize) -> Result<()> {
-        use cudarc::driver::sys;
-        let Some(st) = self.adapt_stream.clone() else { return Ok(()) };
-        if !self.pending.is_empty() {
+        if self.adapt_stream.is_none() || !self.pending.is_empty() {
             return Ok(());
         }
         let n_l = store.ranges.len();
@@ -508,6 +548,147 @@ impl ExpertCache {
         }
         swaps.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
         swaps.truncate(self.adapt_swaps);
+        self.adapt_copy(gpu, store, &swaps, resid, n_exp)
+    }
+
+    /// Strata's adaptive round (generate.cpp `adapt`), over `usage`: per main layer, the non-resident experts with
+    /// usage ≥ 2.0 (BESPOKE_ADAPT_MIN), most used first, against the residents, least used first, pairwise while
+    /// the candidate leads by `adapt_gain`; the largest gains first, at most `adapt_swaps`; then usage × decay.
+    fn adapt_strata(&mut self, gpu: &Gpu, store: &ExpertStore, resid: &mut [i32], n_exp: usize) -> Result<()> {
+        if self.adapt_stream.is_none() || !self.pending.is_empty() {
+            return Ok(());
+        }
+        let (min, margin) = (self.adapt_min as f32, self.adapt_gain as f32);
+        let mut swaps: Vec<(f64, usize, usize, usize)> = vec![];
+        let (mut cand, mut vict): (Vec<(f32, usize)>, Vec<(f32, usize)>) = (vec![], vec![]);
+        for l in 0..self.n_main {
+            cand.clear();
+            vict.clear();
+            let u = &self.usage[l * n_exp..(l + 1) * n_exp];
+            for e in 0..n_exp {
+                if resid[l * n_exp + e] < 0 {
+                    if u[e] >= min {
+                        cand.push((u[e], e));
+                    }
+                } else {
+                    vict.push((u[e], e));
+                }
+            }
+            if cand.is_empty() || vict.is_empty() {
+                continue;
+            }
+            cand.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+            vict.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+            for (c, v) in cand.iter().zip(vict.iter()) {
+                if c.0 < v.0 + margin {
+                    break;
+                }
+                swaps.push(((c.0 - v.0) as f64, l, c.1, v.1));
+            }
+        }
+        swaps.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+        swaps.truncate(self.adapt_swaps);
+        self.adapt_copy(gpu, store, &swaps, resid, n_exp)?;
+        for v in self.usage.iter_mut() {
+            *v *= self.adapt_decay;
+        }
+        Ok(())
+    }
+
+    /// A free slot for an expert of `layer`: with sized slots one carved for that layer, else a uniform one (-1).
+    fn take_free(&mut self, layer: usize) -> Option<usize> {
+        if self.slot_layer.is_empty() {
+            return self.free.pop();
+        }
+        let lay = |s: usize| self.slot_layer.get(s).copied().unwrap_or(-1);
+        let i = self.free.iter().rposition(|&s| lay(s) == layer as i32).or_else(|| self.free.iter().rposition(|&s| lay(s) < 0))?;
+        Some(self.free.swap_remove(i))
+    }
+
+    /// Strata's sized slots (`ExpertCache::open_sized`): carve the base chunks into slots of each layer's expert size
+    /// (`size[l]`), one per entry of `order` (the layers of the experts the cache will hold, in fill order), chunk
+    /// after chunk; an entry that does not fit a chunk's rest goes to the next chunk. Only on an empty cache (startup,
+    /// before the staging set is used).
+    pub(crate) fn relayout_sized(&mut self, gpu: &Gpu, size: &[usize], order: &[usize]) -> Result<usize> {
+        use cudarc::driver::DevicePtr;
+        ensure!(self.map.is_empty() && self.pending.is_empty() && self.elastic.is_none(), "relayout_sized: the cache is in use");
+        let stage: Vec<u64> = self.stage_slots.iter().map(|&s| self.slot_host[s]).collect();
+        let (mut host, mut off, mut lay, mut lo) = (vec![], vec![], vec![], vec![0usize]);
+        let mut it = order.iter().copied().peekable();
+        for c in 0..self.chunks.len() {
+            let base = self.chunks[c].as_ref().map(|b| b.device_ptr(&gpu.stream).0).ok_or_else(|| anyhow!("relayout_sized: chunk {c} released"))?;
+            let mut used = 0usize;
+            loop {
+                let (l, sz) = match it.peek() {
+                    Some(&l) => (l as i32, size[l].div_ceil(256) * 256),
+                    None => (-1, self.slot_bytes),
+                };
+                if used + sz > self.chunk_bytes[c] {
+                    break;
+                }
+                host.push(base + used as u64);
+                off.push(used);
+                lay.push(l);
+                used += sz;
+                it.next();
+            }
+            lo.push(host.len());
+        }
+        let n = host.len();
+        self.n_base = n;
+        self.chunk_lo = lo;
+        self.slot_off = off;
+        lay.resize(n + 4096, -1);
+        self.slot_layer = lay;
+        host.resize(n + 4096, 0);
+        self.stage_base = n + 4096;
+        self.stage_slots = (self.stage_base..self.stage_base + stage.len()).collect();
+        host.extend_from_slice(&stage);
+        self.slot_host = host;
+        self.free = (0..n).rev().collect();
+        self.slot_tab = gpu.stream.clone_htod(&self.slot_host)?;
+        Ok(n)
+    }
+
+    /// Strata policy: fill the free slots with the profile's ranked experts not resident yet, in rank order.
+    pub(crate) fn fill_ranked(&mut self, gpu: &Gpu, store: &ExpertStore, resid: &mut [i32], n_exp: usize) -> Result<usize> {
+        let rank = std::mem::take(&mut self.rank);
+        let n = self.admit_keys(gpu, store, &rank, resid, n_exp);
+        self.rank = rank;
+        n
+    }
+
+    /// Admit `keys` (in order, the resident ones skipped) into free slots by HtoD copies on the main stream.
+    pub(crate) fn admit_keys(&mut self, gpu: &Gpu, store: &ExpertStore, keys: &[(usize, usize)], resid: &mut [i32], n_exp: usize) -> Result<usize> {
+        self.settle(true, resid, n_exp)?;
+        let mut n = 0;
+        for &key in keys {
+            if self.map.contains_key(&key) {
+                continue;
+            }
+            let Some(slot) = self.take_free(key.0) else {
+                if self.slot_layer.is_empty() { break } else { continue }
+            };
+            self.hist.remove(&key);
+            self.order.insert((OrdF64(0.0), key));
+            self.map.insert(key, (slot, 0.0));
+            resid[key.0 * n_exp + key.1] = slot as i32;
+            let (off, len) = store.ranges[key.0][key.1];
+            let src = unsafe { store.host.add(off) } as *const std::ffi::c_void;
+            let r = unsafe { cudarc::driver::sys::cuMemcpyHtoDAsync_v2(self.slot_host[slot], src, len, gpu.stream.cu_stream()) };
+            ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "fill copy failed: {r:?}");
+            n += 1;
+        }
+        Ok(n)
+    }
+
+    /// Queue the swaps (score gain, layer, in, out) on the adaptive stream.
+    fn adapt_copy(&mut self, gpu: &Gpu, store: &ExpertStore, swaps: &[(f64, usize, usize, usize)], resid: &mut [i32], n_exp: usize) -> Result<()> {
+        use cudarc::driver::sys;
+        let Some(st) = self.adapt_stream.clone() else { return Ok(()) };
+        if swaps.is_empty() {
+            return Ok(());
+        }
         // the copies start after everything queued on the main stream so far (it may still read the victims' slots)
         unsafe {
             let r = sys::cuEventRecord(self.adapt_ev[0], gpu.stream.cu_stream());
@@ -515,7 +696,7 @@ impl ExpertCache {
             let r = sys::cuStreamWaitEvent(st.cu_stream(), self.adapt_ev[0], 0);
             ensure!(r == sys::CUresult::CUDA_SUCCESS, "adapt wait: {r:?}");
         }
-        for &(_, l, ein, eout) in &swaps {
+        for &(_, l, ein, eout) in swaps {
             let vkey = (l, eout);
             let Some((slot, vsc)) = self.map.remove(&vkey) else { continue };
             self.order.remove(&(OrdF64(vsc), vkey));
@@ -530,6 +711,7 @@ impl ExpertCache {
             self.pending.push(((l, ein), slot));
         }
         self.swaps += self.pending.len() as u64;
+        self.adapt_t0 = Some(std::time::Instant::now());
         let r = unsafe { sys::cuEventRecord(self.adapt_ev[1], st.cu_stream()) };
         ensure!(r == sys::CUresult::CUDA_SUCCESS, "adapt record: {r:?}");
         Ok(())
@@ -604,6 +786,9 @@ impl ExpertCache {
     /// returned empty with `give_back`.
     pub(crate) fn borrow_lowest(&mut self, n: usize, resid: &mut [i32], n_exp: usize) -> Vec<usize> {
         let _ = self.settle(true, resid, n_exp);
+        if !self.slot_layer.is_empty() {
+            return self.borrow_chunks(n, resid, n_exp);
+        }
         let mut out: Vec<usize> = self.free.iter().copied().filter(|&s| s < self.n_base).take(n).collect();
         self.free.retain(|s| !out.contains(s));
         while out.len() < n {
@@ -645,13 +830,68 @@ impl ExpertCache {
         Ok(n)
     }
 
+    /// Sized slots: lend whole base chunks from the last one down (none holding pinned experts), their residents
+    /// evicted, each carved into uniform slots meanwhile (Strata lends the arena's last slots to its prompt path); a
+    /// uniform free slot (elastic) goes first.
+    fn borrow_chunks(&mut self, n: usize, resid: &mut [i32], n_exp: usize) -> Vec<usize> {
+        let lay = |c: &Self, s: usize| c.slot_layer.get(s).copied().unwrap_or(-1);
+        let mut out: Vec<usize> = self.free.iter().copied().filter(|&s| lay(self, s) < 0 && s < self.n_base + 4096).take(n).collect();
+        self.free.retain(|s| !out.contains(s));
+        for c in (0..self.chunks.len()).rev() {
+            if out.len() >= n {
+                break;
+            }
+            let (lo, hi) = (self.chunk_lo[c], self.chunk_lo[c + 1]);
+            if self.chunks[c].is_none() || hi == lo {
+                continue;
+            }
+            // a chunk's first slot sits at offset 0
+            let base = self.slot_host[lo];
+            if self.lent.contains(&c) || self.map.values().any(|v| v.0 >= lo && v.0 < hi && v.1.is_infinite()) {
+                continue;
+            }
+            let gone: Vec<((usize, usize), (usize, f64))> = self.map.iter().filter(|(_, v)| v.0 >= lo && v.0 < hi).map(|(k, v)| (*k, *v)).collect();
+            for (key, (_, sc)) in gone {
+                self.map.remove(&key);
+                self.order.remove(&(OrdF64(sc), key));
+                self.hist.insert(key, sc);
+                resid[key.0 * n_exp + key.1] = -1;
+            }
+            self.free.retain(|&s| s < lo || s >= hi);
+            let k = (self.chunk_bytes[c] / self.slot_bytes).min(hi - lo).min(n - out.len());
+            for j in 0..k {
+                self.slot_host[lo + j] = base + (j * self.slot_bytes) as u64;
+                out.push(lo + j);
+            }
+            self.lent.push(c);
+        }
+        out
+    }
+
     pub(crate) fn give_back(&mut self, slots: &[usize]) {
-        self.free.extend_from_slice(slots);
+        if self.slot_layer.is_empty() {
+            self.free.extend_from_slice(slots);
+            return;
+        }
+        let in_lent = |c: &Self, s: usize| c.lent.iter().any(|&k| s >= c.chunk_lo[k] && s < c.chunk_lo[k + 1]);
+        let other: Vec<usize> = slots.iter().copied().filter(|&s| !in_lent(self, s)).collect();
+        self.free.extend_from_slice(&other);
+        for c in std::mem::take(&mut self.lent) {
+            let lo = self.chunk_lo[c];
+            if self.chunks[c].is_none() || self.chunk_lo[c + 1] == lo {
+                continue;
+            }
+            let base = self.slot_host[lo];
+            for sl in lo..self.chunk_lo[c + 1] {
+                self.slot_host[sl] = base + self.slot_off[sl] as u64;
+                self.free.push(sl);
+            }
+        }
     }
 
     /// Base slots currently backed by memory.
     pub(crate) fn base_present(&self) -> usize {
-        self.chunks.iter().enumerate().filter(|(_, c)| c.is_some()).map(|(c, _)| self.per_chunk.min(self.n_base - c * self.per_chunk)).sum()
+        self.chunks.iter().enumerate().filter(|(_, c)| c.is_some()).map(|(c, _)| self.chunk_lo[c + 1] - self.chunk_lo[c]).sum()
     }
 
     /// Free whole base chunks until `want` bytes are released or only `floor` base slots remain: the chunks whose
@@ -668,7 +908,7 @@ impl ExpertCache {
             if self.map.contains_key(&key) {
                 continue;
             }
-            let Some(slot) = self.free.pop() else { anyhow::bail!("no free slot to pin layer {layer} expert {e}") };
+            let Some(slot) = self.take_free(layer) else { anyhow::bail!("no free slot to pin layer {layer} expert {e}") };
             self.order.insert((OrdF64(f64::INFINITY), key));
             self.map.insert(key, (slot, f64::INFINITY));
             self.hist.remove(&key);
@@ -688,7 +928,7 @@ impl ExpertCache {
         let mut score = vec![0f64; self.chunks.len()];
         for (_, &(slot, sc)) in self.map.iter() {
             if slot < self.n_base {
-                score[slot / self.per_chunk] += sc;
+                score[self.chunk_lo.partition_point(|&lo| lo <= slot) - 1] += sc;
             }
         }
         let mut order: Vec<usize> = (0..self.chunks.len()).filter(|&c| self.chunks[c].is_some()).collect();
@@ -698,11 +938,11 @@ impl ExpertCache {
             if score[c].is_infinite() {
                 continue; // holds pinned experts (pin_layer)
             }
-            let n = self.per_chunk.min(self.n_base - c * self.per_chunk);
-            if released >= want || self.base_present().saturating_sub(n) < floor {
+            let (lo, hi) = (self.chunk_lo[c], self.chunk_lo[c + 1]);
+            let n = hi - lo;
+            if released >= want || self.base_present().saturating_sub(n) < floor || self.lent.contains(&c) {
                 break;
             }
-            let (lo, hi) = (c * self.per_chunk, c * self.per_chunk + n);
             self.move_stage_out(&|x| x >= lo && x < hi, resid, n_exp)?;
             let gone: Vec<((usize, usize), (usize, f64))> =
                 self.map.iter().filter(|(_, v)| v.0 >= lo && v.0 < hi).map(|(k, v)| (*k, *v)).collect();
@@ -721,7 +961,7 @@ impl ExpertCache {
                 dbg_va("cache chunk release", b.device_ptr(&gpu.stream).0, b.len());
             }
             self.chunks[c] = None;
-            released += n * self.slot_bytes;
+            released += self.chunk_bytes[c];
         }
         if released > 0 {
             gpu.stream.synchronize()?;
@@ -740,17 +980,18 @@ impl ExpertCache {
             if self.chunks[c].is_some() {
                 continue;
             }
-            let n = self.per_chunk.min(self.n_base - c * self.per_chunk);
+            let (lo, hi) = (self.chunk_lo[c], self.chunk_lo[c + 1]);
+            let n = hi - lo;
             let (free, _) = cudarc::driver::result::mem_get_info()?;
-            if free < keep_free + n * self.slot_bytes {
+            if free < keep_free + self.chunk_bytes[c] {
                 break;
             }
-            let Ok(buf) = gpu.stream.alloc_zeros::<u8>(n * self.slot_bytes) else { break };
+            let Ok(buf) = gpu.stream.alloc_zeros::<u8>(self.chunk_bytes[c]) else { break };
             let base = buf.device_ptr(&gpu.stream).0;
-            dbg_va("cache chunk restore", base, n * self.slot_bytes);
-            for i in 0..n {
-                self.slot_host[c * self.per_chunk + i] = base + (i * self.slot_bytes) as u64;
-                self.free.push(c * self.per_chunk + i);
+            dbg_va("cache chunk restore", base, self.chunk_bytes[c]);
+            for sl in lo..hi {
+                self.slot_host[sl] = base + self.slot_off[sl] as u64;
+                self.free.push(sl);
             }
             self.chunks[c] = Some(buf);
             restored += n;
@@ -797,6 +1038,29 @@ impl ExpertCache {
         resid: &mut [i32],
         staged: &HashMap<(usize, usize), usize>,
     ) -> Result<()> {
+        if self.strata {
+            let n_exp = store.descs[0].len();
+            // Copies land only at a window's start (`cache_land`, Strata's apply_pending): a round still in flight
+            // then makes adapt_strata return at once (no new round, no decay), as Strata's adapt() does.
+            if self.usage.len() < routes.len() * n_exp {
+                self.usage.resize(routes.len() * n_exp, 0.0);
+            }
+            for (l, es) in routes.iter().enumerate() {
+                let mut seen: Vec<i32> = Vec::with_capacity(es.len());
+                for &e in es {
+                    if e < 0 || e as usize >= n_exp {
+                        continue;
+                    }
+                    self.usage[l * n_exp + e as usize] += 1.0;
+                    if !seen.contains(&e) {
+                        seen.push(e);
+                        if resid[l * n_exp + e as usize] >= 0 { self.hits += 1 } else { self.misses += 1 }
+                    }
+                }
+            }
+            self.resid_dirty = true;
+            return self.adapt_strata(gpu, store, resid, n_exp);
+        }
         self.clock += 1;
         let token = self.clock;
         let (d, per) = (self.decay, self.period);
@@ -982,6 +1246,9 @@ pub(crate) struct LayerTs {
 pub(crate) const LTS_N: usize = 8;
 const LTS_NAMES: [&str; LTS_N] = ["-", "router+plan+post", "VRAM hits (+quant)", "shared", "waitB (gu copy)", "PCIe grp (+dn wait)",
                                   "waitCPU+copy", "combine"];
+/// BESPOKE_MOE_PIPE=strata: the points are Strata's stages (its STRATA_VERIFY_PROFILE names)
+const LTS_NAMES_S: [&str; LTS_N] = ["-", "router+plan+bell", "VRAM hits (+quant)", "fetch", "shared", "PCIe grp", "waitCPU+copy",
+                                    "combine"];
 
 impl LayerTs {
     pub(crate) fn new(s: &Arc<cudarc::driver::CudaStream>, nl: usize, n_main: usize, every: u64) -> Result<LayerTs> {
@@ -1047,7 +1314,8 @@ impl LayerTs {
                 let mut tot = 0.0;
                 for p in 1..LTS_N {
                     tot += sum[p];
-                    o += &format!(" {} {:.2}", LTS_NAMES[p], sum[p] / 1e6 / w as f64);
+                    let names = if crate::gg_cpu::pcie_num().is_some() { &LTS_NAMES_S } else { &LTS_NAMES };
+                    o += &format!(" {} {:.2}", names[p], sum[p] / 1e6 / w as f64);
                 }
                 o + &format!(" | MoE total {:.2} ms/window", tot / 1e6 / w as f64)
             };
@@ -2992,7 +3260,7 @@ impl<'a> Engine<'a> {
         }
         let budget = expert_budget.min(free.saturating_sub(margin + n_stage * store.max_expert_bytes));
         let mut cache = ExpertCache::new(gpu, store.max_expert_bytes, budget)?;
-        if std::env::var("BESPOKE_ADAPT").as_deref() == Ok("1") {
+        if std::env::var("BESPOKE_ADAPT").as_deref() == Ok("1") || cache.strata {
             cache.enable_adapt(gpu)?;
         }
         // D.S.W10 M4: admissions relabel staging slots instead of copying them (BESPOKE_STAGE_RELABEL=0: copies; off with
@@ -3075,6 +3343,38 @@ impl<'a> Engine<'a> {
             let n = cache.refill(gpu, &store, &mut resid_host, ne, nl)?;
             s.synchronize()?;
             eprintln!("expert cache: preloaded {n} of {} profiled experts from {path} in {:.0} ms", rows.len(), t0.elapsed().as_secs_f64() * 1e3);
+        }
+        // WORKPLAN A-S: Strata's cache policy - the MTP layer pinned (Strata's drafter keeps its experts resident apart
+        // from the cache), the rest filled in the rank order of Strata's profile (STRP v1: header u32 version, layers,
+        // experts, slots, ranked; then (u16 layer, u16 expert) pairs, hottest first).
+        if cache.strata {
+            let t0 = std::time::Instant::now();
+            let path = std::env::var("BESPOKE_CACHE_STRP").map_err(|_| anyhow!("BESPOKE_CACHE_POLICY=strata needs BESPOKE_CACHE_STRP"))?;
+            let b = std::fs::read(&path).map_err(|e| anyhow!("strata profile {path}: {e}"))?;
+            let u = |i: usize| u32::from_le_bytes(b[4 + 4 * i..8 + 4 * i].try_into().unwrap()) as usize;
+            ensure!(b.len() >= 24 && &b[..4] == b"STRP" && u(0) == 1, "strata profile {path}: not an STRP v1 file");
+            ensure!(u(1) == cfg.num_hidden_layers && u(2) == ne, "strata profile {path}: {}x{} for a {}x{} model", u(1), u(2), cfg.num_hidden_layers, ne);
+            let n = u(4);
+            ensure!(b.len() >= 24 + 4 * n, "strata profile {path}: truncated");
+            let p16 = |i: usize| u16::from_le_bytes([b[i], b[i + 1]]) as usize;
+            cache.rank = (0..n).map(|i| (p16(24 + 4 * i), p16(26 + 4 * i))).filter(|&(l, e)| l < cfg.num_hidden_layers && e < ne).collect();
+            cache.n_main = cfg.num_hidden_layers;
+            cache.usage = vec![0.0; nl * ne];
+            let mtp = mtp_enabled(ck, &cfg);
+            // Strata's sized slots (BESPOKE_CACHE_SIZED=0: uniform): each slot carved to its layer's expert size, in
+            // fill order (the pinned MTP layer, then the profile's rank order)
+            if std::env::var("BESPOKE_CACHE_SIZED").as_deref() != Ok("0") && cache.map.is_empty() {
+                let size: Vec<usize> = store.ranges.iter().map(|r| r.iter().map(|x| x.1).max().unwrap_or(0)).collect();
+                let order: Vec<usize> = (0..if mtp { ne } else { 0 }).map(|_| cfg.num_hidden_layers).chain(cache.rank.iter().map(|r| r.0)).collect();
+                let (before, n) = (cache.n_base, cache.relayout_sized(gpu, &size, &order)?);
+                eprintln!("expert cache: sized slots, {before} -> {n} slots in the same {:.1} GiB", cache.chunk_bytes.iter().sum::<usize>() as f64 / (1u64 << 30) as f64);
+            }
+            if mtp && resid_host[cfg.num_hidden_layers * ne..].iter().any(|&r| r < 0) {
+                cache.pin_layer(gpu, &store, cfg.num_hidden_layers, &mut resid_host, ne)?;
+            }
+            let k = cache.fill_ranked(gpu, &store, &mut resid_host, ne)?;
+            s.synchronize()?;
+            eprintln!("expert cache: Strata policy, {k} experts filled from {n} ranked in {path} ({:.0} ms)", t0.elapsed().as_secs_f64() * 1e3);
         }
         let resid_dev = s.clone_htod(&resid_host)?;
         let route_idx = s.alloc_zeros::<i32>(nl * cfg.num_experts_per_tok)?;
@@ -3900,6 +4200,7 @@ impl<'a> Engine<'a> {
     /// One decode step: consume `token` at position `self.pos`, with its n-gram table rows, and return logits.
     pub fn step(&mut self, token: u32, ngram_ids: &[u64]) -> Result<Vec<f32>> {
         self.flush_cache()?;
+        self.cache_land()?;
         self.gdn_settle()?;
         ensure!(self.pos < self.max_ctx, "context full");
         self.ensure_kv(self.pos + 1)?;
@@ -4263,6 +4564,41 @@ impl<'a> Engine<'a> {
         Ok(())
     }
 
+    /// Strata cache policy, before a verify window: the adaptive round's copies that have landed become resident and
+    /// the residency table goes up. Strata on sm_86 (its nv_defaults table: STRATA_ADAPT_NOWAIT=1) does not wait for
+    /// copies still in flight (`apply_pending(false)`; no new round starts until they land); BESPOKE_ADAPT_WAIT=1
+    /// waits (its `apply_pending(true)`, the other cards' default).
+    pub(crate) fn cache_land(&mut self) -> Result<()> {
+        if !self.cache.strata || (self.cache.pending.is_empty() && !self.cache.resid_dirty) {
+            return Ok(());
+        }
+        let ne = self.cfg.num_experts;
+        let wait = std::env::var("BESPOKE_ADAPT_WAIT").as_deref() == Ok("1");
+        let (tw, np, age) = (std::time::Instant::now(), self.cache.pending.len(), self.cache.adapt_t0);
+        let landed = self.cache.settle(wait, &mut self.resid_host, ne)?;
+        if landed {
+            self.cache.adapt_t0 = None;
+        }
+        if !landed && !self.cache.resid_dirty {
+            return Ok(());
+        }
+        if std::env::var("BESPOKE_HOST_TIME").is_ok() && np > 0 {
+            use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+            static A: [AtomicU64; 4] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+            A[0].fetch_add(tw.elapsed().as_nanos() as u64, Relaxed);
+            A[1].fetch_add(age.map(|a| (tw - a).as_nanos() as u64).unwrap_or(0), Relaxed);
+            A[2].fetch_add(np as u64, Relaxed);
+            if A[3].fetch_add(1, Relaxed) % 64 == 63 {
+                let f = |i: usize| A[i].swap(0, Relaxed) as f64 / 64e6;
+                eprintln!("[adapt land] {:.1} copies per round, queued {:.2} ms before the window, then waited {:.2} ms (mean of 64 windows with copies in flight)",
+                          A[2].swap(0, Relaxed) as f64 / 64.0, f(1), f(0));
+            }
+        }
+        self.gpu.stream.memcpy_htod(&self.resid_host, &mut self.resid_dev)?;
+        self.cache.resid_dirty = false;
+        Ok(())
+    }
+
     /// Apply a deferred cache update (no-op when none is pending).
     pub(crate) fn flush_cache(&mut self) -> Result<()> {
         match self.cache_pending.take() {
@@ -4313,7 +4649,8 @@ impl<'a> Engine<'a> {
                 let (mut hit_e, mut cpu_e, mut pcie_e, mut cpu_x, mut pcie_x, mut hit_x): (f64, f64, f64, Vec<i32>, Vec<i32>, Vec<i32>) = (0.0, 0.0, 0.0, vec![], vec![], vec![]);
                 for q in 0..t * nr {
                     let (e, r) = (all[l * 8 * nr + q], rec[l * 8 * nr + q]);
-                    if !es.contains(&e) {
+                    // Strata policy: every entry (its usage counts routed entries)
+                    if self.cache.strata || !es.contains(&e) {
                         es.push(e);
                     }
                     if r >= 0 {
@@ -4418,7 +4755,8 @@ impl<'a> Engine<'a> {
                 let (mut hit_e, mut cpu_e, mut pcie_e, mut cpu_x, mut pcie_x, mut hit_x): (f64, f64, f64, Vec<i32>, Vec<i32>, Vec<i32>) = (0.0, 0.0, 0.0, vec![], vec![], vec![]);
                 for q in 0..t * nr {
                     let (e, r) = (all[l * 8 * nr + q], rec[l * 8 * nr + q]);
-                    if !es.contains(&e) {
+                    // Strata policy: every entry (its usage counts routed entries)
+                    if self.cache.strata || !es.contains(&e) {
                         es.push(e);
                     }
                     if r >= 0 {
@@ -4486,7 +4824,9 @@ impl<'a> Engine<'a> {
         self.cache.admit = admit;
         r?;
         let h2 = std::time::Instant::now();
-        s.memcpy_htod(&self.resid_host, &mut self.resid_dev)?;
+        if !self.cache.strata {
+            s.memcpy_htod(&self.resid_host, &mut self.resid_dev)?;
+        }
         if self.cache.relabel {
             s.memcpy_htod(&self.cache.stage_addrs(), &mut self.stage_tab_dev)?;
             if let Some(d) = self.dma.as_ref() { d.set_addrs(&self.cache.stage_addrs()); }
@@ -4713,8 +5053,9 @@ impl<'a> Engine<'a> {
             }
         }
         let tb = std::time::Instant::now();
-        // Expert cache bookkeeping for the MTP layer (first draft of a round only: chained drafts reuse it).
-        if offset == 0 {
+        // Expert cache bookkeeping for the MTP layer (first draft of a round only: chained drafts reuse it; none with
+        // the Strata policy, which pins the layer).
+        if offset == 0 && !self.cache.strata {
             let nr = c.num_experts_per_tok;
             let routes_flat = s.clone_dtoh(&self.route_idx)?;
             let recs = s.clone_dtoh(&self.stage_rec)?;
@@ -7025,6 +7366,11 @@ impl<'a> Engine<'a> {
         };
         let store = self.store.dev;
         let (li, nexp, nst) = (l as i32, c.num_experts as i32, self.n_stage as i32);
+        // WORKPLAN A-S (BESPOKE_MOE_PIPE=strata): Strata's split in the planner (pcie_num >= 0), the full-width fetch on the
+        // main stream after the resident experts, the shared expert on its own stream joined before the combine
+        // (BESPOKE_MOE_SERIAL=1: in line, as Strata's STRATA_VERIFY_PROFILE runs it, for stage-by-stage comparison)
+        let pn: i32 = crate::gg_cpu::pcie_num().unwrap_or(-1);
+        let strata = pn >= 0;
         {
             let idx = self.route_all.slice(base..base + nq);
             let mut rec = self.rec_all.slice_mut(base..base + nq);
@@ -7032,7 +7378,7 @@ impl<'a> Engine<'a> {
             let mut b = s.launch_builder(&k.gq_uplan);
             b.arg(&idx).arg(&nqi).arg(&self.resid_dev).arg(&self.cache.slot_tab).arg(&self.stage_tab_dev).arg(&mut self.stage_ctr)
                 .arg(&nst).arg(&store).arg(range).arg(&li).arg(&nexp).arg(&mut ue).arg(&mut uq).arg(&mut un).arg(&mut addr)
-                .arg(&mut rec_u).arg(&mut rec).arg(&cpu_cap);
+                .arg(&mut rec_u).arg(&mut rec).arg(&cpu_cap).arg(&pn);
             unsafe { b.launch(grid(1, 128, 0))? };
         }
         if last_row {
@@ -7067,7 +7413,7 @@ impl<'a> Engine<'a> {
         // order: its PCIe share is fetched after the VRAM hits). Stamps: resident experts cost 44-55 % more per expert in
         // layers with a stage copy beside them (cuda L-169).
         let stage_at: u8 = std::env::var("BESPOKE_GQ_STAGE_AT").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-        let defer = stage_at > 0 && split_stage && !dma_on && std::env::var("BESPOKE_GQ_NOSTAGE").as_deref() != Ok("1");
+        let defer = (strata || stage_at > 0) && split_stage && !dma_on && std::env::var("BESPOKE_GQ_NOSTAGE").as_deref() != Ok("1");
         let stage_now = |this: &Self| -> Result<(cudarc::driver::CudaEvent, cudarc::driver::CudaEvent)> {
             let ev = s.record_event(None)?;
             this.copy.wait(&ev)?;
@@ -7219,7 +7565,9 @@ impl<'a> Engine<'a> {
         // after the combine (re-join below), so no free races its reader inside the graph. Opt-in (BESPOKE_SH_FORK=1):
         // deterministic greedy bench 2026-11-16 (gpu-spec-eval 8k, 5 reps) 70.3-71.2 t/s with it vs 73.4-73.8 without.
         let shn = [format!("{sh}.gate_proj"), format!("{sh}.up_proj"), format!("{sh}.down_proj")];
-        let fork = std::env::var("BESPOKE_SH_FORK").as_deref() == Ok("1") && shn.iter().all(|n| self.gg_lin.contains_key(n));
+        let fork = (std::env::var("BESPOKE_SH_FORK").as_deref() == Ok("1")
+            || (strata && std::env::var("BESPOKE_MOE_SERIAL").as_deref() != Ok("1")))
+            && shn.iter().all(|n| self.gg_lin.contains_key(n));
         let ss = if fork { self.sh_stream.clone() } else { s.clone() };
         if fork {
             let ev = s.record_event(None)?;
@@ -7233,12 +7581,21 @@ impl<'a> Engine<'a> {
             gu(self, &mut hbuf, if overlap { 0 } else { 2 })?;
             dn(self, &hbuf, None, &mut yd, if overlap { 0 } else { 2 })?;
         }
-        if defer && stage_at == 1 {
+        lts_mark(&mut self.layer_ts, &self.k, &self.stage_ctr, &s, l, 2)?;
+        if strata && defer {
+            // Strata's fetch_blobs: the whole grid copies the staged experts, on the main stream, after the resident ones
+            let k = self.gg_k.as_ref().unwrap();
+            let st = self.store.dev;
+            let mut b = s.launch_builder(&k.fetch_full);
+            b.arg(&ue).arg(&rec_u).arg(&nqi).arg(&self.range_dev).arg(&self.range_len_dev).arg(&st).arg(&self.stage_tab_dev).arg(&li).arg(&nexp);
+            unsafe { b.launch(LaunchConfig { grid_dim: (384, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })? };
+            lts_mark(&mut self.layer_ts, &self.k, &self.stage_ctr, &s, l, 3)?;
+        }
+        if defer && stage_at == 1 && !strata {
             let (g, c) = stage_now(self)?;
             gu_copied = Some(g);
             copied = Some(c);
         }
-        lts_mark(&mut self.layer_ts, &self.k, &self.stage_ctr, &s, l, 2)?;
         if fork {
             *self.st_over.borrow_mut() = Some(ss.clone());
         }
@@ -7259,17 +7616,30 @@ impl<'a> Engine<'a> {
         })();
         *self.st_over.borrow_mut() = None;
         let (d1, sg, sh_tmp) = shared?;
-        if fork {
+        if fork && !strata {
             let ev = ss.record_event(None)?;
             s.wait(&ev)?;
         }
-        if defer && stage_at >= 2 {
+        if defer && stage_at >= 2 && !strata {
             let (g, c) = stage_now(self)?;
             gu_copied = Some(g);
             copied = Some(c);
         }
-        lts_mark(&mut self.layer_ts, &self.k, &self.stage_ctr, &s, l, 3)?;
-        if dma_on {
+        if !strata {
+            lts_mark(&mut self.layer_ts, &self.k, &self.stage_ctr, &s, l, 3)?;
+        } else {
+            lts_mark(&mut self.layer_ts, &self.k, &self.stage_ctr, &s, l, 4)?;   // after the shared expert (serial mode)
+        }
+        if strata {
+            // the staged experts (landed by the fetch above, same stream)
+            if fuse {
+                guq(self, &mut hq_f, &mut hd_f, 1)?;
+                dn(self, &hbuf, Some((&hq_f, &hd_f)), &mut yd, 1)?;
+            } else {
+                gu(self, &mut hbuf, 1)?;
+                dn(self, &hbuf, None, &mut yd, 1)?;
+            }
+        } else if dma_on {
             // the pump has landed this layer's post (dma_wait spins on its counter), then the staged experts
             {
                 let dp = self.dma.as_ref().unwrap();
@@ -7329,6 +7699,11 @@ impl<'a> Engine<'a> {
         lts_mark(&mut self.layer_ts, &self.k, &self.stage_ctr, &s, l, 6)?;
         self.mark("moe_experts")?;
         let _ = ucount.device_ptr(&s);
+        if fork && strata {
+            // Strata joins the shared expert's stream just before the combine
+            let ev = ss.record_event(None)?;
+            s.wait(&ev)?;
+        }
         let mut out = tmp::<f32>(&s, t * h)?;
         {
             let ti = t as i32;

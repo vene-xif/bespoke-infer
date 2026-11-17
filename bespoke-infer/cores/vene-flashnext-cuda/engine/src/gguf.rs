@@ -164,6 +164,7 @@ pub struct GgKernels {
     pub gq_dn_static: CudaFunction,
     pub cpu_post: CudaFunction,
     pub cpu_doorbell: CudaFunction,
+    pub fetch_full: CudaFunction,
     /// chunked fused gate / up and down kernels, (type, c) for c in {2, 4} (BESPOKE_GQ_CHUNK)
     pub gq_guq_c: HashMap<(GgmlType, usize), CudaFunction>,
     pub gq_dn_c: HashMap<(GgmlType, usize), CudaFunction>,
@@ -269,6 +270,7 @@ impl GgKernels {
             gq_dn_static: m.load_function("gq_dn_static")?,
             cpu_post: m.load_function("gq_cpu_post")?,
             cpu_doorbell: m.load_function("gq_cpu_doorbell")?,
+            fetch_full: m.load_function("gq_fetch_full")?,
             cpu_gather: m.load_function("gq_cpu_gather")?,
         };
         for t in [GgmlType::Q8_0, GgmlType::Q2_0, GgmlType::Q6_K, GgmlType::IQ2_S, GgmlType::IQ3_XXS, GgmlType::IQ4_NL, GgmlType::IQ4_XS] {

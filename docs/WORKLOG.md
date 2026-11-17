@@ -2039,3 +2039,13 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
   ms/token; at 32k adamant 10.08, Strata 10.53, UnbiasedStrata 11.05, Bespoke 12.22. Prefill: Strata fastest; adamant
   ~1.5k tok/s typical (one unexplained 3.1k run).
 - adamant runs decode with zero PCIe staging (all misses on its CPU tier) and 8,518 cache slots: mining candidates.
+
+## 2026-11-17 · A-S: Strata's MoE pipeline + cache policy ported (cuda L-172..L-174)
+- Pipeline (split rule, order, full-width fetch, serial / fork) ported and stamped at Strata's boundaries; it lost at
+  first because our cache missed 2× more. Strata's decode cache ported exactly (profile fill, per-entry usage, its swap
+  rule, landing at window start, no wait as its sm_86 table sets) → miss parity at equal capacity; sized slots (its
+  open_sized) → 8,377 slots in the same VRAM.
+- Fixed-width windows T1..T5: 18.0 / 22.8 / 27.7 / 32.5 / 40.7 ms vs Strata 16.0 / 19.6 / 22.9 / 26.8 / 30.3. Served
+  ×2: level with our default per round; all of it opt-in (BESPOKE_MOE_PIPE=strata, BESPOKE_CACHE_POLICY=strata).
+- Found: the CPU pool loses ~40 % to DRAM contention with the PCIe fetch; Strata's sm_86 default switches (9) were
+  missing from earlier comparisons (A-S6). Next: A-S6 audit, then the fetch / hits / shared / non-MoE gaps (A-S7).

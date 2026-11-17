@@ -63,6 +63,20 @@ pub(crate) fn cpu_early() -> bool {
     *V.get_or_init(|| std::env::var("BESPOKE_CPU_EARLY").as_deref() != Ok("0"))
 }
 
+/// BESPOKE_MOE_PIPE=strata (WORKPLAN A-S): Strata's decode MoE pipeline — its split of a layer's misses (the last
+/// (nmiss · pcie_num) >> 8 in routing order staged, every other one on the CPU, no cap; BESPOKE_PCIE_FRAC, default
+/// Strata's served 0.35 → 90 / 256), the full-width fetch after the resident experts, the shared expert on its own
+/// stream joined before the combine. None: our pipeline.
+pub(crate) fn pcie_num() -> Option<i32> {
+    static V: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        (std::env::var("BESPOKE_MOE_PIPE").as_deref() == Ok("strata")).then(|| {
+            let f: f64 = std::env::var("BESPOKE_PCIE_FRAC").ok().and_then(|v| v.parse().ok()).unwrap_or(0.35);
+            ((f * 256.0 + 0.5) as i32).clamp(0, 256)
+        })
+    })
+}
+
 /// BESPOKE_GQ_CPU: misses per layer for the CPU tier (0 = off).
 pub(crate) fn cpu_cap() -> i32 {
     static V: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
@@ -155,6 +169,14 @@ impl GgCpu {
                                     None => lead.push((e, miss, vec![q as i32])),
                                 }
                             }
+                            // Strata's split (pcie_num): the first nmiss - ((nmiss · pcie_num) >> 8) misses, no cap
+                            let cap = match pcie_num() {
+                                Some(pn) => {
+                                    let nmiss = lead.iter().filter(|u| u.1).count();
+                                    nmiss - ((nmiss * pn as usize) >> 8)
+                                }
+                                None => cap,
+                            };
                             let mut n = 0usize;
                             for (e, miss, qs) in &lead {
                                 if n >= cap {

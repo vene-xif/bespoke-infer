@@ -1048,6 +1048,10 @@ impl<'a> Engine<'a> {
     }
 
     fn prefill_impl(&mut self, tokens: &[u32], ngram_ids: &[Vec<u64>], all: bool) -> Result<Vec<Vec<f32>>> {
+        if self.cache.strata {
+            self.flush_cache()?;
+            self.cache_land()?;
+        }
         let tq = std::time::Instant::now();
         self.stage_stats_report(", before a prefill");
         ensure!(!tokens.is_empty() && tokens.len() == ngram_ids.len(), "prefill: bad input");
@@ -1059,6 +1063,15 @@ impl<'a> Engine<'a> {
         // The elastic expert slots give their VRAM back for the prefill's temporaries, and return after it.
         let tm = std::env::var("BESPOKE_PF_TIME").is_ok();
         let t0 = std::time::Instant::now();
+        // Strata policy: the residents before the prompt, most used first (put back after it, as Strata refills lent slots)
+        let held: Vec<(usize, usize)> = if self.cache.strata {
+            let ne = self.cfg.num_experts;
+            let mut v: Vec<(usize, usize)> = self.cache.map.keys().copied().collect();
+            v.sort_by(|a, b| self.cache.usage[b.0 * ne + b.1].total_cmp(&self.cache.usage[a.0 * ne + a.1]).then(a.cmp(b)));
+            v
+        } else {
+            vec![]
+        };
         self.elastic_shrink()?;
         let t1 = std::time::Instant::now();
         // BESPOKE_CUPROF_PREFILL=N: profiler capture range = the first prefill of at least N tokens (nsys
@@ -1085,6 +1098,23 @@ impl<'a> Engine<'a> {
             }
         }
         self.elastic_grow()?;
+        if self.cache.strata {
+            let tr = std::time::Instant::now();
+            let ne = self.cfg.num_experts;
+            // sized slots: lent chunks are carved back (a chunk release meanwhile may have uploaded their uniform carving)
+            if !self.cache.slot_layer.is_empty() {
+                self.gpu.stream.memcpy_htod(&self.cache.slot_host, &mut self.cache.slot_tab)?;
+            }
+            let mut n = self.cache.admit_keys(self.gpu, self.store, &held, &mut self.resid_host, ne)?;
+            n += self.cache.fill_ranked(self.gpu, self.store, &mut self.resid_host, ne)?;
+            if n > 0 {
+                self.gpu.stream.memcpy_htod(&self.resid_host, &mut self.resid_dev)?;
+                if tm {
+                    self.gpu.stream.synchronize()?;
+                    eprintln!("[prefill {}] Strata policy: {n} lent expert-cache slots refilled in {:.0} ms", tokens.len(), tr.elapsed().as_secs_f64() * 1e3);
+                }
+            }
+        }
         // Refill the slots the prompt emptied with the best evicted experts (BESPOKE_PF_REFILL=1; neutral, cuda LOG L-093).
         if std::env::var("BESPOKE_PF_REFILL").as_deref() == Ok("1") {
             let tr = std::time::Instant::now();
@@ -1260,6 +1290,7 @@ impl<'a> Engine<'a> {
     /// and return T logit rows. Row-batched mixers / HC / head; the MoE runs per row through the decode path
     /// (GPU routing, no host sync).
     pub fn step_multi(&mut self, tokens: &[u32], ngram_ids: &[Vec<u64>]) -> Result<Vec<Vec<f32>>> {
+        self.cache_land()?;
         let c = self.cfg.clone();
         let (h, hc, t) = (c.hidden_size, c.hc_count, tokens.len());
         ensure!((1..=8).contains(&t) && ngram_ids.len() == t, "step_multi: 1..=8 tokens");
@@ -1312,6 +1343,7 @@ impl<'a> Engine<'a> {
     /// kernels (positions come from the per-row scalars on the device) so a graph replays at any position.
     pub fn step_multi2(&mut self, tokens: &[u32], ngram_ids: &[Vec<u64>]) -> Result<Vec<Vec<f32>>> {
         self.flush_cache()?;
+        self.cache_land()?;
         self.gdn_settle()?;
         let c = self.cfg.clone();
         let (h, hc, t) = (c.hidden_size, c.hc_count, tokens.len());

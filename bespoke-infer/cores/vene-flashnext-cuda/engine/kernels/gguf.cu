@@ -943,7 +943,7 @@ extern "C" __global__ void gq_cpu_gather(volatile int* host, const unsigned* __r
                                          int wait_always, const int* __restrict__ ue, const int* __restrict__ rec_u, int nq, int l,
                                          int n_exp, unsigned* __restrict__ check_err)
 {
-    __shared__ int n, meta[8 * 10];
+    __shared__ int n, meta[80 * 10];   // up to 80 CPU jobs (Strata's split has no CPU cap)
     if (threadIdx.x == 0)
     {
         if (wait_always)
@@ -1263,7 +1263,7 @@ extern "C" __global__ void gq_uplan(const int* __restrict__ idx, int nq, const i
                                     int* __restrict__ stage_ctr, int n_stage, unsigned long long store,
                                     const unsigned long long* __restrict__ range_off, int l, int n_exp, int* __restrict__ ue,
                                     int* __restrict__ uq, int* __restrict__ un, unsigned long long* __restrict__ addr,
-                                    int* __restrict__ rec_u, int* __restrict__ rec, int cpu_cap)
+                                    int* __restrict__ rec_u, int* __restrict__ rec, int cpu_cap, int pcie_num)
 {
     __shared__ int se[80], sres[80], su[80], sn[80], sq[80 * GQ_MAXQ], smode[80];
     __shared__ int U;
@@ -2469,7 +2469,7 @@ extern "C" __global__ void gq_uplan2(const int* __restrict__ idx, int nq, const 
                                      int* __restrict__ stage_ctr, int n_stage, unsigned long long store,
                                      const unsigned long long* __restrict__ range_off, int l, int n_exp, int* __restrict__ ue,
                                      int* __restrict__ uq, int* __restrict__ un, unsigned long long* __restrict__ addr,
-                                     int* __restrict__ rec_u, int* __restrict__ rec, int cpu_cap)
+                                     int* __restrict__ rec_u, int* __restrict__ rec, int cpu_cap, int pcie_num)
 {
     __shared__ int se[128], lead[128], rank[128], uof[128], su[128], sn[128], smode[128], sres[128];
     __shared__ int U;
@@ -2489,6 +2489,15 @@ extern "C" __global__ void gq_uplan2(const int* __restrict__ idx, int nq, const 
     if (tid == 0)
     {
         int nu = 0, ncpu = 0, st = *stage_ctr;
+        // pcie_num >= 0 (Strata's split, expert_source.cpp): of the layer's nmiss missing experts (routing order), the
+        // last (nmiss * pcie_num) >> 8 are staged over PCIe and every other one goes to the CPU (no cap) when the layer
+        // has a CPU tier (cpu_cap > 0); a staged one without a slot is read in place (Strata keeps it on the CPU — the CPU
+        // planner cannot see the slot counter). pcie_num < 0: the first cpu_cap misses to the CPU, the rest staged.
+        int nmiss = 0;
+        if (pcie_num >= 0)
+            for (int q = 0; q < nq; ++q)
+                if (lead[q] == q && resid[l * n_exp + se[q]] < 0) ++nmiss;
+        const int ncpu_max = pcie_num < 0 ? cpu_cap : (cpu_cap > 0 ? nmiss - ((nmiss * pcie_num) >> 8) : 0);
         for (int q = 0; q < nq; ++q)
         {
             if (lead[q] != q) continue;
@@ -2498,7 +2507,7 @@ extern "C" __global__ void gq_uplan2(const int* __restrict__ idx, int nq, const 
             const int m = resid[l * n_exp + e];
             int mode;
             if (m >= 0) mode = m;
-            else if (ncpu < cpu_cap) { ++ncpu; mode = -2; }
+            else if (ncpu < ncpu_max) { ++ncpu; mode = -2; }
             else if (st < n_stage) { mode = -1000 - st; ++st; }
             else mode = -1;
             smode[nu] = mode;
@@ -2539,6 +2548,27 @@ extern "C" __global__ void gq_uplan2(const int* __restrict__ idx, int nq, const 
         if (smode[u] <= -1000) rec[tid] = -1000 - smode[u];
     }
     (void) sres;
+}
+
+// BESPOKE_MOE_PIPE=strata (Strata's fetch_blobs, verify.cpp pcie_mode 2): the layer's staged experts copied from the
+// device-mapped pinned store into their staging slots by the whole grid (Strata: 48 x 8 blocks of 256 threads, 16-byte
+// copies), one expert after another, on the main stream after the resident experts.
+extern "C" __global__ void gq_fetch_full(const int* __restrict__ ue, const int* __restrict__ rec_u, int nq,
+                                         const unsigned long long* __restrict__ range_off, const unsigned long long* __restrict__ range_len,
+                                         const unsigned char* __restrict__ store, const unsigned long long* __restrict__ stage_tab,
+                                         int l, int n_exp)
+{
+    const size_t stride = (size_t) gridDim.x * blockDim.x;
+    for (int u = 0; u < nq; ++u)
+    {
+        const int ss = rec_u[u];
+        if (ss < 0 || ue[u] < 0) continue;
+        const size_t key = (size_t) l * n_exp + ue[u];
+        const uint4* src = (const uint4*) (store + range_off[key]);
+        uint4* dst = (uint4*) stage_tab[ss];
+        const size_t n = range_len[key] / 16;
+        for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) dst[i] = src[i];
+    }
 }
 
 // BESPOKE_GQ_MAPPED (Strata's mapped PCIe share): staged experts (rec_u >= 0) computed straight from the pinned,

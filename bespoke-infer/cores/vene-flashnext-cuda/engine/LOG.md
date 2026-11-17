@@ -2537,3 +2537,52 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
   1-3 rows, +16..+23 % at 5. Served stamps: hit stage per expert at T5 4.33 → 4.07 µs (chunk 4), T3 / T4 worse with chunk 2.
 - Served A/B ×3 (chunk 4, same-text seeds): ms per round +0.8 / −0.1 / −0.2 (dec8k), +0.9 / −1.3 (dec32k): within noise.
   Kept opt-in; the bucket's cost is real per kernel but ~0.15 ms per window.
+
+## L-172 · Strata's decode MoE pipeline ported as a unit (BESPOKE_MOE_PIPE=strata, opt-in; WORKPLAN A-S1..A-S3)
+- Split (`pcie_num`, BESPOKE_PCIE_FRAC default 0.35 → 90): misses in routing order, the last (nmiss · 90) >> 8 to PCIe,
+  the rest to the CPU, no cap — in the GPU planners (`gq_uplan*` take `pcie_num`) and the doorbell CPU planner alike
+  (in-graph check: 0 plan mismatches).
+- Order: route → plan → doorbell → shared expert forked late (BESPOKE_MOE_SERIAL=1: in line, Strata's profile mode) →
+  VRAM hits → `gq_fetch_full` (Strata's fetch_blobs shape: whole grid, uint4, expert after expert) → PCIe experts →
+  CPU rows → join → combine. Stamps (BESPOKE_LAYER_TS) at Strata's STRATA_VERIFY_PROFILE boundaries; fixed-width
+  windows on both sides (BESPOKE_SPEC_T_CYCLE / STRATA_SPEC_T_CYCLE) for per-T comparisons.
+- First verdict (cache unchanged): slower per T than our default — the pipeline was not the cause: our cache admitted only
+  staged experts, so the port ran 5.2 CPU / 2.0 PCIe experts per layer-window against Strata's 2.5 / 0.8 (L-173).
+
+## L-173 · Strata's decode cache policy (BESPOKE_CACHE_POLICY=strata + BESPOKE_CACHE_STRP, opt-in; A-S4)
+Ported from generate.cpp `adapt` / expert_source.cpp's usage count, both of its loops (serve, generate):
+- Slots filled in the rank order of Strata's profile (STRP v1); the MTP layer pinned (Strata keeps its drafter's experts
+  resident outside the cache); no admissions in decode.
+- `usage` +1 per routed entry (every row of a verify, rejected ones too, every layer: Strata's doorbell publishes the ids
+  of fully resident layers as well); after each round the swap rule (non-resident usage ≥ 2.0 vs residents ascending,
+  gain ≥ 1.5, largest first, ≤ 160) then usage × 0.97 (BESPOKE_ADAPT_DECAY). Victims leave the table at once.
+- Copies land only at a window's start (Strata's apply_pending); a round still in flight skips the next adapt round
+  (no decay). Polling also at the draft start made rounds more frequent: 49 swaps / round, misses +65 %.
+- Strata on sm_86 runs STRATA_ADAPT_NOWAIT=1 (its nv_defaults table): windows never wait for the copies. Ours as
+  well (BESPOKE_ADAPT_WAIT=1 waits). The residency table goes up at the window's launch, not after the update (an upload
+  behind ~85 MB of swap copies on the copy engine held the draft up 4-5 ms).
+- A prompt's borrowed / elastic slots get their experts back afterwards (Strata's lent-slot refill).
+- Equal capacity (Strata `--expert-cache 5555` = 7,252 slots, ours 7,258): misses per layer-round CPU 2.24 / PCIe 0.68
+  (ours, all windows) vs 2.46 / 0.77 (Strata); swaps ~23 vs ~28.5 per round.
+
+## L-174 · Sized slots (Strata's open_sized; BESPOKE_CACHE_SIZED, on with the Strata policy; A-S5)
+- Our GGUF's experts are 1.44 / 1.88 / 2.075 MiB by layer; uniform 2.08 MiB slots wasted ~7 %. The base chunks are carved
+  per layer in fill order (MTP layer, then the profile's rank); free slots are taken by layer; a prompt borrows whole
+  chunks (from the last, never one holding pinned experts) carved uniform meanwhile, re-carved after it.
+- 7,770 → 8,377 slots in the same 15.7 GiB (7,865 main-layer experts + 512 MTP; Strata 8,048 + its MTP apart).
+- Fixed-width windows, medians (ms) T1..T5: 21.46 / 24.95 / 29.77 / 38.01 / 44.18 → 18.02 / 22.77 / 27.65 / 32.46 /
+  40.70 (Strata 15.95 / 19.61 / 22.88 / 26.76 / 30.29). The CPU wait at T5 9.55 → 2.09 ms.
+
+**Served A/B ×2 (abl.sh, prof_points):** dec8k ms / round base 24.9 / 25.8, full port 25.1 / 26.9 (serial 27.1 / 26.9);
+dec32k 27.7 / 27.9 vs 28.3 / 28.1. The port is at our default's speed, not past it; kept opt-in.
+
+**Ground truth found on the way:**
+- The CPU pool in the engine ran 126 µs per expert against 74 µs in its bench (= Strata's 77 in its engine): DRAM
+  contention with the GPU's PCIe fetch of host memory (BESPOKE_PCIE_FRAC=0: 76 µs per expert, and every window 10-13 %
+  faster on that run). Fewer misses (sized slots) shrank it.
+- Strata's sm_86 table (src/core/nv_defaults.cpp) switches on ADAPT_NOWAIT, ADAPT_LAG=2, CPU_IQ_ALL_EXACT1, SIDE_MIXER=2,
+  ATTN_DAILY, GR_UP75, GU_SWIGLU, QSA_ROWS, B6_MMVQ_ROWS on our card. The CPU kernel comparison (crates/cpu L-002) ran
+  Strata without EXACT1: with it Strata's 1-row gate/up is 202 µs (not 236); ours 284 vs 277 µs per 1-row expert
+  (+2.5 %), 335 vs 355 (2 rows), 410 vs 428 (3 rows) — still at parity.
+- Remaining per-stage gaps at T5 (ours vs Strata profiled): fetch 9.86 vs 7.22, VRAM hits 5.59 vs 4.60, shared 1.88 vs
+  1.40, PCIe grp 1.19 vs 0.60; outside the MoE ~18 vs ~12 ms per T5 window.
