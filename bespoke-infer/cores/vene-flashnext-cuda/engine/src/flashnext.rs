@@ -1547,6 +1547,8 @@ pub(crate) struct Kernels {
     qsa_score_r: CudaFunction,
     qsa_index2_r: CudaFunction,
     ab_spin: CudaFunction,
+    topk32_part_rows: CudaFunction,
+    topk32_merge_rows: CudaFunction,
     qsa_score_g: CudaFunction,
     qsa_select2_r: CudaFunction,
     attn_partial_gqa_r: CudaFunction,
@@ -3086,6 +3088,8 @@ impl<'a> Engine<'a> {
             qsa_score_r: f("qsa_score_r")?,
             qsa_index2_r: f("qsa_index2_r")?,
             ab_spin: f("ab_spin")?,
+            topk32_part_rows: f("topk32_part_rows")?,
+            topk32_merge_rows: f("topk32_merge_rows")?,
             qsa_score_g: f("qsa_score_g")?,
             qsa_select2_r: f("qsa_select2_r")?,
             attn_partial_gqa_r: f("attn_partial_gqa_r")?,
@@ -5094,9 +5098,25 @@ impl<'a> Engine<'a> {
         let s = self.gpu.stream.clone();
         let v = self.cfg.vocab_size;
         const G: usize = 64;
+        let (n, m) = (v as i32, (G * 32) as i32);
+        // cuda L-183: all rows in two launches and one copy (BESPOKE_TOPK_ROWS=0: per-row launches, two copies)
+        if std::env::var("BESPOKE_TOPK_ROWS").as_deref() != Ok("0") {
+            let (mut cv, mut ci) = (tmp::<f32>(&s, t * G * 32)?, tmp::<i32>(&s, t * G * 32)?);
+            let mut out = tmp::<i32>(&s, t * 64)?;
+            let mut b = s.launch_builder(&self.k.topk32_part_rows);
+            b.arg(lg).arg(&n).arg(&mut cv).arg(&mut ci);
+            unsafe { b.launch(LaunchConfig { grid_dim: (G as u32, t as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 })? };
+            let mut b = s.launch_builder(&self.k.topk32_merge_rows);
+            b.arg(&cv).arg(&ci).arg(&m).arg(&mut out);
+            unsafe { b.launch(grid(t, 1024, 0))? };
+            let h = s.clone_dtoh(&out)?;
+            return Ok((0..t)
+                .map(|r| (0..32).filter(|&j| h[r * 64 + j] >= 0 && h[r * 64 + j] != 0x7fffffff)
+                    .map(|j| (h[r * 64 + j] as u32, f32::from_bits(h[r * 64 + 32 + j] as u32))).collect())
+                .collect());
+        }
         let (mut ids, mut vals) = (tmp::<i32>(&s, t * 32)?, tmp::<f32>(&s, t * 32)?);
         let (mut cv, mut ci) = (tmp::<f32>(&s, G * 32)?, tmp::<i32>(&s, G * 32)?);
-        let (n, m) = (v as i32, (G * 32) as i32);
         for r in 0..t {
             let row = lg.slice(r * v..(r + 1) * v);
             let mut b = s.launch_builder(&self.k.topk32_part);

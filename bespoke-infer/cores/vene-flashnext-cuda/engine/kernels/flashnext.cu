@@ -6434,6 +6434,55 @@ extern "C" __global__ void topk32_merge(const float* __restrict__ cv, const int*
     if (threadIdx.x < 32) { out_ids[threadIdx.x] = si[threadIdx.x]; out_vals[threadIdx.x] = sv[threadIdx.x]; }
 }
 
+// cuda L-183: topk32_part / topk32_merge for all t rows of a verify in one launch each (row = blockIdx.y / blockIdx.x),
+// the same per-row arithmetic; the merge writes ids and value bits into one [t][64] buffer for one host copy.
+extern "C" __global__ void topk32_part_rows(const float* __restrict__ logits, int n, float* __restrict__ cv, int* __restrict__ ci)
+{
+    __shared__ float sv[1024];
+    __shared__ int si[1024];
+    const size_t r = blockIdx.y;
+    logits += r * (size_t) n;
+    cv += r * gridDim.x * 32;
+    ci += r * gridDim.x * 32;
+    int G = gridDim.x, b = blockIdx.x, t = threadIdx.x;
+    int c0 = (int) ((long long) n * b / G), c1 = (int) ((long long) n * (b + 1) / G);
+    const int kq = 1024 / blockDim.x;
+    float v[8];
+    int id[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) { v[j] = -FLT_MAX; id[j] = 0x7fffffff; }
+    for (int i = c0 + t; i < c1; i += blockDim.x)
+    {
+        float x = logits[i];
+        if (x > v[kq - 1])
+        {
+            int j = kq - 1;
+            while (j > 0 && x > v[j - 1]) { v[j] = v[j - 1]; id[j] = id[j - 1]; --j; }
+            v[j] = x; id[j] = i;
+        }
+    }
+    for (int j = 0; j < kq; ++j) { sv[t * kq + j] = v[j]; si[t * kq + j] = id[j]; }
+    __syncthreads();
+    bitonic_desc(sv, si, 1024);
+    if (t < 32) { cv[b * 32 + t] = sv[t]; ci[b * 32 + t] = si[t]; }
+}
+extern "C" __global__ void topk32_merge_rows(const float* __restrict__ cv, const int* __restrict__ ci, int m, int* __restrict__ out)
+{
+    __shared__ float sv[2048];
+    __shared__ int si[2048];
+    const size_t r = blockIdx.x;
+    cv += r * m;
+    ci += r * m;
+    for (int k = threadIdx.x; k < 2048; k += blockDim.x)
+    {
+        sv[k] = k < m ? cv[k] : -FLT_MAX;
+        si[k] = k < m ? ci[k] : 0x7fffffff;
+    }
+    __syncthreads();
+    bitonic_desc(sv, si, 2048);
+    if (threadIdx.x < 32) { out[r * 64 + threadIdx.x] = si[threadIdx.x]; out[r * 64 + 32 + threadIdx.x] = __float_as_int(sv[threadIdx.x]); }
+}
+
 extern "C" __global__ void topk32_vocab(const float* __restrict__ logits, int n, int* __restrict__ out_ids, float* __restrict__ out_vals)
 {
     __shared__ float sv[4096];
