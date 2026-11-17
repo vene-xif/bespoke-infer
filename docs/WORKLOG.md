@@ -2049,3 +2049,13 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
   ×2: level with our default per round; all of it opt-in (BESPOKE_MOE_PIPE=strata, BESPOKE_CACHE_POLICY=strata).
 - Found: the CPU pool loses ~40 % to DRAM contention with the PCIe fetch; Strata's sm_86 default switches (9) were
   missing from earlier comparisons (A-S6). Next: A-S6 audit, then the fetch / hits / shared / non-MoE gaps (A-S7).
+
+## 2026-11-17 · Decode gap = CPU tier on the critical path; fixed most of it (cuda L-182)
+- Build pitfall found: plain `cargo build --release` skips the CUDA crate (default-members) — the afternoon's A/Bs ran a
+  stale binary. Harness now proven with a GPU-spin positive control.
+- CPU instant (in-run): −12 % ms/token → the CPU tier is the critical path. Same text: miss counts equal to Strata,
+  our CPU ~10 % slower per expert in the engine. Cause: 5 participants (host thread spun on core 0) vs Strata's 6.
+  Fix: 6 pinned threads + `BESPOKE_CUDA_SCHED=block` (config) → greedy dec8k 11.20 → 10.64 ms/token, CPU 78 µs/expert.
+- MoE head fused into one kernel (gq_route_plan, bit-identical): −3..5 % per window at T2..T4.
+- Next: fewer dependent graph nodes on the MoE critical path (gather/combine, hits launch pair, quantize), router GEMV,
+  then re-compare served against Strata.

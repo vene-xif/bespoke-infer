@@ -250,7 +250,8 @@ impl GgCpu {
                         }
                         // BESPOKE_CPU_FAKE=1: timing experiment only — answer without computing (outputs stale).
                         let tx = std::time::Instant::now();
-                        if !fake {
+                        // BESPOKE_AB_FEATURE=cpufake: arm 1 answers instantly (the CPU tier's share of the round, in-run)
+                        if !(fake || bespoke_cpu::ab_feature("cpufake")) {
                             bespoke_cpu::gguf::forward(&pool, &jobs, &x, h, inter, (host.add(1024) as *mut f32).add(8 * h));
                         } else if fake_us > 0 {
                             // BESPOKE_CPU_FAKE_US: the fake answer arrives after this many µs per expert (break-even study)

@@ -820,6 +820,10 @@ GQ_KERNELS(iq4_xs, GT_IQ4_XS)
 // ------------------------------------------------------------------------------------------------ gq experts (G.S)
 // Strata's structure: the window's (row, rank) routes deduplicated into unique experts (each computed once for all
 // its rows), misses staged into VRAM slots (records for relabel admission), int8-activation expert GEMVs.
+// GPU-side back-off between polls of the CPU tier's mapped flags (each poll is a PCIe read of host memory)
+#ifndef GQ_POLL_NS
+#define GQ_POLL_NS 64
+#endif
 #define GQ_MAXQ 8   // rows per unique expert (verify windows hold <= 8 rows; an expert appears once per row)
 
 // One thread: idx [nq] → ue [U] expert ids, uq [U][8] the q's routed to it, un [U] their count, *U. Unused entries -1.
@@ -914,7 +918,7 @@ extern "C" __global__ void gq_cpu_post(const int* __restrict__ ue, const int* __
 // can be mid-update while a step runs: a deferred cache update, measured as a nondeterministic plan). The CPU starts
 // ~13 µs earlier per layer (the plan + post kernels and their gaps).
 #define GQC_RAW 900
-extern "C" __global__ void gq_cpu_doorbell(const int* __restrict__ idx, int nq, const float* __restrict__ x, int t, int h, int l,
+__device__ __forceinline__ void gq_cpu_doorbell_body(const int* __restrict__ idx, int nq, const float* __restrict__ x, int t, int h, int l,
                                            const int* __restrict__ resid, int n_exp, volatile int* host, unsigned* __restrict__ seq)
 {
     for (int i = threadIdx.x; i < nq; i += blockDim.x)
@@ -929,6 +933,9 @@ extern "C" __global__ void gq_cpu_doorbell(const int* __restrict__ idx, int nq, 
     __syncthreads();
     if (threadIdx.x == 0) { const unsigned s2 = *seq + 1; *seq = s2; __threadfence_system(); host[0] = (int) s2; }
 }
+extern "C" __global__ void gq_cpu_doorbell(const int* __restrict__ idx, int nq, const float* __restrict__ x, int t, int h, int l,
+                                           const int* __restrict__ resid, int n_exp, volatile int* host, unsigned* __restrict__ seq)
+{ gq_cpu_doorbell_body(idx, nq, x, t, h, l, resid, n_exp, host, seq); }
 
 // Wait for the CPU's answer to this layer's post, then copy its output rows into yd (row q of each job). The done flag is
 // polled with system-scope acquire loads (a volatile poll of mapped host memory could sit on a stale line: ~100 µs per
@@ -955,7 +962,7 @@ extern "C" __global__ void gq_cpu_wait(volatile int* host, const unsigned* __res
     if (threadIdx.x == 0)
     {
         const unsigned s2 = *seq;
-        while ((unsigned) ld_acquire_sys(host + 16) != s2) __nanosleep(64);
+        while ((unsigned) ld_acquire_sys(host + 16) != s2) __nanosleep(GQ_POLL_NS);
         n = ld_acquire_sys(host + 32);
     }
     __syncthreads();
@@ -982,7 +989,7 @@ extern "C" __global__ void gq_cpu_gather(volatile int* host, const unsigned* __r
         {
             // doorbell posts: the worker writes the job count with its answer, so wait first, then read it
             const unsigned s2 = *seq;
-            while ((unsigned) ld_acquire_sys(host + 16) != s2) __nanosleep(64);
+            while ((unsigned) ld_acquire_sys(host + 16) != s2) __nanosleep(GQ_POLL_NS);
             n = ld_acquire_sys(host + 32);
         }
         else
@@ -991,7 +998,7 @@ extern "C" __global__ void gq_cpu_gather(volatile int* host, const unsigned* __r
             if (n > 0)
             {
                 const unsigned s2 = *seq;
-                while ((unsigned) ld_acquire_sys(host + 16) != s2) __nanosleep(64);
+                while ((unsigned) ld_acquire_sys(host + 16) != s2) __nanosleep(GQ_POLL_NS);
             }
         }
     }
@@ -2499,7 +2506,7 @@ GQ_GEMV2(q8_0, GT_Q8_0)
 // gq_uplan2 (G.S3 D1): gq_uplan with the dedup in parallel — each q finds its expert's first occurrence and its rank
 // among that expert's rows; thread 0 only walks the (<= 80) leaders for the unique order and the cache / CPU / staging /
 // zero-copy assignment (the same order and counters as gq_uplan: identical outputs).
-extern "C" __global__ void gq_uplan2(const int* __restrict__ idx, int nq, const int* __restrict__ resid,
+__device__ __forceinline__ void gq_uplan2_body(const int* __restrict__ idx, int nq, const int* __restrict__ resid,
                                      const unsigned long long* __restrict__ slot_tab, const unsigned long long* __restrict__ stage_tab,
                                      int* __restrict__ stage_ctr, int n_stage, unsigned long long store,
                                      const unsigned long long* __restrict__ range_off, int l, int n_exp, int* __restrict__ ue,
@@ -2585,6 +2592,16 @@ extern "C" __global__ void gq_uplan2(const int* __restrict__ idx, int nq, const 
         if (smode[u] <= -1000) rec[tid] = -1000 - smode[u];
     }
     (void) sres;
+}
+extern "C" __global__ void gq_uplan2(const int* __restrict__ idx, int nq, const int* __restrict__ resid,
+                                     const unsigned long long* __restrict__ slot_tab, const unsigned long long* __restrict__ stage_tab,
+                                     int* __restrict__ stage_ctr, int n_stage, unsigned long long store,
+                                     const unsigned long long* __restrict__ range_off, int l, int n_exp, int* __restrict__ ue,
+                                     int* __restrict__ uq, int* __restrict__ un, unsigned long long* __restrict__ addr,
+                                     int* __restrict__ rec_u, int* __restrict__ rec, int cpu_cap, int pcie_num, const volatile unsigned* ab, int pcie_num_b)
+{
+    gq_uplan2_body(idx, nq, resid, slot_tab, stage_tab, stage_ctr, n_stage, store, range_off, l, n_exp, ue, uq, un, addr, rec_u, rec,
+                   cpu_cap, pcie_num, ab, pcie_num_b);
 }
 
 // BESPOKE_MOE_PIPE=strata (Strata's fetch_blobs, verify.cpp pcie_mode 2): the layer's staged experts copied from the
@@ -3054,3 +3071,84 @@ GQ_CHUNK_KERNELS(iq3_xxs, GT_IQ3_XXS)
 GQ_CHUNK_KERNELS(iq4_xs, GT_IQ4_XS)
 GQ_CHUNK_KERNELS(iq4_nl, GT_IQ4_NL)
 GQ_CHUNK_KERNELS(q2_0, GT_Q2_0)
+
+// route_warp (flashnext.cu) bit for bit, as a device body for gq_route_plan: one warp per row, n == 512, k <= 16.
+__device__ __forceinline__ void gq_route_warp_body(const float* __restrict__ logits, int n, int k, int* __restrict__ idx,
+                                                         float* __restrict__ wts, int ld, int rows)
+{
+    const int r = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (r >= rows) return;
+    logits += (size_t) r * (ld > 0 ? ld : n);
+    float v[16];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) v[i] = logits[lane + 32 * i];
+    float m = v[0];
+#pragma unroll
+    for (int i = 1; i < 16; ++i) m = fmaxf(m, v[i]);
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, o));
+    float e[16], z = 0.f;
+#pragma unroll
+    for (int i = 0; i < 16; ++i)
+    {
+        e[i] = expf(v[i] - m);
+        float w = e[i];
+        for (int o = 16; o > 0; o >>= 1) w += __shfl_xor_sync(0xffffffff, w, o);
+        z += w;
+    }
+    float p[16];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) p[i] = e[i] / z;
+    float sel = 0.f, tot = 0.f;
+    int myi = 0;
+    for (int j = 0; j < k; ++j)
+    {
+        float bv = p[0];
+        int bi = lane;
+#pragma unroll
+        for (int i = 1; i < 16; ++i)
+            if (p[i] > bv) { bv = p[i]; bi = lane + 32 * i; }
+        for (int o = 16; o > 0; o >>= 1)
+        {
+            const float ov = __shfl_xor_sync(0xffffffff, bv, o);
+            const int oi = __shfl_xor_sync(0xffffffff, bi, o);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if ((bi & 31) == lane)
+        {
+#pragma unroll
+            for (int i = 0; i < 16; ++i)
+                if (i == (bi >> 5)) p[i] = -1.f;
+        }
+        tot += bv;
+        if (j == lane) { sel = bv; myi = bi; }
+    }
+    if (lane < k)
+    {
+        idx[(size_t) r * k + lane] = myi;
+        wts[(size_t) r * k + lane] = sel / tot;
+    }
+}
+
+// cuda L-182: a verify window's MoE head in ONE launch (one 256-thread block, rows <= 8): route_warp -> the last row's
+// routing record -> the CPU doorbell (host != null) -> gq_uplan2 -> the last row's staging record. The same bodies in
+// the same order as the five separate graph nodes (route_warp, memcpy, gq_cpu_doorbell, gq_uplan2, memcpy): every output
+// bit-identical, four dependent nodes (~2 us each) fewer per layer, and the CPU tier's doorbell rings earlier.
+extern "C" __global__ void __launch_bounds__(256) gq_route_plan(
+    const float* __restrict__ logits, int n, int k, int* __restrict__ idx, float* __restrict__ wts, int rows, int* __restrict__ last_idx,
+    const float* __restrict__ x, int h, int l, const int* __restrict__ resid, volatile int* host, unsigned* __restrict__ seq,
+    const unsigned long long* __restrict__ slot_tab, const unsigned long long* __restrict__ stage_tab, int* __restrict__ stage_ctr,
+    int n_stage, unsigned long long store, const unsigned long long* __restrict__ range_off, int n_exp, int* __restrict__ ue,
+    int* __restrict__ uq, int* __restrict__ un, unsigned long long* __restrict__ addr, int* __restrict__ rec_u, int* __restrict__ rec,
+    int cpu_cap, int pcie_num, const volatile unsigned* ab, int pcie_num_b, int* __restrict__ last_rec)
+{
+    const int nq = rows * k;
+    gq_route_warp_body(logits, n, k, idx, wts, 0, rows);
+    __syncthreads();
+    if (last_idx && threadIdx.x < k) last_idx[threadIdx.x] = idx[(rows - 1) * k + threadIdx.x];
+    if (host) gq_cpu_doorbell_body(idx, nq, x, rows, h, l, resid, n_exp, host, seq);
+    __syncthreads();
+    gq_uplan2_body(idx, nq, resid, slot_tab, stage_tab, stage_ctr, n_stage, store, range_off, l, n_exp, ue, uq, un, addr, rec_u, rec,
+                   cpu_cap, pcie_num, ab, pcie_num_b);
+    __syncthreads();
+    if (last_rec && threadIdx.x < k) last_rec[threadIdx.x] = rec[(rows - 1) * k + threadIdx.x];
+}

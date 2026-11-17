@@ -746,12 +746,15 @@ fn pipe() -> bool {
 
 /// Pipelined pass task sizes: BESPOKE_CPU_PIPE_GU gate / up units (GU_UNIT rows each) per task (default 4),
 /// BESPOKE_CPU_PIPE_DN down rows per task (default 256).
+/// In-run A/B (BESPOKE_AB): arm 1 takes BESPOKE_CPU_PIPE_GU_B / BESPOKE_CPU_PIPE_DN_B where set.
 fn pipe_chunks() -> (usize, usize) {
-    static V: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
-    *V.get_or_init(|| {
+    static V: std::sync::OnceLock<[(usize, usize); 2]> = std::sync::OnceLock::new();
+    let v = V.get_or_init(|| {
         let g = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).filter(|&v: &usize| v > 0).unwrap_or(d);
-        (g("BESPOKE_CPU_PIPE_GU", 4), g("BESPOKE_CPU_PIPE_DN", 256))
-    })
+        let a = (g("BESPOKE_CPU_PIPE_GU", 4), g("BESPOKE_CPU_PIPE_DN", 256));
+        [a, (g("BESPOKE_CPU_PIPE_GU_B", a.0), g("BESPOKE_CPU_PIPE_DN_B", a.1))]
+    });
+    v[crate::ab_arm().min(1) as usize]
 }
 
 /// BESPOKE_CPU_PF=n: software prefetch n rows ahead at each row's start (gate / up rows; 4n rows for the down) — 0 =
@@ -765,13 +768,16 @@ fn pf_rows() -> usize {
 /// 2048); 0 = off.
 #[inline]
 fn pf_bytes() -> usize {
-    static V: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
-    let v = V.load(std::sync::atomic::Ordering::Relaxed);
+    // [arm 0, arm 1]: arm 1 (BESPOKE_AB) takes BESPOKE_CPU_PFB_B where set
+    static V: [std::sync::atomic::AtomicUsize; 2] = [std::sync::atomic::AtomicUsize::new(usize::MAX), std::sync::atomic::AtomicUsize::new(usize::MAX)];
+    let a = crate::ab_arm().min(1) as usize;
+    let v = V[a].load(std::sync::atomic::Ordering::Relaxed);
     if v != usize::MAX {
         return v;
     }
-    let v = std::env::var("BESPOKE_CPU_PFB").ok().and_then(|v| v.parse().ok()).unwrap_or(2048);
-    V.store(v, std::sync::atomic::Ordering::Relaxed);
+    let base = std::env::var("BESPOKE_CPU_PFB").ok().and_then(|v| v.parse().ok()).unwrap_or(2048);
+    let v = if a == 1 { std::env::var("BESPOKE_CPU_PFB_B").ok().and_then(|v| v.parse().ok()).unwrap_or(base) } else { base };
+    V[a].store(v, std::sync::atomic::Ordering::Relaxed);
     v
 }
 

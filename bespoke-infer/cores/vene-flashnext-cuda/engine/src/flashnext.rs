@@ -1545,6 +1545,8 @@ pub(crate) struct Kernels {
     pub(crate) kv_reset: CudaFunction,
     pub(crate) kv_publish: CudaFunction,
     qsa_score_r: CudaFunction,
+    qsa_index2_r: CudaFunction,
+    ab_spin: CudaFunction,
     qsa_score_g: CudaFunction,
     qsa_select2_r: CudaFunction,
     attn_partial_gqa_r: CudaFunction,
@@ -3082,6 +3084,8 @@ impl<'a> Engine<'a> {
             kv_reset: f("kv_reset")?,
             kv_publish: f("kv_publish")?,
             qsa_score_r: f("qsa_score_r")?,
+            qsa_index2_r: f("qsa_index2_r")?,
+            ab_spin: f("ab_spin")?,
             qsa_score_g: f("qsa_score_g")?,
             qsa_select2_r: f("qsa_select2_r")?,
             attn_partial_gqa_r: f("attn_partial_gqa_r")?,
@@ -3476,6 +3480,8 @@ impl<'a> Engine<'a> {
                 let order: Vec<usize> = (0..if mtp { ne } else { 0 }).map(|_| cfg.num_hidden_layers).chain(cache.rank.iter().map(|r| r.0)).collect();
                 let (before, n) = (cache.n_base, cache.relayout_sized(gpu, &size, &order)?);
                 eprintln!("expert cache: sized slots, {before} -> {n} slots in the same {:.1} GiB", cache.chunk_bytes.iter().sum::<usize>() as f64 / (1u64 << 30) as f64);
+            } else {
+                eprintln!("expert cache: sized slots skipped (BESPOKE_CACHE_SIZED {:?}, {} entries already mapped)", std::env::var("BESPOKE_CACHE_SIZED").ok(), cache.map.len());
             }
             if mtp && resid_host[cfg.num_hidden_layers * ne..].iter().any(|&r| r < 0) {
                 cache.pin_layer(gpu, &store, cfg.num_hidden_layers, &mut resid_host, ne)?;
@@ -5882,7 +5888,19 @@ impl<'a> Engine<'a> {
         let irot = (ihd as f64 * c.rope_parameters.partial_rotary_factor) as i32;
         let (ihi, ihdi, ratioi) = (ih as i32, ihd as i32, ratio as i32);
         let raw = self.raw_keys_ptr(l);
-        for r in 0..t {
+        // all rows in one launch (qsa_index2_r, bit-identical); BESPOKE_QSA_INDEX_R=0 or BESPOKE_AB_FEATURE=ixrow (arm 1):
+        // one launch per row
+        let ix_r = t > 1 && !Self::qsa_index_old() && std::env::var("BESPOKE_QSA_INDEX_R").as_deref() != Ok("0") && !bespoke_cpu::ab_feature("ixrow");
+        if ix_r {
+            let st = &mut self.layers[l];
+            let nii = ni as i32;
+            let mut b = ms.launch_builder(&self.k.qsa_index2_r);
+            b.arg(qk_ix).arg(&nii).arg(&raw).arg(st.block_keys.as_mut().unwrap())
+                .arg(&iqn.data).arg(&ikn.data).arg(&iqn.wtype).arg(&mut iq).arg(&ihi).arg(&ihdi).arg(&ratioi).arg(&irot)
+                .arg(&prm).arg(&theta).arg(&eps);
+            unsafe { b.launch(grid(t, (ih * ihd) as u32, 0))? };
+        }
+        for r in 0..if ix_r { 0 } else { t } {
             let st = &mut self.layers[l];
             let prm_r = prm + (r * 8 * 4) as u64;
             let mut iq_r = iq.slice_mut(r * ih * ihd..(r + 1) * ih * ihd);
@@ -6861,7 +6879,23 @@ impl<'a> Engine<'a> {
     /// Isolated decode expert kernels on real GGUF rows (the counterpart of Strata's native_expert_bench): `g` experts
     /// of layer `l` copied to VRAM, `t` tokens per expert (rows of an 8-token window), fused gate/up + down in one phase,
     /// `iters` timed calls. Prints µs per call and GB/s over the experts' bytes.
+    /// BESPOKE_GQ_BENCH_SWEEP=1: layers l and l + 1, windows of 1..=5 rows, 1..=min(t, 3) rows per expert.
+    pub fn gq_expert_bench_sweep(&mut self, l: usize, g: usize, iters: usize) -> Result<()> {
+        for ll in [l, l + 1] {
+            for t in 1..=5 {
+                for r in 1..=t.min(3) {
+                    self.gq_expert_bench_r(ll, g, t, iters, Some(r))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn gq_expert_bench(&mut self, l: usize, g: usize, t: usize, iters: usize) -> Result<()> {
+        self.gq_expert_bench_r(l, g, t, iters, None)
+    }
+
+    fn gq_expert_bench_r(&mut self, l: usize, g: usize, t: usize, iters: usize, r_over: Option<usize>) -> Result<()> {
         use cudarc::driver::DevicePtr;
         let c = self.cfg.clone();
         let (h, inter, nr) = (c.hidden_size, c.moe_intermediate_size, c.num_experts_per_tok);
@@ -6885,7 +6919,7 @@ impl<'a> Engine<'a> {
         // q = row * nr + slot of the row's routing; entry j of expert u: row (u + j) % 8 (distinct tokens of a window).
         // BESPOKE_GQ_BENCH_R=r: each expert has r of the window's rows (decode: ~1.5 at T5 — Strata's route stats), the
         // kernel still the t-row window's (MQ bucket); default r = t (every expert has every row).
-        let r: usize = std::env::var("BESPOKE_GQ_BENCH_R").ok().and_then(|v| v.parse().ok()).unwrap_or(t).clamp(1, t);
+        let r: usize = r_over.or_else(|| std::env::var("BESPOKE_GQ_BENCH_R").ok().and_then(|v| v.parse().ok())).unwrap_or(t).clamp(1, t);
         let rows = 8usize;
         let mut uq = vec![0i32; g * 8];
         for u in 0..g {
@@ -6930,7 +6964,7 @@ impl<'a> Engine<'a> {
             e1.synchronize()?;
             let us = e0.elapsed_ms(&e1)? as f64 * 1e3 / iters as f64;
             let b = if only_gu { 2 * g * gl.gate_bytes } else { bytes };
-            println!("layer {l} ({:?} gate/up, {:?} down): {g} experts x {t} tokens, {}: {us:.1} us per call, {:.0} GB/s",
+            println!("layer {l} ({:?} gate/up, {:?} down): {g} experts, window {t} rows, {r} per expert, {}: {us:.1} us per call, {:.0} GB/s",
                      gl.ty_gu, gl.ty_dn, if only_gu { "gate/up only" } else { "gate/up + down" }, b as f64 / us / 1e3);
         }
         Ok(())
@@ -7575,12 +7609,19 @@ impl<'a> Engine<'a> {
         let (h, inter) = (c.hidden_size, c.moe_intermediate_size);
         let gl = self.store.gg_layers[l].unwrap();
         lts_mark(&mut self.layer_ts, &self.k, &self.stage_ctr, &s, l, 0)?;
+        self.mts("M pre")?;
         let logits = self.gemv_t(&format!("{p}.gate.weight"), x, t)?;
+        self.mts("R gemv")?;
         router_dump(&s, l, x, &logits, t)?;
         let (n, kk) = (c.num_experts as i32, nr as i32);
         let base = l * 8 * nr;
         let mut wts = tmp::<f32>(&s, nq)?;
-        {
+        // cuda L-182: route → last-row record → doorbell → plan → last-row record in one launch (gq_route_plan, bit-identical);
+        // BESPOKE_ROUTE_PLAN=0 or BESPOKE_AB_FEATURE=rpsplit (arm 1): the five separate nodes
+        let fused_rp = route_warp_on(n, kk) && t <= 8 && std::env::var("BESPOKE_GQ_UPLAN2").as_deref() != Ok("0")
+            && std::env::var("BESPOKE_ROUTE_CHECK").as_deref() != Ok("1") && std::env::var("BESPOKE_ROUTE_PLAN").as_deref() != Ok("0")
+            && !bespoke_cpu::ab_feature("rpsplit");
+        if !fused_rp {
             let mut idx = self.route_all.slice_mut(base..base + nq);
             let rw = route_warp_on(n, kk);
             let rows_rw = t as i32;
@@ -7614,14 +7655,15 @@ impl<'a> Engine<'a> {
         // graph memcpy nodes in verify rounds: served A/B ×3 2026-11-17 dec8k 10.83 vs 10.81, dec32k 11.96 vs 11.66 ms/token
         // (no gain; kept as the default).
         let last_row = t == 1 || !self.rec_direct() || std::env::var("BESPOKE_MOE_LASTROW").as_deref() != Ok("0");
-        if last_row {
+        if last_row && !fused_rp {
             let (src, mut dst) = (self.route_all.slice(base + (t - 1) * nr..base + t * nr), self.route_idx.slice_mut(l * nr..(l + 1) * nr));
             s.memcpy_dtod(&src, &mut dst)?;
         }
         self.mark("moe_route")?;
+        self.mts("R topk")?;
         let early = crate::gg_cpu::cpu_early() && matches!(&self.gg_cpu, Some(c) if c.layer_ok[l]);
         let c_ne = c.num_experts;
-        if early {
+        if early && !fused_rp {
             let c = self.gg_cpu.as_ref().unwrap();
             let k = self.gg_k.as_ref().unwrap();
             let (ti, hi2, li2, nqi2, ne2) = (t as i32, h as i32, l as i32, nq as i32, c_ne as i32);
@@ -7630,6 +7672,7 @@ impl<'a> Engine<'a> {
             b.arg(&idx).arg(&nqi2).arg(x).arg(&ti).arg(&hi2).arg(&li2).arg(&self.resid_dev).arg(&ne2).arg(&c.host_dev).arg(&c.seq);
             unsafe { b.launch(grid(1, 256, 0))? };
         }
+        self.mts("R bell")?;
         let k = self.gg_k.as_ref().unwrap();
         let mut ue = tmp::<i32>(&s, nq)?;
         let mut uq = tmp::<i32>(&s, nq * 8)?;
@@ -7653,7 +7696,25 @@ impl<'a> Engine<'a> {
             _ => (0, pn),
         };
         let strata = pn >= 0;
-        {
+        if fused_rp {
+            let (host, seq): (u64, u64) = match (&self.gg_cpu, early) {
+                (Some(c), true) => (c.host_dev, c.seq.device_ptr(&s).0),
+                _ => (0, 0),
+            };
+            let last_idx: u64 = if last_row { self.route_idx.device_ptr(&s).0 + (l * nr * 4) as u64 } else { 0 };
+            let last_rec: u64 = if last_row { self.stage_rec.device_ptr(&s).0 + (l * nr * 4) as u64 } else { 0 };
+            let (ti, hi2, li) = (t as i32, h as i32, l as i32);
+            let mut idx = self.route_all.slice_mut(base..base + nq);
+            let mut rec = self.rec_all.slice_mut(base..base + nq);
+            let range = self.gg_range.as_ref().unwrap();
+            let mut b = s.launch_builder(&k.route_plan);
+            b.arg(&logits).arg(&n).arg(&kk).arg(&mut idx).arg(&mut wts).arg(&ti).arg(&last_idx)
+                .arg(x).arg(&hi2).arg(&li).arg(&self.resid_dev).arg(&host).arg(&seq)
+                .arg(&self.cache.slot_tab).arg(&self.stage_tab_dev).arg(&mut self.stage_ctr).arg(&nst).arg(&store).arg(range).arg(&nexp)
+                .arg(&mut ue).arg(&mut uq).arg(&mut un).arg(&mut addr).arg(&mut rec_u).arg(&mut rec)
+                .arg(&cpu_cap).arg(&pn).arg(&abp).arg(&pnb).arg(&last_rec);
+            unsafe { b.launch(grid(1, 256, 0))? };
+        } else {
             let idx = self.route_all.slice(base..base + nq);
             let mut rec = self.rec_all.slice_mut(base..base + nq);
             let range = self.gg_range.as_ref().unwrap();
@@ -7663,7 +7724,8 @@ impl<'a> Engine<'a> {
                 .arg(&mut rec_u).arg(&mut rec).arg(&cpu_cap).arg(&pn).arg(&abp).arg(&pnb);
             unsafe { b.launch(grid(1, 128, 0))? };
         }
-        if last_row {
+        self.mts("R plan")?;
+        if last_row && !fused_rp {
             let (src, mut dst) = (self.rec_all.slice(base + (t - 1) * nr..base + t * nr), self.stage_rec.slice_mut(l * nr..(l + 1) * nr));
             s.memcpy_dtod(&src, &mut dst)?;
         }
@@ -7678,10 +7740,19 @@ impl<'a> Engine<'a> {
             unsafe { b.launch(grid(1, 256, 0))? };
         }
         lts_mark(&mut self.layer_ts, &self.k, &self.stage_ctr, &s, l, 1)?;
+        if bespoke_cpu::ab_feature("spinctl") {
+            // A/B harness positive control: 20 µs on the main stream per MoE layer (arm 1 only)
+            let ns: u64 = std::env::var("BESPOKE_SPINCTL_NS").ok().and_then(|v| v.parse().ok()).unwrap_or(20_000);
+            let mut b = s.launch_builder(&self.k.ab_spin);
+            b.arg(&ns);
+            unsafe { b.launch(grid(1, 1, 0))? };
+        }
         // Misses copied on the copy stream (EXL3 path's overlap): phase 0 (experts not being staged) and the shared
         // expert run meanwhile on the main stream; phase 1 after the copy. BESPOKE_GQ_OVERLAP=0: copy on the main stream.
         let overlap = std::env::var("BESPOKE_GQ_OVERLAP").as_deref() != Ok("0");
         // BESPOKE_GQ_NOSTAGE=1: timing experiment only — misses are not copied (their experts compute on stale bytes).
+        // BESPOKE_AB_FEATURE=nostage: the same in arm 1 (the miss copies' share of the round, in-run)
+        let nostage_x = std::env::var("BESPOKE_GQ_NOSTAGE").as_deref() == Ok("1") || bespoke_cpu::ab_feature("nostage");
         // BESPOKE_GQ_SPLIT_STAGE=0: one copy per staged expert (the gate / up event is then the full copy's)
         let split_stage = overlap && std::env::var("BESPOKE_GQ_SPLIT_STAGE").as_deref() != Ok("0");
         let mut gu_copied: Option<cudarc::driver::CudaEvent> = None;
@@ -7689,13 +7760,17 @@ impl<'a> Engine<'a> {
         // experts are posted to the pump thread, which copies them with cuMemcpyHtoDAsync (no SMs, ~23 GB/s); phase 1
         // waits for its landed counter. The zero-copy stage kernel ran ~6 GB/s and its wait sat on the critical path of
         // half the layers (S5 trace: 392 vs 158 us from routing to the CPU gather).
-        let dma_on = self.dma.is_some() && std::env::var("BESPOKE_GQ_NOSTAGE").as_deref() != Ok("1");
+        // BESPOKE_STAGE_DMA_AB=1 (with BESPOKE_STAGE_DMA=1): copy-engine staging in A/B arm 1 only (feature `dma`)
+        let dma_on = self.dma.is_some() && !nostage_x
+            && (std::env::var("BESPOKE_STAGE_DMA_AB").as_deref() != Ok("1") || bespoke_cpu::ab_feature("dma"));
         // BESPOKE_GQ_STAGE_AT: when the split stage copy starts — 0 right after the plan (beside the resident experts and
         // the shared expert), 1 after the resident experts (beside the shared expert), 2 after the shared expert (Strata's
         // order: its PCIe share is fetched after the VRAM hits). Stamps: resident experts cost 44-55 % more per expert in
         // layers with a stage copy beside them (cuda L-169).
         let stage_at: u8 = std::env::var("BESPOKE_GQ_STAGE_AT").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-        let defer = (strata || stage_at > 0) && split_stage && !dma_on && std::env::var("BESPOKE_GQ_NOSTAGE").as_deref() != Ok("1");
+        // BESPOKE_AB_FEATURE=stage0: Strata's split, but the copy starts after the plan on the copy stream (beside the
+        // resident experts) instead of after them on the main stream
+        let defer = (strata || stage_at > 0) && split_stage && !dma_on && !nostage_x && !bespoke_cpu::ab_feature("stage0");
         let stage_now = |this: &Self| -> Result<(cudarc::driver::CudaEvent, cudarc::driver::CudaEvent)> {
             let ev = s.record_event(None)?;
             this.copy.wait(&ev)?;
@@ -7724,7 +7799,7 @@ impl<'a> Engine<'a> {
             let mut b = s.launch_builder(&self.k.dma_post_rows);
             b.arg(&ue).arg(&rec_u).arg(&nqi).arg(&li).arg(&nexp).arg(&ring).arg(&mut dp.ctr).arg(&mut dp.cur);
             unsafe { b.launch(grid(1, 32, 0))? };
-        } else if std::env::var("BESPOKE_GQ_NOSTAGE").as_deref() != Ok("1") {
+        } else if !nostage_x {
             let slot_bytes = self.cache.slot_bytes as u64;
             let cs = if overlap {
                 let ev = s.record_event(None)?;
@@ -7757,7 +7832,7 @@ impl<'a> Engine<'a> {
                 unsafe { b.launch(LaunchConfig { grid_dim: (sb, nq as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })? };
             }
         }
-        let nostage = std::env::var("BESPOKE_GQ_NOSTAGE").as_deref() == Ok("1");
+        let nostage = nostage_x;
         let copied = if overlap && !nostage && !dma_on && !defer { Some(self.copy.record_event(None)?) } else { None };
         // BESPOKE_GQ_MAPPED=1 (Strata's mapped PCIe share): phase 1 reads the staged experts from the mapped store, so it
         // does not wait for the copy; the copy still lands in the staging slots for admission (the graph completes —
@@ -7912,7 +7987,7 @@ impl<'a> Engine<'a> {
         } else {
             lts_mark(&mut self.layer_ts, &self.k, &self.stage_ctr, &s, l, 4)?;   // after the shared expert (serial mode)
         }
-        if strata {
+        if strata && defer {
             // the staged experts (landed by the fetch above, same stream)
             if fuse {
                 guq(self, &mut hq_f, &mut hd_f, 1)?;

@@ -5,7 +5,7 @@ all streams). Per-row slopes compare across engines even though node tracing inf
 import sqlite3, sys, collections
 f, eng = sys.argv[1], sys.argv[2]
 top = int(sys.argv[3]) if len(sys.argv) > 3 else 12
-M = {"bespoke": (("route_topk",), ("gg_combine_rows",)), "strata": (("route_multi", "route"), ("combine_k10",))}[eng]
+M = {"bespoke": (("route_topk", "route_warp"), ("gg_combine_rows",)), "strata": (("route_multi", "route"), ("combine_k10",))}[eng]
 isn = lambda n, p: any(n == x or n.startswith(x) for x in p)
 c = sqlite3.connect(f)
 K = c.execute("select k.start, k.end, k.streamId, s.value, k.gridX, k.gridY from CUPTI_ACTIVITY_KIND_KERNEL k join StringIds s on s.id=k.shortName order by k.start").fetchall()
@@ -22,7 +22,7 @@ while i < len(K):
         j += 1
     if j >= len(K) or not isn(K[j][3], M[1]):
         i += 1; continue
-    rows = b[4] if eng == "bespoke" else K[j][5]
+    rows = K[j][4] // 10 if eng == "bespoke" else K[j][5]
     spans.append((i, j, rows))
     i = j + 1
 gap = collections.defaultdict(list)

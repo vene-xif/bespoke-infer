@@ -6,7 +6,7 @@ vs side streams). Spin-wait kernels (ours gq_cpu_gather, Strata wait_flag_ge_ker
 import sqlite3, sys, collections, bisect
 f, eng, rounds = sys.argv[1], sys.argv[2], float(sys.argv[3])
 top = int(sys.argv[4]) if len(sys.argv) > 4 else 18
-M = {"bespoke": dict(begin=("route_topk",), end=("gg_combine_rows",), staged=("gq_stage_part", "moe_stage", "gq_fetch_full"), spin=("gq_cpu_gather",)),
+M = {"bespoke": dict(begin=("route_topk", "route_warp"), end=("gg_combine_rows",), staged=("gq_stage_part", "moe_stage", "gq_fetch_full"), spin=("gq_cpu_gather",)),
      "strata": dict(begin=("route_multi", "route"), end=("combine_k10",), staged=("fetch_blobs_kernel",), spin=("wait_flag_ge_kernel",))}[eng]
 c = sqlite3.connect(f)
 K = c.execute("select k.start, k.end, k.streamId, s.value, k.gridX, k.gridY from CUPTI_ACTIVITY_KIND_KERNEL k join StringIds s on s.id=k.shortName order by k.start").fetchall()
@@ -31,7 +31,7 @@ while i < len(K):
     inside = [k for k in K[lo:hi] if k[0] >= t0 and k[0] <= t1]
     # staged: a fetch / stage kernel that copied something (ours runs gq_stage_part in every layer, ~2 µs when idle)
     staged = any(isn(k[3], M["staged"]) and k[1] - k[0] > 10e3 for k in inside)
-    rows = b[4] if eng == "bespoke" else K[j][5]   # ours: route_topk2 gridX; Strata: combine_k10 gridY
+    rows = K[j][4] // 10 if eng == "bespoke" else K[j][5]   # ours: route_topk2 gridX; Strata: combine_k10 gridY
     byrows[("staged" if staged else "unstaged", rows)].append(t1 - t0)
     d = cls["staged" if staged else "unstaged"]
     d["n"] += 1; d["span"] += t1 - t0

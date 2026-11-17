@@ -1252,6 +1252,14 @@ extern "C" __global__ void ts_mark(unsigned long long* __restrict__ buf, int slo
     buf[2 * slot + 1] = ctr ? (unsigned long long) (unsigned) *ctr : 0ull;
 }
 
+// A/B harness positive control (BESPOKE_AB_FEATURE=spinctl): one thread holds the stream for `ns` nanoseconds.
+extern "C" __global__ void ab_spin(unsigned long long ns)
+{
+    unsigned long long t0, t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+    do { asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t)); } while (t - t0 < ns);
+}
+
 // Strata's MTP drafter attention (core/mtp.hpp: dense over every cell the draft layer has seen, a window of w cells):
 // the window's cells as an explicit selection, sel[i] = start + i for the last min(n_vis, w) positions (n_vis = prm[1]).
 extern "C" __global__ void seq_sel(int* __restrict__ sel, const int* __restrict__ prm, int w)
@@ -5055,6 +5063,92 @@ extern "C" __global__ void qsa_index2(const float* __restrict__ qk_raw, float* _
     if (hh == 0)
     {
         for (int t = b * ratio; t < (b + 1) * ratio; ++t) m += raw_keys[(size_t) t * ihd + d];
+        m /= ratio;
+    }
+    float mv = m * m;
+    for (int o = 16; o > 0; o >>= 1) mv += __shfl_xor_sync(0xffffffff, mv, o);
+    __syncthreads();
+    if (lane == 0) red[warp] = mv;
+    __syncthreads();
+    if (hh != 0) return;
+    float ms = 0.f;
+    for (int i = 0; i < ihd / 32; ++i) ms += red[i];
+    float rk = rsqrtf(ms / ihd + eps);
+    tmp[d] = m * rk * (1.f + ldw(kn_w, wtype, d));
+    __syncwarp();
+    asm volatile("bar.sync 1, %0;" :: "r"(ihd));
+    float kv = tmp[d];
+    if (d < rot)
+    {
+        float sn = sn_s[1][d], cs = cs_s[1][d];
+        kv = d < half_r ? tmp[d] * cs - tmp[d + half_r] * sn : tmp[d] * cs + tmp[d - half_r] * sn;
+    }
+    block_keys[(size_t) b * ihd + d] = qsa_bk(kv);
+}
+
+// qsa_index2 for the t rows of a verify window in ONE launch (block r = row r; was one single-block launch per row,
+// ~3 µs each). Rows hold consecutive positions prm_r[0] = prm_0[0] + r. The only cross-row dependency is the block
+// key of a block a row completes: it averages raw keys of earlier positions, which may be earlier rows of this window
+// not yet in raw_keys (another block writes them), so those are read from their rows' qk_raw — the same floats
+// raw_keys gets, summed in the same order: bit-identical to the per-row launches.
+extern "C" __global__ void qsa_index2_r(const float* __restrict__ qk_raw, int ni, float* __restrict__ raw_keys, float* __restrict__ block_keys,
+                                        const void* __restrict__ qn_w, const void* __restrict__ kn_w, int wtype,
+                                        float* __restrict__ q_out, int ih, int ihd, int ratio, int rot, const int* __restrict__ prm0, float theta, float eps)
+{
+    const int r = blockIdx.x;
+    const int* prm = prm0 + 8 * r;
+    qk_raw += (size_t) r * ni;
+    q_out += (size_t) r * ih * ihd;
+    const int pos = prm[0], pos_w = prm0[0];
+    __shared__ float tmp[1024];
+    __shared__ float sn_s[2][128], cs_s[2][128];
+    __shared__ float red[32];
+    int tid = threadIdx.x, hh = tid / ihd, d = tid % ihd, lane = tid & 31, warp = tid >> 5, half_r = rot / 2;
+    bool blk = (pos + 1) % ratio == 0;
+    if (tid < rot)
+    {
+        int i = tid < half_r ? tid : tid - half_r;
+        double den = pow((double) theta, (double) (2 * i) / rot);
+        double ang = pos / den;
+        rope_sc(ang, i, rot, theta, sn_s[0][tid], cs_s[0][tid]);
+        if (blk)
+        {
+            double a2 = ((pos / ratio) * ratio) / den;
+            sn_s[1][tid] = (float) sin(a2);
+            cs_s[1][tid] = (float) cos(a2);
+        }
+    }
+    if (hh == 0) raw_keys[(size_t) pos * ihd + d] = qk_raw[ih * ihd + d];
+    float x = qk_raw[hh * ihd + d];
+    float v = x * x;
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffff, v, o);
+    if (lane == 0) red[warp] = v;
+    __syncthreads();
+    int w0 = hh * (ihd / 32);
+    float ss = 0.f;
+    for (int i = 0; i < ihd / 32; ++i) ss += red[w0 + i];
+    float rr = rsqrtf(ss / ihd + eps);
+    tmp[tid] = x * rr * (1.f + ldw(qn_w, wtype, d));
+    __syncthreads();
+    float q = tmp[tid];
+    if (d < rot)
+    {
+        float sn = sn_s[0][d], cs = cs_s[0][d];
+        q = d < half_r ? tmp[tid] * cs - tmp[tid + half_r] * sn : tmp[tid] * cs + tmp[tid - half_r] * sn;
+    }
+    q_out[hh * ihd + d] = q;
+    if (!blk) return;
+    __syncthreads();
+    int b = pos / ratio;
+    float m = 0.f;
+    if (hh == 0)
+    {
+        const float* base = qk_raw - (size_t) r * ni;   // row 0's qk_raw
+        for (int t = b * ratio; t < (b + 1) * ratio; ++t)
+        {
+            const int wr = t - pos_w;   // this window's row holding position t, if any (rows <= r)
+            m += (wr >= 0 && wr <= r) ? base[(size_t) wr * ni + ih * ihd + d] : raw_keys[(size_t) t * ihd + d];
+        }
         m /= ratio;
     }
     float mv = m * m;

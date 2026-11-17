@@ -2703,3 +2703,45 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
 - STRATA_VERIFY_PROFILE on our card only drops Strata's shared-expert stream (side mixer stays); its cost is its ~30
   stamps / layer. Per-row slopes (T2 → T5, stamps cancel): ours +0.4 ms / row (~9 %): MoE +0.24, QSA attention core +0.11,
   hc1 +0.055, QSA projections +0.04, PLE ~0.1 (Strata has no separate stage), GDN projections −0.09; T1 intercept +0.7 ms.
+
+## L-182 · The decode gap is the CPU tier's critical path: 6-participant pool, non-spinning host, fused MoE head
+- **Measurement fixes first.** The workspace's default-members leave out the CUDA crate: every plain `cargo build
+  --release` of the afternoon left a stale engine, so that afternoon's in-run A/Bs (CPU instant, no staging, the spin
+  control) measured nothing. Built with `-p vene-flashnext-cuda`, the harness is proven by a positive control
+  (`BESPOKE_AB_FEATURE=spinctl`, `BESPOKE_SPINCTL_NS`: a GPU spin per MoE layer in arm 1). New A/B features: `cpufake`
+  (CPU tier answers instantly), `nostage` (timing only; crashes the sampler on stale bytes), `stage0`, `dma`
+  (`BESPOKE_STAGE_DMA_AB`), `rpsplit`, `ixrow`, `BESPOKE_CPU_PIPE_GU_B` / `_DN_B`, `BESPOKE_CPU_PFB_B`.
+- **The CPU tier is the critical path.** In-run, CPU answering instantly: window −6.9 / −5.7 / −4.2 / −21.3 % at
+  T1..T4, 12.82 → 11.30 ms/token. A 200 µs spin per layer shows +5.9 ms at T2 but +0.35 ms at T4: the main stream idles
+  ~190 µs per layer at T4 waiting for the CPU.
+- **Same text (greedy, Strata's instrumented build), CPU experts / pool µs per layer:**
+
+  | width | Strata | ours (5 threads) |
+  |---|---|---|
+  | T1 | 1.00 / 84.4 | 0.96 / 90.3 |
+  | T2 | 1.54 / 131.1 | 1.42 / 138.3 |
+  | T3 | 2.51 / 224.8 | 2.34 / 230.7 |
+  | T4 | 3.15 / 277.4 | 3.26 / 318.3 |
+
+  Equal miss counts, ours ~10 % slower per expert in the engine (bench: equal unloaded, ours faster under a PCIe load).
+  BESPOKE_PCIE_FRAC=0: ours 77 µs per expert at every width (= the unloaded bench): the PCIe fetch's DRAM traffic costs
+  our 5-thread pool ~27 %, Strata's ~16 %.
+- **Cause: participants.** Strata's dispatch thread computes in its pool (6 busy threads); ours spun on core 0 in
+  cuStreamSynchronize (CUDA's auto schedule = spin with one context). Bench, 5 → 6 threads: 74.6 → 66.6 µs per expert
+  unloaded, 98.6 → 89.3 under a PCIe load (Strata's in-engine 88). New `BESPOKE_CUDA_SCHED=spin|yield|block` (primary
+  context flags); config: 6 threads pinned 0,2,4,6,8,10, host on CPU 1, `block`. Greedy ×2 dec8k 11.20 → 10.64,
+  dec32k 12.06 → 11.79 ms/token; CPU µs per post at T4 ~320 → ~250 (78 µs per expert, below Strata's 88).
+  Stage stamps (sampled, fixed T): waitCPU at T4 4.69 → 1.21 ms per window.
+- **Neutral (in-run):** Strata's two-phase CPU split (+4 % T4), larger CPU tasks, prefetch distance 4 / 8 KiB, PCIe
+  share 0.5 / 0.65 (worse), copy beside the hits (`stage0`), copy-engine staging, GPU poll back-off 1 µs, batched
+  `qsa_index2_r` (bit-identical, kept on: one launch instead of one per row).
+- **Fused MoE head** (`gq_route_plan`): route_warp → last-row record → doorbell → gq_uplan2 → last-row record in one
+  launch (one 256-thread block; the same bodies in the same order). dbench identical prefix 384/384; in-run vs the five
+  separate nodes: window −0.8 / −3.4 / −4.1 / −5.1 % at T1..T4. On by default (`BESPOKE_ROUTE_PLAN=0`: off).
+- Sub-stage stamps (`BESPOKE_MIX_TS`) of the head before fusion, µs per layer: router GEMV ~10, top-k + memcpy ~7.4,
+  doorbell ~7.5, plan + memcpy ~9.7 (Strata: router + plan 12-16).
+- Per-shape expert kernels are at parity (nsys on both benches: Strata's T2 80.6 + 47.2 µs vs ours 126 total; its
+  bench's "106 µs" was a min-of-rounds artifact). Strata's runtime row-count branch in our kernels: slower (registers),
+  reverted.
+- Remaining vs Strata (sampled fixed-width windows): T1 19.2 vs 16.8, T2 20.9 vs 21.6, T3 26.2 vs 24.9, T4 31.0 vs 29.5
+  ms (before the fused head).

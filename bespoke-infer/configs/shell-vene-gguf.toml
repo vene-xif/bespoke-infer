@@ -23,9 +23,10 @@ BESPOKE_GGUF = "/mnt/barbara/bespoke/models/Qwen3.8-Flash-Next-UD-IQ3_XXS-gguf/U
 # CPU tier: two missed experts per layer on 5 pinned workers, the engine's own threads on cores 0-1 (Strata's layout);
 # multi-seed 13.6 -> 12.7 ms per token, 21-case KL 0.1322 -> 0.1338 (cuda L-138).
 BESPOKE_GQ_CPU = "2"
-BESPOKE_GQ_CPU_THREADS = "5"
-BESPOKE_CPU_PIN = "2,4,6,8,10"
-BESPOKE_HOST_CPUS = "0,1"
+BESPOKE_GQ_CPU_THREADS = "6"  # 6 participants (Strata: its dispatch thread computes too); cuda L-182
+BESPOKE_CPU_PIN = "0,2,4,6,8,10"
+BESPOKE_HOST_CPUS = "1"
+BESPOKE_CUDA_SCHED = "block"  # the host thread sleeps through the verify graph instead of spinning on core 0
 BESPOKE_MTP = "1"
 # Backtraces on errors (captured only when an error is created; costs nothing otherwise).
 RUST_LIB_BACKTRACE = "1"

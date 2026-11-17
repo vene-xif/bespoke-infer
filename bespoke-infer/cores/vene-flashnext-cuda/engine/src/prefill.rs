@@ -1407,6 +1407,9 @@ impl<'a> Engine<'a> {
                 if crate::flashnext::vram_log_on() {
                     crate::flashnext::vram_log(&format!("verify graph capture ({t} rows, pos {p0})"));
                 }
+                if std::env::var("BESPOKE_AB").is_ok() {
+                    eprintln!("[ab] verify graph capture t {t} key {key:?} arm {}", bespoke_cpu::ab_arm());
+                }
                 self.copy_tail.borrow_mut().take();
                 s.begin_capture(cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
                 let r = self.step_body_multi(t, p0);

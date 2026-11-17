@@ -27,7 +27,11 @@ pub fn ab_arm() -> u8 {
 pub fn ab_feature(name: &str) -> bool {
     static F: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     ab_arm() == 1
-        && F.get_or_init(|| std::env::var("BESPOKE_AB_FEATURE").map(|v| v.split(',').map(|x| x.trim().to_string()).collect()).unwrap_or_default())
+        && F.get_or_init(|| {
+            let f: Vec<String> = std::env::var("BESPOKE_AB_FEATURE").map(|v| v.split(',').map(|x| x.trim().to_string()).collect()).unwrap_or_default();
+            eprintln!("[ab] arm-1 features: {f:?}");
+            f
+        })
             .iter()
             .any(|x| x == name)
 }
