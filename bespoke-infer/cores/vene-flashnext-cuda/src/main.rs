@@ -1421,7 +1421,8 @@ impl bespoke_serve::Backend for GpuBackend<'_> {
         }
         // Default 4 drafts cut at p < 0.70 (cuda LOG L-068: −9 % per token). BESPOKE_SPEC_STRATA=1 (cuda L-167): Strata's
         // rule — its --spec 4 is the verify WINDOW (4 rows = 3 drafts), see sdk/serve spec_strata().
-        let def = if bespoke_serve::server::spec_strata() { 3 } else { 4 };
+        // in-run A/B (BESPOKE_AB_FEATURE=k3): arm 1 drafts at most 3 (Strata's --spec 4 window)
+        let def = if bespoke_serve::server::spec_strata() || bespoke_cpu::ab_feature("k3") { 3 } else { 4 };
         std::env::var("BESPOKE_SPEC_K").ok().and_then(|v| v.parse().ok()).unwrap_or(def).min(7)
     }
     fn draft(&mut self, last: u32, k: usize) -> Result<Vec<u32>> {

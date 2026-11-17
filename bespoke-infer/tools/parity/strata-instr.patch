@@ -1,0 +1,31 @@
+--- /mnt/chonker/projects/strata/src/core/expert_source.cpp	2026-11-04 11:57:29.839104700 +0100
++++ src/core/expert_source.cpp	2026-11-17 14:41:56.414063541 +0100
+@@ -5304,6 +5304,28 @@
+         const int64_t e = ids[i];
+         if (e >= 0 && e < d.n_expert) d.job_of[(size_t) e] = -1;
+     }
++    {   // Bespoke parity instrumentation: STRATA_INSTR_ROUTES=<file>: per layer call [layer, n_tok] i32, n_tok * k u16 ids,
++        // then n_tok * k u8 residency classes (0 VRAM, 1 PCIe, 2 CPU, 3 other)
++        static std::FILE* rf = [] { const char* p = std::getenv("STRATA_INSTR_ROUTES"); return p ? std::fopen(p, "wb") : nullptr; }();
++        if (rf != nullptr) {
++            const int32_t hd[2] = {(int32_t) d.layers, (int32_t) n_tok};
++            std::fwrite(hd, 4, 2, rf);
++            for (int64_t i = 0; i < n_tok * k; ++i) { const uint16_t e = (uint16_t) ids[i]; std::fwrite(&e, 2, 1, rf); }
++            for (int64_t i = 0; i < n_tok * k; ++i) { const uint8_t c = kind[i] == 0 ? 0 : kind[i] == 1 ? 1 : kind[i] == -1 ? 2 : 3; std::fwrite(&c, 1, 1, rf); }
++        }
++    }
++    {   // Bespoke parity instrumentation: per window width, the pool time per layer (pick-up .. CPU rows done), its CPU
++        // experts / entries and PCIe entries
++        struct S { double ms[9] = {}, nj[9] = {}, ce[9] = {}, pe[9] = {}; long long n[9] = {}; long long tot = 0; };
++        static S s;
++        const int r = (int) std::min<int64_t>(n_tok, 8);
++        s.ms[r] += ms(c0, c4); s.nj[r] += njobs; s.n[r]++;
++        for (int64_t i = 0; i < n_tok * k; ++i) { if (kind[i] == -1) s.ce[r] += 1; else if (kind[i] == 1) s.pe[r] += 1; }
++        if (++s.tot % 4800 == 0)
++            for (int t = 1; t < 9; ++t)
++                if (s.n[t]) std::fprintf(stderr, "[instr pool] T%d: %lld layers, pool %.1f us/layer, CPU experts %.2f (entries %.2f), PCIe entries %.2f\n",
++                                         t, s.n[t], s.ms[t] * 1e3 / s.n[t], s.nj[t] / s.n[t], s.ce[t] / s.n[t], s.pe[t] / s.n[t]);
++    }
+     d.multi_misses += njobs;
+     ++d.layers;
+     d.experts += n_tok * k;

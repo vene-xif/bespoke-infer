@@ -155,6 +155,8 @@ impl GgCpu {
                 let check = std::env::var("BESPOKE_CPU_CHECK").as_deref() == Ok("1");
                 let fake_us: u64 = std::env::var("BESPOKE_CPU_FAKE_US").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
                 let (mut posts, mut nexp, mut busy) = (0u64, 0u64, 0f64);
+                // per window width: [posts, µs, experts, entries] (BESPOKE_CPU_STATS; Strata's [instr pool] lines)
+                let mut by_t = [[0f64; 4]; 9];
                 let mut last = 0i32;
                 while !stop.load(Ordering::Relaxed) {
                     let v = post.load(Ordering::Acquire);
@@ -276,6 +278,18 @@ impl GgCpu {
                             posts += 1;
                             nexp += n as u64;
                             busy += t0.elapsed().as_secs_f64();
+                            let bt = &mut by_t[t.min(8)];
+                            bt[0] += 1.0;
+                            bt[1] += t0.elapsed().as_secs_f64() * 1e6;
+                            bt[2] += n as f64;
+                            bt[3] += jobs.iter().map(|j| j.qs.len()).sum::<usize>() as f64;
+                            if posts % 4800 == 0 {
+                                for (tt, b) in by_t.iter().enumerate() {
+                                    if b[0] > 0.0 {
+                                        eprintln!("[instr cpu] T{tt}: {} posts, {:.1} µs/post, CPU experts {:.2} (entries {:.2})", b[0], b[1] / b[0], b[2] / b[0], b[3] / b[0]);
+                                    }
+                                }
+                            }
                             if posts % 4096 == 0 {
                                 eprintln!("[gguf cpu tier] {posts} posts, {:.2} experts/post, {:.1} µs/post", nexp as f64 / posts as f64,
                                           busy * 1e6 / posts as f64);

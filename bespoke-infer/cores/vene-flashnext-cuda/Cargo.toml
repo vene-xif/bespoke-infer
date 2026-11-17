@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 bespoke-cuda = { path = "engine" }
+bespoke-cpu = { path = "../../crates/cpu" }
 bespoke-exl3 = { path = "../../crates/exl3" }
 bespoke-model = { path = "../../crates/model" }
 bespoke-oracle = { path = "../../crates/oracle" }

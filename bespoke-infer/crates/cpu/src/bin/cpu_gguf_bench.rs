@@ -21,7 +21,21 @@ fn main() {
     let gate_bytes = inter * gu_rb;
     let ebytes = 2 * gate_bytes + h * dn_rb;
     // random codes; every block's f16 scale set to 0.01 (0x211f) so the sums stay finite
-    let mut buf = vec![0u8; n_exp * ebytes];
+    // BESPOKE_BENCH_THP=1: the experts in 2 MiB transparent huge pages (mmap + MADV_HUGEPAGE), else a Vec (4 KiB pages)
+    let mut owned = vec![];
+    let buf: &mut [u8] = if std::env::var("BESPOKE_BENCH_THP").as_deref() == Ok("1") {
+        let len = (n_exp * ebytes).div_ceil(2 << 20) * (2 << 20);
+        unsafe {
+            let p = libc::mmap(std::ptr::null_mut(), len + (2 << 20), libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0);
+            assert!(p != libc::MAP_FAILED);
+            let a = ((p as usize + (2 << 20) - 1) & !((2 << 20) - 1)) as *mut libc::c_void;
+            assert_eq!(libc::madvise(a, len, libc::MADV_HUGEPAGE), 0);
+            std::slice::from_raw_parts_mut(a as *mut u8, n_exp * ebytes)
+        }
+    } else {
+        owned.resize(n_exp * ebytes, 0u8);
+        &mut owned[..]
+    };
     let mut s = 0x2545_f491_4f6c_dd1du64;
     for b in buf.iter_mut() {
         s ^= s << 13; s ^= s >> 7; s ^= s << 17;

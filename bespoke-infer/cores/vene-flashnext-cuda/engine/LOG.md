@@ -2668,3 +2668,23 @@ over separate runs carry ±1 ms per round, so 1-5 % effects were unresolvable.
   the difference; opt-in.
 - Depth: both drafters lose ~0.04 acceptance from an 8k to a 30k prompt on this text; fp16 KV gave 0.74 vs 0.71 at 30k
   (its own target text). Strata's drafter K/V is INT8 too (mtp.cpp: plain INT8 under --kv int8).
+
+## L-180 · Where the decode gap is: measured on both engines (graph traces, an instrumented Strata build)
+Tools: tools/parity/gtgraphs.py / gtround.py / gtgaps.py (nsys --cuda-graph-trace=graph: per-window GPU verify / draft /
+copies / GPU idle), an instrumented private Strata build (tools/parity/strata-instr.patch on its expert_source.cpp:
+[instr pool] per-width CPU-tier stats, STRATA_INSTR_ROUTES routing + residency dump), ours BESPOKE_CPU_STATS per width,
+BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/cachesim*.py / hitbyt.py.
+- Verify graph GPU time per width (greedy, same prompt, fixed widths): Strata 13.98 / 17.48 / 20.79 / 25.13 / 30.13 ms,
+  ours 14.67 / 19.62 / 23.49 / 28.50 / 33.42 (+5 / +12 / +13 / +13 / +11 %).
+- Host: the sampled path idles the GPU 0.6-1.3 ms per round (Strata 0.5); the GREEDY path 1.6-3.9 ms (all rows' full
+  logits copied to the host and picked there: 4.85 MB + ~2.7 ms per T5 round).
+- CPU tier at fixed widths (sampled): Strata T5 2.89 CPU experts / layer, 270 µs; ours 5.41, 645 µs (93 vs 119 µs per
+  expert). The expert COUNT difference is text: replaying Strata's exact adapt rule reproduces each engine's real hit
+  rate on its own routing; prompt routing is equally cacheable (profile coverage 0.428 / 0.428, best static set
+  0.858 / 0.857; per-token routing agreement 99.9 % at layer 0, ~88 % at layers 39-43 — numerical drift); Strata's
+  sampled runs fell into repetition loops (more cacheable). Greedy (same text to char 511), VRAM share of routed entries
+  T2 / T3 / T4: Strata 0.908 / 0.894 / 0.878, ours 0.907 / 0.901 / 0.898 — the cache is at parity.
+- Ours runs 5-row windows (4 drafts) where Strata's served config caps at 4 rows (--spec 4): our T5 windows carry 5.3
+  misses / layer. In-run A/B 3 drafts vs 4: −0.4 % (8k) / −1.6 % (32k) ms/token.
+- Remaining: per-window GPU verify time +11-13 % at T ≥ 2, the CPU tier +28 % per expert in the engine, the greedy host
+  path. Served sampled comparisons need equal text (several seeds, or greedy) — single runs mostly measure the text.

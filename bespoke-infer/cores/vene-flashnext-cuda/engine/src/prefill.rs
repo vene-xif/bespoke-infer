@@ -3398,6 +3398,21 @@ impl Engine<'_> {
         } else {
             s.clone_dtoh(&idx)?
         };
+        // BESPOKE_ROUTE_DUMP=<file> (debug): every prompt token's routed experts per layer, in Strata's STRATA_DBG_FEAT record
+        // format ([layer, pos, rows, 0] i32, rows · k u16 ids, rows · k bf16 weights — zeros here), for routing comparisons
+        if let Ok(path) = std::env::var("BESPOKE_ROUTE_DUMP") {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+            let mut b: Vec<u8> = vec![];
+            for v in [l as i32, self.pos as i32, t as i32, 0] {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+            for &e in &idx_h {
+                b.extend_from_slice(&(e as u16).to_le_bytes());
+            }
+            b.extend(std::iter::repeat_n(0u8, 2 * idx_h.len()));
+            f.write_all(&b)?;
+        }
         let mut by_e: Vec<Vec<(i32, i32)>> = vec![vec![]; ne];
         for (i, &e) in idx_h.iter().enumerate() {
             by_e[e as usize].push(((i / nr) as i32, i as i32));

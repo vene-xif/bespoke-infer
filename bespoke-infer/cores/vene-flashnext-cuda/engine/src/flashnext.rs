@@ -4707,6 +4707,23 @@ impl<'a> Engine<'a> {
         if let Some(g) = self.gg_cpu.as_ref() {
             unsafe { std::ptr::write_volatile(g.ab_host, bespoke_cpu::ab_arm() as u32) };
         }
+        let r = self.cache_land_inner();
+        // BESPOKE_RESID_CHECK=1 (debug): the device residency table the window will read vs the host's
+        if std::env::var("BESPOKE_RESID_CHECK").as_deref() == Ok("1") {
+            let dv = self.gpu.stream.clone_dtoh(&self.resid_dev)?;
+            let bad = dv.iter().zip(&self.resid_host).filter(|(a, b)| a != b).count();
+            let res_d = dv.iter().filter(|&&x| x >= 0).count();
+            let res_h = self.resid_host.iter().filter(|&&x| x >= 0).count();
+            use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+            static N: AtomicU64 = AtomicU64::new(0);
+            if N.fetch_add(1, Relaxed) % 50 == 0 {
+                eprintln!("[resid check] {bad} entries differ; resident device {res_d} host {res_h}; pending {} dirty {}", self.cache.pending.len(), self.cache.resid_dirty);
+            }
+        }
+        r
+    }
+
+    fn cache_land_inner(&mut self) -> Result<()> {
         if !self.cache.strata || (self.cache.pending.is_empty() && !self.cache.resid_dirty) {
             return Ok(());
         }
@@ -4756,6 +4773,29 @@ impl<'a> Engine<'a> {
             && std::env::var("BESPOKE_REC_DIRECT").as_deref() != Ok("0")
     }
 
+    /// BESPOKE_INSTR_ROUTES=<file> (debug): a multi-row window's routing in Strata's STRATA_INSTR_ROUTES records (the parity
+    /// instrumentation of its expert_source.cpp) — per layer [layer, rows] i32, rows · k u16 ids, rows · k u8 classes (0 VRAM,
+    /// 1 PCIe, 2 CPU) against the residency table the step used.
+    fn instr_routes(&self, all: &[i32], rec: &[i32], t: usize) -> Result<()> {
+        let Ok(path) = std::env::var("BESPOKE_INSTR_ROUTES") else { return Ok(()) };
+        use std::io::Write;
+        let (nr, ne) = (self.cfg.num_experts_per_tok, self.cfg.num_experts);
+        let mut b: Vec<u8> = vec![];
+        for l in 0..self.cfg.num_hidden_layers {
+            b.extend_from_slice(&(l as i32).to_le_bytes());
+            b.extend_from_slice(&(t as i32).to_le_bytes());
+            for q in 0..t * nr {
+                b.extend_from_slice(&(all[l * 8 * nr + q] as u16).to_le_bytes());
+            }
+            for q in 0..t * nr {
+                let (e, r) = (all[l * 8 * nr + q], rec[l * 8 * nr + q]);
+                b.push(if e >= 0 && self.resid_host[l * ne + e as usize] >= 0 { 0 } else if r >= 0 { 1 } else { 2 });
+            }
+        }
+        std::fs::OpenOptions::new().create(true).append(true).open(path)?.write_all(&b)?;
+        Ok(())
+    }
+
     fn cache_collect(&mut self) -> Result<(Vec<Vec<i32>>, HashMap<(usize, usize), usize>, usize, std::time::Instant)> {
         let c = self.cfg.clone();
         let s = self.gpu.stream.clone();
@@ -4781,6 +4821,7 @@ impl<'a> Engine<'a> {
             // A verify round (M3): every row's experts and staging records from route_all / rec_all only.
             let t = self.route_rows;
             let (all, rec) = (s.clone_dtoh(&self.route_all)?, s.clone_dtoh(&self.rec_all)?);
+            self.instr_routes(&all, &rec, t)?;
             let mut routes: Vec<Vec<i32>> = vec![vec![]; self.layers.len()];
             let mut staged: HashMap<(usize, usize), usize> = HashMap::new();
             let ne = c.num_experts;
@@ -4890,6 +4931,7 @@ impl<'a> Engine<'a> {
             let all = s.clone_dtoh(&self.route_all)?;
             let rec = s.clone_dtoh(&self.rec_all)?;
             let ne = c.num_experts;
+            self.instr_routes(&all, &rec, t)?;
             for l in 0..c.num_hidden_layers {
                 let mut es: Vec<i32> = vec![];
                 // BESPOKE_LAYER_TS: entries / experts by where they ran, against the residency table this step used
