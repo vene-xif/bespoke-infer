@@ -1480,7 +1480,9 @@ impl bespoke_serve::Backend for GpuBackend<'_> {
         }
         let mut out = vec![];
         let mut prev = last;
+        self.pending.clear();
         for i in 0..n {
+            self.prefetch_row(prev);
             let (t, _) = self.eng.mtp_draft(prev, i)?;
             out.push(t);
             prev = t;

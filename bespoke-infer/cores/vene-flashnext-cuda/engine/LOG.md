@@ -2769,3 +2769,20 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
 - 32k fixed-width windows (greedy, stamped both): ours 21.2 / 23.1 / 29.5 / 34.6 vs Strata 17.3 / 22.0 / 25.4 / 29.9 ms
   before these; Strata's stamped GPU span 15.2 / 19.6 / 22.9 / 27.4 (outside it ~2.1-2.5 ms per window). Drafting at
   parity (Strata 2.30 ms per fixed-width round at 32k, the same 32,768-cell draft window).
+
+## L-184 · Where it stands after L-182..L-183 (same-session comparisons)
+- Graph-level traces (nsys --cuda-graph-trace=graph, greedy, same text), medians per round: ours T1..T4 16.74 / 20.88 /
+  26.02 / 31.92 ms (verify graphs 13.87 / 17.50 / 21.53 / 27.28) vs Strata 17.50 / 21.61 / 26.62 / 31.29 (14.14 / 18.18 /
+  21.15 / 27.65): parity per round under tracing; traced ms/token ours 11.04 vs Strata 11.28. Untraced Strata is ~2.5-2.9
+  ms per round faster than traced, ours ~0: Strata gains something tracing suppresses (concurrency / overlap); open.
+- Untraced fixed widths (greedy 8k): ours T2..T4 19.72 / 25.65 / 29.51 vs Strata 20.87 / 24.09 / 28.27 ms (the forced T1
+  drafts once and drops it: 19.9 vs 15.7, an artifact of the cycle on our side; natural T1 verify 13.9 vs 14.1).
+- Served greedy (same text, ×2): dec8k ours 10.43-10.70 vs Strata 9.14-9.41; dec32k 11.09-11.69 vs 9.74-10.06.
+  Served sampled (seeds 11 / 22): dec8k 11.26 / 11.37 vs 10.37 / 10.56; dec32k 12.49-13.16 vs 10.87-11.03.
+- Stamped stage comparisons (STRATA_VERIFY_PROFILE vs BESPOKE_MIX_TS) are biased: Strata's profile mode costs it
+  ~2 ms per window (serial shared expert + ~30 stamps / layer), ours ~0.1 — use graph traces or untraced windows.
+- Dense projections: our Q6_K mmvq already has Strata's B6 rows layout (2 rows / block, x once per block step).
+  in_proj_ab (bf16 gemv_t) 0.26 ms per window vs Strata 0.08.
+- 32k: KV streaming copies 765 MB from RAM per 1024 tokens with 207 evictions and overflow 619 (masked pages) — the
+  32k prompt + generation exceeds the 32,768 resident cells. CPU tier per expert: 32k greedy 80 µs (Strata 80); 32k
+  sampled 94 µs (Strata 81) — open.

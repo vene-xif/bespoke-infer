@@ -2062,3 +2062,6 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
 - (cuda L-183) Greedy decode copied full logits whenever a logit bias was set (the benches bias the thinking tags):
   device picks now honour non-positive biases exactly. Greedy dec8k 10.08, dec32k 11.12 ms/token vs Strata 9.2-9.6 /
   9.9. Remaining: QSA attention / GDN projections / PLE per row, MTP drafting, accept (0.37 ms vs Strata 0.01).
+- (cuda L-184) Status 2026-11-18 ~01:15: served greedy 8k 10.4-10.7 vs Strata 9.1-9.4 ms/token, 32k 11.1-11.7 vs
+  9.7-10.1; sampled 8k 11.3 vs 10.5, 32k 12.5-13.2 vs 10.9-11.0. Per round under graph tracing at parity. Open: what
+  Strata gains untraced (overlap), the 32k KV overflow / evictions, the CPU tier at 32k sampled, in_proj_ab.

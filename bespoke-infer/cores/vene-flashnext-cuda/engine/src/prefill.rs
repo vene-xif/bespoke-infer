@@ -1826,12 +1826,13 @@ impl<'a> Engine<'a> {
                         (pr.pop().unwrap(), z)
                     }
                 };
+                self.mts("G qkv/z proj")?;
                 // D.S.W11 G2 with the G1 verify: one GEMV over the merged in_proj_ab rows, a / b read at row stride 2·nv.
                 let abn = format!("{p}.in_proj_ab.weight");
                 if commit && self.dense.contains_key(&abn) {
                     let nv = c.linear_num_value_heads;
                     let ab = self.gemv_t(&abn, &mixed, t)?;
-                    self.mts("G qkv/z/ab proj")?;
+                    self.mts("G ab proj")?;
                     let outs = match qz.as_ref() {
                         // qkv rows contiguous at [0, t·nq), z rows at stride nq after them.
                         Some((y, nq)) => self.gdn_core_rows_m(l, &y.slice(0..t * nq), &y.slice(t * nq..), &ab.slice(..), &ab.slice(nv..), t, true, 2 * nv, *nq)?,
