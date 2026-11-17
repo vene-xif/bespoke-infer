@@ -740,7 +740,8 @@ pub fn forward(pool: &SpinPool, jobs: &[Job], x: &[f32], h: usize, inter: usize,
 /// BESPOKE_CPU_PIPE=0: the two-phase forward (gate / up for all jobs, barrier, down); default the pipelined pass.
 fn pipe() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("BESPOKE_CPU_PIPE").as_deref() != Ok("0"))
+    // in-run A/B (BESPOKE_AB_FEATURE=twophase): arm 1 runs Strata's two-phase split
+    *V.get_or_init(|| std::env::var("BESPOKE_CPU_PIPE").as_deref() != Ok("0")) && !crate::ab_feature("twophase")
 }
 
 /// Pipelined pass task sizes: BESPOKE_CPU_PIPE_GU gate / up units (GU_UNIT rows each) per task (default 4),

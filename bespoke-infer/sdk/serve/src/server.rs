@@ -237,6 +237,13 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
         let t_cycle: Vec<usize> = std::env::var("BESPOKE_SPEC_T_CYCLE")
             .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).filter(|&t: &usize| t >= 1).collect())
             .unwrap_or_default();
+        let greedy_dev = cons.is_none()
+            && job.params.temperature <= 0.0
+            && job.params.logit_bias.is_empty()
+            && job.params.presence_penalty == 0.0
+            && job.params.frequency_penalty == 0.0
+            && job.params.repetition_penalty == 1.0
+            && std::env::var("BESPOKE_GREEDY_DEV").as_deref() != Ok("0");
         'gen: loop {
             if job.stop_ids.contains(&tok) {
                 break;
@@ -446,14 +453,21 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
             };
             let mut rows = vec![tok];
             rows.extend(&drafts);
-            let mut ls = backend.verify(&rows)?;
+            // Plain greedy (no grammar, bias or penalty): each row's argmax is its device-side top candidate (descending,
+            // ties by the lower id — the host argmax's rule), so no full-vocabulary logits cross to the host
+            // (BESPOKE_GREEDY_DEV=0: the host path). Strata picks on the device as well.
+            let picks: Option<Vec<u32>> = if greedy_dev { backend.verify_cands(&rows)?.map(|c| c.iter().map(|r| r[0].0).collect()) } else { None };
+            let mut ls = if picks.is_some() { vec![] } else { backend.verify(&rows)? };
             rounds += 1;
             drafted += drafts.len();
             let mut keep = 1;
             if let Some(c) = cons.as_mut() {
                 c.mask(&mut ls[0])?;
             }
-            let mut next = sample(&ls[0], &job.params, &generated, plen + generated.len() as u64);
+            let mut next = match &picks {
+                Some(p) => p[0],
+                None => sample(&ls[0], &job.params, &generated, plen + generated.len() as u64),
+            };
             let mut done = false;
             for (j, &d) in drafts.iter().enumerate() {
                 if next != d {
@@ -479,7 +493,10 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
                 if let Some(c) = cons.as_mut() {
                     c.mask(&mut ls[j + 1])?;
                 }
-                next = sample(&ls[j + 1], &job.params, &generated, plen + generated.len() as u64);
+                next = match &picks {
+                    Some(p) => p[j + 1],
+                    None => sample(&ls[j + 1], &job.params, &generated, plen + generated.len() as u64),
+                };
             }
             backend.accept(keep)?;
             step_s += ts.elapsed().as_secs_f64();

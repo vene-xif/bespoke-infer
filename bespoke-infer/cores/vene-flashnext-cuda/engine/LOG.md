@@ -2688,3 +2688,18 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
   misses / layer. In-run A/B 3 drafts vs 4: −0.4 % (8k) / −1.6 % (32k) ms/token.
 - Remaining: per-window GPU verify time +11-13 % at T ≥ 2, the CPU tier +28 % per expert in the engine, the greedy host
   path. Served sampled comparisons need equal text (several seeds, or greedy) — single runs mostly measure the text.
+
+## L-181 · Greedy picks on the device; 3 drafts by default; the remaining gap is per-row, spread over many stages
+- Greedy requests (no grammar / bias / penalty) take each verify row's token from the device's sorted candidates
+  (verify_cands, candidate 0: descending, ties by the lower id = the host argmax's rule) instead of copying every row's
+  full logits to the host (4.85 MB and ~2.7 ms of idle GPU per 5-row round in the graph traces). BESPOKE_GREEDY_DEV=0: the
+  host path. (Served greedy text is not run-to-run deterministic here — CPU / GPU expert rounding by timing — so the two
+  paths' texts diverge after a few hundred tokens either way.)
+- Draft cap 3 (Strata's --spec 4 window) by default (L-180 A/B −0.4 / −1.6 %); BESPOKE_AB_FEATURE=k4 for the old 4.
+- CPU tier, greedy (equal text): µs per CPU expert 96-102 (5 participants), 94-98 (6) vs Strata 89-94; per-width CPU
+  experts equal. Strata's two-phase pool split in-run A/B: neutral. A PCIe read load (tools: pcieload.cu, 20 GB/s)
+  reproduces the engine's CPU slowdown in the bench (73.9 → 97.6 µs / expert, 5 threads); Strata's single-core kernels
+  lose 5-14 % under it, ours ~20 %.
+- STRATA_VERIFY_PROFILE on our card only drops Strata's shared-expert stream (side mixer stays); its cost is its ~30
+  stamps / layer. Per-row slopes (T2 → T5, stamps cancel): ours +0.4 ms / row (~9 %): MoE +0.24, QSA attention core +0.11,
+  hc1 +0.055, QSA projections +0.04, PLE ~0.1 (Strata has no separate stage), GDN projections −0.09; T1 intercept +0.7 ms.

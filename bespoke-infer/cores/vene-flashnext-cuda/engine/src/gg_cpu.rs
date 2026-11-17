@@ -157,6 +157,8 @@ impl GgCpu {
                 let (mut posts, mut nexp, mut busy) = (0u64, 0u64, 0f64);
                 // per window width: [posts, µs, experts, entries] (BESPOKE_CPU_STATS; Strata's [instr pool] lines)
                 let mut by_t = [[0f64; 4]; 9];
+                // per post µs: plan, job / activation setup, forward, after (BESPOKE_CPU_STATS)
+                let mut seg = [0f64; 4];
                 let mut last = 0i32;
                 while !stop.load(Ordering::Relaxed) {
                     let v = post.load(Ordering::Acquire);
@@ -225,6 +227,7 @@ impl GgCpu {
                             }
                             std::ptr::write_volatile(host.add(32), n as i32);
                         }
+                        let tp = std::time::Instant::now();
                         let t = (std::ptr::read_volatile(host.add(31)) as usize).clamp(1, 8);
                         let n = std::ptr::read_volatile(host.add(32)) as usize;
                         let x = std::slice::from_raw_parts(host.add(1024) as *const f32, t * h).to_vec();
@@ -246,6 +249,7 @@ impl GgCpu {
                             jobs.push(Job { e: ex, rows: qs.iter().map(|q| q / nr).collect(), qs });
                         }
                         // BESPOKE_CPU_FAKE=1: timing experiment only — answer without computing (outputs stale).
+                        let tx = std::time::Instant::now();
                         if !fake {
                             bespoke_cpu::gguf::forward(&pool, &jobs, &x, h, inter, (host.add(1024) as *mut f32).add(8 * h));
                         } else if fake_us > 0 {
@@ -278,6 +282,14 @@ impl GgCpu {
                             posts += 1;
                             nexp += n as u64;
                             busy += t0.elapsed().as_secs_f64();
+                            let te = std::time::Instant::now();
+                            for (a, d) in seg.iter_mut().zip([tp - t0, tx - tp, te.saturating_duration_since(tx), te - t0]) {
+                                *a += d.as_secs_f64() * 1e6;
+                            }
+                            if posts % 4800 == 0 {
+                                let k = posts as f64;
+                                eprintln!("[instr cpu] per post µs: plan {:.1}, setup {:.1}, forward + after {:.1}, total {:.1}", seg[0] / k, seg[1] / k, seg[2] / k, seg[3] / k);
+                            }
                             let bt = &mut by_t[t.min(8)];
                             bt[0] += 1.0;
                             bt[1] += t0.elapsed().as_secs_f64() * 1e6;
