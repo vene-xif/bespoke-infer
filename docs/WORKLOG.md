@@ -2033,3 +2033,9 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
 - Forks: UnbiasedStrata (PolyStrata 0.1.45 engines, llama.cpp front end) built for sm_86; adamant (Basalt 0.2.1) built for
   sm_86 and our UD-IQ3_XXS converted to a .basalt pack from local files with Strata's drafter tensors (verified against
   adamant's SHA256 list) — `tools/parity/forks/run_fork.sh` runs both on depth.sh's client and inputs.
+
+## 2026-11-17 · Forks compared (tools/parity/forks/RESULTS-2026-11-17.md)
+- Same client / prompts / seeds ×3: decode at 8k Strata 10.48, adamant 10.71-10.73, UnbiasedStrata 10.77, Bespoke 12.24
+  ms/token; at 32k adamant 10.08, Strata 10.53, UnbiasedStrata 11.05, Bespoke 12.22. Prefill: Strata fastest; adamant
+  ~1.5k tok/s typical (one unexplained 3.1k run).
+- adamant runs decode with zero PCIe staging (all misses on its CPU tier) and 8,518 cache slots: mining candidates.
