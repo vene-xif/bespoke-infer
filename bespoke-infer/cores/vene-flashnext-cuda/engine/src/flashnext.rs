@@ -1926,6 +1926,8 @@ pub struct Engine<'a> {
     /// Strata's shared-expert fork (verify.cpp sh_fork): the decode MoE's shared expert on its own stream, joined before
     /// the combine. `st_over` redirects the GGUF GEMV helpers to it while the branch is recorded.
     pub(crate) sh_stream: Arc<cudarc::driver::CudaStream>,
+    /// the QSA indexer's branch (BESPOKE_QSA_BRANCH)
+    pub(crate) mix_stream: Arc<cudarc::driver::CudaStream>,
     pub(crate) st_over: std::cell::RefCell<Option<Arc<cudarc::driver::CudaStream>>>,
     /// Pinned uploads for the prefill MoE's per-chunk tables (no stream sync per upload; upload.rs).
     pub(crate) pf_up: std::cell::RefCell<crate::upload::HtodRing>,
@@ -2156,6 +2158,12 @@ fn route_warp_on(n: i32, k: i32) -> bool {
     n == 512 && k <= 16 && on && (!ab || bespoke_cpu::ab_feature("routewarp"))
 }
 
+/// Strata's side mixer for the QSA layers (BESPOKE_QSA_BRANCH=1, or arm 1 of BESPOKE_AB_FEATURE=qsabranch).
+pub(crate) fn qsa_branch_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("BESPOKE_QSA_BRANCH").as_deref() == Ok("1")) || bespoke_cpu::ab_feature("qsabranch")
+}
+
 /// The MTP draft layer's attention (BESPOKE_MTP_DENSE, default 32768; 0: the main layers' sparse selection): dense over
 /// the last N cells it has seen, as Strata's drafter (core/mtp.hpp, window 32768). Drafts only; verify decides tokens.
 fn mtp_dense_window() -> usize {
@@ -2163,6 +2171,11 @@ fn mtp_dense_window() -> usize {
     // BESPOKE_AB_FEATURE=mtpsparse: arm 1 drafts with the sparse selection
     if bespoke_cpu::ab_feature("mtpsparse") {
         return 0;
+    }
+    // BESPOKE_AB_FEATURE=mtpwb: arm 1 uses BESPOKE_MTP_DENSE_B cells
+    if bespoke_cpu::ab_feature("mtpwb") {
+        static B: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        return *B.get_or_init(|| std::env::var("BESPOKE_MTP_DENSE_B").ok().and_then(|v| v.parse().ok()).unwrap_or(32704));
     }
     *V.get_or_init(|| std::env::var("BESPOKE_MTP_DENSE").ok().and_then(|v| v.parse().ok()).unwrap_or(32768))
 }
@@ -3631,6 +3644,7 @@ impl<'a> Engine<'a> {
                 gpu.ctx.new_stream()?
             },
             sh_stream: gpu.ctx.new_stream()?,
+            mix_stream: gpu.ctx.new_stream()?,
             st_over: std::cell::RefCell::new(None),
             pf_up: std::cell::RefCell::new(crate::upload::HtodRing::new()),
             copy_tail: std::cell::RefCell::new(None),
@@ -5091,6 +5105,10 @@ impl<'a> Engine<'a> {
 
     /// A greedy draft's pick index → token id (identity without a draft-head subset).
     fn dmap(&self, i: i32) -> i32 {
+        // in-run A/B (BESPOKE_AB_FEATURE=fullhead): arm 1 drafts over the whole vocabulary (lm_head)
+        if bespoke_cpu::ab_feature("fullhead") {
+            return i;
+        }
         match &self.dvocab {
             Some(v) if i >= 0 && (i as usize) < v.len() => v[i as usize],
             _ => i,
@@ -5255,7 +5273,8 @@ impl<'a> Engine<'a> {
         s.memcpy_dtod(&rs, &mut self.last_hs)?;
         let (mixed, _) = self.gated_residual("mtp.hyper_connection_mixer", &rs, false)?;
         // Greedy drafts over the draft-head subset when one is loaded (indices mapped back in mtp_run / topk).
-        let lg = if greedy && self.dvocab.is_some() { self.gemv("mtp.draft_head", &mixed)? } else { self.lin("lm_head", &mixed)? };
+        let dh = greedy && self.dvocab.is_some() && !bespoke_cpu::ab_feature("fullhead");
+        let lg = if dh { self.gemv("mtp.draft_head", &mixed)? } else { self.lin("lm_head", &mixed)? };
         if !greedy {
             return Ok(Some(lg));
         }
@@ -5798,16 +5817,77 @@ impl<'a> Engine<'a> {
     /// None (caller loops `attention_core`) unless every row takes the same dense / QSA branch with the default
     /// kernels (GQA partials, qsa_select2).
     #[allow(clippy::too_many_arguments)]
+        /// The QSA indexer of a verify window (each row's index key / query, then block scores and the top-k selection into
+    /// `sel`, rows at stride indexer_budget + ratio) on stream `ms`: the main stream, or Strata's side-mixer branch
+    /// (BESPOKE_QSA_BRANCH) beside the q / k / v projections.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn qsa_index_select(&mut self, l: usize, qk_ix: &CudaSlice<f32>, t: usize, prm: u64, p0: usize, sel: &mut CudaSlice<i32>,
+                                   ms: &Arc<cudarc::driver::CudaStream>) -> Result<()> {
+        let c = self.cfg.clone();
+        let p = format!("{}.self_attn", layer_name(&c, l));
+        let theta = c.rope_parameters.rope_theta as f32;
+        let eps = c.rms_norm_eps as f32;
+        let dense = p0 + 1 <= c.indexer_budget;
+        let (ih, ihd, ratio) = (c.indexer_n_heads, c.indexer_head_dim, c.indexer_compress_ratio);
+        let ni = qk_ix.len() / t;
+        let mut iq = tmp::<f32>(ms, t * ih * ihd)?;
+        let iqn = dget(&self.dense, &format!("{p}.indexer.q_layernorm.weight"))?;
+        let ikn = dget(&self.dense, &format!("{p}.indexer.k_layernorm.weight"))?;
+        let irot = (ihd as f64 * c.rope_parameters.partial_rotary_factor) as i32;
+        let (ihi, ihdi, ratioi) = (ih as i32, ihd as i32, ratio as i32);
+        let raw = self.raw_keys_ptr(l);
+        for r in 0..t {
+            let st = &mut self.layers[l];
+            let prm_r = prm + (r * 8 * 4) as u64;
+            let mut iq_r = iq.slice_mut(r * ih * ihd..(r + 1) * ih * ihd);
+            let qk_r = qk_ix.slice(r * ni..(r + 1) * ni);
+            let mut b = ms.launch_builder(&self.k.qsa_index);
+            b.arg(&qk_r).arg(&raw).arg(st.block_keys.as_mut().unwrap())
+                .arg(&iqn.data).arg(&ikn.data).arg(&iqn.wtype).arg(&mut iq_r).arg(&ihi).arg(&ihdi).arg(&ratioi).arg(&irot)
+                .arg(&prm_r).arg(&theta).arg(&eps);
+            let cfg = if Self::qsa_index_old() { grid(1, ihd as u32, ((ih + 1) * ihd * 4) as u32) } else { grid(1, (ih * ihd) as u32, 0) };
+            unsafe { b.launch(cfg)? };
+        }
+        let max_sel = c.indexer_budget + ratio;
+                let max_seli = max_sel as i32;
+        if !dense {
+            let nb_max = self.kv_cap / ratio;
+            let nb_maxi = nb_max as i32;
+            let mut scores = tmp::<f32>(ms, t * nb_max.max(1))?;
+            {
+                let st = &self.layers[l];
+                if Self::qsa_g() && t <= 8 {
+                    let ti = t as i32;
+                    let mut b = ms.launch_builder(&self.k.qsa_score_g);
+                    b.arg(&iq).arg(st.block_keys.as_ref().unwrap()).arg(&mut scores).arg(&prm).arg(&ihi).arg(&ihdi).arg(&nb_maxi).arg(&ti);
+                    unsafe { b.launch(grid(QSA_G_CTAS.min(nb_max.div_ceil(8)).max(1), 256, 0))? };
+                } else {
+                    let mut b = ms.launch_builder(&self.k.qsa_score_r);
+                    b.arg(&iq).arg(st.block_keys.as_ref().unwrap()).arg(&mut scores).arg(&prm).arg(&ihi).arg(&ihdi).arg(&nb_maxi);
+                    let cfg = LaunchConfig { grid_dim: (nb_max.div_ceil(8).max(1) as u32, t as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+                    unsafe { b.launch(cfg)? };
+                }
+            }
+            let mut n_sel_dev = tmp::<i32>(ms, t)?;
+            let kk = (c.indexer_budget / ratio) as i32;
+            let mut b = ms.launch_builder(&self.k.qsa_select2_r);
+            b.arg(&scores).arg(&nb_maxi).arg(&prm).arg(&kk).arg(&ratioi).arg(&mut *sel).arg(&max_seli).arg(&mut n_sel_dev);
+            unsafe { b.launch(grid(t, 1024, 0))? };
+        }
+        Ok(())
+    }
+
     pub(crate) fn attention_rows_core(
         &mut self,
         l: usize,
         q_raw: &CudaSlice<f32>,
         k_raw: &CudaSlice<f32>,
         v_raw: &CudaSlice<f32>,
-        qk_ix: &CudaSlice<f32>,
+        qk_ix: Option<&CudaSlice<f32>>,
         t: usize,
         prm: u64,
         p0: usize,
+        pre_sel: Option<(CudaSlice<i32>, cudarc::driver::CudaEvent)>,
     ) -> Result<Option<CudaSlice<f32>>> {
         let c = self.cfg.clone();
         let (nh, nkv, hd) = (c.num_attention_heads, c.num_key_value_heads, c.head_dim);
@@ -5841,53 +5921,21 @@ impl<'a> Engine<'a> {
             let cfg = LaunchConfig { grid_dim: ((nh + nkv) as u32, t as u32, 1), block_dim: (hd as u32, 1, 1), shared_mem_bytes: (hd * 4) as u32 };
             unsafe { b.launch(cfg)? };
         }
-        let (ih, ihd, ratio) = (c.indexer_n_heads, c.indexer_head_dim, c.indexer_compress_ratio);
-        let ni = qk_ix.len() / t;
-        let mut iq = tmp::<f32>(&s, t * ih * ihd)?;
-        let iqn = dget(&self.dense, &format!("{p}.indexer.q_layernorm.weight"))?;
-        let ikn = dget(&self.dense, &format!("{p}.indexer.k_layernorm.weight"))?;
-        let irot = (ihd as f64 * c.rope_parameters.partial_rotary_factor) as i32;
-        let (ihi, ihdi, ratioi) = (ih as i32, ihd as i32, ratio as i32);
-        let raw = self.raw_keys_ptr(l);
-        for r in 0..t {
-            let st = &mut self.layers[l];
-            let prm_r = prm + (r * 8 * 4) as u64;
-            let mut iq_r = iq.slice_mut(r * ih * ihd..(r + 1) * ih * ihd);
-            let qk_r = qk_ix.slice(r * ni..(r + 1) * ni);
-            let mut b = s.launch_builder(&self.k.qsa_index);
-            b.arg(&qk_r).arg(&raw).arg(st.block_keys.as_mut().unwrap())
-                .arg(&iqn.data).arg(&ikn.data).arg(&iqn.wtype).arg(&mut iq_r).arg(&ihi).arg(&ihdi).arg(&ratioi).arg(&irot)
-                .arg(&prm_r).arg(&theta).arg(&eps);
-            let cfg = if Self::qsa_index_old() { grid(1, ihd as u32, ((ih + 1) * ihd * 4) as u32) } else { grid(1, (ih * ihd) as u32, 0) };
-            unsafe { b.launch(cfg)? };
-        }
+        let ratio = c.indexer_compress_ratio;
         let max_sel = c.indexer_budget + ratio;
-        let mut sel = tmp::<i32>(&s, t * max_sel)?;
-        let max_seli = max_sel as i32;
-        if !dense {
-            let nb_max = self.kv_cap / ratio;
-            let nb_maxi = nb_max as i32;
-            let mut scores = tmp::<f32>(&s, t * nb_max.max(1))?;
-            {
-                let st = &self.layers[l];
-                if Self::qsa_g() && t <= 8 {
-                    let ti = t as i32;
-                    let mut b = s.launch_builder(&self.k.qsa_score_g);
-                    b.arg(&iq).arg(st.block_keys.as_ref().unwrap()).arg(&mut scores).arg(&prm).arg(&ihi).arg(&ihdi).arg(&nb_maxi).arg(&ti);
-                    unsafe { b.launch(grid(QSA_G_CTAS.min(nb_max.div_ceil(8)).max(1), 256, 0))? };
-                } else {
-                    let mut b = s.launch_builder(&self.k.qsa_score_r);
-                    b.arg(&iq).arg(st.block_keys.as_ref().unwrap()).arg(&mut scores).arg(&prm).arg(&ihi).arg(&ihdi).arg(&nb_maxi);
-                    let cfg = LaunchConfig { grid_dim: (nb_max.div_ceil(8).max(1) as u32, t as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
-                    unsafe { b.launch(cfg)? };
-                }
+        let dense = p0 + 1 <= c.indexer_budget;
+        let sel = match pre_sel {
+            Some((sel, ev)) => {
+                s.wait(&ev)?;
+                sel
             }
-            let mut n_sel_dev = tmp::<i32>(&s, t)?;
-            let kk = (c.indexer_budget / ratio) as i32;
-            let mut b = s.launch_builder(&self.k.qsa_select2_r);
-            b.arg(&scores).arg(&nb_maxi).arg(&prm).arg(&kk).arg(&ratioi).arg(&mut sel).arg(&max_seli).arg(&mut n_sel_dev);
-            unsafe { b.launch(grid(t, 1024, 0))? };
-        }
+            None => {
+                let mut sel = tmp::<i32>(&s, t * max_sel)?;
+                self.qsa_index_select(l, qk_ix.unwrap(), t, prm, p0, &mut sel, &s)?;
+                sel
+            }
+        };
+        let max_seli = max_sel as i32;
         // KV streaming (Phase K): every row's selected pages resident, the selections remapped to slot rows.
         let sel_phys = self.kv_resolve(l, if dense { None } else { Some(&sel) }, prm, t, max_sel)?;
         let nch_max = max_sel.div_ceil(64);
@@ -7754,7 +7802,7 @@ impl<'a> Engine<'a> {
         // deterministic greedy bench 2026-11-16 (gpu-spec-eval 8k, 5 reps) 70.3-71.2 t/s with it vs 73.4-73.8 without.
         let shn = [format!("{sh}.gate_proj"), format!("{sh}.up_proj"), format!("{sh}.down_proj")];
         let fork = (std::env::var("BESPOKE_SH_FORK").as_deref() == Ok("1")
-            || (strata && std::env::var("BESPOKE_MOE_SERIAL").as_deref() != Ok("1")))
+            || (strata && std::env::var("BESPOKE_MOE_SERIAL").as_deref() != Ok("1") && !bespoke_cpu::ab_feature("serial")))
             && shn.iter().all(|n| self.gg_lin.contains_key(n));
         let ss = if fork { self.sh_stream.clone() } else { s.clone() };
         if fork {

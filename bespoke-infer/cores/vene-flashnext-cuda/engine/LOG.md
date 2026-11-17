@@ -2634,3 +2634,22 @@ over separate runs carry ±1 ms per round, so 1-5 % effects were unresolvable.
   11.75 → 11.33 ms/token (−3.6 %); dec32k accept 0.723 → 0.747, 12.18 → 12.12 ms/token (−0.4 %; the window then
   pages KV from RAM: 948 MB, 10.9k evictions per 2,048 tokens).
 - Greedy decoding has no decode-timing report (only the sampled path keeps DecTiming): A/Bs run sampled.
+
+## L-178 · In-run A/Bs: shared-expert fork kept; QSA indexer branch, Strata's draft rule, full draft head — not adopted
+- Shared-expert fork (Strata's sh_stream; the port's default) vs serial: T5 −3.2 % (8k) / −3.3 % (32k), mean window
+  −0.9 % / −0.7 %: the fork works.
+- Strata's side mixer for the QSA layers (BESPOKE_QSA_BRANCH=1 / feature qsabranch): the indexer (its projection, each
+  row's index key / query, block scores, top-k) on a graph branch beside q / k / v and the K / V append, joined before
+  the pages resolve (attention_rows_core split: qsa_index_select). T5 +3.6 % / −1.2 %, T1 −2.0 % / −2.7 %: neutral —
+  our q / k / v / index projections already run as one launch. Opt-in.
+- Strata's draft rule (feature specstrata; L-167): 2.71 drafts / window at 0.606 accepted vs ours 1.95 at 0.697;
+  +2.0 % (8k) / +11.3 % (32k) ms/token. Our drafter is overconfident: under Strata's rule it passes the 0.70 gate far
+  more often than Strata's (1.6-2.0 drafts at 0.76-0.84).
+- Draft head: the full lm_head instead of the int4 subset head (feature fullhead): accept 0.762 → 0.812 (8k) but
+  0.757 → 0.733 (32k), ms/token −1.9 % / +4.4 %. Per-arm acceptance moves ±0.05 on text alone at ~400 windows per arm:
+  drafter A/Bs need ≥ 4,096 tokens per point.
+- Depth: per T, 32k windows cost what 8k ones do (fixed-width stamps, T5 MoE 21.9 vs 22.6 ms; QSA attention +0.4 ms);
+  dec32k's higher cost per window is its wider-window mix. Stamped vs Strata's profile: T2 20.54 vs 20.17, T5 35.61 vs
+  33.88 ms.
+- Sampled served (same harness as the fork comparison): dec8k 11.6-11.9, dec32k 12.2-12.6 ms/token (Strata 10.48 /
+  10.53).

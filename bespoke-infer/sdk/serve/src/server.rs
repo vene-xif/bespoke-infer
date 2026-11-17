@@ -49,7 +49,8 @@ pub struct Job {
 /// the first draft always, the next while the one before had p >= --spec-min-p.
 pub fn spec_strata() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("BESPOKE_SPEC_STRATA").as_deref() == Ok("1"))
+    // in-run A/B (BESPOKE_AB_FEATURE=specstrata): arm 1 drafts by Strata's rule
+    *V.get_or_init(|| std::env::var("BESPOKE_SPEC_STRATA").as_deref() == Ok("1")) || bespoke_cpu::ab_feature("specstrata")
 }
 
 pub fn top_logprobs(logits: &[f32], n: usize) -> Vec<(u32, f32)> {

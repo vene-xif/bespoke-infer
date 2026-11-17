@@ -1731,12 +1731,37 @@ impl<'a> Engine<'a> {
             self.mts(if qsa { "Q hc0 norm+down" } else { "G hc0 norm+down" })?;
             let out = if attn {
                 let p = format!("{P}.layers.{l}.self_attn");
-                let mut pr = self.lins(&[format!("{p}.q_proj"), format!("{p}.k_proj"), format!("{p}.v_proj"), format!("{p}.indexer.index_qk_proj")], &mixed, t)?;
-                let (qk, v_raw, k_raw, q_raw) = (pr.pop().unwrap(), pr.pop().unwrap(), pr.pop().unwrap(), pr.pop().unwrap());
+                // Strata's side mixer (BESPOKE_QSA_BRANCH / A/B feature qsabranch): the indexer (its projection, each row's
+                // index key / query, block scores, top-k) on a branch of the graph beside the q / k / v projections and
+                // the K / V append; joined before the selected pages are resolved. The selection buffer comes from the main
+                // stream (freed there, after its readers); the branch's own temporaries live and die on the branch.
+                let branch = crate::flashnext::qsa_branch_on() && (p0 + 1 <= c.indexer_budget) == (p0 + t <= c.indexer_budget);
+                let (q_raw, k_raw, v_raw, qk, pre) = if branch {
+                    let max_sel = c.indexer_budget + c.indexer_compress_ratio;
+                    let mut sel = tmp::<i32>(&s, t * max_sel)?;
+                    let ms = self.mix_stream.clone();
+                    let e0 = s.record_event(None)?;
+                    ms.wait(&e0)?;
+                    *self.st_over.borrow_mut() = Some(ms.clone());
+                    let qk = self.lins(&[format!("{p}.indexer.index_qk_proj")], &mixed, t);
+                    *self.st_over.borrow_mut() = None;
+                    let qk = qk?.pop().unwrap();
+                    self.qsa_index_select(l, &qk, t, prm_base, p0, &mut sel, &ms)?;
+                    // everything on the branch (the projection's free included) before the join's event
+                    drop(qk);
+                    let e1 = ms.record_event(None)?;
+                    let mut pr = self.lins(&[format!("{p}.q_proj"), format!("{p}.k_proj"), format!("{p}.v_proj")], &mixed, t)?;
+                    let (v_raw, k_raw, q_raw) = (pr.pop().unwrap(), pr.pop().unwrap(), pr.pop().unwrap());
+                    (q_raw, k_raw, v_raw, None, Some((sel, e1)))
+                } else {
+                    let mut pr = self.lins(&[format!("{p}.q_proj"), format!("{p}.k_proj"), format!("{p}.v_proj"), format!("{p}.indexer.index_qk_proj")], &mixed, t)?;
+                    let (qk, v_raw, k_raw, q_raw) = (pr.pop().unwrap(), pr.pop().unwrap(), pr.pop().unwrap(), pr.pop().unwrap());
+                    (q_raw, k_raw, v_raw, Some(qk), None)
+                };
                 self.mts("Q q/k/v/idx proj")?;
-                let (nq, nk, ni) = (q_raw.len() / t, k_raw.len() / t, qk.len() / t);
+                let (nq, nk, ni) = (q_raw.len() / t, k_raw.len() / t, qk.as_ref().map(|x| x.len() / t).unwrap_or(0));
                 let na = c.num_attention_heads * c.head_dim;
-                let att = if let Some(att) = self.attention_rows_core(l, &q_raw, &k_raw, &v_raw, &qk, t, prm_base, p0)? {
+                let att = if let Some(att) = self.attention_rows_core(l, &q_raw, &k_raw, &v_raw, qk.as_ref(), t, prm_base, p0, pre)? {
                     att
                 } else {
                 let mut att = tmp::<f32>(&s, t * na)?;
@@ -1746,7 +1771,7 @@ impl<'a> Engine<'a> {
                         &q_raw.slice(r * nq..(r + 1) * nq),
                         &k_raw.slice(r * nk..(r + 1) * nk),
                         &v_raw.slice(r * nk..(r + 1) * nk),
-                        &qk.slice(r * ni..(r + 1) * ni),
+                        &qk.as_ref().ok_or_else(|| anyhow!("BESPOKE_QSA_BRANCH needs the rows attention path"))?.slice(r * ni..(r + 1) * ni),
                         prm_base + (r * 8 * 4) as u64,
                         p0 + r,
                     )?;
