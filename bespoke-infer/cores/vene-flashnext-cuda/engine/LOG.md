@@ -2653,3 +2653,18 @@ over separate runs carry ±1 ms per round, so 1-5 % effects were unresolvable.
   33.88 ms.
 - Sampled served (same harness as the fork comparison): dec8k 11.6-11.9, dec32k 12.2-12.6 ms/token (Strata 10.48 /
   10.53).
+
+## L-179 · Strata's exact MTP drafter loaded (tools/strata_mtp_gguf.py + BESPOKE_GGUF_MTP_EXPERTS=1): same acceptance
+- tools/strata_mtp_gguf.py writes Strata's drafter (Strata-data/mtp: mtp-q2_0.gguf from the BF16 checkpoint, rt/dense.bin)
+  in unsloth's MTP GGUF layout: the large projections as the Q8_0 bytes Strata's runtime runs (q / k / v / o, shared
+  expert, fc_embedding | fc_hidden as nextn.eh_proj), the 512 experts as its Q2_0 blocks (same block format and decode
+  as ours), HC / router / norms exact from its BF16. Every tensor checked against unsloth's (projections corr 1.00000,
+  norms exact as 1 + w, router exact, HC 0.99997, experts 0.91 = 2 bits vs 8).
+- BESPOKE_GGUF_MTP=<file> BESPOKE_GGUF_MTP_EXPERTS=1: the MTP layer's routed and shared experts from that GGUF (store
+  layer 48 a GGUF layer, the gq kernels), not the EXL3 checkpoint's. Its experts are smaller: 7,865 → 7,967 main slots.
+- Deterministic (gpu-spec-eval greedy, deep32k case, 1,024 tokens, identical text per prompt): accept EXL3 0.74 vs
+  Strata's 0.75 (8k prompt), 0.71 vs 0.69 (30k); speculative 84.0 vs 83.8 / 76.7 vs 75.1 t/s. Draft head int4 vs int8
+  (same 106k subset, Strata's head is Q6_K): 0.75 / 0.74 (8k), 0.69 / 0.70 (30k). The drafter's weights and head are not
+  the difference; opt-in.
+- Depth: both drafters lose ~0.04 acceptance from an 8k to a 30k prompt on this text; fp16 KV gave 0.74 vs 0.71 at 30k
+  (its own target text). Strata's drafter K/V is INT8 too (mtp.cpp: plain INT8 under --kv int8).

@@ -64,6 +64,22 @@ pub fn gguf_paths() -> Option<Vec<PathBuf>> {
     std::env::var("BESPOKE_GGUF").ok().filter(|s| !s.is_empty()).map(|s| s.split(',').map(PathBuf::from).collect())
 }
 
+/// BESPOKE_GGUF_MTP_EXPERTS=1 (with BESPOKE_GGUF_MTP): the MTP layer's routed and shared experts from the MTP GGUF as
+/// well (e.g. Strata's drafter, tools/strata_mtp_gguf.py: Q2_0 experts), run by the GGUF expert kernels.
+pub fn mtp_gguf_experts() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("BESPOKE_GGUF_MTP").is_ok() && std::env::var("BESPOKE_GGUF_MTP_EXPERTS").as_deref() == Ok("1"))
+}
+
+/// The MTP GGUF (BESPOKE_GGUF_MTP) when its experts are used.
+pub fn open_mtp_experts() -> Result<Option<Gguf>> {
+    if !mtp_gguf_experts() {
+        return Ok(None);
+    }
+    let p = std::env::var("BESPOKE_GGUF_MTP")?;
+    Ok(Some(Gguf::open(&[std::path::PathBuf::from(p)])?))
+}
+
 pub fn open() -> Result<Option<Gguf>> {
     let Some(p) = gguf_paths() else { return Ok(None) };
     let g = Gguf::open(&p)?;
@@ -515,8 +531,9 @@ fn load_into(g: &Gguf, cfg: &Config, s: &Arc<CudaStream>, wtype_of: &dyn Fn(&str
         let m = format!("{hl}.mlp");
         dense_f(out, &format!("{m}.gate.weight"), f32s(g, &format!("{b}.ffn_gate_inp.weight"))?, vec![cfg.num_experts, cfg.hidden_size], 0.0)?;
         dense_f(out, &format!("{m}.shared_expert_gate.weight"), f32s(g, &format!("{b}.ffn_gate_inp_shexp.weight"))?, vec![1, cfg.hidden_size], 0.0)?;
-        // (the MTP layer's shared expert runs with its routed experts through the checkpoint's EXL3 descriptors)
-        if l < cfg.num_hidden_layers {
+        // (the MTP layer's shared expert runs with its routed experts through the checkpoint's EXL3 descriptors, unless
+        // they come from the MTP GGUF too: mtp_gguf_experts)
+        if l < cfg.num_hidden_layers || mtp_gguf_experts() {
             lin(out, &format!("{m}.shared_expert.gate_proj"), &format!("{b}.ffn_gate_shexp.weight"), None, None)?;
             lin(out, &format!("{m}.shared_expert.up_proj"), &format!("{b}.ffn_up_shexp.weight"), None, None)?;
             lin(out, &format!("{m}.shared_expert.down_proj"), &format!("{b}.ffn_down_shexp.weight"), None, None)?;

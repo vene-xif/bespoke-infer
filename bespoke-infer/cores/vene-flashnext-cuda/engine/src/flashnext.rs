@@ -110,9 +110,12 @@ impl ExpertStore {
         let nlx = n_layers_x(ck, cfg);
         // Phase G: the main layers' experts from the GGUF (BESPOKE_GGUF), the MTP layer's from the checkpoint.
         let gg = crate::gguf::open()?;
+        // BESPOKE_GGUF_MTP_EXPERTS=1: the MTP layer's experts from the MTP GGUF
+        let gm = crate::gguf::open_mtp_experts()?;
         let gg_layers: Vec<Option<crate::gguf::GgExpertLayer>> = (0..nlx)
-            .map(|l| match &gg {
-                Some(g) if l < cfg.num_hidden_layers => crate::gguf::expert_layer(g, cfg, l).map(Some),
+            .map(|l| match (&gg, &gm) {
+                (Some(g), _) if l < cfg.num_hidden_layers => crate::gguf::expert_layer(g, cfg, l).map(Some),
+                (Some(_), Some(m)) if l == cfg.num_hidden_layers => crate::gguf::expert_layer(m, cfg, l).map(Some),
                 _ => Ok(None),
             })
             .collect::<Result<_>>()?;
@@ -183,7 +186,8 @@ impl ExpertStore {
         if let Some(g) = &gg {
             let jobs: Vec<(usize, usize)> = (0..nlx).filter(|&l| gg_layers[l].is_some()).flat_map(|l| (0..cfg.num_experts).map(move |e| (l, e))).collect();
             jobs.par_iter().try_for_each(|&(l, e)| -> Result<()> {
-                let parts = crate::gguf::expert_parts(g, l, e)?;
+                let src = if l == cfg.num_hidden_layers { gm.as_ref().unwrap_or(g) } else { g };
+                let parts = crate::gguf::expert_parts(src, l, e)?;
                 let mut o = base + gg_offs[l][e];
                 for p in parts {
                     unsafe { std::ptr::copy_nonoverlapping(p.as_ptr(), o as *mut u8, p.len()) };
