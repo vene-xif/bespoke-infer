@@ -231,6 +231,7 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
         if lookup_on {
             sfx.append(&job.prompt);
         }
+        let mut dt = DecTiming::default();
         'gen: loop {
             if job.stop_ids.contains(&tok) {
                 break;
@@ -330,10 +331,13 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
                 // A dormant lazy grammar (tool_choice auto) masks nothing, unless a draft enters it this round.
                 let use_c = cands_ok
                     && cons.as_ref().is_none_or(|c| !c.active() && !drafts.iter().any(|&d| c.enters_on(d)));
+                let tv0 = std::time::Instant::now();
                 let (mut ls, cs) = match if use_c { backend.verify_cands(&rows)? } else { None } {
                     Some(c) => (vec![vec![]; rows.len()], Some(c)),
                     None => (backend.verify(&rows)?, None),
                 };
+                let tv1 = std::time::Instant::now();
+                dt.add(&[(tv0 - ts).as_secs_f64(), (tv1 - tv0).as_secs_f64()], rows.len());
                 rounds += 1;
                 drafted += drafts.len();
                 let mut keep = 1;
@@ -378,7 +382,9 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
                     next = Some(crate::sampler::draw(&r, crate::sampler::uniform(job.params.seed ^ SALT_R, pos)));
                     break;
                 }
+                let ta0 = std::time::Instant::now();
                 backend.accept(keep)?;
+                dt.add_tail((ta0 - tv1).as_secs_f64(), ta0.elapsed().as_secs_f64(), keep, ts.elapsed().as_secs_f64());
                 if let (Ok(path), false) = (std::env::var("BESPOKE_SPEC_CALIB"), gate_ps.is_empty()) {
                     // One line per draft: gate probability, draft index, accepted (1 / 0), rows verified, round ms.
                     use std::io::Write;
@@ -1003,5 +1009,84 @@ mod tests {
         let job = Job { prompt: vec![1, 2, 3, 4, 5, 6, 50], params: greedy, max_tokens: 2, stop_ids: vec![], turn_start: None, prev_turn_start: None, out: tx, stats: Default::default(), constraint: Default::default(), n_probs: 0, probs: Default::default(), progress: None };
         let s = run_job(&mut b, &job).unwrap();
         assert_eq!(s.reused_tokens, 6);
+    }
+}
+
+
+/// BESPOKE_DEC_TIMING=1 (Strata's STRATA_DECODE_TIMING line): where a request's sampled speculative decode windows spend
+/// their time — drafting, the verify step (graph + logits), sampling the rows, the engine's accept (commit + cache
+/// update), other — with rows and kept tokens per window; printed when the request's loop ends.
+#[derive(Default)]
+struct DecTiming {
+    w: u64,
+    rows: u64,
+    kept: u64,
+    s: [f64; 5],
+    /// per window rows T: [windows, draft s, verify s, total s, kept]
+    by_t: [[f64; 5]; 9],
+    cur_t: usize,
+    /// per window rows T: (window s, verify s) samples, for medians (the first windows after a prefill run on a cold
+    /// expert cache and skew the means)
+    samples: [Vec<(f64, f64)>; 9],
+    cur_v: f64,
+}
+
+impl DecTiming {
+    fn add(&mut self, v: &[f64; 2], rows: usize) {
+        self.w += 1;
+        self.rows += rows as u64;
+        self.s[0] += v[0];
+        self.s[1] += v[1];
+        self.cur_t = rows.min(8);
+        let b = &mut self.by_t[self.cur_t];
+        b[0] += 1.0;
+        b[1] += v[0];
+        b[2] += v[1];
+        self.cur_v = v[1];
+    }
+    fn add_tail(&mut self, sample: f64, accept: f64, kept: usize, total: f64) {
+        self.kept += kept as u64;
+        self.s[2] += sample;
+        self.s[3] += accept;
+        self.s[4] += total;
+        let b = &mut self.by_t[self.cur_t];
+        b[3] += total;
+        b[4] += kept as f64;
+        self.samples[self.cur_t].push((total, self.cur_v));
+    }
+}
+
+impl Drop for DecTiming {
+    fn drop(&mut self) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if self.w == 0 || !*ON.get_or_init(|| std::env::var("BESPOKE_DEC_TIMING").is_ok()) {
+            return;
+        }
+        let w = self.w as f64;
+        let ms = |x: f64| x * 1e3 / w;
+        let other = self.s[4] - self.s[0] - self.s[1] - self.s[2] - self.s[3];
+        eprintln!("[decode timing] {} windows, avg T {:.2}, {:.2} tokens/window, {:.2} ms/window = draft {:.2} + verify {:.2} + sample {:.2} \
+                   + accept {:.2} + other {:.2}", self.w, self.rows as f64 / w, self.kept as f64 / w, ms(self.s[4]), ms(self.s[0]), ms(self.s[1]),
+                  ms(self.s[2]), ms(self.s[3]), ms(other));
+        let mut line = String::new();
+        for (t, b) in self.by_t.iter().enumerate() {
+            if b[0] > 0.0 {
+                line += &format!(" T{t}(n={}): window {:.2} = draft {:.2} + verify {:.2}, {:.2} tokens;", b[0] as u64, b[3] * 1e3 / b[0],
+                                 b[1] * 1e3 / b[0], b[2] * 1e3 / b[0], b[4] / b[0]);
+            }
+        }
+        eprintln!("[decode timing] per window width (ms):{line}");
+        let mut med = String::new();
+        for (t, v) in self.samples.iter_mut().enumerate() {
+            if v.is_empty() {
+                continue;
+            }
+            let mut w: Vec<f64> = v.iter().map(|x| x.0).collect();
+            let mut vf: Vec<f64> = v.iter().map(|x| x.1).collect();
+            w.sort_by(|a, b| a.total_cmp(b));
+            vf.sort_by(|a, b| a.total_cmp(b));
+            med += &format!(" T{t}: window {:.2}, verify {:.2};", w[w.len() / 2] * 1e3, vf[vf.len() / 2] * 1e3);
+        }
+        eprintln!("[decode timing] per window width, medians (ms):{med}");
     }
 }

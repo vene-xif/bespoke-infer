@@ -1982,3 +1982,45 @@ the multi-token decode, then the single-token path; re-run both benches (command
 - Tools: `bespoke-infer/tools/parity/cpu/` (Strata split / hot bench, port and stream microbenchmarks); `abl.sh` gained
   per-arm `TGT=` (A/B another build) and per-run log dirs. Old build kept at `/mnt/barbara/bespoke/wt-old` (5f23ab3).
 - Next: the GPU side of the decode gap (non-staged layers ~40 µs each; staged layers), not the CPU tier.
+
+## 2026-11-17 · Decode gap measured from ground truth, both engines (same dec8k input)
+
+Method (replaces the node-trace guesses of the morning): both engines' own instrumentation, unprofiled where possible.
+- Strata: `STRATA_DECODE_TIMING=1` (per-window split, served; `depth.sh SENV=`), `STRATA_VERIFY_PROFILE=1` (in-graph stage
+  stamps; turns off its fusions and stream overlap, so its stage sums run ~13 % above its unprofiled window),
+  `STRATA_ROUTE_STATS=1`, and its fixed-width bench (`engine/strata ... --tokens-file --max-new`, `STRATA_SPEC_T_CYCLE=1,2,3,4,5`,
+  `--spec 5`; window cost per width, unprofiled). Token file: `sim/tcyc/tok8k.py` (its own tokenizer module).
+- Ours: `BESPOKE_DEC_TIMING=1` (new: per-window draft / verify / sample / accept, per width, medians) and
+  `BESPOKE_LAYER_TS=N` (new: per MoE layer GPU-timer stamps at Strata's stage boundaries, staged / unstaged split, the
+  layer stack and the gaps between MoEs, per-layer-window counts in Strata's units).
+
+**Whole round, served dec8k, unprofiled:**
+
+| | ours | Strata |
+|---|---|---|
+| windows, avg rows T, tokens / window | 215, 2.89, 2.38 | 230, 2.66, 2.23 |
+| ms / window | 29.12 = draft 2.41 + verify 26.26 + accept 0.44 | 23.97 = draft 1.59 + verify 22.14 + commit 0.04 + adapt 0.20 |
+| ms / token | 12.23 | 10.77 |
+
+Per token: verify +1.10, draft +0.30, accept +0.07 ms. Drafting: ours 1.28 ms per draft vs 0.96 (our MTP draft = graph
+0.4 + top-k copy 0.55 ms each, plus 0.95 ms of MTP-layer cache bookkeeping once per round); accept 0.44 vs 0.04 ms
+(our cache update + residency upload on the critical path).
+
+**Per window width (our served medians vs Strata's fixed-width bench means, ms):** T1 16.1 vs 16.0, T2 21.4 vs 19.6,
+T3 27.0 vs 22.9, T4 31.2 vs 26.8, T5 37.0 vs 30.3. Parity at one row; +1.6 ms per extra row. Strata's slope is 2.6 ms/row
+of verify unprofiled but 4.5 profiled — its overlap hides ~1.9 ms per row.
+
+**Where our extra per-row cost is (stamps, steady-state blocks):** MoE 7.3 → 18.4 ms (T1 → T5, +2.8 / row), between MoEs
+6.9 → 12.4 (+1.4 / row, Strata profiled +1.3), outside the layers 0.9 → 1.9. Inside the MoE, at T3-T5: VRAM-hit experts
+30-50 % slower in layers where our PCIe stage copy runs beside them (unstaged / staged per layer at T5: 126 / 188 µs;
+shared expert 39 / 52 µs); the 8-row kernel bucket (T5) 12-25 % slower than Strata's grouped kernels at decode's real
+distribution (~1.5 rows per expert: `BESPOKE_GQ_BENCH_R` vs `native_expert_bench G R`) — the earlier "ours equal or
+faster in isolation" gave every expert all T rows. PCIe staging and CPU waits are NOT behind (ours ≤ Strata's at T ≥ 3).
+
+Corrections: the "staged layers / DRAM" and "tails" reading of the morning came from node traces, which inflate our round
+25 %; the shared-expert fork, the 4-row window cap and removing the per-layer memcpy nodes measured no gain (served A/Bs ×3:
+dec8k 11.45 / 11.18 / 10.83 vs base 10.83 / 10.81 ms; LASTROW kept as the default, removal opt-in BESPOKE_MOE_LASTROW=0).
+BESPOKE_CPU_EARLY (doorbell CPU post, Strata's design) is built, opt-in, NOT measured yet.
+
+Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy contention, the 8-row bucket), drafting
+(0.95 ms bookkeeping + 0.55 ms copies per draft) and accept (0.44 ms) host costs on the critical path.

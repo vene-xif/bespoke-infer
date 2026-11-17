@@ -947,6 +947,151 @@ fn desc_bytes(ds: &[Desc]) -> Vec<u8> {
     v
 }
 
+/// BESPOKE_LAYER_TS state (Strata's STRATA_VERIFY_PROFILE stages, for side-by-side reports): per MoE layer, GPU timer
+/// stamps on the main stream at LTS_N points ([layer][point][t, staging counter]); a stage's time is the gap to the
+/// previous point. Reported per window size and overall as ms per verify window, every `every` windows.
+pub(crate) struct LayerTs {
+    pub(crate) buf: CudaSlice<u64>,
+    pub(crate) every: u64,
+    pub(crate) steps: u64,
+    /// [rows][stage] ns summed, [rows] windows, [rows] layers with staging
+    sum: Vec<[f64; LTS_N]>,
+    win: Vec<u64>,
+    staged: Vec<u64>,
+    /// [rows][staged?] (layers, ns of the resident-expert stage, ns of the shared expert): the hits stage split by whether
+    /// a staging copy ran beside it
+    split: Vec<[[f64; 3]; 2]>,
+    /// [rows] (ns between a layer's combine and the next layer's MoE start, summed; ns from the first layer's MoE
+    /// start to the last layer's combine)
+    body: Vec<[f64; 2]>,
+    /// the model's layers (the MTP draft layer, index n_main, stamps too but is not part of a verify window)
+    n_main: usize,
+    /// Strata's decode-timing units, summed over multi-row windows' layers: [VRAM hit entries, CPU experts, CPU
+    /// entries, PCIe experts, PCIe entries], and the layer-windows counted
+    pub(crate) cnt: [f64; 6],
+    pub(crate) cnt_lw: f64,
+}
+
+/// Stamp points: 0 MoE start (router GEMV), 1 after route + plan + CPU post, 2 after the resident experts (phase 0,
+/// with x's quantization), 3 after the shared expert, 4 after the wait for the staged gate / up copy, 5 after the
+/// staged experts (phase 1, with the down copy's wait), 6 after the CPU gather, 7 after the combine.
+pub(crate) const LTS_N: usize = 8;
+const LTS_NAMES: [&str; LTS_N] = ["-", "router+plan+post", "VRAM hits (+quant)", "shared", "waitB (gu copy)", "PCIe grp (+dn wait)",
+                                  "waitCPU+copy", "combine"];
+
+impl LayerTs {
+    pub(crate) fn new(s: &Arc<cudarc::driver::CudaStream>, nl: usize, n_main: usize, every: u64) -> Result<LayerTs> {
+        Ok(LayerTs { buf: s.alloc_zeros::<u64>(2 * LTS_N * (nl + 1))?, every, steps: 0, sum: vec![[0.0; LTS_N]; 9], win: vec![0; 9],
+                     staged: vec![0; 9], split: vec![[[0.0; 3]; 2]; 9], body: vec![[0.0; 2]; 9], n_main, cnt: [0.0; 6], cnt_lw: 0.0 })
+    }
+
+    /// Read and clear the stamps after a verify window of `rows` rows; report every `every` windows.
+    fn collect(&mut self, s: &Arc<cudarc::driver::CudaStream>, rows: usize) -> Result<()> {
+        let v = s.clone_dtoh(&self.buf)?;
+        s.memset_zeros(&mut self.buf)?;
+        let r = rows.min(8);
+        {
+            // between layers (attention / GDN halves, HC) and the whole layer stack's span
+            let ls: Vec<&[u64]> = v.chunks(2 * LTS_N).take(self.n_main).collect();
+            let (mut first, mut last) = (0u64, 0u64);
+            for (a, b) in ls.iter().zip(ls.iter().skip(1)) {
+                let (end, start) = (a[2 * (LTS_N - 1)], b[0]);
+                if end > 0 && start > end {
+                    self.body[r][0] += (start - end) as f64;
+                }
+            }
+            if let (Some(a), Some(b)) = (ls.iter().find(|m| m[0] > 0), ls.iter().rev().find(|m| m[2 * (LTS_N - 1)] > 0)) {
+                first = a[0];
+                last = b[2 * (LTS_N - 1)];
+            }
+            if last > first && first > 0 {
+                self.body[r][1] += (last - first) as f64;
+            }
+        }
+        for m in v.chunks(2 * LTS_N).take(self.n_main) {
+            if m[0] == 0 {
+                continue;
+            }
+            let mut prev = m[0];
+            for p in 1..LTS_N {
+                let t = m[2 * p];
+                if t == 0 || t < prev {
+                    continue;
+                }
+                self.sum[r][p] += (t - prev) as f64;
+                prev = t;
+            }
+            let st = m[2 * (LTS_N - 1) + 1] > m[1];
+            if st {
+                self.staged[r] += 1;
+            }
+            if m[2] > 0 && m[4] > m[2] && m[6] > m[4] {
+                let x = &mut self.split[r][st as usize];
+                x[0] += 1.0;
+                x[1] += (m[4] - m[2]) as f64;
+                x[2] += (m[6] - m[4]) as f64;
+            }
+        }
+        self.win[r] += 1;
+        self.steps += 1;
+        if self.steps % self.every == 0 {
+            let line = |sum: &[f64; LTS_N], w: u64| -> String {
+                let mut o = String::new();
+                let mut tot = 0.0;
+                for p in 1..LTS_N {
+                    tot += sum[p];
+                    o += &format!(" {} {:.2}", LTS_NAMES[p], sum[p] / 1e6 / w as f64);
+                }
+                o + &format!(" | MoE total {:.2} ms/window", tot / 1e6 / w as f64)
+            };
+            let w: u64 = self.win.iter().sum();
+            let mut all = [0f64; LTS_N];
+            for rr in 0..9 {
+                for p in 0..LTS_N {
+                    all[p] += self.sum[rr][p];
+                }
+            }
+            eprintln!("[layer ts] {w} windows (ms/window):{}", line(&all, w));
+            for rr in 1..9 {
+                if self.win[rr] > 0 {
+                    eprintln!("[layer ts]   T{rr} (n={}, {:.1} staged layers/window):{}", self.win[rr],
+                              self.staged[rr] as f64 / self.win[rr] as f64, line(&self.sum[rr], self.win[rr]));
+                    eprintln!("[layer ts]     layer stack {:.2} ms/window (first MoE start .. last combine), of it between MoEs {:.2}",
+                              self.body[rr][1] / 1e6 / self.win[rr] as f64, self.body[rr][0] / 1e6 / self.win[rr] as f64);
+                    let sp = &self.split[rr];
+                    let per = |x: &[f64; 3], i: usize| if x[0] > 0.0 { x[i] / x[0] / 1e3 } else { 0.0 };
+                    eprintln!("[layer ts]     per layer, unstaged / staged: VRAM hits {:.1} / {:.1} µs, shared {:.1} / {:.1} µs",
+                              per(&sp[0], 1), per(&sp[1], 1), per(&sp[0], 2), per(&sp[1], 2));
+                }
+            }
+            if self.cnt_lw > 0.0 {
+                let c = self.cnt.map(|x| x / self.cnt_lw);
+                eprintln!("[layer ts]   per layer-window (multi-row windows): CPU experts {:.2} ({:.2} entries), VRAM hits {:.2} \
+                           entries ({:.2} experts), PCIe {:.2} ({:.2} entries)", c[1], c[2], c[0], c[5], c[3], c[4]);
+            }
+            self.cnt = [0.0; 6];
+            self.cnt_lw = 0.0;
+            self.sum.iter_mut().for_each(|x| *x = [0.0; LTS_N]);
+            self.win.iter_mut().for_each(|x| *x = 0);
+            self.staged.iter_mut().for_each(|x| *x = 0);
+            self.split.iter_mut().for_each(|x| *x = [[0.0; 3]; 2]);
+            self.body.iter_mut().for_each(|x| *x = [0.0; 2]);
+        }
+        Ok(())
+    }
+}
+
+/// A stamp at point `p` of layer `l` on stream `s` (BESPOKE_LAYER_TS).
+fn lts_mark(ts: &mut Option<LayerTs>, k: &Kernels, ctr: &CudaSlice<i32>, s: &Arc<cudarc::driver::CudaStream>, l: usize, p: usize) -> Result<()> {
+    if let Some(ts) = ts.as_mut() {
+        let slot = (l * LTS_N + p) as i32;
+        let mut b = s.launch_builder(&k.ts_mark);
+        b.arg(&mut ts.buf).arg(&slot).arg(ctr);
+        unsafe { b.launch(grid(1, 1, 0))? };
+    }
+    Ok(())
+}
+
 pub(crate) struct Kernels {
     gemv_rows: CudaFunction,
     gemv_q4: CudaFunction,
@@ -958,6 +1103,7 @@ pub(crate) struct Kernels {
     pub(crate) add_bcast: CudaFunction,
     hc_down_inj: CudaFunction,
     pub(crate) ple_wait: CudaFunction,
+    pub(crate) ts_mark: CudaFunction,
     hc_up_mix: CudaFunction,
     pub(crate) hc_down_inj_rows: CudaFunction,
     pub(crate) hc_up_mix_rows: CudaFunction,
@@ -1462,6 +1608,9 @@ pub struct Engine<'a> {
     pub(crate) resid_dev: CudaSlice<i32>,
     pub(crate) resid_host: Vec<i32>,
     pub(crate) route_idx: CudaSlice<i32>,
+    /// BESPOKE_LAYER_TS[=N] (measurement): per MoE layer, GPU timer marks at the router and after the combine (with the
+    /// staging counter) → span distributions per (rows, staged) without a profiler, reported every N verify steps.
+    pub(crate) layer_ts: Option<LayerTs>,
     /// Multi-row steps: every row's routing / staging record per layer ([nl][8 * nr]); `route_rows` rows valid.
     pub(crate) route_all: CudaSlice<i32>,
     pub(crate) rec_all: CudaSlice<i32>,
@@ -2442,6 +2591,7 @@ impl<'a> Engine<'a> {
             add_bcast: f("add_bcast_streams")?,
             hc_down_inj: f("hc_down_inj")?,
             ple_wait: f("ple_wait")?,
+            ts_mark: f("ts_mark")?,
             hc_up_mix: f("hc_up_mix")?,
             hc_down_inj_rows: f("hc_down_inj_rows")?,
             hc_up_mix_rows: f("hc_up_mix_rows")?,
@@ -3089,6 +3239,10 @@ impl<'a> Engine<'a> {
             resid_dev,
             resid_host,
             route_idx,
+            layer_ts: match std::env::var("BESPOKE_LAYER_TS") {
+                Ok(v) => Some(LayerTs::new(&s, nl, cfg.num_hidden_layers, v.parse().unwrap_or(256).max(1))?),
+                Err(_) => None,
+            },
             route_all,
             rec_all,
             route_rows: 1,
@@ -4116,14 +4270,23 @@ impl<'a> Engine<'a> {
         let s = self.gpu.stream.clone();
         let nr = c.num_experts_per_tok;
         let h0 = std::time::Instant::now();
+        if self.route_rows >= 1 {
+            let rows = self.route_rows;
+            if let Some(ts) = self.layer_ts.as_mut() {
+                ts.collect(&s, rows)?;
+            }
+        }
         if self.route_rows > 1 && self.route_rows <= 8 && self.rec_direct() {
             // A verify round (M3): every row's experts and staging records from route_all / rec_all only.
             let t = self.route_rows;
             let (all, rec) = (s.clone_dtoh(&self.route_all)?, s.clone_dtoh(&self.rec_all)?);
             let mut routes: Vec<Vec<i32>> = vec![vec![]; self.layers.len()];
             let mut staged: HashMap<(usize, usize), usize> = HashMap::new();
+            let ne = c.num_experts;
             for l in 0..c.num_hidden_layers {
                 let mut es: Vec<i32> = vec![];
+                // BESPOKE_LAYER_TS: entries / experts by where they ran, against the residency table this step used
+                let (mut hit_e, mut cpu_e, mut pcie_e, mut cpu_x, mut pcie_x, mut hit_x): (f64, f64, f64, Vec<i32>, Vec<i32>, Vec<i32>) = (0.0, 0.0, 0.0, vec![], vec![], vec![]);
                 for q in 0..t * nr {
                     let (e, r) = (all[l * 8 * nr + q], rec[l * 8 * nr + q]);
                     if !es.contains(&e) {
@@ -4132,6 +4295,24 @@ impl<'a> Engine<'a> {
                     if r >= 0 {
                         staged.insert((l, e as usize), r as usize);
                     }
+                    if self.layer_ts.is_some() && e >= 0 {
+                        if self.resid_host[l * ne + e as usize] >= 0 {
+                            hit_e += 1.0;
+                            if !hit_x.contains(&e) { hit_x.push(e); }
+                        } else if r >= 0 {
+                            pcie_e += 1.0;
+                            if !pcie_x.contains(&e) { pcie_x.push(e); }
+                        } else {
+                            cpu_e += 1.0;
+                            if !cpu_x.contains(&e) { cpu_x.push(e); }
+                        }
+                    }
+                }
+                if let Some(ts) = self.layer_ts.as_mut() {
+                    for (a, v) in ts.cnt.iter_mut().zip([hit_e, cpu_x.len() as f64, cpu_e, pcie_x.len() as f64, pcie_e, hit_x.len() as f64]) {
+                        *a += v;
+                    }
+                    ts.cnt_lw += 1.0;
                 }
                 routes[l] = es;
             }
@@ -4198,8 +4379,11 @@ impl<'a> Engine<'a> {
         if t > 1 && t <= 8 && std::env::var("BESPOKE_CACHE_ALLROWS").as_deref() != Ok("0") {
             let all = s.clone_dtoh(&self.route_all)?;
             let rec = s.clone_dtoh(&self.rec_all)?;
+            let ne = c.num_experts;
             for l in 0..c.num_hidden_layers {
                 let mut es: Vec<i32> = vec![];
+                // BESPOKE_LAYER_TS: entries / experts by where they ran, against the residency table this step used
+                let (mut hit_e, mut cpu_e, mut pcie_e, mut cpu_x, mut pcie_x, mut hit_x): (f64, f64, f64, Vec<i32>, Vec<i32>, Vec<i32>) = (0.0, 0.0, 0.0, vec![], vec![], vec![]);
                 for q in 0..t * nr {
                     let (e, r) = (all[l * 8 * nr + q], rec[l * 8 * nr + q]);
                     if !es.contains(&e) {
@@ -4208,6 +4392,23 @@ impl<'a> Engine<'a> {
                     if r >= 0 {
                         staged.insert((l, e as usize), r as usize);
                     }
+                    if self.layer_ts.is_some() && e >= 0 {
+                        if self.resid_host[l * ne + e as usize] >= 0 {
+                            hit_e += 1.0;
+                        } else if r >= 0 {
+                            pcie_e += 1.0;
+                            if !pcie_x.contains(&e) { pcie_x.push(e); }
+                        } else {
+                            cpu_e += 1.0;
+                            if !cpu_x.contains(&e) { cpu_x.push(e); }
+                        }
+                    }
+                }
+                if let Some(ts) = self.layer_ts.as_mut() {
+                    for (a, v) in ts.cnt.iter_mut().zip([hit_e, cpu_x.len() as f64, cpu_e, pcie_x.len() as f64, pcie_e]) {
+                        *a += v;
+                    }
+                    ts.cnt_lw += 1.0;
                 }
                 routes[l] = es;
             }
@@ -6049,16 +6250,19 @@ impl<'a> Engine<'a> {
             addr[u] = buf.device_ptr(&s).0 + (u * slot) as u64;
             bytes += len;
         }
-        // q = row * nr + slot of the row's routing; entry j of expert u: row (u + j) % 8 (distinct tokens of a window)
+        // q = row * nr + slot of the row's routing; entry j of expert u: row (u + j) % 8 (distinct tokens of a window).
+        // BESPOKE_GQ_BENCH_R=r: each expert has r of the window's rows (decode: ~1.5 at T5 — Strata's route stats), the
+        // kernel still the t-row window's (MQ bucket); default r = t (every expert has every row).
+        let r: usize = std::env::var("BESPOKE_GQ_BENCH_R").ok().and_then(|v| v.parse().ok()).unwrap_or(t).clamp(1, t);
         let rows = 8usize;
         let mut uq = vec![0i32; g * 8];
         for u in 0..g {
-            for j in 0..t {
+            for j in 0..r {
                 uq[u * 8 + j] = (((u + j) % rows) * nr + (u % nr)) as i32;
             }
         }
         let uq_d = s.clone_htod(&uq)?;
-        let un_d = s.clone_htod(&vec![t as i32; g])?;
+        let un_d = s.clone_htod(&vec![r as i32; g])?;
         let addr_d = s.clone_htod(&addr)?;
         let rec_d = s.clone_htod(&vec![-1i32; g])?;
         let x: Vec<f32> = (0..rows * h).map(|i| ((i * 2654435761usize) % 1000) as f32 / 500.0 - 1.0).collect();
@@ -6726,6 +6930,7 @@ impl<'a> Engine<'a> {
         let nq = t * nr;
         let (h, inter) = (c.hidden_size, c.moe_intermediate_size);
         let gl = self.store.gg_layers[l].unwrap();
+        lts_mark(&mut self.layer_ts, &self.k, &self.stage_ctr, &s, l, 0)?;
         let logits = self.gemv_t(&format!("{p}.gate.weight"), x, t)?;
         router_dump(&s, l, x, &logits, t)?;
         let (n, kk) = (c.num_experts as i32, nr as i32);
@@ -6737,11 +6942,27 @@ impl<'a> Engine<'a> {
             b.arg(&logits).arg(&n).arg(&kk).arg(&mut idx).arg(&mut wts).arg(&0i32);
             unsafe { b.launch(grid(t, 512, 0))? };
         }
-        {
+        // The last row's routing / staging record into route_idx / stage_rec: only read by single-row steps' cache update
+        // and debug consumers (verify rounds read route_all / rec_all, rec_direct). BESPOKE_MOE_LASTROW=0 skips the two
+        // graph memcpy nodes in verify rounds: served A/B ×3 2026-11-17 dec8k 10.83 vs 10.81, dec32k 11.96 vs 11.66 ms/token
+        // (no gain; kept as the default).
+        let last_row = t == 1 || !self.rec_direct() || std::env::var("BESPOKE_MOE_LASTROW").as_deref() != Ok("0");
+        if last_row {
             let (src, mut dst) = (self.route_all.slice(base + (t - 1) * nr..base + t * nr), self.route_idx.slice_mut(l * nr..(l + 1) * nr));
             s.memcpy_dtod(&src, &mut dst)?;
         }
         self.mark("moe_route")?;
+        let early = crate::gg_cpu::cpu_early() && matches!(&self.gg_cpu, Some(c) if c.layer_ok[l]);
+        if early {
+            let c = self.gg_cpu.as_ref().unwrap();
+            c.resid.store(self.resid_host.as_ptr() as usize, std::sync::atomic::Ordering::Release);
+            let k = self.gg_k.as_ref().unwrap();
+            let (ti, hi2, li2, nqi2) = (t as i32, h as i32, l as i32, nq as i32);
+            let idx = self.route_all.slice(base..base + nq);
+            let mut b = s.launch_builder(&k.cpu_doorbell);
+            b.arg(&idx).arg(&nqi2).arg(x).arg(&ti).arg(&hi2).arg(&li2).arg(&c.host_dev).arg(&c.seq);
+            unsafe { b.launch(grid(1, 256, 0))? };
+        }
         let k = self.gg_k.as_ref().unwrap();
         let mut ue = tmp::<i32>(&s, nq)?;
         let mut uq = tmp::<i32>(&s, nq * 8)?;
@@ -6766,12 +6987,13 @@ impl<'a> Engine<'a> {
                 .arg(&mut rec_u).arg(&mut rec).arg(&cpu_cap);
             unsafe { b.launch(grid(1, 128, 0))? };
         }
-        {
+        if last_row {
             let (src, mut dst) = (self.rec_all.slice(base + (t - 1) * nr..base + t * nr), self.stage_rec.slice_mut(l * nr..(l + 1) * nr));
             s.memcpy_dtod(&src, &mut dst)?;
         }
-        // CPU tier: post this layer's rows and CPU jobs now, so the host works while the GPU stages and computes.
-        if cpu_cap > 0 {
+        // CPU tier: post this layer's rows and CPU jobs now, so the host works while the GPU stages and computes (doorbell
+        // posts went out before the plan).
+        if cpu_cap > 0 && !early {
             let c = self.gg_cpu.as_ref().unwrap();
             let k = self.gg_k.as_ref().unwrap();
             let (ti, hi2) = (t as i32, h as i32);
@@ -6779,6 +7001,7 @@ impl<'a> Engine<'a> {
             b.arg(&ue).arg(&uq).arg(&un).arg(&rec_u).arg(&nqi).arg(x).arg(&ti).arg(&hi2).arg(&li).arg(&nexp).arg(&c.host_dev).arg(&c.seq);
             unsafe { b.launch(grid(1, 256, 0))? };
         }
+        lts_mark(&mut self.layer_ts, &self.k, &self.stage_ctr, &s, l, 1)?;
         // Misses copied on the copy stream (EXL3 path's overlap): phase 0 (experts not being staged) and the shared
         // expert run meanwhile on the main stream; phase 1 after the copy. BESPOKE_GQ_OVERLAP=0: copy on the main stream.
         let overlap = std::env::var("BESPOKE_GQ_OVERLAP").as_deref() != Ok("0");
@@ -6926,6 +7149,7 @@ impl<'a> Engine<'a> {
             gu(self, &mut hbuf, if overlap { 0 } else { 2 })?;
             dn(self, &hbuf, None, &mut yd, if overlap { 0 } else { 2 })?;
         }
+        lts_mark(&mut self.layer_ts, &self.k, &self.stage_ctr, &s, l, 2)?;
         if fork {
             *self.st_over.borrow_mut() = Some(ss.clone());
         }
@@ -6950,6 +7174,7 @@ impl<'a> Engine<'a> {
             let ev = ss.record_event(None)?;
             s.wait(&ev)?;
         }
+        lts_mark(&mut self.layer_ts, &self.k, &self.stage_ctr, &s, l, 3)?;
         if dma_on {
             // the pump has landed this layer's post (dma_wait spins on its counter), then the staged experts
             {
@@ -6977,6 +7202,7 @@ impl<'a> Engine<'a> {
         } else if let Some(ev) = copied {
             if let Some(g) = gu_copied.as_ref().filter(|_| fuse) {
                 s.wait(g)?;
+                lts_mark(&mut self.layer_ts, &self.k, &self.stage_ctr, &s, l, 4)?;
                 guq(self, &mut hq_f, &mut hd_f, 1)?;
                 s.wait(&ev)?;
                 dn(self, &hbuf, Some((&hq_f, &hd_f)), &mut yd, 1)?;
@@ -6990,14 +7216,17 @@ impl<'a> Engine<'a> {
                 dn(self, &hbuf, None, &mut yd, 1)?;
             }
         }
+        lts_mark(&mut self.layer_ts, &self.k, &self.stage_ctr, &s, l, 5)?;
         if cpu_cap > 0 {
             let c = self.gg_cpu.as_ref().unwrap();
             let k = self.gg_k.as_ref().unwrap();
             let hi2 = h as i32;
+            let wait_always = early as i32;
             let mut b = s.launch_builder(&k.cpu_gather);
-            b.arg(&c.host_dev).arg(&c.seq).arg(&mut yd).arg(&hi2);
+            b.arg(&c.host_dev).arg(&c.seq).arg(&mut yd).arg(&hi2).arg(&wait_always);
             unsafe { b.launch(grid(8, 256, 0))? };
         }
+        lts_mark(&mut self.layer_ts, &self.k, &self.stage_ctr, &s, l, 6)?;
         self.mark("moe_experts")?;
         let _ = ucount.device_ptr(&s);
         let mut out = tmp::<f32>(&s, t * h)?;
@@ -7008,6 +7237,7 @@ impl<'a> Engine<'a> {
             b.arg(&yd).arg(&wts).arg(&sg).arg(&d1).arg(&nri).arg(&hi).arg(&ti).arg(&mut out);
             unsafe { b.launch(cfg1(t * h, 256))? };
         }
+        lts_mark(&mut self.layer_ts, &self.k, &self.stage_ctr, &s, l, 7)?;
         if fork {
             // the branch's buffers are freed on its stream after the combine read them, then the branch rejoins
             let ev = s.record_event(None)?;

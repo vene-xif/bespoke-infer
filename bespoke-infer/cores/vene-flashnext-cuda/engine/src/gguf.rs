@@ -154,6 +154,7 @@ pub struct GgKernels {
     pub gq_uplan: CudaFunction,
     pub gq_dn_static: CudaFunction,
     pub cpu_post: CudaFunction,
+    pub cpu_doorbell: CudaFunction,
     pub cpu_gather: CudaFunction,
 }
 
@@ -253,6 +254,7 @@ impl GgKernels {
             gq_uplan: m.load_function(if std::env::var("BESPOKE_GQ_UPLAN2").as_deref() == Ok("0") { "gq_uplan" } else { "gq_uplan2" })?,
             gq_dn_static: m.load_function("gq_dn_static")?,
             cpu_post: m.load_function("gq_cpu_post")?,
+            cpu_doorbell: m.load_function("gq_cpu_doorbell")?,
             cpu_gather: m.load_function("gq_cpu_gather")?,
         };
         for t in [GgmlType::Q8_0, GgmlType::Q2_0, GgmlType::Q6_K, GgmlType::IQ2_S, GgmlType::IQ3_XXS, GgmlType::IQ4_NL, GgmlType::IQ4_XS] {

@@ -1242,6 +1242,16 @@ __device__ __forceinline__ void unpack8(uint4 v, int wtype, float* o)
 // Strata's PLE flag (verify.cpp: the window graph's one host wait): the verify graph runs the embedding and the layers
 // before the PLE layer while the host reads the rows' n-gram entries; this one-thread kernel holds the stream until the
 // host has written them and raised the mapped flag to this round's number (prm[5] of row 0).
+// BESPOKE_LAYER_TS (measurement): the GPU's global timer and a counter (the step's staging counter) into buf[2 slot ..],
+// one thread; marks inside a captured graph give per-layer spans without a profiler.
+extern "C" __global__ void ts_mark(unsigned long long* __restrict__ buf, int slot, const int* __restrict__ ctr)
+{
+    unsigned long long t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    buf[2 * slot] = t;
+    buf[2 * slot + 1] = ctr ? (unsigned long long) (unsigned) *ctr : 0ull;
+}
+
 extern "C" __global__ void ple_wait(const volatile int* __restrict__ flag, const int* __restrict__ prm)
 {
     const int want = prm[5];

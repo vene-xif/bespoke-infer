@@ -895,10 +895,28 @@ extern "C" __global__ void gq_cpu_post(const int* __restrict__ ue, const int* __
             }
         host[32] = n;
         host[31] = t;
+        host[33] = 0;   // jobs planned here (not by the worker: gq_cpu_doorbell)
         ns = n;
     }
     __syncthreads();
     if (ns == 0) { __threadfence_system(); return; }
+    float4* hx = (float4*) (host + GQC_X);
+    for (int i = threadIdx.x; i < t * h / 4; i += blockDim.x) hx[i] = ((const float4*) x)[i];
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) { const unsigned s2 = *seq + 1; *seq = s2; __threadfence_system(); host[0] = (int) s2; }
+}
+
+// BESPOKE_CPU_EARLY (Strata's doorbell_publish): right after routing — before the plan — the layer's raw routing (nq expert
+// ids at GQC_RAW) and x go to the mapped block and the sequence is bumped; the worker plans its own jobs (the first
+// cpu_cap misses in leader order: gq_uplan2's rule, from the host copy of the same residency table) and writes the job
+// table for gq_cpu_gather. The CPU starts ~13 µs earlier per layer (the plan + post kernels and their gaps).
+#define GQC_RAW 900
+extern "C" __global__ void gq_cpu_doorbell(const int* __restrict__ idx, int nq, const float* __restrict__ x, int t, int h, int l,
+                                           volatile int* host, unsigned* __restrict__ seq)
+{
+    for (int i = threadIdx.x; i < nq; i += blockDim.x) host[GQC_RAW + i] = idx[i];
+    if (threadIdx.x == 0) { host[31] = t; host[33] = 1; host[34] = l; host[35] = nq; }
     float4* hx = (float4*) (host + GQC_X);
     for (int i = threadIdx.x; i < t * h / 4; i += blockDim.x) hx[i] = ((const float4*) x)[i];
     __threadfence_system();
@@ -915,16 +933,27 @@ __device__ __forceinline__ int ld_acquire_sys(const volatile int* p)
     asm volatile("ld.acquire.sys.global.b32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
     return v;
 }
-extern "C" __global__ void gq_cpu_gather(volatile int* host, const unsigned* __restrict__ seq, float* __restrict__ yd, int h)
+extern "C" __global__ void gq_cpu_gather(volatile int* host, const unsigned* __restrict__ seq, float* __restrict__ yd, int h,
+                                         int wait_always)
 {
     __shared__ int n, meta[8 * 10];
     if (threadIdx.x == 0)
     {
-        n = ld_acquire_sys(host + 32);
-        if (n > 0)
+        if (wait_always)
         {
+            // doorbell posts: the worker writes the job count with its answer, so wait first, then read it
             const unsigned s2 = *seq;
             while ((unsigned) ld_acquire_sys(host + 16) != s2) __nanosleep(64);
+            n = ld_acquire_sys(host + 32);
+        }
+        else
+        {
+            n = ld_acquire_sys(host + 32);
+            if (n > 0)
+            {
+                const unsigned s2 = *seq;
+                while ((unsigned) ld_acquire_sys(host + 16) != s2) __nanosleep(64);
+            }
         }
     }
     __syncthreads();

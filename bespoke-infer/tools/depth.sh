@@ -3,6 +3,8 @@
 #   ENGINE=bespoke|strata  SEED= (default 11)  MODE=greedy (temperature 0, S4)  POINTS= (default 32k,64k,128k,200k)
 #   TAG= (output dir name)  W= repo checkout / worktree whose binaries and configs run (default the canonical one)
 #   CFG= Strata wrapper config (default parity/wrap/strata-ud3xxs.json) or the Bespoke shell config (default the GGUF bundle)
+#   SENV="A=1 B=2": extra environment for the Strata service (e.g. its STRATA_VERIFY_PROFILE / STRATA_DECODE_TIMING
+#   instrumentation; its stderr lands in the engine log)
 #   NSYS=node|graph + CAPTURE=pf128k,dec128k,...: the engine runs under `nsys launch` (cuda-graph-trace NSYS) and those
 #   points are captured (S5 step maps; Strata allows one capture per launch), exported to sqlite next to points.json
 # Run under the GPU lock: flock /mnt/barbara/bespoke/gpu.lock bespoke-infer/tools/depth.sh. One engine at a time.
@@ -26,7 +28,8 @@ if [ "$ENGINE" = strata ]; then
     python3 -c "import json,sys; c=json.load(open(sys.argv[1])); c['exe']=sys.argv[2]; json.dump(c,open(sys.argv[3],'w'),indent=1)" $SC $O/strata-nsys.sh $O/strata.json
     SC=$O/strata.json
   fi
-  systemd-run --user --unit=ab-prof --collect /bin/sh -c "cd /mnt/chonker/projects/strata && exec .venv/bin/python serve/server.py --engine strata --config $SC --port 8647" >/dev/null
+  SE=""; for kv in ${SENV:-}; do SE="$SE --setenv=$kv"; done
+  systemd-run --user --unit=ab-prof --collect $SE /bin/sh -c "cd /mnt/chonker/projects/strata && exec .venv/bin/python serve/server.py --engine strata --config $SC --port 8647" >/dev/null
   URL=http://127.0.0.1:8647
   for i in $(seq 240); do curl -fsS -m 4 $URL/v1/models >/dev/null 2>&1 && break; sleep 5; done
 else
