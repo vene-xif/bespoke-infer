@@ -34,13 +34,19 @@ case $FORK in
       ENG='"max-context": 262144, "kv-resident": 32768'
     fi
     cat > $O/basalt_config.json <<JSON
-{ "version": 2, "models": [{ "model": "$PACK", "kv": "int8" }], "engine": { $ENG }, "server": { "port": $PORT } }
+{ "version": 2, "models": [{ "alias": "m", "model": "$PACK", "kv": "int8" }], "engine": { $ENG }, "server": { "port": $PORT } }
 JSON
     ( cd $F/adamant && exec bin/basalt serve --config $O/basalt_config.json ) > $O/engine.log 2>&1 &
     SP=$! ;;
 esac
 URL=http://127.0.0.1:$PORT
-for i in $(seq 360); do curl -fsS -m 4 $URL/v1/models >/dev/null 2>&1 && break; sleep 5; done
+# ready = the model answers (adamant's server is up before its engine: wait for its model to be "loaded")
+for i in $(seq 360); do
+  R=$(curl -fsS -m 4 $URL/v1/models 2>/dev/null) || { sleep 5; continue; }
+  [ "$FORK" != adamant ] && break
+  echo "$R" | grep -q '"loaded"' && ! echo "$R" | grep -q '"loading"' && break
+  sleep 5
+done
 PROF_SEED=$SEED python3 $T/depth_points.py $URL $O $POINTS > $O/points.log 2>&1
 kill $SP; for i in $(seq 60); do [ -z "$(pgrep -x strata)$(pgrep -x basalt)$(pgrep -x unbiased-strata)" ] && break; sleep 2; done
 python3 - $O <<'PY'
