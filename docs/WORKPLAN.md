@@ -188,6 +188,25 @@ changed nothing (greedy 155 vs 157 drafts accepted). The drafter must be compare
       the route kernel (one launch per layer) or build it on the host as Strata does; target ≤ 0.3 ms per round.
 - [ ] A7 Expert kernels (6.80 vs 6.03 ms): Strata's MMVQ-style expert GEMV (G.7 in the archive).
 
+### A-S · Strata's whole decode MoE pipeline, ported and verified stage by stage (owner, 2026-11-17)
+
+Owner: port the pipeline as a unit (earlier single-piece ports lost because their supporting parts were missing), then
+verify each stage against Strata's own per-stage numbers (`STRATA_VERIFY_PROFILE` + `STRATA_SPEC_T_CYCLE`, ours
+`BESPOKE_LAYER_TS` at the same boundaries) before any end-to-end verdict. A stage slower than Strata's = a wrong port.
+Strata's pipeline on VENE (verify.cpp pre / post, expert_source.cpp plan; G = 1, device plan off, PCIe mode "kernel",
+pcie-frac fixed 0.35 → pcie_num 90):
+- [ ] A-S1 Split rule: misses in routing order; the last m = (nmiss · 90) >> 8 to PCIe, every other miss to the CPU (no
+      cap); a PCIe expert without a staging slot stays on the CPU.
+- [ ] A-S2 Order on the main stream: route → plan → doorbell → (shared expert forked late, own stream) → quantize x →
+      VRAM-hit experts → full-width fetch of the PCIe share (Strata's fetch_blobs: 384 × 256 threads, serial) → PCIe
+      experts → wait + copy the CPU rows → join → combine.
+- [ ] A-S3 Stamps at Strata's boundaries (router+plan+bell, shared+quant, VRAM hits, fetch, PCIe grp, waitCPU,
+      copy+combine) with a serial mode matching its profile mode; per-T comparison with its T-cycle profile.
+- Deviation (stated): the plan is computed by the same rule on the GPU (planner) and by the CPU worker from the doorbell
+  (as BESPOKE_CPU_EARLY, checked by BESPOKE_CPU_EARLY_CHECK) instead of on the host and published back (flag A: Strata
+  waits ~6 µs per layer for it). Our expert cache policy (admission of staged experts) is unchanged (cache, not
+  pipeline).
+
 ## B · Prefill → parity → +10 %
 
 Known pf32k gaps (L-158): n-gram waits, dense GEMM +620 ms, HC +200, GDN prep +170, routing +100, pass-start pool
