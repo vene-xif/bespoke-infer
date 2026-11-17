@@ -5214,6 +5214,10 @@ impl<'a> Engine<'a> {
                 Ok(())
             })();
             res.and_then(|_| {
+                // the previous verify's cache update, on the host while the GPU drafts (cuda L-183)
+                if Self::flush_late() {
+                    self.flush_cache()?;
+                }
                 // Top-32 only (pick2 mode 2): the pick is not computed, nothing to read (D.S W1.3).
                 if self.mtp_mode == 2 && Self::pick2() {
                     return Ok(vec![]);

@@ -1357,11 +1357,12 @@ impl<'a> Engine<'a> {
         let ratio = c.indexer_compress_ratio;
         let hz0 = std::time::Instant::now();
         let mut t_emb = std::time::Duration::ZERO;
-        // Strata's PLE flag (BESPOKE_PLE_FLAG=1, opt-in until gated): with graphs, the n-gram rows are read after the launch while the
+        // Strata's PLE flag (default since cuda L-183: bit-identical, in-run ~1 %; BESPOKE_PLE_FLAG=0 / feature noplef: off): with graphs, the n-gram rows are read after the launch while the
         // graph runs the layers before the PLE layer (ple_wait holds it there); otherwise first, as before.
         let graphs_pre = self.prof.is_none() && std::env::var("BESPOKE_GRAPH").as_deref() != Ok("0")
             && (p0 + 1 <= c.indexer_budget) == (p0 + t <= c.indexer_budget);
-        let defer = graphs_pre && !c.ple_layer_ids.is_empty() && std::env::var("BESPOKE_PLE_FLAG").as_deref() == Ok("1");
+        let defer = graphs_pre && !c.ple_layer_ids.is_empty()
+            && std::env::var("BESPOKE_PLE_FLAG").as_deref() != Ok("0") && !bespoke_cpu::ab_feature("noplef");
         self.ple_defer = defer;
         if defer {
             self.ple_ctr = self.ple_ctr.wrapping_add(1);
@@ -1572,10 +1573,10 @@ impl<'a> Engine<'a> {
             self.gdn_pending = None;
             self.pos = p0 + keep;
             self.spec_last = (p0, keep);
-            return self.flush_cache();
+            return self.flush_or_defer();
         }
         if keep == t {
-            return self.flush_cache();
+            return self.flush_or_defer();
         }
         // The restore + replay has no position-dependent arguments: one graph per (rows, kept rows) removes ~150 eager
         // launches and copies per rejected round from the host's clock (L-112). Same kernels in the same order.
@@ -1600,6 +1601,22 @@ impl<'a> Engine<'a> {
         self.pos = p0 + keep;
         self.spec_last = (p0, keep);
         // The deferred cache update runs on the host while the GPU executes the rollback.
+        self.flush_or_defer()
+    }
+
+    /// cuda L-183: a verify's deferred cache update (cache_apply: Strata's adaptation decisions, copies queued) left
+    /// pending at accept and run while the GPU computes the next round's first draft (mtp_run), off the round's host
+    /// path; every other entry (step, prefill, the next verify) still flushes first. Nothing the draft reads changes:
+    /// the cache's tables land at the next window start. BESPOKE_FLUSH_LATE=0 / feature flushearly: flush at accept.
+    pub(crate) fn flush_late() -> bool {
+        static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *V.get_or_init(|| std::env::var("BESPOKE_FLUSH_LATE").as_deref() != Ok("0")) && !bespoke_cpu::ab_feature("flushearly")
+    }
+
+    fn flush_or_defer(&mut self) -> Result<()> {
+        if Self::flush_late() && self.has_mtp() {
+            return Ok(());
+        }
         self.flush_cache()
     }
 

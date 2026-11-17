@@ -2761,3 +2761,11 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
 - Strata's draft rule (`specstrata`) in-run: worse (more drafts, lower acceptance): 8k 11.47 vs 11.62, 32k 12.02 vs
   12.61 ms/token. Stage stamps, greedy fixed T (stamped): T2 / T3 / T4 17.9 / 22.2 / 27.3 vs Strata 19.4 / 22.6 / 27.3 ms;
   MoE 15.2 vs 15.6, hc 3.7 vs 4.9, GDN projections +0.64, QSA attention core +0.32, PLE ~+0.5 at T4.
+- (L-183, cont.) The greedy draft path now prefetches each coming verify row's n-gram rows while the GPU drafts (as the
+  sampled path's draft_topk did): at 32k the verify's n-gram reads 0.78-0.85 → 0.08-0.17 ms, host launch 1.0 → 0.3 ms,
+  the PLE stage's wait 0.80 → 0.55 ms per window. Strata's PLE flag (n-gram rows read after the launch) is now the
+  default (bit-identical; in-run ~1 %; BESPOKE_PLE_FLAG=0 off). The deferred cache update runs while the GPU computes the
+  next round's first draft instead of in accept (bit-identical; accept 0.37 → ~0.2 ms; BESPOKE_FLUSH_LATE=0 off).
+- 32k fixed-width windows (greedy, stamped both): ours 21.2 / 23.1 / 29.5 / 34.6 vs Strata 17.3 / 22.0 / 25.4 / 29.9 ms
+  before these; Strata's stamped GPU span 15.2 / 19.6 / 22.9 / 27.4 (outside it ~2.1-2.5 ms per window). Drafting at
+  parity (Strata 2.30 ms per fixed-width round at 32k, the same 32,768-cell draft window).

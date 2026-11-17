@@ -1393,6 +1393,18 @@ impl bespoke_serve::CheckpointBlob for EngineBlob {
     }
 }
 
+impl GpuBackend<'_> {
+    /// The n-gram rows a verify row `tok` (appended after the pending rows) will read, prefetched into the hot set.
+    fn prefetch_row(&mut self, tok: u32) {
+        self.pending.push(tok);
+        let n = self.toks.len();
+        self.toks.extend_from_slice(&self.pending);
+        let ids = bespoke_model::flashnext::ngram_rows_at(&self.eng.cfg, &self.eng.ngram, &self.toks, self.toks.len() - 1);
+        self.toks.truncate(n);
+        self.eng.ngram.prefetch(ids);
+    }
+}
+
 impl bespoke_serve::Backend for GpuBackend<'_> {
     fn reset(&mut self) -> Result<()> {
         self.toks.clear();
@@ -1436,7 +1448,11 @@ impl bespoke_serve::Backend for GpuBackend<'_> {
         let mut out = vec![];
         let mut prev = last;
         let strata = bespoke_serve::server::spec_strata();
+        self.pending.clear();
         for i in 0..k {
+            // cuda L-183: the coming verify's row i is `prev`: read its n-gram rows ahead while the GPU drafts (as
+            // draft_topk does on the sampled path; the greedy path read them all after the drafts, on the verify's path)
+            self.prefetch_row(prev);
             let (t, p) = self.eng.mtp_draft(prev, i)?;
             if strata {
                 // Strata's MtpDrafter::draft: every draft is proposed; the next is drafted only while this one has p >= min-p
@@ -1452,6 +1468,9 @@ impl bespoke_serve::Backend for GpuBackend<'_> {
             }
             out.push(t);
             prev = t;
+        }
+        if let Some(&d) = out.last() {
+            self.prefetch_row(d);
         }
         Ok(out)
     }
