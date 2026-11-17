@@ -251,6 +251,12 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
                 break;
             }
             let ts = std::time::Instant::now();
+            // BESPOKE_AB: the arm for this round's drafts and verify
+            if let Some(p) = ab_period {
+                let arm = ((rounds / p) % 2) as u8;
+                bespoke_cpu::AB_ARM.store(arm, std::sync::atomic::Ordering::Relaxed);
+                dt.cur_arm = arm as usize;
+            }
             let (lk, lm) = if lookup_on { (sfx.propose(lmax), sfx.last_match()) } else { (vec![], 0) };
             if !lk.is_empty() {
                 lk_props += 1;
@@ -345,11 +351,6 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
                 // A dormant lazy grammar (tool_choice auto) masks nothing, unless a draft enters it this round.
                 let use_c = cands_ok
                     && cons.as_ref().is_none_or(|c| !c.active() && !drafts.iter().any(|&d| c.enters_on(d)));
-                if let Some(p) = ab_period {
-                    let arm = ((rounds / p) % 2) as u8;
-                    bespoke_cpu::AB_ARM.store(arm, std::sync::atomic::Ordering::Relaxed);
-                    dt.cur_arm = arm as usize;
-                }
                 let tv0 = std::time::Instant::now();
                 let (mut ls, cs) = match if use_c { backend.verify_cands(&rows)? } else { None } {
                     Some(c) => (vec![vec![]; rows.len()], Some(c)),
@@ -1051,6 +1052,9 @@ struct DecTiming {
     /// BESPOKE_AB: per arm, per window rows T, window seconds (medians per arm)
     ab: [[Vec<f64>; 9]; 2],
     cur_arm: usize,
+    /// BESPOKE_AB per arm: [windows, rows, kept tokens, seconds]
+    ab_sum: [[f64; 4]; 2],
+    cur_rows: usize,
 }
 
 impl DecTiming {
@@ -1060,6 +1064,7 @@ impl DecTiming {
         self.s[0] += v[0];
         self.s[1] += v[1];
         self.cur_t = rows.min(8);
+        self.cur_rows = rows;
         let b = &mut self.by_t[self.cur_t];
         b[0] += 1.0;
         b[1] += v[0];
@@ -1076,6 +1081,11 @@ impl DecTiming {
         b[4] += kept as f64;
         self.samples[self.cur_t].push((total, self.cur_v));
         self.ab[self.cur_arm][self.cur_t].push(total);
+        let a = &mut self.ab_sum[self.cur_arm];
+        a[0] += 1.0;
+        a[1] += self.cur_rows as f64;
+        a[2] += kept as f64;
+        a[3] += total;
     }
 }
 
@@ -1126,6 +1136,13 @@ impl Drop for DecTiming {
             let tot = |k: usize| -> (f64, usize) { let v: Vec<f64> = self.ab[k].iter().flatten().copied().collect(); (v.iter().sum::<f64>(), v.len()) };
             let (a, b) = (tot(0), tot(1));
             eprintln!("[decode timing] A/B window medians (ms):{ab} mean window arm0 {:.2} arm1 {:.2}", a.0 * 1e3 / a.1.max(1) as f64, b.0 * 1e3 / b.1.max(1) as f64);
+            let arm = |k: usize| -> String {
+                let x = &self.ab_sum[k];
+                let w = x[0].max(1.0);
+                format!("arm{k}: {} windows, {:.2} tokens / window, {:.2} drafts / window, accept {:.3}, {:.2} ms / window, {:.3} ms / token",
+                        x[0], x[2] / w, (x[1] - x[0]) / w, (x[2] - x[0]) / (x[1] - x[0]).max(1.0), x[3] * 1e3 / w, x[3] * 1e3 / x[2].max(1.0))
+            };
+            eprintln!("[decode timing] A/B per arm: {} | {}", arm(0), arm(1));
         }
     }
 }

@@ -2624,3 +2624,13 @@ over separate runs carry ±1 ms per round, so 1-5 % effects were unresolvable.
 - Open lead: at 32k our greedy acceptance 0.73-0.76 vs Strata 0.82; a decode after a cached prefix ran 2.33-2.39
   tokens / round vs 2.60-2.61 cold (two pairs; texts differ after ~280 chars, so not yet a matched comparison).
   tools/depth_points.py: SKIP_PF=1 (cold decD), each decD's text saved as decD.txt.
+
+## L-177 · Strata's drafter attention: dense over a 32,768-cell window (BESPOKE_MTP_DENSE, default 32768; 0 = sparse)
+- Strata's MtpDrafter (core/mtp.hpp) attends DENSE over every cell the draft layer has seen (window 32768); ours ran
+  the main layers' indexer selection (~2k cells past the budget). Now the MTP layer's attention takes the window's
+  cells as an explicit selection (seq_sel from the device-side position; capturable), resolved like any selection.
+- In-run A/B (sampled, 2,048 tokens; the arm now switches at the top of a round so drafts and verify share it; MTP
+  graphs per arm; per-arm acceptance in the report): dec8k accept 0.730 → 0.792, 2.12 → 1.98 drafts / window,
+  11.75 → 11.33 ms/token (−3.6 %); dec32k accept 0.723 → 0.747, 12.18 → 12.12 ms/token (−0.4 %; the window then
+  pages KV from RAM: 948 MB, 10.9k evictions per 2,048 tokens).
+- Greedy decoding has no decode-timing report (only the sampled path keeps DecTiming): A/Bs run sampled.

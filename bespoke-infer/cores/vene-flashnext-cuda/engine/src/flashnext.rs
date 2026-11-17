@@ -1530,6 +1530,7 @@ pub(crate) struct Kernels {
     attn_prep_r: CudaFunction,
     // KV streaming (Phase K)
     pub(crate) kv_resolve: CudaFunction,
+    seq_sel: CudaFunction,
     pub(crate) kv_copy: CudaFunction,
     pub(crate) emb_gather: CudaFunction,
     pub(crate) hc_down_inj_v3: CudaFunction,
@@ -2074,7 +2075,8 @@ pub struct Engine<'a> {
     graphs: [Option<cudarc::driver::CudaGraph>; 2],
     /// MTP draft graphs per (attention bucket, pick mode): mode 0 both picks (old kernels), 1 argmax only, 2 top-32 only
     /// (BESPOKE_PICK2=1: two-phase pick kernels, only the one the caller reads).
-    graphs_mtp: [Option<cudarc::driver::CudaGraph>; 6],
+    /// [bucket + 6 · in-run A/B arm]
+    graphs_mtp: [Option<cudarc::driver::CudaGraph>; 12],
     pub(crate) mtp_mode: usize,
     /// Sampling candidates instead of full logits (BESPOKE_CANDS, N.3): step / step_multi2 put each row's top-32
     /// (id, logit) here and return empty logit rows.
@@ -2152,6 +2154,17 @@ fn route_warp_on(n: i32, k: i32) -> bool {
     let on = *V.get_or_init(|| std::env::var("BESPOKE_ROUTE").is_err());
     let ab = std::env::var("BESPOKE_AB_FEATURE").is_ok_and(|v| v.split(',').any(|x| x == "routewarp"));
     n == 512 && k <= 16 && on && (!ab || bespoke_cpu::ab_feature("routewarp"))
+}
+
+/// The MTP draft layer's attention (BESPOKE_MTP_DENSE, default 32768; 0: the main layers' sparse selection): dense over
+/// the last N cells it has seen, as Strata's drafter (core/mtp.hpp, window 32768). Drafts only; verify decides tokens.
+fn mtp_dense_window() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    // BESPOKE_AB_FEATURE=mtpsparse: arm 1 drafts with the sparse selection
+    if bespoke_cpu::ab_feature("mtpsparse") {
+        return 0;
+    }
+    *V.get_or_init(|| std::env::var("BESPOKE_MTP_DENSE").ok().and_then(|v| v.parse().ok()).unwrap_or(32768))
 }
 
 fn grid(blocks: usize, threads: u32, smem: u32) -> LaunchConfig {
@@ -3041,6 +3054,7 @@ impl<'a> Engine<'a> {
             qsa_score: f("qsa_score")?,
             attn_prep_r: f("attn_prep_r")?,
             kv_resolve: f("kv_resolve")?,
+            seq_sel: f("seq_sel")?,
             kv_copy: f("kv_copy")?,
             emb_gather: f("emb_gather")?,
             hc_down_inj_v3: f("hc_down_inj_v3")?,
@@ -5098,9 +5112,10 @@ impl<'a> Engine<'a> {
         // with the token's embedding row (copied in by the body, so the body can be graph-captured).
         let ratio = c.indexer_compress_ratio;
         let n_vis = p + 1;
-        let dense = n_vis <= c.indexer_budget;
+        let mw = mtp_dense_window();
+        let dense = mw == 0 && n_vis <= c.indexer_budget;
         let nb = n_vis / ratio;
-        let n_sel = if dense { n_vis } else { c.indexer_budget + (n_vis - nb * ratio) };
+        let n_sel = if mw > 0 { n_vis.min(mw) } else if dense { n_vis } else { c.indexer_budget + (n_vis - nb * ratio) };
         let prm = [p as i32, n_vis as i32, n_sel as i32, nb as i32, n_sel.div_ceil(64) as i32, 0, 0, next_token as i32];
         let emb = if self.emb_tab == 0 { self.ck.row_f32(&format!("{P}.embed_tokens.weight"), next_token as usize)? } else { vec![0f32; h] };
         unsafe {
@@ -5111,7 +5126,7 @@ impl<'a> Engine<'a> {
         self.pos = p;
         let graphs_on = greedy_only && self.prof.is_none() && std::env::var("BESPOKE_GRAPH").as_deref() != Ok("0");
         let r = if graphs_on {
-            let bucket = (!dense) as usize + 2 * self.mtp_mode;
+            let bucket = (!dense) as usize + 2 * self.mtp_mode + 6 * bespoke_cpu::ab_arm() as usize;
             let res = (|| -> Result<()> {
                 if self.graphs_mtp[bucket].is_none() {
                     if vram_log_on() {
@@ -5687,10 +5702,17 @@ impl<'a> Engine<'a> {
         }
         self.mark_ev("a_prep_index")?;
         let n_vis = pos + 1;
-        let dense = n_vis <= c.indexer_budget;
-        let max_sel = c.indexer_budget + ratio;
+        // the MTP draft layer: Strata's dense window (mtp_dense_window), the cells as an explicit selection
+        let mw = if l == c.num_hidden_layers { mtp_dense_window() } else { 0 };
+        let dense = mw == 0 && n_vis <= c.indexer_budget;
+        let max_sel = if mw > 0 { mw } else { c.indexer_budget + ratio };
         let mut sel = tmp::<i32>(&self.gpu.stream, max_sel)?;
-        if !dense {
+        if mw > 0 {
+            let mwi = mw as i32;
+            let mut b = s.launch_builder(&self.k.seq_sel);
+            b.arg(&mut sel).arg(&prm).arg(&mwi);
+            unsafe { b.launch(grid(mw.div_ceil(256).min(128), 256, 0))? };
+        } else if !dense {
             // Grids sized for the whole context; kernels read the live counts from the params buffer.
             let nb_max = self.kv_cap / ratio;
             let mut scores = tmp::<f32>(&self.gpu.stream, nb_max.max(1))?;

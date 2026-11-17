@@ -1252,6 +1252,14 @@ extern "C" __global__ void ts_mark(unsigned long long* __restrict__ buf, int slo
     buf[2 * slot + 1] = ctr ? (unsigned long long) (unsigned) *ctr : 0ull;
 }
 
+// Strata's MTP drafter attention (core/mtp.hpp: dense over every cell the draft layer has seen, a window of w cells):
+// the window's cells as an explicit selection, sel[i] = start + i for the last min(n_vis, w) positions (n_vis = prm[1]).
+extern "C" __global__ void seq_sel(int* __restrict__ sel, const int* __restrict__ prm, int w)
+{
+    const int n = prm[1], s0 = n > w ? n - w : 0;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n - s0; i += gridDim.x * blockDim.x) sel[i] = s0 + i;
+}
+
 extern "C" __global__ void ple_wait(const volatile int* __restrict__ flag, const int* __restrict__ prm)
 {
     const int want = prm[5];
