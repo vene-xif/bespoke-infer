@@ -11,11 +11,13 @@ Model fixed: unsloth UD-IQ3_XXS GGUF in the VENE core, bundle `configs/shell-ven
 CPU expert tier, MTP, lossless n-gram table on disk + 500 MiB hot set). Goal: parity with Strata on the same quant, then
 +10 %, on decode, prefill, and both at depth (32k / 64k / 128k / 200k).
 
-2026-11-17: WORKPLAN A-S (owner: port Strata's whole decode MoE pipeline, verify stage by stage). Pipeline, decode cache
-policy and sized slots ported (opt-in, cuda L-172..L-174); fixed-width windows now within 13-34 % of Strata per width
-(was more), served level with our default. Open: Strata's sm_86 default switches outside the MoE (A-S6: SIDE_MIXER,
-ATTN_DAILY, GR_UP75, QSA_ROWS — the ~6 ms per T5 window outside the MoE), the MoE stage gaps (A-S7), greedy
-comparisons (A-S8).
+2026-11-17: WORKPLAN A-S (owner: port Strata's whole decode MoE pipeline, verify stage by stage; then "reach parity").
+Ported and measured (cuda L-172..L-178): Strata's MoE pipeline, decode cache policy, sized slots, 4-row expert
+chunks, its router layout, its dense drafter attention; an in-run A/B harness (BESPOKE_AB) because VENE drifts 5-10 %
+between runs. Sampled served now dec8k 11.6-11.9 / dec32k 12.2-12.6 ms/token vs Strata 10.48 / 10.53 (was 12.2 /
+12.2). Gap = per-row verify cost (T1 near level; ~4.9 vs ~3.7 ms per extra row) and drafter calibration (our drafter
+proposes more, lower-accepted drafts). Next: A-S7 per-row costs (Strata's unprofiled overlaps), drafter quality
+(A1 / draft head precision).
 
 ## Numbers (matched scripts, same quant, 2026-11-16)
 

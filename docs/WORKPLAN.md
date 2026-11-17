@@ -220,6 +220,15 @@ pcie-frac fixed 0.35 → pcie_num 90):
       widths yet: T5 53 / T1 34 / T2 26 windows), both engines back to back (VENE drifts ~10 % within hours); MTP experts'
       storage (Strata Q2_0, 675 MiB; ours 512 slots).
 - Served (×2): the full port is level with our default per round (dec8k 25.1 / 26.9 vs 24.9 / 25.8 ms); opt-in.
+- Since (L-175..L-178): in-run A/B harness (BESPOKE_AB, per-arm graphs, per-arm acceptance); adopted 4-row expert
+  chunks (T5 −2.5 / −5.8 %), route_warp (bit-identical), dense drafter window (8k −3.6 % ms/token); measured neutral
+  or worse: 6th pool participant, one-thread CPU wait, PCIe share 0 / 0.6, QSA indexer branch, Strata's draft rule,
+  full draft head.
+- [ ] A-S9 Per-row verify cost: Strata ~3.7 ms per extra row (its fixed-width bench, verify only), ours ~4.9. Stamped
+      vs its profile per row: 5.0 vs 4.6 — the rest is what its unprofiled mode overlaps (side mixer, shared stream).
+- [ ] A-S10 Drafter calibration: ours passes the 0.70 gate more often at lower acceptance than Strata's (same rule);
+      check the MTP weights / format against Strata-data/mtp/rt (tools/mtp_rt.py) and the draft head's precision
+      (int4 vs its Q6_K / Q8_0) with ≥ 4,096-token in-run A/Bs.
 
 ## B · Prefill → parity → +10 %
 
