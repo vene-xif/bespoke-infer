@@ -46,7 +46,7 @@ with `cargo build --release -p vene-flashnext-cuda` (plain builds skip the CUDA 
       SD1 [x] (L-192: neutral in-run, ours stays) CPU / PCIe miss split;
       SD2 drafts (spin-wait on mapped results, propose the last computed draft on the sampled path, q8_0 drafter, MTP KV
       in the round graph; est. 0.8-1.2 ms per window); SD3 prefill dense GEMMs (f16 producers, hgemm per shape; est.
-      0.55-0.85 s at pf32k); SD4 int8 KV window in VRAM + raw copies (est. 0.1-0.2 ms per window, ~400 MiB VRAM);
+      0.55-0.85 s at pf32k); SD4 [x] (L-194) int8 KV window in VRAM + raw copies (est. 0.1-0.2 ms per window, ~400 MiB VRAM);
       SD5 prefill MoE combine once per layer (est. 0.29 s); SD6 HC projections + GDN norm fusion (est. ~0.6 s); SD7 first-pass
       n-gram gather (re-assess after SD0); SD8 QSA block scores.
 - [x] P0a (cuda L-186: 69.0 GB, 0.025 % spill, gates passed; pk12 kept until P0b re-sources the hot set) **n-gram table in Huffman pages, 4 KiB-aligned** (was L1; owner 2026-11-18: before the reader, so the

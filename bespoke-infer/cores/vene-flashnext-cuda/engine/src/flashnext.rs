@@ -1558,6 +1558,7 @@ pub(crate) struct Kernels {
     pub(crate) kv_deq_rows: CudaFunction,
     pub(crate) kv_reset: CudaFunction,
     pub(crate) kv_publish: CudaFunction,
+    pub(crate) kv_publish_rec: CudaFunction,
     qsa_score_r: CudaFunction,
     qsa_index2_r: CudaFunction,
     ab_spin: CudaFunction,
@@ -1790,6 +1791,23 @@ pub(crate) fn kv_q8() -> bool {
     *V.get_or_init(|| std::env::var("BESPOKE_KV_Q8").as_deref() != Ok("0"))
 }
 
+/// SD4 (cuda L-194): a streamed layer's VRAM page pool holds the q8 records instead of fp16 x' (default with the q8 KV;
+/// BESPOKE_KV_VRAM_Q8=0: fp16 pages): ~52 % of the bytes (+185 expert slots), attention reads the same values.
+pub(crate) fn kv_vram8() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| kv_q8() && std::env::var("BESPOKE_KV_VRAM_Q8").as_deref() != Ok("0"))
+}
+
+/// Write g_kvv8 (the page pool's format) into the decode module.
+pub(crate) fn kvv8_set(m: &Arc<cudarc::driver::CudaModule>, s: &Arc<cudarc::driver::CudaStream>, on: bool) -> Result<()> {
+    let b = (on as i32).to_le_bytes();
+    let mut g = m.get_global("g_kvv8", s)?;
+    ensure!(g.len() == 4, "g_kvv8 is {} bytes", g.len());
+    s.memcpy_htod(&b, &mut g)?;
+    s.synchronize()?;
+    Ok(())
+}
+
 /// Bytes of one cell's q8 record of K (= V): nkv * hd codes + nkv * hd / 64 fp16 scales.
 pub(crate) fn kvq_rec(cfg: &Config) -> usize {
     let kvp = cfg.num_key_value_heads * cfg.head_dim;
@@ -1944,6 +1962,10 @@ pub struct Engine<'a> {
     /// G.S3 P1: this layer's GGUF dense weights dequantized to f16 once for all of a prefill pass's micro-batches
     /// (cleared at each layer of the pass; bytes held in .1).
     pub(crate) pf_wcache: std::cell::RefCell<(HashMap<String, CudaSlice<u16>>, usize)>,
+    /// SD3a: within one prefill micro-batch, f16 / bf16 copies of f32 activations their producer wrote:
+    /// (f32 buffer address, its length, bf16?, the copy). Off outside the micro-batch loop (`pf_x16_on`).
+    pub(crate) pf_x16: std::cell::RefCell<Vec<(u64, usize, bool, CudaSlice<u16>)>>,
+    pub(crate) pf_x16_on: std::cell::Cell<bool>,
     pub(crate) gpu: &'a Gpu,
     /// Copy stream for staging misses (overlaps the main stream's compute of ready experts).
     pub(crate) copy: Arc<cudarc::driver::CudaStream>,
@@ -3115,6 +3137,7 @@ impl<'a> Engine<'a> {
             kv_deq_rows: f("kv_deq_rows")?,
             kv_reset: f("kv_reset")?,
             kv_publish: f("kv_publish")?,
+            kv_publish_rec: f("kv_publish_rec")?,
             qsa_score_r: f("qsa_score_r")?,
             qsa_index2_r: f("qsa_index2_r")?,
             ab_spin: f("ab_spin")?,
@@ -3318,6 +3341,11 @@ impl<'a> Engine<'a> {
         let kv_res: usize = std::env::var("BESPOKE_KV_RESIDENT").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
         let kv_stream = kv_res > 0 && max_ctx > kv_res;
         let kvp = cfg.num_key_value_heads * cfg.head_dim;
+        let vram8 = kv_stream && kv_vram8();
+        kvv8_set(&module, &gpu.stream, vram8)?;
+        if vram8 {
+            eprintln!("[kv] VRAM page pools hold q8 records ({} B per cell instead of {})", kvq_rec(&cfg), kvp * 2);
+        }
         let (kv_slots, kv_cells) = if kv_stream {
             ensure!(ratio == KVP, "KV streaming pages are {KVP} cells; indexer_compress_ratio is {ratio}");
             ensure!(max_ctx < 1 << 24, "KV streaming needs a finite max context");
@@ -3338,7 +3366,7 @@ impl<'a> Engine<'a> {
             } else {
                 kv_slots
             };
-            let kv = if kv_stream { kv_slots * KVP * kvp } else { max_ctx * kvp };
+            let kv = if vram8 { (kv_slots * KVP * kvq_rec(&cfg)).div_ceil(2) } else if kv_stream { kv_slots * KVP * kvp } else { max_ctx * kvp };
             let kvs = if attn && kv_stream {
                 let n_blocks = kv_cells / KVP;
                 let map = s.alloc_zeros::<i32>(KV_CTL + n_blocks + 5 * kv_slots)?;
@@ -3694,6 +3722,8 @@ impl<'a> Engine<'a> {
             pf_want: None,
             pf_off: 0,
             pf_wcache: std::cell::RefCell::new((HashMap::new(), 0)),
+            pf_x16: std::cell::RefCell::new(Vec::new()),
+            pf_x16_on: std::cell::Cell::new(false),
             gpu,
             // BESPOKE_COPY_PRIORITY=1 (G.S): the staging-copy stream at the highest priority, so its blocks start as soon as
             // it is launched instead of queueing behind the main stream's kernels (phase 1 waits for it).
@@ -5821,7 +5851,19 @@ impl<'a> Engine<'a> {
             }
         }
         let (b0, b1) = (p0 / KVP, (p0 + t).div_ceil(KVP));
-        {
+        if self.kv_vram8_on() {
+            // SD4: the pool pages get the pass's records (same codes / scales the host copy gets)
+            ensure!(rkb != 0 && rec % 16 == 0, "q8-record KV pages need the prefill's record buffers");
+            let f: i64 = match self.kv_pf.as_ref() {
+                Some((_, _, _, f, _, _, _)) => *f as i64,
+                None => 0,
+            };
+            let (b0i, reci) = (b0 as i32, rec as i32);
+            let (hk0, hv0) = { let kv = self.layers[l].kvs.as_ref().unwrap(); (kv.dev_k, kv.dev_v) };
+            let mut b = s.launch_builder(&self.k.kv_publish_rec);
+            b.arg(&map).arg(&nb).arg(&rkb).arg(&rvb).arg(&hk0).arg(&hv0).arg(&f).arg(&sk).arg(&sv).arg(&b0i).arg(&reci);
+            unsafe { b.launch(grid(b1 - b0, 128, 0))? };
+        } else {
             let (b0i, blk) = (b0 as i32, (KVP * kvp) as i32);
             let mut b = s.launch_builder(&self.k.kv_publish);
             b.arg(&map).arg(&nb).arg(&stk).arg(&stv).arg(&sk).arg(&sv).arg(&b0i).arg(&blk);
@@ -6021,7 +6063,7 @@ impl<'a> Engine<'a> {
         // KV streaming (Phase K): the selected pages made resident, the selection remapped to slot rows.
         let sel_phys = self.kv_resolve(l, if dense { None } else { Some(&sel) }, prm, 1, max_sel)?;
         // BESPOKE_ATTN_V2=1 (N.3d): 32-key chunks and one butterfly reduction for all heads (attn_partial_gqa2).
-        let v2 = std::env::var("BESPOKE_ATTN_V2").as_deref() == Ok("1") && hd == 256 && nh / nkv <= 12;
+        let v2 = std::env::var("BESPOKE_ATTN_V2").as_deref() == Ok("1") && hd == 256 && nh / nkv <= 12 && !self.kv_vram8_on();
         let chunk = if v2 { 32 } else { 64 };
         let nch_max = max_sel.div_ceil(chunk);
         let mut pm = tmp::<f32>(&self.gpu.stream, nh * nch_max)?;
@@ -6034,7 +6076,9 @@ impl<'a> Engine<'a> {
             let gqa = std::env::var("BESPOKE_ATTN_GQA").as_deref() != Ok("0") && hd == 256 && nh / nkv <= 12;
             let st = &self.layers[l];
             // BESPOKE_ATTN_V3=1 (L-091): Strata's chunk-kernel method, same layout as attn_partial_gqa.
-            let v3 = gqa && !v2 && Self::attn_v3();
+            // SD4: only attn_partial_gqa3 reads q8-record pages
+            let v3 = gqa && !v2 && (Self::attn_v3() || self.kv_vram8_on());
+            ensure!(!self.kv_vram8_on() || v3, "q8-record KV pages need attn_partial_gqa3 (hd 256, G <= 12)");
             let mut b = s.launch_builder(if v2 {
                 &self.k.attn_partial_gqa2
             } else if v3 {
@@ -6221,7 +6265,7 @@ impl<'a> Engine<'a> {
         let null: u64 = 0;
         {
             let st = &self.layers[l];
-            let mut b = s.launch_builder(if Self::attn_v3() { &self.k.attn_partial_gqa3_r } else { &self.k.attn_partial_gqa_r });
+            let mut b = s.launch_builder(if Self::attn_v3() || self.kv_vram8_on() { &self.k.attn_partial_gqa3_r } else { &self.k.attn_partial_gqa_r });
             b.arg(&q).arg(st.kcache.as_ref().unwrap()).arg(st.vcache.as_ref().unwrap());
             if let Some(sp) = sel_phys.as_ref() {
                 b.arg(sp);
@@ -6248,6 +6292,11 @@ impl<'a> Engine<'a> {
     /// The layer's routing record (cache bookkeeping) gets the last row.
     /// Multi-row MoE with expert dedup: each distinct expert of the layer (and the shared one) is read once and applied
     /// to all `t` rows. Bit-identical per row to `moe_multi` / sequential steps. BESPOKE_MOE_DEDUP=0 off.
+    /// SD4: this engine's streamed pools hold q8 records.
+    pub(crate) fn kv_vram8_on(&self) -> bool {
+        kv_vram8() && self.layers.iter().any(|st| st.kvs.is_some())
+    }
+
     fn attn_v3() -> bool {
         static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         // default on since cuda L-157 (deep32k greedy +2-3 %, identical tokens); BESPOKE_ATTN_V3=0: attn_partial_gqa

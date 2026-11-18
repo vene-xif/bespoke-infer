@@ -394,17 +394,25 @@ impl<'a> Engine<'a> {
         let rows: usize = std::env::var("BESPOKE_PF_HG4_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(4096);
         let tc = hg_tc(t).min(rows.max(128));
         let p: i32 = std::env::var("BESPOKE_PF_HG4_P").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
-        let mut x16 = tmp::<u16>(&s, tc * k)?;
+        // SD3a: the producer's f16 / bf16 copy of x when it wrote one (same rounding), else a conversion per chunk
+        let pre: Option<u64> = if !self.pf_x16_on.get() { None } else {
+            let xp = x.device_ptr(&s).0;
+            self.pf_x16.borrow().iter().find(|e| e.0 == xp && e.1 == t * k && e.2 == bf).map(|e| e.3.device_ptr(&s).0)
+        };
+        let mut x16 = tmp::<u16>(&s, if pre.is_some() { 1 } else { tc * k })?;
         let mut t0 = 0;
         while t0 < t {
             let m = tc.min(t - t0);
-            {
+            let x16p: u64 = if let Some(base) = pre {
+                base + (t0 * k * 2) as u64
+            } else {
                 let xs = x.slice(t0 * k..(t0 + m) * k);
                 let n = (m * k) as i64;
                 let mut b = s.launch_builder(if bf { &gk.to_bf16 } else { &gk.to_f16 });
                 b.arg(&xs).arg(&n).arg(&mut x16);
                 unsafe { b.launch(LaunchConfig { grid_dim: ((m * k).div_ceil(256) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })? };
-            }
+                x16.device_ptr(&s).0
+            };
             // hg7 (cuda L-164): 128x256x4. BESPOKE_PF_HG7=rule: 128x128x3 (two blocks per SM) unless long K or short M — wins
             // in isolation on wide-N shapes, not resolvable served; =0: gg_hgemm4. All three give the same outputs.
             let hg7v = std::env::var("BESPOKE_PF_HG7").unwrap_or_default();
@@ -425,7 +433,7 @@ impl<'a> Engine<'a> {
                 _ => (&gk.hg7_128, 128, 49152),
             };
             let mut b = s.launch_builder(f);
-            b.arg(&x16).arg(&sg).arg(&mi).arg(&ki).arg(&tiles).arg(&p);
+            b.arg(&x16p).arg(&sg).arg(&mi).arg(&ki).arg(&tiles).arg(&p);
             unsafe { b.launch(LaunchConfig { grid_dim: ((m.div_ceil(128) * tiles as usize) as u32, 1, 1), block_dim: (threads, 1, 1), shared_mem_bytes: smem })? };
             t0 += m;
         }
@@ -819,9 +827,21 @@ impl<'a> Engine<'a> {
         let mut mixed = tmp::<f32>(&s, t * h)?;
         {
             let (hi, ti, ini) = (h as i32, t as i32, win as i32);
+            // SD3a: the projections' f16 / bf16 copies written here (inside a prefill micro-batch; BESPOKE_PF_X16=0: off)
+            let x16 = self.pf_x16_on.get() && std::env::var("BESPOKE_PF_X16").as_deref() != Ok("0");
+            let (mh, mb) = if x16 { (Some(tmp::<u16>(&s, t * h)?), Some(tmp::<u16>(&s, t * h)?)) } else { (None, None) };
+            let null: u64 = 0;
+            let (mhp, mbp) = (mh.as_ref().map_or(null, |b| b.device_ptr(&s).0), mb.as_ref().map_or(null, |b| b.device_ptr(&s).0));
             let mut b = s.launch_builder(&gk.hc_upmix2r);
-            b.arg(&wup.data).arg(&down).arg(&*hs).arg(&rs).arg(&wn.data).arg(&wn.wtype).arg(&mut mixed).arg(&ti).arg(&hi).arg(&ini);
+            b.arg(&wup.data).arg(&down).arg(&*hs).arg(&rs).arg(&wn.data).arg(&wn.wtype).arg(&mut mixed).arg(&ti).arg(&hi).arg(&ini)
+                .arg(&mhp).arg(&mbp);
             unsafe { b.launch(LaunchConfig { grid_dim: ((h / 32) as u32, t.div_ceil(128) as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 67584 })? };
+            if let (Some(mh), Some(mb)) = (mh, mb) {
+                let src = mixed.device_ptr(&s).0;
+                let mut c = self.pf_x16.borrow_mut();
+                c.push((src, t * h, false, mh));
+                c.push((src, t * h, true, mb));
+            }
         }
         let Some(inj) = self.dense_rows_h(&format!("{p}.block_inject_weight.weight"), &xn, t)? else {
             anyhow::bail!("{p}: hc16 inject projection not on the split-K path");
@@ -2241,6 +2261,9 @@ impl<'a> Engine<'a> {
             while i < t {
                 let n = ub.min(t - i);
                 self.pf_row_abs = p0 + i;
+                // SD3a: producer-written f16 / bf16 copies, valid for this micro-batch's buffers only
+                self.pf_x16.borrow_mut().clear();
+                self.pf_x16_on.set(true);
                 // The micro-batch's residual rows worked on in place in hs (cuda L-147: copying them out and back was ~94 MB
                 // of device copies per micro-batch, ~0.33 s per pf32k). BESPOKE_PF_HS_ALIAS=0: a copy as before.
                 let alias = std::env::var("BESPOKE_PF_HS_ALIAS").as_deref() != Ok("0");
@@ -2295,6 +2318,8 @@ impl<'a> Engine<'a> {
                 if !alias {
                     s.memcpy_dtod(&*hc_rows, &mut hs.slice_mut(i * row..(i + n) * row))?;
                 }
+                self.pf_x16_on.set(false);
+                self.pf_x16.borrow_mut().clear();
                 drop(hc_rows);
                 i += n;
             }

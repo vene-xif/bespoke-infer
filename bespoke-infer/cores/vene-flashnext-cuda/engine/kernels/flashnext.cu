@@ -46,6 +46,30 @@ __device__ __forceinline__ int kvq_quant(float x, int d, float* red, unsigned sh
     return q;
 }
 __device__ __forceinline__ half kvq_deq(int q, unsigned short sbits) { return __float2half_rn((float) q * __half2float(__ushort_as_half(sbits))); }
+// SD4 (g_kvv8): a streamed layer's VRAM pages hold the q8 records (slot row r at r * kvq_rec) instead of x' in fp16; the
+// loads rebuild x' = fp16(code * scale) exactly as kvq_deq, so attention reads the same values (bit-identical outputs).
+__constant__ int g_kvv8;
+__device__ __forceinline__ void kvr8(const half* __restrict__ base, size_t row, int off, int nkv, int hd, float4& a, float4& b)
+{
+    const unsigned char* r = reinterpret_cast<const unsigned char*>(base) + row * kvq_rec(nkv, hd);
+    const uint2 u = *reinterpret_cast<const uint2*>(r + off);
+    const unsigned short sb = *reinterpret_cast<const unsigned short*>(r + (size_t) nkv * hd + (size_t) (off / KVQ_G) * 2);
+    float f[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+    {
+        const unsigned w = i < 4 ? u.x : u.y;
+        f[i] = __half2float(kvq_deq((int) (signed char) ((w >> (8 * (i & 3))) & 0xff), sb));
+    }
+    a = make_float4(f[0], f[1], f[2], f[3]);
+    b = make_float4(f[4], f[5], f[6], f[7]);
+}
+__device__ __forceinline__ float kvr1(const half* __restrict__ base, size_t row, int off, int nkv, int hd)
+{
+    const unsigned char* r = reinterpret_cast<const unsigned char*>(base) + row * kvq_rec(nkv, hd);
+    const unsigned short sb = *reinterpret_cast<const unsigned short*>(r + (size_t) nkv * hd + (size_t) (off / KVQ_G) * 2);
+    return __half2float(kvq_deq((int) (signed char) r[off], sb));
+}
 __device__ __forceinline__ void rope_sc(double ang, int i, int rot, float theta, float& sn, float& cs)
 {
     if (!g_rope.on) { sn = (float) sin(ang); cs = (float) cos(ang); return; }
@@ -514,6 +538,22 @@ __device__ __forceinline__ void attn_prep_body(const float* __restrict__ q_raw, 
             const int sl = kvpt[pos / KVP];
             if (sl < 0) return;
             row = (size_t) sl * KVP + pos % KVP;
+        }
+        if (g_kvv8)
+        {
+            // SD4: the slot holds the cell's record, as the host copy does
+            const size_t rec = kvq_rec(nkv, hd);
+            unsigned char* rk = reinterpret_cast<unsigned char*>(kcache) + row * rec;
+            unsigned char* rv = reinterpret_cast<unsigned char*>(vcache) + row * rec;
+            rk[hh * hd + d] = (unsigned char) (signed char) ck;
+            rv[hh * hd + d] = (unsigned char) (signed char) cv;
+            if ((d & (KVQ_G - 1)) == 0)
+            {
+                const size_t so = (size_t) nkv * hd + (size_t) (hh * (hd / KVQ_G) + d / KVQ_G) * 2;
+                *reinterpret_cast<unsigned short*>(rk + so) = sk;
+                *reinterpret_cast<unsigned short*>(rv + so) = sv;
+            }
+            return;
         }
         kcache[(row * nkv + hh) * hd + d] = kx;
         vcache[(row * nkv + hh) * hd + d] = vx;
@@ -2678,9 +2718,11 @@ __device__ __forceinline__ void attn_partial_gqa3_body(const float* __restrict__
         float ka[8], kb[8];
         {
             float4 x, y;
-            kv8(kcache + ((size_t) pos[ca] * nkv + kh) * hd + lane * 8, x, y);
+            if (g_kvv8) kvr8(kcache, pos[ca], kh * hd + lane * 8, nkv, hd, x, y);
+            else kv8(kcache + ((size_t) pos[ca] * nkv + kh) * hd + lane * 8, x, y);
             ka[0] = x.x; ka[1] = x.y; ka[2] = x.z; ka[3] = x.w; ka[4] = y.x; ka[5] = y.y; ka[6] = y.z; ka[7] = y.w;
-            kv8(kcache + ((size_t) pos[cb] * nkv + kh) * hd + lane * 8, x, y);
+            if (g_kvv8) kvr8(kcache, pos[cb], kh * hd + lane * 8, nkv, hd, x, y);
+            else kv8(kcache + ((size_t) pos[cb] * nkv + kh) * hd + lane * 8, x, y);
             kb[0] = x.x; kb[1] = x.y; kb[2] = x.z; kb[3] = x.w; kb[4] = y.x; kb[5] = y.y; kb[6] = y.z; kb[7] = y.w;
         }
         float pa[16], pb[16];
@@ -2739,14 +2781,15 @@ __device__ __forceinline__ void attn_partial_gqa3_body(const float* __restrict__
     };
     const half* vb = vcache + (size_t) kh * hd + tid;
     const size_t vs = (size_t) nkv * hd;
+    auto ldv = [&](int p) -> float { return g_kvv8 ? kvr1(vcache, p, kh * hd + tid, nkv, hd) : __half2float(vb[p * vs]); };
     int t = 0;
     for (; t + 4 <= cnt; t += 4)
     {
-        const float v0 = __half2float(vb[pos[t] * vs]), v1 = __half2float(vb[pos[t + 1] * vs]);
-        const float v2 = __half2float(vb[pos[t + 2] * vs]), v3 = __half2float(vb[pos[t + 3] * vs]);
+        const float v0 = ldv(pos[t]), v1 = ldv(pos[t + 1]);
+        const float v2 = ldv(pos[t + 2]), v3 = ldv(pos[t + 3]);
         fold(t, v0); fold(t + 1, v1); fold(t + 2, v2); fold(t + 3, v3);
     }
-    for (; t < cnt; ++t) fold(t, __half2float(vb[pos[t] * vs]));
+    for (; t < cnt; ++t) fold(t, ldv(pos[t]));
 #pragma unroll
     for (int g = 0; g < 12; ++g)
         if (g < G) pacc[((size_t) (kh * G + g) * nch + c) * hd + tid] = acc[g];
@@ -6994,6 +7037,21 @@ extern "C" __global__ void kv_copy_q8(const int* __restrict__ map, int n_blocks,
     const int* miss_slot = miss_block + n_slots;
     const int need = map[2];
     const size_t rec = kvq_rec(nkv, hd), kvp = (size_t) nkv * hd;
+    if (g_kvv8)
+    {
+        // SD4: the records as they are, 16 B per thread (Strata's kv_stream copy_kernel)
+        const size_t n16 = KVP * rec / 16;
+        for (int k = blockIdx.x; k < need; k += gridDim.x)
+        {
+            const size_t b = miss_block[k], sl = miss_slot[k];
+            const uint4* ks = reinterpret_cast<const uint4*>(hk + b * KVP * rec);
+            const uint4* vs = reinterpret_cast<const uint4*>(hv + b * KVP * rec);
+            uint4* kd = reinterpret_cast<uint4*>(reinterpret_cast<unsigned char*>(sk) + sl * KVP * rec);
+            uint4* vd = reinterpret_cast<uint4*>(reinterpret_cast<unsigned char*>(sv) + sl * KVP * rec);
+            for (size_t i = threadIdx.x; i < n16; i += blockDim.x) { kd[i] = ks[i]; vd[i] = vs[i]; }
+        }
+        return;
+    }
     for (int k = blockIdx.x; k < need; k += gridDim.x)
     {
         const size_t b = miss_block[k], sl = miss_slot[k];
@@ -7043,6 +7101,33 @@ extern "C" __global__ void kv_reset(int* __restrict__ map, int n_blocks, int n_s
 
 // Prefill publish (after a pass wrote its cells into the full-layer identity staging copy): every block of [b0, b1)
 // that is resident gets its page from the staging copy (the host copy gets the cells by DMA). grid (b1 - b0), 128 thr.
+// SD4: kv_publish for a q8-record pool — every resident block of [b0, b0 + grid) gets its cells' records. grid (b1 - b0),
+// 128 threads.
+extern "C" __global__ void kv_publish_rec(int* __restrict__ map, int n_blocks, const unsigned char* __restrict__ srk,
+                                          const unsigned char* __restrict__ srv, const unsigned char* __restrict__ hk,
+                                          const unsigned char* __restrict__ hv, long long f, unsigned char* __restrict__ sk,
+                                          unsigned char* __restrict__ sv, int b0, int rec)
+{
+    // cells >= f from the pass's record buffers (offset base: cell c at c * rec), earlier cells of a partial first block
+    // from the host copy (written by earlier passes / decode)
+    const int* pt = map + KV_CTL;
+    const size_t b = (size_t) b0 + blockIdx.x;
+    const int sl = pt[b];
+    if (sl < 0) return;
+    const int per = rec / 16;
+    for (int i = threadIdx.x; i < KVP * per; i += blockDim.x)
+    {
+        const size_t cell = b * KVP + i / per, o = cell * rec + (size_t) (i % per) * 16;
+        const bool pass = (long long) cell >= f;
+        const uint4 kx = *reinterpret_cast<const uint4*>((pass ? srk : hk) + o);
+        const uint4 vx = *reinterpret_cast<const uint4*>((pass ? srv : hv) + o);
+        const size_t d = (size_t) sl * KVP * rec + (size_t) (i / per) * rec + (size_t) (i % per) * 16;
+        *reinterpret_cast<uint4*>(sk + d) = kx;
+        *reinterpret_cast<uint4*>(sv + d) = vx;
+    }
+    if (threadIdx.x == 0) atomicAdd(reinterpret_cast<unsigned long long*>(map + 16), 1ull);
+}
+
 extern "C" __global__ void kv_publish(int* __restrict__ map, int n_blocks, const half* __restrict__ stk,
                                       const half* __restrict__ stv, half* __restrict__ sk, half* __restrict__ sv, int b0, int blk)
 {

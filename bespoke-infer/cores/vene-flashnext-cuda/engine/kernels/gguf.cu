@@ -2396,8 +2396,10 @@ __device__ __forceinline__ float gg_ldw(const void* w, int wtype, size_t i)
 }
 extern "C" __global__ void __launch_bounds__(256) hc_upmix2r(const half* __restrict__ w, const float* __restrict__ x,
     const float* __restrict__ hs, const float* __restrict__ rs, const void* __restrict__ wnorm, int wtype, float* __restrict__ mixed,
-    int T, int h, int in)
+    int T, int h, int in, half* __restrict__ mixed_h, __nv_bfloat16* __restrict__ mixed_bf)
 {
+    // SD3a: mixed_h / mixed_bf (optional): the f16 / bf16 copies the projections read, rounded as gg_f32_to_f16 /
+    // gg_f32_to_bf16 do (Strata's gr_mix_r writes mixed, mixed_bf and mixed_h at once)
     constexpr int HC = 4, BM = 128, BN = 128, BK = 32, LD = BK + 8;
     extern __shared__ __align__(16) unsigned char gsm[];
     half* sA = (half*) gsm;                    // [2][BM][LD]
@@ -2499,7 +2501,10 @@ extern "C" __global__ void __launch_bounds__(256) hc_upmix2r(const half* __restr
             const float nv = nr[(size_t) s2 * h] * rs[t * HC + s2] * (1.f + gg_ldw(wnorm, wtype, (size_t) s2 * h + i));
             acc += sU[(s2 * BM + tl) * 33 + jl] * nv;
         }
-        mixed[(size_t) t * h + i] = acc / HC;
+        const float v = acc / HC;
+        mixed[(size_t) t * h + i] = v;
+        if (mixed_h) mixed_h[(size_t) t * h + i] = __float2half_rn(v);
+        if (mixed_bf) mixed_bf[(size_t) t * h + i] = __float2bfloat16(v);
     }
 }
 

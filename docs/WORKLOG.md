@@ -2099,3 +2099,5 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
 - (cuda L-193, 2026-11-18) Gate after SD2b: dec8k +5.4 %, dec32k +2.0 %, pf8k +17 %, pf32k −8.9 %. SD2c / SD8 neutral.
   pf32k traced on both engines: the gap is kernel time (+1.22 s): dense conversions ~0.45 s, HC +0.46 s, GDN norm +0.1.
   Micro-batch size and a per-shape bf16 rule measured: no gain. Next: SD3a producers, SD6 HC projections.
+- (cuda L-194, 2026-11-18) SD4 adopted: q8-record KV pages (bit-identical, +185 expert slots, served −3.6 % ms/token).
+  SD3a on (−60 ms per pf32k, identical). SD2d neutral. Micro-batch 2048: no (pf8k −6..9 %).

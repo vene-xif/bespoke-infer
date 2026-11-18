@@ -2930,3 +2930,21 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
   (slower), 4096: out of memory. bf16 → split-K for N < 128 (BESPOKE_PF_BF_HG_MIN_N=128): pf32k 14.15 / 14.26 vs 13.91
   / 14.02 s — slower; default off. BESPOKE_PF_BF_HG=0 (all bf16 split-K): mixed, KL 0.1543.
 - Next (SD3a / SD6): the conversions (producers writing f16 / bf16, as Strata's gr_mix_r does) and the HC projections.
+
+## L-194 · SD4: the VRAM KV pages hold the q8 records (default); SD3a producer-written f16 / bf16 copies; SD2d neutral
+- SD4 (Strata's int8 KV window): a streamed layer's page pool stores the cells' q8 records (528 B per cell instead of
+  1,024 B of fp16 x'); attn_partial_gqa3(_r) rebuild x' = fp16(code · scale) on load (kvr8 / kvr1, exactly kvq_deq), so
+  outputs are bit-identical; attn_prep writes the record into the slot; the miss copy is a raw 16-byte copy (kv_copy_q8
+  under g_kvv8); prefill publishes records (kv_publish_rec: the pass's record buffers, earlier cells of a partial first
+  block from the host copy). VRAM 832 → ~430 MiB: expert cache 7,770 → 7,955 slots. BESPOKE_KV_VRAM_Q8=0: fp16 pages.
+- Gates: dbench (16k prompt, 8,192 resident cells: misses, copies and publishes exercised) 384/384, same rounds and
+  accepts both arms. Served (abl, seeds 11 / 22, ms/token): 11.42 / 10.86 / 10.63 / 10.92 → 9.98 / 11.11 / 10.75 / 10.40
+  (mean −3.6 %); windows at equal T 1-2.5 ms shorter. ADOPTED.
+- SD3a: hc_upmix2r writes the micro-batch's f16 / bf16 copies of `mixed` (rounding as gg_f32_to_f16 / _bf16); hg4_rows_t
+  takes them instead of converting (pf_x16 cache, valid inside one micro-batch). pf32k node trace: conversions
+  f32→bf16 110 → 61 ms, f32→f16 176 → 146 ms, hc_upmix2r +21 ms; pfab byte-identical. On (BESPOKE_PF_X16=0: off).
+- Micro-batch size re-measured on the gate harness: BESPOKE_UBATCH=2048 pf32k +2 % but pf8k −6..9 % (the larger
+  temporaries shrink the pass's pool / borrow more cache slots) — stays 1,024; HC chunking apart from the mixer is the
+  way to get the larger-M GEMMs.
+- SD2d (Strata's drafter + pinned MTP experts): draft −0.6..0.9 ms / window, verify +~same (512 uniform 2.08 MiB slots
+  = 1,062 MiB of cache): neutral.
