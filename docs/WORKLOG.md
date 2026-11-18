@@ -2103,3 +2103,5 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
   SD3a on (−60 ms per pf32k, identical). SD2d neutral. Micro-batch 2048: no (pf8k −6..9 %).
 - (cuda L-195, 2026-11-18) Prefill: warp-per-token router (−95 ms) and the GDN norm writing the out projection's
   permuted f16 input (−115 ms), both byte-identical. pf32k traced 14.2 → 13.5 s.
+- (cuda L-196, 2026-11-18) Gate after SD4: dec8k −1.6 % (ahead of Strata), dec32k +2.0 %, pf8k +10 %, pf32k −6.1 %.
+  hc_upmix2r occupancy fix adopted (−110 ms pf32k, identical); staged HC GEMM and fused inject measured and deleted.

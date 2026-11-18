@@ -2291,7 +2291,7 @@ extern "C" __global__ void __launch_bounds__(256) hc_upmix2(const half* __restri
     extern __shared__ __align__(16) unsigned char gsm[];
     half* sA = (half*) gsm;                    // [2][BM][LD]
     half* sB = sA + 2 * BM * LD;               // [2][BN][LD]
-    float* sU = (float*) gsm;                  // [HC][BM][33] after the loop
+    float* sU = (float*) gsm;                  // [HC][32][33] after the loop (one 32-row slice at a time)
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int i0 = blockIdx.x * 32, m0 = blockIdx.y * BM;
     const int wm = (warp >> 2) * 64, wn = (warp & 3) * 32;
@@ -2474,37 +2474,48 @@ extern "C" __global__ void __launch_bounds__(256) hc_upmix2r(const half* __restr
         __syncthreads();
         b ^= 1;
     }
-    // epilogue: sU[s][t][j] = sigmoid(0 + up), then mixed = Σ_s sU · normed / HC (s ascending)
+    // epilogue: sU[s][t][j] = sigmoid(0 + up), then mixed = Σ_s sU · normed / HC (s ascending). SD6 (cuda L-196): in four
+    // 32-row slices through a [HC][32][33] buffer (16.9 KB instead of 67.6 KB: two blocks per SM); same values, same order.
     const int gid = lane >> 2, q = lane & 3, s = warp & 3;
-#pragma unroll
-    for (int i = 0; i < 4; ++i)
-#pragma unroll
-        for (int j = 0; j < 4; ++j)
-        {
-            const int r = wm + i * 16 + gid, jj = j * 8 + 2 * q;
-            sU[(s * BM + r) * 33 + jj] = gg_sigm(0.f + c[i][j][0]);
-            sU[(s * BM + r) * 33 + jj + 1] = gg_sigm(0.f + c[i][j][1]);
-            sU[(s * BM + r + 8) * 33 + jj] = gg_sigm(0.f + c[i][j][2]);
-            sU[(s * BM + r + 8) * 33 + jj + 1] = gg_sigm(0.f + c[i][j][3]);
-        }
-    __syncthreads();
     const int out = HC * h;
-    for (int idx = tid; idx < BM * 32; idx += 256)
+    for (int part = 0; part < BM / 32; ++part)
     {
-        const int tl = idx >> 5, jl = idx & 31, t = m0 + tl, i = i0 + jl;
-        if (t >= T) continue;
-        const float* nr = hs + (size_t) t * out + i;
-        float acc = 0.f;
+        __syncthreads();
 #pragma unroll
-        for (int s2 = 0; s2 < HC; ++s2)
+        for (int i = 0; i < 4; ++i)
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+            {
+                const int r = wm + i * 16 + gid, jj = j * 8 + 2 * q;
+                if ((r >> 5) == part)
+                {
+                    sU[(s * 32 + (r & 31)) * 33 + jj] = gg_sigm(0.f + c[i][j][0]);
+                    sU[(s * 32 + (r & 31)) * 33 + jj + 1] = gg_sigm(0.f + c[i][j][1]);
+                }
+                if (((r + 8) >> 5) == part)
+                {
+                    sU[(s * 32 + ((r + 8) & 31)) * 33 + jj] = gg_sigm(0.f + c[i][j][2]);
+                    sU[(s * 32 + ((r + 8) & 31)) * 33 + jj + 1] = gg_sigm(0.f + c[i][j][3]);
+                }
+            }
+        __syncthreads();
+        for (int idx = tid; idx < 32 * 32; idx += 256)
         {
-            const float nv = nr[(size_t) s2 * h] * rs[t * HC + s2] * (1.f + gg_ldw(wnorm, wtype, (size_t) s2 * h + i));
-            acc += sU[(s2 * BM + tl) * 33 + jl] * nv;
+            const int tl = part * 32 + (idx >> 5), jl = idx & 31, t = m0 + tl, i = i0 + jl;
+            if (t >= T) continue;
+            const float* nr = hs + (size_t) t * out + i;
+            float acc = 0.f;
+#pragma unroll
+            for (int s2 = 0; s2 < HC; ++s2)
+            {
+                const float nv = nr[(size_t) s2 * h] * rs[t * HC + s2] * (1.f + gg_ldw(wnorm, wtype, (size_t) s2 * h + i));
+                acc += sU[(s2 * 32 + (tl & 31)) * 33 + jl] * nv;
+            }
+            const float v = acc / HC;
+            mixed[(size_t) t * h + i] = v;
+            if (mixed_h) mixed_h[(size_t) t * h + i] = __float2half_rn(v);
+            if (mixed_bf) mixed_bf[(size_t) t * h + i] = __float2bfloat16(v);
         }
-        const float v = acc / HC;
-        mixed[(size_t) t * h + i] = v;
-        if (mixed_h) mixed_h[(size_t) t * h + i] = __float2half_rn(v);
-        if (mixed_bf) mixed_bf[(size_t) t * h + i] = __float2bfloat16(v);
     }
 }
 

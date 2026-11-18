@@ -874,7 +874,8 @@ impl<'a> Engine<'a> {
             let mut b = s.launch_builder(&gk.hc_upmix2r);
             b.arg(&wup.data).arg(&down).arg(&*hs).arg(&rs).arg(&wn.data).arg(&wn.wtype).arg(&mut mixed).arg(&ti).arg(&hi).arg(&ini)
                 .arg(&mhp).arg(&mbp);
-            unsafe { b.launch(LaunchConfig { grid_dim: ((h / 32) as u32, t.div_ceil(128) as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 67584 })? };
+            // 40,960 B: the GEMM's double-buffered tiles; the sliced epilogue needs 16,896 (SD6: two blocks per SM)
+            unsafe { b.launch(LaunchConfig { grid_dim: ((h / 32) as u32, t.div_ceil(128) as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 40960 })? };
             if let (Some(mh), Some(mb)) = (mh, mb) {
                 let src = mixed.device_ptr(&s).0;
                 let mut c = self.pf_x16.borrow_mut();

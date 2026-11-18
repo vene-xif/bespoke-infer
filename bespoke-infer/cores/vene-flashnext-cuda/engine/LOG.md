@@ -2957,3 +2957,18 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
   inverse permutation kept with the tensor), registered in the micro-batch cache as kind 2; gg_rows_gemm then skips
   both on its hg path: pfab byte-identical; pf32k gg_perm 74 → 0 ms, gg_f32_to_f16 146 → 88, gdn_norm_rows +18.
 - pf32k node trace (seed 11): 14,196 → 13,521 ms, kernel sum 11,699 → 11,313 ms.
+
+## L-196 · Gate after SD4; SD6 HC: upmix occupancy (adopted), staged HC GEMM and fused inject (rejected)
+- Gate h2h (depth.sh, seeds 11 / 22 × 2, means, ours vs Strata, both on bf16 PLE direct): dec8k 10.83 vs 11.00 ms/token
+  (−1.6 %: ahead), dec32k 11.05 vs 10.83 (+2.0 %), pf8k 2,289 vs 2,081 tok/s (+10 %), pf32k 2,416 vs 2,573 (−6.1 %).
+- ncu (code_4097 prefill, 1,024-row micro-batches): hc_upmix2r 203 µs at 16.7 % occupancy (128 regs, 67.6 KB shared:
+  1 block / SM), 63 % DRAM; dense_gemm3h down 137 µs (53 % SM), inject 50 µs (re-reads the 21 MB f16 rows);
+  hc_norm16_rows 155 µs. Per token-half ours ~400 ns of HC GEMMs + mix vs Strata ≤ 230 (cuBLAS bf16 at M = 8,192 +
+  gr_mix_r).
+- hc_upmix2r's epilogue in four 32-row slices ([HC][32][33] floats instead of [HC][128][33]; same values and order):
+  40,960 B shared, two blocks / SM; pfab KL 0.153252 (= before); pf32k 656 → 546 ms. ADOPTED.
+- dense_gemm4h (both tiles staged by cp.async, double-buffered; bit-identical): 617 → 738 ms — the weight fragments
+  read from L2 directly were cheaper; deleted.
+- Inject dot products fused into hc_norm16_rows (4 partials per (row, stream) + an ordered reduce): KL 0.1533 → 0.1470
+  (the bf16 weights read as stored), but hc_norm16_rows 632 → 1,293 ms (each block re-reads its weight slice: ~84 MB
+  from L2 per call) — net loss; deleted.
