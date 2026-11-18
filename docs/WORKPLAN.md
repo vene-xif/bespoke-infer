@@ -63,6 +63,17 @@ with `cargo build --release -p vene-flashnext-cuda` (plain builds skip the CUDA 
       input staging, spec_buffers before the launch; candidates and cache_update_deferred after the sync). Move what
       can run beside the GPU (cache_update_deferred during the next draft, as the late flush; staging before the
       previous sync returns where safe). Done when: host-side time outside the GPU span ≤ 0.25 ms / round.
+- [ ] P1c **GDN side branches** (Strata SIDE_MIXER=2, its sm_86 default; verify.cpp record_window GDN block): the a/b
+      gates on one side stream beside the projections, the z (gate) projection on a second side stream beside qkv and
+      the conv (z is read only after the recurrence). Ours runs qkv, z and ab in line: "G qkv/z proj" 2.34 + "G ab
+      proj" 0.26 = 2.6 ms / T4 window vs Strata's visible 1.94. Done when: the GDN projection stages ≤ Strata's;
+      bit-identical (dbench); in-run A/B wins.
+- [ ] P1d **QSA indexer branch** (Strata side_ branch: key, snapshot, append, query, select beside q / k / v). Ours is
+      built (BESPOKE_QSA_BRANCH / feature qsabranch), opt-in since an A/B from before the harness was proven. Re-measure
+      in-run; adopt if it wins. Done when: decided by a proven in-run A/B at 8k and 32k.
+- [ ] P1e **MoE tail fusions** (Strata post(l)): hit rows added inside the combine, only the CPU rows copied from
+      mapped memory with the wait fused into the copy, the PCIe group launched as a small striding grid instead of the
+      full cap. ~0.1-0.2 ms / window. Done when: bit-identical; in-run A/B no worse.
 - [ ] P2 **32k KV-streaming overflow.** Per 1024 tokens at 32k: 765 MB re-copied from RAM, 207 evictions, overflow 619
       (masked pages — a correctness issue too). Size the pool for prompt + generation or match Strata's ring sizing.
       Done when: overflow and evictions 0 at 32k; in-run A/B + KL pass.
