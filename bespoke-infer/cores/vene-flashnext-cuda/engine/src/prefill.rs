@@ -1072,6 +1072,13 @@ impl<'a> Engine<'a> {
         } else {
             vec![]
         };
+        // Our policy: the residents (and scores) before the prompt, re-admitted after it (Strata's lent-slot refill;
+        // BESPOKE_PF_HELD=0: refill on demand during decode, as before)
+        let held2: Vec<((usize, usize), f64)> = if !self.cache.strata && std::env::var("BESPOKE_PF_HELD").as_deref() != Ok("0") {
+            self.cache.held()
+        } else {
+            vec![]
+        };
         self.elastic_shrink()?;
         let t1 = std::time::Instant::now();
         // BESPOKE_CUPROF_PREFILL=N: profiler capture range = the first prefill of at least N tokens (nsys
@@ -1112,6 +1119,18 @@ impl<'a> Engine<'a> {
                 if tm {
                     self.gpu.stream.synchronize()?;
                     eprintln!("[prefill {}] Strata policy: {n} lent expert-cache slots refilled in {:.0} ms", tokens.len(), tr.elapsed().as_secs_f64() * 1e3);
+                }
+            }
+        }
+        if !held2.is_empty() {
+            let tr = std::time::Instant::now();
+            let ne = self.cfg.num_experts;
+            let n = self.cache.admit_scored(self.gpu, self.store, &held2, &mut self.resid_host, ne)?;
+            if n > 0 {
+                self.gpu.stream.memcpy_htod(&self.resid_host, &mut self.resid_dev)?;
+                if tm {
+                    self.gpu.stream.synchronize()?;
+                    eprintln!("[prefill {}] {n} lent expert-cache slots refilled with their residents in {:.0} ms", tokens.len(), tr.elapsed().as_secs_f64() * 1e3);
                 }
             }
         }

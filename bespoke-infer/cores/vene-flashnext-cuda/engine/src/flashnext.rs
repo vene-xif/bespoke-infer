@@ -664,9 +664,22 @@ impl ExpertCache {
 
     /// Admit `keys` (in order, the resident ones skipped) into free slots by HtoD copies on the main stream.
     pub(crate) fn admit_keys(&mut self, gpu: &Gpu, store: &ExpertStore, keys: &[(usize, usize)], resid: &mut [i32], n_exp: usize) -> Result<usize> {
+        let k: Vec<((usize, usize), f64)> = keys.iter().map(|&k| (k, 0.0)).collect();
+        self.admit_scored(gpu, store, &k, resid, n_exp)
+    }
+
+    /// The residents before a prompt (with their scores), as many as fit into free slots again, highest first.
+    pub(crate) fn held(&self) -> Vec<((usize, usize), f64)> {
+        let mut v: Vec<((usize, usize), f64)> = self.map.iter().map(|(&k, &(_, sc))| (k, sc)).collect();
+        v.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        v
+    }
+
+    /// `admit_keys` with each expert's score kept (our policy evicts by score).
+    pub(crate) fn admit_scored(&mut self, gpu: &Gpu, store: &ExpertStore, keys: &[((usize, usize), f64)], resid: &mut [i32], n_exp: usize) -> Result<usize> {
         self.settle(true, resid, n_exp)?;
         let mut n = 0;
-        for &key in keys {
+        for &(key, sc) in keys {
             if self.map.contains_key(&key) {
                 continue;
             }
@@ -674,8 +687,8 @@ impl ExpertCache {
                 if self.slot_layer.is_empty() { break } else { continue }
             };
             self.hist.remove(&key);
-            self.order.insert((OrdF64(0.0), key));
-            self.map.insert(key, (slot, 0.0));
+            self.order.insert((OrdF64(sc), key));
+            self.map.insert(key, (slot, sc));
             resid[key.0 * n_exp + key.1] = slot as i32;
             let (off, len) = store.ranges[key.0][key.1];
             let src = unsafe { store.host.add(off) } as *const std::ffi::c_void;

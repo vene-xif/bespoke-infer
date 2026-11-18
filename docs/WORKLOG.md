@@ -2070,3 +2070,6 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
   Next: P0b (Strata-style O_DIRECT reader on this format).
 - (cuda L-187, 2026-11-18) P0b done: direct (O_DIRECT, pinned pool, dedupe, row cache, keep-alive) n-gram reader on
   the page format, default. Cold prefill +2-8 %, decode neutral, nothing of the table resident. Next: P1 / P1b / P1e.
+- (cuda L-188, 2026-11-18) Startup warm-up (first request's decode no longer pays graph captures / lazy loads, ~1 s);
+  prompt-lent expert slots refilled with their residents. 8k decode now level with Strata in depth.sh; 32k still
+  ~4 ms / round behind. Next: the 32k gap, then P7.

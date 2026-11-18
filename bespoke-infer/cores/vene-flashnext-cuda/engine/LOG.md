@@ -2836,3 +2836,19 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
 - With the page cache warm (rows of earlier runs resident) legacy's prefill is ~6 % faster — that residency is what
   the owner's rule excludes.
 - **Verdict:** ADOPTED (default). Legacy kept as the A/B arm for one release.
+
+## L-188 · Startup warm-up; a prompt's lent expert slots get their residents back; per-window decode dump
+- BESPOKE_DEC_TIMING_DUMP=path: every window (rows, draft, verify, total ms, kept) per request. Found: the first decode
+  of a process runs its first ~50 windows at 2× (first 25: 52-64 ms vs ~24 steady): graph captures, lazy kernel loads,
+  first-use allocations. prof_points hides it behind a full 8k warm-up request; depth_points (the harness shared with
+  Strata) warms up with 16 tokens, so its dec8k carried ~1 s of it (~4 ms / window).
+- Warm-up (sdk/serve worker_loop, BESPOKE_WARMUP=N tokens, default 256, 0 = off): one synthetic sampled job (2,600-token
+  prompt past the indexer's dense budget + 256 speculative tokens), then reset: 7.7 s at startup.
+- Prefill borrows the ~370-430 lowest-score expert slots (plus elastic chunks) and gave them back empty. Now the residents
+  before the prompt are re-admitted with their scores (Strata's lent-slot refill; BESPOKE_PF_HELD=0: off): 800-850 slots,
+  ~70 ms of copies queued before the first decode window. Served (abl, seeds 11 / 22): dec32k s22 first 25 windows
+  40.4 → 29.6 ms (s11 unchanged); dec32k ms/token 11.90 → 11.61, 12.24 → 11.49; pf8k −2-3 % (the copies). Expert
+  residency only (CPU vs GPU rounding of the same experts, as any cache decision).
+- Head-to-head after both (depth.sh, seeds 11 / 22, ms/token ours vs Strata): dec8k 12.28 vs 12.19, 10.89 vs 11.19;
+  dec32k 13.68 vs 11.35, 11.69 vs 10.83 (VENE noise this hour: Strata's own dec8k 10.6 → 12.2 between runs).
+- **Verdict:** both ADOPTED (default).

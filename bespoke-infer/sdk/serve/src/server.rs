@@ -82,11 +82,53 @@ pub struct JobStats {
 /// Run jobs on `backend` forever (call on a dedicated thread).
 pub fn worker_loop(backend: &mut dyn Backend, jobs: mpsc::Receiver<Job>) {
     let mut cache = crate::prompt_cache::PromptCache::from_env();
+    warmup(backend);
     while let Ok(job) = jobs.recv() {
         if let Err(e) = run_job_cached(backend, &job, &mut cache) {
             eprintln!("job failed: {e:?}");
             let _ = job.out.send(Err(format!("{e:#}")));
         }
+    }
+}
+
+/// Before the first request (BESPOKE_WARMUP=N generated tokens, default 256; 0 = off): one synthetic sampled job
+/// through the serving path — a 2,600-token prompt (past the indexer's dense budget, as served prompts are), then N
+/// tokens of speculative decode — so verify / draft graph captures, lazy kernel loads and first-use allocations land
+/// here instead of in the first request's decode (cuda L-188: ~1 s over its first ~50 windows). The backend is reset after.
+fn warmup(backend: &mut dyn Backend) {
+    let n: usize = std::env::var("BESPOKE_WARMUP").ok().and_then(|v| v.parse().ok()).unwrap_or(256);
+    if n == 0 {
+        return;
+    }
+    let t0 = std::time::Instant::now();
+    // a pseudo-random 160-token phrase repeated with variations: mixed draft confidence, so every window width occurs
+    let mut x = 0x2545_f491u64;
+    let mut rnd = || { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x };
+    let phrase: Vec<u32> = (0..160).map(|_| 1000 + (rnd() % 30000) as u32).collect();
+    let prompt: Vec<u32> = (0..2600).map(|i| if rnd() % 8 == 0 { 1000 + (rnd() % 30000) as u32 } else { phrase[i % 160] }).collect();
+    let (tx, mut rx) = tmpsc::unbounded_channel();
+    let job = Job {
+        prompt,
+        params: SamplerParams { temperature: 1.0, top_k: 20, top_p: 0.95, seed: 7, ..Default::default() },
+        max_tokens: n,
+        stop_ids: vec![],
+        turn_start: None,
+        prev_turn_start: None,
+        out: tx,
+        stats: Default::default(),
+        constraint: std::sync::Mutex::new(None),
+        n_probs: 0,
+        probs: Default::default(),
+        progress: None,
+    };
+    let r = run_job(backend, &job);
+    drop(job);
+    while rx.try_recv().is_ok() {}
+    let _ = backend.job_report();
+    let r2 = backend.reset();
+    match (r, r2) {
+        (Ok(st), Ok(())) => eprintln!("[warmup] {} prompt + {} generated tokens in {:.1} s", st.prompt_tokens, st.generated, t0.elapsed().as_secs_f64()),
+        (Err(e), _) | (_, Err(e)) => eprintln!("[warmup] failed (serving anyway): {e:#}"),
     }
 }
 
@@ -1112,6 +1154,9 @@ struct DecTiming {
     /// BESPOKE_AB per arm: [windows, rows, kept tokens, seconds]
     ab_sum: [[f64; 4]; 2],
     cur_rows: usize,
+    /// every window in order: (rows, draft s, verify s, total s, kept) for BESPOKE_DEC_TIMING_DUMP
+    seq: Vec<(usize, f64, f64, f64, usize)>,
+    cur_d: f64,
 }
 
 impl DecTiming {
@@ -1127,6 +1172,7 @@ impl DecTiming {
         b[1] += v[0];
         b[2] += v[1];
         self.cur_v = v[1];
+        self.cur_d = v[0];
     }
     fn add_tail(&mut self, sample: f64, accept: f64, kept: usize, total: f64) {
         self.kept += kept as u64;
@@ -1137,6 +1183,7 @@ impl DecTiming {
         b[3] += total;
         b[4] += kept as f64;
         self.samples[self.cur_t].push((total, self.cur_v));
+        self.seq.push((self.cur_rows, self.cur_d, self.cur_v, total, kept));
         self.ab[self.cur_arm][self.cur_t].push(total);
         let a = &mut self.ab_sum[self.cur_arm];
         a[0] += 1.0;
@@ -1178,6 +1225,14 @@ impl Drop for DecTiming {
             med += &format!(" T{t}: window {:.2}, verify {:.2};", w[w.len() / 2] * 1e3, vf[vf.len() / 2] * 1e3);
         }
         eprintln!("[decode timing] per window width, medians (ms):{med}");
+        // BESPOKE_DEC_TIMING_DUMP=path: every window (rows, draft, verify, total ms, kept), one request per line, appended
+        if let Ok(p) = std::env::var("BESPOKE_DEC_TIMING_DUMP") {
+            use std::io::Write;
+            let l: Vec<String> = self.seq.iter().map(|x| format!("[{},{:.3},{:.3},{:.3},{}]", x.0, x.1 * 1e3, x.2 * 1e3, x.3 * 1e3, x.4)).collect();
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
+                let _ = writeln!(f, "[{}]", l.join(","));
+            }
+        }
         if std::env::var("BESPOKE_AB").is_ok() {
             let mut ab = String::new();
             for t in 1..9 {
