@@ -3049,3 +3049,10 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
 - Draft cut (abl, seeds 11 / 22 × 2, ms/token): pmin 0.7 / 0.8 / 0.6 dec8k 10.24 / 10.32 / 10.62, dec32k 10.74 / 10.81
   / 10.48. Depth-dependent BESPOKE_SPEC_PMIN_DEEP=0.6 from 16,384 tokens (new, opt-in): dec32k 10.74 → 10.76 (×4):
   neutral — the 0.6 gain at 32k was noise. 0.7 stays.
+
+## L-203 · Paired bf16 linears over the same rows (router + shared-expert gate, PLE key + value)
+- pf32k trace (tr4, window 13,256 ms): gg_f32_to_bf16 54 ms came from the MoE: per 4,096-row chunk the router
+  (mlp.gate, bf16, N 512) and the shared expert's gate (bf16, N 1) each converted x. bf_pair_rows (generalized from
+  the GDN a / b pair): two segments of one hg7bf launch, one conversion; the gate is handed to shared_rows (pf_gl). PLE
+  key / value the same way. pfab byte-identical; two 4k prompts: gg_f32_to_bf16 15.0 → 7.5 ms, hg7bf 53.9 → 46.8,
+  kernels 2,929 → 2,887 ms. BESPOKE_PF_GDN_AB1=0: separate calls.

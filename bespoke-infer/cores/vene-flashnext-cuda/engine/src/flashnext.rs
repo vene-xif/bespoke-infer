@@ -1964,6 +1964,8 @@ pub struct Engine<'a> {
     pub(crate) pf_wcache: std::cell::RefCell<(HashMap<String, CudaSlice<u16>>, usize)>,
     /// SD6: prefill's f16 copies of packed / HC weights for the layer (prefill.rs w16)
     pub(crate) pf_w16: std::cell::RefCell<(HashMap<String, std::rc::Rc<Dense>>, usize)>,
+    /// prefill MoE: the shared expert's gate computed with the router (prefill.rs moe_rows_gg / shared_rows)
+    pub(crate) pf_gl: std::cell::RefCell<Option<CudaSlice<f32>>>,
     /// SD3a: within one prefill micro-batch, f16 / bf16 copies of f32 activations their producer wrote:
     /// (f32 buffer address, its length, kind: 0 f16, 1 bf16, 2 f16 in the reader's input permutation, the copy). Off
     /// outside the micro-batch loop (`pf_x16_on`).
@@ -3726,6 +3728,7 @@ impl<'a> Engine<'a> {
             pf_off: 0,
             pf_wcache: std::cell::RefCell::new((HashMap::new(), 0)),
             pf_w16: std::cell::RefCell::new((HashMap::new(), 0)),
+            pf_gl: std::cell::RefCell::new(None),
             pf_x16: std::cell::RefCell::new(Vec::new()),
             pf_x16_on: std::cell::Cell::new(false),
             gpu,

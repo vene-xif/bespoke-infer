@@ -3751,7 +3751,16 @@ impl Engine<'_> {
             if on { ring.borrow_mut().upload(s, v) } else { Ok(s.clone_htod(v)?) }
         }
         macro_rules! up { ($s:expr, $v:expr) => { up_impl(&self.pf_up, pinned_up, $s, $v) }; }
-        let logits = self.dense_rows(&format!("{p}.gate.weight"), x, t)?;
+        // the router and the shared expert's gate (both bf16, same rows): one launch, one conversion of x (same
+        // outputs; the gate is taken by shared_rows; BESPOKE_PF_GDN_AB1=0: two calls)
+        *self.pf_gl.borrow_mut() = None;
+        let logits = match self.bf_pair_rows(&format!("{p}.gate.weight"), &format!("{p}.shared_expert_gate.weight"), x, t)? {
+            Some((lg, gl)) => {
+                *self.pf_gl.borrow_mut() = Some(gl);
+                lg
+            }
+            None => self.dense_rows(&format!("{p}.gate.weight"), x, t)?,
+        };
         let mut idx = tmp::<i32>(&s, t * nr)?;
         let mut wts = tmp::<f32>(&s, t * nr)?;
         let (n, k) = (ne as i32, nr as i32);
@@ -4184,7 +4193,11 @@ impl Engine<'_> {
             unsafe { b.launch(flat(nn))? };
         }
         let ysh = self.exl3_rows(&format!("{p}.shared_expert.down_proj"), &sa, t)?;
-        let gl = self.dense_rows(&format!("{p}.shared_expert_gate.weight"), x, t)?;
+        let pre = self.pf_gl.borrow_mut().take();
+        let gl = match pre {
+            Some(g) => g,
+            None => self.dense_rows(&format!("{p}.shared_expert_gate.weight"), x, t)?,
+        };
         Ok((ysh, gl))
     }
 }
