@@ -69,9 +69,9 @@ What we know about the remaining gaps:
    - Done when: the pre-registered rule adopts a winner (or none beats the default), and sampled ms/token at 8k-256k
      is ≤ Strata's or the remaining difference is explained.
 
-3. **Prefill at 256k** — [plan](plans/ple-prefill-depth.md). g11: 256k −3.8 % (32k-128k at parity).
-   Measure first where it goes (our real PLE wait vs Strata's, pass overhead past 128k, compute), then fix that.
-   Owner's goal: the SSD-resident bf16 PLE costs nothing noticeable at any depth.
+3. **Prefill at 256k** — [plan](plans/ple-prefill-depth.md). g11: 256k −3.8 % (32k-128k at parity). The PLE reads
+   turned out hidden (~1.4 s over 32 passes). Levers: 16k passes past 128k once the OOM fix holds (8k passes stream
+   every non-resident expert twice per token), then the mixers' growth with depth (+0.8 s per 8k pass at 250k).
 
 4. **Prefill leftovers** (32k is now −1.3 %):
    - GDN prep kernel (~50 ms per pf32k): 22 % occupancy, three of eight warps run the serial triangular solve.

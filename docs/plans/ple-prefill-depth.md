@@ -1,66 +1,50 @@
-# PLE reads and the prefill gap at depth (128k / 256k)
+# Prefill at 256k
 
-2026-11-18. Goal (owner): the bf16 PLE / n-gram table on the SSD should cost nothing noticeable in prefill — as if
-the table were in RAM — at every depth.
+Rewritten 2026-11-19. The first version (2026-11-18) assumed the PLE / n-gram reads were exposed at depth; the VRAM-log
+runs disproved that. History: git log of this file.
 
-## What we see
+## Where we stand
 
-Gate g11 (first two runs, prefill tok/s ours vs Strata, same prompts):
+Gate g11 (prefill tok/s, ours vs Strata, means): 8k 2,327 vs 2,012 (+16 %), 32k 2,529 vs 2,561 (−1.3 %), 128k 2,456
+vs 2,437 (+0.8 %), **256k 2,164 vs 2,249 (−3.8 %)**, plus an out-of-memory failure at 256k in 2 of 6 runs (fix in
+progress, LOG L-210).
 
-| Depth | Seed 11 | Seed 22 |
+## What a 256k prefill does (BESPOKE_PF_TIME + BESPOKE_VRAM_LOG run, 260,947 tokens, 2026-11-19)
+
+Prompts deeper than 128k run entirely in 8,192-token passes (the C1 workaround, `BESPOKE_PF_DEEP` /
+`BESPOKE_PF_PASS_DEEP` in `prefill.rs`): 32 passes.
+
+| Per pass | Early (0-64k) | Late (230-254k) |
 |---|---|---|
-| 8k | 2,182 vs 1,795 | 2,378 vs 2,097 |
-| 32k | 2,531 vs 2,616 | 2,541 vs 2,570 |
-| 128k | 2,523 vs 2,583 | 2,470 vs 2,444 |
-| 256k | 2,188 vs 2,362 | 2,140 vs 2,280 |
+| Mixers (attention / GDN / HC) | 1.8-2.0 s | 2.6-2.8 s |
+| MoE | 1.9-2.0 s | 1.9-2.0 s |
+| Main thread's wait for the PLE rows | 34 ms (first pass 341 ms) | 35 ms |
+| Expert slots borrowed from the cache | 120-200 | all 448 |
 
-At 256k we take ~119-122 s against Strata's ~110-114 s. Our reader's "fetch wait" grows with depth (32k ~1.1 s,
-128k ~3.3 s, 256k ~6.8 s), but that counter is time the **gather thread** spent blocked on the drive
-(`crates/model/src/ngram_reader.rs` `fetch`, `wait_us`), not GPU idle time. Whether the PLE reads explain the gap
-is therefore unknown.
+**The PLE reads are hidden** (~1.4 s across 32 passes, mostly the first pass). Both engines double-buffer them the
+same way (Strata `prefill.cpp` ~3281-3500, ours `prefill.rs` ~2395-2446). Not the 256k problem.
 
-## What the code does (read 2026-11-18)
+## The two levers
 
-**Strata** (`/mnt/chonker/projects/strata/src/prefill/prefill.cpp`):
-- Chunk-major prefill in 8,192-token chunks; `ple_gather` (~3291) computes each token's n-gram rows and calls
-  `PleTable::gather_batch` (one batched SSD request per chunk).
-- Double buffer (~3467): the next chunk's gather runs on an `std::async` thread while the GPU runs this chunk; the
-  first chunk's gather starts beside layer 0 and is landed at layer 1 (`ple_land`, ~3925; "a wait for the SSD read of
-  the first chunk lands on 'ple'").
-- It reports its own PLE wait: the prefill stats line `... PLE %.0f ms` (~6204).
-- Decode / verify prefetches per draft (`core/verify.cpp` ~3290, `PleTable::prefetch_rows`).
-
-**Ours** (`bespoke-infer/cores/vene-flashnext-cuda/engine/src/prefill.rs`):
-- Layer-major passes of up to 16k rows (8k past 128k: the C1 memory workaround).
-- `prefill_pass_inner` (~2395-2446): this pass's rows from the previous pass's thread (`pf_next_rows`) or a new
-  gather thread; joined at the first PLE layer (`ng_ready`), which then starts the next pass's gather.
-- The main thread's real wait is printed only with `BESPOKE_PF_TIME` ("n-gram rows ready … waited N ms").
-- The first pass's rows can only overlap the layers before the first PLE layer (as in Strata).
-
-So the structure already matches Strata's. If reads are exposed, it is in the first pass or where a pass is shorter
-than the next pass's read; if not, the 256k gap is elsewhere.
+1. **Pass size at depth.** Every pass streams each non-resident expert once (~410 per layer × 48 layers ≈ 40 GB over
+   PCIe). MoE time stays flat at ~2 s per pass — about that streaming. 8k passes pay it twice per token compared with
+   16k passes: 32 passes instead of 16, roughly 25-30 s of streaming in a 256k prefill. The 8k cap exists only because
+   of the out-of-memory problem.
+2. **Mixer growth with depth** (+0.8 s per 8k pass at 250k vs early passes). Candidates: the QSA indexer scoring every
+   compressed block of the context, the top-k selection over those scores, and staging the prefix's KV from RAM for
+   each attention layer and pass (KV streaming: 32,768 cells resident). See the attention discussion (WORKLOG
+   2026-11-19).
 
 ## Plan
 
-**Step 1 — measure, both engines, 128k and 256k (one run each, no code change).**
-- Ours with `BESPOKE_PF_TIME=1`: per pass the main thread's PLE wait, pass time, pass-start time (pool setup), and
-  the attention / MoE split (`t_mix` / `t_moe`).
-- Strata: its prefill stats line (`PLE … ms`, host setup / sync / chunk).
-- Output: a table per depth — PLE wait (ours vs Strata), pass count and pass-start overhead, everything else.
-
-**Step 2 — fix what step 1 shows. Three possible causes, each with its fix:**
-
-1. **PLE reads exposed** (our wait ≫ Strata's): read further ahead. The whole prompt's row ids are known at
-   prefill start, so the reader can be fed continuously in prompt order instead of one pass ahead: a read-ahead
-   window of up to N passes (bounded by the 500 MiB rule: decoded rows ~2 KB per token, so ~2 passes of 16k), issued
-   through `Reader::prefetch` into a dedicated ring rather than the 20 MiB row cache. Also give the first pass's rows
-   priority over the read-ahead. Done when: our per-pass wait ≈ 0 after the first pass and the first pass's wait ≤
-   Strata's, at 32k / 128k / 256k.
-2. **Per-pass overhead past 128k** (more passes because of the 8k cap): fix C1's root cause (free VRAM drifting
-   down across passes) so 16k passes return at depth, or make the pass start cheaper (persistent pool, WORKPLAN
-   backlog). Done when: pass count at 256k as at 128k-per-16k, pass-start overhead ≤ Strata's host setup.
-3. **Compute at depth** (attention / KV streaming): a pf256k kernel comparison (catpf on both engines' traces) and
-   the usual port-or-beat loop. Done when: pf256k ≥ Strata.
-
-**Gate.** Prefill at 32k / 128k / 256k ≥ Strata (interleaved ×2); outputs byte-identical (read-ahead changes no
-values); no VRAM / RAM rule broken (≤ 500 MiB of n-gram rows in RAM).
+1. **Finish the out-of-memory fix** (L-210: the QSA score scratch allocated once per pass; an allocation retry after a
+   pool trim). Verified by repeated 256k runs with the VRAM log.
+2. **16k passes past 128k:** `BESPOKE_PF_PASS_DEEP=16384`, then make it the default if it holds. Gate: 256k passes in
+   every run of ≥ 5 runs (VRAM log: minimum free memory per pass stays above a margin), prefill tok/s at 128k / 256k
+   interleaved ×2. Expected: 256k from −3.8 % to ahead.
+3. **Strata's own breakdown at 256k:** its prefill stats line (`PLE … ms`, host setup / sync / chunk; `prefill.cpp`
+   ~6204) beside our pass log — which part of a chunk grows with depth on each side.
+4. **Mixer growth:** per-kernel traces of an early and a late pass for both engines (nsys, one pass captured each):
+   indexer scoring, selection, attention, KV staging. Port or beat whatever grows faster on our side.
+5. **Gate:** prefill 32k / 128k / 256k ≥ Strata, interleaved ×2; outputs byte-identical (pass size does not change the
+   result, L-064).
