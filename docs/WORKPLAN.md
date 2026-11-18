@@ -552,6 +552,19 @@ Video (`<|video_pad|>`, temporal patches > 1) is out of scope until asked for.
       no model changes, no hyperparameters. Gen-Only variant keeps exact verification (lossless). 17-42% speedup
       expected. Zero-cost first step — try before SpecDec++ (which needs training). KB: docs/kb/speculative-decoding.md.
 
+- [ ] R4 **MTP-router → main-routing correlation; draft-time expert prefetch** (owner 2026-11-18; next to R2 / R3).
+      Idea: the MTP draft layer has its own MoE router; if its expert picks for a draft token predict the main model's
+      picks for that token, the experts the verify will miss can be copied into VRAM while the drafts are computed
+      (verify T4 windows stage ~9 ms of missed experts vs Strata's ~6, cuda L-185). Lossless (residency only).
+      Step 1 (measurement, no behavior change): log per verify row the MTP layer's top-10 experts (when the token was
+      drafted) and the main model's top-10 per layer (BESPOKE_INSTR_ROUTES-style dump), greedy + sampled, 8k / 32k.
+      Report: per main layer the overlap |MTP ∩ main| / 10 and the share of the main layer's cache misses whose expert
+      the MTP picked; also a cheap baseline predictor (the same layer's experts for the previous token). Step 2 only
+      if a predictor covers a material share of misses: prefetch on the copy stream during drafting, measure staging
+      ms per window. Related, separate: Strata's residency-biased routing (STRATA_ROUTE_RESIDENT ranks 6-9 /
+      STRATA_ROUTE_PRIOR, verify.cpp) — lossy, would need the KL gate. Rejected variant: choosing draft tokens by
+      residency (routing is per layer and hidden state, unknown before verify; a non-top draft is mostly rejected).
+
 ## L · Low priority — no blockers, do when convenient (owner, 2026-11-16)
 
 Not on the parity path; CPU / disk work that may run between tracks, never during a benchmark (packing reads and
