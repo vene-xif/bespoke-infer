@@ -77,6 +77,8 @@ pub struct PrefillKernels {
     grp8: bool,
     dense3: Option<CudaFunction>,
     dense3h: Option<CudaFunction>,
+    /// SD6: dense_gemm3h pipelined (f16 weights)
+    dense3hp: Option<CudaFunction>,
     hc_upmix: Option<CudaFunction>,
 }
 
@@ -103,8 +105,8 @@ impl PrefillKernels {
             let fm = ctx.load_module(Ptx::from_binary(crate::cubins::FLASHNEXT.to_vec()))?;
             Some(fm.load_function("exl3_gemm3")?)
         };
-        let (gemm2, gemm2_g, gemm2_gu, (dense3, dense3h), grp8, hc_upmix) = if std::env::var("BESPOKE_PF_GEMM").as_deref() == Ok("1") {
-            (None, None, None, (None, None), false, None)
+        let (gemm2, gemm2_g, gemm2_gu, (dense3, dense3h, dense3hp), grp8, hc_upmix) = if std::env::var("BESPOKE_PF_GEMM").as_deref() == Ok("1") {
+            (None, None, None, (None, None, None), false, None)
         } else {
             let fm = ctx.load_module(Ptx::from_binary(crate::cubins::FLASHNEXT.to_vec()))?;
             // BESPOKE_PF_H16ACC=1 (N.3f): the dense EXL3 GEMM accumulates each 64-k slab in f16 (2x mma rate).
@@ -128,7 +130,7 @@ impl PrefillKernels {
             let grp8 = hx.is_empty() && std::env::var("BESPOKE_PF_GRP8").as_deref() != Ok("0");
             let hx = if grp8 { "8" } else { hx };
             (Some(fm.load_function(g2name)?), Some(fm.load_function(&format!("exl3_gemm2_grouped{hx}"))?),
-             Some(fm.load_function(&format!("exl3_gemm2_grouped_gu{hx}"))?), (Some(fm.load_function("dense_gemm3")?), Some(fm.load_function("dense_gemm3h")?)), grp8,
+             Some(fm.load_function(&format!("exl3_gemm2_grouped_gu{hx}"))?), (Some(fm.load_function("dense_gemm3")?), Some(fm.load_function("dense_gemm3h")?), Some(fm.load_function("dense_gemm3hp")?)), grp8,
              // L-098: the HC up projection fused with the mix (default; BESPOKE_PF_UPMIX=0 off).
              (std::env::var("BESPOKE_PF_UPMIX").as_deref() != Ok("0")).then(|| fm.load_function("hc_upmix")).transpose()?)
         };
@@ -154,6 +156,7 @@ impl PrefillKernels {
             grp8,
             dense3,
             dense3h,
+            dense3hp,
             hc_upmix,
             rot_in: f(&rw("rot_rows_in"))?,
             rot_out: f(&rw("rot_rows_out"))?,
@@ -798,7 +801,9 @@ impl<'a> Engine<'a> {
         let ks = ksplit as i32;
         {
             let dst = if direct { &mut y } else { &mut part };
-            let mut b = s.launch_builder(d3);
+            // SD6 (cuda L-197): f16 weights through the pipelined kernel (bit-identical; BESPOKE_PF_DENSE3HP=0: off)
+            let dp = pk.dense3hp.as_ref().filter(|_| w.wtype == 0 && inp % 8 == 0 && std::env::var("BESPOKE_PF_DENSE3HP").as_deref() != Ok("0"));
+            let mut b = s.launch_builder(dp.unwrap_or(d3));
             b.arg(&w.data).arg(x).arg(dst).arg(&ti).arg(&oi).arg(&ii).arg(&ks).arg(&w.wtype);
             unsafe { b.launch(g3(out.div_ceil(64), t.div_ceil(64), ksplit, 128, 0))? };
         }

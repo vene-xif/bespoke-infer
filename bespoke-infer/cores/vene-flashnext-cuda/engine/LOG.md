@@ -2972,3 +2972,12 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
 - Inject dot products fused into hc_norm16_rows (4 partials per (row, stream) + an ordered reduce): KL 0.1533 → 0.1470
   (the bf16 weights read as stored), but hc_norm16_rows 632 → 1,293 ms (each block re-reads its weight slice: ~84 MB
   from L2 per call) — net loss; deleted.
+
+## L-197 · HC GEMM pipelined (small); the first-pass n-gram reads are drive-bound
+- dense_gemm3hp: dense_gemm3h for f16 weights with the next k step's weight fragments prefetched into registers and the
+  x tile double-buffered by cp.async; B fragments by ldmatrix.x4 (same values): pfab byte-identical; pf32k 617 → 587 /
+  604 ms (within noise of a few %). The HC down / inject GEMMs are bound by the weight reads repeated per 64-token
+  tile and the split-K structure, not by load latency. On (BESPOKE_PF_DENSE3HP=0: off).
+- First pass's n-gram wait at pf32k vs I/O depth: 256 → 471 ms (reads 1.2 ms), 512 → 715 ms (2.8 ms), 1024 → 548 ms
+  (4.5 ms): the drive is saturated (~210k reads/s); 256 stays. Strata pays the same reads since SD0 (its traced pf32k
+  idle 2.69 s vs ours 2.29 s).

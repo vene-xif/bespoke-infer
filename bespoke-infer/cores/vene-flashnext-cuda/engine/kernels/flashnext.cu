@@ -5917,6 +5917,100 @@ extern "C" __global__ void dense_gemm3(const half* __restrict__ w, const float* 
     }
 }
 
+// dense_gemm3hp (SD6): dense_gemm3h for f16 weights (wtype 0), pipelined — the next 64-wide k step's weight fragments are
+// loaded into registers and its x tile copied by cp.async while the current step's MMAs run (dense_gemm3h waited for
+// both at every step). Same grid, split-K chunks, k order, fragment roles and mma16816 sequence: bit-identical.
+// grid (ceil(out/64), ceil(T/64), ksplit), 128 threads; in % 8 == 0.
+__device__ __forceinline__ void cpa16zp(void* smem, const void* gmem, bool ok)
+{
+    const unsigned sa = (unsigned) __cvta_generic_to_shared(smem);
+    const int n = ok ? 16 : 0;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(sa), "l"(gmem), "r"(n));
+}
+extern "C" __global__ void __launch_bounds__(128) dense_gemm3hp(const half* __restrict__ w, const half* __restrict__ x, float* __restrict__ part,
+                                                                int T, int out, int in, int ksplit, int wtype)
+{
+    __shared__ __align__(16) half sX[2][64][64 + 8];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, q = lane & 3, gid = lane >> 2;
+    const int n0 = blockIdx.x * 64, m0 = blockIdx.y * 64, z = blockIdx.z;
+    const int kchunk = ((in + ksplit - 1) / ksplit + 63) / 64 * 64;
+    const int kb = z * kchunk, ke = min(in, kb + kchunk);
+    const int r0 = n0 + warp * 16 + gid, r1 = r0 + 8;
+    const half* w0 = w + (size_t) min(r0, out - 1) * in;
+    const half* w1 = w + (size_t) min(r1, out - 1) * in;
+    const bool v0 = r0 < out, v1 = r1 < out;
+    auto load_a = [&](uint32_t (&a)[4][4], int k0) {
+#pragma unroll
+        for (int kk = 0; kk < 4; ++kk)
+        {
+            const int k = k0 + kk * 16;
+            const bool in_k = k < ke;
+            a[kk][0] = (v0 && in_k) ? *(const uint32_t*) (w0 + k + 2 * q) : 0u;
+            a[kk][1] = (v1 && in_k) ? *(const uint32_t*) (w1 + k + 2 * q) : 0u;
+            a[kk][2] = (v0 && in_k) ? *(const uint32_t*) (w0 + k + 8 + 2 * q) : 0u;
+            a[kk][3] = (v1 && in_k) ? *(const uint32_t*) (w1 + k + 8 + 2 * q) : 0u;
+        }
+    };
+    auto load_x = [&](int st, int k0) {
+        // 64 rows x 64 halves: 512 chunks of 8 halves, 4 per thread (dense_gemm3h zero-filled rows >= T and k >= ke)
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+        {
+            const int ch = threadIdx.x + i * 128, r = ch >> 3, cc = (ch & 7) * 8;
+            const bool ok = m0 + r < T && k0 + cc < ke;
+            cpa16zp(&sX[st][r][cc], x + (size_t) (ok ? m0 + r : 0) * in + (ok ? k0 + cc : 0), ok);
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+    };
+    float c[8][4];
+#pragma unroll
+    for (int g = 0; g < 8; ++g) c[g][0] = c[g][1] = c[g][2] = c[g][3] = 0.f;
+    uint32_t a[4][4], an[4][4];
+    int st = 0;
+    if (kb < ke) { load_a(a, kb); load_x(0, kb); }
+    for (int k0 = kb; k0 < ke; k0 += 64)
+    {
+        const bool more = k0 + 64 < ke;
+        if (more) { load_x(st ^ 1, k0 + 64); load_a(an, k0 + 64); asm volatile("cp.async.wait_group 1;\n" ::); }
+        else asm volatile("cp.async.wait_group 0;\n" ::);
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < 4; ++kk)
+        {
+            if (k0 + kk * 16 >= ke) break;
+#pragma unroll
+            for (int g = 0; g < 8; g += 2)
+            {
+                // B fragments of token groups g and g + 1 in one ldmatrix.x4 (the same values the two 32-bit loads gave)
+                const int rr = (g + (lane >> 4)) * 8 + (lane & 7), cc = kk * 16 + ((lane >> 3) & 1) * 8;
+                const unsigned sa = (unsigned) __cvta_generic_to_shared(&sX[st][rr][cc]);
+                uint32_t b0, b1, b2, b3;
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                             : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"(sa));
+                mma16816(c[g], a[kk][0], a[kk][1], a[kk][2], a[kk][3], b0, b1);
+                mma16816(c[g + 1], a[kk][0], a[kk][1], a[kk][2], a[kk][3], b2, b3);
+            }
+        }
+        __syncthreads();
+        if (more)
+        {
+#pragma unroll
+            for (int kk = 0; kk < 4; ++kk)
+#pragma unroll
+                for (int e = 0; e < 4; ++e) a[kk][e] = an[kk][e];
+        }
+        st ^= 1;
+    }
+    float* y = part + (size_t) z * T * out;
+#pragma unroll
+    for (int g = 0; g < 8; ++g)
+    {
+        int t0 = m0 + g * 8 + 2 * q;
+        if (t0 < T) { if (v0) y[(size_t) t0 * out + r0] = c[g][0]; if (v1) y[(size_t) t0 * out + r1] = c[g][2]; }
+        if (t0 + 1 < T) { if (v0) y[(size_t) (t0 + 1) * out + r0] = c[g][1]; if (v1) y[(size_t) (t0 + 1) * out + r1] = c[g][3]; }
+    }
+}
+
 // dense_gemm3h (cuda L-148): dense_gemm3 with x already f16 (the HC norm writes its rows as f16; same values as
 // dense_gemm3's own rounding, bit-identical).
 extern "C" __global__ void dense_gemm3h(const half* __restrict__ w, const half* __restrict__ x, float* __restrict__ part, int T, int out, int in,
