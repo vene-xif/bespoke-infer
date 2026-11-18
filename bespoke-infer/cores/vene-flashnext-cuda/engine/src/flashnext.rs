@@ -2056,6 +2056,10 @@ pub struct Engine<'a> {
     pub(crate) ng_m_dev: CudaSlice<f32>,
     pub(crate) prm_m_dev: CudaSlice<i32>,
     pub(crate) logits_m_dev: CudaSlice<f32>,
+    /// cuda L-185 (WORKPLAN P1a): the verify graph's top-32 candidates per row ([8][64] i32: ids, then value bits),
+    /// written by the graph into mapped host memory (host pointer, device pointer); 0 until spec_buffers.
+    pub(crate) cands_host: usize,
+    pub(crate) cands_dev: u64,
     pub(crate) hs_m_dev: CudaSlice<f32>,
     pub(crate) graphs_m: HashMap<(usize, usize), cudarc::driver::CudaGraph>,
     /// Speculation rollback (state restore + GDN / PLE replay) per (rows, kept rows), captured (L-112).
@@ -3601,6 +3605,8 @@ impl<'a> Engine<'a> {
             ng_m_dev,
             prm_m_dev,
             logits_m_dev,
+            cands_host: 0,
+            cands_dev: 0,
             hs_m_dev,
             graphs_m: HashMap::new(),
             graphs_rb: HashMap::new(),
@@ -5136,6 +5142,34 @@ impl<'a> Engine<'a> {
 
     /// Each of `t` logit rows' top-32 (id, logit), descending (ties: lower id): two-phase kernels with 8 candidates per
     /// thread, then 32 ids + logits per row copied to the host instead of the whole vocabulary.
+    /// cuda L-185: the verify graph computes the candidates itself (BESPOKE_CANDS_GRAPH=0: after the graph, topk_rows).
+    pub(crate) fn cands_graph_on() -> bool {
+        static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *V.get_or_init(|| std::env::var("BESPOKE_CANDS_GRAPH").as_deref() != Ok("0"))
+    }
+
+    /// topk_rows' two launches for `t` rows of `lg`, writing [t][64] (ids, value bits) at device pointer `out`.
+    pub(crate) fn topk_rows_into(&self, s: &Arc<cudarc::driver::CudaStream>, lg: &CudaSlice<f32>, t: usize, out: u64) -> Result<()> {
+        const G: usize = 64;
+        let (n, m) = (self.cfg.vocab_size as i32, (G * 32) as i32);
+        let (mut cv, mut ci) = (tmp::<f32>(s, t * G * 32)?, tmp::<i32>(s, t * G * 32)?);
+        let mut b = s.launch_builder(&self.k.topk32_part_rows);
+        b.arg(lg).arg(&n).arg(&mut cv).arg(&mut ci);
+        unsafe { b.launch(LaunchConfig { grid_dim: (G as u32, t as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 })? };
+        let mut b = s.launch_builder(&self.k.topk32_merge_rows);
+        b.arg(&cv).arg(&ci).arg(&m).arg(&out);
+        unsafe { b.launch(grid(t, 1024, 0))? };
+        Ok(())
+    }
+
+    /// Rows of [t][64] (ids, value bits) as topk_rows returns them.
+    pub(crate) fn parse_cands(h: &[i32], t: usize) -> Vec<Vec<(u32, f32)>> {
+        (0..t)
+            .map(|r| (0..32).filter(|&j| h[r * 64 + j] >= 0 && h[r * 64 + j] != 0x7fffffff)
+                .map(|j| (h[r * 64 + j] as u32, f32::from_bits(h[r * 64 + 32 + j] as u32))).collect())
+            .collect()
+    }
+
     pub(crate) fn topk_rows(&self, lg: &CudaSlice<f32>, t: usize) -> Result<Vec<Vec<(u32, f32)>>> {
         let s = self.gpu.stream.clone();
         let v = self.cfg.vocab_size;

@@ -1460,7 +1460,12 @@ impl<'a> Engine<'a> {
         self.spec_toks = tokens.to_vec();
         s.synchronize()?;
         let hz3 = std::time::Instant::now();
-        let lg = if self.cands_mode {
+        let lg = if self.cands_mode && Self::cands_graph_on() && self.cands_dev != 0 {
+            let h = unsafe { std::slice::from_raw_parts(self.cands_host as *const i32, t * 64) };
+            let h: Vec<i32> = h.iter().map(|x| unsafe { std::ptr::read_volatile(x) }).collect();
+            self.last_cands = Self::parse_cands(&h, t);
+            vec![]
+        } else if self.cands_mode {
             self.last_cands = self.topk_rows(&self.logits_m_dev, t)?;
             vec![]
         } else {
@@ -1494,6 +1499,17 @@ impl<'a> Engine<'a> {
     fn spec_buffers(&mut self) -> Result<()> {
         let c = self.cfg.clone();
         let s = self.gpu.stream.clone();
+        if self.cands_host == 0 {
+            // the verify graph's candidates in mapped host memory (cuda L-185)
+            let mut p: *mut std::ffi::c_void = std::ptr::null_mut();
+            let r = unsafe { cudarc::driver::sys::cuMemHostAlloc(&mut p, 8 * 64 * 4, cudarc::driver::sys::CU_MEMHOSTALLOC_DEVICEMAP) };
+            ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "cuMemHostAlloc (candidates): {r:?}");
+            let mut d: cudarc::driver::sys::CUdeviceptr = 0;
+            let r = unsafe { cudarc::driver::sys::cuMemHostGetDevicePointer_v2(&mut d, p, 0) };
+            ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "cuMemHostGetDevicePointer (candidates): {r:?}");
+            self.cands_host = p as usize;
+            self.cands_dev = d;
+        }
         if Self::gdn_commit_on() {
             // D.S.W11 G1: per-row terms at 8-row capacity (layer-major) and the per-GDN-layer state pointer tables,
             // instead of the snapshot (113 MB) and the per-layer rollback inputs.
@@ -1817,8 +1833,33 @@ impl<'a> Engine<'a> {
                 let p = format!("{P}.layers.{l}.linear_attn");
                 // D.S.W11 G2 (with the G1 verify): qkv and z in one count-2 launch sequence.
                 let qz = if commit && self.dense.contains_key(&format!("{p}.in_proj_ab.weight")) { self.lin_qz(l, &mixed, t)? } else { None };
+                let abn = format!("{p}.in_proj_ab.weight");
+                // cuda L-185 (Strata's side mixer, SIDE_MIXER=2 on sm_86): the a / b gates on one side stream and the z
+                // projection on another, beside qkv (z is read only after the recurrence); each output the in-line
+                // launch's. Opt-in (BESPOKE_GDN_SIDE=1 / feature gdnside): token-exact but no gain in-run on the 3090
+                // (two memory-bound projections side by side), cuda L-185.
+                let side = commit && qz.is_none() && self.dense.contains_key(&abn)
+                    && (std::env::var("BESPOKE_GDN_SIDE").as_deref() == Ok("1") || bespoke_cpu::ab_feature("gdnside"));
+                let mut side_ab: Option<CudaSlice<f32>> = None;
+                let (sa, sb) = (self.mix_stream.clone(), self.sh_stream.clone());
                 let (qkv, z) = if qz.is_some() {
                     (tmp::<f32>(&s, 1)?, tmp::<f32>(&s, 1)?)
+                } else if side {
+                    let ev = s.record_event(None)?;
+                    sa.wait(&ev)?;
+                    sb.wait(&ev)?;
+                    *self.st_over.borrow_mut() = Some(sa.clone());
+                    let ab = self.gemv_t(&abn, &mixed, t);
+                    *self.st_over.borrow_mut() = Some(sb.clone());
+                    let zr = self.lins(&[format!("{p}.in_proj_z")], &mixed, t);
+                    *self.st_over.borrow_mut() = None;
+                    side_ab = Some(ab?);
+                    let z = zr?.pop().unwrap();
+                    let qkv = self.lins(&[format!("{p}.in_proj_qkv")], &mixed, t)?.pop().unwrap();
+                    let (ea, eb) = (sa.record_event(None)?, sb.record_event(None)?);
+                    s.wait(&ea)?;
+                    s.wait(&eb)?;
+                    (qkv, z)
                 } else {
                     {
                         let mut pr = self.lins(&[format!("{p}.in_proj_qkv"), format!("{p}.in_proj_z")], &mixed, t)?;
@@ -1828,10 +1869,12 @@ impl<'a> Engine<'a> {
                 };
                 self.mts("G qkv/z proj")?;
                 // D.S.W11 G2 with the G1 verify: one GEMV over the merged in_proj_ab rows, a / b read at row stride 2·nv.
-                let abn = format!("{p}.in_proj_ab.weight");
                 if commit && self.dense.contains_key(&abn) {
                     let nv = c.linear_num_value_heads;
-                    let ab = self.gemv_t(&abn, &mixed, t)?;
+                    let ab = match side_ab.take() {
+                        Some(ab) => ab,
+                        None => self.gemv_t(&abn, &mixed, t)?,
+                    };
                     self.mts("G ab proj")?;
                     let outs = match qz.as_ref() {
                         // qkv rows contiguous at [0, t·nq), z rows at stride nq after them.
@@ -1839,6 +1882,16 @@ impl<'a> Engine<'a> {
                         None => self.gdn_core_rows_m(l, &qkv.slice(..), &z.slice(..), &ab.slice(..), &ab.slice(nv..), t, true, 2 * nv, 0)?,
                     };
                     self.mts("G conv+rec core")?;
+                    if side {
+                        // the branches' buffers are freed on their streams after the core read them, then they rejoin
+                        let ev = s.record_event(None)?;
+                        sa.wait(&ev)?;
+                        sb.wait(&ev)?;
+                        drop((ab, z));
+                        let (ea, eb) = (sa.record_event(None)?, sb.record_event(None)?);
+                        s.wait(&ea)?;
+                        s.wait(&eb)?;
+                    }
                     let o = self.lin_rows(&format!("{p}.out_proj"), &outs, t)?;
                     self.mts("G out-proj")?;
                     self.mark("m_gdn")?;
@@ -1926,6 +1979,10 @@ impl<'a> Engine<'a> {
         self.mts("head hc")?;
         let lg = self.lin_rows("lm_head", &mixed, t)?;
         s.memcpy_dtod(&lg, &mut self.logits_m_dev.slice_mut(0..t * c.vocab_size))?;
+        if Self::cands_graph_on() && self.cands_dev != 0 {
+            // WORKPLAN P1a: the rows' top-32 candidates in the graph, into mapped host memory
+            self.topk_rows_into(&s, &lg, t, self.cands_dev)?;
+        }
         self.mts("head lm")?;
         Ok(())
     }
