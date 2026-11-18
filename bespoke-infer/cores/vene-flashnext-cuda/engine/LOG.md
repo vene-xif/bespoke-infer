@@ -3011,3 +3011,20 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
   (BESPOKE_PF_GDN_NORMF=0: off).
 - w16: prefill's f16 copies of packed / HC weights kept for the layer's micro-batches (cleared with pf_wcache, budget
   BESPOKE_PF_W16_MIB 96): pfab byte-identical; w5_to_f16 24 → 0 ms per 8k of prompt.
+
+## L-200 · Warm-up OOM (fixed); prefill: int8 codes by byte permute, GDN a / b in one launch, 128-wide hg7 tiles below 1,024 blocks
+- g8 gate (after L-199): our decode looked +11 % at dec8k — the startup warm-up had failed: "[warmup] failed (serving
+  anyway): device alloc ... out of memory" (prefill.rs PLE conv), the w16 copies (96 MB budget) not in the pass's pool
+  reserve; the first jobs then ran cold. Budget 28 MB (a layer's two HCs, 26.4 MB) and counted in the reserve
+  (pf_w16_budget): warm-up completes again. g8's decode numbers are void; its pf32k: 2,553 / 2,496 / 2,486 / 2,456
+  vs Strata 2,657 / 2,633 / 2,597 / 2,604 tok/s.
+- attn_q8b: the int8 K / V codes to f16 pairs by __byte_perm(c ^ 0x80, 0x64) − 1152 (exact) instead of two I2F + pack:
+  pfab byte-identical; pf32k attn_q8 1,007 → 956 ms. Default (BESPOKE_PF_ATTN_Q8B=0: old).
+- GDN in_proj_b / _a (bf16, 48 columns each): two segments of one hg7bf launch on the 128-wide tiles (narrow: every
+  segment <= 128 columns): byte-identical; two 4k prompts hg7bf 115.5 → 57.5 ms (pf32k 275 → ~100 ms).
+  BESPOKE_PF_GDN_AB1=0 / BESPOKE_PF_HG_NARROW=0: off.
+- hg7 fill: launches of fewer than 1,024 256-wide blocks run the 128-wide tiles (out_proj N = 2,560 over 1,024 rows: 80
+  → 160 blocks, two an SM): byte-identical; two 4k prompts hg7 733 → 630 (< 164) → 614 (< 330) → 602 ms (< 700 = all);
+  default 1,024 (BESPOKE_PF_HG_FILL=N, 0 off). pf32k trace: hg7 2,370 → 1,992 ms; kernels 11,326 (L-199 start) →
+  10,940 ms vs Strata 10,484. This run's window 14.2 s: the n-gram reads were slow (fetch wait 2.26 s vs 1.44-1.58,
+  mean read 1.88 ms vs 1.42) — the drive, not the change.

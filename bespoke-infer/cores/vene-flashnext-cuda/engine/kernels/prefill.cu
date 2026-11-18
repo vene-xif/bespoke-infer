@@ -2177,12 +2177,25 @@ __device__ __forceinline__ uint32_t q8_h2(int lo, int hi)
     __half2 h = __halves2half2(__int2half_rn(lo), __int2half_rn(hi));
     return *reinterpret_cast<uint32_t*>(&h);
 }
+// Two int8 codes (byte 0 and byte 1 of `two`) as an exact half2: (code ^ 0x80) under the f16 exponent of 1024 is
+// 1024 + code + 128; minus 1152 (exact for integers below 2048). Same values as q8_h2, without the I2F conversions.
+__device__ __forceinline__ uint32_t q8_h2b(uint32_t two)
+{
+    const uint32_t x = __byte_perm(two ^ 0x8080u, 0x64u, 0x4140);
+    __half2 h = __hsub2(*reinterpret_cast<const __half2*>(&x), __half2half2(__ushort_as_half(0x6480)));
+    return *reinterpret_cast<uint32_t*>(&h);
+}
+template <bool B> __device__ __forceinline__ uint32_t q8_pair(const signed char* p)   // p[0], p[1]; p even
+{
+    if (B) return q8_h2b(*reinterpret_cast<const unsigned short*>(p));
+    return q8_h2(p[0], p[1]);
+}
 __device__ __forceinline__ void q8_cp16(void* dst, const void* src)
 {
     uint32_t d = (uint32_t) __cvta_generic_to_shared(dst);
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(d), "l"(src));
 }
-extern "C" __global__ void __launch_bounds__(128, 3) attn_q8(const float* __restrict__ q, const float* __restrict__ gate,
+template <bool FB> __device__ __forceinline__ void attn_q8_t(const float* __restrict__ q, const float* __restrict__ gate,
     const unsigned char* __restrict__ rk, const unsigned char* __restrict__ rv, const int* __restrict__ sel, int sel_stride,
     const int* __restrict__ n_sel, float* __restrict__ out, int nh, int nkv, int p0, float scale)
 {
@@ -2247,7 +2260,7 @@ extern "C" __global__ void __launch_bounds__(128, 3) attn_q8(const float* __rest
             for (int ks = 0; ks < 4; ++ks)
             {
                 const int d = ks * 16 + 2 * q4;
-                const uint32_t b0 = q8_h2(kr[d], kr[d + 1]), b1 = q8_h2(kr[d + 8], kr[d + 9]);
+                const uint32_t b0 = q8_pair<FB>(kr + d), b1 = q8_pair<FB>(kr + d + 8);
                 mma_f16(cc, qa[ks][0], qa[ks][1], qa[ks][2], qa[ks][3], b0, b1);
             }
             const int kc = nt * 8 + 2 * q4;
@@ -2304,8 +2317,17 @@ extern "C" __global__ void __launch_bounds__(128, 3) attn_q8(const float* __rest
                 for (int j = 0; j < 8; ++j)
                 {
                     const int dcol = j * 8 + gid;
-                    const uint32_t b0 = q8_h2(sV[w][k0][dcol], sV[w][k0 + 1][dcol]);
-                    const uint32_t b1 = q8_h2(sV[w][k0 + 8][dcol], sV[w][k0 + 9][dcol]);
+                    uint32_t b0, b1;
+                    if (FB)
+                    {
+                        b0 = q8_h2b((uint32_t) (unsigned char) sV[w][k0][dcol] | ((uint32_t) (unsigned char) sV[w][k0 + 1][dcol] << 8));
+                        b1 = q8_h2b((uint32_t) (unsigned char) sV[w][k0 + 8][dcol] | ((uint32_t) (unsigned char) sV[w][k0 + 9][dcol] << 8));
+                    }
+                    else
+                    {
+                        b0 = q8_h2(sV[w][k0][dcol], sV[w][k0 + 1][dcol]);
+                        b1 = q8_h2(sV[w][k0 + 8][dcol], sV[w][k0 + 9][dcol]);
+                    }
                     mma_f16(o[j], a0, a1, a2, a3, b0, b1);
                 }
             }
@@ -2333,6 +2355,16 @@ extern "C" __global__ void __launch_bounds__(128, 3) attn_q8(const float* __rest
             }
     }
 }
+
+// attn_q8b: attn_q8 with the codes converted by q8_h2b (same values; bit-identical)
+extern "C" __global__ void __launch_bounds__(128, 3) attn_q8(const float* __restrict__ q, const float* __restrict__ gate,
+    const unsigned char* __restrict__ rk, const unsigned char* __restrict__ rv, const int* __restrict__ sel, int sel_stride,
+    const int* __restrict__ n_sel, float* __restrict__ out, int nh, int nkv, int p0, float scale)
+{ attn_q8_t<false>(q, gate, rk, rv, sel, sel_stride, n_sel, out, nh, nkv, p0, scale); }
+extern "C" __global__ void __launch_bounds__(128, 3) attn_q8b(const float* __restrict__ q, const float* __restrict__ gate,
+    const unsigned char* __restrict__ rk, const unsigned char* __restrict__ rv, const int* __restrict__ sel, int sel_stride,
+    const int* __restrict__ n_sel, float* __restrict__ out, int nh, int nkv, int p0, float scale)
+{ attn_q8_t<true>(q, gate, rk, rv, sel, sel_stride, n_sel, out, nh, nkv, p0, scale); }
 
 extern "C" __global__ void __launch_bounds__(256) attn_tile(const float* __restrict__ q, const float* __restrict__ gate,
     const half* __restrict__ kcache, const half* __restrict__ vcache, const unsigned* __restrict__ bm, int words,

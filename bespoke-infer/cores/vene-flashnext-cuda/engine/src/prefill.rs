@@ -86,6 +86,11 @@ pub struct PrefillKernels {
     hc_upmix: Option<CudaFunction>,
 }
 
+/// The per-layer f16 weight copies' budget (prefill.rs w16; BESPOKE_PF_W16_MIB, default 28: a layer's two HCs, 26.4 MB).
+fn pf_w16_budget() -> usize {
+    std::env::var("BESPOKE_PF_W16_MIB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(28) << 20
+}
+
 /// SD7: gdnc_scan's fused gated-norm arguments (device pointers; out null = write oraw).
 struct GdnNorm {
     z: u64,
@@ -204,7 +209,8 @@ impl PrefillKernels {
             hc_mix: f("hc_mix_rows")?,
             hc_inject: f("hc_inject_rows")?,
             hc_inject_norm: f("hc_inject_norm_rows")?,
-            attn_q8: f("attn_q8")?,
+            // attn_q8b: the int8 codes to f16 by byte permute + subtract (same values; BESPOKE_PF_ATTN_Q8B=0: attn_q8)
+            attn_q8: f(if std::env::var("BESPOKE_PF_ATTN_Q8B").as_deref() == Ok("0") { "attn_q8" } else { "attn_q8b" })?,
             hc_norm16: f("hc_norm16_rows")?,
             conv4: f("conv4_seq")?,
             conv4_par: f("conv4_par")?,
@@ -327,13 +333,13 @@ impl<'a> Engine<'a> {
     }
 
     /// `w0`'s f16 scratch copy when prefill reads it that way (pf_f16), kept for the layer's other micro-batches (SD6: the
-    /// HC weights were converted once per micro-batch; cleared with pf_wcache; BESPOKE_PF_W16_MIB budget, default 96,
-    /// 0 = off). Same values.
+    /// HC weights were converted once per micro-batch; cleared with pf_wcache; BESPOKE_PF_W16_MIB budget, default 28 =
+    /// a layer's two HCs, counted in the pass's pool reserve; 0 = off). Same values.
     pub(crate) fn w16(&self, name: &str, w0: &crate::flashnext::Dense) -> Result<Option<std::rc::Rc<crate::flashnext::Dense>>> {
         if !Self::pf_f16(name, w0) {
             return Ok(None);
         }
-        let budget = std::env::var("BESPOKE_PF_W16_MIB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(96) << 20;
+        let budget = pf_w16_budget();
         let mut c = self.pf_w16.borrow_mut();
         if let Some(d) = c.0.get(name) {
             return Ok(Some(d.clone()));
@@ -476,7 +482,16 @@ impl<'a> Engine<'a> {
             // in isolation on wide-N shapes, not resolvable served; =0: gg_hgemm4. All three give the same outputs.
             let hg7v = std::env::var("BESPOKE_PF_HG7").unwrap_or_default();
             let hg7 = hg7v != "0";
-            let bn = if hg7v == "rule" && !(k >= 4096 || m < 1024) { 128 } else { 256 };
+            // narrow outputs (every segment <= 128 columns, e.g. the GDN in_proj_a / _b, 48 each) on the 128-wide tiles:
+            // half the wasted columns per block, same outputs (BESPOKE_PF_HG_NARROW=0: 256)
+            let narrow = segs.iter().all(|sg| sg.2 <= 128) && std::env::var("BESPOKE_PF_HG_NARROW").as_deref() != Ok("0");
+            // fill (cuda L-200): launches of fewer than 1,024 256-wide blocks → the 128-wide tiles (two blocks an SM; e.g.
+            // out_proj N = 2,560 over 1,024 rows: 80 → 160 blocks); same outputs. Two 4k prompts: hg7 733 ms at 256 →
+            // 630 (< 164 blocks) → 602 (< 700); BESPOKE_PF_HG_FILL=N blocks, 0: off
+            let b256: usize = m.div_ceil(128) * segs.iter().map(|sg| sg.2.div_ceil(256)).sum::<usize>();
+            let fill_lim: usize = std::env::var("BESPOKE_PF_HG_FILL").ok().and_then(|v| v.parse().ok()).unwrap_or(1024);
+            let fill = b256 < fill_lim;
+            let bn = if narrow || fill || (hg7v == "rule" && !(k >= 4096 || m < 1024)) { 128 } else { 256 };
             let mut sg = Hg4Segs { s: [Hg4Seg { w: 0, y: 0, n: 0, tile0: 0, ldy: 0, n_off: 0 }; 4], ns: segs.len() as i32, _pad: 0 };
             let mut tiles = 0i32;
             for (i, &(w, y, n, ldy, n_off)) in segs.iter().enumerate() {
@@ -860,6 +875,30 @@ impl<'a> Engine<'a> {
 
     fn m128() -> bool {
         std::env::var("BESPOKE_PF_DENSE_M128").as_deref() != Ok("0")
+    }
+
+    /// The GDN in_proj_b / _a (bf16, 48 columns each) as two segments of one hg7bf launch (dense_rows_w's bf16 hg path,
+    /// the same tiles: same outputs). None when that path would not apply. BESPOKE_PF_GDN_AB1=0: off.
+    fn gdn_ab_rows(&self, p: &str, x: &CudaSlice<f32>, t: usize) -> Result<Option<(CudaSlice<f32>, CudaSlice<f32>)>> {
+        use cudarc::driver::DevicePtr;
+        let (nb, na) = (format!("{p}.in_proj_b.weight"), format!("{p}.in_proj_a.weight"));
+        let (Some(wb), Some(wa)) = (self.dense.get(&nb), self.dense.get(&na)) else { return Ok(None) };
+        let inp = wb.shape.iter().skip(1).product::<usize>();
+        let min_n: usize = std::env::var("BESPOKE_PF_BF_HG_MIN_N").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let mode = std::env::var("BESPOKE_PF_DENSE").unwrap_or_default();
+        if std::env::var("BESPOKE_PF_GDN_AB1").as_deref() == Ok("0") || t < 256 || t <= 8 || wb.wtype != 1 || wa.wtype != 1
+            || inp % 32 != 0 || wa.shape.iter().skip(1).product::<usize>() != inp || self.gg_k.is_none() || mode == "v1" || mode == "f32"
+            || std::env::var("BESPOKE_PF_BF_HG").as_deref() == Ok("0") || std::env::var("BESPOKE_PF_BF16X").as_deref() == Ok("0")
+            || wb.shape[0] < min_n || wa.shape[0] < min_n || Self::pf_f16(&nb, wb) || Self::pf_f16(&na, wa) {
+            return Ok(None);
+        }
+        let s = self.gpu.stream.clone();
+        let (ob, oa) = (wb.shape[0], wa.shape[0]);
+        let yb = tmp::<f32>(&s, t * ob)?;
+        let ya = tmp::<f32>(&s, t * oa)?;
+        let segs = [(wb.data.device_ptr(&s).0, yb.device_ptr(&s).0, ob, ob, 0), (wa.data.device_ptr(&s).0, ya.device_ptr(&s).0, oa, oa, 0)];
+        self.hg4_rows_t(x, inp, t, &segs, true)?;
+        Ok(Some((yb, ya)))
     }
 
     /// SD6: the HC down and inject projections in one pass over the f16 rows (dense_gemm3hp_inj: the inject's split-K
@@ -2325,7 +2364,7 @@ impl<'a> Engine<'a> {
         // at 200k; the 200k prompt's last pass ran out of memory there once the staging copy was counted).
         let qsa_scores = if p0 + t > c.indexer_budget { ub.min(t) * (p0 + t) / c.indexer_compress_ratio.max(1) * 4 } else { 0 };
         let reserve: usize = std::env::var("BESPOKE_PF_POOL_RESERVE_MIB").ok().and_then(|v| v.parse::<usize>().ok()).map(|m| m << 20)
-            .unwrap_or((320 << 20) + t * 64 * 1024 + kv_stage + qsa_scores);
+            .unwrap_or((320 << 20) + t * 64 * 1024 + kv_stage + qsa_scores + pf_w16_budget());
         // The pool is a plain synchronous allocation outside the stream-ordered memory pool (cuda LOG L-057): from the
         // stream-ordered pool, right after the elastic slots' stream-ordered free, part of it was not mapped when the
         // copy stream's pool copies reached it (Xid 31, copy-engine PDE fault). Both streams are drained and the
@@ -2819,8 +2858,10 @@ impl<'a> Engine<'a> {
             }
             None => (self.exl3_rows(&names[0], x, t)?, self.exl3_rows(&names[1], x, t)?),
         };
-        let bb = self.dense_rows(&format!("{p}.in_proj_b.weight"), x, t)?;
-        let a = self.dense_rows(&format!("{p}.in_proj_a.weight"), x, t)?;
+        let (bb, a) = match self.gdn_ab_rows(&p, x, t)? {
+            Some(v) => v,
+            None => (self.dense_rows(&format!("{p}.in_proj_b.weight"), x, t)?, self.dense_rows(&format!("{p}.in_proj_a.weight"), x, t)?),
+        };
         let ch = qkv.len() / t;
         let mut conv = tmp::<f32>(&s, t * ch)?;
         let cw = dget(&self.dense, &format!("{p}.conv1d.weight"))?;
