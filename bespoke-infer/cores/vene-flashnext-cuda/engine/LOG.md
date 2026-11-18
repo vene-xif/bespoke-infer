@@ -2799,3 +2799,20 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
   in-run neutral to slightly worse (8k mean window 30.1 vs 28.8 ms in-line) → opt-in BESPOKE_GDN_SIDE=1.
 - P1d: the QSA indexer branch re-measured in-run with a proven harness: neutral (8k 27.35 vs 27.99, 32k 25.73 vs
   26.14 ms mean window; within noise) → stays opt-in.
+
+## L-186 · n-gram table in 4 KiB Huffman pages (WORKPLAN P0a)
+- Format (`crates/model/src/ngram_pages.rs`, packer `ngram_pages`): 19 rows per page-aligned 4,096-byte page — u16
+  bit offsets, the rows' sign+mantissa bytes at fixed positions, their exponents in a 1,018-byte region coded with one
+  per-table canonical Huffman code (package-merge, ≤ 12 bits, built from 1/32 of the table, seen symbols only). Pages
+  that do not fit, or hold an exponent the code lacks, spill: a page bitmap (rank-indexed) + raw BF16 rows in a side file.
+  A row read is exactly one aligned 4 KiB block.
+- Pack (254 s, every page decoded against its source before writing): 16,842,187 pages, 4,191 spilled (0.025 %),
+  **69.01 GB = 67.4 % of BF16** (pk12: ~78 GB). Code 2.594 bits per exponent (smoothing / clamp-limited codes:
+  2.83-2.85 bits and 61-100 % spill — package-merge over seen symbols is what makes the pages fit).
+- Engine: `NgSrc::Pages` (hot-set rows still served from pk12's in-memory hot set; other rows from the pages); chosen
+  when `ngram-pg.bin` exists, `BESPOKE_NGRAM_FMT=pk12` falls back.
+- Gates: file verify 2,004,192 rows (4,191 from spilled pages, the last row) bit-identical to BF16; pfab prefill
+  outputs byte-identical (4 cases, KL 0.153252 both); dbench 384/384 identical, same rounds / accepts; fresh-prompt
+  prefill (fng, interleaved ×2) 1,923-2,160 vs 1,879-2,170 tok/s — neutral; served abl dec8k / dec32k neutral.
+- **Verdict:** ADOPTED (default when the files exist). pk12 stays on disk as the fallback and hot-set source until
+  P0b's reader lands (the hot set is re-sourced then).

@@ -928,10 +928,19 @@ __device__ __forceinline__ void gq_cpu_doorbell_body(const int* __restrict__ idx
     }
     if (threadIdx.x == 0) { host[31] = t; host[33] = 1; host[34] = l; host[35] = nq; }
     float4* hx = (float4*) (host + GQC_X);
-    for (int i = threadIdx.x; i < t * h / 4; i += blockDim.x) hx[i] = ((const float4*) x)[i];
+    if (x)   // x == null: gq_x_to_host copied the rows already (cuda L-185, beside the router GEMV)
+        for (int i = threadIdx.x; i < t * h / 4; i += blockDim.x) hx[i] = ((const float4*) x)[i];
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) { const unsigned s2 = *seq + 1; *seq = s2; __threadfence_system(); host[0] = (int) s2; }
+}
+// cuda L-185 (WORKPLAN P4): the doorbell's input rows to the mapped host block, many blocks, on a side stream beside the
+// router GEMV (the rows exist before routing); the fused head then rings the doorbell without copying them.
+extern "C" __global__ void gq_x_to_host(const float* __restrict__ x, int n4, volatile int* host)
+{
+    float4* hx = (float4*) (host + GQC_X);
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += gridDim.x * blockDim.x) hx[i] = ((const float4*) x)[i];
+    __threadfence_system();
 }
 extern "C" __global__ void gq_cpu_doorbell(const int* __restrict__ idx, int nq, const float* __restrict__ x, int t, int h, int l,
                                            const int* __restrict__ resid, int n_exp, volatile int* host, unsigned* __restrict__ seq)

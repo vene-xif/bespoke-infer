@@ -30,7 +30,7 @@ Standing at L-184 (same session, ms/token ours vs Strata): sampled dec8k 11.3 vs
 greedy dec8k 10.4-10.7 vs 9.1-9.4, dec32k 11.1-11.7 vs 9.7-10.1. Per round at parity under nsys graph tracing. Build
 with `cargo build --release -p vene-flashnext-cuda` (plain builds skip the CUDA crate); prove A/Bs with `spinctl`.
 
-- [ ] P0a **n-gram table in Huffman pages, 4 KiB-aligned** (was L1; owner 2026-11-18: before the reader, so the
+- [x] P0a (cuda L-186: 69.0 GB, 0.025 % spill, gates passed; pk12 kept until P0b re-sources the hot set) **n-gram table in Huffman pages, 4 KiB-aligned** (was L1; owner 2026-11-18: before the reader, so the
       reader is written once for the final format; quant-study 06, R3p; lossless, replaces pk12 on disk). Packing
       reads / writes ~180 GB on the n-gram NVMe: run it in a quiet window, never during a benchmark.
       Layout: **19 rows per 4,096-byte page, page-aligned** — 19 u16 row offsets, the 19 rows' sign+mantissa bytes

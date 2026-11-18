@@ -121,6 +121,9 @@ enum NgSrc {
     /// A GGUF's `per_layer_token_embd.weight` (IQ4_NL [160, rows]: 90 bytes per row) at this byte offset — the GGUF
     /// quant's own table, as Strata reads it (`--ple-gguf`; cuda L-143): 28.8 GB, stays in the page cache.
     Iq4(std::sync::Arc<memmap2::Mmap>, u64),
+    /// 4 KiB-aligned Huffman pages (`crate::ngram_pages`, WORKPLAN P0a: 67.4 % of BF16, one aligned page per row),
+    /// with the pk12 table's in-memory hot set in front.
+    Pages(crate::ngram_pages::PagedTable, crate::ngram_pack::PackedTable),
 }
 
 const IQ4_ROW: usize = 90;
@@ -131,6 +134,7 @@ impl NgSrc {
             NgSrc::Raw(f) => f.try_clone().ok().map(NgSrc::Raw),
             NgSrc::Packed(p) => p.try_clone().ok().map(NgSrc::Packed),
             NgSrc::Iq4(m, o) => Some(NgSrc::Iq4(m.clone(), *o)),
+            NgSrc::Pages(p, k) => Some(NgSrc::Pages(p.try_clone().ok()?, k.try_clone().ok()?)),
         }
     }
 
@@ -142,6 +146,7 @@ impl NgSrc {
                 Ok(b.chunks_exact(2).map(|c| bf16::from_le_bytes([c[0], c[1]]).to_f32()).collect())
             }
             NgSrc::Packed(p) => p.row(id),
+            NgSrc::Pages(p, k) => if k.in_hot(id) { k.row(id) } else { p.row(id) },
             NgSrc::Iq4(m, o) => {
                 debug_assert_eq!(dim, 160);
                 let a = (*o + id * IQ4_ROW as u64) as usize;
@@ -161,6 +166,7 @@ impl NgSrc {
                 let _ = f.read_exact_at(&mut b, id * (dim as u64) * 2);
             }
             NgSrc::Packed(p) => p.touch(id),
+            NgSrc::Pages(p, k) => if !k.in_hot(id) { p.touch(id) },
             NgSrc::Iq4(m, o) => {
                 let a = (*o + id * IQ4_ROW as u64) as usize;
                 if a + IQ4_ROW <= m.len() {
@@ -173,9 +179,9 @@ impl NgSrc {
 }
 
 impl NgramTable {
-    /// Whether rows come from the pk12 packing.
+    /// Whether rows come from a lossless packing (pk12 or the Huffman pages).
     pub fn packed(&self) -> bool {
-        matches!(self.file, NgSrc::Packed(_))
+        matches!(self.file, NgSrc::Packed(_) | NgSrc::Pages(..))
     }
 
     pub fn open(dir: &Path) -> Result<NgramTable> {
@@ -217,6 +223,13 @@ impl NgramTable {
             let m = unsafe { memmap2::Mmap::map(&f)? };
             let _ = m.advise(memmap2::Advice::Random);
             NgSrc::Iq4(std::sync::Arc::new(m), t.offset as u64)
+        } else if dir.join("ngram-pg.bin").exists() && dir.join("ngram-pk12.bin").exists()
+            && std::env::var("BESPOKE_NGRAM_FMT").as_deref() != Ok("pk12")
+        {
+            // WORKPLAN P0a: the Huffman pages, the pk12 table's hot set in front (BESPOKE_NGRAM_FMT=pk12: pk12 only)
+            let pg = crate::ngram_pages::PagedTable::open(dir)?;
+            eprintln!("[ngram] Huffman pages: {} rows", pg.n_rows());
+            NgSrc::Pages(pg, crate::ngram_pack::PackedTable::open(dir)?)
         } else if dir.join("ngram-pk12.bin").exists() {
             NgSrc::Packed(crate::ngram_pack::PackedTable::open(dir)?)
         } else {

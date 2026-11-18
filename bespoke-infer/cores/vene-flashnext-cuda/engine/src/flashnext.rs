@@ -7718,6 +7718,30 @@ impl<'a> Engine<'a> {
         let gl = self.store.gg_layers[l].unwrap();
         lts_mark(&mut self.layer_ts, &self.k, &self.stage_ctr, &s, l, 0)?;
         self.mts("M pre")?;
+        // cuda L-185 (WORKPLAN P4): the CPU tier's input rows go to the mapped host block on a side stream beside the
+        // router GEMV; the fused head then only rings the doorbell. Opt-in (BESPOKE_X_SIDE=1 / feature xside): in-run
+        // neutral to 1-3 % slower at 32k (cuda L-185).
+        let x_side = {
+            let (n0, k0) = (c.num_experts as i32, nr as i32);
+            route_warp_on(n0, k0) && t <= 8 && std::env::var("BESPOKE_GQ_UPLAN2").as_deref() != Ok("0")
+                && std::env::var("BESPOKE_ROUTE_CHECK").as_deref() != Ok("1") && std::env::var("BESPOKE_ROUTE_PLAN").as_deref() != Ok("0")
+                && !bespoke_cpu::ab_feature("rpsplit")
+                && crate::gg_cpu::cpu_early() && matches!(&self.gg_cpu, Some(g) if g.layer_ok[l])
+                && (std::env::var("BESPOKE_X_SIDE").as_deref() == Ok("1") || bespoke_cpu::ab_feature("xside"))
+        };
+        let x_ev = if x_side {
+            let ms = self.mix_stream.clone();
+            let ev = s.record_event(None)?;
+            ms.wait(&ev)?;
+            let g = self.gg_cpu.as_ref().unwrap();
+            let n4 = (t * h / 4) as i32;
+            let mut b = ms.launch_builder(&self.gg_k.as_ref().unwrap().x_to_host);
+            b.arg(x).arg(&n4).arg(&g.host_dev);
+            unsafe { b.launch(grid((t * h / 4).div_ceil(256).min(40), 256, 0))? };
+            Some(ms.record_event(None)?)
+        } else {
+            None
+        };
         let logits = self.gemv_t(&format!("{p}.gate.weight"), x, t)?;
         self.mts("R gemv")?;
         router_dump(&s, l, x, &logits, t)?;
@@ -7812,12 +7836,18 @@ impl<'a> Engine<'a> {
             let last_idx: u64 = if last_row { self.route_idx.device_ptr(&s).0 + (l * nr * 4) as u64 } else { 0 };
             let last_rec: u64 = if last_row { self.stage_rec.device_ptr(&s).0 + (l * nr * 4) as u64 } else { 0 };
             let (ti, hi2, li) = (t as i32, h as i32, l as i32);
+            let xp: u64 = if let Some(ev) = x_ev.as_ref() {
+                s.wait(ev)?;
+                0
+            } else {
+                x.device_ptr(&s).0
+            };
             let mut idx = self.route_all.slice_mut(base..base + nq);
             let mut rec = self.rec_all.slice_mut(base..base + nq);
             let range = self.gg_range.as_ref().unwrap();
             let mut b = s.launch_builder(&k.route_plan);
             b.arg(&logits).arg(&n).arg(&kk).arg(&mut idx).arg(&mut wts).arg(&ti).arg(&last_idx)
-                .arg(x).arg(&hi2).arg(&li).arg(&self.resid_dev).arg(&host).arg(&seq)
+                .arg(&xp).arg(&hi2).arg(&li).arg(&self.resid_dev).arg(&host).arg(&seq)
                 .arg(&self.cache.slot_tab).arg(&self.stage_tab_dev).arg(&mut self.stage_ctr).arg(&nst).arg(&store).arg(range).arg(&nexp)
                 .arg(&mut ue).arg(&mut uq).arg(&mut un).arg(&mut addr).arg(&mut rec_u).arg(&mut rec)
                 .arg(&cpu_cap).arg(&pn).arg(&abp).arg(&pnb).arg(&last_rec);

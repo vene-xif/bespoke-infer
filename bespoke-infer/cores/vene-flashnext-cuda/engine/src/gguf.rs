@@ -181,6 +181,7 @@ pub struct GgKernels {
     pub gq_plan: CudaFunction,
     pub gq_uplan: CudaFunction,
     pub route_plan: CudaFunction,
+    pub x_to_host: CudaFunction,
     pub gq_dn_static: CudaFunction,
     pub cpu_post: CudaFunction,
     pub cpu_doorbell: CudaFunction,
@@ -289,6 +290,7 @@ impl GgKernels {
             // gq_uplan2 (parallel dedup, identical outputs) unless BESPOKE_GQ_UPLAN2=0
             gq_uplan: m.load_function(if std::env::var("BESPOKE_GQ_UPLAN2").as_deref() == Ok("0") { "gq_uplan" } else { "gq_uplan2" })?,
             route_plan: m.load_function("gq_route_plan")?,
+            x_to_host: m.load_function("gq_x_to_host")?,
             gq_dn_static: m.load_function("gq_dn_static")?,
             cpu_post: m.load_function("gq_cpu_post")?,
             cpu_doorbell: m.load_function("gq_cpu_doorbell")?,

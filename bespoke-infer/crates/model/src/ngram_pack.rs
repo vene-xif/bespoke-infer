@@ -183,6 +183,11 @@ impl PackedTable {
         self.packed_row(r, b)
     }
 
+    /// Whether row `r` is in the in-memory hot set.
+    pub fn in_hot(&self, r: u64) -> bool {
+        self.hot.as_ref().is_some_and(|h| h.get(r).is_some())
+    }
+
     pub fn hot_rows(&self) -> usize {
         self.hot.as_ref().map_or(0, |h| h.len())
     }

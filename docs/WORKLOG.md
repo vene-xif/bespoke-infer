@@ -2065,3 +2065,6 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
 - (cuda L-184) Status 2026-11-18 ~01:15: served greedy 8k 10.4-10.7 vs Strata 9.1-9.4 ms/token, 32k 11.1-11.7 vs
   9.7-10.1; sampled 8k 11.3 vs 10.5, 32k 12.5-13.2 vs 10.9-11.0. Per round under graph tracing at parity. Open: what
   Strata gains untraced (overlap), the 32k KV overflow / evictions, the CPU tier at 32k sampled, in_proj_ab.
+- (cuda L-186, 2026-11-18) P0a done: n-gram table packed into 4 KiB Huffman pages, 69.0 GB (67.4 % of BF16), 0.025 %
+  of pages spilled; rows bit-identical, prefill byte-identical, decode 384/384, speed neutral. Default when present.
+  Next: P0b (Strata-style O_DIRECT reader on this format).

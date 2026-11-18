@@ -511,6 +511,8 @@ const GU_UNIT: usize = 8;
 /// Every job's expert over its rows of x [t][h]: out[q][h] for each job's output slots. Two pool phases: gate / up
 /// (work units of GU_UNIT rows of h), then down (each thread quantizes all of h for itself first: 640 values per row,
 /// cheaper than a third barrier). All jobs of a post are one layer's (one type pair).
+static SPIN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub fn forward(pool: &SpinPool, jobs: &[Job], x: &[f32], h: usize, inter: usize, out: *mut f32) {
     if jobs.is_empty() {
         return;
@@ -603,8 +605,15 @@ pub fn forward(pool: &SpinPool, jobs: &[Job], x: &[f32], h: usize, inter: usize,
                         ready[j].store(true, Ordering::Release);
                     }
                 } else {
-                    while !ready[j].load(Ordering::Acquire) {
-                        std::hint::spin_loop();
+                    if !ready[j].load(Ordering::Acquire) {
+                        // BESPOKE_CPU_PHASES: time a down task spins on its job's gate / up (cuda L-186)
+                        let tw = tm.then(std::time::Instant::now);
+                        while !ready[j].load(Ordering::Acquire) {
+                            std::hint::spin_loop();
+                        }
+                        if let Some(tw) = tw {
+                            SPIN_NS.fetch_add(tw.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        }
                     }
                     let (n0, n1) = (c * dc, ((c + 1) * dc).min(h));
                     let mut n = n0;
@@ -635,7 +644,8 @@ pub fn forward(pool: &SpinPool, jobs: &[Job], x: &[f32], h: usize, inter: usize,
             ST[1].fetch_add(t_1.elapsed().as_nanos() as u64, Relaxed);
             if ST[2].fetch_add(1, Relaxed) % 256 == 255 {
                 let f = |i: usize| ST[i].swap(0, Relaxed) as f64 / 256e3;
-                eprintln!("[gguf cpu forward] µs per call: prep {:.1}, pipelined gate/up + down {:.1}", f(0), f(1));
+                eprintln!("[gguf cpu forward] µs per call: prep {:.1}, pipelined gate/up + down {:.1}, down tasks spinning on gate / up {:.1} (summed over participants)",
+                          f(0), f(1), SPIN_NS.swap(0, Relaxed) as f64 / 256e3);
             }
         }
         return;

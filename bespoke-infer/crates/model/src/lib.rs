@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 
 pub mod flashnext;
 pub mod ngram_pack;
+pub mod ngram_pages;
 
 pub struct Checkpoint {
     pub root: PathBuf,
