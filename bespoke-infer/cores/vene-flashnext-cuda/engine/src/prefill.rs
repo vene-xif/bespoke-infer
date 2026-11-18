@@ -882,16 +882,21 @@ impl<'a> Engine<'a> {
     /// The GDN in_proj_b / _a (bf16, 48 columns each) as two segments of one hg7bf launch (dense_rows_w's bf16 hg path,
     /// the same tiles: same outputs). None when that path would not apply. BESPOKE_PF_GDN_AB1=0: off.
     fn gdn_ab_rows(&self, p: &str, x: &CudaSlice<f32>, t: usize) -> Result<Option<(CudaSlice<f32>, CudaSlice<f32>)>> {
+        self.bf_pair_rows(&format!("{p}.in_proj_b.weight"), &format!("{p}.in_proj_a.weight"), x, t)
+    }
+
+    /// Two bf16 linears over the same rows as two segments of one hg7bf launch (x converted once; dense_rows_w's bf16 hg
+    /// path, the same tiles: same outputs). None when that path would not apply. BESPOKE_PF_GDN_AB1=0: off.
+    fn bf_pair_rows(&self, nb: &str, na: &str, x: &CudaSlice<f32>, t: usize) -> Result<Option<(CudaSlice<f32>, CudaSlice<f32>)>> {
         use cudarc::driver::DevicePtr;
-        let (nb, na) = (format!("{p}.in_proj_b.weight"), format!("{p}.in_proj_a.weight"));
-        let (Some(wb), Some(wa)) = (self.dense.get(&nb), self.dense.get(&na)) else { return Ok(None) };
+        let (Some(wb), Some(wa)) = (self.dense.get(nb), self.dense.get(na)) else { return Ok(None) };
         let inp = wb.shape.iter().skip(1).product::<usize>();
         let min_n: usize = std::env::var("BESPOKE_PF_BF_HG_MIN_N").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
         let mode = std::env::var("BESPOKE_PF_DENSE").unwrap_or_default();
         if std::env::var("BESPOKE_PF_GDN_AB1").as_deref() == Ok("0") || t < 256 || t <= 8 || wb.wtype != 1 || wa.wtype != 1
             || inp % 32 != 0 || wa.shape.iter().skip(1).product::<usize>() != inp || self.gg_k.is_none() || mode == "v1" || mode == "f32"
             || std::env::var("BESPOKE_PF_BF_HG").as_deref() == Ok("0") || std::env::var("BESPOKE_PF_BF16X").as_deref() == Ok("0")
-            || wb.shape[0] < min_n || wa.shape[0] < min_n || Self::pf_f16(&nb, wb) || Self::pf_f16(&na, wa) {
+            || wb.shape[0] < min_n || wa.shape[0] < min_n || Self::pf_f16(nb, wb) || Self::pf_f16(na, wa) {
             return Ok(None);
         }
         let s = self.gpu.stream.clone();
@@ -2817,8 +2822,12 @@ impl<'a> Engine<'a> {
         let (h, hc) = (c.hidden_size, c.hc_count);
         let p = format!("{P}.layers.{l}.ple");
         let s = self.gpu.stream.clone();
-        let key = self.dense_rows(&format!("{p}.key_proj.weight"), &e, t)?;
-        let value = self.dense_rows(&format!("{p}.value_proj.weight"), &e, t)?;
+        // key / value over the same rows: one launch, one conversion of e (same outputs; BESPOKE_PF_GDN_AB1=0: two calls)
+        let (nk, nv) = (format!("{p}.key_proj.weight"), format!("{p}.value_proj.weight"));
+        let (key, value) = match self.bf_pair_rows(&nk, &nv, e, t)? {
+            Some(v) => v,
+            None => (self.dense_rows(&nk, e, t)?, self.dense_rows(&nv, e, t)?),
+        };
         let keyn = self.rmsnorm_rows(&key, &format!("{p}.norm_key.weight"), h, hc * t)?;
         let qn = self.rmsnorm_rows(hs, &format!("{p}.norm_query.weight"), h, hc * t)?;
         let mut gv = tmp::<f32>(&s, t * hc * h)?;
