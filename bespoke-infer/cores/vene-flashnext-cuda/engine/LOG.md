@@ -3140,3 +3140,19 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
   prefill.rs:3306 (attn_rows): out of memory", after "[kv] attention KV grown 133,072 → 262,144 positions". The
   greedy runs' 256k succeeded. C1's class (VRAM drifting at depth); now reproducible in a gate.
 - The reader's n-gram "fetch wait" (6.8 s at 256k) is gather-thread time, not GPU idle (plan ple-prefill-depth).
+
+## L-210 · 256k prefill out-of-memory fixed: one QSA score scratch per pass; allocation retry after a pool trim
+- Reproduced with BESPOKE_VRAM_LOG=1 (depth.sh 8k → 32k → 128k → 256k, 2 runs: 1 failure): every pass started with
+  1.5-2.0 GB free, but within the last pass used memory rose by 1.95 GB and the QSA block-score scratch (prefill.rs
+  attn_rows, 1,024 rows × depth / 4 floats, 243 MiB) found 45 MiB free. The scratch was allocated per attention
+  layer and micro-batch, each a little larger as depth grew; the stream-ordered pool kept the freed blocks (too small
+  to reuse) and mapped new memory (C1's "reservation grows with depth-sized temporaries").
+- Fix: (1) the scratch is allocated once per pass at the pass's deepest size, before the expert pool is sized from
+  free VRAM (so it is counted there instead of in the reserve), reused by every layer and micro-batch, dropped after
+  the prefill (BESPOKE_PF_QSA_SCRATCH=0: per call); (2) `tmp` retries a failed allocation once after draining the
+  stream and trimming the pool, logged under BESPOKE_VRAM_LOG (not while capturing a graph; BESPOKE_TMP_RETRY=0: off).
+- Verified: pfab byte-identical; 256k in 3 of 3 runs, 0 retries, minimum free VRAM at a pass end 1,133 / 1,197 /
+  1,165 MiB (was 45 MiB at the failure).
+- 256k pass log (BESPOKE_PF_TIME): the PLE rows are hidden (34 ms per pass after the first, 341 ms first); KV prefix
+  staging 51.5 GB over the prefill, hidden on the copy stream (2.2 ms waited); MoE ~2 s per 8k pass (expert streaming);
+  mixers 1.9 → 2.7 s per pass from 0 to 250k.

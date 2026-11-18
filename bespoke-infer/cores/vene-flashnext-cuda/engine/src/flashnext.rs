@@ -1971,6 +1971,8 @@ pub struct Engine<'a> {
     /// outside the micro-batch loop (`pf_x16_on`).
     pub(crate) pf_x16: std::cell::RefCell<Vec<(u64, usize, u8, CudaSlice<u16>)>>,
     pub(crate) pf_x16_on: std::cell::Cell<bool>,
+    /// C1 / L-210: the pass's QSA block-score scratch, allocated once at the pass's deepest size (prefill.rs attn_rows)
+    pub(crate) pf_qsa: std::cell::RefCell<Option<CudaSlice<f32>>>,
     pub(crate) gpu: &'a Gpu,
     /// Copy stream for staging misses (overlaps the main stream's compute of ready experts).
     pub(crate) copy: Arc<cudarc::driver::CudaStream>,
@@ -3731,6 +3733,7 @@ impl<'a> Engine<'a> {
             pf_gl: std::cell::RefCell::new(None),
             pf_x16: std::cell::RefCell::new(Vec::new()),
             pf_x16_on: std::cell::Cell::new(false),
+            pf_qsa: std::cell::RefCell::new(None),
             gpu,
             // BESPOKE_COPY_PRIORITY=1 (G.S): the staging-copy stream at the highest priority, so its blocks start as soon as
             // it is launched instead of queueing behind the main stream's kernels (phase 1 waits for it).
@@ -6933,7 +6936,23 @@ impl<'a> Engine<'a> {
 pub(crate) fn tmp<T: cudarc::driver::DeviceRepr>(stream: &Arc<cudarc::driver::CudaStream>, n: usize) -> Result<CudaSlice<T>> {
     let at = std::panic::Location::caller();
     // SAFETY: callers write every element before reading it.
-    match unsafe { stream.alloc::<T>(n) } {
+    let first = unsafe { stream.alloc::<T>(n) };
+    // L-210: on an out-of-memory error, drain the stream so its stream-ordered frees complete, trim the pool's free
+    // blocks back to the device and retry once (freed depth-sized temporaries are often slightly too small to reuse).
+    // Not while the stream is capturing a graph (no synchronize there). BESPOKE_TMP_RETRY=0: off.
+    let first = match first {
+        Err(_) if std::env::var("BESPOKE_TMP_RETRY").as_deref() != Ok("0") && !stream_capturing(stream) && stream.synchronize().is_ok() => {
+            trim_default_pool();
+            let r = unsafe { stream.alloc::<T>(n) };
+            if vram_log_on() {
+                vram_log(&format!("alloc retry after a pool trim ({} MiB at {}:{}): {}", (n * std::mem::size_of::<T>()) as f64 / 1048576.0,
+                                  at.file(), at.line(), if r.is_ok() { "ok" } else { "failed" }));
+            }
+            r
+        }
+        r => r,
+    };
+    match first {
         Ok(v) => Ok(v),
         Err(e) => {
             // WORKPLAN S2: an OOM names its buffer.
@@ -6941,6 +6960,24 @@ pub(crate) fn tmp<T: cudarc::driver::DeviceRepr>(stream: &Arc<cudarc::driver::Cu
                 vram_log(&format!("ALLOC FAILED {} MiB at {}:{}", (n * std::mem::size_of::<T>()) as f64 / 1048576.0, at.file(), at.line()));
             }
             Err(anyhow!("device alloc of {} bytes at {}:{}: {e}", n * std::mem::size_of::<T>(), at.file(), at.line()))
+        }
+    }
+}
+
+fn stream_capturing(stream: &Arc<cudarc::driver::CudaStream>) -> bool {
+    let mut st = cudarc::driver::sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE;
+    unsafe { cudarc::driver::sys::cuStreamIsCapturing(stream.cu_stream(), &mut st) };
+    st != cudarc::driver::sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE
+}
+
+/// The device's default stream-ordered pool trimmed to its in-use blocks.
+pub(crate) fn trim_default_pool() {
+    unsafe {
+        let mut pool: cudarc::driver::sys::CUmemoryPool = std::ptr::null_mut();
+        let mut dev: cudarc::driver::sys::CUdevice = 0;
+        cudarc::driver::sys::cuCtxGetDevice(&mut dev);
+        if cudarc::driver::sys::cuDeviceGetDefaultMemPool(&mut pool, dev) == cudarc::driver::sys::CUresult::CUDA_SUCCESS {
+            cudarc::driver::sys::cuMemPoolTrimTo(pool, 0);
         }
     }
 }

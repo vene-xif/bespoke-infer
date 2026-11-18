@@ -26,7 +26,7 @@ Gate g11 (2026-11-18, `sim/gate.sh`, head-to-head, interleaved, seeds 11 / 22 ×
 | Prefill 8k | 2,012 tok/s | 2,327 | **+16 %** (ahead) |
 | Prefill 32k | 2,561 | 2,529 | −1.3 % |
 | Prefill 128k | 2,437 | 2,456 | +0.8 % (ahead) |
-| Prefill 256k | 2,249 | 2,164 | −3.8 %, and **out of memory in 2 of 6 runs** |
+| Prefill 256k | 2,249 | 2,164 | −3.8 % (the out-of-memory in 2 of 6 runs is fixed, L-210) |
 | Decode 8k, sampled | 10.96 ms/token | 10.98 | parity |
 | Decode 32k, sampled | 10.75 | 11.43 | +6 % |
 | Decode 128k, sampled | 11.34 | 12.48 | +10 % |
@@ -55,11 +55,7 @@ What we know about the remaining gaps:
 
 ## 4. Next up (in order)
 
-1. **Fix the 256k prefill out-of-memory** (bug, first). g11: `attn_rows` (prefill.rs:3306) failed to allocate
-   237-254 MB in 2 of 6 runs at 256k, right after the KV grew to 262,144 positions. Same class as C1 (VRAM drifting
-   down at depth). Done when: 256k passes in every run of a gate; root cause named in the LOG.
-
-2. **Decode: draft policy** — the biggest gap (+6 % at 32k, +10 % at 128k). Levers and both engines' code:
+1. **Decode: draft policy** — the biggest gap (+6 % at 32k, +10 % at 128k). Levers and both engines' code:
    [draft-policy.md](plans/draft-policy.md); method: [draft-policy-calibration.md](plans/draft-policy-calibration.md).
    - Engine work first: exactness tests for every acceptance rule, the calibration log, max-length mode, an N-arm
      in-run A/B, the new levers (draft temperature, list size, full-softmax confidence, per-position thresholds,
@@ -69,20 +65,20 @@ What we know about the remaining gaps:
    - Done when: the pre-registered rule adopts a winner (or none beats the default), and sampled ms/token at 8k-256k
      is ≤ Strata's or the remaining difference is explained.
 
-3. **Prefill at 256k** — [plan](plans/ple-prefill-depth.md). g11: 256k −3.8 % (32k-128k at parity). The PLE reads
+2. **Prefill at 256k** — [plan](plans/ple-prefill-depth.md). g11: 256k −3.8 % (32k-128k at parity). The PLE reads
    turned out hidden (~1.4 s over 32 passes). Levers: 16k passes past 128k once the OOM fix holds (8k passes stream
    every non-resident expert twice per token), then the mixers' growth with depth (+0.8 s per 8k pass at 250k).
 
-4. **Prefill leftovers** (32k is now −1.3 %):
+3. **Prefill leftovers** (32k is now −1.3 %):
    - GDN prep kernel (~50 ms per pf32k): 22 % occupancy, three of eight warps run the serial triangular solve.
    - The MoE's remaining f32 → f16 conversions (15-30 ms each).
    - The first pass's wait on n-gram reads (~0.5 s; drive-bound, L-197 — only overlap can help).
 
-5. **HC4 — packed HC weights for decode** ([plan](plans/hc/hc4-decode-hc-pack.md)). Measurement only, from step 2's
+4. **HC4 — packed HC weights for decode** ([plan](plans/hc/hc4-decode-hc-pack.md)). Measurement only, from step 2's
    decode traces: build the pf3z decode only if the decode HC kernels turn out DRAM-bound (L-115 found them
    latency-bound).
 
-6. **Final parity gate.** Interleaved served A/B vs Strata — sampled and greedy, seeds 11 / 22, 8k / 32k / 128k /
+5. **Final parity gate.** Interleaved served A/B vs Strata — sampled and greedy, seeds 11 / 22, 8k / 32k / 128k /
    256k, ≥ 2 reps;
    KL on every adopted non-identical change. Parity = ours ≤ Strata on every point. Then the +10 % work and depth.
 
@@ -109,6 +105,7 @@ Long context:
 
 | Item | Result | LOG |
 |---|---|---|
+| 256k prefill out-of-memory | one score scratch per pass + allocation retry; 3 of 3 runs pass | L-210 |
 | Gate g11 with 128k / 256k | standing table above | L-209 |
 | HC3 norm folded into the down GEMM | closed: stage B net-negative after HC2, stage A′ measured +59 ms | L-208 |
 | HC2 norm kernel, FlashInfer's design | −27 % of the norm, KL-gated | L-207 |

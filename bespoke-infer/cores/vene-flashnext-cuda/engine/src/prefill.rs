@@ -1402,6 +1402,7 @@ impl<'a> Engine<'a> {
         }
         let r = self.prefill_impl_inner(tokens, ngram_ids, all);
         { let mut wc = self.pf_wcache.borrow_mut(); wc.0.clear(); wc.1 = 0; let mut w16 = self.pf_w16.borrow_mut(); w16.0.clear(); w16.1 = 0; }   // no dequantized weights held into decode
+        *self.pf_qsa.borrow_mut() = None;   // L-210: nor the pass's score scratch
         if prof {
             self.gpu.stream.synchronize()?;
             crate::profiler(false);
@@ -2466,8 +2467,14 @@ impl<'a> Engine<'a> {
         // The QSA block scores of an attention micro-batch (ub rows × context / ratio floats) grow with depth too (~200 MB
         // at 200k; the 200k prompt's last pass ran out of memory there once the staging copy was counted).
         let qsa_scores = if p0 + t > c.indexer_budget { ub.min(t) * (p0 + t) / c.indexer_compress_ratio.max(1) * 4 } else { 0 };
+        // L-210: one scratch for the pass's block scores, sized for its deepest micro-batch and allocated here (before
+        // the pool is sized from free VRAM, so it is counted there): every attention layer and micro-batch reuses it.
+        // Allocated per micro-batch, each a little larger, the freed blocks were too small to reuse and the pool's
+        // reservation grew ~2 GB within a 256k pass (gate g11: out of memory at 254k). BESPOKE_PF_QSA_SCRATCH=0: off.
+        let qsa_pre = qsa_scores > 0 && std::env::var("BESPOKE_PF_QSA_SCRATCH").as_deref() != Ok("0");
+        *self.pf_qsa.borrow_mut() = if qsa_pre { Some(tmp::<f32>(&s, qsa_scores / 4)?) } else { None };
         let reserve: usize = std::env::var("BESPOKE_PF_POOL_RESERVE_MIB").ok().and_then(|v| v.parse::<usize>().ok()).map(|m| m << 20)
-            .unwrap_or((320 << 20) + t * 64 * 1024 + kv_stage + qsa_scores + pf_w16_budget());
+            .unwrap_or((320 << 20) + t * 64 * 1024 + kv_stage + if qsa_pre { 0 } else { qsa_scores } + pf_w16_budget());
         // The pool is a plain synchronous allocation outside the stream-ordered memory pool (cuda LOG L-057): from the
         // stream-ordered pool, right after the elastic slots' stream-ordered free, part of it was not mapped when the
         // copy stream's pool copies reached it (Xid 31, copy-engine PDE fault). Both streams are drained and the
@@ -3303,7 +3310,12 @@ impl<'a> Engine<'a> {
         let ssi = sel_stride as i32;
         if sparse {
             let nb_max = (p0 + t) / ratio;
-            let mut scores = tmp::<f32>(&s, t * nb_max.max(1))?;
+            let need = t * nb_max.max(1);
+            let pre = self.pf_qsa.borrow_mut().take().filter(|b| b.len() >= need);
+            let mut scores = match pre {
+                Some(b) => b,
+                None => tmp::<f32>(&s, need)?,
+            };
             let nbi = nb_max as i32;
             {
                 let st = &self.layers[l];
@@ -3326,6 +3338,10 @@ impl<'a> Engine<'a> {
                 let mut b = s.launch_builder(&pk.qsa_select);
                 b.arg(&scores).arg(&nbi).arg(&kk).arg(&ratioi).arg(&p0i).arg(&bi).arg(&mut sel).arg(&ssi).arg(&mut n_sel);
                 unsafe { b.launch(g2(t, 1, 1024, 0))? };
+            }
+            // L-210: the scratch back for the next layer / micro-batch (stream-ordered reuse; its last reader is above)
+            if self.pf_qsa.borrow().is_none() && std::env::var("BESPOKE_PF_QSA_SCRATCH").as_deref() != Ok("0") {
+                *self.pf_qsa.borrow_mut() = Some(scores);
             }
             // int8 attention on the q8 records (cuda L-154, Strata's prompt_attn_i8v3 method): per row over its own
             // selection, no f16 copy needed. BESPOKE_PF_ATTN_Q8=0: the f16 tile kernel.
