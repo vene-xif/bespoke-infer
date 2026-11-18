@@ -3109,3 +3109,12 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
   scheduler. The epilogue loaded each element's 4 stream values and used them at once (a `continue` blocked unrolling);
   now the slice's 16 loads per thread are issued first: 124.8 → 113.1 ms (−9.4 %). pfab byte-identical.
 - Default hc_upmix2rt (BESPOKE_PF_UPMIX_RASTER=0: hc_upmix2r).
+
+## L-207 · HC2: hc_norm16_v — FlashInfer's fused add-RMSNorm design (−27 %, KL-gated)
+- Plan docs/plans/hc/hc2; reference flashinfer include/flashinfer/norm.cuh FusedAddRMSNormKernel (vec loads, d / vec
+  threads, warp xor + one-warp cross-warp reduce, no second global read). hc_norm16_v: h / 4 = 640 threads per (row,
+  stream), one float4 of the row in registers (loaded __ldcs, the inject added and hs stored as float4), the sum of
+  squares by warp trees and one warp over the 20 warp sums, the f16 row written from registers (8-byte stores). Same
+  per-element expressions as hc_norm16_rows.
+- Two 4k prompts: hc_norm16 148.4 → 108.5 ms; kernels 2,817 → 2,787 ms. KL 0.153744 → 0.154095 (the sum order; within
+  the session's spread). Default (BESPOKE_PF_HCNORM_V=0: hc_norm16_rows).

@@ -46,7 +46,7 @@ with `cargo build --release -p vene-flashnext-cuda` (plain builds skip the CUDA 
       counts.** Order:
       HC1 [x] (L-206: −9 %, identical; bytes were not the limit, latency was) [upmix raster order](plans/hc/hc1-upmix-raster.md): w_up re-read per token tile (dram read 85 MB vs ~50
       needed) — swap grid roles; bit-identical; est. −0.15 s pf32k.
-      HC2 [ ] [norm single read](plans/hc/hc2-norm-single-read.md): FlashInfer's fused add-RMSNorm design (float4,
+      HC2 [x] (L-207: −27 %, KL 0.1541) [norm single read](plans/hc/hc2-norm-single-read.md): FlashInfer's fused add-RMSNorm design (float4,
       register-resident, no second global read); KL-gated; est. −0.1 s pf32k.
       HC3 [ ] [norm folded into the down GEMM](plans/hc/hc3-norm-in-gemm.md): DeepSeek mHC structure (sqrsum with the
       split-K partials, norm weight merged, inject folded algebraically, upmix writes hs); value-range check first;

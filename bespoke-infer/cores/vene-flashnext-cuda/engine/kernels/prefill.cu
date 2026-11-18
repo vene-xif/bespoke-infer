@@ -389,6 +389,46 @@ extern "C" __global__ void __launch_bounds__(1024) hc_norm16_rows(float* __restr
     for (int i = threadIdx.x; i < h; i += blockDim.x) xn[(size_t) g * h + i] = __float2half_rn(rd[i] * r * (1.f + ldw(w, wtype, (size_t) s * h + i)));
 }
 
+// hc_norm16_v (HC2, cuda L-207; FlashInfer's FusedAddRMSNormKernel design): hc_norm16_rows with one float4 of the row
+// per thread held in registers (h / 4 threads per (row, stream)): one global read (+ the inject), the sum of squares by
+// warp xor trees and one warp over the warp sums, the f16 row written from registers (no second read). Same per-element
+// expressions; the sum order differs (KL-gated). h % 4 == 0, h / 4 <= 1024.
+extern "C" __global__ void __launch_bounds__(1024) hc_norm16_v(float* __restrict__ hs, const float* __restrict__ src,
+    const float* __restrict__ out, const float* __restrict__ inj, int h, int hc, const void* __restrict__ w, int wtype,
+    float eps, float* __restrict__ rs, half* __restrict__ xn)
+{
+    __shared__ float red[32];
+    const int g = blockIdx.x, t = g / hc, s = g % hc, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const float* xs = (src ? src : hs) + (size_t) g * h;
+    float4 v = __ldcs((const float4*) xs + tid);
+    if (out)
+    {
+        const float sg = sigm(inj[t * hc + s] / hc);
+        const float4 o = ((const float4*) (out + (size_t) t * h))[tid];
+        v.x = v.x + o.x * 2.f * sg; v.y = v.y + o.y * 2.f * sg; v.z = v.z + o.z * 2.f * sg; v.w = v.w + o.w * 2.f * sg;
+        ((float4*) (hs + (size_t) g * h))[tid] = v;
+    }
+    float ss = v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+#pragma unroll
+    for (int o2 = 16; o2 > 0; o2 >>= 1) ss += __shfl_xor_sync(0xffffffff, ss, o2);
+    if (lane == 0) red[warp] = ss;
+    __syncthreads();
+    if (warp == 0)
+    {
+        float x = lane < (int) (blockDim.x >> 5) ? red[lane] : 0.f;
+#pragma unroll
+        for (int o2 = 16; o2 > 0; o2 >>= 1) x += __shfl_xor_sync(0xffffffff, x, o2);
+        if (lane == 0) red[0] = x;
+    }
+    __syncthreads();
+    const float r = rsqrtf(red[0] / h + eps);
+    if (tid == 0) rs[g] = r;
+    const size_t i = (size_t) s * h + tid * 4;
+    const half2 a = __floats2half2_rn(v.x * r * (1.f + ldw(w, wtype, i)), v.y * r * (1.f + ldw(w, wtype, i + 1)));
+    const half2 b = __floats2half2_rn(v.z * r * (1.f + ldw(w, wtype, i + 2)), v.w * r * (1.f + ldw(w, wtype, i + 3)));
+    *(uint2*) (xn + (size_t) g * h + tid * 4) = make_uint2(*(const uint32_t*) &a, *(const uint32_t*) &b);
+}
+
 extern "C" __global__ void __launch_bounds__(1024) hc_inject_norm_rows(float* __restrict__ hs, const float* __restrict__ src,
     const float* __restrict__ out, const float* __restrict__ inj, int h, int hc, const void* __restrict__ w, int wtype,
     float eps, float* __restrict__ y)
