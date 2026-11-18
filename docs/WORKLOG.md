@@ -2109,3 +2109,8 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
   queues slower). Next: gate (sampled + greedy), then HC GEMM structure / remaining 32k decode gap.
 - (cuda L-198, 2026-11-18) Greedy decode ahead of Strata at 8k and 32k; sampled within a few % (single-run noise).
   HC chunking + hg7 rejected; greedy propose-last neutral (opt-in). pf32k still ~−6 %.
+- (cuda L-199..L-202, 2026-11-18) Correction to L-198's line: greedy decode is NOT ahead (g9: +8-9 %, the texts differ).
+  Prefill: HC GEMM 128-token tiles + split 4, GDN norm fused into the scan, per-layer f16 weight copies, attn_q8b,
+  GDN a/b one launch, hg7 128-wide tiles under 1,024 blocks (pf32k kernels 11.33 → ~10.85 s; Strata 10.48). Warm-up
+  OOM from the weight copies found (it voided gate g8) and fixed. Gate g9: pf8k +26 %, pf32k −3.3 %, sampled dec8k /
+  dec32k +5.0 / +3.1 %. Decode per-window cost at parity at equal width; draft-cut variants neutral.

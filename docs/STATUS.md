@@ -3,29 +3,28 @@
 > Live state of Bespoke development (DESIGN §9a). Current state only; history lives in git, `docs/WORKLOG.md` and the
 > module LOG.md files. Rewritten 2026-11-16 with the new workplan.
 
-**Updated:** 2026-11-17. Plan: `docs/WORKPLAN.md` (VENE engine only; old plan in `docs/archive/`).
+**Updated:** 2026-11-18. Plan: `docs/WORKPLAN.md` (VENE engine only; old plan in `docs/archive/`).
 
 ## Now
 
 Model fixed: unsloth UD-IQ3_XXS GGUF in the VENE core, bundle `configs/shell-vene-gguf.toml` (KV q8, 256k context,
-CPU expert tier, MTP, lossless n-gram table on disk + 500 MiB hot set). Goal: parity with Strata on the same quant, then
-+10 %, on decode, prefill, and both at depth (32k / 64k / 128k / 200k).
+CPU expert tier, MTP, lossless n-gram table on disk + 455 MiB Huffman hot set). Goal: parity with Strata on the same
+quant, then +10 %, on decode, prefill, and both at depth.
 
-2026-11-17: WORKPLAN A-S (owner: port Strata's whole decode MoE pipeline, verify stage by stage; then "reach parity").
-Ported and measured (cuda L-172..L-178): Strata's MoE pipeline, decode cache policy, sized slots, 4-row expert
-chunks, its router layout, its dense drafter attention; an in-run A/B harness (BESPOKE_AB) because VENE drifts 5-10 %
-between runs. Sampled served now dec8k 11.6-11.9 / dec32k 12.2-12.6 ms/token vs Strata 10.48 / 10.53 (was 12.2 /
-12.2). Gap = per-row verify cost (T1 near level; ~4.9 vs ~3.7 ms per extra row) and drafter calibration (our drafter
-proposes more, lower-accepted drafts). Next: A-S7 per-row costs (Strata's unprofiled overlaps), drafter quality
-(A1 / draft head precision).
+2026-11-18 (cuda L-199..L-202): prefill kernels −1.4 s at pf32k since L-196 (HC GEMM tiles / split, GDN norm fused
+into the scan, per-layer f16 weights, int8 attention codes by byte permute, narrow / under-filled hg7 launches on
+128-wide tiles). A failed startup warm-up (OOM from the new weight copies) had voided one gate; fixed. Decode: at equal
+window width our windows now cost what Strata's do; the remaining decode difference is tokens per window (text +
+draft length). Next: pf32k (HC down GEMM vs cuBLAS, GDN prep, conversions), then decode tokens/window.
 
-## Numbers (matched scripts, same quant, 2026-11-16)
+## Numbers (gate g9, depth.sh h2h interleaved, seeds 11 / 22 × 2, 2026-11-18; before L-201)
 
 | | Strata | Bespoke |
 |---|---|---|
-| decode (dec8k / dec32k mean) | 10.65 ms/token (~94 t/s) | ~12.2 ms/token (~82 t/s) |
-| prefill 8k | ~2,520 tok/s | ~2,350-2,440 |
-| prefill 32k | ~2,817 tok/s | ~2,480-2,560 |
+| prefill 8k | 1,871 tok/s | 2,359 (+26 %) |
+| prefill 32k | 2,644 tok/s | 2,558 (−3.3 %) |
+| sampled dec8k / dec32k | 10.38 / 10.33 ms/token | 10.90 / 10.65 (+5.0 / +3.1 %) |
+| greedy dec8k / dec32k | 9.27 / 9.71 ms/token | 10.12 / 10.53 (+9 / +8 %; texts differ) |
 
 Depth (64k-200k): not yet measured on the GGUF core (M1).
 

@@ -3039,3 +3039,13 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
   116.4, 246 (3) 128.7, 164 (2) 153.6+, 656 (8) 125.8, 984 (12) 135.2. The HC projections now default to 328
   (dense_rows_h / _h_inj; BESPOKE_PF_DENSE_TARGET overrides): KL 0.1485 → 0.1516 (a re-ordered f32 sum; the
   re-orderings of this session spread 0.1485-0.1561), kernels 2,947.7 → 2,906.6 ms.
+
+## L-202 · Decode: per-window cost at parity; the draft cut re-tested (neutral)
+- Fixed widths, greedy 8k, served (BESPOKE_SPEC_T_CYCLE): ours T1 / T2 / T3 / T4 16.2 / 20.5 / 25.1 / 29.7 ms per window
+  (1.00 / 1.81 / 2.47 / 2.71 tokens). Strata's server ignores STRATA_SPEC_T_CYCLE (CLI only; its CLI runs start cold, not
+  comparable); its natural served windows: avg T 2.8, 23.9 ms, 2.52 tokens — at the same width ours ~24.2. The L-180
+  per-width verify gap (+5-13 %) is gone; what is left is tokens per window, i.e. the text (L-179: the two drafters
+  accept the same on identical text) and how far each drafts.
+- Draft cut (abl, seeds 11 / 22 × 2, ms/token): pmin 0.7 / 0.8 / 0.6 dec8k 10.24 / 10.32 / 10.62, dec32k 10.74 / 10.81
+  / 10.48. Depth-dependent BESPOKE_SPEC_PMIN_DEEP=0.6 from 16,384 tokens (new, opt-in): dec32k 10.74 → 10.76 (×4):
+  neutral — the 0.6 gain at 32k was noise. 0.7 stays.

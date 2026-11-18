@@ -255,7 +255,11 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
         // with probability min(1, p/q), a rejection resampled from max(0, p - q): the output distribution is exactly
         // the sampler's (BESPOKE_SPEC_SAMPLE=0: exact-match acceptance of greedy drafts instead).
         let spec_sample = job.params.temperature > 0.0 && std::env::var("BESPOKE_SPEC_SAMPLE").as_deref() != Ok("0");
-        let spec_pmin: f32 = std::env::var("BESPOKE_SPEC_PMIN").ok().and_then(|v| v.parse().ok()).unwrap_or(0.7);
+        let spec_pmin0: f32 = std::env::var("BESPOKE_SPEC_PMIN").ok().and_then(|v| v.parse().ok()).unwrap_or(0.7);
+        // BESPOKE_SPEC_PMIN_DEEP=p (cuda L-202): the cut from BESPOKE_SPEC_PMIN_DEPTH (16,384) tokens of context on — a
+        // looser cut paid at 32k (0.6: dec32k −2.4 %) and cost at 8k (+3.7 %). Unset: one cut.
+        let spec_pmin_deep: Option<f32> = std::env::var("BESPOKE_SPEC_PMIN_DEEP").ok().and_then(|v| v.parse().ok());
+        let pmin_depth: u64 = std::env::var("BESPOKE_SPEC_PMIN_DEPTH").ok().and_then(|v| v.parse().ok()).unwrap_or(16384);
         let greedy_drafts = std::env::var("BESPOKE_SPEC_DRAFT").as_deref() == Ok("greedy");
         // D.S.W3: BESPOKE_SPEC_RULE=cost keeps drafting while the product of the drafts' gate probabilities stays >=
         // BESPOKE_SPEC_THETA (default 0.36 = (row + draft cost) / ms per token, WORKPLAN D.S.W3); default: the per-draft
@@ -362,6 +366,7 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
                     // the old rule (always one draft).
                     let cut_first = std::env::var("BESPOKE_SPEC_PMIN_FIRST").as_deref() != Ok("0");
                     let at = plen + generated.len() as u64;
+                    let spec_pmin = match spec_pmin_deep { Some(d) if at >= pmin_depth => d, _ => spec_pmin0 };
                     if forced.is_some() {
                     } else if rule == "cost" || (rule == "auto" && at >= rule_depth) {
                         let m = c.iter().map(|x| x.1).fold(f32::NEG_INFINITY, f32::max);
