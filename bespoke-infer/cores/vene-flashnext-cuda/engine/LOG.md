@@ -3129,3 +3129,14 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
   in registers, register-staged one step ahead). pfab byte-identical; two 4k prompts: norm 108.5 → 89.5 ms, HC GEMM
   64.2 → 136.9 ms (each A element loaded and converted by all 3 n-tiles; the f32 tile loads stall the mainloop):
   kernels 2,777 → 2,836 ms. Dropped; code removed. HC3 closed.
+
+## L-209 · Gate g11 (8k / 32k / 128k / 256k, after L-205..L-207); 256k prefill OOM in 2 of 6 runs
+- h2h, interleaved, means (ours vs Strata). Prefill tok/s, sampled runs: 8k 2,327 vs 2,012 (+16 %), 32k 2,529 vs 2,561
+  (−1.3 %), 128k 2,456 vs 2,437 (+0.8 %), 256k 2,164 vs 2,249 (−3.8 %; two runs, greedy 2,113 vs 2,194). Decode
+  ms/token, sampled: 8k 10.98 vs 10.96 (parity), 32k 11.43 vs 10.75 (+6 %), 128k 12.48 vs 11.34 (+10 %), 256k 12.62
+  vs 12.01 (+5 %); greedy: 8k 10.77 vs 9.34, 32k 10.72 vs 9.98, 128k 11.91 vs 11.42, 256k 12.50 vs 11.53 (texts
+  differ; our greedy text changed with L-201 / L-207).
+- Bug: pf256k failed twice (sampled rep 2, both seeds): "device alloc of 236,978,176 / 253,755,392 bytes at
+  prefill.rs:3306 (attn_rows): out of memory", after "[kv] attention KV grown 133,072 → 262,144 positions". The
+  greedy runs' 256k succeeded. C1's class (VRAM drifting at depth); now reproducible in a gate.
+- The reader's n-gram "fetch wait" (6.8 s at 256k) is gather-thread time, not GPU idle (plan ple-prefill-depth).

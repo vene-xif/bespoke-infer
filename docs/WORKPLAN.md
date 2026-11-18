@@ -19,23 +19,26 @@ its LOG entry) when it is finished, and write a WORKLOG entry after every step.
 
 ## 2. Where we stand
 
-Gate g10 (2026-11-18, `depth.sh` head-to-head, interleaved, seeds 11 / 22 × 2, means):
+Gate g11 (2026-11-18, `sim/gate.sh`, head-to-head, interleaved, seeds 11 / 22 × 2, means; LOG L-209):
 
 | Point | Strata | Ours | Gap |
 |---|---|---|---|
-| Prefill 8k | 2,040 tok/s | 2,311 | **+13 %** (ahead) |
-| Prefill 32k | 2,581 tok/s | 2,490 | −3.5 % |
-| Decode 8k, sampled | 10.50 ms/token | 11.11 | +5.8 % |
-| Decode 32k, sampled | 10.62 ms/token | 11.09 | +4.4 % |
-| Decode 8k / 32k, greedy | 9.50 / 10.09 | 10.08 / 11.38 | +6 / +13 % (the texts differ) |
-
-Since g10: about −0.25 to −0.35 s of prefill kernel time at 32k (L-205..L-207), not yet gated.
+| Prefill 8k | 2,012 tok/s | 2,327 | **+16 %** (ahead) |
+| Prefill 32k | 2,561 | 2,529 | −1.3 % |
+| Prefill 128k | 2,437 | 2,456 | +0.8 % (ahead) |
+| Prefill 256k | 2,249 | 2,164 | −3.8 %, and **out of memory in 2 of 6 runs** |
+| Decode 8k, sampled | 10.96 ms/token | 10.98 | parity |
+| Decode 32k, sampled | 10.75 | 11.43 | +6 % |
+| Decode 128k, sampled | 11.34 | 12.48 | +10 % |
+| Decode 256k, sampled | 12.01 | 12.62 | +5 % |
+| Decode, greedy (8k / 32k / 128k / 256k) | 9.34 / 9.98 / 11.42 / 11.53 | 10.77 / 10.72 / 11.91 / 12.50 | the texts differ |
 
 What we know about the remaining gaps:
-- **Decode:** at equal verify-window width our windows cost what Strata's do (L-202). The difference is tokens per
-  window: in sampled mode we draft more (2.2 drafts per round) and accept less (63 %). Greedy texts differ between the
-  engines, so greedy acceptance is not a like-for-like comparison (both drafters accept the same on identical text, L-179).
-- **Prefill 32k:** run-to-run noise (the n-gram reads from disk vary 1.4-2.3 s per 32k prompt) is as large as the gap.
+- **Decode:** at equal verify-window width our windows cost what Strata's do (L-202, 8k). The difference is tokens per
+  window: in sampled mode we draft more (2.2 drafts per round) and accept less (63 %). The gap grows with depth — not
+  yet broken down at 128k / 256k. Greedy texts differ between the engines (both drafters accept the same on identical
+  text, L-179).
+- **Prefill:** at parity from 32k to 128k, ahead at 8k. At 256k behind, cause not yet measured (plan below).
 
 ## 3. Rules (details in HANDOFF §3)
 
@@ -52,20 +55,21 @@ What we know about the remaining gaps:
 
 ## 4. Next up (in order)
 
-1. **Re-gate.** Same protocol as g10 (`sim/gate.sh`, sampled + greedy, ×2), to see where prefill 32k stands after
-   L-205..L-207. Decides whether prefill or decode gets the next effort.
+1. **Fix the 256k prefill out-of-memory** (bug, first). g11: `attn_rows` (prefill.rs:3306) failed to allocate
+   237-254 MB in 2 of 6 runs at 256k, right after the KV grew to 262,144 positions. Same class as C1 (VRAM drifting
+   down at depth). Done when: 256k passes in every run of a gate; root cause named in the LOG.
 
-2. **Decode: tokens per window (sampled).**
+2. **Decode: tokens per window (sampled)** — the biggest gap (+6 % at 32k, +10 % at 128k).
    - In-run A/B of Strata's draft style: propose the drafter's top token, accepted with probability p
      (`BESPOKE_SPEC_DRAFT=greedy`), against our sampled drafts, at 8k and 32k.
    - Re-test Strata's draft-stop rule (`specstrata`) — last tested before propose-last and the dense drafter window.
    - Done when: sampled ms/token at 8k and 32k ≤ Strata's, or the remaining difference is traced to text, not policy.
 
-3. **Prefill at depth (128k / 256k)** — [plan](plans/ple-prefill-depth.md). g11 shows 256k ~6-7 % behind Strata.
+3. **Prefill at 256k** — [plan](plans/ple-prefill-depth.md). g11: 256k −3.8 % (32k-128k at parity).
    Measure first where it goes (our real PLE wait vs Strata's, pass overhead past 128k, compute), then fix that.
    Owner's goal: the SSD-resident bf16 PLE costs nothing noticeable at any depth.
 
-4. **Prefill leftovers** (only if the re-gate still shows a 32k gap):
+4. **Prefill leftovers** (32k is now −1.3 %):
    - GDN prep kernel (~50 ms per pf32k): 22 % occupancy, three of eight warps run the serial triangular solve.
    - The MoE's remaining f32 → f16 conversions (15-30 ms each).
    - The first pass's wait on n-gram reads (~0.5 s; drive-bound, L-197 — only overlap can help).
@@ -74,7 +78,8 @@ What we know about the remaining gaps:
    decode traces: build the pf3z decode only if the decode HC kernels turn out DRAM-bound (L-115 found them
    latency-bound).
 
-6. **Final parity gate.** Interleaved served A/B vs Strata — sampled and greedy, seeds 11 / 22, 8k and 32k, ≥ 2 reps;
+6. **Final parity gate.** Interleaved served A/B vs Strata — sampled and greedy, seeds 11 / 22, 8k / 32k / 128k /
+   256k, ≥ 2 reps;
    KL on every adopted non-identical change. Parity = ours ≤ Strata on every point. Then the +10 % work and depth.
 
 ### Open backlog (re-measure before working on any of these; numbers are from before L-192)
@@ -93,8 +98,6 @@ Prefill structure:
 - MTP parking: lend the MTP layer's expert VRAM to the prefill pool during long prefills (Strata's "prompt room").
 
 Long context:
-- C1: free VRAM drifts down across passes past 128k; interim fix runs 8k passes there. Root cause open.
-- Depth matrix on the GGUF core (64k / 128k / 200k), both engines — not measured yet.
 
 ---
 
@@ -102,6 +105,7 @@ Long context:
 
 | Item | Result | LOG |
 |---|---|---|
+| Gate g11 with 128k / 256k | standing table above | L-209 |
 | HC3 norm folded into the down GEMM | closed: stage B net-negative after HC2, stage A′ measured +59 ms | L-208 |
 | HC2 norm kernel, FlashInfer's design | −27 % of the norm, KL-gated | L-207 |
 | HC1 upmix (raster, stores, batched loads) | −9 %, identical | L-206 |
