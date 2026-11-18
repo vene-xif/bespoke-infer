@@ -848,7 +848,9 @@ impl<'a> Engine<'a> {
         let mut y = tmp::<f32>(&s, t * out)?;
         let (ti, oi, ii) = (t as i32, out as i32, inp as i32);
         let blocks = out.div_ceil(64) * 16;
-        let target: usize = std::env::var("BESPOKE_PF_DENSE_TARGET").ok().and_then(|v| v.parse().ok()).unwrap_or(492);
+        // the HC projections: ~328 blocks (ksplit 4 for the down GEMM; cuda L-201: 140 → 116 ms per 8k of prompt vs 492,
+        // KL 0.1485 → 0.1516); BESPOKE_PF_DENSE_TARGET overrides
+        let target: usize = std::env::var("BESPOKE_PF_DENSE_TARGET").ok().and_then(|v| v.parse().ok()).unwrap_or(328);
         let ksplit = (target / blocks.max(1)).clamp(1, (inp / 512).max(1)).min(16);
         let direct = ksplit == 1 && std::env::var("BESPOKE_PF_DENSE_COPY").as_deref() != Ok("1");
         let mut part = if direct { tmp::<f32>(&s, 1)? } else { tmp::<f32>(&s, ksplit * t * out)? };
@@ -923,7 +925,7 @@ impl<'a> Engine<'a> {
             return Ok(None);
         }
         let blocks = out.div_ceil(64) * 16;
-        let target: usize = std::env::var("BESPOKE_PF_DENSE_TARGET").ok().and_then(|v| v.parse().ok()).unwrap_or(492);
+        let target: usize = std::env::var("BESPOKE_PF_DENSE_TARGET").ok().and_then(|v| v.parse().ok()).unwrap_or(328);
         let ksplit = (target / blocks.max(1)).clamp(1, (inp / 512).max(1)).min(16);
         let mut y = tmp::<f32>(&s, t * out)?;
         let mut yi = tmp::<f32>(&s, t * 4)?;

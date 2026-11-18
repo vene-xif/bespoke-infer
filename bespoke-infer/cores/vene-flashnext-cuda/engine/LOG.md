@@ -3028,3 +3028,14 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
   default 1,024 (BESPOKE_PF_HG_FILL=N, 0 off). pf32k trace: hg7 2,370 → 1,992 ms; kernels 11,326 (L-199 start) →
   10,940 ms vs Strata 10,484. This run's window 14.2 s: the n-gram reads were slow (fetch wait 2.26 s vs 1.44-1.58,
   mean read 1.88 ms vs 1.42) — the drive, not the change.
+
+## L-201 · Gate g9 (warm-up working); HC GEMM split-K 4
+- g9 h2h (depth.sh, interleaved, ×2; ours vs Strata): pf8k 2,330 / 2,366 / 2,373 / 2,367 vs 1,859 / 1,874 / 1,863 /
+  1,887 tok/s (+26 %); pf32k 2,526 / 2,575 / 2,565 / 2,566 vs 2,651 / 2,647 / 2,636 / 2,641 (−3.3 %); sampled dec8k
+  11.46 / 10.44 / 11.23 / 10.47 vs 10.77 / 10.14 / 10.64 / 9.95 ms/token (+5.0 %); sampled dec32k 10.55 / 10.84 / 10.76 /
+  10.44 vs 10.56 / 10.13 / 10.28 / 10.33 (+3.1 %); greedy dec8k 10.11 / 10.12 vs 9.32 / 9.21 (+9 %), dec32k 10.37 / 10.68
+  vs 9.75 / 9.66 (+8 %). Per round ours ~25-27 ms (2.4-2.65 tokens) vs Strata ~22-24 (2.1-2.56).
+- HC GEMM split-K by the block target (two 4k prompts, dense_gemm3hp2 + dense_reduce): 492 (ksplit 6) 140.2 ms, 328 (4)
+  116.4, 246 (3) 128.7, 164 (2) 153.6+, 656 (8) 125.8, 984 (12) 135.2. The HC projections now default to 328
+  (dense_rows_h / _h_inj; BESPOKE_PF_DENSE_TARGET overrides): KL 0.1485 → 0.1516 (a re-ordered f32 sum; the
+  re-orderings of this session spread 0.1485-0.1561), kernels 2,947.7 → 2,906.6 ms.
