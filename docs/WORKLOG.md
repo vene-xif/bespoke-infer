@@ -2133,3 +2133,8 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
   GPU idle — the PLE may already be hidden. Step 1 measures the real waits (ours BESPOKE_PF_TIME, Strata's own
   "PLE ms" stat) at 128k / 256k; step 2 fixes whichever cause it shows (read-ahead, pass overhead past 128k, or
   compute at depth).
+- (2026-11-18) **Draft policy plan:** [docs/plans/draft-policy.md](plans/draft-policy.md). Read both drafters: Strata's
+  sampled default = argmax drafts + exact-match acceptance (STRATA_SPEC_PROB = our q-sampled rule is opt-in there;
+  STRATA_SPEC_COUPLED / _GUMBEL = drafts sampled with the target's own draw, opt-in). Owner: try several presets and
+  build an auto-calibration — planned as counterfactual replay (log max-length windows once per style and depth,
+  replay all stop policies offline, validate the best in-run with an N-arm A/B). After the 256k OOM fix.

@@ -59,11 +59,12 @@ What we know about the remaining gaps:
    237-254 MB in 2 of 6 runs at 256k, right after the KV grew to 262,144 positions. Same class as C1 (VRAM drifting
    down at depth). Done when: 256k passes in every run of a gate; root cause named in the LOG.
 
-2. **Decode: tokens per window (sampled)** — the biggest gap (+6 % at 32k, +10 % at 128k).
-   - In-run A/B of Strata's draft style: propose the drafter's top token, accepted with probability p
-     (`BESPOKE_SPEC_DRAFT=greedy`), against our sampled drafts, at 8k and 32k.
-   - Re-test Strata's draft-stop rule (`specstrata`) — last tested before propose-last and the dense drafter window.
-   - Done when: sampled ms/token at 8k and 32k ≤ Strata's, or the remaining difference is traced to text, not policy.
+2. **Decode: draft policy** — [plan](plans/draft-policy.md). The biggest gap (+6 % at 32k, +10 % at 128k).
+   - Read both drafters: Strata's default is argmax drafts with exact-match acceptance; ours is q-sampled drafts with
+     min(1, p/q) (Strata's opt-in `STRATA_SPEC_PROB`); Strata also has Gumbel-coupled drafts (opt-in).
+   - First look: six presets validated in-run. Then the auto-calibration: log long windows once per draft style and
+     depth, replay every stop policy offline, validate the predicted best in-run.
+   - Done when: sampled ms/token at 8k / 32k / 128k ≤ Strata's.
 
 3. **Prefill at 256k** — [plan](plans/ple-prefill-depth.md). g11: 256k −3.8 % (32k-128k at parity).
    Measure first where it goes (our real PLE wait vs Strata's, pass overhead past 128k, compute), then fix that.
