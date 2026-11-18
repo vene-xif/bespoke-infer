@@ -32,6 +32,7 @@ pub struct PrefillKernels {
     gdn_norm: CudaFunction,
     dense_reduce: CudaFunction,
     hc_mix: CudaFunction,
+    hc_reduce_dn: CudaFunction,
     hc_inject: CudaFunction,
     hc_inject_norm: CudaFunction,
     attn_q8: CudaFunction,
@@ -207,6 +208,7 @@ impl PrefillKernels {
             gdn_norm: f("gdn_norm_rows")?,
             dense_reduce: f("dense_reduce")?,
             hc_mix: f("hc_mix_rows")?,
+            hc_reduce_dn: f("hc_reduce_dn")?,
             hc_inject: f("hc_inject_rows")?,
             hc_inject_norm: f("hc_inject_norm_rows")?,
             // attn_q8b: the int8 codes to f16 by byte permute + subtract (same values; BESPOKE_PF_ATTN_Q8B=0: attn_q8)
@@ -908,6 +910,76 @@ impl<'a> Engine<'a> {
         Ok(Some((yb, ya)))
     }
 
+    /// cuda L-205: the HC down (320) and inject (4) projections as one N = 324 split-K GEMM on hg7's 128 x 128 x 3 tiles
+    /// (CUTLASS's sm80 multistage design; the inject rows ride in the third tile's padding, so the f16 rows are read once),
+    /// then hc_reduce_dn: the splits summed in order, silu(x / div) on the down columns. Returns (down after silu, inj).
+    /// BESPOKE_PF_HC_G7=0: off; BESPOKE_PF_HC_G7_KS: the split (default 6: one wave at 1,024 rows; 6 is the old split).
+    fn hc_g7_rows(&self, p: &str, ndn: &str, nij: &str, x: &CudaSlice<u16>, t: usize, div: f32)
+                  -> Result<Option<(CudaSlice<f32>, CudaSlice<f32>)>> {
+        use cudarc::driver::DevicePtr;
+        let pk = self.prefill_k.clone().expect("prefill kernels");
+        let Some(gk) = self.gg_k.as_ref() else { return Ok(None) };
+        if std::env::var("BESPOKE_PF_HC_G7").as_deref() == Ok("0") || t < 256 {
+            return Ok(None);
+        }
+        let (wd0, wi0) = (dget(&self.dense, ndn)?, dget(&self.dense, nij)?);
+        let (nd, ni, k) = (wd0.shape[0], wi0.shape[0], wd0.shape.iter().skip(1).product::<usize>());
+        if k % 32 != 0 || wi0.shape.iter().skip(1).product::<usize>() != k || nd + ni > 384 || nd < 129 {
+            return Ok(None);
+        }
+        let s = self.gpu.stream.clone();
+        // the concatenated f16 weight [nd + ni][k], kept for the layer's micro-batches (pf_w16, same budget)
+        let key = format!("{p}.hc_dn_inj16");
+        let cached = self.pf_w16.borrow().0.get(&key).cloned();
+        let wc = match cached {
+            Some(w) => w,
+            None => {
+                let f16 = |name: &str, w0: &crate::flashnext::Dense| -> Result<Option<crate::flashnext::Dense>> {
+                    Ok(if Self::pf_f16(name, w0) { Some(self.w5_f16(w0)?) } else { None })
+                };
+                let (dd, di) = (f16(ndn, wd0)?, f16(nij, wi0)?);
+                let (wd, wi) = (dd.as_ref().unwrap_or(wd0), di.as_ref().unwrap_or(wi0));
+                if wd.wtype != 0 || wi.wtype != 0 {
+                    return Ok(None);
+                }
+                let mut buf = tmp::<u16>(&s, (nd + ni) * k)?;
+                s.memcpy_dtod(&wd.data.slice(..nd * k), &mut buf.slice_mut(..nd * k))?;
+                s.memcpy_dtod(&wi.data.slice(..ni * k), &mut buf.slice_mut(nd * k..(nd + ni) * k))?;
+                let w = std::rc::Rc::new(crate::flashnext::Dense { data: buf, wtype: 0, shape: vec![nd + ni, k] });
+                let mut c = self.pf_w16.borrow_mut();
+                let bytes = (nd + ni) * k * 2;
+                if c.1 + bytes <= pf_w16_budget() {
+                    c.0.insert(key, w.clone());
+                    c.1 += bytes;
+                }
+                w
+            }
+        };
+        let n = nd + ni;
+        let ks: usize = std::env::var("BESPOKE_PF_HC_G7_KS").ok().and_then(|v| v.parse().ok()).unwrap_or(6);
+        let part = tmp::<f32>(&s, ks * t * n)?;
+        let tiles = n.div_ceil(128);
+        let mut sg = Hg4Segs { s: [Hg4Seg { w: 0, y: 0, n: 0, tile0: 0, ldy: 0, n_off: 0 }; 4], ns: 1, _pad: 0 };
+        sg.s[0] = Hg4Seg { w: wc.data.device_ptr(&s).0, y: part.device_ptr(&s).0, n: n as i32, tile0: 0, ldy: n as i32, n_off: 0 };
+        let pp: i32 = std::env::var("BESPOKE_PF_HG4_P").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
+        let (ksi, zs, ti, ki, tiles_i) = (ks as i32, (t * n) as i64, t as i32, k as i32, tiles as i32);
+        let xp = x.device_ptr(&s).0;
+        {
+            let mut b = s.launch_builder(&gk.hg7s);
+            b.arg(&xp).arg(&sg).arg(&ti).arg(&ki).arg(&tiles_i).arg(&pp).arg(&ksi).arg(&zs);
+            unsafe { b.launch(LaunchConfig { grid_dim: ((t.div_ceil(128) * tiles) as u32, ks as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 49152 })? };
+        }
+        let mut down = tmp::<f32>(&s, t * nd)?;
+        let mut inj = tmp::<f32>(&s, t * ni)?;
+        {
+            let (ndi, ldi) = (nd as i32, n as i32);
+            let mut b = s.launch_builder(&pk.hc_reduce_dn);
+            b.arg(&part).arg(&ksi).arg(&ti).arg(&ndi).arg(&ldi).arg(&div).arg(&mut down).arg(&mut inj);
+            unsafe { b.launch(flat(t * n))? };
+        }
+        Ok(Some((down, inj)))
+    }
+
     /// SD6: the HC down and inject projections in one pass over the f16 rows (dense_gemm3hp_inj: the inject's split-K
     /// follows the down's: KL 0.1533 → 0.1561 for −5 % of the GEMM; opt-in BESPOKE_PF_HC_INJ=1). None when not applicable.
     fn dense_rows_h_inj(&self, dn: &str, ij: &str, x: &CudaSlice<u16>, t: usize) -> Result<Option<(CudaSlice<f32>, CudaSlice<f32>)>> {
@@ -995,17 +1067,21 @@ impl<'a> Engine<'a> {
             unsafe { b.launch(LaunchConfig { grid_dim: ((t * hc) as u32, 1, 1), block_dim: (crate::flashnext::HC_NORM_THREADS, 1, 1), shared_mem_bytes: 0 })? };
         }
         let (ndn, nij) = (format!("{p}.input_mix_weight_down.weight"), format!("{p}.block_inject_weight.weight"));
-        let fused = self.dense_rows_h_inj(&ndn, &nij, &xn, t)?;
-        let (mut down, inj0) = match fused {
+        let g7 = self.hc_g7_rows(p, &ndn, &nij, &xn, t, hc as f32)?;
+        let silu_done = g7.is_some();
+        let (mut down, inj0) = match g7 {
             Some((d, i)) => (d, Some(i)),
-            None => match self.dense_rows_h(&ndn, &xn, t)? {
-                Some(d) => (d, None),
-                None => anyhow::bail!("{p}: hc16 down projection not on the split-K path"),
+            None => match self.dense_rows_h_inj(&ndn, &nij, &xn, t)? {
+                Some((d, i)) => (d, Some(i)),
+                None => match self.dense_rows_h(&ndn, &xn, t)? {
+                    Some(d) => (d, None),
+                    None => anyhow::bail!("{p}: hc16 down projection not on the split-K path"),
+                },
             },
         };
         let (len, div) = (down.len(), hc as f32);
         let n = len as i32;
-        {
+        if !silu_done {
             let silu = self.k_silu_div();
             let mut b = s.launch_builder(&silu);
             b.arg(&mut down).arg(&n).arg(&div);

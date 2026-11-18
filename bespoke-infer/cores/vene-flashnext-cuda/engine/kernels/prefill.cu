@@ -1301,6 +1301,19 @@ extern "C" __global__ void dense_gemm2_bf(const __nv_bfloat16* __restrict__ w, c
 {
     dense_gemm2_t<__nv_bfloat16>(w, x, part, T, out, in, ksplit, wtype);
 }
+// hc_reduce_dn (cuda L-205): the HC down + inject split-K partials [ks][T][ld] summed in split order (dense_reduce's
+// order), the down columns (< nd) through silu(x / div) (silu_div) into down [T][nd], the rest into inj [T][ld - nd].
+extern "C" __global__ void hc_reduce_dn(const float* __restrict__ part, int ks, int T, int nd, int ld, float div,
+                                        float* __restrict__ down, float* __restrict__ inj)
+{
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x, n = (size_t) T * ld;
+    if (i >= n) return;
+    float s = 0.f;
+    for (int z = 0; z < ks; ++z) s += part[(size_t) z * n + i];
+    const int t = (int) (i / ld), c = (int) (i % ld);
+    if (c < nd) down[(size_t) t * nd + c] = silu_(s / div);
+    else inj[(size_t) t * (ld - nd) + c - nd] = s;
+}
 extern "C" __global__ void dense_reduce(const float* __restrict__ part, float* __restrict__ y, int n, int ksplit)
 {
     size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;

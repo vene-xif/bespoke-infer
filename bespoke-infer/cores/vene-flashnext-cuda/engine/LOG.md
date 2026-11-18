@@ -3066,3 +3066,25 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
 - ncu (code_4097): HC down GEMM L2-bound (L2 73.5 %, occupancy 33 %; x re-read by the 5 n-tiles); a 4-warp × 128-token
   variant (identical) 108.9 → 110.5 ms: no gain, dropped. gdnc_prep_tc 101 µs, 22 % achieved occupancy (shared memory
   2 blocks / SM; 3 of 8 warps in the triangular solve).
+
+## L-205 · HC down + inject: CUTLASS's sm80 GEMM ported (split-K hg7), inject in the tile padding, one reduce — faster than Strata's cuBLAS
+- Strata's HC down GEMM (trace demangledName): cutlass::Kernel2<cutlass_80_tensorop_s16816gemm_bf16_128x256_32x3_tn_align8>,
+  256 threads, 220 registers, 72 KB shared, grid (64 token tiles x 2 output tiles, 1, split-K 5) over 8,192 rows,
+  serial split-K (no reduce kernel). CUTLASS source (github NVIDIA/cutlass cd9d8a7, /mnt/barbara/bespoke/ref/cutlass):
+  generator.py TileDescription([128, 256, 32], 3, [2, 4, 1]) = 64 x 64 warp tiles; gemm/kernel/gemm.h: gemm_k_size =
+  ceil(ceil(K / 32) / splits) * 32, split k waits on a per-tile semaphore (semaphore.h: ld.acquire.gpu spin, release
+  st.release.gpu) and writes acc + D. Our hg7 is the same tile family (L-164); it lacked split-K.
+- hg7_body gained split-K (blockIdx.y; CUTLASS's partition; partials + dense_reduce = the serial order, f32 addition
+  commutes). Two 4k prompts, down GEMM (old: dense_gemm3hp2 ~83 ms + reduce ~5): 128x256x3 split 5 92.2 + 8.1;
+  128x256x3 split 8 / 10 119 + 13.5 / 17.3; 128x128x3 split 4 84.0 + 7.1, split 5 68.8 + 8.6, split 6 61.1 + 10.1,
+  split 8 74.6 + 13.7 (2 waves). At our 1,024-row micro-batch CUTLASS's 128x256 tile has too few blocks; 128x128x3 at
+  split 6 (144 blocks, 2 / SM, one wave) wins. CUTLASS's serial split-K epilogue ported and measured: identical, but
+  112.9 ms (split 6) — spinning blocks hold their SMs; deleted. Also measured and deleted: a whole-N (320) staged kernel
+  (hc_down_w, 2 / 3 stages, 64 / 128-token tiles: 82-143 ms) and a 4-warp x 128-token dense_gemm3hp (no gain).
+- Beyond Strata's: N = 320 runs as three 128-wide tiles, so the inject's 4 rows ride in the third tile's padding
+  (concatenated f16 weight [324][10240], kept per layer in pf_w16): the inject GEMM (DRAM-bound re-read of the f16
+  rows, ~26 ms per 8k) is gone; hc_reduce_dn sums the splits and applies silu_div's silu(x / hc) to the down columns
+  (one pass instead of reduce + silu_div). hc_g7_rows, default (BESPOKE_PF_HC_G7=0: old path; _G7_KS split, 6).
+- Two 4k prompts: HC down + inject + reduce + silu ~118 → 72.4 ms; kernels 2,895 → 2,844 ms. Per 1,024 rows ~94 µs vs
+  Strata's cuBLAS down 80 + inject 29 µs. KL 0.1516 → 0.1537 (the inject's split now follows the down's; this session's
+  re-orderings spread 0.1485-0.1561).

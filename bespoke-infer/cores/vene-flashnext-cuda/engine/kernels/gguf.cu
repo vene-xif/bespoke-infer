@@ -2853,7 +2853,7 @@ __device__ __forceinline__ void ldm4u(uint32_t* r, uint32_t s)
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(s));
 }
 template <int BM, int BN, int ST, bool SERP = true, bool UNR = true, bool BF = false>
-__device__ __forceinline__ void hg7_body(const half* __restrict__ x, Hg4Segs sg, int M, int K, int TN, int P)
+__device__ __forceinline__ void hg7_body(const half* __restrict__ x, Hg4Segs sg, int M, int K, int TN, int P, int KS = 1, long zs = 0)
 {
     constexpr int BK = 32, WN = BN / 64, T = (BM / 64) * (BN / 64) * 32, NA = BM * 4 / T, NB = BN * 4 / T;
     constexpr int SA = BM * BK * 2, SB = BN * BK * 2, RS = (T / 4) * 64;   // stage bytes, copy row-step bytes
@@ -2872,6 +2872,10 @@ __device__ __forceinline__ void hg7_body(const half* __restrict__ x, Hg4Segs sg,
     for (int j = 1; j < 4; ++j)
         if (j == si) { w = sg.s[j].w; y = sg.s[j].y; N = sg.s[j].n; tile0 = sg.s[j].tile0; ldy = sg.s[j].ldy; n_off = sg.s[j].n_off; }
     const int n0 = (ntg - tile0) * BN;
+    // split-K (cuda L-205, CUTLASS's GemmKernel partition: gemm_k_size = ceil(ceil(K / BK) / KS) * BK): blockIdx.y is
+    // the split; its partial goes to y + split * zs (summed in split order by dense_reduce: CUTLASS's serial order)
+    const int gks = ((K / BK + KS - 1) / KS) * BK, kb = min(K, (int) blockIdx.y * gks), kend = min(K, kb + gks);
+    y += (size_t) blockIdx.y * zs;
     const int wm = (warp / WN) * 64, wn = (warp % WN) * 64;
     const uint32_t sa = (uint32_t) __cvta_generic_to_shared(smem), sb = sa + ST * SA;
     const int r0 = tid >> 2, cc = tid & 3;
@@ -2879,9 +2883,9 @@ __device__ __forceinline__ void hg7_body(const half* __restrict__ x, Hg4Segs sg,
     const char* gA[NA];
     const char* gB[NB];
 #pragma unroll
-    for (int i = 0; i < NA; ++i) gA[i] = (const char*) (x + (size_t) min(m0 + r0 + i * (T / 4), M - 1) * K + cc * 8);
+    for (int i = 0; i < NA; ++i) gA[i] = (const char*) (x + (size_t) min(m0 + r0 + i * (T / 4), M - 1) * K + kb + cc * 8);
 #pragma unroll
-    for (int i = 0; i < NB; ++i) gB[i] = (const char*) (w + (size_t) min(n0 + r0 + i * (T / 4), N - 1) * K + cc * 8);
+    for (int i = 0; i < NB; ++i) gB[i] = (const char*) (w + (size_t) min(n0 + r0 + i * (T / 4), N - 1) * K + kb + cc * 8);
     const int ra = wm + (lane & 15), ca = lane >> 4, rb = wn + (lane & 7) + ((lane >> 4) << 3), cb = (lane >> 3) & 1;
     const uint32_t fA0 = sa + hg4_sw(ra, ca) * 2, fA1 = sa + hg4_sw(ra, ca + 2) * 2;
     const uint32_t fB0 = sb + hg4_sw(rb, cb) * 2, fB1 = sb + hg4_sw(rb, cb + 2) * 2;
@@ -2900,7 +2904,7 @@ __device__ __forceinline__ void hg7_body(const half* __restrict__ x, Hg4Segs sg,
         _Pragma("unroll") for (int i = 0; i < 4; ++i) \
         _Pragma("unroll") for (int jj = 0; jj < 8; ++jj) { const int j = (SERP && (i & 1)) ? 7 - jj : jj; \
             if constexpr (BF) gg_mma16816_bf(c[i][j], af[buf][i][0], af[buf][i][1], af[buf][i][2], af[buf][i][3], bf[buf][j >> 1][(j & 1) * 2], bf[buf][j >> 1][(j & 1) * 2 + 1]); else gg_mma16816(c[i][j], af[buf][i][0], af[buf][i][1], af[buf][i][2], af[buf][i][3], bf[buf][j >> 1][(j & 1) * 2], bf[buf][j >> 1][(j & 1) * 2 + 1]); } }
-    const int nk = K / BK;
+    const int nk = (kend - kb) / BK;
 #pragma unroll
     for (int s = 0; s < ST - 1; ++s)
     {
@@ -2988,6 +2992,12 @@ HG7K(gg_hg7_128, 128, 128, 3)
     { hg7_body<BM, BN, ST, false, false, true>(x, sg, M, K, TN, P); }
 HG7KB(gg_hg7bf_256, 128, 256, 4)
 HG7KB(gg_hg7bf_128, 128, 128, 3)
+// split-K (cuda L-205; grid (tiles, KS)): the HC down + inject GEMM (prefill.rs hc_g7_rows). CUTLASS's / cuBLAS's
+// 128x256_32x3 tile and its serial split-K epilogue were measured at 1,024 rows and lost (LOG L-205)
+#define HG7KS(NAME, BM, BN, ST) \
+    extern "C" __global__ void __launch_bounds__((BM / 64) * (BN / 64) * 32) NAME(const half* __restrict__ x, Hg4Segs sg, int M, int K, int TN, int P, int KS, long zs) \
+    { hg7_body<BM, BN, ST, false, false>(x, sg, M, K, TN, P, KS, zs); }
+HG7KS(gg_hg7s_128_3, 128, 128, 3)
 extern "C" __global__ void gg_f32_to_bf16(const float* __restrict__ x, long n, __nv_bfloat16* __restrict__ y)
 {
     const long i = (long) blockIdx.x * blockDim.x + threadIdx.x;

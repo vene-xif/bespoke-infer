@@ -165,6 +165,8 @@ pub struct GgKernels {
     pub hgemm4: CudaFunction,
     pub hg7_256: CudaFunction,
     pub hg7_128: CudaFunction,
+    /// cuda L-205: split-K hg7 128x128x3 (the HC down + inject GEMM)
+    pub hg7s: CudaFunction,
     /// bf16 variants (WORKPLAN Q2 / B4: the exact router / gate GEMMs of prefill) and the activation conversion.
     pub hg7bf_256: CudaFunction,
     pub hg7bf_128: CudaFunction,
@@ -266,6 +268,11 @@ impl GgKernels {
             hg7_256: {
                 let f = m.load_function("gg_hg7_256")?;
                 f.set_attribute(cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 98304)?;
+                f
+            },
+            hg7s: {
+                let f = m.load_function("gg_hg7s_128_3")?;
+                f.set_attribute(cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 49152)?;
                 f
             },
             hg7_128: {
