@@ -30,6 +30,11 @@ Standing at L-184 (same session, ms/token ours vs Strata): sampled dec8k 11.3 vs
 greedy dec8k 10.4-10.7 vs 9.1-9.4, dec32k 11.1-11.7 vs 9.7-10.1. Per round at parity under nsys graph tracing. Build
 with `cargo build --release -p vene-flashnext-cuda` (plain builds skip the CUDA crate); prove A/Bs with `spinctl`.
 
+- [ ] P0 **Strata-style on-drive n-gram (PLE) reader** — plan: [docs/plans/ngram-reader.md](plans/ngram-reader.md).
+      One pinned I/O worker, O_DIRECT async reads (io_uring, 256 deep) with page dedupe, issue / collect timed to
+      draft and PLE-flag points, a bounded row cache inside the 500 MiB rule, batched prefill gathers, SSD keep-alive;
+      replaces today's thread-per-prefetch + rayon + page-cache reads (likely the cause of P3).
+      Done when: collect wait ≈ 0 (decode and prefill), CPU tier at 32k sampled ≤ 82 µs / expert, no regression.
 - [ ] P1 **What Strata gains untraced (~2.5 ms / round).** Under graph tracing both engines' rounds match; untraced
       Strata is ~2.5-2.9 ms per round faster, we are not. Measure both untraced at fixed widths with in-graph stamps only
       (per-round GPU busy vs idle, gaps between graphs); read Strata's verify.cpp window loop for cross-round overlap
