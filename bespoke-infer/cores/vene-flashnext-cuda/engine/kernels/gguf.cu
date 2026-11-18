@@ -2394,10 +2394,14 @@ __device__ __forceinline__ float gg_ldw(const void* w, int wtype, size_t i)
 {
     return wtype == 0 ? __half2float(((const half*) w)[i]) : __bfloat162float(((const __nv_bfloat16*) w)[i]);
 }
-extern "C" __global__ void __launch_bounds__(256) hc_upmix2r(const half* __restrict__ w, const float* __restrict__ x,
+template <bool TF> __device__ __forceinline__ void hc_upmix2r_b(const half* __restrict__ w, const float* __restrict__ x,
     const float* __restrict__ hs, const float* __restrict__ rs, const void* __restrict__ wnorm, int wtype, float* __restrict__ mixed,
     int T, int h, int in, half* __restrict__ mixed_h, __nv_bfloat16* __restrict__ mixed_bf)
 {
+    constexpr bool tfirst = TF;
+    // HC1 (cuda L-206): tfirst = the token tile is blockIdx.x (grid (ceil(T / 128), h / 32)) so a column block's token
+    // tiles run back to back and its w_up rows (80 KB) are read from DRAM about once, not once per token tile (with the
+    // column block first, 8 x 6.6 MB of w_up streamed past L2 next to 42 MB of hs). Same arithmetic.
     // SD3a: mixed_h / mixed_bf (optional): the f16 / bf16 copies the projections read, rounded as gg_f32_to_f16 /
     // gg_f32_to_bf16 do (Strata's gr_mix_r writes mixed, mixed_bf and mixed_h at once)
     constexpr int HC = 4, BM = 128, BN = 128, BK = 32, LD = BK + 8;
@@ -2406,7 +2410,7 @@ extern "C" __global__ void __launch_bounds__(256) hc_upmix2r(const half* __restr
     half* sB = sA + 2 * BM * LD;               // [2][BN][LD]
     float* sU = (float*) gsm;                  // [HC][BM][33] after the loop
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    const int i0 = blockIdx.x * 32, m0 = blockIdx.y * BM;
+    const int i0 = (tfirst ? blockIdx.y : blockIdx.x) * 32, m0 = (tfirst ? blockIdx.x : blockIdx.y) * BM;
     const int wm = (warp >> 2) * 64, wn = (warp & 3) * 32;
     float c[4][4][4];
 #pragma unroll
@@ -2414,11 +2418,21 @@ extern "C" __global__ void __launch_bounds__(256) hc_upmix2r(const half* __restr
 #pragma unroll
         for (int j = 0; j < 4; ++j) c[i][j][0] = c[i][j][1] = c[i][j][2] = c[i][j][3] = 0.f;
     float4 xr[4];
+    // HC1b (cuda L-206): chunk ch -> (row, column): a warp's 32 chunks cover rows {b, b+1, b+4, b+5} (b = 8 (g >> 1) +
+    // 2 (g & 1), g = ch >> 5) with 8 lanes per 128 B row segment (coalesced loads); each half-warp stores rows r and
+    // r + 4, whose 16-word ranges are disjoint mod 32 banks at the 20-word row stride (one 8-byte store per lane: the
+    // two 4-byte half2 stores of rows r .. r+3 were 4-way bank conflicts, ncu 66 % of store wavefronts). Same values.
+    auto rcx = [&](int ch, int& r, int& cc) {
+        const int g = ch >> 5, l = ch & 31;
+        r = tfirst ? 8 * (g >> 1) + 2 * (g & 1) + (l >> 4) + 4 * ((l >> 3) & 1) : ch >> 3;
+        cc = tfirst ? (l & 7) * 4 : (ch & 7) * 4;
+    };
     auto fetch_x = [&](int k0) {
 #pragma unroll
         for (int i = 0; i < 4; ++i)
         {
-            const int ch = tid + i * 256, r = ch >> 3, cc = (ch & 7) * 4;
+            int r, cc;
+            rcx(tid + i * 256, r, cc);
             xr[i] = (m0 + r < T && k0 < in) ? *(const float4*) (x + (size_t) (m0 + r) * in + k0 + cc) : make_float4(0.f, 0.f, 0.f, 0.f);
         }
     };
@@ -2427,9 +2441,11 @@ extern "C" __global__ void __launch_bounds__(256) hc_upmix2r(const half* __restr
 #pragma unroll
         for (int i = 0; i < 4; ++i)
         {
-            const int ch = tid + i * 256, r = ch >> 3, cc = (ch & 7) * 4;
-            *(half2*) (a + r * LD + cc) = __floats2half2_rn(xr[i].x, xr[i].y);
-            *(half2*) (a + r * LD + cc + 2) = __floats2half2_rn(xr[i].z, xr[i].w);
+            int r, cc;
+            rcx(tid + i * 256, r, cc);
+            const half2 lo = __floats2half2_rn(xr[i].x, xr[i].y), hi = __floats2half2_rn(xr[i].z, xr[i].w);
+            if (tfirst) *(uint2*) (a + r * LD + cc) = make_uint2(*(const uint32_t*) &lo, *(const uint32_t*) &hi);
+            else { *(half2*) (a + r * LD + cc) = lo; *(half2*) (a + r * LD + cc + 2) = hi; }
         }
     };
     auto load_w = [&](int st, int k0) {
@@ -2499,6 +2515,38 @@ extern "C" __global__ void __launch_bounds__(256) hc_upmix2r(const half* __restr
                 }
             }
         __syncthreads();
+        if constexpr (TF)
+        {
+            // HC1c (cuda L-206): the slice's 16 residual loads per thread (4 positions x 4 streams) issued before any is
+            // used (the loop with `continue` kept ~4 in flight: long-scoreboard stalls); same expressions and order
+            float hv[4][HC], rv[4][HC];
+#pragma unroll
+            for (int k = 0; k < 4; ++k)
+            {
+                const int idx = tid + k * 256, tl = part * 32 + (idx >> 5), jl = idx & 31, t = min(m0 + tl, T - 1), i = i0 + jl;
+                const float* nr = hs + (size_t) t * out + i;
+#pragma unroll
+                for (int s2 = 0; s2 < HC; ++s2) { hv[k][s2] = __ldcs(nr + (size_t) s2 * h); rv[k][s2] = rs[t * HC + s2]; }
+            }
+#pragma unroll
+            for (int k = 0; k < 4; ++k)
+            {
+                const int idx = tid + k * 256, tl = part * 32 + (idx >> 5), jl = idx & 31, t = m0 + tl, i = i0 + jl;
+                if (t >= T) continue;
+                float acc = 0.f;
+#pragma unroll
+                for (int s2 = 0; s2 < HC; ++s2)
+                {
+                    const float nv = hv[k][s2] * rv[k][s2] * (1.f + gg_ldw(wnorm, wtype, (size_t) s2 * h + i));
+                    acc += sU[(s2 * 32 + (tl & 31)) * 33 + jl] * nv;
+                }
+                const float v = acc / HC;
+                mixed[(size_t) t * h + i] = v;
+                if (mixed_h) mixed_h[(size_t) t * h + i] = __float2half_rn(v);
+                if (mixed_bf) mixed_bf[(size_t) t * h + i] = __float2bfloat16(v);
+            }
+        }
+        else
         for (int idx = tid; idx < 32 * 32; idx += 256)
         {
             const int tl = part * 32 + (idx >> 5), jl = idx & 31, t = m0 + tl, i = i0 + jl;
@@ -2518,6 +2566,15 @@ extern "C" __global__ void __launch_bounds__(256) hc_upmix2r(const half* __restr
         }
     }
 }
+extern "C" __global__ void __launch_bounds__(256) hc_upmix2r(const half* __restrict__ w, const float* __restrict__ x,
+    const float* __restrict__ hs, const float* __restrict__ rs, const void* __restrict__ wnorm, int wtype, float* __restrict__ mixed,
+    int T, int h, int in, half* __restrict__ mixed_h, __nv_bfloat16* __restrict__ mixed_bf)
+{ hc_upmix2r_b<false>(w, x, hs, rs, wnorm, wtype, mixed, T, h, in, mixed_h, mixed_bf); }
+// HC1 (cuda L-206): token tiles fastest (grid (ceil(T / 128), h / 32)) + the conflict-free A-tile stores
+extern "C" __global__ void __launch_bounds__(256) hc_upmix2rt(const half* __restrict__ w, const float* __restrict__ x,
+    const float* __restrict__ hs, const float* __restrict__ rs, const void* __restrict__ wnorm, int wtype, float* __restrict__ mixed,
+    int T, int h, int in, half* __restrict__ mixed_h, __nv_bfloat16* __restrict__ mixed_bf)
+{ hc_upmix2r_b<true>(w, x, hs, rs, wnorm, wtype, mixed, T, h, in, mixed_h, mixed_bf); }
 
 // gq_gemv2 (G.S3 D1, cuda L-141): the gq GEMV with R = 2 output rows per lane group (the _1L variants: R = 1, twice
 // the blocks — faster at the decode shapes where R = 2 starved the SMs, cuda L-150; same per-row arithmetic) (rows n0 + j · G): x is loaded once

@@ -1095,11 +1095,14 @@ impl<'a> Engine<'a> {
             let (mh, mb) = if x16 { (Some(tmp::<u16>(&s, t * h)?), Some(tmp::<u16>(&s, t * h)?)) } else { (None, None) };
             let null: u64 = 0;
             let (mhp, mbp) = (mh.as_ref().map_or(null, |b| b.device_ptr(&s).0), mb.as_ref().map_or(null, |b| b.device_ptr(&s).0));
-            let mut b = s.launch_builder(&gk.hc_upmix2r);
+            // HC1 (cuda L-206): token tiles fastest, w_up read ~once (BESPOKE_PF_UPMIX_RASTER=0: column blocks fastest)
+            let tf = std::env::var("BESPOKE_PF_UPMIX_RASTER").as_deref() != Ok("0");
+            let mut b = s.launch_builder(if tf { &gk.hc_upmix2rt } else { &gk.hc_upmix2r });
             b.arg(&wup.data).arg(&down).arg(&*hs).arg(&rs).arg(&wn.data).arg(&wn.wtype).arg(&mut mixed).arg(&ti).arg(&hi).arg(&ini)
                 .arg(&mhp).arg(&mbp);
+            let grid = if tf { (t.div_ceil(128) as u32, (h / 32) as u32, 1) } else { ((h / 32) as u32, t.div_ceil(128) as u32, 1) };
             // 40,960 B: the GEMM's double-buffered tiles; the sliced epilogue needs 16,896 (SD6: two blocks per SM)
-            unsafe { b.launch(LaunchConfig { grid_dim: ((h / 32) as u32, t.div_ceil(128) as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 40960 })? };
+            unsafe { b.launch(LaunchConfig { grid_dim: grid, block_dim: (256, 1, 1), shared_mem_bytes: 40960 })? };
             if let (Some(mh), Some(mb)) = (mh, mb) {
                 let src = mixed.device_ptr(&s).0;
                 let mut c = self.pf_x16.borrow_mut();

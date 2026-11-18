@@ -44,7 +44,7 @@ with `cargo build --release -p vene-flashnext-cuda` (plain builds skip the CUDA 
 - [ ] **HC chain beyond parity (owner 2026-11-18, after L-205: "optimized further") — plans in [docs/plans/hc/](plans/hc/),
       written after reading the sources (ours, CUTLASS, FlashInfer norm.cuh, DeepSeek TileKernels mHC) and ncu byte
       counts.** Order:
-      HC1 [ ] [upmix raster order](plans/hc/hc1-upmix-raster.md): w_up re-read per token tile (dram read 85 MB vs ~50
+      HC1 [x] (L-206: −9 %, identical; bytes were not the limit, latency was) [upmix raster order](plans/hc/hc1-upmix-raster.md): w_up re-read per token tile (dram read 85 MB vs ~50
       needed) — swap grid roles; bit-identical; est. −0.15 s pf32k.
       HC2 [ ] [norm single read](plans/hc/hc2-norm-single-read.md): FlashInfer's fused add-RMSNorm design (float4,
       register-resident, no second global read); KL-gated; est. −0.1 s pf32k.

@@ -3095,3 +3095,17 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
   DRAM-bound kernel); f16 hs (the residual stays f32, as Strata's); f16 accumulation (same MMA rate on this card,
   unlocked). Stages 2 / 4 instead of 3: 69.6 / 71.4 vs 63.4 ms (3 stays). Left: the norm toward its floor (~60 ms per
   pf32k).
+
+## L-206 · HC1: hc_upmix2rt — w_up read once, conflict-free A stores, batched epilogue loads (−9 %, identical)
+- ncu (code_4097, one call, L-205 build): hc_upmix2r dram read 85.4 MB vs ~50 needed (8 × 6.6 MB of w_up: the column
+  block was blockIdx.x, so every token tile re-streamed w_up past L2 next to 42 MB of hs). Plan docs/plans/hc/hc1.
+- Token tiles fastest (grid (ceil(T / 128), h / 32)): dram read 85.4 → 54.1 MB, time unchanged (124.4 → 122.1 ms per
+  two 4k prompts) — the kernel was not DRAM-bound (the 71 % DRAM was the wasted bytes). ncu then: 4.1-way shared-store
+  bank conflicts (66 % of store wavefronts; store_x's two 4-byte half2 stores across 4 rows at a 20-word stride);
+  one 8-byte store and rows {b, b+1, b+4, b+5} per warp (disjoint banks per half-warp): conflicts 1.43 M → 1.04 M (the
+  rest is the epilogue's sU), time unchanged. A runtime order flag cost registers (2 → fewer blocks / SM: 124 → 164 ms
+  for both orders); the order is now a template (hc_upmix2r / hc_upmix2rt).
+- Stalls (ncu): long scoreboard (global loads) > MIO throttle > barrier; 0.47 eligible of 3.8 active warps per
+  scheduler. The epilogue loaded each element's 4 stream values and used them at once (a `continue` blocked unrolling);
+  now the slice's 16 loads per thread are issued first: 124.8 → 113.1 ms (−9.4 %). pfab byte-identical.
+- Default hc_upmix2rt (BESPOKE_PF_UPMIX_RASTER=0: hc_upmix2r).

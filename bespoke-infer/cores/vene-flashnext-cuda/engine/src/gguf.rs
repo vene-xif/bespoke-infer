@@ -174,6 +174,8 @@ pub struct GgKernels {
     pub combine_tok4l: CudaFunction,
     pub hc_upmix2: CudaFunction,
     pub hc_upmix2r: CudaFunction,
+    /// HC1 (cuda L-206): token tiles fastest, conflict-free A stores
+    pub hc_upmix2rt: CudaFunction,
     pub stage_part: CudaFunction,
     pub addr_mapped: CudaFunction,
     /// cuda L-141: two-rows-per-lane-group GEMVs (Q6_K / Q8_0) by (type, lanes 16 / 32).
@@ -241,6 +243,11 @@ impl GgKernels {
             addr_mapped: m.load_function("gq_addr_mapped")?,
             hc_upmix2r: {
                 let f = m.load_function("hc_upmix2r")?;
+                f.set_attribute(cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 67584)?;
+                f
+            },
+            hc_upmix2rt: {
+                let f = m.load_function("hc_upmix2rt")?;
                 f.set_attribute(cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 67584)?;
                 f
             },
