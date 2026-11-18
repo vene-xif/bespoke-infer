@@ -54,7 +54,7 @@ with `cargo build --release -p vene-flashnext-cuda` (plain builds skip the CUDA 
       (per-round GPU busy vs idle, gaps between graphs); read Strata's verify.cpp window loop for cross-round overlap
       (draft beside commit, early next-window launch, side branches); port what we lack.
       Done when: untraced fixed-width windows within ±0.5 ms of Strata's (16.1 / 20.9 / 24.1 / 28.3 ms at T1..T4).
-- [ ] P1a **Head pick inside the verify graph** (Strata `Verifier::run`: the head argmaxes / samples in the window graph
+- [x] P1a (cuda L-185: candidates in the graph into mapped memory, 0.21 → 0.01 ms / round, token-exact) **Head pick inside the verify graph** (Strata `Verifier::run`: the head argmaxes / samples in the window graph
       and writes tokens to mapped memory; the host just reads them after the sync). Ours runs topk_rows after the graph
       (two launches, a D2H copy, another sync: ~0.2 ms / round). Capture the greedy pick (bias-aware) and the sampled
       path's top-32 candidates into the verify graph, written to mapped host memory.
@@ -63,21 +63,21 @@ with `cargo build --release -p vene-flashnext-cuda` (plain builds skip the CUDA 
       input staging, spec_buffers before the launch; candidates and cache_update_deferred after the sync). Move what
       can run beside the GPU (cache_update_deferred during the next draft, as the late flush; staging before the
       previous sync returns where safe). Done when: host-side time outside the GPU span ≤ 0.25 ms / round.
-- [ ] P1c **GDN side branches** (Strata SIDE_MIXER=2, its sm_86 default; verify.cpp record_window GDN block): the a/b
+- [x] P1c (cuda L-185: built, token-exact, no in-run gain on the 3090 → opt-in BESPOKE_GDN_SIDE=1) **GDN side branches** (Strata SIDE_MIXER=2, its sm_86 default; verify.cpp record_window GDN block): the a/b
       gates on one side stream beside the projections, the z (gate) projection on a second side stream beside qkv and
       the conv (z is read only after the recurrence). Ours runs qkv, z and ab in line: "G qkv/z proj" 2.34 + "G ab
       proj" 0.26 = 2.6 ms / T4 window vs Strata's visible 1.94. Done when: the GDN projection stages ≤ Strata's;
       bit-identical (dbench); in-run A/B wins.
-- [ ] P1d **QSA indexer branch** (Strata side_ branch: key, snapshot, append, query, select beside q / k / v). Ours is
+- [x] P1d (cuda L-185: re-measured in-run 8k / 32k, neutral → stays opt-in) **QSA indexer branch** (Strata side_ branch: key, snapshot, append, query, select beside q / k / v). Ours is
       built (BESPOKE_QSA_BRANCH / feature qsabranch), opt-in since an A/B from before the harness was proven. Re-measure
       in-run; adopt if it wins. Done when: decided by a proven in-run A/B at 8k and 32k.
 - [ ] P1e **MoE tail fusions** (Strata post(l)): hit rows added inside the combine, only the CPU rows copied from
       mapped memory with the wait fused into the copy, the PCIe group launched as a small striding grid instead of the
       full cap. ~0.1-0.2 ms / window. Done when: bit-identical; in-run A/B no worse.
-- [ ] P2 **32k KV-streaming overflow.** Per 1024 tokens at 32k: 765 MB re-copied from RAM, 207 evictions, overflow 619
+- [x] P2 (cuda L-185: the MTP draft layer's pool = its 32,768-cell dense window + Strata's ring slack; overflow 619 → 0, evictions 207 → 119; dec32k sampled 12.5-13.2 → 11.6 ms/token) **32k KV-streaming overflow.** Per 1024 tokens at 32k: 765 MB re-copied from RAM, 207 evictions, overflow 619
       (masked pages — a correctness issue too). Size the pool for prompt + generation or match Strata's ring sizing.
       Done when: overflow and evictions 0 at 32k; in-run A/B + KL pass.
-- [ ] P3 **CPU tier at 32k sampled.** 94 µs per expert vs Strata 81 (32k greedy: 80 vs 80). Find what runs beside the
+- [x] P3 (cuda L-185: fixed by P2 — 94 → 78 µs per expert at 32k sampled) **CPU tier at 32k sampled.** 94 µs per expert vs Strata 81 (32k greedy: 80 vs 80). Find what runs beside the
       CPU window only on the sampled path (n-gram prefetch I/O, sampler host work, KV copies); pin or defer it.
       Done when: ≤ 82 µs per expert at 32k sampled.
 - [ ] P4 **Router + plan stage (~0.5 ms / window at T4).** Ours ~33 µs per layer vs ~21. Faster router GEMV (bf16

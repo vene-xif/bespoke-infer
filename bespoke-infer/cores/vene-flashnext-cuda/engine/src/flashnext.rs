@@ -3306,6 +3306,14 @@ impl<'a> Engine<'a> {
             let attn = is_attn(&cfg, l);
             let ch = 2 * cfg.linear_num_key_heads * cfg.linear_key_head_dim + cfg.linear_num_value_heads * cfg.linear_value_head_dim;
             let max_ctx = kv_cap;
+            // cuda L-185 (WORKPLAN P2): the MTP draft layer reads a dense window of mtp_dense_window() cells; Strata's
+            // drafter keeps a ring of window + 4 · max_t + 64 cells. A pool of exactly the window overflowed past 32k
+            // (whole-pool resolves, evictions, masked pages): the draft layer's pool holds the window plus that slack.
+            let kv_slots = if l >= cfg.num_hidden_layers && mtp_dense_window() > 0 {
+                kv_slots.max((mtp_dense_window() + 4 * 8 + 64).div_ceil(KVP) + 64)
+            } else {
+                kv_slots
+            };
             let kv = if kv_stream { kv_slots * KVP * kvp } else { max_ctx * kvp };
             let kvs = if attn && kv_stream {
                 let n_blocks = kv_cells / KVP;

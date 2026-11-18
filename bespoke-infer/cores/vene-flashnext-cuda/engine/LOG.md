@@ -2786,3 +2786,16 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
 - 32k: KV streaming copies 765 MB from RAM per 1024 tokens with 207 evictions and overflow 619 (masked pages) — the
   32k prompt + generation exceeds the 32,768 resident cells. CPU tier per expert: 32k greedy 80 µs (Strata 80); 32k
   sampled 94 µs (Strata 81) — open.
+
+## L-185 · Verify candidates in the graph; MTP KV pool sized for its window; two stream-overlap ports neutral
+- P1a: the rows' top-32 candidates are computed at the end of the verify graph into mapped host memory
+  (topk_rows_into; BESPOKE_CANDS_GRAPH=0: after the graph). Post-graph candidate step 0.21 → 0.01 ms per round, GPU
+  wait unchanged, token-exact (dbench 384/384, served text equal).
+- P2: the MTP draft layer streamed its KV through a pool of exactly its 32,768-cell dense window, so past 32k every
+  draft resolved the whole pool (max 8,144 lookups), evicted and masked pages (overflow 619 per 1,024 tokens). Its pool
+  is now the window + Strata's ring slack (4 · max_t + 64 cells) + 64 pages: overflow 0, evictions 207 → 119; dec32k
+  sampled (seed 11) 12.49-13.16 → 11.59 / 11.66 ms/token (Strata 10.87-11.03); CPU tier 94 → 78 µs per expert (P3).
+- P1c: Strata's side mixer for GDN (a/b gates and the z projection on side streams beside qkv) ported, token-exact,
+  in-run neutral to slightly worse (8k mean window 30.1 vs 28.8 ms in-line) → opt-in BESPOKE_GDN_SIDE=1.
+- P1d: the QSA indexer branch re-measured in-run with a proven harness: neutral (8k 27.35 vs 27.99, 32k 25.73 vs
+  26.14 ms mean window; within noise) → stays opt-in.
