@@ -151,9 +151,12 @@ pub fn encode_page(rows: &[[u16; DIM]], h: &Huff, page: &mut [u8; PAGE]) -> bool
 
 /// Row i of an encoded page → bf16 bits.
 pub fn decode_row(page: &[u8], i: usize, h: &Huff, out: &mut [u16; DIM]) {
-    let mut pos = u16::from_le_bytes([page[2 * i], page[2 * i + 1]]) as usize;
-    let codes = &page[CODES..];
-    let sm = &page[SM + i * DIM..SM + (i + 1) * DIM];
+    let pos = u16::from_le_bytes([page[2 * i], page[2 * i + 1]]) as usize;
+    decode_bits(&page[SM + i * DIM..SM + (i + 1) * DIM], &page[CODES..], pos, h, out);
+}
+
+/// One row from its sign / mantissa bytes and its exponent codes starting at bit `pos` of `codes`.
+fn decode_bits(sm: &[u8], codes: &[u8], mut pos: usize, h: &Huff, out: &mut [u16; DIM]) {
     for j in 0..DIM {
         // 12 bits from bit `pos` (zero-filled past the region's end)
         let byte = pos >> 3;
@@ -167,6 +170,147 @@ pub fn decode_row(page: &[u8], i: usize, h: &Huff, out: &mut [u16; DIM]) {
         pos += l;
         let s = sm[j] as u16;
         out[j] = (s >> 7) << 15 | e << 7 | (s & 0x7f);
+    }
+}
+
+/// One row on its own in the page coding: 160 sign / mantissa bytes, then its exponent codes (MSB first, zero-padded
+/// to a byte). None when an exponent has no code (such a row is kept raw).
+pub fn encode_row(row: &[u16; DIM], h: &Huff) -> Option<Vec<u8>> {
+    let mut v: Vec<u8> = row.iter().map(|&b| (((b >> 15) as u8) << 7) | (b & 0x7f) as u8).collect();
+    let mut bits = vec![0u8; DIM * MAX_LEN / 8];
+    let mut w = BitW { buf: &mut bits, pos: 0 };
+    for &b in row {
+        let e = ((b >> 7) & 0xff) as usize;
+        if h.len[e] == 0 || !w.put(h.code[e], h.len[e] as usize) {
+            return None;
+        }
+    }
+    let n = w.pos.div_ceil(8);
+    v.extend_from_slice(&bits[..n]);
+    Some(v)
+}
+
+/// The in-memory hot set in the page coding (`ngram-pg-hot.bin`, replaces pk12's `ngram-hot.bin`): the rows training
+/// text uses most, hottest first in the file; the hottest that fit the budget are loaded.
+///
+/// ```text
+/// header (32 B)  magic BSPKPGH1, table rows (u64), rows in the file (u64), blob bytes (u64)
+/// ids            u32 LE per row, hottest first
+/// ends           u32 LE per row: end offset of its blob in the blob area; bit 31 set = the blob is raw bf16 (320 B)
+/// blobs          encode_row output (or raw bf16), same order
+/// ```
+pub const HOT_MAGIC: &[u8; 8] = b"BSPKPGH1";
+
+pub struct PgHot {
+    /// ascending; `span[k]` = (offset, length, raw) of ids[k]'s blob in `data`
+    ids: Vec<u32>,
+    span: Vec<(u32, u16, bool)>,
+    data: Vec<u8>,
+    huff: std::sync::Arc<Huff>,
+}
+
+impl PgHot {
+    /// Write the hot set for `ranked` ids (hottest first) from the table itself.
+    pub fn build(pg: &PagedTable, ranked: &[u32], path: &Path) -> Result<(usize, usize)> {
+        use std::io::Write;
+        let mut ends = Vec::with_capacity(ranked.len());
+        let mut blobs = Vec::new();
+        let mut n_raw = 0;
+        for &r in ranked {
+            let row = pg.row_bits(r as u64)?;
+            match encode_row(&row, &pg.huff) {
+                Some(b) => {
+                    blobs.extend_from_slice(&b);
+                    ends.push(blobs.len() as u32);
+                }
+                None => {
+                    for x in row {
+                        blobs.extend_from_slice(&x.to_le_bytes());
+                    }
+                    ends.push(blobs.len() as u32 | 1 << 31);
+                    n_raw += 1;
+                }
+            }
+            ensure!(blobs.len() < 1 << 31, "hot set blobs over 2 GiB");
+        }
+        let tmp = path.with_extension("bin.tmp");
+        let mut f = std::io::BufWriter::new(File::create(&tmp)?);
+        f.write_all(HOT_MAGIC)?;
+        f.write_all(&pg.n_rows.to_le_bytes())?;
+        f.write_all(&(ranked.len() as u64).to_le_bytes())?;
+        f.write_all(&(blobs.len() as u64).to_le_bytes())?;
+        for &r in ranked {
+            f.write_all(&r.to_le_bytes())?;
+        }
+        for &e in &ends {
+            f.write_all(&e.to_le_bytes())?;
+        }
+        f.write_all(&blobs)?;
+        f.flush()?;
+        drop(f);
+        std::fs::rename(&tmp, path)?;
+        Ok((ranked.len(), n_raw))
+    }
+
+    /// The hottest rows that fit `budget` bytes (blobs + 10 B of index per row).
+    pub fn load(path: &Path, pg: &PagedTable, budget: u64) -> Result<PgHot> {
+        let f = File::open(path)?;
+        let mut h = [0u8; 32];
+        f.read_exact_at(&mut h, 0)?;
+        ensure!(&h[0..8] == HOT_MAGIC, "{}: bad magic", path.display());
+        ensure!(u64::from_le_bytes(h[8..16].try_into().unwrap()) == pg.n_rows, "{}: table row count", path.display());
+        let n_file = u64::from_le_bytes(h[16..24].try_into().unwrap()) as usize;
+        let mut raw = vec![0u8; n_file * 8];
+        f.read_exact_at(&mut raw, 32)?;
+        let ranked: Vec<u32> = raw[..n_file * 4].chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        let ends: Vec<u32> = raw[n_file * 4..].chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        let end = |k: usize| (ends[k] & !(1 << 31)) as u64;
+        let mut n = 0;
+        while n < n_file && end(n) + 10 * (n as u64 + 1) <= budget {
+            n += 1;
+        }
+        let mut blobs = vec![0u8; if n > 0 { end(n - 1) as usize } else { 0 }];
+        f.read_exact_at(&mut blobs, 32 + 8 * n_file as u64)?;
+        let mut o: Vec<usize> = (0..n).collect();
+        o.sort_unstable_by_key(|&k| ranked[k]);
+        let ids: Vec<u32> = o.iter().map(|&k| ranked[k]).collect();
+        ensure!(ids.windows(2).all(|w| w[0] < w[1]) && ids.last().map_or(true, |&x| (x as u64) < pg.n_rows), "{}: ids", path.display());
+        let span = o
+            .iter()
+            .map(|&k| {
+                let a = if k == 0 { 0 } else { end(k - 1) };
+                (a as u32, (end(k) - a) as u16, ends[k] >> 31 == 1)
+            })
+            .collect();
+        Ok(PgHot { ids, span, data: blobs, huff: pg.huff.clone() })
+    }
+
+    pub fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.data.len() + self.ids.len() * 10
+    }
+
+    pub fn contains(&self, r: u64) -> bool {
+        u32::try_from(r).is_ok_and(|r| self.ids.binary_search(&r).is_ok())
+    }
+
+    /// Row `r` (bf16 bits) when the hot set holds it.
+    pub fn row_bits(&self, r: u64) -> Option<[u16; DIM]> {
+        let k = self.ids.binary_search(&u32::try_from(r).ok()?).ok()?;
+        let (a, l, raw) = self.span[k];
+        let b = &self.data[a as usize..a as usize + l as usize];
+        let mut out = [0u16; DIM];
+        if raw {
+            for (i, c) in b.chunks_exact(2).enumerate() {
+                out[i] = u16::from_le_bytes([c[0], c[1]]);
+            }
+        } else {
+            decode_bits(&b[..DIM], &b[DIM..], 0, &self.huff, &mut out);
+        }
+        Some(out)
     }
 }
 
@@ -320,6 +464,33 @@ mod tests {
             }
         }
         assert!(fits > 0);
+    }
+
+    #[test]
+    fn hot_rows_roundtrip() {
+        let mut seed = 7u64;
+        let mut c = [0u64; 256];
+        let rows: Vec<[u16; DIM]> = (0..50)
+            .map(|_| {
+                let mut r = [0u16; DIM];
+                for x in r.iter_mut() {
+                    let e = 112 + (rng(&mut seed) % 16) as u16;
+                    *x = ((rng(&mut seed) & 1) as u16) << 15 | e << 7 | (rng(&mut seed) & 0x7f) as u16;
+                    c[e as usize] += 1;
+                }
+                r
+            })
+            .collect();
+        let h = Huff::from_counts(&c);
+        for r in &rows {
+            let b = encode_row(r, &h).unwrap();
+            let mut out = [0u16; DIM];
+            decode_bits(&b[..DIM], &b[DIM..], 0, &h, &mut out);
+            assert_eq!(&out, r);
+        }
+        let mut odd = rows[0];
+        odd[3] = 200 << 7;
+        assert!(encode_row(&odd, &h).is_none());
     }
 
     #[test]

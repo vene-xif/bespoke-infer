@@ -39,7 +39,6 @@ Cherry (built by another agent), Bespoke-Harness, quant choice. Web UI: after th
   Workaround in use: each session builds in its own worktree (HANDOFF §9). Making it bare is still an option.
 - `/mnt/chonker` (NTFS via ntfs-3g) took damage from a hard power-off on 2026-11-07; when convenient `chkdsk /f`
   from Windows. Bespoke's repo is intact.
-- `/mnt/barbara/bespoke/models/flash-next-ngram-q8/` (54.4 GB, rejected Q8_0 n-gram table) can be deleted — say so.
 
 ## Decisions changed on evidence (for review)
 

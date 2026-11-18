@@ -2089,3 +2089,7 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
   propose-last rule with our top-32 drafts); SD6 is the HC projections (1.26 vs 0.72 s), the HC norms are at parity;
   SD4 can be bit-identical (VRAM window holds x' = fp16(code · scale) today); qsa_score_g exists, never gated.
   ple-bf16.gguf copy verified (size + 64 random 1 MiB ranges equal).
+- (cuda L-191, 2026-11-18) Hot set moved to the pages' coding (455 vs 499 MiB, identical outputs); pk12 retired.
+  Disk cleanup on VENE (owner): /mnt/barbara 74 GB → 2.2 TB free, /mnt/chonker 1.3 → 1.5 TB; kept: harness scripts +
+  inputs, cpubench, stats, ngstat, refs, draft-head, forks, strata-instr, EXL3 3.18 / 3.68, BF16 checkpoint, GGUF,
+  strata-ple, chonker scratch inputs / xolotl / pyenv / bwt.

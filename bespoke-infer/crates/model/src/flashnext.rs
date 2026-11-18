@@ -124,8 +124,8 @@ enum NgSrc {
     /// quant's own table, as Strata reads it (`--ple-gguf`; cuda L-143): 28.8 GB, stays in the page cache.
     Iq4(std::sync::Arc<memmap2::Mmap>, u64),
     /// 4 KiB-aligned Huffman pages (`crate::ngram_pages`, WORKPLAN P0a: 67.4 % of BF16, one aligned page per row),
-    /// with the pk12 table's in-memory hot set in front.
-    Pages(crate::ngram_pages::PagedTable, crate::ngram_pack::PackedTable),
+    /// with the hot set in the same coding in front (`ngram-pg-hot.bin`, when present).
+    Pages(crate::ngram_pages::PagedTable, Option<std::sync::Arc<crate::ngram_pages::PgHot>>),
 }
 
 const IQ4_ROW: usize = 90;
@@ -136,7 +136,7 @@ impl NgSrc {
             NgSrc::Raw(f) => f.try_clone().ok().map(NgSrc::Raw),
             NgSrc::Packed(p) => p.try_clone().ok().map(NgSrc::Packed),
             NgSrc::Iq4(m, o) => Some(NgSrc::Iq4(m.clone(), *o)),
-            NgSrc::Pages(p, k) => Some(NgSrc::Pages(p.try_clone().ok()?, k.try_clone().ok()?)),
+            NgSrc::Pages(p, k) => Some(NgSrc::Pages(p.try_clone().ok()?, k.clone())),
         }
     }
 
@@ -148,7 +148,10 @@ impl NgSrc {
                 Ok(b.chunks_exact(2).map(|c| bf16::from_le_bytes([c[0], c[1]]).to_f32()).collect())
             }
             NgSrc::Packed(p) => p.row(id),
-            NgSrc::Pages(p, k) => if k.in_hot(id) { k.row(id) } else { p.row(id) },
+            NgSrc::Pages(p, k) => match k.as_ref().and_then(|k| k.row_bits(id)) {
+                Some(b) => Ok(crate::ngram_pages::bf16_to_f32(&b)),
+                None => p.row(id),
+            },
             NgSrc::Iq4(m, o) => {
                 debug_assert_eq!(dim, 160);
                 let a = (*o + id * IQ4_ROW as u64) as usize;
@@ -168,7 +171,7 @@ impl NgSrc {
                 let _ = f.read_exact_at(&mut b, id * (dim as u64) * 2);
             }
             NgSrc::Packed(p) => p.touch(id),
-            NgSrc::Pages(p, k) => if !k.in_hot(id) { p.touch(id) },
+            NgSrc::Pages(p, k) => if !k.as_ref().is_some_and(|k| k.contains(id)) { p.touch(id) },
             NgSrc::Iq4(m, o) => {
                 let a = (*o + id * IQ4_ROW as u64) as usize;
                 if a + IQ4_ROW <= m.len() {
@@ -226,18 +229,27 @@ impl NgramTable {
             let m = unsafe { memmap2::Mmap::map(&f)? };
             let _ = m.advise(memmap2::Advice::Random);
             NgSrc::Iq4(std::sync::Arc::new(m), t.offset as u64)
-        } else if dir.join("ngram-pg.bin").exists() && dir.join("ngram-pk12.bin").exists()
-            && std::env::var("BESPOKE_NGRAM_FMT").as_deref() != Ok("pk12")
-        {
-            // WORKPLAN P0a: the Huffman pages, the pk12 table's hot set in front (BESPOKE_NGRAM_FMT=pk12: pk12 only)
+        } else if dir.join("ngram-pg.bin").exists() && std::env::var("BESPOKE_NGRAM_FMT").as_deref() != Ok("pk12") {
+            // WORKPLAN P0a: the Huffman pages, their hot set in front (BESPOKE_NGRAM_FMT=pk12: the pk12 table, if present)
             let pg = crate::ngram_pages::PagedTable::open(dir)?;
             eprintln!("[ngram] Huffman pages: {} rows", pg.n_rows());
             // P0b: with the direct reader the 500 MiB budget is split: hot set 480 MiB + row cache 20 MiB by default
             // (BESPOKE_NG_HOT_MIB, BESPOKE_NGRAM_CACHE_MB; the cache gets at most what the hot set leaves)
             let direct = std::env::var("BESPOKE_NGRAM_IO").as_deref() != Ok("legacy");
-            let k = crate::ngram_pack::PackedTable::open_hot(dir, if direct { 480 } else { crate::ngram_pack::HOT_MIB_MAX })?;
+            let max = crate::ngram_pack::HOT_MIB_MAX;
+            let mib = std::env::var("BESPOKE_NG_HOT_MIB").ok().and_then(|v| v.parse().ok()).unwrap_or(if direct { 480 } else { max }).min(max);
+            let hp = dir.join("ngram-pg-hot.bin");
+            let k = if mib > 0 && hp.exists() {
+                let t0 = std::time::Instant::now();
+                let h = crate::ngram_pages::PgHot::load(&hp, &pg, mib << 20)?;
+                eprintln!("[ngram] hot set (pages coding): {} rows, {} MiB in memory ({:.1} s)", h.len(), h.bytes() >> 20, t0.elapsed().as_secs_f64());
+                Some(std::sync::Arc::new(h))
+            } else {
+                None
+            };
             if direct {
-                let left = (crate::ngram_pack::HOT_MIB_MAX as usize).saturating_sub(k.hot_bytes().div_ceil(1 << 20));
+                let hot_mib = k.as_ref().map_or(0, |h| h.bytes().div_ceil(1 << 20));
+                let left = (max as usize).saturating_sub(hot_mib);
                 let mib = std::env::var("BESPOKE_NGRAM_CACHE_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(20usize).min(left);
                 match crate::ngram_reader::Reader::open(dir, pg.try_clone()?, mib) {
                     Ok(r) => reader = Some(std::sync::Arc::new(r)),
@@ -292,7 +304,7 @@ impl NgramTable {
 
     /// Ids the reader must read: not sparse-fetched, not in the hot set.
     fn cold(&self, r: u64) -> bool {
-        !self.sparse.contains_key(&r) && !matches!(&self.file, NgSrc::Pages(_, k) if k.in_hot(r))
+        !self.sparse.contains_key(&r) && !matches!(&self.file, NgSrc::Pages(_, Some(k)) if k.contains(r))
     }
 
     /// Read rows `ids` on a background thread into the read-ahead cache (e.g. a speculative step's rows while the GPU

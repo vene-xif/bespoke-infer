@@ -2883,3 +2883,14 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
 - OOMs at the 16k pass's input buffer (166 MB, prefill.rs dense path) now and then: the pass fit assumed 600 MB +
   80 KB per token against ~1.9 GB free, with the desktop's own VRAM use on VENE varying. Reserve now 800 MB
   (BESPOKE_PF_FIT_RESERVE_MIB): when short, ~100 more cache slots are borrowed (refilled after the prompt, L-188).
+
+## L-191 · The hot set in the pages' coding; pk12 retired
+- `ngram-pg-hot.bin` (crates/model/src/ngram_pages.rs `PgHot`, `ngram_pages --hot`): the same 2,140,000 ranked rows as
+  pk12's `ngram-hot.bin`, each as 160 sign / mantissa bytes + its own Huffman exponent codes (raw bf16 for a row with an
+  uncoded exponent: 2 rows); 455 MiB in memory vs 499 (pk12), every row checked against the pages. The `Pages` source
+  serves hot rows from it; no pk12 file is read any more (BESPOKE_NG_HOT_MIB as before; with the direct reader the cache
+  gets 20 MiB of the 45 left).
+- Gates: pfab byte-identical (pk12 + its hot set vs pages + the new one), dbench 384/384 identical; after deleting the
+  pk12 files: `--verify` 204,192 rows 0 differ, dbench 384/384.
+- Deleted (owner, 2026-11-18): ngram-pk12.bin / -exc.bin / ngram-hot.bin, the Q8_0 table, barbara's duplicate bf16 table
+  (chonker's copy checked equal first), the EXL3 5.05 bpw quant, and experiment outputs (HANDOFF §data).

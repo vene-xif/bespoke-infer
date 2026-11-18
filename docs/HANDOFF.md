@@ -77,7 +77,9 @@ different agent, Bespoke-Harness is out of scope, the web UI comes after the cor
 - Data on VENE: **GGUF `/mnt/barbara/bespoke/models/Qwen3.8-Flash-Next-UD-IQ3_XXS-gguf/UD-IQ3_XXS`** (the bundle's
   model; Strata's copy of the same files in `.../strata-set/`); older EXL3 quants `.../Qwen3.8-Flash-Next-exl3-3.18bpw_h6_ng8`
   and `...-3.68bpw_h6_ng8` (the GGUF bundle still reads its tokenizer / config from the 3.18 directory); n-gram table
-  `.../flash-next-ngram-pk12` (lossless pk12, 78 GB / 73 GiB, + `ngram-hot.bin` hot set, L-161; the bf16 original `.../flash-next-ngram-bf16` stays as reference); BF16 checkpoint `.../Qwen3.8-Flash-Next-bf16` (336 GB); KL references
+  `.../flash-next-ngram-pk12` (directory name kept; holds the 4 KiB Huffman pages `ngram-pg*.bin`, 69 GB, and the hot set in
+  the same coding `ngram-pg-hot.bin`, 455 MiB, cuda L-186 / L-191 — the pk12 files were deleted 2026-11-18; the bf16 original
+  is `/mnt/chonker/bespoke-data/models/flash-next-ngram-bf16`, Strata's bf16 PLE GGUF `.../models/strata-ple/`); BF16 checkpoint `.../Qwen3.8-Flash-Next-bf16` (336 GB); KL references
   `/mnt/chonker/bespoke-data/refs/flash-next/` (reference logits, corpus, vocab); calibration text
   `scratch/calib-v0.txt`; statistics `/mnt/barbara/bespoke/stats/calib-v0` (diag) and `calib-v0h` (+ pooled
   per-layer Hessians); CPU-tier encodings `/mnt/barbara/bespoke/cpu-tier/v0` (RTN 40 %), `v1` (RTN 60 %), `v0g` (GPTQ,
@@ -180,8 +182,10 @@ cap > 2 (A4).
   `git merge --ff-only` from the worktree commit inside the shared checkout. Untracked, not ours:
   `bespoke-infer/configs/shell-vene-a8.toml`, `docs/bw1-p1.jsonl`. Never `pkill -f` / `pgrep -f` with a pattern from
   your own command line, nor `pkill -x b6` (other sessions' benches).
-- Data: `/mnt/barbara/bespoke/models/flash-next-ngram-q8/` (54.4 GB, rejected Q8_0 table) can be deleted;
-  `/mnt/barbara/bespoke/ngstat/` = hot-set training texts + hot-ids.u32.
+- Data: `/mnt/barbara/bespoke/ngstat/` = hot-set training texts + hot-ids.u32. Cleanup 2026-11-18: experiment outputs
+  (sim dumps, cpu-tier packs, prof captures, chonker runs / prof / scratch outputs), the Q8 / pk12 / duplicate bf16 n-gram
+  tables and the EXL3 5.05 bpw quant deleted; sim/ keeps only the harness scripts, its .cu tests, cpubench/ and the
+  three inputs (depth-inputs.json, deep-cases.json, deep200k.txt).
 - Scripts (`/mnt/barbara/bespoke/sim/`): pfs.sh (served prefill points), ds.sh (served decode, SEED=), sds.sh (Strata,
   same protocol; CFG= wrapper config), pfab.sh (4-case prefill KL A/B + byte compare), fng.sh + fresh.py (fresh-prompt
   prefill, table evicted), ngcold.sh, g1kl.sh / g1kl2.sh (21-case KL), tasksab.sh / capab.sh / splitab.sh (the L-163 /

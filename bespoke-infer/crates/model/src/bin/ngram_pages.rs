@@ -36,6 +36,25 @@ fn main() -> Result<()> {
     if a.len() < 3 {
         bail!("usage: ngram_pages BF16_DIR OUT_DIR [--rows N] | ngram_pages --verify BF16_DIR PG_DIR [N]");
     }
+    if a[1] == "--hot" {
+        // `--hot PG_DIR OLD_HOT`: the hot set in the pages coding, for the ranked ids of a pk12 hot set (`ngram-hot.bin`,
+        // magic BSPKHOT2: header 32 B, then u32 ids hottest first), every row checked against the pages after writing
+        let dir = PathBuf::from(&a[2]);
+        let pg = PagedTable::open(&dir)?;
+        let old = std::fs::read(&a[3])?;
+        ensure!(&old[0..8] == b"BSPKHOT2", "{}: not a pk12 hot set", a[3]);
+        ensure!(u64::from_le_bytes(old[8..16].try_into()?) == pg.n_rows(), "hot set of another table");
+        let n = u64::from_le_bytes(old[16..24].try_into()?) as usize;
+        let ranked: Vec<u32> = old[32..32 + 4 * n].chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        let out = dir.join("ngram-pg-hot.bin");
+        let (rows, raw) = PgHot::build(&pg, &ranked, &out)?;
+        let h = PgHot::load(&out, &pg, u64::MAX)?;
+        ensure!(h.len() == rows, "reloaded {} of {rows} rows", h.len());
+        let bad = ranked.par_iter().filter(|&&r| h.row_bits(r as u64).map_or(true, |b| b != pg.row_bits(r as u64).unwrap())).count();
+        println!("hot set: {rows} rows ({raw} raw), {} MiB in memory, {bad} differ from the pages", h.bytes() >> 20);
+        ensure!(bad == 0, "hot set verify failed");
+        return Ok(());
+    }
     if a[1] == "--verify" {
         // `--verify BF16_DIR PG_DIR [N]`: N random rows (default 2M) plus the first rows of every spilled page, read back
         // through NgramTable (the files as written, the hot set disabled) against the BF16 source, bit for bit
