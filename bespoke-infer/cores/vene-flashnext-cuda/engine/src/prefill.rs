@@ -40,6 +40,7 @@ pub struct PrefillKernels {
     conv4_state: CudaFunction,
     hc_norm16: CudaFunction,
     hc_norm16_v: CudaFunction,
+    hs_absmax: CudaFunction,
     conv4: CudaFunction,
     gdn: CudaFunction,
     attn_prep: CudaFunction,
@@ -216,6 +217,7 @@ impl PrefillKernels {
             attn_q8: f(if std::env::var("BESPOKE_PF_ATTN_Q8B").as_deref() == Ok("0") { "attn_q8" } else { "attn_q8b" })?,
             hc_norm16: f("hc_norm16_rows")?,
             hc_norm16_v: f("hc_norm16_v")?,
+            hs_absmax: f("hs_absmax")?,
             conv4: f("conv4_seq")?,
             conv4_par: f("conv4_par")?,
             conv4_state: f("conv4_state")?,
@@ -1070,6 +1072,16 @@ impl<'a> Engine<'a> {
             b.arg(&hi).arg(&hci).arg(&wn.data).arg(&wn.wtype).arg(&eps).arg(&mut rs).arg(&mut xn);
             let threads = if v { (h / 4) as u32 } else { crate::flashnext::HC_NORM_THREADS };
             unsafe { b.launch(LaunchConfig { grid_dim: ((t * hc) as u32, 1, 1), block_dim: (threads, 1, 1), shared_mem_bytes: 0 })? };
+        }
+        if std::env::var("BESPOKE_PF_HS_RANGE").as_deref() == Ok("1") {
+            // HC3 range check: max |hs| after the inject (the values a norm-folded GEMM would read raw)
+            let mut m = s.alloc_zeros::<u32>(1)?;
+            let n = (t * hc * h) as i64;
+            let mut b = s.launch_builder(&pk.hs_absmax);
+            b.arg(&*hs).arg(&n).arg(&mut m);
+            unsafe { b.launch(LaunchConfig { grid_dim: (256, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })? };
+            let v = s.clone_dtoh(&m)?;
+            eprintln!("[hs range] {p} t {t} max |hs| {:.1}", f32::from_bits(v[0]));
         }
         let (ndn, nij) = (format!("{p}.input_mix_weight_down.weight"), format!("{p}.block_inject_weight.weight"));
         let g7 = self.hc_g7_rows(p, &ndn, &nij, &xn, t, hc as f32)?;

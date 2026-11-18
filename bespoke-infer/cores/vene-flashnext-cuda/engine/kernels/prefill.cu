@@ -429,6 +429,15 @@ extern "C" __global__ void __launch_bounds__(1024) hc_norm16_v(float* __restrict
     *(uint2*) (xn + (size_t) g * h + tid * 4) = make_uint2(*(const uint32_t*) &a, *(const uint32_t*) &b);
 }
 
+// HC3 range check (BESPOKE_PF_HS_RANGE, debug): max |x| over n floats into *out (float bits; |x| >= 0 orders as uint)
+extern "C" __global__ void hs_absmax(const float* __restrict__ x, long n, unsigned* __restrict__ out)
+{
+    float m = 0.f;
+    for (long i = (long) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (long) gridDim.x * blockDim.x) m = fmaxf(m, fabsf(x[i]));
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, o));
+    if ((threadIdx.x & 31) == 0) atomicMax(out, __float_as_uint(m));
+}
+
 extern "C" __global__ void __launch_bounds__(1024) hc_inject_norm_rows(float* __restrict__ hs, const float* __restrict__ src,
     const float* __restrict__ out, const float* __restrict__ inj, int h, int hc, const void* __restrict__ w, int wtype,
     float eps, float* __restrict__ y)

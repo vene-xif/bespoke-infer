@@ -18,6 +18,10 @@ the reduce applies r_s. |x_s|² = Σ h² + 2 g Σ h·o + g² Σ o² — three do
 1. Value-range check first: the GEMM would read raw residual values in f16 — log max |hs| per layer on the KL corpus
    and a 32k prompt (a debug reduction behind BESPOKE_PF_HS_RANGE). If any |x| ≥ ~3e4 (f16 limit 65,504 with headroom
    for the products), use bf16 operands (bf16 MMA, same rate on this card) and accept the KL cost, or stop here.
+   **Done (L-207 range check, KL corpus, 4 cases):** max |hs| after the inject 22.9 (layer 47), 0.2-0.6 in layers
+   0-1: no f16 overflow, but early layers sit near f16's subnormal range (< 6.1e-5 loses bits) — the raw-value A tile
+   gets an exact power-of-two prescale per layer (2^k chosen from the layer's range so max |x| · 2^k ≈ 2^12), undone in
+   the reduce (r_s · 2^-k). bf16 not needed.
 2. Stage A (inject kept): hc_norm16 → a lighter kernel that only applies the inject and writes hs + the per-(t, s) sum
    of squares (no xn); GEMM split 4 reads hs (f32 → f16 / bf16 in the A-tile load: ld.global float4 → cvt → st.shared,
    replacing cp.async for A); hc_reduce_dn applies r_s per split. Saves the xn write (21 MB) and read; adds the f32 read

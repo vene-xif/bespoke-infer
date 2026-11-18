@@ -3118,3 +3118,6 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
   per-element expressions as hc_norm16_rows.
 - Two 4k prompts: hc_norm16 148.4 → 108.5 ms; kernels 2,817 → 2,787 ms. KL 0.153744 → 0.154095 (the sum order; within
   the session's spread). Default (BESPOKE_PF_HCNORM_V=0: hc_norm16_rows).
+- HC3 step 1 (range check, BESPOKE_PF_HS_RANGE=1, debug): max |hs| after the inject over the 4 KL cases 22.9 (layer
+  47), 0.2-0.6 in layers 0-1 — f16 is safe from overflow; a power-of-two prescale per layer keeps early layers out of
+  f16's subnormals (plan hc3 updated).
