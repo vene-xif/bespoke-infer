@@ -2993,3 +2993,21 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
   + reduce) — N = 320 / 4 waste most of the 256-wide tiles. Reverted.
 - Propose-last on the greedy path (identical text both arms, ×2): dec8k 10.04 / 10.08 → 10.39 / 10.43, dec32k 10.72 /
   10.54 → 10.34 / 10.38 — neutral; opt-in BESPOKE_SPEC_PLAST_GREEDY=1.
+
+## L-199 · pf32k gap re-attributed; HC GEMM 128-token tiles, GDN norm fused into the scan, per-layer f16 weight copies
+- Traces (pf32k s11, node): window 13,566 vs Strata 13,307 ms; kernels 11,326 vs 10,484, idle 2,241 vs 2,823. Per
+  1,024 tokens: HC ours 600 µs (norm16 209, down 164, inject 34, reduces 15, upmix 178) vs Strata 554 (write_norm 224,
+  cuBLAS down 80 + inject 29, silu 3, up GEMM 111, gr_mix_r 120); GDN ours 701 (conv 110, prep 113, scan 368, norm 110)
+  vs ~578 (Strata fuses the gated norm into gdn_tc_scan); w5_to_f16 re-converted the HC weights every micro-batch
+  (~63 µs a layer and micro-batch, 95 ms).
+- dense_gemm3hp2: 128-token tiles, 8 warps (same split-K chunks and MMA order per element): pfab byte-identical; HC
+  GEMM 134.7 → 129.0 ms (two 4k prompts, nsys). Default (BESPOKE_PF_DENSE_M128=0: off).
+- dense_gemm3hp(2)_inj: the 4-row inject GEMM on the down GEMM's x tiles (n-block 0, one extra m16 tile; inject split
+  follows the down's): −6.7 ms more, KL 0.1533 → 0.1561 — opt-in BESPOKE_PF_HC_INJ=1.
+- SD7 gdnc_scan NORM: first as a per-warp token loop over o staged in shared memory (gdn_norm_rows' order, identical):
+  scan + norm 122 → 126.5 ms (the 48-block scan is latency-bound) — dropped. Strata's form: each thread squares its own
+  outputs, per-warp sums of squares through shared memory (one barrier), the f16 out-projection input written directly
+  (no f32 o / out), the chunk's z loaded at the chunk start: KL 0.1533 → 0.1485; scan + norm 124 → 105.4 ms. Default
+  (BESPOKE_PF_GDN_NORMF=0: off).
+- w16: prefill's f16 copies of packed / HC weights kept for the layer's micro-batches (cleared with pf_wcache, budget
+  BESPOKE_PF_W16_MIB 96): pfab byte-identical; w5_to_f16 24 → 0 ms per 8k of prompt.

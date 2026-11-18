@@ -2566,12 +2566,18 @@ __device__ __forceinline__ void gc_cp16(void* dst, const void* src)
 // chunk after this chunk's last read of them).
 #define GDNC_KQ (4 * GC * GCK)          // bf16 per k / q buffer
 #define GDNC_TP (4 * GC * GCT)          // bf16
-#define GDNC_SMEM (2 * GDNC_KQ * 2 + 2 * GC * 16 + GC * GCV * 4 + GDNC_TP * 2)
+#define GDNC_SMEM (2 * GDNC_KQ * 2 + 2 * GC * 16 + GC * GCV * 4 + GDNC_TP * 2 + 8 * GC * 4)   // + SD7's sums of squares
 extern "C" __global__ void __launch_bounds__(256, 1) gdnc_scan(const float* __restrict__ conv, int conv_stride, int nk, int nv, int t0, int nch, int T,
                                                                const __nv_bfloat16* __restrict__ kq, const __nv_bfloat16* __restrict__ tp,
                                                                const float4* __restrict__ sc, float* __restrict__ S, float* __restrict__ snap,
-                                                               float* __restrict__ oraw)
+                                                               float* __restrict__ oraw, const float* __restrict__ zg, const void* __restrict__ nw,
+                                                               int pwtype, float eps, float* __restrict__ nout, half* __restrict__ nout_h,
+                                                               const int* __restrict__ inv)
 {
+    // SD7 (nout != null; Strata's gdn_tc_scan NORM): gdn_norm_rows fused — each thread squares its own outputs, the
+    // per-token sums meet across the 8 warps in shared memory (one barrier), and the thread writes its values normalized:
+    // f16 into out_h (the out projection's permuted input) when given, else f32 into nout; oraw unused. The sum order
+    // differs from gdn_norm_rows (KL-gated).
     extern __shared__ __align__(16) unsigned char gsm[];
     __nv_bfloat16* skq = (__nv_bfloat16*) gsm;                          // [2][4][GC][GCK]
     float4* ssc = (float4*) (gsm + 2 * GDNC_KQ * 2);                    // [2][GC]
@@ -2627,6 +2633,18 @@ extern "C" __global__ void __launch_bounds__(256, 1) gdnc_scan(const float* __re
         const __nv_bfloat16* kh_ = skq + (size_t) buf * GDNC_KQ;
         const __nv_bfloat16 *kl_ = kh_ + GC * GCK, *qh_ = kl_ + GC * GCK, *ql_ = qh_ + GC * GCK;
         const float4* scb = ssc + buf * GC;
+        // SD7: this chunk's gates z loaded now (consumed by the fused norm after the MMAs)
+        float zr[4][4];
+        if (nout)
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+                for (int h = 0; h < 2; ++h)
+                {
+                    const int i = 8 * nt + 2 * tig + h;
+                    const size_t base = ((size_t) (tb + min(i, n - 1)) * nv + vh) * 128 + c0 + gid;
+                    zr[nt][h] = __ldg(zg + base); zr[nt][2 + h] = __ldg(zg + base + 8);
+                }
         // X^T = S0^T K^T, QS^T = S0^T Q^T: k = state row (8 steps), n = token (4 tiles).
         float x[4][4], qs[4][4];
 #pragma unroll
@@ -2701,6 +2719,40 @@ extern "C" __global__ void __launch_bounds__(256, 1) gdnc_scan(const float* __re
                      *(const uint32_t*) (pl + o + 8));
             }
         }
+#pragma unroll
+        if (nout)
+        {
+            float* sred = (float*) (stp + 4 * GC * GCT);   // [8 warps][GC tokens]
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt)
+            {
+                float s0 = qs[nt][0] * qs[nt][0] + qs[nt][2] * qs[nt][2], s1 = qs[nt][1] * qs[nt][1] + qs[nt][3] * qs[nt][3];
+#pragma unroll
+                for (int off = 4; off < 32; off <<= 1) { s0 += __shfl_xor_sync(0xffffffff, s0, off); s1 += __shfl_xor_sync(0xffffffff, s1, off); }
+                if (gid == 0) { sred[w * GC + 8 * nt + 2 * tig] = s0; sred[w * GC + 8 * nt + 2 * tig + 1] = s1; }
+            }
+            __syncthreads();   // (C) the per-warp sums of squares
+            const int ncol = nv * 128;
+            const float w0 = ldw(nw, pwtype, c0 + gid), w1 = ldw(nw, pwtype, c0 + gid + 8);
+            const int iv0 = nout_h ? inv[vh * 128 + c0 + gid] : 0, iv1 = nout_h ? inv[vh * 128 + c0 + gid + 8] : 0;
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+                for (int h = 0; h < 2; ++h)
+                {
+                    const int i = 8 * nt + 2 * tig + h;
+                    if (i >= n) continue;
+                    float tot = 0.f;
+#pragma unroll
+                    for (int k = 0; k < 8; ++k) tot += sred[k * GC + i];
+                    const float r = rsqrtf(tot / 128 + eps);
+                    const size_t row = tb + i, base = (row * nv + vh) * 128 + c0 + gid;
+                    const float v0 = qs[nt][h] * r * w0 * sigm(zr[nt][h]), v1 = qs[nt][2 + h] * r * w1 * sigm(zr[nt][2 + h]);
+                    if (nout_h) { nout_h[row * ncol + iv0] = __float2half_rn(v0); nout_h[row * ncol + iv1] = __float2half_rn(v1); }
+                    else { nout[base] = v0; nout[base + 8] = v1; }
+                }
+        }
+        else
 #pragma unroll
         for (int nt = 0; nt < 4; ++nt)
         {
