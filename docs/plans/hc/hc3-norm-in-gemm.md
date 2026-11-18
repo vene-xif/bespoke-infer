@@ -36,3 +36,13 @@ the reduce applies r_s. |x_s|² = Σ h² + 2 g Σ h·o + g² Σ o² — three do
 **Toggle.** BESPOKE_PF_HC_FOLD=0 / A / B.
 **Gate.** pfab KL; served fresh pf8k / pf32k A/B ×2; kprof HC chain sum. Expected (stage B): HC chain per micro-batch
 ~427 → ~330 µs (ncu) ≈ −0.3 s per pf32k. High effort; after HC1 / HC2.
+
+**Re-evaluation after HC2 (L-207, 2026-11-18).** hc_norm16_v runs at its DRAM floor (~105 MB in 108 µs). Stage B: the
+folded inject needs o · W'_s for 4 streams (o [T][2,560] @ [2,560 × 4 · 324]: as many FLOPs as the down GEMM, ~+60 µs)
+and the upmix must read o and write hs (+52 MB, ~+55 µs) — more than the removed norm (108 µs): net ≈ +30 µs per call.
+Not built. **Stage A′ (replaces A, bit-identical):** the norm kernel keeps the inject and rs but writes no xn; the
+GEMM's A-tile load reads hs (f32) and forms f16(h · rs[t, s] · (1 + w[s · h + k])) — hc_norm16's own expression — in
+registers (a 32-wide k tile never straddles a stream: 2,560 % 32 = 0). No prescale, no merged weights, same values.
+hg7: A register-staged (loaded one iteration ahead, converted and stored into the stage buffer where cp.async used to
+write it), B stays on cp.async. Bytes: −21 MB written by the norm, +21 MB read by the GEMM (DRAM 45 % there).
+Expected −10-20 µs per call; gate: pfab byte-identical, kprof norm + GEMM sum.
