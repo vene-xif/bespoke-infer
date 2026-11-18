@@ -59,12 +59,15 @@ What we know about the remaining gaps:
    237-254 MB in 2 of 6 runs at 256k, right after the KV grew to 262,144 positions. Same class as C1 (VRAM drifting
    down at depth). Done when: 256k passes in every run of a gate; root cause named in the LOG.
 
-2. **Decode: draft policy** — [plan](plans/draft-policy.md). The biggest gap (+6 % at 32k, +10 % at 128k).
-   - Read both drafters: Strata's default is argmax drafts with exact-match acceptance; ours is q-sampled drafts with
-     min(1, p/q) (Strata's opt-in `STRATA_SPEC_PROB`); Strata also has Gumbel-coupled drafts (opt-in).
-   - First look: six presets validated in-run. Then the auto-calibration: log long windows once per draft style and
-     depth, replay every stop policy offline, validate the predicted best in-run.
-   - Done when: sampled ms/token at 8k / 32k / 128k ≤ Strata's.
+2. **Decode: draft policy** — the biggest gap (+6 % at 32k, +10 % at 128k). Levers and both engines' code:
+   [draft-policy.md](plans/draft-policy.md); method: [draft-policy-calibration.md](plans/draft-policy-calibration.md).
+   - Engine work first: exactness tests for every acceptance rule, the calibration log, max-length mode, an N-arm
+     in-run A/B, the new levers (draft temperature, list size, full-softmax confidence, per-position thresholds,
+     Gumbel-coupled drafts).
+   - Then: A/A noise floor → logging runs (8k-256k, code and prose) → offline replay of stop policies and analytic
+     screening of draft styles → racing over the shortlist → confirmation on held-out prompts → gate.
+   - Done when: the pre-registered rule adopts a winner (or none beats the default), and sampled ms/token at 8k-256k
+     is ≤ Strata's or the remaining difference is explained.
 
 3. **Prefill at 256k** — [plan](plans/ple-prefill-depth.md). g11: 256k −3.8 % (32k-128k at parity).
    Measure first where it goes (our real PLE wait vs Strata's, pass overhead past 128k, compute), then fix that.
