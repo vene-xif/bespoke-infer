@@ -17,14 +17,14 @@ into the scan, per-layer f16 weights, int8 attention codes by byte permute, narr
 window width our windows now cost what Strata's do; the remaining decode difference is tokens per window (text +
 draft length). Next: pf32k (HC down GEMM vs cuBLAS, GDN prep, conversions), then decode tokens/window.
 
-## Numbers (gate g9, depth.sh h2h interleaved, seeds 11 / 22 × 2, 2026-11-18; before L-201)
+## Numbers (gate g10, depth.sh h2h interleaved, seeds 11 / 22 × 2, 2026-11-18, after L-203)
 
 | | Strata | Bespoke |
 |---|---|---|
-| prefill 8k | 1,871 tok/s | 2,359 (+26 %) |
-| prefill 32k | 2,644 tok/s | 2,558 (−3.3 %) |
-| sampled dec8k / dec32k | 10.38 / 10.33 ms/token | 10.90 / 10.65 (+5.0 / +3.1 %) |
-| greedy dec8k / dec32k | 9.27 / 9.71 ms/token | 10.12 / 10.53 (+9 / +8 %; texts differ) |
+| prefill 8k | 2,040 tok/s | 2,311 (+13 %) |
+| prefill 32k | 2,581 tok/s | 2,490 (−3.5 %) |
+| sampled dec8k / dec32k | 10.50 / 10.62 ms/token | 11.11 / 11.09 (+5.8 / +4.4 %) |
+| greedy dec8k / dec32k | 9.50 / 10.09 ms/token | 10.08 / 11.38 (+6 / +13 %; texts differ) |
 
 Depth (64k-200k): not yet measured on the GGUF core (M1).
 

@@ -3056,3 +3056,13 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
   the GDN a / b pair): two segments of one hg7bf launch, one conversion; the gate is handed to shared_rows (pf_gl). PLE
   key / value the same way. pfab byte-identical; two 4k prompts: gg_f32_to_bf16 15.0 → 7.5 ms, hg7bf 53.9 → 46.8,
   kernels 2,929 → 2,887 ms. BESPOKE_PF_GDN_AB1=0: separate calls.
+
+## L-204 · Gate g10 (after L-201..L-203)
+- h2h (depth.sh, interleaved, ×2; ours vs Strata, means): pf8k 2,311 vs 2,040 tok/s (+13 %); pf32k 2,490 vs 2,581
+  (−3.5 %; both engines ~3 % below g9 — run conditions); sampled dec8k 11.11 vs 10.50 ms/token (+5.8 %), dec32k 11.09
+  vs 10.62 (+4.4 %); greedy dec8k 10.08 vs 9.50 (+6 %), dec32k 11.38 vs 10.09 (+13 %: the 32k greedy text changed
+  with L-201's sum order, 2.30 tokens / round vs 2.46 in g9).
+- Not at parity: decode +4-6 % sampled (tokens per window at equal width cost the same, L-202), pf32k −3.5 %.
+- ncu (code_4097): HC down GEMM L2-bound (L2 73.5 %, occupancy 33 %; x re-read by the 5 n-tiles); a 4-warp × 128-token
+  variant (identical) 108.9 → 110.5 ms: no gain, dropped. gdnc_prep_tc 101 µs, 22 % achieved occupancy (shared memory
+  2 blocks / SM; 3 of 8 warps in the triangular solve).
