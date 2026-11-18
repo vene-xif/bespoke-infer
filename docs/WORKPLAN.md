@@ -41,6 +41,18 @@ Standing at L-184 (same session, ms/token ours vs Strata): sampled dec8k 11.3 vs
 greedy dec8k 10.4-10.7 vs 9.1-9.4, dec32k 11.1-11.7 vs 9.7-10.1. Per round at parity under nsys graph tracing. Build
 with `cargo build --release -p vene-flashnext-cuda` (plain builds skip the CUDA crate); prove A/Bs with `spinctl`.
 
+- [ ] **HC chain beyond parity (owner 2026-11-18, after L-205: "optimized further") — plans in [docs/plans/hc/](plans/hc/),
+      written after reading the sources (ours, CUTLASS, FlashInfer norm.cuh, DeepSeek TileKernels mHC) and ncu byte
+      counts.** Order:
+      HC1 [ ] [upmix raster order](plans/hc/hc1-upmix-raster.md): w_up re-read per token tile (dram read 85 MB vs ~50
+      needed) — swap grid roles; bit-identical; est. −0.15 s pf32k.
+      HC2 [ ] [norm single read](plans/hc/hc2-norm-single-read.md): FlashInfer's fused add-RMSNorm design (float4,
+      register-resident, no second global read); KL-gated; est. −0.1 s pf32k.
+      HC3 [ ] [norm folded into the down GEMM](plans/hc/hc3-norm-in-gemm.md): DeepSeek mHC structure (sqrsum with the
+      split-K partials, norm weight merged, inject folded algebraically, upmix writes hs); value-range check first;
+      staged A / B, KL-gated; est. −0.3 s pf32k (stage B). High effort.
+      HC4 [ ] [decode HC weights pf3z](plans/hc/hc4-decode-hc-pack.md): measure first — L-115 found the decode HC
+      kernels L2 / latency-bound (no gain from packing); proceed only if DRAM-bound.
 - [ ] **Strata differences, in impact order — plan: [docs/plans/strata-diffs.md](plans/strata-diffs.md), one plan per item in [docs/plans/sd/](plans/sd/)** (2026-11-18):
       SD0 [x] (L-192) re-baseline with Strata on its bf16 PLE table, direct reads, same drive as ours;
       SD1 [x] (L-192: neutral in-run, ours stays) CPU / PCIe miss split;
