@@ -599,8 +599,12 @@ impl<'a> Engine<'a> {
             let ks = ksplit as i32;
             let dst = if direct { &mut y } else { &mut part };
             // Q2 / B4: bf16 weights over many rows on the hg7 tile GEMM (bf16 MMA; BESPOKE_PF_BF_HG=0: dense_gemm2_bf).
+            // SD3 (cuda L-193): BESPOKE_PF_BF_HG_MIN_N=N sends bf16 outputs narrower than N (the GDN in_proj_ab, N = 96, per
+            // 1,024-row micro-batch: 8 hg7 blocks on 82 SMs, 274 ms per pf32k) to the split-K kernel below; default 0 (off:
+            // fresh pf32k 13.9-14.0 s → 14.2-14.3 s at 128, KL 0.1533 → 0.1532)
+            let min_n: usize = std::env::var("BESPOKE_PF_BF_HG_MIN_N").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
             if w.wtype == 1 && t >= 256 && inp % 32 == 0 && self.gg_k.is_some() && std::env::var("BESPOKE_PF_BF_HG").as_deref() != Ok("0")
-                && std::env::var("BESPOKE_PF_BF16X").as_deref() != Ok("0")
+                && std::env::var("BESPOKE_PF_BF16X").as_deref() != Ok("0") && out >= min_n
             {
                 use cudarc::driver::DevicePtr;
                 let (wp, yp) = (w.data.device_ptr(&s).0, y.device_ptr(&s).0);

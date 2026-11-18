@@ -2912,3 +2912,21 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
   (BESPOKE_SPEC_PLAST=0: off). L-167's Strata-rule test had used argmax drafts with point-mass q (also faithful); the
   rule pays off with our top-32 drafts.
 - SD8: qsa_score_g selectable per arm (BESPOKE_AB_FEATURE=qsag) for its gate.
+
+## L-193 · Gate after SD2b; SD2c / SD8 neutral; SD3 prefill decomposition (bf16 PLE on both engines)
+- Gate h2h (depth.sh, seeds 11 / 22 × 2, means, ours vs Strata): dec8k 11.08 vs 10.52 ms/token (+5.4 %), dec32k 10.67 vs
+  10.46 (+2.0 %; was +7.2 % at SD0), pf8k 2,292 vs 1,958 tok/s (+17 %), pf32k 2,412 vs 2,648 (−8.9 %). Seed 11 at or
+  ahead of Strata at both depths; seed 22 dec8k behind (Strata 2.26-2.42 tokens / round on its text).
+- SD2c (Strata's drafter: q8_0 projections + Q2_0 experts, served): ms / round 26.2 / 27.2 / 27.5 / 28.6 vs 26.9 / 27.1 /
+  27.1 / 28.0, draft −0.1 ms — neutral, opt-in. SD8 (qsa_score_g in-run): T4 medians −1.4 % mean, ±5 % noise — opt-in.
+- pf32k node traces, both engines (Strata on its bf16 table, direct): Strata 13.18 s (kernels 10.49, idle 2.69 — its
+  n-gram reads now come from the drive), ours 14.0 s (kernels 11.71, idle 2.29). Kernel gap +1.22 s: dense +0.58
+  (GEMMs themselves 2.35 vs 2.25 s at ~3.0 G MAC / token — the rest is conversions f32→f16 176 ms, f32→bf16 110,
+  gg_perm 74, w5_to_f16 95), HC +0.46 (hc_norm16 637 + hc_upmix2r 644 + dense_gemm3h 620 vs gr_write_norm_rs 681 +
+  gr_mix_r 375 + bf16 GEMMs ~360), GDN +0.10 (gdn_norm_rows), router +0.1; experts, attention at parity; our MoE
+  gather + combine 0.24 s cheaper than Strata's copy16_group + moe_combine4.
+- The mixer half runs in 1,024-row micro-batches (BESPOKE_UBATCH): GDN in_proj_ab as 8-block hg7bf launches (274 ms),
+  out_proj as 80-block hg7 (413 ms). BESPOKE_UBATCH=2048: fresh pf8k / pf32k 2,043 / 2,348 vs 2,184 / 2,415 tok/s
+  (slower), 4096: out of memory. bf16 → split-K for N < 128 (BESPOKE_PF_BF_HG_MIN_N=128): pf32k 14.15 / 14.26 vs 13.91
+  / 14.02 s — slower; default off. BESPOKE_PF_BF_HG=0 (all bf16 split-K): mixed, KL 0.1543.
+- Next (SD3a / SD6): the conversions (producers writing f16 / bf16, as Strata's gr_mix_r does) and the HC projections.
