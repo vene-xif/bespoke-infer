@@ -2852,3 +2852,22 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
 - Head-to-head after both (depth.sh, seeds 11 / 22, ms/token ours vs Strata): dec8k 12.28 vs 12.19, 10.89 vs 11.19;
   dec32k 13.68 vs 11.35, 11.69 vs 10.83 (VENE noise this hour: Strata's own dec8k 10.6 → 12.2 between runs).
 - **Verdict:** both ADOPTED (default).
+
+## L-189 · KV growth headroom; 32k decode traced on both engines; three re-tests (all neutral)
+- The indexer-key buffers grew by doubling from `need`: a 32,574-token prompt sized them to 32,768, so its decode
+  grew them again ~200 tokens in — every verify / draft graph re-captured and the elastic expert slots shrunk for the
+  rest of the request (graph trace: the graph set switches at window 82; T4 29.1 → 30.4 ms after). Growth now adds
+  BESPOKE_KV_HEADROOM positions (default 8,192; a few MB): one growth per request (16,384 → 40,760). Served dec32k s22
+  27.0 → 26.4 ms / round (s11's headroom-0 arm was disturbed).
+- Gate-style head-to-head (depth.sh, interleaved, seeds 11 / 22 × 2, ms/token ours vs Strata): dec8k 12.74 / 11.03 /
+  10.91 / 10.93 vs 12.16 / 11.00 / 11.22 / 11.20 (mean 11.40 vs 11.40: parity); dec32k 13.27 / 11.67 / 11.39 / 11.44
+  vs 11.88 / 10.94 / 10.16 / 10.57 (+9.6 %); pf32k 2,289-2,354 vs 2,706-2,748 tok/s (−15 %). Our runs are now
+  deterministic across reps (same rounds); Strata's are not.
+- tools/parity/graphround.py (graph-mode traces: per graph exec, GPU busy / idle, gaps) and graphkern.py (node-mode:
+  per-kernel time inside graph launches of a span range). 32k, per draft GPU: ours ~1.1 ms vs Strata 0.73 (MTP experts
+  staged ~190 µs, EXL3 projections ~280 vs ~140 µs, attention ~215 vs ~177); T4 verify kernels (union) 28.9 vs 27.6 ms,
+  expert staging 9.1 vs 5.7 ms per window (we stage more misses over PCIe: 2 CPU per layer, the rest PCIe).
+- Re-tests, served seeds 11 / 22: MTP experts pinned (L-066) — neutral / worse again; Strata's drafter
+  (BESPOKE_GGUF_MTP + _EXPERTS, L-179) — dec8k −3 %, dec32k flat (noise); Strata's MoE split (BESPOKE_MOE_PIPE=strata,
+  PCIe 0.35 and 0.25) — neutral / worse. None adopted.
+- **Verdict:** headroom ADOPTED; the rest stays as it was.

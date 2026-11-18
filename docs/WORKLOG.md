@@ -2073,3 +2073,6 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
 - (cuda L-188, 2026-11-18) Startup warm-up (first request's decode no longer pays graph captures / lazy loads, ~1 s);
   prompt-lent expert slots refilled with their residents. 8k decode now level with Strata in depth.sh; 32k still
   ~4 ms / round behind. Next: the 32k gap, then P7.
+- (cuda L-189, 2026-11-18) KV growth headroom (no mid-decode graph re-capture at 32k). Gate-style h2h: dec8k parity
+  (11.40 vs 11.40 ms/token), dec32k +9.6 %, pf32k −15 %. MTP pin, Strata's drafter, Strata's MoE split re-tested:
+  neutral. Next: 32k verify (expert staging, wide windows), then prefill (track B).
