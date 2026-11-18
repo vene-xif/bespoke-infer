@@ -2107,3 +2107,5 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
   hc_upmix2r occupancy fix adopted (−110 ms pf32k, identical); staged HC GEMM and fused inject measured and deleted.
 - (cuda L-197, 2026-11-18) Pipelined HC GEMM (identical, small gain). First-pass n-gram reads are drive-bound (deeper
   queues slower). Next: gate (sampled + greedy), then HC GEMM structure / remaining 32k decode gap.
+- (cuda L-198, 2026-11-18) Greedy decode ahead of Strata at 8k and 32k; sampled within a few % (single-run noise).
+  HC chunking + hg7 rejected; greedy propose-last neutral (opt-in). pf32k still ~−6 %.

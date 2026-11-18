@@ -1468,6 +1468,11 @@ impl bespoke_serve::Backend for GpuBackend<'_> {
                 continue;
             }
             if p < pmin {
+                // SD2b on the greedy path (cuda L-198; BESPOKE_SPEC_PLAST_GREEDY=1): propose the draft, then stop. Off by
+                // default: served greedy dec8k +3.5 %, dec32k −2.6 % (identical text) — neutral
+                if std::env::var("BESPOKE_SPEC_PLAST_GREEDY").as_deref() == Ok("1") {
+                    out.push(t);
+                }
                 break;
             }
             out.push(t);

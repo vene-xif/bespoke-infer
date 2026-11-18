@@ -2981,3 +2981,15 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
 - First pass's n-gram wait at pf32k vs I/O depth: 256 → 471 ms (reads 1.2 ms), 512 → 715 ms (2.8 ms), 1024 → 548 ms
   (4.5 ms): the drive is saturated (~210k reads/s); 256 stays. Strata pays the same reads since SD0 (its traced pf32k
   idle 2.69 s vs ours 2.29 s).
+
+## L-198 · Gate incl. greedy; HC chunking + hg7 down / inject (rejected); greedy propose-last (opt-in)
+- Gate (depth.sh, one rep): sampled s11 / s22 dec8k 10.38 / 10.78 vs Strata 10.74 / 9.94 ms/token, dec32k 10.78 / 10.65
+  vs 10.15 / 10.48; pf8k 2,303 vs 1,977, pf32k 2,466 vs 2,625 tok/s. Greedy (s11): served A/B below has ours dec8k
+  10.04-10.08 / dec32k 10.54-10.72 vs Strata 10.84 / 11.22 (the gate's single greedy run, 11.44 / 11.44, was an outlier).
+- pf32k idle (trace): the first pass's n-gram wait ~0.47 s untraced (Strata pays the same); the per-layer routing round
+  trip ~115 ms; BESPOKE_PF_SHARED_EARLY=1 (GPU work during it): neutral.
+- HC in 4,096-row chunks (mixer core and PLE in 1,024-row micro-batches inside), down + inject as one hg7 GEMM: KL
+  0.1533 → 0.1528, but pf32k 13.49 / 13.77 → 13.68 / 13.86 s served; trace: hg7's HC share 870 ms vs 650 (dense_gemm3hp
+  + reduce) — N = 320 / 4 waste most of the 256-wide tiles. Reverted.
+- Propose-last on the greedy path (identical text both arms, ×2): dec8k 10.04 / 10.08 → 10.39 / 10.43, dec32k 10.72 /
+  10.54 → 10.34 / 10.38 — neutral; opt-in BESPOKE_SPEC_PLAST_GREEDY=1.
