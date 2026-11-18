@@ -3088,3 +3088,9 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
 - Two 4k prompts: HC down + inject + reduce + silu ~118 → 72.4 ms; kernels 2,895 → 2,844 ms. Per 1,024 rows ~94 µs vs
   Strata's cuBLAS down 80 + inject 29 µs. KL 0.1516 → 0.1537 (the inject's split now follows the down's; this session's
   re-orderings spread 0.1485-0.1561).
+- Beyond parity, HC chain per 1,024-row micro-batch (ncu, code_4097): hc_norm16_rows 155 µs (DRAM floor ~135: hs read +
+  write 84 MB, out, xn 21 MB), gg_hg7s_128_3 94 µs (SM 61 %, L2 60 %, occupancy 14 %), hc_reduce_dn 14 µs (DRAM 73 %),
+  hc_upmix2r 164 µs (DRAM 71 %, 650 GB/s). Strata's chain ~554 µs vs ours ~427. Rejected on bytes: the GEMM reading hs
+  in f32 instead of xn (saves the 21 MB write, doubles the read: ±0); the reduce in upmix's prologue (+8 MB into a
+  DRAM-bound kernel); f16 hs (the residual stays f32, as Strata's); f16 accumulation (same MMA rate on this card,
+  unlocked). Left: the norm toward its floor (~60 ms per pf32k), the GEMM's 8 warps / SM (10-20 % of 94 µs).
