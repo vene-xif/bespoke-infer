@@ -2360,10 +2360,10 @@ impl<'a> Engine<'a> {
         ensure!(need <= self.max_ctx, "context full");
         let c = self.cfg.clone();
         let ratio = c.indexer_compress_ratio;
-        // Headroom past `need` (BESPOKE_KV_HEADROOM positions, default 8,192; cuda L-189): a prompt ending just under a
+        // Headroom past `need` (BESPOKE_KV_HEADROOM positions, default 2,048; cuda L-189): a prompt ending just under a
         // doubling (32,574 → 32,768) grew again ~200 tokens into its decode — every graph re-captured and the elastic
         // expert slots shrunk for the rest of the request. The growing buffers are the indexer keys (KV streams).
-        let room: usize = std::env::var("BESPOKE_KV_HEADROOM").ok().and_then(|v| v.parse().ok()).unwrap_or(8192);
+        let room: usize = std::env::var("BESPOKE_KV_HEADROOM").ok().and_then(|v| v.parse().ok()).unwrap_or(2048);
         let new_cap = (need + room).max(self.kv_cap * 2).min(self.max_ctx).div_ceil(ratio) * ratio;
         self.elastic_shrink()?;
         let s = self.gpu.stream.clone();

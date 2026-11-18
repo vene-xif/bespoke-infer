@@ -351,8 +351,11 @@ impl NgramTable {
     pub fn rows(&self, ids: &[u64]) -> Result<Vec<Vec<f32>>> {
         if let Some(rd) = &self.reader {
             // hot / sparse rows from memory, the rest in one request (pages deduplicated, read in parallel)
+            let t0 = std::time::Instant::now();
             let cold: Vec<usize> = (0..ids.len()).filter(|&i| self.cold(ids[i])).collect();
+            let t1 = std::time::Instant::now();
             let got = rd.fetch(&cold.iter().map(|&i| ids[i]).collect::<Vec<_>>())?;
+            let t2 = std::time::Instant::now();
             let mut out: Vec<Option<Vec<f32>>> = vec![None; ids.len()];
             for (&i, b) in cold.iter().zip(&got) {
                 out[i] = Some(crate::ngram_pages::bf16_to_f32(b));
@@ -364,6 +367,10 @@ impl NgramTable {
                         None => self.file.read(ids[i], self.row_dim)?,
                     });
                 }
+            }
+            if ids.len() > 4096 && std::env::var("BESPOKE_PF_TIME").is_ok() {
+                eprintln!("[ngram rows] {} rows, {} cold: classify {:.0} ms, fetch + decode cold {:.0} ms, hot / convert {:.0} ms",
+                          ids.len(), cold.len(), (t1 - t0).as_secs_f64() * 1e3, (t2 - t1).as_secs_f64() * 1e3, t2.elapsed().as_secs_f64() * 1e3);
             }
             return Ok(out.into_iter().map(|v| v.unwrap()).collect());
         }

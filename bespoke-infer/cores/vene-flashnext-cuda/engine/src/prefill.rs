@@ -1205,7 +1205,10 @@ impl<'a> Engine<'a> {
             } else {
                 0
             };
-            let mut fit = (free + spare).saturating_sub((600 << 20) + kv_stage) / (80 << 10);
+            // reserve BESPOKE_PF_FIT_RESERVE_MIB (default 800; was 600: 16k passes ran out of memory now and then with the
+            // desktop's own VRAM use on VENE, cuda L-190)
+            let fit_res: usize = std::env::var("BESPOKE_PF_FIT_RESERVE_MIB").ok().and_then(|v| v.parse().ok()).unwrap_or(800);
+            let mut fit = (free + spare).saturating_sub((fit_res << 20) + kv_stage) / (80 << 10);
             // A long prompt borrows expert-cache chunks for bigger passes (each pass streams every non-resident
             // expert once, ~1 s): down to half the base slots (cuda LOG L-041). BESPOKE_PF_BORROW=0 turns it off.
             let desired = pass.min(tokens.len());
@@ -1235,8 +1238,17 @@ impl<'a> Engine<'a> {
             // off): cold rows are random NVMe reads, ~1.2 s per 16k tokens, that stalled the GPU between passes.
             let warm_on = std::env::var("BESPOKE_PF_WARM").as_deref() != Ok("0") && !self.cfg.ple_layer_ids.is_empty();
             let mut warming: Option<std::thread::JoinHandle<()>> = None;
+            // WORKPLAN B6 (cuda L-190): the first pass's n-gram gather is exposed (the next passes' are read while the
+            // previous one computes): a 16k-row first pass stalled at the PLE layer ~0.9 s for its rows. A long prompt's
+            // first pass can be cut to BESPOKE_PF_FIRST rows (default 0 = off: the extra pass cost more than it hid,
+            // fresh pf32k 14.0 → 14.7 s at 4,096).
+            let first: usize = std::env::var("BESPOKE_PF_FIRST").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+            let first = if warm_on && first > 0 && tokens.len() > 2 * first && pass > first { first } else { usize::MAX };
             while i < tokens.len() {
                 let mut t = pass.min(tokens.len() - i);
+                if i == 0 {
+                    t = t.min(first);
+                }
                 if every > 0 {
                     t = t.min((i / every + 1) * every - i);
                 }
@@ -2541,8 +2553,15 @@ pub(crate) fn gather_ngram_rows(ng: &bespoke_model::flashnext::NgramTable, d: us
         let mut rows = vec![0f32; uniq.len() * row_dim];
         if ng.direct() {
             // P0b: the distinct rows as one request to the direct reader (pages deduplicated, read in file order)
-            for (i, v) in ng.rows(&uniq)?.into_iter().enumerate() {
+            let tr = std::time::Instant::now();
+            let got = ng.rows(&uniq)?;
+            let tc = std::time::Instant::now();
+            for (i, v) in got.into_iter().enumerate() {
                 rows[i * row_dim..(i + 1) * row_dim].copy_from_slice(&v);
+            }
+            if std::env::var("BESPOKE_PF_TIME").is_ok() {
+                eprintln!("[ngram gather] {} rows ({} distinct): rows() {:.0} ms, copy {:.0} ms", flat.len(), uniq.len(),
+                          (tc - tr).as_secs_f64() * 1e3, tc.elapsed().as_secs_f64() * 1e3);
             }
         } else {
         let nt: usize = std::env::var("BESPOKE_NG_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(256);

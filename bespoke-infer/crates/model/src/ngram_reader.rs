@@ -205,7 +205,7 @@ impl Reader {
     /// The reader on `dir`'s ngram-pg.bin (O_DIRECT); `cache_mib` of decoded rows (320 B each + index).
     pub fn open(dir: &Path, pg: PagedTable, cache_mib: usize) -> Result<Reader> {
         let direct = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECT).open(dir.join("ngram-pg.bin"))?;
-        let depth: usize = std::env::var("BESPOKE_NGRAM_IO_DEPTH").ok().and_then(|v| v.parse().ok()).unwrap_or(64).max(1);
+        let depth: usize = std::env::var("BESPOKE_NGRAM_IO_DEPTH").ok().and_then(|v| v.parse().ok()).unwrap_or(256).max(1);
         let cpus = cpus_from(&std::env::var("BESPOKE_NGRAM_IO_CPUS").or_else(|_| std::env::var("BESPOKE_HOST_CPUS")).unwrap_or_default());
         let cache_rows = (cache_mib << 20) / (DIM * 2 + 24);
         let sh = Arc::new(Shared {

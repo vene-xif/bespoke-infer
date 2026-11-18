@@ -2819,7 +2819,7 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
 
 ## L-187 · Strata-style direct n-gram reader on the page format (WORKPLAN P0b)
 - `crates/model/src/ngram_reader.rs`: O_DIRECT aligned 4 KiB page reads on a pool of I/O threads pinned to
-  `BESPOKE_NGRAM_IO_CPUS` (config: 3,5,7,9,11), queue depth `BESPOKE_NGRAM_IO_DEPTH` (64); pages deduplicated
+  `BESPOKE_NGRAM_IO_CPUS` (config: 3,5,7,9,11), queue depth `BESPOKE_NGRAM_IO_DEPTH` (256 since L-190); pages deduplicated
   against reads in flight; decode-time requests ahead of batch (prefill) requests, batch pages in file order;
   `prefetch` at the draft points caches the rows; a clock row cache (`BESPOKE_NGRAM_CACHE_MB`, 20) beside a 480 MiB
   hot set (500 MiB together, the standing rule); SSD keep-alive read after 200 ms idle while in use; an `[ngram io]`
@@ -2871,3 +2871,15 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
   (BESPOKE_GGUF_MTP + _EXPERTS, L-179) — dec8k −3 %, dec32k flat (noise); Strata's MoE split (BESPOKE_MOE_PIPE=strata,
   PCIe 0.35 and 0.25) — neutral / worse. None adopted.
 - **Verdict:** headroom ADOPTED; the rest stays as it was.
+
+## L-190 · Prefill: the first pass's n-gram gather; I/O depth 256; a larger fit reserve
+- Node trace of pf32k (13.5 s): GPU idle 1.49 s, of it one 925 ms stall at the PLE layer (layer 2) of the first 16k
+  pass waiting for its n-gram rows (later passes' rows are read while the previous pass computes: ~45 ms waits).
+  BESPOKE_PF_TIME split: 106k distinct rows, 81k cold (not in the hot set): fetch + decode 702 ms, hot / convert 71.
+- I/O depth for the direct reader, first-pass wait at pf32k: 64 → 818 ms, 128 → 568, 256 → 493 (reads 0.43 → 1.2 ms
+  each, the drive's queue). Default now 256 (decode reads are prefetched; served decode unchanged at 256, L-187).
+- A short first pass (BESPOKE_PF_FIRST, B6) — byte-identical, but fresh pf32k 14.0 → 14.7 s at 4,096 (the extra pass
+  costs more than the stall it hides): off by default.
+- OOMs at the 16k pass's input buffer (166 MB, prefill.rs dense path) now and then: the pass fit assumed 600 MB +
+  80 KB per token against ~1.9 GB free, with the desktop's own VRAM use on VENE varying. Reserve now 800 MB
+  (BESPOKE_PF_FIT_RESERVE_MIB): when short, ~100 more cache slots are borrowed (refilled after the prompt, L-188).
