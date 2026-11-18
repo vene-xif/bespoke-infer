@@ -2076,3 +2076,6 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
 - (cuda L-189, 2026-11-18) KV growth headroom (no mid-decode graph re-capture at 32k). Gate-style h2h: dec8k parity
   (11.40 vs 11.40 ms/token), dec32k +9.6 %, pf32k −15 %. MTP pin, Strata's drafter, Strata's MoE split re-tested:
   neutral. Next: 32k verify (expert staging, wide windows), then prefill (track B).
+- (2026-11-18 evening) Gate h2h after L-186..L-190: dec8k parity (10.98 vs 10.89), dec32k +7.4 %, pf32k −14 %.
+  Re-tested and rejected again: MTP pin, Strata drafter, Strata MoE split, CPU cap 3, short first prefill pass.
+  Ranked remaining list in WORKPLAN §P header.

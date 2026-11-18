@@ -26,6 +26,17 @@ every finished step (see HANDOFF §3).
 
 ## P · Decode parity — TOP PRIORITY (2026-11-18, after cuda L-182..L-184)
 
+**Standing 2026-11-18 evening (cuda L-186..L-190; depth.sh gate h2h, seeds 11 / 22 × 2, ms/token ours vs Strata):**
+dec8k 10.98 vs 10.89 (parity, within noise); dec32k 11.52 vs 10.73 (+7.4 %; same-work pair 11.64 vs 10.44: ~2.5 ms
+per round at 32k); pf8k ~2,260 vs ~2,380 tok/s, pf32k ~2,380 vs ~2,770 (−14 %). Remaining at 32k, ranked:
+1. T3 / T4 verify windows (+1.1-2.4 ms in graph traces): expert staging over PCIe 9.1 vs 5.7 ms per T4 window
+   (our split: 2 CPU per layer, rest PCIe; Strata's split and cap 3 re-tested — neutral / worse), QSA attention core
+   +0.25 ms per window (P6).
+2. Drafts: computed-then-dropped drafts ~0.6 per window (~0.8 ms); per-draft GPU 1.1 vs 0.73 ms (MTP experts staged,
+   EXL3 projections; pinning and Strata's drafter re-tested — neutral).
+3. Prefill (track B): first-pass n-gram stall now ~0.5 s (I/O depth 256), MoE combine 517 vs 228 ms (per-chunk
+   re-reads of the outputs), dense GEMMs, HC +190 ms, GDN +100 ms.
+
 Standing at L-184 (same session, ms/token ours vs Strata): sampled dec8k 11.3 vs 10.5, dec32k 12.5-13.2 vs 10.9-11.0;
 greedy dec8k 10.4-10.7 vs 9.1-9.4, dec32k 11.1-11.7 vs 9.7-10.1. Per round at parity under nsys graph tracing. Build
 with `cargo build --release -p vene-flashnext-cuda` (plain builds skip the CUDA crate); prove A/Bs with `spinctl`.
