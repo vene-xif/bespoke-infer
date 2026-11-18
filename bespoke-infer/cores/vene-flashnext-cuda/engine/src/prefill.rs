@@ -50,6 +50,7 @@ pub struct PrefillKernels {
     qsa_score_tc: CudaFunction,
     qsa_select: CudaFunction,
     route: CudaFunction,
+    route_w: CudaFunction,
     rot_in_g: CudaFunction,
     rot_out_g: CudaFunction,
     /// Elements per rotation block: 512 for the warp kernels (`*_w`, 4 chunks of 128 per block; default), 128 for the
@@ -201,6 +202,7 @@ impl PrefillKernels {
                 ctx.load_module(Ptx::from_binary(crate::cubins::FLASHNEXT.to_vec()))?.load_function("qsa_select_rows2")?
             },
             route: f("route_rows")?,
+            route_w: f("route_rows_w")?,
             rot_in_g: f(&rw("rot_rows_in_g"))?,
             rot_out_g: f(&rw("rot_rows_out_g"))?,
             gemm_g: f("exl3_gemm_grouped")?,
@@ -386,8 +388,23 @@ impl<'a> Engine<'a> {
         self.hg4_rows_t(x, k, t, segs, false)
     }
 
+    /// The f16 copy of x already in the reader's input permutation (kind 2), when a producer wrote one.
+    fn x16_perm(&self, x: &CudaSlice<f32>, n: usize) -> Option<u64> {
+        if !self.pf_x16_on.get() {
+            return None;
+        }
+        let s = &self.gpu.stream;
+        let xp = x.device_ptr(s).0;
+        self.pf_x16.borrow().iter().find(|e| e.0 == xp && e.1 == n && e.2 == 2).map(|e| e.3.device_ptr(s).0)
+    }
+
     /// hg4_rows over bf16 weights (`bf`: x rounded to bf16, bf16 MMA) or f16 ones.
     fn hg4_rows_t(&self, x: &CudaSlice<f32>, k: usize, t: usize, segs: &[(u64, u64, usize, usize, usize)], bf: bool) -> Result<()> {
+        self.hg4_rows_p(x, k, t, segs, bf, None)
+    }
+
+    /// hg4_rows_t with the f16 input given (`pre`: device address of t × k halves) instead of converted from x.
+    fn hg4_rows_p(&self, x: &CudaSlice<f32>, k: usize, t: usize, segs: &[(u64, u64, usize, usize, usize)], bf: bool, pre_in: Option<u64>) -> Result<()> {
         let s = self.gpu.stream.clone();
         let gk = self.gg_k.as_ref().ok_or_else(|| anyhow!("GGUF kernels not loaded"))?;
         ensure!(!segs.is_empty() && segs.len() <= 4 && k % 32 == 0, "hg4_rows: {} segments, k {k}", segs.len());
@@ -395,9 +412,9 @@ impl<'a> Engine<'a> {
         let tc = hg_tc(t).min(rows.max(128));
         let p: i32 = std::env::var("BESPOKE_PF_HG4_P").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
         // SD3a: the producer's f16 / bf16 copy of x when it wrote one (same rounding), else a conversion per chunk
-        let pre: Option<u64> = if !self.pf_x16_on.get() { None } else {
+        let pre: Option<u64> = if pre_in.is_some() { pre_in } else if !self.pf_x16_on.get() { None } else {
             let xp = x.device_ptr(&s).0;
-            self.pf_x16.borrow().iter().find(|e| e.0 == xp && e.1 == t * k && e.2 == bf).map(|e| e.3.device_ptr(&s).0)
+            self.pf_x16.borrow().iter().find(|e| e.0 == xp && e.1 == t * k && e.2 == bf as u8).map(|e| e.3.device_ptr(&s).0)
         };
         let mut x16 = tmp::<u16>(&s, if pre.is_some() { 1 } else { tc * k })?;
         let mut t0 = 0;
@@ -440,12 +457,34 @@ impl<'a> Engine<'a> {
         Ok(())
     }
 
+    /// Softmax top-k of the router logits [t][n]: route_rows_w (one warp per token, bit-identical; n = 512, k <= 32;
+    /// BESPOKE_PF_ROUTE_W=0: route_rows, a 512-thread block per token).
+    #[allow(clippy::too_many_arguments)]
+    fn route_launch(pk: &PrefillKernels, s: &Arc<cudarc::driver::CudaStream>, logits: &CudaSlice<f32>, n: i32, k: i32, t: usize,
+                    idx: &mut CudaSlice<i32>, wts: &mut CudaSlice<f32>) -> Result<()> {
+        if n == 512 && k <= 32 && std::env::var("BESPOKE_PF_ROUTE_W").as_deref() != Ok("0") {
+            let ti = t as i32;
+            let mut b = s.launch_builder(&pk.route_w);
+            b.arg(logits).arg(&ti).arg(&k).arg(idx).arg(wts);
+            unsafe { b.launch(LaunchConfig { grid_dim: (t.div_ceil(8) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })? };
+        } else {
+            let mut b = s.launch_builder(&pk.route);
+            b.arg(logits).arg(&n).arg(&k).arg(idx).arg(wts);
+            unsafe { b.launch(g2(t, 1, 512, 0))? };
+        }
+        Ok(())
+    }
+
     /// Phase G: a GGUF linear over t > 8 rows (prefill): the weight dequantized to an f16 scratch, then the dense GEMM
     /// (input permuted first when the tensor asks for it).
     pub(crate) fn gg_rows_gemm(&self, name: &str, g: &crate::gguf::GgTensor, x: &CudaSlice<f32>, t: usize) -> Result<CudaSlice<f32>> {
         let s = self.gpu.stream.clone();
         let k = self.gg_k.as_ref().ok_or_else(|| anyhow!("GGUF kernels not loaded"))?;
+        // SD3a: the producer's permuted f16 copy of x (GDN out_proj): neither gg_perm nor the conversion
+        let hg_ok = t >= 256 && t <= hgemm_max_rows() && g.k % 32 == 0 && std::env::var("BESPOKE_PF_HGEMM").as_deref() != Ok("0") && k.deq_f16.contains_key(&g.ty);
+        let pre16 = if g.in_perm.is_some() && hg_ok { self.x16_perm(x, t * g.k) } else { None };
         let xp = match &g.in_perm {
+            Some(_) if pre16.is_some() => None,
             Some(p) => {
                 let mut xp = tmp::<f32>(&s, t * g.k)?;
                 let (ni, ti) = (g.k as i32, t as i32);
@@ -490,9 +529,9 @@ impl<'a> Engine<'a> {
                     wslab = w;
                     &wslab
                 };
-                if hg4_on() {
+                if hg4_on() || pre16.is_some() {
                     let yp = y.device_ptr(&s).0;
-                    self.hg4_rows(xin, g.k, t, &[(w.device_ptr(&s).0, yp, nc, g.n, n0)])?;
+                    self.hg4_rows_p(xin, g.k, t, &[(w.device_ptr(&s).0, yp, nc, g.n, n0)], false, pre16)?;
                     n0 += nc;
                     continue;
                 }
@@ -839,8 +878,8 @@ impl<'a> Engine<'a> {
             if let (Some(mh), Some(mb)) = (mh, mb) {
                 let src = mixed.device_ptr(&s).0;
                 let mut c = self.pf_x16.borrow_mut();
-                c.push((src, t * h, false, mh));
-                c.push((src, t * h, true, mb));
+                c.push((src, t * h, 0, mh));
+                c.push((src, t * h, 1, mb));
             }
         }
         let Some(inj) = self.dense_rows_h(&format!("{p}.block_inject_weight.weight"), &xn, t)? else {
@@ -2749,9 +2788,19 @@ impl<'a> Engine<'a> {
                 unsafe { b.launch(g2(c.linear_num_value_heads, 4, 128, 0))? };
             }
             let nw = dget(&self.dense, &format!("{p}.norm.weight"))?;
+            // SD3a: the out projection's permuted f16 input written here too (inside a micro-batch, the hg path only)
+            let inv = self.gg_lin.get(&format!("{p}.out_proj")).and_then(|g| g.in_perm_inv.as_ref())
+                .filter(|_| self.pf_x16_on.get() && hg4_on() && t >= 256 && std::env::var("BESPOKE_PF_X16").as_deref() != Ok("0"))
+                .map(|v| v.device_ptr(&s).0);
+            let out_h = if inv.is_some() { Some(tmp::<u16>(&s, t * vd)?) } else { None };
+            let (ohp, invp, nci): (u64, u64, i32) = (out_h.as_ref().map_or(0, |b| b.device_ptr(&s).0), inv.unwrap_or(0), vd as i32);
             let mut b = s.launch_builder(&pk.gdn_norm);
-            b.arg(&oraw).arg(&z).arg(&nw.data).arg(&a_wt).arg(&mut out).arg(&eps);
+            b.arg(&oraw).arg(&z).arg(&nw.data).arg(&a_wt).arg(&mut out).arg(&eps).arg(&ohp).arg(&invp).arg(&nci);
             unsafe { b.launch(g2(t * c.linear_num_value_heads, 1, 128, 0))? };
+            if let Some(oh) = out_h {
+                let src = out.device_ptr(&s).0;
+                self.pf_x16.borrow_mut().push((src, t * vd, 2, oh));
+            }
         }
         self.exl3_rows(&format!("{p}.out_proj"), &out, t)
     }
@@ -3099,11 +3148,7 @@ impl<'a> Engine<'a> {
         let mut idx = tmp::<i32>(&s, t * nr)?;
         let mut wts = tmp::<f32>(&s, t * nr)?;
         let (n, k) = (c.num_experts as i32, nr as i32);
-        {
-            let mut b = s.launch_builder(&pk.route);
-            b.arg(&logits).arg(&n).arg(&k).arg(&mut idx).arg(&mut wts);
-            unsafe { b.launch(g2(t, 1, 512, 0))? };
-        }
+        Self::route_launch(&pk, &s, &logits, n, k, t, &mut idx, &mut wts)?;
         // BESPOKE_PF_SHARED_EARLY=1 (N.3f): the shared expert (independent of the routing) is launched before the
         // routing's host round trip, so the GPU computes it while the host plans the chunks; added at the end as before.
         let early = std::env::var("BESPOKE_PF_SHARED_EARLY").as_deref() == Ok("1");
@@ -3542,11 +3587,7 @@ impl Engine<'_> {
         let mut idx = tmp::<i32>(&s, t * nr)?;
         let mut wts = tmp::<f32>(&s, t * nr)?;
         let (n, k) = (ne as i32, nr as i32);
-        {
-            let mut b = s.launch_builder(&pk.route);
-            b.arg(&logits).arg(&n).arg(&k).arg(&mut idx).arg(&mut wts);
-            unsafe { b.launch(g2(t, 1, 512, 0))? };
-        }
+        Self::route_launch(&pk, &s, &logits, n, k, t, &mut idx, &mut wts)?;
         // The shared expert (independent of the routing) is queued before the routing's host round trip, so the GPU
         // computes it while the host plans the chunks (cuda L-158: ~1.5 ms of idle GPU per layer at 16k rows); still
         // added last. BESPOKE_PF_SHARED_EARLY=1: early (default: at the end).

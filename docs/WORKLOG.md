@@ -2101,3 +2101,5 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
   Micro-batch size and a per-shape bf16 rule measured: no gain. Next: SD3a producers, SD6 HC projections.
 - (cuda L-194, 2026-11-18) SD4 adopted: q8-record KV pages (bit-identical, +185 expert slots, served −3.6 % ms/token).
   SD3a on (−60 ms per pf32k, identical). SD2d neutral. Micro-batch 2048: no (pf8k −6..9 %).
+- (cuda L-195, 2026-11-18) Prefill: warp-per-token router (−95 ms) and the GDN norm writing the out projection's
+  permuted f16 input (−115 ms), both byte-identical. pf32k traced 14.2 → 13.5 s.

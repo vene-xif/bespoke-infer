@@ -1963,8 +1963,9 @@ pub struct Engine<'a> {
     /// (cleared at each layer of the pass; bytes held in .1).
     pub(crate) pf_wcache: std::cell::RefCell<(HashMap<String, CudaSlice<u16>>, usize)>,
     /// SD3a: within one prefill micro-batch, f16 / bf16 copies of f32 activations their producer wrote:
-    /// (f32 buffer address, its length, bf16?, the copy). Off outside the micro-batch loop (`pf_x16_on`).
-    pub(crate) pf_x16: std::cell::RefCell<Vec<(u64, usize, bool, CudaSlice<u16>)>>,
+    /// (f32 buffer address, its length, kind: 0 f16, 1 bf16, 2 f16 in the reader's input permutation, the copy). Off
+    /// outside the micro-batch loop (`pf_x16_on`).
+    pub(crate) pf_x16: std::cell::RefCell<Vec<(u64, usize, u8, CudaSlice<u16>)>>,
     pub(crate) pf_x16_on: std::cell::Cell<bool>,
     pub(crate) gpu: &'a Gpu,
     /// Copy stream for staging misses (overlaps the main stream's compute of ready experts).

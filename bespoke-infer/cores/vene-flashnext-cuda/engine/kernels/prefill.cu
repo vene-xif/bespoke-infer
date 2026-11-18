@@ -921,6 +921,55 @@ extern "C" __global__ void route_rows(const float* __restrict__ logits, int n, i
     }
 }
 
+// route_rows for n = 512 with one warp per token (SD6/router, Strata's route_kernel layout): lane l holds elements
+// l + 32 i. Same arithmetic as route_rows: max (exact in any order), e = expf(v - max), z = the per-32-element xor-tree
+// sums added in element-block order, p = e / z, k rounds of argmax with ties to the lower index, weights / their serial
+// sum in rank order — bit-identical. grid (T / 8), 256 threads.
+extern "C" __global__ void route_rows_w(const float* __restrict__ logits, int T, int k, int* __restrict__ idx, float* __restrict__ wts)
+{
+    const int row = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (row >= T) return;
+    const float* lg = logits + (size_t) row * 512;
+    float v[16];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) v[i] = lg[lane + 32 * i];
+    float m = -FLT_MAX;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) m = fmaxf(m, v[i]);
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, o));
+    float z = 0.f;
+#pragma unroll
+    for (int i = 0; i < 16; ++i)
+    {
+        v[i] = expf(v[i] - m);
+        float si = v[i];
+        for (int o = 16; o > 0; o >>= 1) si += __shfl_xor_sync(0xffffffff, si, o);
+        z += si;
+    }
+#pragma unroll
+    for (int i = 0; i < 16; ++i) v[i] = v[i] / z;
+    float tot = 0.f, myw = 0.f;
+    int myi = 0;
+    for (int j = 0; j < k; ++j)
+    {
+        float bv = v[0];
+        int bi = lane;
+#pragma unroll
+        for (int i = 1; i < 16; ++i)
+            if (v[i] > bv) { bv = v[i]; bi = lane + 32 * i; }
+        for (int o = 16; o > 0; o >>= 1)
+        {
+            const float ov = __shfl_xor_sync(0xffffffff, bv, o);
+            const int oi = __shfl_xor_sync(0xffffffff, bi, o);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if ((bi & 31) == lane) v[bi >> 5] = -1.f;
+        tot += bv;
+        if (lane == j) { myw = bv; myi = bi; }
+    }
+    if (lane < k) { idx[(size_t) row * k + lane] = myi; wts[(size_t) row * k + lane] = myw / tot; }
+}
+
 // Rotate gathered rows for grouped GEMMs: row a uses token tok[a] of x and descriptor desc[dsel[a]].
 // grid (K/128, A), 128 threads -> xr [A, K] f16.
 extern "C" __global__ void rot_rows_in_g(const float* __restrict__ x, int x_stride, const int* __restrict__ tok,
@@ -1409,8 +1458,10 @@ extern "C" __global__ void gdn_seq3(const float* __restrict__ conv, int conv_str
 
 // Gated RMSNorm of the GDN output per (row, head): out = o / rms(o) * w * sigmoid(z). Grid (T * nv), 128 threads.
 extern "C" __global__ void gdn_norm_rows(const float* __restrict__ oraw, const float* __restrict__ z, const void* __restrict__ norm_w, int pwtype,
-                                         float* __restrict__ out, float eps)
+                                         float* __restrict__ out, float eps, half* __restrict__ out_h, const int* __restrict__ inv, int ncol)
 {
+    // SD3a: out_h (optional) = the out projection's input as gg_perm + gg_f32_to_f16 would make it: column c of the row at
+    // inv[c] (the inverse of the projection's input permutation), rounded to f16
     const int dv = 128;
     __shared__ float red[4];
     size_t base = (size_t) blockIdx.x * dv;
@@ -1421,7 +1472,13 @@ extern "C" __global__ void gdn_norm_rows(const float* __restrict__ oraw, const f
     if (lane == 0) red[warp] = ss;
     __syncthreads();
     float tot = red[0] + red[1] + red[2] + red[3];
-    out[base + j] = o * rsqrtf(tot / dv + eps) * ldw(norm_w, pwtype, j) * sigm(z[base + j]);
+    const float v = o * rsqrtf(tot / dv + eps) * ldw(norm_w, pwtype, j) * sigm(z[base + j]);
+    out[base + j] = v;
+    if (out_h)
+    {
+        const size_t row = base / ncol, c = base % ncol + j;
+        out_h[row * ncol + inv[c]] = __float2half_rn(v);
+    }
 }
 // Prefill attention, GQA-shared: block = (query row t, kv head), 256 threads; the G = nh / nkv query heads of the kv
 // head share every K and V row read. Keys in chunks of 64 with an online softmax: warp w scores keys w*8..w*8+7

@@ -350,6 +350,8 @@ pub struct GgTensor {
     pub row_bytes: usize,
     /// The input in the converter's order: x'[i] = x[perm[i]] before the GEMV (GDN out_proj).
     pub in_perm: Option<CudaSlice<i32>>,
+    /// Its inverse (SD3a: a producer writes the permuted f16 input directly).
+    pub in_perm_inv: Option<CudaSlice<i32>>,
     /// G.S: run with int8 activations (BESPOKE_GQ_SKIP=substr,… keeps matching linears on the f32 path).
     pub gq: bool,
 }
@@ -506,11 +508,17 @@ fn load_into(g: &Gguf, cfg: &Config, s: &Arc<CudaStream>, wtype_of: &dyn Fn(&str
         if let Some((base, p)) = untile {
             untile_rows(&mut data, t.row_bytes(), base, p);
         }
-        let in_perm = match in_perm {
-            Some(p) => Some(s.clone_htod(&p.iter().map(|&x| x as i32).collect::<Vec<i32>>())?),
-            None => None,
+        let (in_perm, in_perm_inv) = match in_perm {
+            Some(p) => {
+                let mut inv = vec![0i32; p.len()];
+                for (i, &x) in p.iter().enumerate() {
+                    inv[x] = i as i32;
+                }
+                (Some(s.clone_htod(&p.iter().map(|&x| x as i32).collect::<Vec<i32>>())?), Some(s.clone_htod(&inv)?))
+            }
+            None => (None, None),
         };
-        out.lin.insert(hf.to_owned(), GgTensor { data: s.clone_htod(&data)?, ty: t.ty, k: t.dims[0], n: t.dims[1], row_bytes: t.row_bytes(), in_perm, gq: gq_allowed(hf) });
+        out.lin.insert(hf.to_owned(), GgTensor { data: s.clone_htod(&data)?, ty: t.ty, k: t.dims[0], n: t.dims[1], row_bytes: t.row_bytes(), in_perm, in_perm_inv, gq: gq_allowed(hf) });
         out.covers.insert(format!("{hf}.trellis"));
         out.covers.insert(hf.to_owned());
         Ok(())
@@ -558,7 +566,7 @@ fn load_into(g: &Gguf, cfg: &Config, s: &Arc<CudaStream>, wtype_of: &dyn Fn(&str
             let mut data = g.bytes(&qi.name)?.to_vec();
             data.extend_from_slice(g.bytes(&ki.name)?);
             let hf = format!("{a}.indexer.index_qk_proj");
-            out.lin.insert(hf.clone(), GgTensor { data: s.clone_htod(&data)?, ty: GgmlType::BF16, k: qi.dims[0], n: qi.dims[1] + ki.dims[1], row_bytes: qi.row_bytes(), in_perm: None, gq: gq_allowed(&hf) });
+            out.lin.insert(hf.clone(), GgTensor { data: s.clone_htod(&data)?, ty: GgmlType::BF16, k: qi.dims[0], n: qi.dims[1] + ki.dims[1], row_bytes: qi.row_bytes(), in_perm: None, in_perm_inv: None, gq: gq_allowed(&hf) });
             out.covers.insert(format!("{hf}.trellis"));
         } else {
             let a = format!("{hl}.linear_attn");
@@ -609,7 +617,7 @@ fn load_into(g: &Gguf, cfg: &Config, s: &Arc<CudaStream>, wtype_of: &dyn Fn(&str
                 for r in 0..h {
                     v.extend_from_slice(&data[r * 2 * half + part * half..r * 2 * half + (part + 1) * half]);
                 }
-                out.lin.insert(hf.to_string(), GgTensor { data: s.clone_htod(&v)?, ty: t.ty, k: h, n: h, row_bytes: half, in_perm: None, gq: gq_allowed(hf) });
+                out.lin.insert(hf.to_string(), GgTensor { data: s.clone_htod(&v)?, ty: t.ty, k: h, n: h, row_bytes: half, in_perm: None, in_perm_inv: None, gq: gq_allowed(hf) });
                 out.covers.insert(format!("{hf}.trellis"));
                 out.covers.insert(hf.to_string());
             }

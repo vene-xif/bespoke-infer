@@ -2948,3 +2948,12 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
   way to get the larger-M GEMMs.
 - SD2d (Strata's drafter + pinned MTP experts): draft −0.6..0.9 ms / window, verify +~same (512 uniform 2.08 MiB slots
   = 1,062 MiB of cache): neutral.
+
+## L-195 · Prefill: warp-per-token router; GDN norm writes the out projection's permuted f16 input
+- route_rows_w (Strata's route_kernel layout: one warp per token, the 512 logits in registers, 10 warp argmax rounds)
+  with route_rows' exact arithmetic (max, expf, the per-32-element xor-tree sums added in block order, p = e / z, ties
+  to the lower index, weights / their serial sum): pfab byte-identical; pf32k 105 → 10 ms. BESPOKE_PF_ROUTE_W=0: old.
+- gdn_norm_rows writes the out projection's input as gg_perm + gg_f32_to_f16 would (column c at inv[c], f16; the
+  inverse permutation kept with the tensor), registered in the micro-batch cache as kind 2; gg_rows_gemm then skips
+  both on its hg path: pfab byte-identical; pf32k gg_perm 74 → 0 ms, gg_f32_to_f16 146 → 88, gdn_norm_rows +18.
+- pf32k node trace (seed 11): 14,196 → 13,521 ms, kernel sum 11,699 → 11,313 ms.
