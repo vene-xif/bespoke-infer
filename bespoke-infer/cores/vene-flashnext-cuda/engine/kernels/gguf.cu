@@ -1054,12 +1054,12 @@ extern "C" __global__ void gq_cpu_gather(volatile int* host, const unsigned* __r
 // hbuf[q][n] = silu(gate_n · x_r) · (up_n · x_r) for every q = r·nr + k routed to unique expert u = blockIdx.y.
 // phase: 0 = experts not being staged (resident or zero-copy), 1 = staged ones (after the copy), 2 = all.
 // hbuf[q][n] = silu(gate_n · x_r) · (up_n · x_r) for every q = r·nr + k routed to unique expert u = blockIdx.y.
-template <int T, int L, int MQ, int KK> __device__ void gq_moe_gu_body(const int* __restrict__ xq, const float* __restrict__ xd, const int* __restrict__ uq,
+template <int T, int L, int MQ, int KK> __device__ void gq_moe_gu_body_u(const int* __restrict__ xq, const float* __restrict__ xd, const int* __restrict__ uq,
                                                        const int* __restrict__ un, const unsigned long long* __restrict__ addr, int nr,
                                                        long gate_bytes, long row_bytes, int K, int N, float* __restrict__ hbuf,
-                                                       const int* __restrict__ rec_u, int phase)
+                                                       const int* __restrict__ rec_u, int phase, int u)
 {
-    const int u = blockIdx.y;
+    
     const int cnt = un[u];
     if (cnt == 0 || rec_u[u] == -2) return;
     if (phase != 2 && ((rec_u[u] >= 0) != (phase == 1))) return;
@@ -1106,6 +1106,23 @@ template <int T, int L, int MQ, int KK> __device__ void gq_moe_gu_body(const int
         if (live && sl == 0) hbuf[(size_t) uq[u * GQ_MAXQ + j] * N + n] = gs / (1.f + __expf(-gs)) * us;
     }
 }
+template <int T, int L, int MQ, int KK> __device__ __forceinline__ void gq_moe_gu_body(const int* __restrict__ xq, const float* __restrict__ xd, const int* __restrict__ uq,
+                                                       const int* __restrict__ un, const unsigned long long* __restrict__ addr, int nr,
+                                                       long gate_bytes, long row_bytes, int K, int N, float* __restrict__ hbuf,
+                                                       const int* __restrict__ rec_u, int phase)
+{
+    // phase >= 16 (SD1, Strata's kPcieGroupRows): the staged experts (phase 1) of nq = phase >> 4 unique ones, gridDim.y
+    // block rows striding over them instead of one row per unique expert
+    if (phase >= 16)
+    {
+        for (int u_ = blockIdx.y; u_ < (phase >> 4); u_ += gridDim.y)
+        {
+            gq_moe_gu_body_u<T, L, MQ, KK>(xq, xd, uq, un, addr, nr, gate_bytes, row_bytes, K, N, hbuf, rec_u, 1, u_);
+            __syncthreads();
+        }
+    }
+    else gq_moe_gu_body_u<T, L, MQ, KK>(xq, xd, uq, un, addr, nr, gate_bytes, row_bytes, K, N, hbuf, rec_u, phase, blockIdx.y);
+}
 template <int T, int MQ> __device__ void gq_moe_gu_t(const int* __restrict__ xq, const float* __restrict__ xd, const int* __restrict__ uq,
                                              const int* __restrict__ un, const unsigned long long* __restrict__ addr, int nr,
                                              long gate_bytes, long row_bytes, int K, int N, float* __restrict__ hbuf,
@@ -1118,12 +1135,12 @@ template <int T, int MQ> __device__ void gq_moe_gu_t(const int* __restrict__ xq,
 }
 
 // yd[q][n] = down_n · h_q (h quantized per q row: hq [nq][K/4], hd [nq][K/32]).
-template <int T, int L, int MQ, int KK> __device__ void gq_moe_dn_body(const int* __restrict__ hq, const float* __restrict__ hd, const int* __restrict__ uq,
+template <int T, int L, int MQ, int KK> __device__ void gq_moe_dn_body_u(const int* __restrict__ hq, const float* __restrict__ hd, const int* __restrict__ uq,
                                                        const int* __restrict__ un, const unsigned long long* __restrict__ addr,
                                                        long down_off, long row_bytes, int K, int N, float* __restrict__ yd,
-                                                       const int* __restrict__ rec_u, int phase)
+                                                       const int* __restrict__ rec_u, int phase, int u)
 {
-    const int u = blockIdx.y;
+    
     const int cnt = un[u];
     if (cnt == 0 || addr[u] == 0) return;   // addr 0: the CPU tier's
     if (phase != 2 && ((rec_u[u] >= 0) != (phase == 1))) return;
@@ -1162,6 +1179,23 @@ template <int T, int L, int MQ, int KK> __device__ void gq_moe_dn_body(const int
         if (live && sl == 0) yd[(size_t) qs[j] * N + n] = v;
     }
 }
+template <int T, int L, int MQ, int KK> __device__ __forceinline__ void gq_moe_dn_body(const int* __restrict__ hq, const float* __restrict__ hd, const int* __restrict__ uq,
+                                                       const int* __restrict__ un, const unsigned long long* __restrict__ addr,
+                                                       long down_off, long row_bytes, int K, int N, float* __restrict__ yd,
+                                                       const int* __restrict__ rec_u, int phase)
+{
+    // phase >= 16 (SD1, Strata's kPcieGroupRows): the staged experts (phase 1) of nq = phase >> 4 unique ones, gridDim.y
+    // block rows striding over them instead of one row per unique expert
+    if (phase >= 16)
+    {
+        for (int u_ = blockIdx.y; u_ < (phase >> 4); u_ += gridDim.y)
+        {
+            gq_moe_dn_body_u<T, L, MQ, KK>(hq, hd, uq, un, addr, down_off, row_bytes, K, N, yd, rec_u, 1, u_);
+            __syncthreads();
+        }
+    }
+    else gq_moe_dn_body_u<T, L, MQ, KK>(hq, hd, uq, un, addr, down_off, row_bytes, K, N, yd, rec_u, phase, blockIdx.y);
+}
 template <int T, int MQ> __device__ void gq_moe_dn_t(const int* __restrict__ hq, const float* __restrict__ hd, const int* __restrict__ uq,
                                              const int* __restrict__ un, const unsigned long long* __restrict__ addr,
                                              long down_off, long row_bytes, int K, int N, float* __restrict__ yd,
@@ -1178,13 +1212,13 @@ template <int T, int MQ> __device__ void gq_moe_dn_t(const int* __restrict__ hq,
 // = 32 row groups of 16 lanes = 32 consecutive hidden columns of one unique expert: exactly one 32-value quantization
 // block of each of its rows q, so the block quantizes h itself (gq_quant's arithmetic) and writes hq [q][N/4] /
 // hd [q][N/32] for the down kernel — no f32 h round trip, no separate quantize launch per phase.
-template <int T, int MQ, bool G = false> __device__ void gq_moe_guq_body(const int* __restrict__ xq, const float* __restrict__ xd, const int* __restrict__ uq,
+template <int T, int MQ, bool G = false> __device__ void gq_moe_guq_body_u(const int* __restrict__ xq, const float* __restrict__ xd, const int* __restrict__ uq,
                                                          const int* __restrict__ un, const unsigned long long* __restrict__ addr, int nr,
                                                          long gate_bytes, long row_bytes, int K, int N, int* __restrict__ hq,
-                                                         float* __restrict__ hd, const int* __restrict__ rec_u, int phase)
+                                                         float* __restrict__ hd, const int* __restrict__ rec_u, int phase, int u)
 {
     constexpr int L = 16, KK = 2560;
-    const int u = blockIdx.y;
+    
     const int cnt = un[u];
     if (cnt == 0 || rec_u[u] == -2) return;
     if (phase != 2 && ((rec_u[u] >= 0) != (phase == 1))) return;
@@ -1247,6 +1281,23 @@ template <int T, int MQ, bool G = false> __device__ void gq_moe_guq_body(const i
         if ((lane & 3) == 0) hq[row * (N / 4) + blockIdx.x * 8 + lane / 4] = (int) w;
         if (lane == 0) hd[row * (N / 32) + blockIdx.x] = d;
     }
+}
+template <int T, int MQ, bool G = false> __device__ __forceinline__ void gq_moe_guq_body(const int* __restrict__ xq, const float* __restrict__ xd, const int* __restrict__ uq,
+                                                         const int* __restrict__ un, const unsigned long long* __restrict__ addr, int nr,
+                                                         long gate_bytes, long row_bytes, int K, int N, int* __restrict__ hq,
+                                                         float* __restrict__ hd, const int* __restrict__ rec_u, int phase)
+{
+    // phase >= 16 (SD1, Strata's kPcieGroupRows): the staged experts (phase 1) of nq = phase >> 4 unique ones, gridDim.y
+    // block rows striding over them instead of one row per unique expert
+    if (phase >= 16)
+    {
+        for (int u_ = blockIdx.y; u_ < (phase >> 4); u_ += gridDim.y)
+        {
+            gq_moe_guq_body_u<T, MQ, G>(xq, xd, uq, un, addr, nr, gate_bytes, row_bytes, K, N, hq, hd, rec_u, 1, u_);
+            __syncthreads();
+        }
+    }
+    else gq_moe_guq_body_u<T, MQ, G>(xq, xd, uq, un, addr, nr, gate_bytes, row_bytes, K, N, hq, hd, rec_u, phase, blockIdx.y);
 }
 #define GQ_GUQ_KERNEL(NAME, T, MQ)                                                                                                  \
     extern "C" __global__ void __launch_bounds__(512) gq_moe_guq_##NAME##_##MQ(const int* xq, const float* xd, const int* uq,     \
@@ -2930,13 +2981,13 @@ extern "C" __global__ void gg_f32_to_bf16(const float* __restrict__ x, long n, _
 // BESPOKE_GQ_CHUNK (cuda L-170): the fused gate / up and down bodies walking an expert's rows MQ at a time, for wide
 // windows on a small-MQ kernel (decode experts hold ~1.5 rows; the 8-row kernel's registers cost occupancy). Separate
 // copies: the loop in the original bodies made the capped 2-row kernel spill (396 B) and the 8-row one (72 B).
-template <int T, int MQ, bool G = false> __device__ void gq_moe_guq_body_c(const int* __restrict__ xq, const float* __restrict__ xd, const int* __restrict__ uq,
+template <int T, int MQ, bool G = false> __device__ void gq_moe_guq_body_c_u(const int* __restrict__ xq, const float* __restrict__ xd, const int* __restrict__ uq,
                                                          const int* __restrict__ un, const unsigned long long* __restrict__ addr, int nr,
                                                          long gate_bytes, long row_bytes, int K, int N, int* __restrict__ hq,
-                                                         float* __restrict__ hd, const int* __restrict__ rec_u, int phase)
+                                                         float* __restrict__ hd, const int* __restrict__ rec_u, int phase, int u)
 {
     constexpr int L = 16, KK = 2560;
-    const int u = blockIdx.y;
+    
     const int cnt = un[u];
     if (cnt == 0 || rec_u[u] == -2) return;
     if (phase != 2 && ((rec_u[u] >= 0) != (phase == 1))) return;
@@ -3007,12 +3058,29 @@ template <int T, int MQ, bool G = false> __device__ void gq_moe_guq_body_c(const
         __syncthreads();   // sh is rewritten by the next chunk
     }
 }
-template <int T, int L, int MQ, int KK> __device__ void gq_moe_dn_body_c(const int* __restrict__ hq, const float* __restrict__ hd, const int* __restrict__ uq,
+template <int T, int MQ, bool G = false> __device__ __forceinline__ void gq_moe_guq_body_c(const int* __restrict__ xq, const float* __restrict__ xd, const int* __restrict__ uq,
+                                                         const int* __restrict__ un, const unsigned long long* __restrict__ addr, int nr,
+                                                         long gate_bytes, long row_bytes, int K, int N, int* __restrict__ hq,
+                                                         float* __restrict__ hd, const int* __restrict__ rec_u, int phase)
+{
+    // phase >= 16 (SD1, Strata's kPcieGroupRows): the staged experts (phase 1) of nq = phase >> 4 unique ones, gridDim.y
+    // block rows striding over them instead of one row per unique expert
+    if (phase >= 16)
+    {
+        for (int u_ = blockIdx.y; u_ < (phase >> 4); u_ += gridDim.y)
+        {
+            gq_moe_guq_body_c_u<T, MQ, G>(xq, xd, uq, un, addr, nr, gate_bytes, row_bytes, K, N, hq, hd, rec_u, 1, u_);
+            __syncthreads();
+        }
+    }
+    else gq_moe_guq_body_c_u<T, MQ, G>(xq, xd, uq, un, addr, nr, gate_bytes, row_bytes, K, N, hq, hd, rec_u, phase, blockIdx.y);
+}
+template <int T, int L, int MQ, int KK> __device__ void gq_moe_dn_body_c_u(const int* __restrict__ hq, const float* __restrict__ hd, const int* __restrict__ uq,
                                                        const int* __restrict__ un, const unsigned long long* __restrict__ addr,
                                                        long down_off, long row_bytes, int K, int N, float* __restrict__ yd,
-                                                       const int* __restrict__ rec_u, int phase)
+                                                       const int* __restrict__ rec_u, int phase, int u)
 {
-    const int u = blockIdx.y;
+    
     const int cnt = un[u];
     if (cnt == 0 || addr[u] == 0) return;   // addr 0: the CPU tier's
     if (phase != 2 && ((rec_u[u] >= 0) != (phase == 1))) return;
@@ -3055,6 +3123,23 @@ template <int T, int L, int MQ, int KK> __device__ void gq_moe_dn_body_c(const i
             if (live && sl == 0) yd[(size_t) qs[j] * N + n] = v;
         }
     }
+}
+template <int T, int L, int MQ, int KK> __device__ __forceinline__ void gq_moe_dn_body_c(const int* __restrict__ hq, const float* __restrict__ hd, const int* __restrict__ uq,
+                                                       const int* __restrict__ un, const unsigned long long* __restrict__ addr,
+                                                       long down_off, long row_bytes, int K, int N, float* __restrict__ yd,
+                                                       const int* __restrict__ rec_u, int phase)
+{
+    // phase >= 16 (SD1, Strata's kPcieGroupRows): the staged experts (phase 1) of nq = phase >> 4 unique ones, gridDim.y
+    // block rows striding over them instead of one row per unique expert
+    if (phase >= 16)
+    {
+        for (int u_ = blockIdx.y; u_ < (phase >> 4); u_ += gridDim.y)
+        {
+            gq_moe_dn_body_c_u<T, L, MQ, KK>(hq, hd, uq, un, addr, down_off, row_bytes, K, N, yd, rec_u, 1, u_);
+            __syncthreads();
+        }
+    }
+    else gq_moe_dn_body_c_u<T, L, MQ, KK>(hq, hd, uq, un, addr, down_off, row_bytes, K, N, yd, rec_u, phase, blockIdx.y);
 }
 template <int T, int MQ> __device__ void gq_moe_dn_t_c(const int* __restrict__ hq, const float* __restrict__ hd, const int* __restrict__ uq,
                                                const int* __restrict__ un, const unsigned long long* __restrict__ addr,

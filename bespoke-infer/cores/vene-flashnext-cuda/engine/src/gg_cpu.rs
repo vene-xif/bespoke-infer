@@ -97,10 +97,14 @@ pub(crate) fn pcie_num() -> Option<i32> {
     })
 }
 
-/// BESPOKE_PCIE_FRAC_B (measurement): the PCIe share of A/B arm 1 (BESPOKE_AB), in both planners.
+/// BESPOKE_PCIE_FRAC_B (measurement): the PCIe share of A/B arm 1 (BESPOKE_AB), in both planners; `ours` = our split
+/// (the first BESPOKE_GQ_CPU misses to the CPU, the rest staged) in arm 1, -1 here (SD1: either planner in either arm).
 pub(crate) fn pcie_num_b() -> Option<i32> {
     static V: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("BESPOKE_PCIE_FRAC_B").ok().and_then(|v| v.parse::<f64>().ok()).map(|f| ((f * 256.0 + 0.5) as i32).clamp(0, 256)))
+    *V.get_or_init(|| match std::env::var("BESPOKE_PCIE_FRAC_B").ok()?.as_str() {
+        "ours" => Some(-1),
+        v => v.parse::<f64>().ok().map(|f| ((f * 256.0 + 0.5) as i32).clamp(0, 256)),
+    })
 }
 
 /// BESPOKE_GQ_CPU: misses per layer for the CPU tier (0 = off).
@@ -201,7 +205,7 @@ impl GgCpu {
                             }
                             // Strata's split (pcie_num): the first nmiss - ((nmiss · pcie_num) >> 8) misses, no cap
                             let pn_now = match pcie_num_b() {
-                                Some(b) if bespoke_cpu::ab_arm() == 1 => Some(b),
+                                Some(b) if bespoke_cpu::ab_arm() == 1 => (b >= 0).then_some(b),
                                 _ => pcie_num(),
                             };
                             let cap = match pn_now {

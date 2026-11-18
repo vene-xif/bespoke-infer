@@ -2894,3 +2894,21 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
   pk12 files: `--verify` 204,192 rows 0 differ, dbench 384/384.
 - Deleted (owner, 2026-11-18): ngram-pk12.bin / -exc.bin / ngram-hot.bin, the Q8_0 table, barbara's duplicate bf16 table
   (chonker's copy checked equal first), the EXL3 5.05 bpw quant, and experiment outputs (HANDOFF §data).
+
+## L-192 · SD0 re-baseline (Strata on its bf16 PLE table, direct reads); SD1 split neutral; SD2a neutral; SD2b adopted
+- SD0: Strata's wrapper now reads `ple-bf16.gguf` from /mnt/barbara with `--ple-io direct` (its log: "PLE on, table
+  320001536 rows of …/strata-ple/ple-bf16.gguf"; direct-read probe 25,984 rows/s). Gate h2h (depth.sh, seeds 11 / 22 × 2,
+  means, ours vs Strata): pf8k 2,292 vs 1,972 tok/s (+16 %), pf32k 2,432 vs 2,658 (−8.5 %), dec8k 10.98 vs 10.47 ms/token
+  (+4.8 %), dec32k 11.37 vs 10.61 (+7.2 %). Strata's prefill had been reading a page-cache-resident 4-bit table.
+- SD1: Strata's CPU / PCIe split selectable per in-run arm (BESPOKE_PCIE_FRAC_B=0.35 / `ours`; pipe captured per arm).
+  In-run window medians, Strata's split vs ours: s11 T4 −4.3 / −2.2 / −5.4 %, s22 −2.5 / +1.6 / +3.7 %; T1-T3 ±4 %:
+  neutral → ours stays. The CPU gather already copies only the CPU rows, wait fused (= Strata). Striding phase-1
+  launch (Strata's kPcieGroupRows, BESPOKE_PCIE_GROUP_ROWS=4) built but broke spec = plain on dbench (31/384; full grid
+  384/384) — default 0, cause open.
+- SD2a: draft top-32 published to mapped memory + spin-wait (BESPOKE_DRAFT_SPIN=1): served, same text both arms: draft
+  −0.16 ms, accept +0.27 ms, ms / round equal — the round is GPU-bound. Default off.
+- SD2b: propose the last computed draft on the sampled path (residual sampling unchanged: exact). In-run A/B per request,
+  ms/token arm1 vs arm0: −1.8, −7.5, −5.3, −0.6, −2.5, −1.0 % (mean −3.1 %); tokens / window ~2.2 → ~2.5. ADOPTED
+  (BESPOKE_SPEC_PLAST=0: off). L-167's Strata-rule test had used argmax drafts with point-mass q (also faithful); the
+  rule pays off with our top-32 drafts.
+- SD8: qsa_score_g selectable per arm (BESPOKE_AB_FEATURE=qsag) for its gate.

@@ -47,6 +47,13 @@ pub struct Job {
 /// Top-`n` (token, log-probability) of a logit row (log-softmax over the whole row).
 /// BESPOKE_SPEC_STRATA=1 (cuda L-167): Strata's draft rule — its --spec N is the verify window (N rows, N - 1 drafts),
 /// the first draft always, the next while the one before had p >= --spec-min-p.
+/// SD2b (cuda L-192): propose the last computed draft (Strata's rule on our sampled drafts); default on, in-run −3.1 %
+/// ms/token. BESPOKE_SPEC_PLAST=0: drop it (the old rule); in-run A/B arm 1 with BESPOKE_AB_FEATURE=plast: on.
+fn plast() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("BESPOKE_SPEC_PLAST").as_deref() != Ok("0")) || bespoke_cpu::ab_feature("plast")
+}
+
 pub fn spec_strata() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // in-run A/B (BESPOKE_AB_FEATURE=specstrata): arm 1 drafts by Strata's rule
@@ -343,6 +350,7 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
                 // per round — T - 1 drafts, no confidence cut — so one run measures the cost of each verify width
                 let forced: Option<usize> = t_cycle.get(rounds % t_cycle.len().max(1)).map(|&t| t.saturating_sub(1).min(k));
                 // (a T = 1 window still drafts once and drops it: the draft layer's own context is filled where it drafts)
+                let mut stop_after = false;
                 for j in 0..if use_l > 0 || strata_drafts { 0 } else { forced.map_or(k, |d| d.max(1)) } {
                     let Some(c) = backend.draft_topk(prev, j)? else { break };
                     if c.is_empty() {
@@ -372,7 +380,13 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
                         let m = c.iter().map(|x| x.1).fold(f32::NEG_INFINITY, f32::max);
                         let z: f32 = c.iter().map(|x| (x.1 - m).exp()).sum();
                         if 1.0 / z < spec_pmin {
-                            break;
+                            // SD2b (Strata's MtpDrafter::draft: every computed draft is proposed): propose this draft, then
+                            // stop (BESPOKE_SPEC_PLAST=0: drop it)
+                            if plast() {
+                                stop_after = true;
+                            } else {
+                                break;
+                            }
                         }
                     }
                     {
@@ -393,6 +407,9 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
                     drafts.push(d);
                     qs.push(q);
                     prev = d;
+                    if stop_after {
+                        break;
+                    }
                 }
                 if let Some(d) = forced {
                     drafts.truncate(d);

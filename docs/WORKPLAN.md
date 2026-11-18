@@ -42,8 +42,8 @@ greedy dec8k 10.4-10.7 vs 9.1-9.4, dec32k 11.1-11.7 vs 9.7-10.1. Per round at pa
 with `cargo build --release -p vene-flashnext-cuda` (plain builds skip the CUDA crate); prove A/Bs with `spinctl`.
 
 - [ ] **Strata differences, in impact order — plan: [docs/plans/strata-diffs.md](plans/strata-diffs.md), one plan per item in [docs/plans/sd/](plans/sd/)** (2026-11-18):
-      SD0 re-baseline with Strata on its bf16 PLE table, direct reads, same drive as ours (configs switched);
-      SD1 CPU / PCIe miss split (prove the BESPOKE_MOE_PIPE=strata port, then in-run A/B; est. 1-1.5 ms per T3 / T4 window);
+      SD0 [x] (L-192) re-baseline with Strata on its bf16 PLE table, direct reads, same drive as ours;
+      SD1 [x] (L-192: neutral in-run, ours stays) CPU / PCIe miss split;
       SD2 drafts (spin-wait on mapped results, propose the last computed draft on the sampled path, q8_0 drafter, MTP KV
       in the round graph; est. 0.8-1.2 ms per window); SD3 prefill dense GEMMs (f16 producers, hgemm per shape; est.
       0.55-0.85 s at pf32k); SD4 int8 KV window in VRAM + raw copies (est. 0.1-0.2 ms per window, ~400 MiB VRAM);

@@ -1512,6 +1512,7 @@ pub(crate) struct Kernels {
     argmax_final: CudaFunction,
     topk32_part: CudaFunction,
     topk32_merge: CudaFunction,
+    pub(crate) draft_publish: CudaFunction,
     topk32: CudaFunction,
     b_gemv: CudaFunction,
     b_rot_out: CudaFunction,
@@ -2133,6 +2134,11 @@ pub struct Engine<'a> {
     pub(crate) gg_cpu: Option<crate::gg_cpu::GgCpu>,
     mtp_tk_ids: CudaSlice<i32>,
     mtp_tk_vals: CudaSlice<f32>,
+    /// SD2a: the draft's mapped top-32 + sequence word (host / device pointers), the device counter, the last seen value
+    pub(crate) dpub_host: usize,
+    pub(crate) dpub_dev: u64,
+    dpub_ctr: CudaSlice<u32>,
+    dpub_want: u32,
     pub(crate) layers: Vec<LayerState>,
     pub(crate) ple_hist: CudaSlice<f32>,
     /// Recurrent-state checkpoints in pinned host memory: (position, buffer, bytes).
@@ -3061,6 +3067,7 @@ impl<'a> Engine<'a> {
             argmax_final: f("argmax_final")?,
             topk32_part: f("topk32_part")?,
             topk32_merge: f("topk32_merge")?,
+            draft_publish: f("draft_publish")?,
             topk32: f("topk32_vocab")?,
             b_gemv: f(match std::env::var("BESPOKE_GEMV").as_deref() {
                 Ok("3") => "batch_gemv3",
@@ -3679,6 +3686,10 @@ impl<'a> Engine<'a> {
             },
             mtp_tk_ids: s.alloc_zeros::<i32>(32)?,
             mtp_tk_vals: s.alloc_zeros::<f32>(32)?,
+            dpub_host: 0,
+            dpub_dev: 0,
+            dpub_ctr: s.alloc_zeros::<u32>(1)?,
+            dpub_want: 0,
             prefill_k: Some(crate::prefill::PrefillKernels::load(&gpu.ctx)?),
             pf_want: None,
             pf_off: 0,
@@ -3924,7 +3935,8 @@ impl<'a> Engine<'a> {
     /// D.S.W13 A3: decode / verify QSA scores in one pass over the block keys on a fixed grid (qsa_score_g;
     /// BESPOKE_QSA_G=1 until gated; otherwise the per-row kernels with kv_cap-sized grids).
     fn qsa_g() -> bool {
-        std::env::var("BESPOKE_QSA_G").as_deref() == Ok("1")
+        // SD8: in-run arm 1 with BESPOKE_AB_FEATURE=qsag (capture-time choice: graphs are keyed by the arm)
+        std::env::var("BESPOKE_QSA_G").as_deref() == Ok("1") || bespoke_cpu::ab_feature("qsag")
     }
 
     /// qsa_index v1 (heads in sequence, angles per head): BESPOKE_QSA_INDEX=1.
@@ -5132,12 +5144,78 @@ impl<'a> Engine<'a> {
         Ok((r[0] as u32, r[1]))
     }
 
+    /// SD2a: drafts publish their top-32 to mapped memory and the host spins on it (BESPOKE_DRAFT_SPIN=1; default off:
+    /// served neutral, the round is GPU-bound — draft −0.16 ms, accept +0.27 ms per window, cuda L-192).
+    fn draft_spin() -> bool {
+        static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *V.get_or_init(|| std::env::var("BESPOKE_DRAFT_SPIN").as_deref() == Ok("1"))
+    }
+
+    /// The mapped draft buffer (65 words), allocated once outside any capture.
+    fn draft_pub_alloc(&mut self) -> Result<()> {
+        if self.dpub_host != 0 || !Self::draft_spin() {
+            return Ok(());
+        }
+        let mut p: *mut std::ffi::c_void = std::ptr::null_mut();
+        let r = unsafe { cudarc::driver::sys::cuMemHostAlloc(&mut p, 65 * 4, cudarc::driver::sys::CU_MEMHOSTALLOC_DEVICEMAP) };
+        ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "cuMemHostAlloc (draft): {r:?}");
+        unsafe { std::ptr::write_bytes(p as *mut u8, 0, 65 * 4) };
+        let mut d: cudarc::driver::sys::CUdeviceptr = 0;
+        let r = unsafe { cudarc::driver::sys::cuMemHostGetDevicePointer_v2(&mut d, p, 0) };
+        ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "cuMemHostGetDevicePointer (draft): {r:?}");
+        self.dpub_host = p as usize;
+        self.dpub_dev = d;
+        Ok(())
+    }
+
+    fn draft_publish_launch(&mut self) -> Result<()> {
+        if self.dpub_dev == 0 {
+            return Ok(());
+        }
+        let s = self.gpu.stream.clone();
+        let out = self.dpub_dev;
+        let mut b = s.launch_builder(&self.k.draft_publish);
+        b.arg(&self.mtp_tk_ids).arg(&self.mtp_tk_vals).arg(&mut self.dpub_ctr).arg(&out);
+        unsafe { b.launch(grid(1, 64, 0))? };
+        Ok(())
+    }
+
     /// MTP draft's top-32 (token, logit) pairs, descending (approximate top-k; for sampled drafts).
     pub fn mtp_draft_topk(&mut self, next_token: u32, offset: usize) -> Result<Vec<(u32, f32)>> {
         let t0 = std::time::Instant::now();
         self.mtp_mode = if Self::pick2() { 2 } else { 0 };
         self.mtp_run(next_token, offset, true)?;
         let t1 = std::time::Instant::now();
+        if self.dpub_dev != 0 {
+            // spin on the sequence word (Strata's MtpDrafter: cpu pause, a stream query every 1,024 spins)
+            let want = self.dpub_want;
+            let seq = self.dpub_host as *const u32;
+            let mut spins = 0u32;
+            let mut ok = true;
+            while unsafe { std::ptr::read_volatile(seq) } != want {
+                std::hint::spin_loop();
+                spins = spins.wrapping_add(1);
+                if spins & 1023 == 0 {
+                    let r = unsafe { cudarc::driver::sys::cuStreamQuery(self.gpu.stream.cu_stream()) };
+                    if r != cudarc::driver::sys::CUresult::CUDA_ERROR_NOT_READY && unsafe { std::ptr::read_volatile(seq) } != want {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+                let w = unsafe { std::slice::from_raw_parts(self.dpub_host as *const u32, 65) };
+                return Ok((0..32)
+                    .map(|j| (w[1 + j] as i32, f32::from_bits(w[33 + j])))
+                    .filter(|(i, _)| *i >= 0 && *i != 0x7fffffff)
+                    .map(|(i, v)| (self.dmap(i) as u32, v))
+                    .collect());
+            }
+            // the publish did not arrive (no graph ran it): resynchronize the counter, then the copy path
+            self.gpu.stream.synchronize()?;
+            self.dpub_want = unsafe { std::ptr::read_volatile(seq) };
+        }
         let s = self.gpu.stream.clone();
         // Both 32-entry rows with one sync (D.S W1.3).
         let (mut ids, mut vals) = (vec![0i32; 32], vec![0f32; 32]);
@@ -5290,6 +5368,12 @@ impl<'a> Engine<'a> {
 
     fn mtp_run(&mut self, next_token: u32, offset: usize, greedy_only: bool) -> Result<Vec<f32>> {
         self.flush_cache()?;
+        // SD2a: the mapped draft buffer exists before any draft graph is captured; every run that publishes (all modes
+        // but the greedy pick alone) advances the sequence the host waits for
+        self.draft_pub_alloc()?;
+        if self.dpub_dev != 0 && greedy_only && (self.mtp_mode != 1 || !Self::pick2()) {
+            self.dpub_want = self.dpub_want.wrapping_add(1);
+        }
         let c = self.cfg.clone();
         let lm = c.num_hidden_layers;
         ensure!(self.layers.len() > lm, "MTP layer not loaded (BESPOKE_MTP=1)");
@@ -5478,6 +5562,7 @@ impl<'a> Engine<'a> {
                 let mut b = s.launch_builder(&self.k.topk32_merge);
                 b.arg(&cv).arg(&ci).arg(&m).arg(&mut self.mtp_tk_ids).arg(&mut self.mtp_tk_vals);
                 unsafe { b.launch(grid(1, 1024, 0))? };
+                self.draft_publish_launch()?;
             }
             return Ok(None);
         }
@@ -5488,6 +5573,7 @@ impl<'a> Engine<'a> {
         let mut b = s.launch_builder(&self.k.topk32);
         b.arg(&lg).arg(&n).arg(&mut self.mtp_tk_ids).arg(&mut self.mtp_tk_vals);
         unsafe { b.launch(grid(1, 1024, 0))? };
+        self.draft_publish_launch()?;
         Ok(None)
     }
 
@@ -7841,10 +7927,15 @@ impl<'a> Engine<'a> {
         // (BESPOKE_MOE_SERIAL=1: in line, as Strata's STRATA_VERIFY_PROFILE runs it, for stage-by-stage comparison)
         let pn: i32 = crate::gg_cpu::pcie_num().unwrap_or(-1);
         let (abp, pnb): (u64, i32) = match (crate::gg_cpu::pcie_num_b(), self.gg_cpu.as_ref()) {
-            (Some(b), Some(g)) if pn >= 0 => (g.ab_dev, b),
+            (Some(b), Some(g)) => (g.ab_dev, b),
             _ => (0, pn),
         };
-        let strata = pn >= 0;
+        // SD1: the pipe follows the arm's planner (captured per arm: verify / draft graphs are keyed by the arm)
+        let strata = if abp != 0 && bespoke_cpu::ab_arm() == 1 { pnb >= 0 } else { pn >= 0 };
+        // SD1 (Strata's kPcieGroupRows = 4): the staged experts' kernels as this many block rows striding over them
+        // (BESPOKE_PCIE_GROUP_ROWS; default 0 = one row per unique expert: the striding build broke spec = plain on dbench,
+        // 31/384, cause open)
+        let pg_rows: usize = std::env::var("BESPOKE_PCIE_GROUP_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
         if fused_rp {
             let (host, seq): (u64, u64) = match (&self.gg_cpu, early) {
                 (Some(c), true) => (c.host_dev, c.seq.device_ptr(&s).0),
@@ -8039,7 +8130,8 @@ impl<'a> Engine<'a> {
             };
             let mut b = s.launch_builder(f);
             b.arg(&xq).arg(&xd).arg(&uq).arg(&un).arg(&addr).arg(&nri).arg(&gb).arg(&rb).arg(&hi).arg(&ii).arg(hq).arg(hd).arg(&rec_u).arg(&phase);
-            unsafe { b.launch(LaunchConfig { grid_dim: ((inter / 32) as u32, nq as u32, 1), block_dim: (512, 1, 1), shared_mem_bytes: 0 })? };
+            let gy = if phase >= 16 { pg_rows.min(nq) } else { nq };
+            unsafe { b.launch(LaunchConfig { grid_dim: ((inter / 32) as u32, gy as u32, 1), block_dim: (512, 1, 1), shared_mem_bytes: 0 })? };
             Ok(())
         };
         let gu = |this: &Self, hbuf: &mut CudaSlice<f32>, phase: i32| -> Result<()> {
@@ -8047,7 +8139,8 @@ impl<'a> Engine<'a> {
             let (gb, rb) = (gl.gate_bytes as i64, gl.gu_row_bytes as i64);
             let mut b = s.launch_builder(&k.gq_gu[&(gl.ty_gu, crate::gguf::gq_mq(t))]);
             b.arg(&xq).arg(&xd).arg(&uq).arg(&un).arg(&addr).arg(&nri).arg(&gb).arg(&rb).arg(&hi).arg(&ii).arg(hbuf).arg(&rec_u).arg(&phase);
-            unsafe { b.launch(LaunchConfig { grid_dim: (inter.div_ceil(crate::gguf::gq_rows_per_block(h)) as u32, nq as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })? };
+            let gy = if phase >= 16 { pg_rows.min(nq) } else { nq };
+            unsafe { b.launch(LaunchConfig { grid_dim: (inter.div_ceil(crate::gguf::gq_rows_per_block(h)) as u32, gy as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })? };
             Ok(())
         };
         let mut yd = tmp::<f32>(&s, nq * h)?;
@@ -8068,7 +8161,8 @@ impl<'a> Engine<'a> {
             };
             let mut b = s.launch_builder(f);
             b.arg(hq).arg(hd).arg(&uq).arg(&un).arg(dn_addr.as_ref().unwrap_or(&addr)).arg(&doff).arg(&rb).arg(&ii).arg(&hi).arg(yd).arg(&rec_u).arg(&phase);
-            unsafe { b.launch(LaunchConfig { grid_dim: (h.div_ceil(crate::gguf::gq_rows_per_block(inter)) as u32, nq as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })? };
+            let gy = if phase >= 16 { pg_rows.min(nq) } else { nq };
+            unsafe { b.launch(LaunchConfig { grid_dim: (h.div_ceil(crate::gguf::gq_rows_per_block(inter)) as u32, gy as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })? };
             Ok(())
         };
         let sh = format!("{p}.shared_expert");
@@ -8143,13 +8237,14 @@ impl<'a> Engine<'a> {
             lts_mark(&mut self.layer_ts, &self.k, &self.stage_ctr, &s, l, 4)?;   // after the shared expert (serial mode)
         }
         if strata && defer {
-            // the staged experts (landed by the fetch above, same stream)
+            // the staged experts (landed by the fetch above, same stream): pg_rows block rows striding over them
+            let ph1 = if pg_rows > 0 { ((nq as i32) << 4) | 1 } else { 1 };
             if fuse {
-                guq(self, &mut hq_f, &mut hd_f, 1)?;
-                dn(self, &hbuf, Some((&hq_f, &hd_f)), &mut yd, 1)?;
+                guq(self, &mut hq_f, &mut hd_f, ph1)?;
+                dn(self, &hbuf, Some((&hq_f, &hd_f)), &mut yd, ph1)?;
             } else {
-                gu(self, &mut hbuf, 1)?;
-                dn(self, &hbuf, None, &mut yd, 1)?;
+                gu(self, &mut hbuf, ph1)?;
+                dn(self, &hbuf, None, &mut yd, ph1)?;
             }
         } else if dma_on {
             // the pump has landed this layer's post (dma_wait spins on its counter), then the staged experts

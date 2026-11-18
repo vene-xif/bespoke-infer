@@ -6463,6 +6463,24 @@ extern "C" __global__ void topk32_part(const float* __restrict__ logits, int n, 
     if (t < 32) { cv[b * 32 + t] = sv[t]; ci[b * 32 + t] = si[t]; }
 }
 
+// SD2a: the draft's top-32 (ids, logit bits) into mapped host memory out[1..65), then the sequence word out[0] = ++*ctr
+// (device counter) after a system fence: the host spins on out[0] instead of copying and synchronizing. 64 threads.
+extern "C" __global__ void draft_publish(const int* __restrict__ ids, const float* __restrict__ vals, unsigned* __restrict__ ctr,
+                                         volatile unsigned* __restrict__ out)
+{
+    const int i = threadIdx.x;
+    if (i < 32) out[1 + i] = (unsigned) ids[i];
+    else if (i < 64) out[1 + i] = __float_as_uint(vals[i - 32]);
+    __syncthreads();
+    if (i == 0)
+    {
+        __threadfence_system();
+        const unsigned c = *ctr + 1;
+        *ctr = c;
+        out[0] = c;
+    }
+}
+
 extern "C" __global__ void topk32_merge(const float* __restrict__ cv, const int* __restrict__ ci, int m, int* __restrict__ out_ids, float* __restrict__ out_vals)
 {
     __shared__ float sv[2048];

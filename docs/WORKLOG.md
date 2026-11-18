@@ -2093,3 +2093,6 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
   Disk cleanup on VENE (owner): /mnt/barbara 74 GB → 2.2 TB free, /mnt/chonker 1.3 → 1.5 TB; kept: harness scripts +
   inputs, cpubench, stats, ngstat, refs, draft-head, forks, strata-instr, EXL3 3.18 / 3.68, BF16 checkpoint, GGUF,
   strata-ple, chonker scratch inputs / xolotl / pyenv / bwt.
+- (cuda L-192, 2026-11-18) SD0 done (Strata on bf16 PLE direct: dec8k +4.8 %, dec32k +7.2 %, pf8k ours +16 %, pf32k
+  −8.5 %). SD1 split neutral in-run (ours stays). SD2a spin neutral (off). SD2b propose-last ADOPTED (−3.1 % ms/token).
+  Next: SD2c (Strata's drafter weights), SD2e, then SD4 / SD3.
