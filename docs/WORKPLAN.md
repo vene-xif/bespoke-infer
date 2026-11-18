@@ -30,7 +30,21 @@ Standing at L-184 (same session, ms/token ours vs Strata): sampled dec8k 11.3 vs
 greedy dec8k 10.4-10.7 vs 9.1-9.4, dec32k 11.1-11.7 vs 9.7-10.1. Per round at parity under nsys graph tracing. Build
 with `cargo build --release -p vene-flashnext-cuda` (plain builds skip the CUDA crate); prove A/Bs with `spinctl`.
 
-- [ ] P0 **Strata-style on-drive n-gram (PLE) reader** — plan: [docs/plans/ngram-reader.md](plans/ngram-reader.md).
+- [ ] P0a **n-gram table in Huffman pages, 4 KiB-aligned** (was L1; owner 2026-11-18: before the reader, so the
+      reader is written once for the final format; quant-study 06, R3p; lossless, replaces pk12 on disk). Packing
+      reads / writes ~180 GB on the n-gram NVMe: run it in a quiet window, never during a benchmark.
+      Layout: **19 rows per 4,096-byte page, page-aligned** — 19 u16 row offsets, the 19 rows' sign+mantissa bytes
+      (19 × 160, fixed positions) and their exponent codes (per-table canonical Huffman, length-limited to 12 bits, one
+      4096-entry decode table). A row read = exactly one 4 KiB block (pk12's unaligned 241-byte rows straddle two
+      blocks ~6 % of the time). Pages over budget (0.18 % measured) spill: a page bitmap (~2 MB in RAM) + their rows
+      as pk12 in a side file. Measured on the 128M-value sample (`bespoke-infer/tools/bf16pack/ng4k.py` on the `ngram` data set): **67.5 % of BF16,
+      ~69 GB instead of 78 GB.** Decode on the gather thread (~160 table lookups per row, negligible next to the read).
+      Work: packer + reader in `crates/model/src/ngram_pack.rs` (new format beside pk12, kept as the fallback), the
+      engine's n-gram gather (cuda L-145 / L-160 / L-161 paths) and the hot set (L-161: its in-memory rows unchanged).
+      Gates: every row decodes to the BF16 original (full pass, as the pk12 packer does); prefill outputs byte-identical
+      (sim/pfab.sh) and decode fingerprints identical; fresh-prompt prefill (sim/fng.sh, interleaved ×2) no slower;
+      disk size recorded. Delete the pk12 table only after the gates pass.
+- [ ] P0b **Strata-style on-drive n-gram (PLE) reader** (on the P0a format) — plan: [docs/plans/ngram-reader.md](plans/ngram-reader.md).
       One pinned I/O worker, O_DIRECT async reads (io_uring, 256 deep) with page dedupe, issue / collect timed to
       draft and PLE-flag points, a bounded row cache inside the 500 MiB rule, batched prefill gathers, SSD keep-alive;
       replaces today's thread-per-prefetch + rayon + page-cache reads (likely the cause of P3).
@@ -487,19 +501,7 @@ Video (`<|video_pad|>`, temporal patches > 1) is out of scope until asked for.
 
 Not on the parity path; CPU / disk work that may run between tracks, never during a benchmark (packing reads and
 writes ~180 GB on the NVMe that serves the n-gram reads — quiet window only, as for pk12).
-
-- [ ] L1 **n-gram table in Huffman pages, 4 KiB-aligned** (quant-study 06, R3p; lossless, replaces pk12 on disk).
-      Layout: **19 rows per 4,096-byte page, page-aligned** — 19 u16 row offsets, the 19 rows' sign+mantissa bytes
-      (19 × 160, fixed positions) and their exponent codes (per-table canonical Huffman, length-limited to 12 bits, one
-      4096-entry decode table). A row read = exactly one 4 KiB block (pk12's unaligned 241-byte rows straddle two
-      blocks ~6 % of the time). Pages over budget (0.18 % measured) spill: a page bitmap (~2 MB in RAM) + their rows
-      as pk12 in a side file. Measured on the 128M-value sample (`bespoke-infer/tools/bf16pack/ng4k.py` on the `ngram` data set): **67.5 % of BF16,
-      ~69 GB instead of 78 GB.** Decode on the gather thread (~160 table lookups per row, negligible next to the read).
-      Work: packer + reader in `crates/model/src/ngram_pack.rs` (new format beside pk12, kept as the fallback), the
-      engine's n-gram gather (cuda L-145 / L-160 / L-161 paths) and the hot set (L-161: its in-memory rows unchanged).
-      Gates: every row decodes to the BF16 original (full pass, as the pk12 packer does); prefill outputs byte-identical
-      (sim/pfab.sh) and decode fingerprints identical; fresh-prompt prefill (sim/fng.sh, interleaved ×2) no slower;
-      disk size recorded. Delete the pk12 table only after the gates pass.
+- L1 (n-gram Huffman pages) moved to WORKPLAN P0a (owner, 2026-11-18).
 
 ## Future: quantization track (owner, 2026-11-16 — after enough inference-time improvements; not before)
 

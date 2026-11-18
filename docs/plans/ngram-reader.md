@@ -1,9 +1,16 @@
-# Plan: Strata-style on-drive n-gram (PLE) reader (WORKPLAN P0)
+# Plan: Strata-style on-drive n-gram (PLE) reader (WORKPLAN P0b)
 
 Owner request 2026-11-18. Strata reads its on-drive PLE table with no visible cost in decode or prefill; ours spends
 0.2-0.8 ms per verify on reads and likely slows the CPU expert tier at 32k (WORKPLAN P3). Port Strata's whole mechanism
 (`src/ngram/ple_reader.{hpp,cpp}`, `src/kernels/ngram.cpp` PleTable, its callers in `core/mtp.cpp` / `core/verify.cpp`
 / prefill), adapted to our table.
+
+## Order
+
+WORKPLAN P0a first: the table moves to 4 KiB-aligned Huffman pages (19 rows per page; over-budget pages spill to a
+pk12 side file behind an in-RAM page bitmap). The reader is written for that format: **one row = exactly one aligned
+4 KiB page read** (plus the spill side file for the ~0.18 % spilled pages), so the page math below simplifies; pk12
+stays readable as the fallback until P0a's gates pass.
 
 ## What we have today (to be replaced)
 
@@ -30,19 +37,21 @@ Owner request 2026-11-18. Strata reads its on-drive PLE table with no visible co
 ## Implementation steps
 
 R1. **Reader core** — new `crates/model/src/ngram_reader.rs` (`NgramReader`):
-   - Opens the pk12 table file with O_DIRECT (separate fd from any buffered use; nothing maps it in direct mode).
+   - Opens the P0a page file with O_DIRECT (separate fd from any buffered use; nothing maps it in direct mode);
+     the spill side file and its page bitmap as P0a defines them; pk12 as the fallback source until P0a lands.
    - Submission via `io-uring` crate (permissive, kernel ≥ 5.6), queue depth 256; fallback: a small pool of pinned
      threads doing `pread` on the O_DIRECT fd (env `BESPOKE_NGRAM_URING=0`).
-   - Page math: row r at `HEADER + r * 241`; a row may straddle two 4 KiB pages → 1-2 pages per row. Aligned page
-     buffers from a fixed pool (`posix_memalign`, 4 KiB).
+   - Page math: P0a row r in page r / 19 (exactly one 4 KiB read; decode = the page's Huffman exponent codes + fixed
+     sign / mantissa bytes); spilled pages (bitmap) read the row from the side file; pk12 fallback: row r at
+     `HEADER + r * 241`, 1-2 pages. Aligned page buffers from a fixed pool (`posix_memalign`, 4 KiB).
    - Exception rows: served from the side store already in memory (no I/O).
    - One worker thread owns the ring; pinned with the host-CPU set (`BESPOKE_HOST_CPUS`, default the non-pool CPUs).
-   - Unit tests: every row byte-identical to `PackedTable::row` for random ids, page-straddling rows, the last row,
-     exception rows, out-of-range ids.
+   - Unit tests: every row decodes to the BF16 original (P0a's gate) / identical to `PackedTable::row`, for random
+     ids, spilled pages, the last page, exception rows, out-of-range ids.
 R2. **Ticket API**: `issue(&[u64]) -> Ticket` (non-blocking: queue to the worker), `collect(Ticket) -> rows`
    (blocks until done; returns decoded f32 rows in request order), `prefetch(&[u64])` = issue whose result only feeds
    the cache. Requests deduplicate against in-flight pages and the cache.
-R3. **Row cache**: bounded, clock eviction, keyed by row id, holds packed 241 B rows. Budget: hot set + cache ≤ 500 MiB
+R3. **Row cache**: bounded, clock eviction, keyed by row id, holds decoded-format rows (P0a: the row's compressed bytes, ~216 B; pk12: 241 B). Budget: hot set + cache ≤ 500 MiB
    (the standing rule). Start with hot set 300 MiB + cache 200 MiB (~0.85 M rows) and measure hit rates of hot-only,
    cache-only and the split on the 8k / 32k decode and prefill traces; keep the best split as the default
    (`BESPOKE_NGRAM_HOT_MB`, `BESPOKE_NGRAM_CACHE_MB`).
