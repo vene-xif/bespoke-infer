@@ -2068,3 +2068,5 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
 - (cuda L-186, 2026-11-18) P0a done: n-gram table packed into 4 KiB Huffman pages, 69.0 GB (67.4 % of BF16), 0.025 %
   of pages spilled; rows bit-identical, prefill byte-identical, decode 384/384, speed neutral. Default when present.
   Next: P0b (Strata-style O_DIRECT reader on this format).
+- (cuda L-187, 2026-11-18) P0b done: direct (O_DIRECT, pinned pool, dedupe, row cache, keep-alive) n-gram reader on
+  the page format, default. Cold prefill +2-8 %, decode neutral, nothing of the table resident. Next: P1 / P1b / P1e.

@@ -26,6 +26,7 @@ BESPOKE_GQ_CPU = "2"
 BESPOKE_GQ_CPU_THREADS = "6"  # 6 participants (Strata: its dispatch thread computes too); cuda L-182
 BESPOKE_CPU_PIN = "0,2,4,6,8,10"
 BESPOKE_HOST_CPUS = "1"
+BESPOKE_NGRAM_IO_CPUS = "3,5,7,9,11"
 BESPOKE_CUDA_SCHED = "block"  # the host thread sleeps through the verify graph instead of spinning on core 0
 BESPOKE_MTP = "1"
 # Backtraces on errors (captured only when an error is created; costs nothing otherwise).

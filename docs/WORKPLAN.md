@@ -44,7 +44,7 @@ with `cargo build --release -p vene-flashnext-cuda` (plain builds skip the CUDA 
       Gates: every row decodes to the BF16 original (full pass, as the pk12 packer does); prefill outputs byte-identical
       (sim/pfab.sh) and decode fingerprints identical; fresh-prompt prefill (sim/fng.sh, interleaved ×2) no slower;
       disk size recorded. Delete the pk12 table only after the gates pass.
-- [ ] P0b **Strata-style on-drive n-gram (PLE) reader** (on the P0a format) — plan: [docs/plans/ngram-reader.md](plans/ngram-reader.md).
+- [x] P0b (cuda L-187: default; cold prefill +2-8 %, decode neutral) **Strata-style on-drive n-gram (PLE) reader** (on the P0a format) — plan: [docs/plans/ngram-reader.md](plans/ngram-reader.md).
       One pinned I/O worker, O_DIRECT async reads (io_uring, 256 deep) with page dedupe, issue / collect timed to
       draft and PLE-flag points, a bounded row cache inside the 500 MiB rule, batched prefill gathers, SSD keep-alive;
       replaces today's thread-per-prefetch + rayon + page-cache reads (likely the cause of P3).

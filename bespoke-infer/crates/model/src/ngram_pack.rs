@@ -137,6 +137,11 @@ pub struct PackedTable {
 
 impl PackedTable {
     pub fn open(dir: &Path) -> Result<PackedTable> {
+        Self::open_hot(dir, HOT_MIB_MAX)
+    }
+
+    /// `open` with `default_mib` as the hot set's size when BESPOKE_NG_HOT_MIB is unset.
+    pub fn open_hot(dir: &Path, default_mib: u64) -> Result<PackedTable> {
         let rows = File::open(dir.join("ngram-pk12.bin"))?;
         let mut h = [0u8; HEADER];
         rows.read_exact_at(&mut h, 0)?;
@@ -151,7 +156,7 @@ impl PackedTable {
         let mut ids = vec![0u8; n_exc * 8];
         exc.read_exact_at(&mut ids, 8)?;
         let exc_ids = std::sync::Arc::new(ids.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect());
-        let mib = std::env::var("BESPOKE_NG_HOT_MIB").ok().and_then(|v| v.parse().ok()).unwrap_or(HOT_MIB_MAX).min(HOT_MIB_MAX);
+        let mib = std::env::var("BESPOKE_NG_HOT_MIB").ok().and_then(|v| v.parse().ok()).unwrap_or(default_mib).min(HOT_MIB_MAX);
         let hp = dir.join("ngram-hot.bin");
         let hot = if mib > 0 && hp.exists() {
             let t0 = std::time::Instant::now();
@@ -186,6 +191,10 @@ impl PackedTable {
     /// Whether row `r` is in the in-memory hot set.
     pub fn in_hot(&self, r: u64) -> bool {
         self.hot.as_ref().is_some_and(|h| h.get(r).is_some())
+    }
+
+    pub fn hot_bytes(&self) -> usize {
+        self.hot.as_ref().map_or(0, |h| h.bytes())
     }
 
     pub fn hot_rows(&self) -> usize {

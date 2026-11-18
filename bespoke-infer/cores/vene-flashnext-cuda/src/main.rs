@@ -1412,6 +1412,10 @@ impl bespoke_serve::Backend for GpuBackend<'_> {
         self.eng.reset()
     }
     fn job_report(&mut self) -> Option<String> {
+        // P0b: the direct n-gram reader's counters per job
+        if let Some(l) = self.eng.ngram.io_stats() {
+            eprintln!("{l}");
+        }
         // D.S.W13 A5b: the expert-cache profile after every job (BESPOKE_CACHE_PROFILE_OUT).
         if let Ok(p) = std::env::var("BESPOKE_CACHE_PROFILE_OUT") {
             if let Err(e) = self.eng.cache_profile_save(&p) {

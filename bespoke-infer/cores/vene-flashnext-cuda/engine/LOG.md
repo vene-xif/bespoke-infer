@@ -2816,3 +2816,23 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
   prefill (fng, interleaved ×2) 1,923-2,160 vs 1,879-2,170 tok/s — neutral; served abl dec8k / dec32k neutral.
 - **Verdict:** ADOPTED (default when the files exist). pk12 stays on disk as the fallback and hot-set source until
   P0b's reader lands (the hot set is re-sourced then).
+
+## L-187 · Strata-style direct n-gram reader on the page format (WORKPLAN P0b)
+- `crates/model/src/ngram_reader.rs`: O_DIRECT aligned 4 KiB page reads on a pool of I/O threads pinned to
+  `BESPOKE_NGRAM_IO_CPUS` (config: 3,5,7,9,11), queue depth `BESPOKE_NGRAM_IO_DEPTH` (64); pages deduplicated
+  against reads in flight; decode-time requests ahead of batch (prefill) requests, batch pages in file order;
+  `prefetch` at the draft points caches the rows; a clock row cache (`BESPOKE_NGRAM_CACHE_MB`, 20) beside a 480 MiB
+  hot set (500 MiB together, the standing rule); SSD keep-alive read after 200 ms idle while in use; an `[ngram io]`
+  line per job. No page cache involved: the table is not resident in any form. `BESPOKE_NGRAM_IO=legacy`: buffered.
+  Prefill's next-pass gather sends its distinct rows as one request.
+- Gates: file verify through the reader 2,004,192 rows 0 differ; pfab byte-identical; dbench 384/384 identical.
+- First cut woke every idle I/O thread per prefetch (notify_all; the threads sit on the CPU tier's sibling cores):
+  decode +1 % per round cold. One wake per queued page fixed it.
+- Cold served (table evicted before each run, seeds 11 / 22, ms per round legacy → direct): dec8k 24.0 → 23.3,
+  25.9 → 25.9; dec32k 25.8 → 26.1, 26.8 → 27.0 (neutral within noise); pf8k 2,160 → 2,214 / 2,166 → 2,211 tok/s,
+  pf32k 2,205 → 2,345 / 2,167 → 2,331 (+6-8 %). Fresh-prompt fng: +2-4 %. Decode fetch wait ~16 µs per round,
+  row-cache hit rate in decode ~90 %; reads 300-470 µs each at depth 64 (depth 256: 1.2 ms each, no gain).
+  I/O threads on the host CPU (1) instead: slower.
+- With the page cache warm (rows of earlier runs resident) legacy's prefill is ~6 % faster — that residency is what
+  the owner's rule excludes.
+- **Verdict:** ADOPTED (default). Legacy kept as the A/B arm for one release.

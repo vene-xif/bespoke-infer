@@ -2520,6 +2520,12 @@ pub(crate) fn gather_ngram_rows(ng: &bespoke_model::flashnext::NgramTable, d: us
         let row_dim = ng.row_dim;
         debug_assert!(ids.iter().all(|r| r.len() * row_dim == d));
         let mut rows = vec![0f32; uniq.len() * row_dim];
+        if ng.direct() {
+            // P0b: the distinct rows as one request to the direct reader (pages deduplicated, read in file order)
+            for (i, v) in ng.rows(&uniq)?.into_iter().enumerate() {
+                rows[i * row_dim..(i + 1) * row_dim].copy_from_slice(&v);
+            }
+        } else {
         let nt: usize = std::env::var("BESPOKE_NG_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(256);
         let per = uniq.len().div_ceil(nt).max(1);
         std::thread::scope(|sc| -> Result<()> {
@@ -2538,6 +2544,7 @@ pub(crate) fn gather_ngram_rows(ng: &bespoke_model::flashnext::NgramTable, d: us
             }
             Ok(())
         })?;
+        }
         let mut e = vec![0f32; flat.len() * row_dim];
         for (o, id) in flat.iter().enumerate() {
             let u = uniq.binary_search(id).expect("id in uniq");
