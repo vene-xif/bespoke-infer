@@ -2084,3 +2084,8 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
   table on /mnt/barbara with --ple-io direct; copy of ple-bf16.gguf 102.4 GB to models/strata-ple/, wrapper configs
   switched, backups *.bak-1118), SD1 CPU / PCIe miss split, SD2 drafts, SD3 prefill dense GEMMs, SD4 int8 KV window,
   SD5 prefill MoE combine, SD6 HC / GDN norm fusions, SD7 first-pass n-gram gather, SD8 QSA block scores.
+- (2026-11-18 late) Per-item, source-driven plans written: docs/plans/sd/sd0..sd8 (files, functions, layouts, toggles,
+  gates for both engines). Corrections from the read: L-167 was a faithful port of Strata's draft rule (untested: the
+  propose-last rule with our top-32 drafts); SD6 is the HC projections (1.26 vs 0.72 s), the HC norms are at parity;
+  SD4 can be bit-identical (VRAM window holds x' = fp16(code · scale) today); qsa_score_g exists, never gated.
+  ple-bf16.gguf copy verified (size + 64 random 1 MiB ranges equal).

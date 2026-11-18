@@ -1,5 +1,12 @@
 # Plan: close the remaining Strata differences (2026-11-18, after cuda L-186..L-190)
 
+**Per-item implementation plans (source-driven, both engines read):** [SD0](sd/sd0-rebaseline.md) ·
+[SD1](sd/sd1-miss-split.md) · [SD2](sd/sd2-drafts.md) · [SD3](sd/sd3-dense-gemm.md) · [SD4](sd/sd4-int8-kv-window.md) ·
+[SD5](sd/sd5-moe-combine.md) · [SD6](sd/sd6-hc-projections.md) · [SD7](sd/sd7-first-pass-ngram.md) ·
+[SD8](sd/sd8-qsa-scores.md). Where this overview and an item plan differ, the item plan wins (corrections from the
+source read: L-167 was a faithful port of Strata's draft rule; SD6 is the HC projections, not the norms; SD4 can be
+bit-identical; SD8's one-pass kernel already exists, ungated).
+
 Source of the list: a code read of both engines (2026-11-18 evening) against the gate head-to-head (depth.sh, seeds
 11 / 22 × 2): dec8k parity, dec32k +7.4 % (~2.5 ms per round at equal tokens / round), pf32k −14 %. Ordered by expected
 impact; each estimate comes from the graph / node traces of L-189 / L-190 and is to be confirmed by its own A/B.
