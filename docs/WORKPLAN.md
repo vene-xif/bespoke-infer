@@ -61,16 +61,20 @@ What we know about the remaining gaps:
    - Re-test Strata's draft-stop rule (`specstrata`) — last tested before propose-last and the dense drafter window.
    - Done when: sampled ms/token at 8k and 32k ≤ Strata's, or the remaining difference is traced to text, not policy.
 
-3. **Prefill leftovers** (only if the re-gate still shows a 32k gap):
+3. **Prefill at depth (128k / 256k)** — [plan](plans/ple-prefill-depth.md). g11 shows 256k ~6-7 % behind Strata.
+   Measure first where it goes (our real PLE wait vs Strata's, pass overhead past 128k, compute), then fix that.
+   Owner's goal: the SSD-resident bf16 PLE costs nothing noticeable at any depth.
+
+4. **Prefill leftovers** (only if the re-gate still shows a 32k gap):
    - GDN prep kernel (~50 ms per pf32k): 22 % occupancy, three of eight warps run the serial triangular solve.
    - The MoE's remaining f32 → f16 conversions (15-30 ms each).
    - The first pass's wait on n-gram reads (~0.5 s; drive-bound, L-197 — only overlap can help).
 
-4. **HC4 — packed HC weights for decode** ([plan](plans/hc/hc4-decode-hc-pack.md)). Measurement only, from step 2's
+5. **HC4 — packed HC weights for decode** ([plan](plans/hc/hc4-decode-hc-pack.md)). Measurement only, from step 2's
    decode traces: build the pf3z decode only if the decode HC kernels turn out DRAM-bound (L-115 found them
    latency-bound).
 
-5. **Final parity gate.** Interleaved served A/B vs Strata — sampled and greedy, seeds 11 / 22, 8k and 32k, ≥ 2 reps;
+6. **Final parity gate.** Interleaved served A/B vs Strata — sampled and greedy, seeds 11 / 22, 8k and 32k, ≥ 2 reps;
    KL on every adopted non-identical change. Parity = ours ≤ Strata on every point. Then the +10 % work and depth.
 
 ### Open backlog (re-measure before working on any of these; numbers are from before L-192)

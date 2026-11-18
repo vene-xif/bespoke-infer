@@ -2126,3 +2126,10 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
   it reproduces those orderings (especially the non-gains); hardware windows stay for confirmation and the gates.
   Does not model the power cap, the CPU expert tier, PCIe or the n-gram drive (most of the decode gap). Needs the
   owner's OK to download Accel-Sim + NVBit (GitHub, a few GB built).
+- (2026-11-18, during gate g11) **PLE reads at depth — plan:** [docs/plans/ple-prefill-depth.md](plans/ple-prefill-depth.md).
+  g11's first runs: prefill 256k ~6-7 % behind Strata (8k ahead, 32k / 128k within a few %). Read both engines' code:
+  both already double-buffer the next chunk's / pass's PLE rows on a thread (Strata prefill.cpp ~3281-3500, ours
+  prefill.rs ~2395-2446). Correction: the reader's "fetch wait" (6.8 s at 256k) is the gather thread's blocking, not
+  GPU idle — the PLE may already be hidden. Step 1 measures the real waits (ours BESPOKE_PF_TIME, Strata's own
+  "PLE ms" stat) at 128k / 256k; step 2 fixes whichever cause it shows (read-ahead, pass overhead past 128k, or
+  compute at depth).
