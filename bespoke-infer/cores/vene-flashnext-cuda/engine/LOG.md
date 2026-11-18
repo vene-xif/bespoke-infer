@@ -3093,4 +3093,5 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
   hc_upmix2r 164 µs (DRAM 71 %, 650 GB/s). Strata's chain ~554 µs vs ours ~427. Rejected on bytes: the GEMM reading hs
   in f32 instead of xn (saves the 21 MB write, doubles the read: ±0); the reduce in upmix's prologue (+8 MB into a
   DRAM-bound kernel); f16 hs (the residual stays f32, as Strata's); f16 accumulation (same MMA rate on this card,
-  unlocked). Left: the norm toward its floor (~60 ms per pf32k), the GEMM's 8 warps / SM (10-20 % of 94 µs).
+  unlocked). Stages 2 / 4 instead of 3: 69.6 / 71.4 vs 63.4 ms (3 stays). Left: the norm toward its floor (~60 ms per
+  pf32k).
