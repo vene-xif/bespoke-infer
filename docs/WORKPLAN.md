@@ -527,6 +527,10 @@ Video (`<|video_pad|>`, temporal patches > 1) is out of scope until asked for.
 
 ## R · Research / viability checks (owner, 2026-11-16 — past main goals)
 
+- [ ] **GPU simulator for tuning without blocking the 3090** (owner 2026-11-18: promising, later, its own work):
+      Accel-Sim trace-driven (NVBit traces) per kernel at real shapes; validate against L-205..L-208's measured variants
+      before trusting it for screening. Details: WORKLOG 2026-11-18 idea intake. Download needs the owner's OK.
+
 - [ ] R1 **IndexCache cross-layer reuse on QSA** (research/viability, zero-cost first step). Flash Next has 12
       full-attention layers with QSA indexers. IndexCache (arXiv 2603.12201) shows top-k selections are 70-100%
       correlated across adjacent layers, so most indexer computations are redundant. Training-free greedy search:

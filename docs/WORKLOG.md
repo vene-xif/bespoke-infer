@@ -2114,3 +2114,15 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
   GDN a/b one launch, hg7 128-wide tiles under 1,024 blocks (pf32k kernels 11.33 → ~10.85 s; Strata 10.48). Warm-up
   OOM from the weight copies found (it voided gate g8) and fixed. Gate g9: pf8k +26 %, pf32k −3.3 %, sampled dec8k /
   dec32k +5.0 / +3.1 %. Decode per-window cost at parity at equal width; draft-cut variants neutral.
+- (2026-11-18, owner discussion, idea intake — later, its own work) **Kernel tuning without blocking the 3090: a
+  cycle-level simulator.** Owner: the most promising route (renting an sm_86 card second, and worse: an A10G's 600 GB/s
+  shifts the memory-bound balance). Not the 6900 XT / a Vulkan port (RDNA2: no matrix cores, other hierarchy — nothing
+  transfers to sm_86 tuning). Not a toy / scaled-down model: today's wins were exact-shape effects (one wave at 144 vs
+  192 blocks, 6.6 MB of w_up vs the 6 MB L2, register-limited occupancy), and the analytical model mispredicted HC1
+  (−37 % bytes, 0 % time) and HC3 A′ (+59 ms). Proposal: Accel-Sim (GPGPU-Sim, Ampere configs) in trace-driven mode —
+  SASS traces captured once on the GPU with NVBit, replayed on the CPU per kernel at the real shapes. Validation set =
+  today's hardware-measured variants: HC GEMM split-K 4 / 5 / 6 / 8 / 10, stages 2 / 3 / 4, 128x256 vs 128x128, the
+  three HC1 steps (bytes, bank conflicts, batched loads), HC3 A′, the 4-warp dense_gemm3hp. Adopt for screening only if
+  it reproduces those orderings (especially the non-gains); hardware windows stay for confirmation and the gates.
+  Does not model the power cap, the CPU expert tier, PCIe or the n-gram drive (most of the decode gap). Needs the
+  owner's OK to download Accel-Sim + NVBit (GitHub, a few GB built).
