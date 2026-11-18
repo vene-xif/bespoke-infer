@@ -65,9 +65,10 @@ What we know about the remaining gaps:
    - Done when: the pre-registered rule adopts a winner (or none beats the default), and sampled ms/token at 8k-256k
      is ≤ Strata's or the remaining difference is explained.
 
-2. **Prefill at 256k** — [plan](plans/ple-prefill-depth.md). g11: 256k −3.8 % (32k-128k at parity). The PLE reads
-   turned out hidden (~1.4 s over 32 passes). Levers: 16k passes past 128k once the OOM fix holds (8k passes stream
-   every non-resident expert twice per token), then the mixers' growth with depth (+0.8 s per 8k pass at 250k).
+2. **Prefill at 256k** — [plan](plans/ple-prefill-depth.md). g11: 256k −3.8 % (32k-128k at parity); PLE reads are
+   hidden. Five improvements, in order: (1) 16k+ passes at depth (expert streaming per token halved), (2) drop the
+   unused f16 staging copy, (3) don't re-stage KV cells already in VRAM, (4) measure, then stage only selected blocks,
+   (5) per-kernel traces of what makes the mixers grow with depth. Goal: 256k ≥ +10 % over Strata.
 
 3. **Prefill leftovers** (32k is now −1.3 %):
    - GDN prep kernel (~50 ms per pf32k): 22 % occupancy, three of eight warps run the serial triangular solve.
