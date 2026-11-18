@@ -54,6 +54,15 @@ with `cargo build --release -p vene-flashnext-cuda` (plain builds skip the CUDA 
       (per-round GPU busy vs idle, gaps between graphs); read Strata's verify.cpp window loop for cross-round overlap
       (draft beside commit, early next-window launch, side branches); port what we lack.
       Done when: untraced fixed-width windows within ±0.5 ms of Strata's (16.1 / 20.9 / 24.1 / 28.3 ms at T1..T4).
+- [ ] P1a **Head pick inside the verify graph** (Strata `Verifier::run`: the head argmaxes / samples in the window graph
+      and writes tokens to mapped memory; the host just reads them after the sync). Ours runs topk_rows after the graph
+      (two launches, a D2H copy, another sync: ~0.2 ms / round). Capture the greedy pick (bias-aware) and the sampled
+      path's top-32 candidates into the verify graph, written to mapped host memory.
+      Done when: the post-graph candidate step ≈ 0 in BESPOKE_HOST_TIME; token-exact on dbench.
+- [ ] P1b **Host work around the window down to Strata's ~0.2 ms / round** (ours ~0.4-0.5: flush / land / settle,
+      input staging, spec_buffers before the launch; candidates and cache_update_deferred after the sync). Move what
+      can run beside the GPU (cache_update_deferred during the next draft, as the late flush; staging before the
+      previous sync returns where safe). Done when: host-side time outside the GPU span ≤ 0.25 ms / round.
 - [ ] P2 **32k KV-streaming overflow.** Per 1024 tokens at 32k: 765 MB re-copied from RAM, 207 evictions, overflow 619
       (masked pages — a correctness issue too). Size the pool for prompt + generation or match Strata's ring sizing.
       Done when: overflow and evictions 0 at 32k; in-run A/B + KL pass.
