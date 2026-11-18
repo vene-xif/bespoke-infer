@@ -3121,3 +3121,11 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
 - HC3 step 1 (range check, BESPOKE_PF_HS_RANGE=1, debug): max |hs| after the inject over the 4 KL cases 22.9 (layer
   47), 0.2-0.6 in layers 0-1 — f16 is safe from overflow; a power-of-two prescale per layer keeps early layers out of
   f16's subnormals (plan hc3 updated).
+
+## L-208 · HC3 re-evaluated; stage A′ (norm applied in the GEMM's A load) measured and dropped
+- After HC2 the norm runs at its DRAM floor; stage B (no norm kernel) needs o · W'_s for 4 streams (as many FLOPs as the
+  down GEMM) and +52 MB in the upmix: net ≈ +30 µs per call by accounting — not built (plan hc3).
+- Stage A′ (bit-identical): hc_norm16_v without xn, hg7s with the A tile formed from the f32 residual (rs · (1 + w)
+  in registers, register-staged one step ahead). pfab byte-identical; two 4k prompts: norm 108.5 → 89.5 ms, HC GEMM
+  64.2 → 136.9 ms (each A element loaded and converted by all 3 n-tiles; the f32 tile loads stall the mainloop):
+  kernels 2,777 → 2,836 ms. Dropped; code removed. HC3 closed.
