@@ -2079,3 +2079,8 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
 - (2026-11-18 evening) Gate h2h after L-186..L-190: dec8k parity (10.98 vs 10.89), dec32k +7.4 %, pf32k −14 %.
   Re-tested and rejected again: MTP pin, Strata drafter, Strata MoE split, CPU cap 3, short first prefill pass.
   Ranked remaining list in WORKPLAN §P header.
+- (2026-11-18 late) Code read of both engines for every remaining gap → docs/plans/strata-diffs.md, in WORKPLAN §P as
+  SD0..SD8, in this order: SD0 re-baseline (Strata had run its IQ4_NL PLE table from the page cache: now its bf16
+  table on /mnt/barbara with --ple-io direct; copy of ple-bf16.gguf 102.4 GB to models/strata-ple/, wrapper configs
+  switched, backups *.bak-1118), SD1 CPU / PCIe miss split, SD2 drafts, SD3 prefill dense GEMMs, SD4 int8 KV window,
+  SD5 prefill MoE combine, SD6 HC / GDN norm fusions, SD7 first-pass n-gram gather, SD8 QSA block scores.
