@@ -2539,6 +2539,8 @@ impl<'a> Engine<'a> {
         self.flush_cache()?;
         if std::env::var("BESPOKE_NO_REUSE").as_deref() == Ok("1") {
             let ne = self.cfg.num_experts;
+            // the elastic pool comes back first (as at every prefill's start): snapshots hold the base cache only
+            self.elastic_shrink()?;
             match self.cache_snap.take() {
                 None => {
                     self.cache_snap = self.cache.snap(&mut self.resid_host, ne)?;
