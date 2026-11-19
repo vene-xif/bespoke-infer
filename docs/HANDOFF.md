@@ -107,93 +107,64 @@ different agent, Bespoke-Harness is out of scope, the web UI comes after the cor
 - **Cherry:** built by a different agent (own clone `/home/vene/sagework/Bespoke`); not this plan. If you ever touch
   it: cherry has only 31 GB RAM and the owner runs their own apps there — never start a second engine process.
 
-## 5. Where things stand (numbers, 2026-11-16, GGUF bundle `configs/shell-vene-gguf.toml`)
+## 5. Where things stand (2026-11-19, gate g14, LOG L-223)
 
-**Current state after Q1–Q3 + the S pass (2026-11-16, branch `wip/vene-plan`, WORKLOG "S · Current-state pass"):**
-
-| Point | Ours | Strata | Gap |
+| Point | Strata | Ours | Gap |
 |---|---|---|---|
-| dec8k ms/token (4–5 seeds) | 11.12 ± 0.17 | 10.33 ± 0.13 | +7.6 % |
-| dec32k ms/token | 12.42 ± 0.43 | 10.68 ± 0.13 | +16 % |
-| pf8k / pf32k tok/s | 2,366 / 2,401 | 2,506 / 2,744 | −6 / −12 % |
-| pf64k / pf128k tok/s (1 run) | 2,303 / 2,218 | 2,789 / 2,555 | −17 / −13 % |
-| dec64k / dec128k ms/token (2–3 runs, noisy) | ~12.3 / ~13.0 | ~11.3 / ~11.9 | ~+9 % |
-| 200k | prefill OOM (C1, partly fixed) | 2,418 tok/s, ~12.0 ms | — |
-| tokens per round (greedy, identical text) | 2.49 / 2.49 / 2.15 | 2.35 / 2.14 / 2.03 | ours better |
-| peak VRAM | ~24.2 GB | 23.4 GB | |
+| Prefill 8k / 32k / 128k / 256k tok/s | 2,006 / 2,547 / 2,428 / 2,246 | 2,675 / 2,973 / 2,797 / 2,607 | **+33 / +17 / +15 / +16 %** |
+| Decode sampled ms/token 8k / 32k / 128k / 256k | 10.71 / 10.40 / 11.46 / 12.49 | 10.50 / 10.77 / 12.74 / 12.40 | +2.0 / −3.4 / −10.1 / +0.8 % |
+| Decode greedy ms/token | 9.24 / 9.90 / 11.14 / 10.80 | 10.10 / 10.78 / 11.55 / 12.54 | −8.5 / −8.1 / −3.5 / −13.9 % |
 
-Decode gap = per-round cost (staging, experts, routing, dense; see WORKLOG S5); the drafter is better than Strata's.
-**2026-11-16 night:** decode work in progress — see WORKLOG "Decode gap map and next step": the expert GEMVs are ~2x
-slower per expert than Strata's (next: port its native_gu_swiglu / native_down_multi and compare); benchmark decode
-changes with `sim/dbench.sh` (deterministic greedy gpu-spec-eval, arms interleaved; served A/Bs are ±1 ms noisy).
-The older numbers below predate Q1–Q3 and the S pass.
+(Gap = how much faster ours is; negative = behind.)
+Prefill is done for now (owner). Decode is the open target: per-round / per-row verify cost (CPU-tier wait, PCIe
+staging, kernels) — the drafter itself is at parity or better.
 
-- Main model: unsloth UD-IQ3_XXS GGUF in our core (Phase G). Bundle: CPU tier cap 2 on 5 pinned workers (2,4,6,8,10),
-  MTP, KV q8 (stored; streamed, 32k cells resident), n-gram table pk12 (**lossless; on disk** — only a ≤500 MiB hot set
-  in memory, BESPOKE_NG_HOT_MIB, L-161).
-- **Matched vs Strata (same quant, seeds, points; sim/ds.sh + sim/sds.sh, sim/pfs.sh):** decode ~12.2 ms/token (~82 t/s)
-  vs Strata 10.65 (~94), **~13 % behind**; pf8k ~2,350-2,440 vs 2,520; pf32k ~2,480-2,560 vs 2,817; turn512 ~620-650
-  vs ~676 (Strata's turn512 prefills ~1,030 tokens, ours ~520 — not like for like). Not at parity on either.
-- Prefill KL (4 cases, sim/pfab.sh) 0.149291 (f16 KV path) / 0.151767 with the q8 store's int8 attention (L-154).
-  21-case decode KL (no CPU tier) 0.1334.
-- Served runs swing ±5 % (machine shared with the owner's desktop and other sessions; load average ~9 at times):
-  interleave A/Bs, ≥ 2-3 reps, discard the first run after a build.
+**Draft-policy calibration (2026-11-19, LOG L-224..L-229): finished, today's default stays.** Sampled drafts beat
+argmax drafts; content (code vs prose) matters far more than depth; top-32 vs full-softmax confidence is a wash; miss
+split cap 2 is best; DMA vs copy staging ±2 %. The replay's best policy (K 7, cut 0.96 / 0.98) raced at +0.2 % (CI ±2.8 %)
+— the replay under-priced wide windows (real windows cost 10-30 % more than fixed-width curves). Re-run log + race
+after per-row verify cost drops. Tooling: tools/calib_{inputs,run,replay,cost}.py, sim/calib.sh, sim/gate2.sh;
+deterministic same-text arms: BESPOKE_NO_REUSE=1 + request field `bespoke_ab_arm` (L-226/L-227).
 
 ## 6. What I'm doing right now, and why
 
-**Planning session with the owner (2026-11-16), paused for usage — nothing is being executed.** The owner rewrote the
-plan with me (`docs/WORKPLAN.md`, read it top to bottom) and **explicitly wants to keep discussing before execution
-starts** — open the next session by resuming the discussion, not by running Q1. Topics already settled and written down:
-scope (VENE engine only), execution order (Q1 tool-call grammar → S current-state pass → decode plan A → MTP parking
-B5 → rest of A / B / C → D after parity + 10 %), the concrete decode plan (A0 / A1 / A5 / A6), the concrete prefill
-plan (B1-B8, from a code comparison with Strata), the S pass (inputs, tooling, depth sweep 32k-200k, drafter on
-identical text, step maps, 200k OOM reproduction), and the post-parity track D (per-layer KV autoquant + KVarN, vision
-with two designs). Last open thread: the owner asked about Strata's image generation (answered: serve/images.py,
-sd-cli + Qwen-Image-2.1-Turbo, a side feature) and added the HyperQwen-style second vision design (D4). Then (same day, later session) the vision design was researched
-and written as WORKPLAN "D4 · Vision plan" (V0-V9): HyperQwen's tower offload read from source, all model / Strata /
-engine facts verified; one merged design (own streamed BF16 tower, encode in borrowed VRAM, nothing held between
-images). Still after parity + 10 %.
+**Owner (2026-11-19): implement `docs/plans/neon-improvements.md` (audit, ranked #1-#20), correctness bugs first.**
+Its numbers are unverified static estimates; residency-changing items are NOT byte-identical (expert residency
+decides CPU-tier vs GPU numerics, L-226) → KL gate + served A/B.
 
-Key facts from the session: L-136 already showed draft statistics are text-dependent and Q8_0 MTP weights changed
-nothing — prove a drafter gap on identical text (S4 / A1.1) before porting Strata's MTP; Strata parks its MTP experts
-during prefill ("prompt room"); Strata's prefill keeps routing on the GPU (ours syncs to the host 48× per pass);
-Strata re-reads its own reply on follow-up turns (we keep decode state — an advantage); Strata's vision encoder is an
-on-demand llama.cpp process with 2 GiB borrowed from its expert cache.
+- Done (main, commit after L-229): #20 YaRN fix in qsa_index2 / qsa_index2_r (identical with YaRN off, latent bug);
+  #6.1 trim pool before the prefill-end chunk restore (BESPOKE_PF_TRIM=0: old); #6.2 regrow the elastic pool after a
+  decode-time KV growth (BESPOKE_KV_REGROW=0: old). Measuring: served greedy A/B `sim/dabl.sh n6` (128k / 256k,
+  seeds 11 / 22; `cat sim/dabl/n6.out`).
+- A draft implementation of much of the audit sits on branch `neon/opts` (worktree `/home/vene/Projects/Bespoke-neon`,
+  4 commits on top of L-228 by another agent, unmeasured, no LOG entries): proof suite tools/neon_prove.cpp, CPU tier
+  overhaul (#3), VRAM + host (#6, #11), GGUF decode kernels (#1, #10 parts, #20 parts). Treat as drafts: port item by
+  item into main with a toggle, gate, measure — do not merge wholesale.
+- Known issue: a cold first 256k request right after short ones ran out of VRAM mid-prefill (elastic pool granted
+  after the KV growth, then a prefill pass's 320 MB buffer; sim/depth/calib-race1-oom). Progressive depths work.
 
 ## 7. Concrete next plans
 
-`docs/WORKPLAN.md` "Execution order" is the plan. Built and opt-in from this session (not defaults): BESPOKE_ADAPT
-(L-166), BESPOKE_SPEC_STRATA (L-167), BESPOKE_PCIE_FRAC (L-165). Known bug: CUDA OOM on the next prefill when the CPU
-cap > 2 (A4).
+1. Finish the correctness items (#6 A/B result → keep / revert; #6.3 is the opt-in strata policy only).
+2. Batch A of the audit (byte-identical decode wins: #11 host, #5 graph hygiene, #8 mtp_kv_rows, #1A/1C, #2), each
+   toggle + gate + measure; use neon/opts as reference code.
+3. Batch B (#3 CPU tier, then re-test miss share > cap 2; #7 GDN; #4 HC; ...), then re-run the draft calibration.
 
 ## 8. Open items for the owner (also in STATUS)
 
 - Out of scope (owner 2026-11-16): cherry (another agent builds it), Bespoke-Harness, quant choice; web UI later.
-- Other sessions: a forked session did the dense GEMM work (hg5 / hg7, L-162 / L-164); session [5a6994] does read-only
-  studies (docs/strata-study, docs/quant-study). A session on cherry (cherry-sage-vulkan) commits with a broad `git add`
-  (swept files into d0a343e, b964fe0) — stage only your own paths.
-- One unexplained CUDA OOM in a served decode run on 2026-11-15 ~23:5x (not reproduced; the serving VRAM margin is thin).
+- VENE now runs headless (2026-11-19); the strata user service auto-starts at boot — stop it before GPU runs.
+- `docs/WORKPLAN.md` has an uncommitted edit and `docs/plans/neon-improvements.md` is untracked (another session's) —
+  not staged by me.
 
 ## 9. Machine state right now
 
-- **VENE:** nothing of ours running; Strata inactive. The shared checkout /mnt/chonker/projects/bespoke is main (clean);
-  my worktree /mnt/chonker/projects/bespoke-ef42a0 (detached, own target/) is where I build — ds.sh / pfs.sh take
-  `R=<tree>`. Push refuses while the shared checkout is dirty (updateInstead); then push a side branch or
-  `git merge --ff-only` from the worktree commit inside the shared checkout. Untracked, not ours:
-  `bespoke-infer/configs/shell-vene-a8.toml`, `docs/bw1-p1.jsonl`. Never `pkill -f` / `pgrep -f` with a pattern from
-  your own command line, nor `pkill -x b6` (other sessions' benches).
-- Data: `/mnt/barbara/bespoke/ngstat/` = hot-set training texts + hot-ids.u32. Cleanup 2026-11-18: experiment outputs
-  (sim dumps, cpu-tier packs, prof captures, chonker runs / prof / scratch outputs), the Q8 / pk12 / duplicate bf16 n-gram
-  tables and the EXL3 5.05 bpw quant deleted; sim/ keeps only the harness scripts, its .cu tests, cpubench/ and the
-  three inputs (depth-inputs.json, deep-cases.json, deep200k.txt).
-- Scripts (`/mnt/barbara/bespoke/sim/`): pfs.sh (served prefill points), ds.sh (served decode, SEED=), sds.sh (Strata,
-  same protocol; CFG= wrapper config), pfab.sh (4-case prefill KL A/B + byte compare), fng.sh + fresh.py (fresh-prompt
-  prefill, table evicted), ngcold.sh, g1kl.sh / g1kl2.sh (21-case KL), tasksab.sh / capab.sh / splitab.sh (the L-163 /
-  L-165 A/Bs), catprof.py / catpf.py (also in bespoke-infer/tools). EXTRA="K=V" replaces bundle keys. Engine stats:
-  BESPOKE_STAGE_STATS (hits / misses / staged per round), BESPOKE_CPU_STATS + BESPOKE_POOL_STATS (CPU tier per post and
-  per participant), BESPOKE_CPU_PHASES. CPU bench: `target/release/cpu_gguf_bench`.
-- nsys configs: `/mnt/barbara/bespoke/prof/gguf-nsys.toml` (graph), `gguf-nsys-node.toml` (node). Strata configs in
-  `/mnt/barbara/bespoke/parity/wrap/` (strata-ud3xxs.json; strata-dtime-ud3xxs.json = decode timing + verify profile).
-- **cherry:** nothing of ours running. /tmp is a 16 GB tmpfs. Docs worktree: /home/vene/Projects/Bespoke-wt.
+- **VENE:** build/bench worktree `/mnt/barbara/bespoke/wt-plan` (branch wip/vene-plan): push main from cherry, then
+  `git -c user.email=kszmit24@gmail.com merge main` there; build `cargo build --release -p vene-flashnext-cuda -p
+  bespoke-shell` under `flock /mnt/barbara/bespoke/gpu.lock` (`source ~/.cargo/env` first). Served A/Bs:
+  `sim/dabl.sh TAG "arm:VAR=v,..."` (POINTS, SEEDS, MODE), results `sim/abres.py`; calibration `sim/calib.sh`;
+  Strata head-to-head `sim/gate.sh` / `sim/gate2.sh` (candidate config). Never `pgrep -f`/`pkill -f` with a pattern
+  from your own command line (killed my ssh twice on 2026-11-19).
+- **cherry:** nothing of ours running. Worktrees: /home/vene/Projects/Bespoke-neon (neon/opts), Bespoke-wt (docs).
 
-_Last updated: 2026-11-16 late (planning session with the owner, paused; L-160..L-167)._
+_Last updated: 2026-11-19 evening (calibration closed L-229; neon correctness items in progress)._
