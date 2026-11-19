@@ -1374,7 +1374,7 @@ impl<'a> Engine<'a> {
         self.stage_stats_report(", before a prefill");
         ensure!(!tokens.is_empty() && tokens.len() == ngram_ids.len(), "prefill: bad input");
         ensure!(self.pos + tokens.len() <= self.max_ctx, "context full");
-        self.ensure_kv(self.pos + tokens.len())?;
+        self.ensure_kv_inner(self.pos + tokens.len(), false)?;
         if std::env::var("BESPOKE_PF_TIME").is_ok() {
             eprintln!("[prefill {}] stage report + ensure_kv {:.1} ms", tokens.len(), tq.elapsed().as_secs_f64() * 1e3);
         }
@@ -2518,8 +2518,9 @@ impl<'a> Engine<'a> {
         // activation per row; L-214)
         let moe_rows = |r: usize| r.min(t * c.num_experts_per_tok);
         let moe_extra = (moe_rows(pf_group_rows()).saturating_sub(moe_rows(8192))) * (c.hidden_size * 4 + c.moe_intermediate_size * 2);
+        let ng_bytes = if ng_all.is_none() && !c.ple_layer_ids.is_empty() { n_ng * c.ple_embed_dim * 4 } else { 0 };
         let reserve: usize = std::env::var("BESPOKE_PF_POOL_RESERVE_MIB").ok().and_then(|v| v.parse::<usize>().ok()).map(|m| m << 20)
-            .unwrap_or((320 << 20) + t * 64 * 1024 + kv_stage + if qsa_pre { 0 } else { qsa_scores } + pf_w16_budget() + moe_extra);
+            .unwrap_or((320 << 20) + t * 64 * 1024 + kv_stage + if qsa_pre { 0 } else { qsa_scores } + pf_w16_budget() + moe_extra + ng_bytes);
         // The pool is a plain synchronous allocation outside the stream-ordered memory pool (cuda LOG L-057): from the
         // stream-ordered pool, right after the elastic slots' stream-ordered free, part of it was not mapped when the
         // copy stream's pool copies reached it (Xid 31, copy-engine PDE fault). Both streams are drained and the
@@ -2532,7 +2533,18 @@ impl<'a> Engine<'a> {
             s.synchronize()?;
             self.copy.synchronize()?;
             trim_mem_pool();
-            let (free, _) = cudarc::driver::result::mem_get_info()?;
+            let (mut free, _) = cudarc::driver::result::mem_get_info()?;
+            if free < reserve && std::env::var("BESPOKE_PF_BORROW").as_deref() != Ok("0") {
+                let floor = self.cache.n_base * std::env::var("BESPOKE_PF_BORROW_FLOOR_PCT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(50) / 100;
+                let got = self.cache.release_chunks(self.gpu, reserve - free, floor, &mut self.resid_host, ne)?;
+                if got > 0 {
+                    s.memcpy_htod(&self.cache.stage_addrs(), &mut self.stage_tab_dev)?;
+                    if let Some(d) = self.dma.as_ref() { d.set_addrs(&self.cache.stage_addrs()); }
+                    s.memcpy_htod(&self.resid_host, &mut self.resid_dev)?;
+                    max_missing = (0..nl).map(|l| (0..ne).filter(|&e| self.resid_host[l * ne + e] < 0).count()).max().unwrap_or(0);
+                    free = cudarc::driver::result::mem_get_info()?.0;
+                }
+            }
             (free.saturating_sub(reserve) / self.cache.slot_bytes).min(max_missing)
         } else {
             0
@@ -2663,6 +2675,12 @@ impl<'a> Engine<'a> {
                 drop(hc_rows);
                 i += n;
             }
+            // The previous layer's MoE output was consumed by every micro-batch's first inject above: drop it before
+            // this layer's MoE allocates its chunk buffers (~160 MiB saved at peak on 16k passes).
+            drop(pend.take());
+            if ng_all.is_some() && c.ple_layer_ids.iter().all(|&id| id <= l + 1) {
+                ng_all = None;
+            }
             if tm {
                 s.synchronize()?;
                 t_mix += tl.elapsed().as_secs_f64();
@@ -2681,7 +2699,7 @@ impl<'a> Engine<'a> {
                 pend = Some(out);
             } else {
                 self.inject_rows(&mut hs, &out, &inj_all, t)?;
-                pend = None;
+                drop(pend.take());
             }
             if tm {
                 s.synchronize()?;
@@ -3475,6 +3493,7 @@ impl<'a> Engine<'a> {
         let mut wts = tmp::<f32>(&s, t * nr)?;
         let (n, k) = (c.num_experts as i32, nr as i32);
         Self::route_launch(&pk, &s, &logits, n, k, t, &mut idx, &mut wts)?;
+        drop(logits);
         // BESPOKE_PF_SHARED_EARLY=1 (N.3f): the shared expert (independent of the routing) is launched before the
         // routing's host round trip, so the GPU computes it while the host plans the chunks; added at the end as before.
         let early = std::env::var("BESPOKE_PF_SHARED_EARLY").as_deref() == Ok("1");
@@ -3923,6 +3942,7 @@ impl Engine<'_> {
         let mut wts = tmp::<f32>(&s, t * nr)?;
         let (n, k) = (ne as i32, nr as i32);
         Self::route_launch(&pk, &s, &logits, n, k, t, &mut idx, &mut wts)?;
+        drop(logits);
         // The shared expert (independent of the routing) is queued before the routing's host round trip, so the GPU
         // computes it while the host plans the chunks (cuda L-158: ~1.5 ms of idle GPU per layer at 16k rows); still
         // added last. BESPOKE_PF_SHARED_EARLY=1: early (default: at the end).

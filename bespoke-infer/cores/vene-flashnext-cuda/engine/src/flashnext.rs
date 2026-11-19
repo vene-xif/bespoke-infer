@@ -2461,6 +2461,10 @@ impl<'a> Engine<'a> {
     /// Grow the attention KV / indexer-key buffers to hold `need` positions (doubling, capped at max_ctx): elastic
     /// expert slots are released first, contents copied, captured graphs dropped (they hold the old pointers).
     pub fn ensure_kv(&mut self, need: usize) -> Result<()> {
+        self.ensure_kv_inner(need, true)
+    }
+
+    pub(crate) fn ensure_kv_inner(&mut self, need: usize, allow_regrow: bool) -> Result<()> {
         // KV streaming: the host copy is page-locked on demand (a verify window's margin included).
         for st in &mut self.layers {
             if let Some(kv) = st.kvs.as_mut() {
@@ -2478,9 +2482,9 @@ impl<'a> Engine<'a> {
         // expert slots shrunk for the rest of the request. The growing buffers are the indexer keys (KV streams).
         let room: usize = std::env::var("BESPOKE_KV_HEADROOM").ok().and_then(|v| v.parse().ok()).unwrap_or(2048);
         let new_cap = (need + room).max(self.kv_cap * 2).min(self.max_ctx).div_ceil(ratio) * ratio;
-        // a decode-time growth (the elastic pool is out; prefill returns it first) lends it again afterwards (neon #6.2:
-        // the rest of the reply ran without it). BESPOKE_KV_REGROW=0: not regrown.
-        let regrow = self.cache.elastic.is_some() && std::env::var("BESPOKE_KV_REGROW").as_deref() != Ok("0");
+        // a decode-time growth (the elastic pool is out; prefill passes allow_regrow = false) lends it again afterwards
+        // (neon #6.2: the rest of the reply ran without it). BESPOKE_KV_REGROW=0: not regrown.
+        let regrow = allow_regrow && self.cache.elastic.is_some() && std::env::var("BESPOKE_KV_REGROW").as_deref() != Ok("0");
         self.elastic_shrink()?;
         let s = self.gpu.stream.clone();
         let (old, kvp, ihd) = (self.kv_cap, c.num_key_value_heads * c.head_dim, c.indexer_head_dim);
