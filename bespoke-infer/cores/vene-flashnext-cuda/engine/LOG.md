@@ -3428,3 +3428,17 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
   drops (neon-improvements.md decode items) — re-run log + race, with window costs taken from real-policy runs.
 - Also fixed on the way: decode-step graphs per arm (L-228); found: a cold first 256k request after short ones ran out
   of VRAM mid-prefill (elastic pool granted after the KV growth) — see neon item #6.
+
+## L-230 · Neon audit correctness items: YaRN block keys, pool trim before chunk restore, elastic regrow
+- docs/plans/neon-improvements.md #20: qsa_index2 / qsa_index2_r rotated the pooled block key with raw sin / cos
+  (the query and qsa_index use rope_sc) — wrong block keys under YaRN (BESPOKE_ROPE_SCALING=yarn, contexts past 262k).
+  Now rope_sc; identical with scaling off (rope_sc then is exactly (float) sin / cos), so the bundle is unchanged.
+- #6.1: the prefill-end chunk restore measured free VRAM before the pass's freed buffers left the stream-ordered pool,
+  so released sized chunks stayed out and elastic_grow (which trims) lent the room as uniform slots; the pool is now
+  trimmed first (BESPOKE_PF_TRIM=0: old order). #6.2: a decode-time KV growth shrank the elastic pool and never lent it
+  again for the rest of the reply; regrown now (BESPOKE_KV_REGROW=0: old).
+- Not byte-identical by nature (they change residency, hence the CPU-tier / GPU split's numerics, L-226).
+  Served greedy A/B (sim/dabl.sh n6, seeds 11 / 22, same text in both arms) new vs old: 128k −2.3 / −0.3 %, 256k
+  −0.8 / +0.8 % — neutral within noise; the runs' KV growths happened in prefill (decode-time growth not exercised).
+  Kept on (bug fixes, no measured cost).
+- #6.3 (n_stage 320 under BESPOKE_CACHE_POLICY=strata) is the opt-in policy only: not changed.
