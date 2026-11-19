@@ -3074,6 +3074,18 @@ impl<'a> Engine<'a> {
         let reserve = std::env::var("BESPOKE_ELASTIC_RESERVE_MIB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(512) << 20;
         let n = free.saturating_sub(reserve) / self.cache.slot_bytes;
         self.cache.grow(self.gpu, n)?;
+        if std::env::var("BESPOKE_NO_REUSE").as_deref() == Ok("1") {
+            // decode's starting state, for same-text A/B checks: residency fingerprint and the lent pool's size
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            self.resid_host.iter().map(|&r| r >= 0).collect::<Vec<bool>>().hash(&mut h);
+            let mut sc: Vec<((usize, usize), u64)> = self.cache.map.iter().map(|(&k, &(_, v))| (k, v.to_bits())).collect();
+            sc.sort();
+            let mut h2 = std::collections::hash_map::DefaultHasher::new();
+            sc.hash(&mut h2);
+            eprintln!("[noreuse] decode start: pos {}, {} residents (set {:016x}, scores {:016x}), elastic {} slots, {} MiB free",
+                      self.pos, self.cache.map.len(), h.finish(), h2.finish(), n, free >> 20);
+        }
         Ok(())
     }
 
