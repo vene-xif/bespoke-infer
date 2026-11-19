@@ -8028,9 +8028,11 @@ impl<'a> Engine<'a> {
         // main stream after the resident experts, the shared expert on its own stream joined before the combine
         // (BESPOKE_MOE_SERIAL=1: in line, as Strata's STRATA_VERIFY_PROFILE runs it, for stage-by-stage comparison)
         let pn: i32 = crate::gg_cpu::pcie_num().unwrap_or(-1);
+        // the planners' split: the pipeline's, or BESPOKE_PCIE_SPLIT on our pipeline (cuda L-221)
+        let psplit: i32 = crate::gg_cpu::split_num().unwrap_or(-1);
         let (abp, pnb): (u64, i32) = match (crate::gg_cpu::pcie_num_b(), self.gg_cpu.as_ref()) {
             (Some(b), Some(g)) => (g.ab_dev, b),
-            _ => (0, pn),
+            _ => (0, psplit),
         };
         // SD1: the pipe follows the arm's planner (captured per arm: verify / draft graphs are keyed by the arm)
         let strata = if abp != 0 && bespoke_cpu::ab_arm() == 1 { pnb >= 0 } else { pn >= 0 };
@@ -8060,7 +8062,7 @@ impl<'a> Engine<'a> {
                 .arg(&xp).arg(&hi2).arg(&li).arg(&self.resid_dev).arg(&host).arg(&seq)
                 .arg(&self.cache.slot_tab).arg(&self.stage_tab_dev).arg(&mut self.stage_ctr).arg(&nst).arg(&store).arg(range).arg(&nexp)
                 .arg(&mut ue).arg(&mut uq).arg(&mut un).arg(&mut addr).arg(&mut rec_u).arg(&mut rec)
-                .arg(&cpu_cap).arg(&pn).arg(&abp).arg(&pnb).arg(&last_rec);
+                .arg(&cpu_cap).arg(&psplit).arg(&abp).arg(&pnb).arg(&last_rec);
             unsafe { b.launch(grid(1, 256, 0))? };
         } else {
             let idx = self.route_all.slice(base..base + nq);
@@ -8069,7 +8071,7 @@ impl<'a> Engine<'a> {
             let mut b = s.launch_builder(&k.gq_uplan);
             b.arg(&idx).arg(&nqi).arg(&self.resid_dev).arg(&self.cache.slot_tab).arg(&self.stage_tab_dev).arg(&mut self.stage_ctr)
                 .arg(&nst).arg(&store).arg(range).arg(&li).arg(&nexp).arg(&mut ue).arg(&mut uq).arg(&mut un).arg(&mut addr)
-                .arg(&mut rec_u).arg(&mut rec).arg(&cpu_cap).arg(&pn).arg(&abp).arg(&pnb);
+                .arg(&mut rec_u).arg(&mut rec).arg(&cpu_cap).arg(&psplit).arg(&abp).arg(&pnb);
             unsafe { b.launch(grid(1, 128, 0))? };
         }
         self.mts("R plan")?;

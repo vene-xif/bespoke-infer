@@ -491,12 +491,15 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
                 backend.accept(keep)?;
                 dt.add_tail((ta0 - tv1).as_secs_f64(), ta0.elapsed().as_secs_f64(), keep, ts.elapsed().as_secs_f64());
                 if let (Ok(path), false) = (std::env::var("BESPOKE_SPEC_CALIB"), gate_ps.is_empty()) {
-                    // One line per draft: gate probability, draft index, accepted (1 / 0), rows verified, round ms.
+                    // One line per draft: gate probability, draft index, accepted (1 / 0), rows verified, round ms, context
+                    // position at the round's start, draft ms, verify ms (draft-policy-calibration.md: the replay's input).
                     use std::io::Write;
                     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
                         let ms = ts.elapsed().as_secs_f64() * 1e3;
+                        let at = plen + generated.len() as u64 - (keep as u64 - 1);
+                        let (dms, vms) = ((tv0 - ts).as_secs_f64() * 1e3, (tv1 - tv0).as_secs_f64() * 1e3);
                         for (j, p) in gate_ps.iter().enumerate() {
-                            let _ = writeln!(f, "{p:.5} {j} {} {} {ms:.2}", (j + 1 < keep) as u8, rows.len());
+                            let _ = writeln!(f, "{p:.5} {j} {} {} {ms:.2} {at} {dms:.3} {vms:.3}", (j + 1 < keep) as u8, rows.len());
                         }
                     }
                 }

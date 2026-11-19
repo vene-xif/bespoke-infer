@@ -3304,3 +3304,15 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
   11.42 / 12.77; n-gram warm-ahead off 11.23 / 12.52. The pipe is out of the bundle again; 0.85 and the warm-ahead stay.
 - Lesson: an in-run A/B of a path switch (BESPOKE_PCIE_FRAC_B) also changes arm 0 (the A/B planner path); check a
   path change in production configs (served, several seeds) before adopting.
+
+## L-221 · Decode probes after L-220: 4 drafts, greedy cut 0.85, Strata's split on our pipeline — none adopted
+- Served A/B, production configs, seeds 11 / 22 / 33, means (ms/token):
+  - sampled, 4 drafts (BESPOKE_SPEC_K=4) vs 3: dec8k 10.37 vs 10.20, dec32k 10.87 vs 10.70, dec128k 12.11 vs 12.27.
+  - greedy, cut 0.85 vs 0.7 (main.rs draft()): 10.07 / 11.09 / 12.72 vs 9.84 / 10.80 / 11.52 — worse; greedy stays 0.7.
+    Greedy runs vary little across seeds (9.83 / 9.86 / 9.84 at 8k): the low-noise vehicle for path changes.
+- BESPOKE_PCIE_SPLIT=f (new, opt-in): Strata's miss split in both planners on our own pipeline (split_num; the pipeline
+  choice stays BESPOKE_MOE_PIPE). Greedy seed 11 (run stopped there for the owner): 9.68 / 10.33 / 12.33 vs current
+  9.74 / 9.97 / 11.98 — no gain at 32k / 128k. Strata's pipe with a smaller CPU share (BESPOKE_PCIE_FRAC=0.55): not run.
+- Calibration (draft-policy-calibration.md): the BESPOKE_SPEC_CALIB log now carries the context position and draft /
+  verify ms per round; tools/spec_calib.py replays stop policies (per-position thresholds, propose-last, max drafts) on
+  max-length windows (BESPOKE_SPEC_T_CYCLE=8, BESPOKE_SPEC_K=7) against a per-depth cost model. Logging runs not done yet.
