@@ -255,7 +255,8 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
         // with probability min(1, p/q), a rejection resampled from max(0, p - q): the output distribution is exactly
         // the sampler's (BESPOKE_SPEC_SAMPLE=0: exact-match acceptance of greedy drafts instead).
         let spec_sample = job.params.temperature > 0.0 && std::env::var("BESPOKE_SPEC_SAMPLE").as_deref() != Ok("0");
-        let spec_pmin0: f32 = std::env::var("BESPOKE_SPEC_PMIN").ok().and_then(|v| v.parse().ok()).unwrap_or(0.7);
+        // default 0.85 (cuda L-217: in-run A/B against 0.7 at 8k-256k, 15 of 18 arm pairs faster, −3..−5 % ms/token)
+        let spec_pmin0: f32 = std::env::var("BESPOKE_SPEC_PMIN").ok().and_then(|v| v.parse().ok()).unwrap_or(0.85);
         // BESPOKE_SPEC_PMIN_DEEP=p (cuda L-202): the cut from BESPOKE_SPEC_PMIN_DEPTH (16,384) tokens of context on — a
         // looser cut paid at 32k (0.6: dec32k −2.4 %) and cost at 8k (+3.7 %). Unset: one cut.
         let spec_pmin_deep: Option<f32> = std::env::var("BESPOKE_SPEC_PMIN_DEEP").ok().and_then(|v| v.parse().ok());

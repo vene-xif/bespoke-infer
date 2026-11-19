@@ -3262,3 +3262,17 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
   (noisy). BESPOKE_HOST_TIME: n-gram rows after the launch ~0.4-0.55 ms per verify (the last row's cold reads).
 - Ops: depth.sh left an engine under nsys-launcher running after an nsys start failure (dec128k capture): it held
   gpu.lock; stopped by PID. Check `fuser -v gpu.lock` after profiled runs.
+
+## L-217 · Decode: draft confidence cut 0.7 → 0.85 (in-run A/B at 8k-256k)
+- dec128k nsys (d128-*, catprof2, per round): Strata 25.2 ms, 1.31 drafts, accept 75 %; ours 30.9 ms, 1.97 drafts,
+  accept 65 %. Per verified row ours is not dearer (10.4 vs 10.9 ms; attention 1.09 vs 1.06, staging 1.56 vs 1.43, dense
+  2.72 vs 2.96; CPU wait 1.60 vs 0.77): we verify ~30 % more rows per round for fewer tokens per row (0.76 vs 0.86).
+- Served single runs cannot rank draft settings (same seed, different text: dec128k 13.54 vs 11.55 ms/token between
+  seeds of one arm). In-run A/B (BESPOKE_AB=4, arms alternating every 4 windows in one request; new BESPOKE_AB_PMIN =
+  arm 1's cut, feature gdraft = arm 1 argmax drafts; summary needs BESPOKE_DEC_TIMING=1; sim/dabl.sh + sim/abres.py),
+  arm 1 vs arm 0 (0.7), ms/token:
+  - 128k: 0.8 −7.9 / −0.7 %; 0.85 −6.9 / −7.7 %; 0.9 −2.3 / +2.5 %; 0.6 +2.0 / +8.5 %; argmax drafts +2.8 / −1.0 %;
+    Strata's rule +10.1 / −2.7 %.
+  - 8k / 32k: 0.8 +2.8, +0.6 / +0.2, −3.6 %; 0.85 −7.8, −5.1 / −4.6, +5.5 %.
+  - Confirmation (seeds 33 / 44, 8k / 32k / 128k / 256k): 0.85 −4.0, −2.1 / −5.3, −5.7 / +2.3, −4.6 / −5.7, −4.6 %.
+- Default BESPOKE_SPEC_PMIN 0.85 (exact: only the window length changes). L-202's served A/B of 0.7 / 0.8 measured text.
