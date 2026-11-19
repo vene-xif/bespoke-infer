@@ -19,25 +19,24 @@ its LOG entry) when it is finished, and write a WORKLOG entry after every step.
 
 ## 2. Where we stand
 
-Gate g11 (2026-11-18, `sim/gate.sh`, head-to-head, interleaved, seeds 11 / 22 × 2, means; LOG L-209):
+Gate g12 (2026-11-19, `sim/gate.sh`, head-to-head, interleaved, seeds 11 / 22 × 2, means; LOG L-215):
 
 | Point | Strata | Ours | Gap |
 |---|---|---|---|
-| Prefill 8k | 2,012 tok/s | 2,327 | **+16 %** (ahead) |
-| Prefill 32k | 2,561 | 2,529 | −1.3 % |
-| Prefill 128k | 2,437 | 2,456 | +0.8 % (ahead); after L-211 ~2,570 (3 runs) |
-| Prefill 256k | 2,249 | 2,164 | −3.8 %; after L-211 2,379 (3 runs, +6 %) |
-| Decode 8k, sampled | 10.96 ms/token | 10.98 | parity |
-| Decode 32k, sampled | 10.75 | 11.43 | +6 % |
-| Decode 128k, sampled | 11.34 | 12.48 | +10 % |
-| Decode 256k, sampled | 12.01 | 12.62 | +5 % |
-| Decode, greedy (8k / 32k / 128k / 256k) | 9.34 / 9.98 / 11.42 / 11.53 | 10.77 / 10.72 / 11.91 / 12.50 | the texts differ |
+| Prefill 8k | 2,005 tok/s | 2,670 | **+33 %** (ahead) |
+| Prefill 32k | 2,596 | 2,976 | **+15 %** |
+| Prefill 128k | 2,529 | 2,861 | **+13 %** |
+| Prefill 256k | 2,313 | 2,678 | **+16 %** |
+| Decode 8k, sampled | 10.56 ms/token | 10.84 | +2.7 % (behind) |
+| Decode 32k, sampled | 10.30 | 10.96 | +6.4 % |
+| Decode 128k, sampled | 10.93 | 12.16 | +11.3 % |
+| Decode 256k, sampled | 12.08 | 12.60 | +4.3 % |
+| Decode, greedy (8k / 32k / 128k / 256k) | 9.18 / 10.08 / 10.72 / 11.57 | 10.59 / 11.12 / 11.89 / 12.48 | +8..15 % |
 
 What we know about the remaining gaps:
-- **Decode:** at equal verify-window width our windows cost what Strata's do (L-202, 8k). The difference is tokens per
-  window: in sampled mode we draft more (2.2 drafts per round) and accept less (63 %). The gap grows with depth — not
-  yet broken down at 128k / 256k. Greedy texts differ between the engines (both drafters accept the same on identical
-  text, L-179).
+- **Decode:** g12 sampled: we emit more tokens per round than Strata (2.2-2.7 vs 1.9-2.4) but our rounds cost more
+  (8k ~26.5 vs ~22.2 ms, 128k ~28.8 vs ~21.4): per-round cost, growing with depth. L-202's "windows at parity" was 8k
+  greedy at fixed widths. Next: per-category traces of both engines' decode rounds (8k, 128k).
 - **Prefill:** ahead at 8k, parity at 32k, ~+6 % at 128k / 256k after L-211. Kernel time at pf32k is level with
   Strata's (10.28 vs 10.37 s). The MoE is compute-bound (L-211): its expert GEMM runs at ~40 % of the unlocked
   tensor-core peak — the largest lever left at every depth. Attention is at parity (950 vs 938 ms at pf32k).

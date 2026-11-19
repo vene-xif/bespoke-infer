@@ -3238,3 +3238,12 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
 - Served VRAM-log runs (sim/vcheck.sh, 128k + 256k): 32,768 rows pf128k 3,111, pf256k 2,769, min free at pass end
   791 MiB, 0 retries, warm-up ok; 16,384 rows 2,709 / 2,704. (Before L-212..L-214: ~2,570 / 2,379; Strata g11 2,437 /
   2,249.) BESPOKE_PF_GROUP_ROWS (default 32,768; was 8,192).
+
+## L-215 · Gate g12 (after L-212..L-214): prefill +13..+33 % at every depth; decode behind (per-round cost)
+- sim/gate.sh g12 "sampled greedy" 2, POINTS 8k,32k,128k,256k, interleaved, means (Strata vs ours):
+  prefill 8k 2,005 vs 2,670 (+33 %), 32k 2,596 vs 2,976 (+15 %), 128k 2,529 vs 2,861 (+13 %), 256k 2,313 vs 2,678 (+16 %);
+  sampled decode ms/token 8k 10.56 vs 10.84 (+2.7 %), 32k 10.30 vs 10.96 (+6.4 %), 128k 10.93 vs 12.16 (+11.3 %), 256k
+  12.08 vs 12.60 (+4.3 %); greedy 9.18 / 10.08 / 10.72 / 11.57 vs 10.59 / 11.12 / 11.89 / 12.48.
+- Sampled tokens per round: ours 2.24-2.67, Strata 1.90-2.36 — we accept more per round; our rounds cost more (8k
+  ~26.5 vs ~22.2 ms, 128k ~28.8 vs ~21.4). The decode gap is per-round cost, not the draft policy. Next: nsys traces of
+  served decode rounds of both engines at 8k / 128k, per category (sim/catprof2.py).
