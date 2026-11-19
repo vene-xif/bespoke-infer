@@ -7728,13 +7728,17 @@ impl<'a> Engine<'a> {
         let s = &s_own;
         let k = self.gg_k.as_ref().unwrap();
         let (rb, ki, ni, ys, ti) = (t.row_bytes as i64, t.k as i32, t.n as i32, t.n as i64, rows as i32);
-        let v2 = std::env::var("BESPOKE_GQ_GEMV2").as_deref() != Ok("0");
-        let lanes = if t.k >= 4096 { 32 } else if rows >= 3 && t.n >= 4096 { 16 } else { 0 };
+        static V2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static R2_FORCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let v2 = *V2.get_or_init(|| std::env::var("BESPOKE_GQ_GEMV2").as_deref() != Ok("0"));
+        let lanes = if t.k >= 4096 { 32 } else if (rows >= 3 && t.n >= 4096) || (rows <= 2 && t.k >= 2048) { 16 } else { 0 };
         if v2 && lanes > 0 && t.k % 32 == 0 {
             // R = 1 (twice the blocks, same arithmetic; cuda L-150) except 16 lanes at >= 5 rows on <= 10,240 outputs, where
             // R = 2's halved x traffic still wins. BESPOKE_GQ_GEMV2_R=2: always R = 2.
-            let r1 = std::env::var("BESPOKE_GQ_GEMV2_R").as_deref() != Ok("2") && !(lanes == 16 && rows >= 5 && t.n <= 10240);
-            if let Some(f2) = k.gq2.get(&(t.ty, if r1 { lanes + 100 } else { lanes })) {
+            let r2_force = *R2_FORCE.get_or_init(|| std::env::var("BESPOKE_GQ_GEMV2_R").as_deref() == Ok("2"));
+            let r1 = !r2_force && !(lanes == 16 && rows >= 5 && t.n <= 10240);
+            let nt = if rows <= 1 { 1 } else if rows <= 2 { 2 } else if rows <= 4 { 4 } else { 8 };
+            if let Some(f2) = k.gq2.get(&(t.ty, if r1 { lanes + 100 } else { lanes }, nt)) {
                 let per = 256 / lanes * if r1 { 1 } else { 2 };
                 let mut b = s.launch_builder(f2);
                 b.arg(&t.data).arg(&rb).arg(&ki).arg(&ni).arg(xq).arg(xd).arg(y).arg(&ys).arg(&ti);
@@ -8045,7 +8049,7 @@ impl<'a> Engine<'a> {
             let k = self.gg_k.as_ref().unwrap();
             let mut b = s.launch_builder(&k.combine_rows);
             b.arg(&yd).arg(&wts).arg(&sg).arg(&d1).arg(&nri).arg(&hi).arg(&ti).arg(&mut out);
-            unsafe { b.launch(cfg1(t * h, 256))? };
+            unsafe { b.launch(cudarc::driver::LaunchConfig { grid_dim: ((h / 4).div_ceil(256) as u32, t as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })? };
         }
         self.mark("moe")?;
         Ok(out)
@@ -8571,7 +8575,7 @@ impl<'a> Engine<'a> {
             let k = self.gg_k.as_ref().unwrap();
             let mut b = s.launch_builder(&k.combine_rows);
             b.arg(&yd).arg(&wts).arg(&sg).arg(&d1).arg(&nri).arg(&hi).arg(&ti).arg(&mut out);
-            unsafe { b.launch(cfg1(t * h, 256))? };
+            unsafe { b.launch(cudarc::driver::LaunchConfig { grid_dim: ((h / 4).div_ceil(256) as u32, t as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })? };
         }
         lts_mark(&mut self.layer_ts, &self.k, &self.stage_ctr, &s, l, 7)?;
         if fork {

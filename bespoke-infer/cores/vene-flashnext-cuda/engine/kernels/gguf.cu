@@ -29,9 +29,15 @@ template <int T> __device__ __forceinline__ void deq8(const unsigned char* __res
 
 template <> __device__ __forceinline__ void deq8<GT_BF16>(const unsigned char* __restrict__ row, int i, float* v)
 {
-    const unsigned short* p = (const unsigned short*) row + i;
-#pragma unroll
-    for (int j = 0; j < 8; ++j) v[j] = __uint_as_float((unsigned) p[j] << 16);
+    const uint4 q = *(const uint4*) ((const unsigned short*) row + i);
+    v[0] = __uint_as_float((q.x & 0xffffu) << 16);
+    v[1] = __uint_as_float(q.x & 0xffff0000u);
+    v[2] = __uint_as_float((q.y & 0xffffu) << 16);
+    v[3] = __uint_as_float(q.y & 0xffff0000u);
+    v[4] = __uint_as_float((q.z & 0xffffu) << 16);
+    v[5] = __uint_as_float(q.z & 0xffff0000u);
+    v[6] = __uint_as_float((q.w & 0xffffu) << 16);
+    v[7] = __uint_as_float(q.w & 0xffff0000u);
 }
 
 template <> __device__ __forceinline__ void deq8<GT_Q8_0>(const unsigned char* __restrict__ row, int i, float* v)
@@ -157,7 +163,7 @@ template <> __device__ __forceinline__ void deq8<GT_IQ3_XXS>(const unsigned char
     const unsigned char* a = b + 2 + 64 + 4 * ib32;
     const unsigned aux = a[0] | (a[1] << 8) | (a[2] << 16) | ((unsigned) a[3] << 24);
     const float db = d * (0.5f + (float) (aux >> 28)) * 0.5f;
-    const unsigned char sg = G_KSIGNS_IQ2XS[(aux >> (7 * l)) & 127];
+    const unsigned char sg = (unsigned char) ((((aux >> (7 * l)) & 127u) | ((unsigned) (__popc((aux >> (7 * l)) & 127u) & 1) << 7)));
     const unsigned g1 = G_IQ3XXS_GRID[b[2 + 8 * ib32 + 2 * l]], g2 = G_IQ3XXS_GRID[b[2 + 8 * ib32 + 2 * l + 1]];
 #pragma unroll
     for (int j = 0; j < 4; ++j)
@@ -351,15 +357,30 @@ extern "C" __global__ void gg_swiglu(const float* __restrict__ g, const float* _
 }
 
 // Multi-row MoE combine: out[r][i] = Σ_k w[r nr + k] · yd[r nr + k][i] + σ(sg[r]) · sh[r][i].
+// 2D grid ((n/4 + 255)/256, t): float4 vectorized, no integer div/mod (n = hidden_size, multiple of 4).
 extern "C" __global__ void gg_combine_rows(const float* __restrict__ yd, const float* __restrict__ w, const float* __restrict__ sg,
                                            const float* __restrict__ sh, int nr, int n, int t, float* __restrict__ out)
 {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n * t) return;
-    const int r = i / n, c = i % n;
-    float acc = 0.f;
-    for (int k = 0; k < nr; ++k) acc += w[r * nr + k] * yd[(size_t) (r * nr + k) * n + c];
-    out[i] = acc + 1.f / (1.f + __expf(-sg[r])) * sh[i];
+    const int n4 = n >> 2;
+    const int c4 = blockIdx.x * blockDim.x + threadIdx.x;
+    const int r = blockIdx.y;
+    if (c4 >= n4 || r >= t) return;
+    float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
+    const float4* yd4 = (const float4*) yd;
+    const int base = r * nr;
+    for (int k = 0; k < nr; ++k)
+    {
+        const float wk = w[base + k];
+        const float4 yv = yd4[(size_t) (base + k) * n4 + c4];
+        acc.x += wk * yv.x;
+        acc.y += wk * yv.y;
+        acc.z += wk * yv.z;
+        acc.w += wk * yv.w;
+    }
+    const float gs = 1.f / (1.f + __expf(-sg[r]));
+    const size_t idx4 = (size_t) r * n4 + c4;
+    const float4 sv = ((const float4*) sh)[idx4];
+    ((float4*) out)[idx4] = make_float4(acc.x + gs * sv.x, acc.y + gs * sv.y, acc.z + gs * sv.z, acc.w + gs * sv.w);
 }
 
 // Prefill MoE (moe_rows_gg): rows of x gathered per expert, swiglu over [gate | up] rows, weighted scatter-add.
@@ -433,9 +454,16 @@ __device__ __forceinline__ unsigned ld32(const unsigned char* p)
     const unsigned short* q = (const unsigned short*) p;
     return q[0] | ((unsigned) q[1] << 16);
 }
-// 4 sign bits → byte masks 0x00 / 0xFF.
+// 4 sign bits → byte masks 0x00 / 0xFF, and zero-borrow sign negation for positive grid bytes [1..62] (no __vsub4).
 __device__ __forceinline__ unsigned smask4(unsigned b) { return (((b & 15u) * 0x00204081u) & 0x01010101u) * 0xFFu; }
-__device__ __forceinline__ int sapply(unsigned g, unsigned m) { return (int) __vsub4(g ^ m, m); }
+__device__ __forceinline__ int sapply(unsigned g, unsigned m) { return (int) ((g ^ m) + (m & 0x01010101u)); }
+__device__ __forceinline__ int sapply_b(unsigned g, unsigned b)
+{
+    const unsigned s1 = ((b & 15u) * 0x00204081u) & 0x01010101u;
+    return (int) ((g ^ (s1 * 0xFFu)) + s1);
+}
+__device__ __forceinline__ unsigned ksign_iq2xs(unsigned idx) { return idx | ((unsigned) (__popc(idx) & 1) << 7); }
+__device__ __forceinline__ int sub4_noborrow(unsigned v, unsigned c) { return (int) (((v | 0x80808080u) - c) ^ 0x80808080u); }
 // Bytes of q each hold a nibble n (0..15): the four codebook bytes table[n] (t0..t3 = table bytes 0-3 … 12-15).
 __device__ __forceinline__ int nib_table(unsigned q, unsigned t0, unsigned t1, unsigned t2, unsigned t3)
 {
@@ -448,8 +476,8 @@ __device__ __forceinline__ int nib_table(unsigned q, unsigned t0, unsigned t1, u
 }
 __device__ __forceinline__ void iq4_tab(unsigned& t0, unsigned& t1, unsigned& t2, unsigned& t3)
 {
-    const unsigned* t = (const unsigned*) G_KVALUES_IQ4NL;
-    t0 = t[0]; t1 = t[1]; t2 = t[2]; t3 = t[3];
+    // Compile-time packed G_KVALUES_IQ4NL (proved identical in neon_prove.cpp: eliminates 4 global LDGs per unit)
+    t0 = 0xbfad9881u; t1 = 0xf6eaddcfu; t2 = 0x26190d01u; t3 = 0x71594535u;
 }
 
 template <> __device__ __forceinline__ float wunit<GT_Q8_0>(const unsigned char* __restrict__ row, int u, int* w)
@@ -498,7 +526,7 @@ template <> __device__ __forceinline__ float wunit<GT_Q6_K>(const unsigned char*
     for (int i = 0; i < 4; ++i)
     {
         const unsigned v = ((ld32(ql + 4 * i) >> qs) & 0x0F0F0F0Fu) | (((ld32(qh + 4 * i) >> hs) & 0x03030303u) << 4);
-        w[i] = (int) __vsub4(v, 0x20202020u);
+        w[i] = sub4_noborrow(v, 0x20202020u);
     }
     return gh(b + 208) * (float) ((const signed char*) b)[192 + 8 * half + h + 2 * quarter];
 }
@@ -516,8 +544,8 @@ template <> __device__ __forceinline__ float wunit<GT_IQ2_S>(const unsigned char
         const int idx = b[2 + 4 * ib32 + l] | ((qh << (8 - 2 * l)) & 0x300);
         const unsigned long long g = G_IQ2S_GRID[idx];
         const unsigned sg = b[2 + 32 + 4 * ib32 + l];
-        w[2 * gi] = sapply((unsigned) g, smask4(sg));
-        w[2 * gi + 1] = sapply((unsigned) (g >> 32), smask4(sg >> 4));
+        w[2 * gi] = sapply_b((unsigned) g, sg);
+        w[2 * gi + 1] = sapply_b((unsigned) (g >> 32), sg >> 4);
     }
     return gh(b) * (0.5f + (float) (h ? (sc >> 4) : (sc & 15))) * 0.25f;
 }
@@ -532,10 +560,10 @@ template <> __device__ __forceinline__ float wunit<GT_IQ3_XXS>(const unsigned ch
     for (int gi = 0; gi < 2; ++gi)
     {
         const int l = 2 * h + gi;
-        const unsigned sg = G_KSIGNS_IQ2XS[(aux >> (7 * l)) & 127];
+        const unsigned sg = ksign_iq2xs((aux >> (7 * l)) & 127u);
         const unsigned g1 = G_IQ3XXS_GRID[(gi4 >> (16 * gi)) & 255], g2 = G_IQ3XXS_GRID[(gi4 >> (16 * gi + 8)) & 255];
-        w[2 * gi] = sapply(g1, smask4(sg));
-        w[2 * gi + 1] = sapply(g2, smask4(sg >> 4));
+        w[2 * gi] = sapply_b(g1, sg);
+        w[2 * gi + 1] = sapply_b(g2, sg >> 4);
     }
     return gh(b) * (0.5f + (float) (aux >> 28)) * 0.5f;
 }
@@ -549,7 +577,7 @@ template <> __device__ __forceinline__ float wunit<GT_Q2_0>(const unsigned char*
     {
         const unsigned c = (q4 >> (8 * i)) & 255u;
         const unsigned v = (c | (c << 6) | (c << 12) | (c << 18)) & 0x03030303u;
-        w[i] = (int) __vsub4(v, 0x01010101u);
+        w[i] = sub4_noborrow(v, 0x01010101u);
     }
     return gh(b);
 }
@@ -610,7 +638,7 @@ template <> __device__ __forceinline__ void wunit32<GT_Q6_K>(const unsigned char
     for (int i = 0; i < 8; ++i)
     {
         const unsigned v = ((ld32(ql + 4 * i) >> qs) & 0x0F0F0F0Fu) | (((ld32(qh + 4 * i) >> hs) & 0x03030303u) << 4);
-        w[i] = (int) __vsub4(v, 0x20202020u);
+        w[i] = sub4_noborrow(v, 0x20202020u);
     }
     const float d = gh(b + 208);
     const signed char* sc = (const signed char*) b + 192 + 8 * half + 2 * quarter;
@@ -628,8 +656,8 @@ template <> __device__ __forceinline__ void wunit32<GT_IQ2_S>(const unsigned cha
     {
         const unsigned long long g = G_IQ2S_GRID[((qs4 >> (8 * l)) & 255) | ((qh << (8 - 2 * l)) & 0x300)];
         const unsigned sg = sg4 >> (8 * l);
-        w[2 * l] = sapply((unsigned) g, smask4(sg));
-        w[2 * l + 1] = sapply((unsigned) (g >> 32), smask4(sg >> 4));
+        w[2 * l] = sapply_b((unsigned) g, sg);
+        w[2 * l + 1] = sapply_b((unsigned) (g >> 32), sg >> 4);
     }
     const float d = gh(b) * 0.25f;
     const int sc = b[74 + ib32];
@@ -647,9 +675,9 @@ template <> __device__ __forceinline__ void wunit32<GT_IQ3_XXS>(const unsigned c
     {
         const unsigned iw = l < 2 ? i0 : i1;
         const int sh = 16 * (l & 1);
-        const unsigned sg = G_KSIGNS_IQ2XS[(aux >> (7 * l)) & 127];
-        w[2 * l] = sapply(G_IQ3XXS_GRID[(iw >> sh) & 255], smask4(sg));
-        w[2 * l + 1] = sapply(G_IQ3XXS_GRID[(iw >> (sh + 8)) & 255], smask4(sg >> 4));
+        const unsigned sg = ksign_iq2xs((aux >> (7 * l)) & 127u);
+        w[2 * l] = sapply_b(G_IQ3XXS_GRID[(iw >> sh) & 255], sg);
+        w[2 * l + 1] = sapply_b(G_IQ3XXS_GRID[(iw >> (sh + 8)) & 255], sg >> 4);
     }
     s0 = s1 = gh(b) * (0.5f + (float) (aux >> 28)) * 0.5f;
 }
@@ -661,7 +689,7 @@ template <> __device__ __forceinline__ void wunit32<GT_Q2_0>(const unsigned char
     for (int i = 0; i < 8; ++i)
     {
         const unsigned c = ((i < 4 ? qa : qb) >> (8 * (i & 3))) & 255u;
-        w[i] = (int) __vsub4((c | (c << 6) | (c << 12) | (c << 18)) & 0x03030303u, 0x01010101u);
+        w[i] = sub4_noborrow((c | (c << 6) | (c << 12) | (c << 18)) & 0x03030303u, 0x01010101u);
     }
     s0 = s1 = gh(b);
 }
@@ -669,8 +697,8 @@ template <> __device__ __forceinline__ void wunit32<GT_Q2_0>(const unsigned char
 // G.S: the MoE kernels' codebooks in shared memory. A warp's divergent lookups into an L1-cached global table cost one
 // wavefront per distinct line (~25 for 32 random IQ2_S entries); in shared memory, a few bank conflicts.
 template <int T> struct GqTab { static constexpr int words = 1; };
-template <> struct GqTab<GT_IQ2_S> { static constexpr int words = 1024; };          // grid u64 [1024]
-template <> struct GqTab<GT_IQ3_XXS> { static constexpr int words = 128 + 16; };    // grid u32 [256], signs u8 [128]
+template <> struct GqTab<GT_IQ2_S> { static constexpr int words = 1024; };     // grid u64 [1024]
+template <> struct GqTab<GT_IQ3_XXS> { static constexpr int words = 128; };    // grid u32 [256] (signs computed via __popc)
 template <int T> __device__ __forceinline__ void gq_tab_load(unsigned long long* tab)
 {
     if constexpr (T == GT_IQ2_S)
@@ -679,8 +707,6 @@ template <int T> __device__ __forceinline__ void gq_tab_load(unsigned long long*
     {
         unsigned* g = (unsigned*) tab;
         for (int i = threadIdx.x; i < 256; i += blockDim.x) g[i] = G_IQ3XXS_GRID[i];
-        unsigned char* sg = (unsigned char*) (tab + 128);
-        for (int i = threadIdx.x; i < 128; i += blockDim.x) sg[i] = G_KSIGNS_IQ2XS[i];
     }
 }
 template <int T, bool G = false> __device__ __forceinline__ void wunit32m(const unsigned char* __restrict__ row, int sb, int* w, float& s0, float& s1,
@@ -697,8 +723,8 @@ template <int T, bool G = false> __device__ __forceinline__ void wunit32m(const 
         {
             const unsigned long long g = tab[((qs4 >> (8 * l)) & 255) | ((qh << (8 - 2 * l)) & 0x300)];
             const unsigned sg = sg4 >> (8 * l);
-            w[2 * l] = sapply((unsigned) g, smask4(sg));
-            w[2 * l + 1] = sapply((unsigned) (g >> 32), smask4(sg >> 4));
+            w[2 * l] = sapply_b((unsigned) g, sg);
+            w[2 * l + 1] = sapply_b((unsigned) (g >> 32), sg >> 4);
         }
         const float d = gh(b) * 0.25f;
         const int sc = b[74 + ib32];
@@ -707,10 +733,8 @@ template <int T, bool G = false> __device__ __forceinline__ void wunit32m(const 
     }
     else if constexpr (T == GT_IQ3_XXS)
     {
-        // G: the codebook and sign tables read through L1 from global memory (Strata's default for IQ3 in its grouped
-        // expert kernels: staging them per block was 3-13 % slower on a 3090 Ti)
+        // G: the codebook read through L1 from global memory (signs always algebraic __popc)
         const unsigned* grid = G ? G_IQ3XXS_GRID : (const unsigned*) tab;
-        const unsigned char* ks = G ? G_KSIGNS_IQ2XS : (const unsigned char*) (tab + 128);
         const unsigned char* b = row + (sb >> 3) * 98;
         const int ib32 = sb & 7;
         const unsigned aux = ld32(b + 2 + 64 + 4 * ib32);
@@ -720,9 +744,9 @@ template <int T, bool G = false> __device__ __forceinline__ void wunit32m(const 
         {
             const unsigned iw = l < 2 ? i0 : i1;
             const int sh = 16 * (l & 1);
-            const unsigned sg = ks[(aux >> (7 * l)) & 127];
-            w[2 * l] = sapply(grid[(iw >> sh) & 255], smask4(sg));
-            w[2 * l + 1] = sapply(grid[(iw >> (sh + 8)) & 255], smask4(sg >> 4));
+            const unsigned sg = ksign_iq2xs((aux >> (7 * l)) & 127u);
+            w[2 * l] = sapply_b(grid[(iw >> sh) & 255], sg);
+            w[2 * l + 1] = sapply_b(grid[(iw >> (sh + 8)) & 255], sg >> 4);
         }
         s0 = s1 = gh(b) * (0.5f + (float) (aux >> 28)) * 0.5f;
     }
@@ -908,7 +932,7 @@ extern "C" __global__ void gq_cpu_post(const int* __restrict__ ue, const int* __
     for (int i = threadIdx.x; i < t * h / 4; i += blockDim.x) hx[i] = ((const float4*) x)[i];
     __threadfence_system();
     __syncthreads();
-    if (threadIdx.x == 0) { const unsigned s2 = *seq + 1; *seq = s2; __threadfence_system(); host[0] = (int) s2; }
+    if (threadIdx.x == 0) { const unsigned s2 = *seq + 1; *seq = s2; host[0] = (int) s2; }
 }
 
 // BESPOKE_CPU_EARLY (Strata's doorbell_publish): right after routing — before the plan — the layer's raw routing and x
@@ -932,7 +956,7 @@ __device__ __forceinline__ void gq_cpu_doorbell_body(const int* __restrict__ idx
         for (int i = threadIdx.x; i < t * h / 4; i += blockDim.x) hx[i] = ((const float4*) x)[i];
     __threadfence_system();
     __syncthreads();
-    if (threadIdx.x == 0) { const unsigned s2 = *seq + 1; *seq = s2; __threadfence_system(); host[0] = (int) s2; }
+    if (threadIdx.x == 0) { const unsigned s2 = *seq + 1; *seq = s2; host[0] = (int) s2; }
 }
 // cuda L-185 (WORKPLAN P4): the doorbell's input rows to the mapped host block, many blocks, on a side stream beside the
 // router GEMV (the rows exist before routing); the fused head then rings the doorbell without copying them.
@@ -1032,21 +1056,27 @@ extern "C" __global__ void gq_cpu_gather(volatile int* host, const unsigned* __r
     }
     const float4* hy = (const float4*) ((const float*) host + GQC_X + 8 * h);
     const int h4 = h / 4;
-    for (int jb = 0; jb < n; ++jb)
+    __shared__ int qs[80], ntot;
+    if (threadIdx.x == 0)
     {
-        const int cnt = meta[10 * jb + 1];
-        for (int c = 0; c < cnt; ++c)
+        int tot = 0;
+        for (int jb = 0; jb < n; ++jb)
         {
-            const int q = meta[10 * jb + 2 + c];
-            for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < h4; i += gridDim.x * blockDim.x)
-            {
-                // system-scope loads: the same host addresses are rewritten by the CPU every layer
-                float4 v;
-                asm volatile("ld.relaxed.sys.global.v4.f32 {%0, %1, %2, %3}, [%4];"
-                             : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(hy + (size_t) q * h4 + i) : "memory");
-                ((float4*) yd)[(size_t) q * h4 + i] = v;
-            }
+            const int cnt = meta[10 * jb + 1];
+            for (int c = 0; c < cnt; ++c) qs[tot++] = meta[10 * jb + 2 + c];
         }
+        ntot = tot;
+    }
+    __syncthreads();
+    const int total4 = ntot * h4;
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total4; idx += gridDim.x * blockDim.x)
+    {
+        const int q = qs[idx / h4], i = idx % h4;
+        // system-scope loads: the same host addresses are rewritten by the CPU every layer
+        float4 v;
+        asm volatile("ld.relaxed.sys.global.v4.f32 {%0, %1, %2, %3}, [%4];"
+                     : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(hy + (size_t) q * h4 + i) : "memory");
+        ((float4*) yd)[(size_t) q * h4 + i] = v;
     }
 }
 
@@ -1054,20 +1084,14 @@ extern "C" __global__ void gq_cpu_gather(volatile int* host, const unsigned* __r
 // hbuf[q][n] = silu(gate_n · x_r) · (up_n · x_r) for every q = r·nr + k routed to unique expert u = blockIdx.y.
 // phase: 0 = experts not being staged (resident or zero-copy), 1 = staged ones (after the copy), 2 = all.
 // hbuf[q][n] = silu(gate_n · x_r) · (up_n · x_r) for every q = r·nr + k routed to unique expert u = blockIdx.y.
-template <int T, int L, int MQ, int KK> __device__ void gq_moe_gu_body_u(const int* __restrict__ xq, const float* __restrict__ xd, const int* __restrict__ uq,
+template <int T, int L, int MQ, int KK> __device__ __forceinline__ void gq_moe_gu_body_u(const int* __restrict__ xq, const float* __restrict__ xd, const int* __restrict__ uq,
                                                        const int* __restrict__ un, const unsigned long long* __restrict__ addr, int nr,
                                                        long gate_bytes, long row_bytes, int K, int N, float* __restrict__ hbuf,
-                                                       const int* __restrict__ rec_u, int phase, int u)
+                                                       const int* __restrict__ rec_u, int phase, int u, const unsigned long long* tab)
 {
-    
     const int cnt = un[u];
     if (cnt == 0 || rec_u[u] == -2) return;
     if (phase != 2 && ((rec_u[u] >= 0) != (phase == 1))) return;
-    // codebooks to shared memory (the early returns above are block-uniform); weights read straight from global memory
-    // (a shared-memory row tile held 52 KB per block: one block per SM, load and compute serialized — cuda L-133)
-    __shared__ unsigned long long tab[GqTab<T>::words];
-    gq_tab_load<T>(tab);
-    __syncthreads();
     const int n = blockIdx.x * (256 / L) + threadIdx.x / L, sl = threadIdx.x % L;
     const bool live = n < N;
     const unsigned char* base = (const unsigned char*) addr[u];
@@ -1084,18 +1108,21 @@ template <int T, int L, int MQ, int KK> __device__ void gq_moe_gu_body_u(const i
         {
             const int sb = sl + it * L;
             if (KK == 0 && sb >= K / 32) break;
-            int wg[8], wu[8];
-            float g0, g1, u0, u1;
-            wunit32m<T>(grow, sb, wg, g0, g1, tab);
-            wunit32m<T>(urow, sb, wu, u0, u1, tab);
+            int w[8];
+            float s0, s1;
+            wunit32m<T>(grow, sb, w, s0, s1, tab);
 #pragma unroll
             for (int j = 0; j < MQ; ++j)
             {
                 if (j >= cnt) break;
-                const int* xr = xq + (size_t) qs[j] * (K / 4) + 8 * sb;
-                const float dx = xd[(size_t) qs[j] * (K / 32) + sb];
-                dot32(wg, xr, g0, g1, dx, g[j]);
-                dot32(wu, xr, u0, u1, dx, up[j]);
+                dot32(w, xq + (size_t) qs[j] * (K / 4) + 8 * sb, s0, s1, xd[(size_t) qs[j] * (K / 32) + sb], g[j]);
+            }
+            wunit32m<T>(urow, sb, w, s0, s1, tab);
+#pragma unroll
+            for (int j = 0; j < MQ; ++j)
+            {
+                if (j >= cnt) break;
+                dot32(w, xq + (size_t) qs[j] * (K / 4) + 8 * sb, s0, s1, xd[(size_t) qs[j] * (K / 32) + sb], up[j]);
             }
         }
 #pragma unroll
@@ -1111,17 +1138,22 @@ template <int T, int L, int MQ, int KK> __device__ __forceinline__ void gq_moe_g
                                                        long gate_bytes, long row_bytes, int K, int N, float* __restrict__ hbuf,
                                                        const int* __restrict__ rec_u, int phase)
 {
-    // phase >= 16 (SD1, Strata's kPcieGroupRows): the staged experts (phase 1) of nq = phase >> 4 unique ones, gridDim.y
-    // block rows striding over them instead of one row per unique expert
+    __shared__ unsigned long long tab[GqTab<T>::words];
     if (phase >= 16)
     {
+        if constexpr (GqTab<T>::words > 1) { gq_tab_load<T>(tab); __syncthreads(); }
         for (int u_ = blockIdx.y; u_ < (phase >> 4); u_ += gridDim.y)
-        {
-            gq_moe_gu_body_u<T, L, MQ, KK>(xq, xd, uq, un, addr, nr, gate_bytes, row_bytes, K, N, hbuf, rec_u, 1, u_);
-            __syncthreads();
-        }
+            gq_moe_gu_body_u<T, L, MQ, KK>(xq, xd, uq, un, addr, nr, gate_bytes, row_bytes, K, N, hbuf, rec_u, 1, u_, tab);
     }
-    else gq_moe_gu_body_u<T, L, MQ, KK>(xq, xd, uq, un, addr, nr, gate_bytes, row_bytes, K, N, hbuf, rec_u, phase, blockIdx.y);
+    else
+    {
+        const int u = blockIdx.y;
+        const int cnt = un[u];
+        if (cnt == 0 || rec_u[u] == -2) return;
+        if (phase != 2 && ((rec_u[u] >= 0) != (phase == 1))) return;
+        if constexpr (GqTab<T>::words > 1) { gq_tab_load<T>(tab); __syncthreads(); }
+        gq_moe_gu_body_u<T, L, MQ, KK>(xq, xd, uq, un, addr, nr, gate_bytes, row_bytes, K, N, hbuf, rec_u, phase, u, tab);
+    }
 }
 template <int T, int MQ> __device__ void gq_moe_gu_t(const int* __restrict__ xq, const float* __restrict__ xd, const int* __restrict__ uq,
                                              const int* __restrict__ un, const unsigned long long* __restrict__ addr, int nr,
@@ -1135,18 +1167,14 @@ template <int T, int MQ> __device__ void gq_moe_gu_t(const int* __restrict__ xq,
 }
 
 // yd[q][n] = down_n · h_q (h quantized per q row: hq [nq][K/4], hd [nq][K/32]).
-template <int T, int L, int MQ, int KK> __device__ void gq_moe_dn_body_u(const int* __restrict__ hq, const float* __restrict__ hd, const int* __restrict__ uq,
+template <int T, int L, int MQ, int KK> __device__ __forceinline__ void gq_moe_dn_body_u(const int* __restrict__ hq, const float* __restrict__ hd, const int* __restrict__ uq,
                                                        const int* __restrict__ un, const unsigned long long* __restrict__ addr,
                                                        long down_off, long row_bytes, int K, int N, float* __restrict__ yd,
-                                                       const int* __restrict__ rec_u, int phase, int u)
+                                                       const int* __restrict__ rec_u, int phase, int u, const unsigned long long* tab)
 {
-    
     const int cnt = un[u];
     if (cnt == 0 || addr[u] == 0) return;   // addr 0: the CPU tier's
     if (phase != 2 && ((rec_u[u] >= 0) != (phase == 1))) return;
-    __shared__ unsigned long long tab[GqTab<T>::words];
-    gq_tab_load<T>(tab);
-    __syncthreads();
     const int n = blockIdx.x * (256 / L) + threadIdx.x / L, sl = threadIdx.x % L;
     const bool live = n < N;
     const unsigned char* row = (const unsigned char*) addr[u] + down_off + (size_t) (live ? n : 0) * row_bytes;
@@ -1184,17 +1212,22 @@ template <int T, int L, int MQ, int KK> __device__ __forceinline__ void gq_moe_d
                                                        long down_off, long row_bytes, int K, int N, float* __restrict__ yd,
                                                        const int* __restrict__ rec_u, int phase)
 {
-    // phase >= 16 (SD1, Strata's kPcieGroupRows): the staged experts (phase 1) of nq = phase >> 4 unique ones, gridDim.y
-    // block rows striding over them instead of one row per unique expert
+    __shared__ unsigned long long tab[GqTab<T>::words];
     if (phase >= 16)
     {
+        if constexpr (GqTab<T>::words > 1) { gq_tab_load<T>(tab); __syncthreads(); }
         for (int u_ = blockIdx.y; u_ < (phase >> 4); u_ += gridDim.y)
-        {
-            gq_moe_dn_body_u<T, L, MQ, KK>(hq, hd, uq, un, addr, down_off, row_bytes, K, N, yd, rec_u, 1, u_);
-            __syncthreads();
-        }
+            gq_moe_dn_body_u<T, L, MQ, KK>(hq, hd, uq, un, addr, down_off, row_bytes, K, N, yd, rec_u, 1, u_, tab);
     }
-    else gq_moe_dn_body_u<T, L, MQ, KK>(hq, hd, uq, un, addr, down_off, row_bytes, K, N, yd, rec_u, phase, blockIdx.y);
+    else
+    {
+        const int u = blockIdx.y;
+        const int cnt = un[u];
+        if (cnt == 0 || addr[u] == 0) return;
+        if (phase != 2 && ((rec_u[u] >= 0) != (phase == 1))) return;
+        if constexpr (GqTab<T>::words > 1) { gq_tab_load<T>(tab); __syncthreads(); }
+        gq_moe_dn_body_u<T, L, MQ, KK>(hq, hd, uq, un, addr, down_off, row_bytes, K, N, yd, rec_u, phase, u, tab);
+    }
 }
 template <int T, int MQ> __device__ void gq_moe_dn_t(const int* __restrict__ hq, const float* __restrict__ hd, const int* __restrict__ uq,
                                              const int* __restrict__ un, const unsigned long long* __restrict__ addr,
@@ -1212,23 +1245,16 @@ template <int T, int MQ> __device__ void gq_moe_dn_t(const int* __restrict__ hq,
 // = 32 row groups of 16 lanes = 32 consecutive hidden columns of one unique expert: exactly one 32-value quantization
 // block of each of its rows q, so the block quantizes h itself (gq_quant's arithmetic) and writes hq [q][N/4] /
 // hd [q][N/32] for the down kernel — no f32 h round trip, no separate quantize launch per phase.
-template <int T, int MQ, bool G = false> __device__ void gq_moe_guq_body_u(const int* __restrict__ xq, const float* __restrict__ xd, const int* __restrict__ uq,
+template <int T, int MQ, bool G = false> __device__ __forceinline__ void gq_moe_guq_body_u(const int* __restrict__ xq, const float* __restrict__ xd, const int* __restrict__ uq,
                                                          const int* __restrict__ un, const unsigned long long* __restrict__ addr, int nr,
                                                          long gate_bytes, long row_bytes, int K, int N, int* __restrict__ hq,
-                                                         float* __restrict__ hd, const int* __restrict__ rec_u, int phase, int u)
+                                                         float* __restrict__ hd, const int* __restrict__ rec_u, int phase, int u,
+                                                         const unsigned long long* tab, float (*sh)[32])
 {
     constexpr int L = 16, KK = 2560;
-    
     const int cnt = un[u];
     if (cnt == 0 || rec_u[u] == -2) return;
     if (phase != 2 && ((rec_u[u] >= 0) != (phase == 1))) return;
-    __shared__ unsigned long long tab[GqTab<T>::words];
-    __shared__ float sh[MQ][32];
-    if constexpr (!G)
-    {
-        gq_tab_load<T>(tab);
-        __syncthreads();
-    }
     const int g = threadIdx.x / L, sl = threadIdx.x % L;
     const int n = blockIdx.x * 32 + g;
     const unsigned char* base = (const unsigned char*) addr[u];
@@ -1243,18 +1269,21 @@ template <int T, int MQ, bool G = false> __device__ void gq_moe_guq_body_u(const
     for (int it = 0; it < NI; ++it)
     {
         const int sb = sl + it * L;
-        int wg[8], wu[8];
-        float g0, g1, u0, u1;
-        wunit32m<T, G>(grow, sb, wg, g0, g1, tab);
-        wunit32m<T, G>(urow, sb, wu, u0, u1, tab);
+        int w[8];
+        float s0, s1;
+        wunit32m<T, G>(grow, sb, w, s0, s1, tab);
 #pragma unroll
         for (int j = 0; j < MQ; ++j)
         {
             if (j >= cnt) break;
-            const int* xr = xq + (size_t) qs[j] * (KK / 4) + 8 * sb;
-            const float dx = xd[(size_t) qs[j] * (KK / 32) + sb];
-            dot32(wg, xr, g0, g1, dx, gs[j]);
-            dot32(wu, xr, u0, u1, dx, us[j]);
+            dot32(w, xq + (size_t) qs[j] * (KK / 4) + 8 * sb, s0, s1, xd[(size_t) qs[j] * (KK / 32) + sb], gs[j]);
+        }
+        wunit32m<T, G>(urow, sb, w, s0, s1, tab);
+#pragma unroll
+        for (int j = 0; j < MQ; ++j)
+        {
+            if (j >= cnt) break;
+            dot32(w, xq + (size_t) qs[j] * (KK / 4) + 8 * sb, s0, s1, xd[(size_t) qs[j] * (KK / 32) + sb], us[j]);
         }
     }
 #pragma unroll
@@ -1287,17 +1316,26 @@ template <int T, int MQ, bool G = false> __device__ __forceinline__ void gq_moe_
                                                          long gate_bytes, long row_bytes, int K, int N, int* __restrict__ hq,
                                                          float* __restrict__ hd, const int* __restrict__ rec_u, int phase)
 {
-    // phase >= 16 (SD1, Strata's kPcieGroupRows): the staged experts (phase 1) of nq = phase >> 4 unique ones, gridDim.y
-    // block rows striding over them instead of one row per unique expert
+    __shared__ unsigned long long tab[GqTab<T>::words];
+    __shared__ float sh[MQ][32];
     if (phase >= 16)
     {
+        if constexpr (!G && GqTab<T>::words > 1) { gq_tab_load<T>(tab); __syncthreads(); }
         for (int u_ = blockIdx.y; u_ < (phase >> 4); u_ += gridDim.y)
         {
-            gq_moe_guq_body_u<T, MQ, G>(xq, xd, uq, un, addr, nr, gate_bytes, row_bytes, K, N, hq, hd, rec_u, 1, u_);
+            gq_moe_guq_body_u<T, MQ, G>(xq, xd, uq, un, addr, nr, gate_bytes, row_bytes, K, N, hq, hd, rec_u, 1, u_, tab, sh);
             __syncthreads();
         }
     }
-    else gq_moe_guq_body_u<T, MQ, G>(xq, xd, uq, un, addr, nr, gate_bytes, row_bytes, K, N, hq, hd, rec_u, phase, blockIdx.y);
+    else
+    {
+        const int u = blockIdx.y;
+        const int cnt = un[u];
+        if (cnt == 0 || rec_u[u] == -2) return;
+        if (phase != 2 && ((rec_u[u] >= 0) != (phase == 1))) return;
+        if constexpr (!G && GqTab<T>::words > 1) { gq_tab_load<T>(tab); __syncthreads(); }
+        gq_moe_guq_body_u<T, MQ, G>(xq, xd, uq, un, addr, nr, gate_bytes, row_bytes, K, N, hq, hd, rec_u, phase, u, tab, sh);
+    }
 }
 #define GQ_GUQ_KERNEL(NAME, T, MQ)                                                                                                  \
     extern "C" __global__ void __launch_bounds__(512) gq_moe_guq_##NAME##_##MQ(const int* xq, const float* xd, const int* uq,     \
@@ -2599,17 +2637,24 @@ extern "C" __global__ void __launch_bounds__(256) hc_upmix2rt(const half* __rest
 // the blocks — faster at the decode shapes where R = 2 starved the SMs, cuda L-150; same per-row arithmetic) (rows n0 + j · G): x is loaded once
 // per sub-block and row and used for both weight rows (halves the x traffic that bounds the multi-row GEMV). L lanes per
 // row (16: same partition and order as gq_gemv for K >= 2,048 — bit-identical; 32 for the long-K projections).
-template <int T, int L, int R> __device__ void gq_gemv2_body(const unsigned char* __restrict__ W, long row_bytes, int K, int N,
+__device__ __forceinline__ void dot32_x(const int* w, int4 x0, int4 x1, float s0, float s1, float dx, float& acc)
+{
+    int a = __dp4a(w[0], x0.x, 0); a = __dp4a(w[1], x0.y, a); a = __dp4a(w[2], x0.z, a); a = __dp4a(w[3], x0.w, a);
+    int c = __dp4a(w[4], x1.x, 0); c = __dp4a(w[5], x1.y, c); c = __dp4a(w[6], x1.z, c); c = __dp4a(w[7], x1.w, c);
+    acc += dx * (s0 * (float) a + s1 * (float) c);
+}
+
+template <int T, int L, int R, int NT = 8> __device__ void gq_gemv2_body(const unsigned char* __restrict__ W, long row_bytes, int K, int N,
     const int* __restrict__ xq, const float* __restrict__ xd, float* __restrict__ y, long ys, int t)
 {
     constexpr int G = 256 / L;
     const int g = threadIdx.x / L, sl = threadIdx.x % L;
     const int n0 = blockIdx.x * G * R + g;
-    float acc[R][8];
+    float acc[R][NT];
 #pragma unroll
     for (int j = 0; j < R; ++j)
 #pragma unroll
-        for (int r = 0; r < 8; ++r) acc[j][r] = 0.f;
+        for (int r = 0; r < NT; ++r) acc[j][r] = 0.f;
     const unsigned char* row[R];
 #pragma unroll
     for (int j = 0; j < R; ++j) row[j] = W + (size_t) min(n0 + j * G, N - 1) * row_bytes;
@@ -2620,38 +2665,44 @@ template <int T, int L, int R> __device__ void gq_gemv2_body(const unsigned char
 #pragma unroll
         for (int j = 0; j < R; ++j) wunit32<T>(row[j], sb, w[j], s0[j], s1[j]);
 #pragma unroll
-        for (int r = 0; r < 8; ++r)
+        for (int r = 0; r < NT; ++r)
         {
             if (r >= t) break;
             const int* xr = xq + (size_t) r * (K / 4) + 8 * sb;
+            const int4 x0 = *(const int4*) xr, x1 = *(const int4*) (xr + 4);
             const float dx = xd[(size_t) r * (K / 32) + sb];
 #pragma unroll
-            for (int j = 0; j < R; ++j) dot32(w[j], xr, s0[j], s1[j], dx, acc[j][r]);
+            for (int j = 0; j < R; ++j) dot32_x(w[j], x0, x1, s0[j], s1[j], dx, acc[j][r]);
         }
     }
 #pragma unroll
     for (int j = 0; j < R; ++j)
 #pragma unroll
-        for (int r = 0; r < 8; ++r)
+        for (int r = 0; r < NT; ++r)
         {
             if (r >= t) break;
             const float v = group_sum<L>(acc[j][r]);
             if (sl == 0 && n0 + j * G < N) y[r * ys + n0 + j * G] = v;
         }
 }
-#define GQ_GEMV2(NAME, T)                                                                                                        \
-    extern "C" __global__ void __launch_bounds__(256) gq_gemv2_##NAME##_16(const unsigned char* W, long row_bytes, int K, int N, \
-                                                   const int* xq, const float* xd, float* y, long ys, int t)                   \
-    { gq_gemv2_body<T, 16, 2>(W, row_bytes, K, N, xq, xd, y, ys, t); }                                                         \
-    extern "C" __global__ void __launch_bounds__(256) gq_gemv2_##NAME##_32(const unsigned char* W, long row_bytes, int K, int N, \
-                                                   const int* xq, const float* xd, float* y, long ys, int t)                   \
-    { gq_gemv2_body<T, 32, 2>(W, row_bytes, K, N, xq, xd, y, ys, t); } \
-    extern "C" __global__ void __launch_bounds__(256) gq_gemv2_##NAME##_116(const unsigned char* W, long row_bytes, int K, int N, \
-                                                   const int* xq, const float* xd, float* y, long ys, int t)                   \
-    { gq_gemv2_body<T, 16, 1>(W, row_bytes, K, N, xq, xd, y, ys, t); }                                                         \
-    extern "C" __global__ void __launch_bounds__(256) gq_gemv2_##NAME##_132(const unsigned char* W, long row_bytes, int K, int N, \
-                                                   const int* xq, const float* xd, float* y, long ys, int t)                   \
-    { gq_gemv2_body<T, 32, 1>(W, row_bytes, K, N, xq, xd, y, ys, t); }
+#define GQ_GEMV2_NT(NAME, T, SFX, NT)                                                                                                  \
+    extern "C" __global__ void __launch_bounds__(256) gq_gemv2_##NAME##_16##SFX(const unsigned char* W, long row_bytes, int K, int N,  \
+                                                   const int* xq, const float* xd, float* y, long ys, int t)                           \
+    { gq_gemv2_body<T, 16, 2, NT>(W, row_bytes, K, N, xq, xd, y, ys, t); }                                                             \
+    extern "C" __global__ void __launch_bounds__(256) gq_gemv2_##NAME##_32##SFX(const unsigned char* W, long row_bytes, int K, int N,  \
+                                                   const int* xq, const float* xd, float* y, long ys, int t)                           \
+    { gq_gemv2_body<T, 32, 2, NT>(W, row_bytes, K, N, xq, xd, y, ys, t); }                                                             \
+    extern "C" __global__ void __launch_bounds__(256) gq_gemv2_##NAME##_116##SFX(const unsigned char* W, long row_bytes, int K, int N, \
+                                                   const int* xq, const float* xd, float* y, long ys, int t)                           \
+    { gq_gemv2_body<T, 16, 1, NT>(W, row_bytes, K, N, xq, xd, y, ys, t); }                                                             \
+    extern "C" __global__ void __launch_bounds__(256) gq_gemv2_##NAME##_132##SFX(const unsigned char* W, long row_bytes, int K, int N, \
+                                                   const int* xq, const float* xd, float* y, long ys, int t)                           \
+    { gq_gemv2_body<T, 32, 1, NT>(W, row_bytes, K, N, xq, xd, y, ys, t); }
+#define GQ_GEMV2(NAME, T)        \
+    GQ_GEMV2_NT(NAME, T, , 8)    \
+    GQ_GEMV2_NT(NAME, T, _t1, 1) \
+    GQ_GEMV2_NT(NAME, T, _t2, 2) \
+    GQ_GEMV2_NT(NAME, T, _t4, 4)
 GQ_GEMV2(q6_k, GT_Q6_K)
 GQ_GEMV2(q8_0, GT_Q8_0)
 
@@ -2670,7 +2721,7 @@ __device__ __forceinline__ void gq_uplan2_body(const int* __restrict__ idx, int 
     __shared__ int se[128], lead[128], rank[128], uof[128], su[128], sn[128], smode[128], sres[128];
     __shared__ int U;
     const int tid = threadIdx.x;
-    if (tid < nq) se[tid] = idx[tid];
+    if (tid < nq) { const int e = idx[tid]; se[tid] = e; sres[tid] = resid[l * n_exp + e]; }
     __syncthreads();
     if (tid < nq)
     {
@@ -2692,7 +2743,7 @@ __device__ __forceinline__ void gq_uplan2_body(const int* __restrict__ idx, int 
         int nmiss = 0;
         if (pcie_num >= 0)
             for (int q = 0; q < nq; ++q)
-                if (lead[q] == q && resid[l * n_exp + se[q]] < 0) ++nmiss;
+                if (lead[q] == q && sres[q] < 0) ++nmiss;
         const int ncpu_max = pcie_num < 0 ? cpu_cap : (cpu_cap > 0 ? nmiss - ((nmiss * pcie_num) >> 8) : 0);
         for (int q = 0; q < nq; ++q)
         {
@@ -2700,7 +2751,7 @@ __device__ __forceinline__ void gq_uplan2_body(const int* __restrict__ idx, int 
             const int e = se[q];
             uof[q] = nu;
             su[nu] = e;
-            const int m = resid[l * n_exp + e];
+            const int m = sres[q];
             int mode;
             if (m >= 0) mode = m;
             else if (ncpu < ncpu_max) { ++ncpu; mode = -2; }
@@ -2807,10 +2858,10 @@ extern "C" __global__ void gq_stage_part(const int* __restrict__ idx, const int*
     size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
     for (; i + 3 * stride < n; i += 4 * stride)
     {
-        const uint4 a = src[i], b = src[i + stride], c = src[i + 2 * stride], d = src[i + 3 * stride];
+        const uint4 a = __ldcs(src + i), b = __ldcs(src + i + stride), c = __ldcs(src + i + 2 * stride), d = __ldcs(src + i + 3 * stride);
         dst[i] = a; dst[i + stride] = b; dst[i + 2 * stride] = c; dst[i + 3 * stride] = d;
     }
-    for (; i < n; i += stride) dst[i] = src[i];
+    for (; i < n; i += stride) dst[i] = __ldcs(src + i);
 }
 GG_MOE_GEMMG(iq2_s, GT_IQ2_S)
 GG_MOE_GEMMG(iq3_xxs, GT_IQ3_XXS)
@@ -2881,7 +2932,7 @@ template <int NCOLS> __device__ __forceinline__ void mmvq_q6k_body(const unsigne
             {
                 const int vil = (vl >> (4 * q)) & 0x0f0f0f0f;
                 const int vih = ((vh >> (4 * q)) << 4) & 0x30303030;
-                vi[q] = __vsubss4(vil | vih, 0x20202020);
+                vi[q] = sub4_noborrow((unsigned) (vil | vih), 0x20202020u);
             }
 #pragma unroll
             for (int j = 0; j < NCOLS; ++j)
@@ -3083,31 +3134,22 @@ extern "C" __global__ void gg_f32_to_bf16(const float* __restrict__ x, long n, _
 // BESPOKE_GQ_CHUNK (cuda L-170): the fused gate / up and down bodies walking an expert's rows MQ at a time, for wide
 // windows on a small-MQ kernel (decode experts hold ~1.5 rows; the 8-row kernel's registers cost occupancy). Separate
 // copies: the loop in the original bodies made the capped 2-row kernel spill (396 B) and the 8-row one (72 B).
-template <int T, int MQ, bool G = false> __device__ void gq_moe_guq_body_c_u(const int* __restrict__ xq, const float* __restrict__ xd, const int* __restrict__ uq,
+template <int T, int MQ, bool G = false> __device__ __forceinline__ void gq_moe_guq_body_c_u(const int* __restrict__ xq, const float* __restrict__ xd, const int* __restrict__ uq,
                                                          const int* __restrict__ un, const unsigned long long* __restrict__ addr, int nr,
                                                          long gate_bytes, long row_bytes, int K, int N, int* __restrict__ hq,
-                                                         float* __restrict__ hd, const int* __restrict__ rec_u, int phase, int u)
+                                                         float* __restrict__ hd, const int* __restrict__ rec_u, int phase, int u,
+                                                         const unsigned long long* tab, float (*sh)[32])
 {
     constexpr int L = 16, KK = 2560;
-    
     const int cnt = un[u];
     if (cnt == 0 || rec_u[u] == -2) return;
     if (phase != 2 && ((rec_u[u] >= 0) != (phase == 1))) return;
-    __shared__ unsigned long long tab[GqTab<T>::words];
-    __shared__ float sh[MQ][32];
-    if constexpr (!G)
-    {
-        gq_tab_load<T>(tab);
-        __syncthreads();
-    }
     const int g = threadIdx.x / L, sl = threadIdx.x % L;
     const int n = blockIdx.x * 32 + g;
     const unsigned char* base = (const unsigned char*) addr[u];
     const unsigned char* grow = base + (size_t) n * row_bytes;
     const unsigned char* urow = grow + gate_bytes;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    // the expert's rows MQ at a time (BESPOKE_GQ_CHUNK: a small-MQ kernel for wide windows — decode experts hold ~1.5 rows,
-    // and the 8-row kernel's registers cost occupancy); one pass when cnt <= MQ, each row's arithmetic unchanged
     for (int j0 = 0; j0 < cnt; j0 += MQ)
     {
         const int cc = cnt - j0 < MQ ? cnt - j0 : MQ;
@@ -3120,18 +3162,21 @@ template <int T, int MQ, bool G = false> __device__ void gq_moe_guq_body_c_u(con
         for (int it = 0; it < NI; ++it)
         {
             const int sb = sl + it * L;
-            int wg[8], wu[8];
-            float g0, g1, u0, u1;
-            wunit32m<T, G>(grow, sb, wg, g0, g1, tab);
-            wunit32m<T, G>(urow, sb, wu, u0, u1, tab);
+            int w[8];
+            float s0, s1;
+            wunit32m<T, G>(grow, sb, w, s0, s1, tab);
 #pragma unroll
             for (int j = 0; j < MQ; ++j)
             {
                 if (j >= cc) break;
-                const int* xr = xq + (size_t) qs[j] * (KK / 4) + 8 * sb;
-                const float dx = xd[(size_t) qs[j] * (KK / 32) + sb];
-                dot32(wg, xr, g0, g1, dx, gs[j]);
-                dot32(wu, xr, u0, u1, dx, us[j]);
+                dot32(w, xq + (size_t) qs[j] * (KK / 4) + 8 * sb, s0, s1, xd[(size_t) qs[j] * (KK / 32) + sb], gs[j]);
+            }
+            wunit32m<T, G>(urow, sb, w, s0, s1, tab);
+#pragma unroll
+            for (int j = 0; j < MQ; ++j)
+            {
+                if (j >= cc) break;
+                dot32(w, xq + (size_t) qs[j] * (KK / 4) + 8 * sb, s0, s1, xd[(size_t) qs[j] * (KK / 32) + sb], us[j]);
             }
         }
 #pragma unroll
@@ -3157,7 +3202,7 @@ template <int T, int MQ, bool G = false> __device__ void gq_moe_guq_body_c_u(con
             if ((lane & 3) == 0) hq[row * (N / 4) + blockIdx.x * 8 + lane / 4] = (int) w;
             if (lane == 0) hd[row * (N / 32) + blockIdx.x] = d;
         }
-        __syncthreads();   // sh is rewritten by the next chunk
+        if (j0 + MQ < cnt) __syncthreads();   // sh is rewritten only when another chunk follows
     }
 }
 template <int T, int MQ, bool G = false> __device__ __forceinline__ void gq_moe_guq_body_c(const int* __restrict__ xq, const float* __restrict__ xd, const int* __restrict__ uq,
@@ -3165,30 +3210,35 @@ template <int T, int MQ, bool G = false> __device__ __forceinline__ void gq_moe_
                                                          long gate_bytes, long row_bytes, int K, int N, int* __restrict__ hq,
                                                          float* __restrict__ hd, const int* __restrict__ rec_u, int phase)
 {
-    // phase >= 16 (SD1, Strata's kPcieGroupRows): the staged experts (phase 1) of nq = phase >> 4 unique ones, gridDim.y
-    // block rows striding over them instead of one row per unique expert
+    __shared__ unsigned long long tab[GqTab<T>::words];
+    __shared__ float sh[MQ][32];
     if (phase >= 16)
     {
+        if constexpr (!G && GqTab<T>::words > 1) { gq_tab_load<T>(tab); __syncthreads(); }
         for (int u_ = blockIdx.y; u_ < (phase >> 4); u_ += gridDim.y)
         {
-            gq_moe_guq_body_c_u<T, MQ, G>(xq, xd, uq, un, addr, nr, gate_bytes, row_bytes, K, N, hq, hd, rec_u, 1, u_);
+            gq_moe_guq_body_c_u<T, MQ, G>(xq, xd, uq, un, addr, nr, gate_bytes, row_bytes, K, N, hq, hd, rec_u, 1, u_, tab, sh);
             __syncthreads();
         }
     }
-    else gq_moe_guq_body_c_u<T, MQ, G>(xq, xd, uq, un, addr, nr, gate_bytes, row_bytes, K, N, hq, hd, rec_u, phase, blockIdx.y);
+    else
+    {
+        const int u = blockIdx.y;
+        const int cnt = un[u];
+        if (cnt == 0 || rec_u[u] == -2) return;
+        if (phase != 2 && ((rec_u[u] >= 0) != (phase == 1))) return;
+        if constexpr (!G && GqTab<T>::words > 1) { gq_tab_load<T>(tab); __syncthreads(); }
+        gq_moe_guq_body_c_u<T, MQ, G>(xq, xd, uq, un, addr, nr, gate_bytes, row_bytes, K, N, hq, hd, rec_u, phase, u, tab, sh);
+    }
 }
-template <int T, int L, int MQ, int KK> __device__ void gq_moe_dn_body_c_u(const int* __restrict__ hq, const float* __restrict__ hd, const int* __restrict__ uq,
+template <int T, int L, int MQ, int KK> __device__ __forceinline__ void gq_moe_dn_body_c_u(const int* __restrict__ hq, const float* __restrict__ hd, const int* __restrict__ uq,
                                                        const int* __restrict__ un, const unsigned long long* __restrict__ addr,
                                                        long down_off, long row_bytes, int K, int N, float* __restrict__ yd,
-                                                       const int* __restrict__ rec_u, int phase, int u)
+                                                       const int* __restrict__ rec_u, int phase, int u, const unsigned long long* tab)
 {
-    
     const int cnt = un[u];
     if (cnt == 0 || addr[u] == 0) return;   // addr 0: the CPU tier's
     if (phase != 2 && ((rec_u[u] >= 0) != (phase == 1))) return;
-    __shared__ unsigned long long tab[GqTab<T>::words];
-    gq_tab_load<T>(tab);
-    __syncthreads();
     const int n = blockIdx.x * (256 / L) + threadIdx.x / L, sl = threadIdx.x % L;
     const bool live = n < N;
     const unsigned char* row = (const unsigned char*) addr[u] + down_off + (size_t) (live ? n : 0) * row_bytes;
@@ -3231,17 +3281,22 @@ template <int T, int L, int MQ, int KK> __device__ __forceinline__ void gq_moe_d
                                                        long down_off, long row_bytes, int K, int N, float* __restrict__ yd,
                                                        const int* __restrict__ rec_u, int phase)
 {
-    // phase >= 16 (SD1, Strata's kPcieGroupRows): the staged experts (phase 1) of nq = phase >> 4 unique ones, gridDim.y
-    // block rows striding over them instead of one row per unique expert
+    __shared__ unsigned long long tab[GqTab<T>::words];
     if (phase >= 16)
     {
+        if constexpr (GqTab<T>::words > 1) { gq_tab_load<T>(tab); __syncthreads(); }
         for (int u_ = blockIdx.y; u_ < (phase >> 4); u_ += gridDim.y)
-        {
-            gq_moe_dn_body_c_u<T, L, MQ, KK>(hq, hd, uq, un, addr, down_off, row_bytes, K, N, yd, rec_u, 1, u_);
-            __syncthreads();
-        }
+            gq_moe_dn_body_c_u<T, L, MQ, KK>(hq, hd, uq, un, addr, down_off, row_bytes, K, N, yd, rec_u, 1, u_, tab);
     }
-    else gq_moe_dn_body_c_u<T, L, MQ, KK>(hq, hd, uq, un, addr, down_off, row_bytes, K, N, yd, rec_u, phase, blockIdx.y);
+    else
+    {
+        const int u = blockIdx.y;
+        const int cnt = un[u];
+        if (cnt == 0 || addr[u] == 0) return;
+        if (phase != 2 && ((rec_u[u] >= 0) != (phase == 1))) return;
+        if constexpr (GqTab<T>::words > 1) { gq_tab_load<T>(tab); __syncthreads(); }
+        gq_moe_dn_body_c_u<T, L, MQ, KK>(hq, hd, uq, un, addr, down_off, row_bytes, K, N, yd, rec_u, phase, u, tab);
+    }
 }
 template <int T, int MQ> __device__ void gq_moe_dn_t_c(const int* __restrict__ hq, const float* __restrict__ hd, const int* __restrict__ uq,
                                                const int* __restrict__ un, const unsigned long long* __restrict__ addr,
@@ -3443,16 +3498,15 @@ template <int T> __device__ __forceinline__ void hg8_dec(const uint32_t* r, int*
     else if constexpr (T == GT_IQ3_XXS)
     {
         const unsigned* grid = (const unsigned*) tab;
-        const unsigned char* ks = (const unsigned char*) (tab + 128);
         const unsigned aux = r[3];
 #pragma unroll
         for (int l = 0; l < 4; ++l)
         {
             const unsigned iw = l < 2 ? r[1] : r[2];
             const int sh = 16 * (l & 1);
-            const unsigned sg = ks[(aux >> (7 * l)) & 127];
-            w[2 * l] = sapply(grid[(iw >> sh) & 255], smask4(sg));
-            w[2 * l + 1] = sapply(grid[(iw >> (sh + 8)) & 255], smask4(sg >> 4));
+            const unsigned sg = ksign_iq2xs((aux >> (7 * l)) & 127u);
+            w[2 * l] = sapply_b(grid[(iw >> sh) & 255], sg);
+            w[2 * l + 1] = sapply_b(grid[(iw >> (sh + 8)) & 255], sg >> 4);
         }
         s0 = s1 = dh * (0.5f + (float) (aux >> 28)) * 0.5f;
     }
@@ -3581,7 +3635,6 @@ template <int T> __device__ __forceinline__ void hg8_half(const uint32_t* r, con
         }
         if constexpr (T == GT_IQ3_XXS) { L[1][0] = L[0][0]; L[1][1] = L[0][1]; H[1][0] = H[0][0]; H[1][1] = H[0][1]; }
         const unsigned qh = (r[0] >> 16) & 255u;
-        const unsigned char* ks = (const unsigned char*) (tab + 128);
 #pragma unroll
         for (int l = 0; l < 4; ++l)
         {
@@ -3598,7 +3651,7 @@ template <int T> __device__ __forceinline__ void hg8_half(const uint32_t* r, con
                 const unsigned iw = l < 2 ? r[1] : r[2];
                 const int sh = 16 * (l & 1);
                 gw[0] = grid[(iw >> sh) & 255]; gw[1] = grid[(iw >> (sh + 8)) & 255];
-                sg = ks[(r[3] >> (7 * l)) & 127];
+                sg = ksign_iq2xs((r[3] >> (7 * l)) & 127u);
             }
             const int sci = T == GT_IQ2_S ? (l >> 1) : 0;
 #pragma unroll

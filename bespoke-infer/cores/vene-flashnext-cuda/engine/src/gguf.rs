@@ -186,8 +186,8 @@ pub struct GgKernels {
     pub hc_upmix2rt: CudaFunction,
     pub stage_part: CudaFunction,
     pub addr_mapped: CudaFunction,
-    /// cuda L-141: two-rows-per-lane-group GEMVs (Q6_K / Q8_0) by (type, lanes 16 / 32).
-    pub gq2: HashMap<(GgmlType, usize), CudaFunction>,
+    /// cuda L-141 + NT specialization: (type, lanes_key 16/32/116/132, nt 1/2/4/8).
+    pub gq2: HashMap<(GgmlType, usize, usize), CudaFunction>,
     pub gq_dn: HashMap<(GgmlType, usize), CudaFunction>,
     pub gq_uniq: CudaFunction,
     pub gq_plan: CudaFunction,
@@ -359,9 +359,11 @@ impl GgKernels {
             }
         }
         for t in [GgmlType::Q6_K, GgmlType::Q8_0] {
-            // lanes 16 / 32 with R = 2; 116 / 132: the same lanes with R = 1 (cuda L-150)
+            // lanes 16 / 32 with R = 2; 116 / 132: the same lanes with R = 1 (cuda L-150), specialized for nt in {1, 2, 4, 8}
             for l in [16usize, 32, 116, 132] {
-                k.gq2.insert((t, l), m.load_function(&format!("gq_gemv2_{}_{l}", suffix(t)?))?);
+                for (nt, sfx) in [(1usize, "_t1"), (2, "_t2"), (4, "_t4"), (8, "")] {
+                    k.gq2.insert((t, l, nt), m.load_function(&format!("gq_gemv2_{}_{l}{sfx}", suffix(t)?))?);
+                }
             }
         }
         for t in TYPES {
