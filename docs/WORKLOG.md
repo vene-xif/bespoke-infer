@@ -2213,3 +2213,11 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
 - Next: bisect the IQ2_S / IQ4_XS loss (sapply_b vs smask4, codebook load placement, forceinline); served A/B of the
   refined build (8k / 32k same text); explain the 128k text difference; then #2 (QSA_G at ≥128k is an existing switch).
 - State: GPU paused by the owner 2026-11-19 ~23:50; nothing running on VENE.
+
+## Neon #2.1 QSA_G at depth; #1 kernels served · 2026-11-20 (L-233)
+- Tried: BESPOKE_QSA_G=1 at 128k / 256k (served greedy A/B, dabl qg) → byte-identical, −4.5 / −0.2 % (128k), −2.0 / −0.8 %
+  (256k), never slower → on in the GGUF bundle config. Refined #1 kernel build vs base at 8k / 32k (dabl k2) → about
+  −1 %, noisy, kept.
+- Learned: greedy text can differ run to run at 32k even for one binary (k1 vs k2 base s11): compare same-text pairs only.
+- Next: #2.2 qsa_select_core rewrite and fp16 block keys at depth; IQ2_S guq bisect (L-232); then audit Batch A.
+- State: nothing running on VENE (two.sh finished).

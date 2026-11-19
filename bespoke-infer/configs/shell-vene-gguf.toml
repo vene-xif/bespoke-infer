@@ -22,6 +22,9 @@ load_timeout_s = 1800
 BESPOKE_GGUF = "/mnt/barbara/bespoke/models/Qwen3.8-Flash-Next-UD-IQ3_XXS-gguf/UD-IQ3_XXS"
 # CPU tier: two missed experts per layer on 5 pinned workers, the engine's own threads on cores 0-1 (Strata's layout);
 # multi-seed 13.6 -> 12.7 ms per token, 21-case KL 0.1322 -> 0.1338 (cuda L-138).
+# Decode QSA scores in one pass over the block keys (qsa_score_g; cuda L-233): byte-identical, served greedy 128k −4.5 /
+# −0.2 %, 256k −2.0 / −0.8 % ms/token (L-193 at 8k / 32k: −1.4 %). BESPOKE_QSA_G=0: the per-row kernels.
+BESPOKE_QSA_G = "1"
 BESPOKE_GQ_CPU = "2"
 BESPOKE_GQ_CPU_THREADS = "6"  # 6 participants (Strata: its dispatch thread computes too); cuda L-182
 BESPOKE_CPU_PIN = "0,2,4,6,8,10"

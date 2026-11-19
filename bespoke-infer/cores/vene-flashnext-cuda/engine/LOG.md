@@ -3469,3 +3469,14 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
   base), IQ4_XS guq 308 → 319 (4 launches only), the rest at base. Net estimate ≈ −0.1 ms / token. Open: the remaining
   IQ2_S / IQ4_XS loss (candidates: sapply_b, codebook load hoisted out of the per-expert body, __forceinline__ bodies);
   a served A/B of the refined build was not run yet (GPU paused by the owner).
+
+## L-233 · QSA_G at depth adopted in the bundle (neon #2.1); refined #1 kernels served
+- neon audit #2.1 (reopen of L-193 at ≥ 128k): BESPOKE_QSA_G=1 (qsa_score_g, one pass over the block keys) vs the
+  per-row kernels, served greedy (sim/dabl.sh qg, seeds 11 / 22): identical text in all four pairs (byte-identical);
+  128k 12.36 → 11.80 (−4.5 %), 12.42 → 12.40 (−0.2 %); 256k 13.01 → 12.75 (−2.0 %), 12.80 → 12.70 (−0.8 %) ms/token.
+  Never slower; L-193 had −1.4 % at 8k / 32k. Now on in configs/shell-vene-gguf.toml (BESPOKE_QSA_G=0: off).
+  Not done: #2.1's fp16 block keys, #2.2's qsa_select_core rewrite.
+- Refined #1 build (vfc-neon2) vs base (vfc-b5a8cf0), served greedy (sim/dabl.sh k2): 8k same text −1.4 / +2.7 %;
+  32k s22 same text −3.4 %, s11 texts differed (the base binary's own s11 32k text also differed from its k1 run:
+  run-to-run, not the kernels). Mean ≈ −1 %, within noise, consistent with ncu (≈ −0.1 ms / token). Kept
+  (byte-identical, kernel-level net win).
