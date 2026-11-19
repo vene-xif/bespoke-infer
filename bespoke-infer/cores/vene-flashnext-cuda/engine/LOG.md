@@ -3297,3 +3297,10 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
 - Against g12 our sampled decode is 7-10 % slower where Strata drifted +1..+10 %: one of L-216..L-218 costs in
   production although the in-run A/Bs favoured them (the in-run arms are not the production path: e.g. BESPOKE_PCIE_FRAC_B
   routes both arms through the A/B planner). Next: served A/B backing each out (sim/dabl.sh rgr).
+
+## L-220 · L-218 reverted: Strata's MoE pipeline costs in production (served −4.7 % / −12 % without it)
+- Served A/B backing each L-216..L-218 change out (sim/dabl.sh rgr, seeds 11 / 22 / 33, interleaved, means, ms/token):
+  current dec32k 11.23 / dec128k 12.85; without the Strata pipe 10.70 / 11.35 (32k better in 3 of 3 seeds); cut 0.7
+  11.42 / 12.77; n-gram warm-ahead off 11.23 / 12.52. The pipe is out of the bundle again; 0.85 and the warm-ahead stay.
+- Lesson: an in-run A/B of a path switch (BESPOKE_PCIE_FRAC_B) also changes arm 0 (the A/B planner path); check a
+  path change in production configs (served, several seeds) before adopting.
