@@ -5,9 +5,11 @@ default /mnt/barbara/bespoke/sim/calib/inputs.json); CELLS (e.g. 8k-code,8k-pros
 prompts of each (default all). Sampling as depth_points.py (the owner's: temperature 1.0, top-p 0.95, top-k 20, the two
 thinking tags biased by -100); seed per prompt = SEED_BASE + prompt index; DEC_N decoded tokens (default 512).
 
-AB_REQ=N (engine with BESPOKE_AB_ARMS and BESPOKE_NO_REUSE=1): each prompt is first primed by an unmeasured prefill
-(max_tokens 1; the KV cache grows on a depth's first request and keeps that size), then decoded once per arm (request
-field bespoke_ab_arm) with the same seed, arm order rotated per prompt. One warm-up per arm first.
+AB_REQ=N (engine with BESPOKE_AB_ARMS and BESPOKE_NO_REUSE=1): each depth's first prompt is first primed by an unmeasured
+prefill (max_tokens 1; the KV cache grows on a depth's first request and keeps that size, and the engine re-snapshots its
+expert cache at the next request), then every prompt is decoded once per arm (request field bespoke_ab_arm) with the
+same seed, arm order rotated per prompt. One warm-up per arm first. NPROMPT_<depth> (e.g. NPROMPT_256k=4) overrides
+NPROMPT per depth.
 
 Output: OUT_DIR/runs.jsonl, one line per request: cell, index, arm, seed, engine timings (prompt / predicted n and ms,
 drafts, accepted), wall start / end, md5 of the text.
@@ -47,12 +49,17 @@ def main():
     for a in (range(nab) if nab else [None]):
         post(url, hello, 128, 1, a)
     f = open(f"{out}/runs.jsonl", "a")
+    primed = None
     for ci, name in enumerate(names):
-        for i, msgs in enumerate(cells[name][:nprompt or None]):
+        depth = name.split("-")[0]
+        k_n = int(os.environ.get(f"NPROMPT_{depth}", nprompt))
+        for i, msgs in enumerate(cells[name][:k_n or None]):
             seed = base + i
             plan = [None]
             if nab:
-                post(url, msgs, 1, seed)   # prime
+                if primed != depth:
+                    post(url, msgs, 1, seed)   # prime
+                    primed = depth
                 plan = [(k + i + ci) % nab for k in range(nab)]
             for arm in plan:
                 try:
