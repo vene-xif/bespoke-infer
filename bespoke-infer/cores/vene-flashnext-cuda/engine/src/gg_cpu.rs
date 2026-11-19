@@ -108,6 +108,21 @@ pub(crate) fn split_num() -> Option<i32> {
     })
 }
 
+/// split_num as the current in-run A/B arm sees it: BESPOKE_PCIE_SPLIT through `ab_var` (per-arm overrides of
+/// BESPOKE_AB_ARMS), cached per arm; the pipeline's own split (pcie_num) wins as in split_num. Arm 0 = split_num.
+pub(crate) fn split_num_arm() -> Option<i32> {
+    static V: [std::sync::OnceLock<Option<i32>>; 8] = [const { std::sync::OnceLock::new() }; 8];
+    let a = (bespoke_cpu::ab_arm() as usize).min(7);
+    if a == 0 || bespoke_cpu::ab_arms().is_none() {
+        return split_num();
+    }
+    *V[a].get_or_init(|| {
+        pcie_num().or_else(|| {
+            bespoke_cpu::ab_var("BESPOKE_PCIE_SPLIT").and_then(|v| v.parse::<f64>().ok()).map(|f| ((f * 256.0 + 0.5) as i32).clamp(0, 256))
+        })
+    })
+}
+
 /// BESPOKE_PCIE_FRAC_B (measurement): the PCIe share of A/B arm 1 (BESPOKE_AB), in both planners; `ours` = our split
 /// (the first BESPOKE_GQ_CPU misses to the CPU, the rest staged) in arm 1, -1 here (SD1: either planner in either arm).
 pub(crate) fn pcie_num_b() -> Option<i32> {
@@ -217,7 +232,7 @@ impl GgCpu {
                             // Strata's split (pcie_num): the first nmiss - ((nmiss · pcie_num) >> 8) misses, no cap
                             let pn_now = match pcie_num_b() {
                                 Some(b) if bespoke_cpu::ab_arm() == 1 => (b >= 0).then_some(b),
-                                _ => split_num(),
+                                _ => split_num_arm(),
                             };
                             let cap = match pn_now {
                                 Some(pn) => {

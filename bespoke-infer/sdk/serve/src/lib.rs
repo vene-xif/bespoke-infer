@@ -129,6 +129,11 @@ pub trait Backend {
     fn draft_topk(&mut self, _prev: u32, _offset: usize) -> anyhow::Result<Option<Vec<(u32, f32)>>> {
         Ok(None)
     }
+    /// The last `draft_topk` step's top-1 probability under the full softmax of the drafter's head (Strata's
+    /// confidence measure), when the backend computed it; None: only the top-32 estimate is available.
+    fn draft_conf(&mut self) -> Option<f32> {
+        None
+    }
     /// The draft chain ended with `last` (a verify row no `draft_topk` call was given): read its inputs ahead.
     fn draft_end(&mut self, _last: u32) {}
     /// Feed `toks` as one batched step; logits after each of them.

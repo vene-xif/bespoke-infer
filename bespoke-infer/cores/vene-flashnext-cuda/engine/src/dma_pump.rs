@@ -97,10 +97,18 @@ impl DmaPump {
                 let (mut n_posts, mut issue_s, mut dma_ms, mut dma_bytes, mut dma_n) = (0u64, 0f64, 0f64, 0usize, 0u64);
                 let head = unsafe { &*(ring as *const std::sync::atomic::AtomicU32) };
                 let mut last = 0u32;
+                // In-run A/B with copy-engine staging in some arms only (BESPOKE_STAGE_DMA_AB=1, feature `dma`): park while
+                // the current arm does not use it (checked every 200 us; the arm switches before a window's draft phase),
+                // so the other arms run without a spinning thread (calibration plan §2.6).
+                let ab_only = std::env::var("BESPOKE_STAGE_DMA_AB").as_deref() == Ok("1");
                 while !stop.load(Ordering::Relaxed) {
                     let k = head.load(Ordering::Acquire);
                     if k == last {
-                        std::hint::spin_loop();
+                        if ab_only && !bespoke_cpu::ab_feature("dma") {
+                            std::thread::sleep(std::time::Duration::from_micros(200));
+                        } else {
+                            std::hint::spin_loop();
+                        }
                         continue;
                     }
                     let mut kk = last;

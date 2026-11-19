@@ -2137,8 +2137,11 @@ pub struct Engine<'a> {
     /// MTP draft graphs per (attention bucket, pick mode): mode 0 both picks (old kernels), 1 argmax only, 2 top-32 only
     /// (BESPOKE_PICK2=1: two-phase pick kernels, only the one the caller reads).
     /// [bucket + 6 · in-run A/B arm]
-    graphs_mtp: [Option<cudarc::driver::CudaGraph>; 12],
+    graphs_mtp: [Option<cudarc::driver::CudaGraph>; 64],
     pub(crate) mtp_mode: usize,
+    /// The last sampled draft step's top-1 probability under the full softmax of the draft head (Strata's confidence
+    /// measure), when computed (mode 3: BESPOKE_SPEC_CONF=full per arm, or BESPOKE_SPEC_CALIB set); None otherwise.
+    pub draft_pfull: Option<f32>,
     /// Sampling candidates instead of full logits (BESPOKE_CANDS, N.3): step / step_multi2 put each row's top-32
     /// (id, logit) here and return empty logit rows.
     pub cands_mode: bool,
@@ -3693,6 +3696,7 @@ impl<'a> Engine<'a> {
             graphs: [None, None],
             graphs_mtp: std::array::from_fn(|_| None),
             mtp_mode: 0,
+            draft_pfull: None,
             cands_mode: false,
             last_cands: vec![],
             mtp_pick_i: s.alloc_zeros::<i32>(1)?,
@@ -5226,8 +5230,11 @@ impl<'a> Engine<'a> {
     /// MTP draft's top-32 (token, logit) pairs, descending (approximate top-k; for sampled drafts).
     pub fn mtp_draft_topk(&mut self, next_token: u32, offset: usize) -> Result<Vec<(u32, f32)>> {
         let t0 = std::time::Instant::now();
-        self.mtp_mode = if Self::pick2() { 2 } else { 0 };
-        self.mtp_run(next_token, offset, true)?;
+        // mode 3 (draft-policy-calibration.md, factor D): the top-32 and the full-softmax top-1 probability
+        let full = bespoke_cpu::ab_var("BESPOKE_SPEC_CONF").as_deref() == Some("full") || std::env::var("BESPOKE_SPEC_CALIB").is_ok();
+        self.mtp_mode = if Self::pick2() { if full { 3 } else { 2 } } else { 0 };
+        let r = self.mtp_run(next_token, offset, true)?;
+        self.draft_pfull = if r.len() == 2 { Some(r[1]) } else { None };
         let t1 = std::time::Instant::now();
         if self.dpub_dev != 0 {
             // spin on the sequence word (Strata's MtpDrafter: cpu pause, a stream query every 1,024 spins)
@@ -5444,7 +5451,7 @@ impl<'a> Engine<'a> {
         self.pos = p;
         let graphs_on = greedy_only && self.prof.is_none() && std::env::var("BESPOKE_GRAPH").as_deref() != Ok("0");
         let r = if graphs_on {
-            let bucket = (!dense) as usize + 2 * self.mtp_mode + 6 * bespoke_cpu::ab_arm() as usize;
+            let bucket = (!dense) as usize + 2 * self.mtp_mode + 8 * (bespoke_cpu::ab_arm() as usize).min(7);
             let res = (|| -> Result<()> {
                 if self.graphs_mtp[bucket].is_none() {
                     if vram_log_on() {
@@ -8029,7 +8036,7 @@ impl<'a> Engine<'a> {
         // (BESPOKE_MOE_SERIAL=1: in line, as Strata's STRATA_VERIFY_PROFILE runs it, for stage-by-stage comparison)
         let pn: i32 = crate::gg_cpu::pcie_num().unwrap_or(-1);
         // the planners' split: the pipeline's, or BESPOKE_PCIE_SPLIT on our pipeline (cuda L-221)
-        let psplit: i32 = crate::gg_cpu::split_num().unwrap_or(-1);
+        let psplit: i32 = crate::gg_cpu::split_num_arm().unwrap_or(-1);
         let (abp, pnb): (u64, i32) = match (crate::gg_cpu::pcie_num_b(), self.gg_cpu.as_ref()) {
             (Some(b), Some(g)) => (g.ab_dev, b),
             _ => (0, psplit),

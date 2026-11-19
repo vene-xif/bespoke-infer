@@ -51,7 +51,27 @@ pub struct Job {
 /// ms/token. BESPOKE_SPEC_PLAST=0: drop it (the old rule); in-run A/B arm 1 with BESPOKE_AB_FEATURE=plast: on.
 fn plast() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if bespoke_cpu::ab_arms().is_some() {
+        return bespoke_cpu::ab_var("BESPOKE_SPEC_PLAST").as_deref() != Some("0");
+    }
     *V.get_or_init(|| std::env::var("BESPOKE_SPEC_PLAST").as_deref() != Ok("0")) || bespoke_cpu::ab_feature("plast")
+}
+
+/// N-arm in-run A/B (BESPOKE_AB_ARMS): the arm of block `blk` — each cycle of n blocks visits every arm once, in an
+/// order shuffled per cycle from the request's seed (calibration plan §6.4).
+fn ab_arm_of(seed: u64, blk: usize, n: usize) -> usize {
+    let cycle = (blk / n) as u64;
+    let mut order: Vec<usize> = (0..n).collect();
+    let mut x = seed ^ cycle.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xab_ab_ab;
+    for i in (1..n).rev() {
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x ^= x >> 27;
+        x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^= x >> 31;
+        order.swap(i, (x % (i as u64 + 1)) as usize);
+    }
+    order[blk % n]
 }
 
 pub fn spec_strata() -> bool {
@@ -238,7 +258,7 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
     }
     let mut generated: Vec<u32> = vec![];
     let mut step_s = 0f64;
-    let k = if job.n_probs > 0 { 0 } else { backend.spec_k() };
+    let mut k = if job.n_probs > 0 { 0 } else { backend.spec_k() };
     let (mut n_drafted, mut n_accepted) = (0usize, 0usize);
     if k > 0 && job.max_tokens > 0 {
         // Speculative decoding: draft, verify [tok, drafts...] in one step, sample each verified row with the job's
@@ -256,25 +276,24 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
         // the sampler's (BESPOKE_SPEC_SAMPLE=0: exact-match acceptance of greedy drafts instead).
         let spec_sample = job.params.temperature > 0.0 && std::env::var("BESPOKE_SPEC_SAMPLE").as_deref() != Ok("0");
         // default 0.85 (cuda L-217: in-run A/B against 0.7 at 8k-256k, 15 of 18 arm pairs faster, −3..−5 % ms/token)
-        let spec_pmin0: f32 = std::env::var("BESPOKE_SPEC_PMIN").ok().and_then(|v| v.parse().ok()).unwrap_or(0.85);
+        let mut spec_pmin0: f32 = std::env::var("BESPOKE_SPEC_PMIN").ok().and_then(|v| v.parse().ok()).unwrap_or(0.85);
         // BESPOKE_SPEC_PMIN_DEEP=p (cuda L-202): the cut from BESPOKE_SPEC_PMIN_DEPTH (16,384) tokens of context on — a
         // looser cut paid at 32k (0.6: dec32k −2.4 %) and cost at 8k (+3.7 %). Unset: one cut.
         let spec_pmin_deep: Option<f32> = std::env::var("BESPOKE_SPEC_PMIN_DEEP").ok().and_then(|v| v.parse().ok());
         let pmin_depth: u64 = std::env::var("BESPOKE_SPEC_PMIN_DEPTH").ok().and_then(|v| v.parse().ok()).unwrap_or(16384);
-        let greedy_drafts = std::env::var("BESPOKE_SPEC_DRAFT").as_deref() == Ok("greedy");
+        let mut greedy_drafts = std::env::var("BESPOKE_SPEC_DRAFT").as_deref() == Ok("greedy");
         let ab_pmin: Option<f32> = std::env::var("BESPOKE_AB_PMIN").ok().and_then(|v| v.parse().ok());
         // D.S.W3: BESPOKE_SPEC_RULE=cost keeps drafting while the product of the drafts' gate probabilities stays >=
         // BESPOKE_SPEC_THETA (default 0.36 = (row + draft cost) / ms per token, WORKPLAN D.S.W3); default: the per-draft
         // BESPOKE_SPEC_PMIN cut. Exact either way (only the window length changes).
         // `auto` = the cost rule from BESPOKE_SPEC_DEPTH (24,576) tokens of context on, the pmin cut below. Default `pmin`
         // (L-123: seeded same-text A/B, the cost rule +0.3 ms per token at 32k and equal at 8k; L-122's win was text noise).
-        let rule = std::env::var("BESPOKE_SPEC_RULE").unwrap_or_else(|_| "pmin".into());
+        let mut rule = std::env::var("BESPOKE_SPEC_RULE").unwrap_or_else(|_| "pmin".into());
         let rule_depth: u64 = std::env::var("BESPOKE_SPEC_DEPTH").ok().and_then(|v| v.parse().ok()).unwrap_or(24576);
         let theta: f32 = std::env::var("BESPOKE_SPEC_THETA").ok().and_then(|v| v.parse().ok()).unwrap_or(0.36);
         const SALT_D: u64 = 0x5d4a_11c3_9e37_79b9;
         const SALT_A: u64 = 0x2545_f491_4f6c_dd1d;
         const SALT_R: u64 = 0x9e37_79b9_7f4a_7c15;
-        let prob = |d: &[(u32, f64)], t: u32| d.iter().find(|x| x.0 == t).map(|x| x.1).unwrap_or(0.0);
         // Prompt-lookup drafts (BESPOKE_LOOKUP=1, WORKPLAN N.3c): a lookup window replaces the MTP's when the policy
         // expects more tokens per ms from it; up to BESPOKE_LOOKUP_MAX drafts (verify windows hold 8 rows).
         let lookup_on = std::env::var("BESPOKE_LOOKUP").as_deref() == Ok("1");
@@ -321,10 +340,24 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
             let ts = std::time::Instant::now();
             // BESPOKE_AB: the arm for this round's drafts and verify
             if let Some(p) = ab_period {
-                let arm = ((rounds / p) % 2) as u8;
+                let arm = if bespoke_cpu::ab_arms().is_some() {
+                    ab_arm_of(job.params.seed, rounds / p, bespoke_cpu::ab_n()) as u8
+                } else {
+                    ((rounds / p) % 2) as u8
+                };
                 bespoke_cpu::AB_ARM.store(arm, std::sync::atomic::Ordering::Relaxed);
-                dt.cur_arm = arm as usize;
+                dt.cur_arm = (arm as usize).min(7);
+                if bespoke_cpu::ab_arms().is_some() {
+                    // the arm's own policy settings (calibration plan §2.6)
+                    if job.n_probs == 0 {
+                        k = backend.spec_k();
+                    }
+                    spec_pmin0 = bespoke_cpu::ab_var("BESPOKE_SPEC_PMIN").and_then(|v| v.parse().ok()).unwrap_or(0.85);
+                    greedy_drafts = bespoke_cpu::ab_var("BESPOKE_SPEC_DRAFT").as_deref() == Some("greedy");
+                    rule = bespoke_cpu::ab_var("BESPOKE_SPEC_RULE").unwrap_or_else(|| "pmin".into());
+                }
             }
+            let conf_full = bespoke_cpu::ab_var("BESPOKE_SPEC_CONF").as_deref() == Some("full");
             let (lk, lm) = if lookup_on { (sfx.propose(lmax), sfx.last_match()) } else { (vec![], 0) };
             if !lk.is_empty() {
                 lk_props += 1;
@@ -337,6 +370,8 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
                 let mut qs = vec![];
                 // D.S.W3 calibration (BESPOKE_SPEC_CALIB=file): each MTP draft's gate probability (full top-32 estimate).
                 let mut gate_ps: Vec<f32> = vec![];
+                // the calibration log's two confidence measures per draft (-1: not computed)
+                let (mut gate_full, mut gate_32): (Vec<f32>, Vec<f32>) = (vec![], vec![]);
                 let mut prev = tok;
                 if use_l > 0 {
                     // Lookup drafts are deterministic: q is a point mass, so a draft is accepted with probability p(d).
@@ -366,16 +401,24 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
                     // candidates) falls below the threshold — from the first draft on, as Strata's --spec-min-p (a window
                     // may be the verified token alone) and the greedy path (cuda LOG L-068). BESPOKE_SPEC_PMIN_FIRST=0:
                     // the old rule (always one draft).
-                    let cut_first = std::env::var("BESPOKE_SPEC_PMIN_FIRST").as_deref() != Ok("0");
+                    let cut_first = bespoke_cpu::ab_var("BESPOKE_SPEC_PMIN_FIRST").as_deref() != Some("0");
+                    // the draft's confidence: top-1 over its 32 candidates (ours; overestimates: the tail is missing from
+                    // the denominator) or, BESPOKE_SPEC_CONF=full (per arm), the full softmax of the drafter's head
+                    // (Strata's measure; draft-policy-calibration.md factor D)
+                    let p32 = {
+                        let m = c.iter().map(|x| x.1).fold(f32::NEG_INFINITY, f32::max);
+                        let z: f32 = c.iter().map(|x| (x.1 - m).exp()).sum();
+                        1.0 / z
+                    };
+                    let pfull = backend.draft_conf();
+                    let pconf = if conf_full { pfull.unwrap_or(p32) } else { p32 };
                     let at = plen + generated.len() as u64;
                     let spec_pmin = match spec_pmin_deep { Some(d) if at >= pmin_depth => d, _ => spec_pmin0 };
                     // in-run A/B (BESPOKE_AB): arm 1's confidence cut (BESPOKE_AB_PMIN), e.g. a tighter cut at depth
                     let spec_pmin = match ab_pmin { Some(p) if bespoke_cpu::ab_arm() == 1 => p, _ => spec_pmin };
                     if forced.is_some() {
                     } else if rule == "cost" || (rule == "auto" && at >= rule_depth) {
-                        let m = c.iter().map(|x| x.1).fold(f32::NEG_INFINITY, f32::max);
-                        let z: f32 = c.iter().map(|x| (x.1 - m).exp()).sum();
-                        let chain: f32 = gate_ps.iter().product::<f32>() * (1.0 / z);
+                        let chain: f32 = gate_ps.iter().product::<f32>() * pconf;
                         if chain < theta {
                             break;
                         }
@@ -386,9 +429,7 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
                             break;
                         }
                     } else if (j > 0 || cut_first) && spec_pmin > 0.0 {
-                        let m = c.iter().map(|x| x.1).fold(f32::NEG_INFINITY, f32::max);
-                        let z: f32 = c.iter().map(|x| (x.1 - m).exp()).sum();
-                        if 1.0 / z < spec_pmin {
+                        if pconf < spec_pmin {
                             // SD2b (Strata's MtpDrafter::draft: every computed draft is proposed): propose this draft, then
                             // stop (BESPOKE_SPEC_PLAST=0: drop it)
                             if plast() {
@@ -398,11 +439,9 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
                             }
                         }
                     }
-                    {
-                        let m = c.iter().map(|x| x.1).fold(f32::NEG_INFINITY, f32::max);
-                        let z: f32 = c.iter().map(|x| (x.1 - m).exp()).sum();
-                        gate_ps.push(1.0 / z);
-                    }
+                    gate_ps.push(pconf);
+                    gate_full.push(pfull.unwrap_or(-1.0));
+                    gate_32.push(p32);
                     // BESPOKE_SPEC_DRAFT=greedy (D.S W1.2, Strata's default): the drafter's argmax, q a point mass —
                     // accepted with probability p(d), a rejection drawn from p without d (the residual below): exact.
                     // The candidates are descending, ties by lower id (argmax_final's rule). Default: q-sampled drafts.
@@ -425,6 +464,8 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
                     drafts.truncate(d);
                     qs.truncate(d);
                     gate_ps.truncate(d);
+                    gate_full.truncate(d);
+                    gate_32.truncate(d);
                 }
                 if let (Some(&last), false) = (drafts.last(), use_l > 0 || strata_drafts) {
                     backend.draft_end(last);
@@ -457,9 +498,10 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
                         Some(c) => crate::sampler::dist_cands(&c[j], &job.params),
                         None => crate::sampler::dist(&ls[j], &job.params, &generated),
                     };
-                    let (pp, qq) = (prob(&pd, d), prob(&qs[j], d));
                     let u = crate::sampler::uniform(job.params.seed ^ SALT_A, pos);
-                    if u * qq < pp {
+                    let ur = crate::sampler::uniform(job.params.seed ^ SALT_R, pos);
+                    let rej = crate::sampler::spec_accept(&pd, &qs[j], d, u, ur);
+                    if rej.is_none() {
                         accepted += 1;
                         keep += 1;
                         if job.stop_ids.contains(&d) {
@@ -479,12 +521,8 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
                         }
                         continue;
                     }
-                    // Rejected: draw from the residual max(0, p - q) (p itself if it vanishes).
-                    let mut r: Vec<(u32, f64)> = pd.iter().map(|&(t, pv)| (t, (pv - prob(&qs[j], t)).max(0.0))).filter(|x| x.1 > 0.0).collect();
-                    if r.is_empty() {
-                        r = pd.clone();
-                    }
-                    next = Some(crate::sampler::draw(&r, crate::sampler::uniform(job.params.seed ^ SALT_R, pos)));
+                    // Rejected: the residual max(0, p - q) draw (sampler::spec_accept; exactness test there).
+                    next = rej;
                     break;
                 }
                 let ta0 = std::time::Instant::now();
@@ -498,8 +536,12 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
                         let ms = ts.elapsed().as_secs_f64() * 1e3;
                         let at = plen + generated.len() as u64 - (keep as u64 - 1);
                         let (dms, vms) = ((tv0 - ts).as_secs_f64() * 1e3, (tv1 - tv0).as_secs_f64() * 1e3);
+                        // columns: confidence used, j, accepted, rows, round ms, position, draft ms, verify ms, top-32 confidence,
+                        // full-softmax confidence (-1: not computed), arm
+                        let arm = bespoke_cpu::ab_arm();
                         for (j, p) in gate_ps.iter().enumerate() {
-                            let _ = writeln!(f, "{p:.5} {j} {} {} {ms:.2} {at} {dms:.3} {vms:.3}", (j + 1 < keep) as u8, rows.len());
+                            let _ = writeln!(f, "{p:.5} {j} {} {} {ms:.2} {at} {dms:.3} {vms:.3} {:.5} {:.5} {arm}", (j + 1 < keep) as u8, rows.len(),
+                                             gate_32[j], gate_full[j]);
                         }
                     }
                 }
@@ -1182,10 +1224,10 @@ struct DecTiming {
     samples: [Vec<(f64, f64)>; 9],
     cur_v: f64,
     /// BESPOKE_AB: per arm, per window rows T, window seconds (medians per arm)
-    ab: [[Vec<f64>; 9]; 2],
+    ab: [[Vec<f64>; 9]; 8],
     cur_arm: usize,
     /// BESPOKE_AB per arm: [windows, rows, kept tokens, seconds]
-    ab_sum: [[f64; 4]; 2],
+    ab_sum: [[f64; 4]; 8],
     cur_rows: usize,
     /// every window in order: (rows, draft s, verify s, total s, kept) for BESPOKE_DEC_TIMING_DUMP
     seq: Vec<(usize, f64, f64, f64, usize)>,
@@ -1287,7 +1329,30 @@ impl Drop for DecTiming {
                 format!("arm{k}: {} windows, {:.2} tokens / window, {:.2} drafts / window, accept {:.3}, {:.2} ms / window, {:.3} ms / token",
                         x[0], x[2] / w, (x[1] - x[0]) / w, (x[2] - x[0]) / (x[1] - x[0]).max(1.0), x[3] * 1e3 / w, x[3] * 1e3 / x[2].max(1.0))
             };
-            eprintln!("[decode timing] A/B per arm: {} | {}", arm(0), arm(1));
+            let n = bespoke_cpu::ab_n().clamp(2, 8);
+            let names = bespoke_cpu::ab_names();
+            let all: Vec<String> = (0..n).map(|k| {
+                let a = arm(k);
+                match (bespoke_cpu::ab_arms().is_some(), names.get(k)) {
+                    (true, Some(nm)) => a.replacen(&format!("arm{k}:"), &format!("arm{k} {nm}:"), 1),
+                    _ => a,
+                }
+            }).collect();
+            eprintln!("[decode timing] A/B per arm: {}", all.join(" | "));
+            if bespoke_cpu::ab_arms().is_some() {
+                // per window width, each arm's median window vs arm 0's (the cost curves of calibration §5b)
+                for t in 1..9 {
+                    let m = |v: &Vec<f64>| -> Option<(f64, usize)> {
+                        let mut w = v.clone();
+                        w.sort_by(|a, b| a.total_cmp(b));
+                        (!w.is_empty()).then(|| (w[w.len() / 2] * 1e3, w.len()))
+                    };
+                    let row: Vec<String> = (0..n).filter_map(|k| m(&self.ab[k][t]).map(|(v, c)| format!("arm{k} {v:.2} (n={c})"))).collect();
+                    if !row.is_empty() {
+                        eprintln!("[decode timing] A/B T{t} window medians (ms): {}", row.join(", "));
+                    }
+                }
+            }
         }
     }
 }

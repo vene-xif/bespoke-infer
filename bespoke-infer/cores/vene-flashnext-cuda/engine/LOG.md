@@ -3338,3 +3338,17 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
   (ours +2.0 % faster), 32k 10.40 vs 10.77 (−3.4 %), 128k 11.46 vs 12.74 (−10.1 %), 256k 12.49 vs 12.40 (+0.8 %); greedy
   9.24 / 9.90 / 11.14 / 10.80 vs 10.10 / 10.78 / 11.55 / 12.54 (−8.5 / −8.1 / −3.5 / −13.9 %). n = 4 sampled / 2 greedy
   per point and engine; single runs vary ±5-8 %.
+
+## L-224 · Calibration engine work (draft-policy-calibration.md §2.6 / §5b): N-arm in-run A/B, full-softmax confidence
+- `BESPOKE_AB_ARMS="name0:;name1:VAR=v,VAR2=w;name2:FEATURES=a+b"` (crates/cpu, ≤ 8 arms, arm 0 = no overrides): per-arm
+  BESPOKE_SPEC_K / SPEC_PMIN / SPEC_PLAST / SPEC_CONF / SPEC_DRAFT / SPEC_RULE / PCIE_SPLIT (miss split, factor M) and
+  features; arms shuffled per cycle by seed; verify graphs keyed per arm (64 buckets); report per arm and per width.
+- Factor N (staging path): BESPOKE_STAGE_DMA=1 + BESPOKE_STAGE_DMA_AB=1 + arm FEATURES=dma; the pump thread parks
+  (200 us sleeps) in arms without it. Caveat: STAGE_DMA=1 turns slot relabelling off process-wide, so arm 0 of such a run
+  is not production; the A/A guard covers it.
+- Factor D (confidence measure): draft mode 3 computes the full-softmax top probability beside the top-32 one when an arm
+  sets BESPOKE_SPEC_CONF=full or BESPOKE_SPEC_CALIB is set; the calib log gains columns p32, pfull, arm;
+  tools/spec_calib.py replays either (--conf used|p32|full, --arm N).
+- Acceptance rule moved into sampler::spec_accept (same arithmetic); chi-square exactness test over q-sampled and argmax
+  drafts (disjoint supports, point masses, ties, p = q, q ⊃ p): passes; a residual without "− q" fails it (χ² 10,639).
+- Unmeasured; no default changes.

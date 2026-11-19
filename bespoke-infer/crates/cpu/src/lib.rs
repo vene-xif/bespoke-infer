@@ -23,9 +23,13 @@ pub fn ab_arm() -> u8 {
 }
 
 /// BESPOKE_AB_FEATURE=a,b,…: host-side variants under test, on in arm 1. Verify graphs are captured per arm, so a
-/// choice made at capture (a kernel, a launch shape) switches with the arm too.
+/// choice made at capture (a kernel, a launch shape) switches with the arm too. With BESPOKE_AB_ARMS, an arm's
+/// FEATURES=a+b entry lists its own (any arm).
 pub fn ab_feature(name: &str) -> bool {
     static F: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    if let Some(arms) = ab_arms() {
+        return arms.get(ab_arm() as usize).is_some_and(|a| a.features.iter().any(|x| x == name));
+    }
     ab_arm() == 1
         && F.get_or_init(|| {
             let f: Vec<String> = std::env::var("BESPOKE_AB_FEATURE").map(|v| v.split(',').map(|x| x.trim().to_string()).collect()).unwrap_or_default();
@@ -34,6 +38,74 @@ pub fn ab_feature(name: &str) -> bool {
         })
             .iter()
             .any(|x| x == name)
+}
+
+/// One arm of an N-arm in-run A/B (docs/plans/draft-policy-calibration.md §2.4 / §2.6).
+pub struct AbArm {
+    pub name: String,
+    /// VAR=value overrides read through `ab_var` while this arm runs
+    pub vars: Vec<(String, String)>,
+    pub features: Vec<String>,
+}
+
+/// BESPOKE_AB_ARMS="name0:;name1:VAR=v,VAR2=w;name2:FEATURES=a+b,VAR=v" — N arms (≤ 8) switched per block of windows by
+/// the server (BESPOKE_AB = block length). Arm 0 must carry no overrides: it is the production path (the guard of
+/// §2.6: an arm switch must not change arm 0's path). Values containing ',' are written with '+'. None: not set.
+pub fn ab_arms() -> Option<&'static Vec<AbArm>> {
+    static A: std::sync::OnceLock<Option<Vec<AbArm>>> = std::sync::OnceLock::new();
+    A.get_or_init(|| {
+        let spec = std::env::var("BESPOKE_AB_ARMS").ok()?;
+        let arms: Vec<AbArm> = spec
+            .split(';')
+            .map(str::trim)
+            .filter(|x| !x.is_empty())
+            .take(8)
+            .map(|arm| {
+                let (name, rest) = arm.split_once(':').unwrap_or((arm, ""));
+                let mut vars = vec![];
+                let mut features = vec![];
+                for kv in rest.split(',').map(str::trim).filter(|x| !x.is_empty()) {
+                    let (k, v) = kv.split_once('=').unwrap_or((kv, "1"));
+                    if k == "FEATURES" {
+                        features.extend(v.split('+').map(|x| x.to_string()));
+                    } else {
+                        vars.push((k.to_string(), v.replace('+', ",")));
+                    }
+                }
+                AbArm { name: name.to_string(), vars, features }
+            })
+            .collect();
+        if arms.first().is_some_and(|a| !a.vars.is_empty() || !a.features.is_empty()) {
+            eprintln!("[ab] WARNING: arm 0 ({}) has overrides; arm 0 should be the production path", arms[0].name);
+        }
+        for (i, a) in arms.iter().enumerate() {
+            eprintln!("[ab] arm {i} {}: vars {:?} features {:?}", a.name, a.vars, a.features);
+        }
+        Some(arms)
+    })
+    .as_ref()
+}
+
+/// Number of in-run A/B arms: BESPOKE_AB_ARMS's count, else 2 (the BESPOKE_AB / BESPOKE_AB_FEATURE pair).
+pub fn ab_n() -> usize {
+    ab_arms().map_or(2, |a| a.len().max(1))
+}
+
+/// An environment setting as the current arm sees it: the arm's override (BESPOKE_AB_ARMS), else the process
+/// environment. Code switchable per arm reads its setting through this (per window, or at graph capture: graphs are
+/// keyed by the arm).
+pub fn ab_var(name: &str) -> Option<String> {
+    if let Some(a) = ab_arms().and_then(|arms| arms.get(ab_arm() as usize)) {
+        if let Some((_, v)) = a.vars.iter().find(|(k, _)| k == name) {
+            return Some(v.clone());
+        }
+    }
+    std::env::var(name).ok()
+}
+
+/// The arm names (for reports): BESPOKE_AB_ARMS's, else ["arm0", "arm1"].
+pub fn ab_names() -> Vec<String> {
+    ab_arms().map_or_else(|| vec!["arm0".into(), "arm1".into()], |a| a.iter().map(|x| x.name.clone()).collect())
 }
 
 pub const BLOCK: usize = 32;

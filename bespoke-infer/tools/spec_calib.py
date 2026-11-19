@@ -3,7 +3,10 @@
 
 Inputs
   --log FILE ...   BESPOKE_SPEC_CALIB logs of max-length windows (BESPOKE_SPEC_T_CYCLE=8, BESPOKE_SPEC_K=7): one line per
-                   draft "gate j accepted rows round_ms at draft_ms verify_ms" (accepted = the draft is in the kept prefix).
+                   draft "gate j accepted rows round_ms at draft_ms verify_ms [p32 pfull arm]" (accepted = the draft is in the
+                   kept prefix; p32 = top-32 confidence, pfull = full-softmax confidence or -1, arm = in-run A/B arm).
+  --conf C         gate column replayed: used (default), p32 or full (factor D; full needs BESPOKE_SPEC_CALIB's mode 3)
+  --arm N          only windows of A/B arm N
   --cost FILE      JSON {depth_band: {"verify": {T: ms}, "draft_step": ms}} from fixed-width runs (BESPOKE_SPEC_T_CYCLE,
                    BESPOKE_DEC_TIMING per-width means); depth bands are the context lengths the runs were made at.
 
@@ -19,22 +22,26 @@ verify(proposed + 1 rows). Predicted ms/token = Σ cost / Σ tokens.
 import argparse, itertools, json, sys
 
 
-def rounds_from(path):
-    rs, cur = [], None
+def rounds_from(path, conf="used", arm=None):
+    col = {"used": 0, "p32": 8, "full": 9}[conf]
+    ws = []   # windows: lists of split lines, a new one at each j == 0
     for line in open(path):
         f = line.split()
         if len(f) < 8:
             continue
-        g, j, acc, rows, _ms, at = float(f[0]), int(f[1]), int(f[2]), int(f[3]), float(f[4]), int(f[5])
-        if j == 0:
-            if cur:
-                rs.append(cur)
-            cur = {"g": [], "a": [], "at": at, "rows": rows}
-        if cur is not None:
-            cur["g"].append(g)
-            cur["a"].append(acc)
-    if cur:
-        rs.append(cur)
+        if f[1] == "0" or not ws:
+            ws.append([])
+        ws[-1].append(f)
+    rs = []
+    for w in ws:
+        if col and any(len(f) < 11 for f in w):
+            continue
+        if arm is not None and any(len(f) < 11 or int(f[10]) != arm for f in w):
+            continue
+        g = [float(f[col]) for f in w]
+        if min(g) < 0:   # confidence not computed
+            continue
+        rs.append({"g": g, "a": [int(f[2]) for f in w], "at": int(w[0][5]), "rows": int(w[0][3])})
     # keep full max-length windows only
     return [r for r in rs if r["rows"] == 8 and len(r["g"]) == 7]
 
@@ -70,10 +77,12 @@ def main():
     ap.add_argument("--log", nargs="+", required=True)
     ap.add_argument("--cost", required=True)
     ap.add_argument("--top", type=int, default=12)
+    ap.add_argument("--conf", choices=("used", "p32", "full"), default="used")
+    ap.add_argument("--arm", type=int)
     a = ap.parse_args()
     cost = {int(k): {"verify": {int(t): v for t, v in c["verify"].items()}, "draft_step": c["draft_step"]}
             for k, c in json.load(open(a.cost)).items()}
-    rs = [r for p in a.log for r in rounds_from(p)]
+    rs = [r for p in a.log for r in rounds_from(p, a.conf, a.arm)]
     if not rs:
         sys.exit("no max-length windows in the logs")
     bands = sorted(cost)

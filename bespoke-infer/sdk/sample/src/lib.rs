@@ -230,6 +230,21 @@ pub fn draw(d: &[(u32, f64)], u: f64) -> u32 {
     d.last().map(|x| x.0).unwrap_or(0)
 }
 
+/// One speculative acceptance step: draft `d` drawn from q (a point mass for argmax drafts), target distribution p.
+/// Accept with probability min(1, p(d) / q(d)) using `u`; on rejection draw from the residual max(0, p - q) with `ur`
+/// (p itself if it vanishes). Returns None when accepted, Some(token) otherwise. The emitted token is distributed as p.
+pub fn spec_accept(p: &[(u32, f64)], q: &[(u32, f64)], d: u32, u: f64, ur: f64) -> Option<u32> {
+    let prob = |x: &[(u32, f64)], t: u32| x.iter().find(|y| y.0 == t).map(|y| y.1).unwrap_or(0.0);
+    if u * prob(q, d) < prob(p, d) {
+        return None;
+    }
+    let mut r: Vec<(u32, f64)> = p.iter().map(|&(t, pv)| (t, (pv - prob(q, t)).max(0.0))).filter(|x| x.1 > 0.0).collect();
+    if r.is_empty() {
+        r = p.to_vec();
+    }
+    Some(draw(&r, ur))
+}
+
 fn argmax(l: &[f32]) -> u32 {
     let mut best = 0;
     for i in 1..l.len() {
@@ -327,6 +342,60 @@ mod cands_tests {
             assert!(cands_exact(&p));
             let cands: Vec<(u32, f32)> = order[..32].iter().map(|&t| (t, logits[t as usize])).collect();
             assert_eq!(dist(&logits, &p, &[]), dist_cands(&cands, &p), "case {case}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod spec_tests {
+    use super::{draw, spec_accept};
+
+    /// The emitted token (accepted draft or residual draw) is distributed as p for q-sampled and argmax drafts:
+    /// chi-square against p on synthetic cases (disjoint supports, point masses, ties, q ⊃ p, p ⊃ q).
+    #[test]
+    fn emitted_token_is_distributed_as_p() {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut u = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let cases: Vec<(Vec<(u32, f64)>, Vec<(u32, f64)>)> = vec![
+            (vec![(0, 0.5), (1, 0.3), (2, 0.2)], vec![(0, 0.2), (1, 0.2), (2, 0.6)]),
+            (vec![(0, 0.6), (1, 0.4)], vec![(2, 0.7), (3, 0.3)]),                       // disjoint supports
+            (vec![(0, 1.0)], vec![(0, 0.3), (1, 0.7)]),                                 // p a point mass
+            (vec![(0, 0.25), (1, 0.25), (2, 0.25), (3, 0.25)], vec![(1, 1.0)]),         // q a point mass (argmax draft)
+            (vec![(0, 0.4), (1, 0.4), (2, 0.2)], vec![(0, 0.5), (1, 0.5)]),             // ties
+            (vec![(0, 0.7), (1, 0.3)], vec![(0, 0.7), (1, 0.3)]),                       // p = q
+            (vec![(5, 0.1), (6, 0.9)], vec![(5, 0.1), (6, 0.8), (7, 0.1)]),             // q ⊃ p
+        ];
+        let n = 200_000;
+        for (ci, (p, q)) in cases.iter().enumerate() {
+            for argmax in [false, true] {
+                let qq: Vec<(u32, f64)> = if argmax {
+                    let m = q.iter().cloned().fold((u32::MAX, -1.0), |a, b| if b.1 > a.1 { b } else { a });
+                    vec![(m.0, 1.0)]
+                } else {
+                    q.clone()
+                };
+                let mut cnt = std::collections::HashMap::new();
+                for _ in 0..n {
+                    let d = draw(&qq, u());
+                    let t = spec_accept(p, &qq, d, u(), u()).unwrap_or(d);
+                    *cnt.entry(t).or_insert(0usize) += 1;
+                }
+                let mut chi = 0.0;
+                for &(t, pv) in p {
+                    let e = pv * n as f64;
+                    let o = *cnt.get(&t).unwrap_or(&0) as f64;
+                    chi += (o - e) * (o - e) / e;
+                }
+                let outside: usize = cnt.iter().filter(|(t, _)| !p.iter().any(|y| y.0 == **t)).map(|x| *x.1).sum();
+                assert_eq!(outside, 0, "case {ci} argmax {argmax}: token outside p's support");
+                // df <= 3: chi-square 99.99th percentile is 21.1
+                assert!(chi < 21.1, "case {ci} argmax {argmax}: chi-square {chi:.2} {cnt:?}");
+            }
         }
     }
 }

@@ -1442,7 +1442,8 @@ impl bespoke_serve::Backend for GpuBackend<'_> {
         // 3 drafts (Strata's --spec 4 window; cuda L-180: in-run A/B vs 4 drafts −0.4 % / −1.6 % ms/token at 8k / 32k);
         // in-run A/B BESPOKE_AB_FEATURE=k4: arm 1 drafts up to 4
         let def = if bespoke_cpu::ab_feature("k4") { 4 } else { 3 };
-        std::env::var("BESPOKE_SPEC_K").ok().and_then(|v| v.parse().ok()).unwrap_or(def).min(7)
+        // per in-run A/B arm (BESPOKE_AB_ARMS) through ab_var
+        bespoke_cpu::ab_var("BESPOKE_SPEC_K").and_then(|v| v.parse().ok()).unwrap_or(def).min(7)
     }
     fn draft(&mut self, last: u32, k: usize) -> Result<Vec<u32>> {
         if !self.spec_ready {
@@ -1516,6 +1517,9 @@ impl bespoke_serve::Backend for GpuBackend<'_> {
             self.eng.ngram.prefetch(ids);
         }
         Ok(Some(self.eng.mtp_draft_topk(prev, offset)?))
+    }
+    fn draft_conf(&mut self) -> Option<f32> {
+        self.eng.draft_pfull
     }
     fn draft_end(&mut self, last: u32) {
         // the last draft's n-gram rows (the other rows were read ahead by draft_topk), before the verify launch
