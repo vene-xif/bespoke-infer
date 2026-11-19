@@ -357,30 +357,15 @@ extern "C" __global__ void gg_swiglu(const float* __restrict__ g, const float* _
 }
 
 // Multi-row MoE combine: out[r][i] = Σ_k w[r nr + k] · yd[r nr + k][i] + σ(sg[r]) · sh[r][i].
-// 2D grid ((n/4 + 255)/256, t): float4 vectorized, no integer div/mod (n = hidden_size, multiple of 4).
 extern "C" __global__ void gg_combine_rows(const float* __restrict__ yd, const float* __restrict__ w, const float* __restrict__ sg,
                                            const float* __restrict__ sh, int nr, int n, int t, float* __restrict__ out)
 {
-    const int n4 = n >> 2;
-    const int c4 = blockIdx.x * blockDim.x + threadIdx.x;
-    const int r = blockIdx.y;
-    if (c4 >= n4 || r >= t) return;
-    float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
-    const float4* yd4 = (const float4*) yd;
-    const int base = r * nr;
-    for (int k = 0; k < nr; ++k)
-    {
-        const float wk = w[base + k];
-        const float4 yv = yd4[(size_t) (base + k) * n4 + c4];
-        acc.x += wk * yv.x;
-        acc.y += wk * yv.y;
-        acc.z += wk * yv.z;
-        acc.w += wk * yv.w;
-    }
-    const float gs = 1.f / (1.f + __expf(-sg[r]));
-    const size_t idx4 = (size_t) r * n4 + c4;
-    const float4 sv = ((const float4*) sh)[idx4];
-    ((float4*) out)[idx4] = make_float4(acc.x + gs * sv.x, acc.y + gs * sv.y, acc.z + gs * sv.z, acc.w + gs * sv.w);
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n * t) return;
+    const int r = i / n, c = i % n;
+    float acc = 0.f;
+    for (int k = 0; k < nr; ++k) acc += w[r * nr + k] * yd[(size_t) (r * nr + k) * n + c];
+    out[i] = acc + 1.f / (1.f + __expf(-sg[r])) * sh[i];
 }
 
 // Prefill MoE (moe_rows_gg): rows of x gathered per expert, swiglu over [gate | up] rows, weighted scatter-add.
@@ -1108,21 +1093,42 @@ template <int T, int L, int MQ, int KK> __device__ __forceinline__ void gq_moe_g
         {
             const int sb = sl + it * L;
             if (KK == 0 && sb >= K / 32) break;
-            int w[8];
-            float s0, s1;
-            wunit32m<T>(grow, sb, w, s0, s1, tab);
-#pragma unroll
-            for (int j = 0; j < MQ; ++j)
+            if constexpr (T == GT_IQ2_S)
             {
-                if (j >= cnt) break;
-                dot32(w, xq + (size_t) qs[j] * (K / 4) + 8 * sb, s0, s1, xd[(size_t) qs[j] * (K / 32) + sb], g[j]);
+                // IQ2_S: gate and up decoded back to back (more 8-byte codebook loads in flight; reusing one weight array
+                // was 9 % slower here, ncu clock-locked, cuda L-232); the other types reuse it (fewer registers)
+                int wg[8], wu[8];
+                float g0, g1, u0, u1;
+                wunit32m<T>(grow, sb, wg, g0, g1, tab);
+                wunit32m<T>(urow, sb, wu, u0, u1, tab);
+#pragma unroll
+                for (int j = 0; j < MQ; ++j)
+                {
+                    if (j >= cnt) break;
+                    const int* xr = xq + (size_t) qs[j] * (K / 4) + 8 * sb;
+                    const float dx = xd[(size_t) qs[j] * (K / 32) + sb];
+                    dot32(wg, xr, g0, g1, dx, g[j]);
+                    dot32(wu, xr, u0, u1, dx, up[j]);
+                }
             }
-            wunit32m<T>(urow, sb, w, s0, s1, tab);
-#pragma unroll
-            for (int j = 0; j < MQ; ++j)
+            else
             {
-                if (j >= cnt) break;
-                dot32(w, xq + (size_t) qs[j] * (K / 4) + 8 * sb, s0, s1, xd[(size_t) qs[j] * (K / 32) + sb], up[j]);
+                int w[8];
+                float s0, s1;
+                wunit32m<T>(grow, sb, w, s0, s1, tab);
+#pragma unroll
+                for (int j = 0; j < MQ; ++j)
+                {
+                    if (j >= cnt) break;
+                    dot32(w, xq + (size_t) qs[j] * (K / 4) + 8 * sb, s0, s1, xd[(size_t) qs[j] * (K / 32) + sb], g[j]);
+                }
+                wunit32m<T>(urow, sb, w, s0, s1, tab);
+#pragma unroll
+                for (int j = 0; j < MQ; ++j)
+                {
+                    if (j >= cnt) break;
+                    dot32(w, xq + (size_t) qs[j] * (K / 4) + 8 * sb, s0, s1, xd[(size_t) qs[j] * (K / 32) + sb], up[j]);
+                }
             }
         }
 #pragma unroll
@@ -1269,21 +1275,42 @@ template <int T, int MQ, bool G = false> __device__ __forceinline__ void gq_moe_
     for (int it = 0; it < NI; ++it)
     {
         const int sb = sl + it * L;
-        int w[8];
-        float s0, s1;
-        wunit32m<T, G>(grow, sb, w, s0, s1, tab);
-#pragma unroll
-        for (int j = 0; j < MQ; ++j)
+        if constexpr (T == GT_IQ2_S)
         {
-            if (j >= cnt) break;
-            dot32(w, xq + (size_t) qs[j] * (KK / 4) + 8 * sb, s0, s1, xd[(size_t) qs[j] * (KK / 32) + sb], gs[j]);
+            // IQ2_S: gate and up decoded back to back (more 8-byte codebook loads in flight; reusing one weight array
+            // was 9 % slower here, ncu clock-locked, cuda L-232); the other types reuse it (fewer registers)
+            int wg[8], wu[8];
+            float g0, g1, u0, u1;
+            wunit32m<T, G>(grow, sb, wg, g0, g1, tab);
+            wunit32m<T, G>(urow, sb, wu, u0, u1, tab);
+#pragma unroll
+            for (int j = 0; j < MQ; ++j)
+            {
+                if (j >= cnt) break;
+                const int* xr = xq + (size_t) qs[j] * (KK / 4) + 8 * sb;
+                const float dx = xd[(size_t) qs[j] * (KK / 32) + sb];
+                dot32(wg, xr, g0, g1, dx, gs[j]);
+                dot32(wu, xr, u0, u1, dx, us[j]);
+            }
         }
-        wunit32m<T, G>(urow, sb, w, s0, s1, tab);
-#pragma unroll
-        for (int j = 0; j < MQ; ++j)
+        else
         {
-            if (j >= cnt) break;
-            dot32(w, xq + (size_t) qs[j] * (KK / 4) + 8 * sb, s0, s1, xd[(size_t) qs[j] * (KK / 32) + sb], us[j]);
+            int w[8];
+            float s0, s1;
+            wunit32m<T, G>(grow, sb, w, s0, s1, tab);
+#pragma unroll
+            for (int j = 0; j < MQ; ++j)
+            {
+                if (j >= cnt) break;
+                dot32(w, xq + (size_t) qs[j] * (KK / 4) + 8 * sb, s0, s1, xd[(size_t) qs[j] * (KK / 32) + sb], gs[j]);
+            }
+            wunit32m<T, G>(urow, sb, w, s0, s1, tab);
+#pragma unroll
+            for (int j = 0; j < MQ; ++j)
+            {
+                if (j >= cnt) break;
+                dot32(w, xq + (size_t) qs[j] * (KK / 4) + 8 * sb, s0, s1, xd[(size_t) qs[j] * (KK / 32) + sb], us[j]);
+            }
         }
     }
 #pragma unroll
@@ -2637,24 +2664,17 @@ extern "C" __global__ void __launch_bounds__(256) hc_upmix2rt(const half* __rest
 // the blocks — faster at the decode shapes where R = 2 starved the SMs, cuda L-150; same per-row arithmetic) (rows n0 + j · G): x is loaded once
 // per sub-block and row and used for both weight rows (halves the x traffic that bounds the multi-row GEMV). L lanes per
 // row (16: same partition and order as gq_gemv for K >= 2,048 — bit-identical; 32 for the long-K projections).
-__device__ __forceinline__ void dot32_x(const int* w, int4 x0, int4 x1, float s0, float s1, float dx, float& acc)
-{
-    int a = __dp4a(w[0], x0.x, 0); a = __dp4a(w[1], x0.y, a); a = __dp4a(w[2], x0.z, a); a = __dp4a(w[3], x0.w, a);
-    int c = __dp4a(w[4], x1.x, 0); c = __dp4a(w[5], x1.y, c); c = __dp4a(w[6], x1.z, c); c = __dp4a(w[7], x1.w, c);
-    acc += dx * (s0 * (float) a + s1 * (float) c);
-}
-
-template <int T, int L, int R, int NT = 8> __device__ void gq_gemv2_body(const unsigned char* __restrict__ W, long row_bytes, int K, int N,
+template <int T, int L, int R> __device__ void gq_gemv2_body(const unsigned char* __restrict__ W, long row_bytes, int K, int N,
     const int* __restrict__ xq, const float* __restrict__ xd, float* __restrict__ y, long ys, int t)
 {
     constexpr int G = 256 / L;
     const int g = threadIdx.x / L, sl = threadIdx.x % L;
     const int n0 = blockIdx.x * G * R + g;
-    float acc[R][NT];
+    float acc[R][8];
 #pragma unroll
     for (int j = 0; j < R; ++j)
 #pragma unroll
-        for (int r = 0; r < NT; ++r) acc[j][r] = 0.f;
+        for (int r = 0; r < 8; ++r) acc[j][r] = 0.f;
     const unsigned char* row[R];
 #pragma unroll
     for (int j = 0; j < R; ++j) row[j] = W + (size_t) min(n0 + j * G, N - 1) * row_bytes;
@@ -2665,44 +2685,38 @@ template <int T, int L, int R, int NT = 8> __device__ void gq_gemv2_body(const u
 #pragma unroll
         for (int j = 0; j < R; ++j) wunit32<T>(row[j], sb, w[j], s0[j], s1[j]);
 #pragma unroll
-        for (int r = 0; r < NT; ++r)
+        for (int r = 0; r < 8; ++r)
         {
             if (r >= t) break;
             const int* xr = xq + (size_t) r * (K / 4) + 8 * sb;
-            const int4 x0 = *(const int4*) xr, x1 = *(const int4*) (xr + 4);
             const float dx = xd[(size_t) r * (K / 32) + sb];
 #pragma unroll
-            for (int j = 0; j < R; ++j) dot32_x(w[j], x0, x1, s0[j], s1[j], dx, acc[j][r]);
+            for (int j = 0; j < R; ++j) dot32(w[j], xr, s0[j], s1[j], dx, acc[j][r]);
         }
     }
 #pragma unroll
     for (int j = 0; j < R; ++j)
 #pragma unroll
-        for (int r = 0; r < NT; ++r)
+        for (int r = 0; r < 8; ++r)
         {
             if (r >= t) break;
             const float v = group_sum<L>(acc[j][r]);
             if (sl == 0 && n0 + j * G < N) y[r * ys + n0 + j * G] = v;
         }
 }
-#define GQ_GEMV2_NT(NAME, T, SFX, NT)                                                                                                  \
-    extern "C" __global__ void __launch_bounds__(256) gq_gemv2_##NAME##_16##SFX(const unsigned char* W, long row_bytes, int K, int N,  \
-                                                   const int* xq, const float* xd, float* y, long ys, int t)                           \
-    { gq_gemv2_body<T, 16, 2, NT>(W, row_bytes, K, N, xq, xd, y, ys, t); }                                                             \
-    extern "C" __global__ void __launch_bounds__(256) gq_gemv2_##NAME##_32##SFX(const unsigned char* W, long row_bytes, int K, int N,  \
-                                                   const int* xq, const float* xd, float* y, long ys, int t)                           \
-    { gq_gemv2_body<T, 32, 2, NT>(W, row_bytes, K, N, xq, xd, y, ys, t); }                                                             \
-    extern "C" __global__ void __launch_bounds__(256) gq_gemv2_##NAME##_116##SFX(const unsigned char* W, long row_bytes, int K, int N, \
-                                                   const int* xq, const float* xd, float* y, long ys, int t)                           \
-    { gq_gemv2_body<T, 16, 1, NT>(W, row_bytes, K, N, xq, xd, y, ys, t); }                                                             \
-    extern "C" __global__ void __launch_bounds__(256) gq_gemv2_##NAME##_132##SFX(const unsigned char* W, long row_bytes, int K, int N, \
-                                                   const int* xq, const float* xd, float* y, long ys, int t)                           \
-    { gq_gemv2_body<T, 32, 1, NT>(W, row_bytes, K, N, xq, xd, y, ys, t); }
-#define GQ_GEMV2(NAME, T)        \
-    GQ_GEMV2_NT(NAME, T, , 8)    \
-    GQ_GEMV2_NT(NAME, T, _t1, 1) \
-    GQ_GEMV2_NT(NAME, T, _t2, 2) \
-    GQ_GEMV2_NT(NAME, T, _t4, 4)
+#define GQ_GEMV2(NAME, T)                                                                                                        \
+    extern "C" __global__ void __launch_bounds__(256) gq_gemv2_##NAME##_16(const unsigned char* W, long row_bytes, int K, int N, \
+                                                   const int* xq, const float* xd, float* y, long ys, int t)                   \
+    { gq_gemv2_body<T, 16, 2>(W, row_bytes, K, N, xq, xd, y, ys, t); }                                                         \
+    extern "C" __global__ void __launch_bounds__(256) gq_gemv2_##NAME##_32(const unsigned char* W, long row_bytes, int K, int N, \
+                                                   const int* xq, const float* xd, float* y, long ys, int t)                   \
+    { gq_gemv2_body<T, 32, 2>(W, row_bytes, K, N, xq, xd, y, ys, t); } \
+    extern "C" __global__ void __launch_bounds__(256) gq_gemv2_##NAME##_116(const unsigned char* W, long row_bytes, int K, int N, \
+                                                   const int* xq, const float* xd, float* y, long ys, int t)                   \
+    { gq_gemv2_body<T, 16, 1>(W, row_bytes, K, N, xq, xd, y, ys, t); }                                                         \
+    extern "C" __global__ void __launch_bounds__(256) gq_gemv2_##NAME##_132(const unsigned char* W, long row_bytes, int K, int N, \
+                                                   const int* xq, const float* xd, float* y, long ys, int t)                   \
+    { gq_gemv2_body<T, 32, 1>(W, row_bytes, K, N, xq, xd, y, ys, t); }
 GQ_GEMV2(q6_k, GT_Q6_K)
 GQ_GEMV2(q8_0, GT_Q8_0)
 
@@ -3162,21 +3176,42 @@ template <int T, int MQ, bool G = false> __device__ __forceinline__ void gq_moe_
         for (int it = 0; it < NI; ++it)
         {
             const int sb = sl + it * L;
-            int w[8];
-            float s0, s1;
-            wunit32m<T, G>(grow, sb, w, s0, s1, tab);
-#pragma unroll
-            for (int j = 0; j < MQ; ++j)
+            if constexpr (T == GT_IQ2_S)
             {
-                if (j >= cc) break;
-                dot32(w, xq + (size_t) qs[j] * (KK / 4) + 8 * sb, s0, s1, xd[(size_t) qs[j] * (KK / 32) + sb], gs[j]);
+                // IQ2_S: gate and up decoded back to back (more 8-byte codebook loads in flight; reusing one weight array
+                // was 9 % slower here, ncu clock-locked, cuda L-232); the other types reuse it (fewer registers)
+                int wg[8], wu[8];
+                float g0, g1, u0, u1;
+                wunit32m<T, G>(grow, sb, wg, g0, g1, tab);
+                wunit32m<T, G>(urow, sb, wu, u0, u1, tab);
+#pragma unroll
+                for (int j = 0; j < MQ; ++j)
+                {
+                    if (j >= cc) break;
+                    const int* xr = xq + (size_t) qs[j] * (KK / 4) + 8 * sb;
+                    const float dx = xd[(size_t) qs[j] * (KK / 32) + sb];
+                    dot32(wg, xr, g0, g1, dx, gs[j]);
+                    dot32(wu, xr, u0, u1, dx, us[j]);
+                }
             }
-            wunit32m<T, G>(urow, sb, w, s0, s1, tab);
-#pragma unroll
-            for (int j = 0; j < MQ; ++j)
+            else
             {
-                if (j >= cc) break;
-                dot32(w, xq + (size_t) qs[j] * (KK / 4) + 8 * sb, s0, s1, xd[(size_t) qs[j] * (KK / 32) + sb], us[j]);
+                int w[8];
+                float s0, s1;
+                wunit32m<T, G>(grow, sb, w, s0, s1, tab);
+#pragma unroll
+                for (int j = 0; j < MQ; ++j)
+                {
+                    if (j >= cc) break;
+                    dot32(w, xq + (size_t) qs[j] * (KK / 4) + 8 * sb, s0, s1, xd[(size_t) qs[j] * (KK / 32) + sb], gs[j]);
+                }
+                wunit32m<T, G>(urow, sb, w, s0, s1, tab);
+#pragma unroll
+                for (int j = 0; j < MQ; ++j)
+                {
+                    if (j >= cc) break;
+                    dot32(w, xq + (size_t) qs[j] * (KK / 4) + 8 * sb, s0, s1, xd[(size_t) qs[j] * (KK / 32) + sb], us[j]);
+                }
             }
         }
 #pragma unroll
