@@ -3223,3 +3223,18 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
   noise. BESPOKE_PF_MOE_HG8_SWIGLU=0: f32 gate/up + gg_swiglu_gu_h.
 - The f32 gate/up buffer is still allocated for the whole chunk (only the small items' rows are written): step 3
   compacts it.
+
+## L-214 · Prefill MoE: 32k-row chunks (fewer combine passes), compact gate/up buffer, chunk buffers at one size (identical)
+- Plan docs/plans/expert-gemm.md step 3. Each chunk's combine reads and rewrites every touched token's f32 output row;
+  a 16k pass had ~20 chunks of ≤ 8,192 rows per layer. Per-token additions stay in ascending expert order whatever the
+  chunking (out round-trips through f32 between chunks): pfab byte-identical at 8,192 / 16,384 / 32,768.
+- gpu-forward deep32k (nsys, kernels): MoE + combine 3,249 / 3,227 ms (8,192 rows) → 2,924 / 2,934 (16,384) → 2,742
+  (32,768); combine 517 → 449 → 362.
+- With the fused SwiGLU (L-213) the f32 gate/up buffer holds only the small items' rows, packed (their own compact
+  token list for gemmhg's gather). The pass's pool reserve counts the chunk buffers beyond 8,192 rows (the warm-up's
+  2,600-token pass failed without it). The down output and activation are allocated at one size per pass
+  (max(largest chunk, min(limit, t × top-k))): per-chunk sizes fragmented the stream-ordered pool (9 allocation retries
+  in a 128k + 256k run → 0).
+- Served VRAM-log runs (sim/vcheck.sh, 128k + 256k): 32,768 rows pf128k 3,111, pf256k 2,769, min free at pass end
+  791 MiB, 0 retries, warm-up ok; 16,384 rows 2,709 / 2,704. (Before L-212..L-214: ~2,570 / 2,379; Strata g11 2,437 /
+  2,249.) BESPOKE_PF_GROUP_ROWS (default 32,768; was 8,192).

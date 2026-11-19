@@ -1875,13 +1875,16 @@ extern "C" __global__ void gg_gather_rows_h(const float* __restrict__ x, const i
 }
 // gg_swiglu_gu_h over the rows of a list of work items only (the gate / up items hg8's fused epilogue did not cover):
 // block i = item i, the same expression
-extern "C" __global__ void gg_swiglu_items(const GgWork* __restrict__ work, const float* __restrict__ gu, int inter, half* __restrict__ out)
+// (wc: the same items with their rows in the compact f32 gate/up buffer)
+extern "C" __global__ void gg_swiglu_items(const GgWork* __restrict__ wc, const GgWork* __restrict__ work, const float* __restrict__ gu,
+                                           int inter, half* __restrict__ out)
 {
     const GgWork wk = work[blockIdx.x];
+    const int rc0 = wc[blockIdx.x].row0;
     for (int rr = threadIdx.y; rr < wk.rows; rr += blockDim.y)
     {
         const long r = wk.row0 + rr;
-        const float* gr = gu + r * 2 * inter;
+        const float* gr = gu + (long) (rc0 + rr) * 2 * inter;
         for (int c = threadIdx.x; c < inter; c += blockDim.x)
         {
             const float g = gr[c], u = gr[inter + c];

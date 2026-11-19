@@ -2499,8 +2499,12 @@ impl<'a> Engine<'a> {
         // reservation grew ~2 GB within a 256k pass (gate g11: out of memory at 254k). BESPOKE_PF_QSA_SCRATCH=0: off.
         let qsa_pre = qsa_scores > 0 && std::env::var("BESPOKE_PF_QSA_SCRATCH").as_deref() != Ok("0");
         *self.pf_qsa.borrow_mut() = if qsa_pre { Some(tmp::<f32>(&s, qsa_scores / 4)?) } else { None };
+        // the MoE chunk buffers beyond the 8,192-row chunk the 320 MB base was sized for (down output f32 and the f16
+        // activation per row; L-214)
+        let moe_rows = |r: usize| r.min(t * c.num_experts_per_tok);
+        let moe_extra = (moe_rows(pf_group_rows()).saturating_sub(moe_rows(8192))) * (c.hidden_size * 4 + c.moe_intermediate_size * 2);
         let reserve: usize = std::env::var("BESPOKE_PF_POOL_RESERVE_MIB").ok().and_then(|v| v.parse::<usize>().ok()).map(|m| m << 20)
-            .unwrap_or((320 << 20) + t * 64 * 1024 + kv_stage + if qsa_pre { 0 } else { qsa_scores } + pf_w16_budget());
+            .unwrap_or((320 << 20) + t * 64 * 1024 + kv_stage + if qsa_pre { 0 } else { qsa_scores } + pf_w16_budget() + moe_extra);
         // The pool is a plain synchronous allocation outside the stream-ordered memory pool (cuda LOG L-057): from the
         // stream-ordered pool, right after the elastic slots' stream-ordered free, part of it was not mapped when the
         // copy stream's pool copies reached it (Xid 31, copy-engine PDE fault). Both streams are drained and the
@@ -3960,8 +3964,8 @@ impl Engine<'_> {
         let grouped = std::env::var("BESPOKE_PF_GROUPED").as_deref() != Ok("0")
             && k.moe_gemm3.contains_key(&gl.ty_gu) && k.moe_gemm3.contains_key(&gl.ty_dn) && h % 128 == 0 && (2 * inter) % 128 == 0;
         if grouped {
-            // experts in chunks of at most BESPOKE_PF_GROUP_ROWS gathered rows (default 8,192: ~230 MB of buffers)
-            let max_rows: usize = std::env::var("BESPOKE_PF_GROUP_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(8192);
+            // experts in chunks of at most BESPOKE_PF_GROUP_ROWS gathered rows (pf_group_rows, default 32,768)
+            let max_rows: usize = pf_group_rows();
             // ... and at most BESPOKE_PF_GROUP_STAGED (default 128) experts needing a staging slot (neither resident nor in
             // the pool): the staging scratch stays bounded (~200 MB) whatever the pass
             let max_staged: usize = std::env::var("BESPOKE_PF_GROUP_STAGED").ok().and_then(|v| v.parse().ok()).unwrap_or(128);
@@ -4022,6 +4026,10 @@ impl Engine<'_> {
                 nrows += span[e].1;
                 nst += staged as usize;
             }
+            // L-214: the chunk buffers (down output, activation) at one size for every chunk and layer of the pass, so the
+            // stream-ordered pool hands back the block it just freed (per-chunk sizes fragmented it: 320 MB allocations
+            // needed a pool trim at 32k-row chunks)
+            let rt_cap = chunks.iter().map(|ch| ch.iter().map(|&e| span[e].1).sum::<usize>()).max().unwrap_or(0).max(max_rows.min(t * nr));
             for ch in &chunks {
                 // the chunk's rows, compact (its experts need not be adjacent in the gathered order: CPU experts are out)
                 let rt: usize = ch.iter().map(|&e| span[e].1).sum();
@@ -4158,11 +4166,40 @@ impl Engine<'_> {
                                                      shared_mem_bytes: crate::gguf::HG8_SMEM as u32 })? };
                     Ok(())
                 };
-                let mut gu = tmp::<f32>(&s, rt * 2 * inter)?;
-                let mut act = tmp::<u16>(&s, rt * inter)?;
+                let mut act = tmp::<u16>(&s, rt_cap * inter)?;
                 // expert-gemm.md step 2: SwiGLU in hg8's gate / up epilogue (identical); the small items keep gate / up in
                 // f32 and a SwiGLU over their rows only. BESPOKE_PF_MOE_HG8_SWIGLU=0: off.
                 let fuse = hg8 && std::env::var("BESPOKE_PF_MOE_HG8_SWIGLU").as_deref() != Ok("0");
+                // fused: the f32 gate / up buffer holds the small items' rows only, packed (step 3: room for larger chunks);
+                // work_guc = the items with those compact rows (the big items' entries unused)
+                let mut r0c: Vec<i32> = r0s.clone();
+                let mut small_rows = 0usize;
+                if fuse {
+                    for g in [1usize, 3] {
+                        for idx in offs[g] as usize..(offs[g] + cnt[g]) as usize {
+                            r0c[idx] = small_rows as i32;
+                            small_rows += rns[idx] as usize;
+                        }
+                    }
+                }
+                // (the small items' gemmhg gathers its x rows through gidx[row0 + r]: a compact token list to match)
+                let (work_guc, tok_c) = if fuse {
+                    let v: Vec<u32> = wgu.iter().zip(r0c.iter().zip(&rns)).flat_map(|(&a, (&r0, &rn))| [a as u32, (a >> 32) as u32, r0 as u32, rn as u32]).collect();
+                    let mut tc: Vec<i32> = Vec::with_capacity(small_rows.max(1));
+                    for g in [1usize, 3] {
+                        for idx in offs[g] as usize..(offs[g] + cnt[g]) as usize {
+                            let (r0, rn) = (r0s[idx] as usize, rns[idx] as usize);
+                            tc.extend_from_slice(&ch_tok[r0..r0 + rn]);
+                        }
+                    }
+                    if tc.is_empty() {
+                        tc.push(0);
+                    }
+                    (Some(up!(&s, &v)?), Some(up!(&s, &tc)?))
+                } else {
+                    (None, None)
+                };
+                let mut gu = tmp::<f32>(&s, if fuse { small_rows.max(1) } else { rt } * 2 * inter)?;
                 for g in 0..4 {
                     if g == 2 {
                         s.wait(&staged_ev)?;
@@ -4178,9 +4215,9 @@ impl Engine<'_> {
                         continue;
                     }
                     let (f, th, bn) = if g % 2 == 0 { (&k.moe_gemm3g[&gl.ty_gu], 256, 128) } else { (&k.moe_gemmhg[&gl.ty_gu], 128, 64) };
-                    let w = work_gu.slice((offs[g] as usize) * 4..);
+                    let w = work_guc.as_ref().unwrap_or(&work_gu).slice((offs[g] as usize) * 4..);
                     let mut b = s.launch_builder(f);
-                    b.arg(&w).arg(&x16).arg(&mut gu).arg(&n2).arg(&hi).arg(&rb).arg(&ch_tok_d);
+                    b.arg(&w).arg(&x16).arg(&mut gu).arg(&n2).arg(&hi).arg(&rb).arg(tok_c.as_ref().unwrap_or(&ch_tok_d));
                     unsafe { b.launch(LaunchConfig { grid_dim: ((2 * inter / bn) as u32, cnt[g], 1), block_dim: (th, 1, 1), shared_mem_bytes: 0 })? };
                 }
                 if fuse {
@@ -4189,8 +4226,9 @@ impl Engine<'_> {
                             continue;
                         }
                         let w = work_gu.slice((offs[g] as usize) * 4..);
+                        let wc = work_guc.as_ref().unwrap().slice((offs[g] as usize) * 4..);
                         let mut b = s.launch_builder(&k.swiglu_items);
-                        b.arg(&w).arg(&gu).arg(&ii).arg(&mut act);
+                        b.arg(&wc).arg(&w).arg(&gu).arg(&ii).arg(&mut act);
                         unsafe { b.launch(LaunchConfig { grid_dim: (cnt[g], 1, 1), block_dim: (128, 4, 1), shared_mem_bytes: 0 })? };
                     }
                 } else {
@@ -4199,7 +4237,7 @@ impl Engine<'_> {
                     unsafe { b.launch(flat(rt * inter))? };
                 }
                 drop(gu);
-                let mut ye = tmp::<f32>(&s, rt * h)?;
+                let mut ye = tmp::<f32>(&s, rt_cap * h)?;
                 for g in 0..4 {
                     if g % 2 == 0 && hg8_dn {
                         hg8_launch(&k.moe_hg8[&gl.ty_dn], &work_dn, offs[g], cnt[g], &act, ye.device_ptr(&s).0, h, inter, gl.dn_row_bytes as i64, None, 0)?;
@@ -4431,4 +4469,10 @@ fn trim_mem_pool() {
 fn hgemm_max_rows() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("BESPOKE_PF_HGEMM_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(1 << 20))
+}
+
+/// Rows a grouped-MoE chunk holds at most (BESPOKE_PF_GROUP_ROWS, default 32,768: fewer chunks, so each token's output
+/// row is read and rewritten by the combine fewer times; L-214).
+pub(crate) fn pf_group_rows() -> usize {
+    std::env::var("BESPOKE_PF_GROUP_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(32768)
 }
