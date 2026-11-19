@@ -5117,9 +5117,10 @@ extern "C" __global__ void qsa_index2(const float* __restrict__ qk_raw, float* _
         rope_sc(ang, i, rot, theta, sn_s[0][tid], cs_s[0][tid]);
         if (blk)
         {
+            // the pooled block key's angle through rope_sc like every other site (raw sin / cos ignored YaRN;
+            // identical when scaling is off)
             double a2 = ((pos / ratio) * ratio) / den;
-            sn_s[1][tid] = (float) sin(a2);
-            cs_s[1][tid] = (float) cos(a2);
+            rope_sc(a2, i, rot, theta, sn_s[1][tid], cs_s[1][tid]);
         }
     }
     if (hh == 0) raw_keys[(size_t) pos * ihd + d] = qk_raw[ih * ihd + d];
@@ -5199,9 +5200,10 @@ extern "C" __global__ void qsa_index2_r(const float* __restrict__ qk_raw, int ni
         rope_sc(ang, i, rot, theta, sn_s[0][tid], cs_s[0][tid]);
         if (blk)
         {
+            // the pooled block key's angle through rope_sc like every other site (raw sin / cos ignored YaRN;
+            // identical when scaling is off)
             double a2 = ((pos / ratio) * ratio) / den;
-            sn_s[1][tid] = (float) sin(a2);
-            cs_s[1][tid] = (float) cos(a2);
+            rope_sc(a2, i, rot, theta, sn_s[1][tid], cs_s[1][tid]);
         }
     }
     if (hh == 0) raw_keys[(size_t) pos * ihd + d] = qk_raw[ih * ihd + d];

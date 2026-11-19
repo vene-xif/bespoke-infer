@@ -2478,6 +2478,9 @@ impl<'a> Engine<'a> {
         // expert slots shrunk for the rest of the request. The growing buffers are the indexer keys (KV streams).
         let room: usize = std::env::var("BESPOKE_KV_HEADROOM").ok().and_then(|v| v.parse().ok()).unwrap_or(2048);
         let new_cap = (need + room).max(self.kv_cap * 2).min(self.max_ctx).div_ceil(ratio) * ratio;
+        // a decode-time growth (the elastic pool is out; prefill returns it first) lends it again afterwards (neon #6.2:
+        // the rest of the reply ran without it). BESPOKE_KV_REGROW=0: not regrown.
+        let regrow = self.cache.elastic.is_some() && std::env::var("BESPOKE_KV_REGROW").as_deref() != Ok("0");
         self.elastic_shrink()?;
         let s = self.gpu.stream.clone();
         let (old, kvp, ihd) = (self.kv_cap, c.num_key_value_heads * c.head_dim, c.indexer_head_dim);
@@ -2531,6 +2534,9 @@ impl<'a> Engine<'a> {
         self.graphs_mtp = std::array::from_fn(|_| None);
         eprintln!("[kv] attention KV grown {} -> {} positions", old, new_cap);
         self.kv_cap = new_cap;
+        if regrow {
+            self.elastic_grow()?;
+        }
         Ok(())
     }
 

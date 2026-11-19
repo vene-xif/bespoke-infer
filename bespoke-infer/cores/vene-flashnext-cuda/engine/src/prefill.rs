@@ -1417,6 +1417,12 @@ impl<'a> Engine<'a> {
         // Chunks a long prompt borrowed come back (empty) while the startup margin stays free (cuda LOG L-041).
         if self.cache.base_present() < self.cache.n_base {
             self.gpu.stream.synchronize()?;
+            // The pass's freed buffers go back to the device first (neon #6.1): measured before the trim, free VRAM left
+            // released sized chunks unrestored and elastic_grow (which trims) handed the room out as uniform slots.
+            // BESPOKE_PF_TRIM=0: the old order.
+            if std::env::var("BESPOKE_PF_TRIM").as_deref() != Ok("0") {
+                trim_mem_pool();
+            }
             let margin = std::env::var("BESPOKE_MARGIN_MIB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1536) << 20;
             let n = self.cache.restore_chunks(self.gpu, margin)?;
             if tm && n > 0 {
