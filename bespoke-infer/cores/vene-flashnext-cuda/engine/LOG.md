@@ -3375,3 +3375,8 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
   BESPOKE_NO_REUSE=1 makes every request prefill its whole prompt (no live-prefix reuse, no prompt cache): each arm
   decodes the same prompt and seed from the same state. tools/depth_points.py AB_REQ=N runs every decD once per arm
   (order rotated per depth and seed), one warm-up per arm.
+- Same prompt, same seed, per-request arms, no prompt reuse: the two arms' texts still split at byte 90 (8k). With
+  BESPOKE_GQ_CPU=0 they are identical: the expert residency carried over from the previous request decides which
+  experts the CPU tier computes, and its numerics differ from the GPU kernels'. So BESPOKE_NO_REUSE=1 now also
+  snapshots the expert cache at the first reset and restores it at every later one (residency, scores, staging set,
+  released chunks re-allocated, every resident's bytes re-copied; "[noreuse] expert cache restore" lines).

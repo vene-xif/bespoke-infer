@@ -398,6 +398,20 @@ pub(crate) struct ExpertCache {
 }
 unsafe impl Send for ExpertCache {}
 
+/// The expert cache's residency and scores at one moment (BESPOKE_NO_REUSE=1: every request starts from it, so the
+/// arms of a same-prompt A/B see the same residents, hence the same GPU / CPU-tier split and the same numerics).
+pub(crate) struct CacheSnap {
+    free: Vec<usize>,
+    map: HashMap<(usize, usize), (usize, f64)>,
+    order: std::collections::BTreeSet<(OrdF64, (usize, usize))>,
+    hist: HashMap<(usize, usize), f64>,
+    clock: usize,
+    usage: Vec<f32>,
+    stage_slots: Vec<usize>,
+    chunks: Vec<bool>,
+    resid: Vec<i32>,
+}
+
 #[derive(Clone, Copy, PartialEq, PartialOrd)]
 struct OrdF64(f64);
 impl Eq for OrdF64 {}
@@ -481,6 +495,54 @@ impl ExpertCache {
     }
 
     /// BESPOKE_ADAPT=1: the adaptive tier on its own low-priority stream.
+    /// Snapshot for `restore_snap` (None while an elastic pool or a lent chunk exists: not a resting state).
+    pub(crate) fn snap(&mut self, resid: &mut [i32], n_exp: usize) -> Result<Option<CacheSnap>> {
+        self.settle(true, resid, n_exp)?;
+        if self.elastic.is_some() || !self.lent.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(CacheSnap { free: self.free.clone(), map: self.map.clone(), order: self.order.clone(), hist: self.hist.clone(),
+                            clock: self.clock, usage: self.usage.clone(), stage_slots: self.stage_slots.clone(),
+                            chunks: self.chunks.iter().map(|c| c.is_some()).collect(), resid: resid.to_vec() }))
+    }
+
+    /// Back to `sn`: released chunks re-allocated, the snapshot's residency, scores and staging set restored, and every
+    /// resident's bytes copied again from the host store (relabelling and admissions moved experts between slots).
+    /// Slot addresses are the current ones (a re-allocated chunk sits elsewhere). Returns false, changing nothing,
+    /// when the snapshot's chunks cannot all be brought back or the cache is not at rest.
+    pub(crate) fn restore_snap(&mut self, gpu: &Gpu, store: &ExpertStore, sn: &CacheSnap, resid: &mut [i32], n_exp: usize) -> Result<bool> {
+        self.settle(true, resid, n_exp)?;
+        if self.elastic.is_some() {
+            self.shrink(gpu, resid, n_exp)?;
+        }
+        if !self.lent.is_empty() {
+            return Ok(false);
+        }
+        self.restore_chunks(gpu, 256 << 20)?;
+        if self.chunks.iter().zip(&sn.chunks).any(|(c, &want)| want && c.is_none()) {
+            return Ok(false);
+        }
+        gpu.stream.synchronize()?;
+        self.free = sn.free.clone();
+        self.map = sn.map.clone();
+        self.order = sn.order.clone();
+        self.hist = sn.hist.clone();
+        self.clock = sn.clock;
+        self.usage = sn.usage.clone();
+        self.stage_slots = sn.stage_slots.clone();
+        self.resid_dirty = false;
+        resid.copy_from_slice(&sn.resid);
+        for (&key, &(slot, _)) in self.map.iter() {
+            let (off, len) = store.ranges[key.0][key.1];
+            let src = unsafe { store.host.add(off) } as *const std::ffi::c_void;
+            let r = unsafe { cudarc::driver::sys::cuMemcpyHtoDAsync_v2(self.slot_host[slot], src, len, gpu.stream.cu_stream()) };
+            ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "snapshot restore copy failed: {r:?}");
+        }
+        gpu.stream.memcpy_htod(&self.slot_host, &mut self.slot_tab)?;
+        gpu.stream.synchronize()?;
+        Ok(true)
+    }
+
     pub(crate) fn enable_adapt(&mut self, gpu: &Gpu) -> Result<()> {
         use cudarc::driver::sys;
         let (least, _greatest) = cudarc::driver::result::stream::get_priority_range()?;
@@ -2055,6 +2117,8 @@ pub struct Engine<'a> {
     pub(crate) stage: CudaSlice<u8>,
     /// Staging index -> device address (D.S.W10 M4), read by the descriptor builders and moe_stage.
     pub(crate) stage_tab_dev: CudaSlice<u64>,
+    /// BESPOKE_NO_REUSE=1: the expert cache at the first reset; every later reset restores it (CacheSnap).
+    pub(crate) cache_snap: Option<CacheSnap>,
     pub(crate) n_stage: usize,
     pub(crate) stage_ctr: CudaSlice<i32>,
     pub(crate) stage_rec: CudaSlice<i32>,
@@ -2468,6 +2532,24 @@ impl<'a> Engine<'a> {
 
     pub fn reset(&mut self) -> Result<()> {
         self.flush_cache()?;
+        if std::env::var("BESPOKE_NO_REUSE").as_deref() == Ok("1") {
+            let ne = self.cfg.num_experts;
+            match self.cache_snap.take() {
+                None => {
+                    self.cache_snap = self.cache.snap(&mut self.resid_host, ne)?;
+                    eprintln!("[noreuse] expert cache snapshot {}", if self.cache_snap.is_some() { "taken" } else { "not at rest; next reset" });
+                }
+                Some(sn) => {
+                    let t = std::time::Instant::now();
+                    let ok = self.cache.restore_snap(self.gpu, self.store, &sn, &mut self.resid_host, ne)?;
+                    self.gpu.stream.memcpy_htod(&self.resid_host, &mut self.resid_dev)?;
+                    self.gpu.stream.memcpy_htod(&self.cache.stage_addrs(), &mut self.stage_tab_dev)?;
+                    eprintln!("[noreuse] expert cache restore {} ({} residents, {:.0} ms)", if ok { "complete" } else { "SKIPPED" },
+                              self.cache.map.len(), t.elapsed().as_secs_f64() * 1e3);
+                    self.cache_snap = Some(sn);
+                }
+            }
+        }
         self.gdn_pending = None;
         let s = self.gpu.stream.clone();
         for st in &mut self.layers {
@@ -3759,6 +3841,7 @@ impl<'a> Engine<'a> {
             exl3_desc,
             qz_desc,
             stage_tab_dev,
+            cache_snap: None,
             exl3_idx,
             moe_dev,
             sdesc_dev,
