@@ -5552,7 +5552,20 @@ impl<'a> Engine<'a> {
     }
 
     fn mtp_run(&mut self, next_token: u32, offset: usize, greedy_only: bool) -> Result<Vec<f32>> {
-        self.flush_cache()?;
+        // The previous verify's deferred cache update runs after the draft graph's launch (cuda L-183, below), so the
+        // host bookkeeping overlaps the draft. This flush ahead of the launch had stayed in place since the deferral
+        // (11-14) and left the late one nothing to do (neon audit #11.1). It still runs on the paths that need it: no
+        // graph, and a KV growth ahead (ensure_kv moves cache slots). The draft layer's experts are pinned resident, so
+        // the draft reads the same residency either way. BESPOKE_FLUSH_EARLY=1: always here (the old order).
+        let late = Self::flush_late()
+            && greedy_only
+            && self.prof.is_none()
+            && std::env::var("BESPOKE_GRAPH").as_deref() != Ok("0")
+            && self.pos + offset <= self.kv_cap
+            && std::env::var("BESPOKE_FLUSH_EARLY").as_deref() != Ok("1");
+        if !late {
+            self.flush_cache()?;
+        }
         // SD2a: the mapped draft buffer exists before any draft graph is captured; every run that publishes (all modes
         // but the greedy pick alone) advances the sequence the host waits for
         self.draft_pub_alloc()?;
