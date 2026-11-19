@@ -59,8 +59,8 @@ What we know about the remaining gaps:
 
 1. **Prefill MoE: expert GEMM on the unlocked tensor cores** — [plan](plans/expert-gemm.md). Ours 3.85 s of
    expert GEMMs per pf32k at ~55 TF (40 % of the 142 TF peak); Strata 3.80 (int8 MMQ, gains nothing from the unlock).
-   Steps: (0) ncu baseline, (1) hg8m — hg7's 4-stage mainloop with warp-specialized weight decode (Strata's
-   `native_ws_kernel` structure, sized for sm_86), (2) SwiGLU in the gate/up epilogue, (3) fewer chunks per layer →
+   Steps: (0) ncu baseline [done], (1) hg8m — hg7's 4-stage mainloop with warp-specialized weight decode [done, L-212:
+   experts −30..−38 % clock-locked, pf32k +7 %; down still ~16 % behind gate/up per FLOP], (2) SwiGLU in the gate/up epilogue, (3) fewer chunks per layer →
    cheaper combine (0.52 vs 0.23 s), (4) MoE idle: routing grouped on the device, staged-expert copies queued up
    front. All byte-identical. Expected ~12-15 % off prefill at every depth.
 
@@ -115,6 +115,7 @@ Long context:
 
 | Item | Result | LOG |
 |---|---|---|
+| Expert GEMM hg8 (warp-specialized, staged raw bytes, codebook tables) | experts −30..−38 % (clock-locked), pf32k +7 %, identical | L-212 |
 | Attention vs Strata at pf32k | parity (950 vs 938 ms); the gpu-forward 1.54 s was the f16 path | expert-gemm.md |
 | Prefill at depth: 16k passes, records-only staging | 256k +8 % (2,379 vs Strata 2,249), 128k ~+6 % | L-211 |
 | 256k prefill out-of-memory | one score scratch per pass + allocation retry; 3 of 3 runs pass | L-210 |

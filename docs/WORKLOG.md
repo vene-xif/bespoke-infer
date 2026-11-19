@@ -2154,3 +2154,15 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
   gpu-forward takes when the context fits the resident KV — the served engine runs attn_q8b (parity).
 - State left behind: nothing running. Files on VENE: sim/moetrace.sh, sim/sfused.sh, sim/kprof/mt32.sqlite (large).
 - Next: expert-gemm.md step 0 (ncu baseline of gemm3), then step 1 (hg8m).
+
+## Expert GEMM step 1: gg_moe_hg8 · 2026-11-19
+- Done: gg_moe_hg8 (kernels/gguf.cu), default for gate/up and down from 2,048 tokens a pass (LOG L-212, commit e321a5c).
+- Measured: ncu clock-locked per kernel with sim/ncut.sh TAG "ENV" [REGEX] (NL= launches); served sim/abl.sh hg8b
+  (pf32k mean 2,568 → 2,750). Research: four Haiku agents (Marlin, llama.cpp MMQ, Ampere warp specialization, Strata's
+  fused kernels) — the coalesced raw-byte staging came from Marlin / MMQ.
+- Learned: the first version was 35 % slower; the bound experiment (producers without decode) showed the design fast
+  and the producers the wall; ncu SASS instruction counts per stage were the decisive tool (535 → ~420 producer
+  instructions a stage). nsys traces at boost clocks are too noisy for 5 % kernel decisions: use sim/ncut.sh.
+- State left behind: nothing running. VENE sim/ncut.sh, sim/kprof/ncu-* reports.
+- Next: down's IQ4_NL lookup (producer still issue-bound), then expert-gemm.md steps 2-4 (SwiGLU fusion, fewer
+  chunks / combine, MoE idle).
