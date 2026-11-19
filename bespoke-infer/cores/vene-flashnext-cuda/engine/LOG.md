@@ -3411,3 +3411,20 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
   captured for another miss split → non-finite logits. At 8k the other arms had replayed arm 0's capture (their T = 1
   windows ran arm 0's split). Decode graphs now keyed per arm like the verify and draft graphs. Production (one arm)
   was not affected; log1 (draft-style arms, width 8 only) and the det runs (identical arms) were not either.
+
+## L-229 · Draft-policy calibration result: today's default stays
+- Logging run (sim/calib log1, 104 requests, ~19k max-length windows, 8 cells = 8k / 32k / 128k / 256k × code / prose):
+  sampled drafts accept more than argmax drafts (first draft 0.82-0.83 vs 0.73-0.76 code, 0.64-0.68 vs 0.60-0.64
+  prose); content dominates (code ~0.8 per position, prose 0.5-0.65), depth barely matters; top-32 vs full-softmax
+  confidence differ by 0.005-0.015 (factor D: no effect).
+- Cost curves M × N (cost-copy / cost-dma, fixed widths 1-8, per-request miss-split arms): cap 2 (today) best or tied
+  everywhere; split 0.35 +2-5 % verify cost, 0.2 +10-20 %; DMA vs copy kernel within ±2 %. Defaults kept.
+- Replay (tools/calib_replay.py): best single policy K 7, cut 0.96 first / 0.98 later, propose-last; predicted −3.3 %
+  (worst band −2.4 %).
+- Race (sim/calib race2, F-race, 44 blocks, prompt reuse on): r1 (that policy) +0.21 % vs default (95 % CI −2.5..+3.1),
+  r2 (K 7, 0.95) +2.3 % (CI −0.4..+5.0); Friedman p 0.27, nothing dropped. Default kept.
+- Why the replay was wrong: its tokens per window match the race's (±10 %), but real windows cost 10-30 % more than
+  the fixed-width cost curves (e.g. 8k code 28.5 vs 24.3 ms; widths 5-8 +10-30 %). Reopen if: per-row verify cost
+  drops (neon-improvements.md decode items) — re-run log + race, with window costs taken from real-policy runs.
+- Also fixed on the way: decode-step graphs per arm (L-228); found: a cold first 256k request after short ones ran out
+  of VRAM mid-prefill (elastic pool granted after the KV growth) — see neon item #6.
