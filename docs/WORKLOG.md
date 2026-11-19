@@ -2221,3 +2221,11 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
 - Learned: greedy text can differ run to run at 32k even for one binary (k1 vs k2 base s11): compare same-text pairs only.
 - Next: #2.2 qsa_select_core rewrite and fp16 block keys at depth; IQ2_S guq bisect (L-232); then audit Batch A.
 - State: nothing running on VENE (two.sh finished).
+
+## Next steps agreed with the owner · 2026-11-20
+- Order (details in HANDOFF §7): (1) cold-256k OOM fix (no elastic lending mid-prefill); (2) #3 CPU-tier overhaul from
+  neon/opts 1f04a23, bisected offline with cpu_gguf_bench; (3) #2.2 QSA select rewrite + fp16 block keys at depth;
+  (4) #7 deferred GDN commit; (5) #5 graph hygiene in between; (6) IQ2_S guq bisect, 128k text-difference check;
+  (7) re-run the draft calibration once per-row verify cost drops.
+- Why: our measurements, not the audit's estimates (which ran ~5× high on #1), say the gap is decode at depth and
+  half of it is per-row verify cost (CPU-tier wait, PCIe staging).
