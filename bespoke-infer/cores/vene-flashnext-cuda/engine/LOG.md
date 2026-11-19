@@ -3352,3 +3352,19 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
 - Acceptance rule moved into sampler::spec_accept (same arithmetic); chi-square exactness test over q-sampled and argmax
   drafts (disjoint supports, point masses, ties, p = q, q ⊃ p): passes; a residual without "− q" fails it (χ² 10,639).
 - Unmeasured; no default changes.
+
+## L-225 · Calibration §2.6 guard + §6.1 A/A (served, sim/dabl.sh aa1 / aa2)
+- Guard (greedy 128k, seeds 11 / 22 / 33): A/B process (BESPOKE_AB_ARMS set, arm 0 throughout) vs production on the
+  same text: +1.0 / +0.7 / −1.1 % ms/token (mean +0.2 %): arm 0 = production within noise. Greedy decode has no
+  per-draft gate, so BESPOKE_SPEC_CALIB logs sampled decode only (arms switch only with BESPOKE_AB=block set).
+- In-run A/A (sampled, 8k-256k, 2 identical arms, BESPOKE_AB=4): arm 1 vs arm 0 ms/token per (seed, depth) −9.5..+14.8 %,
+  SD ~6 %; tokens / window differ by text, ms / window within ±3 %. Per-width window medians (n ~40) mostly within
+  ±2-3 %, outliers to 12 %. A 2 % ms/token difference needs ~140 (prompt, depth) blocks per arm in-run without variance
+  reduction.
+- Same seed, same policy across processes gives identical text (aa vs aacal: same windows, same tokens / window): the
+  paired cross-process difference is ~0.5-1 %, far below the in-run arm split's text noise.
+- Logging on (BESPOKE_SPEC_CALIB, draft mode 3) vs off, same text: +0.6..+1.6 % ms/token (mean ~+1 %): timings for the
+  cost model come from non-logging runs.
+- Confidence (5,371 judged drafts): full-softmax and top-32 confidence differ by 0.009 on average; both over-predict
+  acceptance alike (bin 0.90-0.95: accepted 0.72 / 0.75; 0.85-0.90: 0.70 / 0.70; ≥ 0.95: 0.94 / 0.94). The top-32 tail
+  is not the cause of our extra verified rows.
