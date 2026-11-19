@@ -3329,3 +3329,12 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
 - Fix: one persistent "ngram-warm" worker per table, pinned to BESPOKE_NGRAM_IO_CPUS (the reader's I/O cores), fed by a
   channel (no spawn or fd dup per call). Same values. NOT YET MEASURED (GPU paused for the owner): needs a greedy
   served A/B (low noise) of warm-ahead on / off at 8k / 32k / 128k before it counts.
+
+## L-223 · Gate g14 (main after L-220 / L-222); warm-ahead fix check
+- Greedy served A/B, warm-ahead on / off (sim/dabl.sh warmfix, seeds 11 / 22): same-text pairs (s11 8k / 32k) on
+  −0.9 / −2.1 %; the other pairs ran different greedy texts (inconclusive). Kept on.
+- sim/gate.sh g14 "sampled greedy" 2, means (Strata vs ours): prefill 8k 2,006 vs 2,675 (+33.4 %), 32k 2,547 vs 2,973
+  (+16.7 %), 128k 2,428 vs 2,797 (+15.2 %), 256k 2,246 vs 2,607 (+16.1 %); sampled decode ms/token 8k 10.71 vs 10.50
+  (ours +2.0 % faster), 32k 10.40 vs 10.77 (−3.4 %), 128k 11.46 vs 12.74 (−10.1 %), 256k 12.49 vs 12.40 (+0.8 %); greedy
+  9.24 / 9.90 / 11.14 / 10.80 vs 10.10 / 10.78 / 11.55 / 12.54 (−8.5 / −8.1 / −3.5 / −13.9 %). n = 4 sampled / 2 greedy
+  per point and engine; single runs vary ±5-8 %.

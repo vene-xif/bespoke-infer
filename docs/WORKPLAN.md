@@ -19,19 +19,19 @@ its LOG entry) when it is finished, and write a WORKLOG entry after every step.
 
 ## 2. Where we stand
 
-Gate g12 (2026-11-19, `sim/gate.sh`, head-to-head, interleaved, seeds 11 / 22 × 2, means; LOG L-215):
+Gate g14 (2026-11-19, `sim/gate.sh`, head-to-head, interleaved, seeds 11 / 22 × 2, means; LOG L-223):
 
 | Point | Strata | Ours | Gap |
 |---|---|---|---|
-| Prefill 8k | 2,005 tok/s | 2,670 | **+33 %** (ahead) |
-| Prefill 32k | 2,596 | 2,976 | **+15 %** |
-| Prefill 128k | 2,529 | 2,861 | **+13 %** |
-| Prefill 256k | 2,313 | 2,678 | **+16 %** |
-| Decode 8k, sampled | 10.56 ms/token | 10.84 | +2.7 % (behind) |
-| Decode 32k, sampled | 10.30 | 10.96 | +6.4 % |
-| Decode 128k, sampled | 10.93 | 12.16 | +11.3 % |
-| Decode 256k, sampled | 12.08 | 12.60 | +4.3 % |
-| Decode, greedy (8k / 32k / 128k / 256k) | 9.18 / 10.08 / 10.72 / 11.57 | 10.59 / 11.12 / 11.89 / 12.48 | +8..15 % |
+| Prefill 8k | 2,006 tok/s | 2,675 | **+33.4 %** |
+| Prefill 32k | 2,547 | 2,973 | **+16.7 %** |
+| Prefill 128k | 2,428 | 2,797 | **+15.2 %** |
+| Prefill 256k | 2,246 | 2,607 | **+16.1 %** |
+| Decode 8k, sampled | 10.71 ms/token | 10.50 | +2.0 % (ahead) |
+| Decode 32k, sampled | 10.40 | 10.77 | −3.4 % |
+| Decode 128k, sampled | 11.46 | 12.74 | −10.1 % |
+| Decode 256k, sampled | 12.49 | 12.40 | +0.8 % (ahead) |
+| Decode, greedy (8k / 32k / 128k / 256k) | 9.24 / 9.90 / 11.14 / 10.80 | 10.10 / 10.78 / 11.55 / 12.54 | −8.5 / −8.1 / −3.5 / −13.9 % |
 
 What we know about the remaining gaps:
 - **Decode:** g12 sampled: we emit more tokens per round than Strata but verified ~30 % more rows per round (more,
