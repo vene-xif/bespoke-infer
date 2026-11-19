@@ -495,10 +495,11 @@ impl ExpertCache {
     }
 
     /// BESPOKE_ADAPT=1: the adaptive tier on its own low-priority stream.
-    /// Snapshot for `restore_snap` (None while an elastic pool or a lent chunk exists: not a resting state).
+    /// Snapshot for `restore_snap` (None while the cache is empty — before the engine's warm-up filled it — or an
+    /// elastic pool or a lent chunk exists: not a resting state).
     pub(crate) fn snap(&mut self, resid: &mut [i32], n_exp: usize) -> Result<Option<CacheSnap>> {
         self.settle(true, resid, n_exp)?;
-        if self.elastic.is_some() || !self.lent.is_empty() {
+        if self.map.is_empty() || self.elastic.is_some() || !self.lent.is_empty() {
             return Ok(None);
         }
         Ok(Some(CacheSnap { free: self.free.clone(), map: self.map.clone(), order: self.order.clone(), hist: self.hist.clone(),
@@ -508,19 +509,23 @@ impl ExpertCache {
 
     /// Back to `sn`: released chunks re-allocated, the snapshot's residency, scores and staging set restored, and every
     /// resident's bytes copied again from the host store (relabelling and admissions moved experts between slots).
-    /// Slot addresses are the current ones (a re-allocated chunk sits elsewhere). Returns false, changing nothing,
+    /// Slot addresses are the current ones (a re-allocated chunk sits elsewhere). Returns why not, changing nothing,
     /// when the snapshot's chunks cannot all be brought back or the cache is not at rest.
-    pub(crate) fn restore_snap(&mut self, gpu: &Gpu, store: &ExpertStore, sn: &CacheSnap, resid: &mut [i32], n_exp: usize) -> Result<bool> {
+    pub(crate) fn restore_snap(&mut self, gpu: &Gpu, store: &ExpertStore, sn: &CacheSnap, resid: &mut [i32], n_exp: usize) -> Result<Option<String>> {
         self.settle(true, resid, n_exp)?;
         if self.elastic.is_some() {
             self.shrink(gpu, resid, n_exp)?;
         }
         if !self.lent.is_empty() {
-            return Ok(false);
+            return Ok(Some(format!("{} chunks lent", self.lent.len())));
         }
+        gpu.stream.synchronize()?;
+        crate::prefill::trim_mem_pool();
         self.restore_chunks(gpu, 256 << 20)?;
-        if self.chunks.iter().zip(&sn.chunks).any(|(c, &want)| want && c.is_none()) {
-            return Ok(false);
+        let missing = self.chunks.iter().zip(&sn.chunks).filter(|(c, &want)| want && c.is_none()).count();
+        if missing > 0 {
+            let (free, _) = cudarc::driver::result::mem_get_info()?;
+            return Ok(Some(format!("{missing} chunks not re-allocated ({} MiB free)", free >> 20)));
         }
         gpu.stream.synchronize()?;
         self.free = sn.free.clone();
@@ -540,7 +545,7 @@ impl ExpertCache {
         }
         gpu.stream.memcpy_htod(&self.slot_host, &mut self.slot_tab)?;
         gpu.stream.synchronize()?;
-        Ok(true)
+        Ok(None)
     }
 
     pub(crate) fn enable_adapt(&mut self, gpu: &Gpu) -> Result<()> {
@@ -2537,14 +2542,17 @@ impl<'a> Engine<'a> {
             match self.cache_snap.take() {
                 None => {
                     self.cache_snap = self.cache.snap(&mut self.resid_host, ne)?;
-                    eprintln!("[noreuse] expert cache snapshot {}", if self.cache_snap.is_some() { "taken" } else { "not at rest; next reset" });
+                    if let Some(sn) = &self.cache_snap {
+                        eprintln!("[noreuse] expert cache snapshot taken ({} residents)", sn.map.len());
+                    }
                 }
                 Some(sn) => {
                     let t = std::time::Instant::now();
-                    let ok = self.cache.restore_snap(self.gpu, self.store, &sn, &mut self.resid_host, ne)?;
+                    let why = self.cache.restore_snap(self.gpu, self.store, &sn, &mut self.resid_host, ne)?;
                     self.gpu.stream.memcpy_htod(&self.resid_host, &mut self.resid_dev)?;
                     self.gpu.stream.memcpy_htod(&self.cache.stage_addrs(), &mut self.stage_tab_dev)?;
-                    eprintln!("[noreuse] expert cache restore {} ({} residents, {:.0} ms)", if ok { "complete" } else { "SKIPPED" },
+                    eprintln!("[noreuse] expert cache restore {} ({} residents, {:.0} ms)",
+                              why.map(|w| format!("SKIPPED: {w}")).unwrap_or_else(|| "complete".into()),
                               self.cache.map.len(), t.elapsed().as_secs_f64() * 1e3);
                     self.cache_snap = Some(sn);
                 }

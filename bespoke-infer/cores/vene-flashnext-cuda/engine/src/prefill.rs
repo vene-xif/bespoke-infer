@@ -4462,7 +4462,7 @@ impl Drop for RawDevBuf {
 }
 
 /// Return the stream-ordered pool's unused memory to the device (the caller has synchronized).
-fn trim_mem_pool() {
+pub(crate) fn trim_mem_pool() {
     unsafe {
         let mut pool: cudarc::driver::sys::CUmemoryPool = std::ptr::null_mut();
         let mut dev: cudarc::driver::sys::CUdevice = 0;
