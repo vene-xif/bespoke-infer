@@ -261,6 +261,7 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
         let spec_pmin_deep: Option<f32> = std::env::var("BESPOKE_SPEC_PMIN_DEEP").ok().and_then(|v| v.parse().ok());
         let pmin_depth: u64 = std::env::var("BESPOKE_SPEC_PMIN_DEPTH").ok().and_then(|v| v.parse().ok()).unwrap_or(16384);
         let greedy_drafts = std::env::var("BESPOKE_SPEC_DRAFT").as_deref() == Ok("greedy");
+        let ab_pmin: Option<f32> = std::env::var("BESPOKE_AB_PMIN").ok().and_then(|v| v.parse().ok());
         // D.S.W3: BESPOKE_SPEC_RULE=cost keeps drafting while the product of the drafts' gate probabilities stays >=
         // BESPOKE_SPEC_THETA (default 0.36 = (row + draft cost) / ms per token, WORKPLAN D.S.W3); default: the per-draft
         // BESPOKE_SPEC_PMIN cut. Exact either way (only the window length changes).
@@ -367,6 +368,8 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
                     let cut_first = std::env::var("BESPOKE_SPEC_PMIN_FIRST").as_deref() != Ok("0");
                     let at = plen + generated.len() as u64;
                     let spec_pmin = match spec_pmin_deep { Some(d) if at >= pmin_depth => d, _ => spec_pmin0 };
+                    // in-run A/B (BESPOKE_AB): arm 1's confidence cut (BESPOKE_AB_PMIN), e.g. a tighter cut at depth
+                    let spec_pmin = match ab_pmin { Some(p) if bespoke_cpu::ab_arm() == 1 => p, _ => spec_pmin };
                     if forced.is_some() {
                     } else if rule == "cost" || (rule == "auto" && at >= rule_depth) {
                         let m = c.iter().map(|x| x.1).fold(f32::NEG_INFINITY, f32::max);
@@ -402,7 +405,8 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
                     // BESPOKE_SPEC_DRAFT=greedy (D.S W1.2, Strata's default): the drafter's argmax, q a point mass —
                     // accepted with probability p(d), a rejection drawn from p without d (the residual below): exact.
                     // The candidates are descending, ties by lower id (argmax_final's rule). Default: q-sampled drafts.
-                    let (d, q) = if greedy_drafts {
+                    // (in-run A/B: arm 1 drafts by argmax with BESPOKE_AB_FEATURE=gdraft)
+                    let (d, q) = if greedy_drafts || bespoke_cpu::ab_feature("gdraft") {
                         (c[0].0, vec![(c[0].0, 1.0f64)])
                     } else {
                         let q = crate::sampler::dist_from_cands(&c, &job.params);
