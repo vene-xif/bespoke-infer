@@ -3175,3 +3175,32 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
   MoE's wall time per 8k tokens (~1.9 s) vs its expert kernels (~1.1 s in the pf32k trace) — ~40 % per-token overhead.
 - The startup warm-up's 2,600-token prefill needs one allocation retry (prefill.rs PLE path) and passes; before L-210
   it failed there.
+
+## L-212 · Prefill MoE: gg_moe_hg8 — warp-specialized expert GEMM on hg7's mainloop (identical; pf32k +7 %)
+- Plan docs/plans/expert-gemm.md step 1. Baseline (ncu, gemm3): tensor pipe 41-44 % active, barrier-bound (half the
+  threads decode the next weight tile between the MMA phases), 2 blocks × 8 warps per SM.
+- gg_moe_hg8 (kernels/gguf.cu, after hg7): 256 threads, one block per SM, persistent grid over (item × 128-column
+  block) units. Warps 0-3 consume (hg7_128's 64 × 64 warp tiles, fragments double-buffered across the ring stages);
+  warps 4-7 produce into a 4-slot ring of {x, w} 128 × 32 f16 tiles (hg4_sw swizzle), named barriers full / empty per
+  slot (Strata's native_ws_kernel structure, sized for sm_86's 99 KB). Same f16 operands and k order per accumulator
+  as gemm3: byte-identical (pfab, 4 cases, at every step below).
+- What made it fast (each measured; ncu stall sampling and instruction counts per stage):
+  1. x copies two stages ahead (wait_group 2), 4 adjacent lanes per x row (a warp copy touches 8 rows, not 32).
+  2. Raw weight bytes staged into shared memory per block group by coalesced cp.async (a warp copies whole rows'
+     contiguous bytes; 8-byte chunks when aligned); per-thread byte loads from rows 360-820 B apart had made every
+     warp load touch 32 lines.
+  3. The producers were issue-bound (535 instructions a stage vs the consumers' 127): positions by counters (no
+     runtime division by nk), unit metadata (expert pointer, x row indices) in a shared ring two units ahead.
+  4. Codebook table decode: per scale the possible products half(s · code) once, as low / high byte planes; 4
+     values = byte permutes. IQ4_NL: 16 signed codes, two-level permute. IQ2_S ({8, 25, 43}, v >> 4) and IQ3_XXS
+     ({4..62}, v >> 3): positive products, the sign as an XOR of the f16 sign bit (rounding is symmetric). Replaces
+     32 I2F / FMUL / F2F per 32 weights.
+  Tried, no gain: deeper raw-register lookahead, magic-number int→float (the conversions were not the limit).
+- Clock-locked (ncu base clocks, sim/ncut.sh, same launches), gemm3 → hg8: IQ2_S gate/up 141.9 → 89.6 ms (−37 %),
+  IQ3_XXS gate/up 56.2 → 34.9 (−38 %), IQ4_NL down 74.6 → 52.1 (−30 %).
+- Served (sim/abl.sh hg8b, seeds 11 / 22): pf32k off 2,580 / 2,556, gate/up only 2,717 / 2,737, all 2,688 / 2,812
+  (mean +7.1 %); pf8k 2,343 / 2,257 → 2,360 / 2,516. Only from BESPOKE_PF_MOE_HG8_MIN tokens a pass (2,048): one block
+  per SM is under-filled by short passes (turn512 −5 % in hg8a).
+- Toggles: BESPOKE_PF_MOE_HG8=0 (gate / up → gemm3g), BESPOKE_PF_MOE_HG8_DN=0 (down → gemm3), BESPOKE_PF_MOE_HG8_MIN.
+  Formats: IQ2_S, IQ3_XXS, IQ4_XS (per-thread loads, no staging: 136-byte groups do not fit), IQ4_NL, Q2_0.
+- Still open: down per FLOP ~16 % behind gate/up (its producer's two-level IQ4_NL lookup); SwiGLU fusion (step 2).

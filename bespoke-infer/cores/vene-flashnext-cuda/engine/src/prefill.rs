@@ -4132,6 +4132,30 @@ impl Engine<'_> {
                     Ok(())
                 };
                 let _ = &launch;
+                // expert-gemm.md step 1: the 128-row items on gg_moe_hg8 (persistent, one block per SM; identical outputs).
+                // Gate / up and down by default (BESPOKE_PF_MOE_HG8=0: gemm3g for gate / up; BESPOKE_PF_MOE_HG8_DN=0: gemm3 for
+                // down). LOG L-212.
+                // Only from BESPOKE_PF_MOE_HG8_MIN tokens a pass (default 2,048): one block per SM is under-filled by short
+                // passes (turn512 −5 %).
+                let hg8_min: usize = std::env::var("BESPOKE_PF_MOE_HG8_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(2048);
+                let hg8 = std::env::var("BESPOKE_PF_MOE_HG8").as_deref() != Ok("0") && k.moe_hg8.contains_key(&gl.ty_gu) && k.sms > 0 && t >= hg8_min;
+                let hg8_dn = std::env::var("BESPOKE_PF_MOE_HG8_DN").as_deref() != Ok("0") && k.moe_hg8.contains_key(&gl.ty_dn) && k.sms > 0 && t >= hg8_min;
+                let hg8_launch = |f: &CudaFunction, work: &CudaSlice<u32>, off: u32, n_items: u32, xin: &CudaSlice<u16>, yout: &mut CudaSlice<f32>,
+                                  nn: usize, kk: usize, rb: i64, gidx: Option<&CudaSlice<i32>>| -> Result<()> {
+                    if n_items == 0 {
+                        return Ok(());
+                    }
+                    let w = work.slice((off as usize) * 4..);
+                    let (ni, ni32, ki) = (n_items as i32, nn as i32, kk as i32);
+                    let units = n_items as usize * (nn / 128);
+                    let null: u64 = 0;
+                    let mut b = s.launch_builder(f);
+                    b.arg(&w).arg(&ni).arg(xin).arg(yout).arg(&ni32).arg(&ki).arg(&rb);
+                    match gidx { Some(gx) => { b.arg(gx); } None => { b.arg(&null); } }
+                    unsafe { b.launch(LaunchConfig { grid_dim: ((units as u32).min(k.sms), 1, 1), block_dim: (256, 1, 1),
+                                                     shared_mem_bytes: crate::gguf::HG8_SMEM as u32 })? };
+                    Ok(())
+                };
                 let mut gu = tmp::<f32>(&s, rt * 2 * inter)?;
                 for g in 0..4 {
                     if g == 2 {
@@ -4141,9 +4165,13 @@ impl Engine<'_> {
                         continue;
                     }
                     // x rows gathered on the fly from x16 through the chunk's token list (no gathered copy)
+                    let (n2, rb) = ((2 * inter) as i32, gl.gu_row_bytes as i64);
+                    if g % 2 == 0 && hg8 {
+                        hg8_launch(&k.moe_hg8[&gl.ty_gu], &work_gu, offs[g], cnt[g], &x16, &mut gu, 2 * inter, h, rb, Some(&ch_tok_d))?;
+                        continue;
+                    }
                     let (f, th, bn) = if g % 2 == 0 { (&k.moe_gemm3g[&gl.ty_gu], 256, 128) } else { (&k.moe_gemmhg[&gl.ty_gu], 128, 64) };
                     let w = work_gu.slice((offs[g] as usize) * 4..);
-                    let (n2, rb) = ((2 * inter) as i32, gl.gu_row_bytes as i64);
                     let mut b = s.launch_builder(f);
                     b.arg(&w).arg(&x16).arg(&mut gu).arg(&n2).arg(&hi).arg(&rb).arg(&ch_tok_d);
                     unsafe { b.launch(LaunchConfig { grid_dim: ((2 * inter / bn) as u32, cnt[g], 1), block_dim: (th, 1, 1), shared_mem_bytes: 0 })? };
@@ -4157,6 +4185,10 @@ impl Engine<'_> {
                 drop(gu);
                 let mut ye = tmp::<f32>(&s, rt * h)?;
                 for g in 0..4 {
+                    if g % 2 == 0 && hg8_dn {
+                        hg8_launch(&k.moe_hg8[&gl.ty_dn], &work_dn, offs[g], cnt[g], &act, &mut ye, h, inter, gl.dn_row_bytes as i64, None)?;
+                        continue;
+                    }
                     let (f, th, bn) = if g % 2 == 0 { (&k.moe_gemm3[&gl.ty_dn], 256, 128) } else { (&k.moe_gemmh[&gl.ty_dn], 128, 64) };
                     launch_h(f, &work_dn, offs[g], cnt[g], &act, &mut ye, h, inter, gl.dn_row_bytes as i64, th, bn)?;
                 }

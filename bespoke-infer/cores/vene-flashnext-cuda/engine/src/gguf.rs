@@ -106,6 +106,10 @@ pub fn suffix(ty: GgmlType) -> Result<&'static str> {
     })
 }
 
+/// gg_moe_hg8's dynamic shared memory: 4 ring slots of {x, w} 128 × 32 f16, the codebook and the staged raw block
+/// groups (at most 99 KB: IQ2_S 97,280 B, IQ3_XXS 94,336 B)
+pub const HG8_SMEM: usize = 101_376;
+
 const TYPES: [GgmlType; 11] = [
     GgmlType::BF16,
     GgmlType::Q8_0,
@@ -153,6 +157,9 @@ pub struct GgKernels {
     /// cuda L-142: the same with x rows gathered on the fly through a row-index table
     pub moe_gemm3g: HashMap<GgmlType, CudaFunction>,
     pub moe_gemmhg: HashMap<GgmlType, CudaFunction>,
+    /// expert-gemm.md step 1: hg8m (hg7's mainloop, warp-specialized decode, persistent), by weight type; SM count
+    pub moe_hg8: HashMap<GgmlType, CudaFunction>,
+    pub sms: u32,
     pub gather_h: CudaFunction,
     pub swiglu_h: CudaFunction,
     pub combine_tok: CudaFunction,
@@ -228,6 +235,14 @@ impl GgKernels {
             moe_gemmh: HashMap::new(),
             moe_gemm3g: HashMap::new(),
             moe_gemmhg: HashMap::new(),
+            moe_hg8: HashMap::new(),
+            // the current context's device (0 if the query fails: gg_moe_hg8 then stays off)
+            sms: unsafe {
+                use cudarc::driver::sys as cs;
+                let (mut d, mut v) = (0, 0);
+                if cs::cuCtxGetDevice(&mut d) == cs::CUresult::CUDA_SUCCESS
+                    && cs::cuDeviceGetAttribute(&mut v, cs::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, d) == cs::CUresult::CUDA_SUCCESS { v as u32 } else { 0 }
+            },
             gather_h: m.load_function("gg_gather_rows_h")?,
             swiglu_h: m.load_function("gg_swiglu_gu_h")?,
             combine_tok: m.load_function("gg_combine_tok")?,
@@ -319,6 +334,11 @@ impl GgKernels {
             k.moe_gemmh.insert(t, m.load_function(&format!("gg_moe_gemmh_{}", suffix(t)?))?);
             k.moe_gemm3g.insert(t, m.load_function(&format!("gg_moe_gemm3g_{}", suffix(t)?))?);
             k.moe_gemmhg.insert(t, m.load_function(&format!("gg_moe_gemmhg_{}", suffix(t)?))?);
+            if matches!(t, GgmlType::IQ2_S | GgmlType::IQ3_XXS | GgmlType::IQ4_XS | GgmlType::IQ4_NL | GgmlType::Q2_0) {
+                let f = m.load_function(&format!("gg_moe_hg8_{}", suffix(t)?))?;
+                f.set_attribute(cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, HG8_SMEM as i32)?;
+                k.moe_hg8.insert(t, f);
+            }
             k.gq.insert(t, m.load_function(&format!("gq_gemv_{}", suffix(t)?))?);
             for mq in [1usize, 2, 4, 8] {
                 k.gq_gu.insert((t, mq), m.load_function(&format!("gq_moe_gu_{}_{mq}", suffix(t)?))?);

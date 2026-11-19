@@ -3329,3 +3329,555 @@ extern "C" __global__ void __launch_bounds__(256) gq_route_plan(
     __syncthreads();
     if (last_rec && threadIdx.x < k) last_rec[threadIdx.x] = rec[(rows - 1) * k + threadIdx.x];
 }
+
+// gg_moe_hg8 (docs/plans/expert-gemm.md step 1): the grouped expert GEMM on hg7's mainloop with warp-specialized weight
+// decode (the structure of Strata's native_ws_kernel, moe_fused_iq.cu, sized for sm_86's shared memory). 256 threads:
+// warps 0-3 consume (warp tile 64 × 64 of the 128 routed rows × 128 weight rows tile, hg7_128's fragments and MMA
+// order), warps 4-7 produce — producer p copies x row p of the item by cp.async and decodes weight row n0 + p (one
+// 32-value unit per k step, gemm3's wunit32m and f16 rounding) into a ring of ST slots ({x, w} 128 × 32 f16 each,
+// hg4_sw-swizzled). Per slot a "full" barrier (ids 1..ST: producers arrive, consumers wait) and an "empty" one (ids
+// ST+1..2ST: the reverse). Persistent grid: block b takes work units b, b + grid, ... (unit = work item × 128-column
+// block, item-major), the ring running across units so the next unit's decode overlaps the epilogue. Every
+// accumulator sees the same f16 operands in the same k order as gemm3: identical output.
+__device__ __forceinline__ void hg8_bar_sync(int id) { asm volatile("bar.sync %0, 256;\n" ::"r"(id) : "memory"); }
+__device__ __forceinline__ void hg8_bar_arrive(int id) { asm volatile("bar.arrive %0, 256;\n" ::"r"(id) : "memory"); }
+// hg8's weight units in two halves (Strata's issue / take split, moe_fused_iq.cu load_unit_l): hg8_raw loads a 32-value
+// unit's bytes into registers (no use of them), hg8_dec turns them into wunit32m's int8 words and scales — the same
+// values as wunit32m (same bytes, same arithmetic). IQ2_S, IQ3_XXS, IQ4_XS, IQ4_NL, Q2_0.
+template <int T> struct Hg8Fmt { static constexpr bool on = false; };
+template <> struct Hg8Fmt<GT_IQ2_S> { static constexpr bool on = true; };
+template <> struct Hg8Fmt<GT_IQ3_XXS> { static constexpr bool on = true; };
+template <> struct Hg8Fmt<GT_IQ4_XS> { static constexpr bool on = true; };
+template <> struct Hg8Fmt<GT_IQ4_NL> { static constexpr bool on = true; };
+template <> struct Hg8Fmt<GT_Q2_0> { static constexpr bool on = true; };
+// hg8's raw-byte staging (coalesced): per producer warp, the next block group of its 32 rows is copied into shared
+// memory by 4-byte cp.async (a warp copies one row's contiguous bytes per instruction; per-thread loads from rows
+// 360-820 B apart touched 32 lines per warp load), double-buffered; GB bytes per group = SG k stages, STR words per
+// staged row (odd: conflict-free reads across rows). IQ4_XS (136 B groups) does not fit beside the ring: per-thread loads.
+template <int T> struct Hg8Grp { static constexpr bool on = false; static constexpr int GB = 0, SG = 1, STR = 1; };
+template <> struct Hg8Grp<GT_IQ2_S> { static constexpr bool on = true; static constexpr int GB = 82, SG = 8, STR = 23; };
+template <> struct Hg8Grp<GT_IQ3_XXS> { static constexpr bool on = true; static constexpr int GB = 98, SG = 8, STR = 27; };
+template <> struct Hg8Grp<GT_IQ4_NL> { static constexpr bool on = true; static constexpr int GB = 72, SG = 4, STR = 22; };   // even: 8-byte copies
+template <> struct Hg8Grp<GT_Q2_0> { static constexpr bool on = true; static constexpr int GB = 36, SG = 4, STR = 11; };
+template <int T> __device__ __forceinline__ void hg8_raw(const unsigned char* __restrict__ row, int sb, uint32_t* r)
+{
+    if constexpr (T == GT_IQ2_S)
+    {
+        const unsigned char* b = row + (sb >> 3) * 82;
+        const int ib = sb & 7;
+        r[0] = (uint32_t) (b[0] | (b[1] << 8)) | ((uint32_t) b[66 + ib] << 16) | ((uint32_t) b[74 + ib] << 24);
+        r[1] = ld32(b + 2 + 4 * ib);
+        r[2] = ld32(b + 34 + 4 * ib);
+    }
+    else if constexpr (T == GT_IQ3_XXS)
+    {
+        const unsigned char* b = row + (sb >> 3) * 98;
+        const int ib = sb & 7;
+        r[0] = (uint32_t) (b[0] | (b[1] << 8));
+        r[1] = ld32(b + 2 + 8 * ib);
+        r[2] = ld32(b + 6 + 8 * ib);
+        r[3] = ld32(b + 66 + 4 * ib);
+    }
+    else if constexpr (T == GT_IQ4_NL)
+    {
+        const unsigned char* b = row + sb * 18;
+        r[0] = (uint32_t) (b[0] | (b[1] << 8));
+#pragma unroll
+        for (int i = 0; i < 4; ++i) r[1 + i] = ld32(b + 2 + 4 * i);
+    }
+    else if constexpr (T == GT_IQ4_XS)
+    {
+        const unsigned char* b = row + (sb >> 3) * 136;
+        const int ib = sb & 7;
+        const int shv = b[2] | (b[3] << 8);
+        const int ls = ((b[4 + ib / 2] >> (4 * (ib % 2))) & 15) | (((shv >> (2 * ib)) & 3) << 4);
+        r[0] = (uint32_t) (b[0] | (b[1] << 8)) | ((uint32_t) ls << 16);
+        const uint2 q0 = *(const uint2*) (b + 8 + 16 * ib), q1 = *(const uint2*) (b + 16 + 16 * ib);
+        r[1] = q0.x; r[2] = q0.y; r[3] = q1.x; r[4] = q1.y;
+    }
+    else if constexpr (T == GT_Q2_0)
+    {
+        const unsigned char* b = row + (sb >> 1) * 18;
+        r[0] = (uint32_t) (b[0] | (b[1] << 8));
+        r[1] = ld32(b + 2 + (sb & 1) * 8);
+        r[2] = ld32(b + 6 + (sb & 1) * 8);
+    }
+}
+template <int T> __device__ __forceinline__ void hg8_dec(const uint32_t* r, int* w, float& s0, float& s1, const unsigned long long* tab)
+{
+    const float dh = __half2float(__ushort_as_half((unsigned short) (r[0] & 0xffffu)));
+    if constexpr (T == GT_IQ2_S)
+    {
+        const unsigned qh = (r[0] >> 16) & 255u, sc = r[0] >> 24;
+#pragma unroll
+        for (int l = 0; l < 4; ++l)
+        {
+            const unsigned long long g = tab[((r[1] >> (8 * l)) & 255) | ((qh << (8 - 2 * l)) & 0x300)];
+            const unsigned sg = r[2] >> (8 * l);
+            w[2 * l] = sapply((unsigned) g, smask4(sg));
+            w[2 * l + 1] = sapply((unsigned) (g >> 32), smask4(sg >> 4));
+        }
+        const float d = dh * 0.25f;
+        s0 = d * (0.5f + (float) (sc & 15));
+        s1 = d * (0.5f + (float) (sc >> 4));
+    }
+    else if constexpr (T == GT_IQ3_XXS)
+    {
+        const unsigned* grid = (const unsigned*) tab;
+        const unsigned char* ks = (const unsigned char*) (tab + 128);
+        const unsigned aux = r[3];
+#pragma unroll
+        for (int l = 0; l < 4; ++l)
+        {
+            const unsigned iw = l < 2 ? r[1] : r[2];
+            const int sh = 16 * (l & 1);
+            const unsigned sg = ks[(aux >> (7 * l)) & 127];
+            w[2 * l] = sapply(grid[(iw >> sh) & 255], smask4(sg));
+            w[2 * l + 1] = sapply(grid[(iw >> (sh + 8)) & 255], smask4(sg >> 4));
+        }
+        s0 = s1 = dh * (0.5f + (float) (aux >> 28)) * 0.5f;
+    }
+    else if constexpr (T == GT_IQ4_NL || T == GT_IQ4_XS)
+    {
+        unsigned t0, t1, t2, t3;
+        iq4_tab(t0, t1, t2, t3);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) { const int2 v = nib8(r[1 + i], t0, t1, t2, t3); w[i] = v.x; w[i + 4] = v.y; }
+        s0 = s1 = T == GT_IQ4_XS ? dh * (float) ((int) (r[0] >> 16) - 32) : dh;
+    }
+    else if constexpr (T == GT_Q2_0)
+    {
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+        {
+            const unsigned c = ((i < 4 ? r[1] : r[2]) >> (8 * (i & 3))) & 255u;
+            w[i] = (int) __vsub4((c | (c << 6) | (c << 12) | (c << 18)) & 0x03030303u, 0x01010101u);
+        }
+        s0 = s1 = dh;
+    }
+}
+// signed byte k of w as a float, exactly, on the full-rate pipes (sign-extended by a shift pair, added to the bits of
+// 1.5 · 2^23, which is then subtracted) instead of I2F.S8 (the quarter-rate conversion pipe: 32 a unit made hg8's
+// producers the limit)
+__device__ __forceinline__ float hg8_s8f(unsigned w, int k)
+{
+    const int e = ((int) (w << (24 - 8 * k))) >> 24;
+    return __int_as_float(0x4B400000 + e) - 12582912.0f;
+}
+// hg8's per-unit metadata (shared memory, after the staged raw groups) and the producers' own barrier (id 15, 128)
+struct Hg8Meta
+{
+    unsigned long long w;
+    int rows, pad;
+    int gi[128];
+};
+template <int T, int ST> __host__ __device__ constexpr int hg8_meta_off()
+{
+    return ((ST * 2 * 128 * 32 * 2 + GqTab<T>::words * 8 + (Hg8Grp<T>::on ? 2 * 128 * Hg8Grp<T>::STR * 4 : 0)) + 15) & ~15;
+}
+template <int N> struct Hg8C { static constexpr int value = N; };
+__device__ __forceinline__ void hg8_pbar() { asm volatile("bar.sync 15, 128;\n" ::: "memory"); }
+// A unit's 32 weights as 16 f16 pairs (value order), from its raw bytes: hw[2i] = (4i, 4i + 1), hw[2i + 1] = (4i + 2,
+// 4i + 3), each half(scale * code) as gemm3 rounds it.
+// IQ4_NL (one scale d per 32 values, 16 fixed codes): the 16 possible weights half(d · kv[n]) once per unit (16 products
+// instead of 32), split into low / high byte planes; each 4 nibbles then look both planes up with one shared
+// byte-permute selector (nib_table's method) and interleave. The same products and rounding: the same bits.
+template <int T> __device__ __forceinline__ void hg8_half(const uint32_t* r, const unsigned long long* tab, uint32_t* hw)
+{
+    if constexpr (T == GT_IQ4_NL)
+    {
+        const float d = __half2float(__ushort_as_half((unsigned short) (r[0] & 0xffffu)));
+        const float kv[16] = {-127.f, -104.f, -83.f, -65.f, -49.f, -35.f, -22.f, -10.f, 1.f, 13.f, 25.f, 38.f, 53.f, 69.f, 89.f, 113.f};
+        unsigned L[4], H[4];
+#pragma unroll
+        for (int g = 0; g < 4; ++g)
+        {
+            const half2 p0 = __floats2half2_rn(d * kv[4 * g], d * kv[4 * g + 1]), p1 = __floats2half2_rn(d * kv[4 * g + 2], d * kv[4 * g + 3]);
+            const unsigned u0 = *(const unsigned*) &p0, u1 = *(const unsigned*) &p1;
+            L[g] = __byte_perm(u0, u1, 0x6420u);
+            H[g] = __byte_perm(u0, u1, 0x7531u);
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+        {
+            const unsigned u = i < 4 ? (r[1 + i] & 0x0F0F0F0Fu) : ((r[1 + i - 4] >> 4) & 0x0F0F0F0Fu);
+            // selectors: byte i of x / m into nibble i (bytes 0 and 2 of v | v >> 4 hold nibble pairs)
+            const unsigned x = u & 0x07070707u, xs = x | (x >> 4);
+            const unsigned sel = __byte_perm(xs, 0u, 0x4420u);
+            const unsigned m = (u >> 3) & 0x01010101u, ms = m | (m >> 4);
+            const unsigned k = 0x3210u + 4u * __byte_perm(ms, 0u, 0x4420u);
+            const unsigned lo = __byte_perm(__byte_perm(L[0], L[1], sel), __byte_perm(L[2], L[3], sel), k);
+            const unsigned hi = __byte_perm(__byte_perm(H[0], H[1], sel), __byte_perm(H[2], H[3], sel), k);
+            hw[2 * i] = __byte_perm(lo, hi, 0x5140u);
+            hw[2 * i + 1] = __byte_perm(lo, hi, 0x7362u);
+        }
+    }
+    else if constexpr (T == GT_IQ2_S || T == GT_IQ3_XXS)
+    {
+        // Codebook formats with separate signs: the grid bytes are magnitudes (IQ2_S {8, 25, 43}: v >> 4 = 0..2;
+        // IQ3_XXS {4, 12, ..., 62}: v >> 3 = 0..7). The positive products half(s · m) once per scale, as low / high byte
+        // planes; 4 values = one byte permute per plane, the sign as an XOR of the f16 sign bit (rounding is symmetric:
+        // half(s · (−m)) = −half(s · m), as gemm3's s · (float) (−m) rounds it).
+        const float dh = __half2float(__ushort_as_half((unsigned short) (r[0] & 0xffffu)));
+        float s0, s1;
+        if constexpr (T == GT_IQ2_S)
+        {
+            const unsigned sc = r[0] >> 24;
+            const float d = dh * 0.25f;
+            s0 = d * (0.5f + (float) (sc & 15));
+            s1 = d * (0.5f + (float) (sc >> 4));
+        }
+        else
+            s0 = s1 = dh * (0.5f + (float) (r[3] >> 28)) * 0.5f;
+        // planes: L[t] / H[t] = low / high bytes of entries 4t..4t+3 (IQ2_S: one word per scale, t = scale)
+        constexpr int NP = T == GT_IQ2_S ? 1 : 2;
+        unsigned L[2][NP], H[2][NP];
+#pragma unroll
+        for (int sci = 0; sci < (T == GT_IQ2_S ? 2 : 1); ++sci)
+        {
+            const float sv = sci ? s1 : s0;
+#pragma unroll
+            for (int t = 0; t < NP; ++t)
+            {
+                half2 pa, pb;
+                if constexpr (T == GT_IQ2_S) { pa = __floats2half2_rn(sv * 8.f, sv * 25.f); pb = __floats2half2_rn(sv * 43.f, 0.f); }
+                else
+                {
+                    const float m0 = (float) (4 + 32 * t), m1 = m0 + 8.f, m2 = m0 + 16.f, m3 = t ? 62.f : m0 + 24.f;
+                    pa = __floats2half2_rn(sv * m0, sv * m1);
+                    pb = __floats2half2_rn(sv * m2, sv * m3);
+                }
+                const unsigned ua = *(const unsigned*) &pa, ub = *(const unsigned*) &pb;
+                L[sci][t] = __byte_perm(ua, ub, 0x6420u);
+                H[sci][t] = __byte_perm(ua, ub, 0x7531u);
+            }
+        }
+        if constexpr (T == GT_IQ3_XXS) { L[1][0] = L[0][0]; L[1][1] = L[0][1]; H[1][0] = H[0][0]; H[1][1] = H[0][1]; }
+        const unsigned qh = (r[0] >> 16) & 255u;
+        const unsigned char* ks = (const unsigned char*) (tab + 128);
+#pragma unroll
+        for (int l = 0; l < 4; ++l)
+        {
+            unsigned gw[2], sg;
+            if constexpr (T == GT_IQ2_S)
+            {
+                const unsigned long long g = tab[((r[1] >> (8 * l)) & 255) | ((qh << (8 - 2 * l)) & 0x300)];
+                gw[0] = (unsigned) g; gw[1] = (unsigned) (g >> 32);
+                sg = r[2] >> (8 * l);
+            }
+            else
+            {
+                const unsigned* grid = (const unsigned*) tab;
+                const unsigned iw = l < 2 ? r[1] : r[2];
+                const int sh = 16 * (l & 1);
+                gw[0] = grid[(iw >> sh) & 255]; gw[1] = grid[(iw >> (sh + 8)) & 255];
+                sg = ks[(r[3] >> (7 * l)) & 127];
+            }
+            const int sci = T == GT_IQ2_S ? (l >> 1) : 0;
+#pragma unroll
+            for (int hh = 0; hh < 2; ++hh)
+            {
+                const unsigned x = T == GT_IQ2_S ? ((gw[hh] >> 4) & 0x03030303u) : ((gw[hh] >> 3) & 0x07070707u), xs = x | (x >> 4);
+                const unsigned sel = __byte_perm(xs, 0u, 0x4420u);
+                const unsigned neg = smask4(sg >> (4 * hh)) & 0x80808080u;
+                const unsigned lo = __byte_perm(L[sci][0], NP > 1 ? L[sci][NP - 1] : 0u, sel);
+                const unsigned hi = __byte_perm(H[sci][0], NP > 1 ? H[sci][NP - 1] : 0u, sel) ^ neg;
+                const int i = 2 * l + hh;
+                hw[2 * i] = __byte_perm(lo, hi, 0x5140u);
+                hw[2 * i + 1] = __byte_perm(lo, hi, 0x7362u);
+            }
+        }
+    }
+    else
+    {
+        int w8[8];
+        float d0, d1;
+        hg8_dec<T>(r, w8, d0, d1, tab);
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+        {
+            const float s = i < 4 ? d0 : d1;
+            const unsigned wv = (unsigned) w8[i];
+            const half2 a = __floats2half2_rn(s * hg8_s8f(wv, 0), s * hg8_s8f(wv, 1));
+            const half2 b = __floats2half2_rn(s * hg8_s8f(wv, 2), s * hg8_s8f(wv, 3));
+            hw[2 * i] = *(const uint32_t*) &a;
+            hw[2 * i + 1] = *(const uint32_t*) &b;
+        }
+    }
+}
+template <int T, int ST>
+__device__ __forceinline__ void hg8m_body(const GgWork* __restrict__ work, int n_items, const half* __restrict__ x, float* __restrict__ y,
+                                          int N, int K, long row_bytes, const int* __restrict__ gidx)
+{
+    constexpr int BM = 128, BN = 128, BK = 32, SA = BM * BK * 2, SS = 2 * SA;   // bytes: one tile, one slot
+    extern __shared__ __align__(128) unsigned char hg8_smem[];
+    unsigned long long* tab = (unsigned long long*) (hg8_smem + ST * SS);
+    gq_tab_load<T>(tab);
+    __syncthreads();
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int NB = N / BN, total = n_items * NB, nk = K / BK;
+    const int mine = (int) blockIdx.x < total ? (total - 1 - (int) blockIdx.x) / (int) gridDim.x + 1 : 0;
+    const int qtotal = mine * nk;
+    const uint32_t s0 = (uint32_t) __cvta_generic_to_shared(hg8_smem);
+    if (warp >= 4)
+    {
+        // ---- producers: x row p and weight row n0 + p of each unit, over the block's flattened stage sequence q.
+        // The x copies run D stages ahead (cp.async groups: one per stage, wait_group D before a slot is published);
+        // the next stage's weight unit is decoded while those copies are in flight. Positions advance by counters (a
+        // runtime division by nk cost ~20 instructions; the producers were issue-bound at ~535 instructions a stage).
+        constexpr int D = 2;
+        const int p = tid - 128, pw = p >> 5;
+        // weight row p's 16-byte chunks in the tile (st.shared); x copies: lanes 4j..4j+3 take the four chunks of one
+        // row (64 contiguous bytes), rows p / 4 + 32 i, i < 4 — a warp copy touches 8 rows, not 32
+        uint32_t off[4], xoff[4];
+        const int xc = p & 3;
+#pragma unroll
+        for (int c = 0; c < 4; ++c) off[c] = hg4_sw(p, c) * 2;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) xoff[i] = hg4_sw((p >> 2) + 32 * i, xc) * 2;
+        // Unit metadata in shared memory, a ring of 4: unit u's expert pointer and its 128 x row indices, written by the
+        // producers two units ahead in phases (record at stage 0 of unit u - 2, row index at nk / 4, the shared-memory
+        // write + a producer barrier at nk / 2), so no global load result is waited on at a unit change.
+        Hg8Meta* meta = (Hg8Meta*) (hg8_smem + hg8_meta_off<T, ST>());
+        auto unit_of = [&](int u) { return (int) blockIdx.x + u * (int) gridDim.x; };
+        auto gi_of = [&](const GgWork& wk) { const int r = min(p, wk.rows - 1); return gidx ? gidx[wk.row0 + r] : wk.row0 + r; };
+        auto mput = [&](int u, const GgWork& wk, int gi) {
+            Hg8Meta& m = meta[u & 3];
+            if (p == 0) { m.w = wk.w; m.rows = wk.rows; }
+            m.gi[p] = gi;
+        };
+        // a unit's weight base (row 0 of its 128-row block) — one division by NB per unit
+        auto wbase_of = [&](int u) { return (const unsigned char*) meta[u & 3].w + (size_t) ((unit_of(u) % NB) * BN) * row_bytes; };
+        for (int u = 0; u < 2 && u < mine; ++u) { const GgWork wk = work[unit_of(u) / NB]; mput(u, wk, gi_of(wk)); }
+        hg8_pbar();
+        GgWork mw = {0, 0, 0};
+        int mg = 0;
+        const int nk4 = nk / 4, nk2 = nk / 2;
+        constexpr bool GS = Hg8Grp<T>::on;
+        constexpr int GB = Hg8Grp<T>::GB, SG = Hg8Grp<T>::SG, STR = Hg8Grp<T>::STR, NC = (GB + 2 + 3) / 4;
+        static_assert(!GS || NC <= STR, "staged row stride");
+        unsigned char* rawb = hg8_smem + ST * SS + GqTab<T>::words * 8;   // [2][128 rows][STR words]
+        const uint32_t rawb_s = (uint32_t) __cvta_generic_to_shared(rawb);
+        const int ngu = nk / SG;   // groups per unit
+        // GS: group g of unit u (buffer buf) for this warp's 32 rows: (row, chunk) pairs flattened over the lanes (a warp
+        // copy covers whole rows' contiguous bytes), positions stepped without divisions. Every row length is a
+        // multiple of 4, so the group's misalignment is the rows' common one; 8-byte chunks when the group is 8-byte
+        // aligned (IQ4_NL / Q2_0 down rows), else 4. At a unit's first group, the rows' slices into L2 as well.
+        auto gcopy_cb = [&](const unsigned char* a0, uint32_t d0s, int nc, auto cbc) {
+            constexpr int CB = decltype(cbc)::value;
+            constexpr int W = CB / 4;                       // staged words per chunk
+            int rr = lane / nc, c = lane - rr * nc;           // flat index lane, then + 32 a step
+            const int drr = 32 / nc, dc = 32 - drr * nc;
+            for (int f = lane; f < 32 * nc; f += 32)
+            {
+                asm volatile("cp.async.ca.shared.global [%0], [%1], %2;\n" ::"r"(d0s + (rr * STR + c * W) * 4),
+                             "l"(a0 + (size_t) rr * row_bytes + c * CB), "n"(CB));
+                rr += drr; c += dc;
+                if (c >= nc) { c -= nc; ++rr; }
+            }
+        };
+        auto gcopy = [&](int u, int g, int buf) {
+            const unsigned char* b0 = wbase_of(u) + (size_t) (pw * 32) * row_bytes + (size_t) g * GB;
+            const uint32_t d0s = rawb_s + ((buf * 128 + pw * 32) * STR) * 4;
+            if (g == 0)
+                for (long o = 0; o < row_bytes; o += 128) asm volatile("prefetch.global.L2 [%0];\n" ::"l"(b0 + (size_t) lane * row_bytes + o));
+            const unsigned m = (unsigned) ((uintptr_t) b0 & 3);
+            if (m == 0 && (((uintptr_t) b0 | (uintptr_t) row_bytes) & 7) == 0 && (GB & 7) == 0 && (STR & 1) == 0)
+                gcopy_cb(b0, d0s, GB / 8, Hg8C<8>());
+            else
+                gcopy_cb(b0 - m, d0s, (int) (m + GB + 3) / 4, Hg8C<4>());
+        };
+        // copy position (stage cq = unit cu, step ck; ring slot cs)
+        int cq = 0, cu = 0, ck = 0, cs = 0, xu = -1;
+        const char* xr[4] = {nullptr, nullptr, nullptr, nullptr};
+        auto copy = [&]() {
+            if (cq < qtotal)
+            {
+                if (cu + 2 < mine)
+                {
+                    if (ck == 0) mw = work[unit_of(cu + 2) / NB];
+                    if (ck == nk4) mg = gi_of(mw);
+                    if (ck == nk2) { mput(cu + 2, mw, mg); hg8_pbar(); }
+                }
+                if (cq >= ST) hg8_bar_sync(1 + ST + cs);   // the consumers are done with the slot
+                if (cu != xu)
+                {
+                    xu = cu;
+                    const Hg8Meta& m = meta[cu & 3];
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) xr[i] = (const char*) (x + (size_t) m.gi[(p >> 2) + 32 * i] * K) + xc * 16;
+                }
+                const uint32_t A = s0 + cs * SS;
+                const size_t ko = (size_t) ck * BK * 2;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) cp16u(A + xoff[i], xr[i] + ko);
+            }
+            // GS: a group's bytes travel with the x copy two stages before its first stage is decoded
+            if constexpr (GS)
+            {
+                int k2 = ck + 2, u2 = cu;
+                if (k2 >= nk) { k2 -= nk; ++u2; }
+                if (cq + 2 < qtotal && k2 % SG == 0) gcopy(u2, k2 / SG, (u2 * ngu + k2 / SG) & 1);
+            }
+            asm volatile("cp.async.commit_group;\n" ::);
+            ++cq;
+            if (++ck == nk) { ck = 0; ++cu; }
+            if (++cs == ST) cs = 0;
+        };
+        // decode position (stage dq = unit du, step dk); the decoding thread's weight row
+        int du = -1, dk = 0;
+        const unsigned char* wrow = nullptr;
+        auto dpos = [&](int u, int k) {
+            if (u != du)
+            {
+                du = u;
+                wrow = wbase_of(u) + (size_t) p * row_bytes;
+                // !GS: the unit's whole row slice into L2 at first touch (Strata's pf_l2 for the down rows)
+                if constexpr (!GS)
+                    for (long o = 0; o < row_bytes; o += 128) asm volatile("prefetch.global.L2 [%0];\n" ::"l"(wrow + o));
+            }
+            dk = k;
+        };
+        // GS: stage (u, k)'s raw bytes from the staged group (the row's misalignment kept: the same bytes as from global)
+        auto rawst = [&](int u, int k, uint32_t* r) {
+            dpos(u, k);
+            const int g = k / SG, buf = (u * ngu + g) & 1;
+            const unsigned m = (unsigned) (((uintptr_t) wrow + (size_t) g * GB) & 3);
+            const unsigned char* fake = rawb + ((size_t) (buf * 128 + p) * STR) * 4 + m - (size_t) g * GB;
+            hg8_raw<T>(fake, k, r);
+        };
+        // !GS: raw bytes of stages q + 1 (ra), q + 2 (rb) and q + 3 (rc) in registers (position ru, rk). Stage q's f16
+        // words in hn.
+        uint32_t hn[16];
+        uint32_t ra[5] = {0, 0, 0, 0, 0}, rb[5] = {0, 0, 0, 0, 0}, rc[5] = {0, 0, 0, 0, 0};
+        int rq = 0, ru = 0, rk = 0;
+        auto raw = [&](uint32_t* r) {
+            if (rq < qtotal) { dpos(ru, rk); hg8_raw<T>(wrow, rk, r); }
+            ++rq;
+            if (++rk == nk) { rk = 0; ++ru; }
+        };
+        // next decode stage (q + 1) for GS
+        int nu = 0, nkk = 0;
+        if constexpr (GS)
+        {
+            if (qtotal > 0) gcopy(0, 0, 0);
+            asm volatile("cp.async.commit_group;\n" ::);
+            asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+            __syncwarp();
+            if (qtotal > 0) { rawst(0, 0, ra); hg8_half<T>(ra, tab, hn); }
+        }
+        else
+        {
+            raw(ra);
+            hg8_half<T>(ra, tab, hn);
+            raw(ra);
+            raw(rb);
+            raw(rc);
+        }
+        if (++nkk == nk) { nkk = 0; ++nu; }
+#pragma unroll
+        for (int i = 0; i < D; ++i) copy();
+        int qs = 0;   // q % ST
+        for (int q = 0; q < qtotal; ++q)
+        {
+            copy();
+            const uint32_t B = s0 + qs * SS + SA;
+#pragma unroll
+            for (int c = 0; c < 4; ++c)
+                asm volatile("st.shared.v4.b32 [%0], {%1, %2, %3, %4};\n" ::"r"(B + off[c]), "r"(hn[4 * c]), "r"(hn[4 * c + 1]),
+                             "r"(hn[4 * c + 2]), "r"(hn[4 * c + 3]) : "memory");
+            if (q + 1 < qtotal)
+            {
+                if constexpr (GS)
+                {
+                    rawst(nu, nkk, ra);
+                    hg8_half<T>(ra, tab, hn);
+                    if (++nkk == nk) { nkk = 0; ++nu; }
+                }
+                else
+                {
+                    hg8_half<T>(ra, tab, hn);
+#pragma unroll
+                    for (int i = 0; i < 5; ++i) { ra[i] = rb[i]; rb[i] = rc[i]; }
+                    raw(rc);
+                }
+            }
+            asm volatile("cp.async.wait_group %0;\n" ::"n"(D) : "memory");   // stage q's x copy has landed
+            if constexpr (GS) __syncwarp();   // the warp's staged groups are visible to every lane
+            hg8_bar_arrive(1 + qs);   // the slot is full
+            if (++qs == ST) qs = 0;
+        }
+        asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+        return;
+    }
+    // ---- consumers
+    const int wm = (warp >> 1) * 64, wn = (warp & 1) * 64;
+    const int ra = wm + (lane & 15), ca = lane >> 4, rb = wn + (lane & 7) + ((lane >> 4) << 3), cb = (lane >> 3) & 1;
+    const uint32_t fA0 = hg4_sw(ra, ca) * 2, fA1 = hg4_sw(ra, ca + 2) * 2;
+    const uint32_t fB0 = SA + hg4_sw(rb, cb) * 2, fB1 = SA + hg4_sw(rb, cb + 2) * 2;
+    const int gid = lane >> 2, q4 = lane & 3;
+    int q = 0;
+    for (int u = 0; u < mine; ++u)
+    {
+        const int wu = (int) blockIdx.x + u * (int) gridDim.x;
+        const GgWork wk = work[wu / NB];
+        const int n0 = (wu % NB) * BN;
+        float c[4][8][4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+#pragma unroll
+            for (int j = 0; j < 8; ++j) c[i][j][0] = c[i][j][1] = c[i][j][2] = c[i][j][3] = 0.f;
+        // hg7's fragment pipeline across the ring: the k-half 1 fragments of a stage load while its k-half 0 MMAs run, the
+        // next stage's k-half 0 fragments (after its full barrier) while the k-half 1 MMAs run
+        uint32_t af[2][4][4], bf[2][4][4];
+        auto ld = [&](int buf, uint32_t S, int kh) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) ldm4u(af[buf][i], S + (kh ? fA1 : fA0) + i * 1024);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) ldm4u(bf[buf][j], S + (kh ? fB1 : fB0) + j * 1024);
+        };
+        auto mma = [&](int buf) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 8; ++j)
+                    gg_mma16816(c[i][j], af[buf][i][0], af[buf][i][1], af[buf][i][2], af[buf][i][3], bf[buf][j >> 1][(j & 1) * 2],
+                                bf[buf][j >> 1][(j & 1) * 2 + 1]);
+        };
+        hg8_bar_sync(1 + q % ST);   // the first stage's slot is full
+        ld(0, s0 + (q % ST) * SS, 0);
+        for (int kt = 0; kt < nk; ++kt, ++q)
+        {
+            const int slot = q % ST;
+            const uint32_t S = s0 + slot * SS;
+            ld(1, S, 1);
+            mma(0);
+            if (q + ST < qtotal) hg8_bar_arrive(1 + ST + slot);   // the slot is free (only when a producer waits for it)
+            if (kt + 1 < nk)
+            {
+                hg8_bar_sync(1 + (q + 1) % ST);
+                ld(0, s0 + ((q + 1) % ST) * SS, 0);
+            }
+            mma(1);
+        }
+        float* yw = y + (size_t) wk.row0 * N;
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+#pragma unroll
+            for (int j = 0; j < 8; ++j)
+            {
+                const int r = wm + i * 16 + gid, cn = n0 + wn + j * 8 + 2 * q4;
+                if (r < wk.rows) *(float2*) (yw + (size_t) r * N + cn) = make_float2(c[i][j][0], c[i][j][1]);
+                if (r + 8 < wk.rows) *(float2*) (yw + (size_t) (r + 8) * N + cn) = make_float2(c[i][j][2], c[i][j][3]);
+            }
+    }
+}
+#define GG_MOE_HG8(NAME, T)                                                                                                      \
+    extern "C" __global__ void __launch_bounds__(256, 1) gg_moe_hg8_##NAME(const GgWork* work, int n_items, const half* x, float* y, \
+                                                                          int N, int K, long row_bytes, const int* gidx)           \
+    { hg8m_body<T, 4>(work, n_items, x, y, N, K, row_bytes, gidx); }
+GG_MOE_HG8(iq2_s, GT_IQ2_S)
+GG_MOE_HG8(iq3_xxs, GT_IQ3_XXS)
+GG_MOE_HG8(iq4_xs, GT_IQ4_XS)
+GG_MOE_HG8(iq4_nl, GT_IQ4_NL)
+GG_MOE_HG8(q2_0, GT_Q2_0)
