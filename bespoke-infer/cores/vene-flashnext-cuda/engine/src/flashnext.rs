@@ -2124,6 +2124,8 @@ pub struct Engine<'a> {
     pub(crate) stage_tab_dev: CudaSlice<u64>,
     /// BESPOKE_NO_REUSE=1: the expert cache at the first reset; every later reset restores it (CacheSnap).
     pub(crate) cache_snap: Option<CacheSnap>,
+    /// BESPOKE_NO_REUSE=1: the elastic pool's fixed size per prompt length (slots)
+    pub(crate) elastic_fix: HashMap<usize, usize>,
     pub(crate) n_stage: usize,
     pub(crate) stage_ctr: CudaSlice<i32>,
     pub(crate) stage_rec: CudaSlice<i32>,
@@ -3072,7 +3074,17 @@ impl<'a> Engine<'a> {
         }
         let (free, _) = cudarc::driver::result::mem_get_info()?;
         let reserve = std::env::var("BESPOKE_ELASTIC_RESERVE_MIB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(512) << 20;
-        let n = free.saturating_sub(reserve) / self.cache.slot_bytes;
+        let mut n = free.saturating_sub(reserve) / self.cache.slot_bytes;
+        if std::env::var("BESPOKE_NO_REUSE").as_deref() == Ok("1") {
+            // Same-text A/Bs: the lent pool's size follows free VRAM, which drifts between requests (the desktop's own
+            // use), and a different size admits different experts during decode — different CPU-tier / GPU numerics,
+            // different text. So it is fixed per prompt length: the first request's size less a 64-slot margin.
+            let fixed = *self.elastic_fix.entry(self.pos).or_insert(n.saturating_sub(64));
+            if n < fixed {
+                eprintln!("[noreuse] elastic pool SHORT: {n} slots free for the fixed {fixed} (text may differ)");
+            }
+            n = n.min(fixed);
+        }
         self.cache.grow(self.gpu, n)?;
         if std::env::var("BESPOKE_NO_REUSE").as_deref() == Ok("1") {
             // decode's starting state, for same-text A/B checks: residency fingerprint and the lent pool's size
@@ -3864,6 +3876,7 @@ impl<'a> Engine<'a> {
             qz_desc,
             stage_tab_dev,
             cache_snap: None,
+            elastic_fix: HashMap::new(),
             exl3_idx,
             moe_dev,
             sdesc_dev,
