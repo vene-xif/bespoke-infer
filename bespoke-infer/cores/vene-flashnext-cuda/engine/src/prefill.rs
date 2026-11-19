@@ -4140,8 +4140,9 @@ impl Engine<'_> {
                 let hg8_min: usize = std::env::var("BESPOKE_PF_MOE_HG8_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(2048);
                 let hg8 = std::env::var("BESPOKE_PF_MOE_HG8").as_deref() != Ok("0") && k.moe_hg8.contains_key(&gl.ty_gu) && k.sms > 0 && t >= hg8_min;
                 let hg8_dn = std::env::var("BESPOKE_PF_MOE_HG8_DN").as_deref() != Ok("0") && k.moe_hg8.contains_key(&gl.ty_dn) && k.sms > 0 && t >= hg8_min;
-                let hg8_launch = |f: &CudaFunction, work: &CudaSlice<u32>, off: u32, n_items: u32, xin: &CudaSlice<u16>, yout: &mut CudaSlice<f32>,
-                                  nn: usize, kk: usize, rb: i64, gidx: Option<&CudaSlice<i32>>| -> Result<()> {
+                // yout: the f32 output, or (fz = inter > 0) the f16 SwiGLU activation [rows][inter] (fused epilogue)
+                let hg8_launch = |f: &CudaFunction, work: &CudaSlice<u32>, off: u32, n_items: u32, xin: &CudaSlice<u16>, yout: u64,
+                                  nn: usize, kk: usize, rb: i64, gidx: Option<&CudaSlice<i32>>, fz: i32| -> Result<()> {
                     if n_items == 0 {
                         return Ok(());
                     }
@@ -4150,13 +4151,18 @@ impl Engine<'_> {
                     let units = n_items as usize * (nn / 128);
                     let null: u64 = 0;
                     let mut b = s.launch_builder(f);
-                    b.arg(&w).arg(&ni).arg(xin).arg(yout).arg(&ni32).arg(&ki).arg(&rb);
+                    b.arg(&w).arg(&ni).arg(xin).arg(&yout).arg(&ni32).arg(&ki).arg(&rb);
                     match gidx { Some(gx) => { b.arg(gx); } None => { b.arg(&null); } }
+                    b.arg(&fz);
                     unsafe { b.launch(LaunchConfig { grid_dim: ((units as u32).min(k.sms), 1, 1), block_dim: (256, 1, 1),
                                                      shared_mem_bytes: crate::gguf::HG8_SMEM as u32 })? };
                     Ok(())
                 };
                 let mut gu = tmp::<f32>(&s, rt * 2 * inter)?;
+                let mut act = tmp::<u16>(&s, rt * inter)?;
+                // expert-gemm.md step 2: SwiGLU in hg8's gate / up epilogue (identical); the small items keep gate / up in
+                // f32 and a SwiGLU over their rows only. BESPOKE_PF_MOE_HG8_SWIGLU=0: off.
+                let fuse = hg8 && std::env::var("BESPOKE_PF_MOE_HG8_SWIGLU").as_deref() != Ok("0");
                 for g in 0..4 {
                     if g == 2 {
                         s.wait(&staged_ev)?;
@@ -4167,7 +4173,8 @@ impl Engine<'_> {
                     // x rows gathered on the fly from x16 through the chunk's token list (no gathered copy)
                     let (n2, rb) = ((2 * inter) as i32, gl.gu_row_bytes as i64);
                     if g % 2 == 0 && hg8 {
-                        hg8_launch(&k.moe_hg8[&gl.ty_gu], &work_gu, offs[g], cnt[g], &x16, &mut gu, 2 * inter, h, rb, Some(&ch_tok_d))?;
+                        let (yp, fz) = if fuse { (act.device_ptr(&s).0, ii) } else { (gu.device_ptr(&s).0, 0) };
+                        hg8_launch(&k.moe_hg8[&gl.ty_gu], &work_gu, offs[g], cnt[g], &x16, yp, 2 * inter, h, rb, Some(&ch_tok_d), fz)?;
                         continue;
                     }
                     let (f, th, bn) = if g % 2 == 0 { (&k.moe_gemm3g[&gl.ty_gu], 256, 128) } else { (&k.moe_gemmhg[&gl.ty_gu], 128, 64) };
@@ -4176,8 +4183,17 @@ impl Engine<'_> {
                     b.arg(&w).arg(&x16).arg(&mut gu).arg(&n2).arg(&hi).arg(&rb).arg(&ch_tok_d);
                     unsafe { b.launch(LaunchConfig { grid_dim: ((2 * inter / bn) as u32, cnt[g], 1), block_dim: (th, 1, 1), shared_mem_bytes: 0 })? };
                 }
-                let mut act = tmp::<u16>(&s, rt * inter)?;
-                {
+                if fuse {
+                    for g in [1usize, 3] {
+                        if cnt[g] == 0 {
+                            continue;
+                        }
+                        let w = work_gu.slice((offs[g] as usize) * 4..);
+                        let mut b = s.launch_builder(&k.swiglu_items);
+                        b.arg(&w).arg(&gu).arg(&ii).arg(&mut act);
+                        unsafe { b.launch(LaunchConfig { grid_dim: (cnt[g], 1, 1), block_dim: (128, 4, 1), shared_mem_bytes: 0 })? };
+                    }
+                } else {
                     let mut b = s.launch_builder(&k.swiglu_h);
                     b.arg(&gu).arg(&rti).arg(&ii).arg(&mut act);
                     unsafe { b.launch(flat(rt * inter))? };
@@ -4186,7 +4202,7 @@ impl Engine<'_> {
                 let mut ye = tmp::<f32>(&s, rt * h)?;
                 for g in 0..4 {
                     if g % 2 == 0 && hg8_dn {
-                        hg8_launch(&k.moe_hg8[&gl.ty_dn], &work_dn, offs[g], cnt[g], &act, &mut ye, h, inter, gl.dn_row_bytes as i64, None)?;
+                        hg8_launch(&k.moe_hg8[&gl.ty_dn], &work_dn, offs[g], cnt[g], &act, ye.device_ptr(&s).0, h, inter, gl.dn_row_bytes as i64, None, 0)?;
                         continue;
                     }
                     let (f, th, bn) = if g % 2 == 0 { (&k.moe_gemm3[&gl.ty_dn], 256, 128) } else { (&k.moe_gemmh[&gl.ty_dn], 128, 64) };

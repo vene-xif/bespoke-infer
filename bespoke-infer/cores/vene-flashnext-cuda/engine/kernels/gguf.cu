@@ -1873,6 +1873,22 @@ extern "C" __global__ void gg_gather_rows_h(const float* __restrict__ x, const i
     if (i >= (long) n * h) return;
     out[i] = __float2half_rn(x[(long) rows[i / h] * h + i % h]);
 }
+// gg_swiglu_gu_h over the rows of a list of work items only (the gate / up items hg8's fused epilogue did not cover):
+// block i = item i, the same expression
+extern "C" __global__ void gg_swiglu_items(const GgWork* __restrict__ work, const float* __restrict__ gu, int inter, half* __restrict__ out)
+{
+    const GgWork wk = work[blockIdx.x];
+    for (int rr = threadIdx.y; rr < wk.rows; rr += blockDim.y)
+    {
+        const long r = wk.row0 + rr;
+        const float* gr = gu + r * 2 * inter;
+        for (int c = threadIdx.x; c < inter; c += blockDim.x)
+        {
+            const float g = gr[c], u = gr[inter + c];
+            out[r * inter + c] = __float2half_rn(g / (1.f + __expf(-g)) * u);
+        }
+    }
+}
 extern "C" __global__ void gg_swiglu_gu_h(const float* __restrict__ gu, int n, int inter, half* __restrict__ out)
 {
     const long i = (long) blockIdx.x * blockDim.x + threadIdx.x;
@@ -3615,7 +3631,7 @@ template <int T> __device__ __forceinline__ void hg8_half(const uint32_t* r, con
 }
 template <int T, int ST>
 __device__ __forceinline__ void hg8m_body(const GgWork* __restrict__ work, int n_items, const half* __restrict__ x, float* __restrict__ y,
-                                          int N, int K, long row_bytes, const int* __restrict__ gidx)
+                                          int N, int K, long row_bytes, const int* __restrict__ gidx, int fz = 0)
 {
     constexpr int BM = 128, BN = 128, BK = 32, SA = BM * BK * 2, SS = 2 * SA;   // bytes: one tile, one slot
     extern __shared__ __align__(128) unsigned char hg8_smem[];
@@ -3654,8 +3670,14 @@ __device__ __forceinline__ void hg8m_body(const GgWork* __restrict__ work, int n
             if (p == 0) { m.w = wk.w; m.rows = wk.rows; }
             m.gi[p] = gi;
         };
-        // a unit's weight base (row 0 of its 128-row block) — one division by NB per unit
-        auto wbase_of = [&](int u) { return (const unsigned char*) meta[u & 3].w + (size_t) ((unit_of(u) % NB) * BN) * row_bytes; };
+        // weight row of producer warp pw's first row in unit u — one division by NB per call. fz (fused SwiGLU, the gate /
+        // up GEMM): a 128-column block is 64 features, warp pw's 32 rows gate (pw even) or up (pw odd) rows of features
+        // 64 nb + 32 (pw >> 1) .. + 31, so a consumer warp's n-tiles j and j + 4 are gate and up of the same features
+        auto wbase_of = [&](int u, int w) {
+            const int nb = unit_of(u) % NB;
+            const int r0 = fz ? (w & 1) * fz + 64 * nb + 32 * (w >> 1) : nb * BN + 32 * w;
+            return (const unsigned char*) meta[u & 3].w + (size_t) r0 * row_bytes;
+        };
         for (int u = 0; u < 2 && u < mine; ++u) { const GgWork wk = work[unit_of(u) / NB]; mput(u, wk, gi_of(wk)); }
         hg8_pbar();
         GgWork mw = {0, 0, 0};
@@ -3685,7 +3707,7 @@ __device__ __forceinline__ void hg8m_body(const GgWork* __restrict__ work, int n
             }
         };
         auto gcopy = [&](int u, int g, int buf) {
-            const unsigned char* b0 = wbase_of(u) + (size_t) (pw * 32) * row_bytes + (size_t) g * GB;
+            const unsigned char* b0 = wbase_of(u, pw) + (size_t) g * GB;
             const uint32_t d0s = rawb_s + ((buf * 128 + pw * 32) * STR) * 4;
             if (g == 0)
                 for (long o = 0; o < row_bytes; o += 128) asm volatile("prefetch.global.L2 [%0];\n" ::"l"(b0 + (size_t) lane * row_bytes + o));
@@ -3739,7 +3761,7 @@ __device__ __forceinline__ void hg8m_body(const GgWork* __restrict__ work, int n
             if (u != du)
             {
                 du = u;
-                wrow = wbase_of(u) + (size_t) p * row_bytes;
+                wrow = wbase_of(u, pw) + (size_t) (p & 31) * row_bytes;
                 // !GS: the unit's whole row slice into L2 at first touch (Strata's pf_l2 for the down rows)
                 if constexpr (!GS)
                     for (long o = 0; o < row_bytes; o += 128) asm volatile("prefetch.global.L2 [%0];\n" ::"l"(wrow + o));
@@ -3873,6 +3895,27 @@ __device__ __forceinline__ void hg8m_body(const GgWork* __restrict__ work, int n
             }
             mma(1);
         }
+        if (fz)
+        {
+            // fused SwiGLU: h = g / (1 + e^-g) · u (gg_swiglu_gu_h's expression on the same f32 values), f16 into the down
+            // GEMM's input [rows][fz]; n-tile j < 4 holds gate and j + 4 up of features 64 nb + wn / 2 + 8 j + 2 q4, + 1
+            half* act = (half*) y + (size_t) wk.row0 * fz;
+            const int fb = (n0 >> 1) + (wn >> 1);
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+#pragma unroll
+                    for (int hh = 0; hh < 2; ++hh)
+                    {
+                        const int r = wm + i * 16 + gid + 8 * hh;
+                        if (r >= wk.rows) continue;
+                        const float g0 = c[i][j][2 * hh], g1 = c[i][j][2 * hh + 1], u0 = c[i][j + 4][2 * hh], u1 = c[i][j + 4][2 * hh + 1];
+                        *(half2*) (act + (size_t) r * fz + fb + 8 * j + 2 * q4) =
+                            __floats2half2_rn(g0 / (1.f + __expf(-g0)) * u0, g1 / (1.f + __expf(-g1)) * u1);
+                    }
+            continue;
+        }
         // epilogue as float4 stores: for n-tile pair (2p, 2p + 1) an even lane takes its partner's pair of tile 2p, an
         // odd lane its partner's pair of tile 2p + 1 (one xor shuffle), so lane q4 holds columns 16p + 8 (q4 & 1) +
         // 4 (q4 >> 1) .. + 3 — half the store instructions (and L1 wavefronts) of float2 stores, the same values
@@ -3897,8 +3940,8 @@ __device__ __forceinline__ void hg8m_body(const GgWork* __restrict__ work, int n
 }
 #define GG_MOE_HG8(NAME, T)                                                                                                      \
     extern "C" __global__ void __launch_bounds__(256, 1) gg_moe_hg8_##NAME(const GgWork* work, int n_items, const half* x, float* y, \
-                                                                          int N, int K, long row_bytes, const int* gidx)           \
-    { hg8m_body<T, 4>(work, n_items, x, y, N, K, row_bytes, gidx); }
+                                                                          int N, int K, long row_bytes, const int* gidx, int fz)   \
+    { hg8m_body<T, 4>(work, n_items, x, y, N, K, row_bytes, gidx, fz); }
 GG_MOE_HG8(iq2_s, GT_IQ2_S)
 GG_MOE_HG8(iq3_xxs, GT_IQ3_XXS)
 GG_MOE_HG8(iq4_xs, GT_IQ4_XS)

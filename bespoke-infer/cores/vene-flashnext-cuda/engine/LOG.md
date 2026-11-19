@@ -3210,3 +3210,16 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
   change (kept: no cost). Tensor pipe busy per format (ncu, 8 launches each): IQ2_S 72.8 %, IQ3_XXS 71.0 %,
   IQ4_NL 62.9 %, Q2_0 60.0 %, IQ4_XS 52.6 %. Down's gap: its epilogue (~8.5 %, 64 KB of f32 per 20-step tile, a no-store
   build), mostly output write bandwidth.
+
+## L-213 · Prefill MoE: SwiGLU in hg8's gate/up epilogue (identical)
+- Plan docs/plans/expert-gemm.md step 2. In the gate/up hg8 launch the producers order a 128-column block as 64
+  features: producer warp pw takes the 32 gate (pw even) or up (pw odd) rows of features 64 nb + 32 (pw >> 1) .. + 31
+  (each warp's rows stay contiguous: the staged copies are unchanged), so a consumer warp's n-tiles j and j + 4 hold
+  gate and up of the same features. The epilogue writes h = g / (1 + e^-g) · u (gg_swiglu_gu_h's expression, same f32
+  values) as f16 straight into the down GEMM's input. Items under 64 rows (gemmhg) keep f32 gate/up and get
+  gg_swiglu_items over their rows only (a block per item, rows × columns without divisions: 3.6 → 1.8 ms / 74).
+- pfab byte-identical. Clock-locked (sim/ncut.sh, IQ2_S gate/up + SwiGLU, ~75 chunks): 49.1 → 45.8 ms (−6.7 %).
+  Served A/B (sim/abl.sh swg, before the items kernel fix): pf32k 2,936 / 2,651 vs 2,770 / 2,823 — within the run-to-run
+  noise. BESPOKE_PF_MOE_HG8_SWIGLU=0: f32 gate/up + gg_swiglu_gu_h.
+- The f32 gate/up buffer is still allocated for the whole chunk (only the small items' rows are written): step 3
+  compacts it.
