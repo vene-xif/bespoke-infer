@@ -1,6 +1,7 @@
 # Draft-policy calibration: method
 
-2026-11-18. A standalone plan (not yet on the WORKPLAN) for finding the fastest exact draft policy for sampled decode,
+2026-11-18; extended 2026-11-19 with the decode MoE's cost-side settings (factors M, N) and in-session switching for
+every factor (§1, §2.6, §5b). A standalone plan (not yet on the WORKPLAN) for finding the fastest exact draft policy for sampled decode,
 and for proving it. It replaces the "auto-calibration" sketch in [draft-policy.md](draft-policy.md), which keeps the
 code reading and the list of levers.
 
@@ -39,7 +40,7 @@ differs between settings, so naive one-at-a-time A/Bs would be slow and could ea
 | A | Draft style | categorical | sampled + min(1, p/q) (ours) · argmax + exact match (Strata default) · Gumbel-coupled (Strata opt-in, new for us) | yes |
 | B | Draft temperature (q only) | continuous | 0.7-1.3 | yes (sampled style only) |
 | C | Drafter candidate list size | discrete | 8 / 20 / 32 | yes (sampled style only) |
-| D | Confidence measure for stopping | categorical | top-1 of 32 candidates · full softmax over the draft vocabulary (Strata) | no |
+| D | Confidence measure for stopping | categorical | top-1 of 32 candidates (ours: overestimates — the tail mass is missing from the denominator, so drafts pass a cut more often; likely why 0.85 beat 0.7, L-217) · full softmax over the draft vocabulary (Strata) | no |
 | E | Stop signal | categorical | top-1 confidence · entropy | no |
 | F | Stop threshold, per draft position | continuous | 0.4-0.9 each | no |
 | G | Threshold by depth | continuous | split depth + second value | no |
@@ -48,6 +49,8 @@ differs between settings, so naive one-at-a-time A/Bs would be slow and could ea
 | J | Stop rule | categorical | per-draft cut · joint-probability ≥ θ · expected-gain vs marginal cost | no |
 | K | Max drafts | discrete | 2-7 | no |
 | L | Prompt-lookup drafts | 2-level | off / on (per-round choice, built) | yes |
+| M | Miss split (decode MoE) | categorical | first 2 misses to the CPU tier, rest over PCIe (ours, cap 2) · fraction to PCIe 0.2 / 0.35 (Strata's rule, our pipeline: BESPOKE_PCIE_SPLIT) | no — window cost only |
+| N | PCIe staging path | categorical | SM zero-copy copy kernel (ours) · copy engine (DMA pump, BESPOKE_STAGE_DMA) | no — window cost only |
 
 **Noise factors** (what the policy must be good under):
 
@@ -58,9 +61,19 @@ differs between settings, so naive one-at-a-time A/Bs would be slow and could ea
 
 **Replication:** seeds and distinct prompts within each (depth, content) cell.
 
-**Two kinds of factors, two kinds of evaluation.** Factors that do not change the drafted tokens (D-K) can be evaluated
-**offline by replay** from one logging run (§3). Factors that change the drafted tokens (A, B, C, L) need **real runs**,
-screened analytically first (§4) and then measured (§5).
+**Three kinds of factors, three kinds of evaluation.** Factors that do not change the drafted tokens (D-K) can be
+evaluated **offline by replay** from one logging run (§3). Factors that change the drafted tokens (A, B, C, L) need
+**real runs**, screened analytically first (§4) and then measured (§5). Factors that change neither the drafts nor
+their acceptance, only what a window of a given width costs (M, N), are measured **in-run as cost curves** (verify ms
+per width per depth, §5b) and enter the replay through its cost model: ms/token = window cost(width, depth, M, N) ÷
+tokens(policy).
+
+**Why M and N are in this sweep.** The CPU-tier wait grows with window width and with depth (CPU forward per post ~145
+µs at 8k, ~195 µs at 128k; L-221/L-222 measurements), and DRAM contention from the GPU's PCIe reads of host memory slows
+the CPU tier (L-174). The best stop policy depends on how a window's cost grows per row, which M and N change.
+
+**Excluded (need a fresh process per setting):** cache-state settings (adaptive swaps, cache policy, slot sizing) —
+arms would share and disturb one cache; they are a separate served study.
 
 ## 2. Engine work (before any measurement)
 
@@ -82,6 +95,15 @@ screened analytically first (§4) and then measured (§5).
    of rounds, block order randomized per request (seeded), per-arm graphs as today.
 5. **New levers:** draft temperature (B), list size (C), full-softmax confidence (D), entropy signal (E), per-position
    thresholds (F), expected-gain stopping (J), Gumbel-coupled drafts (A).
+6. **Every factor switchable in-session, per arm, without a restart.** Each arm's settings are read per window (policy
+   factors) or select per-arm captured graphs (M, N: the planner arguments and the staging path are capture-time
+   choices, graphs are already keyed by arm). Full-softmax confidence (D) needs the drafter to return the logsumexp
+   over its whole head with the top-32 (one reduction in the draft graph).
+   **Guard (learned from L-218 / L-220):** switching an arm must not change arm 0's path — BESPOKE_PCIE_FRAC_B put
+   both arms on the A/B planner path and an in-run "win" was a production loss. So: (a) arm 0 always runs the exact
+   production path; (b) an A/A of "production process" vs "A/B process, arm 0" (served, several seeds, greedy for low
+   noise) must agree within the noise floor before any in-run result counts; (c) a winning path setting is confirmed in
+   production configs (served, several seeds) before adoption.
 
 ## 3. Offline replay of stop policies (factors D-K)
 
@@ -150,6 +172,21 @@ each block, a Friedman rank test across arms; arms clearly worse are dropped and
 (F-race / [irace](https://cran.r-universe.dev/irace/doc/manual.html)). *Why:* the same certainty in a fraction of the
 GPU time; ranks per block are robust to VENE's between-block drift.
 
+## 5b. Cost-side design (factors M, N)
+
+**Design: full factorial, not a Taguchi array.** Two factors, 3 × 2 = 6 cells — fewer runs than any screening design
+would save, and the two interact by construction (the staging path only matters for the PCIe share that M sets), which
+an orthogonal main-effects array would confound. 
+
+**Runs:** the 6 cells as in-run arms (§2.4/§2.6), fixed-width windows cycling T = 1..5 (BESPOKE_SPEC_T_CYCLE), at each
+depth (8k / 32k / 128k / 256k), code and prose; arms in randomized blocks; ≥ 60 windows per (cell, width, depth).
+Output: verify ms and draft ms per width per cell per depth (medians and bootstrap intervals), plus CPU forward µs per
+post and PCIe-staged experts per window (BESPOKE_CPU_STATS, BESPOKE_HOST_TIME) to explain the curves.
+
+**Combination with the policy side.** The replay (§3) is run once per cost cell: each cell gets its own best stop
+policy, and the predicted ms/token of every (cell, policy) pair is compared. The top 2-3 pairs plus the default join
+the racing shortlist (§5), so the final measured comparison covers policy and cost settings together.
+
 ## 6. Noise control and statistics
 
 1. **A/A test first:** the default against itself as two arms, across all cells. Gives the noise floor (between-arm
@@ -200,6 +237,7 @@ GPU time; ranks per block are robust to VENE's between-block drift.
 | §2 engine work + exactness tests | builds only | levers, logging, N-arm A/B |
 | A/A tests (§6.1) | ~1 h | noise floor, sample sizes |
 | Logging runs (§3.1) | ~2-3 h | logs for every cell |
+| Cost curves for M × N (§5b), after the §2.6 A/A guard | ~2-3 h | verify / draft ms per width, per cell and depth |
 | Replay + analytic screening (§3, §4) | CPU, minutes | best stop policies, shortlist |
 | Racing over the shortlist (§5) | ~3-6 h | winner |
 | Confirmation + gate (§7) | ~3 h | adoption decision |
