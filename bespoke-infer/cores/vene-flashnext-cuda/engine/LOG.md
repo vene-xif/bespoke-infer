@@ -3403,3 +3403,11 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
   - Same-text arm-to-arm ms/token spread: 8k 10.58-10.79 (2.0 %), 32k 11.02-11.09 (0.6 %), 128k 11.79-11.97 (1.5 %,
     three same-text arms), 256k 13.21-13.25 (0.3 %); the per-window-block in-run A/A spread was ±6 %.
   - det5 (margin 128, 128k, seed 22): four identical arms byte-identical, no short pool; ms/token 11.52-11.72 (1.7 %).
+
+## L-228 · Decode-step graphs per A/B arm (fix)
+- Calibration cost run (M × N, miss-split arms per request, fixed widths 1-8): both processes panicked at 32k in
+  arm 0's first one-row window (sampler: empty candidate list). A one-row verify takes the decode step, whose graphs
+  were keyed only by dense / sparse: arm 2 (split 0.35) had captured it after the KV growth, and arm 0 replayed a graph
+  captured for another miss split → non-finite logits. At 8k the other arms had replayed arm 0's capture (their T = 1
+  windows ran arm 0's split). Decode graphs now keyed per arm like the verify and draft graphs. Production (one arm)
+  was not affected; log1 (draft-style arms, width 8 only) and the det runs (identical arms) were not either.

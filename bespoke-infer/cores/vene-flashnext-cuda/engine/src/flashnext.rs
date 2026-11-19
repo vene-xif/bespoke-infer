@@ -2205,7 +2205,8 @@ pub struct Engine<'a> {
     /// non-resident experts are copied in while its mixers run (prefill_pass), the MoE then reads them in place.
     pub(crate) pf_pool: Option<(u64, HashMap<usize, usize>, cudarc::driver::CudaEvent)>,
     /// Captured decode steps: [dense attention, QSA attention].
-    graphs: [Option<cudarc::driver::CudaGraph>; 2],
+    /// decode-step graphs: (dense, sparse) × in-run A/B arm (capture-time choices such as the miss split follow the arm)
+    graphs: [Option<cudarc::driver::CudaGraph>; 16],
     /// MTP draft graphs per (attention bucket, pick mode): mode 0 both picks (old kernels), 1 argmax only, 2 top-32 only
     /// (BESPOKE_PICK2=1: two-phase pick kernels, only the one the caller reads).
     /// [bucket + 6 · in-run A/B arm]
@@ -2524,7 +2525,7 @@ impl<'a> Engine<'a> {
             grow(&s, &mut st.block_keys, old / ratio * ihd + 1, new_cap / ratio * ihd + 1)?;
         }
         s.synchronize()?;
-        self.graphs = [None, None];
+        self.graphs = std::array::from_fn(|_| None);
         self.graphs_m.clear();
         self.graphs_rb.clear();
         self.graphs_mtp = std::array::from_fn(|_| None);
@@ -3819,7 +3820,7 @@ impl<'a> Engine<'a> {
             spec_toks: vec![],
             mtp_pend: None,
             pf_pool: None,
-            graphs: [None, None],
+            graphs: std::array::from_fn(|_| None),
             graphs_mtp: std::array::from_fn(|_| None),
             mtp_mode: 0,
             draft_pfull: None,
@@ -4595,7 +4596,7 @@ impl<'a> Engine<'a> {
             std::ptr::copy_nonoverlapping(prm.as_ptr(), self.prm_host, prm.len());
         }
         let graphs_on = self.prof.is_none() && std::env::var("BESPOKE_GRAPH").as_deref() != Ok("0");
-        let bucket = (!dense) as usize;
+        let bucket = (!dense) as usize + 2 * (bespoke_cpu::ab_arm() as usize).min(7);
         if graphs_on {
             if self.graphs[bucket].is_none() {
                 if vram_log_on() {
