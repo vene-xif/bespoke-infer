@@ -3316,3 +3316,16 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
 - Calibration (draft-policy-calibration.md): the BESPOKE_SPEC_CALIB log now carries the context position and draft /
   verify ms per round; tools/spec_calib.py replays stop policies (per-position thresholds, propose-last, max drafts) on
   max-length windows (BESPOKE_SPEC_T_CYCLE=8, BESPOKE_SPEC_K=7) against a per-depth cost model. Logging runs not done yet.
+
+## L-222 · Decode regression causes (code review after g13); L-216's warm-ahead moved off the decode thread's core
+- Decode-path changes between g12 and g13 (git diff 917b691..b1ff303): L-218's Strata pipe (measured −5..−12 %,
+  reverted L-220); L-216's warm-ahead and last-draft prefetch; L-217's sampled cut (served: neutral to better); the
+  split decoupling (unset = the old planner argument), the gdraft / AB_PMIN checks and gated logging (negligible).
+- L-216 bug: GgCpu::start pins the engine thread to BESPOKE_HOST_CPUS ("1" in the bundle) and the engine thread then
+  runs worker_loop (the decode loop); threads it spawns inherit the one-core mask. NgramTable::prefetch spawned a
+  thread per call (2-3 per round: draft_topk × drafts + draft_end), each decoding ~16 hot rows from their Huffman pages
+  on core 1 — the core that samples the drafts, launches the verify graph and services the PLE flag. Consistent with
+  the served back-out (L-220: warm-ahead off dec128k 12.52 vs 12.85 ms/token, 2 of 3 seeds).
+- Fix: one persistent "ngram-warm" worker per table, pinned to BESPOKE_NGRAM_IO_CPUS (the reader's I/O cores), fed by a
+  channel (no spawn or fd dup per call). Same values. NOT YET MEASURED (GPU paused for the owner): needs a greedy
+  served A/B (low noise) of warm-ahead on / off at 8k / 32k / 128k before it counts.

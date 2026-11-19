@@ -113,6 +113,8 @@ pub struct NgramTable {
     ahead: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u64, Vec<f32>>>>,
     /// WORKPLAN P0b: the paged table's direct reader (BESPOKE_NGRAM_IO=legacy: buffered reads as before).
     reader: Option<std::sync::Arc<crate::ngram_reader::Reader>>,
+    /// cuda L-222: the hot-row warm-ahead worker (one thread, pinned to BESPOKE_NGRAM_IO_CPUS), started on first use.
+    warm: std::sync::Arc<std::sync::OnceLock<Option<std::sync::mpsc::Sender<Vec<u64>>>>>,
 }
 
 /// Where the table's rows are read from: the raw bf16 file, or its lossless pk12 packing (`crate::ngram_pack`,
@@ -271,6 +273,7 @@ impl NgramTable {
             head_offsets: buf("ngram_heads_offsets")?,
             layer_multipliers: buf("layer_multipliers")?,
             ahead: Default::default(),
+            warm: Default::default(),
             reader,
         };
         Ok(t)
@@ -288,6 +291,7 @@ impl NgramTable {
             head_offsets: self.head_offsets.clone(),
             layer_multipliers: self.layer_multipliers.clone(),
             ahead: self.ahead.clone(),
+            warm: self.warm.clone(),
             reader: self.reader.clone(),
         })
     }
@@ -314,21 +318,35 @@ impl NgramTable {
             let (cold, warm): (Vec<u64>, Vec<u64>) = ids.into_iter().partition(|&r| self.cold(r));
             rd.prefetch(&cold);
             // The hot / sparse rows decoded ahead too (a verify's rows() decoded them after the graph launch, while the
-            // GPU waited at the PLE layer: cuda L-216); `rows` takes them from the read-ahead cache. Same values.
+            // GPU waited at the PLE layer: cuda L-216); `rows` takes them from the read-ahead cache. Same values;
+            // BESPOKE_NGRAM_WARM_AHEAD=0: off. cuda L-222: on one persistent worker pinned to the n-gram I/O cores — a
+            // thread spawned here inherited the decode thread's single host core (BESPOKE_HOST_CPUS) and competed with it.
             if !warm.is_empty() && std::env::var("BESPOKE_NGRAM_WARM_AHEAD").as_deref() != Ok("0") {
-                if let Some(file) = self.file.try_clone() {
+                let tx = self.warm.get_or_init(|| {
+                    let file = self.file.try_clone()?;
                     let (ahead, dim, sparse) = (self.ahead.clone(), self.row_dim, self.sparse.clone());
-                    std::thread::spawn(move || {
-                        let got: Vec<(u64, Vec<f32>)> = warm.into_iter().filter_map(|id| {
-                            let v = match sparse.get(&id) { Some(v) => v.clone(), None => file.read(id, dim).ok()? };
-                            Some((id, v))
-                        }).collect();
-                        let mut a = ahead.lock().unwrap();
-                        if a.len() > 4096 {
-                            a.clear();
+                    let cpus = crate::ngram_reader::cpus_from(&std::env::var("BESPOKE_NGRAM_IO_CPUS").unwrap_or_default());
+                    let (tx, rx) = std::sync::mpsc::channel::<Vec<u64>>();
+                    std::thread::Builder::new().name("ngram-warm".into()).spawn(move || {
+                        if !cpus.is_empty() {
+                            crate::ngram_reader::pin(&cpus);
                         }
-                        a.extend(got);
-                    });
+                        for ids in rx {
+                            let got: Vec<(u64, Vec<f32>)> = ids.into_iter().filter_map(|id| {
+                                let v = match sparse.get(&id) { Some(v) => v.clone(), None => file.read(id, dim).ok()? };
+                                Some((id, v))
+                            }).collect();
+                            let mut a = ahead.lock().unwrap();
+                            if a.len() > 4096 {
+                                a.clear();
+                            }
+                            a.extend(got);
+                        }
+                    }).ok()?;
+                    Some(tx)
+                });
+                if let Some(tx) = tx {
+                    let _ = tx.send(warm);
                 }
             }
             return;
@@ -1187,6 +1205,7 @@ mod tests {
             layer_multipliers: vec![12_345_678_901, 98_765_432_109, 55_555_555_555],
             ahead: Default::default(),
             reader: None,
+            warm: Default::default(),
         };
         // EOS (9) in a few places, including at the start and twice in a row.
         let toks: Vec<u32> = vec![9, 5, 7, 9, 9, 3, 4, 8, 9, 1, 2, 6, 6, 9, 0, 11];

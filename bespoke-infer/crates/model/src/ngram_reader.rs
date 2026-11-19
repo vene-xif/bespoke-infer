@@ -99,7 +99,7 @@ pub struct Reader {
     pub cache_rows: usize,
 }
 
-fn cpus_from(spec: &str) -> Vec<usize> {
+pub(crate) fn cpus_from(spec: &str) -> Vec<usize> {
     let mut v = vec![];
     for part in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         match part.split_once('-') {
@@ -114,7 +114,7 @@ fn cpus_from(spec: &str) -> Vec<usize> {
     v
 }
 
-fn pin(cpus: &[usize]) {
+pub(crate) fn pin(cpus: &[usize]) {
     if cpus.is_empty() {
         return;
     }
