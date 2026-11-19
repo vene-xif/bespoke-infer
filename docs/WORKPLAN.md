@@ -34,9 +34,11 @@ Gate g12 (2026-11-19, `sim/gate.sh`, head-to-head, interleaved, seeds 11 / 22 ×
 | Decode, greedy (8k / 32k / 128k / 256k) | 9.18 / 10.08 / 10.72 / 11.57 | 10.59 / 11.12 / 11.89 / 12.48 | +8..15 % |
 
 What we know about the remaining gaps:
-- **Decode:** g12 sampled: we emit more tokens per round than Strata (2.2-2.7 vs 1.9-2.4) but our rounds cost more
-  (8k ~26.5 vs ~22.2 ms, 128k ~28.8 vs ~21.4): per-round cost, growing with depth. L-202's "windows at parity" was 8k
-  greedy at fixed widths. Next: per-category traces of both engines' decode rounds (8k, 128k).
+- **Decode:** g12 sampled: we emit more tokens per round than Strata but verified ~30 % more rows per round (more,
+  less likely drafts); per row we are not dearer except for miss handling (PCIe staging + CPU-tier wait ~3.2 ms per row
+  vs ~2.2). At equal width our 128k verify is ~7 % slower (ours T2 / T3 19.9 / 23.9 ms, Strata T 2.28 19.6). Done since:
+  L-216 (n-gram rows early), L-217 (cut 0.85), L-218 (Strata's MoE split). Method: in-run A/B only (sim/dabl.sh with
+  BESPOKE_AB, sim/abres.py) — single served runs measure the text. Gate g13 pending.
 - **Prefill:** ahead at 8k, parity at 32k, ~+6 % at 128k / 256k after L-211. Kernel time at pf32k is level with
   Strata's (10.28 vs 10.37 s). The MoE is compute-bound (L-211): its expert GEMM runs at ~40 % of the unlocked
   tensor-core peak — the largest lever left at every depth. Attention is at parity (950 vs 938 ms at pf32k).
@@ -115,6 +117,9 @@ Long context:
 
 | Item | Result | LOG |
 |---|---|---|
+| Decode: Strata's MoE pipeline + miss split in the bundle | in-run −1..−2 % (per-row window time) | L-218 |
+| Decode: draft confidence cut 0.7 → 0.85 | in-run −3..−5 % ms/token, 8k-256k | L-217 |
+| Decode: n-gram rows ready before the verify | ple_wait 2.46 → 1.51 ms per round (traced) | L-216 |
 | 32k-row MoE chunks, compact gate/up buffer, fixed-size chunk buffers | MoE + combine 3.24 → 2.74 s per pf32k (kernels); pf128k 3,111, pf256k 2,769 | L-214 |
 | SwiGLU fused into hg8's gate/up epilogue | gate/up + SwiGLU −6.7 % clock-locked, identical | L-213 |
 | Expert GEMM hg8 (warp-specialized, staged raw bytes, codebook tables) | experts −30..−38 % (clock-locked), pf32k +7 %, identical | L-212 |
