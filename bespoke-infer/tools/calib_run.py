@@ -12,7 +12,8 @@ same seed, arm order rotated per prompt. One warm-up per arm first. NPROMPT_<dep
 NPROMPT per depth.
 
 RACE=1 (with AB_REQ; plan §5, F-race): blocks = prompts, round-robin over the cells (every depth and content early and
-late); one priming prefill of the deepest prompt first (the KV cache only grows: its layout then holds for the run);
+late); priming prefills depth by depth up to the deepest prompt first (the KV cache only grows: its layout then holds
+for the run);
 after each block from RACE_MIN (default 4) blocks on, a Friedman test over the live arms' per-block ms/token, and at
 p < 0.05 every arm whose mean rank trails the best by more than the Nemenyi critical difference is dropped (arm 0, the
 default, stays as the reference). Decisions: OUT_DIR/race.jsonl.
@@ -93,8 +94,10 @@ def race(url, out, cells, names, nprompt, dec_n, base, nab, f):
             k_n = int(os.environ.get(f"NPROMPT_{depth}", nprompt)) or len(cells[name])
             if i < min(k_n, len(cells[name])):
                 blocks.append((name, i))
-    deep = max(names, key=lambda n: len(cells[n][0][0]["content"]))
-    post(url, cells[deep][0], 1, base)   # prime: the KV cache at its largest size for the whole run
+    # prime: the KV cache grown depth by depth to its largest size for the whole run (one jump from a short context to
+    # 256k ran out of VRAM mid-prefill: an elastic pool granted after the KV growth, then a prefill pass's buffer)
+    for name in sorted({n for n in names}, key=lambda n: len(cells[n][0][0]["content"])):
+        post(url, cells[name][0], 1, base)
     live, table, rmin = list(range(nab)), [], int(os.environ.get("RACE_MIN", "4"))
     rf = open(f"{out}/race.jsonl", "a")
     for bi, (name, i) in enumerate(blocks):
