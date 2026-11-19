@@ -8,7 +8,8 @@ PROF_SESSION=<nsys session> + PROF_CAPTURE=pfD,decD,...: those points run betwee
 OUT_DIR/<point>.nsys-rep (engine launched under `nsys launch --session-new=...`; Strata's agent allows one capture per
 launch). AB_REQ=N (engine with BESPOKE_AB_ARMS and BESPOKE_NO_REUSE=1, calibration plan §6): every decD runs once per
 arm (request field bespoke_ab_arm) on the same prompt and seed, as decD@aK, arm order rotated per depth and seed;
-pfD is skipped (each request prefills its whole prompt); one warm-up per arm. Writes OUT_DIR/points.json: per point prompt_n / prompt_ms, predicted_n / predicted_ms, drafts / accepted, and its wall
+pfD is skipped (each request prefills its whole prompt); one warm-up per arm; each depth is primed first by an
+unmeasured prefill of the same prompt (the KV cache grows on the first request at a depth and keeps that size). Writes OUT_DIR/points.json: per point prompt_n / prompt_ms, predicted_n / predicted_ms, drafts / accepted, and its wall
 start / end (unix seconds) to match against the nvidia-smi log.
 """
 import json, os, subprocess, sys, time, urllib.request
@@ -53,7 +54,7 @@ def main():
         dec_n = int(os.environ.get("DEC_N", "512"))
         if nab:
             order = [(k + di + seed) % nab for k in range(nab)]
-            plan = [(f"dec{d}@a{a}", dec_n, a) for a in order]
+            plan = [(f"prime{d}", 1, None)] + [(f"dec{d}@a{a}", dec_n, a) for a in order]
         else:
             plan = [(f"pf{d}", 1, None), (f"dec{d}", dec_n, None)]
         for name, n, arm in plan:
