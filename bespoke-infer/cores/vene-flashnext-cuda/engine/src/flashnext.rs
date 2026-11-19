@@ -521,14 +521,12 @@ impl ExpertCache {
         }
         gpu.stream.synchronize()?;
         crate::prefill::trim_mem_pool();
-        // the engine's own margin (prefill's chunk restore); a chunk the grown KV cache keeps is left out, its residents
-        // dropped (scores to the history) — the same for every request at a depth once the KV cache has grown there
+        // the engine's own margin (prefill's chunk restore)
         let margin = std::env::var("BESPOKE_MARGIN_MIB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1536) << 20;
         self.restore_chunks(gpu, margin)?;
-        let absent: Vec<usize> = (0..self.chunks.len()).filter(|&c| self.chunks[c].is_none()).collect();
-        let in_absent = |c: &Self, x: usize| absent.iter().any(|&k| x >= c.chunk_lo[k] && x < c.chunk_lo[k + 1]);
-        if sn.stage_slots.iter().any(|&x| in_absent(self, x)) {
-            return Ok(Some(format!("a staging slot of the snapshot is in one of {} absent chunks", absent.len())));
+        let missing = self.chunks.iter().zip(&sn.chunks).filter(|(c, &want)| want && c.is_none()).count();
+        if missing > 0 {
+            return Ok(Some(format!("{missing} of the snapshot's chunks stay released")));
         }
         gpu.stream.synchronize()?;
         self.free = sn.free.clone();
@@ -540,18 +538,6 @@ impl ExpertCache {
         self.stage_slots = sn.stage_slots.clone();
         self.resid_dirty = false;
         resid.copy_from_slice(&sn.resid);
-        if !absent.is_empty() {
-            let gone: Vec<((usize, usize), (usize, f64))> =
-                self.map.iter().filter(|(_, v)| in_absent(self, v.0)).map(|(k, v)| (*k, *v)).collect();
-            for (key, (_, sc)) in gone {
-                self.map.remove(&key);
-                self.order.remove(&(OrdF64(sc), key));
-                self.hist.insert(key, sc);
-                resid[key.0 * n_exp + key.1] = -1;
-            }
-            let free: Vec<usize> = self.free.iter().copied().filter(|&x| !in_absent(self, x)).collect();
-            self.free = free;
-        }
         for (&key, &(slot, _)) in self.map.iter() {
             let (off, len) = store.ranges[key.0][key.1];
             let src = unsafe { store.host.add(off) } as *const std::ffi::c_void;
@@ -2570,11 +2556,17 @@ impl<'a> Engine<'a> {
                     let why = self.cache.restore_snap(self.gpu, self.store, &sn, &mut self.resid_host, ne)?;
                     self.gpu.stream.memcpy_htod(&self.resid_host, &mut self.resid_dev)?;
                     self.gpu.stream.memcpy_htod(&self.cache.stage_addrs(), &mut self.stage_tab_dev)?;
-                    let absent = self.cache.chunks.iter().filter(|c| c.is_none()).count();
-                    eprintln!("[noreuse] expert cache restore {} ({} residents, {absent} chunks absent, {:.0} ms)",
-                              why.map(|w| format!("SKIPPED: {w}")).unwrap_or_else(|| "complete".into()),
-                              self.cache.map.len(), t.elapsed().as_secs_f64() * 1e3);
-                    self.cache_snap = Some(sn);
+                    if let Some(w) = why {
+                        // The memory layout moved on (a deeper prompt grew the KV cache, which keeps chunks): the
+                        // state now is the new common start (depth_points primes each depth, so this is its first arm).
+                        self.cache_snap = self.cache.snap(&mut self.resid_host, ne)?;
+                        eprintln!("[noreuse] expert cache re-snapshot ({w}): {} residents",
+                                  self.cache_snap.as_ref().map(|x| x.map.len()).unwrap_or(0));
+                    } else {
+                        eprintln!("[noreuse] expert cache restore complete ({} residents, {:.0} ms)", self.cache.map.len(),
+                                  t.elapsed().as_secs_f64() * 1e3);
+                        self.cache_snap = Some(sn);
+                    }
                 }
             }
         }
