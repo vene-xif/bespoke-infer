@@ -2181,3 +2181,35 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
   dabl-{aa1,aa2,det1,det2,aa3*}-*, calib log sim/dabl/aa2/calib.log.
 - Next: 128k determinism — restore_snap's chunk margin (OOM) and the one 128k arm whose text differed; re-check with
   the desktop off (free-VRAM drift may vanish); then the M × N cost curves and logging runs on same-text arms.
+
+## Draft-policy calibration, full run · 2026-11-19 (LOG L-228, L-229)
+- Done: prompt set tools/calib_inputs.py (8 code + 8 prose prompts per depth 8k / 32k / 128k / 256k from ngstat /
+  w1-corpus, VENE sim/calib/inputs.json); client tools/calib_run.py (logging, same-prompt arms, F-race), replay
+  tools/calib_replay.py, cost curves tools/calib_cost.py; runners sim/calib.sh, sim/gate2.sh (Strata / bundle / candidate).
+- Tried and measured:
+  - Logging run (log1: 104 requests, max-length windows, sampled vs argmax draft arms): sampled drafts accept more
+    (first draft 0.82-0.83 vs 0.73-0.76 code); content dominates; full-softmax vs top-32 confidence: no difference.
+  - Cost curves M × N (cost-copy / cost-dma; first attempt crashed: decode-step graphs were not keyed per arm, fixed
+    L-228, rerun): cap 2 best; split 0.35 +2-5 %, 0.2 +10-20 % verify cost; DMA vs copy ±2 %.
+  - Replay: best K 7, cut 0.96 / 0.98, propose-last, predicted −3.3 %.
+  - Race (race1 died: cold jump to 256k OOM mid-prefill; race1 restarted with NO_REUSE, stopped as too slow at the
+    owner's request; race2 with prompt reuse, 44 blocks): r1 +0.21 % (CI −2.5..+3.1), r2 +2.3 %; nothing dropped.
+- Learned: the replay predicts tokens per window within ±10 % but under-prices real windows by 10-30 % (wide ones
+  most): fixed-width cost runs are the wrong cost model. Default policy kept. Re-run after verify cost drops.
+- State: logs VENE sim/calib/{log1,cost-copy,cost-dma,race2}, sim/depth/calib-*.
+
+## Neon audit (docs/plans/neon-improvements.md): correctness items and #1 decode kernels · 2026-11-19 (L-230..L-232)
+- Done / kept: #20 YaRN block-key angle (latent, identical with YaRN off); #6.1 pool trim before the prefill-end chunk
+  restore; #6.2 elastic pool regrown after a decode-time KV growth — served greedy A/B (dabl n6) neutral, kept (L-230).
+- Rejected: #11.1 skip the early flush in mtp_run — crashed in warm-up (the flush protects staging slots the draft
+  reuses), reverted (L-231).
+- In progress: #1 decode kernels ported from neon/opts (another agent's unmeasured drafts, 4 commits): byte-identical
+  (sim/dfab.sh), but the bundle as drafted was no faster served and several kernels slower under ncu (L-232);
+  regressions reverted, IQ2_S still +3.8 %. Tools: sim/dfab.sh (byte-identical decode logits, two binaries),
+  sim/ncutd.sh (clock-locked decode kernel times, any binary), dabl.sh BIN= / depth.sh ENGINE_BIN (A/B between builds);
+  binaries kept in VENE /mnt/barbara/bespoke/bin (vfc-b5a8cf0 = base, vfc-neon1 = draft, vfc-neon2 = refined).
+- Learned: audit claims are static estimates — check each against the table / LOG and measure per kernel; the
+  audit's "byte-identical" residency items are not (residency changes numerics).
+- Next: bisect the IQ2_S / IQ4_XS loss (sapply_b vs smask4, codebook load placement, forceinline); served A/B of the
+  refined build (8k / 32k same text); explain the 128k text difference; then #2 (QSA_G at ≥128k is an existing switch).
+- State: GPU paused by the owner 2026-11-19 ~23:50; nothing running on VENE.

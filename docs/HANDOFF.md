@@ -137,7 +137,9 @@ decides CPU-tier vs GPU numerics, L-226) → KL gate + served A/B.
   decode-time KV growth (BESPOKE_KV_REGROW=0: old). Served greedy A/B neutral within noise, kept (L-230).
 - Rejected: #11.1 (skip the early flush in mtp_run) — crashed; the early flush protects the staging slots the draft
   reuses (L-231, reverted). Lesson: audit items are static reading; check each claim against the LOG and run it.
-- VENE worktree binary is from before the revert: rebuild before the next run.
+- #1 decode kernels (L-232): ported from neon/opts, byte-identical; drafted bundle no faster, regressions reverted;
+  IQ2_S guq still +3.8 % — bisect next. Tools sim/dfab.sh, sim/ncutd.sh, dabl.sh BIN=; binaries in /mnt/barbara/bespoke/bin.
+- GPU paused by the owner (2026-11-19 ~23:50): nothing running; resume only when told.
 - A draft implementation of much of the audit sits on branch `neon/opts` (worktree `/home/vene/Projects/Bespoke-neon`,
   4 commits on top of L-228 by another agent, unmeasured, no LOG entries): proof suite tools/neon_prove.cpp, CPU tier
   overhaul (#3), VRAM + host (#6, #11), GGUF decode kernels (#1, #10 parts, #20 parts). Treat as drafts: port item by
@@ -169,4 +171,4 @@ decides CPU-tier vs GPU numerics, L-226) → KL gate + served A/B.
   from your own command line (killed my ssh twice on 2026-11-19).
 - **cherry:** nothing of ours running. Worktrees: /home/vene/Projects/Bespoke-neon (neon/opts), Bespoke-wt (docs).
 
-_Last updated: 2026-11-19 23:00 (calibration closed L-229; neon L-230 kept, L-231 rejected; next: Batch A)._
+_Last updated: 2026-11-19 23:50 (neon #1 in progress L-232; GPU paused by the owner)._

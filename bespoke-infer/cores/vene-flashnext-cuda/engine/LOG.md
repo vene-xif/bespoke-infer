@@ -3451,3 +3451,21 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
   filled, and a draft that stages its own misses writes those slots — the early flush is load-bearing. Reverted.
   (neon/opts applies the change only under BESPOKE_CACHE_POLICY=strata, whose update does not copy.)
 - Reopen if: the draft's staging uses slots of its own, or the admissions copy from the host store instead.
+
+## L-232 · Neon #1 GGUF decode kernels (from neon/opts 285e738): byte-identical, mixed speed, refined (in progress)
+- Exactness checked against the tables: IQ2_XS sign table = parity formula; IQ3_XXS grid bytes 4-62, IQ2_S 8-43 (no
+  zero byte, so the carry-free sign negation is exact); constant IQ4_NL words = the table; zero-borrow byte subtract
+  exact for subtrahends ≤ 0x80. sim/dfab.sh (decode-path logits, 4 cases, bundle CPU tier, two binaries):
+  BYTE-IDENTICAL; KL vs BF16 0.151755 unchanged.
+- Served greedy A/B between builds (sim/dabl.sh k1, BIN= per arm): 8k / 32k same text, neon +0.9 / +1.4 % and −0.2 /
+  +1.0 % ms/token (no gain); 128k texts differed (both seeds) — not explained yet (suspect: binary size → free VRAM →
+  elastic pool → residency, L-227).
+- Clock-locked kernel times (sim/ncutd.sh: ncu base clocks, decode path, agent_code_513, µs per launch), base → neon
+  draft: gq_route_plan 15.74 → 13.53 (parallel residency reads), gq_cpu_gather 13.88 → 13.06, guq IQ3_XXS 57.83 →
+  56.38; worse: guq IQ2_S 28.37 → 30.93, Q6_K dense 1-2 rows routed to the new gemv2 19.09 → 20.30, gemv2_132 18.86 →
+  20.28 (_t1 variant), Q8_0 rows moved to gemv2_t1 6.71 → 17.56, float4 gg_combine_rows 3.48 → 4.09.
+- Refined (main 84e... see git log "neon #1 refined": original gq_gemv2 + routing and gg_combine_rows back; IQ2_S gate / up decoded back to back):
+  byte-identical again; route_plan 13.56, cpu_gather 13.03, guq IQ3_XXS 57.60, guq IQ2_S 29.44 (still +3.8 % vs
+  base), IQ4_XS guq 308 → 319 (4 launches only), the rest at base. Net estimate ≈ −0.1 ms / token. Open: the remaining
+  IQ2_S / IQ4_XS loss (candidates: sapply_b, codebook load hoisted out of the per-expert body, __forceinline__ bodies);
+  a served A/B of the refined build was not run yet (GPU paused by the owner).
