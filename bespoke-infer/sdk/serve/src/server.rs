@@ -422,6 +422,13 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
                     let spec_pmin = match spec_pmin_deep { Some(d) if at >= pmin_depth => d, _ => spec_pmin0 };
                     // in-run A/B (BESPOKE_AB): arm 1's confidence cut (BESPOKE_AB_PMIN), e.g. a tighter cut at depth
                     let spec_pmin = match ab_pmin { Some(p) if bespoke_cpu::ab_arm() == 1 => p, _ => spec_pmin };
+                    // BESPOKE_SPEC_PMIN_J0 (per arm): the first draft's own threshold (the calibration's replay found the
+                    // best first-draft cut a little below the later drafts')
+                    let spec_pmin = if j == 0 {
+                        bespoke_cpu::ab_var("BESPOKE_SPEC_PMIN_J0").and_then(|v| v.parse().ok()).unwrap_or(spec_pmin)
+                    } else {
+                        spec_pmin
+                    };
                     if forced.is_some() {
                     } else if rule == "cost" || (rule == "auto" && at >= rule_depth) {
                         let chain: f32 = gate_ps.iter().product::<f32>() * pconf;

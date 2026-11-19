@@ -101,7 +101,7 @@ def price(comp, prop, tok, c):
 
 
 def policies():
-    grid = [round(0.5 + 0.05 * i, 2) for i in range(10)]
+    grid = [round(0.5 + 0.05 * i, 2) for i in range(10)] + [0.96, 0.97, 0.98, 0.99]
     for conf in ("p32", "full"):
         for K in range(1, 8):
             for thf in [0.0] + grid:
