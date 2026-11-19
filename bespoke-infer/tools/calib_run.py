@@ -11,6 +11,12 @@ expert cache at the next request), then every prompt is decoded once per arm (re
 same seed, arm order rotated per prompt. One warm-up per arm first. NPROMPT_<depth> (e.g. NPROMPT_256k=4) overrides
 NPROMPT per depth.
 
+RACE=1 (with AB_REQ; plan §5, F-race): blocks = prompts, round-robin over the cells (every depth and content early and
+late); one priming prefill of the deepest prompt first (the KV cache only grows: its layout then holds for the run);
+after each block from RACE_MIN (default 4) blocks on, a Friedman test over the live arms' per-block ms/token, and at
+p < 0.05 every arm whose mean rank trails the best by more than the Nemenyi critical difference is dropped (arm 0, the
+default, stays as the reference). Decisions: OUT_DIR/race.jsonl.
+
 Output: OUT_DIR/runs.jsonl, one line per request: cell, index, arm, seed, engine timings (prompt / predicted n and ms,
 drafts, accepted), wall start / end, md5 of the text.
 """
@@ -49,6 +55,8 @@ def main():
     for a in (range(nab) if nab else [None]):
         post(url, hello, 128, 1, a)
     f = open(f"{out}/runs.jsonl", "a")
+    if os.environ.get("RACE") == "1" and nab:
+        return race(url, out, cells, names, nprompt, dec_n, base, nab, f)
     primed = None
     for ci, name in enumerate(names):
         depth = name.split("-")[0]
@@ -70,6 +78,61 @@ def main():
                 f.write(json.dumps(r) + "\n")
                 f.flush()
                 print(json.dumps(r), flush=True)
+
+
+# Nemenyi q_alpha at 0.05 for k = 2..10 arms (Demsar 2006, table 5a)
+Q05 = {2: 1.960, 3: 2.343, 4: 2.569, 5: 2.728, 6: 2.850, 7: 2.949, 8: 3.031, 9: 3.102, 10: 3.164}
+
+
+def race(url, out, cells, names, nprompt, dec_n, base, nab, f):
+    from scipy.stats import friedmanchisquare, rankdata
+    blocks = []
+    for i in range(max(len(cells[n]) for n in names)):
+        for name in names:
+            depth = name.split("-")[0]
+            k_n = int(os.environ.get(f"NPROMPT_{depth}", nprompt)) or len(cells[name])
+            if i < min(k_n, len(cells[name])):
+                blocks.append((name, i))
+    deep = max(names, key=lambda n: len(cells[n][0][0]["content"]))
+    post(url, cells[deep][0], 1, base)   # prime: the KV cache at its largest size for the whole run
+    live, table, rmin = list(range(nab)), [], int(os.environ.get("RACE_MIN", "4"))
+    rf = open(f"{out}/race.jsonl", "a")
+    for bi, (name, i) in enumerate(blocks):
+        seed, row = base + i, {}
+        for k in range(len(live)):
+            arm = live[(k + bi) % len(live)]
+            try:
+                r = post(url, cells[name][i], dec_n, seed, arm)
+                row[arm] = r["predicted_ms"] / r["predicted_n"]
+            except Exception as e:
+                r = {"error": repr(e)[:300]}
+            r.update(cell=name, index=i, arm=arm, seed=seed, block=bi)
+            f.write(json.dumps(r) + "\n")
+            f.flush()
+            print(json.dumps(r), flush=True)
+        table.append(row)
+        full = [t for t in table if all(a in t for a in live)]
+        if len(live) > 1 and len(full) >= rmin:
+            m = [[t[a] for t in full] for a in live]
+            p = friedmanchisquare(*m).pvalue if len(live) > 2 else None
+            ranks = [rankdata([t[a] for a in live]) for t in full]
+            mr = {a: sum(r[j] for r in ranks) / len(full) for j, a in enumerate(live)}
+            k = len(live)
+            cd = Q05.get(k, 3.2) * (k * (k + 1) / (6 * len(full))) ** 0.5
+            best = min(mr.values())
+            drop = []
+            if k == 2:
+                from scipy.stats import wilcoxon
+                p = wilcoxon(m[0], m[1]).pvalue
+                if p < 0.05:
+                    drop = [a for a in live if a != 0 and mr[a] > mr[0]]
+            elif p is not None and p < 0.05:
+                drop = [a for a in live if a != 0 and mr[a] - best > cd]
+            rec = {"block": bi, "cell": name, "blocks": len(full), "live": live, "mean_rank": mr, "p": p, "cd": cd, "drop": drop}
+            rf.write(json.dumps(rec) + "\n")
+            rf.flush()
+            print("[race]", json.dumps(rec), flush=True)
+            live = [a for a in live if a not in drop]
 
 
 if __name__ == "__main__":
