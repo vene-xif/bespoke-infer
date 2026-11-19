@@ -3156,3 +3156,22 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
 - 256k pass log (BESPOKE_PF_TIME): the PLE rows are hidden (34 ms per pass after the first, 341 ms first); KV prefix
   staging 51.5 GB over the prefill, hidden on the copy stream (2.2 ms waited); MoE ~2 s per 8k pass (expert streaming);
   mixers 1.9 → 2.7 s per pass from 0 to 250k.
+
+## L-211 · Prefill at depth: 16k passes past 128k, records-only KV staging, both staging copies reserved
+- Plan docs/plans/ple-prefill-depth.md items 1 + 2.
+- Records-only staging: a pass that starts past the indexer budget (every micro-batch on the int8 sparse path) keeps
+  no f16 staging copy and skips the per-pass dequantization of the prefix (kv_stage_in / kv_prefetch; attn_prep_rows'
+  f16 writes null-guarded; an assert keeps such a pass off the dense path). pfab byte-identical with 1,024-token passes
+  forced (passes at 2,048 / 3,072 records-only). BESPOKE_KV_STAGE_F16=1: the old copy.
+- The pass reserve and the fit counted one staging copy; two are alive (the current layer's and the prefetched next
+  layer's). With records-only the smaller estimate exposed it: a 16k-pass 256k prefill ran out of memory in pass 13
+  (MoE buffer, prefill.rs:572). Now `kv_stage_copies()` (2 with the prefetch).
+- BESPOKE_PF_PASS_DEEP default 8,192 → 16,384. 256k, 3 runs: 16 passes, ≥ 891 MiB free at every pass end, no failure;
+  prefill 2,436 / 2,378 / 2,324 tok/s (mean 2,379) vs 8k passes 2,226 / 2,179 (+8 %); 128k 2,676 / 2,542 / 2,505.
+  vs Strata (g11): 256k 2,249, 128k 2,437 — ahead by ~6 % at both, not yet +10 %.
+- Why less than the estimated +20 %: the MoE time per token did not change (≈ 3.6 s per 16k tokens either way) — the
+  expert copies were already hidden behind compute; the estimate wrongly took the MoE's flat ~2 s per 8k pass for PCIe
+  streaming. The gain is the mixers' (half the KV prefix staging per token, no dequant, fewer pass starts). Lead: the
+  MoE's wall time per 8k tokens (~1.9 s) vs its expert kernels (~1.1 s in the pf32k trace) — ~40 % per-token overhead.
+- The startup warm-up's 2,600-token prefill needs one allocation retry (prefill.rs PLE path) and passes; before L-210
+  it failed there.

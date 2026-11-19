@@ -66,8 +66,8 @@ What we know about the remaining gaps:
      is ≤ Strata's or the remaining difference is explained.
 
 2. **Prefill at 256k** — [plan](plans/ple-prefill-depth.md). g11: 256k −3.8 % (32k-128k at parity); PLE reads are
-   hidden. Five improvements, in order: (1) 16k+ passes at depth (expert streaming per token halved), (2) drop the
-   unused f16 staging copy, (3) don't re-stage KV cells already in VRAM, (4) measure, then stage only selected blocks,
+   hidden. Five improvements, in order: (1) 16k+ passes at depth [done, L-211: +8 %], (2) drop the unused f16 staging
+   copy [done, L-211], (3) don't re-stage KV cells already in VRAM, (4) measure, then stage only selected blocks,
    (5) per-kernel traces of what makes the mixers grow with depth. Goal: 256k ≥ +10 % over Strata.
 
 3. **Prefill leftovers** (32k is now −1.3 %):
@@ -106,6 +106,7 @@ Long context:
 
 | Item | Result | LOG |
 |---|---|---|
+| Prefill at depth: 16k passes, records-only staging | 256k +8 % (2,379 vs Strata 2,249), 128k ~+6 % | L-211 |
 | 256k prefill out-of-memory | one score scratch per pass + allocation retry; 3 of 3 runs pass | L-210 |
 | Gate g11 with 128k / 256k | standing table above | L-209 |
 | HC3 norm folded into the down GEMM | closed: stage B net-negative after HC2, stage A′ measured +59 ms | L-208 |

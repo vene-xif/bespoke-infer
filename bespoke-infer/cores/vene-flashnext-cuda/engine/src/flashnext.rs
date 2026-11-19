@@ -1973,6 +1973,8 @@ pub struct Engine<'a> {
     pub(crate) pf_x16_on: std::cell::Cell<bool>,
     /// C1 / L-210: the pass's QSA block-score scratch, allocated once at the pass's deepest size (prefill.rs attn_rows)
     pub(crate) pf_qsa: std::cell::RefCell<Option<CudaSlice<f32>>>,
+    /// L-211: this prefill pass stages KV records only (no f16 copy; the int8 sparse attention reads the records)
+    pub(crate) pf_rec_only: std::cell::Cell<bool>,
     pub(crate) gpu: &'a Gpu,
     /// Copy stream for staging misses (overlaps the main stream's compute of ready experts).
     pub(crate) copy: Arc<cudarc::driver::CudaStream>,
@@ -3734,6 +3736,7 @@ impl<'a> Engine<'a> {
             pf_x16: std::cell::RefCell::new(Vec::new()),
             pf_x16_on: std::cell::Cell::new(false),
             pf_qsa: std::cell::RefCell::new(None),
+            pf_rec_only: std::cell::Cell::new(false),
             gpu,
             // BESPOKE_COPY_PRIORITY=1 (G.S): the staging-copy stream at the highest priority, so its blocks start as soon as
             // it is launched instead of queueing behind the main stream's kernels (phase 1 waits for it).
@@ -5685,9 +5688,10 @@ impl<'a> Engine<'a> {
         // kv_only (no attention reads the prefix): the copy holds only the pages the rows touch.
         let from = if kv_only { p0 / KVP * KVP } else { 0 };
         let base = |k: &CudaSlice<f16>, f: usize| k.device_ptr(&s).0 - (f * kvp * 2) as u64;
+        let ro = self.pf_rec_only.get();
         if let Some((ll, end, cap, f, k, v, _)) = self.kv_pf.as_ref() {
             if *ll == l && *end == p0 && p0 + t <= *cap && *f <= from {
-                return Ok(Some((base(k, *f), base(v, *f))));
+                return Ok(Some(if ro { (0, 0) } else { (base(k, *f), base(v, *f)) }));
             }
         }
         // A prefetch for this layer and pass (K.2b): the main stream waits for it (the exposed part is timed).
@@ -5700,8 +5704,8 @@ impl<'a> Engine<'a> {
                 let e1 = s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
                 self.kv_tm.push((e0, e1, 3));
             }
-            let ptrs = (k.device_ptr(&s).0, v.device_ptr(&s).0);
-            if let Some((rk, rv)) = recs.as_ref() {
+            let ptrs = if ro { (0, 0) } else { (k.device_ptr(&s).0, v.device_ptr(&s).0) };
+            if let (Some((rk, rv)), false) = (recs.as_ref(), ro) {
                 self.kv_deq(rk.device_ptr(&s).0, rv.device_ptr(&s).0, ptrs.0, ptrs.1, 0, p0)?;
             }
             self.kv_pf = Some((l, p0, cap, 0, k, v, recs));
@@ -5710,8 +5714,10 @@ impl<'a> Engine<'a> {
         self.kv_pf = None;
         let (hk, hv) = (kv.host_k, kv.host_v);
         let cap = (p0 + t).max(self.kv_pf_end).min(kv.cells).div_ceil(KVP) * KVP;
-        let k = tmp::<f16>(&s, (cap - from) * kvp)?;
-        let v = tmp::<f16>(&s, (cap - from) * kvp)?;
+        // L-211: a records-only pass keeps no f16 copy (1-element placeholders; the pointers handed out are null)
+        let nf = if ro { 1 } else { (cap - from) * kvp };
+        let k = tmp::<f16>(&s, nf)?;
+        let v = tmp::<f16>(&s, nf)?;
         let timed = std::env::var("BESPOKE_KV_STATS").is_ok();
         let e0 = if timed { Some(s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?) } else { None };
         let rec = kv.kv_cell;
@@ -5726,7 +5732,9 @@ impl<'a> Engine<'a> {
                 }
             }
             let fr = (from * rec) as u64;
-            self.kv_deq(rk.device_ptr(&s).0 - fr, rv.device_ptr(&s).0 - fr, base(&k, from), base(&v, from), from, p0)?;
+            if !ro {
+                self.kv_deq(rk.device_ptr(&s).0 - fr, rv.device_ptr(&s).0 - fr, base(&k, from), base(&v, from), from, p0)?;
+            }
         } else if p0 > from {
             let n = (p0 - from) * kvp * 2;
             for (d, h) in [(k.device_ptr(&s).0, hk), (v.device_ptr(&s).0, hv)] {
@@ -5744,7 +5752,7 @@ impl<'a> Engine<'a> {
         let kvs = self.layers[l].kvs.as_mut().unwrap();
         kvs.pf_in += (2 * (p0 - from) * per) as u64;
         kvs.pf_passes += 1;
-        let ptrs = (base(&k, from), base(&v, from));
+        let ptrs = if ro { (0, 0) } else { (base(&k, from), base(&v, from)) };
         self.kv_pf = Some((l, p0, cap, from, k, v, recs));
         Ok(Some(ptrs))
     }
@@ -5798,8 +5806,9 @@ impl<'a> Engine<'a> {
         let kv = self.layers[la].kvs.as_ref().unwrap();
         let (hk, hv, rec) = (kv.host_k, kv.host_v, kv.kv_cell);
         let cap = p0.max(self.kv_pf_end).min(kv.cells).div_ceil(KVP) * KVP;
-        let k = tmp::<f16>(&s, cap * kvp)?;
-        let v = tmp::<f16>(&s, cap * kvp)?;
+        let nf = if self.pf_rec_only.get() && kv_q8() { 1 } else { cap * kvp };   // L-211
+        let k = tmp::<f16>(&s, nf)?;
+        let v = tmp::<f16>(&s, nf)?;
         let recs: KvRecs = if kv_q8() { Some((tmp::<u8>(&s, cap * rec)?, tmp::<u8>(&s, cap * rec)?)) } else { None };
         // The copy stream writes the buffers only after the main stream has them (stream-ordered allocation).
         let have = s.record_event(None)?;

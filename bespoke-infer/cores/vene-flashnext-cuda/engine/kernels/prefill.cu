@@ -638,8 +638,11 @@ extern "C" __global__ void attn_prep_rows(const float* __restrict__ q_raw, const
             __shared__ float qred[16];
             unsigned short sk, sv;
             const int ck = kvq_quant(x, d, qred, &sk), cv = kvq_quant(vf, d, qred, &sv);
-            kcache[((size_t) pos * nkv + hh) * hd + d] = kvq_deq(ck, sk);
-            vcache[((size_t) pos * nkv + hh) * hd + d] = kvq_deq(cv, sv);
+            if (kcache)   // L-211: null in a records-only pass (the int8 path reads only the records)
+            {
+                kcache[((size_t) pos * nkv + hh) * hd + d] = kvq_deq(ck, sk);
+                vcache[((size_t) pos * nkv + hh) * hd + d] = kvq_deq(cv, sv);
+            }
             if (krec)
             {
                 const size_t rec = kvq_rec(nkv, hd);

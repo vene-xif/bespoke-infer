@@ -89,6 +89,12 @@ pub struct PrefillKernels {
     hc_upmix: Option<CudaFunction>,
 }
 
+/// L-211: staging copies alive at once during a pass — the current layer's and, with the prefetch (K.2b), the next
+/// streamed layer's. Counted once before; the f16 copy's size hid it until the records-only staging.
+fn kv_stage_copies() -> usize {
+    if std::env::var("BESPOKE_KV_PREFETCH").as_deref() == Ok("0") { 1 } else { 2 }
+}
+
 /// The per-layer f16 weight copies' budget (prefill.rs w16; BESPOKE_PF_W16_MIB, default 28: a layer's two HCs, 26.4 MB).
 fn pf_w16_budget() -> usize {
     std::env::var("BESPOKE_PF_W16_MIB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(28) << 20
@@ -1483,12 +1489,12 @@ impl<'a> Engine<'a> {
         let mut pass: usize = std::env::var("BESPOKE_PF_PASS").ok().and_then(|v| v.parse().ok()).unwrap_or(16384);
         let _ = margin;
         // C1 (2026-11-16): prompts ending past BESPOKE_PF_DEEP (131,072) prefill in BESPOKE_PF_PASS_DEEP-token passes
-        // (default 8,192): free VRAM drifts down over deep 16k passes (the stream-ordered pool's reservation grows with
+        // (default 16,384 since L-211, after the L-210 scratch fix: 256k +7.7 %; was 8,192): free VRAM drifts down over deep 16k passes (the stream-ordered pool's reservation grows with
         // the depth-sized temporaries) and the 200k prompt's pass at 147,456 ran out of memory; with 8k passes the
         // 200k prompt prefills (2,042 tok/s) and decodes. Pass length doesn't change the result (L-064).
         let deep: usize = std::env::var("BESPOKE_PF_DEEP").ok().and_then(|v| v.parse().ok()).unwrap_or(131072);
         if self.pos + tokens.len() > deep {
-            pass = pass.min(std::env::var("BESPOKE_PF_PASS_DEEP").ok().and_then(|v| v.parse().ok()).unwrap_or(8192));
+            pass = pass.min(std::env::var("BESPOKE_PF_PASS_DEEP").ok().and_then(|v| v.parse().ok()).unwrap_or(16384));
         }
         // A requested pass size (BESPOKE_PF_PASS) is fitted to VRAM and borrows like the default; BESPOKE_PF_PASS_FORCE=1
         // takes it as is.
@@ -1514,7 +1520,7 @@ impl<'a> Engine<'a> {
             // depth, not with the pass: ~2 KiB per cell for K and V; the W5 64k OOM, L-105).
             let kv_stage = if self.layers.iter().any(|st| st.kvs.is_some()) {
                 (self.pos + tokens.len()).div_ceil(crate::flashnext::KVP) * crate::flashnext::KVP
-                    * (self.cfg.num_key_value_heads * self.cfg.head_dim * 2 + if crate::flashnext::kv_q8() { crate::flashnext::kvq_rec(&self.cfg) } else { 0 }) * 2
+                    * self.kv_stage_cell_bytes(self.rec_only_ok() && self.pos + tokens.len() > 2 * self.cfg.indexer_budget) * kv_stage_copies()
             } else {
                 0
             };
@@ -2336,15 +2342,35 @@ impl<'a> Engine<'a> {
     fn prefill_pass(&mut self, tokens: &[u32], ngram_ids: &[Vec<u64>], logits: u8) -> Result<Vec<Vec<f32>>> {
         // KV streaming (Phase K): one staging copy per layer for the whole pass, dropped when the pass ends.
         self.kv_pf_end = self.pos + tokens.len();
+        // L-211: a pass that starts past the indexer budget runs every micro-batch on the int8 sparse path, which reads
+        // only the KV records: no f16 staging copy and no per-pass dequantization of the prefix
+        self.pf_rec_only.set(self.rec_only_ok() && self.pos >= self.cfg.indexer_budget);
         if crate::flashnext::vram_log_on() {
             crate::flashnext::vram_log(&format!("prefill pass start (pos {}, {} tokens)", self.pos, tokens.len()));
         }
         let r = self.prefill_pass_inner(tokens, ngram_ids, logits);
         self.kv_pf_done();
+        self.pf_rec_only.set(false);
         if crate::flashnext::vram_log_on() {
             crate::flashnext::vram_log(&format!("prefill pass end (pos {}){}", self.pos, if r.is_err() { " FAILED" } else { "" }));
         }
         r
+    }
+
+    /// L-211: records-only staging is possible (q8 KV with q8-record VRAM pages, the int8 prefill attention; the pass
+    /// start decides the rest). BESPOKE_KV_STAGE_F16=1: always the f16 copy.
+    fn rec_only_ok(&self) -> bool {
+        let c = &self.cfg;
+        crate::flashnext::kv_q8() && self.kv_vram8_on() && std::env::var("BESPOKE_PF_ATTN_Q8").as_deref() != Ok("0")
+            && std::env::var("BESPOKE_KV_STAGE_F16").as_deref() != Ok("1")
+            && c.num_attention_heads == 12 * c.num_key_value_heads && c.head_dim == 256
+    }
+
+    /// Bytes per KV cell of a pass's staging copy (K and V): records only (L-211) or f16 + records.
+    fn kv_stage_cell_bytes(&self, rec_only: bool) -> usize {
+        let c = &self.cfg;
+        let rec = if crate::flashnext::kv_q8() { crate::flashnext::kvq_rec(c) } else { 0 };
+        if rec_only { rec * 2 } else { (c.num_key_value_heads * c.head_dim * 2 + rec) * 2 }
     }
 
     fn prefill_pass_inner(&mut self, tokens: &[u32], ngram_ids: &[Vec<u64>], logits: u8) -> Result<Vec<Vec<f32>>> {
@@ -2460,7 +2486,7 @@ impl<'a> Engine<'a> {
         // 200k prompt ran out of memory in the shared expert's output (BESPOKE_VRAM_LOG named prefill.rs gg_rows_gemm).
         let kv_stage = if self.layers.iter().any(|st| st.kvs.is_some()) {
             self.kv_pf_end.max(p0 + t).div_ceil(crate::flashnext::KVP) * crate::flashnext::KVP
-                * (c.num_key_value_heads * c.head_dim * 2 + if crate::flashnext::kv_q8() { crate::flashnext::kvq_rec(&c) } else { 0 }) * 2
+                * self.kv_stage_cell_bytes(self.pf_rec_only.get()) * kv_stage_copies()
         } else {
             0
         };
@@ -3303,6 +3329,7 @@ impl<'a> Engine<'a> {
         }
         let budget = c.indexer_budget;
         let sparse = p0 + t > budget;
+        ensure!(!(self.pf_rec_only.get() && kv_stage.is_some() && !sparse), "L-211: a records-only pass reached the dense attention path");
         let sel_stride = budget + ratio;
         let mut att = tmp::<f32>(&s, t * nh * hd)?;
         let scale = 1.0f32 / (hd as f32).sqrt();
