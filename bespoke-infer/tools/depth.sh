@@ -5,6 +5,7 @@
 #   CFG= Strata wrapper config (default parity/wrap/strata-ud3xxs.json) or the Bespoke shell config (default the GGUF bundle)
 #   SENV="A=1 B=2": extra environment for the Strata service (e.g. its STRATA_VERIFY_PROFILE / STRATA_DECODE_TIMING
 #   instrumentation; its stderr lands in the engine log)
+#   ENGINE_BIN= an engine binary instead of the tree's own (A/Bs between builds)
 #   CLIENT= the client script instead of depth_points.py (same arguments; e.g. tools/calib_run.py, POINTS = its cells)
 #   NSYS=node|graph + CAPTURE=pf128k,dec128k,...: the engine runs under `nsys launch` (cuda-graph-trace NSYS) and those
 #   points are captured (S5 step maps; Strata allows one capture per launch), exported to sqlite next to points.json
@@ -43,6 +44,8 @@ else
     NSA=$(echo "$NS" | sed 's/ /", "/g')
     sed -i "s#\"$W/target/release/vene-flashnext-cuda\"#\"$NSA\", \"$W/target/release/vene-flashnext-cuda\"#" $O/shell.toml
   fi
+  # ENGINE_BIN=path: that engine binary instead of the tree's (A/Bs between builds)
+  [ -n "${ENGINE_BIN:-}" ] && sed -i "s#\"$W/target/release/vene-flashnext-cuda\"#\"$ENGINE_BIN\"#" $O/shell.toml
   $W/target/release/bespoke-shell $O/shell.toml > $O/shell.log 2>&1 &
   SP=$!
   URL=http://127.0.0.1:8095
