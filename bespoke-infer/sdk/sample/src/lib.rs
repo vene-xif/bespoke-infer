@@ -17,6 +17,9 @@ pub struct SamplerParams {
     pub seed: u64,
     /// OpenAI logit_bias: added to the logit of each listed token id before sampling.
     pub logit_bias: Vec<(u32, f32)>,
+    /// Test knob (request field `bespoke_ab_arm`): the in-run A/B arm for this whole request, so every arm can decode
+    /// the same prompt and seed (calibration plan §6). None: arms switch per window block (BESPOKE_AB) or not at all.
+    pub ab_arm: Option<u8>,
 }
 
 impl Default for SamplerParams {
@@ -33,6 +36,7 @@ impl Default for SamplerParams {
             penalty_last_n: 64,
             seed: 0,
             logit_bias: vec![],
+            ab_arm: None,
         }
     }
 }
@@ -332,7 +336,7 @@ mod cands_tests {
             let logits: Vec<f32> = (0..5000).map(|_| rnd()).collect();
             let mut p = SamplerParams { temperature: 1.0, top_k: 20, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0,
                                         frequency_penalty: 0.0, repetition_penalty: 1.0, penalty_last_n: 0, seed: 7,
-                                        logit_bias: vec![] };
+                                        logit_bias: vec![], ab_arm: None };
             // The owner's W1 bias: two tokens pushed down by 100 (here: the current top two on odd cases).
             let mut order: Vec<u32> = (0..logits.len() as u32).collect();
             order.sort_by(|&a, &b| logits[b as usize].partial_cmp(&logits[a as usize]).unwrap().then(a.cmp(&b)));

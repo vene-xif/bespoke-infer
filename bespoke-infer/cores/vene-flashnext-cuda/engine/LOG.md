@@ -3368,3 +3368,10 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
 - Confidence (5,371 judged drafts): full-softmax and top-32 confidence differ by 0.009 on average; both over-predict
   acceptance alike (bin 0.90-0.95: accepted 0.72 / 0.75; 0.85-0.90: 0.70 / 0.70; ≥ 0.95: 0.94 / 0.94). The top-32 tail
   is not the cause of our extra verified rows.
+
+## L-226 · Same-text arms: per-request arm (bespoke_ab_arm) + BESPOKE_NO_REUSE
+- The in-run A/A's ±6 % came from arms decoding different stretches of one text (per-window-block switching), not from
+  non-determinism. Now a request may carry `bespoke_ab_arm` (test knob, held for the whole request), and
+  BESPOKE_NO_REUSE=1 makes every request prefill its whole prompt (no live-prefix reuse, no prompt cache): each arm
+  decodes the same prompt and seed from the same state. tools/depth_points.py AB_REQ=N runs every decD once per arm
+  (order rotated per depth and seed), one warm-up per arm.

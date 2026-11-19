@@ -171,9 +171,12 @@ pub fn run_job(backend: &mut dyn Backend, job: &Job) -> Result<JobStats> {
 pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::prompt_cache::PromptCache) -> Result<JobStats> {
     let t0 = std::time::Instant::now();
     let have = backend.tokens().to_vec();
-    let common = lcp(&have, &job.prompt);
+    // BESPOKE_NO_REUSE=1 (calibration A/Bs, plan §6): every request prefills its whole prompt — no live-prefix reuse, no
+    // prompt cache, no checkpoints kept — so each arm of a same-prompt comparison starts from the same state.
+    let no_reuse = std::env::var("BESPOKE_NO_REUSE").as_deref() == Ok("1");
+    let common = if no_reuse { 0 } else { lcp(&have, &job.prompt) };
     let limit = common.min(job.prompt.len() - 1);
-    let checkpoints = backend.checkpoints();
+    let checkpoints = if no_reuse { vec![] } else { backend.checkpoints() };
     if std::env::var("BESPOKE_REUSE_DEBUG").is_ok() && common < have.len() && common > 0 {
         // Where the new prompt leaves the live sequence (reply re-rendered differently? N.3e).
         let a = common.saturating_sub(4);
@@ -203,7 +206,7 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
             }
         }
     }
-    let cached = cache.best(&job.prompt);
+    let cached = if no_reuse { 0 } else { cache.best(&job.prompt) };
     // Continue from the consumed tokens if the prompt extends them; otherwise load a cached conversation, or roll back
     // to a state checkpoint inside the common prefix (or reset). At least one prompt token is always fed.
     let reuse = if cached > live_reuse {
@@ -220,7 +223,7 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
                 backend.restore(&job.prompt, limit)?
             }
         }
-    } else if common == have.len() && common < job.prompt.len() {
+    } else if !no_reuse && common == have.len() && common < job.prompt.len() {
         common
     } else {
         backend.restore(&job.prompt, limit)?
@@ -338,9 +341,11 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
                 break;
             }
             let ts = std::time::Instant::now();
-            // BESPOKE_AB: the arm for this round's drafts and verify
-            if let Some(p) = ab_period {
-                let arm = if bespoke_cpu::ab_arms().is_some() {
+            // BESPOKE_AB: the arm for this round's drafts and verify (a request's `bespoke_ab_arm`: that arm throughout)
+            if let Some(p) = ab_period.or(job.params.ab_arm.map(|_| 1)) {
+                let arm = if let Some(a) = job.params.ab_arm {
+                    a
+                } else if bespoke_cpu::ab_arms().is_some() {
                     ab_arm_of(job.params.seed, rounds / p, bespoke_cpu::ab_n()) as u8
                 } else {
                     ((rounds / p) % 2) as u8
@@ -820,6 +825,7 @@ pub(crate) fn params_from(req: &Value, d: &SamplerParams) -> SamplerParams {
         seed: req.get("seed").and_then(|x| x.as_u64()).unwrap_or_else(|| {
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0)
         }),
+        ab_arm: req.get("bespoke_ab_arm").and_then(|x| x.as_u64()).map(|x| x.min(7) as u8),
     }
 }
 
