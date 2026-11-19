@@ -3442,3 +3442,12 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
   −0.8 / +0.8 % — neutral within noise; the runs' KV growths happened in prefill (decode-time growth not exercised).
   Kept on (bug fixes, no measured cost).
 - #6.3 (n_stage 320 under BESPOKE_CACHE_POLICY=strata) is the opt-in policy only: not changed.
+
+## L-231 · REJECTED: deferred cache update after the draft launch (neon audit #11.1)
+- mtp_run flushes the verify's pending cache update before launching the draft graph, which leaves L-183's late
+  flush (after the launch) nothing to do; the audit called it a neutered optimization. Skipping the early flush on the
+  graph path (BESPOKE_FLUSH_EARLY=1 for the old order) crashed in the engine's warm-up: the sampler got an empty
+  candidate row (non-finite logits). The pending update copies admitted experts out of the staging slots the verify
+  filled, and a draft that stages its own misses writes those slots — the early flush is load-bearing. Reverted.
+  (neon/opts applies the change only under BESPOKE_CACHE_POLICY=strata, whose update does not copy.)
+- Reopen if: the draft's staging uses slots of its own, or the admissions copy from the host store instead.
