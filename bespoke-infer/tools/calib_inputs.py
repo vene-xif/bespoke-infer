@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""calib_inputs.py OUT.json [N] — draft-policy calibration prompts (docs/plans/draft-policy-calibration.md §1 noise
+"""calib_inputs.py OUT.json [N] [SEED] — draft-policy calibration prompts (docs/plans/draft-policy-calibration.md §1 noise
 factors): N (default 8) prompts per (depth, content) cell, depths 8k / 32k / 128k / 256k, content code / prose.
 
 code: a slice of repository source (ngstat train-py / train-rs, draft-head w1-corpus) and a code-writing task, so the
@@ -47,16 +47,19 @@ TASKS = {
 def main():
     out, n = sys.argv[1], int(sys.argv[2]) if len(sys.argv) > 2 else 8
     t = tokenizers.Tokenizer.from_file(TOK)
-    rng = random.Random(20261119)
+    # SEED: another seed gives held-out prompts (other slices, the tasks rotated) for confirmation runs
+    seed = int(sys.argv[3]) if len(sys.argv) > 3 else 20261119
+    rng = random.Random(seed)
+    rot = 0 if seed == 20261119 else seed % 8
     texts = {c: [open(p, errors="replace").read() for p in ps] for c, ps in POOLS.items()}
     cells = {}
     for d, total in DEPTHS.items():
         for c in ("code", "prose"):
             lst = []
             for i in range(n):
-                head = f"[calib {d} {c} {i}] Below is " + ("source code from a repository." if c == "code" else
+                head = f"[calib {d} {c} {i}{'' if rot == 0 and seed == 20261119 else f' s{seed}'}] Below is " + ("source code from a repository." if c == "code" else
                                                            "a collection of conversations between users and an assistant.") + "\n\n"
-                task = "\n\n" + TASKS[c][i % len(TASKS[c])]
+                task = "\n\n" + TASKS[c][(i + rot) % len(TASKS[c])]
                 need = total - TEMPLATE - len(t.encode(head + task, add_special_tokens=False).ids)
                 src = texts[c][i % len(texts[c])]
                 # characters per token is ~3-4: take 6 per token, start at a line boundary, cut to the token budget
