@@ -3402,3 +3402,4 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
     slots (BESPOKE_NOREUSE_ELASTIC_MARGIN).
   - Same-text arm-to-arm ms/token spread: 8k 10.58-10.79 (2.0 %), 32k 11.02-11.09 (0.6 %), 128k 11.79-11.97 (1.5 %,
     three same-text arms), 256k 13.21-13.25 (0.3 %); the per-window-block in-run A/A spread was ±6 %.
+  - det5 (margin 128, 128k, seed 22): four identical arms byte-identical, no short pool; ms/token 11.52-11.72 (1.7 %).
