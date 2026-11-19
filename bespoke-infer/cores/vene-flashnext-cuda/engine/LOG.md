@@ -3391,3 +3391,14 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
     restore keeps BESPOKE_MARGIN_MIB 1,536), and one of the three others differed in text with an identical decode-start
     fingerprint — not explained yet (a decode-start line at pos 114,688 shows elastic_grow also runs mid-prefill).
 - Restore cost ~0.7 s per request (7,969 residents re-copied).
+- Headless VENE (sim/dabl.sh det3 / det4, four identical arms, 8k-256k, seed 11):
+  - det3: restoring the warm-up snapshot fails at depth — the priming prefill leaves 3-6 cache chunks released at the
+    engine's margin (1,536 MiB). Partial restores (residents of absent chunks dropped) diverged everywhere.
+  - Rule now: when the snapshot's chunks cannot all come back, re-snapshot (depth_points AB_REQ primes each depth, so
+    that is the depth's first arm); the KV cache's growth on a depth's first request is the other carry-over, and the
+    priming request absorbs it.
+  - det4: byte-identical text in all four arms at 8k, 32k and 256k, and in three of four at 128k; the fourth had an
+    elastic pool 44 slots short of the fixed size (free VRAM fell ~220 MiB over the 128k requests) → margin 64 → 128
+    slots (BESPOKE_NOREUSE_ELASTIC_MARGIN).
+  - Same-text arm-to-arm ms/token spread: 8k 10.58-10.79 (2.0 %), 32k 11.02-11.09 (0.6 %), 128k 11.79-11.97 (1.5 %,
+    three same-text arms), 256k 13.21-13.25 (0.3 %); the per-window-block in-run A/A spread was ±6 %.

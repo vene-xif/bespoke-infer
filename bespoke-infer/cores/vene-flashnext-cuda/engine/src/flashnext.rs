@@ -3086,8 +3086,10 @@ impl<'a> Engine<'a> {
         if std::env::var("BESPOKE_NO_REUSE").as_deref() == Ok("1") {
             // Same-text A/Bs: the lent pool's size follows free VRAM, which drifts between requests (the desktop's own
             // use), and a different size admits different experts during decode — different CPU-tier / GPU numerics,
-            // different text. So it is fixed per prompt length: the first request's size less a 64-slot margin.
-            let fixed = *self.elastic_fix.entry(self.pos).or_insert(n.saturating_sub(64));
+            // different text. So it is fixed per prompt length: the first request's size less a margin
+            // (BESPOKE_NOREUSE_ELASTIC_MARGIN slots, default 128: free VRAM fell ~220 MiB over four 128k requests).
+            let margin: usize = std::env::var("BESPOKE_NOREUSE_ELASTIC_MARGIN").ok().and_then(|v| v.parse().ok()).unwrap_or(128);
+            let fixed = *self.elastic_fix.entry(self.pos).or_insert(n.saturating_sub(margin));
             if n < fixed {
                 eprintln!("[noreuse] elastic pool SHORT: {n} slots free for the fixed {fixed} (text may differ)");
             }
