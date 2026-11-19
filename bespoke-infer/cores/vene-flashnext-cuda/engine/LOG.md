@@ -3464,7 +3464,7 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
   draft: gq_route_plan 15.74 → 13.53 (parallel residency reads), gq_cpu_gather 13.88 → 13.06, guq IQ3_XXS 57.83 →
   56.38; worse: guq IQ2_S 28.37 → 30.93, Q6_K dense 1-2 rows routed to the new gemv2 19.09 → 20.30, gemv2_132 18.86 →
   20.28 (_t1 variant), Q8_0 rows moved to gemv2_t1 6.71 → 17.56, float4 gg_combine_rows 3.48 → 4.09.
-- Refined (main 84e... see git log "neon #1 refined": original gq_gemv2 + routing and gg_combine_rows back; IQ2_S gate / up decoded back to back):
+- Refined (main ac9d89f: original gq_gemv2 + routing and gg_combine_rows back; IQ2_S gate / up decoded back to back):
   byte-identical again; route_plan 13.56, cpu_gather 13.03, guq IQ3_XXS 57.60, guq IQ2_S 29.44 (still +3.8 % vs
   base), IQ4_XS guq 308 → 319 (4 launches only), the rest at base. Net estimate ≈ −0.1 ms / token. Open: the remaining
   IQ2_S / IQ4_XS loss (candidates: sapply_b, codebook load hoisted out of the per-expert body, __forceinline__ bodies);
