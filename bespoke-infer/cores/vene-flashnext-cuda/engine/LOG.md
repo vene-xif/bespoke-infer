@@ -3288,3 +3288,12 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
   of L-182 and was measured across runs.
 - Bundle (configs/shell-vene-gguf.toml): BESPOKE_MOE_PIPE=strata (BESPOKE_PCIE_FRAC default 0.35). Numerics: experts move
   between the GPU and the CPU tier's arithmetic (KL-checked with the tier, L-138); sampling stays exact.
+
+## L-219 · Gate g13 (after L-216..L-218): prefill ≥ +12.9 % at every depth; decode regressed against g12
+- sim/gate.sh g13 "sampled greedy" 2, 8k / 32k / 128k / 256k, means (Strata vs ours): prefill 2,043 / 2,583 / 2,515 /
+  2,299 vs 2,669 / 2,957 / 2,839 / 2,630 tok/s (+30.7 / +14.5 / +12.9 / +14.4 %); sampled decode 10.94 / 10.62 / 12.07 /
+  12.16 vs 11.63 / 11.75 / 13.34 / 13.70 ms/token (−5.9 / −9.6 / −9.5 / −11.2 %); greedy 9.27 / 9.87 / 11.02 / 11.54 vs
+  10.71 / 10.94 / 12.34 / 13.16.
+- Against g12 our sampled decode is 7-10 % slower where Strata drifted +1..+10 %: one of L-216..L-218 costs in
+  production although the in-run A/Bs favoured them (the in-run arms are not the production path: e.g. BESPOKE_PCIE_FRAC_B
+  routes both arms through the A/B planner). Next: served A/B backing each out (sim/dabl.sh rgr).
