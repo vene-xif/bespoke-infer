@@ -311,8 +311,26 @@ impl NgramTable {
     /// drafts): with the table behind a slow filesystem, `row` then finds them ready.
     pub fn prefetch(&self, ids: Vec<u64>) {
         if let Some(rd) = &self.reader {
-            let cold: Vec<u64> = ids.into_iter().filter(|&r| self.cold(r)).collect();
+            let (cold, warm): (Vec<u64>, Vec<u64>) = ids.into_iter().partition(|&r| self.cold(r));
             rd.prefetch(&cold);
+            // The hot / sparse rows decoded ahead too (a verify's rows() decoded them after the graph launch, while the
+            // GPU waited at the PLE layer: cuda L-216); `rows` takes them from the read-ahead cache. Same values.
+            if !warm.is_empty() && std::env::var("BESPOKE_NGRAM_WARM_AHEAD").as_deref() != Ok("0") {
+                if let Some(file) = self.file.try_clone() {
+                    let (ahead, dim, sparse) = (self.ahead.clone(), self.row_dim, self.sparse.clone());
+                    std::thread::spawn(move || {
+                        let got: Vec<(u64, Vec<f32>)> = warm.into_iter().filter_map(|id| {
+                            let v = match sparse.get(&id) { Some(v) => v.clone(), None => file.read(id, dim).ok()? };
+                            Some((id, v))
+                        }).collect();
+                        let mut a = ahead.lock().unwrap();
+                        if a.len() > 4096 {
+                            a.clear();
+                        }
+                        a.extend(got);
+                    });
+                }
+            }
             return;
         }
         let Some(file) = self.file.try_clone() else { return };
@@ -371,6 +389,14 @@ impl NgramTable {
             let mut out: Vec<Option<Vec<f32>>> = vec![None; ids.len()];
             for (&i, b) in cold.iter().zip(&got) {
                 out[i] = Some(crate::ngram_pages::bf16_to_f32(b));
+            }
+            {
+                let mut a = self.ahead.lock().unwrap();
+                for (i, o) in out.iter_mut().enumerate() {
+                    if o.is_none() {
+                        *o = a.remove(&ids[i]);
+                    }
+                }
             }
             for (i, o) in out.iter_mut().enumerate() {
                 if o.is_none() {

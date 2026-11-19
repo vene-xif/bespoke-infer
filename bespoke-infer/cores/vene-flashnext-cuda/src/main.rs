@@ -1517,6 +1517,18 @@ impl bespoke_serve::Backend for GpuBackend<'_> {
         }
         Ok(Some(self.eng.mtp_draft_topk(prev, offset)?))
     }
+    fn draft_end(&mut self, last: u32) {
+        // the last draft's n-gram rows (the other rows were read ahead by draft_topk), before the verify launch
+        if !self.spec_ready || self.pending.is_empty() {
+            return;
+        }
+        self.pending.push(last);
+        let n = self.toks.len();
+        self.toks.extend_from_slice(&self.pending);
+        let ids = bespoke_model::flashnext::ngram_rows_at(&self.eng.cfg, &self.eng.ngram, &self.toks, self.toks.len() - 1);
+        self.toks.truncate(n);
+        self.eng.ngram.prefetch(ids);
+    }
     fn verify_cands(&mut self, toks: &[u32]) -> Result<Option<Vec<Vec<(u32, f32)>>>> {
         self.eng.cands_mode = true;
         let r = self.verify(toks);

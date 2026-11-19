@@ -3247,3 +3247,18 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
 - Sampled tokens per round: ours 2.24-2.67, Strata 1.90-2.36 — we accept more per round; our rounds cost more (8k
   ~26.5 vs ~22.2 ms, 128k ~28.8 vs ~21.4). The decode gap is per-round cost, not the draft policy. Next: nsys traces of
   served decode rounds of both engines at 8k / 128k, per category (sim/catprof2.py).
+
+## L-216 · Decode: n-gram rows ready before the verify (hot rows decoded ahead, the last draft's rows prefetched)
+- dec8k nsys (sim/depth dtr-*, catprof2, ms per round, both engines traced the same way): Strata 27.4 / ours 34.8;
+  ours higher in staging 8.42 vs 4.44, ple_wait 2.46 (Strata's waits are in its cpu_wait 2.01; ours 1.32), dense 8.50 vs
+  7.51, experts 6.75 vs 6.08, route 0.85 vs 0.24, attn 1.54 vs 1.12, draft/head 0.25 vs 0.02; HC ours 2.95 vs 3.83.
+- ple_wait: the graph reaches the PLE layer (layer 2) while the host still assembles the verify rows' n-gram rows
+  (read after the launch, Strata's flag). draft_topk read each row's cold rows ahead except the last draft's, and every
+  hot-set row was decoded from its Huffman page after the launch. Now: NgramTable::prefetch also decodes the hot /
+  sparse rows on a background thread into the read-ahead cache (rows() takes them from there; same values;
+  BESPOKE_NGRAM_WARM_AHEAD=0: off), and Backend::draft_end prefetches the last draft's rows before the verify.
+- nsys dec8k: ple_wait 2.46 → 1.51, cpu_wait 1.32 → 0.80 ms per round; round 31.0 → 28.6 ms (traced). Served
+  (sim/abl.sh ngwarm, seeds 11 / 22): dec8k 11.51 / 9.89 → 9.70 / 10.31, dec32k 11.97 / 11.06 → 10.46 / 10.32 ms/token
+  (noisy). BESPOKE_HOST_TIME: n-gram rows after the launch ~0.4-0.55 ms per verify (the last row's cold reads).
+- Ops: depth.sh left an engine under nsys-launcher running after an nsys start failure (dec128k capture): it held
+  gpu.lock; stopped by PID. Check `fuser -v gpu.lock` after profiled runs.

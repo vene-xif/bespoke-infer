@@ -421,6 +421,9 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
                     qs.truncate(d);
                     gate_ps.truncate(d);
                 }
+                if let (Some(&last), false) = (drafts.last(), use_l > 0 || strata_drafts) {
+                    backend.draft_end(last);
+                }
                 let mut rows = vec![tok];
                 rows.extend(&drafts);
                 // Sampling candidates on the device when they determine the distribution exactly (BESPOKE_CANDS=0: off):

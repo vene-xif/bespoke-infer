@@ -129,6 +129,8 @@ pub trait Backend {
     fn draft_topk(&mut self, _prev: u32, _offset: usize) -> anyhow::Result<Option<Vec<(u32, f32)>>> {
         Ok(None)
     }
+    /// The draft chain ended with `last` (a verify row no `draft_topk` call was given): read its inputs ahead.
+    fn draft_end(&mut self, _last: u32) {}
     /// Feed `toks` as one batched step; logits after each of them.
     fn verify(&mut self, toks: &[u32]) -> anyhow::Result<Vec<Vec<f32>>> {
         toks.iter().map(|&t| self.step(t)).collect()
