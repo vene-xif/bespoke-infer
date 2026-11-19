@@ -3380,3 +3380,14 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
   experts the CPU tier computes, and its numerics differ from the GPU kernels'. So BESPOKE_NO_REUSE=1 now also
   snapshots the expert cache at the first reset and restores it at every later one (residency, scores, staging set,
   released chunks re-allocated, every resident's bytes re-copied; "[noreuse] expert cache restore" lines).
+
+## L-227 · Same-text arms: what carries over between requests (BESPOKE_NO_REUSE)
+- Four identical arms, same prompt and seed, per-request arms (sim/dabl.sh det1 / det2, AB_REQ=4):
+  - decode-start fingerprint (`[noreuse] decode start`: residency set / score hashes, elastic slots, free MiB) is
+    identical for every arm after the cache restore; the elastic pool's size was not (516 / 482 / 482 / 479 slots, from
+    free-VRAM drift; the owner's desktop was on), and only the two 482-slot requests gave the same text.
+  - Elastic size fixed per prompt length (first request's size − 64 slots): 8k, all four arms byte-identical.
+  - 128k: one arm OOMed in prefill (restore_snap re-allocates released chunks with a 256 MiB margin; the engine's own
+    restore keeps BESPOKE_MARGIN_MIB 1,536), and one of the three others differed in text with an identical decode-start
+    fingerprint — not explained yet (a decode-start line at pos 114,688 shows elastic_grow also runs mid-prefill).
+- Restore cost ~0.7 s per request (7,969 residents re-copied).

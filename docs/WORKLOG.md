@@ -2166,3 +2166,18 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
 - State left behind: nothing running. VENE sim/ncut.sh, sim/kprof/ncu-* reports.
 - Next: down's IQ4_NL lookup (producer still issue-bound), then expert-gemm.md steps 2-4 (SwiGLU fusion, fewer
   chunks / combine, MoE idle).
+
+## Draft-policy calibration: engine work, guard, A/A, deterministic arms · 2026-11-19
+- Done: N-arm in-run A/B, full-softmax confidence, spec_accept exactness test (L-224); guard + in-run A/A (L-225);
+  per-request arms + BESPOKE_NO_REUSE with expert-cache snapshot / restore and fixed elastic size (L-226, L-227).
+- Measured: arm 0 of an A/B process = production (±1 %). In-run per-window-block arms differ ±6 % by text alone.
+  Top-32 vs full-softmax confidence differ by 0.009: not the cause of our extra verified rows. Same prompt + seed +
+  restored cache + fixed elastic size: byte-identical text at 8k (4 arms).
+- Learned: carry-over between requests changes text through numerics: which experts are resident decides CPU-tier vs
+  GPU compute. Residency, scores and the elastic pool's size must all match. Strata's tuner (strata_control/autotune.py):
+  greedy fixed prompts, interleaved rotating rounds, median ratio ≥ max(3 %, 2 × A/A gap, 2 × drift), win every round,
+  a control arm for per-request knobs, confirm in a fresh engine.
+- State left behind: nothing running on VENE (owner restarting it headless). Logs under /mnt/barbara/bespoke/sim/depth/
+  dabl-{aa1,aa2,det1,det2,aa3*}-*, calib log sim/dabl/aa2/calib.log.
+- Next: 128k determinism — restore_snap's chunk margin (OOM) and the one 128k arm whose text differed; re-check with
+  the desktop off (free-VRAM drift may vanish); then the M × N cost curves and logging runs on same-text arms.
