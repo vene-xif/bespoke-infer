@@ -1833,6 +1833,15 @@ impl<'a> Engine<'a> {
             for (i, d) in [hz1 - hz0, hz2 - hz1, hz3 - hz2, hz4 - hz3, t_emb, t_ng, t_pre, hz4.elapsed()].iter().enumerate() {
                 A[i].fetch_add(d.as_nanos() as u64, Relaxed);
             }
+            // experts staged over PCIe in this verify (the planner's slot counter, all layers)
+            static ST: AtomicU64 = AtomicU64::new(0);
+            if let Ok(v) = s.clone_dtoh(&self.stage_ctr) {
+                ST.fetch_add(v[0].max(0) as u64, Relaxed);
+            }
+            if N.load(Relaxed) % 64 == 63 {
+                eprintln!("[step_multi2] PCIe-staged experts per verify {:.2} ({:.3} per layer)", ST.load(Relaxed) as f64 / 64.0,
+                          ST.swap(0, Relaxed) as f64 / 64.0 / c.num_hidden_layers as f64);
+            }
             if N.fetch_add(1, Relaxed) % 64 == 63 {
                 let f = |i: usize| A[i].swap(0, Relaxed) as f64 / 64e6;
                 eprintln!("[step_multi2] flush/land/settle {:.2} ms, host prep {:.2} ms (embedding {:.2}, n-gram rows {:.2}, {} ids per row), launch {:.2} ms, GPU wait {:.2} ms, logits copy {:.2} ms, cache update {:.2} ms",

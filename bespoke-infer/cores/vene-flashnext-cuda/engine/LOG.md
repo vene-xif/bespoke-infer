@@ -3276,3 +3276,15 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
   - 8k / 32k: 0.8 +2.8, +0.6 / +0.2, −3.6 %; 0.85 −7.8, −5.1 / −4.6, +5.5 %.
   - Confirmation (seeds 33 / 44, 8k / 32k / 128k / 256k): 0.85 −4.0, −2.1 / −5.3, −5.7 / +2.3, −4.6 / −5.7, −4.6 %.
 - Default BESPOKE_SPEC_PMIN 0.85 (exact: only the window length changes). L-202's served A/B of 0.7 / 0.8 measured text.
+
+## L-218 · Decode: Strata's MoE pipeline + miss split by default (in-run A/B −1..−2 %)
+- Misses per layer-window (BESPOKE_HOST_TIME now also prints PCIe-staged experts per verify; BESPOKE_CPU_STATS):
+  ours 8k CPU ~1.7 + PCIe ~1.2-1.8, 128k CPU ~1.7 + PCIe ~0.5-0.75; Strata (STRATA_DECODE_TIMING) 8k 2.14 + 0.64, 128k
+  1.40 + 0.34. Miss rates comparable; our cap of 2 sends ~45 % of misses over PCIe (Strata ~23 %): our staging per round
+  is ~2× Strata's.
+- In-run A/B (BESPOKE_AB=4, arm 1 BESPOKE_PCIE_FRAC_B = Strata's pipe with that split), per-row window time (window ms /
+  (1 + drafts), insensitive to acceptance noise) arm 1 vs arm 0: 0.35 −2.0 % (6 pairs) and −0.6 % (9 pairs, seeds 33 / 44
+  / 55; ms/token −2.4 %); 0.2 −0.5 %; 0.5 +2.3 %. L-172's served verdict (neutral / slower) predates the CPU tier fixes
+  of L-182 and was measured across runs.
+- Bundle (configs/shell-vene-gguf.toml): BESPOKE_MOE_PIPE=strata (BESPOKE_PCIE_FRAC default 0.35). Numerics: experts move
+  between the GPU and the CPU tier's arithmetic (KL-checked with the tier, L-138); sampling stays exact.
