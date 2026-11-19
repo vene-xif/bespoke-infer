@@ -5,6 +5,7 @@
 #   CFG= Strata wrapper config (default parity/wrap/strata-ud3xxs.json) or the Bespoke shell config (default the GGUF bundle)
 #   SENV="A=1 B=2": extra environment for the Strata service (e.g. its STRATA_VERIFY_PROFILE / STRATA_DECODE_TIMING
 #   instrumentation; its stderr lands in the engine log)
+#   CLIENT= the client script instead of depth_points.py (same arguments; e.g. tools/calib_run.py, POINTS = its cells)
 #   NSYS=node|graph + CAPTURE=pf128k,dec128k,...: the engine runs under `nsys launch` (cuda-graph-trace NSYS) and those
 #   points are captured (S5 step maps; Strata allows one capture per launch), exported to sqlite next to points.json
 # Run under the GPU lock: flock /mnt/barbara/bespoke/gpu.lock bespoke-infer/tools/depth.sh. One engine at a time.
@@ -48,7 +49,7 @@ else
   for i in $(seq 60); do curl -s -m 1 $URL/health >/dev/null && break; sleep 1; done
   curl -s -m 1900 -X POST $URL/admin/cores/qwen3.8-flash-next/load; echo
 fi
-PROF_SEED=$SEED MODE=$MODE python3 $T/depth_points.py $URL $O $POINTS > $O/points.log 2>&1
+PROF_SEED=$SEED MODE=$MODE python3 ${CLIENT:-$T/depth_points.py} $URL $O $POINTS > $O/points.log 2>&1
 if [ "$ENGINE" = strata ]; then
   journalctl --user -u ab-prof --no-pager -o cat > $O/engine.log 2>/dev/null; systemctl --user stop ab-prof
 else
