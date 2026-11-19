@@ -128,32 +128,47 @@ deterministic same-text arms: BESPOKE_NO_REUSE=1 + request field `bespoke_ab_arm
 
 ## 6. What I'm doing right now, and why
 
-**Owner (2026-11-19): implement `docs/plans/neon-improvements.md` (audit, ranked #1-#20), correctness bugs first.**
-Its numbers are unverified static estimates; residency-changing items are NOT byte-identical (expert residency
-decides CPU-tier vs GPU numerics, L-226) → KL gate + served A/B.
+**Owner (2026-11-19/20): implement `docs/plans/neon-improvements.md`, most valuable first.** Paused between items;
+nothing running. Results so far (engine LOG L-230..L-233):
 
-- Done (main, commit after L-229): #20 YaRN fix in qsa_index2 / qsa_index2_r (identical with YaRN off, latent bug);
-  #6.1 trim pool before the prefill-end chunk restore (BESPOKE_PF_TRIM=0: old); #6.2 regrow the elastic pool after a
-  decode-time KV growth (BESPOKE_KV_REGROW=0: old). Served greedy A/B neutral within noise, kept (L-230).
-- Rejected: #11.1 (skip the early flush in mtp_run) — crashed; the early flush protects the staging slots the draft
-  reuses (L-231, reverted). Lesson: audit items are static reading; check each claim against the LOG and run it.
-- #1 decode kernels (L-232): ported from neon/opts, byte-identical; drafted bundle no faster, regressions reverted;
-  IQ2_S guq still +3.8 % — bisect next. Tools sim/dfab.sh, sim/ncutd.sh, dabl.sh BIN=; binaries in /mnt/barbara/bespoke/bin.
-- #2.1 QSA_G adopted in the bundle (L-233, byte-identical, −1.9 % mean at 128k / 256k); refined #1 kernels ≈ −1 % served.
-- Nothing running on VENE after the L-233 runs; next: #2.2 qsa_select rewrite, IQ2_S bisect, Batch A.
-- A draft implementation of much of the audit sits on branch `neon/opts` (worktree `/home/vene/Projects/Bespoke-neon`,
-  4 commits on top of L-228 by another agent, unmeasured, no LOG entries): proof suite tools/neon_prove.cpp, CPU tier
-  overhaul (#3), VRAM + host (#6, #11), GGUF decode kernels (#1, #10 parts, #20 parts). Treat as drafts: port item by
-  item into main with a toggle, gate, measure — do not merge wholesale.
-- Known issue: a cold first 256k request right after short ones ran out of VRAM mid-prefill (elastic pool granted
-  after the KV growth, then a prefill pass's 320 MB buffer; sim/depth/calib-race1-oom). Progressive depths work.
+| Item | Result | Status |
+|---|---|---|
+| #20 YaRN block-key angle (qsa_index2 / _r) | latent bug (YaRN off in the bundle), identical with YaRN off | kept |
+| #6.1 pool trim before chunk restore, #6.2 elastic regrow after decode KV growth | served greedy A/B neutral (−2.3..+0.8 %) | kept (toggles BESPOKE_PF_TRIM / BESPOKE_KV_REGROW) |
+| #11.1 skip early flush in mtp_run | crashed: the flush protects staging slots the draft reuses | rejected, reverted (L-231) |
+| #1 GGUF decode kernels (neon/opts 285e738) | byte-identical; as drafted no faster, several kernels 6-18 % slower (ncu); refined: route_plan −14 %, cpu_gather −6 %, IQ2_S guq still +3.8 %; served ≈ −1 % (noise) | refined version kept (L-232/233) |
+| #2.1 BESPOKE_QSA_G=1 at depth | byte-identical; 128k −4.5 / −0.2 %, 256k −2.0 / −0.8 % | **on in the bundle** (L-233) |
 
-## 7. Concrete next plans
+Earlier the same day: draft-policy calibration closed — default policy kept (L-229; WORKLOG entry).
+neon/opts (worktree /home/vene/Projects/Bespoke-neon) holds another agent's unmeasured drafts: use as reference
+code, port item by item; never merge wholesale.
 
-1. Finish the correctness items (#6 A/B result → keep / revert; #6.3 is the opt-in strata policy only).
-2. Batch A of the audit (byte-identical decode wins: #11 host, #5 graph hygiene, #8 mtp_kv_rows, #1A/1C, #2), each
-   toggle + gate + measure; use neon/opts as reference code.
-3. Batch B (#3 CPU tier, then re-test miss share > cap 2; #7 GDN; #4 HC; ...), then re-run the draft calibration.
+## 7. Concrete next plans (agreed order, 2026-11-20)
+
+The audit's estimates run high (#1 was billed 1.2-2.2 ms / round and delivered ≈ 0.1 ms / token, L-232); rank by our
+own measurements. The open gap is decode at depth (128k −10 % sampled, g14) and greedy; about half of it is per-row
+verify cost (CPU-tier wait + PCIe staging; CPU forward per post ~145 µs at 8k → ~195 µs at 128k).
+
+1. **Cold-256k OOM fix (reliability, small).** A 256k request right after short ones ran out of VRAM mid-prefill: an
+   elastic pool was lent after the KV growth (pos 212,992), then a prefill pass's 320 MB buffer failed
+   (sim/depth/calib-race1-oom). Likely fix: no elastic lending while a prefill is in progress. Gate: the cold jump
+   (8k then 256k) completes; served A/B neutral.
+2. **#3 CPU-tier overhaul.** Largest measured component. Draft on neon/opts 1f04a23 (lock-free SpinPool, zero-alloc
+   CpuScratch, monomorphized AVX-VNNI kernels, SIGNED_IQ3XXS / G_KV4_U8, 2-row blocking, AVX2 SwiGLU, pipeline order,
+   doorbell false sharing). Port piece by piece; bisect offline with `target/release/cpu_gguf_bench` (CPU only), then
+   sim/dfab.sh (exact: int8) + served A/B. If it reaches ~50 µs / expert, re-test a CPU share above cap 2 (cuts staging).
+3. **#2.2 QSA select rewrite + fp16 block keys at depth.** Builds on QSA_G (L-233). qsa_select_core: 2-pass coalesced
+   radix (exact); fp16 block keys: KL gate. Measure at 128k / 256k.
+4. **#7 deferred GDN commit** (~113 MB / round saved at every depth; byte-identical claim; risk: rollback ordering).
+5. **#5 graph hygiene, in between:** wire the merged gate_sg weight (also frees 128 MiB), drop duplicate gq_quant,
+   fused MTP residual — each small, byte-identical (sim/dfab.sh + sim/ncutd.sh).
+6. Loose ends: bisect the IQ2_S guq regression of #1 (+3.8 %: sapply_b vs smask4, codebook load placement,
+   __forceinline__ bodies); explain 128k text differences between builds (suspect free VRAM → elastic → residency).
+7. After per-row verify cost drops: re-run the draft calibration (log + race, window costs from real-policy runs, L-229).
+
+Method (keep): every change a toggle or an A/B between builds (BIN= in sim/dabl.sh, binaries in
+/mnt/barbara/bespoke/bin); exactness via sim/dfab.sh; kernel time via sim/ncutd.sh (clock-locked); served greedy A/B on
+same-text pairs only (text can differ run to run at 32k+); write what was tried and its result in WORKLOG + LOG.
 
 ## 8. Open items for the owner (also in STATUS)
 
@@ -172,4 +187,4 @@ decides CPU-tier vs GPU numerics, L-226) → KL gate + served A/B.
   from your own command line (killed my ssh twice on 2026-11-19).
 - **cherry:** nothing of ours running. Worktrees: /home/vene/Projects/Bespoke-neon (neon/opts), Bespoke-wt (docs).
 
-_Last updated: 2026-11-20 (L-233: QSA_G in the bundle; refined #1 kernels kept)._
+_Last updated: 2026-11-20 (neon results table §6, agreed next steps §7; nothing running)._
