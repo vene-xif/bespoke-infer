@@ -3204,3 +3204,9 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
 - Toggles: BESPOKE_PF_MOE_HG8=0 (gate / up → gemm3g), BESPOKE_PF_MOE_HG8_DN=0 (down → gemm3), BESPOKE_PF_MOE_HG8_MIN.
   Formats: IQ2_S, IQ3_XXS, IQ4_XS (per-thread loads, no staging: 136-byte groups do not fit), IQ4_NL, Q2_0.
 - Still open: down per FLOP ~16 % behind gate/up (its producer's two-level IQ4_NL lookup); SwiGLU fusion (step 2).
+- L-212 follow-up (identical, pfab): raw prmt for the table lookups (no __byte_perm selector masking) and a byte-mask
+  blend for IQ4_NL's codebook half: down 52.1 → 51.0 ms, IQ2_S 89.6 → 87.7 (sim/ncut.sh, 150 launches). The next
+  unit's first fragments loaded across the unit boundary, float4 epilogue stores (quad xor shuffle): no measurable
+  change (kept: no cost). Tensor pipe busy per format (ncu, 8 launches each): IQ2_S 72.8 %, IQ3_XXS 71.0 %,
+  IQ4_NL 62.9 %, Q2_0 60.0 %, IQ4_XS 52.6 %. Down's gap: its epilogue (~8.5 %, 64 KB of f32 per 20-step tile, a no-store
+  build), mostly output write bandwidth.

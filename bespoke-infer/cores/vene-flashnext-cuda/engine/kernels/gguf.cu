@@ -3476,6 +3476,14 @@ template <int T, int ST> __host__ __device__ constexpr int hg8_meta_off()
     return ((ST * 2 * 128 * 32 * 2 + GqTab<T>::words * 8 + (Hg8Grp<T>::on ? 2 * 128 * Hg8Grp<T>::STR * 4 : 0)) + 15) & ~15;
 }
 template <int N> struct Hg8C { static constexpr int value = N; };
+// prmt.b32 without __byte_perm's selector masking (callers pass selector nibbles 0..7 only), and a byte blend
+__device__ __forceinline__ unsigned hg8_prmt(unsigned a, unsigned b, unsigned s)
+{
+    unsigned d;
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(s));
+    return d;
+}
+__device__ __forceinline__ unsigned hg8_blend(unsigned a, unsigned b, unsigned m) { return (a & ~m) | (b & m); }
 __device__ __forceinline__ void hg8_pbar() { asm volatile("bar.sync 15, 128;\n" ::: "memory"); }
 // A unit's 32 weights as 16 f16 pairs (value order), from its raw bytes: hw[2i] = (4i, 4i + 1), hw[2i + 1] = (4i + 2,
 // 4i + 3), each half(scale * code) as gemm3 rounds it.
@@ -3500,16 +3508,16 @@ template <int T> __device__ __forceinline__ void hg8_half(const uint32_t* r, con
 #pragma unroll
         for (int i = 0; i < 8; ++i)
         {
-            const unsigned u = i < 4 ? (r[1 + i] & 0x0F0F0F0Fu) : ((r[1 + i - 4] >> 4) & 0x0F0F0F0Fu);
-            // selectors: byte i of x / m into nibble i (bytes 0 and 2 of v | v >> 4 hold nibble pairs)
-            const unsigned x = u & 0x07070707u, xs = x | (x >> 4);
-            const unsigned sel = __byte_perm(xs, 0u, 0x4420u);
-            const unsigned m = (u >> 3) & 0x01010101u, ms = m | (m >> 4);
-            const unsigned k = 0x3210u + 4u * __byte_perm(ms, 0u, 0x4420u);
-            const unsigned lo = __byte_perm(__byte_perm(L[0], L[1], sel), __byte_perm(L[2], L[3], sel), k);
-            const unsigned hi = __byte_perm(__byte_perm(H[0], H[1], sel), __byte_perm(H[2], H[3], sel), k);
-            hw[2 * i] = __byte_perm(lo, hi, 0x5140u);
-            hw[2 * i + 1] = __byte_perm(lo, hi, 0x7362u);
+            // nibble bits 0-2 pick within a codebook half (raw prmt: the selector nibbles are clean, so no masking),
+            // bit 3 picks the half by a byte-mask blend shared by both planes
+            const unsigned w = i < 4 ? r[1 + i] : (r[1 + i - 4] >> 4);
+            const unsigned x = w & 0x07070707u, xs = x | (x >> 4);
+            const unsigned sel = hg8_prmt(xs, 0u, 0x4420u);
+            const unsigned msk = ((w >> 3) & 0x01010101u) * 0xFFu;
+            const unsigned lo = hg8_blend(hg8_prmt(L[0], L[1], sel), hg8_prmt(L[2], L[3], sel), msk);
+            const unsigned hi = hg8_blend(hg8_prmt(H[0], H[1], sel), hg8_prmt(H[2], H[3], sel), msk);
+            hw[2 * i] = hg8_prmt(lo, hi, 0x5140u);
+            hw[2 * i + 1] = hg8_prmt(lo, hi, 0x7362u);
         }
     }
     else if constexpr (T == GT_IQ2_S || T == GT_IQ3_XXS)
@@ -3578,13 +3586,13 @@ template <int T> __device__ __forceinline__ void hg8_half(const uint32_t* r, con
             for (int hh = 0; hh < 2; ++hh)
             {
                 const unsigned x = T == GT_IQ2_S ? ((gw[hh] >> 4) & 0x03030303u) : ((gw[hh] >> 3) & 0x07070707u), xs = x | (x >> 4);
-                const unsigned sel = __byte_perm(xs, 0u, 0x4420u);
+                const unsigned sel = hg8_prmt(xs, 0u, 0x4420u);
                 const unsigned neg = smask4(sg >> (4 * hh)) & 0x80808080u;
-                const unsigned lo = __byte_perm(L[sci][0], NP > 1 ? L[sci][NP - 1] : 0u, sel);
-                const unsigned hi = __byte_perm(H[sci][0], NP > 1 ? H[sci][NP - 1] : 0u, sel) ^ neg;
+                const unsigned lo = hg8_prmt(L[sci][0], NP > 1 ? L[sci][NP - 1] : 0u, sel);
+                const unsigned hi = hg8_prmt(H[sci][0], NP > 1 ? H[sci][NP - 1] : 0u, sel) ^ neg;
                 const int i = 2 * l + hh;
-                hw[2 * i] = __byte_perm(lo, hi, 0x5140u);
-                hw[2 * i + 1] = __byte_perm(lo, hi, 0x7362u);
+                hw[2 * i] = hg8_prmt(lo, hi, 0x5140u);
+                hw[2 * i + 1] = hg8_prmt(lo, hi, 0x7362u);
             }
         }
     }
@@ -3816,7 +3824,22 @@ __device__ __forceinline__ void hg8m_body(const GgWork* __restrict__ work, int n
     const uint32_t fA0 = hg4_sw(ra, ca) * 2, fA1 = hg4_sw(ra, ca + 2) * 2;
     const uint32_t fB0 = SA + hg4_sw(rb, cb) * 2, fB1 = SA + hg4_sw(rb, cb + 2) * 2;
     const int gid = lane >> 2, q4 = lane & 3;
+    // hg7's fragment pipeline across the ring: the k-half 1 fragments of a stage load while its k-half 0 MMAs run, the
+    // next stage's k-half 0 fragments (after its full barrier) while the k-half 1 MMAs run — across units too, so the
+    // next unit's first barrier wait and fragment loads overlap this unit's last MMAs and epilogue
+    uint32_t af[2][4][4], bf[2][4][4];
+    auto ld = [&](int buf, uint32_t S, int kh) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) ldm4u(af[buf][i], S + (kh ? fA1 : fA0) + i * 1024);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) ldm4u(bf[buf][j], S + (kh ? fB1 : fB0) + j * 1024);
+    };
     int q = 0;
+    if (qtotal > 0)
+    {
+        hg8_bar_sync(1);   // the first stage's slot is full
+        ld(0, s0, 0);
+    }
     for (int u = 0; u < mine; ++u)
     {
         const int wu = (int) blockIdx.x + u * (int) gridDim.x;
@@ -3827,15 +3850,6 @@ __device__ __forceinline__ void hg8m_body(const GgWork* __restrict__ work, int n
         for (int i = 0; i < 4; ++i)
 #pragma unroll
             for (int j = 0; j < 8; ++j) c[i][j][0] = c[i][j][1] = c[i][j][2] = c[i][j][3] = 0.f;
-        // hg7's fragment pipeline across the ring: the k-half 1 fragments of a stage load while its k-half 0 MMAs run, the
-        // next stage's k-half 0 fragments (after its full barrier) while the k-half 1 MMAs run
-        uint32_t af[2][4][4], bf[2][4][4];
-        auto ld = [&](int buf, uint32_t S, int kh) {
-#pragma unroll
-            for (int i = 0; i < 4; ++i) ldm4u(af[buf][i], S + (kh ? fA1 : fA0) + i * 1024);
-#pragma unroll
-            for (int j = 0; j < 4; ++j) ldm4u(bf[buf][j], S + (kh ? fB1 : fB0) + j * 1024);
-        };
         auto mma = [&](int buf) {
 #pragma unroll
             for (int i = 0; i < 4; ++i)
@@ -3844,32 +3858,41 @@ __device__ __forceinline__ void hg8m_body(const GgWork* __restrict__ work, int n
                     gg_mma16816(c[i][j], af[buf][i][0], af[buf][i][1], af[buf][i][2], af[buf][i][3], bf[buf][j >> 1][(j & 1) * 2],
                                 bf[buf][j >> 1][(j & 1) * 2 + 1]);
         };
-        hg8_bar_sync(1 + q % ST);   // the first stage's slot is full
-        ld(0, s0 + (q % ST) * SS, 0);
+        int slot = q % ST;
         for (int kt = 0; kt < nk; ++kt, ++q)
         {
-            const int slot = q % ST;
             const uint32_t S = s0 + slot * SS;
             ld(1, S, 1);
             mma(0);
             if (q + ST < qtotal) hg8_bar_arrive(1 + ST + slot);   // the slot is free (only when a producer waits for it)
-            if (kt + 1 < nk)
+            if (++slot == ST) slot = 0;
+            if (q + 1 < qtotal)
             {
-                hg8_bar_sync(1 + (q + 1) % ST);
-                ld(0, s0 + ((q + 1) % ST) * SS, 0);
+                hg8_bar_sync(1 + slot);
+                ld(0, s0 + slot * SS, 0);
             }
             mma(1);
         }
+        // epilogue as float4 stores: for n-tile pair (2p, 2p + 1) an even lane takes its partner's pair of tile 2p, an
+        // odd lane its partner's pair of tile 2p + 1 (one xor shuffle), so lane q4 holds columns 16p + 8 (q4 & 1) +
+        // 4 (q4 >> 1) .. + 3 — half the store instructions (and L1 wavefronts) of float2 stores, the same values
         float* yw = y + (size_t) wk.row0 * N;
+        const bool odd = q4 & 1;
 #pragma unroll
         for (int i = 0; i < 4; ++i)
 #pragma unroll
-            for (int j = 0; j < 8; ++j)
-            {
-                const int r = wm + i * 16 + gid, cn = n0 + wn + j * 8 + 2 * q4;
-                if (r < wk.rows) *(float2*) (yw + (size_t) r * N + cn) = make_float2(c[i][j][0], c[i][j][1]);
-                if (r + 8 < wk.rows) *(float2*) (yw + (size_t) (r + 8) * N + cn) = make_float2(c[i][j][2], c[i][j][3]);
-            }
+            for (int pp = 0; pp < 4; ++pp)
+#pragma unroll
+                for (int hh = 0; hh < 2; ++hh)
+                {
+                    const float* A = &c[i][2 * pp][2 * hh];
+                    const float* Bv = &c[i][2 * pp + 1][2 * hh];
+                    const float s0v = odd ? A[0] : Bv[0], s1v = odd ? A[1] : Bv[1];
+                    const float r0v = __shfl_xor_sync(0xffffffffu, s0v, 1), r1v = __shfl_xor_sync(0xffffffffu, s1v, 1);
+                    const float4 v = odd ? make_float4(r0v, r1v, Bv[0], Bv[1]) : make_float4(A[0], A[1], r0v, r1v);
+                    const int r = wm + i * 16 + gid + 8 * hh, cn = n0 + wn + 16 * pp + 8 * (q4 & 1) + 4 * (q4 >> 1);
+                    if (r < wk.rows) *(float4*) (yw + (size_t) r * N + cn) = v;
+                }
     }
 }
 #define GG_MOE_HG8(NAME, T)                                                                                                      \
