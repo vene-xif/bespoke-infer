@@ -2138,3 +2138,19 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
   STRATA_SPEC_COUPLED / _GUMBEL = drafts sampled with the target's own draw, opt-in). Owner: try several presets and
   build an auto-calibration — planned as counterfactual replay (log max-length windows once per style and depth,
   replay all stop policies offline, validate the best in-run with an N-arm A/B). After the 256k OOM fix.
+
+## Prefill at depth L-211 + MoE trace + expert GEMM plan · 2026-11-19
+- Done: L-211 committed (16k passes at depth, records-only KV staging, both staging copies in the reserve; 256k
+  2,379 tok/s mean of 3 vs Strata 2,249). Plan [docs/plans/expert-gemm.md](plans/expert-gemm.md), WORKPLAN item 1.
+- Measured: `sim/moetrace.sh mt32` (gpu-forward deep32k under nsys, sqlite in sim/kprof/mt32.sqlite): per layer and
+  16k tokens the MoE takes ~57 ms, 41 ms of it expert GEMM, ~5-7 ms GPU idle (1.2-1.4 ms after the router; 2-4 ms of
+  staged-copy waits in later chunks); only 0.12 GB of expert copies per layer inside the MoE window (the rest is
+  prefetched during the mixers). Strata `STRATA_PF_FUSED=1` vs default (`sim/sfused.sh`, interleaved ×2): pf8k
+  2,190 / 2,176 vs 1,941 / 2,107, pf32k 2,664 / 2,625 vs 2,633 / 2,590. Served pf32k traces (depth.sh NSYS=node
+  CAPTURE=pf32k, tags bnow-nsys / sfu-nsys): kernels ours 10.28 s vs Strata (fused) 10.37 s; experts 3.85 vs 3.98 s;
+  combine 0.52 vs 0.23 s; attention attn_q8b 950 vs prompt_attn_i8v3 938 ms.
+- Learned: the 16k-pass gain was small because the MoE was never PCIe-bound. The expert GEMM runs at ~40 % of the
+  unlocked f16 peak: the main prefill lever left. The gpu-forward trace's attn_tile_cq (1.54 s) is the f16 path that
+  gpu-forward takes when the context fits the resident KV — the served engine runs attn_q8b (parity).
+- State left behind: nothing running. Files on VENE: sim/moetrace.sh, sim/sfused.sh, sim/kprof/mt32.sqlite (large).
+- Next: expert-gemm.md step 0 (ncu baseline of gemm3), then step 1 (hg8m).

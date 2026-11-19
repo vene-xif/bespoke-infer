@@ -1,6 +1,6 @@
 # Bespoke workplan
 
-Updated 2026-11-18. The full previous version (every old phase, its numbers and done items) is archived at
+Updated 2026-11-19. The full previous version (every old phase, its numbers and done items) is archived at
 `docs/archive/WORKPLAN-2026-11-18.md`; older ones sit beside it. Measurements and decisions live in the engine LOG
 (`bespoke-infer/cores/vene-flashnext-cuda/engine/LOG.md`, "L-nnn"), progress in `docs/WORKLOG.md`.
 
@@ -25,8 +25,8 @@ Gate g11 (2026-11-18, `sim/gate.sh`, head-to-head, interleaved, seeds 11 / 22 ×
 |---|---|---|---|
 | Prefill 8k | 2,012 tok/s | 2,327 | **+16 %** (ahead) |
 | Prefill 32k | 2,561 | 2,529 | −1.3 % |
-| Prefill 128k | 2,437 | 2,456 | +0.8 % (ahead) |
-| Prefill 256k | 2,249 | 2,164 | −3.8 % (the out-of-memory in 2 of 6 runs is fixed, L-210) |
+| Prefill 128k | 2,437 | 2,456 | +0.8 % (ahead); after L-211 ~2,570 (3 runs) |
+| Prefill 256k | 2,249 | 2,164 | −3.8 %; after L-211 2,379 (3 runs, +6 %) |
 | Decode 8k, sampled | 10.96 ms/token | 10.98 | parity |
 | Decode 32k, sampled | 10.75 | 11.43 | +6 % |
 | Decode 128k, sampled | 11.34 | 12.48 | +10 % |
@@ -38,7 +38,9 @@ What we know about the remaining gaps:
   window: in sampled mode we draft more (2.2 drafts per round) and accept less (63 %). The gap grows with depth — not
   yet broken down at 128k / 256k. Greedy texts differ between the engines (both drafters accept the same on identical
   text, L-179).
-- **Prefill:** at parity from 32k to 128k, ahead at 8k. At 256k behind, cause not yet measured (plan below).
+- **Prefill:** ahead at 8k, parity at 32k, ~+6 % at 128k / 256k after L-211. Kernel time at pf32k is level with
+  Strata's (10.28 vs 10.37 s). The MoE is compute-bound (L-211): its expert GEMM runs at ~40 % of the unlocked
+  tensor-core peak — the largest lever left at every depth. Attention is at parity (950 vs 938 ms at pf32k).
 
 ## 3. Rules (details in HANDOFF §3)
 
@@ -55,7 +57,20 @@ What we know about the remaining gaps:
 
 ## 4. Next up (in order)
 
-1. **Decode: draft policy** — the biggest gap (+6 % at 32k, +10 % at 128k). Levers and both engines' code:
+1. **Prefill MoE: expert GEMM on the unlocked tensor cores** — [plan](plans/expert-gemm.md). Ours 3.85 s of
+   expert GEMMs per pf32k at ~55 TF (40 % of the 142 TF peak); Strata 3.80 (int8 MMQ, gains nothing from the unlock).
+   Steps: (0) ncu baseline, (1) hg8m — hg7's 4-stage mainloop with warp-specialized weight decode (Strata's
+   `native_ws_kernel` structure, sized for sm_86), (2) SwiGLU in the gate/up epilogue, (3) fewer chunks per layer →
+   cheaper combine (0.52 vs 0.23 s), (4) MoE idle: routing grouped on the device, staged-expert copies queued up
+   front. All byte-identical. Expected ~12-15 % off prefill at every depth.
+
+2. **Prefill at 256k** — [plan](plans/ple-prefill-depth.md). g11: 256k −3.8 % (32k-128k at parity); PLE reads are
+   hidden. Five improvements, in order: (1) 16k+ passes at depth [done, L-211: +8 %], (2) drop the unused f16 staging
+   copy [done, L-211], (3) don't re-stage KV cells already in VRAM, (4) measure, then stage only selected blocks,
+   (5) per-kernel traces of what makes the mixers grow with depth. Goal: 256k ≥ +10 % over Strata. Why 16k passes
+   gained 8 % rather than the estimated 20 %: the MoE was never PCIe-bound (L-211); see item 1.
+
+3. **Decode: draft policy** — the biggest gap (+6 % at 32k, +10 % at 128k). Levers and both engines' code:
    [draft-policy.md](plans/draft-policy.md); method: [draft-policy-calibration.md](plans/draft-policy-calibration.md).
    - Engine work first: exactness tests for every acceptance rule, the calibration log, max-length mode, an N-arm
      in-run A/B, the new levers (draft temperature, list size, full-softmax confidence, per-position thresholds,
@@ -65,21 +80,16 @@ What we know about the remaining gaps:
    - Done when: the pre-registered rule adopts a winner (or none beats the default), and sampled ms/token at 8k-256k
      is ≤ Strata's or the remaining difference is explained.
 
-2. **Prefill at 256k** — [plan](plans/ple-prefill-depth.md). g11: 256k −3.8 % (32k-128k at parity); PLE reads are
-   hidden. Five improvements, in order: (1) 16k+ passes at depth [done, L-211: +8 %], (2) drop the unused f16 staging
-   copy [done, L-211], (3) don't re-stage KV cells already in VRAM, (4) measure, then stage only selected blocks,
-   (5) per-kernel traces of what makes the mixers grow with depth. Goal: 256k ≥ +10 % over Strata.
-
-3. **Prefill leftovers** (32k is now −1.3 %):
+4. **Prefill leftovers** (32k is now −1.3 %):
    - GDN prep kernel (~50 ms per pf32k): 22 % occupancy, three of eight warps run the serial triangular solve.
    - The MoE's remaining f32 → f16 conversions (15-30 ms each).
    - The first pass's wait on n-gram reads (~0.5 s; drive-bound, L-197 — only overlap can help).
 
-4. **HC4 — packed HC weights for decode** ([plan](plans/hc/hc4-decode-hc-pack.md)). Measurement only, from step 2's
+5. **HC4 — packed HC weights for decode** ([plan](plans/hc/hc4-decode-hc-pack.md)). Measurement only, from step 3's
    decode traces: build the pf3z decode only if the decode HC kernels turn out DRAM-bound (L-115 found them
    latency-bound).
 
-5. **Final parity gate.** Interleaved served A/B vs Strata — sampled and greedy, seeds 11 / 22, 8k / 32k / 128k /
+6. **Final parity gate.** Interleaved served A/B vs Strata — sampled and greedy, seeds 11 / 22, 8k / 32k / 128k /
    256k, ≥ 2 reps;
    KL on every adopted non-identical change. Parity = ours ≤ Strata on every point. Then the +10 % work and depth.
 
@@ -94,7 +104,6 @@ Decode per-window cost (L-202 found windows level at equal width, so these are s
 - Bug: CUDA OOM on the request after a decode when the CPU-tier cap is above 2.
 
 Prefill structure:
-- Routing on the device: the MoE reads the routing back to the host at every layer (~115 ms per pf32k in round trips).
 - A persistent expert ring across passes (pass start costs ~130 ms: drain, trim, query, allocate).
 - MTP parking: lend the MTP layer's expert VRAM to the prefill pool during long prefills (Strata's "prompt room").
 
@@ -106,6 +115,7 @@ Long context:
 
 | Item | Result | LOG |
 |---|---|---|
+| Attention vs Strata at pf32k | parity (950 vs 938 ms); the gpu-forward 1.54 s was the f16 path | expert-gemm.md |
 | Prefill at depth: 16k passes, records-only staging | 256k +8 % (2,379 vs Strata 2,249), 128k ~+6 % | L-211 |
 | 256k prefill out-of-memory | one score scratch per pass + allocation retry; 3 of 3 runs pass | L-210 |
 | Gate g11 with 128k / 256k | standing table above | L-209 |
