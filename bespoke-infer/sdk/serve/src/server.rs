@@ -310,6 +310,7 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
             sfx.append(&job.prompt);
         }
         let mut dt = DecTiming::default();
+        dt.req = (job.prompt.len(), job.params.ab_arm.map(|a| a as i32).unwrap_or(-1), job.params.seed);
         let (mut send_s, mut pre_loop_s, mut loop_s) = (0f64, 0f64, 0f64);
         let ab_period: Option<usize> = std::env::var("BESPOKE_AB").ok().and_then(|v| v.parse().ok()).filter(|&p: &usize| p >= 1);
         let t_cycle: Vec<usize> = std::env::var("BESPOKE_SPEC_T_CYCLE")
@@ -1238,6 +1239,8 @@ struct DecTiming {
     /// every window in order: (rows, draft s, verify s, total s, kept) for BESPOKE_DEC_TIMING_DUMP
     seq: Vec<(usize, f64, f64, f64, usize)>,
     cur_d: f64,
+    /// the request's prompt length, arm and seed: the dump line's key
+    req: (usize, i32, u64),
 }
 
 impl DecTiming {
@@ -1306,12 +1309,13 @@ impl Drop for DecTiming {
             med += &format!(" T{t}: window {:.2}, verify {:.2};", w[w.len() / 2] * 1e3, vf[vf.len() / 2] * 1e3);
         }
         eprintln!("[decode timing] per window width, medians (ms):{med}");
-        // BESPOKE_DEC_TIMING_DUMP=path: every window (rows, draft, verify, total ms, kept), one request per line, appended
+        // BESPOKE_DEC_TIMING_DUMP=path: one request per line, appended: {"plen", "arm" (-1: none), "seed", "w": every window
+        // as [rows, draft ms, verify ms, total ms, kept]}
         if let Ok(p) = std::env::var("BESPOKE_DEC_TIMING_DUMP") {
             use std::io::Write;
             let l: Vec<String> = self.seq.iter().map(|x| format!("[{},{:.3},{:.3},{:.3},{}]", x.0, x.1 * 1e3, x.2 * 1e3, x.3 * 1e3, x.4)).collect();
             if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
-                let _ = writeln!(f, "[{}]", l.join(","));
+                let _ = writeln!(f, "{{\"plen\": {}, \"arm\": {}, \"seed\": {}, \"w\": [{}]}}", self.req.0, self.req.1, self.req.2, l.join(","));
             }
         }
         if std::env::var("BESPOKE_AB").is_ok() {
