@@ -1,0 +1,128 @@
+"""quantkit CLI. `python -m quantkit <command> --help`."""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+
+import torch
+
+
+def _sample_ids(ck_path: str, n: int, length: int, text_file: str | None) -> torch.Tensor:
+    from transformers import AutoTokenizer
+    tok = AutoTokenizer.from_pretrained(ck_path)
+    if text_file:
+        text = open(text_file, encoding="utf-8", errors="replace").read()
+    else:
+        text = open(__file__).read() * 50
+    ids = tok(text, return_tensors="pt").input_ids[0]
+    need = n * length
+    if ids.numel() < need:
+        raise SystemExit(f"text has {ids.numel()} tokens, need {need}")
+    return ids[:need].view(n, length)
+
+
+def cmd_validate(a):
+    from .sage import Checkpoint
+    from .validate import validate_full, validate_layers
+    ck = Checkpoint(a.model)
+    ids = _sample_ids(a.model, a.n, a.length, a.text)
+    if a.mode == "layers":
+        rows = validate_layers(ck, ids, [int(x) for x in a.layers.split(",")])
+    else:
+        rows = validate_full(ck, ids, gpu_mem=a.gpu_mem, experts=a.hf_experts)
+    print(json.dumps(rows, indent=1))
+
+
+def cmd_dataset(a):
+    from .data import build
+    build(a.model, a.split, a.per_class, a.length, a.out, a.seed)
+
+
+def cmd_ref(a):
+    from .evalkl import make_reference
+    from .sage import Checkpoint
+    print(json.dumps(make_reference(Checkpoint(a.model), a.ids, a.out, a.batch), indent=1))
+
+
+def cmd_eval(a):
+    import os
+    import time
+    from . import formats
+    from .evalkl import evaluate
+    from .sage import Checkpoint
+    res = evaluate(Checkpoint(a.model), a.ids, a.ref, formats.weight_fn(a.format), a.batch)
+    res.update({"format": a.format, "bpw_experts": formats.bpw(a.format), "ids": a.ids, "ref": a.ref,
+                "finished": time.strftime("%Y-%m-%d %H:%M:%S")})
+    os.makedirs(a.out, exist_ok=True)
+    json.dump(res, open(os.path.join(a.out, "kl.json"), "w"), indent=1)
+    print(json.dumps({k: res[k] for k in ("format", "bpw_experts", "kl", "top1", "seconds", "kl_class")}, indent=1))
+
+
+def cmd_report(a):
+    import glob
+    import os
+    from .evalkl import paired_delta
+    runs = []
+    for d in sorted(glob.glob(a.runs)):
+        f = os.path.join(d, "kl.json")
+        if os.path.exists(f):
+            runs.append((os.path.basename(d), json.load(open(f))))
+    base = dict(runs).get(a.baseline) if a.baseline else None
+    hdr = f"{'run':28} {'bpw':>6} {'KL':>9} {'top1':>7}  " + " ".join(f"{c:>7}" for c in ("code", "prose", "chat", "tool"))
+    print(hdr + ("   ΔKL vs base [95% CI]  rel" if base else ""))
+    for name, r in sorted(runs, key=lambda x: (x[1].get("bpw_experts", 0), x[1]["kl"])):
+        kc = r.get("kl_class", {})
+        line = (f"{name:28} {r.get('bpw_experts', 0):6.3f} {r['kl']:9.5f} {r['top1']:7.4f}  "
+                + " ".join(f"{kc.get(c, float('nan')):7.4f}" for c in ("code", "prose", "chat", "tool")))
+        if base and name != a.baseline:
+            d = paired_delta(base["kl_seq"], r["kl_seq"])
+            line += f"   {d['delta']:+.5f} [{d['ci95'][0]:+.5f}, {d['ci95'][1]:+.5f}] {d['rel']:+.1%}"
+        print(line)
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="quantkit")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    v = sub.add_parser("validate", help="check the harness against HF transformers (plan E0.2)")
+    v.add_argument("mode", choices=["layers", "full"])
+    v.add_argument("--model", required=True)
+    v.add_argument("--n", type=int, default=2)
+    v.add_argument("--length", type=int, default=512)
+    v.add_argument("--layers", default="0,3")
+    v.add_argument("--text", default=None, help="UTF-8 text file to tokenize (default: this file, repeated)")
+    v.add_argument("--gpu-mem", default="18GiB")
+    v.add_argument("--hf-experts", default="eager", help="HF experts implementation for `full` (eager / grouped_mm)")
+    v.set_defaults(fn=cmd_validate)
+    d = sub.add_parser("dataset", help="build an eval or calibration token set (plan E0.3 / E0.5)")
+    d.add_argument("split", choices=["eval", "calib"])
+    d.add_argument("--model", required=True, help="checkpoint dir (for the tokenizer and chat template)")
+    d.add_argument("--per-class", type=int, default=16)
+    d.add_argument("--length", type=int, default=2048)
+    d.add_argument("--seed", type=int, default=1234)
+    d.add_argument("--out", required=True, help="output path without extension")
+    d.set_defaults(fn=cmd_dataset)
+    r = sub.add_parser("ref", help="cache the BF16 reference final hidden states for an id set (plan E0.3)")
+    r.add_argument("--model", required=True)
+    r.add_argument("--ids", required=True)
+    r.add_argument("--out", required=True)
+    r.add_argument("--batch", type=int, default=4)
+    r.set_defaults(fn=cmd_ref)
+    e = sub.add_parser("eval", help="KL of a fake-quantized model vs the cached reference")
+    e.add_argument("--model", required=True)
+    e.add_argument("--ids", required=True)
+    e.add_argument("--ref", required=True)
+    e.add_argument("--format", required=True, help='expert format spec, e.g. "nl4-g32+had" (see formats.py)')
+    e.add_argument("--out", required=True, help="run directory (kl.json written there)")
+    e.add_argument("--batch", type=int, default=4)
+    e.set_defaults(fn=cmd_eval)
+    rp = sub.add_parser("report", help="table of runs (kl.json) with paired bootstrap deltas vs a baseline run")
+    rp.add_argument("runs", help='glob of run directories, e.g. "/…/runs/e1-*"')
+    rp.add_argument("--baseline", default=None, help="run directory name to compare against")
+    rp.set_defaults(fn=cmd_report)
+    a = p.parse_args(argv)
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
