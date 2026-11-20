@@ -144,3 +144,17 @@ floor 0.25-0.27):
   wanting to call, spent 370 tokens on the unbounded `ws` gap (newlines). Hy4's template has no gap: `ws` is
   `[ \n]{0,2}` for Hy4, which forces the call. `tools/serve_matrix.py` (Qwen-only template checks generalized): **all
   pass** on the served Hy4 core.
+
+## H-013 · Decode misses: VRAM lending (kept), CPU pinning (kept), pre-gating prefetch (rejected) (2026-11-20)
+- Counters in `hy_plan2` (bench prints hit rate per pick, misses, CPU share). At 8k context: 4,059 residents, hit 0.725,
+  180 misses per token (≈ 520 MB). nsys: GPU work ≈ 15 ms per token (Q8_0 GEMVs 9.3, plan 1.3, rest 4-5), misses ≈ 16 ms
+  on top, serially — host DRAM (~40 GB/s, PCIe + CPU tier) is the limit; the fetch kernel already runs PCIe at ~22 GB/s
+  (grid / ILP variants: no change).
+- CPU tier pinned one participant per physical core by default (`distinct_core_cpus`): unpinned runs were bimodal
+  (119 vs 155-190 µs per expert). The owner's desktop load still adds noise: A/B runs interleaved and repeated.
+- **VRAM lending (`HY4_LEND`, default on):** the prompt path's buffers come from one 3.7 GB arena; between prompts it holds
+  31 extra cache slots per MoE layer (emptied + cleared before each prompt, refilled by admission). Residents 4,059 →
+  5,330, hit 0.741 → 0.789, decode −3.7 / −4.0 ms in interleaved pairs; KL vs Maya 0.1206 vs 0.1200 (2 chunks).
+- **Pre-gating prefetch (rejected, removed after 6252634):** layer L+1's router on layer L's FFN input; recall ~10 % at
+  60 % precision (top-4 picks), 40 % at 35 % (all 16); the prediction costs 1.1 ms/token; net 0.97×.
+- Decode now 31.0 ms/token (32.3 tok/s) with a noisy CPU, ~28-29 ms quiet.

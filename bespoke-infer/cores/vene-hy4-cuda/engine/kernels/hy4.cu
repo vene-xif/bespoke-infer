@@ -1055,12 +1055,10 @@ extern "C" __global__ void __launch_bounds__(512) hy_plan2(const int* __restrict
                                                            int n_stage, int pcie_milli, int cpu_cap, volatile unsigned* post,
                                                            float* __restrict__ rw, const float* __restrict__ lat, int n_lat,
                                                            int* __restrict__ cpu_n, int il, unsigned* __restrict__ pst,
-                                                           const int* __restrict__ pfid, const int* __restrict__ pfn,
-                                                           unsigned long long pfbase, long pfstride, int n_own,
-                                                           unsigned long long lend)
+                                                           int n_own, unsigned long long lend)
 {
-    __shared__ int se[128], su[128], sn[128], sq[128 * 8], smiss[128], spf[128];
-    __shared__ int U, M, NJ, NS, NP;
+    __shared__ int se[128], su[128], sn[128], sq[128 * 8], smiss[128];
+    __shared__ int U, M, NJ, NS;
     __shared__ float rv[512];
     __shared__ int ri[512];
     const int tid = threadIdx.x;
@@ -1090,21 +1088,13 @@ extern "C" __global__ void __launch_bounds__(512) hy_plan2(const int* __restrict
         }
         U = n;
         // stamp the resident uniques (they may not be evicted by this window's misses)
-        // misses the prefetch (hy_pf_plan, the previous layer's prediction) already brought are not misses: spf lists
-        // them (u, then the bank index in the high bits)
-        int m = 0, np = 0, pp = 0;
-        const int npf = pfn ? *pfn : 0;
+        int m = 0;
         for (int u = 0; u < n; ++u)
         {
             const int s = slot_of[su[u]];
-            if (s >= 0) { stamp[s] = window; continue; }
-            int k = 0;
-            while (k < npf && pfid[k] != su[u]) ++k;
-            if (k < npf) { spf[np++] = u | (k << 16); pp += sn[u]; }
+            if (s >= 0) stamp[s] = window;
             else smiss[m++] = u;
         }
-        NP = np;
-        pst[5] += pp;
         // stats: picks, uniques, missed uniques, missed picks, CPU uniques
         int mp = 0;
         for (int k = 0; k < m; ++k) mp += sn[smiss[k]];
@@ -1153,10 +1143,9 @@ extern "C" __global__ void __launch_bounds__(512) hy_plan2(const int* __restrict
         __syncthreads();
         if (tid == 0) post[0] = window * 64u + (unsigned) il;
     }
-    for (int k = 0; k < M + NP; ++k)
+    for (int k = 0; k < M; ++k)
     {
-        const bool pre = k >= M;
-        const int u = pre ? (spf[k - M] & 0xffff) : smiss[k], e = su[u];
+        const int u = smiss[k], e = su[u];
         // the lowest-score slot not used by this window (parallel argmin; ties: lower slot)
         float bv = HY_INF;
         int bi = 0x7fffffff;
@@ -1185,7 +1174,7 @@ extern "C" __global__ void __launch_bounds__(512) hy_plan2(const int* __restrict
         if (tid == 0)
         {
             const int s = ri[0];
-            const unsigned long long src = pre ? pfbase + (unsigned long long) (spf[k - M] >> 16) * pfstride : host + (unsigned long long) e * blob;
+            const unsigned long long src = host + (unsigned long long) e * blob;
             unsigned long long dst = 0;
             if (s < n_res && rv[0] < score[e])
             {
@@ -1196,7 +1185,7 @@ extern "C" __global__ void __launch_bounds__(512) hy_plan2(const int* __restrict
                 stamp[s] = window;
                 dst = hy_slot_addr(s, n_own, vram, lend, blob);
             }
-            else if (!pre && NS < n_stage)
+            else if (NS < n_stage)
                 dst = stage + (unsigned long long) (NS++) * blob;
             if (dst)
             {
@@ -1228,53 +1217,12 @@ extern "C" __global__ void __launch_bounds__(256) hy_fetch(const unsigned long l
     const uint4* src = (const uint4*) jobs[2 * j];
     uint4* dst = (uint4*) jobs[2 * j + 1];
     const long n = blob / 16;
-    // 4 loads in flight per thread (zero-copy reads over PCIe are latency-bound)
-    const long step = (long) gridDim.x * blockDim.x;
-    long i = (long) blockIdx.x * blockDim.x + threadIdx.x;
-    for (; i + 3 * step < n; i += 4 * step)
-    {
-        uint4 v[4];
-#pragma unroll
-        for (int k = 0; k < 4; ++k)
-            asm volatile("ld.global.nc.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(v[k].x), "=r"(v[k].y), "=r"(v[k].z), "=r"(v[k].w) : "l"(src + i + k * step));
-#pragma unroll
-        for (int k = 0; k < 4; ++k) dst[i + k * step] = v[k];
-    }
-    for (; i < n; i += step)
+    for (long i = (long) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (long) gridDim.x * blockDim.x)
     {
         uint4 v;
         asm volatile("ld.global.nc.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(src + i));
         dst[i] = v;
     }
-}
-
-// Pre-gating prefetch (decode windows): the next layer's router run on this layer's FFN input predicts its picks; the
-// predicted experts not resident there are copied (hy_fetch on the side stream) into a bank of P slots while this layer
-// finishes and the next one's attention runs. Rank-major over the rows (every row's first pick before any second), at
-// most P. One thread.
-extern "C" __global__ void hy_pf_plan(const int* __restrict__ pids, int nrows, int nu, int rank, const int* __restrict__ slot_of,
-                                      unsigned long long host, long blob, unsigned long long bank, long stride, int P,
-                                      int* __restrict__ pf_ids, int* __restrict__ pf_n, unsigned long long* __restrict__ jobs,
-                                      int* __restrict__ njobs, unsigned* __restrict__ pst)
-{
-    if (threadIdx.x != 0 || blockIdx.x != 0) return;
-    int n = 0;
-    for (int r = 0; r < min(nu, rank) && n < P; ++r)
-        for (int row = 0; row < nrows && n < P; ++row)
-        {
-            const int e = pids[row * nu + r];
-            if (slot_of[e] >= 0) continue;
-            int k = 0;
-            while (k < n && pf_ids[k] != e) ++k;
-            if (k < n) continue;
-            pf_ids[n] = e;
-            jobs[2 * n] = host + (unsigned long long) e * blob;
-            jobs[2 * n + 1] = bank + (unsigned long long) n * stride;
-            ++n;
-        }
-    *pf_n = n;
-    *njobs = n;
-    pst[6] += n;
 }
 
 // the window counter the adaptive cache stamps slots with (one increment per window, inside the graph)

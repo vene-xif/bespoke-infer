@@ -2365,3 +2365,8 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
   named, with and without thinking); serve matrix all pass on VENE port 8095.
 - State: Hy4 shell running on VENE (port 8095); stop it before benchmarks.
 - Next: Maya baseline (P0.2), depth measurements 128k/256k, decode toward 50 tok/s (cache lending, DFly2).
+
+## 2026-11-20 — Hy4: decode misses (H-013) (Claude)
+- Done: plan counters; CPU tier pinned per physical core; VRAM lending of the prompt arena (hit 0.741 → 0.789, −3.8 ms);
+  pre-gating prefetch tried and rejected; fetch kernel shown PCIe-bound. Kernel KB: 3 records, 1 hardware fact, 2 dead ends.
+- Next: cut GPU work per token (plan2 1.3 ms, glue kernels), more VRAM (embedding to host, reserve), then DFly2.
