@@ -1106,42 +1106,18 @@ template <int T, int L, int MQ, int KK> __device__ __forceinline__ void gq_moe_g
         {
             const int sb = sl + it * L;
             if (KK == 0 && sb >= K / 32) break;
-            if constexpr (T == GT_IQ2_S)
+            int wg[8], wu[8];
+            float g0, g1, u0, u1;
+            wunit32m<T>(grow, sb, wg, g0, g1, tab);
+            wunit32m<T>(urow, sb, wu, u0, u1, tab);
+#pragma unroll
+            for (int j = 0; j < MQ; ++j)
             {
-                // IQ2_S: gate and up decoded back to back (more 8-byte codebook loads in flight; reusing one weight array
-                // was 9 % slower here, ncu clock-locked, cuda L-232); the other types reuse it (fewer registers)
-                int wg[8], wu[8];
-                float g0, g1, u0, u1;
-                wunit32m<T>(grow, sb, wg, g0, g1, tab);
-                wunit32m<T>(urow, sb, wu, u0, u1, tab);
-#pragma unroll
-                for (int j = 0; j < MQ; ++j)
-                {
-                    if (j >= cnt) break;
-                    const int* xr = xq + (size_t) qs[j] * (K / 4) + 8 * sb;
-                    const float dx = xd[(size_t) qs[j] * (K / 32) + sb];
-                    dot32(wg, xr, g0, g1, dx, g[j]);
-                    dot32(wu, xr, u0, u1, dx, up[j]);
-                }
-            }
-            else
-            {
-                int w[8];
-                float s0, s1;
-                wunit32m<T>(grow, sb, w, s0, s1, tab);
-#pragma unroll
-                for (int j = 0; j < MQ; ++j)
-                {
-                    if (j >= cnt) break;
-                    dot32(w, xq + (size_t) qs[j] * (K / 4) + 8 * sb, s0, s1, xd[(size_t) qs[j] * (K / 32) + sb], g[j]);
-                }
-                wunit32m<T>(urow, sb, w, s0, s1, tab);
-#pragma unroll
-                for (int j = 0; j < MQ; ++j)
-                {
-                    if (j >= cnt) break;
-                    dot32(w, xq + (size_t) qs[j] * (K / 4) + 8 * sb, s0, s1, xd[(size_t) qs[j] * (K / 32) + sb], up[j]);
-                }
+                if (j >= cnt) break;
+                const int* xr = xq + (size_t) qs[j] * (K / 4) + 8 * sb;
+                const float dx = xd[(size_t) qs[j] * (K / 32) + sb];
+                dot32(wg, xr, g0, g1, dx, g[j]);
+                dot32(wu, xr, u0, u1, dx, up[j]);
             }
         }
 #pragma unroll
@@ -1158,21 +1134,20 @@ template <int T, int L, int MQ, int KK> __device__ __forceinline__ void gq_moe_g
                                                        const int* __restrict__ rec_u, int phase)
 {
     __shared__ unsigned long long tab[GqTab<T>::words];
-    if (phase >= 16)
-    {
-        if constexpr (GqTab<T>::words > 1) { gq_tab_load<T>(tab); __syncthreads(); }
-        for (int u_ = blockIdx.y; u_ < (phase >> 4); u_ += gridDim.y)
-            gq_moe_gu_body_u<T, L, MQ, KK>(xq, xd, uq, un, addr, nr, gate_bytes, row_bytes, K, N, hbuf, rec_u, 1, u_, tab);
-    }
-    else
+    const bool multi = phase >= 16;
+    if (!multi)
     {
         const int u = blockIdx.y;
         const int cnt = un[u];
         if (cnt == 0 || rec_u[u] == -2) return;
         if (phase != 2 && ((rec_u[u] >= 0) != (phase == 1))) return;
-        if constexpr (GqTab<T>::words > 1) { gq_tab_load<T>(tab); __syncthreads(); }
-        gq_moe_gu_body_u<T, L, MQ, KK>(xq, xd, uq, un, addr, nr, gate_bytes, row_bytes, K, N, hbuf, rec_u, phase, u, tab);
     }
+    if constexpr (GqTab<T>::words > 1) { gq_tab_load<T>(tab); __syncthreads(); }
+    const int u_end = multi ? (phase >> 4) : (blockIdx.y + 1);
+    const int u_step = multi ? gridDim.y : 1;
+    const int ph = multi ? 1 : phase;
+    for (int u_ = blockIdx.y; u_ < u_end; u_ += u_step)
+        gq_moe_gu_body_u<T, L, MQ, KK>(xq, xd, uq, un, addr, nr, gate_bytes, row_bytes, K, N, hbuf, rec_u, ph, u_, tab);
 }
 template <int T, int MQ> __device__ void gq_moe_gu_t(const int* __restrict__ xq, const float* __restrict__ xd, const int* __restrict__ uq,
                                              const int* __restrict__ un, const unsigned long long* __restrict__ addr, int nr,
@@ -1232,21 +1207,20 @@ template <int T, int L, int MQ, int KK> __device__ __forceinline__ void gq_moe_d
                                                        const int* __restrict__ rec_u, int phase)
 {
     __shared__ unsigned long long tab[GqTab<T>::words];
-    if (phase >= 16)
-    {
-        if constexpr (GqTab<T>::words > 1) { gq_tab_load<T>(tab); __syncthreads(); }
-        for (int u_ = blockIdx.y; u_ < (phase >> 4); u_ += gridDim.y)
-            gq_moe_dn_body_u<T, L, MQ, KK>(hq, hd, uq, un, addr, down_off, row_bytes, K, N, yd, rec_u, 1, u_, tab);
-    }
-    else
+    const bool multi = phase >= 16;
+    if (!multi)
     {
         const int u = blockIdx.y;
         const int cnt = un[u];
         if (cnt == 0 || addr[u] == 0) return;
         if (phase != 2 && ((rec_u[u] >= 0) != (phase == 1))) return;
-        if constexpr (GqTab<T>::words > 1) { gq_tab_load<T>(tab); __syncthreads(); }
-        gq_moe_dn_body_u<T, L, MQ, KK>(hq, hd, uq, un, addr, down_off, row_bytes, K, N, yd, rec_u, phase, u, tab);
     }
+    if constexpr (GqTab<T>::words > 1) { gq_tab_load<T>(tab); __syncthreads(); }
+    const int u_end = multi ? (phase >> 4) : (blockIdx.y + 1);
+    const int u_step = multi ? gridDim.y : 1;
+    const int ph = multi ? 1 : phase;
+    for (int u_ = blockIdx.y; u_ < u_end; u_ += u_step)
+        gq_moe_dn_body_u<T, L, MQ, KK>(hq, hd, uq, un, addr, down_off, row_bytes, K, N, yd, rec_u, ph, u_, tab);
 }
 template <int T, int MQ> __device__ void gq_moe_dn_t(const int* __restrict__ hq, const float* __restrict__ hd, const int* __restrict__ uq,
                                              const int* __restrict__ un, const unsigned long long* __restrict__ addr,
@@ -1288,42 +1262,18 @@ template <int T, int MQ, bool G = false> __device__ __forceinline__ void gq_moe_
     for (int it = 0; it < NI; ++it)
     {
         const int sb = sl + it * L;
-        if constexpr (T == GT_IQ2_S)
+        int wg[8], wu[8];
+        float g0, g1, u0, u1;
+        wunit32m<T, G>(grow, sb, wg, g0, g1, tab);
+        wunit32m<T, G>(urow, sb, wu, u0, u1, tab);
+#pragma unroll
+        for (int j = 0; j < MQ; ++j)
         {
-            // IQ2_S: gate and up decoded back to back (more 8-byte codebook loads in flight; reusing one weight array
-            // was 9 % slower here, ncu clock-locked, cuda L-232); the other types reuse it (fewer registers)
-            int wg[8], wu[8];
-            float g0, g1, u0, u1;
-            wunit32m<T, G>(grow, sb, wg, g0, g1, tab);
-            wunit32m<T, G>(urow, sb, wu, u0, u1, tab);
-#pragma unroll
-            for (int j = 0; j < MQ; ++j)
-            {
-                if (j >= cnt) break;
-                const int* xr = xq + (size_t) qs[j] * (KK / 4) + 8 * sb;
-                const float dx = xd[(size_t) qs[j] * (KK / 32) + sb];
-                dot32(wg, xr, g0, g1, dx, gs[j]);
-                dot32(wu, xr, u0, u1, dx, us[j]);
-            }
-        }
-        else
-        {
-            int w[8];
-            float s0, s1;
-            wunit32m<T, G>(grow, sb, w, s0, s1, tab);
-#pragma unroll
-            for (int j = 0; j < MQ; ++j)
-            {
-                if (j >= cnt) break;
-                dot32(w, xq + (size_t) qs[j] * (KK / 4) + 8 * sb, s0, s1, xd[(size_t) qs[j] * (KK / 32) + sb], gs[j]);
-            }
-            wunit32m<T, G>(urow, sb, w, s0, s1, tab);
-#pragma unroll
-            for (int j = 0; j < MQ; ++j)
-            {
-                if (j >= cnt) break;
-                dot32(w, xq + (size_t) qs[j] * (KK / 4) + 8 * sb, s0, s1, xd[(size_t) qs[j] * (KK / 32) + sb], us[j]);
-            }
+            if (j >= cnt) break;
+            const int* xr = xq + (size_t) qs[j] * (KK / 4) + 8 * sb;
+            const float dx = xd[(size_t) qs[j] * (KK / 32) + sb];
+            dot32(wg, xr, g0, g1, dx, gs[j]);
+            dot32(wu, xr, u0, u1, dx, us[j]);
         }
     }
 #pragma unroll
@@ -1358,23 +1308,22 @@ template <int T, int MQ, bool G = false> __device__ __forceinline__ void gq_moe_
 {
     __shared__ unsigned long long tab[GqTab<T>::words];
     __shared__ float sh[MQ][32];
-    if (phase >= 16)
-    {
-        if constexpr (!G && GqTab<T>::words > 1) { gq_tab_load<T>(tab); __syncthreads(); }
-        for (int u_ = blockIdx.y; u_ < (phase >> 4); u_ += gridDim.y)
-        {
-            gq_moe_guq_body_u<T, MQ, G>(xq, xd, uq, un, addr, nr, gate_bytes, row_bytes, K, N, hq, hd, rec_u, 1, u_, tab, sh);
-            __syncthreads();
-        }
-    }
-    else
+    const bool multi = phase >= 16;
+    if (!multi)
     {
         const int u = blockIdx.y;
         const int cnt = un[u];
         if (cnt == 0 || rec_u[u] == -2) return;
         if (phase != 2 && ((rec_u[u] >= 0) != (phase == 1))) return;
-        if constexpr (!G && GqTab<T>::words > 1) { gq_tab_load<T>(tab); __syncthreads(); }
-        gq_moe_guq_body_u<T, MQ, G>(xq, xd, uq, un, addr, nr, gate_bytes, row_bytes, K, N, hq, hd, rec_u, phase, u, tab, sh);
+    }
+    if constexpr (!G && GqTab<T>::words > 1) { gq_tab_load<T>(tab); __syncthreads(); }
+    const int u_end = multi ? (phase >> 4) : (blockIdx.y + 1);
+    const int u_step = multi ? gridDim.y : 1;
+    const int ph = multi ? 1 : phase;
+    for (int u_ = blockIdx.y; u_ < u_end; u_ += u_step)
+    {
+        gq_moe_guq_body_u<T, MQ, G>(xq, xd, uq, un, addr, nr, gate_bytes, row_bytes, K, N, hq, hd, rec_u, ph, u_, tab, sh);
+        if (multi) __syncthreads();
     }
 }
 #define GQ_GUQ_KERNEL(NAME, T, MQ)                                                                                                  \
