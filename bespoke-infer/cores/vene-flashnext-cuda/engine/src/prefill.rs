@@ -235,10 +235,10 @@ impl PrefillKernels {
             qsa_blocks: f("qsa_blocks")?,
             qsa_score: f("qsa_score_rows")?,
             qsa_score_tc: f("qsa_score_tc")?,
-            qsa_select: if std::env::var("BESPOKE_QSA_SEL").as_deref() == Ok("1") {
-                f("qsa_select_rows")?
-            } else {
-                ctx.load_module(Ptx::from_binary(crate::cubins::FLASHNEXT.to_vec()))?.load_function("qsa_select_rows2")?
+            qsa_select: match std::env::var("BESPOKE_QSA_SEL").as_deref() {
+                Ok("1") => f("qsa_select_rows")?,
+                Ok("2") => ctx.load_module(Ptx::from_binary(crate::cubins::FLASHNEXT.to_vec()))?.load_function("qsa_select_rows2")?,
+                _ => ctx.load_module(Ptx::from_binary(crate::cubins::FLASHNEXT.to_vec()))?.load_function("qsa_select_rows3")?,
             },
             route: f("route_rows")?,
             route_w: f("route_rows_w")?,

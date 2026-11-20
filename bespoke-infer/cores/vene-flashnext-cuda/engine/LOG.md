@@ -3492,3 +3492,17 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
   at 23,601 MiB peak but evicted ~1,400 base residents — 5,071 vs 6,831 — slowing `dec256k` to 14.03 ms/t; reverted.)
 - Gate (`POINTS=8k,256k SEEDS=11 MODE=greedy sim/dabl.sh oomfix3`): cold `16384 -> 262144` completed cleanly
   (`pf256k` 2,771 tok/s, peak 24,049 MiB, 6,831 residents + 398 elastic slots, 1,604 MiB free). Saved as `bin/vfc-oomfix`.
+
+## L-235 · Neon #3 CPU-tier overhaul (bisected on VENE i5-12400F, byte-identical, kept)
+- Offline `cpu_gguf_bench` (512 experts, 2/post, 6T pinned `0,2,4,6,8,10`, THP) baseline: `66.2 / 71.2 / 81.8 µs/expert`
+  (1/2/3 rows; hard DDR4-3200 floor for 2.08 MiB is ~58 µs/expert).
+- Tested and rejected from `neon/opts` draft: 16 KB `SIGNED_IQ3XXS` table + 2-row blocking (`74.2 / 81.1 / 97.0 µs`,
+  +12–19 % slower: L1d thrash vs 2 KB `G_IQ3XXS + EVEN_SIGNS`, 18–19 YMM > 16 YMM spills, extra bias ops) and the
+  separate-counter scheduler (+2.6 µs at 3 rows vs the original zero-spin single-counter pipeline).
+- Kept (100 % bit-exact, zero warnings, toggle `BESPOKE_CPU_FAST=0`): lock-free cache-line-padded `SpinPool`, zero-alloc
+  stack doorbell planner + zero-copy `x` slice in `gg_cpu.rs`, thread-local `CpuScratch` + skip unused `s`/rows (`prep`
+  −23–30 %), and 2-row L1d-resident `dot2_sb_n1` for `N = 1` inside the original pipeline (`cpu_gguf_bench`:
+  `66.2 → 64.4`, `71.1 → 70.7`, `81.8 → 81.1 µs/expert`, identical checksums).
+- `sim/dfab.sh` (`vfc-oomfix` vs `vfc-cpu3`): **BYTE-IDENTICAL** (5 files; KL vs BF16 0.151755 unchanged).
+- Served greedy A/B (`sim/dabl.sh cpu3`, `8k,128k`, s11, same text): `8k` 10.12 → 10.13 ms/t, `128k` 11.90 → 11.72 ms/t
+  (−1.5 %). Saved as `bin/vfc-cpu3`. Kept on.
