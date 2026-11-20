@@ -347,39 +347,81 @@ extern "C" __global__ void __launch_bounds__(128) gdn_rows(const float* __restri
                                     const void* __restrict__ a_log, const void* __restrict__ dt_bias,
                                     const void* __restrict__ norm_w, int pwtype, float* __restrict__ out,
                                     int nk, int nv, float eps, int T, float* __restrict__ t_decay,
-                                    float* __restrict__ t_kk, float* __restrict__ t_delta, int ab_stride, int z_stride)
+                                    float* __restrict__ t_kk, float* __restrict__ t_delta, int ab_stride, int z_stride,
+                                    const float* __restrict__ p_decay, const float* __restrict__ p_kk,
+                                    const float* __restrict__ p_delta, const int* __restrict__ p_defer_keep)
 {
     // z_stride: row stride of z (D.S.W11 G2: z rows of the merged qkv / z launch, stride 10,240); 0 = nv·dv.
     // ab_stride: row stride of a / b (D.S.W11 G2: rows of the merged in_proj_ab GEMV, stride 2·nv); 0 = nv.
     const int abs_ = ab_stride > 0 ? ab_stride : nv;
-    // t_decay != nullptr (verify without state writes, D.S.W11 G1): S is not written; each row's terms go to
-    // t_decay [T][nv], t_kk [T][nk][dk] (normalised keys), t_delta [T][nv][dv] for gdn_commit.
+    // t_decay != nullptr (verify without state writes, D.S.W11 G1): S is not written after the T verify rows; each
+    // row's terms go to t_decay [T][nv], t_kk [T][nk][dk] (normalised keys), t_delta [T][nv][dv].
+    // Neon #7 (deferred GDN commit): when p_defer_keep && *p_defer_keep > 0, apply the previous verify's kept rows
+    // from the disjoint prev bank (p_decay, p_kk, p_delta) to st[] and store the committed S once before running T.
     const int dk = 128, dv = 128;
     __shared__ float q[128], kk[128];
-    int hv = blockIdx.x, j = threadIdx.x;
-    int hk = hv / (nv / nk);
-    int kd = nk * dk;
+    __shared__ float part_q[4], part_k[4], part_o[2][4];
+    __shared__ float pkk_s[8][128];
+    __shared__ float pdec_s[8];
+    const int hv = blockIdx.x, j = threadIdx.x;
+    const int warp = j >> 5, lane = j & 31;
+    const int hk = hv / (nv / nk);
+    const int kd = nk * dk;
     float* Sh = S + (size_t) hv * dk * dv;
     float st[128];
 #pragma unroll
     for (int i = 0; i < dk; ++i) st[i] = Sh[i * dv + j];
+    const int dkeep = p_defer_keep ? *p_defer_keep : 0;
+    if (dkeep > 0)
+    {
+        float pe[8];
+        for (int pt = 0; pt < dkeep; ++pt)
+        {
+            if (j == 0) pdec_s[pt] = p_decay[(size_t) pt * nv + hv];
+            pe[pt] = p_delta[((size_t) pt * nv + hv) * dv + j];
+            pkk_s[pt][j] = p_kk[((size_t) pt * nk + hk) * dk + j];
+        }
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < dk; ++i)
+        {
+            float sv = st[i];
+            for (int pt = 0; pt < dkeep; ++pt)
+                sv = __fmaf_rn(pkk_s[pt][i], pe[pt], __fmul_rn(sv, pdec_s[pt]));
+            st[i] = sv;
+            Sh[i * dv + j] = sv;
+        }
+    }
     const float alog = ldw(a_log, pwtype, hv), dtb = ldw(dt_bias, pwtype, hv), nwj = ldw(norm_w, pwtype, j);
+    const float neg_ea = -expf(alog);
+    const float inv_sqrt_dk = rsqrtf((float) dk);
+    const int zst = z_stride > 0 ? z_stride : nv * dv;
     for (int t = 0; t < T; ++t)
     {
         const float* cv = conv + (size_t) t * ch;
-        q[j] = cv[hk * dk + j];
-        kk[j] = cv[kd + hk * dk + j];
-        __syncthreads();
+        const float qj = cv[hk * dk + j];
+        const float kj = cv[kd + hk * dk + j];
         // Every float op pinned (__fmul_rn / __fmaf_rn / __fadd_rn / __fsub_rn): under --use_fast_math the compiler may
         // otherwise contract a product into a neighbouring add differently per kernel (cuda LOG L-076 / L-114).
-        float qn = bsum(__fmul_rn(q[j], q[j])), kn = bsum(__fmul_rn(kk[j], kk[j]));
-        float qs = __fmul_rn(rsqrtf(__fadd_rn(qn, 1e-6f)), rsqrtf((float) dk)), ks = rsqrtf(__fadd_rn(kn, 1e-6f));
+        // Fused q/k 4-warp reduction (1 barrier instead of 8; bit-identical shuffle + 0+1+2+3 warp-sum order).
+        float q2 = __fmul_rn(qj, qj), k2 = __fmul_rn(kj, kj);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1)
+        {
+            q2 += __shfl_xor_sync(0xffffffff, q2, o);
+            k2 += __shfl_xor_sync(0xffffffff, k2, o);
+        }
+        if (lane == 0) { part_q[warp] = q2; part_k[warp] = k2; }
         __syncthreads();
-        q[j] = __fmul_rn(q[j], qs); kk[j] = __fmul_rn(kk[j], ks);
+        float qn = ((part_q[0] + part_q[1]) + part_q[2]) + part_q[3];
+        float kn = ((part_k[0] + part_k[1]) + part_k[2]) + part_k[3];
+        float qs = __fmul_rn(rsqrtf(__fadd_rn(qn, 1e-6f)), inv_sqrt_dk), ks = rsqrtf(__fadd_rn(kn, 1e-6f));
+        q[j] = __fmul_rn(qj, qs);
+        kk[j] = __fmul_rn(kj, ks);
         __syncthreads();
         float v = cv[2 * kd + hv * dv + j];
         float beta = sigm(b[(size_t) t * abs_ + hv]);
-        float g = __fmul_rn(-expf(alog), softplus_(__fadd_rn(a[(size_t) t * abs_ + hv], dtb)));
+        float g = __fmul_rn(neg_ea, softplus_(__fadd_rn(a[(size_t) t * abs_ + hv], dtb)));
         float decay = expf(g);
         float mem = 0.f;
 #pragma unroll
@@ -394,10 +436,15 @@ extern "C" __global__ void __launch_bounds__(128) gdn_rows(const float* __restri
         float o = 0.f;
 #pragma unroll
         for (int i = 0; i < dk; ++i) { float sv = __fmaf_rn(kk[i], delta, st[i]); st[i] = sv; o = __fmaf_rn(sv, q[i], o); }
-        float ss = bsum(__fmul_rn(o, o));
+        float o2 = __fmul_rn(o, o);
+#pragma unroll
+        for (int oo = 16; oo > 0; oo >>= 1) o2 += __shfl_xor_sync(0xffffffff, o2, oo);
+        float* po = part_o[t & 1];
+        if (lane == 0) po[warp] = o2;
+        __syncthreads();  // also fences q[]/kk[] reads before next row writes them after barrier #1
+        float ss = ((po[0] + po[1]) + po[2]) + po[3];
         float r = rsqrtf(__fadd_rn(ss / dv, eps));
-        out[(size_t) t * nv * dv + hv * dv + j] = __fmul_rn(__fmul_rn(__fmul_rn(o, r), nwj), sigm(z[(size_t) t * (z_stride > 0 ? z_stride : nv * dv) + hv * dv + j]));
-        __syncthreads();   // q / kk are rewritten by the next row
+        out[(size_t) t * nv * dv + hv * dv + j] = __fmul_rn(__fmul_rn(__fmul_rn(o, r), nwj), sigm(z[(size_t) t * zst + hv * dv + j]));
     }
     if (!t_decay)
     {
@@ -406,39 +453,44 @@ extern "C" __global__ void __launch_bounds__(128) gdn_rows(const float* __restri
     }
 }
 
-// Commit of a verify (D.S.W11 G1): every GDN layer's S and conv state advanced by the first `keep` verify rows, from
-// the terms gdn_rows / conv4_rows recorded. Per S element the same two rounded operations per row as gdn_rows
-// (st * decay, then fma(kk, delta, ·)), so the state equals what gdn_rows would have written. Grid (nv, layers), 128
-// threads; per layer l: S = (float*) sp[l], conv state = (float*) cp[l], terms at layer stride (cap rows each).
+// Commit of a verify (D.S.W11 G1 / neon #7): every GDN layer's S and/or conv state advanced by the first `keep` verify
+// rows, from the terms gdn_rows / conv4_rows recorded. mode: 0 = S + conv, 1 = conv only (S deferred into next
+// gdn_rows), 2 = S only (gdn_settle flush). Grid (nv, layers), 128 threads.
 extern "C" __global__ void __launch_bounds__(128) gdn_commit(const unsigned long long* __restrict__ sp,
                                     const unsigned long long* __restrict__ cp, const float* __restrict__ t_decay,
                                     const float* __restrict__ t_kk, const float* __restrict__ t_delta,
-                                    const float* __restrict__ t_raw, int nk, int nv, int ch, int cap, int keep)
+                                    const float* __restrict__ t_raw, int nk, int nv, int ch, int cap, int keep, int mode)
 {
     const int dk = 128, dv = 128;
     int hv = blockIdx.x, l = blockIdx.y, j = threadIdx.x;
-    int hk = hv / (nv / nk);
-    const float* dec = t_decay + (size_t) l * cap * nv;
-    const float* kk = t_kk + (size_t) l * cap * nk * dk;
-    const float* del = t_delta + (size_t) l * cap * nv * dv;
-    float* Sh = reinterpret_cast<float*>(sp[l]) + (size_t) hv * dk * dv;
-    float d[8], e[8];
-    for (int t = 0; t < keep; ++t) { d[t] = dec[(size_t) t * nv + hv]; e[t] = del[((size_t) t * nv + hv) * dv + j]; }
-    for (int i = 0; i < dk; ++i)
+    if (mode != 1)
     {
-        float s = Sh[i * dv + j];
-        for (int t = 0; t < keep; ++t) s = __fmaf_rn(kk[((size_t) t * nk + hk) * dk + i], e[t], __fmul_rn(s, d[t]));
-        Sh[i * dv + j] = s;
+        int hk = hv / (nv / nk);
+        const float* dec = t_decay + (size_t) l * cap * nv;
+        const float* kk = t_kk + (size_t) l * cap * nk * dk;
+        const float* del = t_delta + (size_t) l * cap * nv * dv;
+        float* Sh = reinterpret_cast<float*>(sp[l]) + (size_t) hv * dk * dv;
+        float d[8], e[8];
+        for (int t = 0; t < keep; ++t) { d[t] = dec[(size_t) t * nv + hv]; e[t] = del[((size_t) t * nv + hv) * dv + j]; }
+        for (int i = 0; i < dk; ++i)
+        {
+            float s = Sh[i * dv + j];
+            for (int t = 0; t < keep; ++t) s = __fmaf_rn(kk[((size_t) t * nk + hk) * dk + i], e[t], __fmul_rn(s, d[t]));
+            Sh[i * dv + j] = s;
+        }
     }
-    // Conv state: the last 3 of [s0, s1, s2, raw_0 .. raw_{keep-1}], channels strided over the layer's blocks.
-    float* cs = reinterpret_cast<float*>(cp[l]);
-    const float* raw = t_raw + (size_t) l * cap * ch;
-    for (int c = hv * 128 + j; c < ch; c += nv * 128)
+    if (mode != 2)
     {
-        float w[11];
-        w[0] = cs[c * 3]; w[1] = cs[c * 3 + 1]; w[2] = cs[c * 3 + 2];
-        for (int t = 0; t < keep; ++t) w[3 + t] = raw[(size_t) t * ch + c];
-        cs[c * 3] = w[keep]; cs[c * 3 + 1] = w[keep + 1]; cs[c * 3 + 2] = w[keep + 2];
+        // Conv state: the last 3 of [s0, s1, s2, raw_0 .. raw_{keep-1}], channels strided over the layer's blocks.
+        float* cs = reinterpret_cast<float*>(cp[l]);
+        const float* raw = t_raw + (size_t) l * cap * ch;
+        for (int c = hv * 128 + j; c < ch; c += nv * 128)
+        {
+            float w[11];
+            w[0] = cs[c * 3]; w[1] = cs[c * 3 + 1]; w[2] = cs[c * 3 + 2];
+            for (int t = 0; t < keep; ++t) w[3 + t] = raw[(size_t) t * ch + c];
+            cs[c * 3] = w[keep]; cs[c * 3 + 1] = w[keep + 1]; cs[c * 3 + 2] = w[keep + 2];
+        }
     }
 }
 

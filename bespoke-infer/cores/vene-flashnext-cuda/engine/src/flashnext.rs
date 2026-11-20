@@ -2207,8 +2207,15 @@ pub struct Engine<'a> {
     /// [8][hc·h]), the device tables of S / conv-state pointers per GDN layer, and the rows of a verify not yet
     /// committed (`gdn_settle` commits them all before anything else reads the state).
     pub(crate) g_terms: Option<[CudaSlice<f32>; 5]>,
+    /// Second (decay, kk, delta) bank for neon #7 deferred GDN S commit (disjoint from cur bank: zero race on t_kk).
+    pub(crate) g_terms_b1: Option<[CudaSlice<f32>; 3]>,
     pub(crate) g_ptrs: Option<(CudaSlice<u64>, CudaSlice<u64>)>,
-    pub(crate) gdn_pending: Option<usize>,
+    /// Un-rolled-back verify's (bank, row count).
+    pub(crate) gdn_pending: Option<(usize, usize)>,
+    /// Deferred S commit from the last spec_rollback: (bank, keep) waiting to be fused into the next verify's gdn_rows.
+    pub(crate) gdn_deferred: Option<(usize, usize)>,
+    /// Bank (0 or 1) that the next verify writes cur (decay, kk, delta) into; prev deferred bank is `gdn_bank ^ 1`.
+    pub(crate) gdn_bank: usize,
     /// Tokens of the last step_multi2 (MTP KV fill of the kept rows).
     pub(crate) spec_toks: Vec<u32>,
     /// Prefill pass boundary: the last row's hidden state and position, whose MTP KV waits for the next token.
@@ -2595,6 +2602,8 @@ impl<'a> Engine<'a> {
             }
         }
         self.gdn_pending = None;
+        self.gdn_deferred = None;
+        self.gdn_bank = 0;
         let s = self.gpu.stream.clone();
         for st in &mut self.layers {
             for buf in [&mut st.conv, &mut st.s, &mut st.raw_keys, &mut st.block_keys].into_iter().flatten() {
@@ -2740,6 +2749,8 @@ impl<'a> Engine<'a> {
     pub fn state_restore(&mut self, pos: usize) -> Result<()> {
         use cudarc::driver::DevicePtr;
         self.gdn_pending = None;
+        self.gdn_deferred = None;
+        self.gdn_bank = 0;
         let i = self.snaps.iter().position(|x| x.0 == pos).ok_or_else(|| anyhow!("no checkpoint at {pos}"))?;
         let s = self.gpu.stream.clone();
         let host = self.snaps[i].1;
@@ -2951,6 +2962,8 @@ impl<'a> Engine<'a> {
     pub fn import_checkpoint(&mut self, data: &[u8]) -> Result<usize> {
         self.flush_cache()?;
         self.gdn_pending = None;
+        self.gdn_deferred = None;
+        self.gdn_bank = 0;
         self.import_from(crate::ckpt::CkSource::Slice(data, 0), None)
     }
 
@@ -2958,6 +2971,8 @@ impl<'a> Engine<'a> {
     pub fn import_checkpoint_pinned(&mut self, blob: &crate::ckpt::PinnedBlob) -> Result<usize> {
         self.flush_cache()?;
         self.gdn_pending = None;
+        self.gdn_deferred = None;
+        self.gdn_bank = 0;
         self.import_from(crate::ckpt::CkSource::Blob(blob, 0), None)
     }
 
@@ -2966,12 +2981,16 @@ impl<'a> Engine<'a> {
     pub fn import_checkpoint_at(&mut self, data: &[u8], target: usize) -> Result<usize> {
         self.flush_cache()?;
         self.gdn_pending = None;
+        self.gdn_deferred = None;
+        self.gdn_bank = 0;
         self.import_from(crate::ckpt::CkSource::Slice(data, 0), Some(target))
     }
 
     pub fn import_checkpoint_pinned_at(&mut self, blob: &crate::ckpt::PinnedBlob, target: usize) -> Result<usize> {
         self.flush_cache()?;
         self.gdn_pending = None;
+        self.gdn_deferred = None;
+        self.gdn_bank = 0;
         self.import_from(crate::ckpt::CkSource::Blob(blob, 0), Some(target))
     }
 
@@ -3843,8 +3862,11 @@ impl<'a> Engine<'a> {
             spec_gdn_in: HashMap::new(),
             spec_ple_hs: None,
             g_terms: None,
+            g_terms_b1: None,
             g_ptrs: None,
             gdn_pending: None,
+            gdn_deferred: None,
+            gdn_bank: 0,
             spec_last: (0, 0),
             spec_toks: vec![],
             mtp_pend: None,
@@ -4831,35 +4853,46 @@ impl<'a> Engine<'a> {
         *V.get_or_init(|| std::env::var("BESPOKE_GDN_ROWS").as_deref() != Ok("0"))
     }
 
-    /// D.S.W11 G1: every GDN layer's S / conv state and the PLE history advanced by the first `keep` rows of the
-    /// pending verify (gdn_commit + ple_commit; capturable).
-    pub(crate) fn gdn_commit_launch(&mut self, keep: usize) -> Result<()> {
+    /// D.S.W11 G1 / neon #7: advance GDN S and/or conv state (and PLE history when mode != 2) by the first `keep` rows
+    /// from `bank` (0 = g_terms, 1 = g_terms_b1). mode: 0 = S + conv + PLE, 1 = conv + PLE only (S deferred), 2 = S only.
+    pub(crate) fn gdn_commit_launch_mode(&mut self, bank: usize, keep: usize, mode: i32) -> Result<()> {
         use cudarc::driver::DevicePtr;
         let c = self.cfg.clone();
         let s = self.gpu.stream.clone();
         let (sp, cp) = self.g_ptrs.as_ref().ok_or_else(|| anyhow!("gdn commit: pointer tables missing"))?;
         let g = self.g_terms.as_ref().ok_or_else(|| anyhow!("gdn commit: term buffers missing"))?;
+        let (t0, t1, t2) = if bank == 1 {
+            let b1 = self.g_terms_b1.as_ref().ok_or_else(|| anyhow!("gdn commit: bank 1 missing"))?;
+            (&b1[0], &b1[1], &b1[2])
+        } else {
+            (&g[0], &g[1], &g[2])
+        };
         let ngl = sp.len();
         let ch = 2 * c.linear_num_key_heads * c.linear_key_head_dim + c.linear_num_value_heads * c.linear_value_head_dim;
         let (nk, nv, chi, cap, kp) = (c.linear_num_key_heads as i32, c.linear_num_value_heads as i32, ch as i32, 8i32, keep as i32);
         {
             let mut b = s.launch_builder(&self.k.gdn_commit);
-            b.arg(sp).arg(cp).arg(&g[0]).arg(&g[1]).arg(&g[2]).arg(&g[3]).arg(&nk).arg(&nv).arg(&chi).arg(&cap).arg(&kp);
+            b.arg(sp).arg(cp).arg(t0).arg(t1).arg(t2).arg(&g[3]).arg(&nk).arg(&nv).arg(&chi).arg(&cap).arg(&kp).arg(&mode);
             unsafe { b.launch(LaunchConfig { grid_dim: (nv as u32, ngl as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 })? };
         }
-        let pch = (c.hc_count * c.hidden_size) as i32;
-        let rows = g[4].device_ptr(&s).0;
-        let mut b = s.launch_builder(&self.k.ple_commit);
-        b.arg(&mut self.ple_hist).arg(&rows).arg(&pch).arg(&kp);
-        unsafe { b.launch(cfg1(pch as usize, 256))? };
+        if mode != 2 {
+            let pch = (c.hc_count * c.hidden_size) as i32;
+            let rows = g[4].device_ptr(&s).0;
+            let mut b = s.launch_builder(&self.k.ple_commit);
+            b.arg(&mut self.ple_hist).arg(&rows).arg(&pch).arg(&kp);
+            unsafe { b.launch(cfg1(pch as usize, 256))? };
+        }
         Ok(())
     }
 
-    /// D.S.W11 G1: a verify not yet committed (the backend did not call accept) is committed whole before anything
-    /// else reads or replaces the recurrent state.
+    /// D.S.W11 G1 / neon #7: flush any deferred S commit and any un-rolled-back verify before anything else reads or
+    /// replaces the recurrent state.
     pub(crate) fn gdn_settle(&mut self) -> Result<()> {
-        if let Some(t) = self.gdn_pending.take() {
-            self.gdn_commit_launch(t)?;
+        if let Some((bank, keep)) = self.gdn_deferred.take() {
+            self.gdn_commit_launch_mode(bank, keep, 2)?;
+        }
+        if let Some((bank, t)) = self.gdn_pending.take() {
+            self.gdn_commit_launch_mode(bank, t, 0)?;
         }
         Ok(())
     }
@@ -4871,6 +4904,13 @@ impl<'a> Engine<'a> {
         *V.get_or_init(|| Self::gdn_rows_on() && std::env::var("BESPOKE_GDN_COMMIT").as_deref() != Ok("0"))
     }
 
+    /// Neon #7: defer GDN S commit from spec_rollback into the next verify's gdn_rows (saves ~75.5 MB/round DRAM +
+    /// 1 S-sweep kernel/round, bit-identical). BESPOKE_GDN_DEFER=0: off (commit S in spec_rollback).
+    pub(crate) fn gdn_defer_on() -> bool {
+        static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *V.get_or_init(|| Self::gdn_commit_on() && std::env::var("BESPOKE_GDN_DEFER").as_deref() != Ok("0"))
+    }
+
     /// `gdn_core` for `t` rows in two launches (conv4_rows, gdn_rows; bit-identical to `t` gdn_core calls): qkv [t][ch],
     /// z [t][nv*dv], a / bb [t][nv]; returns out [t][nv*dv].
     pub(crate) fn gdn_core_rows(&mut self, l: usize, qkv: &cudarc::driver::CudaView<f32>, z: &cudarc::driver::CudaView<f32>,
@@ -4879,7 +4919,7 @@ impl<'a> Engine<'a> {
     }
 
     /// `gdn_core_rows`; with `verify` (D.S.W11 G1) the conv state and S are not written and the rows' terms go to
-    /// `g_terms` for `gdn_commit` (same kernels, same arithmetic).
+    /// `g_terms` (or `g_terms_b1` when `gdn_bank == 1`) for `gdn_commit` / next verify's deferred S commit.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn gdn_core_rows_m(&mut self, l: usize, qkv: &cudarc::driver::CudaView<f32>, z: &cudarc::driver::CudaView<f32>,
                                   a: &cudarc::driver::CudaView<f32>, bb: &cudarc::driver::CudaView<f32>, t: usize,
@@ -4891,16 +4931,40 @@ impl<'a> Engine<'a> {
         let mut conv = tmp::<f32>(&self.gpu.stream, t * ch)?;
         let cw = dget(&self.dense, &format!("{p}.conv1d.weight"))?;
         let (chi, ti) = (ch as i32, t as i32);
-        // Term pointers of this layer (verify mode) or null.
-        let tp: [u64; 4] = if verify {
+        // Term pointers of this layer (verify mode) or null; prev bank pointers for deferred S commit (neon #7).
+        let (tp, pp, dkeep_ptr): ([u64; 4], [u64; 3], u64) = if verify {
             use cudarc::driver::DevicePtr;
             let gl = self.cfg.layer_types[..l].iter().filter(|x| *x != "full_attention").count();
             let (nk, nv, dk, dv) = (c.linear_num_key_heads, c.linear_num_value_heads, c.linear_key_head_dim, c.linear_value_head_dim);
             let g = self.g_terms.as_ref().ok_or_else(|| anyhow!("gdn verify: term buffers missing"))?;
-            let at = |i: usize, per: usize| g[i].device_ptr(&s).0 + (gl * 8 * per * 4) as u64;
-            [at(0, nv), at(1, nk * dk), at(2, nv * dv), at(3, ch)]
+            let cur_b = if Self::gdn_defer_on() { self.gdn_bank } else { 0 };
+            let bank_ptrs = |b: usize| -> Result<[u64; 3]> {
+                if b == 1 {
+                    let b1 = self.g_terms_b1.as_ref().ok_or_else(|| anyhow!("gdn verify: bank 1 missing"))?;
+                    Ok([
+                        b1[0].device_ptr(&s).0 + (gl * 8 * nv * 4) as u64,
+                        b1[1].device_ptr(&s).0 + (gl * 8 * nk * dk * 4) as u64,
+                        b1[2].device_ptr(&s).0 + (gl * 8 * nv * dv * 4) as u64,
+                    ])
+                } else {
+                    Ok([
+                        g[0].device_ptr(&s).0 + (gl * 8 * nv * 4) as u64,
+                        g[1].device_ptr(&s).0 + (gl * 8 * nk * dk * 4) as u64,
+                        g[2].device_ptr(&s).0 + (gl * 8 * nv * dv * 4) as u64,
+                    ])
+                }
+            };
+            let cur = bank_ptrs(cur_b)?;
+            let raw = g[3].device_ptr(&s).0 + (gl * 8 * ch * 4) as u64;
+            if Self::gdn_defer_on() {
+                let prev = bank_ptrs(cur_b ^ 1)?;
+                let dk_ptr = self.prm_m_dev.device_ptr(&s).0 + 6 * 4;
+                ([cur[0], cur[1], cur[2], raw], prev, dk_ptr)
+            } else {
+                ([cur[0], cur[1], cur[2], raw], [0; 3], 0)
+            }
         } else {
-            [0; 4]
+            ([0; 4], [0; 3], 0)
         };
         {
             let st = &mut self.layers[l];
@@ -4920,7 +4984,8 @@ impl<'a> Engine<'a> {
             let st = &mut self.layers[l];
             let mut b = s.launch_builder(&self.k.gdn_rows);
             b.arg(&conv).arg(&chi).arg(a).arg(bb).arg(z).arg(st.s.as_mut().unwrap()).arg(&a_log.data).arg(&dt.data).arg(&nw.data)
-                .arg(&a_log.wtype).arg(&mut out).arg(&nk).arg(&nv).arg(&eps).arg(&ti).arg(&tp[0]).arg(&tp[1]).arg(&tp[2]).arg(&abst).arg(&zst);
+                .arg(&a_log.wtype).arg(&mut out).arg(&nk).arg(&nv).arg(&eps).arg(&ti).arg(&tp[0]).arg(&tp[1]).arg(&tp[2]).arg(&abst).arg(&zst)
+                .arg(&pp[0]).arg(&pp[1]).arg(&pp[2]).arg(&dkeep_ptr);
             unsafe { b.launch(grid(c.linear_num_value_heads, 128, 0))? };
         }
         Ok(out)
