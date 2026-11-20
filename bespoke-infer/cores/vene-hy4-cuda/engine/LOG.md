@@ -79,3 +79,24 @@ Technical log, H-numbered. Plan: `docs/plans/hy4-core.md`. Kernel attempts also 
 - **KL (chunk 0, vs Maya's prompt path `maya-c4096`):** token path with the adaptive cache 0.2238 (bit-identical to the
   static cache), prompt path 0.272 (CPU tier off) / 0.222 (on); Maya's own c1024 / c16 vs c4096: 0.248 / 0.267 → at the
   floor. Prompt 2,048 tokens: **372-392 tok/s** (Maya 148).
+
+## H-008 · Prompt path to 1,448 tok/s (3,775-token prompt) (2026-11-20)
+Each step on a 3,775-token prompt (`bench --prompt-file p4k.txt --raw`), KL re-checked on chunk 0 after each (0.243-0.261,
+floor 0.25-0.27):
+- Tensor-core attention (Maya's prompt-path form): per 64-token micro-batch, latent rows → f16 K / Vᵀ (`hy_kv_f16`),
+  S = Q·Kᵀ (hg7), masked softmax with sinks (`hy_attn_softmax`, the indexer's picks as a mask below 16k keys), O = P·V
+  (hg7). Attention 3.43 s → ~0.2 s; **385 → 557 tok/s**.
+- Batched per-head k_b / v_b GEMM (`hy_bgemm`, WMMA, one launch for all heads; weights dequantized once per layer),
+  run-coalesced staging copies (one `cuMemcpyHtoDAsync` per contiguous run), async uploads through a pinned arena, f16
+  copies of the F32 router / indexer weights on hg7 (exact: BF16 in the checkpoint) → 575 tok/s (hidden behind the
+  real bottleneck below).
+- **Engram reads were the bottleneck** (`HY4_PF_TIME`): 3.3 s of 5.7 s — ~241k random 4 KiB reads at ~73k IOPS
+  (rayon's 12 threads). Deduplicated rows on 128 threads (`read_rows_many`, HY4_EG_THREADS) and modules read on a
+  background thread while the first layers run: inputs + Engram 3,280 → 80-93 ms; **1,127 tok/s**.
+- f16 copies of a layer's normed inputs made once per layer, the router's picks read back through pinned memory with
+  an event (the host builds expert items while the GPU runs the shared expert), queries written in f16 by the batched
+  GEMM (no per-micro-batch conversion), hc_part over 4 tokens per block (8 spilled: slower): **1,448 tok/s** with the
+  expert copies, 1,486 without — the ~50 GB of staging copies (2.05 s at the measured 24.4 GB/s) now hide behind ~2.5 s
+  of compute.
+- Not yet covered: prompts whose indexed layers see > 16k keys fall back to the per-token CUDA-core kernel (next:
+  gathered tensor-core attention).

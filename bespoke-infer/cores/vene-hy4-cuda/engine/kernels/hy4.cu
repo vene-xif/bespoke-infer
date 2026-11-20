@@ -1274,3 +1274,291 @@ extern "C" __global__ void hy_combine_rows(const float* __restrict__ y, const in
     }
     out[(size_t) t * n + i] = s;
 }
+
+// ------------------------------------------------------------------------------------------------ prompt attention (tensor cores)
+// The latent rows of positions k0 .. k0 + n (q8 cache rows, row p % ring; ring 0: p) as F16: K [n][576] (latent, then
+// rope part) and V^T [512][ldv] (the latent transposed; columns n .. ldv zero-filled), one block per row.
+extern "C" __global__ void hy_kv_f16(const unsigned char* __restrict__ cache, int ring, int rb, int k0, int n, __half* __restrict__ K,
+                                     __half* __restrict__ VT, int ldv)
+{
+    const int j = blockIdx.x;
+    if (j >= ldv) return;
+    if (j >= n)
+    {
+        for (int c = threadIdx.x; c < 512; c += blockDim.x) VT[(size_t) c * ldv + j] = __float2half_rn(0.f);
+        for (int c = threadIdx.x; c < 576; c += blockDim.x) K[(size_t) j * 576 + c] = __float2half_rn(0.f);
+        return;
+    }
+    const int p = k0 + j;
+    const unsigned char* rp = cache + (size_t) (ring > 0 ? p % ring : p) * rb;
+    for (int c = threadIdx.x; c < 576; c += blockDim.x)
+    {
+        __half v;
+        if (c < 512)
+        {
+            const float d = __half2float(*(const __half*) (rp + 512 + 2 * (c >> 5)));
+            v = __float2half_rn(d * (float) (signed char) rp[c]);
+            VT[(size_t) c * ldv + j] = v;
+        }
+        else
+            v = *(const __half*) (rp + 544 + 2 * (c - 512));
+        K[(size_t) j * 576 + c] = v;
+    }
+}
+// q [rows][576] f32 (rows = token h + head... any) -> f16
+// P = softmax(scale S + mask) with the head's sink: S [T H][ldS] f32 over keys k0 .. k0 + nkr; token t (position pos[t])
+// sees keys in [max(k0, pos - window + 1), pos] (window > 0), or (window 0) the keys j with mask[t][j] == 0 up to pos;
+// P f16 [T H][ldP] (zeros elsewhere, columns up to ldP). A block (256) per row.
+extern "C" __global__ void __launch_bounds__(256) hy_attn_softmax(const float* __restrict__ S, int ldS, int H, int nkr, int k0,
+                                                                  const int* __restrict__ pos, int window, const float* __restrict__ mask,
+                                                                  long ldm, float scale, const float* __restrict__ sinks,
+                                                                  __half* __restrict__ P, int ldP)
+{
+    const int row = blockIdx.x, t = row / H, h = row % H;
+    const int p = pos[t];
+    const int lo = window > 0 ? max(k0, p - window + 1) : k0;
+    const float* s = S + (size_t) row * ldS;
+    __half* pr = P + (size_t) row * ldP;
+    float mx = sinks[h];
+    for (int j = threadIdx.x; j < nkr; j += blockDim.x)
+    {
+        const int kp = k0 + j;
+        const bool ok = kp >= lo && kp <= p && (window > 0 || mask == nullptr || mask[(size_t) t * ldm + j] == 0.f);
+        if (ok) mx = fmaxf(mx, s[j] * scale);
+    }
+    __shared__ float red[32];
+    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = mx;
+    __syncthreads();
+    if (threadIdx.x < 32)
+    {
+        float v = threadIdx.x < (blockDim.x >> 5) ? red[threadIdx.x] : -HY_INF;
+        for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+        if (threadIdx.x == 0) red[0] = v;
+    }
+    __syncthreads();
+    mx = red[0];
+    __syncthreads();
+    float sum = 0.f;
+    for (int j = threadIdx.x; j < nkr; j += blockDim.x)
+    {
+        const int kp = k0 + j;
+        const bool ok = kp >= lo && kp <= p && (window > 0 || mask == nullptr || mask[(size_t) t * ldm + j] == 0.f);
+        if (ok) sum += expf(s[j] * scale - mx);
+    }
+    sum = hy_block_sum(sum) + expf(sinks[h] - mx);
+    const float inv = 1.f / sum;
+    for (int j = threadIdx.x; j < ldP; j += blockDim.x)
+    {
+        float v = 0.f;
+        if (j < nkr)
+        {
+            const int kp = k0 + j;
+            const bool ok = kp >= lo && kp <= p && (window > 0 || mask == nullptr || mask[(size_t) t * ldm + j] == 0.f);
+            if (ok) v = expf(s[j] * scale - mx) * inv;
+        }
+        pr[j] = __float2half_rn(v);
+    }
+}
+// mask[t][j] = 0 for every key position k0 + j among keys[t][0 .. nk[t]), else -inf (row ldm wide, nkr used)
+extern "C" __global__ void hy_dsa_mask(const int* __restrict__ keys, int ldk, const int* __restrict__ nk, int k0, int nkr,
+                                       float* __restrict__ mask, long ldm)
+{
+    const int t = blockIdx.x;
+    float* m = mask + (size_t) t * ldm;
+    for (int j = threadIdx.x; j < nkr; j += blockDim.x) m[j] = -HY_INF;
+    __syncthreads();
+    for (int i = threadIdx.x; i < nk[t]; i += blockDim.x)
+    {
+        const int j = keys[(size_t) t * ldk + i] - k0;
+        if (j >= 0 && j < nkr) m[j] = 0.f;
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ batched per-head GEMM
+// C[z][m][n] (f32) = sum_k A[z][m][k] B[z][n][k] for z < Z (blockIdx.z): A f16 rows lda apart (z stride sa), B f16 [n][k]
+// rows ldb apart (z stride sb), C rows ldc apart (z stride sc). WMMA 16x16x16 tiles, a 64 x 64 block tile of 4 warps
+// (32 x 32 each), k steps of 32 through shared memory. M, N any (guarded), K % 32 == 0.
+#include <mma.h>
+extern "C" __global__ void __launch_bounds__(128) hy_bgemm(const __half* __restrict__ A, long lda, long sa, const __half* __restrict__ B,
+                                                           long ldb, long sb, float* __restrict__ C, long ldc, long sc, int M, int N, int K)
+{
+    using namespace nvcuda;
+    __shared__ __align__(32) __half sA[64][40];
+    __shared__ __align__(32) __half sB[64][40];
+    __shared__ __align__(32) float sC[4][16][16];
+    const int z = blockIdx.z, m0 = blockIdx.y * 64, n0 = blockIdx.x * 64;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, wm = (warp >> 1) * 32, wn = (warp & 1) * 32;
+    const __half* a = A + (size_t) z * sa;
+    const __half* b = B + (size_t) z * sb;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2][2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+#pragma unroll
+        for (int j = 0; j < 2; ++j) wmma::fill_fragment(acc[i][j], 0.f);
+    for (int k0 = 0; k0 < K; k0 += 32)
+    {
+        // 64 rows x 32 halves each of A and B: 128 threads, 16 halves (2 x 16 B) per thread
+        for (int i = threadIdx.x; i < 64 * 4; i += blockDim.x)
+        {
+            const int r = i >> 2, c = (i & 3) * 8;
+            uint4 va = make_uint4(0, 0, 0, 0), vb = make_uint4(0, 0, 0, 0);
+            if (m0 + r < M) va = *(const uint4*) (a + (size_t) (m0 + r) * lda + k0 + c);
+            if (n0 + r < N) vb = *(const uint4*) (b + (size_t) (n0 + r) * ldb + k0 + c);
+            *(uint4*) &sA[r][c] = va;
+            *(uint4*) &sB[r][c] = vb;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < 32; kk += 16)
+        {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa[2];
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb[2];
+#pragma unroll
+            for (int i = 0; i < 2; ++i) wmma::load_matrix_sync(fa[i], &sA[wm + 16 * i][kk], 40);
+#pragma unroll
+            for (int j = 0; j < 2; ++j) wmma::load_matrix_sync(fb[j], &sB[wn + 16 * j][kk], 40);
+#pragma unroll
+            for (int i = 0; i < 2; ++i)
+#pragma unroll
+                for (int j = 0; j < 2; ++j) wmma::mma_sync(acc[i][j], fa[i], fb[j], acc[i][j]);
+        }
+        __syncthreads();
+    }
+    float* c = C + (size_t) z * sc;
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+#pragma unroll
+        for (int j = 0; j < 2; ++j)
+        {
+            const int r0 = m0 + wm + 16 * i, c0 = n0 + wn + 16 * j;
+            wmma::store_matrix_sync(&sC[warp][0][0], acc[i][j], 16, wmma::mem_row_major);
+            __syncwarp();
+            for (int e = lane; e < 256; e += 32)
+            {
+                const int rr = r0 + (e >> 4), cc = c0 + (e & 15);
+                if (rr < M && cc < N) c[(size_t) rr * ldc + cc] = sC[warp][e >> 4][e & 15];
+            }
+            __syncwarp();
+        }
+}
+
+// hc_part over 4 tokens a block (fn's slice read once for them): grid (24, ceil(T / 4))
+#define HY_HCT 4
+extern "C" __global__ void __launch_bounds__(256) hy_hc_part8(const float* __restrict__ x, int HE, int nm, int T, const float* __restrict__ fn,
+                                                              float* __restrict__ part)
+{
+    __shared__ float sh[8][HY_HCT][HY_HC_M + 1];
+    const int b = blockIdx.x, t0 = blockIdx.y * HY_HCT;
+    const int per = (HE + HY_HC_BLOCKS - 1) / HY_HC_BLOCKS, i0 = b * per, i1 = min(HE, i0 + per);
+    float acc[HY_HCT][HY_HC_M + 1];
+#pragma unroll
+    for (int t = 0; t < HY_HCT; ++t)
+#pragma unroll
+        for (int j = 0; j <= HY_HC_M; ++j) acc[t][j] = 0.0f;
+    for (int i = i0 + (int) threadIdx.x; i < i1; i += blockDim.x)
+    {
+        float f[HY_HC_M];
+#pragma unroll
+        for (int j = 0; j < HY_HC_M; ++j) f[j] = j < nm ? fn[(size_t) j * HE + i] : 0.f;
+#pragma unroll
+        for (int t = 0; t < HY_HCT; ++t)
+        {
+            if (t0 + t >= T) break;
+            const float v = x[(size_t) (t0 + t) * HE + i];
+            acc[t][HY_HC_M] = fmaf(v, v, acc[t][HY_HC_M]);
+#pragma unroll
+            for (int j = 0; j < HY_HC_M; ++j) acc[t][j] = fmaf(f[j], v, acc[t][j]);
+        }
+    }
+    const int w = threadIdx.x >> 5, l = threadIdx.x & 31;
+#pragma unroll
+    for (int t = 0; t < HY_HCT; ++t)
+#pragma unroll
+        for (int j = 0; j <= HY_HC_M; ++j)
+        {
+            const float v = hy_warp_sum(acc[t][j]);
+            if (l == 0) sh[w][t][j] = v;
+        }
+    __syncthreads();
+    for (int q = threadIdx.x; q < HY_HCT * (HY_HC_M + 1); q += blockDim.x)
+    {
+        const int t = q / (HY_HC_M + 1), j = q % (HY_HC_M + 1);
+        if (t0 + t >= T) continue;
+        float v = 0.0f;
+        for (int ww = 0; ww < (int) (blockDim.x >> 5); ++ww) v += sh[ww][t][j];
+        part[((size_t) (t0 + t) * HY_HC_BLOCKS + b) * (HY_HC_M + 1) + j] = v;
+    }
+}
+// cur (f32 rows) -> f16 copy, used after hy_hc_fin (rows of E)
+
+// hy_bgemm with f16 output (C rows ldc apart, z stride sc, in halves)
+extern "C" __global__ void __launch_bounds__(128) hy_bgemm_h(const __half* __restrict__ A, long lda, long sa, const __half* __restrict__ B,
+                                                             long ldb, long sb, __half* __restrict__ C, long ldc, long sc, int M, int N, int K)
+{
+    using namespace nvcuda;
+    __shared__ __align__(32) __half sA[64][40];
+    __shared__ __align__(32) __half sB[64][40];
+    __shared__ __align__(32) float sC[4][16][16];
+    const int z = blockIdx.z, m0 = blockIdx.y * 64, n0 = blockIdx.x * 64;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, wm = (warp >> 1) * 32, wn = (warp & 1) * 32;
+    const __half* a = A + (size_t) z * sa;
+    const __half* b = B + (size_t) z * sb;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2][2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+#pragma unroll
+        for (int j = 0; j < 2; ++j) wmma::fill_fragment(acc[i][j], 0.f);
+    for (int k0 = 0; k0 < K; k0 += 32)
+    {
+        for (int i = threadIdx.x; i < 64 * 4; i += blockDim.x)
+        {
+            const int r = i >> 2, c = (i & 3) * 8;
+            uint4 va = make_uint4(0, 0, 0, 0), vb = make_uint4(0, 0, 0, 0);
+            if (m0 + r < M) va = *(const uint4*) (a + (size_t) (m0 + r) * lda + k0 + c);
+            if (n0 + r < N) vb = *(const uint4*) (b + (size_t) (n0 + r) * ldb + k0 + c);
+            *(uint4*) &sA[r][c] = va;
+            *(uint4*) &sB[r][c] = vb;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < 32; kk += 16)
+        {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa[2];
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb[2];
+#pragma unroll
+            for (int i = 0; i < 2; ++i) wmma::load_matrix_sync(fa[i], &sA[wm + 16 * i][kk], 40);
+#pragma unroll
+            for (int j = 0; j < 2; ++j) wmma::load_matrix_sync(fb[j], &sB[wn + 16 * j][kk], 40);
+#pragma unroll
+            for (int i = 0; i < 2; ++i)
+#pragma unroll
+                for (int j = 0; j < 2; ++j) wmma::mma_sync(acc[i][j], fa[i], fb[j], acc[i][j]);
+        }
+        __syncthreads();
+    }
+    __half* c = C + (size_t) z * sc;
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+#pragma unroll
+        for (int j = 0; j < 2; ++j)
+        {
+            const int r0 = m0 + wm + 16 * i, c0 = n0 + wn + 16 * j;
+            wmma::store_matrix_sync(&sC[warp][0][0], acc[i][j], 16, wmma::mem_row_major);
+            __syncwarp();
+            for (int e = lane; e < 256; e += 32)
+            {
+                const int rr = r0 + (e >> 4), cc = c0 + (e & 15);
+                if (rr < M && cc < N) c[(size_t) rr * ldc + cc] = __float2half_rn(sC[warp][e >> 4][e & 15]);
+            }
+            __syncwarp();
+        }
+}
+// rows of n f32 values (lds apart) -> f16 rows (ldd apart, halves)
+extern "C" __global__ void hy_copy_cols_h(const float* __restrict__ src, long lds, __half* __restrict__ dst, long ldd, int n, long total)
+{
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size_t) total) return;
+    const size_t r = i / n, c = i % n;
+    dst[r * ldd + c] = __float2half_rn(src[r * lds + c]);
+}

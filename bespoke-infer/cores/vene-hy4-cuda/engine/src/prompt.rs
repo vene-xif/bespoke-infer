@@ -4,7 +4,7 @@
 //! non-resident experts are copied (DMA, a copy stream) into one half of a staging pool while the previous layer
 //! computes from the other half.
 
-use crate::dev::{Dev, A};
+use crate::dev::{Dev, Pinned, A};
 use crate::model::{Mat, Model};
 #[allow(unused_imports)]
 use anyhow::bail;
@@ -14,6 +14,8 @@ use cudarc::driver::sys;
 
 /// hg8's dynamic shared memory (Flash Next gguf.rs HG8_SMEM)
 const HG8_SMEM: u32 = 101_376;
+/// the indexed layers' keys a micro-batch may span on the tensor-core attention (past it: the per-token kernel)
+const DENSE_MAX: usize = 16384;
 
 pub struct PfBuf {
     pub c: usize,
@@ -68,6 +70,27 @@ pub struct PfBuf {
     eg_kvo: u64,
     pub stage: [u64; 2],
     pub stage_n: usize,
+    // tensor-core attention: scores, probabilities, K / V^T in f16, Q in f16, the selection mask
+    sc: u64,
+    p16: u64,
+    k16: u64,
+    vt16: u64,
+    q16: u64,
+    mask: u64,
+    dense_max: usize,
+    kb16: u64,
+    vb16: u64,
+    /// the sub-batch's absorbed queries in f16 [S][h][576] (written by the batched GEMM and the rope copy)
+    qcat16: u64,
+    /// the sub-batch's keys in f16 (all rows its micro-batches see): K [n][576], V^T [512][ld]
+
+    arena: Pinned,
+    /// the router's picks / weights read back through pinned memory (an event, not a stream sync)
+    rb: Pinned,
+    ev_router: sys::CUevent,
+    /// f16 copies of a layer's normed inputs (attention / FFN), made once per layer
+    xa16: u64,
+    xf16: u64,
     copy: sys::CUstream,
     ev_copied: Vec<sys::CUevent>,
     ev_free: [sys::CUevent; 2],
@@ -150,7 +173,7 @@ impl PfBuf {
             yd: f(c * g.n_used * g.n_lat)?,
             latout: f(c * g.n_lat)?,
             gu_r,
-            work: dev.alloc_zeroed(c * g.n_used * 16 + 64 * 1024)?,
+            work: dev.alloc_zeroed((c * g.n_used / 128 + 2 * g.n_expert + 64) * 2 * 16)?,
             gidx: f(c * g.n_used)?,
             first: f(c + 1)?,
             perm: f(c * g.n_used)?,
@@ -161,6 +184,26 @@ impl PfBuf {
             eg_kvo: f(s * (hc + 1) * e)?,
             stage: [dev.alloc(stage_n.max(1) * max_blob)?, dev.alloc(stage_n.max(1) * max_blob)?],
             stage_n,
+            sc: f((mb * hmax * (mb + g.n_swa + 32)).max(mb * 32 * DENSE_MAX))?,
+            p16: h((mb * hmax * (mb + g.n_swa + 32)).max(mb * 32 * DENSE_MAX))?,
+            k16: h(DENSE_MAX * 576)?,
+            vt16: h(512 * DENSE_MAX)?,
+            q16: h(mb * hmax * 576)?,
+            mask: f(mb * DENSE_MAX)?,
+            dense_max: DENSE_MAX,
+            kb16: h(hmax * g.kv_lora * g.nope())?,
+            qcat16: h(s * hmax * g.kv_row())?,
+
+            vb16: h(hmax * g.v_mla * g.kv_lora)?,
+            arena: Pinned::new(48 << 20)?,
+            rb: Pinned::new(c * g.n_used * 8 + 64)?,
+            ev_router: {
+                let mut ev: sys::CUevent = std::ptr::null_mut();
+                ck(unsafe { sys::cuEventCreate(&mut ev, sys::CUevent_flags::CU_EVENT_DISABLE_TIMING as u32) }, "cuEventCreate")?;
+                ev
+            },
+            xa16: h(c * e)?,
+            xf16: h(c * e)?,
             copy,
             ev_copied,
             ev_free,
@@ -188,6 +231,55 @@ fn segs_bytes(segs: &[(u64, u64, usize, usize, usize)], bn: usize) -> (Vec<u8>, 
 }
 
 impl Model {
+    /// The prompt path's f16 copies of the F32 router / indexer weights (exact: they are BF16 in the checkpoint).
+    pub(crate) fn make_w16(&mut self) -> Result<()> {
+        let g = self.g.clone();
+        for il in 0..g.n_layer {
+            let mut add: Vec<(&'static str, Mat, f32)> = vec![];
+            {
+                let l = &self.layers[il];
+                if let Some(m) = l.router { add.push(("router", m, 1.0)); }
+                if let Some(m) = l.ix_q_b { add.push(("ix_q_b", m, 1.0)); }
+                if let Some(m) = l.ix_k { add.push(("ix_k", m, 1.0)); }
+                if let Some(m) = l.ix_val { add.push(("ix_val", m, 1.0)); }
+                if let Some(m) = l.ix_gate { add.push(("ix_gate", m, 1.0)); }
+                if let Some(m) = l.ix_proj { add.push(("ix_proj", m, 1.0 / ((g.ix_dim * g.ix_heads) as f32).sqrt())); }
+            }
+            for (name, m, alpha) in add {
+                if m.ty != GgmlType::F32 {
+                    continue;
+                }
+                let w: Vec<f32> = self.dev.dtoh(m.w, m.n * m.k)?;
+                let h: Vec<u16> = w.iter().map(|&v| half::f16::from_f32(v * alpha).to_bits()).collect();
+                let p = self.dev.alloc(h.len() * 2)?;
+                self.dev.htod(p, &h)?;
+                self.layers[il].w16.insert(name, p);
+            }
+        }
+        Ok(())
+    }
+
+    /// mm_w16 with the f16 rows of x already made (x16: pre-converted rows, k wide)
+    #[allow(clippy::too_many_arguments)]
+    fn mm_w16x(&self, pf: &PfBuf, l: &crate::model::Layer, name: &str, mt: &Mat, x: u64, ldx: usize, x16: Option<u64>, m: usize, y: u64, ldy: usize, alpha: f32) -> Result<()> {
+        match (l.w16.get(name), x16) {
+            (Some(&w), Some(xh)) if std::env::var("HY4_PF_F32").is_err() => self.hg7(xh, m, mt.k, &[(w, y, mt.n, ldy, 0)]),
+            _ => self.mm_w16(pf, l, name, mt, x, ldx, m, y, ldy, alpha),
+        }
+    }
+
+    /// A small F32-weight linear in the prompt path: its f16 copy on hg7 (HY4_PF_F32=1: the f32 GEMV)
+    fn mm_w16(&self, pf: &PfBuf, l: &crate::model::Layer, name: &str, mt: &Mat, x: u64, ldx: usize, m: usize, y: u64, ldy: usize, alpha: f32) -> Result<()> {
+        match l.w16.get(name) {
+            Some(&w) if std::env::var("HY4_PF_F32").is_err() => {
+                let tot = m * mt.k;
+                self.dev.launch("hy_to_f16", ((tot as u32).div_ceil(256), 1, 1), 256, 0, &[A::P(x), A::L(ldx as i64), A::I(mt.k as i32), A::L(tot as i64), A::P(pf.x16)])?;
+                self.hg7(pf.x16, m, mt.k, &[(w, y, mt.n, ldy, 0)])
+            }
+            _ => self.mm_f32(mt, x, ldx, m, y, ldy, alpha),
+        }
+    }
+
     /// y[m][ldy] (f32) = x16[m][k] (f16) · W16ᵀ for up to 4 f16 weights [n][k] (segments: weight, output, n, ldy)
     fn hg7(&self, x16: u64, m: usize, k: usize, segs: &[(u64, u64, usize, usize, usize)]) -> Result<()> {
         ensure!(k % 32 == 0 && !segs.is_empty() && segs.len() <= 4, "hg7: k {k}, {} segments", segs.len());
@@ -245,6 +337,8 @@ impl Model {
     fn prompt_chunk_inner(&self, pf: &PfBuf, g: &crate::geo::Geo, p0: usize, c: usize, logits: bool) -> Result<()> {
         let (e, hc) = (g.n_embd, g.hc);
         let d = &self.dev;
+        let tm = std::env::var("HY4_PF_TIME").is_ok();
+        let t_a = std::time::Instant::now();
         // embeddings → x (every stream), positions
         {
             let mut xs = vec![0f32; c * hc * e];
@@ -272,13 +366,13 @@ impl Model {
             d.htod(pf.lo, &lo)?;
             d.htod(pf.nk, &nk)?;
         }
-        // Engram rows of the chunk (host reads, deduplicated by row)
+        // Engram rows of the chunk: module 0 now, the others on a background thread while the first layers run
         let cols = g.engram.cols();
         let dim = g.engram.dim;
         let nmod = g.engram.layers.len();
+        let mut valid = vec![0f32; c];
+        let mut reqs_m: Vec<Vec<(usize, u64)>> = vec![vec![]; nmod];
         {
-            let mut reqs: Vec<(usize, u64)> = Vec::with_capacity(nmod * c * cols);
-            let mut valid = vec![0f32; c];
             let mut rows = vec![0u64; cols];
             for m in 0..nmod {
                 for r in 0..c {
@@ -287,15 +381,14 @@ impl Model {
                         valid[r] = if ok { 1.0 } else { 0.0 };
                     }
                     for (cc, &row) in rows.iter().enumerate() {
-                        reqs.push((((m * c + r) * cols + cc) * dim, row));
+                        reqs_m[m].push(((r * cols + cc) * dim, row));
                     }
                 }
             }
-            let mut host = vec![0u8; nmod * c * cols * dim];
-            self.engram.read_rows(&reqs, &mut host)?;
-            d.htod(pf.eg_rows, &host)?;
-            d.htod(pf.eg_valid, &valid)?;
         }
+        let mbytes = c * cols * dim;
+        d.htod(pf.eg_valid, &valid)?;
+        let t_b = std::time::Instant::now();
         // the experts in VRAM now (host copy of every MoE layer's slot table)
         let slots: Vec<Vec<i32>> = (0..g.n_layer).map(|il| if self.layers[il].dense { Ok(vec![]) } else { d.dtoh::<i32>(self.layers[il].slot, g.n_expert) }).collect::<Result<_>>()?;
         // copy stream: layer il's non-resident experts into stage[il % 2] once compute has freed it
@@ -320,22 +413,26 @@ impl Model {
             let (host_off, blob) = (this.layers[il].host_off, this.layers[il].blob);
             let half = il % 2;
             ck(unsafe { sys::cuStreamWaitEvent(pf.copy, pf.ev_free[half], 0) }, "wait free")?;
-            let mut map = vec![-1i64; g.n_expert];
+            // contiguous runs of non-resident experts: one copy each (source and staging both contiguous)
+            // (HY4_PF_NOCOPY=1, timing only: no copies — wrong outputs)
+            let mut x = if std::env::var("HY4_PF_NOCOPY").is_ok() { g.n_expert } else { 0 };
             let mut k = 0usize;
-            for x in 0..g.n_expert {
-                if slots[il][x] < 0 {
-                    ensure!(k < pf.stage_n, "layer {il}: {} non-resident experts, the staging holds {}", k + 1, pf.stage_n);
-                    let src = unsafe { this.store.ptr.add(host_off + x * blob) };
-                    ck(
-                        unsafe { sys::cuMemcpyHtoDAsync_v2(pf.stage[half] + (k * blob) as u64, src as *const _, blob, pf.copy) },
-                        "stage copy",
-                    )?;
-                    map[x] = k as i64;
-                    k += 1;
+            while x < g.n_expert {
+                if slots[il][x] >= 0 {
+                    x += 1;
+                    continue;
                 }
+                let x0 = x;
+                while x < g.n_expert && slots[il][x] < 0 {
+                    x += 1;
+                }
+                let n = x - x0;
+                ensure!(k + n <= pf.stage_n, "layer {il}: more non-resident experts than the staging holds ({})", pf.stage_n);
+                let src = unsafe { this.store.ptr.add(host_off + x0 * blob) };
+                ck(unsafe { sys::cuMemcpyHtoDAsync_v2(pf.stage[half] + (k * blob) as u64, src as *const _, n * blob, pf.copy) }, "stage copy")?;
+                k += n;
             }
             ck(unsafe { sys::cuEventRecord(pf.ev_copied[il], pf.copy) }, "record copied")?;
-            debug_assert_eq!(map, stage_of[il]);
             Ok(())
         };
         // start the first two MoE layers' copies
@@ -349,8 +446,30 @@ impl Model {
             issue(moe[next_issue], self)?;
             next_issue += 1;
         }
+        let (tx, rx) = std::sync::mpsc::channel::<Result<Vec<(usize, Vec<u8>)>>>();
+        let mut uploaded = vec![false; nmod];
+        let reader = &self.engram;
+        let rest: Vec<(usize, Vec<(usize, u64)>)> = (0..nmod).map(|m| (m, std::mem::take(&mut reqs_m[m]))).collect();
+        std::thread::scope(|sc| -> Result<()> {
+            sc.spawn(move || {
+                for (m, reqs) in rest {
+                    let mut hb = vec![0u8; mbytes];
+                    if let Err(e) = reader.read_rows_many(&reqs, &mut hb) {
+                        let _ = tx.send(Err(e));
+                        return;
+                    }
+                    let _ = tx.send(Ok(vec![(m, hb)]));
+                }
+            });
         for il in 0..g.n_layer {
             if let Some(m) = self.layers[il].eg {
+                while !uploaded[m] {
+                    let host = rx.recv().map_err(|_| anyhow::anyhow!("Engram reader thread ended"))??;
+                    for (mm, hb) in host {
+                        d.htod(pf.eg_rows + (mm * mbytes) as u64, &hb)?;
+                        uploaded[mm] = true;
+                    }
+                }
                 let check = std::env::var("HY4_EG_CHECK").is_ok();
                 let xin: Vec<f32> = if check { d.dtoh(pf.x, c * hc * e)? } else { vec![] };
                 self.pf_engram(pf, il, m, c)?;
@@ -440,12 +559,39 @@ impl Model {
                 }
             }
         }
+            Ok(())
+        })?;
+        if tm {
+            d.sync()?;
+            eprintln!("hy4 prompt chunk {c}: inputs + Engram reads {:.0} ms, layers {:.0} ms", (t_b - t_a).as_secs_f64() * 1e3, t_b.elapsed().as_secs_f64() * 1e3);
+        }
         if logits {
             d.dtod(self.s.x, pf.x + (((c - 1) * hc * e) * 4) as u64, hc * e * 4)?;
             self.head(1, 1)?;
         }
         // the token path's state: nothing else to carry (the caches hold the chunk)
         d.sync()
+    }
+
+    /// Attention of micro-batch rows m0 .. m0 + mn (positions at pm) over the latent rows of keys k0 .. k0 + nkr on the
+    /// tensor cores: S = Q Kᵀ (hg7), masked softmax with the sink → P (f16), O = P V (hg7) into pf.o.
+    #[allow(clippy::too_many_arguments)]
+    fn pf_attn_tc(&self, pf: &PfBuf, a: &crate::model::Layer, m0: usize, mn: usize, pm: u64, k0: usize, nkr: usize, window: usize, mask: u64, scale: f32) -> Result<()> {
+        let g = &self.g;
+        let (h, kr, kl) = (a.h, g.kv_row(), g.kv_lora);
+        let d = &self.dev;
+        let ldv = nkr.div_ceil(32) * 32;
+        d.launch("hy_kv_f16", (ldv as u32, 1, 1), 256, 0, &[A::P(a.kv), A::I(a.ring as i32), A::I(self.kv_rb as i32), A::I(k0 as i32), A::I(nkr as i32), A::P(pf.k16), A::P(pf.vt16), A::I(ldv as i32)])?;
+        let rows = mn * h;
+        self.hg7(pf.qcat16 + (m0 * h * kr * 2) as u64, rows, kr, &[(pf.k16, pf.sc, nkr, ldv, 0)])?;
+        d.launch(
+            "hy_attn_softmax",
+            (rows as u32, 1, 1),
+            256,
+            0,
+            &[A::P(pf.sc), A::I(ldv as i32), A::I(h as i32), A::I(nkr as i32), A::I(k0 as i32), A::P(pm), A::I(window as i32), A::P(mask), A::L(pf.dense_max as i64), A::F(scale), A::P(a.sinks), A::P(pf.p16), A::I(ldv as i32)],
+        )?;
+        self.hg7(pf.p16, rows, ldv, &[(pf.vt16, pf.o + (m0 * h * kl * 4) as u64, kl, kl, 0)])
     }
 
     /// (debug bisection) a layer half of the chunk through the token path's 8-row windows
@@ -503,7 +649,7 @@ impl Model {
         let mut t0 = 0;
         while t0 < c {
             let ts = (c - t0).min(65535);
-            self.dev.launch("hy_hc_part", (24, ts as u32, 1), 256, 0, &[A::P(pf.x + (t0 * hc * e * 4) as u64), A::I((hc * e) as i32), A::I((2 * hc) as i32), A::P(hcw[0]), A::P(pf.part)])?;
+            self.dev.launch("hy_hc_part8", (24, (ts as u32).div_ceil(4), 1), 256, 0, &[A::P(pf.x + (t0 * hc * e * 4) as u64), A::I((hc * e) as i32), A::I((2 * hc) as i32), A::I(ts as i32), A::P(hcw[0]), A::P(pf.part)])?;
             self.dev.launch(
                 "hy_hc_fin",
                 (ts as u32, 1, 1),
@@ -528,20 +674,24 @@ impl Model {
         let nope = g.nope();
         let d = &self.dev;
         self.pf_hc_pre(pf, c, &a.hca, a.attn_norm, pf.xa)?;
+        {
+            let tot = c * e;
+            d.launch("hy_to_f16", ((tot as u32).div_ceil(256), 1, 1), 256, 0, &[A::P(pf.xa), A::L(e as i64), A::I(e as i32), A::L(tot as i64), A::P(pf.xa16)])?;
+        }
+        self.deq16(a.k_b.w, a.k_b.row_bytes, nope, h * kl, pf.kb16)?;
+        self.deq16(a.v_b.w, a.v_b.row_bytes, kl, h * vm, pf.vb16)?;
         let mut t0 = 0;
         while t0 < c {
             let ts = pf.s.min(c - t0);
             let xa = pf.xa + (t0 * e * 4) as u64;
             let pos = pf.pos + (t0 * 4) as u64;
-            // xa → f16 once for q_a, kv_a, gate
-            let tot = ts * e;
-            d.launch("hy_to_f16", ((tot as u32).div_ceil(256), 1, 1), 256, 0, &[A::P(xa), A::L(e as i64), A::I(e as i32), A::L(tot as i64), A::P(pf.x16)])?;
+            let xa16 = pf.xa16 + (t0 * e * 2) as u64;
             for (mt, y, n) in [(&a.q_a, pf.qa, g.q_lora), (&a.kv_a, pf.kvr, kr), (&a.gate, pf.g, h * vm)] {
                 self.deq16(mt.w, mt.row_bytes, mt.k, mt.n, pf.w16)?;
-                self.hg7(pf.x16, ts, e, &[(pf.w16, y, n, n, 0)])?;
+                self.hg7(xa16, ts, e, &[(pf.w16, y, n, n, 0)])?;
             }
             if a.ix {
-                self.mm_f32(a.ix_k.as_ref().unwrap(), xa, e, ts, pf.ik, g.ix_dim, 1.0)?;
+                self.mm_w16x(pf, a, "ix_k", a.ix_k.as_ref().unwrap(), xa, e, Some(xa16), ts, pf.ik, g.ix_dim, 1.0)?;
             }
             self.rmsnorm(pf.qa, g.q_lora, ts, g.q_lora, a.q_a_norm, g.eps, pf.qr, g.q_lora)?;
             self.mm_rows(pf, &a.q_b, pf.qr, g.q_lora, ts, pf.q, h * km, 1.0)?;
@@ -559,20 +709,38 @@ impl Model {
                 0,
                 &[A::P(pf.q), A::I(h as i32), A::L(km as i64), A::L((h * km) as i64), A::I(nope as i32), A::I(r as i32), A::P(pos), A::F(a.base)],
             )?;
-            // q_nope → latent per head (k_b), q_pe beside it
-            for hh in 0..h {
-                let tot = ts * nope;
-                d.launch("hy_to_f16", ((tot as u32).div_ceil(256), 1, 1), 256, 0, &[A::P(pf.q + (hh * km * 4) as u64), A::L((h * km) as i64), A::I(nope as i32), A::L(tot as i64), A::P(pf.x16)])?;
-                self.deq16(a.k_b.w + (hh * kl * a.k_b.row_bytes) as u64, a.k_b.row_bytes, nope, kl, pf.w16)?;
-                self.hg7(pf.x16, ts, nope, &[(pf.w16, pf.qcat + (hh * kr * 4) as u64, kl, h * kr, 0)])?;
+            // q_nope → latent per head (k_b, one batched GEMM over the heads), q_pe beside it
+            {
+                let tot = ts * h * km;
+                d.launch("hy_to_f16", ((tot as u32).div_ceil(256), 1, 1), 256, 0, &[A::P(pf.q), A::L((h * km) as i64), A::I((h * km) as i32), A::L(tot as i64), A::P(pf.x16)])?;
+                d.launch(
+                    "hy_bgemm_h",
+                    ((kl as u32).div_ceil(64), (ts as u32).div_ceil(64), h as u32),
+                    128,
+                    0,
+                    &[A::P(pf.x16), A::L((h * km) as i64), A::L(km as i64), A::P(pf.kb16), A::L(nope as i64), A::L((kl * nope) as i64), A::P(pf.qcat16), A::L((h * kr) as i64), A::L(kr as i64), A::I(ts as i32), A::I(kl as i32), A::I(nope as i32)],
+                )?;
+                if old_attn_any() {
+                    d.launch(
+                        "hy_bgemm",
+                        ((kl as u32).div_ceil(64), (ts as u32).div_ceil(64), h as u32),
+                        128,
+                        0,
+                        &[A::P(pf.x16), A::L((h * km) as i64), A::L(km as i64), A::P(pf.kb16), A::L(nope as i64), A::L((kl * nope) as i64), A::P(pf.qcat), A::L((h * kr) as i64), A::L(kr as i64), A::I(ts as i32), A::I(kl as i32), A::I(nope as i32)],
+                    )?;
+                }
             }
-            self.ew("hy_copy_cols", ts * h * r, &[A::P(pf.q + (nope * 4) as u64), A::L(km as i64), A::P(pf.qcat + (kl * 4) as u64), A::L(kr as i64), A::I(r as i32), A::L((ts * h * r) as i64)])?;
+            self.ew("hy_copy_cols_h", ts * h * r, &[A::P(pf.q + (nope * 4) as u64), A::L(km as i64), A::P(pf.qcat16 + (kl * 2) as u64), A::L(kr as i64), A::I(r as i32), A::L((ts * h * r) as i64)])?;
+            if old_attn_any() {
+                self.ew("hy_copy_cols", ts * h * r, &[A::P(pf.q + (nope * 4) as u64), A::L(km as i64), A::P(pf.qcat + (kl * 4) as u64), A::L(kr as i64), A::I(r as i32), A::L((ts * h * r) as i64)])?;
+            }
             let scale = 1.0 / (km as f32).sqrt();
             let maxk = g.ix_top_k + g.ix_kpool;
             let kc = 128usize;
+            let old_attn = std::env::var("HY4_PF_ATTN_OLD").is_ok();
             if a.ix {
                 let (dd, ih, kp) = (g.ix_dim, g.ix_heads, g.ix_kpool);
-                self.mm_f32(a.ix_q_b.as_ref().unwrap(), pf.qr, g.q_lora, ts, pf.iq, ih * dd, 1.0)?;
+                self.mm_w16(pf, a, "ix_q_b", a.ix_q_b.as_ref().unwrap(), pf.qr, g.q_lora, ts, pf.iq, ih * dd, 1.0)?;
                 d.launch(
                     "hy_rope",
                     (((ih * r / 2) as u32).div_ceil(256), ts as u32, 1),
@@ -581,8 +749,8 @@ impl Model {
                     &[A::P(pf.iq), A::I(ih as i32), A::L(dd as i64), A::L((ih * dd) as i64), A::I((dd - r) as i32), A::I(r as i32), A::P(pos), A::F(a.base)],
                 )?;
                 self.rmsnorm(pf.ik, dd, ts, dd, a.ix_k_norm, g.eps, pf.ik, dd)?;
-                self.mm_f32(a.ix_val.as_ref().unwrap(), pf.ik, dd, ts, pf.ivt, 2 * dd, 1.0)?;
-                self.mm_f32(a.ix_gate.as_ref().unwrap(), pf.ik, dd, ts, pf.ivt + (dd * 4) as u64, 2 * dd, 1.0)?;
+                self.mm_w16(pf, a, "ix_val", a.ix_val.as_ref().unwrap(), pf.ik, dd, ts, pf.ivt, 2 * dd, 1.0)?;
+                self.mm_w16(pf, a, "ix_gate", a.ix_gate.as_ref().unwrap(), pf.ik, dd, ts, pf.ivt + (dd * 4) as u64, 2 * dd, 1.0)?;
                 d.launch("hy_store_rows_h", (1, ts as u32, 1), 256, 0, &[A::P(pf.ivt), A::I((2 * dd) as i32), A::P(a.ivg), A::I(self.ix_ring as i32), A::P(pos)])?;
                 d.launch(
                     "hy_ix_pool",
@@ -591,16 +759,17 @@ impl Model {
                     0,
                     &[A::P(a.ivg), A::I(self.ix_ring as i32), A::P(pos), A::I(kp as i32), A::I(dd as i32), A::P(a.ix_ape), A::P(a.ix_pnorm), A::F(g.eps), A::I(r as i32), A::F(a.base), A::P(a.pooled)],
                 )?;
-                self.mm_f32(a.ix_proj.as_ref().unwrap(), xa, e, ts, pf.wt, ih, 1.0 / ((dd * ih) as f32).sqrt())?;
+                self.mm_w16x(pf, a, "ix_proj", a.ix_proj.as_ref().unwrap(), xa, e, Some(xa16), ts, pf.wt, ih, 1.0 / ((dd * ih) as f32).sqrt())?;
                 let top = g.ix_top_k / kp - 1;
                 let npool_ld = self.max_ctx / kp + 1;
                 let mut m0 = 0;
                 while m0 < ts {
                     let mn = pf.mb.min(ts - m0);
                     let pm = pos + (m0 * 4) as u64;
+                    let pmax = p0 + t0 + m0 + mn - 1;
                     d.launch(
                         "hy_ix_score",
-                        ((((p0 + t0 + m0 + mn - 1) / kp) as u32).div_ceil(256).max(1), mn as u32, 1),
+                        ((((pmax / kp) as u32).div_ceil(256)).max(1), mn as u32, 1),
                         256,
                         ((ih * dd + ih) * 4) as u32,
                         &[A::P(pf.iq + (m0 * ih * dd * 4) as u64), A::P(pf.wt + (m0 * ih * 4) as u64), A::I(ih as i32), A::I(dd as i32), A::P(a.pooled), A::P(pm), A::I(kp as i32), A::P(pf.score), A::L(npool_ld as i64)],
@@ -612,15 +781,21 @@ impl Model {
                         0,
                         &[A::P(pf.score), A::L(npool_ld as i64), A::P(pm), A::I(kp as i32), A::I(top as i32), A::P(pf.keys), A::I(maxk as i32), A::P(pf.knk)],
                     )?;
-                    let nchunk = maxk.div_ceil(kc);
-                    d.launch(
-                        "hy_attn",
-                        (nchunk as u32, (h as u32).div_ceil(8), mn as u32),
-                        256,
-                        0,
-                        &[A::P(pf.qcat + (m0 * h * kr * 4) as u64), A::I(h as i32), A::P(a.kv), A::I(0), A::P(pf.keys), A::I(maxk as i32), A::P(0), A::P(pf.knk), A::F(scale), A::I(nchunk as i32), A::I(kc as i32), A::P(pf.ws), A::I(self.kv_rb as i32)],
-                    )?;
-                    d.launch("hy_attn_combine", (h as u32, mn as u32, 1), 512, 0, &[A::I(h as i32), A::I(nchunk as i32), A::I(kc as i32), A::P(pf.knk), A::P(a.sinks), A::P(pf.ws), A::P(pf.o + (m0 * h * kl * 4) as u64)])?;
+                    let nkr = pmax + 1;
+                    if !old_attn && nkr <= pf.dense_max {
+                        d.launch("hy_dsa_mask", (mn as u32, 1, 1), 256, 0, &[A::P(pf.keys), A::I(maxk as i32), A::P(pf.knk), A::I(0), A::I(nkr as i32), A::P(pf.mask), A::L(pf.dense_max as i64)])?;
+                        self.pf_attn_tc(pf, a, m0, mn, pm, 0, nkr, 0, pf.mask, scale)?;
+                    } else {
+                        let nchunk = maxk.div_ceil(kc);
+                        d.launch(
+                            "hy_attn",
+                            (nchunk as u32, (h as u32).div_ceil(8), mn as u32),
+                            256,
+                            0,
+                            &[A::P(pf.qcat + (m0 * h * kr * 4) as u64), A::I(h as i32), A::P(a.kv), A::I(0), A::P(pf.keys), A::I(maxk as i32), A::P(0), A::P(pf.knk), A::F(scale), A::I(nchunk as i32), A::I(kc as i32), A::P(pf.ws), A::I(self.kv_rb as i32)],
+                        )?;
+                        d.launch("hy_attn_combine", (h as u32, mn as u32, 1), 512, 0, &[A::I(h as i32), A::I(nchunk as i32), A::I(kc as i32), A::P(pf.knk), A::P(a.sinks), A::P(pf.ws), A::P(pf.o + (m0 * h * kl * 4) as u64)])?;
+                    }
                     m0 += mn;
                 }
             } else {
@@ -629,23 +804,35 @@ impl Model {
                 while m0 < ts {
                     let mn = pf.mb.min(ts - m0);
                     let o = ((t0 + m0) * 4) as u64;
-                    d.launch(
-                        "hy_attn",
-                        (nchunk as u32, (h as u32).div_ceil(8), mn as u32),
-                        256,
-                        0,
-                        &[A::P(pf.qcat + (m0 * h * kr * 4) as u64), A::I(h as i32), A::P(a.kv), A::I(a.ring as i32), A::P(0), A::I(0), A::P(pf.lo + o), A::P(pf.nk + o), A::F(scale), A::I(nchunk as i32), A::I(kc as i32), A::P(pf.ws), A::I(self.kv_rb as i32)],
-                    )?;
-                    d.launch("hy_attn_combine", (h as u32, mn as u32, 1), 512, 0, &[A::I(h as i32), A::I(nchunk as i32), A::I(kc as i32), A::P(pf.nk + o), A::P(a.sinks), A::P(pf.ws), A::P(pf.o + (m0 * h * kl * 4) as u64)])?;
+                    if !old_attn {
+                        let pfirst = p0 + t0 + m0;
+                        let k0 = (pfirst as i64 - g.n_swa as i64 + 1).max(0) as usize;
+                        let nkr = pfirst + mn - k0;
+                        self.pf_attn_tc(pf, a, m0, mn, pos + (m0 * 4) as u64, k0, nkr, g.n_swa, 0, scale)?;
+                    } else {
+                        d.launch(
+                            "hy_attn",
+                            (nchunk as u32, (h as u32).div_ceil(8), mn as u32),
+                            256,
+                            0,
+                            &[A::P(pf.qcat + (m0 * h * kr * 4) as u64), A::I(h as i32), A::P(a.kv), A::I(a.ring as i32), A::P(0), A::I(0), A::P(pf.lo + o), A::P(pf.nk + o), A::F(scale), A::I(nchunk as i32), A::I(kc as i32), A::P(pf.ws), A::I(self.kv_rb as i32)],
+                        )?;
+                        d.launch("hy_attn_combine", (h as u32, mn as u32, 1), 512, 0, &[A::I(h as i32), A::I(nchunk as i32), A::I(kc as i32), A::P(pf.nk + o), A::P(a.sinks), A::P(pf.ws), A::P(pf.o + (m0 * h * kl * 4) as u64)])?;
+                    }
                     m0 += mn;
                 }
             }
-            // latent → value heads (v_b), gate, output
-            for hh in 0..h {
-                let tot = ts * kl;
-                d.launch("hy_to_f16", ((tot as u32).div_ceil(256), 1, 1), 256, 0, &[A::P(pf.o + (hh * kl * 4) as u64), A::L((h * kl) as i64), A::I(kl as i32), A::L(tot as i64), A::P(pf.x16)])?;
-                self.deq16(a.v_b.w + (hh * vm * a.v_b.row_bytes) as u64, a.v_b.row_bytes, kl, vm, pf.w16)?;
-                self.hg7(pf.x16, ts, kl, &[(pf.w16, pf.ob + (hh * vm * 4) as u64, vm, h * vm, 0)])?;
+            // latent → value heads (v_b, batched), gate, output
+            {
+                let tot = ts * h * kl;
+                d.launch("hy_to_f16", ((tot as u32).div_ceil(256), 1, 1), 256, 0, &[A::P(pf.o), A::L((h * kl) as i64), A::I((h * kl) as i32), A::L(tot as i64), A::P(pf.p16)])?;
+                d.launch(
+                    "hy_bgemm",
+                    ((vm as u32).div_ceil(64), (ts as u32).div_ceil(64), h as u32),
+                    128,
+                    0,
+                    &[A::P(pf.p16), A::L((h * kl) as i64), A::L(kl as i64), A::P(pf.vb16), A::L(kl as i64), A::L((vm * kl) as i64), A::P(pf.ob), A::L((h * vm) as i64), A::L(vm as i64), A::I(ts as i32), A::I(vm as i32), A::I(kl as i32)],
+                )?;
             }
             self.ew("hy_sigmoid_mul", ts * h * vm, &[A::P(pf.ob), A::P(pf.g), A::L((ts * h * vm) as i64)])?;
             self.mm_rows(pf, &a.wo, pf.ob, h * vm, ts, pf.y + (t0 * e * 4) as u64, e, 1.0)?;
@@ -660,20 +847,22 @@ impl Model {
         let e = g.n_embd;
         let d = &self.dev;
         self.pf_hc_pre(pf, c, &f.hcf, f.ffn_norm, pf.xf)?;
+        {
+            let tot = c * e;
+            d.launch("hy_to_f16", ((tot as u32).div_ceil(256), 1, 1), 256, 0, &[A::P(pf.xf), A::L(e as i64), A::I(e as i32), A::L(tot as i64), A::P(pf.xf16)])?;
+        }
         if f.dense {
             let ff = g.n_ff;
             let mut t0 = 0;
             while t0 < c {
                 let ts = pf.s.min(c - t0);
-                let xf = pf.xf + (t0 * e * 4) as u64;
-                let tot = ts * e;
-                d.launch("hy_to_f16", ((tot as u32).div_ceil(256), 1, 1), 256, 0, &[A::P(xf), A::L(e as i64), A::I(e as i32), A::L(tot as i64), A::P(pf.x16)])?;
+                let xf16 = pf.xf16 + (t0 * e * 2) as u64;
                 // gate and up into the expert scratch (rows of 2 ff), SwiGLU → f16, down
                 let (gt, up, dn) = (f.ffn_gate.unwrap(), f.ffn_up.unwrap(), f.ffn_down.unwrap());
                 self.deq16(gt.w, gt.row_bytes, e, ff, pf.w16)?;
-                self.hg7(pf.x16, ts, e, &[(pf.w16, pf.gu, ff, 2 * ff, 0)])?;
+                self.hg7(xf16, ts, e, &[(pf.w16, pf.gu, ff, 2 * ff, 0)])?;
                 self.deq16(up.w, up.row_bytes, e, ff, pf.w16)?;
-                self.hg7(pf.x16, ts, e, &[(pf.w16, pf.gu + (ff * 4) as u64, ff, 2 * ff, 0)])?;
+                self.hg7(xf16, ts, e, &[(pf.w16, pf.gu + (ff * 4) as u64, ff, 2 * ff, 0)])?;
                 let tot = ts * ff;
                 d.launch("hy_swiglu_clamp_h", ((tot as u32).div_ceil(256), 1, 1), 256, 0, &[A::P(pf.gu), A::I(ff as i32), A::L(tot as i64), A::F(0.0), A::P(pf.h16)])?;
                 self.deq16(dn.w, dn.row_bytes, ff, e, pf.w16)?;
@@ -684,7 +873,7 @@ impl Model {
         }
         let (lat, ff, nu, ne) = (g.n_lat, g.n_ff_exp, g.n_used, g.n_expert);
         // router (f32), picks, latent input
-        self.mm_f32(f.router.as_ref().unwrap(), pf.xf, e, c, pf.rl, ne, 1.0)?;
+        self.mm_w16x(pf, f, "router", f.router.as_ref().unwrap(), pf.xf, e, Some(pf.xf16), c, pf.rl, ne, 1.0)?;
         d.launch(
             "hy_router",
             (c as u32, 1, 1),
@@ -692,7 +881,15 @@ impl Model {
             0,
             &[A::P(pf.rl), A::I(ne as i32), A::P(f.router_b), A::I(nu as i32), A::I(g.w_norm as i32), A::F(g.w_scale), A::P(pf.ids), A::P(pf.rw)],
         )?;
-        self.mm_rows(pf, f.rdown.as_ref().unwrap(), pf.xf, e, c, pf.lat, lat, 1.0)?;
+        // the picks and weights back to the host through pinned memory (the host waits on an event, not the stream)
+        ck(unsafe { sys::cuMemcpyDtoHAsync_v2(pf.rb.ptr as *mut _, pf.ids, c * nu * 4, d.cu_stream()) }, "ids readback")?;
+        ck(unsafe { sys::cuMemcpyDtoHAsync_v2(pf.rb.ptr.add(c * nu * 4) as *mut _, pf.rw, c * nu * 4, d.cu_stream()) }, "weights readback")?;
+        ck(unsafe { sys::cuEventRecord(pf.ev_router, d.cu_stream()) }, "record router")?;
+        {
+            let rd = f.rdown.as_ref().unwrap();
+            self.deq16(rd.w, rd.row_bytes, rd.k, rd.n, pf.w16)?;
+            self.hg7(pf.xf16, c, e, &[(pf.w16, pf.lat, lat, lat, 0)])?;
+        }
         let tot = c * lat;
         d.launch("hy_to_f16", ((tot as u32).div_ceil(256), 1, 1), 256, 0, &[A::P(pf.lat), A::L(lat as i64), A::I(lat as i32), A::L(tot as i64), A::P(pf.lat16)])?;
         // the shared expert into y2 (rows of the chunk, sub-batched)
@@ -701,13 +898,11 @@ impl Model {
             let mut t0 = 0;
             while t0 < c {
                 let ts = pf.s.min(c - t0);
-                let xf = pf.xf + (t0 * e * 4) as u64;
-                let tot = ts * e;
-                d.launch("hy_to_f16", ((tot as u32).div_ceil(256), 1, 1), 256, 0, &[A::P(xf), A::L(e as i64), A::I(e as i32), A::L(tot as i64), A::P(pf.x16)])?;
+                let xf16 = pf.xf16 + (t0 * e * 2) as u64;
                 self.deq16(sg.w, sg.row_bytes, e, ff, pf.w16)?;
-                self.hg7(pf.x16, ts, e, &[(pf.w16, pf.gu, ff, 2 * ff, 0)])?;
+                self.hg7(xf16, ts, e, &[(pf.w16, pf.gu, ff, 2 * ff, 0)])?;
                 self.deq16(su.w, su.row_bytes, e, ff, pf.w16)?;
-                self.hg7(pf.x16, ts, e, &[(pf.w16, pf.gu + (ff * 4) as u64, ff, 2 * ff, 0)])?;
+                self.hg7(xf16, ts, e, &[(pf.w16, pf.gu + (ff * 4) as u64, ff, 2 * ff, 0)])?;
                 let tot = ts * ff;
                 d.launch("hy_swiglu_clamp_h", ((tot as u32).div_ceil(256), 1, 1), 256, 0, &[A::P(pf.gu), A::I(ff as i32), A::L(tot as i64), A::F(0.0), A::P(pf.h16)])?;
                 self.deq16(sd.w, sd.row_bytes, ff, e, pf.w16)?;
@@ -716,8 +911,9 @@ impl Model {
             }
         }
         // the routed experts: picks sorted by expert into items of <= 128 rows; rows' x gathered by gidx
-        let ids: Vec<i32> = d.dtoh(pf.ids, c * nu)?;
-        let wts: Vec<f32> = d.dtoh(pf.rw, c * nu)?;
+        ck(unsafe { sys::cuEventSynchronize(pf.ev_router) }, "wait router")?;
+        let ids: Vec<i32> = unsafe { std::slice::from_raw_parts(pf.rb.ptr as *const i32, c * nu) }.to_vec();
+        let wts: Vec<f32> = unsafe { std::slice::from_raw_parts(pf.rb.ptr.add(c * nu * 4) as *const f32, c * nu) }.to_vec();
         let mut by_e: Vec<Vec<usize>> = vec![vec![]; ne];
         for (q, &x) in ids.iter().enumerate() {
             by_e[x as usize].push(q);
@@ -757,10 +953,19 @@ impl Model {
             }
         }
         first[c] = perm.len() as i32;
-        d.htod(pf.gidx, &gidx)?;
-        d.htod(pf.first, &first)?;
-        d.htod(pf.perm, &perm)?;
-        d.htod(pf.wsort, &wsort)?;
+        let mut ao = 0usize;
+        let mut up = |dst: u64, b: &[u8]| -> Result<()> {
+            ensure!(ao + b.len() <= pf.arena.len, "upload arena full");
+            unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), pf.arena.ptr.add(ao), b.len()) };
+            d.htod_pinned(dst, unsafe { pf.arena.ptr.add(ao) }, b.len())?;
+            ao = (ao + b.len()).div_ceil(256) * 256;
+            Ok(())
+        };
+        let bytes = |v: &[i32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        up(pf.gidx, &bytes(&gidx))?;
+        up(pf.first, &bytes(&first))?;
+        up(pf.perm, &bytes(&perm))?;
+        up(pf.wsort, &wsort.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
         // wait for this layer's staged copies
         ck(unsafe { sys::cuStreamWaitEvent(d.cu_stream(), pf.ev_copied[il], 0) }, "wait copied")?;
         // items in batches of <= gu_r rows: gate | up (hg8) → SwiGLU (clamp) f16 → down (hg8) → yd rows
@@ -777,7 +982,8 @@ impl Model {
             for &(w, rr0, n) in &items[i0..i1] {
                 work.extend_from_slice(&[w as u32, (w >> 32) as u32, (rr0 - r0) as u32, n as u32]);
             }
-            d.htod(pf.work, &work)?;
+            let wk_gu = pf.work + ((i0 * 2) * 16) as u64;
+            up(wk_gu, &work.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
             let ni = i1 - i0;
             let n_gu = 2 * ff;
             let units = ni * (n_gu / 128);
@@ -786,7 +992,7 @@ impl Model {
                 ((units as u32).min(pf.sms), 1, 1),
                 256,
                 HG8_SMEM,
-                &[A::P(pf.work), A::I(ni as i32), A::P(pf.lat16), A::P(pf.gu), A::I(n_gu as i32), A::I(lat as i32), A::L(g_row as i64), A::P(pf.gidx + (r0 * 4) as u64), A::I(0)],
+                &[A::P(wk_gu), A::I(ni as i32), A::P(pf.lat16), A::P(pf.gu), A::I(n_gu as i32), A::I(lat as i32), A::L(g_row as i64), A::P(pf.gidx + (r0 * 4) as u64), A::I(0)],
             )?;
             let tot = rows * ff;
             d.launch("hy_swiglu_clamp_h", ((tot as u32).div_ceil(256), 1, 1), 256, 0, &[A::P(pf.gu), A::I(ff as i32), A::L(tot as i64), A::F(lim), A::P(pf.h16)])?;
@@ -796,14 +1002,15 @@ impl Model {
                 let wd = w + down_off as u64;
                 work.extend_from_slice(&[wd as u32, (wd >> 32) as u32, (rr0 - r0) as u32, n as u32]);
             }
-            d.htod(pf.work, &work)?;
+            let wk_dn = pf.work + ((i0 * 2 + ni) * 16) as u64;
+            up(wk_dn, &work.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
             let units = ni * (lat / 128);
             d.launch(
                 &format!("gg_moe_hg8_{}", crate::model::suffix(td)?),
                 ((units as u32).min(pf.sms), 1, 1),
                 256,
                 HG8_SMEM,
-                &[A::P(pf.work), A::I(ni as i32), A::P(pf.h16), A::P(pf.yd + (r0 * lat * 4) as u64), A::I(lat as i32), A::I(ff as i32), A::L(d_row as i64), A::P(0), A::I(0)],
+                &[A::P(wk_dn), A::I(ni as i32), A::P(pf.h16), A::P(pf.yd + (r0 * lat * 4) as u64), A::I(lat as i32), A::I(ff as i32), A::L(d_row as i64), A::P(0), A::I(0)],
             )?;
             i0 = i1;
         }
@@ -956,6 +1163,33 @@ impl Model {
                     println!("selftest cpu tier expert forward ({nr} rows): rel err {:.3e}", (num / den).sqrt());
                 }
             }
+            // H2D bandwidth from the pinned store into the staging pool: one stream, then two
+            {
+                let bytes = (pf.stage_n * blob).min(1 << 30);
+                for streams in [1usize, 2] {
+                    let mut sts = vec![];
+                    for _ in 0..streams {
+                        let mut st: sys::CUstream = std::ptr::null_mut();
+                        ck(unsafe { sys::cuStreamCreate(&mut st, sys::CUstream_flags::CU_STREAM_NON_BLOCKING as u32) }, "stream")?;
+                        sts.push(st);
+                    }
+                    d.sync()?;
+                    let t0 = std::time::Instant::now();
+                    for rep in 0..4 {
+                        for (i, &st) in sts.iter().enumerate() {
+                            let part = bytes / streams;
+                            let off = i * part;
+                            let src = unsafe { self.store.ptr.add(rep * bytes + off) };
+                            ck(unsafe { sys::cuMemcpyHtoDAsync_v2(pf.stage[0] + off as u64, src as *const _, part, st) }, "copy")?;
+                        }
+                    }
+                    for &st in &sts {
+                        ck(unsafe { sys::cuStreamSynchronize(st) }, "sync")?;
+                    }
+                    let dt = t0.elapsed().as_secs_f64();
+                    println!("selftest H2D pinned store -> VRAM, {streams} stream(s): {:.1} GB/s", 4.0 * bytes as f64 / dt / 1e9);
+                }
+            }
             // whole layer halves: the token path vs the prompt path on the same random streams (8 rows at positions 0..8)
             let (e, hc) = (self.g.n_embd, self.g.hc);
             let t = 8usize;
@@ -1069,4 +1303,8 @@ impl Model {
         self.pf = Some(pf);
         res
     }
+}
+
+fn old_attn_any() -> bool {
+    std::env::var("HY4_PF_ATTN_OLD").is_ok()
 }

@@ -73,6 +73,8 @@ pub(crate) struct Layer {
     pub(crate) ix_pnorm: u64,
     // Engram
     pub(crate) eg_kv: Option<Mat>,
+    /// f16 copies of the F32 router / indexer weights for the prompt path's GEMMs (ix_proj pre-scaled by its alpha)
+    pub(crate) w16: std::collections::HashMap<&'static str, u64>,
     pub(crate) eg_kv_b: u64,
     pub(crate) eg_gate: u64,
     pub(crate) eg_lookup: u64,
@@ -333,6 +335,7 @@ impl Model {
                 ix_ape: 0,
                 ix_pnorm: 0,
                 eg_kv: None,
+                w16: std::collections::HashMap::new(),
                 eg_kv_b: 0,
                 eg_gate: 0,
                 eg_lookup: 0,
@@ -527,6 +530,7 @@ impl Model {
                 m.dev.set_smem(name, if name.contains("hg8") { 101_376 } else if name.ends_with("256") { 98_304 } else { 49_152 })?;
             }
             m.pf = Some(p);
+            m.make_w16()?;
         }
         if m.adapt && std::env::var("HY4_CPU").as_deref() != Ok("0") {
             let lim = m.g.limit[1];

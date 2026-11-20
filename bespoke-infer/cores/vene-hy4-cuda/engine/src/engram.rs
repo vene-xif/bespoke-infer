@@ -32,6 +32,63 @@ impl EngramReader {
         Ok(EngramReader { file, base, dim })
     }
 
+    /// Large batches (a prompt chunk): distinct rows only, in file order, on many threads (the NV2 needs a deep queue:
+    /// HY4_EG_THREADS, default 128), then every request copied from its row. Small batches: `read_rows`.
+    pub fn read_rows_many(&self, reqs: &[(usize, u64)], host: &mut [u8]) -> Result<()> {
+        if reqs.len() < 4096 {
+            return self.read_rows(reqs, host);
+        }
+        let dim = self.dim;
+        let mut rows: Vec<u64> = reqs.iter().map(|r| r.1).collect();
+        rows.sort_unstable();
+        rows.dedup();
+        let mut data = vec![0u8; rows.len() * dim];
+        let threads: usize = std::env::var("HY4_EG_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(128);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let dp = data.as_mut_ptr() as usize;
+        let err = std::sync::Mutex::new(None::<anyhow::Error>);
+        std::thread::scope(|sc| {
+            for _ in 0..threads.min(rows.len()) {
+                sc.spawn(|| {
+                    let mut buf = Box::new(Buf([0; 2 * PAGE]));
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= rows.len() {
+                            break;
+                        }
+                        let a = self.base + rows[i] * dim as u64;
+                        let p0 = a / PAGE as u64 * PAGE as u64;
+                        let within = (a - p0) as usize;
+                        let n = if within + dim > PAGE { 2 * PAGE } else { PAGE };
+                        let mut got = 0;
+                        while got < n {
+                            match self.file.read_at(&mut buf.0[got..n], p0 + got as u64) {
+                                Ok(r) if r > 0 => got += r,
+                                Ok(_) => {
+                                    *err.lock().unwrap() = Some(anyhow::anyhow!("Engram table: short read"));
+                                    return;
+                                }
+                                Err(e) => {
+                                    *err.lock().unwrap() = Some(e.into());
+                                    return;
+                                }
+                            }
+                        }
+                        unsafe { std::ptr::copy_nonoverlapping(buf.0.as_ptr().add(within), (dp + i * dim) as *mut u8, dim) };
+                    }
+                });
+            }
+        });
+        if let Some(e) = err.into_inner().unwrap() {
+            return Err(e);
+        }
+        for &(off, row) in reqs {
+            let i = rows.binary_search(&row).unwrap();
+            host[off..off + dim].copy_from_slice(&data[i * dim..(i + 1) * dim]);
+        }
+        Ok(())
+    }
+
     /// For every (destination offset, row): the row's `dim` bytes into host[off ..].
     pub fn read_rows(&self, reqs: &[(usize, u64)], host: &mut [u8]) -> Result<()> {
         let dim = self.dim;

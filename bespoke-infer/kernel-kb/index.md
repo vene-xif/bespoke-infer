@@ -9,3 +9,5 @@ records/2026-11-20_hy4-token-path_attempt01.md | sm86 | draft | Hy4 token-path k
 records/2026-11-20_hy4-expert-cache_attempt01.md | sm86 | refine | adaptive GPU expert cache + coalesced fetch kernel vs zero-copy misses: decode 2.8x
 hardware/sm86/host-dram-shared-budget.md | sm86 | hardware | PCIe reads of host memory and CPU compute share ~40 GB/s of DDR4 on VENE
 records/2026-11-20_hy4-prompt-path_attempt01.md | sm86 | draft | Hy4 GEMM prompt path from Flash Next hg7/hg8 + streamed experts: 372-392 tok/s, KL at Maya's floor
+records/2026-11-20_hy4-prompt-attention_attempt01.md | sm86 | refine | MLA prompt attention as two tensor-core GEMMs + masked softmax: 17x vs per-token CUDA-core kernel
+records/2026-11-20_hy4-engram-reads_attempt01.md | sm86 | refine | on-disk n-gram table reads: dedup + 128 threads + background: 3.3 s -> 0.08 s per 3.8k-token prompt
