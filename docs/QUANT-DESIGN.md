@@ -353,4 +353,5 @@ Status: **ACCEPTED**, **REJECTED**, **DEFERRED** (good evidence, blocked by a co
 - `docs/quant-study/08-ud-allocation-better-coder.md` — allocation vs coder; UD vs EXL3 KL.
 - `docs/quant-study/09-exl3-quantizer.md` — EXL3 quantizer internals.
 - `bespoke-infer/crates/cpu` — today's AVX2 / VNNI GGUF expert kernels (the CPU-tier baseline).
+- `docs/KV-QUANT-DESIGN.md` — the KV-cache quantization design log (separate from weights).
 - `docs/SAGE-REBUILD.md` (branch sage/core) — the CHERRY core that will consume this format.

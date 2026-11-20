@@ -462,6 +462,8 @@ Assume every automated optimizer will try to game a weak oracle (skip work, expl
 
 ### 5.3 KV autoquant
 
+**Design log:** [KV-QUANT-DESIGN.md](KV-QUANT-DESIGN.md) (2026-11-20) holds the current KV-quant design, candidate layouts and every decision; this section is the original summary.
+
 Per-layer, K/V-separate KV layout search, modelled on RadianceMemory's `rad-autoquant` (CARRYOVER.md R2):
 
 1. **Measure the noise floor first.** Run the same high-precision-cache model again with only the prefill chunk size changed (64 instead of 2048 tokens per step). The tokens, positions and math are the same; only the floating-point accumulation order differs. On Flash-Next that alone costs KL 0.0243 ± 0.0026. The rounding differences flip MoE routing decisions (by layer 30, ~60 % of tokens have a different top-10 expert set), and the divergence saturates instead of adding. Judge every recipe against that floor, not against zero, and use paired per-position differences (±0.001). The floor is model-specific: measure it per resident. Consequence for the oracle (§5.1): fix the prefill chunking in every reference and candidate run, or chunking noise swamps the effect being measured.
