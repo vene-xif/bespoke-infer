@@ -1,8 +1,10 @@
 # kernel-kb — kernel knowledge base
 
-Owner, 2026-11-20: every kernel and GEMM written for the Hy4 core (`cores/vene-hy4-cuda`) is recorded here, so that a
-different, smaller model can do this work later without this project's chat history. The engine LOG (H-nnn) and
-WORKLOG stay as they are; this tree is in addition to them.
+Owner, 2026-11-20: **all kernel work in Bespoke** — every kernel and GEMM, on every core and platform (VENE's
+`sm86`, cherry, aux1's RX 580s, …), now and in the future — is recorded here, so that kernel work builds on itself and a
+different, smaller model can do it later without this project's chat history. Read `index.md`, the platform's
+`hardware/` files and `deadends.md` before starting a kernel. The engine LOGs and WORKLOG stay as they are; this tree
+is in addition to them.
 
 Two duties per kernel: produce the best correct kernel, and leave structured records.
 

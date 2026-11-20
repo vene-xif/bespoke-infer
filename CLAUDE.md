@@ -16,6 +16,8 @@ Each component has its own `CLAUDE.md` with component-specific rules.
 
 ## Ground rules (apply everywhere)
 
+0. **Kernel work builds on itself.** Every kernel or GEMM attempt, on any core or platform, is recorded in `bespoke-infer/kernel-kb/` (schema in its README; owner 2026-11-20). Read the index, the platform's hardware facts and the dead ends before writing a kernel.
+
 1. **Pin everything.** A deployment is a sealed *bundle*: machine + model + backend build + kernel params + harness config. Nothing changes inside a bundle except through a deliberate regeneration.
 2. **Regenerate, don't maintain.** Specialized code and configs are produced by a loop (agent and/or autotuner) against an oracle. When something must change, re-run the loop. Don't hand-edit specialized output.
 3. **The oracle is the product.** No optimization, kernel or harness config lands without passing the relevant eval: correctness first, then speed or task score.
