@@ -1882,15 +1882,27 @@ pub(crate) fn kvq_rec(cfg: &Config) -> usize {
     kvp + kvp / 64 * 2
 }
 
-/// Write the q8-KV switch (`g_kvq8`) and the A7 probe switch (`g_qsaf16`) into a loaded kernel module (before any
-/// graph is captured).
+/// D.S.W13 A7 / neon #2.1b: store QSA block keys in fp16 (BESPOKE_QSA_F16=1): halves block_keys VRAM (~192 MiB
+/// freed at 256k = ~90 extra elastic expert slots) and halves qsa_score_* DRAM bandwidth. Default 0 (f32).
+pub(crate) fn qsa_f16() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("BESPOKE_QSA_F16").as_deref() == Ok("1"))
+}
+
+/// Number of `f32` words needed to hold `cap / ratio * ihd` block-key elements (2 bytes each when `qsa_f16()`, else 4).
+pub(crate) fn bk_words(cap: usize, ratio: usize, ihd: usize) -> usize {
+    let n = cap / ratio * ihd;
+    if qsa_f16() { n.div_ceil(2) + 1 } else { n + 1 }
+}
+
+/// Write the q8-KV switch (`g_kvq8`) and the fp16 block-key switch (`g_qsaf16`) into a loaded kernel module (before
+/// any graph is captured).
 pub(crate) fn kvq8_set(m: &Arc<cudarc::driver::CudaModule>, s: &Arc<cudarc::driver::CudaStream>) -> Result<()> {
     let b = (kv_q8() as i32).to_le_bytes();
     let mut g = m.get_global("g_kvq8", s)?;
     ensure!(g.len() == 4, "g_kvq8 is {} bytes", g.len());
     s.memcpy_htod(&b, &mut g)?;
-    // D.S.W13 A7 probe: fp16-rounded QSA block keys (BESPOKE_QSA_F16=1; numerics only, storage stays f32).
-    let f = ((std::env::var("BESPOKE_QSA_F16").as_deref() == Ok("1")) as i32).to_le_bytes();
+    let f = (qsa_f16() as i32).to_le_bytes();
     let mut g = m.get_global("g_qsaf16", s)?;
     s.memcpy_htod(&f, &mut g)?;
     s.synchronize()?;
@@ -2494,7 +2506,8 @@ impl<'a> Engine<'a> {
             let kv_layers = self.layers.iter().filter(|st| st.kcache.is_some()).count();
             // Streamed layers (Phase K) keep a fixed VRAM page pool: only the indexer keys grow.
             let streamed = self.layers.iter().any(|st| st.kvs.is_some());
-            let per_pos = kv_layers * (if streamed { 0 } else { 2 * kvp * 2 + ihd * 4 } + ihd * 4 / ratio + 4);
+            let bk_b = if qsa_f16() { 2 } else { 4 };
+            let per_pos = kv_layers * (if streamed { 0 } else { 2 * kvp * 2 + ihd * 4 } + ihd * bk_b / ratio + 4);
             let want = new_cap * per_pos + (768 << 20);
             s.synchronize()?;
             let (free, _) = cudarc::driver::result::mem_get_info()?;
@@ -2529,7 +2542,7 @@ impl<'a> Engine<'a> {
                 grow(&s, &mut st.vcache, old * kvp, new_cap * kvp)?;
             }
             grow(&s, &mut st.raw_keys, old * ihd, new_cap * ihd)?;
-            grow(&s, &mut st.block_keys, old / ratio * ihd + 1, new_cap / ratio * ihd + 1)?;
+            grow(&s, &mut st.block_keys, bk_words(old, ratio, ihd), bk_words(new_cap, ratio, ihd))?;
         }
         s.synchronize()?;
         self.graphs = std::array::from_fn(|_| None);
@@ -2820,7 +2833,8 @@ impl<'a> Engine<'a> {
                 Some(kv) => secs.push(Some((kv.dev_raw, pos * ihd * 4))),
                 None => secs.push(st.raw_keys.as_ref().map(|b| (b.device_ptr(&s).0, pos * ihd * 4))),
             }
-            secs.push(st.block_keys.as_ref().map(|b| (b.device_ptr(&s).0, (pos / ratio * ihd).min(b.len()) * 4)));
+            let bk_b = if qsa_f16() { 2 } else { 4 };
+            secs.push(st.block_keys.as_ref().map(|b| (b.device_ptr(&s).0, (pos / ratio * ihd * bk_b).min(b.len() * 4))));
         }
         Ok((snap_ptr, snap_bytes, secs))
     }
@@ -3008,11 +3022,12 @@ impl<'a> Engine<'a> {
         // Bytes of section i (k, v, raw keys, block keys per layer) that cover positions [0, tgt).
         // Bytes per cell of each layer's K / V section: q8 records for streamed layers (WORKPLAN Q.2), else fp16.
         let kv_cell: Vec<usize> = self.layers.iter().map(|st| st.kvs.as_ref().map(|kv| kv.kv_cell).unwrap_or(kvp * 2)).collect();
+        let bk_b = if qsa_f16() { 2 } else { 4 };
         let want = |i: usize, n: usize| -> usize {
             match i % 4 {
                 0 | 1 => (tgt * kv_cell[i / 4]).min(n),
                 2 => (tgt * ihd * 4).min(n),
-                _ => (tgt / ratio * ihd * 4).min(n),
+                _ => (tgt / ratio * ihd * bk_b).min(n),
             }
         };
         let mut dsts: Vec<Option<(u64, usize)>> = vec![];
@@ -3540,7 +3555,7 @@ impl<'a> Engine<'a> {
                 vcache: attn.then(|| s.alloc_zeros::<f16>(kv)).transpose()?,
                 // Streamed layers keep their raw keys in RAM (KvStream::host_raw).
                 raw_keys: (attn && !kv_stream).then(|| s.alloc_zeros::<f32>(max_ctx * cfg.indexer_head_dim)).transpose()?,
-                block_keys: attn.then(|| s.alloc_zeros::<f32>(max_ctx / cfg.indexer_compress_ratio * cfg.indexer_head_dim + 1)).transpose()?,
+                block_keys: attn.then(|| s.alloc_zeros::<f32>(bk_words(max_ctx, cfg.indexer_compress_ratio, cfg.indexer_head_dim))).transpose()?,
             });
         }
         if kv_stream {

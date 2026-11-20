@@ -19,10 +19,25 @@ __constant__ RopeYarn g_rope;
 // stores x' (attention kernels unchanged) and a streamed layer's host copy holds per-cell records
 // [nkv * hd codes][nkv * hd / 64 fp16 scales]. 0: fp16 K / V, as before.
 __constant__ int g_kvq8;
-// D.S.W13 A7 probe: g_qsaf16 = 1 (BESPOKE_QSA_F16=1, set once at load) rounds every pooled block key to fp16 at its write
-// (stored as f32): the numerics of f16 block keys for the KL / NLL gate before the storage itself is halved.
+// D.S.W13 A7 / neon #2.1b: g_qsaf16 = 1 (BESPOKE_QSA_F16=1, set once at load) stores pooled block keys in fp16
+// (half the VRAM and half the DRAM read bandwidth in qsa_score_*; 0 = f32 as before).
 __constant__ int g_qsaf16;
-__device__ __forceinline__ float qsa_bk(float v) { return g_qsaf16 ? __half2float(__float2half_rn(v)) : v; }
+__device__ __forceinline__ void qsa_bk_store(float* block_keys, size_t idx, float v)
+{
+    if (g_qsaf16) reinterpret_cast<half*>(block_keys)[idx] = __float2half_rn(v);
+    else block_keys[idx] = v;
+}
+__device__ __forceinline__ float4 qsa_bk_load4(const float* block_keys, size_t b, int ihd, int lane)
+{
+    if (g_qsaf16)
+    {
+        uint2 h = ((const uint2*) (reinterpret_cast<const half*>(block_keys) + b * ihd))[lane];
+        float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&h.x));
+        float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&h.y));
+        return make_float4(f0.x, f0.y, f1.x, f1.y);
+    }
+    return ((const float4*) (block_keys + b * ihd))[lane];
+}
 #define KVQ_G 64
 __device__ __forceinline__ size_t kvq_rec(int nkv, int hd) { return (size_t) nkv * hd + (size_t) nkv * (hd / KVQ_G) * 2; }
 // x: this thread's value of a 64-thread-aligned group (threads d .. d of a block, group = d / 64); red: 8+ floats of
@@ -775,7 +790,7 @@ extern "C" __global__ void qsa_blocks(const float* __restrict__ raw_keys, float*
         rope_sc(ang, i, rot, theta, sn, cs);
         v = d < half_r ? tmp[d] * cs - tmp[d + half_r] * sn : tmp[d] * cs + tmp[d - half_r] * sn;
     }
-    block_keys[(size_t) b * ihd + d] = qsa_bk(v);
+    qsa_bk_store(block_keys, (size_t) b * ihd + d, v);
 }
 
 // Scores of query row t over its complete blocks (n_t = (p0 + t + 1) / ratio): one warp per block.
@@ -786,7 +801,7 @@ extern "C" __global__ void qsa_score_rows(const float* __restrict__ iq, const fl
     int t = blockIdx.y, b = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     int nb = (p0 + t + 1) / ratio;
     if (b >= nb) return;
-    const float4 k = ((const float4*) (block_keys + (size_t) b * ihd))[lane];
+    const float4 k = qsa_bk_load4(block_keys, (size_t) b, ihd, lane);
     float tot = 0.f;
     for (int hh = 0; hh < ih; ++hh)
     {
@@ -813,10 +828,23 @@ extern "C" __global__ void qsa_score_tc(const float* __restrict__ iq, const floa
     int t_last = min(T, t0 + 64) - 1;
     int nb_last = (p0 + t_last + 1) / ratio;
     if (b0 >= nb_last) return;
-    for (int i = tid; i < 64 * 128; i += 128)
+    if (g_qsaf16)
     {
-        int r = i >> 7, c = i & 127, b = b0 + r;
-        sK[r][c] = b < nb_last ? __float2half(block_keys[(size_t) b * ihd + c]) : __float2half(0.f);
+        const half* bkh = reinterpret_cast<const half*>(block_keys);
+        for (int i = tid; i < 64 * 16; i += 128)
+        {
+            int r = i >> 4, c = (i & 15) * 8, b = b0 + r;
+            *reinterpret_cast<uint4*>(&sK[r][c]) =
+                b < nb_last ? *reinterpret_cast<const uint4*>(bkh + (size_t) b * ihd + c) : make_uint4(0u, 0u, 0u, 0u);
+        }
+    }
+    else
+    {
+        for (int i = tid; i < 64 * 128; i += 128)
+        {
+            int r = i >> 7, c = i & 127, b = b0 + r;
+            sK[r][c] = b < nb_last ? __float2half(block_keys[(size_t) b * ihd + c]) : __float2half(0.f);
+        }
     }
     wmma::fragment<wmma::accumulator, 16, 16, 16, float> tot[4];
 #pragma unroll

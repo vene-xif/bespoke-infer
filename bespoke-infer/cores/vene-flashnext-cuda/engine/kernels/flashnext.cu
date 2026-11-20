@@ -17,10 +17,25 @@ __constant__ RopeYarn g_rope;
 // stores x' (attention kernels unchanged) and a streamed layer's host copy holds per-cell records
 // [nkv * hd codes][nkv * hd / 64 fp16 scales]. 0: fp16 K / V, as before.
 __constant__ int g_kvq8;
-// D.S.W13 A7 probe: g_qsaf16 = 1 (BESPOKE_QSA_F16=1, set once at load) rounds every pooled block key to fp16 at its write
-// (stored as f32): the numerics of f16 block keys for the KL / NLL gate before the storage itself is halved.
+// D.S.W13 A7 / neon #2.1b: g_qsaf16 = 1 (BESPOKE_QSA_F16=1, set once at load) stores pooled block keys in fp16
+// (half the VRAM and half the DRAM read bandwidth in qsa_score_*; 0 = f32 as before).
 __constant__ int g_qsaf16;
-__device__ __forceinline__ float qsa_bk(float v) { return g_qsaf16 ? __half2float(__float2half_rn(v)) : v; }
+__device__ __forceinline__ void qsa_bk_store(float* block_keys, size_t idx, float v)
+{
+    if (g_qsaf16) reinterpret_cast<half*>(block_keys)[idx] = __float2half_rn(v);
+    else block_keys[idx] = v;
+}
+__device__ __forceinline__ float4 qsa_bk_load4(const float* block_keys, size_t b, int ihd, int lane)
+{
+    if (g_qsaf16)
+    {
+        uint2 h = ((const uint2*) (reinterpret_cast<const half*>(block_keys) + b * ihd))[lane];
+        float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&h.x));
+        float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&h.y));
+        return make_float4(f0.x, f0.y, f1.x, f1.y);
+    }
+    return ((const float4*) (block_keys + b * ihd))[lane];
+}
 #define KVQ_G 64
 __device__ __forceinline__ size_t kvq_rec(int nkv, int hd) { return (size_t) nkv * hd + (size_t) nkv * (hd / KVQ_G) * 2; }
 // x: this thread's value of a 64-thread-aligned group (threads d .. d of a block, group = d / 64); red: 8+ floats of
@@ -656,7 +671,7 @@ extern "C" __global__ void qsa_index(const float* __restrict__ qk_raw, float* __
             rope_sc(ang, i, rot, theta, sn, cs);
             v = d < half_r ? tmp[d] * cs - tmp[d + half_r] * sn : tmp[d] * cs + tmp[d - half_r] * sn;
         }
-        block_keys[(size_t) b * ihd + d] = qsa_bk(v);
+        qsa_bk_store(block_keys, (size_t) b * ihd + d, v);
         __syncthreads();
     }
     for (int hh = 0; hh < ih; ++hh) q_out[hh * ihd + d] = qs[hh * ihd + d];
@@ -1501,7 +1516,7 @@ __device__ __forceinline__ void qsa_score_body(const float* __restrict__ qs, con
 {
     int b = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (b >= prm[3]) return;
-    const float4 k = ((const float4*) (block_keys + (size_t) b * ihd))[lane];
+    const float4 k = qsa_bk_load4(block_keys, (size_t) b, ihd, lane);
     float tot = 0.f;
     for (int hh = 0; hh < ih; ++hh)
     {
@@ -1533,7 +1548,7 @@ extern "C" __global__ void qsa_score_g(const float* __restrict__ qs, const float
     for (int r = 0; r < 8; ++r) { nb[r] = r < t ? prm[8 * r + 3] : 0; nb_hi = max(nb_hi, nb[r]); }
     for (int b = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5); b < nb_hi; b += warps)
     {
-        const float4 k = ((const float4*) (block_keys + (size_t) b * ihd))[lane];
+        const float4 k = qsa_bk_load4(block_keys, (size_t) b, ihd, lane);
 #pragma unroll
         for (int r = 0; r < 8; ++r)
         {
@@ -5670,7 +5685,7 @@ extern "C" __global__ void qsa_index2(const float* __restrict__ qk_raw, float* _
         float sn = sn_s[1][d], cs = cs_s[1][d];
         kv = d < half_r ? tmp[d] * cs - tmp[d + half_r] * sn : tmp[d] * cs + tmp[d - half_r] * sn;
     }
-    block_keys[(size_t) b * ihd + d] = qsa_bk(kv);
+    qsa_bk_store(block_keys, (size_t) b * ihd + d, kv);
 }
 
 // qsa_index2 for the t rows of a verify window in ONE launch (block r = row r; was one single-block launch per row,
@@ -5757,7 +5772,7 @@ extern "C" __global__ void qsa_index2_r(const float* __restrict__ qk_raw, int ni
         float sn = sn_s[1][d], cs = cs_s[1][d];
         kv = d < half_r ? tmp[d] * cs - tmp[d + half_r] * sn : tmp[d] * cs + tmp[d - half_r] * sn;
     }
-    block_keys[(size_t) b * ihd + d] = qsa_bk(kv);
+    qsa_bk_store(block_keys, (size_t) b * ihd + d, kv);
 }
 
 // Greedy pick on device: out_i[0] = argmax (ties: lower index), out_f[0] = its softmax probability. One block, 1024 thr.
