@@ -111,13 +111,13 @@ different agent, Bespoke-Harness is out of scope, the web UI comes after the cor
 - **Cherry:** built by a different agent (own clone `/home/vene/sagework/Bespoke`); not this plan. If you ever touch
   it: cherry has only 31 GB RAM and the owner runs their own apps there — never start a second engine process.
 
-## 5. Where things stand (2026-11-19, gate g14, LOG L-223)
+## 5. Where things stand (2026-11-20, gate g15, LOG L-240; vs g14 L-223)
 
-| Point | Strata | Ours | Gap |
-|---|---|---|---|
-| Prefill 8k / 32k / 128k / 256k tok/s | 2,006 / 2,547 / 2,428 / 2,246 | 2,675 / 2,973 / 2,797 / 2,607 | **+33 / +17 / +15 / +16 %** |
-| Decode sampled ms/token 8k / 32k / 128k / 256k | 10.71 / 10.40 / 11.46 / 12.49 | 10.50 / 10.77 / 12.74 / 12.40 | +2.0 / −3.4 / −10.1 / +0.8 % |
-| Decode greedy ms/token | 9.24 / 9.90 / 11.14 / 10.80 | 10.10 / 10.78 / 11.55 / 12.54 | −8.5 / −8.1 / −3.5 / −13.9 % |
+| Point | Strata (g15) | Ours (g15) | Gap (g15) | Ours (g14) |
+|---|---|---|---|---|
+| Prefill 8k / 32k / 128k / 256k tok/s | 1,904 / 2,596 / 2,543 / 2,344 | **2,645 / 3,052 / 2,829 / 2,834** | **+38.9 / +17.6 / +11.2 / +20.9 %** | 2,675 / 2,973 / 2,797 / 2,607 |
+| Decode sampled ms/token 8k / 32k / 128k / 256k | 10.08 / 10.20 / 11.62 / 11.73 | **10.24 / 10.74 / 12.70 / 11.67** | **−1.6 / −5.1 / −8.5 / +0.5 %** | 10.50 / 10.77 / 12.74 / 12.40 |
+| Decode greedy ms/token (g14 baseline; g15 dabl 128k/256k: ~10.96 / 11.44) | 9.24 / 9.90 / 11.14 / 10.80 | 10.10 / 10.78 / 11.55 / 12.54 (g14) | −8.5 / −8.1 / −3.5 / −13.9 % (g14) | — |
 
 (Gap = how much faster ours is; negative = behind.)
 Prefill is done for now (owner). Decode is the open target: per-round / per-row verify cost (CPU-tier wait, PCIe
@@ -153,7 +153,8 @@ nothing running. Results so far (engine LOG L-230..L-233):
 | #2.2 QSA select rewrite (`c725839`, `a6372ea`) | 2-pass coalesced `float4` radix + SMEM bitonic sort (`qsa_select3`); `dfab.sh` byte-identical; served greedy 128k/256k s11/s22 identical text in all 4 pairs; **dec256k 11.85→11.45 (−3.3%) & 12.46→12.12 ms/t (−2.7%) = −0.81 ms/round mean** | **kept, on** (`BESPOKE_QSA_SEL=2` old, `vfc-qsa4`, L-236) |
 | #2.1b fp16 `block_keys` storage (`5ee3d81`) | real `half` storage (`BESPOKE_QSA_F16=0` off; −192 MiB VRAM at 256k + 2× less `qsa_score_*` DRAM); KL on 4097-tok cases `0.15140→0.15194` (+0.00054, `top1` 0.9094→0.9102), byte-identical vs probe; served greedy **dec128k 11.58→10.96 ms/t (−5.3%)**, **dec256k 11.67→11.44 ms/t (−2.0%)** | **kept, on** (`BESPOKE_QSA_F16=0` off, `vfc-qsaf16`, L-237) |
 | #7 deferred GDN commit + `gdn_rows` barrier cut | deferred `S` commit bit-exact (64/64 spec==plain) but **+0.9–2.3 ms/r SLOWER** (`gdn_commit` is already 0.1 ms at 1,152 CTAs/40 regs; fusing into 36×32-CTA `gdn_rows` hit `REG:255, STACK:112` spills); reverted defer, **kept `gdn_rows` 13→3 barrier cut** (`12.10→11.05 µs/launch`, **−8.7%**, byte-identical) | defer **rejected**, barrier cut **kept** (L-238/L-239) |
-| #5 Graph Hygiene (`3069fff`) | wired `.mlp.gate_sg.weight` + dropped 48 dup tensors (**+62 base resident experts**, `8,382→8,444`, −48 `shared_expert_gate` launches/r); fixed dead `lins()` `gq_quant` + shared `(&xq,&xd)` (**−48 `gq_quant`/r**); fused MTP HC + skipped dead MTP indexer (`mw>0`). GPU-only **byte-identical** (`dfab.sh` KL improved `0.1518→0.1501`); served greedy `dec8k` −0.32 ms/r, `dec256k` **12.08→11.59 ms/t (−4.1%)** | **kept, on** (`vfc-hygiene`, L-239) |
+| #5 Graph Hygiene (`3069fff`) | wired `.mlp.gate_sg.weight` + dropped 48 dup tensors (**+62 base resident experts**, `8,382→8,444` / `8,089→8,151` served, −48 `shared_expert_gate` launches/r); fixed dead `lins()` `gq_quant` + shared `(&xq,&xd)` (**−48 `gq_quant`/r**); fused MTP HC + skipped dead MTP indexer (`mw>0`). GPU-only **byte-identical** (`dfab.sh` KL improved `0.1518→0.1501`); served greedy `dec8k` −0.32 ms/r, `dec256k` **12.08→11.59 ms/t (−4.1%)** | **kept, on** (`vfc-hygiene`, L-239) |
+| #6 `gq_moe_guq` MLP fix (`035eb64`) | restored back-to-back `wg[8], wu[8]` for all types + deduplicated `phase>=16`/`else` body; GPU-only **byte-identical**; clock-locked `ncu` `gq_moe_guq_iq3_xxs_1_lb3` **18.52→17.87 µs (−3.5%, beats pre-L232's 18.00 µs)** | **kept, on** (`vfc-guqfix`, L-240) |
 
 Earlier the same day: draft-policy calibration closed — default policy kept (L-229; WORKLOG entry).
 neon/opts (worktree /home/vene/Projects/Bespoke-neon) holds another agent's unmeasured drafts: use as reference
@@ -172,8 +173,8 @@ verify cost (CPU-tier wait + PCIe staging; CPU forward per post ~145 µs at 8k �
    - `[x]` `#2.1b` real fp16 `block_keys` storage (L-237, `5ee3d81`, `vfc-qsaf16`): KL `0.15140 → 0.15194` (+0.00054, `top1` +0.08%), served greedy **dec128k −5.3% (11.58→10.96 ms/t)**, **dec256k −2.0% (11.67→11.44 ms/t)**. Default on (`BESPOKE_QSA_F16=0` off) and enabled in `configs/shell-vene-gguf.toml` (owner).
 4. **[x] #7 deferred GDN commit + `gdn_rows` barrier cut (L-238).** Done: deferred `S` commit verified bit-exact (64/64) but **rejected** (+0.9 ms/r slower: `gdn_commit` is already 0.1 ms at 1,152 CTAs/40 regs, while fusing into 36×32-CTA `gdn_rows` spilled `REG:255/STACK:112`). Reverted defer; kept clean `gdn_rows` 13→3 barrier cut (`dfab.sh` byte-identical).
 5. **[x] #5 graph hygiene (L-239, `3069fff`, `vfc-hygiene`):** Done & verified GPU-only byte-identical (`dfab.sh` KL `0.1518→0.1501` with +62 base resident experts, `8,382→8,444`). Clock-locked `ncu`: `gdn_rows` `12.10→11.05 µs` (−8.7%), `gq_quant` `5.01→4.02`/layer (−48/r), zero overhead on `gq_route_plan`/`gg_combine_rows`; served `dec256k` `12.08→11.59 ms/t` (−4.1%).
-6. **[~] Loose ends:** bisect the `IQ2_S` `guq` regression of #1 (+3.8%: duplicate `__forceinline__` of `gq_moe_guq_body_u`, `sapply_b` vs `smask4`).
-7. **[ ] Final Strata head-to-head gate (`sim/gate.sh`, sampled mode) + optional `BESPOKE_QSA_F16=1` sampled/64k-NLL check + draft calibration.**
+6. **[x] Loose ends (L-240, `035eb64`, `vfc-guqfix`):** Restored back-to-back `wg[8], wu[8]` for all types in `gq_moe_gu(q)` + deduplicated `phase >= 16`/`else` body (`gq_moe_guq_iq3_xxs_1_lb3` `18.52 → 17.87 µs`, −3.5%, faster than pre-L232's `18.00 µs`, GPU-only byte-identical). (128k/256k text differences between builds confirmed to be free VRAM → elastic slot count → residency hash → CPU/GPU split.)
+7. **[x] Strata head-to-head gate `g15` (`sim/gate.sh g15 sampled 1`, L-240):** Prefill **+38.9 / +17.6 / +11.2 / +20.9%** ahead of Strata (`pf256k` `2,607 → 2,834` tok/s); decode sampled `10.24 / 10.74 / 12.70 / 11.67` ms/t (improved at every depth vs `g14`'s `10.50 / 10.77 / 12.74 / 12.40`, `dec256k` **−5.9% faster** and ahead of Strata by **+0.5%**; at 128k `s11` is `12.29` [−4.4%], while `s22` sampled a wide `2.04 d/r` window vs Strata's `1.21 d/r`). Next: re-run draft-policy calibration on the new verify cost curve (wide `2.0+ d/r` windows at 128k still cost `33.9 ms/r` vs `24.5 ms/r` at `1.6 d/r`).
 
 Method (keep): every change a toggle or an A/B between builds (BIN= in sim/dabl.sh, binaries in
 /mnt/barbara/bespoke/bin); exactness via sim/dfab.sh; kernel time via sim/ncutd.sh (clock-locked); served greedy A/B on
@@ -188,7 +189,7 @@ same-text pairs only (text can differ run to run at 32k+); write what was tried 
 
 ## 9. Machine state right now
 
-- **VENE:** `maya.service` and `strata.service` stopped; GPU free for benchmarking. Saved binaries in `/mnt/barbara/bespoke/bin/`: `vfc-b5a8cf0`, `vfc-neon1`, `vfc-neon2`, `vfc-oomfix`, `vfc-cpu3`, `vfc-qsa3`, `vfc-qsa4`, `vfc-qsaf16`, `vfc-hygiene`. Build/bench worktree `/mnt/barbara/bespoke/wt-plan` (branch wip/vene-plan): push main from cherry, then `git -c user.email=kszmit24@gmail.com merge main` there; build `cargo build --release -p vene-flashnext-cuda` under `flock /mnt/barbara/bespoke/gpu.lock` (`source ~/.cargo/env` first). Served A/Bs: `sim/dabl.sh TAG "arm:VAR=v,..."` (POINTS, SEEDS, MODE — note `POINTS` comma-separated, `SEEDS` space-separated, and `dabl.sh` takes `gpu.lock` internally so do NOT wrap it in outer `flock`!), results `sim/abres.py`; calibration `sim/calib.sh`; Strata head-to-head `sim/gate.sh` / `sim/gate2.sh`. Never `pgrep -f`/`pkill -f` with a pattern from your own command line.
+- **VENE:** `maya.service` and `strata.service` stopped; GPU free for benchmarking. Saved binaries in `/mnt/barbara/bespoke/bin/`: `vfc-b5a8cf0`, `vfc-neon1`, `vfc-neon2`, `vfc-oomfix`, `vfc-cpu3`, `vfc-qsa3`, `vfc-qsa4`, `vfc-qsaf16`, `vfc-hygiene`, `vfc-guqfix`. Build/bench worktree `/mnt/barbara/bespoke/wt-plan` (branch wip/vene-plan): push main from cherry, then `git -c user.email=kszmit24@gmail.com merge main` there; build `cargo build --release -p vene-flashnext-cuda` under `flock /mnt/barbara/bespoke/gpu.lock` (`source ~/.cargo/env` first). Served A/Bs: `sim/dabl.sh TAG "arm:VAR=v,..."` (POINTS, SEEDS, MODE — note `POINTS` comma-separated, `SEEDS` space-separated, and `dabl.sh` takes `gpu.lock` internally so do NOT wrap it in outer `flock`!), results `sim/abres.py`; calibration `sim/calib.sh`; Strata head-to-head `sim/gate.sh` / `sim/gate2.sh`. Never `pgrep -f`/`pkill -f` with a pattern from your own command line.
 - **cherry:** nothing of ours running. Worktrees: `/home/vene/Projects/Bespoke-neon` (`neon/opts`), `Bespoke-wt` (docs).
 
-_Last updated: 2026-11-20 03:56 (Gemini: #5 Graph Hygiene done & kept as L-239 / vfc-hygiene; starting #6 IQ2_S guq bisect)._
+_Last updated: 2026-11-20 05:13 (Gemini: Priorities #1–#6 and Strata head-to-head gate g15 completed & logged as L-234..L-240; paused for owner review)._

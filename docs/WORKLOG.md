@@ -2256,3 +2256,49 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
   First point: NL4 g32 RTN (4.5 bpw, experts only) KL 0.0157, top-1 0.962.
 - Next: resume batch1 / batch2 (plan §13 note), then E0.4 noise floor, E0.6 statistics pass.
 - State: paused by the owner; `e1-iq2s` eval finishing on VENE (exits by itself), nothing queued.
+
+## VENE GGUF optimization queue (#1–#6) + Strata head-to-head gate `g15` · 2026-11-20 (L-234..L-240)
+- **Done:** Executed the agreed HANDOFF §7 priority order on VENE one item at a time (`4887389`..`cbf8ca8`):
+  1. **Cold-256k prefill OOM fix (L-234, `4887389`/`a828d86`, `bin/vfc-oomfix`):** Dropped `pend` (160 MiB), `logits`
+     (32 MiB), and `ng_all` before `moe_rows_gg` + called `ensure_kv_inner(..., false)` from `prefill_impl`. Cold
+     `8k → 256k` completes cleanly (`pf256k` 2,771 tok/s, peak 24,049 MiB, 6,831 base + 398 elastic residents).
+  2. **#3 CPU-tier overhaul (L-235, `62871c1`/`1e51b97`/`68daa64`, `bin/vfc-cpu3`):** Bisected `neon/opts` on live
+     i5-12400F (hard DDR4-3200 floor ~58 µs/expert; rejected 16 KB `SIGNED_IQ3XXS` L1d thrash and `N>=2` YMM spills).
+     Kept lock-free `SpinPool`, zero-alloc doorbell, `CpuScratch`, `quantize_fast`, and 2-row L1d `dot2_sb_n1` (`N==1`):
+     `cpu_gguf_bench` `66.2→64.4 / 71.1→70.7 / 81.8→81.1 µs/expert`, `dfab.sh` byte-identical, served greedy 128k
+     `11.90 → 11.72 ms/t` (−1.5 %). Toggle `BESPOKE_CPU_FAST=0`.
+  3. **#2.2 QSA select rewrite + #2.1b fp16 `block_keys` (L-236/L-237, `c725839`/`a6372ea`/`5ee3d81`/`cbf8ca8`,
+     `bin/vfc-qsa4` & `bin/vfc-qsaf16`):**
+     - `qsa_select3`: 2-pass coalesced `float4` radix + 44 KB SMEM bitonic sort (2.05×–2.91× faster on 3090, 100 %
+       bit-exact; served greedy `dec256k` **−3.0 % / −0.81 ms/round** on identical text). Toggle `BESPOKE_QSA_SEL=2`.
+     - Real `half` `block_keys` storage (`BESPOKE_QSA_F16=1`, default on + in `configs/shell-vene-gguf.toml`): halves
+       `block_keys` VRAM (384 → 192 MiB at 256k ≈ **+92 elastic expert slots**) and halves `qsa_score_*` DRAM traffic;
+       4097-tok KL `+0.00054` (`top1` `+0.08 %`); served greedy **`dec128k` −5.3 % (`11.58 → 10.96 ms/t`)**,
+       **`dec256k` −2.0 % (`11.67 → 11.44 ms/t`)**.
+  4. **#7 Deferred GDN commit + `gdn_rows` barrier cut (L-238, `d28e0ec`/`1399832`):** Deferred `S` commit verified
+     64/64 bit-exact (`gpu-spec-eval`), but rejected (+0.9 ms/r slower: `gdn_commit` is already 0.1 ms at 1,152 CTAs /
+     40 regs across 100 % of SMs, whereas fusing 75.5 MB `S` writes into 36×32-CTA `gdn_rows` ran at 39 % SMs and
+     spilled `REG:255/STACK:112`). Reverted defer; kept `gdn_rows` 13→3 barrier cut (**`12.10 → 11.05 µs/launch`,
+     −8.7 % in clock-locked `ncu`**, byte-identical).
+  5. **#5 Graph Hygiene (L-239, `3069fff`, `bin/vfc-hygiene`):** Wired `.mlp.gate_sg.weight` into `moe_gq` & prefill and
+     dropped 48 duplicate main-layer `.gate`/`.shared_expert_gate` tensors (**−48 launches/r + ~120 MiB VRAM freed →
+     +62 permanent base resident experts, `8,089 → 8,151` served**); fixed dead `gq_quantize` in `lins()` for `mmvq_ok`
+     (`Q6_K`) tensors + shared `(&xq, &xd)` in `moe_gq` (**−48 `gq_quant` launches/r**, `5.01 → 4.02`/layer in `ncu`);
+     switched MTP to `gated_residual_fused` + skipped dead MTP indexer (`mw > 0`). GPU-only byte-identical (`dfab.sh`
+     KL improved `0.151755 → 0.150077`).
+  6. **#6 `gq_moe_guq` MLP fix (L-240, `035eb64`, `bin/vfc-guqfix`):** Restored back-to-back `wg[8], wu[8]` for all
+     types in `gq_moe_gu(q)` + deduplicated `phase >= 16`/`else` body (`gq_moe_guq_iq3_xxs_1_lb3` **`18.52 → 17.87 µs`**,
+     −3.5 %, beats pre-L-232's `18.00 µs`; GPU-only byte-identical).
+- **Measured (`POINTS=8k,32k,128k,256k /mnt/barbara/bespoke/sim/gate.sh g15 sampled 1`, seeds 11 & 22):**
+  - Prefill tok/s (`8k / 32k / 128k / 256k`): Strata `1,904 / 2,596 / 2,543 / 2,344` vs Ours **`2,645 / 3,052 / 2,829 /
+    2,834`** (**`+38.9 / +17.6 / +11.2 / +20.9 %`**; `pf256k` up +8.7 % from `g14`'s `2,607`).
+  - Decode sampled ms/t (`8k / 32k / 128k / 256k`): Strata `10.08 / 10.20 / 11.62 / 11.73` vs Ours **`10.24 / 10.74 /
+    12.70 / 11.67`** (**`−1.6 / −5.1 / −8.5 / +0.5 %`**; improved at every depth vs `g14`'s `10.50 / 10.77 / 12.74 /
+    12.40`, with `dec256k` **−5.9 % faster** and ahead of Strata).
+- **Learned:** At 128k sampled, `s11` is at `12.29 ms/t` (−4.4 % vs Strata, `1.61 d/r`, `24.48 ms/r`), whereas `s22`
+  sampled a wide `2.04 d/r` (`2.59 t/r`) text branch costing `33.92 ms/r` (`13.12 ms/t`) vs Strata's `1.21 d/r`
+  (`21.39 ms/r`, `11.49 ms/t`). Trimming wide draft windows at ≥ 128k (or re-running draft calibration on the new
+  verify curve) is the clear next lever for 128k sampled decode.
+- **State left behind:** Nothing running on VENE (`maya.service` & `strata.service` stopped; `wt-plan` built at
+  `cbf8ca8`, binary saved at `/mnt/barbara/bespoke/bin/vfc-guqfix`).
+- **Next:** Owner review; optional draft-window cap / calibration re-run at ≥ 128k.

@@ -3588,3 +3588,28 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
   - `dec8k`: `23.52 → 23.21 ms/r` (**−0.32 ms/r**); `dec128k`: `23.79 → 24.21 ms/r` (+0.05 extra `d/r` on shifted
     greedy text from +62 residents); `dec256k`: **`12.08 → 11.59 ms/t` (−4.1 %, `25.77 → 25.57 ms/r`)**.
 - Saved as `bin/vfc-hygiene`. Kept on by default.
+
+## L-240 · Neon #6 `gq_moe_guq` MLP fix (`IQ3_XXS` −3.5 %) + `g15` head-to-head gate vs Strata
+- **#6 `gq_moe_guq` fix (`035eb64`, `bin/vfc-guqfix`):**
+  - Clock-locked `ncu` between `vfc-b5a8cf0` (pre-L-232) and `vfc-hygiene` showed `gq_moe_guq_iq3_xxs_1_lb3` had
+    regressed `+2.9 %` (`18.00 → 18.52 µs`) because L-232 reused a single `w[8]` array for non-`IQ2_S` types (saving
+    zero occupancy since `__launch_bounds__(512, 3)` already caps registers at `REG:40, STACK:0`, while serializing
+    `grow` and `urow` memory fetches) and double-inlined `gq_moe_guq_body_u` across `phase >= 16` and `else`.
+  - Restored back-to-back `wg[8], wu[8]` decoding for all types in `gq_moe_gu` / `gq_moe_guq` and deduplicated the
+    `phase >= 16` / `else` loop into one inlined body.
+  - GPU-only (`BESPOKE_GQ_CPU=0`, `en_prose_129`) vs `vfc-hygiene`: **BYTE-IDENTICAL**.
+  - Clock-locked `ncu` (`en_prose_129`, `NL=600`): `gq_moe_guq_iq3_xxs_1_lb3` **`18.52 → 17.87 µs/launch` (−3.5 %,
+    faster than pre-L-232's `18.00 µs`)**; total `IQ2_S + IQ3_XXS` `10,825.8 → 10,720.9 µs` (−105 µs).
+- **Head-to-head gate `g15` vs Strata (`POINTS=8k,32k,128k,256k sim/gate.sh g15 sampled 1`, seeds 11 & 22):**
+  - Base resident expert cache in serving config: **`8,089 → 8,151` slots (+62 base residents)** + **`+92` elastic
+    slots at 256k** from fp16 `block_keys`.
+  - **Prefill (tok/s, mean of s11/s22):**
+    - `8k`: Strata `1,904` vs Ours **`2,645` (+38.9 %)** (s11 `1891 vs 2552`, s22 `1918 vs 2739`)
+    - `32k`: Strata `2,596` vs Ours **`3,052` (+17.6 %)** (s11 `2631 vs 3068`, s22 `2560 vs 3036`)
+    - `128k`: Strata `2,543` vs Ours **`2,829` (+11.2 %)** (s11 `2613 vs 2957`, s22 `2474 vs 2700`)
+    - `256k`: Strata `2,344` vs Ours **`2,834` (+20.9 %)** (s11 `2381 vs 2885`, s22 `2306 vs 2783`; up from `2,607` in `g14`, **+8.7 % faster**)
+  - **Decode sampled (ms/token, mean of s11/s22):**
+    - `8k`: Strata `10.08` (`2.22 t/r`, `1.52 d/r`) vs Ours **`10.24`** (`2.51 t/r`, `2.07 d/r`; s11 `10.48`, s22 **`10.00` [+2.1 %]**; improved from `10.50` in `g14`) — **gap −1.6 %**
+    - `32k`: Strata `10.20` (`2.20 t/r`, `1.60 d/r`) vs Ours **`10.74`** (`2.43 t/r`, `2.01 d/r`; s11 `10.60`, s22 `10.89`; improved from `10.77` in `g14`) — **gap −5.1 %**
+    - `128k`: Strata `11.62` (`1.90 t/r`, `1.35 d/r`) vs Ours **`12.70`** (`2.29 t/r`, `1.83 d/r`; s11 **`12.29` [gap −4.4 %, `1.99 t/r`, `1.61 d/r`, `24.48 ms/r`]**, s22 `13.12` [`2.59 t/r`, `2.04 d/r`, `33.92 ms/r` vs Strata's `1.86 t/r`, `1.21 d/r`]; improved from `12.74` / −10.1 % in `g14`) — **gap −8.5 %**
+    - `256k`: Strata `11.73` (`2.16 t/r`, `1.58 d/r`) vs Ours **`11.67`** (`2.34 t/r`, `1.90 d/r`; s11 `11.61`, s22 `11.73`; improved from `12.40` in `g14`, **−5.9 % faster**) — **gap +0.5 % (ahead of Strata)**
