@@ -397,11 +397,15 @@ unsafe fn dot_rows(ty: u32, row: *const u8, k: usize, x: &[XRow], acc: &mut [f32
 /// x [k] → int8 [k] (in `ty`'s layout), one scale per qb_of(ty) values (|x| max → 127), sums per 32 values. AVX2:
 /// round to nearest even (cvtps2dq), packed as ggml's quantize_row_q8_0.
 fn quantize(ty: u32, x: &[f32], q: &mut [i8], d: &mut [f32], s: &mut [i32]) {
-    unsafe { quantize_avx2(ty, x, q, d, s) }
+    unsafe { quantize_avx2(ty, x, q, d, s, true) }
+}
+
+fn quantize_fast(ty: u32, x: &[f32], q: &mut [i8], d: &mut [f32], s: &mut [i32]) {
+    unsafe { quantize_avx2(ty, x, q, d, s, ty == T_Q2_0) }
 }
 
 #[target_feature(enable = "avx2,fma,avxvnni")]
-unsafe fn quantize_avx2(ty: u32, x: &[f32], q: &mut [i8], d: &mut [f32], s: &mut [i32]) {
+unsafe fn quantize_avx2(ty: u32, x: &[f32], q: &mut [i8], d: &mut [f32], s: &mut [i32], need_s: bool) {
     let qb = qb_of(ty);
     let absm = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffff));
     let perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
@@ -424,7 +428,7 @@ unsafe fn quantize_avx2(ty: u32, x: &[f32], q: &mut [i8], d: &mut [f32], s: &mut
             _mm256_storeu_si256(qo.add(c) as *mut __m256i, p);
         }
     }
-    if ty == T_Q2_0 {
+    if need_s {
         for (i, o) in s.iter_mut().enumerate().take(x.len() / 32) {
             let v = _mm256_loadu_si256(q.as_ptr().add(32 * i) as *const __m256i);
             *o = hsum_i(dpbusd_acc(_mm256_setzero_si256(), ones, v));
@@ -641,7 +645,7 @@ fn forward_fast_pipe(pool: &SpinPool, jobs: &[Job], x: &[f32], h: usize, inter: 
             if (row_mask & (1u16 << r)) == 0 {
                 continue;
             }
-            quantize(ty_gu, &x[r * h..(r + 1) * h], &mut sc.xq[r * h..(r + 1) * h],
+            quantize_fast(ty_gu, &x[r * h..(r + 1) * h], &mut sc.xq[r * h..(r + 1) * h],
                      &mut sc.xd[r * h / qg..(r + 1) * h / qg], &mut sc.xs[r * h / 32..(r + 1) * h / 32]);
         }
         sc.starts.clear();
@@ -731,7 +735,7 @@ fn forward_fast_pipe(pool: &SpinPool, jobs: &[Job], x: &[f32], h: usize, inter: 
                         for r in s0..s0 + k {
                             unsafe {
                                 let src = std::slice::from_raw_parts(hp.0.add(r * inter), inter);
-                                quantize(ty_dn, src, std::slice::from_raw_parts_mut(hqp.0.add(r * inter), inter),
+                                quantize_fast(ty_dn, src, std::slice::from_raw_parts_mut(hqp.0.add(r * inter), inter),
                                          std::slice::from_raw_parts_mut(hdp.0.add(r * inter / qd), inter / qd),
                                          std::slice::from_raw_parts_mut(hsp.0.add(r * inter / 32), inter / 32));
                             }
@@ -872,7 +876,7 @@ pub fn forward(pool: &SpinPool, jobs: &[Job], x: &[f32], h: usize, inter: usize,
                         for r in s0..s0 + k {
                             unsafe {
                                 let src = std::slice::from_raw_parts(hp.0.add(r * inter), inter);
-                                quantize(ty_dn, src, std::slice::from_raw_parts_mut(hqp.0.add(r * inter), inter),
+                                quantize_fast(ty_dn, src, std::slice::from_raw_parts_mut(hqp.0.add(r * inter), inter),
                                          std::slice::from_raw_parts_mut(hdp.0.add(r * inter / qd), inter / qd),
                                          std::slice::from_raw_parts_mut(hsp.0.add(r * inter / 32), inter / 32));
                             }
