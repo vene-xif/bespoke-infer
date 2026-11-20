@@ -151,6 +151,10 @@ non-resident experts once per pass takes ~2.0 s at 24 GB/s, hidden behind comput
 - **Benchmarks:** interleaved head-to-head vs Maya (MTP off on both until P4), seeds 11 / 22, points 8k / 32k / 128k /
   256k, sampled at Tencent's defaults (temperature 0.9, top-p 1.0) on both, ≥ 2 reps. One engine on VENE at a time,
   under `flock /mnt/barbara/bespoke/gpu.lock`. Never build during a benchmark.
+- **Kernel records (owner, 2026-11-20):** every kernel / GEMM written for this core is recorded in
+  `bespoke-infer/kernel-kb/` per its README: one record per attempt (failed ones too) with the draft / refine stage and
+  the measured bottleneck state, hardware facts under `hardware/sm86/`, dead ends one line each, the index updated,
+  and a manifest at the end of each expedition. In addition to the LOG, not instead of it.
 - Engram table: on disk, read page by page; a configurable hot set of at most 500 MB in RAM (the Flash Next rule,
   `ngram-no-ram`).
 

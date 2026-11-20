@@ -2332,3 +2332,13 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
   - `/mnt/chonker` is an SN850X behind ntfs-3g; `/mnt/barbara` (NV2, btrfs) has 450 GB free for a copy if P0.1 says so.
 - **State left behind:** nothing running on VENE; Maya not started.
 - **Next:** P0 (file placement, Maya baseline MTP off, KL reference + noise floor, routing profile, Engram I/O, SPEC).
+
+## 2026-11-20 — kernel knowledge base set up (Claude, cherry)
+
+- **Asked (owner):** for every kernel / GEMM written for Hy4, follow the kernel-record protocol (records per attempt,
+  draft / refine, measured state, hardware facts per platform, dead ends, index, manifest); the KB lives in
+  bespoke-infer.
+- **Done:** `bespoke-infer/kernel-kb/` with README (the schema and rules), `index.md`, `deadends.md`, `records/`,
+  and three sourced `hardware/sm86/` facts from existing LOG measurements (tensor throughput L-141, DRAM / PCIe,
+  host CPU-tier floor L-235). Rule added to `docs/plans/hy4-core.md` §2 and `bespoke-infer/CLAUDE.md`.
+- **Next:** unchanged (Hy4 P0).
