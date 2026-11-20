@@ -160,7 +160,8 @@ check("named tool_choice not in tools → 400", code == 400, f"{code} {text[:200
 # llama.cpp native endpoints (WORKPLAN 1.4), following Pi's classifier (pi-ai llama-cpp-classify.ts).
 code, text = call("GET", "/props")
 pr = json.loads(text) if code == 200 else {}
-check("/props chat_template and n_ctx", code == 200 and "enable_thinking" in pr.get("chat_template", "")
+# Qwen's template reads enable_thinking; Hy4's (":opensource" markup) reads reasoning_effort.
+check("/props chat_template and n_ctx", code == 200 and any(k in pr.get("chat_template", "") for k in ("enable_thinking", "reasoning_effort"))
       and pr.get("default_generation_settings", {}).get("n_ctx") == n_ctx, text[:200])
 def tok(content):
     c, t = call("POST", "/tokenize", {"content": content, "add_special": False, "parse_special": False})
@@ -174,7 +175,7 @@ code, text = call("POST", "/apply-template", {"messages": [{"role": "system", "c
                                                         {"role": "user", "content": "Is water wet?"}],
                                            "chat_template_kwargs": {"enable_thinking": False}})
 prompt = json.loads(text).get("prompt", "") if code == 200 else ""
-check("/apply-template renders with thinking off", code == 200 and prompt.endswith("</think>\n\n"), repr(prompt[-80:]))
+check("/apply-template renders with thinking off", code == 200 and prompt.endswith(("</think>\n\n", "</think:opensource>")), repr(prompt[-80:]))
 code, text = call("POST", "/completion", {"prompt": prompt, "n_predict": 1, "n_probs": 256, "post_sampling_probs": False,
                                        "cache_prompt": True, "temperature": 0})
 cp = json.loads(text).get("completion_probabilities", []) if code == 200 else []

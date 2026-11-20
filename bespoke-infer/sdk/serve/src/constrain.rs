@@ -388,7 +388,13 @@ pub fn grammar(spec: &Spec) -> Result<Option<Built>> {
         format!("start: {body}")
     } else if spec.in_reasoning {
         rules.push("think_text: /(.|\\n)*/".into());
-        rules.push("ws: /[ \\t\\r\\n]*/".into());
+        // Hy4's template puts nothing between the reasoning and the answer; an unbounded gap lets a model that would
+        // rather answer than call spin on newlines until max_tokens.
+        if spec.toks.hy4.is_some() {
+            rules.push("ws: /[ \\n]{0,2}/".into());
+        } else {
+            rules.push("ws: /[ \\t\\r\\n]*/".into());
+        }
         let te = if spec.toks.hy4.is_some() { "</think:opensource>" } else { "</think>" };
         format!("start: think_text {} ws ({body})", SpecialToks::piece(spec.toks.think_end, te))
     } else {
