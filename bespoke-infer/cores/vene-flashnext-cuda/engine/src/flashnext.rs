@@ -3454,10 +3454,14 @@ impl<'a> Engine<'a> {
                 dense.insert(an.replace(".in_proj_a.weight", ".in_proj_ab.weight"), Dense { data: m, wtype, shape: vec![2 * out, inp] });
             }
         }
-        // D.S.W10 M3: the router and the shared-expert gate of each MoE layer concatenated (512 + 1 rows, f16 / bf16) for one
-        // verify GEMV; prefill and single-row decode keep the separate tensors. BESPOKE_ROUTER_SG=0: off.
+        // D.S.W10 M3 / neon #5: the router and the shared-expert gate of each MoE layer concatenated (512 + 1 rows,
+        // f16 / bf16) for one GEMV; in GGUF gq mode both moe_gq and prefill read gate_sg directly, so dropping the
+        // 48 main-layer separate tensors frees ~120 MiB VRAM (~58 extra resident expert slots at every depth).
+        // BESPOKE_ROUTER_SG=0: off; BESPOKE_GQ_GATE_SG=0: keep separate tensors for moe_gq.
+        let drop_sep_gate = !gg_lin.is_empty() && crate::gguf::gq_on() && std::env::var("BESPOKE_GQ_GATE_SG").as_deref() != Ok("0");
         if std::env::var("BESPOKE_ROUTER_SG").as_deref() != Ok("0") {
             let names: Vec<String> = dense.keys().filter(|n| n.ends_with(".mlp.gate.weight")).cloned().collect();
+            let main_pfx = format!("{P}.layers.");
             for gn in names {
                 let sn = gn.replace(".mlp.gate.weight", ".mlp.shared_expert_gate.weight");
                 let (Some(dg), Some(dsg)) = (dense.get(&gn), dense.get(&sn)) else { continue };
@@ -3470,6 +3474,10 @@ impl<'a> Engine<'a> {
                 s.memcpy_dtod(&dsg.data, &mut m.slice_mut(o1 * inp..(o1 + o2) * inp))?;
                 let wtype = dg.wtype;
                 dense.insert(gn.replace(".mlp.gate.weight", ".mlp.gate_sg.weight"), Dense { data: m, wtype, shape: vec![o1 + o2, inp] });
+                if drop_sep_gate && gn.starts_with(&main_pfx) {
+                    dense.remove(&gn);
+                    dense.remove(&sn);
+                }
             }
         }
         if packed.0 + packed.3 > 0 {
@@ -5733,14 +5741,12 @@ impl<'a> Engine<'a> {
             b.arg(&mut rs).arg(&e2).arg(&hi).arg(&hci).arg(&one);
             unsafe { b.launch(cfg1(hc * h, 256))? };
         }
-        let (mixed, inj) = self.gated_residual("mtp.layers.0.attn_hyper_connection", &rs, true)?;
+        let (mixed, inj) = self.gated_residual_fused("mtp.layers.0.attn_hyper_connection", &mut rs, None, true)?;
         let out = self.attention(lm, &mixed)?;
-        self.inject(&mut rs, &out, inj.as_ref().unwrap())?;
-        let (mixed, inj) = self.gated_residual("mtp.layers.0.mlp_hyper_connection", &rs, true)?;
+        let (mixed, inj) = self.gated_residual_fused("mtp.layers.0.mlp_hyper_connection", &mut rs, Some((&out, inj.as_ref().unwrap())), true)?;
         let out = self.moe(lm, &mixed)?;
-        self.inject(&mut rs, &out, inj.as_ref().unwrap())?;
+        let (mixed, _) = self.gated_residual_fused("mtp.hyper_connection_mixer", &mut rs, Some((&out, inj.as_ref().unwrap())), false)?;
         s.memcpy_dtod(&rs, &mut self.last_hs)?;
-        let (mixed, _) = self.gated_residual("mtp.hyper_connection_mixer", &rs, false)?;
         // Greedy drafts over the draft-head subset when one is loaded (indices mapped back in mtp_run / topk).
         let dh = greedy && self.dvocab.is_some() && !bespoke_cpu::ab_feature("fullhead");
         let lg = if dh { self.gemv("mtp.draft_head", &mixed)? } else { self.lin("lm_head", &mixed)? };
@@ -5788,12 +5794,25 @@ impl<'a> Engine<'a> {
     fn attention(&mut self, l: usize, x: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
         let c = self.cfg.clone();
         let p = format!("{}.self_attn", layer_name(&c, l));
-        let mut pr = self.lins(&[format!("{p}.q_proj"), format!("{p}.k_proj"), format!("{p}.v_proj"), format!("{p}.indexer.index_qk_proj")], x, 1)?;
-        let (qk_ix, v_raw, k_raw, q_raw) = (pr.pop().unwrap(), pr.pop().unwrap(), pr.pop().unwrap(), pr.pop().unwrap());
+        // Neon #5: MTP with dense sliding window (mw > 0) never reads QSA indexer outputs — skip index_qk_proj + qsa_index.
+        let skip_ix = l == c.num_hidden_layers && mtp_dense_window() > 0 && std::env::var("BESPOKE_MTP_SKIP_IX").as_deref() != Ok("0");
+        let (q_raw, k_raw, v_raw, qk_ix) = if skip_ix {
+            let mut pr = self.lins(&[format!("{p}.q_proj"), format!("{p}.k_proj"), format!("{p}.v_proj")], x, 1)?;
+            let (v, k, q) = (pr.pop().unwrap(), pr.pop().unwrap(), pr.pop().unwrap());
+            (q, k, v, None)
+        } else {
+            let mut pr = self.lins(&[format!("{p}.q_proj"), format!("{p}.k_proj"), format!("{p}.v_proj"), format!("{p}.indexer.index_qk_proj")], x, 1)?;
+            let (ix, v, k, q) = (pr.pop().unwrap(), pr.pop().unwrap(), pr.pop().unwrap(), pr.pop().unwrap());
+            (q, k, v, Some(ix))
+        };
         self.mark_ev("a_proj")?;
         use cudarc::driver::DevicePtr;
         let prm = self.prm_dev.device_ptr(&self.gpu.stream).0;
-        let att = self.attention_core(l, &q_raw.slice(..), &k_raw.slice(..), &v_raw.slice(..), &qk_ix.slice(..), prm, self.pos)?;
+        let ix_v = match qk_ix.as_ref() {
+            Some(b) => b.slice(..),
+            None => q_raw.slice(0..0),
+        };
+        let att = self.attention_core(l, &q_raw.slice(..), &k_raw.slice(..), &v_raw.slice(..), &ix_v, prm, self.pos)?;
         let o = self.lin(&format!("{p}.o_proj"), &att)?;
         self.mark_ev("a_oproj")?;
         Ok(o)
@@ -6192,26 +6211,31 @@ impl<'a> Engine<'a> {
                 .arg(&rot).arg(&prm).arg(&theta).arg(&eps).arg(&kvpt).arg(&hk).arg(&hv);
             unsafe { b.launch(grid(nh + nkv, hd as u32, (hd * 4) as u32))? };
         }
-        // QSA indexer: always maintained (raw keys, block keys); selection used once the budget is exceeded.
-        let (ih, ihd, ratio) = (c.indexer_n_heads, c.indexer_head_dim, c.indexer_compress_ratio);
-        let mut iq = tmp::<f32>(&self.gpu.stream, ih * ihd)?;
-        let iqn = dget(&self.dense, &format!("{p}.indexer.q_layernorm.weight"))?;
-        let ikn = dget(&self.dense, &format!("{p}.indexer.k_layernorm.weight"))?;
-        let irot = (ihd as f64 * c.rope_parameters.partial_rotary_factor) as i32;
-        let (ihi, ihdi, ratioi) = (ih as i32, ihd as i32, ratio as i32);
-        {
-            let raw = self.raw_keys_ptr(l);
-            let st = &mut self.layers[l];
-            let mut b = s.launch_builder(&self.k.qsa_index);
-            b.arg(qk_ix).arg(&raw).arg(st.block_keys.as_mut().unwrap()).arg(&iqn.data).arg(&ikn.data)
-                .arg(&iqn.wtype).arg(&mut iq).arg(&ihi).arg(&ihdi).arg(&ratioi).arg(&irot).arg(&prm).arg(&theta).arg(&eps);
-            let cfg = if Self::qsa_index_old() { grid(1, ihd as u32, ((ih + 1) * ihd * 4) as u32) } else { grid(1, (ih * ihd) as u32, 0) };
-            unsafe { b.launch(cfg)? };
-        }
-        self.mark_ev("a_prep_index")?;
-        let n_vis = pos + 1;
         // the MTP draft layer: Strata's dense window (mtp_dense_window), the cells as an explicit selection
         let mw = if l == c.num_hidden_layers { mtp_dense_window() } else { 0 };
+        // QSA indexer: maintained for all QSA layers; skipped for MTP when mw > 0 (dense window never reads raw/block keys).
+        let (ih, ihd, ratio) = (c.indexer_n_heads, c.indexer_head_dim, c.indexer_compress_ratio);
+        let (ihi, ihdi, ratioi) = (ih as i32, ihd as i32, ratio as i32);
+        let mut iq = if mw > 0 && qk_ix.is_empty() {
+            None
+        } else {
+            let mut iq = tmp::<f32>(&self.gpu.stream, ih * ihd)?;
+            let iqn = dget(&self.dense, &format!("{p}.indexer.q_layernorm.weight"))?;
+            let ikn = dget(&self.dense, &format!("{p}.indexer.k_layernorm.weight"))?;
+            let irot = (ihd as f64 * c.rope_parameters.partial_rotary_factor) as i32;
+            {
+                let raw = self.raw_keys_ptr(l);
+                let st = &mut self.layers[l];
+                let mut b = s.launch_builder(&self.k.qsa_index);
+                b.arg(qk_ix).arg(&raw).arg(st.block_keys.as_mut().unwrap()).arg(&iqn.data).arg(&ikn.data)
+                    .arg(&iqn.wtype).arg(&mut iq).arg(&ihi).arg(&ihdi).arg(&ratioi).arg(&irot).arg(&prm).arg(&theta).arg(&eps);
+                let cfg = if Self::qsa_index_old() { grid(1, ihd as u32, ((ih + 1) * ihd * 4) as u32) } else { grid(1, (ih * ihd) as u32, 0) };
+                unsafe { b.launch(cfg)? };
+            }
+            Some(iq)
+        };
+        self.mark_ev("a_prep_index")?;
+        let n_vis = pos + 1;
         let dense = mw == 0 && n_vis <= c.indexer_budget;
         let max_sel = if mw > 0 { mw } else { c.indexer_budget + ratio };
         let mut sel = tmp::<i32>(&self.gpu.stream, max_sel)?;
@@ -6221,6 +6245,7 @@ impl<'a> Engine<'a> {
             b.arg(&mut sel).arg(&prm).arg(&mwi);
             unsafe { b.launch(grid(mw.div_ceil(256).min(128), 256, 0))? };
         } else if !dense {
+            let iq = iq.as_mut().unwrap();
             // Grids sized for the whole context; kernels read the live counts from the params buffer.
             let nb_max = self.kv_cap / ratio;
             let mut scores = tmp::<f32>(&self.gpu.stream, nb_max.max(1))?;
@@ -6229,11 +6254,11 @@ impl<'a> Engine<'a> {
                 if Self::qsa_g() {
                     let (nb_maxi, one) = (nb_max as i32, 1i32);
                     let mut b = s.launch_builder(&self.k.qsa_score_g);
-                    b.arg(&iq).arg(st.block_keys.as_ref().unwrap()).arg(&mut scores).arg(&prm).arg(&ihi).arg(&ihdi).arg(&nb_maxi).arg(&one);
+                    b.arg(&*iq).arg(st.block_keys.as_ref().unwrap()).arg(&mut scores).arg(&prm).arg(&ihi).arg(&ihdi).arg(&nb_maxi).arg(&one);
                     unsafe { b.launch(grid(QSA_G_CTAS.min(nb_max.div_ceil(8)).max(1), 256, 0))? };
                 } else {
                     let mut b = s.launch_builder(&self.k.qsa_score);
-                    b.arg(&iq).arg(st.block_keys.as_ref().unwrap()).arg(&mut scores).arg(&prm).arg(&ihi).arg(&ihdi);
+                    b.arg(&*iq).arg(st.block_keys.as_ref().unwrap()).arg(&mut scores).arg(&prm).arg(&ihi).arg(&ihdi);
                     unsafe { b.launch(grid(nb_max.div_ceil(8).max(1), 256, 0))? };
                 }
             }
@@ -7838,16 +7863,39 @@ impl<'a> Engine<'a> {
     }
 
     /// G.S: several linears on the same input (q / k / v / indexer, GDN qkv / z, shared gate / up): the int8 input is
-    /// quantized once for every gq-eligible GGUF linear among them; others go through lin / lin_rows as usual.
+    /// quantized once for every gq-eligible (non-MMVQ) GGUF linear among them; others go through MMVQ or lin / lin_rows.
     pub(crate) fn lins(&self, names: &[String], x: &CudaSlice<f32>, rows: usize) -> Result<Vec<CudaSlice<f32>>> {
+        self.lins_with_q(names, x, rows, None)
+    }
+
+    /// As `lins`, optionally reusing a pre-quantized `(xq, xd, k)` pair (neon #5: avoids 48 duplicate `gq_quant`
+    /// launches/round between routed and shared experts in `moe_gq`). Also skips `gq_quantize` for `mmvq_ok` tensors.
+    pub(crate) fn lins_with_q(
+        &self,
+        names: &[String],
+        x: &CudaSlice<f32>,
+        rows: usize,
+        pre_q: Option<(&CudaSlice<i32>, &CudaSlice<f32>, usize)>,
+    ) -> Result<Vec<CudaSlice<f32>>> {
         let k = self.gg_k.as_ref();
         let gq_of = |n: &String| -> Option<&crate::gguf::GgTensor> {
             let t = self.gg_lin.get(n)?;
-            (crate::gguf::gq_on() && t.gq && t.in_perm.is_none() && k?.gq.contains_key(&t.ty)).then_some(t)
+            (crate::gguf::gq_on() && t.gq && !Self::mmvq_ok(t) && t.in_perm.is_none() && k?.gq.contains_key(&t.ty)).then_some(t)
         };
         let shared_k = names.iter().filter_map(gq_of).map(|t| t.k).next();
-        let q = match shared_k {
-            Some(kk) if names.iter().filter_map(gq_of).all(|t| t.k == kk) => Some(self.gq_quantize(x, kk, rows)?),
+        let owned_q = match shared_k {
+            Some(kk) if names.iter().filter_map(gq_of).all(|t| t.k == kk) => {
+                if pre_q.is_some_and(|(_, _, pk)| pk == kk) {
+                    None
+                } else {
+                    Some(self.gq_quantize(x, kk, rows)?)
+                }
+            }
+            _ => None,
+        };
+        let q: Option<(&CudaSlice<i32>, &CudaSlice<f32>)> = match (&owned_q, pre_q, shared_k) {
+            (Some((xq, xd)), _, _) => Some((xq, xd)),
+            (None, Some((xq, xd, pk)), Some(kk)) if pk == kk && names.iter().filter_map(gq_of).all(|t| t.k == kk) => Some((xq, xd)),
             _ => None,
         };
         let s_own = self.st();
@@ -7859,18 +7907,22 @@ impl<'a> Engine<'a> {
         };
         names
             .iter()
-            .map(|n| match (gq_of(n), &q) {
-                (Some(t), _) if Self::mmvq_ok(t) && q81.as_ref().is_some_and(|(k, _)| *k == t.k) => {
-                    let mut y = tmp::<f32>(s, rows * t.n)?;
-                    self.mmvq_launch(t, &q81.as_ref().unwrap().1, &mut y, rows)?;
-                    Ok(y)
+            .map(|n| {
+                if let Some(t) = self.gg_lin.get(n) {
+                    if Self::mmvq_ok(t) && q81.as_ref().is_some_and(|(kk, _)| *kk == t.k) {
+                        let mut y = tmp::<f32>(s, rows * t.n)?;
+                        self.mmvq_launch(t, &q81.as_ref().unwrap().1, &mut y, rows)?;
+                        return Ok(y);
+                    }
                 }
-                (Some(t), Some((xq, xd))) => {
-                    let mut y = tmp::<f32>(s, rows * t.n)?;
-                    self.gq_gemv_launch(t, &k.unwrap().gq[&t.ty], xq, xd, &mut y, rows)?;
-                    Ok(y)
+                match (gq_of(n), q) {
+                    (Some(t), Some((xq, xd))) => {
+                        let mut y = tmp::<f32>(s, rows * t.n)?;
+                        self.gq_gemv_launch(t, &k.unwrap().gq[&t.ty], xq, xd, &mut y, rows)?;
+                        Ok(y)
+                    }
+                    _ => if rows == 1 { self.lin(n, x) } else { self.lin_rows(n, x, rows) },
                 }
-                _ => if rows == 1 { self.lin(n, x) } else { self.lin_rows(n, x, rows) },
             })
             .collect()
     }
@@ -8065,9 +8117,10 @@ impl<'a> Engine<'a> {
         let sg = self.gemv_t(&format!("{p}.shared_expert_gate.weight"), x, t)?;
         let mut out = tmp::<f32>(&s, t * h)?;
         {
+            let (one, zero) = (1i32, 0i32);
             let k = self.gg_k.as_ref().unwrap();
             let mut b = s.launch_builder(&k.combine_rows);
-            b.arg(&yd).arg(&wts).arg(&sg).arg(&d1).arg(&nri).arg(&hi).arg(&ti).arg(&mut out);
+            b.arg(&yd).arg(&wts).arg(&sg).arg(&d1).arg(&nri).arg(&hi).arg(&ti).arg(&mut out).arg(&one).arg(&zero);
             unsafe { b.launch(cfg1(t * h, 256))? };
         }
         self.mark("moe")?;
@@ -8112,9 +8165,14 @@ impl<'a> Engine<'a> {
         } else {
             None
         };
-        let logits = self.gemv_t(&format!("{p}.gate.weight"), x, t)?;
+        let sgn = format!("{p}.gate_sg.weight");
+        let merged_sg = self.dense.contains_key(&sgn) && std::env::var("BESPOKE_GQ_GATE_SG").as_deref() != Ok("0");
+        let logits = if merged_sg { self.gemv_t(&sgn, x, t)? } else { self.gemv_t(&format!("{p}.gate.weight"), x, t)? };
+        let ld_sg: i32 = if merged_sg { c.num_experts as i32 + 1 } else { 0 };
         self.mts("R gemv")?;
-        router_dump(&s, l, x, &logits, t)?;
+        if !merged_sg {
+            router_dump(&s, l, x, &logits, t)?;
+        }
         let (n, kk) = (c.num_experts as i32, nr as i32);
         let base = l * 8 * nr;
         let mut wts = tmp::<f32>(&s, nq)?;
@@ -8128,7 +8186,7 @@ impl<'a> Engine<'a> {
             let rw = route_warp_on(n, kk);
             let rows_rw = t as i32;
             let mut b = s.launch_builder(if rw { &self.k.route_warp } else { &self.k.route });
-            b.arg(&logits).arg(&n).arg(&kk).arg(&mut idx).arg(&mut wts).arg(&0i32);
+            b.arg(&logits).arg(&n).arg(&kk).arg(&mut idx).arg(&mut wts).arg(&ld_sg);
             if rw {
                 b.arg(&rows_rw);
             }
@@ -8138,7 +8196,7 @@ impl<'a> Engine<'a> {
                 let mut i2 = tmp::<i32>(&s, nq)?;
                 let mut w2 = tmp::<f32>(&s, nq)?;
                 let mut b = s.launch_builder(&self.k.route);
-                b.arg(&logits).arg(&n).arg(&kk).arg(&mut i2).arg(&mut w2).arg(&0i32);
+                b.arg(&logits).arg(&n).arg(&kk).arg(&mut i2).arg(&mut w2).arg(&ld_sg);
                 unsafe { b.launch(grid(t, 512, 0))? };
                 let (a, bb) = (s.clone_dtoh(&idx)?, s.clone_dtoh(&i2)?);
                 let (wa, wb) = (s.clone_dtoh(&wts)?, s.clone_dtoh(&w2)?);
@@ -8223,7 +8281,7 @@ impl<'a> Engine<'a> {
             let mut rec = self.rec_all.slice_mut(base..base + nq);
             let range = self.gg_range.as_ref().unwrap();
             let mut b = s.launch_builder(&k.route_plan);
-            b.arg(&logits).arg(&n).arg(&kk).arg(&mut idx).arg(&mut wts).arg(&ti).arg(&last_idx)
+            b.arg(&logits).arg(&n).arg(&kk).arg(&mut idx).arg(&mut wts).arg(&ld_sg).arg(&ti).arg(&last_idx)
                 .arg(&xp).arg(&hi2).arg(&li).arg(&self.resid_dev).arg(&host).arg(&seq)
                 .arg(&self.cache.slot_tab).arg(&self.stage_tab_dev).arg(&mut self.stage_ctr).arg(&nst).arg(&store).arg(range).arg(&nexp)
                 .arg(&mut ue).arg(&mut uq).arg(&mut un).arg(&mut addr).arg(&mut rec_u).arg(&mut rec)
@@ -8475,7 +8533,7 @@ impl<'a> Engine<'a> {
             *self.st_over.borrow_mut() = Some(ss.clone());
         }
         let shared = (|| -> Result<_> {
-            let mut gu2 = self.lins(&shn[..2], x, t)?;
+            let mut gu2 = self.lins_with_q(&shn[..2], x, t, Some((&xq, &xd, h)))?;
             let (u1, g1) = (gu2.pop().unwrap(), gu2.pop().unwrap());
             let mut act = tmp::<f32>(&ss, g1.len())?;
             {
@@ -8486,7 +8544,7 @@ impl<'a> Engine<'a> {
                 unsafe { b.launch(cfg1(g1.len(), 256))? };
             }
             let d1 = self.lin_rows(&shn[2], &act, t)?;
-            let sg = self.gemv_t(&format!("{p}.shared_expert_gate.weight"), x, t)?;
+            let sg = if merged_sg { None } else { Some(self.gemv_t(&format!("{p}.shared_expert_gate.weight"), x, t)?) };
             Ok((d1, sg, vec![g1, u1, act]))
         })();
         *self.st_over.borrow_mut() = None;
@@ -8591,9 +8649,14 @@ impl<'a> Engine<'a> {
         let mut out = tmp::<f32>(&s, t * h)?;
         {
             let ti = t as i32;
+            let (sg_buf, sg_stride, sg_off) = if merged_sg {
+                (&logits, c.num_experts as i32 + 1, c.num_experts as i32)
+            } else {
+                (sg.as_ref().unwrap(), 1i32, 0i32)
+            };
             let k = self.gg_k.as_ref().unwrap();
             let mut b = s.launch_builder(&k.combine_rows);
-            b.arg(&yd).arg(&wts).arg(&sg).arg(&d1).arg(&nri).arg(&hi).arg(&ti).arg(&mut out);
+            b.arg(&yd).arg(&wts).arg(sg_buf).arg(&d1).arg(&nri).arg(&hi).arg(&ti).arg(&mut out).arg(&sg_stride).arg(&sg_off);
             unsafe { b.launch(cfg1(t * h, 256))? };
         }
         lts_mark(&mut self.layer_ts, &self.k, &self.stage_ctr, &s, l, 7)?;

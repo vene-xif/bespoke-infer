@@ -901,21 +901,34 @@ impl<'a> Engine<'a> {
     /// path, the same tiles: same outputs). None when that path would not apply. BESPOKE_PF_GDN_AB1=0: off.
     fn bf_pair_rows(&self, nb: &str, na: &str, x: &CudaSlice<f32>, t: usize) -> Result<Option<(CudaSlice<f32>, CudaSlice<f32>)>> {
         use cudarc::driver::DevicePtr;
-        let (Some(wb), Some(wa)) = (self.dense.get(nb), self.dense.get(na)) else { return Ok(None) };
-        let inp = wb.shape.iter().skip(1).product::<usize>();
+        let s = self.gpu.stream.clone();
+        let (pb, pa, ob, oa, inp, wtype_b, wtype_a, f16_any) = if let (Some(wb), Some(wa)) = (self.dense.get(nb), self.dense.get(na)) {
+            let inp = wb.shape.iter().skip(1).product::<usize>();
+            if wa.shape.iter().skip(1).product::<usize>() != inp {
+                return Ok(None);
+            }
+            (wb.data.device_ptr(&s).0, wa.data.device_ptr(&s).0, wb.shape[0], wa.shape[0], inp, wb.wtype, wa.wtype, Self::pf_f16(nb, wb) || Self::pf_f16(na, wa))
+        } else if nb.ends_with(".mlp.gate.weight") && na.ends_with(".mlp.shared_expert_gate.weight") {
+            let sgn = nb.replace(".mlp.gate.weight", ".mlp.gate_sg.weight");
+            let Some(w) = self.dense.get(&sgn) else { return Ok(None) };
+            let inp = w.shape.iter().skip(1).product::<usize>();
+            let ob = w.shape[0].saturating_sub(1);
+            let base = w.data.device_ptr(&s).0;
+            (base, base + (ob * inp * 2) as u64, ob, 1usize, inp, w.wtype, w.wtype, Self::pf_f16(&sgn, w))
+        } else {
+            return Ok(None);
+        };
         let min_n: usize = std::env::var("BESPOKE_PF_BF_HG_MIN_N").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
         let mode = std::env::var("BESPOKE_PF_DENSE").unwrap_or_default();
-        if std::env::var("BESPOKE_PF_GDN_AB1").as_deref() == Ok("0") || t < 256 || t <= 8 || wb.wtype != 1 || wa.wtype != 1
-            || inp % 32 != 0 || wa.shape.iter().skip(1).product::<usize>() != inp || self.gg_k.is_none() || mode == "v1" || mode == "f32"
+        if std::env::var("BESPOKE_PF_GDN_AB1").as_deref() == Ok("0") || t < 256 || t <= 8 || wtype_b != 1 || wtype_a != 1
+            || inp % 32 != 0 || self.gg_k.is_none() || mode == "v1" || mode == "f32"
             || std::env::var("BESPOKE_PF_BF_HG").as_deref() == Ok("0") || std::env::var("BESPOKE_PF_BF16X").as_deref() == Ok("0")
-            || wb.shape[0] < min_n || wa.shape[0] < min_n || Self::pf_f16(nb, wb) || Self::pf_f16(na, wa) {
+            || ob < min_n || oa < min_n || f16_any {
             return Ok(None);
         }
-        let s = self.gpu.stream.clone();
-        let (ob, oa) = (wb.shape[0], wa.shape[0]);
         let yb = tmp::<f32>(&s, t * ob)?;
         let ya = tmp::<f32>(&s, t * oa)?;
-        let segs = [(wb.data.device_ptr(&s).0, yb.device_ptr(&s).0, ob, ob, 0), (wa.data.device_ptr(&s).0, ya.device_ptr(&s).0, oa, oa, 0)];
+        let segs = [(pb, yb.device_ptr(&s).0, ob, ob, 0), (pa, ya.device_ptr(&s).0, oa, oa, 0)];
         self.hg4_rows_t(x, inp, t, &segs, true)?;
         Ok(Some((yb, ya)))
     }
@@ -3924,7 +3937,23 @@ impl Engine<'_> {
                 *self.pf_gl.borrow_mut() = Some(gl);
                 lg
             }
-            None => self.dense_rows(&format!("{p}.gate.weight"), x, t)?,
+            None => {
+                let gn = format!("{p}.gate.weight");
+                if self.dense.contains_key(&gn) {
+                    self.dense_rows(&gn, x, t)?
+                } else {
+                    let sg_all = self.dense_rows(&format!("{p}.gate_sg.weight"), x, t)?;
+                    let mut lg = tmp::<f32>(&s, t * ne)?;
+                    let mut gl = tmp::<f32>(&s, t)?;
+                    let (nei, ti) = (ne as i32, t as i32);
+                    let k = self.gg_k.as_ref().unwrap();
+                    let mut b = s.launch_builder(&k.split_gate_sg);
+                    b.arg(&sg_all).arg(&nei).arg(&ti).arg(&mut lg).arg(&mut gl);
+                    unsafe { b.launch(cfg1(t * (ne + 1), 256))? };
+                    *self.pf_gl.borrow_mut() = Some(gl);
+                    lg
+                }
+            }
         };
         let mut idx = tmp::<i32>(&s, t * nr)?;
         let mut wts = tmp::<f32>(&s, t * nr)?;

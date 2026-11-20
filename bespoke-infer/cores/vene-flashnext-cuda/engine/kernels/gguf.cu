@@ -358,14 +358,27 @@ extern "C" __global__ void gg_swiglu(const float* __restrict__ g, const float* _
 
 // Multi-row MoE combine: out[r][i] = Σ_k w[r nr + k] · yd[r nr + k][i] + σ(sg[r]) · sh[r][i].
 extern "C" __global__ void gg_combine_rows(const float* __restrict__ yd, const float* __restrict__ w, const float* __restrict__ sg,
-                                           const float* __restrict__ sh, int nr, int n, int t, float* __restrict__ out)
+                                           const float* __restrict__ sh, int nr, int n, int t, float* __restrict__ out,
+                                           int sg_stride, int sg_off)
 {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n * t) return;
     const int r = i / n, c = i % n;
     float acc = 0.f;
     for (int k = 0; k < nr; ++k) acc += w[r * nr + k] * yd[(size_t) (r * nr + k) * n + c];
-    out[i] = acc + 1.f / (1.f + __expf(-sg[r])) * sh[i];
+    out[i] = acc + 1.f / (1.f + __expf(-sg[(size_t) r * sg_stride + sg_off])) * sh[i];
+}
+
+// Split merged [t, ne + 1] gate_sg output into [t, ne] router logits and [t] shared_expert_gate (prefill t < 256).
+extern "C" __global__ void gg_split_gate_sg(const float* __restrict__ src, int ne, int t,
+                                            float* __restrict__ logits, float* __restrict__ sg)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int ld = ne + 1;
+    if (i >= t * ld) return;
+    const int r = i / ld, c = i % ld;
+    if (c < ne) logits[(size_t) r * ne + c] = src[i];
+    else sg[r] = src[i];
 }
 
 // Prefill MoE (moe_rows_gg): rows of x gathered per expert, swiglu over [gate | up] rows, weighted scatter-add.
@@ -3420,7 +3433,7 @@ __device__ __forceinline__ void gq_route_warp_body(const float* __restrict__ log
 // the same order as the five separate graph nodes (route_warp, memcpy, gq_cpu_doorbell, gq_uplan2, memcpy): every output
 // bit-identical, four dependent nodes (~2 us each) fewer per layer, and the CPU tier's doorbell rings earlier.
 extern "C" __global__ void __launch_bounds__(256) gq_route_plan(
-    const float* __restrict__ logits, int n, int k, int* __restrict__ idx, float* __restrict__ wts, int rows, int* __restrict__ last_idx,
+    const float* __restrict__ logits, int n, int k, int* __restrict__ idx, float* __restrict__ wts, int ld, int rows, int* __restrict__ last_idx,
     const float* __restrict__ x, int h, int l, const int* __restrict__ resid, volatile int* host, unsigned* __restrict__ seq,
     const unsigned long long* __restrict__ slot_tab, const unsigned long long* __restrict__ stage_tab, int* __restrict__ stage_ctr,
     int n_stage, unsigned long long store, const unsigned long long* __restrict__ range_off, int n_exp, int* __restrict__ ue,
@@ -3428,7 +3441,7 @@ extern "C" __global__ void __launch_bounds__(256) gq_route_plan(
     int cpu_cap, int pcie_num, const volatile unsigned* ab, int pcie_num_b, int* __restrict__ last_rec)
 {
     const int nq = rows * k;
-    gq_route_warp_body(logits, n, k, idx, wts, 0, rows);
+    gq_route_warp_body(logits, n, k, idx, wts, ld, rows);
     __syncthreads();
     if (last_idx && threadIdx.x < k) last_idx[threadIdx.x] = idx[(rows - 1) * k + threadIdx.x];
     if (host) gq_cpu_doorbell_body(idx, nq, x, rows, h, l, resid, n_exp, host, seq);
