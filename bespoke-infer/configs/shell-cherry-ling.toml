@@ -1,0 +1,19 @@
+# bespoke-shell on CHERRY (CPU): Ling-3.0-tiny core (cores/cherry-ling-cpu). Plan: docs/LING-CORE-PLAN.md.
+
+[shell]
+host = "0.0.0.0"
+port = 5050
+log_dir = "/mnt/off/30-work/2026-11_bespoke-data/shell-logs"
+default_effort = "none"
+
+[[core]]
+name = "ling-3.0-tiny"
+command = ["../../target/release/cherry-ling-cpu", "serve",
+           "--model", "/mnt/dura/models/Ling-3.0-tiny-i-quality.gguf",
+           "--tokenizer-dir", "/mnt/off/30-work/2026-11_bespoke-data/models/Ling-3.0-tiny",
+           "--addr", "127.0.0.1:{port}", "--name", "{name}", "--ctx", "32768",
+           "--threads", "4", "--batch-threads", "6"]
+port = 8093
+load_timeout_s = 120
+[core.env]
+RUST_LIB_BACKTRACE = "1"

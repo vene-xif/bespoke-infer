@@ -1,0 +1,20 @@
+[package]
+name = "cherry-ling-cpu"
+description = "Ling-3.0-tiny CPU core for CHERRY (bailingmoe3, AVX2): thin CLI over bespoke-ling-cpu"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "cherry-ling-cpu"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+bespoke-ling-cpu = { path = "engine" }
+bespoke-oracle = { path = "../../crates/oracle" }
+bespoke-sdk-sample = { path = "../../sdk/sample" }
+bespoke-sdk-serve = { path = "../../sdk/serve" }
+bespoke-sdk-tokenize = { path = "../../sdk/tokenize" }

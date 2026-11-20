@@ -1,0 +1,10 @@
+[package]
+name = "bespoke-ling-cpu"
+description = "Ling-3.0-tiny engine (bailingmoe3, CPU AVX2) for CHERRY: GGUF loader, KDA + MLA state, decode and prefill"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bespoke-sdk-weights = { path = "../../../sdk/weights" }
