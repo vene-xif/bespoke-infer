@@ -122,3 +122,14 @@ floor 0.25-0.27):
   flip 3-6 routes per layer on identical input (`HY4_PF_CHECK`; 0 before). `HY4_PF_F32=1` gave 0.247. Replaced by an
   exact f32 tiled GEMM (`hy_sgemm`, 64 × 64 tiles) — KL **0.261**, 8k prompt 1,181 tok/s. The f16 copies stay behind
   `HY4_PF_W16=1`.
+
+## H-011 · Serving; an out-of-bounds write since H-010 found by compute-sanitizer (2026-11-20)
+- Serving: the serve SDK got a Hy4 dialect (parser markup `<think:opensource>` / `<tool_call:opensource>NAME<arg_key…>`,
+  end-of-turn ids `<｜hy_end:opensource｜>` / `<｜hy_EOT｜>`, `reasoning_effort` mapped to Hy4's high | max | no_think,
+  open-reasoning detection), chosen per process from the tokenizer; Qwen unchanged (15 tests pass). `vene-hy4-cuda
+  serve` (Backend: step / prefill / restore with a ring-safe prefix rollback), `configs/shell-vene-hy4.toml`.
+- The first served request failed (CUDA illegal address at 256k context). compute-sanitizer: `hy_to_f16` wrote the
+  attention output (S × h × 512 halves) into `p16`, sized for the masked-attention probabilities — too small since
+  H-010 capped DENSE_MAX at 4,096. It overran silently at ≤ 128k (KL unaffected: 0.261 before and after). Own buffer
+  `o16`; sanitizer clean on a 4,500-token prompt at 262k.
+- At max context 262,144 (served configuration): 8k prompt 1,177 tok/s, 32k 1,046; decode 26.6 / 26.0 tok/s.

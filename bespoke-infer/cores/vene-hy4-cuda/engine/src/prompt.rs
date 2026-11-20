@@ -89,6 +89,8 @@ pub struct PfBuf {
     vb16: u64,
     /// the sub-batch's absorbed queries in f16 [S][h][576] (written by the batched GEMM and the rope copy)
     qcat16: u64,
+    /// the attention output (latent) in f16 for the v_b GEMM [S][h][512]
+    o16: u64,
     /// gathered attention (indexed layers at long context): per token its selected keys' K and V^T in f16
     gk16: u64,
     gvt16: u64,
@@ -201,6 +203,7 @@ impl PfBuf {
             dense_max: DENSE_MAX,
             kb16: h(hmax * g.kv_lora * g.nope())?,
             qcat16: h(s * hmax * g.kv_row())?,
+            o16: h(s * hmax * g.kv_lora)?,
             gk16: h(GMB * GKP * 576)?,
             gvt16: 0,
 
@@ -857,13 +860,13 @@ impl Model {
             // latent → value heads (v_b, batched), gate, output
             {
                 let tot = ts * h * kl;
-                d.launch("hy_to_f16", ((tot as u32).div_ceil(256), 1, 1), 256, 0, &[A::P(pf.o), A::L((h * kl) as i64), A::I((h * kl) as i32), A::L(tot as i64), A::P(pf.p16)])?;
+                d.launch("hy_to_f16", ((tot as u32).div_ceil(256), 1, 1), 256, 0, &[A::P(pf.o), A::L((h * kl) as i64), A::I((h * kl) as i32), A::L(tot as i64), A::P(pf.o16)])?;
                 d.launch(
                     "hy_bgemm",
                     ((vm as u32).div_ceil(64), (ts as u32).div_ceil(64), h as u32),
                     128,
                     0,
-                    &[A::P(pf.p16), A::L((h * kl) as i64), A::L(kl as i64), A::P(pf.vb16), A::L(kl as i64), A::L((vm * kl) as i64), A::P(pf.ob), A::L((h * vm) as i64), A::L(vm as i64), A::I(ts as i32), A::I(vm as i32), A::I(kl as i32)],
+                    &[A::P(pf.o16), A::L((h * kl) as i64), A::L(kl as i64), A::P(pf.vb16), A::L(kl as i64), A::L((vm * kl) as i64), A::P(pf.ob), A::L((h * vm) as i64), A::L(vm as i64), A::I(ts as i32), A::I(vm as i32), A::I(kl as i32)],
                 )?;
             }
             self.ew("hy_sigmoid_mul", ts * h * vm, &[A::P(pf.ob), A::P(pf.g), A::L((ts * h * vm) as i64)])?;
