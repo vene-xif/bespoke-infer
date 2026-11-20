@@ -2342,3 +2342,13 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
   and three sourced `hardware/sm86/` facts from existing LOG measurements (tensor throughput L-141, DRAM / PCIe,
   host CPU-tier floor L-235). Rule added to `docs/plans/hy4-core.md` §2 and `bespoke-infer/CLAUDE.md`.
 - **Next:** unchanged (Hy4 P0).
+
+## 2026-11-20 — Hy4 P0/P1: files on barbara, Maya KL references, token-path core correct (Claude, cherry → VENE)
+
+- **Done:** H-001 (model + Engram table copied to /mnt/barbara: ntfs-3g gave 12.8k random IOPS vs 190k), H-002 (KL base
+  file + Maya references `maya-c4096` prompt path / `maya-c16` token path; Maya's own path-to-path KL 0.17-0.27),
+  H-003 (new core `cores/vene-hy4-cuda`: token-path kernels ported from Maya + gguf.cu; KL vs Maya's token path median
+  0.0047 — half Maya's own floor; decode 10.5 tok/s untuned). Build worktree on VENE: `/mnt/barbara/bespoke/wt-hy4`
+  (detached main; files rsynced from cherry for builds).
+- **Next:** decode profile → CUDA graphs + residency profile + miss handling; the GEMM prompt path; serving; Maya
+  baseline speeds.

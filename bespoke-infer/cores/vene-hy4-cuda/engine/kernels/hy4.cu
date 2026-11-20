@@ -767,11 +767,15 @@ extern "C" __global__ void hy_engram_mix(float* __restrict__ x, const float* __r
 // ------------------------------------------------------------------------------------------------ the indexer
 // a block (dim threads) a new group g = g0 + blockIdx.x: pooled[g] = rope(rmsnorm(sum_k softmax_k(gate_k + ape[k])
 // value_k) w) at position kpool g. ivg ring [R][2 dim] F16 (value | gate a position), pooled F16.
-extern "C" __global__ void hy_ix_pool(const __half* __restrict__ ivg, int ring, int g0, int kpool, int dim, const float* __restrict__ ape,
-                                      const float* __restrict__ w, float eps, int n_rot, float base, __half* __restrict__ pooled)
+extern "C" __global__ void hy_ix_pool(const __half* __restrict__ ivg, int ring, const int* __restrict__ pos, int kpool, int dim,
+                                      const float* __restrict__ ape, const float* __restrict__ w, float eps, int n_rot, float base,
+                                      __half* __restrict__ pooled)
 {
+    // block t pools the group whose last member is window token t (none if pos[t] % kpool != kpool - 1)
     __shared__ float sv[1024];
-    const int g = g0 + blockIdx.x, c = threadIdx.x;
+    const int pt = pos[blockIdx.x];
+    if (pt % kpool != kpool - 1) return;
+    const int g = pt / kpool, c = threadIdx.x;
     float lg[8], mx = -HY_INF;
     for (int k = 0; k < kpool; ++k)
     {
@@ -806,17 +810,17 @@ extern "C" __global__ void hy_ix_pool(const __half* __restrict__ ivg, int ring, 
 // grid (ceil(n_pool / 256), T): a thread a pool; heads <= 16.
 extern "C" __global__ void __launch_bounds__(256) hy_ix_score(const float* __restrict__ q, const float* __restrict__ wt, int heads, int dim,
                                                               const __half* __restrict__ pooled, const int* __restrict__ pos, int kpool,
-                                                              int n_pool, float* __restrict__ score, long ld)
+                                                              float* __restrict__ score, long ld)
 {
     extern __shared__ float sq[];
     const int t = blockIdx.y, g = blockIdx.x * blockDim.x + threadIdx.x;
+    if ((int) (blockIdx.x * blockDim.x) >= pos[t] / kpool) return;   // (the grid covers the longest context)
     for (int i = threadIdx.x; i < heads * dim; i += blockDim.x) sq[i] = q[(size_t) t * heads * dim + i];
     for (int i = threadIdx.x; i < heads; i += blockDim.x) sq[heads * dim + i] = wt[(size_t) t * heads + i];
     __syncthreads();
-    if (g >= n_pool) return;
     const int nv = pos[t] / kpool;
-    float out = -HY_INF;
-    if (g < nv)
+    if (g >= nv) return;
+    float out;
     {
         float acc[16];
 #pragma unroll
@@ -1021,4 +1025,204 @@ extern "C" __global__ void __launch_bounds__(1024) hy_top1(const float* __restri
         out[2 * blockIdx.x + 1] = 1.0f / s;
         s_den = s;
     }
+}
+
+// routing counts (the residency profile): counts[ids[i]] += 1, i < nq
+extern "C" __global__ void hy_count(const int* __restrict__ ids, int nq, unsigned* __restrict__ counts)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < nq) atomicAdd(&counts[ids[i]], 1u);
+}
+
+// ------------------------------------------------------------------------------------------------ adaptive expert cache
+// Per MoE layer: slot_of[e] (the VRAM slot holding expert e, -1 none), owner[s] (the expert in slot s, -1 none), score[e]
+// (decayed routing frequency), stamp[s] (the window that last used slot s). hy_plan2 dedups the window's picks into
+// unique experts, decays and bumps the scores, and gives every unique expert a VRAM address: its slot when resident;
+// else (a miss) the resident slot of the lowest score not used by this window, when the miss scores higher (admission:
+// the slot changes owner), else a staging slot. Each miss becomes a fetch job (host blob -> VRAM). One block of 512
+// threads; thread 0 decides in pick order (deterministic). nq <= 128.
+extern "C" __global__ void __launch_bounds__(512) hy_plan2(const int* __restrict__ ids, int nq, int nrows, int* __restrict__ slot_of,
+                                                           int* __restrict__ owner, float* __restrict__ score, unsigned* __restrict__ stamp,
+                                                           const unsigned* __restrict__ winp, int n_res, float decay, unsigned long long vram,
+                                                           unsigned long long stage, unsigned long long host, long blob, int* __restrict__ ue,
+                                                           int* __restrict__ uq, int* __restrict__ un, unsigned long long* __restrict__ addr,
+                                                           unsigned long long* __restrict__ jobs, int* __restrict__ njobs, int n_exp,
+                                                           int n_stage, int pcie_milli, int cpu_cap, volatile unsigned* post,
+                                                           float* __restrict__ rw, const float* __restrict__ lat, int n_lat,
+                                                           int* __restrict__ cpu_n, int il)
+{
+    __shared__ int se[128], su[128], sn[128], sq[128 * 8], smiss[128];
+    __shared__ int U, M, NJ, NS;
+    __shared__ float rv[512];
+    __shared__ int ri[512];
+    const int tid = threadIdx.x;
+    const unsigned window = *winp;
+    if (tid < nq) se[tid] = ids[tid];
+    // decay every score once per row of the window, then count this window's picks
+    const float dk = powf(decay, (float) nrows);
+    for (int e = tid; e < n_exp; e += blockDim.x) score[e] *= dk;
+    __syncthreads();
+    if (tid == 0)
+    {
+        int n = 0;
+        for (int q = 0; q < nq; ++q)
+        {
+            const int e = se[q];
+            int u = 0;
+            while (u < n && su[u] != e) ++u;
+            if (u == n)
+            {
+                su[n] = e;
+                sn[n] = 0;
+                ++n;
+            }
+            sq[u * 8 + sn[u]] = q;
+            ++sn[u];
+            score[e] += 1.0f;
+        }
+        U = n;
+        // stamp the resident uniques (they may not be evicted by this window's misses)
+        int m = 0;
+        for (int u = 0; u < n; ++u)
+        {
+            const int s = slot_of[su[u]];
+            if (s >= 0) stamp[s] = window;
+            else smiss[m++] = u;
+        }
+        // the CPU tier takes the last M - floor(M pcie) misses (at most cpu_cap): computed there from the host store,
+        // never fetched (the weights of their picks zeroed here; the host applies them)
+        int nc = post ? m - (m * pcie_milli) / 1000 : 0;
+        nc = min(nc, cpu_cap);
+        unsigned* pw = (unsigned*) post;
+        if (nc > 0)
+        {
+            pw[1] = (unsigned) nc;
+            pw[2] = (unsigned) nrows;
+            for (int c = 0; c < nc; ++c)
+            {
+                const int u = smiss[m - nc + c];
+                volatile unsigned* jw = post + 16 + c * 20;
+                jw[0] = (unsigned) su[u];
+                jw[1] = (unsigned) sn[u];
+                for (int j = 0; j < sn[u]; ++j)
+                {
+                    const int q = sq[u * 8 + j];
+                    jw[2 + 2 * j] = (unsigned) q;
+                    jw[3 + 2 * j] = __float_as_uint(rw[q]);
+                    rw[q] = 0.0f;
+                }
+                sn[u] = 0;   // (no GPU work for it)
+            }
+        }
+        *cpu_n = nc;
+        M = m - nc;
+        NJ = 0;
+        NS = 0;
+    }
+    __syncthreads();
+    if (post && *cpu_n > 0)
+    {
+        // the latent rows for the CPU, then the post's sequence number (window * 64 + layer) after a system fence
+        volatile float* px = (volatile float*) (post + 4096);
+        for (int i = tid; i < nrows * n_lat; i += blockDim.x) px[i] = lat[i];
+        __threadfence_system();
+        __syncthreads();
+        if (tid == 0) post[0] = window * 64u + (unsigned) il;
+    }
+    for (int k = 0; k < M; ++k)
+    {
+        const int u = smiss[k], e = su[u];
+        // the lowest-score slot not used by this window (parallel argmin; ties: lower slot)
+        float bv = HY_INF;
+        int bi = 0x7fffffff;
+        for (int s = tid; s < n_res; s += blockDim.x)
+        {
+            const int o = owner[s];
+            const float v = stamp[s] == window ? HY_INF : (o < 0 ? -1.0f : score[o]);
+            if (v < bv || (v == bv && s < bi))
+            {
+                bv = v;
+                bi = s;
+            }
+        }
+        rv[tid] = bv;
+        ri[tid] = bi;
+        __syncthreads();
+        for (int w = blockDim.x / 2; w > 0; w >>= 1)
+        {
+            if (tid < w && (rv[tid + w] < rv[tid] || (rv[tid + w] == rv[tid] && ri[tid + w] < ri[tid])))
+            {
+                rv[tid] = rv[tid + w];
+                ri[tid] = ri[tid + w];
+            }
+            __syncthreads();
+        }
+        if (tid == 0)
+        {
+            const int s = ri[0];
+            const unsigned long long src = host + (unsigned long long) e * blob;
+            unsigned long long dst = 0;
+            if (s < n_res && rv[0] < score[e])
+            {
+                const int o = owner[s];
+                if (o >= 0) slot_of[o] = -1;
+                owner[s] = e;
+                slot_of[e] = s;
+                stamp[s] = window;
+                dst = vram + (unsigned long long) s * blob;
+            }
+            else if (NS < n_stage)
+                dst = stage + (unsigned long long) (NS++) * blob;
+            if (dst)
+            {
+                jobs[2 * NJ] = src;
+                jobs[2 * NJ + 1] = dst;
+                ++NJ;
+                addr[u] = dst;
+            }
+            else
+                addr[u] = src;   // (past the staging slots: read in place, zero-copy)
+        }
+        __syncthreads();
+    }
+    for (int u = tid; u < U; u += blockDim.x)
+    {
+        ue[u] = su[u];
+        un[u] = sn[u];
+        for (int j = 0; j < 8; ++j) uq[u * 8 + j] = j < sn[u] ? sq[u * 8 + j] : 0;
+        const int s = slot_of[su[u]];
+        if (s >= 0) addr[u] = vram + (unsigned long long) s * blob;
+    }
+    if (tid == 0) *njobs = NJ;
+}
+// copy the fetch jobs' blobs (host-mapped -> VRAM): grid (blocks per job, max jobs), 16-byte loads; blob % 16 == 0
+extern "C" __global__ void __launch_bounds__(256) hy_fetch(const unsigned long long* __restrict__ jobs, const int* __restrict__ njobs, long blob)
+{
+    const int j = blockIdx.y;
+    if (j >= *njobs) return;
+    const uint4* src = (const uint4*) jobs[2 * j];
+    uint4* dst = (uint4*) jobs[2 * j + 1];
+    const long n = blob / 16;
+    for (long i = (long) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (long) gridDim.x * blockDim.x)
+    {
+        uint4 v;
+        asm volatile("ld.global.nc.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(src + i));
+        dst[i] = v;
+    }
+}
+
+// the window counter the adaptive cache stamps slots with (one increment per window, inside the graph)
+extern "C" __global__ void hy_tick(unsigned* w) { *w += 1u; }
+
+// wait for the CPU tier's sum of this layer (when it took any picks) and add it: latout[t][i] += y[t][i]
+extern "C" __global__ void __launch_bounds__(256) hy_cpu_wait(const int* __restrict__ cpu_n, volatile const unsigned* done,
+                                                              const unsigned* __restrict__ winp, int il, volatile const float* y,
+                                                              float* __restrict__ latout, int n)
+{
+    if (*cpu_n == 0) return;
+    const unsigned want = *winp * 64u + (unsigned) il;
+    if (threadIdx.x == 0)
+        while (*done != want) __nanosleep(256);
+    __syncthreads();
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) latout[i] += y[i];
 }

@@ -14,6 +14,18 @@ pub const T_IQ4_NL: u32 = 20;
 pub const T_IQ4_XS: u32 = 23;
 pub const T_Q2_0: u32 = 42;
 
+/// The SwiGLU clamp (Hy4: gate at most `l`, up within ±`l`; 0 = none, the default — every other model unchanged).
+static SWIGLU_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub fn set_swiglu_limit(l: f32) {
+    SWIGLU_LIMIT.store(l.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+#[inline(always)]
+fn act(g: f32, u: f32) -> f32 {
+    let lim = f32::from_bits(SWIGLU_LIMIT.load(std::sync::atomic::Ordering::Relaxed));
+    let (g, u) = if lim > 0.0 { (g.min(lim), u.clamp(-lim, lim)) } else { (g, u) };
+    g / (1.0 + (-g).exp()) * u
+}
+
 pub fn supported(ty: u32) -> bool {
     matches!(ty, T_IQ2_S | T_IQ3_XXS | T_IQ4_NL | T_IQ4_XS | T_Q2_0)
 }
@@ -483,8 +495,8 @@ unsafe fn gu_chunk_n1<const TY: u32, const G: bool>(
     while n + 2 <= n1 {
         let (g0, g1) = dot2_sb_n1::<TY, G>(e.base.add(n * e.gu_rb), e.base.add((n + 1) * e.gu_rb), h, x, pfb);
         let (u0, u1) = dot2_sb_n1::<TY, G>(up_base.add(n * e.gu_rb), up_base.add((n + 1) * e.gu_rb), h, x, pfb);
-        *hp.add(s0 * inter + n) = g0 / (1.0 + (-g0).exp()) * u0;
-        *hp.add(s0 * inter + n + 1) = g1 / (1.0 + (-g1).exp()) * u1;
+        *hp.add(s0 * inter + n) = act(g0, u0);
+        *hp.add(s0 * inter + n + 1) = act(g1, u1);
         n += 2;
     }
 }
@@ -726,7 +738,7 @@ fn forward_fast_pipe(pool: &SpinPool, jobs: &[Job], x: &[f32], h: usize, inter: 
                                 dot_rows(e.ty_gu, e.base.add(n * e.gu_rb), h, xs, &mut g[..k]);
                                 dot_rows(e.ty_gu, e.base.add(e.gate_bytes + n * e.gu_rb), h, xs, &mut u[..k]);
                                 for r in 0..k {
-                                    *hp.0.add((s0 + r) * inter + n) = g[r] / (1.0 + (-g[r]).exp()) * u[r];
+                                    *hp.0.add((s0 + r) * inter + n) = act(g[r], u[r]);
                                 }
                             }
                         }
@@ -868,7 +880,7 @@ pub fn forward(pool: &SpinPool, jobs: &[Job], x: &[f32], h: usize, inter: usize,
                             dot_rows(e.ty_gu, e.base.add(n * e.gu_rb), h, xs, &mut g[..k]);
                             dot_rows(e.ty_gu, e.base.add(e.gate_bytes + n * e.gu_rb), h, xs, &mut u[..k]);
                             for r in 0..k {
-                                *hp.0.add((s0 + r) * inter + n) = g[r] / (1.0 + (-g[r]).exp()) * u[r];
+                                *hp.0.add((s0 + r) * inter + n) = act(g[r], u[r]);
                             }
                         }
                     }
@@ -952,7 +964,7 @@ pub fn forward(pool: &SpinPool, jobs: &[Job], x: &[f32], h: usize, inter: usize,
                     dot_rows(e.ty_gu, e.base.add(n * e.gu_rb), h, xs, &mut g[..k]);
                     dot_rows(e.ty_gu, e.base.add(e.gate_bytes + n * e.gu_rb), h, xs, &mut u[..k]);
                     for c in 0..k {
-                        *hp.0.add((s0 + c) * inter + n) = g[c] / (1.0 + (-g[c]).exp()) * u[c];
+                        *hp.0.add((s0 + c) * inter + n) = act(g[c], u[c]);
                     }
                 }
             }
@@ -1255,7 +1267,7 @@ mod tests_forward {
                     let hv: Vec<f32> = (0..inter).map(|n| {
                         let g: f32 = (0..h).map(|i| wg[n * h + i] * xr[i]).sum();
                         let u: f32 = (0..h).map(|i| wu[n * h + i] * xr[i]).sum();
-                        g / (1.0 + (-g).exp()) * u
+                        act(g, u)
                     }).collect();
                     let (mut num, mut den) = (0f64, 0f64);
                     for n in 0..h {

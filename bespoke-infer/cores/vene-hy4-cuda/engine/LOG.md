@@ -32,3 +32,32 @@ Technical log, H-numbered. Plan: `docs/plans/hy4-core.md`. Kernel attempts also 
   is half of Maya's own path-to-path median: G1's KL criterion (≤ 1.5 × Maya's floor) holds.
 - Speed (untuned, eager launches, no residency profile): prompt 21-22 tok/s, decode **10.5 tok/s** (64 greedy tokens);
   Maya on the same machine: ~10-12 tok/s without MTP. Output coherent (two-sentence sky answer with thinking).
+
+## H-004 · Routing locality: static residency is weak, an adaptive cache is strong (2026-11-20)
+- Profile: `--profile-out` over the KL base corpus (16k tokens) → `refs/hy4/prof-base4.u32`. In-sample static hit rate
+  (each layer keeps its top N): 21 % → **0.53**, 30 % → 0.64, 50 % → 0.82 — far flatter than Flash Next (~0.88 at 33 %).
+- Decode trace (`HY4_TRACE`, 600 greedy tokens of a coding answer) through `tools/hy4/cache_sim.py`: at 21 % residency
+  static (out of sample) 0.38, LRU 0.73, decayed frequency 0.98 → 0.754, 0.95 → **0.758**; at 31 %: 0.84. Strong
+  temporal locality within a reply: the cache must adapt during decode.
+
+## H-005 · Adaptive expert cache on the GPU (graph-safe), staged fetches (2026-11-20)
+- `hy_plan2`: per window, dedup picks, decay scores (0.95 per row) and bump, stamp resident uniques; each miss takes the
+  lowest-score slot not used by the window if it scores higher (admission), else a staging slot (32), else zero-copy.
+  `hy_fetch` copies the missed blobs host → VRAM with 16-byte loads (22 GB/s measured: 10.8 MB in 486 µs). Window counter
+  on the device (`hy_tick`), so the whole step replays as a CUDA graph.
+- Decode (200 greedy tokens, LRU-cache prompt): 9.72 → **27.15 tok/s** (2.8×); prompt 19 → 36 tok/s. nsys: fetch 20 ms /
+  token (PCIe-bound), dense GEMVs 9 ms / token (~800 GB/s, 85 % of peak).
+- CUDA graphs alone gained nothing measurable while misses dominated (10.60 vs 10.54 tok/s); kept (needed later).
+
+## H-006 · CPU expert tier (crates/cpu kernels + the SwiGLU clamp), split PCIe / CPU (2026-11-20)
+- `hy_plan2` hands the last M − floor(M · pcie) misses (cap 16) to a host worker via mapped memory (jobs + latent rows);
+  `bespoke_cpu::gguf::forward` computes them from the pinned store (clamp via the new `set_swiglu_limit`, default 0 —
+  every other model unchanged); `hy_cpu_wait` adds the sum before `ffn_routed_up`. The shared expert now runs before the
+  routed experts (overlap). Teardown order fixed (an explicit `Drop`: CPU tier, graphs, then the device).
+- Teacher-forced bench (`vene-hy4-cuda bench`, `sim/hy4/bench.sh`, 256 forced tokens): CPU off 26.79 tok/s; pcie 0.5 /
+  0.6 / 0.7: 28.76 / 28.72 / 28.63; blocking host sync (HY4_SCHED, default block) + 4 workers: **29.21 tok/s**
+  (34.2 ms / token).
+- CPU cost 175-229 µs per expert (2.71 MB IQ3_XXS) under load vs ~75 µs at the DDR4 floor: CPU dots and PCIe fetches
+  read the same host DRAM (~40 GB/s total), so the split only moves the bottleneck. Misses (~4 per layer at ~75 %
+  hits) are a host-DRAM budget of ~11.5 ms per token. Further decode gains need fewer misses (policy, more slots,
+  prefetching predicted experts behind attention) and DFly2 (P4).

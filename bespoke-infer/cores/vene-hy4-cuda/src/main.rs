@@ -33,11 +33,14 @@ struct ModelArgs {
     reserve_mb: usize,
     #[arg(long)]
     max_res: Option<usize>,
+    /// count routings and add them to this profile file at the end
+    #[arg(long)]
+    profile_out: Option<PathBuf>,
 }
 
 impl ModelArgs {
     fn load(&self) -> Result<Model> {
-        Model::load(&Options { gguf: self.gguf.clone(), max_ctx: self.max_ctx, profile: self.profile.clone(), reserve: self.reserve_mb << 20, max_res: self.max_res })
+        Model::load(&Options { gguf: self.gguf.clone(), max_ctx: self.max_ctx, profile: self.profile.clone(), reserve: self.reserve_mb << 20, max_res: self.max_res, count_routes: self.profile_out.is_some() })
     }
 }
 
@@ -54,6 +57,24 @@ enum Cmd {
         chunks: usize,
         #[arg(long)]
         save: Option<PathBuf>,
+    },
+    /// Speed on fixed text: the prompt, then a fixed continuation fed one token at a time (teacher-forced), so two
+    /// settings see the same tokens and routes. The continuation comes from --tokens (written by a first greedy run).
+    Bench {
+        #[command(flatten)]
+        m: ModelArgs,
+        #[arg(long)]
+        prompt: String,
+        /// the continuation's token ids (one per line); created by greedy decoding when missing
+        #[arg(long)]
+        tokens: PathBuf,
+        #[arg(long, default_value_t = 256)]
+        n: usize,
+        #[arg(long)]
+        raw: bool,
+        /// prompt from a file instead (raw text, or a JSON messages array when it ends in .json)
+        #[arg(long)]
+        prompt_file: Option<PathBuf>,
     },
     Gen {
         #[command(flatten)]
@@ -201,6 +222,9 @@ fn kld(m: &ModelArgs, base: &PathBuf, reference: Option<&PathBuf>, chunks: usize
         );
         std::io::stdout().flush()?;
     }
+    if let Some(p) = &m.profile_out {
+        model.save_profile(p)?;
+    }
     if !kls.is_empty() {
         kls.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let m = kls.len();
@@ -256,10 +280,72 @@ fn gen(m: &ModelArgs, prompt: &str, n: usize, raw: bool) -> Result<()> {
     Ok(())
 }
 
+fn render(dir: &std::path::Path, prompt: &str, raw: bool) -> Result<String> {
+    if raw {
+        return Ok(prompt.to_owned());
+    }
+    let tpl = bespoke_sdk_tokenize::ChatTemplate::open(dir, None)?;
+    let msgs = serde_json::json!([{"role": "user", "content": prompt}]);
+    tpl.render(&msgs, None, true, &serde_json::Map::new())
+}
+
+fn bench(m: &ModelArgs, prompt: &str, prompt_file: Option<&PathBuf>, tokens: &PathBuf, n: usize, raw: bool) -> Result<()> {
+    let dir = m.gguf[0].clone();
+    let tok = bespoke_sdk_tokenize::Tokenizer::open(&dir)?;
+    let text = match prompt_file {
+        Some(p) if p.extension().is_some_and(|e| e == "json") => {
+            let msgs: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(p)?)?;
+            let tpl = bespoke_sdk_tokenize::ChatTemplate::open(&dir, None)?;
+            tpl.render(&msgs, None, true, &serde_json::Map::new())?
+        }
+        Some(p) => render(&dir, &std::fs::read_to_string(p)?, raw)?,
+        None => render(&dir, prompt, raw)?,
+    };
+    let ids = tok.encode(&text)?;
+    let mut model = m.load()?;
+    let t0 = std::time::Instant::now();
+    let mut logits = model.forward(&ids, 0, 1)?;
+    let tp = t0.elapsed().as_secs_f64();
+    let forced: Option<Vec<u32>> = std::fs::read_to_string(tokens).ok().map(|s| s.lines().filter_map(|l| l.trim().parse().ok()).collect());
+    let mut out = vec![];
+    let mut p = ids.len();
+    let mut times = vec![];
+    for i in 0..n {
+        let next = match &forced {
+            Some(f) if i < f.len() => f[i],
+            Some(_) => break,
+            None => argmax(&logits) as u32,
+        };
+        out.push(next);
+        let t1 = std::time::Instant::now();
+        logits = model.forward(&[next], p, 1)?;
+        times.push(t1.elapsed().as_secs_f64());
+        p += 1;
+    }
+    if forced.is_none() {
+        std::fs::write(tokens, out.iter().map(|t| format!("{t}\n")).collect::<String>())?;
+    }
+    let tot: f64 = times.iter().sum();
+    let mut st = times.clone();
+    st.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!(
+        "bench: prompt {} tokens {:.2} s ({:.1} tok/s); decode {} tokens {:.2} ms/token mean ({:.2} tok/s), median {:.2} ms",
+        ids.len(),
+        tp,
+        ids.len() as f64 / tp,
+        times.len(),
+        tot * 1e3 / times.len() as f64,
+        times.len() as f64 / tot,
+        st[st.len() / 2] * 1e3
+    );
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match &cli.cmd {
         Cmd::Kld { m, base, reference, chunks, save } => kld(m, base, reference.as_ref(), *chunks, save.as_ref()),
         Cmd::Gen { m, prompt, n, raw } => gen(m, prompt, *n, *raw),
+        Cmd::Bench { m, prompt, tokens, n, raw, prompt_file } => bench(m, prompt, prompt_file.as_ref(), tokens, *n, *raw),
     }
 }

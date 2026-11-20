@@ -43,6 +43,20 @@ unsafe impl Sync for Dev {}
 
 impl Dev {
     pub fn new(ordinal: usize) -> Result<Dev> {
+        // HY4_SCHED=spin|yield|block (default block): how the host thread waits for the GPU. A spinning wait holds a core
+        // the CPU expert tier needs (6 cores on VENE).
+        let sched = std::env::var("HY4_SCHED").unwrap_or_else(|_| "block".into());
+        let f = match sched.as_str() {
+            "spin" => sys::CUctx_flags::CU_CTX_SCHED_SPIN,
+            "yield" => sys::CUctx_flags::CU_CTX_SCHED_YIELD,
+            _ => sys::CUctx_flags::CU_CTX_SCHED_BLOCKING_SYNC,
+        };
+        unsafe {
+            ck(sys::cuInit(0), "cuInit")?;
+            let mut dev: sys::CUdevice = 0;
+            ck(sys::cuDeviceGet(&mut dev, ordinal as i32), "cuDeviceGet")?;
+            ck(sys::cuDevicePrimaryCtxSetFlags_v2(dev, f as u32), "cuDevicePrimaryCtxSetFlags")?;
+        }
         let ctx = CudaContext::new(ordinal).context("CUDA context")?;
         unsafe { ctx.disable_event_tracking() };
         let stream = ctx.new_stream()?;

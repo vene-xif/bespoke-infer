@@ -5,7 +5,10 @@
 //! kernels, Maya's numerics); F32 weights (router, indexer) by an f32 GEMV. The prompt is fed through the same windows
 //! (P1: correctness first; the GEMM prompt path is P1.5).
 
+use crate::cpu_tier::{CpuTier, LayerMeta, DONE_WORD};
 use crate::dev::{Dev, Pinned, A};
+use cudarc::driver::sys;
+use std::collections::HashMap;
 use crate::engram::EngramReader;
 use crate::geo::Geo;
 use anyhow::{bail, ensure, Context, Result};
@@ -98,6 +101,10 @@ struct Layer {
     slot: u64,
     vram: u64,
     n_res: usize,
+    // the adaptive cache: owner[slot], score[expert], stamp[slot]
+    owner: u64,
+    score: u64,
+    stamp: u64,
     // caches
     kv: u64,
     ring: usize,
@@ -167,6 +174,8 @@ pub struct Options {
     pub reserve: usize,
     /// cap on resident experts per layer (None: as many as fit)
     pub max_res: Option<usize>,
+    /// count every layer's routings (save_profile writes them)
+    pub count_routes: bool,
 }
 
 pub struct Model {
@@ -190,6 +199,29 @@ pub struct Model {
     /// the sequence so far (Engram's n-grams look back two tokens)
     pub tokens: Vec<u32>,
     pub stats: Stats,
+    /// routing counts [layer][expert] on the device (Some: counting)
+    counts: Option<u64>,
+    /// pinned input staging: embeddings [W][hc][E] f32, positions / window starts / key counts [3][W] i32, Engram
+    /// validity [W] f32
+    inp: Pinned,
+    graphs: HashMap<(usize, usize), sys::CUgraphExec>,
+    /// replay each (rows, wanted) window as a CUDA graph (HY4_GRAPHS=0: eager launches)
+    pub use_graphs: bool,
+    /// HY4_TRACE=path: every window's routing (i32 [layers][t][16] per window, appended) for cache simulations
+    trace: Option<(u64, std::fs::File)>,
+    /// the adaptive expert cache (HY4_ADAPT=0: the static resident set, misses read in place)
+    adapt: bool,
+    decay: f32,
+    win: u64,
+    stage: u64,
+    n_stage: usize,
+    jobs: u64,
+    njobs: u64,
+    /// the CPU expert tier (HY4_CPU=0: off): PCIe takes floor(misses · pcie_milli / 1000), the CPU the rest (cap)
+    cpu: Option<CpuTier>,
+    pcie_milli: i32,
+    cpu_cap: i32,
+    cpu_n: u64,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -323,6 +355,9 @@ impl Model {
                 slot: 0,
                 vram: 0,
                 n_res: 0,
+                owner: 0,
+                score: 0,
+                stamp: 0,
                 kv: 0,
                 ring: 0,
                 ivg: 0,
@@ -439,8 +474,68 @@ impl Model {
             kv_rb,
             tokens: vec![],
             stats: Stats::default(),
+            counts: None,
+            inp: Pinned::new(W * hc * e * 4 + 16 * W * 4)?,
+            graphs: HashMap::new(),
+            use_graphs: std::env::var("HY4_GRAPHS").as_deref() != Ok("0"),
+            trace: None,
+            adapt: std::env::var("HY4_ADAPT").as_deref() != Ok("0"),
+            decay: std::env::var("HY4_DECAY").ok().and_then(|v| v.parse().ok()).unwrap_or(0.95),
+            win: 0,
+            stage: 0,
+            n_stage: 0,
+            jobs: 0,
+            njobs: 0,
+            cpu: None,
+            pcie_milli: std::env::var("HY4_PCIE_FRAC").ok().and_then(|v| v.parse::<f64>().ok()).map(|f| (f * 1000.0) as i32).unwrap_or(400),
+            cpu_cap: std::env::var("HY4_CPU_CAP").ok().and_then(|v| v.parse().ok()).unwrap_or(8),
+            cpu_n: 0,
         };
+        if let Ok(p) = std::env::var("HY4_TRACE") {
+            m.trace = Some((m.dev.alloc_zeroed(m.g.n_layer * W * m.g.n_used * 4)?, std::fs::OpenOptions::new().create(true).append(true).open(p)?));
+        }
+        if o.count_routes {
+            m.counts = Some(m.dev.alloc_zeroed(m.g.n_layer * m.g.n_expert * 4)?);
+        }
+        if m.adapt {
+            let maxblob = m.layers.iter().map(|l| l.blob).max().unwrap_or(0);
+            m.n_stage = std::env::var("HY4_STAGE").ok().and_then(|v| v.parse().ok()).unwrap_or(32);
+            m.stage = m.dev.alloc(m.n_stage * maxblob)?;
+            m.jobs = m.dev.alloc_zeroed(2 * W * m.g.n_used * 8)?;
+            m.njobs = m.dev.alloc_zeroed(64)?;
+            m.win = m.dev.alloc_zeroed(64)?;
+        }
         m.place_experts(o)?;
+        if m.adapt && std::env::var("HY4_CPU").as_deref() != Ok("0") {
+            let lim = m.g.limit[1];
+            ensure!(m.g.limit.iter().skip(m.g.n_dense_lead).take(m.g.n_layer - m.g.n_dense_lead).all(|&v| v == lim), "per-layer SwiGLU clamps differ");
+            bespoke_cpu::gguf::set_swiglu_limit(lim);
+            let id = |t: GgmlType| -> u32 {
+                match t {
+                    GgmlType::IQ3_XXS => 18,
+                    GgmlType::IQ4_XS => 23,
+                    _ => 0,
+                }
+            };
+            let metas: Vec<Option<LayerMeta>> = m
+                .layers
+                .iter()
+                .map(|l| {
+                    (!l.dense).then(|| LayerMeta {
+                        base: m.store.ptr as usize + l.host_off,
+                        blob: l.blob,
+                        ty_gu: id(l.tg),
+                        ty_dn: id(l.td),
+                        gu_rb: l.g_row,
+                        dn_rb: l.d_row,
+                        gate_bytes: l.gate_bytes,
+                    })
+                })
+                .collect();
+            let threads = std::env::var("HY4_CPU_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
+            m.cpu = Some(CpuTier::start(metas, m.g.n_lat, m.g.n_used, threads)?);
+            m.cpu_n = m.dev.alloc_zeroed(64)?;
+        }
         eprintln!("hy4: loaded in {:.1} s ({} of {} routed experts in VRAM, {} MB free)", t0.elapsed().as_secs_f64(), m.stats.experts_res, m.stats.experts_all, m.stats.vram_free_mb);
         Ok(m)
     }
@@ -525,7 +620,7 @@ impl Model {
             None => None,
         };
         let (free, _) = self.dev.mem_info()?;
-        let budget = free.saturating_sub(o.reserve);
+        let budget = free.saturating_sub(o.reserve).saturating_sub(64 << 20);
         let moe: Vec<usize> = (0..g.n_layer).filter(|&i| !self.layers[i].dense).collect();
         let per_set: usize = moe.iter().map(|&i| self.layers[i].blob).sum();
         let mut n = (budget / per_set).min(g.n_expert);
@@ -551,6 +646,23 @@ impl Model {
             l.n_res = n;
             l.slot = self.dev.alloc(ne * 4)?;
             self.dev.htod(l.slot, &slot)?;
+            // the adaptive cache's state: owners, scores warm-started from the profile (a total of 50 per layer), stamps
+            let owner: Vec<i32> = res.iter().map(|&x| x as i32).collect();
+            l.owner = self.dev.alloc(n.max(1) * 4)?;
+            self.dev.htod(l.owner, &owner)?;
+            let mut sc = vec![0f32; ne];
+            if let Some(pc) = &prof {
+                if pc.len() >= (il + 1) * ne {
+                    let c = &pc[il * ne..(il + 1) * ne];
+                    let tot: f64 = c.iter().map(|&v| v as f64).sum::<f64>().max(1.0);
+                    for x in 0..ne {
+                        sc[x] = (c[x] as f64 / tot * 50.0) as f32;
+                    }
+                }
+            }
+            l.score = self.dev.alloc(ne * 4)?;
+            self.dev.htod(l.score, &sc)?;
+            l.stamp = self.dev.alloc_zeroed(n.max(1) * 4)?;
             l.vram = self.dev.alloc(n.max(1) * l.blob)?;
             for (s, &x) in res.iter().enumerate() {
                 let src = unsafe { self.store.ptr.add(l.host_off + x * l.blob) };
@@ -561,6 +673,22 @@ impl Model {
         self.stats.experts_res = n * moe.len();
         self.stats.experts_all = ne * moe.len();
         self.stats.vram_free_mb = self.dev.mem_info()?.0 >> 20;
+        Ok(())
+    }
+
+    /// The routing counts so far (u32 [layers][experts], little-endian) to `path`, added to the file's if it exists.
+    pub fn save_profile(&self, path: &std::path::Path) -> Result<()> {
+        let Some(c) = self.counts else { bail!("routes were not counted (Options::count_routes)") };
+        let mut v: Vec<u32> = self.dev.dtoh(c, self.g.n_layer * self.g.n_expert)?;
+        if let Ok(b) = std::fs::read(path) {
+            if b.len() == v.len() * 4 {
+                for (x, c) in v.iter_mut().zip(b.chunks_exact(4)) {
+                    *x += u32::from_le_bytes(c.try_into().unwrap());
+                }
+            }
+        }
+        let b: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+        std::fs::write(path, b)?;
         Ok(())
     }
 
@@ -692,45 +820,45 @@ impl Model {
     fn window(&mut self, p0: usize, t: usize, want: usize) -> Result<()> {
         let g = self.g.clone();
         let (e, hc) = (g.n_embd, g.hc);
-        let d = &self.dev;
-        d.bind()?;
-        // embeddings (host rows) into every stream
+        self.dev.bind()?;
+        // inputs into the pinned staging buffer: embeddings (every stream), positions, Engram rows and validity
+        let inp = self.inp.ptr;
         {
-            let mut x = vec![0f32; t * e];
+            let xs = unsafe { std::slice::from_raw_parts_mut(inp as *mut f32, W * hc * e) };
             for r in 0..t {
                 let id = self.tokens[p0 + r] as usize;
                 ensure!(id < g.n_vocab, "token {id} outside the vocabulary");
                 let row = &self.tok_embd[id * self.tok_row..(id + 1) * self.tok_row];
+                let x0 = r * hc * e;
                 for b in 0..e / 32 {
                     let blk = &row[b * 34..b * 34 + 34];
                     let dd = half::f16::from_le_bytes([blk[0], blk[1]]).to_f32();
                     for j in 0..32 {
-                        x[r * e + b * 32 + j] = dd * blk[2 + j] as i8 as f32;
+                        xs[x0 + b * 32 + j] = dd * blk[2 + j] as i8 as f32;
                     }
                 }
-            }
-            let mut xs = vec![0f32; t * hc * e];
-            for r in 0..t {
-                for s in 0..hc {
-                    xs[(r * hc + s) * e..(r * hc + s + 1) * e].copy_from_slice(&x[r * e..(r + 1) * e]);
+                for st in 1..hc {
+                    xs.copy_within(x0..x0 + e, x0 + st * e);
                 }
             }
-            d.htod(self.s.x, &xs)?;
         }
-        // positions
-        let pos: Vec<i32> = (0..t).map(|r| (p0 + r) as i32).collect();
-        let lo: Vec<i32> = pos.iter().map(|&p| (p - g.n_swa as i32 + 1).max(0)).collect();
-        let nk: Vec<i32> = pos.iter().zip(&lo).map(|(&p, &l)| p - l + 1).collect();
-        d.htod(self.s.pos, &pos)?;
-        d.htod(self.s.lo, &lo)?;
-        d.htod(self.s.nk, &nk)?;
-        // Engram rows of every module (the host reads the table; the device gets [module][t][cols][dim] + valid)
+        let ib = W * hc * e * 4;
+        {
+            let pi = unsafe { std::slice::from_raw_parts_mut(inp.add(ib) as *mut i32, 4 * W) };
+            for r in 0..t {
+                let p = (p0 + r) as i32;
+                let lo = (p - g.n_swa as i32 + 1).max(0);
+                pi[r] = p;
+                pi[W + r] = lo;
+                pi[2 * W + r] = p - lo + 1;
+            }
+        }
         let cols = g.engram.cols();
         let dim = g.engram.dim;
         let nmod = g.engram.layers.len();
         {
             let mut reqs: Vec<(usize, u64)> = Vec::with_capacity(nmod * t * cols);
-            let mut valid = vec![0f32; t];
+            let valid = unsafe { std::slice::from_raw_parts_mut(inp.add(ib + 12 * W) as *mut f32, W) };
             let mut rows = vec![0u64; cols];
             for m in 0..nmod {
                 for r in 0..t {
@@ -745,19 +873,80 @@ impl Model {
             }
             let host = self.eg_host.slice_mut();
             self.engram.read_rows(&reqs, host)?;
-            for m in 0..nmod {
-                d.htod_pinned(self.s.eg_rows + (m * W * cols * dim) as u64, unsafe { self.eg_host.ptr.add(m * W * cols * dim) }, t * cols * dim)?;
+        }
+        let d = &self.dev;
+        d.htod_pinned(self.s.x, inp, t * hc * e * 4)?;
+        d.htod_pinned(self.s.pos, unsafe { inp.add(ib) }, 3 * W * 4)?;
+        d.dtod(self.s.lo, self.s.pos + (W * 4) as u64, W * 4)?;
+        d.dtod(self.s.nk, self.s.pos + (2 * W * 4) as u64, W * 4)?;
+        d.htod_pinned(self.s.eg_valid, unsafe { inp.add(ib + 12 * W) }, W * 4)?;
+        for m in 0..nmod {
+            d.htod_pinned(self.s.eg_rows + (m * W * cols * dim) as u64, unsafe { self.eg_host.ptr.add(m * W * cols * dim) }, t * cols * dim)?;
+        }
+        if self.use_graphs {
+            let key = (t, want);
+            let exec = match self.graphs.get(&key) {
+                Some(&x) => x,
+                None => {
+                    let x = self.capture(t, want)?;
+                    self.graphs.insert(key, x);
+                    x
+                }
+            };
+            let r = unsafe { sys::cuGraphLaunch(exec, self.dev.cu_stream()) };
+            ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuGraphLaunch: {r:?}");
+        } else {
+            self.body(t, want)?;
+        }
+        self.dev.sync()?;
+        if let Some((tr, f)) = &mut self.trace {
+            use std::io::Write;
+            let nu = self.g.n_used;
+            let v: Vec<i32> = self.dev.dtoh(*tr, self.g.n_layer * W * nu)?;
+            let mut b = Vec::with_capacity(self.g.n_layer * t * nu * 4 + 8);
+            b.extend_from_slice(&(t as i32).to_le_bytes());
+            b.extend_from_slice(&(p0 as i32).to_le_bytes());
+            for l in 0..self.g.n_layer {
+                for x in &v[l * W * nu..l * W * nu + t * nu] {
+                    b.extend_from_slice(&x.to_le_bytes());
+                }
             }
-            d.htod(self.s.eg_valid, &valid)?;
+            f.write_all(&b)?;
+        }
+        Ok(())
+    }
+
+    fn capture(&self, t: usize, want: usize) -> Result<sys::CUgraphExec> {
+        let st = self.dev.cu_stream();
+        let r = unsafe { sys::cuStreamBeginCapture_v2(st, sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED) };
+        ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuStreamBeginCapture: {r:?}");
+        let res = self.body(t, want);
+        let mut graph: sys::CUgraph = std::ptr::null_mut();
+        let r = unsafe { sys::cuStreamEndCapture(st, &mut graph) };
+        res?;
+        ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuStreamEndCapture: {r:?}");
+        let mut exec: sys::CUgraphExec = std::ptr::null_mut();
+        let r = unsafe { sys::cuGraphInstantiateWithFlags(&mut exec, graph, 0) };
+        ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuGraphInstantiate: {r:?}");
+        unsafe { sys::cuGraphDestroy(graph) };
+        Ok(exec)
+    }
+
+    /// The layers and the head for a window of t rows whose inputs are in the device buffers (capturable: no host work).
+    fn body(&self, t: usize, want: usize) -> Result<()> {
+        let g = &self.g;
+        let (e, hc) = (g.n_embd, g.hc);
+        let d = &self.dev;
+        if self.adapt {
+            d.launch("hy_tick", (1, 1, 1), 1, 0, &[A::P(self.win)])?;
         }
         for il in 0..g.n_layer {
             if let Some(m) = self.layers[il].eg {
                 self.engram_layer(il, m, t)?;
             }
-            self.attention(il, p0, t)?;
+            self.attention(il, t)?;
             self.ffn(il, t)?;
         }
-        // the head
         if want > 0 {
             let s = &self.s;
             d.launch("hy_hc_part", (24, t as u32, 1), 256, 0, &[A::P(s.x), A::I((hc * e) as i32), A::I(hc as i32), A::P(self.out_hc[0]), A::P(s.part)])?;
@@ -773,7 +962,7 @@ impl Model {
             let out = self.out;
             self.mm(&out, s.hcur + (r0 * e * 4) as u64, e, want, s.logits + (r0 * g.n_vocab * 4) as u64, g.n_vocab, 1.0)?;
         }
-        d.sync()
+        Ok(())
     }
 
     fn engram_layer(&self, il: usize, m: usize, t: usize) -> Result<()> {
@@ -798,7 +987,7 @@ impl Model {
         )
     }
 
-    fn attention(&self, il: usize, p0: usize, t: usize) -> Result<()> {
+    fn attention(&self, il: usize, t: usize) -> Result<()> {
         let (g, s, l, d) = (&self.g, &self.s, &self.layers[il], &self.dev);
         let (e, h, km, kl, r, kr, vm) = (g.n_embd, l.h, g.k_mla, g.kv_lora, g.rope, g.kv_row(), g.v_mla);
         let nope = g.nope();
@@ -845,29 +1034,22 @@ impl Model {
             self.mm(l.ix_val.as_ref().unwrap(), s.ik, dd, t, s.ivt, 2 * dd, 1.0)?;
             self.mm(l.ix_gate.as_ref().unwrap(), s.ik, dd, t, s.ivt + (dd * 4) as u64, 2 * dd, 1.0)?;
             d.launch("hy_store_rows_h", (1, t as u32, 1), 256, 0, &[A::P(s.ivt), A::I((2 * dd) as i32), A::P(l.ivg), A::I(self.ix_ring as i32), A::P(s.pos)])?;
-            let last = p0 + t - 1;
-            let (g0, g1) = (p0 / kp, (last + 1) / kp);
-            if g1 > g0 {
-                d.launch(
-                    "hy_ix_pool",
-                    ((g1 - g0) as u32, 1, 1),
-                    dd as u32,
-                    0,
-                    &[A::P(l.ivg), A::I(self.ix_ring as i32), A::I(g0 as i32), A::I(kp as i32), A::I(dd as i32), A::P(l.ix_ape), A::P(l.ix_pnorm), A::F(g.eps), A::I(r as i32), A::F(l.base), A::P(l.pooled)],
-                )?;
-            }
+            d.launch(
+                "hy_ix_pool",
+                (t as u32, 1, 1),
+                dd as u32,
+                0,
+                &[A::P(l.ivg), A::I(self.ix_ring as i32), A::P(s.pos), A::I(kp as i32), A::I(dd as i32), A::P(l.ix_ape), A::P(l.ix_pnorm), A::F(g.eps), A::I(r as i32), A::F(l.base), A::P(l.pooled)],
+            )?;
             self.mm(l.ix_proj.as_ref().unwrap(), s.xa, e, t, s.wt, ih, 1.0 / ((dd * ih) as f32).sqrt())?;
-            let n_pool = last / kp;
             let top = g.ix_top_k / kp - 1;
-            if n_pool > 0 {
-                d.launch(
-                    "hy_ix_score",
-                    ((n_pool as u32).div_ceil(256), t as u32, 1),
-                    256,
-                    ((ih * dd + ih) * 4) as u32,
-                    &[A::P(s.iq), A::P(s.wt), A::I(ih as i32), A::I(dd as i32), A::P(l.pooled), A::P(s.pos), A::I(kp as i32), A::I(n_pool as i32), A::P(s.score), A::L(self.npool_ld as i64)],
-                )?;
-            }
+            d.launch(
+                "hy_ix_score",
+                ((self.npool_ld as u32).div_ceil(256), t as u32, 1),
+                256,
+                ((ih * dd + ih) * 4) as u32,
+                &[A::P(s.iq), A::P(s.wt), A::I(ih as i32), A::I(dd as i32), A::P(l.pooled), A::P(s.pos), A::I(kp as i32), A::P(s.score), A::L(self.npool_ld as i64)],
+            )?;
             d.launch(
                 "hy_ix_select",
                 (t as u32, 1, 1),
@@ -921,17 +1103,71 @@ impl Model {
                 0,
                 &[A::P(s.rl), A::I(ne as i32), A::P(l.router_b), A::I(nu as i32), A::I(g.w_norm as i32), A::F(g.w_scale), A::P(s.ids), A::P(s.rw)],
             )?;
+            if let Some((tr, _)) = &self.trace {
+                d.dtod(tr + (il * W * nu * 4) as u64, s.ids, t * nu * 4)?;
+            }
+            if let Some(c) = self.counts {
+                let nq = t * nu;
+                d.launch("hy_count", ((nq as u32).div_ceil(128), 1, 1), 128, 0, &[A::P(s.ids), A::I(nq as i32), A::P(c + (il * ne * 4) as u64)])?;
+            }
             self.mm(l.rdown.as_ref().unwrap(), s.xf, e, t, s.lat, lat, 1.0)?;
             // routed experts: plan (unique experts, their blobs), gate / up (+ clamp), down, weighted sum
             let nq = t * nu;
             d.memset(s.un, 0, nq * 4)?;
-            d.launch(
-                "hy_plan",
-                (1, 1, 1),
-                128,
-                0,
-                &[A::P(s.ids), A::I(nq as i32), A::P(l.slot), A::P(l.vram), A::P(self.store.dev + l.host_off as u64), A::L(l.blob as i64), A::P(s.ue), A::P(s.uq), A::P(s.un), A::P(s.addr), A::P(s.nu)],
-            )?;
+            if self.adapt {
+                d.launch(
+                    "hy_plan2",
+                    (1, 1, 1),
+                    512,
+                    0,
+                    &[
+                        A::P(s.ids),
+                        A::I(nq as i32),
+                        A::I(t as i32),
+                        A::P(l.slot),
+                        A::P(l.owner),
+                        A::P(l.score),
+                        A::P(l.stamp),
+                        A::P(self.win),
+                        A::I(l.n_res as i32),
+                        A::F(self.decay),
+                        A::P(l.vram),
+                        A::P(self.stage),
+                        A::P(self.store.dev + l.host_off as u64),
+                        A::L(l.blob as i64),
+                        A::P(s.ue),
+                        A::P(s.uq),
+                        A::P(s.un),
+                        A::P(s.addr),
+                        A::P(self.jobs),
+                        A::P(self.njobs),
+                        A::I(ne as i32),
+                        A::I(self.n_stage as i32),
+                        A::I(self.pcie_milli),
+                        A::I(self.cpu_cap),
+                        A::P(self.cpu.as_ref().map(|c| c.post.dev).unwrap_or(0)),
+                        A::P(s.rw),
+                        A::P(s.lat),
+                        A::I(lat as i32),
+                        A::P(if self.cpu.is_some() { self.cpu_n } else { self.njobs + 16 }),
+                        A::I(il as i32),
+                    ],
+                )?;
+                // the shared expert while the CPU and the copies work
+                self.mm(l.sh_gate.as_ref().unwrap(), s.xf, e, t, s.gu, ff, 1.0)?;
+                self.mm(l.sh_up.as_ref().unwrap(), s.xf, e, t, s.gu + (t * ff * 4) as u64, ff, 1.0)?;
+                self.ew("hy_swiglu", t * ff, &[A::P(s.gu), A::P(s.gu + (t * ff * 4) as u64), A::L(ff as i64), A::I(ff as i32), A::P(s.hd), A::L(ff as i64), A::L((t * ff) as i64)])?;
+                self.mm(l.sh_down.as_ref().unwrap(), s.hd, ff, t, s.y2, e, 1.0)?;
+                d.launch("hy_fetch", (32, self.n_stage.min(nq) as u32, 1), 256, 0, &[A::P(self.jobs), A::P(self.njobs), A::L(l.blob as i64)])?;
+            } else {
+                d.launch(
+                    "hy_plan",
+                    (1, 1, 1),
+                    128,
+                    0,
+                    &[A::P(s.ids), A::I(nq as i32), A::P(l.slot), A::P(l.vram), A::P(self.store.dev + l.host_off as u64), A::L(l.blob as i64), A::P(s.ue), A::P(s.uq), A::P(s.un), A::P(s.addr), A::P(s.nu)],
+                )?;
+            }
             self.quant(s.lat, lat, t, lat)?;
             let mq = match t {
                 1 => 1,
@@ -956,14 +1192,36 @@ impl Model {
                 &[A::P(s.xq), A::P(s.xd), A::P(s.uq), A::P(s.un), A::P(s.addr), A::L(l.down_off as i64), A::L(l.d_row as i64), A::I(ff as i32), A::I(lat as i32), A::P(s.yd), A::P(s.rec_u), A::I(2)],
             )?;
             d.launch("hy_moe_sum", ((lat as u32).div_ceil(256), t as u32, 1), 256, 0, &[A::P(s.yd), A::I(nu as i32), A::I(lat as i32), A::P(s.rw), A::P(s.latout)])?;
+            if let Some(c) = &self.cpu {
+                d.launch(
+                    "hy_cpu_wait",
+                    (((t * lat) as u32).div_ceil(256).min(64), 1, 1),
+                    256,
+                    0,
+                    &[A::P(self.cpu_n), A::P(c.res.dev + (DONE_WORD * 4) as u64), A::P(self.win), A::I(il as i32), A::P(c.res.dev), A::P(s.latout), A::I((t * lat) as i32)],
+                )?;
+            }
             self.mm(l.rup.as_ref().unwrap(), s.latout, lat, t, s.y, e, 1.0)?;
-            // the shared expert
-            self.mm(l.sh_gate.as_ref().unwrap(), s.xf, e, t, s.gu, ff, 1.0)?;
-            self.mm(l.sh_up.as_ref().unwrap(), s.xf, e, t, s.gu + (t * ff * 4) as u64, ff, 1.0)?;
-            self.ew("hy_swiglu", t * ff, &[A::P(s.gu), A::P(s.gu + (t * ff * 4) as u64), A::L(ff as i64), A::I(ff as i32), A::P(s.hd), A::L(ff as i64), A::L((t * ff) as i64)])?;
-            self.mm(l.sh_down.as_ref().unwrap(), s.hd, ff, t, s.y2, e, 1.0)?;
+            if !self.adapt {
+                self.mm(l.sh_gate.as_ref().unwrap(), s.xf, e, t, s.gu, ff, 1.0)?;
+                self.mm(l.sh_up.as_ref().unwrap(), s.xf, e, t, s.gu + (t * ff * 4) as u64, ff, 1.0)?;
+                self.ew("hy_swiglu", t * ff, &[A::P(s.gu), A::P(s.gu + (t * ff * 4) as u64), A::L(ff as i64), A::I(ff as i32), A::P(s.hd), A::L(ff as i64), A::L((t * ff) as i64)])?;
+                self.mm(l.sh_down.as_ref().unwrap(), s.hd, ff, t, s.y2, e, 1.0)?;
+            }
             self.ew("hy_add", t * e, &[A::P(s.y), A::P(s.y2), A::L((t * e) as i64)])?;
         }
         self.hc_post(t, l.post_ffn)
+    }
+}
+
+impl Drop for Model {
+    fn drop(&mut self) {
+        // the CPU tier's thread reads the pinned store: stop it first; then the graphs, before the device goes
+        self.cpu.take();
+        let _ = self.dev.bind();
+        let _ = self.dev.sync();
+        for (_, x) in self.graphs.drain() {
+            unsafe { sys::cuGraphExecDestroy(x) };
+        }
     }
 }

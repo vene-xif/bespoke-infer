@@ -6,3 +6,5 @@ hardware/sm86/tensor-throughput.md | sm86 | hardware | measured MMA peaks on VEN
 hardware/sm86/memory-bandwidth.md | sm86 | hardware | 936 GB/s DRAM spec; big Q8/IQ GEMVs reach ~85-90 %; PCIe gen4 x16 ~25 GB/s H2D measured
 hardware/sm86/host-cpu-memory.md | sm86 | hardware | VENE host i5-12400F + DDR4-3200: CPU expert dot floor ~58 µs per 2.08 MiB expert (~36-38 GB/s)
 records/2026-11-20_hy4-token-path_attempt01.md | sm86 | draft | Hy4 token-path kernel set ported from Maya; end-to-end KL at Maya's own noise floor
+records/2026-11-20_hy4-expert-cache_attempt01.md | sm86 | refine | adaptive GPU expert cache + coalesced fetch kernel vs zero-copy misses: decode 2.8x
+hardware/sm86/host-dram-shared-budget.md | sm86 | hardware | PCIe reads of host memory and CPU compute share ~40 GB/s of DDR4 on VENE
