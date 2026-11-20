@@ -102,7 +102,10 @@ pub(crate) struct Layer {
     pub(crate) host_off: usize,
     pub(crate) slot: u64,
     pub(crate) vram: u64,
+    /// cache slots: n_res in all, the first n_own at vram, the rest lent from the prompt arena at lend (H-013)
     pub(crate) n_res: usize,
+    pub(crate) n_own: usize,
+    pub(crate) lend: u64,
     // the adaptive cache: owner[slot], score[expert], stamp[slot]
     pub(crate) owner: u64,
     pub(crate) score: u64,
@@ -224,10 +227,57 @@ pub struct Model {
     pub(crate) pcie_milli: i32,
     pub(crate) cpu_cap: i32,
     pub(crate) cpu_n: u64,
+    /// hy_plan2 counters (u32): picks, uniques, missed uniques, missed picks, CPU uniques, prefetched picks hit,
+    /// prefetched experts
+    pub(crate) pst: u64,
+    /// pre-gating prefetch (HY4_PREFETCH=P slots per bank, 0 off)
+    pub(crate) pre: Option<Prefetch>,
+    /// hy_fetch blocks per job (HY4_FETCH_BLOCKS)
+    pub(crate) fetch_blocks: u32,
+    /// the prompt path's buffers live in one region (arena, bytes); between prompts its room holds lent expert slots
+    /// (HY4_LEND, default on): `lent` while they may be occupied
+    pub(crate) arena: u64,
+    pub(crate) arena_bytes: usize,
+    pub(crate) lent: bool,
     /// the prompt path's buffers (HY4_PF=0: prompts through the token windows)
     pub(crate) pf: Option<crate::prompt::PfBuf>,
     /// prompts of at least this many tokens take the prompt path (HY4_PF_MIN)
     pub(crate) pf_min: usize,
+}
+
+impl Layer {
+    /// VRAM address of cache slot s (own slots, then the lent ones)
+    pub(crate) fn slot_addr(&self, s: usize) -> u64 {
+        if s < self.n_own {
+            self.vram + (s * self.blob) as u64
+        } else {
+            self.lend + ((s - self.n_own) * self.blob) as u64
+        }
+    }
+}
+
+/// Pre-gating prefetch state (`hy_pf_plan`): layer L's FFN runs layer L+1's router on its input; the predicted
+/// non-resident experts are fetched on `side` into bank (L+1) % 2 while L finishes and L+1's attention runs.
+pub(crate) struct Prefetch {
+    pub side: sys::CUstream,
+    /// per layer: prediction ready (main → side), prefetch landed (side → main)
+    pub ev_pred: Vec<sys::CUevent>,
+    pub ev_done: Vec<sys::CUevent>,
+    pub p: usize,
+    /// only the predicted picks of rank < rank (HY4_PF_RANK, by router weight)
+    pub rank: usize,
+    pub stride: usize,
+    /// 2 banks of p slots
+    pub bank: u64,
+    /// per bank: ids [p] i32, n i32, jobs [p][2] u64, njobs i32
+    pub ids: u64,
+    pub n: u64,
+    pub jobs: u64,
+    pub njobs: u64,
+    /// predicted router logits / picks / weights for W rows
+    pub rl: u64,
+    pub pids: u64,
+    pub prw: u64,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -362,6 +412,8 @@ impl Model {
                 slot: 0,
                 vram: 0,
                 n_res: 0,
+                n_own: 0,
+                lend: 0,
                 owner: 0,
                 score: 0,
                 stamp: 0,
@@ -497,6 +549,12 @@ impl Model {
             pcie_milli: std::env::var("HY4_PCIE_FRAC").ok().and_then(|v| v.parse::<f64>().ok()).map(|f| (f * 1000.0) as i32).unwrap_or(400),
             cpu_cap: std::env::var("HY4_CPU_CAP").ok().and_then(|v| v.parse().ok()).unwrap_or(8),
             cpu_n: 0,
+            pst: 0,
+            pre: None,
+            arena: 0,
+            arena_bytes: 0,
+            lent: false,
+            fetch_blocks: std::env::var("HY4_FETCH_BLOCKS").ok().and_then(|v| v.parse().ok()).unwrap_or(32),
             pf: None,
             pf_min: std::env::var("HY4_PF_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(64),
         };
@@ -513,6 +571,33 @@ impl Model {
             m.jobs = m.dev.alloc_zeroed(2 * W * m.g.n_used * 8)?;
             m.njobs = m.dev.alloc_zeroed(64)?;
             m.win = m.dev.alloc_zeroed(64)?;
+            let p: usize = std::env::var("HY4_PREFETCH").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+            if p > 0 {
+                let mut side: sys::CUstream = std::ptr::null_mut();
+                crate::dev::ck(unsafe { sys::cuStreamCreate(&mut side, sys::CUstream_flags::CU_STREAM_NON_BLOCKING as u32) }, "cuStreamCreate")?;
+                let ev = |_| -> Result<sys::CUevent> {
+                    let mut e: sys::CUevent = std::ptr::null_mut();
+                    crate::dev::ck(unsafe { sys::cuEventCreate(&mut e, sys::CUevent_flags::CU_EVENT_DISABLE_TIMING as u32) }, "cuEventCreate")?;
+                    Ok(e)
+                };
+                let nl = m.g.n_layer;
+                m.pre = Some(Prefetch {
+                    side,
+                    ev_pred: (0..nl).map(ev).collect::<Result<_>>()?,
+                    ev_done: (0..nl).map(ev).collect::<Result<_>>()?,
+                    p,
+                    rank: std::env::var("HY4_PF_RANK").ok().and_then(|v| v.parse().ok()).unwrap_or(4),
+                    stride: maxblob,
+                    bank: m.dev.alloc(2 * p * maxblob)?,
+                    ids: m.dev.alloc_zeroed(2 * p * 4)?,
+                    n: m.dev.alloc_zeroed(2 * 4)?,
+                    jobs: m.dev.alloc_zeroed(2 * p * 16)?,
+                    njobs: m.dev.alloc_zeroed(2 * 4)?,
+                    rl: m.dev.alloc_zeroed(W * m.g.n_expert * 4)?,
+                    pids: m.dev.alloc_zeroed(W * m.g.n_used * 4)?,
+                    prw: m.dev.alloc_zeroed(W * m.g.n_used * 4)?,
+                });
+            }
         }
         let pf_on = std::env::var("HY4_PF").as_deref() != Ok("0");
         let pf_c: usize = std::env::var("HY4_PF_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(4096);
@@ -522,7 +607,18 @@ impl Model {
             // the staging ring (HY4_PF_RING expert slots, default 448)
             let ring_slots: usize = std::env::var("HY4_PF_RING").ok().and_then(|v| v.parse().ok()).unwrap_or(448);
             let groups = (ring_slots / crate::prompt::RING_G).max(2);
-            pf_scratch = Some(crate::prompt::PfBuf::new(&m.dev, &m, pf_c, groups, maxblob)?);
+            // one region: measure (dry run), allocate, carve, clear
+            m.dev.bump_begin(0);
+            let dry = crate::prompt::PfBuf::new(&m.dev, &m, pf_c, groups, maxblob);
+            let bytes = m.dev.bump_end();
+            drop(dry?);
+            m.arena = m.dev.alloc(bytes)?;
+            m.arena_bytes = bytes;
+            m.dev.bump_begin(m.arena);
+            let p = crate::prompt::PfBuf::new(&m.dev, &m, pf_c, groups, maxblob);
+            m.dev.bump_end();
+            pf_scratch = Some(p?);
+            m.dev.memset(m.arena, 0, bytes)?;
         }
         m.place_experts(o, 0)?;
         if let Some(p) = pf_scratch {
@@ -564,6 +660,7 @@ impl Model {
             m.cpu = Some(CpuTier::start(metas, m.g.n_lat, m.g.n_used, threads)?);
             m.cpu_n = m.dev.alloc_zeroed(64)?;
         }
+        m.pst = m.dev.alloc_zeroed(64)?;
         eprintln!("hy4: loaded in {:.1} s ({} of {} routed experts in VRAM, {} MB free)", t0.elapsed().as_secs_f64(), m.stats.experts_res, m.stats.experts_all, m.stats.vram_free_mb);
         Ok(m)
     }
@@ -664,6 +761,10 @@ impl Model {
             n = n.min(c);
         }
         let ne = g.n_expert;
+        // lent slots: as many per layer as the prompt arena holds
+        let lend_on = self.adapt && self.arena_bytes > 0 && std::env::var("HY4_LEND").as_deref() != Ok("0");
+        let n_lend = if lend_on { (self.arena_bytes / per_set).min(ne - n) } else { 0 };
+        let mut lend_at = self.arena;
         for &il in &moe {
             let mut order: Vec<usize> = (0..ne).collect();
             if let Some(pc) = &prof {
@@ -672,19 +773,27 @@ impl Model {
                     order.sort_by(|&a, &b| c[b].cmp(&c[a]).then(a.cmp(&b)));
                 }
             }
+            let nt = n + n_lend;
+            // own slots: the top n (by id); lent slots: the next n_lend
             let mut res: Vec<usize> = order[..n].to_vec();
             res.sort();
+            let mut lent: Vec<usize> = order[n..nt].to_vec();
+            lent.sort();
+            res.extend(lent);
             let mut slot = vec![-1i32; ne];
             for (s, &x) in res.iter().enumerate() {
                 slot[x] = s as i32;
             }
             let l = &mut self.layers[il];
-            l.n_res = n;
+            l.n_res = nt;
+            l.n_own = n;
+            l.lend = lend_at;
+            lend_at += (n_lend * l.blob) as u64;
             l.slot = self.dev.alloc(ne * 4)?;
             self.dev.htod(l.slot, &slot)?;
             // the adaptive cache's state: owners, scores warm-started from the profile (a total of 50 per layer), stamps
             let owner: Vec<i32> = res.iter().map(|&x| x as i32).collect();
-            l.owner = self.dev.alloc(n.max(1) * 4)?;
+            l.owner = self.dev.alloc(nt.max(1) * 4)?;
             self.dev.htod(l.owner, &owner)?;
             let mut sc = vec![0f32; ne];
             if let Some(pc) = &prof {
@@ -698,17 +807,43 @@ impl Model {
             }
             l.score = self.dev.alloc(ne * 4)?;
             self.dev.htod(l.score, &sc)?;
-            l.stamp = self.dev.alloc_zeroed(n.max(1) * 4)?;
+            l.stamp = self.dev.alloc_zeroed(nt.max(1) * 4)?;
             l.vram = self.dev.alloc(n.max(1) * l.blob)?;
             for (s, &x) in res.iter().enumerate() {
                 let src = unsafe { self.store.ptr.add(l.host_off + x * l.blob) };
-                self.dev.htod_pinned(l.vram + (s * l.blob) as u64, src, l.blob)?;
+                self.dev.htod_pinned(l.slot_addr(s), src, l.blob)?;
             }
         }
         self.dev.sync()?;
-        self.stats.experts_res = n * moe.len();
+        self.lent = n_lend > 0;
+        self.stats.experts_res = (n + n_lend) * moe.len();
         self.stats.experts_all = ne * moe.len();
         self.stats.vram_free_mb = self.dev.mem_info()?.0 >> 20;
+        Ok(())
+    }
+
+    /// Empty the lent slots (their room is the prompt arena) and clear the arena for the prompt path. The adaptive cache
+    /// refills them from its misses afterwards.
+    pub(crate) fn evict_lent(&mut self) -> Result<()> {
+        if !self.lent {
+            return Ok(());
+        }
+        let ne = self.g.n_expert;
+        self.dev.sync()?;
+        for l in self.layers.iter().filter(|l| !l.dense && l.n_res > l.n_own) {
+            let mut owner: Vec<i32> = self.dev.dtoh(l.owner, l.n_res)?;
+            let mut slot: Vec<i32> = self.dev.dtoh(l.slot, ne)?;
+            for s in l.n_own..l.n_res {
+                if owner[s] >= 0 {
+                    slot[owner[s] as usize] = -1;
+                    owner[s] = -1;
+                }
+            }
+            self.dev.htod(l.owner, &owner)?;
+            self.dev.htod(l.slot, &slot)?;
+        }
+        self.dev.memset(self.arena, 0, self.arena_bytes)?;
+        self.lent = false;
         Ok(())
     }
 
@@ -1168,10 +1303,73 @@ impl Model {
         self.hc_post(t, l.post_attn)
     }
 
+    /// hy_plan2's counters since the last call (picks, uniques, missed uniques, missed picks, CPU uniques), reset after.
+    pub fn plan_stats(&self) -> Result<[u32; 7]> {
+        self.dev.sync()?;
+        let v: Vec<u32> = self.dev.dtoh(self.pst, 7)?;
+        self.dev.memset(self.pst, 0, 28)?;
+        self.dev.sync()?;
+        Ok([v[0], v[1], v[2], v[3], v[4], v[5], v[6]])
+    }
+
+    /// Pre-gating prefetch for layer il + 1 (see `Prefetch`), from this layer's FFN input `s.xf`.
+    fn prefetch_next(&self, il: usize, t: usize) -> Result<()> {
+        let Some(p) = &self.pre else { return Ok(()) };
+        let (g, d) = (&self.g, &self.dev);
+        if !self.adapt || il + 1 >= g.n_layer {
+            return Ok(());
+        }
+        let n = &self.layers[il + 1];
+        let Some(router) = n.router.as_ref() else { return Ok(()) };
+        let (ne, nu) = (g.n_expert, g.n_used);
+        self.mm(router, self.s.xf, g.n_embd, t, p.rl, ne, 1.0)?;
+        d.launch(
+            "hy_router",
+            (t as u32, 1, 1),
+            512,
+            0,
+            &[A::P(p.rl), A::I(ne as i32), A::P(n.router_b), A::I(nu as i32), A::I(g.w_norm as i32), A::F(g.w_scale), A::P(p.pids), A::P(p.prw)],
+        )?;
+        let main = d.cu_stream();
+        crate::dev::ck(unsafe { sys::cuEventRecord(p.ev_pred[il], main) }, "record prediction")?;
+        crate::dev::ck(unsafe { sys::cuStreamWaitEvent(p.side, p.ev_pred[il], 0) }, "side waits prediction")?;
+        let b = ((il + 1) % 2) as u64;
+        let (ids, cnt, bank, jobs, nj) = (p.ids + b * (p.p * 4) as u64, p.n + b * 4, p.bank + b * (p.p * p.stride) as u64, p.jobs + b * (p.p * 16) as u64, p.njobs + b * 4);
+        d.launch_on(
+            p.side,
+            "hy_pf_plan",
+            (1, 1, 1),
+            32,
+            0,
+            &[
+                A::P(p.pids),
+                A::I(t as i32),
+                A::I(nu as i32),
+                A::I(p.rank as i32),
+                A::P(n.slot),
+                A::P(self.store.dev + n.host_off as u64),
+                A::L(n.blob as i64),
+                A::P(bank),
+                A::L(p.stride as i64),
+                A::I(p.p as i32),
+                A::P(ids),
+                A::P(cnt),
+                A::P(jobs),
+                A::P(nj),
+                A::P(self.pst),
+            ],
+        )?;
+        let bpj: u32 = std::env::var("HY4_PF_BLOCKS").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
+        d.launch_on(p.side, "hy_fetch", (bpj, p.p as u32, 1), 256, 0, &[A::P(jobs), A::P(nj), A::L(n.blob as i64)])?;
+        crate::dev::ck(unsafe { sys::cuEventRecord(p.ev_done[il + 1], p.side) }, "record prefetch")?;
+        Ok(())
+    }
+
     pub(crate) fn ffn(&self, il: usize, t: usize) -> Result<()> {
         let (g, s, l, d) = (&self.g, &self.s, &self.layers[il], &self.dev);
         let e = g.n_embd;
         self.hc_pre(t, &l.hcf, l.ffn_norm, s.xf)?;
+        self.prefetch_next(il, t)?;
         if l.dense {
             let ff = g.n_ff;
             self.mm(l.ffn_gate.as_ref().unwrap(), s.xf, e, t, s.gu, ff, 1.0)?;
@@ -1200,6 +1398,15 @@ impl Model {
             let nq = t * nu;
             d.memset(s.un, 0, nq * 4)?;
             if self.adapt {
+                // the prefetch for this layer (issued in the previous layer's FFN) must have landed
+                let (pf_ids, pf_n, pf_bank, pf_stride) = match &self.pre {
+                    Some(p) if il > 0 => {
+                        let b = (il % 2) as u64;
+                        crate::dev::ck(unsafe { sys::cuStreamWaitEvent(d.cu_stream(), p.ev_done[il], 0) }, "wait prefetch")?;
+                        (p.ids + b * (p.p * 4) as u64, p.n + b * 4, p.bank + b * (p.p * p.stride) as u64, p.stride)
+                    }
+                    _ => (0, 0, 0, 0),
+                };
                 d.launch(
                     "hy_plan2",
                     (1, 1, 1),
@@ -1236,6 +1443,13 @@ impl Model {
                         A::I(lat as i32),
                         A::P(if self.cpu.is_some() { self.cpu_n } else { self.njobs + 16 }),
                         A::I(il as i32),
+                        A::P(self.pst),
+                        A::P(pf_ids),
+                        A::P(pf_n),
+                        A::P(pf_bank),
+                        A::L(pf_stride as i64),
+                        A::I(l.n_own as i32),
+                        A::P(l.lend),
                     ],
                 )?;
                 // the shared expert while the CPU and the copies work
@@ -1243,14 +1457,14 @@ impl Model {
                 self.mm(l.sh_up.as_ref().unwrap(), s.xf, e, t, s.gu + (t * ff * 4) as u64, ff, 1.0)?;
                 self.ew("hy_swiglu", t * ff, &[A::P(s.gu), A::P(s.gu + (t * ff * 4) as u64), A::L(ff as i64), A::I(ff as i32), A::P(s.hd), A::L(ff as i64), A::L((t * ff) as i64)])?;
                 self.mm(l.sh_down.as_ref().unwrap(), s.hd, ff, t, s.y2, e, 1.0)?;
-                d.launch("hy_fetch", (32, nq as u32, 1), 256, 0, &[A::P(self.jobs), A::P(self.njobs), A::L(l.blob as i64)])?;
+                d.launch("hy_fetch", (self.fetch_blocks, nq as u32, 1), 256, 0, &[A::P(self.jobs), A::P(self.njobs), A::L(l.blob as i64)])?;
             } else {
                 d.launch(
                     "hy_plan",
                     (1, 1, 1),
                     128,
                     0,
-                    &[A::P(s.ids), A::I(nq as i32), A::P(l.slot), A::P(l.vram), A::P(self.store.dev + l.host_off as u64), A::L(l.blob as i64), A::P(s.ue), A::P(s.uq), A::P(s.un), A::P(s.addr), A::P(s.nu)],
+                    &[A::P(s.ids), A::I(nq as i32), A::P(l.slot), A::P(l.vram), A::P(self.store.dev + l.host_off as u64), A::L(l.blob as i64), A::P(s.ue), A::P(s.uq), A::P(s.un), A::P(s.addr), A::P(s.nu), A::I(l.n_own as i32), A::P(l.lend)],
                 )?;
             }
             self.quant(s.lat, lat, t, lat)?;

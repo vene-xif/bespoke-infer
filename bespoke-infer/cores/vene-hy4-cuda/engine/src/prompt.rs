@@ -331,6 +331,7 @@ impl Model {
     /// `want` > 0 (want must be 1 or 0 here).
     pub(crate) fn prompt(&mut self, ids: &[u32], p0: usize, want: usize) -> Result<Vec<f32>> {
         let c = self.pf.as_ref().unwrap().c;
+        self.evict_lent()?;
         let mut out = vec![];
         let mut i = 0;
         while i < ids.len() {
@@ -342,6 +343,8 @@ impl Model {
             }
             i += n;
         }
+        // the lent slots (empty now) are the cache's again
+        self.lent = self.layers.iter().any(|l| l.n_res > l.n_own);
         Ok(out)
     }
 

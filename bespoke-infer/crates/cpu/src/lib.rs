@@ -408,6 +408,30 @@ pub fn pin_current_thread_set(cpus: &[usize]) -> bool {
     false
 }
 
+/// One logical CPU per physical core (the first sibling of each, cores in order), skipping logical CPU 0's core, at
+/// most `n`: pins for a pool that must not share a core between two spinning participants (Linux sysfs; empty
+/// elsewhere).
+pub fn distinct_core_cpus(n: usize) -> Vec<usize> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = vec![];
+    let core = |c: usize| -> Option<(String, String)> {
+        let b = format!("/sys/devices/system/cpu/cpu{c}/topology");
+        Some((std::fs::read_to_string(format!("{b}/physical_package_id")).ok()?, std::fs::read_to_string(format!("{b}/core_id")).ok()?))
+    };
+    let Some(c0) = core(0) else { return out };
+    seen.insert(c0);
+    for c in 1..1024 {
+        if out.len() >= n {
+            break;
+        }
+        let Some(k) = core(c) else { break };
+        if seen.insert(k) {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// A list of logical CPUs from an environment variable ("2,4,6"), empty when unset.
 pub fn cpu_list_env(var: &str) -> Vec<usize> {
     std::env::var(var).ok().map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect()).unwrap_or_default()
@@ -417,7 +441,11 @@ impl SpinPool {
     /// `n` participants including the calling thread. BESPOKE_CPU_PIN=c0,c1,..: participant i is pinned to logical CPU
     /// c_i (c0 = the calling thread), Phase V.5.
     pub fn new(n: usize) -> SpinPool {
-        let pins = cpu_list_env("BESPOKE_CPU_PIN");
+        SpinPool::with_pins(n, cpu_list_env("BESPOKE_CPU_PIN"))
+    }
+
+    /// `new` with the pins given (participant i on logical CPU pins[i]; none past the list).
+    pub fn with_pins(n: usize, pins: Vec<usize>) -> SpinPool {
         if let Some(&c) = pins.first() {
             pin_current_thread(c);
         }

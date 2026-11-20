@@ -46,7 +46,13 @@ impl CpuTier {
         let worker = std::thread::Builder::new()
             .name("hy4-cpu".into())
             .spawn(move || {
-                let pool = SpinPool::new(threads);
+                // one participant per physical core, off CPU 0's core (BESPOKE_CPU_PIN overrides): two spinning
+                // participants on SMT siblings made the tier 30 % slower in about half the runs (H-013)
+                let pins = match bespoke_cpu::cpu_list_env("BESPOKE_CPU_PIN") {
+                    p if !p.is_empty() => p,
+                    _ => bespoke_cpu::distinct_core_cpus(threads),
+                };
+                let pool = SpinPool::with_pins(threads, pins);
                 let pw = pp as *const u32;
                 let rw = rp as *mut u32;
                 let mut last = 0u32;

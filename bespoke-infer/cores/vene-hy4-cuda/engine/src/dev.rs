@@ -23,7 +23,7 @@ pub enum A {
     F(f32),
 }
 
-fn ck(r: sys::CUresult, what: &str) -> Result<()> {
+pub(crate) fn ck(r: sys::CUresult, what: &str) -> Result<()> {
     ensure!(r == sys::CUresult::CUDA_SUCCESS, "{what}: {r:?}");
     Ok(())
 }
@@ -34,6 +34,9 @@ pub struct Dev {
     module: sys::CUmodule,
     funcs: Mutex<HashMap<String, sys::CUfunction>>,
     allocs: Mutex<Vec<u64>>,
+    /// bump mode (`bump_begin`): allocations are carved from one region (base, offset); base 0 = a dry run that only
+    /// measures (no memory touched)
+    bump: Mutex<Option<(u64, usize)>>,
 }
 
 // SAFETY: the raw module / function handles are only used through the driver API, which is thread-safe; launches are
@@ -63,7 +66,7 @@ impl Dev {
         ctx.bind_to_thread()?;
         let mut module: sys::CUmodule = std::ptr::null_mut();
         ck(unsafe { sys::cuModuleLoadData(&mut module, cubins::HY4.as_ptr() as *const c_void) }, "loading the hy4 cubin")?;
-        Ok(Dev { ctx, stream, module, funcs: Mutex::new(HashMap::new()), allocs: Mutex::new(vec![]) })
+        Ok(Dev { ctx, stream, module, funcs: Mutex::new(HashMap::new()), allocs: Mutex::new(vec![]), bump: Mutex::new(None) })
     }
 
     pub fn bind(&self) -> Result<()> {
@@ -164,7 +167,21 @@ impl Dev {
         ck(r, &format!("launch {name} grid {grid:?} block {block}"))
     }
 
+    /// Carve the following allocations from the region at `base` (0: dry run, sizes only) until `bump_end`, which returns
+    /// the bytes used. alloc_zeroed does not clear in bump mode: the caller clears the region.
+    pub fn bump_begin(&self, base: u64) {
+        *self.bump.lock().unwrap() = Some((base, 0));
+    }
+    pub fn bump_end(&self) -> usize {
+        self.bump.lock().unwrap().take().map(|(_, o)| o).unwrap_or(0)
+    }
+
     pub fn alloc(&self, bytes: usize) -> Result<u64> {
+        if let Some((base, off)) = self.bump.lock().unwrap().as_mut() {
+            let p = *base + *off as u64;
+            *off += bytes.max(256).div_ceil(256) * 256;
+            return Ok(p);
+        }
         let mut p: sys::CUdeviceptr = 0;
         ck(unsafe { sys::cuMemAlloc_v2(&mut p, bytes.max(256)) }, &format!("cuMemAlloc {bytes} B"))?;
         self.allocs.lock().unwrap().push(p);
@@ -172,7 +189,11 @@ impl Dev {
     }
 
     pub fn alloc_zeroed(&self, bytes: usize) -> Result<u64> {
+        let bump = self.bump.lock().unwrap().is_some();
         let p = self.alloc(bytes)?;
+        if bump {
+            return Ok(p);
+        }
         self.memset(p, 0, bytes)?;
         Ok(p)
     }
