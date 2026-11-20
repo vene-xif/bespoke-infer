@@ -178,3 +178,19 @@ floor 0.25-0.27):
   (top-1 80.5 %, PPL 20.21); Maya-hy4 (FP32) **0.965** (73.6 %, PPL 19.37); reference PPL 18.57. Default now BF16's
   (`HY4_ENGRAM_EPS_QK` overrides). Calibration: AtomicChat's llama.cpp Q8_0 vs their BF16 base scores 0.136 (4096-token
   chunks) — the model is unusually sensitive. The remaining 0.45 is not explained yet (llama.cpp port vs ours).
+
+## H-016 · Other publishers' quants on our engine, KL vs the BF16 base (2026-11-20)
+- Loader: Q3_K / Q4_K / Q5_K / Q6_K experts through generic float kernels (`hy_moe_{gu,dn}_f_*`, Q3_K deq8 checked
+  exact against gguf-py), IQ4_NL Engram rows (slots of 96 B, file stride 54 B), BF16 / F16 heads; prompt path and CPU
+  tier stay Maya-M-only (these run through the token windows). Xylolabs' Engram file is byte-identical to Maya-M's
+  shard 2 (first 1 GiB compared; both converted from Tencent's FP8 release), so only their trunk was downloaded
+  (`/mnt/barbara/bespoke/models/Hy4-flash-Xylolabs-Q3_K_M/`, loaded with Maya's shard 2).
+- Wikitext-2, 100 × 512, 25,500 rows, BF16 Engram key/query eps:
+
+| Quant | Trunk | Experts | KL | top-1 | PPL (ref 18.57) |
+|---|---|---|---|---|---|
+| Maya-M (IQ3_XXS + IQ4_XS ×7) | 68.4 GB | 60.6 GB | 0.454 (token path only: 0.456) | 80.5 % | 20.21 |
+| nace-ai Q3_K_M (Q3_K, from FP8, imatrix) | 71.9 GB | 63.8 GB | 0.488 | 79.8 % | 16.35 |
+| Xylolabs Q3_K_M (gate/up Q3_K, down Q4_K ×40 + Q5_K ×1, from BF16, imatrix) | 78.6 GB | 70.6 GB | **0.397** | **82.6 %** | 16.91 |
+
+- Residents at 8k context without the prompt arena: Maya-M 5,330, Xylolabs 4,510 (−15 %), each miss +16 % bytes.

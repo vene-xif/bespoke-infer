@@ -2377,3 +2377,7 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
 ## 2026-11-20 — Hy4: BF16 reference KL, Engram eps fix (H-015) (Claude)
 - Done: BF16 KL base downloaded (owner OK); ours 0.958 → 0.454 with the BF16 Engram key/query eps (default now); Maya 0.965.
 - Next: explain the remaining 0.45 (Transformers F32 reference, per-layer diff); then decode work resumes.
+
+## 2026-11-20 — Hy4: quant comparison on our engine (H-016) (Claude)
+- Done: nace-ai Q3_K_M 0.488, Maya-M 0.454, Xylolabs Q3_K_M 0.397 KL vs BF16 (wikitext 100 × 512). Q4_K_M (nace) not run
+  (owner paused). Xylolabs trunk on barbara; Engram shard shared with Maya-M.

@@ -36,6 +36,8 @@ pub(crate) fn suffix(ty: GgmlType) -> Result<&'static str> {
         GgmlType::IQ4_XS => "iq4_xs",
         GgmlType::Q3_K => "q3_k",
         GgmlType::Q4_K => "q4_k",
+        GgmlType::Q5_K => "q5_k",
+        GgmlType::Q6_K => "q6_k",
         t => bail!("no Hy4 kernels for {t:?}"),
     })
 }
@@ -43,7 +45,7 @@ pub(crate) fn suffix(ty: GgmlType) -> Result<&'static str> {
 /// Expert types served by the generic float kernels (hy_moe_*_f_*; no int8 unit, no prompt-path GEMM, no CPU tier):
 /// other publishers' quants for KL comparisons.
 pub(crate) fn f_path(ty: GgmlType) -> bool {
-    matches!(ty, GgmlType::Q3_K | GgmlType::Q4_K)
+    matches!(ty, GgmlType::Q3_K | GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K)
 }
 
 pub(crate) struct Layer {
@@ -852,10 +854,10 @@ impl Model {
     pub(crate) fn mm(&self, m: &Mat, x: u64, ldx: usize, t: usize, y: u64, ldy: usize, alpha: f32) -> Result<()> {
         match m.ty {
             GgmlType::F32 => self.mm_f32(m, x, ldx, t, y, ldy, alpha),
-            GgmlType::BF16 => {
-                ensure!(m.n >= 128 && m.k % 128 == 0 && ldx % 4 == 0, "BF16 GEMV shape {} x {}", m.k, m.n);
+            GgmlType::BF16 | GgmlType::F16 => {
+                ensure!(m.n >= 128 && m.k % 128 == 0 && ldx % 4 == 0, "16-bit GEMV shape {} x {}", m.k, m.n);
                 self.dev.launch(
-                    "hy_gemv_bf16",
+                    if m.ty == GgmlType::F16 { "hy_gemv_f16" } else { "hy_gemv_bf16" },
                     ((m.n as u32).div_ceil(8), (t as u32).div_ceil(8), 1),
                     256,
                     0,

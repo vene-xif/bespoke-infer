@@ -398,6 +398,8 @@ extern "C" __global__ void hy_store_rows_h(const float* __restrict__ src, int n,
 // ------------------------------------------------------------------------------------------------ F32 / BF16 GEMV
 // y[c * ldy + r] = alpha sum_i W[r][i] x[c * ldx + i] for c < ncol, r < n. A warp a row, 16-byte loads, the same sum
 // order for any column count (k % 128 == 0, aligned).
+template <typename W> struct hy_is_half { static constexpr bool v = false; };
+template <> struct hy_is_half<__half> { static constexpr bool v = true; };
 template <typename W, int NC>
 __device__ __forceinline__ void hy_gemv4_body(const W* __restrict__ w, long ld, int k, int n, const float* __restrict__ x, long ldx,
                                               int ncol, float* __restrict__ y, long ldy, float alpha)
@@ -412,7 +414,13 @@ __device__ __forceinline__ void hy_gemv4_body(const W* __restrict__ w, long ld, 
     for (int i = lane * 4; i < k; i += 128)
     {
         float4 wv;
-        if constexpr (sizeof(W) == 2)
+        if constexpr (hy_is_half<W>::v)
+        {
+            const uint2 p = *(const uint2*) (wr + i);
+            const float2 a = __half22float2(*(const __half2*) &p.x), b = __half22float2(*(const __half2*) &p.y);
+            wv = make_float4(a.x, a.y, b.x, b.y);
+        }
+        else if constexpr (sizeof(W) == 2)
         {
             const uint2 p = *(const uint2*) (wr + i);
             wv.x = __uint_as_float(p.x << 16);
@@ -441,6 +449,12 @@ extern "C" __global__ void __launch_bounds__(256) hy_gemv_f32(const float* __res
                                                               long ldx, int ncol, float* __restrict__ y, long ldy, float alpha)
 {
     hy_gemv4_body<float, 8>(w, ld, k, n, x, ldx, ncol, y, ldy, alpha);
+}
+extern "C" __global__ void __launch_bounds__(256) hy_gemv_f16(const __half* __restrict__ w, long ld, int k, int n,
+                                                              const float* __restrict__ x, long ldx, int ncol, float* __restrict__ y,
+                                                              long ldy, float alpha)
+{
+    hy_gemv4_body<__half, 8>(w, ld, k, n, x, ldx, ncol, y, ldy, alpha);
 }
 extern "C" __global__ void __launch_bounds__(256) hy_gemv_bf16(const unsigned short* __restrict__ w, long ld, int k, int n,
                                                                const float* __restrict__ x, long ldx, int ncol, float* __restrict__ y,
@@ -777,6 +791,8 @@ template <int T> __device__ __forceinline__ void hy_moe_dn_f_body(const float* _
     { hy_moe_dn_f_body<T>(h, uq, un, addr, down_off, row_bytes, K, N, yd); }
 HY_F_KERNELS(q3_k, GT_Q3_K)
 HY_F_KERNELS(q4_k, GT_Q4_K)
+HY_F_KERNELS(q5_k, GT_Q5_K)
+HY_F_KERNELS(q6_k, GT_Q6_K)
 
 // out[t][n] = sum_k w[t][k] part[t nr + k][n] (rows of n)
 extern "C" __global__ void hy_moe_sum(const float* __restrict__ part, int nr, int n, const float* __restrict__ w, float* __restrict__ out)
