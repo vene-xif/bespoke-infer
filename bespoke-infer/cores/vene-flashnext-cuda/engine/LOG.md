@@ -3480,3 +3480,15 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
   32k s22 same text −3.4 %, s11 texts differed (the base binary's own s11 32k text also differed from its k1 run:
   run-to-run, not the kernels). Mean ≈ −1 %, within noise, consistent with ncu (≈ −0.1 ms / token). Kept
   (byte-identical, kernel-level net win).
+
+## L-234 · Cold-256k prefill OOM fix (pend / logits / ng_all drops + prefill ensure_kv)
+- calib-race1-oom failed at `prefill.rs:4249` (`ye` 320 MiB in `moe_rows_gg`) on pass 14 (`pos 212,992`) after a cold
+  `16384 -> 262144` KV growth (and also on pass 8 of a 131k prompt): `pend` (160 MiB, previous layer's MoE output) and
+  `logits` (32 MiB) stayed live across `moe_rows_gg`, and `ng_all` stayed live after the last PLE layer. In addition,
+  `prefill_impl` called `ensure_kv` with regrow enabled, causing a wasted `elastic_grow` right before `elastic_shrink`.
+- Fix (`4887389`, refined `a828d86`): `drop(pend.take())` right after the micro-batch loop, `drop(logits)` right after
+  `route_launch`, drop `ng_all` after the last PLE layer, and `ensure_kv_inner(..., false)` from `prefill_impl`.
+  (A first draft that also added `ng_bytes` to `pool_buf` reserve and triggered mid-pass `release_chunks` passed 256k
+  at 23,601 MiB peak but evicted ~1,400 base residents — 5,071 vs 6,831 — slowing `dec256k` to 14.03 ms/t; reverted.)
+- Gate (`POINTS=8k,256k SEEDS=11 MODE=greedy sim/dabl.sh oomfix3`): cold `16384 -> 262144` completed cleanly
+  (`pf256k` 2,771 tok/s, peak 24,049 MiB, 6,831 residents + 398 elastic slots, 1,604 MiB free). Saved as `bin/vfc-oomfix`.

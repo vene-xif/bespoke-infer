@@ -11,7 +11,7 @@
 
 pub mod exl3;
 pub mod gguf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 
 /// BESPOKE_AB=P (measurement): an in-run A/B. The server flips this arm (0 / 1) every P verify windows and reports its
@@ -348,19 +348,31 @@ pub fn has_vnni() -> bool {
     (r.eax >> 4) & 1 == 1
 }
 
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
+struct SpinPoolState {
+    epoch: CachePadded<AtomicU64>,
+    stop: CachePadded<AtomicBool>,
+    job: std::cell::UnsafeCell<Option<JobPtr>>,
+    worker_done: Vec<CachePadded<AtomicU64>>,
+    busy_ns: Arc<Vec<AtomicU64>>,
+    lag_ns: Arc<Vec<AtomicU64>>,
+    t_post: CachePadded<AtomicU64>,
+}
+unsafe impl Sync for SpinPoolState {}
+
 /// Persistent spin pool: `run(n, f)` calls f(i, n) for i in 0..n across the workers and the caller, then returns.
 /// Workers busy-wait (no sleeps: C-state wake-ups cost more than an expert).
+/// Lock-free acquire/release dispatch: caller writes `job` before `epoch.store(Release)`, each worker signals its own
+/// cache-line-padded `worker_done[i]` (zero mutex thundering herd, zero cross-core cache-line bouncing on `done`).
 pub struct SpinPool {
     n: usize,
-    epoch: Arc<AtomicU64>,
-    done: Arc<AtomicUsize>,
-    job: Arc<std::sync::Mutex<Option<JobPtr>>>,
-    stop: Arc<AtomicBool>,
+    state: Arc<SpinPoolState>,
     handles: Vec<std::thread::JoinHandle<()>>,
     /// Per participant: nanoseconds working and nanoseconds from the post to its start (BESPOKE_POOL_STATS, Phase V.5).
     pub busy_ns: Arc<Vec<AtomicU64>>,
     pub lag_ns: Arc<Vec<AtomicU64>>,
-    t_post: Arc<AtomicU64>,
     base: std::time::Instant,
     timing: bool,
 }
@@ -368,6 +380,7 @@ pub struct SpinPool {
 #[derive(Clone, Copy)]
 struct JobPtr(*const (dyn Fn(usize, usize) + Sync));
 unsafe impl Send for JobPtr {}
+unsafe impl Sync for JobPtr {}
 
 /// Pin the calling thread to one logical CPU (Linux; a no-op elsewhere or on failure). Returns whether it took.
 pub fn pin_current_thread(cpu: usize) -> bool {
@@ -408,30 +421,33 @@ impl SpinPool {
         if let Some(&c) = pins.first() {
             pin_current_thread(c);
         }
-        let epoch = Arc::new(AtomicU64::new(0));
-        let done = Arc::new(AtomicUsize::new(0));
-        let job: Arc<std::sync::Mutex<Option<JobPtr>>> = Arc::new(std::sync::Mutex::new(None));
-        let stop = Arc::new(AtomicBool::new(false));
-        let mut handles = vec![];
         let busy_ns: Arc<Vec<AtomicU64>> = Arc::new((0..n).map(|_| AtomicU64::new(0)).collect());
         let lag_ns: Arc<Vec<AtomicU64>> = Arc::new((0..n).map(|_| AtomicU64::new(0)).collect());
-        let t_post = Arc::new(AtomicU64::new(0));
+        let state = Arc::new(SpinPoolState {
+            epoch: CachePadded(AtomicU64::new(0)),
+            stop: CachePadded(AtomicBool::new(false)),
+            job: std::cell::UnsafeCell::new(None),
+            worker_done: (0..n).map(|_| CachePadded(AtomicU64::new(0))).collect(),
+            busy_ns: busy_ns.clone(),
+            lag_ns: lag_ns.clone(),
+            t_post: CachePadded(AtomicU64::new(0)),
+        });
+        let mut handles = vec![];
         let base = std::time::Instant::now();
         let timing = std::env::var("BESPOKE_POOL_STATS").is_ok();
+        let skip: Option<usize> = std::env::var("BESPOKE_AB_POOL_SKIP").ok().and_then(|v| v.parse().ok());
         for i in 1..n {
-            let (epoch, done, job, stop) = (epoch.clone(), done.clone(), job.clone(), stop.clone());
+            let st = state.clone();
             let pin = pins.get(i).copied();
-            let (busy, lag, tp) = (busy_ns.clone(), lag_ns.clone(), t_post.clone());
-            let skip: Option<usize> = std::env::var("BESPOKE_AB_POOL_SKIP").ok().and_then(|v| v.parse().ok());
             handles.push(std::thread::spawn(move || {
                 if let Some(c) = pin {
                     pin_current_thread(c);
                 }
                 let mut seen = 0u64;
                 loop {
-                    let e = epoch.load(Ordering::Acquire);
+                    let e = st.epoch.0.load(Ordering::Acquire);
                     if e == seen {
-                        if stop.load(Ordering::Relaxed) {
+                        if st.stop.0.load(Ordering::Relaxed) {
                             return;
                         }
                         std::hint::spin_loop();
@@ -440,23 +456,25 @@ impl SpinPool {
                     seen = e;
                     // BESPOKE_AB_POOL_SKIP=i: participant i sits out in arm 0 (the tasks are dealt from a shared counter)
                     if skip == Some(i) && ab_arm() == 0 {
-                        done.fetch_add(1, Ordering::AcqRel);
+                        st.worker_done[i].0.store(seen, Ordering::Release);
                         continue;
                     }
-                    let jp = job.lock().unwrap().unwrap();
+                    // Safe: caller wrote `st.job` before `st.epoch.store(Release)` and waits for `worker_done[i] == seen`
+                    // before mutating `st.job` again or returning.
+                    let jp = unsafe { (*st.job.get()).unwrap_unchecked() };
                     if timing {
                         let t0 = base.elapsed().as_nanos() as u64;
-                        lag[i].fetch_add(t0.saturating_sub(tp.load(Ordering::Relaxed)), Ordering::Relaxed);
+                        st.lag_ns[i].fetch_add(t0.saturating_sub(st.t_post.0.load(Ordering::Relaxed)), Ordering::Relaxed);
                         unsafe { (*jp.0)(i, n) };
-                        busy[i].fetch_add(base.elapsed().as_nanos() as u64 - t0, Ordering::Relaxed);
+                        st.busy_ns[i].fetch_add(base.elapsed().as_nanos() as u64 - t0, Ordering::Relaxed);
                     } else {
                         unsafe { (*jp.0)(i, n) };
                     }
-                    done.fetch_add(1, Ordering::AcqRel);
+                    st.worker_done[i].0.store(seen, Ordering::Release);
                 }
             }));
         }
-        SpinPool { n, epoch, done, job, stop, handles, busy_ns, lag_ns, t_post, base, timing }
+        SpinPool { n, state, handles, busy_ns, lag_ns, base, timing }
     }
 
     pub fn threads(&self) -> usize {
@@ -464,14 +482,24 @@ impl SpinPool {
     }
 
     pub fn run(&self, f: &(dyn Fn(usize, usize) + Sync)) {
-        // Lifetime erased: the workers finish (done == n - 1) before this returns.
-        let jp = JobPtr(unsafe { std::mem::transmute::<&(dyn Fn(usize, usize) + Sync), &'static (dyn Fn(usize, usize) + Sync)>(f) });
-        *self.job.lock().unwrap() = Some(jp);
-        self.done.store(0, Ordering::Release);
-        if self.timing {
-            self.t_post.store(self.base.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        if self.n <= 1 {
+            if self.timing {
+                let t0 = self.base.elapsed().as_nanos() as u64;
+                f(0, 1);
+                self.busy_ns[0].fetch_add(self.base.elapsed().as_nanos() as u64 - t0, Ordering::Relaxed);
+            } else {
+                f(0, 1);
+            }
+            return;
         }
-        self.epoch.fetch_add(1, Ordering::AcqRel);
+        // Lifetime erased: all workers finish (`worker_done[i] == next`) before this returns.
+        let jp = JobPtr(unsafe { std::mem::transmute::<&(dyn Fn(usize, usize) + Sync), &'static (dyn Fn(usize, usize) + Sync)>(f) });
+        unsafe { *self.state.job.get() = Some(jp) };
+        if self.timing {
+            self.state.t_post.0.store(self.base.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        let next = self.state.epoch.0.load(Ordering::Relaxed) + 1;
+        self.state.epoch.0.store(next, Ordering::Release);
         if self.timing {
             let t0 = self.base.elapsed().as_nanos() as u64;
             f(0, self.n);
@@ -479,15 +507,17 @@ impl SpinPool {
         } else {
             f(0, self.n);
         }
-        while self.done.load(Ordering::Acquire) < self.n - 1 {
-            std::hint::spin_loop();
+        for i in 1..self.n {
+            while self.state.worker_done[i].0.load(Ordering::Acquire) < next {
+                std::hint::spin_loop();
+            }
         }
     }
 }
 
 impl Drop for SpinPool {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.state.stop.0.store(true, Ordering::Relaxed);
         for h in self.handles.drain(..) {
             let _ = h.join();
         }

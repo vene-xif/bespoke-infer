@@ -190,6 +190,7 @@ impl GgCpu {
                 // per post µs: plan, job / activation setup, forward, after (BESPOKE_CPU_STATS)
                 let mut seg = [0f64; 4];
                 let mut last = 0i32;
+                let mut jobs: Vec<Job> = Vec::with_capacity(8);
                 while !stop.load(Ordering::Relaxed) {
                     let v = post.load(Ordering::Acquire);
                     if v == last {
@@ -206,27 +207,44 @@ impl GgCpu {
                         continue;
                     }
                     last = v;
-                    let t0 = std::time::Instant::now();
+                    let t0 = stats.then(std::time::Instant::now);
                     unsafe {
                         if std::ptr::read_volatile(host.add(33)) == 1 {
-                            // doorbell post: plan this layer's CPU jobs as gq_uplan2 does — unique experts in order of
-                            // first occurrence, the first cpu_cap of them missing from the cache (residency < 0), rows in
-                            // q order (at most 8) — and write the job table for gq_cpu_gather
+                            // Zero-alloc doorbell planner: skip VRAM hits immediately (eliminating ~85-90% of work and
+                            // ~22 heap Vec allocs per post), dedup misses on stack arrays in routing order.
                             let l = std::ptr::read_volatile(host.add(34)) as usize;
                             let nq = (std::ptr::read_volatile(host.add(35)) as usize).min(80);
                             let cap = cpu_cap().max(0) as usize;
-                            // (expert, missing from VRAM, rows): the miss bit is the device table's (gq_cpu_doorbell)
-                            let mut lead: Vec<(usize, bool, Vec<i32>)> = Vec::with_capacity(nq);
+                            let mut miss_e = [0usize; 80];
+                            let mut miss_qs = [[0i32; 8]; 80];
+                            let mut miss_cnt = [0usize; 80];
+                            let mut nmiss = 0usize;
                             for q in 0..nq {
                                 let w = std::ptr::read_volatile(host.add(900 + q));
-                                let (e, miss) = ((w & 0xffff) as usize, (w >> 16) & 1 == 1);
-                                match lead.iter_mut().find(|u| u.0 == e) {
+                                if ((w >> 16) & 1) == 0 {
+                                    continue;
+                                }
+                                let e = (w & 0xffff) as usize;
+                                let mut found = None;
+                                for u in 0..nmiss {
+                                    if miss_e[u] == e {
+                                        found = Some(u);
+                                        break;
+                                    }
+                                }
+                                match found {
                                     Some(u) => {
-                                        if u.2.len() < 8 {
-                                            u.2.push(q as i32);
+                                        if miss_cnt[u] < 8 {
+                                            miss_qs[u][miss_cnt[u]] = q as i32;
+                                            miss_cnt[u] += 1;
                                         }
                                     }
-                                    None => lead.push((e, miss, vec![q as i32])),
+                                    None => {
+                                        miss_e[nmiss] = e;
+                                        miss_qs[nmiss][0] = q as i32;
+                                        miss_cnt[nmiss] = 1;
+                                        nmiss += 1;
+                                    }
                                 }
                             }
                             // Strata's split (pcie_num): the first nmiss - ((nmiss · pcie_num) >> 8) misses, no cap
@@ -235,37 +253,40 @@ impl GgCpu {
                                 _ => split_num_arm(),
                             };
                             let cap = match pn_now {
-                                Some(pn) => {
-                                    let nmiss = lead.iter().filter(|u| u.1).count();
-                                    nmiss - ((nmiss * pn as usize) >> 8)
-                                }
+                                Some(pn) => nmiss - ((nmiss * pn as usize) >> 8),
                                 None => cap,
                             };
-                            let mut n = 0usize;
-                            for (e, miss, qs) in &lead {
-                                if n >= cap {
-                                    break;
-                                }
-                                if *miss {
-                                    std::ptr::write_volatile(host.add(64 + 10 * n), (l * ne + e) as i32);
-                                    std::ptr::write_volatile(host.add(65 + 10 * n), qs.len() as i32);
-                                    for (c, &q) in qs.iter().enumerate() {
-                                        std::ptr::write_volatile(host.add(66 + 10 * n + c), q);
-                                    }
-                                    n += 1;
+                            let n = nmiss.min(cap);
+                            for j in 0..n {
+                                std::ptr::write_volatile(host.add(64 + 10 * j), (l * ne + miss_e[j]) as i32);
+                                let cnt = miss_cnt[j];
+                                std::ptr::write_volatile(host.add(65 + 10 * j), cnt as i32);
+                                for c in 0..cnt {
+                                    std::ptr::write_volatile(host.add(66 + 10 * j + c), miss_qs[j][c]);
                                 }
                             }
                             std::ptr::write_volatile(host.add(32), n as i32);
                         }
-                        let tp = std::time::Instant::now();
+                        let tp = stats.then(std::time::Instant::now);
                         let t = (std::ptr::read_volatile(host.add(31)) as usize).clamp(1, 8);
                         let n = std::ptr::read_volatile(host.add(32)) as usize;
-                        let x = std::slice::from_raw_parts(host.add(1024) as *const f32, t * h).to_vec();
-                        let mut jobs = Vec::with_capacity(n);
+                        if n == 0 {
+                            done.store(v, Ordering::Release);
+                            continue;
+                        }
+                        // Zero-copy read of `x` straight from WB-cached mapped host memory (immutable until `done = v`).
+                        let x = std::slice::from_raw_parts(host.add(1024) as *const f32, t * h);
+                        jobs.clear();
                         for j in 0..n {
                             let key = std::ptr::read_volatile(host.add(64 + 10 * j)) as usize;
                             let cnt = (std::ptr::read_volatile(host.add(65 + 10 * j)) as usize).min(8);
-                            let qs: Vec<usize> = (0..cnt).map(|c| std::ptr::read_volatile(host.add(66 + 10 * j + c)) as usize).collect();
+                            let mut qs = Vec::with_capacity(cnt);
+                            let mut rows = Vec::with_capacity(cnt);
+                            for c in 0..cnt {
+                                let q = std::ptr::read_volatile(host.add(66 + 10 * j + c)) as usize;
+                                qs.push(q);
+                                rows.push(q / nr);
+                            }
                             let (l, e) = (key / ne, key % ne);
                             let g = layers[l].unwrap();
                             let ex = GgExp {
@@ -276,16 +297,16 @@ impl GgCpu {
                                 dn_rb: g.dn_row_bytes,
                                 gate_bytes: g.gate_bytes,
                             };
-                            jobs.push(Job { e: ex, rows: qs.iter().map(|q| q / nr).collect(), qs });
+                            jobs.push(Job { e: ex, rows, qs });
                         }
                         // BESPOKE_CPU_FAKE=1: timing experiment only — answer without computing (outputs stale).
-                        let tx = std::time::Instant::now();
+                        let tx = stats.then(std::time::Instant::now);
                         // BESPOKE_AB_FEATURE=cpufake: arm 1 answers instantly (the CPU tier's share of the round, in-run)
                         if !(fake || bespoke_cpu::ab_feature("cpufake")) {
-                            bespoke_cpu::gguf::forward(&pool, &jobs, &x, h, inter, (host.add(1024) as *mut f32).add(8 * h));
+                            bespoke_cpu::gguf::forward(&pool, &jobs, x, h, inter, (host.add(1024) as *mut f32).add(8 * h));
                         } else if fake_us > 0 {
                             // BESPOKE_CPU_FAKE_US: the fake answer arrives after this many µs per expert (break-even study)
-                            let until = t0 + std::time::Duration::from_micros(fake_us * jobs.len() as u64);
+                            let until = t0.unwrap_or_else(std::time::Instant::now) + std::time::Duration::from_micros(fake_us * jobs.len() as u64);
                             while std::time::Instant::now() < until {
                                 std::hint::spin_loop();
                             }
@@ -296,7 +317,7 @@ impl GgCpu {
                             for (j, job) in jobs.iter().enumerate() {
                                 let mut sc = vec![0f32; 64 * h];
                                 let one = Job { e: job.e, rows: job.rows.clone(), qs: job.qs.clone() };
-                                bespoke_cpu::gguf::forward(&pool, std::slice::from_ref(&one), &x, h, inter, sc.as_mut_ptr());
+                                bespoke_cpu::gguf::forward(&pool, std::slice::from_ref(&one), x, h, inter, sc.as_mut_ptr());
                                 for &q in &job.qs {
                                     let (mut d, mut m) = (0f32, 0f32);
                                     for i in 0..h {
@@ -309,7 +330,8 @@ impl GgCpu {
                                 }
                             }
                         }
-                        if stats {
+                        done.store(v, Ordering::Release);
+                        if let (Some(t0), Some(tp), Some(tx)) = (t0, tp, tx) {
                             posts += 1;
                             nexp += n as u64;
                             busy += t0.elapsed().as_secs_f64();
@@ -345,7 +367,6 @@ impl GgCpu {
                             }
                         }
                     }
-                    done.store(v, Ordering::Release);
                 }
                 let _ = ne;
             })
