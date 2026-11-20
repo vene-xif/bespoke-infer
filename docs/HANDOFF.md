@@ -132,6 +132,14 @@ deterministic same-text arms: BESPOKE_NO_REUSE=1 + request field `bespoke_ab_arm
 
 ## 6. What I'm doing right now, and why
 
+**2026-11-20 (owner): new active track — the Hy4-Flash core on VENE.** A new core `vene-hy4-cuda` for Tencent's
+Hy4-Flash with Project Maya's Maya-M GGUF (`/mnt/chonker/projects/Maya-data/models/Hy4-Flash-Maya-M/`), served by a
+new shell config. Targets ≥ 50 tok/s decode, ≥ 1,500 tok/s prefill at 8k-256k (Maya on VENE: ~13 / ~150). Plan, written
+from Maya's source, the GGUF tensor list, the BF16 checkpoint and vLLM / AngelSpec's DFly2 code:
+**`docs/plans/hy4-core.md`** (P0 measurements → P1 correct core with KL vs Maya's `--kld-save`, no MTP → P2 parity with
+Maya → P3 big wins → P4 DFly2 drafter → P5 Flash Next features). Status: plan written, nothing built yet; start at P0.
+The Flash Next bundle is at tag `checkpoint-g15` and must stay byte-identical when shared code moves.
+
 **2026-11-20: this agent pivoted to the Sage A1.5 core on CHERRY (owner); the neon items below are Gemini's now.**
 Sage work: branch `sage/core`, worktree `/home/vene/Projects/Bespoke-sage` (cherry agent's `cherry-sage-prefill` +
 main); assessment and proposed architecture in `docs/SAGE-REBUILD.md` on that branch; the cherry agent's uncommitted

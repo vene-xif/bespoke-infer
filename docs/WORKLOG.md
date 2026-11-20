@@ -2302,3 +2302,33 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
 - **State left behind:** Nothing running on VENE (`maya.service` & `strata.service` stopped; `wt-plan` built at
   `cbf8ca8`, binary saved at `/mnt/barbara/bespoke/bin/vfc-guqfix`).
 - **Next:** Owner review; optional draft-window cap / calibration re-run at ≥ 128k.
+
+## 2026-11-20 — Hy4-Flash core: orientation and full plan (Claude, cherry)
+
+- **Asked (owner):** a new shell + core for Hy4-Flash with the Maya-M quant; plan every step concretely, grounded in
+  source and the web; targets ≥ 50 tok/s decode, ≥ 1,500 tok/s prefill; P1 correct core vs Maya's logits (no MTP) →
+  big wins → DFly2 → Flash Next features.
+- **Done:** checkpoint commit + tag `checkpoint-g15` (Flash Next g15 state); served the Flash Next bundle for the
+  owner's own test (stopped since). Read Maya's `src/hy4/` (options, MTP handling, CPU lane, prefill staging, `--kld`,
+  `--profile-out`), the Maya-M tensor list and `hy4.txt`, the BF16 checkpoint's `config.json` / README / safetensors
+  headers, vLLM `vllm/models/hy_v4{,_flash}/` (DFly model, speculator loop, input prep, target KV / index reuse) and
+  AngelSpec v0.2.0 (`dfly2_hy_v4_flash_draft_config.json`, `dflash.py`). Wrote `docs/plans/hy4-core.md`; WORKPLAN
+  points to it as the active track.
+- **Learned:**
+  - Maya on VENE keeps only 5-9 % of routed experts in VRAM (1,148 at 256k with MTP) and runs the rest on 6 CPU
+    threads; its MTP block is the BF16 nextn layer rounded to Q8_0 at load, all experts resident (~3.9 GB VRAM).
+    Measured there: prefill 148.5 tok/s (15k tokens), decode 13.4 tok/s with MTP.
+  - Dense weights read per token: 7.35 GB (7.16 GB with the router / indexer stored as BF16 — they are BF16 in the
+    checkpoint, F32 in the GGUF, so lossless). Routed experts 2.71 MB (IQ3_XXS) / 3.76 MB (IQ4_XS), 656 uses per token
+    (1.90 GB). VRAM for experts without MTP / vision ≈ 12.8 GB ≈ 4,400 experts (21 %).
+  - Plain decode ≥ 50 tok/s needs a hit rate ≳ 0.65-0.7; prefill ≥ 1,500 needs ~40 TF sustained (Flash Next's hg8m
+    does ~55). Budget script:
+    `python3 -c` over `maya-hy4/tensors.txt` — dense = all shard-0 tensors except `*_exps` and `token_embd`; experts =
+    3 × 1536² × bpw / 8 per expert; KV 256k = 12 × 262,144 × 672 B + 12 × 65,536 × 256 B.
+  - DFly2 (the checkpoint's `model.dfly_layers.*`, 1.69 GB BF16): 5 MLA layers that read target sparse layers
+    25 / 29 / 33 / 37 / 41's latent caches at their indexer's top-2,048 positions (KV + Index Share), a 6-row query
+    block (anchor fused with the target's final hidden + 5 mask tokens 120009), then a sequential hidden correction +
+    target head per draft; a confidence head ships but vLLM ignores it.
+  - `/mnt/chonker` is an SN850X behind ntfs-3g; `/mnt/barbara` (NV2, btrfs) has 450 GB free for a copy if P0.1 says so.
+- **State left behind:** nothing running on VENE; Maya not started.
+- **Next:** P0 (file placement, Maya baseline MTP off, KL reference + noise floor, routing profile, Engram I/O, SPEC).
