@@ -3547,3 +3547,21 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
   - Note: greedy text/draft lengths differed slightly (`d/r` `1.58/1.63 → 1.49` at 128k, `1.74/1.52 → 1.76` at 256k) due
     to fp16 boundary-block rounding + extra elastic slots.
 - Saved as `bin/vfc-qsaf16`. Kept opt-in (`BESPOKE_QSA_F16=1`) until final sampled + 64k NLL gate vs Strata.
+
+## L-238 · Neon #7 deferred GDN commit REJECTED (slower: 32 vs 1,152 CTAs + spills); `gdn_rows` 13→3 barrier cut KEPT
+- Implemented both pieces of Priority #4 (`d28e0ec`):
+  1. `gdn_rows` barrier cut: fused `q`/`k` 4-warp reduction + double-buffered `part_o[2][4]` + hoisted `-expf(alog)` /
+     `rsqrtf(dk)` (13 → 3 `__syncthreads()`/token, bit-identical). `sim/dfab.sh` vs `vfc-qsaf16`: **BYTE-IDENTICAL**
+     (5 files, KL 0.151755 unchanged).
+  2. Deferred GDN `S` commit (`BESPOKE_GDN_DEFER=1`, double-buffered `g_terms` banks + `prm[6]` defer count): passed
+     `gpu-spec-eval` **64/64 identical tokens (`plain == speculative`)** — 100 % bit-exact.
+- **Measured (`gpu-spec-eval` + `sim/dabl.sh gdndefer`, `8k,128k`, s11/s22, `DEFER=0` vs `1`):**
+  - `DEFER=1` was **consistently SLOWER**: `dec8k` `9.41 → 10.04` (+0.97 ms/r) and `9.48 → 10.07 ms/t` (+0.88 ms/r,
+    same text); `dec128k` `11.00 → 11.98` and `11.35 → 12.09 ms/t` (+1.85–2.35 ms/r); `gpu-spec-eval` `verify`
+    `20.0 → 20.9 ms` while `rollback + MTP fill` was ALREADY only **`0.1 ms`** with `DEFER=0`!
+  - **Root cause (`cuobjdump -res-usage`):** `gdn_commit` runs at `grid=(32, 36) = 1,152 CTAs` with `REG:40, STACK:80`
+    (100 % of 82 SMs, saturating 900 GB/s HBM, ~0.16 ms total). Moving the 75.5 MB `S` write into `gdn_rows` ran it
+    across 36 sequential `grid=(32, 1)` waves (only 39 % of SMs!) AND pushed `gdn_rows` to **`REG:255, STACK:112`**
+    (spilling `st[128]` to local memory!).
+- **Decision:** Reverted deferred `S` commit; kept only the clean `gdn_rows` 13→3 barrier cut. Moving directly to #5
+  Graph Hygiene.

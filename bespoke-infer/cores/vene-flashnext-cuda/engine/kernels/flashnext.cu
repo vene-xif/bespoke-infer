@@ -347,22 +347,16 @@ extern "C" __global__ void __launch_bounds__(128) gdn_rows(const float* __restri
                                     const void* __restrict__ a_log, const void* __restrict__ dt_bias,
                                     const void* __restrict__ norm_w, int pwtype, float* __restrict__ out,
                                     int nk, int nv, float eps, int T, float* __restrict__ t_decay,
-                                    float* __restrict__ t_kk, float* __restrict__ t_delta, int ab_stride, int z_stride,
-                                    const float* __restrict__ p_decay, const float* __restrict__ p_kk,
-                                    const float* __restrict__ p_delta, const int* __restrict__ p_defer_keep)
+                                    float* __restrict__ t_kk, float* __restrict__ t_delta, int ab_stride, int z_stride)
 {
     // z_stride: row stride of z (D.S.W11 G2: z rows of the merged qkv / z launch, stride 10,240); 0 = nv·dv.
     // ab_stride: row stride of a / b (D.S.W11 G2: rows of the merged in_proj_ab GEMV, stride 2·nv); 0 = nv.
     const int abs_ = ab_stride > 0 ? ab_stride : nv;
-    // t_decay != nullptr (verify without state writes, D.S.W11 G1): S is not written after the T verify rows; each
-    // row's terms go to t_decay [T][nv], t_kk [T][nk][dk] (normalised keys), t_delta [T][nv][dv].
-    // Neon #7 (deferred GDN commit): when p_defer_keep && *p_defer_keep > 0, apply the previous verify's kept rows
-    // from the disjoint prev bank (p_decay, p_kk, p_delta) to st[] and store the committed S once before running T.
+    // t_decay != nullptr (verify without state writes, D.S.W11 G1): S is not written; each row's terms go to
+    // t_decay [T][nv], t_kk [T][nk][dk] (normalised keys), t_delta [T][nv][dv] for gdn_commit.
     const int dk = 128, dv = 128;
     __shared__ float q[128], kk[128];
     __shared__ float part_q[4], part_k[4], part_o[2][4];
-    __shared__ float pkk_s[8][128];
-    __shared__ float pdec_s[8];
     const int hv = blockIdx.x, j = threadIdx.x;
     const int warp = j >> 5, lane = j & 31;
     const int hk = hv / (nv / nk);
@@ -371,27 +365,6 @@ extern "C" __global__ void __launch_bounds__(128) gdn_rows(const float* __restri
     float st[128];
 #pragma unroll
     for (int i = 0; i < dk; ++i) st[i] = Sh[i * dv + j];
-    const int dkeep = p_defer_keep ? *p_defer_keep : 0;
-    if (dkeep > 0)
-    {
-        float pe[8];
-        for (int pt = 0; pt < dkeep; ++pt)
-        {
-            if (j == 0) pdec_s[pt] = p_decay[(size_t) pt * nv + hv];
-            pe[pt] = p_delta[((size_t) pt * nv + hv) * dv + j];
-            pkk_s[pt][j] = p_kk[((size_t) pt * nk + hk) * dk + j];
-        }
-        __syncthreads();
-#pragma unroll
-        for (int i = 0; i < dk; ++i)
-        {
-            float sv = st[i];
-            for (int pt = 0; pt < dkeep; ++pt)
-                sv = __fmaf_rn(pkk_s[pt][i], pe[pt], __fmul_rn(sv, pdec_s[pt]));
-            st[i] = sv;
-            Sh[i * dv + j] = sv;
-        }
-    }
     const float alog = ldw(a_log, pwtype, hv), dtb = ldw(dt_bias, pwtype, hv), nwj = ldw(norm_w, pwtype, j);
     const float neg_ea = -expf(alog);
     const float inv_sqrt_dk = rsqrtf((float) dk);
@@ -453,44 +426,39 @@ extern "C" __global__ void __launch_bounds__(128) gdn_rows(const float* __restri
     }
 }
 
-// Commit of a verify (D.S.W11 G1 / neon #7): every GDN layer's S and/or conv state advanced by the first `keep` verify
-// rows, from the terms gdn_rows / conv4_rows recorded. mode: 0 = S + conv, 1 = conv only (S deferred into next
-// gdn_rows), 2 = S only (gdn_settle flush). Grid (nv, layers), 128 threads.
+// Commit of a verify (D.S.W11 G1): every GDN layer's S and conv state advanced by the first `keep` verify rows, from
+// the terms gdn_rows / conv4_rows recorded. Per S element the same two rounded operations per row as gdn_rows
+// (st * decay, then fma(kk, delta, ·)), so the state equals what gdn_rows would have written. Grid (nv, layers), 128
+// threads; per layer l: S = (float*) sp[l], conv state = (float*) cp[l], terms at layer stride (cap rows each).
 extern "C" __global__ void __launch_bounds__(128) gdn_commit(const unsigned long long* __restrict__ sp,
                                     const unsigned long long* __restrict__ cp, const float* __restrict__ t_decay,
                                     const float* __restrict__ t_kk, const float* __restrict__ t_delta,
-                                    const float* __restrict__ t_raw, int nk, int nv, int ch, int cap, int keep, int mode)
+                                    const float* __restrict__ t_raw, int nk, int nv, int ch, int cap, int keep)
 {
     const int dk = 128, dv = 128;
     int hv = blockIdx.x, l = blockIdx.y, j = threadIdx.x;
-    if (mode != 1)
+    int hk = hv / (nv / nk);
+    const float* dec = t_decay + (size_t) l * cap * nv;
+    const float* kk = t_kk + (size_t) l * cap * nk * dk;
+    const float* del = t_delta + (size_t) l * cap * nv * dv;
+    float* Sh = reinterpret_cast<float*>(sp[l]) + (size_t) hv * dk * dv;
+    float d[8], e[8];
+    for (int t = 0; t < keep; ++t) { d[t] = dec[(size_t) t * nv + hv]; e[t] = del[((size_t) t * nv + hv) * dv + j]; }
+    for (int i = 0; i < dk; ++i)
     {
-        int hk = hv / (nv / nk);
-        const float* dec = t_decay + (size_t) l * cap * nv;
-        const float* kk = t_kk + (size_t) l * cap * nk * dk;
-        const float* del = t_delta + (size_t) l * cap * nv * dv;
-        float* Sh = reinterpret_cast<float*>(sp[l]) + (size_t) hv * dk * dv;
-        float d[8], e[8];
-        for (int t = 0; t < keep; ++t) { d[t] = dec[(size_t) t * nv + hv]; e[t] = del[((size_t) t * nv + hv) * dv + j]; }
-        for (int i = 0; i < dk; ++i)
-        {
-            float s = Sh[i * dv + j];
-            for (int t = 0; t < keep; ++t) s = __fmaf_rn(kk[((size_t) t * nk + hk) * dk + i], e[t], __fmul_rn(s, d[t]));
-            Sh[i * dv + j] = s;
-        }
+        float s = Sh[i * dv + j];
+        for (int t = 0; t < keep; ++t) s = __fmaf_rn(kk[((size_t) t * nk + hk) * dk + i], e[t], __fmul_rn(s, d[t]));
+        Sh[i * dv + j] = s;
     }
-    if (mode != 2)
+    // Conv state: the last 3 of [s0, s1, s2, raw_0 .. raw_{keep-1}], channels strided over the layer's blocks.
+    float* cs = reinterpret_cast<float*>(cp[l]);
+    const float* raw = t_raw + (size_t) l * cap * ch;
+    for (int c = hv * 128 + j; c < ch; c += nv * 128)
     {
-        // Conv state: the last 3 of [s0, s1, s2, raw_0 .. raw_{keep-1}], channels strided over the layer's blocks.
-        float* cs = reinterpret_cast<float*>(cp[l]);
-        const float* raw = t_raw + (size_t) l * cap * ch;
-        for (int c = hv * 128 + j; c < ch; c += nv * 128)
-        {
-            float w[11];
-            w[0] = cs[c * 3]; w[1] = cs[c * 3 + 1]; w[2] = cs[c * 3 + 2];
-            for (int t = 0; t < keep; ++t) w[3 + t] = raw[(size_t) t * ch + c];
-            cs[c * 3] = w[keep]; cs[c * 3 + 1] = w[keep + 1]; cs[c * 3 + 2] = w[keep + 2];
-        }
+        float w[11];
+        w[0] = cs[c * 3]; w[1] = cs[c * 3 + 1]; w[2] = cs[c * 3 + 2];
+        for (int t = 0; t < keep; ++t) w[3 + t] = raw[(size_t) t * ch + c];
+        cs[c * 3] = w[keep]; cs[c * 3 + 1] = w[keep + 1]; cs[c * 3 + 2] = w[keep + 2];
     }
 }
 
