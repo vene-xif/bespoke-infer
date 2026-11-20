@@ -7,6 +7,10 @@ Updated 2026-11-19. The full previous version (every old phase, its numbers and 
 How to use this file: plan here before starting a step, keep "Next up" ordered, move an item to "Done" (one line, with
 its LOG entry) when it is finished, and write a WORKLOG entry after every step.
 
+> **Supplement (2026-11-19):** Exhaustive kernel, CPU-tier, CUDA-graph, and pipeline optimization audit in
+> [plans/neon-improvements.md](plans/neon-improvements.md) (ranked #1–#20 across decode and prefill, cross-checked
+> against `LOG.md` `L-001..L-227` and `SPEC.md`).
+
 ---
 
 ## 1. Goal and scope
