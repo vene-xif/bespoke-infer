@@ -2359,3 +2359,9 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
   ring, exact f32 router); depth inputs and bench tools.
 - State left behind: nothing running on VENE; all work committed (f6b965c + this docs commit).
 - Next: HANDOFF §6 list (serving first).
+
+## 2026-11-20 — Hy4: serving complete (H-011, H-012) (Claude)
+- Done: Hy4 dialect in the serve SDK incl. constrained decoding (tool grammar, json_schema, tool_choice none/required/
+  named, with and without thinking); serve matrix all pass on VENE port 8095.
+- State: Hy4 shell running on VENE (port 8095); stop it before benchmarks.
+- Next: Maya baseline (P0.2), depth measurements 128k/256k, decode toward 50 tok/s (cache lending, DFly2).

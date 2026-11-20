@@ -133,3 +133,14 @@ floor 0.25-0.27):
   H-010 capped DENSE_MAX at 4,096. It overran silently at ≤ 128k (KL unaffected: 0.261 before and after). Own buffer
   `o16`; sanitizer clean on a 4,500-token prompt at 262k.
 - At max context 262,144 (served configuration): 8k prompt 1,177 tok/s, 32k 1,046; decode 26.6 / 26.0 tok/s.
+
+## H-012 · Constrained decoding in the Hy4 dialect; serve matrix all pass (2026-11-20)
+- `constrain.rs` picks Hy4 markup when the tokenizer has `</think:opensource>`: calls are
+  `<tool_calls:opensource>` (`<tool_call:opensource>`NAME (`<arg_key>`k`</arg_key><arg_value>`v`</arg_value>`)*
+  `</tool_call:opensource>`)+ `</tool_calls:opensource>`, every marker one token; string values plain `/(.|\n)*/` up to
+  the closing token (a `[lazy]` regex there trips llguidance's `has_lowest_match` assertion). `tool_choice: none` bans
+  both call-start tokens. Real-tokenizer test (`BESPOKE_TEST_TOKENIZER_HY4`) added; Qwen grammar unchanged.
+- First run: thinking + `tool_choice: required` hit max_tokens with no call. The model closed its reasoning and, not
+  wanting to call, spent 370 tokens on the unbounded `ws` gap (newlines). Hy4's template has no gap: `ws` is
+  `[ \n]{0,2}` for Hy4, which forces the call. `tools/serve_matrix.py` (Qwen-only template checks generalized): **all
+  pass** on the served Hy4 core.
