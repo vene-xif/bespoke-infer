@@ -128,6 +128,12 @@ deterministic same-text arms: BESPOKE_NO_REUSE=1 + request field `bespoke_ab_arm
 
 ## 6. What I'm doing right now, and why
 
+**2026-11-20: this agent pivoted to the Sage A1.5 core on CHERRY (owner); the neon items below are Gemini's now.**
+Sage work: branch `sage/core`, worktree `/home/vene/Projects/Bespoke-sage` (cherry agent's `cherry-sage-prefill` +
+main); assessment and proposed architecture in `docs/SAGE-REBUILD.md` on that branch; the cherry agent's uncommitted
+shader edits saved in `/home/vene/Projects/sage-notes/`. Status: code read, plan proposed, design questions open.
+
+
 **Owner (2026-11-19/20): implement `docs/plans/neon-improvements.md`, most valuable first.** Paused between items;
 nothing running. Results so far (engine LOG L-230..L-233):
 
@@ -187,4 +193,4 @@ same-text pairs only (text can differ run to run at 32k+); write what was tried 
   from your own command line (killed my ssh twice on 2026-11-19).
 - **cherry:** nothing of ours running. Worktrees: /home/vene/Projects/Bespoke-neon (neon/opts), Bespoke-wt (docs).
 
-_Last updated: 2026-11-20 (neon results table §6, agreed next steps §7; nothing running)._
+_Last updated: 2026-11-20 (pivot to the Sage core on CHERRY; neon work handed to Gemini)._
