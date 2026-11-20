@@ -20,6 +20,7 @@ enum Mode {
 }
 
 pub struct Parser {
+    d: Dialect,
     mode: Mode,
     buf: String,
     tool: String,
@@ -30,6 +31,34 @@ pub struct Parser {
 const THINK_END: &str = "</think>";
 const TOOL_START: &str = "<tool_call>";
 const TOOL_END: &str = "</tool_call>";
+
+/// The model family's output markup. Qwen (the default): `<think>`, Qwen3-Coder XML calls. Hy4 (Tencent Hy4-Flash):
+/// `<think:opensource>`, `<tool_calls:opensource><tool_call:opensource>NAME<arg_key:opensource>k</arg_key:opensource>
+/// <arg_value:opensource>v</arg_value:opensource></tool_call:opensource></tool_calls:opensource>`. Chosen once per
+/// process by `contract::run` from the tokenizer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Dialect {
+    Qwen,
+    Hy4,
+}
+static DIALECT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+pub fn set_dialect(d: Dialect) {
+    DIALECT.store(d as u8, std::sync::atomic::Ordering::Relaxed);
+}
+pub fn dialect() -> Dialect {
+    if DIALECT.load(std::sync::atomic::Ordering::Relaxed) == 1 { Dialect::Hy4 } else { Dialect::Qwen }
+}
+/// The rendered prompt ends inside an open reasoning block (thinking enabled).
+pub fn reasoning_open(prompt: &str) -> bool {
+    match dialect() {
+        Dialect::Qwen => prompt.ends_with("<think>\n"),
+        Dialect::Hy4 => prompt.ends_with("<think:opensource>"),
+    }
+}
+const HY4_THINK_END: &str = "</think:opensource>";
+const HY4_TOOL_START: &str = "<tool_call:opensource>";
+const HY4_TOOL_END: &str = "</tool_call:opensource>";
+const HY4_WRAP: [&str; 2] = ["<tool_calls:opensource>", "</tool_calls:opensource>"];
 
 impl Parser {
     /// `in_reasoning`: the prompt ended inside `<think>` (thinking enabled).
@@ -43,26 +72,50 @@ impl Parser {
                 }
             }
         }
-        Parser { mode: if in_reasoning { Mode::Reasoning } else { Mode::Content }, buf: String::new(), tool: String::new(), schemas }
+        Parser { d: dialect(), mode: if in_reasoning { Mode::Reasoning } else { Mode::Content }, buf: String::new(), tool: String::new(), schemas }
+    }
+
+    /// A parser for a given dialect (tests; the server uses the process's).
+    pub fn with_dialect(d: Dialect, in_reasoning: bool, tools: Option<&Value>) -> Parser {
+        let mut p = Parser::new(in_reasoning, tools);
+        p.d = d;
+        p
+    }
+
+    fn marks(&self) -> (&'static str, &'static str, &'static str) {
+        match self.d {
+            Dialect::Qwen => (THINK_END, TOOL_START, TOOL_END),
+            Dialect::Hy4 => (HY4_THINK_END, HY4_TOOL_START, HY4_TOOL_END),
+        }
+    }
+
+    /// Content text without the Hy4 call-list wrappers (they carry no content).
+    fn strip_wrap(&self, c: String) -> String {
+        if self.d == Dialect::Hy4 {
+            HY4_WRAP.iter().fold(c, |a, w| a.replace(w, ""))
+        } else {
+            c
+        }
     }
 
     /// Feed newly generated text; returns events that are certain (text that might be the start of a tag is held).
     pub fn feed(&mut self, text: &str) -> Vec<Event> {
+        let (te, ts, tend) = self.marks();
         self.buf.push_str(text);
         let mut out = vec![];
         loop {
             match self.mode {
                 Mode::Reasoning => {
-                    if let Some(i) = self.buf.find(THINK_END) {
+                    if let Some(i) = self.buf.find(te) {
                         let r = self.buf[..i].to_owned();
                         if !r.is_empty() {
                             out.push(Event::Reasoning(r));
                         }
-                        self.buf = self.buf[i + THINK_END.len()..].trim_start_matches('\n').to_owned();
+                        self.buf = self.buf[i + te.len()..].trim_start_matches('\n').to_owned();
                         self.mode = Mode::Content;
                         continue;
                     }
-                    let keep = partial_suffix(&self.buf, THINK_END);
+                    let keep = partial_suffix(&self.buf, te);
                     let emit = self.buf[..self.buf.len() - keep].to_owned();
                     if !emit.is_empty() {
                         out.push(Event::Reasoning(emit));
@@ -71,18 +124,18 @@ impl Parser {
                     break;
                 }
                 Mode::Content => {
-                    if let Some(i) = self.buf.find(TOOL_START) {
-                        let c = self.buf[..i].to_owned();
+                    if let Some(i) = self.buf.find(ts) {
+                        let c = self.strip_wrap(self.buf[..i].to_owned());
                         if !c.trim().is_empty() {
                             out.push(Event::Content(c));
                         }
-                        self.buf = self.buf[i + TOOL_START.len()..].to_owned();
+                        self.buf = self.buf[i + ts.len()..].to_owned();
                         self.mode = Mode::Tool;
                         self.tool.clear();
                         continue;
                     }
-                    let keep = partial_suffix(&self.buf, TOOL_START);
-                    let emit = self.buf[..self.buf.len() - keep].to_owned();
+                    let keep = partial_suffix(&self.buf, ts).max(if self.d == Dialect::Hy4 { HY4_WRAP.iter().map(|w| partial_suffix(&self.buf, w)).max().unwrap_or(0) } else { 0 });
+                    let emit = self.strip_wrap(self.buf[..self.buf.len() - keep].to_owned());
                     if !emit.is_empty() {
                         out.push(Event::Content(emit));
                     }
@@ -90,16 +143,16 @@ impl Parser {
                     break;
                 }
                 Mode::Tool => {
-                    if let Some(i) = self.buf.find(TOOL_END) {
+                    if let Some(i) = self.buf.find(tend) {
                         self.tool.push_str(&self.buf[..i]);
-                        self.buf = self.buf[i + TOOL_END.len()..].to_owned();
+                        self.buf = self.buf[i + tend.len()..].to_owned();
                         if let Some(ev) = self.parse_tool() {
                             out.push(ev);
                         }
                         self.mode = Mode::Content;
                         continue;
                     }
-                    let keep = partial_suffix(&self.buf, TOOL_END);
+                    let keep = partial_suffix(&self.buf, tend);
                     self.tool.push_str(&self.buf[..self.buf.len() - keep]);
                     self.buf = self.buf[self.buf.len() - keep..].to_owned();
                     break;
@@ -111,6 +164,7 @@ impl Parser {
 
     /// End of generation: flush held text. An unterminated tool call is parsed if complete enough.
     pub fn finish(&mut self) -> Vec<Event> {
+        let (_, ts, _) = self.marks();
         let mut out = vec![];
         let rest = std::mem::take(&mut self.buf);
         match self.mode {
@@ -120,6 +174,7 @@ impl Parser {
                 }
             }
             Mode::Content => {
+                let rest = self.strip_wrap(rest);
                 if !rest.is_empty() {
                     out.push(Event::Content(rest));
                 }
@@ -129,7 +184,7 @@ impl Parser {
                 if let Some(ev) = self.parse_tool() {
                     out.push(ev);
                 } else {
-                    out.push(Event::Content(format!("{TOOL_START}{}", self.tool)));
+                    out.push(Event::Content(format!("{ts}{}", self.tool)));
                 }
             }
         }
@@ -137,6 +192,9 @@ impl Parser {
     }
 
     fn parse_tool(&self) -> Option<Event> {
+        if self.d == Dialect::Hy4 {
+            return self.parse_tool_hy4();
+        }
         let body = self.tool.as_str();
         let fs = body.find("<function=")?;
         let rest = &body[fs + "<function=".len()..];
@@ -156,6 +214,33 @@ impl Parser {
             raw = raw.strip_suffix('\n').unwrap_or(raw);
             args.insert(pname.clone(), self.typed(&name, &pname, raw));
             cur = &val_start[(ve + "</parameter>".len()).min(val_start.len())..];
+        }
+        Some(Event::ToolCall { name, arguments: Value::Object(args) })
+    }
+
+    fn parse_tool_hy4(&self) -> Option<Event> {
+        const K0: &str = "<arg_key:opensource>";
+        const K1: &str = "</arg_key:opensource>";
+        const V0: &str = "<arg_value:opensource>";
+        const V1: &str = "</arg_value:opensource>";
+        let body = self.tool.as_str();
+        let ne = body.find(K0).unwrap_or(body.len());
+        let name = body[..ne].trim().to_owned();
+        if name.is_empty() {
+            return None;
+        }
+        let mut args = serde_json::Map::new();
+        let mut cur = &body[ne..];
+        while let Some(ks) = cur.find(K0) {
+            let after = &cur[ks + K0.len()..];
+            let ke = after.find(K1)?;
+            let key = after[..ke].trim().to_owned();
+            let rest = &after[ke + K1.len()..];
+            let vs = rest.find(V0)?;
+            let val = &rest[vs + V0.len()..];
+            let ve = val.find(V1).unwrap_or(val.len());
+            args.insert(key.clone(), self.typed(&name, &key, &val[..ve]));
+            cur = &val[(ve + V1.len()).min(val.len())..];
         }
         Some(Event::ToolCall { name, arguments: Value::Object(args) })
     }
@@ -198,6 +283,17 @@ pub fn openai_tool_call(index: usize, id: &str, name: &str, arguments: &Value) -
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hy4_reasoning_and_tool_call() {
+        let mut p = super::Parser::with_dialect(super::Dialect::Hy4, true, None);
+        let mut ev = p.feed("Let me check.</think:opensource>Sure.<tool_calls:opensource><tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Paris</arg_value:opensource><arg_key:opensource>days</arg_key:opensource><arg_value:opensource>3</arg_value:opensource></tool_call:opensource></tool_calls:opensource>");
+        ev.extend(p.finish());
+        assert_eq!(ev[0], super::Event::Reasoning("Let me check.".into()));
+        assert_eq!(ev[1], super::Event::Content("Sure.".into()));
+        assert_eq!(ev[2], super::Event::ToolCall { name: "get_weather".into(), arguments: serde_json::json!({"city": "Paris", "days": 3}) });
+        assert_eq!(ev.len(), 3, "{ev:?}");
+    }
+
     use super::*;
 
     fn run(p: &mut Parser, chunks: &[&str]) -> Vec<Event> {

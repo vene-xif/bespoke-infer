@@ -930,7 +930,7 @@ async fn chat(State(st): State<Arc<AppState>>, Json(req): Json<Value>) -> Respon
         Ok(t) => t,
         Err(e) => return err(StatusCode::BAD_REQUEST, format!("{e:#}")),
     };
-    let in_reasoning = prompt_text.ends_with("<think>\n");
+    let in_reasoning = crate::parse::reasoning_open(&prompt_text);
     let prompt = match st.tok.encode(&prompt_text) {
         Ok(p) => p,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),

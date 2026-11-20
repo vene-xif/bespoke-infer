@@ -79,6 +79,20 @@ enum Cmd {
         #[arg(long)]
         prompt_ids: Option<PathBuf>,
     },
+    /// The core's contract endpoint (OpenAI chat API) for bespoke-shell
+    Serve {
+        #[command(flatten)]
+        m: ModelArgs,
+        #[arg(long, default_value = "127.0.0.1:8097")]
+        addr: String,
+        #[arg(long, default_value = "hy4-flash")]
+        name: String,
+        #[arg(long, default_value_t = 65536)]
+        max_tokens: usize,
+        /// thinking when a request does not say
+        #[arg(long, default_value_t = true)]
+        thinking: bool,
+    },
     /// Component checks of the prompt path against host references
     Selftest {
         #[command(flatten)]
@@ -352,12 +366,72 @@ fn bench(m: &ModelArgs, prompt: &str, prompt_file: Option<&PathBuf>, prompt_ids:
     Ok(())
 }
 
+struct Hy4Backend {
+    m: Model,
+}
+
+impl bespoke_serve::Backend for Hy4Backend {
+    fn reset(&mut self) -> Result<()> {
+        self.m.tokens.clear();
+        Ok(())
+    }
+    fn step(&mut self, token: u32) -> Result<Vec<f32>> {
+        let p = self.m.tokens.len();
+        self.m.forward(&[token], p, 1)
+    }
+    fn tokens(&self) -> &[u32] {
+        &self.m.tokens
+    }
+    fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        let p = self.m.tokens.len();
+        if tokens.is_empty() {
+            anyhow::bail!("empty prefill");
+        }
+        self.m.forward(tokens, p, 1)
+    }
+    fn restore(&mut self, prompt: &[u32], max_pos: usize) -> Result<usize> {
+        let have = &self.m.tokens;
+        let mut n = 0;
+        while n < have.len() && n < prompt.len() && have[n] == prompt[n] {
+            n += 1;
+        }
+        let n = n.min(max_pos);
+        if n > 0 && self.m.rollback(n) {
+            return Ok(n);
+        }
+        self.m.tokens.clear();
+        Ok(0)
+    }
+}
+
+fn serve(m: &ModelArgs, addr: &str, name: &str, max_tokens: usize, thinking: bool) -> Result<()> {
+    let info = bespoke_serve::contract::CoreInfo {
+        name: name.to_owned(),
+        model_dir: m.gguf[0].clone(),
+        ctx: m.max_ctx,
+        max_tokens,
+        default_thinking: thinking,
+        features: serde_json::json!({"tools": true, "thinking": true, "streaming": true, "logprobs": true, "speculation": false,
+                                     "tokenize": true, "raw_completion": true, "vision": false}),
+        extra: serde_json::json!({"core": "vene-hy4-cuda", "machine": "vene", "quant": "Hy4-Flash-Maya-M"}),
+    };
+    let m = m.clone();
+    bespoke_serve::contract::run(addr, info, move |jrx, _progress, ready| {
+        let model = m.load()?;
+        let mut backend = Hy4Backend { m: model };
+        ready();
+        bespoke_serve::server::worker_loop(&mut backend, jrx);
+        Ok(())
+    })
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match &cli.cmd {
         Cmd::Kld { m, base, reference, chunks, save } => kld(m, base, reference.as_ref(), *chunks, save.as_ref()),
         Cmd::Gen { m, prompt, n, raw } => gen(m, prompt, *n, *raw),
         Cmd::Selftest { m } => m.load()?.selftest(),
+        Cmd::Serve { m, addr, name, max_tokens, thinking } => serve(m, addr, name, *max_tokens, *thinking),
         Cmd::Bench { m, prompt, tokens, n, raw, prompt_file, prompt_ids } => bench(m, prompt, prompt_file.as_ref(), prompt_ids.as_ref(), tokens, *n, *raw),
     }
 }

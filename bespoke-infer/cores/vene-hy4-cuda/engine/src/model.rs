@@ -712,6 +712,21 @@ impl Model {
         Ok(())
     }
 
+    /// Roll the sequence back to its first `n` tokens when the ring caches (SWA latent rows, indexer rows) still hold
+    /// the window before position n; false: they do not (the caller resets).
+    pub fn rollback(&mut self, n: usize) -> bool {
+        let len = self.tokens.len();
+        if n > len {
+            return false;
+        }
+        let ring = self.swa_ring.min(self.ix_ring);
+        if len - n + self.g.n_swa + 8 >= ring {
+            return false;
+        }
+        self.tokens.truncate(n);
+        true
+    }
+
     /// The routing counts so far (u32 [layers][experts], little-endian) to `path`, added to the file's if it exists.
     pub fn save_profile(&self, path: &std::path::Path) -> Result<()> {
         let Some(c) = self.counts else { bail!("routes were not counted (Options::count_routes)") };

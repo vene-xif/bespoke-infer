@@ -81,6 +81,12 @@ pub fn thinking_kwargs(req: &Value, default_thinking: bool) -> Map<String, Value
         .or_else(|| effort.map(|e| e.is_some()))
         .unwrap_or(default_thinking);
     kw.insert("enable_thinking".into(), Value::Bool(enabled));
+    if crate::parse::dialect() == crate::parse::Dialect::Hy4 {
+        // Hy4's template takes reasoning_effort high | max | no_think only (thinks at one level or not at all)
+        let e = if !enabled { "no_think" } else if effort_word.as_deref() == Some("max") { "max" } else { "high" };
+        kw.insert("reasoning_effort".into(), Value::String(e.into()));
+        return kw;
+    }
     match effort {
         Some(Some(e)) if enabled => {
             kw.insert("reasoning_effort".into(), Value::String(e.into()));

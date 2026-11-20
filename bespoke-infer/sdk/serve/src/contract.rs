@@ -82,7 +82,10 @@ where
 {
     let tok = Tokenizer::open(&info.model_dir)?;
     let tpl = ChatTemplate::open(&info.model_dir, None)?;
-    let eos_ids: Vec<u32> = ["<|im_end|>", "<|endoftext|>"].iter().filter_map(|t| tok.token_id(t)).collect();
+    let eos_ids: Vec<u32> = ["<|im_end|>", "<|endoftext|>", "<｜hy_end:opensource｜>", "<｜hy_EOT｜>"].iter().filter_map(|t| tok.token_id(t)).collect();
+    if tok.token_id("<think:opensource>").is_some() {
+        crate::parse::set_dialect(crate::parse::Dialect::Hy4);
+    }
     let health = Arc::new(Mutex::new(Health::Loading { stage: "starting".into(), progress: 0.0 }));
     // Grammar support (constrained decoding) is built while the engine loads; logits width = config vocab_size.
     let grammar_thread = {

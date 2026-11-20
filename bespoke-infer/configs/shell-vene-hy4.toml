@@ -1,0 +1,27 @@
+# Hy4-Flash bundle (docs/plans/hy4-core.md): bespoke-shell on VENE (RTX 3090) with the vene-hy4-cuda core and Project
+# Maya's Maya-M GGUF (model shard + the Engram table shard, on /mnt/barbara). Clients use port 8095.
+# Start / stop: BESPOKE_SHELL_CONFIG=bespoke-infer/configs/shell-vene-hy4.toml tools/vene-shell.sh start|stop.
+
+[shell]
+host = "0.0.0.0"
+port = 8095
+log_dir = "/mnt/barbara/bespoke/shell-logs"
+default_effort = "high"
+
+[[core]]
+name = "hy4-flash"
+command = ["../../target/release/vene-hy4-cuda", "serve",
+           "--gguf", "/mnt/barbara/bespoke/models/Hy4-Flash-Maya-M",
+           "--profile", "/mnt/barbara/bespoke/refs/hy4/prof-base4.u32",
+           "--addr", "127.0.0.1:{port}", "--name", "{name}", "--max-ctx", "262144"]
+port = 8097
+# The 60.6 GB pinned expert store takes ~20 s to fill from the page cache, longer cold.
+load_timeout_s = 1800
+[core.env]
+# Tencent's sampling defaults (temperature 0.9, top-p 1.0) come from the request / generation_config.
+# Expert cache adapts during decode (decay 0.95); misses: PCIe fetch 60 %, CPU tier the rest on 4 workers (LOG H-006).
+HY4_PCIE_FRAC = "0.6"
+HY4_CPU_CAP = "16"
+HY4_CPU_THREADS = "4"
+HY4_SCHED = "block"
+RUST_LIB_BACKTRACE = "1"
