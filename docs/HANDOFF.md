@@ -132,6 +132,20 @@ deterministic same-text arms: BESPOKE_NO_REUSE=1 + request field `bespoke_ab_arm
 
 ## 6. What I'm doing right now, and why
 
+**2026-11-20 (owner, MANDATORY: run the Hy4 plan to completion autonomously, no pauses).** Hy4-Flash core
+`bespoke-infer/cores/vene-hy4-cuda`, plan `docs/plans/hy4-core.md`, log `cores/vene-hy4-cuda/engine/LOG.md` (H-001..H-010),
+kernel records `bespoke-infer/kernel-kb/`. Build worktree on VENE `/mnt/barbara/bespoke/wt-hy4` (rsync working files from
+cherry, `cargo build --release -p vene-hy4-cuda`). Model + Engram table on `/mnt/barbara/bespoke/models/Hy4-Flash-Maya-M`.
+**State (last commit f6b965c):** P0 / P1 done except serving; KL vs Maya at its noise floor (0.26 vs 0.25-0.27).
+Prompt 1,181-1,213 tok/s at 8k, 1,092 at 32k (Maya 148); decode 25-29 tok/s (Maya ~13 with MTP).
+**Next, in order:** (1) P1.6 serving: add a Hy4 dialect to `sdk/serve/src/parse.rs` (markers `<think:opensource>`,
+`<tool_calls:opensource><tool_call:opensource>NAME<arg_key:opensource>k</arg_key:opensource><arg_value:opensource>v
+</arg_value:opensource></tool_call:opensource>`; Qwen default unchanged), server `in_reasoning` check for
+`<think:opensource>`, a `serve` subcommand implementing `bespoke_serve::Backend` (see vene-flashnext-cuda main.rs `serve`),
+`configs/shell-vene-hy4.toml`; (2) P0.2 Maya baseline (MTP off) + head-to-head gate; (3) decode ≥ 50: misses are a
+~40 GB/s host-DRAM budget (H-006) — more slots (lend the prompt ring), prefetch predicted experts, then DFly2 (P4);
+(4) prefill ≥ 1,500 at depth: indexer scores as a GEMM at 128k-256k, fewer glue kernels, deq hoisting.
+
 **2026-11-20 (owner): new active track — the Hy4-Flash core on VENE.** A new core `vene-hy4-cuda` for Tencent's
 Hy4-Flash with Project Maya's Maya-M GGUF (`/mnt/chonker/projects/Maya-data/models/Hy4-Flash-Maya-M/`), served by a
 new shell config. Targets ≥ 50 tok/s decode, ≥ 1,500 tok/s prefill at 8k-256k (Maya on VENE: ~13 / ~150). Plan, written

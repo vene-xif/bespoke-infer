@@ -2352,3 +2352,10 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
   (detached main; files rsynced from cherry for builds).
 - **Next:** decode profile → CUDA graphs + residency profile + miss handling; the GEMM prompt path; serving; Maya
   baseline speeds.
+
+## 2026-11-20 — Hy4: P1 core, decode cache + CPU tier, prompt path to ~1.2k tok/s (Claude) — paused (usage limit)
+- Done: H-003..H-010 (see engine LOG): token-path core at Maya's KL floor; adaptive GPU expert cache (+ fetch-grid
+  bug fixed); CPU tier; prompt path (hg7/hg8, tensor-core + gathered attention, background Engram reads, staging
+  ring, exact f32 router); depth inputs and bench tools.
+- State left behind: nothing running on VENE; all work committed (f6b965c + this docs commit).
+- Next: HANDOFF §6 list (serving first).

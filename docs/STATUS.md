@@ -20,6 +20,9 @@ decode at 256k is ahead of Strata (+0.5 %, 11.67 vs 11.73 ms/t, down −5.9 % fr
 32k/128k sampled decode gap (−5.1 % / −8.5 %) comes from wider sampled draft windows (1.9–2.1 d/r vs Strata's 1.2–1.6
 d/r); re-calibrating the draft cutoff / max K on the new verify curve is the next lever.
 
+**Hy4-Flash track (2026-11-20, active):** new core `vene-hy4-cuda` (Maya-M GGUF): KL vs Maya at its floor; prompt
+1,181-1,213 tok/s at 8k, 1,092 at 32k (Maya 148); decode 25-29 tok/s (Maya ~13). Serving not wired yet. LOG H-001..H-010.
+
 ## Numbers (gate g15, depth.sh h2h interleaved, seeds 11 / 22, 2026-11-20, LOG L-240)
 
 | | Strata (g15) | Bespoke (g15) | Bespoke (g14, 2026-11-19) |
