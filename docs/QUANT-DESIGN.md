@@ -156,6 +156,20 @@ parameters.
   expert; 512 experts → ~13 GB per layer in RAM — fits R8, to be confirmed); act-order (off by default: it permutes
   columns and complicates kernels).
 
+### 4.3b Sensitive input channels in high precision (to test, D-021)
+- Provenance: Li et al., *HADVQ: Hessian Aware Directional Vector Quantization*, arXiv 2611.22721, §3.2 (the paper
+  itself is rejected as a format, D-020). Score each input channel by H_jj · ‖W[:, j]‖² and keep the top ~1 % out of
+  the quantized blocks.
+- Layout that keeps R5 (fixed addresses): W ≈ W_q + W_s, where W_q is the normal block-quantized tensor with those
+  columns zeroed and W_s is a small dense side matrix (rows × ~1 % columns) plus the column indices; at run time one
+  extra small GEMV over the gathered input channels, fused into the main kernel's epilogue.
+- Interaction with Hadamard (D-006): rotation spreads outlier channels, which is partly what this fixes. Options: pick
+  channels before rotation and exclude them from it, or test whether the gain survives with rotation at all.
+- Side-matrix precision: FP16 / BF16 = 0.16 bpw; per-channel int8 ≈ 0.08 bpw (probably near-lossless); losslessly
+  packed BF16 (our entropy-coded pages, quant-study 05 / 06) ≈ 0.11 bpw. Lossless packing saves only ~0.05 bpw
+  (~1.5 % of a 3-bpw expert) and adds entropy decoding on the hot path, so it earns its place only if int8 measurably
+  hurts; measure all three.
+
 ### 4.4 Allocation: bits per tensor and per expert by measured sensitivity
 - Measure each tensor kind's KL-per-bit sensitivity (per layer, per projection); choose block types under a byte budget
   by a greedy / Lagrangian allocator (R6). UD-IQ3_XXS's allocation is the baseline to beat (quant-study 08: its
@@ -205,6 +219,8 @@ Status: **ACCEPTED**, **REJECTED**, **DEFERRED** (good evidence, blocked by a co
 | D-017 | 2026-11-20 | GEMQ (arXiv 2605.23078, ICML 2026): global per-expert bit allocation by an integer LP over loss-increase estimates (MoE-output perturbation × diagonal Fisher of layer-output gradients, routing-weighted), router fine-tuning after quantization, progressive budgets; GPTQ g128 underneath | REJECTED | Fails R8: the importance score needs end-to-end backprop through the full model (191 GB peak GPU memory, 3 × H100 for Mixtral-8x7B; Flash Next is larger); router fine-tuning also needs full forward / backward. Gains are mostly at 1.5-2 bpe and on perplexity; at 2.5 bpe zero-shot is a wash (Mixtral 65.13 vs uniform 65.49) | Paper read in full 2026-11-20 (Tables 1, 4, 17-21) | A streamed (layer-by-layer from disk) backward pass that fits VENE makes the gradient statistics locally producible |
 | D-018 | 2026-11-20 | LLVQ (arXiv 2603.11021, Qualcomm): 24-dim Leech-lattice vector quantization, codebook-free (index → vector by shell / class lookup, div / mod unflattening, Golay-constrained signs, permutation unranking), shape-gain + "Spherical GPTQ" | REJECTED (as format) | Fails R2 / R3: branchy integer decode per 24-weight block; the authors' own CUDA kernel is slower than QTIP (itself compute-bound on the 3090); CPU decode worse. Results only at 2 bpw; longer indices / bigger tables at 3-4 bpw | Paper read in full 2026-11-20: best 2-bit quality (Gaussian retention 92 % vs E8 82 %, uniform 69 %; beats QTIP without fine-tuning on Llama / Qwen 4-8B) | A decode within R2 / R3 targets (measured) |
 | D-019 | 2026-11-20 | Norm-preserving block scales inside the GPTQ loop ("Spherical GPTQ", from LLVQ arXiv 2603.11021 §3.3, App. B / I): quantize a block, rescale it to the original block norm (or the least-squares scale), then form the GPTQ error from the rescaled block | OPEN (to test, §4.3) | Quantizer-only, zero run-time cost; removes "radial drift" so the residual error is angular, which GPTQ feedback corrects well. Evidence is for 24-dim codes: scalar codes without rotation still collapse there (GPTQ 2-bit, no rotation: wiki ppl 3,411), so it is not expected to replace Hadamard (D-006) | LLVQ Table 5 / 9 (Llama-2 7B, 2 bpw) | — |
+| D-020 | 2026-11-20 | HADVQ (arXiv 2611.22721): Hadamard, 8-dim blocks split into direction (E8-shell codebook topped up with data-derived directions, 2^16-2^24 entries) and length (2-bit Lloyd-Max), no GPTQ, top 1 % sensitive input channels in FP16 | REJECTED (as format) | Fails R2 / R3: the codebook is partly data-derived so it must be stored (2^16 x 8 = 1 MB ... 2^24 x 8 = 256 MB), one random gather per 8 weights on GPU and CPU; the authors' implementation is 2-5x slower than FP16 (Qwen3-8B 3.6 vs 16.7 tok/s, A100) | Paper read in full 2026-11-20: competitive without fine-tuning at 2.4-3.4 bpw (Llama-2/3, Qwen3) | A stored-codebook decode within R2 / R3 targets |
+| D-021 | 2026-11-20 | Keep the ~1 % most sensitive input channels of each tensor in high precision (from HADVQ §3.2; score s_j = H_jj · ‖W[:, j]‖², H = calibration input second moment), optionally losslessly packed (our entropy-coded pages) | OPEN (to test) | HADVQ ablation at ~2.4 bpw: Qwen3-0.6B wiki ppl 107.7 → 49.4, Qwen3-8B 14.2 → 12.1, random 1 % channels much worse; selection stable across calibration sets (79-92 % overlap). Cost 0.16 bpw at FP16 | HADVQ Table 3, Fig. 4 | — |
 
 ## 7. Open questions
 
