@@ -1759,3 +1759,56 @@ extern "C" __global__ void hy_kv_f16k(const unsigned char* __restrict__ cache, i
         kt[c] = c < 512 ? __float2half_rn(__half2float(*(const __half*) (rp + 512 + 2 * (c >> 5))) * (float) (signed char) rp[c])
                         : *(const __half*) (rp + 544 + 2 * (c - 512));
 }
+
+// ------------------------------------------------------------------------------------------------ f32 tiled GEMM
+// C[m][n] = alpha sum_k A[m][k] W[n][k] (A rows lda apart, W rows ldw apart, C rows ldc apart), exact f32 FMAs in k order
+// per output (the routing and the indexer's selections must not move with the prompt path). 64 x 64 tiles, 256 threads
+// of 4 x 4 outputs, k steps of 16 through shared memory. k % 4 == 0.
+extern "C" __global__ void __launch_bounds__(256) hy_sgemm(const float* __restrict__ A, long lda, const float* __restrict__ W, long ldw,
+                                                           float* __restrict__ C, long ldc, int M, int N, int K, float alpha)
+{
+    __shared__ float sA[16][64 + 4], sW[16][64 + 4];
+    const int m0 = blockIdx.y * 64, n0 = blockIdx.x * 64;
+    const int tx = threadIdx.x % 16, ty = threadIdx.x / 16;
+    float acc[4][4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) acc[i][j] = 0.f;
+    for (int k0 = 0; k0 < K; k0 += 16)
+    {
+        // 64 rows x 16 k of A and W: 256 threads x 4 values each
+        {
+            const int r = threadIdx.x / 4, c = (threadIdx.x % 4) * 4;
+#pragma unroll
+            for (int q = 0; q < 4; ++q)
+            {
+                sA[c + q][r] = (m0 + r < M && k0 + c + q < K) ? A[(size_t) (m0 + r) * lda + k0 + c + q] : 0.f;
+                sW[c + q][r] = (n0 + r < N && k0 + c + q < K) ? W[(size_t) (n0 + r) * ldw + k0 + c + q] : 0.f;
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < 16; ++kk)
+        {
+            float a[4], w[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) a[i] = sA[kk][ty * 4 + i];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) w[j] = sW[kk][tx * 4 + j];
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) acc[i][j] = fmaf(a[i], w[j], acc[i][j]);
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+        {
+            const int r = m0 + ty * 4 + i, c = n0 + tx * 4 + j;
+            if (r < M && c < N) C[(size_t) r * ldc + c] = alpha * acc[i][j];
+        }
+}

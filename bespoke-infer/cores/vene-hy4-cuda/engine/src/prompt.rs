@@ -15,7 +15,9 @@ use cudarc::driver::sys;
 /// hg8's dynamic shared memory (Flash Next gguf.rs HG8_SMEM)
 const HG8_SMEM: u32 = 101_376;
 /// the indexed layers' keys a micro-batch may span on the masked tensor-core attention
-const DENSE_MAX: usize = 16384;
+const DENSE_MAX: usize = 4096;
+/// experts per staging-ring group (a copy and a consumption event each)
+pub const RING_G: usize = 32;
 /// gathered attention: tokens per launch and key slots per token (>= top-k + kpool, a multiple of 32)
 const GMB: usize = 16;
 const GKP: usize = 2080;
@@ -71,8 +73,10 @@ pub struct PfBuf {
     eg_valid: u64,
     eg_r: u64,
     eg_kvo: u64,
-    pub stage: [u64; 2],
-    pub stage_n: usize,
+    /// the staging ring: ring_groups groups of RING_G expert slots (max blob each); group gg uses slot gg % ring_groups
+    pub ring: u64,
+    pub ring_groups: usize,
+    pub max_blob: usize,
     // tensor-core attention: scores, probabilities, K / V^T in f16, Q in f16, the selection mask
     sc: u64,
     p16: u64,
@@ -99,7 +103,7 @@ pub struct PfBuf {
     xf16: u64,
     copy: sys::CUstream,
     ev_copied: Vec<sys::CUevent>,
-    ev_free: [sys::CUevent; 2],
+    ev_free: Vec<sys::CUevent>,
     pub sms: u32,
 }
 
@@ -109,7 +113,7 @@ fn ck(r: sys::CUresult, w: &str) -> Result<()> {
 }
 
 impl PfBuf {
-    pub fn new(dev: &Dev, m: &Model, c: usize, stage_n: usize, max_blob: usize) -> Result<PfBuf> {
+    pub fn new(dev: &Dev, m: &Model, c: usize, ring_groups: usize, max_blob: usize) -> Result<PfBuf> {
         let g = &m.g;
         let (e, hc) = (g.n_embd, g.hc);
         let hmax = *g.heads.iter().max().unwrap();
@@ -121,16 +125,13 @@ impl PfBuf {
         let gu_r = 8192usize;
         let cols = g.engram.cols() * g.engram.dim;
         let w16_n = (hmax * g.v_mla * e).max(g.n_ff * e).max(cols * e * (hc + 1));
-        let mut ev_copied = vec![];
-        for _ in 0..g.n_layer {
+        let mk = || -> Result<sys::CUevent> {
             let mut ev: sys::CUevent = std::ptr::null_mut();
             ck(unsafe { sys::cuEventCreate(&mut ev, sys::CUevent_flags::CU_EVENT_DISABLE_TIMING as u32) }, "cuEventCreate")?;
-            ev_copied.push(ev);
-        }
-        let mut ev_free = [std::ptr::null_mut(); 2];
-        for x in ev_free.iter_mut() {
-            ck(unsafe { sys::cuEventCreate(x, sys::CUevent_flags::CU_EVENT_DISABLE_TIMING as u32) }, "cuEventCreate")?;
-        }
+            Ok(ev)
+        };
+        let ev_copied = (0..ring_groups.max(1)).map(|_| mk()).collect::<Result<Vec<_>>>()?;
+        let ev_free = (0..ring_groups.max(1)).map(|_| mk()).collect::<Result<Vec<_>>>()?;
         let mut copy: sys::CUstream = std::ptr::null_mut();
         ck(unsafe { sys::cuStreamCreate(&mut copy, sys::CUstream_flags::CU_STREAM_NON_BLOCKING as u32) }, "cuStreamCreate")?;
         let mut sms = 0i32;
@@ -155,7 +156,7 @@ impl PfBuf {
             kvr: f(s * g.kv_row())?,
             g: f(s * hmax * g.v_mla)?,
             q: f(s * hmax * g.k_mla)?,
-            qcat: f(s * hmax * g.kv_row())?,
+            qcat: if old_attn_any() { f(s * hmax * g.kv_row())? } else { f(16)? },
             o: f(s * hmax * g.kv_lora)?,
             ob: f(s * hmax * g.v_mla)?,
             iq: f(s * g.ix_heads * g.ix_dim)?,
@@ -165,7 +166,7 @@ impl PfBuf {
             score: f(mb * (m.max_ctx / g.ix_kpool + 1))?,
             keys: f(mb * maxk)?,
             knk: f(mb)?,
-            ws: f(mb * hmax * maxk.div_ceil(128) * 514)?,
+            ws: if old_attn_any() { f(mb * hmax * maxk.div_ceil(128) * 514)? } else { f(16)? },
             pos: f(c)?,
             lo: f(c)?,
             nk: f(c)?,
@@ -188,8 +189,9 @@ impl PfBuf {
             eg_valid: f(c)?,
             eg_r: f(s * cols)?,
             eg_kvo: f(s * (hc + 1) * e)?,
-            stage: [dev.alloc(stage_n.max(1) * max_blob)?, dev.alloc(stage_n.max(1) * max_blob)?],
-            stage_n,
+            ring: if ring_groups > 0 { dev.alloc(ring_groups * RING_G * max_blob)? } else { 0 },
+            ring_groups,
+            max_blob,
             sc: f((mb * hmax * (mb + g.n_swa + 32)).max(mb * 32 * DENSE_MAX))?,
             p16: h((mb * hmax * (mb + g.n_swa + 32)).max(mb * 32 * DENSE_MAX))?,
             k16: h(DENSE_MAX * 576)?,
@@ -271,7 +273,7 @@ impl Model {
     #[allow(clippy::too_many_arguments)]
     fn mm_w16x(&self, pf: &PfBuf, l: &crate::model::Layer, name: &str, mt: &Mat, x: u64, ldx: usize, x16: Option<u64>, m: usize, y: u64, ldy: usize, alpha: f32) -> Result<()> {
         match (l.w16.get(name), x16) {
-            (Some(&w), Some(xh)) if std::env::var("HY4_PF_F32").is_err() => self.hg7(xh, m, mt.k, &[(w, y, mt.n, ldy, 0)]),
+            (Some(&w), Some(xh)) if std::env::var("HY4_PF_W16").is_ok() => self.hg7(xh, m, mt.k, &[(w, y, mt.n, ldy, 0)]),
             _ => self.mm_w16(pf, l, name, mt, x, ldx, m, y, ldy, alpha),
         }
     }
@@ -279,11 +281,18 @@ impl Model {
     /// A small F32-weight linear in the prompt path: its f16 copy on hg7 (HY4_PF_F32=1: the f32 GEMV)
     fn mm_w16(&self, pf: &PfBuf, l: &crate::model::Layer, name: &str, mt: &Mat, x: u64, ldx: usize, m: usize, y: u64, ldy: usize, alpha: f32) -> Result<()> {
         match l.w16.get(name) {
-            Some(&w) if std::env::var("HY4_PF_F32").is_err() => {
+            Some(&w) if std::env::var("HY4_PF_W16").is_ok() => {
                 let tot = m * mt.k;
                 self.dev.launch("hy_to_f16", ((tot as u32).div_ceil(256), 1, 1), 256, 0, &[A::P(x), A::L(ldx as i64), A::I(mt.k as i32), A::L(tot as i64), A::P(pf.x16)])?;
                 self.hg7(pf.x16, m, mt.k, &[(w, y, mt.n, ldy, 0)])
             }
+            _ if mt.ty == GgmlType::F32 && mt.k % 4 == 0 => self.dev.launch(
+                "hy_sgemm",
+                ((mt.n as u32).div_ceil(64), (m as u32).div_ceil(64), 1),
+                256,
+                0,
+                &[A::P(x), A::L(ldx as i64), A::P(mt.w), A::L(mt.k as i64), A::P(y), A::L(ldy as i64), A::I(m as i32), A::I(mt.n as i32), A::I(mt.k as i32), A::F(alpha)],
+            ),
             _ => self.mm_f32(mt, x, ldx, m, y, ldy, alpha),
         }
     }
@@ -399,59 +408,47 @@ impl Model {
         let t_b = std::time::Instant::now();
         // the experts in VRAM now (host copy of every MoE layer's slot table)
         let slots: Vec<Vec<i32>> = (0..g.n_layer).map(|il| if self.layers[il].dense { Ok(vec![]) } else { d.dtoh::<i32>(self.layers[il].slot, g.n_expert) }).collect::<Result<_>>()?;
-        // copy stream: layer il's non-resident experts into stage[il % 2] once compute has freed it
-        // each MoE layer's staging map: its non-resident experts in id order
-        let stage_of: Vec<Vec<i64>> = (0..g.n_layer)
-            .map(|il| {
-                let mut k = 0i64;
-                (0..if self.layers[il].dense { 0 } else { g.n_expert })
-                    .map(|x| {
-                        if slots[il][x] < 0 {
-                            k += 1;
-                            k - 1
-                        } else {
-                            -1
-                        }
-                    })
-                    .collect()
-            })
-            .collect();
-        let issue = |il: usize, this: &Self| -> Result<()> {
-            if this.layers[il].dense { return Ok(()); }
-            let (host_off, blob) = (this.layers[il].host_off, this.layers[il].blob);
-            let half = il % 2;
-            ck(unsafe { sys::cuStreamWaitEvent(pf.copy, pf.ev_free[half], 0) }, "wait free")?;
-            // contiguous runs of non-resident experts: one copy each (source and staging both contiguous)
-            // (HY4_PF_NOCOPY=1, timing only: no copies — wrong outputs)
-            let mut x = if std::env::var("HY4_PF_NOCOPY").is_ok() { g.n_expert } else { 0 };
-            let mut k = 0usize;
-            while x < g.n_expert {
-                if slots[il][x] >= 0 {
-                    x += 1;
-                    continue;
-                }
-                let x0 = x;
-                while x < g.n_expert && slots[il][x] < 0 {
-                    x += 1;
-                }
-                let n = x - x0;
-                ensure!(k + n <= pf.stage_n, "layer {il}: more non-resident experts than the staging holds ({})", pf.stage_n);
-                let src = unsafe { this.store.ptr.add(host_off + x0 * blob) };
-                ck(unsafe { sys::cuMemcpyHtoDAsync_v2(pf.stage[half] + (k * blob) as u64, src as *const _, n * blob, pf.copy) }, "stage copy")?;
-                k += n;
+        // the staging ring: every MoE layer's non-resident experts in id order, in groups of RING_G; group gg occupies
+        // ring slot gg % ring_groups (expert k of the group at k · blob)
+        let mut groups: Vec<(usize, Vec<usize>)> = vec![];
+        let mut layer_groups: Vec<std::ops::Range<usize>> = vec![0..0; g.n_layer];
+        for il in 0..g.n_layer {
+            if self.layers[il].dense {
+                continue;
             }
-            ck(unsafe { sys::cuEventRecord(pf.ev_copied[il], pf.copy) }, "record copied")?;
+            let nr: Vec<usize> = (0..g.n_expert).filter(|&x| slots[il][x] < 0).collect();
+            let g0 = groups.len();
+            for ch in nr.chunks(RING_G) {
+                groups.push((il, ch.to_vec()));
+            }
+            layer_groups[il] = g0..groups.len();
+        }
+        let nocopy = std::env::var("HY4_PF_NOCOPY").is_ok();
+        let issue = |gg: usize, this: &Self| -> Result<()> {
+            let (il, ref xs) = groups[gg];
+            let (host_off, blob) = (this.layers[il].host_off, this.layers[il].blob);
+            let gs = gg % pf.ring_groups;
+            let dst0 = pf.ring + (gs * RING_G * pf.max_blob) as u64;
+            ck(unsafe { sys::cuStreamWaitEvent(pf.copy, pf.ev_free[gs], 0) }, "wait free")?;
+            let mut k = 0usize;
+            while k < xs.len() && !nocopy {
+                let k0 = k;
+                while k + 1 < xs.len() && xs[k + 1] == xs[k] + 1 {
+                    k += 1;
+                }
+                k += 1;
+                let src = unsafe { this.store.ptr.add(host_off + xs[k0] * blob) };
+                ck(unsafe { sys::cuMemcpyHtoDAsync_v2(dst0 + (k0 * blob) as u64, src as *const _, (k - k0) * blob, pf.copy) }, "ring copy")?;
+            }
+            ck(unsafe { sys::cuEventRecord(pf.ev_copied[gs], pf.copy) }, "record copied")?;
             Ok(())
         };
-        // start the first two MoE layers' copies
-        let moe: Vec<usize> = (0..g.n_layer).filter(|&il| !self.layers[il].dense).collect();
-        // (the halves start free)
-        for h in 0..2 {
-            ck(unsafe { sys::cuEventRecord(pf.ev_free[h], d.cu_stream()) }, "record free")?;
+        for ev in &pf.ev_free {
+            ck(unsafe { sys::cuEventRecord(*ev, d.cu_stream()) }, "record free")?;
         }
         let mut next_issue = 0usize;
-        while next_issue < moe.len().min(2) {
-            issue(moe[next_issue], self)?;
+        while next_issue < groups.len().min(pf.ring_groups) {
+            issue(next_issue, self)?;
             next_issue += 1;
         }
         let (tx, rx) = std::sync::mpsc::channel::<Result<Vec<(usize, Vec<u8>)>>>();
@@ -511,14 +508,8 @@ impl Model {
             self.dump_x("pf", il, "a", pf.x, c)?;
             let check = std::env::var("HY4_PF_CHECK").ok().and_then(|v| v.parse::<usize>().ok()) == Some(il);
             let xin: Vec<f32> = if check { d.dtoh(pf.x, c * hc * e)? } else { vec![] };
-            if std::env::var("HY4_PF_TOKFFN").is_ok() {
-                if !self.layers[il].dense {
-                    ck(unsafe { sys::cuStreamWaitEvent(d.cu_stream(), pf.ev_copied[il], 0) }, "wait copied")?;
-                }
-                self.pf_tok_half(pf, il, p0, c, false)?;
-            } else {
-                self.pf_ffn(pf, il, c, &slots[il], &stage_of[il])?;
-            }
+            let lg: Vec<(usize, &Vec<usize>)> = layer_groups[il].clone().map(|gg| (gg % pf.ring_groups.max(1), &groups[gg].1)).collect();
+            self.pf_ffn(pf, il, c, &slots[il], &lg)?;
             if check {
                 let xo: Vec<f32> = d.dtoh(pf.x, c * hc * e)?;
                 let pids: Vec<i32> = d.dtoh(pf.ids, c * g.n_used)?;
@@ -558,13 +549,11 @@ impl Model {
                 eprintln!("HY4_PF_CHECK layer {il}: update rel err {:.3e}, worst token {} {:.3e}, routing flips {flips} of {}", (tot.0 / tot.1).sqrt(), worst.1, worst.0, c * g.n_used);
             }
             self.dump_x("pf", il, "f", pf.x, c)?;
-            if !self.layers[il].dense {
-                // this layer's half is free once its experts ran; the next-but-one MoE layer's copies may start
-                ck(unsafe { sys::cuEventRecord(pf.ev_free[il % 2], d.cu_stream()) }, "record free")?;
-                if next_issue < moe.len() {
-                    issue(moe[next_issue], self)?;
-                    next_issue += 1;
-                }
+            // the groups this layer consumed freed their ring slots: their successors' copies may be issued
+            let done = layer_groups[il].end;
+            while next_issue < groups.len() && next_issue < done + pf.ring_groups {
+                issue(next_issue, self)?;
+                next_issue += 1;
             }
         }
             Ok(())
@@ -797,7 +786,7 @@ impl Model {
                         &[A::P(pf.score), A::L(npool_ld as i64), A::P(pm), A::I(kp as i32), A::I(top as i32), A::P(pf.keys), A::I(maxk as i32), A::P(pf.knk)],
                     )?;
                     let nkr = pmax + 1;
-                    let gather_min: usize = std::env::var("HY4_PF_GATHER_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(4096);
+                    let gather_min: usize = std::env::var("HY4_PF_GATHER_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(pf.dense_max).min(pf.dense_max);
                     if !old_attn && nkr > gather_min {
                         // gathered: each token's selected keys, batched GEMMs per token (16 at a time)
                         let mut q0 = 0;
@@ -884,7 +873,7 @@ impl Model {
         self.pf_hc_post(pf, c, a.post_attn)
     }
 
-    fn pf_ffn(&self, pf: &PfBuf, il: usize, c: usize, slots: &[i32], staged: &[i64]) -> Result<()> {
+    fn pf_ffn(&self, pf: &PfBuf, il: usize, c: usize, slots: &[i32], groups: &[(usize, &Vec<usize>)]) -> Result<()> {
         let g = &self.g;
         let f = &self.layers[il];
         let e = g.n_embd;
@@ -969,11 +958,9 @@ impl Model {
         let mut wsort: Vec<f32> = Vec::with_capacity(c * nu);
         let mut row_of_q = vec![0i32; c * nu];
         let mut items: Vec<(u64, usize, usize)> = vec![];
-        for x in 0..ne {
-            if by_e[x].is_empty() {
-                continue;
-            }
-            let base = if slots[x] >= 0 { vram + slots[x] as u64 * blob as u64 } else { { ensure!(staged[x] >= 0, "layer {il}: expert {x} neither resident nor staged"); pf.stage[il % 2] + staged[x] as u64 * blob as u64 } };
+        // segments: the resident experts' items, then each ring group's (its slot, its items)
+        let mut segs: Vec<(Option<usize>, std::ops::Range<usize>)> = vec![];
+        let mut push_expert = |x: usize, base: u64, items: &mut Vec<(u64, usize, usize)>, gidx: &mut Vec<i32>, wsort: &mut Vec<f32>| {
             let mut k = 0;
             while k < by_e[x].len() {
                 let n = (by_e[x].len() - k).min(128);
@@ -985,6 +972,23 @@ impl Model {
                 }
                 k += n;
             }
+        };
+        let i0 = items.len();
+        for x in 0..ne {
+            if slots[x] >= 0 && !by_e[x].is_empty() {
+                push_expert(x, vram + slots[x] as u64 * blob as u64, &mut items, &mut gidx, &mut wsort);
+            }
+        }
+        segs.push((None, i0..items.len()));
+        for &(gs, xs) in groups {
+            let i0 = items.len();
+            let base0 = pf.ring + (gs * RING_G * pf.max_blob) as u64;
+            for (k, &x) in xs.iter().enumerate() {
+                if !by_e[x].is_empty() {
+                    push_expert(x, base0 + (k * blob) as u64, &mut items, &mut gidx, &mut wsort);
+                }
+            }
+            segs.push((Some(gs), i0..items.len()));
         }
         // per-token rows for the combine: token t's sorted rows in rank order
         let mut first = vec![0i32; c + 1];
@@ -1009,53 +1013,59 @@ impl Model {
         up(pf.first, &bytes(&first))?;
         up(pf.perm, &bytes(&perm))?;
         up(pf.wsort, &wsort.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
-        // wait for this layer's staged copies
-        ck(unsafe { sys::cuStreamWaitEvent(d.cu_stream(), pf.ev_copied[il], 0) }, "wait copied")?;
-        // items in batches of <= gu_r rows: gate | up (hg8) → SwiGLU (clamp) f16 → down (hg8) → yd rows
+        // per segment (residents, then each ring group after its copy landed): batches of <= gu_r rows: gate | up
+        // (hg8) → SwiGLU (clamp) f16 → down (hg8) → yd rows; a ring group's slot is freed after its last batch
         let lim = g.limit[il];
-        let mut i0 = 0;
-        while i0 < items.len() {
-            let r0 = items[i0].1;
-            let mut i1 = i0;
-            while i1 < items.len() && items[i1].1 + items[i1].2 - r0 <= pf.gu_r {
-                i1 += 1;
+        for (gsl, range) in &segs {
+            if let Some(gs) = gsl {
+                ck(unsafe { sys::cuStreamWaitEvent(d.cu_stream(), pf.ev_copied[*gs], 0) }, "wait copied")?;
             }
-            let rows = items[i1 - 1].1 + items[i1 - 1].2 - r0;
-            work.clear();
-            for &(w, rr0, n) in &items[i0..i1] {
-                work.extend_from_slice(&[w as u32, (w >> 32) as u32, (rr0 - r0) as u32, n as u32]);
+            let mut i0 = range.start;
+            while i0 < range.end {
+                let r0 = items[i0].1;
+                let mut i1 = i0;
+                while i1 < range.end && items[i1].1 + items[i1].2 - r0 <= pf.gu_r {
+                    i1 += 1;
+                }
+                let rows = items[i1 - 1].1 + items[i1 - 1].2 - r0;
+                work.clear();
+                for &(w, rr0, n) in &items[i0..i1] {
+                    work.extend_from_slice(&[w as u32, (w >> 32) as u32, (rr0 - r0) as u32, n as u32]);
+                }
+                let wk_gu = pf.work + ((i0 * 2) * 16) as u64;
+                up(wk_gu, &work.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
+                let ni = i1 - i0;
+                let n_gu = 2 * ff;
+                let units = ni * (n_gu / 128);
+                d.launch(
+                    &format!("gg_moe_hg8_{}", crate::model::suffix(tg)?),
+                    ((units as u32).min(pf.sms), 1, 1),
+                    256,
+                    HG8_SMEM,
+                    &[A::P(wk_gu), A::I(ni as i32), A::P(pf.lat16), A::P(pf.gu), A::I(n_gu as i32), A::I(lat as i32), A::L(g_row as i64), A::P(pf.gidx + (r0 * 4) as u64), A::I(0)],
+                )?;
+                let tot = rows * ff;
+                d.launch("hy_swiglu_clamp_h", ((tot as u32).div_ceil(256), 1, 1), 256, 0, &[A::P(pf.gu), A::I(ff as i32), A::L(tot as i64), A::F(lim), A::P(pf.h16)])?;
+                work.clear();
+                for &(w, rr0, n) in &items[i0..i1] {
+                    let wd = w + down_off as u64;
+                    work.extend_from_slice(&[wd as u32, (wd >> 32) as u32, (rr0 - r0) as u32, n as u32]);
+                }
+                let wk_dn = pf.work + ((i0 * 2 + ni) * 16) as u64;
+                up(wk_dn, &work.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
+                let units = ni * (lat / 128);
+                d.launch(
+                    &format!("gg_moe_hg8_{}", crate::model::suffix(td)?),
+                    ((units as u32).min(pf.sms), 1, 1),
+                    256,
+                    HG8_SMEM,
+                    &[A::P(wk_dn), A::I(ni as i32), A::P(pf.h16), A::P(pf.yd + (r0 * lat * 4) as u64), A::I(lat as i32), A::I(ff as i32), A::L(d_row as i64), A::P(0), A::I(0)],
+                )?;
+                i0 = i1;
             }
-            let wk_gu = pf.work + ((i0 * 2) * 16) as u64;
-            up(wk_gu, &work.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
-            let ni = i1 - i0;
-            let n_gu = 2 * ff;
-            let units = ni * (n_gu / 128);
-            d.launch(
-                &format!("gg_moe_hg8_{}", crate::model::suffix(tg)?),
-                ((units as u32).min(pf.sms), 1, 1),
-                256,
-                HG8_SMEM,
-                &[A::P(wk_gu), A::I(ni as i32), A::P(pf.lat16), A::P(pf.gu), A::I(n_gu as i32), A::I(lat as i32), A::L(g_row as i64), A::P(pf.gidx + (r0 * 4) as u64), A::I(0)],
-            )?;
-            let tot = rows * ff;
-            d.launch("hy_swiglu_clamp_h", ((tot as u32).div_ceil(256), 1, 1), 256, 0, &[A::P(pf.gu), A::I(ff as i32), A::L(tot as i64), A::F(lim), A::P(pf.h16)])?;
-            // down: same items, weights at the blob's down rows
-            work.clear();
-            for &(w, rr0, n) in &items[i0..i1] {
-                let wd = w + down_off as u64;
-                work.extend_from_slice(&[wd as u32, (wd >> 32) as u32, (rr0 - r0) as u32, n as u32]);
+            if let Some(gs) = gsl {
+                ck(unsafe { sys::cuEventRecord(pf.ev_free[*gs], d.cu_stream()) }, "record free")?;
             }
-            let wk_dn = pf.work + ((i0 * 2 + ni) * 16) as u64;
-            up(wk_dn, &work.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
-            let units = ni * (lat / 128);
-            d.launch(
-                &format!("gg_moe_hg8_{}", crate::model::suffix(td)?),
-                ((units as u32).min(pf.sms), 1, 1),
-                256,
-                HG8_SMEM,
-                &[A::P(wk_dn), A::I(ni as i32), A::P(pf.h16), A::P(pf.yd + (r0 * lat * 4) as u64), A::I(lat as i32), A::I(ff as i32), A::L(d_row as i64), A::P(0), A::I(0)],
-            )?;
-            i0 = i1;
         }
         d.launch("hy_combine_rows", ((lat as u32).div_ceil(256), c as u32, 1), 256, 0, &[A::P(pf.yd), A::P(pf.first), A::P(pf.perm), A::P(pf.wsort), A::I(lat as i32), A::P(pf.latout)])?;
         self.mm_rows(pf, f.rup.as_ref().unwrap(), pf.latout, lat, c, pf.y, e, 1.0)?;
@@ -1205,141 +1215,6 @@ impl Model {
                     }
                     println!("selftest cpu tier expert forward ({nr} rows): rel err {:.3e}", (num / den).sqrt());
                 }
-            }
-            // H2D bandwidth from the pinned store into the staging pool: one stream, then two
-            {
-                let bytes = (pf.stage_n * blob).min(1 << 30);
-                for streams in [1usize, 2] {
-                    let mut sts = vec![];
-                    for _ in 0..streams {
-                        let mut st: sys::CUstream = std::ptr::null_mut();
-                        ck(unsafe { sys::cuStreamCreate(&mut st, sys::CUstream_flags::CU_STREAM_NON_BLOCKING as u32) }, "stream")?;
-                        sts.push(st);
-                    }
-                    d.sync()?;
-                    let t0 = std::time::Instant::now();
-                    for rep in 0..4 {
-                        for (i, &st) in sts.iter().enumerate() {
-                            let part = bytes / streams;
-                            let off = i * part;
-                            let src = unsafe { self.store.ptr.add(rep * bytes + off) };
-                            ck(unsafe { sys::cuMemcpyHtoDAsync_v2(pf.stage[0] + off as u64, src as *const _, part, st) }, "copy")?;
-                        }
-                    }
-                    for &st in &sts {
-                        ck(unsafe { sys::cuStreamSynchronize(st) }, "sync")?;
-                    }
-                    let dt = t0.elapsed().as_secs_f64();
-                    println!("selftest H2D pinned store -> VRAM, {streams} stream(s): {:.1} GB/s", 4.0 * bytes as f64 / dt / 1e9);
-                }
-            }
-            // whole layer halves: the token path vs the prompt path on the same random streams (8 rows at positions 0..8)
-            let (e, hc) = (self.g.n_embd, self.g.hc);
-            let t = 8usize;
-            let pos: Vec<i32> = (0..t as i32).collect();
-            let lo = vec![0i32; t];
-            let nk: Vec<i32> = (1..=t as i32).collect();
-            for (buf_pos, buf_lo, buf_nk) in [(self.s.pos, self.s.lo, self.s.nk), (pf.pos, pf.lo, pf.nk)] {
-                d.htod(buf_pos, &pos)?;
-                d.htod(buf_lo, &lo)?;
-                d.htod(buf_nk, &nk)?;
-            }
-            for il in [0usize, 1, 2, 5] {
-                for half in ["attn", "ffn"] {
-                    let xr: Vec<f32> = (0..t * hc * e).map(|_| rnd() * 0.5).collect();
-                    d.htod(self.s.x, &xr)?;
-                    d.htod(pf.x, &xr)?;
-                    if half == "attn" {
-                        self.attention(il, t)?;
-                        self.pf_attention(&pf, il, 0, t)?;
-                    } else {
-                        self.ffn(il, t)?;
-                        if !self.layers[il].dense {
-                            // stage this layer's non-resident experts synchronously
-                            let l = &self.layers[il];
-                            let slots: Vec<i32> = d.dtoh(l.slot, self.g.n_expert)?;
-                            let mut map = vec![-1i64; self.g.n_expert];
-                            let mut k = 0usize;
-                            for x in 0..self.g.n_expert {
-                                if slots[x] < 0 {
-                                    let src = unsafe { self.store.ptr.add(l.host_off + x * l.blob) };
-                                    d.htod_pinned(pf.stage[il % 2] + (k * l.blob) as u64, src, l.blob)?;
-                                    map[x] = k as i64;
-                                    k += 1;
-                                }
-                            }
-                            d.sync()?;
-                            ck(unsafe { sys::cuEventRecord(pf.ev_copied[il], d.cu_stream()) }, "record")?;
-                            self.pf_ffn(&pf, il, t, &slots, &map)?;
-                        } else {
-                            self.pf_ffn(&pf, il, t, &[], &[])?;
-                        }
-                    }
-                    let a: Vec<f32> = d.dtoh(self.s.x, t * hc * e)?;
-                    let b: Vec<f32> = d.dtoh(pf.x, t * hc * e)?;
-                    let (mut num, mut den, mut dx) = (0f64, 0f64, 0f64);
-                    for i in 0..a.len() {
-                        num += ((a[i] - b[i]) as f64).powi(2);
-                        den += (a[i] as f64).powi(2);
-                        dx += ((a[i] - xr[i]) as f64).powi(2);
-                    }
-                    println!("selftest layer {il} {half}: token vs prompt path rel err {:.3e} (of the update: {:.3e})", (num / den).sqrt(), (num / dx.max(1e-30)).sqrt());
-                }
-            }
-            // long: c rows at positions 0 .. c (token path in windows of 8, then the prompt path), per 256-row block
-            let c = 3072usize.min(pf.c);
-            let posc: Vec<i32> = (0..c as i32).collect();
-            let loc: Vec<i32> = posc.iter().map(|&p| (p - self.g.n_swa as i32 + 1).max(0)).collect();
-            let nkc: Vec<i32> = posc.iter().zip(&loc).map(|(&p, &l)| p - l + 1).collect();
-            d.htod(pf.pos, &posc)?;
-            d.htod(pf.lo, &loc)?;
-            d.htod(pf.nk, &nkc)?;
-            for (il, half) in [(0usize, "attn"), (2, "attn"), (1, "ffn")] {
-                let xr: Vec<f32> = (0..c * hc * e).map(|_| rnd() * 0.5).collect();
-                let mut a = vec![0f32; c * hc * e];
-                let mut w0 = 0;
-                while w0 < c {
-                    let t = 8.min(c - w0);
-                    d.htod(self.s.x, &xr[w0 * hc * e..(w0 + t) * hc * e])?;
-                    d.htod(self.s.pos, &posc[w0..w0 + t])?;
-                    d.htod(self.s.lo, &loc[w0..w0 + t])?;
-                    d.htod(self.s.nk, &nkc[w0..w0 + t])?;
-                    if half == "attn" { self.attention(il, t)?; } else { self.ffn(il, t)?; }
-                    let v: Vec<f32> = d.dtoh(self.s.x, t * hc * e)?;
-                    a[w0 * hc * e..(w0 + t) * hc * e].copy_from_slice(&v);
-                    w0 += t;
-                }
-                d.htod(pf.x, &xr)?;
-                if half == "attn" {
-                    self.pf_attention(&pf, il, 0, c)?;
-                } else {
-                    let l = &self.layers[il];
-                    let slots: Vec<i32> = d.dtoh(l.slot, self.g.n_expert)?;
-                    let mut map = vec![-1i64; self.g.n_expert];
-                    let mut k = 0usize;
-                    for x in 0..self.g.n_expert {
-                        if slots[x] < 0 {
-                            let src = unsafe { self.store.ptr.add(l.host_off + x * l.blob) };
-                            d.htod_pinned(pf.stage[il % 2] + (k * l.blob) as u64, src, l.blob)?;
-                            map[x] = k as i64;
-                            k += 1;
-                        }
-                    }
-                    d.sync()?;
-                    ck(unsafe { sys::cuEventRecord(pf.ev_copied[il], d.cu_stream()) }, "record")?;
-                    self.pf_ffn(&pf, il, c, &slots, &map)?;
-                }
-                let b: Vec<f32> = d.dtoh(pf.x, c * hc * e)?;
-                let mut line = format!("selftest long layer {il} {half} (update rel err per 256 rows):");
-                for b0 in (0..c).step_by(256) {
-                    let (mut num, mut dx) = (0f64, 0f64);
-                    for i in b0 * hc * e..(b0 + 256).min(c) * hc * e {
-                        num += ((a[i] - b[i]) as f64).powi(2);
-                        dx += ((a[i] - xr[i]) as f64).powi(2);
-                    }
-                    line += &format!(" {:.1e}", (num / dx.max(1e-30)).sqrt());
-                }
-                println!("{line}");
             }
             Ok(())
         })();

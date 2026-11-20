@@ -111,3 +111,14 @@ floor 0.25-0.27):
   with V read row-major from the same K rows (`hy_bg32_nn`, no transposed copy). The first version wrote Vᵀ with
   uncoalesced 2-byte stores (1.89 s per 8k prompt); the NN form removed it. The dense masked path's PV moved to the NN
   GEMM as well. 8k: **1,110 tok/s** (chunk 2 3.8 s); KL chunk 0 0.247.
+
+## H-010 · Staging ring; f16 router weights flip routes (reverted to exact f32) (2026-11-20)
+- The two per-layer staging halves (~3.2 GB) replaced by a ring of 448 expert slots (`HY4_PF_RING`, 1.7 GB) in groups
+  of 32: the copy stream fills group slots as soon as compute frees them; each MoE layer runs its resident experts
+  first, then each group after its copy lands. Buffers only the retired attention paths used were dropped and the
+  masked dense attention capped at 4,096 keys (gathered beyond). Residents at 40k context 3,239 → 3,977. 8k prompt
+  1,110 → **1,213 tok/s**, 32k **1,092 tok/s**; decode 24.9 / 26.7 tok/s at 8k / 32k.
+- KL rose to 0.37-0.39: the f16 copies of the F32 router / indexer weights (exact as weights, but with f16 activations)
+  flip 3-6 routes per layer on identical input (`HY4_PF_CHECK`; 0 before). `HY4_PF_F32=1` gave 0.247. Replaced by an
+  exact f32 tiled GEMM (`hy_sgemm`, 64 × 64 tiles) — KL **0.261**, 8k prompt 1,181 tok/s. The f16 copies stay behind
+  `HY4_PF_W16=1`.

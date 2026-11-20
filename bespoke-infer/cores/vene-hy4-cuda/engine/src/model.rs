@@ -519,18 +519,20 @@ impl Model {
         let maxblob = m.layers.iter().map(|l| l.blob).max().unwrap_or(0);
         let mut pf_scratch = None;
         if pf_on {
-            pf_scratch = Some(crate::prompt::PfBuf::new(&m.dev, &m, pf_c, 0, 256)?);
+            // the staging ring (HY4_PF_RING expert slots, default 448)
+            let ring_slots: usize = std::env::var("HY4_PF_RING").ok().and_then(|v| v.parse().ok()).unwrap_or(448);
+            let groups = (ring_slots / crate::prompt::RING_G).max(2);
+            pf_scratch = Some(crate::prompt::PfBuf::new(&m.dev, &m, pf_c, groups, maxblob)?);
         }
-        m.place_experts(o, if pf_on { maxblob } else { 0 })?;
-        if let Some(mut p) = pf_scratch {
-            let res = m.layers.iter().filter(|l| !l.dense).map(|l| l.n_res).min().unwrap_or(0);
-            p.stage_n = m.g.n_expert - res;
-            p.stage = [m.dev.alloc(p.stage_n * maxblob)?, m.dev.alloc(p.stage_n * maxblob)?];
+        m.place_experts(o, 0)?;
+        if let Some(p) = pf_scratch {
             for name in ["gg_hg7_256", "gg_hg7_128", "gg_moe_hg8_iq3_xxs", "gg_moe_hg8_iq4_xs"] {
                 m.dev.set_smem(name, if name.contains("hg8") { 101_376 } else if name.ends_with("256") { 98_304 } else { 49_152 })?;
             }
             m.pf = Some(p);
-            m.make_w16()?;
+            if std::env::var("HY4_PF_W16").is_ok() {
+                m.make_w16()?;
+            }
         }
         if m.adapt && std::env::var("HY4_CPU").as_deref() != Ok("0") {
             let lim = m.g.limit[1];
