@@ -146,6 +146,12 @@ parameters.
 - Calibration data: our own corpus mix (code / prose / chat / tool calls), the same text classes the engines serve.
 - Rarely routed experts: Hessian damping, a per-layer pooled prior, and/or force-routing calibration tokens through
   every expert (open, R7).
+- **To test (D-019): norm-preserving block scales inside the loop** ("Spherical GPTQ", provenance: van der Ouderaa et
+  al., *Leech Lattice Vector Quantization for Efficient LLM Compression*, Qualcomm AI Research, arXiv 2603.11021,
+  §3.3 and App. B / I). After quantizing a block, set its scale so the block keeps its original norm (or to the
+  least-squares best scale), then compute the GPTQ error from that rescaled block. Our blocks already carry a scale (the
+  "gain"), so this only changes how the quantizer picks it. Measure: weight error and KL with vs without, with and
+  without Hadamard, at 2, 3 and 4 bits.
 - Open: Hessian size and storage on VENE (Flash Next: 2,560² f32 = 26 MB per input Hessian; gate / up share one per
   expert; 512 experts → ~13 GB per layer in RAM — fits R8, to be confirmed); act-order (off by default: it permutes
   columns and complicates kernels).
@@ -198,6 +204,7 @@ Status: **ACCEPTED**, **REJECTED**, **DEFERRED** (good evidence, blocked by a co
 | D-016 | 2026-11-20 | ExactMoE (arXiv 2608.15383): symmetric int4 g128 RTN on routed experts only, host-resident experts + GPU slot cache + fused grouped kernels | REVIEWED, nothing new | VENE already has host-resident experts, a VRAM slot cache, fused kernels and a CPU tier; its quantizer is weaker than D-004 / D-005. Only confirms: non-expert parts at high precision are cheap | Paper (OLMoE-1B-7B on an L4, 99.2 % of BF16 MC accuracy) | — |
 | D-017 | 2026-11-20 | GEMQ (arXiv 2605.23078, ICML 2026): global per-expert bit allocation by an integer LP over loss-increase estimates (MoE-output perturbation × diagonal Fisher of layer-output gradients, routing-weighted), router fine-tuning after quantization, progressive budgets; GPTQ g128 underneath | REJECTED | Fails R8: the importance score needs end-to-end backprop through the full model (191 GB peak GPU memory, 3 × H100 for Mixtral-8x7B; Flash Next is larger); router fine-tuning also needs full forward / backward. Gains are mostly at 1.5-2 bpe and on perplexity; at 2.5 bpe zero-shot is a wash (Mixtral 65.13 vs uniform 65.49) | Paper read in full 2026-11-20 (Tables 1, 4, 17-21) | A streamed (layer-by-layer from disk) backward pass that fits VENE makes the gradient statistics locally producible |
 | D-018 | 2026-11-20 | LLVQ (arXiv 2603.11021, Qualcomm): 24-dim Leech-lattice vector quantization, codebook-free (index → vector by shell / class lookup, div / mod unflattening, Golay-constrained signs, permutation unranking), shape-gain + "Spherical GPTQ" | REJECTED (as format) | Fails R2 / R3: branchy integer decode per 24-weight block; the authors' own CUDA kernel is slower than QTIP (itself compute-bound on the 3090); CPU decode worse. Results only at 2 bpw; longer indices / bigger tables at 3-4 bpw | Paper read in full 2026-11-20: best 2-bit quality (Gaussian retention 92 % vs E8 82 %, uniform 69 %; beats QTIP without fine-tuning on Llama / Qwen 4-8B) | A decode within R2 / R3 targets (measured) |
+| D-019 | 2026-11-20 | Norm-preserving block scales inside the GPTQ loop ("Spherical GPTQ", from LLVQ arXiv 2603.11021 §3.3, App. B / I): quantize a block, rescale it to the original block norm (or the least-squares scale), then form the GPTQ error from the rescaled block | OPEN (to test, §4.3) | Quantizer-only, zero run-time cost; removes "radial drift" so the residual error is angular, which GPTQ feedback corrects well. Evidence is for 24-dim codes: scalar codes without rotation still collapse there (GPTQ 2-bit, no rotation: wiki ppl 3,411), so it is not expected to replace Hadamard (D-006) | LLVQ Table 5 / 9 (Llama-2 7B, 2 bpw) | — |
 
 ## 7. Open questions
 
