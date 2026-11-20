@@ -123,6 +123,13 @@ Each requirement has an ID used in §6. "Anchor" = a measured number we compare 
 Status: **starting point, nothing built or measured yet**. Each component lists what it is, why, and its open
 parameters.
 
+**Pipeline shape (owner, 2026-11-20): two stages, both to be optimized.**
+- **Stage A — quantization:** allocation (§4.4) → Hadamard rotation (§4.2) → grid / codebooks (§4.1) → GPTQ-style
+  calibration (§4.3, §4.3b). Fast, layer-local, gets close.
+- **Stage B — piecemeal QAD** (§4.3c): per-expert and per-block distillation from the stage-A result toward the BF16
+  model, against drift. Recovers stage A's loss and solves the better-posed (nonlinear, drift-aware) problem.
+- The frontier is 2-3 bpw at a tiny KL vs BF16.
+
 ### 4.1 Grid (the code values)
 - **4-bit class: non-uniform scalar**, a 16-entry codebook per block type (IQ4_NL-like), unpacked with one byte
   shuffle (`prmt` CUDA, `v_perm` AMD, `vpshufb` AVX2). Same unpack cost as linear int4, better quality (R1, R2, R3).
