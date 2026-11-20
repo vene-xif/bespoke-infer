@@ -227,6 +227,7 @@ name = "bespoke-hy4-cuda"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bespoke-cpu",
  "bespoke-sdk-weights",
  "cudarc",
  "half",
