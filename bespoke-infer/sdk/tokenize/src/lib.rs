@@ -43,6 +43,8 @@ pub struct ChatTemplate {
 /// the tokens of tool schemas compared to what the model saw in training.
 fn hf_tojson(value: minijinja::Value, kwargs: minijinja::value::Kwargs) -> std::result::Result<minijinja::Value, minijinja::Error> {
     let indent: Option<usize> = kwargs.get("indent")?;
+    // ensure_ascii (Hy4's template passes False): output is never ASCII-escaped here, so it is accepted and ignored
+    let _ensure_ascii: Option<bool> = kwargs.get("ensure_ascii")?;
     kwargs.assert_all_used()?;
     let v = serde_json::to_value(&value).map_err(|e| minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, e.to_string()))?;
     let s = match indent {
