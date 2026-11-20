@@ -141,7 +141,8 @@ parameters.
   scale: MXCode, Microsoft, arXiv 2611.00403). Same kernel shape as IQ3_XXS; compare at equal bytes (codebook
   overhead included) against fixed grids, with and without Hadamard. Variant (D-031): **additive small codebooks**
   (AQLM "2×8": two 256 × 8 codebooks per block, weights = A + B, 2 bpw, two lookups + add) vs a single d4 / K256
-  codebook at equal bits.
+  codebook at equal bits. Fitting (D-035, LNQ): alternate a closed-form least-squares codebook update (given
+  assignments) with cyclic coordinate descent on the assignments; CD beat GPTQ-style assignment at 2 bits.
 - **Higher classes** for sensitive tensors: 5-6-bit scalar and int8 (the allocator's top rungs).
 - Open: codebook values fixed per block type (portable) or per tensor (better fit, costs table loads); scale layout
   and size (IQ4_NL's 0.5 bpw of scales was part of its error — quant-study 07); block size (32 vs 256 with sub-scales).
@@ -163,6 +164,15 @@ parameters.
   grid (GPTQ is grid-agnostic) (R1). **For codebook grids (lattice or learned, d = 4 / 8) the vector form, BlockLDLQ
   (QuIP#, D-032): whole groups chosen at once, error fed back block by block via an LDL decomposition of the Hessian.**
   Plain column-wise GPTQ only for scalar grids.
+- **End-loss-guided Hessian (GuidedQuant, D-035 — ACCEPTED).** One backward pass of the BF16 model over the
+  calibration data records, per token, the squared gradient of the end loss w.r.t. each linear's output, averaged over
+  g groups of output channels. The Hessian becomes **Xᵀ·diag(s)·X** in place of XᵀX; GPTQ / BlockLDLQ run unchanged.
+  Start with g = 1 (one weight per token per linear: "how much the end loss cares about this layer at this token");
+  g > 1 helped only at 2 bits in the paper. Storage is tiny (scalars per token per linear), quantization cost equals
+  GPTQ's. Cost: the backward pass, streamed layer by layer like the input recording (forward stores the residual
+  stream at block boundaries, backward one layer at a time) — roughly doubles recording, R8-compatible. MoE: an
+  expert's linears only see its routed tokens' weights. To test: true-label gradients (paper; empirical Fisher) vs
+  gradients of log-prob of model-sampled tokens (the KL's Fisher, closer to our KL target).
 - Calibration data: our own corpus mix (code / prose / chat / tool calls), the same text classes the engines serve.
 - Rarely routed experts: Hessian damping, a per-layer pooled prior, and/or force-routing calibration tokens through
   every expert (open, R7).
@@ -220,10 +230,9 @@ Plan (all steps layer-local, R8):
    **Caution (DiscQuant, D-034):** purely local reconstruction losses lost clearly to end-to-end KL on the same
    rounder (Phi-3 W3.25 GSM8k: KL 64.9 %, per-linear L2 60.1 %, per-layer L2 54.1 %; a 50/50 KL + per-linear mix
    63.9 %). So stage B needs a global signal, not only local matching. Wanted: a global measure cheaper than full
-   KL (open question 9); the lead candidate is **Fisher-weighted output reconstruction** (BRECQ): one backward pass of
-   the BF16 model records, per token, the squared gradient of the sampled token's log-prob w.r.t. each block's output
-   (same size as the recorded inputs); local errors are then weighted by it, so the local loss approximates the
-   KL's second-order term without running the rest of the model.
+   KL (open question 9). **Adopted (D-035, GuidedQuant):** weight each expert's / linear's output error by the
+   recorded end-loss squared gradients from §4.3 (same recording pass), so per-expert distillation stays local and
+   parallel but sees the end loss. The block pass (step 7) uses the same weighting at the block output.
 8. **Router: frozen by default (D-026).** Measure routing agreement per layer (BF16 stream vs quantized stream). Only
    if upstream drift measurably flips routing may the router be re-fit, and then only to reproduce the BF16 block's
    outputs (distillation, never a task loss), with a penalty for straying from BF16 routing and an expert-load check
@@ -296,6 +305,7 @@ Status: **ACCEPTED**, **REJECTED**, **DEFERRED** (good evidence, blocked by a co
 | D-032 | 2026-11-20 | QuIP# (Tseng et al., arXiv 2402.04396): two-sided randomized Hadamard per linear, E8P lattice codebook (256-entry magnitude table + sign bits with parity), BlockLDLQ, residual E8P stages for 3-4 bits, fine-tuning | REVIEWED — known; BlockLDLQ adopted into D-005 | The ancestor of GGUF's IQ formats: its E8P symmetry trick is IQ2_XXS / IQ3_XXS's KSIGNS table, which we already run. Live two-sided rotations are superseded by D-029 (folded). Fine-tuning is covered by stage B (§4.3c). **BlockLDLQ** (GPTQ's error feedback generalized to vector codebooks, block by block via an LDL decomposition of the Hessian) is required whenever the grid is a codebook | QuIP# paper | — |
 | D-033 | 2026-11-20 | VQRound (arXiv 2602.02151, ETH Zurich): AdaRound's per-weight soft-rounding matrix (rectified sigmoid, annealed with 1 − \|2h − 1\|^β) reparameterized as a VQ codebook (k = 4,096, d = 8; ~0.07–0.4 % of AdaRound's trainable parameters), Hessian-aware initialization from GPTQ residuals, block-wise or end-to-end with KL loss on 128 samples | TO TEST — rounding candidate for stage B (§4.3c step 5) | Cuts stage B's trainable state / optimizer memory from layer-sized to a few MB per layer (fits in VRAM instead of streaming ~30 GB per Flash Next layer from RAM). Codebook beats low-rank reparameterization because it bounds the worst-case (L∞) per-weight error. Initialization from GPTQ is decisive, matching step 3. Results: ≈ GPTQ at W4; better at W3 (LLaMA2-7B wiki ppl 8.66 → 7.67, 0-shot 56.9 → 59.8); stable at W2 where GPTQ alone collapses; composes with QuaRot. Caveats: published for scalar up / down rounding only — codebook grids (D-003 / D-023) need an adaptation (e.g. soft choice among the nearest few codewords), open; the end-to-end variant fails R8, block-wise is fine | VQRound paper | Measured no gain over plain AdaRound / STE at equal steps, or the codebook adaptation fails |
 | D-034 | 2026-11-20 | DiscQuant (Chee et al., arXiv 2501.06417, MSR / Cornell / UW): rounding via discrepancy theory — per-weight x ∈ [0, 1] between down / up grid points, projected SGD on end-to-end KL + linear term c = 1 − 2y (pulls to the nearest vertex), RTN for the few left fractional; scalar grids only; whole model at once, two model copies | REVIEWED — rounder adds nothing over §4.3c candidates; loss ablation adopted as a design caution | Beats GPTQ on plain block-scaled grids at 3-3.5 bpw (Phi-3 W3.25 GSM8k 64 vs 54 %), but with Hadamard it roughly ties GPTQ (Llama-3.1-8B W3 GSM8k 25.4 vs 24.4) — we always rotate. End-to-end with two copies fails R8 (2-4 A100s for 8B). Kept: Table 6 — local L2 losses (per-linear, per-layer) lose to end-to-end KL, so stage B needs a global-loss component (§4.3c step 7, open question 9). Also: calibration data mix moves task scores noticeably (§5) | DiscQuant paper | — |
+| D-035 | 2026-11-20 | GuidedQuant (Kim et al., ICML 2025, arXiv 2505.07004, SNU / Google): layer-wise objective weighted by end-loss gradients w.r.t. layer outputs — a block-diagonal (per output channel) Fisher approximation, made tractable by averaging over g output groups; Hessian Xᵀ diag(s) X, drop-in for GPTQ / BlockLDLQ / QTIP. Also LNQ: per-channel non-uniform codebooks, closed-form codebook update + cyclic coordinate descent for assignments | **ACCEPTED** — stage A Hessian (§4.3) and stage B loss weighting (§4.3c); LNQ noted under D-023 | Cheap and grid-agnostic; largest gains at 2-3 bpw, our frontier: Llama-2-7B scalar W2 ppl 23.3 → 8.8, W3 5.89 → 5.55; Llama-3-70B W3 4.57 → 3.90; QTIP W2 6.82 → 6.11, W3 5.38 → 5.28; small at W4; survives later fine-tuning (PV-Tuning). g = 1 gets nearly all of it (Table 13). Gradient storage 5 GiB for 70B at g = 1. New cost: one BF16 backward pass, streamable per layer (R8). LNQ: CD beat GPTQ-style assignment at 2 bits (Table 14) — relevant to D-023's codebook fitting | GuidedQuant paper | No KL gain over plain Hessian on our models at 2-3 bpw |
 
 ## 7. Open questions
 
@@ -307,7 +317,7 @@ Status: **ACCEPTED**, **REJECTED**, **DEFERRED** (good evidence, blocked by a co
 6. Hessian memory and wall time on VENE for Flash Next / GLM-5.3-class models (R8).
 7. Where the BF16 Sage checkpoint comes from (download ~70 GB; ask before downloading).
 8. Router drift under quantization: how much routing changes per layer at our bit-widths, and whether a local router re-fit (to quantized-stream inputs, regularized toward BF16 routing) helps or merely shifts load (GEMQ saw re-fit routers favour high-bit experts).
-9. A global loss cheaper than end-to-end KL for stage B (D-034): Fisher-weighted block-output error (lead), KL through the frozen LM head from a layer's output via the remaining BF16 layers (expensive), or a final-hidden-state metric. Compare per-expert vs block vs Fisher-weighted vs KL in §5.
+9. A global loss cheaper than end-to-end KL for stage B (D-034): **lead answered by D-035 (GuidedQuant weighting)**; remaining: how close it gets to true KL — KL through the frozen LM head from a layer's output via the remaining BF16 layers (expensive), or a final-hidden-state metric. Compare per-expert vs block vs Fisher-weighted vs KL in §5.
 
 ## 8. References
 
