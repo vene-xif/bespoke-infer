@@ -2229,3 +2229,16 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
   (7) re-run the draft calibration once per-row verify cost drops.
 - Why: our measurements, not the audit's estimates (which ran ~5× high on #1), say the gap is decode at depth and
   half of it is per-row verify cost (CPU-tier wait, PCIe staging).
+
+## Quantization design session; Sage BF16 downloaded; Sage-first experiment plan · 2026-11-20
+- Did: reviewed ~25 papers with the owner one at a time; every verdict is in `docs/QUANT-DESIGN.md` §6 (D-014..D-044).
+  Design v0 now: Hadamard folding (D-029), GuidedQuant-weighted GPTQ / BlockLDLQ with real Fisher and clipping (D-035,
+  D-037), router-weighted rare-expert coverage (D-042), stage B per-expert distillation with REAL-Q's block Fisher F
+  loss (D-024, D-037); one streamed BF16 backward pass feeds all statistics; R8 budget ≤ ~6 GPU-hours for Flash Next.
+  Started `docs/KV-QUANT-DESIGN.md` (KV quant log, K-001..K-017; out of scope for now).
+- Downloaded `InternScience/Sage-A1.5` BF16 (71.9 GB) → VENE `/mnt/barbara/bespoke/models/Sage-A1.5-bf16` (owner's OK).
+- Wrote `docs/quant-study/10-sage-experiment-plan.md`: zero-context, step-by-step plan to verify / falsify each design
+  decision on Sage (infrastructure E0, grids E1, stage A E2, stage B E3, allocation E4, end to end E5), with keep / kill
+  rules, costs and a Flash Next extrapolation method.
+- Next: E0.1 (venv + quantkit skeleton) → E0.2 layer-streamed harness, validated against HF.
+- State: nothing running on VENE.
