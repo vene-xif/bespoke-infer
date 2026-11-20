@@ -128,6 +128,11 @@ parameters.
   shuffle (`prmt` CUDA, `v_perm` AMD, `vpshufb` AVX2). Same unpack cost as linear int4, better quality (R1, R2, R3).
 - **2-3-bit class: small lattice codebooks** (IQ3_XXS / IQ2_S-like, 256-1024 entries of 4-8 values, sign bits
   separate), unpacked from a shared-memory / L1 table on GPUs and gathers or `vpshufb` pairs on AVX2 (R2, R3).
+- **To test (D-023): learned per-block codebooks** for the 2-3-bit class, as an alternative to fixed lattice grids:
+  d = 4, K = 256, signs folded into the entries, one codebook per block of 16-65k weights learned by Hessian-weighted
+  k-means (provenance: GPTVQ, Van Baalen et al., Qualcomm AI Research, arXiv 2402.15319; evidence at 235-753B MoE
+  scale: MXCode, Microsoft, arXiv 2611.00403). Same kernel shape as IQ3_XXS; compare at equal bytes (codebook
+  overhead included) against fixed grids, with and without Hadamard.
 - **Higher classes** for sensitive tensors: 5-6-bit scalar and int8 (the allocator's top rungs).
 - Open: codebook values fixed per block type (portable) or per tensor (better fit, costs table loads); scale layout
   and size (IQ4_NL's 0.5 bpw of scales was part of its error — quant-study 07); block size (32 vs 256 with sub-scales).
@@ -221,11 +226,13 @@ Status: **ACCEPTED**, **REJECTED**, **DEFERRED** (good evidence, blocked by a co
 | D-019 | 2026-11-20 | Norm-preserving block scales inside the GPTQ loop ("Spherical GPTQ", from LLVQ arXiv 2603.11021 §3.3, App. B / I): quantize a block, rescale it to the original block norm (or the least-squares scale), then form the GPTQ error from the rescaled block | OPEN (to test, §4.3) | Quantizer-only, zero run-time cost; removes "radial drift" so the residual error is angular, which GPTQ feedback corrects well. Evidence is for 24-dim codes: scalar codes without rotation still collapse there (GPTQ 2-bit, no rotation: wiki ppl 3,411), so it is not expected to replace Hadamard (D-006) | LLVQ Table 5 / 9 (Llama-2 7B, 2 bpw) | — |
 | D-020 | 2026-11-20 | HADVQ (arXiv 2611.22721): Hadamard, 8-dim blocks split into direction (E8-shell codebook topped up with data-derived directions, 2^16-2^24 entries) and length (2-bit Lloyd-Max), no GPTQ, top 1 % sensitive input channels in FP16 | REJECTED (as format) | Fails R2 / R3: the codebook is partly data-derived so it must be stored (2^16 x 8 = 1 MB ... 2^24 x 8 = 256 MB), one random gather per 8 weights on GPU and CPU; the authors' implementation is 2-5x slower than FP16 (Qwen3-8B 3.6 vs 16.7 tok/s, A100) | Paper read in full 2026-11-20: competitive without fine-tuning at 2.4-3.4 bpw (Llama-2/3, Qwen3) | A stored-codebook decode within R2 / R3 targets |
 | D-021 | 2026-11-20 | Keep the ~1 % most sensitive input channels of each tensor in high precision (from HADVQ §3.2; score s_j = H_jj · ‖W[:, j]‖², H = calibration input second moment), optionally losslessly packed (our entropy-coded pages) | OPEN (to test) | HADVQ ablation at ~2.4 bpw: Qwen3-0.6B wiki ppl 107.7 → 49.4, Qwen3-8B 14.2 → 12.1, random 1 % channels much worse; selection stable across calibration sets (79-92 % overlap). Cost 0.16 bpw at FP16 | HADVQ Table 3, Fig. 4 | — |
+| D-022 | 2026-11-20 | MXCode (arXiv 2611.00403, Microsoft): VQ codebooks made FP4-tensor-core native (PostScale / PreScale / PreScale+) | REJECTED (paper; its FP4 angle needs FP4 tensor cores, which neither card has) | Its novelty is FP4 compatibility; the underlying technique is GPTVQ's, kept as D-023 | Paper read in full 2026-11-20 | Hardware with FP4 tensor cores |
+| D-023 | 2026-11-20 | Learned per-block VQ codebooks, d = 4, K = 256, signs folded into the entries, Hessian-weighted k-means (GPTVQ lineage: Van Baalen et al., Qualcomm, arXiv 2402.15319; large-scale evidence: MXCode) | OPEN (to test, candidate for the 2-3-bit class) | Same decode shape as our IQ3_XXS kernels (8-bit index → 4 values from a 256-entry table: shared memory on GPU, L1 gather on CPU), but the table is learned per block of 16-65k weights instead of one fixed global grid, and needs no separate sign bits: ~2.06-2.5 bpw. Layer-local calibration (R8 OK) | MXCode Table 2: Qwen3-235B, DeepSeek-R1-671B, GLM-5.2-753B within ~0.2-2.6 points (10-benchmark average) of native FP4 at 4.25-4.5 bpw | — |
 
 ## 7. Open questions
 
 1. Block size and scale layout (32 vs 256 with sub-scales; scale precision) — the biggest single knob after the grid.
-2. Codebooks fixed per type vs per tensor.
+2. Codebooks fixed per type vs per tensor / per block (D-023 tests learned per-block codebooks).
 3. Rotation granularity (block-diagonal 128/256 vs full) and its cost in each decoder.
 4. Calibration for rarely routed experts (damping, pooled priors, forced routing).
 5. Activation format on the CPU tier (int8 per block, as VENE's tier does) and its error interaction with the grid.
