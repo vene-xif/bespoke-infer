@@ -3,7 +3,7 @@
 > Live state of Bespoke development (DESIGN §9a). Current state only; history lives in git, `docs/WORKLOG.md` and the
 > module LOG.md files. Rewritten 2026-11-16 with the new workplan.
 
-**Updated:** 2026-11-18. Plan: `docs/WORKPLAN.md` (VENE engine only; old plan in `docs/archive/`).
+**Updated:** 2026-11-20. Plan: `docs/WORKPLAN.md` (VENE engine only; old plan in `docs/archive/`).
 
 ## Now
 
@@ -11,20 +11,23 @@ Model fixed: unsloth UD-IQ3_XXS GGUF in the VENE core, bundle `configs/shell-ven
 CPU expert tier, MTP, lossless n-gram table on disk + 455 MiB Huffman hot set). Goal: parity with Strata on the same
 quant, then +10 %, on decode, prefill, and both at depth.
 
-2026-11-18 (cuda L-199..L-202): prefill kernels −1.4 s at pf32k since L-196 (HC GEMM tiles / split, GDN norm fused
-into the scan, per-layer f16 weights, int8 attention codes by byte permute, narrow / under-filled hg7 launches on
-128-wide tiles). A failed startup warm-up (OOM from the new weight copies) had voided one gate; fixed. Decode: at equal
-window width our windows now cost what Strata's do; the remaining decode difference is tokens per window (text +
-draft length). Next: pf32k (HC down GEMM vs cuBLAS, GDN prep, conversions), then decode tokens/window.
+2026-11-20 (cuda L-234..L-240): completed the neon optimization queue (#1 cold-256k prefill OOM fix, #2 CPU-tier
+overhaul, #3 `qsa_select3` 2-pass bitonic + fp16 `block_keys` storage `BESPOKE_QSA_F16=1`, #4 `gdn_rows` 13→3 barrier
+cut [deferred GDN `S` commit rejected: 32 vs 1,152 CTAs + spills], #5 Graph Hygiene [wired `.mlp.gate_sg.weight` +
+dropped 48 duplicate tensors → +62 base resident experts, shared `gq_quant`, fused MTP HC + skipped dead MTP indexer],
+#6 `gq_moe_guq` MLP fix). Prefill is +11..+39 % ahead of Strata at all depths (256k +20.9 %, zero OOMs); sampled
+decode at 256k is ahead of Strata (+0.5 %, 11.67 vs 11.73 ms/t, down −5.9 % from g14's 12.40 ms/t). The remaining
+32k/128k sampled decode gap (−5.1 % / −8.5 %) comes from wider sampled draft windows (1.9–2.1 d/r vs Strata's 1.2–1.6
+d/r); re-calibrating the draft cutoff / max K on the new verify curve is the next lever.
 
-## Numbers (gate g11, depth.sh h2h interleaved, seeds 11 / 22 × 2, 2026-11-18)
+## Numbers (gate g15, depth.sh h2h interleaved, seeds 11 / 22, 2026-11-20, LOG L-240)
 
-| | Strata | Bespoke |
-|---|---|---|
-| prefill 8k / 32k | 2,012 / 2,561 tok/s | 2,327 / 2,529 (+16 / −1.3 %) |
-| prefill 128k / 256k | 2,437 / 2,249 tok/s | 2,456 / 2,164 (+0.8 / −3.8 %; 256k OOM in 2 of 6 runs) |
-| sampled decode 8k / 32k | 10.96 / 10.75 ms/token | 10.98 / 11.43 (0 / +6 %) |
-| sampled decode 128k / 256k | 11.34 / 12.01 ms/token | 12.48 / 12.62 (+10 / +5 %) |
+| | Strata (g15) | Bespoke (g15) | Bespoke (g14, 2026-11-19) |
+|---|---|---|---|
+| prefill 8k / 32k | 1,904 / 2,596 tok/s | **2,645 / 3,052 (+38.9 / +17.6 %)** | 2,675 / 2,973 |
+| prefill 128k / 256k | 2,543 / 2,344 tok/s | **2,829 / 2,834 (+11.2 / +20.9 %)** | 2,797 / 2,607 |
+| sampled decode 8k / 32k | 10.08 / 10.20 ms/token | **10.24 / 10.74 (−1.6 / −5.1 %)** | 10.50 / 10.77 |
+| sampled decode 128k / 256k | 11.62 / 11.73 ms/token | **12.70 / 11.67 (−8.5 / +0.5 %)** | 12.74 / 12.40 |
 
 
 
