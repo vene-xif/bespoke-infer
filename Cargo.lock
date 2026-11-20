@@ -223,6 +223,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "bespoke-hy4-cuda"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bespoke-sdk-weights",
+ "cudarc",
+ "half",
+ "libc",
+ "rayon",
+]
+
+[[package]]
 name = "bespoke-ling-cpu"
 version = "0.1.0"
 dependencies = [
@@ -2289,6 +2301,19 @@ dependencies = [
  "bespoke-sdk-serve",
  "clap",
  "half",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "vene-hy4-cuda"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bespoke-hy4-cuda",
+ "bespoke-sdk-serve",
+ "bespoke-sdk-tokenize",
+ "clap",
  "serde_json",
  "tokio",
 ]

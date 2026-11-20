@@ -1,0 +1,1024 @@
+// Hy4-Flash kernels (sm_86). The Flash Next core's gguf.cu is included unchanged for the GGUF codebooks, the int8
+// activation quantizer (gq_quant), the int8 GEMVs (gq_gemv_*) and the expert down kernels (gq_moe_dn_*); this file adds
+// what Hy4 needs on top: identity hyper-connections, MLA attention over a q8 latent cache with sinks, the compressed
+// indexer (pooling, scores, top-k selection), the sigmoid router, LatentMoE expert gate/up with the SwiGLU clamp, Engram
+// and the per-head GEMVs. Math follows the GGUF's reference graph (hy_v4_flash) as Maya's maya-hy4 implements it
+// (docs/plans/hy4-core.md §1.2); every activation is f32 [rows][width] unless noted.
+#include "gguf.cu"
+
+#define HY_INF __int_as_float(0x7f800000)
+
+__device__ __forceinline__ float hy_warp_sum(float v)
+{
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
+__device__ __forceinline__ float hy_warp_max(float v)
+{
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    return v;
+}
+// a block's sum (blockDim.x a multiple of 32, at most 1024); every thread gets it
+__device__ float hy_block_sum(float v)
+{
+    __shared__ float sh[32];
+    __syncthreads();
+    v = hy_warp_sum(v);
+    const int w = threadIdx.x >> 5, l = threadIdx.x & 31, nw = blockDim.x >> 5;
+    if (l == 0) sh[w] = v;
+    __syncthreads();
+    float r = l < nw ? sh[l] : 0.0f;
+    return hy_warp_sum(r);
+}
+__device__ __forceinline__ float hy_sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
+
+// ------------------------------------------------------------------------------------------------ embedding
+// x[t][s][E] = dequant(table row ids[t]) for every stream s < hc (Q8_0 rows: 34 bytes per 32 values)
+extern "C" __global__ void hy_embed_q8(const unsigned char* __restrict__ table, long row_bytes, const int* __restrict__ ids, int E,
+                                       int hc, float* __restrict__ x)
+{
+    const int t = blockIdx.y;
+    const unsigned char* row = table + (size_t) ids[t] * row_bytes;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < E; i += gridDim.x * blockDim.x)
+    {
+        const unsigned char* b = row + (size_t) (i / 32) * 34;
+        const float v = gh(b) * (float) (signed char) b[2 + (i & 31)];
+        for (int s = 0; s < hc; ++s) x[((size_t) t * hc + s) * E + i] = v;
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ norms
+extern "C" __global__ void hy_rmsnorm(const float* __restrict__ x, long ldx, int n, const float* __restrict__ w, float eps,
+                                      float* __restrict__ y, long ldy)
+{
+    const float* xr = x + (size_t) blockIdx.x * ldx;
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) ss += xr[i] * xr[i];
+    ss = hy_block_sum(ss);
+    const float r = 1.0f / sqrtf(ss / (float) n + eps);
+    float* yr = y + (size_t) blockIdx.x * ldy;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) yr[i] = xr[i] * r * (w ? w[i] : 1.0f);
+}
+
+// ------------------------------------------------------------------------------------------------ hyper-connections
+// iHC (Hy4: no comb term). x [T][hc][E]. mixes = fn [nm][hc E] . rmsnorm(x flat, no weight); pre = sigmoid(mix[0:hc]
+// scale[0] + base[0:hc]) + hc_eps; post = sigmoid(mix[hc:2hc] scale[1] + base[hc:]) mag + hc_eps; cur = sum_s pre[s]
+// x[s] (then optionally rmsnorm with nw). The head variant: nm = hc, no post.
+#define HY_HC_BLOCKS 24
+#define HY_HC_M 16
+extern "C" __global__ void __launch_bounds__(256) hy_hc_part(const float* __restrict__ x, int HE, int nm, const float* __restrict__ fn,
+                                                             float* __restrict__ part)
+{
+    __shared__ float sh[8][HY_HC_M + 1];
+    const int t = blockIdx.y, b = blockIdx.x;
+    const int per = (HE + HY_HC_BLOCKS - 1) / HY_HC_BLOCKS, i0 = b * per, i1 = min(HE, i0 + per);
+    const float* xt = x + (size_t) t * HE;
+    float acc[HY_HC_M + 1];
+#pragma unroll
+    for (int j = 0; j <= HY_HC_M; ++j) acc[j] = 0.0f;
+    for (int i = i0 + (int) threadIdx.x; i < i1; i += blockDim.x)
+    {
+        const float v = xt[i];
+        acc[HY_HC_M] = fmaf(v, v, acc[HY_HC_M]);
+#pragma unroll
+        for (int j = 0; j < HY_HC_M; ++j)
+            if (j < nm) acc[j] = fmaf(fn[(size_t) j * HE + i], v, acc[j]);
+    }
+    const int w = threadIdx.x >> 5, l = threadIdx.x & 31;
+#pragma unroll
+    for (int j = 0; j <= HY_HC_M; ++j)
+    {
+        const float v = hy_warp_sum(acc[j]);
+        if (l == 0) sh[w][j] = v;
+    }
+    __syncthreads();
+    if ((int) threadIdx.x <= HY_HC_M)
+    {
+        float v = 0.0f;
+        for (int q = 0; q < (int) (blockDim.x >> 5); ++q) v += sh[q][threadIdx.x];
+        part[((size_t) t * HY_HC_BLOCKS + b) * (HY_HC_M + 1) + threadIdx.x] = v;
+    }
+}
+// a block (512 threads) a token; E <= 512 * 8
+extern "C" __global__ void __launch_bounds__(512) hy_hc_fin(const float* __restrict__ x, int hc, int E, int head,
+                                                            const float* __restrict__ part, const float* __restrict__ scale,
+                                                            const float* __restrict__ base, float eps, float hc_eps, float mag,
+                                                            float* __restrict__ cur, float* __restrict__ post,
+                                                            const float* __restrict__ nw, float neps)
+{
+    __shared__ float s_mix[HY_HC_M + 1], s_pre[8];
+    const int t = blockIdx.x, nm = head ? hc : 2 * hc, HE = hc * E;
+    if ((int) threadIdx.x <= HY_HC_M)
+    {
+        float v = 0.0f;
+        for (int b = 0; b < HY_HC_BLOCKS; ++b) v += part[((size_t) t * HY_HC_BLOCKS + b) * (HY_HC_M + 1) + threadIdx.x];
+        s_mix[threadIdx.x] = v;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0)
+    {
+        const float r = 1.0f / sqrtf(s_mix[HY_HC_M] / (float) HE + eps);
+        for (int j = 0; j < nm; ++j) s_mix[j] *= r;
+        for (int j = 0; j < hc; ++j) s_pre[j] = hy_sigmoid(s_mix[j] * scale[0] + base[j]) + hc_eps;
+        if (!head)
+            for (int j = 0; j < hc; ++j) post[(size_t) t * hc + j] = hy_sigmoid(s_mix[hc + j] * scale[1] + base[hc + j]) * mag + hc_eps;
+    }
+    __syncthreads();
+    const float* xt = x + (size_t) t * HE;
+    float vals[8], ss = 0.0f;
+#pragma unroll
+    for (int q = 0; q < 8; ++q)
+    {
+        const int d = threadIdx.x + q * blockDim.x;
+        float v = 0.0f;
+        if (d < E)
+            for (int j = 0; j < 8; ++j)
+                if (j < hc) v = fmaf(s_pre[j], xt[(size_t) j * E + d], v);
+        vals[q] = v;
+        ss += v * v;
+    }
+    float r = 1.0f;
+    if (nw)
+    {
+        ss = hy_block_sum(ss);
+        r = 1.0f / sqrtf(ss / (float) E + neps);
+    }
+#pragma unroll
+    for (int q = 0; q < 8; ++q)
+    {
+        const int d = threadIdx.x + q * blockDim.x;
+        if (d < E) cur[(size_t) t * E + d] = nw ? vals[q] * r * nw[d] : vals[q];
+    }
+}
+// grid (12, T): x[t][s] += rmsnorm(y[t]) w post[t][s]
+#define HY_POST_BLOCKS 12
+extern "C" __global__ void __launch_bounds__(256) hy_hc_post_norm(float* __restrict__ x, int hc, int E, const float* __restrict__ y,
+                                                                  const float* __restrict__ post, const float* __restrict__ w, float eps)
+{
+    const int t = blockIdx.y, b = blockIdx.x;
+    const float* yt = y + (size_t) t * E;
+    float ss = 0.0f;
+    for (int d = threadIdx.x * 4; d < E; d += blockDim.x * 4)
+    {
+        const float4 v = *(const float4*) (yt + d);
+        ss += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    }
+    ss = hy_block_sum(ss);
+    const float r = 1.0f / sqrtf(ss / (float) E + eps);
+    const int per = (E + HY_POST_BLOCKS - 1) / HY_POST_BLOCKS, d0 = b * per, d1 = min(E, d0 + per);
+    float* xt = x + (size_t) t * hc * E;
+    float pw[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) pw[j] = j < hc ? post[(size_t) t * hc + j] : 0.0f;
+    for (int d = d0 + (int) threadIdx.x; d < d1; d += blockDim.x)
+    {
+        const float v = yt[d] * r * w[d];
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+            if (j < hc) xt[(size_t) j * E + d] += v * pw[j];
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ RoPE (NORM)
+__device__ __forceinline__ void hy_rope_pair(float& a, float& b, float pos, int i, int n_rot, float base)
+{
+    const float theta_scale = powf(base, -2.0f / (float) n_rot);
+    const float theta = pos * powf(theta_scale, (float) i);
+    float s, c;
+    sincosf(theta, &s, &c);
+    const float x0 = a, x1 = b;
+    a = x0 * c - x1 * s;
+    b = x0 * s + x1 * c;
+}
+// in place over dims [off, off + n_rot) of every head: x[t][h] at t ldt + h ld
+extern "C" __global__ void hy_rope(float* __restrict__ x, int nh, long ld, long ldt, int off, int n_rot, const int* __restrict__ pos,
+                                   float base)
+{
+    const int t = blockIdx.y, half = n_rot / 2;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= nh * half) return;
+    const int h = i / half, p = i % half;
+    float* v = x + (size_t) t * ldt + (size_t) h * ld + off + 2 * p;
+    hy_rope_pair(v[0], v[1], (float) pos[t], p, n_rot, base);
+}
+
+// ------------------------------------------------------------------------------------------------ latent cache (q8)
+// Row layout (672 B for 512 + 64): int8 latent [kv_lora], F16 scales [kv_lora / 32], F16 rotated part [n_rot], pad.
+// The latent is rmsnormed with w; the rotated part roped at the position. Row of position p: p % ring (ring 0: p).
+extern "C" __global__ void hy_kv_store_q8(const float* __restrict__ kv, int kv_lora, int n_rot, const float* __restrict__ w, float eps,
+                                          const int* __restrict__ pos, float base, unsigned char* __restrict__ cache, int ring, int rb)
+{
+    __shared__ float v[1024];
+    const int t = blockIdx.x, row = kv_lora + n_rot;
+    const float* x = kv + (size_t) t * row;
+    const int p = pos[t];
+    unsigned char* dst = cache + (size_t) (ring > 0 ? p % ring : p) * rb;
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < kv_lora; i += blockDim.x) ss += x[i] * x[i];
+    ss = hy_block_sum(ss);
+    const float r = 1.0f / sqrtf(ss / (float) kv_lora + eps);
+    for (int i = threadIdx.x; i < kv_lora; i += blockDim.x) v[i] = x[i] * r * w[i];
+    for (int i = threadIdx.x; i < n_rot / 2; i += blockDim.x)
+    {
+        float a = x[kv_lora + 2 * i], b = x[kv_lora + 2 * i + 1];
+        hy_rope_pair(a, b, (float) p, i, n_rot, base);
+        v[kv_lora + 2 * i] = a;
+        v[kv_lora + 2 * i + 1] = b;
+    }
+    __syncthreads();
+    const int wp = threadIdx.x >> 5, lane = threadIdx.x & 31, nw = blockDim.x >> 5;
+    __half* sc = (__half*) (dst + kv_lora);
+    __half* rp = sc + kv_lora / 32;
+    for (int i = threadIdx.x; i < n_rot; i += blockDim.x) rp[i] = __float2half_rn(v[kv_lora + i]);
+    for (int b = wp; b < kv_lora / 32; b += nw)
+    {
+        const float x0 = v[32 * b + lane];
+        const float am = hy_warp_max(fabsf(x0));
+        const __half dh = __float2half_rn(am / 127.0f);
+        const float d = __half2float(dh);
+        const int q = d > 0.0f ? max(-127, min(127, __float2int_rn(x0 / d))) : 0;
+        dst[32 * b + lane] = (unsigned char) (signed char) q;
+        if (lane == 0) sc[b] = dh;
+    }
+    for (int i = kv_lora + kv_lora / 16 + 2 * n_rot + threadIdx.x; i < rb; i += blockDim.x) dst[i] = 0;
+}
+
+// ------------------------------------------------------------------------------------------------ MLA attention
+// q [T][H][576] (absorbed q_nope 512, rotated q_pe 64), keys of token t: keys[t][0..nk[t]) (keys != 0, ldk apart) or the
+// range [lo[t], lo[t] + nk[t]). Latent rows q8 (above). Partial (m, l, acc[512]) per (t, head, chunk) into ws; then
+// hy_attn_combine merges the chunks with the head's sink. grid (chunks, ceil(H/8), T), 256 threads: a warp a head.
+#define HY_TILE 32
+#define HY_ROWW 288
+extern "C" __global__ void __launch_bounds__(256) hy_attn(const float* __restrict__ q, int H, const unsigned char* __restrict__ cache, int ring,
+                                                          const int* __restrict__ keys, int ldk, const int* __restrict__ lo,
+                                                          const int* __restrict__ nk, float scale, int nchunk, int kc,
+                                                          float* __restrict__ ws, int rb)
+{
+    __shared__ __half2 tile[HY_TILE][HY_ROWW];
+    __shared__ int rows[HY_TILE];
+    const int c = blockIdx.x, t = blockIdx.z, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int h = blockIdx.y * 8 + w;
+    const int n = nk[t], k0 = c * kc, k1 = min(n, k0 + kc);
+    float qr[18];
+    if (h < H)
+    {
+        const float* qh = q + ((size_t) t * H + h) * (2 * HY_ROWW);
+#pragma unroll
+        for (int i = 0; i < 9; ++i)
+        {
+            qr[2 * i] = qh[2 * (lane + 32 * i)];
+            qr[2 * i + 1] = qh[2 * (lane + 32 * i) + 1];
+        }
+    }
+    float m = -HY_INF, l = 0.0f, acc[16];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) acc[i] = 0.0f;
+    for (int kt = k0; kt < k1; kt += HY_TILE)
+    {
+        const int nt = min(HY_TILE, k1 - kt);
+        __syncthreads();
+        if ((int) threadIdx.x < nt)
+        {
+            const int p = keys ? keys[(size_t) t * ldk + kt + threadIdx.x] : lo[t] + kt + (int) threadIdx.x;
+            rows[threadIdx.x] = ring > 0 ? p % ring : p;
+        }
+        __syncthreads();
+        for (int i = threadIdx.x; i < nt * HY_ROWW; i += blockDim.x)
+        {
+            const int r = i / HY_ROWW, col = i % HY_ROWW;
+            const unsigned char* rp = cache + (size_t) rows[r] * rb;
+            if (col < 256)
+            {
+                const char2 qv = *(const char2*) (rp + 2 * col);
+                const float d = __half2float(*(const __half*) (rp + 512 + 2 * (col >> 4)));
+                tile[r][col] = __floats2half2_rn(d * (float) qv.x, d * (float) qv.y);
+            }
+            else
+                tile[r][col] = *(const __half2*) (rp + 544 + 4 * (col - 256));
+        }
+        __syncthreads();
+        if (h >= H) continue;
+        for (int j = 0; j < nt; ++j)
+        {
+            float s = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 9; ++i)
+            {
+                const float2 kv = __half22float2(tile[j][lane + 32 * i]);
+                s = fmaf(qr[2 * i], kv.x, fmaf(qr[2 * i + 1], kv.y, s));
+            }
+            s = hy_warp_sum(s) * scale;
+            const float mn = fmaxf(m, s);
+            const float corr = expf(m - mn), pj = expf(s - mn);
+            l = l * corr + pj;
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+            {
+                const float2 v = __half22float2(tile[j][lane + 32 * i]);
+                acc[2 * i] = fmaf(pj, v.x, acc[2 * i] * corr);
+                acc[2 * i + 1] = fmaf(pj, v.y, acc[2 * i + 1] * corr);
+            }
+            m = mn;
+        }
+    }
+    if (h >= H) return;
+    float* o = ws + (((size_t) t * H + h) * nchunk + c) * (512 + 2);
+    if (lane == 0)
+    {
+        o[0] = m;
+        o[1] = l;
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+    {
+        o[2 + 2 * (lane + 32 * i)] = acc[2 * i];
+        o[2 + 2 * (lane + 32 * i) + 1] = acc[2 * i + 1];
+    }
+}
+// a block (512 threads, a value dim each) a (head, t): the chunks merged with the sink
+extern "C" __global__ void hy_attn_combine(int H, int nchunk, int kc, const int* __restrict__ nk, const float* __restrict__ sinks,
+                                           const float* __restrict__ ws, float* __restrict__ out)
+{
+    const int t = blockIdx.y, h = blockIdx.x, d = threadIdx.x;
+    const int used = (nk[t] + kc - 1) / kc;
+    const float* base = ws + ((size_t) t * H + h) * nchunk * (512 + 2);
+    float M = sinks[h];
+    for (int c = 0; c < used; ++c) M = fmaxf(M, base[(size_t) c * 514]);
+    float den = expf(sinks[h] - M), num = 0.0f;
+    for (int c = 0; c < used; ++c)
+    {
+        const float* o = base + (size_t) c * 514;
+        if (o[0] == -HY_INF) continue;
+        const float f = expf(o[0] - M);
+        den += o[1] * f;
+        num += o[2 + d] * f;
+    }
+    out[((size_t) t * H + h) * 512 + d] = den > 0.0f ? num / den : 0.0f;
+}
+
+// ------------------------------------------------------------------------------------------------ elementwise
+extern "C" __global__ void hy_sigmoid_mul(float* __restrict__ x, const float* __restrict__ g, long n)
+{
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < (size_t) n) x[i] *= hy_sigmoid(g[i]);
+}
+// h[r][c] = silu(g[r][c]) u[r][c], g / u rows ldg apart, h rows ldh apart
+extern "C" __global__ void hy_swiglu(const float* __restrict__ g, const float* __restrict__ u, long ldg, int n, float* __restrict__ h,
+                                     long ldh, long total)
+{
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size_t) total) return;
+    const size_t r = i / n, c = i % n;
+    const float gv = g[r * ldg + c];
+    h[r * ldh + c] = gv / (1.0f + expf(-gv)) * u[r * ldg + c];
+}
+extern "C" __global__ void hy_add(float* __restrict__ y, const float* __restrict__ x, long n)
+{
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < (size_t) n) y[i] += x[i];
+}
+// dst[r * ldd + c] = src[r * lds + c], c < n
+extern "C" __global__ void hy_copy_cols(const float* __restrict__ src, long lds, float* __restrict__ dst, long ldd, int n, long total)
+{
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size_t) total) return;
+    const size_t r = i / n, c = i % n;
+    dst[r * ldd + c] = src[r * lds + c];
+}
+// ring[pos[t] % R] = src[t] as F16 (rows of n)
+extern "C" __global__ void hy_store_rows_h(const float* __restrict__ src, int n, __half* __restrict__ ring, int R, const int* __restrict__ pos)
+{
+    const int t = blockIdx.y;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
+        ring[(size_t) (pos[t] % R) * n + i] = __float2half_rn(src[(size_t) t * n + i]);
+}
+
+// ------------------------------------------------------------------------------------------------ F32 / BF16 GEMV
+// y[c * ldy + r] = alpha sum_i W[r][i] x[c * ldx + i] for c < ncol, r < n. A warp a row, 16-byte loads, the same sum
+// order for any column count (k % 128 == 0, aligned).
+template <typename W, int NC>
+__device__ __forceinline__ void hy_gemv4_body(const W* __restrict__ w, long ld, int k, int n, const float* __restrict__ x, long ldx,
+                                              int ncol, float* __restrict__ y, long ldy, float alpha)
+{
+    const int row = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    const int c0 = blockIdx.y * NC;
+    if (row >= n) return;
+    const W* wr = w + (size_t) row * ld;
+    float acc[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
+    for (int i = lane * 4; i < k; i += 128)
+    {
+        float4 wv;
+        if constexpr (sizeof(W) == 2)
+        {
+            const uint2 p = *(const uint2*) (wr + i);
+            wv.x = __uint_as_float(p.x << 16);
+            wv.y = __uint_as_float(p.x & 0xffff0000u);
+            wv.z = __uint_as_float(p.y << 16);
+            wv.w = __uint_as_float(p.y & 0xffff0000u);
+        }
+        else
+            wv = *(const float4*) (wr + i);
+#pragma unroll
+        for (int c = 0; c < NC; ++c)
+            if (c0 + c < ncol)
+            {
+                const float4 xv = *(const float4*) (x + (size_t) (c0 + c) * ldx + i);
+                acc[c] = fmaf(wv.w, xv.w, fmaf(wv.z, xv.z, fmaf(wv.y, xv.y, fmaf(wv.x, xv.x, acc[c]))));
+            }
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c)
+    {
+        const float v = hy_warp_sum(acc[c]);
+        if (lane == 0 && c0 + c < ncol) y[(size_t) (c0 + c) * ldy + row] = alpha * v;
+    }
+}
+extern "C" __global__ void __launch_bounds__(256) hy_gemv_f32(const float* __restrict__ w, long ld, int k, int n, const float* __restrict__ x,
+                                                              long ldx, int ncol, float* __restrict__ y, long ldy, float alpha)
+{
+    hy_gemv4_body<float, 8>(w, ld, k, n, x, ldx, ncol, y, ldy, alpha);
+}
+extern "C" __global__ void __launch_bounds__(256) hy_gemv_bf16(const unsigned short* __restrict__ w, long ld, int k, int n,
+                                                               const float* __restrict__ x, long ldx, int ncol, float* __restrict__ y,
+                                                               long ldy, float alpha)
+{
+    hy_gemv4_body<unsigned short, 8>(w, ld, k, n, x, ldx, ncol, y, ldy, alpha);
+}
+// rows of few outputs (n < 128 or k not a multiple of 128): a block per (row, column)
+extern "C" __global__ void __launch_bounds__(256) hy_gemv_rows_f32(const float* __restrict__ w, long ld, int k, const float* __restrict__ x,
+                                                                   long ldx, float* __restrict__ y, long ldy, float alpha)
+{
+    const int row = blockIdx.x, c = blockIdx.y;
+    const float* wr = w + (size_t) row * ld;
+    const float* xc = x + (size_t) c * ldx;
+    float acc = 0.0f;
+    for (int i = threadIdx.x; i < k; i += blockDim.x) acc = fmaf(wr[i], xc[i], acc);
+    acc = hy_block_sum(acc);
+    if (threadIdx.x == 0) y[(size_t) c * ldy + row] = alpha * acc;
+}
+
+// ------------------------------------------------------------------------------------------------ int8 activations
+// gq_quant's arithmetic for rows with a stride and per-head slices: x row r = (h, t) at t ldt + h ldh, k values ->
+// xq [r][k / 4] (int8 x4), xd [r][k / 32]; r = h T + t. One warp per 32-value block.
+extern "C" __global__ void hy_quant_heads(const float* __restrict__ x, long ldt, long ldh, int T, int H, int k, int* __restrict__ xq,
+                                          float* __restrict__ xd)
+{
+    const int nb = k / 32;
+    const int blk = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (blk >= nb * T * H) return;
+    const int r = blk / nb, b = blk % nb, h = r / T, t = r % T;
+    const float v = x[(size_t) t * ldt + (size_t) h * ldh + (size_t) b * 32 + lane];
+    const float a = hy_warp_max(fabsf(v));
+    const float d = a / 127.f;
+    const int q = d > 0.f ? __float2int_rn(v / d) : 0;
+    const unsigned bq = (unsigned) (q & 0xff);
+    unsigned wv = bq << (8 * (lane & 3));
+    wv |= __shfl_xor_sync(0xffffffff, wv, 1);
+    wv |= __shfl_xor_sync(0xffffffff, wv, 2);
+    if ((lane & 3) == 0) xq[(size_t) r * (k / 4) + b * 8 + lane / 4] = (int) wv;
+    if (lane == 0) xd[(size_t) r * nb + b] = d;
+}
+// Per-head GEMV of a 3D Q8_0 weight [H][N rows][K]: y[t * ldyt + h * ldyh + n] = W[h][n] . x[h T + t] (int8 rows from
+// hy_quant_heads). grid (ceil(N / 32), H), 256 threads: 8 lanes a row; T <= 8.
+extern "C" __global__ void __launch_bounds__(256) hy_heads_q8(const unsigned char* __restrict__ W, long row_bytes, int K, int N,
+                                                              const int* __restrict__ xq, const float* __restrict__ xd, int T,
+                                                              float* __restrict__ y, long ldyt, long ldyh)
+{
+    const int h = blockIdx.y, n = blockIdx.x * 32 + threadIdx.x / 8, sl = threadIdx.x % 8;
+    const bool live = n < N;
+    const unsigned char* row = W + ((size_t) h * N + (live ? n : 0)) * row_bytes;
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    if (live)
+        for (int sb = sl; sb < K / 32; sb += 8)
+        {
+            int w[8];
+            float s0, s1;
+            wunit32<GT_Q8_0>(row, sb, w, s0, s1);
+#pragma unroll
+            for (int t = 0; t < 8; ++t)
+            {
+                if (t >= T) break;
+                const size_t r = (size_t) h * T + t;
+                dot32(w, xq + r * (K / 4) + 8 * sb, s0, s1, xd[r * (K / 32) + sb], acc[t]);
+            }
+        }
+#pragma unroll
+    for (int t = 0; t < 8; ++t)
+    {
+        if (t >= T) break;
+        const float v = group_sum<8>(acc[t]);
+        if (live && sl == 0) y[(size_t) t * ldyt + (size_t) h * ldyh + n] = v;
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ router
+// a block (512 threads) a token: sigmoid scores, picks by sigmoid + bias (bitonic sort, larger first, ties: lower index),
+// weights = the picks' sigmoids / their sum (norm) * scale
+extern "C" __global__ void __launch_bounds__(512) hy_router(const float* __restrict__ logits, int n_exp, const float* __restrict__ bias,
+                                                            int n_used, int norm, float scale, int* __restrict__ ids,
+                                                            float* __restrict__ wout)
+{
+    __shared__ float sv[512], sp[512];
+    __shared__ int si[512];
+    const int t = blockIdx.x, i = threadIdx.x;
+    const float* lr = logits + (size_t) t * n_exp;
+    if (i < n_exp)
+    {
+        const float p = hy_sigmoid(lr[i]);
+        sp[i] = p;
+        sv[i] = p + (bias ? bias[i] : 0.0f);
+        si[i] = i;
+    }
+    else
+    {
+        sv[i] = -HY_INF;
+        si[i] = 0x7fffffff;
+    }
+    __syncthreads();
+    for (int k = 2; k <= 512; k <<= 1)
+        for (int j = k >> 1; j > 0; j >>= 1)
+        {
+            const int ixj = i ^ j;
+            if (ixj > i)
+            {
+                const float a = sv[i], b = sv[ixj];
+                const int ia = si[i], ib = si[ixj];
+                const bool b_first = b > a || (b == a && ib < ia);
+                const bool desc = (i & k) == 0;
+                if (desc ? b_first : !b_first)
+                {
+                    sv[i] = b;
+                    sv[ixj] = a;
+                    si[i] = ib;
+                    si[ixj] = ia;
+                }
+            }
+            __syncthreads();
+        }
+    if (i < 32)
+    {
+        const float p = i < n_used ? sp[si[i]] : 0.0f;
+        const float sum = hy_warp_sum(p);
+        const float den = norm ? fmaxf(sum, 6.103515625e-5f) : 1.0f;
+        if (i < n_used)
+        {
+            ids[(size_t) t * n_used + i] = si[i];
+            wout[(size_t) t * n_used + i] = p / den * scale;
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ experts
+// The window's (row, rank) picks deduplicated into unique experts: ue[u] the expert, uq[u * 8 + j] its picks q = t nr +
+// k (a pick's x row is q / nr), un[u] how many, addr[u] its blob (VRAM slot when slot[e] >= 0, else the pinned host
+// store: zero-copy). One block, thread 0 dedups in order (deterministic). n_unique into *nu. nq <= 128.
+extern "C" __global__ void hy_plan(const int* __restrict__ ids, int nq, const int* __restrict__ slot, unsigned long long vram,
+                                   unsigned long long host, long blob, int* __restrict__ ue, int* __restrict__ uq, int* __restrict__ un,
+                                   unsigned long long* __restrict__ addr, int* __restrict__ nu)
+{
+    __shared__ int se[128], su[128], sn[128], sq[128 * 8];
+    __shared__ int U;
+    const int tid = threadIdx.x;
+    if (tid < nq) se[tid] = ids[tid];
+    __syncthreads();
+    if (tid == 0)
+    {
+        int n = 0;
+        for (int q = 0; q < nq; ++q)
+        {
+            const int e = se[q];
+            int u = 0;
+            while (u < n && su[u] != e) ++u;
+            if (u == n)
+            {
+                su[n] = e;
+                sn[n] = 0;
+                ++n;
+            }
+            sq[u * 8 + sn[u]] = q;
+            ++sn[u];
+        }
+        U = n;
+    }
+    __syncthreads();
+    for (int u = tid; u < U; u += blockDim.x)
+    {
+        const int e = su[u], s = slot[e];
+        ue[u] = e;
+        un[u] = sn[u];
+        for (int j = 0; j < 8; ++j) uq[u * 8 + j] = j < sn[u] ? sq[u * 8 + j] : 0;
+        addr[u] = s >= 0 ? vram + (unsigned long long) s * blob : host + (unsigned long long) e * blob;
+    }
+    if (tid == 0) *nu = U;
+}
+// hbuf[q][n] = silu(min(g, lim)) clamp(u, -lim, lim) with g = gate_n . x_r, u = up_n . x_r, for the picks q of unique
+// expert u = blockIdx.y (x row q / nr). The expert blob: gate rows, then up rows (gate_bytes on), then down rows.
+template <int T, int L, int MQ>
+__device__ __forceinline__ void hy_moe_gu_body(const int* __restrict__ xq, const float* __restrict__ xd, const int* __restrict__ uq,
+                                               const int* __restrict__ un, const unsigned long long* __restrict__ addr, int nr,
+                                               long gate_bytes, long row_bytes, int K, int N, float lim, float* __restrict__ hbuf)
+{
+    __shared__ unsigned long long tab[GqTab<T>::words];
+    if constexpr (GqTab<T>::words > 1)
+    {
+        gq_tab_load<T>(tab);
+        __syncthreads();
+    }
+    const int u = blockIdx.y, cnt = un[u];
+    if (cnt == 0) return;
+    const int n = blockIdx.x * (256 / L) + threadIdx.x / L, sl = threadIdx.x % L;
+    const bool live = n < N;
+    const unsigned char* grow = (const unsigned char*) addr[u] + (size_t) (live ? n : 0) * row_bytes;
+    const unsigned char* urow = grow + gate_bytes;
+    int qs[MQ];
+#pragma unroll
+    for (int j = 0; j < MQ; ++j) qs[j] = j < cnt ? uq[u * 8 + j] / nr : 0;
+    float g[MQ], up[MQ];
+#pragma unroll
+    for (int j = 0; j < MQ; ++j) g[j] = up[j] = 0.f;
+    if (live)
+        for (int sb = sl; sb < K / 32; sb += L)
+        {
+            int wg[8], wu[8];
+            float g0, g1, u0, u1;
+            wunit32m<T>(grow, sb, wg, g0, g1, tab);
+            wunit32m<T>(urow, sb, wu, u0, u1, tab);
+#pragma unroll
+            for (int j = 0; j < MQ; ++j)
+            {
+                if (j >= cnt) break;
+                const int* xr = xq + (size_t) qs[j] * (K / 4) + 8 * sb;
+                const float dx = xd[(size_t) qs[j] * (K / 32) + sb];
+                dot32(wg, xr, g0, g1, dx, g[j]);
+                dot32(wu, xr, u0, u1, dx, up[j]);
+            }
+        }
+#pragma unroll
+    for (int j = 0; j < MQ; ++j)
+    {
+        if (j >= cnt) break;
+        float gs = group_sum<L>(g[j]), us = group_sum<L>(up[j]);
+        if (lim > 0.f)
+        {
+            gs = fminf(gs, lim);
+            us = fminf(fmaxf(us, -lim), lim);
+        }
+        if (live && sl == 0) hbuf[(size_t) uq[u * 8 + j] * N + n] = gs / (1.f + expf(-gs)) * us;
+    }
+}
+#define HY_GU_KERNEL(NAME, T, MQ)                                                                                                  \
+    extern "C" __global__ void __launch_bounds__(256) hy_moe_gu_##NAME##_##MQ(const int* xq, const float* xd, const int* uq,       \
+                                                                              const int* un, const unsigned long long* addr, int nr, \
+                                                                              long gate_bytes, long row_bytes, int K, int N,        \
+                                                                              float lim, float* hbuf)                               \
+    { hy_moe_gu_body<T, 8, MQ>(xq, xd, uq, un, addr, nr, gate_bytes, row_bytes, K, N, lim, hbuf); }
+#define HY_GU_KERNELS(NAME, T) HY_GU_KERNEL(NAME, T, 1) HY_GU_KERNEL(NAME, T, 2) HY_GU_KERNEL(NAME, T, 4) HY_GU_KERNEL(NAME, T, 8)
+HY_GU_KERNELS(iq3_xxs, GT_IQ3_XXS)
+HY_GU_KERNELS(iq4_xs, GT_IQ4_XS)
+HY_GU_KERNELS(q8_0, GT_Q8_0)
+
+// out[t][n] = sum_k w[t][k] part[t nr + k][n] (rows of n)
+extern "C" __global__ void hy_moe_sum(const float* __restrict__ part, int nr, int n, const float* __restrict__ w, float* __restrict__ out)
+{
+    const int t = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float s = 0.0f;
+    for (int k = 0; k < nr; ++k)
+    {
+        const float wk = w[t * nr + k];
+        if (wk != 0.0f) s = fmaf(wk, part[((size_t) t * nr + k) * n + i], s);
+    }
+    out[(size_t) t * n + i] = s;
+}
+
+// ------------------------------------------------------------------------------------------------ Engram
+__device__ __forceinline__ float hy_f8e4m3(unsigned char x)
+{
+    const int ax = x & 0x7f;
+    if (ax == 0x7f) return __int_as_float(0x7fc00000);
+    const int e = (ax >> 3) & 0xf, m = ax & 7;
+    const float v = e == 0 ? ldexpf((float) m, -9) : ldexpf(1.0f + (float) m / 8.0f, e - 7);
+    return (x & 0x80) ? -v : v;
+}
+// a block (dim threads, padded to 32) a (column, token): r = rmsnorm(row) * lookup_norm[col] * valid[t]
+extern "C" __global__ void hy_engram_rows(const unsigned char* __restrict__ rows, const float* __restrict__ valid, int cols, int dim,
+                                          const float* __restrict__ ln, float eps, float* __restrict__ r)
+{
+    const int col = blockIdx.x, t = blockIdx.y, i = threadIdx.x;
+    const float v = i < dim ? hy_f8e4m3(rows[((size_t) t * cols + col) * dim + i]) : 0.0f;
+    const float ss = hy_block_sum(v * v);
+    const float rr = 1.0f / sqrtf(ss / (float) dim + eps);
+    if (i < dim) r[((size_t) t * cols + col) * dim + i] = v * rr * ln[(size_t) col * dim + i] * valid[t];
+}
+// kv [T][(hc + 1) E] (engram_kv without its bias kv_b) -> x[t][s] += rms(value + b) gamma (gate[s] + hc_scale[s]) for the
+// tokens with valid[t]; gate[s] = sigmoid(sign(dot) sqrt(max(|dot|, 1e-6))), dot = sum rms(x[s]) rms(key[s]) egate[s]
+// / sqrt(E). A block (512 threads) a token.
+extern "C" __global__ void hy_engram_mix(float* __restrict__ x, const float* __restrict__ kv, const float* __restrict__ kv_b, int hc,
+                                         int E, const float* __restrict__ egate, const float* __restrict__ gamma,
+                                         const float* __restrict__ hcs, const float* __restrict__ valid, float eps)
+{
+    __shared__ float s_gate[8];
+    __shared__ float s_rv;
+    const int t = blockIdx.x;
+    if (valid[t] == 0.0f) return;
+    const float* kt = kv + (size_t) t * (hc + 1) * E;
+    float* xt = x + (size_t) t * hc * E;
+    for (int s = 0; s < hc; ++s)
+    {
+        float sx = 0.0f, sk = 0.0f, sd = 0.0f;
+        for (int d = threadIdx.x; d < E; d += blockDim.x)
+        {
+            const float xv = xt[(size_t) s * E + d], kvv = kt[(size_t) s * E + d] + kv_b[(size_t) s * E + d];
+            sx += xv * xv;
+            sk += kvv * kvv;
+            sd += xv * kvv * egate[(size_t) s * E + d];
+        }
+        sx = hy_block_sum(sx);
+        sk = hy_block_sum(sk);
+        sd = hy_block_sum(sd);
+        if (threadIdx.x == 0)
+        {
+            const float rx = 1.0f / sqrtf(sx / (float) E + eps), rk = 1.0f / sqrtf(sk / (float) E + eps);
+            const float dot = sd * rx * rk / sqrtf((float) E);
+            const float mag = sqrtf(fmaxf(fabsf(dot), 1e-6f));
+            s_gate[s] = hy_sigmoid(dot < 0.0f ? -mag : mag);
+        }
+    }
+    float sv = 0.0f;
+    for (int d = threadIdx.x; d < E; d += blockDim.x)
+    {
+        const float v = kt[(size_t) hc * E + d] + kv_b[(size_t) hc * E + d];
+        sv += v * v;
+    }
+    sv = hy_block_sum(sv);
+    if (threadIdx.x == 0) s_rv = 1.0f / sqrtf(sv / (float) E + eps);
+    __syncthreads();
+    for (int d = threadIdx.x; d < E; d += blockDim.x)
+    {
+        const float sig = (kt[(size_t) hc * E + d] + kv_b[(size_t) hc * E + d]) * s_rv * gamma[d];
+        for (int s = 0; s < hc; ++s) xt[(size_t) s * E + d] += sig * (s_gate[s] + hcs[(size_t) s * E + d]);
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ the indexer
+// a block (dim threads) a new group g = g0 + blockIdx.x: pooled[g] = rope(rmsnorm(sum_k softmax_k(gate_k + ape[k])
+// value_k) w) at position kpool g. ivg ring [R][2 dim] F16 (value | gate a position), pooled F16.
+extern "C" __global__ void hy_ix_pool(const __half* __restrict__ ivg, int ring, int g0, int kpool, int dim, const float* __restrict__ ape,
+                                      const float* __restrict__ w, float eps, int n_rot, float base, __half* __restrict__ pooled)
+{
+    __shared__ float sv[1024];
+    const int g = g0 + blockIdx.x, c = threadIdx.x;
+    float lg[8], mx = -HY_INF;
+    for (int k = 0; k < kpool; ++k)
+    {
+        const int p = g * kpool + k;
+        lg[k] = __half2float(ivg[(size_t) (p % ring) * 2 * dim + dim + c]) + ape[(size_t) k * dim + c];
+        mx = fmaxf(mx, lg[k]);
+    }
+    float den = 0.0f, num = 0.0f;
+    for (int k = 0; k < kpool; ++k)
+    {
+        const int p = g * kpool + k;
+        const float e = expf(lg[k] - mx);
+        den += e;
+        num += e * __half2float(ivg[(size_t) (p % ring) * 2 * dim + c]);
+    }
+    const float v = num / den;
+    const float ss = hy_block_sum(v * v);
+    sv[c] = v / sqrtf(ss / (float) dim + eps) * w[c];
+    __syncthreads();
+    const int nope = dim - n_rot;
+    if (c >= nope && ((c - nope) & 1) == 0)
+    {
+        float a = sv[c], b = sv[c + 1];
+        hy_rope_pair(a, b, (float) (g * kpool), (c - nope) / 2, n_rot, base);
+        sv[c] = a;
+        sv[c + 1] = b;
+    }
+    __syncthreads();
+    pooled[(size_t) g * dim + c] = __float2half_rn(sv[c]);
+}
+// score[t][g] = sum_h relu(q[t][h] . pk[g]) wt[t][h] for the pools the token sees (g < pos[t] / kpool), -inf beyond.
+// grid (ceil(n_pool / 256), T): a thread a pool; heads <= 16.
+extern "C" __global__ void __launch_bounds__(256) hy_ix_score(const float* __restrict__ q, const float* __restrict__ wt, int heads, int dim,
+                                                              const __half* __restrict__ pooled, const int* __restrict__ pos, int kpool,
+                                                              int n_pool, float* __restrict__ score, long ld)
+{
+    extern __shared__ float sq[];
+    const int t = blockIdx.y, g = blockIdx.x * blockDim.x + threadIdx.x;
+    for (int i = threadIdx.x; i < heads * dim; i += blockDim.x) sq[i] = q[(size_t) t * heads * dim + i];
+    for (int i = threadIdx.x; i < heads; i += blockDim.x) sq[heads * dim + i] = wt[(size_t) t * heads + i];
+    __syncthreads();
+    if (g >= n_pool) return;
+    const int nv = pos[t] / kpool;
+    float out = -HY_INF;
+    if (g < nv)
+    {
+        float acc[16];
+#pragma unroll
+        for (int h = 0; h < 16; ++h) acc[h] = 0.0f;
+        const __half* pk = pooled + (size_t) g * dim;
+        for (int i = 0; i < dim / 4; ++i)
+        {
+            const uint2 u = ((const uint2*) pk)[i];
+            const float2 a = __half22float2(*(const __half2*) &u.x), b = __half22float2(*(const __half2*) &u.y);
+#pragma unroll
+            for (int h = 0; h < 16; ++h)
+                if (h < heads)
+                {
+                    const float* qh = sq + h * dim + 4 * i;
+                    acc[h] = fmaf(qh[0], a.x, fmaf(qh[1], a.y, fmaf(qh[2], b.x, fmaf(qh[3], b.y, acc[h]))));
+                }
+        }
+        out = 0.0f;
+#pragma unroll
+        for (int h = 0; h < 16; ++h)
+            if (h < heads) out = fmaf(fmaxf(acc[h], 0.0f), sq[heads * dim + h], out);
+    }
+    score[(size_t) t * ld + g] = out;
+}
+__device__ __forceinline__ unsigned hy_ord_key(float f)
+{
+    const unsigned u = __float_as_uint(f);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+// a block (1024 threads) a token: the top `top` of its nv = pos / kpool pool scores (radix select, then the picks in
+// index order with the ties at the threshold the lowest indices), kpool positions each, then its own group's positions
+// up to itself -> keys[t][0 .. nk[t])
+extern "C" __global__ void __launch_bounds__(1024) hy_ix_select(const float* __restrict__ score, long ld, const int* __restrict__ pos,
+                                                                int kpool, int top, int* __restrict__ keys, int ldk, int* __restrict__ nk)
+{
+    __shared__ int hist[256];
+    __shared__ unsigned s_prefix, s_mask;
+    __shared__ int s_need;
+    __shared__ int s_gt[1024], s_eq[1024];
+    const int t = blockIdx.x, nth = blockDim.x, tid = threadIdx.x;
+    const int p = pos[t], nv = p / kpool;
+    const float* sc = score + (size_t) t * ld;
+    int* kt = keys + (size_t) t * ldk;
+    const int nsel = min(nv, top);
+    unsigned thr = 0;
+    int take_eq = 0;
+    if (nv > top)
+    {
+        if (tid == 0)
+        {
+            s_prefix = 0;
+            s_mask = 0;
+            s_need = top;
+        }
+        for (int shift = 24; shift >= 0; shift -= 8)
+        {
+            for (int i = tid; i < 256; i += nth) hist[i] = 0;
+            __syncthreads();
+            const unsigned pre = s_prefix, msk = s_mask;
+            for (int g = tid; g < nv; g += nth)
+            {
+                const unsigned kk = hy_ord_key(sc[g]);
+                if ((kk & msk) == pre) atomicAdd(&hist[(kk >> shift) & 255], 1);
+            }
+            __syncthreads();
+            if (tid == 0)
+            {
+                int need = s_need, b = 255;
+                for (; b > 0; --b)
+                {
+                    if (hist[b] >= need) break;
+                    need -= hist[b];
+                }
+                s_need = need;
+                s_prefix = pre | ((unsigned) b << shift);
+                s_mask = msk | (255u << shift);
+            }
+            __syncthreads();
+        }
+        thr = s_prefix;
+        take_eq = s_need;
+    }
+    const int per = (nv + nth - 1) / nth, b0 = min(nv, tid * per), b1 = min(nv, b0 + per);
+    int cg = 0, ce = 0;
+    if (nv > top)
+        for (int g = b0; g < b1; ++g)
+        {
+            const unsigned kk = hy_ord_key(sc[g]);
+            cg += kk > thr;
+            ce += kk == thr;
+        }
+    else
+        cg = b1 - b0;
+    s_gt[tid] = cg;
+    s_eq[tid] = ce;
+    __syncthreads();
+    if (tid == 0)
+    {
+        int a = 0, e = 0;
+        for (int i = 0; i < nth; ++i)
+        {
+            const int x = s_gt[i], y = s_eq[i];
+            s_gt[i] = a;
+            s_eq[i] = e;
+            a += x;
+            e += y;
+        }
+    }
+    __syncthreads();
+    int ng = s_gt[tid], ne = s_eq[tid];
+    for (int g = b0; g < b1; ++g)
+    {
+        int slot = -1;
+        if (nv <= top)
+            slot = ng++;
+        else
+        {
+            const unsigned kk = hy_ord_key(sc[g]);
+            if (kk > thr)
+            {
+                slot = ng + min(ne, take_eq);
+                ++ng;
+            }
+            else if (kk == thr)
+            {
+                if (ne < take_eq) slot = ng + ne;
+                ++ne;
+            }
+        }
+        if (slot < 0) continue;
+        for (int k = 0; k < kpool; ++k) kt[slot * kpool + k] = g * kpool + k;
+    }
+    __syncthreads();
+    const int ntail = p % kpool + 1;
+    for (int k = tid; k < ntail; k += nth) kt[nsel * kpool + k] = nv * kpool + k;
+    if (tid == 0) nk[t] = nsel * kpool + ntail;
+}
+
+// ------------------------------------------------------------------------------------------------ head helpers
+// out[t] = argmax of row t (ties: lower id) and its softmax probability
+extern "C" __global__ void __launch_bounds__(1024) hy_top1(const float* __restrict__ logits, int n, float* __restrict__ out)
+{
+    __shared__ float sv[32];
+    __shared__ int si[32];
+    __shared__ float s_den;
+    const float* r = logits + (size_t) blockIdx.x * n;
+    float bv = -HY_INF;
+    int bi = 0x7fffffff;
+    for (int i = threadIdx.x; i < n; i += blockDim.x)
+        if (r[i] > bv || (r[i] == bv && i < bi))
+        {
+            bv = r[i];
+            bi = i;
+        }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1)
+    {
+        const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+        if (ov > bv || (ov == bv && oi < bi))
+        {
+            bv = ov;
+            bi = oi;
+        }
+    }
+    const int w = threadIdx.x >> 5, l = threadIdx.x & 31;
+    if (l == 0)
+    {
+        sv[w] = bv;
+        si[w] = bi;
+    }
+    __syncthreads();
+    if (w == 0)
+    {
+        bv = l < (int) (blockDim.x >> 5) ? sv[l] : -HY_INF;
+        bi = l < (int) (blockDim.x >> 5) ? si[l] : 0x7fffffff;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1)
+        {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            if (ov > bv || (ov == bv && oi < bi))
+            {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (l == 0)
+        {
+            sv[0] = bv;
+            si[0] = bi;
+        }
+    }
+    __syncthreads();
+    const float mx = sv[0];
+    float s = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) s += expf(r[i] - mx);
+    s = hy_block_sum(s);
+    if (threadIdx.x == 0)
+    {
+        out[2 * blockIdx.x] = __int_as_float(si[0]);
+        out[2 * blockIdx.x + 1] = 1.0f / s;
+        s_den = s;
+    }
+}

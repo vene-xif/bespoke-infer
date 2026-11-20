@@ -1,0 +1,14 @@
+[package]
+name = "bespoke-hy4-cuda"
+description = "CUDA engine (sm_86) for Hy4-Flash: GGUF weights, MLA attention with the compressed indexer, LatentMoE, Engram"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bespoke-sdk-weights = { path = "../../../sdk/weights" }
+cudarc = { version = "0.19", default-features = false, features = ["driver", "nvrtc", "cuda-13020", "dynamic-loading", "std", "f16"] }
+half.workspace = true
+libc = "0.2"
+rayon.workspace = true

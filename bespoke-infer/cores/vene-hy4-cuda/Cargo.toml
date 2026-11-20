@@ -1,0 +1,19 @@
+[package]
+name = "vene-hy4-cuda"
+description = "Core: Tencent Hy4-Flash (Maya-M GGUF) on VENE (RTX 3090, CUDA) — serving, KL evaluation and tools. Engine library in engine/ (bespoke-hy4-cuda)."
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "vene-hy4-cuda"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+bespoke-hy4-cuda = { path = "engine" }
+bespoke-serve = { package = "bespoke-sdk-serve", path = "../../sdk/serve" }
+bespoke-sdk-tokenize = { path = "../../sdk/tokenize" }
+clap.workspace = true
+serde_json.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
