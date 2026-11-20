@@ -3527,3 +3527,23 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
   - **`dec128k`:** s11 `11.36 → 11.73 ms/t` (+0.81 ms/r, jitter), s22 `11.50 → 11.38 ms/t` (−0.27 ms/r).
   - **`pf256k`:** s11 `89.48 → 89.55 s`, s22 `93.82 → 92.50 s` (−1.32 s).
 - Saved as `bin/vfc-qsa4`. Kept on by default.
+
+## L-237 · Neon #2.1b fp16 `block_keys` storage (`BESPOKE_QSA_F16=1`, KL-gated, opt-in)
+- Upgraded the existing `BESPOKE_QSA_F16=1` numeric probe (`g_qsaf16`) to actual `half` storage across `flashnext.cu`
+  (`qsa_bk_store` / `qsa_bk_load4` using coalesced `uint2` loads), `prefill.cu` (`qsa_blocks`, `qsa_score_rows`,
+  and vectorized `uint4` 8-half loads directly into `sK` in `qsa_score_tc`), and `flashnext.rs` (`bk_words`,
+  `ensure_kv_inner`, checkpoint export/import) (`5ee3d81`). Halves `block_keys` VRAM (384 → 192 MiB at 256k, ~92
+  extra elastic expert slots) and halves `qsa_score_*` DRAM read bandwidth.
+- **KL gate** (`natural_4097,code_4097`, 8,194 positions, sparse QSA active on positions 2048..4096):
+  - `f16=0`: `kl 0.151399`, `p99 3.1302`, `top1 0.9094`, `ear 0.91751`
+  - `f16=1`: `kl 0.151939` (`+0.00054`), `p99 3.3769`, `top1 0.9102` (`+0.08 %`), `ear 0.91663`
+  - Real fp16 storage (`vfc-qsaf16` `BESPOKE_QSA_F16=1`) vs f32-stored numeric probe (`vfc-qsa4` `BESPOKE_QSA_F16=1`):
+    **BYTE-IDENTICAL** on `natural_4097,code_4097`.
+- **Served greedy A/B** (`sim/dabl.sh qsaf16`, `128k,256k`, seeds 11/22, `vfc-qsaf16` `F16=0` vs `F16=1`):
+  - **`dec128k`:** s11 `11.53 → 10.84 ms/t` (**−5.97 %**, `25.34 → 24.03 ms/r`), s22 `11.62 → 11.08 ms/t`
+    (**−4.62 %**, `26.21 → 24.56 ms/r`). Mean **`11.58 → 10.96 ms/t` (−5.3 %)**.
+  - **`dec256k`:** s11 `10.98 → 11.32 ms/t` (+3.08 %), s22 `12.35 → 11.55 ms/t` (**−6.49 %**). Mean **`11.67 → 11.44 ms/t` (−2.0 %)**.
+  - **`pf128k`/`pf256k`:** neutral (−0.6..+0.8 %). Peak VRAM `24,291 → 24,259 MiB` (freed 192 MiB absorbed by elastic slots).
+  - Note: greedy text/draft lengths differed slightly (`d/r` `1.58/1.63 → 1.49` at 128k, `1.74/1.52 → 1.76` at 256k) due
+    to fp16 boundary-block rounding + extra elastic slots.
+- Saved as `bin/vfc-qsaf16`. Kept opt-in (`BESPOKE_QSA_F16=1`) until final sampled + 64k NLL gate vs Strata.
