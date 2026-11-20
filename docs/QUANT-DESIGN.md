@@ -175,6 +175,21 @@ parameters.
   (~1.5 % of a 3-bpw expert) and adds entropy decoding on the hot path, so it earns its place only if int8 measurably
   hurts; measure all three.
 
+### 4.3c Block-wise straight-through distillation (to test, D-024 — very promising, potentially expensive)
+- Provenance: Prutianova et al., *Trainable Vector Quantization for Large Language Models*, Huawei, arXiv 2610.41822
+  (TVQ). Effectively piecemeal quantization-aware distillation: the strongest refinement we know of that stays
+  block-local.
+- Method: keep a continuous latent copy of each quantized tensor; every S_upd steps re-quantize it to the grid (the
+  same encoder as §4.1-4.3); pass gradients straight through the rounding to the latent weights; train one transformer
+  block at a time to reproduce the original block's outputs on calibration data (inputs from the already-quantized
+  preceding blocks). Start from the GPTQ result (§4.3), not from round-to-nearest.
+- Why it may fit R8 for MoE: compute per token scales with active parameters; optimizer state scales with one layer's
+  total parameters and can live in RAM with only the routed experts' latent weights / Adam state streamed to the GPU per
+  step (the engines' expert paging, applied to training).
+- Feasibility test first (before any adoption): one Flash Next layer — wall time, peak VRAM / RAM, PCIe traffic, and the
+  block-output error vs GPTQ alone; then KL on a few layers. Risks: rarely routed experts get few tokens (R7); index
+  recomputation cost per update; overfitting to calibration data.
+
 ### 4.4 Allocation: bits per tensor and per expert by measured sensitivity
 - Measure each tensor kind's KL-per-bit sensitivity (per layer, per projection); choose block types under a byte budget
   by a greedy / Lagrangian allocator (R6). UD-IQ3_XXS's allocation is the baseline to beat (quant-study 08: its
@@ -228,6 +243,7 @@ Status: **ACCEPTED**, **REJECTED**, **DEFERRED** (good evidence, blocked by a co
 | D-021 | 2026-11-20 | Keep the ~1 % most sensitive input channels of each tensor in high precision (from HADVQ §3.2; score s_j = H_jj · ‖W[:, j]‖², H = calibration input second moment), optionally losslessly packed (our entropy-coded pages) | OPEN (to test) | HADVQ ablation at ~2.4 bpw: Qwen3-0.6B wiki ppl 107.7 → 49.4, Qwen3-8B 14.2 → 12.1, random 1 % channels much worse; selection stable across calibration sets (79-92 % overlap). Cost 0.16 bpw at FP16 | HADVQ Table 3, Fig. 4 | — |
 | D-022 | 2026-11-20 | MXCode (arXiv 2611.00403, Microsoft): VQ codebooks made FP4-tensor-core native (PostScale / PreScale / PreScale+) | REJECTED (paper; its FP4 angle needs FP4 tensor cores, which neither card has) | Its novelty is FP4 compatibility; the underlying technique is GPTVQ's, kept as D-023 | Paper read in full 2026-11-20 | Hardware with FP4 tensor cores |
 | D-023 | 2026-11-20 | Learned per-block VQ codebooks, d = 4, K = 256, signs folded into the entries, Hessian-weighted k-means (GPTVQ lineage: Van Baalen et al., Qualcomm, arXiv 2402.15319; large-scale evidence: MXCode) | OPEN (to test, candidate for the 2-3-bit class) | Same decode shape as our IQ3_XXS kernels (8-bit index → 4 values from a 256-entry table: shared memory on GPU, L1 gather on CPU), but the table is learned per block of 16-65k weights instead of one fixed global grid, and needs no separate sign bits: ~2.06-2.5 bpw. Layer-local calibration (R8 OK) | MXCode Table 2: Qwen3-235B, DeepSeek-R1-671B, GLM-5.2-753B within ~0.2-2.6 points (10-benchmark average) of native FP4 at 4.25-4.5 bpw | — |
+| D-024 | 2026-11-20 | TVQ-style block-wise straight-through distillation (Prutianova et al., Huawei, arXiv 2610.41822): latent continuous weights re-quantized every step, gradients passed straight through the rounding, one transformer block at a time trained to match the original block's outputs; format-agnostic (works on any grid / codebook, ours included). In effect piecemeal quantization-aware distillation | OPEN — **very promising, potentially somewhat expensive** (§4.3c) | Gains over layer-wise optimizers (AQLM / QuIP# / QTIP schemes) +0.9-1.5 QA points at 2 bpw; Llama2-70B nearly lossless. For MoE, compute scales with *active* parameters (Flash Next ~6B, Hy4 Flash ~12B): hours-scale on the 3090 by estimate; memory scales with one layer's *total* parameters (Flash Next ~30 GB latent fp32 + Adam per layer): RAM-resident, routed experts streamed per step (~a day of PCIe traffic, estimate). Their stage 2 (end-to-end KL fine-tune of norms / codebooks / head) needs full-model backprop → out under R8 | Paper read in full 2026-11-20 (Tables 1-4: 54-440 A100-hours for dense Llama2-70B); MoE estimates are back-of-envelope, unmeasured | — |
 
 ## 7. Open questions
 
