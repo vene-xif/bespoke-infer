@@ -3825,18 +3825,47 @@ __device__ __forceinline__ void qsa_find_kth_256(const unsigned* hist, int kk, u
     __syncthreads();
 }
 
+// Parallel bitonic sort ascending on arr[0..np2-1] (np2 power of 2, 1024 threads).
+__device__ __forceinline__ void qsa_bitonic_sort_asc(int* arr, int np2)
+{
+    const int tid = threadIdx.x;
+    for (int sz = 2; sz <= np2; sz <<= 1)
+    {
+        for (int st = sz >> 1; st > 0; st >>= 1)
+        {
+            for (int p = tid; p < (np2 >> 1); p += 1024)
+            {
+                int lo = p & (st - 1);
+                int i = ((p - lo) << 1) + lo;
+                int j = i + st;
+                bool dir = (i & sz) == 0;
+                int a = arr[i], b = arr[j];
+                if ((a > b) == dir)
+                {
+                    arr[i] = b;
+                    arr[j] = a;
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
 __device__ void qsa_select_core_v3(const float* __restrict__ scores, int n, int pos, int k, int ratio, int* __restrict__ sel,
                                    int* __restrict__ n_sel)
 {
-    __shared__ unsigned hist[4096];
-    __shared__ unsigned cand[4096];
+    constexpr int MAX_CAND = 3072;
+    constexpr int MAX_WIN = 1024;
+    __shared__ unsigned hist[4096];        // 16 KB (also reused as eq_b[<=4096] for tie sorting)
+    __shared__ unsigned cand_u[MAX_CAND];  // 12 KB
+    __shared__ int cand_b[MAX_CAND];       // 12 KB
+    __shared__ int win[MAX_WIN];           //  4 KB
     __shared__ unsigned wsum[2][32];
-    __shared__ unsigned b_s, cand_n;
+    __shared__ unsigned b_s, cand_n, win_n;
     __shared__ int kk_s, above_s;
 
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    const bool all = k >= n;
-    if (all)
+    if (k >= n)
     {
         if (ratio == 4 && (((uintptr_t) sel) & 15) == 0)
         {
@@ -3882,23 +3911,43 @@ __device__ void qsa_select_core_v3(const float* __restrict__ scores, int n, int 
     int kk = kk_s;
     int above = above_s;
     const unsigned top_cnt = hist[top12];
+    __syncthreads();  // WAR fence before hist[] is cleared in fallback or fast-path Pass 2a
 
-    unsigned mid12 = 0u, bot8 = 0u;
-    if (top_cnt <= 4096u)
+    if (top_cnt <= (unsigned) MAX_CAND && k <= MAX_WIN)
     {
-        // Fast path: gather <= 4096 matching candidates into SMEM, finish bits 19..8 and 7..0 in SMEM.
-        if (tid == 0) cand_n = 0u;
+        // 2-pass fast path: a single coalesced float4 sweep gathers all strictly-above winners into win[]
+        // and all top12 candidates (u & 0xfffff, idx) into cand_u/cand_b, then resolves the remaining 20 bits,
+        // ties, and ascending index order purely in SMEM (only 2 global reads of scores total).
+        if (tid == 0) { cand_n = 0u; win_n = 0u; }
         __syncthreads();
-        auto push_cand = [&](unsigned u) {
-            bool hit = (u >> 20) == top12;
-            unsigned bm = __ballot_sync(__activemask(), hit);
-            if (bm)
+        auto inspect = [&](unsigned u, int idx) {
+            unsigned hi = u >> 20;
+            unsigned am = __activemask();
+            if (!__ballot_sync(am, hi >= top12)) return;
+            bool is_gt = hi > top12;
+            bool is_eq = hi == top12;
+            unsigned gbm = __ballot_sync(am, is_gt);
+            if (gbm)
             {
-                int leader = __ffs(bm) - 1;
-                unsigned base_c = 0u;
-                if (lane == leader) base_c = atomicAdd(&cand_n, (unsigned) __popc(bm));
-                base_c = __shfl_sync(__activemask(), base_c, leader);
-                if (hit) cand[base_c + __popc(bm & ((1u << lane) - 1u))] = u & 0xfffffu;
+                int ld = __ffs(gbm) - 1;
+                unsigned bw = 0u;
+                if (lane == ld) bw = atomicAdd(&win_n, (unsigned) __popc(gbm));
+                bw = __shfl_sync(__activemask(), bw, ld);
+                if (is_gt) win[bw + __popc(gbm & ((1u << lane) - 1u))] = idx;
+            }
+            unsigned ebm = __ballot_sync(__activemask(), is_eq);
+            if (ebm)
+            {
+                int ld = __ffs(ebm) - 1;
+                unsigned bc = 0u;
+                if (lane == ld) bc = atomicAdd(&cand_n, (unsigned) __popc(ebm));
+                bc = __shfl_sync(__activemask(), bc, ld);
+                if (is_eq)
+                {
+                    unsigned p = bc + __popc(ebm & ((1u << lane) - 1u));
+                    cand_u[p] = u & 0xfffffu;
+                    cand_b[p] = idx;
+                }
             }
         };
         if (vec4)
@@ -3907,14 +3956,15 @@ __device__ void qsa_select_core_v3(const float* __restrict__ scores, int n, int 
             for (int i = tid; i < n4; i += 1024)
             {
                 float4 v = s4[i];
-                push_cand(qsa_key(v.x));
-                push_cand(qsa_key(v.y));
-                push_cand(qsa_key(v.z));
-                push_cand(qsa_key(v.w));
+                int b0 = i * 4;
+                inspect(qsa_key(v.x), b0);
+                inspect(qsa_key(v.y), b0 + 1);
+                inspect(qsa_key(v.z), b0 + 2);
+                inspect(qsa_key(v.w), b0 + 3);
             }
         }
         for (int i = n4 * 4 + tid; i < n; i += 1024)
-            push_cand(qsa_key(scores[i]));
+            inspect(qsa_key(scores[i]), i);
         __syncthreads();
         const int nc = (int) cand_n;
 
@@ -3922,10 +3972,10 @@ __device__ void qsa_select_core_v3(const float* __restrict__ scores, int n, int 
 #pragma unroll
         for (int i = 0; i < 4; ++i) hist[tid + i * 1024] = 0u;
         __syncthreads();
-        for (int i = tid; i < nc; i += 1024) qsa_hist_add(hist, cand[i] >> 8);
+        for (int i = tid; i < nc; i += 1024) qsa_hist_add(hist, cand_u[i] >> 8);
         __syncthreads();
         qsa_find_kth_4096(hist, kk, wsum[1], &b_s, &kk_s, &above_s);
-        mid12 = b_s;
+        const unsigned mid12 = b_s;
         kk = kk_s;
         above += above_s;
 
@@ -3934,60 +3984,154 @@ __device__ void qsa_select_core_v3(const float* __restrict__ scores, int n, int 
         __syncthreads();
         for (int i = tid; i < nc; i += 1024)
         {
-            unsigned c = cand[i];
+            unsigned c = cand_u[i];
             if ((c >> 8) == mid12) qsa_hist_add(hist, c & 255u);
         }
         __syncthreads();
         qsa_find_kth_256(hist, kk, wsum[0], &b_s, &above_s);
-        bot8 = b_s;
+        const unsigned bot8 = b_s;
         above += above_s;
+        const unsigned T20 = (mid12 << 8) | bot8;
+        const int ties_left = k - above;
+        const int eq_tot = (int) hist[bot8];
+
+        // Collect strictly-above candidates (> T20) from cand[] into win[].
+        for (int i = tid; i < nc; i += 1024)
+        {
+            bool is_gt = cand_u[i] > T20;
+            unsigned gbm = __ballot_sync(__activemask(), is_gt);
+            if (gbm)
+            {
+                int ld = __ffs(gbm) - 1;
+                unsigned bw = 0u;
+                if (lane == ld) bw = atomicAdd(&win_n, (unsigned) __popc(gbm));
+                bw = __shfl_sync(__activemask(), bw, ld);
+                if (is_gt) win[bw + __popc(gbm & ((1u << lane) - 1u))] = cand_b[i];
+            }
+        }
+        __syncthreads();
+
+        // Collect == T20 ties (lowest block indices first).
+        if (ties_left > 0)
+        {
+            if (eq_tot == ties_left)
+            {
+                for (int i = tid; i < nc; i += 1024)
+                {
+                    bool is_eq = cand_u[i] == T20;
+                    unsigned ebm = __ballot_sync(__activemask(), is_eq);
+                    if (ebm)
+                    {
+                        int ld = __ffs(ebm) - 1;
+                        unsigned bw = 0u;
+                        if (lane == ld) bw = atomicAdd(&win_n, (unsigned) __popc(ebm));
+                        bw = __shfl_sync(__activemask(), bw, ld);
+                        if (is_eq) win[bw + __popc(ebm & ((1u << lane) - 1u))] = cand_b[i];
+                    }
+                }
+                __syncthreads();
+            }
+            else
+            {
+                // Reuse hist[0..4095] as int eq_b[] to gather and sort ties by ascending index.
+                int* eq_b = (int*) hist;
+                if (tid == 0) cand_n = 0u;
+                __syncthreads();
+                for (int i = tid; i < nc; i += 1024)
+                {
+                    bool is_eq = cand_u[i] == T20;
+                    unsigned ebm = __ballot_sync(__activemask(), is_eq);
+                    if (ebm)
+                    {
+                        int ld = __ffs(ebm) - 1;
+                        unsigned be = 0u;
+                        if (lane == ld) be = atomicAdd(&cand_n, (unsigned) __popc(ebm));
+                        be = __shfl_sync(__activemask(), be, ld);
+                        if (is_eq) eq_b[be + __popc(ebm & ((1u << lane) - 1u))] = cand_b[i];
+                    }
+                }
+                __syncthreads();
+                int neq = (int) cand_n;
+                int np2 = 1;
+                while (np2 < neq) np2 <<= 1;
+                for (int i = neq + tid; i < np2; i += 1024) eq_b[i] = 0x7fffffff;
+                __syncthreads();
+                qsa_bitonic_sort_asc(eq_b, np2);
+                int wbase = (int) win_n;
+                for (int i = tid; i < ties_left; i += 1024) win[wbase + i] = eq_b[i];
+                __syncthreads();
+            }
+        }
+
+        // Bitonic sort win[0..k-1] into exact ascending block index order.
+        int np2 = 1;
+        while (np2 < k) np2 <<= 1;
+        for (int i = k + tid; i < np2; i += 1024) win[i] = 0x7fffffff;
+        __syncthreads();
+        qsa_bitonic_sort_asc(win, np2);
+
+        // Coalesced int4 emit.
+        if (ratio == 4 && (((uintptr_t) sel) & 15) == 0)
+        {
+            int4* sel4 = (int4*) sel;
+            if (tid < k)
+            {
+                int b = win[tid];
+                sel4[tid] = make_int4(4 * b, 4 * b + 1, 4 * b + 2, 4 * b + 3);
+            }
+        }
+        else
+        {
+            if (tid < k)
+            {
+                int b = win[tid];
+                for (int j = 0; j < ratio; ++j) sel[tid * ratio + j] = b * ratio + j;
+            }
+        }
+        const int base_out = k * ratio, tail0 = n * ratio;
+        for (int t = tail0 + tid; t <= pos; t += 1024) sel[base_out + (t - tail0)] = t;
+        if (tid == 0) *n_sel = base_out + max(0, pos - tail0 + 1);
+        return;
     }
-    else
-    {
-        // Pathological heavy-tie fallback (> 4096 items share top12): coalesced global 12-bit + 8-bit passes.
+
+    // Fallback for pathological heavy-tie (> 3072 items share top12) or k > 1024: exact coalesced tiled path.
 #pragma unroll
-        for (int i = 0; i < 4; ++i) hist[tid + i * 1024] = 0u;
-        __syncthreads();
-        for (int i = tid; i < n; i += 1024)
-        {
-            unsigned u = qsa_key(scores[i]);
-            if ((u >> 20) == top12) qsa_hist_add(hist, (u >> 8) & 4095u);
-        }
-        __syncthreads();
-        qsa_find_kth_4096(hist, kk, wsum[1], &b_s, &kk_s, &above_s);
-        mid12 = b_s;
-        kk = kk_s;
-        above += above_s;
-
-        const unsigned top24 = (top12 << 12) | mid12;
-        if (tid < 256) hist[tid] = 0u;
-        __syncthreads();
-        for (int i = tid; i < n; i += 1024)
-        {
-            unsigned u = qsa_key(scores[i]);
-            if ((u >> 8) == top24) qsa_hist_add(hist, u & 255u);
-        }
-        __syncthreads();
-        qsa_find_kth_256(hist, kk, wsum[0], &b_s, &above_s);
-        bot8 = b_s;
-        above += above_s;
+    for (int i = 0; i < 4; ++i) hist[tid + i * 1024] = 0u;
+    __syncthreads();
+    for (int i = tid; i < n; i += 1024)
+    {
+        unsigned u = qsa_key(scores[i]);
+        if ((u >> 20) == top12) qsa_hist_add(hist, (u >> 8) & 4095u);
     }
+    __syncthreads();
+    qsa_find_kth_4096(hist, kk, wsum[1], &b_s, &kk_s, &above_s);
+    const unsigned mid12 = b_s;
+    kk = kk_s;
+    above += above_s;
 
-    const unsigned T = (top12 << 20) | (mid12 << 8) | bot8;
+    const unsigned top24 = (top12 << 12) | mid12;
+    if (tid < 256) hist[tid] = 0u;
+    __syncthreads();
+    for (int i = tid; i < n; i += 1024)
+    {
+        unsigned u = qsa_key(scores[i]);
+        if ((u >> 8) == top24) qsa_hist_add(hist, u & 255u);
+    }
+    __syncthreads();
+    qsa_find_kth_256(hist, kk, wsum[0], &b_s, &above_s);
+    const unsigned T = (top12 << 20) | (mid12 << 8) | b_s;
+    above += above_s;
     const int ties_left = k - above;
-    int ties_used = 0, out_cursor = 0;
+    int ties_used = 0, out_cursor = 0, buf = 0;
     const bool sel_vec4 = (ratio == 4) && ((((uintptr_t) sel) & 15) == 0);
     int4* sel4 = (int4*) sel;
-    int buf = 0;
 
-    // Pass 3: coalesced 1024-wide tiled emit in exact ascending block index order.
     for (int base = 0; base < n; base += 1024)
     {
         const int b = base + tid;
         const bool inb = b < n;
         const unsigned kb = inb ? qsa_key(scores[b]) : 0u;
-        const bool is_gt = inb && (kb > T);
-        bool take = is_gt;
+        bool take = inb && (kb > T);
 
         if (ties_used < ties_left)
         {
