@@ -75,6 +75,9 @@ enum Cmd {
         /// prompt from a file instead (raw text, or a JSON messages array when it ends in .json)
         #[arg(long)]
         prompt_file: Option<PathBuf>,
+        /// the prompt as token ids (whitespace-separated), used as is
+        #[arg(long)]
+        prompt_ids: Option<PathBuf>,
     },
     /// Component checks of the prompt path against host references
     Selftest {
@@ -294,7 +297,7 @@ fn render(dir: &std::path::Path, prompt: &str, raw: bool) -> Result<String> {
     tpl.render(&msgs, None, true, &serde_json::Map::new())
 }
 
-fn bench(m: &ModelArgs, prompt: &str, prompt_file: Option<&PathBuf>, tokens: &PathBuf, n: usize, raw: bool) -> Result<()> {
+fn bench(m: &ModelArgs, prompt: &str, prompt_file: Option<&PathBuf>, prompt_ids: Option<&PathBuf>, tokens: &PathBuf, n: usize, raw: bool) -> Result<()> {
     let dir = m.gguf[0].clone();
     let tok = bespoke_sdk_tokenize::Tokenizer::open(&dir)?;
     let text = match prompt_file {
@@ -306,7 +309,10 @@ fn bench(m: &ModelArgs, prompt: &str, prompt_file: Option<&PathBuf>, tokens: &Pa
         Some(p) => render(&dir, &std::fs::read_to_string(p)?, raw)?,
         None => render(&dir, prompt, raw)?,
     };
-    let ids = tok.encode(&text)?;
+    let ids: Vec<u32> = match prompt_ids {
+        Some(p) => std::fs::read_to_string(p)?.split_whitespace().map(|x| x.parse().unwrap()).collect(),
+        None => tok.encode(&text)?,
+    };
     let mut model = m.load()?;
     let t0 = std::time::Instant::now();
     let mut logits = model.forward(&ids, 0, 1)?;
@@ -352,6 +358,6 @@ fn main() -> Result<()> {
         Cmd::Kld { m, base, reference, chunks, save } => kld(m, base, reference.as_ref(), *chunks, save.as_ref()),
         Cmd::Gen { m, prompt, n, raw } => gen(m, prompt, *n, *raw),
         Cmd::Selftest { m } => m.load()?.selftest(),
-        Cmd::Bench { m, prompt, tokens, n, raw, prompt_file } => bench(m, prompt, prompt_file.as_ref(), tokens, *n, *raw),
+        Cmd::Bench { m, prompt, tokens, n, raw, prompt_file, prompt_ids } => bench(m, prompt, prompt_file.as_ref(), prompt_ids.as_ref(), tokens, *n, *raw),
     }
 }

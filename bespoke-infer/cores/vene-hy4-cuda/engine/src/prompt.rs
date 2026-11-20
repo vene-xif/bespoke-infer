@@ -14,8 +14,11 @@ use cudarc::driver::sys;
 
 /// hg8's dynamic shared memory (Flash Next gguf.rs HG8_SMEM)
 const HG8_SMEM: u32 = 101_376;
-/// the indexed layers' keys a micro-batch may span on the tensor-core attention (past it: the per-token kernel)
+/// the indexed layers' keys a micro-batch may span on the masked tensor-core attention
 const DENSE_MAX: usize = 16384;
+/// gathered attention: tokens per launch and key slots per token (>= top-k + kpool, a multiple of 32)
+const GMB: usize = 16;
+const GKP: usize = 2080;
 
 pub struct PfBuf {
     pub c: usize,
@@ -82,6 +85,9 @@ pub struct PfBuf {
     vb16: u64,
     /// the sub-batch's absorbed queries in f16 [S][h][576] (written by the batched GEMM and the rope copy)
     qcat16: u64,
+    /// gathered attention (indexed layers at long context): per token its selected keys' K and V^T in f16
+    gk16: u64,
+    gvt16: u64,
     /// the sub-batch's keys in f16 (all rows its micro-batches see): K [n][576], V^T [512][ld]
 
     arena: Pinned,
@@ -193,6 +199,8 @@ impl PfBuf {
             dense_max: DENSE_MAX,
             kb16: h(hmax * g.kv_lora * g.nope())?,
             qcat16: h(s * hmax * g.kv_row())?,
+            gk16: h(GMB * GKP * 576)?,
+            gvt16: 0,
 
             vb16: h(hmax * g.v_mla * g.kv_lora)?,
             arena: Pinned::new(48 << 20)?,
@@ -581,7 +589,7 @@ impl Model {
         let (h, kr, kl) = (a.h, g.kv_row(), g.kv_lora);
         let d = &self.dev;
         let ldv = nkr.div_ceil(32) * 32;
-        d.launch("hy_kv_f16", (ldv as u32, 1, 1), 256, 0, &[A::P(a.kv), A::I(a.ring as i32), A::I(self.kv_rb as i32), A::I(k0 as i32), A::I(nkr as i32), A::P(pf.k16), A::P(pf.vt16), A::I(ldv as i32)])?;
+        d.launch("hy_kv_f16k", (ldv as u32, 1, 1), 256, 0, &[A::P(a.kv), A::I(a.ring as i32), A::I(self.kv_rb as i32), A::I(k0 as i32), A::I(nkr as i32), A::P(pf.k16), A::I(ldv as i32)])?;
         let rows = mn * h;
         self.hg7(pf.qcat16 + (m0 * h * kr * 2) as u64, rows, kr, &[(pf.k16, pf.sc, nkr, ldv, 0)])?;
         d.launch(
@@ -591,7 +599,14 @@ impl Model {
             0,
             &[A::P(pf.sc), A::I(ldv as i32), A::I(h as i32), A::I(nkr as i32), A::I(k0 as i32), A::P(pm), A::I(window as i32), A::P(mask), A::L(pf.dense_max as i64), A::F(scale), A::P(a.sinks), A::P(pf.p16), A::I(ldv as i32)],
         )?;
-        self.hg7(pf.p16, rows, ldv, &[(pf.vt16, pf.o + (m0 * h * kl * 4) as u64, kl, kl, 0)])
+        // O = P V, V the key rows' first 512 values (row-major, 576 apart; rows past nkr zero)
+        d.launch(
+            "hy_bg64_nn",
+            ((kl as u32).div_ceil(64), (rows as u32).div_ceil(64), 1),
+            128,
+            0,
+            &[A::P(pf.p16), A::L(ldv as i64), A::L(0), A::P(pf.k16), A::L(576), A::L(0), A::P(pf.o + (m0 * h * kl * 4) as u64), A::L(kl as i64), A::L(0), A::I(rows as i32), A::I(kl as i32), A::I(ldv as i32)],
+        )
     }
 
     /// (debug bisection) a layer half of the chunk through the token path's 8-row windows
@@ -782,7 +797,35 @@ impl Model {
                         &[A::P(pf.score), A::L(npool_ld as i64), A::P(pm), A::I(kp as i32), A::I(top as i32), A::P(pf.keys), A::I(maxk as i32), A::P(pf.knk)],
                     )?;
                     let nkr = pmax + 1;
-                    if !old_attn && nkr <= pf.dense_max {
+                    let gather_min: usize = std::env::var("HY4_PF_GATHER_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(4096);
+                    if !old_attn && nkr > gather_min {
+                        // gathered: each token's selected keys, batched GEMMs per token (16 at a time)
+                        let mut q0 = 0;
+                        while q0 < mn {
+                            let qn = GMB.min(mn - q0);
+                            let kt = pf.keys + ((q0 * maxk) * 4) as u64;
+                            let nkt = pf.knk + (q0 * 4) as u64;
+                            d.launch("hy_gather_k", (GKP as u32, qn as u32, 1), 128, 0, &[A::P(a.kv), A::I(self.kv_rb as i32), A::P(kt), A::I(maxk as i32), A::P(nkt), A::I(GKP as i32), A::P(pf.gk16)])?;
+                            let qrow = pf.qcat16 + (((m0 + q0) * h * kr) * 2) as u64;
+                            d.launch(
+                                "hy_bg32_nt",
+                                ((GKP as u32).div_ceil(64), (h as u32).div_ceil(32), qn as u32),
+                                128,
+                                0,
+                                &[A::P(qrow), A::L(kr as i64), A::L((h * kr) as i64), A::P(pf.gk16), A::L(576), A::L((GKP * 576) as i64), A::P(pf.sc), A::L(GKP as i64), A::L((h * GKP) as i64), A::I(h as i32), A::I(GKP as i32), A::I(kr as i32)],
+                            )?;
+                            d.launch("hy_softmax_nk", ((qn * h) as u32, 1, 1), 256, 0, &[A::P(pf.sc), A::I(GKP as i32), A::I(h as i32), A::P(nkt), A::F(scale), A::P(a.sinks), A::P(pf.p16), A::I(GKP as i32)])?;
+                            // O = P V with V = the gathered K rows' first 512 values (row-major [key][576])
+                            d.launch(
+                                "hy_bg32_nn",
+                                ((kl as u32).div_ceil(64), (h as u32).div_ceil(32), qn as u32),
+                                128,
+                                0,
+                                &[A::P(pf.p16), A::L(GKP as i64), A::L((h * GKP) as i64), A::P(pf.gk16), A::L(576), A::L((GKP * 576) as i64), A::P(pf.o + (((m0 + q0) * h * kl) * 4) as u64), A::L(kl as i64), A::L((h * kl) as i64), A::I(h as i32), A::I(kl as i32), A::I(GKP as i32)],
+                            )?;
+                            q0 += qn;
+                        }
+                    } else if !old_attn && nkr <= pf.dense_max {
                         d.launch("hy_dsa_mask", (mn as u32, 1, 1), 256, 0, &[A::P(pf.keys), A::I(maxk as i32), A::P(pf.knk), A::I(0), A::I(nkr as i32), A::P(pf.mask), A::L(pf.dense_max as i64)])?;
                         self.pf_attn_tc(pf, a, m0, mn, pm, 0, nkr, 0, pf.mask, scale)?;
                     } else {

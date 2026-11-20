@@ -1562,3 +1562,200 @@ extern "C" __global__ void hy_copy_cols_h(const float* __restrict__ src, long ld
     const size_t r = i / n, c = i % n;
     dst[r * ldd + c] = __float2half_rn(src[r * lds + c]);
 }
+
+// ------------------------------------------------------------------------------------------------ gathered attention (indexed layers, long context)
+// Token t's selected keys (keys[t][0 .. nk[t]), positions) as f16: K[t][i][576] and V^T[t][c][i] (c < 512), slots past nk
+// zero-filled up to kp. grid (kp, T), 128 threads.
+extern "C" __global__ void hy_gather_kv(const unsigned char* __restrict__ cache, int rb, const int* __restrict__ keys, int ldk,
+                                        const int* __restrict__ nk, int kp, __half* __restrict__ K, __half* __restrict__ VT)
+{
+    const int i = blockIdx.x, t = blockIdx.y;
+    __half* kt = K + ((size_t) t * kp + i) * 576;
+    __half* vt = VT + (size_t) t * 512 * kp;
+    if (i >= nk[t])
+    {
+        for (int c = threadIdx.x; c < 576; c += blockDim.x) kt[c] = __float2half_rn(0.f);
+        for (int c = threadIdx.x; c < 512; c += blockDim.x) vt[(size_t) c * kp + i] = __float2half_rn(0.f);
+        return;
+    }
+    const unsigned char* rp = cache + (size_t) keys[(size_t) t * ldk + i] * rb;
+    for (int c = threadIdx.x; c < 576; c += blockDim.x)
+    {
+        __half v;
+        if (c < 512)
+        {
+            v = __float2half_rn(__half2float(*(const __half*) (rp + 512 + 2 * (c >> 5))) * (float) (signed char) rp[c]);
+            vt[(size_t) c * kp + i] = v;
+        }
+        else
+            v = *(const __half*) (rp + 544 + 2 * (c - 512));
+        kt[c] = v;
+    }
+}
+// softmax over the first nk[t] slots of each (t, h) row with the head's sink -> P f16 (zeros past nk, up to ldP)
+extern "C" __global__ void __launch_bounds__(256) hy_softmax_nk(const float* __restrict__ S, int ldS, int H, const int* __restrict__ nk,
+                                                                float scale, const float* __restrict__ sinks, __half* __restrict__ P, int ldP)
+{
+    const int row = blockIdx.x, t = row / H, h = row % H, n = nk[t];
+    const float* s = S + (size_t) row * ldS;
+    __half* pr = P + (size_t) row * ldP;
+    float mx = sinks[h];
+    for (int j = threadIdx.x; j < n; j += blockDim.x) mx = fmaxf(mx, s[j] * scale);
+    __shared__ float red[32];
+    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = mx;
+    __syncthreads();
+    if (threadIdx.x < 32)
+    {
+        float v = threadIdx.x < (blockDim.x >> 5) ? red[threadIdx.x] : -HY_INF;
+        for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+        if (threadIdx.x == 0) red[0] = v;
+    }
+    __syncthreads();
+    mx = red[0];
+    __syncthreads();
+    float sum = 0.f;
+    for (int j = threadIdx.x; j < n; j += blockDim.x) sum += expf(s[j] * scale - mx);
+    sum = hy_block_sum(sum) + expf(sinks[h] - mx);
+    const float inv = 1.f / sum;
+    for (int j = threadIdx.x; j < ldP; j += blockDim.x) pr[j] = __float2half_rn(j < n ? expf(s[j] * scale - mx) * inv : 0.f);
+}
+
+// ------------------------------------------------------------------------------------------------ templated batched GEMM
+// C[z][m][n] = sum_k A[z][m][k] B[z](k, n): A f16 row-major (lda, z stride sa); B f16 either [n][k] (NT: ldb between
+// n rows) or [k][n] (NN: ldb between k rows); C f32 or f16. Block tile BM x 64, 4 warps (2 x 2), k steps of 32.
+template <int BM, bool NN, typename CT>
+__device__ __forceinline__ void hy_bgemm_t(const __half* __restrict__ A, long lda, long sa, const __half* __restrict__ B, long ldb, long sb,
+                                           CT* __restrict__ C, long ldc, long sc, int M, int N, int K)
+{
+    using namespace nvcuda;
+    constexpr int WM = BM / 2;          // rows per warp (16 or 32)
+    constexpr int FM = WM / 16;         // fragments along m per warp
+    __shared__ __align__(32) __half sA[BM][40];
+    __shared__ __align__(32) __half sBt[NN ? 32 : 64][NN ? 72 : 40];
+    __shared__ __align__(32) float sC[4][16][16];
+    const int z = blockIdx.z, m0 = blockIdx.y * BM, n0 = blockIdx.x * 64;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, wm = (warp >> 1) * WM, wn = (warp & 1) * 32;
+    const __half* a = A + (size_t) z * sa;
+    const __half* b = B + (size_t) z * sb;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[FM][2];
+#pragma unroll
+    for (int i = 0; i < FM; ++i)
+#pragma unroll
+        for (int j = 0; j < 2; ++j) wmma::fill_fragment(acc[i][j], 0.f);
+    for (int k0 = 0; k0 < K; k0 += 32)
+    {
+        for (int i = threadIdx.x; i < BM * 4; i += blockDim.x)
+        {
+            const int r = i >> 2, c = (i & 3) * 8;
+            uint4 va = make_uint4(0, 0, 0, 0);
+            if (m0 + r < M) va = *(const uint4*) (a + (size_t) (m0 + r) * lda + k0 + c);
+            *(uint4*) &sA[r][c] = va;
+        }
+        if (NN)
+            for (int i = threadIdx.x; i < 32 * 8; i += blockDim.x)
+            {
+                const int r = i >> 3, c = (i & 7) * 8;   // k row r, n columns c .. c + 7
+                uint4 vb = make_uint4(0, 0, 0, 0);
+                if (k0 + r < K && n0 + c < N) vb = *(const uint4*) (b + (size_t) (k0 + r) * ldb + n0 + c);
+                *(uint4*) &sBt[r][c] = vb;
+            }
+        else
+            for (int i = threadIdx.x; i < 64 * 4; i += blockDim.x)
+            {
+                const int r = i >> 2, c = (i & 3) * 8;
+                uint4 vb = make_uint4(0, 0, 0, 0);
+                if (n0 + r < N) vb = *(const uint4*) (b + (size_t) (n0 + r) * ldb + k0 + c);
+                *(uint4*) &sBt[r][c] = vb;
+            }
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < 32; kk += 16)
+        {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa[FM];
+#pragma unroll
+            for (int i = 0; i < FM; ++i) wmma::load_matrix_sync(fa[i], &sA[wm + 16 * i][kk], 40);
+            if constexpr (NN)
+            {
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> fb[2];
+#pragma unroll
+                for (int j = 0; j < 2; ++j) wmma::load_matrix_sync(fb[j], &sBt[kk][wn + 16 * j], 72);
+#pragma unroll
+                for (int i = 0; i < FM; ++i)
+#pragma unroll
+                    for (int j = 0; j < 2; ++j) wmma::mma_sync(acc[i][j], fa[i], fb[j], acc[i][j]);
+            }
+            else
+            {
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb[2];
+#pragma unroll
+                for (int j = 0; j < 2; ++j) wmma::load_matrix_sync(fb[j], &sBt[wn + 16 * j][kk], 40);
+#pragma unroll
+                for (int i = 0; i < FM; ++i)
+#pragma unroll
+                    for (int j = 0; j < 2; ++j) wmma::mma_sync(acc[i][j], fa[i], fb[j], acc[i][j]);
+            }
+        }
+        __syncthreads();
+    }
+    CT* c = C + (size_t) z * sc;
+#pragma unroll
+    for (int i = 0; i < FM; ++i)
+#pragma unroll
+        for (int j = 0; j < 2; ++j)
+        {
+            const int r0 = m0 + wm + 16 * i, c0 = n0 + wn + 16 * j;
+            wmma::store_matrix_sync(&sC[warp][0][0], acc[i][j], 16, wmma::mem_row_major);
+            __syncwarp();
+            for (int e = lane; e < 256; e += 32)
+            {
+                const int rr = r0 + (e >> 4), cc = c0 + (e & 15);
+                if (rr < M && cc < N)
+                {
+                    if constexpr (sizeof(CT) == 2) c[(size_t) rr * ldc + cc] = __float2half_rn(sC[warp][e >> 4][e & 15]);
+                    else c[(size_t) rr * ldc + cc] = sC[warp][e >> 4][e & 15];
+                }
+            }
+            __syncwarp();
+        }
+}
+#define HY_BG(NAME, BM, NN)                                                                                                         \
+    extern "C" __global__ void __launch_bounds__(128) NAME(const __half* A, long lda, long sa, const __half* B, long ldb, long sb,  \
+                                                           float* C, long ldc, long sc, int M, int N, int K)                       \
+    { hy_bgemm_t<BM, NN, float>(A, lda, sa, B, ldb, sb, C, ldc, sc, M, N, K); }
+HY_BG(hy_bg32_nt, 32, false)
+HY_BG(hy_bg32_nn, 32, true)
+HY_BG(hy_bg64_nn, 64, true)
+// gathered keys, K rows only (V is the K rows' first 512 values, read row-major by the NN GEMM): grid (kp, T)
+extern "C" __global__ void hy_gather_k(const unsigned char* __restrict__ cache, int rb, const int* __restrict__ keys, int ldk,
+                                       const int* __restrict__ nk, int kp, __half* __restrict__ K)
+{
+    const int i = blockIdx.x, t = blockIdx.y;
+    __half* kt = K + ((size_t) t * kp + i) * 576;
+    if (i >= nk[t])
+    {
+        for (int c = threadIdx.x; c < 576; c += blockDim.x) kt[c] = __float2half_rn(0.f);
+        return;
+    }
+    const unsigned char* rp = cache + (size_t) keys[(size_t) t * ldk + i] * rb;
+    for (int c = threadIdx.x; c < 576; c += blockDim.x)
+        kt[c] = c < 512 ? __float2half_rn(__half2float(*(const __half*) (rp + 512 + 2 * (c >> 5))) * (float) (signed char) rp[c])
+                        : *(const __half*) (rp + 544 + 2 * (c - 512));
+}
+// the latent rows of positions k0 .. k0 + n as f16 K [ld rows][576] (rows past n zero), no transpose (dense masked path)
+extern "C" __global__ void hy_kv_f16k(const unsigned char* __restrict__ cache, int ring, int rb, int k0, int n, __half* __restrict__ K, int ld)
+{
+    const int j = blockIdx.x;
+    if (j >= ld) return;
+    __half* kt = K + (size_t) j * 576;
+    if (j >= n)
+    {
+        for (int c = threadIdx.x; c < 576; c += blockDim.x) kt[c] = __float2half_rn(0.f);
+        return;
+    }
+    const int p = k0 + j;
+    const unsigned char* rp = cache + (size_t) (ring > 0 ? p % ring : p) * rb;
+    for (int c = threadIdx.x; c < 576; c += blockDim.x)
+        kt[c] = c < 512 ? __float2half_rn(__half2float(*(const __half*) (rp + 512 + 2 * (c >> 5))) * (float) (signed char) rp[c])
+                        : *(const __half*) (rp + 544 + 2 * (c - 512));
+}

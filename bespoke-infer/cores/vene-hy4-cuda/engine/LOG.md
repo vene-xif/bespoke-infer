@@ -100,3 +100,14 @@ floor 0.25-0.27):
   of compute.
 - Not yet covered: prompts whose indexed layers see > 16k keys fall back to the per-token CUDA-core kernel (next:
   gathered tensor-core attention).
+
+## H-009 · Depth inputs; gathered tensor-core attention for indexed layers at long context (2026-11-20)
+- `tools/hy4/depth_ids.py` → `/mnt/barbara/bespoke/sim/hy4/depth/{8k,32k,128k,256k}.ids` (code from deep200k + repo
+  Rust for 256k, one templated user turn, thinking on); `bench --prompt-ids`.
+- First depth runs: 8k 913 tok/s (chunk 2 5.5 s vs chunk 1 3.3 s), 32k 762 tok/s; decode 22-24 tok/s (fewer residents:
+  3,239 — the prompt path's staging halves).
+- Indexed layers with more than 4,096 visible keys (`HY4_PF_GATHER_MIN`): each token's selected rows gathered
+  (`hy_gather_k`, K rows only) and two batched WMMA GEMMs per token — S = Q·Kᵀ (32-row tiles, `hy_bg32_nt`) and O = P·V
+  with V read row-major from the same K rows (`hy_bg32_nn`, no transposed copy). The first version wrote Vᵀ with
+  uncoalesced 2-byte stores (1.89 s per 8k prompt); the NN form removed it. The dense masked path's PV moved to the NN
+  GEMM as well. 8k: **1,110 tok/s** (chunk 2 3.8 s); KL chunk 0 0.247.
