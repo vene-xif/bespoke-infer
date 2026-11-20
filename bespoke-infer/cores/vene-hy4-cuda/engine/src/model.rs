@@ -1151,7 +1151,7 @@ impl Model {
             (t as u32, 1, 1),
             512,
             0,
-            &[A::P(s.x), A::P(s.eg_kvo), A::P(l.eg_kv_b), A::I(hc as i32), A::I(e as i32), A::P(l.eg_gate), A::P(l.eg_gamma), A::P(l.eg_hcs), A::P(s.eg_valid), A::F(eps)],
+            &[A::P(s.x), A::P(s.eg_kvo), A::P(l.eg_kv_b), A::I(hc as i32), A::I(e as i32), A::P(l.eg_gate), A::P(l.eg_gamma), A::P(l.eg_hcs), A::P(s.eg_valid), A::F(eps), A::F(crate::geo::engram_eps_qk())],
         )
     }
 

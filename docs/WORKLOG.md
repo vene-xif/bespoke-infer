@@ -2373,3 +2373,7 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
 
 ## 2026-11-20 — Hy4: CPU pipe chunks (kept), low-weight miss skipping (rejected) (H-014) (Claude)
 - Next: GPU trims (plan2, glue), embedding to host / reserve, then DFly2; 128k/256k measurements; Maya baseline.
+
+## 2026-11-20 — Hy4: BF16 reference KL, Engram eps fix (H-015) (Claude)
+- Done: BF16 KL base downloaded (owner OK); ours 0.958 → 0.454 with the BF16 Engram key/query eps (default now); Maya 0.965.
+- Next: explain the remaining 0.45 (Transformers F32 reference, per-layer diff); then decode work resumes.

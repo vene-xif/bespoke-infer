@@ -166,3 +166,15 @@ floor 0.25-0.27):
 - `HY4_SKIP_W` (off): missed experts with routing weight below w (weights sum to 3.998) get no fetch / CPU work.
   Skipped picks per token / decode ms / KL vs Maya (2 chunks, base 0.120): 0.12 → 13.8 / −1 / 0.144; 0.16 → 54.6 / −3.5 /
   0.177; 0.20 → 119 / −5 / 0.304 (median KL 0.0048 → 0.0082 / 0.0138). Too lossy for the gain; stays off.
+
+## H-015 · KL against a BF16 reference; the Engram gate's key / query norm eps (2026-11-20)
+- Reference: `hy4flash-bf16-base.kld` (huggingface jesdga/basalt-kld-bases; Tencent's BF16 checkpoint through llama.cpp
+  0a054d0b0 `llama-perplexity`, wikitext-2, 100 × 512 tokens, rows 256-510, BOS at position 0; its Engram key/query norm
+  eps patched to vLLM's), in `/mnt/barbara/bespoke/refs/hy4/`. Our `kld` reads it as is (base = reference).
+- vLLM's Engram gate norms (`norm_key`, `norm_query`) are `nn.RMSNorm` without an eps → the activation dtype's machine eps,
+  BF16's 0.0078125 in the release; the lookup and value norms set FP32's explicitly. Maya (and we, copying it) used FP32's
+  for all. Every other norm in vLLM's Hy4 sets its eps explicitly and matches ours.
+- KL vs the BF16 base (25,500 rows): ours FP32 eps **0.958** (top-1 73.9 %, PPL 19.42); ours BF16 key/query eps **0.454**
+  (top-1 80.5 %, PPL 20.21); Maya-hy4 (FP32) **0.965** (73.6 %, PPL 19.37); reference PPL 18.57. Default now BF16's
+  (`HY4_ENGRAM_EPS_QK` overrides). Calibration: AtomicChat's llama.cpp Q8_0 vs their BF16 base scores 0.136 (4096-token
+  chunks) — the model is unusually sensitive. The remaining 0.45 is not explained yet (llama.cpp port vs ours).

@@ -724,7 +724,7 @@ extern "C" __global__ void hy_engram_rows(const unsigned char* __restrict__ rows
 // / sqrt(E). A block (512 threads) a token.
 extern "C" __global__ void hy_engram_mix(float* __restrict__ x, const float* __restrict__ kv, const float* __restrict__ kv_b, int hc,
                                          int E, const float* __restrict__ egate, const float* __restrict__ gamma,
-                                         const float* __restrict__ hcs, const float* __restrict__ valid, float eps)
+                                         const float* __restrict__ hcs, const float* __restrict__ valid, float eps, float eps_qk)
 {
     __shared__ float s_gate[8];
     __shared__ float s_rv;
@@ -747,7 +747,8 @@ extern "C" __global__ void hy_engram_mix(float* __restrict__ x, const float* __r
         sd = hy_block_sum(sd);
         if (threadIdx.x == 0)
         {
-            const float rx = 1.0f / sqrtf(sx / (float) E + eps), rk = 1.0f / sqrtf(sk / (float) E + eps);
+            // the gate's key / query norms: eps_qk (vLLM's nn.RMSNorm without eps: the activation dtype's machine eps)
+            const float rx = 1.0f / sqrtf(sx / (float) E + eps_qk), rk = 1.0f / sqrtf(sk / (float) E + eps_qk);
             const float dot = sd * rx * rk / sqrtf((float) E);
             const float mag = sqrtf(fmaxf(fabsf(dot), 1e-6f));
             s_gate[s] = hy_sigmoid(dot < 0.0f ? -mag : mag);

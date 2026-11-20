@@ -646,7 +646,7 @@ impl Model {
                 (ts as u32, 1, 1),
                 512,
                 0,
-                &[A::P(pf.x + (t0 * hc * e * 4) as u64), A::P(pf.eg_kvo), A::P(kvb), A::I(hc as i32), A::I(e as i32), A::P(gate), A::P(gamma), A::P(hcs), A::P(pf.eg_valid + (t0 * 4) as u64), A::F(eps)],
+                &[A::P(pf.x + (t0 * hc * e * 4) as u64), A::P(pf.eg_kvo), A::P(kvb), A::I(hc as i32), A::I(e as i32), A::P(gate), A::P(gamma), A::P(hcs), A::P(pf.eg_valid + (t0 * 4) as u64), A::F(eps), A::F(crate::geo::engram_eps_qk())],
             )?;
             t0 += ts;
         }

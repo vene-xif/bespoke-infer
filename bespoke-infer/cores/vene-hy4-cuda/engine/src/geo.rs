@@ -194,3 +194,12 @@ impl Geo {
         (self.kv_lora + self.kv_lora / 16 + 2 * self.rope + 15) / 16 * 16
     }
 }
+
+/// The Engram gate's key / query RMSNorm eps. Tencent's reference (vLLM hy_v4_flash engram.py) builds them as
+/// nn.RMSNorm without an eps, so they take the activation dtype's machine eps: BF16's 0.0078125 in the BF16 release; the
+/// lookup and value norms set FP32's explicitly. Default BF16's (H-015: KL vs the BF16 base 0.958 -> 0.454; Maya, with
+/// FP32's, 0.965); HY4_ENGRAM_EPS_QK overrides.
+pub fn engram_eps_qk() -> f32 {
+    static V: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("HY4_ENGRAM_EPS_QK").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0078125))
+}
