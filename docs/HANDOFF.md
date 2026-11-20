@@ -145,6 +145,9 @@ nothing running. Results so far (engine LOG L-230..L-233):
 | #11.1 skip early flush in mtp_run | crashed: the flush protects staging slots the draft reuses | rejected, reverted (L-231) |
 | #1 GGUF decode kernels (neon/opts 285e738) | byte-identical; as drafted no faster, several kernels 6-18 % slower (ncu); refined: route_plan −14 %, cpu_gather −6 %, IQ2_S guq still +3.8 %; served ≈ −1 % (noise) | refined version kept (L-232/233) |
 | #2.1 BESPOKE_QSA_G=1 at depth | byte-identical; 128k −4.5 / −0.2 %, 256k −2.0 / −0.8 % | **on in the bundle** (L-233) |
+| Cold-256k prefill OOM fix (`4887389`, `a828d86`) | drop `pend`/`logits`/`ng_all` before MoE + `ensure_kv_inner(..., false)` in prefill; cold 8k→256k passes (`pf256k` 2,771 tok/s, peak 24,049 MiB, 6,831 residents) | **kept, on** (`vfc-oomfix`, L-234) |
+| #3 CPU-tier overhaul (`62871c1`, `1e51b97`, `68daa64`) | bisected `neon/opts` on i5-12400F (hard DDR4-3200 floor ~58 µs/expert); kept lock-free `SpinPool`, zero-alloc doorbell, `CpuScratch`, `quantize_fast`, 2-row L1d `dot2_sb_n1` (`N==1`). `cpu_gguf_bench` 66.2→64.4 / 71.1→70.7 / 81.8→81.1 µs; `dfab.sh` byte-identical; served greedy 128k 11.90→11.72 ms/t (−1.5%) | **kept, on** (`BESPOKE_CPU_FAST=0` off, `vfc-cpu3`, L-235) |
+| #2.2 QSA select rewrite (`c725839`, `a6372ea`) | 2-pass coalesced `float4` radix + SMEM bitonic sort (`qsa_select3`); standalone 3090 100% bit-exact, 2.05–2.91× faster at 128k–256k (150→73 µs T=4, 223→76 µs T=64) | **in progress** (`vfc-qsa4` building/gating, `BESPOKE_QSA_SEL=2` old) |
 
 Earlier the same day: draft-policy calibration closed — default policy kept (L-229; WORKLOG entry).
 neon/opts (worktree /home/vene/Projects/Bespoke-neon) holds another agent's unmeasured drafts: use as reference
@@ -156,22 +159,15 @@ The audit's estimates run high (#1 was billed 1.2-2.2 ms / round and delivered �
 own measurements. The open gap is decode at depth (128k −10 % sampled, g14) and greedy; about half of it is per-row
 verify cost (CPU-tier wait + PCIe staging; CPU forward per post ~145 µs at 8k → ~195 µs at 128k).
 
-1. **Cold-256k OOM fix (reliability, small).** A 256k request right after short ones ran out of VRAM mid-prefill: an
-   elastic pool was lent after the KV growth (pos 212,992), then a prefill pass's 320 MB buffer failed
-   (sim/depth/calib-race1-oom). Likely fix: no elastic lending while a prefill is in progress. Gate: the cold jump
-   (8k then 256k) completes; served A/B neutral.
-2. **#3 CPU-tier overhaul.** Largest measured component. Draft on neon/opts 1f04a23 (lock-free SpinPool, zero-alloc
-   CpuScratch, monomorphized AVX-VNNI kernels, SIGNED_IQ3XXS / G_KV4_U8, 2-row blocking, AVX2 SwiGLU, pipeline order,
-   doorbell false sharing). Port piece by piece; bisect offline with `target/release/cpu_gguf_bench` (CPU only), then
-   sim/dfab.sh (exact: int8) + served A/B. If it reaches ~50 µs / expert, re-test a CPU share above cap 2 (cuts staging).
-3. **#2.2 QSA select rewrite + fp16 block keys at depth.** Builds on QSA_G (L-233). qsa_select_core: 2-pass coalesced
-   radix (exact); fp16 block keys: KL gate. Measure at 128k / 256k.
-4. **#7 deferred GDN commit** (~113 MB / round saved at every depth; byte-identical claim; risk: rollback ordering).
-5. **#5 graph hygiene, in between:** wire the merged gate_sg weight (also frees 128 MiB), drop duplicate gq_quant,
-   fused MTP residual — each small, byte-identical (sim/dfab.sh + sim/ncutd.sh).
-6. Loose ends: bisect the IQ2_S guq regression of #1 (+3.8 %: sapply_b vs smask4, codebook load placement,
-   __forceinline__ bodies); explain 128k text differences between builds (suspect free VRAM → elastic → residency).
-7. After per-row verify cost drops: re-run the draft calibration (log + race, window costs from real-policy runs, L-229).
+1. **[x] Cold-256k OOM fix (L-234, `4887389`/`a828d86`, `vfc-oomfix`).** Done & verified: dropped `pend`/`logits`/`ng_all` before MoE + `ensure_kv_inner(..., false)` in prefill; cold 8k→256k completes cleanly (`pf256k` 2,771 tok/s, peak 24,049 MiB, 6,831 residents).
+2. **[x] #3 CPU-tier overhaul (L-235, `62871c1`/`1e51b97`/`68daa64`, `vfc-cpu3`).** Done & verified: bisected `neon/opts` on live i5-12400F; DDR4-3200 physical floor for 2.08 MiB/expert at ~36–38 GB/s is ~58 µs/expert (`~195 µs/post` at 128k is DDR4 contention with KV/PCIe, so raising CPU cap > 2 won't help). Kept exact wins (`SpinPool`, zero-alloc doorbell, `CpuScratch`, `quantize_fast`, 2-row L1d `dot2_sb_n1` for `N==1`): `cpu_gguf_bench` 66.2→64.4 / 71.1→70.7 / 81.8→81.1 µs, `dfab.sh` byte-identical, served greedy 128k 11.90→11.72 ms/t (−1.5%).
+3. **[~] #2.2 QSA select rewrite + fp16 block keys at depth.**
+   - `qsa_select3` 2-pass coalesced `float4` radix + SMEM bitonic sort (`a6372ea`): building `vfc-qsa4` on VENE; standalone 3090 100% bit-exact, 2.05–2.91× faster at 128k–256k (next: `dfab.sh` + `dabl.sh qsa4` at 128k,256k + LOG L-236).
+   - Next sub-item (#2.1b): opt-in `BESPOKE_QSA_BK_F16=1` storing `st.block_keys` as `half` (halves `qsa_score_g`/`qsa_score_tc` DRAM + frees ~192 MiB VRAM / ~90 extra elastic experts at 256k); gate with KL + served A/B at 128k/256k.
+4. **[ ] #7 deferred GDN commit + `gdn_rows` barrier cut** (~75.5 MB/round saved + 13→3 barriers/token, byte-identical; double-buffer `g_terms` for zero cross-block race on `t_kk`).
+5. **[ ] #5 graph hygiene:** wire merged `.mlp.gate_sg.weight` (also frees 128 MiB), share `(&xq, &xd)` with shared expert (drop 48 duplicate `gq_quant`), fused MTP residual + skip dead indexer when `mw > 0` — each small, byte-identical (`sim/dfab.sh` + `sim/ncutd.sh`).
+6. **[ ] Loose ends:** bisect the `IQ2_S` `guq` regression of #1 (+3.8%: `sapply_b` vs `smask4`, codebook load placement, `__forceinline__` bodies). (128k/256k text differences between builds confirmed to be free VRAM → elastic slot count → residency hash → CPU/GPU split.)
+7. **[ ] Re-run draft calibration / `sim/gate.sh` vs Strata** after per-row verify cost drops.
 
 Method (keep): every change a toggle or an A/B between builds (BIN= in sim/dabl.sh, binaries in
 /mnt/barbara/bespoke/bin); exactness via sim/dfab.sh; kernel time via sim/ncutd.sh (clock-locked); served greedy A/B on
@@ -186,12 +182,7 @@ same-text pairs only (text can differ run to run at 32k+); write what was tried 
 
 ## 9. Machine state right now
 
-- **VENE:** build/bench worktree `/mnt/barbara/bespoke/wt-plan` (branch wip/vene-plan): push main from cherry, then
-  `git -c user.email=kszmit24@gmail.com merge main` there; build `cargo build --release -p vene-flashnext-cuda -p
-  bespoke-shell` under `flock /mnt/barbara/bespoke/gpu.lock` (`source ~/.cargo/env` first). Served A/Bs:
-  `sim/dabl.sh TAG "arm:VAR=v,..."` (POINTS, SEEDS, MODE), results `sim/abres.py`; calibration `sim/calib.sh`;
-  Strata head-to-head `sim/gate.sh` / `sim/gate2.sh` (candidate config). Never `pgrep -f`/`pkill -f` with a pattern
-  from your own command line (killed my ssh twice on 2026-11-19).
-- **cherry:** nothing of ours running. Worktrees: /home/vene/Projects/Bespoke-neon (neon/opts), Bespoke-wt (docs).
+- **VENE:** `maya.service` and `strata.service` stopped; GPU free for benchmarking. Saved binaries in `/mnt/barbara/bespoke/bin/`: `vfc-b5a8cf0`, `vfc-neon1`, `vfc-neon2`, `vfc-oomfix`, `vfc-cpu3`, `vfc-qsa3` (`vfc-qsa4` building). Build/bench worktree `/mnt/barbara/bespoke/wt-plan` (branch wip/vene-plan): push main from cherry, then `git -c user.email=kszmit24@gmail.com merge main` there; build `cargo build --release -p vene-flashnext-cuda` under `flock /mnt/barbara/bespoke/gpu.lock` (`source ~/.cargo/env` first). Served A/Bs: `sim/dabl.sh TAG "arm:VAR=v,..."` (POINTS, SEEDS, MODE), results `sim/abres.py`; calibration `sim/calib.sh`; Strata head-to-head `sim/gate.sh` / `sim/gate2.sh`. Never `pgrep -f`/`pkill -f` with a pattern from your own command line.
+- **cherry:** nothing of ours running. Worktrees: `/home/vene/Projects/Bespoke-neon` (`neon/opts`), `Bespoke-wt` (docs).
 
-_Last updated: 2026-11-20 (pivot to the Sage core on CHERRY; neon work handed to Gemini)._
+_Last updated: 2026-11-20 02:07 (Gemini: #1 cold-256k OOM fix & #2 CPU-tier overhaul done; #3 qsa_select3 2-pass bitonic building on VENE)._
