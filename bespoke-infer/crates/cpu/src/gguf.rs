@@ -50,6 +50,61 @@ static G_IQ2S: [u64; 1024] = IQ2S_GRID;
 static G_IQ3XXS: [u32; 256] = IQ3XXS_GRID;
 static G_KV4: [i8; 16] = KVALUES_IQ4NL;
 
+/// Biased unsigned IQ4_NL codebook (`KVALUES_IQ4NL[i] + 128`, values in `[1..241]`): lets `vpdpbusd` dot directly
+/// against signed `x_i8` with zero `vpsignb` on weights or activations, correcting once per 32-block by `-128 * sum(x)`.
+static G_KV4_U8: [u8; 16] = {
+    let mut t = [0u8; 16];
+    let mut i = 0;
+    while i < 16 {
+        t[i] = (KVALUES_IQ4NL[i] as i32 + 128) as u8;
+        i += 1;
+    }
+    t
+};
+
+/// 16 KiB signed IQ3_XXS codebook `[sign_nibble * 256 + grid_byte]` -> 4 packed signed `i8` weights in `[-62, 62]`.
+/// Collapses `vpgatherdd` + `vpgatherdq` into 1 `vpgatherdd` and eliminates per-row `vpsignb` when dotted against
+/// unsigned `x_u8 = x_i8 + 128` (`2 * 255 * 62 = 31,620 <= 32,767`, zero `vpmaddubsw` saturation).
+static SIGNED_IQ3XXS: [u32; 4096] = {
+    let mut t = [0u32; 4096];
+    let mut sn = 0usize;
+    while sn < 16 {
+        let mut g = 0usize;
+        while g < 256 {
+            let gw = IQ3XXS_GRID[g];
+            let mut out = 0u32;
+            let mut k = 0usize;
+            while k < 4 {
+                let mag = ((gw >> (8 * k)) & 0xff) as i32;
+                let v = if ((sn >> k) & 1) != 0 { -mag } else { mag };
+                out |= ((v as i8) as u8 as u32) << (8 * k);
+                k += 1;
+            }
+            t[sn * 256 + g] = out;
+            g += 1;
+        }
+        sn += 1;
+    }
+    t
+};
+
+/// 2 KiB sign table for IQ2_S: sign byte `s` -> 8 bytes of `0xFF` (bit set) / `0x01` (bit clear) for `vpsignb`.
+static SIGNS_8: [u64; 256] = {
+    let mut t = [0u64; 256];
+    let mut s = 0usize;
+    while s < 256 {
+        let mut r = 0u64;
+        let mut k = 0usize;
+        while k < 8 {
+            r |= (if ((s >> k) & 1) != 0 { 0xFFu64 } else { 0x01u64 }) << (8 * k);
+            k += 1;
+        }
+        t[s] = r;
+        s += 1;
+    }
+    t
+};
+
 /// u8 × s8 dot products accumulated into 8 i32 lanes (`vpdpbusd`, AVX-VNNI, VEX-encoded; by intrinsic: LLVM has no
 /// equivalent pair to split it into).
 #[inline]
@@ -513,11 +568,788 @@ const GU_UNIT: usize = 8;
 /// cheaper than a third barrier). All jobs of a post are one layer's (one type pair).
 static SPIN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// BESPOKE_CPU_FAST=0 (or BESPOKE_AB_FEATURE=oldcpu): fall back to the baseline CPU forward path.
+fn fast_cpu() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("BESPOKE_CPU_FAST").as_deref() != Ok("0")) && !crate::ab_feature("oldcpu")
+}
+
+/// 64-byte aligned cache-line padded atomic to eliminate false sharing across worker cores.
+#[repr(align(64))]
+struct PadAtomicUsize(std::sync::atomic::AtomicUsize);
+#[repr(align(64))]
+struct PadAtomicBool(std::sync::atomic::AtomicBool);
+
+/// 64-byte aligned reusable buffer (avoids per-post heap allocations and guarantees AVX2 loads never cross lines).
+struct AlignedVec<T: Copy> {
+    ptr: *mut T,
+    cap: usize,
+}
+impl<T: Copy> AlignedVec<T> {
+    fn new() -> Self {
+        Self { ptr: std::ptr::null_mut(), cap: 0 }
+    }
+    fn ensure(&mut self, len: usize) -> &mut [T] {
+        if len > self.cap {
+            let new_cap = len.next_power_of_two().max(64);
+            let align = 64usize.max(std::mem::align_of::<T>());
+            let new_layout = std::alloc::Layout::from_size_align(new_cap * std::mem::size_of::<T>(), align).unwrap();
+            let new_ptr = unsafe { std::alloc::alloc_zeroed(new_layout) as *mut T };
+            assert!(!new_ptr.is_null(), "AlignedVec alloc failed");
+            if !self.ptr.is_null() {
+                let old_layout = std::alloc::Layout::from_size_align(self.cap * std::mem::size_of::<T>(), align).unwrap();
+                unsafe { std::alloc::dealloc(self.ptr as *mut u8, old_layout) };
+            }
+            self.ptr = new_ptr;
+            self.cap = new_cap;
+        }
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, len) }
+    }
+}
+impl<T: Copy> Drop for AlignedVec<T> {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            let align = 64usize.max(std::mem::align_of::<T>());
+            let layout = std::alloc::Layout::from_size_align(self.cap * std::mem::size_of::<T>(), align).unwrap();
+            unsafe { std::alloc::dealloc(self.ptr as *mut u8, layout) };
+        }
+    }
+}
+
+struct CpuScratch {
+    xq: AlignedVec<i8>,
+    xu: AlignedVec<u8>,
+    xd: AlignedVec<f32>,
+    xs: AlignedVec<i32>,
+    hb: AlignedVec<f32>,
+    hq: AlignedVec<i8>,
+    hd: AlignedVec<f32>,
+    hs: AlignedVec<i32>,
+    starts: Vec<usize>,
+    xr: Vec<XRowFast>,
+    hr: Vec<XRow>,
+    done: Vec<PadAtomicUsize>,
+    ready: Vec<PadAtomicBool>,
+    gu_ctr: Vec<PadAtomicUsize>,
+    dn_ctr: Vec<PadAtomicUsize>,
+}
+impl CpuScratch {
+    fn new() -> Self {
+        Self {
+            xq: AlignedVec::new(),
+            xu: AlignedVec::new(),
+            xd: AlignedVec::new(),
+            xs: AlignedVec::new(),
+            hb: AlignedVec::new(),
+            hq: AlignedVec::new(),
+            hd: AlignedVec::new(),
+            hs: AlignedVec::new(),
+            starts: Vec::with_capacity(16),
+            xr: Vec::with_capacity(64),
+            hr: Vec::with_capacity(64),
+            done: Vec::new(),
+            ready: Vec::new(),
+            gu_ctr: Vec::new(),
+            dn_ctr: Vec::new(),
+        }
+    }
+}
+
+thread_local! {
+    static CPU_SCRATCH: std::cell::RefCell<CpuScratch> = std::cell::RefCell::new(CpuScratch::new());
+}
+
+#[derive(Clone, Copy)]
+struct XRowFast {
+    q: *const i8,
+    u: *const u8, // q ^ 0x80 == (q as i32 + 128) as u8
+    d: *const f32,
+}
+unsafe impl Send for XRowFast {}
+unsafe impl Sync for XRowFast {}
+
+/// Fast 8-wide AVX2 FMA `silu(g) * u = g / (1 + exp(-g)) * u` (Cephes degree-5 range-reduced polynomial, <5e-7 rel err).
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn avx2_silu_mul_8(g: __m256, u: __m256) -> __m256 {
+    let x = _mm256_max_ps(_mm256_min_ps(_mm256_sub_ps(_mm256_setzero_ps(), g), _mm256_set1_ps(88.3762626647949f32)),
+                          _mm256_set1_ps(-88.3762626647949f32));
+    let log2e = _mm256_set1_ps(1.44269504088896341f32);
+    let n = _mm256_round_ps(_mm256_mul_ps(x, log2e), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    // Cody-Waite range reduction: r = x - n * ln(2)
+    let r = _mm256_fnmadd_ps(n, _mm256_set1_ps(0.693359375f32), x);
+    let r = _mm256_fnmadd_ps(n, _mm256_set1_ps(-2.12194440e-4f32), r);
+    // Degree-5 minimax polynomial for exp(r) on [-ln2/2, ln2/2]
+    let mut p = _mm256_set1_ps(1.9875691500e-4f32);
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.3981999507e-3f32));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(8.3334519073e-3f32));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(4.1665795894e-2f32));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.6666665459e-1f32));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(5.0000001201e-1f32));
+    let r2 = _mm256_mul_ps(r, r);
+    let poly = _mm256_fmadd_ps(p, r2, _mm256_add_ps(r, _mm256_set1_ps(1.0f32)));
+    // Scale by 2^n via IEEE-754 exponent bits
+    let ni = _mm256_cvtps_epi32(n);
+    let pow2n = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(ni, _mm256_set1_epi32(127)), 23));
+    let exp_neg_g = _mm256_mul_ps(poly, pow2n);
+    let denom = _mm256_add_ps(_mm256_set1_ps(1.0f32), exp_neg_g);
+    _mm256_mul_ps(_mm256_div_ps(g, denom), u)
+}
+
+/// Single-pass AVX2 quantization: computes `q` (`i8`), optionally `xu = q ^ 0x80` (`u8 = q + 128`), and optionally
+/// per-32 sums `s` in-register (zero second load pass over `q`).
+#[target_feature(enable = "avx2,fma,avxvnni")]
+unsafe fn quantize_fast_avx2<const NEED_XU: bool, const NEED_SUM: bool>(
+    ty: u32, x: &[f32], q: &mut [i8], xu: &mut [u8], d: &mut [f32], s: &mut [i32],
+) {
+    let qb = qb_of(ty);
+    let absm = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffff));
+    let perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    let xor80 = _mm256_set1_epi8(0x80u8 as i8);
+    let ones = _mm256_set1_epi8(1);
+    for b in 0..x.len() / qb {
+        let xs = x.as_ptr().add(b * qb);
+        let mut m = _mm256_setzero_ps();
+        for i in (0..qb).step_by(8) {
+            m = _mm256_max_ps(m, _mm256_and_ps(_mm256_loadu_ps(xs.add(i)), absm));
+        }
+        let amax = hmax(m);
+        let sc = amax / 127.0;
+        let inv = _mm256_set1_ps(if sc > 0.0 { 1.0 / sc } else { 0.0 });
+        d[b] = sc;
+        let qo = q.as_mut_ptr().add(b * qb);
+        let uo = if NEED_XU { xu.as_mut_ptr().add(b * qb) } else { std::ptr::null_mut() };
+        for c in (0..qb).step_by(32) {
+            let v = |i: usize| _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(xs.add(c + 8 * i)), inv));
+            let p = _mm256_packs_epi16(_mm256_packs_epi32(v(0), v(1)), _mm256_packs_epi32(v(2), v(3)));
+            let p = _mm256_permutevar8x32_epi32(p, perm);
+            _mm256_storeu_si256(qo.add(c) as *mut __m256i, p);
+            if NEED_XU {
+                _mm256_storeu_si256(uo.add(c) as *mut __m256i, _mm256_xor_si256(p, xor80));
+            }
+            if NEED_SUM {
+                *s.get_unchecked_mut((b * qb + c) / 32) = hsum_i(dpbusd_acc(_mm256_setzero_si256(), ones, p));
+            }
+        }
+    }
+}
+
+/// 256-bit IQ4_NL nibble unpack into biased unsigned `u8` (`KVALUES_IQ4NL + 128` in `[1..241]`): 1 `vpand` + 1 `vpshufb`.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn iq4_32_u8(q: *const u8, tab_u8: __m256i, m4: __m256i) -> __m256i {
+    let raw = _mm_loadu_si128(q as *const __m128i);
+    let hi = _mm_srli_epi16(raw, 4);
+    let nibs = _mm256_and_si256(_mm256_set_m128i(hi, raw), m4);
+    _mm256_shuffle_epi8(tab_u8, nibs)
+}
+
+/// 256-bit IQ4_XS nibble unpack into signed `i8` (`KVALUES_IQ4NL`): 1 `vpand` + 1 `vpshufb`.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn iq4_32_fast(q: *const u8, tab_s8: __m256i, m4: __m256i) -> __m256i {
+    let raw = _mm_loadu_si128(q as *const __m128i);
+    let hi = _mm_srli_epi16(raw, 4);
+    let nibs = _mm256_and_si256(_mm256_set_m128i(hi, raw), m4);
+    _mm256_shuffle_epi8(tab_s8, nibs)
+}
+
+/// Unpack 32 signed IQ3_XXS weights via 1 `vpgatherdd` into the 16 KiB `SIGNED_IQ3XXS` table (zero `vpgatherdq`).
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn unpack_iq3xxs_signed(b: *const u8, ib: usize, ones: __m256i) -> (__m256i, __m256i) {
+    let aux = rd32(b.add(66 + 4 * ib));
+    let qs = b.add(2 + 8 * ib);
+    let g8 = _mm256_cvtepu8_epi32(_mm_loadl_epi64(qs as *const __m128i));
+    let s0 = *KSIGNS_IQ2XS.get_unchecked((aux & 127) as usize) as u32;
+    let s1 = *KSIGNS_IQ2XS.get_unchecked(((aux >> 7) & 127) as usize) as u32;
+    let s2 = *KSIGNS_IQ2XS.get_unchecked(((aux >> 14) & 127) as usize) as u32;
+    let s3 = *KSIGNS_IQ2XS.get_unchecked(((aux >> 21) & 127) as usize) as u32;
+    let sg4 = s0 | (s1 << 8) | (s2 << 16) | (s3 << 24);
+    let sh = _mm256_setr_epi32(0, 4, 8, 12, 16, 20, 24, 28);
+    let sn = _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32(sg4 as i32), sh), _mm256_set1_epi32(15));
+    let idx = _mm256_or_si256(g8, _mm256_slli_epi32(sn, 8));
+    let w_s8 = _mm256_mask_i32gather_epi32::<4>(_mm256_setzero_si256(), SIGNED_IQ3XXS.as_ptr() as *const i32, idx, ones);
+    (w_s8, _mm256_set1_epi16(2 * (aux >> 28) as i16 + 1))
+}
+
+/// Unpack 32 IQ2_S weights using `SIGNS_8` gather (offloads port 5 from `sign_mask32`).
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn unpack_iq2s_fast(b: *const u8, ib: usize, ones: __m256i) -> (__m256i, __m256i, __m256i) {
+    let qh = *b.add(66 + ib) as usize;
+    let qs = b.add(2 + 4 * ib);
+    let g0 = *G_IQ2S.get_unchecked(*qs as usize | ((qh << 8) & 0x300));
+    let g1 = *G_IQ2S.get_unchecked(*qs.add(1) as usize | ((qh << 6) & 0x300));
+    let g2 = *G_IQ2S.get_unchecked(*qs.add(2) as usize | ((qh << 4) & 0x300));
+    let g3 = *G_IQ2S.get_unchecked(*qs.add(3) as usize | ((qh << 2) & 0x300));
+    let u = _mm256_set_epi64x(g3 as i64, g2 as i64, g1 as i64, g0 as i64);
+    let sidx = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(rd32(b.add(34 + 4 * ib)) as i32));
+    let sg = _mm256_mask_i32gather_epi64::<8>(_mm256_setzero_si256(), SIGNS_8.as_ptr() as *const i64, sidx, ones);
+    let sc = _mm256_loadu_si256(S16_IQ2S.get_unchecked(*b.add(74 + ib) as usize).as_ptr() as *const __m256i);
+    (u, sg, sc)
+}
+
+/// 2 weight rows (`r0`, `r1`) × `N` activation rows for super-block types (halves L1d `x` loads competing with gathers).
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c,avxvnni")]
+unsafe fn dot2_sb_fast<const N: usize, const TY: u32>(
+    row0: *const u8, row1: *const u8, k: usize, xr: &[XRowFast], pfb: usize, out0: &mut [f32; N], out1: &mut [f32; N],
+) {
+    let (bb, fac) = sb_layout(TY);
+    let ones = std::hint::black_box(_mm256_set1_epi32(-1));
+    let u128 = _mm256_set1_epi8(128u8 as i8);
+    let tab_s8 = _mm256_broadcastsi128_si256(_mm_loadu_si128(G_KV4.as_ptr() as *const __m128i));
+    let m4 = _mm256_set1_epi8(15);
+    let mut a0 = [_mm256_setzero_ps(); N];
+    let mut a1 = [_mm256_setzero_ps(); N];
+    for sbk in 0..k / 256 {
+        let b0 = row0.add(sbk * bb);
+        let b1 = row1.add(sbk * bb);
+        if pfb > 0 {
+            _mm_prefetch(b0.add(pfb) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(b0.add(pfb + 64) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(b1.add(pfb) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(b1.add(pfb + 64) as *const i8, _MM_HINT_T0);
+        }
+        let mut i0 = [_mm256_setzero_si256(); N];
+        let mut i1 = [_mm256_setzero_si256(); N];
+        let mut c0 = _mm256_setzero_si256();
+        let mut c1 = _mm256_setzero_si256();
+        for ib in 0..8 {
+            if TY == T_IQ3_XXS {
+                let (w0, sc0) = unpack_iq3xxs_signed(b0, ib, ones);
+                let (w1, sc1) = unpack_iq3xxs_signed(b1, ib, ones);
+                c0 = dpwssd_acc(c0, _mm256_maddubs_epi16(u128, w0), sc0);
+                c1 = dpwssd_acc(c1, _mm256_maddubs_epi16(u128, w1), sc1);
+                for r in 0..N {
+                    let xv = _mm256_loadu_si256(xr.get_unchecked(r).u.add(sbk * 256 + ib * 32) as *const __m256i);
+                    i0[r] = dpwssd_acc(i0[r], _mm256_maddubs_epi16(xv, w0), sc0);
+                    i1[r] = dpwssd_acc(i1[r], _mm256_maddubs_epi16(xv, w1), sc1);
+                }
+            } else if TY == T_IQ2_S {
+                let (u0, sg0, sc0) = unpack_iq2s_fast(b0, ib, ones);
+                let (u1, sg1, sc1) = unpack_iq2s_fast(b1, ib, ones);
+                if N >= 2 {
+                    let w0 = _mm256_sign_epi8(u0, sg0);
+                    let w1 = _mm256_sign_epi8(u1, sg1);
+                    c0 = dpwssd_acc(c0, _mm256_maddubs_epi16(u128, w0), sc0);
+                    c1 = dpwssd_acc(c1, _mm256_maddubs_epi16(u128, w1), sc1);
+                    for r in 0..N {
+                        let xv = _mm256_loadu_si256(xr.get_unchecked(r).u.add(sbk * 256 + ib * 32) as *const __m256i);
+                        i0[r] = dpwssd_acc(i0[r], _mm256_maddubs_epi16(xv, w0), sc0);
+                        i1[r] = dpwssd_acc(i1[r], _mm256_maddubs_epi16(xv, w1), sc1);
+                    }
+                } else {
+                    let xv = _mm256_loadu_si256(xr.get_unchecked(0).q.add(sbk * 256 + ib * 32) as *const __m256i);
+                    i0[0] = dpwssd_acc(i0[0], _mm256_maddubs_epi16(u0, _mm256_sign_epi8(xv, sg0)), sc0);
+                    i1[0] = dpwssd_acc(i1[0], _mm256_maddubs_epi16(u1, _mm256_sign_epi8(xv, sg1)), sc1);
+                }
+            } else {
+                // T_IQ4_XS
+                let shv0 = u16::from_le_bytes([*b0.add(2), *b0.add(3)]) as i32;
+                let ls0 = ((*b0.add(4 + ib / 2) as i32 >> (4 * (ib % 2))) & 15) | (((shv0 >> (2 * ib)) & 3) << 4);
+                let w0 = iq4_32_fast(b0.add(8 + 16 * ib), tab_s8, m4);
+                let wa0 = _mm256_sign_epi8(w0, w0);
+                let sc0 = _mm256_set1_epi16((ls0 - 32) as i16);
+                let shv1 = u16::from_le_bytes([*b1.add(2), *b1.add(3)]) as i32;
+                let ls1 = ((*b1.add(4 + ib / 2) as i32 >> (4 * (ib % 2))) & 15) | (((shv1 >> (2 * ib)) & 3) << 4);
+                let w1 = iq4_32_fast(b1.add(8 + 16 * ib), tab_s8, m4);
+                let wa1 = _mm256_sign_epi8(w1, w1);
+                let sc1 = _mm256_set1_epi16((ls1 - 32) as i16);
+                for r in 0..N {
+                    let xv = _mm256_loadu_si256(xr.get_unchecked(r).q.add(sbk * 256 + ib * 32) as *const __m256i);
+                    i0[r] = dpwssd_acc(i0[r], _mm256_maddubs_epi16(wa0, _mm256_sign_epi8(xv, w0)), sc0);
+                    i1[r] = dpwssd_acc(i1[r], _mm256_maddubs_epi16(wa1, _mm256_sign_epi8(xv, w1)), sc1);
+                }
+            }
+        }
+        let d0 = h16(b0) * fac;
+        let d1 = h16(b1) * fac;
+        let use_corr = TY == T_IQ3_XXS || (TY == T_IQ2_S && N >= 2);
+        for r in 0..N {
+            let xd = *xr.get_unchecked(r).d.add(sbk);
+            let v0 = if use_corr { _mm256_sub_epi32(i0[r], c0) } else { i0[r] };
+            let v1 = if use_corr { _mm256_sub_epi32(i1[r], c1) } else { i1[r] };
+            a0[r] = _mm256_fmadd_ps(_mm256_set1_ps(d0 * xd), _mm256_cvtepi32_ps(v0), a0[r]);
+            a1[r] = _mm256_fmadd_ps(_mm256_set1_ps(d1 * xd), _mm256_cvtepi32_ps(v1), a1[r]);
+        }
+    }
+    for r in 0..N {
+        out0[r] = hsum_f(a0[r]);
+        out1[r] = hsum_f(a1[r]);
+    }
+}
+
+/// Monomorphized `#[target_feature]` gate/up chunk: contiguous gate pass (2 rows at a time) -> contiguous up pass
+/// (2 rows at a time) -> 8-wide AVX2 polynomial SwiGLU. Zero out-of-line calls inside the chunk!
+#[target_feature(enable = "avx2,fma,f16c,avxvnni")]
+unsafe fn gu_chunk_fast<const N: usize, const TY: u32>(
+    e: &GgExp, h: usize, inter: usize, s0: usize, n0: usize, n1: usize, xr: &[XRowFast], hp: *mut f32, pfb: usize,
+) {
+    let cnt = n1 - n0; // multiple of GU_UNIT=8, <= 64
+    let mut gb = [[0f32; 64]; N];
+    let mut ub = [[0f32; 64]; N];
+    let mut j = 0;
+    while j + 2 <= cnt {
+        let mut o0 = [0f32; N];
+        let mut o1 = [0f32; N];
+        dot2_sb_fast::<N, TY>(e.base.add((n0 + j) * e.gu_rb), e.base.add((n0 + j + 1) * e.gu_rb), h, xr, pfb, &mut o0, &mut o1);
+        for r in 0..N {
+            gb[r][j] = o0[r];
+            gb[r][j + 1] = o1[r];
+        }
+        j += 2;
+    }
+    let up_base = e.base.add(e.gate_bytes);
+    j = 0;
+    while j + 2 <= cnt {
+        let mut o0 = [0f32; N];
+        let mut o1 = [0f32; N];
+        dot2_sb_fast::<N, TY>(up_base.add((n0 + j) * e.gu_rb), up_base.add((n0 + j + 1) * e.gu_rb), h, xr, pfb, &mut o0, &mut o1);
+        for r in 0..N {
+            ub[r][j] = o0[r];
+            ub[r][j + 1] = o1[r];
+        }
+        j += 2;
+    }
+    for r in 0..N {
+        let dst = hp.add((s0 + r) * inter + n0);
+        let mut i = 0;
+        while i + 8 <= cnt {
+            let gv = _mm256_loadu_ps(gb[r].as_ptr().add(i));
+            let uv = _mm256_loadu_ps(ub[r].as_ptr().add(i));
+            _mm256_storeu_ps(dst.add(i), avx2_silu_mul_8(gv, uv));
+            i += 8;
+        }
+    }
+}
+
+/// Four consecutive IQ4_NL rows × 1 activation row via biased unsigned `G_KV4_U8` (zero `vpsignb`, 256-bit `vpshufb`,
+/// prefetched).
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c,avxvnni")]
+unsafe fn dot4_iq4nl_u8(row: *const u8, rb: usize, k: usize, x: &XRow, pfb: usize) -> __m128 {
+    let tab_u8 = _mm256_broadcastsi128_si256(_mm_loadu_si128(G_KV4_U8.as_ptr() as *const __m128i));
+    let m4 = _mm256_set1_epi8(15);
+    let mut a = [_mm256_setzero_ps(); 4];
+    let mut corr = [0f32; 4];
+    if pfb > 0 {
+        for j in 0..4 {
+            _mm_prefetch(row.add(j * rb + pfb.min(rb)) as *const i8, _MM_HINT_T0);
+        }
+    }
+    for blk in 0..k / 32 {
+        let xv = _mm256_loadu_si256(x.q.add(blk * 32) as *const __m256i);
+        let dx = *x.d.add(blk);
+        let c128 = 128.0f32 * (*x.s.add(blk) as f32) * dx;
+        for j in 0..4 {
+            let b = row.add(j * rb + blk * 18);
+            let wu = iq4_32_u8(b.add(2), tab_u8, m4);
+            let p = dpbusd_acc(_mm256_setzero_si256(), wu, xv);
+            let d = h16(b);
+            a[j] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), _mm256_set1_ps(d * dx), a[j]);
+            corr[j] += d * c128;
+        }
+    }
+    _mm_sub_ps(hsum4(a[0], a[1], a[2], a[3]), _mm_loadu_ps(corr.as_ptr()))
+}
+
+/// Two consecutive IQ4_NL rows × `N` activation rows via biased unsigned `G_KV4_U8` (zero `vpsignb`, 256-bit `vpshufb`).
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c,avxvnni")]
+unsafe fn dot2_iq4nl_u8<const N: usize>(
+    row0: *const u8, row1: *const u8, k: usize, xr: &[XRow], pfb: usize, out0: &mut [f32; N], out1: &mut [f32; N],
+) {
+    let tab_u8 = _mm256_broadcastsi128_si256(_mm_loadu_si128(G_KV4_U8.as_ptr() as *const __m128i));
+    let m4 = _mm256_set1_epi8(15);
+    let mut a0 = [_mm256_setzero_ps(); N];
+    let mut a1 = [_mm256_setzero_ps(); N];
+    let mut c0 = [0f32; N];
+    let mut c1 = [0f32; N];
+    for blk in 0..k / 32 {
+        let b0 = row0.add(blk * 18);
+        let b1 = row1.add(blk * 18);
+        if pfb > 0 && (blk & 3) == 0 {
+            _mm_prefetch(b0.add(pfb) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(b1.add(pfb) as *const i8, _MM_HINT_T0);
+        }
+        let wu0 = iq4_32_u8(b0.add(2), tab_u8, m4);
+        let wu1 = iq4_32_u8(b1.add(2), tab_u8, m4);
+        let d0 = h16(b0);
+        let d1 = h16(b1);
+        for r in 0..N {
+            let xv = _mm256_loadu_si256(xr.get_unchecked(r).q.add(blk * 32) as *const __m256i);
+            let dx = *xr.get_unchecked(r).d.add(blk);
+            let s128 = 128.0f32 * (*xr.get_unchecked(r).s.add(blk) as f32) * dx;
+            let p0 = dpbusd_acc(_mm256_setzero_si256(), wu0, xv);
+            let p1 = dpbusd_acc(_mm256_setzero_si256(), wu1, xv);
+            a0[r] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p0), _mm256_set1_ps(d0 * dx), a0[r]);
+            a1[r] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p1), _mm256_set1_ps(d1 * dx), a1[r]);
+            c0[r] += d0 * s128;
+            c1[r] += d1 * s128;
+        }
+    }
+    for r in 0..N {
+        out0[r] = hsum_f(a0[r]) - c0[r];
+        out1[r] = hsum_f(a1[r]) - c1[r];
+    }
+}
+
+/// Multiply-free Q2_0 row dot (`N` rows, 2 accumulator chains, 5-uop unpack).
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c,avxvnni")]
+unsafe fn dot_q20_fast<const N: usize>(row: *const u8, k: usize, xr: &[XRow], pfb: usize, out: &mut [f32; N]) {
+    let m2 = _mm256_set1_epi8(3);
+    let mut a0 = [_mm256_setzero_ps(); N];
+    let mut a1 = [_mm256_setzero_ps(); N];
+    let mut corr = [0f32; N];
+    for blk in 0..k / 64 {
+        let b = row.add(blk * 18);
+        if pfb > 0 && (blk & 3) == 0 {
+            _mm_prefetch(b.add(pfb) as *const i8, _MM_HINT_T0);
+        }
+        let d = h16(b);
+        for half in 0..2 {
+            // 8 bytes -> 32 2-bit values in order: lane 4j+k gets byte j bits 2k..2k+1
+            let q8 = _mm_loadl_epi64(b.add(2 + 8 * half) as *const __m128i);
+            let q_lo = _mm256_broadcastq_epi64(q8);
+            // Put shifts 0, 2, 4, 6 on 64-bit lanes 0, 1, 2, 3 -> then interleave bytes back to [b0_0,b0_1,b0_2,b0_3,...]
+            let s0 = _mm_and_si128(q8, _mm_set1_epi8(3));
+            let s1 = _mm_and_si128(_mm_srli_epi16(q8, 2), _mm_set1_epi8(3));
+            let s2 = _mm_and_si128(_mm_srli_epi16(q8, 4), _mm_set1_epi8(3));
+            let s3 = _mm_and_si128(_mm_srli_epi16(q8, 6), _mm_set1_epi8(3));
+            let _ = (q_lo, m2);
+            let p01 = _mm_unpacklo_epi8(s0, s1); // [b0_0, b0_1, b1_0, b1_1, ..., b7_0, b7_1]
+            let p23 = _mm_unpacklo_epi8(s2, s3); // [b0_2, b0_3, b1_2, b1_3, ..., b7_2, b7_3]
+            let lo16 = _mm_unpacklo_epi16(p01, p23); // bytes 0..3 -> 16 vals
+            let hi16 = _mm_unpackhi_epi16(p01, p23); // bytes 4..7 -> 16 vals
+            let w = _mm256_set_m128i(hi16, lo16);
+            let sb = blk * 2 + half;
+            for r in 0..N {
+                let xv = _mm256_loadu_si256(xr.get_unchecked(r).q.add(sb * 32) as *const __m256i);
+                let p = dpbusd_acc(_mm256_setzero_si256(), w, xv);
+                let fsc = d * *xr.get_unchecked(r).d.add(sb);
+                if half == 0 {
+                    a0[r] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), _mm256_set1_ps(fsc), a0[r]);
+                } else {
+                    a1[r] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), _mm256_set1_ps(fsc), a1[r]);
+                }
+                corr[r] += fsc * *xr.get_unchecked(r).s.add(sb) as f32;
+            }
+        }
+    }
+    for r in 0..N {
+        out[r] = hsum_f(_mm256_add_ps(a0[r], a1[r])) - corr[r];
+    }
+}
+
+/// Monomorphized `#[target_feature]` down chunk: zero out-of-line calls inside the chunk!
+#[target_feature(enable = "avx2,fma,f16c,avxvnni")]
+unsafe fn dn_chunk_fast<const N: usize, const TY: u32>(
+    e: &GgExp, h: usize, inter: usize, n0: usize, n1: usize, hr: &[XRow], qs: &[usize], out: *mut f32, pfb: usize,
+) {
+    let dn_base = e.base.add(2 * e.gate_bytes);
+    let mut n = n0;
+    if TY == T_IQ4_NL {
+        if N == 1 {
+            let q0 = *qs.get_unchecked(0);
+            while n + 4 <= n1 {
+                let v = dot4_iq4nl_u8(dn_base.add(n * e.dn_rb), e.dn_rb, inter, hr.get_unchecked(0), pfb);
+                _mm_storeu_ps(out.add(q0 * h + n), v);
+                n += 4;
+            }
+        }
+        while n + 2 <= n1 {
+            let (mut o0, mut o1) = ([0f32; N], [0f32; N]);
+            dot2_iq4nl_u8::<N>(dn_base.add(n * e.dn_rb), dn_base.add((n + 1) * e.dn_rb), inter, hr, pfb, &mut o0, &mut o1);
+            for r in 0..N {
+                let q = *qs.get_unchecked(r);
+                *out.add(q * h + n) = o0[r];
+                *out.add(q * h + n + 1) = o1[r];
+            }
+            n += 2;
+        }
+        if n < n1 {
+            let mut y = [0f32; 8];
+            dot_n::<N>(T_IQ4_NL, dn_base.add(n * e.dn_rb), inter, hr, &mut y[..N]);
+            for r in 0..N {
+                *out.add(*qs.get_unchecked(r) * h + n) = y[r];
+            }
+        }
+    } else if TY == T_Q2_0 {
+        while n < n1 {
+            let mut o = [0f32; N];
+            dot_q20_fast::<N>(dn_base.add(n * e.dn_rb), inter, hr, pfb, &mut o);
+            for r in 0..N {
+                *out.add(*qs.get_unchecked(r) * h + n) = o[r];
+            }
+            n += 1;
+        }
+    } else {
+        while n < n1 {
+            let mut y = [0f32; 8];
+            dot_n::<N>(TY, dn_base.add(n * e.dn_rb), inter, hr, &mut y[..N]);
+            for r in 0..N {
+                *out.add(*qs.get_unchecked(r) * h + n) = y[r];
+            }
+            n += 1;
+        }
+    }
+}
+
+macro_rules! dispatch_gu_fast {
+    ($k:expr, $ty:expr, $($args:expr),+) => {
+        match ($k, $ty) {
+            (1, T_IQ2_S) => gu_chunk_fast::<1, T_IQ2_S>($($args),+),
+            (2, T_IQ2_S) => gu_chunk_fast::<2, T_IQ2_S>($($args),+),
+            (3, T_IQ2_S) => gu_chunk_fast::<3, T_IQ2_S>($($args),+),
+            (4, T_IQ2_S) => gu_chunk_fast::<4, T_IQ2_S>($($args),+),
+            (5, T_IQ2_S) => gu_chunk_fast::<5, T_IQ2_S>($($args),+),
+            (6, T_IQ2_S) => gu_chunk_fast::<6, T_IQ2_S>($($args),+),
+            (7, T_IQ2_S) => gu_chunk_fast::<7, T_IQ2_S>($($args),+),
+            (8, T_IQ2_S) => gu_chunk_fast::<8, T_IQ2_S>($($args),+),
+            (1, T_IQ3_XXS) => gu_chunk_fast::<1, T_IQ3_XXS>($($args),+),
+            (2, T_IQ3_XXS) => gu_chunk_fast::<2, T_IQ3_XXS>($($args),+),
+            (3, T_IQ3_XXS) => gu_chunk_fast::<3, T_IQ3_XXS>($($args),+),
+            (4, T_IQ3_XXS) => gu_chunk_fast::<4, T_IQ3_XXS>($($args),+),
+            (5, T_IQ3_XXS) => gu_chunk_fast::<5, T_IQ3_XXS>($($args),+),
+            (6, T_IQ3_XXS) => gu_chunk_fast::<6, T_IQ3_XXS>($($args),+),
+            (7, T_IQ3_XXS) => gu_chunk_fast::<7, T_IQ3_XXS>($($args),+),
+            (8, T_IQ3_XXS) => gu_chunk_fast::<8, T_IQ3_XXS>($($args),+),
+            (1, T_IQ4_XS) => gu_chunk_fast::<1, T_IQ4_XS>($($args),+),
+            (2, T_IQ4_XS) => gu_chunk_fast::<2, T_IQ4_XS>($($args),+),
+            (3, T_IQ4_XS) => gu_chunk_fast::<3, T_IQ4_XS>($($args),+),
+            (4, T_IQ4_XS) => gu_chunk_fast::<4, T_IQ4_XS>($($args),+),
+            (5, T_IQ4_XS) => gu_chunk_fast::<5, T_IQ4_XS>($($args),+),
+            (6, T_IQ4_XS) => gu_chunk_fast::<6, T_IQ4_XS>($($args),+),
+            (7, T_IQ4_XS) => gu_chunk_fast::<7, T_IQ4_XS>($($args),+),
+            (8, T_IQ4_XS) => gu_chunk_fast::<8, T_IQ4_XS>($($args),+),
+            _ => unreachable!("gu_chunk_fast: unsupported k={} ty={}", $k, $ty),
+        }
+    };
+}
+
+macro_rules! dispatch_dn_fast {
+    ($k:expr, $ty:expr, $($args:expr),+) => {
+        match ($k, $ty) {
+            (1, T_IQ4_NL) => dn_chunk_fast::<1, T_IQ4_NL>($($args),+),
+            (2, T_IQ4_NL) => dn_chunk_fast::<2, T_IQ4_NL>($($args),+),
+            (3, T_IQ4_NL) => dn_chunk_fast::<3, T_IQ4_NL>($($args),+),
+            (4, T_IQ4_NL) => dn_chunk_fast::<4, T_IQ4_NL>($($args),+),
+            (5, T_IQ4_NL) => dn_chunk_fast::<5, T_IQ4_NL>($($args),+),
+            (6, T_IQ4_NL) => dn_chunk_fast::<6, T_IQ4_NL>($($args),+),
+            (7, T_IQ4_NL) => dn_chunk_fast::<7, T_IQ4_NL>($($args),+),
+            (8, T_IQ4_NL) => dn_chunk_fast::<8, T_IQ4_NL>($($args),+),
+            (1, T_Q2_0) => dn_chunk_fast::<1, T_Q2_0>($($args),+),
+            (2, T_Q2_0) => dn_chunk_fast::<2, T_Q2_0>($($args),+),
+            (3, T_Q2_0) => dn_chunk_fast::<3, T_Q2_0>($($args),+),
+            (4, T_Q2_0) => dn_chunk_fast::<4, T_Q2_0>($($args),+),
+            (5, T_Q2_0) => dn_chunk_fast::<5, T_Q2_0>($($args),+),
+            (6, T_Q2_0) => dn_chunk_fast::<6, T_Q2_0>($($args),+),
+            (7, T_Q2_0) => dn_chunk_fast::<7, T_Q2_0>($($args),+),
+            (8, T_Q2_0) => dn_chunk_fast::<8, T_Q2_0>($($args),+),
+            _ => unreachable!("dn_chunk_fast: unsupported k={} ty={}", $k, $ty),
+        }
+    };
+}
+
+/// Zero-allocation, monomorphized, dynamic non-spinning pipelined CPU forward (Item #3).
+fn forward_fast(pool: &SpinPool, jobs: &[Job], x: &[f32], h: usize, inter: usize, out: *mut f32) {
+    use std::sync::atomic::Ordering;
+    let (ty_gu, ty_dn) = (jobs[0].e.ty_gu, jobs[0].e.ty_dn);
+    let tm = phase_stats();
+    let t_0 = tm.then(std::time::Instant::now);
+    let t = x.len() / h;
+    let (qg, qd) = (qb_of(ty_gu), qb_of(ty_dn));
+    let nj = jobs.len();
+    let nu = inter / GU_UNIT;
+    let (gc, dc) = pipe_chunks();
+    let pfb = pf_bytes();
+    let (gt, dt) = (nu.div_ceil(gc), h.div_ceil(dc));
+
+    // Bitmask of input rows actually referenced by `jobs` (skip quantizing unused rows).
+    let mut row_mask = 0u16;
+    for job in jobs {
+        for &r in &job.rows {
+            row_mask |= 1u16 << r;
+        }
+    }
+
+    CPU_SCRATCH.with(|cell| {
+        let mut sc_guard = cell.borrow_mut();
+        let sc = &mut *sc_guard;
+        let xq = sc.xq.ensure(t * h);
+        let xu = sc.xu.ensure(t * h);
+        let xd = sc.xd.ensure(t * h / qg);
+        let xs = sc.xs.ensure(t * h / 32);
+        let need_xu = matches!(ty_gu, T_IQ3_XXS | T_IQ2_S);
+        for r in 0..t {
+            if (row_mask & (1u16 << r)) == 0 {
+                continue;
+            }
+            unsafe {
+                if need_xu {
+                    quantize_fast_avx2::<true, false>(
+                        ty_gu, &x[r * h..(r + 1) * h],
+                        &mut xq[r * h..(r + 1) * h], &mut xu[r * h..(r + 1) * h],
+                        &mut xd[r * h / qg..(r + 1) * h / qg], &mut xs[r * h / 32..(r + 1) * h / 32],
+                    );
+                } else {
+                    quantize_fast_avx2::<false, false>(
+                        ty_gu, &x[r * h..(r + 1) * h],
+                        &mut xq[r * h..(r + 1) * h], &mut [],
+                        &mut xd[r * h / qg..(r + 1) * h / qg], &mut xs[r * h / 32..(r + 1) * h / 32],
+                    );
+                }
+            }
+        }
+        sc.starts.clear();
+        let mut nh = 0usize;
+        for job in jobs {
+            sc.starts.push(nh);
+            nh += job.rows.len();
+        }
+        let xq_ptr = xq.as_ptr();
+        let xu_ptr = xu.as_ptr();
+        let xd_ptr = xd.as_ptr();
+        sc.xr.clear();
+        for job in jobs {
+            for &r in &job.rows {
+                sc.xr.push(unsafe {
+                    XRowFast { q: xq_ptr.add(r * h), u: xu_ptr.add(r * h), d: xd_ptr.add(r * h / qg) }
+                });
+            }
+        }
+        let hb_ptr = sc.hb.ensure(nh * inter).as_mut_ptr();
+        let hq_ptr = sc.hq.ensure(nh * inter).as_mut_ptr();
+        let hd_ptr = sc.hd.ensure(nh * inter / qd).as_mut_ptr();
+        let hs_ptr = sc.hs.ensure(nh * inter / 32).as_mut_ptr();
+        sc.hr.clear();
+        for c in 0..nh {
+            sc.hr.push(unsafe {
+                XRow { q: hq_ptr.add(c * inter), d: hd_ptr.add(c * inter / qd), s: hs_ptr.add(c * inter / 32) }
+            });
+        }
+        while sc.done.len() < nj {
+            sc.done.push(PadAtomicUsize(std::sync::atomic::AtomicUsize::new(0)));
+            sc.ready.push(PadAtomicBool(std::sync::atomic::AtomicBool::new(false)));
+            sc.gu_ctr.push(PadAtomicUsize(std::sync::atomic::AtomicUsize::new(0)));
+            sc.dn_ctr.push(PadAtomicUsize(std::sync::atomic::AtomicUsize::new(0)));
+        }
+        for j in 0..nj {
+            sc.done[j].0.store(0, Ordering::Relaxed);
+            sc.ready[j].0.store(false, Ordering::Relaxed);
+            sc.gu_ctr[j].0.store(0, Ordering::Relaxed);
+            sc.dn_ctr[j].0.store(0, Ordering::Relaxed);
+        }
+        let t_1 = tm.then(std::time::Instant::now);
+        let (hp, hqp, hdp, hsp, op) = (Raw(hb_ptr), Raw(hq_ptr), Raw(hd_ptr), Raw(hs_ptr), Raw(out));
+        let starts: &[usize] = &sc.starts;
+        let xr: &[XRowFast] = &sc.xr;
+        let hr: &[XRow] = &sc.hr;
+        let done: &[PadAtomicUsize] = &sc.done[..nj];
+        let ready: &[PadAtomicBool] = &sc.ready[..nj];
+        let gu_ctr: &[PadAtomicUsize] = &sc.gu_ctr[..nj];
+        let dn_ctr: &[PadAtomicUsize] = &sc.dn_ctr[..nj];
+
+        // Dynamic non-spinning scheduler:
+        // 1. If any job `j` is ready AND has unclaimed `dn` chunks, take a `dn(j)` chunk so DRAM-bound down overlaps
+        //    with compute-bound gate/up of subsequent jobs (even at `nj == 2`).
+        // 2. Otherwise take the next unclaimed `gu` chunk across jobs `0..nj`.
+        // 3. Only spin on `ready[j]` once every `gu` chunk of every job has been claimed.
+        pool.run(&|_, _| {
+            let (hp, hqp, hdp, hsp, op) = (&hp, &hqp, &hdp, &hsp, &op);
+            loop {
+                // First, prefer any ready `dn` chunk so DRAM-bound `dn(0)` overlaps compute-bound `gu(1)`.
+                let mut did_work = false;
+                for j in 0..nj {
+                    if ready[j].0.load(Ordering::Acquire) {
+                        let c = dn_ctr[j].0.fetch_add(1, Ordering::Relaxed);
+                        if c < dt {
+                            let job = &jobs[j];
+                            let (k, s0, e) = (job.rows.len(), starts[j], &job.e);
+                            let (n0, n1) = (c * dc, ((c + 1) * dc).min(h));
+                            unsafe { dispatch_dn_fast!(k, e.ty_dn, e, h, inter, n0, n1, &hr[s0..s0 + k], &job.qs, op.0, pfb) };
+                            did_work = true;
+                            break;
+                        }
+                    }
+                }
+                if did_work {
+                    continue;
+                }
+                // Next, claim any remaining `gu` chunk across jobs 0..nj.
+                for j in 0..nj {
+                    let c = gu_ctr[j].0.fetch_add(1, Ordering::Relaxed);
+                    if c < gt {
+                        let job = &jobs[j];
+                        let (k, s0, e) = (job.rows.len(), starts[j], &job.e);
+                        let (u0, u1) = (c * gc, ((c + 1) * gc).min(nu));
+                        unsafe {
+                            dispatch_gu_fast!(k, e.ty_gu, e, h, inter, s0, u0 * GU_UNIT, u1 * GU_UNIT, &xr[s0..s0 + k], hp.0, pfb);
+                        }
+                        if done[j].0.fetch_add(u1 - u0, Ordering::AcqRel) + (u1 - u0) == nu {
+                            for r in s0..s0 + k {
+                                unsafe {
+                                    let src = std::slice::from_raw_parts(hp.0.add(r * inter), inter);
+                                    let qdst = std::slice::from_raw_parts_mut(hqp.0.add(r * inter), inter);
+                                    let ddst = std::slice::from_raw_parts_mut(hdp.0.add(r * inter / qd), inter / qd);
+                                    let sdst = std::slice::from_raw_parts_mut(hsp.0.add(r * inter / 32), inter / 32);
+                                    quantize_fast_avx2::<false, true>(ty_dn, src, qdst, &mut [], ddst, sdst);
+                                }
+                            }
+                            ready[j].0.store(true, Ordering::Release);
+                        }
+                        did_work = true;
+                        break;
+                    }
+                }
+                if did_work {
+                    continue;
+                }
+                // All `gu` chunks of all jobs are claimed; check if any `dn` chunks remain (spin only on finishing job).
+                let mut pending = false;
+                for j in 0..nj {
+                    if dn_ctr[j].0.load(Ordering::Relaxed) < dt {
+                        pending = true;
+                        break;
+                    }
+                }
+                if !pending {
+                    break;
+                }
+                std::hint::spin_loop();
+            }
+        });
+
+        if let (Some(t0), Some(t1)) = (t_0, t_1) {
+            use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+            static ST: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+            ST[0].fetch_add((t1 - t0).as_nanos() as u64, Relaxed);
+            ST[1].fetch_add(t1.elapsed().as_nanos() as u64, Relaxed);
+            if ST[2].fetch_add(1, Relaxed) % 256 == 255 {
+                let f = |i: usize| ST[i].swap(0, Relaxed) as f64 / 256e3;
+                eprintln!("[gguf cpu forward_fast] µs per call: prep {:.1}, pipelined gate/up + down {:.1}", f(0), f(1));
+            }
+        }
+    });
+}
+
 pub fn forward(pool: &SpinPool, jobs: &[Job], x: &[f32], h: usize, inter: usize, out: *mut f32) {
     if jobs.is_empty() {
         return;
     }
     let (ty_gu, ty_dn) = (jobs[0].e.ty_gu, jobs[0].e.ty_dn);
+    if fast_cpu()
+        && pipe()
+        && matches!(ty_gu, T_IQ2_S | T_IQ3_XXS | T_IQ4_XS)
+        && matches!(ty_dn, T_IQ4_NL | T_Q2_0)
+        && pipe_chunks().0 * GU_UNIT <= 64
+        && x.len() / h <= 8
+    {
+        return forward_fast(pool, jobs, x, h, inter, out);
+    }
     let tm = phase_stats();
     let t_0 = std::time::Instant::now();
     let t = x.len() / h;
@@ -841,6 +1673,55 @@ mod tests {
     fn lcg(s: &mut u64) -> u64 {
         *s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         *s >> 33
+    }
+
+    #[test]
+    fn avx2_silu_mul_matches_libm() {
+        if !crate::has_avx2() {
+            return;
+        }
+        let mut g = [0f32; 8];
+        let mut u = [0f32; 8];
+        let mut out = [0f32; 8];
+        let mut max_rel = 0f32;
+        for step in -300..=300 {
+            for k in 0..8 {
+                g[k] = step as f32 * 0.1 + k as f32 * 0.013;
+                u[k] = ((step + k as i32) % 17) as f32 * 0.25 - 2.0;
+            }
+            unsafe {
+                let gv = _mm256_loadu_ps(g.as_ptr());
+                let uv = _mm256_loadu_ps(u.as_ptr());
+                _mm256_storeu_ps(out.as_mut_ptr(), avx2_silu_mul_8(gv, uv));
+            }
+            for k in 0..8 {
+                let r = g[k] / (1.0 + (-g[k]).exp()) * u[k];
+                let err = (out[k] - r).abs() / r.abs().max(1e-5);
+                if err > max_rel {
+                    max_rel = err;
+                }
+                assert!(err < 5e-6, "g={} u={} got={} ref={} err={}", g[k], u[k], out[k], r, err);
+            }
+        }
+        eprintln!("avx2_silu_mul_8 max rel err across 4,808 points: {max_rel:.2e}");
+    }
+
+    #[test]
+    fn spin_pool_lockfree_stress() {
+        let pool = SpinPool::new(6);
+        let sum = std::sync::atomic::AtomicUsize::new(0);
+        let t0 = std::time::Instant::now();
+        for it in 0..2000usize {
+            let expected = it + 1;
+            pool.run(&|tid, nt| {
+                assert_eq!(nt, 6);
+                sum.fetch_add(tid + expected, std::sync::atomic::Ordering::Relaxed);
+            });
+        }
+        let us = t0.elapsed().as_secs_f64() * 1e6 / 2000.0;
+        let expected_total: usize = (0..2000).map(|it| 6 * (it + 1) + 15).sum();
+        assert_eq!(sum.load(std::sync::atomic::Ordering::Relaxed), expected_total);
+        eprintln!("lock-free SpinPool (6 threads): {us:.2} us/dispatch over 2,000 iters");
     }
 
     /// dot_rows on random blocks vs the reference dequant · (dequantized int8 x): equal to float rounding.
