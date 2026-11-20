@@ -965,6 +965,9 @@ async fn chat(State(st): State<Arc<AppState>>, Json(req): Json<Value>) -> Respon
         if let Some(t) = toks.call_start {
             params.logit_bias.push((t, f32::NEG_INFINITY));
         }
+        if let Some(t) = toks.hy4.as_ref().and_then(|h| h.one_start) {
+            params.logit_bias.push((t, f32::NEG_INFINITY));
+        }
     }
     let max_tokens = req.get("max_completion_tokens").or_else(|| req.get("max_tokens")).and_then(|x| x.as_u64()).map(|x| x as usize).unwrap_or(st.default_max_tokens);
     let max_tokens = crate::request::clamp_max_tokens(max_tokens, n_prompt, st.n_ctx);

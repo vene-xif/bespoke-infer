@@ -32,8 +32,23 @@ pub struct GrammarFactory {
 #[derive(Clone, Debug, Default)]
 pub struct SpecialToks {
     pub think_end: Option<u32>,
+    /// the token that starts tool calls (Qwen `<tool_call>`, Hy4 the list wrapper `<tool_calls:opensource>`): the lazy
+    /// grammar's trigger and what `tool_choice: none` bans
     pub call_start: Option<u32>,
     pub call_end: Option<u32>,
+    /// Hy4 markup (`hy4` set): one call `<tool_call:opensource>` … `</tool_call:opensource>`, arguments as
+    /// `<arg_key:opensource>`k`</arg_key:opensource><arg_value:opensource>`v`</arg_value:opensource>`
+    pub hy4: Option<Hy4Toks>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Hy4Toks {
+    pub one_start: Option<u32>,
+    pub one_end: Option<u32>,
+    pub key_start: Option<u32>,
+    pub key_end: Option<u32>,
+    pub val_start: Option<u32>,
+    pub val_end: Option<u32>,
 }
 
 impl SpecialToks {
@@ -57,7 +72,23 @@ impl GrammarFactory {
         let added = |t: &str| {
             j["added_tokens"].as_array().and_then(|a| a.iter().find(|x| x["content"] == t)).and_then(|x| x["id"].as_u64()).map(|x| x as u32)
         };
-        let toks = SpecialToks { think_end: added("</think>"), call_start: added("<tool_call>"), call_end: added("</tool_call>") };
+        let toks = if added("</think:opensource>").is_some() {
+            SpecialToks {
+                think_end: added("</think:opensource>"),
+                call_start: added("<tool_calls:opensource>"),
+                call_end: added("</tool_calls:opensource>"),
+                hy4: Some(Hy4Toks {
+                    one_start: added("<tool_call:opensource>"),
+                    one_end: added("</tool_call:opensource>"),
+                    key_start: added("<arg_key:opensource>"),
+                    key_end: added("</arg_key:opensource>"),
+                    val_start: added("<arg_value:opensource>"),
+                    val_end: added("</arg_value:opensource>"),
+                }),
+            }
+        } else {
+            SpecialToks { think_end: added("</think>"), call_start: added("<tool_call>"), call_end: added("</tool_call>"), hy4: None }
+        };
         Ok(GrammarFactory { factory, toks })
     }
 
@@ -177,8 +208,65 @@ fn is_string_schema(s: &Value) -> bool {
     }
 }
 
+/// Hy4's call for one tool: `<tool_call:opensource>NAME` (`<arg_key>`k`</arg_key><arg_value>`v`</arg_value>`)*
+/// `</tool_call:opensource>` (every marker a single added token).
+fn tool_rules_hy4(i: usize, tool: &Value, h: &Hy4Toks, rules: &mut Vec<String>) -> Result<String> {
+    let f = tool.get("function").unwrap_or(tool);
+    let name = f.get("name").and_then(|n| n.as_str()).ok_or_else(|| anyhow!("tool without a name"))?;
+    let params = f.get("parameters");
+    let props = params.and_then(|p| p.get("properties")).and_then(|p| p.as_object());
+    let required: Vec<&str> = params
+        .and_then(|p| p.get("required"))
+        .and_then(|r| r.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+        .unwrap_or_default();
+    let (ks, ke, vs, ve) = (
+        SpecialToks::piece(h.key_start, "<arg_key:opensource>"),
+        SpecialToks::piece(h.key_end, "</arg_key:opensource>"),
+        SpecialToks::piece(h.val_start, "<arg_value:opensource>"),
+        SpecialToks::piece(h.val_end, "</arg_value:opensource>"),
+    );
+    let mut body = vec![];
+    match props {
+        Some(props) if !props.is_empty() => {
+            for (j, (p, schema)) in props.iter().enumerate() {
+                let head = format!("{ks} {} {ke} {vs}", lit(p));
+                let rule = format!("p_{i}_{j}");
+                if let Some(e) = schema.get("enum").and_then(|e| e.as_array()).filter(|_| is_string_schema(schema)) {
+                    let alts: Vec<String> = e.iter().filter_map(|v| v.as_str()).map(lit).collect();
+                    rules.push(format!("{rule}: {head} ({}) {ve}", alts.join(" | ")));
+                } else if is_string_schema(schema) {
+                    rules.push(format!("{rule}: {head} v_{i}_{j} {ve}"));
+                    rules.push(format!("v_{i}_{j}: /(.|\\n)*/"));
+                } else {
+                    rules.push(format!("{rule}: {head} j_{i}_{j} {ve}"));
+                    rules.push(format!("j_{i}_{j}: %json {}", serde_json::to_string(schema)?));
+                }
+                body.push(if required.contains(&p.as_str()) { rule } else { format!("{rule}?") });
+            }
+        }
+        _ => {
+            rules.push(format!("pa_{i}: {ks} /[A-Za-z0-9_.\\-]+/ {ke} {vs} va_{i} {ve}"));
+            rules.push(format!("va_{i}: /(.|\\n)*/"));
+            body.push(format!("pa_{i}*"));
+        }
+    }
+    let rule = format!("call_{i}");
+    rules.push(format!(
+        "{rule}: {} {} {} {}",
+        SpecialToks::piece(h.one_start, "<tool_call:opensource>"),
+        lit(name),
+        body.join(" "),
+        SpecialToks::piece(h.one_end, "</tool_call:opensource>")
+    ));
+    Ok(rule)
+}
+
 /// Lark rules for one tool's call; returns the call rule's name.
 fn tool_rules(i: usize, tool: &Value, toks: &SpecialToks, rules: &mut Vec<String>) -> Result<String> {
+    if let Some(h) = &toks.hy4 {
+        return tool_rules_hy4(i, tool, h, rules);
+    }
     let f = tool.get("function").unwrap_or(tool);
     let name = f.get("name").and_then(|n| n.as_str()).ok_or_else(|| anyhow!("tool without a name"))?;
     let params = f.get("parameters");
@@ -276,7 +364,15 @@ pub fn grammar(spec: &Spec) -> Result<Option<Built>> {
             calls.push(tool_rules(i, t, &spec.toks, &mut rules)?);
         }
         rules.push(format!("call: {}", calls.join(" | ")));
-        if spec.parallel_tool_calls && only.is_none() {
+        if spec.toks.hy4.is_some() {
+            // the list wrapper around the calls
+            let (s0, s1) = (SpecialToks::piece(spec.toks.call_start, "<tool_calls:opensource>"), SpecialToks::piece(spec.toks.call_end, "</tool_calls:opensource>"));
+            if spec.parallel_tool_calls && only.is_none() {
+                rules.push(format!("calls: {s0} call+ {s1}"));
+            } else {
+                rules.push(format!("calls: {s0} call {s1}"));
+            }
+        } else if spec.parallel_tool_calls && only.is_none() {
             rules.push("calls: call (\"\\n\" call)*".into());
         } else {
             rules.push("calls: call".into());
@@ -293,7 +389,8 @@ pub fn grammar(spec: &Spec) -> Result<Option<Built>> {
     } else if spec.in_reasoning {
         rules.push("think_text: /(.|\\n)*/".into());
         rules.push("ws: /[ \\t\\r\\n]*/".into());
-        format!("start: think_text {} ws ({body})", SpecialToks::piece(spec.toks.think_end, "</think>"))
+        let te = if spec.toks.hy4.is_some() { "</think:opensource>" } else { "</think>" };
+        format!("start: think_text {} ws ({body})", SpecialToks::piece(spec.toks.think_end, te))
     } else {
         format!("start: {body}")
     };
@@ -329,7 +426,7 @@ mod tests {
         // auto: lazy, only with a <tool_call> token; "none" stays unconstrained.
         assert!(grammar(&spec(None, Some(&tools), None, true)).unwrap().is_none());
         let mut sp = spec(None, Some(&tools), None, true);
-        sp.toks = SpecialToks { think_end: Some(7), call_start: Some(8), call_end: Some(9) };
+        sp.toks = SpecialToks { think_end: Some(7), call_start: Some(8), call_end: Some(9), hy4: None };
         let b = grammar(&sp).unwrap().unwrap();
         assert_eq!(b.lazy, Some(Lazy { trigger: 8, think_end: Some(7) }));
         assert!(b.lark.starts_with("start: calls\n"), "{}", b.lark);
@@ -420,6 +517,33 @@ mod tests {
             l.iter_mut().for_each(|x| *x = 0.0);
             c.mask(&mut l).unwrap();
             assert!(l[t as usize].is_finite());
+            c.commit(t).unwrap();
+        }
+    }
+
+    /// Hy4 markup with the real tokenizer (BESPOKE_TEST_TOKENIZER_HY4): a required call passes token by token.
+    #[test]
+    fn real_tokenizer_hy4() {
+        let Ok(path) = std::env::var("BESPOKE_TEST_TOKENIZER_HY4") else { return };
+        let bytes = std::fs::read(&path).unwrap();
+        let tk = tokenizers::Tokenizer::from_bytes(&bytes).unwrap();
+        let nv = tk.get_vocab_size(true);
+        let f = GrammarFactory::new(&bytes, nv, &[120025, 120008]).unwrap();
+        assert!(f.toks.hy4.is_some());
+        let tools = json!([{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object",
+            "properties": {"city": {"type": "string"}, "days": {"type": "integer"}}, "required": ["city"]}}}]);
+        let tc = json!("required");
+        let mut sp = spec(None, Some(&tools), Some(&tc), true);
+        sp.toks = f.toks.clone();
+        let g = grammar(&sp).unwrap().unwrap().lark;
+        let mut c = f.constraint(&g).unwrap();
+        let reply = "Weather lookup.</think:opensource><tool_calls:opensource><tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Paris</arg_value:opensource><arg_key:opensource>days</arg_key:opensource><arg_value:opensource>3</arg_value:opensource></tool_call:opensource></tool_calls:opensource>";
+        let ids = tk.encode(reply, false).unwrap().get_ids().to_vec();
+        let mut l = vec![0f32; nv];
+        for &t in &ids {
+            l.iter_mut().for_each(|x| *x = 0.0);
+            c.mask(&mut l).unwrap();
+            assert!(l[t as usize].is_finite(), "token {t} ({:?}) masked", tk.decode(&[t], false));
             c.commit(t).unwrap();
         }
     }
