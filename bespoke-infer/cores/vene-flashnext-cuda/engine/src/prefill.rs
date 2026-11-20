@@ -2518,9 +2518,8 @@ impl<'a> Engine<'a> {
         // activation per row; L-214)
         let moe_rows = |r: usize| r.min(t * c.num_experts_per_tok);
         let moe_extra = (moe_rows(pf_group_rows()).saturating_sub(moe_rows(8192))) * (c.hidden_size * 4 + c.moe_intermediate_size * 2);
-        let ng_bytes = if ng_all.is_none() && !c.ple_layer_ids.is_empty() { n_ng * c.ple_embed_dim * 4 } else { 0 };
         let reserve: usize = std::env::var("BESPOKE_PF_POOL_RESERVE_MIB").ok().and_then(|v| v.parse::<usize>().ok()).map(|m| m << 20)
-            .unwrap_or((320 << 20) + t * 64 * 1024 + kv_stage + if qsa_pre { 0 } else { qsa_scores } + pf_w16_budget() + moe_extra + ng_bytes);
+            .unwrap_or((320 << 20) + t * 64 * 1024 + kv_stage + if qsa_pre { 0 } else { qsa_scores } + pf_w16_budget() + moe_extra);
         // The pool is a plain synchronous allocation outside the stream-ordered memory pool (cuda LOG L-057): from the
         // stream-ordered pool, right after the elastic slots' stream-ordered free, part of it was not mapped when the
         // copy stream's pool copies reached it (Xid 31, copy-engine PDE fault). Both streams are drained and the
@@ -2533,18 +2532,7 @@ impl<'a> Engine<'a> {
             s.synchronize()?;
             self.copy.synchronize()?;
             trim_mem_pool();
-            let (mut free, _) = cudarc::driver::result::mem_get_info()?;
-            if free < reserve && std::env::var("BESPOKE_PF_BORROW").as_deref() != Ok("0") {
-                let floor = self.cache.n_base * std::env::var("BESPOKE_PF_BORROW_FLOOR_PCT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(50) / 100;
-                let got = self.cache.release_chunks(self.gpu, reserve - free, floor, &mut self.resid_host, ne)?;
-                if got > 0 {
-                    s.memcpy_htod(&self.cache.stage_addrs(), &mut self.stage_tab_dev)?;
-                    if let Some(d) = self.dma.as_ref() { d.set_addrs(&self.cache.stage_addrs()); }
-                    s.memcpy_htod(&self.resid_host, &mut self.resid_dev)?;
-                    max_missing = (0..nl).map(|l| (0..ne).filter(|&e| self.resid_host[l * ne + e] < 0).count()).max().unwrap_or(0);
-                    free = cudarc::driver::result::mem_get_info()?.0;
-                }
-            }
+            let (free, _) = cudarc::driver::result::mem_get_info()?;
             (free.saturating_sub(reserve) / self.cache.slot_bytes).min(max_missing)
         } else {
             0
