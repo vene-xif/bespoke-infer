@@ -3565,3 +3565,26 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
     (spilling `st[128]` to local memory!).
 - **Decision:** Reverted deferred `S` commit; kept only the clean `gdn_rows` 13→3 barrier cut. Moving directly to #5
   Graph Hygiene.
+
+## L-239 · Neon #5 Graph Hygiene + `gdn_rows` barrier cut (byte-identical, +62 base resident experts, kept)
+- Implemented all four #5 Graph Hygiene items (`3069fff`) on top of the `gdn_rows` 13→3 barrier cut (`1399832`):
+  1. Wired already-allocated `.mlp.gate_sg.weight` (513 rows) into `moe_gq` (`gq_route_plan` `ld`, `gg_combine_rows`
+     `sg_stride`/`sg_off`) and prefill (`bf_pair_rows` + `gg_split_gate_sg`), and dropped the 48 duplicate main-layer
+     `.mlp.gate.weight` / `.mlp.shared_expert_gate.weight` tensors at load time (**−48 `shared_expert_gate` launches/round**
+     + **~120 MiB VRAM freed → +62 permanent base expert cache slots**, `8,382 → 8,444`). Toggle `BESPOKE_GQ_GATE_SG=0`.
+  2. Fixed dead `gq_quantize` in `lins()` for `mmvq_ok` (`Q6_K`) tensors and added `lins_with_q` to share `moe_gq`'s
+     `(&xq, &xd)` with `shared_expert.{gate,up}_proj` (**−48 `gq_quant` launches/round**).
+  3. Switched MTP's 3 HC blocks in `mtp_body` to `gated_residual_fused` (`BESPOKE_HC_FUSE=0` off) and skipped dead
+     `indexer.index_qk_proj` + `qsa_index` on MTP when `mtp_dense_window() > 0` (`BESPOKE_MTP_SKIP_IX=0` off).
+- **Exactness:**
+  - GPU-only (`BESPOKE_GQ_CPU=0`, `en_prose_129`) `vfc-qsaf16` vs `vfc-hygiene`: **BYTE-IDENTICAL**.
+  - `sim/dfab.sh` (`BESPOKE_GQ_CPU=2`): KL vs BF16 improved `0.151755 → 0.150077` (fewer misses sent to CPU thanks
+    to +62 extra base resident experts).
+- **Clock-locked `ncu` (`sim/ncutd.sh`, `vfc-qsa4` vs `vfc-hygiene`, `en_prose_129`):**
+  - `gdn_rows`: **`12.10 → 11.05 µs/launch` (−8.7 %)** (13 → 3 barriers/token).
+  - `gq_quant` launches per MoE layer: **`5.01 → 4.02`** (**−1.00 launch/layer = −48 launches/round**).
+  - `gq_route_plan` (`13.59 → 13.51 µs`) & `gg_combine_rows` (`3.46 → 3.47 µs`): zero overhead from merged `gate_sg`.
+- **Served greedy A/B** (`sim/dabl.sh hygiene`, `8k,128k,256k`, s11, `vfc-qsa4` vs `vfc-hygiene`):
+  - `dec8k`: `23.52 → 23.21 ms/r` (**−0.32 ms/r**); `dec128k`: `23.79 → 24.21 ms/r` (+0.05 extra `d/r` on shifted
+    greedy text from +62 residents); `dec256k`: **`12.08 → 11.59 ms/t` (−4.1 %, `25.77 → 25.57 ms/r`)**.
+- Saved as `bin/vfc-hygiene`. Kept on by default.
