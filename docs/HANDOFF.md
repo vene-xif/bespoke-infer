@@ -22,6 +22,7 @@ different agent, Bespoke-Harness is out of scope, the web UI comes after the cor
 | `docs/WORKPLAN.md` | the plan since 2026-11-16 (tracks M / A / B / C), step status `[ ] [~] [x] [-]`; the old plan: `docs/archive/WORKPLAN-2026-11-16.md` |
 | `docs/WORKLOG.md` | one entry per finished step: done / measured (with reproduce commands) / learned / next |
 | `docs/STATUS.md` | owner-facing summary and requests to the owner |
+| `docs/QUANT-DESIGN.md` | **quantization design log** (constraints, current design, accepted / rejected decisions) — read before any quant work |
 | `docs/MVP.md` | MVP serving scope, client audit (Pi, OpenAI SDK), compatibility table (its cherry part: other agent) |
 | `docs/research/2026-11-08-plan-so-far.md` | design decisions pinned with the owner (prefetch, drafter, quant kit, tiers, calibration) |
 | `docs/research/2026-11-07-quant-prefetch-kv-roundup.md` | literature research behind those decisions |

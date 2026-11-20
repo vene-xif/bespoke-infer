@@ -1,0 +1,215 @@
+# Bespoke quantization — design log
+
+Living document, started 2026-11-20 (owner + agent). **This is the single place for the quantization design**: the
+constraints we design against, the current planned design, and every decision taken or rejected with its reason.
+Studies, probes and measurements live in `docs/quant-study/NN-*.md` and the engine LOGs; this file links to them and
+records what they decided.
+
+**Rules for editing**
+- Update §4 (current design) whenever a decision changes it; never leave it describing a design we no longer hold.
+- Every accepted, rejected or deferred idea gets a row in §6 with its date, reason, evidence and a *reopen if*
+  condition. Do not delete rows; mark them superseded.
+- Before proposing a quantization idea, search §6. If it was rejected, only reopen it when its *reopen if* holds.
+- Numbers in this file carry their source (study, LOG entry, or "estimate").
+
+---
+
+## 1. Goal
+
+Our own weight-quantization method and format for large mixture-of-experts models served on consumer hardware with
+much of the expert weight in system RAM. Best quality for the bytes, fast to decode on the GPU **and** on the CPU,
+produced locally. One format, three decoders: CUDA (VENE core), Vulkan (CHERRY core), AVX2 (the CPU expert tiers).
+
+The owner's view (2026-11-20): MoE models with significant RAM offload are the future of local inference; the format
+is built for that case, not for models that fit in VRAM.
+
+## 2. Context
+
+### 2.1 Machines
+
+| Machine | GPU | CPU | RAM | Role |
+|---|---|---|---|---|
+| VENE | RTX 3090, 24 GB, sm_86 (f16 MMA, int8 dp4a / IMMA) | i5-12400F, 6P/12T, AVX2 + FMA + F16C + AVX-VNNI | 128 GB DDR4-3200 | serving Flash Next; **all quantizer runs** |
+| CHERRY | RX 6900 XT, 16 GB, RDNA2 (packed f16 `v_pk_fma_f16`, `v_dot2_f32_f16`, int8 `v_dot4`; **no matrix cores**) | Ryzen 5 5500, 6C/12T, AVX2 + FMA (**no VNNI**) | 31 GB, mostly used by the owner's apps | serving Sage A1.5 |
+| aux1 | 2 × RX 580 (GCN, wave64) | — | — | possible later target |
+
+### 2.2 Models
+
+| Model | Shape | Today's deployment | Notes |
+|---|---|---|---|
+| Qwen3.8 Flash Next | 48 layers (36 GDN + 12 attention), 512 experts top-10 + shared, hidden 2,560, MTP | VENE: unsloth UD-IQ3_XXS GGUF; experts in VRAM cache + RAM, CPU tier cap 2 | BF16 checkpoint on VENE (336 GB) |
+| Sage A1.5 (Qwen3.6-35B-A3B finetune) | 40 layers (30 GDN + 10 attention), 256 experts top-8 + shared, hidden 2,048, MTP | CHERRY: EXL3 4.0bpw (19 GB) — **EXL3 now out of scope** (§6 D-010) | BF16 not on disk (~70 GB); AWQ-INT4 g32 build exists (28.4 GB) |
+| Future: GLM 5.3 Flash and similar | larger MoE | — | the design must scale to them on VENE |
+
+### 2.3 How the weights are used at run time (why decode cost matters on both sides)
+
+- **Decode** reads every routed expert's weights once per token (or per verify window of T ≤ 8 rows): bandwidth-bound
+  GEMVs on the GPU; on a miss, either a PCIe copy into VRAM or a CPU-tier forward on the host.
+- **The CPU tier** computes missed experts in RAM with AVX2 while the GPU continues (VENE: ~145 µs per 2-expert post at
+  8k, ~195 µs at 128k; cuda L-221/L-222). Its speed bounds how many misses can avoid PCIe.
+- **Prefill** runs batched GEMMs over every expert: weights are unpacked into tiles once per micro-batch.
+- **Staging** copies whole experts over PCIe: fewer bytes = faster staging and more experts per GiB of VRAM cache.
+
+## 3. Requirements and targets
+
+Each requirement has an ID used in §6. "Anchor" = a measured number we compare against.
+
+### R1 — Quality per bit (primary)
+- **Target:** model KL vs BF16 below today's best at equal bytes, then equal KL at fewer bytes.
+- **Anchors:** Flash Next UD-IQ3_XXS: 21-case decode KL 0.131-0.134 (cuda L-138, L-160 era); EXL3 3.18 bpw: 0.165
+  (quant-study 01, 08). Per-weight error vs IQ formats: quant-study 07.
+- **Gates:** importance-weighted weight error (quick screen, quant-study 07 harness) → model KL on the 21-case decode
+  set and the 4-case prefill set → task evals (W1 / benchmarks) for adoption. Weight error alone never adopts a format.
+
+### R2 — GPU decode cost
+- **Target:** expert GEMVs at ≥ 85 % of memory bandwidth on the 3090 at T = 1..8 rows (memory-bound, not decode-bound),
+  and the same class on RDNA2 via packed f16 / dot4.
+- **Anchors:** EXL3 trellis ~5 instructions per weight, expert gate+up at ~50 % of stream bandwidth (compute-bound;
+  quant-study 01); IQ / Q-format GEMVs on VENE (cuda L-232 kernel times).
+- **Consequence:** unpacking must be a few integer / shuffle ops per weight: byte permutes (`prmt` / `v_perm`) or a
+  shared-memory table, no per-weight multiplies or serial bit-streams.
+
+### R3 — CPU decode cost (the RAM-offload requirement)
+- **Target:** a CPU-tier expert forward fast enough that raising the CPU share above today's cap 2 pays. On VENE the
+  tier is fully hidden behind the GPU's work up to ~50 µs per expert (~90 µs per post) and costs ~0.02 ms per round per
+  extra µs beyond (fake-latency sweep, cuda L-168); weight decode must not dominate the dot products.
+- **Anchors:** VENE's AVX2 / VNNI GGUF kernels (crates/cpu: IQ2_S, IQ3_XXS, IQ4_NL): 89 µs per expert at 1.75 experts
+  per post (cuda L-168, crates/cpu LOG L-002).
+- **Consequence:** unpacking by `vpshufb` (16-entry tables) or small gathers; activations quantized to int8 per block
+  so dot products run as `pmaddubsw` / `vpdpbusd`. Works without VNNI (CHERRY's Ryzen 5500).
+
+### R4 — Prefill friendliness
+- **Target:** unpack to f16 tiles in shared memory / LDS at a rate that keeps the GEMM compute-bound (3090 f16 MMA;
+  RDNA2 packed f16).
+- **Consequence:** fixed-size blocks with fixed byte offsets; no data-dependent lengths inside a tile.
+
+### R5 — Random access and fixed addresses
+- Every block of every tensor at a computable offset: GEMV lanes, prefill tiles, staging copies and the CPU tier all
+  address blocks directly. Variable-length coding only inside fixed-size, rate-controlled groups (if at all).
+
+### R6 — Flexibility of allocation
+- Bits chosen per tensor kind, per layer and **per expert**, from a small menu of block types sharing one kernel
+  family. The allocator, not the format, decides bits.
+
+### R7 — Hot / cold expert awareness
+- Allocation and calibration may use routing frequency: hot experts (VRAM-resident, used every few tokens) and cold
+  experts (RAM-resident, rarely used) need not share a bit budget. Calibration must cope with rarely routed experts
+  (few calibration tokens → ill-conditioned statistics).
+
+### R8 — Locally producible (owner, 2026-11-20)
+- Quantizing a huge MoE (Flash Next, GLM 5.3 Flash) must run on VENE: 24 GB VRAM, 128 GB RAM, local disks. Layer-by-layer
+  streaming from the BF16 checkpoint; per-layer statistics must fit in RAM; GPU work must fit in 24 GB; wall time
+  hours to a few days, not weeks.
+- No cloud, no multi-GPU assumptions.
+
+### R9 — A reusable kit (owner's rule, memory "quant kit")
+- Statistics, sensitivity measurement, allocator, encoders, bundle assembly and the quality gates are a CLI with docs
+  in the repo, reusable for future models and machines — not one-off scripts.
+
+### R10 — Exact, deterministic decoding
+- The three decoders produce bit-identical dequantized values (tested against a reference decoder); no float atomics
+  in reductions (engine SPEC rule).
+
+### R11 — Rotation cost bounded
+- Any incoherence transform must cost less at run time than it buys in quality: no per-expert rotation launches
+  (EXL3's per-expert sign vectors cost ~450 small launches and +2.0 ms per round on VENE; quant-study 01).
+
+### R12 — Size budget per deployment
+- The format is judged at deployment sizes: Flash Next on VENE (experts split VRAM cache / RAM), Sage on CHERRY
+  (16 GB VRAM, ~6-10 GB of RAM available), not only at "fits in VRAM".
+
+## 4. Current planned design (v0, 2026-11-20)
+
+Status: **starting point, nothing built or measured yet**. Each component lists what it is, why, and its open
+parameters.
+
+### 4.1 Grid (the code values)
+- **4-bit class: non-uniform scalar**, a 16-entry codebook per block type (IQ4_NL-like), unpacked with one byte
+  shuffle (`prmt` CUDA, `v_perm` AMD, `vpshufb` AVX2). Same unpack cost as linear int4, better quality (R1, R2, R3).
+- **2-3-bit class: small lattice codebooks** (IQ3_XXS / IQ2_S-like, 256-1024 entries of 4-8 values, sign bits
+  separate), unpacked from a shared-memory / L1 table on GPUs and gathers or `vpshufb` pairs on AVX2 (R2, R3).
+- **Higher classes** for sensitive tensors: 5-6-bit scalar and int8 (the allocator's top rungs).
+- Open: codebook values fixed per block type (portable) or per tensor (better fit, costs table loads); scale layout
+  and size (IQ4_NL's 0.5 bpw of scales was part of its error — quant-study 07); block size (32 vs 256 with sub-scales).
+
+### 4.2 Incoherence: Hadamard rotation ahead of quantization
+- Randomized Hadamard transform (random signs + Walsh-Hadamard) on the input dimension before quantizing; the
+  inverse is applied to activations at run time (fast WHT, fused into the neighbouring norm / quant kernel) (R1).
+- **Shared per layer for experts** (quant-study 01 Q1): one sign vector for all experts' gate / up inputs, one for
+  all down outputs — rotations once per layer, not per expert (R11).
+- Open: block-diagonal (e.g. 128 / 256) vs full-dimension transforms; whether down projections need an output-side
+  rotation; interaction with the CPU tier (the CPU must rotate its input rows too — cheap, O(n log n)).
+
+### 4.3 Calibration: GPTQ-style error compensation
+- Column-by-column quantization with second-order error feedback from a calibration Hessian (X Xᵀ), on the chosen
+  grid (GPTQ is grid-agnostic) (R1).
+- Calibration data: our own corpus mix (code / prose / chat / tool calls), the same text classes the engines serve.
+- Rarely routed experts: Hessian damping, a per-layer pooled prior, and/or force-routing calibration tokens through
+  every expert (open, R7).
+- Open: Hessian size and storage on VENE (Flash Next: 2,560² f32 = 26 MB per input Hessian; gate / up share one per
+  expert; 512 experts → ~13 GB per layer in RAM — fits R8, to be confirmed); act-order (off by default: it permutes
+  columns and complicates kernels).
+
+### 4.4 Allocation: bits per tensor and per expert by measured sensitivity
+- Measure each tensor kind's KL-per-bit sensitivity (per layer, per projection); choose block types under a byte budget
+  by a greedy / Lagrangian allocator (R6). UD-IQ3_XXS's allocation is the baseline to beat (quant-study 08: its
+  allocation, not its coder, is why it beats EXL3 3.18 on KL).
+- **Routing-frequency weighting** (R7): an expert's quality contribution scales with how often it is routed; cold
+  experts get fewer bits, hot experts more. Frequencies from the calibration run (and VENE's routing traces).
+- Deployment-aware budgets (R12): the allocator targets "bytes in VRAM + bytes in RAM" splits per machine.
+
+### 4.5 Run-time integration
+- One block family, three decoders (CUDA, Vulkan, AVX2), one reference decoder in Rust for tests (R10).
+- Engines: VENE replaces its GGUF expert kernels; CHERRY's Sage core is rebuilt on this format (EXL3 out).
+
+## 5. Evaluation protocol
+
+1. **Weight-error screen** (minutes, CPU): importance-weighted relative error vs BF16 on sample tensors at equal bits
+   (quant-study 07 harness, extended to rotation + GPTQ).
+2. **Model KL** (hours, VENE): 21-case decode KL and 4-case prefill KL vs BF16 references, at equal bytes against
+   UD-IQ3_XXS (Flash Next) and the AWQ-INT4 / EXL3 builds (Sage).
+3. **Kernel cost**: clock-locked GPU kernel times (sim/ncutd.sh class) and CPU-tier per-expert µs (cpu_gguf_bench class),
+   vs today's GGUF kernels.
+4. **End to end**: served decode / prefill A/B at depth; task evals before adopting a bundle.
+
+Every result gets a row in §6 or a note under the component it informs.
+
+## 6. Decision log
+
+Status: **ACCEPTED**, **REJECTED**, **DEFERRED** (good evidence, blocked by a constraint), **OPEN** (to decide).
+
+| ID | Date | Decision | Status | Reason | Evidence | Reopen if |
+|---|---|---|---|---|---|---|
+| D-001 | 2026-11-20 | Starting design: non-uniform 4-bit + small lattice codebooks at 2-3 bits + Hadamard incoherence + GPTQ-style calibration + per-tensor / per-expert allocation by sensitivity (§4) | ACCEPTED (as starting point) | Best combination against R1-R7 among known techniques; each piece is separable and testable | Conversation 2026-11-20; quant-study 01, 07, 08 | — (superseded by later rows as components are measured) |
+| D-002 | 2026-11-20 | Trellis / QTIP coding (EXL3) as the coder | REJECTED | Fails R3: trellis decode is impractical on the CPU tier, and RAM offload makes the CPU tier essential; also costs ~5 instr / weight on the GPU (R2) | Best weight error measured (−36 % vs IQ3_XXS at ~3 bpw, quant-study 07); GPU decode compute-bound (quant-study 01); owner 2026-11-20 | A deployment where the CPU never decodes weights (no offload), or a trellis variant with a cheap AVX2 decode |
+| D-003 | 2026-11-20 | Other vector / additive codebooks with large tables (AQLM-style) | REJECTED | Fail R2 / R3: large codebooks and per-weight lookups are slow on both sides | Literature (quant-study 01 research) | A decode design meeting R2 and R3 with measured numbers |
+| D-004 | 2026-11-20 | Linear int4 groups (AWQ / GPTQ storage) as the 4-bit grid | REJECTED (as grid) | A 16-entry non-uniform grid costs the same to unpack (one shuffle) and fits weights better; linear int degrades fast below 4 bits | IQ4_NL vs linear at equal cost (GGUF practice); quant-study 07 | Measured: non-uniform no better than linear at equal scale bytes |
+| D-005 | 2026-11-20 | GPTQ-style error-feedback calibration | ACCEPTED | Grid-agnostic; most of GPTQ / AWQ's quality comes from calibration, not from their storage | Literature; to be measured in §5.1 | Measured no gain over RTN + good scales on our grids |
+| D-006 | 2026-11-20 | Hadamard incoherence, shared per layer for experts | ACCEPTED (pending measurement) | Large quality gain at 3-4 bits (half of why EXL3 is good) at an O(n log n) cost; sharing per layer keeps launches flat (R11) | quant-study 01 (rotation cost, Q1 shared signs); literature (QuIP#, QuaRot) | Measured gain < its run-time cost, or CPU-side rotation too slow |
+| D-007 | 2026-11-20 | Variable-length entropy coding of quantized weights | DEFERRED | ~0.2 bits per weight better than IQ formats (−22..−28 % error at 2.5-3 bpw) but variable lengths conflict with R5 and slow R2 / R3 | quant-study 07 (rate-controlled fixed groups keep ~2/3 of the gain) | Rate-controlled fixed-size groups decode within R2 / R3 targets (measure) |
+| D-008 | 2026-11-20 | Lossless packing of the BF16 parts of a quantized bundle (DFloat11 / our Huffman pages) as a size lever | REJECTED (for weights of quantized bundles) | ~30 % of a small share: e.g. Sage AWQ's BF16 parts 3.45 GB → ~2.4 GB (~1 GB saved of ~25 GB); adds entropy decoding on hot tensors | quant-study 05 / 06; Sage AWQ config (conversation 2026-11-20) | A bundle where BF16 tensors are a large share; tables that must stay lossless (the n-gram table) keep it (cuda L-186 / L-191) |
+| D-009 | 2026-11-20 | Allocation by measured sensitivity (UD lineage) | ACCEPTED | UD-IQ3_XXS beats EXL3 3.18 on KL (0.131 vs 0.166) at equal size despite the worse coder: allocation matters as much as coding | quant-study 08 | — |
+| D-010 | 2026-11-20 | EXL3 for Sage A1.5 on CHERRY | REJECTED (supersedes SAGE-CORE-PLAN decision 2) | CPU-tier decode (R3) | Owner 2026-11-20 | Same as D-002 |
+| D-011 | 2026-11-20 | Routing-frequency-aware bits (hot / cold experts) | ACCEPTED (as a target, unmeasured) | Quality cost scales with usage; cold experts sit in RAM where bytes cost bandwidth | Reasoning; no measurement yet | Measured: frequency weighting gains nothing over sensitivity alone |
+| D-012 | 2026-11-20 | Use the published Sage-A1.5-AWQ-INT4 (g32, asymmetric, BF16 layer 0/39 experts and shared experts, 28.4 GB) as Sage's deployment format | REJECTED (as format); kept as a quality reference | Too large for CHERRY (~half the experts off VRAM, 10+ GB of RAM); linear int4 (D-004) | HF config, conversation 2026-11-20 | Needed as an interim Sage bundle before our format exists |
+| D-013 | 2026-11-20 | Quantizer runs locally on VENE only | ACCEPTED (constraint) | Owner 2026-11-20 (R8) | — | Owner changes the constraint |
+
+## 7. Open questions
+
+1. Block size and scale layout (32 vs 256 with sub-scales; scale precision) — the biggest single knob after the grid.
+2. Codebooks fixed per type vs per tensor.
+3. Rotation granularity (block-diagonal 128/256 vs full) and its cost in each decoder.
+4. Calibration for rarely routed experts (damping, pooled priors, forced routing).
+5. Activation format on the CPU tier (int8 per block, as VENE's tier does) and its error interaction with the grid.
+6. Hessian memory and wall time on VENE for Flash Next / GLM-5.3-class models (R8).
+7. Where the BF16 Sage checkpoint comes from (download ~70 GB; ask before downloading).
+
+## 8. References
+
+- `docs/quant-study/01-quant-options.md` — EXL3 costs, options ranked, rotation launch counts.
+- `docs/quant-study/05-bf16-lossless-packing.md`, `06-lossless-float-ladder.md` — lossless float coding.
+- `docs/quant-study/07-entropy-coded-quant-probe.md` — weight-error probe: entropy coding and trellis vs IQ formats.
+- `docs/quant-study/08-ud-allocation-better-coder.md` — allocation vs coder; UD vs EXL3 KL.
+- `docs/quant-study/09-exl3-quantizer.md` — EXL3 quantizer internals.
+- `bespoke-infer/crates/cpu` — today's AVX2 / VNNI GGUF expert kernels (the CPU-tier baseline).
+- `docs/SAGE-REBUILD.md` (branch sage/core) — the CHERRY core that will consume this format.
