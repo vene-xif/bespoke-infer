@@ -175,20 +175,34 @@ parameters.
   (~1.5 % of a 3-bpw expert) and adds entropy decoding on the hot path, so it earns its place only if int8 measurably
   hurts; measure all three.
 
-### 4.3c Block-wise straight-through distillation (to test, D-024 — very promising, potentially expensive)
-- Provenance: Prutianova et al., *Trainable Vector Quantization for Large Language Models*, Huawei, arXiv 2610.41822
-  (TVQ). Effectively piecemeal quantization-aware distillation: the strongest refinement we know of that stays
-  block-local.
-- Method: keep a continuous latent copy of each quantized tensor; every S_upd steps re-quantize it to the grid (the
-  same encoder as §4.1-4.3); pass gradients straight through the rounding to the latent weights; train one transformer
-  block at a time to reproduce the original block's outputs on calibration data (inputs from the already-quantized
-  preceding blocks). Start from the GPTQ result (§4.3), not from round-to-nearest.
-- Why it may fit R8 for MoE: compute per token scales with active parameters; optimizer state scales with one layer's
-  total parameters and can live in RAM with only the routed experts' latent weights / Adam state streamed to the GPU per
-  step (the engines' expert paging, applied to training).
-- Feasibility test first (before any adoption): one Flash Next layer — wall time, peak VRAM / RAM, PCIe traffic, and the
-  block-output error vs GPTQ alone; then KL on a few layers. Risks: rarely routed experts get few tokens (R7); index
-  recomputation cost per update; overfitting to calibration data.
+### 4.3c Expert- and block-wise distillation ("piecemeal QAD", D-024 — very promising, potentially expensive)
+Provenance: TVQ (Prutianova et al., Huawei, arXiv 2610.41822) for straight-through block training; the block-
+reconstruction family (AdaRound, Nagel et al. 2020; BRECQ, Li et al. 2021; OmniQuant, Shao et al. 2023; EfficientQAT,
+Chen et al. 2024); asymmetric calibration (GPTAQ / "GPTQ v2", 2025). Shaped in the owner discussion of 2026-11-20.
+
+Plan (all steps layer-local, R8):
+1. **Record inputs once per layer.** Run calibration text through the model one layer at a time, keeping every
+   token's hidden state for the current layer only (Flash Next: ~5 KB per token; 10M tokens ≈ 50 GB RAM per layer,
+   fits VENE). Record **two streams**: the BF16 model's and the already-quantized model's. Cost: one forward pass of
+   the active weights per stream (minutes to an hour).
+2. **Exact routing from the router.** Apply the layer's router to the recorded states: each expert's exact routed
+   tokens and their gate weights. At 10M tokens the average Flash Next expert gets ~200k tokens, a rare one ~10-20k.
+3. **Initialize from GPTQ** (with Hadamard, §4.2-4.3): the refinement starts from a good layer-wise solution.
+4. **Per-expert distillation against drift (asymmetric target).** Train the quantized expert on its quantized-stream
+   inputs to reproduce the BF16 expert's output on the BF16-stream inputs; loss weighted by gate weight. Whole expert
+   at once (gate, up, SwiGLU, down), which GPTQ's per-linear objective cannot see. Experts are independent: parallel.
+5. **What is trained:** the rounding decisions (straight-through as in TVQ, or AdaRound-style soft rounding — test
+   both) and the continuous parameters: block scales (incl. D-019's norm-preserving choice) and per-block codebook
+   values if D-023 is adopted.
+6. **Over-fitting guards:** a held-out token split per expert for early stopping; a weight-fidelity term
+   (stay near BF16) that dominates for the cold tail, which also gets few bits (§4.4).
+7. **Block pass:** a short pass over the whole transformer block (attention + router + MoE) matching the BF16 block
+   output from quantized-stream inputs, to catch interactions per-expert matching misses.
+8. **Router drift (see §7 question 8):** measure routing agreement per layer (BF16 stream vs quantized stream); if it
+   matters, re-fit the router locally inside the block pass (step 7), regularized toward BF16 routing.
+
+Feasibility test first: one Flash Next layer — wall time, peak VRAM / RAM, block-output error vs GPTQ alone; then KL on
+a few layers. Expected gain (literature): clear over GPTQ at 2-3 bpw, modest at 4 bpw.
 
 ### 4.4 Allocation: bits per tensor and per expert by measured sensitivity
 - Measure each tensor kind's KL-per-bit sensitivity (per layer, per projection); choose block types under a byte budget
@@ -255,6 +269,7 @@ Status: **ACCEPTED**, **REJECTED**, **DEFERRED** (good evidence, blocked by a co
 5. Activation format on the CPU tier (int8 per block, as VENE's tier does) and its error interaction with the grid.
 6. Hessian memory and wall time on VENE for Flash Next / GLM-5.3-class models (R8).
 7. Where the BF16 Sage checkpoint comes from (download ~70 GB; ask before downloading).
+8. Router drift under quantization: how much routing changes per layer at our bit-widths, and whether a local router re-fit (to quantized-stream inputs, regularized toward BF16 routing) helps or merely shifts load (GEMQ saw re-fit routers favour high-bit experts).
 
 ## 8. References
 
