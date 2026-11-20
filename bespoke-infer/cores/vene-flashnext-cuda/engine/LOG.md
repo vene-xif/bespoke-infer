@@ -3546,7 +3546,7 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
   - **`pf128k`/`pf256k`:** neutral (−0.6..+0.8 %). Peak VRAM `24,291 → 24,259 MiB` (freed 192 MiB absorbed by elastic slots).
   - Note: greedy text/draft lengths differed slightly (`d/r` `1.58/1.63 → 1.49` at 128k, `1.74/1.52 → 1.76` at 256k) due
     to fp16 boundary-block rounding + extra elastic slots.
-- Saved as `bin/vfc-qsaf16`. Kept opt-in (`BESPOKE_QSA_F16=1`) until final sampled + 64k NLL gate vs Strata.
+- Saved as `bin/vfc-qsaf16`. Default on (`BESPOKE_QSA_F16=0`: f32) and added to `configs/shell-vene-gguf.toml` (owner).
 
 ## L-238 · Neon #7 deferred GDN commit REJECTED (slower: 32 vs 1,152 CTAs + spills); `gdn_rows` 13→3 barrier cut KEPT
 - Implemented both pieces of Priority #4 (`d28e0ec`):

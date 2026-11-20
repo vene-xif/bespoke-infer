@@ -1882,11 +1882,11 @@ pub(crate) fn kvq_rec(cfg: &Config) -> usize {
     kvp + kvp / 64 * 2
 }
 
-/// D.S.W13 A7 / neon #2.1b: store QSA block keys in fp16 (BESPOKE_QSA_F16=1): halves block_keys VRAM (~192 MiB
-/// freed at 256k = ~90 extra elastic expert slots) and halves qsa_score_* DRAM bandwidth. Default 0 (f32).
+/// D.S.W13 A7 / neon #2.1b: store QSA block keys in fp16 (default on since L-237; BESPOKE_QSA_F16=0: f32): halves
+/// block_keys VRAM (~192 MiB freed at 256k = ~92 extra elastic expert slots) and halves qsa_score_* DRAM bandwidth.
 pub(crate) fn qsa_f16() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("BESPOKE_QSA_F16").as_deref() == Ok("1"))
+    *V.get_or_init(|| std::env::var("BESPOKE_QSA_F16").as_deref() != Ok("0"))
 }
 
 /// Number of `f32` words needed to hold `cap / ratio * ihd` block-key elements (2 bytes each when `qsa_f16()`, else 4).

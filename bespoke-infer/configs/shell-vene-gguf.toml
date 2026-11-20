@@ -24,7 +24,10 @@ BESPOKE_GGUF = "/mnt/barbara/bespoke/models/Qwen3.8-Flash-Next-UD-IQ3_XXS-gguf/U
 # multi-seed 13.6 -> 12.7 ms per token, 21-case KL 0.1322 -> 0.1338 (cuda L-138).
 # Decode QSA scores in one pass over the block keys (qsa_score_g; cuda L-233): byte-identical, served greedy 128k −4.5 /
 # −0.2 %, 256k −2.0 / −0.8 % ms/token (L-193 at 8k / 32k: −1.4 %). BESPOKE_QSA_G=0: the per-row kernels.
+# QSA block keys in fp16 (cuda L-237): halves block_keys VRAM (~192 MiB freed at 256k) and qsa_score_* DRAM traffic;
+# 4097-tok KL +0.00054 (top1 +0.08 %), served greedy dec128k −5.3 %, dec256k −2.0 %. BESPOKE_QSA_F16=0: f32.
 BESPOKE_QSA_G = "1"
+BESPOKE_QSA_F16 = "1"
 BESPOKE_GQ_CPU = "2"
 BESPOKE_GQ_CPU_THREADS = "6"  # 6 participants (Strata: its dispatch thread computes too); cuda L-182
 BESPOKE_CPU_PIN = "0,2,4,6,8,10"
