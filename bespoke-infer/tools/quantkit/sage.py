@@ -19,7 +19,9 @@ from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import Qwen3_5Moe
 
 PFX = "model.language_model."
 
-# A weight transform: (tensor name, BF16 weight) -> replacement weight (same shape). Used for fake quantization.
+# A weight transform: (name, BF16 weight) -> replacement weight (same shape). Used for fake quantization. Routed
+# experts are passed stacked per layer and projection: name "<pfx>layers.{i}.mlp.experts.{gate,up,down}_proj",
+# weight [E, out, in] on the GPU.
 WeightFn = Callable[[str, torch.Tensor], torch.Tensor]
 
 
@@ -121,16 +123,15 @@ def load_layer(ck: Checkpoint, i: int, device: str = "cuda", weight_fn: WeightFn
               .replace("mlp.shared_expert_gate.", "mlp.shared_gate."))
         sd[k] = ck.get(n)
     E = cfg.num_experts
-    stacks = {"gate_proj": [], "up_proj": [], "down_proj": []}
-    for e in range(E):
-        for p in stacks:
-            n = f"{pfx}mlp.experts.{e}.{p}.weight"
-            w = ck.get(n).to(device)
-            if weight_fn is not None:
-                w = weight_fn(n, w)
-            stacks[p].append(w)
-    sd["mlp.wgu"] = torch.cat([torch.stack(stacks["gate_proj"]), torch.stack(stacks["up_proj"])], dim=1)
-    sd["mlp.wd"] = torch.stack(stacks["down_proj"])
+    stacks = {}
+    for p in ("gate_proj", "up_proj", "down_proj"):
+        w = torch.stack([ck.get(f"{pfx}mlp.experts.{e}.{p}.weight") for e in range(E)]).to(device)
+        if weight_fn is not None:
+            # One call per (layer, projection) with all experts stacked: [E, out, in].
+            w = weight_fn(f"{pfx}mlp.experts.{p}", w)
+        stacks[p] = w
+    sd["mlp.wgu"] = torch.cat([stacks["gate_proj"], stacks["up_proj"]], dim=1)
+    sd["mlp.wd"] = stacks["down_proj"]
     sd = {k: v.to(device) for k, v in sd.items()}
     missing, unexpected = layer.load_state_dict(sd, strict=False, assign=True)
     if missing or unexpected:

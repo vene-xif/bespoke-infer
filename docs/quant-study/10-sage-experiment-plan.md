@@ -1,6 +1,8 @@
 # 10 · Sage-first quantization experiment plan
 
-Written 2026-11-20 (agent, from the design session with the owner). Status: **plan, nothing built yet.**
+Written 2026-11-20 (agent, from the design session with the owner). Status: **E0.1-E0.3 and E0.5 built and
+validated; E0.7 partly (scalar tables + IQ lattice formats); first E1 runs in progress** — see §13 and the kit's
+`bespoke-infer/tools/quantkit/README.md`.
 
 This document is meant to be executed by an agent with **no other context**. It explains what we are building, why,
 where everything is, and — step by step — how to verify or falsify every technique in the current quantization design.
@@ -96,8 +98,11 @@ BF16 backward pass**.
 | What | Where |
 |---|---|
 | Sage BF16 checkpoint | VENE `/mnt/barbara/bespoke/models/Sage-A1.5-bf16/` (HF `InternScience/Sage-A1.5`, downloaded 2026-11-20; 14 `model-000NN-of-00014.safetensors` shards + `model-mtp.safetensors`, `model.safetensors.index.json`, `config.json`, tokenizer files) |
-| Quant kit code (to create) | repo `bespoke-infer/tools/quantkit/` (Python package + CLI `python -m quantkit …`) |
-| Python environment (to create) | VENE `/mnt/barbara/bespoke/venv-quant` (Python 3.12; torch 2.12 + CUDA is installed system-wide, `transformers` and `safetensors` are not — install them in the venv, plus `numpy`) |
+| Quant kit code | repo `bespoke-infer/tools/quantkit/` (Python package + CLI `python -m quantkit …`; README lists modules and commands). Run on VENE from an rsync'd copy at `/mnt/chonker/bespoke-data/quant/kit/quantkit` (the IQ tables are read from `/mnt/chonker/bespoke-data/quant/sdk/weights/src/gguf_tables.rs`, a copy of the repo file) |
+| Python environment | VENE `/mnt/barbara/bespoke/venv-quant` (Python 3.12, `--system-site-packages` for torch 2.12 + CUDA; transformers 5.23 with `qwen3_5_moe`, safetensors, datasets, accelerate). Always `export HF_HOME=/mnt/chonker/bespoke-data/hf-home` (keeps caches off the 105 GB root drive) and `pip install --no-cache-dir` |
+| Datasets | VENE `/mnt/chonker/bespoke-data/datasets/` (~0.5 GB): WikiText-103 raw (test, validation, train shard 0), UltraChat-200k (test_sft, train_sft shard 0), Hermes function calling v1 (`func-calling.json`, `func-calling-singleturn.json`); code from VENE's cargo registry (`~/.cargo/registry/src`, 213 crates) and the Python 3.12 stdlib. Also on VENE, unused so far: `/mnt/chonker/projects/calibration_dataset/calibration_unified.jsonl` (pile-10k / code / GSM8K / tools / multilingual / UltraChat mix, ~1.5 M tokens) and `/mnt/chonker/bespoke-data/scratch/calib-v0.txt` (134 M chars, mostly the owner's xolotl code + Bespoke docs) |
+| Eval / calibration token sets | `quant/sage/eval/eval-v1.npy` (64 × 2,048: 16 code, 16 prose, 16 chat, 16 tool) and `quant/sage/calib/calib-v1.npy` (2,048 × 2,048 ≈ 4.2 M tokens, 512 per class, rows ordered by class; the 0.25 M / 1 M sets are per-class prefixes), each with a `.json` manifest; disjoint by construction (other splits / files / crates) |
+| BF16 reference cache | `quant/sage/ref/eval-v1.final_hidden.pt` (final normed hidden states, 0.5 GB) |
 | Experiment data root | VENE `/mnt/chonker/bespoke-data/quant/sage/` (NVMe, ~730 GB free on 2026-11-20): `eval/`, `calib/`, `ref/`, `stats/`, `streams/`, `runs/<experiment-id>/`, `results/` |
 | Existing reference builds of Sage | AWQ-INT4 g32 (HF `cyankiwi/Sage-A1.5-AWQ-INT4`, 28.4 GB; not downloaded — ask the owner first); EXL3 4.0 bpw on CHERRY `/mnt/off/30-work/2026-11_bespoke-data/models/Sage-A1.5-exl3-4.0bpw` (19 GB) |
 | Existing prior work to read | `bespoke-infer/crates/quant/LOG.md` (L-001..L-003: Q4L / IQ4_NL-grid RTN, learned codebooks, and **GPTQ with pooled per-layer Hessians was worse than RTN** for experts until damped to 30 %); `bespoke-infer/crates/cpu/src/gguf.rs` (AVX2 GGUF expert kernels incl. IQ formats); `docs/quant-study/01`-`09` |
@@ -145,7 +150,7 @@ and compare against R8 (≤ ~6 GPU-hours total). Validate the factors once when 
 
 ## 5. Phase E0 — infrastructure
 
-### E0.1 Environment and kit skeleton
+### E0.1 Environment and kit skeleton — DONE 2026-11-20
 - **Purpose:** a place for all code, installable and versioned.
 - **Procedure:** create `bespoke-infer/tools/quantkit/` with `__init__.py`, `__main__.py` (argparse CLI with
   sub-commands added as they are built), `README.md` (what each command does, inputs / outputs). Create the venv on
@@ -156,7 +161,7 @@ and compare against R8 (≤ ~6 GPU-hours total). Validate the factors once when 
 - **Done when:** `python -m quantkit --help` runs on VENE in the venv.
 - **Cost:** < 1 hour.
 
-### E0.2 Layer-streamed forward harness (the core tool)
+### E0.2 Layer-streamed forward harness (the core tool) — DONE 2026-11-20 (see §13)
 - **Purpose:** run the model one decoder layer at a time over many tokens, with any expert weight replaceable by a
   fake-quantized copy, recording whatever we need. Everything else builds on it.
 - **Sage architecture** (from `config.json`, `model_type: qwen3_5_moe_text`, class
@@ -189,7 +194,7 @@ and compare against R8 (≤ ~6 GPU-hours total). Validate the factors once when 
   candidates; the expert order in the router output must match the checkpoint's expert indices.
 - **Cost:** 1-2 days.
 
-### E0.3 Eval set and cached reference
+### E0.3 Eval set and cached reference — DONE 2026-11-20
 - **Purpose:** a fixed held-out text set and a cheap, exact KL.
 - **Content:** 64 sequences × 2,048 tokens (131k positions), 16 per class: **code** (source files, e.g. from a public
   permissively licensed code corpus and this repo's own Rust / Python — the owner's real workload is agentic coding),
@@ -213,7 +218,7 @@ and compare against R8 (≤ ~6 GPU-hours total). Validate the factors once when 
 - **Output:** a short table in §13; sets what "within noise" means for this eval set.
 - **Cost:** 3-4 eval runs.
 
-### E0.5 Calibration corpus
+### E0.5 Calibration corpus — DONE 2026-11-20 (`calib-v1`)
 - **Purpose:** text for statistics and stage B, same classes as the eval set, disjoint from it.
 - **Content:** the same four classes, sizes **0.25 M, 1 M, 4 M tokens** (nested: the smaller sets are prefixes of the
   larger), 2,048-token sequences. `bespoke-infer/oracle-sets/sage-calib-prompts.json` holds routing-calibration prompts
@@ -244,7 +249,7 @@ and compare against R8 (≤ ~6 GPU-hours total). Validate the factors once when 
   model's own distribution — sample from the reference logits, not the dataset's next token. Experts with zero routed
   tokens produce zero Hessians: handle (coverage / damping).
 
-### E0.7 Format library (encoders + exact decoders)
+### E0.7 Format library (encoders + exact decoders) — PARTLY DONE 2026-11-20 (scalar tables, IQ2_S / IQ3_XXS / IQ3_S fake-quant; learned / additive codebooks, packing and Rust round-trip still to do)
 - **Purpose:** every candidate grid as a quantize / dequantize pair with exact bpw, matching what the engines will
   decode.
 - **Formats:**
@@ -482,6 +487,20 @@ Each run directory `runs/<experiment-id>-<short-name>-<n>/` contains:
 
 ## 13. Results
 
+**Paused 2026-11-20 (owner).** Batch scripts `quant/sage/runs/batch1.sh` (scalar formats ± Hadamard, seed variance) and
+`batch2.sh` (IQ2_S / IQ3_XXS / IQ3_S ± Hadamard) were stopped; only `e1-nl4-g32` finished, and `e1-iq2s` was left to
+complete on its own. To resume: remove finished formats from the scripts' `for f in …` lists and rerun them
+(`nohup ./batchN.sh > batchN.log 2>&1 &`), then `python -m quantkit report "…/runs/e1-*" --baseline e1-nl4-g32`.
+
+**E0.2 validation (2026-11-20).** Per layer (GDN layers 0 and 20, attention layer 3; 2 × 512 tokens): bit-identical
+to HF's `Qwen3_5MoeDecoderLayer` once gate and up are one fused matmul as in HF. Full model (2 × 512 tokens): KL 0.0,
+top-1 100 % vs HF's full model with `experts_implementation="eager"`; **with HF's default `grouped_mm` experts kernel,
+KL 0.0066 / top-1 96.4 %** — a pure BF16 kernel difference, i.e. a numeric noise-floor data point (routing flips
+amplify tiny differences). **Speed:** BF16 forward of eval-v1 (131k tokens) in 55 s (10 s weight loading from the page
+cache, 40 s compute). Fake-quant cost per layer (all 256 experts stacked, on the GPU): scalar tables 2.6 s, IQ3_XXS
+23 s, IQ2_S 36 s.
+
 | Run | Experiment | Config | bpw | KL | ΔKL vs baseline (95 % CI) | Time | Note |
 |---|---|---|---|---|---|---|---|
-| — | — | — | — | — | — | — | (none yet) |
+| e1-bf16 | E0.4 sanity | bf16 | 16 | 0.0 | — | 1 min | exact zero, as expected |
+| e1-nl4-g32 | E1.2 baseline | NL4 table, g32, fp16 scales, RTN with scale search, no rotation | 4.5 | 0.01567 (top-1 0.962; code 0.0077, prose 0.0156, chat 0.0119, tool 0.0274) | — | ~3 min | first quantized point; routed experts only |

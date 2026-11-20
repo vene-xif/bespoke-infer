@@ -23,7 +23,8 @@ different agent, Bespoke-Harness is out of scope, the web UI comes after the cor
 | `docs/WORKLOG.md` | one entry per finished step: done / measured (with reproduce commands) / learned / next |
 | `docs/STATUS.md` | owner-facing summary and requests to the owner |
 | `docs/QUANT-DESIGN.md` | **quantization design log** (constraints, current design, accepted / rejected decisions) — read before any quant work |
-| `docs/quant-study/10-sage-experiment-plan.md` | **Sage-first quantization experiment plan** (zero-context, step by step; start here for quant work) |
+| `docs/quant-study/10-sage-experiment-plan.md` | **Sage-first quantization experiment plan** (zero-context, step by step; start here for quant work; §13 = results and the pause / resume note) |
+| `bespoke-infer/tools/quantkit/README.md` | the quant kit: modules, commands, VENE setup, validation status |
 | `docs/KV-QUANT-DESIGN.md` | **KV-cache quantization design log** (same style; folds DESIGN §5.3, CARRYOVER J8 / R2-R6, WORKPLAN D1 / D2) |
 | `docs/MVP.md` | MVP serving scope, client audit (Pi, OpenAI SDK), compatibility table (its cherry part: other agent) |
 | `docs/research/2026-11-08-plan-so-far.md` | design decisions pinned with the owner (prefetch, drafter, quant kit, tiers, calibration) |

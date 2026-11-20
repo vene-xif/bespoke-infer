@@ -73,7 +73,7 @@ def rotation(n: int, seed: int, layer: int, kind: str, device: str) -> torch.Ten
     return _hadamard(n, device) * signs[None, :]  # R = H · diag(signs); orthogonal
 
 
-_NAME = re.compile(r"layers\.(\d+)\.mlp\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)\.weight$")
+_NAME = re.compile(r"layers\.(\d+)\.mlp\.experts\.(gate_proj|up_proj|down_proj)$")
 
 
 def parse(spec: str) -> dict:
@@ -104,15 +104,16 @@ def weight_fn(spec: str):
         m = _NAME.search(name)
         if m is None:
             return w
-        layer, kind = int(m.group(1)), ("down" if m.group(3) == "down_proj" else "gateup")
-        x = w.float()
+        layer, kind = int(m.group(1)), ("down" if m.group(2) == "down_proj" else "gateup")
+        shape = w.shape
+        x = w.float().reshape(-1, shape[-1])
         R = rotation(x.shape[1], p["seed"], layer, kind, str(x.device)) if p["had"] else None
         if R is not None:
             x = x @ R.T
         q = quant_grid(x, p["fmt"]) if p["fmt"] in GRID_FMT else quant_table(x, p["fmt"], p["g"])
         if R is not None:
             q = q @ R
-        return q.to(w.dtype)
+        return q.reshape(shape).to(w.dtype)
 
     return fn
 

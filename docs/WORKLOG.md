@@ -2242,3 +2242,17 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
   rules, costs and a Flash Next extrapolation method.
 - Next: E0.1 (venv + quantkit skeleton) → E0.2 layer-streamed harness, validated against HF.
 - State: nothing running on VENE.
+
+## quantkit E0 built on Sage; first E1 run; paused · 2026-11-20
+- Did: `bespoke-infer/tools/quantkit` (venv `/mnt/barbara/bespoke/venv-quant`, data `/mnt/chonker/bespoke-data/quant/sage/`):
+  layer-streamed Sage harness from HF's own layer modules + our grouped MoE; eval set eval-v1 (64 × 2,048: code /
+  prose / chat / tool) and calib set calib-v1 (4.2 M tokens), disjoint; exact-KL eval from cached BF16 final hidden
+  states; scalar-table and IQ2_S / IQ3_XXS / IQ3_S fake-quant formats with exact Hadamard emulation; `report` with
+  paired bootstrap. Datasets downloaded to `/mnt/chonker/bespoke-data/datasets` (~0.5 GB; WikiText-103, UltraChat,
+  Hermes FC); code text from VENE's cargo registry + Python stdlib.
+- Learned: harness is bit-identical to HF per layer and KL 0.0 vs HF's full model (eager experts); HF's default
+  grouped_mm experts kernel alone differs by KL 0.0066 (numeric noise-floor data point). BF16 eval forward 55 s;
+  per-expert fake-quant was ~2.5 h per run → stacked per layer: 2.6 s / layer (tables), 23-36 s (IQ lattice).
+  First point: NL4 g32 RTN (4.5 bpw, experts only) KL 0.0157, top-1 0.962.
+- Next: resume batch1 / batch2 (plan §13 note), then E0.4 noise floor, E0.6 statistics pass.
+- State: paused by the owner; `e1-iq2s` eval finishing on VENE (exits by itself), nothing queued.
