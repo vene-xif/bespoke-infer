@@ -76,6 +76,11 @@ enum Cmd {
         #[arg(long)]
         prompt_file: Option<PathBuf>,
     },
+    /// Component checks of the prompt path against host references
+    Selftest {
+        #[command(flatten)]
+        m: ModelArgs,
+    },
     Gen {
         #[command(flatten)]
         m: ModelArgs,
@@ -346,6 +351,7 @@ fn main() -> Result<()> {
     match &cli.cmd {
         Cmd::Kld { m, base, reference, chunks, save } => kld(m, base, reference.as_ref(), *chunks, save.as_ref()),
         Cmd::Gen { m, prompt, n, raw } => gen(m, prompt, *n, *raw),
+        Cmd::Selftest { m } => m.load()?.selftest(),
         Cmd::Bench { m, prompt, tokens, n, raw, prompt_file } => bench(m, prompt, prompt_file.as_ref(), tokens, *n, *raw),
     }
 }

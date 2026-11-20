@@ -61,3 +61,21 @@ Technical log, H-numbered. Plan: `docs/plans/hy4-core.md`. Kernel attempts also 
   read the same host DRAM (~40 GB/s total), so the split only moves the bottleneck. Misses (~4 per layer at ~75 %
   hits) are a host-DRAM budget of ~11.5 ms per token. Further decode gains need fewer misses (policy, more slots,
   prefetching predicted experts behind attention) and DFly2 (P4).
+
+## H-007 · Prompt path v1 (GEMMs, streamed experts); a fetch-grid bug in the adaptive cache found and fixed (2026-11-20)
+- Prompt path (`engine/src/prompt.rs`): chunks of 4,096; per layer: dense Q8_0 → f16 (`gg_deq_f16_q8_0`) + Flash Next's
+  `gg_hg7_256/128` GEMMs (attention in 1,024-token sub-batches, per-head k_b / v_b GEMMs), attention by the token-path
+  kernels in 64-token micro-batches (kc 128), routed experts by `gg_moe_hg8_*` over (expert, ≤128 rows) items (gate | up
+  N = 3,072, clamp-SwiGLU → f16, down), a deterministic per-token combine; non-resident experts DMA-copied on a copy
+  stream into one half of a staging pool while the other half computes. Residency is solved at load so the two halves
+  fit (3,526 resident experts at 8k instead of 5,412 — decode pays for it until slots are lent; next).
+- Component checks (`vene-hy4-cuda selftest`): hg7 dense rel err 2.7e-4, hg8 gate|up 2.1e-4, down 2.0e-4 (f16
+  rounding); CPU-tier expert forward 1.4-1.7e-2 vs f64 (int8 activations). Identical-input checks inside a real prompt
+  (`HY4_PF_CHECK`, `HY4_EG_CHECK`): FFN update 0.7-1.1e-2 with 0 routing flips over 32,768 picks; Engram 4-6e-3.
+- **Bug (H-005's cache):** `hy_fetch` ran `min(32, nq)` job rows while `hy_plan2` may admit up to `nq` misses per
+  window; with 8-row windows (prompt windows, KL scoring) admitted slots beyond the 32nd were never filled — slot
+  tables pointed at stale blobs. Decode (≤ 16 misses per window) never hit it. Fixed (grid = nq). The H-005 / H-006
+  decode speeds are unaffected (t = 1).
+- **KL (chunk 0, vs Maya's prompt path `maya-c4096`):** token path with the adaptive cache 0.2238 (bit-identical to the
+  static cache), prompt path 0.272 (CPU tier off) / 0.222 (on); Maya's own c1024 / c16 vs c4096: 0.248 / 0.267 → at the
+  floor. Prompt 2,048 tokens: **372-392 tok/s** (Maya 148).

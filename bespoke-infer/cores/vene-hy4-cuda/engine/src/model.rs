@@ -29,7 +29,7 @@ pub struct Mat {
     pub row_bytes: usize,
 }
 
-fn suffix(ty: GgmlType) -> Result<&'static str> {
+pub(crate) fn suffix(ty: GgmlType) -> Result<&'static str> {
     Ok(match ty {
         GgmlType::Q8_0 => "q8_0",
         GgmlType::IQ3_XXS => "iq3_xxs",
@@ -38,131 +38,131 @@ fn suffix(ty: GgmlType) -> Result<&'static str> {
     })
 }
 
-struct Layer {
-    il: usize,
-    h: usize,
-    swa: bool,
-    ix: bool,
-    dense: bool,
-    base: f32,
-    eg: Option<usize>,
-    attn_norm: u64,
-    ffn_norm: u64,
-    post_attn: u64,
-    post_ffn: u64,
-    q_a_norm: u64,
-    kv_a_norm: u64,
-    sinks: u64,
-    q_a: Mat,
-    q_b: Mat,
-    kv_a: Mat,
-    k_b: Mat,
-    v_b: Mat,
-    wo: Mat,
-    gate: Mat,
-    hca: [u64; 3],
-    hcf: [u64; 3],
+pub(crate) struct Layer {
+    pub(crate) il: usize,
+    pub(crate) h: usize,
+    pub(crate) swa: bool,
+    pub(crate) ix: bool,
+    pub(crate) dense: bool,
+    pub(crate) base: f32,
+    pub(crate) eg: Option<usize>,
+    pub(crate) attn_norm: u64,
+    pub(crate) ffn_norm: u64,
+    pub(crate) post_attn: u64,
+    pub(crate) post_ffn: u64,
+    pub(crate) q_a_norm: u64,
+    pub(crate) kv_a_norm: u64,
+    pub(crate) sinks: u64,
+    pub(crate) q_a: Mat,
+    pub(crate) q_b: Mat,
+    pub(crate) kv_a: Mat,
+    pub(crate) k_b: Mat,
+    pub(crate) v_b: Mat,
+    pub(crate) wo: Mat,
+    pub(crate) gate: Mat,
+    pub(crate) hca: [u64; 3],
+    pub(crate) hcf: [u64; 3],
     // indexer
-    ix_q_b: Option<Mat>,
-    ix_k: Option<Mat>,
-    ix_val: Option<Mat>,
-    ix_gate: Option<Mat>,
-    ix_proj: Option<Mat>,
-    ix_k_norm: u64,
-    ix_ape: u64,
-    ix_pnorm: u64,
+    pub(crate) ix_q_b: Option<Mat>,
+    pub(crate) ix_k: Option<Mat>,
+    pub(crate) ix_val: Option<Mat>,
+    pub(crate) ix_gate: Option<Mat>,
+    pub(crate) ix_proj: Option<Mat>,
+    pub(crate) ix_k_norm: u64,
+    pub(crate) ix_ape: u64,
+    pub(crate) ix_pnorm: u64,
     // Engram
-    eg_kv: Option<Mat>,
-    eg_kv_b: u64,
-    eg_gate: u64,
-    eg_lookup: u64,
-    eg_gamma: u64,
-    eg_hcs: u64,
+    pub(crate) eg_kv: Option<Mat>,
+    pub(crate) eg_kv_b: u64,
+    pub(crate) eg_gate: u64,
+    pub(crate) eg_lookup: u64,
+    pub(crate) eg_gamma: u64,
+    pub(crate) eg_hcs: u64,
     // FFN
-    ffn_gate: Option<Mat>,
-    ffn_up: Option<Mat>,
-    ffn_down: Option<Mat>,
-    router: Option<Mat>,
-    router_b: u64,
-    rdown: Option<Mat>,
-    rup: Option<Mat>,
-    sh_gate: Option<Mat>,
-    sh_up: Option<Mat>,
-    sh_down: Option<Mat>,
+    pub(crate) ffn_gate: Option<Mat>,
+    pub(crate) ffn_up: Option<Mat>,
+    pub(crate) ffn_down: Option<Mat>,
+    pub(crate) router: Option<Mat>,
+    pub(crate) router_b: u64,
+    pub(crate) rdown: Option<Mat>,
+    pub(crate) rup: Option<Mat>,
+    pub(crate) sh_gate: Option<Mat>,
+    pub(crate) sh_up: Option<Mat>,
+    pub(crate) sh_down: Option<Mat>,
     // routed experts: blob = [gate rows | up rows (gate_bytes on) | down rows (down_off on)]
-    tg: GgmlType,
-    td: GgmlType,
-    g_row: usize,
-    d_row: usize,
-    gate_bytes: usize,
-    down_off: usize,
-    blob: usize,
-    host_off: usize,
-    slot: u64,
-    vram: u64,
-    n_res: usize,
+    pub(crate) tg: GgmlType,
+    pub(crate) td: GgmlType,
+    pub(crate) g_row: usize,
+    pub(crate) d_row: usize,
+    pub(crate) gate_bytes: usize,
+    pub(crate) down_off: usize,
+    pub(crate) blob: usize,
+    pub(crate) host_off: usize,
+    pub(crate) slot: u64,
+    pub(crate) vram: u64,
+    pub(crate) n_res: usize,
     // the adaptive cache: owner[slot], score[expert], stamp[slot]
-    owner: u64,
-    score: u64,
-    stamp: u64,
+    pub(crate) owner: u64,
+    pub(crate) score: u64,
+    pub(crate) stamp: u64,
     // caches
-    kv: u64,
-    ring: usize,
-    ivg: u64,
-    pooled: u64,
+    pub(crate) kv: u64,
+    pub(crate) ring: usize,
+    pub(crate) ivg: u64,
+    pub(crate) pooled: u64,
 }
 
 /// Activation scratch (device addresses).
-struct Scratch {
-    x: u64,
-    post: u64,
-    part: u64,
-    xa: u64,
-    qa: u64,
-    qr: u64,
-    q: u64,
-    qcat: u64,
-    kvr: u64,
-    o: u64,
-    ob: u64,
-    g: u64,
-    y: u64,
-    y2: u64,
-    xf: u64,
-    gu: u64,
-    hd: u64,
-    rl: u64,
-    ids: u64,
-    rw: u64,
-    lat: u64,
-    latout: u64,
-    hbuf: u64,
-    yd: u64,
-    xq: u64,
-    xd: u64,
-    ue: u64,
-    uq: u64,
-    un: u64,
-    addr: u64,
-    nu: u64,
-    rec_u: u64,
-    ws: u64,
-    pos: u64,
-    lo: u64,
-    nk: u64,
-    keys: u64,
-    knk: u64,
-    iq: u64,
-    ik: u64,
-    ivt: u64,
-    wt: u64,
-    score: u64,
-    eg_rows: u64,
-    eg_valid: u64,
-    eg_r: u64,
-    eg_kvo: u64,
-    hcur: u64,
-    logits: u64,
+pub(crate) struct Scratch {
+    pub(crate) x: u64,
+    pub(crate) post: u64,
+    pub(crate) part: u64,
+    pub(crate) xa: u64,
+    pub(crate) qa: u64,
+    pub(crate) qr: u64,
+    pub(crate) q: u64,
+    pub(crate) qcat: u64,
+    pub(crate) kvr: u64,
+    pub(crate) o: u64,
+    pub(crate) ob: u64,
+    pub(crate) g: u64,
+    pub(crate) y: u64,
+    pub(crate) y2: u64,
+    pub(crate) xf: u64,
+    pub(crate) gu: u64,
+    pub(crate) hd: u64,
+    pub(crate) rl: u64,
+    pub(crate) ids: u64,
+    pub(crate) rw: u64,
+    pub(crate) lat: u64,
+    pub(crate) latout: u64,
+    pub(crate) hbuf: u64,
+    pub(crate) yd: u64,
+    pub(crate) xq: u64,
+    pub(crate) xd: u64,
+    pub(crate) ue: u64,
+    pub(crate) uq: u64,
+    pub(crate) un: u64,
+    pub(crate) addr: u64,
+    pub(crate) nu: u64,
+    pub(crate) rec_u: u64,
+    pub(crate) ws: u64,
+    pub(crate) pos: u64,
+    pub(crate) lo: u64,
+    pub(crate) nk: u64,
+    pub(crate) keys: u64,
+    pub(crate) knk: u64,
+    pub(crate) iq: u64,
+    pub(crate) ik: u64,
+    pub(crate) ivt: u64,
+    pub(crate) wt: u64,
+    pub(crate) score: u64,
+    pub(crate) eg_rows: u64,
+    pub(crate) eg_valid: u64,
+    pub(crate) eg_r: u64,
+    pub(crate) eg_kvo: u64,
+    pub(crate) hcur: u64,
+    pub(crate) logits: u64,
 }
 
 pub struct Options {
@@ -181,47 +181,51 @@ pub struct Options {
 pub struct Model {
     pub dev: Dev,
     pub g: Geo,
-    layers: Vec<Layer>,
-    s: Scratch,
-    tok_embd: Vec<u8>,
-    tok_row: usize,
-    out: Mat,
-    out_norm: u64,
-    out_hc: [u64; 3],
-    store: Pinned,
-    engram: EngramReader,
-    eg_host: Pinned,
+    pub(crate) layers: Vec<Layer>,
+    pub(crate) s: Scratch,
+    pub(crate) tok_embd: Vec<u8>,
+    pub(crate) tok_row: usize,
+    pub(crate) out: Mat,
+    pub(crate) out_norm: u64,
+    pub(crate) out_hc: [u64; 3],
+    pub(crate) store: Pinned,
+    pub(crate) engram: EngramReader,
+    pub(crate) eg_host: Pinned,
     pub max_ctx: usize,
-    ix_ring: usize,
-    swa_ring: usize,
-    npool_ld: usize,
-    kv_rb: usize,
+    pub(crate) ix_ring: usize,
+    pub(crate) swa_ring: usize,
+    pub(crate) npool_ld: usize,
+    pub(crate) kv_rb: usize,
     /// the sequence so far (Engram's n-grams look back two tokens)
     pub tokens: Vec<u32>,
     pub stats: Stats,
     /// routing counts [layer][expert] on the device (Some: counting)
-    counts: Option<u64>,
+    pub(crate) counts: Option<u64>,
     /// pinned input staging: embeddings [W][hc][E] f32, positions / window starts / key counts [3][W] i32, Engram
     /// validity [W] f32
-    inp: Pinned,
-    graphs: HashMap<(usize, usize), sys::CUgraphExec>,
+    pub(crate) inp: Pinned,
+    pub(crate) graphs: HashMap<(usize, usize), sys::CUgraphExec>,
     /// replay each (rows, wanted) window as a CUDA graph (HY4_GRAPHS=0: eager launches)
     pub use_graphs: bool,
     /// HY4_TRACE=path: every window's routing (i32 [layers][t][16] per window, appended) for cache simulations
-    trace: Option<(u64, std::fs::File)>,
+    pub(crate) trace: Option<(u64, std::fs::File)>,
     /// the adaptive expert cache (HY4_ADAPT=0: the static resident set, misses read in place)
-    adapt: bool,
-    decay: f32,
-    win: u64,
-    stage: u64,
-    n_stage: usize,
-    jobs: u64,
-    njobs: u64,
+    pub(crate) adapt: bool,
+    pub(crate) decay: f32,
+    pub(crate) win: u64,
+    pub(crate) stage: u64,
+    pub(crate) n_stage: usize,
+    pub(crate) jobs: u64,
+    pub(crate) njobs: u64,
     /// the CPU expert tier (HY4_CPU=0: off): PCIe takes floor(misses · pcie_milli / 1000), the CPU the rest (cap)
-    cpu: Option<CpuTier>,
-    pcie_milli: i32,
-    cpu_cap: i32,
-    cpu_n: u64,
+    pub(crate) cpu: Option<CpuTier>,
+    pub(crate) pcie_milli: i32,
+    pub(crate) cpu_cap: i32,
+    pub(crate) cpu_n: u64,
+    /// the prompt path's buffers (HY4_PF=0: prompts through the token windows)
+    pub(crate) pf: Option<crate::prompt::PfBuf>,
+    /// prompts of at least this many tokens take the prompt path (HY4_PF_MIN)
+    pub(crate) pf_min: usize,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -477,7 +481,7 @@ impl Model {
             counts: None,
             inp: Pinned::new(W * hc * e * 4 + 16 * W * 4)?,
             graphs: HashMap::new(),
-            use_graphs: std::env::var("HY4_GRAPHS").as_deref() != Ok("0"),
+            use_graphs: std::env::var("HY4_GRAPHS").as_deref() != Ok("0") && std::env::var("HY4_DUMP_X").is_err(),
             trace: None,
             adapt: std::env::var("HY4_ADAPT").as_deref() != Ok("0"),
             decay: std::env::var("HY4_DECAY").ok().and_then(|v| v.parse().ok()).unwrap_or(0.95),
@@ -490,6 +494,8 @@ impl Model {
             pcie_milli: std::env::var("HY4_PCIE_FRAC").ok().and_then(|v| v.parse::<f64>().ok()).map(|f| (f * 1000.0) as i32).unwrap_or(400),
             cpu_cap: std::env::var("HY4_CPU_CAP").ok().and_then(|v| v.parse().ok()).unwrap_or(8),
             cpu_n: 0,
+            pf: None,
+            pf_min: std::env::var("HY4_PF_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(64),
         };
         if let Ok(p) = std::env::var("HY4_TRACE") {
             m.trace = Some((m.dev.alloc_zeroed(m.g.n_layer * W * m.g.n_used * 4)?, std::fs::OpenOptions::new().create(true).append(true).open(p)?));
@@ -505,7 +511,23 @@ impl Model {
             m.njobs = m.dev.alloc_zeroed(64)?;
             m.win = m.dev.alloc_zeroed(64)?;
         }
-        m.place_experts(o)?;
+        let pf_on = std::env::var("HY4_PF").as_deref() != Ok("0");
+        let pf_c: usize = std::env::var("HY4_PF_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(4096);
+        let maxblob = m.layers.iter().map(|l| l.blob).max().unwrap_or(0);
+        let mut pf_scratch = None;
+        if pf_on {
+            pf_scratch = Some(crate::prompt::PfBuf::new(&m.dev, &m, pf_c, 0, 256)?);
+        }
+        m.place_experts(o, if pf_on { maxblob } else { 0 })?;
+        if let Some(mut p) = pf_scratch {
+            let res = m.layers.iter().filter(|l| !l.dense).map(|l| l.n_res).min().unwrap_or(0);
+            p.stage_n = m.g.n_expert - res;
+            p.stage = [m.dev.alloc(p.stage_n * maxblob)?, m.dev.alloc(p.stage_n * maxblob)?];
+            for name in ["gg_hg7_256", "gg_hg7_128", "gg_moe_hg8_iq3_xxs", "gg_moe_hg8_iq4_xs"] {
+                m.dev.set_smem(name, if name.contains("hg8") { 101_376 } else if name.ends_with("256") { 98_304 } else { 49_152 })?;
+            }
+            m.pf = Some(p);
+        }
         if m.adapt && std::env::var("HY4_CPU").as_deref() != Ok("0") {
             let lim = m.g.limit[1];
             ensure!(m.g.limit.iter().skip(m.g.n_dense_lead).take(m.g.n_layer - m.g.n_dense_lead).all(|&v| v == lim), "per-layer SwiGLU clamps differ");
@@ -610,7 +632,9 @@ impl Model {
 
     /// Choose and upload the VRAM-resident experts: the most routed by the profile (else the lowest ids), as many per
     /// layer as fit in the free VRAM less the reserve, split evenly over the MoE layers.
-    fn place_experts(&mut self, o: &Options) -> Result<()> {
+    /// stage_blob > 0: the prompt path's two staging halves (each the non-resident experts of a layer at stage_blob bytes)
+    /// come out of the same budget.
+    fn place_experts(&mut self, o: &Options, stage_blob: usize) -> Result<()> {
         let g = &self.g;
         let prof: Option<Vec<u32>> = match &o.profile {
             Some(p) => {
@@ -623,7 +647,13 @@ impl Model {
         let budget = free.saturating_sub(o.reserve).saturating_sub(64 << 20);
         let moe: Vec<usize> = (0..g.n_layer).filter(|&i| !self.layers[i].dense).collect();
         let per_set: usize = moe.iter().map(|&i| self.layers[i].blob).sum();
-        let mut n = (budget / per_set).min(g.n_expert);
+        let mut n = if stage_blob > 0 {
+            // budget = n per_set + 2 (n_exp - n) stage_blob
+            let fixed = 2 * g.n_expert * stage_blob;
+            (budget.saturating_sub(fixed) / per_set.saturating_sub(2 * stage_blob).max(1)).min(g.n_expert)
+        } else {
+            (budget / per_set).min(g.n_expert)
+        };
         if let Some(c) = o.max_res {
             n = n.min(c);
         }
@@ -693,7 +723,27 @@ impl Model {
     }
 
     // ------------------------------------------------------------------------------------------ launch helpers
-    fn mm(&self, m: &Mat, x: u64, ldx: usize, t: usize, y: u64, ldy: usize, alpha: f32) -> Result<()> {
+    pub(crate) fn mm(&self, m: &Mat, x: u64, ldx: usize, t: usize, y: u64, ldy: usize, alpha: f32) -> Result<()> {
+        match m.ty {
+            GgmlType::F32 => self.mm_f32(m, x, ldx, t, y, ldy, alpha),
+            ty => {
+                let d = &self.dev;
+                ensure!(t <= 8, "a GEMV of {t} rows (8 at most)");
+                ensure!(alpha == 1.0, "alpha on a quantized GEMV");
+                self.quant(x, ldx, t, m.k)?;
+                let l = if m.k >= 2048 { 16u32 } else { 8 };
+                d.launch(
+                    &format!("gq_gemv_{}", suffix(ty)?),
+                    ((m.n as u32).div_ceil(256 / l), 1, 1),
+                    256,
+                    0,
+                    &[A::P(m.w), A::L(m.row_bytes as i64), A::I(m.k as i32), A::I(m.n as i32), A::P(self.s.xq), A::P(self.s.xd), A::P(y), A::L(ldy as i64), A::I(t as i32)],
+                )
+            }
+        }
+    }
+    /// F32 weights: y = alpha W x over t rows (8 per block row, any t)
+    pub(crate) fn mm_f32(&self, m: &Mat, x: u64, ldx: usize, t: usize, y: u64, ldy: usize, alpha: f32) -> Result<()> {
         let d = &self.dev;
         match m.ty {
             GgmlType::F32 => {
@@ -715,19 +765,7 @@ impl Model {
                     )
                 }
             }
-            ty => {
-                ensure!(t <= 8, "a GEMV of {t} rows (8 at most)");
-                ensure!(alpha == 1.0, "alpha on a quantized GEMV");
-                self.quant(x, ldx, t, m.k)?;
-                let l = if m.k >= 2048 { 16u32 } else { 8 };
-                d.launch(
-                    &format!("gq_gemv_{}", suffix(ty)?),
-                    ((m.n as u32).div_ceil(256 / l), 1, 1),
-                    256,
-                    0,
-                    &[A::P(m.w), A::L(m.row_bytes as i64), A::I(m.k as i32), A::I(m.n as i32), A::P(self.s.xq), A::P(self.s.xd), A::P(y), A::L(ldy as i64), A::I(t as i32)],
-                )
-            }
+            ty => bail!("mm_f32 on {ty:?}"),
         }
     }
     /// int8 rows of x (t rows of k, ldx apart) into xq / xd
@@ -766,7 +804,7 @@ impl Model {
             &[A::P(m.w), A::L(m.row_bytes as i64), A::I(k as i32), A::I(n as i32), A::P(self.s.xq), A::P(self.s.xd), A::I(t as i32), A::P(y), A::L(ldyt as i64), A::L(ldyh as i64)],
         )
     }
-    fn rmsnorm(&self, x: u64, ldx: usize, rows: usize, n: usize, w: u64, eps: f32, y: u64, ldy: usize) -> Result<()> {
+    pub(crate) fn rmsnorm(&self, x: u64, ldx: usize, rows: usize, n: usize, w: u64, eps: f32, y: u64, ldy: usize) -> Result<()> {
         self.dev.launch("hy_rmsnorm", (rows as u32, 1, 1), 256, 0, &[A::P(x), A::L(ldx as i64), A::I(n as i32), A::P(w), A::F(eps), A::P(y), A::L(ldy as i64)])
     }
     fn hc_pre(&self, t: usize, hcw: &[u64; 3], norm: u64, cur: u64) -> Result<()> {
@@ -784,7 +822,7 @@ impl Model {
         let (e, hc) = (self.g.n_embd, self.g.hc);
         self.dev.launch("hy_hc_post_norm", (12, t as u32, 1), 256, 0, &[A::P(self.s.x), A::I(hc as i32), A::I(e as i32), A::P(self.s.y), A::P(self.s.post), A::P(w), A::F(self.g.eps)])
     }
-    fn ew(&self, name: &str, n: usize, args: &[A]) -> Result<()> {
+    pub(crate) fn ew(&self, name: &str, n: usize, args: &[A]) -> Result<()> {
         self.dev.launch(name, ((n as u32).div_ceil(256), 1, 1), 256, 0, args)
     }
 
@@ -798,6 +836,9 @@ impl Model {
         self.tokens.extend_from_slice(ids);
         let mut out = Vec::with_capacity(want * self.g.n_vocab);
         let n = ids.len();
+        if self.pf.is_some() && n >= self.pf_min && want <= 1 {
+            return self.prompt(ids, p0, want);
+        }
         let mut i = 0;
         while i < n {
             let t = (n - i).min(W);
@@ -945,9 +986,32 @@ impl Model {
                 self.engram_layer(il, m, t)?;
             }
             self.attention(il, t)?;
+            self.dump_x("tok", il, "a", self.s.x, t)?;
             self.ffn(il, t)?;
+            self.dump_x("tok", il, "f", self.s.x, t)?;
         }
         if want > 0 {
+            self.head(t, want)?;
+        }
+        Ok(())
+    }
+
+    /// HY4_DUMP_X=dir (debug, eager only): the streams after each layer half, appended to dir/{path}_{layer}_{a|f}.bin
+    pub(crate) fn dump_x(&self, path: &str, il: usize, half: &str, x: u64, t: usize) -> Result<()> {
+        let Ok(dir) = std::env::var("HY4_DUMP_X") else { return Ok(()) };
+        use std::io::Write;
+        let v: Vec<f32> = self.dev.dtoh(x, t * self.g.hc * self.g.n_embd)?;
+        let b: Vec<u8> = v.iter().flat_map(|f| f.to_le_bytes()).collect();
+        std::fs::OpenOptions::new().create(true).append(true).open(format!("{dir}/{path}_{il}_{half}.bin"))?.write_all(&b)?;
+        Ok(())
+    }
+
+    /// The head over the window's rows in s.x: the last `want` rows' logits into s.logits rows t - want ..
+    pub(crate) fn head(&self, t: usize, want: usize) -> Result<()> {
+        let g = &self.g;
+        let (e, hc) = (g.n_embd, g.hc);
+        let d = &self.dev;
+        {
             let s = &self.s;
             d.launch("hy_hc_part", (24, t as u32, 1), 256, 0, &[A::P(s.x), A::I((hc * e) as i32), A::I(hc as i32), A::P(self.out_hc[0]), A::P(s.part)])?;
             d.launch(
@@ -965,7 +1029,7 @@ impl Model {
         Ok(())
     }
 
-    fn engram_layer(&self, il: usize, m: usize, t: usize) -> Result<()> {
+    pub(crate) fn engram_layer(&self, il: usize, m: usize, t: usize) -> Result<()> {
         let (g, s, l) = (&self.g, &self.s, &self.layers[il]);
         let (cols, dim, e, hc) = (g.engram.cols(), g.engram.dim, g.n_embd, g.hc);
         let eps = 1.1920929e-07f32;
@@ -987,7 +1051,7 @@ impl Model {
         )
     }
 
-    fn attention(&self, il: usize, t: usize) -> Result<()> {
+    pub(crate) fn attention(&self, il: usize, t: usize) -> Result<()> {
         let (g, s, l, d) = (&self.g, &self.s, &self.layers[il], &self.dev);
         let (e, h, km, kl, r, kr, vm) = (g.n_embd, l.h, g.k_mla, g.kv_lora, g.rope, g.kv_row(), g.v_mla);
         let nope = g.nope();
@@ -1083,7 +1147,7 @@ impl Model {
         self.hc_post(t, l.post_attn)
     }
 
-    fn ffn(&self, il: usize, t: usize) -> Result<()> {
+    pub(crate) fn ffn(&self, il: usize, t: usize) -> Result<()> {
         let (g, s, l, d) = (&self.g, &self.s, &self.layers[il], &self.dev);
         let e = g.n_embd;
         self.hc_pre(t, &l.hcf, l.ffn_norm, s.xf)?;
@@ -1158,7 +1222,7 @@ impl Model {
                 self.mm(l.sh_up.as_ref().unwrap(), s.xf, e, t, s.gu + (t * ff * 4) as u64, ff, 1.0)?;
                 self.ew("hy_swiglu", t * ff, &[A::P(s.gu), A::P(s.gu + (t * ff * 4) as u64), A::L(ff as i64), A::I(ff as i32), A::P(s.hd), A::L(ff as i64), A::L((t * ff) as i64)])?;
                 self.mm(l.sh_down.as_ref().unwrap(), s.hd, ff, t, s.y2, e, 1.0)?;
-                d.launch("hy_fetch", (32, self.n_stage.min(nq) as u32, 1), 256, 0, &[A::P(self.jobs), A::P(self.njobs), A::L(l.blob as i64)])?;
+                d.launch("hy_fetch", (32, nq as u32, 1), 256, 0, &[A::P(self.jobs), A::P(self.njobs), A::L(l.blob as i64)])?;
             } else {
                 d.launch(
                     "hy_plan",

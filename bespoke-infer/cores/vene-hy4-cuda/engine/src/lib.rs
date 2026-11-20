@@ -4,3 +4,4 @@ pub mod dev;
 pub mod engram;
 pub mod geo;
 pub mod model;
+pub mod prompt;

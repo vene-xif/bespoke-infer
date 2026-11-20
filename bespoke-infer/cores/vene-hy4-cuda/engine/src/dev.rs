@@ -87,6 +87,60 @@ impl Dev {
         Ok(f)
     }
 
+    /// Allow `bytes` of dynamic shared memory for kernel `name` (above 48 KB needs the opt-in).
+    pub fn set_smem(&self, name: &str, bytes: u32) -> Result<()> {
+        let f = self.func(name)?;
+        ck(
+            unsafe { sys::cuFuncSetAttribute(f, sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, bytes as i32) },
+            &format!("smem opt-in {name}"),
+        )
+    }
+
+    /// Launch `name` on a given stream (the copy stream's kernels, or the compute stream).
+    pub fn launch_on(&self, st: sys::CUstream, name: &str, grid: (u32, u32, u32), block: u32, smem: u32, args: &[A]) -> Result<()> {
+        let f = self.func(name)?;
+        let mut vals: Vec<[u8; 16]> = args
+            .iter()
+            .map(|a| {
+                let mut b = [0u8; 16];
+                match *a {
+                    A::P(p) => b[..8].copy_from_slice(&p.to_le_bytes()),
+                    A::L(v) => b[..8].copy_from_slice(&v.to_le_bytes()),
+                    A::I(v) => b[..4].copy_from_slice(&v.to_le_bytes()),
+                    A::F(v) => b[..4].copy_from_slice(&v.to_le_bytes()),
+                }
+                b
+            })
+            .collect();
+        let mut ptrs: Vec<*mut c_void> = vals.iter_mut().map(|v| v.as_mut_ptr() as *mut c_void).collect();
+        let r = unsafe { sys::cuLaunchKernel(f, grid.0, grid.1, grid.2, block, 1, 1, smem, st, ptrs.as_mut_ptr(), std::ptr::null_mut()) };
+        ck(r, &format!("launch {name} grid {grid:?} block {block}"))
+    }
+
+    /// Launch with one by-value struct argument (raw bytes) among the others: `args` before it, `rest` after it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_struct(&self, name: &str, grid: (u32, u32, u32), block: u32, smem: u32, args: &[A], st: &[u8], rest: &[A]) -> Result<()> {
+        let f = self.func(name)?;
+        let enc = |a: &A| {
+            let mut b = [0u8; 8];
+            match *a {
+                A::P(p) => b.copy_from_slice(&p.to_le_bytes()),
+                A::L(v) => b.copy_from_slice(&v.to_le_bytes()),
+                A::I(v) => b[..4].copy_from_slice(&v.to_le_bytes()),
+                A::F(v) => b[..4].copy_from_slice(&v.to_le_bytes()),
+            }
+            b
+        };
+        let mut a: Vec<[u8; 8]> = args.iter().map(enc).collect();
+        let mut sb: Vec<u8> = st.to_vec();
+        let mut r2: Vec<[u8; 8]> = rest.iter().map(enc).collect();
+        let mut ptrs: Vec<*mut c_void> = a.iter_mut().map(|v| v.as_mut_ptr() as *mut c_void).collect();
+        ptrs.push(sb.as_mut_ptr() as *mut c_void);
+        ptrs.extend(r2.iter_mut().map(|v| v.as_mut_ptr() as *mut c_void));
+        let r = unsafe { sys::cuLaunchKernel(f, grid.0, grid.1, grid.2, block, 1, 1, smem, self.cu_stream(), ptrs.as_mut_ptr(), std::ptr::null_mut()) };
+        ck(r, &format!("launch {name} grid {grid:?} block {block}"))
+    }
+
     /// Launch `name` on the compute stream.
     pub fn launch(&self, name: &str, grid: (u32, u32, u32), block: u32, smem: u32, args: &[A]) -> Result<()> {
         let f = self.func(name)?;

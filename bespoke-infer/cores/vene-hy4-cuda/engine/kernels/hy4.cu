@@ -1226,3 +1226,51 @@ extern "C" __global__ void __launch_bounds__(256) hy_cpu_wait(const int* __restr
     __syncthreads();
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) latout[i] += y[i];
 }
+
+// ------------------------------------------------------------------------------------------------ the prompt path
+// f32 rows (ld apart) -> f16 rows (k values each, contiguous)
+extern "C" __global__ void hy_to_f16(const float* __restrict__ x, long ldx, int k, long total, __half* __restrict__ y)
+{
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size_t) total) return;
+    const size_t r = i / k, c = i % k;
+    y[i] = __float2half_rn(x[r * ldx + c]);
+}
+// rows gathered by index: y[r] = f16(x[idx[r]]), k values a row
+extern "C" __global__ void hy_gather_f16(const float* __restrict__ x, const int* __restrict__ idx, int k, long total, __half* __restrict__ y)
+{
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size_t) total) return;
+    const size_t r = i / k, c = i % k;
+    y[i] = __float2half_rn(x[(size_t) idx[r] * k + c]);
+}
+// the experts' gate | up rows [rows][2 ff] -> f16 h = silu(min(g, lim)) clamp(u, ±lim)
+extern "C" __global__ void hy_swiglu_clamp_h(const float* __restrict__ gu, int ff, long total, float lim, __half* __restrict__ h)
+{
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size_t) total) return;
+    const size_t r = i / ff, c = i % ff;
+    float g = gu[r * 2 * ff + c], u = gu[r * 2 * ff + ff + c];
+    if (lim > 0.f)
+    {
+        g = fminf(g, lim);
+        u = fminf(fmaxf(u, -lim), lim);
+    }
+    h[i] = __float2half_rn(g / (1.f + expf(-g)) * u);
+}
+// out[tok[r]] += w[r] y[r] over sorted rows, rows of n, one block per token range of rows: deterministic order — the rows
+// of a token are summed in their (sorted) order by one thread column. tok_rows: for token t, its rows list via
+// first[t] .. first[t + 1] in perm (the row indices).
+extern "C" __global__ void hy_combine_rows(const float* __restrict__ y, const int* __restrict__ first, const int* __restrict__ perm,
+                                           const float* __restrict__ w, int n, float* __restrict__ out)
+{
+    const int t = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float s = 0.0f;
+    for (int j = first[t]; j < first[t + 1]; ++j)
+    {
+        const int r = perm[j];
+        s = fmaf(w[r], y[(size_t) r * n + i], s);
+    }
+    out[(size_t) t * n + i] = s;
+}
