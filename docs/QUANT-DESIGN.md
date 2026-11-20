@@ -274,6 +274,8 @@ a few layers. Expected gain (literature): clear over GPTQ at 2-3 bpw, modest at 
 
 ## 5. Evaluation protocol
 
+**Experiment plan (2026-11-20, owner: Sage first):** [quant-study/10-sage-experiment-plan.md](quant-study/10-sage-experiment-plan.md) — one falsifiable experiment per decision, with kill criteria. Sage BF16: VENE `/mnt/barbara/bespoke/models/Sage-A1.5-bf16`.
+
 1. **Weight-error screen** (minutes, CPU): importance-weighted relative error vs BF16 on sample tensors at equal bits
    (quant-study 07 harness, extended to rotation + GPTQ).
 2. **Model KL** (hours, VENE): 21-case decode KL and 4-case prefill KL vs BF16 references, at equal bytes against
@@ -343,7 +345,7 @@ Status: **ACCEPTED**, **REJECTED**, **DEFERRED** (good evidence, blocked by a co
 4. Calibration for rarely routed experts (damping, pooled priors, forced routing).
 5. Activation format on the CPU tier (int8 per block, as VENE's tier does) and its error interaction with the grid.
 6. Hessian memory and wall time on VENE for Flash Next / GLM-5.3-class models (R8).
-7. Where the BF16 Sage checkpoint comes from (download ~70 GB; ask before downloading).
+7. ~~Where the BF16 Sage checkpoint comes from~~ — downloaded 2026-11-20 (owner): `InternScience/Sage-A1.5` → VENE `/mnt/barbara/bespoke/models/Sage-A1.5-bf16`.
 8. Router drift under quantization: how much routing changes per layer at our bit-widths, and whether a local router re-fit (to quantized-stream inputs, regularized toward BF16 routing) helps or merely shifts load (GEMQ saw re-fit routers favour high-bit experts).
 9. A global loss cheaper than end-to-end KL for stage B (D-034): **answered by D-037 (aggregated block-output Fisher F)**; remaining: F vs s_t·F, and how close it gets to true KL — KL through the frozen LM head from a layer's output via the remaining BF16 layers (expensive), or a final-hidden-state metric. Compare per-expert vs block vs Fisher-weighted vs KL in §5.
 
