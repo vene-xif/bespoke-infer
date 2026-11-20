@@ -1,0 +1,260 @@
+{
+ "tensors": [
+  {
+   "name": "detector.backbone.language_backbone.encoder.positional_embedding",
+   "n": 32768,
+   "cols": 1024
+  },
+  {
+   "name": "detector.backbone.language_backbone.encoder.token_embedding.weight",
+   "n": 50593792,
+   "cols": 1024
+  },
+  {
+   "name": "detector.backbone.language_backbone.encoder.transformer.resblocks.0.attn.in_proj_weight",
+   "n": 3145728,
+   "cols": 1024
+  },
+  {
+   "name": "detector.backbone.language_backbone.encoder.transformer.resblocks.0.attn.out_proj.weight",
+   "n": 1048576,
+   "cols": 1024
+  },
+  {
+   "name": "detector.backbone.language_backbone.encoder.transformer.resblocks.0.mlp.c_fc.weight",
+   "n": 4194304,
+   "cols": 1024
+  },
+  {
+   "name": "detector.backbone.language_backbone.encoder.transformer.resblocks.0.mlp.c_proj.weight",
+   "n": 4194304,
+   "cols": 4096
+  },
+  {
+   "name": "detector.backbone.language_backbone.encoder.transformer.resblocks.1.attn.in_proj_weight",
+   "n": 3145728,
+   "cols": 1024
+  },
+  {
+   "name": "detector.backbone.language_backbone.encoder.transformer.resblocks.1.attn.out_proj.weight",
+   "n": 1048576,
+   "cols": 1024
+  },
+  {
+   "name": "detector.backbone.language_backbone.encoder.transformer.resblocks.1.mlp.c_fc.weight",
+   "n": 4194304,
+   "cols": 1024
+  },
+  {
+   "name": "detector.backbone.language_backbone.encoder.transformer.resblocks.1.mlp.c_proj.weight",
+   "n": 4194304,
+   "cols": 4096
+  },
+  {
+   "name": "detector.backbone.language_backbone.encoder.transformer.resblocks.10.attn.in_proj_weight",
+   "n": 3145728,
+   "cols": 1024
+  },
+  {
+   "name": "detector.backbone.language_backbone.encoder.transformer.resblocks.10.attn.out_proj.weight",
+   "n": 1048576,
+   "cols": 1024
+  },
+  {
+   "name": "detector.backbone.language_backbone.encoder.transformer.resblocks.10.mlp.c_fc.weight",
+   "n": 4194304,
+   "cols": 1024
+  },
+  {
+   "name": "detector.backbone.language_backbone.encoder.transformer.resblocks.10.mlp.c_proj.weight",
+   "n": 4194304,
+   "cols": 4096
+  },
+  {
+   "name": "detector.backbone.language_backbone.encoder.transformer.resblocks.11.attn.in_proj_weight",
+   "n": 3145728,
+   "cols": 1024
+  },
+  {
+   "name": "detector.backbone.language_backbone.encoder.transformer.resblocks.11.attn.out_proj.weight",
+   "n": 1048576,
+   "cols": 1024
+  },
+  {
+   "name": "detector.backbone.language_backbone.encoder.transformer.resblocks.11.mlp.c_fc.weight",
+   "n": 4194304,
+   "cols": 1024
+  },
+  {
+   "name": "detector.backbone.language_backbone.encoder.transformer.resblocks.11.mlp.c_proj.weight",
+   "n": 4194304,
+   "cols": 4096
+  },
+  {
+   "name": "detector.backbone.language_backbone.encoder.transformer.resblocks.12.attn.in_proj_weight",
+   "n": 3145728,
+   "cols": 1024
+  },
+  {
+   "name": "detector.backbone.language_backbone.encoder.transformer.resblocks.12.attn.out_proj.weight",
+   "n": 1048576,
+   "cols": 1024
+  },
+  {
+   "name": "detector.backbone.language_backbone.encoder.transformer.resblocks.12.mlp.c_fc.weight",
+   "n": 4194304,
+   "cols": 1024
+  },
+  {
+   "name": "detector.backbone.language_backbone.encoder.transformer.resblocks.12.mlp.c_proj.weight",
+   "n": 4194304,
+   "cols": 4096
+  },
+  {
+   "name": "detector.backbone.language_backbone.encoder.transformer.resblocks.13.attn.in_proj_weight",
+   "n": 3145728,
+   "cols": 1024
+  },
+  {
+   "name": "detector.backbone.language_backbone.encoder.transformer.resblocks.13.attn.out_proj.weight",
+   "n": 1048576,
+   "cols": 1024
+  },
+  {
+   "name": "detector.backbone.language_backbone.encoder.transformer.resblocks.13.mlp.c_fc.weight",
+   "n": 4194304,
+   "cols": 1024
+  },
+  {
+   "name": "detector.backbone.language_backbone.encoder.transformer.resblocks.13.mlp.c_proj.weight",
+   "n": 4194304,
+   "cols": 4096
+  },
+  {
+   "name": "detector.backbone.language_backbone.encoder.transformer.resblocks.14.attn.in_proj_weight",
+   "n": 3145728,
+   "cols": 1024
+  },
+  {
+   "name": "detector.backbone.language_backbone.encoder.transformer.resblocks.14.attn.out_proj.weight",
+   "n": 1048576,
+   "cols": 1024
+  },
+  {
+   "name": "detector.backbone.language_backbone.encoder.transformer.resblocks.14.mlp.c_fc.weight",
+   "n": 4194304,
+   "cols": 1024
+  },
+  {
+   "name": "detector.backbone.language_backbone.encoder.transformer.resblocks.14.mlp.c_proj.weight",
+   "n": 4194304,
+   "cols": 4096
+  },
+  {
+   "name": "detector.backbone.language_backbone.encoder.transformer.resblocks.15.attn.in_proj_weight",
+   "n": 3145728,
+   "cols": 1024
+  },
+  {
+   "name": "detector.backbone.language_backbone.encoder.transformer.resblocks.15.attn.out_proj.weight",
+   "n": 1048576,
+   "cols": 1024
+  },
+  {
+   "name": "detector.backbone.language_backbone.encoder.transformer.resblocks.15.mlp.c_fc.weight",
+   "n": 4194304,
+   "cols": 1024
+  },
+  {
+   "name": "detector.backbone.language_backbone.encoder.transformer.resblocks.15.mlp.c_proj.weight",
+   "n": 4194304,
+   "cols": 4096
+  },
+  {
+   "name": "detector.backbone.language_backbone.encoder.transformer.resblocks.16.attn.in_proj_weight",
+   "n": 3145728,
+   "cols": 1024
+  },
+  {
+   "name": "detector.backbone.language_backbone.encoder.transformer.resblocks.16.attn.out_proj.weight",
+   "n": 1048576,
+   "cols": 1024
+  },
+  {
+   "name": "detector.backbone.language_backbone.encoder.transformer.resblocks.16.mlp.c_fc.weight",
+   "n": 4194304,
+   "cols": 1024
+  },
+  {
+   "name": "detector.backbone.language_backbone.encoder.transformer.resblocks.16.mlp.c_proj.weight",
+   "n": 4194304,
+   "cols": 4096
+  },
+  {
+   "name": "detector.backbone.language_backbone.encoder.transformer.resblocks.17.attn.in_proj_weight",
+   "n": 3145728,
+   "cols": 1024
+  },
+  {
+   "name": "detector.backbone.language_backbone.encoder.transformer.resblocks.17.attn.out_proj.weight",
+   "n": 1048576,
+   "cols": 1024
+  },
+  {
+   "name": "detector.backbone.language_backbone.encoder.transformer.resblocks.17.mlp.c_fc.weight",
+   "n": 4194304,
+   "cols": 1024
+  },
+  {
+   "name": "detector.backbone.language_backbone.encoder.transformer.resblocks.17.mlp.c_proj.weight",
+   "n": 4194304,
+   "cols": 4096
+  },
+  {
+   "name": "detector.backbone.language_backbone.encoder.transformer.resblocks.18.attn.in_proj_weight",
+   "n": 3145728,
+   "cols": 1024
+  },
+  {
+   "name": "detector.backbone.language_backbone.encoder.transformer.resblocks.18.attn.out_proj.weight",
+   "n": 1048576,
+   "cols": 1024
+  },
+  {
+   "name": "detector.backbone.language_backbone.encoder.transformer.resblocks.18.mlp.c_fc.weight",
+   "n": 4194304,
+   "cols": 1024
+  },
+  {
+   "name": "detector.backbone.language_backbone.encoder.transformer.resblocks.18.mlp.c_proj.weight",
+   "n": 4194304,
+   "cols": 4096
+  },
+  {
+   "name": "detector.backbone.language_backbone.encoder.transformer.resblocks.19.attn.in_proj_weight",
+   "n": 3145728,
+   "cols": 1024
+  },
+  {
+   "name": "detector.backbone.language_backbone.encoder.transformer.resblocks.19.attn.out_proj.weight",
+   "n": 1048576,
+   "cols": 1024
+  },
+  {
+   "name": "detector.backbone.language_backbone.encoder.transformer.resblocks.19.mlp.c_fc.weight",
+   "n": 4194304,
+   "cols": 1024
+  },
+  {
+   "name": "detector.backbone.language_backbone.encoder.transformer.resblocks.19.mlp.c_proj.weight",
+   "n": 2572288,
+   "cols": 4096
+  },
+  {
+   "name": "detector.backbone.vision_backbone.convs.0.conv_1x1.weight",
+   "n": 512,
+   "cols": 1
+  }
+ ],
+ "dtype": "fp16"
+}

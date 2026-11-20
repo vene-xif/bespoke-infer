@@ -2406,3 +2406,1077 @@ timing, BESPOKE_STAGE_SKIP=1 (timing only).
 - Isolated (3090, nvcc 13.2): 4096×8192×2560 hg4 104 → 114 TF (cuBLAS 99); 16384×2560×4096 100 → 107 (cuBLAS 94);
   8192×1024×2560 85 → 90 (cuBLAS 106: 4 N tiles, wave quantization at one 96 KB block per SM — open).
 - Served: pf32k 2,483 / 2,562 (was 2,450-2,520), pf8k 2,345 / 2,392 (noise band).
+
+## L-163 · Decode staging: where Strata's advantage is; CPU tier on Strata's task split and gathered decode
+- Strata's verify (src/core/verify.cpp) splits a window into two row groups only with --spec-split (opt-in, "exact but
+  slower"; not in the parity config): G = 1 there — row-group pipelining is NOT its edge.
+- BESPOKE_STAGE_STATS by rows (dec8k): hit rates match Strata's (ours 87 % at 3 rows, Strata 87.6 % at ~2.5); the gap is
+  the split of the misses — Strata per layer-window 2.27 CPU / 0.70 PCIe, ours at 3 rows 1.80 / 1.52 (cap 2), at 5 rows
+  2.13 / 3.23 (25 % of our rounds verify 5 rows). Staging time = PCIe experts × 2.08 MiB at PCIe speed.
+- Our CPU tier in-engine: ~300 µs per post (1.76 experts; gate/up 216, down 82, prep 4) vs ~95 µs per expert isolated.
+  BESPOKE_POOL_STATS (now printed by the GGUF tier): one participant ~280 µs while the others ~190 — a different core
+  each run (machine load; load average ~9 with the peer session), and the static split waits for it.
+- Ported Strata's pool split ("tasks/phase 18" for 6 participants): each phase dealt in BESPOKE_CPU_TASKS (default 3) ×
+  participants chunks from a counter (0 = static). Served A/B ×2 (seed 11, dec8k + dec32k): static 13.44 / 13.56,
+  11.74 / 13.33 vs dealt 12.33 / 13.11, 12.61 / 12.24 ms/token (−3.4 %); posts 303 / 218 → 227 / 235 µs.
+- Ported Strata's gathered IQ3_XXS decode (iq_avx2.cpp Fmt32<118>: vpgatherdd grid, vpgatherdq even signs):
+  cpu_gguf_bench (new: real expert shapes, streamed) rows 1 93 → 88 µs, rows 3 128-152 → 123 µs per expert, identical
+  checksums; default on (BESPOKE_IQ_GATHER=0: scalar).
+- Next: with the CPU faster, re-test a higher CPU share (cap 3 / Strata's ~76 % of misses) to cut PCIe staging.
+
+## L-164 · hg7: the dense prefill GEMM as a tile family with CUTLASS's address discipline (default 128x256x4)
+- Real shapes (pf8k, BESPOKE_HG4_SHAPES debug print): mostly M = 1024 micro-batches — 1024×6144→2560 (672 calls),
+  1024×2560→10240+6144 (504), 1024×2560→12288+512+512+640 (168), 4096×640→2560, 4096×2560→640+640, tails 716 / 516.
+- Bench (/tmp/ggcu b6: 3 s thermal warm-up, round-robin ~30 ms windows, median; the 3090 throttles under 280 W, so a
+  back-to-back bench favours whichever runs first — earlier numbers were also polluted by a second session's runs):
+  cuBLAS picks cutlass 128x128_32x4 / 256x128_32x3; at locked clocks it ran 47.7M instructions vs hgemm4 58.9M and
+  sustained 1.62 GHz where ours dropped to 1.33 GHz.
+- hg7 (kernels/gguf.cu hg7_body<BM, BN, ST>): every LDSM / LDGSTS address = one base register + immediate (the swizzle
+  is invariant under the 16-row fragment and T/4-row copy steps; k16 = separate base), no zfill (clamped rows only feed
+  unstored outputs), 45M instructions. Unrolling by the stage count and serpentine MMA order measured worse / neutral.
+  Bit-identical (bench maxdiff 0; pfab outputs "same", KL 0.149291).
+- Sustained medians vs cuBLAS, best tile per shape (two clean runs): 1024×6144 309-312 vs 321-328 µs (256);
+  1024 wide 902-911 vs 922-931 (128x3); 12288-segs 776-798 vs 792-802 (128x3); 4096×640 165-171 vs 192 (128x3);
+  640+640 275-284 vs 282-286 (128x3); 716×6144 293-296 vs 323-326 (256); 516-row tail 619-630 vs 581-597 (LOSS, 4-6 %;
+  64-row tiles, 3 stages, panel width 1-64 and an M-tail split all worse). Old hgemm4: 20-40 % behind cuBLAS sustained.
+- Served (interleaved ×2, noisy: load 5-9 from a second session): hgemm4 2,366 / 2,478, hg7-256 2,418 / 2,493, rule
+  (128x3 for K < 4096 and M ≥ 1024) 2,319 / 2,476 tok/s pf8k / pf32k — within noise. Default hg7 128x256x4;
+  BESPOKE_PF_HG7=rule opts into the 128x128x3 choice, =0 restores hgemm4.
+
+## L-165 · Decode miss split: Strata's --pcie-frac rule tried (rejected), CPU cap 3 ≈ cap 2
+- Strata (src/core/expert_source.cpp): per layer, PCIe takes floor(M · pcie_frac) of the M misses (the last in routing
+  order), the CPU all the rest, uncapped. Added as BESPOKE_PCIE_FRAC (opt-in; the CPU takes M − floor(M · f) up to the
+  cap, fewest rows first).
+- Served A/B ×3 (seed 11, dec8k + dec32k mean, ms/token; CPU tier with L-163): cap 2 12.22 / 12.19 / 12.19; cap 3
+  12.65 / 12.10 / 12.09; pcie_frac 0.35 + cap 8 17.0 / 16.8 / 15.2 (CPU 4.77 experts / post, ~490 µs; hits per layer
+  17.3 → 16.0 as CPU-served experts are not admitted to the cache). Default stays cap 2.
+- Open: our rounds verify more rows (1.9 drafts / round vs Strata ~1.5), which drives the misses; compare draft-stop rules.
+
+## L-166 · Strata's adaptive expert tier (BESPOKE_ADAPT, opt-in): works, neutral alone
+- Strata (src/program/generate.cpp adapt(); parity config --adapt-every 1 --adapt-swaps 160 --adapt-decay 0.97,
+  --adapt-min-gain 1.5): decayed usage of every routed expert, per layer the hottest non-resident (count >= 2) against
+  the coldest residents while cand >= victim + 1.5, all layers sorted by gain, <= 160 swaps; the victim leaves the
+  table at once (the CPU serves it), the newcomer's H2D copy runs on its own stream and becomes resident when landed.
+- Ours (ExpertCache::adapt_round / settle): the same on our decayed scores (0.98 / round, counted once per round per
+  expert), BESPOKE_ADAPT_SWAPS / _MIN / _GAIN (160 / 2.0 / 1.5); the copies wait on an event of the main stream (queued
+  work may still read the victim's slot); every slot-moving path (borrow / refill / pin / release / shrink) settles first.
+  Our previous policy only admitted experts staged over PCIe (BESPOKE_ADMIT_STAGED, L-092): CPU-served misses never
+  entered the cache.
+- A/B ×2 (seed 11, dec8k + dec32k mean ms/token): base 12.60 / 12.12; adapt cap 2 12.59 / 12.20; adapt cap 3 12.84 /
+  12.39; adapt + pcie_frac 0.35 (cap 8) 13.39 / 13.85 (was 17.0 / 16.8 without adapt: hits hold at ~17.3 per layer,
+  PCIe 0.44 per layer — below Strata's 0.70 — but the CPU gets 4.0 experts / layer vs Strata's 2.27, as our misses
+  stay at ~3.8 per layer vs ~3.0). ~7k swaps per session at cap 2.
+
+## L-167 · Strata's draft rule (BESPOKE_SPEC_STRATA, opt-in): ported; our drafter is the difference
+- Strata (src/core/mtp.cpp MtpDrafter::draft): --spec N is the verify WINDOW (N rows, N - 1 drafts); the first draft is
+  always proposed; draft j is drafted and proposed while draft j - 1 had p >= --spec-min-p; p = the draft layer's
+  full-softmax probability of its argmax; drafts are argmax (coupled sampling off), verified by exact match against the
+  target's seeded sample. Ours had 4 drafts (5 rows), cut the first draft too, and gated each draft on its own p; the
+  sampled path's p was a softmax over the top-32 logits only (overstated). Strata mode: K = 3, its rule, argmax drafts
+  with the full-softmax p (the greedy draft graph) as point-mass proposals — accepted with p(d), the same law as an
+  exact match of a sample.
+- Strata's own dec8k: 512 tokens in 233 rounds, 1.58 drafts / round, 76 % accepted, 23.0 ms / round (its log: 343-369
+  drafts per 512 tokens; suffix windows negligible). Ours with its rule: 2.2-2.3 drafts / round at 57-63 % — our draft
+  layer is more confident than Strata's for the same rule.
+- A/B ×2 (top-32 p, then full-softmax p; mean ms/token): base 12.32 / 12.90, 11.99 / 12.30; Strata rule 12.63 / 12.12,
+  13.29 / 12.41; + adapt 12.42 / 12.16, 13.51 / 12.13 — no gain yet. Next: what Strata's MTP (Strata-data/mtp/rt) does
+  differently (WORKPLAN A1).
+- Bug seen (WORKPLAN A4): CUDA OOM on the turn512 prefill after a decode whenever the CPU cap > 2.
+
+## L-168 · CPU tier: kernel at the gather limit, pipelined pass; what a faster CPU tier is worth (fake-latency sweep)
+
+- **Date:** 2026-11-17. Kernel work and hardware ceilings: `crates/cpu/LOG.md` L-002 (`tools/parity/cpu`).
+- **Served post (BESPOKE_CPU_STATS):** 177.3 µs per post at 1.75 experts (101 µs each, commit 5f23ab3) → 155.7-157.4 at
+  1.75 (89 µs each, ab5a6e6). In a post (kern4, PHASES): ~13 µs assembly outside `forward`, 2.5 µs x quantization,
+  then the pool; workers busy 139 of ~152 µs in the pool.
+- **What the CPU post time is worth (abl kern2, BESPOKE_CPU_FAKE=1 + BESPOKE_CPU_FAKE_US: the post answers after N µs
+  per expert without computing; identical text across fake arms, so ms per round compares):**
+
+  | fake µs/expert | dec8k s11 | dec8k s22 | dec32k s11 | dec32k s22 (ms / round) |
+  |---|---|---|---|---|
+  | 0 | 23.8 | 25.6 | 26.5 | 27.2 |
+  | 50 | 23.8 | 25.6 | 26.5 | 27.2 |
+  | 100 | 24.9 | 26.6 | 27.2 | 28.2 |
+
+  Up to ~50 µs per expert (~90 µs per post) the CPU tier is fully hidden behind the GPU's own work in the layer; past it
+  ~0.02 ms per round per µs per expert. At today's 89 µs per expert the tier costs ~0.8-1 ms per round (~4 %) over an
+  instant one: the cap on every remaining CPU-tier trick (6th core via the host thread, SMT, one-gather decode —
+  together ≲ 0.5 ms per round).
+- **Served decode A/B old vs new kernel (kern1, ×3 seeds):** dec8k 11.42 vs 11.46, dec32k 11.84 vs 11.83 ms/token
+  means — within seed noise (±0.5), as the sweep predicts for −12 µs per expert.
+- **Read:** the CPU tier is no longer where the decode gap to Strata is (it was 3.1 ms of GPU wait per round on
+  2026-11-16 by node trace; the sweep bounds the remaining CPU-attributable cost at ~1 ms). Next: the GPU side of the
+  non-staged layers (~40 µs per layer, route + uplan + post vs Strata's route + doorbell) and the staged layers.
+- **Verdict:** ADOPTED (cpu L-002).
+
+## L-169 · Doorbell CPU post (BESPOKE_CPU_EARLY) — ADOPTED (default on)
+- **Strata's design (verify.cpp doorbell_publish):** right after routing, `gq_cpu_doorbell` publishes the layer's raw
+  routing and x; the CPU worker plans its own jobs (the first cpu_cap misses in leader order, gq_uplan2's rule) and writes
+  the job table; `gq_cpu_gather` waits for the answer before reading it. Each routing word carries a miss bit read from
+  the device residency table the GPU's planner uses in the same graph — the first version read the host table, which a
+  deferred cache update can change mid-step.
+- **Correctness:** BESPOKE_CPU_EARLY_CHECK=1 (gather compares the worker's plan with gq_uplan2's CPU set): 0 mismatches in
+  30,720 layer posts. Output text is timing-dependent with or without it (which experts are GPU- vs CPU-computed varies
+  with timing; base itself differed between runs of one seed).
+- **Speed (served ×3, same-text seeds, ms per round):** dec8k 25.2 / 25.2, 27.4 / 27.1; dec32k 27.6 / 27.8, 29.0 / 28.6 —
+  −0.13 ms per round (predicted −0.15 from the fake-latency slope, L-168), within noise. Stamps: route + plan + post
+  2.22 → 1.86 ms per window at T5.
+
+## L-170 · Stage copy beside the resident experts: contention proven, overlap kept (BESPOKE_GQ_STAGE_AT, opt-in)
+- Stamps (L-168 instrumentation): resident-expert stage per distinct hit expert, unstaged / staged layers (same hit
+  experts per layer): T3 3.91 / 5.64 µs, T5 4.39 / 6.65 µs (+44-55 %); shared expert 39.8 / 51.0 µs at T5.
+- Causal test, BESPOKE_GQ_STAGE_AT=1 (copy after the resident experts) / 2 (after the shared expert, Strata's order):
+  staged layers' cost per hit expert falls to the unstaged level (T5 4.30 / 4.24 vs 4.32), the shared expert too in mode 2
+  — but the MoE per window rises (T5 17.34 → 19.51 / 20.58 ms; window medians ~37.0 → 39.2 / 40.1 ms): the exposed copy
+  (waitB 0.43 → 3.8-5.4 ms) costs more than the contention. Verdict: overlap (mode 0) kept; modes 1 / 2 REJECTED.
+
+## L-171 · Chunked small-bucket expert kernels for wide windows (BESPOKE_GQ_CHUNK) — opt-in, no measurable gain served
+- The 8-row bucket (T5) costs registers / occupancy, not arithmetic (the loops stop at the expert's rows). `_c` kernels walk
+  an expert's rows c at a time (separate copies: the loop in the originals spilled 396 B / 72 B).
+- Isolated (32 experts, T5, `BESPOKE_GQ_BENCH_R`): chunk 2 −10..−12 % at 1-2 rows, +17..+39 % at 3-5; chunk 4 −2..−11 % at
+  1-3 rows, +16..+23 % at 5. Served stamps: hit stage per expert at T5 4.33 → 4.07 µs (chunk 4), T3 / T4 worse with chunk 2.
+- Served A/B ×3 (chunk 4, same-text seeds): ms per round +0.8 / −0.1 / −0.2 (dec8k), +0.9 / −1.3 (dec32k): within noise.
+  Kept opt-in; the bucket's cost is real per kernel but ~0.15 ms per window.
+
+## L-172 · Strata's decode MoE pipeline ported as a unit (BESPOKE_MOE_PIPE=strata, opt-in; WORKPLAN A-S1..A-S3)
+- Split (`pcie_num`, BESPOKE_PCIE_FRAC default 0.35 → 90): misses in routing order, the last (nmiss · 90) >> 8 to PCIe,
+  the rest to the CPU, no cap — in the GPU planners (`gq_uplan*` take `pcie_num`) and the doorbell CPU planner alike
+  (in-graph check: 0 plan mismatches).
+- Order: route → plan → doorbell → shared expert forked late (BESPOKE_MOE_SERIAL=1: in line, Strata's profile mode) →
+  VRAM hits → `gq_fetch_full` (Strata's fetch_blobs shape: whole grid, uint4, expert after expert) → PCIe experts →
+  CPU rows → join → combine. Stamps (BESPOKE_LAYER_TS) at Strata's STRATA_VERIFY_PROFILE boundaries; fixed-width
+  windows on both sides (BESPOKE_SPEC_T_CYCLE / STRATA_SPEC_T_CYCLE) for per-T comparisons.
+- First verdict (cache unchanged): slower per T than our default — the pipeline was not the cause: our cache admitted only
+  staged experts, so the port ran 5.2 CPU / 2.0 PCIe experts per layer-window against Strata's 2.5 / 0.8 (L-173).
+
+## L-173 · Strata's decode cache policy (BESPOKE_CACHE_POLICY=strata + BESPOKE_CACHE_STRP, opt-in; A-S4)
+Ported from generate.cpp `adapt` / expert_source.cpp's usage count, both of its loops (serve, generate):
+- Slots filled in the rank order of Strata's profile (STRP v1); the MTP layer pinned (Strata keeps its drafter's experts
+  resident outside the cache); no admissions in decode.
+- `usage` +1 per routed entry (every row of a verify, rejected ones too, every layer: Strata's doorbell publishes the ids
+  of fully resident layers as well); after each round the swap rule (non-resident usage ≥ 2.0 vs residents ascending,
+  gain ≥ 1.5, largest first, ≤ 160) then usage × 0.97 (BESPOKE_ADAPT_DECAY). Victims leave the table at once.
+- Copies land only at a window's start (Strata's apply_pending); a round still in flight skips the next adapt round
+  (no decay). Polling also at the draft start made rounds more frequent: 49 swaps / round, misses +65 %.
+- Strata on sm_86 runs STRATA_ADAPT_NOWAIT=1 (its nv_defaults table): windows never wait for the copies. Ours as
+  well (BESPOKE_ADAPT_WAIT=1 waits). The residency table goes up at the window's launch, not after the update (an upload
+  behind ~85 MB of swap copies on the copy engine held the draft up 4-5 ms).
+- A prompt's borrowed / elastic slots get their experts back afterwards (Strata's lent-slot refill).
+- Equal capacity (Strata `--expert-cache 5555` = 7,252 slots, ours 7,258): misses per layer-round CPU 2.24 / PCIe 0.68
+  (ours, all windows) vs 2.46 / 0.77 (Strata); swaps ~23 vs ~28.5 per round.
+
+## L-174 · Sized slots (Strata's open_sized; BESPOKE_CACHE_SIZED, on with the Strata policy; A-S5)
+- Our GGUF's experts are 1.44 / 1.88 / 2.075 MiB by layer; uniform 2.08 MiB slots wasted ~7 %. The base chunks are carved
+  per layer in fill order (MTP layer, then the profile's rank); free slots are taken by layer; a prompt borrows whole
+  chunks (from the last, never one holding pinned experts) carved uniform meanwhile, re-carved after it.
+- 7,770 → 8,377 slots in the same 15.7 GiB (7,865 main-layer experts + 512 MTP; Strata 8,048 + its MTP apart).
+- Fixed-width windows, medians (ms) T1..T5: 21.46 / 24.95 / 29.77 / 38.01 / 44.18 → 18.02 / 22.77 / 27.65 / 32.46 /
+  40.70 (Strata 15.95 / 19.61 / 22.88 / 26.76 / 30.29). The CPU wait at T5 9.55 → 2.09 ms.
+
+**Served A/B ×2 (abl.sh, prof_points):** dec8k ms / round base 24.9 / 25.8, full port 25.1 / 26.9 (serial 27.1 / 26.9);
+dec32k 27.7 / 27.9 vs 28.3 / 28.1. The port is at our default's speed, not past it; kept opt-in.
+
+**Ground truth found on the way:**
+- The CPU pool in the engine ran 126 µs per expert against 74 µs in its bench (= Strata's 77 in its engine): DRAM
+  contention with the GPU's PCIe fetch of host memory (BESPOKE_PCIE_FRAC=0: 76 µs per expert, and every window 10-13 %
+  faster on that run). Fewer misses (sized slots) shrank it.
+- Strata's sm_86 table (src/core/nv_defaults.cpp) switches on ADAPT_NOWAIT, ADAPT_LAG=2, CPU_IQ_ALL_EXACT1, SIDE_MIXER=2,
+  ATTN_DAILY, GR_UP75, GU_SWIGLU, QSA_ROWS, B6_MMVQ_ROWS on our card. The CPU kernel comparison (crates/cpu L-002) ran
+  Strata without EXACT1: with it Strata's 1-row gate/up is 202 µs (not 236); ours 284 vs 277 µs per 1-row expert
+  (+2.5 %), 335 vs 355 (2 rows), 410 vs 428 (3 rows) — still at parity.
+- Remaining per-stage gaps at T5 (ours vs Strata profiled): fetch 9.86 vs 7.22, VRAM hits 5.59 vs 4.60, shared 1.88 vs
+  1.40, PCIe grp 1.19 vs 0.60; outside the MoE ~18 vs ~12 ms per T5 window.
+
+## L-175 · In-run A/B (BESPOKE_AB) and non-MoE stamps (BESPOKE_MIX_TS); four Strata-side checks, none adopted
+VENE drifts 5-10 % within hours (Strata's own fixed-width bench: 33.12 vs 30.59 ms at T5 an hour apart) and served A/Bs
+over separate runs carry ±1 ms per round, so 1-5 % effects were unresolvable.
+- BESPOKE_AB=P: the server flips an arm (bespoke_cpu::AB_ARM) every P verify windows and reports window medians per arm
+  and width; the engine mirrors the arm into mapped memory (GgCpu::ab_dev) for kernels inside captured graphs.
+  tools/depth_points.py DEC_N=N decodes N tokens (default 512).
+- BESPOKE_MIX_TS=N: in-graph stamps through the whole verify layer stack at Strata's STRATA_VERIFY_PROFILE boundaries
+  outside the MoE (GDN / QSA mixer parts, hc0 / hc1, head). T5, back to back with Strata's profile: GDN mixer 4.80 vs
+  4.66 ms, QSA mixer 3.23 vs 2.84, hyper-connections 3.90 vs 5.02, head (+ our PLE) 1.49 vs 1.16 — non-MoE level
+  (13.4 vs 13.7); MoE 26.8 vs 20.2 (that run's CPU wait 10.9 ms; others 2.1).
+- Greedy, 2,048 tokens, back to back: Strata 9.08 / 9.50 ms/token, our port 10.94, our default 10.88 (15-20 % behind).
+- A/Bs in-run (served traffic unless noted; mean window, T5):
+  - 6th CPU pool participant on core 0 (Strata's 5 workers + host): fixed widths −6..−12 %, served 2,048 tokens
+    30.60 → 30.49 ms (T5 −4.5 %, T4 +10.9 %): neutral. Not adopted.
+  - Strata's one-thread CPU wait (gq_cpu_wait, BESPOKE_CPU_WAIT1; ours polled from 8 blocks): 35.10 → 35.40, T1 −5.9 %,
+    T5 0.0: neutral. Opt-in.
+  - PCIe share 0 (all misses on the CPU, adamant's split): dec8k +7.3 % (T5 +5.8 %), dec32k +1.7 %: worse. Share 0.6:
+    dec8k −3.6 %, dec32k +3.1 %: neutral. Strata's 0.35 kept (BESPOKE_PCIE_FRAC_B for these A/Bs).
+- Strata's own overlaps on this card (its bench, back to back): STRATA_SIDE_MIXER=0 +3.6-5 %, STRATA_SH_STREAM=0 ~+2 %.
+- nsys node traces inflate small kernels by a few µs each: per-kernel sums made our QSA path look 2× Strata's; the
+  in-graph stamps show it level. Use stamps for small-kernel stages.
+
+## L-176 · Chunked 4-row expert kernels default (Strata's GRP_NC); route_warp (Strata's router layout), bit-identical
+- Verify graphs are now captured per in-run A/B arm (key (T, dense + 2·arm)), so capture-time choices are A/B-able:
+  BESPOKE_AB_FEATURE=chunk4 / routewarp.
+- BESPOKE_GQ_CHUNK default 4 (was off, L-171): windows wider than 4 rows walk each expert's rows 4 at a time, as
+  Strata's native_gu_swiglu (GRP_NC = 4, a runtime 1/2/3/4-entry branch). In-run A/B, served, 1,536 tokens: T5 −2.5 %
+  (dec8k, n ≈ 93 per arm) and −5.8 % (dec32k). T1-T4 (unaffected) moved ±6-13 % between arms: the noise floor of
+  medians over 30-60 windows.
+- route_warp: the router top-k one warp per row (Strata's route_multi: 16 logits per lane, no shared memory), 8 rows per
+  block; same softmax sum order as route_topk2 (per-warp trees added in warp order) and the same picks / weights:
+  BESPOKE_ROUTE_CHECK=1 (no graphs) 0 differing ids / weights in 10,240 layer calls. Default (BESPOKE_ROUTE=1 / 2: the
+  old kernels). 7.9 → ~4.6 µs per layer call at 3 rows (Strata's).
+- Greedy 2,048 tokens back to back after both: Strata 9.11 / 9.63 ms/token (dec8k / dec32k), the port 11.17 / 12.05.
+- Open lead: at 32k our greedy acceptance 0.73-0.76 vs Strata 0.82; a decode after a cached prefix ran 2.33-2.39
+  tokens / round vs 2.60-2.61 cold (two pairs; texts differ after ~280 chars, so not yet a matched comparison).
+  tools/depth_points.py: SKIP_PF=1 (cold decD), each decD's text saved as decD.txt.
+
+## L-177 · Strata's drafter attention: dense over a 32,768-cell window (BESPOKE_MTP_DENSE, default 32768; 0 = sparse)
+- Strata's MtpDrafter (core/mtp.hpp) attends DENSE over every cell the draft layer has seen (window 32768); ours ran
+  the main layers' indexer selection (~2k cells past the budget). Now the MTP layer's attention takes the window's
+  cells as an explicit selection (seq_sel from the device-side position; capturable), resolved like any selection.
+- In-run A/B (sampled, 2,048 tokens; the arm now switches at the top of a round so drafts and verify share it; MTP
+  graphs per arm; per-arm acceptance in the report): dec8k accept 0.730 → 0.792, 2.12 → 1.98 drafts / window,
+  11.75 → 11.33 ms/token (−3.6 %); dec32k accept 0.723 → 0.747, 12.18 → 12.12 ms/token (−0.4 %; the window then
+  pages KV from RAM: 948 MB, 10.9k evictions per 2,048 tokens).
+- Greedy decoding has no decode-timing report (only the sampled path keeps DecTiming): A/Bs run sampled.
+
+## L-178 · In-run A/Bs: shared-expert fork kept; QSA indexer branch, Strata's draft rule, full draft head — not adopted
+- Shared-expert fork (Strata's sh_stream; the port's default) vs serial: T5 −3.2 % (8k) / −3.3 % (32k), mean window
+  −0.9 % / −0.7 %: the fork works.
+- Strata's side mixer for the QSA layers (BESPOKE_QSA_BRANCH=1 / feature qsabranch): the indexer (its projection, each
+  row's index key / query, block scores, top-k) on a graph branch beside q / k / v and the K / V append, joined before
+  the pages resolve (attention_rows_core split: qsa_index_select). T5 +3.6 % / −1.2 %, T1 −2.0 % / −2.7 %: neutral —
+  our q / k / v / index projections already run as one launch. Opt-in.
+- Strata's draft rule (feature specstrata; L-167): 2.71 drafts / window at 0.606 accepted vs ours 1.95 at 0.697;
+  +2.0 % (8k) / +11.3 % (32k) ms/token. Our drafter is overconfident: under Strata's rule it passes the 0.70 gate far
+  more often than Strata's (1.6-2.0 drafts at 0.76-0.84).
+- Draft head: the full lm_head instead of the int4 subset head (feature fullhead): accept 0.762 → 0.812 (8k) but
+  0.757 → 0.733 (32k), ms/token −1.9 % / +4.4 %. Per-arm acceptance moves ±0.05 on text alone at ~400 windows per arm:
+  drafter A/Bs need ≥ 4,096 tokens per point.
+- Depth: per T, 32k windows cost what 8k ones do (fixed-width stamps, T5 MoE 21.9 vs 22.6 ms; QSA attention +0.4 ms);
+  dec32k's higher cost per window is its wider-window mix. Stamped vs Strata's profile: T2 20.54 vs 20.17, T5 35.61 vs
+  33.88 ms.
+- Sampled served (same harness as the fork comparison): dec8k 11.6-11.9, dec32k 12.2-12.6 ms/token (Strata 10.48 /
+  10.53).
+
+## L-179 · Strata's exact MTP drafter loaded (tools/strata_mtp_gguf.py + BESPOKE_GGUF_MTP_EXPERTS=1): same acceptance
+- tools/strata_mtp_gguf.py writes Strata's drafter (Strata-data/mtp: mtp-q2_0.gguf from the BF16 checkpoint, rt/dense.bin)
+  in unsloth's MTP GGUF layout: the large projections as the Q8_0 bytes Strata's runtime runs (q / k / v / o, shared
+  expert, fc_embedding | fc_hidden as nextn.eh_proj), the 512 experts as its Q2_0 blocks (same block format and decode
+  as ours), HC / router / norms exact from its BF16. Every tensor checked against unsloth's (projections corr 1.00000,
+  norms exact as 1 + w, router exact, HC 0.99997, experts 0.91 = 2 bits vs 8).
+- BESPOKE_GGUF_MTP=<file> BESPOKE_GGUF_MTP_EXPERTS=1: the MTP layer's routed and shared experts from that GGUF (store
+  layer 48 a GGUF layer, the gq kernels), not the EXL3 checkpoint's. Its experts are smaller: 7,865 → 7,967 main slots.
+- Deterministic (gpu-spec-eval greedy, deep32k case, 1,024 tokens, identical text per prompt): accept EXL3 0.74 vs
+  Strata's 0.75 (8k prompt), 0.71 vs 0.69 (30k); speculative 84.0 vs 83.8 / 76.7 vs 75.1 t/s. Draft head int4 vs int8
+  (same 106k subset, Strata's head is Q6_K): 0.75 / 0.74 (8k), 0.69 / 0.70 (30k). The drafter's weights and head are not
+  the difference; opt-in.
+- Depth: both drafters lose ~0.04 acceptance from an 8k to a 30k prompt on this text; fp16 KV gave 0.74 vs 0.71 at 30k
+  (its own target text). Strata's drafter K/V is INT8 too (mtp.cpp: plain INT8 under --kv int8).
+
+## L-180 · Where the decode gap is: measured on both engines (graph traces, an instrumented Strata build)
+Tools: tools/parity/gtgraphs.py / gtround.py / gtgaps.py (nsys --cuda-graph-trace=graph: per-window GPU verify / draft /
+copies / GPU idle), an instrumented private Strata build (tools/parity/strata-instr.patch on its expert_source.cpp:
+[instr pool] per-width CPU-tier stats, STRATA_INSTR_ROUTES routing + residency dump), ours BESPOKE_CPU_STATS per width,
+BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/cachesim*.py / hitbyt.py.
+- Verify graph GPU time per width (greedy, same prompt, fixed widths): Strata 13.98 / 17.48 / 20.79 / 25.13 / 30.13 ms,
+  ours 14.67 / 19.62 / 23.49 / 28.50 / 33.42 (+5 / +12 / +13 / +13 / +11 %).
+- Host: the sampled path idles the GPU 0.6-1.3 ms per round (Strata 0.5); the GREEDY path 1.6-3.9 ms (all rows' full
+  logits copied to the host and picked there: 4.85 MB + ~2.7 ms per T5 round).
+- CPU tier at fixed widths (sampled): Strata T5 2.89 CPU experts / layer, 270 µs; ours 5.41, 645 µs (93 vs 119 µs per
+  expert). The expert COUNT difference is text: replaying Strata's exact adapt rule reproduces each engine's real hit
+  rate on its own routing; prompt routing is equally cacheable (profile coverage 0.428 / 0.428, best static set
+  0.858 / 0.857; per-token routing agreement 99.9 % at layer 0, ~88 % at layers 39-43 — numerical drift); Strata's
+  sampled runs fell into repetition loops (more cacheable). Greedy (same text to char 511), VRAM share of routed entries
+  T2 / T3 / T4: Strata 0.908 / 0.894 / 0.878, ours 0.907 / 0.901 / 0.898 — the cache is at parity.
+- Ours runs 5-row windows (4 drafts) where Strata's served config caps at 4 rows (--spec 4): our T5 windows carry 5.3
+  misses / layer. In-run A/B 3 drafts vs 4: −0.4 % (8k) / −1.6 % (32k) ms/token.
+- Remaining: per-window GPU verify time +11-13 % at T ≥ 2, the CPU tier +28 % per expert in the engine, the greedy host
+  path. Served sampled comparisons need equal text (several seeds, or greedy) — single runs mostly measure the text.
+
+## L-181 · Greedy picks on the device; 3 drafts by default; the remaining gap is per-row, spread over many stages
+- Greedy requests (no grammar / bias / penalty) take each verify row's token from the device's sorted candidates
+  (verify_cands, candidate 0: descending, ties by the lower id = the host argmax's rule) instead of copying every row's
+  full logits to the host (4.85 MB and ~2.7 ms of idle GPU per 5-row round in the graph traces). BESPOKE_GREEDY_DEV=0: the
+  host path. (Served greedy text is not run-to-run deterministic here — CPU / GPU expert rounding by timing — so the two
+  paths' texts diverge after a few hundred tokens either way.)
+- Draft cap 3 (Strata's --spec 4 window) by default (L-180 A/B −0.4 / −1.6 %); BESPOKE_AB_FEATURE=k4 for the old 4.
+- CPU tier, greedy (equal text): µs per CPU expert 96-102 (5 participants), 94-98 (6) vs Strata 89-94; per-width CPU
+  experts equal. Strata's two-phase pool split in-run A/B: neutral. A PCIe read load (tools: pcieload.cu, 20 GB/s)
+  reproduces the engine's CPU slowdown in the bench (73.9 → 97.6 µs / expert, 5 threads); Strata's single-core kernels
+  lose 5-14 % under it, ours ~20 %.
+- STRATA_VERIFY_PROFILE on our card only drops Strata's shared-expert stream (side mixer stays); its cost is its ~30
+  stamps / layer. Per-row slopes (T2 → T5, stamps cancel): ours +0.4 ms / row (~9 %): MoE +0.24, QSA attention core +0.11,
+  hc1 +0.055, QSA projections +0.04, PLE ~0.1 (Strata has no separate stage), GDN projections −0.09; T1 intercept +0.7 ms.
+
+## L-182 · The decode gap is the CPU tier's critical path: 6-participant pool, non-spinning host, fused MoE head
+- **Measurement fixes first.** The workspace's default-members leave out the CUDA crate: every plain `cargo build
+  --release` of the afternoon left a stale engine, so that afternoon's in-run A/Bs (CPU instant, no staging, the spin
+  control) measured nothing. Built with `-p vene-flashnext-cuda`, the harness is proven by a positive control
+  (`BESPOKE_AB_FEATURE=spinctl`, `BESPOKE_SPINCTL_NS`: a GPU spin per MoE layer in arm 1). New A/B features: `cpufake`
+  (CPU tier answers instantly), `nostage` (timing only; crashes the sampler on stale bytes), `stage0`, `dma`
+  (`BESPOKE_STAGE_DMA_AB`), `rpsplit`, `ixrow`, `BESPOKE_CPU_PIPE_GU_B` / `_DN_B`, `BESPOKE_CPU_PFB_B`.
+- **The CPU tier is the critical path.** In-run, CPU answering instantly: window −6.9 / −5.7 / −4.2 / −21.3 % at
+  T1..T4, 12.82 → 11.30 ms/token. A 200 µs spin per layer shows +5.9 ms at T2 but +0.35 ms at T4: the main stream idles
+  ~190 µs per layer at T4 waiting for the CPU.
+- **Same text (greedy, Strata's instrumented build), CPU experts / pool µs per layer:**
+
+  | width | Strata | ours (5 threads) |
+  |---|---|---|
+  | T1 | 1.00 / 84.4 | 0.96 / 90.3 |
+  | T2 | 1.54 / 131.1 | 1.42 / 138.3 |
+  | T3 | 2.51 / 224.8 | 2.34 / 230.7 |
+  | T4 | 3.15 / 277.4 | 3.26 / 318.3 |
+
+  Equal miss counts, ours ~10 % slower per expert in the engine (bench: equal unloaded, ours faster under a PCIe load).
+  BESPOKE_PCIE_FRAC=0: ours 77 µs per expert at every width (= the unloaded bench): the PCIe fetch's DRAM traffic costs
+  our 5-thread pool ~27 %, Strata's ~16 %.
+- **Cause: participants.** Strata's dispatch thread computes in its pool (6 busy threads); ours spun on core 0 in
+  cuStreamSynchronize (CUDA's auto schedule = spin with one context). Bench, 5 → 6 threads: 74.6 → 66.6 µs per expert
+  unloaded, 98.6 → 89.3 under a PCIe load (Strata's in-engine 88). New `BESPOKE_CUDA_SCHED=spin|yield|block` (primary
+  context flags); config: 6 threads pinned 0,2,4,6,8,10, host on CPU 1, `block`. Greedy ×2 dec8k 11.20 → 10.64,
+  dec32k 12.06 → 11.79 ms/token; CPU µs per post at T4 ~320 → ~250 (78 µs per expert, below Strata's 88).
+  Stage stamps (sampled, fixed T): waitCPU at T4 4.69 → 1.21 ms per window.
+- **Neutral (in-run):** Strata's two-phase CPU split (+4 % T4), larger CPU tasks, prefetch distance 4 / 8 KiB, PCIe
+  share 0.5 / 0.65 (worse), copy beside the hits (`stage0`), copy-engine staging, GPU poll back-off 1 µs, batched
+  `qsa_index2_r` (bit-identical, kept on: one launch instead of one per row).
+- **Fused MoE head** (`gq_route_plan`): route_warp → last-row record → doorbell → gq_uplan2 → last-row record in one
+  launch (one 256-thread block; the same bodies in the same order). dbench identical prefix 384/384; in-run vs the five
+  separate nodes: window −0.8 / −3.4 / −4.1 / −5.1 % at T1..T4. On by default (`BESPOKE_ROUTE_PLAN=0`: off).
+- Sub-stage stamps (`BESPOKE_MIX_TS`) of the head before fusion, µs per layer: router GEMV ~10, top-k + memcpy ~7.4,
+  doorbell ~7.5, plan + memcpy ~9.7 (Strata: router + plan 12-16).
+- Per-shape expert kernels are at parity (nsys on both benches: Strata's T2 80.6 + 47.2 µs vs ours 126 total; its
+  bench's "106 µs" was a min-of-rounds artifact). Strata's runtime row-count branch in our kernels: slower (registers),
+  reverted.
+- Remaining vs Strata (sampled fixed-width windows): T1 19.2 vs 16.8, T2 20.9 vs 21.6, T3 26.2 vs 24.9, T4 31.0 vs 29.5
+  ms (before the fused head).
+
+## L-183 · Greedy decode: device picks under logit bias; window timing on the greedy path
+- The greedy serve path never fed DecTiming; it does now (draft / verify / accept loop / accept), and
+  BESPOKE_SPEC_T_CYCLE now forces window widths there too (`Backend::draft_exact`).
+- The benches (and chat clients) send `logit_bias` −100 on the thinking tags; any bias disabled the greedy device picks,
+  so every verify copied all rows' full logits (0.45 ms) and argmaxed 248k floats per row on the host (0.29 ms before
+  the accept loop + 0.39 ms in it per round). Non-positive biases (< 32 of them) keep the device picks exact — tokens
+  outside a row's top 32 cannot win — so the picks now apply the bias to the candidates (the sampled path's
+  `cands_exact` rule). Host accept loop 0.69 → 0.003 ms per round; greedy served dec8k 11.0-11.5 → 10.08, dec32k
+  ~12.1 → 11.12 ms/token (Strata same session 9.21-9.61 / 9.86).
+- Ruled out on the way (host): token sends 6 µs per round; CUDA spin / yield / block: no difference in host costs;
+  NVIDIA IRQ on CPU 7, TSC clocksource. GPU runs at its software power cap (throttle 0x4, ~275 W) on both engines:
+  clocks 1.5-1.85 GHz between runs, hence ±10 % run-to-run — only interleaved or in-run comparisons count.
+- Strata's draft rule (`specstrata`) in-run: worse (more drafts, lower acceptance): 8k 11.47 vs 11.62, 32k 12.02 vs
+  12.61 ms/token. Stage stamps, greedy fixed T (stamped): T2 / T3 / T4 17.9 / 22.2 / 27.3 vs Strata 19.4 / 22.6 / 27.3 ms;
+  MoE 15.2 vs 15.6, hc 3.7 vs 4.9, GDN projections +0.64, QSA attention core +0.32, PLE ~+0.5 at T4.
+- (L-183, cont.) The greedy draft path now prefetches each coming verify row's n-gram rows while the GPU drafts (as the
+  sampled path's draft_topk did): at 32k the verify's n-gram reads 0.78-0.85 → 0.08-0.17 ms, host launch 1.0 → 0.3 ms,
+  the PLE stage's wait 0.80 → 0.55 ms per window. Strata's PLE flag (n-gram rows read after the launch) is now the
+  default (bit-identical; in-run ~1 %; BESPOKE_PLE_FLAG=0 off). The deferred cache update runs while the GPU computes the
+  next round's first draft instead of in accept (bit-identical; accept 0.37 → ~0.2 ms; BESPOKE_FLUSH_LATE=0 off).
+- 32k fixed-width windows (greedy, stamped both): ours 21.2 / 23.1 / 29.5 / 34.6 vs Strata 17.3 / 22.0 / 25.4 / 29.9 ms
+  before these; Strata's stamped GPU span 15.2 / 19.6 / 22.9 / 27.4 (outside it ~2.1-2.5 ms per window). Drafting at
+  parity (Strata 2.30 ms per fixed-width round at 32k, the same 32,768-cell draft window).
+
+## L-184 · Where it stands after L-182..L-183 (same-session comparisons)
+- Graph-level traces (nsys --cuda-graph-trace=graph, greedy, same text), medians per round: ours T1..T4 16.74 / 20.88 /
+  26.02 / 31.92 ms (verify graphs 13.87 / 17.50 / 21.53 / 27.28) vs Strata 17.50 / 21.61 / 26.62 / 31.29 (14.14 / 18.18 /
+  21.15 / 27.65): parity per round under tracing; traced ms/token ours 11.04 vs Strata 11.28. Untraced Strata is ~2.5-2.9
+  ms per round faster than traced, ours ~0: Strata gains something tracing suppresses (concurrency / overlap); open.
+- Untraced fixed widths (greedy 8k): ours T2..T4 19.72 / 25.65 / 29.51 vs Strata 20.87 / 24.09 / 28.27 ms (the forced T1
+  drafts once and drops it: 19.9 vs 15.7, an artifact of the cycle on our side; natural T1 verify 13.9 vs 14.1).
+- Served greedy (same text, ×2): dec8k ours 10.43-10.70 vs Strata 9.14-9.41; dec32k 11.09-11.69 vs 9.74-10.06.
+  Served sampled (seeds 11 / 22): dec8k 11.26 / 11.37 vs 10.37 / 10.56; dec32k 12.49-13.16 vs 10.87-11.03.
+- Stamped stage comparisons (STRATA_VERIFY_PROFILE vs BESPOKE_MIX_TS) are biased: Strata's profile mode costs it
+  ~2 ms per window (serial shared expert + ~30 stamps / layer), ours ~0.1 — use graph traces or untraced windows.
+- Dense projections: our Q6_K mmvq already has Strata's B6 rows layout (2 rows / block, x once per block step).
+  in_proj_ab (bf16 gemv_t) 0.26 ms per window vs Strata 0.08.
+- 32k: KV streaming copies 765 MB from RAM per 1024 tokens with 207 evictions and overflow 619 (masked pages) — the
+  32k prompt + generation exceeds the 32,768 resident cells. CPU tier per expert: 32k greedy 80 µs (Strata 80); 32k
+  sampled 94 µs (Strata 81) — open.
+
+## L-185 · Verify candidates in the graph; MTP KV pool sized for its window; two stream-overlap ports neutral
+- P1a: the rows' top-32 candidates are computed at the end of the verify graph into mapped host memory
+  (topk_rows_into; BESPOKE_CANDS_GRAPH=0: after the graph). Post-graph candidate step 0.21 → 0.01 ms per round, GPU
+  wait unchanged, token-exact (dbench 384/384, served text equal).
+- P2: the MTP draft layer streamed its KV through a pool of exactly its 32,768-cell dense window, so past 32k every
+  draft resolved the whole pool (max 8,144 lookups), evicted and masked pages (overflow 619 per 1,024 tokens). Its pool
+  is now the window + Strata's ring slack (4 · max_t + 64 cells) + 64 pages: overflow 0, evictions 207 → 119; dec32k
+  sampled (seed 11) 12.49-13.16 → 11.59 / 11.66 ms/token (Strata 10.87-11.03); CPU tier 94 → 78 µs per expert (P3).
+- P1c: Strata's side mixer for GDN (a/b gates and the z projection on side streams beside qkv) ported, token-exact,
+  in-run neutral to slightly worse (8k mean window 30.1 vs 28.8 ms in-line) → opt-in BESPOKE_GDN_SIDE=1.
+- P1d: the QSA indexer branch re-measured in-run with a proven harness: neutral (8k 27.35 vs 27.99, 32k 25.73 vs
+  26.14 ms mean window; within noise) → stays opt-in.
+
+## L-186 · n-gram table in 4 KiB Huffman pages (WORKPLAN P0a)
+- Format (`crates/model/src/ngram_pages.rs`, packer `ngram_pages`): 19 rows per page-aligned 4,096-byte page — u16
+  bit offsets, the rows' sign+mantissa bytes at fixed positions, their exponents in a 1,018-byte region coded with one
+  per-table canonical Huffman code (package-merge, ≤ 12 bits, built from 1/32 of the table, seen symbols only). Pages
+  that do not fit, or hold an exponent the code lacks, spill: a page bitmap (rank-indexed) + raw BF16 rows in a side file.
+  A row read is exactly one aligned 4 KiB block.
+- Pack (254 s, every page decoded against its source before writing): 16,842,187 pages, 4,191 spilled (0.025 %),
+  **69.01 GB = 67.4 % of BF16** (pk12: ~78 GB). Code 2.594 bits per exponent (smoothing / clamp-limited codes:
+  2.83-2.85 bits and 61-100 % spill — package-merge over seen symbols is what makes the pages fit).
+- Engine: `NgSrc::Pages` (hot-set rows still served from pk12's in-memory hot set; other rows from the pages); chosen
+  when `ngram-pg.bin` exists, `BESPOKE_NGRAM_FMT=pk12` falls back.
+- Gates: file verify 2,004,192 rows (4,191 from spilled pages, the last row) bit-identical to BF16; pfab prefill
+  outputs byte-identical (4 cases, KL 0.153252 both); dbench 384/384 identical, same rounds / accepts; fresh-prompt
+  prefill (fng, interleaved ×2) 1,923-2,160 vs 1,879-2,170 tok/s — neutral; served abl dec8k / dec32k neutral.
+- **Verdict:** ADOPTED (default when the files exist). pk12 stays on disk as the fallback and hot-set source until
+  P0b's reader lands (the hot set is re-sourced then).
+
+## L-187 · Strata-style direct n-gram reader on the page format (WORKPLAN P0b)
+- `crates/model/src/ngram_reader.rs`: O_DIRECT aligned 4 KiB page reads on a pool of I/O threads pinned to
+  `BESPOKE_NGRAM_IO_CPUS` (config: 3,5,7,9,11), queue depth `BESPOKE_NGRAM_IO_DEPTH` (256 since L-190); pages deduplicated
+  against reads in flight; decode-time requests ahead of batch (prefill) requests, batch pages in file order;
+  `prefetch` at the draft points caches the rows; a clock row cache (`BESPOKE_NGRAM_CACHE_MB`, 20) beside a 480 MiB
+  hot set (500 MiB together, the standing rule); SSD keep-alive read after 200 ms idle while in use; an `[ngram io]`
+  line per job. No page cache involved: the table is not resident in any form. `BESPOKE_NGRAM_IO=legacy`: buffered.
+  Prefill's next-pass gather sends its distinct rows as one request.
+- Gates: file verify through the reader 2,004,192 rows 0 differ; pfab byte-identical; dbench 384/384 identical.
+- First cut woke every idle I/O thread per prefetch (notify_all; the threads sit on the CPU tier's sibling cores):
+  decode +1 % per round cold. One wake per queued page fixed it.
+- Cold served (table evicted before each run, seeds 11 / 22, ms per round legacy → direct): dec8k 24.0 → 23.3,
+  25.9 → 25.9; dec32k 25.8 → 26.1, 26.8 → 27.0 (neutral within noise); pf8k 2,160 → 2,214 / 2,166 → 2,211 tok/s,
+  pf32k 2,205 → 2,345 / 2,167 → 2,331 (+6-8 %). Fresh-prompt fng: +2-4 %. Decode fetch wait ~16 µs per round,
+  row-cache hit rate in decode ~90 %; reads 300-470 µs each at depth 64 (depth 256: 1.2 ms each, no gain).
+  I/O threads on the host CPU (1) instead: slower.
+- With the page cache warm (rows of earlier runs resident) legacy's prefill is ~6 % faster — that residency is what
+  the owner's rule excludes.
+- **Verdict:** ADOPTED (default). Legacy kept as the A/B arm for one release.
+
+## L-188 · Startup warm-up; a prompt's lent expert slots get their residents back; per-window decode dump
+- BESPOKE_DEC_TIMING_DUMP=path: every window (rows, draft, verify, total ms, kept) per request. Found: the first decode
+  of a process runs its first ~50 windows at 2× (first 25: 52-64 ms vs ~24 steady): graph captures, lazy kernel loads,
+  first-use allocations. prof_points hides it behind a full 8k warm-up request; depth_points (the harness shared with
+  Strata) warms up with 16 tokens, so its dec8k carried ~1 s of it (~4 ms / window).
+- Warm-up (sdk/serve worker_loop, BESPOKE_WARMUP=N tokens, default 256, 0 = off): one synthetic sampled job (2,600-token
+  prompt past the indexer's dense budget + 256 speculative tokens), then reset: 7.7 s at startup.
+- Prefill borrows the ~370-430 lowest-score expert slots (plus elastic chunks) and gave them back empty. Now the residents
+  before the prompt are re-admitted with their scores (Strata's lent-slot refill; BESPOKE_PF_HELD=0: off): 800-850 slots,
+  ~70 ms of copies queued before the first decode window. Served (abl, seeds 11 / 22): dec32k s22 first 25 windows
+  40.4 → 29.6 ms (s11 unchanged); dec32k ms/token 11.90 → 11.61, 12.24 → 11.49; pf8k −2-3 % (the copies). Expert
+  residency only (CPU vs GPU rounding of the same experts, as any cache decision).
+- Head-to-head after both (depth.sh, seeds 11 / 22, ms/token ours vs Strata): dec8k 12.28 vs 12.19, 10.89 vs 11.19;
+  dec32k 13.68 vs 11.35, 11.69 vs 10.83 (VENE noise this hour: Strata's own dec8k 10.6 → 12.2 between runs).
+- **Verdict:** both ADOPTED (default).
+
+## L-189 · KV growth headroom; 32k decode traced on both engines; three re-tests (all neutral)
+- The indexer-key buffers grew by doubling from `need`: a 32,574-token prompt sized them to 32,768, so its decode
+  grew them again ~200 tokens in — every verify / draft graph re-captured and the elastic expert slots shrunk for the
+  rest of the request (graph trace: the graph set switches at window 82; T4 29.1 → 30.4 ms after). Growth now adds
+  BESPOKE_KV_HEADROOM positions (default 8,192; a few MB): one growth per request (16,384 → 40,760). Served dec32k s22
+  27.0 → 26.4 ms / round (s11's headroom-0 arm was disturbed).
+- Gate-style head-to-head (depth.sh, interleaved, seeds 11 / 22 × 2, ms/token ours vs Strata): dec8k 12.74 / 11.03 /
+  10.91 / 10.93 vs 12.16 / 11.00 / 11.22 / 11.20 (mean 11.40 vs 11.40: parity); dec32k 13.27 / 11.67 / 11.39 / 11.44
+  vs 11.88 / 10.94 / 10.16 / 10.57 (+9.6 %); pf32k 2,289-2,354 vs 2,706-2,748 tok/s (−15 %). Our runs are now
+  deterministic across reps (same rounds); Strata's are not.
+- tools/parity/graphround.py (graph-mode traces: per graph exec, GPU busy / idle, gaps) and graphkern.py (node-mode:
+  per-kernel time inside graph launches of a span range). 32k, per draft GPU: ours ~1.1 ms vs Strata 0.73 (MTP experts
+  staged ~190 µs, EXL3 projections ~280 vs ~140 µs, attention ~215 vs ~177); T4 verify kernels (union) 28.9 vs 27.6 ms,
+  expert staging 9.1 vs 5.7 ms per window (we stage more misses over PCIe: 2 CPU per layer, the rest PCIe).
+- Re-tests, served seeds 11 / 22: MTP experts pinned (L-066) — neutral / worse again; Strata's drafter
+  (BESPOKE_GGUF_MTP + _EXPERTS, L-179) — dec8k −3 %, dec32k flat (noise); Strata's MoE split (BESPOKE_MOE_PIPE=strata,
+  PCIe 0.35 and 0.25) — neutral / worse. None adopted.
+- **Verdict:** headroom ADOPTED; the rest stays as it was.
+
+## L-190 · Prefill: the first pass's n-gram gather; I/O depth 256; a larger fit reserve
+- Node trace of pf32k (13.5 s): GPU idle 1.49 s, of it one 925 ms stall at the PLE layer (layer 2) of the first 16k
+  pass waiting for its n-gram rows (later passes' rows are read while the previous pass computes: ~45 ms waits).
+  BESPOKE_PF_TIME split: 106k distinct rows, 81k cold (not in the hot set): fetch + decode 702 ms, hot / convert 71.
+- I/O depth for the direct reader, first-pass wait at pf32k: 64 → 818 ms, 128 → 568, 256 → 493 (reads 0.43 → 1.2 ms
+  each, the drive's queue). Default now 256 (decode reads are prefetched; served decode unchanged at 256, L-187).
+- A short first pass (BESPOKE_PF_FIRST, B6) — byte-identical, but fresh pf32k 14.0 → 14.7 s at 4,096 (the extra pass
+  costs more than the stall it hides): off by default.
+- OOMs at the 16k pass's input buffer (166 MB, prefill.rs dense path) now and then: the pass fit assumed 600 MB +
+  80 KB per token against ~1.9 GB free, with the desktop's own VRAM use on VENE varying. Reserve now 800 MB
+  (BESPOKE_PF_FIT_RESERVE_MIB): when short, ~100 more cache slots are borrowed (refilled after the prompt, L-188).
+
+## L-191 · The hot set in the pages' coding; pk12 retired
+- `ngram-pg-hot.bin` (crates/model/src/ngram_pages.rs `PgHot`, `ngram_pages --hot`): the same 2,140,000 ranked rows as
+  pk12's `ngram-hot.bin`, each as 160 sign / mantissa bytes + its own Huffman exponent codes (raw bf16 for a row with an
+  uncoded exponent: 2 rows); 455 MiB in memory vs 499 (pk12), every row checked against the pages. The `Pages` source
+  serves hot rows from it; no pk12 file is read any more (BESPOKE_NG_HOT_MIB as before; with the direct reader the cache
+  gets 20 MiB of the 45 left).
+- Gates: pfab byte-identical (pk12 + its hot set vs pages + the new one), dbench 384/384 identical; after deleting the
+  pk12 files: `--verify` 204,192 rows 0 differ, dbench 384/384.
+- Deleted (owner, 2026-11-18): ngram-pk12.bin / -exc.bin / ngram-hot.bin, the Q8_0 table, barbara's duplicate bf16 table
+  (chonker's copy checked equal first), the EXL3 5.05 bpw quant, and experiment outputs (HANDOFF §data).
+
+## L-192 · SD0 re-baseline (Strata on its bf16 PLE table, direct reads); SD1 split neutral; SD2a neutral; SD2b adopted
+- SD0: Strata's wrapper now reads `ple-bf16.gguf` from /mnt/barbara with `--ple-io direct` (its log: "PLE on, table
+  320001536 rows of …/strata-ple/ple-bf16.gguf"; direct-read probe 25,984 rows/s). Gate h2h (depth.sh, seeds 11 / 22 × 2,
+  means, ours vs Strata): pf8k 2,292 vs 1,972 tok/s (+16 %), pf32k 2,432 vs 2,658 (−8.5 %), dec8k 10.98 vs 10.47 ms/token
+  (+4.8 %), dec32k 11.37 vs 10.61 (+7.2 %). Strata's prefill had been reading a page-cache-resident 4-bit table.
+- SD1: Strata's CPU / PCIe split selectable per in-run arm (BESPOKE_PCIE_FRAC_B=0.35 / `ours`; pipe captured per arm).
+  In-run window medians, Strata's split vs ours: s11 T4 −4.3 / −2.2 / −5.4 %, s22 −2.5 / +1.6 / +3.7 %; T1-T3 ±4 %:
+  neutral → ours stays. The CPU gather already copies only the CPU rows, wait fused (= Strata). Striding phase-1
+  launch (Strata's kPcieGroupRows, BESPOKE_PCIE_GROUP_ROWS=4) built but broke spec = plain on dbench (31/384; full grid
+  384/384) — default 0, cause open.
+- SD2a: draft top-32 published to mapped memory + spin-wait (BESPOKE_DRAFT_SPIN=1): served, same text both arms: draft
+  −0.16 ms, accept +0.27 ms, ms / round equal — the round is GPU-bound. Default off.
+- SD2b: propose the last computed draft on the sampled path (residual sampling unchanged: exact). In-run A/B per request,
+  ms/token arm1 vs arm0: −1.8, −7.5, −5.3, −0.6, −2.5, −1.0 % (mean −3.1 %); tokens / window ~2.2 → ~2.5. ADOPTED
+  (BESPOKE_SPEC_PLAST=0: off). L-167's Strata-rule test had used argmax drafts with point-mass q (also faithful); the
+  rule pays off with our top-32 drafts.
+- SD8: qsa_score_g selectable per arm (BESPOKE_AB_FEATURE=qsag) for its gate.
+
+## L-193 · Gate after SD2b; SD2c / SD8 neutral; SD3 prefill decomposition (bf16 PLE on both engines)
+- Gate h2h (depth.sh, seeds 11 / 22 × 2, means, ours vs Strata): dec8k 11.08 vs 10.52 ms/token (+5.4 %), dec32k 10.67 vs
+  10.46 (+2.0 %; was +7.2 % at SD0), pf8k 2,292 vs 1,958 tok/s (+17 %), pf32k 2,412 vs 2,648 (−8.9 %). Seed 11 at or
+  ahead of Strata at both depths; seed 22 dec8k behind (Strata 2.26-2.42 tokens / round on its text).
+- SD2c (Strata's drafter: q8_0 projections + Q2_0 experts, served): ms / round 26.2 / 27.2 / 27.5 / 28.6 vs 26.9 / 27.1 /
+  27.1 / 28.0, draft −0.1 ms — neutral, opt-in. SD8 (qsa_score_g in-run): T4 medians −1.4 % mean, ±5 % noise — opt-in.
+- pf32k node traces, both engines (Strata on its bf16 table, direct): Strata 13.18 s (kernels 10.49, idle 2.69 — its
+  n-gram reads now come from the drive), ours 14.0 s (kernels 11.71, idle 2.29). Kernel gap +1.22 s: dense +0.58
+  (GEMMs themselves 2.35 vs 2.25 s at ~3.0 G MAC / token — the rest is conversions f32→f16 176 ms, f32→bf16 110,
+  gg_perm 74, w5_to_f16 95), HC +0.46 (hc_norm16 637 + hc_upmix2r 644 + dense_gemm3h 620 vs gr_write_norm_rs 681 +
+  gr_mix_r 375 + bf16 GEMMs ~360), GDN +0.10 (gdn_norm_rows), router +0.1; experts, attention at parity; our MoE
+  gather + combine 0.24 s cheaper than Strata's copy16_group + moe_combine4.
+- The mixer half runs in 1,024-row micro-batches (BESPOKE_UBATCH): GDN in_proj_ab as 8-block hg7bf launches (274 ms),
+  out_proj as 80-block hg7 (413 ms). BESPOKE_UBATCH=2048: fresh pf8k / pf32k 2,043 / 2,348 vs 2,184 / 2,415 tok/s
+  (slower), 4096: out of memory. bf16 → split-K for N < 128 (BESPOKE_PF_BF_HG_MIN_N=128): pf32k 14.15 / 14.26 vs 13.91
+  / 14.02 s — slower; default off. BESPOKE_PF_BF_HG=0 (all bf16 split-K): mixed, KL 0.1543.
+- Next (SD3a / SD6): the conversions (producers writing f16 / bf16, as Strata's gr_mix_r does) and the HC projections.
+
+## L-194 · SD4: the VRAM KV pages hold the q8 records (default); SD3a producer-written f16 / bf16 copies; SD2d neutral
+- SD4 (Strata's int8 KV window): a streamed layer's page pool stores the cells' q8 records (528 B per cell instead of
+  1,024 B of fp16 x'); attn_partial_gqa3(_r) rebuild x' = fp16(code · scale) on load (kvr8 / kvr1, exactly kvq_deq), so
+  outputs are bit-identical; attn_prep writes the record into the slot; the miss copy is a raw 16-byte copy (kv_copy_q8
+  under g_kvv8); prefill publishes records (kv_publish_rec: the pass's record buffers, earlier cells of a partial first
+  block from the host copy). VRAM 832 → ~430 MiB: expert cache 7,770 → 7,955 slots. BESPOKE_KV_VRAM_Q8=0: fp16 pages.
+- Gates: dbench (16k prompt, 8,192 resident cells: misses, copies and publishes exercised) 384/384, same rounds and
+  accepts both arms. Served (abl, seeds 11 / 22, ms/token): 11.42 / 10.86 / 10.63 / 10.92 → 9.98 / 11.11 / 10.75 / 10.40
+  (mean −3.6 %); windows at equal T 1-2.5 ms shorter. ADOPTED.
+- SD3a: hc_upmix2r writes the micro-batch's f16 / bf16 copies of `mixed` (rounding as gg_f32_to_f16 / _bf16); hg4_rows_t
+  takes them instead of converting (pf_x16 cache, valid inside one micro-batch). pf32k node trace: conversions
+  f32→bf16 110 → 61 ms, f32→f16 176 → 146 ms, hc_upmix2r +21 ms; pfab byte-identical. On (BESPOKE_PF_X16=0: off).
+- Micro-batch size re-measured on the gate harness: BESPOKE_UBATCH=2048 pf32k +2 % but pf8k −6..9 % (the larger
+  temporaries shrink the pass's pool / borrow more cache slots) — stays 1,024; HC chunking apart from the mixer is the
+  way to get the larger-M GEMMs.
+- SD2d (Strata's drafter + pinned MTP experts): draft −0.6..0.9 ms / window, verify +~same (512 uniform 2.08 MiB slots
+  = 1,062 MiB of cache): neutral.
+
+## L-195 · Prefill: warp-per-token router; GDN norm writes the out projection's permuted f16 input
+- route_rows_w (Strata's route_kernel layout: one warp per token, the 512 logits in registers, 10 warp argmax rounds)
+  with route_rows' exact arithmetic (max, expf, the per-32-element xor-tree sums added in block order, p = e / z, ties
+  to the lower index, weights / their serial sum): pfab byte-identical; pf32k 105 → 10 ms. BESPOKE_PF_ROUTE_W=0: old.
+- gdn_norm_rows writes the out projection's input as gg_perm + gg_f32_to_f16 would (column c at inv[c], f16; the
+  inverse permutation kept with the tensor), registered in the micro-batch cache as kind 2; gg_rows_gemm then skips
+  both on its hg path: pfab byte-identical; pf32k gg_perm 74 → 0 ms, gg_f32_to_f16 146 → 88, gdn_norm_rows +18.
+- pf32k node trace (seed 11): 14,196 → 13,521 ms, kernel sum 11,699 → 11,313 ms.
+
+## L-196 · Gate after SD4; SD6 HC: upmix occupancy (adopted), staged HC GEMM and fused inject (rejected)
+- Gate h2h (depth.sh, seeds 11 / 22 × 2, means, ours vs Strata, both on bf16 PLE direct): dec8k 10.83 vs 11.00 ms/token
+  (−1.6 %: ahead), dec32k 11.05 vs 10.83 (+2.0 %), pf8k 2,289 vs 2,081 tok/s (+10 %), pf32k 2,416 vs 2,573 (−6.1 %).
+- ncu (code_4097 prefill, 1,024-row micro-batches): hc_upmix2r 203 µs at 16.7 % occupancy (128 regs, 67.6 KB shared:
+  1 block / SM), 63 % DRAM; dense_gemm3h down 137 µs (53 % SM), inject 50 µs (re-reads the 21 MB f16 rows);
+  hc_norm16_rows 155 µs. Per token-half ours ~400 ns of HC GEMMs + mix vs Strata ≤ 230 (cuBLAS bf16 at M = 8,192 +
+  gr_mix_r).
+- hc_upmix2r's epilogue in four 32-row slices ([HC][32][33] floats instead of [HC][128][33]; same values and order):
+  40,960 B shared, two blocks / SM; pfab KL 0.153252 (= before); pf32k 656 → 546 ms. ADOPTED.
+- dense_gemm4h (both tiles staged by cp.async, double-buffered; bit-identical): 617 → 738 ms — the weight fragments
+  read from L2 directly were cheaper; deleted.
+- Inject dot products fused into hc_norm16_rows (4 partials per (row, stream) + an ordered reduce): KL 0.1533 → 0.1470
+  (the bf16 weights read as stored), but hc_norm16_rows 632 → 1,293 ms (each block re-reads its weight slice: ~84 MB
+  from L2 per call) — net loss; deleted.
+
+## L-197 · HC GEMM pipelined (small); the first-pass n-gram reads are drive-bound
+- dense_gemm3hp: dense_gemm3h for f16 weights with the next k step's weight fragments prefetched into registers and the
+  x tile double-buffered by cp.async; B fragments by ldmatrix.x4 (same values): pfab byte-identical; pf32k 617 → 587 /
+  604 ms (within noise of a few %). The HC down / inject GEMMs are bound by the weight reads repeated per 64-token
+  tile and the split-K structure, not by load latency. On (BESPOKE_PF_DENSE3HP=0: off).
+- First pass's n-gram wait at pf32k vs I/O depth: 256 → 471 ms (reads 1.2 ms), 512 → 715 ms (2.8 ms), 1024 → 548 ms
+  (4.5 ms): the drive is saturated (~210k reads/s); 256 stays. Strata pays the same reads since SD0 (its traced pf32k
+  idle 2.69 s vs ours 2.29 s).
+
+## L-198 · Gate incl. greedy; HC chunking + hg7 down / inject (rejected); greedy propose-last (opt-in)
+- Gate (depth.sh, one rep): sampled s11 / s22 dec8k 10.38 / 10.78 vs Strata 10.74 / 9.94 ms/token, dec32k 10.78 / 10.65
+  vs 10.15 / 10.48; pf8k 2,303 vs 1,977, pf32k 2,466 vs 2,625 tok/s. Greedy (s11): served A/B below has ours dec8k
+  10.04-10.08 / dec32k 10.54-10.72 vs Strata 10.84 / 11.22 (the gate's single greedy run, 11.44 / 11.44, was an outlier).
+- pf32k idle (trace): the first pass's n-gram wait ~0.47 s untraced (Strata pays the same); the per-layer routing round
+  trip ~115 ms; BESPOKE_PF_SHARED_EARLY=1 (GPU work during it): neutral.
+- HC in 4,096-row chunks (mixer core and PLE in 1,024-row micro-batches inside), down + inject as one hg7 GEMM: KL
+  0.1533 → 0.1528, but pf32k 13.49 / 13.77 → 13.68 / 13.86 s served; trace: hg7's HC share 870 ms vs 650 (dense_gemm3hp
+  + reduce) — N = 320 / 4 waste most of the 256-wide tiles. Reverted.
+- Propose-last on the greedy path (identical text both arms, ×2): dec8k 10.04 / 10.08 → 10.39 / 10.43, dec32k 10.72 /
+  10.54 → 10.34 / 10.38 — neutral; opt-in BESPOKE_SPEC_PLAST_GREEDY=1.
+
+## L-199 · pf32k gap re-attributed; HC GEMM 128-token tiles, GDN norm fused into the scan, per-layer f16 weight copies
+- Traces (pf32k s11, node): window 13,566 vs Strata 13,307 ms; kernels 11,326 vs 10,484, idle 2,241 vs 2,823. Per
+  1,024 tokens: HC ours 600 µs (norm16 209, down 164, inject 34, reduces 15, upmix 178) vs Strata 554 (write_norm 224,
+  cuBLAS down 80 + inject 29, silu 3, up GEMM 111, gr_mix_r 120); GDN ours 701 (conv 110, prep 113, scan 368, norm 110)
+  vs ~578 (Strata fuses the gated norm into gdn_tc_scan); w5_to_f16 re-converted the HC weights every micro-batch
+  (~63 µs a layer and micro-batch, 95 ms).
+- dense_gemm3hp2: 128-token tiles, 8 warps (same split-K chunks and MMA order per element): pfab byte-identical; HC
+  GEMM 134.7 → 129.0 ms (two 4k prompts, nsys). Default (BESPOKE_PF_DENSE_M128=0: off).
+- dense_gemm3hp(2)_inj: the 4-row inject GEMM on the down GEMM's x tiles (n-block 0, one extra m16 tile; inject split
+  follows the down's): −6.7 ms more, KL 0.1533 → 0.1561 — opt-in BESPOKE_PF_HC_INJ=1.
+- SD7 gdnc_scan NORM: first as a per-warp token loop over o staged in shared memory (gdn_norm_rows' order, identical):
+  scan + norm 122 → 126.5 ms (the 48-block scan is latency-bound) — dropped. Strata's form: each thread squares its own
+  outputs, per-warp sums of squares through shared memory (one barrier), the f16 out-projection input written directly
+  (no f32 o / out), the chunk's z loaded at the chunk start: KL 0.1533 → 0.1485; scan + norm 124 → 105.4 ms. Default
+  (BESPOKE_PF_GDN_NORMF=0: off).
+- w16: prefill's f16 copies of packed / HC weights kept for the layer's micro-batches (cleared with pf_wcache, budget
+  BESPOKE_PF_W16_MIB 96): pfab byte-identical; w5_to_f16 24 → 0 ms per 8k of prompt.
+
+## L-200 · Warm-up OOM (fixed); prefill: int8 codes by byte permute, GDN a / b in one launch, 128-wide hg7 tiles below 1,024 blocks
+- g8 gate (after L-199): our decode looked +11 % at dec8k — the startup warm-up had failed: "[warmup] failed (serving
+  anyway): device alloc ... out of memory" (prefill.rs PLE conv), the w16 copies (96 MB budget) not in the pass's pool
+  reserve; the first jobs then ran cold. Budget 28 MB (a layer's two HCs, 26.4 MB) and counted in the reserve
+  (pf_w16_budget): warm-up completes again. g8's decode numbers are void; its pf32k: 2,553 / 2,496 / 2,486 / 2,456
+  vs Strata 2,657 / 2,633 / 2,597 / 2,604 tok/s.
+- attn_q8b: the int8 K / V codes to f16 pairs by __byte_perm(c ^ 0x80, 0x64) − 1152 (exact) instead of two I2F + pack:
+  pfab byte-identical; pf32k attn_q8 1,007 → 956 ms. Default (BESPOKE_PF_ATTN_Q8B=0: old).
+- GDN in_proj_b / _a (bf16, 48 columns each): two segments of one hg7bf launch on the 128-wide tiles (narrow: every
+  segment <= 128 columns): byte-identical; two 4k prompts hg7bf 115.5 → 57.5 ms (pf32k 275 → ~100 ms).
+  BESPOKE_PF_GDN_AB1=0 / BESPOKE_PF_HG_NARROW=0: off.
+- hg7 fill: launches of fewer than 1,024 256-wide blocks run the 128-wide tiles (out_proj N = 2,560 over 1,024 rows: 80
+  → 160 blocks, two an SM): byte-identical; two 4k prompts hg7 733 → 630 (< 164) → 614 (< 330) → 602 ms (< 700 = all);
+  default 1,024 (BESPOKE_PF_HG_FILL=N, 0 off). pf32k trace: hg7 2,370 → 1,992 ms; kernels 11,326 (L-199 start) →
+  10,940 ms vs Strata 10,484. This run's window 14.2 s: the n-gram reads were slow (fetch wait 2.26 s vs 1.44-1.58,
+  mean read 1.88 ms vs 1.42) — the drive, not the change.
+
+## L-201 · Gate g9 (warm-up working); HC GEMM split-K 4
+- g9 h2h (depth.sh, interleaved, ×2; ours vs Strata): pf8k 2,330 / 2,366 / 2,373 / 2,367 vs 1,859 / 1,874 / 1,863 /
+  1,887 tok/s (+26 %); pf32k 2,526 / 2,575 / 2,565 / 2,566 vs 2,651 / 2,647 / 2,636 / 2,641 (−3.3 %); sampled dec8k
+  11.46 / 10.44 / 11.23 / 10.47 vs 10.77 / 10.14 / 10.64 / 9.95 ms/token (+5.0 %); sampled dec32k 10.55 / 10.84 / 10.76 /
+  10.44 vs 10.56 / 10.13 / 10.28 / 10.33 (+3.1 %); greedy dec8k 10.11 / 10.12 vs 9.32 / 9.21 (+9 %), dec32k 10.37 / 10.68
+  vs 9.75 / 9.66 (+8 %). Per round ours ~25-27 ms (2.4-2.65 tokens) vs Strata ~22-24 (2.1-2.56).
+- HC GEMM split-K by the block target (two 4k prompts, dense_gemm3hp2 + dense_reduce): 492 (ksplit 6) 140.2 ms, 328 (4)
+  116.4, 246 (3) 128.7, 164 (2) 153.6+, 656 (8) 125.8, 984 (12) 135.2. The HC projections now default to 328
+  (dense_rows_h / _h_inj; BESPOKE_PF_DENSE_TARGET overrides): KL 0.1485 → 0.1516 (a re-ordered f32 sum; the
+  re-orderings of this session spread 0.1485-0.1561), kernels 2,947.7 → 2,906.6 ms.
+
+## L-202 · Decode: per-window cost at parity; the draft cut re-tested (neutral)
+- Fixed widths, greedy 8k, served (BESPOKE_SPEC_T_CYCLE): ours T1 / T2 / T3 / T4 16.2 / 20.5 / 25.1 / 29.7 ms per window
+  (1.00 / 1.81 / 2.47 / 2.71 tokens). Strata's server ignores STRATA_SPEC_T_CYCLE (CLI only; its CLI runs start cold, not
+  comparable); its natural served windows: avg T 2.8, 23.9 ms, 2.52 tokens — at the same width ours ~24.2. The L-180
+  per-width verify gap (+5-13 %) is gone; what is left is tokens per window, i.e. the text (L-179: the two drafters
+  accept the same on identical text) and how far each drafts.
+- Draft cut (abl, seeds 11 / 22 × 2, ms/token): pmin 0.7 / 0.8 / 0.6 dec8k 10.24 / 10.32 / 10.62, dec32k 10.74 / 10.81
+  / 10.48. Depth-dependent BESPOKE_SPEC_PMIN_DEEP=0.6 from 16,384 tokens (new, opt-in): dec32k 10.74 → 10.76 (×4):
+  neutral — the 0.6 gain at 32k was noise. 0.7 stays.
+
+## L-203 · Paired bf16 linears over the same rows (router + shared-expert gate, PLE key + value)
+- pf32k trace (tr4, window 13,256 ms): gg_f32_to_bf16 54 ms came from the MoE: per 4,096-row chunk the router
+  (mlp.gate, bf16, N 512) and the shared expert's gate (bf16, N 1) each converted x. bf_pair_rows (generalized from
+  the GDN a / b pair): two segments of one hg7bf launch, one conversion; the gate is handed to shared_rows (pf_gl). PLE
+  key / value the same way. pfab byte-identical; two 4k prompts: gg_f32_to_bf16 15.0 → 7.5 ms, hg7bf 53.9 → 46.8,
+  kernels 2,929 → 2,887 ms. BESPOKE_PF_GDN_AB1=0: separate calls.
+
+## L-204 · Gate g10 (after L-201..L-203)
+- h2h (depth.sh, interleaved, ×2; ours vs Strata, means): pf8k 2,311 vs 2,040 tok/s (+13 %); pf32k 2,490 vs 2,581
+  (−3.5 %; both engines ~3 % below g9 — run conditions); sampled dec8k 11.11 vs 10.50 ms/token (+5.8 %), dec32k 11.09
+  vs 10.62 (+4.4 %); greedy dec8k 10.08 vs 9.50 (+6 %), dec32k 11.38 vs 10.09 (+13 %: the 32k greedy text changed
+  with L-201's sum order, 2.30 tokens / round vs 2.46 in g9).
+- Not at parity: decode +4-6 % sampled (tokens per window at equal width cost the same, L-202), pf32k −3.5 %.
+- ncu (code_4097): HC down GEMM L2-bound (L2 73.5 %, occupancy 33 %; x re-read by the 5 n-tiles); a 4-warp × 128-token
+  variant (identical) 108.9 → 110.5 ms: no gain, dropped. gdnc_prep_tc 101 µs, 22 % achieved occupancy (shared memory
+  2 blocks / SM; 3 of 8 warps in the triangular solve).
+
+## L-205 · HC down + inject: CUTLASS's sm80 GEMM ported (split-K hg7), inject in the tile padding, one reduce — faster than Strata's cuBLAS
+- Strata's HC down GEMM (trace demangledName): cutlass::Kernel2<cutlass_80_tensorop_s16816gemm_bf16_128x256_32x3_tn_align8>,
+  256 threads, 220 registers, 72 KB shared, grid (64 token tiles x 2 output tiles, 1, split-K 5) over 8,192 rows,
+  serial split-K (no reduce kernel). CUTLASS source (github NVIDIA/cutlass cd9d8a7, /mnt/barbara/bespoke/ref/cutlass):
+  generator.py TileDescription([128, 256, 32], 3, [2, 4, 1]) = 64 x 64 warp tiles; gemm/kernel/gemm.h: gemm_k_size =
+  ceil(ceil(K / 32) / splits) * 32, split k waits on a per-tile semaphore (semaphore.h: ld.acquire.gpu spin, release
+  st.release.gpu) and writes acc + D. Our hg7 is the same tile family (L-164); it lacked split-K.
+- hg7_body gained split-K (blockIdx.y; CUTLASS's partition; partials + dense_reduce = the serial order, f32 addition
+  commutes). Two 4k prompts, down GEMM (old: dense_gemm3hp2 ~83 ms + reduce ~5): 128x256x3 split 5 92.2 + 8.1;
+  128x256x3 split 8 / 10 119 + 13.5 / 17.3; 128x128x3 split 4 84.0 + 7.1, split 5 68.8 + 8.6, split 6 61.1 + 10.1,
+  split 8 74.6 + 13.7 (2 waves). At our 1,024-row micro-batch CUTLASS's 128x256 tile has too few blocks; 128x128x3 at
+  split 6 (144 blocks, 2 / SM, one wave) wins. CUTLASS's serial split-K epilogue ported and measured: identical, but
+  112.9 ms (split 6) — spinning blocks hold their SMs; deleted. Also measured and deleted: a whole-N (320) staged kernel
+  (hc_down_w, 2 / 3 stages, 64 / 128-token tiles: 82-143 ms) and a 4-warp x 128-token dense_gemm3hp (no gain).
+- Beyond Strata's: N = 320 runs as three 128-wide tiles, so the inject's 4 rows ride in the third tile's padding
+  (concatenated f16 weight [324][10240], kept per layer in pf_w16): the inject GEMM (DRAM-bound re-read of the f16
+  rows, ~26 ms per 8k) is gone; hc_reduce_dn sums the splits and applies silu_div's silu(x / hc) to the down columns
+  (one pass instead of reduce + silu_div). hc_g7_rows, default (BESPOKE_PF_HC_G7=0: old path; _G7_KS split, 6).
+- Two 4k prompts: HC down + inject + reduce + silu ~118 → 72.4 ms; kernels 2,895 → 2,844 ms. Per 1,024 rows ~94 µs vs
+  Strata's cuBLAS down 80 + inject 29 µs. KL 0.1516 → 0.1537 (the inject's split now follows the down's; this session's
+  re-orderings spread 0.1485-0.1561).
+- Beyond parity, HC chain per 1,024-row micro-batch (ncu, code_4097): hc_norm16_rows 155 µs (DRAM floor ~135: hs read +
+  write 84 MB, out, xn 21 MB), gg_hg7s_128_3 94 µs (SM 61 %, L2 60 %, occupancy 14 %), hc_reduce_dn 14 µs (DRAM 73 %),
+  hc_upmix2r 164 µs (DRAM 71 %, 650 GB/s). Strata's chain ~554 µs vs ours ~427. Rejected on bytes: the GEMM reading hs
+  in f32 instead of xn (saves the 21 MB write, doubles the read: ±0); the reduce in upmix's prologue (+8 MB into a
+  DRAM-bound kernel); f16 hs (the residual stays f32, as Strata's); f16 accumulation (same MMA rate on this card,
+  unlocked). Stages 2 / 4 instead of 3: 69.6 / 71.4 vs 63.4 ms (3 stays). Left: the norm toward its floor (~60 ms per
+  pf32k).
+
+## L-206 · HC1: hc_upmix2rt — w_up read once, conflict-free A stores, batched epilogue loads (−9 %, identical)
+- ncu (code_4097, one call, L-205 build): hc_upmix2r dram read 85.4 MB vs ~50 needed (8 × 6.6 MB of w_up: the column
+  block was blockIdx.x, so every token tile re-streamed w_up past L2 next to 42 MB of hs). Plan docs/plans/hc/hc1.
+- Token tiles fastest (grid (ceil(T / 128), h / 32)): dram read 85.4 → 54.1 MB, time unchanged (124.4 → 122.1 ms per
+  two 4k prompts) — the kernel was not DRAM-bound (the 71 % DRAM was the wasted bytes). ncu then: 4.1-way shared-store
+  bank conflicts (66 % of store wavefronts; store_x's two 4-byte half2 stores across 4 rows at a 20-word stride);
+  one 8-byte store and rows {b, b+1, b+4, b+5} per warp (disjoint banks per half-warp): conflicts 1.43 M → 1.04 M (the
+  rest is the epilogue's sU), time unchanged. A runtime order flag cost registers (2 → fewer blocks / SM: 124 → 164 ms
+  for both orders); the order is now a template (hc_upmix2r / hc_upmix2rt).
+- Stalls (ncu): long scoreboard (global loads) > MIO throttle > barrier; 0.47 eligible of 3.8 active warps per
+  scheduler. The epilogue loaded each element's 4 stream values and used them at once (a `continue` blocked unrolling);
+  now the slice's 16 loads per thread are issued first: 124.8 → 113.1 ms (−9.4 %). pfab byte-identical.
+- Default hc_upmix2rt (BESPOKE_PF_UPMIX_RASTER=0: hc_upmix2r).
+
+## L-207 · HC2: hc_norm16_v — FlashInfer's fused add-RMSNorm design (−27 %, KL-gated)
+- Plan docs/plans/hc/hc2; reference flashinfer include/flashinfer/norm.cuh FusedAddRMSNormKernel (vec loads, d / vec
+  threads, warp xor + one-warp cross-warp reduce, no second global read). hc_norm16_v: h / 4 = 640 threads per (row,
+  stream), one float4 of the row in registers (loaded __ldcs, the inject added and hs stored as float4), the sum of
+  squares by warp trees and one warp over the 20 warp sums, the f16 row written from registers (8-byte stores). Same
+  per-element expressions as hc_norm16_rows.
+- Two 4k prompts: hc_norm16 148.4 → 108.5 ms; kernels 2,817 → 2,787 ms. KL 0.153744 → 0.154095 (the sum order; within
+  the session's spread). Default (BESPOKE_PF_HCNORM_V=0: hc_norm16_rows).
+- HC3 step 1 (range check, BESPOKE_PF_HS_RANGE=1, debug): max |hs| after the inject over the 4 KL cases 22.9 (layer
+  47), 0.2-0.6 in layers 0-1 — f16 is safe from overflow; a power-of-two prescale per layer keeps early layers out of
+  f16's subnormals (plan hc3 updated).
+
+## L-208 · HC3 re-evaluated; stage A′ (norm applied in the GEMM's A load) measured and dropped
+- After HC2 the norm runs at its DRAM floor; stage B (no norm kernel) needs o · W'_s for 4 streams (as many FLOPs as the
+  down GEMM) and +52 MB in the upmix: net ≈ +30 µs per call by accounting — not built (plan hc3).
+- Stage A′ (bit-identical): hc_norm16_v without xn, hg7s with the A tile formed from the f32 residual (rs · (1 + w)
+  in registers, register-staged one step ahead). pfab byte-identical; two 4k prompts: norm 108.5 → 89.5 ms, HC GEMM
+  64.2 → 136.9 ms (each A element loaded and converted by all 3 n-tiles; the f32 tile loads stall the mainloop):
+  kernels 2,777 → 2,836 ms. Dropped; code removed. HC3 closed.
+
+## L-209 · Gate g11 (8k / 32k / 128k / 256k, after L-205..L-207); 256k prefill OOM in 2 of 6 runs
+- h2h, interleaved, means (ours vs Strata). Prefill tok/s, sampled runs: 8k 2,327 vs 2,012 (+16 %), 32k 2,529 vs 2,561
+  (−1.3 %), 128k 2,456 vs 2,437 (+0.8 %), 256k 2,164 vs 2,249 (−3.8 %; two runs, greedy 2,113 vs 2,194). Decode
+  ms/token, sampled: 8k 10.98 vs 10.96 (parity), 32k 11.43 vs 10.75 (+6 %), 128k 12.48 vs 11.34 (+10 %), 256k 12.62
+  vs 12.01 (+5 %); greedy: 8k 10.77 vs 9.34, 32k 10.72 vs 9.98, 128k 11.91 vs 11.42, 256k 12.50 vs 11.53 (texts
+  differ; our greedy text changed with L-201 / L-207).
+- Bug: pf256k failed twice (sampled rep 2, both seeds): "device alloc of 236,978,176 / 253,755,392 bytes at
+  prefill.rs:3306 (attn_rows): out of memory", after "[kv] attention KV grown 133,072 → 262,144 positions". The
+  greedy runs' 256k succeeded. C1's class (VRAM drifting at depth); now reproducible in a gate.
+- The reader's n-gram "fetch wait" (6.8 s at 256k) is gather-thread time, not GPU idle (plan ple-prefill-depth).
+
+## L-210 · 256k prefill out-of-memory fixed: one QSA score scratch per pass; allocation retry after a pool trim
+- Reproduced with BESPOKE_VRAM_LOG=1 (depth.sh 8k → 32k → 128k → 256k, 2 runs: 1 failure): every pass started with
+  1.5-2.0 GB free, but within the last pass used memory rose by 1.95 GB and the QSA block-score scratch (prefill.rs
+  attn_rows, 1,024 rows × depth / 4 floats, 243 MiB) found 45 MiB free. The scratch was allocated per attention
+  layer and micro-batch, each a little larger as depth grew; the stream-ordered pool kept the freed blocks (too small
+  to reuse) and mapped new memory (C1's "reservation grows with depth-sized temporaries").
+- Fix: (1) the scratch is allocated once per pass at the pass's deepest size, before the expert pool is sized from
+  free VRAM (so it is counted there instead of in the reserve), reused by every layer and micro-batch, dropped after
+  the prefill (BESPOKE_PF_QSA_SCRATCH=0: per call); (2) `tmp` retries a failed allocation once after draining the
+  stream and trimming the pool, logged under BESPOKE_VRAM_LOG (not while capturing a graph; BESPOKE_TMP_RETRY=0: off).
+- Verified: pfab byte-identical; 256k in 3 of 3 runs, 0 retries, minimum free VRAM at a pass end 1,133 / 1,197 /
+  1,165 MiB (was 45 MiB at the failure).
+- 256k pass log (BESPOKE_PF_TIME): the PLE rows are hidden (34 ms per pass after the first, 341 ms first); KV prefix
+  staging 51.5 GB over the prefill, hidden on the copy stream (2.2 ms waited); MoE ~2 s per 8k pass (expert streaming);
+  mixers 1.9 → 2.7 s per pass from 0 to 250k.
+
+## L-211 · Prefill at depth: 16k passes past 128k, records-only KV staging, both staging copies reserved
+- Plan docs/plans/ple-prefill-depth.md items 1 + 2.
+- Records-only staging: a pass that starts past the indexer budget (every micro-batch on the int8 sparse path) keeps
+  no f16 staging copy and skips the per-pass dequantization of the prefix (kv_stage_in / kv_prefetch; attn_prep_rows'
+  f16 writes null-guarded; an assert keeps such a pass off the dense path). pfab byte-identical with 1,024-token passes
+  forced (passes at 2,048 / 3,072 records-only). BESPOKE_KV_STAGE_F16=1: the old copy.
+- The pass reserve and the fit counted one staging copy; two are alive (the current layer's and the prefetched next
+  layer's). With records-only the smaller estimate exposed it: a 16k-pass 256k prefill ran out of memory in pass 13
+  (MoE buffer, prefill.rs:572). Now `kv_stage_copies()` (2 with the prefetch).
+- BESPOKE_PF_PASS_DEEP default 8,192 → 16,384. 256k, 3 runs: 16 passes, ≥ 891 MiB free at every pass end, no failure;
+  prefill 2,436 / 2,378 / 2,324 tok/s (mean 2,379) vs 8k passes 2,226 / 2,179 (+8 %); 128k 2,676 / 2,542 / 2,505.
+  vs Strata (g11): 256k 2,249, 128k 2,437 — ahead by ~6 % at both, not yet +10 %.
+- Why less than the estimated +20 %: the MoE time per token did not change (≈ 3.6 s per 16k tokens either way) — the
+  expert copies were already hidden behind compute; the estimate wrongly took the MoE's flat ~2 s per 8k pass for PCIe
+  streaming. The gain is the mixers' (half the KV prefix staging per token, no dequant, fewer pass starts). Lead: the
+  MoE's wall time per 8k tokens (~1.9 s) vs its expert kernels (~1.1 s in the pf32k trace) — ~40 % per-token overhead.
+- The startup warm-up's 2,600-token prefill needs one allocation retry (prefill.rs PLE path) and passes; before L-210
+  it failed there.
+
+## L-212 · Prefill MoE: gg_moe_hg8 — warp-specialized expert GEMM on hg7's mainloop (identical; pf32k +7 %)
+- Plan docs/plans/expert-gemm.md step 1. Baseline (ncu, gemm3): tensor pipe 41-44 % active, barrier-bound (half the
+  threads decode the next weight tile between the MMA phases), 2 blocks × 8 warps per SM.
+- gg_moe_hg8 (kernels/gguf.cu, after hg7): 256 threads, one block per SM, persistent grid over (item × 128-column
+  block) units. Warps 0-3 consume (hg7_128's 64 × 64 warp tiles, fragments double-buffered across the ring stages);
+  warps 4-7 produce into a 4-slot ring of {x, w} 128 × 32 f16 tiles (hg4_sw swizzle), named barriers full / empty per
+  slot (Strata's native_ws_kernel structure, sized for sm_86's 99 KB). Same f16 operands and k order per accumulator
+  as gemm3: byte-identical (pfab, 4 cases, at every step below).
+- What made it fast (each measured; ncu stall sampling and instruction counts per stage):
+  1. x copies two stages ahead (wait_group 2), 4 adjacent lanes per x row (a warp copy touches 8 rows, not 32).
+  2. Raw weight bytes staged into shared memory per block group by coalesced cp.async (a warp copies whole rows'
+     contiguous bytes; 8-byte chunks when aligned); per-thread byte loads from rows 360-820 B apart had made every
+     warp load touch 32 lines.
+  3. The producers were issue-bound (535 instructions a stage vs the consumers' 127): positions by counters (no
+     runtime division by nk), unit metadata (expert pointer, x row indices) in a shared ring two units ahead.
+  4. Codebook table decode: per scale the possible products half(s · code) once, as low / high byte planes; 4
+     values = byte permutes. IQ4_NL: 16 signed codes, two-level permute. IQ2_S ({8, 25, 43}, v >> 4) and IQ3_XXS
+     ({4..62}, v >> 3): positive products, the sign as an XOR of the f16 sign bit (rounding is symmetric). Replaces
+     32 I2F / FMUL / F2F per 32 weights.
+  Tried, no gain: deeper raw-register lookahead, magic-number int→float (the conversions were not the limit).
+- Clock-locked (ncu base clocks, sim/ncut.sh, same launches), gemm3 → hg8: IQ2_S gate/up 141.9 → 89.6 ms (−37 %),
+  IQ3_XXS gate/up 56.2 → 34.9 (−38 %), IQ4_NL down 74.6 → 52.1 (−30 %).
+- Served (sim/abl.sh hg8b, seeds 11 / 22): pf32k off 2,580 / 2,556, gate/up only 2,717 / 2,737, all 2,688 / 2,812
+  (mean +7.1 %); pf8k 2,343 / 2,257 → 2,360 / 2,516. Only from BESPOKE_PF_MOE_HG8_MIN tokens a pass (2,048): one block
+  per SM is under-filled by short passes (turn512 −5 % in hg8a).
+- Toggles: BESPOKE_PF_MOE_HG8=0 (gate / up → gemm3g), BESPOKE_PF_MOE_HG8_DN=0 (down → gemm3), BESPOKE_PF_MOE_HG8_MIN.
+  Formats: IQ2_S, IQ3_XXS, IQ4_XS (per-thread loads, no staging: 136-byte groups do not fit), IQ4_NL, Q2_0.
+- Still open: down per FLOP ~16 % behind gate/up (its producer's two-level IQ4_NL lookup); SwiGLU fusion (step 2).
+- L-212 follow-up (identical, pfab): raw prmt for the table lookups (no __byte_perm selector masking) and a byte-mask
+  blend for IQ4_NL's codebook half: down 52.1 → 51.0 ms, IQ2_S 89.6 → 87.7 (sim/ncut.sh, 150 launches). The next
+  unit's first fragments loaded across the unit boundary, float4 epilogue stores (quad xor shuffle): no measurable
+  change (kept: no cost). Tensor pipe busy per format (ncu, 8 launches each): IQ2_S 72.8 %, IQ3_XXS 71.0 %,
+  IQ4_NL 62.9 %, Q2_0 60.0 %, IQ4_XS 52.6 %. Down's gap: its epilogue (~8.5 %, 64 KB of f32 per 20-step tile, a no-store
+  build), mostly output write bandwidth.
+
+## L-213 · Prefill MoE: SwiGLU in hg8's gate/up epilogue (identical)
+- Plan docs/plans/expert-gemm.md step 2. In the gate/up hg8 launch the producers order a 128-column block as 64
+  features: producer warp pw takes the 32 gate (pw even) or up (pw odd) rows of features 64 nb + 32 (pw >> 1) .. + 31
+  (each warp's rows stay contiguous: the staged copies are unchanged), so a consumer warp's n-tiles j and j + 4 hold
+  gate and up of the same features. The epilogue writes h = g / (1 + e^-g) · u (gg_swiglu_gu_h's expression, same f32
+  values) as f16 straight into the down GEMM's input. Items under 64 rows (gemmhg) keep f32 gate/up and get
+  gg_swiglu_items over their rows only (a block per item, rows × columns without divisions: 3.6 → 1.8 ms / 74).
+- pfab byte-identical. Clock-locked (sim/ncut.sh, IQ2_S gate/up + SwiGLU, ~75 chunks): 49.1 → 45.8 ms (−6.7 %).
+  Served A/B (sim/abl.sh swg, before the items kernel fix): pf32k 2,936 / 2,651 vs 2,770 / 2,823 — within the run-to-run
+  noise. BESPOKE_PF_MOE_HG8_SWIGLU=0: f32 gate/up + gg_swiglu_gu_h.
+- The f32 gate/up buffer is still allocated for the whole chunk (only the small items' rows are written): step 3
+  compacts it.
+
+## L-214 · Prefill MoE: 32k-row chunks (fewer combine passes), compact gate/up buffer, chunk buffers at one size (identical)
+- Plan docs/plans/expert-gemm.md step 3. Each chunk's combine reads and rewrites every touched token's f32 output row;
+  a 16k pass had ~20 chunks of ≤ 8,192 rows per layer. Per-token additions stay in ascending expert order whatever the
+  chunking (out round-trips through f32 between chunks): pfab byte-identical at 8,192 / 16,384 / 32,768.
+- gpu-forward deep32k (nsys, kernels): MoE + combine 3,249 / 3,227 ms (8,192 rows) → 2,924 / 2,934 (16,384) → 2,742
+  (32,768); combine 517 → 449 → 362.
+- With the fused SwiGLU (L-213) the f32 gate/up buffer holds only the small items' rows, packed (their own compact
+  token list for gemmhg's gather). The pass's pool reserve counts the chunk buffers beyond 8,192 rows (the warm-up's
+  2,600-token pass failed without it). The down output and activation are allocated at one size per pass
+  (max(largest chunk, min(limit, t × top-k))): per-chunk sizes fragmented the stream-ordered pool (9 allocation retries
+  in a 128k + 256k run → 0).
+- Served VRAM-log runs (sim/vcheck.sh, 128k + 256k): 32,768 rows pf128k 3,111, pf256k 2,769, min free at pass end
+  791 MiB, 0 retries, warm-up ok; 16,384 rows 2,709 / 2,704. (Before L-212..L-214: ~2,570 / 2,379; Strata g11 2,437 /
+  2,249.) BESPOKE_PF_GROUP_ROWS (default 32,768; was 8,192).
+
+## L-215 · Gate g12 (after L-212..L-214): prefill +13..+33 % at every depth; decode behind (per-round cost)
+- sim/gate.sh g12 "sampled greedy" 2, POINTS 8k,32k,128k,256k, interleaved, means (Strata vs ours):
+  prefill 8k 2,005 vs 2,670 (+33 %), 32k 2,596 vs 2,976 (+15 %), 128k 2,529 vs 2,861 (+13 %), 256k 2,313 vs 2,678 (+16 %);
+  sampled decode ms/token 8k 10.56 vs 10.84 (+2.7 %), 32k 10.30 vs 10.96 (+6.4 %), 128k 10.93 vs 12.16 (+11.3 %), 256k
+  12.08 vs 12.60 (+4.3 %); greedy 9.18 / 10.08 / 10.72 / 11.57 vs 10.59 / 11.12 / 11.89 / 12.48.
+- Sampled tokens per round: ours 2.24-2.67, Strata 1.90-2.36 — we accept more per round; our rounds cost more (8k
+  ~26.5 vs ~22.2 ms, 128k ~28.8 vs ~21.4). The decode gap is per-round cost, not the draft policy. Next: nsys traces of
+  served decode rounds of both engines at 8k / 128k, per category (sim/catprof2.py).
+
+## L-216 · Decode: n-gram rows ready before the verify (hot rows decoded ahead, the last draft's rows prefetched)
+- dec8k nsys (sim/depth dtr-*, catprof2, ms per round, both engines traced the same way): Strata 27.4 / ours 34.8;
+  ours higher in staging 8.42 vs 4.44, ple_wait 2.46 (Strata's waits are in its cpu_wait 2.01; ours 1.32), dense 8.50 vs
+  7.51, experts 6.75 vs 6.08, route 0.85 vs 0.24, attn 1.54 vs 1.12, draft/head 0.25 vs 0.02; HC ours 2.95 vs 3.83.
+- ple_wait: the graph reaches the PLE layer (layer 2) while the host still assembles the verify rows' n-gram rows
+  (read after the launch, Strata's flag). draft_topk read each row's cold rows ahead except the last draft's, and every
+  hot-set row was decoded from its Huffman page after the launch. Now: NgramTable::prefetch also decodes the hot /
+  sparse rows on a background thread into the read-ahead cache (rows() takes them from there; same values;
+  BESPOKE_NGRAM_WARM_AHEAD=0: off), and Backend::draft_end prefetches the last draft's rows before the verify.
+- nsys dec8k: ple_wait 2.46 → 1.51, cpu_wait 1.32 → 0.80 ms per round; round 31.0 → 28.6 ms (traced). Served
+  (sim/abl.sh ngwarm, seeds 11 / 22): dec8k 11.51 / 9.89 → 9.70 / 10.31, dec32k 11.97 / 11.06 → 10.46 / 10.32 ms/token
+  (noisy). BESPOKE_HOST_TIME: n-gram rows after the launch ~0.4-0.55 ms per verify (the last row's cold reads).
+- Ops: depth.sh left an engine under nsys-launcher running after an nsys start failure (dec128k capture): it held
+  gpu.lock; stopped by PID. Check `fuser -v gpu.lock` after profiled runs.
+
+## L-217 · Decode: draft confidence cut 0.7 → 0.85 (in-run A/B at 8k-256k)
+- dec128k nsys (d128-*, catprof2, per round): Strata 25.2 ms, 1.31 drafts, accept 75 %; ours 30.9 ms, 1.97 drafts,
+  accept 65 %. Per verified row ours is not dearer (10.4 vs 10.9 ms; attention 1.09 vs 1.06, staging 1.56 vs 1.43, dense
+  2.72 vs 2.96; CPU wait 1.60 vs 0.77): we verify ~30 % more rows per round for fewer tokens per row (0.76 vs 0.86).
+- Served single runs cannot rank draft settings (same seed, different text: dec128k 13.54 vs 11.55 ms/token between
+  seeds of one arm). In-run A/B (BESPOKE_AB=4, arms alternating every 4 windows in one request; new BESPOKE_AB_PMIN =
+  arm 1's cut, feature gdraft = arm 1 argmax drafts; summary needs BESPOKE_DEC_TIMING=1; sim/dabl.sh + sim/abres.py),
+  arm 1 vs arm 0 (0.7), ms/token:
+  - 128k: 0.8 −7.9 / −0.7 %; 0.85 −6.9 / −7.7 %; 0.9 −2.3 / +2.5 %; 0.6 +2.0 / +8.5 %; argmax drafts +2.8 / −1.0 %;
+    Strata's rule +10.1 / −2.7 %.
+  - 8k / 32k: 0.8 +2.8, +0.6 / +0.2, −3.6 %; 0.85 −7.8, −5.1 / −4.6, +5.5 %.
+  - Confirmation (seeds 33 / 44, 8k / 32k / 128k / 256k): 0.85 −4.0, −2.1 / −5.3, −5.7 / +2.3, −4.6 / −5.7, −4.6 %.
+- Default BESPOKE_SPEC_PMIN 0.85 (exact: only the window length changes). L-202's served A/B of 0.7 / 0.8 measured text.
+
+## L-218 · Decode: Strata's MoE pipeline + miss split by default (in-run A/B −1..−2 %)
+- Misses per layer-window (BESPOKE_HOST_TIME now also prints PCIe-staged experts per verify; BESPOKE_CPU_STATS):
+  ours 8k CPU ~1.7 + PCIe ~1.2-1.8, 128k CPU ~1.7 + PCIe ~0.5-0.75; Strata (STRATA_DECODE_TIMING) 8k 2.14 + 0.64, 128k
+  1.40 + 0.34. Miss rates comparable; our cap of 2 sends ~45 % of misses over PCIe (Strata ~23 %): our staging per round
+  is ~2× Strata's.
+- In-run A/B (BESPOKE_AB=4, arm 1 BESPOKE_PCIE_FRAC_B = Strata's pipe with that split), per-row window time (window ms /
+  (1 + drafts), insensitive to acceptance noise) arm 1 vs arm 0: 0.35 −2.0 % (6 pairs) and −0.6 % (9 pairs, seeds 33 / 44
+  / 55; ms/token −2.4 %); 0.2 −0.5 %; 0.5 +2.3 %. L-172's served verdict (neutral / slower) predates the CPU tier fixes
+  of L-182 and was measured across runs.
+- Bundle (configs/shell-vene-gguf.toml): BESPOKE_MOE_PIPE=strata (BESPOKE_PCIE_FRAC default 0.35). Numerics: experts move
+  between the GPU and the CPU tier's arithmetic (KL-checked with the tier, L-138); sampling stays exact.
+
+## L-219 · Gate g13 (after L-216..L-218): prefill ≥ +12.9 % at every depth; decode regressed against g12
+- sim/gate.sh g13 "sampled greedy" 2, 8k / 32k / 128k / 256k, means (Strata vs ours): prefill 2,043 / 2,583 / 2,515 /
+  2,299 vs 2,669 / 2,957 / 2,839 / 2,630 tok/s (+30.7 / +14.5 / +12.9 / +14.4 %); sampled decode 10.94 / 10.62 / 12.07 /
+  12.16 vs 11.63 / 11.75 / 13.34 / 13.70 ms/token (−5.9 / −9.6 / −9.5 / −11.2 %); greedy 9.27 / 9.87 / 11.02 / 11.54 vs
+  10.71 / 10.94 / 12.34 / 13.16.
+- Against g12 our sampled decode is 7-10 % slower where Strata drifted +1..+10 %: one of L-216..L-218 costs in
+  production although the in-run A/Bs favoured them (the in-run arms are not the production path: e.g. BESPOKE_PCIE_FRAC_B
+  routes both arms through the A/B planner). Next: served A/B backing each out (sim/dabl.sh rgr).
+
+## L-220 · L-218 reverted: Strata's MoE pipeline costs in production (served −4.7 % / −12 % without it)
+- Served A/B backing each L-216..L-218 change out (sim/dabl.sh rgr, seeds 11 / 22 / 33, interleaved, means, ms/token):
+  current dec32k 11.23 / dec128k 12.85; without the Strata pipe 10.70 / 11.35 (32k better in 3 of 3 seeds); cut 0.7
+  11.42 / 12.77; n-gram warm-ahead off 11.23 / 12.52. The pipe is out of the bundle again; 0.85 and the warm-ahead stay.
+- Lesson: an in-run A/B of a path switch (BESPOKE_PCIE_FRAC_B) also changes arm 0 (the A/B planner path); check a
+  path change in production configs (served, several seeds) before adopting.
+
+## L-221 · Decode probes after L-220: 4 drafts, greedy cut 0.85, Strata's split on our pipeline — none adopted
+- Served A/B, production configs, seeds 11 / 22 / 33, means (ms/token):
+  - sampled, 4 drafts (BESPOKE_SPEC_K=4) vs 3: dec8k 10.37 vs 10.20, dec32k 10.87 vs 10.70, dec128k 12.11 vs 12.27.
+  - greedy, cut 0.85 vs 0.7 (main.rs draft()): 10.07 / 11.09 / 12.72 vs 9.84 / 10.80 / 11.52 — worse; greedy stays 0.7.
+    Greedy runs vary little across seeds (9.83 / 9.86 / 9.84 at 8k): the low-noise vehicle for path changes.
+- BESPOKE_PCIE_SPLIT=f (new, opt-in): Strata's miss split in both planners on our own pipeline (split_num; the pipeline
+  choice stays BESPOKE_MOE_PIPE). Greedy seed 11 (run stopped there for the owner): 9.68 / 10.33 / 12.33 vs current
+  9.74 / 9.97 / 11.98 — no gain at 32k / 128k. Strata's pipe with a smaller CPU share (BESPOKE_PCIE_FRAC=0.55): not run.
+- Calibration (draft-policy-calibration.md): the BESPOKE_SPEC_CALIB log now carries the context position and draft /
+  verify ms per round; tools/spec_calib.py replays stop policies (per-position thresholds, propose-last, max drafts) on
+  max-length windows (BESPOKE_SPEC_T_CYCLE=8, BESPOKE_SPEC_K=7) against a per-depth cost model. Logging runs not done yet.
+
+## L-222 · Decode regression causes (code review after g13); L-216's warm-ahead moved off the decode thread's core
+- Decode-path changes between g12 and g13 (git diff 917b691..b1ff303): L-218's Strata pipe (measured −5..−12 %,
+  reverted L-220); L-216's warm-ahead and last-draft prefetch; L-217's sampled cut (served: neutral to better); the
+  split decoupling (unset = the old planner argument), the gdraft / AB_PMIN checks and gated logging (negligible).
+- L-216 bug: GgCpu::start pins the engine thread to BESPOKE_HOST_CPUS ("1" in the bundle) and the engine thread then
+  runs worker_loop (the decode loop); threads it spawns inherit the one-core mask. NgramTable::prefetch spawned a
+  thread per call (2-3 per round: draft_topk × drafts + draft_end), each decoding ~16 hot rows from their Huffman pages
+  on core 1 — the core that samples the drafts, launches the verify graph and services the PLE flag. Consistent with
+  the served back-out (L-220: warm-ahead off dec128k 12.52 vs 12.85 ms/token, 2 of 3 seeds).
+- Fix: one persistent "ngram-warm" worker per table, pinned to BESPOKE_NGRAM_IO_CPUS (the reader's I/O cores), fed by a
+  channel (no spawn or fd dup per call). Same values. NOT YET MEASURED (GPU paused for the owner): needs a greedy
+  served A/B (low noise) of warm-ahead on / off at 8k / 32k / 128k before it counts.
+
+## L-223 · Gate g14 (main after L-220 / L-222); warm-ahead fix check
+- Greedy served A/B, warm-ahead on / off (sim/dabl.sh warmfix, seeds 11 / 22): same-text pairs (s11 8k / 32k) on
+  −0.9 / −2.1 %; the other pairs ran different greedy texts (inconclusive). Kept on.
+- sim/gate.sh g14 "sampled greedy" 2, means (Strata vs ours): prefill 8k 2,006 vs 2,675 (+33.4 %), 32k 2,547 vs 2,973
+  (+16.7 %), 128k 2,428 vs 2,797 (+15.2 %), 256k 2,246 vs 2,607 (+16.1 %); sampled decode ms/token 8k 10.71 vs 10.50
+  (ours +2.0 % faster), 32k 10.40 vs 10.77 (−3.4 %), 128k 11.46 vs 12.74 (−10.1 %), 256k 12.49 vs 12.40 (+0.8 %); greedy
+  9.24 / 9.90 / 11.14 / 10.80 vs 10.10 / 10.78 / 11.55 / 12.54 (−8.5 / −8.1 / −3.5 / −13.9 %). n = 4 sampled / 2 greedy
+  per point and engine; single runs vary ±5-8 %.
+
+## L-224 · Calibration engine work (draft-policy-calibration.md §2.6 / §5b): N-arm in-run A/B, full-softmax confidence
+- `BESPOKE_AB_ARMS="name0:;name1:VAR=v,VAR2=w;name2:FEATURES=a+b"` (crates/cpu, ≤ 8 arms, arm 0 = no overrides): per-arm
+  BESPOKE_SPEC_K / SPEC_PMIN / SPEC_PLAST / SPEC_CONF / SPEC_DRAFT / SPEC_RULE / PCIE_SPLIT (miss split, factor M) and
+  features; arms shuffled per cycle by seed; verify graphs keyed per arm (64 buckets); report per arm and per width.
+- Factor N (staging path): BESPOKE_STAGE_DMA=1 + BESPOKE_STAGE_DMA_AB=1 + arm FEATURES=dma; the pump thread parks
+  (200 us sleeps) in arms without it. Caveat: STAGE_DMA=1 turns slot relabelling off process-wide, so arm 0 of such a run
+  is not production; the A/A guard covers it.
+- Factor D (confidence measure): draft mode 3 computes the full-softmax top probability beside the top-32 one when an arm
+  sets BESPOKE_SPEC_CONF=full or BESPOKE_SPEC_CALIB is set; the calib log gains columns p32, pfull, arm;
+  tools/spec_calib.py replays either (--conf used|p32|full, --arm N).
+- Acceptance rule moved into sampler::spec_accept (same arithmetic); chi-square exactness test over q-sampled and argmax
+  drafts (disjoint supports, point masses, ties, p = q, q ⊃ p): passes; a residual without "− q" fails it (χ² 10,639).
+- Unmeasured; no default changes.
+
+## L-225 · Calibration §2.6 guard + §6.1 A/A (served, sim/dabl.sh aa1 / aa2)
+- Guard (greedy 128k, seeds 11 / 22 / 33): A/B process (BESPOKE_AB_ARMS set, arm 0 throughout) vs production on the
+  same text: +1.0 / +0.7 / −1.1 % ms/token (mean +0.2 %): arm 0 = production within noise. Greedy decode has no
+  per-draft gate, so BESPOKE_SPEC_CALIB logs sampled decode only (arms switch only with BESPOKE_AB=block set).
+- In-run A/A (sampled, 8k-256k, 2 identical arms, BESPOKE_AB=4): arm 1 vs arm 0 ms/token per (seed, depth) −9.5..+14.8 %,
+  SD ~6 %; tokens / window differ by text, ms / window within ±3 %. Per-width window medians (n ~40) mostly within
+  ±2-3 %, outliers to 12 %. A 2 % ms/token difference needs ~140 (prompt, depth) blocks per arm in-run without variance
+  reduction.
+- Same seed, same policy across processes gives identical text (aa vs aacal: same windows, same tokens / window): the
+  paired cross-process difference is ~0.5-1 %, far below the in-run arm split's text noise.
+- Logging on (BESPOKE_SPEC_CALIB, draft mode 3) vs off, same text: +0.6..+1.6 % ms/token (mean ~+1 %): timings for the
+  cost model come from non-logging runs.
+- Confidence (5,371 judged drafts): full-softmax and top-32 confidence differ by 0.009 on average; both over-predict
+  acceptance alike (bin 0.90-0.95: accepted 0.72 / 0.75; 0.85-0.90: 0.70 / 0.70; ≥ 0.95: 0.94 / 0.94). The top-32 tail
+  is not the cause of our extra verified rows.
+
+## L-226 · Same-text arms: per-request arm (bespoke_ab_arm) + BESPOKE_NO_REUSE
+- The in-run A/A's ±6 % came from arms decoding different stretches of one text (per-window-block switching), not from
+  non-determinism. Now a request may carry `bespoke_ab_arm` (test knob, held for the whole request), and
+  BESPOKE_NO_REUSE=1 makes every request prefill its whole prompt (no live-prefix reuse, no prompt cache): each arm
+  decodes the same prompt and seed from the same state. tools/depth_points.py AB_REQ=N runs every decD once per arm
+  (order rotated per depth and seed), one warm-up per arm.
+- Same prompt, same seed, per-request arms, no prompt reuse: the two arms' texts still split at byte 90 (8k). With
+  BESPOKE_GQ_CPU=0 they are identical: the expert residency carried over from the previous request decides which
+  experts the CPU tier computes, and its numerics differ from the GPU kernels'. So BESPOKE_NO_REUSE=1 now also
+  snapshots the expert cache at the first reset and restores it at every later one (residency, scores, staging set,
+  released chunks re-allocated, every resident's bytes re-copied; "[noreuse] expert cache restore" lines).
+
+## L-227 · Same-text arms: what carries over between requests (BESPOKE_NO_REUSE)
+- Four identical arms, same prompt and seed, per-request arms (sim/dabl.sh det1 / det2, AB_REQ=4):
+  - decode-start fingerprint (`[noreuse] decode start`: residency set / score hashes, elastic slots, free MiB) is
+    identical for every arm after the cache restore; the elastic pool's size was not (516 / 482 / 482 / 479 slots, from
+    free-VRAM drift; the owner's desktop was on), and only the two 482-slot requests gave the same text.
+  - Elastic size fixed per prompt length (first request's size − 64 slots): 8k, all four arms byte-identical.
+  - 128k: one arm OOMed in prefill (restore_snap re-allocates released chunks with a 256 MiB margin; the engine's own
+    restore keeps BESPOKE_MARGIN_MIB 1,536), and one of the three others differed in text with an identical decode-start
+    fingerprint — not explained yet (a decode-start line at pos 114,688 shows elastic_grow also runs mid-prefill).
+- Restore cost ~0.7 s per request (7,969 residents re-copied).
+- Headless VENE (sim/dabl.sh det3 / det4, four identical arms, 8k-256k, seed 11):
+  - det3: restoring the warm-up snapshot fails at depth — the priming prefill leaves 3-6 cache chunks released at the
+    engine's margin (1,536 MiB). Partial restores (residents of absent chunks dropped) diverged everywhere.
+  - Rule now: when the snapshot's chunks cannot all come back, re-snapshot (depth_points AB_REQ primes each depth, so
+    that is the depth's first arm); the KV cache's growth on a depth's first request is the other carry-over, and the
+    priming request absorbs it.
+  - det4: byte-identical text in all four arms at 8k, 32k and 256k, and in three of four at 128k; the fourth had an
+    elastic pool 44 slots short of the fixed size (free VRAM fell ~220 MiB over the 128k requests) → margin 64 → 128
+    slots (BESPOKE_NOREUSE_ELASTIC_MARGIN).
+  - Same-text arm-to-arm ms/token spread: 8k 10.58-10.79 (2.0 %), 32k 11.02-11.09 (0.6 %), 128k 11.79-11.97 (1.5 %,
+    three same-text arms), 256k 13.21-13.25 (0.3 %); the per-window-block in-run A/A spread was ±6 %.
+  - det5 (margin 128, 128k, seed 22): four identical arms byte-identical, no short pool; ms/token 11.52-11.72 (1.7 %).
+
+## L-228 · Decode-step graphs per A/B arm (fix)
+- Calibration cost run (M × N, miss-split arms per request, fixed widths 1-8): both processes panicked at 32k in
+  arm 0's first one-row window (sampler: empty candidate list). A one-row verify takes the decode step, whose graphs
+  were keyed only by dense / sparse: arm 2 (split 0.35) had captured it after the KV growth, and arm 0 replayed a graph
+  captured for another miss split → non-finite logits. At 8k the other arms had replayed arm 0's capture (their T = 1
+  windows ran arm 0's split). Decode graphs now keyed per arm like the verify and draft graphs. Production (one arm)
+  was not affected; log1 (draft-style arms, width 8 only) and the det runs (identical arms) were not either.
+
+## L-229 · Draft-policy calibration result: today's default stays
+- Logging run (sim/calib log1, 104 requests, ~19k max-length windows, 8 cells = 8k / 32k / 128k / 256k × code / prose):
+  sampled drafts accept more than argmax drafts (first draft 0.82-0.83 vs 0.73-0.76 code, 0.64-0.68 vs 0.60-0.64
+  prose); content dominates (code ~0.8 per position, prose 0.5-0.65), depth barely matters; top-32 vs full-softmax
+  confidence differ by 0.005-0.015 (factor D: no effect).
+- Cost curves M × N (cost-copy / cost-dma, fixed widths 1-8, per-request miss-split arms): cap 2 (today) best or tied
+  everywhere; split 0.35 +2-5 % verify cost, 0.2 +10-20 %; DMA vs copy kernel within ±2 %. Defaults kept.
+- Replay (tools/calib_replay.py): best single policy K 7, cut 0.96 first / 0.98 later, propose-last; predicted −3.3 %
+  (worst band −2.4 %).
+- Race (sim/calib race2, F-race, 44 blocks, prompt reuse on): r1 (that policy) +0.21 % vs default (95 % CI −2.5..+3.1),
+  r2 (K 7, 0.95) +2.3 % (CI −0.4..+5.0); Friedman p 0.27, nothing dropped. Default kept.
+- Why the replay was wrong: its tokens per window match the race's (±10 %), but real windows cost 10-30 % more than
+  the fixed-width cost curves (e.g. 8k code 28.5 vs 24.3 ms; widths 5-8 +10-30 %). Reopen if: per-row verify cost
+  drops (neon-improvements.md decode items) — re-run log + race, with window costs taken from real-policy runs.
+- Also fixed on the way: decode-step graphs per arm (L-228); found: a cold first 256k request after short ones ran out
+  of VRAM mid-prefill (elastic pool granted after the KV growth) — see neon item #6.
+
+## L-230 · Neon audit correctness items: YaRN block keys, pool trim before chunk restore, elastic regrow
+- docs/plans/neon-improvements.md #20: qsa_index2 / qsa_index2_r rotated the pooled block key with raw sin / cos
+  (the query and qsa_index use rope_sc) — wrong block keys under YaRN (BESPOKE_ROPE_SCALING=yarn, contexts past 262k).
+  Now rope_sc; identical with scaling off (rope_sc then is exactly (float) sin / cos), so the bundle is unchanged.
+- #6.1: the prefill-end chunk restore measured free VRAM before the pass's freed buffers left the stream-ordered pool,
+  so released sized chunks stayed out and elastic_grow (which trims) lent the room as uniform slots; the pool is now
+  trimmed first (BESPOKE_PF_TRIM=0: old order). #6.2: a decode-time KV growth shrank the elastic pool and never lent it
+  again for the rest of the reply; regrown now (BESPOKE_KV_REGROW=0: old).
+- Not byte-identical by nature (they change residency, hence the CPU-tier / GPU split's numerics, L-226).
+  Served greedy A/B (sim/dabl.sh n6, seeds 11 / 22, same text in both arms) new vs old: 128k −2.3 / −0.3 %, 256k
+  −0.8 / +0.8 % — neutral within noise; the runs' KV growths happened in prefill (decode-time growth not exercised).
+  Kept on (bug fixes, no measured cost).
+- #6.3 (n_stage 320 under BESPOKE_CACHE_POLICY=strata) is the opt-in policy only: not changed.
+
+## L-231 · REJECTED: deferred cache update after the draft launch (neon audit #11.1)
+- mtp_run flushes the verify's pending cache update before launching the draft graph, which leaves L-183's late
+  flush (after the launch) nothing to do; the audit called it a neutered optimization. Skipping the early flush on the
+  graph path (BESPOKE_FLUSH_EARLY=1 for the old order) crashed in the engine's warm-up: the sampler got an empty
+  candidate row (non-finite logits). The pending update copies admitted experts out of the staging slots the verify
+  filled, and a draft that stages its own misses writes those slots — the early flush is load-bearing. Reverted.
+  (neon/opts applies the change only under BESPOKE_CACHE_POLICY=strata, whose update does not copy.)
+- Reopen if: the draft's staging uses slots of its own, or the admissions copy from the host store instead.
+
+## L-232 · Neon #1 GGUF decode kernels (from neon/opts 285e738): byte-identical, mixed speed, refined (in progress)
+- Exactness checked against the tables: IQ2_XS sign table = parity formula; IQ3_XXS grid bytes 4-62, IQ2_S 8-43 (no
+  zero byte, so the carry-free sign negation is exact); constant IQ4_NL words = the table; zero-borrow byte subtract
+  exact for subtrahends ≤ 0x80. sim/dfab.sh (decode-path logits, 4 cases, bundle CPU tier, two binaries):
+  BYTE-IDENTICAL; KL vs BF16 0.151755 unchanged.
+- Served greedy A/B between builds (sim/dabl.sh k1, BIN= per arm): 8k / 32k same text, neon +0.9 / +1.4 % and −0.2 /
+  +1.0 % ms/token (no gain); 128k texts differed (both seeds) — not explained yet (suspect: binary size → free VRAM →
+  elastic pool → residency, L-227).
+- Clock-locked kernel times (sim/ncutd.sh: ncu base clocks, decode path, agent_code_513, µs per launch), base → neon
+  draft: gq_route_plan 15.74 → 13.53 (parallel residency reads), gq_cpu_gather 13.88 → 13.06, guq IQ3_XXS 57.83 →
+  56.38; worse: guq IQ2_S 28.37 → 30.93, Q6_K dense 1-2 rows routed to the new gemv2 19.09 → 20.30, gemv2_132 18.86 →
+  20.28 (_t1 variant), Q8_0 rows moved to gemv2_t1 6.71 → 17.56, float4 gg_combine_rows 3.48 → 4.09.
+- Refined (main ac9d89f: original gq_gemv2 + routing and gg_combine_rows back; IQ2_S gate / up decoded back to back):
+  byte-identical again; route_plan 13.56, cpu_gather 13.03, guq IQ3_XXS 57.60, guq IQ2_S 29.44 (still +3.8 % vs
+  base), IQ4_XS guq 308 → 319 (4 launches only), the rest at base. Net estimate ≈ −0.1 ms / token. Open: the remaining
+  IQ2_S / IQ4_XS loss (candidates: sapply_b, codebook load hoisted out of the per-expert body, __forceinline__ bodies);
+  a served A/B of the refined build was not run yet (GPU paused by the owner).
+
+## L-233 · QSA_G at depth adopted in the bundle (neon #2.1); refined #1 kernels served
+- neon audit #2.1 (reopen of L-193 at ≥ 128k): BESPOKE_QSA_G=1 (qsa_score_g, one pass over the block keys) vs the
+  per-row kernels, served greedy (sim/dabl.sh qg, seeds 11 / 22): identical text in all four pairs (byte-identical);
+  128k 12.36 → 11.80 (−4.5 %), 12.42 → 12.40 (−0.2 %); 256k 13.01 → 12.75 (−2.0 %), 12.80 → 12.70 (−0.8 %) ms/token.
+  Never slower; L-193 had −1.4 % at 8k / 32k. Now on in configs/shell-vene-gguf.toml (BESPOKE_QSA_G=0: off).
+  Not done: #2.1's fp16 block keys, #2.2's qsa_select_core rewrite.
+- Refined #1 build (vfc-neon2) vs base (vfc-b5a8cf0), served greedy (sim/dabl.sh k2): 8k same text −1.4 / +2.7 %;
+  32k s22 same text −3.4 %, s11 texts differed (the base binary's own s11 32k text also differed from its k1 run:
+  run-to-run, not the kernels). Mean ≈ −1 %, within noise, consistent with ncu (≈ −0.1 ms / token). Kept
+  (byte-identical, kernel-level net win).

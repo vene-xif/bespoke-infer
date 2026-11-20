@@ -27,6 +27,9 @@ pub(crate) struct PfSlot {
     task: std::sync::Mutex<Option<PfTask>>,
 }
 
+// the raw pointers are to pinned host memory shared with the worker thread and the GPU
+unsafe impl Send for GgCpu {}
+
 pub(crate) struct GgCpu {
     pub(crate) pf: Arc<PfSlot>,
     layers: Vec<Option<GgExpertLayer>>,
@@ -34,6 +37,12 @@ pub(crate) struct GgCpu {
     base: usize,
     pub(crate) host_dev: u64,
     pub(crate) seq: cudarc::driver::CudaSlice<u32>,
+    /// gq_cpu_wait's copy of the answer's job table (BESPOKE_CPU_WAIT1): [n, 10 n entries]
+    pub(crate) dm: cudarc::driver::CudaSlice<i32>,
+    /// The in-run A/B arm (bespoke_cpu::ab_arm) in mapped host memory, read by kernels at run time (a captured graph
+    /// cannot switch kernels per window): host pointer and device address.
+    pub(crate) ab_host: *mut u32,
+    pub(crate) ab_dev: u64,
     /// Per layer: may its misses go to the CPU (both expert types supported).
     pub(crate) layer_ok: Vec<bool>,
     stop: Arc<AtomicBool>,
@@ -53,6 +62,75 @@ fn ty_id(t: bespoke_sdk_weights::gguf::GgmlType) -> u32 {
         Q2_0 => 42,
         _ => 0,
     }
+}
+
+/// Doorbell posts (gq_cpu_doorbell right after routing; the worker plans its jobs; BESPOKE_CPU_EARLY=0: the plan-then-post
+/// path). Served A/B ×3 2026-11-17 (cuda L-169): same-text seeds −0.13 ms per round (predicted −0.15), within noise;
+/// BESPOKE_CPU_EARLY_CHECK=1 found 0 plan mismatches in 30,720 layer posts.
+pub(crate) fn cpu_early() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("BESPOKE_CPU_EARLY").as_deref() != Ok("0"))
+}
+
+/// BESPOKE_CPU_WAIT1: Strata's one-thread wait for the CPU's answer (gq_cpu_wait) — 0 off, 1 on, 2 = the in-run A/B
+/// arm decides (BESPOKE_CPU_WAIT1=ab).
+pub(crate) fn cpu_wait1() -> u8 {
+    static V: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *V.get_or_init(|| match std::env::var("BESPOKE_CPU_WAIT1").as_deref() {
+        Ok("1") => 1,
+        Ok("ab") => 2,
+        _ => 0,
+    })
+}
+
+/// BESPOKE_MOE_PIPE=strata (WORKPLAN A-S): Strata's decode MoE pipeline — its split of a layer's misses (the last
+/// (nmiss · pcie_num) >> 8 in routing order staged, every other one on the CPU, no cap; BESPOKE_PCIE_FRAC, default
+/// Strata's served 0.35 → 90 / 256), the full-width fetch after the resident experts, the shared expert on its own
+/// stream joined before the combine. None: our pipeline.
+pub(crate) fn pcie_num() -> Option<i32> {
+    static V: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        (std::env::var("BESPOKE_MOE_PIPE").as_deref() == Ok("strata")).then(|| {
+            let f: f64 = std::env::var("BESPOKE_PCIE_FRAC").ok().and_then(|v| v.parse().ok()).unwrap_or(0.35);
+            ((f * 256.0 + 0.5) as i32).clamp(0, 256)
+        })
+    })
+}
+
+/// The miss split both planners apply: Strata's pipeline's (pcie_num), or BESPOKE_PCIE_SPLIT=f alone — Strata's split
+/// (the last (nmiss · f) of a layer's misses over PCIe, the rest on the CPU tier, no cap) on our own pipeline (cuda L-221).
+pub(crate) fn split_num() -> Option<i32> {
+    static V: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        pcie_num().or_else(|| {
+            std::env::var("BESPOKE_PCIE_SPLIT").ok().and_then(|v| v.parse::<f64>().ok()).map(|f| ((f * 256.0 + 0.5) as i32).clamp(0, 256))
+        })
+    })
+}
+
+/// split_num as the current in-run A/B arm sees it: BESPOKE_PCIE_SPLIT through `ab_var` (per-arm overrides of
+/// BESPOKE_AB_ARMS), cached per arm; the pipeline's own split (pcie_num) wins as in split_num. Arm 0 = split_num.
+pub(crate) fn split_num_arm() -> Option<i32> {
+    static V: [std::sync::OnceLock<Option<i32>>; 8] = [const { std::sync::OnceLock::new() }; 8];
+    let a = (bespoke_cpu::ab_arm() as usize).min(7);
+    if a == 0 || bespoke_cpu::ab_arms().is_none() {
+        return split_num();
+    }
+    *V[a].get_or_init(|| {
+        pcie_num().or_else(|| {
+            bespoke_cpu::ab_var("BESPOKE_PCIE_SPLIT").and_then(|v| v.parse::<f64>().ok()).map(|f| ((f * 256.0 + 0.5) as i32).clamp(0, 256))
+        })
+    })
+}
+
+/// BESPOKE_PCIE_FRAC_B (measurement): the PCIe share of A/B arm 1 (BESPOKE_AB), in both planners; `ours` = our split
+/// (the first BESPOKE_GQ_CPU misses to the CPU, the rest staged) in arm 1, -1 here (SD1: either planner in either arm).
+pub(crate) fn pcie_num_b() -> Option<i32> {
+    static V: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| match std::env::var("BESPOKE_PCIE_FRAC_B").ok()?.as_str() {
+        "ours" => Some(-1),
+        v => v.parse::<f64>().ok().map(|f| ((f * 256.0 + 0.5) as i32).clamp(0, 256)),
+    })
 }
 
 /// BESPOKE_GQ_CPU: misses per layer for the CPU tier (0 = off).
@@ -107,6 +185,10 @@ impl GgCpu {
                 let check = std::env::var("BESPOKE_CPU_CHECK").as_deref() == Ok("1");
                 let fake_us: u64 = std::env::var("BESPOKE_CPU_FAKE_US").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
                 let (mut posts, mut nexp, mut busy) = (0u64, 0u64, 0f64);
+                // per window width: [posts, µs, experts, entries] (BESPOKE_CPU_STATS; Strata's [instr pool] lines)
+                let mut by_t = [[0f64; 4]; 9];
+                // per post µs: plan, job / activation setup, forward, after (BESPOKE_CPU_STATS)
+                let mut seg = [0f64; 4];
                 let mut last = 0i32;
                 while !stop.load(Ordering::Relaxed) {
                     let v = post.load(Ordering::Acquire);
@@ -126,6 +208,56 @@ impl GgCpu {
                     last = v;
                     let t0 = std::time::Instant::now();
                     unsafe {
+                        if std::ptr::read_volatile(host.add(33)) == 1 {
+                            // doorbell post: plan this layer's CPU jobs as gq_uplan2 does — unique experts in order of
+                            // first occurrence, the first cpu_cap of them missing from the cache (residency < 0), rows in
+                            // q order (at most 8) — and write the job table for gq_cpu_gather
+                            let l = std::ptr::read_volatile(host.add(34)) as usize;
+                            let nq = (std::ptr::read_volatile(host.add(35)) as usize).min(80);
+                            let cap = cpu_cap().max(0) as usize;
+                            // (expert, missing from VRAM, rows): the miss bit is the device table's (gq_cpu_doorbell)
+                            let mut lead: Vec<(usize, bool, Vec<i32>)> = Vec::with_capacity(nq);
+                            for q in 0..nq {
+                                let w = std::ptr::read_volatile(host.add(900 + q));
+                                let (e, miss) = ((w & 0xffff) as usize, (w >> 16) & 1 == 1);
+                                match lead.iter_mut().find(|u| u.0 == e) {
+                                    Some(u) => {
+                                        if u.2.len() < 8 {
+                                            u.2.push(q as i32);
+                                        }
+                                    }
+                                    None => lead.push((e, miss, vec![q as i32])),
+                                }
+                            }
+                            // Strata's split (pcie_num): the first nmiss - ((nmiss · pcie_num) >> 8) misses, no cap
+                            let pn_now = match pcie_num_b() {
+                                Some(b) if bespoke_cpu::ab_arm() == 1 => (b >= 0).then_some(b),
+                                _ => split_num_arm(),
+                            };
+                            let cap = match pn_now {
+                                Some(pn) => {
+                                    let nmiss = lead.iter().filter(|u| u.1).count();
+                                    nmiss - ((nmiss * pn as usize) >> 8)
+                                }
+                                None => cap,
+                            };
+                            let mut n = 0usize;
+                            for (e, miss, qs) in &lead {
+                                if n >= cap {
+                                    break;
+                                }
+                                if *miss {
+                                    std::ptr::write_volatile(host.add(64 + 10 * n), (l * ne + e) as i32);
+                                    std::ptr::write_volatile(host.add(65 + 10 * n), qs.len() as i32);
+                                    for (c, &q) in qs.iter().enumerate() {
+                                        std::ptr::write_volatile(host.add(66 + 10 * n + c), q);
+                                    }
+                                    n += 1;
+                                }
+                            }
+                            std::ptr::write_volatile(host.add(32), n as i32);
+                        }
+                        let tp = std::time::Instant::now();
                         let t = (std::ptr::read_volatile(host.add(31)) as usize).clamp(1, 8);
                         let n = std::ptr::read_volatile(host.add(32)) as usize;
                         let x = std::slice::from_raw_parts(host.add(1024) as *const f32, t * h).to_vec();
@@ -147,7 +279,9 @@ impl GgCpu {
                             jobs.push(Job { e: ex, rows: qs.iter().map(|q| q / nr).collect(), qs });
                         }
                         // BESPOKE_CPU_FAKE=1: timing experiment only — answer without computing (outputs stale).
-                        if !fake {
+                        let tx = std::time::Instant::now();
+                        // BESPOKE_AB_FEATURE=cpufake: arm 1 answers instantly (the CPU tier's share of the round, in-run)
+                        if !(fake || bespoke_cpu::ab_feature("cpufake")) {
                             bespoke_cpu::gguf::forward(&pool, &jobs, &x, h, inter, (host.add(1024) as *mut f32).add(8 * h));
                         } else if fake_us > 0 {
                             // BESPOKE_CPU_FAKE_US: the fake answer arrives after this many µs per expert (break-even study)
@@ -179,9 +313,35 @@ impl GgCpu {
                             posts += 1;
                             nexp += n as u64;
                             busy += t0.elapsed().as_secs_f64();
+                            let te = std::time::Instant::now();
+                            for (a, d) in seg.iter_mut().zip([tp - t0, tx - tp, te.saturating_duration_since(tx), te - t0]) {
+                                *a += d.as_secs_f64() * 1e6;
+                            }
+                            if posts % 4800 == 0 {
+                                let k = posts as f64;
+                                eprintln!("[instr cpu] per post µs: plan {:.1}, setup {:.1}, forward + after {:.1}, total {:.1}", seg[0] / k, seg[1] / k, seg[2] / k, seg[3] / k);
+                            }
+                            let bt = &mut by_t[t.min(8)];
+                            bt[0] += 1.0;
+                            bt[1] += t0.elapsed().as_secs_f64() * 1e6;
+                            bt[2] += n as f64;
+                            bt[3] += jobs.iter().map(|j| j.qs.len()).sum::<usize>() as f64;
+                            if posts % 4800 == 0 {
+                                for (tt, b) in by_t.iter().enumerate() {
+                                    if b[0] > 0.0 {
+                                        eprintln!("[instr cpu] T{tt}: {} posts, {:.1} µs/post, CPU experts {:.2} (entries {:.2})", b[0], b[1] / b[0], b[2] / b[0], b[3] / b[0]);
+                                    }
+                                }
+                            }
                             if posts % 4096 == 0 {
                                 eprintln!("[gguf cpu tier] {posts} posts, {:.2} experts/post, {:.1} µs/post", nexp as f64 / posts as f64,
                                           busy * 1e6 / posts as f64);
+                                if pool.busy_ns.iter().any(|b| b.load(Ordering::Relaxed) > 0) {
+                                    // BESPOKE_POOL_STATS: per participant (0 = this thread) µs busy / µs late per post
+                                    let per: Vec<String> = (0..pool.busy_ns.len()).map(|i| format!("{:.0}/{:.0}",
+                                        pool.busy_ns[i].swap(0, Ordering::Relaxed) as f64 / 4096e3, pool.lag_ns[i].swap(0, Ordering::Relaxed) as f64 / 4096e3)).collect();
+                                    eprintln!("[gguf cpu tier]   workers busy/late µs per post: {}", per.join(" "));
+                                }
                             }
                         }
                     }
@@ -193,7 +353,15 @@ impl GgCpu {
         let seq = s.alloc_zeros::<u32>(1)?;
         eprintln!("gguf cpu tier: up to {} misses per layer on {threads} threads ({} of {} layers eligible)", cpu_cap(),
                   layer_ok.iter().filter(|&&b| b).count(), layer_ok.iter().filter(|_| true).count());
-        Ok(GgCpu { pf, layers: layers2, ranges: ranges2, base, host_dev: d, seq, layer_ok, stop, worker: Some(worker) })
+        let dm = s.alloc_zeros::<i32>(1 + 80 * 10)?;
+        let mut ap: *mut std::ffi::c_void = std::ptr::null_mut();
+        let r = unsafe { sys::cuMemHostAlloc(&mut ap, 64, sys::CU_MEMHOSTALLOC_DEVICEMAP | sys::CU_MEMHOSTALLOC_PORTABLE) };
+        ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuMemHostAlloc: {r:?}");
+        unsafe { std::ptr::write_bytes(ap as *mut u8, 0, 64) };
+        let mut ad: sys::CUdeviceptr = 0;
+        let r = unsafe { sys::cuMemHostGetDevicePointer_v2(&mut ad, ap, 0) };
+        ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuMemHostGetDevicePointer: {r:?}");
+        Ok(GgCpu { pf, layers: layers2, ranges: ranges2, base, host_dev: d, seq, dm, ab_host: ap as *mut u32, ab_dev: ad, layer_ok, stop, worker: Some(worker) })
     }
 
     /// Expert (l, e) as a CPU job's weights (in the pinned store).

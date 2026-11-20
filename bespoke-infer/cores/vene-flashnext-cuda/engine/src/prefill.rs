@@ -17,6 +17,8 @@ pub struct PrefillKernels {
     dense: CudaFunction,
     dense_f32: CudaFunction,
     dense2: CudaFunction,
+    /// dense_gemm2 on bf16 weights (wtype 1, WORKPLAN Q2: router / gates exactly as stored).
+    dense2_bf: CudaFunction,
     gdn2: CudaFunction,
     gdn_prep: CudaFunction,
     gdn_seq3: CudaFunction,
@@ -30,12 +32,15 @@ pub struct PrefillKernels {
     gdn_norm: CudaFunction,
     dense_reduce: CudaFunction,
     hc_mix: CudaFunction,
+    hc_reduce_dn: CudaFunction,
     hc_inject: CudaFunction,
     hc_inject_norm: CudaFunction,
     attn_q8: CudaFunction,
     conv4_par: CudaFunction,
     conv4_state: CudaFunction,
     hc_norm16: CudaFunction,
+    hc_norm16_v: CudaFunction,
+    hs_absmax: CudaFunction,
     conv4: CudaFunction,
     gdn: CudaFunction,
     attn_prep: CudaFunction,
@@ -48,6 +53,7 @@ pub struct PrefillKernels {
     qsa_score_tc: CudaFunction,
     qsa_select: CudaFunction,
     route: CudaFunction,
+    route_w: CudaFunction,
     rot_in_g: CudaFunction,
     rot_out_g: CudaFunction,
     /// Elements per rotation block: 512 for the warp kernels (`*_w`, 4 chunks of 128 per block; default), 128 for the
@@ -74,11 +80,39 @@ pub struct PrefillKernels {
     grp8: bool,
     dense3: Option<CudaFunction>,
     dense3h: Option<CudaFunction>,
+    /// SD6: dense_gemm3h pipelined (f16 weights)
+    dense3hp: Option<CudaFunction>,
+    /// SD6: dense3hp with the HC inject GEMM on the same x tiles
+    dense3hpi: Option<CudaFunction>,
+    /// SD6: the 128-token-tile variants (dense_gemm3hp2, _inj)
+    dense3hp2: Option<(CudaFunction, CudaFunction)>,
     hc_upmix: Option<CudaFunction>,
 }
 
+/// L-211: staging copies alive at once during a pass — the current layer's and, with the prefetch (K.2b), the next
+/// streamed layer's. Counted once before; the f16 copy's size hid it until the records-only staging.
+fn kv_stage_copies() -> usize {
+    if std::env::var("BESPOKE_KV_PREFETCH").as_deref() == Ok("0") { 1 } else { 2 }
+}
+
+/// The per-layer f16 weight copies' budget (prefill.rs w16; BESPOKE_PF_W16_MIB, default 28: a layer's two HCs, 26.4 MB).
+fn pf_w16_budget() -> usize {
+    std::env::var("BESPOKE_PF_W16_MIB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(28) << 20
+}
+
+/// SD7: gdnc_scan's fused gated-norm arguments (device pointers; out null = write oraw).
+struct GdnNorm {
+    z: u64,
+    nw: u64,
+    wtype: i32,
+    eps: f32,
+    out: u64,
+    out_h: u64,
+    inv: u64,
+}
+
 /// gdnc_scan's dynamic shared memory (kernels/prefill.cu GDNC_SMEM) and the chunked scan's super-block (tokens).
-const GDNC_SMEM: u32 = 2 * (4 * 32 * 136) * 2 + 2 * 32 * 16 + 32 * 132 * 4 + 4 * 32 * 40 * 2;
+const GDNC_SMEM: u32 = 2 * (4 * 32 * 136) * 2 + 2 * 32 * 16 + 32 * 132 * 4 + 4 * 32 * 40 * 2 + 8 * 32 * 4;
 const GDNC_SB: usize = 2048;
 
 impl PrefillKernels {
@@ -100,8 +134,8 @@ impl PrefillKernels {
             let fm = ctx.load_module(Ptx::from_binary(crate::cubins::FLASHNEXT.to_vec()))?;
             Some(fm.load_function("exl3_gemm3")?)
         };
-        let (gemm2, gemm2_g, gemm2_gu, (dense3, dense3h), grp8, hc_upmix) = if std::env::var("BESPOKE_PF_GEMM").as_deref() == Ok("1") {
-            (None, None, None, (None, None), false, None)
+        let (gemm2, gemm2_g, gemm2_gu, (dense3, dense3h, dense3hp, dense3hpi, dense3hp2), grp8, hc_upmix) = if std::env::var("BESPOKE_PF_GEMM").as_deref() == Ok("1") {
+            (None, None, None, (None, None, None, None, None), false, None)
         } else {
             let fm = ctx.load_module(Ptx::from_binary(crate::cubins::FLASHNEXT.to_vec()))?;
             // BESPOKE_PF_H16ACC=1 (N.3f): the dense EXL3 GEMM accumulates each 64-k slab in f16 (2x mma rate).
@@ -125,7 +159,8 @@ impl PrefillKernels {
             let grp8 = hx.is_empty() && std::env::var("BESPOKE_PF_GRP8").as_deref() != Ok("0");
             let hx = if grp8 { "8" } else { hx };
             (Some(fm.load_function(g2name)?), Some(fm.load_function(&format!("exl3_gemm2_grouped{hx}"))?),
-             Some(fm.load_function(&format!("exl3_gemm2_grouped_gu{hx}"))?), (Some(fm.load_function("dense_gemm3")?), Some(fm.load_function("dense_gemm3h")?)), grp8,
+             Some(fm.load_function(&format!("exl3_gemm2_grouped_gu{hx}"))?), (Some(fm.load_function("dense_gemm3")?), Some(fm.load_function("dense_gemm3h")?), Some(fm.load_function("dense_gemm3hp")?), Some(fm.load_function("dense_gemm3hp_inj")?),
+              Some((fm.load_function("dense_gemm3hp2")?, fm.load_function("dense_gemm3hp2_inj")?))), grp8,
              // L-098: the HC up projection fused with the mix (default; BESPOKE_PF_UPMIX=0 off).
              (std::env::var("BESPOKE_PF_UPMIX").as_deref() != Ok("0")).then(|| fm.load_function("hc_upmix")).transpose()?)
         };
@@ -151,6 +186,9 @@ impl PrefillKernels {
             grp8,
             dense3,
             dense3h,
+            dense3hp,
+            dense3hpi,
+            dense3hp2,
             hc_upmix,
             rot_in: f(&rw("rot_rows_in"))?,
             rot_out: f(&rw("rot_rows_out"))?,
@@ -158,10 +196,12 @@ impl PrefillKernels {
             dense: f("dense_gemm")?,
             dense_f32: f("dense_gemm_f32")?,
             dense2: f("dense_gemm2")?,
+            dense2_bf: f("dense_gemm2_bf")?,
             gdn2: f("gdn_seq2")?,
             gdn_prep: f("gdn_prep")?,
             gdn_seq3: f("gdn_seq3")?,
-            gdnc_prep: f("gdnc_prep")?,
+            // Strata's gdn_tc_prep: the chunk's Gram products on the tensor cores (BESPOKE_PF_GDN_TC=0: the FFMA form)
+            gdnc_prep: f(if std::env::var("BESPOKE_PF_GDN_TC").as_deref() == Ok("0") { "gdnc_prep" } else { "gdnc_prep_tc" })?,
             gdnc_scan: {
                 let g = f("gdnc_scan")?;
                 // 2 x k / q images + scalars, v, T / P (kernels/prefill.cu GDNC_SMEM).
@@ -176,10 +216,14 @@ impl PrefillKernels {
             gdn_norm: f("gdn_norm_rows")?,
             dense_reduce: f("dense_reduce")?,
             hc_mix: f("hc_mix_rows")?,
+            hc_reduce_dn: f("hc_reduce_dn")?,
             hc_inject: f("hc_inject_rows")?,
             hc_inject_norm: f("hc_inject_norm_rows")?,
-            attn_q8: f("attn_q8")?,
+            // attn_q8b: the int8 codes to f16 by byte permute + subtract (same values; BESPOKE_PF_ATTN_Q8B=0: attn_q8)
+            attn_q8: f(if std::env::var("BESPOKE_PF_ATTN_Q8B").as_deref() == Ok("0") { "attn_q8" } else { "attn_q8b" })?,
             hc_norm16: f("hc_norm16_rows")?,
+            hc_norm16_v: f("hc_norm16_v")?,
+            hs_absmax: f("hs_absmax")?,
             conv4: f("conv4_seq")?,
             conv4_par: f("conv4_par")?,
             conv4_state: f("conv4_state")?,
@@ -197,6 +241,7 @@ impl PrefillKernels {
                 ctx.load_module(Ptx::from_binary(crate::cubins::FLASHNEXT.to_vec()))?.load_function("qsa_select_rows2")?
             },
             route: f("route_rows")?,
+            route_w: f("route_rows_w")?,
             rot_in_g: f(&rw("rot_rows_in_g"))?,
             rot_out_g: f(&rw("rot_rows_out_g"))?,
             gemm_g: f("exl3_gemm_grouped")?,
@@ -299,6 +344,27 @@ impl<'a> Engine<'a> {
         self.dense_rows_w(name, dget(&self.dense, name)?, x, t)
     }
 
+    /// `w0`'s f16 scratch copy when prefill reads it that way (pf_f16), kept for the layer's other micro-batches (SD6: the
+    /// HC weights were converted once per micro-batch; cleared with pf_wcache; BESPOKE_PF_W16_MIB budget, default 28 =
+    /// a layer's two HCs, counted in the pass's pool reserve; 0 = off). Same values.
+    pub(crate) fn w16(&self, name: &str, w0: &crate::flashnext::Dense) -> Result<Option<std::rc::Rc<crate::flashnext::Dense>>> {
+        if !Self::pf_f16(name, w0) {
+            return Ok(None);
+        }
+        let budget = pf_w16_budget();
+        let mut c = self.pf_w16.borrow_mut();
+        if let Some(d) = c.0.get(name) {
+            return Ok(Some(d.clone()));
+        }
+        let d = std::rc::Rc::new(self.w5_f16(w0)?);
+        let bytes = d.data.len() * 2;
+        if c.1 + bytes <= budget {
+            c.0.insert(name.to_string(), d.clone());
+            c.1 += bytes;
+        }
+        Ok(Some(d))
+    }
+
     /// The GGUF weight `name` dequantized to f16 in the pass's weight cache (BESPOKE_PF_WCACHE_MIB, default 160; cleared
     /// per layer and before the MoE); false when it does not fit.
     fn gg_wcache(&self, name: &str, g: &crate::gguf::GgTensor) -> Result<bool> {
@@ -379,34 +445,101 @@ impl<'a> Engine<'a> {
     /// output pointer at row 0, n, ldy, column offset). x goes to f16 per chunk of at most BESPOKE_PF_HG4_ROWS rows
     /// (default 4,096: the scratch stays inside the serving margin), the rounding gg_hgemm2f does in its loads.
     fn hg4_rows(&self, x: &CudaSlice<f32>, k: usize, t: usize, segs: &[(u64, u64, usize, usize, usize)]) -> Result<()> {
+        self.hg4_rows_t(x, k, t, segs, false)
+    }
+
+    /// The f16 copy of x already in the reader's input permutation (kind 2), when a producer wrote one.
+    fn x16_perm(&self, x: &CudaSlice<f32>, n: usize) -> Option<u64> {
+        if !self.pf_x16_on.get() {
+            return None;
+        }
+        let s = &self.gpu.stream;
+        let xp = x.device_ptr(s).0;
+        self.pf_x16.borrow().iter().find(|e| e.0 == xp && e.1 == n && e.2 == 2).map(|e| e.3.device_ptr(s).0)
+    }
+
+    /// hg4_rows over bf16 weights (`bf`: x rounded to bf16, bf16 MMA) or f16 ones.
+    fn hg4_rows_t(&self, x: &CudaSlice<f32>, k: usize, t: usize, segs: &[(u64, u64, usize, usize, usize)], bf: bool) -> Result<()> {
+        self.hg4_rows_p(x, k, t, segs, bf, None)
+    }
+
+    /// hg4_rows_t with the f16 input given (`pre`: device address of t × k halves) instead of converted from x.
+    fn hg4_rows_p(&self, x: &CudaSlice<f32>, k: usize, t: usize, segs: &[(u64, u64, usize, usize, usize)], bf: bool, pre_in: Option<u64>) -> Result<()> {
         let s = self.gpu.stream.clone();
         let gk = self.gg_k.as_ref().ok_or_else(|| anyhow!("GGUF kernels not loaded"))?;
         ensure!(!segs.is_empty() && segs.len() <= 4 && k % 32 == 0, "hg4_rows: {} segments, k {k}", segs.len());
         let rows: usize = std::env::var("BESPOKE_PF_HG4_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(4096);
         let tc = hg_tc(t).min(rows.max(128));
         let p: i32 = std::env::var("BESPOKE_PF_HG4_P").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
-        let mut x16 = tmp::<u16>(&s, tc * k)?;
+        // SD3a: the producer's f16 / bf16 copy of x when it wrote one (same rounding), else a conversion per chunk
+        let pre: Option<u64> = if pre_in.is_some() { pre_in } else if !self.pf_x16_on.get() { None } else {
+            let xp = x.device_ptr(&s).0;
+            self.pf_x16.borrow().iter().find(|e| e.0 == xp && e.1 == t * k && e.2 == bf as u8).map(|e| e.3.device_ptr(&s).0)
+        };
+        let mut x16 = tmp::<u16>(&s, if pre.is_some() { 1 } else { tc * k })?;
         let mut t0 = 0;
         while t0 < t {
             let m = tc.min(t - t0);
-            {
+            let x16p: u64 = if let Some(base) = pre {
+                base + (t0 * k * 2) as u64
+            } else {
                 let xs = x.slice(t0 * k..(t0 + m) * k);
                 let n = (m * k) as i64;
-                let mut b = s.launch_builder(&gk.to_f16);
+                let mut b = s.launch_builder(if bf { &gk.to_bf16 } else { &gk.to_f16 });
                 b.arg(&xs).arg(&n).arg(&mut x16);
                 unsafe { b.launch(LaunchConfig { grid_dim: ((m * k).div_ceil(256) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })? };
-            }
+                x16.device_ptr(&s).0
+            };
+            // hg7 (cuda L-164): 128x256x4. BESPOKE_PF_HG7=rule: 128x128x3 (two blocks per SM) unless long K or short M — wins
+            // in isolation on wide-N shapes, not resolvable served; =0: gg_hgemm4. All three give the same outputs.
+            let hg7v = std::env::var("BESPOKE_PF_HG7").unwrap_or_default();
+            let hg7 = hg7v != "0";
+            // narrow outputs (every segment <= 128 columns, e.g. the GDN in_proj_a / _b, 48 each) on the 128-wide tiles:
+            // half the wasted columns per block, same outputs (BESPOKE_PF_HG_NARROW=0: 256)
+            let narrow = segs.iter().all(|sg| sg.2 <= 128) && std::env::var("BESPOKE_PF_HG_NARROW").as_deref() != Ok("0");
+            // fill (cuda L-200): launches of fewer than 1,024 256-wide blocks → the 128-wide tiles (two blocks an SM; e.g.
+            // out_proj N = 2,560 over 1,024 rows: 80 → 160 blocks); same outputs. Two 4k prompts: hg7 733 ms at 256 →
+            // 630 (< 164 blocks) → 602 (< 700); BESPOKE_PF_HG_FILL=N blocks, 0: off
+            let b256: usize = m.div_ceil(128) * segs.iter().map(|sg| sg.2.div_ceil(256)).sum::<usize>();
+            let fill_lim: usize = std::env::var("BESPOKE_PF_HG_FILL").ok().and_then(|v| v.parse().ok()).unwrap_or(1024);
+            let fill = b256 < fill_lim;
+            let bn = if narrow || fill || (hg7v == "rule" && !(k >= 4096 || m < 1024)) { 128 } else { 256 };
             let mut sg = Hg4Segs { s: [Hg4Seg { w: 0, y: 0, n: 0, tile0: 0, ldy: 0, n_off: 0 }; 4], ns: segs.len() as i32, _pad: 0 };
             let mut tiles = 0i32;
             for (i, &(w, y, n, ldy, n_off)) in segs.iter().enumerate() {
                 sg.s[i] = Hg4Seg { w, y: y + (t0 * ldy * 4) as u64, n: n as i32, tile0: tiles, ldy: ldy as i32, n_off: n_off as i32 };
-                tiles += n.div_ceil(256) as i32;
+                tiles += n.div_ceil(bn) as i32;
             }
             let (mi, ki) = (m as i32, k as i32);
-            let mut b = s.launch_builder(&gk.hgemm4);
-            b.arg(&x16).arg(&sg).arg(&mi).arg(&ki).arg(&tiles).arg(&p);
-            unsafe { b.launch(LaunchConfig { grid_dim: ((m.div_ceil(128) * tiles as usize) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 98304 })? };
+            let (f, threads, smem) = match (hg7 || bf, bn) {
+                (true, 256) if bf => (&gk.hg7bf_256, 256, 98304),
+                (true, _) if bf => (&gk.hg7bf_128, 128, 49152),
+                (false, _) => (&gk.hgemm4, 256, 98304),
+                (true, 256) => (&gk.hg7_256, 256, 98304),
+                _ => (&gk.hg7_128, 128, 49152),
+            };
+            let mut b = s.launch_builder(f);
+            b.arg(&x16p).arg(&sg).arg(&mi).arg(&ki).arg(&tiles).arg(&p);
+            unsafe { b.launch(LaunchConfig { grid_dim: ((m.div_ceil(128) * tiles as usize) as u32, 1, 1), block_dim: (threads, 1, 1), shared_mem_bytes: smem })? };
             t0 += m;
+        }
+        Ok(())
+    }
+
+    /// Softmax top-k of the router logits [t][n]: route_rows_w (one warp per token, bit-identical; n = 512, k <= 32;
+    /// BESPOKE_PF_ROUTE_W=0: route_rows, a 512-thread block per token).
+    #[allow(clippy::too_many_arguments)]
+    fn route_launch(pk: &PrefillKernels, s: &Arc<cudarc::driver::CudaStream>, logits: &CudaSlice<f32>, n: i32, k: i32, t: usize,
+                    idx: &mut CudaSlice<i32>, wts: &mut CudaSlice<f32>) -> Result<()> {
+        if n == 512 && k <= 32 && std::env::var("BESPOKE_PF_ROUTE_W").as_deref() != Ok("0") {
+            let ti = t as i32;
+            let mut b = s.launch_builder(&pk.route_w);
+            b.arg(logits).arg(&ti).arg(&k).arg(idx).arg(wts);
+            unsafe { b.launch(LaunchConfig { grid_dim: (t.div_ceil(8) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })? };
+        } else {
+            let mut b = s.launch_builder(&pk.route);
+            b.arg(logits).arg(&n).arg(&k).arg(idx).arg(wts);
+            unsafe { b.launch(g2(t, 1, 512, 0))? };
         }
         Ok(())
     }
@@ -416,7 +549,11 @@ impl<'a> Engine<'a> {
     pub(crate) fn gg_rows_gemm(&self, name: &str, g: &crate::gguf::GgTensor, x: &CudaSlice<f32>, t: usize) -> Result<CudaSlice<f32>> {
         let s = self.gpu.stream.clone();
         let k = self.gg_k.as_ref().ok_or_else(|| anyhow!("GGUF kernels not loaded"))?;
+        // SD3a: the producer's permuted f16 copy of x (GDN out_proj): neither gg_perm nor the conversion
+        let hg_ok = t >= 256 && t <= hgemm_max_rows() && g.k % 32 == 0 && std::env::var("BESPOKE_PF_HGEMM").as_deref() != Ok("0") && k.deq_f16.contains_key(&g.ty);
+        let pre16 = if g.in_perm.is_some() && hg_ok { self.x16_perm(x, t * g.k) } else { None };
         let xp = match &g.in_perm {
+            Some(_) if pre16.is_some() => None,
             Some(p) => {
                 let mut xp = tmp::<f32>(&s, t * g.k)?;
                 let (ni, ti) = (g.k as i32, t as i32);
@@ -461,9 +598,9 @@ impl<'a> Engine<'a> {
                     wslab = w;
                     &wslab
                 };
-                if hg4_on() {
+                if hg4_on() || pre16.is_some() {
                     let yp = y.device_ptr(&s).0;
-                    self.hg4_rows(xin, g.k, t, &[(w.device_ptr(&s).0, yp, nc, g.n, n0)])?;
+                    self.hg4_rows_p(xin, g.k, t, &[(w.device_ptr(&s).0, yp, nc, g.n, n0)], false, pre16)?;
                     n0 += nc;
                     continue;
                 }
@@ -530,9 +667,9 @@ impl<'a> Engine<'a> {
         let pk = self.prefill_k.clone().expect("prefill kernels");
         let s = self.gpu.stream.clone();
         // Packed weights (wtype 5, W0c / W0d) decoded to an f16 scratch for the GEMMs (same values).
-        let wd = if w0.wtype == 5 { Some(self.w5_f16(w0)?) } else { None };
-        let w = wd.as_ref().unwrap_or(w0);
-        ensure!(matches!(w.wtype, 0 | 2 | 3), "{name}: prefill dense GEMM expects f16 or int8 weights");
+        let wd = self.w16(name, w0)?;
+        let w = wd.as_deref().unwrap_or(w0);
+        ensure!(matches!(w.wtype, 0..=3), "{name}: prefill dense GEMM expects f16, bf16 or int8 weights");
         let (out, inp) = (w.shape[0], w.shape.iter().skip(1).product::<usize>());
         let mut y = tmp::<f32>(&s, t * out)?;
         let (ti, oi, ii) = (t as i32, out as i32, inp as i32);
@@ -564,7 +701,7 @@ impl<'a> Engine<'a> {
         }
         // v2 (coalesced weights, split-K, deterministic reduce) unless BESPOKE_PF_DENSE=v1 / f32.
         let mode = std::env::var("BESPOKE_PF_DENSE").unwrap_or_default();
-        if (mode != "v1" && mode != "f32") || w.wtype >= 2 {
+        if (mode != "v1" && mode != "f32") || w.wtype >= 1 {
             // The split depends on the weight shape only (blocks counted at 1,024 rows, the prefill micro-batch), so a row's
             // result doesn't depend on the pass length (cuda LOG L-064; the last micro-batch used to split differently).
             let blocks = out.div_ceil(64) * 16;
@@ -577,7 +714,28 @@ impl<'a> Engine<'a> {
             let mut part = if direct { tmp::<f32>(&s, 1)? } else { tmp::<f32>(&s, ksplit * t * out)? };
             let ks = ksplit as i32;
             let dst = if direct { &mut y } else { &mut part };
+            // Q2 / B4: bf16 weights over many rows on the hg7 tile GEMM (bf16 MMA; BESPOKE_PF_BF_HG=0: dense_gemm2_bf).
+            // SD3 (cuda L-193): BESPOKE_PF_BF_HG_MIN_N=N sends bf16 outputs narrower than N (the GDN in_proj_ab, N = 96, per
+            // 1,024-row micro-batch: 8 hg7 blocks on 82 SMs, 274 ms per pf32k) to the split-K kernel below; default 0 (off:
+            // fresh pf32k 13.9-14.0 s → 14.2-14.3 s at 128, KL 0.1533 → 0.1532)
+            let min_n: usize = std::env::var("BESPOKE_PF_BF_HG_MIN_N").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+            if w.wtype == 1 && t >= 256 && inp % 32 == 0 && self.gg_k.is_some() && std::env::var("BESPOKE_PF_BF_HG").as_deref() != Ok("0")
+                && std::env::var("BESPOKE_PF_BF16X").as_deref() != Ok("0") && out >= min_n
+            {
+                use cudarc::driver::DevicePtr;
+                let (wp, yp) = (w.data.device_ptr(&s).0, y.device_ptr(&s).0);
+                self.hg4_rows_t(x, inp, t, &[(wp, yp, out, out, 0)], true)?;
+                return Ok(y);
+            }
             match (&pk.dense3, w.wtype) {
+                (_, 1) => {
+                    // BESPOKE_PF_BF16X=0: f16 activations (bf16 weights converted per element, exact except f16
+                    // underflow of the tiniest values) instead of bf16 MMA (bf16-rounded activations, the reference's).
+                    let f16x = std::env::var("BESPOKE_PF_BF16X").as_deref() == Ok("0");
+                    let mut b = s.launch_builder(if f16x { &pk.dense2 } else { &pk.dense2_bf });
+                    b.arg(&w.data).arg(x).arg(dst).arg(&ti).arg(&oi).arg(&ii).arg(&ks).arg(&w.wtype);
+                    unsafe { b.launch(g3(out.div_ceil(64), t.div_ceil(64), ksplit, 128, 0))? };
+                }
                 (Some(d3), 0 | 3) if inp % 32 == 0 || w.wtype == 0 => {
                     let mut b = s.launch_builder(d3);
                     b.arg(&w.data).arg(x).arg(dst).arg(&ti).arg(&oi).arg(&ii).arg(&ks).arg(&w.wtype);
@@ -657,8 +815,8 @@ impl<'a> Engine<'a> {
         let mut mixed = tmp::<f32>(&s, t * h)?;
         let (hi, hci, ti) = (h as i32, hc as i32, t as i32);
         let wup0 = dget(&self.dense, &format!("{p}.input_mix_weight_up.weight"))?;
-        let wupd = if wup0.wtype == 5 { Some(self.w5_f16(wup0)?) } else { None };
-        let wup = wupd.as_ref().unwrap_or(wup0);
+        let wupd = self.w16(&format!("{p}.input_mix_weight_up.weight"), wup0)?;
+        let wup = wupd.as_deref().unwrap_or(wup0);
         let win = wup.shape.iter().skip(1).product::<usize>();
         // hc_upmix2 (ldmatrix / cp.async tiles of 128 tokens; bit-identical) for f16 weights over many rows (BESPOKE_PF_UPMIX2=0: off)
         if let (Some(gk), true) = (self.gg_k.as_ref(), hc == 4 && h % 32 == 0 && win % 32 == 0 && wup.wtype == 0 && wup.shape[0] == hc * h
@@ -691,8 +849,8 @@ impl<'a> Engine<'a> {
         let pk = self.prefill_k.clone().expect("prefill kernels");
         let s = self.gpu.stream.clone();
         let w0 = dget(&self.dense, name)?;
-        let wd = if w0.wtype == 5 { Some(self.w5_f16(w0)?) } else { None };
-        let w = wd.as_ref().unwrap_or(w0);
+        let wd = self.w16(name, w0)?;
+        let w = wd.as_deref().unwrap_or(w0);
         let (out, inp) = (w.shape[0], w.shape.iter().skip(1).product::<usize>());
         let mode = std::env::var("BESPOKE_PF_DENSE").unwrap_or_default();
         let Some(d3) = pk.dense3h.as_ref() else { return Ok(None) };
@@ -702,16 +860,23 @@ impl<'a> Engine<'a> {
         let mut y = tmp::<f32>(&s, t * out)?;
         let (ti, oi, ii) = (t as i32, out as i32, inp as i32);
         let blocks = out.div_ceil(64) * 16;
-        let target: usize = std::env::var("BESPOKE_PF_DENSE_TARGET").ok().and_then(|v| v.parse().ok()).unwrap_or(492);
+        // the HC projections: ~328 blocks (ksplit 4 for the down GEMM; cuda L-201: 140 → 116 ms per 8k of prompt vs 492,
+        // KL 0.1485 → 0.1516); BESPOKE_PF_DENSE_TARGET overrides
+        let target: usize = std::env::var("BESPOKE_PF_DENSE_TARGET").ok().and_then(|v| v.parse().ok()).unwrap_or(328);
         let ksplit = (target / blocks.max(1)).clamp(1, (inp / 512).max(1)).min(16);
         let direct = ksplit == 1 && std::env::var("BESPOKE_PF_DENSE_COPY").as_deref() != Ok("1");
         let mut part = if direct { tmp::<f32>(&s, 1)? } else { tmp::<f32>(&s, ksplit * t * out)? };
         let ks = ksplit as i32;
         {
             let dst = if direct { &mut y } else { &mut part };
-            let mut b = s.launch_builder(d3);
+            // SD6 (cuda L-197): f16 weights through the pipelined kernel (bit-identical; BESPOKE_PF_DENSE3HP=0: off)
+            let dp = pk.dense3hp.as_ref().filter(|_| w.wtype == 0 && inp % 8 == 0 && std::env::var("BESPOKE_PF_DENSE3HP").as_deref() != Ok("0"));
+            // 128-token tiles (same split; bit-identical; BESPOKE_PF_DENSE_M128=0: off)
+            let d2 = dp.and(pk.dense3hp2.as_ref()).filter(|_| Self::m128());
+            let mut b = s.launch_builder(d2.map(|k| &k.0).or(dp).unwrap_or(d3));
             b.arg(&w.data).arg(x).arg(dst).arg(&ti).arg(&oi).arg(&ii).arg(&ks).arg(&w.wtype);
-            unsafe { b.launch(g3(out.div_ceil(64), t.div_ceil(64), ksplit, 128, 0))? };
+            let (mt, th) = if d2.is_some() { (128, 256) } else { (64, 128) };
+            unsafe { b.launch(g3(out.div_ceil(64), t.div_ceil(mt), ksplit, th, 0))? };
         }
         if !direct {
             let n = (t * out) as i32;
@@ -720,6 +885,154 @@ impl<'a> Engine<'a> {
             unsafe { b.launch(flat(t * out))? };
         }
         Ok(Some(y))
+    }
+
+    fn m128() -> bool {
+        std::env::var("BESPOKE_PF_DENSE_M128").as_deref() != Ok("0")
+    }
+
+    /// The GDN in_proj_b / _a (bf16, 48 columns each) as two segments of one hg7bf launch (dense_rows_w's bf16 hg path,
+    /// the same tiles: same outputs). None when that path would not apply. BESPOKE_PF_GDN_AB1=0: off.
+    fn gdn_ab_rows(&self, p: &str, x: &CudaSlice<f32>, t: usize) -> Result<Option<(CudaSlice<f32>, CudaSlice<f32>)>> {
+        self.bf_pair_rows(&format!("{p}.in_proj_b.weight"), &format!("{p}.in_proj_a.weight"), x, t)
+    }
+
+    /// Two bf16 linears over the same rows as two segments of one hg7bf launch (x converted once; dense_rows_w's bf16 hg
+    /// path, the same tiles: same outputs). None when that path would not apply. BESPOKE_PF_GDN_AB1=0: off.
+    fn bf_pair_rows(&self, nb: &str, na: &str, x: &CudaSlice<f32>, t: usize) -> Result<Option<(CudaSlice<f32>, CudaSlice<f32>)>> {
+        use cudarc::driver::DevicePtr;
+        let (Some(wb), Some(wa)) = (self.dense.get(nb), self.dense.get(na)) else { return Ok(None) };
+        let inp = wb.shape.iter().skip(1).product::<usize>();
+        let min_n: usize = std::env::var("BESPOKE_PF_BF_HG_MIN_N").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let mode = std::env::var("BESPOKE_PF_DENSE").unwrap_or_default();
+        if std::env::var("BESPOKE_PF_GDN_AB1").as_deref() == Ok("0") || t < 256 || t <= 8 || wb.wtype != 1 || wa.wtype != 1
+            || inp % 32 != 0 || wa.shape.iter().skip(1).product::<usize>() != inp || self.gg_k.is_none() || mode == "v1" || mode == "f32"
+            || std::env::var("BESPOKE_PF_BF_HG").as_deref() == Ok("0") || std::env::var("BESPOKE_PF_BF16X").as_deref() == Ok("0")
+            || wb.shape[0] < min_n || wa.shape[0] < min_n || Self::pf_f16(nb, wb) || Self::pf_f16(na, wa) {
+            return Ok(None);
+        }
+        let s = self.gpu.stream.clone();
+        let (ob, oa) = (wb.shape[0], wa.shape[0]);
+        let yb = tmp::<f32>(&s, t * ob)?;
+        let ya = tmp::<f32>(&s, t * oa)?;
+        let segs = [(wb.data.device_ptr(&s).0, yb.device_ptr(&s).0, ob, ob, 0), (wa.data.device_ptr(&s).0, ya.device_ptr(&s).0, oa, oa, 0)];
+        self.hg4_rows_t(x, inp, t, &segs, true)?;
+        Ok(Some((yb, ya)))
+    }
+
+    /// cuda L-205: the HC down (320) and inject (4) projections as one N = 324 split-K GEMM on hg7's 128 x 128 x 3 tiles
+    /// (CUTLASS's sm80 multistage design; the inject rows ride in the third tile's padding, so the f16 rows are read once),
+    /// then hc_reduce_dn: the splits summed in order, silu(x / div) on the down columns. Returns (down after silu, inj).
+    /// BESPOKE_PF_HC_G7=0: off; BESPOKE_PF_HC_G7_KS: the split (default 6: one wave at 1,024 rows; 6 is the old split).
+    fn hc_g7_rows(&self, p: &str, ndn: &str, nij: &str, x: &CudaSlice<u16>, t: usize, div: f32)
+                  -> Result<Option<(CudaSlice<f32>, CudaSlice<f32>)>> {
+        use cudarc::driver::DevicePtr;
+        let pk = self.prefill_k.clone().expect("prefill kernels");
+        let Some(gk) = self.gg_k.as_ref() else { return Ok(None) };
+        if std::env::var("BESPOKE_PF_HC_G7").as_deref() == Ok("0") || t < 256 {
+            return Ok(None);
+        }
+        let (wd0, wi0) = (dget(&self.dense, ndn)?, dget(&self.dense, nij)?);
+        let (nd, ni, k) = (wd0.shape[0], wi0.shape[0], wd0.shape.iter().skip(1).product::<usize>());
+        if k % 32 != 0 || wi0.shape.iter().skip(1).product::<usize>() != k || nd + ni > 384 || nd < 129 {
+            return Ok(None);
+        }
+        let s = self.gpu.stream.clone();
+        // the concatenated f16 weight [nd + ni][k], kept for the layer's micro-batches (pf_w16, same budget)
+        let key = format!("{p}.hc_dn_inj16");
+        let cached = self.pf_w16.borrow().0.get(&key).cloned();
+        let wc = match cached {
+            Some(w) => w,
+            None => {
+                let f16 = |name: &str, w0: &crate::flashnext::Dense| -> Result<Option<crate::flashnext::Dense>> {
+                    Ok(if Self::pf_f16(name, w0) { Some(self.w5_f16(w0)?) } else { None })
+                };
+                let (dd, di) = (f16(ndn, wd0)?, f16(nij, wi0)?);
+                let (wd, wi) = (dd.as_ref().unwrap_or(wd0), di.as_ref().unwrap_or(wi0));
+                if wd.wtype != 0 || wi.wtype != 0 {
+                    return Ok(None);
+                }
+                let mut buf = tmp::<u16>(&s, (nd + ni) * k)?;
+                s.memcpy_dtod(&wd.data.slice(..nd * k), &mut buf.slice_mut(..nd * k))?;
+                s.memcpy_dtod(&wi.data.slice(..ni * k), &mut buf.slice_mut(nd * k..(nd + ni) * k))?;
+                let w = std::rc::Rc::new(crate::flashnext::Dense { data: buf, wtype: 0, shape: vec![nd + ni, k] });
+                let mut c = self.pf_w16.borrow_mut();
+                let bytes = (nd + ni) * k * 2;
+                if c.1 + bytes <= pf_w16_budget() {
+                    c.0.insert(key, w.clone());
+                    c.1 += bytes;
+                }
+                w
+            }
+        };
+        let n = nd + ni;
+        let ks: usize = std::env::var("BESPOKE_PF_HC_G7_KS").ok().and_then(|v| v.parse().ok()).unwrap_or(6);
+        let part = tmp::<f32>(&s, ks * t * n)?;
+        let tiles = n.div_ceil(128);
+        let mut sg = Hg4Segs { s: [Hg4Seg { w: 0, y: 0, n: 0, tile0: 0, ldy: 0, n_off: 0 }; 4], ns: 1, _pad: 0 };
+        sg.s[0] = Hg4Seg { w: wc.data.device_ptr(&s).0, y: part.device_ptr(&s).0, n: n as i32, tile0: 0, ldy: n as i32, n_off: 0 };
+        let pp: i32 = std::env::var("BESPOKE_PF_HG4_P").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
+        let (ksi, zs, ti, ki, tiles_i) = (ks as i32, (t * n) as i64, t as i32, k as i32, tiles as i32);
+        let xp = x.device_ptr(&s).0;
+        {
+            let mut b = s.launch_builder(&gk.hg7s);
+            b.arg(&xp).arg(&sg).arg(&ti).arg(&ki).arg(&tiles_i).arg(&pp).arg(&ksi).arg(&zs);
+            unsafe { b.launch(LaunchConfig { grid_dim: ((t.div_ceil(128) * tiles) as u32, ks as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 49152 })? };
+        }
+        let mut down = tmp::<f32>(&s, t * nd)?;
+        let mut inj = tmp::<f32>(&s, t * ni)?;
+        {
+            let (ndi, ldi) = (nd as i32, n as i32);
+            let mut b = s.launch_builder(&pk.hc_reduce_dn);
+            b.arg(&part).arg(&ksi).arg(&ti).arg(&ndi).arg(&ldi).arg(&div).arg(&mut down).arg(&mut inj);
+            unsafe { b.launch(flat(t * n))? };
+        }
+        Ok(Some((down, inj)))
+    }
+
+    /// SD6: the HC down and inject projections in one pass over the f16 rows (dense_gemm3hp_inj: the inject's split-K
+    /// follows the down's: KL 0.1533 → 0.1561 for −5 % of the GEMM; opt-in BESPOKE_PF_HC_INJ=1). None when not applicable.
+    fn dense_rows_h_inj(&self, dn: &str, ij: &str, x: &CudaSlice<u16>, t: usize) -> Result<Option<(CudaSlice<f32>, CudaSlice<f32>)>> {
+        let pk = self.prefill_k.clone().expect("prefill kernels");
+        let Some(k) = pk.dense3hpi.as_ref() else { return Ok(None) };
+        if std::env::var("BESPOKE_PF_HC_INJ").as_deref() != Ok("1") || std::env::var("BESPOKE_PF_DENSE3HP").as_deref() == Ok("0")
+            || !std::env::var("BESPOKE_PF_DENSE").unwrap_or_default().is_empty() {
+            return Ok(None);
+        }
+        let s = self.gpu.stream.clone();
+        let f16w = |name: &str| -> Result<(Option<std::rc::Rc<crate::flashnext::Dense>>, &crate::flashnext::Dense)> {
+            let w0 = dget(&self.dense, name)?;
+            Ok((self.w16(name, w0)?, w0))
+        };
+        let (wdd, wd0) = f16w(dn)?;
+        let (wid, wi0) = f16w(ij)?;
+        let (wd, wi) = (wdd.as_deref().unwrap_or(wd0), wid.as_deref().unwrap_or(wi0));
+        let (out, inp) = (wd.shape[0], wd.shape.iter().skip(1).product::<usize>());
+        if wd.wtype != 0 || wi.wtype != 0 || wi.shape[0] != 4 || wi.shape.iter().skip(1).product::<usize>() != inp || inp % 8 != 0 || out >= 2048 {
+            return Ok(None);
+        }
+        let blocks = out.div_ceil(64) * 16;
+        let target: usize = std::env::var("BESPOKE_PF_DENSE_TARGET").ok().and_then(|v| v.parse().ok()).unwrap_or(328);
+        let ksplit = (target / blocks.max(1)).clamp(1, (inp / 512).max(1)).min(16);
+        let mut y = tmp::<f32>(&s, t * out)?;
+        let mut yi = tmp::<f32>(&s, t * 4)?;
+        let mut part = tmp::<f32>(&s, ksplit * t * out)?;
+        let mut parti = tmp::<f32>(&s, ksplit * t * 4)?;
+        let (ti, oi, ii, ks) = (t as i32, out as i32, inp as i32, ksplit as i32);
+        {
+            let d2 = pk.dense3hp2.as_ref().filter(|_| Self::m128());
+            let mut b = s.launch_builder(d2.map(|k| &k.1).unwrap_or(k));
+            b.arg(&wd.data).arg(x).arg(&mut part).arg(&ti).arg(&oi).arg(&ii).arg(&ks).arg(&wi.data).arg(&mut parti);
+            let (mt, th) = if d2.is_some() { (128, 256) } else { (64, 128) };
+            unsafe { b.launch(g3(out.div_ceil(64), t.div_ceil(mt), ksplit, th, 0))? };
+        }
+        for (pp, yy, n) in [(&part, &mut y, t * out), (&parti, &mut yi, t * 4)] {
+            let ni = n as i32;
+            let mut b = s.launch_builder(&pk.dense_reduce);
+            b.arg(pp).arg(yy).arg(&ni).arg(&ks);
+            unsafe { b.launch(flat(n))? };
+        }
+        Ok(Some((y, yi)))
     }
 
     /// The hyper-connection read with f16 normalized rows (cuda L-148, Strata's gr_write_norm_rs / gr_mix_r): norm (after
@@ -738,12 +1051,12 @@ impl<'a> Engine<'a> {
         let wup0 = dget(&self.dense, &format!("{p}.input_mix_weight_up.weight"))?;
         let wdn = dget(&self.dense, &format!("{p}.input_mix_weight_down.weight"))?;
         let wij = dget(&self.dense, &format!("{p}.block_inject_weight.weight"))?;
-        let ok_w = |w: &crate::flashnext::Dense| matches!(w.wtype, 0 | 3 | 5);
+        let ok_w = |w: &crate::flashnext::Dense| matches!(w.wtype, 0 | 3 | 5) || Self::pf_f16(p, w);
         if pk.dense3h.is_none() || !matches!(wn.wtype, 0 | 1) || !ok_w(wdn) || !ok_w(wij) || hc != 4 || h % 32 != 0 {
             return Ok(None);
         }
-        let wupd = if wup0.wtype == 5 { Some(self.w5_f16(wup0)?) } else { None };
-        let wup = wupd.as_ref().unwrap_or(wup0);
+        let wupd = self.w16(&format!("{p}.input_mix_weight_up.weight"), wup0)?;
+        let wup = wupd.as_deref().unwrap_or(wup0);
         let win = wup.shape.iter().skip(1).product::<usize>();
         if !(wup.wtype == 0 && win % 32 == 0 && wup.shape[0] == hc * h) {
             return Ok(None);
@@ -754,21 +1067,44 @@ impl<'a> Engine<'a> {
         {
             let (hi, hci, eps) = (h as i32, hc as i32, self.cfg.rms_norm_eps as f32);
             let null: u64 = 0;
-            let mut b = s.launch_builder(&pk.hc_norm16);
+            // HC2 (cuda L-207): one float4 per thread in registers, h / 4 threads (BESPOKE_PF_HCNORM_V=0: hc_norm16_rows)
+            let v = h % 4 == 0 && h / 4 <= 1024 && std::env::var("BESPOKE_PF_HCNORM_V").as_deref() != Ok("0");
+            let mut b = s.launch_builder(if v { &pk.hc_norm16_v } else { &pk.hc_norm16 });
             b.arg(&mut *hs).arg(&null);
             match out_inj {
                 Some((o, i)) => { b.arg(o).arg(i); }
                 None => { b.arg(&null).arg(&null); }
             }
             b.arg(&hi).arg(&hci).arg(&wn.data).arg(&wn.wtype).arg(&eps).arg(&mut rs).arg(&mut xn);
-            unsafe { b.launch(LaunchConfig { grid_dim: ((t * hc) as u32, 1, 1), block_dim: (crate::flashnext::HC_NORM_THREADS, 1, 1), shared_mem_bytes: 0 })? };
+            let threads = if v { (h / 4) as u32 } else { crate::flashnext::HC_NORM_THREADS };
+            unsafe { b.launch(LaunchConfig { grid_dim: ((t * hc) as u32, 1, 1), block_dim: (threads, 1, 1), shared_mem_bytes: 0 })? };
         }
-        let Some(mut down) = self.dense_rows_h(&format!("{p}.input_mix_weight_down.weight"), &xn, t)? else {
-            anyhow::bail!("{p}: hc16 down projection not on the split-K path");
+        if std::env::var("BESPOKE_PF_HS_RANGE").as_deref() == Ok("1") {
+            // HC3 range check: max |hs| after the inject (the values a norm-folded GEMM would read raw)
+            let mut m = s.alloc_zeros::<u32>(1)?;
+            let n = (t * hc * h) as i64;
+            let mut b = s.launch_builder(&pk.hs_absmax);
+            b.arg(&*hs).arg(&n).arg(&mut m);
+            unsafe { b.launch(LaunchConfig { grid_dim: (256, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })? };
+            let v = s.clone_dtoh(&m)?;
+            eprintln!("[hs range] {p} t {t} max |hs| {:.1}", f32::from_bits(v[0]));
+        }
+        let (ndn, nij) = (format!("{p}.input_mix_weight_down.weight"), format!("{p}.block_inject_weight.weight"));
+        let g7 = self.hc_g7_rows(p, &ndn, &nij, &xn, t, hc as f32)?;
+        let silu_done = g7.is_some();
+        let (mut down, inj0) = match g7 {
+            Some((d, i)) => (d, Some(i)),
+            None => match self.dense_rows_h_inj(&ndn, &nij, &xn, t)? {
+                Some((d, i)) => (d, Some(i)),
+                None => match self.dense_rows_h(&ndn, &xn, t)? {
+                    Some(d) => (d, None),
+                    None => anyhow::bail!("{p}: hc16 down projection not on the split-K path"),
+                },
+            },
         };
         let (len, div) = (down.len(), hc as f32);
         let n = len as i32;
-        {
+        if !silu_done {
             let silu = self.k_silu_div();
             let mut b = s.launch_builder(&silu);
             b.arg(&mut down).arg(&n).arg(&div);
@@ -777,12 +1113,32 @@ impl<'a> Engine<'a> {
         let mut mixed = tmp::<f32>(&s, t * h)?;
         {
             let (hi, ti, ini) = (h as i32, t as i32, win as i32);
-            let mut b = s.launch_builder(&gk.hc_upmix2r);
-            b.arg(&wup.data).arg(&down).arg(&*hs).arg(&rs).arg(&wn.data).arg(&wn.wtype).arg(&mut mixed).arg(&ti).arg(&hi).arg(&ini);
-            unsafe { b.launch(LaunchConfig { grid_dim: ((h / 32) as u32, t.div_ceil(128) as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 67584 })? };
+            // SD3a: the projections' f16 / bf16 copies written here (inside a prefill micro-batch; BESPOKE_PF_X16=0: off)
+            let x16 = self.pf_x16_on.get() && std::env::var("BESPOKE_PF_X16").as_deref() != Ok("0");
+            let (mh, mb) = if x16 { (Some(tmp::<u16>(&s, t * h)?), Some(tmp::<u16>(&s, t * h)?)) } else { (None, None) };
+            let null: u64 = 0;
+            let (mhp, mbp) = (mh.as_ref().map_or(null, |b| b.device_ptr(&s).0), mb.as_ref().map_or(null, |b| b.device_ptr(&s).0));
+            // HC1 (cuda L-206): token tiles fastest, w_up read ~once (BESPOKE_PF_UPMIX_RASTER=0: column blocks fastest)
+            let tf = std::env::var("BESPOKE_PF_UPMIX_RASTER").as_deref() != Ok("0");
+            let mut b = s.launch_builder(if tf { &gk.hc_upmix2rt } else { &gk.hc_upmix2r });
+            b.arg(&wup.data).arg(&down).arg(&*hs).arg(&rs).arg(&wn.data).arg(&wn.wtype).arg(&mut mixed).arg(&ti).arg(&hi).arg(&ini)
+                .arg(&mhp).arg(&mbp);
+            let grid = if tf { (t.div_ceil(128) as u32, (h / 32) as u32, 1) } else { ((h / 32) as u32, t.div_ceil(128) as u32, 1) };
+            // 40,960 B: the GEMM's double-buffered tiles; the sliced epilogue needs 16,896 (SD6: two blocks per SM)
+            unsafe { b.launch(LaunchConfig { grid_dim: grid, block_dim: (256, 1, 1), shared_mem_bytes: 40960 })? };
+            if let (Some(mh), Some(mb)) = (mh, mb) {
+                let src = mixed.device_ptr(&s).0;
+                let mut c = self.pf_x16.borrow_mut();
+                c.push((src, t * h, 0, mh));
+                c.push((src, t * h, 1, mb));
+            }
         }
-        let Some(inj) = self.dense_rows_h(&format!("{p}.block_inject_weight.weight"), &xn, t)? else {
-            anyhow::bail!("{p}: hc16 inject projection not on the split-K path");
+        let inj = match inj0 {
+            Some(i) => i,
+            None => match self.dense_rows_h(&nij, &xn, t)? {
+                Some(i) => i,
+                None => anyhow::bail!("{p}: hc16 inject projection not on the split-K path"),
+            },
         };
         Ok(Some((mixed, Some(inj))))
     }
@@ -1010,17 +1366,37 @@ impl<'a> Engine<'a> {
     }
 
     fn prefill_impl(&mut self, tokens: &[u32], ngram_ids: &[Vec<u64>], all: bool) -> Result<Vec<Vec<f32>>> {
+        if self.cache.strata {
+            self.flush_cache()?;
+            self.cache_land()?;
+        }
         let tq = std::time::Instant::now();
         self.stage_stats_report(", before a prefill");
         ensure!(!tokens.is_empty() && tokens.len() == ngram_ids.len(), "prefill: bad input");
         ensure!(self.pos + tokens.len() <= self.max_ctx, "context full");
-        self.ensure_kv(self.pos + tokens.len())?;
+        self.ensure_kv_inner(self.pos + tokens.len(), false)?;
         if std::env::var("BESPOKE_PF_TIME").is_ok() {
             eprintln!("[prefill {}] stage report + ensure_kv {:.1} ms", tokens.len(), tq.elapsed().as_secs_f64() * 1e3);
         }
         // The elastic expert slots give their VRAM back for the prefill's temporaries, and return after it.
         let tm = std::env::var("BESPOKE_PF_TIME").is_ok();
         let t0 = std::time::Instant::now();
+        // Strata policy: the residents before the prompt, most used first (put back after it, as Strata refills lent slots)
+        let held: Vec<(usize, usize)> = if self.cache.strata {
+            let ne = self.cfg.num_experts;
+            let mut v: Vec<(usize, usize)> = self.cache.map.keys().copied().collect();
+            v.sort_by(|a, b| self.cache.usage[b.0 * ne + b.1].total_cmp(&self.cache.usage[a.0 * ne + a.1]).then(a.cmp(b)));
+            v
+        } else {
+            vec![]
+        };
+        // Our policy: the residents (and scores) before the prompt, re-admitted after it (Strata's lent-slot refill;
+        // BESPOKE_PF_HELD=0: refill on demand during decode, as before)
+        let held2: Vec<((usize, usize), f64)> = if !self.cache.strata && std::env::var("BESPOKE_PF_HELD").as_deref() != Ok("0") {
+            self.cache.held()
+        } else {
+            vec![]
+        };
         self.elastic_shrink()?;
         let t1 = std::time::Instant::now();
         // BESPOKE_CUPROF_PREFILL=N: profiler capture range = the first prefill of at least N tokens (nsys
@@ -1031,7 +1407,8 @@ impl<'a> Engine<'a> {
             crate::profiler(true);
         }
         let r = self.prefill_impl_inner(tokens, ngram_ids, all);
-        { let mut wc = self.pf_wcache.borrow_mut(); wc.0.clear(); wc.1 = 0; }   // no dequantized weights held into decode
+        { let mut wc = self.pf_wcache.borrow_mut(); wc.0.clear(); wc.1 = 0; let mut w16 = self.pf_w16.borrow_mut(); w16.0.clear(); w16.1 = 0; }   // no dequantized weights held into decode
+        *self.pf_qsa.borrow_mut() = None;   // L-210: nor the pass's score scratch
         if prof {
             self.gpu.stream.synchronize()?;
             crate::profiler(false);
@@ -1040,6 +1417,12 @@ impl<'a> Engine<'a> {
         // Chunks a long prompt borrowed come back (empty) while the startup margin stays free (cuda LOG L-041).
         if self.cache.base_present() < self.cache.n_base {
             self.gpu.stream.synchronize()?;
+            // The pass's freed buffers go back to the device first (neon #6.1): measured before the trim, free VRAM left
+            // released sized chunks unrestored and elastic_grow (which trims) handed the room out as uniform slots.
+            // BESPOKE_PF_TRIM=0: the old order.
+            if std::env::var("BESPOKE_PF_TRIM").as_deref() != Ok("0") {
+                trim_mem_pool();
+            }
             let margin = std::env::var("BESPOKE_MARGIN_MIB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1536) << 20;
             let n = self.cache.restore_chunks(self.gpu, margin)?;
             if tm && n > 0 {
@@ -1047,6 +1430,35 @@ impl<'a> Engine<'a> {
             }
         }
         self.elastic_grow()?;
+        if self.cache.strata {
+            let tr = std::time::Instant::now();
+            let ne = self.cfg.num_experts;
+            // sized slots: lent chunks are carved back (a chunk release meanwhile may have uploaded their uniform carving)
+            if !self.cache.slot_layer.is_empty() {
+                self.gpu.stream.memcpy_htod(&self.cache.slot_host, &mut self.cache.slot_tab)?;
+            }
+            let mut n = self.cache.admit_keys(self.gpu, self.store, &held, &mut self.resid_host, ne)?;
+            n += self.cache.fill_ranked(self.gpu, self.store, &mut self.resid_host, ne)?;
+            if n > 0 {
+                self.gpu.stream.memcpy_htod(&self.resid_host, &mut self.resid_dev)?;
+                if tm {
+                    self.gpu.stream.synchronize()?;
+                    eprintln!("[prefill {}] Strata policy: {n} lent expert-cache slots refilled in {:.0} ms", tokens.len(), tr.elapsed().as_secs_f64() * 1e3);
+                }
+            }
+        }
+        if !held2.is_empty() {
+            let tr = std::time::Instant::now();
+            let ne = self.cfg.num_experts;
+            let n = self.cache.admit_scored(self.gpu, self.store, &held2, &mut self.resid_host, ne)?;
+            if n > 0 {
+                self.gpu.stream.memcpy_htod(&self.resid_host, &mut self.resid_dev)?;
+                if tm {
+                    self.gpu.stream.synchronize()?;
+                    eprintln!("[prefill {}] {n} lent expert-cache slots refilled with their residents in {:.0} ms", tokens.len(), tr.elapsed().as_secs_f64() * 1e3);
+                }
+            }
+        }
         // Refill the slots the prompt emptied with the best evicted experts (BESPOKE_PF_REFILL=1; neutral, cuda LOG L-093).
         if std::env::var("BESPOKE_PF_REFILL").as_deref() == Ok("1") {
             let tr = std::time::Instant::now();
@@ -1082,6 +1494,14 @@ impl<'a> Engine<'a> {
         // then crosses PCIe once per prompt.
         let mut pass: usize = std::env::var("BESPOKE_PF_PASS").ok().and_then(|v| v.parse().ok()).unwrap_or(16384);
         let _ = margin;
+        // C1 (2026-11-16): prompts ending past BESPOKE_PF_DEEP (131,072) prefill in BESPOKE_PF_PASS_DEEP-token passes
+        // (default 16,384 since L-211, after the L-210 scratch fix: 256k +7.7 %; was 8,192): free VRAM drifts down over deep 16k passes (the stream-ordered pool's reservation grows with
+        // the depth-sized temporaries) and the 200k prompt's pass at 147,456 ran out of memory; with 8k passes the
+        // 200k prompt prefills (2,042 tok/s) and decodes. Pass length doesn't change the result (L-064).
+        let deep: usize = std::env::var("BESPOKE_PF_DEEP").ok().and_then(|v| v.parse().ok()).unwrap_or(131072);
+        if self.pos + tokens.len() > deep {
+            pass = pass.min(std::env::var("BESPOKE_PF_PASS_DEEP").ok().and_then(|v| v.parse().ok()).unwrap_or(16384));
+        }
         // A requested pass size (BESPOKE_PF_PASS) is fitted to VRAM and borrows like the default; BESPOKE_PF_PASS_FORCE=1
         // takes it as is.
         if pass > 0 && std::env::var("BESPOKE_PF_PASS_FORCE").is_err() {
@@ -1106,11 +1526,14 @@ impl<'a> Engine<'a> {
             // depth, not with the pass: ~2 KiB per cell for K and V; the W5 64k OOM, L-105).
             let kv_stage = if self.layers.iter().any(|st| st.kvs.is_some()) {
                 (self.pos + tokens.len()).div_ceil(crate::flashnext::KVP) * crate::flashnext::KVP
-                    * (self.cfg.num_key_value_heads * self.cfg.head_dim * 2 + if crate::flashnext::kv_q8() { crate::flashnext::kvq_rec(&self.cfg) } else { 0 }) * 2
+                    * self.kv_stage_cell_bytes(self.rec_only_ok() && self.pos + tokens.len() > 2 * self.cfg.indexer_budget) * kv_stage_copies()
             } else {
                 0
             };
-            let mut fit = (free + spare).saturating_sub((600 << 20) + kv_stage) / (80 << 10);
+            // reserve BESPOKE_PF_FIT_RESERVE_MIB (default 800; was 600: 16k passes ran out of memory now and then with the
+            // desktop's own VRAM use on VENE, cuda L-190)
+            let fit_res: usize = std::env::var("BESPOKE_PF_FIT_RESERVE_MIB").ok().and_then(|v| v.parse().ok()).unwrap_or(800);
+            let mut fit = (free + spare).saturating_sub((fit_res << 20) + kv_stage) / (80 << 10);
             // A long prompt borrows expert-cache chunks for bigger passes (each pass streams every non-resident
             // expert once, ~1 s): down to half the base slots (cuda LOG L-041). BESPOKE_PF_BORROW=0 turns it off.
             let desired = pass.min(tokens.len());
@@ -1120,6 +1543,7 @@ impl<'a> Engine<'a> {
                 self.gpu.stream.synchronize()?;
                 let got = self.cache.release_chunks(self.gpu, (desired - fit) * (80 << 10), floor, &mut self.resid_host, n_exp)?;
                 self.gpu.stream.memcpy_htod(&self.cache.stage_addrs(), &mut self.stage_tab_dev)?;
+                if let Some(d) = self.dma.as_ref() { d.set_addrs(&self.cache.stage_addrs()); }
                 self.gpu.stream.memcpy_htod(&self.resid_host, &mut self.resid_dev)?;
                 fit += got / (80 << 10);
                 if std::env::var("BESPOKE_PF_TIME").is_ok() {
@@ -1139,8 +1563,17 @@ impl<'a> Engine<'a> {
             // off): cold rows are random NVMe reads, ~1.2 s per 16k tokens, that stalled the GPU between passes.
             let warm_on = std::env::var("BESPOKE_PF_WARM").as_deref() != Ok("0") && !self.cfg.ple_layer_ids.is_empty();
             let mut warming: Option<std::thread::JoinHandle<()>> = None;
+            // WORKPLAN B6 (cuda L-190): the first pass's n-gram gather is exposed (the next passes' are read while the
+            // previous one computes): a 16k-row first pass stalled at the PLE layer ~0.9 s for its rows. A long prompt's
+            // first pass can be cut to BESPOKE_PF_FIRST rows (default 0 = off: the extra pass cost more than it hid,
+            // fresh pf32k 14.0 → 14.7 s at 4,096).
+            let first: usize = std::env::var("BESPOKE_PF_FIRST").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+            let first = if warm_on && first > 0 && tokens.len() > 2 * first && pass > first { first } else { usize::MAX };
             while i < tokens.len() {
                 let mut t = pass.min(tokens.len() - i);
+                if i == 0 {
+                    t = t.min(first);
+                }
                 if every > 0 {
                     t = t.min((i / every + 1) * every - i);
                 }
@@ -1213,6 +1646,7 @@ impl<'a> Engine<'a> {
     /// and return T logit rows. Row-batched mixers / HC / head; the MoE runs per row through the decode path
     /// (GPU routing, no host sync).
     pub fn step_multi(&mut self, tokens: &[u32], ngram_ids: &[Vec<u64>]) -> Result<Vec<Vec<f32>>> {
+        self.cache_land()?;
         let c = self.cfg.clone();
         let (h, hc, t) = (c.hidden_size, c.hc_count, tokens.len());
         ensure!((1..=8).contains(&t) && ngram_ids.len() == t, "step_multi: 1..=8 tokens");
@@ -1264,8 +1698,11 @@ impl<'a> Engine<'a> {
     /// Batched decode step, graph-captured per (T, QSA bucket): same math as `step_multi`, built from the decode
     /// kernels (positions come from the per-row scalars on the device) so a graph replays at any position.
     pub fn step_multi2(&mut self, tokens: &[u32], ngram_ids: &[Vec<u64>]) -> Result<Vec<Vec<f32>>> {
+        let hzp = std::time::Instant::now();
         self.flush_cache()?;
+        self.cache_land()?;
         self.gdn_settle()?;
+        let t_pre = hzp.elapsed();
         let c = self.cfg.clone();
         let (h, hc, t) = (c.hidden_size, c.hc_count, tokens.len());
         ensure!((1..=8).contains(&t) && ngram_ids.len() == t, "step_multi2: 1..=8 tokens");
@@ -1276,25 +1713,37 @@ impl<'a> Engine<'a> {
         let ratio = c.indexer_compress_ratio;
         let hz0 = std::time::Instant::now();
         let mut t_emb = std::time::Duration::ZERO;
+        // Strata's PLE flag (default since cuda L-183: bit-identical, in-run ~1 %; BESPOKE_PLE_FLAG=0 / feature noplef: off): with graphs, the n-gram rows are read after the launch while the
+        // graph runs the layers before the PLE layer (ple_wait holds it there); otherwise first, as before.
+        let graphs_pre = self.prof.is_none() && std::env::var("BESPOKE_GRAPH").as_deref() != Ok("0")
+            && (p0 + 1 <= c.indexer_budget) == (p0 + t <= c.indexer_budget);
+        let defer = graphs_pre && !c.ple_layer_ids.is_empty()
+            && std::env::var("BESPOKE_PLE_FLAG").as_deref() != Ok("0") && !bespoke_cpu::ab_feature("noplef");
+        self.ple_defer = defer;
+        if defer {
+            self.ple_ctr = self.ple_ctr.wrapping_add(1);
+        }
         // Every row's n-gram rows in one parallel batch (D.S W1.1: sequential reads were ~1.1 ms per verify).
         let tn = std::time::Instant::now();
         let all_ids: Vec<u64> = ngram_ids.iter().flatten().copied().collect();
-        let mut ng_rows = self.ngram.rows(&all_ids)?.into_iter();
-        let t_ng = tn.elapsed();
+        let mut ng_rows = if defer { vec![].into_iter() } else { self.ngram.rows(&all_ids)?.into_iter() };
+        let mut t_ng = tn.elapsed();
         for (r, &tok) in tokens.iter().enumerate() {
             let ta = std::time::Instant::now();
             let emb = if self.emb_tab == 0 { self.ck.row_f32(&format!("{P}.embed_tokens.weight"), tok as usize)? } else { vec![] };
             let tb = std::time::Instant::now();
             let mut ng = Vec::with_capacity(c.ple_embed_dim);
-            for _ in &ngram_ids[r] {
-                ng.extend(ng_rows.next().unwrap());
+            if !defer {
+                for _ in &ngram_ids[r] {
+                    ng.extend(ng_rows.next().unwrap());
+                }
             }
             t_emb += tb - ta;
             let n_vis = p0 + r + 1;
             let dense = n_vis <= c.indexer_budget;
             let nb = n_vis / ratio;
             let n_sel = if dense { n_vis } else { c.indexer_budget + (n_vis - nb * ratio) };
-            let prm = [(p0 + r) as i32, n_vis as i32, n_sel as i32, nb as i32, n_sel.div_ceil(64) as i32, 0, 0, tok as i32];
+            let prm = [(p0 + r) as i32, n_vis as i32, n_sel as i32, nb as i32, n_sel.div_ceil(64) as i32, if r == 0 { self.ple_ctr } else { 0 }, 0, tok as i32];
             unsafe {
                 if self.emb_tab == 0 {
                     for st in 0..hc {
@@ -1310,16 +1759,50 @@ impl<'a> Engine<'a> {
         let first_dense = p0 + 1 <= c.indexer_budget;
         let last_dense = p0 + t <= c.indexer_budget;
         let graphs_on = self.prof.is_none() && std::env::var("BESPOKE_GRAPH").as_deref() != Ok("0") && first_dense == last_dense;
-        let key = (t, (!first_dense) as usize);
+        // one graph set per in-run A/B arm (BESPOKE_AB): capture-time choices follow the arm
+        let key = (t, (!first_dense) as usize + 2 * bespoke_cpu::ab_arm() as usize);
         if graphs_on {
             if !self.graphs_m.contains_key(&key) {
+                if crate::flashnext::vram_log_on() {
+                    crate::flashnext::vram_log(&format!("verify graph capture ({t} rows, pos {p0})"));
+                }
+                if std::env::var("BESPOKE_AB").is_ok() {
+                    eprintln!("[ab] verify graph capture t {t} key {key:?} arm {}", bespoke_cpu::ab_arm());
+                }
+                self.copy_tail.borrow_mut().take();
                 s.begin_capture(cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
                 let r = self.step_body_multi(t, p0);
+                let _ = self.join_copy();
                 let g = s.end_capture(cudarc::driver::sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH)?;
                 r?;
                 self.graphs_m.insert(key, g.ok_or_else(|| anyhow!("empty graph"))?);
             }
             self.graphs_m[&key].launch()?;
+            if defer {
+                // the rows while the graph runs, then the flag (after the rows are visible: release ordering)
+                let tn = std::time::Instant::now();
+                let rows = match self.ngram.rows(&all_ids) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        // never leave the graph spinning: raise the flag, then fail
+                        unsafe { std::ptr::write_volatile(self.ple_flag, self.ple_ctr) };
+                        let _ = s.synchronize();
+                        return Err(e);
+                    }
+                };
+                let mut it = rows.into_iter();
+                for r in 0..t {
+                    let mut ng = Vec::with_capacity(c.ple_embed_dim);
+                    for _ in &ngram_ids[r] {
+                        ng.extend(it.next().unwrap());
+                    }
+                    unsafe { std::ptr::copy_nonoverlapping(ng.as_ptr(), self.ng_m_host.add(r * c.ple_embed_dim), ng.len()) };
+                }
+                std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                unsafe { std::ptr::write_volatile(self.ple_flag, self.ple_ctr) };
+                std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                t_ng = tn.elapsed();
+            }
         } else {
             self.step_body_multi(t, p0)?;
         }
@@ -1333,29 +1816,44 @@ impl<'a> Engine<'a> {
         self.spec_toks = tokens.to_vec();
         s.synchronize()?;
         let hz3 = std::time::Instant::now();
-        let lg = if self.cands_mode {
+        let lg = if self.cands_mode && Self::cands_graph_on() && self.cands_dev != 0 {
+            let h = unsafe { std::slice::from_raw_parts(self.cands_host as *const i32, t * 64) };
+            let h: Vec<i32> = h.iter().map(|x| unsafe { std::ptr::read_volatile(x) }).collect();
+            self.last_cands = Self::parse_cands(&h, t);
+            vec![]
+        } else if self.cands_mode {
             self.last_cands = self.topk_rows(&self.logits_m_dev, t)?;
             vec![]
         } else {
             s.clone_dtoh(&self.logits_m_dev.slice(0..t * c.vocab_size))?
         };
         let hz4 = std::time::Instant::now();
-        if std::env::var("BESPOKE_HOST_TIME").is_ok() {
-            use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-            static N: AtomicU64 = AtomicU64::new(0);
-            static A: [AtomicU64; 6] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
-            for (i, d) in [hz1 - hz0, hz2 - hz1, hz3 - hz2, hz4 - hz3, t_emb, t_ng].iter().enumerate() {
-                A[i].fetch_add(d.as_nanos() as u64, Relaxed);
-            }
-            if N.fetch_add(1, Relaxed) % 64 == 63 {
-                let f = |i: usize| A[i].swap(0, Relaxed) as f64 / 64e6;
-                eprintln!("[step_multi2] host prep {:.2} ms (embedding {:.2}, n-gram rows {:.2}, {} ids per row), launch {:.2} ms, GPU wait {:.2} ms, logits copy {:.2} ms",
-                          f(0), f(4), f(5), ngram_ids[0].len(), f(1), f(2), f(3));
-            }
-        }
         self.route_rows = tokens.len();
         self.cache_update_deferred()?;
         self.route_rows = 1;
+        if std::env::var("BESPOKE_HOST_TIME").is_ok() {
+            use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+            static N: AtomicU64 = AtomicU64::new(0);
+            static A: [AtomicU64; 8] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+                                        AtomicU64::new(0), AtomicU64::new(0)];
+            for (i, d) in [hz1 - hz0, hz2 - hz1, hz3 - hz2, hz4 - hz3, t_emb, t_ng, t_pre, hz4.elapsed()].iter().enumerate() {
+                A[i].fetch_add(d.as_nanos() as u64, Relaxed);
+            }
+            // experts staged over PCIe in this verify (the planner's slot counter, all layers)
+            static ST: AtomicU64 = AtomicU64::new(0);
+            if let Ok(v) = s.clone_dtoh(&self.stage_ctr) {
+                ST.fetch_add(v[0].max(0) as u64, Relaxed);
+            }
+            if N.load(Relaxed) % 64 == 63 {
+                eprintln!("[step_multi2] PCIe-staged experts per verify {:.2} ({:.3} per layer)", ST.load(Relaxed) as f64 / 64.0,
+                          ST.swap(0, Relaxed) as f64 / 64.0 / c.num_hidden_layers as f64);
+            }
+            if N.fetch_add(1, Relaxed) % 64 == 63 {
+                let f = |i: usize| A[i].swap(0, Relaxed) as f64 / 64e6;
+                eprintln!("[step_multi2] flush/land/settle {:.2} ms, host prep {:.2} ms (embedding {:.2}, n-gram rows {:.2}, {} ids per row), launch {:.2} ms, GPU wait {:.2} ms, logits copy {:.2} ms, cache update {:.2} ms",
+                          f(6), f(0), f(4), f(5), ngram_ids[0].len(), f(1), f(2), f(3), f(7));
+            }
+        }
         if self.cands_mode {
             return Ok(vec![vec![]; t]);
         }
@@ -1366,6 +1864,17 @@ impl<'a> Engine<'a> {
     fn spec_buffers(&mut self) -> Result<()> {
         let c = self.cfg.clone();
         let s = self.gpu.stream.clone();
+        if self.cands_host == 0 {
+            // the verify graph's candidates in mapped host memory (cuda L-185)
+            let mut p: *mut std::ffi::c_void = std::ptr::null_mut();
+            let r = unsafe { cudarc::driver::sys::cuMemHostAlloc(&mut p, 8 * 64 * 4, cudarc::driver::sys::CU_MEMHOSTALLOC_DEVICEMAP) };
+            ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "cuMemHostAlloc (candidates): {r:?}");
+            let mut d: cudarc::driver::sys::CUdeviceptr = 0;
+            let r = unsafe { cudarc::driver::sys::cuMemHostGetDevicePointer_v2(&mut d, p, 0) };
+            ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "cuMemHostGetDevicePointer (candidates): {r:?}");
+            self.cands_host = p as usize;
+            self.cands_dev = d;
+        }
         if Self::gdn_commit_on() {
             // D.S.W11 G1: per-row terms at 8-row capacity (layer-major) and the per-GDN-layer state pointer tables,
             // instead of the snapshot (113 MB) and the per-layer rollback inputs.
@@ -1426,11 +1935,13 @@ impl<'a> Engine<'a> {
             if graphs_on {
                 let key = (0usize, keep);
                 if !self.graphs_rb.contains_key(&key) {
+                    self.copy_tail.borrow_mut().take();
                     s.begin_capture(cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
                     let r = self.gdn_commit_launch(keep).and_then(|_| {
                         s.memcpy_dtod(&self.hs_m_dev.slice((keep - 1) * row..keep * row), &mut self.last_hs)?;
                         Ok(())
                     });
+                    let _ = self.join_copy();
                     let g = s.end_capture(cudarc::driver::sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH)?;
                     r?;
                     self.graphs_rb.insert(key, g.ok_or_else(|| anyhow!("empty graph"))?);
@@ -1443,10 +1954,10 @@ impl<'a> Engine<'a> {
             self.gdn_pending = None;
             self.pos = p0 + keep;
             self.spec_last = (p0, keep);
-            return self.flush_cache();
+            return self.flush_or_defer();
         }
         if keep == t {
-            return self.flush_cache();
+            return self.flush_or_defer();
         }
         // The restore + replay has no position-dependent arguments: one graph per (rows, kept rows) removes ~150 eager
         // launches and copies per rejected round from the host's clock (L-112). Same kernels in the same order.
@@ -1456,8 +1967,10 @@ impl<'a> Engine<'a> {
             let s = self.gpu.stream.clone();
             let key = (t, keep);
             if !self.graphs_rb.contains_key(&key) {
+                self.copy_tail.borrow_mut().take();
                 s.begin_capture(cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
                 let r = self.spec_rollback_body(keep);
+                let _ = self.join_copy();
                 let g = s.end_capture(cudarc::driver::sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH)?;
                 r?;
                 self.graphs_rb.insert(key, g.ok_or_else(|| anyhow!("empty graph"))?);
@@ -1469,6 +1982,22 @@ impl<'a> Engine<'a> {
         self.pos = p0 + keep;
         self.spec_last = (p0, keep);
         // The deferred cache update runs on the host while the GPU executes the rollback.
+        self.flush_or_defer()
+    }
+
+    /// cuda L-183: a verify's deferred cache update (cache_apply: Strata's adaptation decisions, copies queued) left
+    /// pending at accept and run while the GPU computes the next round's first draft (mtp_run), off the round's host
+    /// path; every other entry (step, prefill, the next verify) still flushes first. Nothing the draft reads changes:
+    /// the cache's tables land at the next window start. BESPOKE_FLUSH_LATE=0 / feature flushearly: flush at accept.
+    pub(crate) fn flush_late() -> bool {
+        static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *V.get_or_init(|| std::env::var("BESPOKE_FLUSH_LATE").as_deref() != Ok("0")) && !bespoke_cpu::ab_feature("flushearly")
+    }
+
+    fn flush_or_defer(&mut self) -> Result<()> {
+        if Self::flush_late() && self.has_mtp() {
+            return Ok(());
+        }
         self.flush_cache()
     }
 
@@ -1546,7 +2075,9 @@ impl<'a> Engine<'a> {
         };
         cp(self.prm_m_dev.device_ptr(&s).0, self.prm_m_host as *const _, 8 * 8 * 4)?;
         self.emb_stage_into(&s, self.prm_m_dev.device_ptr(&s).0, self.emb_m_dev.device_ptr(&s).0, self.emb_m_host, t, c.hc_count)?;
-        cp(self.ng_m_dev.device_ptr(&s).0, self.ng_m_host as *const _, t * c.ple_embed_dim * 4)?;
+        if !self.ple_defer {
+            cp(self.ng_m_dev.device_ptr(&s).0, self.ng_m_host as *const _, t * c.ple_embed_dim * 4)?;
+        }
         s.memset_zeros(&mut self.stage_ctr)?;
         // Recurrent state before this step (for speculation rollback; not needed with D.S.W11 G1's commit).
         let commit = Self::gdn_commit_on();
@@ -1567,33 +2098,81 @@ impl<'a> Engine<'a> {
         s.memcpy_dtod(&self.emb_m_dev.slice(0..t * row), &mut hs)?;
         let prm_base = self.prm_m_dev.device_ptr(&s).0;
         self.mark("m_setup")?;
+        if let Some(m) = self.mix_ts.as_mut() {
+            m.i = 0;
+        }
+        self.mts("start")?;
         for l in 0..crate::flashnext::debug_layers(c.num_hidden_layers) {
+            let qsa = c.layer_types[l] == "full_attention";
             if c.ple_layer_ids.contains(&(l + 1)) {
+                if self.ple_defer {
+                    // Strata's PLE flag: wait here (not before the embedding) for the host's n-gram rows, then copy them
+                    let (fl, pb) = (self.ple_flag_dev, prm_base);
+                    let mut b = s.launch_builder(&self.k.ple_wait);
+                    b.arg(&fl).arg(&pb);
+                    unsafe { b.launch(cudarc::driver::LaunchConfig { grid_dim: (1, 1, 1), block_dim: (1, 1, 1), shared_mem_bytes: 0 })? };
+                    cp(self.ng_m_dev.device_ptr(&s).0, self.ng_m_host as *const _, t * c.ple_embed_dim * 4)?;
+                }
                 if !commit {
                     let mut ph = self.spec_ple_hs.take().unwrap();
                     s.memcpy_dtod(&hs, &mut ph.slice_mut(0..t * row))?;
                     self.spec_ple_hs = Some(ph);
                 }
-                for r in 0..t {
-                    let mut hr = tmp::<f32>(&s, row)?;
-                    s.memcpy_dtod(&hs.slice(r * row..(r + 1) * row), &mut hr)?;
-                    let mut ng = tmp::<f32>(&s, c.ple_embed_dim)?;
-                    s.memcpy_dtod(&self.ng_m_dev.slice(r * c.ple_embed_dim..(r + 1) * c.ple_embed_dim), &mut ng)?;
-                    self.ple_core_m(l, &mut hr, &ng, if commit { Some(r) } else { None })?;
-                    s.memcpy_dtod(&hr, &mut hs.slice_mut(r * row..(r + 1) * row))?;
+                // cuda L-183: all rows at once (ple_core_rows; BESPOKE_PLE_ROWS=0 or feature plerow: row by row)
+                if commit && t > 1 && std::env::var("BESPOKE_PLE_ROWS").as_deref() != Ok("0") && !bespoke_cpu::ab_feature("plerow") {
+                    let mut ng = tmp::<f32>(&s, t * c.ple_embed_dim)?;
+                    s.memcpy_dtod(&self.ng_m_dev.slice(0..t * c.ple_embed_dim), &mut ng)?;
+                    self.ple_core_rows(l, &mut hs, &ng, t)?;
+                } else {
+                    for r in 0..t {
+                        let mut hr = tmp::<f32>(&s, row)?;
+                        s.memcpy_dtod(&hs.slice(r * row..(r + 1) * row), &mut hr)?;
+                        let mut ng = tmp::<f32>(&s, c.ple_embed_dim)?;
+                        s.memcpy_dtod(&self.ng_m_dev.slice(r * c.ple_embed_dim..(r + 1) * c.ple_embed_dim), &mut ng)?;
+                        self.ple_core_m(l, &mut hr, &ng, if commit { Some(r) } else { None })?;
+                        s.memcpy_dtod(&hr, &mut hs.slice_mut(r * row..(r + 1) * row))?;
+                    }
                 }
             }
             self.mark("m_ple")?;
+            self.mts("ple")?;
             let attn = c.layer_types[l] == "full_attention";
             let (mixed, inj) = self.gated_residual_rows(&format!("{P}.layers.{l}.attn_hyper_connection"), &hs, t, true)?;
             self.mark("m_hc")?;
+            self.mts(if qsa { "Q hc0 norm+down" } else { "G hc0 norm+down" })?;
             let out = if attn {
                 let p = format!("{P}.layers.{l}.self_attn");
-                let mut pr = self.lins(&[format!("{p}.q_proj"), format!("{p}.k_proj"), format!("{p}.v_proj"), format!("{p}.indexer.index_qk_proj")], &mixed, t)?;
-                let (qk, v_raw, k_raw, q_raw) = (pr.pop().unwrap(), pr.pop().unwrap(), pr.pop().unwrap(), pr.pop().unwrap());
-                let (nq, nk, ni) = (q_raw.len() / t, k_raw.len() / t, qk.len() / t);
+                // Strata's side mixer (BESPOKE_QSA_BRANCH / A/B feature qsabranch): the indexer (its projection, each row's
+                // index key / query, block scores, top-k) on a branch of the graph beside the q / k / v projections and
+                // the K / V append; joined before the selected pages are resolved. The selection buffer comes from the main
+                // stream (freed there, after its readers); the branch's own temporaries live and die on the branch.
+                let branch = crate::flashnext::qsa_branch_on() && (p0 + 1 <= c.indexer_budget) == (p0 + t <= c.indexer_budget);
+                let (q_raw, k_raw, v_raw, qk, pre) = if branch {
+                    let max_sel = c.indexer_budget + c.indexer_compress_ratio;
+                    let mut sel = tmp::<i32>(&s, t * max_sel)?;
+                    let ms = self.mix_stream.clone();
+                    let e0 = s.record_event(None)?;
+                    ms.wait(&e0)?;
+                    *self.st_over.borrow_mut() = Some(ms.clone());
+                    let qk = self.lins(&[format!("{p}.indexer.index_qk_proj")], &mixed, t);
+                    *self.st_over.borrow_mut() = None;
+                    let qk = qk?.pop().unwrap();
+                    self.qsa_index_select(l, &qk, t, prm_base, p0, &mut sel, &ms)?;
+                    // everything on the branch (the projection's free included) before the join's event
+                    drop(qk);
+                    let e1 = ms.record_event(None)?;
+                    let mut pr = self.lins(&[format!("{p}.q_proj"), format!("{p}.k_proj"), format!("{p}.v_proj")], &mixed, t)?;
+                    let (v_raw, k_raw, q_raw) = (pr.pop().unwrap(), pr.pop().unwrap(), pr.pop().unwrap());
+                    (q_raw, k_raw, v_raw, None, Some((sel, e1)))
+                } else {
+                    let mut pr = self.lins(&[format!("{p}.q_proj"), format!("{p}.k_proj"), format!("{p}.v_proj"), format!("{p}.indexer.index_qk_proj")], &mixed, t)?;
+                    let (qk, v_raw, k_raw, q_raw) = (pr.pop().unwrap(), pr.pop().unwrap(), pr.pop().unwrap(), pr.pop().unwrap());
+                    (q_raw, k_raw, v_raw, Some(qk), None)
+                };
+                self.mts("Q q/k/v/idx proj")?;
+                let (nq, nk, ni) = (q_raw.len() / t, k_raw.len() / t, qk.as_ref().map(|x| x.len() / t).unwrap_or(0));
                 let na = c.num_attention_heads * c.head_dim;
-                let att = if let Some(att) = self.attention_rows_core(l, &q_raw, &k_raw, &v_raw, &qk, t, prm_base, p0)? {
+                let att = if let Some(att) = self.attention_rows_core(l, &q_raw, &k_raw, &v_raw, qk.as_ref(), t, prm_base, p0, pre)? {
                     att
                 } else {
                 let mut att = tmp::<f32>(&s, t * na)?;
@@ -1603,7 +2182,7 @@ impl<'a> Engine<'a> {
                         &q_raw.slice(r * nq..(r + 1) * nq),
                         &k_raw.slice(r * nk..(r + 1) * nk),
                         &v_raw.slice(r * nk..(r + 1) * nk),
-                        &qk.slice(r * ni..(r + 1) * ni),
+                        &qk.as_ref().ok_or_else(|| anyhow!("BESPOKE_QSA_BRANCH needs the rows attention path"))?.slice(r * ni..(r + 1) * ni),
                         prm_base + (r * 8 * 4) as u64,
                         p0 + r,
                     )?;
@@ -1611,13 +2190,41 @@ impl<'a> Engine<'a> {
                 }
                 att
                 };
-                self.lin_rows(&format!("{p}.o_proj"), &att, t)?
+                self.mts("Q attention core")?;
+                let o = self.lin_rows(&format!("{p}.o_proj"), &att, t)?;
+                self.mts("Q out-proj")?;
+                o
             } else {
                 let p = format!("{P}.layers.{l}.linear_attn");
                 // D.S.W11 G2 (with the G1 verify): qkv and z in one count-2 launch sequence.
                 let qz = if commit && self.dense.contains_key(&format!("{p}.in_proj_ab.weight")) { self.lin_qz(l, &mixed, t)? } else { None };
+                let abn = format!("{p}.in_proj_ab.weight");
+                // cuda L-185 (Strata's side mixer, SIDE_MIXER=2 on sm_86): the a / b gates on one side stream and the z
+                // projection on another, beside qkv (z is read only after the recurrence); each output the in-line
+                // launch's. Opt-in (BESPOKE_GDN_SIDE=1 / feature gdnside): token-exact but no gain in-run on the 3090
+                // (two memory-bound projections side by side), cuda L-185.
+                let side = commit && qz.is_none() && self.dense.contains_key(&abn)
+                    && (std::env::var("BESPOKE_GDN_SIDE").as_deref() == Ok("1") || bespoke_cpu::ab_feature("gdnside"));
+                let mut side_ab: Option<CudaSlice<f32>> = None;
+                let (sa, sb) = (self.mix_stream.clone(), self.sh_stream.clone());
                 let (qkv, z) = if qz.is_some() {
                     (tmp::<f32>(&s, 1)?, tmp::<f32>(&s, 1)?)
+                } else if side {
+                    let ev = s.record_event(None)?;
+                    sa.wait(&ev)?;
+                    sb.wait(&ev)?;
+                    *self.st_over.borrow_mut() = Some(sa.clone());
+                    let ab = self.gemv_t(&abn, &mixed, t);
+                    *self.st_over.borrow_mut() = Some(sb.clone());
+                    let zr = self.lins(&[format!("{p}.in_proj_z")], &mixed, t);
+                    *self.st_over.borrow_mut() = None;
+                    side_ab = Some(ab?);
+                    let z = zr?.pop().unwrap();
+                    let qkv = self.lins(&[format!("{p}.in_proj_qkv")], &mixed, t)?.pop().unwrap();
+                    let (ea, eb) = (sa.record_event(None)?, sb.record_event(None)?);
+                    s.wait(&ea)?;
+                    s.wait(&eb)?;
+                    (qkv, z)
                 } else {
                     {
                         let mut pr = self.lins(&[format!("{p}.in_proj_qkv"), format!("{p}.in_proj_z")], &mixed, t)?;
@@ -1625,21 +2232,39 @@ impl<'a> Engine<'a> {
                         (pr.pop().unwrap(), z)
                     }
                 };
+                self.mts("G qkv/z proj")?;
                 // D.S.W11 G2 with the G1 verify: one GEMV over the merged in_proj_ab rows, a / b read at row stride 2·nv.
-                let abn = format!("{p}.in_proj_ab.weight");
                 if commit && self.dense.contains_key(&abn) {
                     let nv = c.linear_num_value_heads;
-                    let ab = self.gemv_t(&abn, &mixed, t)?;
+                    let ab = match side_ab.take() {
+                        Some(ab) => ab,
+                        None => self.gemv_t(&abn, &mixed, t)?,
+                    };
+                    self.mts("G ab proj")?;
                     let outs = match qz.as_ref() {
                         // qkv rows contiguous at [0, t·nq), z rows at stride nq after them.
                         Some((y, nq)) => self.gdn_core_rows_m(l, &y.slice(0..t * nq), &y.slice(t * nq..), &ab.slice(..), &ab.slice(nv..), t, true, 2 * nv, *nq)?,
                         None => self.gdn_core_rows_m(l, &qkv.slice(..), &z.slice(..), &ab.slice(..), &ab.slice(nv..), t, true, 2 * nv, 0)?,
                     };
+                    self.mts("G conv+rec core")?;
+                    if side {
+                        // the branches' buffers are freed on their streams after the core read them, then they rejoin
+                        let ev = s.record_event(None)?;
+                        sa.wait(&ev)?;
+                        sb.wait(&ev)?;
+                        drop((ab, z));
+                        let (ea, eb) = (sa.record_event(None)?, sb.record_event(None)?);
+                        s.wait(&ea)?;
+                        s.wait(&eb)?;
+                    }
                     let o = self.lin_rows(&format!("{p}.out_proj"), &outs, t)?;
+                    self.mts("G out-proj")?;
                     self.mark("m_gdn")?;
                     self.inject_rows(&mut hs, &o, inj.as_ref().unwrap(), t)?;
+                    self.mts("G hc0 up")?;
                     let (mixed2, inj2) = self.gated_residual_rows(&format!("{P}.layers.{l}.mlp_hyper_connection"), &hs, t, true)?;
                     self.mark("m_hc")?;
+                    self.mts("G hc1 norm+down")?;
                     // As the common tail below (t >= 2 in a verify; BESPOKE_MOE_MULTI=0 keeps the per-row MoE).
                     let mo = if t > 1 && std::env::var("BESPOKE_MOE_MULTI").as_deref() != Ok("0") {
                         self.moe_multi(l, &mixed2, t)?
@@ -1653,7 +2278,9 @@ impl<'a> Engine<'a> {
                         }
                         mo
                     };
+                    self.mts("G moe")?;
                     self.inject_rows(&mut hs, &mo, inj2.as_ref().unwrap(), t)?;
+                    self.mts("G hc1 up")?;
                     self.mark("m_moe")?;
                     continue;
                 }
@@ -1690,8 +2317,10 @@ impl<'a> Engine<'a> {
             };
             self.mark(if attn { "m_attn" } else { "m_gdn" })?;
             self.inject_rows(&mut hs, &out, inj.as_ref().unwrap(), t)?;
+            self.mts(if qsa { "Q hc0 up" } else { "G hc0 up" })?;
             let (mixed, inj) = self.gated_residual_rows(&format!("{P}.layers.{l}.mlp_hyper_connection"), &hs, t, true)?;
             self.mark("m_hc")?;
+            self.mts(if qsa { "Q hc1 norm+down" } else { "G hc1 norm+down" })?;
             let mo = if t > 1 && std::env::var("BESPOKE_MOE_MULTI").as_deref() != Ok("0") {
                 self.moe_multi(l, &mixed, t)?
             } else {
@@ -1704,14 +2333,22 @@ impl<'a> Engine<'a> {
                 }
                 mo
             };
+            self.mts(if qsa { "Q moe" } else { "G moe" })?;
             self.inject_rows(&mut hs, &mo, inj.as_ref().unwrap(), t)?;
+            self.mts(if qsa { "Q hc1 up" } else { "G hc1 up" })?;
             self.mark("m_moe")?;
         }
         s.memcpy_dtod(&hs, &mut self.hs_m_dev.slice_mut(0..t * row))?;
         s.memcpy_dtod(&hs.slice((t - 1) * row..t * row), &mut self.last_hs)?;
         let (mixed, _) = self.gated_residual_rows(&format!("{P}.hyper_connection_mixer"), &hs, t, false)?;
+        self.mts("head hc")?;
         let lg = self.lin_rows("lm_head", &mixed, t)?;
         s.memcpy_dtod(&lg, &mut self.logits_m_dev.slice_mut(0..t * c.vocab_size))?;
+        if Self::cands_graph_on() && self.cands_dev != 0 {
+            // WORKPLAN P1a: the rows' top-32 candidates in the graph, into mapped host memory
+            self.topk_rows_into(&s, &lg, t, self.cands_dev)?;
+        }
+        self.mts("head lm")?;
         Ok(())
     }
 
@@ -1720,9 +2357,35 @@ impl<'a> Engine<'a> {
     fn prefill_pass(&mut self, tokens: &[u32], ngram_ids: &[Vec<u64>], logits: u8) -> Result<Vec<Vec<f32>>> {
         // KV streaming (Phase K): one staging copy per layer for the whole pass, dropped when the pass ends.
         self.kv_pf_end = self.pos + tokens.len();
+        // L-211: a pass that starts past the indexer budget runs every micro-batch on the int8 sparse path, which reads
+        // only the KV records: no f16 staging copy and no per-pass dequantization of the prefix
+        self.pf_rec_only.set(self.rec_only_ok() && self.pos >= self.cfg.indexer_budget);
+        if crate::flashnext::vram_log_on() {
+            crate::flashnext::vram_log(&format!("prefill pass start (pos {}, {} tokens)", self.pos, tokens.len()));
+        }
         let r = self.prefill_pass_inner(tokens, ngram_ids, logits);
         self.kv_pf_done();
+        self.pf_rec_only.set(false);
+        if crate::flashnext::vram_log_on() {
+            crate::flashnext::vram_log(&format!("prefill pass end (pos {}){}", self.pos, if r.is_err() { " FAILED" } else { "" }));
+        }
         r
+    }
+
+    /// L-211: records-only staging is possible (q8 KV with q8-record VRAM pages, the int8 prefill attention; the pass
+    /// start decides the rest). BESPOKE_KV_STAGE_F16=1: always the f16 copy.
+    fn rec_only_ok(&self) -> bool {
+        let c = &self.cfg;
+        crate::flashnext::kv_q8() && self.kv_vram8_on() && std::env::var("BESPOKE_PF_ATTN_Q8").as_deref() != Ok("0")
+            && std::env::var("BESPOKE_KV_STAGE_F16").as_deref() != Ok("1")
+            && c.num_attention_heads == 12 * c.num_key_value_heads && c.head_dim == 256
+    }
+
+    /// Bytes per KV cell of a pass's staging copy (K and V): records only (L-211) or f16 + records.
+    fn kv_stage_cell_bytes(&self, rec_only: bool) -> usize {
+        let c = &self.cfg;
+        let rec = if crate::flashnext::kv_q8() { crate::flashnext::kvq_rec(c) } else { 0 };
+        if rec_only { rec * 2 } else { (c.num_key_value_heads * c.head_dim * 2 + rec) * 2 }
     }
 
     fn prefill_pass_inner(&mut self, tokens: &[u32], ngram_ids: &[Vec<u64>], logits: u8) -> Result<Vec<Vec<f32>>> {
@@ -1833,8 +2496,31 @@ impl<'a> Engine<'a> {
         // Reserve for what the pass still allocates (mixer micro-batches, MoE chunk buffers, per-token MoE outputs /
         // router logits). Measured with BESPOKE_PF_MEM (pool off, 8k prompt): ~300 MB + ~59 KB per token (cuda LOG
         // L-041); 320 MB + 64 KB per token. The old 450 MB + 16 KB per token ran a 16k-token pass out of memory.
+        // KV streaming (C1, 2026-11-16): the layer's staging copy up to the pass's end is allocated after the pool, and grows
+        // with depth (~3.1 KB per cell with q8 records: ~460 MB at 147k) — left out, the first pass past 131,072 of a
+        // 200k prompt ran out of memory in the shared expert's output (BESPOKE_VRAM_LOG named prefill.rs gg_rows_gemm).
+        let kv_stage = if self.layers.iter().any(|st| st.kvs.is_some()) {
+            self.kv_pf_end.max(p0 + t).div_ceil(crate::flashnext::KVP) * crate::flashnext::KVP
+                * self.kv_stage_cell_bytes(self.pf_rec_only.get()) * kv_stage_copies()
+        } else {
+            0
+        };
+        // The QSA block scores of an attention micro-batch (ub rows × context / ratio floats) grow with depth too (~200 MB
+        // at 200k; the 200k prompt's last pass ran out of memory there once the staging copy was counted).
+        let qsa_scores = if p0 + t > c.indexer_budget { ub.min(t) * (p0 + t) / c.indexer_compress_ratio.max(1) * 4 } else { 0 };
+        // L-210: one scratch for the pass's block scores, sized for its deepest micro-batch and allocated here (before
+        // the pool is sized from free VRAM, so it is counted there): every attention layer and micro-batch reuses it.
+        // Allocated per micro-batch, each a little larger, the freed blocks were too small to reuse and the pool's
+        // reservation grew ~2 GB within a 256k pass (gate g11: out of memory at 254k). BESPOKE_PF_QSA_SCRATCH=0: off.
+        let qsa_pre = qsa_scores > 0 && std::env::var("BESPOKE_PF_QSA_SCRATCH").as_deref() != Ok("0");
+        *self.pf_qsa.borrow_mut() = if qsa_pre { Some(tmp::<f32>(&s, qsa_scores / 4)?) } else { None };
+        // the MoE chunk buffers beyond the 8,192-row chunk the 320 MB base was sized for (down output f32 and the f16
+        // activation per row; L-214)
+        let moe_rows = |r: usize| r.min(t * c.num_experts_per_tok);
+        let moe_extra = (moe_rows(pf_group_rows()).saturating_sub(moe_rows(8192))) * (c.hidden_size * 4 + c.moe_intermediate_size * 2);
+        let ng_bytes = if ng_all.is_none() && !c.ple_layer_ids.is_empty() { n_ng * c.ple_embed_dim * 4 } else { 0 };
         let reserve: usize = std::env::var("BESPOKE_PF_POOL_RESERVE_MIB").ok().and_then(|v| v.parse::<usize>().ok()).map(|m| m << 20)
-            .unwrap_or((320 << 20) + t * 64 * 1024);
+            .unwrap_or((320 << 20) + t * 64 * 1024 + kv_stage + if qsa_pre { 0 } else { qsa_scores } + pf_w16_budget() + moe_extra + ng_bytes);
         // The pool is a plain synchronous allocation outside the stream-ordered memory pool (cuda LOG L-057): from the
         // stream-ordered pool, right after the elastic slots' stream-ordered free, part of it was not mapped when the
         // copy stream's pool copies reached it (Xid 31, copy-engine PDE fault). Both streams are drained and the
@@ -1847,7 +2533,18 @@ impl<'a> Engine<'a> {
             s.synchronize()?;
             self.copy.synchronize()?;
             trim_mem_pool();
-            let (free, _) = cudarc::driver::result::mem_get_info()?;
+            let (mut free, _) = cudarc::driver::result::mem_get_info()?;
+            if free < reserve && std::env::var("BESPOKE_PF_BORROW").as_deref() != Ok("0") {
+                let floor = self.cache.n_base * std::env::var("BESPOKE_PF_BORROW_FLOOR_PCT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(50) / 100;
+                let got = self.cache.release_chunks(self.gpu, reserve - free, floor, &mut self.resid_host, ne)?;
+                if got > 0 {
+                    s.memcpy_htod(&self.cache.stage_addrs(), &mut self.stage_tab_dev)?;
+                    if let Some(d) = self.dma.as_ref() { d.set_addrs(&self.cache.stage_addrs()); }
+                    s.memcpy_htod(&self.resid_host, &mut self.resid_dev)?;
+                    max_missing = (0..nl).map(|l| (0..ne).filter(|&e| self.resid_host[l * ne + e] < 0).count()).max().unwrap_or(0);
+                    free = cudarc::driver::result::mem_get_info()?.0;
+                }
+            }
             (free.saturating_sub(reserve) / self.cache.slot_bytes).min(max_missing)
         } else {
             0
@@ -1890,7 +2587,7 @@ impl<'a> Engine<'a> {
         let mut pend: Option<CudaSlice<f32>> = None;
         let n_layers = crate::flashnext::debug_layers(c.num_hidden_layers);
         for l in 0..n_layers {
-            { let mut wc = self.pf_wcache.borrow_mut(); wc.0.clear(); wc.1 = 0; }
+            { let mut wc = self.pf_wcache.borrow_mut(); wc.0.clear(); wc.1 = 0; let mut w16 = self.pf_w16.borrow_mut(); w16.0.clear(); w16.1 = 0; }
             let attn = c.layer_types[l] == "full_attention";
             if pool_total > 0 {
                 // The previous layer's MoE has read the pool once the main stream gets here; copy this layer's
@@ -1916,6 +2613,9 @@ impl<'a> Engine<'a> {
             while i < t {
                 let n = ub.min(t - i);
                 self.pf_row_abs = p0 + i;
+                // SD3a: producer-written f16 / bf16 copies, valid for this micro-batch's buffers only
+                self.pf_x16.borrow_mut().clear();
+                self.pf_x16_on.set(true);
                 // The micro-batch's residual rows worked on in place in hs (cuda L-147: copying them out and back was ~94 MB
                 // of device copies per micro-batch, ~0.33 s per pf32k). BESPOKE_PF_HS_ALIAS=0: a copy as before.
                 let alias = std::env::var("BESPOKE_PF_HS_ALIAS").as_deref() != Ok("0");
@@ -1970,8 +2670,16 @@ impl<'a> Engine<'a> {
                 if !alias {
                     s.memcpy_dtod(&*hc_rows, &mut hs.slice_mut(i * row..(i + n) * row))?;
                 }
+                self.pf_x16_on.set(false);
+                self.pf_x16.borrow_mut().clear();
                 drop(hc_rows);
                 i += n;
+            }
+            // The previous layer's MoE output was consumed by every micro-batch's first inject above: drop it before
+            // this layer's MoE allocates its chunk buffers (~160 MiB saved at peak on 16k passes).
+            drop(pend.take());
+            if ng_all.is_some() && c.ple_layer_ids.iter().all(|&id| id <= l + 1) {
+                ng_all = None;
             }
             if tm {
                 s.synchronize()?;
@@ -1991,7 +2699,7 @@ impl<'a> Engine<'a> {
                 pend = Some(out);
             } else {
                 self.inject_rows(&mut hs, &out, &inj_all, t)?;
-                pend = None;
+                drop(pend.take());
             }
             if tm {
                 s.synchronize()?;
@@ -2230,6 +2938,19 @@ pub(crate) fn gather_ngram_rows(ng: &bespoke_model::flashnext::NgramTable, d: us
         let row_dim = ng.row_dim;
         debug_assert!(ids.iter().all(|r| r.len() * row_dim == d));
         let mut rows = vec![0f32; uniq.len() * row_dim];
+        if ng.direct() {
+            // P0b: the distinct rows as one request to the direct reader (pages deduplicated, read in file order)
+            let tr = std::time::Instant::now();
+            let got = ng.rows(&uniq)?;
+            let tc = std::time::Instant::now();
+            for (i, v) in got.into_iter().enumerate() {
+                rows[i * row_dim..(i + 1) * row_dim].copy_from_slice(&v);
+            }
+            if std::env::var("BESPOKE_PF_TIME").is_ok() {
+                eprintln!("[ngram gather] {} rows ({} distinct): rows() {:.0} ms, copy {:.0} ms", flat.len(), uniq.len(),
+                          (tc - tr).as_secs_f64() * 1e3, tc.elapsed().as_secs_f64() * 1e3);
+            }
+        } else {
         let nt: usize = std::env::var("BESPOKE_NG_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(256);
         let per = uniq.len().div_ceil(nt).max(1);
         std::thread::scope(|sc| -> Result<()> {
@@ -2248,6 +2969,7 @@ pub(crate) fn gather_ngram_rows(ng: &bespoke_model::flashnext::NgramTable, d: us
             }
             Ok(())
         })?;
+        }
         let mut e = vec![0f32; flat.len() * row_dim];
         for (o, id) in flat.iter().enumerate() {
             let u = uniq.binary_search(id).expect("id in uniq");
@@ -2266,8 +2988,12 @@ impl<'a> Engine<'a> {
         let (h, hc) = (c.hidden_size, c.hc_count);
         let p = format!("{P}.layers.{l}.ple");
         let s = self.gpu.stream.clone();
-        let key = self.dense_rows(&format!("{p}.key_proj.weight"), &e, t)?;
-        let value = self.dense_rows(&format!("{p}.value_proj.weight"), &e, t)?;
+        // key / value over the same rows: one launch, one conversion of e (same outputs; BESPOKE_PF_GDN_AB1=0: two calls)
+        let (nk, nv) = (format!("{p}.key_proj.weight"), format!("{p}.value_proj.weight"));
+        let (key, value) = match self.bf_pair_rows(&nk, &nv, e, t)? {
+            Some(v) => v,
+            None => (self.dense_rows(&nk, e, t)?, self.dense_rows(&nv, e, t)?),
+        };
         let keyn = self.rmsnorm_rows(&key, &format!("{p}.norm_key.weight"), h, hc * t)?;
         let qn = self.rmsnorm_rows(hs, &format!("{p}.norm_query.weight"), h, hc * t)?;
         let mut gv = tmp::<f32>(&s, t * hc * h)?;
@@ -2309,8 +3035,10 @@ impl<'a> Engine<'a> {
             }
             None => (self.exl3_rows(&names[0], x, t)?, self.exl3_rows(&names[1], x, t)?),
         };
-        let bb = self.dense_rows(&format!("{p}.in_proj_b.weight"), x, t)?;
-        let a = self.dense_rows(&format!("{p}.in_proj_a.weight"), x, t)?;
+        let (bb, a) = match self.gdn_ab_rows(&p, x, t)? {
+            Some(v) => v,
+            None => (self.dense_rows(&format!("{p}.in_proj_b.weight"), x, t)?, self.dense_rows(&format!("{p}.in_proj_a.weight"), x, t)?),
+        };
         let ch = qkv.len() / t;
         let mut conv = tmp::<f32>(&s, t * ch)?;
         let cw = dget(&self.dense, &format!("{p}.conv1d.weight"))?;
@@ -2357,8 +3085,17 @@ impl<'a> Engine<'a> {
                 Ok("1") => true,
                 _ => t >= 128 && std::env::var("BESPOKE_PF_GDN3").as_deref() != Ok("1"),
             };
+            // SD7: the gated norm inside gdnc_scan (Strata's order, KL-gated; f16 out_h only when given; BESPOKE_PF_GDN_NORMF=0: off)
+            let normf = gdnc && std::env::var("BESPOKE_PF_GDN_NORMF").as_deref() != Ok("0");
+            let nwp = dget(&self.dense, &format!("{p}.norm.weight"))?.data.device_ptr(&s).0;
+            let inv = self.gg_lin.get(&format!("{p}.out_proj")).and_then(|g| g.in_perm_inv.as_ref())
+                .filter(|_| self.pf_x16_on.get() && hg4_on() && t >= 256 && std::env::var("BESPOKE_PF_X16").as_deref() != Ok("0"))
+                .map(|v| v.device_ptr(&s).0);
+            let out_h = if inv.is_some() { Some(tmp::<u16>(&s, t * vd)?) } else { None };
+            let (ohp, invp, nci): (u64, u64, i32) = (out_h.as_ref().map_or(0, |b| b.device_ptr(&s).0), inv.unwrap_or(0), vd as i32);
+            let norm = normf.then(|| GdnNorm { z: z.device_ptr(&s).0, nw: nwp, wtype: a_wt, eps, out: out.device_ptr(&s).0, out_h: ohp, inv: invp });
             if gdnc {
-                self.gdnc(l, &conv, ch, &a, &bb, t, &mut oraw, [(ck_s, sh_s), (ck_s2, sh_s2)])?;
+                self.gdnc(l, &conv, ch, &a, &bb, t, &mut oraw, [(ck_s, sh_s), (ck_s2, sh_s2)], norm)?;
             } else if std::env::var("BESPOKE_PF_GDN3").as_deref() == Ok("1") {
                 // v3 (N.3f): normalization / beta / decay for all tokens first, then the barrier-free recurrence.
                 let (nkk, nvv) = (c.linear_num_key_heads, c.linear_num_value_heads);
@@ -2384,10 +3121,17 @@ impl<'a> Engine<'a> {
                     .arg(&mut oraw).arg(&nk).arg(&nv).arg(&ti).arg(&ck_s).arg(&sh_s).arg(&ck_s2).arg(&sh_s2);
                 unsafe { b.launch(g2(c.linear_num_value_heads, 4, 128, 0))? };
             }
-            let nw = dget(&self.dense, &format!("{p}.norm.weight"))?;
-            let mut b = s.launch_builder(&pk.gdn_norm);
-            b.arg(&oraw).arg(&z).arg(&nw.data).arg(&a_wt).arg(&mut out).arg(&eps);
-            unsafe { b.launch(g2(t * c.linear_num_value_heads, 1, 128, 0))? };
+            // SD3a: the out projection's permuted f16 input written here too (inside a micro-batch, the hg path only)
+            if !normf {
+                let nw = dget(&self.dense, &format!("{p}.norm.weight"))?;
+                let mut b = s.launch_builder(&pk.gdn_norm);
+                b.arg(&oraw).arg(&z).arg(&nw.data).arg(&a_wt).arg(&mut out).arg(&eps).arg(&ohp).arg(&invp).arg(&nci);
+                unsafe { b.launch(g2(t * c.linear_num_value_heads, 1, 128, 0))? };
+            }
+            if let Some(oh) = out_h {
+                let src = out.device_ptr(&s).0;
+                self.pf_x16.borrow_mut().push((src, t * vd, 2, oh));
+            }
         }
         self.exl3_rows(&format!("{p}.out_proj"), &out, t)
     }
@@ -2397,7 +3141,7 @@ impl<'a> Engine<'a> {
     /// so the scan that ends there also writes the state to that snapshot.
     #[allow(clippy::too_many_arguments)]
     fn gdnc(&mut self, l: usize, conv: &CudaSlice<f32>, ch: usize, a: &CudaSlice<f32>, bb: &CudaSlice<f32>, t: usize,
-            oraw: &mut CudaSlice<f32>, cks: [(i32, u64); 2]) -> Result<()> {
+            oraw: &mut CudaSlice<f32>, cks: [(i32, u64); 2], norm: Option<GdnNorm>) -> Result<()> {
         let pk = self.prefill_k.clone().expect("prefill kernels");
         let c = self.cfg.clone();
         let p = format!("{P}.layers.{l}.linear_attn");
@@ -2442,6 +3186,9 @@ impl<'a> Engine<'a> {
                 let mut b = s.launch_builder(&pk.gdnc_scan);
                 b.arg(conv).arg(&chi).arg(&nki).arg(&nvi).arg(&t0i).arg(&nchi).arg(&tend).arg(&kq).arg(&tp).arg(&sc)
                     .arg(st.s.as_mut().unwrap()).arg(&snap_p).arg(&mut *oraw);
+                let n0 = GdnNorm { z: 0, nw: 0, wtype: 0, eps: 0.0, out: 0, out_h: 0, inv: 0 };
+                let g = norm.as_ref().unwrap_or(&n0);
+                b.arg(&g.z).arg(&g.nw).arg(&g.wtype).arg(&g.eps).arg(&g.out).arg(&g.out_h).arg(&g.inv);
                 unsafe { b.launch(cudarc::driver::LaunchConfig { grid_dim: (nv as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: GDNC_SMEM })? };
                 t0 += n;
                 if last {
@@ -2619,6 +3366,7 @@ impl<'a> Engine<'a> {
         }
         let budget = c.indexer_budget;
         let sparse = p0 + t > budget;
+        ensure!(!(self.pf_rec_only.get() && kv_stage.is_some() && !sparse), "L-211: a records-only pass reached the dense attention path");
         let sel_stride = budget + ratio;
         let mut att = tmp::<f32>(&s, t * nh * hd)?;
         let scale = 1.0f32 / (hd as f32).sqrt();
@@ -2626,7 +3374,12 @@ impl<'a> Engine<'a> {
         let ssi = sel_stride as i32;
         if sparse {
             let nb_max = (p0 + t) / ratio;
-            let mut scores = tmp::<f32>(&s, t * nb_max.max(1))?;
+            let need = t * nb_max.max(1);
+            let pre = self.pf_qsa.borrow_mut().take().filter(|b| b.len() >= need);
+            let mut scores = match pre {
+                Some(b) => b,
+                None => tmp::<f32>(&s, need)?,
+            };
             let nbi = nb_max as i32;
             {
                 let st = &self.layers[l];
@@ -2649,6 +3402,10 @@ impl<'a> Engine<'a> {
                 let mut b = s.launch_builder(&pk.qsa_select);
                 b.arg(&scores).arg(&nbi).arg(&kk).arg(&ratioi).arg(&p0i).arg(&bi).arg(&mut sel).arg(&ssi).arg(&mut n_sel);
                 unsafe { b.launch(g2(t, 1, 1024, 0))? };
+            }
+            // L-210: the scratch back for the next layer / micro-batch (stream-ordered reuse; its last reader is above)
+            if self.pf_qsa.borrow().is_none() && std::env::var("BESPOKE_PF_QSA_SCRATCH").as_deref() != Ok("0") {
+                *self.pf_qsa.borrow_mut() = Some(scores);
             }
             // int8 attention on the q8 records (cuda L-154, Strata's prompt_attn_i8v3 method): per row over its own
             // selection, no f16 copy needed. BESPOKE_PF_ATTN_Q8=0: the f16 tile kernel.
@@ -2735,11 +3492,8 @@ impl<'a> Engine<'a> {
         let mut idx = tmp::<i32>(&s, t * nr)?;
         let mut wts = tmp::<f32>(&s, t * nr)?;
         let (n, k) = (c.num_experts as i32, nr as i32);
-        {
-            let mut b = s.launch_builder(&pk.route);
-            b.arg(&logits).arg(&n).arg(&k).arg(&mut idx).arg(&mut wts);
-            unsafe { b.launch(g2(t, 1, 512, 0))? };
-        }
+        Self::route_launch(&pk, &s, &logits, n, k, t, &mut idx, &mut wts)?;
+        drop(logits);
         // BESPOKE_PF_SHARED_EARLY=1 (N.3f): the shared expert (independent of the routing) is launched before the
         // routing's host round trip, so the GPU computes it while the host plans the chunks; added at the end as before.
         let early = std::env::var("BESPOKE_PF_SHARED_EARLY").as_deref() == Ok("1");
@@ -3157,22 +3911,38 @@ impl Engine<'_> {
     /// row per expert; experts in order: deterministic, independent of the cache); then the shared expert.
     fn moe_rows_gg(&mut self, l: usize, x: &CudaSlice<f32>, t: usize) -> Result<CudaSlice<f32>> {
         // the layer's mixers are done: their cached f16 weights make room for the MoE's buffers
-        { let mut wc = self.pf_wcache.borrow_mut(); wc.0.clear(); wc.1 = 0; }
+        { let mut wc = self.pf_wcache.borrow_mut(); wc.0.clear(); wc.1 = 0; let mut w16 = self.pf_w16.borrow_mut(); w16.0.clear(); w16.1 = 0; }
         let pk = self.prefill_k.clone().expect("prefill kernels");
         let c = self.cfg.clone();
         let p = format!("{P}.layers.{l}.mlp");
         let s = self.gpu.stream.clone();
         let (h, inter, nr, ne) = (c.hidden_size, c.moe_intermediate_size, c.num_experts_per_tok, c.num_experts);
         let gl = self.store.gg_layers[l].unwrap();
-        let logits = self.dense_rows(&format!("{p}.gate.weight"), x, t)?;
+        // per-chunk tables through pinned memory (BESPOKE_PF_PINNED_UP=0: clone_htod, a stream sync per upload)
+        let pinned_up = std::env::var("BESPOKE_PF_PINNED_UP").as_deref() != Ok("0");
+        if pinned_up {
+            self.pf_up.borrow_mut().begin()?;
+        }
+        fn up_impl<T: cudarc::driver::DeviceRepr + Copy>(ring: &std::cell::RefCell<crate::upload::HtodRing>, on: bool,
+                                                         s: &std::sync::Arc<cudarc::driver::CudaStream>, v: &[T]) -> Result<CudaSlice<T>> {
+            if on { ring.borrow_mut().upload(s, v) } else { Ok(s.clone_htod(v)?) }
+        }
+        macro_rules! up { ($s:expr, $v:expr) => { up_impl(&self.pf_up, pinned_up, $s, $v) }; }
+        // the router and the shared expert's gate (both bf16, same rows): one launch, one conversion of x (same
+        // outputs; the gate is taken by shared_rows; BESPOKE_PF_GDN_AB1=0: two calls)
+        *self.pf_gl.borrow_mut() = None;
+        let logits = match self.bf_pair_rows(&format!("{p}.gate.weight"), &format!("{p}.shared_expert_gate.weight"), x, t)? {
+            Some((lg, gl)) => {
+                *self.pf_gl.borrow_mut() = Some(gl);
+                lg
+            }
+            None => self.dense_rows(&format!("{p}.gate.weight"), x, t)?,
+        };
         let mut idx = tmp::<i32>(&s, t * nr)?;
         let mut wts = tmp::<f32>(&s, t * nr)?;
         let (n, k) = (ne as i32, nr as i32);
-        {
-            let mut b = s.launch_builder(&pk.route);
-            b.arg(&logits).arg(&n).arg(&k).arg(&mut idx).arg(&mut wts);
-            unsafe { b.launch(g2(t, 1, 512, 0))? };
-        }
+        Self::route_launch(&pk, &s, &logits, n, k, t, &mut idx, &mut wts)?;
+        drop(logits);
         // The shared expert (independent of the routing) is queued before the routing's host round trip, so the GPU
         // computes it while the host plans the chunks (cuda L-158: ~1.5 ms of idle GPU per layer at 16k rows); still
         // added last. BESPOKE_PF_SHARED_EARLY=1: early (default: at the end).
@@ -3186,6 +3956,21 @@ impl Engine<'_> {
         } else {
             s.clone_dtoh(&idx)?
         };
+        // BESPOKE_ROUTE_DUMP=<file> (debug): every prompt token's routed experts per layer, in Strata's STRATA_DBG_FEAT record
+        // format ([layer, pos, rows, 0] i32, rows · k u16 ids, rows · k bf16 weights — zeros here), for routing comparisons
+        if let Ok(path) = std::env::var("BESPOKE_ROUTE_DUMP") {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+            let mut b: Vec<u8> = vec![];
+            for v in [l as i32, self.pos as i32, t as i32, 0] {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+            for &e in &idx_h {
+                b.extend_from_slice(&(e as u16).to_le_bytes());
+            }
+            b.extend(std::iter::repeat_n(0u8, 2 * idx_h.len()));
+            f.write_all(&b)?;
+        }
         let mut by_e: Vec<Vec<(i32, i32)>> = vec![vec![]; ne];
         for (i, &e) in idx_h.iter().enumerate() {
             by_e[e as usize].push(((i / nr) as i32, i as i32));
@@ -3200,8 +3985,8 @@ impl Engine<'_> {
             rows_all.extend(by_e[e].iter().map(|r| r.0));
             widx_all.extend(by_e[e].iter().map(|r| r.1));
         }
-        let rows_d = s.clone_htod(&rows_all)?;
-        let widx_d = s.clone_htod(&widx_all)?;
+        let rows_d = up!(&s, &rows_all)?;
+        let widx_d = up!(&s, &widx_all)?;
         let pool = self.pf_pool.take();
         if let Some(pl) = &pool {
             s.wait(&pl.2)?;
@@ -3214,8 +3999,8 @@ impl Engine<'_> {
         let grouped = std::env::var("BESPOKE_PF_GROUPED").as_deref() != Ok("0")
             && k.moe_gemm3.contains_key(&gl.ty_gu) && k.moe_gemm3.contains_key(&gl.ty_dn) && h % 128 == 0 && (2 * inter) % 128 == 0;
         if grouped {
-            // experts in chunks of at most BESPOKE_PF_GROUP_ROWS gathered rows (default 8,192: ~230 MB of buffers)
-            let max_rows: usize = std::env::var("BESPOKE_PF_GROUP_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(8192);
+            // experts in chunks of at most BESPOKE_PF_GROUP_ROWS gathered rows (pf_group_rows, default 32,768)
+            let max_rows: usize = pf_group_rows();
             // ... and at most BESPOKE_PF_GROUP_STAGED (default 128) experts needing a staging slot (neither resident nor in
             // the pool): the staging scratch stays bounded (~200 MB) whatever the pass
             let max_staged: usize = std::env::var("BESPOKE_PF_GROUP_STAGED").ok().and_then(|v| v.parse().ok()).unwrap_or(128);
@@ -3276,6 +4061,10 @@ impl Engine<'_> {
                 nrows += span[e].1;
                 nst += staged as usize;
             }
+            // L-214: the chunk buffers (down output, activation) at one size for every chunk and layer of the pass, so the
+            // stream-ordered pool hands back the block it just freed (per-chunk sizes fragmented it: 320 MB allocations
+            // needed a pool trim at 32k-row chunks)
+            let rt_cap = chunks.iter().map(|ch| ch.iter().map(|&e| span[e].1).sum::<usize>()).max().unwrap_or(0).max(max_rows.min(t * nr));
             for ch in &chunks {
                 // the chunk's rows, compact (its experts need not be adjacent in the gathered order: CPU experts are out)
                 let rt: usize = ch.iter().map(|&e| span[e].1).sum();
@@ -3288,7 +4077,7 @@ impl Engine<'_> {
                     ch_tok.extend_from_slice(&rows_all[o..o + n]);
                     ch_widx.extend_from_slice(&widx_all[o..o + n]);
                 }
-                let (ch_tok_d, ch_widx_d) = (s.clone_htod(&ch_tok)?, s.clone_htod(&ch_widx)?);
+                let (ch_tok_d, ch_widx_d) = (up!(&s, &ch_tok)?, up!(&s, &ch_widx)?);
                 let mut wgu: Vec<u64> = vec![];
                 let mut wdn: Vec<u64> = vec![];
                 let mut r0s: Vec<i32> = vec![];
@@ -3355,7 +4144,7 @@ impl Engine<'_> {
                 let pack = |w: &[u64]| -> Vec<u32> {
                     w.iter().zip(r0s.iter().zip(&rns)).flat_map(|(&a, (&r0, &rn))| [a as u32, (a >> 32) as u32, r0 as u32, rn as u32]).collect()
                 };
-                let (work_gu, work_dn) = (s.clone_htod(&pack(&wgu))?, s.clone_htod(&pack(&wdn))?);
+                let (work_gu, work_dn) = (up!(&s, &pack(&wgu))?, up!(&s, &pack(&wdn))?);
                 let _nw = wgu.len() as u32;
                 // one grouped launch per tile kind: gg_moe_gemm2 over the big items, gg_moe_gemm over the rest
                 let launch = |b_fn: &CudaFunction, work: &CudaSlice<u32>, off: u32, n_items: u32, xin: &CudaSlice<f32>, yout: &mut CudaSlice<f32>,
@@ -3386,7 +4175,66 @@ impl Engine<'_> {
                     Ok(())
                 };
                 let _ = &launch;
-                let mut gu = tmp::<f32>(&s, rt * 2 * inter)?;
+                // expert-gemm.md step 1: the 128-row items on gg_moe_hg8 (persistent, one block per SM; identical outputs).
+                // Gate / up and down by default (BESPOKE_PF_MOE_HG8=0: gemm3g for gate / up; BESPOKE_PF_MOE_HG8_DN=0: gemm3 for
+                // down). LOG L-212.
+                // Only from BESPOKE_PF_MOE_HG8_MIN tokens a pass (default 2,048): one block per SM is under-filled by short
+                // passes (turn512 −5 %).
+                let hg8_min: usize = std::env::var("BESPOKE_PF_MOE_HG8_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(2048);
+                let hg8 = std::env::var("BESPOKE_PF_MOE_HG8").as_deref() != Ok("0") && k.moe_hg8.contains_key(&gl.ty_gu) && k.sms > 0 && t >= hg8_min;
+                let hg8_dn = std::env::var("BESPOKE_PF_MOE_HG8_DN").as_deref() != Ok("0") && k.moe_hg8.contains_key(&gl.ty_dn) && k.sms > 0 && t >= hg8_min;
+                // yout: the f32 output, or (fz = inter > 0) the f16 SwiGLU activation [rows][inter] (fused epilogue)
+                let hg8_launch = |f: &CudaFunction, work: &CudaSlice<u32>, off: u32, n_items: u32, xin: &CudaSlice<u16>, yout: u64,
+                                  nn: usize, kk: usize, rb: i64, gidx: Option<&CudaSlice<i32>>, fz: i32| -> Result<()> {
+                    if n_items == 0 {
+                        return Ok(());
+                    }
+                    let w = work.slice((off as usize) * 4..);
+                    let (ni, ni32, ki) = (n_items as i32, nn as i32, kk as i32);
+                    let units = n_items as usize * (nn / 128);
+                    let null: u64 = 0;
+                    let mut b = s.launch_builder(f);
+                    b.arg(&w).arg(&ni).arg(xin).arg(&yout).arg(&ni32).arg(&ki).arg(&rb);
+                    match gidx { Some(gx) => { b.arg(gx); } None => { b.arg(&null); } }
+                    b.arg(&fz);
+                    unsafe { b.launch(LaunchConfig { grid_dim: ((units as u32).min(k.sms), 1, 1), block_dim: (256, 1, 1),
+                                                     shared_mem_bytes: crate::gguf::HG8_SMEM as u32 })? };
+                    Ok(())
+                };
+                let mut act = tmp::<u16>(&s, rt_cap * inter)?;
+                // expert-gemm.md step 2: SwiGLU in hg8's gate / up epilogue (identical); the small items keep gate / up in
+                // f32 and a SwiGLU over their rows only. BESPOKE_PF_MOE_HG8_SWIGLU=0: off.
+                let fuse = hg8 && std::env::var("BESPOKE_PF_MOE_HG8_SWIGLU").as_deref() != Ok("0");
+                // fused: the f32 gate / up buffer holds the small items' rows only, packed (step 3: room for larger chunks);
+                // work_guc = the items with those compact rows (the big items' entries unused)
+                let mut r0c: Vec<i32> = r0s.clone();
+                let mut small_rows = 0usize;
+                if fuse {
+                    for g in [1usize, 3] {
+                        for idx in offs[g] as usize..(offs[g] + cnt[g]) as usize {
+                            r0c[idx] = small_rows as i32;
+                            small_rows += rns[idx] as usize;
+                        }
+                    }
+                }
+                // (the small items' gemmhg gathers its x rows through gidx[row0 + r]: a compact token list to match)
+                let (work_guc, tok_c) = if fuse {
+                    let v: Vec<u32> = wgu.iter().zip(r0c.iter().zip(&rns)).flat_map(|(&a, (&r0, &rn))| [a as u32, (a >> 32) as u32, r0 as u32, rn as u32]).collect();
+                    let mut tc: Vec<i32> = Vec::with_capacity(small_rows.max(1));
+                    for g in [1usize, 3] {
+                        for idx in offs[g] as usize..(offs[g] + cnt[g]) as usize {
+                            let (r0, rn) = (r0s[idx] as usize, rns[idx] as usize);
+                            tc.extend_from_slice(&ch_tok[r0..r0 + rn]);
+                        }
+                    }
+                    if tc.is_empty() {
+                        tc.push(0);
+                    }
+                    (Some(up!(&s, &v)?), Some(up!(&s, &tc)?))
+                } else {
+                    (None, None)
+                };
+                let mut gu = tmp::<f32>(&s, if fuse { small_rows.max(1) } else { rt } * 2 * inter)?;
                 for g in 0..4 {
                     if g == 2 {
                         s.wait(&staged_ev)?;
@@ -3395,22 +4243,41 @@ impl Engine<'_> {
                         continue;
                     }
                     // x rows gathered on the fly from x16 through the chunk's token list (no gathered copy)
-                    let (f, th, bn) = if g % 2 == 0 { (&k.moe_gemm3g[&gl.ty_gu], 256, 128) } else { (&k.moe_gemmhg[&gl.ty_gu], 128, 64) };
-                    let w = work_gu.slice((offs[g] as usize) * 4..);
                     let (n2, rb) = ((2 * inter) as i32, gl.gu_row_bytes as i64);
+                    if g % 2 == 0 && hg8 {
+                        let (yp, fz) = if fuse { (act.device_ptr(&s).0, ii) } else { (gu.device_ptr(&s).0, 0) };
+                        hg8_launch(&k.moe_hg8[&gl.ty_gu], &work_gu, offs[g], cnt[g], &x16, yp, 2 * inter, h, rb, Some(&ch_tok_d), fz)?;
+                        continue;
+                    }
+                    let (f, th, bn) = if g % 2 == 0 { (&k.moe_gemm3g[&gl.ty_gu], 256, 128) } else { (&k.moe_gemmhg[&gl.ty_gu], 128, 64) };
+                    let w = work_guc.as_ref().unwrap_or(&work_gu).slice((offs[g] as usize) * 4..);
                     let mut b = s.launch_builder(f);
-                    b.arg(&w).arg(&x16).arg(&mut gu).arg(&n2).arg(&hi).arg(&rb).arg(&ch_tok_d);
+                    b.arg(&w).arg(&x16).arg(&mut gu).arg(&n2).arg(&hi).arg(&rb).arg(tok_c.as_ref().unwrap_or(&ch_tok_d));
                     unsafe { b.launch(LaunchConfig { grid_dim: ((2 * inter / bn) as u32, cnt[g], 1), block_dim: (th, 1, 1), shared_mem_bytes: 0 })? };
                 }
-                let mut act = tmp::<u16>(&s, rt * inter)?;
-                {
+                if fuse {
+                    for g in [1usize, 3] {
+                        if cnt[g] == 0 {
+                            continue;
+                        }
+                        let w = work_gu.slice((offs[g] as usize) * 4..);
+                        let wc = work_guc.as_ref().unwrap().slice((offs[g] as usize) * 4..);
+                        let mut b = s.launch_builder(&k.swiglu_items);
+                        b.arg(&wc).arg(&w).arg(&gu).arg(&ii).arg(&mut act);
+                        unsafe { b.launch(LaunchConfig { grid_dim: (cnt[g], 1, 1), block_dim: (128, 4, 1), shared_mem_bytes: 0 })? };
+                    }
+                } else {
                     let mut b = s.launch_builder(&k.swiglu_h);
                     b.arg(&gu).arg(&rti).arg(&ii).arg(&mut act);
                     unsafe { b.launch(flat(rt * inter))? };
                 }
                 drop(gu);
-                let mut ye = tmp::<f32>(&s, rt * h)?;
+                let mut ye = tmp::<f32>(&s, rt_cap * h)?;
                 for g in 0..4 {
+                    if g % 2 == 0 && hg8_dn {
+                        hg8_launch(&k.moe_hg8[&gl.ty_dn], &work_dn, offs[g], cnt[g], &act, ye.device_ptr(&s).0, h, inter, gl.dn_row_bytes as i64, None, 0)?;
+                        continue;
+                    }
                     let (f, th, bn) = if g % 2 == 0 { (&k.moe_gemm3[&gl.ty_dn], 256, 128) } else { (&k.moe_gemmh[&gl.ty_dn], 128, 64) };
                     launch_h(f, &work_dn, offs[g], cnt[g], &act, &mut ye, h, inter, gl.dn_row_bytes as i64, th, bn)?;
                 }
@@ -3442,7 +4309,7 @@ impl Engine<'_> {
                     if !toks.is_empty() {
                         let nt = toks.len();
                         toks.extend_from_slice(&rows_c);
-                        let td = s.clone_htod(&toks)?;
+                        let td = up!(&s, &toks)?;
                         let (ki, widx_c) = (nr as i32, &ch_widx_d);
                         let (tl, tr) = (td.slice(..nt), td.slice(nt..));
                         let mut b = s.launch_builder(&k.combine_tok4l);
@@ -3462,7 +4329,7 @@ impl Engine<'_> {
                         fill[tt] += 1;
                     }
                 }
-                let tok_d = s.clone_htod(&tok_rows)?;
+                let tok_d = up!(&s, &tok_rows)?;
                 let widx_c = &ch_widx_d;
                 if h % 4 == 0 && nr <= 16 {
                     let ki = nr as i32;
@@ -3479,9 +4346,9 @@ impl Engine<'_> {
             if !cpu_e.is_empty() {
             let task = self.gg_cpu.as_ref().unwrap().pf_wait();
             let nc = cpu_rows.len();
-            let ycpu = s.clone_htod(&task.out)?;
+            let ycpu = up!(&s, &task.out)?;
             let widx_c: Vec<i32> = cpu_rows.iter().map(|&r| widx_all[r]).collect();
-            let widx_cd = s.clone_htod(&widx_c)?;
+            let widx_cd = up!(&s, &widx_c)?;
             let mut tok_rows = vec![-1i32; t * nr];
             let mut fill = vec![0usize; t];
             for (c, &r) in cpu_rows.iter().enumerate() {
@@ -3489,7 +4356,7 @@ impl Engine<'_> {
                 tok_rows[tt * nr + fill[tt]] = c as i32;
                 fill[tt] += 1;
             }
-            let tok_d = s.clone_htod(&tok_rows)?;
+            let tok_d = up!(&s, &tok_rows)?;
             let ki = nr as i32;
             let mut b = s.launch_builder(&k.combine_tok4);
             b.arg(&ycpu).arg(&tok_d).arg(&widx_cd).arg(&wts).arg(&ki).arg(&hi).arg(&mut out);
@@ -3586,7 +4453,11 @@ impl Engine<'_> {
             unsafe { b.launch(flat(nn))? };
         }
         let ysh = self.exl3_rows(&format!("{p}.shared_expert.down_proj"), &sa, t)?;
-        let gl = self.dense_rows(&format!("{p}.shared_expert_gate.weight"), x, t)?;
+        let pre = self.pf_gl.borrow_mut().take();
+        let gl = match pre {
+            Some(g) => g,
+            None => self.dense_rows(&format!("{p}.shared_expert_gate.weight"), x, t)?,
+        };
         Ok((ysh, gl))
     }
 }
@@ -3617,7 +4488,7 @@ impl Drop for RawDevBuf {
 }
 
 /// Return the stream-ordered pool's unused memory to the device (the caller has synchronized).
-fn trim_mem_pool() {
+pub(crate) fn trim_mem_pool() {
     unsafe {
         let mut pool: cudarc::driver::sys::CUmemoryPool = std::ptr::null_mut();
         let mut dev: cudarc::driver::sys::CUdevice = 0;
@@ -3633,4 +4504,10 @@ fn trim_mem_pool() {
 fn hgemm_max_rows() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("BESPOKE_PF_HGEMM_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(1 << 20))
+}
+
+/// Rows a grouped-MoE chunk holds at most (BESPOKE_PF_GROUP_ROWS, default 32,768: fewer chunks, so each token's output
+/// row is read and rewritten by the combine fewer times; L-214).
+pub(crate) fn pf_group_rows() -> usize {
+    std::env::var("BESPOKE_PF_GROUP_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(32768)
 }

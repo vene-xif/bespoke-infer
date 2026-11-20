@@ -7,10 +7,12 @@ The target user is the author: a single person with three very different homelab
 ## Components
 
 - `bespoke-infer/`: **Bespoke-Infer**, the inference backend. It specializes per (machine, model) and owns everything about tokens, kernels, KV cache, batching and decoding tricks.
-- `bespoke-harness/`: **Bespoke-Harness**, the local-first agent harness. Its per-model tuning mode searches over prompts, tool presentation and sampling, scored by an eval suite.
+- `bespoke-harness/`: **Bespoke-Harness**, the local-first agent harness. Its per-model tuning mode searches over prompts, tool presentation and sampling, scored by an eval suite. **Out of scope since 2026-11-16 (owner): don't work on it.**
 - `docs/DESIGN.md`: the full design brief. **Read it before making architectural decisions.**
 
 Each component has its own `CLAUDE.md` with component-specific rules.
+
+**Current focus (owner, 2026-11-16):** the VENE engine only (`bespoke-infer/cores/vene-flashnext-cuda`, unsloth UD-IQ3_XXS GGUF): parity with Strata, then +10 % on decode, prefill and depth. Plan: `docs/WORKPLAN.md`; start with `docs/HANDOFF.md`. The cherry engine is built by a different agent.
 
 ## Ground rules (apply everywhere)
 

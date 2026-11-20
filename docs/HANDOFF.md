@@ -8,22 +8,24 @@ something here disagrees with `docs/WORKPLAN.md` / `docs/WORKLOG.md`, the newer 
 A model-optimization factory for the owner's homelab. The active track is **Bespoke-Infer**, a from-scratch Rust +
 CUDA inference engine for **Qwen3.8 Flash Next** (48 layers: 36 Gated DeltaNet + 12 attention, 512 experts top-10 +
 shared expert, hyper-connections with 4 streams, MTP draft head, n-gram/PLE table) on **VENE** (RTX 3090 24 GB,
-i5-12400F 6P/12T AVX2+VNNI, 128 GB DDR4-3200, PCIe 4.0). Goal set by the owner: **beat Strata (the owner's other
-engine) by ≥ 20 % on every workload W1–W5 at equal or better KL**, with quality first. Read `CLAUDE.md`,
-`bespoke-infer/CLAUDE.md`, `docs/DESIGN.md` for principles.
+i5-12400F 6P/12T AVX2+VNNI, 128 GB DDR4-3200, PCIe 4.0), running the **unsloth UD-IQ3_XXS GGUF** in our own kernels.
+Goal (owner, 2026-11-16): **parity with Strata (the owner's other engine) on the same quant, then a stable +10 %, on
+decode, prefill and both at depth (32k-200k)**, quality first. Scope: the VENE engine only — cherry is built by a
+different agent, Bespoke-Harness is out of scope, the web UI comes after the core work. Read `CLAUDE.md`,
+`bespoke-infer/CLAUDE.md`, `docs/DESIGN.md` (its top box lists the current decisions) for principles.
 
 ## 2. Documents (in reading order)
 
 | File | What it holds |
 |---|---|
 | `docs/HANDOFF.md` | this file: current activity, why, next steps, state of machines |
-| `docs/WORKPLAN.md` | the ordered plan, step status `[ ] [~] [x] [-]`, decided approaches |
+| `docs/WORKPLAN.md` | the plan since 2026-11-16 (tracks M / A / B / C), step status `[ ] [~] [x] [-]`; the old plan: `docs/archive/WORKPLAN-2026-11-16.md` |
 | `docs/WORKLOG.md` | one entry per finished step: done / measured (with reproduce commands) / learned / next |
 | `docs/STATUS.md` | owner-facing summary and requests to the owner |
-| `docs/MVP.md` | MVP serving scope, client audit (Pi, OpenAI SDK, owner's harness), compatibility table |
+| `docs/MVP.md` | MVP serving scope, client audit (Pi, OpenAI SDK), compatibility table (its cherry part: other agent) |
 | `docs/research/2026-11-08-plan-so-far.md` | design decisions pinned with the owner (prefetch, drafter, quant kit, tiers, calibration) |
 | `docs/research/2026-11-07-quant-prefetch-kv-roundup.md` | literature research behind those decisions |
-| `bespoke-infer/*/LOG.md` | technical L-numbered entries per module: VENE engine `cores/vene-flashnext-cuda/engine/LOG.md` (L-001..L-115), `sdk/serve/LOG.md` (L-001..L-010), `crates/{cpu,exl3,model,oracle,quant,vulkan}/LOG.md` |
+| `bespoke-infer/*/LOG.md` | technical L-numbered entries per module: VENE engine `cores/vene-flashnext-cuda/engine/LOG.md` (L-001..L-167), `sdk/serve/LOG.md` (L-001..L-010), `crates/{cpu,exl3,model,oracle,quant,vulkan}/LOG.md` |
 
 ## 3. Owner's rules (must follow)
 
@@ -37,11 +39,19 @@ engine) by ≥ 20 % on every workload W1–W5 at equal or better KL**, with qual
 - **Never `pkill -f` / `pgrep -f` / raw `/proc` loops with a pattern that appears in your own command line** (it has
   killed the agent's own shell three times). Use `scratch/kill_matching.sh GLOB` on VENE (skips itself and its
   caller), or script files on cherry.
-- exllamav3 may be built and used. Quant tooling must be a reusable kit (`bespoke-quant`), not one-off scripts.
+- **Model fixed: unsloth UD-IQ3_XXS GGUF** (owner, 2026-11-16: no quant decisions for the foreseeable future).
 - KV is q8 (Strata's kv_q8 format) at 256k native RoPE since 2026-11-14 (owner); Strata's comparison configs match
-  (`--kv int8 --max-context 262144`). Working quant 3.18 bpw; 3.68 is the measured sweet spot (Q.4 decides).
-- A secondary agent session may share this working copy: stage only your own paths (`git add <files>`), never
-  `git add bespoke-infer`; check `pgrep -x vene-flashnext-` before any GPU run.
+  (`--kv int8 --max-context 262144`). The n-gram table stays lossless and on disk (≤ 500 MiB hot set in memory).
+  The target is sampled as the benchmarks run it (temperature 1.0), never greedy; drafts may be argmax like Strata's.
+- Other sessions: the cherry agent works in its own clone (`/home/vene/sagework/Bespoke`, merged into main when it
+  hands work over); VENE sessions build in their own worktrees. Stage only your own paths (`git add <files>`); check
+  `pgrep -x vene-flashnext-` and take the GPU lock before any GPU run.
+- **Copy Strata's whole mechanism, not one knob of it (owner, 2026-11-16).** A Strata setting with the same name in our
+  engine is not Strata's method: its parts depend on each other (the miss split relies on its cache adaptation and its
+  draft policy). Before calling a Strata method slower for us, port what it rests on. Ours may differ or be better —
+  but theirs demonstrably works, so "theirs is slower here" is a sign we copied it wrong.
+- GPU lock: every GPU run on VENE (benches, engines, nsys, CUDA builds) under `flock /mnt/barbara/bespoke/gpu.lock` —
+  other sessions run on VENE too.
 
 ## 4. Machines, repo, build, run
 
@@ -52,20 +62,24 @@ engine) by ≥ 20 % on every workload W1–W5 at equal or better KL**, with qual
   core lifecycle), `sdk/` (serve = contract endpoint + server, sample, tokenize), `cores/vene-flashnext-cuda/` (the
   VENE engine: library `engine/` = crate `bespoke-cuda`, binary `vene-flashnext-cuda` with `serve` and all CUDA
   commands `gpu-forward`, `gpu-spec-eval`, `gpu-depth`, `gpu-stats`, `gpu-mtp-eval`, `gpu-multi-bench`,
-  `gpu-selftest`, `cuda-*`), `cores/skeleton-qwen35-vulkan/` (cherry). The `bespoke` CLI
+  `gpu-selftest`, `cuda-*`, `ngram-ids`), `cores/cherry-sage-vulkan/` (cherry; other agent). The `bespoke` CLI
   (`crates/cli`) keeps oracle / reference / eval / Vulkan / text commands. `crates/{exl3,model,oracle,quant,cpu,vulkan}`
   stay as shared libraries until a second core needs them.
 - Build on VENE: `cd /mnt/chonker/projects/bespoke && source ~/.cargo/env && cargo build --release -p vene-flashnext-cuda
   -p bespoke-shell` (and `-p bespoke` for eval). On cherry: `BESPOKE_SKIP_NVCC=1 cargo check -p vene-flashnext-cuda`
   type-checks CUDA code without nvcc; `cargo test -p bespoke-sdk-serve`, `-p bespoke-cpu` work locally.
-- Serve on VENE: `bespoke-infer/tools/vene-shell.sh start|stop|status` — builds, starts the shell on :8095 (config
-  `bespoke-infer/configs/shell-vene.toml`: core `qwen3.8-flash-next` on 127.0.0.1:8096, ctx 262144 (native RoPE, q8 KV,
+- Serve on VENE: `bespoke-infer/tools/vene-shell.sh start|stop|status` — builds, starts the shell on :8095 (the
+  GGUF bundle: `BESPOKE_SHELL_CONFIG=bespoke-infer/configs/shell-vene-gguf.toml`; the default `configs/shell-vene.toml`
+  is the older EXL3 bundle: core `qwen3.8-flash-next` on 127.0.0.1:8096, ctx 262144 (native RoPE, q8 KV,
   KV streaming), `BESPOKE_MTP=1`, prompt-cache spill `/mnt/barbara/bespoke/pcache-q8`; engine env knobs go in the config's `env`) and loads the core
   (~1 min). Logs: `/mnt/barbara/bespoke/shell-logs/` (`shell.log`, `core-qwen3.8-flash-next.log`, `requests.jsonl`).
   `scratch/veneserve2.sh` is retired (forwards to vene-shell.sh).
-- Data on VENE: EXL3 quant `/mnt/barbara/bespoke/models/Qwen3.8-Flash-Next-exl3-3.18bpw_h6_ng8` (working quant since
-  2026-11-11; the previous `...-3.68bpw_h6_ng8` is beside it, shell config `configs/shell-vene-368.toml`); n-gram table
-  `.../flash-next-ngram-pk12` (lossless pk12, 78 GB / 73 GiB; the bf16 original `.../flash-next-ngram-bf16` stays as reference); BF16 checkpoint `.../Qwen3.8-Flash-Next-bf16` (336 GB); KL references
+- Data on VENE: **GGUF `/mnt/barbara/bespoke/models/Qwen3.8-Flash-Next-UD-IQ3_XXS-gguf/UD-IQ3_XXS`** (the bundle's
+  model; Strata's copy of the same files in `.../strata-set/`); older EXL3 quants `.../Qwen3.8-Flash-Next-exl3-3.18bpw_h6_ng8`
+  and `...-3.68bpw_h6_ng8` (the GGUF bundle still reads its tokenizer / config from the 3.18 directory); n-gram table
+  `.../flash-next-ngram-pk12` (directory name kept; holds the 4 KiB Huffman pages `ngram-pg*.bin`, 69 GB, and the hot set in
+  the same coding `ngram-pg-hot.bin`, 455 MiB, cuda L-186 / L-191 — the pk12 files were deleted 2026-11-18; the bf16 original
+  is `/mnt/chonker/bespoke-data/models/flash-next-ngram-bf16`, Strata's bf16 PLE GGUF `.../models/strata-ple/`); BF16 checkpoint `.../Qwen3.8-Flash-Next-bf16` (336 GB); KL references
   `/mnt/chonker/bespoke-data/refs/flash-next/` (reference logits, corpus, vocab); calibration text
   `scratch/calib-v0.txt`; statistics `/mnt/barbara/bespoke/stats/calib-v0` (diag) and `calib-v0h` (+ pooled
   per-layer Hessians); CPU-tier encodings `/mnt/barbara/bespoke/cpu-tier/v0` (RTN 40 %), `v1` (RTN 60 %), `v0g` (GPTQ,
@@ -75,7 +89,9 @@ engine) by ≥ 20 % on every workload W1–W5 at equal or better KL**, with qual
   (manifest `scratch/inputs/depth-sweep.json`); `tools/serve_matrix.py` (32-check API matrix); KL:
   `vene-flashnext-cuda gpu-forward --cases ... --out DIR` (shell stopped first) then `bespoke eval kl --reference refs/flash-next/reference
   --candidate DIR --inputs refs/flash-next/corpus/all-cases.json --vocab refs/flash-next/vocab.json`.
-- Strata baseline: official-model config `cd /mnt/chonker/projects/strata && .venv/bin/python -m serve.server
+- Strata baseline for parity (since 2026-11-15): `sim/sds.sh` with `parity/wrap/strata-ud3xxs.json` (same UD-IQ3_XXS
+  quant, `--kv int8 --max-context 262144`, its parity flags); `strata-dtime-ud3xxs.json` adds decode timing and the
+  verify profiler. Older: official-model config `cd /mnt/chonker/projects/strata && .venv/bin/python -m serve.server
   --engine strata --config strata-gsq-iq3s-512k-plebf16-kvfp16-cc40.json --port 8642 --no-api-key` (~1.5–3 min to load; one cold start through ntfs-3g once took ~13 min).
   That is the owner's own 512k / fp16 server config; parity and profiling runs use the wrapper configs
   `/mnt/barbara/bespoke/parity/wrap/strata-nsys.json`, `strata-nsys-node.json`, `strata-vprof.json`, at `--kv int8
@@ -88,73 +104,87 @@ engine) by ≥ 20 % on every workload W1–W5 at equal or better KL**, with qual
   clamped to the context left), `BESPOKE_THINKING`, `BESPOKE_EXPERT_VRAM_GB` / `BESPOKE_EXPERT_COUNTS` (vulkan),
   `BESPOKE_NGRAM` (cuda). Owner's rule: launcher settings must be generic inference config, never model-specific names;
   the web UI will become the primary interface later, but the text/terminal config must make sense on its own.
-- **Cherry (Sage A1.5, Vulkan, RX 6900 XT 16 GB, 31 GB RAM):** `bespoke-infer/tools/bespoke-serve.sh cherry-sage.conf`
-  (`tools/sage-serve.sh` is a shortcut). ~5 min silent load; OpenAI API on 8091. **The Vulkan engine keeps the KV cache
-  in f32** (q8 KV is an MVP item, see docs/MVP.md "Cherry"), so the config is at ctx 65536 / expert VRAM 10 GiB; 262k
-  does not fit yet (a test ran cherry out of RAM). **Cherry has only 31 GB RAM and the owner runs their own servers and
-  apps there: always check for a running bespoke process first and never start a second one** (one start of a second
-  copy got the owner's Claude app OOM-killed on 2026-11-08). VENE and cherry work don't conflict.
+- **Cherry:** built by a different agent (own clone `/home/vene/sagework/Bespoke`); not this plan. If you ever touch
+  it: cherry has only 31 GB RAM and the owner runs their own apps there — never start a second engine process.
 
-## 5. Where things stand (numbers, 2026-11-15 evening, GGUF bundle `configs/shell-vene-gguf.toml`)
+## 5. Where things stand (2026-11-19, gate g14, LOG L-223)
 
-- Main model: unsloth UD-IQ3_XXS GGUF in our core (Phase G). Bundle: CPU tier cap 2 on 5 pinned workers, MTP, KV q8
-  (stored; streamed, 32k cells resident), n-gram table pk12 (**lossless only — owner**; IQ4_NL +0.0092 and Q8_0 +0.0034
-  21-case KL both rejected).
-- **Matched vs Strata (same quant, seeds, points; sim/ds.sh + sim/sds.sh, sim/pfs.sh):** decode ~12.2 ms/token (~82 t/s)
-  vs Strata 10.65 (~94); pf8k ~2,380-2,440 vs 2,520; pf32k ~2,450-2,520 vs 2,817; turn512 ~620-650 vs ~676 (NB Strata's
-  turn512 prefills ~1,030 tokens, ours ~520 — not like for like).
-- Prefill KL (4 cases, sim/pfab.sh) 0.149291 (f16 KV path) / 0.151767 with the q8 store's int8 attention (L-154).
-  21-case decode KL (no CPU tier) 0.1334.
+| Point | Strata | Ours | Gap |
+|---|---|---|---|
+| Prefill 8k / 32k / 128k / 256k tok/s | 2,006 / 2,547 / 2,428 / 2,246 | 2,675 / 2,973 / 2,797 / 2,607 | **+33 / +17 / +15 / +16 %** |
+| Decode sampled ms/token 8k / 32k / 128k / 256k | 10.71 / 10.40 / 11.46 / 12.49 | 10.50 / 10.77 / 12.74 / 12.40 | +2.0 / −3.4 / −10.1 / +0.8 % |
+| Decode greedy ms/token | 9.24 / 9.90 / 11.14 / 10.80 | 10.10 / 10.78 / 11.55 / 12.54 | −8.5 / −8.1 / −3.5 / −13.9 % |
+
+(Gap = how much faster ours is; negative = behind.)
+Prefill is done for now (owner). Decode is the open target: per-round / per-row verify cost (CPU-tier wait, PCIe
+staging, kernels) — the drafter itself is at parity or better.
+
+**Draft-policy calibration (2026-11-19, LOG L-224..L-229): finished, today's default stays.** Sampled drafts beat
+argmax drafts; content (code vs prose) matters far more than depth; top-32 vs full-softmax confidence is a wash; miss
+split cap 2 is best; DMA vs copy staging ±2 %. The replay's best policy (K 7, cut 0.96 / 0.98) raced at +0.2 % (CI ±2.8 %)
+— the replay under-priced wide windows (real windows cost 10-30 % more than fixed-width curves). Re-run log + race
+after per-row verify cost drops. Tooling: tools/calib_{inputs,run,replay,cost}.py, sim/calib.sh, sim/gate2.sh;
+deterministic same-text arms: BESPOKE_NO_REUSE=1 + request field `bespoke_ab_arm` (L-226/L-227).
 
 ## 6. What I'm doing right now, and why
 
-**G.S4 (owner 2026-11-15): parity, then stable +10 %, on prefill AND decode. Method (owner, firm): profile both engines
-step by step; wherever ours is slower, read Strata's source and port its method — never report a gap without having
-checked how Strata does it.** Step maps: decode `tools/catprof.py` (cuda L-156), prefill `tools/catpf.py` (L-158).
+**Owner (2026-11-19/20): implement `docs/plans/neon-improvements.md`, most valuable first.** Paused between items;
+nothing running. Results so far (engine LOG L-230..L-233):
 
-At or ahead of Strata: prefill attention (int8 on the q8 records, L-154), prefill experts, decode attention (Strata's
-kernel, L-157), decode HC, GDN in decode, CPU wait. Behind: decode PCIe staging (+4.5 ms per round: we stage ~2× the
-experts; Strata pipelines row groups so one group's PCIe / CPU wait overlaps the other's compute, plans the CPU / PCIe
-split on the host, fetches the PCIe share in one flat fast copy), decode dense GEMVs (+2.3 ms in-engine; equal in
-isolation), prefill n-gram waits, dense GEMM (+620 ms; Strata = cuBLAS cutlass 256x128_32x3 at ~100 TF, ours ~82 TF
-in-engine), HC +200, GDN +170, routing +100, pass-start pool mapping ~+130 ms.
+| Item | Result | Status |
+|---|---|---|
+| #20 YaRN block-key angle (qsa_index2 / _r) | latent bug (YaRN off in the bundle), identical with YaRN off | kept |
+| #6.1 pool trim before chunk restore, #6.2 elastic regrow after decode KV growth | served greedy A/B neutral (−2.3..+0.8 %) | kept (toggles BESPOKE_PF_TRIM / BESPOKE_KV_REGROW) |
+| #11.1 skip early flush in mtp_run | crashed: the flush protects staging slots the draft reuses | rejected, reverted (L-231) |
+| #1 GGUF decode kernels (neon/opts 285e738) | byte-identical; as drafted no faster, several kernels 6-18 % slower (ncu); refined: route_plan −14 %, cpu_gather −6 %, IQ2_S guq still +3.8 %; served ≈ −1 % (noise) | refined version kept (L-232/233) |
+| #2.1 BESPOKE_QSA_G=1 at depth | byte-identical; 128k −4.5 / −0.2 %, 256k −2.0 / −0.8 % | **on in the bundle** (L-233) |
 
-Facts that matter: the 3090 is power-capped (280 W, ~1.2 GHz under tensor GEMMs); served A/Bs drift ±2-5 % and the
-first run after a build is slow (cold n-gram table) — interleave and discard it; node-level nsys traces inflate graph
-launches (L-151); Strata's verify profiler stamps only its first row group.
+Earlier the same day: draft-policy calibration closed — default policy kept (L-229; WORKLOG entry).
+neon/opts (worktree /home/vene/Projects/Bespoke-neon) holds another agent's unmeasured drafts: use as reference
+code, port item by item; never merge wholesale.
 
-## 7. Concrete next plans (in order)
+## 7. Concrete next plans (agreed order, 2026-11-20)
 
-1. N-gram: **owner — no part of the table in RAM** (preload removed, no hot store, no Q8; cuda L-160). The NV2 drive is
-   at its random-read limit (~200k/s), which our gather reaches; only overlap is left. Fresh-prompt bench: sim/fng.sh.
-   Exception the owner allowed: a ≤500 MiB hot set (BESPOKE_NG_HOT_MIB, ngram-hot.bin, cuda L-161): −2 % on fresh prompts.
-2. Dense GEMM: hg5 is in (cuda L-162: beats cuBLAS on wide N, trails at N = 1024); next the narrow-N case and f16
-   producers. (Old note: benchmark hg5 (session scratchpad `hg5.h` / `hgcb2.h`, /tmp/ggcu on VENE; CUTLASS reference headers in
-   the syvai-vllm venv's flashinfer package) vs gg_hgemm4 and cuBLAS — done.)
-3. Decode: port Strata's verify orchestration (src/core/verify.cpp around the experts layer: flags A / B / CPU, groups,
-   fetch_blobs; src/program/generate.cpp pcie_frac).
-4. Smaller prefill gaps (HC, GDN prep, routing host time, pass-start mapping, per-chunk host gaps).
-5. Re-measure both engines; then +10 %. Later: GGUF prefill pass-length dependence (L-152), D.8 / D.9, G.7.
+The audit's estimates run high (#1 was billed 1.2-2.2 ms / round and delivered ≈ 0.1 ms / token, L-232); rank by our
+own measurements. The open gap is decode at depth (128k −10 % sampled, g14) and greedy; about half of it is per-row
+verify cost (CPU-tier wait + PCIe staging; CPU forward per post ~145 µs at 8k → ~195 µs at 128k).
+
+1. **Cold-256k OOM fix (reliability, small).** A 256k request right after short ones ran out of VRAM mid-prefill: an
+   elastic pool was lent after the KV growth (pos 212,992), then a prefill pass's 320 MB buffer failed
+   (sim/depth/calib-race1-oom). Likely fix: no elastic lending while a prefill is in progress. Gate: the cold jump
+   (8k then 256k) completes; served A/B neutral.
+2. **#3 CPU-tier overhaul.** Largest measured component. Draft on neon/opts 1f04a23 (lock-free SpinPool, zero-alloc
+   CpuScratch, monomorphized AVX-VNNI kernels, SIGNED_IQ3XXS / G_KV4_U8, 2-row blocking, AVX2 SwiGLU, pipeline order,
+   doorbell false sharing). Port piece by piece; bisect offline with `target/release/cpu_gguf_bench` (CPU only), then
+   sim/dfab.sh (exact: int8) + served A/B. If it reaches ~50 µs / expert, re-test a CPU share above cap 2 (cuts staging).
+3. **#2.2 QSA select rewrite + fp16 block keys at depth.** Builds on QSA_G (L-233). qsa_select_core: 2-pass coalesced
+   radix (exact); fp16 block keys: KL gate. Measure at 128k / 256k.
+4. **#7 deferred GDN commit** (~113 MB / round saved at every depth; byte-identical claim; risk: rollback ordering).
+5. **#5 graph hygiene, in between:** wire the merged gate_sg weight (also frees 128 MiB), drop duplicate gq_quant,
+   fused MTP residual — each small, byte-identical (sim/dfab.sh + sim/ncutd.sh).
+6. Loose ends: bisect the IQ2_S guq regression of #1 (+3.8 %: sapply_b vs smask4, codebook load placement,
+   __forceinline__ bodies); explain 128k text differences between builds (suspect free VRAM → elastic → residency).
+7. After per-row verify cost drops: re-run the draft calibration (log + race, window costs from real-policy runs, L-229).
+
+Method (keep): every change a toggle or an A/B between builds (BIN= in sim/dabl.sh, binaries in
+/mnt/barbara/bespoke/bin); exactness via sim/dfab.sh; kernel time via sim/ncutd.sh (clock-locked); served greedy A/B on
+same-text pairs only (text can differ run to run at 32k+); write what was tried and its result in WORKLOG + LOG.
 
 ## 8. Open items for the owner (also in STATUS)
 
-- Quant decision (3.18 vs 3.68); cherry MVP route later (see STATUS).
-- A second Claude session works on cherry (cherry-sage-vulkan) and commits with a broad `git add` — it has swept this
-  session's uncommitted files into its commits twice (d0a343e, b964fe0) and does not push.
+- Out of scope (owner 2026-11-16): cherry (another agent builds it), Bespoke-Harness, quant choice; web UI later.
+- VENE now runs headless (2026-11-19); the strata user service auto-starts at boot — stop it before GPU runs.
+- `docs/WORKPLAN.md` has an uncommitted edit and `docs/plans/neon-improvements.md` is untracked (another session's) —
+  not staged by me.
 
 ## 9. Machine state right now
 
-- **VENE:** nothing of ours running; Strata inactive. A stray `crates/vulkan/shaders/p_gemm.comp` edit was stashed
-  there (`git stash list`, "stray p_gemm.comp change …"). Untracked, not ours: `bespoke-infer/configs/shell-vene-a8.toml`,
-  `docs/bw1-p1.jsonl`. Never `pkill -f` / `pgrep -f` with a pattern from your own command line.
-- Data: `/mnt/barbara/bespoke/models/flash-next-ngram-q8/` (54.4 GB, rejected Q8_0 table) can be deleted.
-- Scripts (`/mnt/barbara/bespoke/sim/`): pfs.sh (served prefill points), ds.sh (served decode, SEED=), sds.sh (Strata,
-  same protocol; CFG= wrapper config), pfab.sh (4-case prefill KL A/B + byte compare; pass BESPOKE_KV_RESIDENT=1024 to
-  exercise the q8 store), ngcold.sh (evict the n-gram table, then pfs), g1kl.sh / g1kl2.sh (21-case KL; G= unsloth dir,
-  NGD= table dir), catprof.py / catpf.py (also in bespoke-infer/tools). EXTRA="K=V" replaces bundle keys. gs.sh is the
-  old GSQ script, not the bundle.
-- nsys configs: `/mnt/barbara/bespoke/prof/gguf-nsys.toml` (graph), `gguf-nsys-node.toml` (node). Strata configs in
-  `/mnt/barbara/bespoke/parity/wrap/` (strata-ud3xxs.json; strata-dtime-ud3xxs.json = decode timing + verify profile).
-- **cherry:** nothing of ours running. /tmp is a 16 GB tmpfs (other sessions' files use ~12 GB).
+- **VENE:** build/bench worktree `/mnt/barbara/bespoke/wt-plan` (branch wip/vene-plan): push main from cherry, then
+  `git -c user.email=kszmit24@gmail.com merge main` there; build `cargo build --release -p vene-flashnext-cuda -p
+  bespoke-shell` under `flock /mnt/barbara/bespoke/gpu.lock` (`source ~/.cargo/env` first). Served A/Bs:
+  `sim/dabl.sh TAG "arm:VAR=v,..."` (POINTS, SEEDS, MODE), results `sim/abres.py`; calibration `sim/calib.sh`;
+  Strata head-to-head `sim/gate.sh` / `sim/gate2.sh` (candidate config). Never `pgrep -f`/`pkill -f` with a pattern
+  from your own command line (killed my ssh twice on 2026-11-19).
+- **cherry:** nothing of ours running. Worktrees: /home/vene/Projects/Bespoke-neon (neon/opts), Bespoke-wt (docs).
 
-_Last updated: 2026-11-15 evening (G.S4 L-154..L-159)._
+_Last updated: 2026-11-20 (neon results table §6, agreed next steps §7; nothing running)._

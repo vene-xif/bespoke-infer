@@ -1,0 +1,22 @@
+layer 30: experts [np.int64(332), np.int64(15), np.int64(23), np.int64(430), np.int64(232), np.int64(434), np.int64(236), np.int64(164), np.int64(431), np.int64(387), np.int64(353), np.int64(405), np.int64(175), np.int64(13), np.int64(234), np.int64(208)]
+
+gate: unsloth IQ3_XXS 3.0625 bpw — weighted error 0.03459 (plain 0.03679)
+  EXL3 trellis (our 3.18 checkpoint)                    3.031 bpw  weighted 0.02190   -36.7 % vs unsloth
+  ecsq + Huffman, variable groups (+ ~0.1 index)        3.000 bpw  weighted 0.02686   -22.3 % vs unsloth
+  ecsq, fixed 3.000-bit groups (rate-controlled)        3.000 bpw  weighted 0.02943   -14.9 % vs unsloth
+  ecsq + Huffman, variable groups (+ ~0.1 index)        3.063 bpw  weighted 0.02491   -28.0 % vs unsloth
+  ecsq, fixed 3.062-bit groups (rate-controlled)        3.062 bpw  weighted 0.02730   -21.1 % vs unsloth
+
+up: unsloth IQ3_XXS 3.0625 bpw — weighted error 0.03445 (plain 0.03670)
+  EXL3 trellis (our 3.18 checkpoint)                    3.031 bpw  weighted 0.02192   -36.4 % vs unsloth
+  ecsq + Huffman, variable groups (+ ~0.1 index)        3.000 bpw  weighted 0.02683   -22.1 % vs unsloth
+  ecsq, fixed 3.000-bit groups (rate-controlled)        3.000 bpw  weighted 0.02941   -14.6 % vs unsloth
+  ecsq + Huffman, variable groups (+ ~0.1 index)        3.063 bpw  weighted 0.02487   -27.8 % vs unsloth
+  ecsq, fixed 3.062-bit groups (rate-controlled)        3.062 bpw  weighted 0.02729   -20.8 % vs unsloth
+
+down: unsloth IQ4_NL 4.5000 bpw — weighted error 0.00585 (plain 0.00590)
+  EXL3 trellis (our 3.18 checkpoint)                    3.031 bpw  weighted 0.01948  +233.1 % vs unsloth
+  ecsq + Huffman, variable groups (+ ~0.1 index)        3.000 bpw  weighted 0.02731  +367.2 % vs unsloth
+  ecsq, fixed 3.000-bit groups (rate-controlled)        3.000 bpw  weighted 0.02992  +411.8 % vs unsloth
+  ecsq + Huffman, variable groups (+ ~0.1 index)        4.500 bpw  weighted 0.00323   -44.8 % vs unsloth
+  ecsq, fixed 4.500-bit groups (rate-controlled)        4.500 bpw  weighted 0.00350   -40.1 % vs unsloth

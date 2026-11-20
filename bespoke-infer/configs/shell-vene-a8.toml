@@ -1,0 +1,27 @@
+# bespoke-shell on VENE (RTX 3090): Qwen3.8 Flash Next core (WORKPLAN P0.3). Clients use port 8095 (the old
+# `bespoke serve` port). Start / stop: tools/vene-shell.sh start|stop.
+# Quant: 3.18bpw_h6_ng8 (owner, 2026-11-11; size parity with Strata's IQ3_S). 3.68: configs/shell-vene-368.toml.
+
+[shell]
+host = "0.0.0.0"
+port = 8095
+log_dir = "/mnt/barbara/bespoke/shell-logs"
+default_effort = "medium"
+
+[[core]]
+name = "qwen3.8-flash-next"
+command = ["../../target/release/vene-flashnext-cuda", "serve",
+           "--model", "/mnt/barbara/bespoke/models/Qwen3.8-Flash-Next-exl3-3.18bpw_h6_ng8",
+           "--ngram", "/mnt/chonker/bespoke-data/models/flash-next-ngram-bf16",
+           "--addr", "127.0.0.1:{port}", "--name", "{name}", "--ctx", "65536"]
+port = 8096
+# The 51 GB pinned expert store takes minutes to load.
+load_timeout_s = 1800
+[core.env]
+BESPOKE_MTP = "1"
+# Backtraces on errors (captured only when an error is created; costs nothing otherwise).
+RUST_LIB_BACKTRACE = "1"
+BESPOKE_PCACHE_DIR = "/mnt/barbara/bespoke/pcache"
+# 24 GiB of page-locked prompt cache (Strata parity: 40 GiB conversation cache; 8 GiB spilled 32k-64k checkpoints to
+# disk, imports 1.35-1.8 s vs Strata 0.8 s). ~67 GB stay available with the core loaded at 8 GiB.
+BESPOKE_PCACHE_RAM_MB = "8192"

@@ -38,3 +38,13 @@ a 51 B-parameter n-gram table read from NVMe.
   (L-071). Lazy gather at the PLE layer: REJECTED (L-088).
 - **Embedding rows gathered on the device** (from the params buffer): ADOPTED (L-118, W0b; neutral, enables
   device-side draft chains).
+
+## N-gram (PLE) table on the GGUF bundle (L-143 → L-161)
+- **Owner rule:** lossless (pk12) and on disk; at most a ≤ 500 MiB hot set in memory.
+- **Next-pass rows gathered during the current pass** (Strata's double buffer): ADOPTED (L-159).
+- **Page-cache preload** (Strata's `--ple-io ram`): REMOVED (owner, L-160). **Q8_0 table** (+0.0034 KL) and the GGUF's
+  IQ4_NL table (+0.0092 KL): REJECTED (lossless only).
+- **Hot set** (rows ranked by use over ~140M tokens of chat / agent / code text, `ngram-hot.bin`): ADOPTED at 500 MiB
+  (L-161; `BESPOKE_NG_HOT_MIB`, cap 500): serves 26-29 % of a fresh prompt's reads, −2 % fresh-prompt time.
+- **Pitfall:** the NV2 drive behind the table tops out at ~200k random reads/s whatever the I/O method (L-160); fresh
+  prompts, not the repeated benchmark, show the real cost (sim/fng.sh).

@@ -1,0 +1,14 @@
+dataset t5_fp16: 9 tensors, 200.0M values, fp16 (bf16-exact: packed as bf16)
+bf16-exact: 0 values (0.0000 %) are not, stored as patches (index + value)
+entropy floor: sign 1 + mantissa|exponent 6.934 + exponent (per-tensor) 2.588 = 10.522 bits = 65.8 %
+format    bits    size   CPU GB/s  GPU GB/s  exact breakdown (bits / value) · notes
+raw     16.000  100.0%      22.01       419  cpu+gpu value 16.000 · copy
+fixw    15.250   95.3%       1.72       389  cpu+gpu exponent codes 7.000, group base 0.250, sign+mantissa 8.000 · offset width up to 7
+pk4     12.130   75.8%       1.84       406  cpu+gpu exceptions 0.080, exponent codes 4.000, group base 0.050, sign+mantissa 8.000 · 0.883 % groups raw
+pal4    12.100   75.6%       1.81       383  cpu+gpu exceptions 0.100, exponent codes 4.000, palettes 0.000, sign+mantissa 8.000 · 0.961 % groups raw
+pf3r    11.178   69.9%       1.21       390  cpu+gpu escape directory 0.003, escapes 0.114, exceptions 0.011, exponent codes 3.000, group base 0.050, sign+mantissa 8.000 · 2.86 % values escaped, 179 groups raw
+pf3z    11.242   70.3%       1.25       468  cpu+gpu escape directory 0.003, escapes 0.239, exponent codes 3.000, sign+mantissa 8.000 · 2.99 % values escaped
+huf     10.731   67.1%       0.79       216  cpu+gpu code tables 0.000, exponent codes 2.624, group offsets 0.106, sign+mantissa 8.000 · max code length 12
+hufpg   11.110   69.4%       0.49         -  cpu     code tables 0.000, pages (codes + in-page offsets + slack) 2.950, sign+mantissa 8.000, spilled pages raw 0.159 · 64-group pages of 3776 B, 1.992 % spilled
+rans    10.640   66.5%       0.58         -  cpu     exponent stream 2.575, frequency tables 0.000, sign+mantissa 8.000, tile states + offsets 0.064 · 
+pair    10.603   66.3%          -         -  -       exponent pairs (unlimited Huffman, ideal) 2.603, sign+mantissa 8.000 · size only: an upper bound on the gain

@@ -293,6 +293,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "bespoke-cpu",
  "bespoke-sdk-sample",
  "bespoke-sdk-tokenize",
  "llguidance",
@@ -2258,6 +2259,7 @@ name = "vene-flashnext-cuda"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bespoke-cpu",
  "bespoke-cuda",
  "bespoke-exl3",
  "bespoke-model",

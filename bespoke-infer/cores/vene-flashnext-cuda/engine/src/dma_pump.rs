@@ -26,13 +26,17 @@ pub(crate) struct DmaPump {
     pub(crate) landed: CudaSlice<u32>,
     ring: *mut u32,
     vals: *mut u32,
+    /// Pinned mirror of the engine's staging-slot addresses (stage_tab): slots move (cache borrowing, elastic pool), so
+    /// the pump copies to addrs[slot] when set, else stage_dev + slot * slot_bytes.
+    addrs: *mut u64,
     stop: Arc<AtomicBool>,
     worker: Option<std::thread::JoinHandle<()>>,
     /// Posts and experts copied (statistics).
     pub(crate) stats: Arc<(std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64)>,
 }
 
-struct SendPtr(*mut u32, *mut u32, *const u8);
+struct SendPtr(*mut u32, *mut u32, *const u8, *mut u64);
+const MAX_SLOTS: usize = 4096;
 unsafe impl Send for SendPtr {}
 
 impl DmaPump {
@@ -52,6 +56,10 @@ impl DmaPump {
         let mut v: *mut std::ffi::c_void = std::ptr::null_mut();
         let r = unsafe { sys::cuMemHostAlloc(&mut v, RING * 4, 0) };
         ensure!(r == sys::CUresult::CUDA_SUCCESS, "dma vals alloc: {r:?}");
+        let mut ap: *mut std::ffi::c_void = std::ptr::null_mut();
+        let r = unsafe { sys::cuMemHostAlloc(&mut ap, MAX_SLOTS * 8, 0) };
+        ensure!(r == sys::CUresult::CUDA_SUCCESS, "dma addrs alloc: {r:?}");
+        unsafe { std::ptr::write_bytes(ap as *mut u8, 0, MAX_SLOTS * 8) };
         let ctr = s.alloc_zeros::<u32>(1)?;
         let cur = s.alloc_zeros::<u32>(1)?;
         let landed = s.alloc_zeros::<u32>(1)?;
@@ -61,10 +69,10 @@ impl DmaPump {
         let stats = Arc::new((std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)));
         let worker = {
             let (stop, stats, ctx) = (stop.clone(), stats.clone(), ctx.clone());
-            let ptrs = SendPtr(p as *mut u32, v as *mut u32, store_host);
+            let ptrs = SendPtr(p as *mut u32, v as *mut u32, store_host, ap as *mut u64);
             std::thread::Builder::new().name("dma-pump".into()).spawn(move || {
                 let ptrs = ptrs;
-                let (ring, vals, store) = (ptrs.0, ptrs.1, ptrs.2);
+                let (ring, vals, store, addrs) = (ptrs.0, ptrs.1, ptrs.2, ptrs.3);
                 if let Some(&c) = bespoke_cpu::cpu_list_env("BESPOKE_DMA_CPU").first() {
                     bespoke_cpu::pin_current_thread(c);
                 }
@@ -89,10 +97,18 @@ impl DmaPump {
                 let (mut n_posts, mut issue_s, mut dma_ms, mut dma_bytes, mut dma_n) = (0u64, 0f64, 0f64, 0usize, 0u64);
                 let head = unsafe { &*(ring as *const std::sync::atomic::AtomicU32) };
                 let mut last = 0u32;
+                // In-run A/B with copy-engine staging in some arms only (BESPOKE_STAGE_DMA_AB=1, feature `dma`): park while
+                // the current arm does not use it (checked every 200 us; the arm switches before a window's draft phase),
+                // so the other arms run without a spinning thread (calibration plan §2.6).
+                let ab_only = std::env::var("BESPOKE_STAGE_DMA_AB").as_deref() == Ok("1");
                 while !stop.load(Ordering::Relaxed) {
                     let k = head.load(Ordering::Acquire);
                     if k == last {
-                        std::hint::spin_loop();
+                        if ab_only && !bespoke_cpu::ab_feature("dma") {
+                            std::thread::sleep(std::time::Duration::from_micros(200));
+                        } else {
+                            std::hint::spin_loop();
+                        }
                         continue;
                     }
                     let mut kk = last;
@@ -111,7 +127,8 @@ impl DmaPump {
                                                         std::ptr::read_volatile(rec.add(3 + 2 * j)) as usize) };
                             let (off, len) = ranges[l][key - l * n_exp];
                             bytes += len;
-                            let dst = stage_dev + (slot * slot_bytes) as u64;
+                            let mapped = if slot < MAX_SLOTS { unsafe { std::ptr::read_volatile(addrs.add(slot)) } } else { 0 };
+                            let dst = if mapped != 0 { mapped } else { stage_dev + (slot * slot_bytes) as u64 };
                             unsafe { sys::cuMemcpyHtoDAsync_v2(dst, store.add(off) as *const _, len, cs) };
                         }
                         let vp = unsafe { vals.add(kk as usize % RING) };
@@ -149,7 +166,16 @@ impl DmaPump {
             })?
         };
         eprintln!("[dma] staging by DMA on (host thread + copy engine)");
-        Ok(DmaPump { ring_dev: d, ctr, cur, landed, ring: p as *mut u32, vals: v as *mut u32, stop, worker: Some(worker), stats })
+        Ok(DmaPump { ring_dev: d, ctr, cur, landed, ring: p as *mut u32, vals: v as *mut u32, addrs: ap as *mut u64, stop,
+                     worker: Some(worker), stats })
+    }
+
+    /// The engine's staging-slot addresses (call after every stage_tab update; no post is in flight then).
+    pub(crate) fn set_addrs(&self, a: &[u64]) {
+        for (i, &v) in a.iter().take(MAX_SLOTS).enumerate() {
+            unsafe { std::ptr::write_volatile(self.addrs.add(i), v) };
+        }
+        std::sync::atomic::fence(Ordering::SeqCst);
     }
 }
 

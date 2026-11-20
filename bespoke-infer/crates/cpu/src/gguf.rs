@@ -50,19 +50,20 @@ static G_IQ2S: [u64; 1024] = IQ2S_GRID;
 static G_IQ3XXS: [u32; 256] = IQ3XXS_GRID;
 static G_KV4: [i8; 16] = KVALUES_IQ4NL;
 
-/// u8 × s8 dot products accumulated into 8 i32 lanes (`vpdpbusd`, AVX-VNNI, VEX-encoded).
+/// u8 × s8 dot products accumulated into 8 i32 lanes (`vpdpbusd`, AVX-VNNI, VEX-encoded; by intrinsic: LLVM has no
+/// equivalent pair to split it into).
 #[inline]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,avxvnni")]
 unsafe fn dpbusd_acc(acc: __m256i, u: __m256i, s: __m256i) -> __m256i {
-    let mut acc = acc;
-    std::arch::asm!("{{vex}} vpdpbusd {acc}, {u}, {s}", acc = inout(ymm_reg) acc, u = in(ymm_reg) u, s = in(ymm_reg) s,
-                    options(pure, nomem, nostack));
-    acc
+    _mm256_dpbusd_avx_epi32(acc, u, s)
 }
 
-/// i16 × i16 pair products accumulated into 8 i32 lanes (`vpdpwssd`, AVX-VNNI, VEX-encoded).
+/// i16 × i16 pair products accumulated into 8 i32 lanes (`vpdpwssd`, AVX-VNNI, VEX-encoded) — by asm!, deliberately:
+/// LLVM lowers the intrinsic to vpmaddwd + vpaddd (two port 0/1 uops instead of one, on the ports the dot products
+/// are bound by) and then hoists the super-block's gathers ahead of the arithmetic with spills; GCC keeps Strata's
+/// loop as written (measured: IQ3_XXS gate / up rows).
 #[inline]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,avxvnni")]
 unsafe fn dpwssd_acc(acc: __m256i, a: __m256i, b: __m256i) -> __m256i {
     let mut acc = acc;
     std::arch::asm!("{{vex}} vpdpwssd {acc}, {a}, {b}", acc = inout(ymm_reg) acc, a = in(ymm_reg) a, b = in(ymm_reg) b,
@@ -140,9 +141,9 @@ unsafe fn iq4_32(q: *const u8) -> __m256i {
 /// values 0-15).
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn unpack_sb(ty: u32, b: *const u8, ib: usize) -> (__m256i, __m256i, __m256i) {
+unsafe fn unpack_sb<const TY: u32, const G: bool>(b: *const u8, ib: usize, ones: __m256i) -> (__m256i, __m256i, __m256i) {
     let one = _mm256_set1_epi8(1);
-    match ty {
+    match TY {
         T_IQ2_S => {
             let qh = *b.add(66 + ib) as usize;
             let qs = b.add(2 + 4 * ib);
@@ -153,6 +154,20 @@ unsafe fn unpack_sb(ty: u32, b: *const u8, ib: usize) -> (__m256i, __m256i, __m2
             let u = _mm256_set_epi64x(g3 as i64, g2 as i64, g1 as i64, g0 as i64);
             let sg = _mm256_or_si256(sign_mask32(rd32(b.add(34 + 4 * ib))), one);
             (u, sg, _mm256_loadu_si256(S16_IQ2S.get_unchecked(*b.add(74 + ib) as usize).as_ptr() as *const __m256i))
+        }
+        T_IQ3_XXS if G => {
+            // Strata's gathered decode (iq_avx2.cpp Fmt32<118>): the eight grid words by one vpgatherdd, the four
+            // even-sign masks by one vpgatherdq — the same words in the same lanes as the scalar decode below
+            let aux = rd32(b.add(66 + 4 * ib));
+            let qs = b.add(2 + 8 * ib);
+            // masked gathers with an opaque all-ones mask (`ones`, loaded once per row): the gather clobbers its mask,
+            // and LLVM re-creates a constant one with vpcmpeqd (a port 0/1 uop, the ports the dot products need) before
+            // every gather; from a register it is a vmovdqa, which the renamer eliminates (GCC's code for Strata)
+            let z = _mm256_setzero_si256();
+            let u = _mm256_mask_i32gather_epi32::<4>(z, G_IQ3XXS.as_ptr() as *const i32, _mm256_cvtepu8_epi32(_mm_loadl_epi64(qs as *const __m128i)), ones);
+            let idx = _mm_and_si128(_mm_srlv_epi32(_mm_set1_epi32(aux as i32), _mm_setr_epi32(0, 7, 14, 21)), _mm_set1_epi32(127));
+            let sg = _mm256_mask_i32gather_epi64::<8>(z, EVEN_SIGNS.as_ptr() as *const i64, idx, ones);
+            (u, sg, _mm256_set1_epi16(2 * (aux >> 28) as i16 + 1))
         }
         T_IQ3_XXS => {
             let aux = rd32(b.add(66 + 4 * ib));
@@ -220,41 +235,67 @@ unsafe fn hsum_f(v: __m256) -> f32 {
     _mm_cvtss_f32(s)
 }
 
-/// acc[r] += row · x_r for N rows; k values (the row's type sets the x layout, see qb_of).
+/// The 256-value super-block types, decode monomorphized per type (and gathered or not): no type dispatch or switch
+/// read inside the row loop. Strata's arithmetic: per 32 values and row, maddubs(|w|, x · sign) → i16 pairs,
+/// vpdpwssd with the int16 scale vector into i32 over the super-block (even / odd sub-blocks in two chains); one f32
+/// FMA per super-block and row (x scale per 256).
 #[inline]
-#[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn dot_n<const N: usize>(ty: u32, row: *const u8, k: usize, x: &[XRow], acc: &mut [f32]) {
-    match ty {
-        T_IQ2_S | T_IQ3_XXS | T_IQ4_XS => {
-            // Strata's arithmetic: per 32 values and row, maddubs(|w|, x · sign) → i16 pairs, vpdpwssd with the int16
-            // scale vector into i32 over the super-block (even / odd sub-blocks in two chains); one f32 FMA per
-            // super-block and row (x scale per 256)
-            let (bb, fac) = sb_layout(ty);
-            let mut out = [0f32; N];
-            for sbk in 0..k / 256 {
-                let b = row.add(sbk * bb);
-                let mut is = [_mm256_setzero_si256(); N];
-                let mut is2 = [_mm256_setzero_si256(); N];
-                for ib in (0..8).step_by(2) {
-                    let (u0, sg0, sc0) = unpack_sb(ty, b, ib);
-                    let (u1, sg1, sc1) = unpack_sb(ty, b, ib + 1);
-                    for r in 0..N {
-                        let xp = x[r].q.add(sbk * 256 + ib * 32);
-                        let p0 = _mm256_maddubs_epi16(u0, _mm256_sign_epi8(_mm256_loadu_si256(xp as *const __m256i), sg0));
-                        let p1 = _mm256_maddubs_epi16(u1, _mm256_sign_epi8(_mm256_loadu_si256(xp.add(32) as *const __m256i), sg1));
-                        is[r] = dpwssd_acc(is[r], p0, sc0);
-                        is2[r] = dpwssd_acc(is2[r], p1, sc1);
-                    }
-                }
-                let d = h16(b) * fac;
-                for r in 0..N {
-                    out[r] += hsum_i(_mm256_add_epi32(is[r], is2[r])) as f32 * d * *x[r].d.add(sbk);
-                }
-            }
+#[target_feature(enable = "avx2,fma,f16c,avxvnni")]
+unsafe fn dot_sb<const N: usize, const TY: u32, const G: bool>(row: *const u8, k: usize, x: &[XRow], acc: &mut [f32]) {
+    let (bb, fac) = sb_layout(TY);
+    let mut xq = [std::ptr::null::<i8>(); N];
+    let mut xd = [std::ptr::null::<f32>(); N];
+    for r in 0..N {
+        xq[r] = x[r].q;
+        xd[r] = x[r].d;
+    }
+    // Strata's row_dot shape: one 32-value sub-block decoded at a time and applied to every row; integer chains per
+    // row (two for a lone row: its 8-step dpwssd chain is otherwise latency-bound), an f32 vector accumulator per row
+    // (cvt + FMA per super-block), one horizontal sum per row at the end — not per super-block.
+    const fn chains(n: usize) -> usize {
+        if n == 1 { 2 } else { 1 }
+    }
+    let a = chains(N);
+    let ones = std::hint::black_box(_mm256_set1_epi32(-1));
+    let mut accf = [_mm256_setzero_ps(); N];
+    let pfb = pf_bytes();
+    for sbk in 0..k / 256 {
+        let b = row.add(sbk * bb);
+        if pfb > 0 {
+            // Strata's rows_ahead: two lines a fixed distance ahead per block, spread over the row (not a burst per row)
+            _mm_prefetch(b.add(pfb) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(b.add(pfb + 64) as *const i8, _MM_HINT_T0);
+        }
+        let mut is = [[_mm256_setzero_si256(); 2]; N];
+        for ib in 0..8 {
+            let (u, sg, sc) = unpack_sb::<TY, G>(b, ib, ones);
             for r in 0..N {
-                acc[r] += out[r];
+                let xv = _mm256_loadu_si256(xq[r].add(sbk * 256 + ib * 32) as *const __m256i);
+                let p = _mm256_maddubs_epi16(u, _mm256_sign_epi8(xv, sg));
+                let c = ib % a;
+                is[r][c] = dpwssd_acc(is[r][c], p, sc);
             }
         }
+        let d = h16(b) * fac;
+        for r in 0..N {
+            let i = if a == 2 { _mm256_add_epi32(is[r][0], is[r][1]) } else { is[r][0] };
+            accf[r] = _mm256_fmadd_ps(_mm256_set1_ps(d * *xd[r].add(sbk)), _mm256_cvtepi32_ps(i), accf[r]);
+        }
+    }
+    for r in 0..N {
+        acc[r] += hsum_f(accf[r]);
+    }
+}
+
+/// acc[r] += row · x_r for N rows; k values (the row's type sets the x layout, see qb_of).
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c,avxvnni")]
+unsafe fn dot_n<const N: usize>(ty: u32, row: *const u8, k: usize, x: &[XRow], acc: &mut [f32]) {
+    match ty {
+        T_IQ2_S => dot_sb::<N, T_IQ2_S, false>(row, k, x, acc),
+        T_IQ3_XXS if iq_gather() => dot_sb::<N, T_IQ3_XXS, true>(row, k, x, acc),
+        T_IQ3_XXS => dot_sb::<N, T_IQ3_XXS, false>(row, k, x, acc),
+        T_IQ4_XS => dot_sb::<N, T_IQ4_XS, false>(row, k, x, acc),
         T_IQ4_NL => {
             // two blocks per step, two accumulator sets (one FMA chain per block was latency-bound)
             let tab = _mm_loadu_si128(G_KV4.as_ptr() as *const __m128i);
@@ -263,8 +304,12 @@ unsafe fn dot_n<const N: usize>(ty: u32, row: *const u8, k: usize, x: &[XRow], a
             let mut a2 = [_mm256_setzero_ps(); N];
             let nb = k / 32;
             let mut blk = 0;
+            let pfb = pf_bytes();
             while blk + 2 <= nb {
                 let b = row.add(blk * 18);
+                if pfb > 0 {
+                    _mm_prefetch(b.add(pfb) as *const i8, _MM_HINT_T0);
+                }
                 let r0 = _mm_loadu_si128(b.add(2) as *const __m128i);
                 let r1 = _mm_loadu_si128(b.add(20) as *const __m128i);
                 let w0 = _mm256_set_m128i(_mm_shuffle_epi8(tab, _mm_and_si128(_mm_srli_epi16(r0, 4), m4)), _mm_shuffle_epi8(tab, _mm_and_si128(r0, m4)));
@@ -355,7 +400,7 @@ fn quantize(ty: u32, x: &[f32], q: &mut [i8], d: &mut [f32], s: &mut [i32]) {
     unsafe { quantize_avx2(ty, x, q, d, s) }
 }
 
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2,fma,avxvnni")]
 unsafe fn quantize_avx2(ty: u32, x: &[f32], q: &mut [i8], d: &mut [f32], s: &mut [i32]) {
     let qb = qb_of(ty);
     let absm = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffff));
@@ -406,7 +451,7 @@ unsafe fn hsum4(a: __m256, b: __m256, c: __m256, d: __m256) -> __m128 {
 
 /// Four consecutive IQ4_NL rows (row bytes rb) · one activation row (x per 32): y[0..4].
 #[inline]
-#[target_feature(enable = "avx2,fma,f16c")]
+#[target_feature(enable = "avx2,fma,f16c,avxvnni")]
 unsafe fn dot4_iq4nl(row: *const u8, rb: usize, k: usize, x: &XRow) -> __m128 {
     let tab = _mm_loadu_si128(G_KV4.as_ptr() as *const __m128i);
     let m4 = _mm_set1_epi8(15);
@@ -425,6 +470,37 @@ unsafe fn dot4_iq4nl(row: *const u8, rb: usize, k: usize, x: &XRow) -> __m128 {
     hsum4(a[0], a[1], a[2], a[3])
 }
 
+/// Bench hook (cpu_gguf_bench hot mode): gate / up rows 0..nr of one expert for the given activation rows, the
+/// kernels only (no pool, no SiLU, no allocation) — compute cost with the weights cache-resident.
+pub fn bench_gu_rows(e: &GgExp, x: &[f32], h: usize, nr: usize, iters: usize) -> f64 {
+    let t = x.len() / h;
+    let qg = qb_of(e.ty_gu);
+    let mut xq = vec![0i8; t * h];
+    let mut xd = vec![0f32; t * h / qg];
+    let mut xs = vec![0i32; t * h / 32];
+    for r in 0..t {
+        quantize(e.ty_gu, &x[r * h..(r + 1) * h], &mut xq[r * h..(r + 1) * h], &mut xd[r * h / qg..(r + 1) * h / qg],
+                 &mut xs[r * h / 32..(r + 1) * h / 32]);
+    }
+    let xr: Vec<XRow> = (0..t).map(|r| unsafe { XRow { q: xq.as_ptr().add(r * h), d: xd.as_ptr().add(r * h / qg), s: xs.as_ptr().add(r * h / 32) } }).collect();
+    let mut sink = 0f32;
+    let t0 = std::time::Instant::now();
+    for _ in 0..iters {
+        for n in 0..nr {
+            let mut g = [0f32; 8];
+            let mut u = [0f32; 8];
+            unsafe {
+                dot_rows(e.ty_gu, e.base.add(n * e.gu_rb), h, &xr, &mut g[..t]);
+                dot_rows(e.ty_gu, e.base.add(e.gate_bytes + n * e.gu_rb), h, &xr, &mut u[..t]);
+            }
+            sink += g[0] + u[t - 1];
+        }
+    }
+    let ns = t0.elapsed().as_nanos() as f64 / iters as f64;
+    std::hint::black_box(sink);
+    ns
+}
+
 struct Raw<T>(*mut T);
 unsafe impl<T> Send for Raw<T> {}
 unsafe impl<T> Sync for Raw<T> {}
@@ -435,6 +511,8 @@ const GU_UNIT: usize = 8;
 /// Every job's expert over its rows of x [t][h]: out[q][h] for each job's output slots. Two pool phases: gate / up
 /// (work units of GU_UNIT rows of h), then down (each thread quantizes all of h for itself first: 640 values per row,
 /// cheaper than a third barrier). All jobs of a post are one layer's (one type pair).
+static SPIN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub fn forward(pool: &SpinPool, jobs: &[Job], x: &[f32], h: usize, inter: usize, out: *mut f32) {
     if jobs.is_empty() {
         return;
@@ -465,10 +543,120 @@ pub fn forward(pool: &SpinPool, jobs: &[Job], x: &[f32], h: usize, inter: usize,
     let nu = inter / GU_UNIT;
     let n_gu = jobs.len() * nu;
     let pf = pf_rows();
+    if pipe() {
+        // One pool pass, no barrier between gate / up and down (BESPOKE_CPU_PIPE, default on): tasks are dealt from one
+        // counter in the order gu(0), gu(1), dn(0), gu(2), dn(1) … dn(last), so a job's down rows (DRAM-bound) run
+        // beside the next job's gate / up rows (compute-bound) instead of after all of them. The participant that
+        // finishes a job's last gate / up unit quantizes its h rows once; that job's down tasks wait for it. No deadlock:
+        // every gu task of job j is dealt before any dn task of j, and gu tasks never wait.
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let (gc, dc) = pipe_chunks();
+        let nj = jobs.len();
+        let (gt, dt) = (nu.div_ceil(gc), h.div_ceil(dc));
+        let mut tasks: Vec<(bool, u32, u32)> = Vec::with_capacity(nj * (gt + dt));
+        tasks.extend((0..gt).map(|c| (false, 0u32, c as u32)));
+        for j in 0..nj {
+            if j + 1 < nj {
+                tasks.extend((0..gt).map(|c| (false, j as u32 + 1, c as u32)));
+            }
+            tasks.extend((0..dt).map(|c| (true, j as u32, c as u32)));
+        }
+        let done: Vec<AtomicUsize> = (0..nj).map(|_| AtomicUsize::new(0)).collect();
+        let ready: Vec<AtomicBool> = (0..nj).map(|_| AtomicBool::new(false)).collect();
+        let mut hq = vec![0i8; nh * inter];
+        let mut hd = vec![0f32; nh * inter / qd];
+        let mut hs = vec![0i32; nh * inter / 32];
+        let hr: Vec<XRow> = (0..nh)
+            .map(|c| unsafe { XRow { q: hq.as_ptr().add(c * inter), d: hd.as_ptr().add(c * inter / qd), s: hs.as_ptr().add(c * inter / 32) } })
+            .collect();
+        let (hqp, hdp, hsp) = (Raw(hq.as_mut_ptr()), Raw(hd.as_mut_ptr()), Raw(hs.as_mut_ptr()));
+        let op = Raw(out);
+        let ctr = AtomicUsize::new(0);
+        pool.run(&|_, _| {
+            let (hp, op, hqp, hdp, hsp) = (&hp, &op, &hqp, &hdp, &hsp);
+            loop {
+                let ti = ctr.fetch_add(1, Ordering::Relaxed);
+                let Some(&(dn, j, c)) = tasks.get(ti) else { break };
+                let (j, c) = (j as usize, c as usize);
+                let job = &jobs[j];
+                let (k, s0, e) = (job.rows.len(), starts[j], &job.e);
+                if !dn {
+                    let (u0, u1) = (c * gc, ((c + 1) * gc).min(nu));
+                    let xs = &xr[s0..s0 + k];
+                    for n in u0 * GU_UNIT..u1 * GU_UNIT {
+                        let (mut g, mut u) = ([0f32; 8], [0f32; 8]);
+                        unsafe {
+                            dot_rows(e.ty_gu, e.base.add(n * e.gu_rb), h, xs, &mut g[..k]);
+                            dot_rows(e.ty_gu, e.base.add(e.gate_bytes + n * e.gu_rb), h, xs, &mut u[..k]);
+                            for r in 0..k {
+                                *hp.0.add((s0 + r) * inter + n) = g[r] / (1.0 + (-g[r]).exp()) * u[r];
+                            }
+                        }
+                    }
+                    if done[j].fetch_add(u1 - u0, Ordering::AcqRel) + (u1 - u0) == nu {
+                        for r in s0..s0 + k {
+                            unsafe {
+                                let src = std::slice::from_raw_parts(hp.0.add(r * inter), inter);
+                                quantize(ty_dn, src, std::slice::from_raw_parts_mut(hqp.0.add(r * inter), inter),
+                                         std::slice::from_raw_parts_mut(hdp.0.add(r * inter / qd), inter / qd),
+                                         std::slice::from_raw_parts_mut(hsp.0.add(r * inter / 32), inter / 32));
+                            }
+                        }
+                        ready[j].store(true, Ordering::Release);
+                    }
+                } else {
+                    if !ready[j].load(Ordering::Acquire) {
+                        // BESPOKE_CPU_PHASES: time a down task spins on its job's gate / up (cuda L-186)
+                        let tw = tm.then(std::time::Instant::now);
+                        while !ready[j].load(Ordering::Acquire) {
+                            std::hint::spin_loop();
+                        }
+                        if let Some(tw) = tw {
+                            SPIN_NS.fetch_add(tw.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        }
+                    }
+                    let (n0, n1) = (c * dc, ((c + 1) * dc).min(h));
+                    let mut n = n0;
+                    while n < n1 {
+                        unsafe {
+                            if k == 1 && e.ty_dn == T_IQ4_NL && n + 4 <= n1 {
+                                let mut y4 = [0f32; 4];
+                                _mm_storeu_ps(y4.as_mut_ptr(), dot4_iq4nl(e.base.add(2 * e.gate_bytes + n * e.dn_rb), e.dn_rb, inter, &hr[s0]));
+                                std::ptr::copy_nonoverlapping(y4.as_ptr(), op.0.add(job.qs[0] * h + n), 4);
+                                n += 4;
+                                continue;
+                            }
+                            let mut y = [0f32; 8];
+                            dot_rows(e.ty_dn, e.base.add(2 * e.gate_bytes + n * e.dn_rb), inter, &hr[s0..s0 + k], &mut y[..k]);
+                            for (r, &q) in job.qs.iter().enumerate() {
+                                *op.0.add(q * h + n) = y[r];
+                            }
+                        }
+                        n += 1;
+                    }
+                }
+            }
+        });
+        if tm {
+            use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+            static ST: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+            ST[0].fetch_add((t_1 - t_0).as_nanos() as u64, Relaxed);
+            ST[1].fetch_add(t_1.elapsed().as_nanos() as u64, Relaxed);
+            if ST[2].fetch_add(1, Relaxed) % 256 == 255 {
+                let f = |i: usize| ST[i].swap(0, Relaxed) as f64 / 256e3;
+                eprintln!("[gguf cpu forward] µs per call: prep {:.1}, pipelined gate/up + down {:.1}, down tasks spinning on gate / up {:.1} (summed over participants)",
+                          f(0), f(1), SPIN_NS.swap(0, Relaxed) as f64 / 256e3);
+            }
+        }
+        return;
+    }
+    // Strata's pool split (its "tasks/phase"): each phase in more chunks than participants, taken from a counter, so a
+    // slow or preempted participant holds up only its last chunk, not a fixed share (BESPOKE_CPU_TASKS = chunks per
+    // participant, default 3; 0 = the static split). Same per-output arithmetic either way.
+    let ctr = std::sync::atomic::AtomicUsize::new(0);
     pool.run(&|tid, nt| {
-        let (a, b) = (n_gu * tid / nt, n_gu * (tid + 1) / nt);
         let hp = &hp;
-        for i in a..b {
+        each_chunk(&ctr, n_gu, tid, nt, &|a, b| for i in a..b {
             let (j, un) = (i / nu, i % nu);
             let job = &jobs[j];
             let k = job.rows.len();
@@ -489,13 +677,13 @@ pub fn forward(pool: &SpinPool, jobs: &[Job], x: &[f32], h: usize, inter: usize,
                     }
                 }
             }
-        }
+        });
     });
     let t_2 = std::time::Instant::now();
     let op = Raw(out);
     let n_dn = jobs.len() * h;
-    pool.run(&|tid, nt| {
-        let (a, b) = (n_dn * tid / nt, n_dn * (tid + 1) / nt);
+    let ctr = std::sync::atomic::AtomicUsize::new(0);
+    pool.run(&|tid, nt| each_chunk(&ctr, n_dn, tid, nt, &|a, b| {
         if a >= b {
             return;
         }
@@ -544,7 +732,7 @@ pub fn forward(pool: &SpinPool, jobs: &[Job], x: &[f32], h: usize, inter: usize,
                 }
             }
         }
-    });
+    }));
     if tm {
         use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
         static ST: [AtomicU64; 4] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
@@ -559,10 +747,48 @@ pub fn forward(pool: &SpinPool, jobs: &[Job], x: &[f32], h: usize, inter: usize,
     }
 }
 
-/// BESPOKE_CPU_PF=n: software prefetch n rows ahead (gate / up rows; 4n rows for the down) — 0 = off.
+/// BESPOKE_CPU_PIPE=0: the two-phase forward (gate / up for all jobs, barrier, down); default the pipelined pass.
+fn pipe() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // in-run A/B (BESPOKE_AB_FEATURE=twophase): arm 1 runs Strata's two-phase split
+    *V.get_or_init(|| std::env::var("BESPOKE_CPU_PIPE").as_deref() != Ok("0")) && !crate::ab_feature("twophase")
+}
+
+/// Pipelined pass task sizes: BESPOKE_CPU_PIPE_GU gate / up units (GU_UNIT rows each) per task (default 4),
+/// BESPOKE_CPU_PIPE_DN down rows per task (default 256).
+/// In-run A/B (BESPOKE_AB): arm 1 takes BESPOKE_CPU_PIPE_GU_B / BESPOKE_CPU_PIPE_DN_B where set.
+fn pipe_chunks() -> (usize, usize) {
+    static V: std::sync::OnceLock<[(usize, usize); 2]> = std::sync::OnceLock::new();
+    let v = V.get_or_init(|| {
+        let g = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).filter(|&v: &usize| v > 0).unwrap_or(d);
+        let a = (g("BESPOKE_CPU_PIPE_GU", 4), g("BESPOKE_CPU_PIPE_DN", 256));
+        [a, (g("BESPOKE_CPU_PIPE_GU_B", a.0), g("BESPOKE_CPU_PIPE_DN_B", a.1))]
+    });
+    v[crate::ab_arm().min(1) as usize]
+}
+
+/// BESPOKE_CPU_PF=n: software prefetch n rows ahead at each row's start (gate / up rows; 4n rows for the down) — 0 =
+/// off (the default since the per-block prefetch below).
 fn pf_rows() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("BESPOKE_CPU_PF").ok().and_then(|v| v.parse().ok()).unwrap_or(2))
+    *V.get_or_init(|| std::env::var("BESPOKE_CPU_PF").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
+/// BESPOKE_CPU_PFB=bytes: per-block prefetch this far ahead inside a row's dot (Strata's STRATA_IQ_PREFETCH, default
+/// 2048); 0 = off.
+#[inline]
+fn pf_bytes() -> usize {
+    // [arm 0, arm 1]: arm 1 (BESPOKE_AB) takes BESPOKE_CPU_PFB_B where set
+    static V: [std::sync::atomic::AtomicUsize; 2] = [std::sync::atomic::AtomicUsize::new(usize::MAX), std::sync::atomic::AtomicUsize::new(usize::MAX)];
+    let a = crate::ab_arm().min(1) as usize;
+    let v = V[a].load(std::sync::atomic::Ordering::Relaxed);
+    if v != usize::MAX {
+        return v;
+    }
+    let base = std::env::var("BESPOKE_CPU_PFB").ok().and_then(|v| v.parse().ok()).unwrap_or(2048);
+    let v = if a == 1 { std::env::var("BESPOKE_CPU_PFB_B").ok().and_then(|v| v.parse().ok()).unwrap_or(base) } else { base };
+    V[a].store(v, std::sync::atomic::Ordering::Relaxed);
+    v
 }
 
 #[inline]
@@ -572,6 +798,32 @@ unsafe fn prefetch(p: *const u8, len: usize) {
         _mm_prefetch(p.add(o) as *const i8, _MM_HINT_T0);
         o += 64;
     }
+}
+
+/// Participant `tid` of `nt`: the chunks of 0..n it takes (`f(a, b)` each) — counter-dealt chunks
+/// (BESPOKE_CPU_TASKS per participant), or its static share when that is 0.
+fn each_chunk(ctr: &std::sync::atomic::AtomicUsize, n: usize, tid: usize, nt: usize, f: &dyn Fn(usize, usize)) {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let per = *V.get_or_init(|| std::env::var("BESPOKE_CPU_TASKS").ok().and_then(|v| v.parse().ok()).unwrap_or(3));
+    if per == 0 {
+        return f(n * tid / nt, n * (tid + 1) / nt);
+    }
+    let t = (per * nt).min(n.max(1));
+    loop {
+        let c = ctr.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if c >= t {
+            return;
+        }
+        f(n * c / t, n * (c + 1) / t);
+    }
+}
+
+/// IQ3_XXS super-blocks decoded with gathers (Strata's STRATA_IQ256_GATHER; cuda L-163, same bits); BESPOKE_IQ_GATHER=0:
+/// the scalar decode. (Signs by pdep + parity on the scalar ports instead of the second gather measured 9 % slower at
+/// one row: the vector ports are the bound, and the expansion costs more of them than the gather.)
+fn iq_gather() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("BESPOKE_IQ_GATHER").as_deref() != Ok("0"))
 }
 
 /// BESPOKE_CPU_PHASES=1: per-phase times of `forward` (every 256 calls, stderr).

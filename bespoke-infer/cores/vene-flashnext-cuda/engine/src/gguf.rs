@@ -18,6 +18,18 @@ use std::sync::Arc;
 
 /// `BESPOKE_GGUF`: the GGUF file(s) / directory to load, if set.
 /// G.S: the expert kernels' row capacity for a call of t rows (kernels/gguf.cu `MQ`).
+/// BESPOKE_GQ_CHUNK=c (2 or 4): windows wider than c run the fused gate / up and down experts on the chunked c-row
+/// kernels (`_c`: an expert's rows c at a time; decode experts hold ~1.5 rows and the 8-row kernel's registers cost
+/// occupancy). None: the bucket kernels (gq_mq).
+pub fn gq_chunk(t: usize) -> Option<usize> {
+    static C: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    // default 4 (Strata's GRP_NC; cuda L-176: in-run A/B T5 −2.5 % / −5.8 %); BESPOKE_GQ_CHUNK=0 off
+    let c = *C.get_or_init(|| std::env::var("BESPOKE_GQ_CHUNK").ok().and_then(|v| v.parse().ok()).filter(|&c: &usize| c == 0 || c == 2 || c == 4).unwrap_or(4));
+    // BESPOKE_AB_FEATURE=chunk4: arm 1 walks rows 4 at a time (Strata's GRP_NC)
+    let c = if bespoke_cpu::ab_feature("chunk4") { 4 } else { c };
+    (c > 0 && t > c).then_some(c)
+}
+
 pub fn gq_mq(t: usize) -> usize {
     match t {
         1 => 1,
@@ -33,6 +45,12 @@ pub fn gq_rows_per_block(k: usize) -> usize {
 }
 
 /// G.S: int8-activation GEMVs (BESPOKE_GQ=0: the f32 correctness-first kernels).
+/// A5.1: Q6_K linears (decode / verify, 1..8 rows) through Strata's MMVQ with q8_1 activations (BESPOKE_MMVQ=1).
+pub fn mmvq_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("BESPOKE_MMVQ").as_deref() == Ok("1"))
+}
+
 pub fn gq_on() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("BESPOKE_GQ").as_deref() != Ok("0"))
@@ -44,6 +62,22 @@ fn gq_allowed(hf: &str) -> bool {
 
 pub fn gguf_paths() -> Option<Vec<PathBuf>> {
     std::env::var("BESPOKE_GGUF").ok().filter(|s| !s.is_empty()).map(|s| s.split(',').map(PathBuf::from).collect())
+}
+
+/// BESPOKE_GGUF_MTP_EXPERTS=1 (with BESPOKE_GGUF_MTP): the MTP layer's routed and shared experts from the MTP GGUF as
+/// well (e.g. Strata's drafter, tools/strata_mtp_gguf.py: Q2_0 experts), run by the GGUF expert kernels.
+pub fn mtp_gguf_experts() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("BESPOKE_GGUF_MTP").is_ok() && std::env::var("BESPOKE_GGUF_MTP_EXPERTS").as_deref() == Ok("1"))
+}
+
+/// The MTP GGUF (BESPOKE_GGUF_MTP) when its experts are used.
+pub fn open_mtp_experts() -> Result<Option<Gguf>> {
+    if !mtp_gguf_experts() {
+        return Ok(None);
+    }
+    let p = std::env::var("BESPOKE_GGUF_MTP")?;
+    Ok(Some(Gguf::open(&[std::path::PathBuf::from(p)])?))
 }
 
 pub fn open() -> Result<Option<Gguf>> {
@@ -71,6 +105,10 @@ pub fn suffix(ty: GgmlType) -> Result<&'static str> {
         t => bail!("no GGUF kernels for {t:?}"),
     })
 }
+
+/// gg_moe_hg8's dynamic shared memory: 4 ring slots of {x, w} 128 × 32 f16, the codebook and the staged raw block
+/// groups (at most 99 KB: IQ2_S 97,280 B, IQ3_XXS 94,336 B)
+pub const HG8_SMEM: usize = 101_376;
 
 const TYPES: [GgmlType; 11] = [
     GgmlType::BF16,
@@ -103,6 +141,9 @@ pub struct GgKernels {
     /// G.S int8-activation (MMVQ-method) GEMVs and the activation quantizer.
     pub gq: HashMap<GgmlType, CudaFunction>,
     pub gq_quant: CudaFunction,
+    /// A5.1 (BESPOKE_MMVQ=1): Strata's Q6_K decode MMVQ (mmvq_q6k_c1..8, L-156) and its q8_1 activation quantizer.
+    pub mmvq_q6k: Vec<CudaFunction>,
+    pub q81_quant: CudaFunction,
     /// (type, row capacity 1 / 2 / 4 / 8) → kernel.
     pub gq_gu: HashMap<(GgmlType, usize), CudaFunction>,
     /// Fused gate / up + SwiGLU + int8 quantization of h (512 threads, K = 2,560), by (type, row capacity).
@@ -116,8 +157,12 @@ pub struct GgKernels {
     /// cuda L-142: the same with x rows gathered on the fly through a row-index table
     pub moe_gemm3g: HashMap<GgmlType, CudaFunction>,
     pub moe_gemmhg: HashMap<GgmlType, CudaFunction>,
+    /// expert-gemm.md step 1: hg8m (hg7's mainloop, warp-specialized decode, persistent), by weight type; SM count
+    pub moe_hg8: HashMap<GgmlType, CudaFunction>,
+    pub sms: u32,
     pub gather_h: CudaFunction,
     pub swiglu_h: CudaFunction,
+    pub swiglu_items: CudaFunction,
     pub combine_tok: CudaFunction,
     pub combine_tok4: CudaFunction,
     /// G.S3 P1: f16 tensor-core GEMM (prefill dense projections) and the f32 → f16 conversion of its input.
@@ -126,19 +171,38 @@ pub struct GgKernels {
     pub hgemm_f: CudaFunction,
     pub hgemm_fm: CudaFunction,
     pub hgemm4: CudaFunction,
+    pub hg7_256: CudaFunction,
+    pub hg7_128: CudaFunction,
+    /// cuda L-205: split-K hg7 128x128x3 (the HC down + inject GEMM)
+    pub hg7s: CudaFunction,
+    /// bf16 variants (WORKPLAN Q2 / B4: the exact router / gate GEMMs of prefill) and the activation conversion.
+    pub hg7bf_256: CudaFunction,
+    pub hg7bf_128: CudaFunction,
+    pub to_bf16: CudaFunction,
     pub combine_tok4l: CudaFunction,
     pub hc_upmix2: CudaFunction,
     pub hc_upmix2r: CudaFunction,
+    /// HC1 (cuda L-206): token tiles fastest, conflict-free A stores
+    pub hc_upmix2rt: CudaFunction,
     pub stage_part: CudaFunction,
+    pub addr_mapped: CudaFunction,
     /// cuda L-141: two-rows-per-lane-group GEMVs (Q6_K / Q8_0) by (type, lanes 16 / 32).
     pub gq2: HashMap<(GgmlType, usize), CudaFunction>,
     pub gq_dn: HashMap<(GgmlType, usize), CudaFunction>,
     pub gq_uniq: CudaFunction,
     pub gq_plan: CudaFunction,
     pub gq_uplan: CudaFunction,
+    pub route_plan: CudaFunction,
+    pub x_to_host: CudaFunction,
     pub gq_dn_static: CudaFunction,
     pub cpu_post: CudaFunction,
+    pub cpu_doorbell: CudaFunction,
+    pub fetch_full: CudaFunction,
+    /// chunked fused gate / up and down kernels, (type, c) for c in {2, 4} (BESPOKE_GQ_CHUNK)
+    pub gq_guq_c: HashMap<(GgmlType, usize), CudaFunction>,
+    pub gq_dn_c: HashMap<(GgmlType, usize), CudaFunction>,
     pub cpu_gather: CudaFunction,
+    pub cpu_wait: CudaFunction,
 }
 
 impl GgKernels {
@@ -159,8 +223,12 @@ impl GgKernels {
             copy_cols: m.load_function("gg_copy_cols")?,
             gq: HashMap::new(),
             gq_quant: m.load_function("gq_quant")?,
+            mmvq_q6k: (1..=8).map(|c| m.load_function(&format!("mmvq_q6k_c{c}"))).collect::<Result<Vec<_>, _>>()?,
+            q81_quant: m.load_function("mm_q81_quant")?,
             gq_gu: HashMap::new(),
             gq_guq: HashMap::new(),
+            gq_guq_c: HashMap::new(),
+            gq_dn_c: HashMap::new(),
             moe_gemm: HashMap::new(),
             moe_gemm2: HashMap::new(),
             moe_gemm3: HashMap::new(),
@@ -168,8 +236,17 @@ impl GgKernels {
             moe_gemmh: HashMap::new(),
             moe_gemm3g: HashMap::new(),
             moe_gemmhg: HashMap::new(),
+            moe_hg8: HashMap::new(),
+            // the current context's device (0 if the query fails: gg_moe_hg8 then stays off)
+            sms: unsafe {
+                use cudarc::driver::sys as cs;
+                let (mut d, mut v) = (0, 0);
+                if cs::cuCtxGetDevice(&mut d) == cs::CUresult::CUDA_SUCCESS
+                    && cs::cuDeviceGetAttribute(&mut v, cs::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, d) == cs::CUresult::CUDA_SUCCESS { v as u32 } else { 0 }
+            },
             gather_h: m.load_function("gg_gather_rows_h")?,
             swiglu_h: m.load_function("gg_swiglu_gu_h")?,
+            swiglu_items: m.load_function("gg_swiglu_items")?,
             combine_tok: m.load_function("gg_combine_tok")?,
             combine_tok4: m.load_function("gg_combine_tok4")?,
             hgemm: {
@@ -180,8 +257,14 @@ impl GgKernels {
             },
             to_f16: m.load_function("gg_f32_to_f16")?,
             stage_part: m.load_function("gq_stage_part")?,
+            addr_mapped: m.load_function("gq_addr_mapped")?,
             hc_upmix2r: {
                 let f = m.load_function("hc_upmix2r")?;
+                f.set_attribute(cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 67584)?;
+                f
+            },
+            hc_upmix2rt: {
+                let f = m.load_function("hc_upmix2rt")?;
                 f.set_attribute(cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 67584)?;
                 f
             },
@@ -206,14 +289,45 @@ impl GgKernels {
                 f.set_attribute(cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 98304)?;
                 f
             },
+            hg7_256: {
+                let f = m.load_function("gg_hg7_256")?;
+                f.set_attribute(cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 98304)?;
+                f
+            },
+            hg7s: {
+                let f = m.load_function("gg_hg7s_128_3")?;
+                f.set_attribute(cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 49152)?;
+                f
+            },
+            hg7_128: {
+                let f = m.load_function("gg_hg7_128")?;
+                f.set_attribute(cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 49152)?;
+                f
+            },
+            hg7bf_256: {
+                let f = m.load_function("gg_hg7bf_256")?;
+                f.set_attribute(cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 98304)?;
+                f
+            },
+            hg7bf_128: {
+                let f = m.load_function("gg_hg7bf_128")?;
+                f.set_attribute(cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 49152)?;
+                f
+            },
+            to_bf16: m.load_function("gg_f32_to_bf16")?,
             gq_dn: HashMap::new(),
             gq_uniq: m.load_function("gq_uniq")?,
             gq_plan: m.load_function("gq_plan")?,
             // gq_uplan2 (parallel dedup, identical outputs) unless BESPOKE_GQ_UPLAN2=0
             gq_uplan: m.load_function(if std::env::var("BESPOKE_GQ_UPLAN2").as_deref() == Ok("0") { "gq_uplan" } else { "gq_uplan2" })?,
+            route_plan: m.load_function("gq_route_plan")?,
+            x_to_host: m.load_function("gq_x_to_host")?,
             gq_dn_static: m.load_function("gq_dn_static")?,
             cpu_post: m.load_function("gq_cpu_post")?,
+            cpu_doorbell: m.load_function("gq_cpu_doorbell")?,
+            fetch_full: m.load_function("gq_fetch_full")?,
             cpu_gather: m.load_function("gq_cpu_gather")?,
+            cpu_wait: m.load_function("gq_cpu_wait")?,
         };
         for t in [GgmlType::Q8_0, GgmlType::Q2_0, GgmlType::Q6_K, GgmlType::IQ2_S, GgmlType::IQ3_XXS, GgmlType::IQ4_NL, GgmlType::IQ4_XS] {
             k.moe_gemm.insert(t, m.load_function(&format!("gg_moe_gemm_{}", suffix(t)?))?);
@@ -222,12 +336,25 @@ impl GgKernels {
             k.moe_gemmh.insert(t, m.load_function(&format!("gg_moe_gemmh_{}", suffix(t)?))?);
             k.moe_gemm3g.insert(t, m.load_function(&format!("gg_moe_gemm3g_{}", suffix(t)?))?);
             k.moe_gemmhg.insert(t, m.load_function(&format!("gg_moe_gemmhg_{}", suffix(t)?))?);
+            if matches!(t, GgmlType::IQ2_S | GgmlType::IQ3_XXS | GgmlType::IQ4_XS | GgmlType::IQ4_NL | GgmlType::Q2_0) {
+                let f = m.load_function(&format!("gg_moe_hg8_{}", suffix(t)?))?;
+                f.set_attribute(cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, HG8_SMEM as i32)?;
+                k.moe_hg8.insert(t, f);
+            }
             k.gq.insert(t, m.load_function(&format!("gq_gemv_{}", suffix(t)?))?);
             for mq in [1usize, 2, 4, 8] {
                 k.gq_gu.insert((t, mq), m.load_function(&format!("gq_moe_gu_{}_{mq}", suffix(t)?))?);
                 k.gq_dn.insert((t, mq), m.load_function(&format!("gq_moe_dn_{}_{mq}", suffix(t)?))?);
                 if matches!(t, GgmlType::IQ2_S | GgmlType::IQ3_XXS | GgmlType::IQ4_XS | GgmlType::IQ4_NL | GgmlType::Q2_0) {
-                    k.gq_guq.insert((t, mq), m.load_function(&format!("gq_moe_guq_{}_{mq}", suffix(t)?))?);
+                    // only the 1- / 2-row variants: capped at 3 blocks per SM the 4- / 8-row ones spill (216-680 bytes)
+                    // (default on: deterministic bench +0.6 %, 3 reps; BESPOKE_GQ_LB3=0: off)
+                    let lb3 = if mq <= 2 && std::env::var("BESPOKE_GQ_LB3").as_deref() != Ok("0") { "_lb3" } else { "" };
+                    let g = if t == GgmlType::IQ3_XXS && std::env::var("BESPOKE_GQ_IQ3_GLOBAL").as_deref() == Ok("1") { "_g" } else { "" };
+                    k.gq_guq.insert((t, mq), m.load_function(&format!("gq_moe_guq_{}_{mq}{lb3}{g}", suffix(t)?))?);
+                    if mq == 2 || mq == 4 {
+                        k.gq_guq_c.insert((t, mq), m.load_function(&format!("gq_moe_guq_{}_{mq}_c", suffix(t)?))?);
+                        k.gq_dn_c.insert((t, mq), m.load_function(&format!("gq_moe_dn_{}_{mq}_c", suffix(t)?))?);
+                    }
                 }
             }
         }
@@ -259,6 +386,8 @@ pub struct GgTensor {
     pub row_bytes: usize,
     /// The input in the converter's order: x'[i] = x[perm[i]] before the GEMV (GDN out_proj).
     pub in_perm: Option<CudaSlice<i32>>,
+    /// Its inverse (SD3a: a producer writes the permuted f16 input directly).
+    pub in_perm_inv: Option<CudaSlice<i32>>,
     /// G.S: run with int8 activations (BESPOKE_GQ_SKIP=substr,… keeps matching linears on the f32 path).
     pub gq: bool,
 }
@@ -360,13 +489,49 @@ fn load_into(g: &Gguf, cfg: &Config, s: &Arc<CudaStream>, wtype_of: &dyn Fn(&str
     // Dense tensor from floats (bf16, shape as the HF tensor).
     // Strict bf16-exactness (a mapping check) unless the file quantizes the small matrices (unsloth: Q8_0 HC / PLE).
     let lossy_ok = !matches!(g.info(&format!("blk.{}.hc_attn_up.weight", layers[0].0))?.ty, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16);
+    // WORKPLAN Q2 (owner: the router is never rounded): every float tensor whose values are bf16-exact (after the norm
+    // shift: llama.cpp stores Qwen norms as 1 + w) is stored as bf16, bit-exact — the router, shared-expert gate, GDN
+    // in_proj_a / b, conv1d, dt_bias / A_log, all norm vectors. Measured 2026-11-16: all of the file's F32 tensors are.
+    // Exceptions keep the checkpoint's dtype: the hyper-connection tensors (Q3) and tensors the file itself quantizes
+    // (PLE key / value Q8_0). A non-exact value elsewhere is a mapping bug and fails the load.
+    // BESPOKE_EXACT_FLOATS=0: the old storage (the checkpoint's dtype, f16 rounding) for A/B.
+    let exact_on = std::env::var("BESPOKE_EXACT_FLOATS").as_deref() != Ok("0");
+    // WORKPLAN Q3: the HC down / up projections run from the file's own Q8_0 bytes as wtype 3 (int8 rows, then one f16
+    // scale per 32 weights — Q8_0's numbers exactly, re-laid out), their norm and inject exact bf16 (as Q2).
+    // BESPOKE_GG_HC_Q8=0: the old 16-bit dequantized copies.
+    let hc_q8 = exact_on && std::env::var("BESPOKE_GG_HC_Q8").as_deref() != Ok("0")
+        && g.info(&format!("blk.{}.hc_attn_up.weight", layers[0].0))?.ty == GgmlType::Q8_0;
     let mut dense_f = |out: &mut GgLoad, hf: &str, v: Vec<f32>, shape: Vec<usize>, shift: f32| -> Result<()> {
         let v: Vec<f32> = v.iter().map(|x| x - shift).collect();
-        let wt = wtype_of(hf).unwrap_or(1);
+        let keep = (hf.contains("hyper_connection") && !hc_q8) || hf.ends_with(".ple.key_proj.weight") || hf.ends_with(".ple.value_proj.weight");
+        let wt = if exact_on && !keep { 1 } else { wtype_of(hf).unwrap_or(1) };
         // Values from a quantized GGUF tensor needn't be bf16-exact: round (lossy) in that case.
-        let w = if wt == 0 { v.iter().map(|&x| f16::from_f32(x).to_bits()).collect() } else { to_bf16(hf, &v, lossy_ok)? };
+        let w = if wt == 0 { v.iter().map(|&x| f16::from_f32(x).to_bits()).collect() } else { to_bf16(hf, &v, lossy_ok && (keep || !exact_on))? };
         ensure!(w.len() == shape.iter().product::<usize>(), "{hf}: {} values for shape {shape:?}", w.len());
         out.dense.insert(hf.to_owned(), Dense { data: s.clone_htod(&w)?, wtype: wt, shape });
+        out.covers.insert(hf.to_owned());
+        Ok(())
+    };
+    // Q3: a Q8_0 matrix [out, in] as wtype 3; falls back to dense_f when the file's tensor isn't Q8_0.
+    let hc_mat = |out: &mut GgLoad, dense_f: &mut dyn FnMut(&mut GgLoad, &str, Vec<f32>, Vec<usize>, f32) -> Result<()>, hf: &str, gn: &str,
+                  shape: Vec<usize>| -> Result<()> {
+        let t = g.info(gn)?;
+        if !hc_q8 || t.ty != GgmlType::Q8_0 {
+            return dense_f(out, hf, f32s(g, gn)?, shape, 0.0);
+        }
+        let (o, i) = (shape[0], shape[1]);
+        ensure!(t.elements() == o * i && i % 32 == 0, "{gn}: {} values for shape {shape:?}", t.elements());
+        let b = g.bytes(gn)?;
+        let ng = o * i / 32;
+        ensure!(b.len() == ng * 34, "{gn}: {} bytes, expected {}", b.len(), ng * 34);
+        let mut bytes = vec![0u8; o * i + ng * 2];
+        for k in 0..ng {
+            let blk = &b[k * 34..(k + 1) * 34];
+            bytes[o * i + k * 2..o * i + k * 2 + 2].copy_from_slice(&blk[..2]);
+            bytes[k * 32..(k + 1) * 32].copy_from_slice(&blk[2..]);
+        }
+        let words: Vec<u16> = bytes.chunks(2).map(|c| u16::from_le_bytes([c[0], *c.get(1).unwrap_or(&0)])).collect();
+        out.dense.insert(hf.to_owned(), Dense { data: s.clone_htod(&words)?, wtype: 3, shape });
         out.covers.insert(hf.to_owned());
         Ok(())
     };
@@ -379,11 +544,17 @@ fn load_into(g: &Gguf, cfg: &Config, s: &Arc<CudaStream>, wtype_of: &dyn Fn(&str
         if let Some((base, p)) = untile {
             untile_rows(&mut data, t.row_bytes(), base, p);
         }
-        let in_perm = match in_perm {
-            Some(p) => Some(s.clone_htod(&p.iter().map(|&x| x as i32).collect::<Vec<i32>>())?),
-            None => None,
+        let (in_perm, in_perm_inv) = match in_perm {
+            Some(p) => {
+                let mut inv = vec![0i32; p.len()];
+                for (i, &x) in p.iter().enumerate() {
+                    inv[x] = i as i32;
+                }
+                (Some(s.clone_htod(&p.iter().map(|&x| x as i32).collect::<Vec<i32>>())?), Some(s.clone_htod(&inv)?))
+            }
+            None => (None, None),
         };
-        out.lin.insert(hf.to_owned(), GgTensor { data: s.clone_htod(&data)?, ty: t.ty, k: t.dims[0], n: t.dims[1], row_bytes: t.row_bytes(), in_perm, gq: gq_allowed(hf) });
+        out.lin.insert(hf.to_owned(), GgTensor { data: s.clone_htod(&data)?, ty: t.ty, k: t.dims[0], n: t.dims[1], row_bytes: t.row_bytes(), in_perm, in_perm_inv, gq: gq_allowed(hf) });
         out.covers.insert(format!("{hf}.trellis"));
         out.covers.insert(hf.to_owned());
         Ok(())
@@ -399,10 +570,8 @@ fn load_into(g: &Gguf, cfg: &Config, s: &Arc<CudaStream>, wtype_of: &dyn Fn(&str
             let h = format!("{hl}.{hf}");
             let n = cfg.hidden_size * cfg.hc_count;
             dense_f(out, &format!("{h}.hc_norm.weight"), f32s(g, &format!("{b}.{gg}_norm.weight"))?, vec![n], 1.0)?;
-            let dn = f32s(g, &format!("{b}.{gg}_down.weight"))?;
-            dense_f(out, &format!("{h}.input_mix_weight_down.weight"), dn, vec![cfg.hc_lowrank, n], 0.0)?;
-            let up = f32s(g, &format!("{b}.{gg}_up.weight"))?;
-            dense_f(out, &format!("{h}.input_mix_weight_up.weight"), up, vec![n, cfg.hc_lowrank], 0.0)?;
+            hc_mat(out, &mut dense_f, &format!("{h}.input_mix_weight_down.weight"), &format!("{b}.{gg}_down.weight"), vec![cfg.hc_lowrank, n])?;
+            hc_mat(out, &mut dense_f, &format!("{h}.input_mix_weight_up.weight"), &format!("{b}.{gg}_up.weight"), vec![n, cfg.hc_lowrank])?;
             let inj = f32s(g, &format!("{b}.{gg}_inject.weight"))?;
             dense_f(out, &format!("{h}.block_inject_weight.weight"), inj, vec![cfg.hc_count, n], 0.0)?;
         }
@@ -410,8 +579,9 @@ fn load_into(g: &Gguf, cfg: &Config, s: &Arc<CudaStream>, wtype_of: &dyn Fn(&str
         let m = format!("{hl}.mlp");
         dense_f(out, &format!("{m}.gate.weight"), f32s(g, &format!("{b}.ffn_gate_inp.weight"))?, vec![cfg.num_experts, cfg.hidden_size], 0.0)?;
         dense_f(out, &format!("{m}.shared_expert_gate.weight"), f32s(g, &format!("{b}.ffn_gate_inp_shexp.weight"))?, vec![1, cfg.hidden_size], 0.0)?;
-        // (the MTP layer's shared expert runs with its routed experts through the checkpoint's EXL3 descriptors)
-        if l < cfg.num_hidden_layers {
+        // (the MTP layer's shared expert runs with its routed experts through the checkpoint's EXL3 descriptors, unless
+        // they come from the MTP GGUF too: mtp_gguf_experts)
+        if l < cfg.num_hidden_layers || mtp_gguf_experts() {
             lin(out, &format!("{m}.shared_expert.gate_proj"), &format!("{b}.ffn_gate_shexp.weight"), None, None)?;
             lin(out, &format!("{m}.shared_expert.up_proj"), &format!("{b}.ffn_up_shexp.weight"), None, None)?;
             lin(out, &format!("{m}.shared_expert.down_proj"), &format!("{b}.ffn_down_shexp.weight"), None, None)?;
@@ -432,7 +602,7 @@ fn load_into(g: &Gguf, cfg: &Config, s: &Arc<CudaStream>, wtype_of: &dyn Fn(&str
             let mut data = g.bytes(&qi.name)?.to_vec();
             data.extend_from_slice(g.bytes(&ki.name)?);
             let hf = format!("{a}.indexer.index_qk_proj");
-            out.lin.insert(hf.clone(), GgTensor { data: s.clone_htod(&data)?, ty: GgmlType::BF16, k: qi.dims[0], n: qi.dims[1] + ki.dims[1], row_bytes: qi.row_bytes(), in_perm: None, gq: gq_allowed(&hf) });
+            out.lin.insert(hf.clone(), GgTensor { data: s.clone_htod(&data)?, ty: GgmlType::BF16, k: qi.dims[0], n: qi.dims[1] + ki.dims[1], row_bytes: qi.row_bytes(), in_perm: None, in_perm_inv: None, gq: gq_allowed(&hf) });
             out.covers.insert(format!("{hf}.trellis"));
         } else {
             let a = format!("{hl}.linear_attn");
@@ -469,8 +639,8 @@ fn load_into(g: &Gguf, cfg: &Config, s: &Arc<CudaStream>, wtype_of: &dyn Fn(&str
             dense_f(out, "mtp.pre_fc_norm_hidden.weight", f32s(g, &format!("{b}.nextn.hnorm.weight"))?, vec![n], 1.0)?;
             let mx = "mtp.hyper_connection_mixer";
             dense_f(out, &format!("{mx}.hc_norm.weight"), f32s(g, &format!("{b}.nextn.hc_head_norm.weight"))?, vec![n], 1.0)?;
-            dense_f(out, &format!("{mx}.input_mix_weight_down.weight"), f32s(g, &format!("{b}.nextn.hc_head_down.weight"))?, vec![cfg.hc_lowrank, n], 0.0)?;
-            dense_f(out, &format!("{mx}.input_mix_weight_up.weight"), f32s(g, &format!("{b}.nextn.hc_head_up.weight"))?, vec![n, cfg.hc_lowrank], 0.0)?;
+            hc_mat(out, &mut dense_f, &format!("{mx}.input_mix_weight_down.weight"), &format!("{b}.nextn.hc_head_down.weight"), vec![cfg.hc_lowrank, n])?;
+            hc_mat(out, &mut dense_f, &format!("{mx}.input_mix_weight_up.weight"), &format!("{b}.nextn.hc_head_up.weight"), vec![n, cfg.hc_lowrank])?;
             let t = g.info(&format!("{b}.nextn.eh_proj.weight"))?.clone();
             ensure!(t.dims == vec![2 * h, h], "nextn.eh_proj dims {:?}", t.dims);
             let (be, bb) = t.ty.block();
@@ -483,7 +653,7 @@ fn load_into(g: &Gguf, cfg: &Config, s: &Arc<CudaStream>, wtype_of: &dyn Fn(&str
                 for r in 0..h {
                     v.extend_from_slice(&data[r * 2 * half + part * half..r * 2 * half + (part + 1) * half]);
                 }
-                out.lin.insert(hf.to_string(), GgTensor { data: s.clone_htod(&v)?, ty: t.ty, k: h, n: h, row_bytes: half, in_perm: None, gq: gq_allowed(hf) });
+                out.lin.insert(hf.to_string(), GgTensor { data: s.clone_htod(&v)?, ty: t.ty, k: h, n: h, row_bytes: half, in_perm: None, in_perm_inv: None, gq: gq_allowed(hf) });
                 out.covers.insert(format!("{hf}.trellis"));
                 out.covers.insert(hf.to_string());
             }
@@ -506,8 +676,8 @@ fn load_into(g: &Gguf, cfg: &Config, s: &Arc<CudaStream>, wtype_of: &dyn Fn(&str
     let n = cfg.hidden_size * cfg.hc_count;
     let mx = format!("{P}.hyper_connection_mixer");
     dense_f(out, &format!("{mx}.hc_norm.weight"), f32s(g, "output_hc_norm.weight")?, vec![n], 1.0)?;
-    dense_f(out, &format!("{mx}.input_mix_weight_down.weight"), f32s(g, "output_hc_down.weight")?, vec![cfg.hc_lowrank, n], 0.0)?;
-    dense_f(out, &format!("{mx}.input_mix_weight_up.weight"), f32s(g, "output_hc_up.weight")?, vec![n, cfg.hc_lowrank], 0.0)?;
+    hc_mat(out, &mut dense_f, &format!("{mx}.input_mix_weight_down.weight"), "output_hc_down.weight", vec![cfg.hc_lowrank, n])?;
+    hc_mat(out, &mut dense_f, &format!("{mx}.input_mix_weight_up.weight"), "output_hc_up.weight", vec![n, cfg.hc_lowrank])?;
     lin(out, "lm_head", "output.weight", None, None)?;
     let te = g.info("token_embd.weight")?.clone();
     suffix(te.ty)?;

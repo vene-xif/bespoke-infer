@@ -1,0 +1,5 @@
+{"case": "warmup", "prompt_tokens": 7884, "prompt_tok_s": 357.81, "tokens": 512, "decode_tok_s": 44.55, "predicted_ms": 11493.035399, "finish": "length", "draft_n": 452, "draft_n_accepted": 285, "wall_s": 33.55}
+{"case": "1800000", "prompt_tokens": 7684, "prompt_tok_s": 392.82, "tokens": 5000, "decode_tok_s": 50.92, "predicted_ms": 98183.926844, "finish": "length", "draft_n": 4360, "draft_n_accepted": 2819, "wall_s": 117.76}
+{"case": "1920000", "prompt_tokens": 8797, "prompt_tok_s": 385.01, "tokens": 5000, "decode_tok_s": 49.15, "predicted_ms": 101728.170452, "finish": "length", "draft_n": 4376, "draft_n_accepted": 2812, "wall_s": 124.59}
+{"case": "2040000", "prompt_tokens": 7344, "prompt_tok_s": 387.86, "tokens": 5000, "decode_tok_s": 55.32, "predicted_ms": 90388.019587, "finish": "length", "draft_n": 4150, "draft_n_accepted": 2924, "wall_s": 109.34}
+{"case": "2160000", "prompt_tokens": 7522, "prompt_tok_s": 368.44, "tokens": 5000, "decode_tok_s": 48.9, "predicted_ms": 102255.415561, "finish": "length", "draft_n": 4666, "draft_n_accepted": 2666, "wall_s": 122.68}

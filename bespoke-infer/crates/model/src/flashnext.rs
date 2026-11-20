@@ -111,6 +111,10 @@ pub struct NgramTable {
     pub layer_multipliers: Vec<u64>,
     /// Rows read ahead by `prefetch` (background threads), taken by `row`.
     ahead: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u64, Vec<f32>>>>,
+    /// WORKPLAN P0b: the paged table's direct reader (BESPOKE_NGRAM_IO=legacy: buffered reads as before).
+    reader: Option<std::sync::Arc<crate::ngram_reader::Reader>>,
+    /// cuda L-222: the hot-row warm-ahead worker (one thread, pinned to BESPOKE_NGRAM_IO_CPUS), started on first use.
+    warm: std::sync::Arc<std::sync::OnceLock<Option<std::sync::mpsc::Sender<Vec<u64>>>>>,
 }
 
 /// Where the table's rows are read from: the raw bf16 file, or its lossless pk12 packing (`crate::ngram_pack`,
@@ -121,6 +125,9 @@ enum NgSrc {
     /// A GGUF's `per_layer_token_embd.weight` (IQ4_NL [160, rows]: 90 bytes per row) at this byte offset — the GGUF
     /// quant's own table, as Strata reads it (`--ple-gguf`; cuda L-143): 28.8 GB, stays in the page cache.
     Iq4(std::sync::Arc<memmap2::Mmap>, u64),
+    /// 4 KiB-aligned Huffman pages (`crate::ngram_pages`, WORKPLAN P0a: 67.4 % of BF16, one aligned page per row),
+    /// with the hot set in the same coding in front (`ngram-pg-hot.bin`, when present).
+    Pages(crate::ngram_pages::PagedTable, Option<std::sync::Arc<crate::ngram_pages::PgHot>>),
 }
 
 const IQ4_ROW: usize = 90;
@@ -131,6 +138,7 @@ impl NgSrc {
             NgSrc::Raw(f) => f.try_clone().ok().map(NgSrc::Raw),
             NgSrc::Packed(p) => p.try_clone().ok().map(NgSrc::Packed),
             NgSrc::Iq4(m, o) => Some(NgSrc::Iq4(m.clone(), *o)),
+            NgSrc::Pages(p, k) => Some(NgSrc::Pages(p.try_clone().ok()?, k.clone())),
         }
     }
 
@@ -142,6 +150,10 @@ impl NgSrc {
                 Ok(b.chunks_exact(2).map(|c| bf16::from_le_bytes([c[0], c[1]]).to_f32()).collect())
             }
             NgSrc::Packed(p) => p.row(id),
+            NgSrc::Pages(p, k) => match k.as_ref().and_then(|k| k.row_bits(id)) {
+                Some(b) => Ok(crate::ngram_pages::bf16_to_f32(&b)),
+                None => p.row(id),
+            },
             NgSrc::Iq4(m, o) => {
                 debug_assert_eq!(dim, 160);
                 let a = (*o + id * IQ4_ROW as u64) as usize;
@@ -161,6 +173,7 @@ impl NgSrc {
                 let _ = f.read_exact_at(&mut b, id * (dim as u64) * 2);
             }
             NgSrc::Packed(p) => p.touch(id),
+            NgSrc::Pages(p, k) => if !k.as_ref().is_some_and(|k| k.contains(id)) { p.touch(id) },
             NgSrc::Iq4(m, o) => {
                 let a = (*o + id * IQ4_ROW as u64) as usize;
                 if a + IQ4_ROW <= m.len() {
@@ -173,9 +186,9 @@ impl NgSrc {
 }
 
 impl NgramTable {
-    /// Whether rows come from the pk12 packing.
+    /// Whether rows come from a lossless packing (pk12 or the Huffman pages).
     pub fn packed(&self) -> bool {
-        matches!(self.file, NgSrc::Packed(_))
+        matches!(self.file, NgSrc::Packed(_) | NgSrc::Pages(..))
     }
 
     pub fn open(dir: &Path) -> Result<NgramTable> {
@@ -204,6 +217,7 @@ impl NgramTable {
                 sparse.insert(*id, row);
             }
         }
+        let mut reader = None;
         // BESPOKE_PLE_GGUF: a GGUF's own IQ4_NL table (cuda L-143); else the pk12 packing when the directory has one
         // (D.S.W0a), else the bf16 file. (The hash buffers come from the directory in every case.)
         let file = if let Some(p) = std::env::var_os("BESPOKE_PLE_GGUF") {
@@ -217,6 +231,34 @@ impl NgramTable {
             let m = unsafe { memmap2::Mmap::map(&f)? };
             let _ = m.advise(memmap2::Advice::Random);
             NgSrc::Iq4(std::sync::Arc::new(m), t.offset as u64)
+        } else if dir.join("ngram-pg.bin").exists() && std::env::var("BESPOKE_NGRAM_FMT").as_deref() != Ok("pk12") {
+            // WORKPLAN P0a: the Huffman pages, their hot set in front (BESPOKE_NGRAM_FMT=pk12: the pk12 table, if present)
+            let pg = crate::ngram_pages::PagedTable::open(dir)?;
+            eprintln!("[ngram] Huffman pages: {} rows", pg.n_rows());
+            // P0b: with the direct reader the 500 MiB budget is split: hot set 480 MiB + row cache 20 MiB by default
+            // (BESPOKE_NG_HOT_MIB, BESPOKE_NGRAM_CACHE_MB; the cache gets at most what the hot set leaves)
+            let direct = std::env::var("BESPOKE_NGRAM_IO").as_deref() != Ok("legacy");
+            let max = crate::ngram_pack::HOT_MIB_MAX;
+            let mib = std::env::var("BESPOKE_NG_HOT_MIB").ok().and_then(|v| v.parse().ok()).unwrap_or(if direct { 480 } else { max }).min(max);
+            let hp = dir.join("ngram-pg-hot.bin");
+            let k = if mib > 0 && hp.exists() {
+                let t0 = std::time::Instant::now();
+                let h = crate::ngram_pages::PgHot::load(&hp, &pg, mib << 20)?;
+                eprintln!("[ngram] hot set (pages coding): {} rows, {} MiB in memory ({:.1} s)", h.len(), h.bytes() >> 20, t0.elapsed().as_secs_f64());
+                Some(std::sync::Arc::new(h))
+            } else {
+                None
+            };
+            if direct {
+                let hot_mib = k.as_ref().map_or(0, |h| h.bytes().div_ceil(1 << 20));
+                let left = (max as usize).saturating_sub(hot_mib);
+                let mib = std::env::var("BESPOKE_NGRAM_CACHE_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(20usize).min(left);
+                match crate::ngram_reader::Reader::open(dir, pg.try_clone()?, mib) {
+                    Ok(r) => reader = Some(std::sync::Arc::new(r)),
+                    Err(e) => eprintln!("[ngram io] direct reader unavailable ({e:#}); buffered reads"),
+                }
+            }
+            NgSrc::Pages(pg, k)
         } else if dir.join("ngram-pk12.bin").exists() {
             NgSrc::Packed(crate::ngram_pack::PackedTable::open(dir)?)
         } else {
@@ -231,6 +273,8 @@ impl NgramTable {
             head_offsets: buf("ngram_heads_offsets")?,
             layer_multipliers: buf("layer_multipliers")?,
             ahead: Default::default(),
+            warm: Default::default(),
+            reader,
         };
         Ok(t)
     }
@@ -247,12 +291,66 @@ impl NgramTable {
             head_offsets: self.head_offsets.clone(),
             layer_multipliers: self.layer_multipliers.clone(),
             ahead: self.ahead.clone(),
+            warm: self.warm.clone(),
+            reader: self.reader.clone(),
         })
+    }
+
+    /// Whether rows come through the direct reader (P0b).
+    pub fn direct(&self) -> bool {
+        self.reader.is_some()
+    }
+
+    /// The direct reader's counters since the last call (None without it).
+    pub fn io_stats(&self) -> Option<String> {
+        self.reader.as_ref().map(|r| r.stats_line())
+    }
+
+    /// Ids the reader must read: not sparse-fetched, not in the hot set.
+    fn cold(&self, r: u64) -> bool {
+        !self.sparse.contains_key(&r) && !matches!(&self.file, NgSrc::Pages(_, Some(k)) if k.contains(r))
     }
 
     /// Read rows `ids` on a background thread into the read-ahead cache (e.g. a speculative step's rows while the GPU
     /// drafts): with the table behind a slow filesystem, `row` then finds them ready.
     pub fn prefetch(&self, ids: Vec<u64>) {
+        if let Some(rd) = &self.reader {
+            let (cold, warm): (Vec<u64>, Vec<u64>) = ids.into_iter().partition(|&r| self.cold(r));
+            rd.prefetch(&cold);
+            // The hot / sparse rows decoded ahead too (a verify's rows() decoded them after the graph launch, while the
+            // GPU waited at the PLE layer: cuda L-216); `rows` takes them from the read-ahead cache. Same values;
+            // BESPOKE_NGRAM_WARM_AHEAD=0: off. cuda L-222: on one persistent worker pinned to the n-gram I/O cores — a
+            // thread spawned here inherited the decode thread's single host core (BESPOKE_HOST_CPUS) and competed with it.
+            if !warm.is_empty() && std::env::var("BESPOKE_NGRAM_WARM_AHEAD").as_deref() != Ok("0") {
+                let tx = self.warm.get_or_init(|| {
+                    let file = self.file.try_clone()?;
+                    let (ahead, dim, sparse) = (self.ahead.clone(), self.row_dim, self.sparse.clone());
+                    let cpus = crate::ngram_reader::cpus_from(&std::env::var("BESPOKE_NGRAM_IO_CPUS").unwrap_or_default());
+                    let (tx, rx) = std::sync::mpsc::channel::<Vec<u64>>();
+                    std::thread::Builder::new().name("ngram-warm".into()).spawn(move || {
+                        if !cpus.is_empty() {
+                            crate::ngram_reader::pin(&cpus);
+                        }
+                        for ids in rx {
+                            let got: Vec<(u64, Vec<f32>)> = ids.into_iter().filter_map(|id| {
+                                let v = match sparse.get(&id) { Some(v) => v.clone(), None => file.read(id, dim).ok()? };
+                                Some((id, v))
+                            }).collect();
+                            let mut a = ahead.lock().unwrap();
+                            if a.len() > 4096 {
+                                a.clear();
+                            }
+                            a.extend(got);
+                        }
+                    }).ok()?;
+                    Some(tx)
+                });
+                if let Some(tx) = tx {
+                    let _ = tx.send(warm);
+                }
+            }
+            return;
+        }
         let Some(file) = self.file.try_clone() else { return };
         let (ahead, dim) = (self.ahead.clone(), self.row_dim);
         let sparse_hit: Vec<bool> = ids.iter().map(|r| self.sparse.contains_key(r)).collect();
@@ -274,6 +372,10 @@ impl NgramTable {
     /// Read rows `ids` (distinct, file order) on `threads` background threads and discard them: the page cache keeps
     /// them, so a later `row` of these ids is a memory copy (a prefill's next pass while this one computes, N.3f).
     pub fn warm(&self, mut ids: Vec<u64>, threads: usize) -> std::thread::JoinHandle<()> {
+        if self.reader.is_some() {
+            // no page cache to warm with direct reads (prefill reads the next pass's rows ahead instead)
+            return std::thread::spawn(|| {});
+        }
         ids.sort_unstable();
         ids.dedup();
         ids.retain(|r| !self.sparse.contains_key(r));
@@ -295,6 +397,39 @@ impl NgramTable {
 
     /// `row` of every id, the reads not already in memory issued in parallel (same bytes as `row` one by one).
     pub fn rows(&self, ids: &[u64]) -> Result<Vec<Vec<f32>>> {
+        if let Some(rd) = &self.reader {
+            // hot / sparse rows from memory, the rest in one request (pages deduplicated, read in parallel)
+            let t0 = std::time::Instant::now();
+            let cold: Vec<usize> = (0..ids.len()).filter(|&i| self.cold(ids[i])).collect();
+            let t1 = std::time::Instant::now();
+            let got = rd.fetch(&cold.iter().map(|&i| ids[i]).collect::<Vec<_>>())?;
+            let t2 = std::time::Instant::now();
+            let mut out: Vec<Option<Vec<f32>>> = vec![None; ids.len()];
+            for (&i, b) in cold.iter().zip(&got) {
+                out[i] = Some(crate::ngram_pages::bf16_to_f32(b));
+            }
+            {
+                let mut a = self.ahead.lock().unwrap();
+                for (i, o) in out.iter_mut().enumerate() {
+                    if o.is_none() {
+                        *o = a.remove(&ids[i]);
+                    }
+                }
+            }
+            for (i, o) in out.iter_mut().enumerate() {
+                if o.is_none() {
+                    *o = Some(match self.sparse.get(&ids[i]) {
+                        Some(v) => v.clone(),
+                        None => self.file.read(ids[i], self.row_dim)?,
+                    });
+                }
+            }
+            if ids.len() > 4096 && std::env::var("BESPOKE_PF_TIME").is_ok() {
+                eprintln!("[ngram rows] {} rows, {} cold: classify {:.0} ms, fetch + decode cold {:.0} ms, hot / convert {:.0} ms",
+                          ids.len(), cold.len(), (t1 - t0).as_secs_f64() * 1e3, (t2 - t1).as_secs_f64() * 1e3, t2.elapsed().as_secs_f64() * 1e3);
+            }
+            return Ok(out.into_iter().map(|v| v.unwrap()).collect());
+        }
         let mut out: Vec<Option<Vec<f32>>> = Vec::with_capacity(ids.len());
         {
             let mut a = self.ahead.lock().unwrap();
@@ -313,6 +448,9 @@ impl NgramTable {
     pub fn row(&self, r: u64) -> Result<Vec<f32>> {
         if let Some(v) = self.sparse.get(&r) {
             return Ok(v.clone());
+        }
+        if self.reader.is_some() {
+            return Ok(self.rows(&[r])?.pop().unwrap());
         }
         if let Some(v) = self.ahead.lock().unwrap().remove(&r) {
             return Ok(v);
@@ -1066,6 +1204,8 @@ mod tests {
             head_offsets: (0..16).map(|h| h as u64 * 20_000_100).collect(),
             layer_multipliers: vec![12_345_678_901, 98_765_432_109, 55_555_555_555],
             ahead: Default::default(),
+            reader: None,
+            warm: Default::default(),
         };
         // EOS (9) in a few places, including at the start and twice in a row.
         let toks: Vec<u32> = vec![9, 5, 7, 9, 9, 3, 4, 8, 9, 1, 2, 6, 6, 9, 0, 11];

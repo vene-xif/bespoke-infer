@@ -992,6 +992,13 @@ fn main() -> Result<()> {
             let gpu = bespoke_cuda::Gpu::new(0)?;
             let store = bespoke_cuda::flashnext::ExpertStore::build(&ck, &cfg)?;
             let mut eng = bespoke_cuda::flashnext::Engine::new(&gpu, &ck, &store, cfg.clone(), NgramTable::open(&ngram)?, 4096, 2usize << 30)?;
+            // BESPOKE_GQ_BENCH_T=t (GGUF bundle): the decode expert kernels in isolation (Strata's native_expert_bench twin)
+            if std::env::var("BESPOKE_GQ_BENCH_SWEEP").is_ok() {
+                return eng.gq_expert_bench_sweep(layer, experts, reps);
+            }
+            if let Some(t) = std::env::var("BESPOKE_GQ_BENCH_T").ok().and_then(|v| v.parse().ok()) {
+                return eng.gq_expert_bench(layer, experts, t, reps);
+            }
             eng.gemv_bench(reps, layer, experts)
         }
         Cmd::GpuForward { model, ngram, inputs, cases, out, expert_mib, prefill } => gpu_forward(model, ngram, inputs, cases, out, expert_mib, prefill),
@@ -1386,6 +1393,18 @@ impl bespoke_serve::CheckpointBlob for EngineBlob {
     }
 }
 
+impl GpuBackend<'_> {
+    /// The n-gram rows a verify row `tok` (appended after the pending rows) will read, prefetched into the hot set.
+    fn prefetch_row(&mut self, tok: u32) {
+        self.pending.push(tok);
+        let n = self.toks.len();
+        self.toks.extend_from_slice(&self.pending);
+        let ids = bespoke_model::flashnext::ngram_rows_at(&self.eng.cfg, &self.eng.ngram, &self.toks, self.toks.len() - 1);
+        self.toks.truncate(n);
+        self.eng.ngram.prefetch(ids);
+    }
+}
+
 impl bespoke_serve::Backend for GpuBackend<'_> {
     fn reset(&mut self) -> Result<()> {
         self.toks.clear();
@@ -1393,6 +1412,10 @@ impl bespoke_serve::Backend for GpuBackend<'_> {
         self.eng.reset()
     }
     fn job_report(&mut self) -> Option<String> {
+        // P0b: the direct n-gram reader's counters per job
+        if let Some(l) = self.eng.ngram.io_stats() {
+            eprintln!("{l}");
+        }
         // D.S.W13 A5b: the expert-cache profile after every job (BESPOKE_CACHE_PROFILE_OUT).
         if let Ok(p) = std::env::var("BESPOKE_CACHE_PROFILE_OUT") {
             if let Err(e) = self.eng.cache_profile_save(&p) {
@@ -1415,8 +1438,12 @@ impl bespoke_serve::Backend for GpuBackend<'_> {
         if !self.eng.has_mtp() {
             return 0;
         }
-        // Default 4 drafts cut at p < 0.70 (Strata's --spec 4 --spec-min-p 0.70; cuda LOG L-068: −9 % per token).
-        std::env::var("BESPOKE_SPEC_K").ok().and_then(|v| v.parse().ok()).unwrap_or(4).min(7)
+        // Cut at p < 0.70 (cuda LOG L-068); BESPOKE_SPEC_STRATA=1 (cuda L-167): Strata's draft rule, see sdk/serve spec_strata().
+        // 3 drafts (Strata's --spec 4 window; cuda L-180: in-run A/B vs 4 drafts −0.4 % / −1.6 % ms/token at 8k / 32k);
+        // in-run A/B BESPOKE_AB_FEATURE=k4: arm 1 drafts up to 4
+        let def = if bespoke_cpu::ab_feature("k4") { 4 } else { 3 };
+        // per in-run A/B arm (BESPOKE_AB_ARMS) through ab_var
+        bespoke_cpu::ab_var("BESPOKE_SPEC_K").and_then(|v| v.parse().ok()).unwrap_or(def).min(7)
     }
     fn draft(&mut self, last: u32, k: usize) -> Result<Vec<u32>> {
         if !self.spec_ready {
@@ -1425,11 +1452,48 @@ impl bespoke_serve::Backend for GpuBackend<'_> {
         let pmin: f32 = std::env::var("BESPOKE_SPEC_PMIN").ok().and_then(|v| v.parse().ok()).unwrap_or(0.7);
         let mut out = vec![];
         let mut prev = last;
+        let strata = bespoke_serve::server::spec_strata();
+        self.pending.clear();
         for i in 0..k {
+            // cuda L-183: the coming verify's row i is `prev`: read its n-gram rows ahead while the GPU drafts (as
+            // draft_topk does on the sampled path; the greedy path read them all after the drafts, on the verify's path)
+            self.prefetch_row(prev);
             let (t, p) = self.eng.mtp_draft(prev, i)?;
+            if strata {
+                // Strata's MtpDrafter::draft: every draft is proposed; the next is drafted only while this one has p >= min-p
+                out.push(t);
+                prev = t;
+                if p < pmin {
+                    break;
+                }
+                continue;
+            }
             if p < pmin {
+                // SD2b on the greedy path (cuda L-198; BESPOKE_SPEC_PLAST_GREEDY=1): propose the draft, then stop. Off by
+                // default: served greedy dec8k +3.5 %, dec32k −2.6 % (identical text) — neutral
+                if std::env::var("BESPOKE_SPEC_PLAST_GREEDY").as_deref() == Ok("1") {
+                    out.push(t);
+                }
                 break;
             }
+            out.push(t);
+            prev = t;
+        }
+        if let Some(&d) = out.last() {
+            self.prefetch_row(d);
+        }
+        Ok(out)
+    }
+    fn draft_exact(&mut self, last: u32, n: usize) -> Result<Vec<u32>> {
+        if !self.spec_ready {
+            return Ok(vec![]);
+        }
+        let mut out = vec![];
+        let mut prev = last;
+        self.pending.clear();
+        for i in 0..n {
+            self.prefetch_row(prev);
+            let (t, _) = self.eng.mtp_draft(prev, i)?;
             out.push(t);
             prev = t;
         }
@@ -1453,6 +1517,21 @@ impl bespoke_serve::Backend for GpuBackend<'_> {
             self.eng.ngram.prefetch(ids);
         }
         Ok(Some(self.eng.mtp_draft_topk(prev, offset)?))
+    }
+    fn draft_conf(&mut self) -> Option<f32> {
+        self.eng.draft_pfull
+    }
+    fn draft_end(&mut self, last: u32) {
+        // the last draft's n-gram rows (the other rows were read ahead by draft_topk), before the verify launch
+        if !self.spec_ready || self.pending.is_empty() {
+            return;
+        }
+        self.pending.push(last);
+        let n = self.toks.len();
+        self.toks.extend_from_slice(&self.pending);
+        let ids = bespoke_model::flashnext::ngram_rows_at(&self.eng.cfg, &self.eng.ngram, &self.toks, self.toks.len() - 1);
+        self.toks.truncate(n);
+        self.eng.ngram.prefetch(ids);
     }
     fn verify_cands(&mut self, toks: &[u32]) -> Result<Option<Vec<Vec<(u32, f32)>>>> {
         self.eng.cands_mode = true;

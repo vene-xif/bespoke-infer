@@ -26,3 +26,21 @@
   without the tier).
 - **Engine verdict:** the CPU tier stays opt-in on VENE (expert-cache.md); the encoder work feeds the Phase 3 quant
   kit.
+
+## Current choice (owner, 2026-11-16)
+- VENE runs the **unsloth UD-IQ3_XXS GGUF** for the foreseeable future (21-case KL 0.131 vs EXL3 3.18's 0.166 and
+  Strata's GSQ IQ3_S 0.184 at the same size, archive Phase G). No quant work on the current plan.
+
+## Lossless BF16 / FP16 packing (exponent redundancy) — the tested ladder
+- **Mechanism:** sign and mantissa are incompressible; the exponent carries ~2.6 bits. Floor 65.5–66 % (BF16),
+  84 % (genuine FP16). Only the exponent is coded; sign+mantissa bytes stay verbatim at fixed addresses.
+- **Ladder (verified bit-exact CPU + GPU on 1.55B real values; size · RTX 3090 decode · CPU per core):**
+  R0 BF16-exact FP16 → BF16 (FP16 only; exact round-trip test) · R1 **pk4** (pk12) 76 % · ~400 GB/s · 2.5 GB/s, any
+  value, no directory · R2 **pf3z** (ZipServ layout) 70 % · 411–468 GB/s (faster than a copy) · 1.5 GB/s, 10k-value
+  superblocks · R3 **huf** 67 % · ~210 GB/s · 0.85 GB/s, any 160-group · R3p **hufpg** 67 % on the n-gram table, no RAM
+  index (disk tables only).
+- **Dropped (measured):** fixed width without exceptions, per-tensor palette, row-anchored 3-bit, rANS, exponent pairs.
+- **When it pays:** bytes-bound storage / transfers / streams; not latency- or L2-bound kernels (L-115) or IOPS-bound
+  random disk reads (L-160).
+- **Pointers:** quant-study/06-lossless-float-ladder.md (tested ladder, trade-offs, reproduce), 05 (mechanism,
+  literature); tool `bespoke-infer/tools/bf16pack/`; pk12 `crates/model/src/ngram_pack.rs`.

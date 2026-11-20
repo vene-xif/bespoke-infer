@@ -14,6 +14,7 @@ pub(crate) mod cpu_tier;
 pub mod ckpt;
 pub(crate) mod dma_pump;
 pub mod prefill;
+pub mod upload;
 
 pub(crate) mod cubins {
     include!(concat!(env!("OUT_DIR"), "/cubins.rs"));
@@ -27,6 +28,27 @@ pub struct Gpu {
 
 impl Gpu {
     pub fn new(ordinal: usize) -> Result<Gpu> {
+        // BESPOKE_CUDA_SCHED=spin|yield|block: how a host thread waits for the GPU (the primary context's flags, set before
+        // it is created). CUDA's default (auto) spins with one context, and a spinning host thread holds a core through
+        // the whole verify window — the core the CPU expert tier needs for its sixth participant (Strata's dispatch
+        // thread computes in its pool instead of spinning). Unset: CUDA's default.
+        if let Ok(v) = std::env::var("BESPOKE_CUDA_SCHED") {
+            use cudarc::driver::sys;
+            let f = match v.as_str() {
+                "spin" => sys::CUctx_flags::CU_CTX_SCHED_SPIN,
+                "yield" => sys::CUctx_flags::CU_CTX_SCHED_YIELD,
+                "block" => sys::CUctx_flags::CU_CTX_SCHED_BLOCKING_SYNC,
+                _ => anyhow::bail!("BESPOKE_CUDA_SCHED={v}: spin, yield or block"),
+            };
+            unsafe {
+                anyhow::ensure!(sys::cuInit(0) == sys::CUresult::CUDA_SUCCESS, "cuInit");
+                let mut dev: sys::CUdevice = 0;
+                anyhow::ensure!(sys::cuDeviceGet(&mut dev, ordinal as i32) == sys::CUresult::CUDA_SUCCESS, "cuDeviceGet");
+                let r = sys::cuDevicePrimaryCtxSetFlags_v2(dev, f as u32);
+                anyhow::ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuDevicePrimaryCtxSetFlags: {r:?}");
+            }
+            eprintln!("cuda: host threads wait for the GPU by {v}");
+        }
         let ctx = CudaContext::new(ordinal).context("CUDA context")?;
         // SAFETY: we order all work explicitly (one compute stream; any other stream joins through explicit events),
         // so cudarc's per-buffer read/write event tracking is redundant host work on every launch.

@@ -120,11 +120,22 @@ pub trait Backend {
     fn draft(&mut self, _last: u32, _k: usize) -> anyhow::Result<Vec<u32>> {
         Ok(vec![])
     }
+    /// Exactly `n` greedy drafts, no confidence cut (BESPOKE_SPEC_T_CYCLE benches on the greedy path).
+    fn draft_exact(&mut self, last: u32, n: usize) -> anyhow::Result<Vec<u32>> {
+        self.draft(last, n)
+    }
     /// One draft's candidate logits (top-k (token, logit) pairs) to follow `prev`, `offset` drafts into the chain;
     /// None when drafting is unavailable right now. Used for speculative sampling (temperature > 0).
     fn draft_topk(&mut self, _prev: u32, _offset: usize) -> anyhow::Result<Option<Vec<(u32, f32)>>> {
         Ok(None)
     }
+    /// The last `draft_topk` step's top-1 probability under the full softmax of the drafter's head (Strata's
+    /// confidence measure), when the backend computed it; None: only the top-32 estimate is available.
+    fn draft_conf(&mut self) -> Option<f32> {
+        None
+    }
+    /// The draft chain ended with `last` (a verify row no `draft_topk` call was given): read its inputs ahead.
+    fn draft_end(&mut self, _last: u32) {}
     /// Feed `toks` as one batched step; logits after each of them.
     fn verify(&mut self, toks: &[u32]) -> anyhow::Result<Vec<Vec<f32>>> {
         toks.iter().map(|&t| self.step(t)).collect()
