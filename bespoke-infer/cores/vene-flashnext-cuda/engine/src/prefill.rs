@@ -1701,9 +1701,7 @@ impl<'a> Engine<'a> {
         let hzp = std::time::Instant::now();
         self.flush_cache()?;
         self.cache_land()?;
-        if self.gdn_pending.is_some() || !Self::gdn_defer_on() {
-            self.gdn_settle()?;
-        }
+        self.gdn_settle()?;
         let t_pre = hzp.elapsed();
         let c = self.cfg.clone();
         let (h, hc, t) = (c.hidden_size, c.hc_count, tokens.len());
@@ -1730,12 +1728,6 @@ impl<'a> Engine<'a> {
         let all_ids: Vec<u64> = ngram_ids.iter().flatten().copied().collect();
         let mut ng_rows = if defer { vec![].into_iter() } else { self.ngram.rows(&all_ids)?.into_iter() };
         let mut t_ng = tn.elapsed();
-        let defer_keep: i32 = if let Some((prev_bank, keep)) = self.gdn_deferred {
-            debug_assert_eq!(prev_bank, self.gdn_bank ^ 1);
-            keep as i32
-        } else {
-            0
-        };
         for (r, &tok) in tokens.iter().enumerate() {
             let ta = std::time::Instant::now();
             let emb = if self.emb_tab == 0 { self.ck.row_f32(&format!("{P}.embed_tokens.weight"), tok as usize)? } else { vec![] };
@@ -1751,7 +1743,7 @@ impl<'a> Engine<'a> {
             let dense = n_vis <= c.indexer_budget;
             let nb = n_vis / ratio;
             let n_sel = if dense { n_vis } else { c.indexer_budget + (n_vis - nb * ratio) };
-            let prm = [(p0 + r) as i32, n_vis as i32, n_sel as i32, nb as i32, n_sel.div_ceil(64) as i32, if r == 0 { self.ple_ctr } else { 0 }, if r == 0 { defer_keep } else { 0 }, tok as i32];
+            let prm = [(p0 + r) as i32, n_vis as i32, n_sel as i32, nb as i32, n_sel.div_ceil(64) as i32, if r == 0 { self.ple_ctr } else { 0 }, 0, tok as i32];
             unsafe {
                 if self.emb_tab == 0 {
                     for st in 0..hc {
@@ -1767,9 +1759,8 @@ impl<'a> Engine<'a> {
         let first_dense = p0 + 1 <= c.indexer_budget;
         let last_dense = p0 + t <= c.indexer_budget;
         let graphs_on = self.prof.is_none() && std::env::var("BESPOKE_GRAPH").as_deref() != Ok("0") && first_dense == last_dense;
-        // one graph set per (dense/sparse, gdn bank when deferred, in-run A/B arm)
-        let bank_k = if Self::gdn_defer_on() { self.gdn_bank } else { 0 };
-        let key = (t, (!first_dense) as usize + 2 * bank_k + 4 * bespoke_cpu::ab_arm() as usize);
+        // one graph set per in-run A/B arm (BESPOKE_AB): capture-time choices follow the arm
+        let key = (t, (!first_dense) as usize + 2 * bespoke_cpu::ab_arm() as usize);
         if graphs_on {
             if !self.graphs_m.contains_key(&key) {
                 if crate::flashnext::vram_log_on() {
@@ -1816,12 +1807,9 @@ impl<'a> Engine<'a> {
             self.step_body_multi(t, p0)?;
         }
         let hz2 = std::time::Instant::now();
-        // D.S.W11 G1 / neon #7: any previous deferred S commit was just applied inside gdn_rows; this verify's terms
-        // sit in `cur_bank` waiting for spec_rollback (or gdn_settle).
-        self.gdn_deferred = None;
+        // D.S.W11 G1: the verify left the recurrent state as it was; spec_rollback (or gdn_settle) commits the kept rows.
         if Self::gdn_commit_on() {
-            let cur_bank = if Self::gdn_defer_on() { self.gdn_bank } else { 0 };
-            self.gdn_pending = Some((cur_bank, t));
+            self.gdn_pending = Some(t);
         }
         self.pos += t;
         self.spec_last = (p0, t);
@@ -1905,13 +1893,6 @@ impl<'a> Engine<'a> {
                 s.alloc_zeros::<f32>(n * ch)?,
                 s.alloc_zeros::<f32>(8 * c.hc_count * c.hidden_size)?,
             ]);
-            if Self::gdn_defer_on() {
-                self.g_terms_b1 = Some([
-                    s.alloc_zeros::<f32>(n * nv)?,
-                    s.alloc_zeros::<f32>(n * nk * dk)?,
-                    s.alloc_zeros::<f32>(n * nv * dv)?,
-                ]);
-            }
             let sp: Vec<u64> = gls.iter().map(|&l| self.layers[l].s.as_ref().unwrap().device_ptr(&s).0).collect();
             let cp: Vec<u64> = gls.iter().map(|&l| self.layers[l].conv.as_ref().unwrap().device_ptr(&s).0).collect();
             self.g_ptrs = Some((s.clone_htod(&sp)?, s.clone_htod(&cp)?));
@@ -1947,12 +1928,7 @@ impl<'a> Engine<'a> {
             self.mtp_kv_rows(&hs.slice(0..(keep - 1) * row), &toks, p0)?;
         }
         if Self::gdn_commit_on() {
-            // D.S.W11 G1 / neon #7: commit conv + PLE (+ S when defer is off); when defer is on, S is deferred into
-            // the next verify's gdn_rows (reading cur_bank while writing cur_bank ^ 1), so graphs_rb only commits
-            // single-bank conv + PLE + last_hs!
-            let defer = Self::gdn_defer_on();
-            let cur_bank = self.gdn_pending.map(|(b, _)| b).unwrap_or(self.gdn_bank);
-            let mode = if defer { 1 } else { 0 };
+            // D.S.W11 G1: commit the kept rows (also keep == t); one graph per kept-row count.
             let graphs_on = self.prof.is_none() && std::env::var("BESPOKE_GRAPH").as_deref() != Ok("0");
             let s = self.gpu.stream.clone();
             let row = self.cfg.hc_count * self.cfg.hidden_size;
@@ -1961,7 +1937,7 @@ impl<'a> Engine<'a> {
                 if !self.graphs_rb.contains_key(&key) {
                     self.copy_tail.borrow_mut().take();
                     s.begin_capture(cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-                    let r = self.gdn_commit_launch_mode(0, keep, mode).and_then(|_| {
+                    let r = self.gdn_commit_launch(keep).and_then(|_| {
                         s.memcpy_dtod(&self.hs_m_dev.slice((keep - 1) * row..keep * row), &mut self.last_hs)?;
                         Ok(())
                     });
@@ -1972,14 +1948,10 @@ impl<'a> Engine<'a> {
                 }
                 self.graphs_rb[&key].launch()?;
             } else {
-                self.gdn_commit_launch_mode(cur_bank, keep, mode)?;
+                self.gdn_commit_launch(keep)?;
                 s.memcpy_dtod(&self.hs_m_dev.slice((keep - 1) * row..keep * row), &mut self.last_hs)?;
             }
             self.gdn_pending = None;
-            if defer {
-                self.gdn_deferred = Some((cur_bank, keep));
-                self.gdn_bank = cur_bank ^ 1;
-            }
             self.pos = p0 + keep;
             self.spec_last = (p0, keep);
             return self.flush_or_defer();
