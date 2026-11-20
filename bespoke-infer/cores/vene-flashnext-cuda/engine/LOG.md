@@ -3506,3 +3506,24 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
 - `sim/dfab.sh` (`vfc-oomfix` vs `vfc-cpu3`): **BYTE-IDENTICAL** (5 files; KL vs BF16 0.151755 unchanged).
 - Served greedy A/B (`sim/dabl.sh cpu3`, `8k,128k`, s11, same text): `8k` 10.12 → 10.13 ms/t, `128k` 11.90 → 11.72 ms/t
   (−1.5 %). Saved as `bin/vfc-cpu3`. Kept on.
+
+## L-236 · Neon #2.2 QSA select rewrite (`qsa_select3`, 2-pass bitonic, byte-identical, kept)
+- Replaced `qsa_select_core` (4×8-bit radix + uncoalesced strided emit) with `qsa_select_core_v3` (`c725839`, upgraded
+  to 2-pass bitonic in `a6372ea`, toggle `BESPOKE_QSA_SEL=2` old vs `3` default):
+  - Pass 1: 12-bit top radix (bits 31..20) with coalesced `float4` loads + `__match_any_sync` warp-aggregated SMEM
+    atomics.
+  - Pass 2 (fast path, `top_cnt <= 3072 && k <= 1024`): single coalesced `float4` sweep gathers all `hi > top12` winners
+    into `win[1024]` and all `hi == top12` candidates (`u & 0xfffff`, `idx`) into `cand_u/cand_b[3072]` in static 44 KB
+    SMEM — never touches global `scores` again. Resolves bits 19..8, 7..0, ties (reusing `hist[4096]` as `eq_b`), and
+    exact ascending block order via parallel SMEM bitonic sort, then emits coalesced `int4`s. Exact coalesced tiled
+    fallback for pathological heavy-tie (`top_cnt > 3072`) or `k > 1024`.
+- Standalone RTX 3090 microbench (including heavy ties and all-zeros fallback): **100 % BIT-EXACT**, **1.26×–2.91×
+  faster** (`128k T=4: 101.4 → 49.4 µs`, `256k T=4: 149.9 → 73.2 µs`, `256k T=64: 222.6 → 76.5 µs`).
+- `sim/dfab.sh` (`vfc-cpu3` vs `vfc-qsa4`): **BYTE-IDENTICAL** (5 files; KL vs BF16 0.151755 unchanged).
+- Served greedy A/B (`sim/dabl.sh qsa4`, `128k,256k`, seeds 11/22, `vfc-qsa4` `SEL=2` vs `SEL=3`):
+  - **Identical text (`same_text=True`) in all 4 pairs** (128k s11/s22, 256k s11/s22), exact same `t/r` and `d/r`.
+  - **`dec256k`:** s11 `11.85 → 11.45 ms/t` (**−3.32 %**, `26.60 → 25.72 ms/r`, **−0.88 ms/round**); s22 `12.46 →
+    12.12 ms/t` (**−2.72 %**, `27.02 → 26.29 ms/r`, **−0.73 ms/round**). Mean **−3.0 % (−0.81 ms/round)**.
+  - **`dec128k`:** s11 `11.36 → 11.73 ms/t` (+0.81 ms/r, jitter), s22 `11.50 → 11.38 ms/t` (−0.27 ms/r).
+  - **`pf256k`:** s11 `89.48 → 89.55 s`, s22 `93.82 → 92.50 s` (−1.32 s).
+- Saved as `bin/vfc-qsa4`. Kept on by default.
