@@ -881,37 +881,188 @@ unsafe fn dot2_sb_fast<const N: usize, const TY: u32>(
     }
 }
 
-/// Monomorphized `#[target_feature]` gate/up chunk: contiguous gate pass (2 rows at a time) -> contiguous up pass
-/// (2 rows at a time) -> 8-wide AVX2 polynomial SwiGLU. Zero out-of-line calls inside the chunk!
+/// 1-row IQ4_NL dot over `N` activation rows via biased unsigned `G_KV4_U8` (2 blocks/step, dual FMA chains,
+/// 256-bit `vpshufb`, ZERO `vpsignb`, ZERO YMM spills for N <= 4, prefetch every 2 blocks = 36 B).
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c,avxvnni")]
+unsafe fn dot1_iq4nl_u8<const N: usize>(row: *const u8, k: usize, xr: &[XRow], pfb: usize, out: &mut [f32; N]) {
+    let tab_u8 = _mm256_broadcastsi128_si256(_mm_loadu_si128(G_KV4_U8.as_ptr() as *const __m128i));
+    let m4 = _mm256_set1_epi8(15);
+    let mut a = [_mm256_setzero_ps(); N];
+    let mut a2 = [_mm256_setzero_ps(); N];
+    let mut corr = [0f32; N];
+    let nb = k / 32;
+    let mut blk = 0;
+    while blk + 2 <= nb {
+        let b = row.add(blk * 18);
+        if pfb > 0 {
+            _mm_prefetch(b.add(pfb) as *const i8, _MM_HINT_T0);
+        }
+        let w0 = iq4_32_u8(b.add(2), tab_u8, m4);
+        let w1 = iq4_32_u8(b.add(20), tab_u8, m4);
+        let (d0, d1) = (h16(b), h16(b.add(18)));
+        for r in 0..N {
+            let xp = xr.get_unchecked(r).q.add(blk * 32);
+            let xv0 = _mm256_loadu_si256(xp as *const __m256i);
+            let xv1 = _mm256_loadu_si256(xp.add(32) as *const __m256i);
+            let p0 = dpbusd_acc(_mm256_setzero_si256(), w0, xv0);
+            let p1 = dpbusd_acc(_mm256_setzero_si256(), w1, xv1);
+            let f0 = d0 * *xr.get_unchecked(r).d.add(blk);
+            let f1 = d1 * *xr.get_unchecked(r).d.add(blk + 1);
+            a[r] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p0), _mm256_set1_ps(f0), a[r]);
+            a2[r] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p1), _mm256_set1_ps(f1), a2[r]);
+            corr[r] += f0 * (*xr.get_unchecked(r).s.add(blk) as f32) + f1 * (*xr.get_unchecked(r).s.add(blk + 1) as f32);
+        }
+        blk += 2;
+    }
+    if blk < nb {
+        let b = row.add(blk * 18);
+        let w = iq4_32_u8(b.add(2), tab_u8, m4);
+        let d = h16(b);
+        for r in 0..N {
+            let xv = _mm256_loadu_si256(xr.get_unchecked(r).q.add(blk * 32) as *const __m256i);
+            let p = dpbusd_acc(_mm256_setzero_si256(), w, xv);
+            let f = d * *xr.get_unchecked(r).d.add(blk);
+            a[r] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), _mm256_set1_ps(f), a[r]);
+            corr[r] += f * (*xr.get_unchecked(r).s.add(blk) as f32);
+        }
+    }
+    for r in 0..N {
+        out[r] = hsum_f(_mm256_add_ps(a[r], a2[r])) - 128.0f32 * corr[r];
+    }
+}
+
+/// 2-row L1-resident super-block dot for `N == 1` ONLY (10 YMM total -> zero spills; uses the 2 KB L1d-resident
+/// `G_IQ3XXS` + `EVEN_SIGNS`, reading `xv` once for both rows to hide gather latency).
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c,avxvnni")]
+unsafe fn dot2_sb_n1<const TY: u32, const G: bool>(
+    row0: *const u8, row1: *const u8, k: usize, x: &XRow, pfb: usize,
+) -> (f32, f32) {
+    let (bb, fac) = sb_layout(TY);
+    let ones = std::hint::black_box(_mm256_set1_epi32(-1));
+    let mut a0 = _mm256_setzero_ps();
+    let mut a1 = _mm256_setzero_ps();
+    for sbk in 0..k / 256 {
+        let b0 = row0.add(sbk * bb);
+        let b1 = row1.add(sbk * bb);
+        if pfb > 0 {
+            _mm_prefetch(b0.add(pfb) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(b0.add(pfb + 64) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(b1.add(pfb) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(b1.add(pfb + 64) as *const i8, _MM_HINT_T0);
+        }
+        let mut i0 = _mm256_setzero_si256();
+        let mut i1 = _mm256_setzero_si256();
+        for ib in 0..8 {
+            let xv = _mm256_loadu_si256(x.q.add(sbk * 256 + ib * 32) as *const __m256i);
+            let (u0, sg0, sc0) = unpack_sb::<TY, G>(b0, ib, ones);
+            let p0 = _mm256_maddubs_epi16(u0, _mm256_sign_epi8(xv, sg0));
+            i0 = dpwssd_acc(i0, p0, sc0);
+            let (u1, sg1, sc1) = unpack_sb::<TY, G>(b1, ib, ones);
+            let p1 = _mm256_maddubs_epi16(u1, _mm256_sign_epi8(xv, sg1));
+            i1 = dpwssd_acc(i1, p1, sc1);
+        }
+        let xd = *x.d.add(sbk) * fac;
+        a0 = _mm256_fmadd_ps(_mm256_set1_ps(h16(b0) * xd), _mm256_cvtepi32_ps(i0), a0);
+        a1 = _mm256_fmadd_ps(_mm256_set1_ps(h16(b1) * xd), _mm256_cvtepi32_ps(i1), a1);
+    }
+    (hsum_f(a0), hsum_f(a1))
+}
+
+fn gu_mode() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("BESPOKE_CPU_GU_MODE").ok().and_then(|v| v.parse().ok()).unwrap_or(1))
+}
+
+fn dn_mode() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("BESPOKE_CPU_DN_MODE").ok().and_then(|v| v.parse().ok()).unwrap_or(1))
+}
+
+/// Monomorphized `#[target_feature]` gate/up chunk: zero out-of-line calls, zero `vzeroupper`, L1d-resident 2 KB
+/// tables (no 16 KB L1 thrash, no YMM register spills).
 #[target_feature(enable = "avx2,fma,f16c,avxvnni")]
 unsafe fn gu_chunk_fast<const N: usize, const TY: u32>(
     e: &GgExp, h: usize, inter: usize, s0: usize, n0: usize, n1: usize, xr: &[XRowFast], hp: *mut f32, pfb: usize,
 ) {
     let cnt = n1 - n0; // multiple of GU_UNIT=8, <= 64
-    let mut gb = [[0f32; 64]; N];
-    let mut ub = [[0f32; 64]; N];
-    let mut j = 0;
-    while j + 2 <= cnt {
-        let mut o0 = [0f32; N];
-        let mut o1 = [0f32; N];
-        dot2_sb_fast::<N, TY>(e.base.add((n0 + j) * e.gu_rb), e.base.add((n0 + j + 1) * e.gu_rb), h, xr, pfb, &mut o0, &mut o1);
-        for r in 0..N {
-            gb[r][j] = o0[r];
-            gb[r][j + 1] = o1[r];
-        }
-        j += 2;
+    let mut xplain = [XRow { q: std::ptr::null(), d: std::ptr::null(), s: std::ptr::null() }; N];
+    for r in 0..N {
+        xplain[r] = XRow { q: xr[r].q, d: xr[r].d, s: std::ptr::null() };
     }
     let up_base = e.base.add(e.gate_bytes);
-    j = 0;
-    while j + 2 <= cnt {
-        let mut o0 = [0f32; N];
-        let mut o1 = [0f32; N];
-        dot2_sb_fast::<N, TY>(up_base.add((n0 + j) * e.gu_rb), up_base.add((n0 + j + 1) * e.gu_rb), h, xr, pfb, &mut o0, &mut o1);
-        for r in 0..N {
-            ub[r][j] = o0[r];
-            ub[r][j + 1] = o1[r];
+    let mode = gu_mode();
+    let gath = TY == T_IQ3_XXS && iq_gather();
+    if mode == 0 {
+        // Interleaved gate[j], up[j] — exact baseline order, monomorphized in-line
+        let mut g = [0f32; N];
+        let mut u = [0f32; N];
+        for j in 0..cnt {
+            g = [0f32; N];
+            u = [0f32; N];
+            if gath {
+                dot_sb::<N, T_IQ3_XXS, true>(e.base.add((n0 + j) * e.gu_rb), h, &xplain, &mut g);
+                dot_sb::<N, T_IQ3_XXS, true>(up_base.add((n0 + j) * e.gu_rb), h, &xplain, &mut u);
+            } else {
+                dot_sb::<N, TY, false>(e.base.add((n0 + j) * e.gu_rb), h, &xplain, &mut g);
+                dot_sb::<N, TY, false>(up_base.add((n0 + j) * e.gu_rb), h, &xplain, &mut u);
+            }
+            for r in 0..N {
+                let gv = g[r];
+                *hp.add((s0 + r) * inter + n0 + j) = gv / (1.0 + (-gv).exp()) * u[r];
+            }
         }
-        j += 2;
+        return;
+    }
+    let mut gb = [[0f32; 64]; N];
+    let mut ub = [[0f32; 64]; N];
+    if mode == 2 && N == 1 {
+        let mut j = 0;
+        while j + 2 <= cnt {
+            let (o0, o1) = if gath {
+                dot2_sb_n1::<T_IQ3_XXS, true>(e.base.add((n0 + j) * e.gu_rb), e.base.add((n0 + j + 1) * e.gu_rb), h, &xplain[0], pfb)
+            } else {
+                dot2_sb_n1::<TY, false>(e.base.add((n0 + j) * e.gu_rb), e.base.add((n0 + j + 1) * e.gu_rb), h, &xplain[0], pfb)
+            };
+            gb[0][j] = o0;
+            gb[0][j + 1] = o1;
+            j += 2;
+        }
+        j = 0;
+        while j + 2 <= cnt {
+            let (o0, o1) = if gath {
+                dot2_sb_n1::<T_IQ3_XXS, true>(up_base.add((n0 + j) * e.gu_rb), up_base.add((n0 + j + 1) * e.gu_rb), h, &xplain[0], pfb)
+            } else {
+                dot2_sb_n1::<TY, false>(up_base.add((n0 + j) * e.gu_rb), up_base.add((n0 + j + 1) * e.gu_rb), h, &xplain[0], pfb)
+            };
+            ub[0][j] = o0;
+            ub[0][j + 1] = o1;
+            j += 2;
+        }
+    } else {
+        for j in 0..cnt {
+            let mut o = [0f32; N];
+            if gath {
+                dot_sb::<N, T_IQ3_XXS, true>(e.base.add((n0 + j) * e.gu_rb), h, &xplain, &mut o);
+            } else {
+                dot_sb::<N, TY, false>(e.base.add((n0 + j) * e.gu_rb), h, &xplain, &mut o);
+            }
+            for r in 0..N {
+                gb[r][j] = o[r];
+            }
+        }
+        for j in 0..cnt {
+            let mut o = [0f32; N];
+            if gath {
+                dot_sb::<N, T_IQ3_XXS, true>(up_base.add((n0 + j) * e.gu_rb), h, &xplain, &mut o);
+            } else {
+                dot_sb::<N, TY, false>(up_base.add((n0 + j) * e.gu_rb), h, &xplain, &mut o);
+            }
+            for r in 0..N {
+                ub[r][j] = o[r];
+            }
+        }
     }
     for r in 0..N {
         let dst = hp.add((s0 + r) * inter + n0);
@@ -926,7 +1077,7 @@ unsafe fn gu_chunk_fast<const N: usize, const TY: u32>(
 }
 
 /// Four consecutive IQ4_NL rows × 1 activation row via biased unsigned `G_KV4_U8` (zero `vpsignb`, 256-bit `vpshufb`,
-/// prefetched).
+/// per-2-block prefetch).
 #[inline]
 #[target_feature(enable = "avx2,fma,f16c,avxvnni")]
 unsafe fn dot4_iq4nl_u8(row: *const u8, rb: usize, k: usize, x: &XRow, pfb: usize) -> __m128 {
@@ -934,17 +1085,15 @@ unsafe fn dot4_iq4nl_u8(row: *const u8, rb: usize, k: usize, x: &XRow, pfb: usiz
     let m4 = _mm256_set1_epi8(15);
     let mut a = [_mm256_setzero_ps(); 4];
     let mut corr = [0f32; 4];
-    if pfb > 0 {
-        for j in 0..4 {
-            _mm_prefetch(row.add(j * rb + pfb.min(rb)) as *const i8, _MM_HINT_T0);
-        }
-    }
     for blk in 0..k / 32 {
         let xv = _mm256_loadu_si256(x.q.add(blk * 32) as *const __m256i);
         let dx = *x.d.add(blk);
         let c128 = 128.0f32 * (*x.s.add(blk) as f32) * dx;
         for j in 0..4 {
             let b = row.add(j * rb + blk * 18);
+            if pfb > 0 && (blk & 1) == 0 {
+                _mm_prefetch(b.add(pfb) as *const i8, _MM_HINT_T0);
+            }
             let wu = iq4_32_u8(b.add(2), tab_u8, m4);
             let p = dpbusd_acc(_mm256_setzero_si256(), wu, xv);
             let d = h16(b);
@@ -1051,8 +1200,20 @@ unsafe fn dn_chunk_fast<const N: usize, const TY: u32>(
 ) {
     let dn_base = e.base.add(2 * e.gate_bytes);
     let mut n = n0;
+    let mode = dn_mode();
     if TY == T_IQ4_NL {
-        if N == 1 {
+        if mode == 0 {
+            while n < n1 {
+                let mut y = [0f32; N];
+                dot_n::<N>(T_IQ4_NL, dn_base.add(n * e.dn_rb), inter, hr, &mut y);
+                for r in 0..N {
+                    *out.add(*qs.get_unchecked(r) * h + n) = y[r];
+                }
+                n += 1;
+            }
+            return;
+        }
+        if mode == 2 && N == 1 {
             let q0 = *qs.get_unchecked(0);
             while n + 4 <= n1 {
                 let v = dot4_iq4nl_u8(dn_base.add(n * e.dn_rb), e.dn_rb, inter, hr.get_unchecked(0), pfb);
@@ -1060,22 +1221,13 @@ unsafe fn dn_chunk_fast<const N: usize, const TY: u32>(
                 n += 4;
             }
         }
-        while n + 2 <= n1 {
-            let (mut o0, mut o1) = ([0f32; N], [0f32; N]);
-            dot2_iq4nl_u8::<N>(dn_base.add(n * e.dn_rb), dn_base.add((n + 1) * e.dn_rb), inter, hr, pfb, &mut o0, &mut o1);
+        while n < n1 {
+            let mut o = [0f32; N];
+            dot1_iq4nl_u8::<N>(dn_base.add(n * e.dn_rb), inter, hr, pfb, &mut o);
             for r in 0..N {
-                let q = *qs.get_unchecked(r);
-                *out.add(q * h + n) = o0[r];
-                *out.add(q * h + n + 1) = o1[r];
+                *out.add(*qs.get_unchecked(r) * h + n) = o[r];
             }
-            n += 2;
-        }
-        if n < n1 {
-            let mut y = [0f32; 8];
-            dot_n::<N>(T_IQ4_NL, dn_base.add(n * e.dn_rb), inter, hr, &mut y[..N]);
-            for r in 0..N {
-                *out.add(*qs.get_unchecked(r) * h + n) = y[r];
-            }
+            n += 1;
         }
     } else if TY == T_Q2_0 {
         while n < n1 {
@@ -1183,7 +1335,7 @@ fn forward_fast(pool: &SpinPool, jobs: &[Job], x: &[f32], h: usize, inter: usize
         let xu = sc.xu.ensure(t * h);
         let xd = sc.xd.ensure(t * h / qg);
         let xs = sc.xs.ensure(t * h / 32);
-        let need_xu = matches!(ty_gu, T_IQ3_XXS | T_IQ2_S);
+        let need_xu = false;
         for r in 0..t {
             if (row_mask & (1u16 << r)) == 0 {
                 continue;
