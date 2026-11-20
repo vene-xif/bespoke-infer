@@ -227,8 +227,11 @@ pub struct Model {
     pub(crate) pcie_milli: i32,
     pub(crate) cpu_cap: i32,
     pub(crate) cpu_n: u64,
-    /// hy_plan2 counters (u32): picks, uniques, missed uniques, missed picks, CPU uniques
+    /// hy_plan2 counters (u32): picks, uniques, missed uniques, missed picks, CPU uniques, skipped picks
     pub(crate) pst: u64,
+    /// HY4_SKIP_W (experimental, lossy, KL-gated): missed experts whose routing weight in the window is below this are
+    /// dropped (no fetch, no CPU work); 0 = off
+    pub(crate) skip_w: f32,
     /// the prompt path's buffers live in one region (arena, bytes); between prompts its room holds lent expert slots
     /// (HY4_LEND, default on): `lent` while they may be occupied
     pub(crate) arena: u64,
@@ -521,6 +524,7 @@ impl Model {
             cpu_cap: std::env::var("HY4_CPU_CAP").ok().and_then(|v| v.parse().ok()).unwrap_or(8),
             cpu_n: 0,
             pst: 0,
+            skip_w: std::env::var("HY4_SKIP_W").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0),
             arena: 0,
             arena_bytes: 0,
             lent: false,
@@ -576,6 +580,8 @@ impl Model {
             let lim = m.g.limit[1];
             ensure!(m.g.limit.iter().skip(m.g.n_dense_lead).take(m.g.n_layer - m.g.n_dense_lead).all(|&v| v == lim), "per-layer SwiGLU clamps differ");
             bespoke_cpu::gguf::set_swiglu_limit(lim);
+            // 1536 x 1536 experts: smaller down chunks, larger gate / up chunks (cpu_gguf_bench BENCH_HY4: 111 -> 102 µs)
+            bespoke_cpu::gguf::set_pipe_chunks(8, 96);
             let id = |t: GgmlType| -> u32 {
                 match t {
                     GgmlType::IQ3_XXS => 18,
@@ -1246,12 +1252,12 @@ impl Model {
     }
 
     /// hy_plan2's counters since the last call (picks, uniques, missed uniques, missed picks, CPU uniques), reset after.
-    pub fn plan_stats(&self) -> Result<[u32; 5]> {
+    pub fn plan_stats(&self) -> Result<[u32; 6]> {
         self.dev.sync()?;
-        let v: Vec<u32> = self.dev.dtoh(self.pst, 5)?;
-        self.dev.memset(self.pst, 0, 20)?;
+        let v: Vec<u32> = self.dev.dtoh(self.pst, 6)?;
+        self.dev.memset(self.pst, 0, 24)?;
         self.dev.sync()?;
-        Ok([v[0], v[1], v[2], v[3], v[4]])
+        Ok([v[0], v[1], v[2], v[3], v[4], v[5]])
     }
 
     pub(crate) fn ffn(&self, il: usize, t: usize) -> Result<()> {
@@ -1325,6 +1331,7 @@ impl Model {
                         A::P(self.pst),
                         A::I(l.n_own as i32),
                         A::P(l.lend),
+                        A::F(self.skip_w),
                     ],
                 )?;
                 // the shared expert while the CPU and the copies work

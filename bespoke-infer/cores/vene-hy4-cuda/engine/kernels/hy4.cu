@@ -1055,7 +1055,7 @@ extern "C" __global__ void __launch_bounds__(512) hy_plan2(const int* __restrict
                                                            int n_stage, int pcie_milli, int cpu_cap, volatile unsigned* post,
                                                            float* __restrict__ rw, const float* __restrict__ lat, int n_lat,
                                                            int* __restrict__ cpu_n, int il, unsigned* __restrict__ pst,
-                                                           int n_own, unsigned long long lend)
+                                                           int n_own, unsigned long long lend, float skip_w)
 {
     __shared__ int se[128], su[128], sn[128], sq[128 * 8], smiss[128];
     __shared__ int U, M, NJ, NS;
@@ -1088,13 +1088,27 @@ extern "C" __global__ void __launch_bounds__(512) hy_plan2(const int* __restrict
         }
         U = n;
         // stamp the resident uniques (they may not be evicted by this window's misses)
-        int m = 0;
+        int m = 0, sk = 0;
         for (int u = 0; u < n; ++u)
         {
             const int s = slot_of[su[u]];
-            if (s >= 0) stamp[s] = window;
-            else smiss[m++] = u;
+            if (s >= 0) { stamp[s] = window; continue; }
+            if (skip_w > 0.0f)
+            {
+                // (lossy, HY4_SKIP_W) a miss whose weight in every pick is small is dropped
+                float wmax = 0.0f;
+                for (int j = 0; j < sn[u]; ++j) wmax = fmaxf(wmax, rw[sq[u * 8 + j]]);
+                if (wmax < skip_w)
+                {
+                    for (int j = 0; j < sn[u]; ++j) rw[sq[u * 8 + j]] = 0.0f;
+                    sk += sn[u];
+                    sn[u] = 0;
+                    continue;
+                }
+            }
+            smiss[m++] = u;
         }
+        pst[5] += sk;
         // stats: picks, uniques, missed uniques, missed picks, CPU uniques
         int mp = 0;
         for (int k = 0; k < m; ++k) mp += sn[smiss[k]];

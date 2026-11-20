@@ -158,3 +158,11 @@ floor 0.25-0.27):
 - **Pre-gating prefetch (rejected, removed after 6252634):** layer L+1's router on layer L's FFN input; recall ~10 % at
   60 % precision (top-4 picks), 40 % at 35 % (all 16); the prediction costs 1.1 ms/token; net 0.97×.
 - Decode now 31.0 ms/token (32.3 tok/s) with a noisy CPU, ~28-29 ms quiet.
+
+## H-014 · CPU-tier pipe chunks for 1536² experts (kept); dropping low-weight misses (rejected) (2026-11-20)
+- `bespoke_cpu::gguf::set_pipe_chunks` (default Flash Next's 4 / 256, unchanged there); Hy4 sets gate/up 8 units, down
+  96 rows: cpu_gguf_bench BENCH_HY4 111 → 102 µs per expert at 5 pinned threads. The kernel is compute-bound (1 thread
+  441 µs = 6 GB/s per core; 2 / 5 threads 241 / 102 µs).
+- `HY4_SKIP_W` (off): missed experts with routing weight below w (weights sum to 3.998) get no fetch / CPU work.
+  Skipped picks per token / decode ms / KL vs Maya (2 chunks, base 0.120): 0.12 → 13.8 / −1 / 0.144; 0.16 → 54.6 / −3.5 /
+  0.177; 0.20 → 119 / −5 / 0.304 (median KL 0.0048 → 0.0082 / 0.0138). Too lossy for the gain; stays off.

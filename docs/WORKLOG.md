@@ -2370,3 +2370,6 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
 - Done: plan counters; CPU tier pinned per physical core; VRAM lending of the prompt arena (hit 0.741 → 0.789, −3.8 ms);
   pre-gating prefetch tried and rejected; fetch kernel shown PCIe-bound. Kernel KB: 3 records, 1 hardware fact, 2 dead ends.
 - Next: cut GPU work per token (plan2 1.3 ms, glue kernels), more VRAM (embedding to host, reserve), then DFly2.
+
+## 2026-11-20 — Hy4: CPU pipe chunks (kept), low-weight miss skipping (rejected) (H-014) (Claude)
+- Next: GPU trims (plan2, glue), embedding to host / reserve, then DFly2; 128k/256k measurements; Maya baseline.
