@@ -34,8 +34,16 @@ pub(crate) fn suffix(ty: GgmlType) -> Result<&'static str> {
         GgmlType::Q8_0 => "q8_0",
         GgmlType::IQ3_XXS => "iq3_xxs",
         GgmlType::IQ4_XS => "iq4_xs",
+        GgmlType::Q3_K => "q3_k",
+        GgmlType::Q4_K => "q4_k",
         t => bail!("no Hy4 kernels for {t:?}"),
     })
+}
+
+/// Expert types served by the generic float kernels (hy_moe_*_f_*; no int8 unit, no prompt-path GEMM, no CPU tier):
+/// other publishers' quants for KL comparisons.
+pub(crate) fn f_path(ty: GgmlType) -> bool {
+    matches!(ty, GgmlType::Q3_K | GgmlType::Q4_K)
 }
 
 pub(crate) struct Layer {
@@ -234,6 +242,8 @@ pub struct Model {
     pub(crate) skip_w: f32,
     /// the prompt path's buffers live in one region (arena, bytes); between prompts its room holds lent expert slots
     /// (HY4_LEND, default on): `lent` while they may be occupied
+    /// Engram table rows: 0 FP8 E4M3, 1 IQ4_NL
+    pub(crate) eg_fmt: i32,
     pub(crate) arena: u64,
     pub(crate) arena_bytes: usize,
     pub(crate) lent: bool,
@@ -294,7 +304,13 @@ impl Model {
         let tab = gg.info("per_layer_token_embd.weight")?.clone();
         ensure!(tab.dims[0] == g.engram.dim, "Engram table rows of {} (want {})", tab.dims[0], g.engram.dim);
         g.engram.rows = tab.dims[1] as u64;
-        let engram = EngramReader::open(&gg.paths[tab.shard], tab.offset as u64, g.engram.dim)?;
+        // rows: FP8 E4M3 (Maya's packer) or IQ4_NL (llama.cpp quants), decoded on the GPU (hy_engram_rows fmt)
+        let (eg_fmt, eg_rb) = match tab.ty {
+            GgmlType::IQ4_NL => (1, tab.row_bytes()),
+            GgmlType::Other(_) => (0, g.engram.dim),
+            t => bail!("Engram table type {t:?}"),
+        };
+        let engram = EngramReader::open(&gg.paths[tab.shard], tab.offset as u64, g.engram.dim, eg_rb)?;
         // the token embedding stays on the host (a row per token)
         let te = gg.info("token_embd.weight")?;
         ensure!(te.ty == GgmlType::Q8_0, "token_embd: {:?}", te.ty);
@@ -526,6 +542,7 @@ impl Model {
             pst: 0,
             skip_w: std::env::var("HY4_SKIP_W").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0),
             arena: 0,
+            eg_fmt,
             arena_bytes: 0,
             lent: false,
             pf: None,
@@ -545,7 +562,12 @@ impl Model {
             m.njobs = m.dev.alloc_zeroed(64)?;
             m.win = m.dev.alloc_zeroed(64)?;
         }
-        let pf_on = std::env::var("HY4_PF").as_deref() != Ok("0");
+        // the prompt-path GEMMs and the CPU tier take the Maya-M expert types only (others: the float token path)
+        let f_experts = m.layers.iter().any(|l| !l.dense && (f_path(l.tg) || f_path(l.td)));
+        if f_experts {
+            eprintln!("hy4: expert types without the fast paths: prompts through the token windows, no CPU tier");
+        }
+        let pf_on = !f_experts && std::env::var("HY4_PF").as_deref() != Ok("0");
         let pf_c: usize = std::env::var("HY4_PF_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(4096);
         let maxblob = m.layers.iter().map(|l| l.blob).max().unwrap_or(0);
         let mut pf_scratch = None;
@@ -576,7 +598,7 @@ impl Model {
                 m.make_w16()?;
             }
         }
-        if m.adapt && std::env::var("HY4_CPU").as_deref() != Ok("0") {
+        if m.adapt && !f_experts && std::env::var("HY4_CPU").as_deref() != Ok("0") {
             let lim = m.g.limit[1];
             ensure!(m.g.limit.iter().skip(m.g.n_dense_lead).take(m.g.n_layer - m.g.n_dense_lead).all(|&v| v == lim), "per-layer SwiGLU clamps differ");
             bespoke_cpu::gguf::set_swiglu_limit(lim);
@@ -830,6 +852,16 @@ impl Model {
     pub(crate) fn mm(&self, m: &Mat, x: u64, ldx: usize, t: usize, y: u64, ldy: usize, alpha: f32) -> Result<()> {
         match m.ty {
             GgmlType::F32 => self.mm_f32(m, x, ldx, t, y, ldy, alpha),
+            GgmlType::BF16 => {
+                ensure!(m.n >= 128 && m.k % 128 == 0 && ldx % 4 == 0, "BF16 GEMV shape {} x {}", m.k, m.n);
+                self.dev.launch(
+                    "hy_gemv_bf16",
+                    ((m.n as u32).div_ceil(8), (t as u32).div_ceil(8), 1),
+                    256,
+                    0,
+                    &[A::P(m.w), A::L(m.k as i64), A::I(m.k as i32), A::I(m.n as i32), A::P(x), A::L(ldx as i64), A::I(t as i32), A::P(y), A::L(ldy as i64), A::F(alpha)],
+                )
+            }
             ty => {
                 let d = &self.dev;
                 ensure!(t <= 8, "a GEMV of {t} rows (8 at most)");
@@ -1142,7 +1174,7 @@ impl Model {
             (cols as u32, t as u32, 1),
             dim.div_ceil(32) as u32 * 32,
             0,
-            &[A::P(s.eg_rows + (m * W * cols * dim) as u64), A::P(s.eg_valid), A::I(cols as i32), A::I(dim as i32), A::P(l.eg_lookup), A::F(eps), A::P(s.eg_r)],
+            &[A::P(s.eg_rows + (m * W * cols * dim) as u64), A::P(s.eg_valid), A::I(cols as i32), A::I(dim as i32), A::P(l.eg_lookup), A::F(eps), A::P(s.eg_r), A::I(self.eg_fmt)],
         )?;
         let kv = l.eg_kv.unwrap();
         self.mm(&kv, s.eg_r, cols * dim, t, s.eg_kvo, (hc + 1) * e, 1.0)?;
@@ -1349,7 +1381,6 @@ impl Model {
                     &[A::P(s.ids), A::I(nq as i32), A::P(l.slot), A::P(l.vram), A::P(self.store.dev + l.host_off as u64), A::L(l.blob as i64), A::P(s.ue), A::P(s.uq), A::P(s.un), A::P(s.addr), A::P(s.nu), A::I(l.n_own as i32), A::P(l.lend)],
                 )?;
             }
-            self.quant(s.lat, lat, t, lat)?;
             let mq = match t {
                 1 => 1,
                 2 => 2,
@@ -1357,21 +1388,42 @@ impl Model {
                 _ => 8,
             };
             let lim = g.limit[il];
-            d.launch(
-                &format!("hy_moe_gu_{}_{mq}", suffix(l.tg)?),
-                ((ff as u32).div_ceil(32), nq as u32, 1),
-                256,
-                0,
-                &[A::P(s.xq), A::P(s.xd), A::P(s.uq), A::P(s.un), A::P(s.addr), A::I(nu as i32), A::L(l.gate_bytes as i64), A::L(l.g_row as i64), A::I(lat as i32), A::I(ff as i32), A::F(lim), A::P(s.hbuf)],
-            )?;
-            self.quant(s.hbuf, ff, nq, ff)?;
-            d.launch(
-                &format!("gq_moe_dn_{}_{mq}", suffix(l.td)?),
-                ((lat as u32).div_ceil(32), nq as u32, 1),
-                256,
-                0,
-                &[A::P(s.xq), A::P(s.xd), A::P(s.uq), A::P(s.un), A::P(s.addr), A::L(l.down_off as i64), A::L(l.d_row as i64), A::I(ff as i32), A::I(lat as i32), A::P(s.yd), A::P(s.rec_u), A::I(2)],
-            )?;
+            if f_path(l.tg) {
+                d.launch(
+                    &format!("hy_moe_gu_f_{}", suffix(l.tg)?),
+                    ((ff as u32).div_ceil(8), nq as u32, 1),
+                    256,
+                    0,
+                    &[A::P(s.lat), A::P(s.uq), A::P(s.un), A::P(s.addr), A::I(nu as i32), A::L(l.gate_bytes as i64), A::L(l.g_row as i64), A::I(lat as i32), A::I(ff as i32), A::F(lim), A::P(s.hbuf)],
+                )?;
+            } else {
+                self.quant(s.lat, lat, t, lat)?;
+                d.launch(
+                    &format!("hy_moe_gu_{}_{mq}", suffix(l.tg)?),
+                    ((ff as u32).div_ceil(32), nq as u32, 1),
+                    256,
+                    0,
+                    &[A::P(s.xq), A::P(s.xd), A::P(s.uq), A::P(s.un), A::P(s.addr), A::I(nu as i32), A::L(l.gate_bytes as i64), A::L(l.g_row as i64), A::I(lat as i32), A::I(ff as i32), A::F(lim), A::P(s.hbuf)],
+                )?;
+            }
+            if f_path(l.td) {
+                d.launch(
+                    &format!("hy_moe_dn_f_{}", suffix(l.td)?),
+                    ((lat as u32).div_ceil(8), nq as u32, 1),
+                    256,
+                    0,
+                    &[A::P(s.hbuf), A::P(s.uq), A::P(s.un), A::P(s.addr), A::L(l.down_off as i64), A::L(l.d_row as i64), A::I(ff as i32), A::I(lat as i32), A::P(s.yd)],
+                )?;
+            } else {
+                self.quant(s.hbuf, ff, nq, ff)?;
+                d.launch(
+                    &format!("gq_moe_dn_{}_{mq}", suffix(l.td)?),
+                    ((lat as u32).div_ceil(32), nq as u32, 1),
+                    256,
+                    0,
+                    &[A::P(s.xq), A::P(s.xd), A::P(s.uq), A::P(s.un), A::P(s.addr), A::L(l.down_off as i64), A::L(l.d_row as i64), A::I(ff as i32), A::I(lat as i32), A::P(s.yd), A::P(s.rec_u), A::I(2)],
+                )?;
+            }
             d.launch("hy_moe_sum", ((lat as u32).div_ceil(256), t as u32, 1), 256, 0, &[A::P(s.yd), A::I(nu as i32), A::I(lat as i32), A::P(s.rw), A::P(s.latout)])?;
             if let Some(c) = &self.cpu {
                 d.launch(

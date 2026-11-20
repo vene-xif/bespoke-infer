@@ -638,7 +638,7 @@ impl Model {
                 (cols as u32, ts as u32, 1),
                 dim.div_ceil(32) as u32 * 32,
                 0,
-                &[A::P(pf.eg_rows + ((m * c + t0) * cols * dim) as u64), A::P(pf.eg_valid + (t0 * 4) as u64), A::I(cols as i32), A::I(dim as i32), A::P(lookup), A::F(eps), A::P(pf.eg_r)],
+                &[A::P(pf.eg_rows + ((m * c + t0) * cols * dim) as u64), A::P(pf.eg_valid + (t0 * 4) as u64), A::I(cols as i32), A::I(dim as i32), A::P(lookup), A::F(eps), A::P(pf.eg_r), A::I(self.eg_fmt)],
             )?;
             self.mm_rows(pf, &kv, pf.eg_r, cols * dim, ts, pf.eg_kvo, (hc + 1) * e, 1.0)?;
             self.dev.launch(

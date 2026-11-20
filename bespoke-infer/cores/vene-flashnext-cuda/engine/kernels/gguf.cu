@@ -10,6 +10,7 @@
 
 // ggml type ids
 #define GT_Q8_0 8
+#define GT_Q3_K 11
 #define GT_Q4_K 12
 #define GT_Q5_K 13
 #define GT_Q6_K 14
@@ -139,6 +140,29 @@ template <bool Q5> __device__ __forceinline__ void deq8_k45(const unsigned char*
     }
 }
 template <> __device__ __forceinline__ void deq8<GT_Q4_K>(const unsigned char* __restrict__ row, int i, float* v) { deq8_k45<false>(row, i, v); }
+// Q3_K (ggml dequantize_row_q3_K): 256 values in 110 bytes — hmask[32], qs[64], scales[12] (16 6-bit scales, -32), d.
+// Value o: half n = o / 128, j = (o % 128) / 32 (2-bit shift 2j, hmask bit 4n + j), sixteenth h = (o % 32) / 16,
+// l = o % 32 (q byte 32n + l, hmask byte l), scale index 8n + 2j + h; q = ((qs >> 2j) & 3) - (hmask bit ? 0 : 4).
+template <> __device__ __forceinline__ void deq8<GT_Q3_K>(const unsigned char* __restrict__ row, int i, float* v)
+{
+    const unsigned char* b = row + (i / 256) * 110;
+    const unsigned char* hm = b;
+    const unsigned char* qs = b + 32;
+    const unsigned char* sc = b + 96;
+    const float d = gh(b + 108);
+    const int o = i % 256, n = o / 128, j = (o % 128) / 32, l0 = o % 32, is = 8 * n + 2 * j + l0 / 16;
+    // 6-bit scale is: low 4 bits from sc[is % 8] (nibble is / 8), high 2 bits from sc[8 + is % 4] (pair is / 4)
+    const int lo = (sc[is % 8] >> (4 * (is / 8))) & 15, hi = (sc[8 + is % 4] >> (2 * (is / 4))) & 3;
+    const float dl = d * (float) ((lo | (hi << 4)) - 32);
+    const unsigned char m = (unsigned char) (1 << (4 * n + j));
+#pragma unroll
+    for (int k = 0; k < 8; ++k)
+    {
+        const int l = l0 + k;
+        const int q = ((qs[32 * n + l] >> (2 * j)) & 3) - ((hm[l] & m) ? 0 : 4);
+        v[k] = dl * (float) q;
+    }
+}
 template <> __device__ __forceinline__ void deq8<GT_Q5_K>(const unsigned char* __restrict__ row, int i, float* v) { deq8_k45<true>(row, i, v); }
 
 template <> __device__ __forceinline__ void deq8<GT_IQ2_S>(const unsigned char* __restrict__ row, int i, float* v)

@@ -686,6 +686,98 @@ HY_GU_KERNELS(iq3_xxs, GT_IQ3_XXS)
 HY_GU_KERNELS(iq4_xs, GT_IQ4_XS)
 HY_GU_KERNELS(q8_0, GT_Q8_0)
 
+// Generic float expert GEMVs for weight types without an int8-dot unit (K-quants with mins / offsets: Q3_K, Q4_K):
+// f32 activations, values from deq8<T>. Correctness path (KL tests of other quants), not tuned. A warp per output row n
+// of unique expert u (grid (ceil(N / 8), n_unique), 256 threads); every pick of the expert in the window shares the
+// decoded weights. Layouts as hy_moe_gu / gq_moe_dn: x [row][K] (row = pick / nr), h / y [pick][N].
+template <int T> __device__ __forceinline__ void hy_moe_gu_f_body(const float* __restrict__ x, const int* __restrict__ uq,
+                                                                 const int* __restrict__ un, const unsigned long long* __restrict__ addr,
+                                                                 int nr, long gate_bytes, long row_bytes, int K, int N, float lim,
+                                                                 float* __restrict__ hbuf)
+{
+    const int u = blockIdx.y, cnt = un[u];
+    const int n = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x & 31;
+    if (cnt == 0 || n >= N) return;
+    const unsigned char* grow = (const unsigned char*) addr[u] + (size_t) n * row_bytes;
+    const unsigned char* urow = grow + gate_bytes;
+    float g[8], up[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) g[j] = up[j] = 0.f;
+    for (int i = lane * 8; i < K; i += 256)
+    {
+        float wg[8], wu[8];
+        deq8<T>(grow, i, wg);
+        deq8<T>(urow, i, wu);
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+        {
+            if (j >= cnt) break;
+            const float* xr = x + (size_t) (uq[u * 8 + j] / nr) * K + i;
+#pragma unroll
+            for (int k = 0; k < 8; ++k)
+            {
+                g[j] = fmaf(wg[k], xr[k], g[j]);
+                up[j] = fmaf(wu[k], xr[k], up[j]);
+            }
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+    {
+        if (j >= cnt) break;
+        float gs = hy_warp_sum(g[j]), us = hy_warp_sum(up[j]);
+        if (lim > 0.f)
+        {
+            gs = fminf(gs, lim);
+            us = fminf(fmaxf(us, -lim), lim);
+        }
+        if (lane == 0) hbuf[(size_t) uq[u * 8 + j] * N + n] = gs / (1.f + expf(-gs)) * us;
+    }
+}
+template <int T> __device__ __forceinline__ void hy_moe_dn_f_body(const float* __restrict__ h, const int* __restrict__ uq,
+                                                                 const int* __restrict__ un, const unsigned long long* __restrict__ addr,
+                                                                 long down_off, long row_bytes, int K, int N, float* __restrict__ yd)
+{
+    const int u = blockIdx.y, cnt = un[u];
+    const int n = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x & 31;
+    if (cnt == 0 || n >= N) return;
+    const unsigned char* row = (const unsigned char*) addr[u] + down_off + (size_t) n * row_bytes;
+    float acc[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) acc[j] = 0.f;
+    for (int i = lane * 8; i < K; i += 256)
+    {
+        float w[8];
+        deq8<T>(row, i, w);
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+        {
+            if (j >= cnt) break;
+            const float* hr = h + (size_t) uq[u * 8 + j] * K + i;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) acc[j] = fmaf(w[k], hr[k], acc[j]);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+    {
+        if (j >= cnt) break;
+        const float v = hy_warp_sum(acc[j]);
+        if (lane == 0) yd[(size_t) uq[u * 8 + j] * N + n] = v;
+    }
+}
+#define HY_F_KERNELS(NAME, T)                                                                                                      \
+    extern "C" __global__ void __launch_bounds__(256) hy_moe_gu_f_##NAME(const float* x, const int* uq, const int* un,           \
+                                                                         const unsigned long long* addr, int nr, long gate_bytes, \
+                                                                         long row_bytes, int K, int N, float lim, float* hbuf)    \
+    { hy_moe_gu_f_body<T>(x, uq, un, addr, nr, gate_bytes, row_bytes, K, N, lim, hbuf); }                                        \
+    extern "C" __global__ void __launch_bounds__(256) hy_moe_dn_f_##NAME(const float* h, const int* uq, const int* un,           \
+                                                                         const unsigned long long* addr, long down_off,           \
+                                                                         long row_bytes, int K, int N, float* yd)                 \
+    { hy_moe_dn_f_body<T>(h, uq, un, addr, down_off, row_bytes, K, N, yd); }
+HY_F_KERNELS(q3_k, GT_Q3_K)
+HY_F_KERNELS(q4_k, GT_Q4_K)
+
 // out[t][n] = sum_k w[t][k] part[t nr + k][n] (rows of n)
 extern "C" __global__ void hy_moe_sum(const float* __restrict__ part, int nr, int n, const float* __restrict__ w, float* __restrict__ out)
 {
@@ -710,11 +802,21 @@ __device__ __forceinline__ float hy_f8e4m3(unsigned char x)
     return (x & 0x80) ? -v : v;
 }
 // a block (dim threads, padded to 32) a (column, token): r = rmsnorm(row) * lookup_norm[col] * valid[t]
+// fmt 0: FP8 E4M3 rows of dim bytes; 1: IQ4_NL rows (dim / 32 blocks of 18 bytes) at the start of each dim-byte slot.
+__device__ __forceinline__ float hy_eg_val(const unsigned char* __restrict__ slot, int i, int fmt)
+{
+    if (fmt == 0) return hy_f8e4m3(slot[i]);
+    const signed char kv[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+    const unsigned char* b = slot + (i / 32) * 18;
+    const int j = i % 32;
+    const int q = j < 16 ? (b[2 + j] & 15) : (b[2 + j - 16] >> 4);
+    return gh(b) * (float) kv[q];
+}
 extern "C" __global__ void hy_engram_rows(const unsigned char* __restrict__ rows, const float* __restrict__ valid, int cols, int dim,
-                                          const float* __restrict__ ln, float eps, float* __restrict__ r)
+                                          const float* __restrict__ ln, float eps, float* __restrict__ r, int fmt)
 {
     const int col = blockIdx.x, t = blockIdx.y, i = threadIdx.x;
-    const float v = i < dim ? hy_f8e4m3(rows[((size_t) t * cols + col) * dim + i]) : 0.0f;
+    const float v = i < dim ? hy_eg_val(rows + ((size_t) t * cols + col) * dim, i, fmt) : 0.0f;
     const float ss = hy_block_sum(v * v);
     const float rr = 1.0f / sqrtf(ss / (float) dim + eps);
     if (i < dim) r[((size_t) t * cols + col) * dim + i] = v * rr * ln[(size_t) col * dim + i] * valid[t];
