@@ -220,3 +220,18 @@
 - **Why:** quality at the numeric noise floor (NLL equal), 38 % more tokens in the same VRAM.
 - **Reopen if:** a long-context (>= 128k) KL case shows k6v6 above 2x the q8 floor.
 - **Commit:** this commit
+
+## L-013 · Deep case past the log-position floor; barrier-free groups
+
+- **Date:** 2026-11-23
+- **Change:** (1) a 13,203-token reference case (`deep`: DESIGN.md + CARRYOVER.md) to exercise the log-scaled q / r
+  of the full-attention layers past 8,192 positions; (2) independent dispatches recorded without barriers between them
+  (projections, K / V convolutions and their state commits, gain / forget gates, attention + page commit; ring
+  commits keep the barrier for batches where ring cells can alias).
+- **Setup:** aux, `forward --chunk 64` vs llama.cpp CPU reference; decode via bench-depth.
+- **Result:** q8: KL mean 0.0048 (blocks of 1,024: 0.0038-0.0061, slightly higher past 8k), NLL 1.9018 vs ref 1.9011,
+  top-1 96.9 %. Rotated k6v6: KL 0.0056, NLL 1.9046 (+0.003 nats, +0.4 % ppl), top-1 96.5 %. Barrier groups:
+  bit-identical outputs, decode 65.4 -> 63.1 ms/token.
+- **Verdict:** ADOPTED
+- **Why:** both formats inside G2; the log-position path matches the reference past its floor.
+- **Commit:** this commit
