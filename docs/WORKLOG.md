@@ -2393,3 +2393,35 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
 - **State left:** VENE `/mnt/chonker/models/Ling-3.2-air/fetch.sh` running under nohup (public curl download, no token);
   GPU idle, no engines running.
 - **Next:** P0.1 verify shards; P0.2 tokenizer; P0.3 reference venv + script.
+
+## 2026-11-23 — Ling-3.2 P0: reference harness validated, Q4_K / Q6_K encoders exact, GGUF writer
+
+- **Done:**
+  - `quantkit/ling32.py`: FP8 checkpoint reader (128 × 128 block dequant in F32, one BF16 rounding), inclusionAI's
+    modeling code loaded as package `ling32_remote` (transformers' remote-code loader breaks on the dots in the
+    directory name), `GroupedMoE` (per-expert weights, recorder hook), layer-streamed `Harness` with an explicit 4-D
+    causal mask (inclusionAI's MLA always runs `eager_attention_forward`; a `None` mask would be non-causal).
+    `models.py` dispatches Sage / Ling by `model_type`; `ref` / `eval` / `validate` unchanged for Sage.
+  - Cross-checked the HF file against inclusionAI's vLLM (`vllm-ling-v3`, `bailing_moe_v3.py`): MLA rope GPT-J
+    interleaved (`is_neox_style=False` = HF `rope_interleave`), SwiGLU clamp `silu(g).clamp(max=L) * up.clamp(±L)`,
+    grouped sigmoid routing with `e_score_correction_bias`, KDA gate `lower_bound * sigmoid(exp(A_log) * (f +
+    dt_bias))` on both prefill (`chunk_kda`) and decode (`fused_recurrent_kda`).
+  - `quantkit/kquants.py`: Q4_K / Q6_K encoders on the GPU ported from ggml's `quantize_row_q{4,6}_K_ref`;
+    `check_c.py` + `oracle/coracle.c` (standalone extract of the C, built `-ffp-contract=off`).
+  - `quantkit/ling32_gguf.py`: Q4_K_M tensor plan (llama.cpp rules, see module doc), streaming GGUF writer,
+    `GGUFCheckpoint` (the GGUF served back to the harness for KL). CLI `gguf` / `eval --gguf`.
+  - Eval set `/mnt/chonker/bespoke-data/quant/ling32/eval/eval-4x4096.{npy,json}` (code / prose / chat / tool × 4,
+    Ling chat template with thinking on).
+- **Measured:**
+  - `python -m quantkit validate layers --model /mnt/chonker/models/Ling-3.2-air --n 1 --length 512 --layers 0,3,5`
+    (venv-ling, under gpu.lock): layers 0 (dense KDA), 3 (MoE KDA), 5 (gated MLA) **bit-identical** to inclusionAI's
+    `BailingMoeV3DecoderLayer`.
+  - `python -m quantkit.check_c --model …`: **0 of 33,408 blocks differ** from the C reference (Gaussian,
+    Student-t, constant, zero, 1e-6-scale tensors; Ling expert gate / down, KDA q_proj, MLA kv_b_proj, lm_head rows).
+- **Learned:** torch computes `scalar / tensor` as `reciprocal(tensor) * scalar` and `tensor / scalar` as a multiply
+  by the reciprocal — both round differently from C's division; use tensor / tensor (`kquants._div`). ggml's
+  `make_qkx2_quants` recomputes `max - min` with the updated min inside its search loop. A `-0.0` min survives
+  `clamp(min=0)` and changes the f16 dmin sign bit.
+- **State left:** download running (VENE `fetch.sh`), shards 1-8 being hashed (`sha_1_8.log`). venv
+  `/mnt/barbara/bespoke/venv-ling` (+ pandas, pyarrow, gguf; huggingface-hub pinned < 1.0).
+- **Next:** hashes; FP8 reference over the eval set; routing profile; write the Q4_K_M GGUF; KL of the GGUF vs FP8.
