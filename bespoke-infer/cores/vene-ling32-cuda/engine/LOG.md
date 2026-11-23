@@ -112,3 +112,27 @@
   16k prompt **2,371 tok/s** (1,865 before), 64k **1,803** (1,447 → 1,489 after the GEMM / conv change alone).
 - **Note:** the 16k prompt's last row is a near-tie (" a" 16.27 vs " losing" 15.88 here; the token path has them the other
   way round, 16.70 vs 16.39): f16 GEMM vs int8 GEMV rounding at depth, not a bug.
+
+## A-010 · Prefill: flash attention v2, f16 dense GEMMs, KDA prefetch, staged Q4_K expert GEMM — prefill parked (owner)
+
+- **Change:** `ling_fa2` (128-query tiles, cp.async double-buffered K / V, causal warp skip): 28 → **77 TFLOPS**
+  (64k, nsys `sim/ling/pf4`). Dense prompt GEMMs: matrix dequantized to f16 per call (`gg_deq_f16_*`) + Flash Next's
+  `gg_hgemm2` (≈ 68 TFLOPS; LING_PF_HG=0: lg_dense). `ling_kda_step2`: next row's inputs prefetched (LING_KDA=1: v1).
+  `lg_gemm2_q4_k`: Q4_K expert GEMM with weight super-blocks staged in shared memory by coalesced cp.async
+  (LING_LG2=0: lg_gemm). `ling_kda_step3` (column-split, grid H × 4) written but **not validated**, opt-in LING_KDA=3.
+  All of these are bit-identical to the previous path (KL row 4, 4,096, KB 1,024: 0.011084 throughout).
+- **Measured prefill** (8k chunks, --max-ctx 262144, one run each): 16k 2,371 · 32k **2,695** · 64k **2,739** · 128k
+  **2,247** · 256k **1,651** tok/s. The 2,000 target holds through 128k; 256k needs ≈ 131 s, takes 159 s.
+- **Remaining for 256k (parked by the owner 2026-11-23, "good enough"):** (1) flash attention 77 → ~95 TFLOPS (exp2 with a
+  prescaled log2e, 128-key tiles, 3 stages; ≈ −12 s at 256k); (2) KDA: validate `ling_kda_step3` or a chunked (WY) kernel
+  (≈ 12 s → ~2 s); (3) expert GEMMs still ≈ 30 TFLOPS: 16k chunks (needs VRAM lent from the expert cache during prompts,
+  Hy4's lending in reverse) or an hg8m-style kernel; Q6_K experts still on lg_gemm (rows not 16-byte aligned);
+  (4) decompression GEMM writes f32 then converts: write f16 directly.
+- **Regressions found:** (a) prompts of ≥ LING_PF_MIN (32) tokens take the prompt path, whose copy pump streams *every*
+  non-resident expert (~52 GB per chunk at any chunk length): a 44-token prompt costs ~3 s (15.9 tok/s). Fix: raise
+  LING_PF_MIN to ~1-2k, or pump only the routed experts for short chunks. (b) Decode lost VRAM to the prompt buffers and
+  the 1.47 GB copy ring (below).
+- **Decode now** (`gen` hash-map prompt, greedy, 160 tokens, short context): max-ctx 8k / chunk 2k: 5,093 resident
+  (24.9 %), hit 0.762, **57.3 tok/s**; max-ctx 262k / chunk 2k: 4,760, hit 0.725, **53.1**; max-ctx 262k / chunk 8k:
+  4,133, hit 0.704, **51.5** (59.2 in A-005 before the prompt path). Decode *at depth* (a long prompt then decode) is not
+  measured yet.

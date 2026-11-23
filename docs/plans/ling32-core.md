@@ -169,6 +169,10 @@ Experts: tokens grouped per expert (≈ 128 tokens per expert per layer at 8k), 
 layer at 24 GB/s → 2.0 s per 8k chunk, hidden behind ~2 s of compute at ~40 TF). Reference designs: Hy4 `prompt.rs`
 and Flash Next `prefill.rs` (prefill ring, staging halves, `gg_moe_gemm*`).
 
+**Standing 2026-11-23 (late; LOG A-006…A-010):** prefill (8k chunks, 262k context) 32k 2,695 · 64k 2,739 · 128k 2,247
+· 256k 1,651 tok/s — **parked by the owner** ("good enough"); remaining items listed in LOG A-010. Decode 51.5-57.3 tok/s
+depending on how much VRAM the prompt path holds (A-010); target 80.
+
 **P3 next, in order:**
 1. ~~CPU tier~~ done (A-005, small win).
 2. **Prompt path** (prefill ≥ 2,000 tok/s), design above: (a) KDA over whole chunks with the step kernel + chunk-wide
