@@ -19,6 +19,8 @@ const LFA_SMEM: usize = (2 * 64 * 200 + 64 * 136) * 2;
 const LFA2_SMEM: usize = 2 * (64 * 200 + 64 * 136) * 2;
 /// gg_hgemm2's: 3 stages of (128 + 256) x 40 halves
 const HG2_SMEM: usize = 3 * (128 + 256) * 40 * 2;
+/// lg_gemm2_q4_k's: sA + sB (2 x 128 x 40 halves each) + raw (2 x 128 x 144 bytes)
+const LG2_SMEM: usize = 2 * 128 * 40 * 2 * 2 + 2 * 128 * 144;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Mat {
@@ -634,6 +636,7 @@ impl Model {
         dev.set_smem("ling_fa", LFA_SMEM as u32)?;
         dev.set_smem("ling_fa2", LFA2_SMEM as u32)?;
         dev.set_smem("gg_hgemm2", HG2_SMEM as u32)?;
+        dev.set_smem("lg_gemm2_q4_k", LG2_SMEM as u32)?;
         dev.sync()?;
         let adapt = if std::env::var("LING_ADAPT").as_deref() != Ok("0") {
             let n_stage: usize = std::env::var("LING_STAGE").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
@@ -802,6 +805,14 @@ impl Model {
         self.dev.launch(&format!("lq_gemv_{}", suffix(m.ty)?), (m.n.div_ceil(256 / l) as u32, 1, 1), 256, 0,
                         &[A::P(m.w), A::L(m.row_bytes as i64), A::I(m.k as i32), A::I(m.n as i32), A::P(self.s.xq), A::P(self.s.xd),
                           A::P(y), A::L(ys as i64), A::I(t as i32)])
+    }
+
+    /// The prompt path's expert GEMM for a weight type (LING_LG2=0: lg_gemm for every type) and its dynamic smem.
+    fn expert_gemm(&self, ty: GgmlType) -> Result<(String, u32)> {
+        if ty == GgmlType::Q4_K && std::env::var("LING_LG2").as_deref() != Ok("0") {
+            return Ok(("lg_gemm2_q4_k".into(), LG2_SMEM as u32));
+        }
+        Ok((format!("lg_gemm_{}", suffix(ty)?), 0))
     }
 
     /// LING_KDA=1: the first step kernel (no prefetch)
@@ -1281,12 +1292,14 @@ impl Model {
                 self.dev.wait_event(None, pf.ev_copied[kk % pf.ring])?;
             }
             if ni > 0 {
-                self.dev.launch(&format!("lg_gemm_{}", suffix(m.tg)?), ((2 * eff).div_ceil(128) as u32, ni as u32, 1), 256, 0,
+                let (kg, smg) = self.expert_gemm(m.tg)?;
+                self.dev.launch(&kg, ((2 * eff).div_ceil(128) as u32, ni as u32, 1), 256, smg,
                                 &[A::P(pf.work + (i0 * 16) as u64), A::P(pf.xh), A::P(pf.gu), A::I((2 * eff) as i32), A::I(h as i32),
                                   A::L(m.g_row as i64), A::P(pf.tok)])?;
                 self.dev.launch("ling_swiglu_items", (96, ni as u32, 1), 256, 0,
                                 &[A::P(pf.work + (i0 * 16) as u64), A::P(pf.gu), A::I(eff as i32), A::F(exp_lim), A::P(pf.hh)])?;
-                self.dev.launch(&format!("lg_gemm_{}", suffix(m.td)?), (h.div_ceil(128) as u32, ni as u32, 1), 256, 0,
+                let (kd, smd) = self.expert_gemm(m.td)?;
+                self.dev.launch(&kd, (h.div_ceil(128) as u32, ni as u32, 1), 256, smd,
                                 &[A::P(pf.work_dn + (i0 * 16) as u64), A::P(pf.hh), A::P(pf.yd), A::I(h as i32), A::I(eff as i32),
                                   A::L(m.d_row as i64), A::P(0)])?;
             }

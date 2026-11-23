@@ -1238,3 +1238,132 @@ extern "C" __global__ void __launch_bounds__(256) ling_kda_step2(const float* __
 #pragma unroll
     for (int i = 0; i < 64; ++i) Sh[(size_t) (half * 64 + i) * LING_D + vv] = s[i];
 }
+
+// lg_gemm2 (Q4_K): lg_gemm with the weight rows' raw bytes staged in shared memory a 256-value super-block (8 k steps)
+// ahead by coalesced cp.async (128 rows x 144 bytes per stage, double-buffered), the 32-value units decoded from shared
+// memory. Q4_K rows are 16-byte aligned (row_bytes = 144 K / 256). Dynamic smem: sA 2 x 128 x 40, sB 2 x 128 x 40 halves,
+// raw 2 x 128 x 144 bytes.
+#define LG2_SMEM (2 * 128 * 40 * 2 * 2 + 2 * 128 * 144)
+template <int BIAS> __device__ void lg_gemm2_q4k_body(const GgWork* __restrict__ work, const half* __restrict__ x, float* __restrict__ y,
+                                                     int N, int K, long row_bytes, const int* __restrict__ gidx)
+{
+    constexpr int BM = 128, BN = 128, BK = 32, LD = BK + 8;
+    extern __shared__ __align__(16) unsigned char lg2_smem[];
+    half (*sA)[BM][LD] = (half (*)[BM][LD]) lg2_smem;
+    half (*sB)[BN][LD] = (half (*)[BN][LD]) (lg2_smem + 2 * BM * LD * 2);
+    unsigned char (*raw)[BN * 144] = (unsigned char (*)[BN * 144]) (lg2_smem + 4 * BM * LD * 2);
+    const GgWork wk = work[blockIdx.y];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int n0 = blockIdx.x * BN;
+    const int wm = (warp >> 2) * 64, wn = (warp & 3) * 32;
+    const bool dec = tid < 128;
+    const int nsb = K / 256;
+    float c[4][4][4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) c[i][j][0] = c[i][j][1] = c[i][j][2] = c[i][j][3] = 0.f;
+    auto load_raw = [&](int st, int sb) {
+        // 128 rows x 9 chunks of 16 bytes
+        for (int ch = tid; ch < BN * 9; ch += 256)
+        {
+            const int r = ch / 9, cc = ch % 9;
+            const bool p = n0 + r < N;
+            const unsigned char* src = (const unsigned char*) wk.w + (size_t) (p ? n0 + r : 0) * row_bytes + (size_t) sb * 144 + cc * 16;
+            cp_async16(&raw[st][r * 144 + cc * 16], src, p);
+        }
+    };
+    auto load_x = [&](int b, int k0) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i)
+        {
+            const int ch = tid + i * 256, r = ch >> 2, cc = (ch & 3) * 8;
+            const bool p = r < wk.rows;
+            const int xr = p ? (gidx ? gidx[wk.row0 + r] : wk.row0 + r) : 0;
+            cp_async16(&sA[b][r][cc], x + (size_t) xr * K + k0 + cc, p);
+        }
+    };
+    auto store_w = [&](int b, int st, int ks) {
+        if (!dec) return;
+        int w8[8];
+        float s0, s1, mm;
+        lq_unit<GT_Q4_K>(&raw[st][tid * 144], ks, w8, s0, s1, mm);   // ks < 8: the unit within the staged super-block
+        half2* dst = (half2*) &sB[b][tid][0];
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+        {
+            const float s = i < 4 ? s0 : s1;
+            dst[2 * i] = __floats2half2_rn(s * (float) (signed char) (w8[i]) - mm, s * (float) (signed char) (w8[i] >> 8) - mm);
+            dst[2 * i + 1] = __floats2half2_rn(s * (float) (signed char) (w8[i] >> 16) - mm, s * (float) (signed char) (w8[i] >> 24) - mm);
+        }
+    };
+    // prologue: raw super-block 0, x step 0
+    load_raw(0, 0);
+    load_x(0, 0);
+    asm volatile("cp.async.commit_group;\n" ::);
+    asm volatile("cp.async.wait_group 0;\n" ::);
+    __syncthreads();
+    store_w(0, 0, 0);
+    int b = 0;
+    const int nk = K / BK;
+    for (int kt = 0; kt < nk; ++kt)
+    {
+        const int sb = kt >> 3, ks = kt & 7;
+        const bool more = kt + 1 < nk;
+        if (more)
+        {
+            load_x(b ^ 1, (kt + 1) * BK);
+            if (ks == 0 && sb + 1 < nsb) load_raw((sb + 1) & 1, sb + 1);
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+        // everything but this step's group: the current x tile is ready; the next super-block's raw bytes were issued
+        // with the group of its super-block's first step and are complete by the time ks wraps (waited below)
+        asm volatile("cp.async.wait_group 1;\n" ::);
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < BK; kk += 16)
+        {
+            uint32_t a[4][4], bb[2][4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+                ldm_x4(a[i][0], a[i][1], a[i][2], a[i][3], &sA[b][wm + i * 16 + (lane & 15)][kk + (lane >> 4) * 8]);
+#pragma unroll
+            for (int j = 0; j < 2; ++j)
+                ldm_x4(bb[j][0], bb[j][1], bb[j][2], bb[j][3], &sB[b][wn + j * 16 + (lane & 7) + ((lane >> 4) << 3)][kk + ((lane >> 3) & 1) * 8]);
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    gg_mma16816(c[i][j], a[i][0], a[i][1], a[i][2], a[i][3], bb[j >> 1][(j & 1) * 2], bb[j >> 1][(j & 1) * 2 + 1]);
+        }
+        if (more)
+        {
+            const int nsb2 = (kt + 1) >> 3, nks = (kt + 1) & 7;
+            if (nks == 0)
+            {
+                // the next super-block's raw bytes must be complete: wait for all groups
+                asm volatile("cp.async.wait_group 0;\n" ::);
+                __syncthreads();
+            }
+            store_w(b ^ 1, nsb2 & 1, nks);
+        }
+        __syncthreads();
+        b ^= 1;
+    }
+    asm volatile("cp.async.wait_group 0;\n" ::);
+    const int gid = lane >> 2, q = lane & 3;
+    float* yw = y + (size_t) wk.row0 * N;
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+        {
+            const int r = wm + i * 16 + gid, cn = n0 + wn + j * 8 + 2 * q;
+            if (cn >= N) continue;
+            if (r < wk.rows) { yw[(size_t) r * N + cn] = c[i][j][0]; yw[(size_t) r * N + cn + 1] = c[i][j][1]; }
+            if (r + 8 < wk.rows) { yw[(size_t) (r + 8) * N + cn] = c[i][j][2]; yw[(size_t) (r + 8) * N + cn + 1] = c[i][j][3]; }
+        }
+}
+extern "C" __global__ void __launch_bounds__(256) lg_gemm2_q4_k(const GgWork* work, const half* x, float* y, int N, int K, long row_bytes,
+                                                                const int* gidx)
+{ lg_gemm2_q4k_body<0>(work, x, y, N, K, row_bytes, gidx); }
