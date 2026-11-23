@@ -27,3 +27,4 @@ records/2026-11-23_inkling2-gemm-prefill_attempt01.md | gfx803 | draft | 64x64 d
 records/2026-11-23_inkling2-mmv5-iq-group_attempt01.md | gfx803 | refine | lane per 32-weight IQ group, unpadded x in LDS: rejected, 0.5x (LDS bank conflicts)
 records/2026-11-23_inkling2-mmv6-iq-group-padded_attempt01.md | gfx803 | refine | lane per 32-weight group, x padded in LDS: expert mat-vecs 1.9-2.2x, decode 63 -> 51 ms/token
 hardware/gfx803/aux1-power.md | gfx803 | aux1 | card B compute-ring hangs under heavy prefill at 100 W: power (shared PCIe cable, low-voltage BIOS curve); 85 W cap
+hardware/gfx803/submit-cost.md | gfx803 | aux1 | userptr imports cost ~14 us/MB per submit; shared dma-buf serializes devices; host-copy hand-off instead; grid barrier only 0.5 us cheaper than a dispatch

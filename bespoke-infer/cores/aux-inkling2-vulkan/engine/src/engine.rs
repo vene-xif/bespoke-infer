@@ -3,7 +3,7 @@
 //! running and, per microbatch slot, the state that persists between its segments (residual blocks, the loop bank,
 //! the prelude output). Card-to-card data goes through host memory imported into both devices.
 
-use crate::gpu::{self, Arena, Gpu, HostMem, Instance, Place, Push, Rec, Slice};
+use crate::gpu::{self, Arena, Gpu, Instance, Place, Push, Rec, Slice};
 use crate::model::{CardWeights, Hp, Model, Tensor};
 use anyhow::{ensure, Result};
 use ash::vk;
@@ -28,6 +28,11 @@ fn rot_mask() -> u32 {
 /// attn_pf disabled (AUX_NO_ATTN_PF) or the oracle emulation (AUX_EMU): attn2 serves every batch
 fn attn_pf_off() -> bool {
     std::env::var("AUX_NO_ATTN_PF").is_ok() || std::env::var("AUX_EMU").is_ok_and(|v| v == "1")
+}
+
+/// Timing studies only: AUX_SKIP=ctrl,conv,mix,attn,moe,proj skips those stages (outputs are wrong)
+fn skip(what: &str) -> bool {
+    std::env::var("AUX_SKIP").is_ok_and(|v| v.split(',').any(|x| x == what))
 }
 
 fn gemm_min() -> usize {
@@ -256,7 +261,6 @@ pub struct Engine {
     pub hp: Hp,
     pub model: Model,
     pub cards: [Card; 2],
-    _xmem: HostMem,
     pub prof: bool,
     pub profile: std::collections::BTreeMap<&'static str, (f64, usize)>,
 }
@@ -266,7 +270,7 @@ fn alloc_f32(a: &mut Arena, g: &Gpu, n: usize) -> Result<Slice> {
 }
 
 impl Card {
-    fn new(inst: &Arc<Instance>, pci: &str, idx: usize, model: &Model, xmem: &HostMem, nres: usize, pool_pages: Option<usize>) -> Result<Card> {
+    fn new(inst: &Arc<Instance>, pci: &str, idx: usize, model: &Model, nres: usize, pool_pages: Option<usize>) -> Result<Card> {
         let g = Gpu::open(inst, pci, idx)?;
         let kvf = KvFmt::from_env();
         // VRAM the driver and others hold before us. A process that just exited (a restart) still shows for a few
@@ -376,26 +380,22 @@ impl Card {
         };
         let vb = n * D * 4;
         let mut mb = vec![];
-        for m in 0..NMB {
+        for _ in 0..NMB {
             let tick = bar.alloc(&g, TICK_WORDS * 4)?;
             let emb = if idx == 0 { bar.alloc(&g, vb)? } else { bar.alloc(&g, 256)? };
             let b = [s.alloc(&g, vb)?, s.alloc(&g, vb)?, s.alloc(&g, vb)?, s.alloc(&g, vb)?];
             let bank_b12 = s.alloc(&g, vb)?;
             let bank_out = s.alloc(&g, vb)?;
             let pre_out = s.alloc(&g, vb)?;
-            // exchange: per microbatch slot, 3 vectors A->B then 2 vectors B->A
-            let xsl = |off: usize, bytes: usize| -> Slice { Slice { addr: 0, ptr: unsafe { xmem.ptr.add(off) }, bytes, buf: vk::Buffer::null(), off } };
-            let base = m * 5 * vb;
+            // exchange: per microbatch slot, 3 vectors A->B then 2 vectors B->A, in this card's own CPU-cached system
+            // memory; the host copies the rows in use to the other card's copy between segments (run_many). Memory
+            // shared by both devices costs either way: imported host memory is revalidated by the kernel on every
+            // submission (~14 us per MB), and a dma-buf shared across the devices serializes their work (LOG L-017).
+            let xs = rb.alloc(&g, 5 * vb)?;
+            let xsl = |off: usize, bytes: usize| -> Slice { xs.sub(off, bytes) };
+            let base = 0;
             let logits = if idx == 0 { rb.alloc(&g, NOUT * hp.vocab * 4)? } else { rb.alloc(&g, 256)? };
             mb.push(MbBufs { tick, logits, emb, b, bank_b12, bank_out, pre_out, xa2b: xsl(base, 3 * vb), xb2a: xsl(base + 3 * vb, 2 * vb) });
-        }
-        // import the exchange area into this device and fix up the slices
-        let imp = g.import_host(xmem.ptr, xmem.bytes)?;
-        for m in mb.iter_mut() {
-            for sl in [&mut m.xa2b, &mut m.xb2a] {
-                sl.addr = imp.addr + sl.off as u64;
-                sl.buf = imp.buf;
-            }
         }
         let rings = s.alloc(&g, nres * 20 * kvf.pair_bytes(RING))?;
         let conv = s.alloc(&g, 24 * nres * 3 * CONV_C * 4)?;
@@ -696,6 +696,9 @@ impl K<'_> {
     /// each output (the following input norm).
     #[allow(clippy::too_many_arguments)]
     pub fn mix(&self, rec: &mut Rec, states: &[u64], q: u64, nq: usize, dst: u64, ostride: usize, norm: Option<([u64; 3], f32)>) -> Result<()> {
+        if skip("mix") {
+            return Ok(());
+        }
         ensure!(states.len() <= 6 && nq <= 4 && (norm.is_none() || nq <= 3));
         let st: Vec<u64> = (0..6).map(|i| states.get(i).copied().unwrap_or(states[0])).collect();
         let slices = D.div_ceil(256) as u32;
@@ -721,7 +724,7 @@ impl K<'_> {
 }
 
 /// Wait for both cards before the buffers and the imported host memory go away: an error can return while work is
-/// still in flight (seen as GPU VM faults on reads of freed exchange memory when a run failed a batch check).
+/// still in flight (seen as GPU VM faults on reads of freed memory when a run failed a batch check).
 impl Drop for Engine {
     fn drop(&mut self) {
         for c in &self.cards {
@@ -737,11 +740,10 @@ impl Engine {
         let model = Model::open(path)?;
         let hp = model.hp.clone();
         let inst = Instance::new()?;
-        let xmem = HostMem::new(NMB * 5 * NMAX * D * 4)?;
-        let a = Card::new(&inst, pci[0], 0, &model, &xmem, nres, pool_pages)?;
-        let b = Card::new(&inst, pci[1], 1, &model, &xmem, nres, pool_pages)?;
+        let a = Card::new(&inst, pci[0], 0, &model, nres, pool_pages)?;
+        let b = Card::new(&inst, pci[1], 1, &model, nres, pool_pages)?;
         let prof = std::env::var("AUX_PROF").is_ok_and(|v| v == "1");
-        Ok(Engine { host_arena: [Arena::new(Place::Host, 0), Arena::new(Place::Host, 0)], emu: std::env::var("AUX_EMU").is_ok_and(|v| v == "1"), dbg: Default::default(), hp, model, cards: [a, b], _xmem: xmem, prof, profile: Default::default() })
+        Ok(Engine { host_arena: [Arena::new(Place::Host, 0), Arena::new(Place::Host, 0)], emu: std::env::var("AUX_EMU").is_ok_and(|v| v == "1"), dbg: Default::default(), hp, model, cards: [a, b], prof, profile: Default::default() })
     }
 
     pub fn page_bytes(&self) -> usize {
@@ -862,6 +864,9 @@ impl Engine {
 
     /// Record one slot visit.
     fn visit(&self, k: &K, rec: &mut Rec, m: usize, v: &Visit) -> Result<()> {
+        if skip("layer") {
+            return Ok(());
+        }
         let c = k.c;
         let hp = &self.hp;
         let b = &c.bufs;
@@ -914,6 +919,7 @@ impl Engine {
             if full { [b.nrm[0].addr, b.nrm[1].addr, b.nrm[2].addr] } else { [b.nrm[0].addr; 3] }
         };
 
+        if !skip("proj") {
         // projections (independent: one barrier after all)
         rec.group_begin();
         k.mmv_l(rec, lw.get("attn_q.weight"), nrm[0], b.q.addr, false, "q")?;
@@ -927,6 +933,7 @@ impl Engine {
             k.mmv_l(rec, lw.get("attn_v_conv_proj.weight"), nrm[2], b.vdyn.addr, false, "vdyn")?;
         }
         rec.group_end(g);
+        }
         // short convolutions on K and V (dynamic taps on full-attention layers): outputs, then state commits
         let cnorm = if full { 1.0 / 3.0 } else { 1.0 / 5f32.sqrt() };
         for mode in 0..2u32 {
@@ -936,6 +943,7 @@ impl Engine {
             rec.group_end(g);
         }
 
+        if !skip("attn") {
         // clip / norm, relative bias table, batch KV, attention
         let p = g.pipe("qkvr", &[])?;
         let push = Push::new()
@@ -1025,6 +1033,7 @@ impl Engine {
         let push = Push::new().p(b.part.addr).p(b.att.addr).p(k.tick).p(b.gte.addr).u(window).u(which).u(rot_mask());
         rec.dispatch(g, &p, &push, (k.n as u32, 24, 1));
 
+        }
         // output projection (the gate is applied in attn_merge); post-attention convolution into the residual: the
         // first layer of a block starts a new stream (its input joins the blocks), the others add to it
         k.mmv_l(rec, lw.get("attn_output.weight"), b.att.addr, b.opre.addr, false, "o")?;
@@ -1045,6 +1054,7 @@ impl Engine {
         } else {
             k.mix(rec, &fstates, lw.get("ffn_res_query.weight").addr, 1, b.xn.addr, NMAX * D, Some(([fnw; 3], hp.eps)))?;
         }
+        if !skip("moe") {
         k.mmv_l(rec, lw.get("ffn_gate_inp.weight"), b.xn.addr, b.rlog.addr, false, "router")?;
         let p = g.pipe("router", &[])?;
         let push = Push::new()
@@ -1073,6 +1083,7 @@ impl Engine {
         } else {
             k.mmv_moe(rec, lw.get("ffn_down_exps.weight"), lw.opt("ffn_down_exps.scale"), b.act.addr, 1, b.dn.addr)?;
         }
+        }
         // combine the routed outputs inside the post-FFN convolution, which adds into the residual
         let ci = ConvIn { acc: true, comb: Some((b.dn.addr, b.rw.addr, hp.top_k as u32)) };
         self.conv(k, rec, v, b.dn.addr, b.x.addr, lw.get("ffn_post_conv.weight").addr, 0, D, 2048 + D, 1.0 / 5f32.sqrt(), ci)?;
@@ -1082,6 +1093,9 @@ impl Engine {
     /// Loop control gate `j` (0 q, 1 k, 2 v, 3 ffn) on `cur` with message `msg`: in place, or with `norm` = (out, gain)
     /// RMS-normed into `out` (cur unchanged).
     fn control(&self, k: &K, rec: &mut Rec, lw: &crate::model::Layer, j: usize, cur: u64, msg: u64, norm: Option<(u64, u64)>) -> Result<()> {
+        if skip("ctrl") {
+            return Ok(());
+        }
         let b = &k.c.bufs;
         let g = &k.c.g;
         let name = ["q", "k", "v", "ffn"][j];
@@ -1108,6 +1122,9 @@ impl Engine {
 
     #[allow(clippy::too_many_arguments)]
     fn conv_mode(&self, k: &K, rec: &mut Rec, v: &Visit, x: u64, y: u64, w: u64, dyn_: u64, ch: usize, coff: usize, norm: f32, only: u32, ci: ConvIn) -> Result<()> {
+        if skip("conv") {
+            return Ok(());
+        }
         let c = k.c;
         let g = &c.g;
         let p = g.pipe("conv", &[])?;
@@ -1343,6 +1360,11 @@ impl Engine {
         let mut next = vec![1usize; nm];
         let mut running: [Option<usize>; 2] = [None, None];
         let mut rr = 0usize;
+        // AUX_SEGT=1: host timeline of the segments (record lookup, submit, completion)
+        let segt = std::env::var("AUX_SEGT").is_ok();
+        let mut seglog: Vec<String> = vec![];
+        let mut tsub = [std::time::Instant::now(); 2];
+        let t_run = std::time::Instant::now();
         loop {
             // start work on idle cards: the microbatch whose next segment belongs to the card and is not running
             for ci in 0..2 {
@@ -1361,9 +1383,15 @@ impl Engine {
                         continue;
                     }
                     let (n, nout) = (batches[m].rows.len(), batches[m].outs.len());
+                    let tq = std::time::Instant::now();
                     let cb = self.segment_cb(seg, m, n, nout)?;
                     let c = &self.cards[ci];
+                    let tr = tq.elapsed();
                     gpu::submit(&c.g, c.g.cq, cb, c.fences[m])?;
+                    if segt {
+                        seglog.push(format!("seg {seg} card {ci} mb {m}: get_cb {:.0} us, submit {:.0} us", tr.as_secs_f64() * 1e6, (tq.elapsed() - tr).as_secs_f64() * 1e6));
+                        tsub[ci] = std::time::Instant::now();
+                    }
                     running[ci] = Some(m);
                     rr = m + 1;
                     break;
@@ -1379,6 +1407,9 @@ impl Engine {
                     if let Some(m) = running[ci] {
                         let c = &self.cards[ci];
                         if gpu::fence_done(&c.g, c.fences[m])? {
+                            if segt {
+                                seglog.push(format!("  card {ci} done after {:.0} us", tsub[ci].elapsed().as_secs_f64() * 1e6));
+                            }
                             if self.prof {
                                 let mut p = std::mem::take(&mut self.profile);
                                 c.recs[m].borrow().profile(&c.g, &mut p)?;
@@ -1386,6 +1417,9 @@ impl Engine {
                             }
                             running[ci] = None;
                             next[m] += 1;
+                            if next[m] <= 7 {
+                                self.handoff(ci, m, batches[m].rows.len());
+                            }
                             break 'w;
                         }
                     }
@@ -1396,8 +1430,18 @@ impl Engine {
                 std::hint::spin_loop();
             }
         }
+        if segt {
+            for l in &seglog {
+                eprintln!("{l}");
+            }
+            eprintln!("run_many total {:.0} us", t_run.elapsed().as_secs_f64() * 1e6);
+        }
+        let t_save = std::time::Instant::now();
         for c in &self.cards {
             c.tune.borrow_mut().save();
+        }
+        if segt {
+            eprintln!("tune save {:.0} us", t_save.elapsed().as_secs_f64() * 1e6);
         }
         let vocab = self.hp.vocab;
         let used = self.hp.vocab_used;
@@ -1407,6 +1451,18 @@ impl Engine {
                 (0..batches[m].outs.len()).map(|i| lg.read::<f32>(i * vocab, used)).collect()
             })
             .collect())
+    }
+
+    /// Copy microbatch `m`'s exchange rows (the `rows` in use of each vector) from card `ci`'s copy to the other card's.
+    fn handoff(&self, ci: usize, m: usize, rows: usize) {
+        let vb = NMAX * D * 4;
+        let n = rows * D * 4;
+        let (src, dst) = (&self.cards[ci].mb[m], &self.cards[1 - ci].mb[m]);
+        for (s, d, nv) in [(&src.xa2b, &dst.xa2b, 3), (&src.xb2a, &dst.xb2a, 2)] {
+            for j in 0..nv {
+                unsafe { std::ptr::copy_nonoverlapping(s.ptr.add(j * vb), d.ptr.add(j * vb), n) };
+            }
+        }
     }
 
     /// Bytes of one resident slot's sequence state (ring set + conv states) per card.

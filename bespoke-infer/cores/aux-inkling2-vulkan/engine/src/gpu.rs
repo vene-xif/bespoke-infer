@@ -136,6 +136,7 @@ pub struct Gpu {
     pub tpool: vk::CommandPool,
     mem_props: vk::PhysicalDeviceMemoryProperties,
     ext_host: ash::ext::external_memory_host::Device,
+    ext_fd: ash::khr::external_memory_fd::Device,
     pipes: std::cell::RefCell<HashMap<(&'static str, Vec<u32>), Arc<Pipe>>>,
     pub ts_period: f64,
     /// the device can run wave64 (GCN); otherwise its native subgroup size is used
@@ -171,7 +172,10 @@ impl Gpu {
             .timeline_semaphore(true);
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default().subgroup_size_control(true).compute_full_subgroups(true);
         let core = vk::PhysicalDeviceFeatures::default().shader_int16(true).shader_int64(true);
-        let exts = [c"VK_EXT_external_memory_host".as_ptr()];
+        // external_memory_host: kept for host imports; external_memory_fd + dma_buf: the inter-card exchange area is
+        // GTT memory exported by card A and imported by card B (a regular BO: imported host memory is revalidated by
+        // the kernel on every submission, ~14 us per MB)
+        let exts = [c"VK_EXT_external_memory_host".as_ptr(), c"VK_KHR_external_memory_fd".as_ptr(), c"VK_EXT_external_memory_dma_buf".as_ptr()];
         let info = vk::DeviceCreateInfo::default()
             .enabled_extension_names(&exts)
             .queue_create_infos(&qinfo)
@@ -192,6 +196,7 @@ impl Gpu {
         let tpool = mk_pool()?;
         let mem_props = unsafe { ii.get_physical_device_memory_properties(pdev) };
         let ext_host = ash::ext::external_memory_host::Device::new(ii, &device);
+        let ext_fd = ash::khr::external_memory_fd::Device::new(ii, &device);
         let ts_period = unsafe { ii.get_physical_device_properties(pdev) }.limits.timestamp_period as f64;
         let mut sgp = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
         let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut sgp);
@@ -211,6 +216,7 @@ impl Gpu {
             tpool,
             mem_props,
             ext_host,
+            ext_fd,
             pipes: Default::default(),
             ts_period,
             wave64,
@@ -245,6 +251,66 @@ impl Gpu {
             | vk::BufferUsageFlags::TRANSFER_SRC
             | vk::BufferUsageFlags::TRANSFER_DST
             | vk::BufferUsageFlags::INDIRECT_BUFFER
+    }
+
+    /// Host-visible system memory (GTT) exported as a dma-buf: (mapped slice, fd for import_dmabuf on another device).
+    pub fn export_dmabuf(&self, bytes: usize) -> Result<(Slice, i32)> {
+        let d = &self.device;
+        let ht = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
+        let mut ext = vk::ExternalMemoryBufferCreateInfo::default().handle_types(ht);
+        let buf = unsafe { d.create_buffer(&vk::BufferCreateInfo::default().size(bytes as u64).usage(Self::buffer_usage()).push_next(&mut ext), None)? };
+        let req = unsafe { d.get_buffer_memory_requirements(buf) };
+        let mp = &self.mem_props;
+        let want = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let mt = (0..mp.memory_type_count)
+            .find(|&i| {
+                let f = mp.memory_types[i as usize].property_flags;
+                req.memory_type_bits & (1 << i) != 0 && f.contains(want) && !f.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            })
+            .ok_or_else(|| anyhow!("{}: no host-visible system memory type for the dma-buf", self.name))?;
+        let mut exp = vk::ExportMemoryAllocateInfo::default().handle_types(ht);
+        let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let mem = unsafe {
+            d.allocate_memory(
+                &vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mt).push_next(&mut exp).push_next(&mut flags),
+                None,
+            )
+        }
+        .map_err(|e| anyhow!("{}: exportable allocation of {} MiB: {e}", self.name, bytes >> 20))?;
+        unsafe { d.bind_buffer_memory(buf, mem, 0)? };
+        let ptr = unsafe { d.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())? } as *mut u8;
+        let fd = unsafe { self.ext_fd.get_memory_fd(&vk::MemoryGetFdInfoKHR::default().memory(mem).handle_type(ht))? };
+        let addr = unsafe { d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf)) };
+        Ok((Slice { addr, ptr, bytes, buf, off: 0 }, fd))
+    }
+
+    /// Import a dma-buf exported by another device (export_dmabuf); `ptr` is the exporter's host mapping.
+    pub fn import_dmabuf(&self, fd: i32, bytes: usize, ptr: *mut u8) -> Result<Slice> {
+        let d = &self.device;
+        let ht = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
+        let mut ext = vk::ExternalMemoryBufferCreateInfo::default().handle_types(ht);
+        let buf = unsafe { d.create_buffer(&vk::BufferCreateInfo::default().size(bytes as u64).usage(Self::buffer_usage()).push_next(&mut ext), None)? };
+        let req = unsafe { d.get_buffer_memory_requirements(buf) };
+        let mut fp = vk::MemoryFdPropertiesKHR::default();
+        unsafe { self.ext_fd.get_memory_fd_properties(ht, fd, &mut fp)? };
+        let bits = fp.memory_type_bits & req.memory_type_bits;
+        let mp = &self.mem_props;
+        let mt = (0..mp.memory_type_count)
+            .find(|&i| bits & (1 << i) != 0 && mp.memory_types[i as usize].property_flags.contains(vk::MemoryPropertyFlags::HOST_COHERENT))
+            .or_else(|| (0..mp.memory_type_count).find(|&i| bits & (1 << i) != 0))
+            .ok_or_else(|| anyhow!("{}: no memory type for the imported dma-buf", self.name))?;
+        let mut imp = vk::ImportMemoryFdInfoKHR::default().handle_type(ht).fd(fd);
+        let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let mem = unsafe {
+            d.allocate_memory(
+                &vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mt).push_next(&mut imp).push_next(&mut flags),
+                None,
+            )
+        }
+        .map_err(|e| anyhow!("{}: importing the dma-buf ({} MiB): {e}", self.name, bytes >> 20))?;
+        unsafe { d.bind_buffer_memory(buf, mem, 0)? };
+        let addr = unsafe { d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf)) };
+        Ok(Slice { addr, ptr, bytes, buf, off: 0 })
     }
 
     /// Import `bytes` of host memory at `ptr` (page aligned) as a buffer of this device.

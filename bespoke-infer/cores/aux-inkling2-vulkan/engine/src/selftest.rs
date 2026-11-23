@@ -260,3 +260,41 @@ pub fn bench(model: &Model, device: &str) -> Result<()> {
     }
     Ok(())
 }
+
+/// Grid barrier check (gridtest.comp): every element must equal `phases`; also the time per phase (barrier cost).
+pub fn gridtest(device: &str, nwg: u32, phases: u32, n: usize) -> Result<()> {
+    let inst = Instance::new()?;
+    let g = Gpu::open(&inst, device, 0)?;
+    let mut host = Arena::new(Place::Device, 0);
+    let a = host.alloc(&g, n * 4)?;
+    let b = host.alloc(&g, n * 4)?;
+    let bar = host.alloc(&g, 64)?;
+    a.write(0, &vec![0f32; n]);
+    b.write(0, &vec![0f32; n]);
+    bar.write(0, &[0u32; 16]);
+    let p = g.pipe("gridtest", &[])?;
+    // GRID_DISPATCH=1: one dispatch per phase with a barrier between (the engine's current pattern)
+    let per = std::env::var("GRID_DISPATCH").is_ok();
+    let mut rec = Rec::new(&g, false)?;
+    rec.begin(&g, false)?;
+    if per {
+        for k in 0..phases {
+            let push = Push::new().p(a.addr).p(b.addr).p(bar.addr).u(n as u32).u(1).u(nwg).u(k);
+            rec.dispatch(&g, &p, &push, (nwg, 1, 1));
+        }
+    } else {
+        let push = Push::new().p(a.addr).p(b.addr).p(bar.addr).u(n as u32).u(phases).u(nwg).u(0);
+        rec.dispatch(&g, &p, &push, (nwg, 1, 1));
+    }
+    rec.end(&g)?;
+    let f = g.fence()?;
+    let t0 = std::time::Instant::now();
+    gpu::submit(&g, g.cq, rec.cb, f)?;
+    gpu::wait(&g, f, 0)?;
+    let dt = t0.elapsed().as_secs_f64();
+    let out: Vec<f32> = if phases % 2 == 0 { a.read(0, n) } else { b.read(0, n) };
+    let bad = out.iter().filter(|&&v| v != phases as f32).count();
+    eprintln!("gridtest on {}: {nwg} workgroups, {phases} phases in {:.1} ms ({:.2} us per phase), mismatches {bad} / {n}", g.name, dt * 1e3, dt * 1e6 / phases as f64);
+    ensure!(bad == 0, "grid barrier failed");
+    Ok(())
+}

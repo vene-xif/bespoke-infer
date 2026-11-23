@@ -82,6 +82,17 @@ enum Cmd {
         #[arg(long, default_value = "06:00.0")]
         device: String,
     },
+    /// Grid-barrier test for persistent kernels: `nwg` workgroups, `phases` dependent phases.
+    GridTest {
+        #[arg(long, default_value = "06:00.0")]
+        device: String,
+        #[arg(long, default_value_t = 36)]
+        nwg: u32,
+        #[arg(long, default_value_t = 1000)]
+        phases: u32,
+        #[arg(long, default_value_t = 1048576)]
+        n: usize,
+    },
     /// Kernel self-tests against CPU references on one device.
     Selftest {
         #[arg(long, default_value = "06:00.0")]
@@ -307,6 +318,9 @@ fn main() -> Result<()> {
         Cmd::BenchMmv { device } => {
             let m = bespoke_aux_inkling2::model::Model::open(&cli.model)?;
             bespoke_aux_inkling2::selftest::bench(&m, &device)?;
+        }
+        Cmd::GridTest { device, nwg, phases, n } => {
+            bespoke_aux_inkling2::selftest::gridtest(&device, nwg, phases, n)?;
         }
         Cmd::Selftest { device, filter } => {
             let m = bespoke_aux_inkling2::model::Model::open(&cli.model)?;

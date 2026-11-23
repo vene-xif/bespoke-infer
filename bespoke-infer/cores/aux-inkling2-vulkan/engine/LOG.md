@@ -289,3 +289,23 @@
   kernel-kb hardware/gfx803/aux1-power.md. The full barrier is kept (the stage-exact variant was a suspect, cleared).
 - **Verdict:** card B capped at 85 W (udev rule on aux); revisit after the PSU swap.
 - **Commit:** this commit
+
+## L-017 · Submission cost: imported host memory; megakernel not worth it
+
+- **Date:** 2026-11-23
+- **Finding 1 (megakernel):** gridtest (persistent kernel, sense-reversing grid barrier with device-scope atomics):
+  1.83 us per phase vs 2.28 us for the same phases as separate dispatches with barriers. A megakernel would save
+  ~0.5 us per dependent stage (~1 ms per token): not built. The small kernels' cost is their own latency (dependent
+  memory round trips), not launch overhead. Also: ACO's device-scope acquire does not invalidate the gfx8 vector L1;
+  cross-phase reads need coherent (glc) loads (stale reads seen with a 2,304-float array).
+- **Finding 2:** with every layer skipped, a token still took 13.4 ms (GPU 3.5 ms): vkQueueSubmit took 1.3 ms each
+  (7 per token). Cause: the 94 MiB of host memory imported into both devices (exchange area, userptr) is revalidated by
+  the kernel on every submission (~14 us per MB; a 6 MiB area: 0.1 ms). A dma-buf exported by A and imported by B
+  made submits cheap (16 us) but serialized the cards' work (8 seqs 146 -> 180 ms/step), even with one buffer per
+  microbatch.
+- **Change:** each card keeps its own exchange copy in CPU-cached system memory; run_many copies the rows in use to the
+  other card when a segment completes (decode: < 200 KB; a 1024-row prefill chunk: ~47 MB, ~1 % of its time).
+- **Result:** decode 1 seq 51.0 -> 42.8 ms/token (85 W card B); 8 seqs 145.9 -> 137.4 ms/step; prefill unchanged;
+  KL / G3 / G4 unchanged.
+- **Verdict:** ADOPTED
+- **Commit:** this commit
