@@ -22,6 +22,8 @@ ap.add_argument("--model", default="/mnt/chonker/models/Ling-3.2-air")
 ap.add_argument("--ids", default="/mnt/chonker/bespoke-data/quant/ling32/eval/eval-4x4096.npy")
 ap.add_argument("--work", default="/mnt/chonker/bespoke-data/quant/ling32/engine")
 ap.add_argument("--cached", action="store_true", help="reuse harness logits from an earlier run")
+ap.add_argument("--step", type=int, default=0, help="engine: feed one token per forward after this many prompt tokens (0: off)")
+ap.add_argument("--tag", default="", help="label in the output")
 a = ap.parse_args()
 os.makedirs(a.work, exist_ok=True)
 ids_all = np.load(a.ids).astype(np.int64)
@@ -47,7 +49,10 @@ for r in [int(x) for x in a.rows.split(",")]:
     open(idf, "w").write(" ".join(map(str, ids.tolist())))
     out = f"{a.work}/engine-r{r}-l{a.len}.f32"
     t0 = time.time()
-    p = subprocess.run([a.bin, "logits", "--gguf", a.gguf, "--ids", idf, "--out", out, "--max-ctx", str(max(a.len, 1024))],
+    cmd = [a.bin, "logits", "--gguf", a.gguf, "--ids", idf, "--out", out, "--max-ctx", str(max(a.len, 1024))]
+    if a.step:
+        cmd += ["--step", "--prompt", str(a.step)]
+    p = subprocess.run(cmd,
                        capture_output=True, text=True)
     sys.stderr.write(p.stderr[-2000:])
     if p.returncode:
@@ -57,6 +62,7 @@ for r in [int(x) for x in a.rows.split(",")]:
     kl = (ref.exp() * (ref - le)).sum(-1)
     top1 = (ref.argmax(-1) == le.argmax(-1)).float()
     bands = [round(float(kl[i:i + 128].mean()), 5) for i in range(0, a.len, 128)]
-    print(json.dumps({"row": r, "class": man[r], "len": a.len, "kl": float(kl.mean()), "kl_median": float(kl.median()),
+    worst = torch.topk(kl, 5)
+    print(json.dumps({"tag": a.tag, "worst_pos_kl": [(int(i), round(float(v), 3)) for v, i in zip(worst.values, worst.indices)], "row": r, "class": man[r], "len": a.len, "kl": float(kl.mean()), "kl_median": float(kl.median()),
                       "kl_max": float(kl.max()), "top1": float(top1.mean()), "kl_bands128": bands,
                       "engine_seconds": round(time.time() - t0, 1)}))
