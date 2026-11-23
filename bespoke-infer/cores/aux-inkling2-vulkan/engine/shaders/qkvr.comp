@@ -8,6 +8,7 @@ layout(push_constant, scalar) uniform P {
     uint full;          // 1 on full-attention layers (log position scale)
     float thr, rthr, eps, alpha, floor_;
     uint emu;           // 1: emulate llama.cpp CPU flash attention (Q rounded through q8_0) for oracle calibration
+    uint rot;           // 1: Hadamard-rotate q, k, v heads (low-bit KV; attn_merge rotates the output back)
 } p;
 // head h (wave-wide), nd dims at a, optional per-dim scale; returns nothing, writes in place
 void clip_head(uint64_t a, uint nd, uint64_t sc, bool usesc, float thr, float mul) {
@@ -25,6 +26,22 @@ void clip_head(uint64_t a, uint nd, uint64_t sc, bool usesc, float thr, float mu
     float f = clamp(thr / nrm, 0.0, 1.0);
     for (uint j = 0u; j < 2u; ++j) { uint i = t + 64u * j; if (i < nd) F32(a).v[i] = vals[j] * f * mul; }
 }
+// normalized Walsh-Hadamard transform of a 128-dim head held as (x0 = dim t, x1 = dim t + 64) by 64 lanes
+void fwht(uint64_t a) {
+    uint t = gl_LocalInvocationID.x;
+    float x0 = F32(a).v[t], x1 = F32(a).v[t + 64u];
+    float s0 = x0 + x1, s1 = x0 - x1;
+    x0 = s0; x1 = s1;
+    for (uint st = 32u; st > 0u; st >>= 1) {
+        float o0 = subgroupShuffleXor(x0, st), o1 = subgroupShuffleXor(x1, st);
+        bool hi = (t & st) != 0u;
+        x0 = hi ? o0 - x0 : x0 + o0;
+        x1 = hi ? o1 - x1 : x1 + o1;
+    }
+    const float nrm = 0.08838834764831845;   // 1 / sqrt(128)
+    F32(a).v[t] = x0 * nrm; F32(a).v[t + 64u] = x1 * nrm;
+}
+
 void main() {
     uint row = gl_WorkGroupID.x;
     if (row >= tick_n(p.tick)) return;
@@ -38,6 +55,7 @@ void main() {
     if (head < 24u) {
         uint64_t qa = p.q + uint64_t(row * 3072u + head * 128u) * 4u;
         clip_head(qa, 128u, p.qclip + head * 128u * 4u, true, p.thr, tau);
+        if ((p.rot & 1u) != 0u) { barrier(); fwht(qa); }
         if (p.emu != 0u) {
             barrier();
             // q8_0 round trip per 32 dims (d = amax/127 stored as f16)
@@ -52,12 +70,14 @@ void main() {
         }
     } else if (head < 32u) {
         clip_head(p.k + uint64_t(row * 1024u + (head - 24u) * 128u) * 4u, 128u, p.qclip, false, p.thr, 1.0);
+        if ((p.rot & 2u) != 0u) { barrier(); fwht(p.k + uint64_t(row * 1024u + (head - 24u) * 128u) * 4u); }
     } else if (head < 40u) {
         uint64_t a = p.v + uint64_t(row * 1024u + (head - 32u) * 128u) * 4u;
         float x0 = F32(a).v[t], x1 = F32(a).v[t + 64u];
         float ss = wg_sum(x0 * x0 + x1 * x1);
         float s = 1.0 / sqrt(ss / 128.0 + p.eps);
         F32(a).v[t] = x0 * s; F32(a).v[t + 64u] = x1 * s;
+        if ((p.rot & 4u) != 0u) { barrier(); fwht(a); }
     } else {
         uint h = head - 40u;
         clip_head(p.r + uint64_t(row * 384u + h * 16u) * 4u, 16u, p.rclip + h * 16u * 4u, true, p.rthr, tau);

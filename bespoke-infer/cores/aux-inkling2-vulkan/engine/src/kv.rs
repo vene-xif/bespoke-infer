@@ -2,7 +2,7 @@
 //! on A and B), sequence states with their page lists, resident slots (ring set + conv state on the cards),
 //! checkpoints (ring + conv copies in host memory) and parked sequences (pages + state in host memory).
 
-use crate::engine::{Engine, MAXPAGES, PAGE, PAGE_BYTES};
+use crate::engine::{Engine, MAXPAGES, PAGE};
 use crate::gpu::Slice;
 use anyhow::{bail, ensure, Result};
 use std::time::Instant;
@@ -89,7 +89,8 @@ impl Kv {
         let npages = e.npages();
         let sb = e.state_bytes();
         let states = HostSlots::new(e, sb, state_slots)?;
-        let hpages = HostSlots::new(e, PAGE_BYTES, host_pages)?;
+        let pb = e.page_bytes();
+        let hpages = HostSlots::new(e, pb, host_pages)?;
         Ok(Kv {
             free_pages: (0..npages as u32).rev().collect(),
             refs: vec![0; npages],

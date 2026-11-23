@@ -182,3 +182,41 @@
 - **Verdict:** ADOPTED
 - **Why:** G3 holds bit for bit; the API paths work end to end.
 - **Commit:** this commit
+
+## L-011 · Decode kernels, second pass: mmv4, attention, replay
+
+- **Date:** 2026-11-23
+- **Change:** `mmv4` (batch 1: x loaded once per thread and reused across the workgroup's rows, unrolled 16-byte
+  staging with every load issued before the stores; persistent variant measured), `attn2` (16-lane key groups, Q in
+  registers, 4 keys per group per iteration with all loads first, one page-table lookup per cached chunk), replayed
+  segment command buffers (all per-tick values in the tick block, attention grid by indirect dispatch).
+- **Hypothesis:** the ISA (RADV_DEBUG=shaders) showed the staging loop waiting on each load and the decode loop
+  stalling on its own activation loads; attention latency-bound on chained loads.
+- **Setup:** aux, bench-mmv, bench-depth (fake depth, timing only), long case for KL.
+- **Result:** attn_output 121 -> 141 GB/s, NVFP4 experts 69 GB/s, IQ2_S experts unchanged (~49 GB/s with mmv).
+  Decode 67.7 -> 65.4 ms/token at depth 0; attention at 32k 16.7 -> 10.6 ms/token (80 ms/token total), 131k ~95 ms.
+  4 sequences 134 ms/step (29.8 tok/s aggregate), 8 sequences 234 ms/step (34 tok/s). Replay: bit-identical, wall
+  time unchanged (GPU-bound; ~18 ms/token is idle time at barriers).
+- **Verdict:** ADOPTED (persistent mmv4: REJECTED, slower at every shape)
+- **Why:** faster where measured, KL unchanged within the gate (long case 0.00496 vs reference).
+- **Reopen if:** (persistent) a format whose codebook copy dominates a small expert matrix.
+- **Commit:** see git log (mmv4, attn2, replay commits)
+
+## L-012 · 6-bit KV with a Hadamard rotation
+
+- **Date:** 2026-11-23
+- **Change:** KV format per K / V: q8_0 or 6-bit symmetric per 32 dims (aligned low-nibble + 2-bit planes, 104 B per
+  head row vs 136). Optional normalized Walsh-Hadamard rotation of every q / k / v head after its clip / norm (Q.K is
+  unchanged), undone on the attention output in the merge kernel; on by default for 6-bit formats.
+- **Hypothesis:** the rotation spreads outliers so 6-bit codes lose little; capacity +31 %.
+- **Setup:** long case (3,462 tokens), KL against the engine's own q8_0 run; NLL on the text.
+- **Result:** (KL mean vs own q8 / NLL; q8 run NLL 2.0551)
+  - k6v8 unrotated 0.0048 / 2.0503; k8v6 unrotated 0.0067 / 2.0504; k6v6 unrotated 0.0075 / 2.0523
+  - k8v6 rotated 0.0047 / 2.0525; **k6v6 rotated 0.0057 / 2.0552**
+  - numeric floor: q8 with the rotation vs q8 without it: 0.0054 (short case); the reference against itself 0.0047.
+  - pool with 8 slots: 692 pages (177k tokens) at q8 -> 956 pages (245k) at k6v6; 4 slots: > 1,024 pages (262k for
+    one sequence). G3 multi-check and G4 state-check (park, rollback, fork) bit-identical with k6v6.
+- **Verdict:** ADOPTED (k6v6 rotated is the serving default in deploy/; the engine default stays q8 for oracle runs)
+- **Why:** quality at the numeric noise floor (NLL equal), 38 % more tokens in the same VRAM.
+- **Reopen if:** a long-context (>= 128k) KL case shows k6v6 above 2x the q8 floor.
+- **Commit:** this commit

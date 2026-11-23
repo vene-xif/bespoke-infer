@@ -19,7 +19,7 @@ uint64_t key_plane(uint kv, uint kpos, uint base, uint r0, uint64_t pt, uint rs,
         Cache c = Cache(p.base, p.kind, p.slot, p.nsw, p.ring);
         cache_loc(c, pt, rs, kv, kpos, plane, cap, idx);
     } else {
-        plane = p.bkv + uint64_t(kv) * plane_bytes(p.nmax);
+        plane = batch_plane(p.bkv, p.nmax, kv);
         cap = p.nmax; idx = r0 + (kpos - base);
     }
     return plane;
@@ -62,7 +62,7 @@ void main() {
     // all groups iterate the same number of times (shuffles need every lane); keys past k1 are masked.
     // 4 keys per group per iteration: every load is issued before the math
     for (uint kb = k0; kb < k1; kb += 16u) {
-        uvec2 kw[4], vw[4];
+        float kf[4][8], vf[4][8];
         float ks[4], vs[4];
         uint kpu[4];
         bool vu[4];
@@ -79,21 +79,16 @@ void main() {
                 kplane = key_plane(0u, kp, base, r0, pt, rs, cap, idx);
                 vplane = key_plane(1u, kp, base, r0, pt, rs, vcap, vidx);
             }
-            uint64_t ka = kv_data(kplane, cap, g, idx) + l * 8u;
-            uint64_t va = kv_data(vplane, vcap, g, vidx) + l * 8u;
-            kw[u] = uvec2(U32(ka).v[0], U32(ka + 4u).v[0]);
-            vw[u] = uvec2(U32(va).v[0], U32(va + 4u).v[0]);
-            ks[u] = f16_at(kv_scale(kplane, cap, g, idx) + (l >> 2) * 2u);
-            vs[u] = f16_at(kv_scale(vplane, vcap, g, vidx) + (l >> 2) * 2u);
+            kv_load8(0u, kv_data(kplane, cap, 0u, g, idx), l, kf[u]);
+            kv_load8(1u, kv_data(vplane, vcap, 1u, g, vidx), l, vf[u]);
+            ks[u] = f16_at(kv_scale(kplane, cap, 0u, g, idx) + (l >> 2) * 2u);
+            vs[u] = f16_at(kv_scale(vplane, vcap, 1u, g, vidx) + (l >> 2) * 2u);
         }
         for (uint u = 0u; u < 4u; ++u) {
             float s[3];
             for (uint j = 0u; j < 3u; ++j) {
                 float d = 0.0;
-                for (uint e = 0u; e < 4u; ++e) {
-                    d += qv[j][e] * float(bitfieldExtract(int(kw[u].x), int(8u * e), 8));
-                    d += qv[j][4u + e] * float(bitfieldExtract(int(kw[u].y), int(8u * e), 8));
-                }
+                for (uint e = 0u; e < 8u; ++e) d += qv[j][e] * kf[u][e];
                 d *= ks[u];
                 d += subgroupShuffleXor(d, 8u);
                 d += subgroupShuffleXor(d, 4u);
@@ -103,16 +98,11 @@ void main() {
                 s[j] = d * p.scale + ldf(p.tab, tabr + uint64_t(j) * (p.extent + 1u) + dist);
             }
             if (!vu[u]) continue;
-            float v8[8];
-            for (uint e = 0u; e < 4u; ++e) {
-                v8[e] = float(bitfieldExtract(int(vw[u].x), int(8u * e), 8)) * vs[u];
-                v8[4u + e] = float(bitfieldExtract(int(vw[u].y), int(8u * e), 8)) * vs[u];
-            }
             for (uint j = 0u; j < 3u; ++j) {
                 float mn = max(m[j], s[j]);
                 float corr = exp(m[j] - mn), pp = exp(s[j] - mn);
                 ls[j] = ls[j] * corr + pp;
-                for (uint d = 0u; d < 8u; ++d) acc[j][d] = acc[j][d] * corr + pp * v8[d];
+                for (uint d = 0u; d < 8u; ++d) acc[j][d] = acc[j][d] * corr + pp * vf[u][d] * vs[u];
                 m[j] = mn;
             }
         }

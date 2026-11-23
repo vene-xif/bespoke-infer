@@ -11,6 +11,19 @@ use std::sync::Arc;
 
 pub const D: usize = 2304;
 
+/// Hadamard-rotate q / k / v heads before the KV quantization (AUX_KV_ROT=1; default on for 6-bit formats)
+fn kv_rot() -> bool {
+    match std::env::var("AUX_KV_ROT").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => KvFmt::from_env().k != 8 || KvFmt::from_env().v != 8,
+    }
+}
+
+fn rot_mask() -> u32 {
+    std::env::var("AUX_ROT_MASK").ok().and_then(|v| v.parse().ok()).unwrap_or(if kv_rot() { 7 } else { 0 })
+}
+
 /// rows from which projections and experts use the prefill GEMMs instead of mat-vecs (AUX_GEMM_MIN)
 fn gemm_min() -> usize {
     std::env::var("AUX_GEMM_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(16)
@@ -36,10 +49,36 @@ const OUTS_OFF: usize = TICK_ROWS + NMAX * ROWD;
 const TICK_WORDS: usize = OUTS_OFF + NMAX;
 const CONV_C: usize = 6656;
 
-pub fn plane_bytes(cap: usize) -> usize {
-    cap * 8 * 136
+/// KV formats of K and V (8 = q8_0, 6 = 6-bit), from AUX_KV ("k8v8" default, "k8v6", "k6v6")
+#[derive(Clone, Copy, Debug)]
+pub struct KvFmt {
+    pub k: u32,
+    pub v: u32,
 }
-pub const PAGE_BYTES: usize = 4 * 2 * 8 * 136 * PAGE;
+
+impl KvFmt {
+    pub fn from_env() -> KvFmt {
+        match std::env::var("AUX_KV").as_deref() {
+            Ok("k6v6") => KvFmt { k: 6, v: 6 },
+            Ok("k8v6") => KvFmt { k: 8, v: 6 },
+            Ok("k6v8") => KvFmt { k: 6, v: 8 },
+            _ => KvFmt { k: 8, v: 8 },
+        }
+    }
+    fn db(q: u32) -> usize {
+        if q == 8 { 128 } else { 96 }
+    }
+    /// bytes of a K plane + a V plane with `cap` cells
+    pub fn pair_bytes(&self, cap: usize) -> usize {
+        cap * 8 * (Self::db(self.k) + 8) + cap * 8 * (Self::db(self.v) + 8)
+    }
+    pub fn page_bytes(&self) -> usize {
+        4 * self.pair_bytes(PAGE)
+    }
+    pub fn spec(&self) -> [u32; 2] {
+        [self.k, self.v]
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub enum Kind {
@@ -128,6 +167,8 @@ pub struct Bufs {
 }
 
 pub struct Card {
+    pub kvf: KvFmt,
+    pub page_bytes: usize,
     pub g: Gpu,
     pub w: CardWeights,
     pub scratch: Arena,
@@ -179,6 +220,7 @@ fn alloc_f32(a: &mut Arena, g: &Gpu, n: usize) -> Result<Slice> {
 impl Card {
     fn new(inst: &Arc<Instance>, pci: &str, idx: usize, model: &Model, xmem: &HostMem, nres: usize, pool_pages: Option<usize>) -> Result<Card> {
         let g = Gpu::open(inst, pci, idx)?;
+        let kvf = KvFmt::from_env();
         let base_used = g.vram_sysfs().map_or(0, |(u, _)| u as usize);
         let hp = &model.hp;
         let layers: Vec<usize> = if idx == 0 { (0..12).collect() } else { (12..24).collect() };
@@ -239,7 +281,7 @@ impl Card {
             kpre: alloc_f32(s, &g, n * 1024)?,
             vpre: alloc_f32(s, &g, n * 1024)?,
             tab: alloc_f32(s, &g, n * 24 * (hp.extent + 1))?,
-            bkv: s.alloc(&g, 2 * plane_bytes(NMAX))?,
+            bkv: s.alloc(&g, kvf.pair_bytes(NMAX))?,
             part: s.alloc(&g, PART_BYTES)?,
             att: alloc_f32(s, &g, n * 3072)?,
             opre: alloc_f32(s, &g, n * D)?,
@@ -293,7 +335,7 @@ impl Card {
                 sl.buf = imp.buf;
             }
         }
-        let rings = s.alloc(&g, nres * 20 * 2 * plane_bytes(RING))?;
+        let rings = s.alloc(&g, nres * 20 * kvf.pair_bytes(RING))?;
         let conv = s.alloc(&g, 24 * nres * 3 * CONV_C * 4)?;
         let pt = bar.alloc(&g, nres * MAXPAGES * 4)?;
         pt.write(0, &vec![0u32; nres * MAXPAGES]);
@@ -304,14 +346,15 @@ impl Card {
         let ours = w.arena.allocated + scratch.allocated + bar.allocated;
         eprintln!("{}: weights {} MiB, scratch {} MiB, bar {} MiB", g.name, w.arena.allocated >> 20, scratch.allocated >> 20, bar.allocated >> 20);
         let total = g.vram_total() as usize;
-        let fit = total.saturating_sub(base_used + ours + reserve) / PAGE_BYTES;
-        let npages = pool_pages.unwrap_or(fit).min(fit).min(0xFFFF_0000 / PAGE_BYTES);
+        let page_bytes = kvf.page_bytes();
+        let fit = total.saturating_sub(base_used + ours + reserve) / page_bytes;
+        let npages = pool_pages.unwrap_or(fit).min(fit).min(0xFFFF_0000 / page_bytes);
         ensure!(npages >= 4, "card {idx}: no VRAM left for the KV pool ({} MiB ours of {} MiB)", ours >> 20, total >> 20);
         let mut pa = Arena::new(Place::DeviceOnly, 0);
-        let pool = pa.alloc(&g, npages * PAGE_BYTES)?;
+        let pool = pa.alloc(&g, npages * page_bytes)?;
         std::mem::forget(pa);
         if let Some((u, t)) = g.vram_sysfs() {
-            eprintln!("{}: {} KV pages ({} MiB), VRAM {} / {} MiB", g.name, npages, npages * PAGE_BYTES >> 20, u >> 20, t >> 20);
+            eprintln!("{}: {} KV pages ({} MiB, {:?}), VRAM {} / {} MiB", g.name, npages, npages * page_bytes >> 20, kvf, u >> 20, t >> 20);
         }
         let mut recs = vec![];
         let mut fences = vec![];
@@ -324,7 +367,7 @@ impl Card {
             fences.push(g.fence()?);
         }
         let tune = std::cell::RefCell::new(crate::tune::Tune::load(&g.pci));
-        Ok(Card { g, w, scratch, bar, rb, bufs, mb, pool, npages, rings, conv, pt, visits, nres, recs, fences, tune, cache: Default::default() })
+        Ok(Card { kvf, page_bytes, g, w, scratch, bar, rb, bufs, mb, pool, npages, rings, conv, pt, visits, nres, recs, fences, tune, cache: Default::default() })
     }
 }
 
@@ -572,6 +615,10 @@ impl Engine {
         Ok(Engine { host_arena: [Arena::new(Place::Host, 0), Arena::new(Place::Host, 0)], emu: std::env::var("AUX_EMU").is_ok_and(|v| v == "1"), dbg: Default::default(), hp, model, cards: [a, b], _xmem: xmem, prof, profile: Default::default() })
     }
 
+    pub fn page_bytes(&self) -> usize {
+        self.cards[0].page_bytes
+    }
+
     pub fn npages(&self) -> usize {
         self.cards[0].npages.min(self.cards[1].npages)
     }
@@ -774,12 +821,13 @@ impl Engine {
             .f(hp.eps)
             .f(hp.log_alpha)
             .f(hp.log_floor)
-            .u(self.emu as u32);
+            .u(self.emu as u32)
+            .u(rot_mask());
         rec.dispatch(g, &p, &push, (k.n as u32, 64, 1));
         let p = g.pipe("reltab", &[])?;
         let push = Push::new().p(b.r.addr).p(b.sink.addr).p(lw.get("attn_rel_bias.weight").addr).p(b.tab.addr).p(k.tick).u(hp.extent as u32).u(self.emu as u32);
         rec.dispatch(g, &p, &push, (k.n as u32, 24, 1));
-        let p = g.pipe("kvq", &[])?;
+        let p = g.pipe("kvq", &c.kvf.spec())?;
         let push = Push::new().p(b.k.addr).p(b.v.addr).p(b.bkv.addr).p(k.tick).u(NMAX as u32);
         rec.dispatch(g, &p, &push, (k.n as u32, 1, 1));
 
@@ -787,7 +835,7 @@ impl Engine {
             Kind::Full(i) => (0u32, i as u32, c.pool.addr, 0u32, 0u32),
             Kind::Swa(i) => (1u32, i as u32, c.rings.addr, 1u32, hp.window as u32),
         };
-        let p = g.pipe(if std::env::var("AUX_ATTN1").is_ok() { "attn" } else { "attn2" }, &[])?;
+        let p = g.pipe("attn2", &c.kvf.spec())?;
         let push = Push::new()
             .p(b.q.addr)
             .p(b.tab.addr)
@@ -806,9 +854,9 @@ impl Engine {
             .f(1.0 / (hp.hd as f32).sqrt());
         rec.dispatch_indirect(g, &p, &push, &c.mb[m].tick.sub(if which == 0 { 32 } else { 48 }, 12));
         let p = g.pipe("attn_merge", &[])?;
-        let push = Push::new().p(b.part.addr).p(b.att.addr).p(k.tick).u(window).u(which);
+        let push = Push::new().p(b.part.addr).p(b.att.addr).p(k.tick).u(window).u(which).u(rot_mask());
         rec.dispatch(g, &p, &push, (k.n as u32, 24, 1));
-        let p = g.pipe("kv_commit", &[])?;
+        let p = g.pipe("kv_commit", &c.kvf.spec())?;
         let push = Push::new().p(b.bkv.addr).p(base).p(k.tick).u(NMAX as u32).u(kind).u(slot).u(20).u(RING as u32);
         rec.dispatch(g, &p, &push, (k.n as u32, 1, 1));
 
@@ -1181,7 +1229,7 @@ impl Engine {
 
     /// Bytes of one resident slot's sequence state (ring set + conv states) per card.
     pub fn state_bytes(&self) -> usize {
-        20 * 2 * plane_bytes(RING) + 24 * 3 * CONV_C * 4
+        20 * self.cards[0].kvf.pair_bytes(RING) + 24 * 3 * CONV_C * 4
     }
 
     /// Copy resident slot `res`'s ring set and conv states to (`save`) or from host memory `host[card]`.
@@ -1189,7 +1237,7 @@ impl Engine {
         for ci in 0..2 {
             let c = &self.cards[ci];
             let g = &c.g;
-            let rbytes = 20 * 2 * plane_bytes(RING);
+            let rbytes = 20 * c.kvf.pair_bytes(RING);
             let cper = 3 * CONV_C * 4;
             let mut regions = vec![(c.rings.off + res * rbytes, 0usize, rbytes)];
             for slot in 0..24 {
@@ -1237,10 +1285,11 @@ impl Engine {
                 .iter()
                 .enumerate()
                 .map(|(i, &pg)| {
-                    let d = (c.pool.off + pg as usize * PAGE_BYTES) as u64;
-                    let h = (host[ci].off + i * PAGE_BYTES) as u64;
+                    let pb = c.page_bytes;
+                    let d = (c.pool.off + pg as usize * pb) as u64;
+                    let h = (host[ci].off + i * pb) as u64;
                     let (s, t) = if save { (d, h) } else { (h, d) };
-                    vk::BufferCopy::default().src_offset(s).dst_offset(t).size(PAGE_BYTES as u64)
+                    vk::BufferCopy::default().src_offset(s).dst_offset(t).size(pb as u64)
                 })
                 .collect();
             let mut rec = Rec::new(g, false)?;
@@ -1269,9 +1318,9 @@ impl Engine {
         for c in &self.cards {
             let g = &c.g;
             let r = [vk::BufferCopy::default()
-                .src_offset((c.pool.off + src as usize * PAGE_BYTES) as u64)
-                .dst_offset((c.pool.off + dst as usize * PAGE_BYTES) as u64)
-                .size(PAGE_BYTES as u64)];
+                .src_offset((c.pool.off + src as usize * c.page_bytes) as u64)
+                .dst_offset((c.pool.off + dst as usize * c.page_bytes) as u64)
+                .size(c.page_bytes as u64)];
             let mut rec = Rec::new(g, false)?;
             rec.begin(g, false)?;
             unsafe { g.device.cmd_copy_buffer(rec.cb, c.pool.buf, c.pool.buf, &r) };

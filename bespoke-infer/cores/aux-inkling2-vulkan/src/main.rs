@@ -73,6 +73,9 @@ enum Cmd {
         max_tokens: usize,
         #[arg(long, default_value_t = 262144)]
         ctx: usize,
+        /// KV format: k8v8 (q8_0) or k6v6 / k8v6 (6-bit, Hadamard-rotated; LOG L-012)
+        #[arg(long, default_value = "k8v8")]
+        kv: String,
     },
     /// Mat-vec bandwidth benchmark on one device.
     BenchMmv {
@@ -274,7 +277,8 @@ fn main() -> Result<()> {
                 }
             }
         }
-        Cmd::Serve { addr, name, hf, slots, state_slots, host_pages, max_tokens, ctx } => {
+        Cmd::Serve { addr, name, hf, slots, state_slots, host_pages, max_tokens, ctx, kv } => {
+            std::env::set_var("AUX_KV", &kv);
             let info = bespoke_serve::contract::CoreInfo {
                 name,
                 model_dir: hf,

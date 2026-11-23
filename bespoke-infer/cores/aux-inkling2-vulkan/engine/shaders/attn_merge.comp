@@ -2,7 +2,8 @@
 // Merge the chunk partials of each (row, query head) with the zero-logit sink: out = sum acc e^(m-M) / (sum l e^(m-M) + e^-M).
 #include "common.glsl"
 layout(local_size_x = 128) in;
-layout(push_constant, scalar) uniform P { uint64_t part, dst, tick; uint window, which; } p;
+layout(push_constant, scalar) uniform P { uint64_t part, dst, tick; uint window, which, rot; } p;
+shared float H[128];
 void main() {
     uint r = gl_WorkGroupID.x, h = gl_WorkGroupID.y;
     if (r >= tick_n(p.tick)) return;
@@ -22,5 +23,18 @@ void main() {
         L += ldf(p.part, o + 3u + j) * e;
         A += ldf(p.part, o + 8u + j * 128u + d) * e;
     }
-    stf(p.dst, uint64_t(uint64_t(r) * 3072u + h * 128u + d), A / L);
+    float o = A / L;
+    if ((p.rot & 4u) != 0u) {
+        // undo the Hadamard rotation of V (the normalized transform is its own inverse)
+        H[d] = o;
+        barrier();
+        for (uint st = 1u; st < 128u; st <<= 1) {
+            float a = H[d], bb = H[d ^ st];
+            barrier();
+            H[d] = (d & st) != 0u ? bb - a : a + bb;
+            barrier();
+        }
+        o = H[d] * 0.08838834764831845;
+    }
+    stf(p.dst, uint64_t(uint64_t(r) * 3072u + h * 128u + d), o);
 }

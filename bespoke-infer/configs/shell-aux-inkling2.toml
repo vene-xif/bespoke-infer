@@ -13,7 +13,7 @@ name = "inkling-2-mini"
 command = ["/home/vene/inkling/bin/aux-inkling2-vulkan",
            "--model", "/home/vene/models/inkling2/Inkling-2-Mini-UD-IQ3_XXS.mainline.gguf",
            "serve", "--addr", "127.0.0.1:{port}", "--name", "{name}", "--hf", "/home/vene/models/inkling2/hf",
-           "--slots", "8", "--ctx", "262144"]
+           "--slots", "8", "--ctx", "262144", "--kv", "k6v6"]
 port = 8097
 load_timeout_s = 600
 [core.env]
