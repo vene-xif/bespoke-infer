@@ -430,6 +430,21 @@ impl Plan {
     }
 }
 
+/// mmv3 specialization for a weight row and batch: [R rows per workgroup, shared words per row, KX staged floats]
+/// Budget ~30 KB of shared memory per workgroup (two workgroups per CU): activations first (when NB x K fits in
+/// 18 KB), then as many rows as fit in the rest (at most 16).
+pub fn mmv3_spec(row_bytes: usize, k: usize, nb: usize) -> [u32; 3] {
+    let rw = (row_bytes + 7) / 4;
+    let kx = if nb * k * 4 <= 18 * 1024 { k } else { 0 };
+    let budget_words = (30 * 1024 - nb * kx * 4) / 4;
+    let budget_words = budget_words.min(4096).max(rw);
+    let mut r = 16usize;
+    while r > 1 && r * rw > budget_words {
+        r /= 2;
+    }
+    [r as u32, rw as u32, kx as u32]
+}
+
 /// Little-endian push constants with scalar layout (u64 aligned to 8, 32-bit to 4).
 #[derive(Default, Clone)]
 pub struct Push(pub Vec<u8>);

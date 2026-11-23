@@ -39,6 +39,7 @@ pub fn run(model: &Model, device: &str, filter: &str) -> Result<()> {
     let mut seed = 7u64;
     let mut fails = 0;
     for &(name, rows_limit) in cases {
+      for kern in ["mmv", "mmv3"] {
         if !name.contains(filter) {
             continue;
         }
@@ -74,17 +75,21 @@ pub fn run(model: &Model, device: &str, filter: &str) -> Result<()> {
         rec.begin(&g, false)?;
         let ldy = out_rows;
         if expert {
-            let p = g.pipe("mmv", &[fmt, 1, 1, 0])?;
+            let sp = gpu::mmv3_spec(rb, k, 1);
+            let p = if kern == "mmv" { g.pipe("mmv", &[fmt, 1, 1, 0])? } else { g.pipe("mmv3", &[fmt, 1, 1, sp[0], sp[1], 1, sp[2]])? };
+            let wgs = if kern == "mmv" { out_rows } else { out_rows.div_ceil(sp[0] as usize) };
             let push = Push::new()
                 .p(w.addr).p(xs.addr).p(ys.addr).p(tick.addr).p(idb.addr).p(scale.addr)
                 .u(rb as u32).u(k as u32).u(out_rows as u32).u(nb as u32).u(k as u32).u(ldy as u32).u(1).u(eb as u32).u(0).u(0).f(1.0).u(0).p(tabs.addr);
-            rec.dispatch(&g, &p, &push, (out_rows as u32, 1, nb as u32));
+            rec.dispatch(&g, &p, &push, (wgs as u32, 1, nb as u32));
         } else {
-            let p = g.pipe("mmv", &[fmt, 4, 0, 0])?;
+            let sp = gpu::mmv3_spec(rb, k, 4);
+            let p = if kern == "mmv" { g.pipe("mmv", &[fmt, 4, 0, 0])? } else { g.pipe("mmv3", &[fmt, 4, 0, sp[0], sp[1], 1, sp[2]])? };
+            let wgs = if kern == "mmv" { rows } else { rows.div_ceil(sp[0] as usize) };
             let push = Push::new()
                 .p(w.addr).p(xs.addr).p(ys.addr).p(tick.addr).p(idb.addr).p(scale.addr)
                 .u(rb as u32).u(k as u32).u(rows as u32).u(nb as u32).u(k as u32).u(ldy as u32).u(1).u(0).u(0).u(0).f(1.0).u(0).p(tabs.addr);
-            rec.dispatch(&g, &p, &push, (rows.min(32768) as u32, rows.div_ceil(32768) as u32, 1));
+            rec.dispatch(&g, &p, &push, (wgs.min(32768) as u32, wgs.div_ceil(32768) as u32, 1));
         }
         rec.end(&g)?;
         let f = g.fence()?;
@@ -120,9 +125,82 @@ pub fn run(model: &Model, device: &str, filter: &str) -> Result<()> {
         if !ok {
             fails += 1;
         }
-        eprintln!("{:6} {name:34} {:?} rows {rows:6} k {k:5} max rel err {maxrel:.2e} {}", if ok { "ok" } else { "FAIL" }, info.ty, if expert { "(experts)" } else { "" });
+        eprintln!("{kern:5} {:6} {name:34} {:?} rows {rows:6} k {k:5} max rel err {maxrel:.2e} {}", if ok { "ok" } else { "FAIL" }, info.ty, if expert { "(experts)" } else { "" });
         unsafe { g.device.destroy_fence(f, None) };
+      }
     }
     ensure!(fails == 0, "{fails} kernel checks failed");
+    Ok(())
+}
+
+/// Mat-vec bandwidth benchmark: GB/s of weight bytes for kernel variants on real tensors (decode, NB = 1).
+pub fn bench(model: &Model, device: &str) -> Result<()> {
+    let inst = Instance::new()?;
+    let g = Gpu::open(&inst, device, 0)?;
+    let mut arena = Arena::new(Place::DeviceOnly, 0);
+    let mut host = Arena::new(Place::Device, 0);
+    let tw = crate::tables::words();
+    let tabs = host.alloc(&g, tw.len() * 4)?;
+    tabs.write(0, &tw);
+    let ones = host.alloc(&g, 4096 * 4)?;
+    ones.write(0, &vec![1f32; 4096]);
+    let ids = host.alloc(&g, 64 * 4)?;
+    ids.write(0, &(0..64u32).map(|i| i * 13 % 128).collect::<Vec<_>>());
+    let tick = host.alloc(&g, 256)?;
+    tick.write(0, &[1u32; 4]);
+    let x = arena.alloc(&g, 16 * 4608 * 4)?;
+    let y = arena.alloc(&g, 16 * 201024 * 4)?;
+    let pool = g.fence()?;
+    for (name, moe) in [("output.weight", false), ("blk.0.attn_q.weight", false), ("blk.0.attn_output.weight", false), ("blk.1.ffn_gate_up_exps.weight", true), ("blk.9.ffn_gate_up_exps.weight", true), ("blk.0.ffn_down_exps.weight", true)] {
+        let info = model.gguf.info(name)?.clone();
+        let data = model.gguf.bytes(name)?;
+        let w = host.alloc(&g, data.len())?;
+        w.write(0, data);
+        let fmt = fmt_of(info.ty)?;
+        let rb = info.row_bytes();
+        let k = info.dims[0];
+        let m = info.dims[1];
+        let eb = if moe { rb * m } else { 0 };
+        let pairs = if moe { 8u32 } else { 1 };
+        let bytes = rb * m * pairs as usize;
+        let mut variants: Vec<(String, &'static str, Vec<u32>, usize)> = vec![("mmv".into(), "mmv", vec![fmt, 1, moe as u32, 0], m)];
+        for r in [4u32, 8, 16, 32] {
+            let rw = ((rb + 7) / 4) as u32;
+            if r as usize * rw as usize > 8192 {
+                continue;
+            }
+            if r != 8 && r != 16 {
+                continue;
+            }
+            for bw in [0u32, 1, 2, 3] {
+                let tag = ["", " raw", " notab", " constx"][bw as usize];
+                variants.push((format!("mmv3 R{r}{tag}"), "mmv3", vec![fmt, 1, moe as u32, r, rw, 1, 0, bw], m.div_ceil(r as usize)));
+                if bw == 0 {
+                    let kx = if k * 4 <= 18 * 1024 { k as u32 } else { 0 };
+                    variants.push((format!("mmv3 R{r} xlds"), "mmv3", vec![fmt, 1, moe as u32, r, rw, 1, kx, 0], m.div_ceil(r as usize)));
+                }
+            }
+        }
+        for (label, kern, spec, wgs) in variants {
+            let p = g.pipe(kern, &spec)?;
+            let push = Push::new()
+                .p(w.addr).p(x.addr).p(y.addr).p(tick.addr).p(ids.addr).p(ones.addr)
+                .u(rb as u32).u(k as u32).u(m as u32).u(pairs).u(k as u32).u(m as u32).u(8).u(eb as u32).u(0).u(0).f(1.0).u(0).p(tabs.addr);
+            let mut rec = Rec::new(&g, false)?;
+            let reps = 20;
+            rec.begin(&g, true)?;
+            for _ in 0..reps {
+                rec.dispatch(&g, &p, &push, (wgs.min(32768) as u32, wgs.div_ceil(32768) as u32, pairs));
+            }
+            rec.end(&g)?;
+            gpu::submit(&g, g.cq, rec.cb, pool)?;
+            gpu::wait(&g, pool, 0)?;
+            let mut prof = std::collections::BTreeMap::new();
+            rec.profile(&g, &mut prof)?;
+            let (ns, c) = prof.values().next().copied().unwrap_or((0.0, 1));
+            let per = ns / c as f64;
+            eprintln!("{name:32} {label:14} {:8.1} us  {:6.1} GB/s", per / 1e3, bytes as f64 / per);
+        }
+    }
     Ok(())
 }

@@ -23,6 +23,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Mat-vec bandwidth benchmark on one device.
+    BenchMmv {
+        #[arg(long, default_value = "06:00.0")]
+        device: String,
+    },
     /// Kernel self-tests against CPU references on one device.
     Selftest {
         #[arg(long, default_value = "06:00.0")]
@@ -42,6 +47,10 @@ enum Cmd {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
+        Cmd::BenchMmv { device } => {
+            let m = bespoke_aux_inkling2::model::Model::open(&cli.model)?;
+            bespoke_aux_inkling2::selftest::bench(&m, &device)?;
+        }
         Cmd::Selftest { device, filter } => {
             let m = bespoke_aux_inkling2::model::Model::open(&cli.model)?;
             bespoke_aux_inkling2::selftest::run(&m, &device, &filter)?;

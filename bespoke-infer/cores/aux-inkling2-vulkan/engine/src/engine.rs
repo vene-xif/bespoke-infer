@@ -10,6 +10,11 @@ use ash::vk;
 use std::sync::Arc;
 
 pub const D: usize = 2304;
+
+/// mmv3 codebooks in shared memory (1) or through the cache (0); AUX_TLDS overrides (A/B experiments)
+fn tlds() -> u32 {
+    std::env::var("AUX_TLDS").ok().and_then(|v| v.parse().ok()).unwrap_or(1)
+}
 /// rows per microbatch
 pub const NMAX: usize = 512;
 /// logit rows per microbatch
@@ -334,20 +339,28 @@ impl K<'_> {
     }
 
     pub fn mmv(&self, rec: &mut Rec, t: &Tensor, x: u64, y: u64, acc: bool) -> Result<()> {
+        self.mmv_l(rec, t, x, y, acc, "mmv")
+    }
+
+    pub fn mmv_l(&self, rec: &mut Rec, t: &Tensor, x: u64, y: u64, acc: bool, label: &'static str) -> Result<()> {
+        rec.tag = Some(label);
         let m = t.rows();
         let kdim = t.k();
-        let groups = ((m.min(32768)) as u32, m.div_ceil(32768) as u32, 1);
+        let v2 = !self.emu;
         let mut b0 = 0;
         while b0 < self.n {
             let nb = (self.n - b0).min(16).next_power_of_two() as u32;
-            let p = self.g().pipe("mmv", &[t.fmt, nb, 0, self.emu_mode(t.fmt)])?;
+            let sp = gpu::mmv3_spec(t.row_bytes, kdim, nb as usize);
+            let wgs = if v2 { m.div_ceil(sp[0] as usize) } else { m };
+            let groups = ((wgs.min(32768)) as u32, wgs.div_ceil(32768) as u32, 1);
+            let p = if v2 { self.g().pipe("mmv3", &[t.fmt, nb, 0, sp[0], sp[1], tlds(), sp[2]])? } else { self.g().pipe("mmv", &[t.fmt, nb, 0, self.emu_mode(t.fmt)])? };
             let push = Push::new()
                 .p(t.addr)
                 .p(x)
                 .p(y)
                 .p(self.tick)
-                .p(0)
-                .p(0)
+                .p(self.c.bufs.ids.addr)
+                .p(self.c.bufs.ones.addr)
                 .u(t.row_bytes as u32)
                 .u(kdim as u32)
                 .u(m as u32)
@@ -364,6 +377,7 @@ impl K<'_> {
             rec.dispatch(self.g(), &p, &push, groups);
             b0 += 16;
         }
+        rec.tag = None;
         Ok(())
     }
 
@@ -372,7 +386,10 @@ impl K<'_> {
         let m = t.rows();
         let kdim = t.k();
         let pairs = (self.n * self.hp.top_k) as u32;
-        let p = self.g().pipe("mmv", &[t.fmt, 1, 1, self.emu_mode(t.fmt)])?;
+        let v2 = !self.emu;
+        let sp = gpu::mmv3_spec(t.row_bytes, kdim, 1);
+        let p = if v2 { self.g().pipe("mmv3", &[t.fmt, 1, 1, sp[0], sp[1], tlds(), sp[2]])? } else { self.g().pipe("mmv", &[t.fmt, 1, 1, self.emu_mode(t.fmt)])? };
+        let wgs = if v2 { m.div_ceil(sp[0] as usize) } else { m };
         let push = Push::new()
             .p(t.addr)
             .p(x)
@@ -393,7 +410,9 @@ impl K<'_> {
             .f(1.0)
             .u(self.hp.top_k as u32)
             .p(self.c.bufs.tabs.addr);
-        rec.dispatch(self.g(), &p, &push, (m.min(32768) as u32, m.div_ceil(32768) as u32, pairs));
+        rec.tag = Some(if xdiv == 1 { "moe_down" } else { "moe_gate_up" });
+        rec.dispatch(self.g(), &p, &push, (wgs.min(32768) as u32, wgs.div_ceil(32768) as u32, pairs));
+        rec.tag = None;
         Ok(())
     }
 
@@ -606,15 +625,15 @@ impl Engine {
         };
 
         // projections
-        k.mmv(rec, lw.get("attn_q.weight"), nrm[0], b.q.addr, false)?;
-        k.mmv(rec, lw.get("attn_rel.weight"), nrm[0], b.r.addr, false)?;
-        k.mmv(rec, lw.get("attn_gate.weight"), nrm[0], b.gte.addr, false)?;
-        k.mmv(rec, lw.get("attn_sink_proj.weight"), nrm[0], b.sink.addr, false)?;
-        k.mmv(rec, lw.get("attn_k.weight"), nrm[1], b.kpre.addr, false)?;
-        k.mmv(rec, lw.get("attn_v.weight"), nrm[2], b.vpre.addr, false)?;
+        k.mmv_l(rec, lw.get("attn_q.weight"), nrm[0], b.q.addr, false, "q")?;
+        k.mmv_l(rec, lw.get("attn_rel.weight"), nrm[0], b.r.addr, false, "rel")?;
+        k.mmv_l(rec, lw.get("attn_gate.weight"), nrm[0], b.gte.addr, false, "gate")?;
+        k.mmv_l(rec, lw.get("attn_sink_proj.weight"), nrm[0], b.sink.addr, false, "sink")?;
+        k.mmv_l(rec, lw.get("attn_k.weight"), nrm[1], b.kpre.addr, false, "k")?;
+        k.mmv_l(rec, lw.get("attn_v.weight"), nrm[2], b.vpre.addr, false, "v")?;
         if full {
-            k.mmv(rec, lw.get("attn_k_conv_proj.weight"), nrm[1], b.kdyn.addr, false)?;
-            k.mmv(rec, lw.get("attn_v_conv_proj.weight"), nrm[2], b.vdyn.addr, false)?;
+            k.mmv_l(rec, lw.get("attn_k_conv_proj.weight"), nrm[1], b.kdyn.addr, false, "kdyn")?;
+            k.mmv_l(rec, lw.get("attn_v_conv_proj.weight"), nrm[2], b.vdyn.addr, false, "vdyn")?;
         }
         // short convolutions on K and V (dynamic taps on full-attention layers)
         let cnorm = if full { 1.0 / 3.0 } else { 1.0 / 5f32.sqrt() };
@@ -679,7 +698,7 @@ impl Engine {
 
         // gate, output projection, post-attention convolution
         k.ew(rec, 0, b.att.addr, b.gte.addr, b.att.addr, 3072, 0.0)?;
-        k.mmv(rec, lw.get("attn_output.weight"), b.att.addr, b.opre.addr, false)?;
+        k.mmv_l(rec, lw.get("attn_output.weight"), b.att.addr, b.opre.addr, false, "o")?;
         self.conv(k, rec, v, b.opre.addr, b.o.addr, lw.get("attn_post_conv.weight").addr, 0, D, 2048, 1.0 / 5f32.sqrt())?;
 
         // residual: the first layer of a block starts a new stream, its input joins the blocks
@@ -696,7 +715,7 @@ impl Engine {
             self.control(k, rec, lw, 3, b.mx.addr, msg(3))?;
         }
         k.rmsnorm(rec, b.mx.addr, b.xn.addr, Some(lw.get("ffn_norm.weight")), D)?;
-        k.mmv(rec, lw.get("ffn_gate_inp.weight"), b.xn.addr, b.rlog.addr, false)?;
+        k.mmv_l(rec, lw.get("ffn_gate_inp.weight"), b.xn.addr, b.rlog.addr, false, "router")?;
         let p = g.pipe("router", &[])?;
         let push = Push::new()
             .p(b.rlog.addr)
@@ -730,9 +749,9 @@ impl Engine {
         let p = g.pipe("ctrl", &[])?;
         let push = Push::new().p(cur).p(msg).p(b.cg.addr).p(b.cgain.addr).p(b.cforget.addr).p(k.tick).u(D as u32).u(D as u32).u(D as u32).u(0);
         rec.dispatch(g, &p, &push, (k.n as u32, 1, 1));
-        k.mmv(rec, lw.get(&format!("loop_{name}_ctrl_down.weight")), b.cg.addr, b.cgate.addr, false)?;
-        k.mmv(rec, lw.get(&format!("loop_{name}_ctrl_gain.weight")), b.cgate.addr, b.cgain.addr, false)?;
-        k.mmv(rec, lw.get(&format!("loop_{name}_ctrl_forget.weight")), b.cgate.addr, b.cforget.addr, false)?;
+        k.mmv_l(rec, lw.get(&format!("loop_{name}_ctrl_down.weight")), b.cg.addr, b.cgate.addr, false, "ctrl_down")?;
+        k.mmv_l(rec, lw.get(&format!("loop_{name}_ctrl_gain.weight")), b.cgate.addr, b.cgain.addr, false, "ctrl_gf")?;
+        k.mmv_l(rec, lw.get(&format!("loop_{name}_ctrl_forget.weight")), b.cgate.addr, b.cforget.addr, false, "ctrl_gf")?;
         let push = Push::new().p(cur).p(msg).p(b.cg.addr).p(b.cgain.addr).p(b.cforget.addr).p(k.tick).u(D as u32).u(D as u32).u(D as u32).u(1);
         rec.dispatch(g, &p, &push, (k.n as u32, 1, 1));
         Ok(())
@@ -889,7 +908,10 @@ impl Engine {
                     let mut b0 = 0;
                     while b0 < nout {
                         let nb = (nout - b0).min(16).next_power_of_two() as u32;
-                        let p = g.pipe("mmv", &[head.fmt, nb, 0, kh.emu_mode(head.fmt)])?;
+                        let v2 = !self.emu;
+                        let sp = gpu::mmv3_spec(head.row_bytes, head.k(), nb as usize);
+                        let p = if v2 { g.pipe("mmv3", &[head.fmt, nb, 0, sp[0], sp[1], tlds(), sp[2]])? } else { g.pipe("mmv", &[head.fmt, nb, 0, kh.emu_mode(head.fmt)])? };
+                        let wgs = if v2 { m_rows.div_ceil(sp[0] as usize) } else { m_rows };
                         let push = Push::new()
                             .p(head.addr)
                             .p(b.hg.addr)
@@ -910,7 +932,9 @@ impl Engine {
                             .f(1.0)
                             .u(0)
                             .p(b.tabs.addr);
-                        rec.dispatch(g, &p, &push, ((m_rows.min(32768)) as u32, m_rows.div_ceil(32768) as u32, 1));
+                        rec.tag = Some("head");
+                        rec.dispatch(g, &p, &push, ((wgs.min(32768)) as u32, wgs.div_ceil(32768) as u32, 1));
+                        rec.tag = None;
                         b0 += 16;
                     }
                     let _ = kh;

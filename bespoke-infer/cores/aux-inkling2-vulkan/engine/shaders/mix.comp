@@ -3,7 +3,7 @@
 // for each of nq queries: softmax over states of <state, query> / sqrt(D), output = sum p * normed state.
 // One workgroup per row. Up to 6 states and 4 queries.
 #include "common.glsl"
-layout(local_size_x = 256) in;
+layout(local_size_x = 1024) in;
 layout(push_constant, scalar) uniform P {
     uint64_t st[6];   // state base addresses, [rows][ld] each
     uint64_t q;       // queries [nq][D]
@@ -11,6 +11,7 @@ layout(push_constant, scalar) uniform P {
     uint64_t tick;
     uint ns, nq, D, ld, ldo, ostride, n;
 } p;
+shared float parts[32][30];
 shared float tots[32];
 shared float rms[6];
 shared float prob[4][6];
@@ -23,39 +24,52 @@ void main() {
     // per state: sum of squares and the dot with each query (on raw values; normalization folded in after)
     float part[32];
     for (uint k = 0u; k < 32u; ++k) part[k] = 0.0;
-    for (uint i = t; i < p.D; i += 256u) {
-        for (uint s = 0u; s < p.ns; ++s) {
-            float v = ldf(p.st[s], uint64_t(uint64_t(r) * p.ld + i));
-            part[s * 5u] += v * v;
-            for (uint qi = 0u; qi < p.nq; ++qi) part[s * 5u + 1u + qi] += v * F32(p.q).v[qi * p.D + i];
+    for (uint i = t; i < p.D; i += 1024u) {
+        // fixed trip counts (unrolled, so `part` stays in registers instead of scratch)
+        float qv[4];
+        for (uint qi = 0u; qi < 4u; ++qi) qv[qi] = qi < p.nq ? F32(p.q).v[qi * p.D + i] : 0.0;
+        for (uint s = 0u; s < 6u; ++s) {
+            if (s < p.ns) {
+                float v = ldf(p.st[s], uint64_t(uint64_t(r) * p.ld + i));
+                part[s * 5u] += v * v;
+                for (uint qi = 0u; qi < 4u; ++qi) part[s * 5u + 1u + qi] += v * qv[qi];
+            }
         }
     }
-    for (uint k = 0u; k < 30u; ++k) {
-        float v = wg_sum(part[k]);
-        if (t == 0u) tots[k] = v;
+    // one shared-memory pass for all 30 partial sums
+    for (uint k = 0u; k < 30u; ++k) part[k] = subgroupAdd(part[k]);   // unrolled
+    if (subgroupElect()) for (uint k = 0u; k < 30u; ++k) parts[gl_SubgroupID][k] = part[k];
+    barrier();
+    if (t < 30u) {
+        float v = 0.0;
+        for (uint s = 0u; s < gl_NumSubgroups; ++s) v += parts[s][t];
+        tots[t] = v;
     }
     barrier();
-    if (t == 0u) {
-        float tot[30];
-        for (uint k = 0u; k < 30u; ++k) tot[k] = tots[k];
-        for (uint s = 0u; s < p.ns; ++s) rms[s] = 1.0 / sqrt(tot[s * 5u] / float(p.D) + 1e-6);
+    if (t < p.nq) {
+        uint qi = t;
         float isd = 1.0 / sqrt(float(p.D));
-        for (uint qi = 0u; qi < p.nq; ++qi) {
-            float sc[6], m = -1e30;
-            for (uint s = 0u; s < p.ns; ++s) { sc[s] = tot[s * 5u + 1u + qi] * rms[s] * isd; m = max(m, sc[s]); }
-            float l = 0.0;
-            for (uint s = 0u; s < p.ns; ++s) { sc[s] = exp(sc[s] - m); l += sc[s]; }
-            for (uint s = 0u; s < p.ns; ++s) prob[qi][s] = sc[s] / l;
+        float sc[6], m = -1e30;
+        for (uint s = 0u; s < p.ns; ++s) {
+            float rr = 1.0 / sqrt(tots[s * 5u] / float(p.D) + 1e-6);
+            sc[s] = tots[s * 5u + 1u + qi] * rr * isd;
+            m = max(m, sc[s]);
         }
+        float l = 0.0;
+        for (uint s = 0u; s < p.ns; ++s) { sc[s] = exp(sc[s] - m); l += sc[s]; }
+        for (uint s = 0u; s < p.ns; ++s) prob[qi][s] = sc[s] / l;
     }
+    if (t < p.ns) rms[t] = 1.0 / sqrt(tots[t * 5u] / float(p.D) + 1e-6);
     barrier();
-    for (uint i = t; i < p.D; i += 256u) {
+    for (uint i = t; i < p.D; i += 1024u) {
         float v[6];
-        for (uint s = 0u; s < p.ns; ++s) v[s] = ldf(p.st[s], uint64_t(uint64_t(r) * p.ld + i)) * rms[s];
-        for (uint qi = 0u; qi < p.nq; ++qi) {
-            float o = 0.0;
-            for (uint s = 0u; s < p.ns; ++s) o += prob[qi][s] * v[s];
-            stf(p.dst, uint64_t(uint64_t(qi) * p.ostride + uint64_t(r) * p.ldo + i), o);
+        for (uint s = 0u; s < 6u; ++s) v[s] = s < p.ns ? ldf(p.st[s], uint64_t(uint64_t(r) * p.ld + i)) * rms[s] : 0.0;
+        for (uint qi = 0u; qi < 4u; ++qi) {
+            if (qi < p.nq) {
+                float o = 0.0;
+                for (uint s = 0u; s < 6u; ++s) if (s < p.ns) o += prob[qi][s] * v[s];
+                stf(p.dst, uint64_t(uint64_t(qi) * p.ostride + uint64_t(r) * p.ldo + i), o);
+            }
         }
     }
 }
