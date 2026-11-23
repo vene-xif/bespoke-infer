@@ -35,6 +35,18 @@ fn skip(what: &str) -> bool {
     std::env::var("AUX_SKIP").is_ok_and(|v| v.split(',').any(|x| x == what))
 }
 
+/// Minimum keys per full-attention chunk (decode partials; AUX_CKF overrides)
+fn ckf_min() -> usize {
+    std::env::var("AUX_CKF").ok().and_then(|v| v.parse().ok()).unwrap_or(512)
+}
+
+/// (keys per chunk, chunks) for `n` rows over up to `maxkeys` keys: the partials of all rows fit PART_BYTES
+fn attn_chunk(n: usize, maxkeys: usize, min: usize) -> (usize, usize) {
+    let nch_max = (PART_BYTES / (n * 8 * 392 * 4)).max(1);
+    let ck = maxkeys.div_ceil(nch_max).max(min).next_multiple_of(256);
+    (ck, maxkeys.div_ceil(ck))
+}
+
 fn gemm_min() -> usize {
     std::env::var("AUX_GEMM_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(16)
 }
@@ -878,13 +890,14 @@ impl Engine {
         for (k, &r) in b.outs.iter().enumerate() {
             w[OUTS_OFF + k] = r as u32;
         }
-        let chunking = |maxkeys: usize| -> (u32, u32) {
-            let nch_max = (PART_BYTES / (n * 8 * 392 * 4)).max(1);
-            let ck = maxkeys.div_ceil(nch_max).max(256).next_multiple_of(256);
-            (ck as u32, maxkeys.div_ceil(ck) as u32)
+        // chunks of >= 512 keys for full attention (fewer partials to merge, enough workgroups; attn3 takes up to 1024 keys
+        // per chunk, which holds for batches below the prefill threshold at any context), >= 256 for the sliding window
+        let chunking = |maxkeys: usize, min: usize| -> (u32, u32) {
+            let (ck, nch) = attn_chunk(n, maxkeys, min);
+            (ck as u32, nch as u32)
         };
-        let (ckf, nchf) = chunking(maxkeys_full);
-        let (cks, nchs) = chunking(maxkeys_swa);
+        let (ckf, nchf) = chunking(maxkeys_full, ckf_min());
+        let (cks, nchs) = chunking(maxkeys_swa, 256);
         w[4] = ckf;
         w[5] = nchf;
         w[6] = cks;
@@ -1089,6 +1102,13 @@ impl Engine {
                 .u(which)
                 .f(1.0 / (hp.hd as f32).sqrt());
             rec.dispatch(g, &pp, &pushp, (k.n.div_ceil(21) as u32, 8, 1));
+        } else if !self.emu && std::env::var("AUX_NO_ATTN3").is_err() {
+            // decode: a key per thread, K rows read whole (attn2 splits a key over 16 lanes)
+            // shared arrays sized for the largest chunk this batch size can produce at the longest context
+            let kmax = attn_chunk(k.n, MAXPAGES * 256, if which == 0 { ckf_min() } else { 256 }).0.next_power_of_two().clamp(256, 1024);
+            let sp = c.kvf.spec();
+            let p3 = g.pipe("attn3", &[sp[0], sp[1], kmax as u32])?;
+            rec.dispatch_indirect(g, &p3, &push, &c.mb[m].tick.sub(if which == 0 { 32 } else { 48 }, 12));
         } else {
             rec.dispatch_indirect(g, &p, &push, &c.mb[m].tick.sub(if which == 0 { 32 } else { 48 }, 12));
         }

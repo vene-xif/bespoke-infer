@@ -309,3 +309,20 @@
   KL / G3 / G4 unchanged.
 - **Verdict:** ADOPTED
 - **Commit:** this commit
+
+## L-018 · Decode stage grouping, attn3 for decode attention, Q4_K
+
+- **Date:** 2026-11-23
+- **Change:** q / k / v loop controls side by side for small batches (separate scratch sets), message and attention-input
+  depth mixes side by side, bias table + KV quantization in one stage, small-batch conv output + state commit in one
+  stage; Q4_K in mmv6 / mmv7 (three attn_q tensors ran mmv3); attn3: decode attention with a key per thread (K rows
+  read with 16-byte loads, scores against queries broadcast from shared memory, softmax in shared memory, V streamed
+  per dim with 8 keys per load batch), for full and sliding-window layers; full-attention chunks >= 512 keys
+  (attn3's shared arrays sized per batch bucket for the longest context).
+- **Result (k6v6, card B at 85 W):** decode 1 seq 42.8 -> 39.5 ms/token at depth 0; 32k 56.2 -> 46.4 ms; 131k
+  82.8 -> 59.6 ms (attention: full layers ~45 GB/s -> ~2x; sliding-window layers 7.5 ms -> part of attn3's total).
+  KL (decode path, 1024 positions) 0.0051; G3 / G4 bit-identical.
+- **Dead ends:** SiTU fused into the down mat-vec (per-workgroup recompute), mmv8 wave-staged IQ mat-vec, unaligned
+  dword loads (see kernel-kb deadends); stage fusions now save ~3 us each (a stage costs ~2-3 us).
+- **Verdict:** ADOPTED
+- **Commit:** this commit

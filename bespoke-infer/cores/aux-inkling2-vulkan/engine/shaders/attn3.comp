@@ -1,0 +1,182 @@
+#version 460
+// Decode attention for long contexts, one workgroup per (key chunk c, kv head g, row r) as attn2 (same indirect grid,
+// same partial output), 256 threads, chunks of up to KMAX keys. Phase 1: thread t owns keys k0 + t + 256 u: its K row is read with 16-byte loads
+// (consecutive keys are contiguous), dequantized and dotted with the 3 query heads of g (broadcast from shared memory);
+// score = dot * scale + relative bias. Phase 2: per-head max and exp in shared memory. Phase 3: thread t owns dim
+// t & 127 of the output and streams the V rows of half the keys (t >> 7 = parity), accumulating the 3 heads.
+#include "kv.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t q, tab, bkv, base, part, tick;
+    uint nmax, kind, slot, nsw, ring;
+    uint window, extent, which;
+    float scale;
+} p;
+layout(buffer_reference, scalar, buffer_reference_align = 16) buffer U4 { uvec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 8) buffer U2 { uvec2 v[]; };
+shared vec4 QS[3][32];
+layout(constant_id = 2) const uint KMAX = 512u;   // keys per chunk at most (a multiple of 256)
+shared float S[3][KMAX];
+shared uint64_t VA[KMAX];    // V row data address per key
+shared uint VC[KMAX];        // V scale offset from the data address (bytes)
+shared float red[3][4];
+shared vec4 acc2[128];
+
+void main() {
+    uint c = gl_WorkGroupID.x, g = gl_WorkGroupID.y, r = gl_WorkGroupID.z;
+    if (r >= tick_n(p.tick)) return;
+    uint ck = U32(p.tick).v[4u + 2u * p.which], nch = U32(p.tick).v[5u + 2u * p.which];
+    uint pos = row_pos(p.tick, r), base = row_base(p.tick, r), r0 = row_r0(p.tick, r);
+    uint64_t pt = row_pt(p.tick, r);
+    uint rs = row_ring(p.tick, r);
+    uint lo = (p.window != 0u && pos + 1u > p.window) ? pos + 1u - p.window : 0u;
+    uint k0 = lo + c * ck;
+    if (ck == 0u || c >= nch || k0 > pos) return;
+    uint k1 = min(pos + 1u, k0 + ck);
+    uint t = gl_LocalInvocationID.x;
+    if (t < 96u) QS[t >> 5][t & 31u] = V4(p.q + (uint64_t(r) * 3072u + (g * 3u + (t >> 5)) * 128u) * 4u).v[t & 31u];
+    barrier();
+    // phase 1: scores, keys k0 + t + 256 u (u < 4)
+    float mloc[3] = float[](-1e30, -1e30, -1e30);
+    for (uint u = 0u; u < KMAX / 256u; ++u) {
+    uint key = k0 + t + 256u * u;
+    bool valid = key < k1;
+    float s[3] = float[](-1e30, -1e30, -1e30);
+    uint64_t vdata = 0ul;
+    uint vsc = 0u;
+    if (valid) {
+        uint64_t kpl, vpl;
+        uint cap, idx;
+        if (key < base) {
+            Cache cc = Cache(p.base, p.kind, p.slot, p.nsw, p.ring);
+            cache_loc(cc, pt, rs, 0u, key, kpl, cap, idx);
+            cache_loc(cc, pt, rs, 1u, key, vpl, cap, idx);
+        } else {
+            kpl = batch_plane(p.bkv, p.nmax, 0u);
+            vpl = batch_plane(p.bkv, p.nmax, 1u);
+            cap = p.nmax; idx = r0 + (key - base);
+        }
+        uint64_t kd = kv_data(kpl, cap, 0u, g, idx);
+        uvec2 ksc = U2(kv_scale(kpl, cap, 0u, g, idx)).v[0];
+        vec4 ks = vec4(unpackHalf2x16(ksc.x), unpackHalf2x16(ksc.y));
+        float d0 = 0.0, d1 = 0.0, d2 = 0.0;
+        if (KQ == 8u) {
+            for (uint i = 0u; i < 8u; ++i) {   // 16 dims per 16-byte load
+                uvec4 w = U4(kd).v[i];
+                for (uint e = 0u; e < 4u; ++e) {
+                    uint word = w[e];
+                    vec4 kv4 = vec4(float(bitfieldExtract(int(word), 0, 8)), float(bitfieldExtract(int(word), 8, 8)),
+                                    float(bitfieldExtract(int(word), 16, 8)), float(bitfieldExtract(int(word), 24, 8))) * ks[i >> 1];
+                    uint qi = i * 4u + e;
+                    d0 += dot(kv4, QS[0][qi]); d1 += dot(kv4, QS[1][qi]); d2 += dot(kv4, QS[2][qi]);
+                }
+            }
+        } else {
+            // 6-bit: 16 dwords of low nibbles (dword l: dims 8l..8l+7), then 16 u16 of high bits
+            uvec4 hw[2];
+            hw[0] = U4(kd + 64u).v[0]; hw[1] = U4(kd + 64u).v[1];
+            for (uint i = 0u; i < 4u; ++i) {
+                uvec4 lw = U4(kd).v[i];
+                for (uint e = 0u; e < 4u; ++e) {
+                    uint l = i * 4u + e;   // dims 8l .. 8l+7
+                    uint lo4 = lw[e];
+                    uint hwd = hw[l >> 3][(l >> 1) & 3u];
+                    uint hi = (hwd >> (16u * (l & 1u))) & 0xFFFFu;
+                    float sc = ks[l >> 2];
+                    vec4 a = vec4(float(int(((lo4) & 15u) | ((hi & 3u) << 4)) - 32), float(int(((lo4 >> 4) & 15u) | (((hi >> 2) & 3u) << 4)) - 32),
+                                  float(int(((lo4 >> 8) & 15u) | (((hi >> 4) & 3u) << 4)) - 32), float(int(((lo4 >> 12) & 15u) | (((hi >> 6) & 3u) << 4)) - 32)) * sc;
+                    vec4 b = vec4(float(int(((lo4 >> 16) & 15u) | (((hi >> 8) & 3u) << 4)) - 32), float(int(((lo4 >> 20) & 15u) | (((hi >> 10) & 3u) << 4)) - 32),
+                                  float(int(((lo4 >> 24) & 15u) | (((hi >> 12) & 3u) << 4)) - 32), float(int(((lo4 >> 28) & 15u) | (((hi >> 14) & 3u) << 4)) - 32)) * sc;
+                    d0 += dot(a, QS[0][2u * l]) + dot(b, QS[0][2u * l + 1u]);
+                    d1 += dot(a, QS[1][2u * l]) + dot(b, QS[1][2u * l + 1u]);
+                    d2 += dot(a, QS[2][2u * l]) + dot(b, QS[2][2u * l + 1u]);
+                }
+            }
+        }
+        uint dist = min(pos - key, p.extent);
+        uint64_t tabr = (uint64_t(r) * 24u + g * 3u) * (p.extent + 1u) + dist;
+        s[0] = d0 * p.scale + ldf(p.tab, tabr);
+        s[1] = d1 * p.scale + ldf(p.tab, tabr + (p.extent + 1u));
+        s[2] = d2 * p.scale + ldf(p.tab, tabr + 2u * (p.extent + 1u));
+        vdata = kv_data(vpl, cap, 1u, g, idx);
+        vsc = uint(kv_scale(vpl, cap, 1u, g, idx) - vdata);
+    }
+    uint slot = t + 256u * u;
+    VA[slot] = vdata;
+    VC[slot] = vsc;
+    S[0][slot] = s[0]; S[1][slot] = s[1]; S[2][slot] = s[2];
+    for (uint h = 0u; h < 3u; ++h) mloc[h] = max(mloc[h], s[h]);
+    }
+    // phase 2: per-head max, exp, sum
+    float m[3], lsum[3];
+    for (uint h = 0u; h < 3u; ++h) {
+        float mx = subgroupMax(mloc[h]);
+        if (subgroupElect()) red[h][gl_SubgroupID] = mx;
+    }
+    barrier();
+    for (uint h = 0u; h < 3u; ++h) m[h] = max(max(red[h][0], red[h][1]), max(red[h][2], red[h][3]));
+    barrier();
+    float esum[3] = float[](0.0, 0.0, 0.0);
+    for (uint u = 0u; u < KMAX / 256u; ++u) {
+        uint slot = t + 256u * u;
+        bool valid = k0 + slot < k1;
+        for (uint h = 0u; h < 3u; ++h) {
+            float e = valid ? exp(S[h][slot] - m[h]) : 0.0;
+            S[h][slot] = e;
+            esum[h] += e;
+        }
+    }
+    for (uint h = 0u; h < 3u; ++h) {
+        float sm = subgroupAdd(esum[h]);
+        if (subgroupElect()) red[h][gl_SubgroupID] = sm;
+    }
+    barrier();
+    for (uint h = 0u; h < 3u; ++h) lsum[h] = (red[h][0] + red[h][1]) + (red[h][2] + red[h][3]);
+    // phase 3: V accumulation, thread (dim d, parity half)
+    uint d = t & 127u, half_ = t >> 7;
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0;
+    uint nk = k1 - k0;
+    // 8 keys per step: every load of the step is issued before the math
+    for (uint jb = half_; jb < nk; jb += 16u) {
+        uint lo4[8], hi[8], scw[8];
+        for (uint u = 0u; u < 8u; ++u) {
+            uint j = jb + 2u * u;
+            uint jj = j < nk ? j : half_;
+            uint64_t vd = VA[jj];
+            if (VQ == 8u) {
+                lo4[u] = U32(vd + (d & ~3u)).v[0];
+                hi[u] = 0u;
+            } else {
+                lo4[u] = U32(vd + 4u * (d >> 3)).v[0];
+                hi[u] = uint(U16(vd + 64u + 2u * (d >> 3)).v[0]);
+            }
+            scw[u] = uint(U16(vd + VC[jj] + 2u * (d >> 5)).v[0]);
+        }
+        for (uint u = 0u; u < 8u; ++u) {
+            uint j = jb + 2u * u;
+            if (j >= nk) break;
+            float v;
+            if (VQ == 8u) {
+                v = float(bitfieldExtract(int(lo4[u]), int(8u * (d & 3u)), 8));
+            } else {
+                uint e = d & 7u;
+                v = float(int(((lo4[u] >> (4u * e)) & 15u) | (((hi[u] >> (2u * e)) & 3u) << 4)) - 32);
+            }
+            v *= unpackHalf2x16(scw[u]).x;
+            a0 += S[0][j] * v; a1 += S[1][j] * v; a2 += S[2][j] * v;
+        }
+    }
+    if (half_ == 1u) acc2[d] = vec4(a0, a1, a2, 0.0);
+    barrier();
+    F32 dst = F32(p.part + (((uint64_t(r) * 8u + g) * nch + c) * 392u) * 4u);
+    if (half_ == 0u) {
+        vec4 o = acc2[d];
+        dst.v[8u + d] = a0 + o.x;
+        dst.v[8u + 128u + d] = a1 + o.y;
+        dst.v[8u + 256u + d] = a2 + o.z;
+    }
+    if (t == 0u) {
+        dst.v[0] = m[0]; dst.v[1] = m[1]; dst.v[2] = m[2];
+        dst.v[3] = lsum[0]; dst.v[4] = lsum[1]; dst.v[5] = lsum[2];
+    }
+}
