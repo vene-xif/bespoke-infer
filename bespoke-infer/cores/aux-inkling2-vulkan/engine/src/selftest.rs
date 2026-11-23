@@ -39,7 +39,7 @@ pub fn run(model: &Model, device: &str, filter: &str) -> Result<()> {
     let mut seed = 7u64;
     let mut fails = 0;
     for &(name, rows_limit) in cases {
-      for kern in ["mmv", "mmv3"] {
+      for kern in ["mmv", "mmv3", "mmv4"] {
         if !name.contains(filter) {
             continue;
         }
@@ -76,14 +76,21 @@ pub fn run(model: &Model, device: &str, filter: &str) -> Result<()> {
         let ldy = out_rows;
         if expert {
             let sp = gpu::mmv3_spec(rb, k, 1);
-            let p = if kern == "mmv" { g.pipe("mmv", &[fmt, 1, 1, 0])? } else { g.pipe("mmv3", &[fmt, 1, 1, sp[0], sp[1], 1, sp[2]])? };
-            let wgs = if kern == "mmv" { out_rows } else { out_rows.div_ceil(sp[0] as usize) };
+            let s4 = gpu::mmv4_spec(rb, k, 8);
+            let (p, wgs) = match kern {
+                "mmv" => (g.pipe("mmv", &[fmt, 1, 1, 0])?, out_rows),
+                "mmv3" => (g.pipe("mmv3", &[fmt, 1, 1, sp[0], sp[1], 1, sp[2]])?, out_rows.div_ceil(sp[0] as usize)),
+                _ => (g.pipe("mmv4", &[fmt, 1, s4[0], s4[1], s4[2], 0])?, out_rows.div_ceil(8)),
+            };
             let push = Push::new()
                 .p(w.addr).p(xs.addr).p(ys.addr).p(tick.addr).p(idb.addr).p(scale.addr)
                 .u(rb as u32).u(k as u32).u(out_rows as u32).u(nb as u32).u(k as u32).u(ldy as u32).u(1).u(eb as u32).u(0).u(0).f(1.0).u(0).p(tabs.addr);
             rec.dispatch(&g, &p, &push, (wgs as u32, 1, nb as u32));
         } else {
             let sp = gpu::mmv3_spec(rb, k, 4);
+            if kern == "mmv4" {
+                continue; // batch-1 kernel: covered by the expert cases and the bench
+            }
             let p = if kern == "mmv" { g.pipe("mmv", &[fmt, 4, 0, 0])? } else { g.pipe("mmv3", &[fmt, 4, 0, sp[0], sp[1], 1, sp[2]])? };
             let wgs = if kern == "mmv" { rows } else { rows.div_ceil(sp[0] as usize) };
             let push = Push::new()
@@ -181,8 +188,18 @@ pub fn bench(model: &Model, device: &str) -> Result<()> {
                 }
             }
         }
+        for r in [8u32, 16] {
+            let sp = gpu::mmv4_spec(rb, k, r as usize);
+            if (sp[0] * sp[1]) as usize * 4 <= 28 * 1024 && sp[2] <= 4 {
+                variants.push((format!("mmv4 R{r}"), "mmv4", vec![fmt, moe as u32, sp[0], sp[1], sp[2], 0], m.div_ceil(r as usize)));
+                for npw in [72u32, 144, 288] {
+                    variants.push((format!("mmv4p R{r} W{npw}"), "mmv4p", vec![fmt, moe as u32, sp[0], sp[1], sp[2], 1], npw as usize));
+                }
+            }
+        }
+        variants.retain(|v| v.1 != "mmv3" || !v.0.contains(' ') || v.0.ends_with("R8") || v.0.ends_with("R16"));
         for (label, kern, spec, wgs) in variants {
-            let p = g.pipe(kern, &spec)?;
+            let p = g.pipe(if kern == "mmv4p" { "mmv4" } else { kern }, &spec)?;
             let push = Push::new()
                 .p(w.addr).p(x.addr).p(y.addr).p(tick.addr).p(ids.addr).p(ones.addr)
                 .u(rb as u32).u(k as u32).u(m as u32).u(pairs).u(k as u32).u(m as u32).u(8).u(eb as u32).u(0).u(0).f(1.0).u(0).p(tabs.addr);
@@ -190,7 +207,8 @@ pub fn bench(model: &Model, device: &str) -> Result<()> {
             let reps = 20;
             rec.begin(&g, true)?;
             for _ in 0..reps {
-                rec.dispatch(&g, &p, &push, (wgs.min(32768) as u32, wgs.div_ceil(32768) as u32, pairs));
+                let grid = if kern == "mmv4p" { (wgs as u32, 1, 1) } else { (wgs.min(32768) as u32, wgs.div_ceil(32768) as u32, pairs) };
+                rec.dispatch(&g, &p, &push, grid);
             }
             rec.end(&g)?;
             gpu::submit(&g, g.cq, rec.cb, pool)?;

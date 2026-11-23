@@ -355,6 +355,22 @@ impl K<'_> {
         Ok(c)
     }
 
+    /// (pipeline, workgroups) for a tuned choice
+    /// (pipeline, workgroup grid) for a tuned choice; `pairs` = expert pairs (MoE) or 1
+    fn mmv_pipe(&self, t: &Tensor, moe: bool, nb: u32, ch: crate::tune::Choice, pairs: u32) -> Result<(Arc<gpu::Pipe>, (u32, u32, u32))> {
+        let m = t.rows();
+        let g2 = |wgs: usize| ((wgs.min(32768)) as u32, wgs.div_ceil(32768) as u32, if moe { pairs } else { 1 });
+        Ok(if ch == 0 {
+            (self.g().pipe("mmv", &[t.fmt, if moe { 1 } else { nb }, moe as u32, self.emu_mode(t.fmt)])?, g2(m))
+        } else if ch >= 100 {
+            let (spec, grid) = crate::tune::mmv4_choice(t, moe, ch, pairs);
+            (self.g().pipe("mmv4", &spec)?, grid)
+        } else {
+            let rw = ((t.row_bytes + 7) / 4) as u32;
+            (self.g().pipe("mmv3", &[t.fmt, if moe { 1 } else { nb }, moe as u32, ch, rw, tlds(), 0, 0])?, g2(m.div_ceil(ch as usize)))
+        })
+    }
+
     /// llama.cpp CPU vec_dot input rounding per weight format (oracle calibration, AUX_EMU=1)
     fn emu_mode(&self, fmt: u32) -> u32 {
         if !self.emu {
@@ -384,10 +400,9 @@ impl K<'_> {
         while b0 < self.n {
             let nb = (self.n - b0).min(16).next_power_of_two() as u32;
             let ch = if v2 { self.choice(t, false, nb)? } else { 0 };
-            let rw = ((t.row_bytes + 7) / 4) as u32;
-            let wgs = if ch > 0 { m.div_ceil(ch as usize) } else { m };
-            let groups = ((wgs.min(32768)) as u32, wgs.div_ceil(32768) as u32, 1);
-            let p = if ch > 0 { self.g().pipe("mmv3", &[t.fmt, nb, 0, ch, rw, tlds(), 0, 0])? } else { self.g().pipe("mmv", &[t.fmt, nb, 0, self.emu_mode(t.fmt)])? };
+            // mmv4 is a batch-1 kernel
+            let ch = if ch >= 100 && nb > 1 { 0 } else { ch };
+            let (p, groups) = self.mmv_pipe(t, false, nb, ch, 1)?;
             let push = Push::new()
                 .p(t.addr)
                 .p(x)
@@ -485,9 +500,7 @@ impl K<'_> {
         let kdim = t.k();
         let pairs = (self.n * self.hp.top_k) as u32;
         let ch = if !self.emu { self.choice(t, true, 1)? } else { 0 };
-        let rw = ((t.row_bytes + 7) / 4) as u32;
-        let p = if ch > 0 { self.g().pipe("mmv3", &[t.fmt, 1, 1, ch, rw, tlds(), 0, 0])? } else { self.g().pipe("mmv", &[t.fmt, 1, 1, self.emu_mode(t.fmt)])? };
-        let wgs = if ch > 0 { m.div_ceil(ch as usize) } else { m };
+        let (p, grid) = self.mmv_pipe(t, true, 1, ch, pairs)?;
         let push = Push::new()
             .p(t.addr)
             .p(x)
@@ -509,7 +522,7 @@ impl K<'_> {
             .u(self.hp.top_k as u32)
             .p(self.c.bufs.tabs.addr);
         rec.tag = Some(if xdiv == 1 { "moe_down" } else { "moe_gate_up" });
-        rec.dispatch(self.g(), &p, &push, (wgs.min(32768) as u32, wgs.div_ceil(32768) as u32, pairs));
+        rec.dispatch(self.g(), &p, &push, grid);
         rec.tag = None;
         Ok(())
     }
@@ -1044,9 +1057,8 @@ impl Engine {
                     while b0 < nout {
                         let nb = (nout - b0).min(16).next_power_of_two() as u32;
                         let ch = if !self.emu { kh.choice(head, false, nb)? } else { 0 };
-                        let rw = ((head.row_bytes + 7) / 4) as u32;
-                        let p = if ch > 0 { g.pipe("mmv3", &[head.fmt, nb, 0, ch, rw, tlds(), 0, 0])? } else { g.pipe("mmv", &[head.fmt, nb, 0, kh.emu_mode(head.fmt)])? };
-                        let wgs = if ch > 0 { m_rows.div_ceil(ch as usize) } else { m_rows };
+                        let ch = if ch >= 100 && nb > 1 { 0 } else { ch };
+                        let (p, hgrid) = kh.mmv_pipe(head, false, nb, ch, 1)?;
                         let push = Push::new()
                             .p(head.addr)
                             .p(b.hg.addr)
@@ -1068,7 +1080,7 @@ impl Engine {
                             .u(0x8000_0000)
                             .p(b.tabs.addr);
                         rec.tag = Some("head");
-                        rec.dispatch(g, &p, &push, ((wgs.min(32768)) as u32, wgs.div_ceil(32768) as u32, 1));
+                        rec.dispatch(g, &p, &push, hgrid);
                         rec.tag = None;
                         b0 += 16;
                     }

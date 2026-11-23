@@ -25,6 +25,15 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Timing only: decode steps of `seqs` sequences at a fake depth (KV pages allocated, contents irrelevant).
+    BenchDepth {
+        #[arg(long, default_value = "0,8192,32768,131072")]
+        depths: String,
+        #[arg(long, default_value_t = 1)]
+        seqs: usize,
+        #[arg(long, default_value_t = 16)]
+        steps: usize,
+    },
     /// State-move check (G4): park / unpark into another slot and checkpoint rollback must not change any logit.
     StateCheck {
         tokens: PathBuf,
@@ -92,6 +101,34 @@ enum Cmd {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
+        Cmd::BenchDepth { depths, seqs, steps } => {
+            let mut e = Engine::new(&cli.model, [&cli.card_a, &cli.card_b], seqs.max(2), cli.pool_pages)?;
+            for d in depths.split(',').map(|x| x.trim().parse::<usize>().unwrap()) {
+                let pages_per = (d + steps + 1).div_ceil(256);
+                anyhow::ensure!(pages_per * seqs <= e.npages(), "depth {d} x {seqs} needs {} pages, pool has {}", pages_per * seqs, e.npages());
+                for s in 0..seqs {
+                    e.set_pages(s, &((s * pages_per) as u32..((s + 1) * pages_per) as u32).collect::<Vec<_>>());
+                    e.reset_res(s)?;
+                }
+                let mut times = vec![];
+                for st in 0..steps {
+                    let rows: Vec<(usize, u32, u32)> = (0..seqs).map(|s| (s, (d + st) as u32, 1000 + st as u32)).collect();
+                    let t = std::time::Instant::now();
+                    if seqs >= 2 {
+                        let half = seqs.div_ceil(2);
+                        let b0 = Batch { rows: rows[..half].to_vec(), outs: (0..half).collect() };
+                        let b1 = Batch { rows: rows[half..].to_vec(), outs: (0..seqs - half).collect() };
+                        e.run_many(&[b0, b1])?;
+                    } else {
+                        e.run(&Batch { rows, outs: vec![0] })?;
+                    }
+                    times.push(t.elapsed().as_secs_f64() * 1e3);
+                }
+                times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                let med = times[times.len() / 2];
+                eprintln!("depth {d:7}: {seqs} seq: {med:.1} ms per step (median of {steps}), {:.1} tok/s aggregate", seqs as f64 * 1e3 / med);
+            }
+        }
         Cmd::StateCheck { tokens, prompt, steps } => {
             use bespoke_aux_inkling2::kv::Kv;
             let raw = std::fs::read(&tokens)?;

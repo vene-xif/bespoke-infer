@@ -7,14 +7,54 @@ use crate::model::Tensor;
 use anyhow::Result;
 use std::collections::BTreeMap;
 
-/// Kernel choice for a mat-vec: 0 = mmv (one row per wave, global loads), r > 0 = mmv3 with r rows per workgroup.
+/// Kernel choice for a mat-vec: 0 = mmv (one row per wave, global loads), 1..=64 = mmv3 with that many rows per
+/// workgroup, 100 + r = mmv4 (batch 1, x reused across r rows), 1000 + 10 r + i = persistent mmv4 with
+/// PERSIST_WGS[i] workgroups looping over the (row block, pair) items.
 pub type Choice = u32;
+
+pub const PERSIST_WGS: [u32; 3] = [72, 144, 288];
+
+/// (pipeline spec, workgroup grid) of an mmv4 choice for `items` (row blocks x pairs) work items
+pub fn mmv4_choice(t: &Tensor, moe: bool, c: Choice, pairs: u32) -> (Vec<u32>, (u32, u32, u32)) {
+    let (r, persist, npw) = if c >= 1000 { ((c - 1000) / 10, 1u32, PERSIST_WGS[((c - 1000) % 10) as usize]) } else { (c - 100, 0, 0) };
+    let sp = gpu::mmv4_spec(t.row_bytes, t.k(), r as usize);
+    let nblk = t.rows().div_ceil(r as usize) as u32;
+    let grid = if persist == 1 {
+        ((nblk * pairs).min(npw), 1, 1)
+    } else {
+        (nblk.min(32768), nblk.div_ceil(32768), if moe { pairs } else { 1 })
+    };
+    (vec![t.fmt, moe as u32, sp[0], sp[1], sp[2], persist], grid)
+}
 
 #[derive(Default)]
 pub struct Tune {
     pub map: BTreeMap<String, Choice>,
     pub path: Option<std::path::PathBuf>,
     pub dirty: bool,
+}
+
+fn mk_push(t: &Tensor, x: &crate::gpu::Slice, y: &crate::gpu::Slice, tick: &crate::gpu::Slice, ids: &crate::gpu::Slice, ones: u64, tabs: u64, k: usize, m: usize, n: u32) -> Push {
+    Push::new()
+        .p(t.addr)
+        .p(x.addr)
+        .p(y.addr)
+        .p(tick.addr)
+        .p(ids.addr)
+        .p(ones)
+        .u(t.row_bytes as u32)
+        .u(k as u32)
+        .u(m as u32)
+        .u(n)
+        .u(k as u32)
+        .u(m as u32)
+        .u(8)
+        .u(t.expert_bytes as u32)
+        .u(0)
+        .u(0)
+        .f(1.0)
+        .u(0)
+        .p(tabs)
 }
 
 pub fn key(t: &Tensor, moe: bool, nb: u32) -> String {
@@ -67,34 +107,45 @@ pub fn tune_one(g: &Gpu, t: &Tensor, moe: bool, nb: u32, tabs: u64, ones: u64) -
             cands.push(r);
         }
     }
+    if nb == 1 || moe {
+        for r in [4u32, 8, 16] {
+            let sp = gpu::mmv4_spec(t.row_bytes, k, r as usize);
+            if (sp[0] * sp[1]) as usize * 4 <= 28 * 1024 && sp[2] <= 4 {
+                cands.push(100 + r);
+            }
+        }
+    }
     for c in cands {
         let (pipe, wgs) = if c == 0 {
             (g.pipe("mmv", &[t.fmt, if moe { 1 } else { nb }, moe as u32, 0])?, m)
+        } else if c >= 100 {
+            let (spec, grid) = mmv4_choice(t, moe, c, pairs);
+            let p = g.pipe("mmv4", &spec)?;
+            let push = mk_push(t, &x, &y, &tick, &ids, ones, tabs, k, m, if moe { pairs } else { nb });
+            let mut rec = Rec::new(g, false)?;
+            rec.begin(g, true)?;
+            for _ in 0..8 {
+                rec.dispatch(g, &p, &push, grid);
+            }
+            rec.end(g)?;
+            gpu::submit(g, g.cq, rec.cb, fence)?;
+            gpu::wait(g, fence, 0)?;
+            let mut prof = BTreeMap::new();
+            rec.profile(g, &mut prof)?;
+            let (ns, cnt) = prof.values().next().copied().unwrap_or((f64::MAX, 1));
+            let per = ns / cnt as f64;
+            if per < best.0 {
+                best = (per, c);
+            }
+            unsafe { g.device.free_command_buffers(g.pool, &[rec.cb]) };
+            continue;
         } else {
             let rw = ((t.row_bytes + 7) / 4) as u32;
             (g.pipe("mmv3", &[t.fmt, if moe { 1 } else { nb }, moe as u32, c, rw, 1, 0, 0])?, m.div_ceil(c as usize))
         };
         let n = if moe { pairs } else { nb };
-        let push = Push::new()
-            .p(t.addr)
-            .p(x.addr)
-            .p(y.addr)
-            .p(tick.addr)
-            .p(ids.addr)
-            .p(ones)
-            .u(t.row_bytes as u32)
-            .u(k as u32)
-            .u(m as u32)
-            .u(n)
-            .u(k as u32)
-            .u(m as u32)
-            .u(8)
-            .u(t.expert_bytes as u32)
-            .u(0)
-            .u(0)
-            .f(1.0)
-            .u(0)
-            .p(tabs);
+        let _ = n;
+        let push = mk_push(t, &x, &y, &tick, &ids, ones, tabs, k, m, if moe { pairs } else { nb });
         let mut rec = Rec::new(g, false)?;
         rec.begin(g, true)?;
         for _ in 0..8 {

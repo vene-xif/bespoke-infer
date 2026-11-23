@@ -445,6 +445,12 @@ pub fn mmv3_spec(row_bytes: usize, k: usize, nb: usize) -> [u32; 3] {
     [r as u32, rw as u32, kx as u32]
 }
 
+/// mmv4 specialization for a weight row: [R rows per workgroup, shared words per row, units per thread]
+pub fn mmv4_spec(row_bytes: usize, k: usize, r: usize) -> [u32; 3] {
+    let rw = ((row_bytes + 7) / 4).next_multiple_of(4);
+    [r as u32, rw as u32, (k / 8).div_ceil(256) as u32]
+}
+
 /// Little-endian push constants with scalar layout (u64 aligned to 8, 32-bit to 4).
 #[derive(Default, Clone)]
 pub struct Push(pub Vec<u8>);

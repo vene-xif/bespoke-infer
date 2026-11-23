@@ -192,7 +192,8 @@ impl Model {
         names.extend(globals.iter().map(|n| (None, n.to_string())));
         let mut plan = Plan::new();
         for (_, n) in &names {
-            plan.add(self.gguf.info(n)?.nbytes);
+            // 64 bytes of slack: the staged mat-vecs load whole 16-byte quads past a row's end
+            plan.add(self.gguf.info(n)?.nbytes + 64);
         }
         let mut arena = Arena::new(Place::Device, 0);
         let slices = plan.commit(g, &mut arena)?;
