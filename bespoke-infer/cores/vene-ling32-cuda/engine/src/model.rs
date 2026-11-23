@@ -146,6 +146,10 @@ pub(crate) struct Moe {
     n_res: usize,
     /// host offset of this layer's blobs in the store (bytes)
     store_off: usize,
+    /// the adaptive cache (Hy4's hy_plan2): owner[slot], score[expert] (decayed routing frequency), stamp[slot]
+    owner: u64,
+    score: u64,
+    stamp: u64,
 }
 
 pub(crate) enum Ffn {
@@ -226,7 +230,21 @@ pub struct Options {
     pub reserve: usize,
 }
 
+/// The adaptive expert cache's shared state (LING_ADAPT=0: the static resident set, misses read in place).
+struct Adapt {
+    decay: f32,
+    /// the window counter slots are stamped with
+    win: u64,
+    stage: u64,
+    n_stage: usize,
+    jobs: u64,
+    njobs: u64,
+    /// hy_plan2 counters (u32): picks, uniques, missed uniques, missed picks, CPU uniques, skipped picks
+    pst: u64,
+}
+
 pub struct Model {
+    adapt: Option<Adapt>,
     pub dev: Dev,
     pub g: Geo,
     layers: Vec<Layer>,
@@ -288,6 +306,39 @@ fn place_resident(dev: &Dev, g: &Geo, layers: &mut [Layer], store: &Pinned, prof
     dev.sync()?;
     eprintln!("resident experts: {n_all} of {} ({:.1} %), {:.2} GB VRAM", cand.len(), 100.0 * n_all as f64 / cand.len() as f64, used as f64 / 1e9);
     Ok(())
+}
+
+/// The adaptive cache's per-layer state: owners from the resident set, scores warm-started from the profile (a total of
+/// 50 per layer, as Hy4), stamps zero.
+fn init_adapt(dev: &Dev, g: &Geo, layers: &mut [Layer], profile: Option<&std::path::Path>) -> Result<()> {
+    let counts: Option<Vec<u32>> = match profile {
+        Some(p) => Some(std::fs::read(p)?.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()),
+        None => None,
+    };
+    for (i, l) in layers.iter_mut().enumerate() {
+        let Ffn::Moe(m) = &mut l.ffn else { continue };
+        let slot: Vec<i32> = dev.dtoh(m.slot, g.n_exp)?;
+        let mut owner = vec![-1i32; m.n_res.max(1)];
+        for (e, &s) in slot.iter().enumerate() {
+            if s >= 0 {
+                owner[s as usize] = e as i32;
+            }
+        }
+        let mut sc = vec![0f32; g.n_exp];
+        if let Some(c) = &counts {
+            let c = &c[i * g.n_exp..(i + 1) * g.n_exp];
+            let tot: f64 = c.iter().map(|&v| v as f64).sum::<f64>().max(1.0);
+            for e in 0..g.n_exp {
+                sc[e] = (c[e] as f64 / tot * 50.0) as f32;
+            }
+        }
+        m.owner = dev.alloc(owner.len() * 4)?;
+        dev.htod(m.owner, &owner)?;
+        m.score = dev.alloc(g.n_exp * 4)?;
+        dev.htod(m.score, &sc)?;
+        m.stamp = dev.alloc_zeroed(m.n_res.max(1) * 4)?;
+    }
+    dev.sync()
 }
 
 fn mat(dev: &Dev, gg: &Gguf, name: &str, k: usize, n: usize) -> Result<Mat> {
@@ -428,6 +479,9 @@ impl Model {
                     vram: 0,
                     n_res: 0,
                     store_off: off,
+                    owner: 0,
+                    score: 0,
+                    stamp: 0,
                 })
             };
             layers.push(Layer {
@@ -490,12 +544,38 @@ impl Model {
         };
         dev.launch("ling_fill", (1, 1, 1), 64, 0, &[A::P(s.sinks), A::I(g.heads as i32), A::F(f32::NEG_INFINITY)])?;
         dev.sync()?;
+        let adapt = if std::env::var("LING_ADAPT").as_deref() != Ok("0") {
+            let n_stage: usize = std::env::var("LING_STAGE").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
+            let maxblob = layers.iter().filter_map(|l| if let Ffn::Moe(m) = &l.ffn { Some(m.blob) } else { None }).max().unwrap_or(0);
+            Some(Adapt {
+                decay: std::env::var("LING_DECAY").ok().and_then(|v| v.parse().ok()).unwrap_or(0.95),
+                win: dev.alloc_zeroed(64)?,
+                stage: dev.alloc(n_stage * maxblob)?,
+                n_stage,
+                jobs: dev.alloc_zeroed(2 * W * g.n_used * 8)?,
+                njobs: dev.alloc_zeroed(64)?,
+                pst: dev.alloc_zeroed(64)?,
+            })
+        } else {
+            None
+        };
         if let Some(pf) = &o.profile {
             place_resident(&dev, &g, &mut layers, &store, pf, o.reserve)?;
         }
+        if adapt.is_some() {
+            init_adapt(&dev, &g, &mut layers, o.profile.as_deref())?;
+        }
         let (free, _) = dev.mem_info()?;
         eprintln!("loaded in {:.1} s, {} MB VRAM free", t0.elapsed().as_secs_f64(), free >> 20);
-        Ok(Model { dev, g, layers, s, out, out_norm, embd, _store: store, max_ctx: o.max_ctx, n_past: 0, ws_chunks })
+        Ok(Model { adapt, dev, g, layers, s, out, out_norm, embd, _store: store, max_ctx: o.max_ctx, n_past: 0, ws_chunks })
+    }
+
+    /// hy_plan2's counters since the last call (picks, uniques, missed uniques, missed picks), reset after.
+    pub fn cache_stats(&self) -> Result<[u32; 4]> {
+        let Some(ad) = &self.adapt else { return Ok([0; 4]) };
+        let v: Vec<u32> = self.dev.dtoh(ad.pst, 6)?;
+        self.dev.memset(ad.pst, 0, 64)?;
+        Ok([v[0], v[1], v[2], v[3]])
     }
 
     /// Forget the sequence (states and caches are overwritten from position 0).
@@ -590,9 +670,19 @@ impl Model {
                         &[A::P(s.rl), A::P(m.bias), A::I(g.n_group as i32), A::I(g.topk_group as i32), A::I(nr as i32), A::F(g.route_scale),
                           A::P(s.rid), A::P(s.rw)])?;
         self.dev.memset(s.un, 0, W * 8 * 4)?;
-        self.dev.launch("hy_plan", (1, 1, 1), 128, 0,
-                        &[A::P(s.rid), A::I(nq as i32), A::P(m.slot), A::P(m.vram), A::P(m.host), A::L(m.blob as i64), A::P(s.ue), A::P(s.uq),
-                          A::P(s.un), A::P(s.addr), A::P(s.nu), A::I(m.n_res as i32), A::P(0)])?;
+        if let Some(ad) = &self.adapt {
+            self.dev.launch("hy_plan2", (1, 1, 1), 512, 0,
+                            &[A::P(s.rid), A::I(nq as i32), A::I(t as i32), A::P(m.slot), A::P(m.owner), A::P(m.score), A::P(m.stamp),
+                              A::P(ad.win), A::I(m.n_res as i32), A::F(ad.decay), A::P(m.vram), A::P(ad.stage), A::P(m.host),
+                              A::L(m.blob as i64), A::P(s.ue), A::P(s.uq), A::P(s.un), A::P(s.addr), A::P(ad.jobs), A::P(ad.njobs),
+                              A::I(g.n_exp as i32), A::I(ad.n_stage as i32), A::I(1000), A::I(0), A::P(0), A::P(s.rw), A::P(s.xn),
+                              A::I(h as i32), A::P(ad.njobs + 16), A::I(0), A::P(ad.pst), A::I(m.n_res as i32), A::P(0), A::F(0.0)])?;
+            self.dev.launch("hy_fetch", (32, nq as u32, 1), 256, 0, &[A::P(ad.jobs), A::P(ad.njobs), A::L(m.blob as i64)])?;
+        } else {
+            self.dev.launch("hy_plan", (1, 1, 1), 128, 0,
+                            &[A::P(s.rid), A::I(nq as i32), A::P(m.slot), A::P(m.vram), A::P(m.host), A::L(m.blob as i64), A::P(s.ue), A::P(s.uq),
+                              A::P(s.un), A::P(s.addr), A::P(s.nu), A::I(m.n_res as i32), A::P(0)])?;
+        }
         self.dev.launch(&format!("ling_moe_gu_f_{}", suffix(m.tg)?), (g.expert_ff.div_ceil(8) as u32, nq as u32, 1), 256, 0,
                         &[A::P(s.xn), A::P(s.uq), A::P(s.un), A::P(s.addr), A::I(nr as i32), A::L(m.gate_bytes as i64), A::L(m.g_row as i64),
                           A::I(h as i32), A::I(g.expert_ff as i32), A::F(exp_lim), A::P(s.hbuf)])?;
@@ -627,6 +717,9 @@ impl Model {
             self.dev.htod(s.ids, &idv)?;
             self.dev.htod(s.pos, &pos)?;
             self.dev.htod(s.nk, &nk)?;
+            if let Some(ad) = &self.adapt {
+                self.dev.launch("hy_tick", (1, 1, 1), 1, 0, &[A::P(ad.win)])?;
+            }
             self.dev.launch("ling_embed_bf16", (h.div_ceil(256) as u32, t as u32, 1), 256, 0,
                             &[A::P(self.embd.dev), A::P(s.ids), A::I(h as i32), A::P(s.x)])?;
             for l in &self.layers {

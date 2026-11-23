@@ -119,6 +119,11 @@ fn main() -> Result<()> {
                 }
             }
             let td = t1.elapsed().as_secs_f64();
+            let cs = model.cache_stats()?;
+            if cs[0] > 0 {
+                eprintln!("expert picks {} uniques {} missed uniques {} missed picks {} (hit rate {:.3})", cs[0], cs[1], cs[2], cs[3],
+                          1.0 - cs[3] as f64 / cs[0] as f64);
+            }
             println!("{}", tok.decode(&gen).context("decode")?);
             eprintln!("prefill {:.1} tok/s, decode {:.2} tok/s", ids.len() as f64 / tp, (gen.len() - 1) as f64 / td);
         }
