@@ -3,6 +3,8 @@
 //   out[t] = (x[t] + sum_j w[c][j] * x[t-3+j] + [dynamic] sum_lag tap[t][lag][head(c)] * x[t-lag]) * norm
 // x[t-k] for k beyond the batch comes from the sequence's conv state (last 3 inputs, oldest first).
 // mode 0: compute out; mode 1: commit the state (per sequence and channel) after the batch.
+// flags: 1 = y += out (residual) instead of y = out; 2 = x is the weighted sum of routed expert outputs,
+// x[r][c] = sum_e rw[r][e] * dn[r * k + e][c] (the MoE combine).
 #include "common.glsl"
 layout(local_size_x = 256) in;
 layout(push_constant, scalar) uniform P {
@@ -15,7 +17,17 @@ layout(push_constant, scalar) uniform P {
     uint hd;         // channels per head of the dynamic taps; 0: static convolution
     uint mode;
     float norm;
+    uint64_t dn, rw;
+    uint flags, k;
 } p;
+float xin(uint row, uint c) {
+    if ((p.flags & 2u) != 0u) {
+        float s = 0.0;
+        for (uint e = 0u; e < p.k; ++e) s += F32(p.rw).v[row * p.k + e] * ldf(p.dn, uint64_t((uint64_t(row) * p.k + e) * p.ld + c));
+        return s;
+    }
+    return ldf(p.x, uint64_t(row) * p.ld + c);
+}
 float past(uint seq, uint tap, uint c) {
     // tap 0 = oldest (t-3), 2 = newest (t-1); layout [3][totC]
     uint totc = p.sstride / 3u;
@@ -32,7 +44,7 @@ void main() {
         float xs[4];   // xs[k] = x[t-k]
         for (int k = 0; k < 4; ++k) {
             int j = i - k;
-            if (j >= 0) xs[k] = ldf(p.x, uint64_t(r0 + uint(j)) * p.ld + c);
+            if (j >= 0) xs[k] = xin(r0 + uint(j), c);
             else xs[k] = past(seq, uint(3 + j), c);
         }
         float o = 0.0;
@@ -41,14 +53,17 @@ void main() {
             uint h = c / p.hd;
             for (uint lag = 0u; lag < 4u; ++lag) o += xs[lag] * ldf(p.dyn, uint64_t(uint64_t(r) * p.ldd + h * 4u + lag));
         }
-        stf(p.y, uint64_t(uint64_t(r) * p.ld + c), (xs[0] + o) * p.norm);
+        uint64_t yi = uint64_t(r) * p.ld + c;
+        float res = (xs[0] + o) * p.norm;
+        if ((p.flags & 1u) != 0u) res = ldf(p.y, yi) + res;
+        stf(p.y, yi, res);
     } else {
         if (i != 0) return;   // one invocation per (sequence, channel): the sequence's first row
         float h[3];
         for (uint k = 0u; k < 3u; ++k) {
             // new tap k holds x at relative index ns - 3 + k
             int j = int(ns) - 3 + int(k);
-            if (j >= 0) h[k] = ldf(p.x, uint64_t(r0 + uint(j)) * p.ld + c);
+            if (j >= 0) h[k] = xin(r0 + uint(j), c);
             else h[k] = past(seq, uint(int(k) + int(ns)), c);
         }
         uint totc = p.sstride / 3u;

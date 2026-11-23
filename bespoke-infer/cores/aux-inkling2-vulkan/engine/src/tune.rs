@@ -18,7 +18,7 @@ pub const PERSIST_WGS: [u32; 3] = [72, 144, 288];
 pub fn mmv6_choice(t: &Tensor, moe: bool, c: Choice, pairs: u32) -> (Vec<u32>, (u32, u32, u32)) {
     let wv = c - 3000;
     let wgs = t.rows().div_ceil(8 * wv as usize) as u32;
-    (vec![t.fmt, moe as u32, (t.k() / 32) as u32, 1, wv, 64 * wv, 0, 0, 2, 0], (wgs.min(32768), wgs.div_ceil(32768), if moe { pairs } else { 1 }))
+    (gpu::mmv6_spec(t.fmt, moe, t.k(), wv), (wgs.min(32768), wgs.div_ceil(32768), if moe { pairs } else { 1 }))
 }
 
 /// (pipeline spec, workgroup grid) of an mmv4 choice for `items` (row blocks x pairs) work items
@@ -65,7 +65,7 @@ fn mk_push(t: &Tensor, x: &crate::gpu::Slice, y: &crate::gpu::Slice, tick: &crat
 }
 
 /// Bump when the candidate set changes, so cached choices are re-tuned.
-const CANDIDATES_VERSION: u32 = 4;
+const CANDIDATES_VERSION: u32 = 6;
 
 pub fn key(t: &Tensor, moe: bool, nb: u32) -> String {
     format!("v{CANDIDATES_VERSION}-f{}-k{}-m{}-rb{}-{}-nb{}", t.fmt, t.k(), t.rows(), t.row_bytes, if moe { "moe" } else { "dense" }, nb)
@@ -117,8 +117,8 @@ pub fn tune_one(g: &Gpu, t: &Tensor, moe: bool, nb: u32, tabs: u64, ones: u64) -
             cands.push(r);
         }
     }
-    if (nb == 1 || moe) && gpu::mmv6_fmt(t.fmt) && t.k() % 32 == 0 && t.k() <= 8192 {
-        for wv in [4u32, 8] {
+    if (nb == 1 || moe) && gpu::mmv6_fmt(t.fmt) && t.k() % 256 == 0 && t.k() <= 8192 || moe && gpu::mmv6_fmt(t.fmt) && t.k() % 32 == 0 {
+        for wv in [1u32, 2, 4, 8] {
             cands.push(3000 + wv);
         }
     }

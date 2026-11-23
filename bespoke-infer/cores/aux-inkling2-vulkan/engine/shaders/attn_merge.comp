@@ -1,8 +1,9 @@
 #version 460
-// Merge the chunk partials of each (row, query head) with the zero-logit sink: out = sum acc e^(m-M) / (sum l e^(m-M) + e^-M).
+// Merge the chunk partials of each (row, query head) with the zero-logit sink: out = sum acc e^(m-M) / (sum l e^(m-M) + e^-M),
+// times sigmoid(gate) (the attention output gate, [rows][3072]).
 #include "common.glsl"
 layout(local_size_x = 128) in;
-layout(push_constant, scalar) uniform P { uint64_t part, dst, tick; uint window, which, rot; } p;
+layout(push_constant, scalar) uniform P { uint64_t part, dst, tick, gate; uint window, which, rot; } p;
 shared float H[128];
 void main() {
     uint r = gl_WorkGroupID.x, h = gl_WorkGroupID.y;
@@ -36,5 +37,6 @@ void main() {
         }
         o = H[d] * 0.08838834764831845;
     }
-    stf(p.dst, uint64_t(uint64_t(r) * 3072u + h * 128u + d), o);
+    uint64_t oi = uint64_t(r) * 3072u + h * 128u + d;
+    stf(p.dst, oi, o * sigmoid(ldf(p.gate, oi)));
 }

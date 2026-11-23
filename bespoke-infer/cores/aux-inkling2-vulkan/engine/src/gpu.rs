@@ -451,9 +451,14 @@ pub fn mmv4_spec(row_bytes: usize, k: usize, r: usize) -> [u32; 3] {
     [r as u32, rw as u32, (k / 8).div_ceil(256) as u32]
 }
 
-/// Formats mmv6 decodes (IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ4_NL / NVFP4)
+/// Formats mmv6 decodes (Q8_0 / Q5_K / Q6_K / IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ4_NL / NVFP4)
 pub fn mmv6_fmt(fmt: u32) -> bool {
-    (6..=11).contains(&fmt)
+    fmt == 2 || (4..=11).contains(&fmt)
+}
+
+/// mmv6 specialization: [fmt, moe, groups, tables in LDS, waves, workgroup size, unroll, sign mode, x layout, knock-out]
+pub fn mmv6_spec(fmt: u32, moe: bool, k: usize, waves: u32) -> Vec<u32> {
+    vec![fmt, moe as u32, (k / 32) as u32, (6..=11).contains(&fmt) as u32, waves, 64 * waves, 0, 0, 2, 0]
 }
 
 /// Little-endian push constants with scalar layout (u64 aligned to 8, 32-bit to 4).
@@ -486,7 +491,9 @@ impl Push {
     }
 }
 
-/// A command buffer being recorded. Every dispatch is followed by a compute barrier (correct before fast).
+/// A command buffer being recorded. Every dispatch is followed by a barrier (correct before fast), emitted lazily
+/// before the next command with the stages that command needs: compute only between dispatches, transfer stages
+/// only around copies, the indirect-argument stage only before an indirect dispatch.
 pub struct Rec {
     pub cb: vk::CommandBuffer,
     pub dispatches: usize,
@@ -497,6 +504,16 @@ pub struct Rec {
     pub tag: Option<&'static str>,
     /// inside a group, dispatches are independent: no barrier between them (one at group_end)
     pub grouped: bool,
+    /// a barrier is owed before the next command; writes since the last barrier came from (compute, transfer)
+    pending: bool,
+    wrote: (bool, bool),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Next {
+    Dispatch,
+    Indirect,
+    Copy,
 }
 
 impl Rec {
@@ -513,7 +530,7 @@ impl Rec {
     pub fn new(g: &Gpu, transfer: bool) -> Result<Rec> {
         let pool = if transfer { g.tpool } else { g.pool };
         let cb = unsafe { g.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1))? }[0];
-        Ok(Rec { cb, dispatches: 0, step: None, on_step: None, prof: None, tag: None, grouped: false })
+        Ok(Rec { cb, dispatches: 0, step: None, on_step: None, prof: None, tag: None, grouped: false, pending: false, wrote: (false, false) })
     }
 
     pub fn begin(&mut self, g: &Gpu, prof: bool) -> Result<()> {
@@ -522,6 +539,8 @@ impl Rec {
             g.device.begin_command_buffer(self.cb, &vk::CommandBufferBeginInfo::default())?;
         }
         self.dispatches = 0;
+        self.pending = false;
+        self.wrote = (false, false);
         if prof {
             if self.prof.is_none() {
                 let qp = unsafe {
@@ -541,21 +560,39 @@ impl Rec {
         Ok(())
     }
 
-    pub fn barrier(&mut self, g: &Gpu) {
-        let mb = [vk::MemoryBarrier::default()
-            .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
-            .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE)];
-        unsafe {
-            g.device.cmd_pipeline_barrier(
-                self.cb,
-                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::DRAW_INDIRECT,
-                vk::DependencyFlags::empty(),
-                &mb,
-                &[],
-                &[],
-            )
+    pub fn barrier(&mut self, _g: &Gpu) {
+        self.pending = true;
+    }
+
+    /// Emit the owed barrier for the next command (nothing if none is owed).
+    fn sync(&mut self, g: &Gpu, next: Next) {
+        if !self.pending {
+            return;
+        }
+        self.pending = false;
+        let (mut src_stage, mut src_access) = (vk::PipelineStageFlags::empty(), vk::AccessFlags::empty());
+        if self.wrote.0 {
+            src_stage |= vk::PipelineStageFlags::COMPUTE_SHADER;
+            src_access |= vk::AccessFlags::SHADER_WRITE;
+        }
+        if self.wrote.1 {
+            src_stage |= vk::PipelineStageFlags::TRANSFER;
+            src_access |= vk::AccessFlags::TRANSFER_WRITE;
+        }
+        self.wrote = (false, false);
+        if src_stage.is_empty() {
+            return;
+        }
+        let (dst_stage, dst_access) = match next {
+            Next::Dispatch => (vk::PipelineStageFlags::COMPUTE_SHADER, vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE),
+            Next::Indirect => (
+                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::DRAW_INDIRECT,
+                vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::INDIRECT_COMMAND_READ,
+            ),
+            Next::Copy => (vk::PipelineStageFlags::TRANSFER, vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE),
         };
+        let mb = [vk::MemoryBarrier::default().src_access_mask(src_access).dst_access_mask(dst_access)];
+        unsafe { g.device.cmd_pipeline_barrier(self.cb, src_stage, dst_stage, vk::DependencyFlags::empty(), &mb, &[], &[]) };
     }
 
     fn stamp(&mut self, g: &Gpu, name: &'static str) {
@@ -572,6 +609,8 @@ impl Rec {
         if groups.0 == 0 || groups.1 == 0 || groups.2 == 0 {
             return;
         }
+        self.sync(g, Next::Dispatch);
+        self.wrote.0 = true;
         let d = &g.device;
         unsafe {
             d.cmd_bind_pipeline(self.cb, vk::PipelineBindPoint::COMPUTE, p.pipeline);
@@ -610,6 +649,8 @@ impl Rec {
 
     /// Dispatch with the group counts read from `args` (3 x u32) at dispatch time.
     pub fn dispatch_indirect(&mut self, g: &Gpu, p: &Pipe, push: &Push, args: &Slice) {
+        self.sync(g, Next::Indirect);
+        self.wrote.0 = true;
         let d = &g.device;
         unsafe {
             d.cmd_bind_pipeline(self.cb, vk::PipelineBindPoint::COMPUTE, p.pipeline);
@@ -628,6 +669,8 @@ impl Rec {
         if bytes == 0 {
             return;
         }
+        self.sync(g, Next::Copy);
+        self.wrote.1 = true;
         let region = [vk::BufferCopy::default().src_offset(src.off as u64).dst_offset(dst.off as u64).size(bytes as u64)];
         unsafe { g.device.cmd_copy_buffer(self.cb, src.buf, dst.buf, &region) };
         self.barrier(g);
@@ -638,6 +681,8 @@ impl Rec {
 
     /// Make shader / transfer writes visible to the host before the submission's fence signals.
     pub fn host_barrier(&mut self, g: &Gpu) {
+        self.pending = false;
+        self.wrote = (false, false);
         let mb = [vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
             .dst_access_mask(vk::AccessFlags::HOST_READ)];

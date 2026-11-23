@@ -96,6 +96,14 @@ pub struct Visit {
     pub conv: usize,
 }
 
+/// Convolution input / output options: `acc` adds the output into y (residual); `comb` = (dn, rw, k) makes the input the
+/// weighted sum of the k routed expert outputs.
+#[derive(Clone, Copy, Default)]
+struct ConvIn {
+    acc: bool,
+    comb: Option<(u64, u64, u32)>,
+}
+
 pub fn slot_layer(s: usize) -> (usize, usize) {
     if s < 24 {
         (s, 1)
@@ -124,6 +132,8 @@ pub struct Bufs {
     pub x: Slice,
     pub inp: [Slice; 3],
     pub nrm: [Slice; 3],
+    /// depth-mix partial sums [rows][D / 256][60]
+    pub mixp: Slice,
     pub msgs: Slice,
     pub cg: Slice,
     pub cgate: Slice,
@@ -274,6 +284,7 @@ impl Card {
                 [all.sub(0, n * D * 4), all.sub(n * D * 4, n * D * 4), all.sub(2 * n * D * 4, n * D * 4)]
             },
             nrm: [alloc_f32(s, &g, n * D)?, alloc_f32(s, &g, n * D)?, alloc_f32(s, &g, n * D)?],
+            mixp: alloc_f32(s, &g, n * D.div_ceil(256) * 60)?,
             msgs: alloc_f32(s, &g, 4 * n * D)?,
             cg: alloc_f32(s, &g, n * 2 * D)?,
             cgate: alloc_f32(s, &g, n * 64)?,
@@ -602,15 +613,30 @@ impl K<'_> {
         rec.copy(self.g(), src, dst, self.n * floats_per_row * 4);
     }
 
-    pub fn mix(&self, rec: &mut Rec, states: &[u64], q: u64, nq: usize, dst: u64, ostride: usize) -> Result<()> {
-        ensure!(states.len() <= 6 && nq <= 4);
-        let p = self.g().pipe("mix", &[])?;
+    /// Depth mix (mix_a: partial sums per 256-wide slice, mix_b: outputs); `norm` = (gains per query, eps) RMS-norms
+    /// each output (the following input norm).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mix(&self, rec: &mut Rec, states: &[u64], q: u64, nq: usize, dst: u64, ostride: usize, norm: Option<([u64; 3], f32)>) -> Result<()> {
+        ensure!(states.len() <= 6 && nq <= 4 && (norm.is_none() || nq <= 3));
+        let st: Vec<u64> = (0..6).map(|i| states.get(i).copied().unwrap_or(states[0])).collect();
+        let slices = D.div_ceil(256) as u32;
+        let part = self.c.bufs.mixp.addr;
+        let pa = self.g().pipe("mix_a", &[])?;
         let mut push = Push::new();
-        for i in 0..6 {
-            push = push.p(states.get(i).copied().unwrap_or(states[0]));
+        for a in &st {
+            push = push.p(*a);
         }
-        push = push.p(q).p(dst).p(self.tick).u(states.len() as u32).u(nq as u32).u(D as u32).u(D as u32).u(D as u32).u(ostride as u32).u(0);
-        rec.dispatch(self.g(), &p, &push, (self.n as u32, 1, 1));
+        push = push.p(q).p(part).p(self.tick).u(states.len() as u32).u(nq as u32).u(D as u32);
+        rec.dispatch(self.g(), &pa, &push, (self.n as u32, slices, 1));
+        let pb = self.g().pipe("mix_b", &[])?;
+        let (nw, eps) = norm.unwrap_or(([q; 3], 0.0));
+        let mut push = Push::new();
+        for a in &st {
+            push = push.p(*a);
+        }
+        push = push.p(q).p(dst).p(self.tick).p(part).p(nw[0]).p(nw[1]).p(nw[2]);
+        push = push.u(states.len() as u32).u(nq as u32).u(D as u32).u(ostride as u32).f(eps);
+        rec.dispatch(self.g(), &pb, &push, (self.n as u32, slices, 1));
         Ok(())
     }
 }
@@ -761,44 +787,40 @@ impl Engine {
 
         // loop messages: mix(bank = [b12 of the previous pass], previous pass output) with 4 queries (q, k, v, ffn)
         if messages {
-            k.mix(rec, &[mbb.bank_b12.addr, mbb.bank_out.addr], lw.get("loop_msg_query.weight").addr, 4, b.msgs.addr, NMAX * D)?;
+            k.mix(rec, &[mbb.bank_b12.addr, mbb.bank_out.addr], lw.get("loop_msg_query.weight").addr, 4, b.msgs.addr, NMAX * D, None)?;
         }
         let msg = |j: usize| b.msgs.addr + (j * NMAX * D * 4) as u64;
 
-        // attention inputs
+        // attention inputs, RMS-normed: the norm is fused into the depth mix, or into the loop controls on passes 2-3
         let nq = if full { 3 } else { 1 };
+        let gains: [u64; 3] = if full {
+            [lw.get("attn_q_inp_norm.weight").addr, lw.get("attn_k_inp_norm.weight").addr, lw.get("attn_v_inp_norm.weight").addr]
+        } else {
+            [lw.get("attn_norm.weight").addr; 3]
+        };
         let mut src = [b.x.addr; 3];
-        if let Some(rq) = lw.opt("attn_res_query.weight") {
-            k.mix(rec, &[blocks_before.as_slice(), &[b.x.addr]].concat(), rq.addr, nq, b.inp[0].addr, NMAX * D)?;
+        let rq = lw.opt("attn_res_query.weight");
+        if let Some(rq) = rq {
+            let norm = if messages { None } else { Some((gains, hp.eps)) };
+            k.mix(rec, &[blocks_before.as_slice(), &[b.x.addr]].concat(), rq.addr, nq, b.inp[0].addr, NMAX * D, norm)?;
             for j in 0..3 {
                 src[j] = b.inp[if full { j } else { 0 }].addr;
             }
         }
-        if messages {
-            // the controls make the three inputs differ: give each its own buffer
+        let nrm = if messages {
+            // each control reads its input and writes the gated, normed result (inputs are not modified)
             for j in 0..3 {
-                if src[j] != b.inp[j].addr {
-                    k.ew(rec, 2, src[j], 0, b.inp[j].addr, D, 0.0)?;
-                    src[j] = b.inp[j].addr;
-                }
-            }
-            for j in 0..3 {
-                self.control(k, rec, lw, j, src[j], msg(j))?;
-            }
-        }
-        let nrm = if full {
-            k.rmsnorm(rec, src[0], b.nrm[0].addr, Some(lw.get("attn_q_inp_norm.weight")), D)?;
-            k.rmsnorm(rec, src[1], b.nrm[1].addr, Some(lw.get("attn_k_inp_norm.weight")), D)?;
-            k.rmsnorm(rec, src[2], b.nrm[2].addr, Some(lw.get("attn_v_inp_norm.weight")), D)?;
-            [b.nrm[0].addr, b.nrm[1].addr, b.nrm[2].addr]
-        } else if messages {
-            for j in 0..3 {
-                k.rmsnorm(rec, src[j], b.nrm[j].addr, Some(lw.get("attn_norm.weight")), D)?;
+                self.control(k, rec, lw, j, src[j], msg(j), Some((b.nrm[j].addr, gains[j])))?;
             }
             [b.nrm[0].addr, b.nrm[1].addr, b.nrm[2].addr]
+        } else if rq.is_some() {
+            src
         } else {
-            k.rmsnorm(rec, src[0], b.nrm[0].addr, Some(lw.get("attn_norm.weight")), D)?;
-            [b.nrm[0].addr; 3]
+            let names = if full { ["attn_q_inp_norm.weight", "attn_k_inp_norm.weight", "attn_v_inp_norm.weight"] } else { ["attn_norm.weight"; 3] };
+            for j in 0..nq {
+                k.rmsnorm(rec, src[j], b.nrm[j].addr, Some(lw.get(names[j])), D)?;
+            }
+            if full { [b.nrm[0].addr, b.nrm[1].addr, b.nrm[2].addr] } else { [b.nrm[0].addr; 3] }
         };
 
         // projections (independent: one barrier after all)
@@ -818,8 +840,8 @@ impl Engine {
         let cnorm = if full { 1.0 / 3.0 } else { 1.0 / 5f32.sqrt() };
         for mode in 0..2u32 {
             rec.group_begin();
-            self.conv_mode(k, rec, v, b.kpre.addr, b.k.addr, lw.get("attn_k_conv.weight").addr, if full { b.kdyn.addr } else { 0 }, 1024, 0, cnorm, mode)?;
-            self.conv_mode(k, rec, v, b.vpre.addr, b.v.addr, lw.get("attn_v_conv.weight").addr, if full { b.vdyn.addr } else { 0 }, 1024, 1024, cnorm, mode)?;
+            self.conv_mode(k, rec, v, b.kpre.addr, b.k.addr, lw.get("attn_k_conv.weight").addr, if full { b.kdyn.addr } else { 0 }, 1024, 0, cnorm, mode, ConvIn::default())?;
+            self.conv_mode(k, rec, v, b.vpre.addr, b.v.addr, lw.get("attn_v_conv.weight").addr, if full { b.vdyn.addr } else { 0 }, 1024, 1024, cnorm, mode, ConvIn::default())?;
             rec.group_end(g);
         }
 
@@ -881,28 +903,29 @@ impl Engine {
         rec.dispatch(g, &pc, &pushc, (k.n as u32, 1, 1));
         rec.group_end(g);
         let p = g.pipe("attn_merge", &[])?;
-        let push = Push::new().p(b.part.addr).p(b.att.addr).p(k.tick).u(window).u(which).u(rot_mask());
+        let push = Push::new().p(b.part.addr).p(b.att.addr).p(k.tick).p(b.gte.addr).u(window).u(which).u(rot_mask());
         rec.dispatch(g, &p, &push, (k.n as u32, 24, 1));
 
-        // gate, output projection, post-attention convolution
-        k.ew(rec, 0, b.att.addr, b.gte.addr, b.att.addr, 3072, 0.0)?;
+        // output projection (the gate is applied in attn_merge); post-attention convolution into the residual: the
+        // first layer of a block starts a new stream (its input joins the blocks), the others add to it
         k.mmv_l(rec, lw.get("attn_output.weight"), b.att.addr, b.opre.addr, false, "o")?;
-        self.conv(k, rec, v, b.opre.addr, b.o.addr, lw.get("attn_post_conv.weight").addr, 0, D, 2048, 1.0 / 5f32.sqrt())?;
-
-        // residual: the first layer of a block starts a new stream, its input joins the blocks
-        if v.ip % hp.block == 0 {
+        let start = v.ip % hp.block == 0;
+        if start {
             k.copy(rec, &b.x, &mbb.b[v.ip / 6], D);
-            k.copy(rec, &b.o, &b.x, D);
-        } else {
-            k.ew(rec, 1, b.x.addr, b.o.addr, b.x.addr, D, 0.0)?;
         }
+        let ci = ConvIn { acc: !start, comb: None };
+        self.conv(k, rec, v, b.opre.addr, b.x.addr, lw.get("attn_post_conv.weight").addr, 0, D, 2048, 1.0 / 5f32.sqrt(), ci)?;
 
         // MoE
-        k.mix(rec, &[blocks_after.as_slice(), &[b.x.addr]].concat(), lw.get("ffn_res_query.weight").addr, 1, b.mx.addr, NMAX * D)?;
+        // FFN input: depth mix, then the loop control (passes 2-3) or directly the norm
+        let fnw = lw.get("ffn_norm.weight").addr;
+        let fstates = [blocks_after.as_slice(), &[b.x.addr]].concat();
         if messages {
-            self.control(k, rec, lw, 3, b.mx.addr, msg(3))?;
+            k.mix(rec, &fstates, lw.get("ffn_res_query.weight").addr, 1, b.mx.addr, NMAX * D, None)?;
+            self.control(k, rec, lw, 3, b.mx.addr, msg(3), Some((b.xn.addr, fnw)))?;
+        } else {
+            k.mix(rec, &fstates, lw.get("ffn_res_query.weight").addr, 1, b.xn.addr, NMAX * D, Some(([fnw; 3], hp.eps)))?;
         }
-        k.rmsnorm(rec, b.mx.addr, b.xn.addr, Some(lw.get("ffn_norm.weight")), D)?;
         k.mmv_l(rec, lw.get("ffn_gate_inp.weight"), b.xn.addr, b.rlog.addr, false, "router")?;
         let p = g.pipe("router", &[])?;
         let push = Push::new()
@@ -931,40 +954,41 @@ impl Engine {
         } else {
             k.mmv_moe(rec, lw.get("ffn_down_exps.weight"), lw.opt("ffn_down_exps.scale"), b.act.addr, 1, b.dn.addr)?;
         }
-        let p = g.pipe("combine", &[])?;
-        let push = Push::new().p(b.dn.addr).p(b.rw.addr).p(b.moe.addr).p(k.tick).u(D as u32).u(hp.top_k as u32);
-        rec.dispatch(g, &p, &push, (D.div_ceil(256) as u32, k.n as u32, 1));
-        self.conv(k, rec, v, b.moe.addr, b.fo.addr, lw.get("ffn_post_conv.weight").addr, 0, D, 2048 + D, 1.0 / 5f32.sqrt())?;
-        k.ew(rec, 1, b.x.addr, b.fo.addr, b.x.addr, D, 0.0)?;
+        // combine the routed outputs inside the post-FFN convolution, which adds into the residual
+        let ci = ConvIn { acc: true, comb: Some((b.dn.addr, b.rw.addr, hp.top_k as u32)) };
+        self.conv(k, rec, v, b.dn.addr, b.x.addr, lw.get("ffn_post_conv.weight").addr, 0, D, 2048 + D, 1.0 / 5f32.sqrt(), ci)?;
         Ok(())
     }
 
-    /// Loop control gate `j` (0 q, 1 k, 2 v, 3 ffn) applied in place to `cur` with message `msg`.
-    fn control(&self, k: &K, rec: &mut Rec, lw: &crate::model::Layer, j: usize, cur: u64, msg: u64) -> Result<()> {
+    /// Loop control gate `j` (0 q, 1 k, 2 v, 3 ffn) on `cur` with message `msg`: in place, or with `norm` = (out, gain)
+    /// RMS-normed into `out` (cur unchanged).
+    fn control(&self, k: &K, rec: &mut Rec, lw: &crate::model::Layer, j: usize, cur: u64, msg: u64, norm: Option<(u64, u64)>) -> Result<()> {
         let b = &k.c.bufs;
         let g = &k.c.g;
         let name = ["q", "k", "v", "ffn"][j];
         let p = g.pipe("ctrl", &[])?;
-        let push = Push::new().p(cur).p(msg).p(b.cg.addr).p(b.cgain.addr).p(b.cforget.addr).p(k.tick).u(D as u32).u(D as u32).u(D as u32).u(0);
+        let push = Push::new().p(cur).p(msg).p(b.cg.addr).p(b.cgain.addr).p(b.cforget.addr).p(k.tick).p(cur).p(cur).u(D as u32).u(D as u32).u(D as u32).u(0).f(0.0);
         rec.dispatch(g, &p, &push, (k.n as u32, 1, 1));
         k.mmv_l(rec, lw.get(&format!("loop_{name}_ctrl_down.weight")), b.cg.addr, b.cgate.addr, false, "ctrl_down")?;
         rec.group_begin();
         k.mmv_l(rec, lw.get(&format!("loop_{name}_ctrl_gain.weight")), b.cgate.addr, b.cgain.addr, false, "ctrl_gf")?;
         k.mmv_l(rec, lw.get(&format!("loop_{name}_ctrl_forget.weight")), b.cgate.addr, b.cforget.addr, false, "ctrl_gf")?;
         rec.group_end(g);
-        let push = Push::new().p(cur).p(msg).p(b.cg.addr).p(b.cgain.addr).p(b.cforget.addr).p(k.tick).u(D as u32).u(D as u32).u(D as u32).u(1);
+        let (out, w) = norm.unwrap_or((cur, cur));
+        let eps = if norm.is_some() { self.hp.eps } else { 0.0 };
+        let push = Push::new().p(cur).p(msg).p(b.cg.addr).p(b.cgain.addr).p(b.cforget.addr).p(k.tick).p(out).p(w).u(D as u32).u(D as u32).u(D as u32).u(1).f(eps);
         rec.dispatch(g, &p, &push, (k.n as u32, 1, 1));
         Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn conv(&self, k: &K, rec: &mut Rec, v: &Visit, x: u64, y: u64, w: u64, dyn_: u64, ch: usize, coff: usize, norm: f32) -> Result<()> {
-        self.conv_mode(k, rec, v, x, y, w, dyn_, ch, coff, norm, 0)?;
-        self.conv_mode(k, rec, v, x, y, w, dyn_, ch, coff, norm, 1)
+    fn conv(&self, k: &K, rec: &mut Rec, v: &Visit, x: u64, y: u64, w: u64, dyn_: u64, ch: usize, coff: usize, norm: f32, ci: ConvIn) -> Result<()> {
+        self.conv_mode(k, rec, v, x, y, w, dyn_, ch, coff, norm, 0, ci)?;
+        self.conv_mode(k, rec, v, x, y, w, dyn_, ch, coff, norm, 1, ci)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn conv_mode(&self, k: &K, rec: &mut Rec, v: &Visit, x: u64, y: u64, w: u64, dyn_: u64, ch: usize, coff: usize, norm: f32, only: u32) -> Result<()> {
+    fn conv_mode(&self, k: &K, rec: &mut Rec, v: &Visit, x: u64, y: u64, w: u64, dyn_: u64, ch: usize, coff: usize, norm: f32, only: u32, ci: ConvIn) -> Result<()> {
         let c = k.c;
         let g = &c.g;
         let p = g.pipe("conv", &[])?;
@@ -984,7 +1008,11 @@ impl Engine {
                 .u(32)
                 .u(if dyn_ != 0 { 128 } else { 0 })
                 .u(mode)
-                .f(norm);
+                .f(norm)
+                .p(ci.comb.map_or(x, |c| c.0))
+                .p(ci.comb.map_or(x, |c| c.1))
+                .u(ci.acc as u32 | (ci.comb.is_some() as u32) << 1)
+                .u(ci.comb.map_or(0, |c| c.2));
             rec.dispatch(g, &p, &push, (ch.div_ceil(256) as u32, k.n as u32, 1));
         }
         Ok(())
@@ -1031,9 +1059,7 @@ impl Engine {
                 ("k", bb.k, 1024),
                 ("v", bb.v, 1024),
                 ("att", bb.att, 3072),
-                ("o", bb.o, D),
                 ("xn", bb.xn, D),
-                ("moe", bb.moe, D),
                 ("hn", bb.hn, D),
                 ("inp0", bb.inp[0], D),
             ];
@@ -1115,8 +1141,8 @@ impl Engine {
                         self.visit(&k, rec, m, &v)?;
                     }
                     let blocks: Vec<u64> = (0..4).map(|j| mbb.b[j].addr).chain([b.x.addr]).collect();
-                    k.mix(rec, &blocks, c.w.globals["output_res_query.weight"].addr, 1, b.mx.addr, NMAX * D)?;
-                    k.rmsnorm(rec, b.mx.addr, b.hn.addr, Some(&c.w.globals["output_norm.weight"]), D)?;
+                    let onw = c.w.globals["output_norm.weight"].addr;
+                    k.mix(rec, &blocks, c.w.globals["output_res_query.weight"].addr, 1, b.hn.addr, NMAX * D, Some(([onw; 3], self.hp.eps)))?;
                     k.copy(rec, &b.hn, &xv(&mbb.xb2a, 0), D);
                 }
             }

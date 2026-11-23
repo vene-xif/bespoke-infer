@@ -133,9 +133,11 @@ fn main() -> Result<()> {
                 if e.prof {
                     let mut v: Vec<_> = e.profile.iter().map(|(k, v)| (*k, *v)).collect();
                     v.sort_by(|a, b| b.1 .0.partial_cmp(&a.1 .0).unwrap());
-                    for (k, (ns, c)) in v.iter().take(12) {
+                    for (k, (ns, c)) in &v {
                         eprintln!("   {k:16} {:8.2} ms/step {c:6}", ns / 1e6 / steps as f64);
                     }
+                    let (sum, n): (f64, u64) = v.iter().fold((0.0, 0), |a, (_, (ns, c))| (a.0 + ns, a.1 + *c as u64));
+                    eprintln!("   {:16} {:8.2} ms/step {:6} (kernel time, both cards)", "sum", sum / 1e6 / steps as f64, n / steps as u64);
                     e.profile.clear();
                 }
             }

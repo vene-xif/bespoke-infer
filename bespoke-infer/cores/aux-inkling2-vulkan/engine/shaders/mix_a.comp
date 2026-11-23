@@ -1,0 +1,36 @@
+#version 460
+// Depth mix, phase 1 (see mix_b.comp): per row and 256-wide slice of D, partial sums of the state Gram matrix
+// G[s][s'] (s <= s', at s * 6 + s') and of the query dots <state s, query qi> (at 36 + s * 4 + qi): part[r][slice][60].
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t st[6];   // state base addresses, [rows][ld] each
+    uint64_t q;       // queries [nq][D]
+    uint64_t part;    // [rows][slices][60]
+    uint64_t tick;
+    uint ns, nq, D;
+} p;
+shared float red[4][60];
+void main() {
+    uint r = gl_WorkGroupID.x, sl = gl_WorkGroupID.y;
+    if (r >= tick_n(p.tick)) return;
+    uint t = gl_LocalInvocationID.x;
+    uint i = sl * 256u + t;
+    bool in_ = i < p.D;
+    float v[6], qv[4];
+    for (uint s = 0u; s < 6u; ++s) v[s] = in_ && s < p.ns ? ldf(p.st[s], uint64_t(uint64_t(r) * p.D + i)) : 0.0;
+    for (uint qi = 0u; qi < 4u; ++qi) qv[qi] = in_ && qi < p.nq ? F32(p.q).v[qi * p.D + i] : 0.0;
+    float a[60];
+    for (uint s = 0u; s < 6u; ++s) {
+        for (uint s2 = 0u; s2 < 6u; ++s2) a[s * 6u + s2] = s2 >= s ? v[s] * v[s2] : 0.0;
+        for (uint qi = 0u; qi < 4u; ++qi) a[36u + s * 4u + qi] = v[s] * qv[qi];
+    }
+    for (uint k = 0u; k < 60u; ++k) a[k] = subgroupAdd(a[k]);
+    if (subgroupElect()) for (uint k = 0u; k < 60u; ++k) red[gl_SubgroupID][k] = a[k];
+    barrier();
+    if (t < 60u) {
+        float s = 0.0;
+        for (uint w = 0u; w < gl_NumSubgroups; ++w) s += red[w][t];
+        stf(p.part, uint64_t((uint64_t(r) * gl_NumWorkGroups.y + sl) * 60u + t), s);
+    }
+}

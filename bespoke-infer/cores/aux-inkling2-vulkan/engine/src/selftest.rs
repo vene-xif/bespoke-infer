@@ -81,7 +81,7 @@ pub fn run(model: &Model, device: &str, filter: &str) -> Result<()> {
                 continue;
             }
             let (p, wgs) = match kern {
-                "mmv6" => (g.pipe("mmv6", &[fmt, 1, (k / 32) as u32, 1, 4, 256, 0, 0, 2, 0])?, out_rows.div_ceil(32)),
+                "mmv6" => (g.pipe("mmv6", &gpu::mmv6_spec(fmt, true, k, 4))?, out_rows.div_ceil(32)),
                 "mmv" => (g.pipe("mmv", &[fmt, 1, 1, 0])?, out_rows),
                 "mmv3" => (g.pipe("mmv3", &[fmt, 1, 1, sp[0], sp[1], 1, sp[2]])?, out_rows.div_ceil(sp[0] as usize)),
                 _ => (g.pipe("mmv4", &[fmt, 1, s4[0], s4[1], s4[2], 0])?, out_rows.div_ceil(8)),
@@ -92,15 +92,27 @@ pub fn run(model: &Model, device: &str, filter: &str) -> Result<()> {
             rec.dispatch(&g, &p, &push, (wgs as u32, 1, nb as u32));
         } else {
             let sp = gpu::mmv3_spec(rb, k, 4);
-            if kern == "mmv4" || kern == "mmv6" {
-                continue; // batch-1 kernels: covered by the expert cases and the bench
+            if kern == "mmv4" || kern == "mmv6" && !(gpu::mmv6_fmt(fmt) && k % 256 == 0) {
+                continue; // mmv4: covered by the expert cases and the bench
             }
+            if kern == "mmv6" {
+                // batch-1 kernel: one dispatch per input row (b0)
+                let p = g.pipe("mmv6", &gpu::mmv6_spec(fmt, false, k, 4))?;
+                let wgs = rows.div_ceil(32);
+                for b0 in 0..nb as u32 {
+                    let push = Push::new()
+                        .p(w.addr).p(xs.addr).p(ys.addr).p(tick.addr).p(idb.addr).p(scale.addr)
+                        .u(rb as u32).u(k as u32).u(rows as u32).u(nb as u32).u(k as u32).u(ldy as u32).u(1).u(0).u(b0).u(0).f(1.0).u(0).p(tabs.addr);
+                    rec.dispatch(&g, &p, &push, (wgs.min(32768) as u32, wgs.div_ceil(32768) as u32, 1));
+                }
+            } else {
             let p = if kern == "mmv" { g.pipe("mmv", &[fmt, 4, 0, 0])? } else { g.pipe("mmv3", &[fmt, 4, 0, sp[0], sp[1], 1, sp[2]])? };
             let wgs = if kern == "mmv" { rows } else { rows.div_ceil(sp[0] as usize) };
             let push = Push::new()
                 .p(w.addr).p(xs.addr).p(ys.addr).p(tick.addr).p(idb.addr).p(scale.addr)
                 .u(rb as u32).u(k as u32).u(rows as u32).u(nb as u32).u(k as u32).u(ldy as u32).u(1).u(0).u(0).u(0).f(1.0).u(0).p(tabs.addr);
             rec.dispatch(&g, &p, &push, (wgs.min(32768) as u32, wgs.div_ceil(32768) as u32, 1));
+            }
         }
         rec.end(&g)?;
         let f = g.fence()?;
@@ -201,9 +213,12 @@ pub fn bench(model: &Model, device: &str) -> Result<()> {
                 }
             }
         }
-        if gpu::mmv6_fmt(fmt) {
+        if gpu::mmv6_fmt(fmt) && k % 256 == 0 || moe && gpu::mmv6_fmt(fmt) {
             for (wv, sg, ko) in [(4u32, 0u32, 0u32), (8, 0, 0), (8, 0, 1)] {
-                variants.push((format!("mmv6 w{wv} s{sg} ko{ko}"), "mmv6", vec![fmt, moe as u32, (k / 32) as u32, 1, wv, 64 * wv, 0, sg, 2, ko], m.div_ceil(8 * wv as usize)));
+                let mut sp = gpu::mmv6_spec(fmt, moe, k, wv);
+                sp[7] = sg;
+                sp[9] = ko;
+                variants.push((format!("mmv6 w{wv} s{sg} ko{ko}"), "mmv6", sp, m.div_ceil(8 * wv as usize)));
             }
         }
         variants.retain(|v| v.1 != "mmv3" || !v.0.contains(' ') || v.0.ends_with("R8") || v.0.ends_with("R16"));
