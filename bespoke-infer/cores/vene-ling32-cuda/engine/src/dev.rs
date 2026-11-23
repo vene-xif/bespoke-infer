@@ -238,6 +238,30 @@ impl Dev {
         ck(unsafe { sys::cuStreamSynchronize(self.cu_stream()) }, "cuStreamSynchronize")
     }
 
+    /// A second, non-blocking stream (copies overlapping the compute stream).
+    pub fn new_stream(&self) -> Result<sys::CUstream> {
+        let mut st: sys::CUstream = std::ptr::null_mut();
+        ck(unsafe { sys::cuStreamCreate(&mut st, sys::CUstream_flags::CU_STREAM_NON_BLOCKING as u32) }, "cuStreamCreate")?;
+        Ok(st)
+    }
+    pub fn new_event(&self) -> Result<sys::CUevent> {
+        let mut ev: sys::CUevent = std::ptr::null_mut();
+        ck(unsafe { sys::cuEventCreate(&mut ev, sys::CUevent_flags::CU_EVENT_DISABLE_TIMING as u32) }, "cuEventCreate")?;
+        Ok(ev)
+    }
+    /// Record `ev` on stream `st` (None: the compute stream).
+    pub fn record(&self, ev: sys::CUevent, st: Option<sys::CUstream>) -> Result<()> {
+        ck(unsafe { sys::cuEventRecord(ev, st.unwrap_or(self.cu_stream())) }, "cuEventRecord")
+    }
+    /// Make stream `st` (None: the compute stream) wait for `ev`.
+    pub fn wait_event(&self, st: Option<sys::CUstream>, ev: sys::CUevent) -> Result<()> {
+        ck(unsafe { sys::cuStreamWaitEvent(st.unwrap_or(self.cu_stream()), ev, 0) }, "cuStreamWaitEvent")
+    }
+    /// Asynchronous copy from pinned host memory on stream `st`.
+    pub fn htod_pinned_on(&self, st: sys::CUstream, dst: u64, src: *const u8, bytes: usize) -> Result<()> {
+        ck(unsafe { sys::cuMemcpyHtoDAsync_v2(dst, src as *const c_void, bytes, st) }, "cuMemcpyHtoD (pinned, copy stream)")
+    }
+
     pub fn mem_info(&self) -> Result<(usize, usize)> {
         let (mut free, mut total) = (0usize, 0usize);
         ck(unsafe { sys::cuMemGetInfo_v2(&mut free, &mut total) }, "cuMemGetInfo")?;

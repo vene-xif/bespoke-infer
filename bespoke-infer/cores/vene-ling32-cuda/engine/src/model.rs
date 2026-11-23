@@ -272,6 +272,14 @@ struct Pf {
     work: u64,
     work_dn: u64,
     max_items: usize,
+    /// the expert staging ring: two halves of `stage_n` blobs (max blob each), filled by DMA on the copy stream
+    stage: u64,
+    stage_n: usize,
+    stage_blob: usize,
+    copy: cudarc::driver::sys::CUstream,
+    /// per half: copied (copy stream → compute), free (compute → copy stream)
+    ev_copied: [cudarc::driver::sys::CUevent; 2],
+    ev_free: [cudarc::driver::sys::CUevent; 2],
 }
 
 /// The adaptive expert cache's shared state (LING_ADAPT=0: the static resident set, misses read in place).
@@ -307,6 +315,8 @@ pub struct Model {
     out_norm: u64,
     embd: Pinned,
     _store: Pinned,
+    /// the expert store's host address (pinned)
+    store_ptr: *const u8,
     pub max_ctx: usize,
     /// positions filled so far
     pub n_past: usize,
@@ -627,6 +637,8 @@ impl Model {
         // the prompt path's buffers come before the resident experts (they take what is left)
         let pf = if std::env::var("LING_PF").as_deref() != Ok("0") {
             let c: usize = std::env::var("LING_PF_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(2048);
+            let stage_n: usize = std::env::var("LING_PF_STAGE").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
+            let maxblob = layers.iter().filter_map(|l| if let Ffn::Moe(m) = &l.ffn { Some(m.blob) } else { None }).max().unwrap_or(0);
             let nq = c * g.n_used;
             let max_items = nq / 128 + g.n_exp + 1;
             let f = |n: usize| dev.alloc(n * 4);
@@ -665,6 +677,12 @@ impl Model {
                 work: dev.alloc(max_items * 16)?,
                 work_dn: dev.alloc(max_items * 16)?,
                 max_items,
+                stage: dev.alloc(2 * stage_n * maxblob)?,
+                stage_n,
+                stage_blob: maxblob,
+                copy: dev.new_stream()?,
+                ev_copied: [dev.new_event()?, dev.new_event()?],
+                ev_free: [dev.new_event()?, dev.new_event()?],
             })
         } else {
             None
@@ -703,7 +721,7 @@ impl Model {
         }
         let (free, _) = dev.mem_info()?;
         eprintln!("loaded in {:.1} s, {} MB VRAM free", t0.elapsed().as_secs_f64(), free >> 20);
-        Ok(Model { pf, pf_min: std::env::var("LING_PF_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(32), gq: std::env::var("LING_GQ").as_deref() != Ok("0"), adapt, dev, g, layers, s, out, out_norm, embd, _store: store, max_ctx: o.max_ctx, n_past: 0, ws_chunks })
+        Ok(Model { pf, pf_min: std::env::var("LING_PF_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(32), gq: std::env::var("LING_GQ").as_deref() != Ok("0"), adapt, dev, g, layers, s, out, out_norm, embd, store_ptr: store.ptr as *const u8, _store: store, max_ctx: o.max_ctx, n_past: 0, ws_chunks })
     }
 
     /// hy_plan2's counters since the last call (picks, uniques, missed uniques, missed picks), reset after.
@@ -1116,20 +1134,49 @@ impl Model {
         self.dev.launch("ling_pick_count", ((nq as u32).div_ceil(256), 1, 1), 256, 0, &[A::P(pf.rid), A::I(nq as i32), A::P(pf.cnt)])?;
         let cnt: Vec<i32> = self.dev.dtoh(pf.cnt, g.n_exp)?;
         let slot_of: Vec<i32> = self.dev.dtoh(m.slot, g.n_exp)?;
+        // plan: experts in index order, batched so that each batch holds at most stage_n non-resident experts; a batch's
+        // non-resident experts are copied (DMA, copy stream) into one half of the staging ring while the previous batch
+        // computes from the other half
         let mut off = vec![0i32; g.n_exp];
         let mut acc = 0;
         let (mut gu_items, mut dn_items) = (vec![], vec![]);
+        // batch: (first item, items, first row, rows, copies (expert, half slot))
+        let mut batches: Vec<(usize, usize, i32, i32, Vec<(usize, usize)>)> = vec![];
+        let mut cur: Option<(usize, usize, i32, i32, Vec<(usize, usize)>)> = None;
+        let half_of = |b: usize| b % 2;
         for e in 0..g.n_exp {
             off[e] = acc;
-            let base = if slot_of[e] >= 0 { m.vram + (slot_of[e] as usize * m.blob) as u64 } else { m.host + (e * m.blob) as u64 };
+            if cnt[e] == 0 {
+                continue;
+            }
+            let resident = slot_of[e] >= 0;
+            if let Some(cb) = &cur {
+                if !resident && cb.4.len() == pf.stage_n {
+                    batches.push(cur.take().unwrap());
+                }
+            }
+            let cb = cur.get_or_insert_with(|| (gu_items.len(), 0, acc, 0, vec![]));
+            let bi = batches.len();
+            let base = if resident {
+                m.vram + (slot_of[e] as usize * m.blob) as u64
+            } else {
+                let j = cb.4.len();
+                cb.4.push((e, j));
+                pf.stage + ((half_of(bi) * pf.stage_n + j) * pf.stage_blob) as u64
+            };
             let mut r = 0;
             while r < cnt[e] {
                 let rows = (cnt[e] - r).min(128);
                 gu_items.push(GgWork { w: base, row0: acc + r, rows });
                 dn_items.push(GgWork { w: base + m.down_off as u64, row0: acc + r, rows });
+                cb.1 += 1;
                 r += rows;
             }
+            cb.3 += cnt[e];
             acc += cnt[e];
+        }
+        if let Some(cb) = cur.take() {
+            batches.push(cb);
         }
         ensure!(gu_items.len() <= pf.max_items);
         self.dev.htod(pf.off, &off)?;
@@ -1138,12 +1185,33 @@ impl Model {
                         &[A::P(pf.rid), A::I(nq as i32), A::I(nr as i32), A::P(pf.off), A::P(pf.cur), A::P(pf.slot), A::P(pf.tok)])?;
         self.dev.htod(pf.work, as_bytes(&gu_items))?;
         self.dev.htod(pf.work_dn, as_bytes(&dn_items))?;
-        self.dev.launch(&format!("lg_gemm_{}", suffix(m.tg)?), ((2 * eff).div_ceil(128) as u32, gu_items.len() as u32, 1), 256, 0,
-                        &[A::P(pf.work), A::P(pf.xh), A::P(pf.gu), A::I((2 * eff) as i32), A::I(h as i32), A::L(m.g_row as i64), A::P(pf.tok)])?;
-        self.dev.launch("ling_swiglu_gu_h", ((nq * eff).div_ceil(256) as u32, 1, 1), 256, 0,
-                        &[A::P(pf.gu), A::I(eff as i32), A::L((nq * eff) as i64), A::F(exp_lim), A::P(pf.hh)])?;
-        self.dev.launch(&format!("lg_gemm_{}", suffix(m.td)?), (h.div_ceil(128) as u32, dn_items.len() as u32, 1), 256, 0,
-                        &[A::P(pf.work_dn), A::P(pf.hh), A::P(pf.yd), A::I(h as i32), A::I(eff as i32), A::L(m.d_row as i64), A::P(0)])?;
+        // the ring is free when this layer starts (the previous layer's batches finished on the compute stream)
+        for hf in 0..2 {
+            self.dev.record(pf.ev_free[hf], None)?;
+        }
+        for (bi, (i0, ni, r0, nrw, copies)) in batches.iter().enumerate() {
+            let hf = half_of(bi);
+            if !copies.is_empty() {
+                self.dev.wait_event(Some(pf.copy), pf.ev_free[hf])?;
+                for &(e, j) in copies {
+                    let src = unsafe { self.store_ptr.add(m.store_off + e * m.blob) };
+                    self.dev.htod_pinned_on(pf.copy, pf.stage + ((hf * pf.stage_n + j) * pf.stage_blob) as u64, src, m.blob)?;
+                }
+                self.dev.record(pf.ev_copied[hf], Some(pf.copy))?;
+                self.dev.wait_event(None, pf.ev_copied[hf])?;
+            }
+            self.dev.launch(&format!("lg_gemm_{}", suffix(m.tg)?), ((2 * eff).div_ceil(128) as u32, *ni as u32, 1), 256, 0,
+                            &[A::P(pf.work + (i0 * 16) as u64), A::P(pf.xh), A::P(pf.gu), A::I((2 * eff) as i32), A::I(h as i32),
+                              A::L(m.g_row as i64), A::P(pf.tok)])?;
+            let (r0, nrw) = (*r0 as usize, *nrw as usize);
+            self.dev.launch("ling_swiglu_gu_h", ((nrw * eff).div_ceil(256) as u32, 1, 1), 256, 0,
+                            &[A::P(pf.gu + (r0 * 2 * eff * 4) as u64), A::I(eff as i32), A::L((nrw * eff) as i64), A::F(exp_lim),
+                              A::P(pf.hh + (r0 * eff * 2) as u64)])?;
+            self.dev.launch(&format!("lg_gemm_{}", suffix(m.td)?), (h.div_ceil(128) as u32, *ni as u32, 1), 256, 0,
+                            &[A::P(pf.work_dn + (i0 * 16) as u64), A::P(pf.hh), A::P(pf.yd), A::I(h as i32), A::I(eff as i32),
+                              A::L(m.d_row as i64), A::P(0)])?;
+            self.dev.record(pf.ev_free[hf], None)?;
+        }
         self.dev.launch("ling_combine", (h.div_ceil(256) as u32, c as u32, 1), 256, 0,
                         &[A::P(pf.yd), A::P(pf.slot), A::P(pf.rw), A::I(nr as i32), A::I(h as i32), A::P(pf.y), A::I(0)])?;
         // the shared expert (xh still holds the normed input)
