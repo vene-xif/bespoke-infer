@@ -804,6 +804,11 @@ impl Model {
                           A::P(y), A::L(ys as i64), A::I(t as i32)])
     }
 
+    /// LING_KDA=1: the first step kernel (no prefetch)
+    fn kda_kernel(&self) -> &'static str {
+        if std::env::var("LING_KDA").as_deref() == Ok("1") { "ling_kda_step" } else { "ling_kda_step2" }
+    }
+
     fn rmsnorm(&self, x: u64, w: u64, n: usize, y: u64, t: usize) -> Result<()> {
         self.dev.launch("hy_rmsnorm", (t as u32, 1, 1), 256, 0,
                         &[A::P(x), A::L(n as i64), A::I(n as i32), A::P(w), A::F(self.g.eps), A::P(y), A::L(n as i64)])
@@ -832,7 +837,7 @@ impl Model {
                             &[A::P(src), A::I(t as i32), A::I(d as i32), A::P(k.conv[j]), A::P(k.tails + (j * 3 * d * 4) as u64), A::P(dst)])?;
         }
         self.dev.launch("ling_sigmoid", ((t * nh).div_ceil(256) as u32, 1, 1), 256, 0, &[A::P(s.bl), A::I((t * nh) as i32), A::P(s.beta)])?;
-        self.dev.launch("ling_kda_step", (nh as u32, 1, 1), 256, 0,
+        self.dev.launch(self.kda_kernel(), (nh as u32, 1, 1), 256, 0,
                         &[A::P(s.qc), A::P(s.kc), A::P(s.vc), A::P(s.f), A::P(s.beta), A::P(k.a_log), A::P(k.dt_bias), A::I(t as i32),
                           A::I(nh as i32), A::P(k.state), A::P(s.o)])?;
         self.dev.launch("ling_gated_norm", (nh as u32, t as u32, 1), 128, 0,
@@ -1121,7 +1126,7 @@ impl Model {
                     }
                     self.dev.launch("ling_sigmoid", ((c * nh).div_ceil(256) as u32, 1, 1), 256, 0, &[A::P(pf.bl), A::I((c * nh) as i32), A::P(pf.beta)])?;
                     // o written over f (each row's f is read before its o is written)
-                    self.dev.launch("ling_kda_step", (nh as u32, 1, 1), 256, 0,
+                    self.dev.launch(self.kda_kernel(), (nh as u32, 1, 1), 256, 0,
                                     &[A::P(pf.q), A::P(pf.k), A::P(pf.v), A::P(pf.f), A::P(pf.beta), A::P(k.a_log), A::P(k.dt_bias), A::I(c as i32),
                                       A::I(nh as i32), A::P(k.state), A::P(pf.f)])?;
                     self.dev.launch("ling_gated_norm", (nh as u32, c as u32, 1), 128, 0,

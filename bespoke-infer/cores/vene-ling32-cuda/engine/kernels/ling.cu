@@ -1155,3 +1155,86 @@ extern "C" __global__ void __launch_bounds__(256) ling_fa2(const half* __restric
         if (r1 < C) { O[((size_t) r1 * H + h) * 128 + cn] = o[j][2]; O[((size_t) r1 * H + h) * 128 + cn + 1] = o[j][3]; }
     }
 }
+
+// ling_kda_step2: ling_kda_step with the next row's inputs (q or k, v, f, beta) loaded into registers while the current
+// row computes (the step is latency-bound: one row at a time per head), and the norm partials kept per warp in shared
+// memory without the extra barrier. Same math and order of operations per row.
+extern "C" __global__ void __launch_bounds__(256) ling_kda_step2(const float* __restrict__ q, const float* __restrict__ k,
+                                                                 const float* __restrict__ v, const float* __restrict__ f,
+                                                                 const float* __restrict__ beta, const float* __restrict__ A_log,
+                                                                 const float* __restrict__ dt_bias, int T, int H,
+                                                                 float* __restrict__ S, float* __restrict__ o)
+{
+    __shared__ float qn[LING_D], kn[LING_D], eg[LING_D], red[2][LING_D], part[2][8];
+    const int h = blockIdx.x, tid = threadIdx.x, vv = tid & (LING_D - 1), half = tid >> 7;
+    const int ld = H * LING_D;
+    float* Sh = S + (size_t) h * LING_D * LING_D;
+    float s[64];
+#pragma unroll
+    for (int i = 0; i < 64; ++i) s[i] = Sh[(size_t) (half * 64 + i) * LING_D + vv];
+    const float a = expf(A_log[h]);
+    const float scale = rsqrtf((float) LING_D);
+    const float db = dt_bias[h * LING_D + vv];
+    // row 0's inputs
+    size_t base = (size_t) h * LING_D;
+    float xv = T > 0 ? (half == 0 ? q[base + vv] : k[base + vv]) : 0.f;
+    float vval = T > 0 ? v[base + vv] : 0.f;
+    float fv = (T > 0 && half == 0) ? f[base + vv] : 0.f;
+    float bt = T > 0 ? beta[h] : 0.f;
+    for (int t = 0; t < T; ++t)
+    {
+        base = (size_t) t * ld + (size_t) h * LING_D;
+        // prefetch row t + 1
+        float xn = 0.f, vn = 0.f, fn = 0.f, bn = 0.f;
+        if (t + 1 < T)
+        {
+            const size_t nb = base + ld;
+            xn = half == 0 ? q[nb + vv] : k[nb + vv];
+            vn = v[nb + vv];
+            if (half == 0) fn = f[nb + vv];
+            bn = beta[(size_t) (t + 1) * H + h];
+        }
+        const float ss = hy_warp_sum(xv * xv);
+        const int pb = t & 1;
+        if ((tid & 31) == 0) part[pb][tid >> 5] = ss;
+        __syncthreads();
+        const float n0 = rsqrtf(part[pb][0] + part[pb][1] + part[pb][2] + part[pb][3] + 1e-6f);
+        const float n1 = rsqrtf(part[pb][4] + part[pb][5] + part[pb][6] + part[pb][7] + 1e-6f);
+        if (half == 0)
+        {
+            qn[vv] = xv * n0 * scale;
+            eg[vv] = expf(-a * ling_softplus(fv + db));
+        }
+        else kn[vv] = xv * n1;
+        __syncthreads();
+        float kv = 0.f;
+#pragma unroll
+        for (int i = 0; i < 64; ++i)
+        {
+            const int kk = half * 64 + i;
+            s[i] *= eg[kk];
+            kv = fmaf(kn[kk], s[i], kv);
+        }
+        red[half][vv] = kv;
+        __syncthreads();
+        const float u = bt * (vval - (red[0][vv] + red[1][vv]));
+        float ov = 0.f;
+#pragma unroll
+        for (int i = 0; i < 64; ++i)
+        {
+            const int kk = half * 64 + i;
+            s[i] = fmaf(kn[kk], u, s[i]);
+            ov = fmaf(qn[kk], s[i], ov);
+        }
+        __syncthreads();
+        red[half][vv] = ov;
+        __syncthreads();
+        if (half == 0) o[base + vv] = red[0][vv] + red[1][vv];
+        xv = xn;
+        vval = vn;
+        fv = fn;
+        bt = bn;
+    }
+#pragma unroll
+    for (int i = 0; i < 64; ++i) Sh[(size_t) (half * 64 + i) * LING_D + vv] = s[i];
+}
