@@ -137,8 +137,8 @@ depth points 8k / 32k / 128k / 256k.
 | # | Question | Proposed | Pinned |
 |---|---|---|---|
 | D1 | Targets: decode / prefill tok/s, context | ≥ 80 tok/s sampled decode, ≥ 2,000 tok/s prefill, 256k | **2026-11-23 owner: as proposed** — ≥ 80 tok/s sampled decode, ≥ 2,000 tok/s prefill, 256k context |
-| D2 | Expert weight format and bits | Own format per QUANT-DESIGN §4 at ~3.5-4.25 bpw, by sensitivity | — |
-| D3 | Dense weights | Keep FP8 blocks as is (lossless vs the checkpoint, ~3.4 GB), dequant in-kernel | — |
+| D2 | Expert weight format and bits | Own format per QUANT-DESIGN §4 at ~3.5-4.25 bpw, by sensitivity | **2026-11-23 owner: "literally just do a Q4_K_M quant to start with".** llama.cpp's Q4_K_M type rules as the spec (Q4_K base, Q6_K for `use_more_bits` ffn_down / attn_v layers and the head), no imatrix, encoded by our quant kit from the FP8 checkpoint (block-dequant → Q4_K / Q6_K); experts ≈ 68-72 GB, fit pinned in RAM. Own format later |
+| D3 | Dense weights | Keep FP8 blocks as is (lossless vs the checkpoint, ~3.4 GB), dequant in-kernel | Subsumed by D2 (2026-11-23): dense follows the Q4_K_M rules too; KDA tensors have no llama.cpp rule → Q4_K (q/k/v/f/g/o), F32 for `A_log` / `dt_bias` / conv / norms / router |
 | D4 | Reference | FP8 checkpoint, layer-streamed PyTorch + fla on VENE (P0.3) | — |
 | D5 | Priority vs the Hy4 track (shared GPU) | — | — |
 | D6 | MTP / vision in v1 | Neither (P4 / P5) | — |
