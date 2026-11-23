@@ -26,3 +26,4 @@ records/2026-11-23_inkling2-mmv-autotune_attempt01.md | gfx803 | refine | per-sh
 records/2026-11-23_inkling2-gemm-prefill_attempt01.md | gfx803 | draft | 64x64 dequant-in-LDS GEMM + grouped experts: prefill 20 -> 95 tok/s, ~0.9 TFLOPS
 records/2026-11-23_inkling2-mmv5-iq-group_attempt01.md | gfx803 | refine | lane per 32-weight IQ group, unpadded x in LDS: rejected, 0.5x (LDS bank conflicts)
 records/2026-11-23_inkling2-mmv6-iq-group-padded_attempt01.md | gfx803 | refine | lane per 32-weight group, x padded in LDS: expert mat-vecs 1.9-2.2x, decode 63 -> 51 ms/token
+hardware/gfx803/aux1-power.md | gfx803 | aux1 | card B compute-ring hangs under heavy prefill at 100 W: power (shared PCIe cable, low-voltage BIOS curve); 85 W cap

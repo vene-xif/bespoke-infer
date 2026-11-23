@@ -112,6 +112,15 @@ struct ConvIn {
     comb: Option<(u64, u64, u32)>,
 }
 
+/// K slices of a dense prefill GEMM: enough row tiles x slices to cover the GPU (>= 32), slices of >= 128 values
+fn split_k(rows: usize, k: usize) -> usize {
+    let mut ks = 1;
+    while std::env::var("AUX_NO_SPLITK").is_err() && rows.div_ceil(128) * ks < 32 && k % (16 * ks * 2) == 0 && k / (ks * 2) >= 128 {
+        ks *= 2;
+    }
+    ks
+}
+
 pub fn slot_layer(s: usize) -> (usize, usize) {
     if s < 24 {
         (s, 1)
@@ -333,7 +342,7 @@ impl Card {
             plist: s.alloc(&g, np * 4)?,
             pitems: bar.alloc(&g, (4 + 3 * 512) * 4)?,
             pitems2: bar.alloc(&g, (4 + 3 * 512) * 4)?,
-            gsplit: alloc_f32(s, &g, 1 << 20)?,
+            gsplit: alloc_f32(s, &g, 1 << 22)?,
             tabs: {
                 let t = crate::tables::words();
                 let o = bar.alloc(&g, t.len() * 4)?;
@@ -472,7 +481,7 @@ impl K<'_> {
     }
 
     pub fn mmv_l(&self, rec: &mut Rec, t: &Tensor, x: u64, y: u64, acc: bool, label: &'static str) -> Result<()> {
-        if self.n >= gemm_min() && !acc && !self.emu && t.k() % 64 == 0 {
+        if self.n >= gemm_min() && !acc && !self.emu && t.k() % 64 == 0 && std::env::var("AUX_NO_DENSE_GEMM").is_err() {
             return self.gemm(rec, t, x, y, label);
         }
         rec.tag = Some(label);
@@ -514,14 +523,11 @@ impl K<'_> {
     }
 
     /// Prefill GEMM (dense): y[n][M] = x[n][K] W^T. Tensors with few rows (loop controls, router) would leave most
-    /// of the GPU idle on 128-row tiles: they split K over grid z into partial sums (gsplit), then ksum adds them.
+    /// of the GPU idle on 128-row tiles: they split K over grid z into partial sums (gsplit), then ksum adds them. The
+    /// split depends on the tensor shape only, so a row's result does not depend on the batch (G3).
     pub fn gemm(&self, rec: &mut Rec, t: &Tensor, x: u64, y: u64, label: &'static str) -> Result<()> {
-        let tiles = t.rows().div_ceil(128) * self.n.div_ceil(128);
-        let cap = self.c.bufs.gsplit.bytes / 4 / (self.n * t.rows()).max(1);
-        let mut ks = 1usize;
-        while tiles * ks < 128 && ks * 2 <= cap && t.k() % (16 * ks * 2) == 0 && t.k() / (ks * 2) >= 128 {
-            ks *= 2;
-        }
+        let ks = split_k(t.rows(), t.k());
+        ensure!(ks * NMAX * t.rows() * 4 <= self.c.bufs.gsplit.bytes, "split-K buffer too small");
         let p = self.g().pipe("gemm2", &[t.fmt, 0, 16, 8, 16, ks as u32])?;
         let push = Push::new()
             .p(t.addr)
@@ -1126,6 +1132,11 @@ impl Engine {
                 ("hn", bb.hn, D),
                 ("inp0", bb.inp[0], D),
             ];
+            // AUX_WATCH=x,att,... limits the checked buffers (each check reads them back)
+            let watch: Vec<_> = match std::env::var("AUX_WATCH") {
+                Ok(w) => watch.into_iter().filter(|(n, _, _)| w.split(',').any(|x| x == *n)).collect(),
+                Err(_) => watch,
+            };
             let ids = bb.ids;
             let card = ci;
             rec.on_step = Some(Box::new(move |name| {

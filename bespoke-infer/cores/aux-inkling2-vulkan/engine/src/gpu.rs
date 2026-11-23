@@ -501,10 +501,9 @@ impl Push {
     }
 }
 
-/// A command buffer being recorded. Every dispatch is followed by a barrier (correct before fast), emitted lazily
-/// before the next command with the stages that command needs: compute only between dispatches, transfer stages
-/// only around copies, the indirect-argument stage only before an indirect dispatch. The first command of a buffer
-/// waits for all earlier submissions.
+/// A command buffer being recorded. Every dispatch is followed by a full barrier (correct before fast), emitted
+/// before the next command (so a dispatch's explicit barrier requests merge). The first command of a buffer waits
+/// for all earlier submissions.
 pub struct Rec {
     pub cb: vk::CommandBuffer,
     pub dispatches: usize,
@@ -577,35 +576,35 @@ impl Rec {
         self.pending = true;
     }
 
-    /// Emit the owed barrier for the next command (nothing if none is owed).
-    fn sync(&mut self, g: &Gpu, next: Next) {
+    /// Emit the owed barrier before the next command: one full barrier (compute and transfer writes before compute,
+    /// transfer and indirect-argument reads). A stage-exact variant (compute-only between dispatches) saved nothing
+    /// measurable and coincided with intermittent compute-ring hangs on card B (LOG L-016), so it is not used.
+    fn sync(&mut self, g: &Gpu, _next: Next) {
         if !self.pending {
             return;
         }
         self.pending = false;
-        let (mut src_stage, mut src_access) = (vk::PipelineStageFlags::empty(), vk::AccessFlags::empty());
-        if self.wrote.0 {
-            src_stage |= vk::PipelineStageFlags::COMPUTE_SHADER;
-            src_access |= vk::AccessFlags::SHADER_WRITE;
-        }
-        if self.wrote.1 {
-            src_stage |= vk::PipelineStageFlags::TRANSFER;
-            src_access |= vk::AccessFlags::TRANSFER_WRITE;
-        }
         self.wrote = (false, false);
-        if src_stage.is_empty() {
-            return;
-        }
-        let (dst_stage, dst_access) = match next {
-            Next::Dispatch => (vk::PipelineStageFlags::COMPUTE_SHADER, vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE),
-            Next::Indirect => (
-                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::DRAW_INDIRECT,
-                vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::INDIRECT_COMMAND_READ,
-            ),
-            Next::Copy => (vk::PipelineStageFlags::TRANSFER, vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE),
+        let mb = [vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(
+                vk::AccessFlags::SHADER_READ
+                    | vk::AccessFlags::SHADER_WRITE
+                    | vk::AccessFlags::TRANSFER_READ
+                    | vk::AccessFlags::TRANSFER_WRITE
+                    | vk::AccessFlags::INDIRECT_COMMAND_READ,
+            )];
+        unsafe {
+            g.device.cmd_pipeline_barrier(
+                self.cb,
+                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::DRAW_INDIRECT,
+                vk::DependencyFlags::empty(),
+                &mb,
+                &[],
+                &[],
+            )
         };
-        let mb = [vk::MemoryBarrier::default().src_access_mask(src_access).dst_access_mask(dst_access)];
-        unsafe { g.device.cmd_pipeline_barrier(self.cb, src_stage, dst_stage, vk::DependencyFlags::empty(), &mb, &[], &[]) };
     }
 
     fn stamp(&mut self, g: &Gpu, name: &'static str) {
@@ -642,6 +641,9 @@ impl Rec {
 
     fn maybe_step(&mut self, g: &Gpu, name: &'static str) {
         if let Some((q, f)) = self.step {
+            if std::env::var("AUX_TRACE").is_ok() {
+                eprintln!("[trace] {} {name}", g.name);
+            }
             unsafe {
                 self.host_barrier(g);
                 g.device.end_command_buffer(self.cb).unwrap();

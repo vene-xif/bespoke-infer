@@ -262,3 +262,30 @@
 - **Next:** the same bank-conflict audit for mmv4 / mmv3 (q, o, head: 57-60 GB/s); loads-only ceiling (field loads at
   superblock stride) caps mmv6 at ~120-130 GB/s.
 - **Commit:** this commit
+
+## L-015 · Decode fusions, batched decode, prefill GEMM / attention rewrite
+
+- **Date:** 2026-11-23
+- **Change:** mmv6 for Q8_0 / Q5_K / Q6_K (dense, batch 1); fused norms into the depth mix and the loop-control apply,
+  gate into attn_merge, residual and MoE combine into the post convolutions; two-phase parallel depth mix
+  (mix_a / mix_b); mmv7 batched decode (2-16 rows: a group decoded once, dotted with every row); gemm2 prefill
+  GEMM (8 x 8 / 8 x 4 register blocks, dq16 expert decode with shared-memory tables, per-GEMM tiles: gate_up 128 x
+  64 with K step 32, down 256 x 32), split-K for few-row tensors (split chosen from the shape only: G3); reltab one
+  workgroup per (row, 256 offsets); attn_pf tiled prefill attention (21-row tiles, 16-key blocks staged once per
+  tile, padded slices); wait-idle in Engine::drop (VM faults on error exits).
+- **Result:** decode 51.0 -> 46.6 ms/token (1 seq); 8 seqs 52 -> ~60 tok/s; forward prefill of a 4k prompt (one
+  batch at a time) 96 -> 153 tok/s; deep 13k reference KL 0.0048, NLL 1.9014 (ref 1.9011); G3 / G4 bit-identical
+  with k6v6. Dead ends: stage-exact barriers (no gain), sign-mask table, generic dq8 in mmv6, small-M tensors via
+  batched mat-vec in prefill (slower), 32-token gate_up items (decode-bound: slower).
+- **Verdict:** ADOPTED
+- **Commit:** this commit
+
+## L-016 · Card B compute hangs: power, not code
+
+- **Date:** 2026-11-23
+- **Finding:** the serve warmup hung card B about every other run at its 100 W cap (always at "prefill 256 x2"); step
+  mode (serialized) passed, so timing / load dependent. Card B at 75 W: 12/12 clean; 85 W: 6/6 plus a sustained
+  prefill soak clean. Card B has the lower BIOS voltage curve and shares a PCIe power cable with card A. See
+  kernel-kb hardware/gfx803/aux1-power.md. The full barrier is kept (the stage-exact variant was a suspect, cleared).
+- **Verdict:** card B capped at 85 W (udev rule on aux); revisit after the PSU swap.
+- **Commit:** this commit
