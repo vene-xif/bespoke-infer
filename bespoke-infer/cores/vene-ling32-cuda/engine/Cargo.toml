@@ -8,6 +8,7 @@ version.workspace = true
 [dependencies]
 anyhow.workspace = true
 bespoke-sdk-weights = { path = "../../../sdk/weights" }
+bespoke-cpu = { path = "../../../crates/cpu" }
 cudarc = { version = "0.19", default-features = false, features = ["driver", "nvrtc", "cuda-13020", "dynamic-loading", "std", "f16"] }
 rayon.workspace = true
 serde_json.workspace = true

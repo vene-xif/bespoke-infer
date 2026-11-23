@@ -3,6 +3,7 @@
 //! windows of up to W tokens at consecutive positions. P2 is the correctness path: float activations through the shared
 //! K-quant GEMVs (gg_gemv_*), the prompt through the same windows.
 
+use crate::cpu_tier::{CpuTier, LayerMeta, DONE_WORD};
 use crate::dev::{Dev, Pinned, A};
 use anyhow::{bail, ensure, Context, Result};
 use bespoke_sdk_weights::gguf::{GgmlType, Gguf};
@@ -246,6 +247,11 @@ struct Adapt {
     njobs: u64,
     /// hy_plan2 counters (u32): picks, uniques, missed uniques, missed picks, CPU uniques, skipped picks
     pst: u64,
+    /// the CPU tier (LING_CPU=0: off): PCIe takes floor(misses · pcie_milli / 1000), the CPU the rest (at most cpu_cap)
+    cpu: Option<CpuTier>,
+    cpu_n: u64,
+    pcie_milli: i32,
+    cpu_cap: i32,
 }
 
 pub struct Model {
@@ -566,6 +572,10 @@ impl Model {
                 jobs: dev.alloc_zeroed(2 * W * g.n_used * 8)?,
                 njobs: dev.alloc_zeroed(64)?,
                 pst: dev.alloc_zeroed(64)?,
+                cpu: None,
+                cpu_n: dev.alloc_zeroed(64)?,
+                pcie_milli: std::env::var("LING_PCIE_FRAC").ok().and_then(|v| v.parse::<f64>().ok()).map(|f| (f * 1000.0) as i32).unwrap_or(500),
+                cpu_cap: std::env::var("LING_CPU_CAP").ok().and_then(|v| v.parse().ok()).unwrap_or(8),
             })
         } else {
             None
@@ -573,8 +583,37 @@ impl Model {
         if let Some(pf) = &o.profile {
             place_resident(&dev, &g, &mut layers, &store, pf, o.reserve)?;
         }
-        if adapt.is_some() {
+        let mut adapt = adapt;
+        if let Some(ad) = adapt.as_mut() {
             init_adapt(&dev, &g, &mut layers, o.profile.as_deref())?;
+            if std::env::var("LING_CPU").as_deref() != Ok("0") {
+                let id = |t: GgmlType| -> u32 {
+                    match t {
+                        GgmlType::Q4_K => bespoke_cpu::gguf::T_Q4_K,
+                        GgmlType::Q6_K => bespoke_cpu::gguf::T_Q6_K,
+                        _ => 0,
+                    }
+                };
+                let metas: Vec<Option<LayerMeta>> = layers
+                    .iter()
+                    .map(|l| match &l.ffn {
+                        Ffn::Moe(m) => Some(LayerMeta {
+                            base: store.ptr as usize + m.store_off,
+                            blob: m.blob,
+                            ty_gu: id(m.tg),
+                            ty_dn: id(m.td),
+                            gu_rb: m.g_row,
+                            dn_rb: m.d_row,
+                            gate_bytes: m.gate_bytes,
+                            lim: l.exp_lim,
+                        }),
+                        Ffn::Dense { .. } => None,
+                    })
+                    .collect();
+                ensure!(metas.iter().flatten().all(|m| m.ty_gu != 0 && m.ty_dn != 0), "CPU tier: expert types");
+                let threads = std::env::var("LING_CPU_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
+                ad.cpu = Some(CpuTier::start(metas, g.hidden, g.expert_ff, g.n_used, W, threads)?);
+            }
         }
         let (free, _) = dev.mem_info()?;
         eprintln!("loaded in {:.1} s, {} MB VRAM free", t0.elapsed().as_secs_f64(), free >> 20);
@@ -693,7 +732,7 @@ impl Model {
         self.lin(&m.dense, s.mo, s.ao, h, t)
     }
 
-    fn moe(&self, m: &Moe, t: usize, exp_lim: f32, sh_lim: f32) -> Result<()> {
+    fn moe(&self, m: &Moe, il: usize, t: usize, exp_lim: f32, sh_lim: f32) -> Result<()> {
         let s = &self.s;
         let g = &self.g;
         let h = g.hidden;
@@ -710,8 +749,10 @@ impl Model {
                             &[A::P(s.rid), A::I(nq as i32), A::I(t as i32), A::P(m.slot), A::P(m.owner), A::P(m.score), A::P(m.stamp),
                               A::P(ad.win), A::I(m.n_res as i32), A::F(ad.decay), A::P(m.vram), A::P(ad.stage), A::P(m.host),
                               A::L(m.blob as i64), A::P(s.ue), A::P(s.uq), A::P(s.un), A::P(s.addr), A::P(ad.jobs), A::P(ad.njobs),
-                              A::I(g.n_exp as i32), A::I(ad.n_stage as i32), A::I(1000), A::I(0), A::P(0), A::P(s.rw), A::P(s.xn),
-                              A::I(h as i32), A::P(ad.njobs + 16), A::I(0), A::P(ad.pst), A::I(m.n_res as i32), A::P(0), A::F(0.0)])?;
+                              A::I(g.n_exp as i32), A::I(ad.n_stage as i32), A::I(ad.pcie_milli), A::I(ad.cpu_cap),
+                              A::P(ad.cpu.as_ref().map(|c| c.post.dev).unwrap_or(0)), A::P(s.rw), A::P(s.xn),
+                              A::I(h as i32), A::P(if ad.cpu.is_some() { ad.cpu_n } else { ad.njobs + 16 }), A::I(il as i32), A::P(ad.pst),
+                              A::I(m.n_res as i32), A::P(0), A::F(0.0)])?;
             self.dev.launch("hy_fetch", (32, nq as u32, 1), 256, 0, &[A::P(ad.jobs), A::P(ad.njobs), A::L(m.blob as i64)])?;
         } else {
             self.dev.launch("hy_plan", (1, 1, 1), 128, 0,
@@ -739,6 +780,11 @@ impl Model {
         }
         self.dev.launch("hy_moe_sum", (h.div_ceil(256) as u32, t as u32, 1), 256, 0,
                         &[A::P(s.yd), A::I(nr as i32), A::I(h as i32), A::P(s.rw), A::P(s.y)])?;
+        if let Some((ad, c)) = self.adapt.as_ref().and_then(|ad| ad.cpu.as_ref().map(|c| (ad, c))) {
+            self.dev.launch("hy_cpu_wait", (((t * h) as u32).div_ceil(256).min(64), 1, 1), 256, 0,
+                            &[A::P(ad.cpu_n), A::P(c.res.dev + (DONE_WORD * 4) as u64), A::P(ad.win), A::I(il as i32), A::P(c.res.dev),
+                              A::P(s.y), A::I((t * h) as i32)])?;
+        }
         // shared expert
         self.prep(s.xn, h, t)?;
         self.lin(&m.sh_g, s.xn, s.fg, g.expert_ff, t)?;
@@ -772,7 +818,7 @@ impl Model {
             }
             self.dev.launch("ling_embed_bf16", (h.div_ceil(256) as u32, t as u32, 1), 256, 0,
                             &[A::P(self.embd.dev), A::P(s.ids), A::I(h as i32), A::P(s.x)])?;
-            for l in &self.layers {
+            for (il, l) in self.layers.iter().enumerate() {
                 self.rmsnorm(s.x, l.attn_norm, h, s.xn, t)?;
                 match &l.attn {
                     Attn::Kda(k) => self.kda(k, t)?,
@@ -790,7 +836,7 @@ impl Model {
                         self.prep(s.fh, ff, t)?;
                         self.lin(d, s.fh, s.y, h, t)?;
                     }
-                    Ffn::Moe(m) => self.moe(m, t, l.exp_lim, l.sh_lim)?,
+                    Ffn::Moe(m) => self.moe(m, il, t, l.exp_lim, l.sh_lim)?,
                 }
                 self.add(s.x, s.y, t * h)?;
             }
