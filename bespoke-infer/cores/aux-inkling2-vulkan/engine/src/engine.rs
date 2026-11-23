@@ -1426,7 +1426,8 @@ impl Engine {
                     while b0 < nout {
                         let nb = (nout - b0).min(16).next_power_of_two() as u32;
                         let ch = if !self.emu { kh.choice(head, false, nb)? } else { 0 };
-                        let ch = if ch >= 100 && nb > 1 { 0 } else { ch };
+                        // batch-1 kernels (mmv4 / mmv6) only for one row; mmv7 is the batched one
+                        let ch = if ch >= 100 && !(4000..5000).contains(&ch) && nb > 1 { 0 } else { ch };
                         let (p, hgrid) = kh.mmv_pipe(head, false, nb, ch, 1)?;
                         let push = Push::new()
                             .p(head.addr)

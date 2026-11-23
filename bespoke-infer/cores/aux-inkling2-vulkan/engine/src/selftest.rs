@@ -312,8 +312,9 @@ pub fn membw(device: &str) -> Result<()> {
     let bytes = 256usize << 20;
     let src = a.alloc(&g, bytes)?;
     let dst = a.alloc(&g, 1 << 20)?;
-    let p = g.pipe("membw", &[])?;
-    for nwg in [144u32, 288, 576, 1152, 4096] {
+    for mode in 0..4u32 {
+    let p = g.pipe("membw", &[mode])?;
+    for nwg in [576u32, 4096] {
         let push = Push::new().p(src.addr).p(dst.addr).u((bytes / 16) as u32);
         let mut rec = Rec::new(&g, false)?;
         rec.begin(&g, true)?;
@@ -327,7 +328,8 @@ pub fn membw(device: &str) -> Result<()> {
         let mut prof = std::collections::BTreeMap::new();
         rec.profile(&g, &mut prof)?;
         let (ns, c) = prof.values().next().copied().unwrap_or((0.0, 1));
-        eprintln!("membw {}: {nwg} workgroups: {:.1} GB/s", g.name, bytes as f64 / (ns / c as f64));
+        eprintln!("membw {}: {} loads, {nwg} workgroups: {:.1} GB/s", g.name, ["vec4", "dword", "u16", "u8"][mode as usize], bytes as f64 / (ns / c as f64));
+    }
     }
     Ok(())
 }
