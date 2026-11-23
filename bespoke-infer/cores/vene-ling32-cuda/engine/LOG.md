@@ -67,3 +67,36 @@
 - **Learned:** decode is bound by ~8 ms/token of miss traffic serially on top of ~9.6 ms of GPU compute; neither PCIe
   nor the CPU tier can absorb ~58 misses/token. Overlap needs more tokens per pass (MTP drafts, P4) or fewer misses.
   Next-layer pre-gating is not worth porting (Hy4 H-013: ~10 % recall).
+
+## A-006 · Prompt path: chunked layer-major prefill with tensor-core GEMMs
+
+- **Date:** 2026-11-23
+- **Change:** `prefill_chunk` (LING_PF, chunks of LING_PF_CHUNK tokens): every layer over the whole chunk. `lg_gemm_*`
+  (gguf.cu's gg_moe_gemm3 structure: 128 × 128 × 32 tiles, mma.m16n8k16, weight tile decoded one K step ahead) with
+  Ling's Q4_K unit (min term) and an output-width guard; KDA by the token-path step / conv kernels over the chunk; MoE:
+  F32 router GEMM (hy_sgemm), counting sort of the picks by expert, gathered per-expert GEMMs (gate + up as one 1,536-row
+  matrix, down), weighted combine. Logits of any trailing rows (engine_kl uses all).
+- **Measured:** KL vs harness row 0 (512) **0.0067** (token path 0.0070). Speed: 4,096 tokens 102 tok/s — the expert
+  GEMMs read non-resident experts in place over PCIe with 4-byte loads (lg_gemm_q6_k 107 ms per call).
+
+## A-007 · Prefill experts streamed by DMA (copy stream, double-buffered staging ring)
+
+- **Change:** per MoE layer, experts in index order are batched so each batch holds ≤ LING_PF_STAGE (64) non-resident
+  experts; a batch's experts are copied (cuMemcpyHtoDAsync on a second stream) into one half of a 2 × 64-blob ring
+  while the previous batch computes from the other; events order the two streams. Prompt buffers are now allocated
+  before the resident experts (larger chunks used to run out of VRAM).
+- **Measured:** 4k prompt 102 → **687 tok/s**, KL bit-identical (0.006749). 16k prompt: chunk 2k 430, 4k 500, 8k 552
+  tok/s — nsys (`sim/ling/pf2`, 8k chunks): the windowed MLA attention (hy_attn, 8 queries per launch) 72 % (19.9 of
+  27.4 s), GEMMs 3.9 s, KDA step 1.2 s.
+
+## A-008 · MLA prompt flash attention (non-absorbed, tensor cores)
+
+- **Change:** `ling_fa`: causal FA2 (block = 64-query tile × head, 4 warps × 16 rows, 64-key tiles, mma.m16n8k16,
+  online softmax, P re-packed in registers, V by ldmatrix.trans); d_k 192 = kv_b's 128 key rows + the shared 64-d rope,
+  d_v 128, scale 192^-0.5. Keys in blocks of LING_PF_KB (4,096): q8 latent → f16 (`ling_lat_f16`) → `lg_gemm` with kv_b
+  (decompression, ~8 MFLOP per key per chunk) → f16; the running M / L / O per (query, head) in global memory across
+  blocks; `ling_fa_fin` divides and applies the head gate. Non-absorbed costs 320 MACs per (query, key, head) vs 1,088
+  absorbed.
+- **Measured:** KL row 0 (512) **0.0067**; row 4 (4,096, LING_PF_KB=1024: 4 blocks) **0.0104**. 16k prompt, 8k chunks:
+  552 → **1,865 tok/s**. The 16k prompt's last-row argmax equals the token path's (14261; the windowed prompt attention of
+  A-006/A-007 gave 259 — that path is gone).
