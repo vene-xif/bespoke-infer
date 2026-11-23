@@ -2460,3 +2460,15 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
   collisions, with a short example in Rust." --n 160` (prints prefill / decode tok/s and the cache hit rate).
 - **State left:** no engine running. Worktree `wt-plan` at main + merge.
 - **Next:** P3.1 CPU tier (plan).
+
+## 2026-11-23 — ExactMoE (arXiv 2608.15383, W4A16) assessed for Ling-3.2 (owner question)
+
+- Paper: routed experts INT4 symmetric group-128 (max-abs/7), everything else BF16; full expert bank in pinned host RAM,
+  LRU GPU slot cache, vLLM's fused grouped MARLIN kernel per "wave" of cached experts. Results only on OLMoE-1B-7B on an
+  L4: decode 17.7-31.9 tok/s (below the BF16 baseline's 21.7 except fully resident), no external baselines.
+- Measured on our eval (FP8 softplus reference, `quantkit eval --format int4-g128`, routed experts only, rest exact;
+  the kit's scale search makes this an upper bound for plain max-abs): **KL 0.078, top-1 0.915** at 4.125 bpw experts.
+  Same setup with our Q4_K_M experts (`--gguf-only experts`): **0.055, top-1 0.932** (~4.84 bpw). Our full Q4_K_M incl.
+  dense: 0.089. Verdict: their expert format is worse per expert; its edge is BF16 dense, which costs ~3.8 GB more VRAM
+  (fewer cached experts) and ~2.5× the dense bytes per decoded token. Our engine already has the rest (host bank,
+  adaptive cache — better than LRU, grouped expert GEMMs in prefill). Run dir `ling32/runs/w4a16-int4-g128`.

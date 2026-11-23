@@ -224,8 +224,8 @@ def load_layer(ck: Checkpoint, i: int, device: str = "cuda", weight_fn: WeightFn
         for p, key in (("gate_proj", "wg"), ("up_proj", "wu"), ("down_proj", "wd")):
             w = torch.stack([ck.get(f"{pfx}mlp.experts.{e}.{p}.weight").to(device)
                              for e in range(cfg.num_experts)])
-            if weight_fn is not None:
-                w = weight_fn(f"{pfx}mlp.experts.{p}", w)
+            if weight_fn is not None:  # 32 experts at a time (a whole layer in F32 does not fit beside the layer)
+                w = torch.cat([weight_fn(f"{pfx}mlp.experts.{p}", w[i:i + 32]) for i in range(0, w.shape[0], 32)])
             sd[f"mlp.{key}"] = w
     sd = {k: v.to(device) for k, v in sd.items()}
     # Non-persistent buffers / parameters the checkpoint does not carry must be materialized too.
