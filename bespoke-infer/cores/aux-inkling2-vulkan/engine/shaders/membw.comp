@@ -1,0 +1,13 @@
+#version 460
+// Streaming read bandwidth: each workgroup reads `per` consecutive vec4 per thread-stride over its slice and writes one sum.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P { uint64_t src, dst; uint n4; } p;
+void main() {
+    uint t = gl_LocalInvocationID.x, wg = gl_WorkGroupID.x, nwg = gl_NumWorkGroups.x;
+    vec4 acc = vec4(0.0);
+    for (uint i = wg * 256u + t; i < p.n4; i += nwg * 256u) acc += V4(p.src).v[i];
+    float s = dot(acc, vec4(1.0));
+    s = subgroupAdd(s);
+    if (subgroupElect()) F32(p.dst).v[wg * 4u + gl_SubgroupID] = s;
+}

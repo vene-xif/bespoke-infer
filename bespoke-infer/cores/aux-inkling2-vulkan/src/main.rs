@@ -93,6 +93,11 @@ enum Cmd {
         #[arg(long, default_value_t = 1048576)]
         n: usize,
     },
+    /// Streaming read bandwidth of one device.
+    MemBw {
+        #[arg(long, default_value = "06:00.0")]
+        device: String,
+    },
     /// Kernel self-tests against CPU references on one device.
     Selftest {
         #[arg(long, default_value = "06:00.0")]
@@ -321,6 +326,9 @@ fn main() -> Result<()> {
         }
         Cmd::GridTest { device, nwg, phases, n } => {
             bespoke_aux_inkling2::selftest::gridtest(&device, nwg, phases, n)?;
+        }
+        Cmd::MemBw { device } => {
+            bespoke_aux_inkling2::selftest::membw(&device)?;
         }
         Cmd::Selftest { device, filter } => {
             let m = bespoke_aux_inkling2::model::Model::open(&cli.model)?;

@@ -298,3 +298,31 @@ pub fn gridtest(device: &str, nwg: u32, phases: u32, n: usize) -> Result<()> {
     ensure!(bad == 0, "grid barrier failed");
     Ok(())
 }
+
+/// Streaming read bandwidth of a 256 MiB VRAM buffer (membw.comp) for several workgroup counts.
+pub fn membw(device: &str) -> Result<()> {
+    let inst = Instance::new()?;
+    let g = Gpu::open(&inst, device, 0)?;
+    let mut a = Arena::new(Place::DeviceOnly, 0);
+    let bytes = 256usize << 20;
+    let src = a.alloc(&g, bytes)?;
+    let dst = a.alloc(&g, 1 << 20)?;
+    let p = g.pipe("membw", &[])?;
+    for nwg in [144u32, 288, 576, 1152, 4096] {
+        let push = Push::new().p(src.addr).p(dst.addr).u((bytes / 16) as u32);
+        let mut rec = Rec::new(&g, false)?;
+        rec.begin(&g, true)?;
+        for _ in 0..10 {
+            rec.dispatch(&g, &p, &push, (nwg, 1, 1));
+        }
+        rec.end(&g)?;
+        let f = g.fence()?;
+        gpu::submit(&g, g.cq, rec.cb, f)?;
+        gpu::wait(&g, f, 0)?;
+        let mut prof = std::collections::BTreeMap::new();
+        rec.profile(&g, &mut prof)?;
+        let (ns, c) = prof.values().next().copied().unwrap_or((0.0, 1));
+        eprintln!("membw {}: {nwg} workgroups: {:.1} GB/s", g.name, bytes as f64 / (ns / c as f64));
+    }
+    Ok(())
+}
