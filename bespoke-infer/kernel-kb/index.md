@@ -15,3 +15,4 @@ records/2026-11-20_hy4-expert-prefetch_attempt01.md | sm86 | draft | pre-gating 
 records/2026-11-20_hy4-vram-lending_attempt01.md | sm86 | refine | prompt arena lent to the expert cache between prompts: hit 0.741 -> 0.789, 1.10x decode
 records/2026-11-20_hy4-fetch-kernel_attempt02.md | sm86 | refine | fetch kernel grid / ILP variants: no change, PCIe-bound at ~22 GB/s
 hardware/sm86/host-cpu-smt-pinning.md | sm86 | hardware | spinning CPU-tier threads must be pinned one per physical core (SMT siblings: +30-50 % per expert)
+records/2026-11-23_ling32-token-path_attempt01.md | sm86 | draft | Ling-3.2 token path (KDA step, grouped router, clamped expert gate/up, absorbed gated MLA): correct, KL 0.005-0.011 vs harness
