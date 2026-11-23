@@ -21,3 +21,34 @@
   and activation F32, same GGUF) KL **0.105** (median 0.0099, top-1 0.929, last 1k 0.275). Row 12 is chaotic (plan P1:
   0.4 % embedding noise moves the tool class by 0.07); the engine adds nothing beyond precision noise.
 - Speed of this path: 4,096 tokens in 130 s (prose) / 203 s (tool) = 20-32 tok/s; every expert over PCIe.
+
+## A-002 · Static VRAM residency from a calibration routing profile
+
+- **Date:** 2026-11-23
+- **Change:** `--profile` (u32 [layers][experts]; default the quant kit's routes over `calib-8x4096`, 32 × 4,096
+  tokens, FP8 reference with the softplus gate → `/mnt/chonker/bespoke-data/quant/ling32/calib/profile-calib.u32`):
+  experts ranked by count over all layers, copied into VRAM until 1.5 GB are left (`--reserve-mb`).
+- **Measured:** 5,863 of 20,480 experts (28.6 %, 20.8 GB). Out of sample (calib profile → eval routes) a static top
+  26 % per layer catches 54 % of routes. Decode (`gen`, hash-map prompt, 160 tokens, greedy) **15.5 → 23.0 tok/s**,
+  prefill 30 → 51 tok/s. nsys (`sim/ling/dec1`): expert kernels 77 % of GPU time (misses read in place over PCIe).
+
+## A-003 · Adaptive expert cache (Hy4's hy_plan2 + hy_fetch)
+
+- **Date:** 2026-11-23
+- **Change:** ported Hy4's whole mechanism unchanged (kernels from hy4.cu): decayed routing scores per expert (0.95
+  per row, warm-started from the profile at 50 per layer), on a miss the lowest-score slot not used by this window is
+  taken when the miss scores higher, else a staging slot (64); every miss is copied host → VRAM by `hy_fetch` before
+  the expert kernels. `LING_ADAPT=0` keeps the static set.
+- **Measured:** same prompt: hit rate **0.828**, decode **23.0 → 43.6 tok/s**, prefill 56 tok/s. nsys
+  (`sim/ling/dec2`, per decode token): hy_fetch 8.5 ms (PCIe-bound, ~25 GB/s), dense Q4_K GEMV 5.1 ms (~430 GB/s),
+  expert kernels 4.9 ms (~216 GB/s, float path), Q6_K GEMV incl. head 2.6 ms, attention 0.6 ms, rest ~1.5 ms.
+
+## A-004 · Int8-activation GEMVs and expert kernels (gq method with a Q4_K min term)
+
+- **Date:** 2026-11-23
+- **Change:** `lq_gemv_*`, `lq_moe_gu_*`, `lq_moe_dn_*` (Q4_K, Q6_K) in ling.cu: activations quantized once per input
+  by gguf.cu's `gq_quant` (int8 per 32 + f32 scale), weights unpacked to int8 words and dotted by dp4a; Q4_K's unit
+  carries its min (unit · x = dx (s0 a + s1 c − m Σxq), Σxq by dp4a with 0x01010101). Router stays F32. `LING_GQ=0`:
+  float path.
+- **Measured:** decode **43.6 → 56.4 tok/s**, prefill 69 tok/s, hit rate 0.811. KL vs harness: row 0 (512) 0.0054 →
+  **0.0070**, row 4 (4,096) 0.0108 → **0.0129** — the int8 activation cost, well below the quant's 0.089. Kept on.
