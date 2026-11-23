@@ -66,12 +66,37 @@ def cmd_eval(a):
     from . import formats
     from .evalkl import evaluate
     from .models import open_checkpoint
-    res = evaluate(open_checkpoint(a.model), a.ids, a.ref, formats.weight_fn(a.format), a.batch)
-    res.update({"format": a.format, "bpw_experts": formats.bpw(a.format), "ids": a.ids, "ref": a.ref,
+    if a.gguf:  # the stored file itself (Ling-3.2: every weight dequantized from the GGUF)
+        from .ling32_gguf import GGUFCheckpoint
+        res = evaluate(GGUFCheckpoint(a.gguf, a.model), a.ids, a.ref, None, a.batch)
+        a.format = "gguf:" + os.path.basename(a.gguf)
+        bpw = None
+    else:
+        res = evaluate(open_checkpoint(a.model), a.ids, a.ref, formats.weight_fn(a.format), a.batch)
+        bpw = formats.bpw(a.format)
+    res.update({"format": a.format, "bpw_experts": bpw, "ids": a.ids, "ref": a.ref,
                 "finished": time.strftime("%Y-%m-%d %H:%M:%S")})
     os.makedirs(a.out, exist_ok=True)
     json.dump(res, open(os.path.join(a.out, "kl.json"), "w"), indent=1)
     print(json.dumps({k: res[k] for k in ("format", "bpw_experts", "kl", "top1", "seconds", "kl_class")}, indent=1))
+
+
+def cmd_gguf(a):
+    from .ling32 import Checkpoint
+    from .ling32_gguf import _nbytes, plan, write
+    if a.plan_only:
+        ts = plan(Checkpoint(a.model))
+        by = {}
+        for t in ts:
+            k = ("experts " if t["stacked"] else "dense ") + t["type"]
+            by[k] = by.get(k, 0) + _nbytes(t)
+        for t in ts:
+            if not t["stacked"] and t["type"] == "Q6_K" or (t["stacked"] and "down" in t["name"]):
+                print(t["name"], t["type"])
+        print(json.dumps({k: f"{v / 1e9:.2f} GB" for k, v in by.items()}, indent=1),
+              f"total {sum(by.values()) / 1e9:.2f} GB, {len(ts)} tensors")
+        return
+    print(json.dumps(write(a.model, a.out), indent=1))
 
 
 def cmd_report(a):
@@ -127,10 +152,16 @@ def main(argv=None):
     e.add_argument("--model", required=True)
     e.add_argument("--ids", required=True)
     e.add_argument("--ref", required=True)
-    e.add_argument("--format", required=True, help='expert format spec, e.g. "nl4-g32+had" (see formats.py)')
+    e.add_argument("--format", default="bf16", help='expert format spec, e.g. "nl4-g32+had" (see formats.py)')
+    e.add_argument("--gguf", default=None, help="evaluate this GGUF (ling32_gguf) instead of a fake-quant format")
     e.add_argument("--out", required=True, help="run directory (kl.json written there)")
     e.add_argument("--batch", type=int, default=4)
     e.set_defaults(fn=cmd_eval)
+    g = sub.add_parser("gguf", help="write a Ling-3.2 GGUF with llama.cpp's Q4_K_M rules (ling32_gguf.py)")
+    g.add_argument("--model", required=True)
+    g.add_argument("--out", required=True, help="output directory")
+    g.add_argument("--plan-only", action="store_true", help="print the tensor type plan and sizes, write nothing")
+    g.set_defaults(fn=cmd_gguf)
     rp = sub.add_parser("report", help="table of runs (kl.json) with paired bootstrap deltas vs a baseline run")
     rp.add_argument("runs", help='glob of run directories, e.g. "/…/runs/e1-*"')
     rp.add_argument("--baseline", default=None, help="run directory name to compare against")

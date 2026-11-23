@@ -73,6 +73,13 @@ class Checkpoint:
             h = self._files[f] = safe_open(str(self.path / f), framework="pt", device="cpu")
         return h.get_tensor(name)
 
+    def shape(self, name: str) -> tuple:
+        f = self.map[name]
+        h = self._files.get(f)
+        if h is None:
+            h = self._files[f] = safe_open(str(self.path / f), framework="pt", device="cpu")
+        return tuple(h.get_slice(name).get_shape())
+
     def is_fp8(self, name: str) -> bool:
         return name.endswith(".weight") and name[:-len("weight")] + "weight_scale_inv" in self.map
 
