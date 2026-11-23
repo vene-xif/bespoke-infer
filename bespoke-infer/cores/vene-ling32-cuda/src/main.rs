@@ -1,0 +1,121 @@
+//! vene-ling32-cuda: the Ling-3.2-air core on VENE (docs/plans/ling32-core.md).
+//!
+//!   vene-ling32-cuda logits --ids IDS.txt --out OUT.f32
+//!       full-vocabulary logits (f32 [n][vocab], little-endian) for every position of a token sequence (whitespace-
+//!       separated ids), for KL checks against the quant kit's harness on the same GGUF.
+//!   vene-ling32-cuda gen --prompt TEXT [--n N] [--raw]
+//!       greedy tokens after a prompt (rendered with the chat template unless --raw).
+
+use anyhow::{Context, Result};
+use bespoke_ling32_cuda::model::{Model, Options};
+use clap::{Parser, Subcommand};
+use std::io::Write;
+use std::path::PathBuf;
+
+#[derive(Parser)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(clap::Args, Clone)]
+struct ModelArgs {
+    #[arg(long, default_value = "/mnt/barbara/bespoke/models/Ling-3.2-air-Q4_K_M/Ling-3.2-air-Q4_K_M.gguf")]
+    gguf: PathBuf,
+    #[arg(long, default_value_t = 8192)]
+    max_ctx: usize,
+}
+
+impl ModelArgs {
+    fn load(&self) -> Result<Model> {
+        Model::load(&Options { gguf: self.gguf.clone(), max_ctx: self.max_ctx })
+    }
+    fn dir(&self) -> PathBuf {
+        self.gguf.parent().map(|p| p.to_path_buf()).unwrap_or_default()
+    }
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    Logits {
+        #[command(flatten)]
+        m: ModelArgs,
+        #[arg(long)]
+        ids: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    Gen {
+        #[command(flatten)]
+        m: ModelArgs,
+        #[arg(long)]
+        prompt: String,
+        #[arg(long, default_value_t = 64)]
+        n: usize,
+        #[arg(long)]
+        raw: bool,
+        /// thinking on (the template's enable_thinking)
+        #[arg(long)]
+        think: bool,
+    },
+}
+
+fn argmax(v: &[f32]) -> u32 {
+    let mut b = 0;
+    for (i, &x) in v.iter().enumerate() {
+        if x > v[b] {
+            b = i;
+        }
+    }
+    b as u32
+}
+
+fn main() -> Result<()> {
+    match Cli::parse().cmd {
+        Cmd::Logits { m, ids, out } => {
+            let ids: Vec<u32> = std::fs::read_to_string(&ids)?.split_whitespace().map(|s| s.parse()).collect::<Result<_, _>>()?;
+            let mut model = m.load()?;
+            let t0 = std::time::Instant::now();
+            let lg = model.forward(&ids, ids.len())?;
+            eprintln!("{} tokens in {:.2} s", ids.len(), t0.elapsed().as_secs_f64());
+            let mut f = std::io::BufWriter::new(std::fs::File::create(&out)?);
+            for x in &lg {
+                f.write_all(&x.to_le_bytes())?;
+            }
+        }
+        Cmd::Gen { m, prompt, n, raw, think } => {
+            let dir = m.dir();
+            let tok = bespoke_sdk_tokenize::Tokenizer::open(&dir)?;
+            let text = if raw {
+                prompt
+            } else {
+                let tpl = bespoke_sdk_tokenize::ChatTemplate::open(&dir, None)?;
+                let msgs = serde_json::json!([{"role": "user", "content": prompt}]);
+                let mut kw = serde_json::Map::new();
+                kw.insert("enable_thinking".into(), serde_json::Value::Bool(think));
+                tpl.render(&msgs, None, true, &kw)?
+            };
+            let ids = tok.encode(&text)?;
+            eprintln!("prompt: {} tokens", ids.len());
+            let mut model = m.load()?;
+            let t0 = std::time::Instant::now();
+            let lg = model.forward(&ids, 1)?;
+            let tp = t0.elapsed().as_secs_f64();
+            let mut next = argmax(&lg);
+            let mut gen = vec![next];
+            let t1 = std::time::Instant::now();
+            for _ in 1..n {
+                let lg = model.forward(&[next], 1)?;
+                next = argmax(&lg);
+                gen.push(next);
+                if next == 156895 || next == 156892 {
+                    break;
+                }
+            }
+            let td = t1.elapsed().as_secs_f64();
+            println!("{}", tok.decode(&gen).context("decode")?);
+            eprintln!("prefill {:.1} tok/s, decode {:.2} tok/s", ids.len() as f64 / tp, (gen.len() - 1) as f64 / td);
+        }
+    }
+    Ok(())
+}

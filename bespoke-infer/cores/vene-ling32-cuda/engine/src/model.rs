@@ -1,0 +1,602 @@
+//! Ling-3.2-air on one GPU (docs/plans/ling32-core.md P2): dense weights in VRAM, routed experts in a pinned host store
+//! read in place (zero-copy) unless a VRAM slot holds them, KDA states and MLA latent caches, and the forward pass over
+//! windows of up to W tokens at consecutive positions. P2 is the correctness path: float activations through the shared
+//! K-quant GEMVs (gg_gemv_*), the prompt through the same windows.
+
+use crate::dev::{Dev, Pinned, A};
+use anyhow::{bail, ensure, Context, Result};
+use bespoke_sdk_weights::gguf::{GgmlType, Gguf};
+use rayon::prelude::*;
+use std::path::PathBuf;
+
+/// The widest window (the shared GEMVs and expert kernels take up to 8 rows).
+pub const W: usize = 8;
+const LAT_ROW: usize = 672; // q8 latent row: 512 int8 + 16 f16 scales + 64 f16 rope
+
+#[derive(Clone, Copy, Debug)]
+pub struct Mat {
+    pub w: u64,
+    pub ty: GgmlType,
+    pub k: usize,
+    pub n: usize,
+    pub row_bytes: usize,
+}
+
+fn suffix(ty: GgmlType) -> Result<&'static str> {
+    Ok(match ty {
+        GgmlType::Q4_K => "q4_k",
+        GgmlType::Q6_K => "q6_k",
+        GgmlType::Q8_0 => "q8_0",
+        GgmlType::BF16 => "bf16",
+        t => bail!("no Ling kernels for {t:?}"),
+    })
+}
+
+/// Geometry and constants from the GGUF's `ling32.config_json` (inclusionAI's config.json).
+#[derive(Clone, Debug)]
+pub struct Geo {
+    pub n_layer: usize,
+    pub hidden: usize,
+    pub vocab: usize,
+    pub heads: usize,
+    pub head_dim: usize,
+    pub group: usize,
+    pub dense_ff: usize,
+    pub first_dense: usize,
+    pub n_exp: usize,
+    pub n_used: usize,
+    pub expert_ff: usize,
+    pub n_group: usize,
+    pub topk_group: usize,
+    pub route_scale: f32,
+    pub eps: f32,
+    pub rope_base: f32,
+    pub exp_lim: Vec<f32>,
+    pub sh_lim: Vec<f32>,
+}
+
+impl Geo {
+    fn from_gguf(gg: &Gguf) -> Result<Geo> {
+        let s = gg.meta.get("ling32.config_json").and_then(|m| m.as_str()).context("GGUF has no ling32.config_json")?;
+        let v: serde_json::Value = serde_json::from_str(s)?;
+        let t = &v["text_config"];
+        let u = |k: &str| t[k].as_u64().with_context(|| format!("config text_config.{k}")).map(|x| x as usize);
+        let f = |k: &str| t[k].as_f64().with_context(|| format!("config text_config.{k}")).map(|x| x as f32);
+        let n_layer = u("num_hidden_layers")?;
+        let lims = |k: &str| -> Vec<f32> {
+            (0..n_layer).map(|i| t[k].get(i).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32).collect()
+        };
+        let g = Geo {
+            n_layer,
+            hidden: u("hidden_size")?,
+            vocab: u("vocab_size")?,
+            heads: u("num_attention_heads")?,
+            head_dim: u("head_dim")?,
+            group: u("layer_group_size")?,
+            dense_ff: u("intermediate_size")?,
+            first_dense: u("first_k_dense_replace")?,
+            n_exp: u("num_experts")?,
+            n_used: u("num_experts_per_tok")?,
+            expert_ff: u("moe_intermediate_size")?,
+            n_group: u("n_group")?,
+            topk_group: u("topk_group")?,
+            route_scale: f("routed_scaling_factor")?,
+            eps: f("rms_norm_eps")?,
+            rope_base: f("rope_theta")?,
+            exp_lim: lims("expert_swiglu_limit_list"),
+            sh_lim: lims("share_expert_swiglu_limit_list"),
+        };
+        ensure!(g.heads * g.head_dim == 4096 && g.head_dim == 128, "KDA geometry {} x {}", g.heads, g.head_dim);
+        ensure!(g.n_exp == 512 && g.n_used <= 8, "experts {} top-{}", g.n_exp, g.n_used);
+        ensure!(t["kv_lora_rank"].as_u64() == Some(512) && t["qk_rope_head_dim"].as_u64() == Some(64), "MLA geometry");
+        Ok(g)
+    }
+    /// MLA on every `group`-th layer (5, 11, …, 41), KDA elsewhere (inclusionAI's attention_layer_type).
+    pub fn is_mla(&self, i: usize) -> bool {
+        (i + 1) % self.group == 0 || i >= self.n_layer / self.group * self.group
+    }
+}
+
+pub(crate) struct Kda {
+    q: Mat,
+    k: Mat,
+    v: Mat,
+    f: Mat,
+    g: Mat,
+    b: Mat,
+    o: Mat,
+    conv: [u64; 3],
+    a_log: u64,
+    dt_bias: u64,
+    o_norm: u64,
+    /// state [heads][128][128] f32, conv tails [3 (q, k, v)][3][4096] f32
+    state: u64,
+    tails: u64,
+}
+
+pub(crate) struct Mla {
+    q: Mat,
+    kv_a: Mat,
+    kv_norm: u64,
+    gate: Mat,
+    dense: Mat,
+    wk: u64,
+    wv: u64,
+    cache: u64,
+}
+
+pub(crate) struct Moe {
+    router: u64,
+    bias: u64,
+    sh_g: Mat,
+    sh_u: Mat,
+    sh_d: Mat,
+    tg: GgmlType,
+    td: GgmlType,
+    g_row: usize,
+    d_row: usize,
+    gate_bytes: usize,
+    down_off: usize,
+    blob: usize,
+    host: u64,
+    /// slot[e] >= 0: expert e's blob in VRAM slot s (P3); -1: read from the host store
+    slot: u64,
+}
+
+pub(crate) enum Ffn {
+    Dense { g: Mat, u: Mat, d: Mat },
+    Moe(Moe),
+}
+
+pub(crate) enum Attn {
+    Kda(Kda),
+    Mla(Mla),
+}
+
+pub(crate) struct Layer {
+    attn_norm: u64,
+    ffn_norm: u64,
+    attn: Attn,
+    ffn: Ffn,
+    exp_lim: f32,
+    sh_lim: f32,
+}
+
+#[derive(Clone, Copy)]
+struct Scratch {
+    x: u64,
+    xn: u64,
+    ids: u64,
+    pos: u64,
+    lo: u64,
+    nk: u64,
+    sinks: u64,
+    // KDA
+    q: u64,
+    k: u64,
+    v: u64,
+    f: u64,
+    g: u64,
+    qc: u64,
+    kc: u64,
+    vc: u64,
+    bl: u64,
+    beta: u64,
+    o: u64,
+    on: u64,
+    ao: u64,
+    // MLA
+    mq: u64,
+    kv: u64,
+    gl: u64,
+    qcat: u64,
+    lat: u64,
+    ws: u64,
+    mo: u64,
+    // FFN
+    fg: u64,
+    fu: u64,
+    fh: u64,
+    y: u64,
+    rl: u64,
+    rid: u64,
+    rw: u64,
+    ue: u64,
+    uq: u64,
+    un: u64,
+    addr: u64,
+    nu: u64,
+    hbuf: u64,
+    yd: u64,
+    logits: u64,
+}
+
+pub struct Options {
+    pub gguf: PathBuf,
+    pub max_ctx: usize,
+}
+
+pub struct Model {
+    pub dev: Dev,
+    pub g: Geo,
+    layers: Vec<Layer>,
+    s: Scratch,
+    out: Mat,
+    out_norm: u64,
+    embd: Pinned,
+    _store: Pinned,
+    pub max_ctx: usize,
+    /// positions filled so far
+    pub n_past: usize,
+    ws_chunks: usize,
+}
+
+fn mat(dev: &Dev, gg: &Gguf, name: &str, k: usize, n: usize) -> Result<Mat> {
+    let t = gg.info(name)?;
+    ensure!(t.dims[0] == k && t.dims.iter().skip(1).product::<usize>() == n, "{name}: dims {:?}, want {k} x {n}", t.dims);
+    let b = gg.bytes(name)?;
+    let w = dev.alloc(b.len())?;
+    dev.htod(w, b)?;
+    Ok(Mat { w, ty: t.ty, k, n, row_bytes: t.row_bytes() })
+}
+fn f32v(dev: &Dev, gg: &Gguf, name: &str, n: usize) -> Result<u64> {
+    let t = gg.info(name)?;
+    ensure!(t.ty == GgmlType::F32 && t.elements() == n, "{name}: {:?} {:?}, want F32 x {n}", t.ty, t.dims);
+    let b = gg.bytes(name)?;
+    let p = dev.alloc(b.len())?;
+    dev.htod(p, b)?;
+    Ok(p)
+}
+
+impl Model {
+    pub fn load(o: &Options) -> Result<Model> {
+        let t0 = std::time::Instant::now();
+        let gg = Gguf::open(std::slice::from_ref(&o.gguf))?;
+        ensure!(gg.arch() == Some("ling32"), "not a ling32 GGUF: {:?}", gg.arch());
+        if let Some(gate) = gg.meta.get("ling32.kda_gate").and_then(|m| m.as_str()) {
+            ensure!(gate == "softplus", "GGUF KDA gate {gate}: this core implements the softplus gate (plan D7)");
+        }
+        let g = Geo::from_gguf(&gg)?;
+        let dev = Dev::new(0)?;
+        let (h, d) = (g.hidden, g.heads * g.head_dim);
+        let pfx = |i: usize| format!("model.layers.{i}.");
+
+        // the routed-expert store: one pinned region, per layer E blobs [gate | up | down]
+        let mut plan = vec![];
+        let mut total = 0usize;
+        for i in g.first_dense..g.n_layer {
+            let p = pfx(i);
+            let tg = gg.info(&format!("{p}mlp.experts.gate_proj.weight"))?;
+            let tu = gg.info(&format!("{p}mlp.experts.up_proj.weight"))?;
+            let td = gg.info(&format!("{p}mlp.experts.down_proj.weight"))?;
+            ensure!(tg.ty == tu.ty, "layer {i}: gate {:?} / up {:?}", tg.ty, tu.ty);
+            ensure!(tg.dims == vec![h, g.expert_ff, g.n_exp] && td.dims == vec![g.expert_ff, h, g.n_exp], "layer {i}: expert dims");
+            let gate_bytes = tg.row_bytes() * g.expert_ff;
+            let blob = 2 * gate_bytes + td.row_bytes() * h;
+            plan.push((i, total, blob, gate_bytes, tg.ty, td.ty, tg.row_bytes(), td.row_bytes()));
+            total += blob * g.n_exp;
+        }
+        eprintln!("expert store: {:.2} GB pinned", total as f64 / 1e9);
+        let store = Pinned::new(total)?;
+        {
+            let base = store.ptr as usize;
+            plan.par_iter().try_for_each(|&(i, off, blob, gate_bytes, ..)| -> Result<()> {
+                let p = pfx(i);
+                for e in 0..g.n_exp {
+                    let dst = unsafe { std::slice::from_raw_parts_mut((base + off + e * blob) as *mut u8, blob) };
+                    dst[..gate_bytes].copy_from_slice(gg.expert_bytes(&format!("{p}mlp.experts.gate_proj.weight"), e)?);
+                    dst[gate_bytes..2 * gate_bytes].copy_from_slice(gg.expert_bytes(&format!("{p}mlp.experts.up_proj.weight"), e)?);
+                    dst[2 * gate_bytes..].copy_from_slice(gg.expert_bytes(&format!("{p}mlp.experts.down_proj.weight"), e)?);
+                }
+                Ok(())
+            })?;
+        }
+        eprintln!("experts loaded in {:.1} s", t0.elapsed().as_secs_f64());
+
+        // the embedding: BF16 rows, pinned and device-mapped (a row lookup reads one row over PCIe)
+        let et = gg.info("model.word_embeddings.weight")?;
+        ensure!(et.ty == GgmlType::BF16 && et.dims == vec![h, g.vocab], "embedding {:?} {:?}", et.ty, et.dims);
+        let embd = Pinned::new(et.nbytes)?;
+        embd.slice_mut()[..et.nbytes].copy_from_slice(gg.bytes("model.word_embeddings.weight")?);
+
+        let mut layers = Vec::with_capacity(g.n_layer);
+        let mut store_iter = plan.iter();
+        for i in 0..g.n_layer {
+            let p = pfx(i);
+            let attn = if g.is_mla(i) {
+                // kv_b dequantized to f32 and split per head into key / value matrices
+                let kvb = mat(&dev, &gg, &format!("{p}attention.kv_b_proj.weight"), 512, g.heads * 256)?;
+                let tmp = dev.alloc(g.heads * 256 * 512 * 4)?;
+                dev.launch(&format!("gg_deq_rows_{}", suffix(kvb.ty)?), ((g.heads * 256) as u32, 1, 1), 64, 0,
+                           &[A::P(kvb.w), A::L(kvb.row_bytes as i64), A::I(512), A::P(tmp)])?;
+                let wk = dev.alloc(g.heads * 128 * 512 * 4)?;
+                let wv = dev.alloc(g.heads * 128 * 512 * 4)?;
+                dev.launch("ling_split_kvb", (1024, 1, 1), 256, 0, &[A::P(tmp), A::I(g.heads as i32), A::P(wk), A::P(wv)])?;
+                Attn::Mla(Mla {
+                    q: mat(&dev, &gg, &format!("{p}attention.q_proj.weight"), h, g.heads * 192)?,
+                    kv_a: mat(&dev, &gg, &format!("{p}attention.kv_a_proj_with_mqa.weight"), h, 576)?,
+                    kv_norm: f32v(&dev, &gg, &format!("{p}attention.kv_a_layernorm.weight"), 512)?,
+                    gate: mat(&dev, &gg, &format!("{p}attention.g_proj.weight"), h, g.heads)?,
+                    dense: mat(&dev, &gg, &format!("{p}attention.dense.weight"), d, h)?,
+                    wk,
+                    wv,
+                    cache: dev.alloc(o.max_ctx * LAT_ROW)?,
+                })
+            } else {
+                let conv = |n: &str| f32v(&dev, &gg, &format!("{p}attention.{n}_conv1d.weight"), d * 4);
+                Attn::Kda(Kda {
+                    q: mat(&dev, &gg, &format!("{p}attention.q_proj.weight"), h, d)?,
+                    k: mat(&dev, &gg, &format!("{p}attention.k_proj.weight"), h, d)?,
+                    v: mat(&dev, &gg, &format!("{p}attention.v_proj.weight"), h, d)?,
+                    f: mat(&dev, &gg, &format!("{p}attention.f_proj.weight"), h, d)?,
+                    g: mat(&dev, &gg, &format!("{p}attention.g_proj.weight"), h, d)?,
+                    b: mat(&dev, &gg, &format!("{p}attention.b_proj.weight"), h, g.heads)?,
+                    o: mat(&dev, &gg, &format!("{p}attention.o_proj.weight"), d, h)?,
+                    conv: [conv("q")?, conv("k")?, conv("v")?],
+                    a_log: f32v(&dev, &gg, &format!("{p}attention.A_log"), g.heads)?,
+                    dt_bias: f32v(&dev, &gg, &format!("{p}attention.dt_bias"), d)?,
+                    o_norm: f32v(&dev, &gg, &format!("{p}attention.o_norm.weight"), g.head_dim)?,
+                    state: dev.alloc_zeroed(g.heads * 128 * 128 * 4)?,
+                    tails: dev.alloc_zeroed(3 * 3 * d * 4)?,
+                })
+            };
+            let ffn = if i < g.first_dense {
+                Ffn::Dense {
+                    g: mat(&dev, &gg, &format!("{p}mlp.gate_proj.weight"), h, g.dense_ff)?,
+                    u: mat(&dev, &gg, &format!("{p}mlp.up_proj.weight"), h, g.dense_ff)?,
+                    d: mat(&dev, &gg, &format!("{p}mlp.down_proj.weight"), g.dense_ff, h)?,
+                }
+            } else {
+                let &(li, off, blob, gate_bytes, tg, td, g_row, d_row) = store_iter.next().unwrap();
+                ensure!(li == i);
+                let slot = dev.alloc(g.n_exp * 4)?;
+                dev.memset(slot, 0xff, g.n_exp * 4)?;
+                Ffn::Moe(Moe {
+                    router: f32v(&dev, &gg, &format!("{p}mlp.gate.weight"), g.n_exp * h)?,
+                    bias: f32v(&dev, &gg, &format!("{p}mlp.gate.expert_bias"), g.n_exp)?,
+                    sh_g: mat(&dev, &gg, &format!("{p}mlp.shared_experts.gate_proj.weight"), h, g.expert_ff)?,
+                    sh_u: mat(&dev, &gg, &format!("{p}mlp.shared_experts.up_proj.weight"), h, g.expert_ff)?,
+                    sh_d: mat(&dev, &gg, &format!("{p}mlp.shared_experts.down_proj.weight"), g.expert_ff, h)?,
+                    tg,
+                    td,
+                    g_row,
+                    d_row,
+                    gate_bytes,
+                    down_off: 2 * gate_bytes,
+                    blob,
+                    host: store.dev + off as u64,
+                    slot,
+                })
+            };
+            layers.push(Layer {
+                attn_norm: f32v(&dev, &gg, &format!("{p}input_layernorm.weight"), h)?,
+                ffn_norm: f32v(&dev, &gg, &format!("{p}post_attention_layernorm.weight"), h)?,
+                attn,
+                ffn,
+                exp_lim: g.exp_lim[i],
+                sh_lim: g.sh_lim[i],
+            });
+        }
+        let out = mat(&dev, &gg, "lm_head.weight", h, g.vocab)?;
+        let out_norm = f32v(&dev, &gg, "model.norm.weight", h)?;
+
+        let ws_chunks = 64;
+        let f = |n: usize| dev.alloc(n * 4);
+        let s = Scratch {
+            x: f(W * h)?,
+            xn: f(W * h)?,
+            ids: f(W)?,
+            pos: f(W)?,
+            lo: dev.alloc_zeroed(W * 4)?,
+            nk: f(W)?,
+            sinks: f(g.heads)?,
+            q: f(W * d)?,
+            k: f(W * d)?,
+            v: f(W * d)?,
+            f: f(W * d)?,
+            g: f(W * d)?,
+            qc: f(W * d)?,
+            kc: f(W * d)?,
+            vc: f(W * d)?,
+            bl: f(W * g.heads)?,
+            beta: f(W * g.heads)?,
+            o: f(W * d)?,
+            on: f(W * d)?,
+            ao: f(W * h)?,
+            mq: f(W * g.heads * 192)?,
+            kv: f(W * 576)?,
+            gl: f(W * g.heads)?,
+            qcat: f(W * g.heads * 576)?,
+            lat: f(W * g.heads * 512)?,
+            ws: f(W * g.heads * ws_chunks * 514)?,
+            mo: f(W * g.heads * 128)?,
+            fg: f(W * g.dense_ff)?,
+            fu: f(W * g.dense_ff)?,
+            fh: f(W * g.dense_ff)?,
+            y: f(W * h)?,
+            rl: f(W * g.n_exp)?,
+            rid: f(W * 8)?,
+            rw: f(W * 8)?,
+            ue: f(W * 8)?,
+            uq: f(W * 8 * 8)?,
+            un: f(W * 8)?,
+            addr: dev.alloc(W * 8 * 8)?,
+            nu: f(1)?,
+            hbuf: f(W * 8 * g.expert_ff)?,
+            yd: f(W * 8 * h)?,
+            logits: f(W * g.vocab)?,
+        };
+        dev.launch("ling_fill", (1, 1, 1), 64, 0, &[A::P(s.sinks), A::I(g.heads as i32), A::F(f32::NEG_INFINITY)])?;
+        dev.sync()?;
+        let (free, _) = dev.mem_info()?;
+        eprintln!("loaded in {:.1} s, {} MB VRAM free", t0.elapsed().as_secs_f64(), free >> 20);
+        Ok(Model { dev, g, layers, s, out, out_norm, embd, _store: store, max_ctx: o.max_ctx, n_past: 0, ws_chunks })
+    }
+
+    /// Forget the sequence (states and caches are overwritten from position 0).
+    pub fn reset(&mut self) -> Result<()> {
+        let d = self.g.heads * self.g.head_dim;
+        for l in &self.layers {
+            if let Attn::Kda(k) = &l.attn {
+                self.dev.memset(k.state, 0, self.g.heads * 128 * 128 * 4)?;
+                self.dev.memset(k.tails, 0, 3 * 3 * d * 4)?;
+            }
+        }
+        self.n_past = 0;
+        self.dev.sync()
+    }
+
+    fn gemv(&self, m: &Mat, x: u64, xs: usize, y: u64, ys: usize, t: usize) -> Result<()> {
+        self.dev.launch(&format!("gg_gemv_{}", suffix(m.ty)?), (m.n.div_ceil(8) as u32, 1, 1), 256, 0,
+                        &[A::P(m.w), A::L(m.row_bytes as i64), A::I(m.k as i32), A::I(m.n as i32), A::P(x), A::L(xs as i64),
+                          A::P(y), A::L(ys as i64), A::I(t as i32)])
+    }
+
+    fn rmsnorm(&self, x: u64, w: u64, n: usize, y: u64, t: usize) -> Result<()> {
+        self.dev.launch("hy_rmsnorm", (t as u32, 1, 1), 256, 0,
+                        &[A::P(x), A::L(n as i64), A::I(n as i32), A::P(w), A::F(self.g.eps), A::P(y), A::L(n as i64)])
+    }
+
+    fn add(&self, y: u64, x: u64, n: usize) -> Result<()> {
+        self.dev.launch("hy_add", (n.div_ceil(256) as u32, 1, 1), 256, 0, &[A::P(y), A::P(x), A::L(n as i64)])
+    }
+
+    fn swiglu(&self, gp: u64, up: u64, n: usize, lim: f32, hp: u64) -> Result<()> {
+        self.dev.launch("ling_swiglu", (n.div_ceil(256) as u32, 1, 1), 256, 0, &[A::P(gp), A::P(up), A::L(n as i64), A::F(lim), A::P(hp)])
+    }
+
+    fn kda(&self, k: &Kda, t: usize) -> Result<()> {
+        let s = &self.s;
+        let (h, d, nh) = (self.g.hidden, self.g.heads * self.g.head_dim, self.g.heads);
+        self.gemv(&k.q, s.xn, h, s.q, d, t)?;
+        self.gemv(&k.k, s.xn, h, s.k, d, t)?;
+        self.gemv(&k.v, s.xn, h, s.v, d, t)?;
+        self.gemv(&k.f, s.xn, h, s.f, d, t)?;
+        self.gemv(&k.g, s.xn, h, s.g, d, t)?;
+        self.gemv(&k.b, s.xn, h, s.bl, nh, t)?;
+        for (j, (src, dst)) in [(s.q, s.qc), (s.k, s.kc), (s.v, s.vc)].into_iter().enumerate() {
+            self.dev.launch("ling_conv_silu", (d.div_ceil(256) as u32, 1, 1), 256, 0,
+                            &[A::P(src), A::I(t as i32), A::I(d as i32), A::P(k.conv[j]), A::P(k.tails + (j * 3 * d * 4) as u64), A::P(dst)])?;
+        }
+        self.dev.launch("ling_sigmoid", ((t * nh).div_ceil(256) as u32, 1, 1), 256, 0, &[A::P(s.bl), A::I((t * nh) as i32), A::P(s.beta)])?;
+        self.dev.launch("ling_kda_step", (nh as u32, 1, 1), 256, 0,
+                        &[A::P(s.qc), A::P(s.kc), A::P(s.vc), A::P(s.f), A::P(s.beta), A::P(k.a_log), A::P(k.dt_bias), A::I(t as i32),
+                          A::I(nh as i32), A::P(k.state), A::P(s.o)])?;
+        self.dev.launch("ling_gated_norm", (nh as u32, t as u32, 1), 128, 0,
+                        &[A::P(s.o), A::P(s.g), A::P(k.o_norm), A::I(self.g.head_dim as i32), A::F(self.g.eps), A::P(s.on)])?;
+        self.gemv(&k.o, s.on, d, s.ao, h, t)
+    }
+
+    fn mla(&self, m: &Mla, t: usize, pmax: usize) -> Result<()> {
+        let s = &self.s;
+        let (h, nh) = (self.g.hidden, self.g.heads);
+        self.gemv(&m.q, s.xn, h, s.mq, nh * 192, t)?;
+        self.gemv(&m.kv_a, s.xn, h, s.kv, 576, t)?;
+        self.gemv(&m.gate, s.xn, h, s.gl, nh, t)?;
+        self.dev.launch("hy_kv_store_q8", (t as u32, 1, 1), 256, 0,
+                        &[A::P(s.kv), A::I(512), A::I(64), A::P(m.kv_norm), A::F(self.g.eps), A::P(s.pos), A::F(self.g.rope_base),
+                          A::P(m.cache), A::I(0), A::I(LAT_ROW as i32)])?;
+        self.dev.launch("ling_mla_qabs", (nh as u32, t as u32, 1), 512, 0,
+                        &[A::P(s.mq), A::P(m.wk), A::I(nh as i32), A::P(s.pos), A::F(self.g.rope_base), A::P(s.qcat)])?;
+        let n = pmax + 1;
+        let nchunk = n.div_ceil(256).clamp(1, self.ws_chunks);
+        let kc = n.div_ceil(nchunk).div_ceil(32) * 32;
+        let nchunk = n.div_ceil(kc);
+        let scale = 1.0 / (192f32).sqrt();
+        self.dev.launch("hy_attn", (nchunk as u32, nh.div_ceil(8) as u32, t as u32), 256, 0,
+                        &[A::P(s.qcat), A::I(nh as i32), A::P(m.cache), A::I(0), A::P(0), A::I(0), A::P(s.lo), A::P(s.nk), A::F(scale),
+                          A::I(nchunk as i32), A::I(kc as i32), A::P(s.ws), A::I(LAT_ROW as i32)])?;
+        self.dev.launch("hy_attn_combine", (nh as u32, t as u32, 1), 512, 0,
+                        &[A::I(nh as i32), A::I(nchunk as i32), A::I(kc as i32), A::P(s.nk), A::P(s.sinks), A::P(s.ws), A::P(s.lat)])?;
+        self.dev.launch("ling_mla_vout", (nh as u32, t as u32, 1), 128, 0,
+                        &[A::P(s.lat), A::P(m.wv), A::P(s.gl), A::I(nh as i32), A::P(s.mo)])?;
+        self.gemv(&m.dense, s.mo, nh * 128, s.ao, h, t)
+    }
+
+    fn moe(&self, m: &Moe, t: usize, exp_lim: f32, sh_lim: f32) -> Result<()> {
+        let s = &self.s;
+        let g = &self.g;
+        let h = g.hidden;
+        let nr = g.n_used;
+        let nq = t * nr;
+        self.dev.launch("ling_gemv_f32", (g.n_exp.div_ceil(8) as u32, 1, 1), 256, 0,
+                        &[A::P(m.router), A::I(h as i32), A::I(g.n_exp as i32), A::P(s.xn), A::I(t as i32), A::P(s.rl)])?;
+        self.dev.launch("ling_route", (t as u32, 1, 1), 512, 0,
+                        &[A::P(s.rl), A::P(m.bias), A::I(g.n_group as i32), A::I(g.topk_group as i32), A::I(nr as i32), A::F(g.route_scale),
+                          A::P(s.rid), A::P(s.rw)])?;
+        self.dev.memset(s.un, 0, W * 8 * 4)?;
+        self.dev.launch("hy_plan", (1, 1, 1), 128, 0,
+                        &[A::P(s.rid), A::I(nq as i32), A::P(m.slot), A::P(0), A::P(m.host), A::L(m.blob as i64), A::P(s.ue), A::P(s.uq),
+                          A::P(s.un), A::P(s.addr), A::P(s.nu), A::I(0), A::P(0)])?;
+        self.dev.launch(&format!("ling_moe_gu_f_{}", suffix(m.tg)?), (g.expert_ff.div_ceil(8) as u32, nq as u32, 1), 256, 0,
+                        &[A::P(s.xn), A::P(s.uq), A::P(s.un), A::P(s.addr), A::I(nr as i32), A::L(m.gate_bytes as i64), A::L(m.g_row as i64),
+                          A::I(h as i32), A::I(g.expert_ff as i32), A::F(exp_lim), A::P(s.hbuf)])?;
+        self.dev.launch(&format!("hy_moe_dn_f_{}", suffix(m.td)?), (h.div_ceil(8) as u32, nq as u32, 1), 256, 0,
+                        &[A::P(s.hbuf), A::P(s.uq), A::P(s.un), A::P(s.addr), A::L(m.down_off as i64), A::L(m.d_row as i64),
+                          A::I(g.expert_ff as i32), A::I(h as i32), A::P(s.yd)])?;
+        self.dev.launch("hy_moe_sum", (h.div_ceil(256) as u32, t as u32, 1), 256, 0,
+                        &[A::P(s.yd), A::I(nr as i32), A::I(h as i32), A::P(s.rw), A::P(s.y)])?;
+        // shared expert
+        self.gemv(&m.sh_g, s.xn, h, s.fg, g.expert_ff, t)?;
+        self.gemv(&m.sh_u, s.xn, h, s.fu, g.expert_ff, t)?;
+        self.swiglu(s.fg, s.fu, t * g.expert_ff, sh_lim, s.fh)?;
+        self.gemv(&m.sh_d, s.fh, g.expert_ff, s.ao, h, t)?;
+        self.add(s.y, s.ao, t * h)
+    }
+
+    /// Run `ids` at positions n_past.. (appending to the sequence); returns the logits of the last `want` tokens
+    /// ([want][vocab]).
+    pub fn forward(&mut self, ids: &[u32], want: usize) -> Result<Vec<f32>> {
+        ensure!(self.n_past + ids.len() <= self.max_ctx, "context {} + {} > {}", self.n_past, ids.len(), self.max_ctx);
+        ensure!(want <= ids.len());
+        let (h, v) = (self.g.hidden, self.g.vocab);
+        let mut out = Vec::with_capacity(want * v);
+        let first_wanted = ids.len() - want;
+        for (wi, win) in ids.chunks(W).enumerate() {
+            let t = win.len();
+            let p0 = self.n_past;
+            let pos: Vec<i32> = (0..t).map(|i| (p0 + i) as i32).collect();
+            let nk: Vec<i32> = pos.iter().map(|p| p + 1).collect();
+            let idv: Vec<i32> = win.iter().map(|&x| x as i32).collect();
+            let s = self.s;
+            self.dev.htod(s.ids, &idv)?;
+            self.dev.htod(s.pos, &pos)?;
+            self.dev.htod(s.nk, &nk)?;
+            self.dev.launch("ling_embed_bf16", (h.div_ceil(256) as u32, t as u32, 1), 256, 0,
+                            &[A::P(self.embd.dev), A::P(s.ids), A::I(h as i32), A::P(s.x)])?;
+            for l in &self.layers {
+                self.rmsnorm(s.x, l.attn_norm, h, s.xn, t)?;
+                match &l.attn {
+                    Attn::Kda(k) => self.kda(k, t)?,
+                    Attn::Mla(m) => self.mla(m, t, p0 + t - 1)?,
+                }
+                self.add(s.x, s.ao, t * h)?;
+                self.rmsnorm(s.x, l.ffn_norm, h, s.xn, t)?;
+                match &l.ffn {
+                    Ffn::Dense { g, u, d } => {
+                        let ff = self.g.dense_ff;
+                        self.gemv(g, s.xn, h, s.fg, ff, t)?;
+                        self.gemv(u, s.xn, h, s.fu, ff, t)?;
+                        self.swiglu(s.fg, s.fu, t * ff, 0.0, s.fh)?;
+                        self.gemv(d, s.fh, ff, s.y, h, t)?;
+                    }
+                    Ffn::Moe(m) => self.moe(m, t, l.exp_lim, l.sh_lim)?,
+                }
+                self.add(s.x, s.y, t * h)?;
+            }
+            self.n_past += t;
+            // logits for the wanted rows of this window
+            let w0 = wi * W;
+            let lo = first_wanted.max(w0);
+            if lo < w0 + t {
+                let r0 = lo - w0;
+                let nrow = t - r0;
+                self.rmsnorm(s.x + (r0 * h * 4) as u64, self.out_norm, h, s.xn, nrow)?;
+                self.gemv(&self.out, s.xn, h, s.logits, v, nrow)?;
+                out.extend(self.dev.dtoh::<f32>(s.logits, nrow * v)?);
+            }
+        }
+        self.dev.sync()?;
+        Ok(out)
+    }
+}

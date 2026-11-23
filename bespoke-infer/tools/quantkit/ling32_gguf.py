@@ -7,7 +7,8 @@ one 3-D tensor `model.layers.{i}.mlp.experts.{gate,up,down}_proj.weight` [512, o
 
 Q4_K_M rules (llama.cpp `llama_tensor_get_type_impl`, ftype MOSTLY_Q4_K_M, n_expert = 512, not Falcon), mapped onto
 Ling's tensors via llama.cpp's own categories for Kimi-Linear (KDA) and DeepSeek-2 (MLA):
-- default Q4_K for every 2-D (and 3-D expert) weight; `lm_head` (OUTPUT) Q6_K; `word_embeddings` (TOKEN_EMBD) Q4_K;
+- default Q4_K for every 2-D (and 3-D expert) weight; `lm_head` (OUTPUT) Q6_K; `word_embeddings` BF16 (plan D8;
+  llama.cpp would use Q4_K);
 - attn_v-like (KDA `v_proj` = attn_v, MLA `kv_b_proj` = attn_kv_b; 43 tensors in file order): Q6_K when
   use_more_bits(i_attention_wv, 43);
 - FFN_DOWN (dense `mlp.down_proj`, `shared_experts.down_proj`, routed experts' down): Q6_K when
@@ -30,7 +31,7 @@ from . import kquants as K
 from .ling32 import PFX, Checkpoint
 
 ARCH = "ling32"
-F32, Q4K, Q6K = "F32", "Q4_K", "Q6_K"
+F32, BF16, Q4K, Q6K = "F32", "BF16", "Q4_K", "Q6_K"
 
 
 def use_more_bits(i: int, n: int) -> bool:
@@ -82,6 +83,8 @@ def plan(ck: Checkpoint) -> list[dict]:
             t = F32
         elif n == "lm_head.weight":
             t = Q6K
+        elif n == f"{PFX}word_embeddings.weight":
+            t = BF16  # plan D8 (owner 2026-11-23): exact, a row lookup in host RAM
         elif n.endswith("attention.v_proj.weight") or n.endswith("attention.kv_b_proj.weight"):
             t = Q6K if use_more_bits(i_wv, 43) else Q4K
             i_wv += 1
@@ -89,7 +92,7 @@ def plan(ck: Checkpoint) -> list[dict]:
             t = Q6K if use_more_bits(li, n_all) else Q4K
         else:
             t = Q4K
-        if t != F32 and shape[-1] % K.QK_K:
+        if t in (Q4K, Q6K) and shape[-1] % K.QK_K:
             raise ValueError(f"{n}: row length {shape[-1]} not a multiple of 256")
         out.append({"name": n, "type": t, "shape": shape, "src": src, "stacked": n in stacked})
     assert i_wv == 43, i_wv
@@ -101,6 +104,8 @@ def _nbytes(t: dict) -> int:
     rows = int(np.prod(shape[:-1]))
     if t["type"] == F32:
         return rows * shape[-1] * 4
+    if t["type"] == BF16:
+        return rows * shape[-1] * 2
     per = K.Q4K_BYTES if t["type"] == Q4K else K.Q6K_BYTES
     return rows * shape[-1] // K.QK_K * per
 
@@ -108,6 +113,8 @@ def _nbytes(t: dict) -> int:
 def _byte_shape(t: dict) -> tuple:
     if t["type"] == F32:
         return t["shape"]
+    if t["type"] == BF16:
+        return tuple(t["shape"][:-1]) + (t["shape"][-1] * 2,)
     per = K.Q4K_BYTES if t["type"] == Q4K else K.Q6K_BYTES
     return tuple(t["shape"][:-1]) + (t["shape"][-1] // K.QK_K * per,)
 
@@ -116,6 +123,8 @@ def _encode(t: dict, w: torch.Tensor) -> np.ndarray:
     """w [rows, cols] F32 on the GPU -> numpy bytes / F32 in the tensor's byte shape."""
     if t["type"] == F32:
         return w.float().cpu().numpy()
+    if t["type"] == BF16:
+        return w.to(torch.bfloat16).cpu().view(torch.uint8).numpy()
     enc = K.encode_q4_K if t["type"] == Q4K else K.encode_q6_K
     return enc(w).cpu().numpy()
 
@@ -129,10 +138,13 @@ def write(model: str, out_dir: str, chunk_experts: int = 32) -> dict:
     path = out / "Ling-3.2-air-Q4_K_M.gguf"
     w = gguf.GGUFWriter(str(path), ARCH)
     w.add_string("general.name", "Ling-3.2-air")
-    w.add_string("general.quantized_by", "bespoke quantkit (ling32_gguf.py): llama.cpp Q4_K_M rules, no imatrix")
+    w.add_string("general.quantized_by", "bespoke quantkit (ling32_gguf.py): llama.cpp Q4_K_M rules, no imatrix, BF16 "
+                                         "embedding (plan D8)")
+    w.add_string(f"{ARCH}.kda_gate", "softplus")  # plan D7: g = -exp(A_log) * softplus(f + dt_bias)
     w.add_string(f"{ARCH}.config_json", (Path(model) / "config.json").read_text())
     w.add_string(f"{ARCH}.tensor_layout", "HF names; routed experts stacked per layer/projection [512, out, in]")
-    gt = {Q4K: gguf.GGMLQuantizationType.Q4_K, Q6K: gguf.GGMLQuantizationType.Q6_K}
+    gt = {Q4K: gguf.GGMLQuantizationType.Q4_K, Q6K: gguf.GGMLQuantizationType.Q6_K,
+          BF16: gguf.GGMLQuantizationType.BF16}
     for t in tensors:
         if t["type"] == F32:
             w.add_tensor_info(t["name"], t["shape"], np.dtype(np.float32), _nbytes(t))
@@ -220,6 +232,8 @@ class GGUFCheckpoint(Checkpoint):
         x = torch.from_numpy(np.ascontiguousarray(data)).to(self.device)
         if t.tensor_type == gguf.GGMLQuantizationType.F32:
             return x.float()
+        if t.tensor_type == gguf.GGMLQuantizationType.BF16:
+            return x.contiguous().view(torch.bfloat16).float().reshape(tuple(int(d) for d in reversed(t.shape)))
         x2 = x.reshape(-1, x.shape[-1])
         dec = K.decode_q4_K if t.tensor_type == gguf.GGMLQuantizationType.Q4_K else K.decode_q6_K
         y = dec(x2, cols)

@@ -1,0 +1,380 @@
+// Ling-3.2-air kernels (sm_86), docs/plans/ling32-core.md. The Hy4 core's hy4.cu (and through it the Flash Next core's
+// gguf.cu) is included unchanged: GGUF row decoders and float GEMVs (gg_gemv_*), the dequantizer (gg_deq_rows_*), the
+// expert plan (hy_plan), expert down GEMVs (hy_moe_dn_f_*), the expert mix (hy_moe_sum), rmsnorm, residual add, and MLA
+// attention over the q8 latent cache (hy_kv_store_q8, hy_attn, hy_attn_combine). This file adds Ling's own pieces: the
+// BF16 embedding, KDA (short conv, recurrent step with the softplus gate, gated RMSNorm), grouped sigmoid routing, the
+// post-activation SwiGLU clamp, and the MLA query absorption / value projection with the head-wise sigmoid gate.
+// Activations are f32 [rows][width]; math follows inclusionAI's modeling_bailing_moe_v3_vl.py with the KDA gate of
+// plan D7 (g = -exp(A_log) softplus(f + dt_bias)).
+#include "hy4.cu"
+
+__device__ __forceinline__ float ling_softplus(float x) { return x < 20.0f ? log1pf(expf(x)) : x; }
+__device__ __forceinline__ float ling_silu(float x) { return x / (1.0f + expf(-x)); }
+
+// ------------------------------------------------------------------------------------------------ embedding
+// x[t][i] = table[ids[t]][i] (BF16 rows; table in pinned host memory mapped into the device's address space)
+extern "C" __global__ void ling_embed_bf16(const unsigned short* __restrict__ table, const int* __restrict__ ids, int E,
+                                           float* __restrict__ x)
+{
+    const int t = blockIdx.y;
+    const unsigned short* row = table + (size_t) ids[t] * E;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < E; i += gridDim.x * blockDim.x)
+        x[(size_t) t * E + i] = __uint_as_float((unsigned) row[i] << 16);
+}
+
+// ------------------------------------------------------------------------------------------------ f32 GEMV
+// y[r][n] = w[n] . x[r] for r < t (router: F32 weights); a warp per output row
+extern "C" __global__ void __launch_bounds__(256) ling_gemv_f32(const float* __restrict__ w, int K, int N, const float* __restrict__ x,
+                                                                int t, float* __restrict__ y)
+{
+    const int n = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (n >= N) return;
+    const float* wr = w + (size_t) n * K;
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    for (int i = lane * 4; i < K; i += 128)
+    {
+        const float4 a = *(const float4*) (wr + i);
+#pragma unroll
+        for (int r = 0; r < 8; ++r)
+        {
+            if (r >= t) break;
+            const float4 b = *(const float4*) (x + (size_t) r * K + i);
+            acc[r] += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < 8; ++r)
+    {
+        if (r >= t) break;
+        const float s = hy_warp_sum(acc[r]);
+        if (lane == 0) y[(size_t) r * N + n] = s;
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ KDA
+// Causal short convolution (kernel 4) + SiLU over T new rows, with the layer's tail of the last 3 inputs:
+// out[t][c] = silu(sum_j w[c][j] x[t - 3 + j][c]); state[j][c] (j = 0 oldest) is updated to the newest 3 inputs.
+extern "C" __global__ void ling_conv_silu(const float* __restrict__ x, int T, int C, const float* __restrict__ w,
+                                          float* __restrict__ state, float* __restrict__ out)
+{
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    const float w0 = w[4 * c], w1 = w[4 * c + 1], w2 = w[4 * c + 2], w3 = w[4 * c + 3];
+    float h0 = state[c], h1 = state[C + c], h2 = state[2 * C + c];
+    for (int t = 0; t < T; ++t)
+    {
+        const float xt = x[(size_t) t * C + c];
+        const float y = w0 * h0 + w1 * h1 + w2 * h2 + w3 * xt;
+        out[(size_t) t * C + c] = ling_silu(y);
+        h0 = h1;
+        h1 = h2;
+        h2 = xt;
+    }
+    state[c] = h0;
+    state[C + c] = h1;
+    state[2 * C + c] = h2;
+}
+
+// One KDA head over T rows (in order), fla's recurrence (naive_recurrent_kda):
+//   q, k L2-normalized (eps 1e-6), q scaled by D^-0.5; g = -exp(A_log[h]) softplus(f + dt_bias) per key channel;
+//   S = S * exp(g)[:, None];  S += beta k (v - k^T S)^T;  o = q^T S.
+// S [H][D][D] f32 (key-major), D = 128. Block per head, 256 threads: thread (half, v) holds S[half*64 .. +64][v].
+#define LING_D 128
+extern "C" __global__ void __launch_bounds__(256) ling_kda_step(const float* __restrict__ q, const float* __restrict__ k,
+                                                                const float* __restrict__ v, const float* __restrict__ f,
+                                                                const float* __restrict__ beta, const float* __restrict__ A_log,
+                                                                const float* __restrict__ dt_bias, int T, int H,
+                                                                float* __restrict__ S, float* __restrict__ o)
+{
+    __shared__ float qn[LING_D], kn[LING_D], eg[LING_D], red[2][LING_D], nrm[2];
+    const int h = blockIdx.x, tid = threadIdx.x, vv = tid & (LING_D - 1), half = tid >> 7;
+    const int ld = H * LING_D;
+    float* Sh = S + (size_t) h * LING_D * LING_D;
+    float s[64];
+#pragma unroll
+    for (int i = 0; i < 64; ++i) s[i] = Sh[(size_t) (half * 64 + i) * LING_D + vv];
+    const float a = expf(A_log[h]);
+    const float scale = rsqrtf((float) LING_D);
+    for (int t = 0; t < T; ++t)
+    {
+        const size_t base = (size_t) t * ld + (size_t) h * LING_D;
+        // norms: warps 0-3 sum q^2, warps 4-7 sum k^2
+        const float xv = half == 0 ? q[base + vv] : k[base + vv];
+        float ss = hy_warp_sum(xv * xv);
+        __shared__ float part[8];
+        if ((tid & 31) == 0) part[tid >> 5] = ss;
+        __syncthreads();
+        if (tid == 0)
+        {
+            nrm[0] = rsqrtf(part[0] + part[1] + part[2] + part[3] + 1e-6f);
+            nrm[1] = rsqrtf(part[4] + part[5] + part[6] + part[7] + 1e-6f);
+        }
+        __syncthreads();
+        if (half == 0) qn[vv] = xv * nrm[0] * scale;
+        else kn[vv] = xv * nrm[1];
+        if (tid < LING_D)
+        {
+            const float g = -a * ling_softplus(f[base + tid] + dt_bias[h * LING_D + tid]);
+            eg[tid] = expf(g);
+        }
+        __syncthreads();
+        float kv = 0.f;
+#pragma unroll
+        for (int i = 0; i < 64; ++i)
+        {
+            const int kk = half * 64 + i;
+            s[i] *= eg[kk];
+            kv = fmaf(kn[kk], s[i], kv);
+        }
+        red[half][vv] = kv;
+        __syncthreads();
+        const float u = beta[(size_t) t * H + h] * (v[base + vv] - (red[0][vv] + red[1][vv]));
+        float ov = 0.f;
+#pragma unroll
+        for (int i = 0; i < 64; ++i)
+        {
+            const int kk = half * 64 + i;
+            s[i] = fmaf(kn[kk], u, s[i]);
+            ov = fmaf(qn[kk], s[i], ov);
+        }
+        __syncthreads();
+        red[half][vv] = ov;
+        __syncthreads();
+        if (half == 0) o[base + vv] = red[0][vv] + red[1][vv];
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 64; ++i) Sh[(size_t) (half * 64 + i) * LING_D + vv] = s[i];
+}
+
+// out[t][h][i] = rmsnorm(x[t][h]) w[i] sigmoid(g[t][h][i]) (fla FusedRMSNormGated, activation sigmoid); block (h, t)
+extern "C" __global__ void ling_gated_norm(const float* __restrict__ x, const float* __restrict__ g, const float* __restrict__ w,
+                                           int D, float eps, float* __restrict__ out)
+{
+    const size_t base = ((size_t) blockIdx.y * gridDim.x + blockIdx.x) * D;
+    const int i = threadIdx.x;
+    const float xv = i < D ? x[base + i] : 0.f;
+    const float ss = hy_block_sum(xv * xv);
+    if (i < D) out[base + i] = xv * rsqrtf(ss / (float) D + eps) * w[i] * hy_sigmoid(g[base + i]);
+}
+
+// beta[t][h] = sigmoid(b[t][h])
+extern "C" __global__ void ling_sigmoid(const float* __restrict__ x, int n, float* __restrict__ y)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = hy_sigmoid(x[i]);
+}
+
+// ------------------------------------------------------------------------------------------------ routing
+// BailingMoeV3Gate: scores = sigmoid(logits); biased = scores + bias; group score = sum of the top-2 biased scores of
+// each of n_group groups; keep the top topk_group groups; the top n_used biased scores among them; weights = their
+// unbiased scores / (sum + 1e-20) * scale. One block (512 threads) a row; n_exp = 512, n_group = 8.
+extern "C" __global__ void __launch_bounds__(512) ling_route(const float* __restrict__ logits, const float* __restrict__ bias,
+                                                            int n_group, int topk_group, int n_used, float scale,
+                                                            int* __restrict__ ids, float* __restrict__ wout)
+{
+    __shared__ float sv[512], sp[512];
+    __shared__ int si[512];
+    __shared__ float gsc[16];
+    __shared__ int keep[16];
+    const int t = blockIdx.x, i = threadIdx.x;
+    const int per = 512 / n_group;
+    const float p = hy_sigmoid(logits[(size_t) t * 512 + i]);
+    sp[i] = p;
+    sv[i] = p + bias[i];
+    __syncthreads();
+    if (i < n_group)
+    {
+        float m1 = -HY_INF, m2 = -HY_INF;
+        for (int j = 0; j < per; ++j)
+        {
+            const float x = sv[i * per + j];
+            if (x > m1)
+            {
+                m2 = m1;
+                m1 = x;
+            }
+            else if (x > m2)
+                m2 = x;
+        }
+        gsc[i] = m1 + m2;
+    }
+    __syncthreads();
+    if (i == 0)
+    {
+        for (int g = 0; g < n_group; ++g) keep[g] = 0;
+        for (int r = 0; r < topk_group; ++r)
+        {
+            int best = -1;
+            for (int g = 0; g < n_group; ++g)
+                if (!keep[g] && (best < 0 || gsc[g] > gsc[best])) best = g;
+            keep[best] = 1;
+        }
+    }
+    __syncthreads();
+    if (!keep[i / per]) sv[i] = -HY_INF;
+    si[i] = i;
+    __syncthreads();
+    for (int kk = 2; kk <= 512; kk <<= 1)
+        for (int j = kk >> 1; j > 0; j >>= 1)
+        {
+            const int ixj = i ^ j;
+            if (ixj > i)
+            {
+                const float a = sv[i], b = sv[ixj];
+                const int ia = si[i], ib = si[ixj];
+                const bool b_first = b > a || (b == a && ib < ia);
+                const bool desc = (i & kk) == 0;
+                if (desc ? b_first : !b_first)
+                {
+                    sv[i] = b;
+                    sv[ixj] = a;
+                    si[i] = ib;
+                    si[ixj] = ia;
+                }
+            }
+            __syncthreads();
+        }
+    if (i < 32)
+    {
+        const float pv = i < n_used ? sp[si[i]] : 0.0f;
+        const float sum = hy_warp_sum(pv);
+        if (i < n_used)
+        {
+            ids[(size_t) t * n_used + i] = si[i];
+            wout[(size_t) t * n_used + i] = pv / (sum + 1e-20f) * scale;
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ SwiGLU (Ling clamp)
+// h = min(silu(g), lim) * clamp(u, -lim, lim) (lim > 0), else silu(g) * u. g, u, h [rows][n] (ld = n).
+__device__ __forceinline__ float ling_swiglu_v(float g, float u, float lim)
+{
+    float a = ling_silu(g);
+    if (lim > 0.f)
+    {
+        a = fminf(a, lim);
+        u = fminf(fmaxf(u, -lim), lim);
+    }
+    return a * u;
+}
+extern "C" __global__ void ling_swiglu(const float* __restrict__ g, const float* __restrict__ u, long total, float lim,
+                                       float* __restrict__ h)
+{
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < (size_t) total) h[i] = ling_swiglu_v(g[i], u[i], lim);
+}
+
+// Routed experts' gate / up (float activations, K-quant rows): hbuf[q][n] = swiglu(gate_n . x, up_n . x) for the picks q
+// of unique expert u = blockIdx.y (x row q / nr); the expert blob is [gate rows][up rows (gate_bytes on)][down rows].
+template <int T> __device__ __forceinline__ void ling_moe_gu_body(const float* __restrict__ x, const int* __restrict__ uq,
+                                                                 const int* __restrict__ un, const unsigned long long* __restrict__ addr,
+                                                                 int nr, long gate_bytes, long row_bytes, int K, int N, float lim,
+                                                                 float* __restrict__ hbuf)
+{
+    const int u = blockIdx.y, cnt = un[u];
+    const int n = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x & 31;
+    if (cnt == 0 || n >= N) return;
+    const unsigned char* grow = (const unsigned char*) addr[u] + (size_t) n * row_bytes;
+    const unsigned char* urow = grow + gate_bytes;
+    float g[8], up[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) g[j] = up[j] = 0.f;
+    for (int i = lane * 8; i < K; i += 256)
+    {
+        float wg[8], wu[8];
+        deq8<T>(grow, i, wg);
+        deq8<T>(urow, i, wu);
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+        {
+            if (j >= cnt) break;
+            const float* xr = x + (size_t) (uq[u * 8 + j] / nr) * K + i;
+#pragma unroll
+            for (int kk = 0; kk < 8; ++kk)
+            {
+                g[j] = fmaf(wg[kk], xr[kk], g[j]);
+                up[j] = fmaf(wu[kk], xr[kk], up[j]);
+            }
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+    {
+        if (j >= cnt) break;
+        const float gs = hy_warp_sum(g[j]), us = hy_warp_sum(up[j]);
+        if (lane == 0) hbuf[(size_t) uq[u * 8 + j] * N + n] = ling_swiglu_v(gs, us, lim);
+    }
+}
+#define LING_GU_KERNELS(NAME, T)                                                                                                   \
+    extern "C" __global__ void __launch_bounds__(256) ling_moe_gu_f_##NAME(const float* x, const int* uq, const int* un,         \
+                                                                           const unsigned long long* addr, int nr,              \
+                                                                           long gate_bytes, long row_bytes, int K, int N,       \
+                                                                           float lim, float* hbuf)                              \
+    { ling_moe_gu_body<T>(x, uq, un, addr, nr, gate_bytes, row_bytes, K, N, lim, hbuf); }
+LING_GU_KERNELS(q4_k, GT_Q4_K)
+LING_GU_KERNELS(q6_k, GT_Q6_K)
+
+// ------------------------------------------------------------------------------------------------ gated MLA
+// qcat[t][h] = [q_nope[t][h] . wk[h] (512) | rope(q_pe[t][h]) (64)]; q [t][H * 192] = [nope 128 | pe 64] per head,
+// wk [H][128][512] f32 (kv_b's key rows). Block (h, t), 512 threads.
+extern "C" __global__ void ling_mla_qabs(const float* __restrict__ q, const float* __restrict__ wk, int H, const int* __restrict__ pos,
+                                         float base, float* __restrict__ qcat)
+{
+    __shared__ float qs[192];
+    const int h = blockIdx.x, t = blockIdx.y, j = threadIdx.x;
+    const float* qh = q + ((size_t) t * H + h) * 192;
+    if (j < 192) qs[j] = qh[j];
+    __syncthreads();
+    const float* w = wk + (size_t) h * 128 * 512 + j;
+    float acc = 0.f;
+#pragma unroll 8
+    for (int d = 0; d < 128; ++d) acc = fmaf(qs[d], w[(size_t) d * 512], acc);
+    float* out = qcat + ((size_t) t * H + h) * 576;
+    out[j] = acc;
+    if (j < 32)
+    {
+        float a = qs[128 + 2 * j], b = qs[128 + 2 * j + 1];
+        hy_rope_pair(a, b, (float) pos[t], j, 64, base);
+        out[512 + 2 * j] = a;
+        out[512 + 2 * j + 1] = b;
+    }
+}
+// o[t][h][d] = sigmoid(gate[t][h]) (lat[t][h] . wv[h][d]); lat [t][H][512], wv [H][128][512] f32. Block (h, t), 128 thr:
+// a warp per 32 outputs, lanes over the 512 latent dims.
+extern "C" __global__ void ling_mla_vout(const float* __restrict__ lat, const float* __restrict__ wv, const float* __restrict__ gate,
+                                         int H, float* __restrict__ o)
+{
+    __shared__ float ls[512];
+    const int h = blockIdx.x, t = blockIdx.y, tid = threadIdx.x, lane = tid & 31, wp = tid >> 5;
+    const float* lr = lat + ((size_t) t * H + h) * 512;
+    for (int i = tid; i < 512; i += blockDim.x) ls[i] = lr[i];
+    __syncthreads();
+    const float gs = hy_sigmoid(gate[(size_t) t * H + h]);
+    for (int d = wp; d < 128; d += blockDim.x >> 5)
+    {
+        const float* w = wv + ((size_t) h * 128 + d) * 512;
+        float acc = 0.f;
+        for (int i = lane; i < 512; i += 32) acc = fmaf(ls[i], w[i], acc);
+        acc = hy_warp_sum(acc);
+        if (lane == 0) o[((size_t) t * H + h) * 128 + d] = acc * gs;
+    }
+}
+// kv_b rows [H][256][512] (per head: 128 key rows, then 128 value rows), dequantized to f32 -> wk [H][128][512], wv
+extern "C" __global__ void ling_split_kvb(const float* __restrict__ kvb, int H, float* __restrict__ wk, float* __restrict__ wv)
+{
+    const size_t n = (size_t) H * 256 * 512;
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x)
+    {
+        const size_t h = i / (256 * 512), r = (i / 512) % 256, c = i % 512;
+        float* dst = r < 128 ? wk + (h * 128 + r) * 512 + c : wv + (h * 128 + (r - 128)) * 512 + c;
+        *dst = kvb[i];
+    }
+}
+// -inf fill (no attention sinks in Ling: hy_attn_combine's sink term vanishes)
+extern "C" __global__ void ling_fill(float* __restrict__ x, int n, float v)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] = v;
+}

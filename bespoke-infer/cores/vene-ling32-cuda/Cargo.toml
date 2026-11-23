@@ -1,0 +1,17 @@
+[package]
+name = "vene-ling32-cuda"
+description = "Core: inclusionAI Ling-3.2-air (bespoke Q4_K_M GGUF) on VENE (RTX 3090, CUDA). Engine library in engine/ (bespoke-ling32-cuda)."
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "vene-ling32-cuda"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+bespoke-ling32-cuda = { path = "engine" }
+bespoke-sdk-tokenize = { path = "../../sdk/tokenize" }
+clap.workspace = true
+serde_json.workspace = true

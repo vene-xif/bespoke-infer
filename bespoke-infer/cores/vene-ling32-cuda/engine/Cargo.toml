@@ -1,0 +1,13 @@
+[package]
+name = "bespoke-ling32-cuda"
+description = "CUDA engine (sm_86) for Ling-3.2-air: GGUF K-quant weights, KDA (softplus gate) + gated MLA, grouped-routing MoE"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bespoke-sdk-weights = { path = "../../../sdk/weights" }
+cudarc = { version = "0.19", default-features = false, features = ["driver", "nvrtc", "cuda-13020", "dynamic-loading", "std", "f16"] }
+rayon.workspace = true
+serde_json.workspace = true

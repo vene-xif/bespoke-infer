@@ -244,6 +244,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "bespoke-ling32-cuda"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bespoke-sdk-weights",
+ "cudarc",
+ "rayon",
+ "serde_json",
+]
+
+[[package]]
 name = "bespoke-model"
 version = "0.1.0"
 dependencies = [
@@ -2317,6 +2328,17 @@ dependencies = [
  "clap",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "vene-ling32-cuda"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bespoke-ling32-cuda",
+ "bespoke-sdk-tokenize",
+ "clap",
+ "serde_json",
 ]
 
 [[package]]
