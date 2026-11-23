@@ -73,7 +73,7 @@ void main() {
     uint row = gl_WorkGroupID.x + gl_WorkGroupID.y * 32768u;
     if (row >= p.M) return;
     uint n = p.n;
-    if (p.nmul != 0u) n = tick_n(p.tick) * p.nmul;
+    if (p.nmul == 0x80000000u) n = tick_nout(p.tick); else if (p.nmul != 0u) n = tick_n(p.tick) * p.nmul;
     uint t = gl_LocalInvocationID.x;
     uint units = p.K >> 3;
 

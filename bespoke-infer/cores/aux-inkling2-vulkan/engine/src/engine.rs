@@ -143,6 +143,8 @@ pub struct Card {
     pub visits: Vec<Visit>,
     pub nres: usize,
     pub recs: Vec<std::cell::RefCell<Rec>>,
+    /// replayed segment command buffers by (segment, microbatch slot, row bucket, output bucket)
+    pub cache: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, usize), Rec>>,
     pub tune: std::cell::RefCell<crate::tune::Tune>,
     pub fences: Vec<vk::Fence>,
 }
@@ -322,7 +324,7 @@ impl Card {
             fences.push(g.fence()?);
         }
         let tune = std::cell::RefCell::new(crate::tune::Tune::load(&g.pci));
-        Ok(Card { g, w, scratch, bar, rb, bufs, mb, pool, npages, rings, conv, pt, visits, nres, recs, fences, tune })
+        Ok(Card { g, w, scratch, bar, rb, bufs, mb, pool, npages, rings, conv, pt, visits, nres, recs, fences, tune, cache: Default::default() })
     }
 }
 
@@ -404,7 +406,7 @@ impl K<'_> {
                 .u(b0 as u32)
                 .u(acc as u32)
                 .f(1.0)
-                .u(0)
+                .u(1)
                 .p(self.c.bufs.tabs.addr);
             rec.dispatch(self.g(), &p, &push, groups);
             b0 += 16;
@@ -428,7 +430,7 @@ impl K<'_> {
             .u(t.row_bytes as u32)
             .u(t.k() as u32)
             .u(t.rows() as u32)
-            .u(self.n as u32)
+            .u(0)
             .u(t.k() as u32)
             .u(t.rows() as u32)
             .u(0)
@@ -514,7 +516,7 @@ impl K<'_> {
 
     pub fn rmsnorm(&self, rec: &mut Rec, x: u64, y: u64, w: Option<&Tensor>, d: usize) -> Result<()> {
         let p = self.g().pipe("rmsnorm", &[])?;
-        let push = Push::new().p(x).p(y).p(w.map_or(self.c.bufs.ones.addr, |t| t.addr)).p(self.tick).u(self.n as u32).u(d as u32).u(d as u32).u(d as u32).f(self.hp.eps);
+        let push = Push::new().p(x).p(y).p(w.map_or(self.c.bufs.ones.addr, |t| t.addr)).p(self.tick).u(0).u(d as u32).u(d as u32).u(d as u32).f(self.hp.eps);
         rec.dispatch(self.g(), &p, &push, (self.n as u32, 1, 1));
         Ok(())
     }
@@ -523,7 +525,7 @@ impl K<'_> {
     pub fn ew(&self, rec: &mut Rec, mode: u32, a: u64, b: u64, y: u64, d: usize, s: f32) -> Result<()> {
         let p = self.g().pipe("ew", &[])?;
         let b = if b == 0 { a } else { b };
-        let push = Push::new().p(a).p(b).p(y).p(self.tick).u(self.n as u32).u(d as u32).u(d as u32).u(d as u32).u(d as u32).u(mode).f(s);
+        let push = Push::new().p(a).p(b).p(y).p(self.tick).u(0).u(d as u32).u(d as u32).u(d as u32).u(d as u32).u(mode).f(s);
         rec.dispatch(self.g(), &p, &push, (d.div_ceil(256) as u32, self.n as u32, 1));
         Ok(())
     }
@@ -539,7 +541,7 @@ impl K<'_> {
         for i in 0..6 {
             push = push.p(states.get(i).copied().unwrap_or(states[0]));
         }
-        push = push.p(q).p(dst).p(self.tick).u(states.len() as u32).u(nq as u32).u(D as u32).u(D as u32).u(D as u32).u(ostride as u32).u(self.n as u32);
+        push = push.p(q).p(dst).p(self.tick).u(states.len() as u32).u(nq as u32).u(D as u32).u(D as u32).u(D as u32).u(ostride as u32).u(0);
         rec.dispatch(self.g(), &p, &push, (self.n as u32, 1, 1));
         Ok(())
     }
@@ -641,6 +643,13 @@ impl Engine {
         w[5] = nchf;
         w[6] = cks;
         w[7] = nchs;
+        // indirect dispatch args of the attention kernels (replayed command buffers read the grid from here)
+        w[8] = nchf;
+        w[9] = 8;
+        w[10] = n as u32;
+        w[12] = nchs;
+        w[13] = 8;
+        w[14] = n as u32;
         for c in &self.cards {
             let pt0 = c.pt.addr;
             let mut wc = w.clone();
@@ -765,8 +774,6 @@ impl Engine {
             Kind::Full(i) => (0u32, i as u32, c.pool.addr, 0u32, 0u32),
             Kind::Swa(i) => (1u32, i as u32, c.rings.addr, 1u32, hp.window as u32),
         };
-        let tw: Vec<u32> = c.mb[m].tick.read(0, 8);
-        let nch = if which == 0 { tw[5] } else { tw[7] };
         let p = g.pipe("attn", &[])?;
         let push = Push::new()
             .p(b.q.addr)
@@ -784,7 +791,7 @@ impl Engine {
             .u(hp.extent as u32)
             .u(which)
             .f(1.0 / (hp.hd as f32).sqrt());
-        rec.dispatch(g, &p, &push, (nch, 8, k.n as u32));
+        rec.dispatch_indirect(g, &p, &push, &c.mb[m].tick.sub(if which == 0 { 32 } else { 48 }, 12));
         let p = g.pipe("attn_merge", &[])?;
         let push = Push::new().p(b.part.addr).p(b.att.addr).p(k.tick).u(window).u(which);
         rec.dispatch(g, &p, &push, (k.n as u32, 24, 1));
@@ -891,13 +898,35 @@ impl Engine {
     }
 
     /// Record segment `seg` (1..=7) of microbatch slot `m` into the card's recorder.
-    fn record(&self, seg: usize, m: usize, n: usize, nout: usize) -> Result<()> {
+    /// The command buffer for segment `seg` of microbatch slot `m` with `n` rows and `nout` logit rows: recorded once
+    /// per (row bucket, output bucket) and replayed (every per-tick value comes from the tick block); recorded every
+    /// time when profiling or debugging.
+    fn segment_cb(&self, seg: usize, m: usize, n: usize, nout: usize) -> Result<vk::CommandBuffer> {
+        let ci = if seg % 2 == 1 { 0 } else { 1 };
+        let c = &self.cards[ci];
+        if self.prof || self.emu || c.recs[m].borrow().step.is_some() || std::env::var("AUX_NO_REPLAY").is_ok() {
+            let mut rec = c.recs[m].borrow_mut();
+            self.record_into(&mut rec, seg, m, n, nout)?;
+            return Ok(rec.cb);
+        }
+        let nb = n.next_power_of_two().min(NMAX);
+        let ob = if nout == 0 { 0 } else { nout.next_power_of_two().min(NOUT) };
+        let key = (seg, m, nb, ob);
+        if let Some(r) = c.cache.borrow().get(&key) {
+            return Ok(r.cb);
+        }
+        let mut rec = Rec::new(&c.g, false)?;
+        self.record_into(&mut rec, seg, m, nb, ob)?;
+        let cb = rec.cb;
+        c.cache.borrow_mut().insert(key, rec);
+        Ok(cb)
+    }
+
+    fn record_into(&self, rec: &mut Rec, seg: usize, m: usize, n: usize, nout: usize) -> Result<()> {
         let ci = if seg % 2 == 1 { 0 } else { 1 };
         let c = &self.cards[ci];
         let g = &c.g;
         let k = K { emu: self.emu, c, hp: &self.hp, tick: c.mb[m].tick.addr, n };
-        let mut rec_ref = c.recs[m].borrow_mut();
-        let rec = &mut *rec_ref;
         rec.begin(g, self.prof)?;
         if rec.step.is_some() {
             *self.dbg.lock().unwrap() = format!("segment {seg}");
@@ -1036,7 +1065,7 @@ impl Engine {
                             .u(b0 as u32)
                             .u(0)
                             .f(1.0)
-                            .u(0)
+                            .u(0x8000_0000)
                             .p(b.tabs.addr);
                         rec.tag = Some("head");
                         rec.dispatch(g, &p, &push, ((wgs.min(32768)) as u32, wgs.div_ceil(32768) as u32, 1));
@@ -1090,9 +1119,9 @@ impl Engine {
                         continue;
                     }
                     let (n, nout) = (batches[m].rows.len(), batches[m].outs.len());
-                    self.record(seg, m, n, nout)?;
+                    let cb = self.segment_cb(seg, m, n, nout)?;
                     let c = &self.cards[ci];
-                    gpu::submit(&c.g, c.g.cq, c.recs[m].borrow().cb, c.fences[m])?;
+                    gpu::submit(&c.g, c.g.cq, cb, c.fences[m])?;
                     running[ci] = Some(m);
                     rr = m + 1;
                     break;

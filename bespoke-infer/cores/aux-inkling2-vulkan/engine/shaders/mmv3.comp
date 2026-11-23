@@ -46,7 +46,7 @@ void main() {
     uint row0 = (gl_WorkGroupID.x + gl_WorkGroupID.y * 32768u) * R;
     if (row0 >= p.M) return;
     uint n = p.n;
-    if (p.nmul != 0u) n = tick_n(p.tick) * p.nmul;
+    if (p.nmul == 0x80000000u) n = tick_nout(p.tick); else if (p.nmul != 0u) n = tick_n(p.tick) * p.nmul;
     uint pair = 0u, nb = 0u, b0 = p.b0;
     uint64_t wbase = p.w;
     float escale = 1.0;
