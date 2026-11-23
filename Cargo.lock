@@ -108,6 +108,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bespoke-aux-inkling2",
+ "bespoke-sdk-serve",
  "clap",
  "serde_json",
 ]

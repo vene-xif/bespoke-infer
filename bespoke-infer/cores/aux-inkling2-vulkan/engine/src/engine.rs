@@ -70,6 +70,8 @@ pub fn slot_layer(s: usize) -> (usize, usize) {
 /// Per-microbatch-slot persistent buffers on a card.
 pub struct MbBufs {
     pub tick: Slice,
+    /// card A: the logits of this microbatch's output rows (host-readable)
+    pub logits: Slice,
     pub emb: Slice,
     pub b: [Slice; 4],
     pub bank_b12: Slice,
@@ -116,7 +118,6 @@ pub struct Bufs {
     pub fo: Slice,
     pub hn: Slice,
     pub hg: Slice,
-    pub logits: Slice,
     /// prefill MoE: pairs grouped by expert, GEMM work items (+ indirect dispatch args)
     pub plist: Slice,
     pub pitems: Slice,
@@ -156,6 +157,8 @@ pub struct Batch {
 }
 
 pub struct Engine {
+    /// host (GTT) memory per card for checkpoints and parked sequences
+    pub host_arena: [Arena; 2],
     /// oracle calibration: emulate llama.cpp CPU attention rounding (AUX_EMU=1)
     pub emu: bool,
     pub dbg: Arc<std::sync::Mutex<String>>,
@@ -251,7 +254,6 @@ impl Card {
             fo: alloc_f32(s, &g, n * D)?,
             hn: alloc_f32(s, &g, n * D)?,
             hg: alloc_f32(s, &g, NOUT * D)?,
-            logits: if idx == 0 { rb.alloc(&g, NOUT * hp.vocab * 4)? } else { rb.alloc(&g, 256)? },
             plist: s.alloc(&g, np * 4)?,
             pitems: bar.alloc(&g, (4 + 3 * 512) * 4)?,
             tabs: {
@@ -278,7 +280,8 @@ impl Card {
             // exchange: per microbatch slot, 3 vectors A->B then 2 vectors B->A
             let xsl = |off: usize, bytes: usize| -> Slice { Slice { addr: 0, ptr: unsafe { xmem.ptr.add(off) }, bytes, buf: vk::Buffer::null(), off } };
             let base = m * 5 * vb;
-            mb.push(MbBufs { tick, emb, b, bank_b12, bank_out, pre_out, xa2b: xsl(base, 3 * vb), xb2a: xsl(base + 3 * vb, 2 * vb) });
+            let logits = if idx == 0 { rb.alloc(&g, NOUT * hp.vocab * 4)? } else { rb.alloc(&g, 256)? };
+            mb.push(MbBufs { tick, logits, emb, b, bank_b12, bank_out, pre_out, xa2b: xsl(base, 3 * vb), xb2a: xsl(base + 3 * vb, 2 * vb) });
         }
         // import the exchange area into this device and fix up the slices
         let imp = g.import_host(xmem.ptr, xmem.bytes)?;
@@ -551,7 +554,7 @@ impl Engine {
         let a = Card::new(&inst, pci[0], 0, &model, &xmem, nres, pool_pages)?;
         let b = Card::new(&inst, pci[1], 1, &model, &xmem, nres, pool_pages)?;
         let prof = std::env::var("AUX_PROF").is_ok_and(|v| v == "1");
-        Ok(Engine { emu: std::env::var("AUX_EMU").is_ok_and(|v| v == "1"), dbg: Default::default(), hp, model, cards: [a, b], _xmem: xmem, prof, profile: Default::default() })
+        Ok(Engine { host_arena: [Arena::new(Place::Host, 1 << 30), Arena::new(Place::Host, 1 << 30)], emu: std::env::var("AUX_EMU").is_ok_and(|v| v == "1"), dbg: Default::default(), hp, model, cards: [a, b], _xmem: xmem, prof, profile: Default::default() })
     }
 
     pub fn npages(&self) -> usize {
@@ -1004,7 +1007,7 @@ impl Engine {
                     let kh = K { emu: self.emu, c, hp: &self.hp, tick: k.tick, n: nout };
                     let head = &c.w.globals["output.weight"];
                     if rec.step.is_some() {
-                        eprintln!("head {:x} rows {} rb {} hg {:x} logits {:x} ({} B) nout {nout}", head.addr, head.rows(), head.row_bytes, b.hg.addr, b.logits.addr, b.logits.bytes);
+                        eprintln!("head {:x} rows {} rb {} hg {:x} logits {:x} ({} B) nout {nout}", head.addr, head.rows(), head.row_bytes, b.hg.addr, mbb.logits.addr, mbb.logits.bytes);
                     }
                     // the head reads nout rows: a tick-independent count
                     let m_rows = head.rows();
@@ -1018,7 +1021,7 @@ impl Engine {
                         let push = Push::new()
                             .p(head.addr)
                             .p(b.hg.addr)
-                            .p(b.logits.addr)
+                            .p(mbb.logits.addr)
                             .p(k.tick)
                             .p(b.ids.addr)
                             .p(b.ones.addr)
@@ -1042,7 +1045,7 @@ impl Engine {
                     }
                     let _ = kh;
                     let p = g.pipe("softcap", &[])?;
-                    let push = Push::new().p(b.logits.addr).p(k.tick).u(self.hp.vocab_used as u32).u(self.hp.vocab as u32).f(self.hp.softcap);
+                    let push = Push::new().p(mbb.logits.addr).p(k.tick).u(self.hp.vocab_used as u32).u(self.hp.vocab as u32).f(self.hp.softcap);
                     rec.dispatch(g, &p, &push, (self.hp.vocab_used.div_ceil(256) as u32, nout as u32, 1));
                 }
             }
@@ -1052,22 +1055,74 @@ impl Engine {
         Ok(())
     }
 
-    /// Run one microbatch through all seven segments (no pipelining) and return the logits of its output rows.
+    /// Run one microbatch through all seven segments and return the logits of its output rows.
     pub fn run(&mut self, batch: &Batch) -> Result<Vec<Vec<f32>>> {
-        let m = 0;
-        self.write_tick(m, batch)?;
-        let n = batch.rows.len();
-        let nout = batch.outs.len();
-        for seg in 1..=7 {
-            self.record(seg, m, n, nout)?;
-            let ci = if seg % 2 == 1 { 0 } else { 1 };
-            let c = &self.cards[ci];
-            gpu::submit(&c.g, c.g.cq, c.recs[m].borrow().cb, c.fences[m])?;
-            gpu::wait(&c.g, c.fences[m], 200)?;
-            if self.prof {
-                let mut p = std::mem::take(&mut self.profile);
-                self.cards[ci].recs[m].borrow().profile(&self.cards[ci].g, &mut p)?;
-                self.profile = p;
+        Ok(self.run_many(std::slice::from_ref(batch))?.pop().unwrap())
+    }
+
+    /// Run up to two microbatches (disjoint sequences) interleaved across the cards (SPEC D7): each card alternates
+    /// between them, so while A runs a segment of one, B runs a segment of the other. Returns each one's logits.
+    pub fn run_many(&mut self, batches: &[Batch]) -> Result<Vec<Vec<Vec<f32>>>> {
+        ensure!(!batches.is_empty() && batches.len() <= NMB, "{} microbatches", batches.len());
+        for (m, b) in batches.iter().enumerate() {
+            self.write_tick(m, b)?;
+        }
+        let nm = batches.len();
+        // next[m] = next segment (1..=7, 8 = done); running[card] = Some(m)
+        let mut next = vec![1usize; nm];
+        let mut running: [Option<usize>; 2] = [None, None];
+        let mut rr = 0usize;
+        loop {
+            // start work on idle cards: the microbatch whose next segment belongs to the card and is not running
+            for ci in 0..2 {
+                if running[ci].is_some() {
+                    continue;
+                }
+                for k in 0..nm {
+                    let m = (rr + k) % nm;
+                    let seg = next[m];
+                    if seg > 7 || (seg % 2 == 1) != (ci == 0) || running.iter().any(|r| *r == Some(m)) {
+                        continue;
+                    }
+                    // a later microbatch never overtakes an earlier one on the same segment: consecutive chunks of
+                    // one sequence may sit in microbatches 0 and 1 (the later one reads the earlier one's KV / state)
+                    if (0..m).any(|e| next[e] <= seg) {
+                        continue;
+                    }
+                    let (n, nout) = (batches[m].rows.len(), batches[m].outs.len());
+                    self.record(seg, m, n, nout)?;
+                    let c = &self.cards[ci];
+                    gpu::submit(&c.g, c.g.cq, c.recs[m].borrow().cb, c.fences[m])?;
+                    running[ci] = Some(m);
+                    rr = m + 1;
+                    break;
+                }
+            }
+            if running.iter().all(|r| r.is_none()) {
+                break;
+            }
+            // wait for whichever finishes first (spin: the hand-off latency is the point)
+            let t0 = std::time::Instant::now();
+            'w: loop {
+                for ci in 0..2 {
+                    if let Some(m) = running[ci] {
+                        let c = &self.cards[ci];
+                        if gpu::fence_done(&c.g, c.fences[m])? {
+                            if self.prof {
+                                let mut p = std::mem::take(&mut self.profile);
+                                c.recs[m].borrow().profile(&c.g, &mut p)?;
+                                self.profile = p;
+                            }
+                            running[ci] = None;
+                            next[m] += 1;
+                            break 'w;
+                        }
+                    }
+                }
+                if t0.elapsed().as_secs() > 100 {
+                    anyhow::bail!("segment wait exceeded 100 s");
+                }
+                std::hint::spin_loop();
             }
         }
         for c in &self.cards {
@@ -1075,7 +1130,103 @@ impl Engine {
         }
         let vocab = self.hp.vocab;
         let used = self.hp.vocab_used;
-        let lg = &self.cards[0].bufs.logits;
-        Ok((0..nout).map(|i| lg.read::<f32>(i * vocab, used)).collect())
+        Ok((0..nm)
+            .map(|m| {
+                let lg = &self.cards[0].mb[m].logits;
+                (0..batches[m].outs.len()).map(|i| lg.read::<f32>(i * vocab, used)).collect()
+            })
+            .collect())
+    }
+
+    /// Bytes of one resident slot's sequence state (ring set + conv states) per card.
+    pub fn state_bytes(&self) -> usize {
+        20 * 2 * plane_bytes(RING) + 24 * 3 * CONV_C * 4
+    }
+
+    /// Copy resident slot `res`'s ring set and conv states to (`save`) or from host memory `host[card]`.
+    pub fn copy_state(&self, res: usize, host: [&Slice; 2], save: bool) -> Result<()> {
+        for ci in 0..2 {
+            let c = &self.cards[ci];
+            let g = &c.g;
+            let rbytes = 20 * 2 * plane_bytes(RING);
+            let cper = 3 * CONV_C * 4;
+            let mut regions = vec![(c.rings.off + res * rbytes, 0usize, rbytes)];
+            for slot in 0..24 {
+                regions.push((c.conv.off + (slot * c.nres + res) * cper, rbytes + slot * cper, cper));
+            }
+            let (dev_buf, host_buf) = (c.rings.buf, host[ci].buf);
+            ensure!(c.conv.buf == c.rings.buf || true);
+            let mut rec = Rec::new(g, false)?;
+            rec.begin(g, false)?;
+            for (i, (doff, hoff, len)) in regions.into_iter().enumerate() {
+                let dbuf = if i == 0 { dev_buf } else { c.conv.buf };
+                let r = [vk::BufferCopy::default()
+                    .src_offset(if save { doff } else { host[ci].off + hoff } as u64)
+                    .dst_offset(if save { host[ci].off + hoff } else { doff } as u64)
+                    .size(len as u64)];
+                unsafe {
+                    if save {
+                        g.device.cmd_copy_buffer(rec.cb, dbuf, host_buf, &r)
+                    } else {
+                        g.device.cmd_copy_buffer(rec.cb, host_buf, dbuf, &r)
+                    }
+                };
+            }
+            rec.end(g)?;
+            let f = g.fence()?;
+            gpu::submit(g, g.cq, rec.cb, f)?;
+            gpu::wait(g, f, 0)?;
+            unsafe {
+                g.device.destroy_fence(f, None);
+                g.device.free_command_buffers(g.pool, &[rec.cb]);
+            }
+        }
+        Ok(())
+    }
+
+    /// Copy KV pages `pages` (pool page ids) to (`save`) or from consecutive page slots of host memory `host[card]`.
+    pub fn copy_pages(&self, pages: &[u32], host: [&Slice; 2], save: bool) -> Result<()> {
+        if pages.is_empty() {
+            return Ok(());
+        }
+        for ci in 0..2 {
+            let c = &self.cards[ci];
+            let g = &c.g;
+            let regions: Vec<vk::BufferCopy> = pages
+                .iter()
+                .enumerate()
+                .map(|(i, &pg)| {
+                    let d = (c.pool.off + pg as usize * PAGE_BYTES) as u64;
+                    let h = (host[ci].off + i * PAGE_BYTES) as u64;
+                    let (s, t) = if save { (d, h) } else { (h, d) };
+                    vk::BufferCopy::default().src_offset(s).dst_offset(t).size(PAGE_BYTES as u64)
+                })
+                .collect();
+            let mut rec = Rec::new(g, false)?;
+            rec.begin(g, false)?;
+            unsafe {
+                if save {
+                    g.device.cmd_copy_buffer(rec.cb, c.pool.buf, host[ci].buf, &regions)
+                } else {
+                    g.device.cmd_copy_buffer(rec.cb, host[ci].buf, c.pool.buf, &regions)
+                }
+            };
+            rec.end(g)?;
+            let f = g.fence()?;
+            gpu::submit(g, g.cq, rec.cb, f)?;
+            gpu::wait(g, f, 0)?;
+            unsafe {
+                g.device.destroy_fence(f, None);
+                g.device.free_command_buffers(g.pool, &[rec.cb]);
+            }
+        }
+        Ok(())
+    }
+
+    /// Host memory (GTT) for saved state / pages: one slice per card.
+    pub fn host_alloc(&mut self, bytes: usize) -> Result<[Slice; 2]> {
+        let a = self.host_arena[0].alloc(&self.cards[0].g, bytes)?;
+        let b = self.host_arena[1].alloc(&self.cards[1].g, bytes)?;
+        Ok([a, b])
     }
 }

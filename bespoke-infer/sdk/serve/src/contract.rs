@@ -33,7 +33,7 @@ pub struct Metrics {
 static METRICS: Mutex<Option<Metrics>> = Mutex::new(None);
 
 /// Record a finished job (called by the job loop).
-pub(crate) fn record(st: &JobStats, cancelled: bool) {
+pub fn record(st: &JobStats, cancelled: bool) {
     let mut g = METRICS.lock().unwrap();
     let m = g.get_or_insert_with(Metrics::default);
     m.requests += 1;
@@ -82,9 +82,15 @@ where
 {
     let tok = Tokenizer::open(&info.model_dir)?;
     let tpl = ChatTemplate::open(&info.model_dir, None)?;
-    let eos_ids: Vec<u32> = ["<|im_end|>", "<|endoftext|>", "<｜hy_end:opensource｜>", "<｜hy_EOT｜>"].iter().filter_map(|t| tok.token_id(t)).collect();
+    let eos_ids: Vec<u32> = ["<|im_end|>", "<|endoftext|>", "<｜hy_end:opensource｜>", "<｜hy_EOT｜>", "<|content_model_end_sampling|>"]
+        .iter()
+        .filter_map(|t| tok.token_id(t))
+        .collect();
     if tok.token_id("<think:opensource>").is_some() {
         crate::parse::set_dialect(crate::parse::Dialect::Hy4);
+    }
+    if tok.token_id("<|content_thinking|>").is_some() {
+        crate::parse::set_dialect(crate::parse::Dialect::Inkling);
     }
     let health = Arc::new(Mutex::new(Health::Loading { stage: "starting".into(), progress: 0.0 }));
     // Grammar support (constrained decoding) is built while the engine loads; logits width = config vocab_size.
@@ -126,7 +132,8 @@ where
     if let Some(o) = features.as_object_mut() {
         o.insert("grammar".into(), Value::Bool(grammar.is_some()));
     }
-    let caps = json!({"contract": CONTRACT_VERSION, "model": info.name, "ctx": info.ctx, "slots": 1, "features": features,
+    let slots = info.extra.get("slots").and_then(|v| v.as_u64()).unwrap_or(1);
+    let caps = json!({"contract": CONTRACT_VERSION, "model": info.name, "ctx": info.ctx, "slots": slots, "features": features,
                       "extra": info.extra});
     let state = Arc::new(AppState {
         model_name: info.name,

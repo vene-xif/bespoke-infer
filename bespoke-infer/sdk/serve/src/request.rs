@@ -87,6 +87,22 @@ pub fn thinking_kwargs(req: &Value, default_thinking: bool) -> Map<String, Value
         kw.insert("reasoning_effort".into(), Value::String(e.into()));
         return kw;
     }
+    if crate::parse::dialect() == crate::parse::Dialect::Inkling {
+        // Inkling's template: reasoning_effort none | minimal | low | medium | high | xhigh | max (or a number)
+        let ok = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+        match effort_word.as_deref() {
+            _ if !enabled => {
+                kw.insert("reasoning_effort".into(), Value::String("none".into()));
+            }
+            Some(w) if ok.contains(&w) => {
+                kw.insert("reasoning_effort".into(), Value::String(w.into()));
+            }
+            _ => {
+                kw.remove("reasoning_effort");
+            }
+        }
+        return kw;
+    }
     match effort {
         Some(Some(e)) if enabled => {
             kw.insert("reasoning_effort".into(), Value::String(e.into()));

@@ -45,8 +45,20 @@ fn hf_tojson(value: minijinja::Value, kwargs: minijinja::value::Kwargs) -> std::
     let indent: Option<usize> = kwargs.get("indent")?;
     // ensure_ascii (Hy4's template passes False): output is never ASCII-escaped here, so it is accepted and ignored
     let _ensure_ascii: Option<bool> = kwargs.get("ensure_ascii")?;
+    // sort_keys / separators (Inkling's template: tojson(sort_keys=true, separators=(",", ":")))
+    let sort_keys: Option<bool> = kwargs.get("sort_keys")?;
+    let separators: Option<minijinja::Value> = kwargs.get("separators")?;
     kwargs.assert_all_used()?;
-    let v = serde_json::to_value(&value).map_err(|e| minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, e.to_string()))?;
+    let mut v = serde_json::to_value(&value).map_err(|e| minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, e.to_string()))?;
+    if sort_keys == Some(true) {
+        v = sorted_json(v);
+    }
+    if let Some(sep) = separators {
+        let items: Vec<String> = sep.try_iter()?.map(|x| x.as_str().unwrap_or_default().to_owned()).collect();
+        if items.len() == 2 && indent.is_none() {
+            return Ok(minijinja::Value::from_safe_string(sep_json(&v, &items[0], &items[1])));
+        }
+    }
     let s = match indent {
         Some(n) => {
             let ind = " ".repeat(n);
@@ -65,6 +77,27 @@ fn py_json(v: &Value) -> String {
     match v {
         Value::Array(a) => format!("[{}]", a.iter().map(py_json).collect::<Vec<_>>().join(", ")),
         Value::Object(o) => format!("{{{}}}", o.iter().map(|(k, v)| format!("{}: {}", Value::String(k.clone()), py_json(v))).collect::<Vec<_>>().join(", ")),
+        other => other.to_string(),
+    }
+}
+
+fn sorted_json(v: Value) -> Value {
+    match v {
+        Value::Object(o) => {
+            let mut keys: Vec<(String, Value)> = o.into_iter().map(|(k, v)| (k, sorted_json(v))).collect();
+            keys.sort_by(|a, b| a.0.cmp(&b.0));
+            Value::Object(keys.into_iter().collect())
+        }
+        Value::Array(a) => Value::Array(a.into_iter().map(sorted_json).collect()),
+        other => other,
+    }
+}
+
+/// `json.dumps(x, separators=(item, key))`, non-ASCII kept as is.
+fn sep_json(v: &Value, item: &str, key: &str) -> String {
+    match v {
+        Value::Array(a) => format!("[{}]", a.iter().map(|x| sep_json(x, item, key)).collect::<Vec<_>>().join(item)),
+        Value::Object(o) => format!("{{{}}}", o.iter().map(|(k, v)| format!("{}{key}{}", Value::String(k.clone()), sep_json(v, item, key))).collect::<Vec<_>>().join(item)),
         other => other.to_string(),
     }
 }
@@ -91,6 +124,8 @@ impl ChatTemplate {
     }
 
     pub fn from_source(src: String) -> Result<ChatTemplate> {
+        // HF's `{% generation %}` markers (assistant-mask extension, Inkling) render their body unchanged: drop the tags
+        let src = ["{%- generation -%}", "{%- endgeneration -%}", "{% generation %}", "{% endgeneration %}"].iter().fold(src, |s, t| s.replace(t, ""));
         let mut env = minijinja::Environment::new();
         env.set_syntax(
             minijinja::syntax::SyntaxConfig::builder().trim_blocks(true).lstrip_blocks(true).build().map_err(|e| anyhow!("{e}"))?,

@@ -1,5 +1,7 @@
 //! aux-inkling2-vulkan: forward (oracle logits), bench, serve.
 
+mod serve;
+
 use anyhow::{Context, Result};
 use bespoke_aux_inkling2::engine::{Batch, Engine};
 use clap::{Parser, Subcommand};
@@ -23,6 +25,38 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Multi-sequence check (G3): sequences from token files run solo, together in one microbatch, and pipelined in
+    /// two; logits must match the solo runs.
+    MultiCheck {
+        files: Vec<PathBuf>,
+        #[arg(long, default_value_t = 96)]
+        len: usize,
+        #[arg(long, default_value_t = 32)]
+        chunk: usize,
+    },
+    /// OpenAI-compatible server (sdk/serve) with the multi-sequence worker.
+    Serve {
+        #[arg(long, default_value = "0.0.0.0:8080")]
+        addr: String,
+        #[arg(long, default_value = "inkling-2-mini")]
+        name: String,
+        /// HF directory with tokenizer.json, config.json and the chat template
+        #[arg(long, default_value = "/home/vene/models/inkling2/hf")]
+        hf: PathBuf,
+        /// concurrent sequences (resident slots)
+        #[arg(long, default_value_t = 8)]
+        slots: usize,
+        /// checkpoint / parked-state slots in host memory
+        #[arg(long, default_value_t = 24)]
+        state_slots: usize,
+        /// parked KV pages per card in host memory (2.2 MB each)
+        #[arg(long, default_value_t = 2048)]
+        host_pages: usize,
+        #[arg(long, default_value_t = 32768)]
+        max_tokens: usize,
+        #[arg(long, default_value_t = 262144)]
+        ctx: usize,
+    },
     /// Mat-vec bandwidth benchmark on one device.
     BenchMmv {
         #[arg(long, default_value = "06:00.0")]
@@ -50,6 +84,101 @@ enum Cmd {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
+        Cmd::MultiCheck { files, len, chunk } => {
+            let seqs: Vec<Vec<u32>> = files
+                .iter()
+                .map(|f| std::fs::read(f).map(|r| r.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).take(len).collect()))
+                .collect::<std::io::Result<_>>()?;
+            let ns = seqs.len();
+            let mut e = Engine::new(&cli.model, [&cli.card_a, &cli.card_b], ns.max(2), cli.pool_pages)?;
+            let ppseq = len.div_ceil(256) as u32;
+            for s in 0..ns {
+                e.set_pages(s, &(s as u32 * ppseq..(s as u32 + 1) * ppseq).collect::<Vec<_>>());
+            }
+            let run = |e: &mut Engine, mode: usize| -> Result<Vec<Vec<Vec<f32>>>> {
+                for s in 0..ns {
+                    e.reset_res(s)?;
+                }
+                let mut out: Vec<Vec<Vec<f32>>> = vec![vec![]; ns];
+                let mk = |s: usize, p0: usize| -> Batch {
+                    let ch = &seqs[s][p0..(p0 + chunk).min(seqs[s].len())];
+                    Batch { rows: ch.iter().enumerate().map(|(i, &t)| (s, (p0 + i) as u32, t)).collect(), outs: (0..ch.len()).collect() }
+                };
+                let mut p0 = 0;
+                while p0 < len {
+                    match mode {
+                        0 => {
+                            for s in 0..ns {
+                                out[s].extend(e.run(&mk(s, p0))?);
+                            }
+                        }
+                        1 => {
+                            let mut b = Batch::default();
+                            let mut spans = vec![];
+                            for s in 0..ns {
+                                let x = mk(s, p0);
+                                let o = b.rows.len();
+                                spans.push((o, x.rows.len()));
+                                b.outs.extend(x.outs.iter().map(|r| r + o));
+                                b.rows.extend(x.rows);
+                            }
+                            let lg = e.run(&b)?;
+                            let mut k = 0;
+                            for (s, &(_, n)) in spans.iter().enumerate() {
+                                out[s].extend(lg[k..k + n].iter().cloned());
+                                k += n;
+                            }
+                        }
+                        _ => {
+                            let bs: Vec<Batch> = (0..ns.min(2)).map(|s| mk(s, p0)).collect();
+                            let lg = e.run_many(&bs)?;
+                            for (s, l) in lg.into_iter().enumerate() {
+                                out[s].extend(l);
+                            }
+                        }
+                    }
+                    p0 += chunk;
+                }
+                Ok(out)
+            };
+            let solo = run(&mut e, 0)?;
+            for (mode, name) in [(1, "one microbatch"), (2, "two pipelined microbatches")] {
+                let got = run(&mut e, mode)?;
+                for s in 0..ns.min(if mode == 2 { 2 } else { ns }) {
+                    let mut maxd = 0f32;
+                    let mut ident = true;
+                    for (a, b) in solo[s].iter().zip(&got[s]) {
+                        for (x, y) in a.iter().zip(b) {
+                            maxd = maxd.max((x - y).abs());
+                            ident &= x.to_bits() == y.to_bits();
+                        }
+                    }
+                    eprintln!("{name}: seq {s}: {} rows, bit-identical {ident}, max |dlogit| {maxd:.3e}", got[s].len());
+                }
+            }
+        }
+        Cmd::Serve { addr, name, hf, slots, state_slots, host_pages, max_tokens, ctx } => {
+            let info = bespoke_serve::contract::CoreInfo {
+                name,
+                model_dir: hf,
+                ctx,
+                max_tokens,
+                default_thinking: true,
+                features: serde_json::json!({"tools": true, "thinking": true, "streaming": true, "logprobs": true, "speculation": false,
+                                             "tokenize": true, "raw_completion": true, "vision": false}),
+                extra: serde_json::json!({"core": "aux-inkling2-vulkan", "machine": "aux1", "quant": "unsloth UD-IQ3_XXS", "slots": slots}),
+            };
+            let (model, a, b, pool_pages) = (cli.model.clone(), cli.card_a.clone(), cli.card_b.clone(), cli.pool_pages);
+            bespoke_serve::contract::run(&addr, info, move |jrx, progress, ready| {
+                progress("loading weights", 0.0);
+                let mut e = Engine::new(&model, [&a, &b], slots, pool_pages)?;
+                progress("host memory", 0.9);
+                let kv = bespoke_aux_inkling2::kv::Kv::new(&mut e, slots, state_slots, host_pages)?;
+                eprintln!("[serve] {} KV pages ({} tokens), {} slots, host: {} state slots, {} pages per card", kv.npages, kv.npages * 256, slots, state_slots, host_pages);
+                ready();
+                serve::worker(e, kv, jrx, serve::Opts { nres: slots, prefill_with_decode: 256, max_seqs: 64 })
+            })?;
+        }
         Cmd::BenchMmv { device } => {
             let m = bespoke_aux_inkling2::model::Model::open(&cli.model)?;
             bespoke_aux_inkling2::selftest::bench(&m, &device)?;

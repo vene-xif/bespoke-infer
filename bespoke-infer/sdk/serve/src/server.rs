@@ -863,9 +863,14 @@ pub(crate) fn submit_ext(st: &AppState, prompt: Vec<u32>, params: SamplerParams,
                          constraint: Option<crate::constrain::Constraint>, n_probs: usize)
           -> Result<(tmpsc::UnboundedReceiver<Result<u32, String>>, StatsSlot, ProbsSlot), Response> {
     let (tx, rx) = tmpsc::unbounded_channel();
-    let im = st.tok.token_id("<|im_start|>");
-    let turn_start = im.and_then(|im| prompt.iter().rposition(|&t| t == im));
-    let prev_turn_start = im.and_then(|im| turn_start.and_then(|ts| prompt[..ts].iter().rposition(|&t| t == im)));
+    // turn markers: Qwen's <|im_start|>; Inkling's non-assistant message starts (a reply is several model messages)
+    let marks: Vec<u32> = match st.tok.token_id("<|im_start|>") {
+        Some(im) => vec![im],
+        None => ["<|message_user|>", "<|message_tool|>", "<|message_system|>"].iter().filter_map(|t| st.tok.token_id(t)).collect(),
+    };
+    let is_mark = |t: &u32| marks.contains(t);
+    let turn_start = if marks.is_empty() { None } else { prompt.iter().rposition(is_mark) };
+    let prev_turn_start = turn_start.and_then(|ts| prompt[..ts].iter().rposition(is_mark));
     let stats: StatsSlot = Default::default();
     let job = Job { prompt, params, max_tokens, stop_ids: st.eos_ids.clone(), turn_start, prev_turn_start, out: tx, stats: stats.clone(),
                     constraint: std::sync::Mutex::new(constraint), n_probs, probs: Default::default(), progress: None };
