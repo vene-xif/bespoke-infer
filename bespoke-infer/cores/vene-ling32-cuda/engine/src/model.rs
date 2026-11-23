@@ -17,6 +17,8 @@ const LAT_ROW: usize = 672; // q8 latent row: 512 int8 + 16 f16 scales + 64 f16 
 const LFA_SMEM: usize = (2 * 64 * 200 + 64 * 136) * 2;
 /// ling_fa2's: two stages of K (64 x 200) + V (64 x 136) halves
 const LFA2_SMEM: usize = 2 * (64 * 200 + 64 * 136) * 2;
+/// gg_hgemm2's: 3 stages of (128 + 256) x 40 halves
+const HG2_SMEM: usize = 3 * (128 + 256) * 40 * 2;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Mat {
@@ -294,6 +296,9 @@ struct Pf {
     rope16: u64,
     kvf: u64,
     kv16: u64,
+    /// f16 copy of the current dense weight matrix (gg_hgemm2 path, LING_PF_HG=0: lg_dense)
+    wh: u64,
+    hg: bool,
 }
 
 /// The adaptive expert cache's shared state (LING_ADAPT=0: the static resident set, misses read in place).
@@ -628,6 +633,7 @@ impl Model {
         dev.launch("ling_fill", (1, 1, 1), 64, 0, &[A::P(s.sinks), A::I(g.heads as i32), A::F(f32::NEG_INFINITY)])?;
         dev.set_smem("ling_fa", LFA_SMEM as u32)?;
         dev.set_smem("ling_fa2", LFA2_SMEM as u32)?;
+        dev.set_smem("gg_hgemm2", HG2_SMEM as u32)?;
         dev.sync()?;
         let adapt = if std::env::var("LING_ADAPT").as_deref() != Ok("0") {
             let n_stage: usize = std::env::var("LING_STAGE").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
@@ -705,6 +711,8 @@ impl Model {
                 rope16: dev.alloc(kb * 64 * 2)?,
                 kvf: dev.alloc(kb * g.heads * 256 * 4)?,
                 kv16: dev.alloc(kb * g.heads * 256 * 2)?,
+                wh: dev.alloc(g.dense_ff.max(g.heads * 256).max(d) * h.max(d) * 2)?,
+                hg: std::env::var("LING_PF_HG").as_deref() != Ok("0"),
             })
         } else {
             None
@@ -1025,6 +1033,14 @@ fn as_bytes<T: Copy>(v: &[T]) -> &[u8] {
 impl Model {
     /// y [rows][m.n] f32 = xh [rows][m.k] f16 . m (tensor-core GEMM, K-quant tiles dequantized in shared memory)
     fn gemm(&self, m: &Mat, xh: u64, rows: usize, y: u64) -> Result<()> {
+        let pf = self.pf.as_ref().unwrap();
+        if pf.hg {
+            // the matrix dequantized to f16 once, then the tuned f16 GEMM (Flash Next's gg_hgemm2)
+            self.dev.launch(&format!("gg_deq_f16_{}", suffix(m.ty)?), (m.n as u32, 1, 1), 64, 0,
+                            &[A::P(m.w), A::L(m.row_bytes as i64), A::I(m.k as i32), A::P(pf.wh)])?;
+            return self.dev.launch("gg_hgemm2", (m.n.div_ceil(256) as u32, rows.div_ceil(128) as u32, 1), 256, HG2_SMEM as u32,
+                                   &[A::P(xh), A::P(pf.wh), A::P(y), A::I(rows as i32), A::I(m.n as i32), A::I(m.k as i32), A::I(m.n as i32), A::I(0)]);
+        }
         self.dev.launch(&format!("lg_dense_{}", suffix(m.ty)?), (m.n.div_ceil(128) as u32, rows.div_ceil(128) as u32, 1), 256, 0,
                         &[A::P(m.w), A::P(xh), A::P(y), A::I(m.n as i32), A::I(m.k as i32), A::L(m.row_bytes as i64), A::I(rows as i32)])
     }
