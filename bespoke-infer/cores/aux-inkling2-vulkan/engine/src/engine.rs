@@ -142,6 +142,8 @@ pub struct Batch {
 }
 
 pub struct Engine {
+    /// oracle calibration: emulate llama.cpp CPU attention rounding (AUX_EMU=1)
+    pub emu: bool,
     pub dbg: Arc<std::sync::Mutex<String>>,
     pub hp: Hp,
     pub model: Model,
@@ -306,6 +308,7 @@ impl Card {
 
 /// Dispatch helpers: one place for push-constant layouts (must match the shaders).
 pub struct K<'a> {
+    pub emu: bool,
     pub c: &'a Card,
     pub hp: &'a Hp,
     pub tick: u64,
@@ -317,6 +320,19 @@ impl K<'_> {
         &self.c.g
     }
 
+    /// llama.cpp CPU vec_dot input rounding per weight format (oracle calibration, AUX_EMU=1)
+    fn emu_mode(&self, fmt: u32) -> u32 {
+        if !self.emu {
+            return 0;
+        }
+        match fmt {
+            0 => 0,
+            1 => 3,
+            2 | 10 | 11 => 2,
+            _ => 1,
+        }
+    }
+
     pub fn mmv(&self, rec: &mut Rec, t: &Tensor, x: u64, y: u64, acc: bool) -> Result<()> {
         let m = t.rows();
         let kdim = t.k();
@@ -324,7 +340,7 @@ impl K<'_> {
         let mut b0 = 0;
         while b0 < self.n {
             let nb = (self.n - b0).min(16).next_power_of_two() as u32;
-            let p = self.g().pipe("mmv", &[t.fmt, nb, 0])?;
+            let p = self.g().pipe("mmv", &[t.fmt, nb, 0, self.emu_mode(t.fmt)])?;
             let push = Push::new()
                 .p(t.addr)
                 .p(x)
@@ -356,7 +372,7 @@ impl K<'_> {
         let m = t.rows();
         let kdim = t.k();
         let pairs = (self.n * self.hp.top_k) as u32;
-        let p = self.g().pipe("mmv", &[t.fmt, 1, 1])?;
+        let p = self.g().pipe("mmv", &[t.fmt, 1, 1, self.emu_mode(t.fmt)])?;
         let push = Push::new()
             .p(t.addr)
             .p(x)
@@ -423,7 +439,7 @@ impl Engine {
         let a = Card::new(&inst, pci[0], 0, &model, &xmem, nres, pool_pages)?;
         let b = Card::new(&inst, pci[1], 1, &model, &xmem, nres, pool_pages)?;
         let prof = std::env::var("AUX_PROF").is_ok_and(|v| v == "1");
-        Ok(Engine { dbg: Default::default(), hp, model, cards: [a, b], _xmem: xmem, prof, profile: Default::default() })
+        Ok(Engine { emu: std::env::var("AUX_EMU").is_ok_and(|v| v == "1"), dbg: Default::default(), hp, model, cards: [a, b], _xmem: xmem, prof, profile: Default::default() })
     }
 
     pub fn npages(&self) -> usize {
@@ -620,10 +636,11 @@ impl Engine {
             .f(hp.rel_clip)
             .f(hp.eps)
             .f(hp.log_alpha)
-            .f(hp.log_floor);
+            .f(hp.log_floor)
+            .u(self.emu as u32);
         rec.dispatch(g, &p, &push, (k.n as u32, 64, 1));
         let p = g.pipe("reltab", &[])?;
-        let push = Push::new().p(b.r.addr).p(b.sink.addr).p(lw.get("attn_rel_bias.weight").addr).p(b.tab.addr).p(k.tick).u(hp.extent as u32);
+        let push = Push::new().p(b.r.addr).p(b.sink.addr).p(lw.get("attn_rel_bias.weight").addr).p(b.tab.addr).p(k.tick).u(hp.extent as u32).u(self.emu as u32);
         rec.dispatch(g, &p, &push, (k.n as u32, 24, 1));
         let p = g.pipe("kvq", &[])?;
         let push = Push::new().p(b.k.addr).p(b.v.addr).p(b.bkv.addr).p(k.tick).u(NMAX as u32);
@@ -753,7 +770,7 @@ impl Engine {
         let ci = if seg % 2 == 1 { 0 } else { 1 };
         let c = &self.cards[ci];
         let g = &c.g;
-        let k = K { c, hp: &self.hp, tick: c.mb[m].tick.addr, n };
+        let k = K { emu: self.emu, c, hp: &self.hp, tick: c.mb[m].tick.addr, n };
         let mut rec_ref = c.recs[m].borrow_mut();
         let rec = &mut *rec_ref;
         rec.begin(g, self.prof)?;
@@ -862,7 +879,7 @@ impl Engine {
                     let p = g.pipe("gather", &[])?;
                     let push = Push::new().p(b.hn.addr).p(b.hg.addr).p(k.tick).u(D as u32).u(OUTS_OFF as u32);
                     rec.dispatch(g, &p, &push, (D.div_ceil(256) as u32, nout as u32, 1));
-                    let kh = K { c, hp: &self.hp, tick: k.tick, n: nout };
+                    let kh = K { emu: self.emu, c, hp: &self.hp, tick: k.tick, n: nout };
                     let head = &c.w.globals["output.weight"];
                     if rec.step.is_some() {
                         eprintln!("head {:x} rows {} rb {} hg {:x} logits {:x} ({} B) nout {nout}", head.addr, head.rows(), head.row_bytes, b.hg.addr, b.logits.addr, b.logits.bytes);
@@ -872,7 +889,7 @@ impl Engine {
                     let mut b0 = 0;
                     while b0 < nout {
                         let nb = (nout - b0).min(16).next_power_of_two() as u32;
-                        let p = g.pipe("mmv", &[head.fmt, nb, 0])?;
+                        let p = g.pipe("mmv", &[head.fmt, nb, 0, kh.emu_mode(head.fmt)])?;
                         let push = Push::new()
                             .p(head.addr)
                             .p(b.hg.addr)

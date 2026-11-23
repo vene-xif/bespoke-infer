@@ -74,13 +74,13 @@ pub fn run(model: &Model, device: &str, filter: &str) -> Result<()> {
         rec.begin(&g, false)?;
         let ldy = out_rows;
         if expert {
-            let p = g.pipe("mmv", &[fmt, 1, 1])?;
+            let p = g.pipe("mmv", &[fmt, 1, 1, 0])?;
             let push = Push::new()
                 .p(w.addr).p(xs.addr).p(ys.addr).p(tick.addr).p(idb.addr).p(scale.addr)
                 .u(rb as u32).u(k as u32).u(out_rows as u32).u(nb as u32).u(k as u32).u(ldy as u32).u(1).u(eb as u32).u(0).u(0).f(1.0).u(0).p(tabs.addr);
             rec.dispatch(&g, &p, &push, (out_rows as u32, 1, nb as u32));
         } else {
-            let p = g.pipe("mmv", &[fmt, 4, 0])?;
+            let p = g.pipe("mmv", &[fmt, 4, 0, 0])?;
             let push = Push::new()
                 .p(w.addr).p(xs.addr).p(ys.addr).p(tick.addr).p(idb.addr).p(scale.addr)
                 .u(rb as u32).u(k as u32).u(rows as u32).u(nb as u32).u(k as u32).u(ldy as u32).u(1).u(0).u(0).u(0).f(1.0).u(0).p(tabs.addr);

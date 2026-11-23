@@ -5,6 +5,7 @@ layout(local_size_x = 256) in;
 layout(push_constant, scalar) uniform P {
     uint64_t r, sink, relb, tab, tick;
     uint extent;
+    uint emu;      // 1: round to f16 like llama.cpp's F16 flash-attention mask
 } p;
 shared float rv[16];
 void main() {
@@ -18,6 +19,8 @@ void main() {
     for (uint d = t; d <= p.extent; d += 256u) {
         float acc = 0.0;
         if (d < p.extent) for (uint i = 0u; i < 16u; ++i) acc += rv[i] * F32(p.relb).v[d * 16u + i];
-        stf(p.tab, base + d, acc - s);
+        float v = acc - s;
+        if (p.emu != 0u) v = unpackHalf2x16(packHalf2x16(vec2(v, 0.0))).x;
+        stf(p.tab, base + d, v);
     }
 }

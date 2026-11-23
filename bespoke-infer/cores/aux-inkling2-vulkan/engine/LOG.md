@@ -99,3 +99,46 @@
   mat-vec. Rollback for speculation keeps a short input tail instead (SPEC D3).
 - **Reopen if:** a model with long convolutions (kernel ≫ 4) or a CPU-side path that already holds these activations.
 - **Commit:** n/a
+
+## L-007 · M1: first correct forward on both cards
+
+- **Date:** 2026-11-23
+- **Change:** The full forward (48 slots, seven segments alternating A/B, exchange through imported host memory):
+  generic mat-vec over 12 GGUF formats read in place (`mmv`, dense and expert mode), depth mix, loop controls,
+  short convolutions with per-slot state, q/k/v/r post-processing, relative-bias tables, q8_0 batch KV, chunked
+  attention with sink + merge, paged pool (full attention) and rings (sliding window), router, SiTU, combine, head.
+  Single sequence, one microbatch at a time, recorded per tick.
+- **Hypothesis:** matches llama.cpp (upstream + PR #32704, CPU, q8_0 KV, flash attention) within its own noise.
+- **Setup:** aux, both RX 580s, unsloth UD-IQ3_XXS (Mainline_Support file); reference `tools/ref_logits.cpp` on aux CPU;
+  cases `short` (181 tokens: prose, code, multilingual) and `long` (3,462 tokens: DESIGN.md prose).
+- **Result:**
+  - short, chunk 64 and chunk 1 bit-identical to each other: KL mean 0.0049, p99 0.059, top-1 99.45 %, NLL 1.2457 vs
+    ref 1.2287.
+  - reference against itself (ubatch 16 vs 512): KL mean 0.0047, p99 0.052, top-1 98.3 %, NLL 1.2161 vs 1.2287. The
+    deviation is the reference's own noise floor (CPU vec_dot quantizes every mat-vec input to q8_K / q8_0, flash
+    attention rounds Q through q8_0 and the bias mask through f16; emulating those in the engine (AUX_EMU=1) moves
+    the KL to 0.0034-0.0037, not lower, so the floor is mostly batching-order sensitivity of the 48-slot loop).
+  - long, chunk 64: KL mean 0.0050 flat over 14 blocks of 256 (no growth across pages or the 1024 window), p99 0.040,
+    top-1 96.9 %, NLL 2.0528 vs ref 2.0529.
+  - speed (unoptimized): prefill 20 tok/s (3,462 tokens in 173 s), decode ~11 tok/s incl. per-token recording.
+- **Verdict:** ADOPTED (G2 gate set to: mean KL ≤ 2x the reference's self-noise on the same case, top-1 ≥ 96 %, NLL
+  within 0.02 of the reference)
+- **Why:** both the KL distribution and the NLL sit at the reference's batching-noise level, and batch / step paths
+  agree bit for bit (G3 for the single-sequence case).
+- **Commit:** this commit
+
+## L-008 · Bring-up failures (kept so they are not repeated)
+
+- **Date:** 2026-11-23
+- **Change / result:** (1) dynamically indexed GLSL `const` codebooks are copied to per-thread scratch by the
+  compiler: 166 s for 8 tokens, codebooks now live in a device buffer (0.37 s). (2) arena chunk tails wasted ~1.3 GB
+  per card and the pool was sized from the nominal heap: VRAM overcommit made amdgpu evict buffers to system RAM, the
+  segments crawled and hit the 120 s compute lockup (gpu_recovery=0 -> hung-task panic -> reboot, twice). Exact-size
+  allocations, pool sized from our own accounting minus 512 MiB. sysfs `mem_info_vram_used` undercounts (lazy
+  placement) and is not used for sizing. (3) llvmpipe (used for CPU-side bring-up) speculates loads through pointers
+  guarded by `ptr != 0`: kernels never receive null pointers (a ones buffer stands in for missing expert scales).
+  (4) the llama.cpp Vulkan reference on aux exhausted RAM (model mmap + host buffers) and reset the box: references
+  run on the CPU only.
+- **Verdict:** REJECTED (the failing variants)
+- **Reopen if:** never; these are hazards.
+- **Commit:** this commit

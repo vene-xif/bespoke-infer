@@ -9,6 +9,8 @@ layout(local_size_x = 64) in;
 layout(constant_id = 0) const uint FMT = 0u;
 layout(constant_id = 1) const uint NB = 1u;
 layout(constant_id = 2) const uint MOE = 0u;
+// oracle calibration only: round x like llama.cpp's CPU vec_dot input (0 none, 1 q8_K, 2 q8_0, 3 bf16)
+layout(constant_id = 3) const uint EMU = 0u;
 
 layout(push_constant, scalar) uniform P {
     uint64_t w;      // weights (expert 0 in MOE mode)
@@ -31,6 +33,42 @@ layout(push_constant, scalar) uniform P {
     uint64_t tabs;   // codebooks (dq.glsl)
 } p;
 
+float rne(float v) { return roundEven(v); }
+float cl_max(float a, uint width) { for (uint o = 1u; o < width; o <<= 1) a = max(a, subgroupShuffleXor(a, o)); return a; }
+// x[8] of unit u (lane-consecutive units) rounded like the CPU reference; all 64 lanes must call it
+void emu_x(inout vec4 a, inout vec4 b) {
+    if (EMU == 3u) {
+        a = uintBitsToFloat((floatBitsToUint(a) + 0x7FFFu + ((floatBitsToUint(a) >> 16) & 1u)) & 0xFFFF0000u);
+        b = uintBitsToFloat((floatBitsToUint(b) + 0x7FFFu + ((floatBitsToUint(b) >> 16) & 1u)) & 0xFFFF0000u);
+        return;
+    }
+    vec4 aa = abs(a), ab = abs(b);
+    float am = max(max(max(aa.x, aa.y), max(aa.z, aa.w)), max(max(ab.x, ab.y), max(ab.z, ab.w)));
+    if (EMU == 1u) {
+        // q8_K: per 256 (32 lanes); scale from the signed max element, d stored as f32
+        float mx = am;
+        float bm = cl_max(am, 32u);
+        // signed value of the max-abs element: pick sign via a second reduction on (abs == bm)
+        float sgn = 0.0;
+        vec4 sa = sign(a), sb = sign(b);
+        float cand = (aa.x == bm ? sa.x : aa.y == bm ? sa.y : aa.z == bm ? sa.z : aa.w == bm ? sa.w : ab.x == bm ? sb.x : ab.y == bm ? sb.y : ab.z == bm ? sb.z : ab.w == bm ? sb.w : -2.0);
+        float best = cl_max(cand, 32u);
+        if (bm == 0.0) return;
+        float mxs = best < 0.0 && best > -1.5 ? -bm : bm;
+        float iscale = -127.0 / mxs;
+        float d = 1.0 / iscale;
+        a = min(vec4(127.0), vec4(rne(iscale * a.x), rne(iscale * a.y), rne(iscale * a.z), rne(iscale * a.w))) * d;
+        b = min(vec4(127.0), vec4(rne(iscale * b.x), rne(iscale * b.y), rne(iscale * b.z), rne(iscale * b.w))) * d;
+    } else if (EMU == 2u) {
+        float bm = cl_max(am, 4u);
+        float d = bm / 127.0;
+        float id = d != 0.0 ? 1.0 / d : 0.0;
+        float dh = unpackHalf2x16(packHalf2x16(vec2(d, 0.0))).x;
+        a = vec4(rne(a.x * id), rne(a.y * id), rne(a.z * id), rne(a.w * id)) * dh;
+        b = vec4(rne(b.x * id), rne(b.y * id), rne(b.z * id), rne(b.w * id)) * dh;
+    }
+}
+
 void main() {
     uint row = gl_WorkGroupID.x + gl_WorkGroupID.y * 32768u;
     if (row >= p.M) return;
@@ -46,12 +84,18 @@ void main() {
         uint64_t wr = p.w + uint64_t(e) * p.expert_bytes + uint64_t(row) * p.row_bytes;
         uint64_t xr = p.x + uint64_t(pair / p.xdiv) * p.ldx * 4u;
         float acc = 0.0;
-        for (uint u = t; u < units; u += 64u) {
+        for (uint u0 = 0u; u0 < units; u0 += 64u) {
+            uint u = u0 + t;
+            bool act = u < units;
             float w[8];
-            dq8(FMT, p.tabs, wr, u, w);
-            V4 xv = V4(xr + uint64_t(u) * 32u);
-            vec4 a = xv.v[0], b = xv.v[1];
-            acc += w[0] * a.x + w[1] * a.y + w[2] * a.z + w[3] * a.w + w[4] * b.x + w[5] * b.y + w[6] * b.z + w[7] * b.w;
+            vec4 a = vec4(0.0), b = vec4(0.0);
+            if (act) {
+                dq8(FMT, p.tabs, wr, u, w);
+                V4 xv = V4(xr + uint64_t(u) * 32u);
+                a = xv.v[0]; b = xv.v[1];
+            }
+            if (EMU != 0u) emu_x(a, b);
+            if (act) acc += w[0] * a.x + w[1] * a.y + w[2] * a.z + w[3] * a.w + w[4] * b.x + w[5] * b.y + w[6] * b.z + w[7] * b.w;
         }
         acc = wg_sum(acc);
         if (t == 0u) {
@@ -69,14 +113,20 @@ void main() {
     uint64_t wr = p.w + uint64_t(row) * p.row_bytes;
     float acc[NB];
     for (uint b = 0u; b < NB; ++b) acc[b] = 0.0;
-    for (uint u = t; u < units; u += 64u) {
+    for (uint u0 = 0u; u0 < units; u0 += 64u) {
+        uint u = u0 + t;
+        bool act = u < units;
         float w[8];
-        dq8(FMT, p.tabs, wr, u, w);
+        if (act) dq8(FMT, p.tabs, wr, u, w);
         for (uint b = 0u; b < NB; ++b) {
             if (b < nb) {
-                V4 xv = V4(p.x + (uint64_t(p.b0 + b) * p.ldx + uint64_t(u) * 8u) * 4u);
-                vec4 a = xv.v[0], c = xv.v[1];
-                acc[b] += w[0] * a.x + w[1] * a.y + w[2] * a.z + w[3] * a.w + w[4] * c.x + w[5] * c.y + w[6] * c.z + w[7] * c.w;
+                vec4 a = vec4(0.0), c = vec4(0.0);
+                if (act) {
+                    V4 xv = V4(p.x + (uint64_t(p.b0 + b) * p.ldx + uint64_t(u) * 8u) * 4u);
+                    a = xv.v[0]; c = xv.v[1];
+                }
+                if (EMU != 0u) emu_x(a, c);
+                if (act) acc[b] += w[0] * a.x + w[1] * a.y + w[2] * a.z + w[3] * a.w + w[4] * c.x + w[5] * c.y + w[6] * c.z + w[7] * c.w;
             }
         }
     }
