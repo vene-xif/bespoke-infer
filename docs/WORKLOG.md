@@ -2484,3 +2484,17 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
 - **Limits:** tool calls not parsed (Ling's `<tool_call>name<arg_key>…` format has no parser dialect yet; capability
   `tools: false`); prefix reuse only when a new prompt extends the previous sequence (no KDA snapshots: an edited
   earlier turn re-prefills); decode at depth not measured.
+
+## 2026-11-23 — Ling-3.2 serving: tool calls, multi-turn reuse
+
+- **Done:** sdk/serve `Dialect::Ling` (picked when the tokenizer has `<|role_end|>` and `<arg_key>`):
+  `<tool_call>NAME\n<arg_key>k</arg_key>\n<arg_value>v</arg_value>…</tool_call>`, one block per call (the format the
+  template asks for and inclusionAI's vLLM parser — GLM-4.7's — reads); a `<tool_call>` inside the reasoning ends it (as
+  theirs); Qwen3-Coder's `<function=…><parameter=…>` inside `<tool_call>` accepted as a fallback (seen once at
+  temperature 1.0); values typed by the tool schema. `<role>` is the turn marker for checkpoints. Core: KDA state
+  snapshots (all KDA states + conv tails, ~78 MB each, up to 3 in VRAM) and restore to the latest one inside the
+  common prefix; capability `tools: true`.
+- **Measured (VENE :8095):** get_weather round trip ×3: calls parsed with typed arguments (`{"city":"Kraków","days":2}`),
+  turn 2 reused 249 cached prompt tokens and answered from the tool result. Plain two-turn chat: turn 2 reused 71 of
+  94 prompt tokens and answered correctly from turn 1 (state restore is sound).
+- **Note:** the model sometimes emits two identical calls in one turn; a client must answer each call id.
