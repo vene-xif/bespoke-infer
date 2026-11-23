@@ -2472,3 +2472,15 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
   dense: 0.089. Verdict: their expert format is worse per expert; its edge is BF16 dense, which costs ~3.8 GB more VRAM
   (fewer cached experts) and ~2.5× the dense bytes per decoded token. Our engine already has the rest (host bank,
   adaptive cache — better than LRU, grouped expert GEMMs in prefill). Run dir `ling32/runs/w4a16-int4-g128`.
+
+## 2026-11-23 — Ling-3.2-air served on VENE (owner request)
+
+- **Done:** `vene-ling32-cuda serve` behind bespoke-shell, `configs/shell-vene-ling32.toml` (port 8095, core 8097,
+  model name `ling-3.2-air`, --max-ctx 262144, prompt path from 384 tokens in 4k chunks, CPU tier on half the misses).
+  Start / stop: `BESPOKE_SHELL_CONFIG=/mnt/chonker/projects/bespoke/bespoke-infer/configs/shell-vene-ling32.toml
+  bespoke-infer/tools/vene-shell.sh start|stop` (now also builds / waits for the Ling core). sdk/serve: `<|role_end|>`
+  ends a turn; a prompt ending in `<think>` (Ling's template) opens the reasoning block.
+- **Measured:** short chat, thinking on: decode 54.5-58.4 tok/s; reasoning / answer split correctly.
+- **Limits:** tool calls not parsed (Ling's `<tool_call>name<arg_key>…` format has no parser dialect yet; capability
+  `tools: false`); prefix reuse only when a new prompt extends the previous sequence (no KDA snapshots: an edited
+  earlier turn re-prefills); decode at depth not measured.
