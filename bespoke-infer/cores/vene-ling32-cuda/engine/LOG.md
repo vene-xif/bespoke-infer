@@ -100,3 +100,15 @@
 - **Measured:** KL row 0 (512) **0.0067**; row 4 (4,096, LING_PF_KB=1024: 4 blocks) **0.0104**. 16k prompt, 8k chunks:
   552 → **1,865 tok/s**. The 16k prompt's last-row argmax equals the token path's (14261; the windowed prompt attention of
   A-006/A-007 gave 259 — that path is gone).
+
+## A-009 · Prefill: sync-free dense GEMMs, parallel conv, expert copy pump
+
+- **Change:** `lg_dense_*` (dense GEMMs take the weight address as an argument: no work-list upload / host sync per GEMM);
+  `ling_conv_par` + `ling_conv_tail` (the short conv in parallel over (row, channel)); the copy pump: every non-resident
+  expert of every MoE layer streamed in (layer, expert) order through a ring of LING_PF_RING (12) × LING_PF_GROUP (32)
+  blobs on the copy stream, each copy enqueued after the compute that frees its slot, up to a ring ahead (a stream can
+  only wait on an event record already enqueued); per group: gate/up GEMM, `ling_swiglu_items`, down GEMM.
+- **Measured** (8k chunks, --max-ctx 262144, 4,151 resident experts): KL row 4 (4,096, KB 1,024) 0.0111 (unchanged).
+  16k prompt **2,371 tok/s** (1,865 before), 64k **1,803** (1,447 → 1,489 after the GEMM / conv change alone).
+- **Note:** the 16k prompt's last row is a near-tie (" a" 16.27 vs " losing" 15.88 here; the token path has them the other
+  way round, 16.70 vs 16.39): f16 GEMM vs int8 GEMV rounding at depth, not a bug.
