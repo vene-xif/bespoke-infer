@@ -1,0 +1,95 @@
+#version 460
+// Prefill GEMM: y[yrow(i)][m] = scale * sum_k W[m][k] * x[xrow(i)][k] for a tile of 64 weight rows x 64 tokens,
+// stepping K by 64: the weight tile is decoded once (GGUF blocks read in place) into shared memory and reused by all
+// 64 tokens; 4x4 outputs per thread. Dense mode: tokens are rows 0..n-1. MoE mode: workgroup y = work item
+// (expert, list offset, count) from moe_route; x / y rows come from the routed pair list.
+#include "dq.glsl"
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint FMT = 0u;
+layout(constant_id = 1) const uint MOE = 0u;
+#define TM 64u
+#define TN 64u
+#define TK 64u
+shared float Wt[TK][TM + 1u];
+shared float Xt[TK][TN + 1u];
+
+layout(push_constant, scalar) uniform P {
+    uint64_t w, x, y, tick, list, items, scale, tabs;
+    uint row_bytes, K, M, n, ldx, ldy, expert_bytes;
+    uint xdiv;       // MoE: x row = list entry / xdiv (8 for gate_up: token of the pair; 1 for down)
+    uint acc;
+} p;
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint m0 = gl_WorkGroupID.x * TM;
+    uint n_tok, e = 0u, off = 0u;
+    uint64_t wbase = p.w;
+    float sc = 1.0;
+    if (MOE != 0u) {
+        uint it = gl_WorkGroupID.y;
+        if (it >= U32(p.items).v[0]) return;
+        e = U32(p.items).v[4u + 3u * it];
+        off = U32(p.items).v[5u + 3u * it];
+        n_tok = U32(p.items).v[6u + 3u * it];
+        wbase += uint64_t(e) * p.expert_bytes;
+        sc = F32(p.scale).v[e];
+    } else {
+        uint n = p.n;
+        if (n == 0u) n = tick_n(p.tick);
+        off = gl_WorkGroupID.y * TN;
+        if (off >= n) return;
+        n_tok = min(TN, n - off);
+    }
+    uint tx = t & 15u, ty = t >> 4;
+    float acc[4][4];
+    for (uint i = 0u; i < 4u; ++i) for (uint j = 0u; j < 4u; ++j) acc[i][j] = 0.0;
+
+    for (uint k0 = 0u; k0 < p.K; k0 += TK) {
+        barrier();
+        // decode 64 rows x 8 units
+        for (uint s = 0u; s < 2u; ++s) {
+            uint q = t + 256u * s;
+            uint r = q >> 3, ul = q & 7u;
+            float w[8];
+            if (m0 + r < p.M) {
+                dq8(FMT, p.tabs, wbase + uint64_t(m0 + r) * p.row_bytes, (k0 >> 3) + ul, w);
+            } else {
+                for (uint j = 0u; j < 8u; ++j) w[j] = 0.0;
+            }
+            for (uint j = 0u; j < 8u; ++j) Wt[ul * 8u + j][r] = w[j];
+        }
+        // x tile: 64 tokens x 64 k as vec4
+        for (uint s = 0u; s < 4u; ++s) {
+            uint idx = t + 256u * s;
+            uint tok = idx >> 4, kq = idx & 15u;
+            vec4 v = vec4(0.0);
+            if (tok < n_tok) {
+                uint xr = MOE != 0u ? U32(p.list).v[off + tok] / p.xdiv : off + tok;
+                v = V4(p.x + (uint64_t(xr) * p.ldx + k0) * 4u).v[kq];
+            }
+            Xt[4u * kq][tok] = v.x; Xt[4u * kq + 1u][tok] = v.y; Xt[4u * kq + 2u][tok] = v.z; Xt[4u * kq + 3u][tok] = v.w;
+        }
+        barrier();
+        for (uint k = 0u; k < TK; ++k) {
+            float wv[4], xv[4];
+            for (uint i = 0u; i < 4u; ++i) wv[i] = Wt[k][tx + 16u * i];
+            for (uint j = 0u; j < 4u; ++j) xv[j] = Xt[k][ty + 16u * j];
+            for (uint i = 0u; i < 4u; ++i) for (uint j = 0u; j < 4u; ++j) acc[i][j] += wv[i] * xv[j];
+        }
+    }
+    for (uint j = 0u; j < 4u; ++j) {
+        uint tok = ty + 16u * j;
+        if (tok >= n_tok) continue;
+        uint yr = MOE != 0u ? U32(p.list).v[off + tok] : off + tok;
+        for (uint i = 0u; i < 4u; ++i) {
+            uint m = m0 + tx + 16u * i;
+            if (m < p.M) {
+                uint64_t ya = p.y + (uint64_t(yr) * p.ldy + m) * 4u;
+                float v = acc[i][j] * sc;
+                if (p.acc != 0u) v += F32(ya).v[0];
+                F32(ya).v[0] = v;
+            }
+        }
+    }
+}

@@ -142,3 +142,23 @@
 - **Verdict:** REJECTED (the failing variants)
 - **Reopen if:** never; these are hazards.
 - **Commit:** this commit
+
+## L-009 · Decode and prefill kernels, first pass
+
+- **Date:** 2026-11-23
+- **Change:** (1) `mmv3`: whole-row LDS staging, per-format rows per workgroup, codebooks in LDS, word-wise LDS
+  decoders, fused batch-1 decode+dot. (2) per-shape autotune of mat-vec kernels (mmv vs mmv3 R4/8/16), persisted
+  per card. (3) `gemm` (64x64x64 tiles, weights decoded once per tile into LDS) for projections at >= 16 rows and a
+  grouped-by-expert GEMM after `moe_route` for the experts. (4) depth mix without scratch arrays.
+- **Hypothesis:** decode bound by memory, prefill by fp32 math.
+- **Setup:** aux, both cards, `bench-mmv` (20 reps, timestamps), `forward` on `t32` (decode) and `long` (prefill).
+- **Result:**
+  - bench-mmv (GB/s of weight bytes, batch 1): raw LDS staging peaks at 120-145 GB/s; full decode 37-70 GB/s. Knock-outs:
+    no codebook lookups +0-13 %, constant x +15-20 %, so the per-lane decode loop is the limit, not memory.
+  - decode 90 -> 73 ms/token (13.6 tok/s, single stream, recorded per token, ~18 ms of it CPU recording).
+  - prefill (long, 512-row chunks): 20 -> 95 tok/s; grouped expert GEMM ~0.9 TFLOPS (15 % of peak), half its tiles
+    empty at ~32 pairs per expert in 64-token tiles.
+  - correctness: short case vs reference KL 0.0033, top-1 98.3 %; long-case last position KL 0.0069, same top-1.
+- **Verdict:** ADOPTED (first pass; the numbers set the next targets)
+- **Why:** each step measured faster and stayed inside the G2 gate.
+- **Commit:** this commit

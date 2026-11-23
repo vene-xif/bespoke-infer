@@ -1,0 +1,43 @@
+#version 460
+// Group the routed (row, expert) pairs by expert for the prefill GEMMs (one workgroup):
+// list = pair indices grouped by expert, items = (expert, offset, count <= 64)
+// work items; items[0] = item count, items[1..3] = indirect dispatch (x = row tiles, y = items, z = 1).
+#include "common.glsl"
+layout(local_size_x = 1024) in;
+layout(push_constant, scalar) uniform P { uint64_t ids, list, items, tick; uint k, ne, row_tiles; } p;
+shared uint cnt[128];
+shared uint offs[129];
+shared uint cur[128];
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint np = tick_n(p.tick) * p.k;
+    if (t < p.ne) cnt[t] = 0u;
+    barrier();
+    for (uint i = t; i < np; i += 1024u) atomicAdd(cnt[U32(p.ids).v[i]], 1u);
+    barrier();
+    if (t == 0u) {
+        uint o = 0u, ni = 0u;
+        for (uint e = 0u; e < p.ne; ++e) {
+            offs[e] = o;
+            uint c = cnt[e];
+            for (uint s = 0u; s < c; s += 64u) {
+                U32(p.items).v[4u + 3u * ni] = e;
+                U32(p.items).v[5u + 3u * ni] = o + s;
+                U32(p.items).v[6u + 3u * ni] = min(64u, c - s);
+                ni++;
+            }
+            o += c;
+        }
+        U32(p.items).v[0] = ni;
+        U32(p.items).v[1] = p.row_tiles;
+        U32(p.items).v[2] = ni;
+        U32(p.items).v[3] = 1u;
+    }
+    if (t < p.ne) cur[t] = 0u;
+    barrier();
+    // placement order within an expert is arbitrary; each pair's result does not depend on it
+    for (uint i = t; i < np; i += 1024u) {
+        uint e = U32(p.ids).v[i];
+        U32(p.list).v[offs[e] + atomicAdd(cur[e], 1u)] = i;
+    }
+}

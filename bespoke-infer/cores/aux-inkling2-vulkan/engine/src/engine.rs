@@ -11,6 +11,11 @@ use std::sync::Arc;
 
 pub const D: usize = 2304;
 
+/// rows from which projections and experts use the prefill GEMMs instead of mat-vecs (AUX_GEMM_MIN)
+fn gemm_min() -> usize {
+    std::env::var("AUX_GEMM_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(16)
+}
+
 /// mmv3 codebooks in shared memory (1) or through the cache (0); AUX_TLDS overrides (A/B experiments)
 fn tlds() -> u32 {
     std::env::var("AUX_TLDS").ok().and_then(|v| v.parse().ok()).unwrap_or(1)
@@ -112,6 +117,9 @@ pub struct Bufs {
     pub hn: Slice,
     pub hg: Slice,
     pub logits: Slice,
+    /// prefill MoE: pairs grouped by expert, GEMM work items (+ indirect dispatch args)
+    pub plist: Slice,
+    pub pitems: Slice,
     /// 1.0 x 4096: the per-expert scale of layers that have none (kernels never see a null pointer)
     pub ones: Slice,
     /// dequantization codebooks (shaders/dq.glsl)
@@ -244,6 +252,8 @@ impl Card {
             hn: alloc_f32(s, &g, n * D)?,
             hg: alloc_f32(s, &g, NOUT * D)?,
             logits: if idx == 0 { rb.alloc(&g, NOUT * hp.vocab * 4)? } else { rb.alloc(&g, 256)? },
+            plist: s.alloc(&g, np * 4)?,
+            pitems: bar.alloc(&g, (4 + 3 * 512) * 4)?,
             tabs: {
                 let t = crate::tables::words();
                 let o = bar.alloc(&g, t.len() * 4)?;
@@ -358,6 +368,9 @@ impl K<'_> {
     }
 
     pub fn mmv_l(&self, rec: &mut Rec, t: &Tensor, x: u64, y: u64, acc: bool, label: &'static str) -> Result<()> {
+        if self.n >= gemm_min() && !acc && !self.emu && t.k() % 64 == 0 {
+            return self.gemm(rec, t, x, y, label);
+        }
         rec.tag = Some(label);
         let m = t.rows();
         let kdim = t.k();
@@ -393,6 +406,70 @@ impl K<'_> {
             rec.dispatch(self.g(), &p, &push, groups);
             b0 += 16;
         }
+        rec.tag = None;
+        Ok(())
+    }
+
+    /// Prefill GEMM (dense): y[n][M] = x[n][K] W^T.
+    pub fn gemm(&self, rec: &mut Rec, t: &Tensor, x: u64, y: u64, label: &'static str) -> Result<()> {
+        let p = self.g().pipe("gemm", &[t.fmt, 0])?;
+        let push = Push::new()
+            .p(t.addr)
+            .p(x)
+            .p(y)
+            .p(self.tick)
+            .p(self.c.bufs.plist.addr)
+            .p(self.c.bufs.pitems.addr)
+            .p(self.c.bufs.ones.addr)
+            .p(self.c.bufs.tabs.addr)
+            .u(t.row_bytes as u32)
+            .u(t.k() as u32)
+            .u(t.rows() as u32)
+            .u(self.n as u32)
+            .u(t.k() as u32)
+            .u(t.rows() as u32)
+            .u(0)
+            .u(1)
+            .u(0);
+        rec.tag = Some(label);
+        rec.dispatch(self.g(), &p, &push, (t.rows().div_ceil(64) as u32, self.n.div_ceil(64) as u32, 1));
+        rec.tag = None;
+        Ok(())
+    }
+
+    /// Group the routed pairs by expert (prefill MoE).
+    pub fn moe_route(&self, rec: &mut Rec, row_tiles: u32) -> Result<()> {
+        let b = &self.c.bufs;
+        let p = self.g().pipe("moe_route", &[])?;
+        let push = Push::new().p(b.ids.addr).p(b.plist.addr).p(b.pitems.addr).p(self.tick).u(self.hp.top_k as u32).u(self.hp.n_exp as u32).u(row_tiles);
+        rec.dispatch(self.g(), &p, &push, (1, 1, 1));
+        Ok(())
+    }
+
+    /// Prefill grouped GEMM over the routed pairs (after moe_route): x row = pair / xdiv, y row = pair.
+    pub fn gemm_moe(&self, rec: &mut Rec, t: &Tensor, scale: Option<&Tensor>, x: u64, xdiv: u32, y: u64) -> Result<()> {
+        let b = &self.c.bufs;
+        let p = self.g().pipe("gemm", &[t.fmt, 1])?;
+        let push = Push::new()
+            .p(t.addr)
+            .p(x)
+            .p(y)
+            .p(self.tick)
+            .p(b.plist.addr)
+            .p(b.pitems.addr)
+            .p(scale.map_or(b.ones.addr, |s| s.addr))
+            .p(b.tabs.addr)
+            .u(t.row_bytes as u32)
+            .u(t.k() as u32)
+            .u(t.rows() as u32)
+            .u(0)
+            .u(t.k() as u32)
+            .u(t.rows() as u32)
+            .u(t.expert_bytes as u32)
+            .u(xdiv)
+            .u(0);
+        rec.tag = Some(if xdiv == 1 { "gemm_down" } else { "gemm_gate_up" });
+        rec.dispatch_indirect(self.g(), &p, &push, &b.pitems.sub(4, 12));
         rec.tag = None;
         Ok(())
     }
@@ -744,11 +821,21 @@ impl Engine {
             .f(hp.wscale)
             .f(1e-20);
         rec.dispatch(g, &p, &push, (k.n as u32, 1, 1));
-        k.mmv_moe(rec, lw.get("ffn_gate_up_exps.weight"), lw.opt("ffn_gate_up_exps.scale"), b.xn.addr, hp.top_k as u32, b.gu.addr)?;
+        let prefill = k.n >= gemm_min() && !self.emu;
+        if prefill {
+            k.moe_route(rec, (D.div_ceil(64)) as u32)?;
+            k.gemm_moe(rec, lw.get("ffn_gate_up_exps.weight"), lw.opt("ffn_gate_up_exps.scale"), b.xn.addr, hp.top_k as u32, b.gu.addr)?;
+        } else {
+            k.mmv_moe(rec, lw.get("ffn_gate_up_exps.weight"), lw.opt("ffn_gate_up_exps.scale"), b.xn.addr, hp.top_k as u32, b.gu.addr)?;
+        }
         let p = g.pipe("situ", &[])?;
         let push = Push::new().p(b.gu.addr).p(b.act.addr).p(k.tick).u(hp.ff as u32).u(hp.top_k as u32).f(hp.situ_beta).f(hp.situ_lb);
         rec.dispatch(g, &p, &push, (hp.ff.div_ceil(256) as u32, (k.n * hp.top_k) as u32, 1));
-        k.mmv_moe(rec, lw.get("ffn_down_exps.weight"), lw.opt("ffn_down_exps.scale"), b.act.addr, 1, b.dn.addr)?;
+        if prefill {
+            k.gemm_moe(rec, lw.get("ffn_down_exps.weight"), lw.opt("ffn_down_exps.scale"), b.act.addr, 1, b.dn.addr)?;
+        } else {
+            k.mmv_moe(rec, lw.get("ffn_down_exps.weight"), lw.opt("ffn_down_exps.scale"), b.act.addr, 1, b.dn.addr)?;
+        }
         let p = g.pipe("combine", &[])?;
         let push = Push::new().p(b.dn.addr).p(b.rw.addr).p(b.moe.addr).p(k.tick).u(D as u32).u(hp.top_k as u32);
         rec.dispatch(g, &p, &push, (D.div_ceil(256) as u32, k.n as u32, 1));

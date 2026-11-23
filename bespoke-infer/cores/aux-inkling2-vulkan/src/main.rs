@@ -41,6 +41,9 @@ enum Cmd {
         out: PathBuf,
         #[arg(long, default_value_t = 64)]
         chunk: usize,
+        /// only the last position's logits (prefill speed runs)
+        #[arg(long)]
+        last_only: bool,
     },
 }
 
@@ -55,7 +58,7 @@ fn main() -> Result<()> {
             let m = bespoke_aux_inkling2::model::Model::open(&cli.model)?;
             bespoke_aux_inkling2::selftest::run(&m, &device, &filter)?;
         }
-        Cmd::Forward { tokens, out, chunk } => {
+        Cmd::Forward { tokens, out, chunk, last_only } => {
             let raw = std::fs::read(&tokens).context("tokens")?;
             let toks: Vec<u32> = raw.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
             let t0 = std::time::Instant::now();
@@ -70,7 +73,9 @@ fn main() -> Result<()> {
             let t1 = std::time::Instant::now();
             for (ci, ch) in toks.chunks(chunk).enumerate() {
                 let p0 = ci * chunk;
-                let b = Batch { rows: ch.iter().enumerate().map(|(i, &t)| (0usize, (p0 + i) as u32, t)).collect(), outs: (0..ch.len()).collect() };
+                let last = p0 + ch.len() == toks.len();
+                let outs = if last_only { if last { vec![ch.len() - 1] } else { vec![] } } else { (0..ch.len()).collect() };
+                let b = Batch { rows: ch.iter().enumerate().map(|(i, &t)| (0usize, (p0 + i) as u32, t)).collect(), outs };
                 let lg = e.run(&b)?;
                 for row in lg {
                     let bytes: Vec<u8> = row.iter().flat_map(|v| v.to_le_bytes()).collect();
