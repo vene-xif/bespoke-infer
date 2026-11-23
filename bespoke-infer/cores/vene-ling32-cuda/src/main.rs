@@ -51,6 +51,16 @@ enum Cmd {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Prefill speed: the ids (whitespace-separated) as one prompt, last-row logits only; repeated `reps` times (reset
+    /// between runs).
+    Prefill {
+        #[command(flatten)]
+        m: ModelArgs,
+        #[arg(long)]
+        ids: PathBuf,
+        #[arg(long, default_value_t = 2)]
+        reps: usize,
+    },
     Gen {
         #[command(flatten)]
         m: ModelArgs,
@@ -87,6 +97,17 @@ fn main() -> Result<()> {
             let mut f = std::io::BufWriter::new(std::fs::File::create(&out)?);
             for x in &lg {
                 f.write_all(&x.to_le_bytes())?;
+            }
+        }
+        Cmd::Prefill { m, ids, reps } => {
+            let ids: Vec<u32> = std::fs::read_to_string(&ids)?.split_whitespace().map(|s| s.parse()).collect::<Result<_, _>>()?;
+            let mut model = m.load()?;
+            for r in 0..reps {
+                model.reset()?;
+                let t0 = std::time::Instant::now();
+                let lg = model.forward(&ids, 1)?;
+                let dt = t0.elapsed().as_secs_f64();
+                eprintln!("rep {r}: {} tokens in {:.2} s = {:.0} tok/s (top-1 {})", ids.len(), dt, ids.len() as f64 / dt, argmax(&lg));
             }
         }
         Cmd::Gen { m, prompt, n, raw, think } => {
