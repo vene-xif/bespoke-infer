@@ -2509,3 +2509,20 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
   exported in ~65 ms, loaded in 14 ms): conversation A → unrelated request B → A turn 2 reused 6,896 cached tokens,
   1.3 s instead of ~13 s, correct recall. SSE keep-alive every 3 s (was axum's 15 s).
 - **Unverified:** what Hermes does after a timeout (its own cooldown); the owner to retry and report.
+
+## 2026-11-24 — Ling-3.2 quality investigation (owner: "outputs are awful, weird tool calls")
+
+- **Engine correctness (vs the quant kit harness on the same GGUF):** prompt path row 0 KL 0.0054; real decode (one
+  token per forward, `logits --step 64`): all features 0.0068, no CPU tier 0.0070, float activations 0.0063, static
+  cache 0.0070 — worst positions 0.1-0.2. Prompt path vs decode path at 19.5-20.5k depth (`logits --last 1024`, two
+  independent attention implementations): KL 0.0117, median 0.0018, top-1 0.959, flat across the window. No engine
+  bug found. The KL max of ~1 on 4k prose rows is single chaotic positions (median 0.003; the harness's own BF16-vs-F32
+  floor on row 12 is 0.105 mean).
+- **Quant at long context** (`tools/ling32/long_kl.py`, 24,576 tokens, query-blocked eager attention in the harness):
+  KL(FP8 ‖ Q4_K_M) 0.036, median 0.0015, top-1 0.948; by 2k band 0.007-0.023 over the code part, 0.06-0.09 over the
+  prose part — tracks content, no growth with position.
+- **Where the quant loses** (4k eval, softplus FP8 reference): full Q4_K_M 0.089 (tool 0.196); attention exact 0.065
+  (tool 0.153); KDA projections exact 0.076 (tool 0.173); experts only from the GGUF 0.055. The routed experts carry
+  most of the loss, attention a quarter.
+- **Server defaults** already match Ling's generation_config (temperature 1.0, top-k 20, top-p 0.95) unless a client
+  overrides them.
