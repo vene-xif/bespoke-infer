@@ -236,6 +236,44 @@ pub struct Options {
     pub reserve: usize,
 }
 
+/// The prompt path's buffers (plan P3.2): chunks of up to `c` tokens run layer by layer through f16 tensor-core GEMMs.
+struct Pf {
+    c: usize,
+    x: u64,
+    xn: u64,
+    y: u64,
+    xh: u64,
+    q: u64,
+    k: u64,
+    v: u64,
+    f: u64,
+    g: u64,
+    bl: u64,
+    beta: u64,
+    mq: u64,
+    kv: u64,
+    gl: u64,
+    mo: u64,
+    fg: u64,
+    fu: u64,
+    rl: u64,
+    rid: u64,
+    rw: u64,
+    cnt: u64,
+    off: u64,
+    cur: u64,
+    slot: u64,
+    tok: u64,
+    gu: u64,
+    hh: u64,
+    yd: u64,
+    pos: u64,
+    nk: u64,
+    work: u64,
+    work_dn: u64,
+    max_items: usize,
+}
+
 /// The adaptive expert cache's shared state (LING_ADAPT=0: the static resident set, misses read in place).
 struct Adapt {
     decay: f32,
@@ -255,6 +293,9 @@ struct Adapt {
 }
 
 pub struct Model {
+    /// the prompt path (LING_PF=0: prompts through the token windows); prompts of at least pf_min tokens take it
+    pf: Option<Pf>,
+    pub pf_min: usize,
     /// int8-activation GEMVs (LING_GQ=0: the float path)
     pub gq: bool,
     adapt: Option<Adapt>,
@@ -583,6 +624,51 @@ impl Model {
         if let Some(pf) = &o.profile {
             place_resident(&dev, &g, &mut layers, &store, pf, o.reserve)?;
         }
+        // the prompt path's buffers come before the resident experts (they take what is left)
+        let pf = if std::env::var("LING_PF").as_deref() != Ok("0") {
+            let c: usize = std::env::var("LING_PF_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(2048);
+            let nq = c * g.n_used;
+            let max_items = nq / 128 + g.n_exp + 1;
+            let f = |n: usize| dev.alloc(n * 4);
+            Some(Pf {
+                c,
+                x: f(c * h)?,
+                xn: f(c * h)?,
+                y: f(c * h)?,
+                xh: dev.alloc(c * g.dense_ff.max(d) * 2)?,
+                q: f(c * d)?,
+                k: f(c * d)?,
+                v: f(c * d)?,
+                f: f(c * d)?,
+                g: f(c * d)?,
+                bl: f(c * g.heads)?,
+                beta: f(c * g.heads)?,
+                mq: f(c * g.heads * 192)?,
+                kv: f(c * 576)?,
+                gl: f(c * g.heads)?,
+                mo: f(c * g.heads * 128)?,
+                fg: f(c * g.dense_ff)?,
+                fu: f(c * g.dense_ff)?,
+                rl: f(c * g.n_exp)?,
+                rid: f(nq)?,
+                rw: f(nq)?,
+                cnt: f(g.n_exp)?,
+                off: f(g.n_exp)?,
+                cur: f(g.n_exp)?,
+                slot: f(nq)?,
+                tok: f(nq)?,
+                gu: f(nq * 2 * g.expert_ff)?,
+                hh: dev.alloc(nq * g.expert_ff * 2)?,
+                yd: f(nq * h)?,
+                pos: f(c)?,
+                nk: f(c)?,
+                work: dev.alloc(max_items * 16)?,
+                work_dn: dev.alloc(max_items * 16)?,
+                max_items,
+            })
+        } else {
+            None
+        };
         let mut adapt = adapt;
         if let Some(ad) = adapt.as_mut() {
             init_adapt(&dev, &g, &mut layers, o.profile.as_deref())?;
@@ -617,7 +703,7 @@ impl Model {
         }
         let (free, _) = dev.mem_info()?;
         eprintln!("loaded in {:.1} s, {} MB VRAM free", t0.elapsed().as_secs_f64(), free >> 20);
-        Ok(Model { gq: std::env::var("LING_GQ").as_deref() != Ok("0"), adapt, dev, g, layers, s, out, out_norm, embd, _store: store, max_ctx: o.max_ctx, n_past: 0, ws_chunks })
+        Ok(Model { pf, pf_min: std::env::var("LING_PF_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(32), gq: std::env::var("LING_GQ").as_deref() != Ok("0"), adapt, dev, g, layers, s, out, out_norm, embd, _store: store, max_ctx: o.max_ctx, n_past: 0, ws_chunks })
     }
 
     /// hy_plan2's counters since the last call (picks, uniques, missed uniques, missed picks), reset after.
@@ -800,6 +886,19 @@ impl Model {
     pub fn forward(&mut self, ids: &[u32], want: usize) -> Result<Vec<f32>> {
         ensure!(self.n_past + ids.len() <= self.max_ctx, "context {} + {} > {}", self.n_past, ids.len(), self.max_ctx);
         ensure!(want <= ids.len());
+        if self.pf.is_some() && ids.len() >= self.pf_min {
+            let c = self.pf.as_ref().unwrap().c;
+            let mut out = vec![];
+            let first_wanted = ids.len() - want;
+            let mut i0 = 0;
+            while i0 < ids.len() {
+                let n = (ids.len() - i0).min(c);
+                let w = (i0 + n).saturating_sub(first_wanted.max(i0));
+                out.extend(self.prefill_chunk(&ids[i0..i0 + n], w)?);
+                i0 += n;
+            }
+            return Ok(out);
+        }
         let (h, v) = (self.g.hidden, self.g.vocab);
         let mut out = Vec::with_capacity(want * v);
         let first_wanted = ids.len() - want;
@@ -855,5 +954,204 @@ impl Model {
         }
         self.dev.sync()?;
         Ok(out)
+    }
+}
+
+/// Rows of an f16 GEMM work list: items of up to 128 rows over one weight matrix.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GgWork {
+    w: u64,
+    row0: i32,
+    rows: i32,
+}
+fn as_bytes<T: Copy>(v: &[T]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
+}
+
+impl Model {
+    /// y [rows][m.n] f32 = xh [rows][m.k] f16 . m (tensor-core GEMM, K-quant tiles dequantized in shared memory)
+    fn gemm(&self, m: &Mat, xh: u64, rows: usize, y: u64) -> Result<()> {
+        let pf = self.pf.as_ref().unwrap();
+        let items: Vec<GgWork> = (0..rows.div_ceil(128)).map(|i| GgWork { w: m.w, row0: (i * 128) as i32, rows: (rows - i * 128).min(128) as i32 }).collect();
+        ensure!(items.len() <= pf.max_items);
+        self.dev.htod(pf.work, as_bytes(&items))?;
+        self.dev.launch(&format!("lg_gemm_{}", suffix(m.ty)?), (m.n.div_ceil(128) as u32, items.len() as u32, 1), 256, 0,
+                        &[A::P(pf.work), A::P(xh), A::P(y), A::I(m.n as i32), A::I(m.k as i32), A::L(m.row_bytes as i64), A::P(0)])
+    }
+
+    fn to_f16(&self, x: u64, n: usize, y: u64) -> Result<()> {
+        self.dev.launch("ling_to_f16", (n.div_ceil(256) as u32, 1, 1), 256, 0, &[A::P(x), A::L(n as i64), A::P(y)])
+    }
+
+    /// One prompt chunk (appended at n_past): every layer over all rows; the logits of the last `want` rows.
+    fn prefill_chunk(&mut self, ids: &[u32], want: usize) -> Result<Vec<f32>> {
+        let g = self.g.clone();
+        let (h, d, nh, ff) = (g.hidden, g.heads * g.head_dim, g.heads, g.dense_ff);
+        let c = ids.len();
+        let p0 = self.n_past;
+        let (pfx, pfxn, pfy, xh) = {
+            let pf = self.pf.as_ref().unwrap();
+            ensure!(c <= pf.c);
+            (pf.x, pf.xn, pf.y, pf.xh)
+        };
+        let pos: Vec<i32> = (0..c).map(|i| (p0 + i) as i32).collect();
+        let nk: Vec<i32> = pos.iter().map(|p| p + 1).collect();
+        let idv: Vec<i32> = ids.iter().map(|&x| x as i32).collect();
+        {
+            let pf = self.pf.as_ref().unwrap();
+            self.dev.htod(pf.pos, &pos)?;
+            self.dev.htod(pf.nk, &nk)?;
+            self.dev.htod(pf.rid, &idv)?;   // (the ids, briefly: rid is free until routing)
+            self.dev.launch("ling_embed_bf16", (h.div_ceil(256) as u32, c as u32, 1), 256, 0,
+                            &[A::P(self.embd.dev), A::P(pf.rid), A::I(h as i32), A::P(pfx)])?;
+        }
+        if let Some(ad) = &self.adapt {
+            self.dev.launch("hy_tick", (1, 1, 1), 1, 0, &[A::P(ad.win)])?;
+        }
+        for il in 0..self.layers.len() {
+            let l = &self.layers[il];
+            let pf = self.pf.as_ref().unwrap();
+            self.rmsnorm(pfx, l.attn_norm, h, pfxn, c)?;
+            self.to_f16(pfxn, c * h, xh)?;
+            match &l.attn {
+                Attn::Kda(k) => {
+                    self.gemm(&k.q, xh, c, pf.q)?;
+                    self.gemm(&k.k, xh, c, pf.k)?;
+                    self.gemm(&k.v, xh, c, pf.v)?;
+                    self.gemm(&k.f, xh, c, pf.f)?;
+                    self.gemm(&k.g, xh, c, pf.g)?;
+                    self.gemm(&k.b, xh, c, pf.bl)?;
+                    for (j, x) in [pf.q, pf.k, pf.v].into_iter().enumerate() {
+                        self.dev.launch("ling_conv_silu", (d.div_ceil(256) as u32, 1, 1), 256, 0,
+                                        &[A::P(x), A::I(c as i32), A::I(d as i32), A::P(k.conv[j]), A::P(k.tails + (j * 3 * d * 4) as u64), A::P(x)])?;
+                    }
+                    self.dev.launch("ling_sigmoid", ((c * nh).div_ceil(256) as u32, 1, 1), 256, 0, &[A::P(pf.bl), A::I((c * nh) as i32), A::P(pf.beta)])?;
+                    // o written over f (each row's f is read before its o is written)
+                    self.dev.launch("ling_kda_step", (nh as u32, 1, 1), 256, 0,
+                                    &[A::P(pf.q), A::P(pf.k), A::P(pf.v), A::P(pf.f), A::P(pf.beta), A::P(k.a_log), A::P(k.dt_bias), A::I(c as i32),
+                                      A::I(nh as i32), A::P(k.state), A::P(pf.f)])?;
+                    self.dev.launch("ling_gated_norm", (nh as u32, c as u32, 1), 128, 0,
+                                    &[A::P(pf.f), A::P(pf.g), A::P(k.o_norm), A::I(g.head_dim as i32), A::F(g.eps), A::P(pf.q)])?;
+                    self.to_f16(pf.q, c * d, xh)?;
+                    self.gemm(&k.o, xh, c, pfy)?;
+                }
+                Attn::Mla(m) => {
+                    self.gemm(&m.q, xh, c, pf.mq)?;
+                    self.gemm(&m.kv_a, xh, c, pf.kv)?;
+                    self.gemm(&m.gate, xh, c, pf.gl)?;
+                    self.dev.launch("hy_kv_store_q8", (c as u32, 1, 1), 256, 0,
+                                    &[A::P(pf.kv), A::I(512), A::I(64), A::P(m.kv_norm), A::F(g.eps), A::P(pf.pos), A::F(g.rope_base),
+                                      A::P(m.cache), A::I(0), A::I(LAT_ROW as i32)])?;
+                    let s = self.s;
+                    let scale = 1.0 / (192f32).sqrt();
+                    for w0 in (0..c).step_by(W) {
+                        let t = (c - w0).min(W);
+                        self.dev.launch("ling_mla_qabs", (nh as u32, t as u32, 1), 512, 0,
+                                        &[A::P(pf.mq + (w0 * nh * 192 * 4) as u64), A::P(m.wk), A::I(nh as i32), A::P(pf.pos + (w0 * 4) as u64),
+                                          A::F(g.rope_base), A::P(s.qcat)])?;
+                        let n = p0 + w0 + t;
+                        let nchunk = n.div_ceil(256).clamp(1, self.ws_chunks);
+                        let kc = n.div_ceil(nchunk).div_ceil(32) * 32;
+                        let nchunk = n.div_ceil(kc);
+                        self.dev.launch("hy_attn", (nchunk as u32, nh.div_ceil(8) as u32, t as u32), 256, 0,
+                                        &[A::P(s.qcat), A::I(nh as i32), A::P(m.cache), A::I(0), A::P(0), A::I(0), A::P(s.lo),
+                                          A::P(pf.nk + (w0 * 4) as u64), A::F(scale), A::I(nchunk as i32), A::I(kc as i32), A::P(s.ws), A::I(LAT_ROW as i32)])?;
+                        self.dev.launch("hy_attn_combine", (nh as u32, t as u32, 1), 512, 0,
+                                        &[A::I(nh as i32), A::I(nchunk as i32), A::I(kc as i32), A::P(pf.nk + (w0 * 4) as u64), A::P(s.sinks),
+                                          A::P(s.ws), A::P(s.lat)])?;
+                        self.dev.launch("ling_mla_vout", (nh as u32, t as u32, 1), 128, 0,
+                                        &[A::P(s.lat), A::P(m.wv), A::P(pf.gl + (w0 * nh * 4) as u64), A::I(nh as i32),
+                                          A::P(pf.mo + (w0 * nh * 128 * 4) as u64)])?;
+                    }
+                    self.to_f16(pf.mo, c * nh * 128, xh)?;
+                    self.gemm(&m.dense, xh, c, pfy)?;
+                }
+            }
+            self.add(pfx, pfy, c * h)?;
+            self.rmsnorm(pfx, l.ffn_norm, h, pfxn, c)?;
+            self.to_f16(pfxn, c * h, xh)?;
+            match &l.ffn {
+                Ffn::Dense { g: wg, u: wu, d: wd } => {
+                    self.gemm(wg, xh, c, pf.fg)?;
+                    self.gemm(wu, xh, c, pf.fu)?;
+                    self.swiglu(pf.fg, pf.fu, c * ff, 0.0, pf.fg)?;
+                    self.to_f16(pf.fg, c * ff, xh)?;
+                    self.gemm(wd, xh, c, pfy)?;
+                }
+                Ffn::Moe(m) => self.prefill_moe(m, c, l.exp_lim, l.sh_lim)?,
+            }
+            self.add(pfx, pfy, c * h)?;
+        }
+        self.n_past += c;
+        // logits of the wanted rows, 8 at a time through the token path's head
+        let mut out = Vec::with_capacity(want * g.vocab);
+        let s = self.s;
+        for r0 in (c - want..c).step_by(W) {
+            let t = (c - r0).min(W);
+            self.rmsnorm(pfx + (r0 * h * 4) as u64, self.out_norm, h, s.xn, t)?;
+            self.prep(s.xn, h, t)?;
+            self.lin(&self.out, s.xn, s.logits, g.vocab, t)?;
+            out.extend(self.dev.dtoh::<f32>(s.logits, t * g.vocab)?);
+        }
+        self.dev.sync()?;
+        Ok(out)
+    }
+
+    /// The MoE layer over a prompt chunk: routing, picks sorted by expert, per-expert GEMMs (gate + up as one 2 ff-row
+    /// matrix, then down) reading each expert from its VRAM slot or in place from the host store, the weighted combine,
+    /// and the shared expert. Output in pf.y.
+    fn prefill_moe(&self, m: &Moe, c: usize, exp_lim: f32, sh_lim: f32) -> Result<()> {
+        let g = &self.g;
+        let pf = self.pf.as_ref().unwrap();
+        let (h, eff, nr) = (g.hidden, g.expert_ff, g.n_used);
+        let nq = c * nr;
+        self.dev.launch("hy_sgemm", ((g.n_exp as u32).div_ceil(64), (c as u32).div_ceil(64), 1), 256, 0,
+                        &[A::P(pf.xn), A::L(h as i64), A::P(m.router), A::L(h as i64), A::P(pf.rl), A::L(g.n_exp as i64), A::I(c as i32),
+                          A::I(g.n_exp as i32), A::I(h as i32), A::F(1.0)])?;
+        self.dev.launch("ling_route", (c as u32, 1, 1), 512, 0,
+                        &[A::P(pf.rl), A::P(m.bias), A::I(g.n_group as i32), A::I(g.topk_group as i32), A::I(nr as i32), A::F(g.route_scale),
+                          A::P(pf.rid), A::P(pf.rw)])?;
+        self.dev.memset(pf.cnt, 0, g.n_exp * 4)?;
+        self.dev.launch("ling_pick_count", ((nq as u32).div_ceil(256), 1, 1), 256, 0, &[A::P(pf.rid), A::I(nq as i32), A::P(pf.cnt)])?;
+        let cnt: Vec<i32> = self.dev.dtoh(pf.cnt, g.n_exp)?;
+        let slot_of: Vec<i32> = self.dev.dtoh(m.slot, g.n_exp)?;
+        let mut off = vec![0i32; g.n_exp];
+        let mut acc = 0;
+        let (mut gu_items, mut dn_items) = (vec![], vec![]);
+        for e in 0..g.n_exp {
+            off[e] = acc;
+            let base = if slot_of[e] >= 0 { m.vram + (slot_of[e] as usize * m.blob) as u64 } else { m.host + (e * m.blob) as u64 };
+            let mut r = 0;
+            while r < cnt[e] {
+                let rows = (cnt[e] - r).min(128);
+                gu_items.push(GgWork { w: base, row0: acc + r, rows });
+                dn_items.push(GgWork { w: base + m.down_off as u64, row0: acc + r, rows });
+                r += rows;
+            }
+            acc += cnt[e];
+        }
+        ensure!(gu_items.len() <= pf.max_items);
+        self.dev.htod(pf.off, &off)?;
+        self.dev.memset(pf.cur, 0, g.n_exp * 4)?;
+        self.dev.launch("ling_pick_scatter", ((nq as u32).div_ceil(256), 1, 1), 256, 0,
+                        &[A::P(pf.rid), A::I(nq as i32), A::I(nr as i32), A::P(pf.off), A::P(pf.cur), A::P(pf.slot), A::P(pf.tok)])?;
+        self.dev.htod(pf.work, as_bytes(&gu_items))?;
+        self.dev.htod(pf.work_dn, as_bytes(&dn_items))?;
+        self.dev.launch(&format!("lg_gemm_{}", suffix(m.tg)?), ((2 * eff).div_ceil(128) as u32, gu_items.len() as u32, 1), 256, 0,
+                        &[A::P(pf.work), A::P(pf.xh), A::P(pf.gu), A::I((2 * eff) as i32), A::I(h as i32), A::L(m.g_row as i64), A::P(pf.tok)])?;
+        self.dev.launch("ling_swiglu_gu_h", ((nq * eff).div_ceil(256) as u32, 1, 1), 256, 0,
+                        &[A::P(pf.gu), A::I(eff as i32), A::L((nq * eff) as i64), A::F(exp_lim), A::P(pf.hh)])?;
+        self.dev.launch(&format!("lg_gemm_{}", suffix(m.td)?), (h.div_ceil(128) as u32, dn_items.len() as u32, 1), 256, 0,
+                        &[A::P(pf.work_dn), A::P(pf.hh), A::P(pf.yd), A::I(h as i32), A::I(eff as i32), A::L(m.d_row as i64), A::P(0)])?;
+        self.dev.launch("ling_combine", (h.div_ceil(256) as u32, c as u32, 1), 256, 0,
+                        &[A::P(pf.yd), A::P(pf.slot), A::P(pf.rw), A::I(nr as i32), A::I(h as i32), A::P(pf.y), A::I(0)])?;
+        // the shared expert (xh still holds the normed input)
+        self.gemm(&m.sh_g, pf.xh, c, pf.fg)?;
+        self.gemm(&m.sh_u, pf.xh, c, pf.fu)?;
+        self.swiglu(pf.fg, pf.fu, c * eff, sh_lim, pf.fg)?;
+        self.to_f16(pf.fg, c * eff, pf.xh)?;
+        self.gemm(&m.sh_d, pf.xh, c, pf.fu)?;
+        self.add(pf.y, pf.fu, c * h)
     }
 }

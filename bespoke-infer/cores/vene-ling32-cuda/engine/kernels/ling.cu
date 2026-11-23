@@ -552,3 +552,164 @@ template <int T, int L> __device__ void lq_moe_dn_body(const int* __restrict__ h
     { lq_moe_dn_body<T, 8>(hq, hd, uq, un, addr, down_off, row_bytes, K, N, yd); }
 LQ_KERNELS(q4_k, GT_Q4_K)
 LQ_KERNELS(q6_k, GT_Q6_K)
+
+// ------------------------------------------------------------------------------------------------ prompt path GEMMs
+// gguf.cu's gg_moe_gemm3 structure (tile 128 rows x 128 outputs x 32 k, 256 threads, warps 2 x 4 with 64 x 32 warp
+// tiles, ldmatrix + mma.m16n8k16 f16 -> f32, x rows f16 staged by cp.async, the weight tile decoded one K step ahead by
+// threads 0-127, one 32-value unit each) with Ling's unit (Q4_K's min: value = s q - m) and an output-width guard (N
+// need not be a multiple of 128). Work items: (weights, row0, rows <= 128); x row r of an item is x[gidx[row0 + r]]
+// (gidx != 0) or x[row0 + r]; y f32 [row0 + r][N] (ldy = N).
+template <int T> __device__ void lg_gemm_body(const GgWork* __restrict__ work, const half* __restrict__ x, float* __restrict__ y,
+                                              int N, int K, long row_bytes, const int* __restrict__ gidx)
+{
+    constexpr int BM = 128, BN = 128, BK = 32, PAD = 8;
+    __shared__ __align__(16) half sA[2][BM][BK + PAD];
+    __shared__ __align__(16) half sB[2][BN][BK + PAD];
+    const GgWork wk = work[blockIdx.y];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int n0 = blockIdx.x * BN;
+    const int wm = (warp >> 2) * 64, wn = (warp & 3) * 32;
+    const int nrow = n0 + (tid & 127);
+    const bool dec = tid < 128;
+    const bool wlive = nrow < N;
+    const unsigned char* wrow = (const unsigned char*) wk.w + (size_t) (wlive ? nrow : 0) * row_bytes;
+    float c[4][4][4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) c[i][j][0] = c[i][j][1] = c[i][j][2] = c[i][j][3] = 0.f;
+    int w8[8];
+    float s0 = 0.f, s1 = 0.f, mm = 0.f;
+    auto load_x = [&](int b, int k0) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i)
+        {
+            const int ch = tid + i * 256, r = ch >> 2, cc = (ch & 3) * 8;
+            const bool p = r < wk.rows;
+            const int xr = p ? (gidx ? gidx[wk.row0 + r] : wk.row0 + r) : 0;
+            cp_async16(&sA[b][r][cc], x + (size_t) xr * K + k0 + cc, p);
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+    };
+    auto unit = [&](int sb) {
+        if (dec && wlive) lq_unit<T>(wrow, sb, w8, s0, s1, mm);
+        else
+        {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) w8[i] = 0;
+            s0 = s1 = mm = 0.f;
+        }
+    };
+    auto store_w = [&](int b) {
+        if (!dec) return;
+        half2* dst = (half2*) &sB[b][tid][0];
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+        {
+            const float s = i < 4 ? s0 : s1;
+            dst[2 * i] = __floats2half2_rn(s * (float) (signed char) (w8[i]) - mm, s * (float) (signed char) (w8[i] >> 8) - mm);
+            dst[2 * i + 1] = __floats2half2_rn(s * (float) (signed char) (w8[i] >> 16) - mm, s * (float) (signed char) (w8[i] >> 24) - mm);
+        }
+    };
+    load_x(0, 0);
+    unit(0);
+    store_w(0);
+    int b = 0;
+    for (int k0 = 0; k0 < K; k0 += BK)
+    {
+        const bool more = k0 + BK < K;
+        if (more)
+        {
+            load_x(b ^ 1, k0 + BK);
+            unit((k0 + BK) >> 5);
+            asm volatile("cp.async.wait_group 1;\n" ::);
+        }
+        else asm volatile("cp.async.wait_group 0;\n" ::);
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < BK; kk += 16)
+        {
+            uint32_t a[4][4], bb[2][4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+                ldm_x4(a[i][0], a[i][1], a[i][2], a[i][3], &sA[b][wm + i * 16 + (lane & 15)][kk + (lane >> 4) * 8]);
+#pragma unroll
+            for (int j = 0; j < 2; ++j)
+                ldm_x4(bb[j][0], bb[j][1], bb[j][2], bb[j][3], &sB[b][wn + j * 16 + (lane & 7) + ((lane >> 4) << 3)][kk + ((lane >> 3) & 1) * 8]);
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    gg_mma16816(c[i][j], a[i][0], a[i][1], a[i][2], a[i][3], bb[j >> 1][(j & 1) * 2], bb[j >> 1][(j & 1) * 2 + 1]);
+        }
+        if (more) store_w(b ^ 1);
+        __syncthreads();
+        b ^= 1;
+    }
+    const int gid = lane >> 2, q = lane & 3;
+    float* yw = y + (size_t) wk.row0 * N;
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+        {
+            const int r = wm + i * 16 + gid, cn = n0 + wn + j * 8 + 2 * q;
+            if (cn >= N) continue;   // N even: cn + 1 < N too
+            if (r < wk.rows) { yw[(size_t) r * N + cn] = c[i][j][0]; yw[(size_t) r * N + cn + 1] = c[i][j][1]; }
+            if (r + 8 < wk.rows) { yw[(size_t) (r + 8) * N + cn] = c[i][j][2]; yw[(size_t) (r + 8) * N + cn + 1] = c[i][j][3]; }
+        }
+}
+#define LG_GEMM(NAME, T)                                                                                                           \
+    extern "C" __global__ void __launch_bounds__(256) lg_gemm_##NAME(const GgWork* work, const half* x, float* y, int N, int K,  \
+                                                                     long row_bytes, const int* gidx)                             \
+    { lg_gemm_body<T>(work, x, y, N, K, row_bytes, gidx); }
+LG_GEMM(q4_k, GT_Q4_K)
+LG_GEMM(q6_k, GT_Q6_K)
+
+// f32 [n] -> f16 [n]
+extern "C" __global__ void ling_to_f16(const float* __restrict__ x, long n, half* __restrict__ y)
+{
+    const long i = (long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = __float2half_rn(x[i]);
+}
+
+// ------------------------------------------------------------------------------------------------ prompt path MoE
+// counting sort of the picks (C tokens x nr) by expert: cnt[e] (zeroed by the caller) += 1; then the scatter after the
+// host's exclusive scan: slot[q] = off[e] + atomicAdd(cur[e], 1), tok[slot] = q / nr (gidx for the gate / up GEMM).
+extern "C" __global__ void ling_pick_count(const int* __restrict__ ids, int nq, int* __restrict__ cnt)
+{
+    const int q = blockIdx.x * blockDim.x + threadIdx.x;
+    if (q < nq) atomicAdd(&cnt[ids[q]], 1);
+}
+extern "C" __global__ void ling_pick_scatter(const int* __restrict__ ids, int nq, int nr, const int* __restrict__ off,
+                                             int* __restrict__ cur, int* __restrict__ slot, int* __restrict__ tok)
+{
+    const int q = blockIdx.x * blockDim.x + threadIdx.x;
+    if (q >= nq) return;
+    const int e = ids[q];
+    const int s = off[e] + atomicAdd(&cur[e], 1);
+    slot[q] = s;
+    tok[s] = q / nr;
+}
+// gu [rows][2 ff] (gate then up) -> h f16 [rows][ff] = swiglu with Ling's clamp
+extern "C" __global__ void ling_swiglu_gu_h(const float* __restrict__ gu, int ff, long total, float lim, half* __restrict__ h)
+{
+    const long i = (long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const long r = i / ff, c = i % ff;
+    h[i] = __float2half_rn(ling_swiglu_v(gu[r * 2 * ff + c], gu[r * 2 * ff + ff + c], lim));
+}
+// y[t][i] (+)= sum_k w[t][k] yd[slot[t nr + k]][i] (accumulate: y += ...)
+extern "C" __global__ void ling_combine(const float* __restrict__ yd, const int* __restrict__ slot, const float* __restrict__ w, int nr,
+                                        int n, float* __restrict__ y, int accumulate)
+{
+    const int t = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float s = 0.f;
+    for (int k = 0; k < nr; ++k)
+    {
+        const int q = t * nr + k;
+        s = fmaf(w[q], yd[(size_t) slot[q] * n + i], s);
+    }
+    y[(size_t) t * n + i] = accumulate ? y[(size_t) t * n + i] + s : s;
+}
