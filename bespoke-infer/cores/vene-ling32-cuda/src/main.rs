@@ -107,7 +107,10 @@ fn main() -> Result<()> {
                 let t0 = std::time::Instant::now();
                 let lg = model.forward(&ids, 1)?;
                 let dt = t0.elapsed().as_secs_f64();
-                eprintln!("rep {r}: {} tokens in {:.2} s = {:.0} tok/s (top-1 {})", ids.len(), dt, ids.len() as f64 / dt, argmax(&lg));
+                let mut ix: Vec<usize> = (0..lg.len()).collect();
+                ix.sort_by(|&a, &b| lg[b].partial_cmp(&lg[a]).unwrap());
+                eprintln!("rep {r}: {} tokens in {:.2} s = {:.0} tok/s (top-1 {} {:.3}, top-2 {} {:.3})", ids.len(), dt, ids.len() as f64 / dt,
+                          ix[0], lg[ix[0]], ix[1], lg[ix[1]]);
             }
         }
         Cmd::Gen { m, prompt, n, raw, think } => {
