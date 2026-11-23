@@ -1,10 +1,10 @@
 # Inkling 2 Mini bundle (cores/aux-inkling2-vulkan, SPEC v2): bespoke-shell on aux1 (2x RX 580) with the
 # aux-inkling2-vulkan core and unsloth's UD-IQ3_XXS GGUF (Mainline_Support layout). Up to 8 concurrent sequences.
-# The core also serves the OpenAI API directly (deploy/aux-inkling2.service runs it on :8080 without the shell).
+# Web UI and API on :8080 (deploy/aux-inkling2.service runs the shell; the shell starts the core on 127.0.0.1:8097).
 
 [shell]
 host = "0.0.0.0"
-port = 8095
+port = 8080
 log_dir = "/home/vene/inkling/shell-logs"
 default_effort = "high"
 

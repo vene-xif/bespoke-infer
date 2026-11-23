@@ -13,7 +13,8 @@ sequences. Requirements: `engine/SPEC.md` (v2). Every attempt and measurement: `
   (kernel tests + bench), `shaders/` (GLSL), `tools/` (reference logits, compare script, table generator).
 - `src/main.rs` (binary `aux-inkling2-vulkan`): `serve`, `forward`, `selftest`, `bench-mmv`, `bench-depth`,
   `multi-check` (G3), `state-check` (G4); `src/serve.rs`: the multi-sequence worker on sdk/serve jobs.
-- `deploy/`: systemd unit (`:8080`, k6v6 KV, 8 slots) and `install.sh`. Bundle config: `configs/shell-aux-inkling2.toml`.
+- `deploy/`: systemd unit (bespoke-shell: web UI + API on `:8080`; it starts the core on `127.0.0.1:8097` with k6v6 KV,
+  8 slots) and `install.sh`. Bundle config: `configs/shell-aux-inkling2.toml` (copied to `~/inkling/` on aux).
 
 ## Files on aux1
 
