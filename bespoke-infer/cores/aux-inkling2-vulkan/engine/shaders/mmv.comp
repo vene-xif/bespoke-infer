@@ -28,6 +28,7 @@ layout(push_constant, scalar) uniform P {
     uint acc;        // 1: y += result
     float alpha;
     uint nmul;       // 0: count = n; else count = tick rows * nmul (topk for expert pairs)
+    uint64_t tabs;   // codebooks (dq.glsl)
 } p;
 
 void main() {
@@ -47,7 +48,7 @@ void main() {
         float acc = 0.0;
         for (uint u = t; u < units; u += 64u) {
             float w[8];
-            dq8(FMT, wr, u, w);
+            dq8(FMT, p.tabs, wr, u, w);
             V4 xv = V4(xr + uint64_t(u) * 32u);
             vec4 a = xv.v[0], b = xv.v[1];
             acc += w[0] * a.x + w[1] * a.y + w[2] * a.z + w[3] * a.w + w[4] * b.x + w[5] * b.y + w[6] * b.z + w[7] * b.w;
@@ -70,7 +71,7 @@ void main() {
     for (uint b = 0u; b < NB; ++b) acc[b] = 0.0;
     for (uint u = t; u < units; u += 64u) {
         float w[8];
-        dq8(FMT, wr, u, w);
+        dq8(FMT, p.tabs, wr, u, w);
         for (uint b = 0u; b < NB; ++b) {
             if (b < nb) {
                 V4 xv = V4(p.x + (uint64_t(p.b0 + b) * p.ldx + uint64_t(u) * 8u) * 4u);

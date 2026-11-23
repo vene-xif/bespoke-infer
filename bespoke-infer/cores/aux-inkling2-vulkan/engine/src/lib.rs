@@ -5,6 +5,7 @@ pub mod engine;
 pub mod gpu;
 pub mod model;
 pub mod selftest;
+pub mod tables;
 
 pub mod spirv {
     include!(concat!(env!("OUT_DIR"), "/spirv.rs"));

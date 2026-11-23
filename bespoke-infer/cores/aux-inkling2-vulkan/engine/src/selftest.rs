@@ -33,6 +33,9 @@ pub fn run(model: &Model, device: &str, filter: &str) -> Result<()> {
         ("blk.20.ffn_down_exps.weight", 0),
     ];
     let mut arena = Arena::new(Place::Device, 512 << 20);
+    let tw = crate::tables::words();
+    let tabs = arena.alloc(&g, tw.len() * 4)?;
+    tabs.write(0, &tw);
     let mut seed = 7u64;
     let mut fails = 0;
     for &(name, rows_limit) in cases {
@@ -74,13 +77,13 @@ pub fn run(model: &Model, device: &str, filter: &str) -> Result<()> {
             let p = g.pipe("mmv", &[fmt, 1, 1])?;
             let push = Push::new()
                 .p(w.addr).p(xs.addr).p(ys.addr).p(tick.addr).p(idb.addr).p(scale.addr)
-                .u(rb as u32).u(k as u32).u(out_rows as u32).u(nb as u32).u(k as u32).u(ldy as u32).u(1).u(eb as u32).u(0).u(0).f(1.0).u(0);
+                .u(rb as u32).u(k as u32).u(out_rows as u32).u(nb as u32).u(k as u32).u(ldy as u32).u(1).u(eb as u32).u(0).u(0).f(1.0).u(0).p(tabs.addr);
             rec.dispatch(&g, &p, &push, (out_rows as u32, 1, nb as u32));
         } else {
             let p = g.pipe("mmv", &[fmt, 4, 0])?;
             let push = Push::new()
                 .p(w.addr).p(xs.addr).p(ys.addr).p(tick.addr).p(idb.addr).p(scale.addr)
-                .u(rb as u32).u(k as u32).u(rows as u32).u(nb as u32).u(k as u32).u(ldy as u32).u(1).u(0).u(0).u(0).f(1.0).u(0);
+                .u(rb as u32).u(k as u32).u(rows as u32).u(nb as u32).u(k as u32).u(ldy as u32).u(1).u(0).u(0).u(0).f(1.0).u(0).p(tabs.addr);
             rec.dispatch(&g, &p, &push, (rows.min(32768) as u32, rows.div_ceil(32768) as u32, 1));
         }
         rec.end(&g)?;

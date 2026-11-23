@@ -36,7 +36,7 @@ glsl.append("const float KVALUES_IQ4NL[16] = float[](" + ",".join(f"{x}.0" for x
 ty, kf = table("kvalues_fp4")
 glsl.append("const float KVALUES_MXFP4[16] = float[](" + ",".join(f"{x}.0" for x in kf) + ");")
 glsl.append("#endif")
-(here.parent / "shaders" / "tables.glsl").write_text("\n".join(glsl) + "\n")
+# (the GLSL include is no longer used: codebooks are uploaded as a buffer, see engine/src/tables.rs)
 
 rs = []
 for name, rname, n in [("iq2xxs_grid", "IQ2XXS_GRID", 256), ("iq2xs_grid", "IQ2XS_GRID", 512)]:

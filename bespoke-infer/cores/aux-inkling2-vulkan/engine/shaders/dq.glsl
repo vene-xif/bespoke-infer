@@ -4,7 +4,6 @@
 #ifndef DQ_GLSL
 #define DQ_GLSL
 #include "common.glsl"
-#include "tables.glsl"
 
 #define FMT_F32 0u
 #define FMT_BF16 1u
@@ -19,6 +18,19 @@
 #define FMT_IQ4_NL 10u
 #define FMT_NVFP4 11u
 #define FMT_F16 12u
+
+// Codebooks live in a device buffer (u32 words; a dynamically indexed const array would be copied to per-thread
+// scratch by the compiler): iq2xxs grid (u64 as 2 words) at 0, iq2xs at 512, iq2s at 1536, iq3xxs at 3584,
+// ksigns at 3840, iq4nl values (f32 bits) at 3968, fp4 values (f32 bits) at 3984.
+#define T_IQ2XXS 0u
+#define T_IQ2XS 512u
+#define T_IQ2S 1536u
+#define T_IQ3XXS 3584u
+#define T_KSIGNS 3840u
+#define T_IQ4NL 3968u
+#define T_FP4 3984u
+uint tw(uint64_t tabs, uint i) { return U32(tabs).v[i]; }
+float tf(uint64_t tabs, uint i) { return uintBitsToFloat(U32(tabs).v[i]); }
 
 uint b8(uint64_t a) { return uint(U8(a).v[0]); }
 uint b16(uint64_t a) { return uint(U16(a).v[0]); }
@@ -51,7 +63,7 @@ void grid_signed(uint lo, uint hi, uint signs, float db, out float w[8]) {
     }
 }
 
-void dq8(const uint fmt, uint64_t row, uint u, out float w[8]) {
+void dq8(const uint fmt, uint64_t tabs, uint64_t row, uint u, out float w[8]) {
     if (fmt == FMT_F32) {
         V4 p = V4(row + uint64_t(u) * 32u);
         vec4 a = p.v[0], b = p.v[1];
@@ -73,14 +85,14 @@ void dq8(const uint fmt, uint64_t row, uint u, out float w[8]) {
         uint part = u & 3u;
         uint64_t q = blk + 2u + (part & 1u) * 8u;
         uint sh = part >= 2u ? 4u : 0u;
-        for (uint j = 0u; j < 8u; ++j) w[j] = d * KVALUES_IQ4NL[(b8(q + j) >> sh) & 15u];
+        for (uint j = 0u; j < 8u; ++j) w[j] = d * tf(tabs, T_IQ4NL + ((b8(q + j) >> sh) & 15u));
     } else if (fmt == FMT_NVFP4) {
         uint64_t blk = row + uint64_t(u >> 3) * 36u;
         uint s = (u & 7u) >> 1;
         float d = ue4m3(b8(blk + s));
         uint sh = (u & 1u) * 4u;
         uint64_t q = blk + 4u + s * 8u;
-        for (uint j = 0u; j < 8u; ++j) w[j] = KVALUES_MXFP4[(b8(q + j) >> sh) & 15u] * d;
+        for (uint j = 0u; j < 8u; ++j) w[j] = tf(tabs, T_FP4 + ((b8(q + j) >> sh) & 15u)) * d;
     } else if (fmt == FMT_Q4_K) {
         uint64_t blk = row + uint64_t(u >> 5) * 144u;
         uint v0 = (u & 31u) * 8u;
@@ -128,8 +140,8 @@ void dq8(const uint fmt, uint64_t row, uint u, out float w[8]) {
         uint aux1 = b32h(a + 4u);
         float db = d * (0.5 + float(aux1 >> 28)) * 0.25;
         uint gi = b8(a + l);
-        uint signs = KSIGNS_IQ2XS[(aux1 >> (7u * l)) & 127u];
-        grid_signed(IQ2XXS_GRID[2u * gi], IQ2XXS_GRID[2u * gi + 1u], signs, db, w);
+        uint signs = tw(tabs, T_KSIGNS + ((aux1 >> (7u * l)) & 127u));
+        grid_signed(tw(tabs, T_IQ2XXS + 2u * gi), tw(tabs, T_IQ2XXS + 2u * gi + 1u), signs, db, w);
     } else if (fmt == FMT_IQ2_XS) {
         uint64_t blk = row + uint64_t(u >> 5) * 74u;
         uint ib32 = (u & 31u) >> 2, l = u & 3u;
@@ -138,7 +150,7 @@ void dq8(const uint fmt, uint64_t row, uint u, out float w[8]) {
         float db = d * (0.5 + float((sc >> (4u * (l >> 1))) & 15u)) * 0.25;
         uint q = b16(blk + 2u + 2u * (4u * ib32 + l));
         uint gi = q & 511u;
-        grid_signed(IQ2XS_GRID[2u * gi], IQ2XS_GRID[2u * gi + 1u], KSIGNS_IQ2XS[q >> 9], db, w);
+        grid_signed(tw(tabs, T_IQ2XS + 2u * gi), tw(tabs, T_IQ2XS + 2u * gi + 1u), tw(tabs, T_KSIGNS + (q >> 9)), db, w);
     } else if (fmt == FMT_IQ2_S) {
         uint64_t blk = row + uint64_t(u >> 5) * 82u;
         uint ib32 = (u & 31u) >> 2, l = u & 3u;
@@ -147,16 +159,16 @@ void dq8(const uint fmt, uint64_t row, uint u, out float w[8]) {
         float db = d * (0.5 + float((sc >> (4u * (l >> 1))) & 15u)) * 0.25;
         uint gi = b8(blk + 2u + 4u * ib32 + l) | ((b8(blk + 66u + ib32) << (8u - 2u * l)) & 0x300u);
         uint signs = b8(blk + 34u + 4u * ib32 + l);
-        grid_signed(IQ2S_GRID[2u * gi], IQ2S_GRID[2u * gi + 1u], signs, db, w);
+        grid_signed(tw(tabs, T_IQ2S + 2u * gi), tw(tabs, T_IQ2S + 2u * gi + 1u), signs, db, w);
     } else if (fmt == FMT_IQ3_XXS) {
         uint64_t blk = row + uint64_t(u >> 5) * 98u;
         uint ib32 = (u & 31u) >> 2, l = u & 3u;
         float d = f16_at(blk);
         uint aux = b32h(blk + 66u + 4u * ib32);
         float db = d * (0.5 + float(aux >> 28)) * 0.5;
-        uint signs = KSIGNS_IQ2XS[(aux >> (7u * l)) & 127u];
-        uint g1 = IQ3XXS_GRID[b8(blk + 2u + 8u * ib32 + 2u * l)];
-        uint g2 = IQ3XXS_GRID[b8(blk + 2u + 8u * ib32 + 2u * l + 1u)];
+        uint signs = tw(tabs, T_KSIGNS + ((aux >> (7u * l)) & 127u));
+        uint g1 = tw(tabs, T_IQ3XXS + b8(blk + 2u + 8u * ib32 + 2u * l));
+        uint g2 = tw(tabs, T_IQ3XXS + b8(blk + 2u + 8u * ib32 + 2u * l + 1u));
         grid_signed(g1, g2, signs, db, w);
     }
 }

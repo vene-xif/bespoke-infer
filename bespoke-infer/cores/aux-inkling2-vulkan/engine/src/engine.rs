@@ -109,6 +109,8 @@ pub struct Bufs {
     pub logits: Slice,
     /// 1.0 x 4096: the per-expert scale of layers that have none (kernels never see a null pointer)
     pub ones: Slice,
+    /// dequantization codebooks (shaders/dq.glsl)
+    pub tabs: Slice,
 }
 
 pub struct Card {
@@ -156,6 +158,7 @@ fn alloc_f32(a: &mut Arena, g: &Gpu, n: usize) -> Result<Slice> {
 impl Card {
     fn new(inst: &Arc<Instance>, pci: &str, idx: usize, model: &Model, xmem: &HostMem, nres: usize, pool_pages: Option<usize>) -> Result<Card> {
         let g = Gpu::open(inst, pci, idx)?;
+        let base_used = g.vram_sysfs().map_or(0, |(u, _)| u as usize);
         let hp = &model.hp;
         let layers: Vec<usize> = if idx == 0 { (0..12).collect() } else { (12..24).collect() };
         let globals: Vec<&str> = if idx == 0 {
@@ -185,9 +188,10 @@ impl Card {
         ensure!(nf == 4 && ns == 20 && nc == 24, "card {idx}: unexpected slot split {nf}/{ns}/{nc}");
 
         let debug = std::env::var("AUX_DEBUG").is_ok_and(|v| v == "1");
-        let mut scratch = Arena::new(if debug { Place::Device } else { Place::DeviceOnly }, 256 << 20);
-        let mut bar = Arena::new(Place::Device, 64 << 20);
-        let mut rb = Arena::new(Place::Readback, 64 << 20);
+        // chunk size 0: every buffer is its own exact-size allocation (no wasted chunk tails)
+        let mut scratch = Arena::new(if debug { Place::Device } else { Place::DeviceOnly }, 0);
+        let mut bar = Arena::new(Place::Device, 0);
+        let mut rb = Arena::new(Place::Readback, 0);
         let n = NMAX;
         let np = NMAX * hp.top_k;
         let s = &mut scratch;
@@ -232,6 +236,12 @@ impl Card {
             hn: alloc_f32(s, &g, n * D)?,
             hg: alloc_f32(s, &g, NOUT * D)?,
             logits: if idx == 0 { rb.alloc(&g, NOUT * hp.vocab * 4)? } else { rb.alloc(&g, 256)? },
+            tabs: {
+                let t = crate::tables::words();
+                let o = bar.alloc(&g, t.len() * 4)?;
+                o.write(0, &t);
+                o
+            },
             ones: {
                 let o = bar.alloc(&g, 4 * 4096)?;
                 o.write(0, &[1.0f32; 4096]);
@@ -264,16 +274,22 @@ impl Card {
         let conv = s.alloc(&g, 24 * nres * 3 * CONV_C * 4)?;
         let pt = bar.alloc(&g, nres * MAXPAGES * 4)?;
         pt.write(0, &vec![0u32; nres * MAXPAGES]);
-        // the pool takes what is left (minus a reserve), in one allocation
-        let used = w.arena.allocated + scratch.allocated + bar.allocated;
+        // the pool takes what is left: VRAM minus what the driver used before us, minus our own allocations, minus a
+        // reserve. Counted from our allocations, not sysfs: amdgpu places buffers lazily, so sysfs undercounts
+        // untouched scratch, and an overcommit makes it evict buffers to system RAM (B sits behind an x4 link).
+        let reserve = 512usize << 20;
+        let ours = w.arena.allocated + scratch.allocated + bar.allocated;
+        eprintln!("{}: weights {} MiB, scratch {} MiB, bar {} MiB", g.name, w.arena.allocated >> 20, scratch.allocated >> 20, bar.allocated >> 20);
         let total = g.vram_total() as usize;
-        let reserve = 160 << 20;
-        let fit = total.saturating_sub(used + reserve) / PAGE_BYTES;
+        let fit = total.saturating_sub(base_used + ours + reserve) / PAGE_BYTES;
         let npages = pool_pages.unwrap_or(fit).min(fit).min(0xFFFF_0000 / PAGE_BYTES);
-        ensure!(npages >= 4, "card {idx}: no VRAM left for the KV pool ({} MiB used of {} MiB)", used >> 20, total >> 20);
+        ensure!(npages >= 4, "card {idx}: no VRAM left for the KV pool ({} MiB ours of {} MiB)", ours >> 20, total >> 20);
         let mut pa = Arena::new(Place::DeviceOnly, 0);
         let pool = pa.alloc(&g, npages * PAGE_BYTES)?;
         std::mem::forget(pa);
+        if let Some((u, t)) = g.vram_sysfs() {
+            eprintln!("{}: {} KV pages ({} MiB), VRAM {} / {} MiB", g.name, npages, npages * PAGE_BYTES >> 20, u >> 20, t >> 20);
+        }
         let mut recs = vec![];
         let mut fences = vec![];
         for _ in 0..NMB {
@@ -327,7 +343,8 @@ impl K<'_> {
                 .u(b0 as u32)
                 .u(acc as u32)
                 .f(1.0)
-                .u(0);
+                .u(0)
+                .p(self.c.bufs.tabs.addr);
             rec.dispatch(self.g(), &p, &push, groups);
             b0 += 16;
         }
@@ -358,7 +375,8 @@ impl K<'_> {
             .u(0)
             .u(0)
             .f(1.0)
-            .u(self.hp.top_k as u32);
+            .u(self.hp.top_k as u32)
+            .p(self.c.bufs.tabs.addr);
         rec.dispatch(self.g(), &p, &push, (m.min(32768) as u32, m.div_ceil(32768) as u32, pairs));
         Ok(())
     }
@@ -776,6 +794,12 @@ impl Engine {
                 if std::env::var("AUX_TRACE").is_ok() {
                     eprintln!("card {card} {} {name}", lab.lock().unwrap());
                 }
+                if let Ok(path) = std::env::var("AUX_TRACE_FILE") {
+                    use std::io::Write;
+                    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+                    writeln!(f, "card {card} {} {name}", lab.lock().unwrap())?;
+                    f.sync_data()?;
+                }
                 Ok(())
             }));
         }
@@ -867,7 +891,8 @@ impl Engine {
                             .u(b0 as u32)
                             .u(0)
                             .f(1.0)
-                            .u(0);
+                            .u(0)
+                            .p(b.tabs.addr);
                         rec.dispatch(g, &p, &push, ((m_rows.min(32768)) as u32, m_rows.div_ceil(32768) as u32, 1));
                         b0 += 16;
                     }

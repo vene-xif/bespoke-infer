@@ -2,7 +2,7 @@
 //! tensors of the physical layers it owns (card A: 0-11 + head, card B: 12-23) in their GGUF block layout, the
 //! token embeddings stay in host memory.
 
-use crate::gpu::{Arena, Gpu, Place};
+use crate::gpu::{Arena, Gpu, Place, Plan};
 use anyhow::{bail, ensure, Context, Result};
 use bespoke_sdk_weights::gguf::{GgmlType, Gguf};
 use std::collections::HashMap;
@@ -178,38 +178,42 @@ impl Model {
         Ok(Model { hp, gguf })
     }
 
-    fn upload(&self, g: &Gpu, arena: &mut Arena, name: &str) -> Result<Tensor> {
-        let info = self.gguf.info(name)?.clone();
-        let fmt = fmt_of(info.ty)?;
-        let data = self.gguf.bytes(name)?;
-        let s = arena.alloc(g, data.len())?;
-        s.write(0, data);
-        let row_bytes = info.row_bytes();
-        let expert_bytes = if info.dims.len() == 3 { row_bytes * info.dims[1] } else { 0 };
-        Ok(Tensor { addr: s.addr, ty: info.ty, fmt, dims: info.dims.clone(), row_bytes, expert_bytes })
-    }
-
-    /// Upload physical layers `layers` (and `globals` by full name) to card `g`.
+    /// Upload physical layers `layers` (and `globals` by full name) to card `g`, packed without waste.
     pub fn upload_card(&self, g: &Gpu, layers: &[usize], globals: &[&str]) -> Result<CardWeights> {
-        let mut arena = Arena::new(Place::Device, 1 << 30);
-        let mut out = CardWeights { arena: Arena::new(Place::Device, 0), layers: HashMap::new(), globals: HashMap::new(), bytes: 0 };
-        let mut names: Vec<&String> = self.gguf.tensors.keys().collect();
-        names.sort();
+        let mut names: Vec<(Option<usize>, String)> = vec![];
+        let mut all: Vec<&String> = self.gguf.tensors.keys().collect();
+        all.sort();
         for &il in layers {
             let pre = format!("blk.{il}.");
-            let mut layer = Layer::default();
-            for n in names.iter().filter(|n| n.starts_with(&pre)) {
-                let t = self.upload(g, &mut arena, n)?;
-                out.bytes += self.gguf.info(n)?.nbytes;
-                layer.t.insert(n[pre.len()..].to_string(), t);
-            }
-            ensure!(!layer.t.is_empty(), "no tensors for layer {il}");
-            out.layers.insert(il, layer);
+            let before = names.len();
+            names.extend(all.iter().filter(|n| n.starts_with(&pre)).map(|n| (Some(il), n.to_string())));
+            ensure!(names.len() > before, "no tensors for layer {il}");
         }
-        for n in globals {
-            let t = self.upload(g, &mut arena, n)?;
-            out.bytes += self.gguf.info(n)?.nbytes;
-            out.globals.insert(n.to_string(), t);
+        names.extend(globals.iter().map(|n| (None, n.to_string())));
+        let mut plan = Plan::new();
+        for (_, n) in &names {
+            plan.add(self.gguf.info(n)?.nbytes);
+        }
+        let mut arena = Arena::new(Place::Device, 0);
+        let slices = plan.commit(g, &mut arena)?;
+        let mut out = CardWeights { arena: Arena::new(Place::Device, 0), layers: HashMap::new(), globals: HashMap::new(), bytes: 0 };
+        for ((il, n), s) in names.iter().zip(slices) {
+            let info = self.gguf.info(n)?.clone();
+            let data = self.gguf.bytes(n)?;
+            s.write(0, data);
+            out.bytes += data.len();
+            let row_bytes = info.row_bytes();
+            let expert_bytes = if info.dims.len() == 3 { row_bytes * info.dims[1] } else { 0 };
+            let t = Tensor { addr: s.addr, ty: info.ty, fmt: fmt_of(info.ty)?, dims: info.dims.clone(), row_bytes, expert_bytes };
+            match il {
+                Some(il) => {
+                    let pre = format!("blk.{il}.");
+                    out.layers.entry(*il).or_default().t.insert(n[pre.len()..].to_string(), t);
+                }
+                None => {
+                    out.globals.insert(n.clone(), t);
+                }
+            }
         }
         out.arena = arena;
         Ok(out)

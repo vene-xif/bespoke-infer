@@ -321,6 +321,13 @@ impl Gpu {
             .unwrap_or(0)
     }
 
+    /// (used, total) VRAM bytes as the kernel driver reports them (amdgpu sysfs), all processes included.
+    pub fn vram_sysfs(&self) -> Option<(u64, u64)> {
+        let dir = format!("/sys/bus/pci/devices/0000:{}", self.pci);
+        let rd = |f: &str| std::fs::read_to_string(format!("{dir}/{f}")).ok()?.trim().parse::<u64>().ok();
+        Some((rd("mem_info_vram_used")?, rd("mem_info_vram_total")?))
+    }
+
     pub fn fence(&self) -> Result<vk::Fence> {
         Ok(unsafe { self.device.create_fence(&vk::FenceCreateInfo::default(), None)? })
     }
@@ -331,7 +338,7 @@ impl Arena {
         Arena { place, chunk_bytes, chunks: vec![], allocated: 0 }
     }
 
-    fn new_chunk(&mut self, g: &Gpu, bytes: usize) -> Result<()> {
+    pub fn new_chunk(&mut self, g: &Gpu, bytes: usize) -> Result<()> {
         let d = &g.device;
         let buf = unsafe { d.create_buffer(&vk::BufferCreateInfo::default().size(bytes as u64).usage(Gpu::buffer_usage()), None)? };
         let req = unsafe { d.get_buffer_memory_requirements(buf) };
@@ -381,6 +388,45 @@ impl Arena {
             }
         }
         self.allocated = 0;
+    }
+}
+
+/// Exact-size allocation: collect sizes, then allocate chunks (each at most 3.75 GiB) holding them back to back,
+/// so no chunk tail is wasted.
+#[derive(Default)]
+pub struct Plan {
+    sizes: Vec<usize>,
+}
+
+impl Plan {
+    pub fn new() -> Plan {
+        Plan::default()
+    }
+    pub fn add(&mut self, bytes: usize) -> usize {
+        self.sizes.push(bytes.max(16).next_multiple_of(ALIGN));
+        self.sizes.len() - 1
+    }
+    pub fn total(&self) -> usize {
+        self.sizes.iter().sum()
+    }
+    pub fn commit(&self, g: &Gpu, arena: &mut Arena) -> Result<Vec<Slice>> {
+        const MAX: usize = 0xF000_0000;
+        let mut out = Vec::with_capacity(self.sizes.len());
+        let mut i = 0;
+        while i < self.sizes.len() {
+            let mut j = i;
+            let mut sum = 0;
+            while j < self.sizes.len() && (sum + self.sizes[j] <= MAX || j == i) {
+                sum += self.sizes[j];
+                j += 1;
+            }
+            arena.new_chunk(g, sum)?;
+            for k in i..j {
+                out.push(arena.alloc(g, self.sizes[k])?);
+            }
+            i = j;
+        }
+        Ok(out)
     }
 }
 
