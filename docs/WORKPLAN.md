@@ -7,7 +7,12 @@ Updated 2026-11-20 (Hy4 track added; Flash Next sections unchanged since 2026-11
 How to use this file: plan here before starting a step, keep "Next up" ordered, move an item to "Done" (one line, with
 its LOG entry) when it is finished, and write a WORKLOG entry after every step.
 
-> **Active track (owner, 2026-11-20): the Hy4-Flash core** — a new VENE core `vene-hy4-cuda` for Tencent's Hy4-Flash
+> **Active track (owner, 2026-11-23, first priority): the Ling-3.2-air core** — new VENE core `vene-ling32-cuda` for
+> inclusionAI's Ling-3.2-air (FP8 checkpoint, our own Q4_K_M quant), targets ≥ 80 tok/s sampled decode and ≥ 2,000
+> tok/s prefill at 256k. Plan and pinned decisions: [plans/ling32-core.md](plans/ling32-core.md) (P0 FP8 reference →
+> P1 quantize → P2 correct core → P3 speed → P4 MTP → P5 vision). Hy4 waits.
+
+> **Paused track (owner, 2026-11-20): the Hy4-Flash core** — a new VENE core `vene-hy4-cuda` for Tencent's Hy4-Flash
 > (Maya-M GGUF), targets ≥ 50 tok/s decode and ≥ 1,500 tok/s prefill at 8k-256k. Full plan:
 > [plans/hy4-core.md](plans/hy4-core.md) (P0 measurements → P1 correct core, KL vs Maya, no MTP → P2 parity with
 > Maya → P3 big wins → P4 DFly2 drafter → P5 Flash Next features). The Flash Next items below (checkpoint

@@ -1,7 +1,6 @@
 # Ling-3.2-air core on VENE (`vene-ling32-cuda`): plan
 
-Owner: 2026-11-23. Draft: facts are checked; the design decisions in §4 are **open** until the owner pins them (one
-question at a time, answers recorded in §4 with the date).
+Owner: 2026-11-23. Facts checked; all design decisions in §4 pinned by the owner on 2026-11-23.
 
 Sources: inclusionAI's checkpoint (`huggingface.co/inclusionAI/Ling-3.2-air`, released 2026-11-23): `config.json`,
 `modeling_bailing_moe_v3_vl.py`, `model.safetensors.index.json`, `README.md`, `chat_template.jinja`,
@@ -141,4 +140,4 @@ depth points 8k / 32k / 128k / 256k.
 | D3 | Dense weights | Keep FP8 blocks as is (lossless vs the checkpoint, ~3.4 GB), dequant in-kernel | Subsumed by D2 (2026-11-23): dense follows the Q4_K_M rules too; KDA tensors have no llama.cpp rule → Q4_K (q/k/v/f/g/o), F32 for `A_log` / `dt_bias` / conv / norms / router |
 | D4 | Reference | FP8 checkpoint, layer-streamed PyTorch + fla on VENE (P0.3) | **2026-11-23 owner: accepted.** PyTorch + fla + Triton in a venv on VENE; FP8 reference KLD over 4 × 4,096; the same harness on the Q4_K_M weights separates quant error from engine error |
 | D5 | Priority vs the Hy4 track (shared GPU) | — | **2026-11-23 owner: Ling is first priority; the owner manages the GPU; this is the only session running.** Still one engine at a time and check for running engines before a launch |
-| D6 | MTP / vision in v1 | Neither (P4 / P5) | — |
+| D6 | MTP / vision in v1 | Neither (P4 / P5) | **2026-11-23 owner: agreed** — v1 is text only, plain decode; MTP in P4, vision in P5 |

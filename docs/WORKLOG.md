@@ -2381,3 +2381,15 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
 ## 2026-11-20 — Hy4: quant comparison on our engine (H-016) (Claude)
 - Done: nace-ai Q3_K_M 0.488, Maya-M 0.454, Xylolabs Q3_K_M 0.397 KL vs BF16 (wikitext 100 × 512). Q4_K_M (nace) not run
   (owner paused). Xylolabs trunk on barbara; Engram shard shared with Maya-M.
+
+## 2026-11-23 — Ling-3.2-air track opened (plan, decisions D1-D6, download)
+
+- **Done:** read inclusionAI's Ling-3.2-air checkpoint files (config, `modeling_bailing_moe_v3_vl.py`, safetensors
+  index, README, chat template); wrote `docs/plans/ling32-core.md` (architecture, FP8 checkpoint layout, byte budget,
+  phases); owner pinned D1-D6 (targets ≥ 80 tok/s decode / ≥ 2,000 tok/s prefill / 256k; Q4_K_M quant to start; FP8
+  layer-streamed PyTorch + fla reference; Ling first priority; text-only v1).
+- **Measured:** nothing yet. Byte budget computed from config (python one-off: experts 40 × 512 × 3 × 2560 × 768 =
+  120.8 B params; dense 3.21 B; MLA latent 8,064 B/token at BF16).
+- **State left:** VENE `/mnt/chonker/models/Ling-3.2-air/fetch.sh` running under nohup (public curl download, no token);
+  GPU idle, no engines running.
+- **Next:** P0.1 verify shards; P0.2 tokenizer; P0.3 reference venv + script.
