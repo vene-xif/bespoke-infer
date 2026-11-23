@@ -1,0 +1,91 @@
+#version 460
+// Quantized matrix x small batch: y[b][row] = alpha * sum_k W[row][k] * x[b][k] (+ y if ACC).
+// One wave per output row; threads stride over 8-value units of the row. Specialization: FMT (dq.glsl), NB (max
+// batch rows per dispatch, register tile), MOE (expert mode: one batch row per workgroup z, the weight base and the
+// output scale come from the routed expert of that row).
+#include "dq.glsl"
+
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint FMT = 0u;
+layout(constant_id = 1) const uint NB = 1u;
+layout(constant_id = 2) const uint MOE = 0u;
+
+layout(push_constant, scalar) uniform P {
+    uint64_t w;      // weights (expert 0 in MOE mode)
+    uint64_t x;      // activations [rows][ldx] f32
+    uint64_t y;      // output [rows][ldy] f32
+    uint64_t tick;   // tick block (always valid)
+    uint64_t ids;    // MOE: expert id per pair (u32), pairs = rows * topk
+    uint64_t scale;  // per-expert output scale (f32; a ones buffer when the layer has none)
+    uint row_bytes;  // bytes per weight row
+    uint K;          // inputs per row
+    uint M;          // output rows
+    uint n;          // batch rows when tick == 0 (MOE: pairs)
+    uint ldx, ldy;
+    uint xdiv;       // MOE: pair -> x row divisor (topk for gate_up, 1 for down)
+    uint expert_bytes;
+    uint b0;         // first batch row of this dispatch (batches larger than NB use several dispatches)
+    uint acc;        // 1: y += result
+    float alpha;
+    uint nmul;       // 0: count = n; else count = tick rows * nmul (topk for expert pairs)
+} p;
+
+void main() {
+    uint row = gl_WorkGroupID.x + gl_WorkGroupID.y * 32768u;
+    if (row >= p.M) return;
+    uint n = p.n;
+    if (p.nmul != 0u) n = tick_n(p.tick) * p.nmul;
+    uint t = gl_LocalInvocationID.x;
+    uint units = p.K >> 3;
+
+    if (MOE != 0u) {
+        uint pair = gl_WorkGroupID.z;
+        if (pair >= n) return;
+        uint e = U32(p.ids).v[pair];
+        uint64_t wr = p.w + uint64_t(e) * p.expert_bytes + uint64_t(row) * p.row_bytes;
+        uint64_t xr = p.x + uint64_t(pair / p.xdiv) * p.ldx * 4u;
+        float acc = 0.0;
+        for (uint u = t; u < units; u += 64u) {
+            float w[8];
+            dq8(FMT, wr, u, w);
+            V4 xv = V4(xr + uint64_t(u) * 32u);
+            vec4 a = xv.v[0], b = xv.v[1];
+            acc += w[0] * a.x + w[1] * a.y + w[2] * a.z + w[3] * a.w + w[4] * b.x + w[5] * b.y + w[6] * b.z + w[7] * b.w;
+        }
+        acc = wg_sum(acc);
+        if (t == 0u) {
+            float s = F32(p.scale).v[e];
+            uint64_t ya = p.y + (uint64_t(pair) * p.ldy + row) * 4u;
+            float v = p.alpha * acc * s;
+            if (p.acc != 0u) v += F32(ya).v[0];
+            F32(ya).v[0] = v;
+        }
+        return;
+    }
+
+    if (p.b0 >= n) return;
+    uint nb = min(NB, n - p.b0);
+    uint64_t wr = p.w + uint64_t(row) * p.row_bytes;
+    float acc[NB];
+    for (uint b = 0u; b < NB; ++b) acc[b] = 0.0;
+    for (uint u = t; u < units; u += 64u) {
+        float w[8];
+        dq8(FMT, wr, u, w);
+        for (uint b = 0u; b < NB; ++b) {
+            if (b < nb) {
+                V4 xv = V4(p.x + (uint64_t(p.b0 + b) * p.ldx + uint64_t(u) * 8u) * 4u);
+                vec4 a = xv.v[0], c = xv.v[1];
+                acc[b] += w[0] * a.x + w[1] * a.y + w[2] * a.z + w[3] * a.w + w[4] * c.x + w[5] * c.y + w[6] * c.z + w[7] * c.w;
+            }
+        }
+    }
+    for (uint b = 0u; b < NB; ++b) {
+        float s = wg_sum(acc[b]);
+        if (t == 0u && b < nb) {
+            uint64_t ya = p.y + (uint64_t(p.b0 + b) * p.ldy + row) * 4u;
+            float v = p.alpha * s;
+            if (p.acc != 0u) v += F32(ya).v[0];
+            F32(ya).v[0] = v;
+        }
+    }
+}

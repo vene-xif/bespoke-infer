@@ -1,0 +1,644 @@
+//! Vulkan runtime for two cards: one instance, a device per card picked by PCI address, a compute queue and a
+//! transfer queue per device, arenas addressed by buffer device address (shaders take 64-bit pointers in push
+//! constants), pipelines with specialization constants, host memory imported into both devices
+//! (`VK_EXT_external_memory_host`) for the card-to-card exchange, and a command recorder.
+//! Patterns follow `sdk/vk` (arenas, push builder, recorder); extended for multi-device use.
+
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use ash::vk;
+use std::collections::HashMap;
+use std::ffi::CStr;
+use std::sync::Arc;
+
+pub struct Instance {
+    pub entry: ash::Entry,
+    pub instance: ash::Instance,
+}
+
+impl Instance {
+    pub fn new() -> Result<Arc<Instance>> {
+        let entry = unsafe { ash::Entry::load() }.context("loading the Vulkan loader")?;
+        let app = vk::ApplicationInfo::default().api_version(vk::make_api_version(0, 1, 3, 0));
+        let instance = unsafe { entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None)? };
+        Ok(Arc::new(Instance { entry, instance }))
+    }
+
+    /// (physical device, name, PCI "bb:dd.f") of every device.
+    pub fn devices(&self) -> Result<Vec<(vk::PhysicalDevice, String, String)>> {
+        let mut out = vec![];
+        for p in unsafe { self.instance.enumerate_physical_devices()? } {
+            let mut pci = vk::PhysicalDevicePCIBusInfoPropertiesEXT::default();
+            let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut pci);
+            unsafe { self.instance.get_physical_device_properties2(p, &mut props2) };
+            let name = unsafe { CStr::from_ptr(props2.properties.device_name.as_ptr()) }.to_string_lossy().into_owned();
+            let addr = format!("{:02x}:{:02x}.{}", pci.pci_bus, pci.pci_device, pci.pci_function);
+            out.push((p, name, addr));
+        }
+        Ok(out)
+    }
+}
+
+/// Where an arena's memory lives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// VRAM, host-mapped through the BAR: uploads by memcpy.
+    Device,
+    /// VRAM without a host mapping.
+    DeviceOnly,
+    /// System RAM visible to the GPU (GTT), host-coherent.
+    Host,
+    /// System RAM, CPU-cached: GPU writes, CPU reads.
+    Readback,
+}
+
+/// A sub-allocation: device address plus host mapping (null for DeviceOnly).
+#[derive(Clone, Copy, Debug)]
+pub struct Slice {
+    pub addr: u64,
+    pub ptr: *mut u8,
+    pub bytes: usize,
+    pub buf: vk::Buffer,
+    pub off: usize,
+}
+
+unsafe impl Send for Slice {}
+unsafe impl Sync for Slice {}
+
+impl Slice {
+    pub fn write<T: Copy>(&self, off_elems: usize, data: &[T]) {
+        assert!(!self.ptr.is_null(), "write to a GPU-only slice");
+        let n = std::mem::size_of_val(data);
+        let off = off_elems * std::mem::size_of::<T>();
+        assert!(off + n <= self.bytes, "slice write out of range ({} + {} > {})", off, n, self.bytes);
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr() as *const u8, self.ptr.add(off), n) };
+    }
+    pub fn read<T: Copy + Default>(&self, off_elems: usize, n: usize) -> Vec<T> {
+        assert!(!self.ptr.is_null(), "read of a GPU-only slice");
+        let mut v = vec![T::default(); n];
+        let off = off_elems * std::mem::size_of::<T>();
+        assert!(off + n * std::mem::size_of::<T>() <= self.bytes, "slice read out of range");
+        unsafe { std::ptr::copy_nonoverlapping(self.ptr.add(off), v.as_mut_ptr() as *mut u8, n * std::mem::size_of::<T>()) };
+        v
+    }
+    pub fn at(&self, byte_off: usize) -> u64 {
+        assert!(byte_off <= self.bytes);
+        self.addr + byte_off as u64
+    }
+    pub fn sub(&self, byte_off: usize, bytes: usize) -> Slice {
+        assert!(byte_off + bytes <= self.bytes, "sub-slice out of range");
+        Slice {
+            addr: self.addr + byte_off as u64,
+            ptr: if self.ptr.is_null() { self.ptr } else { unsafe { self.ptr.add(byte_off) } },
+            bytes,
+            buf: self.buf,
+            off: self.off + byte_off,
+        }
+    }
+}
+
+struct Chunk {
+    buf: vk::Buffer,
+    mem: vk::DeviceMemory,
+    addr: u64,
+    ptr: *mut u8,
+    bytes: usize,
+    used: usize,
+}
+
+/// Bump allocator over chunks of one memory type.
+pub struct Arena {
+    place: Place,
+    chunk_bytes: usize,
+    chunks: Vec<Chunk>,
+    pub allocated: usize,
+}
+
+const ALIGN: usize = 256;
+
+pub struct Pipe {
+    pub pipeline: vk::Pipeline,
+    pub layout: vk::PipelineLayout,
+    pub push_bytes: u32,
+    pub name: &'static str,
+}
+
+pub struct Gpu {
+    pub inst: Arc<Instance>,
+    pub idx: usize,
+    pub name: String,
+    pub pci: String,
+    pub pdev: vk::PhysicalDevice,
+    pub device: ash::Device,
+    pub cq: vk::Queue,
+    pub tq: vk::Queue,
+    pub qf: u32,
+    pub pool: vk::CommandPool,
+    pub tpool: vk::CommandPool,
+    mem_props: vk::PhysicalDeviceMemoryProperties,
+    ext_host: ash::ext::external_memory_host::Device,
+    pipes: std::cell::RefCell<HashMap<(&'static str, Vec<u32>), Arc<Pipe>>>,
+    pub ts_period: f64,
+    /// the device can run wave64 (GCN); otherwise its native subgroup size is used
+    pub wave64: bool,
+}
+
+impl Gpu {
+    /// Open the device at PCI address `pci` ("06:00.0").
+    pub fn open(inst: &Arc<Instance>, pci: &str, idx: usize) -> Result<Gpu> {
+        // a PCI address ("06:00.0") or a device name substring ("llvmpipe" for CPU-side correctness runs)
+        let (pdev, name, addr) = inst
+            .devices()?
+            .into_iter()
+            .find(|(_, n, a)| a == pci || n.contains(pci))
+            .ok_or_else(|| anyhow!("no Vulkan device {pci}"))?;
+        let ii = &inst.instance;
+        let fams = unsafe { ii.get_physical_device_queue_family_properties(pdev) };
+        // compute-only family (async compute): two queues, one for compute and one for transfers
+        let qf = fams
+            .iter()
+            .position(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE) && !q.queue_flags.contains(vk::QueueFlags::GRAPHICS))
+            .or_else(|| fams.iter().position(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE)))
+            .ok_or_else(|| anyhow!("{name}: no compute queue family"))? as u32;
+        let nq = fams[qf as usize].queue_count.min(2);
+        let prio = [1.0f32, 0.5];
+        let qinfo = [vk::DeviceQueueCreateInfo::default().queue_family_index(qf).queue_priorities(&prio[..nq as usize])];
+        let mut f11 = vk::PhysicalDeviceVulkan11Features::default().storage_buffer16_bit_access(true);
+        let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
+            .shader_int8(true)
+            .buffer_device_address(true)
+            .storage_buffer8_bit_access(true)
+            .scalar_block_layout(true)
+            .timeline_semaphore(true);
+        let mut f13 = vk::PhysicalDeviceVulkan13Features::default().subgroup_size_control(true).compute_full_subgroups(true);
+        let core = vk::PhysicalDeviceFeatures::default().shader_int16(true).shader_int64(true);
+        let exts = [c"VK_EXT_external_memory_host".as_ptr()];
+        let info = vk::DeviceCreateInfo::default()
+            .enabled_extension_names(&exts)
+            .queue_create_infos(&qinfo)
+            .enabled_features(&core)
+            .push_next(&mut f11)
+            .push_next(&mut f12)
+            .push_next(&mut f13);
+        let device = unsafe { ii.create_device(pdev, &info, None) }.with_context(|| format!("creating device {name}"))?;
+        let cq = unsafe { device.get_device_queue(qf, 0) };
+        let tq = unsafe { device.get_device_queue(qf, nq - 1) };
+        let mk_pool = || unsafe {
+            device.create_command_pool(
+                &vk::CommandPoolCreateInfo::default().queue_family_index(qf).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                None,
+            )
+        };
+        let pool = mk_pool()?;
+        let tpool = mk_pool()?;
+        let mem_props = unsafe { ii.get_physical_device_memory_properties(pdev) };
+        let ext_host = ash::ext::external_memory_host::Device::new(ii, &device);
+        let ts_period = unsafe { ii.get_physical_device_properties(pdev) }.limits.timestamp_period as f64;
+        let mut sgp = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
+        let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut sgp);
+        unsafe { ii.get_physical_device_properties2(pdev, &mut p2) };
+        let wave64 = sgp.min_subgroup_size <= 64 && sgp.max_subgroup_size >= 64;
+        Ok(Gpu {
+            inst: inst.clone(),
+            idx,
+            name: format!("{name} [{addr}]"),
+            pci: addr,
+            pdev,
+            device,
+            cq,
+            tq,
+            qf,
+            pool,
+            tpool,
+            mem_props,
+            ext_host,
+            pipes: Default::default(),
+            ts_period,
+            wave64,
+        })
+    }
+
+    fn mem_type(&self, bits: u32, place: Place) -> Result<u32> {
+        let want = match place {
+            Place::Device => vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            Place::DeviceOnly => vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            Place::Host => vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            Place::Readback => vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT | vk::MemoryPropertyFlags::HOST_CACHED,
+        };
+        let mp = &self.mem_props;
+        let strict = (0..mp.memory_type_count).find(|&i| {
+            let f = mp.memory_types[i as usize].property_flags;
+            bits & (1 << i) != 0
+                && f.contains(want)
+                && (matches!(place, Place::Device | Place::DeviceOnly) || !f.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL))
+                && (place != Place::DeviceOnly || !f.contains(vk::MemoryPropertyFlags::HOST_VISIBLE))
+                && !f.contains(vk::MemoryPropertyFlags::DEVICE_UNCACHED_AMD)
+        });
+        // unified-memory devices (llvmpipe): any type with the wanted flags
+        strict
+            .or_else(|| (0..mp.memory_type_count).find(|&i| bits & (1 << i) != 0 && mp.memory_types[i as usize].property_flags.contains(want)))
+            .ok_or_else(|| anyhow!("{}: no memory type for {place:?}", self.name))
+    }
+
+    fn buffer_usage() -> vk::BufferUsageFlags {
+        vk::BufferUsageFlags::STORAGE_BUFFER
+            | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
+            | vk::BufferUsageFlags::TRANSFER_SRC
+            | vk::BufferUsageFlags::TRANSFER_DST
+            | vk::BufferUsageFlags::INDIRECT_BUFFER
+    }
+
+    /// Import `bytes` of host memory at `ptr` (page aligned) as a buffer of this device.
+    pub fn import_host(&self, ptr: *mut u8, bytes: usize) -> Result<Slice> {
+        ensure!(ptr as usize % 4096 == 0 && bytes % 4096 == 0, "host import needs page alignment");
+        let d = &self.device;
+        let ht = vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT;
+        let mut ext = vk::ExternalMemoryBufferCreateInfo::default().handle_types(ht);
+        let info = vk::BufferCreateInfo::default().size(bytes as u64).usage(Self::buffer_usage()).push_next(&mut ext);
+        let buf = unsafe { d.create_buffer(&info, None)? };
+        let mut hp = vk::MemoryHostPointerPropertiesEXT::default();
+        let r = unsafe { (self.ext_host.fp().get_memory_host_pointer_properties_ext)(self.device.handle(), ht, ptr as *const _, &mut hp) };
+        ensure!(r == vk::Result::SUCCESS, "vkGetMemoryHostPointerPropertiesEXT: {r}");
+        let req = unsafe { d.get_buffer_memory_requirements(buf) };
+        let bits = hp.memory_type_bits & req.memory_type_bits;
+        let mp = &self.mem_props;
+        let mt = (0..mp.memory_type_count)
+            .find(|&i| bits & (1 << i) != 0 && mp.memory_types[i as usize].property_flags.contains(vk::MemoryPropertyFlags::HOST_COHERENT))
+            .or_else(|| (0..mp.memory_type_count).find(|&i| bits & (1 << i) != 0))
+            .ok_or_else(|| anyhow!("{}: no memory type for imported host memory", self.name))?;
+        let mut imp = vk::ImportMemoryHostPointerInfoEXT::default().handle_type(ht).host_pointer(ptr as *mut _);
+        let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let mem = unsafe {
+            d.allocate_memory(
+                &vk::MemoryAllocateInfo::default().allocation_size(bytes as u64).memory_type_index(mt).push_next(&mut imp).push_next(&mut flags),
+                None,
+            )
+        }
+        .map_err(|e| anyhow!("{}: importing {} MiB of host memory: {e}", self.name, bytes >> 20))?;
+        unsafe { d.bind_buffer_memory(buf, mem, 0)? };
+        let addr = unsafe { d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf)) };
+        Ok(Slice { addr, ptr, bytes, buf, off: 0 })
+    }
+
+    /// Pipeline for shader `name` with specialization constants `spec` (constant_id = index).
+    pub fn pipe(&self, name: &'static str, spec: &[u32]) -> Result<Arc<Pipe>> {
+        let key = (name, spec.to_vec());
+        if let Some(p) = self.pipes.borrow().get(&key) {
+            return Ok(p.clone());
+        }
+        let spirv = crate::spirv::get(name);
+        let words: Vec<u32> = spirv.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let d = &self.device;
+        let module = unsafe { d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)? };
+        let push_bytes = 256u32;
+        let ranges = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).size(push_bytes)];
+        let layout = unsafe { d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&ranges), None)? };
+        let entries: Vec<vk::SpecializationMapEntry> =
+            (0..spec.len()).map(|i| vk::SpecializationMapEntry::default().constant_id(i as u32).offset(4 * i as u32).size(4)).collect();
+        let data: Vec<u8> = spec.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let si = vk::SpecializationInfo::default().map_entries(&entries).data(&data);
+        let mut sg = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(64);
+        let mut stage =
+            vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main").specialization_info(&si);
+        if self.wave64 {
+            stage = stage.push_next(&mut sg);
+        }
+        let info = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)];
+        let pipeline = unsafe { d.create_compute_pipelines(vk::PipelineCache::null(), &info, None) }
+            .map_err(|(_, e)| anyhow!("pipeline {name} {spec:?}: {e}"))?[0];
+        unsafe { d.destroy_shader_module(module, None) };
+        let p = Arc::new(Pipe { pipeline, layout, push_bytes, name });
+        self.pipes.borrow_mut().insert(key, p.clone());
+        Ok(p)
+    }
+
+    /// (used, budget) of the device-local heap via VK_EXT_memory_budget when present.
+    pub fn vram_total(&self) -> u64 {
+        let mp = &self.mem_props;
+        (0..mp.memory_heap_count as usize)
+            .filter(|&i| mp.memory_heaps[i].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+            .map(|i| mp.memory_heaps[i].size)
+            .max()
+            .unwrap_or(0)
+    }
+
+    pub fn fence(&self) -> Result<vk::Fence> {
+        Ok(unsafe { self.device.create_fence(&vk::FenceCreateInfo::default(), None)? })
+    }
+}
+
+impl Arena {
+    pub fn new(place: Place, chunk_bytes: usize) -> Arena {
+        Arena { place, chunk_bytes, chunks: vec![], allocated: 0 }
+    }
+
+    fn new_chunk(&mut self, g: &Gpu, bytes: usize) -> Result<()> {
+        let d = &g.device;
+        let buf = unsafe { d.create_buffer(&vk::BufferCreateInfo::default().size(bytes as u64).usage(Gpu::buffer_usage()), None)? };
+        let req = unsafe { d.get_buffer_memory_requirements(buf) };
+        let mt = g.mem_type(req.memory_type_bits, self.place)?;
+        let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let mem = unsafe {
+            d.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mt).push_next(&mut flags), None)
+        }
+        .map_err(|e| anyhow!("{}: allocating {} MiB of {:?} memory: {e}", g.name, bytes >> 20, self.place))?;
+        unsafe { d.bind_buffer_memory(buf, mem, 0)? };
+        let ptr = if self.place == Place::DeviceOnly {
+            std::ptr::null_mut()
+        } else {
+            unsafe { d.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())? as *mut u8 }
+        };
+        let addr = unsafe { d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf)) };
+        self.chunks.push(Chunk { buf, mem, addr, ptr, bytes, used: 0 });
+        self.allocated += bytes;
+        Ok(())
+    }
+
+    pub fn alloc(&mut self, g: &Gpu, bytes: usize) -> Result<Slice> {
+        let bytes = bytes.max(16).next_multiple_of(ALIGN);
+        if let Some(c) = self.chunks.last_mut() {
+            if c.used + bytes <= c.bytes {
+                let ptr = if c.ptr.is_null() { c.ptr } else { unsafe { c.ptr.add(c.used) } };
+                let s = Slice { addr: c.addr + c.used as u64, ptr, bytes, buf: c.buf, off: c.used };
+                c.used += bytes;
+                return Ok(s);
+            }
+        }
+        if bytes > 0xFFFF_0000 {
+            bail!("single allocation of {} MiB exceeds the 4 GiB limit", bytes >> 20);
+        }
+        self.new_chunk(g, bytes.max(self.chunk_bytes))?;
+        self.alloc(g, bytes)
+    }
+
+    pub fn free_all(&mut self, g: &Gpu) {
+        for c in self.chunks.drain(..) {
+            unsafe {
+                if !c.ptr.is_null() {
+                    g.device.unmap_memory(c.mem);
+                }
+                g.device.destroy_buffer(c.buf, None);
+                g.device.free_memory(c.mem, None);
+            }
+        }
+        self.allocated = 0;
+    }
+}
+
+/// Little-endian push constants with scalar layout (u64 aligned to 8, 32-bit to 4).
+#[derive(Default, Clone)]
+pub struct Push(pub Vec<u8>);
+
+impl Push {
+    pub fn new() -> Push {
+        Push(Vec::with_capacity(128))
+    }
+    fn align(&mut self, a: usize) {
+        while self.0.len() % a != 0 {
+            self.0.push(0);
+        }
+    }
+    pub fn p(mut self, v: u64) -> Push {
+        self.align(8);
+        self.0.extend_from_slice(&v.to_le_bytes());
+        self
+    }
+    pub fn u(mut self, v: u32) -> Push {
+        self.align(4);
+        self.0.extend_from_slice(&v.to_le_bytes());
+        self
+    }
+    pub fn f(mut self, v: f32) -> Push {
+        self.align(4);
+        self.0.extend_from_slice(&v.to_le_bytes());
+        self
+    }
+}
+
+/// A command buffer being recorded. Every dispatch is followed by a compute barrier (correct before fast).
+pub struct Rec {
+    pub cb: vk::CommandBuffer,
+    pub dispatches: usize,
+    /// debug: submit and wait after every dispatch, calling `on_step` with the kernel name
+    pub step: Option<(vk::Queue, vk::Fence)>,
+    pub on_step: Option<Box<dyn FnMut(&'static str) -> Result<()>>>,
+    prof: Option<(vk::QueryPool, Vec<&'static str>)>,
+    pub tag: Option<&'static str>,
+}
+
+impl Rec {
+    pub fn new(g: &Gpu, transfer: bool) -> Result<Rec> {
+        let pool = if transfer { g.tpool } else { g.pool };
+        let cb = unsafe { g.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1))? }[0];
+        Ok(Rec { cb, dispatches: 0, step: None, on_step: None, prof: None, tag: None })
+    }
+
+    pub fn begin(&mut self, g: &Gpu, prof: bool) -> Result<()> {
+        unsafe {
+            g.device.reset_command_buffer(self.cb, vk::CommandBufferResetFlags::empty())?;
+            g.device.begin_command_buffer(self.cb, &vk::CommandBufferBeginInfo::default())?;
+        }
+        self.dispatches = 0;
+        if prof {
+            if self.prof.is_none() {
+                let qp = unsafe {
+                    g.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(8192), None)?
+                };
+                self.prof = Some((qp, vec![]));
+            }
+            let (qp, names) = self.prof.as_mut().unwrap();
+            names.clear();
+            unsafe {
+                g.device.cmd_reset_query_pool(self.cb, *qp, 0, 8192);
+                g.device.cmd_write_timestamp(self.cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, *qp, 0);
+            }
+        } else if let Some((_, names)) = self.prof.as_mut() {
+            names.clear();
+        }
+        Ok(())
+    }
+
+    pub fn barrier(&mut self, g: &Gpu) {
+        let mb = [vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE)];
+        unsafe {
+            g.device.cmd_pipeline_barrier(
+                self.cb,
+                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::DRAW_INDIRECT,
+                vk::DependencyFlags::empty(),
+                &mb,
+                &[],
+                &[],
+            )
+        };
+    }
+
+    fn stamp(&mut self, g: &Gpu, name: &'static str) {
+        if let Some((qp, names)) = &mut self.prof {
+            if names.len() < 8190 {
+                names.push(self.tag.unwrap_or(name));
+                unsafe { g.device.cmd_write_timestamp(self.cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, *qp, names.len() as u32) };
+            }
+        }
+    }
+
+    pub fn dispatch(&mut self, g: &Gpu, p: &Pipe, push: &Push, groups: (u32, u32, u32)) {
+        assert!(push.0.len() as u32 <= p.push_bytes, "{}: push constants {} > {}", p.name, push.0.len(), p.push_bytes);
+        if groups.0 == 0 || groups.1 == 0 || groups.2 == 0 {
+            return;
+        }
+        let d = &g.device;
+        unsafe {
+            d.cmd_bind_pipeline(self.cb, vk::PipelineBindPoint::COMPUTE, p.pipeline);
+            let mut bytes = push.0.clone();
+            bytes.resize(p.push_bytes as usize, 0);
+            d.cmd_push_constants(self.cb, p.layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
+            d.cmd_dispatch(self.cb, groups.0, groups.1, groups.2);
+        }
+        self.barrier(g);
+        self.stamp(g, p.name);
+        self.dispatches += 1;
+        self.maybe_step(g, p.name);
+    }
+
+    fn maybe_step(&mut self, g: &Gpu, name: &'static str) {
+        if let Some((q, f)) = self.step {
+            unsafe {
+                self.host_barrier(g);
+                g.device.end_command_buffer(self.cb).unwrap();
+                let cbs = [self.cb];
+                g.device.reset_fences(&[f]).unwrap();
+                g.device.queue_submit(q, &[vk::SubmitInfo::default().command_buffers(&cbs)], f).unwrap();
+                g.device.wait_for_fences(&[f], true, u64::MAX).unwrap();
+                g.device.reset_command_buffer(self.cb, vk::CommandBufferResetFlags::empty()).unwrap();
+                g.device.begin_command_buffer(self.cb, &vk::CommandBufferBeginInfo::default()).unwrap();
+            }
+            if let Some(cb) = self.on_step.as_mut() {
+                if let Err(e) = cb(name) {
+                    panic!("step check after {name}: {e}");
+                }
+            }
+        }
+    }
+
+    /// Dispatch with the group counts read from `args` (3 x u32) at dispatch time.
+    pub fn dispatch_indirect(&mut self, g: &Gpu, p: &Pipe, push: &Push, args: &Slice) {
+        let d = &g.device;
+        unsafe {
+            d.cmd_bind_pipeline(self.cb, vk::PipelineBindPoint::COMPUTE, p.pipeline);
+            let mut bytes = push.0.clone();
+            bytes.resize(p.push_bytes as usize, 0);
+            d.cmd_push_constants(self.cb, p.layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
+            d.cmd_dispatch_indirect(self.cb, args.buf, args.off as u64);
+        }
+        self.barrier(g);
+        self.stamp(g, p.name);
+        self.dispatches += 1;
+    }
+
+    pub fn copy(&mut self, g: &Gpu, src: &Slice, dst: &Slice, bytes: usize) {
+        assert!(bytes <= src.bytes && bytes <= dst.bytes, "copy out of range");
+        if bytes == 0 {
+            return;
+        }
+        let region = [vk::BufferCopy::default().src_offset(src.off as u64).dst_offset(dst.off as u64).size(bytes as u64)];
+        unsafe { g.device.cmd_copy_buffer(self.cb, src.buf, dst.buf, &region) };
+        self.barrier(g);
+        self.stamp(g, "copy");
+        self.dispatches += 1;
+        self.maybe_step(g, "copy");
+    }
+
+    /// Make shader / transfer writes visible to the host before the submission's fence signals.
+    pub fn host_barrier(&mut self, g: &Gpu) {
+        let mb = [vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::HOST_READ)];
+        unsafe {
+            g.device.cmd_pipeline_barrier(
+                self.cb,
+                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                &mb,
+                &[],
+                &[],
+            )
+        };
+    }
+
+    pub fn end(&mut self, g: &Gpu) -> Result<()> {
+        self.host_barrier(g);
+        unsafe { g.device.end_command_buffer(self.cb)? };
+        Ok(())
+    }
+
+    /// Per-name GPU time (ns, count) of the last submission when profiling.
+    pub fn profile(&self, g: &Gpu, into: &mut std::collections::BTreeMap<&'static str, (f64, usize)>) -> Result<()> {
+        if let Some((qp, names)) = &self.prof {
+            if names.is_empty() {
+                return Ok(());
+            }
+            let mut ts = vec![0u64; names.len() + 1];
+            unsafe { g.device.get_query_pool_results(*qp, 0, &mut ts, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT)? };
+            for (i, n) in names.iter().enumerate() {
+                let e = into.entry(n).or_default();
+                e.0 += ts[i + 1].saturating_sub(ts[i]) as f64 * g.ts_period;
+                e.1 += 1;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Submit `cb` on `queue` signalling `fence`.
+pub fn submit(g: &Gpu, queue: vk::Queue, cb: vk::CommandBuffer, fence: vk::Fence) -> Result<()> {
+    let cbs = [cb];
+    unsafe {
+        g.device.reset_fences(&[fence])?;
+        g.device.queue_submit(queue, &[vk::SubmitInfo::default().command_buffers(&cbs)], fence)?;
+    }
+    Ok(())
+}
+
+/// Spin on a fence (low latency hand-offs); falls back to a blocking wait after `spin_us`.
+pub fn wait(g: &Gpu, fence: vk::Fence, spin_us: u64) -> Result<()> {
+    let t0 = std::time::Instant::now();
+    loop {
+        match unsafe { g.device.get_fence_status(fence) } {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(e) => bail!("{}: fence status: {e} (device lost?)", g.name),
+        }
+        if t0.elapsed().as_micros() as u64 > spin_us {
+            unsafe { g.device.wait_for_fences(&[fence], true, 120_000_000_000) }.map_err(|e| anyhow!("{}: fence wait: {e}", g.name))?;
+            return Ok(());
+        }
+        std::hint::spin_loop();
+    }
+}
+
+pub fn fence_done(g: &Gpu, fence: vk::Fence) -> Result<bool> {
+    unsafe { g.device.get_fence_status(fence) }.map_err(|e| anyhow!("{}: fence status: {e}", g.name))
+}
+
+/// Page-aligned host allocation (for import into both devices). Never freed while the devices live.
+pub struct HostMem {
+    pub ptr: *mut u8,
+    pub bytes: usize,
+}
+
+unsafe impl Send for HostMem {}
+unsafe impl Sync for HostMem {}
+
+impl HostMem {
+    pub fn new(bytes: usize) -> Result<HostMem> {
+        let bytes = bytes.next_multiple_of(1 << 21);
+        let ptr = unsafe {
+            libc::mmap(std::ptr::null_mut(), bytes, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_POPULATE, -1, 0)
+        };
+        ensure!(ptr != libc::MAP_FAILED, "mmap of {} MiB failed", bytes >> 20);
+        Ok(HostMem { ptr: ptr as *mut u8, bytes })
+    }
+}

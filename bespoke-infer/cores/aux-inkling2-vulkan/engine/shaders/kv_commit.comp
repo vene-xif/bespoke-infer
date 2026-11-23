@@ -1,0 +1,28 @@
+#version 460
+// Copy the batch K/V rows (q8) into the cache: pool pages for full-attention slots, rings for sliding-window slots.
+// For rings only the last `ring` rows of each sequence are written (a chunk never exceeds the ring).
+#include "kv.glsl"
+layout(local_size_x = 64) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t bkv, base, tick;
+    uint nmax, kind, slot, nsw, ring;
+} p;
+void main() {
+    uint r = gl_WorkGroupID.x;
+    if (r >= tick_n(p.tick)) return;
+    uint pos = row_pos(p.tick, r);
+    Cache c = Cache(p.base, p.kind, p.slot, p.nsw, p.ring);
+    uint64_t pt = row_pt(p.tick, r);
+    uint rs = row_ring(p.tick, r);
+    for (uint w = gl_LocalInvocationID.x; w < 2u * 8u * 34u; w += 64u) {
+        uint kv = w / 272u, rem = w % 272u, kvh = rem / 34u, wd = rem % 34u;
+        uint64_t sp = p.bkv + uint64_t(kv) * plane_bytes(p.nmax);
+        uint64_t dp; uint cap, idx;
+        cache_loc(c, pt, rs, kv, pos, dp, cap, idx);
+        if (wd < 32u) {
+            U32(kv_data(dp, cap, kvh, idx)).v[wd] = U32(kv_data(sp, p.nmax, kvh, r)).v[wd];
+        } else {
+            U32(kv_scale(dp, cap, kvh, idx)).v[wd - 32u] = U32(kv_scale(sp, p.nmax, kvh, r)).v[wd - 32u];
+        }
+    }
+}

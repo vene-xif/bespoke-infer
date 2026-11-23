@@ -1,0 +1,23 @@
+#version 460
+// Relative bias table per row and head: tab[d] = <R[h], relb[:, d]> - sink[h] for d < extent, tab[extent] = -sink[h].
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t r, sink, relb, tab, tick;
+    uint extent;
+} p;
+shared float rv[16];
+void main() {
+    uint row = gl_WorkGroupID.x, h = gl_WorkGroupID.y;
+    if (row >= tick_n(p.tick)) return;
+    uint t = gl_LocalInvocationID.x;
+    if (t < 16u) rv[t] = F32(p.r).v[row * 384u + h * 16u + t];
+    barrier();
+    float s = F32(p.sink).v[row * 24u + h];
+    uint64_t base = (uint64_t(row) * 24u + h) * (p.extent + 1u);
+    for (uint d = t; d <= p.extent; d += 256u) {
+        float acc = 0.0;
+        if (d < p.extent) for (uint i = 0u; i < 16u; ++i) acc += rv[i] * F32(p.relb).v[d * 16u + i];
+        stf(p.tab, base + d, acc - s);
+    }
+}

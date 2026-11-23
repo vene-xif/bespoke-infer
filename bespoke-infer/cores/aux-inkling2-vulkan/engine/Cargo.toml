@@ -1,0 +1,14 @@
+[package]
+name = "bespoke-aux-inkling2"
+description = "aux1 Inkling 2 Mini engine: two RX 580s, layer split at 12, elastic paged KV, host tier, pipelined microbatches"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ash = "0.38"
+half.workspace = true
+libc = "0.2"
+serde_json.workspace = true
+bespoke-sdk-weights = { path = "../../../sdk/weights" }

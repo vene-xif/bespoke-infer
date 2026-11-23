@@ -1,0 +1,29 @@
+#version 460
+// Quantize the batch K and V rows to q8_0 (ggml quantize_row_q8_0: d = amax/127, q = roundf(x/d)) into the batch
+// planes (cap NMAX). Thread per (kv, head, 32-block).
+#include "kv.glsl"
+layout(local_size_x = 64) in;
+layout(push_constant, scalar) uniform P { uint64_t k, v, bkv, tick; uint nmax; } p;
+void main() {
+    uint r = gl_WorkGroupID.x;
+    if (r >= tick_n(p.tick)) return;
+    uint t = gl_LocalInvocationID.x;
+    uint kv = t >> 5, kvh = (t >> 2) & 7u, blk = t & 3u;
+    F32 src = F32((kv == 0u ? p.k : p.v) + (uint64_t(r) * 1024u + kvh * 128u + blk * 32u) * 4u);
+    float amax = 0.0;
+    for (uint i = 0u; i < 32u; ++i) amax = max(amax, abs(src.v[i]));
+    float d = amax / 127.0;
+    float id = d != 0.0 ? 1.0 / d : 0.0;
+    uint64_t plane = p.bkv + uint64_t(kv) * plane_bytes(p.nmax);
+    U32 dst = U32(kv_data(plane, p.nmax, kvh, r) + blk * 32u);
+    for (uint wd = 0u; wd < 8u; ++wd) {
+        uint packed = 0u;
+        for (uint b = 0u; b < 4u; ++b) {
+            float x = src.v[wd * 4u + b] * id;
+            int q = int(sign(x) * floor(abs(x) + 0.5));
+            packed |= (uint(q) & 255u) << (8u * b);
+        }
+        dst.v[wd] = packed;
+    }
+    U16(kv_scale(plane, p.nmax, kvh, r) + blk * 2u).v[0] = uint16_t(packHalf2x16(vec2(d, 0.0)) & 0xFFFFu);
+}

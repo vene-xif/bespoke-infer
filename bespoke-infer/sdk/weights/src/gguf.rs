@@ -28,6 +28,8 @@ pub enum GgmlType {
     IQ3_S,
     IQ4_NL,
     IQ4_XS,
+    /// NVIDIA FP4: 64-value blocks, four UE4M3 sub-block scales then 32 bytes of E2M1 nibbles.
+    NVFP4,
     I32,
     /// A type this reader doesn't know (its tensors can't be read; the rest of the file still opens).
     Other(u32),
@@ -54,6 +56,7 @@ impl GgmlType {
             23 => IQ4_XS,
             26 => I32,
             30 => BF16,
+            40 => NVFP4,
             _ => Other(id),
         })
     }
@@ -77,6 +80,7 @@ impl GgmlType {
             IQ3_S => (256, 110),
             IQ4_NL => (32, 18),
             IQ4_XS => (256, 136),
+            NVFP4 => (64, 36),
             Other(_) => (1, 0),
         }
     }

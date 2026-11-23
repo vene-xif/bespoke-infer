@@ -1,0 +1,13 @@
+#version 460
+// Gather rows: y[i] = x[idx[i]] for the tick's output rows (logit rows), D floats per row.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P { uint64_t x, y, tick; uint D, outs_off; } p;
+void main() {
+    uint i = gl_WorkGroupID.y;
+    if (i >= tick_nout(p.tick)) return;
+    uint d = gl_GlobalInvocationID.x;
+    if (d >= p.D) return;
+    uint src = U32(p.tick).v[p.outs_off + i];
+    stf(p.y, uint64_t(uint64_t(i) * p.D + d), ldf(p.x, uint64_t(uint64_t(src) * p.D + d)));
+}

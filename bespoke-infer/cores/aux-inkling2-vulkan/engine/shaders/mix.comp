@@ -1,0 +1,61 @@
+#version 460
+// Attention over depth (block attention residuals): states = blocks + cur, each RMS-normed (eps 1e-6, no gain);
+// for each of nq queries: softmax over states of <state, query> / sqrt(D), output = sum p * normed state.
+// One workgroup per row. Up to 6 states and 4 queries.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t st[6];   // state base addresses, [rows][ld] each
+    uint64_t q;       // queries [nq][D]
+    uint64_t dst;     // outputs: out + qi * ostride floats, [rows][ldo]
+    uint64_t tick;
+    uint ns, nq, D, ld, ldo, ostride, n;
+} p;
+shared float tots[32];
+shared float rms[6];
+shared float prob[4][6];
+void main() {
+    uint r = gl_WorkGroupID.x;
+    uint n = p.n;
+    if (n == 0u) n = tick_n(p.tick);
+    if (r >= n) return;
+    uint t = gl_LocalInvocationID.x;
+    // per state: sum of squares and the dot with each query (on raw values; normalization folded in after)
+    float part[32];
+    for (uint k = 0u; k < 32u; ++k) part[k] = 0.0;
+    for (uint i = t; i < p.D; i += 256u) {
+        for (uint s = 0u; s < p.ns; ++s) {
+            float v = ldf(p.st[s], uint64_t(uint64_t(r) * p.ld + i));
+            part[s * 5u] += v * v;
+            for (uint qi = 0u; qi < p.nq; ++qi) part[s * 5u + 1u + qi] += v * F32(p.q).v[qi * p.D + i];
+        }
+    }
+    for (uint k = 0u; k < 30u; ++k) {
+        float v = wg_sum(part[k]);
+        if (t == 0u) tots[k] = v;
+    }
+    barrier();
+    if (t == 0u) {
+        float tot[30];
+        for (uint k = 0u; k < 30u; ++k) tot[k] = tots[k];
+        for (uint s = 0u; s < p.ns; ++s) rms[s] = 1.0 / sqrt(tot[s * 5u] / float(p.D) + 1e-6);
+        float isd = 1.0 / sqrt(float(p.D));
+        for (uint qi = 0u; qi < p.nq; ++qi) {
+            float sc[6], m = -1e30;
+            for (uint s = 0u; s < p.ns; ++s) { sc[s] = tot[s * 5u + 1u + qi] * rms[s] * isd; m = max(m, sc[s]); }
+            float l = 0.0;
+            for (uint s = 0u; s < p.ns; ++s) { sc[s] = exp(sc[s] - m); l += sc[s]; }
+            for (uint s = 0u; s < p.ns; ++s) prob[qi][s] = sc[s] / l;
+        }
+    }
+    barrier();
+    for (uint i = t; i < p.D; i += 256u) {
+        float v[6];
+        for (uint s = 0u; s < p.ns; ++s) v[s] = ldf(p.st[s], uint64_t(uint64_t(r) * p.ld + i)) * rms[s];
+        for (uint qi = 0u; qi < p.nq; ++qi) {
+            float o = 0.0;
+            for (uint s = 0u; s < p.ns; ++s) o += prob[qi][s] * v[s];
+            stf(p.dst, uint64_t(uint64_t(qi) * p.ostride + uint64_t(r) * p.ldo + i), o);
+        }
+    }
+}

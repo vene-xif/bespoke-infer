@@ -1,0 +1,909 @@
+//! The forward pass across the two cards (SPEC D1-D3). A microbatch is a set of rows (tokens) grouped by sequence;
+//! it runs as seven segments alternating between the cards. Each card owns the scratch for the segment it is
+//! running and, per microbatch slot, the state that persists between its segments (residual blocks, the loop bank,
+//! the prelude output). Card-to-card data goes through host memory imported into both devices.
+
+use crate::gpu::{self, Arena, Gpu, HostMem, Instance, Place, Push, Rec, Slice};
+use crate::model::{CardWeights, Hp, Model, Tensor};
+use anyhow::{ensure, Result};
+use ash::vk;
+use std::sync::Arc;
+
+pub const D: usize = 2304;
+/// rows per microbatch
+pub const NMAX: usize = 512;
+/// logit rows per microbatch
+pub const NOUT: usize = 64;
+/// sequence ring capacity: the 1024 window plus slack for rollback
+pub const RING: usize = 1056;
+pub const PAGE: usize = 256;
+pub const MAXPAGES: usize = 1024;
+pub const NMB: usize = 2;
+const PART_BYTES: usize = 64 << 20;
+const TICK_ROWS: usize = 16;
+const ROWD: usize = 8;
+const OUTS_OFF: usize = TICK_ROWS + NMAX * ROWD;
+const TICK_WORDS: usize = OUTS_OFF + NMAX;
+const CONV_C: usize = 6656;
+
+pub fn plane_bytes(cap: usize) -> usize {
+    cap * 8 * 136
+}
+pub const PAGE_BYTES: usize = 4 * 2 * 8 * 136 * PAGE;
+
+#[derive(Clone, Copy, Debug)]
+pub enum Kind {
+    Full(usize),
+    Swa(usize),
+}
+
+/// One slot visit on a card.
+#[derive(Clone, Copy, Debug)]
+pub struct Visit {
+    pub slot: usize,
+    pub ip: usize,
+    pub pass: usize,
+    pub kind: Kind,
+    pub conv: usize,
+}
+
+pub fn slot_layer(s: usize) -> (usize, usize) {
+    if s < 24 {
+        (s, 1)
+    } else if s < 36 {
+        (6 + s - 24, 2)
+    } else {
+        (6 + s - 36, 3)
+    }
+}
+
+/// Per-microbatch-slot persistent buffers on a card.
+pub struct MbBufs {
+    pub tick: Slice,
+    pub emb: Slice,
+    pub b: [Slice; 4],
+    pub bank_b12: Slice,
+    pub bank_out: Slice,
+    pub pre_out: Slice,
+    pub xa2b: Slice,
+    pub xb2a: Slice,
+}
+
+pub struct Bufs {
+    pub x: Slice,
+    pub inp: [Slice; 3],
+    pub nrm: [Slice; 3],
+    pub msgs: Slice,
+    pub cg: Slice,
+    pub cgate: Slice,
+    pub cgain: Slice,
+    pub cforget: Slice,
+    pub q: Slice,
+    pub k: Slice,
+    pub v: Slice,
+    pub r: Slice,
+    pub gte: Slice,
+    pub sink: Slice,
+    pub kdyn: Slice,
+    pub vdyn: Slice,
+    pub kpre: Slice,
+    pub vpre: Slice,
+    pub tab: Slice,
+    pub bkv: Slice,
+    pub part: Slice,
+    pub att: Slice,
+    pub opre: Slice,
+    pub o: Slice,
+    pub mx: Slice,
+    pub xn: Slice,
+    pub rlog: Slice,
+    pub ids: Slice,
+    pub rw: Slice,
+    pub gu: Slice,
+    pub act: Slice,
+    pub dn: Slice,
+    pub moe: Slice,
+    pub fo: Slice,
+    pub hn: Slice,
+    pub hg: Slice,
+    pub logits: Slice,
+    /// 1.0 x 4096: the per-expert scale of layers that have none (kernels never see a null pointer)
+    pub ones: Slice,
+}
+
+pub struct Card {
+    pub g: Gpu,
+    pub w: CardWeights,
+    pub scratch: Arena,
+    pub bar: Arena,
+    pub rb: Arena,
+    pub bufs: Bufs,
+    pub mb: Vec<MbBufs>,
+    pub pool: Slice,
+    pub npages: usize,
+    pub rings: Slice,
+    pub conv: Slice,
+    pub pt: Slice,
+    pub visits: Vec<Visit>,
+    pub nres: usize,
+    pub recs: Vec<std::cell::RefCell<Rec>>,
+    pub fences: Vec<vk::Fence>,
+}
+
+/// Rows of one microbatch.
+#[derive(Clone, Debug, Default)]
+pub struct Batch {
+    /// per row: (resident index, position, token)
+    pub rows: Vec<(usize, u32, u32)>,
+    /// rows whose logits are wanted
+    pub outs: Vec<usize>,
+}
+
+pub struct Engine {
+    pub dbg: Arc<std::sync::Mutex<String>>,
+    pub hp: Hp,
+    pub model: Model,
+    pub cards: [Card; 2],
+    _xmem: HostMem,
+    pub prof: bool,
+    pub profile: std::collections::BTreeMap<&'static str, (f64, usize)>,
+}
+
+fn alloc_f32(a: &mut Arena, g: &Gpu, n: usize) -> Result<Slice> {
+    a.alloc(g, n * 4)
+}
+
+impl Card {
+    fn new(inst: &Arc<Instance>, pci: &str, idx: usize, model: &Model, xmem: &HostMem, nres: usize, pool_pages: Option<usize>) -> Result<Card> {
+        let g = Gpu::open(inst, pci, idx)?;
+        let hp = &model.hp;
+        let layers: Vec<usize> = if idx == 0 { (0..12).collect() } else { (12..24).collect() };
+        let globals: Vec<&str> = if idx == 0 {
+            vec!["output.weight", "token_embd_norm.weight"]
+        } else {
+            vec!["output_norm.weight", "output_res_query.weight"]
+        };
+        let w = model.upload_card(&g, &layers, &globals)?;
+        // slot visits of this card, global slot order
+        let mut visits = vec![];
+        let (mut nf, mut ns, mut nc) = (0, 0, 0);
+        for s in 0..48 {
+            let (ip, pass) = slot_layer(s);
+            if (ip < 12) != (idx == 0) {
+                continue;
+            }
+            let kind = if hp.swa[ip] {
+                ns += 1;
+                Kind::Swa(ns - 1)
+            } else {
+                nf += 1;
+                Kind::Full(nf - 1)
+            };
+            nc += 1;
+            visits.push(Visit { slot: s, ip, pass, kind, conv: nc - 1 });
+        }
+        ensure!(nf == 4 && ns == 20 && nc == 24, "card {idx}: unexpected slot split {nf}/{ns}/{nc}");
+
+        let debug = std::env::var("AUX_DEBUG").is_ok_and(|v| v == "1");
+        let mut scratch = Arena::new(if debug { Place::Device } else { Place::DeviceOnly }, 256 << 20);
+        let mut bar = Arena::new(Place::Device, 64 << 20);
+        let mut rb = Arena::new(Place::Readback, 64 << 20);
+        let n = NMAX;
+        let np = NMAX * hp.top_k;
+        let s = &mut scratch;
+        let bufs = Bufs {
+            x: alloc_f32(s, &g, n * D)?,
+            inp: {
+                let all = alloc_f32(s, &g, 3 * n * D)?;
+                [all.sub(0, n * D * 4), all.sub(n * D * 4, n * D * 4), all.sub(2 * n * D * 4, n * D * 4)]
+            },
+            nrm: [alloc_f32(s, &g, n * D)?, alloc_f32(s, &g, n * D)?, alloc_f32(s, &g, n * D)?],
+            msgs: alloc_f32(s, &g, 4 * n * D)?,
+            cg: alloc_f32(s, &g, n * 2 * D)?,
+            cgate: alloc_f32(s, &g, n * 64)?,
+            cgain: alloc_f32(s, &g, n * D)?,
+            cforget: alloc_f32(s, &g, n * D)?,
+            q: alloc_f32(s, &g, n * 3072)?,
+            k: alloc_f32(s, &g, n * 1024)?,
+            v: alloc_f32(s, &g, n * 1024)?,
+            r: alloc_f32(s, &g, n * 384)?,
+            gte: alloc_f32(s, &g, n * 3072)?,
+            sink: alloc_f32(s, &g, n * 24)?,
+            kdyn: alloc_f32(s, &g, n * 32)?,
+            vdyn: alloc_f32(s, &g, n * 32)?,
+            kpre: alloc_f32(s, &g, n * 1024)?,
+            vpre: alloc_f32(s, &g, n * 1024)?,
+            tab: alloc_f32(s, &g, n * 24 * (hp.extent + 1))?,
+            bkv: s.alloc(&g, 2 * plane_bytes(NMAX))?,
+            part: s.alloc(&g, PART_BYTES)?,
+            att: alloc_f32(s, &g, n * 3072)?,
+            opre: alloc_f32(s, &g, n * D)?,
+            o: alloc_f32(s, &g, n * D)?,
+            mx: alloc_f32(s, &g, n * D)?,
+            xn: alloc_f32(s, &g, n * D)?,
+            rlog: alloc_f32(s, &g, n * hp.n_exp)?,
+            ids: s.alloc(&g, np * 4)?,
+            rw: alloc_f32(s, &g, np)?,
+            gu: alloc_f32(s, &g, np * 2 * hp.ff)?,
+            act: alloc_f32(s, &g, np * hp.ff)?,
+            dn: alloc_f32(s, &g, np * D)?,
+            moe: alloc_f32(s, &g, n * D)?,
+            fo: alloc_f32(s, &g, n * D)?,
+            hn: alloc_f32(s, &g, n * D)?,
+            hg: alloc_f32(s, &g, NOUT * D)?,
+            logits: if idx == 0 { rb.alloc(&g, NOUT * hp.vocab * 4)? } else { rb.alloc(&g, 256)? },
+            ones: {
+                let o = bar.alloc(&g, 4 * 4096)?;
+                o.write(0, &[1.0f32; 4096]);
+                o
+            },
+        };
+        let vb = n * D * 4;
+        let mut mb = vec![];
+        for m in 0..NMB {
+            let tick = bar.alloc(&g, TICK_WORDS * 4)?;
+            let emb = if idx == 0 { bar.alloc(&g, vb)? } else { bar.alloc(&g, 256)? };
+            let b = [s.alloc(&g, vb)?, s.alloc(&g, vb)?, s.alloc(&g, vb)?, s.alloc(&g, vb)?];
+            let bank_b12 = s.alloc(&g, vb)?;
+            let bank_out = s.alloc(&g, vb)?;
+            let pre_out = s.alloc(&g, vb)?;
+            // exchange: per microbatch slot, 3 vectors A->B then 2 vectors B->A
+            let xsl = |off: usize, bytes: usize| -> Slice { Slice { addr: 0, ptr: unsafe { xmem.ptr.add(off) }, bytes, buf: vk::Buffer::null(), off } };
+            let base = m * 5 * vb;
+            mb.push(MbBufs { tick, emb, b, bank_b12, bank_out, pre_out, xa2b: xsl(base, 3 * vb), xb2a: xsl(base + 3 * vb, 2 * vb) });
+        }
+        // import the exchange area into this device and fix up the slices
+        let imp = g.import_host(xmem.ptr, xmem.bytes)?;
+        for m in mb.iter_mut() {
+            for sl in [&mut m.xa2b, &mut m.xb2a] {
+                sl.addr = imp.addr + sl.off as u64;
+                sl.buf = imp.buf;
+            }
+        }
+        let rings = s.alloc(&g, nres * 20 * 2 * plane_bytes(RING))?;
+        let conv = s.alloc(&g, 24 * nres * 3 * CONV_C * 4)?;
+        let pt = bar.alloc(&g, nres * MAXPAGES * 4)?;
+        pt.write(0, &vec![0u32; nres * MAXPAGES]);
+        // the pool takes what is left (minus a reserve), in one allocation
+        let used = w.arena.allocated + scratch.allocated + bar.allocated;
+        let total = g.vram_total() as usize;
+        let reserve = 160 << 20;
+        let fit = total.saturating_sub(used + reserve) / PAGE_BYTES;
+        let npages = pool_pages.unwrap_or(fit).min(fit).min(0xFFFF_0000 / PAGE_BYTES);
+        ensure!(npages >= 4, "card {idx}: no VRAM left for the KV pool ({} MiB used of {} MiB)", used >> 20, total >> 20);
+        let mut pa = Arena::new(Place::DeviceOnly, 0);
+        let pool = pa.alloc(&g, npages * PAGE_BYTES)?;
+        std::mem::forget(pa);
+        let mut recs = vec![];
+        let mut fences = vec![];
+        for _ in 0..NMB {
+            let mut r = Rec::new(&g, false)?;
+            if debug {
+                r.step = Some((g.cq, g.fence()?));
+            }
+            recs.push(std::cell::RefCell::new(r));
+            fences.push(g.fence()?);
+        }
+        Ok(Card { g, w, scratch, bar, rb, bufs, mb, pool, npages, rings, conv, pt, visits, nres, recs, fences })
+    }
+}
+
+/// Dispatch helpers: one place for push-constant layouts (must match the shaders).
+pub struct K<'a> {
+    pub c: &'a Card,
+    pub hp: &'a Hp,
+    pub tick: u64,
+    pub n: usize,
+}
+
+impl K<'_> {
+    fn g(&self) -> &Gpu {
+        &self.c.g
+    }
+
+    pub fn mmv(&self, rec: &mut Rec, t: &Tensor, x: u64, y: u64, acc: bool) -> Result<()> {
+        let m = t.rows();
+        let kdim = t.k();
+        let groups = ((m.min(32768)) as u32, m.div_ceil(32768) as u32, 1);
+        let mut b0 = 0;
+        while b0 < self.n {
+            let nb = (self.n - b0).min(16).next_power_of_two() as u32;
+            let p = self.g().pipe("mmv", &[t.fmt, nb, 0])?;
+            let push = Push::new()
+                .p(t.addr)
+                .p(x)
+                .p(y)
+                .p(self.tick)
+                .p(0)
+                .p(0)
+                .u(t.row_bytes as u32)
+                .u(kdim as u32)
+                .u(m as u32)
+                .u(self.n as u32)
+                .u(kdim as u32)
+                .u(m as u32)
+                .u(1)
+                .u(0)
+                .u(b0 as u32)
+                .u(acc as u32)
+                .f(1.0)
+                .u(0);
+            rec.dispatch(self.g(), &p, &push, groups);
+            b0 += 16;
+        }
+        Ok(())
+    }
+
+    /// Expert mat-vec over (row, expert) pairs: x row = pair / xdiv.
+    pub fn mmv_moe(&self, rec: &mut Rec, t: &Tensor, scale: Option<&Tensor>, x: u64, xdiv: u32, y: u64) -> Result<()> {
+        let m = t.rows();
+        let kdim = t.k();
+        let pairs = (self.n * self.hp.top_k) as u32;
+        let p = self.g().pipe("mmv", &[t.fmt, 1, 1])?;
+        let push = Push::new()
+            .p(t.addr)
+            .p(x)
+            .p(y)
+            .p(self.tick)
+            .p(self.c.bufs.ids.addr)
+            .p(scale.map_or(self.c.bufs.ones.addr, |s| s.addr))
+            .u(t.row_bytes as u32)
+            .u(kdim as u32)
+            .u(m as u32)
+            .u(pairs)
+            .u(kdim as u32)
+            .u(m as u32)
+            .u(xdiv)
+            .u(t.expert_bytes as u32)
+            .u(0)
+            .u(0)
+            .f(1.0)
+            .u(self.hp.top_k as u32);
+        rec.dispatch(self.g(), &p, &push, (m.min(32768) as u32, m.div_ceil(32768) as u32, pairs));
+        Ok(())
+    }
+
+    pub fn rmsnorm(&self, rec: &mut Rec, x: u64, y: u64, w: Option<&Tensor>, d: usize) -> Result<()> {
+        let p = self.g().pipe("rmsnorm", &[])?;
+        let push = Push::new().p(x).p(y).p(w.map_or(self.c.bufs.ones.addr, |t| t.addr)).p(self.tick).u(self.n as u32).u(d as u32).u(d as u32).u(d as u32).f(self.hp.eps);
+        rec.dispatch(self.g(), &p, &push, (self.n as u32, 1, 1));
+        Ok(())
+    }
+
+    /// mode 0 y = a*sigmoid(b), 1 y = a+b, 2 y = a, 3 y = a*s
+    pub fn ew(&self, rec: &mut Rec, mode: u32, a: u64, b: u64, y: u64, d: usize, s: f32) -> Result<()> {
+        let p = self.g().pipe("ew", &[])?;
+        let b = if b == 0 { a } else { b };
+        let push = Push::new().p(a).p(b).p(y).p(self.tick).u(self.n as u32).u(d as u32).u(d as u32).u(d as u32).u(d as u32).u(mode).f(s);
+        rec.dispatch(self.g(), &p, &push, (d.div_ceil(256) as u32, self.n as u32, 1));
+        Ok(())
+    }
+
+    pub fn copy(&self, rec: &mut Rec, src: &Slice, dst: &Slice, floats_per_row: usize) {
+        rec.copy(self.g(), src, dst, self.n * floats_per_row * 4);
+    }
+
+    pub fn mix(&self, rec: &mut Rec, states: &[u64], q: u64, nq: usize, dst: u64, ostride: usize) -> Result<()> {
+        ensure!(states.len() <= 6 && nq <= 4);
+        let p = self.g().pipe("mix", &[])?;
+        let mut push = Push::new();
+        for i in 0..6 {
+            push = push.p(states.get(i).copied().unwrap_or(states[0]));
+        }
+        push = push.p(q).p(dst).p(self.tick).u(states.len() as u32).u(nq as u32).u(D as u32).u(D as u32).u(D as u32).u(ostride as u32).u(self.n as u32);
+        rec.dispatch(self.g(), &p, &push, (self.n as u32, 1, 1));
+        Ok(())
+    }
+}
+
+impl Engine {
+    pub fn new(path: &std::path::Path, pci: [&str; 2], nres: usize, pool_pages: Option<usize>) -> Result<Engine> {
+        let model = Model::open(path)?;
+        let hp = model.hp.clone();
+        let inst = Instance::new()?;
+        let xmem = HostMem::new(NMB * 5 * NMAX * D * 4)?;
+        let a = Card::new(&inst, pci[0], 0, &model, &xmem, nres, pool_pages)?;
+        let b = Card::new(&inst, pci[1], 1, &model, &xmem, nres, pool_pages)?;
+        let prof = std::env::var("AUX_PROF").is_ok_and(|v| v == "1");
+        Ok(Engine { dbg: Default::default(), hp, model, cards: [a, b], _xmem: xmem, prof, profile: Default::default() })
+    }
+
+    pub fn npages(&self) -> usize {
+        self.cards[0].npages.min(self.cards[1].npages)
+    }
+
+    /// Write the page table of resident sequence `res` on both cards.
+    pub fn set_pages(&self, res: usize, pages: &[u32]) {
+        for c in &self.cards {
+            c.pt.write(res * MAXPAGES, pages);
+        }
+    }
+
+    /// Zero the conv state of resident index `res` (a new sequence).
+    pub fn reset_res(&mut self, res: usize) -> Result<()> {
+        for ci in 0..2 {
+            let c = &self.cards[ci];
+            let g = &c.g;
+            let mut rec = Rec::new(g, false)?;
+            rec.begin(g, false)?;
+            let per = 3 * CONV_C * 4;
+            for slot in 0..24 {
+                let off = (slot * c.nres + res) * per;
+                unsafe { g.device.cmd_fill_buffer(rec.cb, c.conv.buf, (c.conv.off + off) as u64, per as u64, 0) };
+            }
+            rec.end(g)?;
+            let f = g.fence()?;
+            gpu::submit(g, g.cq, rec.cb, f)?;
+            gpu::wait(g, f, 0)?;
+            unsafe {
+                g.device.destroy_fence(f, None);
+                g.device.free_command_buffers(g.pool, &[rec.cb]);
+            }
+        }
+        Ok(())
+    }
+
+    /// Fill the tick block of microbatch slot `m` on both cards and A's embeddings.
+    fn write_tick(&mut self, m: usize, b: &Batch) -> Result<()> {
+        let n = b.rows.len();
+        ensure!(n > 0 && n <= NMAX && b.outs.len() <= NOUT, "batch of {n} rows / {} outputs", b.outs.len());
+        let mut w = vec![0u32; TICK_WORDS];
+        w[0] = n as u32;
+        w[2] = b.outs.len() as u32;
+        // rows of a sequence must be contiguous with consecutive positions
+        let mut i = 0;
+        let mut nseq = 0;
+        let mut maxkeys_full = 0usize;
+        let mut maxkeys_swa = 0usize;
+        while i < n {
+            let (res, pos0, _) = b.rows[i];
+            let mut j = i;
+            while j < n && b.rows[j].0 == res {
+                ensure!(b.rows[j].1 == pos0 + (j - i) as u32, "rows of a sequence must have consecutive positions");
+                j += 1;
+            }
+            nseq += 1;
+            for r in i..j {
+                let pos = b.rows[r].1 as usize;
+                maxkeys_full = maxkeys_full.max(pos + 1);
+                maxkeys_swa = maxkeys_swa.max((pos + 1).min(self.hp.window));
+                let o = TICK_ROWS + r * ROWD;
+                w[o] = res as u32;
+                w[o + 1] = pos as u32;
+                w[o + 2] = pos0;
+                w[o + 3] = i as u32;
+                w[o + 4] = (j - i) as u32;
+                w[o + 7] = res as u32;
+            }
+            i = j;
+        }
+        w[1] = nseq;
+        for (k, &r) in b.outs.iter().enumerate() {
+            w[OUTS_OFF + k] = r as u32;
+        }
+        let chunking = |maxkeys: usize| -> (u32, u32) {
+            let nch_max = (PART_BYTES / (n * 8 * 392 * 4)).max(1);
+            let ck = maxkeys.div_ceil(nch_max).max(256).next_multiple_of(256);
+            (ck as u32, maxkeys.div_ceil(ck) as u32)
+        };
+        let (ckf, nchf) = chunking(maxkeys_full);
+        let (cks, nchs) = chunking(maxkeys_swa);
+        w[4] = ckf;
+        w[5] = nchf;
+        w[6] = cks;
+        w[7] = nchs;
+        for c in &self.cards {
+            let pt0 = c.pt.addr;
+            let mut wc = w.clone();
+            for r in 0..n {
+                let o = TICK_ROWS + r * ROWD;
+                let a = pt0 + (wc[o] as u64) * (MAXPAGES as u64 * 4);
+                wc[o + 5] = a as u32;
+                wc[o + 6] = (a >> 32) as u32;
+            }
+            c.mb[m].tick.write(0, &wc);
+        }
+        // embeddings (host dequant) into A's BAR buffer
+        let mut row = vec![0f32; D];
+        let emb = &self.cards[0].mb[m].emb;
+        for (r, &(_, _, tok)) in b.rows.iter().enumerate() {
+            self.model.embed_row(tok, &mut row)?;
+            emb.write(r * D, &row);
+        }
+        Ok(())
+    }
+
+    /// Record one slot visit.
+    fn visit(&self, k: &K, rec: &mut Rec, m: usize, v: &Visit) -> Result<()> {
+        let c = k.c;
+        let hp = &self.hp;
+        let b = &c.bufs;
+        let mbb = &c.mb[m];
+        let lw = &c.w.layers[&v.ip];
+        *self.dbg.lock().unwrap() = format!("slot {} (layer {} pass {})", v.slot, v.ip, v.pass);
+        let full = matches!(v.kind, Kind::Full(_));
+        let messages = v.pass > 1;
+        let g = &c.g;
+        rec.tag = None;
+        // residual blocks before this layer (attention input) and after its push (FFN input)
+        let blocks_before: Vec<u64> = (0..4).filter(|&j| 6 * j < v.ip).map(|j| mbb.b[j].addr).collect();
+        let blocks_after: Vec<u64> = (0..4).filter(|&j| 6 * j <= v.ip).map(|j| mbb.b[j].addr).collect();
+
+        // loop messages: mix(bank = [b12 of the previous pass], previous pass output) with 4 queries (q, k, v, ffn)
+        if messages {
+            k.mix(rec, &[mbb.bank_b12.addr, mbb.bank_out.addr], lw.get("loop_msg_query.weight").addr, 4, b.msgs.addr, NMAX * D)?;
+        }
+        let msg = |j: usize| b.msgs.addr + (j * NMAX * D * 4) as u64;
+
+        // attention inputs
+        let nq = if full { 3 } else { 1 };
+        let mut src = [b.x.addr; 3];
+        if let Some(rq) = lw.opt("attn_res_query.weight") {
+            k.mix(rec, &[blocks_before.as_slice(), &[b.x.addr]].concat(), rq.addr, nq, b.inp[0].addr, NMAX * D)?;
+            for j in 0..3 {
+                src[j] = b.inp[if full { j } else { 0 }].addr;
+            }
+        }
+        if messages {
+            // the controls make the three inputs differ: give each its own buffer
+            for j in 0..3 {
+                if src[j] != b.inp[j].addr {
+                    k.ew(rec, 2, src[j], 0, b.inp[j].addr, D, 0.0)?;
+                    src[j] = b.inp[j].addr;
+                }
+            }
+            for j in 0..3 {
+                self.control(k, rec, lw, j, src[j], msg(j))?;
+            }
+        }
+        let nrm = if full {
+            k.rmsnorm(rec, src[0], b.nrm[0].addr, Some(lw.get("attn_q_inp_norm.weight")), D)?;
+            k.rmsnorm(rec, src[1], b.nrm[1].addr, Some(lw.get("attn_k_inp_norm.weight")), D)?;
+            k.rmsnorm(rec, src[2], b.nrm[2].addr, Some(lw.get("attn_v_inp_norm.weight")), D)?;
+            [b.nrm[0].addr, b.nrm[1].addr, b.nrm[2].addr]
+        } else if messages {
+            for j in 0..3 {
+                k.rmsnorm(rec, src[j], b.nrm[j].addr, Some(lw.get("attn_norm.weight")), D)?;
+            }
+            [b.nrm[0].addr, b.nrm[1].addr, b.nrm[2].addr]
+        } else {
+            k.rmsnorm(rec, src[0], b.nrm[0].addr, Some(lw.get("attn_norm.weight")), D)?;
+            [b.nrm[0].addr; 3]
+        };
+
+        // projections
+        k.mmv(rec, lw.get("attn_q.weight"), nrm[0], b.q.addr, false)?;
+        k.mmv(rec, lw.get("attn_rel.weight"), nrm[0], b.r.addr, false)?;
+        k.mmv(rec, lw.get("attn_gate.weight"), nrm[0], b.gte.addr, false)?;
+        k.mmv(rec, lw.get("attn_sink_proj.weight"), nrm[0], b.sink.addr, false)?;
+        k.mmv(rec, lw.get("attn_k.weight"), nrm[1], b.kpre.addr, false)?;
+        k.mmv(rec, lw.get("attn_v.weight"), nrm[2], b.vpre.addr, false)?;
+        if full {
+            k.mmv(rec, lw.get("attn_k_conv_proj.weight"), nrm[1], b.kdyn.addr, false)?;
+            k.mmv(rec, lw.get("attn_v_conv_proj.weight"), nrm[2], b.vdyn.addr, false)?;
+        }
+        // short convolutions on K and V (dynamic taps on full-attention layers)
+        let cnorm = if full { 1.0 / 3.0 } else { 1.0 / 5f32.sqrt() };
+        self.conv(k, rec, v, b.kpre.addr, b.k.addr, lw.get("attn_k_conv.weight").addr, if full { b.kdyn.addr } else { 0 }, 1024, 0, cnorm)?;
+        self.conv(k, rec, v, b.vpre.addr, b.v.addr, lw.get("attn_v_conv.weight").addr, if full { b.vdyn.addr } else { 0 }, 1024, 1024, cnorm)?;
+
+        // clip / norm, relative bias table, batch KV, attention
+        let p = g.pipe("qkvr", &[])?;
+        let push = Push::new()
+            .p(b.q.addr)
+            .p(b.k.addr)
+            .p(b.v.addr)
+            .p(b.r.addr)
+            .p(lw.get("attn_q_clip.weight").addr)
+            .p(lw.get("attn_rel_clip.weight").addr)
+            .p(k.tick)
+            .u(full as u32)
+            .f(hp.qk_clip)
+            .f(hp.rel_clip)
+            .f(hp.eps)
+            .f(hp.log_alpha)
+            .f(hp.log_floor);
+        rec.dispatch(g, &p, &push, (k.n as u32, 64, 1));
+        let p = g.pipe("reltab", &[])?;
+        let push = Push::new().p(b.r.addr).p(b.sink.addr).p(lw.get("attn_rel_bias.weight").addr).p(b.tab.addr).p(k.tick).u(hp.extent as u32);
+        rec.dispatch(g, &p, &push, (k.n as u32, 24, 1));
+        let p = g.pipe("kvq", &[])?;
+        let push = Push::new().p(b.k.addr).p(b.v.addr).p(b.bkv.addr).p(k.tick).u(NMAX as u32);
+        rec.dispatch(g, &p, &push, (k.n as u32, 1, 1));
+
+        let (kind, slot, base, which, window) = match v.kind {
+            Kind::Full(i) => (0u32, i as u32, c.pool.addr, 0u32, 0u32),
+            Kind::Swa(i) => (1u32, i as u32, c.rings.addr, 1u32, hp.window as u32),
+        };
+        let tw: Vec<u32> = c.mb[m].tick.read(0, 8);
+        let nch = if which == 0 { tw[5] } else { tw[7] };
+        let p = g.pipe("attn", &[])?;
+        let push = Push::new()
+            .p(b.q.addr)
+            .p(b.tab.addr)
+            .p(b.bkv.addr)
+            .p(base)
+            .p(b.part.addr)
+            .p(k.tick)
+            .u(NMAX as u32)
+            .u(kind)
+            .u(slot)
+            .u(20)
+            .u(RING as u32)
+            .u(window)
+            .u(hp.extent as u32)
+            .u(which)
+            .f(1.0 / (hp.hd as f32).sqrt());
+        rec.dispatch(g, &p, &push, (nch, 8, k.n as u32));
+        let p = g.pipe("attn_merge", &[])?;
+        let push = Push::new().p(b.part.addr).p(b.att.addr).p(k.tick).u(window).u(which);
+        rec.dispatch(g, &p, &push, (k.n as u32, 24, 1));
+        let p = g.pipe("kv_commit", &[])?;
+        let push = Push::new().p(b.bkv.addr).p(base).p(k.tick).u(NMAX as u32).u(kind).u(slot).u(20).u(RING as u32);
+        rec.dispatch(g, &p, &push, (k.n as u32, 1, 1));
+
+        // gate, output projection, post-attention convolution
+        k.ew(rec, 0, b.att.addr, b.gte.addr, b.att.addr, 3072, 0.0)?;
+        k.mmv(rec, lw.get("attn_output.weight"), b.att.addr, b.opre.addr, false)?;
+        self.conv(k, rec, v, b.opre.addr, b.o.addr, lw.get("attn_post_conv.weight").addr, 0, D, 2048, 1.0 / 5f32.sqrt())?;
+
+        // residual: the first layer of a block starts a new stream, its input joins the blocks
+        if v.ip % hp.block == 0 {
+            k.copy(rec, &b.x, &mbb.b[v.ip / 6], D);
+            k.copy(rec, &b.o, &b.x, D);
+        } else {
+            k.ew(rec, 1, b.x.addr, b.o.addr, b.x.addr, D, 0.0)?;
+        }
+
+        // MoE
+        k.mix(rec, &[blocks_after.as_slice(), &[b.x.addr]].concat(), lw.get("ffn_res_query.weight").addr, 1, b.mx.addr, NMAX * D)?;
+        if messages {
+            self.control(k, rec, lw, 3, b.mx.addr, msg(3))?;
+        }
+        k.rmsnorm(rec, b.mx.addr, b.xn.addr, Some(lw.get("ffn_norm.weight")), D)?;
+        k.mmv(rec, lw.get("ffn_gate_inp.weight"), b.xn.addr, b.rlog.addr, false)?;
+        let p = g.pipe("router", &[])?;
+        let push = Push::new()
+            .p(b.rlog.addr)
+            .p(lw.get("exp_probs_b.bias").addr)
+            .p(b.ids.addr)
+            .p(b.rw.addr)
+            .p(k.tick)
+            .u(hp.n_exp as u32)
+            .u(hp.top_k as u32)
+            .f(hp.wscale)
+            .f(1e-20);
+        rec.dispatch(g, &p, &push, (k.n as u32, 1, 1));
+        k.mmv_moe(rec, lw.get("ffn_gate_up_exps.weight"), lw.opt("ffn_gate_up_exps.scale"), b.xn.addr, hp.top_k as u32, b.gu.addr)?;
+        let p = g.pipe("situ", &[])?;
+        let push = Push::new().p(b.gu.addr).p(b.act.addr).p(k.tick).u(hp.ff as u32).u(hp.top_k as u32).f(hp.situ_beta).f(hp.situ_lb);
+        rec.dispatch(g, &p, &push, (hp.ff.div_ceil(256) as u32, (k.n * hp.top_k) as u32, 1));
+        k.mmv_moe(rec, lw.get("ffn_down_exps.weight"), lw.opt("ffn_down_exps.scale"), b.act.addr, 1, b.dn.addr)?;
+        let p = g.pipe("combine", &[])?;
+        let push = Push::new().p(b.dn.addr).p(b.rw.addr).p(b.moe.addr).p(k.tick).u(D as u32).u(hp.top_k as u32);
+        rec.dispatch(g, &p, &push, (D.div_ceil(256) as u32, k.n as u32, 1));
+        self.conv(k, rec, v, b.moe.addr, b.fo.addr, lw.get("ffn_post_conv.weight").addr, 0, D, 2048 + D, 1.0 / 5f32.sqrt())?;
+        k.ew(rec, 1, b.x.addr, b.fo.addr, b.x.addr, D, 0.0)?;
+        Ok(())
+    }
+
+    /// Loop control gate `j` (0 q, 1 k, 2 v, 3 ffn) applied in place to `cur` with message `msg`.
+    fn control(&self, k: &K, rec: &mut Rec, lw: &crate::model::Layer, j: usize, cur: u64, msg: u64) -> Result<()> {
+        let b = &k.c.bufs;
+        let g = &k.c.g;
+        let name = ["q", "k", "v", "ffn"][j];
+        let p = g.pipe("ctrl", &[])?;
+        let push = Push::new().p(cur).p(msg).p(b.cg.addr).p(b.cgain.addr).p(b.cforget.addr).p(k.tick).u(D as u32).u(D as u32).u(D as u32).u(0);
+        rec.dispatch(g, &p, &push, (k.n as u32, 1, 1));
+        k.mmv(rec, lw.get(&format!("loop_{name}_ctrl_down.weight")), b.cg.addr, b.cgate.addr, false)?;
+        k.mmv(rec, lw.get(&format!("loop_{name}_ctrl_gain.weight")), b.cgate.addr, b.cgain.addr, false)?;
+        k.mmv(rec, lw.get(&format!("loop_{name}_ctrl_forget.weight")), b.cgate.addr, b.cforget.addr, false)?;
+        let push = Push::new().p(cur).p(msg).p(b.cg.addr).p(b.cgain.addr).p(b.cforget.addr).p(k.tick).u(D as u32).u(D as u32).u(D as u32).u(1);
+        rec.dispatch(g, &p, &push, (k.n as u32, 1, 1));
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn conv(&self, k: &K, rec: &mut Rec, v: &Visit, x: u64, y: u64, w: u64, dyn_: u64, ch: usize, coff: usize, norm: f32) -> Result<()> {
+        let c = k.c;
+        let g = &c.g;
+        let p = g.pipe("conv", &[])?;
+        let state = c.conv.addr + (v.conv * c.nres * 3 * CONV_C * 4) as u64;
+        for mode in 0..2u32 {
+            let push = Push::new()
+                .p(x)
+                .p(y)
+                .p(w)
+.p(if dyn_ != 0 { dyn_ } else { x })
+                .p(state)
+                .p(k.tick)
+                .u(ch as u32)
+                .u(coff as u32)
+                .u((3 * CONV_C) as u32)
+                .u(ch as u32)
+                .u(32)
+                .u(if dyn_ != 0 { 128 } else { 0 })
+                .u(mode)
+                .f(norm);
+            rec.dispatch(g, &p, &push, (ch.div_ceil(256) as u32, k.n as u32, 1));
+        }
+        Ok(())
+    }
+
+    /// Record segment `seg` (1..=7) of microbatch slot `m` into the card's recorder.
+    fn record(&self, seg: usize, m: usize, n: usize, nout: usize) -> Result<()> {
+        let ci = if seg % 2 == 1 { 0 } else { 1 };
+        let c = &self.cards[ci];
+        let g = &c.g;
+        let k = K { c, hp: &self.hp, tick: c.mb[m].tick.addr, n };
+        let mut rec_ref = c.recs[m].borrow_mut();
+        let rec = &mut *rec_ref;
+        rec.begin(g, self.prof)?;
+        if rec.step.is_some() {
+            *self.dbg.lock().unwrap() = format!("segment {seg}");
+            let lab = self.dbg.clone();
+            let bb = &c.bufs;
+            let watch: Vec<(&'static str, Slice, usize)> = vec![
+                ("x", bb.x, D),
+                ("q", bb.q, 3072),
+                ("k", bb.k, 1024),
+                ("v", bb.v, 1024),
+                ("att", bb.att, 3072),
+                ("o", bb.o, D),
+                ("xn", bb.xn, D),
+                ("moe", bb.moe, D),
+                ("hn", bb.hn, D),
+                ("inp0", bb.inp[0], D),
+            ];
+            let ids = bb.ids;
+            let card = ci;
+            rec.on_step = Some(Box::new(move |name| {
+                for (wn, sl, w) in &watch {
+                    if sl.ptr.is_null() {
+                        continue;
+                    }
+                    let v: Vec<f32> = sl.read(0, n * w);
+                    if let Some(i) = v.iter().position(|x| !x.is_finite()) {
+                        anyhow::bail!("card {card} {} after {name}: {wn}[{}] = {}", lab.lock().unwrap(), i, v[i]);
+                    }
+                }
+                if !ids.ptr.is_null() {
+                    let v: Vec<u32> = ids.read(0, n * 8);
+                    if let Some(i) = v.iter().position(|&e| e >= 128) {
+                        anyhow::bail!("card {card} {} after {name}: expert id {} at {i}", lab.lock().unwrap(), v[i]);
+                    }
+                }
+                if std::env::var("AUX_TRACE").is_ok() {
+                    eprintln!("card {card} {} {name}", lab.lock().unwrap());
+                }
+                Ok(())
+            }));
+        }
+        let b = &c.bufs;
+        let mbb = &c.mb[m];
+        let vb = NMAX * D * 4;
+        let xv = |s: &Slice, i: usize| s.sub(i * vb, vb);
+        let visits = |lo: usize, hi: usize| c.visits.iter().filter(move |v| v.slot >= lo && v.slot < hi).copied().collect::<Vec<_>>();
+        match seg {
+            1 => {
+                k.rmsnorm(rec, mbb.emb.addr, b.x.addr, Some(&c.w.globals["token_embd_norm.weight"]), D)?;
+                for v in visits(0, 12) {
+                    self.visit(&k, rec, m, &v)?;
+                    if v.ip == 5 {
+                        k.copy(rec, &b.x, &mbb.pre_out, D);
+                    }
+                }
+                k.copy(rec, &b.x, &xv(&mbb.xa2b, 0), D);
+                k.copy(rec, &mbb.b[0], &xv(&mbb.xa2b, 1), D);
+                k.copy(rec, &mbb.b[1], &xv(&mbb.xa2b, 2), D);
+            }
+            3 | 5 => {
+                k.copy(rec, &xv(&mbb.xb2a, 0), &mbb.bank_b12, D);
+                k.copy(rec, &xv(&mbb.xb2a, 1), &mbb.bank_out, D);
+                k.copy(rec, &mbb.pre_out, &b.x, D);
+                let lo = if seg == 3 { 24 } else { 36 };
+                for v in visits(lo, lo + 6) {
+                    self.visit(&k, rec, m, &v)?;
+                }
+                k.copy(rec, &b.x, &xv(&mbb.xa2b, 0), D);
+            }
+            2 | 4 | 6 => {
+                k.copy(rec, &xv(&mbb.xa2b, 0), &b.x, D);
+                if seg == 2 {
+                    k.copy(rec, &xv(&mbb.xa2b, 1), &mbb.b[0], D);
+                    k.copy(rec, &xv(&mbb.xa2b, 2), &mbb.b[1], D);
+                }
+                let lo = [0, 0, 12, 0, 30, 0, 42][seg];
+                for v in visits(lo, lo + 6) {
+                    self.visit(&k, rec, m, &v)?;
+                }
+                if seg < 6 {
+                    k.copy(rec, &mbb.b[2], &mbb.bank_b12, D);
+                    k.copy(rec, &b.x, &mbb.bank_out, D);
+                    k.copy(rec, &mbb.bank_b12, &xv(&mbb.xb2a, 0), D);
+                    k.copy(rec, &mbb.bank_out, &xv(&mbb.xb2a, 1), D);
+                } else {
+                    for v in visits(18, 24) {
+                        self.visit(&k, rec, m, &v)?;
+                    }
+                    let blocks: Vec<u64> = (0..4).map(|j| mbb.b[j].addr).chain([b.x.addr]).collect();
+                    k.mix(rec, &blocks, c.w.globals["output_res_query.weight"].addr, 1, b.mx.addr, NMAX * D)?;
+                    k.rmsnorm(rec, b.mx.addr, b.hn.addr, Some(&c.w.globals["output_norm.weight"]), D)?;
+                    k.copy(rec, &b.hn, &xv(&mbb.xb2a, 0), D);
+                }
+            }
+            7 => {
+                k.copy(rec, &xv(&mbb.xb2a, 0), &b.hn, D);
+                if nout > 0 {
+                    let p = g.pipe("gather", &[])?;
+                    let push = Push::new().p(b.hn.addr).p(b.hg.addr).p(k.tick).u(D as u32).u(OUTS_OFF as u32);
+                    rec.dispatch(g, &p, &push, (D.div_ceil(256) as u32, nout as u32, 1));
+                    let kh = K { c, hp: &self.hp, tick: k.tick, n: nout };
+                    let head = &c.w.globals["output.weight"];
+                    if rec.step.is_some() {
+                        eprintln!("head {:x} rows {} rb {} hg {:x} logits {:x} ({} B) nout {nout}", head.addr, head.rows(), head.row_bytes, b.hg.addr, b.logits.addr, b.logits.bytes);
+                    }
+                    // the head reads nout rows: a tick-independent count
+                    let m_rows = head.rows();
+                    let mut b0 = 0;
+                    while b0 < nout {
+                        let nb = (nout - b0).min(16).next_power_of_two() as u32;
+                        let p = g.pipe("mmv", &[head.fmt, nb, 0])?;
+                        let push = Push::new()
+                            .p(head.addr)
+                            .p(b.hg.addr)
+                            .p(b.logits.addr)
+                            .p(k.tick)
+                            .p(b.ids.addr)
+                            .p(b.ones.addr)
+                            .u(head.row_bytes as u32)
+                            .u(head.k() as u32)
+                            .u(m_rows as u32)
+                            .u(nout as u32)
+                            .u(D as u32)
+                            .u(self.hp.vocab as u32)
+                            .u(1)
+                            .u(0)
+                            .u(b0 as u32)
+                            .u(0)
+                            .f(1.0)
+                            .u(0);
+                        rec.dispatch(g, &p, &push, ((m_rows.min(32768)) as u32, m_rows.div_ceil(32768) as u32, 1));
+                        b0 += 16;
+                    }
+                    let _ = kh;
+                    let p = g.pipe("softcap", &[])?;
+                    let push = Push::new().p(b.logits.addr).p(k.tick).u(self.hp.vocab_used as u32).u(self.hp.vocab as u32).f(self.hp.softcap);
+                    rec.dispatch(g, &p, &push, (self.hp.vocab_used.div_ceil(256) as u32, nout as u32, 1));
+                }
+            }
+            _ => unreachable!(),
+        }
+        rec.end(g)?;
+        Ok(())
+    }
+
+    /// Run one microbatch through all seven segments (no pipelining) and return the logits of its output rows.
+    pub fn run(&mut self, batch: &Batch) -> Result<Vec<Vec<f32>>> {
+        let m = 0;
+        self.write_tick(m, batch)?;
+        let n = batch.rows.len();
+        let nout = batch.outs.len();
+        for seg in 1..=7 {
+            self.record(seg, m, n, nout)?;
+            let ci = if seg % 2 == 1 { 0 } else { 1 };
+            let c = &self.cards[ci];
+            gpu::submit(&c.g, c.g.cq, c.recs[m].borrow().cb, c.fences[m])?;
+            gpu::wait(&c.g, c.fences[m], 200)?;
+            if self.prof {
+                let mut p = std::mem::take(&mut self.profile);
+                self.cards[ci].recs[m].borrow().profile(&self.cards[ci].g, &mut p)?;
+                self.profile = p;
+            }
+        }
+        let vocab = self.hp.vocab;
+        let used = self.hp.vocab_used;
+        let lg = &self.cards[0].bufs.logits;
+        Ok((0..nout).map(|i| lg.read::<f32>(i * vocab, used)).collect())
+    }
+}

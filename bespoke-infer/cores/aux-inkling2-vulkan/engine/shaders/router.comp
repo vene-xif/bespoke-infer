@@ -1,0 +1,35 @@
+#version 460
+// MoE routing per row: p = sigmoid(logit), selection by p + bias (top k), weights = p_sel / (sum p_sel + eps) * wscale.
+#include "common.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant, scalar) uniform P { uint64_t logits, bias, ids, w, tick; uint ne, k; float wscale, eps; } p;
+shared float sel[128];
+shared float pr[128];
+shared uint rank[128];
+void main() {
+    uint r = gl_WorkGroupID.x;
+    if (r >= tick_n(p.tick)) return;
+    uint e = gl_LocalInvocationID.x;
+    float pv = sigmoid(F32(p.logits).v[r * p.ne + e]);
+    pr[e] = pv;
+    float sv = pv + F32(p.bias).v[e];
+    sel[e] = isnan(sv) ? -3.0e38 : sv;
+    barrier();
+    uint rk = 0u;
+    float me = sel[e];
+    for (uint o = 0u; o < p.ne; ++o) { float so = sel[o]; rk += (so > me || (so == me && o < e)) ? 1u : 0u; }
+    rank[e] = rk;
+    barrier();
+    if (e == 0u) {
+        uint id[16];
+        for (uint i = 0u; i < 16u; ++i) id[i] = i;
+        float s = 0.0;
+        for (uint o = 0u; o < p.ne; ++o) if (rank[o] < p.k) { id[rank[o]] = o; }
+        for (uint i = 0u; i < p.k; ++i) s += pr[id[i]];
+        float inv = 1.0 / (s + p.eps);
+        for (uint i = 0u; i < p.k; ++i) {
+            U32(p.ids).v[r * p.k + i] = id[i];
+            F32(p.w).v[r * p.k + i] = pr[id[i]] * inv * p.wscale;
+        }
+    }
+}

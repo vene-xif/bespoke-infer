@@ -1,0 +1,27 @@
+#version 460
+// y[r] = x[r] * rsqrt(mean(x[r]^2) + eps) * w (w optional). One workgroup per row.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t x, y, w, tick;
+    uint n, D, ldx, ldy;
+    float eps;
+} p;
+void main() {
+    uint r = gl_WorkGroupID.x;
+    uint n = p.n;
+    if (n == 0u) n = tick_n(p.tick);
+    if (r >= n) return;
+    uint t = gl_LocalInvocationID.x;
+    F32 x = F32(p.x + uint64_t(r) * p.ldx * 4u);
+    F32 y = F32(p.y + uint64_t(r) * p.ldy * 4u);
+    float s = 0.0;
+    for (uint i = t; i < p.D; i += 256u) { float v = x.v[i]; s += v * v; }
+    float tot = wg_sum(s);
+    float sc = 1.0 / sqrt(tot / float(p.D) + p.eps);
+    for (uint i = t; i < p.D; i += 256u) {
+        float v = x.v[i] * sc;
+        v *= F32(p.w).v[i];
+        y.v[i] = v;
+    }
+}

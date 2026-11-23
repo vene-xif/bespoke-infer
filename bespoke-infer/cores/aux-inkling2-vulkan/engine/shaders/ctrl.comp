@@ -1,0 +1,32 @@
+#version 460
+// Loop control gates. mode 0 (pre): g[r] = concat(rmsnorm(cur[r]), rmsnorm(msg[r])) (eps 1e-6), [rows][2D].
+// mode 1 (post): cur[r] = cur - tanh(forget)*cur + tanh(gain)*msg, gain / forget pre-activation [rows][D].
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t cur, msg, g, gain, forget, tick;
+    uint D, ldc, ldm, mode;
+} p;
+void main() {
+    uint r = gl_WorkGroupID.x;
+    if (r >= tick_n(p.tick)) return;
+    uint t = gl_LocalInvocationID.x;
+    F32 c = F32(p.cur + uint64_t(r) * p.ldc * 4u);
+    F32 m = F32(p.msg + uint64_t(r) * p.ldm * 4u);
+    if (p.mode == 0u) {
+        float a = 0.0, b = 0.0;
+        for (uint i = t; i < p.D; i += 256u) { float x = c.v[i], y = m.v[i]; a += x * x; b += y * y; }
+        a = wg_sum(a); b = wg_sum(b);
+        float sa = 1.0 / sqrt(a / float(p.D) + 1e-6);
+        float sb = 1.0 / sqrt(b / float(p.D) + 1e-6);
+        F32 g = F32(p.g + uint64_t(r) * 2u * p.D * 4u);
+        for (uint i = t; i < p.D; i += 256u) { g.v[i] = c.v[i] * sa; g.v[p.D + i] = m.v[i] * sb; }
+    } else {
+        F32 ga = F32(p.gain + uint64_t(r) * p.D * 4u);
+        F32 fo = F32(p.forget + uint64_t(r) * p.D * 4u);
+        for (uint i = t; i < p.D; i += 256u) {
+            float x = c.v[i];
+            c.v[i] = (x - tanh_s(fo.v[i]) * x) + tanh_s(ga.v[i]) * m.v[i];
+        }
+    }
+}
