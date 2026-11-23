@@ -41,8 +41,21 @@ const MOE_TN_GU: u32 = 64;
 const MOE_TN_DN: u32 = 32;
 /// gemm2 expert tiles: (threads along M (rows = 8x), K step) for gate_up (128 rows: the rows' blocks stay in L1
 /// across K steps) and down (256 rows)
-const MOE_GU: (u32, u32) = (16, 32);
+const MOE_GU: (u32, u32) = (16, 16);
 const MOE_DN: (u32, u32) = (32, 16);
+/// gate_up (tokens per item, threads along M, K step), overridable for experiments (AUX_GU=tn,tx,tk)
+fn gu_rm() -> u32 {
+    if moe_gu().0 == 32 { std::env::var("AUX_GU_RM").ok().and_then(|v| v.parse().ok()).unwrap_or(8) } else { 8 }
+}
+fn moe_gu() -> (u32, u32, u32) {
+    std::env::var("AUX_GU")
+        .ok()
+        .and_then(|v| {
+            let x: Vec<u32> = v.split(',').filter_map(|a| a.parse().ok()).collect();
+            (x.len() == 3).then(|| (x[0], x[1], x[2]))
+        })
+        .unwrap_or((MOE_TN_GU, MOE_GU.0, MOE_GU.1))
+}
 /// logit rows per microbatch
 pub const NOUT: usize = 64;
 /// sequence ring capacity: the 1024 window plus slack for rollback
@@ -342,7 +355,7 @@ impl Card {
             plist: s.alloc(&g, np * 4)?,
             pitems: bar.alloc(&g, (4 + 3 * 512) * 4)?,
             pitems2: bar.alloc(&g, (4 + 3 * 512) * 4)?,
-            gsplit: alloc_f32(s, &g, 1 << 22)?,
+            gsplit: alloc_f32(s, &g, NMAX * 6144)?,
             tabs: {
                 let t = crate::tables::words();
                 let o = bar.alloc(&g, t.len() * 4)?;
@@ -574,7 +587,7 @@ impl K<'_> {
             .u(self.hp.top_k as u32)
             .u(self.hp.n_exp as u32)
             .u(row_tiles)
-            .u(MOE_TN_GU)
+            .u(moe_gu().0)
             .u(MOE_TN_DN)
             .u(D.div_ceil(8 * MOE_DN.0 as usize) as u32);
         rec.dispatch(self.g(), &p, &push, (1, 1, 1));
@@ -585,8 +598,17 @@ impl K<'_> {
     pub fn gemm_moe(&self, rec: &mut Rec, t: &Tensor, scale: Option<&Tensor>, x: u64, xdiv: u32, y: u64) -> Result<()> {
         let b = &self.c.bufs;
         // item tiles of 8 tx weight rows x tn tokens (moe_route's row tiles must match)
-        let (tn, items, (tx, tk)) = if xdiv == 1 { (MOE_TN_DN, &b.pitems2, MOE_DN) } else { (MOE_TN_GU, &b.pitems, MOE_GU) };
-        let p = self.g().pipe("gemm2", &[t.fmt, 1, tx, tn * tx / 256, tk])?;
+        let (tn, items, (tx, mut tk)) = if xdiv == 1 { (MOE_TN_DN, &b.pitems2, MOE_DN) } else { (moe_gu().0, &b.pitems, (moe_gu().1, moe_gu().2)) };
+        // IQ2 / IQ3 (gate_up): raw superblocks staged in shared memory, decoded from there
+        let raw = (6..=9).contains(&t.fmt) && std::env::var("AUX_NO_RAW").is_err();
+        if raw {
+            tk = std::env::var("AUX_GU_TK").ok().and_then(|v| v.parse().ok()).unwrap_or(tk);
+        }
+        let ko: u32 = if raw { std::env::var("AUX_GEMM_KO").ok().and_then(|v| v.parse().ok()).unwrap_or(0) } else { 0 };
+        // gate_up items of 32 tokens: 16 rows x 4 tokens per thread (same FMA per shared read as 8 x 8)
+        let rm: u32 = if tn == 32 && xdiv != 1 { std::env::var("AUX_GU_RM").ok().and_then(|v| v.parse().ok()).unwrap_or(8) } else { 8 };
+        let raw = raw && rm == 8;
+        let p = self.g().pipe("gemm2", &[t.fmt, 1, tx, tn * tx / 256, tk, 1, raw as u32, ko, rm])?;
         let push = Push::new()
             .p(t.addr)
             .p(x)
@@ -1010,7 +1032,7 @@ impl Engine {
         rec.dispatch(g, &p, &push, (k.n as u32, 1, 1));
         let prefill = k.n >= gemm_min() && !self.emu;
         if prefill {
-            k.moe_route(rec, (D.div_ceil(8 * MOE_GU.0 as usize)) as u32)?;
+            k.moe_route(rec, (D.div_ceil(gu_rm() as usize * moe_gu().1 as usize)) as u32)?;
             k.gemm_moe(rec, lw.get("ffn_gate_up_exps.weight"), lw.opt("ffn_gate_up_exps.scale"), b.xn.addr, hp.top_k as u32, b.gu.addr)?;
         } else {
             k.mmv_moe(rec, lw.get("ffn_gate_up_exps.weight"), lw.opt("ffn_gate_up_exps.scale"), b.xn.addr, hp.top_k as u32, b.gu.addr)?;
