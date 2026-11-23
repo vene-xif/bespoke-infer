@@ -954,7 +954,13 @@ impl Engine {
         if kind == 0 || k.n + 1024 <= RING {
             rec.group_begin();
         }
-        rec.dispatch_indirect(g, &p, &push, &c.mb[m].tick.sub(if which == 0 { 32 } else { 48 }, 12));
+        if k.n >= gemm_min() && !self.emu && std::env::var("AUX_NO_ATTN_PF").is_err() {
+            // prefill: tiles of 21 rows read each key once per tile (attn2 reads it once per row)
+            let pp = g.pipe("attn_pf", &c.kvf.spec())?;
+            rec.dispatch(g, &pp, &push, (k.n.div_ceil(21) as u32, 8, 1));
+        } else {
+            rec.dispatch_indirect(g, &p, &push, &c.mb[m].tick.sub(if which == 0 { 32 } else { 48 }, 12));
+        }
         let pc = g.pipe("kv_commit", &c.kvf.spec())?;
         let pushc = Push::new().p(b.bkv.addr).p(base).p(k.tick).u(NMAX as u32).u(kind).u(slot).u(20).u(RING as u32);
         rec.dispatch(g, &pc, &pushc, (k.n as u32, 1, 1));

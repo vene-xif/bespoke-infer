@@ -1,0 +1,134 @@
+#version 460
+// Prefill attention, tiled over query rows. Workgroup (tile of RT = 21 rows, kv head g): the 63 query vectors (21
+// rows x 3 heads of g) take 4 lanes each (lane owns 32 dims, q and the output accumulator in registers; 252 of 256
+// threads). Keys are dequantized KB at a time (K and V, scales applied) into shared memory, once per tile instead of
+// once per row (KB keys per step), and every query runs an online softmax over the keys its row may see (lo..pos, sliding window
+// included). Rows of different sequences in one tile are handled in turn (one segment of same-sequence rows at a
+// time). Output: attn2's partial format; the whole range goes to chunk 0, chunks 1.. of the row are written empty.
+#include "kv.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t q, tab, bkv, base, part, tick;
+    uint nmax, kind, slot, nsw, ring;
+    uint window, extent, which;
+    float scale;
+} p;
+#define RT 21u
+#define KB 16u
+// 128 dims as 4 slices of 8 vec4, slice stride 9 vec4: the 4 lanes of a query read different banks
+shared vec4 Ks[KB][36];
+shared vec4 Vs[KB][36];
+uint sidx(uint v4) { return (v4 >> 3) * 9u + (v4 & 7u); }
+shared float Tb[3u * RT][KB + 1u];   // relative bias of (query, key) for the staged block
+shared uint seg_end;
+
+void main() {
+    uint tile = gl_WorkGroupID.x, g = gl_WorkGroupID.y;
+    uint n = tick_n(p.tick);
+    uint r_lo = tile * RT;
+    if (r_lo >= n) return;
+    uint r_hi = min(n, r_lo + RT);
+    uint ck = U32(p.tick).v[4u + 2u * p.which], nch = U32(p.tick).v[5u + 2u * p.which];
+    uint t = gl_LocalInvocationID.x;
+    uint qi = t >> 2, sl = t & 3u;              // query index (row i = qi / 3, head j = qi % 3), dim slice
+    uint ri = qi / 3u, hj = qi % 3u;
+    bool qlive = qi < 3u * RT;
+    uint start = r_lo;
+    while (start < r_hi) {
+        // segment: rows start.. with the same sequence (the rows of one sequence are contiguous)
+        uint seq = row_seq(p.tick, start);
+        if (t == 0u) {
+            uint e = start + 1u;
+            while (e < r_hi && row_seq(p.tick, e) == seq) e++;
+            seg_end = e;
+        }
+        barrier();
+        uint send = seg_end;
+        barrier();
+        uint r = r_lo + ri;
+        bool live = qlive && r >= start && r < send;
+        uint base = row_base(p.tick, start), r0 = row_r0(p.tick, start);
+        uint64_t pt = row_pt(p.tick, start);
+        uint rs = row_ring(p.tick, start);
+        uint pos_first = row_pos(p.tick, start), pos_last = row_pos(p.tick, send - 1u);
+        uint klo = (p.window != 0u && pos_first + 1u > p.window) ? pos_first + 1u - p.window : 0u;
+        uint khi = pos_last + 1u;
+        uint pos = live ? row_pos(p.tick, r) : 0u;
+        uint lo = (p.window != 0u && pos + 1u > p.window) ? pos + 1u - p.window : 0u;
+        vec4 qv[8];
+        for (uint e = 0u; e < 8u; ++e) qv[e] = live ? V4(p.q + (uint64_t(r) * 3072u + (g * 3u + hj) * 128u + sl * 32u) * 4u).v[e] : vec4(0.0);
+        vec4 acc[8];
+        for (uint e = 0u; e < 8u; ++e) acc[e] = vec4(0.0);
+        float m = -1e30, l = 0.0;
+        uint64_t tabr = (uint64_t(r) * 24u + g * 3u + hj) * (p.extent + 1u);
+        Cache cc = Cache(p.base, p.kind, p.slot, p.nsw, p.ring);
+        for (uint kb = klo; kb < khi; kb += KB) {
+            barrier();
+            // stage K and V of keys kb..kb+KB-1: KB keys x 16 slices of 8 dims x (K, V), KB / 8 per thread
+            for (uint s = 0u; s < KB / 8u; ++s) {
+                uint idx = t + 256u * s;
+                uint kv = idx / (16u * KB), key = (idx >> 4) % KB, l8 = idx & 15u;
+                uint kpos = kb + key;
+                float v[8];
+                for (uint e = 0u; e < 8u; ++e) v[e] = 0.0;
+                if (kpos < khi) {
+                    uint64_t plane;
+                    uint cap, ci;
+                    if (kpos < base) {
+                        cache_loc(cc, pt, rs, kv, kpos, plane, cap, ci);
+                    } else {
+                        plane = batch_plane(p.bkv, p.nmax, kv);
+                        cap = p.nmax; ci = r0 + (kpos - base);
+                    }
+                    kv_load8(kv, kv_data(plane, cap, kv, g, ci), l8, v);
+                    float sc = f16_at(kv_scale(plane, cap, kv, g, ci) + (l8 >> 2) * 2u);
+                    for (uint e = 0u; e < 8u; ++e) v[e] *= sc;
+                }
+                vec4 a = vec4(v[0], v[1], v[2], v[3]), b = vec4(v[4], v[5], v[6], v[7]);
+                if (kv == 0u) { Ks[key][sidx(2u * l8)] = a; Ks[key][sidx(2u * l8 + 1u)] = b; }
+                else { Vs[key][sidx(2u * l8)] = a; Vs[key][sidx(2u * l8 + 1u)] = b; }
+            }
+            // relative bias for this query's keys of the block (4 lanes x KB / 4 keys), loaded with the K / V staging
+            if (live) {
+                for (uint e = 0u; e < KB / 4u; ++e) {
+                    uint key = sl * (KB / 4u) + e, kpos = kb + key;
+                    Tb[qi][key] = kpos <= pos ? ldf(p.tab, tabr + min(pos - kpos, p.extent)) : 0.0;
+                }
+            }
+            barrier();
+            if (qlive) {
+                for (uint key = 0u; key < KB; ++key) {
+                    uint kpos = kb + key;
+                    float d = 0.0;
+                    for (uint e = 0u; e < 8u; ++e) d += dot(qv[e], Ks[key][sl * 9u + e]);
+                    d += subgroupShuffleXor(d, 1u);
+                    d += subgroupShuffleXor(d, 2u);
+                    if (!live || kpos < lo || kpos > pos) continue;
+                    float sc = d * p.scale + Tb[qi][key];
+                    float mn = max(m, sc);
+                    float corr = exp(m - mn), pp = exp(sc - mn);
+                    l = l * corr + pp;
+                    for (uint e = 0u; e < 8u; ++e) acc[e] = acc[e] * corr + pp * Vs[key][sl * 9u + e];
+                    m = mn;
+                }
+            }
+        }
+        if (live) {
+            uint nk = pos + 1u - lo;
+            uint chunks = ck == 0u ? 0u : min((nk + ck - 1u) / ck, nch);
+            uint64_t b0 = (uint64_t(r) * 8u + g) * nch;
+            F32 dst = F32(p.part + b0 * 392u * 4u);
+            if (sl == 0u) { dst.v[hj] = m; dst.v[3u + hj] = l; }
+            for (uint e = 0u; e < 8u; ++e) {
+                uint o = 8u + hj * 128u + sl * 32u + 4u * e;
+                dst.v[o] = acc[e].x; dst.v[o + 1u] = acc[e].y; dst.v[o + 2u] = acc[e].z; dst.v[o + 3u] = acc[e].w;
+            }
+            for (uint c = 1u; c < chunks; ++c) {
+                F32 dc = F32(p.part + (b0 + c) * 392u * 4u);
+                if (sl == 0u) { dc.v[hj] = -1e30; dc.v[3u + hj] = 0.0; }
+                for (uint e = 0u; e < 32u; ++e) dc.v[8u + hj * 128u + sl * 32u + e] = 0.0;
+            }
+        }
+        start = send;
+    }
+}
