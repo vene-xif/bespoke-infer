@@ -341,6 +341,8 @@ pub struct Model {
     pub max_ctx: usize,
     /// positions filled so far
     pub n_past: usize,
+    /// the sequence so far (n_past tokens)
+    pub tokens: Vec<u32>,
     ws_chunks: usize,
 }
 
@@ -757,7 +759,7 @@ impl Model {
         }
         let (free, _) = dev.mem_info()?;
         eprintln!("loaded in {:.1} s, {} MB VRAM free", t0.elapsed().as_secs_f64(), free >> 20);
-        Ok(Model { pf, pf_min: std::env::var("LING_PF_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(32), gq: std::env::var("LING_GQ").as_deref() != Ok("0"), adapt, dev, g, layers, s, out, out_norm, embd, store_ptr: store.ptr as *const u8, _store: store, max_ctx: o.max_ctx, n_past: 0, ws_chunks })
+        Ok(Model { pf, pf_min: std::env::var("LING_PF_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(384), gq: std::env::var("LING_GQ").as_deref() != Ok("0"), adapt, dev, g, layers, s, out, out_norm, embd, store_ptr: store.ptr as *const u8, _store: store, max_ctx: o.max_ctx, n_past: 0, tokens: vec![], ws_chunks })
     }
 
     /// hy_plan2's counters since the last call (picks, uniques, missed uniques, missed picks), reset after.
@@ -778,6 +780,7 @@ impl Model {
             }
         }
         self.n_past = 0;
+        self.tokens.clear();
         self.dev.sync()
     }
 
@@ -957,6 +960,7 @@ impl Model {
     pub fn forward(&mut self, ids: &[u32], want: usize) -> Result<Vec<f32>> {
         ensure!(self.n_past + ids.len() <= self.max_ctx, "context {} + {} > {}", self.n_past, ids.len(), self.max_ctx);
         ensure!(want <= ids.len());
+        self.tokens.extend_from_slice(ids);
         if self.pf.is_some() && ids.len() >= self.pf_min {
             let c = self.pf.as_ref().unwrap().c;
             let mut out = vec![];

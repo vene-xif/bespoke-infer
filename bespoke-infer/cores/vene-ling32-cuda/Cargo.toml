@@ -13,5 +13,6 @@ path = "src/main.rs"
 anyhow.workspace = true
 bespoke-ling32-cuda = { path = "engine" }
 bespoke-sdk-tokenize = { path = "../../sdk/tokenize" }
+bespoke-serve = { package = "bespoke-sdk-serve", path = "../../sdk/serve" }
 clap.workspace = true
 serde_json.workspace = true

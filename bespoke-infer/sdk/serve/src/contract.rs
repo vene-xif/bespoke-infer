@@ -82,7 +82,8 @@ where
 {
     let tok = Tokenizer::open(&info.model_dir)?;
     let tpl = ChatTemplate::open(&info.model_dir, None)?;
-    let eos_ids: Vec<u32> = ["<|im_end|>", "<|endoftext|>", "<｜hy_end:opensource｜>", "<｜hy_EOT｜>"].iter().filter_map(|t| tok.token_id(t)).collect();
+    // (Ling-3.2: <|role_end|> ends a turn; absent from the other models' vocabularies)
+    let eos_ids: Vec<u32> = ["<|im_end|>", "<|endoftext|>", "<｜hy_end:opensource｜>", "<｜hy_EOT｜>", "<|role_end|>"].iter().filter_map(|t| tok.token_id(t)).collect();
     if tok.token_id("<think:opensource>").is_some() {
         crate::parse::set_dialect(crate::parse::Dialect::Hy4);
     }

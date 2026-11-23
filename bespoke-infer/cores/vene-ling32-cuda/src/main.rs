@@ -3,6 +3,8 @@
 //!   vene-ling32-cuda logits --ids IDS.txt --out OUT.f32
 //!       full-vocabulary logits (f32 [n][vocab], little-endian) for every position of a token sequence (whitespace-
 //!       separated ids), for KL checks against the quant kit's harness on the same GGUF.
+//!   vene-ling32-cuda serve --addr HOST:PORT --name NAME [--max-ctx N]
+//!       the core behind bespoke-shell (configs/shell-vene-ling32.toml).
 //!   vene-ling32-cuda gen --prompt TEXT [--n N] [--raw]
 //!       greedy tokens after a prompt (rendered with the chat template unless --raw).
 
@@ -32,6 +34,35 @@ struct ModelArgs {
     reserve_mb: usize,
 }
 
+struct LingBackend {
+    m: Model,
+}
+
+impl bespoke_serve::Backend for LingBackend {
+    fn reset(&mut self) -> Result<()> {
+        self.m.reset()
+    }
+    fn step(&mut self, token: u32) -> Result<Vec<f32>> {
+        self.m.forward(&[token], 1)
+    }
+    fn tokens(&self) -> &[u32] {
+        &self.m.tokens
+    }
+    fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        anyhow::ensure!(!tokens.is_empty(), "empty prefill");
+        self.m.forward(tokens, 1)
+    }
+    /// The KDA state cannot be rewound (no snapshots yet): keep the sequence when the new prompt extends it, else reset.
+    fn restore(&mut self, prompt: &[u32], max_pos: usize) -> Result<usize> {
+        let have = self.m.tokens.len();
+        if have > 0 && have <= max_pos && prompt.len() > have && prompt[..have] == self.m.tokens[..] {
+            return Ok(have);
+        }
+        self.m.reset()?;
+        Ok(0)
+    }
+}
+
 impl ModelArgs {
     fn load(&self) -> Result<Model> {
         Model::load(&Options { gguf: self.gguf.clone(), max_ctx: self.max_ctx, profile: self.profile.clone().filter(|p| !p.as_os_str().is_empty()), reserve: self.reserve_mb << 20 })
@@ -43,6 +74,16 @@ impl ModelArgs {
 
 #[derive(Subcommand)]
 enum Cmd {
+    Serve {
+        #[command(flatten)]
+        m: ModelArgs,
+        #[arg(long, default_value = "127.0.0.1:8097")]
+        addr: String,
+        #[arg(long, default_value = "ling-3.2-air")]
+        name: String,
+        #[arg(long, default_value_t = 65536)]
+        max_tokens: usize,
+    },
     Logits {
         #[command(flatten)]
         m: ModelArgs,
@@ -88,6 +129,25 @@ fn argmax(v: &[f32]) -> u32 {
 
 fn main() -> Result<()> {
     match Cli::parse().cmd {
+        Cmd::Serve { m, addr, name, max_tokens } => {
+            let info = bespoke_serve::contract::CoreInfo {
+                name,
+                model_dir: m.dir(),
+                ctx: m.max_ctx,
+                max_tokens,
+                default_thinking: true,
+                features: serde_json::json!({"tools": false, "thinking": true, "streaming": true, "logprobs": true, "speculation": false,
+                                             "tokenize": true, "raw_completion": true, "vision": false}),
+                extra: serde_json::json!({"core": "vene-ling32-cuda", "machine": "vene", "quant": "Ling-3.2-air Q4_K_M (bespoke quantkit, BF16 embedding)"}),
+            };
+            bespoke_serve::contract::run(&addr, info, move |jrx, _progress, ready| {
+                let model = m.load()?;
+                let mut backend = LingBackend { m: model };
+                ready();
+                bespoke_serve::server::worker_loop(&mut backend, jrx);
+                Ok(())
+            })?;
+        }
         Cmd::Logits { m, ids, out } => {
             let ids: Vec<u32> = std::fs::read_to_string(&ids)?.split_whitespace().map(|s| s.parse()).collect::<Result<_, _>>()?;
             let mut model = m.load()?;
