@@ -46,6 +46,35 @@ struct Work {
     want: bool,
 }
 
+/// Compile pipelines, tune shapes and record the replayed command buffers of every row bucket the scheduler uses
+/// (prefill chunks, decode microbatches of 1-8 rows, one and two microbatches) before the first request.
+pub fn warmup(e: &mut Engine, kv: &mut Kv) -> Result<()> {
+    let t0 = Instant::now();
+    let seqs: Vec<usize> = (0..2).map(|_| kv.new_seq()).collect();
+    for (i, &s) in seqs.iter().enumerate() {
+        kv.attach(e, s, i)?;
+        kv.reserve(e, s, NMAX + 8)?;
+    }
+    let mk = |res: usize, p0: usize, n: usize, outs: usize| Batch {
+        rows: (0..n).map(|i| (res, (p0 + i) as u32, 1000 + i as u32)).collect(),
+        outs: (n - outs..n).collect(),
+    };
+    // prefill buckets (one and two microbatches), then decode buckets
+    for &n in &[512usize, 256, 128, 64, 32, 16] {
+        e.run(&mk(0, 0, n, 1))?;
+        e.run_many(&[mk(0, 0, n, 1), mk(1, 0, n, 1)])?;
+    }
+    for &n in &[1usize, 2, 4, 8] {
+        e.run(&mk(0, 0, n, n))?;
+        e.run_many(&[mk(0, 0, n, n), mk(1, 0, n, n)])?;
+    }
+    for s in seqs {
+        kv.drop_seq(s);
+    }
+    eprintln!("[serve] warmup {:.1}s", t0.elapsed().as_secs_f64());
+    Ok(())
+}
+
 pub fn worker(mut e: Engine, mut kv: Kv, jobs: Receiver<Job>, o: Opts) -> Result<()> {
     let mut queue: VecDeque<Job> = VecDeque::new();
     let mut active: Vec<Active> = vec![];

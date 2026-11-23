@@ -294,7 +294,9 @@ fn main() -> Result<()> {
                 progress("loading weights", 0.0);
                 let mut e = Engine::new(&model, [&a, &b], slots, pool_pages)?;
                 progress("host memory", 0.9);
-                let kv = bespoke_aux_inkling2::kv::Kv::new(&mut e, slots, state_slots, host_pages)?;
+                let mut kv = bespoke_aux_inkling2::kv::Kv::new(&mut e, slots, state_slots, host_pages)?;
+                progress("warmup", 0.95);
+                serve::warmup(&mut e, &mut kv)?;
                 eprintln!("[serve] {} KV pages ({} tokens), {} slots, host: {} state slots, {} pages per card", kv.npages, kv.npages * 256, slots, state_slots, host_pages);
                 ready();
                 serve::worker(e, kv, jrx, serve::Opts { nres: slots, prefill_with_decode: 256, max_seqs: 64 })
