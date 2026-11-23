@@ -713,3 +713,212 @@ extern "C" __global__ void ling_combine(const float* __restrict__ yd, const int*
     }
     y[(size_t) t * n + i] = accumulate ? y[(size_t) t * n + i] + s : s;
 }
+
+// ------------------------------------------------------------------------------------------------ MLA prompt attention
+// Non-absorbed (MHA) causal flash attention for a prompt chunk (plan P3.2c): per head d_k = 192 (128 nope from kv_b's
+// key rows + 64 rope shared by all heads), d_v = 128, scale 192^-0.5. Keys come in blocks decompressed from the q8
+// latent cache (ling_lat_f16 -> GEMM with kv_b -> f16 [nkb][H * 256]); the running (m, l, O) per (query, head) lives
+// in global memory between blocks. FA2 layout: block = (64-query tile, head), 4 warps x 16 query rows, 64-key tiles,
+// mma.m16n8k16 f16 -> f32, P re-packed in registers as the A operand of P . V (V via ldmatrix.trans).
+
+// latent rows [k0, k0 + n) of the q8 cache -> f16 latent [n][512] (dequantized, as hy_attn reads it) + f16 rope [n][64]
+extern "C" __global__ void ling_lat_f16(const unsigned char* __restrict__ cache, int rb, int k0, half* __restrict__ lat,
+                                        half* __restrict__ rope)
+{
+    const int r = blockIdx.x;
+    const unsigned char* rp = cache + (size_t) (k0 + r) * rb;
+    for (int i = threadIdx.x; i < 512; i += blockDim.x)
+    {
+        const float d = __half2float(*(const __half*) (rp + 512 + 2 * (i >> 5)));
+        lat[(size_t) r * 512 + i] = __float2half_rn(d * (float) (signed char) rp[i]);
+    }
+    for (int i = threadIdx.x; i < 64; i += blockDim.x) rope[(size_t) r * 64 + i] = *(const half*) (rp + 544 + 2 * i);
+}
+// q f32 [C][H][192] -> f16, rope (interleaved pairs, theta base) on dims 128..191 at pos[t]
+extern "C" __global__ void ling_q_f16(const float* __restrict__ q, int H, const int* __restrict__ pos, float base, half* __restrict__ out)
+{
+    const int t = blockIdx.y, h = blockIdx.x, i = threadIdx.x;   // 96 threads: pairs
+    const float* qh = q + ((size_t) t * H + h) * 192;
+    half* o = out + ((size_t) t * H + h) * 192;
+    float a = qh[2 * i], b = qh[2 * i + 1];
+    if (i >= 64) hy_rope_pair(a, b, (float) pos[t], i - 64, 64, base);
+    o[2 * i] = __float2half_rn(a);
+    o[2 * i + 1] = __float2half_rn(b);
+}
+__device__ __forceinline__ void lfa_ldm_x4t(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* p)
+{
+    const unsigned s = (unsigned) __cvta_generic_to_shared(p);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n" : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(s));
+}
+__device__ __forceinline__ uint32_t lfa_pack(float a, float b)
+{
+    const half2 h = __floats2half2_rn(a, b);
+    return *(const uint32_t*) &h;
+}
+#define LFA_QP 200   // padded row (halves) of the Q / K tiles
+#define LFA_VP 136
+// q16 [C][H][192]; kv16 [nkb][H * 256] (keys kb0 .. kb0 + nkb - 1); rope16 [nkb][64]; queries at positions p0 + i;
+// O [C][H][128] f32, M / L [C][H] f32 (first: initialize). Dynamic smem: (64 LFA_QP * 2 + 64 LFA_VP) halves.
+extern "C" __global__ void __launch_bounds__(128) ling_fa(const half* __restrict__ q16, const half* __restrict__ kv16,
+                                                          const half* __restrict__ rope16, int C, int H, int p0, int kb0, int nkb,
+                                                          float scale, float* __restrict__ O, float* __restrict__ M,
+                                                          float* __restrict__ L, int first)
+{
+    extern __shared__ __align__(16) half lfa_smem[];
+    half (*sQ)[LFA_QP] = (half (*)[LFA_QP]) lfa_smem;
+    half (*sK)[LFA_QP] = (half (*)[LFA_QP]) (lfa_smem + 64 * LFA_QP);
+    half (*sV)[LFA_VP] = (half (*)[LFA_VP]) (lfa_smem + 128 * LFA_QP);
+    const int qt = blockIdx.x, h = blockIdx.y, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int g = lane >> 2, qq = lane & 3;
+    const int q0 = qt * 64;
+    const int qmax = min(C, q0 + 64) - 1;          // last query row of the tile
+    const int kend = min(kb0 + nkb, p0 + qmax + 1); // keys past this are masked for every row of the tile
+    // Q tile -> smem (16-byte chunks: 24 per row)
+    for (int ch = tid; ch < 64 * 24; ch += 128)
+    {
+        const int r = ch / 24, c = (ch % 24) * 8;
+        uint4 v = make_uint4(0, 0, 0, 0);
+        if (q0 + r < C) v = *(const uint4*) (q16 + ((size_t) (q0 + r) * H + h) * 192 + c);
+        *(uint4*) &sQ[r][c] = v;
+    }
+    __syncthreads();
+    uint32_t qa[12][4];
+#pragma unroll
+    for (int ks = 0; ks < 12; ++ks) ldm_x4(qa[ks][0], qa[ks][1], qa[ks][2], qa[ks][3], &sQ[warp * 16 + (lane & 15)][ks * 16 + (lane >> 4) * 8]);
+    // running state of rows r0 = q0 + warp 16 + g and r1 = r0 + 8
+    const int r0 = q0 + warp * 16 + g, r1 = r0 + 8;
+    float m0 = -HY_INF, m1 = -HY_INF, l0 = 0.f, l1 = 0.f;
+    float o[16][4];
+#pragma unroll
+    for (int j = 0; j < 16; ++j) o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.f;
+    if (!first)
+    {
+        if (r0 < C) { m0 = M[(size_t) r0 * H + h]; l0 = L[(size_t) r0 * H + h]; }
+        if (r1 < C) { m1 = M[(size_t) r1 * H + h]; l1 = L[(size_t) r1 * H + h]; }
+#pragma unroll
+        for (int j = 0; j < 16; ++j)
+        {
+            const int cn = j * 8 + 2 * qq;
+            if (r0 < C) { o[j][0] = O[((size_t) r0 * H + h) * 128 + cn]; o[j][1] = O[((size_t) r0 * H + h) * 128 + cn + 1]; }
+            if (r1 < C) { o[j][2] = O[((size_t) r1 * H + h) * 128 + cn]; o[j][3] = O[((size_t) r1 * H + h) * 128 + cn + 1]; }
+        }
+    }
+    const int pr0 = p0 + r0, pr1 = p0 + r1;
+    for (int kt = kb0; kt < kend; kt += 64)
+    {
+        __syncthreads();
+        // K tile: nope 128 from kv16 (head h's key rows), rope 64; V tile 128 (value rows)
+        for (int ch = tid; ch < 64 * 24; ch += 128)
+        {
+            const int r = ch / 24, c = (ch % 24) * 8, key = kt + r;
+            uint4 v = make_uint4(0, 0, 0, 0);
+            if (key < kend)
+                v = c < 128 ? *(const uint4*) (kv16 + (size_t) (key - kb0) * H * 256 + h * 256 + c)
+                            : *(const uint4*) (rope16 + (size_t) (key - kb0) * 64 + (c - 128));
+            *(uint4*) &sK[r][c] = v;
+        }
+        for (int ch = tid; ch < 64 * 16; ch += 128)
+        {
+            const int r = ch / 16, c = (ch % 16) * 8, key = kt + r;
+            uint4 v = make_uint4(0, 0, 0, 0);
+            if (key < kend) v = *(const uint4*) (kv16 + (size_t) (key - kb0) * H * 256 + h * 256 + 128 + c);
+            *(uint4*) &sV[r][c] = v;
+        }
+        __syncthreads();
+        // S = Q K^T (16 x 64 per warp)
+        float s[8][4];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) s[j][0] = s[j][1] = s[j][2] = s[j][3] = 0.f;
+#pragma unroll
+        for (int ks = 0; ks < 12; ++ks)
+#pragma unroll
+            for (int jj = 0; jj < 4; ++jj)
+            {
+                uint32_t b0, b1, b2, b3;
+                ldm_x4(b0, b1, b2, b3, &sK[jj * 16 + (lane & 7) + ((lane >> 4) << 3)][ks * 16 + ((lane >> 3) & 1) * 8]);
+                gg_mma16816(s[2 * jj], qa[ks][0], qa[ks][1], qa[ks][2], qa[ks][3], b0, b1);
+                gg_mma16816(s[2 * jj + 1], qa[ks][0], qa[ks][1], qa[ks][2], qa[ks][3], b2, b3);
+            }
+        // mask, scale, online softmax (rows r0: s[.][0..1], r1: s[.][2..3])
+        float mx0 = m0, mx1 = m1;
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+#pragma unroll
+            for (int e = 0; e < 2; ++e)
+            {
+                const int key = kt + j * 8 + 2 * qq + e;
+                s[j][e] = (key < kend && key <= pr0) ? s[j][e] * scale : -HY_INF;
+                s[j][2 + e] = (key < kend && key <= pr1) ? s[j][2 + e] * scale : -HY_INF;
+                mx0 = fmaxf(mx0, s[j][e]);
+                mx1 = fmaxf(mx1, s[j][2 + e]);
+            }
+#pragma unroll
+        for (int off = 1; off < 4; off <<= 1)
+        {
+            mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, off));
+            mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, off));
+        }
+        const float c0 = mx0 == -HY_INF ? 1.f : expf(m0 - mx0), c1 = mx1 == -HY_INF ? 1.f : expf(m1 - mx1);
+        float ls0 = 0.f, ls1 = 0.f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+#pragma unroll
+            for (int e = 0; e < 2; ++e)
+            {
+                s[j][e] = mx0 == -HY_INF ? 0.f : expf(s[j][e] - mx0);
+                s[j][2 + e] = mx1 == -HY_INF ? 0.f : expf(s[j][2 + e] - mx1);
+                ls0 += s[j][e];
+                ls1 += s[j][2 + e];
+            }
+#pragma unroll
+        for (int off = 1; off < 4; off <<= 1)
+        {
+            ls0 += __shfl_xor_sync(0xffffffffu, ls0, off);
+            ls1 += __shfl_xor_sync(0xffffffffu, ls1, off);
+        }
+        l0 = l0 * c0 + ls0;
+        l1 = l1 * c1 + ls1;
+        m0 = mx0;
+        m1 = mx1;
+#pragma unroll
+        for (int j = 0; j < 16; ++j)
+        {
+            o[j][0] *= c0; o[j][1] *= c0;
+            o[j][2] *= c1; o[j][3] *= c1;
+        }
+        // O += P V (P 16 x 64 as A fragments, k = keys)
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks)
+        {
+            const uint32_t a0 = lfa_pack(s[2 * ks][0], s[2 * ks][1]), a1 = lfa_pack(s[2 * ks][2], s[2 * ks][3]);
+            const uint32_t a2 = lfa_pack(s[2 * ks + 1][0], s[2 * ks + 1][1]), a3 = lfa_pack(s[2 * ks + 1][2], s[2 * ks + 1][3]);
+#pragma unroll
+            for (int jj = 0; jj < 8; ++jj)
+            {
+                uint32_t b0, b1, b2, b3;
+                lfa_ldm_x4t(b0, b1, b2, b3, &sV[ks * 16 + (lane & 7) + ((lane >> 3) & 1) * 8][jj * 16 + (lane >> 4) * 8]);
+                gg_mma16816(o[2 * jj], a0, a1, a2, a3, b0, b1);
+                gg_mma16816(o[2 * jj + 1], a0, a1, a2, a3, b2, b3);
+            }
+        }
+    }
+    if (r0 < C) { M[(size_t) r0 * H + h] = m0; L[(size_t) r0 * H + h] = l0; }
+    if (r1 < C) { M[(size_t) r1 * H + h] = m1; L[(size_t) r1 * H + h] = l1; }
+#pragma unroll
+    for (int j = 0; j < 16; ++j)
+    {
+        const int cn = j * 8 + 2 * qq;
+        if (r0 < C) { O[((size_t) r0 * H + h) * 128 + cn] = o[j][0]; O[((size_t) r0 * H + h) * 128 + cn + 1] = o[j][1]; }
+        if (r1 < C) { O[((size_t) r1 * H + h) * 128 + cn] = o[j][2]; O[((size_t) r1 * H + h) * 128 + cn + 1] = o[j][3]; }
+    }
+}
+// mo[t][h][d] = O / L * sigmoid(gate[t][h])
+extern "C" __global__ void ling_fa_fin(const float* __restrict__ O, const float* __restrict__ L, const float* __restrict__ gate, int H,
+                                       long total, float* __restrict__ mo)
+{
+    const long i = (long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const long th = i / 128;
+    const float l = L[th];
+    mo[i] = (l > 0.f ? O[i] / l : 0.f) * hy_sigmoid(gate[th]);
+}

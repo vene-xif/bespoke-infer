@@ -13,6 +13,8 @@ use std::path::PathBuf;
 /// The widest window (the shared GEMVs and expert kernels take up to 8 rows).
 pub const W: usize = 8;
 const LAT_ROW: usize = 672; // q8 latent row: 512 int8 + 16 f16 scales + 64 f16 rope
+/// ling_fa's dynamic shared memory: Q and K tiles 64 x 200 halves, V 64 x 136
+const LFA_SMEM: usize = (2 * 64 * 200 + 64 * 136) * 2;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Mat {
@@ -116,6 +118,8 @@ pub(crate) struct Kda {
 }
 
 pub(crate) struct Mla {
+    /// kv_b as stored (the prompt path decompresses key blocks with it)
+    kv_b: Mat,
     q: Mat,
     kv_a: Mat,
     kv_norm: u64,
@@ -280,6 +284,12 @@ struct Pf {
     /// per half: copied (copy stream → compute), free (compute → copy stream)
     ev_copied: [cudarc::driver::sys::CUevent; 2],
     ev_free: [cudarc::driver::sys::CUevent; 2],
+    /// MLA prompt attention: key blocks of `kb` keys decompressed from the latent cache
+    kb: usize,
+    lat16: u64,
+    rope16: u64,
+    kvf: u64,
+    kv16: u64,
 }
 
 /// The adaptive expert cache's shared state (LING_ADAPT=0: the static resident set, misses read in place).
@@ -487,6 +497,7 @@ impl Model {
                 let wv = dev.alloc(g.heads * 128 * 512 * 4)?;
                 dev.launch("ling_split_kvb", (1024, 1, 1), 256, 0, &[A::P(tmp), A::I(g.heads as i32), A::P(wk), A::P(wv)])?;
                 Attn::Mla(Mla {
+                    kv_b: kvb,
                     q: mat(&dev, &gg, &format!("{p}attention.q_proj.weight"), h, g.heads * 192)?,
                     kv_a: mat(&dev, &gg, &format!("{p}attention.kv_a_proj_with_mqa.weight"), h, 576)?,
                     kv_norm: f32v(&dev, &gg, &format!("{p}attention.kv_a_layernorm.weight"), 512)?,
@@ -611,6 +622,7 @@ impl Model {
             hd: f(W * 8 * g.expert_ff / 32)?,
         };
         dev.launch("ling_fill", (1, 1, 1), 64, 0, &[A::P(s.sinks), A::I(g.heads as i32), A::F(f32::NEG_INFINITY)])?;
+        dev.set_smem("ling_fa", LFA_SMEM as u32)?;
         dev.sync()?;
         let adapt = if std::env::var("LING_ADAPT").as_deref() != Ok("0") {
             let n_stage: usize = std::env::var("LING_STAGE").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
@@ -635,6 +647,7 @@ impl Model {
         let pf = if std::env::var("LING_PF").as_deref() != Ok("0") {
             let c: usize = std::env::var("LING_PF_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(2048);
             let stage_n: usize = std::env::var("LING_PF_STAGE").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
+            let kb: usize = std::env::var("LING_PF_KB").ok().and_then(|v| v.parse().ok()).unwrap_or(4096);
             let maxblob = layers.iter().filter_map(|l| if let Ffn::Moe(m) = &l.ffn { Some(m.blob) } else { None }).max().unwrap_or(0);
             let nq = c * g.n_used;
             let max_items = nq / 128 + g.n_exp + 1;
@@ -680,6 +693,11 @@ impl Model {
                 copy: dev.new_stream()?,
                 ev_copied: [dev.new_event()?, dev.new_event()?],
                 ev_free: [dev.new_event()?, dev.new_event()?],
+                kb,
+                lat16: dev.alloc(kb * 512 * 2)?,
+                rope16: dev.alloc(kb * 64 * 2)?,
+                kvf: dev.alloc(kb * g.heads * 256 * 4)?,
+                kv16: dev.alloc(kb * g.heads * 256 * 2)?,
             })
         } else {
             None
@@ -1061,27 +1079,26 @@ impl Model {
                     self.dev.launch("hy_kv_store_q8", (c as u32, 1, 1), 256, 0,
                                     &[A::P(pf.kv), A::I(512), A::I(64), A::P(m.kv_norm), A::F(g.eps), A::P(pf.pos), A::F(g.rope_base),
                                       A::P(m.cache), A::I(0), A::I(LAT_ROW as i32)])?;
-                    let s = self.s;
+                    // causal flash attention over key blocks decompressed from the latent cache (O / M / L in q / bl / beta)
                     let scale = 1.0 / (192f32).sqrt();
-                    for w0 in (0..c).step_by(W) {
-                        let t = (c - w0).min(W);
-                        self.dev.launch("ling_mla_qabs", (nh as u32, t as u32, 1), 512, 0,
-                                        &[A::P(pf.mq + (w0 * nh * 192 * 4) as u64), A::P(m.wk), A::I(nh as i32), A::P(pf.pos + (w0 * 4) as u64),
-                                          A::F(g.rope_base), A::P(s.qcat)])?;
-                        let n = p0 + w0 + t;
-                        let nchunk = n.div_ceil(256).clamp(1, self.ws_chunks);
-                        let kc = n.div_ceil(nchunk).div_ceil(32) * 32;
-                        let nchunk = n.div_ceil(kc);
-                        self.dev.launch("hy_attn", (nchunk as u32, nh.div_ceil(8) as u32, t as u32), 256, 0,
-                                        &[A::P(s.qcat), A::I(nh as i32), A::P(m.cache), A::I(0), A::P(0), A::I(0), A::P(s.lo),
-                                          A::P(pf.nk + (w0 * 4) as u64), A::F(scale), A::I(nchunk as i32), A::I(kc as i32), A::P(s.ws), A::I(LAT_ROW as i32)])?;
-                        self.dev.launch("hy_attn_combine", (nh as u32, t as u32, 1), 512, 0,
-                                        &[A::I(nh as i32), A::I(nchunk as i32), A::I(kc as i32), A::P(pf.nk + (w0 * 4) as u64), A::P(s.sinks),
-                                          A::P(s.ws), A::P(s.lat)])?;
-                        self.dev.launch("ling_mla_vout", (nh as u32, t as u32, 1), 128, 0,
-                                        &[A::P(s.lat), A::P(m.wv), A::P(pf.gl + (w0 * nh * 4) as u64), A::I(nh as i32),
-                                          A::P(pf.mo + (w0 * nh * 128 * 4) as u64)])?;
+                    self.dev.launch("ling_q_f16", (nh as u32, c as u32, 1), 96, 0,
+                                    &[A::P(pf.mq), A::I(nh as i32), A::P(pf.pos), A::F(g.rope_base), A::P(xh)])?;
+                    let nkeys = p0 + c;
+                    let mut kb0 = 0;
+                    while kb0 < nkeys {
+                        let nkb = (nkeys - kb0).min(pf.kb);
+                        self.dev.launch("ling_lat_f16", (nkb as u32, 1, 1), 256, 0,
+                                        &[A::P(m.cache), A::I(LAT_ROW as i32), A::I(kb0 as i32), A::P(pf.lat16), A::P(pf.rope16)])?;
+                        self.gemm(&m.kv_b, pf.lat16, nkb, pf.kvf)?;
+                        self.to_f16(pf.kvf, nkb * nh * 256, pf.kv16)?;
+                        self.dev.launch("ling_fa", (c.div_ceil(64) as u32, nh as u32, 1), 128, LFA_SMEM as u32,
+                                        &[A::P(xh), A::P(pf.kv16), A::P(pf.rope16), A::I(c as i32), A::I(nh as i32), A::I(p0 as i32),
+                                          A::I(kb0 as i32), A::I(nkb as i32), A::F(scale), A::P(pf.q), A::P(pf.bl), A::P(pf.beta),
+                                          A::I((kb0 == 0) as i32)])?;
+                        kb0 += nkb;
                     }
+                    self.dev.launch("ling_fa_fin", ((c * nh * 128).div_ceil(256) as u32, 1, 1), 256, 0,
+                                    &[A::P(pf.q), A::P(pf.beta), A::P(pf.gl), A::I(nh as i32), A::L((c * nh * 128) as i64), A::P(pf.mo)])?;
                     self.to_f16(pf.mo, c * nh * 128, xh)?;
                     self.gemm(&m.dense, xh, c, pfy)?;
                 }
