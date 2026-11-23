@@ -631,9 +631,6 @@ impl Model {
         } else {
             None
         };
-        if let Some(pf) = &o.profile {
-            place_resident(&dev, &g, &mut layers, &store, pf, o.reserve)?;
-        }
         // the prompt path's buffers come before the resident experts (they take what is left)
         let pf = if std::env::var("LING_PF").as_deref() != Ok("0") {
             let c: usize = std::env::var("LING_PF_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(2048);
@@ -687,6 +684,9 @@ impl Model {
         } else {
             None
         };
+        if let Some(prof) = &o.profile {
+            place_resident(&dev, &g, &mut layers, &store, prof, o.reserve)?;
+        }
         let mut adapt = adapt;
         if let Some(ad) = adapt.as_mut() {
             init_adapt(&dev, &g, &mut layers, o.profile.as_deref())?;
