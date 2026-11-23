@@ -23,6 +23,21 @@ def _sample_ids(ck_path: str, n: int, length: int, text_file: str | None) -> tor
 
 
 def cmd_validate(a):
+    from .models import open_checkpoint
+    ck = open_checkpoint(a.model)
+    if hasattr(ck, "harness"):  # Ling-3.2: each layer vs inclusionAI's own decoder layer, real inputs
+        from .ling32 import validate_layer
+        ids = _sample_ids(a.model, a.n, a.length, a.text)
+        layers = sorted(int(x) for x in a.layers.split(","))
+        hz = ck.harness(1)
+        h = hz.embed(ids)
+        rows, done = [], 0
+        for i in layers:
+            hz.run_layers(h, layers=range(done, i))
+            done = i
+            rows.append(validate_layer(ck, h, i))
+            print(json.dumps(rows[-1]), flush=True)
+        return
     from .sage import Checkpoint
     from .validate import validate_full, validate_layers
     ck = Checkpoint(a.model)
@@ -41,8 +56,8 @@ def cmd_dataset(a):
 
 def cmd_ref(a):
     from .evalkl import make_reference
-    from .sage import Checkpoint
-    print(json.dumps(make_reference(Checkpoint(a.model), a.ids, a.out, a.batch), indent=1))
+    from .models import open_checkpoint
+    print(json.dumps(make_reference(open_checkpoint(a.model), a.ids, a.out, a.batch), indent=1))
 
 
 def cmd_eval(a):
@@ -50,8 +65,8 @@ def cmd_eval(a):
     import time
     from . import formats
     from .evalkl import evaluate
-    from .sage import Checkpoint
-    res = evaluate(Checkpoint(a.model), a.ids, a.ref, formats.weight_fn(a.format), a.batch)
+    from .models import open_checkpoint
+    res = evaluate(open_checkpoint(a.model), a.ids, a.ref, formats.weight_fn(a.format), a.batch)
     res.update({"format": a.format, "bpw_experts": formats.bpw(a.format), "ids": a.ids, "ref": a.ref,
                 "finished": time.strftime("%Y-%m-%d %H:%M:%S")})
     os.makedirs(a.out, exist_ok=True)

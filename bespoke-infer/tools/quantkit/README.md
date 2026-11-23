@@ -27,6 +27,17 @@ Reusable tooling for the quantization track (QUANT-DESIGN R9). Plan and context:
 | `evalkl.py` | Reference cache (final normed hidden states) and exact full-vocabulary KL; paired bootstrap comparison. |
 | `formats.py` | Fake-quant formats: scalar tables (`int4`, `nl4` = IQ4_NL table, `int3`, `nl3` = Lloyd-Max, `int2`) with per-block fp16 scales and scale search; `+had` = exact randomized-Hadamard emulation (shared sign vector per layer and input kind); spec strings like `nl4-g32+had@1`. |
 
+## Ling-3.2-air (`ling32.py`, plan docs/plans/ling32-core.md)
+
+- Env: `/mnt/barbara/bespoke/venv-ling` (torch 2.14 cu130, fla 0.5.2 for KDA, transformers 4.56.2,
+  huggingface-hub < 1.0; pandas / pyarrow for `dataset`). Model: `/mnt/chonker/models/Ling-3.2-air` (FP8).
+- `models.open_checkpoint` picks `ling32.Checkpoint` by `model_type` (`bailing_moe_v3*`); `ref` / `eval` / `validate`
+  work unchanged. inclusionAI's modeling code is imported from the checkpoint dir as package `ling32_remote`.
+- FP8 128 × 128 blocks are dequantized in F32 and rounded once to BF16 (`get`); `get_f32` gives the exact product.
+- Validation (2026-11-23, `validate layers --n 1 --length 512 --layers 0,3,5`): dense KDA layer 0, MoE KDA layer 3 and
+  gated-MLA layer 5 are **bit-identical** to inclusionAI's `BailingMoeV3DecoderLayer` (its own MoE block).
+- Eval set: `/mnt/chonker/bespoke-data/quant/ling32/eval/eval-4x4096.{npy,json}` (code / prose / chat / tool × 4).
+
 ## Commands
 
 ```

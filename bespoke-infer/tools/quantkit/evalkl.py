@@ -15,7 +15,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from .harness import Harness
+from .models import harness
 from .sage import Checkpoint, WeightFn
 
 
@@ -26,7 +26,7 @@ def load_ids(path: str) -> torch.Tensor:
 @torch.no_grad()
 def make_reference(ck: Checkpoint, ids_path: str, out: str, batch: int = 4) -> dict:
     ids = load_ids(ids_path)
-    hz = Harness(ck, batch=batch)
+    hz = harness(ck, batch)
     t0 = time.time()
     h = hz.forward_ids(ids)
     Path(out).parent.mkdir(parents=True, exist_ok=True)
@@ -35,7 +35,7 @@ def make_reference(ck: Checkpoint, ids_path: str, out: str, batch: int = 4) -> d
 
 
 @torch.no_grad()
-def kl_against(hz: Harness, ref: torch.Tensor, cand: torch.Tensor, rows_per_step: int = 1) -> dict:
+def kl_against(hz, ref: torch.Tensor, cand: torch.Tensor, rows_per_step: int = 1) -> dict:
     """Per-sequence mean KL(ref || cand) and top-1 agreement over all positions."""
     n = ref.shape[0]
     kl_seq, top1_seq = [], []
@@ -57,7 +57,7 @@ def evaluate(ck: Checkpoint, ids_path: str, ref_path: str, weight_fn: WeightFn |
              manifest: str | None = None) -> dict:
     ids = load_ids(ids_path)
     ref = torch.load(ref_path)
-    hz = Harness(ck, batch=batch)
+    hz = harness(ck, batch)
     t0 = time.time()
     cand = hz.forward_ids(ids, weight_fn=weight_fn)
     res = kl_against(hz, ref, cand)
