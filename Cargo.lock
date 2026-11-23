@@ -2337,6 +2337,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bespoke-ling32-cuda",
+ "bespoke-sdk-serve",
  "bespoke-sdk-tokenize",
  "clap",
  "serde_json",

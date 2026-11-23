@@ -51,7 +51,8 @@ pub fn dialect() -> Dialect {
 /// The rendered prompt ends inside an open reasoning block (thinking enabled).
 pub fn reasoning_open(prompt: &str) -> bool {
     match dialect() {
-        Dialect::Qwen => prompt.ends_with("<think>\n"),
+        // (Ling-3.2's template ends the generation prompt with "\n<think>", no newline after it)
+        Dialect::Qwen => prompt.ends_with("<think>\n") || prompt.ends_with("<think>"),
         Dialect::Hy4 => prompt.ends_with("<think:opensource>"),
     }
 }
