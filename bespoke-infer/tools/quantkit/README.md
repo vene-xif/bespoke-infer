@@ -37,6 +37,10 @@ Reusable tooling for the quantization track (QUANT-DESIGN R9). Plan and context:
 - Validation (2026-11-23, `validate layers --n 1 --length 512 --layers 0,3,5`): dense KDA layer 0, MoE KDA layer 3 and
   gated-MLA layer 5 are **bit-identical** to inclusionAI's `BailingMoeV3DecoderLayer` (its own MoE block).
 - Eval set: `/mnt/chonker/bespoke-data/quant/ling32/eval/eval-4x4096.{npy,json}` (code / prose / chat / tool × 4).
+- KDA gate: `--kda-gate softplus` (default) or `lowerbound` (config / inclusionAI code); see plan D7 before changing.
+- `gguf --model M --out DIR [--plan-only]` writes the Q4_K_M GGUF (`ling32_gguf.py`); `eval --gguf FILE
+  [--gguf-only REGEX]` scores the stored file (or only the matching tensors from it) against an FP8 reference;
+  `check_c.py` proves `kquants.py` byte-identical to ggml's C (`oracle/coracle.c`).
 
 ## Commands
 

@@ -119,6 +119,13 @@ is new work on our side (Flash Next's Gated DeltaNet kernels are the nearest rel
   first logits against vLLM-ling-v3 if it builds for sm_86 (optional).
 - P0.4 Routing profile from the reference run: per-(layer, expert) counts → hit-rate curves and residency sets.
 
+**P1 status (2026-11-23):** Q4_K_M GGUF written (`/mnt/barbara/bespoke/models/Ling-3.2-air-Q4_K_M/`, 77.0 GB incl.
+MTP; 14.6 min on VENE). KL vs the FP8 reference (softplus gate, 16 × 4,096): **0.091**, top-1 91.1 % (code 0.018,
+prose 0.071, chat 0.074, tool 0.202). Groups alone: embedding (Q4_K) 0.034, experts 0.055, attention 0.067, head
+(Q6_K) 0.0003. Noise floor: a 0.4 % random perturbation of the embedding alone gives 0.026 (the KL is tail-dominated:
+median per-token KL ≈ 0.01; a few positions flip). Free improvement on the table: embedding rows at Q6_K / Q8_0 (it is
+a row lookup from host RAM, no decode cost) → ≈ the floor for that group.
+
 **P1 — quantize.** Quant kit run over the FP8 checkpoint (§4 D2), KL vs the reference, ≤ the R8 GPU budget.
 
 **P2 kernel inventory (checked 2026-11-23 in `vene-flashnext-cuda/engine/kernels/gguf.cu`, shared by Hy4):**
@@ -149,4 +156,5 @@ depth points 8k / 32k / 128k / 256k.
 | D3 | Dense weights | Keep FP8 blocks as is (lossless vs the checkpoint, ~3.4 GB), dequant in-kernel | Subsumed by D2 (2026-11-23): dense follows the Q4_K_M rules too; KDA tensors have no llama.cpp rule → Q4_K (q/k/v/f/g/o), F32 for `A_log` / `dt_bias` / conv / norms / router |
 | D4 | Reference | FP8 checkpoint, layer-streamed PyTorch + fla on VENE (P0.3) | **2026-11-23 owner: accepted.** PyTorch + fla + Triton in a venv on VENE; FP8 reference KLD over 4 × 4,096; the same harness on the Q4_K_M weights separates quant error from engine error |
 | D5 | Priority vs the Hy4 track (shared GPU) | — | **2026-11-23 owner: Ling is first priority; the owner manages the GPU; this is the only session running.** Still one engine at a time and check for running engines before a launch |
+| D7 | KDA gate form (found 2026-11-23, P0.3) | **softplus** g = −exp(A_log)·softplus(f + dt_bias) — not the config's `kda_safe_gate` form g = −5·sigmoid(exp(A_log)·(f + dt_bias)) that inclusionAI's HF code, their vLLM fork, llama.cpp's `bailingmoe3` and fla ≥ 0.4.2 implement. Evidence (FP8 reference, eval 16 × 4,096): NLL with the shipped gate *rises* with context (code 0.48 → 0.59 first → last 1k, prose 1.75 → 2.01, tool 2.34 → 4.09) and the model fails plain copies past ~1-2k tokens (row 12 pos 2232 "outr→anks": p = 0.0000 at 2,233 tokens of context, 1.0000 at 1,024 / 256 / 64); with softplus NLL falls with context (code 0.50 → 0.31, prose 1.74 → 1.50) and is lower in every class (code 0.424 → 0.352, prose 1.956 → 1.656, chat 2.088 → 1.937, tool 3.429 → 2.164). Independent judge: the checkpoint's own MTP head (MLA + MoE, no KDA) predicts t+2 better from softplus hidden states in every class (nll 0.444 → 0.429, 2.181 → 1.997, 2.033 → 1.992, 2.926 → 2.250). Not a kernel bug: fla's chunked (safe) kernel matches its sequential kernel to 0.2-0.45 % on all 35 layers with either gate. Engine: gate form is a toggle, softplus default. **Reopen if** inclusionAI publishes a fix / statement, or SGLang's day-0 image disagrees | agent decision (autonomy), owner to confirm |
 | D6 | MTP / vision in v1 | Neither (P4 / P5) | **2026-11-23 owner: agreed** — v1 is text only, plain decode; MTP in P4, vision in P5 |

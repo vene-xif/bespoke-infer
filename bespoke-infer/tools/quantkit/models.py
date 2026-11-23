@@ -5,12 +5,12 @@ import json
 from pathlib import Path
 
 
-def open_checkpoint(path: str):
+def open_checkpoint(path: str, kda_gate: str = "softplus"):
     mt = json.load(open(Path(path) / "config.json")).get("model_type", "")
     if mt.startswith("bailing_moe_v3"):
         from .ling32 import Checkpoint
-    else:
-        from .sage import Checkpoint
+        return Checkpoint(path, kda_gate=kda_gate)
+    from .sage import Checkpoint
     return Checkpoint(path)
 
 

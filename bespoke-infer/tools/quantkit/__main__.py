@@ -24,7 +24,7 @@ def _sample_ids(ck_path: str, n: int, length: int, text_file: str | None) -> tor
 
 def cmd_validate(a):
     from .models import open_checkpoint
-    ck = open_checkpoint(a.model)
+    ck = open_checkpoint(a.model, a.kda_gate)
     if hasattr(ck, "harness"):  # Ling-3.2: each layer vs inclusionAI's own decoder layer, real inputs
         from .ling32 import validate_layer
         ids = _sample_ids(a.model, a.n, a.length, a.text)
@@ -57,7 +57,7 @@ def cmd_dataset(a):
 def cmd_ref(a):
     from .evalkl import make_reference
     from .models import open_checkpoint
-    print(json.dumps(make_reference(open_checkpoint(a.model), a.ids, a.out, a.batch, a.routes), indent=1))
+    print(json.dumps(make_reference(open_checkpoint(a.model, a.kda_gate), a.ids, a.out, a.batch, a.routes), indent=1))
 
 
 def cmd_eval(a):
@@ -68,13 +68,13 @@ def cmd_eval(a):
     from .models import open_checkpoint
     if a.gguf:  # the stored file itself (Ling-3.2: every weight dequantized from the GGUF)
         from .ling32_gguf import GGUFCheckpoint
-        res = evaluate(GGUFCheckpoint(a.gguf, a.model), a.ids, a.ref, None, a.batch)
-        a.format = "gguf:" + os.path.basename(a.gguf)
+        res = evaluate(GGUFCheckpoint(a.gguf, a.model, only=a.gguf_only, kda_gate=a.kda_gate), a.ids, a.ref, None, a.batch)
+        a.format = "gguf:" + os.path.basename(a.gguf) + (f" only={a.gguf_only}" if a.gguf_only else "")
         bpw = None
     else:
-        res = evaluate(open_checkpoint(a.model), a.ids, a.ref, formats.weight_fn(a.format), a.batch)
+        res = evaluate(open_checkpoint(a.model, a.kda_gate), a.ids, a.ref, formats.weight_fn(a.format), a.batch)
         bpw = formats.bpw(a.format)
-    res.update({"format": a.format, "bpw_experts": bpw, "ids": a.ids, "ref": a.ref,
+    res.update({"format": a.format, "bpw_experts": bpw, "ids": a.ids, "ref": a.ref, "kda_gate": a.kda_gate,
                 "finished": time.strftime("%Y-%m-%d %H:%M:%S")})
     os.makedirs(a.out, exist_ok=True)
     json.dump(res, open(os.path.join(a.out, "kl.json"), "w"), indent=1)
@@ -133,6 +133,8 @@ def main(argv=None):
     v.add_argument("--text", default=None, help="UTF-8 text file to tokenize (default: this file, repeated)")
     v.add_argument("--gpu-mem", default="18GiB")
     v.add_argument("--hf-experts", default="eager", help="HF experts implementation for `full` (eager / grouped_mm)")
+    v.add_argument("--kda-gate", default="softplus", choices=["softplus", "lowerbound"],
+                     help="Ling-3.2 KDA gate form (plan D7)")
     v.set_defaults(fn=cmd_validate)
     d = sub.add_parser("dataset", help="build an eval or calibration token set (plan E0.3 / E0.5)")
     d.add_argument("split", choices=["eval", "calib"])
@@ -148,6 +150,8 @@ def main(argv=None):
     r.add_argument("--out", required=True)
     r.add_argument("--batch", type=int, default=4)
     r.add_argument("--routes", default=None, help="also save routing counts [layers, experts] to this .npy")
+    r.add_argument("--kda-gate", default="softplus", choices=["softplus", "lowerbound"],
+                     help="Ling-3.2 KDA gate form (plan D7)")
     r.set_defaults(fn=cmd_ref)
     e = sub.add_parser("eval", help="KL of a fake-quantized model vs the cached reference")
     e.add_argument("--model", required=True)
@@ -155,8 +159,11 @@ def main(argv=None):
     e.add_argument("--ref", required=True)
     e.add_argument("--format", default="bf16", help='expert format spec, e.g. "nl4-g32+had" (see formats.py)')
     e.add_argument("--gguf", default=None, help="evaluate this GGUF (ling32_gguf) instead of a fake-quant format")
+    e.add_argument("--gguf-only", default=None, help="regex: only matching tensors from the GGUF, the rest FP8")
     e.add_argument("--out", required=True, help="run directory (kl.json written there)")
     e.add_argument("--batch", type=int, default=4)
+    e.add_argument("--kda-gate", default="softplus", choices=["softplus", "lowerbound"],
+                     help="Ling-3.2 KDA gate form (plan D7)")
     e.set_defaults(fn=cmd_eval)
     g = sub.add_parser("gguf", help="write a Ling-3.2 GGUF with llama.cpp's Q4_K_M rules (ling32_gguf.py)")
     g.add_argument("--model", required=True)

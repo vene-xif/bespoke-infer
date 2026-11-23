@@ -15,8 +15,12 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from typing import TYPE_CHECKING
+
 from .models import harness
-from .sage import Checkpoint, WeightFn
+
+if TYPE_CHECKING:  # sage needs transformers 5.x; the Ling venv has 4.56
+    from .sage import Checkpoint, WeightFn
 
 
 def load_ids(path: str) -> torch.Tensor:
@@ -84,7 +88,7 @@ def evaluate(ck: Checkpoint, ids_path: str, ref_path: str, weight_fn: WeightFn |
     ref_head = None
     if getattr(ck, "reader", None) is not None:  # GGUFCheckpoint: reference logits from the source checkpoint's head
         from .ling32 import Checkpoint as Src, Head
-        ref_head = Head(Src(ck.path, ck.device), ck.device)
+        ref_head = Head(Src(ck.path, ck.device, ck.kda_gate), ck.device)
     res = kl_against(hz, ref, cand, ref_head=ref_head)
     res["seconds"] = time.time() - t0
     res["timings"] = hz.timings

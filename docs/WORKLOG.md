@@ -2425,3 +2425,24 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
 - **State left:** download running (VENE `fetch.sh`), shards 1-8 being hashed (`sha_1_8.log`). venv
   `/mnt/barbara/bespoke/venv-ling` (+ pandas, pyarrow, gguf; huggingface-hub pinned < 1.0).
 - **Next:** hashes; FP8 reference over the eval set; routing profile; write the Q4_K_M GGUF; KL of the GGUF vs FP8.
+
+## 2026-11-23 — Ling-3.2 P0.3 / P1: FP8 reference, Q4_K_M GGUF, KDA gate finding (D7)
+
+- **Done:** all 13 shards + index verified against HF's LFS SHA-256 (`SHA256SUMS.hf` beside the model). FP8 reference
+  over the eval set (`quantkit ref --kda-gate softplus …` → `ling32/ref/fp8sp-eval-4x4096.pt`, routes
+  `routes-sp-eval-4x4096.npy`; the shipped-gate version is `fp8-eval-4x4096.pt`). Q4_K_M GGUF written
+  (`quantkit gguf --model … --out /mnt/barbara/bespoke/models/Ling-3.2-air-Q4_K_M`, 77,009,153,216 B: Q4_K 60.5 GB,
+  Q6_K 16.2 GB, F32 0.2 GB; manifest `quant-manifest.json`). KL of the GGUF itself (`quantkit eval --gguf …`,
+  `--gguf-only REGEX` for group ablations: those tensors from the GGUF, the rest FP8).
+- **Measured (VENE, gpu.lock):** reference 120 s for 16 × 4,096 (73 s weight load, 41 s compute). First Q4_K_M KL
+  against the shipped-gate reference was 0.236 with a huge tail (p99 6.6, max 26) growing with position; root cause
+  was the reference, not the quant — see plan D7 (KDA gate). Against the softplus reference: Q4_K_M **0.091** (top-1
+  0.911); ablations embedding 0.034, experts 0.055, attention 0.067, head 0.0003; control (no GGUF tensors) 0.0 exact;
+  noise floor 0.026 (0.4 % embedding noise), embedding at Q6_K 0.028. Routing (shipped-gate run, in-sample): top 28 %
+  of experts per layer cover 63 % of routes.
+- **Learned:** inclusionAI's MLA always calls `eager_attention_forward` (needs a real causal mask). fla's chunked KDA
+  is fine on sm_86. Long-context *degradation* with confident garbage is the signature of a wrong recurrent decay; the
+  MTP head is a clean judge between hidden-state variants (it was trained on the main model's outputs and has no KDA).
+- **State left:** GGUF + tokenizer/template/config in `/mnt/barbara/bespoke/models/Ling-3.2-air-Q4_K_M/`; no engine
+  running; GPU free.
+- **Next:** owner review of D7 and of the embedding precision; then P2 (core skeleton, Q4_K int8 kernels, KDA step).

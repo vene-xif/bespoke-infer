@@ -61,9 +61,11 @@ def plan(ck: Checkpoint) -> list[dict]:
             continue
         order.append(n)
 
+    pos = {n: k for k, n in enumerate(order)}
+
     def sort_key(n):
         li = _layer(n)
-        return (-1 if n.startswith(f"{PFX}word_embeddings") else 1000 if li is None else li, order.index(n))
+        return (-1 if n.startswith(f"{PFX}word_embeddings") else 1000 if li is None else li, pos[n])
 
     order.sort(key=sort_key)
     out, i_wv = [], 0
@@ -174,9 +176,13 @@ class GGUFCheckpoint(Checkpoint):
     reference harness runs the quantized model exactly as stored. Config / remote code come from the FP8 checkpoint
     directory (same architecture)."""
 
-    def __init__(self, gguf_path: str | Path, model: str | Path, device: str = "cuda"):
+    def __init__(self, gguf_path: str | Path, model: str | Path, device: str = "cuda", only: str | None = None,
+                 kda_gate: str = "softplus"):
+        """only: a regex; tensors whose (per-expert) name matches come from the GGUF, all others from the FP8
+        checkpoint (ablations: which group carries the quantization loss)."""
         import gguf
-        super().__init__(model, device)
+        super().__init__(model, device, kda_gate)
+        self.only = re.compile(only) if only else None
         self.reader = gguf.GGUFReader(str(gguf_path))
         self.t = {t.name: t for t in self.reader.tensors}
         self.map = {}
@@ -189,14 +195,21 @@ class GGUFCheckpoint(Checkpoint):
             else:
                 self.map[n] = n
 
+    def _src(self, name: str) -> bool:
+        return self.only is not None and not self.only.search(name)
+
     def is_fp8(self, name: str) -> bool:
-        return False
+        return self._src(name) and Checkpoint.is_fp8(self, name)
 
     def raw(self, name: str) -> torch.Tensor:
+        if self._src(name):
+            return Checkpoint.raw(self, name)
         return self.get_f32(name).cpu()
 
     def get_f32(self, name: str) -> torch.Tensor:
         import gguf
+        if self._src(name):
+            return Checkpoint.get_f32(self, name)
         tn = self.map[name]
         t = self.t[tn]
         data = t.data
@@ -216,6 +229,8 @@ class GGUFCheckpoint(Checkpoint):
         return y.reshape(lead + (cols,))
 
     def get(self, name: str) -> torch.Tensor:
+        if self._src(name):
+            return Checkpoint.get(self, name)
         y = self.get_f32(name)
         t = self.t[self.map[name]]
         import gguf

@@ -46,6 +46,26 @@ def _remote(path: Path):
     return importlib.import_module(f"{pkg}.modeling_bailing_moe_v3_vl")
 
 
+def _set_kda_gate(M, kda_gate: str) -> None:
+    """Route inclusionAI's KDA calls through the chosen gate form (the module is shared, so this is process-wide)."""
+    import fla.ops.kda as K
+    if kda_gate == "lowerbound":
+        M.chunk_kda, M.fused_recurrent_kda = K.chunk_kda, K.fused_recurrent_kda
+        return
+    if kda_gate != "softplus":
+        raise ValueError(f"kda_gate {kda_gate!r}: softplus or lowerbound")
+
+    def chunk(**kw):
+        kw["safe_gate"], kw["lower_bound"] = False, None
+        return K.chunk_kda(**kw)
+
+    def recurrent(**kw):
+        kw.pop("safe_gate", None)
+        kw["lower_bound"] = None
+        return K.fused_recurrent_kda(**kw)
+    M.chunk_kda, M.fused_recurrent_kda = chunk, recurrent
+
+
 def dequant_fp8(w: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
     """FP8 [out, in] with block scales [ceil(out/128), ceil(in/128)] -> F32 (exact product)."""
     out, inn = w.shape
@@ -56,10 +76,16 @@ def dequant_fp8(w: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
 class Checkpoint:
     """Reads tensors lazily from the sharded safetensors checkpoint; FP8 weights come back dequantized."""
 
-    def __init__(self, path: str | Path, device: str = "cuda"):
+    def __init__(self, path: str | Path, device: str = "cuda", kda_gate: str = "softplus"):
+        """kda_gate: "softplus" (default) = g = -exp(A_log) * softplus(f + dt_bias), Kimi's original form;
+        "lowerbound" = g = -5 * sigmoid(exp(A_log) * (f + dt_bias)), what config.json (kda_safe_gate) and inclusionAI's
+        HF / vLLM code use. Evidence for softplus on Ling-3.2-air: docs/plans/ling32-core.md D7."""
         self.path = Path(path)
+        self.kda_gate = kda_gate
         self.map: dict[str, str] = json.load(open(self.path / "model.safetensors.index.json"))["weight_map"]
+        self.src_map = self.map  # safetensors name -> shard (subclasses may serve `map` from elsewhere)
         self.M = _remote(self.path)
+        _set_kda_gate(self.M, kda_gate)
         full = self.M.BailingMoeV3VLConfig.from_pretrained(self.path)
         self.cfg = full.text_config
         self.cfg._attn_implementation = "eager"
@@ -67,21 +93,21 @@ class Checkpoint:
         self._files: dict[str, object] = {}
 
     def raw(self, name: str) -> torch.Tensor:
-        f = self.map[name]
+        f = self.src_map[name]
         h = self._files.get(f)
         if h is None:
             h = self._files[f] = safe_open(str(self.path / f), framework="pt", device="cpu")
         return h.get_tensor(name)
 
     def shape(self, name: str) -> tuple:
-        f = self.map[name]
+        f = self.src_map[name]
         h = self._files.get(f)
         if h is None:
             h = self._files[f] = safe_open(str(self.path / f), framework="pt", device="cpu")
         return tuple(h.get_slice(name).get_shape())
 
     def is_fp8(self, name: str) -> bool:
-        return name.endswith(".weight") and name[:-len("weight")] + "weight_scale_inv" in self.map
+        return name.endswith(".weight") and name[:-len("weight")] + "weight_scale_inv" in self.src_map
 
     def get_f32(self, name: str) -> torch.Tensor:
         """Exact F32 value of a weight (FP8 × block scale, or the stored BF16 / F32), on `self.device`."""
