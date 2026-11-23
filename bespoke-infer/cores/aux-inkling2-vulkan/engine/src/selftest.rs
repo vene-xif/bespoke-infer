@@ -20,6 +20,7 @@ pub fn run(model: &Model, device: &str, filter: &str) -> Result<()> {
         ("output.weight", 300),
         ("blk.0.attn_k.weight", 0),
         ("blk.0.attn_q.weight", 0),
+        ("blk.19.attn_q.weight", 0),
         ("blk.0.attn_sink_proj.weight", 0),
         ("blk.0.ffn_gate_inp.weight", 0),
         ("blk.5.attn_k_conv_proj.weight", 0),

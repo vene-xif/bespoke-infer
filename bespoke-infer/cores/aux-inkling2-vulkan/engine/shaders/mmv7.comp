@@ -43,6 +43,23 @@ void group_w(uint64_t row, uint g, out vec4 w[8]) {
         uint64_t blk = row + uint64_t(g) * 34u;
         float d = h16(blk);
         for (uint i = 0u; i < 8u; ++i) w[i] = d * cvs(u32h(blk + 2u + 4u * i));
+    } else if (FMT == 3u) {   // Q4_K: y = d sc q - dmin m (see mmv6.comp)
+        uint c = g & 7u, j = c >> 1, hi = c & 1u;
+        uint64_t blk = row + uint64_t(g >> 3) * 144u;
+        uint sc, mn;
+        if (c < 4u) {
+            sc = u8a(blk + 4u + c) & 63u;
+            mn = u8a(blk + 8u + c) & 63u;
+        } else {
+            uint a4 = u8a(blk + 8u + c);
+            sc = (a4 & 15u) | ((u8a(blk + c) >> 6) << 4);
+            mn = (a4 >> 4) | ((u8a(blk + 4u + c) >> 6) << 4);
+        }
+        float d1 = h16(blk) * float(sc), m1 = h16(blk + 2u) * float(mn);
+        for (uint i = 0u; i < 8u; ++i) {
+            uint q = (u32h(blk + 16u + 32u * j + 4u * i) >> (4u * hi)) & 0x0F0F0F0Fu;
+            w[i] = d1 * cvb(q) - m1;
+        }
     } else if (FMT == 4u) {   // Q5_K: y = d sc q - dmin m (see mmv6.comp)
         uint c = g & 7u, j = c >> 1, hi = c & 1u;
         uint64_t blk = row + uint64_t(g >> 3) * 176u;

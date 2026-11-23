@@ -1,5 +1,5 @@
 #version 460
-// Mat-vec for batch 1 (IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ4_NL / NVFP4 / Q8_0 / Q5_K / Q6_K): a wave covers 8 rows with 8 lanes per row; lane l of a
+// Mat-vec for batch 1 (IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ4_NL / NVFP4 / Q8_0 / Q4_K / Q5_K / Q6_K): a wave covers 8 rows with 8 lanes per row; lane l of a
 // row decodes 32-weight group l of every superblock, so the 8 lanes of a row read one superblock's fields together
 // (coalesced) and each group's scales are computed once. Small workgroups keep occupancy high; the codebook is read
 // through the cache (TLDS = 0) or copied to shared memory once per workgroup (TLDS = 1, WAVES waves per workgroup).
@@ -23,7 +23,7 @@ const uint KS_OFF = GRID_N;
 shared uint WT[TLDS != 0u ? GRID_N + 128u : 1u];
 shared vec4 XS[XLDS == 1u ? G * 8u : 1u];
 shared vec2 XP[XLDS == 2u ? G * 17u : 1u];
-const bool KQ = FMT == 4u || FMT == 5u;          // Q5_K / Q6_K: offsets applied through sums of x per 16
+const bool KQ = FMT == 3u || FMT == 4u || FMT == 5u;   // Q4_K / Q5_K / Q6_K: offsets applied through sums of x per 16
 shared float XH[KQ ? 2u * G : 1u];
 shared uvec4 SM[SGN == 2u ? 512u : 1u];   // sign byte b -> 8 words with bit 31 = bit j of b (two uvec4)
 layout(buffer_reference, scalar, buffer_reference_align = 2) buffer U16b { uint16_t v[]; };
@@ -138,6 +138,24 @@ float group_dot(uint64_t row, uint g) {
         float sl = 0.0;
         for (uint i = 0u; i < 8u; ++i) sl += dot(cvs(u32h(blk + 2u + 4u * i)), xv(xo + i));
         r = h16(blk) * sl;
+    } else if (FMT == 3u) {    // Q4_K: d, dmin, scales[12], qs[128]; group c: qs[32 (c / 2)] nibble c & 1; y = d sc q - dmin m
+        uint c = g & 7u, j = c >> 1, hi = c & 1u;
+        uint64_t blk = row + uint64_t(g >> 3) * 144u;
+        uint sc, mn;
+        if (c < 4u) {
+            sc = u8a(blk + 4u + c) & 63u;
+            mn = u8a(blk + 8u + c) & 63u;
+        } else {
+            uint a4 = u8a(blk + 8u + c);
+            sc = (a4 & 15u) | ((u8a(blk + c) >> 6) << 4);
+            mn = (a4 >> 4) | ((u8a(blk + 4u + c) >> 6) << 4);
+        }
+        float sl = 0.0;
+        for (uint i = 0u; i < 8u; ++i) {
+            uint q = (u32h(blk + 16u + 32u * j + 4u * i) >> (4u * hi)) & 0x0F0F0F0Fu;
+            sl += dot(cvb(q), xv(xo + i));
+        }
+        r = h16(blk) * float(sc) * sl - h16(blk + 2u) * float(mn) * (XH[2u * g] + XH[2u * g + 1u]);
     } else if (FMT == 4u) {    // Q5_K: d, dmin, scales[12], qh[32], qs[128]; group c of the superblock: qs[32 (c / 2)]
                                // nibble c & 1, qh bit c; y = d sc q - dmin m
         uint c = g & 7u, j = c >> 1, hi = c & 1u;

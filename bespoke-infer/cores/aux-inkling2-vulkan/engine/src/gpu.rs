@@ -517,14 +517,14 @@ pub fn mmv4_spec(row_bytes: usize, k: usize, r: usize) -> [u32; 3] {
     [r as u32, rw as u32, (k / 8).div_ceil(256) as u32]
 }
 
-/// Formats mmv6 decodes (Q8_0 / Q5_K / Q6_K / IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ4_NL / NVFP4)
+/// Formats mmv6 decodes (Q8_0 / Q4_K / Q5_K / Q6_K / IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ4_NL / NVFP4)
 pub fn mmv6_fmt(fmt: u32) -> bool {
-    fmt == 2 || (4..=11).contains(&fmt)
+    (2..=11).contains(&fmt)
 }
 
 /// Formats mmv7 (batched decode) decodes
 pub fn mmv7_fmt(fmt: u32) -> bool {
-    matches!(fmt, 0 | 1 | 2 | 4 | 5)
+    matches!(fmt, 0..=5)
 }
 
 /// mmv7 specialization: [fmt, max rows, groups, waves, workgroup size]

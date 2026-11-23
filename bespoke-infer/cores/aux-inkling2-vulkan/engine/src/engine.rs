@@ -48,12 +48,23 @@ pub const NMAX: usize = 1024;
 /// tokens per prefill expert work item (gemm2 tile width: 8 threads x TN / 8 tokens): gate_up is bound by the IQ
 /// decode (one per item: wider items), down by the FMAs (narrow items waste fewer on partly filled tiles)
 const MOE_TN_GU: u32 = 64;
-const MOE_TN_DN: u32 = 32;
+const MOE_TN_DN: u32 = 64;
 /// gemm2 expert tiles: (threads along M (rows = 8x), K step) for gate_up (128 rows: the rows' blocks stay in L1
 /// across K steps) and down (256 rows)
 const MOE_GU: (u32, u32) = (16, 16);
 const MOE_DN: (u32, u32) = (32, 16);
 /// gate_up (tokens per item, threads along M, K step), overridable for experiments (AUX_GU=tn,tx,tk)
+/// down (tokens per item, threads along M, K step), overridable for experiments (AUX_DN=tn,tx,tk)
+fn moe_dn() -> (u32, u32, u32) {
+    std::env::var("AUX_DN")
+        .ok()
+        .and_then(|v| {
+            let x: Vec<u32> = v.split(',').filter_map(|a| a.parse().ok()).collect();
+            (x.len() == 3).then(|| (x[0], x[1], x[2]))
+        })
+        .unwrap_or((MOE_TN_DN, MOE_DN.0, MOE_DN.1))
+}
+
 fn gu_rm() -> u32 {
     if moe_gu().0 == 32 { std::env::var("AUX_GU_RM").ok().and_then(|v| v.parse().ok()).unwrap_or(8) } else { 8 }
 }
@@ -608,8 +619,8 @@ impl K<'_> {
             .u(self.hp.n_exp as u32)
             .u(row_tiles)
             .u(moe_gu().0)
-            .u(MOE_TN_DN)
-            .u(D.div_ceil(8 * MOE_DN.0 as usize) as u32);
+            .u(moe_dn().0)
+            .u(D.div_ceil(8 * moe_dn().1 as usize) as u32);
         rec.dispatch(self.g(), &p, &push, (1, 1, 1));
         Ok(())
     }
@@ -618,7 +629,7 @@ impl K<'_> {
     pub fn gemm_moe(&self, rec: &mut Rec, t: &Tensor, scale: Option<&Tensor>, x: u64, xdiv: u32, y: u64) -> Result<()> {
         let b = &self.c.bufs;
         // item tiles of 8 tx weight rows x tn tokens (moe_route's row tiles must match)
-        let (tn, items, (tx, mut tk)) = if xdiv == 1 { (MOE_TN_DN, &b.pitems2, MOE_DN) } else { (moe_gu().0, &b.pitems, (moe_gu().1, moe_gu().2)) };
+        let (tn, items, (tx, mut tk)) = if xdiv == 1 { (moe_dn().0, &b.pitems2, (moe_dn().1, moe_dn().2)) } else { (moe_gu().0, &b.pitems, (moe_gu().1, moe_gu().2)) };
         // IQ2 / IQ3 (gate_up): raw superblocks staged in shared memory, decoded from there
         let raw = (6..=9).contains(&t.fmt) && std::env::var("AUX_NO_RAW").is_err();
         if raw {
