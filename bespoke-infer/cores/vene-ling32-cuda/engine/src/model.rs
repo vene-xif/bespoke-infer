@@ -15,6 +15,8 @@ pub const W: usize = 8;
 const LAT_ROW: usize = 672; // q8 latent row: 512 int8 + 16 f16 scales + 64 f16 rope
 /// ling_fa's dynamic shared memory: Q and K tiles 64 x 200 halves, V 64 x 136
 const LFA_SMEM: usize = (2 * 64 * 200 + 64 * 136) * 2;
+/// ling_fa2's: two stages of K (64 x 200) + V (64 x 136) halves
+const LFA2_SMEM: usize = 2 * (64 * 200 + 64 * 136) * 2;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Mat {
@@ -625,6 +627,7 @@ impl Model {
         };
         dev.launch("ling_fill", (1, 1, 1), 64, 0, &[A::P(s.sinks), A::I(g.heads as i32), A::F(f32::NEG_INFINITY)])?;
         dev.set_smem("ling_fa", LFA_SMEM as u32)?;
+        dev.set_smem("ling_fa2", LFA2_SMEM as u32)?;
         dev.sync()?;
         let adapt = if std::env::var("LING_ADAPT").as_deref() != Ok("0") {
             let n_stage: usize = std::env::var("LING_STAGE").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
@@ -1129,7 +1132,8 @@ impl Model {
                                         &[A::P(m.cache), A::I(LAT_ROW as i32), A::I(kb0 as i32), A::P(pf.lat16), A::P(pf.rope16)])?;
                         self.gemm(&m.kv_b, pf.lat16, nkb, pf.kvf)?;
                         self.to_f16(pf.kvf, nkb * nh * 256, pf.kv16)?;
-                        self.dev.launch("ling_fa", (c.div_ceil(64) as u32, nh as u32, 1), 128, LFA_SMEM as u32,
+                        let (fa, qt, thr, sm) = if std::env::var("LING_FA").as_deref() == Ok("1") { ("ling_fa", 64, 128, LFA_SMEM) } else { ("ling_fa2", 128, 256, LFA2_SMEM) };
+                        self.dev.launch(fa, (c.div_ceil(qt) as u32, nh as u32, 1), thr, sm as u32,
                                         &[A::P(xh), A::P(pf.kv16), A::P(pf.rope16), A::I(c as i32), A::I(nh as i32), A::I(p0 as i32),
                                           A::I(kb0 as i32), A::I(nkb as i32), A::F(scale), A::P(pf.q), A::P(pf.bl), A::P(pf.beta),
                                           A::I((kb0 == 0) as i32)])?;
