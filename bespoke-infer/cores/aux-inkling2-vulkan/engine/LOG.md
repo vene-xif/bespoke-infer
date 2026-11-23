@@ -162,3 +162,23 @@
 - **Verdict:** ADOPTED (first pass; the numbers set the next targets)
 - **Why:** each step measured faster and stayed inside the G2 gate.
 - **Commit:** this commit
+
+## L-010 · M2/M3/M4 first pass: multi-sequence serving
+
+- **Date:** 2026-11-23
+- **Change:** `kv.rs` (elastic page pool shared by both cards, sequence states, resident slots, checkpoints of
+  ring + conv in host memory, parking of pages + state, rollback), `run_many` (two microbatches interleaved across
+  the cards; a later microbatch never overtakes an earlier one on a segment, so consecutive chunks of one sequence
+  may be split across them), and the serving worker on `sdk/serve` jobs (admission by longest cached prefix,
+  checkpoints at turn starts and prompt end, chunked prefill capped at 256 rows per tick while others decode,
+  parking or dropping idle sequences when slots or pages run out). sdk: Inkling dialect (message-structured output,
+  JSON tool calls), end token, turn markers, reasoning effort; HF `tojson(sort_keys, separators)`, `{% generation %}`.
+- **Hypothesis:** sequences are independent in every kernel, so batching and pipelining change nothing per sequence.
+- **Setup:** aux, `multi-check` (short + long token files, 96 positions, 32-row chunks), server on :8091.
+- **Result:** multi-check: one microbatch and two pipelined microbatches both bit-identical to solo runs (G3).
+  Server: chat with reasoning parsed (17 x 23 = 391), tool call parsed (`get_weather {"city":"Paris","days":3}`),
+  second turn reused 219 of 257 prompt tokens; 4 concurrent 200-token requests in 35.7 s (22.4 tok/s aggregate,
+  6.7 each) vs 13.6 tok/s single. Pool with 8 rings resident: 692 pages per card = 177k tokens.
+- **Verdict:** ADOPTED
+- **Why:** G3 holds bit for bit; the API paths work end to end.
+- **Commit:** this commit

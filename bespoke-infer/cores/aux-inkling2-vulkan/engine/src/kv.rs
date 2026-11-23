@@ -7,17 +7,26 @@ use crate::gpu::Slice;
 use anyhow::{bail, ensure, Result};
 use std::time::Instant;
 
-/// Fixed-size slots carved out of host memory (one per card), handed out by index.
+/// Fixed-size slots carved out of host memory (one copy per card), handed out by index; allocated in chunks of at
+/// most ~1 GiB (Vulkan allocations are capped at 4 GiB).
 pub struct HostSlots {
-    pub mem: [Slice; 2],
+    chunks: Vec<[Slice; 2]>,
+    per_chunk: usize,
     pub size: usize,
     free: Vec<usize>,
 }
 
 impl HostSlots {
     pub fn new(e: &mut Engine, size: usize, count: usize) -> Result<HostSlots> {
-        let mem = if count > 0 { e.host_alloc(size * count)? } else { e.host_alloc(256)? };
-        Ok(HostSlots { mem, size, free: (0..count).rev().collect() })
+        let per_chunk = ((1usize << 30) / size).max(1);
+        let mut chunks = vec![];
+        let mut left = count;
+        while left > 0 {
+            let n = left.min(per_chunk);
+            chunks.push(e.host_alloc(size * n)?);
+            left -= n;
+        }
+        Ok(HostSlots { chunks, per_chunk, size, free: (0..count).rev().collect() })
     }
     pub fn take(&mut self) -> Option<usize> {
         self.free.pop()
@@ -25,8 +34,12 @@ impl HostSlots {
     pub fn give(&mut self, i: usize) {
         self.free.push(i);
     }
+    /// Slot `i` on both cards.
     pub fn slice(&self, i: usize, n: usize) -> [Slice; 2] {
-        [self.mem[0].sub(i * self.size, n * self.size), self.mem[1].sub(i * self.size, n * self.size)]
+        assert!(n == 1, "host slots are addressed one at a time");
+        let c = &self.chunks[i / self.per_chunk];
+        let o = (i % self.per_chunk) * self.size;
+        [c[0].sub(o, self.size), c[1].sub(o, self.size)]
     }
     pub fn free(&self) -> usize {
         self.free.len()

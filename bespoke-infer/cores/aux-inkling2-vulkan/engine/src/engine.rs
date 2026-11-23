@@ -554,7 +554,7 @@ impl Engine {
         let a = Card::new(&inst, pci[0], 0, &model, &xmem, nres, pool_pages)?;
         let b = Card::new(&inst, pci[1], 1, &model, &xmem, nres, pool_pages)?;
         let prof = std::env::var("AUX_PROF").is_ok_and(|v| v == "1");
-        Ok(Engine { host_arena: [Arena::new(Place::Host, 1 << 30), Arena::new(Place::Host, 1 << 30)], emu: std::env::var("AUX_EMU").is_ok_and(|v| v == "1"), dbg: Default::default(), hp, model, cards: [a, b], _xmem: xmem, prof, profile: Default::default() })
+        Ok(Engine { host_arena: [Arena::new(Place::Host, 0), Arena::new(Place::Host, 0)], emu: std::env::var("AUX_EMU").is_ok_and(|v| v == "1"), dbg: Default::default(), hp, model, cards: [a, b], _xmem: xmem, prof, profile: Default::default() })
     }
 
     pub fn npages(&self) -> usize {
