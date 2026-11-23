@@ -11,7 +11,7 @@ no token). Upstream inference: SGLang (`lmsysorg/sglang:dev-Ling-3.0-flash-VL`, 
 Strata or Maya on VENE: the reference is the FP8 checkpoint itself (§3, P0.3).
 
 **Goal:** a new VENE core for Ling-3.2-air with our own quantization of the FP8 checkpoint, served by a new shell
-config. Targets: §4 D1 (open).
+config. Targets (D1, pinned 2026-11-23): **≥ 80 tok/s sampled decode, ≥ 2,000 tok/s prefill, 256k context.**
 
 ---
 
@@ -136,7 +136,7 @@ depth points 8k / 32k / 128k / 256k.
 
 | # | Question | Proposed | Pinned |
 |---|---|---|---|
-| D1 | Targets: decode / prefill tok/s, context | ≥ 80 tok/s sampled decode, ≥ 2,000 tok/s prefill, 256k | — |
+| D1 | Targets: decode / prefill tok/s, context | ≥ 80 tok/s sampled decode, ≥ 2,000 tok/s prefill, 256k | **2026-11-23 owner: as proposed** — ≥ 80 tok/s sampled decode, ≥ 2,000 tok/s prefill, 256k context |
 | D2 | Expert weight format and bits | Own format per QUANT-DESIGN §4 at ~3.5-4.25 bpw, by sensitivity | — |
 | D3 | Dense weights | Keep FP8 blocks as is (lossless vs the checkpoint, ~3.4 GB), dequant in-kernel | — |
 | D4 | Reference | FP8 checkpoint, layer-streamed PyTorch + fla on VENE (P0.3) | — |
