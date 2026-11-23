@@ -156,14 +156,25 @@ Per decode token now (nsys `sim/ling/dec3`): hy_fetch 9.4 ms of ~19 ms GPU (≈ 
 at ~22 GB/s); dense Q4_K GEMV 3.2 ms (~690 GB/s); expert kernels ~2 ms; head + Q6_K 0.8 ms; attention 0.55 ms; small
 kernels ~2.5 ms. Cache decay 0.9-0.98 makes no difference.
 
+A-005 (CPU tier, PCIe share 0.5): decode 59.2 tok/s — small win; decode is bound by ~8 ms/token of misses (≈ 58 ×
+3.5 MB over PCIe) serially on top of ~9.6 ms of GPU work. Reaching 80 needs more tokens per pass (MTP, P4) and less GPU
+work per token; prefill (≈ 80 tok/s vs 2,000) is the larger gap and goes first.
+
+**Prompt-path design (2026-11-23, numbers from the byte budget):** prompt chunks of 8,192 tokens. KDA: the token-path
+step kernel over the whole chunk in one launch (sequential per head, 32 blocks; ≈ 0.2 s per 4k tokens for 35 layers) —
+no chunked kernel needed for 2,000 tok/s. Dense projections: f16 tensor-core GEMMs with K-quant tiles dequantized in
+shared memory. MLA: non-absorbed (kv_b decompressed per head: d_k 192, d_v 128) causal flash attention, f16 MMA.
+Experts: tokens grouped per expert (≈ 128 tokens per expert per layer at 8k), per-expert GEMMs; non-resident experts
+(~70 % of 1.7 GB per layer) streamed host → VRAM ring on a copy stream one layer ahead, double-buffered (≈ 50 ms per
+layer at 24 GB/s → 2.0 s per 8k chunk, hidden behind ~2 s of compute at ~40 TF). Reference designs: Hy4 `prompt.rs`
+and Flash Next `prefill.rs` (prefill ring, staging halves, `gg_moe_gemm*`).
+
 **P3 next, in order:**
-1. **CPU tier for misses** (Hy4 / Strata `--pcie-frac` design, `crates/cpu`): add Q4_K / Q6_K AVX2-VNNI dots and Ling's
-   post-SiLU clamp mode to `crates/cpu/src/gguf.rs`; wire hy_plan2's post / `hy_cpu_wait` like Hy4. Done when decode ≥ 70
-   tok/s with KL unchanged. Expected: misses split PCIe ~22 GB/s + CPU ~30 GB/s → fetch 9.4 → ~4 ms.
-2. **CUDA graphs** for the token window + small-kernel fusion (norm + quant, conv + sigmoid). Done when ≥ 80 tok/s.
-3. **Prompt path** (prefill ≥ 2,000 tok/s): expert GEMMs over all experts streamed per layer (Hy4 / Flash Next prompt
-   ring: `gg_moe_gemm*` has Q6_K, needs Q4_K), dense GEMMs (f16 tensor cores), **chunked KDA** (fla `chunk_kda` WY form,
-   chunk 64, as the reference design), MLA prompt attention (Hy4's hy_bgemm path).
+1. ~~CPU tier~~ done (A-005, small win).
+2. **Prompt path** (prefill ≥ 2,000 tok/s), design above: (a) KDA over whole chunks with the step kernel + chunk-wide
+   conv; (b) f16 tensor-core GEMMs for Q4_K / Q6_K dense weights; (c) MLA prompt flash attention; (d) expert grouping +
+   per-expert GEMMs over a streamed ring. Each step KL-gated with `engine_kl.py`.
+3. **Decode:** CUDA graphs + small-kernel fusion, then MTP drafts (P4) for ≥ 80 tok/s.
 4. Depth points 8k / 32k / 128k / 256k (MLA split-K attention at depth; q8 latent 1.1 GB at 256k).
 
 **P4 — MTP drafts** (the checkpoint's NEXTN layer). **P5 — vision**, Flash Next features.

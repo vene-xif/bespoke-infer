@@ -52,3 +52,18 @@
   float path.
 - **Measured:** decode **43.6 → 56.4 tok/s**, prefill 69 tok/s, hit rate 0.811. KL vs harness: row 0 (512) 0.0054 →
   **0.0070**, row 4 (4,096) 0.0108 → **0.0129** — the int8 activation cost, well below the quant's 0.089. Kept on.
+
+## A-005 · CPU expert tier (Hy4's protocol, Q4_K / Q6_K CPU dots) — small win, kept at 0.5
+
+- **Date:** 2026-11-23
+- **Change:** `cpu_tier.rs` (Hy4's worker with a post buffer for 8 × 2,560 rows, Ling's post-SiLU clamp per layer);
+  `crates/cpu`: `T_Q4_K` / `T_Q6_K` dots (Q4_K min term from per-32 activation sums; Q6_K by ggml's offset method),
+  `set_swiglu_post` (opt-in; Hy4 / Flash Next unchanged), K-quants skip the type-specialized fast pipe; unit test
+  `tests_kquant` (vs sdk/weights' dequantizer, ≤ 1e-4 relative) passes on VENE.
+- **Measured** (`gen` hash-map prompt, reserve 700 MB, 32 staging, one run each): CPU off 57.5 tok/s (hit 0.819); PCIe
+  share 0.6 → 57.2 (hit 0.747); **0.5 → 59.2** (hit 0.745; 158 µs per CPU expert, 246 µs per post); 0.4 → 51.9; 0.3 →
+  44.9. CPU-served misses are not admitted to VRAM, so the hit rate falls; the CPU (~20 GB/s from DDR4 per expert) is
+  barely faster than PCIe, and the GPU waits for it each layer.
+- **Learned:** decode is bound by ~8 ms/token of miss traffic serially on top of ~9.6 ms of GPU compute; neither PCIe
+  nor the CPU tier can absorb ~58 misses/token. Overlap needs more tokens per pass (MTP drafts, P4) or fewer misses.
+  Next-layer pre-gating is not worth porting (Hy4 H-013: ~10 % recall).

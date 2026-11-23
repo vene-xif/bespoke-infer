@@ -248,6 +248,7 @@ name = "bespoke-ling32-cuda"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bespoke-cpu",
  "bespoke-sdk-weights",
  "cudarc",
  "rayon",
