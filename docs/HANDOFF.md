@@ -3,11 +3,12 @@
 For the next agent picking up Bespoke. Kept current by the agent working on it (last update at the bottom). If
 something here disagrees with `docs/WORKPLAN.md` / `docs/WORKLOG.md`, the newer entry wins; say so in the log.
 
-> **Now (2026-11-23): Ling-3.2-air core is the first-priority track** (owner). Plan + decisions D1-D7:
-> `docs/plans/ling32-core.md`. Done: FP8 model on VENE `/mnt/chonker/models/Ling-3.2-air` (hash-verified); quant kit
-> reference harness (`quantkit/ling32.py`, venv `/mnt/barbara/bespoke/venv-ling`); Q4_K_M GGUF at
-> `/mnt/barbara/bespoke/models/Ling-3.2-air-Q4_K_M/` (KL 0.091 vs FP8). **D7:** the KDA gate the config / vendor code
-> ships degrades long context; softplus gate used (owner to confirm). Next: P2 core (`vene-ling32-cuda`).
+> **Now (2026-11-23): Ling-3.2-air core is the first-priority track** (owner). Plan, decisions D1-D8, standing table
+> and ordered P3 steps: `docs/plans/ling32-core.md`. Core `bespoke-infer/cores/vene-ling32-cuda` (LOG A-001…A-004):
+> correct (KL 0.007 / 0.013 vs the quant kit harness on the same GGUF), decode 56-57 tok/s, prefill 69 tok/s. Bundle
+> `/mnt/barbara/bespoke/models/Ling-3.2-air-Q4_K_M/` (BF16 embedding, softplus KDA gate D7). Build in the VENE worktree
+> `/mnt/barbara/bespoke/wt-plan` (`cargo build --release -p vene-ling32-cuda`); check `tools/ling32/engine_kl.py`.
+> Next: P3.1 CPU tier for misses (Q4_K / Q6_K in crates/cpu), P3.2 graphs, P3.3 prompt path.
 
 ## 1. What Bespoke is, in one paragraph
 

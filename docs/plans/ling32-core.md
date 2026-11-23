@@ -143,6 +143,29 @@ and vs the quantized model run through the reference (to separate quant error fr
 **P3 — speed.** Decode (graphs, fused KDA step, expert cache policy), prefill (chunked KDA, expert GEMMs, streaming),
 depth points 8k / 32k / 128k / 256k.
 
+**P2 / P3 standing (2026-11-23, VENE, `gen` hash-map prompt, greedy, 160 tokens; core LOG A-001…A-004):**
+
+| Step | Decode | Prefill | Engine KL vs harness |
+|---|---|---|---|
+| A-001 correct path (every expert over PCIe, float GEMVs) | 15.5 tok/s | 30 | 0.0054 (code 512) / 0.0108 (prose 4k) |
+| A-002 static residency (28.6 % of experts, calib profile) | 23.0 | 51 | same |
+| A-003 adaptive cache (Hy4 hy_plan2 + hy_fetch), hit 0.83 | 43.6 | 56 | same |
+| A-004 int8 activations (Q4_K unit with min term) | **56.4** (57.4 with reserve 700 MB, 32 staging) | **69** | 0.0070 / 0.0129 |
+
+Per decode token now (nsys `sim/ling/dec3`): hy_fetch 9.4 ms of ~19 ms GPU (≈ 60 missed experts × 3.5 MB over PCIe
+at ~22 GB/s); dense Q4_K GEMV 3.2 ms (~690 GB/s); expert kernels ~2 ms; head + Q6_K 0.8 ms; attention 0.55 ms; small
+kernels ~2.5 ms. Cache decay 0.9-0.98 makes no difference.
+
+**P3 next, in order:**
+1. **CPU tier for misses** (Hy4 / Strata `--pcie-frac` design, `crates/cpu`): add Q4_K / Q6_K AVX2-VNNI dots and Ling's
+   post-SiLU clamp mode to `crates/cpu/src/gguf.rs`; wire hy_plan2's post / `hy_cpu_wait` like Hy4. Done when decode ≥ 70
+   tok/s with KL unchanged. Expected: misses split PCIe ~22 GB/s + CPU ~30 GB/s → fetch 9.4 → ~4 ms.
+2. **CUDA graphs** for the token window + small-kernel fusion (norm + quant, conv + sigmoid). Done when ≥ 80 tok/s.
+3. **Prompt path** (prefill ≥ 2,000 tok/s): expert GEMMs over all experts streamed per layer (Hy4 / Flash Next prompt
+   ring: `gg_moe_gemm*` has Q6_K, needs Q4_K), dense GEMMs (f16 tensor cores), **chunked KDA** (fla `chunk_kda` WY form,
+   chunk 64, as the reference design), MLA prompt attention (Hy4's hy_bgemm path).
+4. Depth points 8k / 32k / 128k / 256k (MLA split-K attention at depth; q8 latent 1.1 GB at 256k).
+
 **P4 — MTP drafts** (the checkpoint's NEXTN layer). **P5 — vision**, Flash Next features.
 
 ---

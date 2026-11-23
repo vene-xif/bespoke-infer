@@ -2446,3 +2446,17 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
 - **State left:** GGUF + tokenizer/template/config in `/mnt/barbara/bespoke/models/Ling-3.2-air-Q4_K_M/`; no engine
   running; GPU free.
 - **Next:** owner review of D7 and of the embedding precision; then P2 (core skeleton, Q4_K int8 kernels, KDA step).
+
+## 2026-11-23 — Ling-3.2 P2 / P3: core correct, decode 15.5 → 57 tok/s
+
+- **Done:** D7 confirmed (softplus), D8 BF16 embedding (Q4_K_M + BF16 embedding KL 0.089 vs 0.091; GGUF rewritten,
+  77.59 GB; old one in `Ling-3.2-air-Q4_K_M-v0`, delete when no longer needed). New core `vene-ling32-cuda` (LOG A-001…
+  A-004): correct path, static residency, Hy4's adaptive cache, int8 activations. `tools/ling32/engine_kl.py` (engine vs
+  harness on the same GGUF). Calibration set + routing profile (`ling32/calib/`).
+- **Measured:** see plan standing table. Engine vs harness KL 0.0070 (code 512) / 0.0129 (prose 4k); tool row at the
+  model's own BF16-vs-F32 floor. Greedy output coherent.
+- **Reproduce:** VENE `cd /mnt/barbara/bespoke/wt-plan && cargo build --release -p vene-ling32-cuda && flock
+  /mnt/barbara/bespoke/gpu.lock ./target/release/vene-ling32-cuda gen --prompt "Explain how a hash map handles
+  collisions, with a short example in Rust." --n 160` (prints prefill / decode tok/s and the cache hit rate).
+- **State left:** no engine running. Worktree `wt-plan` at main + merge.
+- **Next:** P3.1 CPU tier (plan).
