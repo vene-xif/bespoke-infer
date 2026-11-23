@@ -15,3 +15,12 @@ records/2026-11-20_hy4-expert-prefetch_attempt01.md | sm86 | draft | pre-gating 
 records/2026-11-20_hy4-vram-lending_attempt01.md | sm86 | refine | prompt arena lent to the expert cache between prompts: hit 0.741 -> 0.789, 1.10x decode
 records/2026-11-20_hy4-fetch-kernel_attempt02.md | sm86 | refine | fetch kernel grid / ILP variants: no change, PCIe-bound at ~22 GB/s
 hardware/sm86/host-cpu-smt-pinning.md | sm86 | hardware | spinning CPU-tier threads must be pinned one per physical core (SMT siblings: +30-50 % per expert)
+hardware/gfx803/device.md | gfx803 | hardware | aux1 RX 580: 36 CU wave64, 6.17 TF fp32, 256 GB/s, full BAR, 4 GiB alloc cap, x16 + x4 links, 120 s lockup reboots
+hardware/gfx803/memory-hazards.md | gfx803 | hardware | VRAM overcommit evicts silently (and crawls past the lockup); sysfs undercounts; chunk tails count
+hardware/gfx803/compiler-scratch.md | gfx803 | hardware | dynamically indexed const / private arrays go to scratch (450x / 3x slower); keep loops unrollable
+hardware/gfx803/launch-overhead.md | gfx803 | hardware | ~13 µs idle per dispatch+barrier; 1,400 dispatches/token = ~18 ms of 73
+records/2026-11-23_inkling2-mmv-naive_attempt01.md | gfx803 | draft | one wave per row, global byte loads: 37-55 GB/s, 121 GB/s for Q8_0 3072-wide
+records/2026-11-23_inkling2-mmv2-tiled-lds_attempt01.md | gfx803 | refine | tile-by-tile LDS staging: rejected, 3x slower (barriers, occupancy)
+records/2026-11-23_inkling2-mmv3-row-staging_attempt01.md | gfx803 | refine | whole-row LDS staging: 38-68 GB/s; staging ceiling 140 GB/s, decode loop is the limit
+records/2026-11-23_inkling2-mmv-autotune_attempt01.md | gfx803 | refine | per-shape mmv vs mmv3 choice timed on the card: decode 84 -> 73 ms/token
+records/2026-11-23_inkling2-gemm-prefill_attempt01.md | gfx803 | draft | 64x64 dequant-in-LDS GEMM + grouped experts: prefill 20 -> 95 tok/s, ~0.9 TFLOPS
