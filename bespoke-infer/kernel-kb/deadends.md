@@ -18,3 +18,4 @@
 2026-11-23 | gfx803 | inkling2 mmv3 | codebooks read through L1 instead of LDS | slower (IQ2_S experts 0.36 -> 0.44 ms) | do not retry on gfx803
 2026-11-23 | gfx803 | inkling2 decode | command-buffer replay to cut the gap between kernel time and wall time | wall time unchanged (73 ms/token): the gap is barrier idle time, not CPU | do not retry for speed; reduce dispatches / barriers instead
 2026-11-23 | gfx803 | inkling2 bring-up | sizing the KV pool from the nominal VRAM heap (and arena chunk tails) | silent eviction to system RAM, segments ran past the 120 s lockup, box rebooted | do not retry: exact allocations, pool from own accounting minus 512 MiB
+2026-11-23 | gfx803 | inkling2 IQ mat-vec | lane per 32-weight group reading its fields from global memory (u8/u16 at superblock stride) | 23-31 GB/s vs 49 naive: loads spread over many cache lines | do not retry without coalesced staging of the rows first

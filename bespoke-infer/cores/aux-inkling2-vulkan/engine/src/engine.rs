@@ -405,6 +405,9 @@ impl K<'_> {
         let g2 = |wgs: usize| ((wgs.min(32768)) as u32, wgs.div_ceil(32768) as u32, if moe { pairs } else { 1 });
         Ok(if ch == 0 {
             (self.g().pipe("mmv", &[t.fmt, if moe { 1 } else { nb }, moe as u32, self.emu_mode(t.fmt)])?, g2(m))
+        } else if ch >= 2000 {
+            let (spec, grid) = crate::tune::mmv5_choice(t, moe, ch, pairs);
+            (self.g().pipe("mmv5", &spec)?, grid)
         } else if ch >= 100 {
             let (spec, grid) = crate::tune::mmv4_choice(t, moe, ch, pairs);
             (self.g().pipe("mmv4", &spec)?, grid)

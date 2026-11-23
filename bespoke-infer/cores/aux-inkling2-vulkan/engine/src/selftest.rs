@@ -39,7 +39,7 @@ pub fn run(model: &Model, device: &str, filter: &str) -> Result<()> {
     let mut seed = 7u64;
     let mut fails = 0;
     for &(name, rows_limit) in cases {
-      for kern in ["mmv", "mmv3", "mmv4"] {
+      for kern in ["mmv", "mmv3", "mmv4", "mmv5"] {
         if !name.contains(filter) {
             continue;
         }
@@ -77,7 +77,12 @@ pub fn run(model: &Model, device: &str, filter: &str) -> Result<()> {
         if expert {
             let sp = gpu::mmv3_spec(rb, k, 1);
             let s4 = gpu::mmv4_spec(rb, k, 8);
+            if kern == "mmv5" && !gpu::is_iq(fmt) {
+                continue;
+            }
+            let (s5, rows5) = gpu::mmv5_spec(k, 3, 2);
             let (p, wgs) = match kern {
+                "mmv5" => (g.pipe("mmv5", &[fmt, 1, s5[0], s5[1], s5[2]])?, out_rows.div_ceil(rows5)),
                 "mmv" => (g.pipe("mmv", &[fmt, 1, 1, 0])?, out_rows),
                 "mmv3" => (g.pipe("mmv3", &[fmt, 1, 1, sp[0], sp[1], 1, sp[2]])?, out_rows.div_ceil(sp[0] as usize)),
                 _ => (g.pipe("mmv4", &[fmt, 1, s4[0], s4[1], s4[2], 0])?, out_rows.div_ceil(8)),
@@ -88,8 +93,8 @@ pub fn run(model: &Model, device: &str, filter: &str) -> Result<()> {
             rec.dispatch(&g, &p, &push, (wgs as u32, 1, nb as u32));
         } else {
             let sp = gpu::mmv3_spec(rb, k, 4);
-            if kern == "mmv4" {
-                continue; // batch-1 kernel: covered by the expert cases and the bench
+            if kern == "mmv4" || kern == "mmv5" {
+                continue; // batch-1 kernels: covered by the expert cases and the bench
             }
             let p = if kern == "mmv" { g.pipe("mmv", &[fmt, 4, 0, 0])? } else { g.pipe("mmv3", &[fmt, 4, 0, sp[0], sp[1], 1, sp[2]])? };
             let wgs = if kern == "mmv" { rows } else { rows.div_ceil(sp[0] as usize) };
@@ -194,6 +199,14 @@ pub fn bench(model: &Model, device: &str) -> Result<()> {
                 variants.push((format!("mmv4 R{r}"), "mmv4", vec![fmt, moe as u32, sp[0], sp[1], sp[2], 0], m.div_ceil(r as usize)));
                 for npw in [72u32, 144, 288] {
                     variants.push((format!("mmv4p R{r} W{npw}"), "mmv4p", vec![fmt, moe as u32, sp[0], sp[1], sp[2], 1], npw as usize));
+                }
+            }
+        }
+        if gpu::is_iq(fmt) {
+            for gpt in [2u32, 3, 4] {
+                for nblk in [1u32, 2, 4, 8] {
+                    let (sp, rows) = gpu::mmv5_spec(k, gpt, nblk);
+                    variants.push((format!("mmv5 g{gpt} b{nblk}"), "mmv5", vec![fmt, moe as u32, sp[0], sp[1], sp[2]], m.div_ceil(rows)));
                 }
             }
         }
