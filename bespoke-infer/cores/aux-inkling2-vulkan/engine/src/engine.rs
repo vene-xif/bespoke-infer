@@ -127,6 +127,24 @@ pub struct Visit {
     pub conv: usize,
 }
 
+/// Loop-control scratch for one control: concat(norm(cur), norm(msg)) [rows][2D], gate [rows][64], gain / forget [rows][D]
+#[derive(Clone, Copy)]
+pub struct Ctl {
+    pub cg: Slice,
+    pub cgate: Slice,
+    pub cgain: Slice,
+    pub cforget: Slice,
+}
+
+impl Ctl {
+    fn new(s: &mut Arena, g: &Gpu, n: usize) -> Result<Ctl> {
+        Ok(Ctl { cg: alloc_f32(s, g, n * 2 * D)?, cgate: alloc_f32(s, g, n * 64)?, cgain: alloc_f32(s, g, n * D)?, cforget: alloc_f32(s, g, n * D)? })
+    }
+}
+
+/// batches up to this many rows run the q / k / v loop controls side by side (sets 1-2 of the control scratch)
+const CTL_GROUP_ROWS: usize = 64;
+
 /// Convolution input / output options: `acc` adds the output into y (residual); `comb` = (dn, rw, k) makes the input the
 /// weighted sum of the k routed expert outputs.
 #[derive(Clone, Copy, Default)]
@@ -173,13 +191,12 @@ pub struct Bufs {
     pub x: Slice,
     pub inp: [Slice; 3],
     pub nrm: [Slice; 3],
-    /// depth-mix partial sums [rows][D / 256][60]
-    pub mixp: Slice,
+    /// depth-mix partial sums [rows][D / 256][60], two buffers (two mixes side by side)
+    pub mixp: [Slice; 2],
     pub msgs: Slice,
-    pub cg: Slice,
-    pub cgate: Slice,
-    pub cgain: Slice,
-    pub cforget: Slice,
+    /// loop-control scratch: set 0 sized for any batch, sets 1-2 for batches of <= CTL_GROUP_ROWS (the q / k / v
+    /// controls then run their stages side by side)
+    pub ctl: [Ctl; 3],
     pub q: Slice,
     pub k: Slice,
     pub v: Slice,
@@ -329,12 +346,9 @@ impl Card {
                 [all.sub(0, n * D * 4), all.sub(n * D * 4, n * D * 4), all.sub(2 * n * D * 4, n * D * 4)]
             },
             nrm: [alloc_f32(s, &g, n * D)?, alloc_f32(s, &g, n * D)?, alloc_f32(s, &g, n * D)?],
-            mixp: alloc_f32(s, &g, n * D.div_ceil(256) * 60)?,
+            mixp: [alloc_f32(s, &g, n * D.div_ceil(256) * 60)?, alloc_f32(s, &g, n * D.div_ceil(256) * 60)?],
             msgs: alloc_f32(s, &g, 4 * n * D)?,
-            cg: alloc_f32(s, &g, n * 2 * D)?,
-            cgate: alloc_f32(s, &g, n * 64)?,
-            cgain: alloc_f32(s, &g, n * D)?,
-            cforget: alloc_f32(s, &g, n * D)?,
+            ctl: [Ctl::new(s, &g, n)?, Ctl::new(s, &g, n.min(CTL_GROUP_ROWS))?, Ctl::new(s, &g, n.min(CTL_GROUP_ROWS))?],
             q,
             k: alloc_f32(s, &g, n * 1024)?,
             v: alloc_f32(s, &g, n * 1024)?,
@@ -696,35 +710,65 @@ impl K<'_> {
     /// each output (the following input norm).
     #[allow(clippy::too_many_arguments)]
     pub fn mix(&self, rec: &mut Rec, states: &[u64], q: u64, nq: usize, dst: u64, ostride: usize, norm: Option<([u64; 3], f32)>) -> Result<()> {
+        self.mixes(rec, &[Mix { states, q, nq, dst, ostride, norm }])
+    }
+
+    /// Up to two independent depth mixes side by side (one barrier per phase; each its own partial-sum buffer).
+    pub fn mixes(&self, rec: &mut Rec, ms: &[Mix]) -> Result<()> {
         if skip("mix") {
             return Ok(());
         }
-        ensure!(states.len() <= 6 && nq <= 4 && (norm.is_none() || nq <= 3));
-        let st: Vec<u64> = (0..6).map(|i| states.get(i).copied().unwrap_or(states[0])).collect();
+        ensure!(ms.len() <= 2);
         let slices = D.div_ceil(256) as u32;
-        let part = self.c.bufs.mixp.addr;
         let pa = self.g().pipe("mix_a", &[])?;
-        let mut push = Push::new();
-        for a in &st {
-            push = push.p(*a);
-        }
-        push = push.p(q).p(part).p(self.tick).u(states.len() as u32).u(nq as u32).u(D as u32);
-        rec.dispatch(self.g(), &pa, &push, (self.n as u32, slices, 1));
         let pb = self.g().pipe("mix_b", &[])?;
-        let (nw, eps) = norm.unwrap_or(([q; 3], 0.0));
-        let mut push = Push::new();
-        for a in &st {
-            push = push.p(*a);
+        let pushes: Vec<(Push, Push)> = ms
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                let st: Vec<u64> = (0..6).map(|j| m.states.get(j).copied().unwrap_or(m.states[0])).collect();
+                let part = self.c.bufs.mixp[i].addr;
+                let mut a = Push::new();
+                for x in &st {
+                    a = a.p(*x);
+                }
+                let a = a.p(m.q).p(part).p(self.tick).u(m.states.len() as u32).u(m.nq as u32).u(D as u32);
+                let (nw, eps) = m.norm.unwrap_or(([m.q; 3], 0.0));
+                let mut b = Push::new();
+                for x in &st {
+                    b = b.p(*x);
+                }
+                let b = b.p(m.q).p(m.dst).p(self.tick).p(part).p(nw[0]).p(nw[1]).p(nw[2]).u(m.states.len() as u32).u(m.nq as u32).u(D as u32).u(m.ostride as u32).f(eps);
+                (a, b)
+            })
+            .collect();
+        for m in ms {
+            ensure!(m.states.len() <= 6 && m.nq <= 4 && (m.norm.is_none() || m.nq <= 3));
         }
-        push = push.p(q).p(dst).p(self.tick).p(part).p(nw[0]).p(nw[1]).p(nw[2]);
-        push = push.u(states.len() as u32).u(nq as u32).u(D as u32).u(ostride as u32).f(eps);
-        rec.dispatch(self.g(), &pb, &push, (self.n as u32, slices, 1));
+        rec.group_begin();
+        for (a, _) in &pushes {
+            rec.dispatch(self.g(), &pa, a, (self.n as u32, slices, 1));
+        }
+        rec.group_end(self.g());
+        rec.group_begin();
+        for (_, b) in &pushes {
+            rec.dispatch(self.g(), &pb, b, (self.n as u32, slices, 1));
+        }
+        rec.group_end(self.g());
         Ok(())
     }
 }
 
-/// Wait for both cards before the buffers and the imported host memory go away: an error can return while work is
-/// still in flight (seen as GPU VM faults on reads of freed memory when a run failed a batch check).
+/// One depth mix (see K::mix).
+pub struct Mix<'a> {
+    pub states: &'a [u64],
+    pub q: u64,
+    pub nq: usize,
+    pub dst: u64,
+    pub ostride: usize,
+    pub norm: Option<([u64; 3], f32)>,
+}
+
 impl Drop for Engine {
     fn drop(&mut self) {
         for c in &self.cards {
@@ -882,9 +926,8 @@ impl Engine {
         let blocks_after: Vec<u64> = (0..4).filter(|&j| 6 * j <= v.ip).map(|j| mbb.b[j].addr).collect();
 
         // loop messages: mix(bank = [b12 of the previous pass], previous pass output) with 4 queries (q, k, v, ffn)
-        if messages {
-            k.mix(rec, &[mbb.bank_b12.addr, mbb.bank_out.addr], lw.get("loop_msg_query.weight").addr, 4, b.msgs.addr, NMAX * D, None)?;
-        }
+        let bank = [mbb.bank_b12.addr, mbb.bank_out.addr];
+        let msg_mix = || Mix { states: &bank, q: lw.get("loop_msg_query.weight").addr, nq: 4, dst: b.msgs.addr, ostride: NMAX * D, norm: None };
         let msg = |j: usize| b.msgs.addr + (j * NMAX * D * 4) as u64;
 
         // attention inputs, RMS-normed: the norm is fused into the depth mix, or into the loop controls on passes 2-3
@@ -896,18 +939,27 @@ impl Engine {
         };
         let mut src = [b.x.addr; 3];
         let rq = lw.opt("attn_res_query.weight");
+        if messages && rq.is_none() {
+            k.mixes(rec, &[msg_mix()])?;
+        }
+        let astates = [blocks_before.as_slice(), &[b.x.addr]].concat();
         if let Some(rq) = rq {
             let norm = if messages { None } else { Some((gains, hp.eps)) };
-            k.mix(rec, &[blocks_before.as_slice(), &[b.x.addr]].concat(), rq.addr, nq, b.inp[0].addr, NMAX * D, norm)?;
+            // the loop-message mix (passes 2-3) runs side by side with the attention-input mix
+            let am = Mix { states: &astates, q: rq.addr, nq, dst: b.inp[0].addr, ostride: NMAX * D, norm };
+            if messages {
+                k.mixes(rec, &[msg_mix(), am])?;
+            } else {
+                k.mixes(rec, &[am])?;
+            }
             for j in 0..3 {
                 src[j] = b.inp[if full { j } else { 0 }].addr;
             }
         }
         let nrm = if messages {
             // each control reads its input and writes the gated, normed result (inputs are not modified)
-            for j in 0..3 {
-                self.control(k, rec, lw, j, src[j], msg(j), Some((b.nrm[j].addr, gains[j])))?;
-            }
+            let cs: Vec<_> = (0..3).map(|j| (j, src[j], msg(j), Some((b.nrm[j].addr, gains[j])))).collect();
+            self.controls(k, rec, lw, &cs)?;
             [b.nrm[0].addr, b.nrm[1].addr, b.nrm[2].addr]
         } else if rq.is_some() {
             src
@@ -965,6 +1017,8 @@ impl Engine {
         rec.dispatch(g, &p, &push, (k.n as u32, 64, 1));
         // prefill batches: attn_pf (tiles of rows, relative bias computed inline); others: attn2 with the bias table
         let pf = k.n >= gemm_min() && !self.emu && !attn_pf_off();
+        // the bias table (r, sink) and the batch KV quantization (k, v) are independent: one stage
+        rec.group_begin();
         let p = g.pipe("reltab", &[])?;
         let push = Push::new().p(b.r.addr).p(b.sink.addr).p(lw.get("attn_rel_bias.weight").addr).p(b.tab.addr).p(k.tick).u(hp.extent as u32).u(self.emu as u32);
         if !pf {
@@ -973,6 +1027,7 @@ impl Engine {
         let p = g.pipe("kvq", &c.kvf.spec())?;
         let push = Push::new().p(b.k.addr).p(b.v.addr).p(b.bkv.addr).p(k.tick).u(NMAX as u32);
         rec.dispatch(g, &p, &push, (k.n as u32, 1, 1));
+        rec.group_end(g);
 
         let (kind, slot, base, which, window) = match v.kind {
             Kind::Full(i) => (0u32, i as u32, c.pool.addr, 0u32, 0u32),
@@ -1050,7 +1105,7 @@ impl Engine {
         let fstates = [blocks_after.as_slice(), &[b.x.addr]].concat();
         if messages {
             k.mix(rec, &fstates, lw.get("ffn_res_query.weight").addr, 1, b.mx.addr, NMAX * D, None)?;
-            self.control(k, rec, lw, 3, b.mx.addr, msg(3), Some((b.xn.addr, fnw)))?;
+            self.controls(k, rec, lw, &[(3, b.mx.addr, msg(3), Some((b.xn.addr, fnw)))])?;
         } else {
             k.mix(rec, &fstates, lw.get("ffn_res_query.weight").addr, 1, b.xn.addr, NMAX * D, Some(([fnw; 3], hp.eps)))?;
         }
@@ -1090,27 +1145,58 @@ impl Engine {
         Ok(())
     }
 
-    /// Loop control gate `j` (0 q, 1 k, 2 v, 3 ffn) on `cur` with message `msg`: in place, or with `norm` = (out, gain)
-    /// RMS-normed into `out` (cur unchanged).
-    fn control(&self, k: &K, rec: &mut Rec, lw: &crate::model::Layer, j: usize, cur: u64, msg: u64, norm: Option<(u64, u64)>) -> Result<()> {
+    /// Loop control gates: each (j, cur, msg, norm) is gate j (0 q, 1 k, 2 v, 3 ffn) on `cur` with message `msg`, in
+    /// place, or with `norm` = (out, gain) RMS-normed into `out` (cur unchanged). Small batches run the controls' four
+    /// stages side by side (one barrier per stage); larger ones one control after the other with scratch set 0.
+    fn controls(&self, k: &K, rec: &mut Rec, lw: &crate::model::Layer, cs: &[(usize, u64, u64, Option<(u64, u64)>)]) -> Result<()> {
         if skip("ctrl") {
             return Ok(());
         }
+        if cs.len() > 1 && k.n <= CTL_GROUP_ROWS {
+            self.control_stages(k, rec, lw, cs, true)
+        } else {
+            for c in cs {
+                self.control_stages(k, rec, lw, std::slice::from_ref(c), false)?;
+            }
+            Ok(())
+        }
+    }
+
+    fn control_stages(&self, k: &K, rec: &mut Rec, lw: &crate::model::Layer, cs: &[(usize, u64, u64, Option<(u64, u64)>)], grouped: bool) -> Result<()> {
         let b = &k.c.bufs;
         let g = &k.c.g;
-        let name = ["q", "k", "v", "ffn"][j];
         let p = g.pipe("ctrl", &[])?;
-        let push = Push::new().p(cur).p(msg).p(b.cg.addr).p(b.cgain.addr).p(b.cforget.addr).p(k.tick).p(cur).p(cur).u(D as u32).u(D as u32).u(D as u32).u(0).f(0.0);
-        rec.dispatch(g, &p, &push, (k.n as u32, 1, 1));
-        k.mmv_l(rec, lw.get(&format!("loop_{name}_ctrl_down.weight")), b.cg.addr, b.cgate.addr, false, "ctrl_down")?;
+        let set = |i: usize| -> &Ctl { &b.ctl[if grouped { i } else { 0 }] };
+        let name = |j: usize| ["q", "k", "v", "ffn"][j];
         rec.group_begin();
-        k.mmv_l(rec, lw.get(&format!("loop_{name}_ctrl_gain.weight")), b.cgate.addr, b.cgain.addr, false, "ctrl_gf")?;
-        k.mmv_l(rec, lw.get(&format!("loop_{name}_ctrl_forget.weight")), b.cgate.addr, b.cforget.addr, false, "ctrl_gf")?;
+        for (i, &(_, cur, msg, _)) in cs.iter().enumerate() {
+            let c = set(i);
+            let push = Push::new().p(cur).p(msg).p(c.cg.addr).p(c.cgain.addr).p(c.cforget.addr).p(k.tick).p(cur).p(cur).u(D as u32).u(D as u32).u(D as u32).u(0).f(0.0);
+            rec.dispatch(g, &p, &push, (k.n as u32, 1, 1));
+        }
         rec.group_end(g);
-        let (out, w) = norm.unwrap_or((cur, cur));
-        let eps = if norm.is_some() { self.hp.eps } else { 0.0 };
-        let push = Push::new().p(cur).p(msg).p(b.cg.addr).p(b.cgain.addr).p(b.cforget.addr).p(k.tick).p(out).p(w).u(D as u32).u(D as u32).u(D as u32).u(1).f(eps);
-        rec.dispatch(g, &p, &push, (k.n as u32, 1, 1));
+        rec.group_begin();
+        for (i, &(j, ..)) in cs.iter().enumerate() {
+            let c = set(i);
+            k.mmv_l(rec, lw.get(&format!("loop_{}_ctrl_down.weight", name(j))), c.cg.addr, c.cgate.addr, false, "ctrl_down")?;
+        }
+        rec.group_end(g);
+        rec.group_begin();
+        for (i, &(j, ..)) in cs.iter().enumerate() {
+            let c = set(i);
+            k.mmv_l(rec, lw.get(&format!("loop_{}_ctrl_gain.weight", name(j))), c.cgate.addr, c.cgain.addr, false, "ctrl_gf")?;
+            k.mmv_l(rec, lw.get(&format!("loop_{}_ctrl_forget.weight", name(j))), c.cgate.addr, c.cforget.addr, false, "ctrl_gf")?;
+        }
+        rec.group_end(g);
+        rec.group_begin();
+        for (i, &(_, cur, msg, norm)) in cs.iter().enumerate() {
+            let c = set(i);
+            let (out, w) = norm.unwrap_or((cur, cur));
+            let eps = if norm.is_some() { self.hp.eps } else { 0.0 };
+            let push = Push::new().p(cur).p(msg).p(c.cg.addr).p(c.cgain.addr).p(c.cforget.addr).p(k.tick).p(out).p(w).u(D as u32).u(D as u32).u(D as u32).u(1).f(eps);
+            rec.dispatch(g, &p, &push, (k.n as u32, 1, 1));
+        }
+        rec.group_end(g);
         Ok(())
     }
 
