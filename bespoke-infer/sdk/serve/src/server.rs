@@ -1067,7 +1067,11 @@ async fn chat(State(st): State<Arc<AppState>>, Json(req): Json<Value>) -> Respon
             )));
             let _ = etx.send(Ok(SseEvent::default().data("[DONE]")));
         });
-        return Sse::new(tokio_stream::wrappers::UnboundedReceiverStream::new(erx)).keep_alive(KeepAlive::default()).into_response();
+        // keep-alive comments every 3 s: a long prefill sends nothing else, and agent clients with short idle timeouts
+        // (Hermes) gave up mid-prefill with the 15 s default
+        return Sse::new(tokio_stream::wrappers::UnboundedReceiverStream::new(erx))
+            .keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(3)))
+            .into_response();
     }
 
     // Non-streaming.
