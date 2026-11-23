@@ -304,18 +304,64 @@ fn finish_done(kv: &mut Kv, active: &mut Vec<Active>) {
 fn admit(e: &mut Engine, kv: &mut Kv, o: &Opts, job: Job) -> std::result::Result<Active, (Job, anyhow::Error)> {
     let t0 = Instant::now();
     let limit = job.prompt.len().saturating_sub(1);
-    let mut best: Option<(usize, usize)> = None;
+    // 1. an idle conversation this prompt extends: continue it
+    let mut cont: Option<(usize, usize)> = None;
+    // 2. a checkpoint (any sequence, busy or not) at a prefix of this prompt: fork from it
+    let mut fork: Option<(usize, usize)> = None;
+    // 3. an idle sequence sharing a prefix: take it over (rolling back)
+    let mut take: Option<(usize, usize)> = None;
     for (i, s) in kv.seqs.iter().enumerate() {
-        if let Some(s) = s {
-            if s.busy {
-                continue;
+        let Some(s) = s else { continue };
+        let l = lcp(&s.tokens, &job.prompt).min(limit);
+        if !s.busy && s.parked.is_none() || !s.busy {
+            if l == s.tokens.len() && l >= 16 && cont.is_none_or(|(_, bl)| l > bl) {
+                cont = Some((i, l));
             }
-            let l = lcp(&s.tokens, &job.prompt).min(limit);
-            if best.is_none_or(|(_, bl)| l > bl) {
-                best = Some((i, l));
+            if take.is_none_or(|(_, bl)| l > bl) {
+                take = Some((i, l));
+            }
+        }
+        if s.parked.is_none() {
+            if let Some(c) = s.ckpts.iter().filter(|c| c.pos <= l && c.pos >= 16).max_by_key(|c| c.pos) {
+                if fork.is_none_or(|(_, bp)| c.pos > bp) {
+                    fork = Some((i, c.pos));
+                }
             }
         }
     }
+    let fork_better = match (cont, fork) {
+        (Some((_, cl)), Some((_, fp))) => fp > cl,
+        (None, Some(_)) => true,
+        _ => false,
+    };
+    if fork_better {
+        let (src, pos) = fork.unwrap();
+        let r = (|| -> Result<usize> {
+            let r = match kv.free_res() {
+                Some(r) => r,
+                None => {
+                    let v = lru_idle(kv, |s| s.res.is_some()).ok_or_else(|| anyhow::anyhow!("no free sequence slot"))?;
+                    if !kv.park(e, v)? {
+                        kv.drop_seq(v);
+                    }
+                    kv.free_res().ok_or_else(|| anyhow::anyhow!("no free sequence slot"))?
+                }
+            };
+            kv.fork(e, src, pos, r)
+        })();
+        match r {
+            Ok(seq) => {
+                kv.seq_mut(seq).busy = true;
+                if let Some(p) = &job.progress {
+                    p(pos, job.prompt.len());
+                }
+                eprintln!("[serve] forked {pos} tokens from sequence {src}");
+                return Ok(Active { job, seq, fed: pos, reused: pos, generated: vec![], pending: None, t0, t1: None, done: false });
+            }
+            Err(err) => eprintln!("[serve] fork failed ({err:#}), falling back"),
+        }
+    }
+    let best = cont.or(take);
     let seq = match best {
         Some((i, l)) if l >= 16 => i,
         _ => {

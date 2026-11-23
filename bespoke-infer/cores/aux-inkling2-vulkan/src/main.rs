@@ -144,6 +144,17 @@ fn main() -> Result<()> {
             feed(&mut e, &mut kv, s, &toks, ck, prompt, 64)?;
             let rolled = feed(&mut e, &mut kv, s, &toks, prompt, prompt + steps, 1)?;
             eprintln!("checkpoint at {ck}, rollback, re-feed: bit-identical {}", same(&base, &rolled));
+            // fork from the checkpoint into the other slot while the source keeps its pages
+            anyhow::ensure!(kv.rollback(&mut e, s, ck)? == ck);
+            let f = kv.fork(&mut e, s, ck, 1)?;
+            feed(&mut e, &mut kv, f, &toks, ck, prompt, 64)?;
+            let forked = feed(&mut e, &mut kv, f, &toks, prompt, prompt + steps, 1)?;
+            eprintln!("fork at {ck} (shared {} pages): bit-identical {}", ck / 256, same(&base, &forked));
+            // the source continues on its own pages
+            let src = feed(&mut e, &mut kv, s, &toks, ck, prompt, 64)?;
+            let _ = src;
+            let src2 = feed(&mut e, &mut kv, s, &toks, prompt, prompt + steps, 1)?;
+            eprintln!("source after the fork: bit-identical {}", same(&base, &src2));
         }
         Cmd::MultiCheck { files, len, chunk } => {
             let seqs: Vec<Vec<u32>> = files

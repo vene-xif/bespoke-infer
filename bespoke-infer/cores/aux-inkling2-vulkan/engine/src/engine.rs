@@ -1223,6 +1223,29 @@ impl Engine {
         Ok(())
     }
 
+    /// Copy pool page `src` to page `dst` on both cards (copy-on-write of a shared partial page).
+    pub fn copy_page(&self, src: u32, dst: u32) -> Result<()> {
+        for c in &self.cards {
+            let g = &c.g;
+            let r = [vk::BufferCopy::default()
+                .src_offset((c.pool.off + src as usize * PAGE_BYTES) as u64)
+                .dst_offset((c.pool.off + dst as usize * PAGE_BYTES) as u64)
+                .size(PAGE_BYTES as u64)];
+            let mut rec = Rec::new(g, false)?;
+            rec.begin(g, false)?;
+            unsafe { g.device.cmd_copy_buffer(rec.cb, c.pool.buf, c.pool.buf, &r) };
+            rec.end(g)?;
+            let f = g.fence()?;
+            gpu::submit(g, g.cq, rec.cb, f)?;
+            gpu::wait(g, f, 0)?;
+            unsafe {
+                g.device.destroy_fence(f, None);
+                g.device.free_command_buffers(g.pool, &[rec.cb]);
+            }
+        }
+        Ok(())
+    }
+
     /// Host memory (GTT) for saved state / pages: one slice per card.
     pub fn host_alloc(&mut self, bytes: usize) -> Result<[Slice; 2]> {
         let a = self.host_arena[0].alloc(&self.cards[0].g, bytes)?;

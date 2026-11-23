@@ -72,6 +72,8 @@ pub struct Seq {
 
 pub struct Kv {
     pub free_pages: Vec<u32>,
+    /// references per pool page (sequences sharing a prefix share its full pages)
+    pub refs: Vec<u16>,
     pub npages: usize,
     pub nres: usize,
     pub res_owner: Vec<Option<usize>>,
@@ -90,6 +92,7 @@ impl Kv {
         let hpages = HostSlots::new(e, PAGE_BYTES, host_pages)?;
         Ok(Kv {
             free_pages: (0..npages as u32).rev().collect(),
+            refs: vec![0; npages],
             npages,
             nres,
             res_owner: vec![None; nres],
@@ -98,6 +101,25 @@ impl Kv {
             hpages,
             ckpts_per_seq: 3,
         })
+    }
+
+    fn alloc_page(&mut self) -> Option<u32> {
+        let p = self.free_pages.pop()?;
+        self.refs[p as usize] = 1;
+        Some(p)
+    }
+
+    fn release(&mut self, p: u32) {
+        let r = &mut self.refs[p as usize];
+        *r -= 1;
+        if *r == 0 {
+            self.free_pages.push(p);
+        }
+    }
+
+    /// Pages that would return to the pool if sequence `i` gave up its pages.
+    pub fn private_pages(&self, i: usize) -> usize {
+        self.seq(i).pages.iter().filter(|&&p| self.refs[p as usize] == 1).count()
     }
 
     pub fn new_seq(&mut self) -> usize {
@@ -121,7 +143,9 @@ impl Kv {
     /// Drop a sequence entirely (pages, resident slot, checkpoints, parked copies).
     pub fn drop_seq(&mut self, i: usize) {
         if let Some(s) = self.seqs[i].take() {
-            self.free_pages.extend(s.pages.iter().rev());
+            for &p in s.pages.iter().rev() {
+                self.release(p);
+            }
             if let Some(r) = s.res {
                 self.res_owner[r] = None;
             }
@@ -137,14 +161,58 @@ impl Kv {
         }
     }
 
-    /// Release the pages beyond position `len` and truncate the token list.
-    pub fn truncate(&mut self, i: usize, len: usize) {
+    /// Release the pages beyond position `len` and truncate the token list. A shared page that will receive new
+    /// positions (the partial last page) is replaced by a private copy.
+    pub fn truncate(&mut self, e: &Engine, i: usize, len: usize) -> Result<()> {
         let s = self.seqs[i].as_mut().unwrap();
         s.tokens.truncate(len);
         let keep = len.div_ceil(PAGE);
         let extra: Vec<u32> = s.pages.drain(keep.min(s.pages.len())..).collect();
         s.ckpts.retain(|c| c.pos <= len);
-        self.free_pages.extend(extra.into_iter().rev());
+        for p in extra.into_iter().rev() {
+            self.release(p);
+        }
+        if len % PAGE != 0 {
+            let last = *self.seq(i).pages.last().unwrap();
+            if self.refs[last as usize] > 1 {
+                let np = self.alloc_page().ok_or_else(|| anyhow::anyhow!("KV pool exhausted (copy on write)"))?;
+                e.copy_page(last, np)?;
+                self.release(last);
+                *self.seq_mut(i).pages.last_mut().unwrap() = np;
+                if let Some(r) = self.seq(i).res {
+                    e.set_pages(r, &self.seq(i).pages);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A new resident sequence (slot `r`) sharing the first `pos` tokens of sequence `src`, from `src`'s checkpoint
+    /// at exactly `pos`: full pages are shared, the partial page is copied, ring + conv come from the checkpoint.
+    pub fn fork(&mut self, e: &mut Engine, src: usize, pos: usize, r: usize) -> Result<usize> {
+        let slot = self.seq(src).ckpts.iter().find(|c| c.pos == pos).map(|c| c.slot).ok_or_else(|| anyhow::anyhow!("no checkpoint at {pos}"))?;
+        let full = pos / PAGE;
+        let mut pages: Vec<u32> = self.seq(src).pages[..full].to_vec();
+        for &p in &pages {
+            self.refs[p as usize] += 1;
+        }
+        if pos % PAGE != 0 {
+            let sp = self.seq(src).pages[full];
+            let np = self.alloc_page().ok_or_else(|| anyhow::anyhow!("KV pool exhausted (fork)"))?;
+            e.copy_page(sp, np)?;
+            pages.push(np);
+        }
+        let tokens = self.seq(src).tokens[..pos].to_vec();
+        let d = self.new_seq();
+        {
+            let s = self.seq_mut(d);
+            s.tokens = tokens;
+            s.pages = pages;
+        }
+        self.attach(e, d, r)?;
+        let h = self.states.slice(slot, 1);
+        e.copy_state(r, [&h[0], &h[1]], false)?;
+        Ok(d)
     }
 
     /// Make sure sequence `i` has pages for positions up to `len` (exclusive).
@@ -153,7 +221,7 @@ impl Kv {
         ensure!(need <= MAXPAGES, "context limit: {len} tokens exceeds {} per sequence", MAXPAGES * PAGE);
         let mut grown = false;
         while self.seq(i).pages.len() < need {
-            let p = match self.free_pages.pop() {
+            let p = match self.alloc_page() {
                 Some(p) => p,
                 None => bail!("KV pool exhausted"),
             };
@@ -230,12 +298,12 @@ impl Kv {
             Some((p, slot)) if p > 0 => {
                 let h = self.states.slice(slot, 1);
                 e.copy_state(r, [&h[0], &h[1]], false)?;
-                self.truncate(i, p);
+                self.truncate(e, i, p)?;
                 Ok(p)
             }
             _ => {
                 e.reset_res(r)?;
-                self.truncate(i, 0);
+                self.truncate(e, i, 0)?;
                 Ok(0)
             }
         }
@@ -265,7 +333,9 @@ impl Kv {
         s.parked = Some(Parked { pages: hp, state: st });
         s.res = None;
         self.res_owner[r] = None;
-        self.free_pages.extend(pages.into_iter().rev());
+        for p in pages.into_iter().rev() {
+            self.release(p);
+        }
         Ok(true)
     }
 
@@ -273,7 +343,7 @@ impl Kv {
     pub fn unpark(&mut self, e: &mut Engine, i: usize, r: usize) -> Result<()> {
         let parked = self.seq_mut(i).parked.take().expect("unpark of a sequence that is not parked");
         ensure!(self.free_pages.len() >= parked.pages.len(), "KV pool exhausted while restoring a parked sequence");
-        let pages: Vec<u32> = (0..parked.pages.len()).map(|_| self.free_pages.pop().unwrap()).collect();
+        let pages: Vec<u32> = (0..parked.pages.len()).map(|_| self.alloc_page().unwrap()).collect();
         for (k, &h) in parked.pages.iter().enumerate() {
             let hs = self.hpages.slice(h, 1);
             e.copy_pages(&pages[k..k + 1], [&hs[0], &hs[1]], false)?;
