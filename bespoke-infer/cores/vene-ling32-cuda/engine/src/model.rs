@@ -343,6 +343,11 @@ pub struct Model {
     pub n_past: usize,
     /// the sequence so far (n_past tokens)
     pub tokens: Vec<u32>,
+    /// state checkpoints of the current sequence: (position, VRAM copy of every KDA layer's state + conv tails); the
+    /// MLA latent cache needs no copy (rows past the position are rewritten). At most MAX_SNAPS, buffers reused.
+    snaps: Vec<(usize, u64)>,
+    snap_pool: Vec<u64>,
+    snap_alloc: usize,
     ws_chunks: usize,
 }
 
@@ -759,7 +764,67 @@ impl Model {
         }
         let (free, _) = dev.mem_info()?;
         eprintln!("loaded in {:.1} s, {} MB VRAM free", t0.elapsed().as_secs_f64(), free >> 20);
-        Ok(Model { pf, pf_min: std::env::var("LING_PF_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(384), gq: std::env::var("LING_GQ").as_deref() != Ok("0"), adapt, dev, g, layers, s, out, out_norm, embd, store_ptr: store.ptr as *const u8, _store: store, max_ctx: o.max_ctx, n_past: 0, tokens: vec![], ws_chunks })
+        Ok(Model { pf, pf_min: std::env::var("LING_PF_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(384), gq: std::env::var("LING_GQ").as_deref() != Ok("0"), adapt, dev, g, layers, s, out, out_norm, embd, store_ptr: store.ptr as *const u8, _store: store, max_ctx: o.max_ctx, n_past: 0, tokens: vec![], snaps: vec![], snap_pool: vec![], snap_alloc: 0, ws_chunks })
+    }
+
+    fn snap_layer_bytes(&self) -> (usize, usize) {
+        let d = self.g.heads * self.g.head_dim;
+        (self.g.heads * 128 * 128 * 4, 3 * 3 * d * 4)
+    }
+    fn snap_bytes(&self) -> usize {
+        let (a, b) = self.snap_layer_bytes();
+        let n = self.layers.iter().filter(|l| matches!(l.attn, Attn::Kda(_))).count();
+        n * (a + b)
+    }
+    /// Copy (to: true) the KDA states / tails into buffer `buf`, or back from it.
+    fn snap_copy(&self, buf: u64, to: bool) -> Result<()> {
+        let (a, b) = self.snap_layer_bytes();
+        let mut off = 0u64;
+        for l in &self.layers {
+            if let Attn::Kda(k) = &l.attn {
+                if to {
+                    self.dev.dtod(buf + off, k.state, a)?;
+                    self.dev.dtod(buf + off + a as u64, k.tails, b)?;
+                } else {
+                    self.dev.dtod(k.state, buf + off, a)?;
+                    self.dev.dtod(k.tails, buf + off + a as u64, b)?;
+                }
+                off += (a + b) as u64;
+            }
+        }
+        Ok(())
+    }
+    /// Checkpoint the state at the current position (the oldest checkpoint's buffer is reused past MAX_SNAPS).
+    pub fn snapshot(&mut self) -> Result<()> {
+        const MAX_SNAPS: usize = 3;
+        if self.n_past == 0 || self.snaps.iter().any(|&(p, _)| p == self.n_past) {
+            return Ok(());
+        }
+        let buf = if let Some(b) = self.snap_pool.pop() {
+            b
+        } else if self.snap_alloc < MAX_SNAPS {
+            self.snap_alloc += 1;
+            self.dev.alloc(self.snap_bytes())?
+        } else {
+            self.snaps.remove(0).1
+        };
+        self.snap_copy(buf, true)?;
+        self.snaps.push((self.n_past, buf));
+        Ok(())
+    }
+    pub fn checkpoints(&self) -> Vec<usize> {
+        self.snaps.iter().map(|&(p, _)| p).collect()
+    }
+    /// Return to checkpoint `pos` (must exist): states copied back, the sequence cut to pos, later checkpoints dropped.
+    pub fn restore_to(&mut self, pos: usize) -> Result<()> {
+        let buf = self.snaps.iter().find(|&&(p, _)| p == pos).map(|&(_, b)| b).context("no checkpoint at that position")?;
+        self.snap_copy(buf, false)?;
+        self.n_past = pos;
+        self.tokens.truncate(pos);
+        let (keep, drop): (Vec<_>, Vec<_>) = self.snaps.drain(..).partition(|&(p, _)| p <= pos);
+        self.snaps = keep;
+        self.snap_pool.extend(drop.into_iter().map(|(_, b)| b));
+        self.dev.sync()
     }
 
     /// hy_plan2's counters since the last call (picks, uniques, missed uniques, missed picks), reset after.
@@ -781,6 +846,7 @@ impl Model {
         }
         self.n_past = 0;
         self.tokens.clear();
+        self.snap_pool.extend(self.snaps.drain(..).map(|(_, b)| b));
         self.dev.sync()
     }
 

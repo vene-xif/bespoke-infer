@@ -117,6 +117,21 @@ impl Parser {
         loop {
             match self.mode {
                 Mode::Reasoning => {
+                    // Ling (as inclusionAI's vLLM parser, GLM-4.7 style): a tool call inside the reasoning ends it
+                    if self.d == Dialect::Ling {
+                        if let Some(i) = self.buf.find(ts) {
+                            if self.buf.find(te).map_or(true, |j| i < j) {
+                                let r = self.buf[..i].to_owned();
+                                if !r.trim().is_empty() {
+                                    out.push(Event::Reasoning(r));
+                                }
+                                self.buf = self.buf[i + ts.len()..].to_owned();
+                                self.mode = Mode::Tool;
+                                self.tool.clear();
+                                continue;
+                            }
+                        }
+                    }
                     if let Some(i) = self.buf.find(te) {
                         let r = self.buf[..i].to_owned();
                         if !r.is_empty() {
@@ -126,7 +141,7 @@ impl Parser {
                         self.mode = Mode::Content;
                         continue;
                     }
-                    let keep = partial_suffix(&self.buf, te);
+                    let keep = partial_suffix(&self.buf, te).max(if self.d == Dialect::Ling { partial_suffix(&self.buf, ts) } else { 0 });
                     let emit = self.buf[..self.buf.len() - keep].to_owned();
                     if !emit.is_empty() {
                         out.push(Event::Reasoning(emit));
@@ -206,9 +221,10 @@ impl Parser {
         if self.d == Dialect::Hy4 {
             return self.parse_tool_kv(["<arg_key:opensource>", "</arg_key:opensource>", "<arg_value:opensource>", "</arg_value:opensource>"]);
         }
-        if self.d == Dialect::Ling {
+        if self.d == Dialect::Ling && !(self.tool.contains("<function=") && !self.tool.contains("<arg_key>")) {
             return self.parse_tool_kv(["<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>"]);
         }
+        // (Ling sometimes writes Qwen3-Coder's <function=NAME><parameter=P> form inside <tool_call>: parsed below)
         let body = self.tool.as_str();
         let fs = body.find("<function=")?;
         let rest = &body[fs + "<function=".len()..];
@@ -337,6 +353,11 @@ mod tests_ling {
         let ev = run(&mut p, &["<tool_call>run\n<arg_key>cmd</arg_key>\n<arg_value>ls -la</arg_value>\n<arg_key>opts</arg_key>\n<arg_value>{\"cwd\": \"/tmp\"}</arg_value>\n</tool_call>"]);
         assert_eq!(ev, vec![Event::ToolCall { name: "run".into(), arguments: json!({"cmd": "ls -la", "opts": {"cwd": "/tmp"}}) }]);
         assert!(super::reasoning_open_with(Dialect::Ling, "<role>ASSISTANT</role>\n<think>"));
+        // a call inside the reasoning ends it (no </think>); the Qwen3-Coder form is accepted too
+        let mut p = Parser::with_dialect(Dialect::Ling, true, None);
+        let ev = run(&mut p, &["Need the weather.\n<tool_ca", "ll><function=get_weather>\n<parameter=city>\nKraków\n</parameter>\n<parameter=days>\n2\n</parameter>\n</function>\n</tool_call>"]);
+        assert_eq!(ev, vec![Event::Reasoning("Need the weather.\n".into()),
+                            Event::ToolCall { name: "get_weather".into(), arguments: json!({"city": "Kraków", "days": 2}) }]);
         assert!(!super::reasoning_open_with(Dialect::Ling, "<role>ASSISTANT</role>\n<think></think>"));
     }
 }

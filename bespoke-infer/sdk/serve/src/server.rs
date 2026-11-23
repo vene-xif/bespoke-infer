@@ -863,7 +863,8 @@ pub(crate) fn submit_ext(st: &AppState, prompt: Vec<u32>, params: SamplerParams,
                          constraint: Option<crate::constrain::Constraint>, n_probs: usize)
           -> Result<(tmpsc::UnboundedReceiver<Result<u32, String>>, StatsSlot, ProbsSlot), Response> {
     let (tx, rx) = tmpsc::unbounded_channel();
-    let im = st.tok.token_id("<|im_start|>");
+    // turn marker: ChatML's <|im_start|>, Ling's <role> (each turn starts "<role>NAME</role>")
+    let im = st.tok.token_id("<|im_start|>").or_else(|| if crate::parse::dialect() == crate::parse::Dialect::Ling { st.tok.token_id("<role>") } else { None });
     let turn_start = im.and_then(|im| prompt.iter().rposition(|&t| t == im));
     let prev_turn_start = im.and_then(|im| turn_start.and_then(|ts| prompt[..ts].iter().rposition(|&t| t == im)));
     let stats: StatsSlot = Default::default();

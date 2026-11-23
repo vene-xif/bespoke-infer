@@ -52,11 +52,20 @@ impl bespoke_serve::Backend for LingBackend {
         anyhow::ensure!(!tokens.is_empty(), "empty prefill");
         self.m.forward(tokens, 1)
     }
-    /// The KDA state cannot be rewound (no snapshots yet): keep the sequence when the new prompt extends it, else reset.
+    fn snapshot(&mut self) -> Result<()> {
+        self.m.snapshot()
+    }
+    fn checkpoints(&self) -> Vec<usize> {
+        self.m.checkpoints()
+    }
+    /// Back to the latest checkpoint inside the common prefix with `prompt` (KDA state copied back), else a reset.
     fn restore(&mut self, prompt: &[u32], max_pos: usize) -> Result<usize> {
-        let have = self.m.tokens.len();
-        if have > 0 && have <= max_pos && prompt.len() > have && prompt[..have] == self.m.tokens[..] {
-            return Ok(have);
+        let best = self.m.checkpoints().into_iter()
+            .filter(|&p| p <= max_pos && p <= prompt.len() && self.m.tokens.len() >= p && self.m.tokens[..p] == prompt[..p])
+            .max();
+        if let Some(p) = best {
+            self.m.restore_to(p)?;
+            return Ok(p);
         }
         self.m.reset()?;
         Ok(0)
