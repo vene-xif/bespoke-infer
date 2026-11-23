@@ -3,10 +3,11 @@
 For the next agent picking up Bespoke. Kept current by the agent working on it (last update at the bottom). If
 something here disagrees with `docs/WORKPLAN.md` / `docs/WORKLOG.md`, the newer entry wins; say so in the log.
 
-> **Now (2026-11-23): Ling-3.2-air core is the first-priority track** (owner). Plan + pinned decisions D1-D6:
-> `docs/plans/ling32-core.md`. Model (FP8, 13 shards) downloading to VENE `/mnt/chonker/models/Ling-3.2-air/`
-> (`fetch.sh`, log `fetch.log`, ends with `FETCH_DONE`). Next: P0 — venv with PyTorch + fla on VENE, tokenizer check,
-> layer-streamed FP8 reference → KLD files, routing profile; then P1 Q4_K_M quant via the quant kit.
+> **Now (2026-11-23): Ling-3.2-air core is the first-priority track** (owner). Plan + decisions D1-D7:
+> `docs/plans/ling32-core.md`. Done: FP8 model on VENE `/mnt/chonker/models/Ling-3.2-air` (hash-verified); quant kit
+> reference harness (`quantkit/ling32.py`, venv `/mnt/barbara/bespoke/venv-ling`); Q4_K_M GGUF at
+> `/mnt/barbara/bespoke/models/Ling-3.2-air-Q4_K_M/` (KL 0.091 vs FP8). **D7:** the KDA gate the config / vendor code
+> ships degrades long context; softplus gate used (owner to confirm). Next: P2 core (`vene-ling32-cuda`).
 
 ## 1. What Bespoke is, in one paragraph
 
