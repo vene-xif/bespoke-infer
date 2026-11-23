@@ -988,7 +988,8 @@ impl Engine {
         }
         // short convolutions on K and V (dynamic taps on full-attention layers): outputs, then state commits
         let cnorm = if full { 1.0 / 3.0 } else { 1.0 / 5f32.sqrt() };
-        for mode in 0..2u32 {
+        let modes: &[u32] = if k.n <= CTL_GROUP_ROWS { &[2] } else { &[0, 1] };
+        for &mode in modes {
             rec.group_begin();
             self.conv_mode(k, rec, v, b.kpre.addr, b.k.addr, lw.get("attn_k_conv.weight").addr, if full { b.kdyn.addr } else { 0 }, 1024, 0, cnorm, mode, ConvIn::default())?;
             self.conv_mode(k, rec, v, b.vpre.addr, b.v.addr, lw.get("attn_v_conv.weight").addr, if full { b.vdyn.addr } else { 0 }, 1024, 1024, cnorm, mode, ConvIn::default())?;
@@ -1202,6 +1203,10 @@ impl Engine {
 
     #[allow(clippy::too_many_arguments)]
     fn conv(&self, k: &K, rec: &mut Rec, v: &Visit, x: u64, y: u64, w: u64, dyn_: u64, ch: usize, coff: usize, norm: f32, ci: ConvIn) -> Result<()> {
+        if k.n <= CTL_GROUP_ROWS {
+            // small batches: outputs and the state commit in one stage
+            return self.conv_mode(k, rec, v, x, y, w, dyn_, ch, coff, norm, 2, ci);
+        }
         self.conv_mode(k, rec, v, x, y, w, dyn_, ch, coff, norm, 0, ci)?;
         self.conv_mode(k, rec, v, x, y, w, dyn_, ch, coff, norm, 1, ci)
     }

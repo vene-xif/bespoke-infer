@@ -2,7 +2,8 @@
 // Causal short convolution (kernel 4) with residual, per channel:
 //   out[t] = (x[t] + sum_j w[c][j] * x[t-3+j] + [dynamic] sum_lag tap[t][lag][head(c)] * x[t-lag]) * norm
 // x[t-k] for k beyond the batch comes from the sequence's conv state (last 3 inputs, oldest first).
-// mode 0: compute out; mode 1: commit the state (per sequence and channel) after the batch.
+// mode 0: compute out; mode 1: commit the state (per sequence and channel) after the batch; mode 2 (small batches):
+// one invocation per (sequence, channel) computes the outputs of all the sequence's rows, then commits (one stage).
 // flags: 1 = y += out (residual) instead of y = out; 2 = x is the weighted sum of routed expert outputs,
 // x[r][c] = sum_e rw[r][e] * dn[r * k + e][c] (the MoE combine).
 #include "common.glsl"
@@ -33,6 +34,38 @@ float past(uint seq, uint tap, uint c) {
     uint totc = p.sstride / 3u;
     return ldf(p.state, uint64_t(uint64_t(seq) * p.sstride + tap * totc + p.coff + c));
 }
+// output of row r (relative index i in its sequence)
+void conv_out(uint r, uint r0, uint seq, int i, uint c) {
+    float xs[4];   // xs[k] = x[t-k]
+    for (int k = 0; k < 4; ++k) {
+        int j = i - k;
+        if (j >= 0) xs[k] = xin(r0 + uint(j), c);
+        else xs[k] = past(seq, uint(3 + j), c);
+    }
+    float o = 0.0;
+    for (uint j = 0u; j < 4u; ++j) o += xs[3u - j] * F32(p.w).v[c * 4u + j];
+    if (p.hd != 0u) {
+        uint h = c / p.hd;
+        for (uint lag = 0u; lag < 4u; ++lag) o += xs[lag] * ldf(p.dyn, uint64_t(uint64_t(r) * p.ldd + h * 4u + lag));
+    }
+    uint64_t yi = uint64_t(r) * p.ld + c;
+    float res = (xs[0] + o) * p.norm;
+    if ((p.flags & 1u) != 0u) res = ldf(p.y, yi) + res;
+    stf(p.y, yi, res);
+}
+
+void commit(uint r0, uint seq, uint ns, uint c) {
+    float h[3];
+    for (uint k = 0u; k < 3u; ++k) {
+        // new tap k holds x at relative index ns - 3 + k
+        int j = int(ns) - 3 + int(k);
+        if (j >= 0) h[k] = xin(r0 + uint(j), c);
+        else h[k] = past(seq, uint(int(k) + int(ns)), c);
+    }
+    uint totc = p.sstride / 3u;
+    for (uint k = 0u; k < 3u; ++k) stf(p.state, uint64_t(uint64_t(seq) * p.sstride + k * totc + p.coff + c), h[k]);
+}
+
 void main() {
     uint c = gl_GlobalInvocationID.x;
     if (c >= p.C) return;
@@ -41,32 +74,12 @@ void main() {
     uint seq = row_seq(p.tick, r), r0 = row_r0(p.tick, r), ns = row_nseq(p.tick, r);
     int i = int(r - r0);
     if (p.mode == 0u) {
-        float xs[4];   // xs[k] = x[t-k]
-        for (int k = 0; k < 4; ++k) {
-            int j = i - k;
-            if (j >= 0) xs[k] = xin(r0 + uint(j), c);
-            else xs[k] = past(seq, uint(3 + j), c);
-        }
-        float o = 0.0;
-        for (uint j = 0u; j < 4u; ++j) o += xs[3u - j] * F32(p.w).v[c * 4u + j];
-        if (p.hd != 0u) {
-            uint h = c / p.hd;
-            for (uint lag = 0u; lag < 4u; ++lag) o += xs[lag] * ldf(p.dyn, uint64_t(uint64_t(r) * p.ldd + h * 4u + lag));
-        }
-        uint64_t yi = uint64_t(r) * p.ld + c;
-        float res = (xs[0] + o) * p.norm;
-        if ((p.flags & 1u) != 0u) res = ldf(p.y, yi) + res;
-        stf(p.y, yi, res);
+        conv_out(r, r0, seq, i, c);
+    } else if (p.mode == 1u) {
+        if (i == 0) commit(r0, seq, ns, c);   // one invocation per (sequence, channel): the sequence's first row
     } else {
-        if (i != 0) return;   // one invocation per (sequence, channel): the sequence's first row
-        float h[3];
-        for (uint k = 0u; k < 3u; ++k) {
-            // new tap k holds x at relative index ns - 3 + k
-            int j = int(ns) - 3 + int(k);
-            if (j >= 0) h[k] = xin(r0 + uint(j), c);
-            else h[k] = past(seq, uint(int(k) + int(ns)), c);
-        }
-        uint totc = p.sstride / 3u;
-        for (uint k = 0u; k < 3u; ++k) stf(p.state, uint64_t(uint64_t(seq) * p.sstride + k * totc + p.coff + c), h[k]);
+        if (i != 0) return;
+        for (uint j = 0u; j < ns; ++j) conv_out(r0 + j, r0, seq, int(j), c);
+        commit(r0, seq, ns, c);
     }
 }
