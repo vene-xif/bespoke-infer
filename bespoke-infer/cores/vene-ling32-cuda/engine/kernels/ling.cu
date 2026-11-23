@@ -1367,3 +1367,101 @@ template <int BIAS> __device__ void lg_gemm2_q4k_body(const GgWork* __restrict__
 extern "C" __global__ void __launch_bounds__(256) lg_gemm2_q4_k(const GgWork* work, const half* x, float* y, int N, int K, long row_bytes,
                                                                 const int* gidx)
 { lg_gemm2_q4k_body<0>(work, x, y, N, K, row_bytes, gidx); }
+
+// ling_kda_step3 (EXPERIMENTAL, LING_KDA=3, not yet KL-checked): the value columns of a head are independent in the delta rule (u_v and S[:, v] only use column v), so
+// a head is split over gridDim.y blocks of 32 columns (grid (H, 4)): thread = (column c < 32, key group kg < 8 of 16
+// keys), 16 state values each, a shorter serial chain per row. q / k norms and the gate recomputed per block. Next row's
+// inputs prefetched. Same math per (row, column); the k^T S and q^T S sums are reduced over 8 key groups (16 + 16 ...).
+extern "C" __global__ void __launch_bounds__(256) ling_kda_step3(const float* __restrict__ q, const float* __restrict__ k,
+                                                                 const float* __restrict__ v, const float* __restrict__ f,
+                                                                 const float* __restrict__ beta, const float* __restrict__ A_log,
+                                                                 const float* __restrict__ dt_bias, int T, int H,
+                                                                 float* __restrict__ S, float* __restrict__ o)
+{
+    __shared__ float qn[LING_D], kn[LING_D], eg[LING_D], red[8][33], part[2][8];
+    const int h = blockIdx.x, tid = threadIdx.x;
+    const int c = tid & 31, kg = tid >> 5, col = blockIdx.y * 32 + c;
+    const int ld = H * LING_D;
+    float* Sh = S + (size_t) h * LING_D * LING_D;
+    float s[16];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) s[i] = Sh[(size_t) (kg * 16 + i) * LING_D + col];
+    const float a = expf(A_log[h]);
+    const float scale = rsqrtf((float) LING_D);
+    const int nv = tid & (LING_D - 1), isk = tid >> 7;   // norm / gate lane: tid < 128 -> q[nv], else k[nv]
+    const float db = dt_bias[h * LING_D + nv];
+    size_t base = (size_t) h * LING_D;
+    float xv = T > 0 ? (isk ? k[base + nv] : q[base + nv]) : 0.f;
+    float fv = (T > 0 && !isk) ? f[base + nv] : 0.f;
+    float vv = (T > 0 && kg == 0) ? v[base + col] : 0.f;
+    float bt = T > 0 ? beta[h] : 0.f;
+    for (int t = 0; t < T; ++t)
+    {
+        base = (size_t) t * ld + (size_t) h * LING_D;
+        float xn = 0.f, fn = 0.f, vn = 0.f, bn = 0.f;
+        if (t + 1 < T)
+        {
+            const size_t nb = base + ld;
+            xn = isk ? k[nb + nv] : q[nb + nv];
+            if (!isk) fn = f[nb + nv];
+            if (kg == 0) vn = v[nb + col];
+            bn = beta[(size_t) (t + 1) * H + h];
+        }
+        const float ss = hy_warp_sum(xv * xv);
+        const int pb = t & 1;
+        if ((tid & 31) == 0) part[pb][tid >> 5] = ss;
+        __syncthreads();
+        if (!isk)
+        {
+            qn[nv] = xv * rsqrtf(part[pb][0] + part[pb][1] + part[pb][2] + part[pb][3] + 1e-6f) * scale;
+            eg[nv] = expf(-a * ling_softplus(fv + db));
+        }
+        else kn[nv] = xv * rsqrtf(part[pb][4] + part[pb][5] + part[pb][6] + part[pb][7] + 1e-6f);
+        __syncthreads();
+        float kv = 0.f;
+#pragma unroll
+        for (int i = 0; i < 16; ++i)
+        {
+            const int kk = kg * 16 + i;
+            s[i] *= eg[kk];
+            kv = fmaf(kn[kk], s[i], kv);
+        }
+        red[kg][c] = kv;
+        __syncthreads();
+        if (kg == 0)
+        {
+            float tot = 0.f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) tot += red[j][c];
+            kv = bt * (vv - tot);
+        }
+        __syncthreads();
+        if (kg == 0) red[0][c] = kv;   // u for column c
+        __syncthreads();
+        const float u = red[0][c];
+        float ov = 0.f;
+#pragma unroll
+        for (int i = 0; i < 16; ++i)
+        {
+            const int kk = kg * 16 + i;
+            s[i] = fmaf(kn[kk], u, s[i]);
+            ov = fmaf(qn[kk], s[i], ov);
+        }
+        __syncthreads();
+        red[kg][c] = ov;
+        __syncthreads();
+        if (kg == 0)
+        {
+            float tot = 0.f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) tot += red[j][c];
+            o[base + col] = tot;
+        }
+        xv = xn;
+        fv = fn;
+        vv = vn;
+        bt = bn;
+    }
+#pragma unroll
+    for (int i = 0; i < 16; ++i) Sh[(size_t) (kg * 16 + i) * LING_D + col] = s[i];
+}
