@@ -456,6 +456,16 @@ pub fn mmv6_fmt(fmt: u32) -> bool {
     fmt == 2 || (4..=11).contains(&fmt)
 }
 
+/// Formats mmv7 (batched decode) decodes
+pub fn mmv7_fmt(fmt: u32) -> bool {
+    matches!(fmt, 0 | 1 | 2 | 4 | 5)
+}
+
+/// mmv7 specialization: [fmt, max rows, groups, waves, workgroup size]
+pub fn mmv7_spec(fmt: u32, nb: u32, k: usize, waves: u32) -> Vec<u32> {
+    vec![fmt, nb, (k / 32) as u32, waves, 64 * waves]
+}
+
 /// mmv6 specialization: [fmt, moe, groups, tables in LDS, waves, workgroup size, unroll, sign mode, x layout, knock-out]
 pub fn mmv6_spec(fmt: u32, moe: bool, k: usize, waves: u32) -> Vec<u32> {
     vec![fmt, moe as u32, (k / 32) as u32, (6..=11).contains(&fmt) as u32, waves, 64 * waves, 0, 0, 2, 0]
@@ -493,7 +503,8 @@ impl Push {
 
 /// A command buffer being recorded. Every dispatch is followed by a barrier (correct before fast), emitted lazily
 /// before the next command with the stages that command needs: compute only between dispatches, transfer stages
-/// only around copies, the indirect-argument stage only before an indirect dispatch.
+/// only around copies, the indirect-argument stage only before an indirect dispatch. The first command of a buffer
+/// waits for all earlier submissions.
 pub struct Rec {
     pub cb: vk::CommandBuffer,
     pub dispatches: usize,
@@ -539,8 +550,10 @@ impl Rec {
             g.device.begin_command_buffer(self.cb, &vk::CommandBufferBeginInfo::default())?;
         }
         self.dispatches = 0;
-        self.pending = false;
-        self.wrote = (false, false);
+        // the first command waits for everything earlier in submission order (earlier command buffers on this queue:
+        // a barrier's scopes span submissions, and the previous buffer ends without a device-side one)
+        self.pending = true;
+        self.wrote = (true, true);
         if prof {
             if self.prof.is_none() {
                 let qp = unsafe {

@@ -1,0 +1,139 @@
+#version 460
+// Prefill GEMM: y[yrow(i)][m] = scale * sum_k W[m][k] * x[xrow(i)][k] over a tile of TM = 8 TX weight rows x
+// TN = RN TY tokens, stepping K by TK (16 or 32). The weight tile is decoded once per step (GGUF blocks read in place) into
+// shared memory and reused by all tokens; each thread owns 8 rows x RN tokens (expert formats: 16-weight half-groups decoded with the tables in shared
+// memory, dq16.glsl; others: dq8). Each thread owns 8 rows x 8 tokens (rows tx*4..+3 and 4 TX + tx*4..+3,
+// tokens likewise), read as vec4s from shared memory: 64 FMAs per 16 floats read, conflict-free. Dense mode: tokens
+// are rows 0..n-1. MoE mode: workgroup y = work item (expert, list offset, count <= TN) from moe_route; x / y rows come
+// from the routed pair list.
+#include "dq.glsl"
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint FMT = 0u;
+layout(constant_id = 1) const uint MOE = 0u;
+layout(constant_id = 2) const uint TX = 16u;    // threads along M (TM = 8 TX)
+layout(constant_id = 3) const uint RN = 8u;     // tokens per thread: 8 (two vec4) or 4 (one)
+layout(constant_id = 4) const uint TK = 16u;    // K step: 16 or 32
+layout(constant_id = 5) const uint KS = 1u;     // dense split-K: grid z = K slice, y = partial sums [KS][..]
+const uint TY = 256u / TX;                      // threads along tokens (TN = RN TY)
+const uint TM = 8u * TX;
+const uint TN = RN * TY;
+shared vec4 Wt[TK][TM / 4u];
+shared vec4 Xt[TK][TN / 4u];
+const uint DQ16_GRID_ = FMT == 6u ? 512u : FMT == 7u ? 1024u : FMT == 8u ? 2048u : FMT == 9u ? 256u : 288u;
+shared uint WT[DQ16_GRID_ + 128u];
+#include "dq16.glsl"
+
+layout(push_constant, scalar) uniform P {
+    uint64_t w, x, y, tick, list, items, scale, tabs;
+    uint row_bytes, K, M, n, ldx, ldy, expert_bytes;
+    uint xdiv;       // MoE: x row = list entry / xdiv (8 for gate_up: token of the pair; 1 for down)
+    uint acc;
+} p;
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint m0 = gl_WorkGroupID.x * TM;
+    uint n_tok, e = 0u, off = 0u;
+    uint64_t wbase = p.w;
+    float sc = 1.0;
+    if (MOE != 0u) {
+        uint it = gl_WorkGroupID.y;
+        if (it >= U32(p.items).v[0]) return;
+        e = U32(p.items).v[4u + 3u * it];
+        off = U32(p.items).v[5u + 3u * it];
+        n_tok = U32(p.items).v[6u + 3u * it];
+        wbase += uint64_t(e) * p.expert_bytes;
+        sc = F32(p.scale).v[e];
+    } else {
+        uint n = p.n;
+        if (n == 0u) n = tick_n(p.tick);
+        off = gl_WorkGroupID.y * TN;
+        if (off >= n) return;
+        n_tok = min(TN, n - off);
+    }
+    if (m0 >= p.M) return;
+    uint tx = t % TX, ty = t / TX;
+    float acc[8][RN];
+    for (uint i = 0u; i < 8u; ++i) for (uint j = 0u; j < RN; ++j) acc[i][j] = 0.0;
+    // x rows of this thread's staging slots (fixed over K)
+    const uint XV = TN * TK / 4u;          // vec4 per step
+    const uint XS = (XV + 255u) / 256u;    // per thread
+    uint64_t xa[XS];   // a valid address even for tokens past n_tok (never null: llvmpipe speculates loads)
+    bool xok[XS];
+    for (uint s = 0u; s < XS; ++s) {
+        uint tok = (t + 256u * s) % TN;
+        xok[s] = tok < n_tok;
+        uint xr = xok[s] ? (MOE != 0u ? U32(p.list).v[off + tok] / p.xdiv : off + tok) : 0u;
+        xa[s] = p.x + uint64_t(xr) * p.ldx * 4u;
+    }
+    const uint WS = (TM * TK / 8u + 255u) / 256u;   // 8-value units per thread per step
+    uint kspan = p.K / KS, kb = gl_WorkGroupID.z * kspan;
+    // split-K: slice z writes its partial sums at y + z * expert_bytes floats (dense mode: the slice stride)
+    uint64_t ybase = p.y + (KS > 1u ? uint64_t(gl_WorkGroupID.z) * p.expert_bytes * 4u : 0ul);
+    if (dq16_fmt()) dq16_tables(p.tabs, t, 256u);   // visible after the first loop barrier
+    for (uint k0 = kb; k0 < kb + kspan; k0 += TK) {
+        barrier();
+        if (dq16_fmt()) {
+            for (uint q = t; q < TM * TK / 16u; q += 256u) {
+                uint r = q % TM, hh = q / TM;   // row, 16-wide half of this K step
+                uint u16 = (k0 >> 4) + hh;
+                float w[16];
+                if (m0 + r < p.M) {
+                    dq16(wbase + uint64_t(m0 + r) * p.row_bytes, u16 >> 1, u16 & 1u, w);
+                } else {
+                    for (uint j = 0u; j < 16u; ++j) w[j] = 0.0;
+                }
+                for (uint j = 0u; j < 16u; ++j) Wt[16u * hh + j][r >> 2][r & 3u] = w[j];
+            }
+        } else for (uint s = 0u; s < WS; ++s) {
+            uint q = t + 256u * s;
+            if (q >= TM * TK / 8u) break;
+            uint r = q % TM, ul = q / TM;
+            float w[8];
+            if (m0 + r < p.M) {
+                dq8(FMT, p.tabs, wbase + uint64_t(m0 + r) * p.row_bytes, (k0 >> 3) + ul, w);
+            } else {
+                for (uint j = 0u; j < 8u; ++j) w[j] = 0.0;
+            }
+            for (uint j = 0u; j < 8u; ++j) Wt[ul * 8u + j][r >> 2][r & 3u] = w[j];
+        }
+        for (uint s = 0u; s < XS; ++s) {
+            uint idx = t + 256u * s;
+            if (idx >= XV) break;
+            uint tok = idx % TN, kq = idx / TN;
+            vec4 v = V4(xa[s] + uint64_t(k0) * 4u).v[kq];
+            if (!xok[s]) v = vec4(0.0);
+            Xt[4u * kq][tok >> 2][tok & 3u] = v.x;
+            Xt[4u * kq + 1u][tok >> 2][tok & 3u] = v.y;
+            Xt[4u * kq + 2u][tok >> 2][tok & 3u] = v.z;
+            Xt[4u * kq + 3u][tok >> 2][tok & 3u] = v.w;
+        }
+        barrier();
+        for (uint k = 0u; k < TK; ++k) {
+            vec4 w0 = Wt[k][tx], w1 = Wt[k][TX + tx];
+            float wv[8] = float[8](w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w);
+            float xv[RN];
+            vec4 x0 = Xt[k][ty];
+            xv[0] = x0.x; xv[1] = x0.y; xv[2] = x0.z; xv[3] = x0.w;
+            if (RN == 8u) {
+                vec4 x1 = Xt[k][TY + ty];
+                xv[4 % RN] = x1.x; xv[5 % RN] = x1.y; xv[6 % RN] = x1.z; xv[7 % RN] = x1.w;
+            }
+            for (uint i = 0u; i < 8u; ++i) for (uint j = 0u; j < RN; ++j) acc[i][j] += wv[i] * xv[j];
+        }
+    }
+    for (uint j = 0u; j < RN; ++j) {
+        uint tok = (j < 4u ? ty * 4u : 4u * TY + ty * 4u) + (j & 3u);
+        if (tok >= n_tok) continue;
+        uint yr = MOE != 0u ? U32(p.list).v[off + tok] : off + tok;
+        for (uint i = 0u; i < 8u; ++i) {
+            uint m = m0 + (i < 4u ? tx * 4u : 4u * TX + tx * 4u) + (i & 3u);
+            if (m < p.M) {
+                uint64_t ya = ybase + (uint64_t(yr) * p.ldy + m) * 4u;
+                float v = acc[i][j] * sc;
+                if (p.acc != 0u) v += F32(ya).v[0];
+                F32(ya).v[0] = v;
+            }
+        }
+    }
+}

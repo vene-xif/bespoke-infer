@@ -14,6 +14,13 @@ use std::collections::BTreeMap;
 pub type Choice = u32;
 
 pub const PERSIST_WGS: [u32; 3] = [72, 144, 288];
+/// (pipeline spec, grid) of an mmv7 choice (4000 + waves; batched decode, dense)
+pub fn mmv7_choice(t: &Tensor, nb: u32, c: Choice) -> (Vec<u32>, (u32, u32, u32)) {
+    let wv = c - 4000;
+    let wgs = t.rows().div_ceil(8 * wv as usize) as u32;
+    (gpu::mmv7_spec(t.fmt, nb, t.k(), wv), (wgs.min(32768), wgs.div_ceil(32768), 1))
+}
+
 /// (pipeline spec, grid) of an mmv6 choice
 pub fn mmv6_choice(t: &Tensor, moe: bool, c: Choice, pairs: u32) -> (Vec<u32>, (u32, u32, u32)) {
     let wv = c - 3000;
@@ -65,7 +72,7 @@ fn mk_push(t: &Tensor, x: &crate::gpu::Slice, y: &crate::gpu::Slice, tick: &crat
 }
 
 /// Bump when the candidate set changes, so cached choices are re-tuned.
-const CANDIDATES_VERSION: u32 = 6;
+const CANDIDATES_VERSION: u32 = 8;
 
 pub fn key(t: &Tensor, moe: bool, nb: u32) -> String {
     format!("v{CANDIDATES_VERSION}-f{}-k{}-m{}-rb{}-{}-nb{}", t.fmt, t.k(), t.rows(), t.row_bytes, if moe { "moe" } else { "dense" }, nb)
@@ -122,6 +129,11 @@ pub fn tune_one(g: &Gpu, t: &Tensor, moe: bool, nb: u32, tabs: u64, ones: u64) -
             cands.push(3000 + wv);
         }
     }
+    if nb > 1 && !moe && gpu::mmv7_fmt(t.fmt) && t.k() % 256 == 0 {
+        for wv in [1u32, 2, 4, 8, 16] {
+            cands.push(4000 + wv);
+        }
+    }
     if nb == 1 || moe {
         for r in [4u32, 8, 16] {
             let sp = gpu::mmv4_spec(t.row_bytes, k, r as usize);
@@ -134,8 +146,14 @@ pub fn tune_one(g: &Gpu, t: &Tensor, moe: bool, nb: u32, tabs: u64, ones: u64) -
         let (pipe, wgs) = if c == 0 {
             (g.pipe("mmv", &[t.fmt, if moe { 1 } else { nb }, moe as u32, 0])?, m)
         } else if c >= 100 {
-            let (spec, grid) = if c >= 3000 { mmv6_choice(t, moe, c, pairs) } else { mmv4_choice(t, moe, c, pairs) };
-            let p = g.pipe(if c >= 3000 { "mmv6" } else { "mmv4" }, &spec)?;
+            let (spec, grid) = if c >= 4000 {
+                mmv7_choice(t, nb, c)
+            } else if c >= 3000 {
+                mmv6_choice(t, moe, c, pairs)
+            } else {
+                mmv4_choice(t, moe, c, pairs)
+            };
+            let p = g.pipe(if c >= 4000 { "mmv7" } else if c >= 3000 { "mmv6" } else { "mmv4" }, &spec)?;
             let push = mk_push(t, &x, &y, &tick, &ids, ones, tabs, k, m, if moe { pairs } else { nb });
             let mut rec = Rec::new(g, false)?;
             rec.begin(g, true)?;

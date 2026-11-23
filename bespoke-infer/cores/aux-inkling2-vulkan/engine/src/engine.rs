@@ -35,6 +35,14 @@ fn tlds() -> u32 {
 }
 /// rows per microbatch
 pub const NMAX: usize = 512;
+/// tokens per prefill expert work item (gemm2 tile width: 8 threads x TN / 8 tokens): gate_up is bound by the IQ
+/// decode (one per item: wider items), down by the FMAs (narrow items waste fewer on partly filled tiles)
+const MOE_TN_GU: u32 = 64;
+const MOE_TN_DN: u32 = 32;
+/// gemm2 expert tiles: (threads along M (rows = 8x), K step) for gate_up (128 rows: the rows' blocks stay in L1
+/// across K steps) and down (256 rows)
+const MOE_GU: (u32, u32) = (16, 32);
+const MOE_DN: (u32, u32) = (32, 16);
 /// logit rows per microbatch
 pub const NOUT: usize = 64;
 /// sequence ring capacity: the 1024 window plus slack for rollback
@@ -170,6 +178,10 @@ pub struct Bufs {
     /// prefill MoE: pairs grouped by expert, GEMM work items (+ indirect dispatch args)
     pub plist: Slice,
     pub pitems: Slice,
+    /// the same work items split at MOE_TN_DN tokens (down projection)
+    pub pitems2: Slice,
+    /// split-K partial sums of small prefill GEMMs [ks][n][M]
+    pub gsplit: Slice,
     /// 1.0 x 4096: the per-expert scale of layers that have none (kernels never see a null pointer)
     pub ones: Slice,
     /// dequantization codebooks (shaders/dq.glsl)
@@ -320,6 +332,8 @@ impl Card {
             hg: alloc_f32(s, &g, NOUT * D)?,
             plist: s.alloc(&g, np * 4)?,
             pitems: bar.alloc(&g, (4 + 3 * 512) * 4)?,
+            pitems2: bar.alloc(&g, (4 + 3 * 512) * 4)?,
+            gsplit: alloc_f32(s, &g, 1 << 20)?,
             tabs: {
                 let t = crate::tables::words();
                 let o = bar.alloc(&g, t.len() * 4)?;
@@ -425,6 +439,9 @@ impl K<'_> {
         let g2 = |wgs: usize| ((wgs.min(32768)) as u32, wgs.div_ceil(32768) as u32, if moe { pairs } else { 1 });
         Ok(if ch == 0 {
             (self.g().pipe("mmv", &[t.fmt, if moe { 1 } else { nb }, moe as u32, self.emu_mode(t.fmt)])?, g2(m))
+        } else if ch >= 4000 {
+            let (spec, grid) = crate::tune::mmv7_choice(t, nb, ch);
+            (self.g().pipe("mmv7", &spec)?, grid)
         } else if ch >= 3000 {
             let (spec, grid) = crate::tune::mmv6_choice(t, moe, ch, pairs);
             (self.g().pipe("mmv6", &spec)?, grid)
@@ -466,8 +483,8 @@ impl K<'_> {
         while b0 < self.n {
             let nb = (self.n - b0).min(16).next_power_of_two() as u32;
             let ch = if v2 { self.choice(t, false, nb)? } else { 0 };
-            // mmv4 is a batch-1 kernel
-            let ch = if ch >= 100 && nb > 1 { 0 } else { ch };
+            // mmv4 / mmv6 are batch-1 kernels
+            let ch = if (100..4000).contains(&ch) && nb > 1 { 0 } else { ch };
             let (p, groups) = self.mmv_pipe(t, false, nb, ch, 1)?;
             let push = Push::new()
                 .p(t.addr)
@@ -496,13 +513,20 @@ impl K<'_> {
         Ok(())
     }
 
-    /// Prefill GEMM (dense): y[n][M] = x[n][K] W^T.
+    /// Prefill GEMM (dense): y[n][M] = x[n][K] W^T. Tensors with few rows (loop controls, router) would leave most
+    /// of the GPU idle on 128-row tiles: they split K over grid z into partial sums (gsplit), then ksum adds them.
     pub fn gemm(&self, rec: &mut Rec, t: &Tensor, x: u64, y: u64, label: &'static str) -> Result<()> {
-        let p = self.g().pipe("gemm", &[t.fmt, 0])?;
+        let tiles = t.rows().div_ceil(128) * self.n.div_ceil(128);
+        let cap = self.c.bufs.gsplit.bytes / 4 / (self.n * t.rows()).max(1);
+        let mut ks = 1usize;
+        while tiles * ks < 128 && ks * 2 <= cap && t.k() % (16 * ks * 2) == 0 && t.k() / (ks * 2) >= 128 {
+            ks *= 2;
+        }
+        let p = self.g().pipe("gemm2", &[t.fmt, 0, 16, 8, 16, ks as u32])?;
         let push = Push::new()
             .p(t.addr)
             .p(x)
-            .p(y)
+            .p(if ks > 1 { self.c.bufs.gsplit.addr } else { y })
             .p(self.tick)
             .p(self.c.bufs.plist.addr)
             .p(self.c.bufs.pitems.addr)
@@ -514,20 +538,39 @@ impl K<'_> {
             .u(0)
             .u(t.k() as u32)
             .u(t.rows() as u32)
-            .u(0)
+            .u((self.n * t.rows()) as u32)
             .u(1)
             .u(0);
         rec.tag = Some(label);
-        rec.dispatch(self.g(), &p, &push, (t.rows().div_ceil(64) as u32, self.n.div_ceil(64) as u32, 1));
+        rec.dispatch(self.g(), &p, &push, (t.rows().div_ceil(128) as u32, self.n.div_ceil(128) as u32, ks as u32));
+        if ks > 1 {
+            // explicit barriers: inside a group of independent dispatches the partial sums must still land before
+            // ksum, and gsplit is reused by the next split GEMM
+            rec.barrier(self.g());
+            let pk = self.g().pipe("ksum", &[])?;
+            let total = self.n * t.rows();
+            let push = Push::new().p(self.c.bufs.gsplit.addr).p(y).u(total as u32).u(ks as u32);
+            rec.dispatch(self.g(), &pk, &push, (total.div_ceil(256) as u32, 1, 1));
+            rec.barrier(self.g());
+        }
         rec.tag = None;
         Ok(())
     }
-
-    /// Group the routed pairs by expert (prefill MoE).
     pub fn moe_route(&self, rec: &mut Rec, row_tiles: u32) -> Result<()> {
         let b = &self.c.bufs;
         let p = self.g().pipe("moe_route", &[])?;
-        let push = Push::new().p(b.ids.addr).p(b.plist.addr).p(b.pitems.addr).p(self.tick).u(self.hp.top_k as u32).u(self.hp.n_exp as u32).u(row_tiles);
+        let push = Push::new()
+            .p(b.ids.addr)
+            .p(b.plist.addr)
+            .p(b.pitems.addr)
+            .p(self.tick)
+            .p(b.pitems2.addr)
+            .u(self.hp.top_k as u32)
+            .u(self.hp.n_exp as u32)
+            .u(row_tiles)
+            .u(MOE_TN_GU)
+            .u(MOE_TN_DN)
+            .u(D.div_ceil(8 * MOE_DN.0 as usize) as u32);
         rec.dispatch(self.g(), &p, &push, (1, 1, 1));
         Ok(())
     }
@@ -535,14 +578,16 @@ impl K<'_> {
     /// Prefill grouped GEMM over the routed pairs (after moe_route): x row = pair / xdiv, y row = pair.
     pub fn gemm_moe(&self, rec: &mut Rec, t: &Tensor, scale: Option<&Tensor>, x: u64, xdiv: u32, y: u64) -> Result<()> {
         let b = &self.c.bufs;
-        let p = self.g().pipe("gemm", &[t.fmt, 1])?;
+        // item tiles of 8 tx weight rows x tn tokens (moe_route's row tiles must match)
+        let (tn, items, (tx, tk)) = if xdiv == 1 { (MOE_TN_DN, &b.pitems2, MOE_DN) } else { (MOE_TN_GU, &b.pitems, MOE_GU) };
+        let p = self.g().pipe("gemm2", &[t.fmt, 1, tx, tn * tx / 256, tk])?;
         let push = Push::new()
             .p(t.addr)
             .p(x)
             .p(y)
             .p(self.tick)
             .p(b.plist.addr)
-            .p(b.pitems.addr)
+            .p(items.addr)
             .p(scale.map_or(b.ones.addr, |s| s.addr))
             .p(b.tabs.addr)
             .u(t.row_bytes as u32)
@@ -555,7 +600,7 @@ impl K<'_> {
             .u(xdiv)
             .u(0);
         rec.tag = Some(if xdiv == 1 { "gemm_down" } else { "gemm_gate_up" });
-        rec.dispatch_indirect(self.g(), &p, &push, &b.pitems.sub(4, 12));
+        rec.dispatch_indirect(self.g(), &p, &push, &items.sub(4, 12));
         rec.tag = None;
         Ok(())
     }
@@ -638,6 +683,18 @@ impl K<'_> {
         push = push.u(states.len() as u32).u(nq as u32).u(D as u32).u(ostride as u32).f(eps);
         rec.dispatch(self.g(), &pb, &push, (self.n as u32, slices, 1));
         Ok(())
+    }
+}
+
+/// Wait for both cards before the buffers and the imported host memory go away: an error can return while work is
+/// still in flight (seen as GPU VM faults on reads of freed exchange memory when a run failed a batch check).
+impl Drop for Engine {
+    fn drop(&mut self) {
+        for c in &self.cards {
+            unsafe {
+                let _ = c.g.device.device_wait_idle();
+            }
+        }
     }
 }
 
@@ -866,7 +923,7 @@ impl Engine {
         rec.dispatch(g, &p, &push, (k.n as u32, 64, 1));
         let p = g.pipe("reltab", &[])?;
         let push = Push::new().p(b.r.addr).p(b.sink.addr).p(lw.get("attn_rel_bias.weight").addr).p(b.tab.addr).p(k.tick).u(hp.extent as u32).u(self.emu as u32);
-        rec.dispatch(g, &p, &push, (k.n as u32, 24, 1));
+        rec.dispatch(g, &p, &push, (k.n as u32, (hp.extent as u32 + 1).div_ceil(256), 1));
         let p = g.pipe("kvq", &c.kvf.spec())?;
         let push = Push::new().p(b.k.addr).p(b.v.addr).p(b.bkv.addr).p(k.tick).u(NMAX as u32);
         rec.dispatch(g, &p, &push, (k.n as u32, 1, 1));
@@ -941,7 +998,7 @@ impl Engine {
         rec.dispatch(g, &p, &push, (k.n as u32, 1, 1));
         let prefill = k.n >= gemm_min() && !self.emu;
         if prefill {
-            k.moe_route(rec, (D.div_ceil(64)) as u32)?;
+            k.moe_route(rec, (D.div_ceil(8 * MOE_GU.0 as usize)) as u32)?;
             k.gemm_moe(rec, lw.get("ffn_gate_up_exps.weight"), lw.opt("ffn_gate_up_exps.scale"), b.xn.addr, hp.top_k as u32, b.gu.addr)?;
         } else {
             k.mmv_moe(rec, lw.get("ffn_gate_up_exps.weight"), lw.opt("ffn_gate_up_exps.scale"), b.xn.addr, hp.top_k as u32, b.gu.addr)?;
