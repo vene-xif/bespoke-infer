@@ -3,8 +3,8 @@
 > Input artifact (DESIGN §5.4a). The requirements this module starts from. Change only deliberately, and bump the
 > version on every change. Every section is required. Write "none" rather than deleting a section.
 
-**Version:** 1 · **Status:** adopted · **Owner review:** 2026-11-23, design agreed in session (placement, elastic pool,
-idle KV to RAM, pipelined microbatches, 8 sequences, 262k goal, DSpark as stretch)
+**Version:** 2 · **Status:** adopted · **Owner review:** v1 2026-11-23, design agreed in session (placement, elastic pool,
+idle KV to RAM, pipelined microbatches, 8 sequences, 262k goal, DSpark as stretch); v2 pending
 
 ## Purpose
 
@@ -82,11 +82,10 @@ over B's x4 link, a cap far above what the cards can compute.
   one allocation). The producer writes over its own link and makes the writes host-visible before signalling; the
   consumer reads over its own link, either zero-copy in the first kernel or through a transfer-queue copy (M0 decides,
   per payload size). No CPU copy.
-- **Signalling:** three candidates measured at M0, lowest safe latency wins: (a) JunkInfer J10's relay thread, where
-  segment command buffers are pre-submitted and wait on host-set `VkEvent`s and the relay sets the consumer's event
-  when the producer's is seen; (b) one timeline semaphore exported from one device and imported into the other
-  (`VK_KHR_external_semaphore_fd`), if RADV allows it across two devices in one process; (c) a host submit per segment.
-  Target: under 30 µs per crossing.
+- **Signalling (v2, implemented):** (c) a host submit per segment: the scheduler spins on the producing segment's
+  fence and submits the consumer's replayed command buffer. With two microbatches each card always has the other
+  microbatch's segment to run, so the hand-off latency is hidden under load. (a) relay-thread events and (b) a shared
+  timeline semaphore remain options if single-stream decode ever becomes hand-off bound (it is GPU-bound now).
 - **Teardown safety (mandatory, J10):** a hung gfx8 ring freezes the box. Never free or destroy anything a submitted
   command buffer may still wait on. On shutdown or error, release every pending wait first, then wait idle on both
   devices with a timeout. A watchdog aborts the process cleanly if a segment overruns.
@@ -110,8 +109,10 @@ both keep a short tail (3 + max window) so rollback is a pointer move.
 - One pool per card, carved into **pages of P tokens** (initial P = 256: 2.23 MB per card per page) holding K and V
   for all four full-attention slots on that card. Both cards' pools have the same page count and the same page ids:
   one allocator, one page table per sequence, uploaded to both cards.
-- Layout inside a page, per slot: K as `[kv head][token][4 q8_0 blocks]`, V as `[token][kv head][4 q8_0 blocks]`
-  (head-major K reads stream per head during decode; final layout set by the attention kernel's measurements at M0/M3).
+- Layout inside a page, per slot (v2): a K plane then a V plane, each `[kv head][token][data]` followed by
+  `[kv head][token][4 f16 scales]`. Formats per K / V: q8_0 (128 B data per head row) or 6-bit symmetric per 32 dims
+  (96 B: aligned low-nibble plane + 2-bit plane), selected per bundle (`--kv k8v8 | k8v6 | k6v6`). 6-bit formats
+  Hadamard-rotate every q / k / v head (Q.K unchanged) and the merge kernel rotates the output back (LOG L-012).
 - Page tables: up to 1,024 u32 entries per sequence (262,144 / 256); the attention kernels read through them.
   Sage measured block-table walks at 99.8-100 % of sequential bandwidth on RDNA2; gfx803 is re-measured at M0 before
   P is fixed.
@@ -128,16 +129,16 @@ both keep a short tail (3 + max window) so rollback is a pointer move.
   | Sliding-window rings + conv, 8 sequences | ~372 |
   | **Pool** | **~2,020, ~900 pages, ~230k tokens at q8_0** |
 
-  Rings are allocated per *resident* sequence, not per configured slot: with 4 resident sequences the pool grows to
-  ~250k. The 262k goal needs the 6-bit KV format (KVarN-6 class, M5): about 310k tokens with 8 rings resident.
+  **Measured (v2):** scratch is 433-438 MiB and rings are allocated per configured slot. 8 slots: q8_0 692 pages
+  (177k tokens), rotated k6v6 956 pages (245k). 4 slots at k6v6: > 1,024 pages (262k for one sequence).
 
 ### D5. Prefix sharing
 
 - A radix tree over token pages; full pages are shared read-only with refcounts; a divergence inside a page copies
   that page (copy on write) for the new branch.
-- Rings and conv history cannot be shared by reference. At *checkpoints* (end of each request's prompt, end of a
-  common system prompt) the engine snapshots both into host RAM: 44.6 MB + 1.9 MB per card, so ~93 MB per checkpoint;
-  restoring costs ~7 ms on A and ~30 ms on B (x4).
+- Rings and conv history cannot be shared by reference. At *checkpoints* (end of each request's prompt, and the
+  request's turn starts, which the prefill chunks are cut at) the engine snapshots both into host RAM (~48 MB per card
+  at q8, ~37 MB at k6v6).
 - Forking a new sequence from a cached prefix: share pages up to the deepest checkpoint that is a prefix of the new
   prompt, restore that checkpoint's ring and conv state, prefill the rest. Same semantics as the SDK's existing
   multi-conversation prompt cache, now with shared pages instead of copies.
@@ -174,6 +175,13 @@ both keep a short tail (3 + max window) so rollback is a pointer move.
 - Sampling: S7 returns top-32 candidates per row (the SDK's `verify_cands` path); full logits only when asked (oracle).
 
 ### D8. Kernels
+
+**v2 (implemented):** decode mat-vecs choose per shape between `mmv` (one wave per row), `mmv3` (whole-row LDS
+staging, R rows per workgroup) and `mmv4` (batch 1, x reused across rows), timed on the card at first use and
+persisted per card (`tune.rs`). Prefill uses `gemm` (64x64 tiles, weights decoded once per tile into LDS) from 16 rows
+on, experts grouped by `moe_route`. Attention: `attn2` (16-lane key groups, all loads issued first) + `attn_merge`.
+Segments are recorded once per (segment, slot, row bucket, output bucket) and replayed.
+
 
 House style for gfx803: fp32 math, codebooks and grids in LDS, wave64, no repacking of GGUF blocks. Templates with
 tuned parameters; the autotuner sets them per exact shape and bucket (bespoke-infer rule).
@@ -219,6 +227,10 @@ The tap numbering (logical slot vs physical layer) is confirmed against the refe
 | M5 | Autotuned kernels, 6-bit KV, 262k | G2 at depth, targets |
 | M6 | DSpark (stretch) | KL unchanged, speed |
 
+**Status (v2, 2026-11-23):** M1-M4 done (G1 kernel self-tests, G2 within the reference's noise, G3 multi-check and G4
+state-check bit-identical, server end to end), M5 partly (6-bit KV, 262k with 4 slots; kernels first-pass tuned),
+M6 open. Measured numbers: LOG L-007 .. L-012.
+
 ## Interface
 
 | Name | Direction | Dtype | Shape | Layout | Owner / lifetime |
@@ -242,8 +254,9 @@ Runs on each card's compute queue, transfer queue for park / restore and exchang
 - **Tolerances:**
   - G1 tensor level: per-slot intermediates (llama.cpp's eval callback dumps) vs the core on short inputs; max relative
     error recorded per tensor; used for bring-up, not as the final gate.
-  - G2 logits: mean KL ≤ 1e-3 and p99 ≤ 1e-2 against the reference, top-1 ≥ 99 %, zero non-finite. Provisional:
-    reset from the first measured floor and logged.
+  - G2 logits (v2, calibrated in LOG L-007): mean KL ≤ 2x the reference's own self-noise on the same case (llama.cpp
+    with ubatch 16 vs 512: 0.0047 on `short`), top-1 ≥ 96 %, NLL within 0.02 of the reference, zero non-finite.
+    The reference quantizes every mat-vec input (q8_K / q8_0) and rounds attention Q / bias; a tighter gate is noise.
   - G3 batch invariance: decode logits bit-identical across batch composition, microbatch split and pipeline schedule;
     prefill chunking vs one chunk: KL ≤ 1e-5.
   - G4 state moves: park / restore and fork from a shared prefix give logits bit-identical to an unmoved sequence with
@@ -258,7 +271,10 @@ Runs on each card's compute queue, transfer queue for park / restore and exchang
 
 ## Performance
 
-- **Targets (provisional, from the roofline; reset after M1):**
+- **Measured (v2):** decode 65 ms/token at depth 0 (15.3 tok/s), 80 ms at 32k, ~95 ms at 131k; 4 sequences 29.8 tok/s
+  and 8 sequences 34 tok/s aggregate; prefill ~95 tok/s single chunk stream (512-row chunks), both cards pipelined in
+  serving. Decode is GPU-bound: ~55 ms of kernels + ~13 µs idle per dispatch barrier (~1,400 dispatches per token).
+- **Targets (v1, from the roofline):**
 
   | Case | Roofline | Target |
   |---|---|---|
@@ -297,3 +313,4 @@ Runs on each card's compute queue, transfer queue for park / restore and exchang
 | Version | Date | Change | Why |
 |---|---|---|---|
 | 1 | 2026-11-23 | initial | design agreed with the owner |
+| 2 | 2026-11-23 | signalling by host-driven fence hand-offs; KV formats q8 / 6-bit + rotation; kernels as built (autotuned mat-vecs, gemm, attn2, replay); G2 gate calibrated to the reference's noise; measured pool and speed | implementation and measurements (LOG L-007 .. L-012) |
