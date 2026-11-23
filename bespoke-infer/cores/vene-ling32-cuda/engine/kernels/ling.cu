@@ -968,3 +968,16 @@ extern "C" __global__ void ling_conv_tail(const float* __restrict__ x, int T, in
 #pragma unroll
     for (int j = 0; j < 3; ++j) state[(size_t) j * C + c] = s[j];
 }
+
+// gu [rows][2 ff] -> h f16 [rows][ff] (Ling's clamp) for the rows of the work items (blockIdx.y = item)
+extern "C" __global__ void ling_swiglu_items(const GgWork* __restrict__ items, const float* __restrict__ gu, int ff, float lim,
+                                             half* __restrict__ h)
+{
+    const GgWork it = items[blockIdx.y];
+    const long n = (long) it.rows * ff;
+    for (long i = (long) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (long) gridDim.x * blockDim.x)
+    {
+        const long r = it.row0 + i / ff, c = i % ff;
+        h[r * ff + c] = __float2half_rn(ling_swiglu_v(gu[r * 2 * ff + c], gu[r * 2 * ff + ff + c], lim));
+    }
+}

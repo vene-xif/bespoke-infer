@@ -276,14 +276,16 @@ struct Pf {
     work: u64,
     work_dn: u64,
     max_items: usize,
-    /// the expert staging ring: two halves of `stage_n` blobs (max blob each), filled by DMA on the copy stream
+    /// the expert staging ring: `ring` group slots of `group` blobs (max blob each), filled by DMA on the copy stream in
+    /// a fixed order (every non-resident expert of every MoE layer), up to the whole ring ahead of the compute stream
     stage: u64,
-    stage_n: usize,
+    group: usize,
+    ring: usize,
     stage_blob: usize,
     copy: cudarc::driver::sys::CUstream,
-    /// per half: copied (copy stream → compute), free (compute → copy stream)
-    ev_copied: [cudarc::driver::sys::CUevent; 2],
-    ev_free: [cudarc::driver::sys::CUevent; 2],
+    /// per ring slot: copied (copy stream → compute), freed (compute → copy stream)
+    ev_copied: Vec<cudarc::driver::sys::CUevent>,
+    ev_freed: Vec<cudarc::driver::sys::CUevent>,
     /// MLA prompt attention: key blocks of `kb` keys decompressed from the latent cache
     kb: usize,
     lat16: u64,
@@ -646,7 +648,8 @@ impl Model {
         // the prompt path's buffers come before the resident experts (they take what is left)
         let pf = if std::env::var("LING_PF").as_deref() != Ok("0") {
             let c: usize = std::env::var("LING_PF_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(2048);
-            let stage_n: usize = std::env::var("LING_PF_STAGE").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
+            let group: usize = std::env::var("LING_PF_GROUP").ok().and_then(|v| v.parse().ok()).unwrap_or(32);
+            let ring: usize = std::env::var("LING_PF_RING").ok().and_then(|v| v.parse().ok()).unwrap_or(12);
             let kb: usize = std::env::var("LING_PF_KB").ok().and_then(|v| v.parse().ok()).unwrap_or(4096);
             let maxblob = layers.iter().filter_map(|l| if let Ffn::Moe(m) = &l.ffn { Some(m.blob) } else { None }).max().unwrap_or(0);
             let nq = c * g.n_used;
@@ -687,12 +690,13 @@ impl Model {
                 work: dev.alloc(max_items * 16)?,
                 work_dn: dev.alloc(max_items * 16)?,
                 max_items,
-                stage: dev.alloc(2 * stage_n * maxblob)?,
-                stage_n,
+                stage: dev.alloc(ring * group * maxblob)?,
+                group,
+                ring,
                 stage_blob: maxblob,
                 copy: dev.new_stream()?,
-                ev_copied: [dev.new_event()?, dev.new_event()?],
-                ev_free: [dev.new_event()?, dev.new_event()?],
+                ev_copied: (0..ring).map(|_| dev.new_event()).collect::<Result<_>>()?,
+                ev_freed: (0..ring).map(|_| dev.new_event()).collect::<Result<_>>()?,
                 kb,
                 lat16: dev.alloc(kb * 512 * 2)?,
                 rope16: dev.alloc(kb * 64 * 2)?,
@@ -993,6 +997,16 @@ impl Model {
     }
 }
 
+/// The prompt path's copy pump: the chunk's groups of non-resident experts (layer, experts) in copy order; group k uses
+/// ring slot k % ring. Copies are enqueued `ring` groups ahead of the compute that frees them (a stream may only wait on
+/// an event record that was already enqueued).
+struct Pump {
+    groups: Vec<(usize, Vec<usize>)>,
+    /// next group to enqueue a copy for / next group the compute consumes
+    next_copy: usize,
+    next_use: usize,
+}
+
 /// Rows of an f16 GEMM work list: items of up to 128 rows over one weight matrix.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -1040,6 +1054,28 @@ impl Model {
         }
         if let Some(ad) = &self.adapt {
             self.dev.launch("hy_tick", (1, 1, 1), 1, 0, &[A::P(ad.win)])?;
+        }
+        // the copy pump: every non-resident expert of every MoE layer, in (layer, expert) order, groups of pf.group
+        let mut pump = {
+            let pf = self.pf.as_ref().unwrap();
+            let mut groups = vec![];
+            for (il, l) in self.layers.iter().enumerate() {
+                if let Ffn::Moe(m) = &l.ffn {
+                    let slot: Vec<i32> = self.dev.dtoh(m.slot, g.n_exp)?;
+                    let nonres: Vec<usize> = (0..g.n_exp).filter(|&e| slot[e] < 0).collect();
+                    for ch in nonres.chunks(pf.group) {
+                        groups.push((il, ch.to_vec()));
+                    }
+                }
+            }
+            Pump { groups, next_copy: 0, next_use: 0 }
+        };
+        // the ring is free (all earlier work is ordered before this point on the compute stream)
+        for k in 0..self.pf.as_ref().unwrap().ring {
+            self.dev.record(self.pf.as_ref().unwrap().ev_freed[k], None)?;
+        }
+        while pump.next_copy < pump.groups.len() && pump.next_copy < self.pf.as_ref().unwrap().ring {
+            self.pump_copy(&mut pump)?;
         }
         for il in 0..self.layers.len() {
             let l = &self.layers[il];
@@ -1116,7 +1152,7 @@ impl Model {
                     self.to_f16(pf.fg, c * ff, xh)?;
                     self.gemm(wd, xh, c, pfy)?;
                 }
-                Ffn::Moe(m) => self.prefill_moe(m, c, l.exp_lim, l.sh_lim)?,
+                Ffn::Moe(m) => self.prefill_moe(m, il, c, l.exp_lim, l.sh_lim, &mut pump)?,
             }
             self.add(pfx, pfy, c * h)?;
         }
@@ -1138,7 +1174,24 @@ impl Model {
     /// The MoE layer over a prompt chunk: routing, picks sorted by expert, per-expert GEMMs (gate + up as one 2 ff-row
     /// matrix, then down) reading each expert from its VRAM slot or in place from the host store, the weighted combine,
     /// and the shared expert. Output in pf.y.
-    fn prefill_moe(&self, m: &Moe, c: usize, exp_lim: f32, sh_lim: f32) -> Result<()> {
+    /// Enqueue the next pump group's copies (after the compute that last used its ring slot).
+    fn pump_copy(&self, pump: &mut Pump) -> Result<()> {
+        let pf = self.pf.as_ref().unwrap();
+        let k = pump.next_copy;
+        let rs = k % pf.ring;
+        let (il, ref es) = pump.groups[k];
+        let Ffn::Moe(m) = &self.layers[il].ffn else { unreachable!() };
+        self.dev.wait_event(Some(pf.copy), pf.ev_freed[rs])?;
+        for (j, &e) in es.iter().enumerate() {
+            let src = unsafe { self.store_ptr.add(m.store_off + e * m.blob) };
+            self.dev.htod_pinned_on(pf.copy, pf.stage + ((rs * pf.group + j) * pf.stage_blob) as u64, src, m.blob)?;
+        }
+        self.dev.record(pf.ev_copied[rs], Some(pf.copy))?;
+        pump.next_copy += 1;
+        Ok(())
+    }
+
+    fn prefill_moe(&self, m: &Moe, il: usize, c: usize, exp_lim: f32, sh_lim: f32, pump: &mut Pump) -> Result<()> {
         let g = &self.g;
         let pf = self.pf.as_ref().unwrap();
         let (h, eff, nr) = (g.hidden, g.expert_ff, g.n_used);
@@ -1153,83 +1206,73 @@ impl Model {
         self.dev.launch("ling_pick_count", ((nq as u32).div_ceil(256), 1, 1), 256, 0, &[A::P(pf.rid), A::I(nq as i32), A::P(pf.cnt)])?;
         let cnt: Vec<i32> = self.dev.dtoh(pf.cnt, g.n_exp)?;
         let slot_of: Vec<i32> = self.dev.dtoh(m.slot, g.n_exp)?;
-        // plan: experts in index order, batched so that each batch holds at most stage_n non-resident experts; a batch's
-        // non-resident experts are copied (DMA, copy stream) into one half of the staging ring while the previous batch
-        // computes from the other half
+        // items: the resident experts first (one batch), then each of this layer's pump groups (one batch each)
         let mut off = vec![0i32; g.n_exp];
         let mut acc = 0;
-        let (mut gu_items, mut dn_items) = (vec![], vec![]);
-        // batch: (first item, items, first row, rows, copies (expert, half slot))
-        let mut batches: Vec<(usize, usize, i32, i32, Vec<(usize, usize)>)> = vec![];
-        let mut cur: Option<(usize, usize, i32, i32, Vec<(usize, usize)>)> = None;
-        let half_of = |b: usize| b % 2;
         for e in 0..g.n_exp {
             off[e] = acc;
-            if cnt[e] == 0 {
-                continue;
-            }
-            let resident = slot_of[e] >= 0;
-            if let Some(cb) = &cur {
-                if !resident && cb.4.len() == pf.stage_n {
-                    batches.push(cur.take().unwrap());
-                }
-            }
-            let cb = cur.get_or_insert_with(|| (gu_items.len(), 0, acc, 0, vec![]));
-            let bi = batches.len();
-            let base = if resident {
-                m.vram + (slot_of[e] as usize * m.blob) as u64
-            } else {
-                let j = cb.4.len();
-                cb.4.push((e, j));
-                pf.stage + ((half_of(bi) * pf.stage_n + j) * pf.stage_blob) as u64
-            };
+            acc += cnt[e];
+        }
+        let (mut gu_items, mut dn_items) = (vec![], vec![]);
+        let push = |e: usize, base: u64, gu_items: &mut Vec<GgWork>, dn_items: &mut Vec<GgWork>| {
             let mut r = 0;
             while r < cnt[e] {
                 let rows = (cnt[e] - r).min(128);
-                gu_items.push(GgWork { w: base, row0: acc + r, rows });
-                dn_items.push(GgWork { w: base + m.down_off as u64, row0: acc + r, rows });
-                cb.1 += 1;
+                gu_items.push(GgWork { w: base, row0: off[e] + r, rows });
+                dn_items.push(GgWork { w: base + m.down_off as u64, row0: off[e] + r, rows });
                 r += rows;
             }
-            cb.3 += cnt[e];
-            acc += cnt[e];
+        };
+        let mut batches: Vec<(usize, usize, Option<usize>)> = vec![]; // (first item, items, pump group)
+        let i0 = gu_items.len();
+        for e in 0..g.n_exp {
+            if slot_of[e] >= 0 && cnt[e] > 0 {
+                push(e, m.vram + (slot_of[e] as usize * m.blob) as u64, &mut gu_items, &mut dn_items);
+            }
         }
-        if let Some(cb) = cur.take() {
-            batches.push(cb);
+        batches.push((i0, gu_items.len() - i0, None));
+        let mut k = pump.next_use;
+        while k < pump.groups.len() && pump.groups[k].0 == il {
+            let i0 = gu_items.len();
+            let rs = k % pf.ring;
+            for (j, &e) in pump.groups[k].1.iter().enumerate() {
+                ensure!(slot_of[e] < 0, "layer {il}: expert {e} became resident during the prompt");
+                if cnt[e] > 0 {
+                    push(e, pf.stage + ((rs * pf.group + j) * pf.stage_blob) as u64, &mut gu_items, &mut dn_items);
+                }
+            }
+            batches.push((i0, gu_items.len() - i0, Some(k)));
+            k += 1;
         }
-        ensure!(gu_items.len() <= pf.max_items);
+        ensure!(gu_items.len() <= pf.max_items, "{} work items", gu_items.len());
         self.dev.htod(pf.off, &off)?;
         self.dev.memset(pf.cur, 0, g.n_exp * 4)?;
         self.dev.launch("ling_pick_scatter", ((nq as u32).div_ceil(256), 1, 1), 256, 0,
                         &[A::P(pf.rid), A::I(nq as i32), A::I(nr as i32), A::P(pf.off), A::P(pf.cur), A::P(pf.slot), A::P(pf.tok)])?;
         self.dev.htod(pf.work, as_bytes(&gu_items))?;
         self.dev.htod(pf.work_dn, as_bytes(&dn_items))?;
-        // the ring is free when this layer starts (the previous layer's batches finished on the compute stream)
-        for hf in 0..2 {
-            self.dev.record(pf.ev_free[hf], None)?;
-        }
-        for (bi, (i0, ni, r0, nrw, copies)) in batches.iter().enumerate() {
-            let hf = half_of(bi);
-            if !copies.is_empty() {
-                self.dev.wait_event(Some(pf.copy), pf.ev_free[hf])?;
-                for &(e, j) in copies {
-                    let src = unsafe { self.store_ptr.add(m.store_off + e * m.blob) };
-                    self.dev.htod_pinned_on(pf.copy, pf.stage + ((hf * pf.stage_n + j) * pf.stage_blob) as u64, src, m.blob)?;
-                }
-                self.dev.record(pf.ev_copied[hf], Some(pf.copy))?;
-                self.dev.wait_event(None, pf.ev_copied[hf])?;
+        for (i0, ni, grp) in batches {
+            if let Some(kk) = grp {
+                self.dev.wait_event(None, pf.ev_copied[kk % pf.ring])?;
             }
-            self.dev.launch(&format!("lg_gemm_{}", suffix(m.tg)?), ((2 * eff).div_ceil(128) as u32, *ni as u32, 1), 256, 0,
-                            &[A::P(pf.work + (i0 * 16) as u64), A::P(pf.xh), A::P(pf.gu), A::I((2 * eff) as i32), A::I(h as i32),
-                              A::L(m.g_row as i64), A::P(pf.tok)])?;
-            let (r0, nrw) = (*r0 as usize, *nrw as usize);
-            self.dev.launch("ling_swiglu_gu_h", ((nrw * eff).div_ceil(256) as u32, 1, 1), 256, 0,
-                            &[A::P(pf.gu + (r0 * 2 * eff * 4) as u64), A::I(eff as i32), A::L((nrw * eff) as i64), A::F(exp_lim),
-                              A::P(pf.hh + (r0 * eff * 2) as u64)])?;
-            self.dev.launch(&format!("lg_gemm_{}", suffix(m.td)?), (h.div_ceil(128) as u32, *ni as u32, 1), 256, 0,
-                            &[A::P(pf.work_dn + (i0 * 16) as u64), A::P(pf.hh), A::P(pf.yd), A::I(h as i32), A::I(eff as i32),
-                              A::L(m.d_row as i64), A::P(0)])?;
-            self.dev.record(pf.ev_free[hf], None)?;
+            if ni > 0 {
+                self.dev.launch(&format!("lg_gemm_{}", suffix(m.tg)?), ((2 * eff).div_ceil(128) as u32, ni as u32, 1), 256, 0,
+                                &[A::P(pf.work + (i0 * 16) as u64), A::P(pf.xh), A::P(pf.gu), A::I((2 * eff) as i32), A::I(h as i32),
+                                  A::L(m.g_row as i64), A::P(pf.tok)])?;
+                self.dev.launch("ling_swiglu_items", (96, ni as u32, 1), 256, 0,
+                                &[A::P(pf.work + (i0 * 16) as u64), A::P(pf.gu), A::I(eff as i32), A::F(exp_lim), A::P(pf.hh)])?;
+                self.dev.launch(&format!("lg_gemm_{}", suffix(m.td)?), (h.div_ceil(128) as u32, ni as u32, 1), 256, 0,
+                                &[A::P(pf.work_dn + (i0 * 16) as u64), A::P(pf.hh), A::P(pf.yd), A::I(h as i32), A::I(eff as i32),
+                                  A::L(m.d_row as i64), A::P(0)])?;
+            }
+            if let Some(kk) = grp {
+                self.dev.record(pf.ev_freed[kk % pf.ring], None)?;
+                pump.next_use = kk + 1;
+                // the slot is free once this group's downs ran: enqueue the copy that reuses it
+                if pump.next_copy < pump.groups.len() {
+                    self.pump_copy(pump)?;
+                }
+            }
         }
         self.dev.launch("ling_combine", (h.div_ceil(256) as u32, c as u32, 1), 256, 0,
                         &[A::P(pf.yd), A::P(pf.slot), A::P(pf.rw), A::I(nr as i32), A::I(h as i32), A::P(pf.y), A::I(0)])?;
