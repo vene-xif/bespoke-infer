@@ -134,6 +134,7 @@ pub struct Card {
     pub visits: Vec<Visit>,
     pub nres: usize,
     pub recs: Vec<std::cell::RefCell<Rec>>,
+    pub tune: std::cell::RefCell<crate::tune::Tune>,
     pub fences: Vec<vk::Fence>,
 }
 
@@ -307,7 +308,8 @@ impl Card {
             recs.push(std::cell::RefCell::new(r));
             fences.push(g.fence()?);
         }
-        Ok(Card { g, w, scratch, bar, rb, bufs, mb, pool, npages, rings, conv, pt, visits, nres, recs, fences })
+        let tune = std::cell::RefCell::new(crate::tune::Tune::load(&g.pci));
+        Ok(Card { g, w, scratch, bar, rb, bufs, mb, pool, npages, rings, conv, pt, visits, nres, recs, fences, tune })
     }
 }
 
@@ -323,6 +325,19 @@ pub struct K<'a> {
 impl K<'_> {
     fn g(&self) -> &Gpu {
         &self.c.g
+    }
+
+    /// Tuned kernel for a mat-vec shape (times candidates on first use; persisted per card).
+    fn choice(&self, t: &Tensor, moe: bool, nb: u32) -> Result<crate::tune::Choice> {
+        let key = crate::tune::key(t, moe, nb);
+        if let Some(&c) = self.c.tune.borrow().map.get(&key) {
+            return Ok(c);
+        }
+        let c = crate::tune::tune_one(&self.c.g, t, moe, nb, self.c.bufs.tabs.addr, self.c.bufs.ones.addr)?;
+        let mut tu = self.c.tune.borrow_mut();
+        tu.map.insert(key, c);
+        tu.dirty = true;
+        Ok(c)
     }
 
     /// llama.cpp CPU vec_dot input rounding per weight format (oracle calibration, AUX_EMU=1)
@@ -350,10 +365,11 @@ impl K<'_> {
         let mut b0 = 0;
         while b0 < self.n {
             let nb = (self.n - b0).min(16).next_power_of_two() as u32;
-            let sp = gpu::mmv3_spec(t.row_bytes, kdim, nb as usize);
-            let wgs = if v2 { m.div_ceil(sp[0] as usize) } else { m };
+            let ch = if v2 { self.choice(t, false, nb)? } else { 0 };
+            let rw = ((t.row_bytes + 7) / 4) as u32;
+            let wgs = if ch > 0 { m.div_ceil(ch as usize) } else { m };
             let groups = ((wgs.min(32768)) as u32, wgs.div_ceil(32768) as u32, 1);
-            let p = if v2 { self.g().pipe("mmv3", &[t.fmt, nb, 0, sp[0], sp[1], tlds(), sp[2]])? } else { self.g().pipe("mmv", &[t.fmt, nb, 0, self.emu_mode(t.fmt)])? };
+            let p = if ch > 0 { self.g().pipe("mmv3", &[t.fmt, nb, 0, ch, rw, tlds(), 0, 0])? } else { self.g().pipe("mmv", &[t.fmt, nb, 0, self.emu_mode(t.fmt)])? };
             let push = Push::new()
                 .p(t.addr)
                 .p(x)
@@ -386,10 +402,10 @@ impl K<'_> {
         let m = t.rows();
         let kdim = t.k();
         let pairs = (self.n * self.hp.top_k) as u32;
-        let v2 = !self.emu;
-        let sp = gpu::mmv3_spec(t.row_bytes, kdim, 1);
-        let p = if v2 { self.g().pipe("mmv3", &[t.fmt, 1, 1, sp[0], sp[1], tlds(), sp[2]])? } else { self.g().pipe("mmv", &[t.fmt, 1, 1, self.emu_mode(t.fmt)])? };
-        let wgs = if v2 { m.div_ceil(sp[0] as usize) } else { m };
+        let ch = if !self.emu { self.choice(t, true, 1)? } else { 0 };
+        let rw = ((t.row_bytes + 7) / 4) as u32;
+        let p = if ch > 0 { self.g().pipe("mmv3", &[t.fmt, 1, 1, ch, rw, tlds(), 0, 0])? } else { self.g().pipe("mmv", &[t.fmt, 1, 1, self.emu_mode(t.fmt)])? };
+        let wgs = if ch > 0 { m.div_ceil(ch as usize) } else { m };
         let push = Push::new()
             .p(t.addr)
             .p(x)
@@ -908,10 +924,10 @@ impl Engine {
                     let mut b0 = 0;
                     while b0 < nout {
                         let nb = (nout - b0).min(16).next_power_of_two() as u32;
-                        let v2 = !self.emu;
-                        let sp = gpu::mmv3_spec(head.row_bytes, head.k(), nb as usize);
-                        let p = if v2 { g.pipe("mmv3", &[head.fmt, nb, 0, sp[0], sp[1], tlds(), sp[2]])? } else { g.pipe("mmv", &[head.fmt, nb, 0, kh.emu_mode(head.fmt)])? };
-                        let wgs = if v2 { m_rows.div_ceil(sp[0] as usize) } else { m_rows };
+                        let ch = if !self.emu { kh.choice(head, false, nb)? } else { 0 };
+                        let rw = ((head.row_bytes + 7) / 4) as u32;
+                        let p = if ch > 0 { g.pipe("mmv3", &[head.fmt, nb, 0, ch, rw, tlds(), 0, 0])? } else { g.pipe("mmv", &[head.fmt, nb, 0, kh.emu_mode(head.fmt)])? };
+                        let wgs = if ch > 0 { m_rows.div_ceil(ch as usize) } else { m_rows };
                         let push = Push::new()
                             .p(head.addr)
                             .p(b.hg.addr)
@@ -966,6 +982,9 @@ impl Engine {
                 self.cards[ci].recs[m].borrow().profile(&self.cards[ci].g, &mut p)?;
                 self.profile = p;
             }
+        }
+        for c in &self.cards {
+            c.tune.borrow_mut().save();
         }
         let vocab = self.hp.vocab;
         let used = self.hp.vocab_used;
