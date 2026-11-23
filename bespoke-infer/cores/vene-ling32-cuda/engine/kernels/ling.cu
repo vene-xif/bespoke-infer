@@ -378,3 +378,177 @@ extern "C" __global__ void ling_fill(float* __restrict__ x, int n, float v)
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) x[i] = v;
 }
+
+// ------------------------------------------------------------------------------------------------ int8 activations
+// gguf.cu's gq method (activations int8 per 32 values with an f32 scale, gq_quant; dp4a against unpacked weights) with a
+// unit that also carries Q4_K's per-sub-block min: a 32-weight unit is w = s0 q (first 16) / s1 q (last 16) - m, so
+// unit . x = dx (s0 a + s1 c - m sum(xq)). Q6_K uses gguf.cu's wunit32 (m = 0).
+template <int T> __device__ __forceinline__ void lq_unit(const unsigned char* __restrict__ row, int sb, int* w, float& s0, float& s1, float& m)
+{
+    if constexpr (T == GT_Q4_K)
+    {
+        const unsigned char* b = row + (sb >> 3) * 144;
+        const int j = sb & 7;
+        const unsigned char* sc = b + 4;
+        int ls, lm;
+        if (j < 4)
+        {
+            ls = sc[j] & 63;
+            lm = sc[j + 4] & 63;
+        }
+        else
+        {
+            ls = (sc[j + 4] & 0xF) | ((sc[j - 4] >> 6) << 4);
+            lm = (sc[j + 4] >> 4) | ((sc[j] >> 6) << 4);
+        }
+        s0 = s1 = gh(b) * (float) ls;
+        m = gh(b + 2) * (float) lm;
+        const unsigned char* q = b + 16 + 32 * (j >> 1);
+        const int sh = 4 * (j & 1);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) w[i] = (int) ((ld32(q + 4 * i) >> sh) & 0x0F0F0F0Fu);
+    }
+    else
+    {
+        wunit32<T>(row, sb, w, s0, s1);
+        m = 0.f;
+    }
+}
+__device__ __forceinline__ void lq_dot(const int* w, const int* __restrict__ xr, float s0, float s1, float m, float dx, float& acc)
+{
+    const int4 x0 = *(const int4*) xr, x1 = *(const int4*) (xr + 4);
+    int a = __dp4a(w[0], x0.x, 0); a = __dp4a(w[1], x0.y, a); a = __dp4a(w[2], x0.z, a); a = __dp4a(w[3], x0.w, a);
+    int c = __dp4a(w[4], x1.x, 0); c = __dp4a(w[5], x1.y, c); c = __dp4a(w[6], x1.z, c); c = __dp4a(w[7], x1.w, c);
+    float v = s0 * (float) a + s1 * (float) c;
+    if (m != 0.f)
+    {
+        const int one = 0x01010101;
+        int sx = __dp4a(one, x0.x, 0); sx = __dp4a(one, x0.y, sx); sx = __dp4a(one, x0.z, sx); sx = __dp4a(one, x0.w, sx);
+        sx = __dp4a(one, x1.x, sx); sx = __dp4a(one, x1.y, sx); sx = __dp4a(one, x1.z, sx); sx = __dp4a(one, x1.w, sx);
+        v -= m * (float) sx;
+    }
+    acc += dx * v;
+}
+
+// y[r][n] = W[n] . x[r] for r < t <= 8; L lanes per row (gq_lanes); xq [t][K/4], xd [t][K/32]
+template <int T, int L> __device__ void lq_gemv_body(const unsigned char* __restrict__ W, long row_bytes, int K, int N, const int* __restrict__ xq,
+                                                     const float* __restrict__ xd, float* __restrict__ y, long ys, int t)
+{
+    const int n = blockIdx.x * (256 / L) + threadIdx.x / L, sl = threadIdx.x % L;
+    const bool live = n < N;
+    const unsigned char* row = W + (size_t) (live ? n : 0) * row_bytes;
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    if (live)
+        for (int sb = sl; sb < K / 32; sb += L)
+        {
+            int w[8];
+            float s0, s1, m;
+            lq_unit<T>(row, sb, w, s0, s1, m);
+#pragma unroll
+            for (int r = 0; r < 8; ++r)
+            {
+                if (r >= t) break;
+                lq_dot(w, xq + (size_t) r * (K / 4) + 8 * sb, s0, s1, m, xd[(size_t) r * (K / 32) + sb], acc[r]);
+            }
+        }
+#pragma unroll
+    for (int r = 0; r < 8; ++r)
+    {
+        if (r >= t) break;
+        const float v = group_sum<L>(acc[r]);
+        if (live && sl == 0) y[r * ys + n] = v;
+    }
+}
+
+// Routed experts with int8 activations (layouts as ling_moe_gu_f / hy_moe_dn_f): gate / up of unique expert u for its
+// picks (x row q / nr, the window's xq / xd), Ling's clamp; down over hq / hd [pick][ff].
+template <int T, int L> __device__ void lq_moe_gu_body(const int* __restrict__ xq, const float* __restrict__ xd, const int* __restrict__ uq,
+                                                       const int* __restrict__ un, const unsigned long long* __restrict__ addr, int nr,
+                                                       long gate_bytes, long row_bytes, int K, int N, float lim, float* __restrict__ hbuf)
+{
+    const int u = blockIdx.y, cnt = un[u];
+    if (cnt == 0) return;
+    const int n = blockIdx.x * (256 / L) + threadIdx.x / L, sl = threadIdx.x % L;
+    const bool live = n < N;
+    const unsigned char* grow = (const unsigned char*) addr[u] + (size_t) (live ? n : 0) * row_bytes;
+    const unsigned char* urow = grow + gate_bytes;
+    float g[8], up[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) g[j] = up[j] = 0.f;
+    if (live)
+        for (int sb = sl; sb < K / 32; sb += L)
+        {
+            int wg[8], wu[8];
+            float g0, g1, gm, u0, u1, um;
+            lq_unit<T>(grow, sb, wg, g0, g1, gm);
+            lq_unit<T>(urow, sb, wu, u0, u1, um);
+#pragma unroll
+            for (int j = 0; j < 8; ++j)
+            {
+                if (j >= cnt) break;
+                const int r = uq[u * 8 + j] / nr;
+                const int* xr = xq + (size_t) r * (K / 4) + 8 * sb;
+                const float dx = xd[(size_t) r * (K / 32) + sb];
+                lq_dot(wg, xr, g0, g1, gm, dx, g[j]);
+                lq_dot(wu, xr, u0, u1, um, dx, up[j]);
+            }
+        }
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+    {
+        if (j >= cnt) break;
+        const float gs = group_sum<L>(g[j]), us = group_sum<L>(up[j]);
+        if (live && sl == 0) hbuf[(size_t) uq[u * 8 + j] * N + n] = ling_swiglu_v(gs, us, lim);
+    }
+}
+template <int T, int L> __device__ void lq_moe_dn_body(const int* __restrict__ hq, const float* __restrict__ hd, const int* __restrict__ uq,
+                                                       const int* __restrict__ un, const unsigned long long* __restrict__ addr, long down_off,
+                                                       long row_bytes, int K, int N, float* __restrict__ yd)
+{
+    const int u = blockIdx.y, cnt = un[u];
+    if (cnt == 0) return;
+    const int n = blockIdx.x * (256 / L) + threadIdx.x / L, sl = threadIdx.x % L;
+    const bool live = n < N;
+    const unsigned char* row = (const unsigned char*) addr[u] + down_off + (size_t) (live ? n : 0) * row_bytes;
+    float acc[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) acc[j] = 0.f;
+    if (live)
+        for (int sb = sl; sb < K / 32; sb += L)
+        {
+            int w[8];
+            float s0, s1, m;
+            lq_unit<T>(row, sb, w, s0, s1, m);
+#pragma unroll
+            for (int j = 0; j < 8; ++j)
+            {
+                if (j >= cnt) break;
+                const int q = uq[u * 8 + j];
+                lq_dot(w, hq + (size_t) q * (K / 4) + 8 * sb, s0, s1, m, hd[(size_t) q * (K / 32) + sb], acc[j]);
+            }
+        }
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+    {
+        if (j >= cnt) break;
+        const float v = group_sum<L>(acc[j]);
+        if (live && sl == 0) yd[(size_t) uq[u * 8 + j] * N + n] = v;
+    }
+}
+#define LQ_KERNELS(NAME, T)                                                                                                        \
+    extern "C" __global__ void __launch_bounds__(256) lq_gemv_##NAME(const unsigned char* W, long row_bytes, int K, int N,       \
+                                                                     const int* xq, const float* xd, float* y, long ys, int t)   \
+    {                                                                                                                              \
+        if (gq_lanes(K) == 16) lq_gemv_body<T, 16>(W, row_bytes, K, N, xq, xd, y, ys, t);                                         \
+        else lq_gemv_body<T, 8>(W, row_bytes, K, N, xq, xd, y, ys, t);                                                            \
+    }                                                                                                                              \
+    extern "C" __global__ void __launch_bounds__(256) lq_moe_gu_##NAME(const int* xq, const float* xd, const int* uq, const int* un, \
+                                                                       const unsigned long long* addr, int nr, long gate_bytes,  \
+                                                                       long row_bytes, int K, int N, float lim, float* hbuf)     \
+    { lq_moe_gu_body<T, 16>(xq, xd, uq, un, addr, nr, gate_bytes, row_bytes, K, N, lim, hbuf); }                                \
+    extern "C" __global__ void __launch_bounds__(256) lq_moe_dn_##NAME(const int* hq, const float* hd, const int* uq, const int* un, \
+                                                                       const unsigned long long* addr, long down_off,             \
+                                                                       long row_bytes, int K, int N, float* yd)                   \
+    { lq_moe_dn_body<T, 8>(hq, hd, uq, un, addr, down_off, row_bytes, K, N, yd); }
+LQ_KERNELS(q4_k, GT_Q4_K)
+LQ_KERNELS(q6_k, GT_Q6_K)

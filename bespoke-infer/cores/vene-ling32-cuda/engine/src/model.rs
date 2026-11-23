@@ -218,6 +218,11 @@ struct Scratch {
     hbuf: u64,
     yd: u64,
     logits: u64,
+    // int8 activations (gq): xq [W][K/4] + xd [W][K/32] for the current input, hq / hd for the experts' hidden rows
+    xq: u64,
+    xd: u64,
+    hq: u64,
+    hd: u64,
 }
 
 pub struct Options {
@@ -244,6 +249,8 @@ struct Adapt {
 }
 
 pub struct Model {
+    /// int8-activation GEMVs (LING_GQ=0: the float path)
+    pub gq: bool,
     adapt: Option<Adapt>,
     pub dev: Dev,
     pub g: Geo,
@@ -541,6 +548,10 @@ impl Model {
             hbuf: f(W * 8 * g.expert_ff)?,
             yd: f(W * 8 * h)?,
             logits: f(W * g.vocab)?,
+            xq: f(W * g.dense_ff / 4)?,
+            xd: f(W * g.dense_ff / 32)?,
+            hq: f(W * 8 * g.expert_ff / 4)?,
+            hd: f(W * 8 * g.expert_ff / 32)?,
         };
         dev.launch("ling_fill", (1, 1, 1), 64, 0, &[A::P(s.sinks), A::I(g.heads as i32), A::F(f32::NEG_INFINITY)])?;
         dev.sync()?;
@@ -567,7 +578,7 @@ impl Model {
         }
         let (free, _) = dev.mem_info()?;
         eprintln!("loaded in {:.1} s, {} MB VRAM free", t0.elapsed().as_secs_f64(), free >> 20);
-        Ok(Model { adapt, dev, g, layers, s, out, out_norm, embd, _store: store, max_ctx: o.max_ctx, n_past: 0, ws_chunks })
+        Ok(Model { gq: std::env::var("LING_GQ").as_deref() != Ok("0"), adapt, dev, g, layers, s, out, out_norm, embd, _store: store, max_ctx: o.max_ctx, n_past: 0, ws_chunks })
     }
 
     /// hy_plan2's counters since the last call (picks, uniques, missed uniques, missed picks), reset after.
@@ -597,6 +608,26 @@ impl Model {
                           A::P(y), A::L(ys as i64), A::I(t as i32)])
     }
 
+    /// Quantize x [t][k] into the int8 scratch (gq) when the int8 path is on.
+    fn prep(&self, x: u64, k: usize, t: usize) -> Result<()> {
+        if !self.gq {
+            return Ok(());
+        }
+        let nb = k / 32 * t;
+        self.dev.launch("gq_quant", (nb.div_ceil(8) as u32, 1, 1), 256, 0, &[A::P(x), A::I(k as i32), A::I(t as i32), A::P(self.s.xq), A::P(self.s.xd)])
+    }
+
+    /// y = m . x for t rows; with gq the input must have been prep()ed (x is then unused).
+    fn lin(&self, m: &Mat, x: u64, y: u64, ys: usize, t: usize) -> Result<()> {
+        if !self.gq {
+            return self.gemv(m, x, m.k, y, ys, t);
+        }
+        let l = if m.k >= 2048 { 16 } else { 8 };
+        self.dev.launch(&format!("lq_gemv_{}", suffix(m.ty)?), (m.n.div_ceil(256 / l) as u32, 1, 1), 256, 0,
+                        &[A::P(m.w), A::L(m.row_bytes as i64), A::I(m.k as i32), A::I(m.n as i32), A::P(self.s.xq), A::P(self.s.xd),
+                          A::P(y), A::L(ys as i64), A::I(t as i32)])
+    }
+
     fn rmsnorm(&self, x: u64, w: u64, n: usize, y: u64, t: usize) -> Result<()> {
         self.dev.launch("hy_rmsnorm", (t as u32, 1, 1), 256, 0,
                         &[A::P(x), A::L(n as i64), A::I(n as i32), A::P(w), A::F(self.g.eps), A::P(y), A::L(n as i64)])
@@ -613,12 +644,13 @@ impl Model {
     fn kda(&self, k: &Kda, t: usize) -> Result<()> {
         let s = &self.s;
         let (h, d, nh) = (self.g.hidden, self.g.heads * self.g.head_dim, self.g.heads);
-        self.gemv(&k.q, s.xn, h, s.q, d, t)?;
-        self.gemv(&k.k, s.xn, h, s.k, d, t)?;
-        self.gemv(&k.v, s.xn, h, s.v, d, t)?;
-        self.gemv(&k.f, s.xn, h, s.f, d, t)?;
-        self.gemv(&k.g, s.xn, h, s.g, d, t)?;
-        self.gemv(&k.b, s.xn, h, s.bl, nh, t)?;
+        self.prep(s.xn, h, t)?;
+        self.lin(&k.q, s.xn, s.q, d, t)?;
+        self.lin(&k.k, s.xn, s.k, d, t)?;
+        self.lin(&k.v, s.xn, s.v, d, t)?;
+        self.lin(&k.f, s.xn, s.f, d, t)?;
+        self.lin(&k.g, s.xn, s.g, d, t)?;
+        self.lin(&k.b, s.xn, s.bl, nh, t)?;
         for (j, (src, dst)) in [(s.q, s.qc), (s.k, s.kc), (s.v, s.vc)].into_iter().enumerate() {
             self.dev.launch("ling_conv_silu", (d.div_ceil(256) as u32, 1, 1), 256, 0,
                             &[A::P(src), A::I(t as i32), A::I(d as i32), A::P(k.conv[j]), A::P(k.tails + (j * 3 * d * 4) as u64), A::P(dst)])?;
@@ -629,15 +661,17 @@ impl Model {
                           A::I(nh as i32), A::P(k.state), A::P(s.o)])?;
         self.dev.launch("ling_gated_norm", (nh as u32, t as u32, 1), 128, 0,
                         &[A::P(s.o), A::P(s.g), A::P(k.o_norm), A::I(self.g.head_dim as i32), A::F(self.g.eps), A::P(s.on)])?;
-        self.gemv(&k.o, s.on, d, s.ao, h, t)
+        self.prep(s.on, d, t)?;
+        self.lin(&k.o, s.on, s.ao, h, t)
     }
 
     fn mla(&self, m: &Mla, t: usize, pmax: usize) -> Result<()> {
         let s = &self.s;
         let (h, nh) = (self.g.hidden, self.g.heads);
-        self.gemv(&m.q, s.xn, h, s.mq, nh * 192, t)?;
-        self.gemv(&m.kv_a, s.xn, h, s.kv, 576, t)?;
-        self.gemv(&m.gate, s.xn, h, s.gl, nh, t)?;
+        self.prep(s.xn, h, t)?;
+        self.lin(&m.q, s.xn, s.mq, nh * 192, t)?;
+        self.lin(&m.kv_a, s.xn, s.kv, 576, t)?;
+        self.lin(&m.gate, s.xn, s.gl, nh, t)?;
         self.dev.launch("hy_kv_store_q8", (t as u32, 1, 1), 256, 0,
                         &[A::P(s.kv), A::I(512), A::I(64), A::P(m.kv_norm), A::F(self.g.eps), A::P(s.pos), A::F(self.g.rope_base),
                           A::P(m.cache), A::I(0), A::I(LAT_ROW as i32)])?;
@@ -655,7 +689,8 @@ impl Model {
                         &[A::I(nh as i32), A::I(nchunk as i32), A::I(kc as i32), A::P(s.nk), A::P(s.sinks), A::P(s.ws), A::P(s.lat)])?;
         self.dev.launch("ling_mla_vout", (nh as u32, t as u32, 1), 128, 0,
                         &[A::P(s.lat), A::P(m.wv), A::P(s.gl), A::I(nh as i32), A::P(s.mo)])?;
-        self.gemv(&m.dense, s.mo, nh * 128, s.ao, h, t)
+        self.prep(s.mo, nh * 128, t)?;
+        self.lin(&m.dense, s.mo, s.ao, h, t)
     }
 
     fn moe(&self, m: &Moe, t: usize, exp_lim: f32, sh_lim: f32) -> Result<()> {
@@ -683,19 +718,34 @@ impl Model {
                             &[A::P(s.rid), A::I(nq as i32), A::P(m.slot), A::P(m.vram), A::P(m.host), A::L(m.blob as i64), A::P(s.ue), A::P(s.uq),
                               A::P(s.un), A::P(s.addr), A::P(s.nu), A::I(m.n_res as i32), A::P(0)])?;
         }
-        self.dev.launch(&format!("ling_moe_gu_f_{}", suffix(m.tg)?), (g.expert_ff.div_ceil(8) as u32, nq as u32, 1), 256, 0,
-                        &[A::P(s.xn), A::P(s.uq), A::P(s.un), A::P(s.addr), A::I(nr as i32), A::L(m.gate_bytes as i64), A::L(m.g_row as i64),
-                          A::I(h as i32), A::I(g.expert_ff as i32), A::F(exp_lim), A::P(s.hbuf)])?;
-        self.dev.launch(&format!("hy_moe_dn_f_{}", suffix(m.td)?), (h.div_ceil(8) as u32, nq as u32, 1), 256, 0,
-                        &[A::P(s.hbuf), A::P(s.uq), A::P(s.un), A::P(s.addr), A::L(m.down_off as i64), A::L(m.d_row as i64),
-                          A::I(g.expert_ff as i32), A::I(h as i32), A::P(s.yd)])?;
+        if self.gq {
+            self.prep(s.xn, h, t)?;
+            self.dev.launch(&format!("lq_moe_gu_{}", suffix(m.tg)?), (g.expert_ff.div_ceil(16) as u32, nq as u32, 1), 256, 0,
+                            &[A::P(s.xq), A::P(s.xd), A::P(s.uq), A::P(s.un), A::P(s.addr), A::I(nr as i32), A::L(m.gate_bytes as i64),
+                              A::L(m.g_row as i64), A::I(h as i32), A::I(g.expert_ff as i32), A::F(exp_lim), A::P(s.hbuf)])?;
+            let nb = g.expert_ff / 32 * nq;
+            self.dev.launch("gq_quant", (nb.div_ceil(8) as u32, 1, 1), 256, 0,
+                            &[A::P(s.hbuf), A::I(g.expert_ff as i32), A::I(nq as i32), A::P(s.hq), A::P(s.hd)])?;
+            self.dev.launch(&format!("lq_moe_dn_{}", suffix(m.td)?), (h.div_ceil(32) as u32, nq as u32, 1), 256, 0,
+                            &[A::P(s.hq), A::P(s.hd), A::P(s.uq), A::P(s.un), A::P(s.addr), A::L(m.down_off as i64), A::L(m.d_row as i64),
+                              A::I(g.expert_ff as i32), A::I(h as i32), A::P(s.yd)])?;
+        } else {
+            self.dev.launch(&format!("ling_moe_gu_f_{}", suffix(m.tg)?), (g.expert_ff.div_ceil(8) as u32, nq as u32, 1), 256, 0,
+                            &[A::P(s.xn), A::P(s.uq), A::P(s.un), A::P(s.addr), A::I(nr as i32), A::L(m.gate_bytes as i64), A::L(m.g_row as i64),
+                              A::I(h as i32), A::I(g.expert_ff as i32), A::F(exp_lim), A::P(s.hbuf)])?;
+            self.dev.launch(&format!("hy_moe_dn_f_{}", suffix(m.td)?), (h.div_ceil(8) as u32, nq as u32, 1), 256, 0,
+                            &[A::P(s.hbuf), A::P(s.uq), A::P(s.un), A::P(s.addr), A::L(m.down_off as i64), A::L(m.d_row as i64),
+                              A::I(g.expert_ff as i32), A::I(h as i32), A::P(s.yd)])?;
+        }
         self.dev.launch("hy_moe_sum", (h.div_ceil(256) as u32, t as u32, 1), 256, 0,
                         &[A::P(s.yd), A::I(nr as i32), A::I(h as i32), A::P(s.rw), A::P(s.y)])?;
         // shared expert
-        self.gemv(&m.sh_g, s.xn, h, s.fg, g.expert_ff, t)?;
-        self.gemv(&m.sh_u, s.xn, h, s.fu, g.expert_ff, t)?;
+        self.prep(s.xn, h, t)?;
+        self.lin(&m.sh_g, s.xn, s.fg, g.expert_ff, t)?;
+        self.lin(&m.sh_u, s.xn, s.fu, g.expert_ff, t)?;
         self.swiglu(s.fg, s.fu, t * g.expert_ff, sh_lim, s.fh)?;
-        self.gemv(&m.sh_d, s.fh, g.expert_ff, s.ao, h, t)?;
+        self.prep(s.fh, g.expert_ff, t)?;
+        self.lin(&m.sh_d, s.fh, s.ao, h, t)?;
         self.add(s.y, s.ao, t * h)
     }
 
@@ -733,10 +783,12 @@ impl Model {
                 match &l.ffn {
                     Ffn::Dense { g, u, d } => {
                         let ff = self.g.dense_ff;
-                        self.gemv(g, s.xn, h, s.fg, ff, t)?;
-                        self.gemv(u, s.xn, h, s.fu, ff, t)?;
+                        self.prep(s.xn, h, t)?;
+                        self.lin(g, s.xn, s.fg, ff, t)?;
+                        self.lin(u, s.xn, s.fu, ff, t)?;
                         self.swiglu(s.fg, s.fu, t * ff, 0.0, s.fh)?;
-                        self.gemv(d, s.fh, ff, s.y, h, t)?;
+                        self.prep(s.fh, ff, t)?;
+                        self.lin(d, s.fh, s.y, h, t)?;
                     }
                     Ffn::Moe(m) => self.moe(m, t, l.exp_lim, l.sh_lim)?,
                 }
@@ -750,7 +802,8 @@ impl Model {
                 let r0 = lo - w0;
                 let nrow = t - r0;
                 self.rmsnorm(s.x + (r0 * h * 4) as u64, self.out_norm, h, s.xn, nrow)?;
-                self.gemv(&self.out, s.xn, h, s.logits, v, nrow)?;
+                self.prep(s.xn, h, nrow)?;
+                self.lin(&self.out, s.xn, s.logits, v, nrow)?;
                 out.extend(self.dev.dtoh::<f32>(s.logits, nrow * v)?);
             }
         }
