@@ -57,7 +57,7 @@ def cmd_dataset(a):
 def cmd_ref(a):
     from .evalkl import make_reference
     from .models import open_checkpoint
-    print(json.dumps(make_reference(open_checkpoint(a.model), a.ids, a.out, a.batch), indent=1))
+    print(json.dumps(make_reference(open_checkpoint(a.model), a.ids, a.out, a.batch, a.routes), indent=1))
 
 
 def cmd_eval(a):
@@ -147,6 +147,7 @@ def main(argv=None):
     r.add_argument("--ids", required=True)
     r.add_argument("--out", required=True)
     r.add_argument("--batch", type=int, default=4)
+    r.add_argument("--routes", default=None, help="also save routing counts [layers, experts] to this .npy")
     r.set_defaults(fn=cmd_ref)
     e = sub.add_parser("eval", help="KL of a fake-quantized model vs the cached reference")
     e.add_argument("--model", required=True)

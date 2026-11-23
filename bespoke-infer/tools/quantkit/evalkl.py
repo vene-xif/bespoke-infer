@@ -24,25 +24,46 @@ def load_ids(path: str) -> torch.Tensor:
 
 
 @torch.no_grad()
-def make_reference(ck: Checkpoint, ids_path: str, out: str, batch: int = 4) -> dict:
+def make_reference(ck: Checkpoint, ids_path: str, out: str, batch: int = 4, routes: str | None = None) -> dict:
+    """routes: also save routing counts int64 [n_layers, n_experts] (.npy) from the GroupedMoE recorder."""
     ids = load_ids(ids_path)
     hz = harness(ck, batch)
     t0 = time.time()
-    h = hz.forward_ids(ids)
+    counts = None
+    if routes:
+        cfg = ck.cfg
+        counts = torch.zeros(cfg.num_hidden_layers, cfg.num_experts, dtype=torch.int64)
+
+        def on_layer(i, layer):
+            if hasattr(layer.mlp, "recorder"):
+                def rec(li, e, tok, *_):
+                    counts[li, e] += tok.numel()
+                layer.mlp.recorder = rec
+        h = hz.embed(ids)
+        hz.run_layers(h, on_layer=on_layer)
+        h = hz.final_hidden(h)
+    else:
+        h = hz.forward_ids(ids)
     Path(out).parent.mkdir(parents=True, exist_ok=True)
     torch.save(h, out)
+    if counts is not None:
+        np.save(routes, counts.numpy())
     return {"seconds": time.time() - t0, "timings": hz.timings, "shape": list(h.shape)}
 
 
 @torch.no_grad()
-def kl_against(hz, ref: torch.Tensor, cand: torch.Tensor, rows_per_step: int = 1) -> dict:
-    """Per-sequence mean KL(ref || cand) and top-1 agreement over all positions."""
+def kl_against(hz, ref: torch.Tensor, cand: torch.Tensor, rows_per_step: int = 1, ref_head=None) -> dict:
+    """Per-sequence mean KL(ref || cand) and top-1 agreement over all positions.
+
+    ref_head: the reference model's head when the candidate's head differs (a fully quantized GGUF); default hz.head.
+    """
+    ref_head = ref_head or hz.head
     n = ref.shape[0]
     kl_seq, top1_seq = [], []
     for s in range(0, n, rows_per_step):
         hr = ref[s:s + rows_per_step].to(hz.device)
         hc = cand[s:s + rows_per_step].to(hz.device)
-        lr = F.log_softmax(hz.head.logits(hr).float(), -1)
+        lr = F.log_softmax(ref_head.logits(hr).float(), -1)
         lc = F.log_softmax(hz.head.logits(hc).float(), -1)
         kl = (lr.exp() * (lr - lc)).sum(-1)  # [rows, L]
         top1 = (lr.argmax(-1) == lc.argmax(-1)).float()
@@ -60,7 +81,11 @@ def evaluate(ck: Checkpoint, ids_path: str, ref_path: str, weight_fn: WeightFn |
     hz = harness(ck, batch)
     t0 = time.time()
     cand = hz.forward_ids(ids, weight_fn=weight_fn)
-    res = kl_against(hz, ref, cand)
+    ref_head = None
+    if getattr(ck, "reader", None) is not None:  # GGUFCheckpoint: reference logits from the source checkpoint's head
+        from .ling32 import Checkpoint as Src, Head
+        ref_head = Head(Src(ck.path, ck.device), ck.device)
+    res = kl_against(hz, ref, cand, ref_head=ref_head)
     res["seconds"] = time.time() - t0
     res["timings"] = hz.timings
     man = manifest or ids_path.replace(".npy", ".json")

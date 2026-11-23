@@ -121,6 +121,15 @@ is new work on our side (Flash Next's Gated DeltaNet kernels are the nearest rel
 
 **P1 — quantize.** Quant kit run over the FP8 checkpoint (§4 D2), KL vs the reference, ≤ the R8 GPU budget.
 
+**P2 kernel inventory (checked 2026-11-23 in `vene-flashnext-cuda/engine/kernels/gguf.cu`, shared by Hy4):**
+Q6_K has the whole int8 family (`GQ_KERNELS` token GEMV, `GQ_MOE_KERNELS` gate/up + down, `GQ_GEMV2`,
+`GG_MOE_GEMM*` prompt GEMMs); **Q4_K has only the float `GG_KERNELS` (gemv / deq rows / deq f16)** and Hy4's
+`HY_F_KERNELS`. P2 adds Q4_K to the gq families (dp4a over int8 activations, llama.cpp `vec_dot_q4_K_q8_1` as the
+reference design), the CPU tier's AVX2-VNNI Q4_K / Q6_K dots, and new kernels: KDA recurrent step (32 heads × 128 × 128
+F32 state, per-channel decay, L2-normed q / k, delta rule), short conv (kernel 4) with a rolling tail, gated RMSNorm
+(sigmoid gate), head-wise sigmoid MLA gate, grouped top-k routing (8 groups, top-2 sum, keep 4, top-8, sigmoid +
+bias), SwiGLU clamps. Prompt path: chunked KDA (fla `chunk_kda` as the reference design, chunk 64, WY form).
+
 **P2 — a correct core.** Every layer kind on the GPU, experts resident / staged / CPU tier, KL gate vs the reference
 and vs the quantized model run through the reference (to separate quant error from engine error).
 
