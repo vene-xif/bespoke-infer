@@ -2498,3 +2498,14 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
   turn 2 reused 249 cached prompt tokens and answered from the tool result. Plain two-turn chat: turn 2 reused 71 of
   94 prompt tokens and answered correctly from turn 1 (state restore is sound).
 - **Note:** the model sometimes emits two identical calls in one turn; a client must answer each call id.
+
+## 2026-11-23 — Ling-3.2 serving: Hermes "provider temporarily unavailable"
+
+- **Found** (shell `requests.jsonl` + core log): no server errors for Ling (all 200); Hermes requests were 20-30k-token
+  prompts with **reused 0** every time (each re-prefilled in 14-19 s), interleaved with ~300-400-token side requests
+  that replaced the single live sequence; 6 of 32 streams were closed by the client before the end (two after 6-7k-token
+  replies, 120-137 s; one at 14.4 s, still in prefill, nothing streamed but the role chunk and no keep-alive yet).
+- **Fixed:** checkpoint export / import for the prompt cache (KDA snapshot + MLA latent rows; ~106 MiB for 6.9k tokens,
+  exported in ~65 ms, loaded in 14 ms): conversation A → unrelated request B → A turn 2 reused 6,896 cached tokens,
+  1.3 s instead of ~13 s, correct recall. SSE keep-alive every 3 s (was axum's 15 s).
+- **Unverified:** what Hermes does after a timeout (its own cooldown); the owner to retry and report.
