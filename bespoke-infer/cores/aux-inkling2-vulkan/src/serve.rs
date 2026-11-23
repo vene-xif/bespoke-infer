@@ -61,7 +61,7 @@ pub fn warmup(e: &mut Engine, kv: &mut Kv) -> Result<()> {
     };
     // prefill buckets (one and two microbatches), then decode buckets
     let trace = std::env::var("AUX_TRACE").is_ok();
-    for &n in &[512usize, 256, 128, 64, 32, 16] {
+    for &n in &[1024usize, 512, 256, 128, 64, 32, 16] {
         if trace {
             eprintln!("[warmup] prefill {n} x1");
         }

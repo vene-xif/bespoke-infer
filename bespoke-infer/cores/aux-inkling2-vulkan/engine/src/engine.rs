@@ -34,7 +34,7 @@ fn tlds() -> u32 {
     std::env::var("AUX_TLDS").ok().and_then(|v| v.parse().ok()).unwrap_or(1)
 }
 /// rows per microbatch
-pub const NMAX: usize = 512;
+pub const NMAX: usize = 1024;
 /// tokens per prefill expert work item (gemm2 tile width: 8 threads x TN / 8 tokens): gate_up is bound by the IQ
 /// decode (one per item: wider items), down by the FMAs (narrow items waste fewer on partly filled tiles)
 const MOE_TN_GU: u32 = 64;
@@ -353,8 +353,9 @@ impl Card {
             hn: alloc_f32(s, &g, n * D)?,
             hg: alloc_f32(s, &g, NOUT * D)?,
             plist: s.alloc(&g, np * 4)?,
-            pitems: bar.alloc(&g, (4 + 3 * 512) * 4)?,
-            pitems2: bar.alloc(&g, (4 + 3 * 512) * 4)?,
+            // items: one per expert plus one per 32 pairs (the narrower split), 3 words each
+            pitems: bar.alloc(&g, (4 + 3 * (128 + NMAX * 8 / 32)) * 4)?,
+            pitems2: bar.alloc(&g, (4 + 3 * (128 + NMAX * 8 / 32)) * 4)?,
             gsplit: alloc_f32(s, &g, NMAX * 6144)?,
             tabs: {
                 let t = crate::tables::words();
