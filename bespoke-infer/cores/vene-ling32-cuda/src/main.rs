@@ -115,6 +115,9 @@ enum Cmd {
         /// with --step: tokens prefilled in one call first
         #[arg(long, default_value_t = 1)]
         prompt: usize,
+        /// write only the last N rows' logits (0: all)
+        #[arg(long, default_value_t = 0)]
+        last: usize,
     },
     /// Prefill speed: the ids (whitespace-separated) as one prompt, last-row logits only; repeated `reps` times (reset
     /// between runs).
@@ -172,21 +175,30 @@ fn main() -> Result<()> {
                 Ok(())
             })?;
         }
-        Cmd::Logits { m, ids, out, step, prompt } => {
+        Cmd::Logits { m, ids, out, step, prompt, last } => {
             let ids: Vec<u32> = std::fs::read_to_string(&ids)?.split_whitespace().map(|s| s.parse()).collect::<Result<_, _>>()?;
             let mut model = m.load()?;
             let t0 = std::time::Instant::now();
+            let n = ids.len();
+            let keep = if last == 0 { n } else { last.min(n) };
+            let v = model.g.vocab;
             let lg = if step {
-                let p = prompt.clamp(1, ids.len());
-                let mut lg = model.forward(&ids[..p], p)?;
-                for &t in &ids[p..] {
-                    lg.extend(model.forward(&[t], 1)?);
+                let p = prompt.clamp(1, n);
+                let first = model.forward(&ids[..p], p.min(keep))?;
+                let mut lg = first;
+                for (i, &t) in ids[p..].iter().enumerate() {
+                    let row = model.forward(&[t], 1)?;
+                    if p + i + 1 > n - keep {
+                        lg.extend(row);
+                    }
                 }
+                let excess = lg.len() / v - keep;
+                lg.drain(..excess * v);
                 let cs = model.cache_stats()?;
                 eprintln!("expert picks {} missed {} (hit {:.3})", cs[0], cs[3], 1.0 - cs[3] as f64 / cs[0].max(1) as f64);
                 lg
             } else {
-                model.forward(&ids, ids.len())?
+                model.forward(&ids, keep)?
             };
             eprintln!("{} tokens in {:.2} s", ids.len(), t0.elapsed().as_secs_f64());
             let mut f = std::io::BufWriter::new(std::fs::File::create(&out)?);
