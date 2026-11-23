@@ -8,7 +8,7 @@
 #include "kv.glsl"
 layout(local_size_x = 256) in;
 layout(push_constant, scalar) uniform P {
-    uint64_t q, tab, bkv, base, part, tick;
+    uint64_t q, r, bkv, base, part, tick, sink, relb;   // relative bias = <r[row][h], relb[dist]> - sink[row][h]
     uint nmax, kind, slot, nsw, ring;
     uint window, extent, which;
     float scale;
@@ -60,7 +60,10 @@ void main() {
         vec4 acc[8];
         for (uint e = 0u; e < 8u; ++e) acc[e] = vec4(0.0);
         float m = -1e30, l = 0.0;
-        uint64_t tabr = (uint64_t(r) * 24u + g * 3u + hj) * (p.extent + 1u);
+        // this query's relative-bias vector (16) and sink, for the inline bias (same sum order as reltab)
+        vec4 rq[4];
+        for (uint e = 0u; e < 4u; ++e) rq[e] = live ? V4(p.r + uint64_t(r) * 384u * 4u).v[(g * 3u + hj) * 4u + e] : vec4(0.0);
+        float snk = live ? F32(p.sink).v[r * 24u + g * 3u + hj] : 0.0;
         Cache cc = Cache(p.base, p.kind, p.slot, p.nsw, p.ring);
         for (uint kb = klo; kb < khi; kb += KB) {
             barrier();
@@ -92,7 +95,22 @@ void main() {
             if (live) {
                 for (uint e = 0u; e < KB / 4u; ++e) {
                     uint key = sl * (KB / 4u) + e, kpos = kb + key;
-                    Tb[qi][key] = kpos <= pos ? ldf(p.tab, tabr + min(pos - kpos, p.extent)) : 0.0;
+                    float bias = 0.0;
+                    if (kpos <= pos) {
+                        uint dist = min(pos - kpos, p.extent);
+                        float acc0 = 0.0;
+                        if (dist < p.extent) {
+                            for (uint i = 0u; i < 4u; ++i) {
+                                vec4 bb = V4(p.relb + uint64_t(dist) * 64u).v[i];
+                                acc0 += rq[i].x * bb.x;
+                                acc0 += rq[i].y * bb.y;
+                                acc0 += rq[i].z * bb.z;
+                                acc0 += rq[i].w * bb.w;
+                            }
+                        }
+                        bias = acc0 - snk;
+                    }
+                    Tb[qi][key] = bias;
                 }
             }
             barrier();

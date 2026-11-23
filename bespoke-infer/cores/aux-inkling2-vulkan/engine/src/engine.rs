@@ -25,6 +25,11 @@ fn rot_mask() -> u32 {
 }
 
 /// rows from which projections and experts use the prefill GEMMs instead of mat-vecs (AUX_GEMM_MIN)
+/// attn_pf disabled (AUX_NO_ATTN_PF) or the oracle emulation (AUX_EMU): attn2 serves every batch
+fn attn_pf_off() -> bool {
+    std::env::var("AUX_NO_ATTN_PF").is_ok() || std::env::var("AUX_EMU").is_ok_and(|v| v == "1")
+}
+
 fn gemm_min() -> usize {
     std::env::var("AUX_GEMM_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(16)
 }
@@ -125,10 +130,11 @@ struct ConvIn {
     comb: Option<(u64, u64, u32)>,
 }
 
-/// K slices of a dense prefill GEMM: enough row tiles x slices to cover the GPU (>= 32), slices of >= 128 values
+/// K slices of a dense prefill GEMM (slices x rows <= 2048: gsplit = NMAX x 2048): enough row tiles x slices to cover
+/// the GPU (>= 32), slices of >= 128 values; bigger tensors have enough tiles of their own
 fn split_k(rows: usize, k: usize) -> usize {
     let mut ks = 1;
-    while std::env::var("AUX_NO_SPLITK").is_err() && rows.div_ceil(128) * ks < 32 && k % (16 * ks * 2) == 0 && k / (ks * 2) >= 128 {
+    while std::env::var("AUX_NO_SPLITK").is_err() && rows * ks * 2 <= 2048 && rows.div_ceil(128) * ks < 32 && k % (16 * ks * 2) == 0 && k / (ks * 2) >= 128 {
         ks *= 2;
     }
     ks
@@ -184,7 +190,6 @@ pub struct Bufs {
     pub part: Slice,
     pub att: Slice,
     pub opre: Slice,
-    pub o: Slice,
     pub mx: Slice,
     pub xn: Slice,
     pub rlog: Slice,
@@ -192,9 +197,8 @@ pub struct Bufs {
     pub rw: Slice,
     pub gu: Slice,
     pub act: Slice,
+    /// expert down outputs [pairs][D]: shares gu's memory (gu is consumed by situ before down writes)
     pub dn: Slice,
-    pub moe: Slice,
-    pub fo: Slice,
     pub hn: Slice,
     pub hg: Slice,
     /// prefill MoE: pairs grouped by expert, GEMM work items (+ indirect dispatch args)
@@ -311,6 +315,9 @@ impl Card {
         let n = NMAX;
         let np = NMAX * hp.top_k;
         let s = &mut scratch;
+        let gu = alloc_f32(s, &g, np * (2 * hp.ff).max(D))?;
+        // the attention output shares q's memory (q is consumed by attention before attn_merge writes att)
+        let q = alloc_f32(s, &g, n * 3072)?;
         let bufs = Bufs {
             x: alloc_f32(s, &g, n * D)?,
             inp: {
@@ -324,7 +331,7 @@ impl Card {
             cgate: alloc_f32(s, &g, n * 64)?,
             cgain: alloc_f32(s, &g, n * D)?,
             cforget: alloc_f32(s, &g, n * D)?,
-            q: alloc_f32(s, &g, n * 3072)?,
+            q,
             k: alloc_f32(s, &g, n * 1024)?,
             v: alloc_f32(s, &g, n * 1024)?,
             r: alloc_f32(s, &g, n * 384)?,
@@ -334,29 +341,27 @@ impl Card {
             vdyn: alloc_f32(s, &g, n * 32)?,
             kpre: alloc_f32(s, &g, n * 1024)?,
             vpre: alloc_f32(s, &g, n * 1024)?,
-            tab: alloc_f32(s, &g, n * 24 * (hp.extent + 1))?,
+            // relative-bias table for attn2 batches only (prefill batches use attn_pf, which computes the bias inline)
+            tab: alloc_f32(s, &g, if attn_pf_off() { n } else { n.min(gemm_min()) } * 24 * (hp.extent + 1))?,
             bkv: s.alloc(&g, kvf.pair_bytes(NMAX))?,
             part: s.alloc(&g, PART_BYTES)?,
-            att: alloc_f32(s, &g, n * 3072)?,
+            att: q,
             opre: alloc_f32(s, &g, n * D)?,
-            o: alloc_f32(s, &g, n * D)?,
             mx: alloc_f32(s, &g, n * D)?,
             xn: alloc_f32(s, &g, n * D)?,
             rlog: alloc_f32(s, &g, n * hp.n_exp)?,
             ids: s.alloc(&g, np * 4)?,
             rw: alloc_f32(s, &g, np)?,
-            gu: alloc_f32(s, &g, np * 2 * hp.ff)?,
+            gu,
+            dn: gu,
             act: alloc_f32(s, &g, np * hp.ff)?,
-            dn: alloc_f32(s, &g, np * D)?,
-            moe: alloc_f32(s, &g, n * D)?,
-            fo: alloc_f32(s, &g, n * D)?,
             hn: alloc_f32(s, &g, n * D)?,
             hg: alloc_f32(s, &g, NOUT * D)?,
             plist: s.alloc(&g, np * 4)?,
             // items: one per expert plus one per 32 pairs (the narrower split), 3 words each
             pitems: bar.alloc(&g, (4 + 3 * (128 + NMAX * 8 / 32)) * 4)?,
             pitems2: bar.alloc(&g, (4 + 3 * (128 + NMAX * 8 / 32)) * 4)?,
-            gsplit: alloc_f32(s, &g, NMAX * 6144)?,
+            gsplit: alloc_f32(s, &g, NMAX * 2048)?,
             tabs: {
                 let t = crate::tables::words();
                 let o = bar.alloc(&g, t.len() * 4)?;
@@ -541,7 +546,7 @@ impl K<'_> {
     /// split depends on the tensor shape only, so a row's result does not depend on the batch (G3).
     pub fn gemm(&self, rec: &mut Rec, t: &Tensor, x: u64, y: u64, label: &'static str) -> Result<()> {
         let ks = split_k(t.rows(), t.k());
-        ensure!(ks * NMAX * t.rows() * 4 <= self.c.bufs.gsplit.bytes, "split-K buffer too small");
+        ensure!(ks == 1 || ks * NMAX * t.rows() * 4 <= self.c.bufs.gsplit.bytes, "split-K buffer too small");
         let p = self.g().pipe("gemm2", &[t.fmt, 0, 16, 8, 16, ks as u32])?;
         let push = Push::new()
             .p(t.addr)
@@ -950,9 +955,13 @@ impl Engine {
             .u(self.emu as u32)
             .u(rot_mask());
         rec.dispatch(g, &p, &push, (k.n as u32, 64, 1));
+        // prefill batches: attn_pf (tiles of rows, relative bias computed inline); others: attn2 with the bias table
+        let pf = k.n >= gemm_min() && !self.emu && !attn_pf_off();
         let p = g.pipe("reltab", &[])?;
         let push = Push::new().p(b.r.addr).p(b.sink.addr).p(lw.get("attn_rel_bias.weight").addr).p(b.tab.addr).p(k.tick).u(hp.extent as u32).u(self.emu as u32);
-        rec.dispatch(g, &p, &push, (k.n as u32, (hp.extent as u32 + 1).div_ceil(256), 1));
+        if !pf {
+            rec.dispatch(g, &p, &push, (k.n as u32, (hp.extent as u32 + 1).div_ceil(256), 1));
+        }
         let p = g.pipe("kvq", &c.kvf.spec())?;
         let push = Push::new().p(b.k.addr).p(b.v.addr).p(b.bkv.addr).p(k.tick).u(NMAX as u32);
         rec.dispatch(g, &p, &push, (k.n as u32, 1, 1));
@@ -983,10 +992,28 @@ impl Engine {
         if kind == 0 || k.n + 1024 <= RING {
             rec.group_begin();
         }
-        if k.n >= gemm_min() && !self.emu && std::env::var("AUX_NO_ATTN_PF").is_err() {
+        if pf {
             // prefill: tiles of 21 rows read each key once per tile (attn2 reads it once per row)
             let pp = g.pipe("attn_pf", &c.kvf.spec())?;
-            rec.dispatch(g, &pp, &push, (k.n.div_ceil(21) as u32, 8, 1));
+            let pushp = Push::new()
+                .p(b.q.addr)
+                .p(b.r.addr)
+                .p(b.bkv.addr)
+                .p(base)
+                .p(b.part.addr)
+                .p(k.tick)
+                .p(b.sink.addr)
+                .p(lw.get("attn_rel_bias.weight").addr)
+                .u(NMAX as u32)
+                .u(kind)
+                .u(slot)
+                .u(20)
+                .u(RING as u32)
+                .u(window)
+                .u(hp.extent as u32)
+                .u(which)
+                .f(1.0 / (hp.hd as f32).sqrt());
+            rec.dispatch(g, &pp, &pushp, (k.n.div_ceil(21) as u32, 8, 1));
         } else {
             rec.dispatch_indirect(g, &p, &push, &c.mb[m].tick.sub(if which == 0 { 32 } else { 48 }, 12));
         }
