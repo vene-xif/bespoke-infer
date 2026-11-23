@@ -24,11 +24,17 @@ struct ModelArgs {
     gguf: PathBuf,
     #[arg(long, default_value_t = 8192)]
     max_ctx: usize,
+    /// routing counts (u32 [layers][experts]) choosing the VRAM-resident experts
+    #[arg(long, default_value = "/mnt/chonker/bespoke-data/quant/ling32/calib/profile-calib.u32")]
+    profile: Option<PathBuf>,
+    /// MB of VRAM left free after placing experts
+    #[arg(long, default_value_t = 1536)]
+    reserve_mb: usize,
 }
 
 impl ModelArgs {
     fn load(&self) -> Result<Model> {
-        Model::load(&Options { gguf: self.gguf.clone(), max_ctx: self.max_ctx })
+        Model::load(&Options { gguf: self.gguf.clone(), max_ctx: self.max_ctx, profile: self.profile.clone().filter(|p| !p.as_os_str().is_empty()), reserve: self.reserve_mb << 20 })
     }
     fn dir(&self) -> PathBuf {
         self.gguf.parent().map(|p| p.to_path_buf()).unwrap_or_default()

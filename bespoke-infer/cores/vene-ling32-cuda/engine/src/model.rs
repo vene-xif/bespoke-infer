@@ -139,8 +139,13 @@ pub(crate) struct Moe {
     down_off: usize,
     blob: usize,
     host: u64,
-    /// slot[e] >= 0: expert e's blob in VRAM slot s (P3); -1: read from the host store
+    /// slot[e] >= 0: expert e's blob in VRAM slot s; -1: read from the host store in place
     slot: u64,
+    /// VRAM slots (n_res blobs) of the resident experts
+    vram: u64,
+    n_res: usize,
+    /// host offset of this layer's blobs in the store (bytes)
+    store_off: usize,
 }
 
 pub(crate) enum Ffn {
@@ -214,6 +219,11 @@ struct Scratch {
 pub struct Options {
     pub gguf: PathBuf,
     pub max_ctx: usize,
+    /// routing counts (u32 [layers][experts], e.g. the quant kit's routes from a calibration set): the most routed
+    /// experts are copied into VRAM
+    pub profile: Option<PathBuf>,
+    /// VRAM left free after placing the resident experts (bytes)
+    pub reserve: usize,
 }
 
 pub struct Model {
@@ -229,6 +239,55 @@ pub struct Model {
     /// positions filled so far
     pub n_past: usize,
     ws_chunks: usize,
+}
+
+/// Copy the most routed experts (by the profile's counts, ranked over all layers) into VRAM until all but `reserve`
+/// bytes are used; set each layer's slot table.
+fn place_resident(dev: &Dev, g: &Geo, layers: &mut [Layer], store: &Pinned, profile: &std::path::Path, reserve: usize) -> Result<()> {
+    let raw = std::fs::read(profile).with_context(|| format!("reading {}", profile.display()))?;
+    let counts: Vec<u32> = raw.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    ensure!(counts.len() >= g.n_layer * g.n_exp, "profile {}: {} counts, want {} x {}", profile.display(), counts.len(), g.n_layer, g.n_exp);
+    let (free, _) = dev.mem_info()?;
+    let budget = free.saturating_sub(reserve);
+    let mut cand: Vec<(u32, usize, usize)> = vec![];
+    for (i, l) in layers.iter().enumerate() {
+        if matches!(l.ffn, Ffn::Moe(_)) {
+            for e in 0..g.n_exp {
+                cand.push((counts[i * g.n_exp + e], i, e));
+            }
+        }
+    }
+    cand.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    let mut chosen: Vec<Vec<usize>> = vec![vec![]; layers.len()];
+    let mut used = 0usize;
+    for &(_, i, e) in &cand {
+        let Ffn::Moe(m) = &layers[i].ffn else { unreachable!() };
+        if used + m.blob > budget {
+            continue;
+        }
+        used += m.blob;
+        chosen[i].push(e);
+    }
+    let mut n_all = 0;
+    for (i, l) in layers.iter_mut().enumerate() {
+        let Ffn::Moe(m) = &mut l.ffn else { continue };
+        let es = &chosen[i];
+        if es.is_empty() {
+            continue;
+        }
+        m.vram = dev.alloc(es.len() * m.blob)?;
+        m.n_res = es.len();
+        let mut slot = vec![-1i32; g.n_exp];
+        for (s, &e) in es.iter().enumerate() {
+            slot[e] = s as i32;
+            dev.htod_pinned(m.vram + (s * m.blob) as u64, unsafe { store.ptr.add(m.store_off + e * m.blob) }, m.blob)?;
+        }
+        dev.htod(m.slot, &slot)?;
+        n_all += es.len();
+    }
+    dev.sync()?;
+    eprintln!("resident experts: {n_all} of {} ({:.1} %), {:.2} GB VRAM", cand.len(), 100.0 * n_all as f64 / cand.len() as f64, used as f64 / 1e9);
+    Ok(())
 }
 
 fn mat(dev: &Dev, gg: &Gguf, name: &str, k: usize, n: usize) -> Result<Mat> {
@@ -366,6 +425,9 @@ impl Model {
                     blob,
                     host: store.dev + off as u64,
                     slot,
+                    vram: 0,
+                    n_res: 0,
+                    store_off: off,
                 })
             };
             layers.push(Layer {
@@ -428,6 +490,9 @@ impl Model {
         };
         dev.launch("ling_fill", (1, 1, 1), 64, 0, &[A::P(s.sinks), A::I(g.heads as i32), A::F(f32::NEG_INFINITY)])?;
         dev.sync()?;
+        if let Some(pf) = &o.profile {
+            place_resident(&dev, &g, &mut layers, &store, pf, o.reserve)?;
+        }
         let (free, _) = dev.mem_info()?;
         eprintln!("loaded in {:.1} s, {} MB VRAM free", t0.elapsed().as_secs_f64(), free >> 20);
         Ok(Model { dev, g, layers, s, out, out_norm, embd, _store: store, max_ctx: o.max_ctx, n_past: 0, ws_chunks })
@@ -526,8 +591,8 @@ impl Model {
                           A::P(s.rid), A::P(s.rw)])?;
         self.dev.memset(s.un, 0, W * 8 * 4)?;
         self.dev.launch("hy_plan", (1, 1, 1), 128, 0,
-                        &[A::P(s.rid), A::I(nq as i32), A::P(m.slot), A::P(0), A::P(m.host), A::L(m.blob as i64), A::P(s.ue), A::P(s.uq),
-                          A::P(s.un), A::P(s.addr), A::P(s.nu), A::I(0), A::P(0)])?;
+                        &[A::P(s.rid), A::I(nq as i32), A::P(m.slot), A::P(m.vram), A::P(m.host), A::L(m.blob as i64), A::P(s.ue), A::P(s.uq),
+                          A::P(s.un), A::P(s.addr), A::P(s.nu), A::I(m.n_res as i32), A::P(0)])?;
         self.dev.launch(&format!("ling_moe_gu_f_{}", suffix(m.tg)?), (g.expert_ff.div_ceil(8) as u32, nq as u32, 1), 256, 0,
                         &[A::P(s.xn), A::P(s.uq), A::P(s.un), A::P(s.addr), A::I(nr as i32), A::L(m.gate_bytes as i64), A::L(m.g_row as i64),
                           A::I(h as i32), A::I(g.expert_ff as i32), A::F(exp_lim), A::P(s.hbuf)])?;
