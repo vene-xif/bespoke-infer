@@ -35,24 +35,34 @@ const TOOL_END: &str = "</tool_call>";
 /// The model family's output markup. Qwen (the default): `<think>`, Qwen3-Coder XML calls. Hy4 (Tencent Hy4-Flash):
 /// `<think:opensource>`, `<tool_calls:opensource><tool_call:opensource>NAME<arg_key:opensource>k</arg_key:opensource>
 /// <arg_value:opensource>v</arg_value:opensource></tool_call:opensource></tool_calls:opensource>`. Chosen once per
-/// process by `contract::run` from the tokenizer.
+/// process by `contract::run` from the tokenizer. Ling (inclusionAI Ling-3.x): `<think>…</think>`, calls
+/// `<tool_call>NAME\n<arg_key>k</arg_key>\n<arg_value>v</arg_value>…\n</tool_call>` (one block per call, no wrapper).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Dialect {
     Qwen,
     Hy4,
+    Ling,
 }
 static DIALECT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 pub fn set_dialect(d: Dialect) {
     DIALECT.store(d as u8, std::sync::atomic::Ordering::Relaxed);
 }
 pub fn dialect() -> Dialect {
-    if DIALECT.load(std::sync::atomic::Ordering::Relaxed) == 1 { Dialect::Hy4 } else { Dialect::Qwen }
+    match DIALECT.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => Dialect::Hy4,
+        2 => Dialect::Ling,
+        _ => Dialect::Qwen,
+    }
 }
 /// The rendered prompt ends inside an open reasoning block (thinking enabled).
 pub fn reasoning_open(prompt: &str) -> bool {
-    match dialect() {
-        // (Ling-3.2's template ends the generation prompt with "\n<think>", no newline after it)
-        Dialect::Qwen => prompt.ends_with("<think>\n") || prompt.ends_with("<think>"),
+    reasoning_open_with(dialect(), prompt)
+}
+pub fn reasoning_open_with(d: Dialect, prompt: &str) -> bool {
+    match d {
+        Dialect::Qwen => prompt.ends_with("<think>\n"),
+        // Ling's template ends the generation prompt with "\n<think>" (no newline after it)
+        Dialect::Ling => prompt.ends_with("<think>"),
         Dialect::Hy4 => prompt.ends_with("<think:opensource>"),
     }
 }
@@ -85,7 +95,7 @@ impl Parser {
 
     fn marks(&self) -> (&'static str, &'static str, &'static str) {
         match self.d {
-            Dialect::Qwen => (THINK_END, TOOL_START, TOOL_END),
+            Dialect::Qwen | Dialect::Ling => (THINK_END, TOOL_START, TOOL_END),
             Dialect::Hy4 => (HY4_THINK_END, HY4_TOOL_START, HY4_TOOL_END),
         }
     }
@@ -194,7 +204,10 @@ impl Parser {
 
     fn parse_tool(&self) -> Option<Event> {
         if self.d == Dialect::Hy4 {
-            return self.parse_tool_hy4();
+            return self.parse_tool_kv(["<arg_key:opensource>", "</arg_key:opensource>", "<arg_value:opensource>", "</arg_value:opensource>"]);
+        }
+        if self.d == Dialect::Ling {
+            return self.parse_tool_kv(["<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>"]);
         }
         let body = self.tool.as_str();
         let fs = body.find("<function=")?;
@@ -219,29 +232,27 @@ impl Parser {
         Some(Event::ToolCall { name, arguments: Value::Object(args) })
     }
 
-    fn parse_tool_hy4(&self) -> Option<Event> {
-        const K0: &str = "<arg_key:opensource>";
-        const K1: &str = "</arg_key:opensource>";
-        const V0: &str = "<arg_value:opensource>";
-        const V1: &str = "</arg_value:opensource>";
+    /// NAME then (key, value) pairs in tags [key open, key close, value open, value close] (Hy4, Ling).
+    fn parse_tool_kv(&self, tags: [&str; 4]) -> Option<Event> {
+        let [k0, k1, v0, v1] = tags;
         let body = self.tool.as_str();
-        let ne = body.find(K0).unwrap_or(body.len());
+        let ne = body.find(k0).unwrap_or(body.len());
         let name = body[..ne].trim().to_owned();
         if name.is_empty() {
             return None;
         }
         let mut args = serde_json::Map::new();
         let mut cur = &body[ne..];
-        while let Some(ks) = cur.find(K0) {
-            let after = &cur[ks + K0.len()..];
-            let ke = after.find(K1)?;
+        while let Some(ks) = cur.find(k0) {
+            let after = &cur[ks + k0.len()..];
+            let ke = after.find(k1)?;
             let key = after[..ke].trim().to_owned();
-            let rest = &after[ke + K1.len()..];
-            let vs = rest.find(V0)?;
-            let val = &rest[vs + V0.len()..];
-            let ve = val.find(V1).unwrap_or(val.len());
+            let rest = &after[ke + k1.len()..];
+            let vs = rest.find(v0)?;
+            let val = &rest[vs + v0.len()..];
+            let ve = val.find(v1).unwrap_or(val.len());
             args.insert(key.clone(), self.typed(&name, &key, &val[..ve]));
-            cur = &val[(ve + V1.len()).min(val.len())..];
+            cur = &val[(ve + v1.len()).min(val.len())..];
         }
         Some(Event::ToolCall { name, arguments: Value::Object(args) })
     }
@@ -280,6 +291,54 @@ fn partial_suffix(s: &str, tag: &str) -> usize {
 /// OpenAI `tool_calls` entry for a parsed call.
 pub fn openai_tool_call(index: usize, id: &str, name: &str, arguments: &Value) -> Value {
     json!({"index": index, "id": id, "type": "function", "function": {"name": name, "arguments": arguments.to_string()}})
+}
+
+#[cfg(test)]
+mod tests_ling {
+    use super::{Dialect, Event, Parser};
+    use serde_json::json;
+
+    fn run(p: &mut Parser, chunks: &[&str]) -> Vec<Event> {
+        let mut ev = vec![];
+        for c in chunks {
+            ev.extend(p.feed(c));
+        }
+        ev.extend(p.finish());
+        ev
+    }
+
+    #[test]
+    fn ling_reasoning_content_and_two_calls() {
+        let tools = json!([{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {
+            "city": {"type": "string"}, "days": {"type": "integer"}, "units": {"type": "string"}}}}},
+            {"type": "function", "function": {"name": "search", "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}}]);
+        let mut p = Parser::with_dialect(Dialect::Ling, true, Some(&tools));
+        let text = "I should call the tool.</think>Checking.\n<tool_call>get_weather\n<arg_key>city</arg_key>\n<arg_value>Paris</arg_value>\n<arg_key>days</arg_key>\n<arg_value>3</arg_value>\n</tool_call>\n<tool_call>search\n<arg_key>q</arg_key>\n<arg_value>42</arg_value>\n</tool_call>";
+        // fed in small pieces (tags split across chunks, as streaming produces them)
+        let chunks: Vec<String> = text.as_bytes().chunks(5).map(|c| String::from_utf8(c.to_vec()).unwrap()).collect();
+        let refs: Vec<&str> = chunks.iter().map(|s| s.as_str()).collect();
+        let ev = run(&mut p, &refs);
+        let reasoning: String = ev.iter().filter_map(|e| if let Event::Reasoning(r) = e { Some(r.as_str()) } else { None }).collect();
+        let content: String = ev.iter().filter_map(|e| if let Event::Content(c) = e { Some(c.as_str()) } else { None }).collect();
+        let calls: Vec<(String, serde_json::Value)> =
+            ev.iter().filter_map(|e| if let Event::ToolCall { name, arguments } = e { Some((name.clone(), arguments.clone())) } else { None }).collect();
+        assert_eq!(reasoning, "I should call the tool.");
+        assert_eq!(content.trim(), "Checking.");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, "get_weather");
+        assert_eq!(calls[0].1, json!({"city": "Paris", "days": 3}));
+        assert_eq!(calls[1].0, "search");
+        assert_eq!(calls[1].1, json!({"q": "42"}));   // a string parameter stays a string
+    }
+
+    #[test]
+    fn ling_call_without_thinking_and_json_values() {
+        let mut p = Parser::with_dialect(Dialect::Ling, false, None);
+        let ev = run(&mut p, &["<tool_call>run\n<arg_key>cmd</arg_key>\n<arg_value>ls -la</arg_value>\n<arg_key>opts</arg_key>\n<arg_value>{\"cwd\": \"/tmp\"}</arg_value>\n</tool_call>"]);
+        assert_eq!(ev, vec![Event::ToolCall { name: "run".into(), arguments: json!({"cmd": "ls -la", "opts": {"cwd": "/tmp"}}) }]);
+        assert!(super::reasoning_open_with(Dialect::Ling, "<role>ASSISTANT</role>\n<think>"));
+        assert!(!super::reasoning_open_with(Dialect::Ling, "<role>ASSISTANT</role>\n<think></think>"));
+    }
 }
 
 #[cfg(test)]

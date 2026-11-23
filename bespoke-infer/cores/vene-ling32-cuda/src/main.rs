@@ -136,7 +136,7 @@ fn main() -> Result<()> {
                 ctx: m.max_ctx,
                 max_tokens,
                 default_thinking: true,
-                features: serde_json::json!({"tools": false, "thinking": true, "streaming": true, "logprobs": true, "speculation": false,
+                features: serde_json::json!({"tools": true, "thinking": true, "streaming": true, "logprobs": true, "speculation": false,
                                              "tokenize": true, "raw_completion": true, "vision": false}),
                 extra: serde_json::json!({"core": "vene-ling32-cuda", "machine": "vene", "quant": "Ling-3.2-air Q4_K_M (bespoke quantkit, BF16 embedding)"}),
             };

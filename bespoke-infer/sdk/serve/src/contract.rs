@@ -86,6 +86,8 @@ where
     let eos_ids: Vec<u32> = ["<|im_end|>", "<|endoftext|>", "<｜hy_end:opensource｜>", "<｜hy_EOT｜>", "<|role_end|>"].iter().filter_map(|t| tok.token_id(t)).collect();
     if tok.token_id("<think:opensource>").is_some() {
         crate::parse::set_dialect(crate::parse::Dialect::Hy4);
+    } else if tok.token_id("<|role_end|>").is_some() && tok.token_id("<arg_key>").is_some() {
+        crate::parse::set_dialect(crate::parse::Dialect::Ling);
     }
     let health = Arc::new(Mutex::new(Health::Loading { stage: "starting".into(), progress: 0.0 }));
     // Grammar support (constrained decoding) is built while the engine loads; logits width = config vocab_size.
