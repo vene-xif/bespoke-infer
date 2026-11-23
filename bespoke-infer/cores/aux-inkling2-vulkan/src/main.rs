@@ -25,6 +25,14 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// State-move check (G4): park / unpark into another slot and checkpoint rollback must not change any logit.
+    StateCheck {
+        tokens: PathBuf,
+        #[arg(long, default_value_t = 300)]
+        prompt: usize,
+        #[arg(long, default_value_t = 24)]
+        steps: usize,
+    },
     /// Multi-sequence check (G3): sequences from token files run solo, together in one microbatch, and pipelined in
     /// two; logits must match the solo runs.
     MultiCheck {
@@ -84,6 +92,59 @@ enum Cmd {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
+        Cmd::StateCheck { tokens, prompt, steps } => {
+            use bespoke_aux_inkling2::kv::Kv;
+            let raw = std::fs::read(&tokens)?;
+            let toks: Vec<u32> = raw.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+            anyhow::ensure!(toks.len() >= prompt + steps);
+            let mut e = Engine::new(&cli.model, [&cli.card_a, &cli.card_b], 2, cli.pool_pages)?;
+            let mut kv = Kv::new(&mut e, 2, 4, 64)?;
+            // feed toks[from..to] to sequence s in chunks, returning the logits of every row
+            fn feed(e: &mut Engine, kv: &mut Kv, s: usize, toks: &[u32], from: usize, to: usize, chunk: usize) -> Result<Vec<Vec<f32>>> {
+                let mut out = vec![];
+                let mut p = from;
+                while p < to {
+                    let n = chunk.min(to - p);
+                    kv.reserve(e, s, p + n)?;
+                    let r = kv.seq(s).res.unwrap();
+                    let b = Batch { rows: (0..n).map(|i| (r, (p + i) as u32, toks[p + i])).collect(), outs: (0..n).collect() };
+                    out.extend(e.run(&b)?);
+                    kv.seq_mut(s).tokens.extend_from_slice(&toks[p..p + n]);
+                    p += n;
+                }
+                Ok(out)
+            }
+            let same = |a: &[Vec<f32>], b: &[Vec<f32>]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.iter().zip(y).all(|(p, q)| p.to_bits() == q.to_bits()));
+            // reference (chunked like the rollback run: 0..ck, ck..prompt)
+            let ck = prompt * 2 / 3;
+            let s = kv.new_seq();
+            kv.attach(&mut e, s, 0)?;
+            feed(&mut e, &mut kv, s, &toks, 0, ck, 64)?;
+            feed(&mut e, &mut kv, s, &toks, ck, prompt, 64)?;
+            let base = feed(&mut e, &mut kv, s, &toks, prompt, prompt + steps, 1)?;
+            kv.drop_seq(s);
+            // park / unpark into the other slot
+            let s = kv.new_seq();
+            kv.attach(&mut e, s, 0)?;
+            feed(&mut e, &mut kv, s, &toks, 0, ck, 64)?;
+            feed(&mut e, &mut kv, s, &toks, ck, prompt, 64)?;
+            anyhow::ensure!(kv.park(&mut e, s)?, "park failed");
+            kv.unpark(&mut e, s, 1)?;
+            let parked = feed(&mut e, &mut kv, s, &toks, prompt, prompt + steps, 1)?;
+            eprintln!("park / unpark (slot 0 -> 1): bit-identical {}", same(&base, &parked));
+            kv.drop_seq(s);
+            // checkpoint, run on, roll back, re-feed
+            let s = kv.new_seq();
+            kv.attach(&mut e, s, 0)?;
+            feed(&mut e, &mut kv, s, &toks, 0, ck, 64)?;
+            kv.checkpoint(&e, s)?;
+            feed(&mut e, &mut kv, s, &toks, ck, prompt + steps, 64)?;
+            let back = kv.rollback(&mut e, s, ck + 5)?;
+            anyhow::ensure!(back == ck, "rolled back to {back}, expected {ck}");
+            feed(&mut e, &mut kv, s, &toks, ck, prompt, 64)?;
+            let rolled = feed(&mut e, &mut kv, s, &toks, prompt, prompt + steps, 1)?;
+            eprintln!("checkpoint at {ck}, rollback, re-feed: bit-identical {}", same(&base, &rolled));
+        }
         Cmd::MultiCheck { files, len, chunk } => {
             let seqs: Vec<Vec<u32>> = files
                 .iter()
