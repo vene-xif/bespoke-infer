@@ -490,13 +490,25 @@ pub struct Rec {
     pub on_step: Option<Box<dyn FnMut(&'static str) -> Result<()>>>,
     prof: Option<(vk::QueryPool, Vec<&'static str>)>,
     pub tag: Option<&'static str>,
+    /// inside a group, dispatches are independent: no barrier between them (one at group_end)
+    pub grouped: bool,
 }
 
 impl Rec {
+    pub fn group_begin(&mut self) {
+        self.grouped = true;
+    }
+    pub fn group_end(&mut self, g: &Gpu) {
+        if self.grouped {
+            self.grouped = false;
+            self.barrier(g);
+        }
+    }
+
     pub fn new(g: &Gpu, transfer: bool) -> Result<Rec> {
         let pool = if transfer { g.tpool } else { g.pool };
         let cb = unsafe { g.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1))? }[0];
-        Ok(Rec { cb, dispatches: 0, step: None, on_step: None, prof: None, tag: None })
+        Ok(Rec { cb, dispatches: 0, step: None, on_step: None, prof: None, tag: None, grouped: false })
     }
 
     pub fn begin(&mut self, g: &Gpu, prof: bool) -> Result<()> {
@@ -563,7 +575,9 @@ impl Rec {
             d.cmd_push_constants(self.cb, p.layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
             d.cmd_dispatch(self.cb, groups.0, groups.1, groups.2);
         }
-        self.barrier(g);
+        if !self.grouped || self.step.is_some() {
+            self.barrier(g);
+        }
         self.stamp(g, p.name);
         self.dispatches += 1;
         self.maybe_step(g, p.name);

@@ -789,7 +789,8 @@ impl Engine {
             [b.nrm[0].addr; 3]
         };
 
-        // projections
+        // projections (independent: one barrier after all)
+        rec.group_begin();
         k.mmv_l(rec, lw.get("attn_q.weight"), nrm[0], b.q.addr, false, "q")?;
         k.mmv_l(rec, lw.get("attn_rel.weight"), nrm[0], b.r.addr, false, "rel")?;
         k.mmv_l(rec, lw.get("attn_gate.weight"), nrm[0], b.gte.addr, false, "gate")?;
@@ -800,10 +801,15 @@ impl Engine {
             k.mmv_l(rec, lw.get("attn_k_conv_proj.weight"), nrm[1], b.kdyn.addr, false, "kdyn")?;
             k.mmv_l(rec, lw.get("attn_v_conv_proj.weight"), nrm[2], b.vdyn.addr, false, "vdyn")?;
         }
-        // short convolutions on K and V (dynamic taps on full-attention layers)
+        rec.group_end(g);
+        // short convolutions on K and V (dynamic taps on full-attention layers): outputs, then state commits
         let cnorm = if full { 1.0 / 3.0 } else { 1.0 / 5f32.sqrt() };
-        self.conv(k, rec, v, b.kpre.addr, b.k.addr, lw.get("attn_k_conv.weight").addr, if full { b.kdyn.addr } else { 0 }, 1024, 0, cnorm)?;
-        self.conv(k, rec, v, b.vpre.addr, b.v.addr, lw.get("attn_v_conv.weight").addr, if full { b.vdyn.addr } else { 0 }, 1024, 1024, cnorm)?;
+        for mode in 0..2u32 {
+            rec.group_begin();
+            self.conv_mode(k, rec, v, b.kpre.addr, b.k.addr, lw.get("attn_k_conv.weight").addr, if full { b.kdyn.addr } else { 0 }, 1024, 0, cnorm, mode)?;
+            self.conv_mode(k, rec, v, b.vpre.addr, b.v.addr, lw.get("attn_v_conv.weight").addr, if full { b.vdyn.addr } else { 0 }, 1024, 1024, cnorm, mode)?;
+            rec.group_end(g);
+        }
 
         // clip / norm, relative bias table, batch KV, attention
         let p = g.pipe("qkvr", &[])?;
@@ -852,13 +858,19 @@ impl Engine {
             .u(hp.extent as u32)
             .u(which)
             .f(1.0 / (hp.hd as f32).sqrt());
+        // the commit writes cache cells >= each row's base; attention reads cells < base and the batch planes. Ring
+        // cells alias every RING positions, so for sliding-window slots only small batches may skip the barrier.
+        if kind == 0 || k.n + 1024 <= RING {
+            rec.group_begin();
+        }
         rec.dispatch_indirect(g, &p, &push, &c.mb[m].tick.sub(if which == 0 { 32 } else { 48 }, 12));
+        let pc = g.pipe("kv_commit", &c.kvf.spec())?;
+        let pushc = Push::new().p(b.bkv.addr).p(base).p(k.tick).u(NMAX as u32).u(kind).u(slot).u(20).u(RING as u32);
+        rec.dispatch(g, &pc, &pushc, (k.n as u32, 1, 1));
+        rec.group_end(g);
         let p = g.pipe("attn_merge", &[])?;
         let push = Push::new().p(b.part.addr).p(b.att.addr).p(k.tick).u(window).u(which).u(rot_mask());
         rec.dispatch(g, &p, &push, (k.n as u32, 24, 1));
-        let p = g.pipe("kv_commit", &c.kvf.spec())?;
-        let push = Push::new().p(b.bkv.addr).p(base).p(k.tick).u(NMAX as u32).u(kind).u(slot).u(20).u(RING as u32);
-        rec.dispatch(g, &p, &push, (k.n as u32, 1, 1));
 
         // gate, output projection, post-attention convolution
         k.ew(rec, 0, b.att.addr, b.gte.addr, b.att.addr, 3072, 0.0)?;
@@ -924,8 +936,10 @@ impl Engine {
         let push = Push::new().p(cur).p(msg).p(b.cg.addr).p(b.cgain.addr).p(b.cforget.addr).p(k.tick).u(D as u32).u(D as u32).u(D as u32).u(0);
         rec.dispatch(g, &p, &push, (k.n as u32, 1, 1));
         k.mmv_l(rec, lw.get(&format!("loop_{name}_ctrl_down.weight")), b.cg.addr, b.cgate.addr, false, "ctrl_down")?;
+        rec.group_begin();
         k.mmv_l(rec, lw.get(&format!("loop_{name}_ctrl_gain.weight")), b.cgate.addr, b.cgain.addr, false, "ctrl_gf")?;
         k.mmv_l(rec, lw.get(&format!("loop_{name}_ctrl_forget.weight")), b.cgate.addr, b.cforget.addr, false, "ctrl_gf")?;
+        rec.group_end(g);
         let push = Push::new().p(cur).p(msg).p(b.cg.addr).p(b.cgain.addr).p(b.cforget.addr).p(k.tick).u(D as u32).u(D as u32).u(D as u32).u(1);
         rec.dispatch(g, &p, &push, (k.n as u32, 1, 1));
         Ok(())
@@ -933,11 +947,17 @@ impl Engine {
 
     #[allow(clippy::too_many_arguments)]
     fn conv(&self, k: &K, rec: &mut Rec, v: &Visit, x: u64, y: u64, w: u64, dyn_: u64, ch: usize, coff: usize, norm: f32) -> Result<()> {
+        self.conv_mode(k, rec, v, x, y, w, dyn_, ch, coff, norm, 0)?;
+        self.conv_mode(k, rec, v, x, y, w, dyn_, ch, coff, norm, 1)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn conv_mode(&self, k: &K, rec: &mut Rec, v: &Visit, x: u64, y: u64, w: u64, dyn_: u64, ch: usize, coff: usize, norm: f32, only: u32) -> Result<()> {
         let c = k.c;
         let g = &c.g;
         let p = g.pipe("conv", &[])?;
         let state = c.conv.addr + (v.conv * c.nres * 3 * CONV_C * 4) as u64;
-        for mode in 0..2u32 {
+        for mode in only..only + 1 {
             let push = Push::new()
                 .p(x)
                 .p(y)
