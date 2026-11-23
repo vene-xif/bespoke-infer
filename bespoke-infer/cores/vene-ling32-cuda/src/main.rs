@@ -58,6 +58,15 @@ impl bespoke_serve::Backend for LingBackend {
     fn checkpoints(&self) -> Vec<usize> {
         self.m.checkpoints()
     }
+    fn checkpoint_bytes(&mut self, pos: usize) -> Option<usize> {
+        Some(self.m.state_bytes(pos))
+    }
+    fn export_checkpoint(&mut self, pos: usize) -> Result<Option<Vec<u8>>> {
+        Ok(Some(self.m.export_state(pos)?))
+    }
+    fn import_checkpoint(&mut self, tokens: &[u32], data: &[u8]) -> Result<()> {
+        self.m.import_state(tokens, data)
+    }
     /// Back to the latest checkpoint inside the common prefix with `prompt` (KDA state copied back), else a reset.
     fn restore(&mut self, prompt: &[u32], max_pos: usize) -> Result<usize> {
         let best = self.m.checkpoints().into_iter()

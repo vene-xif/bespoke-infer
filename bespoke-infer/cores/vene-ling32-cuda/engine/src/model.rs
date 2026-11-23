@@ -827,6 +827,49 @@ impl Model {
         self.dev.sync()
     }
 
+    /// The sequence state at checkpoint `pos` as bytes (the prompt cache parks it in host RAM): the KDA snapshot, then
+    /// every MLA layer's latent rows [0, pos).
+    pub fn export_state(&self, pos: usize) -> Result<Vec<u8>> {
+        let buf = self.snaps.iter().find(|&&(p, _)| p == pos).map(|&(_, b)| b).context("no checkpoint at that position")?;
+        let mut out: Vec<u8> = self.dev.dtoh(buf, self.snap_bytes())?;
+        for l in &self.layers {
+            if let Attn::Mla(m) = &l.attn {
+                out.extend(self.dev.dtoh::<u8>(m.cache, pos * LAT_ROW)?);
+            }
+        }
+        Ok(out)
+    }
+    pub fn state_bytes(&self, pos: usize) -> usize {
+        self.snap_bytes() + self.layers.iter().filter(|l| matches!(l.attn, Attn::Mla(_))).count() * pos * LAT_ROW
+    }
+    /// Load a state written by `export_state`; the sequence becomes `tokens`, with a checkpoint at its end.
+    pub fn import_state(&mut self, tokens: &[u32], data: &[u8]) -> Result<()> {
+        let pos = tokens.len();
+        let n_mla = self.layers.iter().filter(|l| matches!(l.attn, Attn::Mla(_))).count();
+        let sb = self.snap_bytes();
+        ensure!(data.len() == sb + n_mla * pos * LAT_ROW, "checkpoint size {} for {pos} tokens", data.len());
+        ensure!(pos <= self.max_ctx, "checkpoint of {pos} tokens > context {}", self.max_ctx);
+        self.reset()?;
+        let (a, b) = self.snap_layer_bytes();
+        let mut off = 0;
+        for l in &self.layers {
+            if let Attn::Kda(k) = &l.attn {
+                self.dev.htod(k.state, &data[off..off + a])?;
+                self.dev.htod(k.tails, &data[off + a..off + a + b])?;
+                off += a + b;
+            }
+        }
+        for l in &self.layers {
+            if let Attn::Mla(m) = &l.attn {
+                self.dev.htod(m.cache, &data[off..off + pos * LAT_ROW])?;
+                off += pos * LAT_ROW;
+            }
+        }
+        self.n_past = pos;
+        self.tokens = tokens.to_vec();
+        self.snapshot()
+    }
+
     /// hy_plan2's counters since the last call (picks, uniques, missed uniques, missed picks), reset after.
     pub fn cache_stats(&self) -> Result<[u32; 4]> {
         let Some(ad) = &self.adapt else { return Ok([0; 4]) };
