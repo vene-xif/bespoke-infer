@@ -66,6 +66,28 @@ def _set_kda_gate(M, kda_gate: str) -> None:
     M.chunk_kda, M.fused_recurrent_kda = chunk, recurrent
 
 
+def _blocked_eager(M, block: int = 1024) -> None:
+    """Replace inclusionAI's eager_attention_forward by the same math over blocks of `block` query rows, causal masking
+    built per block (q_len == k_len, no cache), so 20k+ token rows fit: bf16 QK^T, + mask, f32 softmax → bf16, PV."""
+    import torch.nn as tnn
+
+    def fwd(module, query, key, value, attention_mask, scaling, dropout=0.0, **kw):
+        key = M.repeat_kv2(key, module.num_key_value_groups)
+        value = M.repeat_kv2(value, module.num_key_value_groups)
+        L = query.shape[-2]
+        out = torch.empty(query.shape[:-1] + (value.shape[-1],), dtype=query.dtype, device=query.device)
+        neg = torch.finfo(query.dtype).min
+        for q0 in range(0, L, block):
+            q1 = min(L, q0 + block)
+            w = torch.matmul(query[..., q0:q1, :], key[..., :q1, :].transpose(2, 3)) * scaling
+            mask = torch.full((q1 - q0, q1), neg, dtype=w.dtype, device=w.device).triu(q0 + 1)
+            w = w + mask
+            w = tnn.functional.softmax(w, dim=-1, dtype=torch.float32).to(query.dtype)
+            out[..., q0:q1, :] = torch.matmul(w, value[..., :q1, :])
+        return out.transpose(1, 2).contiguous(), None
+    M.eager_attention_forward = fwd
+
+
 def dequant_fp8(w: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
     """FP8 [out, in] with block scales [ceil(out/128), ceil(in/128)] -> F32 (exact product)."""
     out, inn = w.shape
@@ -278,6 +300,9 @@ class Harness:
         return h.pin_memory() if self.device.startswith("cuda") else h
 
     def causal_mask(self, b: int, L: int) -> torch.Tensor:
+        if getattr(self.ck, "blocked_attn", False):
+            # the blocked attention masks per block; the KDA layers only need a 4-D tensor of the right shape
+            return torch.zeros((1, 1, 1, L), device=self.device, dtype=torch.bfloat16).expand(b, 1, 1, L)
         m = torch.full((L, L), torch.finfo(torch.bfloat16).min, device=self.device, dtype=torch.bfloat16).triu(1)
         return m.view(1, 1, L, L).expand(b, 1, L, L)
 
