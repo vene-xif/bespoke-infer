@@ -127,6 +127,14 @@ fn main() -> Result<()> {
                 times.sort_by(|a, b| a.partial_cmp(b).unwrap());
                 let med = times[times.len() / 2];
                 eprintln!("depth {d:7}: {seqs} seq: {med:.1} ms per step (median of {steps}), {:.1} tok/s aggregate", seqs as f64 * 1e3 / med);
+                if e.prof {
+                    let mut v: Vec<_> = e.profile.iter().map(|(k, v)| (*k, *v)).collect();
+                    v.sort_by(|a, b| b.1 .0.partial_cmp(&a.1 .0).unwrap());
+                    for (k, (ns, c)) in v.iter().take(12) {
+                        eprintln!("   {k:16} {:8.2} ms/step {c:6}", ns / 1e6 / steps as f64);
+                    }
+                    e.profile.clear();
+                }
             }
         }
         Cmd::StateCheck { tokens, prompt, steps } => {

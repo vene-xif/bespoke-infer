@@ -787,7 +787,7 @@ impl Engine {
             Kind::Full(i) => (0u32, i as u32, c.pool.addr, 0u32, 0u32),
             Kind::Swa(i) => (1u32, i as u32, c.rings.addr, 1u32, hp.window as u32),
         };
-        let p = g.pipe("attn", &[])?;
+        let p = g.pipe(if std::env::var("AUX_ATTN1").is_ok() { "attn" } else { "attn2" }, &[])?;
         let push = Push::new()
             .p(b.q.addr)
             .p(b.tab.addr)
