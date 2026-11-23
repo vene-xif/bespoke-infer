@@ -1008,12 +1008,8 @@ fn as_bytes<T: Copy>(v: &[T]) -> &[u8] {
 impl Model {
     /// y [rows][m.n] f32 = xh [rows][m.k] f16 . m (tensor-core GEMM, K-quant tiles dequantized in shared memory)
     fn gemm(&self, m: &Mat, xh: u64, rows: usize, y: u64) -> Result<()> {
-        let pf = self.pf.as_ref().unwrap();
-        let items: Vec<GgWork> = (0..rows.div_ceil(128)).map(|i| GgWork { w: m.w, row0: (i * 128) as i32, rows: (rows - i * 128).min(128) as i32 }).collect();
-        ensure!(items.len() <= pf.max_items);
-        self.dev.htod(pf.work, as_bytes(&items))?;
-        self.dev.launch(&format!("lg_gemm_{}", suffix(m.ty)?), (m.n.div_ceil(128) as u32, items.len() as u32, 1), 256, 0,
-                        &[A::P(pf.work), A::P(xh), A::P(y), A::I(m.n as i32), A::I(m.k as i32), A::L(m.row_bytes as i64), A::P(0)])
+        self.dev.launch(&format!("lg_dense_{}", suffix(m.ty)?), (m.n.div_ceil(128) as u32, rows.div_ceil(128) as u32, 1), 256, 0,
+                        &[A::P(m.w), A::P(xh), A::P(y), A::I(m.n as i32), A::I(m.k as i32), A::L(m.row_bytes as i64), A::I(rows as i32)])
     }
 
     fn to_f16(&self, x: u64, n: usize, y: u64) -> Result<()> {
@@ -1058,9 +1054,15 @@ impl Model {
                     self.gemm(&k.f, xh, c, pf.f)?;
                     self.gemm(&k.g, xh, c, pf.g)?;
                     self.gemm(&k.b, xh, c, pf.bl)?;
+                    // conv in parallel over (row, channel) into o / on scratch (q -> mo region is too small: use fg / fu / gu),
+                    // then the tails, then back over the raw projections
                     for (j, x) in [pf.q, pf.k, pf.v].into_iter().enumerate() {
-                        self.dev.launch("ling_conv_silu", (d.div_ceil(256) as u32, 1, 1), 256, 0,
-                                        &[A::P(x), A::I(c as i32), A::I(d as i32), A::P(k.conv[j]), A::P(k.tails + (j * 3 * d * 4) as u64), A::P(x)])?;
+                        let tail = k.tails + (j * 3 * d * 4) as u64;
+                        self.dev.launch("ling_conv_par", ((c * d).div_ceil(256) as u32, 1, 1), 256, 0,
+                                        &[A::P(x), A::I(c as i32), A::I(d as i32), A::P(k.conv[j]), A::P(tail), A::P(pf.gu)])?;
+                        self.dev.launch("ling_conv_tail", (d.div_ceil(256) as u32, 1, 1), 256, 0,
+                                        &[A::P(x), A::I(c as i32), A::I(d as i32), A::P(tail)])?;
+                        self.dev.dtod(x, pf.gu, c * d * 4)?;
                     }
                     self.dev.launch("ling_sigmoid", ((c * nh).div_ceil(256) as u32, 1, 1), 256, 0, &[A::P(pf.bl), A::I((c * nh) as i32), A::P(pf.beta)])?;
                     // o written over f (each row's f is read before its o is written)

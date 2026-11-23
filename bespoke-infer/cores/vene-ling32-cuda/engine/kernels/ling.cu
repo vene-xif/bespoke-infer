@@ -922,3 +922,49 @@ extern "C" __global__ void ling_fa_fin(const float* __restrict__ O, const float*
     const float l = L[th];
     mo[i] = (l > 0.f ? O[i] / l : 0.f) * hy_sigmoid(gate[th]);
 }
+
+// lg_gemm over one weight matrix without a work list: item = 128-row block blockIdx.y of M rows (no host upload / sync)
+#define LG_GEMM_DENSE(NAME, T)                                                                                                     \
+    extern "C" __global__ void __launch_bounds__(256) lg_dense_##NAME(unsigned long long w, const half* x, float* y, int N, int K, \
+                                                                      long row_bytes, int M)                                       \
+    {                                                                                                                              \
+        __shared__ GgWork it;                                                                                                      \
+        if (threadIdx.x == 0) { it.w = w; it.row0 = blockIdx.y * 128; it.rows = min(128, M - (int) blockIdx.y * 128); }           \
+        __syncthreads();                                                                                                           \
+        lg_gemm_body<T>(&it - blockIdx.y, x, y, N, K, row_bytes, nullptr);                                                         \
+    }
+LG_GEMM_DENSE(q4_k, GT_Q4_K)
+LG_GEMM_DENSE(q6_k, GT_Q6_K)
+
+// Causal conv (kernel 4) + SiLU over T rows, parallel over (row, channel): out[t] = silu(sum_j w[j] x[t - 3 + j]), rows
+// before the chunk from the tail state[3][C]; x and out distinct. ling_conv_tail then stores the last 3 inputs.
+extern "C" __global__ void ling_conv_par(const float* __restrict__ x, int T, int C, const float* __restrict__ w,
+                                         const float* __restrict__ state, float* __restrict__ out)
+{
+    const long i = (long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long) T * C) return;
+    const int t = (int) (i / C), c = (int) (i % C);
+    float y = 0.f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+    {
+        const int tt = t - 3 + j;
+        const float xv = tt >= 0 ? x[(size_t) tt * C + c] : state[(size_t) (3 + tt) * C + c];
+        y = fmaf(w[4 * c + j], xv, y);
+    }
+    out[i] = ling_silu(y);
+}
+extern "C" __global__ void ling_conv_tail(const float* __restrict__ x, int T, int C, float* __restrict__ state)
+{
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    float s[3];
+#pragma unroll
+    for (int j = 0; j < 3; ++j)
+    {
+        const int tt = T - 3 + j;
+        s[j] = tt >= 0 ? x[(size_t) tt * C + c] : state[(size_t) (j + T) * C + c];
+    }
+#pragma unroll
+    for (int j = 0; j < 3; ++j) state[(size_t) j * C + c] = s[j];
+}
