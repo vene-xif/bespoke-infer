@@ -23,6 +23,11 @@ d/r); re-calibrating the draft cutoff / max K on the new verify curve is the nex
 **Hy4-Flash track (2026-11-20, active):** new core `vene-hy4-cuda` (Maya-M GGUF): KL vs Maya at its floor; prompt
 1,181-1,213 tok/s at 8k, 1,092 at 32k (Maya 148); decode 25-29 tok/s (Maya ~13). Serving not wired yet. LOG H-001..H-010.
 
+**aux1 Inkling 2 track (2026-11-23, new):** core `aux-inkling2-vulkan` (Inkling 2 Mini, unsloth UD-IQ3_XXS) on both
+RX 580s, layer split at 12, elastic paged KV with prefix sharing, parking to host RAM, two pipelined microbatches,
+8 concurrent sequences behind the OpenAI API. Quality within llama.cpp's own noise; decode 15 tok/s single, 34 tok/s
+at 8 sequences; 245k-token KV pool (rotated 6-bit KV). Handoff: `docs/plans/aux-inkling2-core.md`.
+
 ## Numbers (gate g15, depth.sh h2h interleaved, seeds 11 / 22, 2026-11-20, LOG L-240)
 
 | | Strata (g15) | Bespoke (g15) | Bespoke (g14, 2026-11-19) |
