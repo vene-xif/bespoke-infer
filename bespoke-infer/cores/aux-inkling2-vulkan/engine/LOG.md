@@ -235,3 +235,30 @@
 - **Verdict:** ADOPTED
 - **Why:** both formats inside G2; the log-position path matches the reference past its floor.
 - **Commit:** this commit
+
+## L-014 · mmv6: expert mat-vecs at 2x (lane per 32-weight group, padded activations)
+
+- **Date:** 2026-11-23
+- **Change:** `mmv6`, a batch-1 mat-vec for the expert formats (IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS gate_up, NVFP4 /
+  IQ4_NL down): a wave covers 8 rows with 8 lanes per row; a lane decodes whole 32-weight groups (block scales once per
+  group), the 8 lanes of a row read one superblock's fields together; codebook / value tables and the activations in
+  shared memory, the activations padded by 2 floats per 32 so the 8 lanes of a row (groups 128 bytes apart) fall in
+  different banks. Autotuner candidates 3000 + waves (4, 8); tuning keys carry a candidate-set version (re-tune on
+  change). Startup waits up to 15 s for VRAM held by a just-exited process before sizing the pool.
+- **Setup:** aux, `bench-mmv` (8 expert pairs, 20 reps), `bench-depth`, `forward --chunk 1` (decode path) vs the deep
+  reference, multi-check, state-check.
+- **Result:**
+  - bench-mmv: IQ2_S 49 -> 92 GB/s, IQ3_XXS 51 -> 112, NVFP4 down 67 -> 145 (previous best per shape -> mmv6).
+    Knock-outs: loads only 120-132 GB/s (the ceiling of this access pattern), no codebook lookups +0-1 %.
+  - The cause of the plateau was LDS bank conflicts: unpadded, the 8 lanes of a row read x at a 128-byte stride (one
+    bank), an 8-way conflict on every activation read; padding alone took IQ2_S 53 -> 88 GB/s. Instruction cuts
+    (sign via OR, rolled loops) changed nothing until then; a sign-mask table (random 16-byte LDS reads) was 0.6x.
+  - profile (ms/token): moe_gate_up 14.8 -> 7.35, moe_down 8.5 -> 4.3.
+  - decode at depth 0: 1 seq 63.1 -> 51.0 ms (19.6 tok/s); 4 seqs 29.8 -> 41.4 tok/s; 8 seqs 34 -> 55.1 tok/s.
+  - decode-path logits (1,024 positions of `deep`): KL 0.0051, top-1 96.5 % (prefill path on the same block: 0.0046).
+    G3 multi-check and G4 state-check bit-identical.
+- **Verdict:** ADOPTED (the autotuner picks mmv6 for every expert tensor)
+- **Why:** 2x on the largest decode bucket, numerics at the floor.
+- **Next:** the same bank-conflict audit for mmv4 / mmv3 (q, o, head: 57-60 GB/s); loads-only ceiling (field loads at
+  superblock stride) caps mmv6 at ~120-130 GB/s.
+- **Commit:** this commit

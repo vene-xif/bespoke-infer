@@ -9,20 +9,16 @@ use std::collections::BTreeMap;
 
 /// Kernel choice for a mat-vec: 0 = mmv (one row per wave, global loads), 1..=64 = mmv3 with that many rows per
 /// workgroup, 100 + r = mmv4 (batch 1, x reused across r rows), 1000 + 10 r + i = persistent mmv4 with
-/// PERSIST_WGS[i] workgroups looping over the (row block, pair) items; 2000 + 10 gpt + nblk_index = mmv5 (IQ formats,
-/// batch 1) with gpt groups per lane and MMV5_NBLK[nblk_index] row blocks per workgroup.
+/// PERSIST_WGS[i] workgroups looping over the (row block, pair) items; 3000 + waves = mmv6 (batch 1, expert formats IQ2_* / IQ3_XXS / IQ4_NL / NVFP4: 8 lanes
+/// per row, a lane per 32-weight group, x padded in shared memory) with `waves` waves per workgroup.
 pub type Choice = u32;
 
 pub const PERSIST_WGS: [u32; 3] = [72, 144, 288];
-pub const MMV5_NBLK: [u32; 4] = [1, 2, 4, 8];
-
-/// (pipeline spec, grid) of an mmv5 choice
-pub fn mmv5_choice(t: &Tensor, moe: bool, c: Choice, pairs: u32) -> (Vec<u32>, (u32, u32, u32)) {
-    let gpt = (c - 2000) / 10;
-    let nblk = MMV5_NBLK[((c - 2000) % 10) as usize];
-    let (sp, rows) = gpu::mmv5_spec(t.k(), gpt, nblk);
-    let wgs = t.rows().div_ceil(rows) as u32;
-    (vec![t.fmt, moe as u32, sp[0], sp[1], sp[2]], (wgs.min(32768), wgs.div_ceil(32768), if moe { pairs } else { 1 }))
+/// (pipeline spec, grid) of an mmv6 choice
+pub fn mmv6_choice(t: &Tensor, moe: bool, c: Choice, pairs: u32) -> (Vec<u32>, (u32, u32, u32)) {
+    let wv = c - 3000;
+    let wgs = t.rows().div_ceil(8 * wv as usize) as u32;
+    (vec![t.fmt, moe as u32, (t.k() / 32) as u32, 1, wv, 64 * wv, 0, 0, 2, 0], (wgs.min(32768), wgs.div_ceil(32768), if moe { pairs } else { 1 }))
 }
 
 /// (pipeline spec, workgroup grid) of an mmv4 choice for `items` (row blocks x pairs) work items
@@ -68,8 +64,11 @@ fn mk_push(t: &Tensor, x: &crate::gpu::Slice, y: &crate::gpu::Slice, tick: &crat
         .p(tabs)
 }
 
+/// Bump when the candidate set changes, so cached choices are re-tuned.
+const CANDIDATES_VERSION: u32 = 4;
+
 pub fn key(t: &Tensor, moe: bool, nb: u32) -> String {
-    format!("f{}-k{}-m{}-rb{}-{}-nb{}", t.fmt, t.k(), t.rows(), t.row_bytes, if moe { "moe" } else { "dense" }, nb)
+    format!("v{CANDIDATES_VERSION}-f{}-k{}-m{}-rb{}-{}-nb{}", t.fmt, t.k(), t.rows(), t.row_bytes, if moe { "moe" } else { "dense" }, nb)
 }
 
 impl Tune {
@@ -118,11 +117,9 @@ pub fn tune_one(g: &Gpu, t: &Tensor, moe: bool, nb: u32, tabs: u64, ones: u64) -
             cands.push(r);
         }
     }
-    if (nb == 1 || moe) && gpu::is_iq(t.fmt) && t.k() % 32 == 0 {
-        for gpt in [2u32, 3, 4] {
-            for i in 0..MMV5_NBLK.len() as u32 {
-                cands.push(2000 + 10 * gpt + i);
-            }
+    if (nb == 1 || moe) && gpu::mmv6_fmt(t.fmt) && t.k() % 32 == 0 && t.k() <= 8192 {
+        for wv in [4u32, 8] {
+            cands.push(3000 + wv);
         }
     }
     if nb == 1 || moe {
@@ -137,8 +134,8 @@ pub fn tune_one(g: &Gpu, t: &Tensor, moe: bool, nb: u32, tabs: u64, ones: u64) -
         let (pipe, wgs) = if c == 0 {
             (g.pipe("mmv", &[t.fmt, if moe { 1 } else { nb }, moe as u32, 0])?, m)
         } else if c >= 100 {
-            let (spec, grid) = if c >= 2000 { mmv5_choice(t, moe, c, pairs) } else { mmv4_choice(t, moe, c, pairs) };
-            let p = g.pipe(if c >= 2000 { "mmv5" } else { "mmv4" }, &spec)?;
+            let (spec, grid) = if c >= 3000 { mmv6_choice(t, moe, c, pairs) } else { mmv4_choice(t, moe, c, pairs) };
+            let p = g.pipe(if c >= 3000 { "mmv6" } else { "mmv4" }, &spec)?;
             let push = mk_push(t, &x, &y, &tick, &ids, ones, tabs, k, m, if moe { pairs } else { nb });
             let mut rec = Rec::new(g, false)?;
             rec.begin(g, true)?;

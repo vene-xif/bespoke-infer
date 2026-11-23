@@ -17,11 +17,13 @@ verdict: rejected
 23-31 GB/s for every groups-per-lane (2/3/4) and row-blocks (1/2/4/8) variant; naive mmv 49-51 GB/s.
 
 ## Why it worked or failed
-Not yet confirmed by ISA. Likely: each lane issues ~7 tiny u8/u16 loads per group at an 82-98 byte stride, so a
-load instruction spans up to 64 cache lines, where the naive kernel's lanes read consecutive bytes of one row.
+Revised by mmv6 (same day): the likely cause is LDS bank conflicts on the activation reads — lanes of a row read x
+at a stride of GPT x 128 bytes, all in one bank. mmv6 with the same per-group decode but padded x reached 2x the naive
+kernel (`2026-11-23_inkling2-mmv6-iq-group-padded_attempt01.md`). The first guess (uncoalesced field loads) was wrong:
+mmv6's loads-only knock-out runs at 120-132 GB/s with the same field-load pattern.
 
 ## When to apply
 —
 
 ## When not to apply
-Per-lane global field loads at superblock stride; stage rows with coalesced quads first (docs/plans/aux-inkling2-optimizations.md §2).
+Unpadded shared activations read by lanes at a multiple of 128 bytes (see hardware/gfx803/lds-banks.md).

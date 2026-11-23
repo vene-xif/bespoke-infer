@@ -171,24 +171,14 @@ impl Gpu {
             .timeline_semaphore(true);
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default().subgroup_size_control(true).compute_full_subgroups(true);
         let core = vk::PhysicalDeviceFeatures::default().shader_int16(true).shader_int64(true);
-        let mut exts = vec![c"VK_EXT_external_memory_host".as_ptr()];
-        // shared-memory float atomics (mmv5 row sums)
-        let avail = unsafe { ii.enumerate_device_extension_properties(pdev)? };
-        let has_af = avail.iter().any(|e| unsafe { CStr::from_ptr(e.extension_name.as_ptr()) } == c"VK_EXT_shader_atomic_float");
-        let mut af = vk::PhysicalDeviceShaderAtomicFloatFeaturesEXT::default().shader_shared_float32_atomic_add(true);
-        if has_af {
-            exts.push(c"VK_EXT_shader_atomic_float".as_ptr());
-        }
-        let mut info = vk::DeviceCreateInfo::default()
+        let exts = [c"VK_EXT_external_memory_host".as_ptr()];
+        let info = vk::DeviceCreateInfo::default()
             .enabled_extension_names(&exts)
             .queue_create_infos(&qinfo)
             .enabled_features(&core)
             .push_next(&mut f11)
             .push_next(&mut f12)
             .push_next(&mut f13);
-        if has_af {
-            info = info.push_next(&mut af);
-        }
         let device = unsafe { ii.create_device(pdev, &info, None) }.with_context(|| format!("creating device {name}"))?;
         let cq = unsafe { device.get_device_queue(qf, 0) };
         let tq = unsafe { device.get_device_queue(qf, nq - 1) };
@@ -461,17 +451,9 @@ pub fn mmv4_spec(row_bytes: usize, k: usize, r: usize) -> [u32; 3] {
     [r as u32, rw as u32, (k / 8).div_ceil(256) as u32]
 }
 
-/// mmv5 (IQ formats, batch 1) specialization: [groups per row, groups per lane, row blocks per workgroup] and the
-/// rows one workgroup covers
-pub fn mmv5_spec(k: usize, gpt: u32, nblk: u32) -> ([u32; 3], usize) {
-    let g = (k / 32) as u32;
-    let tpr = g.div_ceil(gpt);
-    let rpb = 256 / tpr;
-    ([g, gpt, nblk], (rpb * nblk) as usize)
-}
-
-pub fn is_iq(fmt: u32) -> bool {
-    (6..=9).contains(&fmt)
+/// Formats mmv6 decodes (IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ4_NL / NVFP4)
+pub fn mmv6_fmt(fmt: u32) -> bool {
+    (6..=11).contains(&fmt)
 }
 
 /// Little-endian push constants with scalar layout (u64 aligned to 8, 32-bit to 4).

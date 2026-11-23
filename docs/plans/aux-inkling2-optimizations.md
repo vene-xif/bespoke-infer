@@ -9,14 +9,15 @@ Where the time goes, why, and what to try next, with the evidence for each claim
 **Decode, one sequence** reads ~3.2 GB of weights per token: attention projections + router 1.34 GB (48 slot
 visits x ~28 MB), experts 1.27 GB (8 x ~3.3 MB x 48), loop control gates 0.23 GB (24 visits x 9.4 MB), head 0.32 GB.
 The layer split makes the two cards run one after the other for a single stream, so the floor is
-3.2 GB / 256 GB/s = **12.3 ms/token (~81 tok/s)**. Measured: **63 ms/token** (~20 % of the roofline).
+3.2 GB / 256 GB/s = **12.3 ms/token (~81 tok/s)**. Measured: **63 ms/token** (~20 % of the roofline); 51 ms after
+L-014 (~24 %).
 
 Profile at depth 0 (ms per token; before the barrier groups of L-013, which took 65.4 -> 63.1):
 
 | Bucket | ms | Achieved | Floor at 256 GB/s |
 |---|---|---|---|
-| expert gate_up mat-vecs (IQ2_S / IQ2_XS / IQ2_XXS / IQ3_XXS) | 14.8 | ~45 GB/s | 2.6 |
-| expert down mat-vecs (NVFP4 / IQ4_NL) | 8.5 | ~67 GB/s | 2.2 |
+| expert gate_up mat-vecs (IQ2_S / IQ2_XS / IQ2_XXS / IQ3_XXS) | 14.8 -> 7.35 (L-014) | ~45 -> ~100 GB/s | 2.6 |
+| expert down mat-vecs (NVFP4 / IQ4_NL) | 8.5 -> 4.3 (L-014) | ~67 -> ~145 GB/s | 2.2 |
 | head (Q5_K, 318 MB) | 5.1 | ~62 GB/s | 1.2 |
 | q / gate / o projections (Q8_0 / Q6_K) | ~8.7 | 90-140 GB/s | ~4 |
 | router (F32), k / v / rel / sink | ~4 | 25-60 GB/s | ~0.5 |
@@ -29,49 +30,33 @@ floor ~19 ms/step (~420 tok/s); measured 234 ms/step (34 tok/s, ~8 %).
 grouped expert GEMM runs at ~0.9 TFLOPS (15 % of one card).
 **Depth:** KV reads at 131k add ~9 ms/token at the floor (q8), measured +30 ms.
 
-## 2. Why the IQ expert mat-vecs are slow (the main item)
+## 2. Expert mat-vecs (IQ gate_up, NVFP4 / IQ4_NL down) — DONE first pass (LOG L-014)
 
-- **Format cost.** IQ2_* / IQ3_XXS store each 8 (IQ3: 4) weights as an index into a codebook (256-2048 entries),
-  plus sign bits (IQ2_XS / IQ2_XXS / IQ3_XXS: a 7-bit index into a sign table), a 4-bit scale per 32 and an f16 per
-  256 (ggml `dequantize_row_iq2_*`, our `shaders/dq.glsl`). Decoding 8 weights is: unaligned byte field extraction,
-  grid lookup (8 bytes), sign fetch, two-level scale, 8 byte->float conversions, 8 sign flips, 8 FMAs:
-  ~8-12 instructions per weight; plain 4-bit formats need ~3-4.
-- **The card's balance.** gfx803: 36 CU x 64 lanes x 1.36 GHz = ~3.1 T lane-instructions/s against 256 GB/s. At
-  ~2.75 bits per weight memory delivers ~745 G weights/s, so the budget is ~4 instructions per weight. There is no
-  packed fp16 and no int8 dot product (kernel-kb `hardware/gfx803/device.md`), so every weight is its own convert +
-  FMA. CUDA / RDNA hide this with dp4a / dot4 (4 MACs per instruction) and more ALU per byte (3090: ~38 FLOP/byte
-  vs ~24 here); llama.cpp's MMQ path expands IQ weights to int8 for exactly that.
-- **Measured.** `bench-mmv` (kernel-kb `records/2026-11-23_inkling2-mmv3-row-staging_attempt01.md`): staging the
-  raw row bytes into LDS alone reaches 120-145 GB/s; decoding cuts that to 37-50 GB/s. Knock-outs: removing the
-  codebook lookups +0-13 %, constant x +15-20 %. The RADV ISA (`RADV_DEBUG=shaders`) showed the staging loop waiting
-  on each load and the decode loop stalling on its own activation loads (fixed in mmv4, which helped Q8_0 / NVFP4,
-  not IQ). Best IQ2_S kernel today: the naive `mmv` (one wave per row, global byte loads) at ~49 GB/s.
-- **mmv5 (2026-11-23, rejected as written).** One lane per 32-weight group (2-4 groups per lane), block scales once
-  per group, x staged once per workgroup in LDS, codebook in LDS amortized over 1-8 row blocks, row sums by shared
-  float atomics. Correct (selftest, all four IQ formats) but **23-31 GB/s**, half the naive kernel. Likely reasons
-  (not yet confirmed with ISA): each lane issues ~7 tiny loads (u8 / u16) per group at a 82-98 byte stride, so one
-  load instruction touches up to 64 different cache lines (the naive kernel's lanes read consecutive bytes of one
-  row); and per-lane work grew while lanes per row fell.
-
-### Ideas to fix (in order)
-
-1. **Coalesced field loads.** Keep lane-per-group decoding but load the superblock fields cooperatively: lanes read
-   whole 16-byte quads of the rows into LDS (mmv4's staging, measured at 120-145 GB/s), then each lane decodes its
-   group from LDS with aligned word reads (`s8x8`-style funnel shifts), one scale computation per group. Combines
-   mmv4's memory side with mmv5's per-group decode.
-2. **Cheaper sign / grid math.** Per 4 weights: expand 4 sign bits to a byte mask with one multiply
-   (`(s * 0x00204081) & 0x01010101`, then `* 0xFF`), negate grid bytes in a register (`(g ^ m) + (m & 0x01010101)`,
-   no carries since IQ grid values are >= 8), then `v_cvt_f32` of sign-extended bytes (`bitfieldExtract`): ~2.5 ops
-   per weight instead of ~4.
-3. **Rows per lane.** Reuse each lane's decoded x across 2 rows of the same expert only helps batched decode; for
-   batch 1, reuse x registers across rows (mmv4) and keep decode per weight minimal.
-4. **Check the ISA for each variant** before measuring (`RADV_DEBUG=shaders`, count instructions per group, look
-   for `s_waitcnt vmcnt(0)` inside loops and scratch use).
-5. **If 1-4 stay under ~80 GB/s:** a lossless re-layout at load into word-aligned fixed-size records per 32
-   weights (indices, resolved signs, precomputed scale): +15-20 % expert bytes (~0.5 GB per card, KV pool ~245k ->
-   ~190k tokens at k6v6). Owner decision.
-6. **Not by default:** integer activations (llama.cpp's CPU path quantizes x to q8_K) to use `v_mad_u32_u24` /
-   `v_sad_u8` tricks — adds rounding error to a model whose outputs already sit at the reference's noise floor.
+- **State:** `mmv6` (8 lanes per row, lane per 32-weight group, tables + padded x in LDS) runs every expert tensor:
+  IQ2_S 49 -> 92 GB/s, IQ3_XXS 51 -> 112, NVFP4 down 67 -> 145. Profile: gate_up 14.8 -> 7.35 ms/token, down 8.5 ->
+  4.3. Decode 63.1 -> 51.0 ms/token (1 seq), 29.8 -> 41.4 tok/s (4), 34 -> 55.1 tok/s (8).
+- **What the plateau really was.** Every IQ kernel sat at ~50 GB/s. The format-cost argument (below) was plausible
+  but the measurements disagreed: removing instructions changed nothing. The cause was LDS bank conflicts on the
+  activation reads — the 8 lanes of a row read x 128 bytes apart (one bank); padding x by 2 floats per 32 gave
+  +65-80 % on its own (kernel-kb `hardware/gfx803/lds-banks.md`). mmv5's failure had the same cause.
+- **Format cost (still true, now secondary).** IQ2_* / IQ3_XXS store 8 (IQ3: 4) weights as a codebook index plus sign
+  bits (raw or a 7-bit index into ksigns), a 4-bit scale per 32 and an f16 per 256. Final ISA: ~9 instructions per
+  weight incl. addressing; gfx803 has ~4 per weight at full bandwidth (36 CU x 64 lanes x 1.34 GHz vs 256 GB/s at
+  ~2.75 bpw; no packed fp16, no int8 dot). The knock-outs now put decode math + x reads at ~25 % of the time.
+- **Remaining headroom:** loads only reaches 120-132 GB/s (each lane issues ~5-7 u8 / u16 field loads per group with a
+  64-bit address add each — gfx8 flat loads have no immediate offset). Ideas:
+  1. Wider field loads: load a group's fields as aligned u32s (row bases are 2-aligned for IQ2_S / IQ2_XS; handle
+     the misalignment once per row), or have the 8 lanes of a row load the superblock cooperatively as u32s and
+     exchange through LDS / DPP.
+  2. Fewer address computations: one 64-bit base per superblock, 32-bit offsets via `buffer` descriptors (gfx8
+     `buffer_load` has an immediate offset) — needs descriptor-bound weights in the engine.
+  3. Sign handling at ~3 ops per weight (shift, and, or); a bfi form (shift + bfi) would save one if ACO emits it.
+  4. Lossless re-layout at load (word-aligned records, resolved signs; +15-20 % bytes, KV pool ~245k -> ~190k at
+     k6v6) only if 1-3 stall below ~110 GB/s. Owner decision.
+  5. Not by default: integer activations (adds rounding error to outputs now at the reference's noise floor).
+- **Audit the other mat-vecs for the same bank conflict:** q (Q8_0 / Q6_K, ~56 GB/s), head (Q5_K, ~58 GB/s, 5.1
+  ms/token) run mmv3 / mmv4; a generic-dq8 fallback in mmv6's layout was slower (31-50 GB/s), so they need their
+  own group decoders or a padded-x mmv4.
 
 ## 3. Too many small kernels (~21 ms/token of overhead)
 
@@ -119,6 +104,7 @@ grouped expert GEMM runs at ~0.9 TFLOPS (15 % of one card).
 ## 7. Done / rejected so far (do not redo without a reason)
 
 - Done: autotuned kernel choice per shape (L-009), mmv4 (L-011), attn2 (L-011), replay (L-011, no speed change),
-  barrier groups (L-013), 6-bit rotated KV (L-012).
-- Rejected: mmv2 tile-by-tile staging (3x slower), activations in LDS for mmv3, codebooks via L1, persistent mmv4,
-  mmv5 as written (above) — all in `kernel-kb/deadends.md`.
+  barrier groups (L-013), 6-bit rotated KV (L-012), mmv6 expert mat-vecs (L-014).
+- Rejected: mmv2 tile-by-tile staging (3x slower), activations in LDS for mmv3 (unpadded — worth retrying padded),
+  codebooks via L1, persistent mmv4, mmv5 (bank conflicts), a sign-mask table in LDS (0.6x), mmv6's generic dq8 path
+  for non-expert formats — all in `kernel-kb/deadends.md`.

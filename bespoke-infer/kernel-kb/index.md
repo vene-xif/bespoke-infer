@@ -24,4 +24,5 @@ records/2026-11-23_inkling2-mmv2-tiled-lds_attempt01.md | gfx803 | refine | tile
 records/2026-11-23_inkling2-mmv3-row-staging_attempt01.md | gfx803 | refine | whole-row LDS staging: 38-68 GB/s; staging ceiling 140 GB/s, decode loop is the limit
 records/2026-11-23_inkling2-mmv-autotune_attempt01.md | gfx803 | refine | per-shape mmv vs mmv3 choice timed on the card: decode 84 -> 73 ms/token
 records/2026-11-23_inkling2-gemm-prefill_attempt01.md | gfx803 | draft | 64x64 dequant-in-LDS GEMM + grouped experts: prefill 20 -> 95 tok/s, ~0.9 TFLOPS
-records/2026-11-23_inkling2-mmv5-iq-group_attempt01.md | gfx803 | refine | lane per 32-weight IQ group with per-lane global field loads: rejected, 0.5x (uncoalesced)
+records/2026-11-23_inkling2-mmv5-iq-group_attempt01.md | gfx803 | refine | lane per 32-weight IQ group, unpadded x in LDS: rejected, 0.5x (LDS bank conflicts)
+records/2026-11-23_inkling2-mmv6-iq-group-padded_attempt01.md | gfx803 | refine | lane per 32-weight group, x padded in LDS: expert mat-vecs 1.9-2.2x, decode 63 -> 51 ms/token

@@ -221,7 +221,16 @@ impl Card {
     fn new(inst: &Arc<Instance>, pci: &str, idx: usize, model: &Model, xmem: &HostMem, nres: usize, pool_pages: Option<usize>) -> Result<Card> {
         let g = Gpu::open(inst, pci, idx)?;
         let kvf = KvFmt::from_env();
-        let base_used = g.vram_sysfs().map_or(0, |(u, _)| u as usize);
+        // VRAM the driver and others hold before us. A process that just exited (a restart) still shows for a few
+        // seconds while amdgpu frees its buffers: wait up to 15 s for the count to drop below 1 GiB.
+        let mut base_used = g.vram_sysfs().map_or(0, |(u, _)| u as usize);
+        for _ in 0..30 {
+            if base_used < 1 << 30 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            base_used = g.vram_sysfs().map_or(0, |(u, _)| u as usize);
+        }
         let hp = &model.hp;
         let layers: Vec<usize> = if idx == 0 { (0..12).collect() } else { (12..24).collect() };
         let globals: Vec<&str> = if idx == 0 {
@@ -405,9 +414,9 @@ impl K<'_> {
         let g2 = |wgs: usize| ((wgs.min(32768)) as u32, wgs.div_ceil(32768) as u32, if moe { pairs } else { 1 });
         Ok(if ch == 0 {
             (self.g().pipe("mmv", &[t.fmt, if moe { 1 } else { nb }, moe as u32, self.emu_mode(t.fmt)])?, g2(m))
-        } else if ch >= 2000 {
-            let (spec, grid) = crate::tune::mmv5_choice(t, moe, ch, pairs);
-            (self.g().pipe("mmv5", &spec)?, grid)
+        } else if ch >= 3000 {
+            let (spec, grid) = crate::tune::mmv6_choice(t, moe, ch, pairs);
+            (self.g().pipe("mmv6", &spec)?, grid)
         } else if ch >= 100 {
             let (spec, grid) = crate::tune::mmv4_choice(t, moe, ch, pairs);
             (self.g().pipe("mmv4", &spec)?, grid)
