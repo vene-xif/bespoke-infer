@@ -181,7 +181,11 @@ pub fn bench(model: &Model, device: &str) -> Result<()> {
     let x = arena.alloc(&g, 16 * 4608 * 4)?;
     let y = arena.alloc(&g, 16 * 201024 * 4)?;
     let pool = g.fence()?;
-    for (name, moe) in [("output.weight", false), ("blk.0.attn_q.weight", false), ("blk.0.attn_output.weight", false), ("blk.1.ffn_gate_up_exps.weight", true), ("blk.9.ffn_gate_up_exps.weight", true), ("blk.0.ffn_down_exps.weight", true)] {
+    let only = std::env::var("BENCH_ONLY").ok();
+    for (name, moe) in [("blk.0.ffn_gate_inp.weight", false), ("blk.8.loop_q_ctrl_down.weight", false), ("blk.8.loop_q_ctrl_gain.weight", false), ("output.weight", false), ("blk.0.attn_q.weight", false), ("blk.0.attn_output.weight", false), ("blk.1.ffn_gate_up_exps.weight", true), ("blk.9.ffn_gate_up_exps.weight", true), ("blk.0.ffn_down_exps.weight", true)] {
+        if only.as_ref().is_some_and(|o| !name.contains(o.as_str())) {
+            continue;
+        }
         let info = model.gguf.info(name)?.clone();
         let data = model.gguf.bytes(name)?;
         let w = host.alloc(&g, data.len())?;
