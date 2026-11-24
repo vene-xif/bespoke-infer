@@ -44,6 +44,12 @@ pub(crate) fn suffix(ty: GgmlType) -> Result<&'static str> {
 
 /// Expert types served by the generic float kernels (hy_moe_*_f_*; no int8 unit, no prompt-path GEMM, no CPU tier):
 /// other publishers' quants for KL comparisons.
+/// ns between the GPU's polls of the CPU tier's done word (HY4_WAIT_NS, default 256)
+pub(crate) fn wait_ns() -> i32 {
+    static V: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("HY4_WAIT_NS").ok().and_then(|v| v.parse().ok()).unwrap_or(256))
+}
+
 /// blocks per fetch job (HY4_FETCH_BX, default 32): zero-copy reads need many requests in flight
 pub(crate) fn fetch_bx() -> u32 {
     static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
@@ -1622,7 +1628,7 @@ impl Model {
                     (((t * lat) as u32).div_ceil(256).min(64), 1, 1),
                     256,
                     0,
-                    &[A::P(self.cpu_n), A::P(c.res.dev + (DONE_WORD * 4) as u64), A::P(self.win), A::I(il as i32), A::P(c.res.dev), A::P(s.latout), A::I((t * lat) as i32)],
+                    &[A::P(self.cpu_n), A::P(c.res.dev + (DONE_WORD * 4) as u64), A::P(self.win), A::I(il as i32), A::P(c.res.dev), A::P(s.latout), A::I((t * lat) as i32), A::I(wait_ns())],
                 )?;
             }
             self.mm(l.rup.as_ref().unwrap(), s.latout, lat, t, s.y, e, 1.0)?;

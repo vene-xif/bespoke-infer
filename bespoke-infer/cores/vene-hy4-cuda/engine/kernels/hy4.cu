@@ -1377,12 +1377,13 @@ extern "C" __global__ void hy_tick(unsigned* w) { *w += 1u; }
 // wait for the CPU tier's sum of this layer (when it took any picks) and add it: latout[t][i] += y[t][i]
 extern "C" __global__ void __launch_bounds__(256) hy_cpu_wait(const int* __restrict__ cpu_n, volatile const unsigned* done,
                                                               const unsigned* __restrict__ winp, int il, volatile const float* y,
-                                                              float* __restrict__ latout, int n)
+                                                              float* __restrict__ latout, int n, int sleep_ns)
 {
     if (*cpu_n == 0) return;
     const unsigned want = *winp * 64u + (unsigned) il;
+    // every block's thread 0 polls the done word in mapped host memory over PCIe (HY4_WAIT_NS between polls, H-024)
     if (threadIdx.x == 0)
-        while (*done != want) __nanosleep(256);
+        while (*done != want) __nanosleep(sleep_ns);
     __syncthreads();
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) latout[i] += y[i];
 }
