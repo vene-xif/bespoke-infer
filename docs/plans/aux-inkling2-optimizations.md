@@ -99,7 +99,14 @@ known batch-size kernel difference, pipelined exact); G4 bit-identical; `mixed-c
 5. **Card balance** after the PSU fix: card B is the prefill bottleneck (busy ~85 % while A idles ~1/3). Raising B's
    cap is the cheap lever; moving layer 12 to A (+12-14 % prefill) costs ~11-25 % of KV capacity (needs per-card
    full / sliding / conv visit counts instead of the fixed 4 / 20 / 24).
-6. **Smaller items:** server prefill trails offline (203 vs 237 tok/s: chunking / call structure, unanalyzed); the
+6. **Single-card variant (owner wants it measured, 2026-11-24):** the alternative to this box is two independent
+   boxes, each one RX 580 + host RAM running the whole model with a hot-expert cache in VRAM (~55 % of experts
+   resident) and misses computed on the CPU or streamed (JunkInfer / Strata style). Estimate (unverified): ~17-22
+   tok/s per user, ~120-160 tok/s prefill, ~70-80k tokens of KV per box. Test it on AUX1 itself before buying
+   anything: card A only (x16 slot), card B idle, cold experts in AUX1's 32 GB RAM. Compare against the dual-card
+   engine on the same prompts: 1-user decode, 2- and 4-user aggregate decode, short / long prefill, expert hit rate
+   over a real conversation, usable context.
+7. **Smaller items:** server prefill trails offline (203 vs 237 tok/s: chunking / call structure, unanalyzed); the
    residual rare 2-sequence decode divergence (0.007-0.028, ~1 rep in 3, without mmv7; L-023).
 
 ## 7. Validation checklist (run before every deploy)
