@@ -440,3 +440,8 @@
   in 3; also with mmv3 excluded, the batched tune choices unchanged): residual, cause unknown.
 - **Verdict:** ADOPTED
 - **Commit:** this commit
+- **Dead end (same day):** the aligned-dword + funnel-shift loads for IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS groups and
+  Q8_0 blocks made them slower (IQ2_S 150 -> 167 us, IQ3_XXS 147 -> 160 us, Q8_0 attn_output 47.8 -> 53.9 us): these
+  read each byte once already; the gain in Q6_K came from removing redundant reads.
+- **Follow-up:** ctrl gain / forget grouped again on the decode kernels (only the prefill GEMMs raced): decode 1 seq
+  38.8 -> 37.8 ms; mixed-check exact.

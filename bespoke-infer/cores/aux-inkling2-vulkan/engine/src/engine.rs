@@ -1306,12 +1306,19 @@ impl Engine {
             k.mmv_l(rec, lw.get(&format!("loop_{}_ctrl_down.weight", name(j))), c.cg.addr, c.cgate.addr, false, "ctrl_down")?;
         }
         rec.group_end(g);
-        // gain and forget one after the other, not side by side: grouped (no barrier between the two GEMMs, both
-        // reading cgate) they gave nondeterministic prefill logits in mixed loads; root cause unknown (LOG L-020)
+        // gain and forget side by side only on the decode kernels: grouped GEMMs (no barrier between the two, both
+        // reading cgate) gave nondeterministic prefill logits in mixed loads; root cause unknown (LOG L-020)
+        let gf_grouped = !k.pf();
+        if gf_grouped {
+            rec.group_begin_t("L1299d");
+        }
         for (i, &(j, ..)) in cs.iter().enumerate() {
             let c = set(i);
             k.mmv_l(rec, lw.get(&format!("loop_{}_ctrl_gain.weight", name(j))), c.cgate.addr, c.cgain.addr, false, "ctrl_gf")?;
             k.mmv_l(rec, lw.get(&format!("loop_{}_ctrl_forget.weight", name(j))), c.cgate.addr, c.cforget.addr, false, "ctrl_gf")?;
+        }
+        if gf_grouped {
+            rec.group_end(g);
         }
         rec.group_begin_t("L1306");
         for (i, &(_, cur, msg, norm)) in cs.iter().enumerate() {

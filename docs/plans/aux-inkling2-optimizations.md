@@ -1,7 +1,7 @@
 # aux1 Inkling 2 core — optimization plan (state 2026-11-24)
 
 Where the time goes, why, what was tried, and what is left — with the evidence for each claim. Sources: `engine/LOG.md`
-(L-007 .. L-021), `bespoke-infer/kernel-kb` (platform `gfx803`, `deadends.md`), and the tools below. Update this file as
+(L-007 .. L-023), `bespoke-infer/kernel-kb` (platform `gfx803`, `deadends.md`), and the tools below. Update this file as
 items land or die.
 
 Tools (aux1, `~/inkling`): `bench-mmv` (mat-vec GB/s per kernel; `BENCH_ONLY=<name>`), `bench-depth` (decode at a fake
@@ -30,11 +30,11 @@ warmup loop with a sensor log; GPU-hang reproducer).
 
 | Mode | Now | Start of the day | Floor (realistic) |
 |---|---|---|---|
-| Decode 1 seq, depth 0 | 41.0 ms (24 tok/s; card B 75 W) | 63 ms | ~15 ms (3.2 GB at 220 GB/s, cards sequential) |
-| Decode 1 seq, 32k | 48.9 ms | ~80 ms | ~17 ms |
+| Decode 1 seq, depth 0 | 37.8 ms (26.5 tok/s; card B 75 W) | 63 ms | ~15 ms (3.2 GB at 220 GB/s, cards sequential) |
+| Decode 1 seq, 32k | ~45.5 ms | ~80 ms | ~17 ms |
 | Decode 1 seq, 131k | 59.6 ms | ~93 ms | ~23 ms |
-| Decode 8 seqs | ~46 tok/s (172 ms/step; mmv7 dense and MOE opt-in, see 4) | 34 tok/s | ~300 tok/s |
-| Prefill (4k prompt, `forward --pipe`) | 18.7 s (219 tok/s at card B 75 W; 15.2 s at 85 W) | 42.5 s | ~600-800 tok/s at the capped clocks |
+| Decode 8 seqs | ~47 tok/s (171 ms/step; mmv7 dense and MOE opt-in, see 4) | 34 tok/s | ~300 tok/s |
+| Prefill (4k prompt, `forward --pipe`) | 17.3 s (237 tok/s at card B 75 W) | 42.5 s | ~600-800 tok/s at the capped clocks |
 | Prefill via server (pipelined) | ~242-256 tok/s (3.5k-13k prompts) | 73 tok/s | |
 | KV pool | 869 pages (~222k tokens) | 953 pages | |
 
@@ -45,8 +45,11 @@ warmup loop with a sensor log; GPU-hang reproducer).
   dword loads (no gain), sign-mask tables, SiTU fused into the down staging (per-workgroup recompute).
   **Open:** an access pattern that streams whole superblocks without losing to mmv6's direct loads; the gap to 220 GB/s
   is ~1.7x on ~11 ms.
-- Projections q / rel / gate / sink / k / v: ~6.3 ms (~175 GB/s, near the ceiling).
-- Head (Q5_K, 318 MB): ~3.1 ms (~100 GB/s): mmv6; headroom ~2x.
+- Projections q / rel / gate / sink / k / v: q (Q6_K) 46.6 us / visit (124 GB/s) after the byte-oriented K-quant
+  path (LOG L-023); Q8_0 ones ~150-185 GB/s.
+- Head (Q5_K, 318 MB): ~2.0 ms (161 GB/s) after L-023.
+- Expert gate_up (IQ2 / IQ3): loads alone cap the mmv6 pattern at ~120-130 GB/s; aligned + funnel loads made it
+  slower (L-023 dead end).
 - Small stages (controls, mixes, convs, attention chain, norms): ~10 ms after grouping; each stage costs ~2-3 us of
   launch + its own memory latency. Further fusion saves ~3 us per removed stage.
 - Host hand-offs: ~0.6 ms (7 segments; submit 16 us each).
