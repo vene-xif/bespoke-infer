@@ -269,3 +269,17 @@ floor 0.25-0.27):
   0.401 → 0.396), 32k 1,124 → 1,154, **128k 959 → 1,028 tok/s**. Default (HY4_IX_TC=0: the f32 kernel).
 - Rejected: dense attention over each micro-batch's union of selected keys (union 5k keys at 8k, 12k at 32k per 64
   queries: 2.5-6× the gathered work); `hy_hc_part8_m8` and the hg7 256-tile threshold (noise at 32k).
+
+## H-022 · Next-layer expert prediction on Hy4: in-domain looks great, cross-domain does not (2026-11-24)
+- Data: `HY4_DUMP_RT` over grawnch-2k (16,376 tokens × 41 layers: FFN inputs, attention inputs, routed ids),
+  `/mnt/barbara/bespoke/sim/hy4/rt/`. Scripts `tools/hy4/rt_analyze.py`, `rt_analyze2.py`; results in
+  `docs/research/hy4-routing-prediction-*.txt`. Papers: `docs/research/moe-speculation-papers.md`.
+- Recall@16 of layer L+1's 16 experts from layer L's FFN input. Split by last quarter (test = chunks 6-7, in-domain):
+  Fate (frozen next router) 0.573, attention-input router 0.496, MLP 3072→1024→512 (ProMoE) **0.876** (@32 0.947).
+- **Cross-domain split** (train prose + math, test held-out code): Fate **0.542** (@32 0.696); MLP 1024 0.389, MLP 256
+  0.367; router prior + low-rank residual (SpecPrefetch / PROBE style) 0.46 (r16) / 0.45 (r64); previous layer's experts
+  → next (affinity) 0.312. Two layers ahead: Fate 0.442, low-rank 0.436, MLP 0.360.
+- Read: with ~12k training tokens the learned predictors memorise the domain; the papers train on millions of routing
+  samples. The frozen-router heuristic generalises but at 54 % @16 / 70 % @32 a prefetch would waste most of the
+  bandwidth it uses (precision @32 ~35 %).
+- Also found: the DMA fetch tier (H-020) deadlocks with HY4_GRAPHS=0 (eager); graphs (served) are fine. To fix.
