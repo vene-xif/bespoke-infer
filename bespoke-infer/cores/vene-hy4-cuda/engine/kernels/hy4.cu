@@ -2098,3 +2098,68 @@ extern "C" __global__ void hy_dma_wait(const int* __restrict__ njobs, volatile c
     const unsigned want = *winp * 64u + (unsigned) il;
     while (*flag != want) __nanosleep(64);
 }
+
+// ------------------------------------------------------------------------------------------------ indexer scores on tensor cores
+// hy_ix_score's result by WMMA (H-021, HY4_IX_TC): score[t][g] = sum_h relu(q[t][h] . pooled[g]) wt[t][h] for g < pos[t] /
+// kpool. A block: 6 queries (rows q0 ..) x 64 groups (g0 = blockIdx.x 64); warp w owns groups g0 + 16 w .. + 16, keeps their
+// 8 key fragments (dim 128) in registers and runs them against each query's 16 head rows (f16 in shared memory).
+// heads == 16, dim == 128. npool: pooled rows allocated (tile rows past it read as zero).
+#define HY_IXQ 6
+extern "C" __global__ void __launch_bounds__(128) hy_ix_score_tc(const float* __restrict__ q, const float* __restrict__ wt, int T,
+                                                                 const __half* __restrict__ pooled, int npool, const int* __restrict__ pos,
+                                                                 int kpool, float* __restrict__ score, long ld)
+{
+    using namespace nvcuda;
+    __shared__ __align__(32) __half sq[HY_IXQ][16 * 128];
+    __shared__ __align__(32) __half sk[4][16 * 128];
+    __shared__ __align__(32) float sc[4][16 * 16];
+    __shared__ float sw[HY_IXQ][16];
+    const int t0 = blockIdx.y * HY_IXQ, g0 = blockIdx.x * 64, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int nvmax = 0;
+    for (int i = 0; i < HY_IXQ; ++i)
+        if (t0 + i < T) nvmax = max(nvmax, pos[t0 + i] / kpool);
+    if (g0 >= nvmax) return;
+    for (int i = threadIdx.x; i < HY_IXQ * 16 * 128; i += blockDim.x)
+    {
+        const int qq = i / 2048;
+        sq[qq][i % 2048] = __float2half_rn(t0 + qq < T ? q[(size_t) (t0 + qq) * 2048 + i % 2048] : 0.0f);
+    }
+    for (int i = threadIdx.x; i < HY_IXQ * 16; i += blockDim.x) sw[i / 16][i % 16] = t0 + i / 16 < T ? wt[(size_t) (t0 + i / 16) * 16 + i % 16] : 0.0f;
+    const int gw = g0 + 16 * w;
+    for (int i = lane; i < 16 * 128; i += 32)
+    {
+        const int g = gw + i / 128;
+        sk[w][i] = g < npool ? pooled[(size_t) g * 128 + i % 128] : __float2half_rn(0.0f);
+    }
+    __syncthreads();
+    wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb[8];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) wmma::load_matrix_sync(fb[k], sk[w] + 16 * k, 128);
+    for (int qq = 0; qq < HY_IXQ; ++qq)
+    {
+        const int t = t0 + qq;
+        if (t >= T) break;
+        const int nv = pos[t] / kpool;
+        if (gw >= nv) continue;
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
+        wmma::fill_fragment(acc, 0.0f);
+#pragma unroll
+        for (int k = 0; k < 8; ++k)
+        {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
+            wmma::load_matrix_sync(fa, sq[qq] + 16 * k, 128);
+            wmma::mma_sync(acc, fa, fb[k], acc);
+        }
+        wmma::store_matrix_sync(sc[w], acc, 16, wmma::mem_row_major);
+        __syncwarp();
+        if (lane < 16)
+        {
+            const int g = gw + lane;
+            float s = 0.0f;
+#pragma unroll
+            for (int h = 0; h < 16; ++h) s = fmaf(fmaxf(sc[w][h * 16 + lane], 0.0f), sw[qq][h], s);
+            if (g < nv) score[(size_t) t * ld + g] = s;
+        }
+        __syncwarp();
+    }
+}

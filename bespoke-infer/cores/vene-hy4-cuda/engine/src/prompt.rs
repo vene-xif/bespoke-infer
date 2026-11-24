@@ -782,6 +782,15 @@ impl Model {
                     let mn = pf.mb.min(ts - m0);
                     let pm = pos + (m0 * 4) as u64;
                     let pmax = p0 + t0 + m0 + mn - 1;
+                    if ih == 16 && dd == 128 && std::env::var("HY4_IX_TC").as_deref() == Ok("1") {
+                        d.launch(
+                            "hy_ix_score_tc",
+                            ((((pmax / kp) as u32).div_ceil(64)).max(1), (mn as u32).div_ceil(6), 1),
+                            128,
+                            0,
+                            &[A::P(pf.iq + (m0 * ih * dd * 4) as u64), A::P(pf.wt + (m0 * ih * 4) as u64), A::I(mn as i32), A::P(a.pooled), A::I(npool_ld as i32), A::P(pm), A::I(kp as i32), A::P(pf.score), A::L(npool_ld as i64)],
+                        )?;
+                    } else {
                     d.launch(
                         "hy_ix_score",
                         ((((pmax / kp) as u32).div_ceil(256)).max(1), mn as u32, 1),
@@ -789,6 +798,7 @@ impl Model {
                         ((ih * dd + ih) * 4) as u32,
                         &[A::P(pf.iq + (m0 * ih * dd * 4) as u64), A::P(pf.wt + (m0 * ih * 4) as u64), A::I(ih as i32), A::I(dd as i32), A::P(a.pooled), A::P(pm), A::I(kp as i32), A::P(pf.score), A::L(npool_ld as i64)],
                     )?;
+                    }
                     d.launch(
                         "hy_ix_select",
                         (mn as u32, 1, 1),
