@@ -2243,7 +2243,7 @@ extern "C" __global__ void __launch_bounds__(512) hy_pf_plan(const float* __rest
     }
 }
 // before layer L's expert kernels: its prefetched experts have landed (no-op without any)
-extern "C" __global__ void hy_pf_wait(const int* __restrict__ pf_n, int il, volatile const unsigned* flag, const unsigned* __restrict__ winp)
+extern "C" __global__ void hy_pf_wait(int* __restrict__ pf_n, int il, volatile const unsigned* flag, const unsigned* __restrict__ winp)
 {
     if (pf_n[il] == 0) return;
     const unsigned want = *winp * 64u + (unsigned) il;
