@@ -1128,7 +1128,6 @@ impl Model {
         ensure!(p0 + ids.len() <= self.max_ctx, "context {} past the maximum {}", p0 + ids.len(), self.max_ctx);
         ensure!(p0 <= self.tokens.len(), "position {p0} past the sequence ({})", self.tokens.len());
         self.kv_lend_check(p0 + ids.len())?;
-        bespoke_cpu::keep_awake(50);
         self.tokens.truncate(p0);
         self.tokens.extend_from_slice(ids);
         let mut out = Vec::with_capacity(want * self.g.n_vocab);
@@ -1159,6 +1158,8 @@ impl Model {
     /// The window of t tokens at positions p0 .. p0 + t - 1 (self.tokens holds them); logits of its last `want` rows into
     /// s.logits rows t - want ..
     fn window(&mut self, p0: usize, t: usize, want: usize) -> Result<()> {
+        // the CPU / DMA tier spins while windows come; it parks a second after the last (H-023)
+        bespoke_cpu::keep_awake(1000);
         let g = self.g.clone();
         let (e, hc) = (g.n_embd, g.hc);
         self.dev.bind()?;

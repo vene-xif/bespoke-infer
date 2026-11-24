@@ -368,12 +368,13 @@ unsafe impl Sync for SpinPoolState {}
 /// cache-line-padded `worker_done[i]` (zero mutex thundering herd, zero cross-core cache-line bouncing on `done`).
 /// Doze mode (opt-in, the Hy4 core; Flash Next keeps pure spinning): `keep_awake` (every engine window) sets AWAKE and
 /// stamps the time; idle participants spin while AWAKE (one atomic load per poll); an idle participant clears it once the
-/// last stamp is over 50 ms old (a clock read every 4,096 polls), and then participants park until the next
+/// last stamp is older than keep_awake's span (the engine: 1 s, a stamp per window) (a clock read every 4,096 polls), and then participants park until the next
 /// `keep_awake`. No lost wake-ups: a parker announces itself, then re-checks AWAKE; keep_awake sets AWAKE before
 /// reading the count. `idle_wait` replaces `spin_loop` in idle polling loops (H-023).
 static DOZE: AtomicBool = AtomicBool::new(false);
 static AWAKE: AtomicBool = AtomicBool::new(true);
 static LAST_AWAKE_NS: AtomicU64 = AtomicU64::new(0);
+static AWAKE_FOR_NS: AtomicU64 = AtomicU64::new(1_000_000_000);
 static PARKED: std::sync::Mutex<Vec<std::thread::Thread>> = std::sync::Mutex::new(Vec::new());
 static PARKING: AtomicU64 = AtomicU64::new(0);
 fn doze_now() -> u64 {
@@ -384,8 +385,9 @@ pub fn doze_enable() {
     LAST_AWAKE_NS.store(doze_now(), Ordering::Relaxed);
     DOZE.store(true, Ordering::Relaxed);
 }
-/// The engine is about to post work: keep spinning participants awake, wake parked ones. (`_ms` kept for callers.)
-pub fn keep_awake(_ms: u64) {
+/// The engine is about to post work: participants spin until `ms` pass without another call; parked ones wake.
+pub fn keep_awake(ms: u64) {
+    AWAKE_FOR_NS.store(ms * 1_000_000, Ordering::Relaxed);
     LAST_AWAKE_NS.store(doze_now(), Ordering::Relaxed);
     AWAKE.store(true, Ordering::SeqCst);
     if DOZE.load(Ordering::Relaxed) && PARKING.load(Ordering::SeqCst) > 0 {
@@ -404,7 +406,7 @@ pub fn idle_wait() {
     if AWAKE.load(Ordering::Relaxed) {
         let (n, reg) = ST.with(|c| c.get());
         ST.with(|c| c.set((n.wrapping_add(1), reg)));
-        if n % 4096 == 4095 && doze_now().saturating_sub(LAST_AWAKE_NS.load(Ordering::Relaxed)) > 50_000_000 {
+        if n % 4096 == 4095 && doze_now().saturating_sub(LAST_AWAKE_NS.load(Ordering::Relaxed)) > AWAKE_FOR_NS.load(Ordering::Relaxed) {
             AWAKE.store(false, Ordering::SeqCst);
         }
         std::hint::spin_loop();
