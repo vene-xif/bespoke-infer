@@ -2247,6 +2247,6 @@ extern "C" __global__ void hy_pf_wait(int* __restrict__ pf_n, int il, volatile c
 {
     if (pf_n[il] == 0) return;
     const unsigned want = *winp * 64u + (unsigned) il;
-    while (*flag != want) __nanosleep(64);
+    while (flag[il] != want) __nanosleep(64);   // one landed flag per layer (H-026)
     pf_n[il] = 0;
 }

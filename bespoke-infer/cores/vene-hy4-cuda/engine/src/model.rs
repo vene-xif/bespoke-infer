@@ -49,6 +49,11 @@ pub fn pf_budget() -> i32 {
     static V: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("HY4_PF_NEXT").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
 }
+/// H-026: HY4_PF_MODE=self — prefetch a layer's own experts from its attention input (default `next`)
+pub(crate) fn pf_self() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| pf_budget() > 0 && std::env::var("HY4_PF_MODE").as_deref() == Ok("self"))
+}
 pub(crate) fn pf_topm() -> i32 {
     static V: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("HY4_PF_TOPM").ok().and_then(|v| v.parse().ok()).unwrap_or(4))
@@ -377,7 +382,8 @@ impl Model {
             let threads: usize = std::env::var("HY4_CPU_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
             let tier = bespoke_cpu::distinct_core_cpus(threads);
             let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
-            let rest: Vec<usize> = (0..n).filter(|c| !tier.contains(c)).collect();
+            let dma_c = if std::env::var("HY4_DMA").as_deref() == Ok("1") && crate::dma::dma_own_thread() { crate::dma::dma_cpu() } else { None };
+            let rest: Vec<usize> = (0..n).filter(|c| !tier.contains(c) && Some(*c) != dma_c).collect();
             if !tier.is_empty() && !rest.is_empty() && bespoke_cpu::pin_current_thread_set(&rest) {
                 eprintln!("hy4: main thread on CPUs {rest:?} (the CPU tier pins {tier:?})");
             }
@@ -702,7 +708,7 @@ impl Model {
         if m.adapt && std::env::var("HY4_DMA").as_deref() == Ok("1") {
             let blob: Vec<usize> = m.layers.iter().map(|l| l.blob).collect();
             let flag = m.dev.alloc_zeroed(64)?;
-            let pf_flag = m.dev.alloc_zeroed(64)?;
+            let pf_flag = m.dev.alloc_zeroed(64 * 4)?;
             m.dma = Some(crate::dma::DmaTier::new(m.dev.ctx.clone(), blob, m.store.ptr as usize, m.store.dev, flag, pf_flag)?);
             m.pf_logits = m.dev.alloc_zeroed(m.g.n_expert * 4)?;
             m.pf_n = m.dev.alloc_zeroed(64 * 4)?;
@@ -737,11 +743,12 @@ impl Model {
                 })
                 .collect();
             let threads = std::env::var("HY4_CPU_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
-            m.cpu = Some(CpuTier::start(metas, m.g.n_lat, m.g.n_used, threads, m.dma.as_ref().map(|d| d.cfg.clone()))?);
+            let dcfg = if crate::dma::dma_own_thread() { None } else { m.dma.as_ref().map(|d| d.cfg.clone()) };
+            m.cpu = Some(CpuTier::start(metas, m.g.n_lat, m.g.n_used, threads, dcfg)?);
             m.dev.bind()?;
             m.cpu_n = m.dev.alloc_zeroed(64)?;
         }
-        if m.cpu.is_none() {
+        if m.cpu.is_none() || crate::dma::dma_own_thread() {
             if let Some(d) = m.dma.as_mut() {
                 d.spawn()?;
                 m.dev.bind()?;
@@ -1409,6 +1416,10 @@ impl Model {
         let nope = g.nope();
         self.hc_pre(t, &l.hca, l.attn_norm, s.xa)?;
         self.dump_rt("xa", il, s.xa, t * e)?;
+        // H-026 (HY4_PF_MODE=self): this layer's likely experts from its attention input, copied during attention
+        if pf_self() && t == 1 && !l.dense {
+            self.pf_plan(il, s.xa)?;
+        }
         self.mm(&l.q_a, s.xa, e, t, s.qa, g.q_lora, 1.0)?;
         self.mm(&l.kv_a, s.xa, e, t, s.kvr, kr, 1.0)?;
         self.mm(&l.gate, s.xa, e, t, s.g, h * vm, 1.0)?;
@@ -1511,6 +1522,40 @@ impl Model {
         Ok([v[0], v[1], v[2], v[3], v[4], v[5], v[6]])
     }
 
+    /// Prefetch plan for layer `il` from input `x` (its router on x; one row): HY4_PF_MODE=self
+    fn pf_plan(&self, il: usize, x: u64) -> Result<()> {
+        let (d, g) = (&self.dev, &self.g);
+        let Some(dm) = &self.dma else { return Ok(()) };
+        let l = &self.layers[il];
+        self.mm(l.router.as_ref().unwrap(), x, g.n_embd, 1, self.pf_logits, g.n_expert, 1.0)?;
+        d.launch(
+            "hy_pf_plan",
+            (1, 1, 1),
+            512,
+            0,
+            &[
+                A::P(self.pf_logits),
+                A::P(l.router_b),
+                A::I(g.n_expert as i32),
+                A::P(l.slot),
+                A::P(l.owner),
+                A::P(l.score),
+                A::P(l.stamp),
+                A::P(self.win),
+                A::I(l.n_act as i32),
+                A::P(l.saddr),
+                A::P(self.store.dev + l.host_off as u64),
+                A::L(l.blob as i64),
+                A::I(pf_topm()),
+                A::I(pf_budget()),
+                A::P(dm.pf_post.dev),
+                A::I(il as i32),
+                A::P(self.pf_n),
+                A::P(self.pst),
+            ],
+        )
+    }
+
     pub(crate) fn ffn(&self, il: usize, t: usize) -> Result<()> {
         let (g, s, l, d) = (&self.g, &self.s, &self.layers[il], &self.dev);
         let e = g.n_embd;
@@ -1591,7 +1636,7 @@ impl Model {
                     d.launch("hy_dma_post", (1, 1, 1), 128, 0, &[A::P(self.jobs), A::P(self.njobs), A::P(self.win), A::I(il as i32), A::P(dm.post.dev), A::I(((crate::dma::POST_WORDS - 2) / 2) as i32)])?;
                     // H-025: the next layer's likely experts, copied behind this layer's fetches
                     let nl = il + 1;
-                    if pf_budget() > 0 && t == 1 && nl < g.n_layer && !self.layers[nl].dense {
+                    if pf_budget() > 0 && !pf_self() && t == 1 && nl < g.n_layer && !self.layers[nl].dense {
                         let ln = &self.layers[nl];
                         self.mm(ln.router.as_ref().unwrap(), s.xf, e, 1, self.pf_logits, ne, 1.0)?;
                         d.launch(

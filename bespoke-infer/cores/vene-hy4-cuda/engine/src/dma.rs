@@ -33,9 +33,24 @@ pub struct DmaCfg {
     pub blob: Vec<usize>,
 }
 
+/// H-026: prefetch copies go out in chunks on their own stream, one at a time and only while the fetch stream is idle,
+/// so a layer's own fetches never queue behind whole speculative experts
+const PF_CHUNK: usize = 512 << 10;
+
+struct PfJob {
+    dst: u64,
+    host: u64,
+    left: usize,
+}
+
 pub struct DmaIssuer {
     cfg: DmaCfg,
     s: sys::CUstream,
+    /// the prefetch stream, its queue (jobs of the posts in order, then the flag for each post) and in-flight event
+    s2: sys::CUstream,
+    q: std::collections::VecDeque<(Vec<PfJob>, u64)>,
+    ev: sys::CUevent,
+    ev_live: bool,
     seqs: Pinned,
     pub last: u64,
     pub pf_last: u64,
@@ -50,7 +65,13 @@ impl DmaIssuer {
         let mut s: sys::CUstream = std::ptr::null_mut();
         let r = unsafe { sys::cuStreamCreate(&mut s, sys::CUstream_flags::CU_STREAM_NON_BLOCKING as u32) };
         ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuStreamCreate: {r:?}");
-        Ok(DmaIssuer { cfg, s, seqs: Pinned::new(128 * 4)?, last: 0, pf_last: 0, posts: 0, copies: 0 })
+        let mut s2: sys::CUstream = std::ptr::null_mut();
+        let r = unsafe { sys::cuStreamCreate(&mut s2, sys::CUstream_flags::CU_STREAM_NON_BLOCKING as u32) };
+        ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuStreamCreate: {r:?}");
+        let mut ev: sys::CUevent = std::ptr::null_mut();
+        let r = unsafe { sys::cuEventCreate(&mut ev, sys::CUevent_flags::CU_EVENT_DISABLE_TIMING as u32) };
+        ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuEventCreate: {r:?}");
+        Ok(DmaIssuer { cfg, s, s2, q: Default::default(), ev, ev_live: false, seqs: Pinned::new(128 * 4)?, last: 0, pf_last: 0, posts: 0, copies: 0 })
     }
     /// Issue a new post's copies (the fetch channel, then the prefetch channel), if there is one; true when it did.
     pub fn pf_on(&self) -> bool {
@@ -59,7 +80,45 @@ impl DmaIssuer {
     pub fn poll(&mut self) -> bool {
         let a = self.poll_ch(false);
         let b = self.cfg.pf_post_ptr != 0 && self.poll_ch(true);
-        a || b
+        let c = self.pump();
+        a || b || c
+    }
+    /// One prefetch chunk when the fetch stream is idle and the previous chunk landed; a post's flag after its last.
+    fn pump(&mut self) -> bool {
+        if self.q.is_empty() {
+            return false;
+        }
+        if self.ev_live {
+            if unsafe { sys::cuEventQuery(self.ev) } != sys::CUresult::CUDA_SUCCESS {
+                return false;
+            }
+            self.ev_live = false;
+        }
+        if unsafe { sys::cuStreamQuery(self.s) } != sys::CUresult::CUDA_SUCCESS {
+            return false;
+        }
+        let (jobs, seq) = self.q.front_mut().unwrap();
+        while jobs.first().is_some_and(|j| j.left == 0) {
+            jobs.remove(0);
+        }
+        if let Some(j) = jobs.first_mut() {
+            let n = j.left.min(PF_CHUNK);
+            unsafe { sys::cuMemcpyHtoDAsync_v2(j.dst, j.host as *const std::ffi::c_void, n, self.s2) };
+            j.dst += n as u64;
+            j.host += n as u64;
+            j.left -= n;
+        } else {
+            let k = (*seq % 64) as usize + 64;
+            let sw = self.seqs.ptr as *mut u32;
+            unsafe {
+                std::ptr::write_volatile(sw.add(k), *seq as u32);
+                sys::cuMemcpyHtoDAsync_v2(self.cfg.pf_flag + (*seq % 64) * 4, sw.add(k) as *const std::ffi::c_void, 4, self.s2);
+            }
+            self.q.pop_front();
+        }
+        unsafe { sys::cuEventRecord(self.ev, self.s2) };
+        self.ev_live = true;
+        true
     }
     fn poll_ch(&mut self, pf: bool) -> bool {
         let pw = (if pf { self.cfg.pf_post_ptr } else { self.cfg.post_ptr }) as *const u64;
@@ -76,9 +135,23 @@ impl DmaIssuer {
         let il = (seq % 64) as usize;
         let nj = unsafe { std::ptr::read_volatile(pw.add(1)) } as usize;
         if nj == 0 {
+            // (prefetch posts with no jobs: hy_pf_wait does not wait for them)
             return true;
         }
         let b = self.cfg.blob.get(il).copied().unwrap_or(0);
+        if pf {
+            let jobs: Vec<PfJob> = (0..nj.min((POST_WORDS - 2) / 2))
+                .map(|j| {
+                    let src = unsafe { std::ptr::read_volatile(pw.add(2 + 2 * j)) };
+                    let dst = unsafe { std::ptr::read_volatile(pw.add(3 + 2 * j)) };
+                    PfJob { dst, host: self.cfg.store_ptr as u64 + (src - self.cfg.store_dev), left: b }
+                })
+                .collect();
+            self.q.push_back((jobs, seq));
+            self.posts += 1;
+            self.copies += nj as u64;
+            return true;
+        }
         for j in 0..nj.min((POST_WORDS - 2) / 2) {
             let src = unsafe { std::ptr::read_volatile(pw.add(2 + 2 * j)) };
             let dst = unsafe { std::ptr::read_volatile(pw.add(3 + 2 * j)) };
@@ -101,12 +174,24 @@ impl Drop for DmaIssuer {
     fn drop(&mut self) {
         unsafe {
             sys::cuStreamSynchronize(self.s);
+            sys::cuStreamSynchronize(self.s2);
             sys::cuStreamDestroy_v2(self.s);
+            sys::cuStreamDestroy_v2(self.s2);
+            sys::cuEventDestroy_v2(self.ev);
         }
         if self.posts > 0 {
             eprintln!("hy4 dma: {} posts with copies, {} copies", self.posts, self.copies);
         }
     }
+}
+
+/// H-026: the DMA thread's own CPU (HY4_DMA_CPU, default 1: core 0's second thread; the main thread stays off it).
+/// HY4_DMA_THREAD=0: the CPU tier's thread polls the DMA posts instead (H-023).
+pub fn dma_cpu() -> Option<usize> {
+    std::env::var("HY4_DMA_CPU").ok().and_then(|v| v.parse().ok()).or(Some(1))
+}
+pub fn dma_own_thread() -> bool {
+    std::env::var("HY4_DMA_THREAD").as_deref() != Ok("0")
 }
 
 pub struct DmaTier {
@@ -136,7 +221,11 @@ impl DmaTier {
         let st = self.stop.clone();
         let cfg = self.cfg.clone();
         let (tx, rx) = std::sync::mpsc::channel::<Result<()>>();
+        let cpu = dma_cpu();
         self.worker = Some(std::thread::Builder::new().name("hy4-dma".into()).spawn(move || {
+            if let Some(c) = cpu {
+                bespoke_cpu::pin_current_thread(c);
+            }
             let mut d = match DmaIssuer::new(cfg) {
                 Ok(d) => {
                     let _ = tx.send(Ok(()));
