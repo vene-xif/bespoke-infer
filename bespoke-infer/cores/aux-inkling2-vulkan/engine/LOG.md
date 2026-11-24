@@ -385,3 +385,24 @@
   wave-skip mixed load after 05:46).
 - **Verdict:** ADOPTED (pipeline, hand-off, serve); wave skip and mmv7 MOE off pending root causes
 - **Commit:** this commit
+
+## L-021 · Batched decode nondeterminism: mmv7 (dense) out of the tuner
+
+- **Date:** 2026-11-24
+- **Symptom:** `decode-check` (two sequences decoding together, one row each, one microbatch, 64 steps, repeated):
+  every rep diverged from rep 0 somewhere in steps 5-31 (logit diffs 0.02-1.5, up to 30 in G3 runs). Production
+  batched decode path; pipelining not involved.
+- **Bisection:** `AUX_NO_GROUPS` / `AUX_NO_ATTN3` / no replay: still diverge. All families on the prefill kernels
+  (`AUX_GEMM_MIN=1`): exact. Per family (`AUX_PF_FAM`): dense on GEMMs exact, attention / MoE not. Per kernel:
+  `AUX_NO_MMV7` exact (4/4), `AUX_NO_MMV3` not. `mmv7-stress` (identical mmv7 dispatches compared bitwise, every
+  format / shape the engine uses incl. the head, waves 1-8, both cards): 0 differences in ~12k dispatches. Self-tests
+  pass on both cards (12 runs x 74 checks). So mmv7 is deterministic alone but not inside the engine; the in-engine
+  cause is open (rep 0 often the odd one: a first-use effect may be part of it).
+- **Change:** mmv7 left out of the batched-dense tuning candidates (opt-in `AUX_MMV7=1`, CANDIDATES_VERSION 11).
+- **Result:** decode-check identical (4/4); 2 seqs 59.1 -> 57.8 ms/step, 8 seqs 145 -> 172 ms/step (mmv / mmv3).
+- **Also:** aux1 reset abruptly (no kernel log) during a decode-only G3 run. Card B at 75 W costs speed: 4k prefill
+  (pipelined) 15.2 -> 18.7 s (B is the bottleneck), decode 1 seq 39.5 -> 41.0 ms (32k: 48.9 ms).
+- **Validation:** G3 chunk 1 repeatable (1.792 / 2.298 one-microbatch vs solo, pipelined exact), chunk 4 / 16 exact;
+  G4 bit-identical; mixed-check exact; KL chunk 1 0.0035, pipelined chunk 64 0.0033.
+- **Verdict:** ADOPTED (correctness over the 8-seq speed)
+- **Commit:** this commit

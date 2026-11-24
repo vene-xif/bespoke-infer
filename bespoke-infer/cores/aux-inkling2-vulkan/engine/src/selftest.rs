@@ -192,6 +192,70 @@ pub fn run(model: &Model, device: &str, filter: &str) -> Result<()> {
     Ok(())
 }
 
+/// mmv7 determinism stress (dense, 2 rows, n from the tick as in the engine): `reps` identical dispatches per
+/// (tensor, waves), each output copied aside, all compared bitwise with the first.
+pub fn mmv7_stress(model: &Model, device: &str, reps: usize) -> Result<()> {
+    let inst = Instance::new()?;
+    let g = Gpu::open(&inst, device, 0)?;
+    eprintln!("mmv7 stress on {}", g.name);
+    let mut arena = Arena::new(Place::Device, 512 << 20);
+    let tw = crate::tables::words();
+    let tabs = arena.alloc(&g, tw.len() * 4)?;
+    tabs.write(0, &tw);
+    let mut seed = 11u64;
+    for name in ["blk.0.ffn_gate_inp.weight", "blk.0.attn_sink_proj.weight", "blk.8.loop_q_ctrl_down.weight", "blk.5.attn_k_conv_proj.weight", "output.weight", "blk.0.attn_q.weight"] {
+        let info = model.gguf.info(name)?.clone();
+        let fmt = fmt_of(info.ty)?;
+        let (k, rows, rb) = (info.dims[0], info.dims[1], info.row_bytes());
+        if !(gpu::mmv7_fmt(fmt) && k % 256 == 0) {
+            continue;
+        }
+        let all = model.gguf.bytes(name)?;
+        let w = arena.alloc(&g, rb * rows)?;
+        w.write(0, &all[..rb * rows]);
+        let nb = 2usize;
+        let x: Vec<f32> = (0..nb * k).map(|_| lcg(&mut seed)).collect();
+        let xs = arena.alloc(&g, x.len() * 4)?;
+        xs.write(0, &x);
+        let ys = arena.alloc(&g, nb * rows * 4)?;
+        let outs = arena.alloc(&g, reps * nb * rows * 4)?;
+        let tick = arena.alloc(&g, 256)?;
+        tick.write(0, &[nb as u32; 4]);
+        for wv in [1u32, 2, 4, 8] {
+            let mut rec = Rec::new(&g, false)?;
+            rec.begin(&g, false)?;
+            let p = g.pipe("mmv7", &gpu::mmv7_spec(fmt, nb as u32, k, wv))?;
+            let wgs = rows.div_ceil(8 * wv as usize);
+            let push = Push::new()
+                .p(w.addr).p(xs.addr).p(ys.addr).p(tick.addr).p(tick.addr).p(tabs.addr)
+                .u(rb as u32).u(k as u32).u(rows as u32).u(nb as u32).u(k as u32).u(rows as u32).u(1).u(0).u(0).u(0).f(1.0).u(1).p(tabs.addr);
+            for i in 0..reps {
+                rec.dispatch(&g, &p, &push, (wgs.min(32768) as u32, wgs.div_ceil(32768) as u32, 1));
+                rec.copy(&g, &ys, &outs.sub(i * nb * rows * 4, nb * rows * 4), nb * rows * 4);
+            }
+            rec.end(&g)?;
+            let f = g.fence()?;
+            gpu::submit(&g, g.cq, rec.cb, f)?;
+            gpu::wait(&g, f, 0)?;
+            let all_out: Vec<f32> = outs.read(0, reps * nb * rows);
+            let first = &all_out[..nb * rows];
+            let mut bad = 0;
+            let mut worst = 0f32;
+            for i in 1..reps {
+                let o = &all_out[i * nb * rows..(i + 1) * nb * rows];
+                let d = first.iter().zip(o).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                if d > 0.0 || o.iter().zip(first).any(|(a, b)| a.to_bits() != b.to_bits()) {
+                    bad += 1;
+                    worst = worst.max(d);
+                }
+            }
+            eprintln!("{name:28} {:?} waves {wv}: {bad}/{} runs differ from the first (max |diff| {worst:.3e})", info.ty, reps - 1);
+            unsafe { g.device.destroy_fence(f, None) };
+        }
+    }
+    Ok(())
+}
+
 /// Mat-vec bandwidth benchmark: GB/s of weight bytes for kernel variants on real tensors (decode, NB = 1).
 pub fn bench(model: &Model, device: &str) -> Result<()> {
     let inst = Instance::new()?;

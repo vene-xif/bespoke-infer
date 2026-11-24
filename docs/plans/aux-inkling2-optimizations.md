@@ -1,7 +1,7 @@
 # aux1 Inkling 2 core — optimization plan (state 2026-11-24)
 
 Where the time goes, why, what was tried, and what is left — with the evidence for each claim. Sources: `engine/LOG.md`
-(L-007 .. L-020), `bespoke-infer/kernel-kb` (platform `gfx803`, `deadends.md`), and the tools below. Update this file as
+(L-007 .. L-021), `bespoke-infer/kernel-kb` (platform `gfx803`, `deadends.md`), and the tools below. Update this file as
 items land or die.
 
 Tools (aux1, `~/inkling`): `bench-mmv` (mat-vec GB/s per kernel; `BENCH_ONLY=<name>`), `bench-depth` (decode at a fake
@@ -30,11 +30,11 @@ warmup loop with a sensor log; GPU-hang reproducer).
 
 | Mode | Now | Start of the day | Floor (realistic) |
 |---|---|---|---|
-| Decode 1 seq, depth 0 | 39.5 ms (25 tok/s) | 63 ms | ~15 ms (3.2 GB at 220 GB/s, cards sequential) |
-| Decode 1 seq, 32k | 46.4 ms | ~80 ms | ~17 ms |
+| Decode 1 seq, depth 0 | 41.0 ms (24 tok/s; card B 75 W) | 63 ms | ~15 ms (3.2 GB at 220 GB/s, cards sequential) |
+| Decode 1 seq, 32k | 48.9 ms | ~80 ms | ~17 ms |
 | Decode 1 seq, 131k | 59.6 ms | ~93 ms | ~23 ms |
-| Decode 8 seqs | ~61 tok/s (~131 ms/step; mmv7 MOE opt-in, see 4) | 34 tok/s | ~300 tok/s |
-| Prefill (4k prompt, `forward --pipe`) | 15.2 s (270 tok/s; unpipelined 22.7 s) | 42.5 s | ~600-800 tok/s at the capped clocks |
+| Decode 8 seqs | ~46 tok/s (172 ms/step; mmv7 dense and MOE opt-in, see 4) | 34 tok/s | ~300 tok/s |
+| Prefill (4k prompt, `forward --pipe`) | 18.7 s (219 tok/s at card B 75 W; 15.2 s at 85 W) | 42.5 s | ~600-800 tok/s at the capped clocks |
 | Prefill via server (pipelined) | ~242-256 tok/s (3.5k-13k prompts) | 73 tok/s | |
 | KV pool | 869 pages (~222k tokens) | 953 pages | |
 
@@ -61,7 +61,8 @@ warmup loop with a sensor log; GPU-hang reproducer).
 
 - 8 seqs run as two microbatches of 4, pipelined across the cards; per step card A ~92 ms of work, card B ~85 ms, step
   ~131 ms (pipeline bubbles: the loop structure fixes the segments: A 12 visits, B 6, A 6, B 6, A 6, B 12, A head).
-- Batched dense mat-vecs: mmv7 (group decoded once, dotted with every row). Experts: mmv7 expert mode, pairs grouped
+- Batched dense mat-vecs: mmv / mmv3 (tuned). mmv7 (group decoded once, dotted with every row; 145 vs 172 ms/step)
+  is opt-in (`AUX_MMV7=1`): deterministic alone, not inside the engine (LOG L-021). Experts: mmv7 expert mode, pairs grouped
   by expert (moe_route), up to 8 pairs per item: 131 -> 108 ms/step (LOG L-019).
 - Batches with several rows of one sequence (below 16 rows) run the prefill kernels: the decode kernels are
   nondeterministic for them (~1 in 10 runs, root cause open, LOG L-019). One row per sequence is deterministic.

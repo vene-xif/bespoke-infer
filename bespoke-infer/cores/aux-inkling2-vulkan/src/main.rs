@@ -61,6 +61,23 @@ enum Cmd {
         #[arg(long, default_value_t = 3)]
         reps: usize,
     },
+    /// Batched decode check: two sequences decode together in one microbatch (one row each) for `steps` steps,
+    /// repeated `reps` times; per-step logits compared with rep 0 (nondeterminism hunting).
+    DecodeCheck {
+        a: PathBuf,
+        b: PathBuf,
+        #[arg(long, default_value_t = 48)]
+        steps: usize,
+        #[arg(long, default_value_t = 3)]
+        reps: usize,
+    },
+    /// mmv7 determinism stress on one device (identical dispatches compared bitwise).
+    Mmv7Stress {
+        #[arg(long, default_value = "06:00.0")]
+        device: String,
+        #[arg(long, default_value_t = 200)]
+        reps: usize,
+    },
     /// OpenAI-compatible server (sdk/serve) with the multi-sequence worker.
     Serve {
         #[arg(long, default_value = "0.0.0.0:8080")]
@@ -235,6 +252,37 @@ fn main() -> Result<()> {
             let src2 = feed(&mut e, &mut kv, s, &toks, prompt, prompt + steps, 1)?;
             eprintln!("source after the fork: bit-identical {}", same(&base, &src2));
         }
+        Cmd::DecodeCheck { a, b, steps, reps } => {
+            let rd = |f: &PathBuf| -> Result<Vec<u32>> { Ok(std::fs::read(f)?.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()) };
+            let (ta, tb) = (rd(&a)?, rd(&b)?);
+            let mut e = Engine::new(&cli.model, [&cli.card_a, &cli.card_b], 2, cli.pool_pages)?;
+            e.set_pages(0, &(0..4).collect::<Vec<_>>());
+            e.set_pages(1, &(4..8).collect::<Vec<_>>());
+            let maxd = |x: &[f32], y: &[f32]| x.iter().zip(y).map(|(p, q)| (p - q).abs()).fold(0f32, f32::max);
+            let mut first: Option<Vec<[Vec<f32>; 2]>> = None;
+            for rep in 0..reps {
+                e.reset_res(0)?;
+                e.reset_res(1)?;
+                let mut lgs = vec![];
+                for s in 0..steps {
+                    let b = Batch { rows: vec![(0, s as u32, ta[s % ta.len()]), (1, s as u32, tb[s % tb.len()])], outs: vec![0, 1] };
+                    let mut lg = e.run(&b)?;
+                    let l1 = lg.pop().unwrap();
+                    let l0 = lg.pop().unwrap();
+                    lgs.push([l0, l1]);
+                }
+                if let Some(f) = &first {
+                    let bad: Vec<String> = f.iter().zip(&lgs).enumerate().filter_map(|(s, (x, y))| {
+                        let (d0, d1) = (maxd(&x[0], &y[0]), maxd(&x[1], &y[1]));
+                        (d0 > 0.0 || d1 > 0.0).then(|| format!("step {s}: {d0:.3} / {d1:.3}"))
+                    }).take(4).collect();
+                    eprintln!("rep {rep}: {}", if bad.is_empty() { "identical".to_string() } else { bad.join(", ") });
+                } else {
+                    first = Some(lgs);
+                    eprintln!("rep 0 done");
+                }
+            }
+        }
         Cmd::MixedCheck { decode, prompt, chunk, reps } => {
             let rd = |f: &PathBuf| -> Result<Vec<u32>> { Ok(std::fs::read(f)?.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()) };
             let (dt, pt) = (rd(&decode)?, rd(&prompt)?);
@@ -379,6 +427,10 @@ fn main() -> Result<()> {
         }
         Cmd::GridTest { device, nwg, phases, n } => {
             bespoke_aux_inkling2::selftest::gridtest(&device, nwg, phases, n)?;
+        }
+        Cmd::Mmv7Stress { device, reps } => {
+            let m = bespoke_aux_inkling2::model::Model::open(&cli.model)?;
+            bespoke_aux_inkling2::selftest::mmv7_stress(&m, &device, reps)?;
         }
         Cmd::MemBw { device } => {
             bespoke_aux_inkling2::selftest::membw(&device)?;

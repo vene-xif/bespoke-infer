@@ -72,7 +72,7 @@ fn mk_push(t: &Tensor, x: &crate::gpu::Slice, y: &crate::gpu::Slice, tick: &crat
 }
 
 /// Bump when the candidate set changes, so cached choices are re-tuned.
-const CANDIDATES_VERSION: u32 = 10;
+const CANDIDATES_VERSION: u32 = 11;
 
 pub fn key(t: &Tensor, moe: bool, nb: u32) -> String {
     format!("v{CANDIDATES_VERSION}-f{}-k{}-m{}-rb{}-{}-nb{}", t.fmt, t.k(), t.rows(), t.row_bytes, if moe { "moe" } else { "dense" }, nb)
@@ -129,7 +129,9 @@ pub fn tune_one(g: &Gpu, t: &Tensor, moe: bool, nb: u32, tabs: u64, ones: u64) -
             cands.push(3000 + wv);
         }
     }
-    if nb > 1 && !moe && gpu::mmv7_fmt(t.fmt) && t.k() % 256 == 0 {
+    // mmv7 (batched dense) is opt-in (AUX_MMV7=1): inside the engine it gave run-to-run different logits for batches of
+    // 2+ rows although it is bitwise deterministic alone (mmv7-stress); cause open (LOG L-021)
+    if nb > 1 && !moe && gpu::mmv7_fmt(t.fmt) && t.k() % 256 == 0 && std::env::var("AUX_MMV7").is_ok_and(|v| v == "1") {
         for wv in [1u32, 2, 4, 8, 16] {
             cands.push(4000 + wv);
         }

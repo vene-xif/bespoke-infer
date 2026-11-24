@@ -52,6 +52,11 @@ fn wskip() -> u32 {
     std::env::var("AUX_WSKIP").is_ok_and(|v| v == "1") as u32
 }
 
+/// AUX_PF_FAM=dense,attn,moe: batches of 2+ rows run those kernel families on the prefill kernels (debugging)
+fn pf_fam(f: &str) -> bool {
+    std::env::var("AUX_PF_FAM").is_ok_and(|v| v.split(',').any(|x| x == f))
+}
+
 fn gemm_min() -> usize {
     std::env::var("AUX_GEMM_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(16)
 }
@@ -554,7 +559,7 @@ impl K<'_> {
     }
 
     pub fn mmv_l(&self, rec: &mut Rec, t: &Tensor, x: u64, y: u64, acc: bool, label: &'static str) -> Result<()> {
-        if self.pf() && !acc && !self.emu && t.k() % 64 == 0 {
+        if (self.pf() || self.n >= 2 && pf_fam("dense")) && !acc && !self.emu && t.k() % 64 == 0 {
             return self.gemm(rec, t, x, y, label);
         }
         rec.tag = Some(label);
@@ -567,6 +572,8 @@ impl K<'_> {
             let ch = if v2 { self.choice(t, false, nb)? } else { 0 };
             // mmv4 / mmv6 are batch-1 kernels
             let ch = if (100..4000).contains(&ch) && nb > 1 { 0 } else { ch };
+            // debugging: AUX_NO_MMV7 / AUX_NO_MMV3 send those batched choices to mmv
+            let ch = if nb > 1 && ((4000..5000).contains(&ch) && std::env::var("AUX_NO_MMV7").is_ok() || (1..100).contains(&ch) && std::env::var("AUX_NO_MMV3").is_ok()) { 0 } else { ch };
             let (p, groups) = self.mmv_pipe(t, false, nb, ch, 1)?;
             let push = Push::new()
                 .p(t.addr)
@@ -1112,7 +1119,7 @@ impl Engine {
             .u(rot_mask());
         rec.dispatch(g, &p, &push, (k.n as u32, 64, 1));
         // prefill batches: attn_pf (tiles of rows, relative bias computed inline); others: attn2 with the bias table
-        let pf = k.pf() && !self.emu && !attn_pf_off();
+        let pf = (k.pf() || k.n >= 2 && pf_fam("attn")) && !self.emu && !attn_pf_off();
         // the bias table (r, sink) and the batch KV quantization (k, v) are independent: one stage
         rec.group_begin_t("L1117");
         let p = g.pipe("reltab", &[])?;
@@ -1226,7 +1233,7 @@ impl Engine {
             .f(hp.wscale)
             .f(1e-20);
         rec.dispatch(g, &p, &push, (k.n as u32, 1, 1));
-        let prefill = k.pf() && !self.emu;
+        let prefill = (k.pf() || k.n >= 2 && pf_fam("moe")) && !self.emu;
         // batched decode (2+ rows): experts grouped by moe_route, each expert decoded once for its rows (mmv7 MOE).
         // Opt-in (AUX_MOE7=1): it gave nondeterministic, sometimes wrong results (G3 dlogit up to 32, KL 0.22 on
         // multi-row batches) although its self-test passes; cause open (LOG L-020)
