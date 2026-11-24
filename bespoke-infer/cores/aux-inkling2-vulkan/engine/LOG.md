@@ -445,3 +445,19 @@
   read each byte once already; the gain in Q6_K came from removing redundant reads.
 - **Follow-up:** ctrl gain / forget grouped again on the decode kernels (only the prefill GEMMs raced): decode 1 seq
   38.8 -> 37.8 ms; mixed-check exact.
+
+## L-024 · GPU page faults from the Q6_K scale load (fixed)
+
+- **Date:** 2026-11-24
+- **Found:** dmesg on card A: "VM fault ... read from 'TC4'" (30 entries over two processes) after L-023. ld8 read three
+  aligned dwords unconditionally; for the Q6_K scales of h = 1 (bytes 200..207 of a 210-byte superblock) at a 4-byte
+  aligned address that reads 2 bytes past the superblock, i.e. past the tensor end for its last superblock. The extra
+  bytes were unused (results unaffected), but the read faulted when the tensor ended at an unmapped page.
+- **Change:** `ld8e` (third dword only when misaligned) for the scales; ql / qh keep the unconditional 12-byte load
+  (they end >= 4 bytes before the superblock end). An all-conditional ld8 cost 10 us per call (46.6 -> 56.5); scales
+  only: 49.2 us.
+- **Result:** 0 faults; KL chunk 1 0.0040; G3 chunk 4 exact; decode-check 3/3 identical; decode 1 seq 38.4 ms.
+- **Note:** a card B compute-ring hang followed during an AUX_MOE7=1 run; mmv7 MOE alone (dense mmv7 off) still
+  diverged (15 logits at one step): stays opt-in.
+- **Verdict:** ADOPTED (fix)
+- **Commit:** this commit

@@ -67,12 +67,23 @@ uvec2 kscale(uint S0, uint S1, uint S2, uint is) {
     return uvec2((KB(is + 4u) & 15u) | ((KB(is - 4u) >> 6) << 4), (KB(is + 4u) >> 4) | ((KB(is) >> 6) << 4));
     #undef KB
 }
-// 8 bytes at a 2-byte aligned address: three aligned dwords (one 12-byte load) and a funnel shift
+// 8 bytes at a 2-byte aligned address: three aligned dwords (one 12-byte load) and a funnel shift. Reads up to 4 bytes
+// past the field: only for fields at least 4 bytes before the superblock end
 uvec2 ld8(uint64_t a) {
     uint mis = uint(a & 3ul);
     U32 w = U32(a - mis);
     uint w0 = w.v[0], w1 = w.v[1], w2 = w.v[2];
     return mis == 0u ? uvec2(w0, w1) : uvec2((w0 >> 16) | (w1 << 16), (w1 >> 16) | (w2 << 16));
+}
+// the same for a field that may end at the buffer end (a tensor's last superblock): the third dword only when needed
+// (an unconditional read faulted past the last Q6_K scales, LOG L-024)
+uvec2 ld8e(uint64_t a) {
+    uint mis = uint(a & 3ul);
+    U32 w = U32(a - mis);
+    uint w0 = w.v[0], w1 = w.v[1];
+    if (mis == 0u) return uvec2(w0, w1);
+    uint w2 = w.v[2];
+    return uvec2((w0 >> 16) | (w1 << 16), (w1 >> 16) | (w2 << 16));
 }
 
 // dot of 8 grid bytes (lo, hi words) with signs (bit j flips x[j]) against 8 activations
@@ -189,7 +200,7 @@ float group_dot(uint64_t row, uint g) {
         uint64_t blk = row + uint64_t(g >> 3) * 210u;
         uint64_t a0 = blk + 64u * h + l0, a1 = a0 + 32u, ah = blk + 128u + 32u * h + l0;
         uvec2 L0 = ld8(a0), L1 = ld8(a1), H = ld8(ah);
-        uvec2 S = ld8(blk + 192u + 8u * h);   // scales 8h .. 8h + 7; quarter q uses byte l0 / 16 + 2q
+        uvec2 S = ld8e(blk + 192u + 8u * h);   // scales 8h .. 8h + 7; quarter q uses byte l0 / 16 + 2q
         uint xb = (g >> 3) * 64u + 32u * h + (l0 >> 2);
         float acc6 = 0.0;
         [[unroll]] for (uint q = 0u; q < 4u; ++q) {
