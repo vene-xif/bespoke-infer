@@ -373,6 +373,8 @@ unsafe impl Sync for SpinPoolState {}
 static DOZE: AtomicBool = AtomicBool::new(false);
 static AWAKE_UNTIL_NS: AtomicU64 = AtomicU64::new(0);
 static PARKED: std::sync::Mutex<Vec<std::thread::Thread>> = std::sync::Mutex::new(Vec::new());
+/// participants between "about to park" and awake again (no lost wake-ups: they re-check after announcing)
+static PARKING: AtomicU64 = AtomicU64::new(0);
 fn doze_base() -> std::time::Instant {
     static B: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     *B.get_or_init(std::time::Instant::now)
@@ -384,15 +386,15 @@ pub fn doze_enable() {
 /// Stay awake (spinning) for `ms` from now; wakes parked participants.
 pub fn keep_awake(ms: u64) {
     let now = doze_base().elapsed().as_nanos() as u64;
-    let prev = AWAKE_UNTIL_NS.fetch_max(now + ms * 1_000_000, Ordering::AcqRel);
-    if DOZE.load(Ordering::Relaxed) && prev <= now {
+    AWAKE_UNTIL_NS.fetch_max(now + ms * 1_000_000, Ordering::SeqCst);
+    if DOZE.load(Ordering::Relaxed) && PARKING.load(Ordering::SeqCst) > 0 {
         for t in PARKED.lock().unwrap().iter() {
             t.unpark();
         }
     }
 }
 pub fn dozing() -> bool {
-    DOZE.load(Ordering::Relaxed) && doze_base().elapsed().as_nanos() as u64 > AWAKE_UNTIL_NS.load(Ordering::Acquire)
+    DOZE.load(Ordering::Relaxed) && doze_base().elapsed().as_nanos() as u64 > AWAKE_UNTIL_NS.load(Ordering::SeqCst)
 }
 #[inline]
 pub fn idle_wait() {
@@ -401,8 +403,13 @@ pub fn idle_wait() {
         if !REG.with(|r| r.replace(true)) {
             PARKED.lock().unwrap().push(std::thread::current());
         }
-        // a timeout keeps shutdown (stop flags) and a missed unpark live
-        std::thread::park_timeout(std::time::Duration::from_millis(100));
+        // announce, then re-check: keep_awake stores the deadline before reading PARKING, so it either sees us or we
+        // see its deadline (a stale unpark only makes the next park return at once). The timeout keeps stop flags live.
+        PARKING.fetch_add(1, Ordering::SeqCst);
+        if dozing() {
+            std::thread::park_timeout(std::time::Duration::from_millis(100));
+        }
+        PARKING.fetch_sub(1, Ordering::SeqCst);
     } else {
         std::hint::spin_loop();
     }

@@ -663,7 +663,9 @@ impl Model {
             }
         }
         // idle tier threads doze instead of spinning (H-023); windows keep them awake
-        bespoke_cpu::doze_enable();
+        if std::env::var("HY4_DOZE").as_deref() != Ok("0") {
+            bespoke_cpu::doze_enable();
+        }
         if m.adapt && std::env::var("HY4_DMA").as_deref() == Ok("1") {
             let blob: Vec<usize> = m.layers.iter().map(|l| l.blob).collect();
             let flag = m.dev.alloc_zeroed(64)?;
