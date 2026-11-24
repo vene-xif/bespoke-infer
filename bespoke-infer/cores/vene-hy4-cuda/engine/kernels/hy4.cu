@@ -1605,50 +1605,63 @@ extern "C" __global__ void __launch_bounds__(128) hy_bgemm(const __half* __restr
 
 // hc_part over 4 tokens a block (fn's slice read once for them): grid (24, ceil(T / 4))
 #define HY_HCT 4
-extern "C" __global__ void __launch_bounds__(256) hy_hc_part8(const float* __restrict__ x, int HE, int nm, int T, const float* __restrict__ fn,
+template <int MM>
+__device__ __forceinline__ void hy_hc_part8_t(const float* __restrict__ x, int HE, int nm, int T, const float* __restrict__ fn,
                                                               float* __restrict__ part)
 {
-    __shared__ float sh[8][HY_HCT][HY_HC_M + 1];
+    __shared__ float sh[8][HY_HCT][MM + 1];
     const int b = blockIdx.x, t0 = blockIdx.y * HY_HCT;
     const int per = (HE + HY_HC_BLOCKS - 1) / HY_HC_BLOCKS, i0 = b * per, i1 = min(HE, i0 + per);
-    float acc[HY_HCT][HY_HC_M + 1];
+    float acc[HY_HCT][MM + 1];
 #pragma unroll
     for (int t = 0; t < HY_HCT; ++t)
 #pragma unroll
-        for (int j = 0; j <= HY_HC_M; ++j) acc[t][j] = 0.0f;
+        for (int j = 0; j <= MM; ++j) acc[t][j] = 0.0f;
     for (int i = i0 + (int) threadIdx.x; i < i1; i += blockDim.x)
     {
-        float f[HY_HC_M];
+        float f[MM];
 #pragma unroll
-        for (int j = 0; j < HY_HC_M; ++j) f[j] = j < nm ? fn[(size_t) j * HE + i] : 0.f;
+        for (int j = 0; j < MM; ++j) f[j] = j < nm ? fn[(size_t) j * HE + i] : 0.f;
 #pragma unroll
         for (int t = 0; t < HY_HCT; ++t)
         {
             if (t0 + t >= T) break;
             const float v = x[(size_t) (t0 + t) * HE + i];
-            acc[t][HY_HC_M] = fmaf(v, v, acc[t][HY_HC_M]);
+            acc[t][MM] = fmaf(v, v, acc[t][MM]);
 #pragma unroll
-            for (int j = 0; j < HY_HC_M; ++j) acc[t][j] = fmaf(f[j], v, acc[t][j]);
+            for (int j = 0; j < MM; ++j) acc[t][j] = fmaf(f[j], v, acc[t][j]);
         }
     }
     const int w = threadIdx.x >> 5, l = threadIdx.x & 31;
 #pragma unroll
     for (int t = 0; t < HY_HCT; ++t)
 #pragma unroll
-        for (int j = 0; j <= HY_HC_M; ++j)
+        for (int j = 0; j <= MM; ++j)
         {
             const float v = hy_warp_sum(acc[t][j]);
             if (l == 0) sh[w][t][j] = v;
         }
     __syncthreads();
-    for (int q = threadIdx.x; q < HY_HCT * (HY_HC_M + 1); q += blockDim.x)
+    for (int q = threadIdx.x; q < HY_HCT * (MM + 1); q += blockDim.x)
     {
-        const int t = q / (HY_HC_M + 1), j = q % (HY_HC_M + 1);
+        const int t = q / (MM + 1), j = q % (MM + 1);
         if (t0 + t >= T) continue;
         float v = 0.0f;
         for (int ww = 0; ww < (int) (blockDim.x >> 5); ++ww) v += sh[ww][t][j];
-        part[((size_t) (t0 + t) * HY_HC_BLOCKS + b) * (HY_HC_M + 1) + j] = v;
+        part[((size_t) (t0 + t) * HY_HC_BLOCKS + b) * (HY_HC_M + 1) + (j == MM ? HY_HC_M : j)] = v;
     }
+}
+
+extern "C" __global__ void __launch_bounds__(256) hy_hc_part8(const float* __restrict__ x, int HE, int nm, int T, const float* __restrict__ fn,
+                                                              float* __restrict__ part)
+{
+    hy_hc_part8_t<HY_HC_M>(x, HE, nm, T, fn, part);
+}
+// nm = 8 (the layers' pre / post mixes): half the accumulators of the 16-wide form
+extern "C" __global__ void __launch_bounds__(256) hy_hc_part8_m8(const float* __restrict__ x, int HE, int nm, int T, const float* __restrict__ fn,
+                                                                 float* __restrict__ part)
+{
+    hy_hc_part8_t<8>(x, HE, nm, T, fn, part);
 }
 // cur (f32 rows) -> f16 copy, used after hy_hc_fin (rows of E)
 

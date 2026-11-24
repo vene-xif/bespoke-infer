@@ -306,7 +306,9 @@ impl Model {
     fn hg7(&self, x16: u64, m: usize, k: usize, segs: &[(u64, u64, usize, usize, usize)]) -> Result<()> {
         ensure!(k % 32 == 0 && !segs.is_empty() && segs.len() <= 4, "hg7: k {k}, {} segments", segs.len());
         let narrow = segs.iter().all(|s| s.2 <= 128);
-        let bn = if narrow || m.div_ceil(128) * segs.iter().map(|s| s.2.div_ceil(256)).sum::<usize>() < 1024 { 128 } else { 256 };
+        // HY4_HG7_MIN: the 256-wide tiles from this many (row tile × column tile) blocks on (default 1,024)
+        let min256: usize = std::env::var("HY4_HG7_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(1024);
+        let bn = if narrow || m.div_ceil(128) * segs.iter().map(|s| s.2.div_ceil(256)).sum::<usize>() < min256 { 128 } else { 256 };
         let (name, threads, smem) = if bn == 256 { ("gg_hg7_256", 256, 98304) } else { ("gg_hg7_128", 128, 49152) };
         let (sb, tiles) = segs_bytes(segs, bn);
         self.dev.launch_struct(name, ((m.div_ceil(128) * tiles as usize) as u32, 1, 1), threads, smem, &[A::P(x16)], &sb, &[A::I(m as i32), A::I(k as i32), A::I(tiles), A::I(4)])
@@ -661,7 +663,8 @@ impl Model {
         let mut t0 = 0;
         while t0 < c {
             let ts = (c - t0).min(65535);
-            self.dev.launch("hy_hc_part8", (24, (ts as u32).div_ceil(4), 1), 256, 0, &[A::P(pf.x + (t0 * hc * e * 4) as u64), A::I((hc * e) as i32), A::I((2 * hc) as i32), A::I(ts as i32), A::P(hcw[0]), A::P(pf.part)])?;
+            let k8 = if 2 * hc == 8 && std::env::var("HY4_HC8").as_deref() != Ok("0") { "hy_hc_part8_m8" } else { "hy_hc_part8" };
+            self.dev.launch(k8, (24, (ts as u32).div_ceil(4), 1), 256, 0, &[A::P(pf.x + (t0 * hc * e * 4) as u64), A::I((hc * e) as i32), A::I((2 * hc) as i32), A::I(ts as i32), A::P(hcw[0]), A::P(pf.part)])?;
             self.dev.launch(
                 "hy_hc_fin",
                 (ts as u32, 1, 1),
