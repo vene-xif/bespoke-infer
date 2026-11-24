@@ -24,7 +24,7 @@ layout(push_constant, scalar) uniform P {
 float xin(uint row, uint c) {
     if ((p.flags & 2u) != 0u) {
         float s = 0.0;
-        for (uint e = 0u; e < p.k; ++e) s += F32(p.rw).v[row * p.k + e] * ldf(p.dn, uint64_t((uint64_t(row) * p.k + e) * p.ld + c));
+        for (uint e = 0u; e < p.k; ++e) s += GF32(p.rw).v[row * p.k + e] * ldf(p.dn, uint64_t((uint64_t(row) * p.k + e) * p.ld + c));
         return s;
     }
     return ldf(p.x, uint64_t(row) * p.ld + c);

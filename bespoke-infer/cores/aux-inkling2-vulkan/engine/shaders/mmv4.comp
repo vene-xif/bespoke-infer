@@ -58,7 +58,7 @@ void main() {
         uint64_t wbase = p.w;
         float escale = 1.0;
         if (MOE != 0u) {
-            uint e = U32(p.ids).v[pair];
+            uint e = GU32(p.ids).v[pair];
             wbase += uint64_t(e) * p.expert_bytes;
             escale = F32(p.scale).v[e];
             xr = pair / p.xdiv;

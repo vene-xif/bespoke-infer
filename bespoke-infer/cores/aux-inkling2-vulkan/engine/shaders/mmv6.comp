@@ -243,7 +243,7 @@ void main() {
     if (MOE != 0u) {
         pair = gl_WorkGroupID.z;
         if (pair >= n) return;
-        uint e = U32(p.ids).v[pair];
+        uint e = GU32(p.ids).v[pair];
         wbase += uint64_t(e) * p.expert_bytes;
         escale = F32(p.scale).v[e];
         xr = pair / p.xdiv;

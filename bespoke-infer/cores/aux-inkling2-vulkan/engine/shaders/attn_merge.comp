@@ -2,6 +2,8 @@
 // Merge the chunk partials of each (row, query head) with the zero-logit sink: out = sum acc e^(m-M) / (sum l e^(m-M) + e^-M),
 // times sigmoid(gate) (the attention output gate, [rows][3072]).
 #include "common.glsl"
+// partials are written by the attention kernel just before: coherent reads (the max / sum of a head use a uniform index)
+float ldg(uint64_t base, uint64_t i) { return GF32(base + i * 4u).v[0]; }
 layout(local_size_x = 128) in;
 layout(push_constant, scalar) uniform P { uint64_t part, dst, tick, gate; uint window, which, rot; } p;
 shared float H[128];
@@ -16,13 +18,13 @@ void main() {
     uint g = h / 3u, j = h % 3u, d = gl_LocalInvocationID.x;
     uint64_t b = (uint64_t(r) * 8u + g) * nch;
     float M = 0.0;   // the sink logit
-    for (uint c = 0u; c < chunks; ++c) M = max(M, ldf(p.part, uint64_t((b + c) * 392u + j)));
+    for (uint c = 0u; c < chunks; ++c) M = max(M, ldg(p.part, uint64_t((b + c) * 392u + j)));
     float L = exp(-M), A = 0.0;
     for (uint c = 0u; c < chunks; ++c) {
         uint64_t o = (b + c) * 392u;
-        float e = exp(ldf(p.part, o + j) - M);
-        L += ldf(p.part, o + 3u + j) * e;
-        A += ldf(p.part, o + 8u + j * 128u + d) * e;
+        float e = exp(ldg(p.part, o + j) - M);
+        L += ldg(p.part, o + 3u + j) * e;
+        A += ldg(p.part, o + 8u + j * 128u + d) * e;
     }
     float o = A / L;
     if ((p.rot & 4u) != 0u) {

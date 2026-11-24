@@ -326,3 +326,32 @@
   dword loads (see kernel-kb deadends); stage fusions now save ~3 us each (a stage costs ~2-3 us).
 - **Verdict:** ADOPTED
 - **Commit:** this commit
+
+## L-019 · Multi-row decode-kernel nondeterminism (mitigated); grouped experts for batched decode
+
+- **Date:** 2026-11-24
+- **Symptom:** G3 with two sequences in separate microbatches and decode-size chunks (2-16 rows per sequence) gave
+  intermittently wrong logits (diffs ~1-37). Pre-existing (reproduces on b41c419, before attn3 / conv mode 2 / grouped
+  controls, and without the grouped-expert path).
+- **What it is:** not a pipelining race. A solo forward (one sequence, no pipelining) at chunk 4 on the decode kernels
+  is nondeterministic: run-to-run hashes differ in ~1 of 6-10 runs of 256 positions (with and without grouped experts).
+  Chunk 1 (one row) is deterministic (6/6); the prefill kernels at chunk 4 / 64 are deterministic (12/12, 1024 positions).
+  Pipelined runs only fail more often.
+- **Ruled out:** missing barriers (`AUX_NO_GROUPS` still failed pipelined; every command buffer starts with a full
+  barrier; indirect-argument reads are covered), stale per-visit scratch (NaN poisoning at every segment start: solo KL
+  unchanged), the exchange path (uncached memory, shader copies), command replay, coherent scalar reads, mmv7 staging
+  (fenced both sides, uniform early returns), attn3 shared-memory phases and its overlap with kv_commit (the indirect
+  dispatch always barriers), the partials buffer size. Root cause not found.
+- **Change:** a microbatch in which some sequence has 2+ rows runs the prefill kernels whatever its size (`K::pf`,
+  replay cache keyed by it; `AUX_NO_MULTI_PF` restores the old choice for debugging). Decode steps (one row per sequence)
+  are unchanged. mmv7 expert mode (items grouped by expert, MOE7_ROWS = 8) for batched decode experts (n >= 2).
+- **Result:** G3 at chunk 4 bit-identical (6/6 runs, pipelined and one microbatch), chunk 32 bit-identical; G4
+  bit-identical; KL (chunk 4, 256 positions) 0.0033. Chunk 1 one-microbatch vs solo differs by 1.6 as before (nb1 vs nb2
+  kernels, never batch-invariant). 8 seqs ~131 -> ~108 ms/step (grouped experts).
+- **Also seen:** compute-ring timeouts on both cards tonight (card B 20:15, 02:26, 03:39, ~04:05; card A 23:10), with
+  card B at 85 W; capping sclk at 1162 MHz did not prevent one. Both cards share one daisy-chained PCIe power cable
+  (udev rule note). The power cap reduced but did not remove the hangs.
+- **Open:** the multi-row nondeterminism's cause; one G3 run at chunk 16 (prefill kernels) differed by 0.53 once, later
+  runs exact (watch for it); the hangs.
+- **Verdict:** ADOPTED (mitigation)
+- **Commit:** this commit

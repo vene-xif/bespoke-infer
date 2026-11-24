@@ -40,7 +40,7 @@ pub fn run(model: &Model, device: &str, filter: &str) -> Result<()> {
     let mut seed = 7u64;
     let mut fails = 0;
     for &(name, rows_limit) in cases {
-      for kern in ["mmv", "mmv3", "mmv4", "mmv6", "mmv7"] {
+      for kern in ["mmv", "mmv3", "mmv4", "mmv6", "mmv7", "mmv7moe"] {
         if !name.contains(filter) {
             continue;
         }
@@ -78,9 +78,36 @@ pub fn run(model: &Model, device: &str, filter: &str) -> Result<()> {
         if expert {
             let sp = gpu::mmv3_spec(rb, k, 1);
             let s4 = gpu::mmv4_spec(rb, k, 8);
-            if kern == "mmv6" && !gpu::mmv6_fmt(fmt) || kern == "mmv7" {
+            if kern == "mmv6" && !gpu::mmv6_fmt(fmt) || kern == "mmv7" || kern == "mmv7moe" && fmt < 6 {
                 continue;
             }
+            if kern == "mmv7moe" {
+                // items grouped by expert: pairs with the same expert in one item (list sorted by expert)
+                let mut order: Vec<u32> = (0..nb as u32).collect();
+                order.sort_by_key(|&i| ids[i as usize]);
+                let mut items: Vec<u32> = vec![0; 4];
+                let mut i = 0;
+                while i < order.len() {
+                    let e = ids[order[i] as usize];
+                    let mut j = i;
+                    while j < order.len() && ids[order[j] as usize] == e {
+                        j += 1;
+                    }
+                    items.extend([e, i as u32, (j - i) as u32]);
+                    i = j;
+                }
+                let ni = (items.len() - 4) / 3;
+                items[0] = ni as u32;
+                let lb = arena.alloc(&g, 64 * 4)?;
+                lb.write(0, &order);
+                let ib = arena.alloc(&g, items.len() * 4)?;
+                ib.write(0, &items);
+                let p = g.pipe("mmv7", &[fmt, 8, (k / 32) as u32, 4, 256, 1])?;
+                let push = Push::new()
+                    .p(w.addr).p(xs.addr).p(ys.addr).p(tick.addr).p(idb.addr).p(scale.addr)
+                    .u(rb as u32).u(k as u32).u(out_rows as u32).u(0).u(k as u32).u(ldy as u32).u(1).u(eb as u32).u(0).u(0).f(1.0).u(0).p(tabs.addr).p(lb.addr).p(ib.addr);
+                rec.dispatch(&g, &p, &push, (out_rows.div_ceil(32) as u32, ni as u32, 1));
+            } else {
             let (p, wgs) = match kern {
                 "mmv6" => (g.pipe("mmv6", &gpu::mmv6_spec(fmt, true, k, 4))?, out_rows.div_ceil(32)),
                 "mmv" => (g.pipe("mmv", &[fmt, 1, 1, 0])?, out_rows),
@@ -91,6 +118,7 @@ pub fn run(model: &Model, device: &str, filter: &str) -> Result<()> {
                 .p(w.addr).p(xs.addr).p(ys.addr).p(tick.addr).p(idb.addr).p(scale.addr)
                 .u(rb as u32).u(k as u32).u(out_rows as u32).u(nb as u32).u(k as u32).u(ldy as u32).u(1).u(eb as u32).u(0).u(0).f(1.0).u(0).p(tabs.addr);
             rec.dispatch(&g, &p, &push, (wgs as u32, 1, nb as u32));
+            }
         } else {
             let sp = gpu::mmv3_spec(rb, k, 4);
             if kern == "mmv4" || kern == "mmv6" && !(gpu::mmv6_fmt(fmt) && k % 256 == 0) || kern == "mmv7" && !(gpu::mmv7_fmt(fmt) && k % 256 == 0) {

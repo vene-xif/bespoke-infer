@@ -165,6 +165,9 @@ impl Ctl {
     }
 }
 
+/// rows per mmv7 MOE work item (batched decode: an expert's rows decoded once for up to this many routed rows)
+const MOE7_ROWS: u32 = 8;
+
 /// batches up to this many rows run the q / k / v loop controls side by side (sets 1-2 of the control scratch)
 const CTL_GROUP_ROWS: usize = 64;
 
@@ -278,7 +281,7 @@ pub struct Card {
     pub nres: usize,
     pub recs: Vec<std::cell::RefCell<Rec>>,
     /// replayed segment command buffers by (segment, microbatch slot, row bucket, output bucket)
-    pub cache: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, usize), Rec>>,
+    pub cache: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, usize, bool), Rec>>,
     pub tune: std::cell::RefCell<crate::tune::Tune>,
     pub fences: Vec<vk::Fence>,
 }
@@ -400,8 +403,8 @@ impl Card {
             hg: alloc_f32(s, &g, NOUT * D)?,
             plist: s.alloc(&g, np * 4)?,
             // items: one per expert plus one per 32 pairs (the narrower split), 3 words each
-            pitems: bar.alloc(&g, (4 + 3 * (128 + NMAX * 8 / 32)) * 4)?,
-            pitems2: bar.alloc(&g, (4 + 3 * (128 + NMAX * 8 / 32)) * 4)?,
+            pitems: s.alloc(&g, (4 + 3 * (128 + NMAX * 8 / 32)) * 4)?,
+            pitems2: s.alloc(&g, (4 + 3 * (128 + NMAX * 8 / 32)) * 4)?,
             gsplit: alloc_f32(s, &g, NMAX * 2048)?,
             tabs: {
                 let t = crate::tables::words();
@@ -477,9 +480,18 @@ pub struct K<'a> {
     pub hp: &'a Hp,
     pub tick: u64,
     pub n: usize,
+    /// some sequence has 2+ rows in this microbatch: it runs the prefill kernels whatever its size (LOG L-019)
+    pub multi: bool,
 }
 
 impl K<'_> {
+    /// Prefill kernels (GEMMs, attn_pf, grouped-expert GEMMs) instead of the decode ones: large batches, and batches in
+    /// which a sequence has several rows. The decode attention and dense mat-vecs gave intermittently wrong logits for
+    /// multi-row sequences when two microbatches interleave on a card (root cause not found; LOG L-019).
+    pub fn pf(&self) -> bool {
+        self.n >= gemm_min() || self.multi
+    }
+
     fn g(&self) -> &Gpu {
         &self.c.g
     }
@@ -537,7 +549,7 @@ impl K<'_> {
     }
 
     pub fn mmv_l(&self, rec: &mut Rec, t: &Tensor, x: u64, y: u64, acc: bool, label: &'static str) -> Result<()> {
-        if self.n >= gemm_min() && !acc && !self.emu && t.k() % 64 == 0 && std::env::var("AUX_NO_DENSE_GEMM").is_err() {
+        if self.pf() && !acc && !self.emu && t.k() % 64 == 0 {
             return self.gemm(rec, t, x, y, label);
         }
         rec.tag = Some(label);
@@ -618,6 +630,60 @@ impl K<'_> {
         rec.tag = None;
         Ok(())
     }
+    /// Route for batched decode: both item lists split at `cap` rows, `row_tiles` row blocks of mmv7 (32 rows).
+    pub fn moe_route_dec(&self, rec: &mut Rec, row_tiles: u32, cap: u32) -> Result<()> {
+        let b = &self.c.bufs;
+        let p = self.g().pipe("moe_route", &[])?;
+        let push = Push::new()
+            .p(b.ids.addr)
+            .p(b.plist.addr)
+            .p(b.pitems.addr)
+            .p(self.tick)
+            .p(b.pitems2.addr)
+            .u(self.hp.top_k as u32)
+            .u(self.hp.n_exp as u32)
+            .u(row_tiles)
+            .u(cap)
+            .u(cap)
+            .u(row_tiles);
+        rec.dispatch(self.g(), &p, &push, (1, 1, 1));
+        Ok(())
+    }
+
+    /// Batched-decode expert mat-vec (mmv7 MOE): over moe_route_dec's items (`second` = the second list), each
+    /// expert's row block decoded once for all its routed rows.
+    pub fn mmv7_moe(&self, rec: &mut Rec, t: &Tensor, scale: Option<&Tensor>, x: u64, xdiv: u32, y: u64, second: bool) -> Result<()> {
+        let b = &self.c.bufs;
+        let items = if second { &b.pitems2 } else { &b.pitems };
+        let p = self.g().pipe("mmv7", &[t.fmt, MOE7_ROWS, (t.k() / 32) as u32, 4, 256, 1])?;
+        let push = Push::new()
+            .p(t.addr)
+            .p(x)
+            .p(y)
+            .p(self.tick)
+            .p(b.ids.addr)
+            .p(scale.map_or(b.ones.addr, |s| s.addr))
+            .u(t.row_bytes as u32)
+            .u(t.k() as u32)
+            .u(t.rows() as u32)
+            .u(0)
+            .u(t.k() as u32)
+            .u(t.rows() as u32)
+            .u(xdiv)
+            .u(t.expert_bytes as u32)
+            .u(0)
+            .u(0)
+            .f(1.0)
+            .u(0)
+            .p(b.tabs.addr)
+            .p(b.plist.addr)
+            .p(items.addr);
+        rec.tag = Some(if xdiv == 1 { "moe_down" } else { "moe_gate_up" });
+        rec.dispatch_indirect(self.g(), &p, &push, &items.sub(4, 12));
+        rec.tag = None;
+        Ok(())
+    }
+
     pub fn moe_route(&self, rec: &mut Rec, row_tiles: u32) -> Result<()> {
         let b = &self.c.bufs;
         let p = self.g().pipe("moe_route", &[])?;
@@ -1041,7 +1107,7 @@ impl Engine {
             .u(rot_mask());
         rec.dispatch(g, &p, &push, (k.n as u32, 64, 1));
         // prefill batches: attn_pf (tiles of rows, relative bias computed inline); others: attn2 with the bias table
-        let pf = k.n >= gemm_min() && !self.emu && !attn_pf_off();
+        let pf = k.pf() && !self.emu && !attn_pf_off();
         // the bias table (r, sink) and the batch KV quantization (k, v) are independent: one stage
         rec.group_begin();
         let p = g.pipe("reltab", &[])?;
@@ -1155,10 +1221,20 @@ impl Engine {
             .f(hp.wscale)
             .f(1e-20);
         rec.dispatch(g, &p, &push, (k.n as u32, 1, 1));
-        let prefill = k.n >= gemm_min() && !self.emu;
+        let prefill = k.pf() && !self.emu;
+        // batched decode (2+ rows): experts grouped by moe_route, each expert decoded once for its rows (mmv7 MOE)
+        let grouped = !prefill && k.n >= 2 && !self.emu && std::env::var("AUX_NO_MOE7").is_err();
+        let (g_gu, g_dn) = (grouped, grouped);
         if prefill {
             k.moe_route(rec, (D.div_ceil(gu_rm() as usize * moe_gu().1 as usize)) as u32)?;
             k.gemm_moe(rec, lw.get("ffn_gate_up_exps.weight"), lw.opt("ffn_gate_up_exps.scale"), b.xn.addr, hp.top_k as u32, b.gu.addr)?;
+        } else if g_gu || g_dn {
+            k.moe_route_dec(rec, (2 * hp.ff).div_ceil(32) as u32, MOE7_ROWS)?;
+            if g_gu {
+                k.mmv7_moe(rec, lw.get("ffn_gate_up_exps.weight"), lw.opt("ffn_gate_up_exps.scale"), b.xn.addr, hp.top_k as u32, b.gu.addr, false)?;
+            } else {
+                k.mmv_moe(rec, lw.get("ffn_gate_up_exps.weight"), lw.opt("ffn_gate_up_exps.scale"), b.xn.addr, hp.top_k as u32, b.gu.addr)?;
+            }
         } else {
             k.mmv_moe(rec, lw.get("ffn_gate_up_exps.weight"), lw.opt("ffn_gate_up_exps.scale"), b.xn.addr, hp.top_k as u32, b.gu.addr)?;
         }
@@ -1167,6 +1243,8 @@ impl Engine {
         rec.dispatch(g, &p, &push, (hp.ff.div_ceil(256) as u32, (k.n * hp.top_k) as u32, 1));
         if prefill {
             k.gemm_moe(rec, lw.get("ffn_down_exps.weight"), lw.opt("ffn_down_exps.scale"), b.act.addr, 1, b.dn.addr)?;
+        } else if g_dn {
+            k.mmv7_moe(rec, lw.get("ffn_down_exps.weight"), lw.opt("ffn_down_exps.scale"), b.act.addr, 1, b.dn.addr, true)?;
         } else {
             k.mmv_moe(rec, lw.get("ffn_down_exps.weight"), lw.opt("ffn_down_exps.scale"), b.act.addr, 1, b.dn.addr)?;
         }
@@ -1280,33 +1358,47 @@ impl Engine {
     /// The command buffer for segment `seg` of microbatch slot `m` with `n` rows and `nout` logit rows: recorded once
     /// per (row bucket, output bucket) and replayed (every per-tick value comes from the tick block); recorded every
     /// time when profiling or debugging.
-    fn segment_cb(&self, seg: usize, m: usize, n: usize, nout: usize) -> Result<vk::CommandBuffer> {
+    fn segment_cb(&self, seg: usize, m: usize, n: usize, nout: usize, multi: bool) -> Result<vk::CommandBuffer> {
         let ci = if seg % 2 == 1 { 0 } else { 1 };
         let c = &self.cards[ci];
         if self.prof || self.emu || c.recs[m].borrow().step.is_some() || std::env::var("AUX_NO_REPLAY").is_ok() {
             let mut rec = c.recs[m].borrow_mut();
-            self.record_into(&mut rec, seg, m, n, nout)?;
+            self.record_into(&mut rec, seg, m, n, nout, multi)?;
             return Ok(rec.cb);
         }
         let nb = n.next_power_of_two().min(NMAX);
         let ob = if nout == 0 { 0 } else { nout.next_power_of_two().min(NOUT) };
-        let key = (seg, m, nb, ob);
+        let key = (seg, m, nb, ob, multi);
         if let Some(r) = c.cache.borrow().get(&key) {
             return Ok(r.cb);
         }
         let mut rec = Rec::new(&c.g, false)?;
-        self.record_into(&mut rec, seg, m, nb, ob)?;
+        self.record_into(&mut rec, seg, m, nb, ob, multi)?;
         let cb = rec.cb;
         c.cache.borrow_mut().insert(key, rec);
         Ok(cb)
     }
 
-    fn record_into(&self, rec: &mut Rec, seg: usize, m: usize, n: usize, nout: usize) -> Result<()> {
+    fn record_into(&self, rec: &mut Rec, seg: usize, m: usize, n: usize, nout: usize, multi: bool) -> Result<()> {
         let ci = if seg % 2 == 1 { 0 } else { 1 };
         let c = &self.cards[ci];
         let g = &c.g;
-        let k = K { emu: self.emu, c, hp: &self.hp, tick: c.mb[m].tick.addr, n };
+        let k = K { emu: self.emu, c, hp: &self.hp, tick: c.mb[m].tick.addr, n, multi };
         rec.begin(g, self.prof)?;
+        if std::env::var("AUX_POISON_SCRATCH").is_ok() {
+            // debugging: per-visit scratch must be written before it is read within a visit; NaN-fill it at every
+            // segment start so a stale read shows up as NaN even in solo runs
+            let bb = &c.bufs;
+            let mut ps: Vec<Slice> = vec![bb.x, bb.mixp[0], bb.mixp[1], bb.msgs, bb.q, bb.k, bb.v, bb.r, bb.gte, bb.sink, bb.kdyn, bb.vdyn, bb.kpre, bb.vpre, bb.tab, bb.bkv, bb.part, bb.opre, bb.mx, bb.xn, bb.rlog, bb.rw, bb.gu, bb.act, bb.hn, bb.hg];
+            ps.extend(bb.inp);
+            ps.extend(bb.nrm);
+            for c3 in &bb.ctl {
+                ps.extend([c3.cg, c3.cgate, c3.cgain, c3.cforget]);
+            }
+            for sl in ps {
+                rec.fill(g, &sl, sl.bytes & !3, 0x7fc00000);
+            }
+        }
         if rec.step.is_some() {
             *self.dbg.lock().unwrap() = format!("segment {seg}");
             let lab = self.dbg.clone();
@@ -1415,7 +1507,7 @@ impl Engine {
                     let p = g.pipe("gather", &[])?;
                     let push = Push::new().p(b.hn.addr).p(b.hg.addr).p(k.tick).u(D as u32).u(OUTS_OFF as u32);
                     rec.dispatch(g, &p, &push, (D.div_ceil(256) as u32, nout as u32, 1));
-                    let kh = K { emu: self.emu, c, hp: &self.hp, tick: k.tick, n: nout };
+                    let kh = K { emu: self.emu, c, hp: &self.hp, tick: k.tick, n: nout, multi: false };
                     let head = &c.w.globals["output.weight"];
                     if rec.step.is_some() {
                         eprintln!("head {:x} rows {} rb {} hg {:x} logits {:x} ({} B) nout {nout}", head.addr, head.rows(), head.row_bytes, b.hg.addr, mbb.logits.addr, mbb.logits.bytes);
@@ -1490,8 +1582,10 @@ impl Engine {
         let t_run = std::time::Instant::now();
         loop {
             // start work on idle cards: the microbatch whose next segment belongs to the card and is not running
+            // AUX_SERIAL_CARDS: one card at a time (debugging cross-card races)
+            let serial = std::env::var("AUX_SERIAL_CARDS").is_ok();
             for ci in 0..2 {
-                if running[ci].is_some() {
+                if running[ci].is_some() || serial && running.iter().any(|r| r.is_some()) {
                     continue;
                 }
                 for k in 0..nm {
@@ -1505,9 +1599,25 @@ impl Engine {
                     if (0..m).any(|e| next[e] <= seg) {
                         continue;
                     }
+                    // AUX_MB_ORDER_CARD=c: on card c, microbatch m runs only after the earlier ones finished their segments
+                    // on that card (debugging: which card's interleaving matters)
+                    if let Ok(oc) = std::env::var("AUX_MB_ORDER_CARD") {
+                        let oc: usize = oc.parse().unwrap_or(9);
+                        let last = if oc == 0 { 7 } else { 6 };
+                        if ci == oc && (0..m).any(|e| next[e] <= last) {
+                            continue;
+                        }
+                    }
+                    // AUX_MB_SEQUENTIAL: microbatch m starts only after the earlier ones finished (debugging)
+                    if std::env::var("AUX_MB_SEQUENTIAL").is_ok() && (0..m).any(|e| next[e] <= 7) {
+                        continue;
+                    }
                     let (n, nout) = (batches[m].rows.len(), batches[m].outs.len());
                     let tq = std::time::Instant::now();
-                    let cb = self.segment_cb(seg, m, n, nout)?;
+                    // a sequence with several rows (below the prefill size): prefill kernels (K::pf)
+                    let rows = &batches[m].rows;
+                    let multi = rows.windows(2).any(|w| w[0].0 == w[1].0) && std::env::var("AUX_NO_MULTI_PF").is_err();
+                    let cb = self.segment_cb(seg, m, n, nout, multi)?;
                     let c = &self.cards[ci];
                     let tr = tq.elapsed();
                     gpu::submit(&c.g, c.g.cq, cb, c.fences[m])?;
@@ -1542,6 +1652,17 @@ impl Engine {
                             next[m] += 1;
                             if next[m] <= 7 {
                                 self.handoff(ci, m, batches[m].rows.len());
+                            }
+                            if let Ok(path) = std::env::var("AUX_DUMP_XCH") {
+                                // debugging: the residual rows each segment hands off, tagged (first resident, segment)
+                                use std::io::Write;
+                                let res = batches[m].rows[0].0;
+                                let n = batches[m].rows.len() * D;
+                                let src = &self.cards[ci].mb[m];
+                                let sl = if ci == 0 { &src.xa2b } else { &src.xb2a };
+                                let v: Vec<f32> = sl.read(0, n);
+                                let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
+                                writeln!(f, "res {res} pos {} seg {} sum {:.9e}", batches[m].rows[0].1, next[m] - 1, v.iter().map(|x| *x as f64).sum::<f64>())?;
                             }
                             break 'w;
                         }

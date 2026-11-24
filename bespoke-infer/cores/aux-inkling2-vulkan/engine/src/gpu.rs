@@ -594,7 +594,8 @@ enum Next {
 
 impl Rec {
     pub fn group_begin(&mut self) {
-        self.grouped = true;
+        // AUX_NO_GROUPS: every dispatch gets its barrier (debugging hazards between "independent" dispatches)
+        self.grouped = std::env::var("AUX_NO_GROUPS").is_err();
     }
     pub fn group_end(&mut self, g: &Gpu) {
         if self.grouped {
@@ -758,6 +759,14 @@ impl Rec {
         self.stamp(g, "copy");
         self.dispatches += 1;
         self.maybe_step(g, "copy");
+    }
+
+    /// Fill `bytes` of `dst` with the 32-bit pattern `v` (debugging: poison buffers).
+    pub fn fill(&mut self, g: &Gpu, dst: &Slice, bytes: usize, v: u32) {
+        self.sync(g, Next::Copy);
+        self.wrote.1 = true;
+        unsafe { g.device.cmd_fill_buffer(self.cb, dst.buf, dst.off as u64, bytes as u64, v) };
+        self.barrier(g);
     }
 
     /// Make shader / transfer writes visible to the host before the submission's fence signals.

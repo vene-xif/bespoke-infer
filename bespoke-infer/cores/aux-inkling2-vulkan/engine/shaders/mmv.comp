@@ -80,7 +80,7 @@ void main() {
     if (MOE != 0u) {
         uint pair = gl_WorkGroupID.z;
         if (pair >= n) return;
-        uint e = U32(p.ids).v[pair];
+        uint e = GU32(p.ids).v[pair];
         uint64_t wr = p.w + uint64_t(e) * p.expert_bytes + uint64_t(row) * p.row_bytes;
         uint64_t xr = p.x + uint64_t(pair / p.xdiv) * p.ldx * 4u;
         float acc = 0.0;
