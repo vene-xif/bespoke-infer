@@ -1,7 +1,7 @@
-# aux1 Inkling 2 core — optimization plan (state 2026-11-23, evening)
+# aux1 Inkling 2 core — optimization plan (state 2026-11-24)
 
 Where the time goes, why, what was tried, and what is left — with the evidence for each claim. Sources: `engine/LOG.md`
-(L-007 .. L-018), `bespoke-infer/kernel-kb` (platform `gfx803`, `deadends.md`), and the tools below. Update this file as
+(L-007 .. L-019), `bespoke-infer/kernel-kb` (platform `gfx803`, `deadends.md`), and the tools below. Update this file as
 items land or die.
 
 Tools (aux1, `~/inkling`): `bench-mmv` (mat-vec GB/s per kernel; `BENCH_ONLY=<name>`), `bench-depth` (decode at a fake
@@ -21,6 +21,8 @@ warmup loop with a sensor log; GPU-hang reproducer).
   cards serializes them. The exchange is now per-card cached memory + host memcpy (LOG L-017).
 - gfx803 LDS: 32 banks; strided per-lane reads must be padded (kernel-kb `hardware/gfx803/lds-banks.md`).
 - ACO's device-scope acquire does not invalidate the vector L1: cross-workgroup data needs coherent loads.
+- Compute-ring hangs still happen on both cards (card B at 85 W, and once with sclk capped at 1162 MHz); both share one
+  daisy-chained PCIe power cable. Treat a hang during a test as hardware until shown otherwise (LOG L-019).
 
 ## 1. Current numbers (k6v6 KV, 8 slots, 1024-row prefill chunks)
 
@@ -29,7 +31,7 @@ warmup loop with a sensor log; GPU-hang reproducer).
 | Decode 1 seq, depth 0 | 39.5 ms (25 tok/s) | 63 ms | ~15 ms (3.2 GB at 220 GB/s, cards sequential) |
 | Decode 1 seq, 32k | 46.4 ms | ~80 ms | ~17 ms |
 | Decode 1 seq, 131k | 59.6 ms | ~93 ms | ~23 ms |
-| Decode 8 seqs | ~61 tok/s (~131 ms/step) | 34 tok/s | ~300 tok/s |
+| Decode 8 seqs | ~74 tok/s (~108 ms/step) | 34 tok/s | ~300 tok/s |
 | Prefill (4k prompt, `forward`) | 24.1 s (170 tok/s) | 42.5 s | ~600-800 tok/s at the capped clocks |
 | Prefill via server (pipelined) | ~211 tok/s (6.7k prompt) | 73 tok/s | |
 | KV pool | 869 pages (~222k tokens) | 953 pages | |
@@ -57,9 +59,11 @@ warmup loop with a sensor log; GPU-hang reproducer).
 
 - 8 seqs run as two microbatches of 4, pipelined across the cards; per step card A ~92 ms of work, card B ~85 ms, step
   ~131 ms (pipeline bubbles: the loop structure fixes the segments: A 12 visits, B 6, A 6, B 6, A 6, B 12, A head).
-- Batched dense mat-vecs: mmv7 (group decoded once, dotted with every row). Experts: mmv6 per (row, expert) pair.
-  Grouping pairs by expert would cut expert reads only 11-22 % (routing spreads over the 128 experts).
-- **Open:** better segment balance (bubbles ~40 ms per step), expert grouping, a batched expert kernel.
+- Batched dense mat-vecs: mmv7 (group decoded once, dotted with every row). Experts: mmv7 expert mode, pairs grouped
+  by expert (moe_route), up to 8 pairs per item: 131 -> 108 ms/step (LOG L-019).
+- Batches with several rows of one sequence (below 16 rows) run the prefill kernels: the decode kernels are
+  nondeterministic for them (~1 in 10 runs, root cause open, LOG L-019). One row per sequence is deterministic.
+- **Open:** better segment balance (bubbles ~40 ms per step); the multi-row nondeterminism's cause.
 
 ## 5. Prefill (4k prompt, 24.1 s)
 
