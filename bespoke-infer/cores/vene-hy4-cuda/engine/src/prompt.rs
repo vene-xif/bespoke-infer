@@ -996,7 +996,7 @@ impl Model {
         let i0 = items.len();
         for x in 0..ne {
             if slots[x] >= 0 && !by_e[x].is_empty() {
-                push_expert(x, vram + slots[x] as u64 * blob as u64, &mut items, &mut gidx, &mut wsort);
+                push_expert(x, f.slot_addr(slots[x] as usize), &mut items, &mut gidx, &mut wsort);
             }
         }
         segs.push((None, i0..items.len()));

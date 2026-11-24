@@ -587,10 +587,10 @@ extern "C" __global__ void __launch_bounds__(512) hy_router(const float* __restr
 }
 
 // ------------------------------------------------------------------------------------------------ experts
-// cache slot s's blob: the layer's own slots at vram, then the slots lent from the prompt arena at lend
+// H-019: `vram` is the layer's slot address table (u64 per slot: own slots, the prompt arena's, the KV tail's)
 __device__ __forceinline__ unsigned long long hy_slot_addr(int s, int n_own, unsigned long long vram, unsigned long long lend, long blob)
 {
-    return s < n_own ? vram + (unsigned long long) s * blob : lend + (unsigned long long) (s - n_own) * blob;
+    return ((const unsigned long long*) vram)[s];
 }
 // The window's (row, rank) picks deduplicated into unique experts: ue[u] the expert, uq[u * 8 + j] its picks q = t nr +
 // k (a pick's x row is q / nr), un[u] how many, addr[u] its blob (VRAM slot when slot[e] >= 0, else the pinned host

@@ -115,6 +115,13 @@ pub(crate) struct Layer {
     /// cache slots: n_res in all, the first n_own at vram, the rest lent from the prompt arena at lend (H-013)
     pub(crate) n_res: usize,
     pub(crate) n_own: usize,
+    /// slots the adaptive cache may use now (n_res, or without the KV tail's while the sequence reaches it)
+    pub(crate) n_act: usize,
+    /// slots lent from the prompt arena (after the own ones), then from the KV tail
+    pub(crate) n_arena: usize,
+    /// every slot's address (device table, H-019) and its host copy
+    pub(crate) saddr: u64,
+    pub(crate) saddr_h: Vec<u64>,
     pub(crate) lend: u64,
     // the adaptive cache: owner[slot], score[expert], stamp[slot]
     pub(crate) owner: u64,
@@ -255,16 +262,16 @@ pub struct Model {
     pub(crate) pf_min: usize,
     /// the DFly2 drafter (load_dfly)
     pub dfly: Option<crate::dfly::Dfly>,
+    /// H-019: KV-tail lending — positions from kv_from on of the sparse layers' latent caches hold expert slots while
+    /// the sequence stays below it (kv_lent); 0 = off
+    pub(crate) kv_from: usize,
+    pub(crate) kv_lent: bool,
 }
 
 impl Layer {
     /// VRAM address of cache slot s (own slots, then the lent ones)
     pub(crate) fn slot_addr(&self, s: usize) -> u64 {
-        if s < self.n_own {
-            self.vram + (s * self.blob) as u64
-        } else {
-            self.lend + ((s - self.n_own) * self.blob) as u64
-        }
+        self.saddr_h[s]
     }
 }
 
@@ -407,6 +414,10 @@ impl Model {
                 vram: 0,
                 n_res: 0,
                 n_own: 0,
+                n_act: 0,
+                n_arena: 0,
+                saddr: 0,
+                saddr_h: vec![],
                 lend: 0,
                 owner: 0,
                 score: 0,
@@ -552,6 +563,8 @@ impl Model {
             pf: None,
             pf_min: std::env::var("HY4_PF_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(64),
             dfly: None,
+            kv_from: 0,
+            kv_lent: false,
         };
         if let Ok(p) = std::env::var("HY4_TRACE") {
             m.trace = Some((m.dev.alloc_zeroed(m.g.n_layer * W * m.g.n_used * 4)?, std::fs::OpenOptions::new().create(true).append(true).open(p)?));
@@ -740,6 +753,23 @@ impl Model {
         let lend_on = self.adapt && self.arena_bytes > 0 && std::env::var("HY4_LEND").as_deref() != Ok("0");
         let n_lend = if lend_on { (self.arena_bytes / per_set).min(ne - n) } else { 0 };
         let mut lend_at = self.arena;
+        // KV-tail slots (HY4_KV_LEND_FROM, default 65,536; 0 = off): each sparse layer's latent rows from that position on
+        let kv_from: usize = std::env::var("HY4_KV_LEND_FROM").ok().and_then(|v| v.parse().ok()).unwrap_or(65536);
+        let blob0 = moe.first().map(|&i| self.layers[i].blob).unwrap_or(1);
+        let mut kv_slots: Vec<u64> = vec![];
+        if self.adapt && kv_from > 0 && kv_from + 1024 < self.max_ctx && moe.iter().all(|&i| self.layers[i].blob == blob0) {
+            for l in self.layers.iter().filter(|l| !l.swa) {
+                let a0 = (l.kv + (kv_from * self.kv_rb) as u64).div_ceil(256) * 256;
+                let end = l.kv + (self.max_ctx * self.kv_rb) as u64;
+                let mut a = a0;
+                while a + blob0 as u64 <= end {
+                    kv_slots.push(a);
+                    a += blob0 as u64;
+                }
+            }
+        }
+        let n_kv = (kv_slots.len() / moe.len().max(1)).min(ne - n - n_lend);
+        self.kv_from = if n_kv > 0 { kv_from } else { 0 };
         for &il in &moe {
             let mut order: Vec<usize> = (0..ne).collect();
             if let Some(pc) = &prof {
@@ -748,8 +778,8 @@ impl Model {
                     order.sort_by(|&a, &b| c[b].cmp(&c[a]).then(a.cmp(&b)));
                 }
             }
-            let nt = n + n_lend;
-            // own slots: the top n (by id); lent slots: the next n_lend
+            let nt = n + n_lend + n_kv;
+            // own slots: the top n (by id); lent slots: the next n_lend (arena), then n_kv (KV tail)
             let mut res: Vec<usize> = order[..n].to_vec();
             res.sort();
             let mut lent: Vec<usize> = order[n..nt].to_vec();
@@ -761,8 +791,18 @@ impl Model {
             }
             let l = &mut self.layers[il];
             l.n_res = nt;
+            l.n_act = nt;
             l.n_own = n;
+            l.n_arena = n_lend;
             l.lend = lend_at;
+            l.vram = self.dev.alloc(n.max(1) * l.blob)?;
+            let mut sa: Vec<u64> = (0..n).map(|s| l.vram + (s * l.blob) as u64).collect();
+            sa.extend((0..n_lend).map(|k| lend_at + (k * l.blob) as u64));
+            let kvi = moe.iter().position(|&x| x == il).unwrap();
+            sa.extend((0..n_kv).map(|k| kv_slots[kvi * n_kv + k]));
+            l.saddr = self.dev.alloc(nt.max(1) * 8)?;
+            self.dev.htod(l.saddr, &sa)?;
+            l.saddr_h = sa;
             lend_at += (n_lend * l.blob) as u64;
             l.slot = self.dev.alloc(ne * 4)?;
             self.dev.htod(l.slot, &slot)?;
@@ -783,7 +823,6 @@ impl Model {
             l.score = self.dev.alloc(ne * 4)?;
             self.dev.htod(l.score, &sc)?;
             l.stamp = self.dev.alloc_zeroed(nt.max(1) * 4)?;
-            l.vram = self.dev.alloc(n.max(1) * l.blob)?;
             for (s, &x) in res.iter().enumerate() {
                 let src = unsafe { self.store.ptr.add(l.host_off + x * l.blob) };
                 self.dev.htod_pinned(l.slot_addr(s), src, l.blob)?;
@@ -791,7 +830,11 @@ impl Model {
         }
         self.dev.sync()?;
         self.lent = n_lend > 0;
-        self.stats.experts_res = (n + n_lend) * moe.len();
+        self.kv_lent = n_kv > 0;
+        if n_kv > 0 {
+            eprintln!("hy4: KV-tail lending: {} slots per MoE layer from position {kv_from} on", n_kv);
+        }
+        self.stats.experts_res = (n + n_lend + n_kv) * moe.len();
         self.stats.experts_all = ne * moe.len();
         self.stats.vram_free_mb = self.dev.mem_info()?.0 >> 20;
         Ok(())
@@ -805,10 +848,10 @@ impl Model {
         }
         let ne = self.g.n_expert;
         self.dev.sync()?;
-        for l in self.layers.iter().filter(|l| !l.dense && l.n_res > l.n_own) {
+        for l in self.layers.iter().filter(|l| !l.dense && l.n_arena > 0) {
             let mut owner: Vec<i32> = self.dev.dtoh(l.owner, l.n_res)?;
             let mut slot: Vec<i32> = self.dev.dtoh(l.slot, ne)?;
-            for s in l.n_own..l.n_res {
+            for s in l.n_own..l.n_own + l.n_arena {
                 if owner[s] >= 0 {
                     slot[owner[s] as usize] = -1;
                     owner[s] = -1;
@@ -820,6 +863,47 @@ impl Model {
         self.dev.memset(self.arena, 0, self.arena_bytes)?;
         self.lent = false;
         Ok(())
+    }
+
+    /// H-019: before running positions up to `p_end`: give the KV tail back once the sequence nears it (its slots
+    /// emptied and left out of the cache), or lend it again after the sequence went back below it. Graphs carry the
+    /// active slot count: they are rebuilt.
+    pub(crate) fn kv_lend_check(&mut self, p_end: usize) -> Result<()> {
+        if self.kv_from == 0 {
+            return Ok(());
+        }
+        let ne = self.g.n_expert;
+        if self.kv_lent && p_end + 2 * W >= self.kv_from {
+            self.dev.sync()?;
+            for l in self.layers.iter_mut().filter(|l| !l.dense && l.n_res > l.n_own + l.n_arena) {
+                let mut owner: Vec<i32> = self.dev.dtoh(l.owner, l.n_res)?;
+                let mut slot: Vec<i32> = self.dev.dtoh(l.slot, ne)?;
+                for s in l.n_own + l.n_arena..l.n_res {
+                    if owner[s] >= 0 {
+                        slot[owner[s] as usize] = -1;
+                        owner[s] = -1;
+                    }
+                }
+                self.dev.htod(l.owner, &owner)?;
+                self.dev.htod(l.slot, &slot)?;
+                l.n_act = l.n_own + l.n_arena;
+            }
+            self.kv_lent = false;
+            self.drop_graphs();
+            eprintln!("hy4: KV tail returned (sequence reaches {p_end})");
+        } else if !self.kv_lent && p_end + 4096 < self.kv_from {
+            for l in self.layers.iter_mut().filter(|l| !l.dense) {
+                l.n_act = l.n_res;
+            }
+            self.kv_lent = true;
+            self.drop_graphs();
+        }
+        Ok(())
+    }
+    fn drop_graphs(&mut self) {
+        for (_, x) in self.graphs.drain() {
+            unsafe { sys::cuGraphExecDestroy(x) };
+        }
     }
 
     /// Load the DFly2 drafter (tools/hy4/dfly_gguf.py). Before the first window (graphs capture its copies).
@@ -980,6 +1064,7 @@ impl Model {
     pub fn forward(&mut self, ids: &[u32], p0: usize, want: usize) -> Result<Vec<f32>> {
         ensure!(p0 + ids.len() <= self.max_ctx, "context {} past the maximum {}", p0 + ids.len(), self.max_ctx);
         ensure!(p0 <= self.tokens.len(), "position {p0} past the sequence ({})", self.tokens.len());
+        self.kv_lend_check(p0 + ids.len())?;
         self.tokens.truncate(p0);
         self.tokens.extend_from_slice(ids);
         let mut out = Vec::with_capacity(want * self.g.n_vocab);
@@ -1358,9 +1443,9 @@ impl Model {
                         A::P(l.score),
                         A::P(l.stamp),
                         A::P(self.win),
-                        A::I(l.n_res as i32),
+                        A::I(l.n_act as i32),
                         A::F(self.decay),
-                        A::P(l.vram),
+                        A::P(l.saddr),
                         A::P(self.stage),
                         A::P(self.store.dev + l.host_off as u64),
                         A::L(l.blob as i64),
@@ -1398,7 +1483,7 @@ impl Model {
                     (1, 1, 1),
                     128,
                     0,
-                    &[A::P(s.ids), A::I(nq as i32), A::P(l.slot), A::P(l.vram), A::P(self.store.dev + l.host_off as u64), A::L(l.blob as i64), A::P(s.ue), A::P(s.uq), A::P(s.un), A::P(s.addr), A::P(s.nu), A::I(l.n_own as i32), A::P(l.lend)],
+                    &[A::P(s.ids), A::I(nq as i32), A::P(l.slot), A::P(l.saddr), A::P(self.store.dev + l.host_off as u64), A::L(l.blob as i64), A::P(s.ue), A::P(s.uq), A::P(s.un), A::P(s.addr), A::P(s.nu), A::I(l.n_own as i32), A::P(l.lend)],
                 )?;
             }
             let mq = match t {
