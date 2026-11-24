@@ -594,8 +594,13 @@ enum Next {
 
 impl Rec {
     pub fn group_begin(&mut self) {
-        // AUX_NO_GROUPS: every dispatch gets its barrier (debugging hazards between "independent" dispatches)
-        self.grouped = std::env::var("AUX_NO_GROUPS").is_err();
+        self.group_begin_t("");
+    }
+    /// AUX_NO_GROUPS: every dispatch gets its barrier; AUX_NO_GROUP=tag,..: only the groups with those tags (debugging
+    /// hazards between "independent" dispatches)
+    pub fn group_begin_t(&mut self, tag: &str) {
+        let off = std::env::var("AUX_NO_GROUPS").is_ok() || std::env::var("AUX_NO_GROUP").is_ok_and(|v| v.split(',').any(|t| t == tag));
+        self.grouped = !off;
     }
     pub fn group_end(&mut self, g: &Gpu) {
         if self.grouped {

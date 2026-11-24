@@ -51,6 +51,16 @@ enum Cmd {
         #[arg(long, default_value_t = 32)]
         chunk: usize,
     },
+    /// Mixed load (server-like): sequence 0 decodes one token per step while sequence 1 prefills `chunk`-row chunks of
+    /// a long prompt, the two in separate pipelined microbatches; repeated `reps` times (hang / race hunting).
+    MixedCheck {
+        decode: PathBuf,
+        prompt: PathBuf,
+        #[arg(long, default_value_t = 256)]
+        chunk: usize,
+        #[arg(long, default_value_t = 3)]
+        reps: usize,
+    },
     /// OpenAI-compatible server (sdk/serve) with the multi-sequence worker.
     Serve {
         #[arg(long, default_value = "0.0.0.0:8080")]
@@ -114,6 +124,9 @@ enum Cmd {
         /// only the last position's logits (prefill speed runs)
         #[arg(long)]
         last_only: bool,
+        /// all chunks in one pipelined run_many call (consecutive chunks on alternating microbatch slots)
+        #[arg(long)]
+        pipe: bool,
     },
 }
 
@@ -221,6 +234,46 @@ fn main() -> Result<()> {
             let _ = src;
             let src2 = feed(&mut e, &mut kv, s, &toks, prompt, prompt + steps, 1)?;
             eprintln!("source after the fork: bit-identical {}", same(&base, &src2));
+        }
+        Cmd::MixedCheck { decode, prompt, chunk, reps } => {
+            let rd = |f: &PathBuf| -> Result<Vec<u32>> { Ok(std::fs::read(f)?.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()) };
+            let (dt, pt) = (rd(&decode)?, rd(&prompt)?);
+            let mut e = Engine::new(&cli.model, [&cli.card_a, &cli.card_b], 2, cli.pool_pages)?;
+            let pp = pt.len().div_ceil(256) as u32;
+            e.set_pages(0, &(0..4).collect::<Vec<_>>());
+            e.set_pages(1, &(4..4 + pp).collect::<Vec<_>>());
+            // per rep: the decoding sequence's logits at every step, then the prefilling sequence's final logits
+            let mut first: Option<(Vec<Vec<f32>>, Vec<f32>)> = None;
+            let maxd = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+            for rep in 0..reps {
+                e.reset_res(0)?;
+                e.reset_res(1)?;
+                let t0 = std::time::Instant::now();
+                let (mut p1, mut step) = (0usize, 0usize);
+                let (mut dec, mut last) = (vec![], vec![]);
+                while p1 < pt.len() {
+                    let n = chunk.min(pt.len() - p1);
+                    let b0 = Batch { rows: vec![(0, step as u32, dt[step % dt.len()])], outs: vec![0] };
+                    let b1 = Batch { rows: (0..n).map(|i| (1, (p1 + i) as u32, pt[p1 + i])).collect(), outs: if p1 + n == pt.len() { vec![n - 1] } else { vec![] } };
+                    let lg = e.run_many(&[b0, b1])?;
+                    dec.push(lg[0][0].clone());
+                    if p1 + n == pt.len() {
+                        last = lg[1][0].clone();
+                    }
+                    p1 += n;
+                    step += 1;
+                }
+                match &first {
+                    None => eprintln!("rep 0: {step} steps in {:.1}s", t0.elapsed().as_secs_f64()),
+                    Some((d0, l0)) => {
+                        let ds: Vec<String> = d0.iter().zip(&dec).map(|(a, b)| format!("{:.2}", maxd(a, b))).collect();
+                        eprintln!("rep {rep}: {step} steps in {:.1}s; decode seq per step [{}]; prefill seq final {:.3}", t0.elapsed().as_secs_f64(), ds.join(" "), maxd(l0, &last));
+                    }
+                }
+                if first.is_none() {
+                    first = Some((dec, last));
+                }
+            }
         }
         Cmd::MultiCheck { files, len, chunk } => {
             let seqs: Vec<Vec<u32>> = files
@@ -334,7 +387,7 @@ fn main() -> Result<()> {
             let m = bespoke_aux_inkling2::model::Model::open(&cli.model)?;
             bespoke_aux_inkling2::selftest::run(&m, &device, &filter)?;
         }
-        Cmd::Forward { tokens, out, chunk, last_only } => {
+        Cmd::Forward { tokens, out, chunk, last_only, pipe } => {
             let raw = std::fs::read(&tokens).context("tokens")?;
             let toks: Vec<u32> = raw.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
             let t0 = std::time::Instant::now();
@@ -347,18 +400,40 @@ fn main() -> Result<()> {
             let mut f = std::fs::File::create(&out)?;
             use std::io::Write;
             let t1 = std::time::Instant::now();
-            for (ci, ch) in toks.chunks(chunk).enumerate() {
-                let p0 = ci * chunk;
-                let last = p0 + ch.len() == toks.len();
-                let outs = if last_only { if last { vec![ch.len() - 1] } else { vec![] } } else { (0..ch.len()).collect() };
-                let b = Batch { rows: ch.iter().enumerate().map(|(i, &t)| (0usize, (p0 + i) as u32, t)).collect(), outs };
-                let lg = e.run(&b)?;
-                for row in lg {
-                    let bytes: Vec<u8> = row.iter().flat_map(|v| v.to_le_bytes()).collect();
-                    f.write_all(&bytes)?;
-                }
+            let batches: Vec<Batch> = toks
+                .chunks(chunk)
+                .enumerate()
+                .map(|(ci, ch)| {
+                    let p0 = ci * chunk;
+                    let last = p0 + ch.len() == toks.len();
+                    let outs = if last_only { if last { vec![ch.len() - 1] } else { vec![] } } else { (0..ch.len()).collect() };
+                    Batch { rows: ch.iter().enumerate().map(|(i, &t)| (0usize, (p0 + i) as u32, t)).collect(), outs }
+                })
+                .collect();
+            let lgs = if pipe { e.run_many(&batches)? } else { batches.iter().map(|b| e.run(b)).collect::<Result<Vec<_>>>()? };
+            for row in lgs.into_iter().flatten() {
+                let bytes: Vec<u8> = row.iter().flat_map(|v| v.to_le_bytes()).collect();
+                f.write_all(&bytes)?;
             }
             eprintln!("{} positions in {:.2}s", toks.len(), t1.elapsed().as_secs_f64());
+            if std::env::var("AUX_ITEM_STATS").is_ok() {
+                // debugging: tile fill of the last visit's expert work items per card
+                let hs = e.host_alloc(1 << 16)?;
+                for ci in 0..2 {
+                    let (pi, pi2) = (e.cards[ci].bufs.pitems, e.cards[ci].bufs.pitems2);
+                    for (nm, it) in [("gate_up", pi), ("down", pi2)] {
+                        e.read_back(ci, &it, &hs[ci], (1 << 16).min(it.bytes))?;
+                        let h: Vec<u32> = hs[ci].read(0, 4);
+                        let v: Vec<u32> = hs[ci].read(0, 4 + 3 * h[0] as usize);
+                        let cnt: Vec<u32> = (0..h[0] as usize).map(|i| v[6 + 3 * i]).collect();
+                        let used: u32 = cnt.iter().sum();
+                        let cap = *cnt.iter().max().unwrap_or(&1);
+                        let mut hist = [0u32; 9];
+                        for &c in &cnt { hist[((c as usize * 8).div_ceil(cap as usize)).min(8)] += 1; }
+                        eprintln!("card {ci} {nm}: {} items, {used} pairs, cap {cap}, fill {:.1}%, eighths {:?}", h[0], 100.0 * used as f64 / (h[0] * cap) as f64, &hist[1..]);
+                    }
+                }
+            }
             if e.prof {
                 let mut v: Vec<_> = e.profile.iter().collect();
                 v.sort_by(|a, b| b.1 .0.partial_cmp(&a.1 .0).unwrap());

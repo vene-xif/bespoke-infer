@@ -355,3 +355,33 @@
   runs exact (watch for it); the hangs.
 - **Verdict:** ADOPTED (mitigation)
 - **Commit:** this commit
+
+## L-020 · Pipelined prefill across chunk pairs; hang and race hunt (wave skip off, gain/forget ungrouped, mmv7 MOE opt-in)
+
+- **Date:** 2026-11-24
+- **Prefill pipeline:** run_many takes any number of batches; batch i uses slot i % 2 and starts once batch i - 2 is
+  done (tick written then, logits read on completion), so the chunks of a long prompt keep both cards busy instead of
+  draining after every pair. `forward --pipe`; the server feeds up to 4 chunks per call when nobody is decoding (a
+  chunk ending at a turn-start checkpoint ends the sequence's chunks for that call; batches capped at NMAX rows).
+  4k prompt (k6v6, card B 85 W): 22.7 -> 15.2 s (270 tok/s), bit-identical to the unpipelined run; server 3.5k prompt
+  256 tok/s, 13k prompt 242 tok/s (was ~211). Card B is now the bottleneck (busy 13.2 of 15.2 s: ~890 MHz at its cap
+  vs ~1200 MHz on A, same visit count); moving layer 12 to A would balance it but costs KV pages.
+- **Hand-off:** only the vectors the finished segment wrote are copied (A: 3 after seg 1, else 1; B: 2 after 2 / 4, 1
+  after 6); the first copies were 14 ms from page faults, later ~3 ms per 45 MB.
+- **Expert tile fill:** 62 % of the 64 token slots per expert item are used (85 of ~206 items have <= 32 tokens).
+  A wave skip (waves whose 16 tokens lie past the item's count skip the FMA loop) gave gate_up -10 %, but with it the
+  mixed decode + prefill load hung card B's compute ring every time (server, `mixed-check`; 4 machine resets), also at
+  75 W and also with the condition made wave-uniform (subgroupBroadcastFirst); without it no hang in the same runs.
+  Off by default (`AUX_WSKIP=1`). All GEMM variants run at 2 waves / SIMD (92-128 VGPRs, 16-32 KB LDS).
+- **Race found:** `mixed-check` (one sequence decoding while another prefills in 256-row chunks, pipelined) made the
+  prefilling sequence's logits differ every rep (~0.3-1.0), the decoding one exact. Per-group bisection (`AUX_NO_GROUP`
+  tags): only the group running ctrl_gain and ctrl_forget side by side matters (prefill-size batches: two GEMMs reading
+  cgate, writing separate buffers). Ungrouped: exact (4/4); G3 chunk 16 flake (L-019) likely the same. Root cause of
+  the interference unknown.
+- **mmv7 MOE opt-in (`AUX_MOE7=1`):** with it, G3 at chunk 1 gave varying diffs (up to 32) and multi-row batches on the
+  decode kernels KL 0.22 (vs 0.0037 without); the same with the 38ae09c build tonight. Batched decode back to mmv6 per
+  pair (~131 ms/step for 8 seqs instead of ~108).
+- **Card B:** power cap 85 -> 75 W (udev); hangs tonight: 20:15, 02:26, 03:39, ~04:05, 05:52, 06:2x, 06:42 (mostly the
+  wave-skip mixed load after 05:46).
+- **Verdict:** ADOPTED (pipeline, hand-off, serve); wave skip and mmv7 MOE off pending root causes
+- **Commit:** this commit

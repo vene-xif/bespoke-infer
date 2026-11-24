@@ -26,6 +26,9 @@ struct Active {
     done: bool,
 }
 
+/// chunks of one prompt per run_many call when nobody is decoding
+const PF_CHUNKS: usize = 4;
+
 pub struct Opts {
     pub nres: usize,
     /// prefill rows per tick while other sequences decode (bounds their latency)
@@ -128,31 +131,35 @@ pub fn worker(mut e: Engine, mut kv: Kv, jobs: Receiver<Job>, o: Opts) -> Result
                 rows += 1;
             }
         }
-        // prefill: one chunk per sequence, the longest-waiting first; a lone long prompt may take two chunks
-        // (consecutive, in the two microbatches) so both cards work on it
-        let mut budget = (2 * NMAX).saturating_sub(rows).min(pf_cap * 2);
+        // prefill: one chunk per sequence, the longest-waiting first; with nobody decoding, a long prompt takes up to
+        // PF_CHUNKS consecutive chunks (consecutive batches, pipelined across the cards by run_many without draining)
+        let max_chunks = if pf_cap < NMAX { 1 } else { PF_CHUNKS };
+        let mut budget = (PF_CHUNKS * NMAX).saturating_sub(rows).min(pf_cap * PF_CHUNKS);
         for (i, a) in active.iter().enumerate() {
             if a.pending.is_some() || a.fed >= a.job.prompt.len() || budget == 0 {
                 continue;
             }
             let mut pos = a.fed;
             let end = a.job.prompt.len();
-            for _ in 0..2 {
+            for _ in 0..max_chunks {
                 if pos >= end || budget == 0 {
                     break;
                 }
                 let mut n = (end - pos).min(pf_cap).min(budget).min(NMAX);
                 // end chunks at checkpoint positions (turn starts) so the state there can be saved
+                let mut at_ck = false;
                 for c in [a.job.prev_turn_start, a.job.turn_start].into_iter().flatten() {
-                    if c > pos && c < pos + n {
+                    if c > pos && c <= pos + n {
                         n = c - pos;
+                        at_ck = true;
                     }
                 }
                 let want = pos + n == end;
                 works.push(Work { act: i, pos, toks: a.job.prompt[pos..pos + n].to_vec(), want });
                 budget -= n;
                 pos += n;
-                if works.iter().filter(|w| w.act == i).count() >= 2 || pf_cap < NMAX {
+                // the checkpoint is saved after the call: no later chunk of this sequence in it
+                if at_ck {
                     break;
                 }
             }
@@ -179,24 +186,30 @@ pub fn worker(mut e: Engine, mut kv: Kv, jobs: Receiver<Job>, o: Opts) -> Result
             finish_done(&mut kv, &mut active);
             continue;
         }
-        // split into at most two microbatches: whole sequences per microbatch, except a sequence with two chunks
-        // (its chunks go first to mb 0, second to mb 1, in order)
+        // microbatches of <= NMAX rows: a sequence's chunks go to strictly increasing batches (run_many keeps earlier
+        // batches ahead on every segment, so each chunk sees its predecessor's KV / state); single works (decode rows,
+        // one-chunk prompts) go to the least-loaded batch with room. Two batches at least, so the cards overlap.
+        let nchunks = |act: usize| works.iter().filter(|x| x.act == act).count();
         let mut mbs: Vec<Vec<usize>> = vec![vec![], vec![]];
-        let mut load = [0usize; 2];
-        let mut seen: Vec<usize> = vec![];
+        let mut load = vec![0usize; 2];
+        let mut last: Vec<(usize, usize)> = vec![];   // (act, batch of its latest chunk)
         for (wi, w) in works.iter().enumerate() {
-            if seen.contains(&w.act) {
-                mbs[1].push(wi);
-                load[1] += w.toks.len();
-                continue;
-            }
-            seen.push(w.act);
-            let two = works.iter().filter(|x| x.act == w.act).count() > 1;
-            let m = if two { 0 } else if load[0] <= load[1] { 0 } else { 1 };
+            let n = w.toks.len();
+            let lo = last.iter().find(|p| p.0 == w.act).map_or(0, |p| p.1 + 1);
+            let fits = |m: &usize| load[*m] + n <= NMAX;
+            let m = if nchunks(w.act) > 1 { (lo..mbs.len()).find(fits) } else { (0..mbs.len()).filter(fits).min_by_key(|&m| load[m]) };
+            let m = m.unwrap_or_else(|| {
+                mbs.push(vec![]);
+                load.push(0);
+                mbs.len() - 1
+            });
             mbs[m].push(wi);
-            load[m] += w.toks.len();
+            load[m] += n;
+            match last.iter_mut().find(|p| p.0 == w.act) {
+                Some(p) => p.1 = m,
+                None => last.push((w.act, m)),
+            }
         }
-        // a sequence split across microbatches must have its first chunk in mb 0; others may not straddle
         let mbs: Vec<Vec<usize>> = mbs.into_iter().filter(|v| !v.is_empty()).collect();
         let mut batches = vec![];
         let mut outs_map: Vec<Vec<usize>> = vec![];

@@ -7,6 +7,7 @@
 // are rows 0..n-1. MoE mode: workgroup y = work item (expert, list offset, count <= TN) from moe_route; x / y rows come
 // from the routed pair list.
 #include "dq.glsl"
+#extension GL_KHR_shader_subgroup_ballot : require
 layout(local_size_x = 256) in;
 layout(constant_id = 0) const uint FMT = 0u;
 layout(constant_id = 1) const uint MOE = 0u;
@@ -16,7 +17,8 @@ layout(constant_id = 3) const uint RN = 8u;     // tokens per thread: 8 (two vec
 layout(constant_id = 4) const uint TK = 16u;    // K step: 16 or 32
 layout(constant_id = 5) const uint KS = 1u;     // dense split-K: grid z = K slice, y = partial sums [KS][..]
 layout(constant_id = 7) const uint KO = 0u;     // timing knock-outs: 1 = no decode math, 2 = 1/TK of the FMA loop
-layout(constant_id = 6) const uint RAW = 0u;    // IQ2 / IQ3 experts: stage each row's raw superblock in shared memory
+layout(constant_id = 6) const uint RAW = 0u;
+layout(constant_id = 9) const uint WSKIP = 1u;   // waves whose tokens all lie past n_tok skip the math    // IQ2 / IQ3 experts: stage each row's raw superblock in shared memory
 const uint TY = 256u / TX;                      // threads along tokens (TN = RN TY)
 const uint TM = RM * TX;
 const uint TN = RN * TY;
@@ -129,6 +131,10 @@ void main() {
     }
     if (m0 >= p.M) return;
     uint tx = t % TX, ty = t / TX;
+    // first token of this thread's wave (tokens ty * 4 .. and, for RN = 8, 4 TY + ty * 4 ..: the first half is lower)
+    // (broadcast from the first lane: the compiler sees a wave-uniform value, so the skip below is a scalar branch and
+    // the loop's barriers stay in wave-uniform control flow; a lane-derived condition hung card B, LOG L-020)
+    uint wave_tok0 = subgroupBroadcastFirst(((t & ~63u) / TX) * 4u);
     float acc[RM][RN];
     for (uint i = 0u; i < RM; ++i) for (uint j = 0u; j < RN; ++j) acc[i][j] = 0.0;
     // x rows of this thread's staging slots (fixed over K)
@@ -222,6 +228,8 @@ void main() {
             }
         }
         barrier();
+        // a wave whose tokens all lie past n_tok skips the math (partly filled expert items: ~40 % of the slots)
+        if (WSKIP != 0u && wave_tok0 >= n_tok) continue;
         for (uint k = 0u; k < (KO == 2u ? 1u : TK); ++k) {
             float wv[RM];
             for (uint gq = 0u; gq < RM / 4u; ++gq) {
