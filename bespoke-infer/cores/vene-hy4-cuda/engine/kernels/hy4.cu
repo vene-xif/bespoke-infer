@@ -2100,7 +2100,7 @@ extern "C" __global__ void hy_dma_wait(const int* __restrict__ njobs, volatile c
 }
 
 // ------------------------------------------------------------------------------------------------ indexer scores on tensor cores
-// hy_ix_score's result by WMMA (H-021, HY4_IX_TC): score[t][g] = sum_h relu(q[t][h] . pooled[g]) wt[t][h] for g < pos[t] /
+// hy_ix_score's result by WMMA (H-021, default; HY4_IX_TC=0: the f32 kernel): score[t][g] = sum_h relu(q[t][h] . pooled[g]) wt[t][h] for g < pos[t] /
 // kpool. A block: 6 queries (rows q0 ..) x 64 groups (g0 = blockIdx.x 64); warp w owns groups g0 + 16 w .. + 16, keeps their
 // 8 key fragments (dim 128) in registers and runs them against each query's 16 head rows (f16 in shared memory).
 // heads == 16, dim == 128. npool: pooled rows allocated (tile rows past it read as zero).

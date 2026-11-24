@@ -782,7 +782,7 @@ impl Model {
                     let mn = pf.mb.min(ts - m0);
                     let pm = pos + (m0 * 4) as u64;
                     let pmax = p0 + t0 + m0 + mn - 1;
-                    if ih == 16 && dd == 128 && std::env::var("HY4_IX_TC").as_deref() == Ok("1") {
+                    if ih == 16 && dd == 128 && std::env::var("HY4_IX_TC").as_deref() != Ok("0") {
                         d.launch(
                             "hy_ix_score_tc",
                             ((((pmax / kp) as u32).div_ceil(64)).max(1), (mn as u32).div_ceil(6), 1),
