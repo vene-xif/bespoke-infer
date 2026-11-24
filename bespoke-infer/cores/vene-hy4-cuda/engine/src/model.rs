@@ -44,6 +44,12 @@ pub(crate) fn suffix(ty: GgmlType) -> Result<&'static str> {
 
 /// Expert types served by the generic float kernels (hy_moe_*_f_*; no int8 unit, no prompt-path GEMM, no CPU tier):
 /// other publishers' quants for KL comparisons.
+/// blocks per fetch job (HY4_FETCH_BX, default 32): zero-copy reads need many requests in flight
+pub(crate) fn fetch_bx() -> u32 {
+    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("HY4_FETCH_BX").ok().and_then(|v| v.parse().ok()).unwrap_or(32))
+}
+
 pub(crate) fn f_path(ty: GgmlType) -> bool {
     matches!(ty, GgmlType::Q3_K | GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K)
 }
@@ -1476,7 +1482,7 @@ impl Model {
                 self.mm(l.sh_up.as_ref().unwrap(), s.xf, e, t, s.gu + (t * ff * 4) as u64, ff, 1.0)?;
                 self.ew("hy_swiglu", t * ff, &[A::P(s.gu), A::P(s.gu + (t * ff * 4) as u64), A::L(ff as i64), A::I(ff as i32), A::P(s.hd), A::L(ff as i64), A::L((t * ff) as i64)])?;
                 self.mm(l.sh_down.as_ref().unwrap(), s.hd, ff, t, s.y2, e, 1.0)?;
-                d.launch("hy_fetch", (32, nq as u32, 1), 256, 0, &[A::P(self.jobs), A::P(self.njobs), A::L(l.blob as i64)])?;
+                d.launch("hy_fetch", (fetch_bx(), nq as u32, 1), 256, 0, &[A::P(self.jobs), A::P(self.njobs), A::L(l.blob as i64)])?;
             } else {
                 d.launch(
                     "hy_plan",
