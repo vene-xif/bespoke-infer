@@ -2561,3 +2561,9 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
   per draft, but a verify row costs ~0.6 of a step (expert misses) → break-even; off by default (`--dfly`).
 - Decode on IQ4_XS ~53.8 → ~36 ms (split retune, KV-tail lending, DMA fetches); prefill 8k 858 → 1,150, 32k → 1,154,
   128k → 1,028 (16k chunks, tensor-core indexer scores).
+- End of block (11:30): Q8_0 head re-quantized on load (decode 36.5 → 35.7 ms), prompt sub-batch 2,048 (8k prefill 1,207,
+  32k 1,172), PCIe share 0.6 (KL equal to 0.4 within the reference's tail noise: medians 0.0028-0.0030). Shell on :8095
+  serves IQ4_XS with these settings (3,895 residents at 262k; tools / two-turn cache reuse checked).
+- Next: decode is bound by miss bytes (~17.5 GB/s host→GPU per layer + CPU tier on shared DRAM); levers left are
+  smaller miss bytes (cold experts in a smaller format) or more VRAM. Prefill: the IQ4_XS hg8 kernel (~45 TFLOP/s),
+  Engram read stalls (~7 % at 8k), gathered attention at depth. DFly2 only pays if verify rows get cheaper.
