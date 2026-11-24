@@ -119,7 +119,8 @@ impl PfBuf {
         let g = &m.g;
         let (e, hc) = (g.n_embd, g.hc);
         let hmax = *g.heads.iter().max().unwrap();
-        let s = 1024.min(c);
+        // attention sub-batch (HY4_PF_S, default 1,024): dense weights are dequantized once per sub-batch
+        let s = std::env::var("HY4_PF_S").ok().and_then(|v| v.parse().ok()).unwrap_or(1024usize).min(c);
         let mb = 64usize;
         let f = |n: usize| dev.alloc_zeroed(n * 4);
         let h = |n: usize| dev.alloc_zeroed(n * 2);
