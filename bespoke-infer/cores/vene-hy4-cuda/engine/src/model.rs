@@ -44,6 +44,16 @@ pub(crate) fn suffix(ty: GgmlType) -> Result<&'static str> {
 
 /// Expert types served by the generic float kernels (hy_moe_*_f_*; no int8 unit, no prompt-path GEMM, no CPU tier):
 /// other publishers' quants for KL comparisons.
+/// H-025: next-layer prefetch budget per layer (HY4_PF_NEXT, default 0 = off) and candidates (HY4_PF_TOPM, default 4)
+pub fn pf_budget() -> i32 {
+    static V: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("HY4_PF_NEXT").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+pub(crate) fn pf_topm() -> i32 {
+    static V: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("HY4_PF_TOPM").ok().and_then(|v| v.parse().ok()).unwrap_or(4))
+}
+
 /// ns between the GPU's polls of the CPU tier's done word (HY4_WAIT_NS, default 256)
 pub(crate) fn wait_ns() -> i32 {
     static V: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
@@ -280,6 +290,9 @@ pub struct Model {
     pub(crate) kv_lent: bool,
     /// H-020: fetches by copy engine (HY4_DMA=1)
     pub(crate) dma: Option<crate::dma::DmaTier>,
+    /// H-025: next-layer prefetch: the next layer's router logits [n_expert], jobs per layer [64]
+    pub(crate) pf_logits: u64,
+    pub(crate) pf_n: u64,
 }
 
 impl Layer {
@@ -617,6 +630,8 @@ impl Model {
             kv_from: 0,
             kv_lent: false,
             dma: None,
+            pf_logits: 0,
+            pf_n: 0,
         };
         if let Ok(p) = std::env::var("HY4_TRACE") {
             m.trace = Some((m.dev.alloc_zeroed(m.g.n_layer * W * m.g.n_used * 4)?, std::fs::OpenOptions::new().create(true).append(true).open(p)?));
@@ -675,7 +690,10 @@ impl Model {
         if m.adapt && std::env::var("HY4_DMA").as_deref() == Ok("1") {
             let blob: Vec<usize> = m.layers.iter().map(|l| l.blob).collect();
             let flag = m.dev.alloc_zeroed(64)?;
-            m.dma = Some(crate::dma::DmaTier::new(m.dev.ctx.clone(), blob, m.store.ptr as usize, m.store.dev, flag)?);
+            let pf_flag = m.dev.alloc_zeroed(64)?;
+            m.dma = Some(crate::dma::DmaTier::new(m.dev.ctx.clone(), blob, m.store.ptr as usize, m.store.dev, flag, pf_flag)?);
+            m.pf_logits = m.dev.alloc_zeroed(m.g.n_expert * 4)?;
+            m.pf_n = m.dev.alloc_zeroed(64 * 4)?;
             eprintln!("hy4: DMA fetch tier on");
         }
         if m.adapt && !f_experts && std::env::var("HY4_CPU").as_deref() != Ok("0") {
@@ -1472,12 +1490,13 @@ impl Model {
     }
 
     /// hy_plan2's counters since the last call (picks, uniques, missed uniques, missed picks, CPU uniques), reset after.
-    pub fn plan_stats(&self) -> Result<[u32; 6]> {
+    /// … and [6] experts prefetched for the next layer (H-025)
+    pub fn plan_stats(&self) -> Result<[u32; 7]> {
         self.dev.sync()?;
-        let v: Vec<u32> = self.dev.dtoh(self.pst, 6)?;
-        self.dev.memset(self.pst, 0, 24)?;
+        let v: Vec<u32> = self.dev.dtoh(self.pst, 7)?;
+        self.dev.memset(self.pst, 0, 28)?;
         self.dev.sync()?;
-        Ok([v[0], v[1], v[2], v[3], v[4], v[5]])
+        Ok([v[0], v[1], v[2], v[3], v[4], v[5], v[6]])
     }
 
     pub(crate) fn ffn(&self, il: usize, t: usize) -> Result<()> {
@@ -1558,6 +1577,38 @@ impl Model {
                 )?;
                 if let Some(dm) = &self.dma {
                     d.launch("hy_dma_post", (1, 1, 1), 128, 0, &[A::P(self.jobs), A::P(self.njobs), A::P(self.win), A::I(il as i32), A::P(dm.post.dev), A::I(((crate::dma::POST_WORDS - 2) / 2) as i32)])?;
+                    // H-025: the next layer's likely experts, copied behind this layer's fetches
+                    let nl = il + 1;
+                    if pf_budget() > 0 && t == 1 && nl < g.n_layer && !self.layers[nl].dense {
+                        let ln = &self.layers[nl];
+                        self.mm(ln.router.as_ref().unwrap(), s.xf, e, 1, self.pf_logits, ne, 1.0)?;
+                        d.launch(
+                            "hy_pf_plan",
+                            (1, 1, 1),
+                            512,
+                            0,
+                            &[
+                                A::P(self.pf_logits),
+                                A::P(ln.router_b),
+                                A::I(ne as i32),
+                                A::P(ln.slot),
+                                A::P(ln.owner),
+                                A::P(ln.score),
+                                A::P(ln.stamp),
+                                A::P(self.win),
+                                A::I(ln.n_act as i32),
+                                A::P(ln.saddr),
+                                A::P(self.store.dev + ln.host_off as u64),
+                                A::L(ln.blob as i64),
+                                A::I(pf_topm()),
+                                A::I(pf_budget()),
+                                A::P(dm.pf_post.dev),
+                                A::I(nl as i32),
+                                A::P(self.pf_n),
+                                A::P(self.pst),
+                            ],
+                        )?;
+                    }
                 }
                 // the shared expert while the CPU and the copies work
                 self.mm(l.sh_gate.as_ref().unwrap(), s.xf, e, t, s.gu, ff, 1.0)?;
@@ -1566,6 +1617,9 @@ impl Model {
                 self.mm(l.sh_down.as_ref().unwrap(), s.hd, ff, t, s.y2, e, 1.0)?;
                 if let Some(dm) = &self.dma {
                     d.launch("hy_dma_wait", (1, 1, 1), 32, 0, &[A::P(self.njobs), A::P(dm.flag), A::P(self.win), A::I(il as i32)])?;
+                    if pf_budget() > 0 {
+                        d.launch("hy_pf_wait", (1, 1, 1), 1, 0, &[A::P(self.pf_n), A::I(il as i32), A::P(dm.pf_flag), A::P(self.win)])?;
+                    }
                 } else {
                     d.launch("hy_fetch", (fetch_bx(), nq as u32, 1), 256, 0, &[A::P(self.jobs), A::P(self.njobs), A::L(l.blob as i64)])?;
                 }

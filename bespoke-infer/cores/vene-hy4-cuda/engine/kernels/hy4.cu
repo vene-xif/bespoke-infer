@@ -2164,3 +2164,89 @@ extern "C" __global__ void __launch_bounds__(128) hy_ix_score_tc(const float* __
         __syncwarp();
     }
 }
+
+// ------------------------------------------------------------------------------------------------ next-layer expert prefetch (H-025)
+// Decode (one row): layer L+1's router applied to layer L's FFN input (`logits`) predicts L+1's picks; up to `budget` of the
+// top `topm` by choice score (sigmoid + bias) that are not resident get a cache slot of layer L+1 now (the planner's rule:
+// the lowest-score slot not used this window, admitted when its score is below the expert's + 1, the expected pick; the
+// slot stamped so L+1's own plan keeps it) and a copy job posted to the DMA thread (mapped host memory, always posted,
+// zero jobs too). pf_n[L+1] = jobs, for hy_pf_wait. One block of 512 threads.
+extern "C" __global__ void __launch_bounds__(512) hy_pf_plan(const float* __restrict__ logits, const float* __restrict__ bias, int n_exp,
+                                                             int* __restrict__ slot_of, int* __restrict__ owner, const float* __restrict__ score,
+                                                             unsigned* __restrict__ stamp, const unsigned* __restrict__ winp, int n_res,
+                                                             const unsigned long long* __restrict__ saddr, unsigned long long host, long blob,
+                                                             int topm, int budget, volatile unsigned long long* post, int il_next,
+                                                             int* __restrict__ pf_n, unsigned* __restrict__ pst)
+{
+    __shared__ float sv[512];
+    __shared__ int si[512];
+    const int tid = threadIdx.x;
+    const unsigned window = *winp;
+    if (tid < n_exp)
+    {
+        sv[tid] = hy_sigmoid(logits[tid]) + (bias ? bias[tid] : 0.0f);
+        si[tid] = tid;
+    }
+    else
+    {
+        sv[tid] = -HY_INF;
+        si[tid] = 0x7fffffff;
+    }
+    __syncthreads();
+    for (int k = 2; k <= 512; k <<= 1)
+        for (int j = k >> 1; j > 0; j >>= 1)
+        {
+            const int ixj = tid ^ j;
+            if (ixj > tid)
+            {
+                const float a = sv[tid], b = sv[ixj];
+                const int ia = si[tid], ib = si[ixj];
+                const bool b_first = b > a || (b == a && ib < ia);
+                const bool desc = (tid & k) == 0;
+                if (desc ? b_first : !b_first)
+                {
+                    sv[tid] = b; sv[ixj] = a; si[tid] = ib; si[ixj] = ia;
+                }
+            }
+            __syncthreads();
+        }
+    if (tid == 0)
+    {
+        int nj = 0;
+        for (int r = 0; r < topm && nj < budget; ++r)
+        {
+            const int e = si[r];
+            if (slot_of[e] >= 0) continue;
+            float bv = HY_INF;
+            int bs = -1;
+            for (int s = 0; s < n_res; ++s)
+            {
+                const int o = owner[s];
+                const float v = stamp[s] == window ? HY_INF : (o < 0 ? -1.0f : score[o]);
+                if (v < bv) { bv = v; bs = s; }
+            }
+            if (bs < 0 || !(bv < score[e] + 1.0f)) break;
+            const int o = owner[bs];
+            if (o >= 0) slot_of[o] = -1;
+            owner[bs] = e;
+            slot_of[e] = bs;
+            stamp[bs] = window;
+            post[2 + 2 * nj] = host + (unsigned long long) e * blob;
+            post[3 + 2 * nj] = saddr[bs];
+            ++nj;
+        }
+        post[1] = (unsigned long long) nj;
+        pf_n[il_next] = nj;
+        pst[6] += nj;
+        __threadfence_system();
+        post[0] = (unsigned long long) window * 64ull + (unsigned long long) il_next;
+    }
+}
+// before layer L's expert kernels: its prefetched experts have landed (no-op without any)
+extern "C" __global__ void hy_pf_wait(const int* __restrict__ pf_n, int il, volatile const unsigned* flag, const unsigned* __restrict__ winp)
+{
+    if (pf_n[il] == 0) return;
+    const unsigned want = *winp * 64u + (unsigned) il;
+    while (*flag != want) __nanosleep(64);
+    pf_n[il] = 0;
+}

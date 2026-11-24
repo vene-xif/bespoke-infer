@@ -23,6 +23,11 @@ pub struct DmaCfg {
     pub ctx: Arc<CudaContext>,
     pub post_ptr: usize,
     pub flag: u64,
+    /// H-025: the next-layer prefetch channel (its own post and landed flag; the same copy stream, after the layer's
+    /// own fetches)
+    pub pf_post_ptr: usize,
+    pub pf_flag: u64,
+    pub pf_on: bool,
     pub store_ptr: usize,
     pub store_dev: u64,
     pub blob: Vec<usize>,
@@ -33,6 +38,7 @@ pub struct DmaIssuer {
     s: sys::CUstream,
     seqs: Pinned,
     pub last: u64,
+    pub pf_last: u64,
     pub posts: u64,
     pub copies: u64,
 }
@@ -44,17 +50,29 @@ impl DmaIssuer {
         let mut s: sys::CUstream = std::ptr::null_mut();
         let r = unsafe { sys::cuStreamCreate(&mut s, sys::CUstream_flags::CU_STREAM_NON_BLOCKING as u32) };
         ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuStreamCreate: {r:?}");
-        Ok(DmaIssuer { cfg, s, seqs: Pinned::new(64 * 4)?, last: 0, posts: 0, copies: 0 })
+        Ok(DmaIssuer { cfg, s, seqs: Pinned::new(128 * 4)?, last: 0, pf_last: 0, posts: 0, copies: 0 })
     }
-    /// Issue a new post's copies, if there is one; true when it did.
+    /// Issue a new post's copies (the fetch channel, then the prefetch channel), if there is one; true when it did.
+    pub fn pf_on(&self) -> bool {
+        self.cfg.pf_on
+    }
     pub fn poll(&mut self) -> bool {
-        let pw = self.cfg.post_ptr as *const u64;
+        let a = self.poll_ch(false);
+        let b = self.cfg.pf_post_ptr != 0 && self.poll_ch(true);
+        a || b
+    }
+    fn poll_ch(&mut self, pf: bool) -> bool {
+        let pw = (if pf { self.cfg.pf_post_ptr } else { self.cfg.post_ptr }) as *const u64;
         let seq = unsafe { std::ptr::read_volatile(pw) };
-        if seq == self.last {
+        if seq == if pf { self.pf_last } else { self.last } {
             return false;
         }
         std::sync::atomic::fence(Ordering::Acquire);
-        self.last = seq;
+        if pf {
+            self.pf_last = seq;
+        } else {
+            self.last = seq;
+        }
         let il = (seq % 64) as usize;
         let nj = unsafe { std::ptr::read_volatile(pw.add(1)) } as usize;
         if nj == 0 {
@@ -67,11 +85,11 @@ impl DmaIssuer {
             let host = (self.cfg.store_ptr as u64 + (src - self.cfg.store_dev)) as *const std::ffi::c_void;
             unsafe { sys::cuMemcpyHtoDAsync_v2(dst, host, b, self.s) };
         }
-        let k = (seq % 64) as usize;
+        let k = (seq % 64) as usize + if pf { 64 } else { 0 };
         let sw = self.seqs.ptr as *mut u32;
         unsafe {
             std::ptr::write_volatile(sw.add(k), seq as u32);
-            sys::cuMemcpyHtoDAsync_v2(self.cfg.flag, sw.add(k) as *const std::ffi::c_void, 4, self.s);
+            sys::cuMemcpyHtoDAsync_v2(if pf { self.cfg.pf_flag } else { self.cfg.flag }, sw.add(k) as *const std::ffi::c_void, 4, self.s);
         }
         self.posts += 1;
         self.copies += nj as u64;
@@ -95,6 +113,9 @@ pub struct DmaTier {
     pub post: Pinned,
     /// device u32: the last sequence whose copies landed
     pub flag: u64,
+    /// H-025 prefetch channel
+    pub pf_post: Pinned,
+    pub pf_flag: u64,
     pub cfg: DmaCfg,
     stop: Arc<AtomicBool>,
     worker: Option<std::thread::JoinHandle<()>>,
@@ -102,11 +123,14 @@ pub struct DmaTier {
 
 impl DmaTier {
     /// The post buffer and flag; no thread yet (`spawn` for a standalone poller, else the CPU tier takes `cfg`).
-    pub fn new(ctx: Arc<CudaContext>, blob: Vec<usize>, store_ptr: usize, store_dev: u64, flag: u64) -> Result<DmaTier> {
+    pub fn new(ctx: Arc<CudaContext>, blob: Vec<usize>, store_ptr: usize, store_dev: u64, flag: u64, pf_flag: u64) -> Result<DmaTier> {
         let post = Pinned::new(POST_WORDS * 8)?;
         unsafe { std::ptr::write_bytes(post.ptr, 0, post.len) };
-        let cfg = DmaCfg { ctx, post_ptr: post.ptr as usize, flag, store_ptr, store_dev, blob };
-        Ok(DmaTier { post, flag, cfg, stop: Arc::new(AtomicBool::new(false)), worker: None })
+        let pf_post = Pinned::new(POST_WORDS * 8)?;
+        unsafe { std::ptr::write_bytes(pf_post.ptr, 0, pf_post.len) };
+        let pf_on = crate::model::pf_budget() > 0;
+        let cfg = DmaCfg { ctx, post_ptr: post.ptr as usize, flag, pf_post_ptr: pf_post.ptr as usize, pf_flag, pf_on, store_ptr, store_dev, blob };
+        Ok(DmaTier { post, flag, pf_post, pf_flag, cfg, stop: Arc::new(AtomicBool::new(false)), worker: None })
     }
     pub fn spawn(&mut self) -> Result<()> {
         let st = self.stop.clone();

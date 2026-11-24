@@ -374,7 +374,7 @@ fn bench(m: &ModelArgs, prompt: &str, prompt_file: Option<&PathBuf>, prompt_ids:
     let ps = model.plan_stats()?;
     if ps[0] > 0 {
         println!(
-            "bench: decode routes {} hit {:.3} (uniques {}, missed {}, CPU {}, PCIe {}) per token: missed {:.1}, CPU {:.1}, skipped picks {:.1}",
+            "bench: decode routes {} hit {:.3} (uniques {}, missed {}, CPU {}, PCIe {}) per token: missed {:.1}, CPU {:.1}, skipped picks {:.1}, prefetched {:.1}",
             ps[0],
             1.0 - ps[3] as f64 / ps[0] as f64,
             ps[1],
@@ -383,7 +383,8 @@ fn bench(m: &ModelArgs, prompt: &str, prompt_file: Option<&PathBuf>, prompt_ids:
             ps[2] - ps[4],
             ps[2] as f64 / times.len() as f64,
             ps[4] as f64 / times.len() as f64,
-            ps[5] as f64 / times.len() as f64
+            ps[5] as f64 / times.len() as f64,
+            ps[6] as f64 / times.len() as f64
         );
     }
     Ok(())

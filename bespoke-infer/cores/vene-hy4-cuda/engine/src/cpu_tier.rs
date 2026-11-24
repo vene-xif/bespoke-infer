@@ -90,6 +90,15 @@ impl CpuTier {
                                 std::hint::spin_loop();
                             }
                         }
+                        // and the next layer's prefetch post (H-025), right behind: its copies queue before the experts run
+                        let rows = unsafe { std::ptr::read_volatile(pw.add(2)) };
+                        if d.pf_on() && rows == 1 && layers.get(il + 1).is_some_and(|m| m.is_some()) {
+                            while d.pf_last as u32 != seq + 1 && t.elapsed() < std::time::Duration::from_micros(330) {
+                                if !d.poll() {
+                                    std::hint::spin_loop();
+                                }
+                            }
+                        }
                     }
                     let il = (seq % 64) as usize;
                     let Some(lm) = layers.get(il).copied().flatten() else { continue };
