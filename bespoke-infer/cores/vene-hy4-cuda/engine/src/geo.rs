@@ -207,5 +207,7 @@ pub fn engram_eps_v() -> f32 {
 }
 pub fn engram_eps_qk() -> f32 {
     static V: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("HY4_ENGRAM_EPS_QK").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0078125))
+    // FP32's machine eps (H-018: KL against an independent BF16 reference 0.545 vs 1.416 with BF16's 0.0078125, H-015's
+    // choice, which was only measured against a llama.cpp base patched the same way)
+    *V.get_or_init(|| std::env::var("HY4_ENGRAM_EPS_QK").ok().and_then(|v| v.parse().ok()).unwrap_or(1.1920929e-07))
 }
