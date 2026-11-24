@@ -1350,7 +1350,20 @@ extern "C" __global__ void __launch_bounds__(256) hy_fetch(const unsigned long l
     const uint4* src = (const uint4*) jobs[2 * j];
     uint4* dst = (uint4*) jobs[2 * j + 1];
     const long n = blob / 16;
-    for (long i = (long) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (long) gridDim.x * blockDim.x)
+    // four independent loads in flight per thread before their stores (zero-copy reads over PCIe need many
+    // outstanding requests; one load per thread at a time left the link at ~60 %)
+    const long stride = (long) gridDim.x * blockDim.x;
+    long i = (long) blockIdx.x * blockDim.x + threadIdx.x;
+    for (; i + 3 * stride < n; i += 4 * stride)
+    {
+        uint4 v[4];
+#pragma unroll
+        for (int u = 0; u < 4; ++u)
+            asm volatile("ld.global.nc.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(v[u].x), "=r"(v[u].y), "=r"(v[u].z), "=r"(v[u].w) : "l"(src + i + u * stride));
+#pragma unroll
+        for (int u = 0; u < 4; ++u) dst[i + u * stride] = v[u];
+    }
+    for (; i < n; i += stride)
     {
         uint4 v;
         asm volatile("ld.global.nc.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(src + i));
