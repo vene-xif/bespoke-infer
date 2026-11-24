@@ -1,7 +1,8 @@
 //! Kernel self-tests against CPU references (oracle G1 at kernel level): every weight format through `mmv`,
 //! dense and expert mode, on real tensors of the model.
 
-use crate::gpu::{self, Arena, Gpu, Instance, Place, Push, Rec};
+use crate::gpu::{self, Arena, Gpu, Instance, Place, Push, Rec, Slice};
+use ash::vk;
 use crate::model::{fmt_of, Model};
 use anyhow::{ensure, Result};
 use bespoke_sdk_weights::gguf_dequant;
@@ -393,6 +394,177 @@ pub fn gridtest(device: &str, nwg: u32, phases: u32, n: usize) -> Result<()> {
     let bad = out.iter().filter(|&&v| v != phases as f32).count();
     eprintln!("gridtest on {}: {nwg} workgroups, {phases} phases in {:.1} ms ({:.2} us per phase), mismatches {bad} / {n}", g.name, dt * 1e3, dt * 1e6 / phases as f64);
     ensure!(bad == 0, "grid barrier failed");
+    Ok(())
+}
+
+/// Cross-card sync through host memory imported by both devices (xsync.comp): ping-pong round trips for several
+/// payload sizes, bulk host read / write bandwidth per card, and the host-mediated fallback (fence -> submit).
+pub fn xsync(card_a: &str, card_b: &str) -> Result<()> {
+    let inst = Instance::new()?;
+    let gs = [Gpu::open(&inst, card_a, 0)?, Gpu::open(&inst, card_b, 1)?];
+    // host-mediated hop first, before any host import (imported host memory adds ~14 us per MB to every submit)
+    {
+        let p0: Vec<_> = gs.iter().map(|g| g.pipe("xsync", &[])).collect::<Result<_>>()?;
+        let mut ars = vec![];
+        let mut cbs = vec![];
+        let fs: Vec<vk::Fence> = gs.iter().map(|g| g.fence()).collect::<Result<_>>()?;
+        for c in 0..2 {
+            let g = &gs[c];
+            let mut a = Arena::new(Place::Device, 0);
+            let o = a.alloc(g, 256)?;
+            let mut rec = Rec::new(g, false)?;
+            rec.begin(g, false)?;
+            let push = Push::new().p(0).p(o.addr).p(o.addr).p(o.addr).u(3).u(0).u(0).u(0);
+            rec.dispatch(g, &p0[c], &push, (1, 1, 1));
+            rec.end(g)?;
+            cbs.push(rec);
+            ars.push(a);
+        }
+        for (label, both) in [("A <-> B", true), ("A only (submit -> fence)", false)] {
+            let n = 1000;
+            let t0 = std::time::Instant::now();
+            for _ in 0..n {
+                for c in 0..(if both { 2 } else { 1 }) {
+                    gpu::submit(&gs[c], gs[c].cq, cbs[c].cb, fs[c])?;
+                    gpu::wait(&gs[c], fs[c], 1_000_000)?;
+                }
+            }
+            let per = t0.elapsed().as_secs_f64() * 1e6 / n as f64 / if both { 2.0 } else { 1.0 };
+            eprintln!("  host-mediated, no imports, {label}: {per:.1} us per hop");
+        }
+    }
+    let region = 16usize << 20;
+    let hm = gpu::HostMem::new(4096 + 2 * region)?;
+    unsafe { std::ptr::write_bytes(hm.ptr, 0, hm.bytes) };
+    let sl: Vec<Slice> = gs.iter().map(|g| g.import_host(hm.ptr, hm.bytes)).collect::<Result<_>>()?;
+    let mut outs = vec![];
+    let mut arenas = vec![];
+    for g in &gs {
+        let mut a = Arena::new(Place::Device, 0);
+        outs.push(a.alloc(g, 256)?);
+        arenas.push(a);
+    }
+    let shader: &'static str = if std::env::var("XSYNC_NT").is_ok() { "xsync_nt" } else { "xsync" };
+    let pipes: Vec<_> = gs.iter().map(|g| g.pipe(shader, &[])).collect::<Result<_>>()?;
+    let fences: Vec<vk::Fence> = gs.iter().map(|g| g.fence()).collect::<Result<_>>()?;
+    let area = |c: usize, ci: usize| sl[c].addr + 4096 + (ci * region) as u64;
+    // run both cards concurrently: per card (role, iters, nwords, workgroups); returns wall time
+    let run = |cfg: [(u32, u32, u32, u32); 2]| -> Result<f64> {
+        unsafe { std::ptr::write_bytes(hm.ptr, 0, 4096) };
+        let mut recs = vec![];
+        for c in 0..2 {
+            let g = &gs[c];
+            outs[c].write(0, &[0u32; 64]);
+            let (role, iters, nwords, wgs) = cfg[c];
+            if wgs == 0 {
+                recs.push(None);
+                continue;
+            }
+            let mut rec = Rec::new(g, false)?;
+            rec.begin(g, false)?;
+            let push = Push::new().p(sl[c].addr).p(area(c, c)).p(area(c, 1 - c)).p(outs[c].addr).u(role).u(iters).u(nwords).u(2_000_000);
+            rec.dispatch(g, &pipes[c], &push, (wgs, 1, 1));
+            rec.end(g)?;
+            recs.push(Some(rec));
+        }
+        let t0 = std::time::Instant::now();
+        for c in 0..2 {
+            if let Some(r) = &recs[c] {
+                gpu::submit(&gs[c], gs[c].cq, r.cb, fences[c])?;
+            }
+        }
+        for c in 0..2 {
+            if recs[c].is_some() {
+                gpu::wait(&gs[c], fences[c], 1_000_000)?;
+            }
+        }
+        let dt = t0.elapsed().as_secs_f64();
+        for c in 0..2 {
+            if let Some(r) = &recs[c] {
+                unsafe { gs[c].device.free_command_buffers(gs[c].pool, &[r.cb]) };
+            }
+        }
+        Ok(dt)
+    };
+    eprintln!("xsync: A = {}, B = {}", gs[0].name, gs[1].name);
+    if shader == "xsync_nt" {
+        // host <-> GPU: (4) GPU polls a flag the host sets after 20 ms; (5) GPU sets a flag, the host polls it and acks
+        let words = hm.ptr as *mut u32;
+        for c in 0..2 {
+            for role in [4u32, 5] {
+                unsafe { std::ptr::write_bytes(hm.ptr, 0, 4096) };
+                let g = &gs[c];
+                outs[c].write(0, &[0u32; 4]);
+                let mut rec = Rec::new(g, false)?;
+                rec.begin(g, false)?;
+                let push = Push::new().p(sl[c].addr).p(area(c, c)).p(area(c, 1 - c)).p(outs[c].addr).u(role).u(0).u(0).u(200_000_000);
+                rec.dispatch(g, &pipes[c], &push, (1, 1, 1));
+                rec.end(g)?;
+                gpu::submit(g, g.cq, rec.cb, fences[c])?;
+                let t0 = std::time::Instant::now();
+                let mut seen = None;
+                if role == 4 {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    unsafe { std::ptr::write_volatile(words.add(128), 1) };
+                } else {
+                    while t0.elapsed().as_secs_f64() < 2.0 {
+                        if unsafe { std::ptr::read_volatile(words.add(64)) } != 0 {
+                            seen = Some(t0.elapsed().as_secs_f64() * 1e6);
+                            unsafe { std::ptr::write_volatile(words.add(128), 1) };
+                            break;
+                        }
+                    }
+                    if seen.is_none() {
+                        unsafe { std::ptr::write_volatile(words.add(128), 1) };
+                    }
+                }
+                gpu::wait(g, fences[c], 1_000_000)?;
+                let polls: u32 = outs[c].read::<u32>(0, 1)[0];
+                eprintln!("  card {}: role {role}: GPU polls {polls} ({}), host saw GPU flag: {:?} us, total {:.1} ms",
+                    c, if polls >= 200_000_000 { "timed out" } else { "saw host flag" }, seen, t0.elapsed().as_secs_f64() * 1e3);
+                unsafe { g.device.free_command_buffers(g.pool, &[rec.cb]) };
+            }
+        }
+    }
+    for (nwords, iters) in [(0u32, 4000u32), (2304, 2000), (8 * 2304, 1000), (64 * 2304, 200)] {
+        run([(0, 20, nwords, 1), (1, 20, nwords, 1)])?; // warm-up
+        let dt = run([(0, iters, nwords, 1), (1, iters, nwords, 1)])?;
+        let o: Vec<Vec<u32>> = outs.iter().map(|o| o.read(0, 2)).collect();
+        eprintln!(
+            "  ping-pong {:7} B payload: {:8.2} us per round trip ({:.2} us one way); timed out at iteration A {} B {} (0 = none), bad words A {} B {}",
+            nwords * 4, dt * 1e6 / iters as f64, dt * 1e6 / iters as f64 / 2.0, o[0][0], o[1][0], o[0][1], o[1][1]
+        );
+    }
+    let words = (region / 4) as u32;
+    for (c, name) in [(0usize, "A"), (1, "B")] {
+        for (role, what) in [(2u32, "reads host"), (3, "writes host")] {
+            let mut cfg = [(0u32, 0u32, 0u32, 0u32); 2];
+            cfg[c] = (role, 8, words, 144);
+            let dt = run(cfg)?;
+            eprintln!("  card {name} {what}: {:.2} GB/s (16 MiB x 8)", 8.0 * region as f64 / dt / 1e9);
+        }
+    }
+    // host-mediated hop: empty dispatch on one card, wait for its fence (spin), then the other card
+    let mut cbs = vec![];
+    for c in 0..2 {
+        let g = &gs[c];
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        let push = Push::new().p(sl[c].addr).p(area(c, c)).p(area(c, 1 - c)).p(outs[c].addr).u(3).u(0).u(0).u(0);
+        rec.dispatch(g, &pipes[c], &push, (1, 1, 1));
+        rec.end(g)?;
+        cbs.push(rec);
+    }
+    let n = 500;
+    let t0 = std::time::Instant::now();
+    for _ in 0..n {
+        for c in 0..2 {
+            gpu::submit(&gs[c], gs[c].cq, cbs[c].cb, fences[c])?;
+            gpu::wait(&gs[c], fences[c], 1_000_000)?;
+        }
+    }
+    let dt = t0.elapsed().as_secs_f64();
+    eprintln!("  host-mediated: {:.1} us per A->B->A round trip ({:.1} us per hop)", dt * 1e6 / n as f64, dt * 1e6 / n as f64 / 2.0);
     Ok(())
 }
 

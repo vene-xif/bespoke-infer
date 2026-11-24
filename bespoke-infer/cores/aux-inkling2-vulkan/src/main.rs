@@ -110,6 +110,8 @@ enum Cmd {
         device: String,
     },
     /// Grid-barrier test for persistent kernels: `nwg` workgroups, `phases` dependent phases.
+    /// Cross-card sync / transfer probe through shared host memory (persistent ping-pong, bulk, host-mediated).
+    Xsync,
     GridTest {
         #[arg(long, default_value = "06:00.0")]
         device: String,
@@ -429,6 +431,9 @@ fn main() -> Result<()> {
         Cmd::BenchMmv { device } => {
             let m = bespoke_aux_inkling2::model::Model::open(&cli.model)?;
             bespoke_aux_inkling2::selftest::bench(&m, &device)?;
+        }
+        Cmd::Xsync => {
+            bespoke_aux_inkling2::selftest::xsync(&cli.card_a, &cli.card_b)?;
         }
         Cmd::GridTest { device, nwg, phases, n } => {
             bespoke_aux_inkling2::selftest::gridtest(&device, nwg, phases, n)?;

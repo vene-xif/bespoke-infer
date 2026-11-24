@@ -169,7 +169,9 @@ impl Gpu {
             .buffer_device_address(true)
             .storage_buffer8_bit_access(true)
             .scalar_block_layout(true)
-            .timeline_semaphore(true);
+            .timeline_semaphore(true)
+            .vulkan_memory_model(true)
+            .vulkan_memory_model_device_scope(true);
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default().subgroup_size_control(true).compute_full_subgroups(true);
         let core = vk::PhysicalDeviceFeatures::default().shader_int16(true).shader_int64(true);
         // external_memory_host: kept for host imports; external_memory_fd + dma_buf: the inter-card exchange area is

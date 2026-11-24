@@ -466,3 +466,31 @@
   there with the physical cards swapped (`--card-a 05:00.0 --card-b 06:00.0`): software, not one GPU. Refilling every
   slot and scratch buffer before each rep (`AUX_FILL_ALL=0`, new `Engine::fill_all`) does not make the reps agree:
   a race, not a stale read. Card A's tuned mmv7 waves here were 1 / 2 (no 8-wave choice). Still open; mmv7 opt-in.
+
+## L-025 · Can each layer be split across both cards? Cross-card sync and link probe (`xsync`)
+
+- **Date:** 2026-11-24
+- **Question:** tensor / expert parallelism (every layer on both cards, two all-reduces per layer visit) instead of
+  the layer split, to use both cards' bandwidth for one sequence.
+- **Device-side sync through host memory: not possible on this hardware.** A persistent kernel per card
+  ping-ponging flags in host memory imported by both devices: neither card ever saw the other's flag. Narrowed with
+  host <-> GPU handshakes on one card (xsync_nt: Vulkan memory model, volatile + nontemporal, ISA checked: the poll
+  reloads every iteration with `flat_load_dword ... glc slc`): the GPU never sees a host write during the kernel and
+  the host never sees the GPU's flag before the kernel ends. gfx8 caches system memory in L2, CPU writes do not
+  invalidate it, shaders have no L2 writeback (buffer_wbl2 is gfx9+), and RADV exposes no uncached memory type on
+  Polaris (no VK_AMD_device_coherent_memory types). Sync is only possible at submission boundaries.
+- **Host-mediated hop:** 39 us (submit -> tiny kernel -> host sees the fence -> next submit), measured without host
+  imports; with 32 MiB of imported host memory per device it was 540 us (the userptr revalidation of L-017).
+- **Links:** card A (CPU, PCIe 3.0 x16): reads host 10.8 GB/s, writes 8.9-9.2 GB/s. Card B: behind the B450
+  chipset, LnkSta 5 GT/s x4 (PCIe 2.0, downgraded from its x16 8 GT/s capability), sharing the chipset uplink:
+  reads 1.27 GB/s, writes 1.10 GB/s. The board (Gigabyte B450 AORUS ELITE, Ryzen 5 2600) cannot run two CPU-attached
+  x8 slots.
+- **Consequence for a per-layer split:** decode, 96 syncs per token x ~40-45 us = ~4 ms against ~9 ms of halved
+  weight streaming: maybe 37.8 -> ~33 ms, for a large rewrite (sharded weights, KV by heads, bitwise-identical
+  replicated stages). Prefill: a 1024-row all-reduce moves 9.4 MB each way over card B's link (~16 ms), 96 per chunk
+  = ~1.5 s per chunk against ~2.9 s of split compute: about neutral. Batched decode already keeps both cards busy
+  (two pipelined microbatches). Verdict: keep the layer split; in-card persistent kernels (grid sync works within a
+  device, `grid-test`) and stage fusion remain the decode path.
+- **Also:** vulkanMemoryModel(+DeviceScope) enabled at device creation (needed by xsync_nt; no effect on the others).
+- **Verdict:** REJECTED (per-layer cross-card split on this machine)
+- **Commit:** this commit

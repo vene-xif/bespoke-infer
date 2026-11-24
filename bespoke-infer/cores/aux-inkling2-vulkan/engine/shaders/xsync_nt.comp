@@ -1,0 +1,56 @@
+#version 460
+#pragma use_vulkan_memory_model
+// xsync.comp with the Vulkan memory model: flag / payload accesses volatile + nontemporal (slc), the release /
+// acquire as explicit device-scope fences. Extra roles: 4 = poll a host-written flag (word 128), 5 = write own flag,
+// then poll the host's ack (word 128).
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_nontemporal_keyword : require
+#extension GL_KHR_memory_scope_semantics : require
+layout(local_size_x = 256) in;
+layout(buffer_reference, scalar, buffer_reference_align = 4) nontemporal volatile buffer NT { uint v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer O { uint v[]; };
+layout(push_constant, scalar) uniform P { uint64_t flags, mine, theirs, out_; uint role, iters, nwords, maxspin; } p;
+shared uint ok;
+void rel() { memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelease | gl_SemanticsMakeAvailable); }
+void acq() { memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquire | gl_SemanticsMakeVisible); }
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    NT f = NT(p.flags);
+    if (p.role == 4u || p.role == 5u) {
+        if (t == 0u) {
+            if (p.role == 5u) { rel(); f.v[64] = 1u; rel(); }
+            uint n = 0u;
+            while (f.v[128] == 0u && n < p.maxspin) ++n;
+            O(p.out_).v[0] = n;
+        }
+        return;
+    }
+    uint me = p.role * 64u, oth = (1u - p.role) * 64u;
+    uint fails = 0u, bad = 0u;
+    for (uint i = 1u; i <= p.iters && fails == 0u; ++i) {
+        for (uint s = 0u; s < 2u; ++s) {
+            bool send = (s == 0u) == (p.role == 0u);
+            if (send) {
+                for (uint k = t; k < p.nwords; k += 256u) NT(p.mine).v[k] = i * 2654435761u + k;
+                rel();
+                barrier();
+                if (t == 0u) { f.v[me] = i; rel(); }
+            } else {
+                if (t == 0u) {
+                    uint n = 0u;
+                    while (f.v[oth] < i && n < p.maxspin) ++n;
+                    ok = n < p.maxspin ? 1u : 0u;
+                    acq();
+                }
+                barrier();
+                if (ok == 0u) fails = i;
+                for (uint k = t; k < p.nwords; k += 256u) if (NT(p.theirs).v[k] != i * 2654435761u + k) bad++;
+                barrier();
+            }
+        }
+    }
+    if (t == 0u) O(p.out_).v[0] = fails;
+    atomicAdd(O(p.out_).v[1], bad);
+}
