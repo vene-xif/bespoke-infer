@@ -797,6 +797,15 @@ impl Model {
                         &[A::P(pf.score), A::L(npool_ld as i64), A::P(pm), A::I(kp as i32), A::I(top as i32), A::P(pf.keys), A::I(maxk as i32), A::P(pf.knk)],
                     )?;
                     let nkr = pmax + 1;
+                    if std::env::var("HY4_PF_UNION").is_ok() && nkr > 4096 {
+                        // debug: the micro-batch's union of selected keys (host)
+                        let kk: Vec<i32> = d.dtoh(pf.keys, mn * maxk)?;
+                        let nn: Vec<i32> = d.dtoh(pf.knk, mn)?;
+                        let mut u: Vec<i32> = (0..mn).flat_map(|q| kk[q * maxk..q * maxk + nn[q] as usize].to_vec()).collect();
+                        u.sort_unstable();
+                        u.dedup();
+                        eprintln!("PFUNION layer {} ctx {} mb {} union {} (per query {})", a.il, nkr, mn, u.len(), nn[0]);
+                    }
                     let gather_min: usize = std::env::var("HY4_PF_GATHER_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(pf.dense_max).min(pf.dense_max);
                     if !old_attn && nkr > gather_min {
                         // gathered: each token's selected keys, batched GEMMs per token (16 at a time)
