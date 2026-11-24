@@ -662,11 +662,12 @@ impl Model {
                 m.make_w16()?;
             }
         }
+        // idle tier threads doze instead of spinning (H-023); windows keep them awake
+        bespoke_cpu::doze_enable();
         if m.adapt && std::env::var("HY4_DMA").as_deref() == Ok("1") {
             let blob: Vec<usize> = m.layers.iter().map(|l| l.blob).collect();
             let flag = m.dev.alloc_zeroed(64)?;
-            m.dma = Some(crate::dma::DmaTier::start(m.dev.ctx.clone(), blob, m.store.ptr as usize, m.store.dev, flag)?);
-            m.dev.bind()?;
+            m.dma = Some(crate::dma::DmaTier::new(m.dev.ctx.clone(), blob, m.store.ptr as usize, m.store.dev, flag)?);
             eprintln!("hy4: DMA fetch tier on");
         }
         if m.adapt && !f_experts && std::env::var("HY4_CPU").as_deref() != Ok("0") {
@@ -698,8 +699,15 @@ impl Model {
                 })
                 .collect();
             let threads = std::env::var("HY4_CPU_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
-            m.cpu = Some(CpuTier::start(metas, m.g.n_lat, m.g.n_used, threads)?);
+            m.cpu = Some(CpuTier::start(metas, m.g.n_lat, m.g.n_used, threads, m.dma.as_ref().map(|d| d.cfg.clone()))?);
+            m.dev.bind()?;
             m.cpu_n = m.dev.alloc_zeroed(64)?;
+        }
+        if m.cpu.is_none() {
+            if let Some(d) = m.dma.as_mut() {
+                d.spawn()?;
+                m.dev.bind()?;
+            }
         }
         m.pst = m.dev.alloc_zeroed(64)?;
         eprintln!("hy4: loaded in {:.1} s ({} of {} routed experts in VRAM, {} MB free)", t0.elapsed().as_secs_f64(), m.stats.experts_res, m.stats.experts_all, m.stats.vram_free_mb);
@@ -1118,6 +1126,7 @@ impl Model {
         ensure!(p0 + ids.len() <= self.max_ctx, "context {} past the maximum {}", p0 + ids.len(), self.max_ctx);
         ensure!(p0 <= self.tokens.len(), "position {p0} past the sequence ({})", self.tokens.len());
         self.kv_lend_check(p0 + ids.len())?;
+        bespoke_cpu::keep_awake(50);
         self.tokens.truncate(p0);
         self.tokens.extend_from_slice(ids);
         let mut out = Vec::with_capacity(want * self.g.n_vocab);

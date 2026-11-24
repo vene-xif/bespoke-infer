@@ -366,6 +366,36 @@ unsafe impl Sync for SpinPoolState {}
 /// Workers busy-wait (no sleeps: C-state wake-ups cost more than an expert).
 /// Lock-free acquire/release dispatch: caller writes `job` before `epoch.store(Release)`, each worker signals its own
 /// cache-line-padded `worker_done[i]` (zero mutex thundering herd, zero cross-core cache-line bouncing on `done`).
+/// Doze mode (opt-in, the Hy4 core; Flash Next keeps pure spinning): idle participants spin only while the engine is
+/// "awake" (`keep_awake` called within the last window), else sleep in 100 µs steps — an idle server no longer burns
+/// a core per spinning thread. `idle_wait` replaces `spin_loop` in idle polling loops.
+static DOZE: AtomicBool = AtomicBool::new(false);
+static AWAKE_UNTIL_NS: AtomicU64 = AtomicU64::new(0);
+fn doze_base() -> std::time::Instant {
+    static B: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    *B.get_or_init(std::time::Instant::now)
+}
+pub fn doze_enable() {
+    doze_base();
+    DOZE.store(true, Ordering::Relaxed);
+}
+/// Stay awake (spinning) for `ms` from now.
+pub fn keep_awake(ms: u64) {
+    let t = doze_base().elapsed().as_nanos() as u64 + ms * 1_000_000;
+    AWAKE_UNTIL_NS.fetch_max(t, Ordering::Relaxed);
+}
+pub fn dozing() -> bool {
+    DOZE.load(Ordering::Relaxed) && doze_base().elapsed().as_nanos() as u64 > AWAKE_UNTIL_NS.load(Ordering::Relaxed)
+}
+#[inline]
+pub fn idle_wait() {
+    if DOZE.load(Ordering::Relaxed) && dozing() {
+        std::thread::sleep(std::time::Duration::from_micros(100));
+    } else {
+        std::hint::spin_loop();
+    }
+}
+
 pub struct SpinPool {
     n: usize,
     state: Arc<SpinPoolState>,
@@ -478,7 +508,7 @@ impl SpinPool {
                         if st.stop.0.load(Ordering::Relaxed) {
                             return;
                         }
-                        std::hint::spin_loop();
+                        idle_wait();
                         continue;
                     }
                     seen = e;

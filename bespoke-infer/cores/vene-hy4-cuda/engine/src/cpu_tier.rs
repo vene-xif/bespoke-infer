@@ -33,7 +33,9 @@ pub struct CpuTier {
 pub const DONE_WORD: usize = 65536;
 
 impl CpuTier {
-    pub fn start(layers: Vec<Option<LayerMeta>>, n_lat: usize, n_used: usize, threads: usize) -> Result<CpuTier> {
+    /// `dma`: the DMA fetch tier's issuer config — polled on this thread (H-023), its copies issued before a layer's
+    /// CPU experts start.
+    pub fn start(layers: Vec<Option<LayerMeta>>, n_lat: usize, n_used: usize, threads: usize, dma: Option<crate::dma::DmaCfg>) -> Result<CpuTier> {
         let post = Pinned::new((4096 + 8 * 2048) * 4)?;
         let res = Pinned::new((DONE_WORD + 16) * 4)?;
         unsafe {
@@ -43,9 +45,20 @@ impl CpuTier {
         let stop = Arc::new(AtomicBool::new(false));
         let (pp, rp) = (post.ptr as usize, res.ptr as usize);
         let st = stop.clone();
+        let (tx, rx) = std::sync::mpsc::channel::<Result<()>>();
         let worker = std::thread::Builder::new()
             .name("hy4-cpu".into())
             .spawn(move || {
+                let mut dma = match dma.map(crate::dma::DmaIssuer::new).transpose() {
+                    Ok(d) => {
+                        let _ = tx.send(Ok(()));
+                        d
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        return;
+                    }
+                };
                 // one participant per physical core, off CPU 0's core (BESPOKE_CPU_PIN overrides): two spinning
                 // participants on SMT siblings made the tier 30 % slower in about half the runs (H-013)
                 let pins = match bespoke_cpu::cpu_list_env("BESPOKE_CPU_PIN") {
@@ -58,13 +71,26 @@ impl CpuTier {
                 let mut last = 0u32;
                 let (mut posts, mut experts, mut ns) = (0u64, 0u64, 0u128);
                 while !st.load(Ordering::Relaxed) {
+                    let issued = dma.as_mut().is_some_and(|d| d.poll());
                     let seq = unsafe { std::ptr::read_volatile(pw) };
                     if seq == last {
-                        std::hint::spin_loop();
+                        if !issued {
+                            bespoke_cpu::idle_wait();
+                        }
                         continue;
                     }
                     std::sync::atomic::fence(Ordering::Acquire);
                     last = seq;
+                    // the same layer's DMA post comes a few µs after this one (hy_dma_post follows the plan): issue its
+                    // copies before the experts take the cores
+                    if let Some(d) = dma.as_mut() {
+                        let t = std::time::Instant::now();
+                        while d.last as u32 != seq && t.elapsed() < std::time::Duration::from_micros(300) {
+                            if !d.poll() {
+                                std::hint::spin_loop();
+                            }
+                        }
+                    }
                     let il = (seq % 64) as usize;
                     let Some(lm) = layers.get(il).copied().flatten() else { continue };
                     let nj = unsafe { std::ptr::read_volatile(pw.add(1)) } as usize;
@@ -112,6 +138,7 @@ impl CpuTier {
                     );
                 }
             })?;
+        rx.recv()??;
         Ok(CpuTier { post, res, stop, worker: Some(worker) })
     }
 }

@@ -2081,8 +2081,8 @@ extern "C" __global__ void hy_top32_merge(const float* __restrict__ cv, const in
 extern "C" __global__ void hy_dma_post(const unsigned long long* __restrict__ jobs, const int* __restrict__ njobs,
                                        const unsigned* __restrict__ winp, int il, volatile unsigned long long* post, int maxj)
 {
+    // always posted (zero jobs too): the CPU tier pairs it with its own post of the layer (H-023)
     const int n = min(*njobs, maxj);
-    if (n == 0) return;
     for (int i = threadIdx.x; i < 2 * n; i += blockDim.x) post[2 + i] = jobs[i];
     if (threadIdx.x == 0) post[1] = (unsigned long long) n;
     __syncthreads();
