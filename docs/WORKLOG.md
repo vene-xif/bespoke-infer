@@ -2545,3 +2545,11 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
   </tool_call>`, whitespace allowed, newline-separated parallel calls). After: 8 of 8 seeds one call in Ling's format;
   multi-line string arguments intact; no call when none is needed.
 - **Earlier engine checks this session** (no engine bug): see the previous entry.
+
+## 2026-11-24 — Ling dropped; Hy4-Flash served again; Hy4 correctness audit (H-017) (Claude)
+- Owner dropped Ling-3.2-air (quality, agentic behaviour) and switched back to Hy4-Flash. Shell on :8095 now serves
+  `hy4-flash` (Maya-M, 262,144 ctx, 4,551 experts resident, loaded in 33.5 s); chat, tool calls (single + two-turn with
+  cache reuse), multi-line arguments and no-tool answers checked after the serve SDK's Ling changes.
+- Audit vs Tencent's eager Transformers code (PR 50903) and vLLM main: no structural bug (LOG H-017). Open: Engram
+  gate / value norm eps (ours a mix of BF16 / FP32; Tencent eager implies BF16 for all, vLLM now FP32 for all).
+  `HY4_ENGRAM_EPS_V` added; measurement needs the GPU (shell stopped).

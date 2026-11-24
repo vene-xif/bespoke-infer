@@ -194,3 +194,24 @@ floor 0.25-0.27):
 | Xylolabs Q3_K_M (gate/up Q3_K, down Q4_K ×40 + Q5_K ×1, from BF16, imatrix) | 78.6 GB | 70.6 GB | **0.397** | **82.6 %** | 16.91 |
 
 - Residents at 8k context without the prompt arena: Maya-M 5,330, Xylolabs 4,510 (−15 %), each miss +16 % bytes.
+
+## H-017 · Correctness audit against Tencent's own reference; the Engram norm eps is the open question (2026-11-24)
+- References read: Tencent's eager Transformers implementation (huggingface/transformers PR 50903, the one the
+  checkpoint's finetune README requires: `modeling_hy_v4_flash.py`) and vLLM main `hy_v4_flash` (e4ac61ae4, 2026-11-24).
+- Checked equal to ours (no bug found): checkpoint → GGUF tensor mapping incl. the sandwich norms (post_proj_norm →
+  post_attention_norm, post_attention_layernorm → ffn_norm, combine_output_norm / post_fc2_norm → post_ffw_norm); iHC
+  pre / post / head (norm eps 1e-5, magnitude 2, hc_eps); embedding broadcast to 4 streams; interleaved RoPE on the
+  trailing 64 dims (main and indexer), bases 1e7 / 1e4; MLA scale 256^-0.5; sinks; sigmoid output gate; SWA window 512
+  keys incl. self; compressed indexer (dense ≤ 2,048 keys, else the 511 best complete groups + the own group; pooling
+  softmax over 4 slots + APE, key_norm, RoPE at the group's first position; head weights · 16^-0.5 · 128^-0.5; relu);
+  router (sigmoid, bias for choice only, normalized, × 3.998); routed clamp only (gate ≤ 10, |up| ≤ 10); latent MoE
+  order (experts → routed_up → + shared → combine norm); Engram placement (before the layer's attention HC, layers
+  1 / 11 / 21 / 31 = config ids − 1), hash (pad for history before the start), no dead tokens in the map (special
+  tokens get lookups), stored rows unscaled FP8 (absmax 448 each; the lookup norm is scale-free, its eps moot).
+- **Open: the eps of the Engram gate / value norms.** Tencent's eager code uses bare `nn.RMSNorm` for all four Engram
+  norms (lookup, key, query, value) on BF16 activations → BF16's eps 0.0078125 for key, query and value. vLLM: bare
+  `nn.RMSNorm` for key / query until 1bdc43740, FP32's eps everywhere since e4ac61ae4 (its new test asserts FP32's).
+  Ours since H-015: key / query BF16's, value FP32's — a mix neither reference uses. H-015 picked BF16 key / query by KL
+  against a llama.cpp BF16 base patched the same way (circular); its perplexity went the other way (19.42 → 20.21).
+- New toggle `HY4_ENGRAM_EPS_V` (default FP32's, unchanged). To measure when the GPU is free: KL / PPL for (FP32 all),
+  (QK BF16, V FP32: current), (QK + V BF16: Tencent eager) on wikitext and a chat / tool sample.
