@@ -366,53 +366,57 @@ unsafe impl Sync for SpinPoolState {}
 /// Workers busy-wait (no sleeps: C-state wake-ups cost more than an expert).
 /// Lock-free acquire/release dispatch: caller writes `job` before `epoch.store(Release)`, each worker signals its own
 /// cache-line-padded `worker_done[i]` (zero mutex thundering herd, zero cross-core cache-line bouncing on `done`).
-/// Doze mode (opt-in, the Hy4 core; Flash Next keeps pure spinning): idle participants spin only while the engine is
-/// "awake" (`keep_awake` called within the last window), else park until the next `keep_awake` (a 100 µs sleep loop
-/// still cost a co-scheduled CPU benchmark 1.9×: 10k wake-ups a second per core, H-023). `idle_wait` replaces
-/// `spin_loop` in idle polling loops.
+/// Doze mode (opt-in, the Hy4 core; Flash Next keeps pure spinning): `keep_awake` (every engine window) bumps a wake
+/// generation; an idle participant that has spun through ~2^22 polls (~0.1 s) without a new generation parks until the
+/// next one. No clock reads in the spin (H-023: a clock read per poll slowed the workers' reaction to new jobs), no lost
+/// wake-ups (a parker announces itself, then re-checks the generation; keep_awake bumps it before reading the count).
+/// `idle_wait` replaces `spin_loop` in idle polling loops.
 static DOZE: AtomicBool = AtomicBool::new(false);
-static AWAKE_UNTIL_NS: AtomicU64 = AtomicU64::new(0);
+static WAKE_GEN: AtomicU64 = AtomicU64::new(0);
 static PARKED: std::sync::Mutex<Vec<std::thread::Thread>> = std::sync::Mutex::new(Vec::new());
-/// participants between "about to park" and awake again (no lost wake-ups: they re-check after announcing)
 static PARKING: AtomicU64 = AtomicU64::new(0);
-fn doze_base() -> std::time::Instant {
-    static B: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    *B.get_or_init(std::time::Instant::now)
-}
+const DOZE_SPINS: u32 = 1 << 22;
 pub fn doze_enable() {
-    doze_base();
     DOZE.store(true, Ordering::Relaxed);
 }
-/// Stay awake (spinning) for `ms` from now; wakes parked participants.
-pub fn keep_awake(ms: u64) {
-    let now = doze_base().elapsed().as_nanos() as u64;
-    AWAKE_UNTIL_NS.fetch_max(now + ms * 1_000_000, Ordering::SeqCst);
+/// The engine is about to post work: keep spinning participants awake, wake parked ones. (`_ms` kept for callers.)
+pub fn keep_awake(_ms: u64) {
+    WAKE_GEN.fetch_add(1, Ordering::SeqCst);
     if DOZE.load(Ordering::Relaxed) && PARKING.load(Ordering::SeqCst) > 0 {
         for t in PARKED.lock().unwrap().iter() {
             t.unpark();
         }
     }
 }
-pub fn dozing() -> bool {
-    DOZE.load(Ordering::Relaxed) && doze_base().elapsed().as_nanos() as u64 > AWAKE_UNTIL_NS.load(Ordering::SeqCst)
-}
 #[inline]
 pub fn idle_wait() {
-    if DOZE.load(Ordering::Relaxed) && dozing() {
-        thread_local!(static REG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
-        if !REG.with(|r| r.replace(true)) {
-            PARKED.lock().unwrap().push(std::thread::current());
-        }
-        // announce, then re-check: keep_awake stores the deadline before reading PARKING, so it either sees us or we
-        // see its deadline (a stale unpark only makes the next park return at once). The timeout keeps stop flags live.
-        PARKING.fetch_add(1, Ordering::SeqCst);
-        if dozing() {
-            std::thread::park_timeout(std::time::Duration::from_millis(100));
-        }
-        PARKING.fetch_sub(1, Ordering::SeqCst);
-    } else {
+    thread_local!(static ST: std::cell::Cell<(u64, u32, bool)> = const { std::cell::Cell::new((0, 0, false)) });
+    if !DOZE.load(Ordering::Relaxed) {
         std::hint::spin_loop();
+        return;
     }
+    let g = WAKE_GEN.load(Ordering::Relaxed);
+    let (last, spins, reg) = ST.with(|c| c.get());
+    if g != last {
+        ST.with(|c| c.set((g, 0, reg)));
+        std::hint::spin_loop();
+        return;
+    }
+    if spins < DOZE_SPINS {
+        ST.with(|c| c.set((g, spins + 1, reg)));
+        std::hint::spin_loop();
+        return;
+    }
+    if !reg {
+        PARKED.lock().unwrap().push(std::thread::current());
+        ST.with(|c| c.set((g, spins, true)));
+    }
+    PARKING.fetch_add(1, Ordering::SeqCst);
+    if WAKE_GEN.load(Ordering::SeqCst) == g {
+        // the timeout keeps stop flags live
+        std::thread::park_timeout(std::time::Duration::from_millis(100));
+    }
+    PARKING.fetch_sub(1, Ordering::SeqCst);
 }
 
 pub struct SpinPool {
