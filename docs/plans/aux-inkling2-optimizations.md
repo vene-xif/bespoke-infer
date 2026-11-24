@@ -1,7 +1,7 @@
 # aux1 Inkling 2 core — optimization plan (state 2026-11-24)
 
 Where the time goes, why, what was tried, and what is left — with the evidence for each claim. Sources: `engine/LOG.md`
-(L-007 .. L-019), `bespoke-infer/kernel-kb` (platform `gfx803`, `deadends.md`), and the tools below. Update this file as
+(L-007 .. L-020), `bespoke-infer/kernel-kb` (platform `gfx803`, `deadends.md`), and the tools below. Update this file as
 items land or die.
 
 Tools (aux1, `~/inkling`): `bench-mmv` (mat-vec GB/s per kernel; `BENCH_ONLY=<name>`), `bench-depth` (decode at a fake
@@ -21,6 +21,8 @@ warmup loop with a sensor log; GPU-hang reproducer).
   cards serializes them. The exchange is now per-card cached memory + host memcpy (LOG L-017).
 - gfx803 LDS: 32 banks; strided per-lane reads must be padded (kernel-kb `hardware/gfx803/lds-banks.md`).
 - ACO's device-scope acquire does not invalidate the vector L1: cross-workgroup data needs coherent loads.
+- aux1 also hard-resets without any kernel log under GPU load (even decode-only G3 runs, 2026-11-24); card B now at
+  75 W. Run long tests with output to a file on aux so a reset does not lose them.
 - Compute-ring hangs still happen on both cards (card B at 85 W, and once with sclk capped at 1162 MHz); both share one
   daisy-chained PCIe power cable. Treat a hang during a test as hardware until shown otherwise (LOG L-019).
 
@@ -31,9 +33,9 @@ warmup loop with a sensor log; GPU-hang reproducer).
 | Decode 1 seq, depth 0 | 39.5 ms (25 tok/s) | 63 ms | ~15 ms (3.2 GB at 220 GB/s, cards sequential) |
 | Decode 1 seq, 32k | 46.4 ms | ~80 ms | ~17 ms |
 | Decode 1 seq, 131k | 59.6 ms | ~93 ms | ~23 ms |
-| Decode 8 seqs | ~74 tok/s (~108 ms/step) | 34 tok/s | ~300 tok/s |
-| Prefill (4k prompt, `forward`) | 24.1 s (170 tok/s) | 42.5 s | ~600-800 tok/s at the capped clocks |
-| Prefill via server (pipelined) | ~211 tok/s (6.7k prompt) | 73 tok/s | |
+| Decode 8 seqs | ~61 tok/s (~131 ms/step; mmv7 MOE opt-in, see 4) | 34 tok/s | ~300 tok/s |
+| Prefill (4k prompt, `forward --pipe`) | 15.2 s (270 tok/s; unpipelined 22.7 s) | 42.5 s | ~600-800 tok/s at the capped clocks |
+| Prefill via server (pipelined) | ~242-256 tok/s (3.5k-13k prompts) | 73 tok/s | |
 | KV pool | 869 pages (~222k tokens) | 953 pages | |
 
 ## 2. Decode, single sequence (39.5 ms): where it goes (`AUX_SKIP` knock-outs)
@@ -63,7 +65,8 @@ warmup loop with a sensor log; GPU-hang reproducer).
   by expert (moe_route), up to 8 pairs per item: 131 -> 108 ms/step (LOG L-019).
 - Batches with several rows of one sequence (below 16 rows) run the prefill kernels: the decode kernels are
   nondeterministic for them (~1 in 10 runs, root cause open, LOG L-019). One row per sequence is deterministic.
-- **Open:** better segment balance (bubbles ~40 ms per step); the multi-row nondeterminism's cause.
+- **Open:** better segment balance (bubbles ~40 ms per step); mmv7 MOE's fault; the multi-row nondeterminism's cause;
+  grouped dispatches that interfere although they touch separate buffers (ctrl gain / forget, LOG L-020).
 
 ## 5. Prefill (4k prompt, 24.1 s)
 
@@ -74,8 +77,9 @@ warmup loop with a sensor log; GPU-hang reproducer).
 - Attention (attn_pf, 21-row tiles, inline relative bias): ~2.3 s.
 - Dense projections (gemm2 128 x 128, split-K for few-row tensors): ~4.4 s.
 - Small stages: ~2.6 s.
-- **Open:** expert tile fill (an expert-major schedule across the two microbatches?), GEMM occupancy, attn_pf for
-  very long prompts.
+- Pipelined across chunk pairs (LOG L-020): card B is the bottleneck (busy 13.2 of 15.2 s at ~890 MHz vs A ~1200).
+- Expert tiles are 62 % full; a wave skip for empty token bands gave gate_up -10 % but hung card B (off).
+- **Open:** card balance (layer 12 to A costs KV pages), expert tile fill, GEMM occupancy (2 waves / SIMD).
 
 ## 6. Done / rejected (do not redo without a reason)
 
