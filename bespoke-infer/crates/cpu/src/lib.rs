@@ -367,10 +367,12 @@ unsafe impl Sync for SpinPoolState {}
 /// Lock-free acquire/release dispatch: caller writes `job` before `epoch.store(Release)`, each worker signals its own
 /// cache-line-padded `worker_done[i]` (zero mutex thundering herd, zero cross-core cache-line bouncing on `done`).
 /// Doze mode (opt-in, the Hy4 core; Flash Next keeps pure spinning): idle participants spin only while the engine is
-/// "awake" (`keep_awake` called within the last window), else sleep in 100 µs steps — an idle server no longer burns
-/// a core per spinning thread. `idle_wait` replaces `spin_loop` in idle polling loops.
+/// "awake" (`keep_awake` called within the last window), else park until the next `keep_awake` (a 100 µs sleep loop
+/// still cost a co-scheduled CPU benchmark 1.9×: 10k wake-ups a second per core, H-023). `idle_wait` replaces
+/// `spin_loop` in idle polling loops.
 static DOZE: AtomicBool = AtomicBool::new(false);
 static AWAKE_UNTIL_NS: AtomicU64 = AtomicU64::new(0);
+static PARKED: std::sync::Mutex<Vec<std::thread::Thread>> = std::sync::Mutex::new(Vec::new());
 fn doze_base() -> std::time::Instant {
     static B: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     *B.get_or_init(std::time::Instant::now)
@@ -379,18 +381,28 @@ pub fn doze_enable() {
     doze_base();
     DOZE.store(true, Ordering::Relaxed);
 }
-/// Stay awake (spinning) for `ms` from now.
+/// Stay awake (spinning) for `ms` from now; wakes parked participants.
 pub fn keep_awake(ms: u64) {
-    let t = doze_base().elapsed().as_nanos() as u64 + ms * 1_000_000;
-    AWAKE_UNTIL_NS.fetch_max(t, Ordering::Relaxed);
+    let now = doze_base().elapsed().as_nanos() as u64;
+    let prev = AWAKE_UNTIL_NS.fetch_max(now + ms * 1_000_000, Ordering::AcqRel);
+    if DOZE.load(Ordering::Relaxed) && prev <= now {
+        for t in PARKED.lock().unwrap().iter() {
+            t.unpark();
+        }
+    }
 }
 pub fn dozing() -> bool {
-    DOZE.load(Ordering::Relaxed) && doze_base().elapsed().as_nanos() as u64 > AWAKE_UNTIL_NS.load(Ordering::Relaxed)
+    DOZE.load(Ordering::Relaxed) && doze_base().elapsed().as_nanos() as u64 > AWAKE_UNTIL_NS.load(Ordering::Acquire)
 }
 #[inline]
 pub fn idle_wait() {
     if DOZE.load(Ordering::Relaxed) && dozing() {
-        std::thread::sleep(std::time::Duration::from_micros(100));
+        thread_local!(static REG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+        if !REG.with(|r| r.replace(true)) {
+            PARKED.lock().unwrap().push(std::thread::current());
+        }
+        // a timeout keeps shutdown (stop flags) and a missed unpark live
+        std::thread::park_timeout(std::time::Duration::from_millis(100));
     } else {
         std::hint::spin_loop();
     }
