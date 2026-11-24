@@ -1,95 +1,138 @@
-# aux1 Inkling 2 core — optimization plan (state 2026-11-24)
+# aux1 Inkling 2 core — handoff and roadmap (state 2026-11-24, evening)
 
-Where the time goes, why, what was tried, and what is left — with the evidence for each claim. Sources: `engine/LOG.md`
-(L-007 .. L-023), `bespoke-infer/kernel-kb` (platform `gfx803`, `deadends.md`), and the tools below. Update this file as
-items land or die.
+Read this first when picking the core up again. It says what runs, how fast, what is switched off and why, which
+designs are decided, and what to do next in order — each item with its evidence and first step. Details live in
+`bespoke-infer/cores/aux-inkling2-vulkan/engine/LOG.md` (L-007 .. L-025) and `bespoke-infer/kernel-kb`
+(platform `gfx803`, `deadends.md`). Update this file as items land or die.
 
-Tools (aux1, `~/inkling`): `bench-mmv` (mat-vec GB/s per kernel; `BENCH_ONLY=<name>`), `bench-depth` (decode at a fake
-depth; `AUX_PROF=1` per-kernel times, `AUX_SEGT=1` host timeline of the segments), `AUX_SKIP=ctrl,conv,mix,attn,moe,
-proj,layer` (timing-only knock-outs, outputs wrong), `forward --chunk N` + `cmp_logits.py` (KL vs llama.cpp),
-`multi-check` (G3), `state-check` (G4), `mem-bw` (streaming ceiling), `grid-test` (grid barrier), `repro.sh` (serve
-warmup loop with a sensor log; GPU-hang reproducer).
+## 1. What runs
 
-## 0. Hardware facts that bound everything
+- **Service:** `aux-inkling2.service` on aux1 (systemd, enabled at boot) runs the bespoke shell
+  (`~/inkling/bin/bespoke-shell ~/inkling/shell-aux-inkling2.toml`): web UI + OpenAI-compatible API on
+  **http://192.168.1.4:8080**, model id `inkling-2-mini`, 262k context. The shell starts the core lazily on the first
+  request (`~/inkling/bin/aux-inkling2-vulkan serve` on 127.0.0.1:8097). Logs: `~/inkling/shell-logs/`.
+- **Deployed build:** commit 77be693 (later commits only add debug tools / docs). Model: unsloth UD-IQ3_XXS GGUF
+  (`~/models/inkling2/Inkling-2-Mini-UD-IQ3_XXS.mainline.gguf`), KV k6v6, 8 resident slots.
+- **Deploy:** `cargo build --release -p aux-inkling2-vulkan` (repo `~/Projects/Bespoke-inkling`, branch `inkling/aux`;
+  binary in `/mnt/off/bespoke/target/bespoke-inkling/release/`), scp to `aux:inkling/`, copy to `~/inkling/bin/`,
+  `sudo systemctl restart aux-inkling2`.
 
-- Streaming read ceiling: **~220 GB/s per card** under the power caps (`mem-bw`), not the 256 GB/s spec.
-- Card B is capped at **85 W** (udev rule; compute-ring hangs at 100 W under heavy prefill, LOG L-016), card A 100 W:
-  clocks drop to ~1.0-1.1 GHz under load, so FP32 peak is ~5 TFLOPS per card, not 6.2.
-- A dependent dispatch + barrier costs ~2.3 us; a persistent-kernel grid barrier ~1.8 us (`grid-test`). A megakernel
-  would save ~1 ms per token: not built (LOG L-017).
-- vkQueueSubmit cost scales with imported host memory (~14 us per MB, kernel revalidation); a dma-buf shared between the
-  cards serializes them. The exchange is now per-card cached memory + host memcpy (LOG L-017).
-- gfx803 LDS: 32 banks; strided per-lane reads must be padded (kernel-kb `hardware/gfx803/lds-banks.md`).
-- ACO's device-scope acquire does not invalidate the vector L1: cross-workgroup data needs coherent loads.
-- aux1 also hard-resets without any kernel log under GPU load (even decode-only G3 runs, 2026-11-24); card B now at
-  75 W. Run long tests with output to a file on aux so a reset does not lose them.
-- Compute-ring hangs still happen on both cards (card B at 85 W, and once with sclk capped at 1162 MHz); both share one
-  daisy-chained PCIe power cable. Treat a hang during a test as hardware until shown otherwise (LOG L-019).
+## 2. Measured performance (card B at 75 W)
 
-## 1. Current numbers (k6v6 KV, 8 slots, 1024-row prefill chunks)
-
-| Mode | Now | Start of the day | Floor (realistic) |
+| | Server (end to end) | Offline | Floor |
 |---|---|---|---|
-| Decode 1 seq, depth 0 | 37.8 ms (26.5 tok/s; card B 75 W) | 63 ms | ~15 ms (3.2 GB at 220 GB/s, cards sequential) |
-| Decode 1 seq, 32k | ~45.5 ms | ~80 ms | ~17 ms |
-| Decode 1 seq, 131k | 59.6 ms | ~93 ms | ~23 ms |
-| Decode 8 seqs | ~47 tok/s (171 ms/step; mmv7 dense and MOE opt-in, see 4) | 34 tok/s | ~300 tok/s |
-| Prefill (4k prompt, `forward --pipe`) | 17.3 s (237 tok/s at card B 75 W) | 42.5 s | ~600-800 tok/s at the capped clocks |
-| Prefill via server (pipelined) | ~242-256 tok/s (3.5k-13k prompts) | 73 tok/s | |
-| KV pool | 869 pages (~222k tokens) | 953 pages | |
+| Decode, 1 user | 25.0 tok/s | 26.5 tok/s (37.8 ms/token); 32k context ~45.5 ms | ~15 ms (bandwidth only, cards sequential) |
+| Decode, 8 users | — | ~47 tok/s aggregate (171 ms/step) | |
+| Prefill, ~4.8k prompt | 203 tok/s | 4k prompt `forward --pipe`: 17.3 s = 237 tok/s | ~600-800 tok/s |
+| Prefill, 27-token prompt | 1.7 s to the first token | | |
+| Mixed: one prompt prefilling, another user decoding | decoder gets ~1 token per ~2 s tick | | |
 
-## 2. Decode, single sequence (39.5 ms): where it goes (`AUX_SKIP` knock-outs)
+Correctness (current build): G3 bit-identical at chunk 4 / 16 / 32 (chunk 1: one-microbatch vs solo differs by the
+known batch-size kernel difference, pipelined exact); G4 bit-identical; `mixed-check` exact; KL vs llama.cpp 0.0033
+(prefill path) - 0.0040 (decode path), top-1 ~96 %.
 
-- MoE (router + experts): ~13.6 ms. Expert mat-vecs (mmv6, lane per 32-weight group, padded x) run 92-145 GB/s; the
-  loads-only ceiling of this access pattern is 120-132 GB/s. Tried and dead: wave-staged mmv8 (33-76 GB/s), unaligned
-  dword loads (no gain), sign-mask tables, SiTU fused into the down staging (per-workgroup recompute).
-  **Open:** an access pattern that streams whole superblocks without losing to mmv6's direct loads; the gap to 220 GB/s
-  is ~1.7x on ~11 ms.
-- Projections q / rel / gate / sink / k / v: q (Q6_K) 46.6 us / visit (124 GB/s) after the byte-oriented K-quant
-  path (LOG L-023); Q8_0 ones ~150-185 GB/s.
-- Head (Q5_K, 318 MB): ~2.0 ms (161 GB/s) after L-023.
-- Expert gate_up (IQ2 / IQ3): loads alone cap the mmv6 pattern at ~120-130 GB/s; aligned + funnel loads made it
-  slower (L-023 dead end).
-- Small stages (controls, mixes, convs, attention chain, norms): ~10 ms after grouping; each stage costs ~2-3 us of
-  launch + its own memory latency. Further fusion saves ~3 us per removed stage.
-- Host hand-offs: ~0.6 ms (7 segments; submit 16 us each).
+## 3. Switched off, and why
 
-## 3. Decode at depth: attn3 (LOG L-018)
+- **mmv7 dense** (batched decode mat-vecs; 8 users 145 instead of 171 ms/step): opt-in `AUX_MMV7=1`. Inside the
+  engine it races: `decode-check` reps diverge (0.02-1.5 logits, up to 30). Alone it is bitwise deterministic
+  (`mmv7-stress`, ~12k dispatches, all formats and wave counts, both cards). LOG L-021.
+- **mmv7 MOE** (grouped experts for small batches; 8 users ~108 ms/step; also the right kernel for short prompts):
+  opt-in `AUX_MOE7=1`; diverges by up to 15 logits on its own (dense mmv7 off). LOG L-020 / L-024.
+- **Multi-row batches of one sequence below 16 rows** use the prefill kernels (the decode kernels are
+  nondeterministic for them even without mmv7: ~2 runs in 8). LOG L-019.
+- **ctrl gain / forget GEMMs are not grouped** on the prefill path (grouped, they made prefill logits
+  nondeterministic under mixed load; root cause unknown). LOG L-020.
 
-- attn3: a key per thread, K rows with 16-byte loads, queries broadcast from shared memory, V streamed per dim (8 keys
-  per load batch); full-attention chunks >= 512 keys. 131k: attention ~20 ms of 59.6 (KV data ~1.7 GB -> ~8 ms at the
-  ceiling). **Open:** phase 1 page lookups per key (one per chunk would do), V phase occupancy; ~2x headroom.
+## 4. Hardware facts that bound the design
 
-## 4. Batched decode (subagents)
+- Per card: ~220 GB/s streaming read under the caps; FP32 ~4-5.5 TFLOPS at the capped clocks (card B ~800-900 MHz at
+  75 W, card A ~1200 MHz at 100 W); 2 waves / SIMD for every GEMM variant (VGPR- and LDS-limited).
+- **No device-side cross-card sync.** gfx8 caches system memory in L2, CPU writes don't invalidate it, shaders cannot
+  write L2 back (gfx9+), RADV exposes no uncached memory type on Polaris: a running kernel never sees the other card's
+  (or the host's) flag. Sync only at submission boundaries: **~39 us per host-mediated hop**. LOG L-025.
+- **Card B's link:** behind the B450 chipset at PCIe 2.0 x4 (5 GT/s, shared uplink): 1.27 GB/s read, 1.10 GB/s write
+  from / to host memory; card A (CPU x16 Gen3) ~11 / 9 GB/s. Board: Gigabyte B450 AORUS ELITE (no x8/x8). LOG L-025.
+- Dependent dispatch + barrier ~2.3 us, grid barrier inside one card ~1.8 us (`grid-test`). Small decode stages
+  actually cost 8-25 us each (their own dependency latency).
+- Imported host memory (userptr) adds ~14 us per MB to every submit: never import large host areas.
+- ACO's device-scope acquire does not invalidate the vector L1: cross-workgroup data within a card needs coherent
+  loads.
+- **Power:** both cards share one daisy-chained PCIe cable (PSU fix pending, 2026-11-24). Overnight ~10 compute-ring
+  hangs (mostly card B) and several abrupt resets, also on decode-only loads. Card B capped 85 -> 75 W (udev rule
+  `/etc/udev/rules.d/31-amdgpu-powercap.rules`; costs ~15-20 % prefill). After the PSU fix: try 85-100 W again with
+  `repro.sh` + `mixed-check` soaks. GPU recovery is disabled: a hung card needs `sudo systemctl reboot`.
 
-- 8 seqs run as two microbatches of 4, pipelined across the cards; per step card A ~92 ms of work, card B ~85 ms, step
-  ~131 ms (pipeline bubbles: the loop structure fixes the segments: A 12 visits, B 6, A 6, B 6, A 6, B 12, A head).
-- Batched dense mat-vecs: mmv / mmv3 (tuned). mmv7 (group decoded once, dotted with every row; 145 vs 172 ms/step)
-  is opt-in (`AUX_MMV7=1`): deterministic alone, not inside the engine (LOG L-021). Experts: mmv7 expert mode, pairs grouped
-  by expert (moe_route), up to 8 pairs per item: 131 -> 108 ms/step (LOG L-019).
-- Batches with several rows of one sequence (below 16 rows) run the prefill kernels: the decode kernels are
-  nondeterministic for them (~1 in 10 runs, root cause open, LOG L-019). One row per sequence is deterministic.
-- **Open:** better segment balance (bubbles ~40 ms per step); mmv7 MOE's fault; the multi-row nondeterminism's cause;
-  grouped dispatches that interfere although they touch separate buffers (ctrl gain / forget, LOG L-020).
+## 5. Decided architecture (and what was rejected)
 
-## 5. Prefill (4k prompt, 24.1 s)
+- **Keep the layer split** (card A layers 0-11 + head, card B 12-23; 7 segments per token, host hand-offs) and run
+  several microbatches pipelined across the cards (`run_many` takes any number of batches; long prompts keep both
+  cards busy).
+- **Rejected: splitting each layer across both cards** (tensor / expert parallel): every sync is a ~40 us host hop
+  (96 per token: ~4 ms against ~9 ms saved) and prefill all-reduces cost ~16 ms each over card B's link. ~12 % decode
+  at best, prefill neutral, large rewrite. LOG L-025.
+- **Rejected: buying an 8x RX 580 mining rig**: single-stream decode is latency-bound and would not improve (more
+  hops, x1 risers); only multi-user throughput (~3-4x) and VRAM would.
+- **Decode direction:** inside each card — stage fusion and persistent kernels per segment (grid sync works within a
+  device). A naive megakernel (one phase per old dispatch) saves only ~1 ms; the gain must come from fusing row-local
+  stages and cutting dependency latency.
 
-- Expert GEMMs: gate_up ~10.2 s, down ~4.4 s. gemm2: 8 x 8 register tiles, raw superblock staging for IQ, dq16
-  decoders with shared tables, X / raw prefetch; tiles gate_up 128 x 64 (K step 16), down 256 x 64. ~50 % of the capped
-  peak executed; the rest is partly-filled expert tiles (~64 tokens per expert per 1024-row chunk). Tried: 32-token
-  tiles (LDS-bound, slower), 16 x 4 thread tiles (occupancy), 2048-row chunks (pool halves).
-- Attention (attn_pf, 21-row tiles, inline relative bias): ~2.3 s.
-- Dense projections (gemm2 128 x 128, split-K for few-row tensors): ~4.4 s.
-- Small stages: ~2.6 s.
-- Pipelined across chunk pairs (LOG L-020): card B is the bottleneck (busy 13.2 of 15.2 s at ~890 MHz vs A ~1200).
-- Expert tiles are 62 % full; a wave skip for empty token bands gave gate_up -10 % but hung card B (off).
-- **Open:** card balance (layer 12 to A costs KV pages), expert tile fill, GEMM occupancy (2 waves / SIMD).
+## 6. Roadmap, in order
 
-## 6. Done / rejected (do not redo without a reason)
+1. **Find the mmv7 race** (biggest unlock: batched decode 171 -> ~108 ms/step with MOE7, short-prompt latency,
+   speculative decoding). Known: first divergence always in logical card A's segments 3 / 5 (layers 6-11, passes 2-3:
+   loop controls / messages), follows the layers when the physical cards are swapped (software); not a stale read
+   (`AUX_FILL_ALL=0` refills every buffer before each rep, still diverges); not missing barriers alone (earlier
+   `AUX_NO_GROUPS` runs still diverged); rep 0 is often the odd one. Next: per-dispatch dumps inside segments 3 / 5
+   (debug scratch, `AUX_DEBUG=1`) comparing reps to find the first kernel whose output differs; check every kernel
+   that *reads* an mmv7 output for missing coherent loads / L1 staleness (the ACO acquire issue above).
+   Repro: `AUX_TUNE_DIR=/tmp/tune7 AUX_MMV7=1 AUX_KV=k6v6 ./aux-inkling2-vulkan --model $M decode-check mA.tokens
+   mB.tokens --steps 48 --reps 5` (+ `AUX_DUMP_XCH=<file>` for per-segment checksums).
+2. **Correct small-batch expert path** (if 1 stalls, build one fresh): prefill GEMMs cost ~15 ms per visit regardless
+   of tokens (each expert tile walks K in 144 decode + barrier steps), so a 27-token prompt takes 1.7 s and mixed
+   loads stall. A grouped expert mat-vec (decode each active expert once, dot with its few tokens) would stream
+   ~150 MB per visit (~0.7 ms). Target: TTFT for short prompts ~0.2-0.3 s.
+3. **Decode stage fusion / persistent kernels.** First an hour-long experiment: the q/k/v loop-control chain as
+   separate dispatches vs one persistent kernel with grid barriers vs row-local stages fused — sizes the real gain
+   (estimate: 37.8 -> ~28-30 ms with fusions, ~22-25 ms with persistent kernels per segment).
+4. **Speculative decoding** (no MTP heads in the GGUF; use an n-gram / prompt-lookup drafter): verifying k tokens
+   costs about one step; ~1.3-2x on code / repetitive text. Needs the fast correct few-row path (1 or 2).
+5. **Card balance** after the PSU fix: card B is the prefill bottleneck (busy ~85 % while A idles ~1/3). Raising B's
+   cap is the cheap lever; moving layer 12 to A (+12-14 % prefill) costs ~11-25 % of KV capacity (needs per-card
+   full / sliding / conv visit counts instead of the fixed 4 / 20 / 24).
+6. **Smaller items:** server prefill trails offline (203 vs 237 tok/s: chunking / call structure, unanalyzed); the
+   residual rare 2-sequence decode divergence (0.007-0.028, ~1 rep in 3, without mmv7; L-023).
 
-- Done: mmv6 (all expert + dense formats), mmv7 batched, gemm2 + dq16 + raw staging, attn_pf, attn3, depth-mix split,
-  norm / gate / residual / combine fusions, stage grouping, per-card exchange copies, 1024-row chunks with scratch
-  reclaim, split-K by shape (G3), wait-idle on drop, card B power cap.
-- Rejected (kernel-kb deadends): mmv2, mmv5 (bank conflicts), mmv8 (wave staging), sign-mask table, generic dq8 in
-  mmv6, unaligned loads, fused SiTU, megakernel, stage-exact barriers, dma-buf exchange, 32-token gate_up tiles, small
-  tensors via batched mat-vec in prefill.
+## 7. Validation checklist (run before every deploy)
+
+On aux1 in `~/inkling`, `M=/home/vene/models/inkling2/Inkling-2-Mini-UD-IQ3_XXS.mainline.gguf`, `export AUX_KV=k6v6`,
+service stopped (`sudo systemctl stop aux-inkling2`). Write long runs' output to a file on aux and check
+`cat /proc/uptime` afterwards (a reset loses ssh output); never `pkill -f` a pattern that matches the ssh command.
+
+- Self-tests: `./aux-inkling2-vulkan --model $M selftest --device 06:00.0` and `--device 05:00.0` (74 checks each).
+- G3: `multi-check --len 64 --chunk {1,4,16} mA.tokens mB.tokens` (chunk 4 / 16: all four dlogits 0).
+- G4: `state-check d1k.tokens` (both lines `bit-identical true`).
+- KL: `forward --chunk 1 d256.tokens x.f32` and `forward --chunk 64 --pipe d256.tokens y.f32`, then
+  `python3 cmp_logits.py ref/deep.ref.f32 x.f32 200058` (mean ~0.003-0.004, top-1 ~96 %).
+- Races: `mixed-check mA.tokens p2k.tokens --reps 3` (prefill seq final 0.000) and
+  `decode-check mA.tokens mB.tokens --steps 48 --reps 4` (identical).
+- Speed: `bench-depth --depths 0,32768 --seqs 1` / `--seqs 8`; `forward --chunk 1024 --last-only --pipe p4k.tokens
+  /dev/null`.
+- `sudo dmesg | grep -cE "GPU fault|ring.*timeout"` must stay 0.
+
+## 8. Debug tools added this round
+
+`mixed-check` (decode + prefill in pipelined microbatches), `decode-check` (two sequences decoding in one batch),
+`mmv7-stress` (bitwise determinism of one kernel), `xsync` (cross-card sync / link probe), `forward --pipe`,
+`AUX_ITEM_STATS` (expert tile fill), `AUX_NO_GROUP=<tag>` (ungroup one dispatch group), `AUX_PF_FAM=dense,attn,moe`,
+`AUX_NO_MMV7` / `AUX_NO_MMV3`, `AUX_FILL_ALL=<hex>` (refill all buffers between reps), `AUX_POISON_SCRATCH`,
+`AUX_DUMP_XCH`, `AUX_MB_SEQUENTIAL`, `AUX_MB_ORDER_CARD`, `AUX_SERIAL_CARDS`, `AUX_WSKIP=0`, `AUX_MOE7=1`, `AUX_MMV7=1`.
+
+## 9. Done / rejected (do not redo without a reason)
+
+- Done: mmv6 (all expert + dense formats; byte-oriented K-quants), gemm2 + dq16 + raw staging + wave skip, attn_pf,
+  attn3, pipelined prefill across chunk pairs, direction-only hand-offs, stage grouping, split-K by shape, 1024-row
+  chunks, card B power cap.
+- Rejected (kernel-kb deadends): mmv2, mmv5, mmv8 (wave staging), sign-mask table, generic dq8 in mmv6, unaligned
+  loads, aligned + funnel loads for IQ2 / IQ3 / Q8_0 (slower, L-023), fused SiTU, naive megakernel, stage-exact
+  barriers, dma-buf exchange, 32-token expert tiles (-7 % small chunks, +8 % large), 2048-row chunks, per-layer
+  cross-card split (L-025), device-side cross-card flags (impossible on gfx8 / RADV).
