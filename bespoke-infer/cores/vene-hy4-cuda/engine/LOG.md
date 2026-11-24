@@ -283,3 +283,32 @@ floor 0.25-0.27):
   samples. The frozen-router heuristic generalises but at 54 % @16 / 70 % @32 a prefetch would waste most of the
   bandwidth it uses (precision @32 ~35 %).
 - Also found: the DMA fetch tier (H-020) deadlocks with HY4_GRAPHS=0 (eager); graphs (served) are fine. To fix.
+
+## H-023 · Idle spinning removed; one DMA poller (2026-11-24)
+- An idle server had six threads at ~91 % CPU (the DMA poller, the CPU tier's coordinator and its 4 pool workers); a
+  co-scheduled CPU benchmark ran 1.9× slower. `bespoke_cpu` doze mode (opt-in; Flash Next keeps pure spinning): the
+  engine stamps "awake" every window (1 s span); idle participants spin while awake, else park until the next stamp (no
+  lost wake-ups: announce, re-check). Two broken versions on the way (a clock read per poll; a 50 ms span stamped per
+  forward — threads parked mid-token, means 130-147 ms with medians 43). Final: idle server 0 % CPU; the IQ4_XS CPU
+  kernel standalone with the server up 98-100 µs (= without); decode unchanged (3 interleaved pairs 35.7-36.0 ms).
+- The DMA posts were polled by the CPU tier's thread for a while (H-023), back on their own thread in H-026.
+
+## H-024 · Decode noise explained: the main thread on a tier CPU; RAM bandwidth is the miss ceiling (2026-11-24)
+- RAM: 4 × 32 GB DDR4-2666 dual-rank, 2 per channel. CPU expert kernel alone 100 µs per 3.76 MB expert ≈ 37 GB/s (the
+  practical bus limit); with a saturating H2D copy 297 µs (CPU ~13 GB/s + DMA 24 GB/s): misses share one ~37 GB/s bus,
+  whichever path serves them. Without DMA traffic the in-engine kernel runs at 103-106 µs (= standalone).
+- Fresh-process benches swung 35-44 ms per token. Long-lived servers are stable to ~2 % per request
+  (`tools/hy4/bench_server.py`: ABAB arms, warm-up, identical greedy requests, a /proc/vmstat + GPU monitor). The slow
+  instances had their main thread on one of the CPU tier's pinned CPUs (2, 4, 6, 8, 10): it time-shared with a
+  spinning participant for the process's life. Not: swap / reclaim (quiet during decode), power limits (unlimited,
+  4 GHz), IOMMU (off), DIMM layout (symmetric), the GPU's poll interval (~2 %).
+- Fix: `Model::load` restricts the main thread (and what it spawns) to the other CPUs. A/A/A × 2: all six instances
+  36.4-36.5 ms median (max 37.0).
+
+## H-025 · Next-layer expert prefetch (2026-11-24)
+- `HY4_PF_NEXT=budget` (`HY4_PF_TOPM` candidates): after layer L's plan, L+1's router on L's FFN input; up to `budget`
+  confident non-resident picks admitted into L+1's cache (the planner's victim rule, +1 for the expected pick, slot
+  stamped) and copied on a prefetch channel behind L's fetches; `hy_pf_wait` before L+1's experts. Bit-identical output
+  (CPU tier off). Harness: base 36.72, budget 1 36.11, budget 2 35.50 ms. Counters: budget 2 → 24 prefetched / token,
+  misses 165 → 145 (82 % used); budget 4 / top-8 → 61, misses 125 (66 % used), only −1.4 ms: the copies queue FIFO
+  behind L's own fetches and then delay L+1's.
