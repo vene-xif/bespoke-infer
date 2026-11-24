@@ -2,6 +2,7 @@
 pub mod cpu_tier;
 pub mod dev;
 pub mod dfly;
+pub mod dma;
 pub mod engram;
 pub mod geo;
 pub mod model;

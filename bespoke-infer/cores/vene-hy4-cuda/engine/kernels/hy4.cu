@@ -2075,3 +2075,26 @@ extern "C" __global__ void hy_top32_merge(const float* __restrict__ cv, const in
     hy_bitonic_desc(sv, si, 2048);
     if (threadIdx.x < 32) { out[r * 64 + threadIdx.x] = si[threadIdx.x]; out[r * 64 + 32 + threadIdx.x] = __float_as_int(sv[threadIdx.x]); }
 }
+
+// ------------------------------------------------------------------------------------------------ DMA fetch tier (H-020)
+// the layer's fetch jobs to the DMA thread's post (mapped host memory): jobs, then the sequence word last
+extern "C" __global__ void hy_dma_post(const unsigned long long* __restrict__ jobs, const int* __restrict__ njobs,
+                                       const unsigned* __restrict__ winp, int il, volatile unsigned long long* post, int maxj)
+{
+    const int n = min(*njobs, maxj);
+    if (n == 0) return;
+    for (int i = threadIdx.x; i < 2 * n; i += blockDim.x) post[2 + i] = jobs[i];
+    if (threadIdx.x == 0) post[1] = (unsigned long long) n;
+    __syncthreads();
+    if (threadIdx.x == 0)
+    {
+        __threadfence_system();
+        post[0] = (unsigned long long) (*winp) * 64ull + (unsigned long long) il;
+    }
+}
+extern "C" __global__ void hy_dma_wait(const int* __restrict__ njobs, volatile const unsigned* flag, const unsigned* __restrict__ winp, int il)
+{
+    if (*njobs == 0) return;
+    const unsigned want = *winp * 64u + (unsigned) il;
+    while (*flag != want) __nanosleep(64);
+}

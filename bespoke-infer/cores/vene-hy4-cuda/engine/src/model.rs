@@ -272,6 +272,8 @@ pub struct Model {
     /// the sequence stays below it (kv_lent); 0 = off
     pub(crate) kv_from: usize,
     pub(crate) kv_lent: bool,
+    /// H-020: fetches by copy engine (HY4_DMA=1)
+    pub(crate) dma: Option<crate::dma::DmaTier>,
 }
 
 impl Layer {
@@ -571,6 +573,7 @@ impl Model {
             dfly: None,
             kv_from: 0,
             kv_lent: false,
+            dma: None,
         };
         if let Ok(p) = std::env::var("HY4_TRACE") {
             m.trace = Some((m.dev.alloc_zeroed(m.g.n_layer * W * m.g.n_used * 4)?, std::fs::OpenOptions::new().create(true).append(true).open(p)?));
@@ -621,6 +624,13 @@ impl Model {
             if std::env::var("HY4_PF_W16").is_ok() {
                 m.make_w16()?;
             }
+        }
+        if m.adapt && std::env::var("HY4_DMA").as_deref() == Ok("1") {
+            let blob: Vec<usize> = m.layers.iter().map(|l| l.blob).collect();
+            let flag = m.dev.alloc_zeroed(64)?;
+            m.dma = Some(crate::dma::DmaTier::start(m.dev.ctx.clone(), blob, m.store.ptr as usize, m.store.dev, flag)?);
+            m.dev.bind()?;
+            eprintln!("hy4: DMA fetch tier on");
         }
         if m.adapt && !f_experts && std::env::var("HY4_CPU").as_deref() != Ok("0") {
             let lim = m.g.limit[1];
@@ -1477,12 +1487,19 @@ impl Model {
                         A::F(self.skip_w),
                     ],
                 )?;
+                if let Some(dm) = &self.dma {
+                    d.launch("hy_dma_post", (1, 1, 1), 128, 0, &[A::P(self.jobs), A::P(self.njobs), A::P(self.win), A::I(il as i32), A::P(dm.post.dev), A::I(((crate::dma::POST_WORDS - 2) / 2) as i32)])?;
+                }
                 // the shared expert while the CPU and the copies work
                 self.mm(l.sh_gate.as_ref().unwrap(), s.xf, e, t, s.gu, ff, 1.0)?;
                 self.mm(l.sh_up.as_ref().unwrap(), s.xf, e, t, s.gu + (t * ff * 4) as u64, ff, 1.0)?;
                 self.ew("hy_swiglu", t * ff, &[A::P(s.gu), A::P(s.gu + (t * ff * 4) as u64), A::L(ff as i64), A::I(ff as i32), A::P(s.hd), A::L(ff as i64), A::L((t * ff) as i64)])?;
                 self.mm(l.sh_down.as_ref().unwrap(), s.hd, ff, t, s.y2, e, 1.0)?;
-                d.launch("hy_fetch", (fetch_bx(), nq as u32, 1), 256, 0, &[A::P(self.jobs), A::P(self.njobs), A::L(l.blob as i64)])?;
+                if let Some(dm) = &self.dma {
+                    d.launch("hy_dma_wait", (1, 1, 1), 32, 0, &[A::P(self.njobs), A::P(dm.flag), A::P(self.win), A::I(il as i32)])?;
+                } else {
+                    d.launch("hy_fetch", (fetch_bx(), nq as u32, 1), 256, 0, &[A::P(self.jobs), A::P(self.njobs), A::L(l.blob as i64)])?;
+                }
             } else {
                 d.launch(
                     "hy_plan",
@@ -1562,6 +1579,7 @@ impl Drop for Model {
     fn drop(&mut self) {
         // the CPU tier's thread reads the pinned store: stop it first; then the graphs, before the device goes
         self.cpu.take();
+        self.dma.take();
         let _ = self.dev.bind();
         let _ = self.dev.sync();
         for (_, x) in self.graphs.drain() {
