@@ -1288,6 +1288,17 @@ impl Model {
         Ok(())
     }
 
+    /// HY4_DUMP_RT=dir (debug, eager only: HY4_GRAPHS=0): a layer's input of `name` (f32 [t][E]) or routed ids (i32 [t][16])
+    /// appended to dir/{name}_{layer}.bin — routing-prediction studies (docs/research/moe-speculation-papers.md group 2)
+    pub(crate) fn dump_rt(&self, name: &str, il: usize, p: u64, n: usize) -> Result<()> {
+        let Ok(dir) = std::env::var("HY4_DUMP_RT") else { return Ok(()) };
+        use std::io::Write;
+        let v: Vec<u32> = self.dev.dtoh(p, n)?;
+        let b: Vec<u8> = v.iter().flat_map(|f| f.to_le_bytes()).collect();
+        std::fs::OpenOptions::new().create(true).append(true).open(format!("{dir}/{name}_{il}.bin"))?.write_all(&b)?;
+        Ok(())
+    }
+
     /// HY4_DUMP_X=dir (debug, eager only): the streams after each layer half, appended to dir/{path}_{layer}_{a|f}.bin
     pub(crate) fn dump_x(&self, path: &str, il: usize, half: &str, x: u64, t: usize) -> Result<()> {
         let Ok(dir) = std::env::var("HY4_DUMP_X") else { return Ok(()) };
@@ -1349,6 +1360,7 @@ impl Model {
         let (e, h, km, kl, r, kr, vm) = (g.n_embd, l.h, g.k_mla, g.kv_lora, g.rope, g.kv_row(), g.v_mla);
         let nope = g.nope();
         self.hc_pre(t, &l.hca, l.attn_norm, s.xa)?;
+        self.dump_rt("xa", il, s.xa, t * e)?;
         self.mm(&l.q_a, s.xa, e, t, s.qa, g.q_lora, 1.0)?;
         self.mm(&l.kv_a, s.xa, e, t, s.kvr, kr, 1.0)?;
         self.mm(&l.gate, s.xa, e, t, s.g, h * vm, 1.0)?;
@@ -1473,6 +1485,8 @@ impl Model {
             if let Some((tr, _)) = &self.trace {
                 d.dtod(tr + (il * W * nu * 4) as u64, s.ids, t * nu * 4)?;
             }
+            self.dump_rt("xf", il, s.xf, t * e)?;
+            self.dump_rt("ids", il, s.ids, t * nu)?;
             if let Some(c) = self.counts {
                 let nq = t * nu;
                 d.launch("hy_count", ((nq as u32).div_ceil(128), 1, 1), 128, 0, &[A::P(s.ids), A::I(nq as i32), A::P(c + (il * ne * 4) as u64)])?;
