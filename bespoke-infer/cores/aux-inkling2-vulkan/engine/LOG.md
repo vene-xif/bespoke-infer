@@ -406,3 +406,17 @@
   G4 bit-identical; mixed-check exact; KL chunk 1 0.0035, pipelined chunk 64 0.0033.
 - **Verdict:** ADOPTED (correctness over the 8-seq speed)
 - **Commit:** this commit
+
+## L-022 · Wave skip back on (wave-uniform form); small-chunk cost
+
+- **Date:** 2026-11-24
+- **Hang attribution revisited:** the 09:26 card B ring timeout (G3 decode-only run) happened with the skip off, so
+  card B hangs are not specific to it. The wave-uniform skip (subgroupBroadcastFirst, scalar branch): 5/5 mixed-check
+  runs (256-row chunks) without a ring timeout, exact.
+- **Small chunks:** a 256-row prefill chunk costs ~2.7 s per tick against a decode row (mixed load: the decoder gets a
+  token per tick), mostly gate_up (29 ms per visit vs 53 ms for 1024 rows: ~16 tokens per 64-wide expert tile).
+  32-token tiles: 256-row chunks -7 %, 1024-row +8 % (not adopted).
+- **Result:** skip on by default (`AUX_WSKIP=0` turns it off): mixed 256-row chunks 21.4 -> 18.8 s per 2k prompt, 4k
+  prefill (pipelined, card B 75 W) 18.7 -> 17.3 s; bit-identical to the unskipped output; G3 chunk 16 exact.
+- **Verdict:** ADOPTED
+- **Commit:** this commit

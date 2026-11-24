@@ -47,9 +47,10 @@ fn attn_chunk(n: usize, maxkeys: usize, min: usize) -> (usize, usize) {
     (ck, maxkeys.div_ceil(ck))
 }
 
-/// gemm2: waves past the item's tokens skip the math (AUX_WSKIP=1; off by default: suspected in card B hangs, LOG L-020)
+/// gemm2: waves past the item's tokens skip the math (AUX_WSKIP=0: off). The wave-uniform form (scalar branch); the
+/// first, lane-derived form coincided with card B hangs, but card B also hangs without it (LOG L-020 / L-022)
 fn wskip() -> u32 {
-    std::env::var("AUX_WSKIP").is_ok_and(|v| v == "1") as u32
+    std::env::var("AUX_WSKIP").map_or(1, |v| (v != "0") as u32)
 }
 
 /// AUX_PF_FAM=dense,attn,moe: batches of 2+ rows run those kernel families on the prefill kernels (debugging)
