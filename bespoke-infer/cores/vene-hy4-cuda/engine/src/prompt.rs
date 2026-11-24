@@ -296,6 +296,8 @@ impl Model {
                 0,
                 &[A::P(x), A::L(ldx as i64), A::P(mt.w), A::L(mt.k as i64), A::P(y), A::L(ldy as i64), A::I(m as i32), A::I(mt.n as i32), A::I(mt.k as i32), A::F(alpha)],
             ),
+            // other publishers store the indexer's query / key projections in Q8_0 (Maya-M: F32)
+            _ if mt.ty == GgmlType::Q8_0 => self.mm_rows(pf, mt, x, ldx, m, y, ldy, alpha),
             _ => self.mm_f32(mt, x, ldx, m, y, ldy, alpha),
         }
     }
