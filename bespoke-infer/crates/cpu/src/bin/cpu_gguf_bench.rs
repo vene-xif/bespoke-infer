@@ -4,7 +4,7 @@
 //! usage: cpu_gguf_bench [experts=512] [per_post=2] [rows=1,2,3] [threads=5] [iters=8]
 //! (BESPOKE_CPU_PIN / BESPOKE_CPU_TASKS / BESPOKE_IQ_GATHER as in the engine)
 //! BENCH_HY4=1: Hy4-Flash's expert shape instead — IQ3_XXS gate / up and down, 1536 → 1536 → 1536 (2.7 MB).
-use bespoke_cpu::gguf::{forward, GgExp, Job, T_IQ3_XXS, T_IQ4_NL};
+use bespoke_cpu::gguf::{forward, GgExp, Job, T_IQ3_XXS, T_IQ4_NL, T_IQ4_XS};
 use bespoke_cpu::SpinPool;
 
 fn main() {
@@ -18,9 +18,12 @@ fn main() {
     assert!(bespoke_cpu::has_vnni(), "needs AVX-VNNI");
     let hy4 = std::env::var("BENCH_HY4").as_deref() == Ok("1");
     let (h, inter) = if hy4 { (1536usize, 1536usize) } else { (2560usize, 640usize) };
-    let ty_dn = if hy4 { T_IQ3_XXS } else { T_IQ4_NL };
-    let gu_rb = h / 256 * 98;
-    let dn_rb = if hy4 { inter / 256 * 98 } else { inter / 32 * 18 };
+    // BENCH_TY=iq4_xs (with BENCH_HY4): IQ4_XS gate / up and down (136-byte super-blocks)
+    let iq4 = std::env::var("BENCH_TY").as_deref() == Ok("iq4_xs");
+    let (ty_gu, sbb) = if iq4 { (T_IQ4_XS, 136usize) } else { (T_IQ3_XXS, 98usize) };
+    let ty_dn = if hy4 { ty_gu } else { T_IQ4_NL };
+    let gu_rb = h / 256 * sbb;
+    let dn_rb = if hy4 { inter / 256 * sbb } else { inter / 32 * 18 };
     let gate_bytes = inter * gu_rb;
     let ebytes = 2 * gate_bytes + h * dn_rb;
     // random codes; every block's f16 scale set to 0.01 (0x211f) so the sums stay finite
@@ -48,14 +51,14 @@ fn main() {
         let base = e * ebytes;
         for r in 0..2 * inter {
             for sb in 0..h / 256 {
-                let o = base + r * gu_rb + sb * 98;
+                let o = base + r * gu_rb + sb * sbb;
                 buf[o] = 0x1f; buf[o + 1] = 0x21;
             }
         }
         for r in 0..h {
             if hy4 {
                 for sb in 0..inter / 256 {
-                    let o = base + 2 * gate_bytes + r * dn_rb + sb * 98;
+                    let o = base + 2 * gate_bytes + r * dn_rb + sb * sbb;
                     buf[o] = 0x1f; buf[o + 1] = 0x21;
                 }
                 continue;
@@ -86,7 +89,7 @@ fn main() {
         for it in 0..iters {
             for p0 in (0..n_exp).step_by(per) {
                 let jobs: Vec<Job> = (p0..(p0 + per).min(n_exp)).enumerate().map(|(k, e)| Job {
-                    e: GgExp { base: unsafe { buf.as_ptr().add(e * ebytes) }, ty_gu: T_IQ3_XXS, ty_dn, gu_rb, dn_rb, gate_bytes },
+                    e: GgExp { base: unsafe { buf.as_ptr().add(e * ebytes) }, ty_gu, ty_dn, gu_rb, dn_rb, gate_bytes },
                     rows: (0..rows).collect(),
                     qs: (0..rows).map(|r| k * rows + r).collect(),
                 }).collect();
