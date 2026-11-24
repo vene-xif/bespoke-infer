@@ -312,3 +312,12 @@ floor 0.25-0.27):
   (CPU tier off). Harness: base 36.72, budget 1 36.11, budget 2 35.50 ms. Counters: budget 2 → 24 prefetched / token,
   misses 165 → 145 (82 % used); budget 4 / top-8 → 61, misses 125 (66 % used), only −1.4 ms: the copies queue FIFO
   behind L's own fetches and then delay L+1's.
+
+## H-026 · Prefetch copies at low priority; own-layer prefetch rejected (2026-11-24)
+- Prefetch copies chunked (512 KB) on their own stream, one in flight, issued only while the fetch stream is idle; the
+  DMA thread back on its own CPU (1; the main thread kept off it) since the CPU tier's thread cannot pump while it
+  computes; one landed flag per layer. Output bit-identical (CPU tier off: base / next / self md5 equal).
+- Harness: base 36.41; next-layer budget 2 **34.68** (was 35.50 FIFO); own-layer from the attention input
+  (`HY4_PF_MODE=self`, top-2 precision 87 % offline) budget 2 36.71, budget 4 39.08 — the layer's plan follows ~0.2 ms
+  later, its fetches pre-empt the prefetch, and the layer then waits for it. Next-layer budget 2 / 3 / 4: 34.87 /
+  35.02 / 35.04 (plateau). Served: `HY4_PF_NEXT=2`.

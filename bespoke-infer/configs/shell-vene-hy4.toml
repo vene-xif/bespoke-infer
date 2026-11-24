@@ -24,6 +24,8 @@ load_timeout_s = 1800
 # (6 starves the main thread). Prefill (H-021): 16k-token chunks. KV-tail lending, the Q8_0 head and tensor-core indexer
 # scores are defaults.
 HY4_DMA = "1"
+# next-layer expert prefetch, 2 per layer (H-025/H-026: 36.4 -> 34.8 ms per token; 3-4 plateau, own-layer mode loses)
+HY4_PF_NEXT = "2"
 HY4_PCIE_FRAC = "0.6"
 HY4_CPU_CAP = "32"
 HY4_CPU_THREADS = "5"
