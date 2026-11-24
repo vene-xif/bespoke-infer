@@ -23,7 +23,7 @@ const uint KS_OFF = GRID_N;
 shared uint WT[TLDS != 0u ? GRID_N + 128u : 1u];
 shared vec4 XS[XLDS == 1u ? G * 8u : 1u];
 shared vec2 XP[XLDS == 2u ? G * 17u : 1u];
-const bool KQ = FMT == 3u || FMT == 4u || FMT == 5u;   // Q4_K / Q5_K / Q6_K: offsets applied through sums of x per 16
+const bool KQ = false;   // (K-quants compute their offset terms from their own x reads)
 shared float XH[KQ ? 2u * G : 1u];
 shared uvec4 SM[SGN == 2u ? 512u : 1u];   // sign byte b -> 8 words with bit 31 = bit j of b (two uvec4)
 layout(buffer_reference, scalar, buffer_reference_align = 2) buffer U16b { uint16_t v[]; };
@@ -59,6 +59,21 @@ uint u8a(uint64_t a) { return uint(U8(a).v[0]); }
 uint u16a(uint64_t a) { return uint(U16b(a).v[0]); }
 uint u32h(uint64_t a) { return u16a(a) | (u16a(a + 2u) << 16); }
 float h16(uint64_t a) { return unpackHalf2x16(u16a(a)).x; }
+// K-quant 6-bit (scale, min) of group `is` from the 12 scale bytes in three dwords
+uvec2 kscale(uint S0, uint S1, uint S2, uint is) {
+    uint q[3] = uint[](S0, S1, S2);
+    #define KB(i) ((q[(i) >> 2] >> (8u * ((i) & 3u))) & 255u)
+    if (is < 4u) return uvec2(KB(is) & 63u, KB(is + 4u) & 63u);
+    return uvec2((KB(is + 4u) & 15u) | ((KB(is - 4u) >> 6) << 4), (KB(is + 4u) >> 4) | ((KB(is) >> 6) << 4));
+    #undef KB
+}
+// 8 bytes at a 2-byte aligned address: three aligned dwords (one 12-byte load) and a funnel shift
+uvec2 ld8(uint64_t a) {
+    uint mis = uint(a & 3ul);
+    U32 w = U32(a - mis);
+    uint w0 = w.v[0], w1 = w.v[1], w2 = w.v[2];
+    return mis == 0u ? uvec2(w0, w1) : uvec2((w0 >> 16) | (w1 << 16), (w1 >> 16) | (w2 << 16));
+}
 
 // dot of 8 grid bytes (lo, hi words) with signs (bit j flips x[j]) against 8 activations
 float gd(uint lo, uint hi, uint s, vec4 a, vec4 b) {
@@ -138,59 +153,56 @@ float group_dot(uint64_t row, uint g) {
         float sl = 0.0;
         for (uint i = 0u; i < 8u; ++i) sl += dot(cvs(u32h(blk + 2u + 4u * i)), xv(xo + i));
         r = h16(blk) * sl;
-    } else if (FMT == 3u) {    // Q4_K: d, dmin, scales[12], qs[128]; group c: qs[32 (c / 2)] nibble c & 1; y = d sc q - dmin m
-        uint c = g & 7u, j = c >> 1, hi = c & 1u;
-        uint64_t blk = row + uint64_t(g >> 3) * 144u;
-        uint sc, mn;
-        if (c < 4u) {
-            sc = u8a(blk + 4u + c) & 63u;
-            mn = u8a(blk + 8u + c) & 63u;
-        } else {
-            uint a4 = u8a(blk + 8u + c);
-            sc = (a4 & 15u) | ((u8a(blk + c) >> 6) << 4);
-            mn = (a4 >> 4) | ((u8a(blk + 4u + c) >> 6) << 4);
+    } else if (FMT == 3u || FMT == 4u) {
+        // Q4_K: d, dmin, scales[12], qs[128]; Q5_K: d, dmin, scales[12], qh[32], qs[128] (4-byte aligned superblocks).
+        // Byte-oriented: lane i of a superblock takes chunk j = i / 2 (64 weights) and positions l0 .. l0 + 15
+        // (l0 = 16 (i % 2)): qs[32 j + l] low nibble -> group 2j, high nibble -> group 2j + 1, qh[l] bits 2j / 2j + 1;
+        // each qs byte read once. y = d sc q - dmin m (6-bit scale / min pairs per 32-weight group)
+        uint j = ib >> 1, l0 = 16u * (ib & 1u);
+        uint64_t blk = row + uint64_t(g >> 3) * (FMT == 3u ? 144u : 176u);
+        U32 sw = U32(blk + 4u);
+        uint S0 = sw.v[0], S1 = sw.v[1], S2 = sw.v[2];
+        uvec2 sm0 = kscale(S0, S1, S2, 2u * j), sm1 = kscale(S0, S1, S2, 2u * j + 1u);
+        U32 qw = U32(blk + (FMT == 3u ? 16u : 48u) + 32u * j + l0);
+        U32 hw = U32(blk + 16u + l0);
+        uint xb = (g >> 3) * 64u + 16u * j + (l0 >> 2);
+        float s0 = 0.0, s1 = 0.0, x0s = 0.0, x1s = 0.0;
+        [[unroll]] for (uint t = 0u; t < 4u; ++t) {
+            uint qv = qw.v[t];
+            uint lo = qv & 0x0F0F0F0Fu, hi = (qv >> 4) & 0x0F0F0F0Fu;
+            if (FMT == 4u) {
+                uint hv = hw.v[t];
+                lo |= ((hv >> (2u * j)) & 0x01010101u) << 4;
+                hi |= ((hv >> (2u * j + 1u)) & 0x01010101u) << 4;
+            }
+            vec4 xa = xv(xb + t), xc = xv(xb + 8u + t);
+            s0 += dot(cvb(lo), xa);
+            s1 += dot(cvb(hi), xc);
+            x0s += dot(xa, vec4(1.0));
+            x1s += dot(xc, vec4(1.0));
         }
-        float sl = 0.0;
-        for (uint i = 0u; i < 8u; ++i) {
-            uint q = (u32h(blk + 16u + 32u * j + 4u * i) >> (4u * hi)) & 0x0F0F0F0Fu;
-            sl += dot(cvb(q), xv(xo + i));
-        }
-        r = h16(blk) * float(sc) * sl - h16(blk + 2u) * float(mn) * (XH[2u * g] + XH[2u * g + 1u]);
-    } else if (FMT == 4u) {    // Q5_K: d, dmin, scales[12], qh[32], qs[128]; group c of the superblock: qs[32 (c / 2)]
-                               // nibble c & 1, qh bit c; y = d sc q - dmin m
-        uint c = g & 7u, j = c >> 1, hi = c & 1u;
-        uint64_t blk = row + uint64_t(g >> 3) * 176u;
-        uint is = c;
-        uint sc, mn;
-        if (is < 4u) {
-            sc = u8a(blk + 4u + is) & 63u;
-            mn = u8a(blk + 8u + is) & 63u;
-        } else {
-            uint a4 = u8a(blk + 8u + is);   // scales q[] at blk + 4: q[j + 4], q[j - 4], q[j]
-            sc = (a4 & 15u) | ((u8a(blk + is) >> 6) << 4);
-            mn = (a4 >> 4) | ((u8a(blk + 4u + is) >> 6) << 4);
-        }
-        float sl = 0.0;
-        for (uint i = 0u; i < 8u; ++i) {
-            uint ql = u32h(blk + 48u + 32u * j + 4u * i), qh = u32h(blk + 16u + 4u * i);
-            uint q = ((ql >> (4u * hi)) & 0x0F0F0F0Fu) | (((qh >> c) & 0x01010101u) << 4);
-            sl += dot(cvb(q), xv(xo + i));
-        }
-        r = h16(blk) * float(sc) * sl - h16(blk + 2u) * float(mn) * (XH[2u * g] + XH[2u * g + 1u]);
-    } else if (FMT == 5u) {    // Q6_K: ql[128], qh[64], scales i8[16], d; group c of a half: ql[32 (c & 1)] nibble c / 2,
-                               // qh bits 2c, scales[is + 2c]; y = d sc (q - 32)
-        uint h = (g >> 2) & 1u, c = g & 3u;
+        r = h16(blk) * (float(sm0.x) * s0 + float(sm1.x) * s1) - h16(blk + 2u) * (float(sm0.y) * x0s + float(sm1.y) * x1s);
+    } else if (FMT == 5u) {    // Q6_K: ql[128], qh[64], scales i8[16], d. Byte-oriented: lane j of a superblock takes half
+                               // h = j / 4 and positions l0 .. l0 + 7 (l0 = 8 (j % 4)) of each quarter q: ql[64 h + 32 (q & 1) + l]
+                               // nibble q / 2, qh[32 h + l] bits 2q, scale [8 h + 2q + l0 / 16]; 24 bytes, each read once
+        uint h = ib >> 2, l0 = 8u * (ib & 3u);
         uint64_t blk = row + uint64_t(g >> 3) * 210u;
-        float s0 = 0.0, s1 = 0.0;
-        for (uint i = 0u; i < 8u; ++i) {
-            uint ql = u32h(blk + 64u * h + 32u * (c & 1u) + 4u * i), qh = u32h(blk + 128u + 32u * h + 4u * i);
-            uint q = ((ql >> (4u * (c >> 1))) & 0x0F0F0F0Fu) | (((qh >> (2u * c)) & 0x03030303u) << 4);
-            float v = dot(cvb(q), xv(xo + i));
-            if (i < 4u) s0 += v; else s1 += v;
+        uint64_t a0 = blk + 64u * h + l0, a1 = a0 + 32u, ah = blk + 128u + 32u * h + l0;
+        uvec2 L0 = ld8(a0), L1 = ld8(a1), H = ld8(ah);
+        uvec2 S = ld8(blk + 192u + 8u * h);   // scales 8h .. 8h + 7; quarter q uses byte l0 / 16 + 2q
+        uint xb = (g >> 3) * 64u + 32u * h + (l0 >> 2);
+        float acc6 = 0.0;
+        [[unroll]] for (uint q = 0u; q < 4u; ++q) {
+            uvec2 L = (q & 1u) != 0u ? L1 : L0;
+            uint sh = 4u * (q >> 1);
+            uint qa = ((L.x >> sh) & 0x0F0F0F0Fu) | (((H.x >> (2u * q)) & 0x03030303u) << 4);
+            uint qb = ((L.y >> sh) & 0x0F0F0F0Fu) | (((H.y >> (2u * q)) & 0x03030303u) << 4);
+            vec4 x0 = xv(xb + 8u * q), x1 = xv(xb + 8u * q + 1u);
+            float sq = dot(cvb(qa), x0) + dot(cvb(qb), x1) - 32.0 * dot(x0 + x1, vec4(1.0));
+            uint k = (l0 >> 4) + 2u * q;
+            acc6 += float(int((k < 4u ? S.x : S.y) << (24u - 8u * (k & 3u))) >> 24) * sq;
         }
-        uint64_t sca = blk + 192u + 8u * h + 2u * c;
-        float sc0 = float(int(u8a(sca) << 24) >> 24), sc1 = float(int(u8a(sca + 1u) << 24) >> 24);
-        r = h16(blk + 208u) * (sc0 * (s0 - 32.0 * XH[2u * g]) + sc1 * (s1 - 32.0 * XH[2u * g + 1u]));
+        r = h16(blk + 208u) * acc6;
     } else if (FMT == 10u) {   // IQ4_NL: d, qs[16]: weight i low nibble of qs[i], weight 16 + i high nibble
         uint64_t blk = row + uint64_t(g) * 18u;
         float d = h16(blk);

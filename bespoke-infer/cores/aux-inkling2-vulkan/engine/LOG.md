@@ -420,3 +420,23 @@
   prefill (pipelined, card B 75 W) 18.7 -> 17.3 s; bit-identical to the unskipped output; G3 chunk 16 exact.
 - **Verdict:** ADOPTED
 - **Commit:** this commit
+
+## L-023 · Byte-oriented K-quant mat-vecs (mmv6 Q4_K / Q5_K / Q6_K)
+
+- **Date:** 2026-11-24
+- **Problem:** mmv6 gave each of a row's 8 lanes one 32-weight group; in the K-quant layouts a group's bits are
+  interleaved with other groups' (Q6_K: half of each ql byte, 2 of 8 qh bits; Q5_K: half of each qs byte, 1 of 8 qh
+  bits), so every lane re-read 32 bytes of ql / qh through 2-byte loads: load-instruction bound (Q6_K q 88 GB/s,
+  Q5_K head ~98 GB/s; Q8_0 tensors ~185).
+- **Change:** lanes own byte ranges instead of groups. Q6_K: lane j = (half j / 4, positions 8 (j % 4) .. + 7 of each
+  quarter): ql 2 x 8 bytes + qh 8 bytes, each read once, through 12-byte aligned loads + funnel shift (superblocks are
+  2-byte aligned), scales from one load. Q4_K / Q5_K: lane i = (64-weight chunk i / 2, 16 positions): 16 qs bytes,
+  both nibbles used (two groups), Q5_K's 16 qh bytes, 6-bit scale / min pairs from the 12 scale bytes in 3 dwords.
+  Offset / min terms from the lane's own x reads (no XH pass).
+- **Result:** Q6_K q 65.9 -> 46.6 us (124 GB/s); Q5_K head ~3.2 -> 2.0 ms (161 GB/s); decode 1 seq 41.0 -> 38.6 ms
+  (32k 48.9 -> 46.3). Self-tests pass; G3 chunk 4 / 16 exact; G4 bit-identical; KL chunk 1 0.0040 (was 0.0035,
+  summation order), pipelined 0.0033 (unchanged). CANDIDATES_VERSION 12.
+- **Open:** decode-check (2 seqs, one batch) still shows a rare small divergence on sequence 0 (0.007-0.028, ~1 rep
+  in 3; also with mmv3 excluded, the batched tune choices unchanged): residual, cause unknown.
+- **Verdict:** ADOPTED
+- **Commit:** this commit

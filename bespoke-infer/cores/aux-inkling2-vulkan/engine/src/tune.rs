@@ -72,7 +72,7 @@ fn mk_push(t: &Tensor, x: &crate::gpu::Slice, y: &crate::gpu::Slice, tick: &crat
 }
 
 /// Bump when the candidate set changes, so cached choices are re-tuned.
-const CANDIDATES_VERSION: u32 = 11;
+const CANDIDATES_VERSION: u32 = 12;
 
 pub fn key(t: &Tensor, moe: bool, nb: u32) -> String {
     format!("v{CANDIDATES_VERSION}-f{}-k{}-m{}-rb{}-{}-nb{}", t.fmt, t.k(), t.rows(), t.row_bytes, if moe { "moe" } else { "dense" }, nb)
