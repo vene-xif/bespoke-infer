@@ -355,6 +355,9 @@ Expected from §1.5: decode 55-75 tok/s plain (depending on the P0.4 curve), pre
    the correction allows it.
 5. Calibrate (Flash Next `draft-policy-calibration.md` method: in-run A/B, matched text, A/A noise floor).
 
+**Expert prefetching (2026-11-24):** next-layer prefetch served (`HY4_PF_NEXT=2`, 36.4 → 34.8 ms); full study,
+mechanism and results in `docs/research/hy4-expert-prefetching.md`.
+
 **P4 to-do (2026-11-24, owner: the draft head is the priority):**
 - Draft head: a draft-only head over the most frequent ~16-32k tokens, low-bit (IQ4_NL / Q4), instead of the full
   120,832-token head per draft: ~0.74 GB (F16) / 0.39 GB (Q8_0) → ~0.05 GB read per draft.

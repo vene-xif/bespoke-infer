@@ -172,6 +172,8 @@ Long context:
 - **R1 IndexCache on QSA:** top-k selections correlate across adjacent layers (arXiv 2603.12201); a training-free search
   for which of the 12 indexers can reuse a neighbour's selection.
 - **R2 Expert prefetch with a routing-path predictor** (ExpertFlow, arXiv 2410.17954); `docs/kb/expert-prefetching.md`.
+  Hy4 (2026-11-24): next-layer prefetch with the frozen router is served (−4.5 %); learned predictors need far more
+  routing data than 12k tokens — `docs/research/hy4-expert-prefetching.md`.
 - **R3 AdaSD adaptive draft stopping** (entropy of rejected tokens as the threshold; lossless, no training).
 - **R4 MTP router → main routing; draft-time expert prefetch** (owner 2026-11-18).
   - Idea: the MTP draft layer has its own MoE router. If its picks predict the main model's picks for the same token,
