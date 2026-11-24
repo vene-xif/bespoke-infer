@@ -1959,3 +1959,93 @@ extern "C" __global__ void __launch_bounds__(256) hy_sgemm(const float* __restri
             if (r < M && c < N) C[(size_t) r * ldc + c] = alpha * acc[i][j];
         }
 }
+
+// ------------------------------------------------------------------------------------------------ DFly2 drafter (P4)
+extern "C" __global__ void hy_copy_u32(const unsigned* __restrict__ src, unsigned* __restrict__ dst, long n)
+{
+    for (long i = blockIdx.x * (long) blockDim.x + threadIdx.x; i < n; i += (long) gridDim.x * blockDim.x) dst[i] = src[i];
+}
+// y[i] += w[i % E] x[i] (the fusion's gated add)
+extern "C" __global__ void hy_mul_add(float* __restrict__ y, const float* __restrict__ x, const float* __restrict__ w, int E, long n)
+{
+    const long i = blockIdx.x * (long) blockDim.x + threadIdx.x;
+    if (i < n) y[i] = fmaf(w[i % E], x[i], y[i]);
+}
+// The draft block's keys for row r (block r): the target layer's indexer picks for the source row (snap row srow, its
+// snk[srow] positions, all before anchor), then the causal query block anchor .. anchor + r.
+extern "C" __global__ void hy_dfly_keys(const int* __restrict__ snap, int ld_snap, const int* __restrict__ snk, int srow, int anchor,
+                                        int* __restrict__ keys, int ldk, int* __restrict__ nk)
+{
+    const int r = blockIdx.x;
+    const int n0 = snk[srow];
+    const int* s = snap + (size_t) srow * ld_snap;
+    int* k = keys + (size_t) r * ldk;
+    for (int i = threadIdx.x; i < n0; i += blockDim.x) k[i] = s[i];
+    for (int i = threadIdx.x; i <= r; i += blockDim.x) k[n0 + i] = anchor + i;
+    if (threadIdx.x == 0) nk[r] = n0 + r + 1;
+}
+__device__ __forceinline__ void hy_bitonic_desc(float* sv, int* si, int N)
+{
+    for (int size = 2; size <= N; size <<= 1)
+        for (int stride = size >> 1; stride > 0; stride >>= 1)
+        {
+            for (int k = threadIdx.x; k < N / 2; k += blockDim.x)
+            {
+                int lo = 2 * k - (k & (stride - 1)), hi = lo + stride;
+                bool desc = ((lo & size) == 0);
+                float a = sv[lo], b = sv[hi];
+                int ia = si[lo], ib = si[hi];
+                bool a_first = a > b || (a == b && ia < ib);
+                if (a_first != desc) { sv[lo] = b; sv[hi] = a; si[lo] = ib; si[hi] = ia; }
+            }
+            __syncthreads();
+        }
+}
+// Top-32 of each row (the Flash Next core's topk32_part_rows / topk32_merge_rows): grid (G, rows) x 256, then rows x 1024;
+// out[r][0..32) ids, [32..64) value bits, descending, ties by lower id.
+extern "C" __global__ void hy_top32_part(const float* __restrict__ logits, int n, float* __restrict__ cv, int* __restrict__ ci)
+{
+    __shared__ float sv[1024];
+    __shared__ int si[1024];
+    const size_t r = blockIdx.y;
+    logits += r * (size_t) n;
+    cv += r * gridDim.x * 32;
+    ci += r * gridDim.x * 32;
+    int G = gridDim.x, b = blockIdx.x, t = threadIdx.x;
+    int c0 = (int) ((long long) n * b / G), c1 = (int) ((long long) n * (b + 1) / G);
+    const int kq = 1024 / blockDim.x;
+    float v[8];
+    int id[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) { v[j] = -HY_INF; id[j] = 0x7fffffff; }
+    for (int i = c0 + t; i < c1; i += blockDim.x)
+    {
+        float x = logits[i];
+        if (x > v[kq - 1])
+        {
+            int j = kq - 1;
+            while (j > 0 && x > v[j - 1]) { v[j] = v[j - 1]; id[j] = id[j - 1]; --j; }
+            v[j] = x; id[j] = i;
+        }
+    }
+    for (int j = 0; j < kq; ++j) { sv[t * kq + j] = v[j]; si[t * kq + j] = id[j]; }
+    __syncthreads();
+    hy_bitonic_desc(sv, si, 1024);
+    if (t < 32) { cv[b * 32 + t] = sv[t]; ci[b * 32 + t] = si[t]; }
+}
+extern "C" __global__ void hy_top32_merge(const float* __restrict__ cv, const int* __restrict__ ci, int m, int* __restrict__ out)
+{
+    __shared__ float sv[2048];
+    __shared__ int si[2048];
+    const size_t r = blockIdx.x;
+    cv += r * m;
+    ci += r * m;
+    for (int k = threadIdx.x; k < 2048; k += blockDim.x)
+    {
+        sv[k] = k < m ? cv[k] : -HY_INF;
+        si[k] = k < m ? ci[k] : 0x7fffffff;
+    }
+    __syncthreads();
+    hy_bitonic_desc(sv, si, 2048);
+    if (threadIdx.x < 32) { out[r * 64 + threadIdx.x] = si[threadIdx.x]; out[r * 64 + 32 + threadIdx.x] = __float_as_int(sv[threadIdx.x]); }
+}

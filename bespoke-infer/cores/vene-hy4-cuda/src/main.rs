@@ -36,11 +36,18 @@ struct ModelArgs {
     /// count routings and add them to this profile file at the end
     #[arg(long)]
     profile_out: Option<PathBuf>,
+    /// the DFly2 drafter GGUF (tools/hy4/dfly_gguf.py): speculative decoding in `serve`
+    #[arg(long)]
+    dfly: Option<PathBuf>,
 }
 
 impl ModelArgs {
     fn load(&self) -> Result<Model> {
-        Model::load(&Options { gguf: self.gguf.clone(), max_ctx: self.max_ctx, profile: self.profile.clone(), reserve: self.reserve_mb << 20, max_res: self.max_res, count_routes: self.profile_out.is_some() })
+        let mut m = Model::load(&Options { gguf: self.gguf.clone(), max_ctx: self.max_ctx, profile: self.profile.clone(), reserve: self.reserve_mb << 20, max_res: self.max_res, count_routes: self.profile_out.is_some() })?;
+        if let Some(p) = &self.dfly {
+            m.load_dfly(p)?;
+        }
+        Ok(m)
     }
 }
 
@@ -384,6 +391,8 @@ fn bench(m: &ModelArgs, prompt: &str, prompt_file: Option<&PathBuf>, prompt_ids:
 
 struct Hy4Backend {
     m: Model,
+    /// the position the last verify started at
+    vp0: usize,
 }
 
 impl bespoke_serve::Backend for Hy4Backend {
@@ -404,6 +413,39 @@ impl bespoke_serve::Backend for Hy4Backend {
             anyhow::bail!("empty prefill");
         }
         self.m.forward(tokens, p, 1)
+    }
+    fn spec_k(&self) -> usize {
+        if self.m.dfly.is_some() {
+            std::env::var("HY4_SPEC_K").ok().and_then(|v| v.parse().ok()).unwrap_or(bespoke_hy4_cuda::dfly::NQ - 1).min(bespoke_hy4_cuda::dfly::NQ - 1)
+        } else {
+            0
+        }
+    }
+    fn draft_topk(&mut self, prev: u32, offset: usize) -> Result<Option<Vec<(u32, f32)>>> {
+        if self.m.dfly.is_none() {
+            return Ok(None);
+        }
+        if offset == 0 {
+            if !self.m.dfly_ready() {
+                return Ok(None);
+            }
+            self.m.dfly_block(prev)?;
+        }
+        Ok(Some(self.m.dfly_row(offset + 1, prev)?))
+    }
+    fn verify(&mut self, toks: &[u32]) -> Result<Vec<Vec<f32>>> {
+        let p = self.m.tokens.len();
+        self.vp0 = p;
+        let nv = self.m.g.n_vocab;
+        let l = self.m.forward(toks, p, toks.len())?;
+        Ok(l.chunks_exact(nv).map(|c| c.to_vec()).collect())
+    }
+    fn accept(&mut self, keep: usize) -> Result<()> {
+        let n = self.vp0 + keep;
+        if n < self.m.tokens.len() {
+            anyhow::ensure!(self.m.rollback(n), "rollback to {n} failed");
+        }
+        Ok(())
     }
     fn restore(&mut self, prompt: &[u32], max_pos: usize) -> Result<usize> {
         let have = &self.m.tokens;
@@ -427,14 +469,14 @@ fn serve(m: &ModelArgs, addr: &str, name: &str, max_tokens: usize, thinking: boo
         ctx: m.max_ctx,
         max_tokens,
         default_thinking: thinking,
-        features: serde_json::json!({"tools": true, "thinking": true, "streaming": true, "logprobs": true, "speculation": false,
+        features: serde_json::json!({"tools": true, "thinking": true, "streaming": true, "logprobs": true, "speculation": m.dfly.is_some(),
                                      "tokenize": true, "raw_completion": true, "vision": false}),
         extra: serde_json::json!({"core": "vene-hy4-cuda", "machine": "vene", "quant": "Hy4-Flash-Maya-M"}),
     };
     let m = m.clone();
     bespoke_serve::contract::run(addr, info, move |jrx, _progress, ready| {
         let model = m.load()?;
-        let mut backend = Hy4Backend { m: model };
+        let mut backend = Hy4Backend { m: model, vp0: 0 };
         ready();
         bespoke_serve::server::worker_loop(&mut backend, jrx);
         Ok(())

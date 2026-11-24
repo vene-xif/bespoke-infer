@@ -253,6 +253,8 @@ pub struct Model {
     pub(crate) pf: Option<crate::prompt::PfBuf>,
     /// prompts of at least this many tokens take the prompt path (HY4_PF_MIN)
     pub(crate) pf_min: usize,
+    /// the DFly2 drafter (load_dfly)
+    pub dfly: Option<crate::dfly::Dfly>,
 }
 
 impl Layer {
@@ -549,6 +551,7 @@ impl Model {
             lent: false,
             pf: None,
             pf_min: std::env::var("HY4_PF_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(64),
+            dfly: None,
         };
         if let Ok(p) = std::env::var("HY4_TRACE") {
             m.trace = Some((m.dev.alloc_zeroed(m.g.n_layer * W * m.g.n_used * 4)?, std::fs::OpenOptions::new().create(true).append(true).open(p)?));
@@ -819,6 +822,13 @@ impl Model {
         Ok(())
     }
 
+    /// Load the DFly2 drafter (tools/hy4/dfly_gguf.py). Before the first window (graphs capture its copies).
+    pub fn load_dfly(&mut self, path: &std::path::Path) -> Result<()> {
+        ensure!(self.graphs.is_empty(), "load the drafter before the first window");
+        self.dfly = Some(crate::dfly::Dfly::load(self, path)?);
+        Ok(())
+    }
+
     /// Roll the sequence back to its first `n` tokens when the ring caches (SWA latent rows, indexer rows) still hold
     /// the window before position n; false: they do not (the caller resets).
     pub fn rollback(&mut self, n: usize) -> bool {
@@ -923,7 +933,7 @@ impl Model {
     }
     /// per-head GEMV of a 3D Q8_0 weight [h][n][k]: x row (h, t) at t ldt + h ldh; y[t ldyt + h ldyh + n]
     #[allow(clippy::too_many_arguments)]
-    fn mm_heads(&self, m: &Mat, h: usize, n: usize, x: u64, ldt: usize, ldh: usize, t: usize, y: u64, ldyt: usize, ldyh: usize) -> Result<()> {
+    pub(crate) fn mm_heads(&self, m: &Mat, h: usize, n: usize, x: u64, ldt: usize, ldh: usize, t: usize, y: u64, ldyt: usize, ldyh: usize) -> Result<()> {
         ensure!(m.ty == GgmlType::Q8_0, "per-head weights in {:?}", m.ty);
         let k = m.k;
         let blocks = (t * h * k / 32) as u32;
@@ -975,6 +985,9 @@ impl Model {
         let mut out = Vec::with_capacity(want * self.g.n_vocab);
         let n = ids.len();
         if self.pf.is_some() && n >= self.pf_min && want <= 1 {
+            if let Some(df) = self.dfly.as_mut() {
+                df.src = None;
+            }
             return self.prompt(ids, p0, want);
         }
         let mut i = 0;
@@ -1077,6 +1090,9 @@ impl Model {
         } else {
             self.body(t, want)?;
         }
+        if let Some(df) = self.dfly.as_mut() {
+            df.src = if want > 0 { Some((p0, t)) } else { None };
+        }
         self.dev.sync()?;
         if let Some((tr, f)) = &mut self.trace {
             use std::io::Write;
@@ -1160,6 +1176,7 @@ impl Model {
                 &[A::P(s.x), A::I(hc as i32), A::I(e as i32), A::I(1), A::P(s.part), A::P(self.out_hc[2]), A::P(self.out_hc[1]), A::F(g.eps), A::F(g.hc_eps), A::F(1.0), A::P(s.hcur), A::P(0), A::P(0), A::F(0.0)],
             )?;
             self.rmsnorm(s.hcur, e, t, e, self.out_norm, g.eps, s.hcur, e)?;
+            self.dfly_keep_hidden(t)?;
             let r0 = t - want;
             let out = self.out;
             self.mm(&out, s.hcur + (r0 * e * 4) as u64, e, want, s.logits + (r0 * g.n_vocab * 4) as u64, g.n_vocab, 1.0)?;
@@ -1259,6 +1276,7 @@ impl Model {
                 0,
                 &[A::P(s.score), A::L(self.npool_ld as i64), A::P(s.pos), A::I(kp as i32), A::I(top as i32), A::P(s.keys), A::I(maxk as i32), A::P(s.knk)],
             )?;
+            self.dfly_keep_keys(il, t)?;
             let nchunk = maxk.div_ceil(kc);
             d.launch(
                 "hy_attn",
