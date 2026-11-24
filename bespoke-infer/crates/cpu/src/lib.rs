@@ -366,22 +366,28 @@ unsafe impl Sync for SpinPoolState {}
 /// Workers busy-wait (no sleeps: C-state wake-ups cost more than an expert).
 /// Lock-free acquire/release dispatch: caller writes `job` before `epoch.store(Release)`, each worker signals its own
 /// cache-line-padded `worker_done[i]` (zero mutex thundering herd, zero cross-core cache-line bouncing on `done`).
-/// Doze mode (opt-in, the Hy4 core; Flash Next keeps pure spinning): `keep_awake` (every engine window) bumps a wake
-/// generation; an idle participant that has spun through ~2^22 polls (~0.1 s) without a new generation parks until the
-/// next one. No clock reads in the spin (H-023: a clock read per poll slowed the workers' reaction to new jobs), no lost
-/// wake-ups (a parker announces itself, then re-checks the generation; keep_awake bumps it before reading the count).
-/// `idle_wait` replaces `spin_loop` in idle polling loops.
+/// Doze mode (opt-in, the Hy4 core; Flash Next keeps pure spinning): `keep_awake` (every engine window) sets AWAKE and
+/// stamps the time; idle participants spin while AWAKE (one atomic load per poll); an idle participant clears it once the
+/// last stamp is over 50 ms old (a clock read every 4,096 polls), and then participants park until the next
+/// `keep_awake`. No lost wake-ups: a parker announces itself, then re-checks AWAKE; keep_awake sets AWAKE before
+/// reading the count. `idle_wait` replaces `spin_loop` in idle polling loops (H-023).
 static DOZE: AtomicBool = AtomicBool::new(false);
-static WAKE_GEN: AtomicU64 = AtomicU64::new(0);
+static AWAKE: AtomicBool = AtomicBool::new(true);
+static LAST_AWAKE_NS: AtomicU64 = AtomicU64::new(0);
 static PARKED: std::sync::Mutex<Vec<std::thread::Thread>> = std::sync::Mutex::new(Vec::new());
 static PARKING: AtomicU64 = AtomicU64::new(0);
-const DOZE_SPINS: u32 = 1 << 22;
+fn doze_now() -> u64 {
+    static B: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    B.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
+}
 pub fn doze_enable() {
+    LAST_AWAKE_NS.store(doze_now(), Ordering::Relaxed);
     DOZE.store(true, Ordering::Relaxed);
 }
 /// The engine is about to post work: keep spinning participants awake, wake parked ones. (`_ms` kept for callers.)
 pub fn keep_awake(_ms: u64) {
-    WAKE_GEN.fetch_add(1, Ordering::SeqCst);
+    LAST_AWAKE_NS.store(doze_now(), Ordering::Relaxed);
+    AWAKE.store(true, Ordering::SeqCst);
     if DOZE.load(Ordering::Relaxed) && PARKING.load(Ordering::SeqCst) > 0 {
         for t in PARKED.lock().unwrap().iter() {
             t.unpark();
@@ -390,29 +396,27 @@ pub fn keep_awake(_ms: u64) {
 }
 #[inline]
 pub fn idle_wait() {
-    thread_local!(static ST: std::cell::Cell<(u64, u32, bool)> = const { std::cell::Cell::new((0, 0, false)) });
     if !DOZE.load(Ordering::Relaxed) {
         std::hint::spin_loop();
         return;
     }
-    let g = WAKE_GEN.load(Ordering::Relaxed);
-    let (last, spins, reg) = ST.with(|c| c.get());
-    if g != last {
-        ST.with(|c| c.set((g, 0, reg)));
+    thread_local!(static ST: std::cell::Cell<(u32, bool)> = const { std::cell::Cell::new((0, false)) });
+    if AWAKE.load(Ordering::Relaxed) {
+        let (n, reg) = ST.with(|c| c.get());
+        ST.with(|c| c.set((n.wrapping_add(1), reg)));
+        if n % 4096 == 4095 && doze_now().saturating_sub(LAST_AWAKE_NS.load(Ordering::Relaxed)) > 50_000_000 {
+            AWAKE.store(false, Ordering::SeqCst);
+        }
         std::hint::spin_loop();
         return;
     }
-    if spins < DOZE_SPINS {
-        ST.with(|c| c.set((g, spins + 1, reg)));
-        std::hint::spin_loop();
-        return;
-    }
+    let (n, reg) = ST.with(|c| c.get());
     if !reg {
         PARKED.lock().unwrap().push(std::thread::current());
-        ST.with(|c| c.set((g, spins, true)));
+        ST.with(|c| c.set((n, true)));
     }
     PARKING.fetch_add(1, Ordering::SeqCst);
-    if WAKE_GEN.load(Ordering::SeqCst) == g {
+    if !AWAKE.load(Ordering::SeqCst) {
         // the timeout keeps stop flags live
         std::thread::park_timeout(std::time::Duration::from_millis(100));
     }
