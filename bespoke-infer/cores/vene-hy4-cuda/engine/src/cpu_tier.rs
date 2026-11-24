@@ -92,7 +92,8 @@ impl CpuTier {
                         }
                         // and the next layer's prefetch post (H-025), right behind: its copies queue before the experts run
                         let rows = unsafe { std::ptr::read_volatile(pw.add(2)) };
-                        if d.pf_on() && rows == 1 && layers.get(il + 1).is_some_and(|m| m.is_some()) {
+                        let nl = (seq % 64) as usize + 1;
+                        if d.pf_on() && rows == 1 && layers.get(nl).is_some_and(|m: &Option<LayerMeta>| m.is_some()) {
                             while d.pf_last as u32 != seq + 1 && t.elapsed() < std::time::Duration::from_micros(330) {
                                 if !d.poll() {
                                     std::hint::spin_loop();
