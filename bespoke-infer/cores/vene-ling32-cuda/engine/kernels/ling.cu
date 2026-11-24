@@ -552,6 +552,7 @@ template <int T, int L> __device__ void lq_moe_dn_body(const int* __restrict__ h
     { lq_moe_dn_body<T, 8>(hq, hd, uq, un, addr, down_off, row_bytes, K, N, yd); }
 LQ_KERNELS(q4_k, GT_Q4_K)
 LQ_KERNELS(q6_k, GT_Q6_K)
+LQ_KERNELS(q8_0, GT_Q8_0)
 
 // ------------------------------------------------------------------------------------------------ prompt path GEMMs
 // gguf.cu's gg_moe_gemm3 structure (tile 128 rows x 128 outputs x 32 k, 256 threads, warps 2 x 4 with 64 x 32 warp
@@ -665,6 +666,7 @@ template <int T> __device__ void lg_gemm_body(const GgWork* __restrict__ work, c
     { lg_gemm_body<T>(work, x, y, N, K, row_bytes, gidx); }
 LG_GEMM(q4_k, GT_Q4_K)
 LG_GEMM(q6_k, GT_Q6_K)
+LG_GEMM(q8_0, GT_Q8_0)
 
 // f32 [n] -> f16 [n]
 extern "C" __global__ void ling_to_f16(const float* __restrict__ x, long n, half* __restrict__ y)
@@ -935,6 +937,7 @@ extern "C" __global__ void ling_fa_fin(const float* __restrict__ O, const float*
     }
 LG_GEMM_DENSE(q4_k, GT_Q4_K)
 LG_GEMM_DENSE(q6_k, GT_Q6_K)
+LG_GEMM_DENSE(q8_0, GT_Q8_0)
 
 // Causal conv (kernel 4) + SiLU over T rows, parallel over (row, channel): out[t] = silu(sum_j w[j] x[t - 3 + j]), rows
 // before the chunk from the tail state[3][C]; x and out distinct. ling_conv_tail then stores the last 3 inputs.

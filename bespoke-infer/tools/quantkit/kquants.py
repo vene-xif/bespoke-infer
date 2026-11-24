@@ -17,6 +17,7 @@ import torch
 QK_K = 256
 Q4K_BYTES = 144
 Q6K_BYTES = 210
+Q80_BYTES = 34
 GROUP_MAX_EPS = 1e-15
 
 
@@ -89,7 +90,190 @@ def _qkx2(x: torch.Tensor, w: torch.Tensor, nmax: int = 15, rmin: float = -1.0, 
     return L, scale, -mn
 
 
-def encode_q4_K(x: torch.Tensor) -> torch.Tensor:
+def _qkx3(x: torch.Tensor, w: torch.Tensor, nmax: int = 15, rmin: float = -0.9, rdelta: float = 0.05, nstep: int = 36):
+    """make_qkx3_quants (weights given) on sub-blocks. x, w: [n, N]. Returns L [n, N] int32, scale [N], the_min [N]."""
+    n, N = x.shape
+    f32 = np.float32
+    mn = x.min(0).values
+    mx = x.max(0).values
+    sum_w = w[0].clone()
+    sum_x = sum_w * x[0]
+    for i in range(1, n):
+        sum_w = sum_w + w[i]
+        sum_x = sum_x + w[i] * x[i]
+    mn = torch.where(mn > 0, torch.zeros_like(mn), mn)
+    mn0 = mn
+    flat = mx <= mn
+    rng = torch.where(flat, torch.ones_like(mx), mx - mn)
+    iscale = _div(nmax, rng)
+    scale = _div(1.0, iscale)
+    L = torch.clamp(_rint(iscale * (x - mn)), 0, nmax)
+    best = torch.zeros_like(mn)
+    for i in range(n):
+        d = scale * L[i].float() + mn - x[i]
+        best = best + w[i] * (d * d)
+    for st in range(nstep + 1):
+        rng = torch.where(flat, torch.ones_like(mx), mx - mn)
+        isc = _div(float(f32(f32(f32(rmin) + f32(rdelta) * f32(st)) + f32(nmax))), rng)
+        v = isc * (x - mn)
+        La = torch.where(v > 0, _rint(torch.clamp(v, max=float(nmax))), torch.zeros_like(v, dtype=torch.int32))
+        Lf = La.float()
+        sl = torch.zeros_like(mn)
+        sl2 = torch.zeros_like(mn)
+        sxl = torch.zeros_like(mn)
+        for i in range(n):
+            wl = w[i] * Lf[i]
+            sl = sl + wl
+            sl2 = sl2 + wl * Lf[i]
+            sxl = sxl + wl * x[i]
+        D = sum_w * sl2 - sl * sl
+        ok = D > 0
+        Ds = torch.where(ok, D, torch.ones_like(D))
+        ts = (sum_w * sxl - sum_x * sl) / Ds
+        tm = (sl2 * sum_x - sl * sxl) / Ds
+        pos = tm > 0
+        tm = torch.where(pos, torch.zeros_like(tm), tm)
+        ts = torch.where(pos, sxl / torch.where(sl2 != 0, sl2, torch.ones_like(sl2)), ts)
+        cur = torch.zeros_like(mn)
+        for i in range(n):
+            d = ts * Lf[i] + tm - x[i]
+            cur = cur + w[i] * (d * d)
+        take = ok & (cur < best)
+        L = torch.where(take, La, L)
+        best = torch.where(take, cur, best)
+        scale = torch.where(take, ts, scale)
+        mn = torch.where(take, tm, mn)
+    L = torch.where(flat, torch.zeros_like(L), L)
+    scale = torch.where(flat, torch.zeros_like(scale), scale)
+    mn = torch.where(flat, mn0, mn)
+    return L, scale, -mn
+
+
+def _qp(x: torch.Tensor, nmax: int, qw: torch.Tensor):
+    """make_qp_quants on columns: x, qw [n, N] (n values per block, N blocks). Returns L [n, N] int32 and scale [N]."""
+    n, N = x.shape
+    f32 = np.float32
+    mx = torch.clamp(x.max(0).values, min=0.0)
+    mx = torch.where(mx > 0, mx, torch.zeros_like(mx))
+    zero = mx < GROUP_MAX_EPS
+    mxs = torch.where(zero, torch.ones_like(mx), mx)
+    iscale = _div(float(nmax), mxs)
+    L = _rint(iscale * x)
+    scale = _div(1.0, iscale)
+    best = torch.zeros_like(mx)
+    for i in range(n):
+        d = x[i] - scale * L[i].float()
+        best = best + qw[i] * d * d
+    for st in range(-4, 5):
+        if st == 0:
+            continue
+        isi = _div(float(f32(f32(0.1) * f32(st)) + f32(nmax)), mxs)
+        sci = _div(1.0, isi)
+        mse = torch.zeros_like(mx)
+        for i in range(n):
+            l = torch.clamp(_rint(isi * x[i]), max=nmax)
+            d = x[i] - sci * l.float()
+            mse = mse + qw[i] * d * d
+        take = mse < best
+        best = torch.where(take, mse, best)
+        iscale = torch.where(take, isi, iscale)
+    L = torch.clamp(_rint(iscale * x), max=nmax)
+    Lf = L.float()
+    sumlx = torch.zeros_like(mx)
+    suml2 = torch.zeros_like(mx)
+    for i in range(n):
+        sumlx = sumlx + qw[i] * x[i] * Lf[i]
+        suml2 = suml2 + qw[i] * Lf[i] * Lf[i]
+    active = torch.ones_like(zero)
+    for _ in range(5):
+        changed = torch.zeros_like(zero)
+        for i in range(n):
+            w = qw[i]
+            li = L[i].float()
+            slx = sumlx - w * x[i] * li
+            sl2 = suml2 - w * li * li
+            cand = active & (slx > 0) & (sl2 > 0)
+            nl = torch.clamp(_rint(x[i] * sl2 / torch.where(cand, slx, torch.ones_like(slx))), max=nmax)
+            diff = cand & (nl != L[i])
+            nlf = nl.float()
+            slx2 = slx + w * x[i] * nlf
+            sl22 = sl2 + w * nlf * nlf
+            acc = diff & (slx2 * slx2 * suml2 > sumlx * sumlx * sl22)
+            L[i] = torch.where(acc, nl, L[i])
+            sumlx = torch.where(acc, slx2, sumlx)
+            suml2 = torch.where(acc, sl22, suml2)
+            changed = changed | acc
+        active = active & changed
+    out = torch.where(suml2 > 0, sumlx / torch.where(suml2 > 0, suml2, torch.ones_like(suml2)), torch.zeros_like(suml2))
+    L = torch.where(zero, torch.zeros_like(L), L)
+    out = torch.where(zero, torch.zeros_like(out), out)
+    return L, out
+
+
+def encode_q4_K(x: torch.Tensor, qw: torch.Tensor | None = None) -> torch.Tensor:
+    """x [rows, cols] F32 on the GPU -> Q4_K bytes. qw [cols]: importance weights (llama.cpp quantize_row_q4_K_impl);
+    None: the reference quantizer (quantize_row_q4_K_ref)."""
+    if qw is not None:
+        return _encode_q4_K_w(x, qw)
+    return _encode_q4_K_ref(x)
+
+
+def _encode_q4_K_w(x: torch.Tensor, qw: torch.Tensor) -> torch.Tensor:
+    rows, cols = x.shape
+    nb = rows * cols // QK_K
+    xb = x.reshape(nb, 8, 32).float()
+    xs = xb.reshape(nb * 8, 32).t().contiguous()                        # [32, nb*8]
+    x256 = xb.reshape(nb, QK_K).t().contiguous()                        # [256, nb]
+    sum_x2 = torch.zeros(nb, device=x.device)
+    for i in range(QK_K):
+        sum_x2 = sum_x2 + x256[i] * x256[i]
+    sigma2 = 2 * sum_x2 / QK_K                                          # (2 sum) / 256: exact scaling
+    # qw: [cols] (one importance row for every row) or [rows, cols] (e.g. stacked experts, each its own)
+    q = (qw.float().reshape(1, cols // 32, 32).expand(rows, -1, -1) if qw.dim() == 1 else qw.float().reshape(rows, cols // 32, 32))
+    q = q.reshape(nb * 8, 32).t().contiguous()
+    sig = sigma2.repeat_interleave(8)[None, :]
+    w = q * torch.sqrt(sig + xs * xs)
+    sw = torch.zeros(nb * 8, device=x.device)
+    for i in range(32):
+        sw = sw + w[i]
+    L, sc, mins = _qkx3(xs, w)
+    swb = sw.view(nb, 8).t().contiguous()
+    Ls, d_block = _qp(sc.view(nb, 8).t().contiguous(), 63, swb)
+    Lm, m_block = _qp(mins.view(nb, 8).t().contiguous(), 63, swb)
+    ls = (Ls.t() & 0xFF).contiguous()                                   # stored into uint8 in C
+    lm = (Lm.t() & 0xFF).contiguous()
+    d16 = d_block.half()
+    m16 = m_block.half()
+    d = d16.float()[:, None] * (ls & 63).float()
+    dm = m16.float()[:, None] * (lm & 63).float()
+    return _pack_q4_K(xb, L, ls, lm, d16, m16, d, dm, nb, rows, cols, x.device)
+
+
+def _pack_q4_K(xb, L, ls, lm, d16, m16, d, dm, nb, rows, cols, dev):
+    """Final L recompute from the stored scales (as quantize_row_q4_K_*) and the 144-byte block packing."""
+    Lb = L.t().reshape(nb, 8, 32)
+    # (the C code unpacks the stored 6-bit scale / min back with get_scale_min_k4: values & 63, (hi bits) | ...)
+    nz = d != 0
+    dd = torch.where(nz, d, torch.ones_like(d))
+    Ln = torch.clamp(_rint((xb + dm[..., None]) / dd[..., None]), 0, 15)
+    Lb = torch.where(nz[..., None], Ln, Lb).to(torch.uint8)
+    out = torch.zeros(nb, Q4K_BYTES, dtype=torch.uint8, device=dev)
+    out[:, 0:2] = d16.view(torch.uint8).view(nb, 2)
+    out[:, 2:4] = m16.view(torch.uint8).view(nb, 2)
+    s = torch.zeros(nb, 12, dtype=torch.int32, device=dev)
+    s[:, 0:4] = ls[:, 0:4]
+    s[:, 4:8] = lm[:, 0:4]
+    s[:, 8:12] = (ls[:, 4:8] & 0xF) | ((lm[:, 4:8] & 0xF) << 4)
+    s[:, 0:4] |= (ls[:, 4:8] >> 4) << 6
+    s[:, 4:8] |= (lm[:, 4:8] >> 4) << 6
+    out[:, 4:16] = (s & 0xFF).to(torch.uint8)
+    Lf = Lb.reshape(nb, 4, 2, 32)
+    qq = Lf[:, :, 0, :] | (Lf[:, :, 1, :] << 4)
+    out[:, 16:] = qq.reshape(nb, 128)
+    return out.view(rows, cols // QK_K * Q4K_BYTES)
+
+
+def _encode_q4_K_ref(x: torch.Tensor) -> torch.Tensor:
     """x [rows, cols] (cols % 256 == 0), F32 on the GPU -> uint8 [rows, cols / 256 * 144]."""
     rows, cols = x.shape
     nb = rows * cols // QK_K
@@ -139,15 +323,16 @@ def encode_q4_K(x: torch.Tensor) -> torch.Tensor:
     return out.view(rows, cols // QK_K * Q4K_BYTES)
 
 
-def _qx(x: torch.Tensor, nmax: int):
-    """make_qx_quants(n, nmax, x, L, rmse_type=1, NULL) on sub-blocks. x [n, N]. Returns L (offset +nmax) and scale."""
+def _qx(x: torch.Tensor, nmax: int, qw: torch.Tensor | None = None):
+    """make_qx_quants(n, nmax, x, L, rmse_type=1, qw) on sub-blocks. x [n, N], qw [n, N] or None (weights x^2).
+    Returns L (offset +nmax) and scale."""
     n, N = x.shape
     idx = x.abs().argmax(0)                                             # first maximal |x|, as the strict > in C
     mx = x.gather(0, idx[None])[0]
     amax = mx.abs()
     zero = amax < GROUP_MAX_EPS
     mxs = torch.where(zero, torch.ones_like(mx), mx)
-    w = x * x
+    w = x * x if qw is None else qw
 
     def trial(iscale):
         l = torch.clamp(_rint(iscale * x), -nmax, nmax - 1)
@@ -179,13 +364,18 @@ def _qx(x: torch.Tensor, nmax: int):
     return L, scale
 
 
-def encode_q6_K(x: torch.Tensor) -> torch.Tensor:
-    """x [rows, cols] (cols % 256 == 0), F32 on the GPU -> uint8 [rows, cols / 256 * 210]."""
+def encode_q6_K(x: torch.Tensor, qw: torch.Tensor | None = None) -> torch.Tensor:
+    """x [rows, cols] (cols % 256 == 0), F32 on the GPU -> uint8 [rows, cols / 256 * 210]. qw [cols]: importance weights
+    (llama.cpp quantize_row_q6_K_impl: make_qx_quants weighted by qw); None: the reference quantizer."""
     rows, cols = x.shape
     nb = rows * cols // QK_K
     xb = x.reshape(nb, 16, 16).float()
     xs = xb.reshape(nb * 16, 16).t().contiguous()
-    L, sc = _qx(xs, 32)
+    w = None
+    if qw is not None:
+        w = (qw.float().reshape(1, cols // 16, 16).expand(rows, -1, -1) if qw.dim() == 1 else qw.float().reshape(rows, cols // 16, 16))
+        w = w.reshape(nb * 16, 16).t().contiguous()
+    L, sc = _qx(xs, 32, w)
     sc = sc.view(nb, 16)
     a = sc.abs()
     j = a.argmax(1)                                                     # first maximal |scale|
@@ -247,3 +437,32 @@ def decode_q6_K(b: torch.Tensor, cols: int) -> torch.Tensor:
     q4 = (ql[:, :, 32:64] >> 4) | (((qh >> 6) & 3) << 4)
     L = torch.stack([q1, q2, q3, q4], 2).reshape(nb, 16, 16).float() - 32
     return (d * sc)[..., None].mul(L).reshape(rows, cols)
+
+
+def encode_q8_0(x: torch.Tensor) -> torch.Tensor:
+    """x [rows, cols] (cols % 32 == 0) F32 on the GPU -> Q8_0 bytes [rows, cols / 32 * 34] (ggml quantize_row_q8_0_ref:
+    d = amax / 127, q = roundf(x * (1 / d)), round half away from zero)."""
+    rows, cols = x.shape
+    nb = rows * cols // 32
+    xb = x.reshape(nb, 32).float()
+    amax = xb.abs().max(1).values
+    d = amax / torch.full_like(amax, 127.0)
+    idv = torch.where(d != 0, _div(1.0, torch.where(d != 0, d, torch.ones_like(d))), torch.zeros_like(d))
+    x0 = xb * idv[:, None]
+    r = torch.round(x0)
+    tr = torch.trunc(x0)
+    tie = (x0 - tr).abs() == 0.5
+    q = torch.where(tie, tr + torch.sign(x0), r).to(torch.int32)
+    out = torch.empty(nb, Q80_BYTES, dtype=torch.uint8, device=x.device)
+    out[:, 0:2] = d.half().view(torch.uint8).view(nb, 2)
+    out[:, 2:] = (q & 0xFF).to(torch.uint8)
+    return out.view(rows, cols // 32 * Q80_BYTES)
+
+
+def decode_q8_0(b: torch.Tensor, cols: int) -> torch.Tensor:
+    rows = b.shape[0]
+    nb = rows * cols // 32
+    b = b.reshape(nb, Q80_BYTES)
+    d = b[:, 0:2].contiguous().view(torch.float16).float()
+    q = b[:, 2:].contiguous().view(torch.int8).float()
+    return (d * q).reshape(rows, cols)

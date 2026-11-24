@@ -85,7 +85,7 @@ def cmd_gguf(a):
     from .ling32 import Checkpoint
     from .ling32_gguf import _nbytes, plan, write
     if a.plan_only:
-        ts = plan(Checkpoint(a.model))
+        ts = plan(Checkpoint(a.model), a.recipe)
         by = {}
         for t in ts:
             k = ("experts " if t["stacked"] else "dense ") + t["type"]
@@ -96,7 +96,7 @@ def cmd_gguf(a):
         print(json.dumps({k: f"{v / 1e9:.2f} GB" for k, v in by.items()}, indent=1),
               f"total {sum(by.values()) / 1e9:.2f} GB, {len(ts)} tensors")
         return
-    print(json.dumps(write(a.model, a.out), indent=1))
+    print(json.dumps(write(a.model, a.out, recipe=a.recipe, imatrix=a.imatrix, fname=a.fname), indent=1))
 
 
 def cmd_report(a):
@@ -169,6 +169,9 @@ def main(argv=None):
     g.add_argument("--model", required=True)
     g.add_argument("--out", required=True, help="output directory")
     g.add_argument("--plan-only", action="store_true", help="print the tensor type plan and sizes, write nothing")
+    g.add_argument("--recipe", default="q4km", choices=["q4km", "bq4km"])
+    g.add_argument("--imatrix", default=None, help="llama.cpp imatrix GGUF (weights the K-quant experts)")
+    g.add_argument("--fname", default="Ling-3.2-air-Q4_K_M.gguf")
     g.set_defaults(fn=cmd_gguf)
     rp = sub.add_parser("report", help="table of runs (kl.json) with paired bootstrap deltas vs a baseline run")
     rp.add_argument("runs", help='glob of run directories, e.g. "/…/runs/e1-*"')

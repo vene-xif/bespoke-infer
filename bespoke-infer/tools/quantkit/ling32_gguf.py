@@ -31,7 +31,7 @@ from . import kquants as K
 from .ling32 import PFX, Checkpoint
 
 ARCH = "ling32"
-F32, BF16, Q4K, Q6K = "F32", "BF16", "Q4_K", "Q6_K"
+F32, BF16, Q4K, Q6K, Q80 = "F32", "BF16", "Q4_K", "Q6_K", "Q8_0"
 
 
 def use_more_bits(i: int, n: int) -> bool:
@@ -43,7 +43,15 @@ def _layer(name: str) -> int | None:
     return int(m.group(1)) if m else None
 
 
-def plan(ck: Checkpoint) -> list[dict]:
+# bq4km: bartowski's Ling-3.2-air Q4_K_M layout (llama.cpp b12600, imatrix) within the engine's types: every dense /
+# attention matrix and the head at Q8_0; routed experts Q4_K, with layers 2-10 and 41 entirely Q6_K (bartowski: up and down
+# Q6_K on 2-10, Q8_0 on 41; the engine needs gate and up of a layer in one type) and down Q6_K on 31, 32, 35 (bartowski:
+# Q5_K, Q5_K, Q6_K); imatrix-weighted Q4_K / Q6_K (bartowski's imatrix, chat / tool / reasoning calibration).
+BQ_ALL6 = set(range(2, 11)) | {41}
+BQ_DOWN6 = {31, 32, 35}
+
+
+def plan(ck: Checkpoint, recipe: str = "q4km") -> list[dict]:
     """Ordered tensor list: {name, type, shape (logical, numpy order), src (checkpoint names; experts: a pattern)}."""
     cfg = ck.cfg
     n_all = cfg.num_hidden_layers + cfg.num_nextn_predict_layers
@@ -79,6 +87,17 @@ def plan(ck: Checkpoint) -> list[dict]:
             src = n
             shape = ck.shape(n)
         li = _layer(n)
+        if recipe == "bq4km":
+            if len(shape) == 1 or n.endswith("mlp.gate.weight") or "conv1d" in n:
+                t = F32
+            elif n == f"{PFX}word_embeddings.weight":
+                t = BF16
+            elif n in stacked:
+                t = Q6K if (li in BQ_ALL6 or (li in BQ_DOWN6 and n.endswith("down_proj.weight"))) else Q4K
+            else:
+                t = Q80
+            out.append({"name": n, "type": t, "shape": shape, "src": src, "stacked": n in stacked})
+            continue
         if len(shape) == 1 or n.endswith("mlp.gate.weight") or "conv1d" in n:
             t = F32
         elif n == "lm_head.weight":
@@ -95,7 +114,7 @@ def plan(ck: Checkpoint) -> list[dict]:
         if t in (Q4K, Q6K) and shape[-1] % K.QK_K:
             raise ValueError(f"{n}: row length {shape[-1]} not a multiple of 256")
         out.append({"name": n, "type": t, "shape": shape, "src": src, "stacked": n in stacked})
-    assert i_wv == 43, i_wv
+    assert recipe == "bq4km" or i_wv == 43, i_wv
     return out
 
 
@@ -106,6 +125,8 @@ def _nbytes(t: dict) -> int:
         return rows * shape[-1] * 4
     if t["type"] == BF16:
         return rows * shape[-1] * 2
+    if t["type"] == Q80:
+        return rows * shape[-1] // 32 * K.Q80_BYTES
     per = K.Q4K_BYTES if t["type"] == Q4K else K.Q6K_BYTES
     return rows * shape[-1] // K.QK_K * per
 
@@ -115,36 +136,70 @@ def _byte_shape(t: dict) -> tuple:
         return t["shape"]
     if t["type"] == BF16:
         return tuple(t["shape"][:-1]) + (t["shape"][-1] * 2,)
+    if t["type"] == Q80:
+        return tuple(t["shape"][:-1]) + (t["shape"][-1] // 32 * K.Q80_BYTES,)
     per = K.Q4K_BYTES if t["type"] == Q4K else K.Q6K_BYTES
     return tuple(t["shape"][:-1]) + (t["shape"][-1] // K.QK_K * per,)
 
 
-def _encode(t: dict, w: torch.Tensor) -> np.ndarray:
-    """w [rows, cols] F32 on the GPU -> numpy bytes / F32 in the tensor's byte shape."""
+def _encode(t: dict, w: torch.Tensor, qw: torch.Tensor | None = None) -> np.ndarray:
+    """w [rows, cols] F32 on the GPU -> numpy bytes / F32 in the tensor's byte shape. qw: importance weights ([cols] or
+    [rows, cols]) for the K-quants."""
     if t["type"] == F32:
         return w.float().cpu().numpy()
     if t["type"] == BF16:
         return w.to(torch.bfloat16).cpu().view(torch.uint8).numpy()
+    if t["type"] == Q80:
+        return K.encode_q8_0(w).cpu().numpy()
     enc = K.encode_q4_K if t["type"] == Q4K else K.encode_q6_K
-    return enc(w).cpu().numpy()
+    return enc(w, qw).cpu().numpy()
 
 
-def write(model: str, out_dir: str, chunk_experts: int = 32) -> dict:
+class Imatrix:
+    """llama.cpp imatrix GGUF (in_sum2 / counts): per-column mean squared activations, per expert for stacked experts."""
+    LC = {"gate_proj": "ffn_gate_exps", "up_proj": "ffn_up_exps", "down_proj": "ffn_down_exps"}
+
+    def __init__(self, path: str):
+        import gguf
+        r = gguf.GGUFReader(path)
+        self.t = {x.name: x for x in r.tensors}
+
+    def experts(self, hf_name: str, n_exp: int) -> np.ndarray | None:
+        """[n_exp, cols] for 'model.layers.{i}.mlp.experts.{proj}.weight' (experts that never fired: the layer mean)."""
+        m = re.match(r"model\.layers\.(\d+)\.mlp\.experts\.(\w+)\.weight$", hf_name)
+        if not m:
+            return None
+        key = f"blk.{m.group(1)}.{self.LC[m.group(2)]}.weight"
+        if key + ".in_sum2" not in self.t:
+            return None
+        s2 = np.array(self.t[key + ".in_sum2"].data, dtype=np.float64).reshape(n_exp, -1)
+        cnt = np.array(self.t[key + ".counts"].data, dtype=np.float64).reshape(n_exp)
+        v = np.zeros_like(s2)
+        live = cnt > 0
+        v[live] = s2[live] / cnt[live, None]
+        if (~live).any():
+            v[~live] = v[live].mean(0) if live.any() else 1.0
+        return v.astype(np.float32)
+
+
+def write(model: str, out_dir: str, chunk_experts: int = 32, recipe: str = "q4km", imatrix: str | None = None,
+          fname: str = "Ling-3.2-air-Q4_K_M.gguf") -> dict:
     import gguf
     ck = Checkpoint(model)
-    tensors = plan(ck)
+    tensors = plan(ck, recipe)
+    imx = Imatrix(imatrix) if imatrix else None
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    path = out / "Ling-3.2-air-Q4_K_M.gguf"
+    path = out / fname
     w = gguf.GGUFWriter(str(path), ARCH)
     w.add_string("general.name", "Ling-3.2-air")
-    w.add_string("general.quantized_by", "bespoke quantkit (ling32_gguf.py): llama.cpp Q4_K_M rules, no imatrix, BF16 "
-                                         "embedding (plan D8)")
+    w.add_string("general.quantized_by", f"bespoke quantkit (ling32_gguf.py): recipe {recipe}, imatrix "
+                                         f"{Path(imatrix).name if imatrix else 'none'}, BF16 embedding (plan D8)")
     w.add_string(f"{ARCH}.kda_gate", "softplus")  # plan D7: g = -exp(A_log) * softplus(f + dt_bias)
     w.add_string(f"{ARCH}.config_json", (Path(model) / "config.json").read_text())
     w.add_string(f"{ARCH}.tensor_layout", "HF names; routed experts stacked per layer/projection [512, out, in]")
     gt = {Q4K: gguf.GGMLQuantizationType.Q4_K, Q6K: gguf.GGMLQuantizationType.Q6_K,
-          BF16: gguf.GGMLQuantizationType.BF16}
+          BF16: gguf.GGMLQuantizationType.BF16, Q80: gguf.GGMLQuantizationType.Q8_0}
     for t in tensors:
         if t["type"] == F32:
             w.add_tensor_info(t["name"], t["shape"], np.dtype(np.float32), _nbytes(t))
@@ -158,11 +213,15 @@ def write(model: str, out_dir: str, chunk_experts: int = 32) -> dict:
     for k, t in enumerate(tensors):
         if t["stacked"]:
             E = t["shape"][0]
+            iv = imx.experts(t["name"], E) if imx is not None else None
             parts = []
             for s in range(0, E, chunk_experts):
                 ws = torch.stack([ck.get_f32(t["src"].format(e=e)) for e in range(s, min(s + chunk_experts, E))])
                 n_, r_, c_ = ws.shape
-                parts.append(_encode(t, ws.reshape(n_ * r_, c_)).reshape((n_, r_) + _byte_shape(t)[2:]))
+                qw = None
+                if iv is not None:
+                    qw = torch.from_numpy(iv[s:s + n_]).to(ws.device)[:, None, :].expand(n_, r_, c_).reshape(n_ * r_, c_)
+                parts.append(_encode(t, ws.reshape(n_ * r_, c_), qw).reshape((n_, r_) + _byte_shape(t)[2:]))
             data = np.concatenate(parts, 0)
         else:
             wt = ck.get_f32(t["src"])
@@ -235,7 +294,8 @@ class GGUFCheckpoint(Checkpoint):
         if t.tensor_type == gguf.GGMLQuantizationType.BF16:
             return x.contiguous().view(torch.bfloat16).float().reshape(tuple(int(d) for d in reversed(t.shape)))
         x2 = x.reshape(-1, x.shape[-1])
-        dec = K.decode_q4_K if t.tensor_type == gguf.GGMLQuantizationType.Q4_K else K.decode_q6_K
+        dec = {gguf.GGMLQuantizationType.Q4_K: K.decode_q4_K, gguf.GGMLQuantizationType.Q6_K: K.decode_q6_K,
+               gguf.GGMLQuantizationType.Q8_0: K.decode_q8_0}[t.tensor_type]
         y = dec(x2, cols)
         lead = tuple(int(s) for s in reversed(t.shape[1:]))
         if tn != name:
