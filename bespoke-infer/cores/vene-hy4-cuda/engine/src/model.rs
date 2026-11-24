@@ -370,6 +370,18 @@ fn al256(b: usize) -> usize {
 impl Model {
     pub fn load(o: &Options) -> Result<Model> {
         let t0 = std::time::Instant::now();
+        // H-024: keep this thread (GPU launches, each window's host work) and everything it spawns (CUDA's threads,
+        // rayon) off the CPU tier's pinned CPUs — sharing one with a spinning tier participant made a whole process
+        // ~20 % slower (43 vs 35.8 ms per token), depending on where the scheduler first put the main thread
+        if std::env::var("HY4_CPU").as_deref() != Ok("0") && bespoke_cpu::cpu_list_env("BESPOKE_CPU_PIN").is_empty() {
+            let threads: usize = std::env::var("HY4_CPU_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
+            let tier = bespoke_cpu::distinct_core_cpus(threads);
+            let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+            let rest: Vec<usize> = (0..n).filter(|c| !tier.contains(c)).collect();
+            if !tier.is_empty() && !rest.is_empty() && bespoke_cpu::pin_current_thread_set(&rest) {
+                eprintln!("hy4: main thread on CPUs {rest:?} (the CPU tier pins {tier:?})");
+            }
+        }
         let gg = Gguf::open(&o.gguf)?;
         let mut g = Geo::from_gguf(&gg)?;
         let dev = Dev::new(0)?;
