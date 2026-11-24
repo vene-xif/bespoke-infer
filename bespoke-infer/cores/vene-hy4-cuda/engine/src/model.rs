@@ -298,6 +298,43 @@ fn mat(dev: &Dev, gg: &Gguf, name: &str, k: usize, n: usize) -> Result<Mat> {
     dev.htod(w, b)?;
     Ok(Mat { w, ty: t.ty, k, n, row_bytes: t.row_bytes() })
 }
+/// The head; a 16-bit one re-quantized to Q8_0 on load unless HY4_HEAD_Q8=0 (half the bytes read every token and in
+/// VRAM; ggml's quantize_row_q8_0_ref rounding)
+fn head_mat(dev: &Dev, gg: &Gguf, k: usize, n: usize) -> Result<Mat> {
+    let t = gg.info("output.weight")?;
+    if !matches!(t.ty, GgmlType::F16 | GgmlType::BF16) || std::env::var("HY4_HEAD_Q8").as_deref() == Ok("0") || k % 32 != 0 {
+        return mat(dev, gg, "output.weight", k, n);
+    }
+    ensure!(t.dims[0] == k && t.dims[1] == n, "output.weight dims {:?}", t.dims);
+    let b = gg.bytes("output.weight")?;
+    let rb = k / 32 * 34;
+    let mut q = vec![0u8; n * rb];
+    let bf = t.ty == GgmlType::BF16;
+    q.par_chunks_mut(rb).enumerate().for_each(|(r, out)| {
+        let src = &b[r * k * 2..(r + 1) * k * 2];
+        let x: Vec<f32> = src
+            .chunks_exact(2)
+            .map(|c| {
+                let u = u16::from_le_bytes([c[0], c[1]]);
+                if bf { f32::from_bits((u as u32) << 16) } else { half::f16::from_bits(u).to_f32() }
+            })
+            .collect();
+        for (bi, blk) in x.chunks_exact(32).enumerate() {
+            let amax = blk.iter().fold(0f32, |a, v| a.max(v.abs()));
+            let d = amax / 127.0;
+            let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+            let o = &mut out[bi * 34..bi * 34 + 34];
+            o[..2].copy_from_slice(&half::f16::from_f32(d).to_le_bytes());
+            for j in 0..32 {
+                o[2 + j] = (blk[j] * id).round() as i8 as u8;
+            }
+        }
+    });
+    let w = dev.alloc(q.len())?;
+    dev.htod(w, &q)?;
+    eprintln!("hy4: {:?} head re-quantized to Q8_0", t.ty);
+    Ok(Mat { w, ty: GgmlType::Q8_0, k, n, row_bytes: rb })
+}
 fn f32v(dev: &Dev, gg: &Gguf, name: &str, n: usize) -> Result<u64> {
     let t = gg.info(name)?;
     ensure!(t.ty == GgmlType::F32 && t.elements() == n, "{name}: {:?} {:?}, want F32 x {n}", t.ty, t.dims);
@@ -335,7 +372,7 @@ impl Model {
         ensure!(te.ty == GgmlType::Q8_0, "token_embd: {:?}", te.ty);
         let tok_row = te.row_bytes();
         let tok_embd = gg.bytes("token_embd.weight")?.to_vec();
-        let out = mat(&dev, &gg, "output.weight", e, g.n_vocab)?;
+        let out = head_mat(&dev, &gg, e, g.n_vocab)?;
         let out_norm = f32v(&dev, &gg, "output_norm.weight", e)?;
         let out_hc = [
             f32v(&dev, &gg, "output_hc_fn.weight", hc * hc * e)?,
