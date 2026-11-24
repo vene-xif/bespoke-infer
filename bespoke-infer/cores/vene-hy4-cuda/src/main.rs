@@ -417,6 +417,9 @@ impl bespoke_serve::Backend for Hy4Backend {
     fn spec_k(&self) -> usize {
         if self.m.dfly.is_some() {
             std::env::var("HY4_SPEC_K").ok().and_then(|v| v.parse().ok()).unwrap_or(bespoke_hy4_cuda::dfly::NQ - 1).min(bespoke_hy4_cuda::dfly::NQ - 1)
+        } else if std::env::var("BESPOKE_LOOKUP").as_deref() == Ok("1") {
+            // prompt-lookup drafts only (the serve SDK's suffix drafter): the speculative loop runs, draft_topk offers none
+            7
         } else {
             0
         }
