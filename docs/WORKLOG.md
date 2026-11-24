@@ -2526,3 +2526,22 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
   most of the loss, attention a quarter.
 - **Server defaults** already match Ling's generation_config (temperature 1.0, top-k 20, top-p 0.95) unless a client
   overrides them.
+
+## 2026-11-24 — Ling-3.2: imatrix quant (KL halved) and the tool-call grammar bug
+
+- **Quant v2 (`BQ4_K_M`):** quant kit ports of llama.cpp's weighted quantizers (`quantize_row_q4_K_impl`:
+  make_qkx3 + make_qp, `quantize_row_q6_K_impl`) and Q8_0, all byte-identical to ggml's C (`check_c.py`, 0 of 51,328 /
+  15,872 blocks; including a real expert with the real imatrix). Recipe `bq4km` = bartowski's Ling-3.2-air Q4_K_M layout
+  (llama.cpp b12600) within the engine's types: dense / attention / head Q8_0, embedding BF16, experts imatrix-weighted
+  Q4_K with layers 2-10 and 41 all Q6_K and down Q6_K on 31 / 32 / 35; imatrix = bartowski's (565 × 512 tokens of
+  chat / tool / reasoning text). File `/mnt/barbara/bespoke/models/Ling-3.2-air-BQ4_K_M/` (82.65 GB, 22 min).
+  KL vs FP8 (eval 16 × 4,096): **0.089 → 0.047**, top-1 0.911 → 0.936; code 0.018 → 0.008, prose 0.071 → 0.038, chat
+  0.074 → 0.039, **tool 0.196 → 0.105**. Engine vs harness on it: prefill 0.0070, decode 0.0069. Decode at 262k config
+  51 tok/s (53 before; 18.6 % experts resident). Served since (configs/shell-vene-ling32.toml).
+- **Bug: tool calls were forced into Qwen3-Coder markup.** With tools in a request, sdk/serve builds a lazy grammar
+  entered at `<tool_call>`; its token table knew Qwen and Hy4 only, so for Ling every call was constrained to
+  `<function=NAME><parameter=…>` — the "drifted" calls and the 3-4 duplicate calls (same seed: chat path 3-4 calls, raw
+  /completion 1). Fixed: `LingToks` + `tool_rules_ling` (`<tool_call>NAME (<arg_key>k</arg_key> <arg_value>v</arg_value>)*
+  </tool_call>`, whitespace allowed, newline-separated parallel calls). After: 8 of 8 seeds one call in Ling's format;
+  multi-line string arguments intact; no call when none is needed.
+- **Earlier engine checks this session** (no engine bug): see the previous entry.
