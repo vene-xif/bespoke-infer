@@ -1,5 +1,6 @@
 # Ling-3.2-air bundle (docs/plans/ling32-core.md): bespoke-shell on VENE (RTX 3090) with the vene-ling32-cuda core and our
-# Q4_K_M GGUF (BF16 embedding, softplus KDA gate). Clients use port 8095.
+# BQ4_K_M GGUF (bartowski's Q4_K_M layout + imatrix, Q8_0 dense, BF16 embedding, softplus KDA gate; KL 0.047 vs FP8).
+# Clients use port 8095.
 # Start / stop: BESPOKE_SHELL_CONFIG=bespoke-infer/configs/shell-vene-ling32.toml tools/vene-shell.sh start|stop.
 
 [shell]
@@ -11,11 +12,11 @@ default_effort = "high"
 [[core]]
 name = "ling-3.2-air"
 command = ["../../target/release/vene-ling32-cuda", "serve",
-           "--gguf", "/mnt/barbara/bespoke/models/Ling-3.2-air-Q4_K_M/Ling-3.2-air-Q4_K_M.gguf",
+           "--gguf", "/mnt/barbara/bespoke/models/Ling-3.2-air-BQ4_K_M/Ling-3.2-air-BQ4_K_M.gguf",
            "--profile", "/mnt/chonker/bespoke-data/quant/ling32/calib/profile-calib.u32",
            "--addr", "127.0.0.1:{port}", "--name", "{name}", "--max-ctx", "262144"]
 port = 8097
-# 72.6 GB pinned expert store: ~35-55 s from the page cache, longer cold.
+# ~78 GB pinned expert store: ~40-60 s from the page cache, longer cold.
 load_timeout_s = 1800
 [core.env]
 # Sampling defaults (temperature 1.0, top-p 0.95, top-k 20) come from generation_config.json / the request.
