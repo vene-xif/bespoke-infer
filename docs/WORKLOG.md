@@ -2553,3 +2553,11 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
 - Audit vs Tencent's eager Transformers code (PR 50903) and vLLM main: no structural bug (LOG H-017). Open: Engram
   gate / value norm eps (ours a mix of BF16 / FP32; Tencent eager implies BF16 for all, vLLM now FP32 for all).
   `HY4_ENGRAM_EPS_V` added; measurement needs the GPU (shell stopped).
+
+## 2026-11-24 — Hy4: correct eps, IQ4_XS, speed work (H-018..H-021) (Claude, autonomous block)
+- Engram key/query eps back to FP32's (independent BF16 reference: KL 0.545 vs 1.416). Served quant to become Xylolabs
+  IQ4_XS (KL 0.362 vs Maya-M 0.545).
+- DFly2 drafter built (P4: `tools/hy4/dfly_gguf.py`, `engine/src/dfly.rs`, backend verify / accept): acceptance 60-77 %
+  per draft, but a verify row costs ~0.6 of a step (expert misses) → break-even; off by default (`--dfly`).
+- Decode on IQ4_XS ~53.8 → ~36 ms (split retune, KV-tail lending, DMA fetches); prefill 8k 858 → 1,150, 32k → 1,154,
+  128k → 1,028 (16k chunks, tensor-core indexer scores).

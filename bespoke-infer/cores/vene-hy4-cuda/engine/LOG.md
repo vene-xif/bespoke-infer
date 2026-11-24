@@ -235,3 +235,37 @@ floor 0.25-0.27):
   On those rows our argmax is the actual next token 57 times, the reference's 24 times; per-chunk next-token top-1 is
   equal (ours 0.479 / ref 0.479 …). The reference's own metadata reports batch-invariance cos 0.975. Read: the tail is
   mostly the reference's, not a defect here.
+
+## H-019 · Xylolabs IQ4_XS as the served quant; decode / prefill retuned for it; slot address tables + KV-tail lending (2026-11-24)
+- **Quant:** Xylolabs `Hy4-flash-IQ4_XS-E4` trunk (86.9 GB: all experts IQ4_XS, trunk Q8_0, F16 head, Q8_0 indexer q/k)
+  with Maya-M's FP8 Engram shard (`/mnt/barbara/bespoke/models/Hy4-flash-Xylolabs-IQ4_XS/`, tokenizer files linked).
+  KL vs Grawnch BF16 (FP32 eps): 2k **0.362** (median 0.0027, top-1 88.3 %) / 8k **0.362** (median 0.027, 84.6 %) — Maya-M
+  0.545 / 0.573. Expert store 78.9 GB pinned. Prompt path: Q8_0 indexer projections now go through the Q8_0 GEMM.
+- **Decode on IQ4_XS** (bench, 8k depth, 262k max ctx): 53.8 → ~41 ms with the old split; profile: `hy_fetch` ~22 ms of a
+  token (zero-copy at ~12-17 GB/s), dense GEMVs 8.5 ms. CPU-tier microbench (cpu_gguf_bench BENCH_TY=iq4_xs): IQ4_XS
+  102 µs per expert at 5 threads (IQ3_XXS 111) — in-engine 136-230 µs (DRAM shared with the fetches). Sweep: 5 threads
+  (6 collapses, 247 ms/token: the main thread is starved), PCIE_FRAC 0.35-0.45 ≈ 41.0-41.6 ms; 0.6 / 4 threads 43.3.
+- **Slot address tables:** every cache slot's address from a per-layer device table (`hy_slot_addr` reads it; the prompt
+  path's residents too) — slots no longer need to be contiguous.
+- **KV-tail lending** (`HY4_KV_LEND_FROM`, default 65,536): the 12 sparse layers' latent rows past that position hold
+  expert slots (10 per MoE layer at 262k: 3,403 → 3,813 residents); returned (emptied, left out of the cache, graphs
+  rebuilt) when a sequence nears it, lent again after a reset. Decode 40.8 → 39.8 ms (hit 0.661 → 0.682), both pairs.
+- Rejected: greedy per-layer slot allocation from the profile (static hit 0.464 vs 0.465 even); huge pages (Flash Next:
+  DRAM-bound); `hy_fetch` 4-way unrolled loads alone (noise); prompt lookup drafts (neutral, kept behind BESPOKE_LOOKUP=1).
+- `HY4_FETCH_BX` (blocks per zero-copy job): 128 vs 32: 37.5 → 36.9 ms; PCIe-only 51.9 → 47.3.
+
+## H-020 · DMA fetch tier (2026-11-24)
+- `HY4_DMA=1`: after a layer's plan, `hy_dma_post` writes its fetch jobs to mapped host memory; the `hy4-dma` thread issues
+  them as `cuMemcpyHtoDAsync` on its own stream plus a 4-byte copy of the post's sequence into a device flag;
+  `hy_dma_wait` replaces `hy_fetch`. Greedy output bit-identical to zero-copy. Decode 38.3-39.6 → **36.2-38.2 ms**
+  (PCIe 0.4); PCIe-only 47.3 → 45.8. Raw H2D on this box: 24.2 GB/s (2 GiB), 23.0 (4 MiB), 24.0 random 3.76 MB blobs
+  in a 48 GiB pinned region — decode's per-layer fetches stay ~17.5 GB/s (latency per layer, DRAM shared with the CPU).
+
+## H-021 · Prefill: 16k chunks, tensor-core indexer scores (2026-11-24)
+- `HY4_PF_CHUNK=16384` (residents unchanged, the arena is lent): 8k 858 → **1,149 tok/s**, 32k 830 → 1,124; safe for
+  the SWA ring (keys written per 1,024-token sub-batch). 8k profile: compute-bound (expert GEMMs ~45 TFLOP/s, 28 %; dense
+  hg7 21 %); staging copies run at 24 GB/s and hide; GPU idle ~1.1 s of 7.1 s, mostly Engram reads (272 + 206 ms).
+- `hy_ix_score_tc` (WMMA, 6 queries × 64 groups a block, the 16 heads' ReLU-weighted sum fused): KL equal (8k ref
+  0.401 → 0.396), 32k 1,124 → 1,154, **128k 959 → 1,028 tok/s**. Default (HY4_IX_TC=0: the f32 kernel).
+- Rejected: dense attention over each micro-batch's union of selected keys (union 5k keys at 8k, 12k at 32k per 64
+  queries: 2.5-6× the gathered work); `hy_hc_part8_m8` and the hg7 256-tile threshold (noise at 32k).
