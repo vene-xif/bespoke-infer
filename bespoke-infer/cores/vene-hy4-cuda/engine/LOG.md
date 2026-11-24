@@ -215,3 +215,23 @@ floor 0.25-0.27):
   against a llama.cpp BF16 base patched the same way (circular); its perplexity went the other way (19.42 → 20.21).
 - New toggle `HY4_ENGRAM_EPS_V` (default FP32's, unchanged). To measure when the GPU is free: KL / PPL for (FP32 all),
   (QK BF16, V FP32: current), (QK + V BF16: Tencent eager) on wikitext and a chat / tool sample.
+
+## H-018 · The Engram gate eps settled against an independent BF16 reference: FP32's (H-015 reverted) (2026-11-24)
+- Reference: Grawnch/Hy4-Flash-BF16-Reference-Logits (pure-BF16 teacher, FP32-exact factorization: final hidden states
+  · the BF16 head; not llama.cpp). Converted to our `kld` layout (`refs/hy4/grawnch/conv.py`): `grawnch-2k.kld` (8 ×
+  2,048: WikiText-2 prose ×2, held-out code ×2, self-generated math / code ×4) and `grawnch-8k.kld` (2 × 8,192
+  WikiText-2, indexer active). Scored: each chunk's second half.
+- Maya-M, Engram key/query/value eps (KL mean / median / top-1):
+
+| eps (QK, V) | 2k | 8k |
+|---|---|---|
+| FP32, FP32 (vLLM e4ac61ae4) | **0.545** / 0.0069 / 84.4 % | **0.573** / 0.071 / 78.8 % |
+| BF16, FP32 (H-015) | 1.416 / 0.0155 / 77.8 % | 1.508 / 0.146 / 70.5 % |
+| BF16, BF16 (Tencent eager, literal) | 1.418 / 0.0148 / 77.6 % | — |
+
+  Against the llama.cpp base (patched to BF16 QK) the order is reversed (0.962 vs 0.454): that base shares the
+  assumption, so H-015's test was circular. Default back to FP32's.
+- The remaining mean is a tail (p99 11, max 32): 247 of 8,184 rows have KL > 5 (spread over all chunks, most in code).
+  On those rows our argmax is the actual next token 57 times, the reference's 24 times; per-chunk next-token top-1 is
+  equal (ours 0.479 / ref 0.479 …). The reference's own metadata reports batch-invariance cos 0.975. Read: the tail is
+  mostly the reference's, not a defect here.
