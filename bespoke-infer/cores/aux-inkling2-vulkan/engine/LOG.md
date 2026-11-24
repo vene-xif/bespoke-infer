@@ -461,3 +461,8 @@
   diverged (15 logits at one step): stays opt-in.
 - **Verdict:** ADOPTED (fix)
 - **Commit:** this commit
+- **mmv7 localization (same day):** with dense mmv7 re-enabled (separate tune dir), decode-check's first divergence
+  is always in logical card A's segments 3 / 5 (layers 6-11, passes 2-3: the loop controls / messages), and it stays
+  there with the physical cards swapped (`--card-a 05:00.0 --card-b 06:00.0`): software, not one GPU. Refilling every
+  slot and scratch buffer before each rep (`AUX_FILL_ALL=0`, new `Engine::fill_all`) does not make the reps agree:
+  a race, not a stale read. Card A's tuned mmv7 waves here were 1 / 2 (no 8-wave choice). Still open; mmv7 opt-in.

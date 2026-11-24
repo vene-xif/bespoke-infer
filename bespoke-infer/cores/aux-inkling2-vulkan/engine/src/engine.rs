@@ -1848,6 +1848,42 @@ impl Engine {
         Ok(())
     }
 
+    /// Debugging: fill every per-microbatch-slot buffer and every scratch buffer of both cards with `v` (32-bit
+    /// pattern): a later read of memory a step did not write shows up as a dependence on `v`.
+    pub fn fill_all(&self, v: u32) -> Result<()> {
+        for c in &self.cards {
+            let g = &c.g;
+            let bb = &c.bufs;
+            let mut ps: Vec<Slice> = vec![bb.x, bb.mixp[0], bb.mixp[1], bb.msgs, bb.q, bb.k, bb.v, bb.r, bb.gte, bb.sink, bb.kdyn, bb.vdyn, bb.kpre, bb.vpre, bb.tab, bb.bkv, bb.part, bb.opre, bb.mx, bb.xn, bb.rlog, bb.rw, bb.gu, bb.act, bb.hn, bb.hg, bb.gsplit];
+            ps.extend(bb.inp);
+            ps.extend(bb.nrm);
+            for c3 in &bb.ctl {
+                ps.extend([c3.cg, c3.cgate, c3.cgain, c3.cforget]);
+            }
+            for m in &c.mb {
+                ps.extend(m.b);
+                ps.extend([m.bank_b12, m.bank_out, m.pre_out]);
+            }
+            let mut rec = Rec::new(g, false)?;
+            rec.begin(g, false)?;
+            for sl in ps {
+                rec.fill(g, &sl, sl.bytes & !3, v);
+            }
+            for sl in [bb.ids, bb.plist, bb.pitems, bb.pitems2] {
+                rec.fill(g, &sl, sl.bytes & !3, 0);
+            }
+            rec.end(g)?;
+            let f = g.fence()?;
+            gpu::submit(g, g.cq, rec.cb, f)?;
+            gpu::wait(g, f, 0)?;
+            unsafe {
+                g.device.destroy_fence(f, None);
+                g.device.free_command_buffers(g.pool, &[rec.cb]);
+            }
+        }
+        Ok(())
+    }
+
     /// Debugging: copy `bytes` of a device slice of card `ci` into `host` (a host_alloc slice of that card).
     pub fn read_back(&self, ci: usize, src: &Slice, host: &Slice, bytes: usize) -> Result<()> {
         let g = &self.cards[ci].g;

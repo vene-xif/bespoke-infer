@@ -260,9 +260,14 @@ fn main() -> Result<()> {
             e.set_pages(1, &(4..8).collect::<Vec<_>>());
             let maxd = |x: &[f32], y: &[f32]| x.iter().zip(y).map(|(p, q)| (p - q).abs()).fold(0f32, f32::max);
             let mut first: Option<Vec<[Vec<f32>; 2]>> = None;
+            // AUX_FILL_ALL=<hex pattern>: refill all slot / scratch buffers before each rep (stale-read hunting)
+            let fill = std::env::var("AUX_FILL_ALL").ok().and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok());
             for rep in 0..reps {
                 e.reset_res(0)?;
                 e.reset_res(1)?;
+                if let Some(v) = fill {
+                    e.fill_all(v)?;
+                }
                 let mut lgs = vec![];
                 for s in 0..steps {
                     let b = Batch { rows: vec![(0, s as u32, ta[s % ta.len()]), (1, s as u32, tb[s % tb.len()])], outs: vec![0, 1] };
