@@ -23,6 +23,8 @@ const ALIGN: usize = 256;
 pub struct Tensor {
     pub arena: usize,
     pub offset: usize,
+    /// Device address of the GGUF bytes, usable in shader push constants.
+    pub addr: u64,
     pub bytes: usize,
     pub ty: GgmlType,
     pub dims: Vec<usize>,
@@ -105,6 +107,7 @@ impl Weights {
                             Tensor {
                                 arena: ai,
                                 offset: s.off,
+                                addr: s.addr,
                                 bytes: info.nbytes,
                                 ty: info.ty,
                                 dims: info.dims.clone(),

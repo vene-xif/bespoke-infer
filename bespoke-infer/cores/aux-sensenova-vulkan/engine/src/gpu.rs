@@ -544,9 +544,9 @@ pub fn mmv4_spec(row_bytes: usize, k: usize, r: usize) -> [u32; 3] {
     [r as u32, rw as u32, (k / 8).div_ceil(256) as u32]
 }
 
-/// Formats mmv6 decodes (Q8_0 / Q4_K / Q5_K / Q6_K / IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ4_NL / NVFP4)
+/// Formats mmv6 decodes (Q8_0 / Q4_K / Q5_K / Q6_K / IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ4_NL / IQ4_XS / NVFP4)
 pub fn mmv6_fmt(fmt: u32) -> bool {
-    (2..=11).contains(&fmt)
+    (2..=11).contains(&fmt) || fmt == 13
 }
 
 /// Formats mmv7 (batched decode) decodes
@@ -561,7 +561,7 @@ pub fn mmv7_spec(fmt: u32, nb: u32, k: usize, waves: u32) -> Vec<u32> {
 
 /// mmv6 specialization: [fmt, moe, groups, tables in LDS, waves, workgroup size, unroll, sign mode, x layout, knock-out]
 pub fn mmv6_spec(fmt: u32, moe: bool, k: usize, waves: u32) -> Vec<u32> {
-    vec![fmt, moe as u32, (k / 32) as u32, (6..=11).contains(&fmt) as u32, waves, 64 * waves, 0, 0, 2, 0]
+    vec![fmt, moe as u32, (k / 32) as u32, ((6..=11).contains(&fmt) || fmt == 13) as u32, waves, 64 * waves, 0, 0, 2, 0]
 }
 
 /// Little-endian push constants with scalar layout (u64 aligned to 8, 32-bit to 4).

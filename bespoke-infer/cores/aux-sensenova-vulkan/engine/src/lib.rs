@@ -6,6 +6,9 @@ pub mod inventory;
 pub mod weights;
 pub mod pools;
 pub mod probe;
+pub mod matvec;
+pub mod tables;
+pub mod selftest;
 
 pub mod spirv {
     include!(concat!(env!("OUT_DIR"), "/spirv.rs"));

@@ -115,3 +115,91 @@ none
 - **Reopen if:** A regenerated model changes its attention/GDN mix or conv width, or a kernel needs paged KV or
   additional scratch buffers.
 - **Commit:** n/a (supervisor commits)
+
+---
+
+## L-005 · W4.1 decode mat-vec (Q4_K / Q5_K / Q6_K / Q8_0) and selftest G1
+
+- **Date:** 2026-11-25
+- **Change:** Copied inkling's `dq.glsl` and `mmv6.comp` verbatim into `engine/shaders/` (no codebook buffer is needed
+  for these four formats; no LDS codebook staging, no tuned variants). Added `engine/src/matvec.rs`: `MatVec::new`
+  owns `(format, K)` pipelines (specialization `G = K/32`), `record` appends one batch-1 dispatch with inkling's
+  G1 default of 4 waves / 256 threads / 32 rows per workgroup and its push layout. Added `engine/src/selftest.rs`
+  and CLI `selftest-mmv --device --model`: one real tensor per distinct (type, rows, cols) among GPU-resident
+  weights, x from an LCG (seed 1, [-1, 1]), CPU `sdk/weights` dequant + f64 dot oracle, 20 timestamped
+  back-to-back dispatches per shape, and a decode-weighted average using executions/token (loop blocks twice).
+  `weights::Tensor` now carries its device address for the shader push constant.
+- **Hypothesis:** Inkling's batch-1 byte-oriented mmv6 decode is correct on every SenseNova shape without tuning;
+  per-shape bandwidth measured on card A will show where the 229.6 GB/s roofline is approached, with small tensors
+  expected to be launch-overhead bound.
+- **Setup:** CHERRY release build (`cargo build --release -p aux-sensenova-vulkan`, clean, no warnings); AUX1 card A
+  (`06:00.0`), pinned 6,194,171,072-byte GGUF on aux at `~/sensenova/models/`, `timeout 600`, binary copied to
+  `~/sensenova/bin/`, one run, exit 0. Tolerance 1e-4 on `max|y_gpu − y_ref| / max|y_ref|`.
+- **Result:** 14 distinct shapes (F32, IQ4_XS, `token_embd.weight` and `blk.56.*` excluded) — all PASS, max error
+  4.04e-7. Table (err, µs per dispatch, GB/s, % of 229.6 GB/s, mat-vecs/token):
+
+  | Type | rows×cols | Tensor | err | µs | GB/s | %bw | execs/token | Result |
+  |---|---:|---|---:|---:|---:|---:|---:|---|
+  | Q8_0 | 32×4096 | blk.0.ssm_alpha.weight | 1.25e-7 | 34.59 | 4.03 | 1.75% | 84 | PASS |
+  | Q8_0 | 1024×4096 | blk.11.attn_k.weight | 1.42e-7 | 43.18 | 103.22 | 44.95% | 28 | PASS |
+  | Q8_0 | 4096×4096 | blk.0.attn_gate.weight | 1.32e-7 | 129.28 | 137.89 | 60.05% | 7 | PASS |
+  | Q8_0 | 8192×4096 | blk.0.attn_qkv.weight | 2.32e-7 | 237.94 | 149.83 | 65.26% | 4 | PASS |
+  | Q4_K | 4096×4096 | blk.20.attn_gate.weight | 3.12e-7 | 83.68 | 112.78 | 49.12% | 30 | PASS |
+  | Q4_K | 4096×12288 | blk.10.ffn_down.weight | 3.04e-7 | 331.22 | 85.48 | 37.23% | 48 | PASS |
+  | Q4_K | 8192×4096 | blk.20.attn_qkv.weight | 2.20e-7 | 152.63 | 123.66 | 53.86% | 15 | PASS |
+  | Q4_K | 12288×4096 | blk.52.ffn_gate.weight | 2.65e-7 | 209.95 | 134.85 | 58.73% | 8 | PASS |
+  | Q4_K | 248320×4096 | output.weight | 2.41e-7 | 3787.51 | 151.06 | 65.79% | 1 | PASS |
+  | Q5_K | 4096×4096 | blk.10.attn_gate.weight | 2.42e-7 | 90.45 | 127.52 | 55.54% | 61 | PASS |
+  | Q5_K | 4096×12288 | blk.52.ffn_down.weight | 3.38e-7 | 351.00 | 98.58 | 42.94% | 4 | PASS |
+  | Q5_K | 8192×4096 | blk.10.attn_qkv.weight | 2.74e-7 | 163.85 | 140.79 | 61.32% | 37 | PASS |
+  | Q5_K | 12288×4096 | blk.0.ffn_gate.weight | 4.04e-7 | 225.66 | 153.34 | 66.79% | 40 | PASS |
+  | Q6_K | 4096×12288 | blk.0.ffn_down.weight | 2.23e-7 | 363.40 | 113.61 | 49.48% | 4 | PASS |
+
+  Decode-weighted: 6,372,491,264 bytes / 55,600.63 µs over 371 mat-vecs/token = 114.61 GB/s =
+  **49.92 %** of 229.6 GB/s. Below 50 % bandwidth (as expected for short K or tiny tensors): Q8_0 32×4096
+  (1.75 %, launch-bound), Q8_0 1024×4096 (44.95 %), Q4_K 4096×12288 (37.23 %), Q4_K 4096×4096 (49.12 %),
+  Q5_K 4096×12288 (42.94 %), Q6_K 4096×12288 (49.48 %).
+- **Verdict:** ADOPTED
+- **Why:** The port passes the external CPU oracle on every distinct resident shape (worst relative error 4e-7,
+  250x inside tolerance), and the weighted byte/time arithmetic matches an independent count from `tensors.md`
+  (6,372,491,264 bytes, 371 mat-vecs/token). No kernel selection beyond inkling's defaults was introduced.
+- **Reopen if:** A regenerated model adds a shape with `K % 256 != 0`, a new quant type, or an IQ4_XS mat-vec
+  (W4.2); or a tuned launch parameter shall replace the 4-wave default.
+- **Commit:** n/a (supervisor commits)
+
+---
+
+## L-006 · W4.2 IQ4_XS decode mat-vec in mmv6
+
+- **Date:** 2026-11-25
+- **Change:** Added `FMT_IQ4_XS` (13) to `shaders/dq.glsl` (generic 8-value decode) and an IQ4_XS branch to
+  `shaders/mmv6.comp`'s `group_dot`: lane `ib` owns sub-block `ib` of each 256-value / 136-byte super-block, reads
+  its `ls` scale once (`d * (ls - 32)`), and dots the 16 low / high codebook nibbles with the lane's 32 activations.
+  `engine/src/tables.rs` builds the ggml codebook buffer from `sdk/weights` (inkling's technique); `MatVec::new`
+  uploads it once to the device and passes its address in the push constant, with `mmv6_spec` staging the 16 IQ4_NL
+  values into LDS per workgroup (`TLDS = 1`). `matvec.rs` registers IQ4_XS (256 values / 136 B) and `selftest.rs`
+  includes it in the automatic per-shape case list; W4.1's tolerance, LCG input and 20-dispatch timing are unchanged.
+- **Hypothesis:** IQ4_XS can use the same 8-lane wave layout and padded-LDS activations as the K-quants, with the
+  signed 16-entry codebook read from a device table staged to LDS (a GLSL const array would spill to scratch on
+  gfx803); correctness against the SDK CPU dequantizer should hold at the existing 1e-4 relative tolerance.
+- **Setup:** CHERRY release build (`cargo build --release -p aux-sensenova-vulkan`, clean, no warnings); AUX1 card A
+  (`06:00.0`), pinned 6,194,171,072-byte GGUF, `timeout 600`, binary copied to `~/sensenova/bin/`, one final run,
+  exit 0. Kernel record: `bespoke-infer/kernel-kb/records/2026-11-25_iq4xs-mmv6_attempt01.md`.
+- **Result:** All 15 distinct shapes PASS (worst relative error 4.04e-7 outside IQ4_XS). IQ4_XS line:
+
+  | Type | rows×cols | Tensor | err | µs | GB/s | %bw | execs/token | Result |
+  |---|---:|---|---:|---:|---:|---:|---:|---|
+  | IQ4_XS | 12288×4096 | blk.12.ffn_gate.weight | 1.22e-7 | 290.65 | 92.00 | 40.07% | 64 | PASS |
+
+  Decode-weighted: 8,083,767,296 bytes / 74,151.08 µs over 435 mat-vecs/token = 109.02 GB/s =
+  **47.48 %** of 229.6 GB/s (down from 49.92 % with the 371 IQ4_XS-free mat-vecs/token of L-005). IQ4_XS is just
+  above 40 % of the measured ceiling; the other sub-40 % shapes are the same as in L-005. Two oracle-caught draft
+  bugs were fixed before the final run: a missing nibble mask on the fourth byte (`v >> 24 & 15`) and treating
+  `xv`'s index as a float rather than a vec4 index (`xo + i` / `xo + 4 + i`, not `2i / 2i+1`).
+- **Verdict:** ADOPTED
+- **Why:** IQ4_XS now passes the external CPU dequantization oracle on its real tensor shape at 1.22e-7 (820x
+  inside tolerance) without changing any existing format's error, and the weighted byte / execution count matches
+  `tensors.md` (855,638,016 IQ4_XS bytes, 32 tensors × 2 loop executions = 64 mat-vecs/token). No tuning was done.
+- **Reopen if:** A regenerated model changes IQ4_XS block layout, a fused decode path replaces mmv6, or tuning is
+  requested for the 40 % bandwidth point.
+- **Commit:** n/a (supervisor commits)

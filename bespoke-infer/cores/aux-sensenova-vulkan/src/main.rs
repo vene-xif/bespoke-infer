@@ -52,6 +52,13 @@ enum Cmd {
         #[arg(long, default_value_t = 512)]
         chunk: u32,
     },
+    /// Selftest G1: batch-1 decode mat-vec vs CPU dequant reference, timed on the GPU for every distinct shape.
+    SelftestMmv {
+        #[arg(long, default_value = "06:00.0")]
+        device: String,
+        #[arg(long, value_name = "GGUF")]
+        model: PathBuf,
+    },
 }
 
 fn main() -> Result<()> {
@@ -62,5 +69,6 @@ fn main() -> Result<()> {
         Cmd::FmaPeak { device, variant } => bespoke_aux_sensenova::probe::fma_peak(&device, variant.as_deref()),
         Cmd::LoadCheck { device, model, samples } => bespoke_aux_sensenova::weights::load_check(&device, &model, samples),
         Cmd::PoolCheck { device, model, ctx, chunk } => bespoke_aux_sensenova::pools::pool_check(&device, &model, ctx, chunk),
+        Cmd::SelftestMmv { device, model } => bespoke_aux_sensenova::selftest::run(&device, &model),
     }
 }
