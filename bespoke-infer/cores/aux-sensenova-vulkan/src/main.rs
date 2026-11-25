@@ -59,6 +59,19 @@ enum Cmd {
         #[arg(long, value_name = "GGUF")]
         model: PathBuf,
     },
+    /// Compare the single-token GDN attention sublayer against the fork's per-position activation dumps.
+    LayerCheck {
+        #[arg(long, default_value = "06:00.0")]
+        device: String,
+        #[arg(long, value_name = "GGUF")]
+        model: PathBuf,
+        #[arg(long, value_name = "DIR")]
+        refs: PathBuf,
+        #[arg(long, default_value = "0,1,2")]
+        layers: String,
+        #[arg(long, default_value = "gdn")]
+        part: String,
+    },
 }
 
 fn main() -> Result<()> {
@@ -70,5 +83,9 @@ fn main() -> Result<()> {
         Cmd::LoadCheck { device, model, samples } => bespoke_aux_sensenova::weights::load_check(&device, &model, samples),
         Cmd::PoolCheck { device, model, ctx, chunk } => bespoke_aux_sensenova::pools::pool_check(&device, &model, ctx, chunk),
         Cmd::SelftestMmv { device, model } => bespoke_aux_sensenova::selftest::run(&device, &model),
+        Cmd::LayerCheck { device, model, refs, layers, part } => {
+            let list = layers.split(',').map(|s| s.trim().parse::<usize>()).collect::<std::result::Result<Vec<_>, _>>()?;
+            bespoke_aux_sensenova::gdn::run(&device, &model, &refs, &list, &part)
+        }
     }
 }

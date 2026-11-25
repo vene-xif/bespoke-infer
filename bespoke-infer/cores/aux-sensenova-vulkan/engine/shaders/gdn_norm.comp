@@ -1,0 +1,49 @@
+#version 460
+// GDN norms. N is a specialization constant: 4096 (attention input RMSNorm) or 128 (per-head Q/K L2 norm and
+// mode 0 = x / sqrt(sum(x^2) + eps), mode 1 = x / sqrt(mean(x^2) + eps).
+// The fork's build_gdn_l2_norm(eps/N) followed by scale 1/sqrt(N) is mode 0 with eps = f_norm_rms_eps.
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint N = 4096u;
+
+layout(push_constant, scalar) uniform P {
+    uint64_t x, w, y, z;
+    float eps;
+    uint mode;   // 0: L2, 1: RMS
+    uint has_w;  // multiply by a per-feature weight
+    uint gated;  // multiply by silu(z) (gated output norm)
+    uint64_t gy; // gated output, when gated != 0
+    uint64_t raw; // pre-weight normalized output (the fork's "norm" callback point)
+} p;
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint base = (gid / N) * N;
+    uint pos = gid % N;
+    float v[64];
+    uint n = 0;
+    for (uint i = pos; i < N; i += 64u) {
+        v[n++] = ldf(p.x, base + i);
+    }
+    float ss = 0.0;
+    for (uint i = 0u; i < n; ++i) {
+        ss += v[i] * v[i];
+    }
+    ss = wg_sum(ss);
+    float denom = p.mode == 0u ? sqrt(ss + p.eps) : sqrt(ss / float(N) + p.eps);
+    for (uint i = 0u; i < n; ++i) {
+        uint k = pos + i * 64u;
+        float val = v[i] / denom;
+        if (p.gated != 0u) {
+            stf(p.raw, base + k, val);
+        }
+        if (p.has_w != 0u) {
+            val *= ldf(p.w, k); // weights are per-head [128]; the attention norm uses [4096] with base=0
+        }
+        stf(p.y, base + k, val);
+        if (p.gated != 0u) {
+            float g = ldf(p.z, base + k);
+            stf(p.gy, base + k, val * g / (1.0 + exp(-g)));
+        }
+    }
+}

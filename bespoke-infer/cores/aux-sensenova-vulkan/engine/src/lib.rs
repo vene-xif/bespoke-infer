@@ -9,6 +9,7 @@ pub mod probe;
 pub mod matvec;
 pub mod tables;
 pub mod selftest;
+pub mod gdn;
 
 pub mod spirv {
     include!(concat!(env!("OUT_DIR"), "/spirv.rs"));

@@ -203,3 +203,91 @@ none
 - **Reopen if:** A regenerated model changes IQ4_XS block layout, a fused decode path replaces mmv6, or tuning is
   requested for the 40 % bandwidth point.
 - **Commit:** n/a (supervisor commits)
+
+---
+
+## L-007 · W5.1 Single-token GDN attention sublayer, checked against the fork's dumps
+
+- **Date:** 2026-11-25
+- **Change:** Added `src/gdn.rs` and five f32 wave64 shaders (`gdn_norm`, `gdn_conv`, `gdn_gates`, `gdn_step`,
+  `gdn_add`) implementing one token of the GDN attention half for physical layers 0-2: input → `attn_norm` →
+  QKV/z/beta/alpha mat-vecs → conv1d step → Q/K L2 norm → gates → delta-rule state update → gated norm →
+  `ssm_out` projection → residual. Projections use `MatVec` (W4); state/conv use `Pools` slots (W3.2). Added the
+  CLI `layer-check --device <pci> --model <gguf> --refs <dir> --layers 0,1,2 --part gdn`, which resets the state,
+  steps 24 tokens in order and compares every intermediate with a dump counterpart. Kernel record:
+  `bespoke-infer/kernel-kb/records/2026-11-25_gdn-single-token_attempt01.md`.
+- **Hypothesis:** The fork's source + per-position f32 dumps pin the semantics closely enough that a step-by-step
+  f32 port matches every intermediate within 5e-3, including the recurrent state and `attn_residual`.
+- **Setup:** CHERRY release build (`cargo build --release -p aux-sensenova-vulkan`, clean, no warnings), AUX1 card A
+  (`06:00.0`), binary copied to `~/sensenova/bin/`, `timeout 600`, refs at `~/sensenova/refs/gdn`. One final run,
+  exit 0, no GPU hang. Bring-up ran one stage at a time, comparing each stage before adding the next.
+- **Result:** PASS: 24 tensors × 24 positions × 3 layers. Worst relative L2 over all positions/layers:
+
+  | Tensor (dump name) | worst rel_l2 | Tensor (dump name) | worst rel_l2 |
+  |---|---:|---|---:|
+  | `attn_norm` | 2.10e-7 | `conv_input_window` | 1.05e-6 |
+  | `linear_attn_qkv_mixed` | 1.13e-6 | `conv_output_raw` | 8.73e-7 |
+  | `z` | 1.11e-6 | `conv_output_silu` | 1.33e-6 |
+  | `alpha` | 1.83e-6 | `q_conv` / `k_conv` | 1.28e-6 / 1.43e-6 |
+  | `beta` | 2.01e-6 | `v_conv_predelta` | 1.46e-6 |
+  | `a_softplus` | 3.08e-6 | `q_conv_predelta` / `k_conv_predelta` | 1.19e-6 / 1.28e-6 |
+  | `gate` | 2.23e-6 | `conv_state_last` (after token 23) | 9.11e-7 |
+  | `beta_sigmoid` | 9.20e-7 | `attn_output` | 2.34e-6 |
+  | `state_predelta` (before token 0) | 0 | `new_state` (after token 23) | 1.13e-6 |
+  | `norm-#2` (pre-weight gated norm) | 1.03e-6 | `final_output` | 1.08e-5 |
+  | `linear_attn_out` | 6.27e-6 | `attn_residual` | 2.14e-6 |
+
+  `conv_state_update` is not compared: the fork's dump callback sees the zero-initialized destination view, not the
+  copied window. The equivalent states are checked through `conv_input_window` (rows p..p+3) and `conv_state_last`.
+- **Fork semantics pinned:** QKV = `attn_qkv.weight` (8192 rows), z = `attn_gate.weight`, beta/alpha = 32-row
+  Q8_0 projections; `gate = softplus(alpha + ssm_dt.bias) * ssm_a` (ssm_a is stored as `-exp(A_log)`),
+  `beta_sigmoid = sigmoid(beta)`. Conv state holds three taps oldest-first, kernel is F32 [4,8192] with tap fastest,
+  SiLU after the convolution, then shift; the conv dumps are channel-major ([tap,channel], ne0 fastest). Q/K use
+  `x/sqrt(sum(x^2)+1e-6)` per 128-dim head (`rms_norm(eps/N)` then `1/sqrt(N)`); 16 key heads map to 32 value heads by
+  `h % 16` (no repeat in the fused path). State is transposed (`state[j*128+i] = S[i][j]`); update is scalar decay
+  `exp(gate[h])`, `d = (v - decay*S*k)*beta`, `S += k*d`, output `S*q/sqrt(128)` using the post-update state.
+  Gated norm: raw RMSNorm eps 1e-6 (the `norm` callback fires before the weight multiply), then per-head 128-value
+  `ssm_norm.weight`, then `silu(z)`; heads flatten head-major into `final_output`, then `ssm_out` + layer input.
+- **Bugs found and fixed, in pipeline order:** (1) dump rows were decoded assuming [width,T], but [feature,head,T]
+  dumps needed a generic last-non-singleton token axis; (2) conv dumps are channel-major, not tap-major;
+  (3) the Q/K L2 denominator used `eps*N` instead of the fork's `eps`, causing 2e-2 errors on low-norm heads;
+  (4) `new_state` was read before the final state copy was recorded; (5) GLSL reserved name `out` broke compilation;
+  (6) `ssm_norm.weight` was indexed with the 4096-wide head offset (out of bounds → NaN), and the comparator let
+  NaNs pass because `NaN > tolerance` is false — the comparator now rejects non-finite values; (7) `norm-#2` is
+  pre-weight, so the check now compares a dedicated raw-norm output; (8) during cleanup, writing the weighted norm
+  and gated output to one address lost the gated result, and `STATE/8` sized `attn_output` as 65536 floats instead
+  of 4096 — both fixed before the final run.
+- **Verdict:** ADOPTED as a correctness oracle for this sublayer.
+- **Why:** Every intermediate, including the 2 MiB per-layer recurrent state, matches an external fork dump at
+  1e-5 or better (500x inside tolerance), with explicit finite-value checks. No FFN, loop/mHC, prefill, batching or
+  performance path is implied by this result.
+- **Reopen if:** A regenerated model changes the GDN head/state layout or eps, the fork's fused GDN path changes,
+  or single-token decode needs timing/tuning rather than correctness.
+- **Commit:** n/a (supervisor commits)
+
+### Race follow-up (2026-11-26) — GTT scratch hand-off
+
+- **Symptom:** the supervisor's four reruns of the same binary gave 2 PASS / 2 FAIL; a local eight-run repro gave
+  5 PASS / 3 FAIL. Failures were random in layer/position, always numeric (`bad=0`), and the first diverging tensor
+  was always `final_output`; `attn_output` and `gated_norm (pre-weight)` always passed. `linear_attn_out` and
+  `attn_residual` failed only as downstream consumers of the bad `final_output`.
+- **Checks, in the requested order:** (1) `gdn_norm.comp` has one reduction per invocation; with WGS 64 the
+  `wg_sum` helper takes its `gl_NumSubgroups == 1` `subgroupAdd` path, so it neither writes nor reuses the shared
+  `wg_red` array here — no LDS write/read barrier is missing, and every lane runs the same loop count. (2) `Rec`
+  emits a full `SHADER_WRITE|TRANSFER_WRITE → SHADER_READ|WRITE` barrier after every dispatch, including between
+  `gdn_step → gdn_norm` and `gdn_norm → mmv6(wsout)`; injecting more barriers cannot change an already-pending one,
+  and `RADV_DEBUG=syncshaders` on the old binary made failures *more* frequent (3 PASS / 5 FAIL in eight runs), so
+  this is not a shader-instruction or dispatch-barrier bug. (3) Every `Buf` field is a disjoint bump allocation from
+  one arena; `final_out`, `gnorm`, `gnorm_raw`, `lin_out` and `residual` do not overlap.
+- **Root cause:** the intermediates lived in `Place::Host` (GTT: host-coherent system RAM). The
+  `gdn_norm → ssm_out mat-vec` GPU→GPU read of `final_out` from GTT was intermittently stale on gfx803 despite the
+  full barrier; the later host readback after the fence was always correct, which is why only the tensors derived
+  from that hand-off failed. Moving the intermediate arena to `Place::Device` (VRAM, `DEVICE_LOCAL|HOST_VISIBLE|
+  HOST_COHERENT`, the same memory type the W4 mat-vec selftest uses) removes the stale hand-off. The comparator now
+  rejects non-finite values from either side, so a NaN/Inf can no longer be scored as a PASS.
+- **Proof:** clean release build, no warnings. 20 fresh `layer-check --layers 0,1,2 --part gdn` processes on AUX1
+  card A: **20/20 PASS**, worst rel_l2 over all 20 runs **3.081e-6**. Five more fresh processes under
+  `RADV_DEBUG=syncshaders` (option present in Mesa 26.0.3's `libvulkan_radeon.so`): **5/5 PASS**, worst **3.081e-6**.
+  No GPU hang. With device-local scratch, `final_output` and `linear_attn_out` worst-case errors are 2.14e-6 and
+  2.48e-6 (the older 1.08e-5 / 6.27e-6 rows above came from the GTT-scratch build); `a_softplus` at 3.08e-6 is now
+  the largest value in the table.
