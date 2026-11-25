@@ -32,6 +32,26 @@ enum Cmd {
         #[arg(long, value_parser = ["fma", "mad", "mac"])]
         variant: Option<String>,
     },
+    /// Load all decode weights onto one card, print VRAM accounting and verify sampled tensors byte for byte.
+    LoadCheck {
+        #[arg(long, default_value = "06:00.0")]
+        device: String,
+        #[arg(long, value_name = "GGUF")]
+        model: PathBuf,
+        #[arg(long, default_value_t = 10)]
+        samples: usize,
+    },
+    /// Allocate KV/GDN/scratch pools for one slot, print VRAM accounting and verify state zeroing + readback.
+    PoolCheck {
+        #[arg(long, default_value = "06:00.0")]
+        device: String,
+        #[arg(long, value_name = "GGUF")]
+        model: PathBuf,
+        #[arg(long, default_value_t = 65536)]
+        ctx: u32,
+        #[arg(long, default_value_t = 512)]
+        chunk: u32,
+    },
 }
 
 fn main() -> Result<()> {
@@ -40,5 +60,7 @@ fn main() -> Result<()> {
         Cmd::Inventory { model, out } => inventory::run(&model, &out),
         Cmd::MemBw { device } => bespoke_aux_sensenova::probe::membw(&device),
         Cmd::FmaPeak { device, variant } => bespoke_aux_sensenova::probe::fma_peak(&device, variant.as_deref()),
+        Cmd::LoadCheck { device, model, samples } => bespoke_aux_sensenova::weights::load_check(&device, &model, samples),
+        Cmd::PoolCheck { device, model, ctx, chunk } => bespoke_aux_sensenova::pools::pool_check(&device, &model, ctx, chunk),
     }
 }

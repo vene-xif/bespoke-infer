@@ -3,6 +3,8 @@
 
 pub mod gpu;
 pub mod inventory;
+pub mod weights;
+pub mod pools;
 pub mod probe;
 
 pub mod spirv {

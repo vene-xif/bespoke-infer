@@ -141,6 +141,8 @@ pub struct Gpu {
     pub ts_period: f64,
     /// the device can run wave64 (GCN); otherwise its native subgroup size is used
     pub wave64: bool,
+    /// VK_EXT_memory_budget was exposed and enabled (heap usage query available).
+    pub budget: bool,
 }
 
 impl Gpu {
@@ -177,7 +179,14 @@ impl Gpu {
         // external_memory_host: kept for host imports; external_memory_fd + dma_buf: the inter-card exchange area is
         // GTT memory exported by card A and imported by card B (a regular BO: imported host memory is revalidated by
         // the kernel on every submission, ~14 us per MB)
-        let exts = [c"VK_EXT_external_memory_host".as_ptr(), c"VK_KHR_external_memory_fd".as_ptr(), c"VK_EXT_external_memory_dma_buf".as_ptr()];
+        let budget = unsafe { ii.enumerate_device_extension_properties(pdev)? }
+            .iter()
+            .any(|p| unsafe { CStr::from_ptr(p.extension_name.as_ptr()) }.to_bytes() == b"VK_EXT_memory_budget");
+        let mut exts: Vec<*const std::ffi::c_char> =
+            vec![c"VK_EXT_external_memory_host".as_ptr(), c"VK_KHR_external_memory_fd".as_ptr(), c"VK_EXT_external_memory_dma_buf".as_ptr()];
+        if budget {
+            exts.push(c"VK_EXT_memory_budget".as_ptr());
+        }
         let info = vk::DeviceCreateInfo::default()
             .enabled_extension_names(&exts)
             .queue_create_infos(&qinfo)
@@ -222,6 +231,7 @@ impl Gpu {
             pipes: Default::default(),
             ts_period,
             wave64,
+            budget,
         })
     }
 
@@ -387,6 +397,21 @@ impl Gpu {
             .map(|i| mp.memory_heaps[i].size)
             .max()
             .unwrap_or(0)
+    }
+
+    /// (heap usage, driver budget) of the device-local heap via VK_EXT_memory_budget, when available.
+    pub fn vram_budget(&self) -> Option<(u64, u64)> {
+        if !self.budget {
+            return None;
+        }
+        let mp = &self.mem_props;
+        let hi = (0..mp.memory_heap_count as usize)
+            .filter(|&i| mp.memory_heaps[i].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+            .max_by_key(|&i| mp.memory_heaps[i].size)?;
+        let mut b = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut p2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut b);
+        unsafe { self.inst.instance.get_physical_device_memory_properties2(self.pdev, &mut p2) };
+        Some((b.heap_usage[hi], b.heap_budget[hi]))
     }
 
     /// (used, total) VRAM bytes as the kernel driver reports them (amdgpu sysfs), all processes included.
