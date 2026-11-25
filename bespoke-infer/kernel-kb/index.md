@@ -28,3 +28,4 @@ records/2026-11-23_inkling2-mmv5-iq-group_attempt01.md | gfx803 | refine | lane 
 records/2026-11-23_inkling2-mmv6-iq-group-padded_attempt01.md | gfx803 | refine | lane per 32-weight group, x padded in LDS: expert mat-vecs 1.9-2.2x, decode 63 -> 51 ms/token
 hardware/gfx803/aux1-power.md | gfx803 | aux1 | card B compute-ring hangs under heavy prefill at 100 W: power (shared PCIe cable, low-voltage BIOS curve); 85 W cap
 hardware/gfx803/submit-cost.md | gfx803 | aux1 | userptr imports cost ~14 us/MB per submit; shared dma-buf serializes devices; host-copy hand-off instead; grid barrier only 0.5 us cheaper than a dispatch
+records/2026-11-25_gfx803-fma-vs-mac-peak_attempt01.md | gfx803 | refine | GLSL fma()/acc*x+y lower to v_mul+v_add (3.04 TFLOPS); acc += a*b emits v_mac_f32 (5.39 TFLOPS, 87.3 %)

@@ -7,4 +7,7 @@ version.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+ash = "0.38"
+half.workspace = true
+libc = "0.2"
 bespoke-sdk-weights = { path = "../../../sdk/weights" }

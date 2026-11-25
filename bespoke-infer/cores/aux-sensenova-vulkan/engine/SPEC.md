@@ -3,7 +3,7 @@
 > Input artifact (DESIGN §5.4a). The requirements this module starts from. Change only deliberately, and bump the
 > version on every change. Every section is required. Write "none" rather than deleting a section.
 
-**Version:** 1 · **Status:** adopted · **Owner review:** pending | 2026-11-25, pending
+**Version:** 2 · **Status:** adopted · **Owner review:** pending | 2026-11-25, pending
 
 ## Purpose
 
@@ -41,9 +41,18 @@ byte-accounting line matches the file size. Runs on the host; no GPU queue is in
 
 ## Performance
 
-- **Targets:** none for the host-only inventory (single sequential mmap pass).
-- **Roofline ceiling:** none; P2 will measure bandwidth/compute ceilings for the kernels.
-- **Measured how:** none.
+- **Targets (inventory):** none for the host-only inventory (single sequential mmap pass).
+- **Roofline ceiling:** 229.6 GB/s median memory bandwidth (229.8 best) and 5.39 TFLOPS fp32 with `v_mac_f32`, measured on AUX1 card A (`ceilings.md`).
+- **Measured how:** GPU-timestamp `mem-bw` / `fma-peak` probes; byte and FLOP accounting in `budget.md`.
+
+### Targets
+
+Batch 1, one RX 580 (card A), at 85 % of the measured ceilings (229.6 GB/s memory, 5.39 TFLOPS `v_mac_f32`):
+
+- **Decode:** 42.49 ms/token (23.53 tok/s) at depth 0; 45.05 ms/token (22.20 tok/s) at 16k;
+  52.72 ms/token (18.97 tok/s) at 64k. No MTP, q8_0 KV, f32 GDN state.
+- **Prefill:** 170.5 tok/s at 4k prompt; 151.9 tok/s at 32k prompt (batched weight reuse, `acc += a*b` GEMMs).
+- Fork baseline (W1.1): 15.6 tok/s decode; 77 tok/s prefill at a 32-token prompt (not comparable to 4k/32k).
 
 ## Constraints
 
@@ -61,3 +70,4 @@ byte-accounting line matches the file size. Runs on the host; no GPU queue is in
 | Version | Date | Change | Why |
 |---|---|---|---|
 | 1 | 2026-11-25 | initial: P0 crate skeleton + tensor inventory | W0.1/W0.3 gate needs a written inventory before weight loading |
+| 2 | 2026-11-25 | added measured rooflines and decode/prefill targets | W2.2 budget needs pinned targets in the performance spec |
