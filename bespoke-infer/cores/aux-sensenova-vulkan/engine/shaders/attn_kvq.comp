@@ -1,0 +1,39 @@
+#version 460
+// Quantize one token's post-RoPE K and raw V into the q8_0 KV pool, exactly as ggml's
+// quantize_row_q8_0_ref: per 32 values, d = amax/127 stored as f16, q = roundf(x/d) as i8.
+// One workgroup per token; lanes 0..31 own one 32-value block in K and the matching block in V.
+#include "common.glsl"
+layout(local_size_x = 64) in;
+
+layout(push_constant, scalar) uniform P {
+    uint64_t k, v, kpool, vpool;
+    uint pos;
+} p;
+
+void store_block(uint64_t pool, uint block, float src[32]) {
+    float amax = 0.0;
+    for (uint j = 0u; j < 32u; ++j) amax = max(amax, abs(src[j]));
+    float d = amax / 127.0;
+    float id = d != 0.0 ? 1.0 / d : 0.0;
+    uint64_t dst = pool + uint64_t(p.pos) * 1088ul + uint64_t(block) * 34ul;
+    U16(dst).v[0] = uint16_t(packHalf2x16(vec2(d, 0.0)) & 0xFFFFu);
+    for (uint j = 0u; j < 32u; ++j) {
+        float x = src[j] * id;
+        I8(dst + 2ul + j).v[0] = int8_t(sign(x) * floor(abs(x) + 0.5));
+    }
+}
+
+void main() {
+    uint block = gl_LocalInvocationID.x;
+    if (block >= 32u) return;
+    uint head = block / 8u;
+    uint dim = (block % 8u) * 32u;
+    float kv[32], vv[32];
+    for (uint j = 0u; j < 32u; ++j) {
+        uint64_t sbase = uint64_t(p.pos) * 1024u + uint64_t(head) * 256u + dim;
+        kv[j] = ldf(p.k, sbase + j);
+        vv[j] = ldf(p.v, sbase + j);
+    }
+    store_block(p.kpool, block, kv);
+    store_block(p.vpool, block, vv);
+}

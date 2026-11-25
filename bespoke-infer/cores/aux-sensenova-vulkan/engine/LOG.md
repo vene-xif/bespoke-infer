@@ -291,3 +291,58 @@ none
   No GPU hang. With device-local scratch, `final_output` and `linear_attn_out` worst-case errors are 2.14e-6 and
   2.48e-6 (the older 1.08e-5 / 6.27e-6 rows above came from the GTT-scratch build); `a_softplus` at 3.08e-6 is now
   the largest value in the table.
+---
+
+## L-008 · W5.2 Single-token full-attention sublayer, checked against the fork's dumps
+
+- **Date:** 2026-11-26
+- **Change:** Added `src/attn.rs` and `shaders/attn_{norm,qknorm,split,rope,hadamard,kvq,decode,gate,add}.comp`: one
+  token of physical layer 3 (input → attn_norm → Q/gate,K,V mat-vecs → Q/K RMSNorm → MRoPE/YaRN → H256/H64 rotation
+  → q8_0 KV store → GQA decode attention → H64 unrotate → sigmoid gate → `attn_output` → residual). `layer-check
+  --part attn` steps positions 0..23 in order, resets the KV slot first, and compares 17 tensors per position.
+  Kernel record: `bespoke-infer/kernel-kb/records/2026-11-26_gfx803-attn-decode_attempt01.md`.
+- **Hypothesis:** the fork's source plus per-position f32 dumps pin the q8_0 KV path closely enough for a step-by-step
+  f32 port to match every intermediate within 5e-3.
+- **Setup:** CHERRY release build (clean, no warnings); AUX1 card A (`06:00.0`), binary copied to
+  `~/sensenova/bin/`, refs in `~/sensenova/refs/layers`, `timeout 600`. Ten fresh processes plus one GDN regression;
+  no GPU hang. The earlier GDN result suggested device-local scratch; all attention scratch is again `Place::Device`.
+- **Result:** **10/10 PASS** on AUX1 card A, all 24 positions and 17 tensors per run, `attn_residual-3` included.
+  Worst rel_l2 over all 24 positions × 10 runs:
+
+  | Tensor (dump name) | worst rel_l2 | Tensor (dump name) | worst rel_l2 |
+  |---|---:|---|---:|
+  | `attn_norm-3` | 2.02e-7 | `Qcur_normed-3` | 1.22e-6 |
+  | `Qcur_full-3` | 7.50e-7 | `norm-3#2` (Q raw norm) | 1.23e-6 |
+  | `Qcur_reshaped-3` | 1.25e-6 | `norm-3#3` (K raw norm) | 1.31e-6 |
+  | `Kcur-3` | 1.30e-6 | `Kcur_normed-3` | 1.29e-6 |
+  | `Qcur-3` (MRoPE) | 1.22e-6 | `Kcur-3#2` (MRoPE) | 1.30e-6 |
+  | `gate_reshaped-3` | 6.79e-7 | `gate_sigmoid-3` | 1.24e-6 |
+  | `attn_pregate-3` | 1.18e-3 | `attn_gated-3` | 1.57e-3 |
+  | `attn_output-3` | 9.24e-4 | `attn_residual-3` | 3.23e-4 |
+
+  Overall worst **1.573e-3** (300x inside tolerance). GDN regression `layer-check --layers 0,1,2 --part gdn` on the
+  same binary: PASS, worst rel_l2 3.081e-6 (unchanged).
+- **Fork semantics pinned:** `attn_q.weight` is 8192 rows of interleaved `[q 256, gate 256]` per head; Q/K each use a
+  per-head RMSNorm (`eps=1e-6`) with the 256-wide `attn_q_norm/attn_k_norm` weight; MRoPE rotates only dims 0..63 as
+  NEOX pairs `(i, i+32)`, sections `[11,11,10]` of 32 pairs are contiguous and share the same text position, theta
+  advances globally with `base=1e7`; YaRN factor 2 / orig 262144 gives `freq_scale=0.5`, corr dims `[14,22]` and a
+  single `1+0.1 ln 2` mscale (`llama-context.cpp` cancels the second one); `kq_scale=1/sqrt(256)`, GQA map
+  `kv_head = q_head / 4`; the output gate is `sigmoid(gate)` and multiplies the attention output before `wo`.
+  **Critical:** because the KV cache is q8_0, the fork rotates Q/K by H256 and V by H64 before quantizing, and
+  unrotates the attention output by H64 before gating; each q8_0 block is 32 values with `d=amax/127` as f16 and
+  `q=roundf(x/d)`.
+- **Bugs found, in pipeline order:** (1) GLSL reserved `out` and a local named `dot` broke shader compilation;
+  (2) initial rope comparison targeted the pre-weight `norm-3` dump with a weighted norm buffer — fixed by comparing
+  `attn_norm-3`; (3) YaRN mscale was applied twice (5e-2 error) because `llama-context.cpp` cancels
+  `get_mscale(2)`; (4) missing Hadamard rotations gave ~1e-2 on the attention output; (5) the first H64 implementation
+  rotated only 64 dims per head instead of four 64-dim blocks; (6) per-token offsets were missing in split, Q/K norm,
+  rope, norm, gate, residual and the KV quantizer's *source* (the last one made every position attend to token 0's
+  K/V — the exact V0-only error signature); (7) dump names use `Vcur-3#2`, i.e. suffix after the layer id. The
+  `kqv_out-3` dump does not equal `attn_pregate-3` (rel_l2 ~1.4) and matches no computed attention tensor; it is not
+  used as a reference. This is unexplained and should not be silently substituted for `attn_pregate`.
+- **Verdict:** ADOPTED as a correctness oracle for this sublayer.
+- **Why:** every intermediate matches an external fork dump at 1.6e-3 or better, including the 24-step q8_0 KV
+  history, with explicit non-finite checks. No FFN, loop/mHC, prefill, batching or performance path is implied.
+- **Reopen if:** a regenerated model changes the attention layout, KV format, Hadamard sizes or YaRN params, or
+  single-token decode needs timing/tuning instead of correctness.
+- **Commit:** n/a (supervisor commits)

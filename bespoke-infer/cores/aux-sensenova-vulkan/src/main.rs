@@ -85,7 +85,11 @@ fn main() -> Result<()> {
         Cmd::SelftestMmv { device, model } => bespoke_aux_sensenova::selftest::run(&device, &model),
         Cmd::LayerCheck { device, model, refs, layers, part } => {
             let list = layers.split(',').map(|s| s.trim().parse::<usize>()).collect::<std::result::Result<Vec<_>, _>>()?;
-            bespoke_aux_sensenova::gdn::run(&device, &model, &refs, &list, &part)
+            if part == "attn" {
+                bespoke_aux_sensenova::attn::run(&device, &model, &refs, &list, &part)
+            } else {
+                bespoke_aux_sensenova::gdn::run(&device, &model, &refs, &list, &part)
+            }
         }
     }
 }

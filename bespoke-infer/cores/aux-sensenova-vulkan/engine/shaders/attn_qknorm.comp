@@ -1,0 +1,30 @@
+#version 460
+// Per-head RMSNorm for the full-attention Q/K projections: y[h,d] = x[h,d] / sqrt(mean_d(x^2) + eps) * w[d].
+// raw receives the unweighted normalized value (the fork's "norm" callback point).
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint N = 256u;
+
+layout(push_constant, scalar) uniform P {
+    uint64_t x, w, y, raw;
+    float eps;
+    uint tok, heads;
+} p;
+
+void main() {
+    uint head = gl_GlobalInvocationID.x / N;
+    uint lane = gl_GlobalInvocationID.x % N;
+    uint64_t base = (uint64_t(p.tok) * p.heads + head) * N;
+    float v[4];
+    uint n = 0;
+    for (uint i = lane; i < N; i += 64u) v[n++] = ldf(p.x, base + i);
+    float ss = 0.0;
+    for (uint i = 0u; i < n; ++i) ss += v[i] * v[i];
+    float denom = sqrt(wg_sum(ss) / float(N) + p.eps);
+    for (uint i = 0u; i < n; ++i) {
+        uint d = lane + i * 64u;
+        float val = v[i] / denom;
+        stf(p.raw, base + d, val);
+        stf(p.y, base + d, val * ldf(p.w, d));
+    }
+}

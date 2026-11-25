@@ -1,0 +1,60 @@
+#version 460
+// Single-token decode attention over the q8_0 KV pool: 16 q heads, 4 kv heads (four consecutive q heads share
+// one kv head), causal keys 0..pos, softmax in f32. One workgroup per (query head, query token), 64 lanes:
+// phase 1 assigns one key per lane and dots all 256 dimensions; phase 2 reduces max/sum; phase 3 assigns four
+// output dimensions per lane and accumulates the V rows.
+#include "common.glsl"
+layout(local_size_x = 64) in;
+
+layout(push_constant, scalar) uniform P {
+    uint64_t q, kpool, vpool, dst;
+    uint pos;
+    float scale;
+} p;
+
+shared float score[64];
+
+vec4 dequant4(uint64_t pool, uint key, uint head, uint d) {
+    uint64_t row = pool + uint64_t(key) * 1088ul + uint64_t(head) * 272ul;
+    uint b = d / 32u;
+    uint64_t block = row + uint64_t(b) * 34ul;
+    float dq = f16_at(block);
+    uint off = 2u + d % 32u;
+    ivec4 q = ivec4(int(I8(block + off).v[0]), int(I8(block + off + 1u).v[0]),
+                    int(I8(block + off + 2u).v[0]), int(I8(block + off + 3u).v[0]));
+    return vec4(q) * dq;
+}
+
+void main() {
+    uint head = gl_WorkGroupID.x;
+    uint tok = p.pos;
+    uint lane = gl_LocalInvocationID.x;
+    uint g = head / 4u;
+    uint64_t qrow = (uint64_t(tok) * 16u + head) * 256u;
+
+    float s = -3.0e38;
+    if (lane <= p.pos) {
+        float acc = 0.0;
+        for (uint d = 0u; d < 256u; d += 4u) {
+            vec4 qv = V4(p.q + (qrow + d) * 4ul).v[0];
+            acc += dot(qv, dequant4(p.kpool, lane, g, d));
+        }
+        s = acc * p.scale;
+    }
+    score[lane] = s;
+    barrier();
+    float mx = wg_max(s);
+    float e = lane <= p.pos ? exp(score[lane] - mx) : 0.0;
+    float den = wg_sum(e);
+    barrier();
+
+    if (lane < 64u) {
+        uint d = lane * 4u;
+        vec4 acc = vec4(0.0);
+        for (uint key = 0u; key <= p.pos; ++key) {
+            float pr = exp(score[key] - mx) / den;
+            acc += pr * dequant4(p.vpool, key, g, d);
+        }
+        V4(p.dst + (qrow + d) * 4ul).v[0] = acc;
+    }
+}

@@ -1,0 +1,27 @@
+#version 460
+// Orthonormal Walsh-Hadamard transform used by the fork for quantized KV (n_rot_k = 256, n_rot_v = 64).
+// H is symmetric and H*H = I, so the same matrix rotates into and out of the cache basis.
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint N = 256u;
+
+layout(push_constant, scalar) uniform P {
+    uint64_t x, hmat, y;
+    uint tok;
+} p;
+
+void main() {
+    uint head = gl_WorkGroupID.x;
+    uint tok = p.tok;
+    uint lane = gl_LocalInvocationID.x;
+    for (uint block = 0u; block < 256u / N; ++block) {
+        uint64_t base = (uint64_t(tok) * gl_NumWorkGroups.x + head) * 256u + uint64_t(block) * N;
+        for (uint row = lane; row < N; row += 64u) {
+            float sum = 0.0;
+            for (uint col = 0u; col < N; ++col) {
+                sum += ldf(p.hmat, uint64_t(row) * N + col) * ldf(p.x, base + col);
+            }
+            stf(p.y, base + row, sum);
+        }
+    }
+}

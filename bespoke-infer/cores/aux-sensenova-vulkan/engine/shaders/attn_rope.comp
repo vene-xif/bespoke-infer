@@ -1,0 +1,44 @@
+#version 460
+// Fork's ggml_rope_multi (MRoPE, NEOX pairs, text-only positions) with YaRN from the GGUF hparams.
+// One workgroup per (token, head): 64 lanes; lanes 0..31 rotate pairs (i, i+32), the rest copy dims 64..255.
+// For text every MRoPE section uses the same position, so the three sections [11,11,10] differ only in the
+// theta index i; theta advances globally across all 32 rotated pairs (indep_sects is false for MROPE).
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint HEADS = 16u;
+
+layout(push_constant, scalar) uniform P {
+    uint64_t src, dst;
+    uint pos;
+    float freq_scale;   // 1 / yarn factor = 0.5
+    float ext_factor;   // 1
+    float attn_factor;  // 1 + 0.1*ln(2)
+    float theta_scale;  // freq_base ^ (-2/64)
+    float corr_low;     // 14
+    float corr_high;    // 22
+} p;
+
+void main() {
+    uint head = gl_WorkGroupID.x;
+    uint tok = p.pos;
+    uint64_t base = (uint64_t(tok) * HEADS + head) * 256u;
+    uint lane = gl_LocalInvocationID.x;
+    if (lane < 32u) {
+        float theta = float(p.pos);
+        for (uint j = 0u; j < lane; ++j) theta *= p.theta_scale;
+        float ramp = 1.0 - clamp((float(lane) - p.corr_low) / max(0.001, p.corr_high - p.corr_low), 0.0, 1.0);
+        float mix = ramp * p.ext_factor;
+        theta = theta * (p.freq_scale * (1.0 - mix) + mix);
+        float mscale = p.attn_factor * (p.ext_factor != 0.0 ? 1.0 + 0.1 * log(1.0 / p.freq_scale) : 1.0);
+        float c = cos(theta) * mscale;
+        float s = sin(theta) * mscale;
+        float x0 = ldf(p.src, base + lane);
+        float x1 = ldf(p.src, base + lane + 32u);
+        stf(p.dst, base + lane, x0 * c - x1 * s);
+        stf(p.dst, base + lane + 32u, x0 * s + x1 * c);
+    } else {
+        for (uint d = 64u + lane - 32u; d < 256u; d += 32u) {
+            stf(p.dst, base + d, ldf(p.src, base + d));
+        }
+    }
+}

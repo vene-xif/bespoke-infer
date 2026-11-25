@@ -1,0 +1,24 @@
+#version 460
+// RMSNorm of one token's 4096-wide hidden state: y = x / sqrt(mean(x^2)+eps) * w.
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t x, w, y;
+    float eps;
+    uint tok;
+} p;
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint64_t base = uint64_t(p.tok) * 4096u;
+    float v[64];
+    uint n = 0;
+    for (uint i = lane; i < 4096u; i += 64u) v[n++] = ldf(p.x, base + i);
+    float ss = 0.0;
+    for (uint i = 0u; i < n; ++i) ss += v[i] * v[i];
+    float denom = sqrt(wg_sum(ss) / 4096.0 + p.eps);
+    for (uint i = 0u; i < n; ++i) {
+        uint d = lane + i * 64u;
+        stf(p.y, base + d, v[i] / denom * ldf(p.w, d));
+    }
+}
