@@ -1,0 +1,16 @@
+[package]
+name = "aux-sensenova-vulkan"
+description = "Core: SenseNova-Loop-9B v3 GGUF on one RX 580 (engine in ./engine), tensor inventory"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "aux-sensenova-vulkan"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+bespoke-aux-sensenova = { path = "engine" }

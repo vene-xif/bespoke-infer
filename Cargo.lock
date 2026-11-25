@@ -114,6 +114,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "aux-sensenova-vulkan"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bespoke-aux-sensenova",
+ "clap",
+ "serde_json",
+]
+
+[[package]]
 name = "axum"
 version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -209,6 +219,14 @@ dependencies = [
  "half",
  "libc",
  "serde_json",
+]
+
+[[package]]
+name = "bespoke-aux-sensenova"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bespoke-sdk-weights",
 ]
 
 [[package]]
