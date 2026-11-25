@@ -1,0 +1,11 @@
+<|im_start|>user
+Turn the field notes below into a JSON array of readings. Each object needs `station`, `depth_cm` (integer), `temperature_c` (number), `salinity_psu` (number), and `note` (string or null). Drop any line that is a comment rather than a reading. Return only JSON.
+
+Stn BRE-2, 10 cm, 12.4 C, 31.2 psu, water clear
+Stn BRE-2, 30cm / 11.9C / 32.0 psu -- ripples
+# skip: calibration drift noticed after lunch
+Stn BRE-3, 10 cm, T=13.1, S=30.8, muddy
+station BRE-3 30 cm 12.7 C 31.6 psu (note unreadable)
+BRE-3, 60cm, 12.2C, 33.1, note: shell fragments<|im_end|>
+<|im_start|>assistant
+<think>

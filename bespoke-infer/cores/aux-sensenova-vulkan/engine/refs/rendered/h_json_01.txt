@@ -1,0 +1,16 @@
+<|im_start|>user
+Extract the invoice data into a single JSON object with keys `vendor`, `invoice_date` (YYYY-MM-DD), `net_eur` (number), `vat_eur` (number), `total_eur` (number), and `line_items` (array of objects with `description` and `amount_eur`). Ignore the marketing blurb. Return only JSON.
+
+--- BEGIN MESSY TEXT ---
+From: billing@baltic-lamp.fi  Subject: your order (again)
+Hi! Sorry for the duplicate note last week -- please ignore invoice INV-2261, it was cancelled.
+The correct one is INV-2264, dated 19 Nov 2026 (that's 2026-11-19 if your system prefers numbers).
+Baltic Lamp Oy supplied: 4 x oak desk lamp @ 89.50 = 358.00; 1 x spare glass shade = 42.00.
+Subtotal 400.00 EUR. VAT 25.5% -> 102.00 EUR. Please pay 502.00 EUR by 3 Dec.
+Our bank details are unchanged; the old IBAN in the previous email was a typo.
+--- END MESSY TEXT ---<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+

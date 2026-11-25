@@ -1,0 +1,36 @@
+{
+  "choices": [
+    {
+      "finish_reason": "stop",
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "**Kestrel Relay — summary**\n\n- **Purpose and scope:** A store-and-forward telemetry relay for unattended coastal stations (water level, temperature, salinity, battery). It buffers data locally so readings survive station outages and relay power loss. The document covers the envelope, ingest, shards and leases, storage, replication, replay, failure handling, and operating procedures — not the stations or forecasting apps.\n\n- **Envelope and trust model:** Envelopes use a 16-byte header plus CBOR payloads, with station-signed sequence numbers and payload hashes. The relay verifies signatures before acknowledging. Stations authenticate via short-lived relay certificates from an internal CA; operator actions use separate loopback-bound tokens and a management tunnel. Telemetry packets cannot alter routing or configuration.\n\n- **Ingest path and shard/lease mechanics:** UDP (port 7410) is the primary listener, with TCP (7411) as backup. A 4,096-buffer ring drops excess datagrams rather than blocking. Accepted envelopes go to a 16,384-entry writer queue with staged backpressure. Shards are ranges of station IDs assigned by a signed manifest; each relay must acquire a 30-second lease (renewed every 15 seconds) before writing. A 45-second quarantine window after handoffs prevents split streams and duplicate ownership.\n\n- **Storage, replication, and deduplication:** Envelopes are logged to a write-ahead log before being visible to readers, with payloads written to immutable 256 MiB (or 15-minute) segments. Segments are indexed by station and replicated asynchronously to one peer in a different failure domain. A per-station fingerprint window of 4,096 entries handles deduplication, with an index-based fallback for older duplicates.\n\n- **Replay, retention, and failure handling:** Consumers replay via a cursor (segment number plus offset) in batches of up to 512 envelopes. Raw data is retained 30 days on relays and copied to cold storage after 7 days. Compaction runs daily and avoids segments referenced by recent cursors, recording tombstones for removed segments. Failover relies on lease renewals and five-second peer heartbeats, with the lease duration bounding failover time.\n\n- **Operating practices and known limits:** Relays are upgraded one at a time, with manifest changes and binary upgrades kept separate. Monthly and quarterly backup drills verify replica checksums and simulate island relay loss. Known weaknesses include fixed 2-second station retries (no jitter), an in-memory fingerprint window that falls back to slower index checks after restarts, and missing dry-run tooling for lease-revoking manifest changes."
+      }
+    }
+  ],
+  "created": 1795643148,
+  "model": "/home/vene/sensenova/models/SenseNova-Loop-9B-8GB-v3.gguf",
+  "system_fingerprint": "b12019-cd78d552a",
+  "object": "chat.completion",
+  "usage": {
+    "completion_tokens": 563,
+    "prompt_tokens": 7439,
+    "total_tokens": 8002,
+    "prompt_tokens_details": {
+      "cached_tokens": 7435
+    }
+  },
+  "id": "chatcmpl-IpzGx6cygyMQknfCoJcK72MwBj3NvulO",
+  "timings": {
+    "cache_n": 7435,
+    "prompt_n": 4,
+    "prompt_ms": 241.142,
+    "prompt_per_token_ms": 60.2855,
+    "prompt_per_second": 16.587736686267842,
+    "predicted_n": 563,
+    "predicted_ms": 38597.903,
+    "predicted_per_token_ms": 68.67954270462633,
+    "predicted_per_second": 14.560376505428287
+  }
+}

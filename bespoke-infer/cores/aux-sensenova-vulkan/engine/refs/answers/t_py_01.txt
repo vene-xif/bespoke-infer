@@ -1,0 +1,9 @@
+```python
+from itertools import groupby
+
+def by_day(records):
+    grouped = {}
+    for day, items in groupby(sorted(records, key=lambda r: r['day']), key=lambda r: r['day']):
+        grouped.setdefault(day, []).extend(items)
+    return grouped
+```

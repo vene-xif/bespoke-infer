@@ -1,0 +1,37 @@
+{
+  "choices": [
+    {
+      "finish_reason": "stop",
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "# Pre-Winter Hive Checks\n\nHere's what to look for in each of your four hives:\n\n## Colony Health\n- **Queen status** – Confirm you have a mated, productive queen (look for fresh brood pattern)\n- **Population strength** – Aim for 8–10 frames of brood; consider splitting if a colony is too strong\n- **Disease** – Check for deformed or sunken caps (Nosema), remove any\n\n## Pests\n- **Varroa mites** – Run a sugar shake or alcohol roll test. Keep levels below 3% (ideally <1%)\n- **Wax moths** – Check for larvae in empty comb; remove infested frames\n\n## Food Stores\n- **Honey reserves** – Ensure at least 20–30 lbs per hive (enough for 6–8 months)\n- **Supplement if needed** – Feed with 1:1 syrup in late summer/early fall\n\n## Hive Management\n- **Shrink down** – Reduce to a single box before the last flight so bees can still fly\n- **Ventilation** – Adjust entrance size (smaller in fall, but not too small)\n- **Insulation** – Consider hive wraps or a bee suit for extreme cold areas\n- **Rodent protection** – Install a mouse guard if rodents are an issue\n\n## Timing\nDo your final inspection **after the last flight** but before temperatures drop too low.\n\nGood luck with your hives, Ola! 🐝",
+        "reasoning_content": "The user is Ola, a beekeeper with four hives, asking what to check in them before winter. This is a practical beekeeping question. Let me provide helpful, organized advice about pre-winter hive inspections.\n\nKey things to check before winter:\n\n1. **Queen status** - Make sure there's a mated, productive queen (or consider splitting/requeening if needed)\n2. **Population strength** - Aim for a strong colony (typically 8-10 frames covered with brood)\n3. **Food stores** - Ensure adequate nectar and honey reserves (generally 20-30 lbs or enough for 6-8 months)\n4. **Varroa mite levels** - Test for mites (alcohol/sugar roll or sugar shake test) - this is critical\n5. **Comb condition** - Check for diseased or deformed caps, remove any\n6. **Ventilation** - Ensure proper entrance sizing and ventilation\n7. **Insulation** - Consider adding hive wraps or entrance reducers\n8. **Rodents** - Check for mouse guards if needed\n9. **Space** - Reduce boxes if the colony is strong enough to fly (shrink down before last flight)\n10. **Pest check** - Check for wax moths, ants, etc.\n\nLet me organize this in a clear, helpful way."
+      }
+    }
+  ],
+  "created": 1795642832,
+  "model": "/home/vene/sensenova/models/SenseNova-Loop-9B-8GB-v3.gguf",
+  "system_fingerprint": "b12019-cd78d552a",
+  "object": "chat.completion",
+  "usage": {
+    "completion_tokens": 619,
+    "prompt_tokens": 55,
+    "total_tokens": 674,
+    "prompt_tokens_details": {
+      "cached_tokens": 0
+    }
+  },
+  "id": "chatcmpl-D4ZFIBVkiddf3iMtUCtMzd3pdL9y4RAS",
+  "timings": {
+    "cache_n": 0,
+    "prompt_n": 55,
+    "prompt_ms": 1128.309,
+    "prompt_per_token_ms": 20.51470909090909,
+    "prompt_per_second": 48.745512089330134,
+    "predicted_n": 619,
+    "predicted_ms": 40342.258,
+    "predicted_per_token_ms": 65.27873462783172,
+    "predicted_per_second": 15.318924389408247
+  }
+}

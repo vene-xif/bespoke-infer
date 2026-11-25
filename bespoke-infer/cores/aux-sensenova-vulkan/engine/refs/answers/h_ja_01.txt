@@ -1,0 +1,39 @@
+
+The user is asking about the difference in impression between two Japanese sentences:
+1. 「私は学生です」(Watashi wa gakusei desu)
+2. 「私が学生です」(Watashi ga gakusei desu)
+
+They want me to explain in Japanese:
+1. What kind of situations each is natural for
+2. Which one is more appropriate when answering "Who is a student?" (誰が学生ですか) and why
+
+Let me think about this carefully.
+
+**「私は学生です」**
+- 「は」(wa) is the topic particle (話題の標記). It marks the topic of the sentence.
+- This sentence means "As for me, I am a student" or "My topic is that I'm a student."
+- It's used when you want to introduce yourself or state a fact about yourself in general conversation.
+- Natural situations: introductions, casual conversation, telling someone about yourself when the topic is already established or when you're starting a new topic about yourself.
+
+**「私が学生です」**
+- 「が」(ga) is the subject particle (主語の標記). It marks the grammatical subject of the sentence.
+- This sentence means "I (as the subject) am a student."
+- It's used when you want to emphasize that YOU (and not someone else) is a student, or when you're answering a question that asks about who.
+- Natural situations: answering questions about who is a student, emphasizing the identity of the speaker as the subject.
+
+**When answering "誰が学生ですか" (Who is a student?):**
+- The question asks about the subject (who), so the answer should use 「が」 to match the question's focus on the subject.
+- 「私が学生です」is more appropriate because:
+  - The question "誰が学生ですか" asks about the subject (who is the student)
+  - Using 「が」directly answers the "who" question by identifying the subject
+  - It shows a direct correspondence between the question word (誰が) and the answer (私が)
+  - It emphasizes that the speaker is the one who is a student (as opposed to others)
+
+Let me write a comprehensive answer in Japanese.
+</think>
+
+# 「私は学生です」と「私が学生です」の違い
+
+## 1. 「私は学生です」（は＝話題の標記）
+
+「は」は

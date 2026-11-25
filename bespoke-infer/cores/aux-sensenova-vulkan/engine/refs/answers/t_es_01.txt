@@ -1,0 +1,23 @@
+
+The user is asking about substituting ingredients in a recipe. They need 200g of butter and 250g of sugar, but they only have salted butter and brown sugar. They want to avoid the result being too salty or too wet.
+
+Let me think about this:
+
+1. **Salted butter instead of unsalted butter**: Salted butter typically contains about 1% salt by weight. So 200g of salted butter would contain approximately 2g of salt. To compensate, I should suggest reducing any additional salt in the recipe, or reducing the amount of salted butter slightly.
+
+2. **Brown sugar instead of white sugar**: Brown sugar contains molasses, which makes it more hygroscopic (attracts moisture) and can make baked goods denser and more moist. It also has a different texture. Brown sugar is slightly more hygroscopic than white sugar, so it can make things more moist/humid.
+
+Here are my concrete suggestions:
+
+**For the salted butter:**
+- Salted butter has about 1% salt. 200g of salted butter ≈ 2g of salt.
+- If the recipe doesn't call for additional salt, you could reduce the butter slightly (e.g., use 180g of salted butter + 20g of unsalted butter if you can find it, or just use 180g of salted butter and reduce any added salt).
+- Alternatively, you could use 190g of salted butter and reduce any added salt by about 1/2 teaspoon.
+- Or you could make your own unsalted butter by draining the buttermilk and washing it, but that's complicated.
+- Simplest: use 180g of salted butter and reduce any added salt in the recipe by about 1/2 teaspoon (or 2g).
+
+**For the brown sugar:**
+- Brown sugar is more hygroscopic and contains molasses, which adds moisture.
+- To avoid too much moisture: use slightly less brown sugar (e.g., 230-240g instead of 250g) or use a blend of brown sugar and white sugar if possible.
+- If only brown sugar is available: use about 230g of brown sugar and compensate with a touch more flour or a touch of baking powder to balance the moisture.
+- Brown

@@ -1,0 +1,37 @@
+{
+  "choices": [
+    {
+      "finish_reason": "stop",
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "- **Purpose and architecture:** Kestrel Relay is a store-and-forward telemetry service for unattended coastal stations (water level, temperature, salinity, battery), designed for unreliable links where stations may lose connectivity for days. Seven relay machines (four mainland, three island) run a single process each with two mirrored NVMe devices, using UDP (port 7410) for station ingest and TCP (port 7411) for backup/replay paths.\n\n- **Envelope format and trust:** Envelopes are CBOR payloads with a binary header (version, station ID, sequence number, length), signed by each station's Ed25519 key. The relay verifies signatures before acknowledging, rejects payloads over 8 KiB, and stores unknown-version envelopes in a non-compacted quarantine file. Stations receive a 12-byte UDP acknowledgement (stored, duplicate, rejected, or provisional).\n\n- **Shard and lease model:** 64 contiguous station-ID ranges (shards) are assigned via signed manifests with monotonic generations. Relays must acquire a 30-second lease (renewed every 15 seconds) from a Raft-backed lease service before writing. The separation between assignment and lease allows relays to restart without reshuffling shards and lets operators move shards by publishing new manifests. A 45-second quarantine window after handoffs prevents split streams from stale-owner acknowledgements.\n\n- **Storage and durability:** Accepted envelopes are appended to a write-ahead log (fingerprint + header, 48 bytes per entry) before being written to immutable segment files (256 MiB or 15 minutes). Segments are indexed by station ID via a sidecar file (~3% of segment size), enabling selective replay without full scans. The log is synced before acknowledgement; segment data is synced at seal or every two seconds, accepting a narrow crash window where an acknowledged payload may be lost and recovered as a duplicate.\n\n- **Replication, deduplication, and replay:** Each sealed segment is asynchronously replicated to one peer in a different failure domain using compressed deltas. Deduplication uses a per-station in-memory fingerprint window of 4,096 entries, with a slower index-based fallback for older duplicates. Consumers replay via a cursor API (segment number + offset), receiving batches of up to 512 envelopes. Raw data is retained 30 days on relays, with cold copies to object storage after 7 days.\n\n- **Failure handling and known weaknesses:** The system fails closed on lease expiry, continues serving reads during partitions via a stale-read mode (using the last signed manifest for up to 30 seconds), and marks provisional envelopes when quorum is lost. Key weaknesses include fixed 2-second station retries with no jitter, an in-memory fingerprint window that bypasses the fast path after relay restart, and no dry-run tooling for manifest lease revocations. The March 2026 partition incident led to raising the quarantine window from 30 to 45 seconds and embedding shard generation in provisional acknowledgements.",
+        "reasoning_content": "The user wants a summary of the Kestrel Relay document in 6 bullet points. Let me read through the document carefully and extract the key points.\n\nThe document covers:\n1. Purpose: store-and-forward telemetry relay for coastal stations\n2. Envelope format: CBOR, signed, with sequence numbers\n3. Shard/lease model: 64 shards, leases with 30s duration, 15s renewal\n4. Ingest: UDP port 7410, TCP 7411, with backpressure\n5. Storage: write-ahead log + segments (256MiB or 15min), with index sidecars\n6. Replication: async, to one peer in different failure domain\n7. Deduplication: fingerprint window of 4096 per station\n8. Failure handling: quarantine window 45s, stale mode, provisional acknowledgements\n9. Retention: 30 days, cold copy after 7 days\n10. Known weaknesses: fixed retry interval, in-memory fingerprint window, no dry-run for manifest changes\n\nLet me craft 6 concise bullet points that capture the essence."
+      }
+    }
+  ],
+  "created": 1795643027,
+  "model": "/home/vene/sensenova/models/SenseNova-Loop-9B-8GB-v3.gguf",
+  "system_fingerprint": "b12019-cd78d552a",
+  "object": "chat.completion",
+  "usage": {
+    "completion_tokens": 880,
+    "prompt_tokens": 7437,
+    "total_tokens": 8317,
+    "prompt_tokens_details": {
+      "cached_tokens": 0
+    }
+  },
+  "id": "chatcmpl-RFWehSa6QBFwV8OXdUgsRGxwImKFleyR",
+  "timings": {
+    "cache_n": 0,
+    "prompt_n": 7437,
+    "prompt_ms": 72845.173,
+    "prompt_per_token_ms": 9.79496745999731,
+    "prompt_per_second": 102.09324370744511,
+    "predicted_n": 880,
+    "predicted_ms": 60369.728,
+    "predicted_per_token_ms": 68.68000910125143,
+    "predicted_per_second": 14.560277627886613
+  }
+}

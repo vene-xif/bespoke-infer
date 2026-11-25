@@ -1,0 +1,5 @@
+The skater’s angular momentum, \(L = I\omega\), is conserved because no external torque acts on her. When she pulls her arms in, her moment of inertia \(I\) decreases, so her angular velocity \(\omega\) increases—she spins faster.
+
+Rotational kinetic energy is \(K = \tfrac12 I\omega^2\). Since \(I\) drops while \(\omega\) rises, \(K\) actually increases. That extra energy comes from the work her muscles do pulling her arms inward against the outward (centrifugal) tendency of her limbs.
+
+Muscles convert chemical energy into this mechanical work, and no conversion is perfectly efficient. The lost energy becomes heat, which is why her muscles warm up during the spin.

@@ -1,0 +1,19 @@
+I'll check both the book availability and your current loans.
+
+<tool_call>
+<function=get_book_status>
+<parameter=branch>
+north
+</parameter>
+<parameter=title>
+The Dispossessed
+</parameter>
+</function>
+</tool_call>
+<tool_call>
+<function=get_member_loans>
+<parameter=card_number>
+4471
+</parameter>
+</function>
+</tool_call>

@@ -1,0 +1,35 @@
+
+This is a buffer chemistry problem. Let me work through it carefully.
+
+**Part 1: pH after adding 0.02 mol HCl to the buffer**
+
+The buffer contains:
+- 0.20 M acetic acid (CH₃COOH) = 0.20 mol in 1.0 L
+- 0.20 M acetate (CH₃COO⁻) = 0.20 mol in 1.0 L
+- pKa = 4.76
+
+When HCl is added, it reacts with the acetate (the conjugate base):
+CH₃COO⁻ + H⁺ → CH₃COOH
+
+Moles after reaction:
+- CH₃COOH: 0.20 + 0.02 = 0.22 mol
+- CH₃COO⁻: 0.20 - 0.02 = 0.18 mol
+
+Using Henderson-Hasselbalch:
+pH = pKa + log([A⁻]/[HA])
+pH = 4.76 + log(0.18/0.22)
+pH = 4.76 + log(0.8182)
+pH = 4.76 + (-0.0872)
+pH = 4.67
+
+**Part 2: pH after adding 0.02 mol HCl to 1.0 L of pure water at pH 7**
+
+In pure water, there's no buffer to neutralize the HCl. The HCl dissociates completely:
+[H⁺] = 0.02 M
+pH = -log(0.02) = 1.70
+
+**Part 3: Why the comparison is not a fair test of buffer capacity at the same final pH**
+
+The key point is that the buffer's final pH (4.67) is very different from the water's final pH (1.70). Buffer capacity is not just about how much the pH changes in absolute terms; it's about the ability to resist pH change near a particular pH. 
+
+The buffer started at pH 4.76 and ended at pH 4.67 — a change of only 0.09 pH units. The water started at pH 7 and

@@ -1,0 +1,37 @@
+{
+  "choices": [
+    {
+      "finish_reason": "stop",
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "- Kestrel Relay is a store-and-forward telemetry service for unattended coastal stations (water level, temperature, salinity, battery every 10 s). Envelopes use a 16-byte header plus CBOR payloads, signed by each station's Ed25519 key and verified before acknowledgement; strict validation and a quarantine file handle bad versions or oversized payloads.\n\n- Shards are contiguous ranges of station IDs assigned via a signed, generationed manifest. Ownership is a 30-second lease renewed every 15 s by a Raft-backed lease service, decoupled from the assignment so relays can restart without reshuffling shards. Routing falls back to the last signed manifest in stale mode after 30 s, and backpressure uses a 16,384-entry writer queue with staged admission control.\n\n- Storage writes a 48-byte write-ahead log entry before acknowledging, with payloads in 256 MiB or 15-minute segments and a sealed, immutable sidecar index for range reads. Checkpoints summarize sealed segments and aid replay and replication, while 30-day retention with cold copies after 7 days and a three-phase compaction protect against cursor loss.\n\n- Each sealed segment is asynchronously replicated to one peer in a different failure domain using compressed deltas, with acknowledgements deliberately not waiting for replication. A code-3 provisional acknowledgement signals local storage without quorum, and deduplication uses a per-station 4,096-entry fingerprint window with an index-based fallback.\n\n- Failure handling assumes crashes, clock jumps and multi-hour partitions, with heartbeats marking peers suspect and lease expiry bounding failover. A 45-second quarantine window after handoffs suppresses old-owner writes, and the March partition incident led to raising that window and adding shard generation to code 3.\n\n- Operations cover observability (about 40 metrics, structured logs, no ingest tracing), monthly restore drills and quarterly island-loss simulations, plus capacity rules at 1,200 envelopes/s or 80% queue depth. Known weaknesses include fixed 2-second retries, in-memory dedup losing delayed retries after restart, and missing dry-run tooling for lease revocation.",
+        "reasoning_content": "I'm pulling the six key points from the Kestrel Relay document: the store-and-forward design for telemetry on unreliable links with durable local copies, the envelope format with CBOR and signed headers plus strict validation, the shard and lease model with manifest-based routing, and the write-ahead log with segment layout for storage.\n\nI'm also noting the replication strategy across failure domains with asynchronous compression, the deduplication and replay system using fingerprints and cursor APIs, and the failure handling through quarantine windows and backpressure controls. Then there's the observability and operational aspects—metrics, monthly drills, and capacity planning—plus the known gaps like fixed retry intervals and missing dry-run tooling. I'll keep each bullet to two or three sentences to stay concise."
+      }
+    }
+  ],
+  "created": 1795643109,
+  "model": "/home/vene/sensenova/models/SenseNova-Loop-9B-8GB-v3.gguf",
+  "system_fingerprint": "b12019-cd78d552a",
+  "object": "chat.completion",
+  "usage": {
+    "completion_tokens": 614,
+    "prompt_tokens": 7437,
+    "total_tokens": 8051,
+    "prompt_tokens_details": {
+      "cached_tokens": 7435
+    }
+  },
+  "id": "chatcmpl-UnWZYtyoZ7tylg8eAKBN05WaWIWKLo08",
+  "timings": {
+    "cache_n": 7435,
+    "prompt_n": 2,
+    "prompt_ms": 170.644,
+    "prompt_per_token_ms": 85.322,
+    "prompt_per_second": 11.72030660322074,
+    "predicted_n": 614,
+    "predicted_ms": 42073.009,
+    "predicted_per_token_ms": 68.6345986949429,
+    "predicted_per_second": 14.569911080046593
+  }
+}

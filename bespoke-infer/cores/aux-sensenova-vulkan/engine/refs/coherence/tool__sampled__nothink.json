@@ -1,0 +1,46 @@
+{
+  "choices": [
+    {
+      "finish_reason": "tool_calls",
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "I'll check the weather forecast for Gdańsk to see if you should bring an umbrella tomorrow.",
+        "tool_calls": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "arguments": "{\"city\":\"Gdańsk\",\"unit\":\"celsius\"}"
+            },
+            "id": "4YeqdeinjgiB2cvDcEtCYTsA51Mqsj9K"
+          }
+        ]
+      }
+    }
+  ],
+  "created": 1795642725,
+  "model": "/home/vene/sensenova/models/SenseNova-Loop-9B-8GB-v3.gguf",
+  "system_fingerprint": "b12019-cd78d552a",
+  "object": "chat.completion",
+  "usage": {
+    "completion_tokens": 63,
+    "prompt_tokens": 323,
+    "total_tokens": 386,
+    "prompt_tokens_details": {
+      "cached_tokens": 319
+    }
+  },
+  "id": "chatcmpl-nWdemK8jokiP2x9HExzxs47FAba6uBic",
+  "timings": {
+    "cache_n": 319,
+    "prompt_n": 4,
+    "prompt_ms": 228.038,
+    "prompt_per_token_ms": 57.0095,
+    "prompt_per_second": 17.540936159762847,
+    "predicted_n": 63,
+    "predicted_ms": 4061.157,
+    "predicted_per_token_ms": 65.50253225806452,
+    "predicted_per_second": 15.266585359787863
+  }
+}

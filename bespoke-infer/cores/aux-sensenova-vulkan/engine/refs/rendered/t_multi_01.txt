@@ -1,0 +1,11 @@
+<|im_start|>user
+Explain baker's percentages in the context of bread dough.<|im_end|>
+<|im_start|>assistant
+Baker's percentages express every ingredient as a fraction of the flour weight, which is always 100%. If a formula lists 75% hydration, that means 75 g of water for every 100 g of flour. It scales cleanly because changing the flour weight changes all other quantities in proportion.<|im_end|>
+<|im_start|>user
+I have 800 g of flour and want 75% hydration, with 2% salt. How much water and salt do I add? Also, if I already put in 650 g of water by mistake, how much flour must I add to bring the dough back to 75%?<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+

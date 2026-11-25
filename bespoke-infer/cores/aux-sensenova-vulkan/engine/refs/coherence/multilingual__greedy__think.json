@@ -1,0 +1,37 @@
+{
+  "choices": [
+    {
+      "finish_reason": "stop",
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Trzy główne zalety jazdy rowerem do pracy to:\n\n1. **Zdrowie fizyczne** – jazda na rowerze to doskonała aktywność fizyczna, która wzmacnia serce, poprawia krążenie, wzmacnia mięśnie i kości, a także pomaga kontrolować wagę.\n\n2. **Ochrona środowiska** – rower jest środkiem transportu zeroemisyjnym, co oznacza, że nie emituje spalin, szkodwych gazów ani hałasu,从而 contributing to cleaner air and reduced carbon footprint.\n\n3. **Oszczędność finansowa** – jazda rowerem jest znacznie tańsza niż jazda samochodem – nie trzeba kupować paliwa, płacić za transport publiczny, ani pokrywać kosztów serwisu i ubezpieczenia pojazdu.\n\nDodatkowym bonusem jest często poprawiona koncentracja i nastrój w pracy, wynikający z fizycznej aktywności wykonywanej przed rozpoczęciem dnia roboczego.",
+        "reasoning_content": "The user is asking in Polish: \"What are three advantages of riding a bicycle to work?\" I should respond in Polish."
+      }
+    }
+  ],
+  "created": 1795642742,
+  "model": "/home/vene/sensenova/models/SenseNova-Loop-9B-8GB-v3.gguf",
+  "system_fingerprint": "b12019-cd78d552a",
+  "object": "chat.completion",
+  "usage": {
+    "completion_tokens": 251,
+    "prompt_tokens": 30,
+    "total_tokens": 281,
+    "prompt_tokens_details": {
+      "cached_tokens": 0
+    }
+  },
+  "id": "chatcmpl-LmQxGB0Jm7UxQgZLZucec0fjCuCVImF2",
+  "timings": {
+    "cache_n": 0,
+    "prompt_n": 30,
+    "prompt_ms": 575.182,
+    "prompt_per_token_ms": 19.172733333333333,
+    "prompt_per_second": 52.15740409122678,
+    "predicted_n": 251,
+    "predicted_ms": 16298.227,
+    "predicted_per_token_ms": 65.192908,
+    "predicted_per_second": 15.339091792009032
+  }
+}

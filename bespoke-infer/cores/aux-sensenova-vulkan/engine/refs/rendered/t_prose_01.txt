@@ -1,0 +1,4 @@
+<|im_start|>user
+A coastal town replaced its streetlights with warmer, amber bulbs but kept the same wattage and fixture height. Residents soon complained that the night sky seemed darker than before, even though the new lamps measured the same luminous flux as the old ones. Give the most plausible physical explanation in two sentences.<|im_end|>
+<|im_start|>assistant
+<think>

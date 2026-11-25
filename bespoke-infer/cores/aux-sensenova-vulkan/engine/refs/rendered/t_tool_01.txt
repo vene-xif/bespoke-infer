@@ -1,0 +1,39 @@
+<|im_start|>system
+# Tools
+
+You have access to the following functions:
+
+<tools>
+{"function": {"description": "Look up a title in the branch catalogue and return its copies and due dates.", "name": "get_book_status", "parameters": {"properties": {"branch": {"enum": ["north", "south", "central"], "type": "string"}, "title": {"description": "Exact or partial title", "type": "string"}}, "required": ["title"], "type": "object"}}, "type": "function"}
+{"function": {"description": "List books currently on loan to a member.", "name": "get_member_loans", "parameters": {"properties": {"card_number": {"description": "Library card number", "type": "string"}}, "required": ["card_number"], "type": "object"}}, "type": "function"}
+</tools>
+
+If you choose to call a function ONLY reply in the following format with NO suffix:
+
+<tool_call>
+<function=example_function_name>
+<parameter=example_parameter_1>
+value_1
+</parameter>
+<parameter=example_parameter_2>
+This is the value for the second parameter
+that can span
+multiple lines
+</parameter>
+</function>
+</tool_call>
+
+<IMPORTANT>
+Reminder:
+- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags
+- Required parameters MUST be specified
+- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after
+- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls
+</IMPORTANT><|im_end|>
+<|im_start|>user
+I have card number 4471. Is there a copy of 'The Dispossessed' available at the north branch, and how many loans do I currently have? Use the tools; do not invent catalogue data.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+

@@ -1,0 +1,31 @@
+
+The user wants two things:
+1. Convert 120 km/h to mph
+2. Get today's EUR to PLN mid-market rate
+
+Let me make both calls.
+</think>
+
+<tool_call>
+<function=convert_units>
+<parameter=value>
+120
+</parameter>
+<parameter=from_unit>
+km/h
+</parameter>
+<parameter=to_unit>
+mph
+</parameter>
+</function>
+</tool_call>
+<tool_call>
+<function=get_exchange_rate>
+<parameter=base>
+EUR
+</parameter>
+<parameter=quote>
+PLN
+</parameter>
+</function>
+</tool_call>

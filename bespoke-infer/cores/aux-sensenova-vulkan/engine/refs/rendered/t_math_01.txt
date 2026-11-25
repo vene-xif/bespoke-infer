@@ -1,0 +1,4 @@
+<|im_start|>user
+Two fair six-sided dice are rolled. Given that the sum is greater than 7, what is the probability that at least one die shows a 6? Count the outcomes explicitly and give an exact fraction.<|im_end|>
+<|im_start|>assistant
+<think>

@@ -1,0 +1,36 @@
+<|im_start|>system
+# Tools
+
+You have access to the following functions:
+
+<tools>
+{"function": {"description": "Convert a scalar between supported units.", "name": "convert_units", "parameters": {"properties": {"from_unit": {"type": "string"}, "to_unit": {"type": "string"}, "value": {"type": "number"}}, "required": ["value", "from_unit", "to_unit"], "type": "object"}}, "type": "function"}
+{"function": {"description": "Return the mid-market rate between two currencies.", "name": "get_exchange_rate", "parameters": {"properties": {"base": {"description": "Three-letter ISO code", "type": "string"}, "quote": {"description": "Three-letter ISO code", "type": "string"}}, "required": ["base", "quote"], "type": "object"}}, "type": "function"}
+</tools>
+
+If you choose to call a function ONLY reply in the following format with NO suffix:
+
+<tool_call>
+<function=example_function_name>
+<parameter=example_parameter_1>
+value_1
+</parameter>
+<parameter=example_parameter_2>
+This is the value for the second parameter
+that can span
+multiple lines
+</parameter>
+</function>
+</tool_call>
+
+<IMPORTANT>
+Reminder:
+- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags
+- Required parameters MUST be specified
+- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after
+- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls
+</IMPORTANT><|im_end|>
+<|im_start|>user
+A drone's cruise speed is listed as 120 km/h. I need it in mph for a US manual, and I also need today's EUR to PLN mid-market rate to price the printed version. Please make both tool calls.<|im_end|>
+<|im_start|>assistant
+<think>

@@ -1,0 +1,4 @@
+<|im_start|>user
+Una receta pide 200 g de mantequilla y 250 g de azúcar, pero solo tengo mantequilla salada y azúcar moreno. ¿Qué cambios concretos me sugieres para que el resultado no quede demasiado salado ni demasiado húmedo? Responde en español.<|im_end|>
+<|im_start|>assistant
+<think>

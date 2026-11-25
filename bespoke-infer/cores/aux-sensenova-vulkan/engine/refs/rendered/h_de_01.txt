@@ -1,0 +1,4 @@
+<|im_start|>user
+Unser Serverraum wird im Sommer zu warm. Ich kann entweder die Luftfeuchtigkeit senken, einen zweiten Temperaturfühler installieren oder die Lüfterleistung erhöhen. Erkläre auf Deutsch, welche Maßnahme zuerst sinnvoll ist und welche Messung dich dazu bringt, deine Meinung zu ändern.<|im_end|>
+<|im_start|>assistant
+<think>

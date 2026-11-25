@@ -1,0 +1,7 @@
+<|im_start|>user
+`datetime.strptime('2026-11-25T14:03:02+0100', '%Y-%m-%dT%H:%M:%S%z')` works, but the same call on `'2026-11-25T14:03:02Z'` fails with a ValueError on some Python versions. Show a small stdlib-only parser that accepts both forms and returns an aware datetime in UTC, and state the one format character that causes the failure.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+

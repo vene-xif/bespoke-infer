@@ -1,0 +1,47 @@
+{
+  "choices": [
+    {
+      "finish_reason": "tool_calls",
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "",
+        "reasoning_content": "I need to find out the weather forecast for Gdańsk to determine if they should bring an umbrella. Let me call the get_weather function with Gdańsk as the city and I'll use celsius as the unit since it's a European city.",
+        "tool_calls": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "arguments": "{\"city\":\"Gdańsk\",\"unit\":\"celsius\"}"
+            },
+            "id": "fJdeQfWwB4n6K0wkIaL75GeunGhQue2f"
+          }
+        ]
+      }
+    }
+  ],
+  "created": 1795642720,
+  "model": "/home/vene/sensenova/models/SenseNova-Loop-9B-8GB-v3.gguf",
+  "system_fingerprint": "b12019-cd78d552a",
+  "object": "chat.completion",
+  "usage": {
+    "completion_tokens": 96,
+    "prompt_tokens": 321,
+    "total_tokens": 417,
+    "prompt_tokens_details": {
+      "cached_tokens": 319
+    }
+  },
+  "id": "chatcmpl-TEsZNPyiZWaK0hJ0fcAwNK3xNCEXrNrb",
+  "timings": {
+    "cache_n": 319,
+    "prompt_n": 2,
+    "prompt_ms": 161.915,
+    "prompt_per_token_ms": 80.9575,
+    "prompt_per_second": 12.35216008399469,
+    "predicted_n": 96,
+    "predicted_ms": 6207.223,
+    "predicted_per_token_ms": 65.33918947368421,
+    "predicted_per_second": 15.304750610699823
+  }
+}

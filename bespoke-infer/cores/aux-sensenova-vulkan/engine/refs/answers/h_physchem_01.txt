@@ -1,0 +1,14 @@
+When a soda is opened, the CO₂ dissolved in the liquid is no longer held in solution at its original pressure, so it wants to leave the liquid. Three molecular-level processes drive the loss of fizz, and each runs faster at higher temperature:
+
+1. **Henry's law (equilibrium solubility).** Henry's law says the amount of CO₂ that can stay dissolved is proportional to the partial pressure of CO₂ above the liquid. Once the bottle is open, that pressure drops to atmospheric, so the equilibrium amount of dissolved CO₂ is much lower. In a warm soda, the dissolved CO₂ is also less soluble at equilibrium because gas solubility in water decreases with temperature. So the warm soda starts with a larger excess of CO₂ above its new equilibrium and has a stronger driving force to degas.
+
+2. **Diffusion rate.** CO₂ molecules must travel from the bulk liquid to the surface (or to a bubble) to escape. Diffusion is faster at higher temperature because the molecules have more kinetic energy and move more quickly. This makes the mass transfer from the liquid to the gas phase faster in the warm case.
+
+3. **Bubble nucleation.** CO₂ comes out of solution through bubbles that form on microscopic scratches or particles. Warmer liquid has lower surface tension and lower CO₂ solubility, which makes it easier for bubbles to form and grow. More and larger bubbles provide far more surface area for CO₂ to leave the liquid, accelerating degassing.
+
+**Ranking by contribution (most to least):**
+1. Bubble nucleation  
+2. Henry's law (equilibrium solubility)  
+3. Diffusion rate  
+
+**Flag:** This ranking is a **guess**. The qualitative direction is solid, but the relative magnitudes depend on the bottle's surface roughness, temperature difference, and how quickly the system reaches equilibrium. In practice, nucleation and the reduced equilibrium solubility are usually the dominant factors, while diffusion matters more once bubbles are already forming.

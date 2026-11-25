@@ -1,0 +1,20 @@
+
+We need answer only JSON. Need parse field notes. Need be careful. Need produce JSON array of readings. Each object station, depth_cm integer, temperature_c number, salinity_psu number, note string or null. Drop comment lines. Need infer station names? "Stn BRE-2" station likely "BRE-2". "station BRE-3" -> "BRE-3". Need parse each non-comment line.
+
+Let's inspect lines:
+
+1. Stn BRE-2, 10 cm, 12.4 C, 31.2 psu, water clear
+station BRE-2, depth 10, temp 12.4, salinity 31.2, note "water clear".
+
+2. Stn BRE-2, 30cm / 11.9C / 32.0 psu -- ripples
+station BRE-2, depth 30, temp 11.9, salinity 32.0, note "ripples".
+
+3. # skip: calibration drift noticed after lunch -> drop.
+
+4. Stn BRE-3, 10 cm, T=13.1, S=30.8, muddy
+station BRE-3, depth 10, temp 13.1, salinity 30.8, note "muddy".
+
+5. station BRE-3 30 cm 12.7 C 31.6 psu (note unreadable)
+station BRE-3, depth 30, temp 12.7, salinity 31.6, note? "note unreadable" maybe note string "unreadable" or null? The instruction says note (string or null). Field note says "(note unreadable)" likely note "unreadable" or null? Need decide. It says note unreadable, not missing. Could be note "unreadable". But maybe note should be null because unreadable? Let's parse. "station BRE-3 30 cm 12.7 C 31.6 psu (note unreadable)" The note is unreadable, so perhaps note: "unreadable". The field notes include note unreadable. The requirement note string or null. If note unreadable, likely note "unreadable". Could also be null because no readable note. Need infer. We need produce JSON only.
+
+6. BRE

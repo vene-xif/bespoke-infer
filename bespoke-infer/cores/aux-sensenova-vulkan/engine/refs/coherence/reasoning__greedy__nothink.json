@@ -1,0 +1,36 @@
+{
+  "choices": [
+    {
+      "finish_reason": "stop",
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "To determine the moving time of the train, follow these steps:\n\n1. **Calculate the total time from departure to arrival:**\n   - Departure time: 14:35\n   - Arrival time: 17:10\n   - Total time = 17:10 - 14:35 = 2 hours and 35 minutes.\n\n2. **Subtract the stop time:**\n   - Stop time: 12 minutes\n   - Moving time = Total time - Stop time\n   - Moving time = 2 hours 35 minutes - 12 minutes = 2 hours 23 minutes.\n\n**Final Answer:**\nThe moving time of the train is \\(\\boxed{2 \\text{ hours } 23 \\text{ minutes}}\\)."
+      }
+    }
+  ],
+  "created": 1795642536,
+  "model": "/home/vene/sensenova/models/SenseNova-Loop-9B-8GB-v3.gguf",
+  "system_fingerprint": "b12019-cd78d552a",
+  "object": "chat.completion",
+  "usage": {
+    "completion_tokens": 172,
+    "prompt_tokens": 50,
+    "total_tokens": 222,
+    "prompt_tokens_details": {
+      "cached_tokens": 44
+    }
+  },
+  "id": "chatcmpl-kE4kdDQJBUOkol2QzVW4EkysD13OYnCA",
+  "timings": {
+    "cache_n": 44,
+    "prompt_n": 6,
+    "prompt_ms": 322.609,
+    "prompt_per_token_ms": 53.768166666666666,
+    "prompt_per_second": 18.598365203698595,
+    "predicted_n": 172,
+    "predicted_ms": 11123.789,
+    "predicted_per_token_ms": 65.05139766081872,
+    "predicted_per_second": 15.372459869564226
+  }
+}

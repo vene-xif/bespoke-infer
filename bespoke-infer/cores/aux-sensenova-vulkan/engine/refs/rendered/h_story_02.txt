@@ -1,0 +1,4 @@
+<|im_start|>user
+Write a six-sentence story. Each sentence must contain exactly one colour word and one everyday tool (for example a spoon, a wrench, a broom). The final word of the story must be "map". Do not add a title or commentary.<|im_end|>
+<|im_start|>assistant
+<think>

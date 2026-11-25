@@ -1,0 +1,37 @@
+{
+  "choices": [
+    {
+      "finish_reason": "stop",
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "**The Lighthouse Keeper**\n\nLonely lights shine through the dark and dreary night,\nLighthouse keeper stands watch while waves may swirl and spirl.\nLonesome dreams he holds against the crashing sea,\nLoyal to duty, faithful to the deep and free.\nLong hours pass beneath the beam that cuts the dark,\nLight guards the shore while he keeps watch and care.",
+        "reasoning_content": "The user wants a 6-line poem about a lighthouse keeper, where every line starts with the letter \"L.\"\n\nLet me write this:\n\nLonely lights shine through the dark and dreary night,\nLighthouse keeper stands watch while waves may swirl and spirl.\nLonesome dreams he holds against the crashing sea,\nLoyal to duty, faithful to the deep and free.\nLong hours pass beneath the beam that cuts the dark,\nLight guards the shore while he keeps watch and care.\n\nWait, let me make sure every line starts with \"L\" and it's 6 lines:\n\n1. Lonely lights shine through the dark and dreary night,\n2. Lighthouse keeper stands watch while waves may swirl and spirl.\n3. Lonesome dreams he holds against the crashing sea,\n4. Loyal to duty, faithful to the deep and free.\n5. Long hours pass beneath the beam that cuts the dark,\n6. Light guards the shore while he keeps watch and care.\n\nHmm, let me refine this a bit to make it more poetic."
+      }
+    }
+  ],
+  "created": 1795643190,
+  "model": "/home/vene/sensenova/models/SenseNova-Loop-9B-8GB-v3.gguf",
+  "system_fingerprint": "b12019-cd78d552a",
+  "object": "chat.completion",
+  "usage": {
+    "completion_tokens": 315,
+    "prompt_tokens": 30,
+    "total_tokens": 345,
+    "prompt_tokens_details": {
+      "cached_tokens": 28
+    }
+  },
+  "id": "chatcmpl-et6oa4Go4i5YD74N1SwvteiGI40C6pnm",
+  "timings": {
+    "cache_n": 28,
+    "prompt_n": 2,
+    "prompt_ms": 162.788,
+    "prompt_per_token_ms": 81.394,
+    "prompt_per_second": 12.285917880924883,
+    "predicted_n": 315,
+    "predicted_ms": 20499.987,
+    "predicted_per_token_ms": 65.28658280254777,
+    "predicted_per_second": 15.31708288400378
+  }
+}

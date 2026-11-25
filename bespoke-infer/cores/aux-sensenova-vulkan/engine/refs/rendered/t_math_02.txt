@@ -1,0 +1,7 @@
+<|im_start|>user
+A tank contains 120 L of water. A pump adds 3.5 L/min while an unplugged drain loses 0.9 L/min as long as the tank is above 40 L. The pump is switched on at t=0 and switched off when the tank reaches 200 L. How many minutes does filling take, and what assumption about the drain has to hold for the answer to be valid?<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+

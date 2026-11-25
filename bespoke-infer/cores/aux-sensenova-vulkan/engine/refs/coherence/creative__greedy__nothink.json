@@ -1,0 +1,36 @@
+{
+  "choices": [
+    {
+      "finish_reason": "stop",
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Lonely lights illuminate the darkening sea,\nLighthouse keeper watches waves roll free.\nLonesome soul he tends his lamp with care,\nLoyal heart keeps sailors safe from there.\nLong nights linger till the dawn appears,\nLighting lives while he quietly weeps."
+      }
+    }
+  ],
+  "created": 1795643169,
+  "model": "/home/vene/sensenova/models/SenseNova-Loop-9B-8GB-v3.gguf",
+  "system_fingerprint": "b12019-cd78d552a",
+  "object": "chat.completion",
+  "usage": {
+    "completion_tokens": 60,
+    "prompt_tokens": 32,
+    "total_tokens": 92,
+    "prompt_tokens_details": {
+      "cached_tokens": 26
+    }
+  },
+  "id": "chatcmpl-LxPtoV9VeQOkoN4rNEyo5N1z1HWdoKzC",
+  "timings": {
+    "cache_n": 26,
+    "prompt_n": 6,
+    "prompt_ms": 323.866,
+    "prompt_per_token_ms": 53.977666666666664,
+    "prompt_per_second": 18.526180580857517,
+    "predicted_n": 60,
+    "predicted_ms": 3851.235,
+    "predicted_per_token_ms": 65.27516949152543,
+    "predicted_per_second": 15.319761063658799
+  }
+}

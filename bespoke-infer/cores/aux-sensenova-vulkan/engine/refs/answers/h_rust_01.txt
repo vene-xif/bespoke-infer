@@ -1,0 +1,29 @@
+
+Let me analyze this code carefully.
+
+```rust
+fn prefixes(words: &[String]) -> Vec<&str> {
+    let mut out = Vec::new();
+    for w in words {
+        let owned = w.to_lowercase();
+        out.push(&owned[..1]);
+    }
+    out
+}
+```
+
+The problem: `w.to_lowercase()` returns an owned `String`. The `owned` variable is created inside the loop body, so it goes out of scope at the end of each iteration. Then `&owned[..1]` tries to borrow `owned`, but `owned` is a local variable that will be dropped at the end of the iteration. The returned `Vec<&str>` would contain references to data that no longer exists.
+
+Actually, let me think more carefully. The compiler error here is about returning references to local variables. The `owned` variable is created inside the loop, and `&owned[..1]` creates a reference to it. But `owned` is dropped at the end of each loop iteration, so the reference would be dangling. The compiler catches this because the returned `Vec<&str>` would contain references to data that no longer exists.
+
+The fix: We need to get a `&str` from the `String` without owning a new copy. We can use `w.as_str()` to get a `&str` from the `&String`, and then apply `to_lowercase` differently, or we can use `w` directly.
+
+Wait, but `to_lowercase()` requires ownership because it might need to reallocate (e.g., for non-ASCII characters that expand). So we can't just call `to_lowercase()` on a `&str` directly... actually, we can use `to_lowercase` on a `&str` if we use the method that returns `String`, but that still requires ownership.
+
+Actually, let me reconsider. The simplest fix that keeps the function returning borrowed slices:
+
+We can use `w.as_str()` to get a `&str`, and then... but `to_lowercase` on `&str` returns `String`. So we'd still need to own it.
+
+Wait, but we only need the first character. We could use `w.as_str().chars().next()` to get the first character, but that doesn't do lowercase conversion.
+
+Hmm, let me re-read the question. The function is supposed to return prefixes (first characters) of the lowercase versions

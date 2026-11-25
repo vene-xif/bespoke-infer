@@ -1,0 +1,39 @@
+
+The argument has a classic logical flaw. Let me analyze it:
+
+Premise: Every bakery that has won a city prize this decade uses a sourdough starter.
+Conclusion: If I install a sourdough starter, my bakery will win a prize.
+
+The flaw is **affirming the consequent** (or more precisely, this is the fallacy of **converting a conditional** — confusing a sufficient condition with a necessary condition).
+
+Let me break it down:
+- The premise says: Winning a prize → uses sourdough starter (all prize-winning bakeries use sourdough)
+- The conclusion claims: Uses sourdough starter → will win a prize
+
+This is the fallacy of **affirming the consequent**. The premise establishes that sourdough is a *necessary* condition for winning (or at least a characteristic of winners), but the conclusion treats it as a *sufficient* condition.
+
+In other words: "All A are B" does not mean "All B are A."
+
+The fallacy is: **Affirming the consequent** (or equivalently, confusing necessary and sufficient conditions / illicit conversion of a conditional).
+
+To rewrite the conclusion so it's actually supported:
+
+The premise tells us that sourdough is a necessary condition for winning (or at least that all winners have it). So a valid conclusion would be:
+
+"If my bakery wins a prize, it will be using a sourdough starter."
+
+Or equivalently: "If my bakery does not use a sourdough starter, it will not win a prize." (This is the contrapositive, which is logically valid.)
+
+Let me present this clearly.
+</think>
+
+## The Fallacy: **Affirming the Consequent**
+
+The argument's structure is:
+
+- **Premise:** All prize-winning bakeries use sourdough. (Prize → Sourdough)
+- **Conclusion:** Therefore, sourdough → Prize.
+
+This reverses the direction of the conditional. The premise tells us sourdough is a **necessary** condition for winning (every winner has it), but the conclusion treats it as a **sufficient** condition (having it guarantees a win).
+
+In logical terms: "All A are B" does **not** mean "All B are A." Just because every winner uses sourdough doesn't mean every sourdough user is a winner — many bakeries may use sourdough and

@@ -1,0 +1,42 @@
+
+I need to write a six-sentence story where each sentence contains exactly one colour word and one everyday tool. The final word must be "map".
+
+Let me plan this out:
+
+1. Sentence 1: one colour word + one tool
+2. Sentence 2: one colour word + one tool
+3. Sentence 3: one colour word + one tool
+4. Sentence 4: one colour word + one tool
+5. Sentence 5: one colour word + one tool
+6. Sentence 6: one colour word + one tool, ending with "map"
+
+Let me write:
+
+1. The red paint dripped from the brush as she dipped it into the can.
+2. She used a hammer to nail the blue board to the wall.
+3. A yellow crayon scratched across the white paper.
+4. He wiped the green chalk from the blackboard with an eraser.
+5. The orange juice stained the wooden spoon.
+6. She spread the purple ink over the old paper map.
+
+Wait, let me check each sentence for exactly one colour word and one tool.
+
+1. "red" (colour) + "brush" (tool) ✓
+2. "blue" (colour) + "hammer" (tool) ✓
+3. "yellow" (colour) + "crayon" (tool) ✓
+4. "green" (colour) + "eraser" (tool) - but "blackboard" has "black" which is a colour. Hmm, that's two colours. Let me fix this.
+
+Let me revise sentence 4: She wiped the green chalk from the board with an eraser.
+- "green" (colour) + "eraser" (tool) ✓
+
+5. "orange" (colour) + "spoon" (tool) ✓
+6. "purple" (colour) + "ink" (tool) + ends with "map" ✓
+
+Wait, is "ink" an everyday tool? Let me think... Maybe I should use something more clearly a tool. Let me revise:
+
+6. She spread the purple ink over the old paper map.
+- "purple" (colour) + "ink" (tool) - ink could be considered a tool/medium. But let me think of something better.
+
+Actually, let me reconsider. "Ink" might not be the best tool. Let me try:
+
+6. She

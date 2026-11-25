@@ -1,0 +1,17 @@
+
+
+</think>
+
+<tool_call>
+<function=hold_seat>
+<parameter=flight_id>
+LO421-1203
+</parameter>
+<parameter=passenger>
+A. Nowak
+</parameter>
+<parameter=seat>
+12C
+</parameter>
+</function>
+</tool_call>
