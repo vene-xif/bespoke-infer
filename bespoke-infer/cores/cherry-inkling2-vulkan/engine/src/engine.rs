@@ -1391,6 +1391,12 @@ impl Engine {
         self.card.vision.as_ref().map_or(0, |v| v.mm.hp.max_tokens)
     }
 
+    /// L-015: sha256 (hex) of the open mmproj file, computed once at Mmproj::open (embedding cache key).
+    /// serve used to re-read and re-hash all 330 MiB of the file per image per request.
+    pub fn vision_mmproj_hash(&self) -> Option<&str> {
+        self.card.vision.as_ref().map(|v| v.mm.hash.as_str())
+    }
+
     /// L-010: the vision tower's [n_img][D] embeddings for one image (RGB8). Safe only while no text pass is
     /// in flight: the encode reuses the text engine's scratch buffers.
     pub fn vision_encode(&mut self, rgb: &[u8], w: usize, h: usize) -> Result<Vec<f32>> {

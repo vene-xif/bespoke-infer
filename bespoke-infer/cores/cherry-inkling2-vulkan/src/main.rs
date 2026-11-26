@@ -636,10 +636,15 @@ fn main() -> Result<()> {
             let mut e = Engine::new_mm(&cli.model, &cli.device, 2, cli.pool_pages, None, &mmproj)?;
             for p in &images {
                 let bytes = std::fs::read(p)?;
+                let td = std::time::Instant::now();
                 let (rgb, w, h) = vision::decode_image(&bytes)?;
+                let dms = td.elapsed().as_secs_f64() * 1e3;
                 let t = std::time::Instant::now();
                 let emb = e.vision_encode(&rgb, w, h)?;
                 let ms = t.elapsed().as_secs_f64() * 1e3;
+                if std::env::var("CHERRY_VISION_TIME").is_ok() {
+                    eprintln!("vtime {}: PNG decode {dms:.1} ms", p.display());
+                }
                 let n_img = emb.len() / bespoke_cherry_inkling2::engine::D;
                 let o = out.join(format!("{}.emb.f32", p.file_name().unwrap().to_string_lossy()));
                 let raw: Vec<u8> = emb.iter().flat_map(|v| v.to_le_bytes()).collect();

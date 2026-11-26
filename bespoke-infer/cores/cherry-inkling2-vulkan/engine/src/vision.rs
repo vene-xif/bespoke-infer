@@ -26,8 +26,17 @@ const D_VIT: usize = 1024; // ViT embedding width
 const FFN: usize = 4096; // ViT MLP width
 const HEADS: usize = 16;
 const HD: usize = 64; // head dims (2 rope halves of 32)
-const CK: u32 = 4096; // attention key chunk (spec constant; planes are sized for exactly two chunks)
-const RQ: usize = 256; // ViT row chunk: all row-local stages run over chunks of this many token rows (sized so cur|k|v|q(full rows)|x|att|p|mid|oa|om fits the 72 MB gu scratch)
+// L-015: the attention runs with a single key chunk (CK spec = np_max + 1, see Vision::new): at the token cap
+// the old CK = 4096 split the max image (np_max + 1 = 4097 rows) into a full + a 1-key chunk, doubling the
+// attention WGs for one extra key and forcing the oa/om plane + merge pass. Single-chunk attention writes its
+// output in place over the roped Q (like the text engine's att = q alias), which drops the plane buffers too.
+// L-015: GEMM occupancy. The ViT GEMMs are M = output-feature side (1024 / 4096 rows) and N = token rows;
+// with the old 256-row chunking the 1024-feature GEMMs ran 8 x 2 = 16 workgroups on an 80-CU card. The
+// residual (cur), the attention keys/values, the LN output (x), and the roped queries (q, which doubles as
+// the attention output) are now fully resident ([np_max + 1][1024] = 16 MiB each), so the stem / QKV / O GEMMs
+// run over all rows at once (8 x 32 = 256 workgroups). Only the MLP keeps row chunking (mid [RQ][4096]):
+// cur|k|v|x|p fit the 72 MiB gu scratch; q|mid fit the 36 MiB MoE act scratch (idle during vision encodes).
+const RQ: usize = 1024; // ViT MLP row chunk
 
 /// Vision hparams (clip.vision.* metadata).
 #[derive(Clone, Copy, Debug)]
@@ -147,8 +156,6 @@ impl Mmproj {
         };
         ensure!(hp.d == D_VIT && hp.ffn == FFN && hp.heads == HEADS && hp.merge == MERGE, "vision hparams {hp:?}: this engine build handles 1024/4096/16/2");
         ensure!(hp.lm_d == D, "projection_dim {} != model D {D}", hp.lm_d);
-        let np_max = hp.max_tokens * MERGE * MERGE;
-        ensure!(np_max + 1 <= 2 * CK as usize, "CHERRY_VISION_MAX_TOKENS {} exceeds the attention plane sizing", hp.max_tokens);
         ensure!(gg.meta_u64("clip.vision.patch_size") == Some(PATCH as u64), "patch_size must be {PATCH}");
 
         // host region: stem | blocks | mm
@@ -282,22 +289,21 @@ fn hash_file(p: &Path) -> Result<String> {
     Ok(h.iter().map(|v| format!("{v:02x}")).collect())
 }
 
-/// Device scratch windows for one vision encode, carved from buffers the text engine already owns (gu / msgs /
-/// part / nrm / logits-readback). All sizes fixed at startup by hp.max_tokens.
+/// Device scratch windows for one vision encode, carved from buffers the text engine already owns (gu / act /
+/// part / logits-readback). All sizes fixed at startup by hp.max_tokens. L-015: cur / k / v / x and q (which is
+/// also the attention output, the text engine's att = q alias) are fully resident; only the MLP and the
+/// patchifier run over RQ-row chunks (p [RQ][1216], mid [RQ][4096]).
 pub struct VScratch {
     slots: Slice, // 2 block slots (stride blk_bytes) + the mm pair overlay region
     slot_stride: usize,
-    p: Slice,    // patchified rows [np_max][1216] (reused as the attention-out projection buffer after patching)
-    q: Slice,
-    k: Slice,
-    v: Slice,
-    att: Slice,
-    mid: Slice, // up/gelu [nq][4096], then the merged 4096-dim rows [n_img][4096]
-    x: Slice,   // activation ping (pre-LN output / ln2)
-    cur: Slice, // residual stream [nq][1024]
+    p: Slice,   // patchified rows [RQ][1216] (stem only)
+    q: Slice,   // roped queries = attention output [np_max + 1][1024] (in act)
+    k: Slice,   // attention keys [np_max + 1][1024]
+    v: Slice,   // attention values [np_max + 1][1024]
+    mid: Slice, // up/gelu [RQ][4096], then the merged 4096-dim rows [n_img][4096]
+    x: Slice,   // LN output / o-proj + down-proj target / ln2 [np_max + 1][1024]
+    cur: Slice, // residual stream [np_max + 1][1024]
     merged: Slice, // the 2x2-merged rows [n_img][4096] (in part, so mid can stay gelu-sized... same size; kept separate)
-    oa: Slice,  // chunk planes (only used when nq > CK)
-    om: Slice,
     fin: Slice, // [n_img][lm_d] F32 (device)
     rb: Slice,  // readback mirror of fin
     /// owns the pinned mappings behind the staging slices (kept alive; never otherwise read)
@@ -316,9 +322,8 @@ impl VScratch {
             ensure!(off + bytes <= sl.bytes, "vision scratch overflow: {off} + {bytes} > {}", sl.bytes);
             Ok(sl.sub(off, bytes))
         };
-        // The whole ViT runs row-chunked (RQ rows at a time); only the residual stream (cur) and the
-        // attention keys/values are resident for all rows — every other buffer is a per-chunk window.
-        // gu: cur | k | v | x | q | att | p | mid | oa | om
+        // L-015: full-row residency (see the RQ comment): gu holds cur | k | v | x | p (the MLP chunks run out
+        // of q | mid carved from the MoE act buffer, idle while vision runs).
         let mut o = 0usize;
         let mut take = |bytes: usize| -> Result<Slice> {
             let s = row(&bufs.gu, o, bytes)?;
@@ -328,14 +333,18 @@ impl VScratch {
         let cur = take(f32_bytes((np_max + 1) * D_VIT))?;
         let k = take(f32_bytes((np_max + 1) * D_VIT))?;
         let v = take(f32_bytes((np_max + 1) * D_VIT))?;
-        let x = take(f32_bytes(RQ * D_VIT))?;
-        let q = take(f32_bytes(RQ * D_VIT))?; // chunk-local: rope+attention for chunk c run right after its gemm
-        let att = take(f32_bytes(RQ * D_VIT))?;
+        let x = take(f32_bytes((np_max + 1) * D_VIT))?;
         let p = take(f32_bytes(RQ * 1216))?;
-        let mid = take(f32_bytes(RQ * FFN))?;
-        let oa = take(f32_bytes(2 * RQ * D_VIT))?;
-        let om = take(2 * RQ * 16 * 4)?; // (m, se) per head per row, 2 chunks
         ensure!(o <= bufs.gu.bytes, "vision needs {} bytes of gu, have {}", o, bufs.gu.bytes);
+        let mut ao = 0usize;
+        let mut atake = |bytes: usize| -> Result<Slice> {
+            let s = row(&bufs.act, ao, bytes)?;
+            ao += bytes;
+            Ok(s)
+        };
+        let q = atake(f32_bytes((np_max + 1) * D_VIT))?; // also the attention output (written in place)
+        let mid = atake(f32_bytes(RQ * FFN))?;
+        ensure!(ao <= bufs.act.bytes, "vision needs {} bytes of act, have {}", ao, bufs.act.bytes);
         // part: slot area (2 blocks or the mm pair, whichever is larger) | merged | fin
         let slot_stride = BLK_BYTES;
         let slot_area = (2 * slot_stride).max(4096 * ROW_Q8_4K + 2304 * ROW_Q8_4K);
@@ -359,13 +368,10 @@ impl VScratch {
             q,
             k,
             v,
-            att,
             mid,
             x,
             cur,
             merged,
-            oa,
-            om,
             fin,
             rb,
             host_img: hi,
@@ -425,19 +431,44 @@ fn fit_size(w: usize, h: usize, max_px: usize) -> (usize, usize) {
 pub fn preprocess(rgb: &[u8], w: usize, h: usize, hp: &Vp) -> Result<(Vec<f32>, usize, usize)> {
     let max_px = hp.max_tokens * 4 * PATCH * PATCH; // np * 400
     let (aw, ah) = fit_size(w, h, max_px);
-    let src: Vec<f32> = rgb.iter().map(|&v| v as f32).collect();
-    let (resized, rw, rh) = if aw == al(w) && ah == al(h) {
-        (Vec::new(), w, h) // no resize, just padding
-    } else {
-        resize_bilinear(&src, w, h, aw, ah)
-    };
-    let px: &[f32] = if rw == w && rh == h { &src } else { &resized };
     // pre-normalize pad value -1.0, normalized like every other pixel
     let mut out = vec![(-1.0f32 - 127.5) / 127.5; aw * ah * 3];
-    for y in 0..rh.min(ah) {
-        for x in 0..rw.min(aw) {
+    if aw == al(w) && ah == al(h) {
+        // no resize, just padding (w / h may sit inside the aligned canvas - the rest keeps the pad value):
+        // one fused u8 -> normalized pass (the old code round-tripped the whole image through an intermediate
+        // f32 buffer; u8 -> f32 is exact so the values are bit-identical)
+        for y in 0..h {
+            for x in 0..w {
+                for c in 0..3 {
+                    out[(y * aw + x) * 3 + c] = (rgb[(y * w + x) * 3 + c] as f32 - 127.5) / 127.5;
+                }
+            }
+        }
+        return Ok((out, aw, ah));
+    }
+    // L-015: bilinear resize fused with the normalize pass (plain bilinear, no antialias; pixel centres,
+    // align_corners = false). The per-axis tap index / weight tables are hoisted out of the pixel loop and
+    // the u8 taps are converted on the fly; the per-pixel arithmetic (tap values, the same mul/add chain,
+    // then - 127.5 / 127.5) is bit-identical to the old resize_bilinear + normalize.
+    let mut xt = vec![(0usize, 0usize, 0f32); aw]; // (x0, x1, dx)
+    for x in 0..aw {
+        let sx = ((x as f32 + 0.5) * w as f32 / aw as f32 - 0.5).clamp(0.0, (w - 1) as f32);
+        let x0 = sx.floor() as usize;
+        xt[x] = (x0, (x0 + 1).min(w - 1), sx - x0 as f32);
+    }
+    for y in 0..ah {
+        let sy = ((y as f32 + 0.5) * h as f32 / ah as f32 - 0.5).clamp(0.0, (h - 1) as f32);
+        let y0 = sy.floor() as usize;
+        let dy = sy - y0 as f32;
+        let (r0, r1) = (y0 * w * 3, (y0 + 1).min(h - 1) * w * 3);
+        for x in 0..aw {
+            let (x0, x1, dx) = xt[x];
             for c in 0..3 {
-                let v = px[(y * rw + x) * 3 + c];
+                let a = rgb[r0 + x0 * 3 + c] as f32;
+                let b = rgb[r0 + x1 * 3 + c] as f32;
+                let cc = rgb[r1 + x0 * 3 + c] as f32;
+                let d = rgb[r1 + x1 * 3 + c] as f32;
+                let v = a * (1. - dx) * (1. - dy) + b * dx * (1. - dy) + cc * (1. - dx) * dy + d * dx * dy;
                 out[(y * aw + x) * 3 + c] = (v - 127.5) / 127.5;
             }
         }
@@ -447,31 +478,6 @@ pub fn preprocess(rgb: &[u8], w: usize, h: usize, hp: &Vp) -> Result<(Vec<f32>, 
 
 const fn al(v: usize) -> usize {
     v.div_ceil(40) * 40
-}
-
-/// Plain bilinear resize (no antialias), returns (w, h, rgb f32). Pixel centres, align_corners = false.
-fn resize_bilinear(src: &[f32], w: usize, h: usize, nw: usize, nh: usize) -> (Vec<f32>, usize, usize) {
-    let mut out = vec![0f32; nw * nh * 3];
-    for c in 0..3 {
-        for y in 0..nh {
-            let sy = ((y as f32 + 0.5) * h as f32 / nh as f32 - 0.5).clamp(0.0, (h - 1) as f32);
-            let y0 = sy.floor() as usize;
-            let dy = sy - y0 as f32;
-            for x in 0..nw {
-                let sx = ((x as f32 + 0.5) * w as f32 / nw as f32 - 0.5).clamp(0.0, (w - 1) as f32);
-                let x0 = sx.floor() as usize;
-                let dx = sx - x0 as f32;
-                let x1 = (x0 + 1).min(w - 1);
-                let y1 = (y0 + 1).min(h - 1);
-                let a = src[(y0 * w + x0) * 3 + c];
-                let b = src[(y0 * w + x1) * 3 + c];
-                let cc = src[(y1 * w + x0) * 3 + c];
-                let d = src[(y1 * w + x1) * 3 + c];
-                out[(y * nw + x) * 3 + c] = a * (1. - dx) * (1. - dy) + b * dx * (1. - dy) + cc * (1. - dx) * dy + d * dx * dy;
-            }
-        }
-    }
-    (out, nw, nh)
 }
 
 /// Bilinearly re-sample the SIDE x SIDE learned position table into the patch grid (ggml upscale,
@@ -509,7 +515,6 @@ pub struct Vision {
     t_norm: std::sync::Arc<gpu::Pipe>,
     t_rope: std::sync::Arc<gpu::Pipe>,
     t_attn: std::sync::Arc<gpu::Pipe>,
-    t_merge: std::sync::Arc<gpu::Pipe>,
     t_unshuffle: std::sync::Arc<gpu::Pipe>,
     t_ew1024: [std::sync::Arc<gpu::Pipe>; 3], // D=1024 modes 0..2
     t_ew4096: std::sync::Arc<gpu::Pipe>,      // D=4096 mode 1
@@ -529,6 +534,9 @@ impl Vision {
         let gemm_f32 = g.pipe("gemm2", &gs)?;
         gs[0] = 2; // Q8_0
         let gemm_q8 = g.pipe("gemm2", &gs)?;
+        // L-015: single-chunk attention (CK = the largest possible row count): no key-chunk split at any image
+        // size, so vit_attn writes its output in place over the roped Q and the oa/om planes + merge pass go away.
+        let attn_ck = (hp.max_tokens * MERGE * MERGE + 1) as u32;
         Ok(Vision {
             mm,
             sc,
@@ -537,8 +545,7 @@ impl Vision {
             t_patch: g.pipe("vit_patch", &[])?,
             t_norm: g.pipe("vit_norm", &[1024])?,
             t_rope: g.pipe("vit_rope2d", &[])?,
-            t_attn: g.pipe("vit_attn", &[CK])?,
-            t_merge: g.pipe("vit_merge", &[2])?,
+            t_attn: g.pipe("vit_attn", &[attn_ck])?,
             t_unshuffle: g.pipe("vit_unshuffle", &[])?,
             t_ew1024: [g.pipe("vit_ew", &[1024, 0])?, g.pipe("vit_ew", &[1024, 1])?, g.pipe("vit_ew", &[1024, 2])?],
             t_ew4096: g.pipe("vit_ew", &[4096, 1])?,
@@ -599,6 +606,13 @@ impl Vision {
     /// Full encode. Returns the [n_img][lm_d] embeddings in token order (x-fastest merged rows).
     pub fn encode(&mut self, g: &Gpu, rgb: &[u8], w: usize, h: usize) -> Result<Vec<f32>> {
         let t0 = std::time::Instant::now();
+        // L-015 breakdown: CHERRY_VISION_TIME=1 phase totals (pipeline untouched), =2 additionally fences
+        // each ViT stage (A ln1+kv+rope / B attention+o / C MLP) so GPU-side stage costs become measurable,
+        // =3 additionally times the raw per-block host->device weight stream on the transfer queue.
+        let vtime: u32 = std::env::var("CHERRY_VISION_TIME").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let sync_stage = vtime >= 2;
+        let mut t_host = (0f64, 0f64, 0f64); // preprocess, posemb/staging, host-side stream waits
+        let mut t_stage = (0f64, 0f64, 0f64); // per-block stage A / B / C GPU time (sync_stage only)
         if let Ok(p) = std::env::var("CHERRY_VISION_MMDUMP") {
             let raw = unsafe { std::slice::from_raw_parts(self.mm.host.ptr, self.mm.host.bytes) };
             std::fs::write(&p, raw).map_err(|e| anyhow::anyhow!("mmdump: {e}"))?;
@@ -623,7 +637,11 @@ impl Vision {
                 eprintln!("dbg mm {nm}: {nn} nonfinite/{n} first={:?}", &d[..4.min(n)]);
             }
         }
+        let tp = std::time::Instant::now();
         let (img, aw, ah) = preprocess(rgb, w, h, &self.mm.hp)?;
+        if vtime >= 1 {
+            t_host.0 = tp.elapsed().as_secs_f64() * 1e3;
+        }
         let npw = aw / PATCH;
         let nph = ah / PATCH;
         let np = npw * nph;
@@ -631,6 +649,7 @@ impl Vision {
         let n_img = np / 4;
         ensure!(np <= self.mm.hp.max_tokens * 4, "vision grid {np} patches over the cap");
         // host staging: pixels + position table (CLS row first)
+        let th = std::time::Instant::now();
         self.sc.host_img_sl.write(0, &img);
         if std::env::var("CHERRY_VISION_DEBUG").is_ok() {
             let rt6 = self.sc.host_img_sl.read::<f32>(0, 6);
@@ -654,35 +673,64 @@ impl Vision {
             pe[D_VIT..].copy_from_slice(&stage);
         }
         self.sc.host_pe_sl.write(0, &pe);
+        if vtime >= 1 {
+            t_host.1 = th.elapsed().as_secs_f64() * 1e3;
+        }
 
         let mm = &self.mm;
         let sc = &self.sc;
         let n_blk = mm.hp.n_blk;
         let dbg_il: usize = std::env::var("CHERRY_VISION_DBUIL").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
 
+        // Raw host->device weight stream, fenced per block (profile-only, CHERRY_VISION_TIME=3).
+        if vtime >= 3 {
+            let mut rc = Rec::new(g, true)?;
+            let fc = g.fence()?;
+            let tcopy = std::time::Instant::now();
+            for il in 0..n_blk {
+                rc.begin(g, false)?;
+                copy_blk(g, mm, sc, &mut rc, il, il & 1)?;
+                rc.end(g)?;
+                gpu::submit(g, g.tq, rc.cb, fc)?;
+                gpu::wait(g, fc, 0)?;
+            }
+            let tot = tcopy.elapsed().as_secs_f64() * 1e3;
+            eprintln!("vtime copy: {tot:.1} ms for {n_blk} x {:.1} MiB = {:.0} MiB/s", mm.blk_bytes as f64 / (1 << 20) as f64, (n_blk * mm.blk_bytes) as f64 / (tot / 1e3) / (1 << 20) as f64);
+            unsafe {
+                g.device.destroy_fence(fc, None);
+                g.device.free_command_buffers(g.tpool, &[rc.cb]);
+            }
+        }
+
         // Streaming hand-off: block il+1's copy (transfer ring, into slot (il+1)&1) is submitted while block il
         // computes on the compute ring. Two host fence waits enforce the slot ping-pong without device-side
         // cross-queue dependencies: before a copy starts, the compute that last READ that slot (il-1) is done
-        // (wait fqs[il-1]); before a compute command buffer is submitted, its block's copy is done (wait ft).
+        // (wait fqs[il-1]); before a compute command buffer is submitted, its block's copy is done.
+        // L-015: the copy fences ping-pong by slot parity. The old single reused fence made the wait at the
+        // top of the compute submission wait for the copy submitted ONE ROUND TOO LATE (block il+1's copy,
+        // just started) instead of block il's (submitted last round, long landed while compute ran) - the
+        // whole 39 ms weight stream serialized against compute. Parity fences give the copy a full block of
+        // compute time to overlap; the measured host wait drops to ~0.
         let mut rt = Rec::new(g, true)?;
-        let ft = g.fence()?; // completion of the most recently submitted block copy
+        let ft2 = [g.fence()?, g.fence()?]; // completion of the last copy INTO each slot
         let mut fqs: Vec<vk::Fence> = Vec::with_capacity(n_blk);
         let mut cbs = vec![rt.cb];
         if self.stream {
             rt.begin(g, false)?;
             copy_blk(g, mm, sc, &mut rt, 0, 0)?;
             rt.end(g)?;
-            gpu::submit(g, g.tq, rt.cb, ft)?;
-            gpu::wait(g, ft, 0)?; // block 0 is needed by the very first compute; later copies overlap
+            gpu::submit(g, g.tq, rt.cb, ft2[0])?;
+            gpu::wait(g, ft2[0], 0)?; // block 0 is needed by the very first compute; later copies overlap
         }
 
-        // All stages run over RQ-row chunks; k/v stay resident for every row, the rest are chunk windows.
-        let nz = ((nq + CK as usize - 1) / CK as usize) as u32;
+        // Stem (patchify) and the MLP run over RQ-row chunks; everything else is full-row (see the RQ comment).
+        let nz = 1u32; // single key chunk (attention pipe CK = np_max + 1): output in place over q, no planes/merge
         let nch = nq.div_ceil(RQ);
         let rc_last = RQ.min(nq - (nch - 1) * RQ);
         let rb0 = f32_bytes(D_VIT);
         for il in 0..n_blk {
             let slot = il & 1;
+            let tw = if vtime >= 1 { Some(std::time::Instant::now()) } else { None };
             if self.stream && il + 1 < n_blk {
                 if il >= 1 {
                     gpu::wait(g, fqs[il - 1], 0)?;
@@ -690,13 +738,13 @@ impl Vision {
                 rt.begin(g, false)?;
                 copy_blk(g, mm, sc, &mut rt, il + 1, slot ^ 1)?;
                 rt.end(g)?;
-                gpu::submit(g, g.tq, rt.cb, ft)?;
+                gpu::submit(g, g.tq, rt.cb, ft2[slot ^ 1])?;
             }
             let mut rq = Rec::new(g, false)?;
             rq.begin(g, false)?;
             if self.stream {
                 if il >= 1 {
-                    gpu::wait(g, ft, 0)?; // the copy of THIS block (submitted last round) landed
+                    gpu::wait(g, ft2[slot], 0)?; // the copy of THIS block (submitted last round) landed
                 }
             } else {
                 // The slot copy must NOT be in the same submission as the gemms that read the slot with
@@ -712,14 +760,19 @@ impl Vision {
                 fqs.push(fw);
                 cbs.push(rc0.cb);
             }
+            if let Some(tw) = tw {
+                t_host.2 += tw.elapsed().as_secs_f64() * 1e3;
+            }
             let s = sc.slots.at(slot * sc.slot_stride);
             let bo = |o: usize| s + o as u64;
-            // stage A: stem (il 0: patchify -> patch gemm -> + posemb -> pre-LN) + ln1 + qkv + rope
-            for c in 0..nch {
-                let r0 = c * RQ;
-                let rc = RQ.min(nq - r0);
-                let cur_c = sc.cur.sub(r0 * rb0, rc * rb0);
-                if il == 0 {
+            let mut tseg = std::time::Instant::now();
+            // stage A: il 0 stem (patchify -> patch gemm -> + posemb -> pre-LN, RQ-row chunks) + ln1 over ALL
+            // rows + K/V GEMMs + k/v rope over all rows (cur / k / v / x are fully resident - L-015)
+            if il == 0 {
+                for c in 0..nch {
+                    let r0 = c * RQ;
+                    let rc = RQ.min(nq - r0);
+                    let cur_c = sc.cur.sub(r0 * rb0, rc * rb0);
                     if c == 0 {
                         // CLS row = class_embd + class_position_embd (staged already summed in host)
                         let p2 = sc.host_pe_sl.sub(0, rb0);
@@ -750,17 +803,30 @@ impl Vision {
                     }
                     Vision::norm(&mut rq, g, &self.t_norm, &sc.x, mm.a(mm.o_lnw), mm.a(mm.o_lnb), &cur_c, rc, mm.hp.eps)?;
                 }
-                Vision::norm(&mut rq, g, &self.t_norm, &cur_c, bo(BO.ln1w), bo(BO.ln1b), &sc.x, rc, mm.hp.eps)?;
-                Vision::gemm(&mut rq, g, &self.gemm_q8, bo(BO.k_w), ROW_Q8_1K, &sc.x, D_VIT, &sc.k.sub(r0 * rb0, rc * rb0), D_VIT, 1024, 1024, rc)?;
-                Vision::gemm(&mut rq, g, &self.gemm_q8, bo(BO.v_w), ROW_Q8_1K, &sc.x, D_VIT, &sc.v.sub(r0 * rb0, rc * rb0), D_VIT, 1024, 1024, rc)?;
-                {
-                    // rope for k/v in place (full-row buffers); q is roped per-chunk in stage B.
-                    let push = Push::new().p(0).p(0).p(0)
-                        .p(sc.k.addr).p(bo(BO.k_b)).p(sc.k.addr)
-                        .p(sc.v.addr).p(bo(BO.v_b)).p(sc.v.addr)
-                        .u(npw as u32).u(r0 as u32).u(r0 as u32);
-                    rq.dispatch(g, &self.t_rope, &push, (rc as u32, 1, 1));
-                }
+            }
+            Vision::norm(&mut rq, g, &self.t_norm, &sc.cur, bo(BO.ln1w), bo(BO.ln1b), &sc.x, nq, mm.hp.eps)?;
+            Vision::gemm(&mut rq, g, &self.gemm_q8, bo(BO.k_w), ROW_Q8_1K, &sc.x, D_VIT, &sc.k, D_VIT, 1024, 1024, nq)?;
+            Vision::gemm(&mut rq, g, &self.gemm_q8, bo(BO.v_w), ROW_Q8_1K, &sc.x, D_VIT, &sc.v, D_VIT, 1024, 1024, nq)?;
+            {
+                // rope for k/v in place over all rows; q is roped in place in stage B.
+                let push = Push::new().p(0).p(0).p(0)
+                    .p(sc.k.addr).p(bo(BO.k_b)).p(sc.k.addr)
+                    .p(sc.v.addr).p(bo(BO.v_b)).p(sc.v.addr)
+                    .u(npw as u32).u(0u32).u(0u32);
+                rq.dispatch(g, &self.t_rope, &push, (nq as u32, 1, 1));
+            }
+            if sync_stage {
+                // profile-only stage fence: end + submit + wait, then re-open for the next stage
+                rq.end(g)?;
+                let fq = g.fence()?;
+                gpu::submit(g, g.cq, rq.cb, fq)?;
+                gpu::wait(g, fq, 0)?;
+                fqs.push(fq);
+                cbs.push(rq.cb);
+                t_stage.0 += tseg.elapsed().as_secs_f64() * 1e3;
+                rq = Rec::new(g, false)?;
+                rq.begin(g, false)?;
+                tseg = std::time::Instant::now();
             }
             if std::env::var("CHERRY_VISION_DEBUG").is_ok() && dbg_il == il {
                 // commit the stage so the dump CB observes it, then continue recording on a fresh CB
@@ -774,37 +840,26 @@ impl Vision {
                 rq.begin(g, false)?;
                 self.dbg_dump(g, &format!("A{il}"), nq, rc_last)?;
             }
-            // stage B: attention + o-proj + residual/layerscale (chunk-local queries; all keys resident)
-            for c in 0..nch {
-                let r0 = c * RQ;
-                let rc = RQ.min(nq - r0);
-                let cur_c = sc.cur.sub(r0 * rb0, rc * rb0);
-                // q for this chunk: ln1 + gemm into the chunk-local window, then rope in place (q -> att),
-                // so attention can read roped queries from att while later chunks' gemms reuse q/att freely.
-                Vision::norm(&mut rq, g, &self.t_norm, &cur_c, bo(BO.ln1w), bo(BO.ln1b), &sc.x, rc, mm.hp.eps)?;
-                Vision::gemm(&mut rq, g, &self.gemm_q8, bo(BO.q_w), ROW_Q8_1K, &sc.x, D_VIT, &sc.q, D_VIT, 1024, 1024, rc)?;
-                {
-                    let push = Push::new().p(sc.q.addr).p(bo(BO.q_b)).p(sc.att.addr)
-                        .p(0).p(0).p(0).p(0).p(0).p(0)
-                        .u(npw as u32).u(r0 as u32).u(0u32);
-                    rq.dispatch(g, &self.t_rope, &push, (rc as u32, 1, 1));
-                }
-                let push = Push::new().p(sc.att.addr).p(sc.k.addr).p(sc.v.addr).p(sc.att.addr).p(sc.oa.addr).p(sc.om.addr).u(rc as u32).u(nq as u32).u(nz).f(1.0 / (HD as f32).sqrt());
-                rq.dispatch(g, &self.t_attn, &push, (((rc + 31) / 32) as u32, HEADS as u32, nz)) ;
-                if nz > 1 {
-                    let push = Push::new().p(sc.oa.addr).p(sc.om.addr).p(sc.att.addr).u(rc as u32);
-                    rq.dispatch(g, &self.t_merge, &push, (rc as u32, 1, 1)) ;
-                }
-                Vision::gemm(&mut rq, g, &self.gemm_q8, bo(BO.o_w), ROW_Q8_1K, &sc.att, D_VIT, &sc.p, D_VIT, 1024, 1024, rc)?;
-                Vision::ew(&mut rq, g, &self.t_ew1024[2], D_VIT, &sc.p, bo(BO.o_b), bo(BO.ls1), &cur_c, &sc.x, &sc.x, rc)?;
-                if std::env::var("CHERRY_VISION_CHUNKDBG").is_ok() && il == dbg_il {
-                    self.flush_rq(g, &mut rq)?;
-                    let d = format!("cur_c{c}");
-                    self.dump1(g, &d, &cur_c, rc * D_VIT)?;
-                    self.dump1(g, &format!("p_c{c}"), &sc.p, rc * D_VIT)?;
-                    self.dump1(g, &format!("att_c{c}"), &sc.att, rc * D_VIT)?;
-                    rq.begin(g, false)?;
-                }
+            // stage B: Q GEMM over all rows (ln1 output is fully resident from stage A - no re-norm), 2D RoPE
+            // in place, single-chunk attention writing its output in place over the roped Q (the att = q
+            // alias), O GEMM into x (the ln1 values in x are spent by the Q GEMM), residual + layerscale -> cur.
+            Vision::gemm(&mut rq, g, &self.gemm_q8, bo(BO.q_w), ROW_Q8_1K, &sc.x, D_VIT, &sc.q, D_VIT, 1024, 1024, nq)?;
+            {
+                let push = Push::new().p(sc.q.addr).p(bo(BO.q_b)).p(sc.q.addr)
+                    .p(0).p(0).p(0).p(0).p(0).p(0)
+                    .u(npw as u32).u(0u32).u(0u32);
+                rq.dispatch(g, &self.t_rope, &push, (nq as u32, 1, 1));
+            }
+            let push = Push::new().p(sc.q.addr).p(sc.k.addr).p(sc.v.addr).p(sc.q.addr).p(0).p(0).u(nq as u32).u(nq as u32).u(nz).f(1.0 / (HD as f32).sqrt());
+            rq.dispatch(g, &self.t_attn, &push, (((nq + 31) / 32) as u32, HEADS as u32, nz));
+            Vision::gemm(&mut rq, g, &self.gemm_q8, bo(BO.o_w), ROW_Q8_1K, &sc.q, D_VIT, &sc.x, D_VIT, 1024, 1024, nq)?;
+            Vision::ew(&mut rq, g, &self.t_ew1024[2], D_VIT, &sc.x, bo(BO.o_b), bo(BO.ls1), &sc.cur, &sc.x, &sc.x, nq)?;
+            if std::env::var("CHERRY_VISION_CHUNKDBG").is_ok() && il == dbg_il {
+                self.flush_rq(g, &mut rq)?;
+                self.dump1(g, "cur", &sc.cur, nq * D_VIT)?;
+                self.dump1(g, "o", &sc.x, nq * D_VIT)?;
+                self.dump1(g, "att", &sc.q, nq * D_VIT)?;
+                rq.begin(g, false)?;
             }
             if std::env::var("CHERRY_VISION_DEBUG").is_ok() && dbg_il == il {
                 rq.end(g)?;
@@ -817,6 +872,18 @@ impl Vision {
                 rq.begin(g, false)?;
                 self.dbg_dump(g, &format!("B{il}"), nq, rc_last)?;
             }
+            if sync_stage {
+                rq.end(g)?;
+                let fq = g.fence()?;
+                gpu::submit(g, g.cq, rq.cb, fq)?;
+                gpu::wait(g, fq, 0)?;
+                fqs.push(fq);
+                cbs.push(rq.cb);
+                t_stage.1 += tseg.elapsed().as_secs_f64() * 1e3;
+                rq = Rec::new(g, false)?;
+                rq.begin(g, false)?;
+                tseg = std::time::Instant::now();
+            }
             // stage C: ln2 + MLP (erf-GELU) + residual/layerscale
             for c in 0..nch {
                 let r0 = c * RQ;
@@ -825,18 +892,22 @@ impl Vision {
                 Vision::norm(&mut rq, g, &self.t_norm, &cur_c, bo(BO.ln2w), bo(BO.ln2b), &sc.x, rc, mm.hp.eps)?;
                 Vision::gemm(&mut rq, g, &self.gemm_q8, bo(BO.up_w), ROW_Q8_1K, &sc.x, D_VIT, &sc.mid, FFN, 1024, FFN, rc)?;
                 Vision::ew(&mut rq, g, &self.t_ew4096, FFN, &sc.mid, bo(BO.fb_u), 0, &sc.mid, &sc.x, &sc.mid, rc)?;
-                Vision::gemm(&mut rq, g, &self.gemm_q8, bo(BO.dn_w), ROW_Q8_4K, &sc.mid, FFN, &sc.p, D_VIT, 4096, 1024, rc)?;
-                Vision::ew(&mut rq, g, &self.t_ew1024[2], D_VIT, &sc.p, bo(BO.fb_d), bo(BO.ls2), &cur_c, &sc.x, &sc.x, rc)?;
+                Vision::gemm(&mut rq, g, &self.gemm_q8, bo(BO.dn_w), ROW_Q8_4K, &sc.mid, FFN, &sc.x, D_VIT, 4096, 1024, rc)?;
+                Vision::ew(&mut rq, g, &self.t_ew1024[2], D_VIT, &sc.x, bo(BO.fb_d), bo(BO.ls2), &cur_c, &sc.x, &sc.x, rc)?;
             }
             rq.end(g)?;
             let fq = g.fence()?;
             gpu::submit(g, g.cq, rq.cb, fq)?;
             cbs.push(rq.cb);
             fqs.push(fq);
-            if !self.stream {
+            if sync_stage {
+                gpu::wait(g, fq, 0)?;
+                t_stage.2 += tseg.elapsed().as_secs_f64() * 1e3;
+            } else if !self.stream {
                 gpu::wait(g, fq, 0)?;
             }
         }
+        let tblk = std::time::Instant::now();
         // projector (all slots free): copy the mm pair into the slot area, merge + two gemms -> fin -> rb
         let mut rq = Rec::new(g, false)?;
         rq.begin(g, false)?;
@@ -874,13 +945,26 @@ impl Vision {
             for fq in fqs {
                 g.device.destroy_fence(fq, None);
             }
-            g.device.destroy_fence(ft, None);
+            for fq in ft2 {
+                g.device.destroy_fence(fq, None);
+            }
             g.device.destroy_fence(f, None);
             g.device.free_command_buffers(g.tpool, &[rt.cb]);
             g.device.free_command_buffers(g.pool, &cbs[1..]);
         }
-        if std::env::var("CHERRY_VISION_TIME").is_ok() {
-            eprintln!("vision: {n_img} tokens from {aw}x{ah} in {:?} (stream {})", t0.elapsed(), self.stream);
+        if vtime >= 1 {
+            let tproj = tblk.elapsed().as_secs_f64() * 1e3;
+            let total = t0.elapsed().as_secs_f64() * 1e3;
+            eprintln!(
+                "vtime {aw}x{ah} {n_img} tok [stream {}]: total {total:.1} ms | preproc {:.1} stagehost {:.1} (of which streamwait {:.1}) proj+readback {tproj:.1}",
+                self.stream, t_host.0, t_host.1, t_host.2
+            );
+            if vtime >= 2 {
+                eprintln!(
+                    "vtime stages (fenced GPU, {n_blk} blocks): A {:.1} ms  B {:.1} ms  C {:.1} ms",
+                    t_stage.0, t_stage.1, t_stage.2
+                );
+            }
         }
         Ok(out)
     }
@@ -924,7 +1008,7 @@ impl Vision {
 
     fn dbg_dump(&self, g: &Gpu, tag: &str, nq: usize, rc: usize) -> Result<()> {
         let sc = &self.sc;
-        for (nm, sl, n) in [("cur", &sc.cur, nq), ("x", &sc.x, rc), ("q", &sc.q, rc), ("k", &sc.k, nq), ("v", &sc.v, nq), ("att", &sc.att, rc), ("p", &sc.p, rc), ("mid", &sc.mid, rc), ("slot", &sc.slots, 2), ("vw", &sc.slots.sub(BO.v_w, 2_359_296), 64), ("vb", &sc.slots.sub(BO.v_b, 4096), 1)] {
+        for (nm, sl, n) in [("cur", &sc.cur, nq), ("x", &sc.x, rc), ("q", &sc.q, nq), ("k", &sc.k, nq), ("v", &sc.v, nq), ("p", &sc.p, rc), ("mid", &sc.mid, rc), ("slot", &sc.slots, 2), ("vw", &sc.slots.sub(BO.v_w, 2_359_296), 64), ("vb", &sc.slots.sub(BO.v_b, 4096), 1)] {
             let bytes = ((n * D_VIT * 4).min(sl.bytes)).min(sc.rb.bytes);
             let mut rd = Rec::new(g, false)?;
             rd.begin(g, false)?;

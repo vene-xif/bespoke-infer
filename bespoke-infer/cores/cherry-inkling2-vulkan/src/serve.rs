@@ -61,38 +61,67 @@ pub(crate) struct Img {
     embs: Vec<Arc<Vec<f32>>>,
 }
 
-/// sha256 of the mmproj file (cached): part of the embedding cache key.
-fn mmproj_hash(path: &std::path::Path) -> Result<[u8; 32]> {
-    use sha2::{Digest, Sha256};
-    let bytes = std::fs::read(path)?;
-    Ok(Sha256::digest(bytes).into())
+/// L-015: parse the engine's hex sha256 of the open mmproj (computed once at Mmproj::open) into the
+/// embedding cache key bytes. The old code re-read + re-hashed the whole 330 MiB file per image per request.
+fn mmproj_hash_hex(hex: &str) -> Result<[u8; 32]> {
+    anyhow::ensure!(hex.len() == 64, "bad mmproj hash length {}", hex.len());
+    let b = hex.as_bytes();
+    let dig = |c: u8| -> Result<u8> {
+        match (c as char).to_digit(16) {
+            Some(v) if v < 16 => Ok(v as u8),
+            _ => anyhow::bail!("bad mmproj hash hex"),
+        }
+    };
+    let mut o = [0u8; 32];
+    for i in 0..32 {
+        o[i] = dig(b[2 * i])? << 4 | dig(b[2 * i + 1])?;
+    }
+    Ok(o)
 }
 
 /// Encode one image (or load the cached embedding), keyed by the exact bytes + token cap + mmproj identity.
-fn image_embedding(e: &mut Engine, mm: &std::path::Path, bytes: &[u8]) -> Result<(u64, Arc<Vec<f32>>)> {
+fn image_embedding(e: &mut Engine, bytes: &[u8]) -> Result<(u64, Arc<Vec<f32>>)> {
     use sha2::{Digest, Sha256};
+    let timed = std::env::var("CHERRY_VISION_TIME").is_ok();
+    let t0 = std::time::Instant::now();
+    let mmhash = mmproj_hash_hex(e.vision_mmproj_hash().ok_or_else(|| anyhow::anyhow!("vision mmproj hash unavailable (no mmproj)?"))?)?;
     let mut h = Sha256::new();
     h.update(bytes);
     h.update((e.vision_max_tokens() as u32).to_le_bytes());
-    h.update(mmproj_hash(mm)?);
+    h.update(mmhash);
     let key = u64::from_le_bytes(h.finalize()[..8].try_into().unwrap());
+    let thash = t0.elapsed().as_secs_f64() * 1e3;
     let dir = std::path::PathBuf::from(std::env::var("CHERRY_VISION_CACHE").unwrap_or_else(|_| {
         format!("{}/.cache/cherry-inkling2/vision", std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()))
     }));
     let f = dir.join(format!("{key:016x}_{}.f32", bytes.len()));
+    let tc = t0.elapsed();
     if let Ok(raw) = std::fs::read(&f) {
         if raw.len() % 4 == 0 {
             let v: Vec<f32> = raw.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+            if timed {
+                eprintln!("[vtime] emb cache HIT {}: hash {thash:.1} ms cache-read {:.1} ms", f.display(), t0.elapsed().as_secs_f64() * 1e3 - tc.as_secs_f64() * 1e3);
+            }
             return Ok((key, Arc::new(v)));
         }
     }
     let (rgb, w, h) = bespoke_cherry_inkling2::vision::decode_image(bytes)?;
+    let te = t0.elapsed();
     let emb = e.vision_encode(&rgb, w, h)?;
+    let tenc = t0.elapsed();
     let raw: Vec<u8> = emb.iter().flat_map(|v| v.to_le_bytes()).collect();
     let _ = std::fs::create_dir_all(&dir);
     let tmp = dir.join(format!("{}.tmp{}", f.file_name().unwrap().to_string_lossy(), std::process::id()));
     if std::fs::write(&tmp, &raw).is_ok() {
         let _ = std::fs::rename(&tmp, &f);
+    }
+    if timed {
+        eprintln!(
+            "[vtime] emb MISS: hash {thash:.1} ms decode {:.1} ms encode {:.1} ms cache-write {:.1} ms",
+            te.as_secs_f64() * 1e3 - tc.as_secs_f64() * 1e3,
+            tenc.as_secs_f64() * 1e3 - te.as_secs_f64() * 1e3,
+            t0.elapsed().as_secs_f64() * 1e3 - tenc.as_secs_f64() * 1e3,
+        );
     }
     Ok((key, Arc::new(emb)))
 }
@@ -104,14 +133,14 @@ fn prepare_images(e: &mut Engine, job: &mut Job, mm: Option<&std::path::Path>) -
     if job.images.is_empty() {
         return Ok(Img { spans: vec![], embs: vec![] });
     }
-    let mm = mm.ok_or_else(|| anyhow::anyhow!("image parts but this server was started text-only (--no-mmproj)"))?;
+    anyhow::ensure!(mm.is_some(), "image parts but this server was started text-only (--no-mmproj)");
     let n_ph = job.prompt.iter().filter(|t| **t == IMG_PAD).count();
     anyhow::ensure!(n_ph == job.images.len(), "the chat template emitted {n_ph} image placeholders for {} images", job.images.len());
     let mut img = Img { spans: vec![], embs: vec![] };
     let mut scan = 0usize;
     for (k, bytes) in job.images.iter().enumerate() {
         let p = scan + job.prompt[scan..].iter().position(|&t| t == IMG_PAD).expect("placeholder scan");
-        let (key, emb) = image_embedding(e, mm, bytes)?;
+        let (key, emb) = image_embedding(e, bytes)?;
         let n = emb.len() / bespoke_cherry_inkling2::engine::D;
         anyhow::ensure!(n > 0, "image {k} produced no embedding rows");
         for m in [&mut job.turn_start, &mut job.prev_turn_start] {
