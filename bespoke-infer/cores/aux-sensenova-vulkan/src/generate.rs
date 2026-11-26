@@ -35,6 +35,8 @@ pub fn run(
     device: &str,
     model: &Path,
     prompt_file: &Path,
+    tokens: Option<&Path>,
+    ctx: Option<usize>,
     tokenizer_dir: Option<&Path>,
     max_tokens: usize,
     temp: f32,
@@ -53,20 +55,33 @@ pub fn run(
         None => model.parent().context("generate: --model has no parent directory")?.to_path_buf(),
     };
     let tok = Tokenizer::open(&dir).with_context(|| format!("generate: tokenizer in {}", dir.display()))?;
-    let prompt = std::fs::read_to_string(prompt_file)
-        .with_context(|| format!("generate: {}", prompt_file.display()))?;
-    let prompt_ids = tok.encode(&prompt)?;
+    let prompt_ids = match tokens {
+        Some(path) => {
+            let bytes = std::fs::read(path).with_context(|| format!("generate: {}", path.display()))?;
+            ensure!(!bytes.is_empty() && bytes.len() % 4 == 0, "generate: {} must contain u32 LE values", path.display());
+            bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect::<Vec<_>>()
+        }
+        None => {
+            let prompt = std::fs::read_to_string(prompt_file)
+                .with_context(|| format!("generate: {}", prompt_file.display()))?;
+            tok.encode(&prompt)?
+        }
+    };
     ensure!(!prompt_ids.is_empty(), "generate: empty prompt");
     let stop = tok.token_id("<|im_end|>").context("generate: no <|im_end|> in the tokenizer")?;
 
     let t0 = Instant::now();
     let inst = Instance::new()?;
     let g = Gpu::open(&inst, device, 0)?;
+    let pool_ctx = ctx.unwrap_or(prompt_ids.len() + max_tokens);
+    ensure!(pool_ctx >= prompt_ids.len() + max_tokens, "generate: --ctx {pool_ctx} shorter than prompt + max tokens");
     eprintln!(
-        "generate --device {} --model {} --prompt-file {} --max-tokens {} --temp {} --top-p {} --seed {} --prefill-chunk {}",
+        "generate --device {} --model {} --prompt-file {} --tokens {} --ctx {} --max-tokens {} --temp {} --top-p {} --seed {} --prefill-chunk {}",
         device,
         model.display(),
         prompt_file.display(),
+        tokens.map(|p| p.display().to_string()).unwrap_or_else(|| "none".into()),
+        pool_ctx,
         max_tokens,
         temp,
         top_p,
@@ -74,7 +89,13 @@ pub fn run(
         prefill_chunk
     );
     let w = Weights::load(&g, model)?;
-    let pools = Pools::alloc(&g, &w, (prompt_ids.len() + max_tokens) as u32, prefill_chunk.max(1) as u32)?;
+    let pools = Pools::alloc(&g, &w, pool_ctx as u32, prefill_chunk.max(1) as u32)?;
+    if let Some((used, budget)) = g.vram_budget() {
+        eprintln!(
+            "VK_EXT_memory_budget after pools: used {} bytes, driver budget {} bytes, heap free {} bytes / budget free {} bytes",
+            used, budget, g.vram_total().saturating_sub(used), budget.saturating_sub(used)
+        );
+    }
     let mv = bespoke_aux_sensenova::matvec::MatVec::new(&g)?;
     let m = Model::new(&g, &w, &pools, &mv)?;
     m.reset()?;
@@ -92,13 +113,17 @@ pub fn run(
     let mut decode_start = None;
     let prompt_len = prompt_ids.len();
 
+    let prefill_start = Instant::now();
     if prefill_chunk > 0 {
         let mut p = 0usize;
         while p < prompt_len {
             let t = prefill_chunk.min(prompt_len - p);
+            let chunk_t = Instant::now();
             let mut rec = Rec::new(&g, false)?;
             rec.begin(&g, false)?;
+            progress.begin(p, prompt_ids[p] as usize, t0.elapsed().as_secs_f64(), 0, None)?;
             let logits = m.prefill_chunk(&mut rec, &prompt_ids[p..p + t], p, |r, _| edge(&g, r))?;
+            let chunk_ms = chunk_t.elapsed().as_secs_f64() * 1e3;
             if p + t == prompt_len {
                 decode_start = Some(Instant::now());
                 // Logits for the last prompt position (decode path samples at pos = prompt_len - 1).
@@ -109,9 +134,12 @@ pub fn run(
                     history.push(next);
                 }
             }
+            progress.done(p, prompt_ids[p] as usize, t0.elapsed().as_secs_f64(), chunk_ms, rec.dispatches, rec.last)?;
+            eprintln!("prefill chunk [{p},{}): {t} tokens, {chunk_ms:.2} ms, {:.2} tok/s", p + t, t as f64 / (chunk_ms / 1000.0));
             p += t;
         }
     }
+    let prefill_secs = if prefill_chunk > 0 { prefill_start.elapsed().as_secs_f64() } else { 0.0 };
 
     let from = if prefill_chunk > 0 { prompt_len } else { 0 };
     for pos in from..prompt_len + max_tokens {
@@ -173,6 +201,18 @@ pub fn run(
         prefill_chunk,
         out.display()
     );
+    if prefill_chunk > 0 {
+        eprintln!(
+            "prefill: {} tokens in {:.2}s = {:.2} tok/s (chunk {})",
+            prompt_len, prefill_secs, prompt_len as f64 / prefill_secs.max(1e-9), prefill_chunk
+        );
+    }
+    if let Some((used, budget)) = g.vram_budget() {
+        eprintln!(
+            "VK_EXT_memory_budget after generation: used {} bytes, driver budget {} bytes, heap free {} bytes / budget free {} bytes",
+            used, budget, g.vram_total().saturating_sub(used), budget.saturating_sub(used)
+        );
+    }
     println!("{tps:.2}");
     Ok(())
 }

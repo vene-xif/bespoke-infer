@@ -110,6 +110,12 @@ enum Cmd {
         model: PathBuf,
         #[arg(long, value_name = "TXT")]
         prompt_file: PathBuf,
+        /// Optional u32 LE token file; replaces tokenization of --prompt-file (still used to decode output).
+        #[arg(long, value_name = "U32")]
+        tokens: Option<PathBuf>,
+        /// KV/GDN pool capacity in tokens; defaults to prompt + max tokens.
+        #[arg(long, value_name = "N")]
+        ctx: Option<usize>,
         /// Directory holding tokenizer.json (defaults to the model's directory).
         #[arg(long, value_name = "DIR")]
         tokenizer: Option<PathBuf>,
@@ -187,11 +193,13 @@ fn main() -> Result<()> {
         Cmd::Forward { device, model, tokens, out, keep_last, progress, prefill_chunk, prefill_all_logits } => {
             bespoke_aux_sensenova::forward::run(&device, &model, &tokens, &out, keep_last, progress.as_deref(), prefill_chunk, prefill_all_logits)
         }
-        Cmd::Generate { device, model, prompt_file, tokenizer, max_tokens, temp, top_p, seed, out, progress, prefill_chunk } => {
+        Cmd::Generate { device, model, prompt_file, tokens, ctx, tokenizer, max_tokens, temp, top_p, seed, out, progress, prefill_chunk } => {
             generate::run(
                 &device,
                 &model,
                 &prompt_file,
+                tokens.as_deref(),
+                ctx,
                 tokenizer.as_deref(),
                 max_tokens,
                 temp,
