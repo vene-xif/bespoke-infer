@@ -8,6 +8,7 @@ layout(local_size_x = 64) in;
 layout(push_constant, scalar) uniform P {
     uint64_t k, v, kpool, vpool;
     uint pos;
+    uint slot;          // scratch row (pos % 24); the KV cache row is pos
 } p;
 
 void store_block(uint64_t pool, uint block, float src[32]) {
@@ -30,7 +31,7 @@ void main() {
     uint dim = (block % 8u) * 32u;
     float kv[32], vv[32];
     for (uint j = 0u; j < 32u; ++j) {
-        uint64_t sbase = uint64_t(p.pos) * 1024u + uint64_t(head) * 256u + dim;
+        uint64_t sbase = uint64_t(p.slot) * 1024u + uint64_t(head) * 256u + dim;
         kv[j] = ldf(p.k, sbase + j);
         vv[j] = ldf(p.v, sbase + j);
     }

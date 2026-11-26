@@ -14,7 +14,9 @@ pub mod attn;
 pub mod ffn;
 pub mod layer;
 pub mod mhc;
-
+pub mod head;
+pub mod model;
+pub mod forward;
 pub mod spirv {
     include!(concat!(env!("OUT_DIR"), "/spirv.rs"));
 }

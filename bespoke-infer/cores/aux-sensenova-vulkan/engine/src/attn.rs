@@ -14,7 +14,8 @@ use std::sync::Arc;
 const TOL: f64 = 5e-3;
 const EPS: f32 = 1e-6;
 const LAYER: usize = 3;
-
+/// Scratch rows are transient per token; `pos` can reach thousands in decode, so the row index wraps.
+const SCRATCH_ROWS: usize = 24;
 struct Refs {
     dir: PathBuf,
     dims: BTreeMap<String, Vec<usize>>,
@@ -94,7 +95,7 @@ pub(crate) struct Buf {
 
 impl Buf {
     fn alloc(g: &Gpu, arena: &mut Arena) -> Result<Buf> {
-        let t = 24usize; // the 24 token positions in the reference dumps
+        let t = SCRATCH_ROWS;
         let mut b = |n: usize| arena.alloc(g, n * 4);
         Ok(Buf {
             hidden: b(t * 4096)?,
@@ -190,12 +191,17 @@ impl<'a> AttnHalf<'a> {
     }
 
     pub(crate) fn residual_slice(&self, pos: usize) -> Slice {
-        self.buf.residual.sub(pos * 4096 * 4, 4096 * 4)
+        self.buf.residual.sub((pos % SCRATCH_ROWS) * 4096 * 4, 4096 * 4)
     }
 
     pub(crate) fn reset(&self, rec: &mut Rec) -> Result<()> {
-        let (_, k_off) = self.pools.kv_offset(LAYER, KvKind::K, 0)?;
-        let (_, v_off) = self.pools.kv_offset(LAYER, KvKind::V, 0)?;
+        self.reset_slot(rec, LAYER)
+    }
+
+    /// Zero this execution's KV slot. Every execution has its own slot (LOG L-010 / pools.rs).
+    pub(crate) fn reset_slot(&self, rec: &mut Rec, layer: usize) -> Result<()> {
+        let (_, k_off) = self.pools.kv_offset(layer, KvKind::K, 0)?;
+        let (_, v_off) = self.pools.kv_offset(layer, KvKind::V, 0)?;
         let kslot = self.pools.kv[0].sub(k_off, self.pools.ctx as usize * 1088);
         let vslot = self.pools.kv[1].sub(v_off, self.pools.ctx as usize * 1088);
         rec.fill(self.g, &kslot, kslot.bytes, 0);
@@ -215,6 +221,11 @@ impl<'a> AttnHalf<'a> {
         let wknorm = self.w.get(&format!("{p}attn_k_norm.weight"));
         let wo = tref(self.w, &format!("{p}attn_output.weight"));
         let buf = &self.buf;
+        let slot = pos % SCRATCH_ROWS;
+        let (_, k_off) = self.pools.kv_offset(layer, KvKind::K, 0)?;
+        let (_, v_off) = self.pools.kv_offset(layer, KvKind::V, 0)?;
+        let kpool = self.pools.kv[0].at(k_off);
+        let vpool = self.pools.kv[1].at(v_off);
 
         // Fork YaRN hparams: factor 2, orig ctx 262144, base 1e7, beta_fast 32, beta_slow 1 -> corr dims [14,22].
         // llama-context.cpp cancels get_mscale(2) in cparams.yarn_attn_factor; rope_yarn's own mscale of
@@ -223,47 +234,48 @@ impl<'a> AttnHalf<'a> {
         let rope_push = Push::new()
             .p(buf.qnorm.addr).p(buf.qrope.addr).u(pos as u32)
             .f(0.5).f(1.0).f(attn_factor).f(1e7f64.powf(-2.0 / 64.0) as f32)
-            .f(14.0).f(22.0);
+            .f(14.0).f(22.0).u(slot as u32);
 
-        let nbase = pos * 4096 * 4;
-        let kbase = pos * 1024 * 4;
+        let nbase = slot * 4096 * 4;
+        let kbase = slot * 1024 * 4;
         let np = Push::new().p(x).p(wnorm.addr).p(buf.norm.at(nbase)).f(EPS).u(0);
         rec.dispatch(self.g, &self.norm4, &np, (1, 1, 1));
-        self.mv.record(rec, &wq, buf.norm.at(nbase), buf.qkv.at(pos * 8192 * 4))?;
+        self.mv.record(rec, &wq, buf.norm.at(nbase), buf.qkv.at(slot * 8192 * 4))?;
         self.mv.record(rec, &wk, buf.norm.at(nbase), buf.k.at(kbase))?;
         self.mv.record(rec, &wv, buf.norm.at(nbase), buf.v.at(kbase))?;
-        let sp = Push::new().p(buf.qkv.addr).p(buf.q.addr).p(buf.gate.addr).u(pos as u32);
+        let sp = Push::new().p(buf.qkv.addr).p(buf.q.addr).p(buf.gate.addr).u(slot as u32);
         rec.dispatch(self.g, &self.split, &sp, (4096 / 64, 1, 1));
 
         let qnp = Push::new().p(buf.q.addr).p(wqnorm.addr).p(buf.qnorm.addr).p(buf.qnorm_raw.addr)
-            .f(EPS).u(pos as u32).u(16);
+            .f(EPS).u(slot as u32).u(16);
         rec.dispatch(self.g, &self.qknorm, &qnp, (16, 1, 1));
         let knp = Push::new().p(buf.k.addr).p(wknorm.addr).p(buf.knorm.addr).p(buf.knorm_raw.addr)
-            .f(EPS).u(pos as u32).u(4);
+            .f(EPS).u(slot as u32).u(4);
         rec.dispatch(self.g, &self.qknorm, &knp, (4, 1, 1));
 
         rec.dispatch(self.g, &self.rope, &rope_push, (16, 1, 1));
         let kr = Push::new().p(buf.knorm.addr).p(buf.krope.addr).u(pos as u32)
-            .f(0.5).f(1.0).f(attn_factor).f(1e7f64.powf(-2.0 / 64.0) as f32).f(14.0).f(22.0);
+            .f(0.5).f(1.0).f(attn_factor).f(1e7f64.powf(-2.0 / 64.0) as f32).f(14.0).f(22.0).u(slot as u32);
         rec.dispatch(self.g, &self.rope_k, &kr, (4, 1, 1));
 
-        let qh = Push::new().p(buf.qrope.addr).p(self.h256s.addr).p(buf.qrot.addr).u(pos as u32);
+        let qh = Push::new().p(buf.qrope.addr).p(self.h256s.addr).p(buf.qrot.addr).u(slot as u32);
         rec.dispatch(self.g, &self.had256, &qh, (16, 1, 1));
-        let kh = Push::new().p(buf.krope.addr).p(self.h256s.addr).p(buf.krot.addr).u(pos as u32);
+        let kh = Push::new().p(buf.krope.addr).p(self.h256s.addr).p(buf.krot.addr).u(slot as u32);
         rec.dispatch(self.g, &self.had256, &kh, (4, 1, 1));
-        let vh = Push::new().p(buf.v.addr).p(self.h64s.addr).p(buf.vrot.addr).u(pos as u32);
+        let vh = Push::new().p(buf.v.addr).p(self.h64s.addr).p(buf.vrot.addr).u(slot as u32);
         rec.dispatch(self.g, &self.had64, &vh, (4, 1, 1));
 
-        let kp = Push::new().p(buf.krot.addr).p(buf.vrot.addr).p(self.pools.kv[0].addr).p(self.pools.kv[1].addr).u(pos as u32);
+        let kp = Push::new().p(buf.krot.addr).p(buf.vrot.addr).p(kpool).p(vpool)
+            .u(pos as u32).u(slot as u32);
         rec.dispatch(self.g, &self.kvq, &kp, (1, 1, 1));
 
-        let ap = Push::new().p(buf.qrot.addr).p(self.pools.kv[0].addr).p(self.pools.kv[1].addr).p(buf.attn_rot.addr)
-            .u(pos as u32).f(1.0 / 16.0);
+        let ap = Push::new().p(buf.qrot.addr).p(kpool).p(vpool).p(buf.attn_rot.addr)
+            .u(pos as u32).f(1.0 / 16.0).u(slot as u32);
         rec.dispatch(self.g, &self.decode, &ap, (16, 1, 1));
-        let ah = Push::new().p(buf.attn_rot.addr).p(self.h64s.addr).p(buf.attn.addr).u(pos as u32);
+        let ah = Push::new().p(buf.attn_rot.addr).p(self.h64s.addr).p(buf.attn.addr).u(slot as u32);
         rec.dispatch(self.g, &self.had64, &ah, (16, 1, 1));
 
-        let gp = Push::new().p(buf.gate.addr).p(buf.attn.addr).p(buf.gate_sig.addr).p(buf.gated.addr).u(pos as u32);
+        let gp = Push::new().p(buf.gate.addr).p(buf.attn.addr).p(buf.gate_sig.addr).p(buf.gated.addr).u(slot as u32);
         rec.dispatch(self.g, &self.gate, &gp, (4096 / 64, 1, 1));
         self.mv.record(rec, &wo, buf.gated.at(nbase), buf.lin_out.at(nbase))?;
         if !add_residual {

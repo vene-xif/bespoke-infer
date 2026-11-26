@@ -19,11 +19,17 @@ pub(crate) struct Mhc<'a> {
     g: &'a Gpu,
     route: Arc<Pipe>,
     merge: Arc<Pipe>,
+    leave: Arc<Pipe>,
 }
 
 impl<'a> Mhc<'a> {
     pub(crate) fn new(g: &'a Gpu) -> Result<Mhc<'a>> {
-        Ok(Mhc { g, route: g.pipe("mhc_route", &[])?, merge: g.pipe("mhc_merge", &[])? })
+        Ok(Mhc {
+            g,
+            route: g.pipe("mhc_route", &[])?,
+            merge: g.pipe("mhc_merge", &[])?,
+            leave: g.pipe("mhc_leave", &[])?,
+        })
     }
 
     /// Append one route. `a` and `b` are device addresses of two 4096-float streams; `packed` is a 4102-float
@@ -41,6 +47,13 @@ impl<'a> Mhc<'a> {
     pub(crate) fn merge(&self, rec: &mut Rec, a: u64, b: u64, x: u64, packed: &Slice, out: &Slice) -> Result<()> {
         let push = Push::new().p(a).p(b).p(x).p(packed.addr).p(out.addr);
         rec.dispatch(self.g, &self.merge, &push, ((DIM / 64) as u32, 1, 1));
+        Ok(())
+    }
+
+    /// Kind 2: the residual leaving the loop is the mean of both streams.
+    pub(crate) fn leave(&self, rec: &mut Rec, a: u64, b: u64, dst: &Slice) -> Result<()> {
+        let push = Push::new().p(a).p(b).p(dst.addr);
+        rec.dispatch(self.g, &self.leave, &push, ((DIM / 64) as u32, 1, 1));
         Ok(())
     }
 }

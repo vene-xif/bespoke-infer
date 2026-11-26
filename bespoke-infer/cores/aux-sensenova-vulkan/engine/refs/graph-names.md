@@ -16,9 +16,12 @@ GGUF holds trunk `blk.0..27` and `blk.52..55` plus `blk.56` (MTP); logical `il =
 are executed, `il = 56` only by the spec-decode MTP graph (absent in this dump).
 `mhc_loop_start2 = 28`, `mhc_loop_shift = 24`: `load_arch_tensors()` skips loading
 `il 28..51` and aliases `layers[i] = layers[i-24]`, so both visits 4..27 and 28..51
-use physical `blk.4..27` byte-for-byte. `sensenova_loop.mhc.layer_kinds` = 0 for
-`il 0..3, 52..56` (plain residual), 1 at `il 4, 28` (enter/reset 2 streams), 4 for
-`il 5..27, 29..51` (continue 2 streams); there is no kind 2, hence no `mhc_leave`.
+use physical `blk.4..27` byte-for-byte. The GGUF array `sensenova_loop.mhc.layer_kinds` (57 entries) is 0 for
+`il 0..3, 52..56` (plain residual), 1 at `il 4, 28` (enter/reset 2 streams), **2 at `il 27, 51` (leave: average
+the two streams)**, and 4 for the remaining loop executions. **Correction (2026-11-26):** an earlier version of this
+note said "no kind 2"; the dumps disagree — `l_out-27` and `l_out-51` equal `0.5*(stream a + stream b)` of their
+`mhc_ffn_merged`, while `l_out-N` elsewhere equals stream a. The `mhc_leave` dump itself is excluded by the dump
+regex used for `refs/layers`.
 
 ## GDN / linear-attention layer, plain residual (`il=0`; same branch inside mHC at `il=4`)
 
@@ -72,7 +75,7 @@ branch = rows `0..d-1` of packed; run norm + (GDN or full attn) or FFN on that b
 3. `mhc_attn_out-*` [4096,24] sublayer output; `mhc_attn_merged-*` [8192,24] = `[2d,T]` both updated streams.
 4. `mhc_ffn_packed-*` [4102,24] second router; `norm-*` [4096,24] raw norm; `mhc_ffn_norm-*` [4096,24] weighted norm.
 5. `ffn_gate-*`, `ffn_up-*`, `ffn_swiglu-*` [12288,24]; `mhc_ffn_out-*` [4096,24]; `mhc_ffn_merged-*` [8192,24] final two streams.
-6. `l_out-*` [4096,24] = stream a only (no `mhc_leave` in this model). At `il=28` (`kind=1`) both streams are reset to this `l_out-27` before the second loop visit.
+6. `l_out-*` [4096,24] = stream a except at `il=27,51` (`kind=2`) where it is the mean of both streams (`mhc_leave`). At `il=28` (`kind=1`) both streams are reset to `l_out-27` before the second loop visit; execution 52 takes `l_out-51` as its plain residual input.
 
 ## Head (`il=-1`)
 

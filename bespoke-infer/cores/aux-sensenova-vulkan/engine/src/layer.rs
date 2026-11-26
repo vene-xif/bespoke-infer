@@ -1,9 +1,10 @@
-//! End-to-end single-token decode of plain layers 0..3 and mHC loop layers 4..5: GDN/attention half + dense FFN
-//! half (plain) or route → bare sublayer → merge, twice (loop), recorded into one command buffer per token.
+//! End-to-end single-token decode of all 56 executions: plain prelude/coda, mHC loop twice, + head checks.
+//! GDN/attention half + dense FFN half (plain) or route → bare sublayer → merge (mHC), recorded into
+//! one command buffer per token.
 //! `layer-check --part ffn` compares FFN intermediates against the fork's dumps using the dumped `attn_residual`;
 //! `--part mhc` does the same for the router and the two wrapped sublayers of loop layers;
-//! `--part chain` feeds each layer from our previous layer's output, carrying recurrent state, q8_0 KV and the
-//! two mHC streams across positions 0..23, and compares the layer outputs.
+//! `--part chain` feeds every execution from our previous output, carrying recurrent state, q8_0 KV and the
+//! two mHC streams across positions 0..23, and compares `l_out-N`, `result_norm` and `result_output` (KL).
 
 use crate::attn::AttnHalf;
 use crate::ffn::FfnHalf;
@@ -11,6 +12,7 @@ use crate::gdn::GdnHalf;
 use crate::gpu::{self, Arena, Gpu, Instance, Place, Rec, Slice};
 use crate::mhc::{Mhc, MERGED};
 use crate::matvec::MatVec;
+use crate::head::Head;
 use crate::pools::Pools;
 use crate::weights::Weights;
 
@@ -25,7 +27,7 @@ const PACKED: usize = DIM + 6;
 const TOL_FFN: f64 = 5e-3;
 const TOL_MHC: f64 = 5e-3;
 const TOL_CHAIN: f64 = 1e-2;
-
+const LOGITS: usize = 248320;
 /// All device-local, host-visible and coherent (VRAM bandwidth). The old "GTT hand-off is stale" note was a misdiagnosed norm-shader race (LOG L-010).
 pub(crate) struct Decoder<'a> {
     g: &'a Gpu,
@@ -38,7 +40,7 @@ pub(crate) struct Decoder<'a> {
     mhc: Mhc<'a>,
     _arena: Arena,
     input: Slice,
-    embd: Slice,
+    pub(crate) embd: Slice,
     chain_out: Vec<Slice>,
     chain_res: Vec<Slice>,
     chain_mhc: Vec<Slice>,
@@ -49,6 +51,8 @@ pub(crate) struct Decoder<'a> {
     /// Two-stream loop state: [a][4096] and [b][4096], carried between executions in device memory.
     stream_a: Slice,
     stream_b: Slice,
+    /// Kind-2 (`mhc_leave`) output: mean of both streams at executions 27 and 51.
+    leave: Slice,
     mhc_merged: Slice,
     attn_packed: Slice,
     attn_merged_snapshot: Slice,
@@ -81,6 +85,7 @@ impl<'a> Decoder<'a> {
         let stream_a = arena.alloc(g, DIM * 4)?;
 
         let stream_b = arena.alloc(g, DIM * 4)?;
+        let leave = arena.alloc(g, DIM * 4)?;
 
         let mhc_merged = arena.alloc(g, MERGED * 4)?;
         let attn_packed = arena.alloc(g, PACKED * 4)?;
@@ -107,6 +112,7 @@ impl<'a> Decoder<'a> {
             chain_attn_merged,
             stream_a,
             stream_b,
+            leave,
             mhc_merged,
             attn_packed,
             ffn_packed,
@@ -116,18 +122,14 @@ impl<'a> Decoder<'a> {
     }
 
 
-    /// Append state/KV zeroing for this execution's layers (separate submission, before the token loop).
+    /// Append state/KV zeroing for every execution in `layers` (each has its own slot) to one command buffer.
     pub(crate) fn reset(&self, rec: &mut Rec, layers: &[usize]) -> Result<()> {
-        let mut attn_reset = false;
         for &layer in layers {
             if self.pools.gdn_slot(layer).is_ok() {
                 self.gdn.reset(rec, layer)?;
             } else {
-                attn_reset = true;
+                self.attn.reset_slot(rec, layer)?;
             }
-        }
-        if attn_reset {
-            self.attn.reset(rec)?;
         }
         Ok(())
     }
@@ -173,7 +175,17 @@ impl<'a> Decoder<'a> {
         self.mhc.merge(rec, self.stream_a.addr, self.stream_b.addr, sub, &self.ffn_packed, &self.mhc_merged)?;
         rec.copy(g, &self.mhc_merged.sub(0, DIM * 4), &self.stream_a, DIM * 4);
         rec.copy(g, &self.mhc_merged.sub(DIM * 4, DIM * 4), &self.stream_b, DIM * 4);
-        Ok(self.stream_a.addr)
+        if mhc_kind(layer) == 2 {
+            self.mhc.leave(rec, self.stream_a.addr, self.stream_b.addr, &self.leave)?;
+            Ok(self.leave.addr)
+        } else {
+            Ok(self.stream_a.addr)
+        }
+    }
+
+    /// `l_out` for this execution: stream a, or the averaged `mhc_leave` output for kind 2.
+    pub(crate) fn l_out(&self, layer: usize) -> Slice {
+        if mhc_kind(layer) == 2 { self.leave } else { self.stream(0) }
     }
     /// Address of this layer's `attn_residual` row, for copying into a per-layer snapshot before the next layer.
     fn residual_slice(&self, layer: usize, pos: usize) -> Slice {
@@ -185,14 +197,16 @@ impl<'a> Decoder<'a> {
     }
 }
 
-/// Pinned layer kinds from `sensenova_loop.mhc.layer_kinds` (graph-names.md): 0 outside 4..51, 1 at the two
-/// loop entries (4 and 28), 4 elsewhere in the loop. There is no kind 2 in this model.
+/// Pinned layer kinds from the GGUF array `sensenova_loop.mhc.layer_kinds` (verified from the file and the
+/// reference dumps): 0 outside 4..51, 1 at the two loop entries (4 and 28), 2 at the loop exits (27 and 51),
+/// 4 elsewhere. `graph-names.md` incorrectly claims there is no kind 2; `l_out-27`/`l_out-51` are the mean
+/// of both streams, matching the fork's `mhc_leave`.
 fn is_mhc(layer: usize) -> bool {
     (4..=51).contains(&layer)
 }
 
 fn mhc_kind(layer: usize) -> u8 {
-    if layer == 4 || layer == 28 { 1 } else { 4 }
+    if layer == 4 || layer == 28 { 1 } else if layer == 27 || layer == 51 { 2 } else { 4 }
 }
 
 
@@ -251,11 +265,15 @@ struct Report {
     worst: BTreeMap<String, f64>,
     fails: Vec<String>,
     tol: f64,
+    /// `result_output` KL distribution and top-1 agreement, scored like tools/cmp_logits.py.
+    kls: Vec<f64>,
+    tops: usize,
+    logits_bad: usize,
 }
 
 impl Report {
     fn new(tol: f64) -> Report {
-        Report { worst: BTreeMap::new(), fails: vec![], tol }
+        Report { worst: BTreeMap::new(), fails: vec![], tol, kls: vec![], tops: 0, logits_bad: 0 }
     }
 
     fn cmp(&mut self, ours: &[f32], reference: &[f32], layer: usize, pos: usize, name: &str) -> Result<()> {
@@ -283,10 +301,55 @@ impl Report {
         Ok(())
     }
 
+    /// KL(ref || ours) and top-1 agreement for one logit row, same reduction as tools/cmp_logits.py.
+    fn cmp_logits(&mut self, ours: &[f32], reference: &[f32], pos: usize) -> Result<()> {
+        assert_eq!(ours.len(), reference.len(), "result_output: {} vs {}", ours.len(), reference.len());
+        let bad = ours.iter().chain(reference.iter()).any(|v| !v.is_finite());
+        if bad {
+            self.logits_bad += 1;
+            self.fails.push(format!("pos {pos} result_output: non-finite logits"));
+            return Ok(());
+        }
+        let mr = reference.iter().map(|&v| v as f64).fold(f64::NEG_INFINITY, f64::max);
+        let mc = ours.iter().map(|&v| v as f64).fold(f64::NEG_INFINITY, f64::max);
+        let sr: f64 = reference.iter().map(|&v| ((v as f64) - mr).exp()).sum();
+        let sc: f64 = ours.iter().map(|&v| ((v as f64) - mc).exp()).sum();
+        let mut kl = 0f64;
+        let mut top_ref = 0usize;
+        let mut top_ours = 0usize;
+        for i in 0..ours.len() {
+            let lr = (reference[i] as f64) - mr - sr.ln();
+            let lc = (ours[i] as f64) - mc - sc.ln();
+            kl += lr.exp() * (lr - lc);
+            if reference[i] > reference[top_ref] { top_ref = i; }
+            if ours[i] > ours[top_ours] { top_ours = i; }
+        }
+        let kl = if kl.is_finite() { kl.max(0.0) } else { f64::INFINITY };
+        self.kls.push(kl);
+        if top_ref == top_ours { self.tops += 1; }
+        if !kl.is_finite() {
+            self.fails.push(format!("pos {pos} result_output: KL is not finite"));
+        }
+        Ok(())
+    }
     fn finish(&self, part: &str, layers: &[usize], positions: usize) -> Result<()> {
         println!("\nWorst relative L2 over all compared positions / layers (tolerance {}):", self.tol);
         for (name, v) in &self.worst {
             println!("  {name:<28} {v:.3e} {}", if *v <= self.tol { "PASS" } else { "FAIL" });
+        }
+
+        if !self.kls.is_empty() {
+            let mut sorted = self.kls.clone();
+            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let mean = self.kls.iter().sum::<f64>() / self.kls.len() as f64;
+            let p99 = sorted[(sorted.len() * 99) / 100];
+            eprintln!(
+                "result_output: KL mean {mean:.6} p99 {p99:.6} max {:.6} (pos {}) top1 {:.2}% bad {}",
+                sorted[sorted.len() - 1],
+                self.kls.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0,
+                100.0 * self.tops as f64 / self.kls.len() as f64,
+                self.logits_bad
+            );
         }
         if self.fails.is_empty() {
             println!(
@@ -425,7 +488,7 @@ fn check_mhc(g: &Gpu, decoder: &Decoder, refs: &mut Refs, layers: &[usize]) -> R
     }
     report.finish("mhc", layers, refs.tokens.len())
 }
-fn check_chain(g: &Gpu, w: &Weights, decoder: &Decoder, refs: &mut Refs, layers: &[usize]) -> Result<()> {
+fn check_chain(g: &Gpu, w: &Weights, decoder: &Decoder, mv: &MatVec<'_>, refs: &mut Refs, layers: &[usize]) -> Result<()> {
     ensure!(layers.first() == Some(&0) && layers.windows(2).all(|p| p[1] == p[0] + 1), "chain needs contiguous layers starting at 0");
     let mut report = Report::new(TOL_CHAIN);
     for &layer in layers {
@@ -440,6 +503,16 @@ fn check_chain(g: &Gpu, w: &Weights, decoder: &Decoder, refs: &mut Refs, layers:
             refs.need(&format!("attn_residual-{layer}"))?;
         }
     }
+
+    let full_head = layers.last() == Some(&55);
+    if full_head {
+        refs.need("result_norm")?;
+        refs.need("result_output")?;
+    }
+    let head = Head::new(g, mv)?;
+    let mut arena = Arena::new(Place::Device, 0);
+    let chain_norm = arena.alloc(g, DIM * 4)?;
+    let chain_logits = arena.alloc(g, LOGITS * 4)?;
     // One command buffer for the whole token, plain and mHC layers alike.
     let mut rec = Rec::new(g, false)?;
     rec.begin(g, false)?;
@@ -463,7 +536,7 @@ fn check_chain(g: &Gpu, w: &Weights, decoder: &Decoder, refs: &mut Refs, layers:
                 rec.copy(g, &decoder.mhc_merged, &decoder.chain_mhc[i], MERGED * 4);
                 rec.copy(g, &decoder.attn_packed, &decoder.chain_attn_packed[i], PACKED * 4);
                 rec.copy(g, &decoder.attn_merged_snapshot, &decoder.chain_attn_merged[i], MERGED * 4);
-                rec.copy(g, &decoder.stream(0), &decoder.chain_out[i], DIM * 4);
+                rec.copy(g, &decoder.l_out(layer), &decoder.chain_out[i], DIM * 4);
                 if decoder.pools.gdn_slot(layer).is_ok() {
                     rec.copy(g, &decoder.gdn.buf().norm, &decoder.chain_gdn_norm[i], DIM * 4);
                     rec.copy(g, &decoder.gdn.buf().lin_out, &decoder.chain_gdn_out[i], DIM * 4);
@@ -474,6 +547,11 @@ fn check_chain(g: &Gpu, w: &Weights, decoder: &Decoder, refs: &mut Refs, layers:
                 rec.copy(g, &res, &decoder.chain_res[i], DIM * 4);
                 rec.copy(g, &decoder.ffn.buf().l_out, &decoder.chain_out[i], DIM * 4);
             }
+        }
+        if full_head {
+            let logits = head.record(&mut rec, w, cur)?;
+            rec.copy(g, &head.norm(), &chain_norm, DIM * 4);
+            rec.copy(g, &logits, &chain_logits, LOGITS * 4);
         }
         run_cb(g, &mut rec)?;
 
@@ -498,17 +576,22 @@ fn check_chain(g: &Gpu, w: &Weights, decoder: &Decoder, refs: &mut Refs, layers:
             let name = format!("l_out-{layer}");
             report.cmp(&decoder.chain_out[i].read::<f32>(0, DIM), refs.row(&name, pos), layer, pos, &name)?;
         }
+
+        if full_head {
+            report.cmp(&chain_norm.read::<f32>(0, DIM), refs.row("result_norm", pos), 56, pos, "result_norm")?;
+            report.cmp_logits(&chain_logits.read::<f32>(0, LOGITS), refs.row("result_output", pos), pos)?;
+        }
     }
     report.finish("chain", layers, refs.tokens.len())
 }
 
-/// CLI entry: `--part ffn` (dump-fed FFN), `--part mhc` (loop layers 4/5) or `--part chain` (0..5 end to end).
+/// CLI entry: `--part ffn` (dump-fed FFN), `--part mhc` (loop layers 4/5) or `--part chain` (0..55 end to end).
 pub fn run(device: &str, model: &Path, refs_dir: &Path, layers: &[usize], part: &str) -> Result<()> {
     ensure!(part == "ffn" || part == "mhc" || part == "chain", "layer-check: unknown part {part}");
     match part {
         "ffn" => ensure!(layers.iter().all(|&l| l < 4), "ffn bring-up covers layers 0..3"),
         "mhc" => ensure!(layers.iter().all(|&l| l == 4 || l == 5), "mhc bring-up covers layers 4 and 5"),
-        _ => ensure!(layers.last() <= Some(&5), "chain bring-up covers layers 0..5"),
+        _ => ensure!(layers.last() <= Some(&55), "chain covers executions 0..55"),
     }
 
     let t0 = std::time::Instant::now();
@@ -523,7 +606,7 @@ pub fn run(device: &str, model: &Path, refs_dir: &Path, layers: &[usize], part: 
     match part {
         "ffn" => check_ffn(&g, &w, &decoder, &mut refs, layers)?,
         "mhc" => check_mhc(&g, &decoder, &mut refs, layers)?,
-        _ => check_chain(&g, &w, &decoder, &mut refs, layers)?,
+        _ => check_chain(&g, &w, &decoder, &mv, &mut refs, layers)?,
     }
     eprintln!("wall time: {:.1}s", t0.elapsed().as_secs_f64());
     Ok(())

@@ -540,3 +540,47 @@ none
   rechecked PASS) because it remains the safer/faster default, not because GTT is known to be stale on gfx803.
 - **Gotcha:** before blaming memory placement for intermittent numeric failures, check whether a reduced row
   spans more than one workgroup.
+
+---
+
+## L-011 · W6.2 Full 56-execution forward + head and the P6 logits gate
+
+- **Date:** 2026-11-26
+- **Change:** Added `src/model.rs` (`Model::forward_token`: CPU-dequant Q8_0 embedding → executions 0..55 →
+  `output_norm` → Q4_K `output.weight`), `src/head.rs` (`ffn_norm` shader reused as the final RMSNorm),
+  `src/forward.rs` and the `forward` CLI (`--tokens`, `--out`, `--keep-last`, median ms/token). Extended
+  `layer-check --part chain` to `0-55`: every `l_out-N`, `result_norm` and `result_output` (KL/top-1) is compared
+  against the fork's 24-token dumps in **one command buffer per token**. `attn_decode.comp` now processes causal
+  keys in 64-key blocks with online softmax rescaling (the old `score[64]` covered only keys 0..63);
+  `attn_rope/kvq/decode` take a wrapped scratch row separate from the sequence `pos`; the KV pool offset comes from
+  `Pools::kv_offset` for every full-attention execution. New `mhc_leave.comp` + `Mhc::leave` implement GGUF kind 2
+  at executions 27/51. Kernel record: `bespoke-infer/kernel-kb/records/2026-11-26_gfx803-full-forward_attempt01.md`.
+- **Hypothesis:** the verified single-token sublayers compose across all 56 executions and the head; the resulting
+  logits pass the held-out KL/top-1 gate and repeated runs are bit-identical.
+- **Setup:** CHERRY release build (clean, no warnings), binary sha256
+  `7bc03b0fb4bee81c18096769d673ee0f0e739de6038ede4a4aa63e81fde49e56` on CHERRY and AUX1 card A (`06:00.0`),
+  `scp target/release/aux-sensenova-vulkan aux:~/sensenova/bin/`. Dumps `~/sensenova/refs/layers`, gate cases
+  `~/sensenova/refs/ref/`, `timeout 2400` per case, `ours/*.f32` deleted after each scoring.
+- **Bugs found and fixed, in discovery order:** (1) the first block-wise attention rewrite reduced the per-lane V
+  accumulator across the workgroup, giving every 4-wide output chunk the same vector (`attn_pregate` rel_l2 ~1);
+  (2) the original `score[64]` decode path silently ignored keys beyond 63 — fatal for the 7584-token case;
+  (3) all 14 full-attention executions pushed the pool base address instead of their own slot, so their K/V rows
+  collided and chain 0-27 first diverged at exec 27 pos 0 (rel_l2 0.19); (4) executions 27 and 51 are **kind 2**
+  in the GGUF's `sensenova_loop.mhc.layer_kinds` (not kind 4 as `refs/graph-names.md` claimed): `l_out` is the mean
+  of both streams; (5) `AttnHalf::reset` reset only slot 0, now every execution's slot; (6) scratch rows were
+  indexed by absolute `pos`, which overruns the 24-row buffers in long decodes, now `pos % 24`.
+- **Result:** `layer-check --part chain --layers 0-55` PASS: 56 layers × 24 positions × 281 compared tensors,
+  worst `l_out` rel_l2 **3.050e-3** (`l_out-55`), `result_norm` 3.055e-3, `result_output` KL mean 3e-6, top-1
+  100 %, `bad=0`. `l_out` worst-case growth: 1.8e-6 (0-2) → 3.6e-4 (3) → 4.1e-4-1.4e-3 (4-26) → 2.1e-3
+  (27-51) → 2.3e-3-3.1e-3 (52-55), all inside 1e-2. Gate (`engine/kl-gate.md`): 32/32 cases scored; tune
+  position-weighted mean KL **4.3e-5**, top-1 **99.91 %**; heldout mean KL **2.7e-5**, top-1 **99.92 %** —
+  both far inside ≤ 0.01 / ≥ 97 %. Worst case by KL mean: `t_summary_01` 2.54e-4 (max 0.170 at one position),
+  then `h_tool_01` 9.8e-5 and `h_long_01` 9.7e-5. Median ms/token 121.82-124.40 for prompts ≤ 2286 tokens,
+  **166.60** for `h_long_01` (7584 tokens). Determinism: `h_physics_01` and `h_tool_02` (held-out, short and
+  635-token GDN-heavy) each run twice in fresh processes → f32 outputs **bit-identical** (`cmp -s`).
+- **Verdict:** ADOPTED as the correctness oracle for the whole 56-execution decode + head. Held-out gate PASS
+  (KL 2.7e-5, top-1 99.92 %), chain 0-55 PASS at 3.05e-3, one CB per token, deterministic.
+- **Why / reopen:** correctness only: 122-167 ms/token is well outside the byte-roofline target (~42 ms) and the
+  fork's 15.6 tok/s; the next expedition must cut dispatch count, not change the verified math. Reopen if the
+  GGUF's `mhc.layer_kinds`, KV quant format, scratch layout or head norm changes, or when prefill/batching lands.
+- **Commit:** n/a (supervisor commits)

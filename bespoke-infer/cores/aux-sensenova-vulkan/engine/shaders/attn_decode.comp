@@ -1,8 +1,8 @@
 #version 460
 // Single-token decode attention over the q8_0 KV pool: 16 q heads, 4 kv heads (four consecutive q heads share
 // one kv head), causal keys 0..pos, softmax in f32. One workgroup per (query head, query token), 64 lanes:
-// phase 1 assigns one key per lane and dots all 256 dimensions; phase 2 reduces max/sum; phase 3 assigns four
-// output dimensions per lane and accumulates the V rows.
+// one lane scores one key per 64-key block; every lane accumulates all keys for its own four output dims.
+// Blocks are combined with an online softmax so decode is not limited to the first 64 keys.
 #include "common.glsl"
 layout(local_size_x = 64) in;
 
@@ -10,6 +10,7 @@ layout(push_constant, scalar) uniform P {
     uint64_t q, kpool, vpool, dst;
     uint pos;
     float scale;
+    uint slot;          // scratch row (pos % 24); keys 0..pos are read from the KV cache
 } p;
 
 shared float score[64];
@@ -27,34 +28,40 @@ vec4 dequant4(uint64_t pool, uint key, uint head, uint d) {
 
 void main() {
     uint head = gl_WorkGroupID.x;
-    uint tok = p.pos;
+    uint tok = p.slot;
     uint lane = gl_LocalInvocationID.x;
     uint g = head / 4u;
     uint64_t qrow = (uint64_t(tok) * 16u + head) * 256u;
+    uint out_d = lane * 4u;
 
-    float s = -3.0e38;
-    if (lane <= p.pos) {
-        float acc = 0.0;
-        for (uint d = 0u; d < 256u; d += 4u) {
-            vec4 qv = V4(p.q + (qrow + d) * 4ul).v[0];
-            acc += dot(qv, dequant4(p.kpool, lane, g, d));
+    float mx = -3.0e38;  // running max over all keys seen so far
+    float den = 0.0;     // running sum of exp(score - mx)
+    vec4 accv = vec4(0.0);
+    for (uint base = 0u; base <= p.pos; base += 64u) {
+        uint key = base + lane;
+        float s = -3.0e38;
+        if (key <= p.pos) {
+            float acc = 0.0;
+            for (uint d = 0u; d < 256u; d += 4u) {
+                vec4 qv = V4(p.q + (qrow + d) * 4ul).v[0];
+                acc += dot(qv, dequant4(p.kpool, key, g, d));
+            }
+            s = acc * p.scale;
         }
-        s = acc * p.scale;
-    }
-    score[lane] = s;
-    barrier();
-    float mx = wg_max(s);
-    float e = lane <= p.pos ? exp(score[lane] - mx) : 0.0;
-    float den = wg_sum(e);
-    barrier();
-
-    if (lane < 64u) {
-        uint d = lane * 4u;
-        vec4 acc = vec4(0.0);
-        for (uint key = 0u; key <= p.pos; ++key) {
-            float pr = exp(score[key] - mx) / den;
-            acc += pr * dequant4(p.vpool, key, g, d);
+        score[lane] = s;
+        barrier();
+        float bm = wg_max(s);
+        float nm = max(mx, bm);
+        float rescale = exp(mx - nm);
+        den *= rescale;
+        accv *= rescale;
+        for (uint i = 0u; i < 64u && base + i <= p.pos; ++i) {
+            float pr = exp(score[i] - nm);
+            den += pr;
+            accv += pr * dequant4(p.vpool, base + i, g, out_d);
         }
-        V4(p.dst + (qrow + d) * 4ul).v[0] = acc;
+        mx = nm;
+        barrier();  // next block may overwrite score[]
     }
+    V4(p.dst + (qrow + out_d) * 4ul).v[0] = accv / den;
 }

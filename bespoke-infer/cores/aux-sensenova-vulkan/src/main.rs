@@ -72,6 +72,19 @@ enum Cmd {
         #[arg(long, default_value = "gdn")]
         part: String,
     },
+    /// Decode every token through all 56 executions and the LM head, writing f32 logits [positions][248320].
+    Forward {
+        #[arg(long, default_value = "06:00.0")]
+        device: String,
+        #[arg(long, value_name = "GGUF")]
+        model: PathBuf,
+        #[arg(long, value_name = "U32")]
+        tokens: PathBuf,
+        #[arg(long, value_name = "F32")]
+        out: PathBuf,
+        #[arg(long, value_name = "N")]
+        keep_last: Option<usize>,
+    },
 }
 
 fn main() -> Result<()> {
@@ -91,6 +104,9 @@ fn main() -> Result<()> {
                 "ffn" | "mhc" | "chain" => bespoke_aux_sensenova::layer::run(&device, &model, &refs, &list, &part),
                 _ => bail!("layer-check: unknown part {part} (gdn, attn, ffn, mhc, chain)"),
             }
+        }
+        Cmd::Forward { device, model, tokens, out, keep_last } => {
+            bespoke_aux_sensenova::forward::run(&device, &model, &tokens, &out, keep_last)
         }
     }
 }

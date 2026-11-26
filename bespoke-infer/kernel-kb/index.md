@@ -32,3 +32,4 @@ records/2026-11-25_gfx803-fma-vs-mac-peak_attempt01.md | gfx803 | refine | GLSL 
 records/2026-11-25_iq4xs-mmv6_attempt01.md | gfx803 | draft | IQ4_XS batch-1 decode mat-vec in mmv6: CPU-oracle PASS (1.22e-7), 92.0 GB/s = 40.07 % of ceiling; weighted average 47.48 %
 records/2026-11-25_gdn-single-token_attempt01.md | gfx803 | draft | single-token GDN attention vs fork dumps: 24 tensors x 24 positions x layers 0-2 PASS, worst rel_l2 1.08e-5
 records/2026-11-26_gfx803-attn-decode_attempt01.md | gfx803 | draft | single-token q8_0 KV full-attention decode vs fork dumps: 17 tensors x 24 positions, 10/10 fresh runs PASS, worst rel_l2 1.573e-3
+records/2026-11-26_gfx803-full-forward_attempt01.md | gfx803 | draft | 56-execution decode + head vs fork logits: chain 0-55 PASS (worst rel_l2 3.05e-3), gate KL/top-1 in engine/kl-gate.md, ~122 ms/token
