@@ -11,17 +11,21 @@ use crate::head::Head;
 use crate::matvec::MatVec;
 use crate::pools::Pools;
 use crate::weights::Weights;
+use crate::prefill::Prefill;
 use anyhow::{ensure, Result};
 use bespoke_sdk_weights::gguf::GgmlType;
 use bespoke_sdk_weights::gguf_dequant::dequant;
 
 const DIM: usize = 4096;
 const EXECUTIONS: usize = 56;
+/// Sub-batch rows for `--prefill-all-logits` (must match `prefill::HEAD_SUB`).
+pub const PREFILL_HEAD_SUB: usize = 32;
 
 pub struct Model<'a> {
     g: &'a Gpu,
     w: &'a Weights,
     decoder: Decoder<'a>,
+    prefill: Prefill<'a>,
     head: Head<'a>,
 }
 
@@ -31,6 +35,7 @@ impl<'a> Model<'a> {
             g,
             w,
             decoder: Decoder::new(g, w, pools, mv, &[])?,
+            prefill: Prefill::new(g, w, pools)?,
             head: Head::new(g, mv)?,
         })
     }
@@ -153,5 +158,48 @@ impl<'a> Model<'a> {
         } else {
             Ok((cur, None))
         }
+    }
+
+    /// Batched prefill of `tokens` at `pos0`. All 56 executions run their T rows through GEMMs and the BATCH=1
+    /// shaders, leaving KV/GDN/conv/mHC state identical to `tokens.len()` decode steps. `boundary` submits at
+    /// every execution edge (W6.4); only the last row's logits are returned.
+    pub fn prefill_chunk<F>(&self, rec: &mut Rec, tokens: &[u32], pos0: usize, mut boundary: F) -> Result<Slice>
+    where
+        F: FnMut(&mut Rec, usize) -> Result<()>,
+    {
+        ensure!(!tokens.is_empty(), "prefill: empty chunk");
+        let t = tokens.len();
+        let mut cur = self.prefill.embed(tokens)?;
+        for exec in 0..EXECUTIONS {
+            rec.set_phase(exec);
+            cur = self.prefill.exec(rec, exec, pos0, t, cur)?;
+            boundary(rec, exec)?;
+        }
+        rec.set_phase(EXECUTIONS);
+        self.head.record(rec, self.w, cur + ((t - 1) * DIM * 4) as u64)?;
+        boundary(rec, EXECUTIONS)?;
+        Ok(self.head.logits())
+    }
+
+    /// Verification only: run the head for one row of a prefilled chunk; the caller submits and reads it.
+    pub fn prefill_head_row(&self, rec: &mut Rec, hidden_base: u64, row: usize) -> Result<Slice> {
+        rec.set_phase(EXECUTIONS);
+        self.head.record(rec, self.w, hidden_base + (row * DIM * 4) as u64)
+    }
+
+    /// Base address of the `[T][4096]` hidden state after a prefill chunk.
+    pub fn prefill_final_hidden(&self) -> u64 {
+        self.prefill.final_hidden()
+    }
+
+    /// Batched head for `--prefill-all-logits`; the caller submits and reads `prefill_head_logits()`.
+    pub fn prefill_head_batch(&self, rec: &mut Rec, hidden_base: u64, start: usize, n: usize) -> Result<()> {
+        rec.set_phase(EXECUTIONS);
+        self.prefill.head_batch(rec, hidden_base, start, n)
+    }
+
+    /// Staging slice for the batched head (`[32][248320]` f32).
+    pub fn prefill_head_logits(&self) -> Slice {
+        self.prefill.head_logits()
     }
 }

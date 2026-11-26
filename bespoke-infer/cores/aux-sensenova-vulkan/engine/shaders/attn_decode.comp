@@ -5,12 +5,14 @@
 // Blocks are combined with an online softmax so decode is not limited to the first 64 keys.
 #include "common.glsl"
 layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint BATCH = 0u;
 
 layout(push_constant, scalar) uniform P {
     uint64_t q, kpool, vpool, dst;
     uint pos;
     float scale;
     uint slot;          // scratch row (pos % 24); keys 0..pos are read from the KV cache
+    uint stride;        // batch query scratch row stride
 } p;
 
 shared float score[64];
@@ -28,7 +30,8 @@ vec4 dequant4(uint64_t pool, uint key, uint head, uint d) {
 
 void main() {
     uint head = gl_WorkGroupID.x;
-    uint tok = p.slot;
+    uint tok = p.slot + (BATCH != 0u ? gl_WorkGroupID.y * p.stride : 0u);
+    const uint upos = p.pos + (BATCH != 0u ? gl_WorkGroupID.y : 0u);
     uint lane = gl_LocalInvocationID.x;
     uint g = head / 4u;
     uint64_t qrow = (uint64_t(tok) * 16u + head) * 256u;
@@ -37,10 +40,10 @@ void main() {
     float mx = -3.0e38;  // running max over all keys seen so far
     float den = 0.0;     // running sum of exp(score - mx)
     vec4 accv = vec4(0.0);
-    for (uint base = 0u; base <= p.pos; base += 64u) {
+    for (uint base = 0u; base <= upos; base += 64u) {
         uint key = base + lane;
         float s = -3.0e38;
-        if (key <= p.pos) {
+        if (key <= upos) {
             float acc = 0.0;
             for (uint d = 0u; d < 256u; d += 4u) {
                 vec4 qv = V4(p.q + (qrow + d) * 4ul).v[0];
@@ -55,7 +58,7 @@ void main() {
         float rescale = exp(mx - nm);
         den *= rescale;
         accv *= rescale;
-        for (uint i = 0u; i < 64u && base + i <= p.pos; ++i) {
+        for (uint i = 0u; i < 64u && base + i <= upos; ++i) {
             float pr = exp(score[i] - nm);
             den += pr;
             accv += pr * dequant4(p.vpool, base + i, g, out_d);

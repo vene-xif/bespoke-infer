@@ -18,6 +18,7 @@ pub mod layer;
 pub mod mhc;
 pub mod head;
 pub mod model;
+pub mod prefill;
 pub mod forward;
 pub mod progress;
 pub mod hang_probe;

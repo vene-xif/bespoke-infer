@@ -6,17 +6,19 @@
 #include "common.glsl"
 layout(local_size_x = 64) in;
 layout(constant_id = 0) const uint N = 256u;
+layout(constant_id = 1) const uint BATCH = 0u;
 
 layout(push_constant, scalar) uniform P {
     uint64_t x, w, y, raw;
     float eps;
     uint tok, heads;
+    uint stride;
 } p;
 
 void main() {
     const uint head = gl_WorkGroupID.x;
     const uint lane = gl_LocalInvocationID.x;
-    const uint64_t base = (uint64_t(p.tok) * p.heads + head) * N;
+    const uint64_t base = (uint64_t(p.tok + (BATCH != 0u ? gl_WorkGroupID.y * p.stride : 0u)) * p.heads + head) * N;
 
     float ss = 0.0;
     for (uint i = lane; i < N; i += 64u) {

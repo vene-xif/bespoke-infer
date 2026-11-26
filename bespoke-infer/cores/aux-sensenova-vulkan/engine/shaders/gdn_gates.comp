@@ -4,18 +4,22 @@
 #include "common.glsl"
 layout(local_size_x = 64) in;
 
+layout(constant_id = 0) const uint BATCH = 0u;
 layout(push_constant, scalar) uniform P {
     uint64_t alpha, beta, dt, a, softplus, gate, beta_sig;
     uint heads;
+    uint stride;
 } p;
 
 void main() {
     uint h = gl_GlobalInvocationID.x;
     if (h >= p.heads) return;
-    float x = ldf(p.alpha, h) + ldf(p.dt, h);
+    const uint64_t base = uint64_t(h) + (BATCH != 0u ? uint64_t(gl_WorkGroupID.y) * uint64_t(p.stride) : 0u);
+    // dt and a are 32-float weights shared by all tokens; only alpha/beta/gate are per-token rows.
+    float x = ldf(p.alpha, base) + ldf(p.dt, h);
     float sp = x > 20.0 ? x : log(1.0 + exp(x));
-    stf(p.softplus, h, sp);
-    stf(p.gate, h, sp * ldf(p.a, h));
-    float b = ldf(p.beta, h);
-    stf(p.beta_sig, h, 1.0 / (1.0 + exp(-b)));
+    stf(p.softplus, base, sp);
+    stf(p.gate, base, sp * ldf(p.a, h));
+    float b = ldf(p.beta, base);
+    stf(p.beta_sig, base, 1.0 / (1.0 + exp(-b)));
 }

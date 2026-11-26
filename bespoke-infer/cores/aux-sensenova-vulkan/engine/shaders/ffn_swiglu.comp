@@ -3,14 +3,17 @@
 #include "common.glsl"
 layout(local_size_x = 64) in;
 
+layout(constant_id = 0) const uint BATCH = 0u;
 layout(push_constant, scalar) uniform P {
     uint64_t gate, up, dst;
     uint n;
+    uint stride;
 } p;
 
 void main() {
     uint i = gl_GlobalInvocationID.x;
     if (i >= p.n) return;
-    float g = ldf(p.gate, i);
-    stf(p.dst, i, g / (1.0 + exp(-g)) * ldf(p.up, i));
+    const uint64_t base = uint64_t(i) + (BATCH != 0u ? uint64_t(gl_WorkGroupID.y) * uint64_t(p.stride) : 0u);
+    float g = ldf(p.gate, base);
+    stf(p.dst, base, g / (1.0 + exp(-g)) * ldf(p.up, base));
 }

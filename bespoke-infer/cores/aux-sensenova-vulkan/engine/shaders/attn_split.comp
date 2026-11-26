@@ -2,9 +2,11 @@
 // Split one token's joint Q+gate projection into head-major Q [16,256] and gate [4096].
 #include "common.glsl"
 layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint BATCH = 0u;
 layout(push_constant, scalar) uniform P {
     uint64_t qkv, q, gate;
     uint tok;
+    uint stride;
 } p;
 
 void main() {
@@ -12,8 +14,9 @@ void main() {
     if (i >= 4096u) return;
     uint head = i / 256u;
     uint d = i % 256u;
-    uint64_t src = uint64_t(p.tok) * 8192u + uint64_t(head) * 512u;
-    uint64_t dst = uint64_t(p.tok) * 4096u + i;
+    const uint row = p.tok + (BATCH != 0u ? gl_WorkGroupID.y * p.stride : 0u);
+    uint64_t src = uint64_t(row) * 8192u + uint64_t(head) * 512u;
+    uint64_t dst = uint64_t(row) * 4096u + i;
     stf(p.q, dst, ldf(p.qkv, src + d));
     stf(p.gate, dst, ldf(p.qkv, src + 256u + d));
 }

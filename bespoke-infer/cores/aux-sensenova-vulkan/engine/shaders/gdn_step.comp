@@ -9,6 +9,7 @@
 // update needs no atomics and no cross-thread reduction.
 #include "common.glsl"
 layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint BATCH = 0u;
 
 const uint S = 128u;
 const uint H = 32u;
@@ -16,6 +17,10 @@ const uint HK = 16u;
 
 layout(push_constant, scalar) uniform P {
     uint64_t state, q, k, v, gate, beta, dst;
+    uint count;         // BATCH: tokens in the chunk
+    uint stride;        // BATCH: v/dst row stride in floats
+    uint gstride;       // BATCH: gate/beta row stride in floats
+    uint qstride;       // BATCH: q/k row stride in floats
 } p;
 
 void main() {
@@ -24,17 +29,23 @@ void main() {
     uint j = g % S;
     uint kh = h % HK;
     uint row = h * S * S + j * S;
-    float decay = exp(ldf(p.gate, h));
-    float kv = 0.0;
-    for (uint i = 0u; i < S; ++i) {
-        kv += decay * ldf(p.state, row + i) * ldf(p.k, kh * S + i);
+    uint n = BATCH != 0u ? p.count : 1u;
+    for (uint t = 0u; t < n; ++t) {
+        uint64_t qo = BATCH != 0u ? uint64_t(t) * uint64_t(p.stride) : 0u;
+        uint64_t qko = BATCH != 0u ? uint64_t(t) * uint64_t(p.qstride) : 0u;
+        uint64_t go = BATCH != 0u ? uint64_t(t) * uint64_t(p.gstride) : 0u;
+        float decay = exp(ldf(p.gate, go + h));
+        float kv = 0.0;
+        for (uint i = 0u; i < S; ++i) {
+            kv += decay * ldf(p.state, row + i) * ldf(p.k, qko + kh * S + i);
+        }
+        float d = (ldf(p.v, qo + h * S + j) - kv) * ldf(p.beta, go + h);
+        float acc = 0.0;
+        for (uint i = 0u; i < S; ++i) {
+            float s = decay * ldf(p.state, row + i) + ldf(p.k, qko + kh * S + i) * d;
+            stf(p.state, row + i, s);
+            acc += s * ldf(p.q, qko + kh * S + i);
+        }
+        stf(p.dst, qo + h * S + j, acc * 0.08838834764831845); // 1/sqrt(128)
     }
-    float d = (ldf(p.v, h * S + j) - kv) * ldf(p.beta, h);
-    float acc = 0.0;
-    for (uint i = 0u; i < S; ++i) {
-        float s = decay * ldf(p.state, row + i) + ldf(p.k, kh * S + i) * d;
-        stf(p.state, row + i, s);
-        acc += s * ldf(p.q, kh * S + i);
-    }
-    stf(p.dst, h * S + j, acc * 0.08838834764831845); // 1/sqrt(128)
 }

@@ -721,3 +721,33 @@ none
 - **Verdict:** ADOPTED as an available kernel; not yet wired into the layer forward path (separate work item).
   See kernel-kb `records/2026-11-26_gfx803-prefill-gemm_attempt01.md`.
 - **Commit:** n/a (supervisor commits)
+
+
+## L-015 · W7.2 full batched prefill through 56 executions (equivalence with decode)
+
+- **Date:** 2026-11-26
+- **Change:** New `engine/src/prefill.rs` (`Prefill::exec`, `Model::prefill_chunk`) processes T prompt tokens in
+  one chunk: all 4096/8192/12288-wide projections use the W7.1 `Gemm`, while norms, gates, SwiGLU, adds, RoPE,
+  Hadamard, q8_0 KV store and causal attention use the decode shaders with a trailing row stride and a `BATCH=1`
+  specialization (`BATCH=0` keeps every decode pipeline byte-for-byte unchanged). GDN conv/delta recurrence and
+  mHC route/merge advance one token at a time in dispatch order (decode-equivalent), while their wrapped sublayers
+  run batched. `forward` gains `--prefill-chunk T` (0 = unchanged decode) and `--prefill-all-logits` (batched head
+  GEMM in 32-row sub-batches, for the KL gate). `generate` gains `--prefill-chunk T` for prompt prefill followed by
+  decode sampling.
+- **Hypothesis:** GEMM summation order is the only difference from decode; leaving KV/q8_0, GDN state, conv state
+  and both mHC streams in exactly the decode order makes T decode steps and one T-token chunk state-identical.
+- **Setup:** CHERRY release build, AUX1 card A (`06:00.0`), pinned GGUF and the ref fork logits/tokens under
+  `/home/vene/sensenova/refs`. T ∈ {1,2,7,64,512}; cases t_py_01, h_de_01, h_tool_01, t_summary_01.
+- **Result:** Build clean. `layer-check --part chain --layers 0-55`: **PASS** in 2/2 fresh processes (281 tensors,
+  worst `result_norm` 3.055e-3, `result_output` KL 3e-6, top-1 100 %). Equivalence at T=64, 2 fresh runs per case
+  (KL vs decode / top-1 / KL vs fork): `t_py_01` 1.3e-5 / 100.00 % / 1.4e-5; `h_de_01` 4e-6 / 99.83 % / 6e-6;
+  `h_tool_01` 3.0e-5 / 99.34 % / 8.6e-5; `t_summary_01` (ref window = last 1024 positions) 4.6e-5 / 99.90 % /
+  2.76e-4. Every row finite, both rounds bit-identical. Chunk boundaries on `h_de_01` T=7/64/512 all give the
+  same 4e-6 / 99.83 % and 6e-6 / 99.83 % (no conv/pos off-by-one). Untuned prefill of a 4k-token prompt at T=512:
+  **25.58 tok/s** (median chunk 20,232 ms). Generate continuation (32 greedy tokens, 2 prompts): after prefill the
+  output is **byte-identical** to the pure-decode generate path for `t_py_01` and `h_de_01`.
+- **Verdict:** state-equivalent batched path adopted; the strict KL ≤ 1e-5 vs decode is met only by `h_de_01`
+  (other cases differ by GEMM-vs-mmv6 dequant rounding through the recurrence; top-1 ≥ 99.3 % everywhere). Fork
+  KL ≤ 1e-4 holds except `t_summary_01`, whose P6 decode baseline is itself 2.54e-4 on that window. See kernel-kb
+  `records/2026-11-26_gfx803-prefill-full_attempt01.md`.
+- **Commit:** n/a (supervisor commits)

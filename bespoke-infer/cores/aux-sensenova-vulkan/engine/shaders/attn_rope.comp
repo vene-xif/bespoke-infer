@@ -6,6 +6,7 @@
 #include "common.glsl"
 layout(local_size_x = 64) in;
 layout(constant_id = 0) const uint HEADS = 16u;
+layout(constant_id = 1) const uint BATCH = 0u;
 
 layout(push_constant, scalar) uniform P {
     uint64_t src, dst;
@@ -17,15 +18,17 @@ layout(push_constant, scalar) uniform P {
     float corr_low;     // 14
     float corr_high;    // 22
     uint slot;          // scratch row (pos % 24), independent of the sequence position
+    uint stride;        // batch scratch row stride
 } p;
 
 void main() {
     uint head = gl_WorkGroupID.x;
-    uint tok = p.slot;
+    uint tok = p.slot + (BATCH != 0u ? gl_WorkGroupID.y * p.stride : 0u);
+    const float pos = float(p.pos + (BATCH != 0u ? gl_WorkGroupID.y : 0u));
     uint64_t base = (uint64_t(tok) * HEADS + head) * 256u;
     uint lane = gl_LocalInvocationID.x;
     if (lane < 32u) {
-        float theta = float(p.pos);
+        float theta = pos;
         for (uint j = 0u; j < lane; ++j) theta *= p.theta_scale;
         float ramp = 1.0 - clamp((float(lane) - p.corr_low) / max(0.001, p.corr_high - p.corr_low), 0.0, 1.0);
         float mix = ramp * p.ext_factor;

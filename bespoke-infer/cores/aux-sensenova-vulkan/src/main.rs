@@ -97,6 +97,10 @@ enum Cmd {
         keep_last: Option<usize>,
         #[arg(long, value_name = "PATH")]
         progress: Option<PathBuf>,
+        #[arg(long, default_value_t = 0, value_name = "T")]
+        prefill_chunk: usize,
+        #[arg(long)]
+        prefill_all_logits: bool,
     },
     /// Generate text from a rendered prompt with our own forward pass and the SDK tokenizer / sampler.
     Generate {
@@ -121,6 +125,8 @@ enum Cmd {
         out: PathBuf,
         #[arg(long, value_name = "PATH")]
         progress: Option<PathBuf>,
+        #[arg(long, default_value_t = 0, value_name = "T")]
+        prefill_chunk: usize,
     },
     /// Fast hang repro: one token per position with random KV/GDN state and a bounded fence wait.
     HangProbe {
@@ -178,10 +184,10 @@ fn main() -> Result<()> {
                 _ => bail!("layer-check: unknown part {part} (gdn, attn, ffn, mhc, chain)"),
             }
         }
-        Cmd::Forward { device, model, tokens, out, keep_last, progress } => {
-            bespoke_aux_sensenova::forward::run(&device, &model, &tokens, &out, keep_last, progress.as_deref())
+        Cmd::Forward { device, model, tokens, out, keep_last, progress, prefill_chunk, prefill_all_logits } => {
+            bespoke_aux_sensenova::forward::run(&device, &model, &tokens, &out, keep_last, progress.as_deref(), prefill_chunk, prefill_all_logits)
         }
-        Cmd::Generate { device, model, prompt_file, tokenizer, max_tokens, temp, top_p, seed, out, progress } => {
+        Cmd::Generate { device, model, prompt_file, tokenizer, max_tokens, temp, top_p, seed, out, progress, prefill_chunk } => {
             generate::run(
                 &device,
                 &model,
@@ -193,6 +199,7 @@ fn main() -> Result<()> {
                 seed,
                 &out,
                 progress.as_deref(),
+                prefill_chunk,
             )
         }
         Cmd::HangProbe { device, model, pos_from, pos_to, step, log, tokens, timeout_ms, warm, warm_dispatch, exec_from, exec_to, no_head, step_from, ctx, exec_boundary } => {

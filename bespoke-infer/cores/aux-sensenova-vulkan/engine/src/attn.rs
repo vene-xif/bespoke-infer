@@ -348,8 +348,7 @@ fn tref(w: &Weights, name: &str) -> crate::matvec::TensorRef {
         ty: t.ty,
     }
 }
-/// `ggml_gen_hadamard` from the fork: orthonormal Sylvester H_n in natural order, symmetric with H*H = I.
-fn hadamard(n: usize) -> Vec<f32> {
+pub(crate) fn hadamard(n: usize) -> Vec<f32> {
     let mut h = vec![0f32; n * n];
     h[0] = 1.0 / (n as f32).sqrt();
     let mut s = 1;

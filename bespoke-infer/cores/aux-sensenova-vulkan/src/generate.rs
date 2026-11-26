@@ -1,6 +1,7 @@
 //! Real text generation through our own forward pass: tokenize a rendered prompt with the SDK tokenizer,
 //! decode one token at a time with `Model::forward_token`, sample with the SDK sampler, detokenize and write
-//! the raw generated text. No server, no fork code.
+//! the raw generated text. No server, no fork code. With `--prefill-chunk T > 0`, the prompt is processed in
+//! T-token batches first (`Model::prefill_chunk`) and only generated tokens use the decode path.
 
 use anyhow::{ensure, Context, Result};
 use bespoke_aux_sensenova::gpu::{self, Gpu, Instance, Rec};
@@ -13,6 +14,23 @@ use bespoke_sdk_tokenize::Tokenizer;
 use std::path::Path;
 use std::time::Instant;
 
+/// Submit an execution-edge command buffer and wait (W6.4), keeping the recorder usable.
+fn edge(g: &Gpu, rec: &mut Rec) -> Result<()> {
+    rec.end(g)?;
+    let f = g.fence()?;
+    gpu::submit(g, g.cq, rec.cb, f)?;
+    gpu::wait(g, f, 0)?;
+    unsafe { g.device.destroy_fence(f, None) };
+    let (n, last, marks) = (rec.dispatches, rec.last, std::mem::take(&mut rec.phase_marks));
+    rec.begin(g, false)?;
+    rec.dispatches = n;
+    rec.last = last;
+    rec.phase_marks = marks;
+    rec.submitted_in_place = true;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     device: &str,
     model: &Path,
@@ -24,6 +42,7 @@ pub fn run(
     seed: u64,
     out: &Path,
     progress: Option<&Path>,
+    prefill_chunk: usize,
 ) -> Result<()> {
     ensure!(max_tokens > 0, "generate: --max-tokens must be positive");
     ensure!((0.0..=1.0).contains(&top_p), "generate: --top-p must be in [0, 1]");
@@ -44,17 +63,18 @@ pub fn run(
     let inst = Instance::new()?;
     let g = Gpu::open(&inst, device, 0)?;
     eprintln!(
-        "generate --device {} --model {} --prompt-file {} --max-tokens {} --temp {} --top-p {} --seed {}",
+        "generate --device {} --model {} --prompt-file {} --max-tokens {} --temp {} --top-p {} --seed {} --prefill-chunk {}",
         device,
         model.display(),
         prompt_file.display(),
         max_tokens,
         temp,
         top_p,
-        seed
+        seed,
+        prefill_chunk
     );
     let w = Weights::load(&g, model)?;
-    let pools = Pools::alloc(&g, &w, (prompt_ids.len() + max_tokens) as u32, 1)?;
+    let pools = Pools::alloc(&g, &w, (prompt_ids.len() + max_tokens) as u32, prefill_chunk.max(1) as u32)?;
     let mv = bespoke_aux_sensenova::matvec::MatVec::new(&g)?;
     let m = Model::new(&g, &w, &pools, &mv)?;
     m.reset()?;
@@ -70,11 +90,39 @@ pub fn run(
     let mut history = prompt_ids.clone();
     let mut generated: Vec<u32> = Vec::with_capacity(max_tokens);
     let mut decode_start = None;
+    let prompt_len = prompt_ids.len();
 
-    let progress_every = 512usize;
-    for pos in 0..prompt_ids.len() + max_tokens {
-        if pos % progress_every == 0 {
+    if prefill_chunk > 0 {
+        let mut p = 0usize;
+        while p < prompt_len {
+            let t = prefill_chunk.min(prompt_len - p);
+            let mut rec = Rec::new(&g, false)?;
+            rec.begin(&g, false)?;
+            let logits = m.prefill_chunk(&mut rec, &prompt_ids[p..p + t], p, |r, _| edge(&g, r))?;
+            if p + t == prompt_len {
+                decode_start = Some(Instant::now());
+                // Logits for the last prompt position (decode path samples at pos = prompt_len - 1).
+                let row = logits.read::<f32>(0, 248320);
+                let next = sample(&row, &params, &prompt_ids, (prompt_len - 1) as u64);
+                if next != stop {
+                    generated.push(next);
+                    history.push(next);
+                }
+            }
+            p += t;
+        }
+    }
+
+    let from = if prefill_chunk > 0 { prompt_len } else { 0 };
+    for pos in from..prompt_len + max_tokens {
+        if generated.len() >= max_tokens {
+            break;
+        }
+        if pos % 512 == 0 {
             eprintln!("  pos {pos}");
+        }
+        if decode_start.is_none() && (prefill_chunk > 0 || pos + 1 >= prompt_len) {
+            decode_start = Some(Instant::now());
         }
         let token_t = Instant::now();
         let mut rec = Rec::new(&g, false)?;
@@ -100,14 +148,9 @@ pub fn run(
             rec.dispatches,
             rec.last,
         )?;
-
-        if pos + 1 < prompt_ids.len() {
+        if prefill_chunk == 0 && pos + 1 < prompt_len {
             continue;
         }
-        if decode_start.is_none() {
-            decode_start = Some(Instant::now());
-        }
-        // SAFETY: the logits slice is a host-mapped f32 array written by the submitted CB.
         let row = logits.read::<f32>(0, 248320);
         let next = sample(&row, &params, &prompt_ids, pos as u64);
         if next == stop {
@@ -115,9 +158,6 @@ pub fn run(
         }
         generated.push(next);
         history.push(next);
-        if generated.len() >= max_tokens {
-            break;
-        }
     }
 
     let text = tok.decode(&generated)?;
@@ -125,11 +165,12 @@ pub fn run(
     let secs = decode_start.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
     let tps = if secs > 0.0 { generated.len() as f64 / secs } else { 0.0 };
     eprintln!(
-        "generate: {} tokens in {:.2}s = {:.2} tok/s (prompt {} tokens), wrote {}",
+        "generate: {} tokens in {:.2}s = {:.2} tok/s (prompt {} tokens, prefill chunk {}), wrote {}",
         generated.len(),
         secs,
         tps,
-        prompt_ids.len(),
+        prompt_len,
+        prefill_chunk,
         out.display()
     );
     println!("{tps:.2}");
