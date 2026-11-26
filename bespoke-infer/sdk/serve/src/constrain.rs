@@ -17,7 +17,7 @@
 use anyhow::{anyhow, Result};
 use llguidance::api::TopLevelGrammar;
 use llguidance::{Matcher, ParserFactory};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::sync::Arc;
 
 /// Built once per server (the token trie over the vocabulary takes a moment).
@@ -39,6 +39,19 @@ pub struct SpecialToks {
     /// Hy4 markup (`hy4` set): one call `<tool_call:opensource>` … `</tool_call:opensource>`, arguments as
     /// `<arg_key:opensource>`k`</arg_key:opensource><arg_value:opensource>`v`</arg_value:opensource>`
     pub hy4: Option<Hy4Toks>,
+    /// Inkling markup (`inkling` set): a reply is message bodies each opened by a content-kind marker
+    /// (`<|content_thinking|>`, `<|content_text|>`, `<|content_invoke_tool_json|>`) and closed by
+    /// `<|end_message|>`. `parse::feed_inkling` discards output outside those markers, so a grammar that
+    /// doesn't emit the envelope produces an empty reply (LOG L-013: `response_format` JSON came back empty).
+    pub inkling: Option<InklingToks>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct InklingToks {
+    pub content_text: Option<u32>,
+    pub content_thinking: Option<u32>,
+    pub invoke_tool: Option<u32>,
+    pub end_message: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -85,9 +98,25 @@ impl GrammarFactory {
                     val_start: added("<arg_value:opensource>"),
                     val_end: added("</arg_value:opensource>"),
                 }),
+                inkling: None,
+            }
+        } else if added("<|content_thinking|>").is_some() {
+            // Inkling (Mainline_Support vocab): the parser discards output outside the content-marker
+            // envelope, so grammars for this dialect must emit it (InklingToks below)
+            SpecialToks {
+                think_end: None,
+                call_start: None,
+                call_end: None,
+                hy4: None,
+                inkling: Some(InklingToks {
+                    content_text: added("<|content_text|>"),
+                    content_thinking: added("<|content_thinking|>"),
+                    invoke_tool: added("<|content_invoke_tool_json|>"),
+                    end_message: added("<|end_message|>"),
+                }),
             }
         } else {
-            SpecialToks { think_end: added("</think>"), call_start: added("<tool_call>"), call_end: added("</tool_call>"), hy4: None }
+            SpecialToks { think_end: added("</think>"), call_start: added("<tool_call>"), call_end: added("</tool_call>"), hy4: None, inkling: None }
         };
         Ok(GrammarFactory { factory, toks })
     }
@@ -360,27 +389,58 @@ pub fn grammar(spec: &Spec) -> Result<Option<Built>> {
             return Err(anyhow!("tool_choice names a function that isn't in tools (or tools is empty)"));
         }
         let mut calls = vec![];
-        for (i, t) in chosen {
-            calls.push(tool_rules(i, t, &spec.toks, &mut rules)?);
-        }
-        rules.push(format!("call: {}", calls.join(" | ")));
-        if spec.toks.hy4.is_some() {
-            // the list wrapper around the calls
-            let (s0, s1) = (SpecialToks::piece(spec.toks.call_start, "<tool_calls:opensource>"), SpecialToks::piece(spec.toks.call_end, "</tool_calls:opensource>"));
-            if spec.parallel_tool_calls && only.is_none() {
-                rules.push(format!("calls: {s0} call+ {s1}"));
-            } else {
-                rules.push(format!("calls: {s0} call {s1}"));
+        if let Some(ink) = spec.toks.inkling.as_ref() {
+            // Inkling call envelope (parse_tool_inkling's shape): the invoke marker, then the JSON object
+            // {"name": <one of the chosen tools>, "args": <that tool's schema>}, then end_message
+            for (i, t) in chosen {
+                let f = t.get("function").unwrap_or(t);
+                let name = f.get("name").and_then(|x| x.as_str()).ok_or_else(|| anyhow!("tool {i} has no name"))?;
+                let env = json!({"type": "object", "properties": {"name": {"enum": [name]}, "args": f.get("parameters").cloned().unwrap_or_else(|| json!({}))}, "required": ["name", "args"]});
+                let rule = format!("call_{i}");
+                rules.push(format!(
+                    "{rule}: {} %json {} {}",
+                    SpecialToks::piece(ink.invoke_tool, "<|content_invoke_tool_json|>"),
+                    serde_json::to_string(&env)?,
+                    SpecialToks::piece(ink.end_message, "<|end_message|>")
+                ));
+                calls.push(rule);
             }
-        } else if spec.parallel_tool_calls && only.is_none() {
-            rules.push("calls: call (\"\\n\" call)*".into());
+            rules.push(format!("call: {}", calls.join(" | ")));
+            // every call carries its own envelope: parallel calls are consecutive envelopes, no separator
+            rules.push(if spec.parallel_tool_calls && only.is_none() { "calls: call call*".into() } else { "calls: call".into() });
         } else {
-            rules.push("calls: call".into());
+            for (i, t) in chosen {
+                calls.push(tool_rules(i, t, &spec.toks, &mut rules)?);
+            }
+            rules.push(format!("call: {}", calls.join(" | ")));
+        }
+        if spec.toks.inkling.is_none() {
+            // (the Inkling branch above already wrote its own envelope-carrying `calls:` rule)
+            if spec.toks.hy4.is_some() {
+                // the list wrapper around the calls
+                let (s0, s1) = (SpecialToks::piece(spec.toks.call_start, "<tool_calls:opensource>"), SpecialToks::piece(spec.toks.call_end, "</tool_calls:opensource>"));
+                if spec.parallel_tool_calls && only.is_none() {
+                    rules.push(format!("calls: {s0} call+ {s1}"));
+                } else {
+                    rules.push(format!("calls: {s0} call {s1}"));
+                }
+            } else if spec.parallel_tool_calls && only.is_none() {
+                rules.push("calls: call (\"\\n\" call)*".into());
+            } else {
+                rules.push("calls: call".into());
+            }
         }
         alts.push("calls".into());
     } else if let Some(s) = schema {
         rules.push(format!("json_body: %json {}", serde_json::to_string(&s)?));
-        alts.push("json_body".into());
+        match spec.toks.inkling.as_ref() {
+            // Inkling: the parser only surfaces text inside a content-marker envelope, so the grammar emits one
+            Some(ink) => {
+                rules.push(format!("json_msg: {} json_body {}", SpecialToks::piece(ink.content_text, "<|content_text|>"), SpecialToks::piece(ink.end_message, "<|end_message|>")));
+                alts.push("json_msg".into());
+            }
+            None => alts.push("json_body".into()),
+        }
     }
     let body = alts.join(" | ");
     let start = if lazy.is_some() {
@@ -432,13 +492,37 @@ mod tests {
         // auto: lazy, only with a <tool_call> token; "none" stays unconstrained.
         assert!(grammar(&spec(None, Some(&tools), None, true)).unwrap().is_none());
         let mut sp = spec(None, Some(&tools), None, true);
-        sp.toks = SpecialToks { think_end: Some(7), call_start: Some(8), call_end: Some(9), hy4: None };
+        sp.toks = SpecialToks { think_end: Some(7), call_start: Some(8), call_end: Some(9), hy4: None, inkling: None };
         let b = grammar(&sp).unwrap().unwrap();
         assert_eq!(b.lazy, Some(Lazy { trigger: 8, think_end: Some(7) }));
         assert!(b.lark.starts_with("start: calls\n"), "{}", b.lark);
         let none = json!("none");
         sp.tool_choice = Some(&none);
         assert!(grammar(&sp).unwrap().is_none());
+    }
+
+    // Inkling: `parse::feed_inkling` discards output outside the content-marker envelope, so every grammar
+    // must emit it (L-013: `response_format` JSON was masked raw and the parser dropped it -> empty replies).
+    #[test]
+    fn inkling_grammars_carry_the_envelope() {
+        let toks = SpecialToks {
+            inkling: Some(InklingToks { content_text: Some(200004), content_thinking: Some(200008), invoke_tool: Some(200049), end_message: Some(200010) }),
+            ..Default::default()
+        };
+        let rf = json!({"type": "json_object"});
+        let b = grammar(&Spec { toks: toks.clone(), in_reasoning: false, response_format: Some(&rf), tools: None, tool_choice: None, parallel_tool_calls: true }).unwrap().unwrap();
+        assert!(b.lark.contains("json_msg: <[200004]> json_body <[200010]>"), "{}", b.lark);
+        assert!(b.lark.starts_with("start: json_msg"), "{}", b.lark);
+        let tools = json!([{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object",
+            "properties": {"city": {"type": "string"}}, "required": ["city"]}}}]);
+        let tc = json!("required");
+        let b = grammar(&Spec { toks: toks.clone(), in_reasoning: false, response_format: None, tools: Some(&tools), tool_choice: Some(&tc), parallel_tool_calls: true }).unwrap().unwrap();
+        assert!(b.lark.contains("<[200049]> %json"), "{}", b.lark);
+        assert!(b.lark.contains("<[200010]>"), "{}", b.lark);
+        assert!(b.lark.contains("get_weather"), "{}", b.lark);
+        assert!(b.lark.contains("calls: call call*"), "{}", b.lark);
+        // auto without a trigger token stays unconstrained (the model calls in its native envelope, free-form)
+        assert!(grammar(&Spec { toks, in_reasoning: false, response_format: None, tools: Some(&tools), tool_choice: None, parallel_tool_calls: true }).unwrap().is_none());
     }
 
     /// End to end with the real tokenizer (set BESPOKE_TEST_TOKENIZER to a tokenizer.json): grammars compile and a

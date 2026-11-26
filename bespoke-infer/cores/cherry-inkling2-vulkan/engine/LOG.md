@@ -743,3 +743,67 @@
   Known edges (accepted): `/v1/completions` has no streaming endpoint (chat streams; llama.cpp backend
   passthrough unchanged); array-valued `prompt` on `/v1/completions` is a 400 by design (single-user scope);
   logprob jobs never speculative (`cands_ok`); KV pages 1088 with drafter / 1310 with `--no-draft` (see serve boot line).
+
+## L-013 · M11: end-to-end production-readiness stress of the deployed stack - `response_format` grammar envelope fixed, /v1/models modality advertisement, 54/54 E2E checks green
+
+- **Date:** 2026-11-26
+- **Change:** the production readiness gate (plan: stage 13). A reusable harness lands at
+  `cores/cherry-inkling2-vulkan/tools/e2e_stress.py` (stdlib only, PASS/FAIL + metrics per check):
+  ten live-HTTP categories against the deployed bundle (shell :8088 + core :8098, `deploy/install.sh`
+  binary, fresh restart, core boot triggered by the suite's first request) - health/boot invariants,
+  live speculation, reasoning effort, tools & grammar, streaming/logprobs/stop/edge cases, client-
+  disconnect safety, prefix-cache reuse & forks, vision E2E, a 6-agent concurrency storm over the
+  resident slots, and the sustained VRAM/RSS/log audit. What it found and what got fixed:
+  (a) **`response_format` (json_object / json_schema) and forced `tool_choice` returned EMPTY replies on
+  Inkling** - the grammar masked raw JSON, but `parse::feed_inkling` discards everything outside the
+  content-marker envelope, so the constrained tokens went into neither `content` nor
+  `reasoning_content` (finish=stop, tokens billed, nothing visible; the path was never live-tested
+  before - auto tool-calls work unconstrained so nothing pointed at it). Fix: `SpecialToks` gains
+  `InklingToks` (content_text / invoke_tool_json / end_message ids, detected from tokenizer.json
+  added_tokens) and `grammar()` emits the envelope - `json_msg: content_text %json(schema) end_message`
+  and forced calls `invoke_tool %json({"name":enum,"args":<schema>}) end_message` (consecutive
+  envelopes for parallel). Regression: unit test `inkling_grammars_carry_the_envelope` + live checks
+  (json_object, json_schema, forced call with `{"city":"Berlin","units":"celsius"}`);
+  (b) `/v1/models` now advertises the modality set on both core and shell (vLLM-style
+  `supported_modalities` + `modalities:{vision,audio}`, shell passthrough from the core's capabilities) -
+  the plan's production inventory criterion, previously only reachable via /capabilities and /props.
+  Everything else held; three suite failures on the first full pass were the SUITE's misassumptions, now
+  encoded with the behavior they document: `reasoning_effort: "none"` renders effort level 0 but the
+  model still opens a short thinking block (never leaked into content - the split held); a follow-up
+  turn that replays history WITHOUT the previous reasoning (what the Inkling template renders) diverges
+  before the oldest end-of-turn checkpoint, so the takeover edge re-prefills and speculation re-attaches
+  (L-011/L-012 accepted); `/v1/completions` has no streaming endpoint by design (L-012) - streaming
+  logprobs are covered on chat + stream + the llama.cpp `/completion` n_probs path unchanged.
+- **Measured (6900 XT, deployed binary, default env, 54 checks 0 failures, suite wall 246 s):** cold
+  boot (cold page cache) 46.8 s / warm 10.5 s to first 200. Boot invariants exact: `[serve] 1088 KV
+  pages (278528 tokens), 2 slots, host: 32 state slots, 4096 pages (192 MiB + 0 MiB allocated on
+  demand)`, recipe `s0:q6_0/q6_0,s3..s7 nibbles,swa:q8_0/q8_0,tail0`, mmproj 344 MiB pinned host /
+  0 VRAM, boot VRAM 15829/16368 MiB (539 free; engine keeps max(CHERRY_RESERVE_MIB=768, desktop_at_boot
+  +256) by its own accounting - sysfs shows 519-548 free with the desktop at ~1 GiB). Speculation on a
+  fresh conversation: draft 259 accept 167 = 64 %, 92.3 tok/s; vision/forked jobs never speculate.
+  Reasoning low/medium/high separate cleanly (stream: 1146 chunks, reasoning deltas then content,
+  [DONE], usage). Streaming SSE 129 chunks + usage at include_usage; logprobs exact on chat non-stream/
+  stream and `/v1/completions` (finite <= 0, tops <= 3); stop sequences clean; `max_tokens: 0` -> empty +
+  length; empty `/v1/completions` prompt -> 400, engine Ready. Two streams aborted mid-SSE: follow-up 200
+  in 0.5 s, RSS delta 0, no panic. Prefix cache: 2k-token shared prompt reused 1972/2001 tokens (prefill
+  3.9 s -> 2.0 s wall), forked branch 1987 reused, both answers coherent and distinct. Vision: red/blue
+  and green/yellow PNGs described correctly, repeat hit the sha256 embedding cache, a swapped image with
+  the same text answered the NEW image (no cross-span reuse), 2-image turn coherent. Storm: 6 agents x 2
+  turns (~4.2k-token prompts, 4 shared-prefix + 2 unique) - 12/12 x 200 in 126 s, RSS +8 MiB, zero
+  non-finite/panic lines. End state: both health Ready, VRAM +26 MiB vs boot, RSS 10.3 GiB, core log
+  clean end-to-end.
+- **Gates (final binary, pinned env CHERRY_KV=balanced + CHERRY_RESERVE_MIB=768, all exit 0):** G1
+  selftest + `selftest --filter vision`; G2 forward bit-identical across fresh processes (short corpus,
+  chunk 64); G3 decode-check x 2 fresh processes all reps identical, multi-check (3 corpora, len 64
+  chunk 16) max |dlogit| 0.000e0, spec-check widths 0,3 on long AND deep: greedy streams bit-identical,
+  0 mismatches; G4 state-check bit-identical + park-check 12/12; `cargo test -p bespoke-sdk-serve`
+  19/19 (new envelope test included). Gate-harness note: spec-check must run with `CHERRY_KV=balanced` -
+  the default recipe's fatter page layout cannot fit the 1024-page pool floor + drafter in the reserve.
+- **Verdict:** **ADOPTED** - the deployed bundle is production-verified end to end: every advertised
+  feature works through the live shell path, concurrency and cancellation are safe, budgets hold.
+  Known edges (confirmed live, accepted): idle-sequence takeover that diverges before its oldest
+  checkpoint re-prefills (common for history replays since the template drops reasoning from history -
+  speculation then correctly re-attaches to the fresh job); the 32-slot host state pool is the hard
+  resident-host capacity - once conversations + checkpoints fill it the eviction ladder falls to LRU
+  drops (observed in the storm: detach tier starved, drops did their job, 12/12 OK); RAM park needs
+  page pressure beyond the deployed traffic shape (covered by park-check).

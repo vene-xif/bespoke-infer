@@ -112,10 +112,16 @@ async fn models(State(app): State<Arc<App>>) -> Json<Value> {
         .iter()
         .map(|c| {
             let mut m = json!({"id": c.name, "object": "model", "owned_by": "bespoke", "created": 0});
-            if let Some(ctx) = app.cores.caps(&c.name).and_then(|v| v.get("ctx").and_then(Value::as_u64)) {
+            let caps = app.cores.caps(&c.name);
+            if let Some(ctx) = caps.as_ref().and_then(|v| v.get("ctx").and_then(Value::as_u64)) {
                 m["context_length"] = json!(ctx);
                 m["max_model_len"] = json!(ctx);
                 m["meta"] = json!({"n_ctx": ctx, "n_ctx_train": ctx});
+            }
+            // modality advertisement passed through from the core's capabilities (once it has loaded)
+            if let Some(vis) = caps.as_ref().and_then(|v| v.get("features")).and_then(|f| f.get("vision")).and_then(Value::as_bool) {
+                m["supported_modalities"] = if vis { json!(["text", "image"]) } else { json!(["text"]) };
+                m["modalities"] = json!({"vision": vis, "audio": false});
             }
             m
         })

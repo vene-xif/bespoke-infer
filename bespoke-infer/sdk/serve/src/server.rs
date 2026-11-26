@@ -852,9 +852,12 @@ pub fn router(state: Arc<AppState>) -> Router {
 
 async fn models(State(st): State<Arc<AppState>>) -> Json<Value> {
     // Context length in the shapes clients look for: llama-server router (`meta.n_ctx`), vLLM (`max_model_len`),
-    // OpenRouter-style (`context_length`).
+    // OpenRouter-style (`context_length`). Modality advertisement (vLLM-style `supported_*_modalities`) so a
+    // client discovering models over `/v1/models` learns the model sees without probing `/capabilities`.
     Json(json!({"object": "list", "data": [{"id": st.model_name, "object": "model", "owned_by": "bespoke", "created": 0,
-        "context_length": st.n_ctx, "max_model_len": st.n_ctx, "meta": {"n_ctx": st.n_ctx, "n_ctx_train": st.n_ctx}}]}))
+        "context_length": st.n_ctx, "max_model_len": st.n_ctx, "meta": {"n_ctx": st.n_ctx, "n_ctx_train": st.n_ctx},
+        "supported_modalities": if st.vision { ["text", "image"].to_vec() } else { ["text"].to_vec() },
+        "modalities": {"vision": st.vision, "audio": false}}]}))
 }
 
 async fn health(State(st): State<Arc<AppState>>) -> Response {
