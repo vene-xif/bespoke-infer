@@ -14,3 +14,5 @@ anyhow.workspace = true
 clap.workspace = true
 serde_json.workspace = true
 bespoke-aux-sensenova = { path = "engine" }
+bespoke-sdk-tokenize = { path = "../../sdk/tokenize" }
+bespoke-sdk-sample = { path = "../../sdk/sample" }

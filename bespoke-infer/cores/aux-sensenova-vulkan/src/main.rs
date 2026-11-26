@@ -1,8 +1,10 @@
-//! aux-sensenova-vulkan: tensor inventory and Vulkan hardware ceiling probes for the pinned SenseNova model.
-use anyhow::{bail, ensure, Result};
+//! aux-sensenova-vulkan: tensor inventory, Vulkan probes and SDK-backed text generation for the pinned SenseNova model.
+mod generate;
+
 use bespoke_aux_sensenova::inventory;
-use clap::{Parser, Subcommand};
+use anyhow::{bail, ensure, Result};
 use std::path::PathBuf;
+use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
 #[command(name = "aux-sensenova-vulkan", about = "SenseNova-Loop-9B v3 on one RX 580")]
@@ -84,6 +86,67 @@ enum Cmd {
         out: PathBuf,
         #[arg(long, value_name = "N")]
         keep_last: Option<usize>,
+        #[arg(long, value_name = "PATH")]
+        progress: Option<PathBuf>,
+    },
+    /// Generate text from a rendered prompt with our own forward pass and the SDK tokenizer / sampler.
+    Generate {
+        #[arg(long, default_value = "06:00.0")]
+        device: String,
+        #[arg(long, value_name = "GGUF")]
+        model: PathBuf,
+        #[arg(long, value_name = "TXT")]
+        prompt_file: PathBuf,
+        /// Directory holding tokenizer.json (defaults to the model's directory).
+        #[arg(long, value_name = "DIR")]
+        tokenizer: Option<PathBuf>,
+        #[arg(long, default_value_t = 256, value_name = "N")]
+        max_tokens: usize,
+        #[arg(long, default_value_t = 0.0)]
+        temp: f32,
+        #[arg(long, default_value_t = 1.0)]
+        top_p: f32,
+        #[arg(long, default_value_t = 0)]
+        seed: u64,
+        #[arg(long, value_name = "TXT")]
+        out: PathBuf,
+        #[arg(long, value_name = "PATH")]
+        progress: Option<PathBuf>,
+    },
+    /// Fast hang repro: one token per position with random KV/GDN state and a bounded fence wait.
+    HangProbe {
+        #[arg(long, default_value = "06:00.0")]
+        device: String,
+        #[arg(long, value_name = "GGUF")]
+        model: PathBuf,
+        #[arg(long, value_name = "P0")]
+        pos_from: usize,
+        #[arg(long, value_name = "P1")]
+        pos_to: usize,
+        #[arg(long, default_value_t = 16, value_name = "S")]
+        step: usize,
+        #[arg(long, value_name = "PATH")]
+        log: Option<PathBuf>,
+        #[arg(long, value_name = "U32")]
+        tokens: Option<PathBuf>,
+        #[arg(long, default_value_t = 10_000, value_name = "MS")]
+        timeout_ms: u64,
+        #[arg(long, default_value_t = 0, value_name = "N")]
+        warm: usize,
+        #[arg(long, default_value_t = 0, value_name = "N")]
+        warm_dispatch: usize,
+        #[arg(long, default_value_t = 0, value_name = "N")]
+        exec_from: usize,
+        #[arg(long, default_value_t = 56, value_name = "N")]
+        exec_to: usize,
+        #[arg(long)]
+        no_head: bool,
+        #[arg(long, default_value_t = usize::MAX, value_name = "P")]
+        step_from: usize,
+        #[arg(long, value_name = "N")]
+        ctx: Option<usize>,
+        #[arg(long)]
+        exec_boundary: bool,
     },
 }
 
@@ -105,8 +168,28 @@ fn main() -> Result<()> {
                 _ => bail!("layer-check: unknown part {part} (gdn, attn, ffn, mhc, chain)"),
             }
         }
-        Cmd::Forward { device, model, tokens, out, keep_last } => {
-            bespoke_aux_sensenova::forward::run(&device, &model, &tokens, &out, keep_last)
+        Cmd::Forward { device, model, tokens, out, keep_last, progress } => {
+            bespoke_aux_sensenova::forward::run(&device, &model, &tokens, &out, keep_last, progress.as_deref())
+        }
+        Cmd::Generate { device, model, prompt_file, tokenizer, max_tokens, temp, top_p, seed, out, progress } => {
+            generate::run(
+                &device,
+                &model,
+                &prompt_file,
+                tokenizer.as_deref(),
+                max_tokens,
+                temp,
+                top_p,
+                seed,
+                &out,
+                progress.as_deref(),
+            )
+        }
+        Cmd::HangProbe { device, model, pos_from, pos_to, step, log, tokens, timeout_ms, warm, warm_dispatch, exec_from, exec_to, no_head, step_from, ctx, exec_boundary } => {
+            bespoke_aux_sensenova::hang_probe::run(
+                &device, &model, pos_from, pos_to, step, log.as_deref(), timeout_ms,
+                warm, warm_dispatch, exec_from, exec_to, !no_head, tokens.as_deref(), step_from, ctx, exec_boundary,
+            )
         }
     }
 }

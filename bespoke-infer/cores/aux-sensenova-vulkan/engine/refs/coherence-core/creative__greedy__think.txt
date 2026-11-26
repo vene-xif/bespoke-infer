@@ -1,0 +1,62 @@
+The user wants a 6-line poem about a lighthouse keeper, where every line starts with the letter "L."
+
+Let me write this:
+
+The lonely lighthouse keeper stands tall,
+Lighting beams that guard the shore from all.
+Lonesome nights he watches waves collide,
+Loyal to his post, his duty's his only guide.
+Long years he keeps the ships from danger's grasp,
+Lighthouse keeper, a hero in the dark.
+
+Let me check - every line starts with "L":
+1. "Lighting" - yes
+2. "Lonesome" - yes
+3. "Loyal" - yes
+4. "Long" - yes
+5. "Lighthouse" - yes
+6. "Lighting" - wait, let me re-read.
+
+Actually let me re-check:
+1. "Lighting beams that guard the shore from all." - L ✓
+2. "Lonesome nights he watches waves collide," - L ✓
+3. "Loyal to his post, his duty's his only guide." - L ✓
+4. "Long years he keeps the ships from danger's grasp," - L ✓
+5. "Lighthouse keeper, a hero in the dark." - L ✓
+
+Wait, that's only 5 lines. Let me recount.
+
+1. Lighting beams that guard the shore from all,
+2. Lonesome nights he watches waves collide,
+3. Loyal to his post, his duty's his only guide.
+4. Long years he keeps the ships from danger's grasp,
+5. Lighthouse keeper, a hero in the dark.
+
+That's 5. Let me add one more line.
+
+Lighting beams that guard the shore from all,
+Lonesome nights he watches waves collide,
+Loyal to his post, his duty's his only guide.
+Long years he keeps the ships from danger's grasp,
+Lighthouse keeper, a hero in the dark.
+Lonely still, but never lost to sorrow's call.
+
+Now that's 6 lines, all starting with L. Let me verify:
+1. Lighting ✓
+2. Lonesome ✓
+3. Loyal ✓
+4. Long ✓
+5. Lighthouse ✓
+6. Lonely ✓
+
+Good!
+</think>
+
+**The Lighthouse Keeper**
+
+Lighting beams that guard the shore from all,
+Lonesome nights he watches waves collide,
+Loyal to his post, his duty's his only guide.
+Long years he keeps the ships from danger's grasp,
+Lighthouse keeper, a hero in the dark.
+Lonely still, but never lost to sorrow's call.

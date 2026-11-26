@@ -1,0 +1,10 @@
+<tool_call>
+<function=get_weather>
+<parameter=city>
+Gdańsk
+</parameter>
+<parameter=unit>
+celsius
+</parameter>
+</function>
+</tool_call>

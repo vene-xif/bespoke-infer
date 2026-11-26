@@ -600,6 +600,14 @@ impl Push {
 pub struct Rec {
     pub cb: vk::CommandBuffer,
     pub dispatches: usize,
+    /// last pipeline name recorded into this buffer (cheap hang diagnosis: no per-dispatch I/O)
+    pub last: Option<&'static str>,
+    /// hang-probe: execution index (0..55, 56 = head) currently being recorded, and its first/last dispatch.
+    pub phase: usize,
+    pub phase_trace: bool,
+    pub phase_marks: Vec<(usize, usize, &'static str)>,
+    /// set by `forward_token` when all work was already submitted at execution edges (no outer submit needed)
+    pub submitted_in_place: bool,
     /// debug: submit and wait after every dispatch, calling `on_step` with the kernel name
     pub step: Option<(vk::Queue, vk::Fence)>,
     pub on_step: Option<Box<dyn FnMut(&'static str) -> Result<()>>>,
@@ -639,7 +647,7 @@ impl Rec {
     pub fn new(g: &Gpu, transfer: bool) -> Result<Rec> {
         let pool = if transfer { g.tpool } else { g.pool };
         let cb = unsafe { g.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1))? }[0];
-        Ok(Rec { cb, dispatches: 0, step: None, on_step: None, prof: None, tag: None, grouped: false, pending: false, wrote: (false, false) })
+        Ok(Rec { cb, dispatches: 0, last: None, phase: 0, phase_trace: false, phase_marks: vec![], submitted_in_place: false, step: None, on_step: None, prof: None, tag: None, grouped: false, pending: false, wrote: (false, false) })
     }
 
     pub fn begin(&mut self, g: &Gpu, prof: bool) -> Result<()> {
@@ -648,6 +656,9 @@ impl Rec {
             g.device.begin_command_buffer(self.cb, &vk::CommandBufferBeginInfo::default())?;
         }
         self.dispatches = 0;
+        self.last = None;
+        self.phase_marks.clear();
+        self.submitted_in_place = false;
         // the first command waits for everything earlier in submission order (earlier command buffers on this queue:
         // a barrier's scopes span submissions, and the previous buffer ends without a device-side one)
         self.pending = true;
@@ -669,6 +680,21 @@ impl Rec {
             names.clear();
         }
         Ok(())
+    }
+
+    /// Hang-probe: tag all following dispatches with an execution index (56 = head).
+    pub fn set_phase(&mut self, phase: usize) {
+        self.phase = phase;
+    }
+
+    fn mark_phase(&mut self, name: &'static str) {
+        if !self.phase_trace {
+            return;
+        }
+        match self.phase_marks.last_mut() {
+            Some((p, _, last)) if *p == self.phase => *last = name,
+            _ => self.phase_marks.push((self.phase, self.dispatches, name)),
+        }
     }
 
     pub fn barrier(&mut self, _g: &Gpu) {
@@ -734,6 +760,8 @@ impl Rec {
             self.barrier(g);
         }
         self.stamp(g, p.name);
+        self.mark_phase(p.name);
+        self.last = Some(p.name);
         self.dispatches += 1;
         self.maybe_step(g, p.name);
     }
@@ -775,6 +803,8 @@ impl Rec {
         }
         self.barrier(g);
         self.stamp(g, p.name);
+        self.mark_phase(p.name);
+        self.last = Some(p.name);
         self.dispatches += 1;
     }
 
@@ -789,6 +819,8 @@ impl Rec {
         unsafe { g.device.cmd_copy_buffer(self.cb, src.buf, dst.buf, &region) };
         self.barrier(g);
         self.stamp(g, "copy");
+        self.mark_phase("copy");
+        self.last = Some("copy");
         self.dispatches += 1;
         self.maybe_step(g, "copy");
     }
@@ -867,6 +899,26 @@ pub fn wait(g: &Gpu, fence: vk::Fence, spin_us: u64) -> Result<()> {
         if t0.elapsed().as_micros() as u64 > spin_us {
             unsafe { g.device.wait_for_fences(&[fence], true, 120_000_000_000) }.map_err(|e| anyhow!("{}: fence wait: {e}", g.name))?;
             return Ok(());
+        }
+        std::hint::spin_loop();
+    }
+}
+
+/// Bounded fence wait for hang-probe: returns false on timeout instead of waiting 120 s.
+pub fn wait_timed(g: &Gpu, fence: vk::Fence, spin_us: u64, timeout_ns: u64) -> Result<bool> {
+    let t0 = std::time::Instant::now();
+    loop {
+        match unsafe { g.device.get_fence_status(fence) } {
+            Ok(true) => return Ok(true),
+            Ok(false) => {}
+            Err(e) => bail!("{}: fence status: {e} (device lost?)", g.name),
+        }
+        if t0.elapsed().as_micros() as u64 > spin_us {
+            return match unsafe { g.device.wait_for_fences(&[fence], true, timeout_ns) } {
+                Ok(()) => Ok(true),
+                Err(vk::Result::TIMEOUT) => Ok(false),
+                Err(e) => bail!("{}: fence wait: {e}", g.name),
+            };
         }
         std::hint::spin_loop();
     }

@@ -2,6 +2,7 @@
 //! `[positions][248320]` in the same layout as `refs/ref/*.f32`, with one command buffer per token.
 
 use crate::gpu::{self, Gpu, Instance, Rec};
+use crate::progress::Progress;
 use crate::matvec::MatVec;
 use crate::model::Model;
 use crate::pools::Pools;
@@ -14,7 +15,7 @@ use std::time::Instant;
 
 const LOGITS: usize = 248320;
 
-pub fn run(device: &str, model: &Path, tokens: &Path, out: &Path, keep_last: Option<usize>) -> Result<()> {
+pub fn run(device: &str, model: &Path, tokens: &Path, out: &Path, keep_last: Option<usize>, progress: Option<&Path>) -> Result<()> {
     let bytes = std::fs::read(tokens)?;
     ensure!(!bytes.is_empty() && bytes.len() % 4 == 0, "tokens file must contain u32 LE values");
     let ts: Vec<u32> = bytes
@@ -32,21 +33,30 @@ pub fn run(device: &str, model: &Path, tokens: &Path, out: &Path, keep_last: Opt
     let m = Model::new(&g, &w, &pools, &mv)?;
     m.reset()?;
     eprintln!("setup: {:.1}s", t0.elapsed().as_secs_f64());
+    let mut progress = Progress::open(progress)?;
 
     let n_out = keep_last.unwrap_or(ts.len()).min(ts.len());
     let mut ring = vec![0f32; n_out * LOGITS];
     let mut ms = Vec::with_capacity(ts.len());
     for (pos, &tok) in ts.iter().enumerate() {
-        let t = Instant::now();
+        let token_t = Instant::now();
         let mut rec = Rec::new(&g, false)?;
         rec.begin(&g, false)?;
         let logits = m.forward_token(&mut rec, tok as usize, pos)?;
         rec.end(&g)?;
-        let fence = g.fence()?;
-        gpu::submit(&g, g.cq, rec.cb, fence)?;
-        gpu::wait(&g, fence, 0)?;
-        unsafe { g.device.destroy_fence(fence, None) };
-        ms.push(t.elapsed().as_secs_f64() * 1e3);
+        progress.begin(pos, tok as usize, t0.elapsed().as_secs_f64(), rec.dispatches, rec.last)?;
+        let elapsed_ms = if rec.submitted_in_place {
+            token_t.elapsed().as_secs_f64() * 1e3
+        } else {
+            let gpu_t = Instant::now();
+            let fence = g.fence()?;
+            gpu::submit(&g, g.cq, rec.cb, fence)?;
+            gpu::wait(&g, fence, 0)?;
+            unsafe { g.device.destroy_fence(fence, None) };
+            gpu_t.elapsed().as_secs_f64() * 1e3
+        };
+        progress.done(pos, tok as usize, t0.elapsed().as_secs_f64(), elapsed_ms, rec.dispatches, rec.last)?;
+        ms.push(elapsed_ms);
 
         // SAFETY: `logits` is a host-mapped f32 array of LOGITS elements, written by the submitted CB.
         let row = logits.read::<f32>(0, LOGITS);

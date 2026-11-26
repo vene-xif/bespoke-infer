@@ -23,6 +23,10 @@ pub(crate) struct Head<'a> {
 }
 
 impl<'a> Head<'a> {
+    pub(crate) fn logits(&self) -> Slice {
+        self.logits
+    }
+
     pub(crate) fn new(g: &'a Gpu, mv: &'a MatVec<'a>) -> Result<Head<'a>> {
         let mut arena = Arena::new(Place::Device, 0);
         let norm = arena.alloc(g, DIM * 4)?;

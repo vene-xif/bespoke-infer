@@ -1,0 +1,44 @@
+```python
+def fibonacci(n):
+    """Return the n-th Fibonacci number iteratively.
+
+    The Fibonacci sequence is defined as:
+        F(0) = 0
+        F(1) = 1
+        F(n) = F(n-1) + F(n-2) for n > 1
+
+    Args:
+        n (int): A non-negative integer indicating the position in the
+            Fibonacci sequence.
+
+    Returns:
+        int: The n-th Fibonacci number.
+
+    Raises:
+        ValueError: If n is negative.
+
+    Examples:
+        >>> fibonacci(0)
+        0
+        >>> fibonacci(1)
+        1
+        >>> fibonacci(10)
+        55
+    """
+    if n < 0:
+        raise ValueError("n must be a non-negative integer")
+
+    assert isinstance(n, int), "n must be an integer"
+    assert n >= 0, "n must be non-negative"
+
+    if n == 0:
+        return 0
+    if n == 1:
+        return 1
+
+    prev, current = 0, 1
+    for _ in range(2, n + 1):
+        prev, current = current, prev + current
+
+    return current
+```

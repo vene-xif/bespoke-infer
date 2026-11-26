@@ -230,6 +230,79 @@ impl Pools {
         host.free_all(g);
         Ok(())
     }
+    /// Debug map: device address ranges for every pool slice, to identify a faulting GPU address.
+    pub fn print_map(&self) {
+        for (name, s) in [
+            ("KV_K", self.kv[0]),
+            ("KV_V", self.kv[1]),
+            ("GDN_state", self.gdn_state),
+            ("GDN_conv", self.gdn_conv),
+            ("scratch_hidden0", self.scratch.hidden[0]),
+            ("scratch_hidden1", self.scratch.hidden[1]),
+            ("scratch_hidden2", self.scratch.hidden[2]),
+            ("scratch_ffn0", self.scratch.ffn[0]),
+            ("scratch_ffn1", self.scratch.ffn[1]),
+            ("scratch_proj", self.scratch.proj),
+            ("scratch_logits", self.scratch.logits),
+        ] {
+            eprintln!("MAP {name:<17} addr=0x{:016x} bytes={} end=0x{:016x}", s.addr, s.bytes, s.addr + s.bytes as u64);
+        }
+    }
+
+    /// Fill KV with valid random q8_0 blocks (f16 scale 0.0625, random i8) and GDN state/conv with small f32 noise.
+    /// Host-staged and copied in 1 MiB chunks; no prefix computation, so a probe can start at any position.
+    pub fn random_fill(&self, g: &Gpu) -> Result<()> {
+        const CHUNK: usize = 1 << 20;
+        let mut host = Arena::new(Place::Host, 0);
+        host.new_chunk(g, CHUNK)?;
+        let src = host.alloc(g, CHUNK)?;
+        for (salt, buf) in self.kv.iter().enumerate() {
+            for off in (0..buf.bytes).step_by(CHUNK) {
+                let n = CHUNK.min(buf.bytes - off);
+                // One noise call per 4 bytes; position inside the 34-byte q8_0 block still decides scale vs quant.
+                for q in 0..n / 4 {
+                    let r = noise((off + q * 4) as u64 ^ (salt as u64 * 0x9e3779b97f4a7c15)).to_le_bytes();
+                    for j in 0..4 {
+                        let abs = (off + q * 4 + j) as u64;
+                        let b = abs % 34;
+                        let byte = if b == 0 { 0x00 } else if b == 1 { 0x2c } else { r[j] };
+                        // SAFETY: `src` is an exclusively owned mapped host slice of CHUNK bytes.
+                        unsafe { *src.ptr.add(off - (off / CHUNK) * CHUNK + q * 4 + j) = byte };
+                    }
+                }
+                copy(g, &[Region {
+                    src: src.buf,
+                    src_off: src.off as u64,
+                    dst: buf.buf,
+                    dst_off: (buf.off + off) as u64,
+                    bytes: n as u64,
+                }])?;
+            }
+        }
+        for (label, slice) in [("state", self.gdn_state), ("conv", self.gdn_conv)] {
+            for off in (0..slice.bytes).step_by(CHUNK) {
+                let n = CHUNK.min(slice.bytes - off);
+                let mut f = Vec::with_capacity(n / 4);
+                for i in 0..n / 4 {
+                    let u = noise((off + i * 4) as u64 ^ 0x51ed270b);
+                    let x = (u as f32 / u32::MAX as f32 - 0.5) * 0.2;
+                    f.push(x);
+                }
+                src.write(0, &f);
+                copy(g, &[Region {
+                    src: src.buf,
+                    src_off: src.off as u64,
+                    dst: slice.buf,
+                    dst_off: (slice.off + off) as u64,
+                    bytes: (f.len() * 4) as u64,
+                }])?;
+            }
+            eprintln!("random-fill {label}: {} bytes", slice.bytes);
+        }
+        host.free_all(g);
+        Ok(())
+    }
+
 }
 
 /// Execution index → physical GGUF block → kind, derived from tensor names (budget.md's 14/42 split).
@@ -252,6 +325,22 @@ fn exec_maps(w: &Weights) -> Result<(Vec<u32>, Vec<u32>)> {
     Ok((attn, gdn))
 }
 
+fn noise(mut x: u64) -> u32 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58476d1ce4e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d049bb133111eb);
+    (x ^ (x >> 31)) as u32
+}
+
+pub(crate) struct Region {
+    pub(crate) src: vk::Buffer,
+    pub(crate) src_off: u64,
+    pub(crate) dst: vk::Buffer,
+    pub(crate) dst_off: u64,
+    pub(crate) bytes: u64,
+}
+
 fn roundtrip(g: &Gpu, src: &Slice, dst: &Slice, target: Slice, off: usize, pattern: &[u8], label: &str) -> Result<()> {
     src.write(0, pattern);
     let bytes = pattern.len() as u64;
@@ -262,16 +351,8 @@ fn roundtrip(g: &Gpu, src: &Slice, dst: &Slice, target: Slice, off: usize, patte
     Ok(())
 }
 
-struct Region {
-    src: vk::Buffer,
-    src_off: u64,
-    dst: vk::Buffer,
-    dst_off: u64,
-    bytes: u64,
-}
-
 /// One transfer submission of buffer→buffer copies, waited on before the host staging bytes are reused.
-fn copy(g: &Gpu, regions: &[Region]) -> Result<()> {
+pub(crate) fn copy(g: &Gpu, regions: &[Region]) -> Result<()> {
     let d = &g.device;
     let cb = unsafe {
         d.allocate_command_buffers(

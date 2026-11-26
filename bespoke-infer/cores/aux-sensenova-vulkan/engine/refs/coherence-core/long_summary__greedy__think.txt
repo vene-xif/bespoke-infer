@@ -1,0 +1,28 @@
+The user wants a summary of the Kestrel Relay document in 6 bullet points. Let me read through the document carefully and extract the key points.
+
+The document covers:
+1. Purpose: store-and-forward telemetry relay for coastal stations
+2. Envelope format: CBOR, signed, with sequence numbers
+3. Shard/lease model: 64 shards, leases with 30s duration, 15s renewal
+4. Ingest: UDP port 7410, TCP 7411, with backpressure
+5. Storage: write-ahead log + segments (256MiB or 15min), with index sidecars
+6. Replication: async, to one peer in different failure domain
+7. Deduplication: fingerprint window of 4096 per station
+8. Failure handling: quarantine window 45s, stale mode, provisional acknowledgements
+9. Retention: 30 days, cold copy after 7 days
+10. Known weaknesses: fixed retry interval, in-memory fingerprint window, no dry-run for manifest changes
+
+Let me craft 6 concise bullet points that capture the essence.
+</think>
+
+- **Purpose and architecture:** Kestrel Relay is a store-and-forward telemetry service for unattended coastal stations (water level, temperature, salinity, battery), designed for unreliable links where stations may lose connectivity for days. Seven relay machines (four mainland, three island) run a single process each with two mirrored NVMe devices, using UDP (port 7410) for station ingest and TCP (port 7411) for backup/replay paths.
+
+- **Envelope format and trust:** Envelopes are CBOR payloads with a binary header (version, station ID, sequence number, length), signed by each station's Ed25519 key. The relay verifies signatures before acknowledging, rejects payloads over 8 KiB, and stores unknown-version envelopes in a non-compacted quarantine file. Stations receive a 12-byte UDP acknowledgement (stored, duplicate, rejected, or provisional).
+
+- **Shard and lease model:** 64 contiguous station-ID ranges (shards) are assigned via signed manifests with monotonic generations. Relays must acquire a 30-second lease (renewed every 15 seconds) from a Raft-backed lease service before writing. The separation between assignment and lease allows relays to restart without reshuffling shards and lets operators move shards by publishing new manifests. A 45-second quarantine window after handoffs prevents split streams from stale-owner acknowledgements.
+
+- **Storage and durability:** Accepted envelopes are appended to a write-ahead log (fingerprint + header, 48 bytes per entry) before being written to immutable segment files (256 MiB or 15 minutes). Segments are indexed by station ID via a sidecar file (~3% of segment size), enabling selective replay without full scans. The log is synced before acknowledgement; segment data is synced at seal or every two seconds, accepting a narrow crash window where an acknowledged payload may be lost and recovered as a duplicate.
+
+- **Replication, deduplication, and replay:** Each sealed segment is asynchronously replicated to one peer in a different failure domain using compressed deltas. Deduplication uses a per-station in-memory fingerprint window of 4,096 entries, with a slower index-based fallback for older duplicates. Consumers replay via a cursor API (segment number + offset), receiving batches of up to 512 envelopes. Raw data is retained 30 days on relays, with cold copies to object storage after 7 days.
+
+- **Failure handling and known weaknesses:** The system fails closed on lease expiry, continues serving reads during partitions via a stale-read mode (using the last signed manifest for up to 30 seconds), and marks provisional envelopes when quorum is lost. Key weaknesses include fixed 2-second station retries with no jitter, an in-memory fingerprint window that bypasses the fast path after relay restart, and no dry-run tooling for manifest lease revocations. The March 2026 partition incident led to raising the quarantine window from 30 to 45 seconds and embedding shard generation in provisional acknowledgements.

@@ -1,0 +1,7 @@
+<|im_start|>user
+What causes the seasons on Earth? Answer in 4-6 sentences.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+

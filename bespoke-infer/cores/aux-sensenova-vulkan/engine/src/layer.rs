@@ -148,6 +148,13 @@ impl<'a> Decoder<'a> {
         if index == 0 { self.stream_a } else { self.stream_b }
     }
 
+    /// Hang-probe debug map: scratch arenas of the attention and GDN halves.
+    pub(crate) fn print_map(&self) {
+        for (name, s) in self.attn.buf().map().into_iter().chain(self.gdn.buf().map()) {
+            eprintln!("MAP {name:<17} addr=0x{:016x} bytes={} end=0x{:016x}", s.addr, s.bytes, s.addr + s.bytes as u64);
+        }
+    }
+
     /// One mHC loop layer: route → bare sublayer → merge → route → bare sublayer → merge. `reset_input` is
     /// `Some(x)` for kind 1 (both streams start at the incoming hidden state), `None` for kind 4 (carry).
     pub(crate) fn decode_mhc_layer(&self, rec: &mut Rec, layer: usize, pos: usize, reset_input: Option<u64>) -> Result<u64> {

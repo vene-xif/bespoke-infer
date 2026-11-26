@@ -1,0 +1,7 @@
+<|im_start|>user
+Odpowiedz po polsku: jakie są trzy zalety jazdy rowerem do pracy?<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+

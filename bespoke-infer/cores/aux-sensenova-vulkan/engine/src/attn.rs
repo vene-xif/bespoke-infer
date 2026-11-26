@@ -94,6 +94,20 @@ pub(crate) struct Buf {
 }
 
 impl Buf {
+    pub(crate) fn map(&self) -> Vec<(&'static str, Slice)> {
+        vec![
+            ("attn.hidden", self.hidden), ("attn.norm", self.norm), ("attn.qkv", self.qkv),
+            ("attn.q", self.q), ("attn.gate", self.gate), ("attn.k", self.k), ("attn.v", self.v),
+            ("attn.qnorm", self.qnorm), ("attn.qnorm_raw", self.qnorm_raw),
+            ("attn.knorm", self.knorm), ("attn.knorm_raw", self.knorm_raw),
+            ("attn.qrope", self.qrope), ("attn.krope", self.krope),
+            ("attn.qrot", self.qrot), ("attn.krot", self.krot), ("attn.vrot", self.vrot),
+            ("attn.attn_rot", self.attn_rot), ("attn.attn", self.attn),
+            ("attn.gate_sig", self.gate_sig), ("attn.gated", self.gated),
+            ("attn.lin_out", self.lin_out), ("attn.residual", self.residual),
+        ]
+    }
+
     fn alloc(g: &Gpu, arena: &mut Arena) -> Result<Buf> {
         let t = SCRATCH_ROWS;
         let mut b = |n: usize| arena.alloc(g, n * 4);

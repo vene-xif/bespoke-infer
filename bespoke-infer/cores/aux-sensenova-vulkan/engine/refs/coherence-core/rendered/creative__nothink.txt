@@ -1,0 +1,7 @@
+<|im_start|>user
+Write a 6-line poem about a lighthouse keeper, every line starting with the letter L.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+

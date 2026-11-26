@@ -17,6 +17,8 @@ pub mod mhc;
 pub mod head;
 pub mod model;
 pub mod forward;
+pub mod progress;
+pub mod hang_probe;
 pub mod spirv {
     include!(concat!(env!("OUT_DIR"), "/spirv.rs"));
 }

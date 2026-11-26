@@ -1,0 +1,56 @@
+The user wants a Python function that:
+1. Returns the n-th Fibonacci number iteratively
+2. Has a docstring
+3. Has two asserts
+
+Let me write this function. I'll define Fibonacci as F(0) = 0, F(1) = 1, F(2) = 1, etc.
+
+I'll include two assert statements to validate the input (e.g., that n is an integer and that n is non-negative).
+</think>
+
+```python
+def fibonacci(n):
+    """
+    Returns the n-th Fibonacci number iteratively.
+
+    The Fibonacci sequence is defined as:
+        F(0) = 0
+        F(1) = 1
+        F(n) = F(n-1) + F(n-2) for n >= 2
+
+    Args:
+        n (int): A non-negative integer representing the position in the
+                 Fibonacci sequence.
+
+    Returns:
+        int: The n-th Fibonacci number.
+
+    Examples:
+        >>> fibonacci(0)
+        0
+        >>> fibonacci(1)
+        1
+        >>> fibonacci(10)
+        55
+    """
+    assert isinstance(n, int), "n must be an integer"
+    assert n >= 0, "n must be a non-negative integer"
+
+    if n == 0:
+        return 0
+    if n == 1:
+        return 1
+
+    prev, current = 0, 1
+    for _ in range(2, n + 1):
+        prev, current = current, prev + current
+
+    return current
+```
+
+**How it works:**
+
+- **Two asserts:** The first ensures `n` is an integer, and the second ensures `n` is non-negative — both guard against invalid input before computation begins.
+- **Iterative approach:** Instead of using recursion (which would be exponential without memoization), the function uses two variables (`prev` and `current`) that are updated in each loop iteration, running in **O(n)** time and **O(1)** space.
+- **Base cases:** `F(0) = 0` and `F(1) = 1` are handled directly before the loop.
+- **Loop:** For all `n >= 2`, the loop computes each subsequent Fibonacci number by summing the two preceding values.

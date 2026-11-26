@@ -98,6 +98,7 @@ The fork has Vulkan kernels for all its custom ops (mHC route/merge, gated Delta
 Goes before decode work: every depth test (16k/64k) starts with a long prefill, so a fast prefill makes all later testing cheaper.
 
 ## P10 — Decode to 85 % bandwidth
+**Open item from P6 (W6.4, 2026-11-26):** one 1,474-dispatch command buffer per token intermittently wedged the compute ring past ~8.4k tokens with real state (never with random state, no page fault, no thermal cause). Provisional workaround: submit+wait at each of the 56 execution edges (−0.8 %). Root cause unknown. **Reopen when** doing command-buffer replay / submit reduction here: reproduce with the W6.4 `hang-probe` + real 12k `forward`, and find the cause before removing the edges.
 **Feature:** decode ms/token at the P2 target. Iterative, one optimization per worker task, each a ledger toggle with KL re-check: per-tensor kernel tuning (inkling `tune.rs`), dispatch/barrier fusion (gfx803 ~13 µs/dispatch), fused GDN/norm kernels, command-buffer replay.
 **Gate:** ≥ 85 % of P2 decode roofline at depth 0 and report at 16k/64k; KL gate unchanged. **+ 8-prompt coherence check on our core, every answer read and judged coherent (W1.5).**
 
