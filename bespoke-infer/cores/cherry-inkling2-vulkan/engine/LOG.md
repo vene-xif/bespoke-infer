@@ -867,3 +867,66 @@
   poisoned-tail one silently corrupted EVERY partially-accepted turn's reuse since L-006). Known edges:
   a mid-generation detach saves no drafter snapshot (a plain-decoded gap makes the state non-reusable -
   plain fallback); snapshots only at reuse depths the checkpoints/end-of-turn markers actually cover.
+
+## L-015 · M13: vision encode latency - GEMM occupancy (full-row residency), single-chunk attention, pipelined weight stream, bit-exact fast preproc, zero-cost embedding cache key
+- **Change:** profiled a full image encode (new `CHERRY_VISION_TIME=1|2|3` breakdown in `vision.rs encode`:
+  phase totals; =2 fences the per-block A(ln1+KV+rope) / B(Q+attn+O+res) / C(MLP) stages so GPU-side stage
+  costs become measurable; =3 adds a fenced raw host->device block-copy bench; serve-side `[vtime]` lines in
+  `serve.rs image_embedding`: hash / decode / encode / cache). Three real bottlenecks, all fixed, plus two
+  smaller ones:
+  1. **GEMM occupancy (the big one).** The ViT GEMMs run M = output-feature side; with the old RQ=256
+     row-chunking every 1024-feature GEMM (K/V/Q/O/down) dispatched 8 x 2 = 16 workgroups on an 80-CU card.
+     `cur | k | v | x` are now fully resident in gu ([np_max+1][1024] = 16 MiB each), and `q` doubles as the
+     attention output (the text engine's att = q alias) carved from the MoE `act` scratch (idle while vision
+     runs, 36 MiB: q | mid[RQ=1024]) - so stem-exit ln1, K/V/Q/O GEMMs + rope run over ALL rows at once
+     (8 x 32 = 256 WG), and the MLP chunk grew 256 -> 1024 rows. Stage A 258 -> 93 ms, C 540 -> 245 ms
+     (1280x1280). The ln1 re-computation stage B used to do per chunk is gone (x is kept from stage A).
+  2. **Attention key-chunk split.** At the token cap the old CK = 4096 spec split np_max+1 = 4097 rows into
+     a full + a 1-key chunk: double the attention WGs for one extra key, plus the oa/om planes and the
+     vit_merge pass. The attn pipe is now built with CK = np_max + 1 (single chunk at every size, output
+     written in place over the roped Q). Only the 4097-row image's numerics change at all (one online softmax
+     instead of two merged - and its golden cos came out identical to 6 digits: 0.998025).
+  3. **The weight stream never overlapped compute.** The block-copy fences reused ONE `ft` handle, so the
+     host-side wait at the top of each block waited for the copy submitted ONE ROUND TOO LATE (block il+1's,
+     just started) instead of block il's (landed long ago): the profile streamwait measured the full 39 ms
+     stream on every image. The copy fences now ping-pong by slot parity (`ft2[slot]`); in pipeline mode the
+     host-side loop wait left is pure compute-fence pacing (the GPU runs the queue dry - normal for a
+     one-deep pipeline), the +39 ms copy serialization is gone from every size.
+  4. **serve re-hashed the 330 MiB mmproj per image per request** (`mmproj_hash` read the whole file and
+     ran sha256 on EVERY image_embedding call, cache hit or not). The key now uses `Engine::vision_mmproj_hash`
+     - the hex sha256 already computed once in `Mmproj::open`. Same key bytes, same cache files; the per-image
+     key-hash cost is now ~0 (330 MiB read + sha gone from both the cold and the warm serve path).
+  5. **CPU preproc** (47 ms @1080p): the f32 intermediate + channel-outer bilinear that recomputed the x tap
+     tables per channel is replaced by one fused u8 -> bilinear -> normalize pass with hoisted per-axis tap
+     tables. Bit-identical (same tap values, same mul/add chain, same order - the two preproc goldens are
+     still 0/4800 and 0/230400 bit-mismatch); 1080p preproc 46.7 -> 14.4 ms.
+- **Measured (6900 XT, pinned env; headline = pipeline mode `CHERRY_VISION_TIME=1`, encode totals; PNG
+  decode separate; before = HEAD binary, after = this change; the fenced-stage rows are sync-profile mode
+  only - stage fences add ~100 ms/image and the totals for the before binary were taken with the same
+  instrumentation, same mode):**
+  | image | decode b -> a | preproc b -> a | fenced GPU A/B/C b -> a | encode total b -> a |
+  |---|---|---|---|---|
+  | 320x240  (48 tok)   | 1.8 -> 1.3 ms | 0.5 -> 0.2 ms | 37.6/37.8/62.3 -> 44.2/34.2/54.5 | 110.8 -> **100.4 ms** (1.10x) |
+  | 640x640  (256 tok)  | 8.2 -> 7.7 ms | 2.9 -> 1.1 ms | 85.7/108.7/162.9 -> 51.7/63.7/104.3 | 353.2 -> **171.6 ms** (2.06x) |
+  | 1280x1280 (1024 tok)| 27.8 -> 30 ms | 7.9 -> 5.3 ms | 258.0/606.3/540.0 -> 93.2/359.7/245.1 | 1407.9 -> **696.8 ms** (2.02x) |
+  | 1920x1080 (1008 tok)| 36.8 -> 36 ms | 46.7 -> 14.4 ms | 247.3/573.6/517.4 -> 91.9/353.1/225.9 | 1390.8 -> **680.5 ms** (2.04x) |
+  Raw weight stream: 23 x 13.4 MiB in 37 ms (8.3 GiB/s) - never the bottleneck, but the old single reused
+  copy fence paid it fully serialized (per-iteration streamwait measured the whole stream). The dominant
+  cost is now single-chunk fp32 attention (~300 ms of stage B @1280x1280); a bigger query tile / packed-QK
+  rewrite is the obvious next lever, deliberately NOT done here. The small image barely moves: at 193 token
+  rows occupancy was never the limit (the wins are the 256+-token sizes).
+- **Gates (final binary, CHERRY_KV=balanced CHERRY_KV_TAIL=0 CHERRY_RESERVE_MIB=768, all exit 0):**
+  `selftest --filter vision` 6/6 - golden cos 0.999843 / 0.999239 / 0.998578 / 0.998025 (identical to L-010's
+  values, floors 0.9998/0.9990/0.9984/0.9975), preproc 0 bit-mismatch both cases; G1 selftest full exit 0;
+  multi-check (short/long/deep32768, len 64 chunk 16) bit-identical max |dlogit| 0.000e0; decode-check x 2
+  fresh processes identical; state-check bit-identical; park-check 12/12; spec-check widths 0,3 on long AND
+  deep bit-identical (0 mismatches, max |dlogit| 0.00e0); spec-mt long AND deep all six turns PASS.
+  Boot lines unchanged: 1088 KV pages with drafter, vision scratch still carved entirely from gu / act / part /
+  logits-readback (no new allocation; 0 MiB persistent VRAM between images).
+- **Live (:8088, bespoke-shell, JPEG shots 72/316 KiB, max_tokens=1, run1 = vision-cache MISS / run2 = HIT;
+  server [vtime] lines: hash 0.0-0.2 ms, cache HIT read 0.3-2.4 ms, 1080p encode 681-694 ms):**
+  640x640: MISS 1.52 -> **0.60 s**, HIT 0.72 -> **0.42 s**; 1920x1080: MISS 2.96 -> **1.73 s**, HIT 1.38 ->
+  **1.04 s** (the warm path is now pure re-prefill of the image rows: prefix reuse clamps at the image span,
+  so a repeated image still re-prefills its 1008 rows at ~950 t/s - prefill, not vision, is the hit-path floor).
+- **Verdict:** **ADOPTED** - up to 2x on big images, the per-request 330 MiB mmproj hash is gone, and the
+  whole vision path stays bit-for-bit at the L-010 parity ceiling (all four golden cos values unchanged).
