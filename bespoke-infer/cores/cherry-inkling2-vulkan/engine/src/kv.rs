@@ -12,6 +12,7 @@
 //!   submission and re-attaches pinned shared pages with zero PCIe traffic.
 
 use crate::engine::{Engine, MAXPAGES, PAGE};
+use crate::engine::DraftSnap;
 use crate::gpu::Slice;
 use anyhow::{bail, ensure, Result};
 use std::cell::RefCell;
@@ -104,6 +105,9 @@ impl HostSlots {
 pub struct Ckpt {
     pub pos: usize,
     pub slot: usize,
+    /// L-014: the drafter's KV snapshot at this position, if the sequence was speculated at checkpoint time.
+    /// A fork / takeover that resumes exactly here can re-attach speculation without re-prefilling.
+    pub dsnap: Option<DraftSnap>,
 }
 
 /// One parked page of a sequence, in page order.
@@ -137,6 +141,10 @@ pub struct Seq {
     pub dstate: Option<usize>,
     pub parked: Option<Parked>,
     pub ckpts: Vec<Ckpt>,
+    /// L-014: drafter KV snapshot at this sequence's end of turn (`(pos, snap)`): saved when a spec'ed job
+    /// finishes with the drafter exactly caught up, moved out of an end-of-length checkpoint by `detach_slot`,
+    /// or inherited by a fork from its checkpoint. A continuation whose reused prefix == pos resumes there.
+    pub dsnap_end: Option<(usize, DraftSnap)>,
     pub last_used: Instant,
     pub busy: bool,
 }
@@ -160,6 +168,10 @@ pub struct Kv {
     pub hpages: HostSlots,
     /// checkpoints kept per sequence
     pub ckpts_per_seq: usize,
+    /// L-014: host bytes currently held by drafter snapshots (all sequences), and the global cap beyond which
+    /// the LRU idle sequence's snapshots are dropped (one conversation's snapshots are ~5-20 MiB).
+    pub dsnap_bytes: usize,
+    pub dsnap_cap: usize,
 }
 
 impl Kv {
@@ -181,6 +193,8 @@ impl Kv {
             states,
             hpages,
             ckpts_per_seq: 3,
+            dsnap_bytes: 0,
+            dsnap_cap: std::env::var("CHERRY_DSNAP_TOTAL_MIB").ok().and_then(|v| v.parse().ok()).unwrap_or(1024) << 20,
         })
     }
 
@@ -214,7 +228,7 @@ impl Kv {
     }
 
     pub fn new_seq(&mut self) -> usize {
-        let s = Seq { tokens: vec![], spans: vec![], pages: vec![], res: None, dstate: None, parked: None, ckpts: vec![], last_used: Instant::now(), busy: false };
+        let s = Seq { tokens: vec![], spans: vec![], pages: vec![], res: None, dstate: None, parked: None, ckpts: vec![], dsnap_end: None, last_used: Instant::now(), busy: false };
         if let Some(i) = self.seqs.iter().position(|x| x.is_none()) {
             self.seqs[i] = Some(s);
             i
@@ -242,6 +256,12 @@ impl Kv {
             }
             for c in s.ckpts {
                 self.states.give(c.slot);
+                if let Some(d) = c.dsnap {
+                    self.dsnap_bytes -= d.bytes.len();
+                }
+            }
+            if let Some((_, d)) = s.dsnap_end {
+                self.dsnap_bytes -= d.bytes.len();
             }
             if let Some(d) = s.dstate {
                 self.states.give(d);
@@ -274,6 +294,7 @@ impl Kv {
     /// Release the pages beyond position `len` and truncate the token list. A shared page that will receive new
     /// positions (the partial last page) is replaced by a private copy.
     pub fn truncate(&mut self, e: &Engine, i: usize, len: usize) -> Result<()> {
+        let mut freed_dsnap = 0usize;
         let s = self.seqs[i].as_mut().unwrap();
         s.tokens.truncate(len);
         s.spans.retain(|&(st, n, _)| st as usize + n as usize <= len);
@@ -289,7 +310,19 @@ impl Kv {
         }
         let keep = len.div_ceil(PAGE);
         let extra: Vec<u32> = s.pages.drain(keep.min(s.pages.len())..).collect();
-        s.ckpts.retain(|c| c.pos <= len);
+        // L-014: checkpoints past the new length (and their drafter snapshots) die with the positions
+        s.ckpts.retain(|c| {
+            if c.pos > len {
+                freed_dsnap += c.dsnap.as_ref().map_or(0, |d| d.bytes.len());
+                false
+            } else {
+                true
+            }
+        });
+        if s.dsnap_end.as_ref().is_some_and(|(p, _)| *p > len) {
+            freed_dsnap += s.dsnap_end.take().unwrap().1.bytes.len();
+        }
+        self.dsnap_bytes -= freed_dsnap;
         for p in extra.into_iter().rev() {
             self.release(p);
         }
@@ -338,11 +371,24 @@ impl Kv {
         let tokens = self.seq(src).tokens[..pos].to_vec();
         let d = self.new_seq();
         let spans: Vec<(u32, u32, u64)> = self.seq(src).spans.iter().filter(|&&(st, n, _)| st as usize + n as usize <= pos).cloned().collect();
+        // L-014: the fork inherits the drafter snapshot of its branch point (checkpoint-carried, or the
+        // source's end-of-turn one when branching at its exact length), so speculation can resume on it.
+        let dsnap = self.seq(src).ckpts.iter().find(|c| c.pos == pos).and_then(|c| c.dsnap.clone()).or_else(|| {
+            self.seq(src).dsnap_end.clone().filter(|(p, _)| *p == pos).map(|(_, d)| d)
+        });
+        let dsnap = match dsnap {
+            Some(sn) if self.reserve_dsnap(sn.bytes.len()) => Some((pos, sn)),
+            _ => None,
+        };
+        if let Some((_, sn)) = &dsnap {
+            self.dsnap_bytes += sn.bytes.len();
+        }
         {
             let s = self.seq_mut(d);
             s.tokens = tokens;
             s.spans = spans;
             s.pages = pages;
+            s.dsnap_end = dsnap;
         }
         self.attach(e, d, r)?;
         let h = self.states.slice(slot, 1);
@@ -405,18 +451,88 @@ impl Kv {
         };
         let h = self.states.slice(slot, 1);
         e.copy_state(r, &h, true)?;
-        let cap = self.ckpts_per_seq;
-        let s = self.seq_mut(i);
-        s.ckpts.push(Ckpt { pos, slot });
-        s.ckpts.sort_by_key(|c| c.pos);
-        let mut freed = vec![];
-        while s.ckpts.len() > cap {
-            freed.push(s.ckpts.remove(0).slot);
+        // L-014: when this sequence is the speculated one and the drafter is caught up exactly here (the
+        // checkpoint lands on a committed turn boundary), ride the drafter KV snapshot along with the state:
+        // a later fork / takeover resuming at this position can re-attach speculation with one restore DMA.
+        let dsnap = if e.spec.map_or(false, |sp| sp.res == r && sp.dlen == pos) { e.drafter_snap(pos)? } else { None };
+        let dsnap = match dsnap {
+            Some(sn) if self.reserve_dsnap(sn.bytes.len()) => Some(sn),
+            Some(_) => None,
+            None => None,
+        };
+        if let Some(sn) = &dsnap {
+            self.dsnap_bytes += sn.bytes.len();
         }
+        let cap = self.ckpts_per_seq;
+        {
+            let s = self.seq_mut(i);
+            s.ckpts.push(Ckpt { pos, slot, dsnap });
+            s.ckpts.sort_by_key(|c| c.pos);
+        }
+        let mut freed = vec![];
+        let mut drop_dsnap = 0usize;
+        while self.seq(i).ckpts.len() > cap {
+            let c = self.seq_mut(i).ckpts.remove(0);
+            freed.push(c.slot);
+            drop_dsnap += c.dsnap.map_or(0, |d| d.bytes.len());
+        }
+        self.dsnap_bytes -= drop_dsnap;
         for f in freed {
             self.states.give(f);
         }
         Ok(true)
+    }
+
+    /// L-014: room for a new drafter snapshot of `need` bytes under the global cap, dropping the snapshots of
+    /// the least recently used idle sequences first (never the sequence asking). False if the cap cannot free.
+    fn reserve_dsnap(&mut self, need: usize) -> bool {
+        while self.dsnap_bytes + need > self.dsnap_cap {
+            let victim = self
+                .seqs
+                .iter()
+                .enumerate()
+                .filter_map(|(i, s)| s.as_ref().map(|s| (i, s)))
+                .filter(|(_, s)| !s.busy && (s.dsnap_end.is_some() || s.ckpts.iter().any(|c| c.dsnap.is_some())))
+                .min_by_key(|(_, s)| s.last_used)
+                .map(|(i, _)| i);
+            let Some(v) = victim else { return false };
+            let mut freed = 0usize;
+            {
+                let s = self.seq_mut(v);
+                if let Some((_, d)) = s.dsnap_end.take() {
+                    freed += d.bytes.len();
+                } else if let Some(c) = s.ckpts.iter_mut().find(|c| c.dsnap.is_some()) {
+                    freed += c.dsnap.take().unwrap().bytes.len();
+                }
+            }
+            self.dsnap_bytes -= freed;
+        }
+        true
+    }
+
+    /// L-014: the drafter KV snapshot for sequence `i` at exactly position `pos` (the end-of-turn one or a
+    /// checkpoint-carried one), if kept.
+    pub fn dsnap_at(&self, i: usize, pos: usize) -> Option<DraftSnap> {
+        let s = self.seq(i);
+        if let Some((p, d)) = &s.dsnap_end {
+            if *p == pos {
+                return Some(d.clone());
+            }
+        }
+        s.ckpts.iter().find(|c| c.pos == pos).and_then(|c| c.dsnap.clone())
+    }
+
+    /// L-014: store the end-of-turn drafter snapshot of sequence `i` (replacing any older one), budgeted by
+    /// the global cap.
+    pub fn set_dsnap_end(&mut self, i: usize, sn: DraftSnap) {
+        let new = sn.bytes.len();
+        if !self.reserve_dsnap(new) {
+            return;
+        }
+        if let Some((_, old)) = self.seq_mut(i).dsnap_end.replace((sn.pos, sn)) {
+            self.dsnap_bytes -= old.bytes.len();
+        }
+        self.dsnap_bytes += new;
     }
 
     /// Roll resident sequence `i` back to the latest checkpoint at or before `pos`; returns the new length (0 when
@@ -478,7 +594,14 @@ impl Kv {
         };
         let pos = self.seq(i).tokens.len();
         let ck = self.seq(i).ckpts.iter().find(|c| c.pos == pos).map(|c| c.slot);
-        let slot = match ck.or_else(|| self.states.take()) {
+        let slot = match ck.or_else(|| {
+            // L-014: checkpoints can starve the state pool under churn - free a slot by dropping one
+            // sequence's oldest intermediate checkpoint (each keeps its latest) before giving up
+            if self.states.free() == 0 {
+                self.prune_ckpt_for_state();
+            }
+            self.states.take()
+        }) {
             Some(s) => s,
             None => {
                 // reuse this sequence's oldest checkpoint
@@ -488,7 +611,11 @@ impl Kv {
                         return Ok(false);
                     }
                 }
-                self.seq_mut(i).ckpts.remove(0).slot
+                let c = self.seq_mut(i).ckpts.remove(0);
+                if let Some(d) = c.dsnap {
+                    self.dsnap_bytes -= d.bytes.len();
+                }
+                c.slot
             }
         };
         if ck != Some(slot) {
@@ -498,13 +625,46 @@ impl Kv {
             // `slot` was a checkpoint at the current length: it now **is** `dstate` (removed from the list, so
             // the list can never hand a slot out twice once `attach` returns it to the pool). The detach is
             // still zero-copy, and `fork` at this length reads the state straight through `dstate`.
-            let s = self.seq_mut(i);
-            s.ckpts.retain(|c| c.slot != slot);
+            // L-014: a drafter snapshot riding that checkpoint moves to `dsnap_end` (the end-of-turn resume
+            // point) - the detached sequence stays resumable for speculation.
+            let moved = self.seq_mut(i).ckpts.iter().position(|c| c.slot == slot && c.pos == pos).and_then(|ix| self.seq_mut(i).ckpts.remove(ix).dsnap);
+            self.seq_mut(i).ckpts.retain(|c| c.slot != slot);
+            if let Some(d) = moved {
+                if let Some((_, old)) = self.seq_mut(i).dsnap_end.replace((pos, d)) {
+                    self.dsnap_bytes -= old.bytes.len();
+                }
+            }
         }
         self.seq_mut(i).dstate = Some(slot);
         self.seq_mut(i).res = None;
         self.res_owner[r] = None;
         Ok(true)
+    }
+
+    /// L-014 (the `L-011` starvation edge from the storm audit): free one host **state** slot by dropping the
+    /// oldest intermediate checkpoint - each sequence keeps its latest - of the least recently used idle
+    /// sequence that holds more than one. This keeps detach / park (which need exactly one slot) from
+    /// falling through to dropping whole conversations when checkpoints fill the pool.
+    pub fn prune_ckpt_for_state(&mut self) -> bool {
+        let v = self
+            .seqs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| s.as_ref().map(|s| (i, s)))
+            .filter(|(_, s)| !s.busy && s.ckpts.len() >= 2)
+            .min_by_key(|(_, s)| s.last_used)
+            .map(|(i, _)| i);
+        match v {
+            Some(i) => {
+                let c = self.seq_mut(i).ckpts.remove(0);
+                self.states.give(c.slot);
+                if let Some(d) = c.dsnap {
+                    self.dsnap_bytes -= d.bytes.len();
+                }
+                true
+            }
+            None => false,
+        }
     }
 
     /// Pool pages of sequence `i` a full park would have to copy to host RAM: private (`refs == 1`, so the park
@@ -587,7 +747,12 @@ impl Kv {
                 return Ok(true);
             }
         };
-        if self.hpages.free() < self.page_host_need(i) || self.states.free() == 0 {
+        if self.hpages.free() < self.page_host_need(i) {
+            return Ok(false);
+        }
+        // L-014: no state slot: free one by dropping an idle sequence's oldest intermediate checkpoint
+        // (each keeps its latest) before refusing the park
+        if self.states.free() == 0 && !self.prune_ckpt_for_state() {
             return Ok(false);
         }
         let st = self.states.take().unwrap();

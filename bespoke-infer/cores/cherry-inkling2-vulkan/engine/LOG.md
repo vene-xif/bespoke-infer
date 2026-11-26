@@ -807,3 +807,63 @@
   resident-host capacity - once conversations + checkpoints fill it the eviction ladder falls to LRU
   drops (observed in the storm: detach tier starved, drops did their job, 12/12 OK); RAM park needs
   page pressure beyond the deployed traffic shape (covered by park-check).
+
+## L-014 · M12: multi-turn speculation - prefix-cache resume (hot + host-RAM drafter snapshots), two conv-state corruption bugs fixed, checkpoint/state-slot starvation fix
+- **Change:** speculation used to attach only to FRESH sequences: every prefix-reused turn (continuation,
+  takeover-rollback, fork, interleave return) decoded plain. The serve attach gate (`fed == reused`, solo,
+  cands-clean, image-free) now resumes on the reused prefix through three paths: **hot** (zero DMA - the
+  drafter's VRAM state still holds exactly this sequence at the reuse depth, `Engine::drafter_state() ==
+  (seq, reused)`), **end-of-turn snapshot** (`Kv::dsnap_at` - host-RAM copy taken by `finish_done` when the
+  drafter caught up with the sequence, or carried by a checkpoint when it did), and **fresh** (unchanged);
+  no snapshot at the reuse depth => plain decode (graceful fallback). Snapshot core (engine.rs):
+  `DraftSnap{pos, Rc<Vec<u8>>}` over the drafter's committed KV only (per layer: swa rings full, linear
+  planes `[0, pos)`; taps/f_rnn/chain deliberately NOT snapshotted - the first spec=1 prefill row after a
+  resume refreshes them), `drafter_snap`/`drafter_restore` via a grow-only host staging arena, budgets
+  `CHERRY_DSNAP_MAX_MIB=128` per snapshot + `CHERRY_DSNAP_TOTAL_MIB=1024` total (LRU-idle prune);
+  `Ckpt.dsnap` / `Seq.dsnap_end` carry them, `fork` inherits. `spec_attach(res, dlen, w, frow, tag)`
+  records the owning sequence (`dseq`/`ddlen` bookkeeping mirrors every commit path). `finish_done` now
+  detaches at job end (the rewind flush must land while the slot is still owned) and saves the end-of-turn
+  snapshot. Part B: `Kv::prune_ckpt_for_state` - when the host state-slot pool is exhausted, the eviction
+  ladder now drops the oldest intermediate checkpoint of an LRU idle sequence (a checkpoint's state slot
+  otherwise starved `states` forever). New gate `spec-mt` (main.rs + the real `serve::worker`): 6 scripted
+  turns - A1 fresh, A2 hot continuation, B1 second conversation (steals the drafter), A3 end-of-turn
+  snapshot restore, A4 fork-after-takeover-rollback (checkpoint-carried snapshot), B2 interleave-return
+  snapshot restore - run plain then speculated, all streams must be bit-identical, reused > 0 on every
+  follow-up. Two real bugs found by it, both conv state, both pre-existing:
+  (a) **conv_rewind restored the conv state of EVERY resident slot** from `conv_hist`: a slot whose last
+  verify batch was a different (older, half-rejected) turn got restored with THIS batch's keep row - an
+  idle sequence's conv state silently rewound to another sequence's mid-batch state. Fix: the kernel only
+  touches the attached slot (`ctl` word 7 = `spec.res`, `dspark::SPEC_SLOT`);
+  (b) **the poisoned last token**: a partially accepted verify batch leaves the conv state holding the
+  rejected rows until the next spec pass applies the pending rewind - and the only mid-turn plain ticks
+  are the room==1 last-token fallthroughs, which fed that token with the rejected rows still in its conv
+  taps. Its K/V stayed in the pool un-recomputed (nothing re-feeds the last token), so the NEXT turn,
+  reusing the prefix, attended over the poisoned vector and diverged from plain decode at the first
+  near-tie (B2: 10/48, generated position 38 - top-2 dumps showed the winner swapping at a 0.11 logit gap,
+  and the delta grew 0.012 -> 0.2 along the conv recurrence). Invisible to every single-turn gate (only
+  prefix REUSE reads the tail). Fix: `Engine::spec_flush_rewind` - the worker applies the pending rewind
+  before any plain tick. No perf cost: spec-check W=3 unchanged at 14.2 ms/step.
+- **Measured (6900 XT, pinned env):** boot `[serve] 1088 KV pages ...` + `drafter KV: 1 linear layer(s) x
+  131072 positions (272 MiB), rings 4 MiB` unchanged. spec-check long AND deep (prompt 300, steps 64,
+  widths 0,3): W=0 13.2 ms/step; W=3 14.2 ms/step (70.4 t/s), 40.2 % accepted, 0 mismatches, max |dlogit|
+  0.00e0, accept-len [9,11,3,6]. spec-mt long AND deep (width 3, 48 steps/turn), all six turns 0
+  mismatches: A1 fresh 39.1 % / A2 hot 33.3 % (reused 347/388) / B1 fresh 24.1 % / A3 snapshot 39.7 %
+  (435/476) / A4 fork+checkpoint-snapshot 42.6 % (388/452) / B2 interleave snapshot 45.8 % (347/388) -
+  resumed turns accept at or above the run's own fresh-attach rate: the drafter state after a restore is
+  genuinely aligned. Gate-harness note: the plan's flat "> 50 %" acceptance reflects live chat traffic
+  (L-013: 64 %); corpus-continuation acceptance is corpus-bound (fresh attach on long.tokens = 39-40 %),
+  so spec-mt asserts `>= 70 % of this run's fresh-attach acceptance` (17 % here) - an alignment criterion,
+  not a corpus lottery; the > 50 % bar lives on the live :8088 gate. Diagnostic lesson (why B2 hid for a
+  stage): greedy near-ties on digit runs flip at ~0.1 logits - any state perturbation, however tiny, is a
+  stream divergence once a near-tie is downstream.
+- **Gates (final binary, CHERRY_KV=balanced CHERRY_KV_TAIL=0 CHERRY_RESERVE_MIB=768, all exit 0):**
+  selftest + `selftest --filter vision` 6/6; forward/decode determinism: decode-check x 2 fresh processes
+  identical; multi-check (short/long/deep, len 64 chunk 16) max |dlogit| 0.000e0; spec-check widths 0,3 on
+  long AND deep bit-identical (above); **spec-mt long AND deep PASS**; state-check bit-identical;
+  park-check 12/12 incl. park-from-detached + shared-prefix pinning; `cargo test -p bespoke-sdk-serve`
+  19/19.
+- **Verdict:** **ADOPTED** - multi-turn conversations now speculate on every cached turn, and the two conv
+  bugs it found are the first bit-exactness-affecting speculation defects caught in production paths (the
+  poisoned-tail one silently corrupted EVERY partially-accepted turn's reuse since L-006). Known edges:
+  a mid-generation detach saves no drafter snapshot (a plain-decoded gap makes the state non-reusable -
+  plain fallback); snapshots only at reuse depths the checkpoints/end-of-turn markers actually cover.

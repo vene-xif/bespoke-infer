@@ -23,6 +23,11 @@ void main() {
     uint n = 3u * p.seqs * p.totc;
     if (idx >= n) return;
     uint seq = idx / (3u * p.totc);
+    // L-014: rewind only the attached sequence's resident slot. Another slot's conv_hist was captured by a
+    // different verify batch (or never written): restoring it from this batch's `keep` row rolls the other
+    // sequence's conv state back to a half-committed state from its own last spec'ed turn (serve spec-mt:
+    // the interleaved continuation's stream diverged from the plain baseline).
+    if (seq != GU32(p.spec).v[7u]) return;
     uint rem = idx % (3u * p.totc);
     uint tap = rem / p.totc;
     uint ch = rem % p.totc;

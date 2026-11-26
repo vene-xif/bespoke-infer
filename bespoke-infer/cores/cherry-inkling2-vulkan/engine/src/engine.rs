@@ -656,6 +656,13 @@ pub struct Engine {
     /// `dlen` = committed positions whose context KV / taps the drafter is up to date with (the host keeps it
     /// in sync: every committed pass injects its rows, so dlen == the sequence's token count).
     pub spec: Option<Spec>,
+    /// L-014: whose state the drafter's VRAM (context KV + rings) holds and up to which committed position.
+    /// Set by `spec_attach` with a sequence tag, advanced by the spec'ed passes and **survives `spec_off`**, so
+    /// a later turn on the same sequence can resume speculation on its reused prefix without re-prefilling.
+    pub dseq: Option<usize>,
+    pub ddlen: usize,
+    /// L-014: reusable host staging for drafter KV snapshots (grow-only, power-of-two steps).
+    dsnap_stage: std::cell::RefCell<Option<Slice>>,
 }
 
 /// Speculation state for one resident sequence (LOG L-006).
@@ -671,6 +678,22 @@ pub struct Spec {
     /// pending conv rewind: the next draft pass restores the conv state to `keep` rows of the last verify batch
     pub rewind: bool,
     pub keep: usize,
+}
+
+/// L-014: a host-memory snapshot of the drafter's KV for one sequence prefix (see `Engine::drafter_snap`):
+/// the SWA rings plus the linear planes' `0..pos` slice. Rides along with the KV checkpoints and the
+/// end-of-turn snapshot of a spec'ed sequence; `drafter_restore` makes speculation resumable on a reused
+/// turn without a full re-prefill. Cheap to keep: 4.6 MiB of rings + 2.1 KB per committed position.
+#[derive(Debug)]
+pub struct DraftSnap {
+    pub pos: usize,
+    pub bytes: std::rc::Rc<Vec<u8>>,
+}
+
+impl Clone for DraftSnap {
+    fn clone(&self) -> DraftSnap {
+        DraftSnap { pos: self.pos, bytes: self.bytes.clone() }
+    }
 }
 
 fn alloc_f32(a: &mut Arena, g: &Gpu, n: usize) -> Result<Slice> {
@@ -1356,7 +1379,7 @@ impl Engine {
         let card = Card::new(&inst, pci, &model, nres, pool_pages, draft, mmproj)?;
         let prof = std::env::var("AUX_PROF").is_ok_and(|v| v == "1");
         let emu = std::env::var("AUX_EMU").is_ok_and(|v| v == "1");
-        Ok(Engine { host_arena: std::rc::Rc::new(std::cell::RefCell::new(Arena::new(Place::Host, 0))), emu, topk: topk_on() && !emu, dbg: Default::default(), hp, model, card, prof, profile: Default::default(), spec: None })
+        Ok(Engine { host_arena: std::rc::Rc::new(std::cell::RefCell::new(Arena::new(Place::Host, 0))), emu, topk: topk_on() && !emu, dbg: Default::default(), hp, model, card, prof, profile: Default::default(), spec: None, dseq: None, ddlen: 0, dsnap_stage: Default::default() })
     }
 
     pub fn page_bytes(&self) -> usize {
@@ -2631,12 +2654,33 @@ impl Engine {
         self.card.draft.as_ref().map_or(0, |d| d.dctx)
     }
 
+    /// Apply a pending conv rewind now (L-014): a plain (spec=0) decode tick feeds a row of the attached
+    /// sequence with whatever conv state the last **partial** verify batch left behind - its taps still hold
+    /// the rejected draft rows. That row's K/V then stays in the KV pool un-recomputed: the next turn reusing
+    /// the prefix attends over the poisoned vector and diverges from plain decode at the first near-tie
+    /// (spec-mt long: B2, generated position 38). The serve worker calls this whenever it takes a tick while
+    /// a rewind is pending, before the tick's rows run.
+    pub fn spec_flush_rewind(&mut self) -> Result<()> {
+        if let Some(sp) = self.spec {
+            if sp.rewind {
+                self.spec_rewind_flush(sp.keep, sp.res)?;
+                if let Some(sp) = self.spec.as_mut() {
+                    sp.rewind = false;
+                }
+                if let Some(d) = &self.card.draft {
+                    d.ctl.write(3, &[0u32; 1]); // the flush already consumed the pending flag
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Detach speculation. A pending conv rewind is flushed first (the restore must land before any later pass
     /// reads the conv state); then the control block is cleared.
     pub fn spec_off(&mut self) -> Result<()> {
         if let Some(sp) = self.spec.take() {
             if sp.rewind {
-                self.spec_rewind_flush(sp.keep)?;
+                self.spec_rewind_flush(sp.keep, sp.res)?;
             }
             if let Some(d) = &self.card.draft {
                 d.ctl.write(0, &[0u32; crate::dspark::SPEC_WORDS]);
@@ -2652,11 +2696,15 @@ impl Engine {
     /// full slots: those keep a bf16 tail ring that rejected verify candidates write into, and a reject
     /// then poisons a live ring slot (spec-check, LOG L-007). KVarN is rejected on quality anyway - the
     /// ring-shadow redesign for the spec path was not worth paying for a dead format.
-    pub fn spec_attach(&mut self, res: usize, dlen: usize, w: usize, frow: usize) -> bool {
+    /// `tag` (L-014) is the host's sequence id: the drafter's VRAM then holds that sequence's state up to
+    /// `dlen` (`drafter_state()`; a `None` tag marks the drafter as owned by no tracked sequence).
+    pub fn spec_attach(&mut self, res: usize, dlen: usize, w: usize, frow: usize, tag: Option<usize>) -> bool {
         if self.card.kvf.kvarn() {
             return false;
         }
         self.spec = Some(Spec { res, dlen, w: w.min(crate::dspark::DBLOCK - 1), frow, rewind: false, keep: 0 });
+        self.dseq = tag;
+        self.ddlen = dlen;
         // clear a rewind left pending by a previous run: the prefill pass of a new sequence would apply it and
         // restore a stale conv state (the reset below already set the state for the new sequence)
         if let Some(d) = self.card.draft.as_ref() {
@@ -2673,6 +2721,7 @@ impl Engine {
         if let Some(sp) = &mut self.spec {
             sp.frow = rows - 1;
             sp.dlen += rows;
+            self.ddlen = sp.dlen;
         }
     }
 
@@ -2685,6 +2734,7 @@ impl Engine {
             sp.dlen += accepted + 1;
             sp.rewind = accepted + 1 < rows;
             sp.keep = accepted + 1;
+            self.ddlen = sp.dlen;
         }
     }
 
@@ -2700,6 +2750,7 @@ impl Engine {
         if let Some(sp) = &mut self.spec {
             if sp.res == res {
                 sp.dlen = len;
+                self.ddlen = len;
             }
         }
     }
@@ -2717,13 +2768,14 @@ impl Engine {
         Ok(drafts)
     }
 
-    /// Run the guarded conv rewind once, now (the control block carries keep).
-    fn spec_rewind_flush(&mut self, keep: usize) -> Result<()> {
+    /// Run the guarded conv rewind once, now (the control block carries keep and, L-014, the owning slot).
+    fn spec_rewind_flush(&mut self, keep: usize, res: usize) -> Result<()> {
         let c = &self.card;
         let d = c.draft.as_ref().unwrap();
         let mut cw = [0u32; crate::dspark::SPEC_WORDS];
         cw[3] = 1;
         cw[4] = keep as u32;
+        cw[crate::dspark::SPEC_SLOT] = res as u32;
         d.ctl.write(0, &cw);
         let key = usize::MAX;
         let cb = if !(self.prof || self.emu || std::env::var("AUX_NO_REPLAY").is_ok()) && c.dcache.borrow().contains_key(&key) {
@@ -2778,7 +2830,9 @@ impl Engine {
         let nch_full = (pos0 + 8 + 255) / 256;
         let lo_swa = if pos0 > 1024 { pos0 - 1024 } else { 0 };
         let nch_swa = (pos0 - lo_swa + 8 + 255) / 256;
-        d.ctl.write(0, &[anchor, frow as u32, pos0 as u32, rewind as u32, keep as u32, nch_full as u32, nch_swa as u32, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        // L-014: word 7 = the attached resident slot (conv_rewind restores only that slot's conv state)
+        let res = self.spec.map_or(0, |sp| sp.res) as u32;
+        d.ctl.write(0, &[anchor, frow as u32, pos0 as u32, rewind as u32, keep as u32, nch_full as u32, nch_swa as u32, res, 0, 0, 0, 0, 0, 0, 0, 0]);
         let mut dt = vec![0u32; crate::engine::TICK_WORDS];
         dt[0] = crate::dspark::DBLOCK as u32;
         dt[8] = nch_full as u32;
@@ -2808,6 +2862,95 @@ impl Engine {
         let ids = d.dids.read::<u32>(0, w * TOPK);
         c.tune.borrow_mut().save();
         Ok((0..w).map(|i| ids[i * TOPK]).collect())
+    }
+
+    /// L-014: whose sequence's state the drafter's VRAM (context KV + SWA rings) holds right now, and up to
+    /// which committed position. Survives `spec_off`: a later turn on that sequence whose reused prefix hits
+    /// this exactly resumes speculation with **zero drafter traffic** (the drafter was never touched since).
+    pub fn drafter_state(&self) -> Option<(usize, usize)> {
+        self.dseq.map(|s| (s, self.ddlen))
+    }
+
+    /// L-014: (device slice, host offset, length) of every region of a drafter-KV snapshot for a prefix of
+    /// `pos` positions, and the snapshot's total byte size. Layout: per drafter layer in order — an SWA layer
+    /// is its full K+V ring, a linear layer is K[0..pos] then V[0..pos] of its plane. Taps / f_rnn / chain
+    /// state are deliberately **not** snapshotted: a resume always prefills at least one new prompt row under
+    /// spec=1 before the first draft round reads them, so they are re-injected fresh every resume.
+    fn snap_regions(&self, pos: usize) -> Result<(Vec<(Slice, usize, usize)>, usize)> {
+        let d = self.card.draft.as_ref().ok_or_else(|| anyhow::anyhow!("no drafter attached"))?;
+        ensure!(pos <= d.dctx, "drafter snapshot: pos {pos} > dctx {}", d.dctx);
+        let mut out = vec![];
+        let mut hoff = 0usize;
+        for il in 0..d.hp.n_layer {
+            let kv = d.kv[il].as_ref().unwrap();
+            if d.hp.swa[il] {
+                let len = 2 * RING * crate::dspark::KV_POS;
+                out.push((kv.sub(0, len), hoff, len));
+                hoff += len;
+            } else {
+                let len = pos * crate::dspark::KV_POS;
+                out.push((kv.sub(0, len), hoff, len));
+                hoff += len;
+                out.push((kv.sub(d.dctx * crate::dspark::KV_POS, len), hoff, len));
+                hoff += len;
+            }
+        }
+        Ok((out, hoff))
+    }
+
+    /// L-014: per-snapshot host-RAM cap (MiB; 0 disables snapshots). Rings are 4 MiB, the stock linear plane
+    /// 2.1 KB/token, so 128 MiB covers ~60k positions.
+    fn snap_max_bytes() -> usize {
+        std::env::var("CHERRY_DSNAP_MAX_MIB").ok().and_then(|v| v.parse().ok()).unwrap_or(128) << 20
+    }
+
+    /// The shared staging slice (host GTT) for a snapshot of `total` bytes; grown in power-of-two steps so the
+    /// bump arena never leaks more than a bounded sequence of superseded buffers.
+    fn snap_stage(&self, total: usize) -> Result<Slice> {
+        let mut st = self.dsnap_stage.borrow_mut();
+        if st.as_ref().map_or(true, |s| s.bytes < total) {
+            let cap = total.next_power_of_two().max(8 << 20);
+            *st = Some(self.host_arena.borrow_mut().alloc(&self.card.g, cap)?);
+        }
+        Ok(st.unwrap())
+    }
+
+    /// L-014: snapshot the drafter's KV (linear prefix `0..pos` + full SWA rings) to host memory: one batched
+    /// device->host submission into the staging slice, then a memcpy out. Returns None without a drafter, at
+    /// pos 0, or when the snapshot would exceed the cap.
+    pub fn drafter_snap(&self, pos: usize) -> Result<Option<DraftSnap>> {
+        if self.card.draft.is_none() || pos == 0 {
+            return Ok(None);
+        }
+        let (regions, total) = self.snap_regions(pos)?;
+        if total > Self::snap_max_bytes() {
+            return Ok(None);
+        }
+        let stage = self.snap_stage(total)?;
+        let g = &self.card.g;
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        for (dev, hoff, len) in &regions {
+            rec.copy(g, dev, &stage.sub(*hoff, *len), *len);
+        }
+        rec.host_barrier(g);
+        self.submit_rec(&mut rec)?;
+        Ok(Some(DraftSnap { pos, bytes: std::rc::Rc::new(stage.read::<u8>(0, total)) }))
+    }
+
+    /// L-014: restore a snapshot taken by `drafter_snap` (the reverse direction; same single submission).
+    pub fn drafter_restore(&self, snap: &DraftSnap) -> Result<()> {
+        let (regions, total) = self.snap_regions(snap.pos)?;
+        ensure!(total == snap.bytes.len(), "drafter snapshot size {} for pos {}", snap.bytes.len(), snap.pos);
+        let stage = self.snap_stage(total)?;
+        stage.write(0, &snap.bytes);
+        let g = &self.card.g;
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        for (dev, hoff, len) in &regions {
+            rec.copy(g, &stage.sub(*hoff, *len), dev, *len);
+        }
+        self.submit_rec(&mut rec)
     }
 
     /// Bytes of one resident slot's sequence state (ring set + conv states + tail ring + sealed block).

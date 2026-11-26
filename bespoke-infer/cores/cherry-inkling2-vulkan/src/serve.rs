@@ -204,7 +204,7 @@ pub fn warmup(e: &mut Engine, kv: &mut Kv, spec_w: usize) -> Result<()> {
     if e.has_draft() && spec_w > 0 && e.topk {
         let w = spec_w.min(7);
         let res = kv.seq(seqs[0]).res.unwrap();
-        if !e.spec_attach(res, 0, w, 0) {
+        if !e.spec_attach(res, 0, w, 0, None) {
             eprintln!("KV config carries KVarN slots: speculation unsupported there (LOG L-007), decoding plain");
         } else {
             for &n in &[1usize, 2, 4, 8] {
@@ -272,7 +272,7 @@ pub fn worker(e: std::rc::Rc<std::cell::RefCell<Engine>>, mut kv: Kv, jobs: Rece
                 a.done = true;
             }
         }
-        finish_done(&mut kv, &mut active);
+        finish_done(&mut e.borrow_mut(), &mut kv, &mut active);
         if active.is_empty() {
             continue;
         }
@@ -289,12 +289,39 @@ pub fn worker(e: std::rc::Rc<std::cell::RefCell<Engine>>, mut kv: Kv, jobs: Rece
         }
         // attach: a solo job whose whole prompt will run under speculation (the drafter's context KV must cover
         // every committed position; only spec=1 passes inject, so the attach must precede the first prefill chunk)
+        // L-014: a prefix-reused turn (multi-turn continuation / takeover-rollback / fork / interleave return)
+        // resumes speculation on the reused prefix instead of decoding plain: the drafter's VRAM state is either
+        // still hot for exactly this sequence at the reuse depth (same conversation, nothing drafted since),
+        // or a host snapshot of it is kept for that position (end-of-turn snapshot or checkpoint-carried one).
+        // No snapshot matching the reuse depth (or an image job / logit-constraint job): plain decode as before.
         if e.borrow().has_draft() && e.borrow().spec.is_none() && o.spec_w > 0 && active.len() == 1 && e.borrow().topk {
             let a = &active[0];
             // L-010: image rows come from the injection path; the speculative buckets carry no images -> never attach
-            if a.fed == 0 && a.reused == 0 && kv.seq(a.seq).tokens.is_empty() && cands_ok(a) && a.spans.is_empty() {
-                if let Some(res) = kv.seq(a.seq).res {
-                    if e.borrow_mut().spec_attach(res, 0, o.spec_w, 0) {
+            // fed == reused: nothing of this turn's new prompt has been forwarded yet (mid-prefill attach
+            // would leave an injection hole below the fed frontier)
+            if a.fed == a.reused && cands_ok(a) && a.spans.is_empty() && a.reused < e.borrow().draft_ctx() && kv.seq(a.seq).res.is_some() {
+                let (seq, reused, res) = (a.seq, a.reused, kv.seq(a.seq).res.unwrap());
+                let fresh = reused == 0 && kv.seq(a.seq).tokens.is_empty();
+                // hot: the drafter still holds `seq`'s state exactly at the reuse depth
+                if !fresh && e.borrow().drafter_state() == Some((seq, reused)) {
+                    if e.borrow_mut().spec_attach(res, reused, o.spec_w, 0, Some(seq)) {
+                        active[0].spec = true;
+                        eprintln!("[serve] speculation resumed hot at {reused} tokens (sequence {seq})");
+                    }
+                } else if let Some(snap) = kv.dsnap_at(seq, reused) {
+                    // keep the `e.borrow()` temp out of the block below (match scrutinees live to its end)
+                    let r = e.borrow().drafter_restore(&snap);
+                    match r {
+                        Ok(()) => {
+                            if e.borrow_mut().spec_attach(res, reused, o.spec_w, 0, Some(seq)) {
+                                active[0].spec = true;
+                                eprintln!("[serve] speculation restored from the {reused}-token drafter snapshot (sequence {seq})");
+                            }
+                        }
+                        Err(err) => eprintln!("[serve] drafter snapshot restore failed: {err:#}"),
+                    }
+                } else if fresh {
+                    if e.borrow_mut().spec_attach(res, 0, o.spec_w, 0, Some(seq)) {
                         active[0].spec = true;
                     }
                 }
@@ -324,7 +351,7 @@ pub fn worker(e: std::rc::Rc<std::cell::RefCell<Engine>>, mut kv: Kv, jobs: Rece
                         eprintln!("[serve] {err:#}");
                         let _ = active[0].job.out.send(Err("KV cache full".into()));
                         active[0].done = true;
-                        finish_done(&mut kv, &mut active);
+                        finish_done(&mut e.borrow_mut(), &mut kv, &mut active);
                         continue;
                     }
                     let t_sp = timing.then(Instant::now);
@@ -342,19 +369,26 @@ pub fn worker(e: std::rc::Rc<std::cell::RefCell<Engine>>, mut kv: Kv, jobs: Rece
                     }
                     match sp_r {
                         Ok(()) => {
-                            finish_done(&mut kv, &mut active);
+                            finish_done(&mut e.borrow_mut(), &mut kv, &mut active);
                             continue;
                         }
                         Err(err) => {
                             eprintln!("[serve] spec round failed: {err:#}");
                             let _ = active[0].job.out.send(Err(format!("engine error: {err:#}")));
                             active[0].done = true;
-                            finish_done(&mut kv, &mut active);
+                            finish_done(&mut e.borrow_mut(), &mut kv, &mut active);
                             continue;
                         }
                     }
                 }
             }
+        }
+
+        // L-014: a plain tick feeds rows of the attached sequence (the only mid-turn ones are the last-token
+        // fallthroughs): apply a pending conv rewind first, else the row's conv taps still hold the rejected
+        // draft rows of the last partial verify batch (see engine spec_flush_rewind).
+        if e.borrow().spec.is_some() {
+            e.borrow_mut().spec_flush_rewind()?;
         }
 
         // plan the tick
@@ -410,7 +444,7 @@ pub fn worker(e: std::rc::Rc<std::cell::RefCell<Engine>>, mut kv: Kv, jobs: Rece
                     a.done = true;
                 }
             }
-            finish_done(&mut kv, &mut active);
+            finish_done(&mut e.borrow_mut(), &mut kv, &mut active);
             continue;
         }
         // pages for all new positions
@@ -429,7 +463,7 @@ pub fn worker(e: std::rc::Rc<std::cell::RefCell<Engine>>, mut kv: Kv, jobs: Rece
                 active[i].done = true;
             }
             works.retain(|w| !failed.contains(&w.act));
-            finish_done(&mut kv, &mut active);
+            finish_done(&mut e.borrow_mut(), &mut kv, &mut active);
             continue;
         }
         // microbatches of <= NMAX rows: a sequence's chunks go to strictly increasing batches (run_many runs them in
@@ -523,7 +557,7 @@ pub fn worker(e: std::rc::Rc<std::cell::RefCell<Engine>>, mut kv: Kv, jobs: Rece
                     let _ = a.job.out.send(Err(format!("engine error: {err:#}")));
                     a.done = true;
                 }
-                finish_done(&mut kv, &mut active);
+                finish_done(&mut e.borrow_mut(), &mut kv, &mut active);
                     return Err(err);
             }
         };
@@ -608,7 +642,7 @@ pub fn worker(e: std::rc::Rc<std::cell::RefCell<Engine>>, mut kv: Kv, jobs: Rece
                 }
             }
         }
-        finish_done(&mut kv, &mut active);
+        finish_done(&mut e.borrow_mut(), &mut kv, &mut active);
     }
 }
 
@@ -771,7 +805,7 @@ fn spec_round(e: &mut Engine, kv: &mut Kv, a: &mut Active, res: usize, anchor: u
     Ok(())
 }
 
-fn finish_done(kv: &mut Kv, active: &mut Vec<Active>) {
+fn finish_done(e: &mut Engine, kv: &mut Kv, active: &mut Vec<Active>) {
     let mut i = 0;
     while i < active.len() {
         if !active[i].done {
@@ -779,6 +813,27 @@ fn finish_done(kv: &mut Kv, active: &mut Vec<Active>) {
             continue;
         }
         let a = active.swap_remove(i);
+        // L-014: detach speculation **at** job end (was: at the next tick). The flush of a pending conv
+        // rewind must land while the sequence still owns its resident slot: a job admitted between the two
+        // points can otherwise evict the slot (detach copies the half-committed conv state from the verify
+        // batch, then the late rewind kernel restores it into the new owner's state region).
+        if e.spec.is_some() {
+            if let Err(err) = e.spec_off() {
+                eprintln!("[serve] spec detach at job end failed: {err:#}");
+            }
+        }
+        // L-014: end-of-turn drafter snapshot - if the drafter's VRAM still holds this sequence's state
+        // exactly at the new end of turn (the usual end of a solo spec'ed job), keep a host copy of it so the
+        // next turn of this conversation resumes speculation even after another conversation drafted since.
+        if let Some((ds, dl)) = e.drafter_state() {
+            if ds == a.seq && dl == kv.seq(a.seq).tokens.len() && dl > 0 {
+                match e.drafter_snap(dl) {
+                    Ok(Some(sn)) => kv.set_dsnap_end(a.seq, sn),
+                    Ok(None) => {}
+                    Err(err) => eprintln!("[serve] drafter snapshot failed: {err:#}"),
+                }
+            }
+        }
         let t2 = Instant::now();
         let t1 = a.t1.unwrap_or(t2);
         let st = JobStats {

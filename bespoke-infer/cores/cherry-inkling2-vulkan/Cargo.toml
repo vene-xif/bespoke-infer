@@ -16,3 +16,4 @@ serde_json.workspace = true
 sha2.workspace = true
 bespoke-cherry-inkling2 = { path = "engine" }
 bespoke-serve = { package = "bespoke-sdk-serve", path = "../../sdk/serve" }
+tokio = { version = "1", features = ["sync"] }

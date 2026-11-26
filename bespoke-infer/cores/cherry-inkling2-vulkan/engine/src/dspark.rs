@@ -34,6 +34,8 @@ pub const SPEC_REWIND: usize = 3;
 pub const SPEC_KEEP: usize = 4;
 pub const SPEC_NCH_FULL: usize = 5;
 pub const SPEC_NCH_SWA: usize = 6;
+/// L-014: the resident slot the guarded conv rewind (word 3/4) belongs to (conv_rewind.comp restores only it)
+pub const SPEC_SLOT: usize = 7;
 pub const SPEC_WORDS: usize = 16;
 
 #[derive(Clone, Debug)]
