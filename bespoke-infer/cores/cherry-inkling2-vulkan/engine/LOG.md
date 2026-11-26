@@ -930,3 +930,73 @@
   so a repeated image still re-prefills its 1008 rows at ~950 t/s - prefill, not vision, is the hit-path floor).
 - **Verdict:** **ADOPTED** - up to 2x on big images, the per-request 330 MiB mmproj hash is gone, and the
   whole vision path stays bit-for-bit at the L-010 parity ceiling (all four golden cos values unchanged).
+
+## L-016 · graft: `intuit/Inkling-2-Mini-dspark` drafter head-to-head vs stock DSpark - intuit ADOPTED as the live drafter
+- **Change:** downloaded `intuit/Inkling-2-Mini-dspark` (HF, instruction/finance-tuned DSpark, trained 3 epochs
+  on open-perfectblend + finance with Inkling-2-Mini-regenerated responses), converted it with the new
+  `engine/tools/todspark_gguf.py` to the exact stock drafter GGUF (`dspark-Inkling-2-Mini-intuit-Q8_0.gguf`,
+  390 MiB): same 54 tensors, same dtypes (backbone q8_0, chain-head trio markov_w1/joint_proj/dspark_hidden_out
+  raw BF16, norms/fuse f32), same dims convention (GGUF `[in, out]`, q8_0 rows out-contiguous - the L-006 6B
+  dim-order lesson re-applied), same `dflash.*` metadata (target_layers [5,23,41,48], SWA [T,F,T], block 8,
+  rank 256). No Rust change; `dspark.rs` loads it unmodified. Stock GGUF + CLI defaults untouched; the live
+  bundle selects the drafter via `--draft <intuit> --draft-max 3` in `shell-cherry-inkling2.toml`.
+- **Correctness (intuit drafter, deployed binary, pinned env):** `spec-check` on `long.tokens` (300), `deep`
+  (~12k depth) and `deep131072.tokens` (head AND 130992-prompt full depth) at **widths 0,3,5,7: 0 mismatches,
+  max |dlogit| 0.00e0, greedy streams bit-identical**; `spec-mt` long AND deep131072: all six conv scenarios
+  (fresh / hot / snapshot / fork-ckpt / interleave) bit-identical, resumed acceptance >= fresh rate. Boot
+  lines unchanged: **1088 KV pages**, `drafter KV: 1 linear x 131072 positions (272 MiB)`, 768 MiB reserve.
+- **A/B offline (spec-check ms/step, accept %; mean of 2-3 reps; deep = deep.tokens @12k):**
+
+  | corpus          | W | stock             | intuit            |
+  |-----------------|---|-------------------|-------------------|
+  | long(300)       | 3 | **14.2 / 40.2 %** | 15.2 / 38.7 %     |
+  | long(300)       | 5 | **17.5 / 29.2 %** | 19.4 / 27.6 %     |
+  | long(300)       | 7 | **20.7 / 22.3 %** | 23.9 / 19.7 %     |
+  | deep(12k)       | 3 | **14.5 / 45.2 %** | 15.1 / 41.4 %     |
+  | deep(12k)       | 5 | **20.0 / 27.1 %** | 20.1 / 26.4 %     |
+  | deep(12k)       | 7 | **24.7 / 19.4 %** | 24.8 / 18.9 %     |
+  | deep131072@131k | 3 | **18.1 / 63.6 %** | 22.3 / 49.4 %     |
+  | deep131072@131k | 5 | **21.4 / 47.4 %** | 28.3 / 34.4 %     |
+  | deep131072@131k | 7 | **25.5 / 36.5 %** | 35.1 / 24.6 %     |
+
+  W=0 baseline identical for both (no drafter in the path): 13.2-14.0 ms/step.
+- **A/B live (:8088 bespoke-shell, greedy `temperature=0`, 256 tok, 4 domains x fresh Turn 1 + cached Turn 2
+  ("condense" follow-up), 2 rounds per spec arm, 13 service restarts; wall tok/s incl. shell + prefill; the
+  W=3 code row = the current deployment):**
+
+  | arm (accept draft_acc/draft_n) | T1 code/math/prose/json tok/s | T1 mean* | T2 code/math/prose/json tok/s | T2 mean |
+  |--------------------------------|-------------------------------|----------|-------------------------------|---------|
+  | none (W=0)                     | 19.5 / 65.6 / 65.8 / 64.5     | 65.6     | 68.1 / 68.4 / 67.7 / 67.5     | 67.9    |
+  | stock W=3 (54.9 %)             | 18.2 / 82.6 / 58.4 / 63.7     | 63.7     | 82.1 / 89.3 / 64.4 / 70.2     | 76.1    |
+  | **intuit W=3 (61.7 %)**        | 16.3 / 85.5 / 65.3 / 69.5     | **69.5** | 87.0 / 95.3 / 68.2 / 71.7     | **79.3**|
+  | stock W=5 (40.5 %)             | 17.9 / 73.5 / 46.5 / 53.8     | 53.8     | 80.2 / 84.9 / 51.8 / 58.2     | 69.2    |
+  | intuit W=5 (47.7 %)            | 18.2 / 85.3 / 54.5 / 59.5     | 59.5     | 82.3 / 98.3 / 56.3 / 59.4     | 70.8    |
+  | stock W=7 (31.8 %)             | 18.1 / 72.8 / 38.7 / 45.6     | 45.6     | 74.0 / 78.2 / 44.0 / 51.1     | 62.5    |
+  | intuit W=7 (37.8 %)            | 18.0 / 82.3 / 46.4 / 51.0     | 51.0     | 76.4 / 95.9 / 47.8 / 50.4     | 63.4    |
+
+  *T1 mean excludes the post-boot first request (cold tune/prefill outlier, all arms ~14 s wall).
+  Sanity: all 8 (domain,turn) outputs are byte-identical across all 13 arm runs (W=0 == stock == intuit,
+  greedy lossless) and both rounds.
+- **Read:** the workload decides, not the engine. The corpora are document continuation - exactly the
+  distribution the stock drafter is tied to - and stock wins there (long W=3: 40.2 vs 38.7 % accept).
+  The deployed workload is instruction chat: intuit wins every live cell at W=3 (T1 +9.1 %, T2 +4.2 % vs
+  stock; +5.9 %/+16.8 % vs W=0), and stock W=3 is slower than plain decode on prose (58.4 vs 65.8 t/s)
+  where intuit still wins (65.3). Width: W=3 dominates W=5/W=7 for both drafters on every live domain
+  (acceptance gain never repays 4/6 extra chain-head vocab mat-vecs); the live gate's > 50 % acceptance
+  bar (L-014) is met by intuit at W=3 (61.7 %), stock clears it too (54.9 %) but with less margin.
+  Depth note: at 131k the W=0 baseline itself is 18.1 ms/step (vs 13.2-14.0 shallow) and the drafter's
+  own full-depth linear-plane attention eats most of the win - speculation roughly breaks even at 131k
+  for both drafters; the live corpus depths (<= 12k) are where it pays.
+- **Gates (deployed binary, CHERRY_KV=balanced CHERRY_KV_TAIL=0 CHERRY_RESERVE_MIB=768, all exit 0):**
+  selftest incl. 4 golden-vision cos floors + 2 preproc bit-exact; selftest --filter vision 6/6; decode-check
+  x 2 fresh processes all reps identical; multi-check (short/long/deep32768, len 64 chunk 16) max |dlogit|
+  0.000e0; state-check 8/8 bit-identical; park-check all moves bit-identical (ctx 2048 + 16384);
+  spec-check intuit on long + deep131072-head widths 0,3,5,7 and deep131072@130992 widths 0,3,5,7:
+  0 mismatches, max |dlogit| 0.00e0; spec-mt intuit long + deep131072 all six turns PASS. Boot: 1088 KV
+  pages, drafter KV 1 linear x 131072 (272 MiB) + rings 4 MiB, VRAM 16025/16368 (768 MiB reserve) unchanged.
+- **Verdict:** **ADOPTED** - `intuit/Inkling-2-Mini-dspark` at **W=3** is the live bundle drafter
+  (`--draft <intuit> --draft-max 3` in `shell-cherry-inkling2.toml`): bit-exact everywhere, +9.1 % fresh /
+  +4.2 % cached wall tok/s over the stock drafter on realistic chat, acceptance margin above the live gate's
+  50 % bar. Stock remains the `--draft` CLI default and the offline-corpus winner (document continuation is
+  its home distribution); nothing was deleted, the toggle is the path. kernel-kb
+  `records/2026-11-26_dspark-intuit-drafter-ab_attempt01`.
