@@ -7,7 +7,7 @@
 use anyhow::Result;
 use bespoke_aux_inkling2::engine::{Batch, Engine, NMAX, NOUT};
 use bespoke_aux_inkling2::kv::Kv;
-use bespoke_serve::server::{top_logprobs, Job, JobStats};
+use bespoke_serve::server::{Job, JobStats};
 use std::collections::VecDeque;
 use std::sync::mpsc::Receiver;
 use std::time::Instant;
@@ -297,7 +297,7 @@ fn sample_next(a: &mut Active, logits: &mut [f32]) -> Result<Option<u32>> {
     let pos = (job.prompt.len() + a.generated.len()) as u64;
     let tok = bespoke_serve::sampler::sample(logits, &job.params, &a.generated, pos);
     if job.n_probs > 0 {
-        job.probs.lock().unwrap().push(top_logprobs(logits, job.n_probs));
+        job.probs.lock().unwrap().push(bespoke_serve::server::token_logprobs(logits, job.n_probs, tok));
     }
     if job.stop_ids.contains(&tok) {
         return Ok(None);

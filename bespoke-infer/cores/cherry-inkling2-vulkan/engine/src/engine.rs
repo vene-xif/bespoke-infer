@@ -1860,7 +1860,13 @@ impl Engine {
         // ON by default on cherry (L-011, G3 campaign green: deterministic + bit-clean across fresh processes);
         // `CHERRY_MOE7=0` opts out (old `AUX_MOE7` kept). On aux1 this path gave nondeterministic, sometimes wrong
         // results (G3 dlogit up to 32, KL 0.22 on multi-row batches); cause open (aux LOG L-020).
-        let grouped = !prefill && k.n >= 2 && !self.emu
+        // L-012: a speculative verify batch (spec 2) runs the ungrouped per-row experts, like the dense mmv_l
+        // per-row chunking above: the grouped kernel sums the routed experts in a different order than one-row
+        // decoding, and a verify row that is not bit-identical to the solo step's row flips argmax near ties
+        // (spec-check widths 0,3 on deep.tokens: 2/64 positions). Measured cost of the exemption: zero at the
+        // verify shapes (W=3 greedy stream 14.2 ms/step ungrouped vs 16.2 grouped) - genuine multi-request
+        // decode batches keep the grouped path.
+        let grouped = !prefill && k.n >= 2 && k.spec != 2 && !self.emu
             && [std::env::var("CHERRY_MOE7"), std::env::var("AUX_MOE7")].iter().flatten().all(|v| v != "0");
         let (g_gu, g_dn) = (grouped, grouped);
         if prefill {

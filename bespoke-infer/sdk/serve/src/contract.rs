@@ -121,9 +121,19 @@ where
                 *h2.lock().unwrap() = Health::Ready;
                 eprintln!("[serve] ready");
             };
-            if let Err(e) = engine(jrx, &progress, &ready) {
-                eprintln!("[serve] engine failed: {e:#}");
-                *health.lock().unwrap() = Health::Failed(format!("{e:#}"));
+            // a panicking worker thread would otherwise leave Health::Ready forever (clients then get a
+            // confusing "engine worker stopped" 500 on every request): surface it as a failed core (503)
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine(jrx, &progress, &ready)));
+            match r {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    eprintln!("[serve] engine failed: {e:#}");
+                    *health.lock().unwrap() = Health::Failed(format!("{e:#}"));
+                }
+                Err(_) => {
+                    eprintln!("[serve] engine worker panicked - marking the core failed");
+                    *health.lock().unwrap() = Health::Failed("core worker panicked".into());
+                }
             }
         });
     }

@@ -8,7 +8,7 @@ use anyhow::Result;
 use bespoke_cherry_inkling2::engine::{Batch, Engine, NMAX, NOUT};
 use bespoke_cherry_inkling2::kv::Kv;
 use bespoke_cherry_inkling2::vision::IMG_TOK;
-use bespoke_serve::server::{top_logprobs, Job, JobStats};
+use bespoke_serve::server::{Job, JobStats};
 use std::collections::VecDeque;
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
@@ -231,6 +231,11 @@ pub fn warmup(e: &mut Engine, kv: &mut Kv, spec_w: usize) -> Result<()> {
 pub fn worker(e: std::rc::Rc<std::cell::RefCell<Engine>>, mut kv: Kv, jobs: Receiver<Job>, o: Opts) -> Result<()> {
     let mut queue: VecDeque<Job> = VecDeque::new();
     let mut active: Vec<Active> = vec![];
+    // CHERRY_SERVE_TIME=1: per-window tick accounting (GPU forward time vs total tick time, decode-row share),
+    // for serve-latency debugging (L-012: separates microbatch GPU cost from host/scheduler time)
+    let timing = std::env::var("CHERRY_SERVE_TIME").is_ok();
+    let mut tw = (0u32, 0usize, 0f64, 0f64, 0usize); // (ticks, rows, gpu_ms, wall_ms, decode ticks)
+    let mut t_tick = Instant::now();
     loop {
         // admission
         if active.is_empty() && queue.is_empty() {
@@ -301,7 +306,12 @@ pub fn worker(e: std::rc::Rc<std::cell::RefCell<Engine>>, mut kv: Kv, jobs: Rece
         // the drafter needs real context: at sub-64-token depths the chain head's per-step vocab head mat-vec
         // never pays for itself (measured: a 5-token prompt drafts at ~10 % acceptance, net 2.5x slower).
         if e.borrow().spec.is_some() && active[0].spec && active[0].fed >= active[0].job.prompt.len().max(64) {
-            if let (Some(anchor), Some(sp)) = (active[0].pending, e.borrow().spec) {
+            // `if let` scrutinee temporaries live to the end of the block: copying spec out to its own
+            // statement is what frees the borrow before the borrow_mut in spec_round (L-012: the first real
+            // speculative round under serve panicked here - the gates only ever reach spec via spec-check,
+            // which drives the engine directly)
+            let sp_now = e.borrow().spec;
+            if let (Some(anchor), Some(sp)) = (active[0].pending, sp_now) {
                 let pos0 = kv.seq(active[0].seq).tokens.len();
                 let room = active[0].job.max_tokens.saturating_sub(active[0].generated.len());
                 let w = sp.w.min(room.saturating_sub(1));
@@ -317,7 +327,20 @@ pub fn worker(e: std::rc::Rc<std::cell::RefCell<Engine>>, mut kv: Kv, jobs: Rece
                         finish_done(&mut kv, &mut active);
                         continue;
                     }
-                    match spec_round(&mut e.borrow_mut(), &mut kv, &mut active[0], sp.res, anchor, pos0, w) {
+                    let t_sp = timing.then(Instant::now);
+                    let sp_r = spec_round(&mut e.borrow_mut(), &mut kv, &mut active[0], sp.res, anchor, pos0, w);
+                    if timing {
+                        tw.0 += 1;
+                        tw.1 += w + 1;
+                        tw.2 += t_sp.unwrap().elapsed().as_secs_f64() * 1e3;
+                        tw.3 += t_tick.elapsed().as_secs_f64() * 1e3;
+                        if tw.0 >= 50 {
+                            eprintln!("[serve] time: {} spec rounds, fwd {:.1} ms/round, tick-to-fwd {:.1} ms/round", tw.0, tw.2 / tw.0 as f64, tw.3 / tw.0 as f64);
+                            tw = (0, 0, 0.0, 0.0, 0);
+                        }
+                        t_tick = Instant::now();
+                    }
+                    match sp_r {
                         Ok(()) => {
                             finish_done(&mut kv, &mut active);
                             continue;
@@ -379,6 +402,15 @@ pub fn worker(e: std::rc::Rc<std::cell::RefCell<Engine>>, mut kv: Kv, jobs: Rece
             }
         }
         if works.is_empty() {
+            // progress guard: a job that has fed its whole prompt and holds no pending token can never
+            // produce work again (only possible for an empty prompt - every non-empty prompt ends its
+            // prefill with a sampled row): finish it instead of spinning the tick loop forever
+            for a in active.iter_mut() {
+                if !a.done && a.pending.is_none() && a.fed >= a.job.prompt.len() {
+                    a.done = true;
+                }
+            }
+            finish_done(&mut kv, &mut active);
             continue;
         }
         // pages for all new positions
@@ -474,6 +506,7 @@ pub fn worker(e: std::rc::Rc<std::cell::RefCell<Engine>>, mut kv: Kv, jobs: Rece
         if spec_pass == 1 {
             debug_assert!(batches.iter().all(|b| b.rows.iter().all(|r| Some(r.0) == kv.seq(active[works[0].act].seq).res)));
         }
+        let t_fwd = timing.then(Instant::now);
         let mut logits = match if use_cands {
             if spec_pass == 1 {
                 batches.iter().map(|b| e.borrow_mut().run_cands_spec(b, 1)).collect::<Result<Vec<_>>>().map(Lg::Cands)
@@ -491,9 +524,20 @@ pub fn worker(e: std::rc::Rc<std::cell::RefCell<Engine>>, mut kv: Kv, jobs: Rece
                     a.done = true;
                 }
                 finish_done(&mut kv, &mut active);
-                return Err(err);
+                    return Err(err);
             }
         };
+        if timing {
+            tw.0 += 1;
+            tw.1 += batches.iter().map(|b| b.rows.len()).sum::<usize>();
+            tw.2 += t_fwd.unwrap().elapsed().as_secs_f64() * 1e3;
+            tw.3 += t_tick.elapsed().as_secs_f64() * 1e3;
+            if tw.0 >= 50 {
+                eprintln!("[serve] time: {} fwd, {} rows, fwd {:.1} ms/tick, tick-to-fwd {:.1} ms/tick", tw.0, tw.1, tw.2 / tw.0 as f64, tw.3 / tw.0 as f64);
+                tw = (0, 0, 0.0, 0.0, 0);
+            }
+        }
+        t_tick = Instant::now();
         // the fed tokens are now cached
         for w in &works {
             let a = &mut active[w.act];
@@ -616,7 +660,9 @@ fn sample_next(a: &mut Active, logits: &mut [f32]) -> Result<Option<u32>> {
     let pos = (job.prompt.len() + a.generated.len()) as u64;
     let tok = bespoke_serve::sampler::sample(logits, &job.params, &a.generated, pos);
     if job.n_probs > 0 {
-        job.probs.lock().unwrap().push(top_logprobs(logits, job.n_probs));
+        // recorded before the stop-token check: llama.cpp semantics - the EOS that ends generation also has its
+        // distribution reported; `chosen` carries the sampled token so the entry logprob is exact
+        job.probs.lock().unwrap().push(bespoke_serve::server::token_logprobs(logits, job.n_probs, tok));
     }
     if job.stop_ids.contains(&tok) {
         return Ok(None);

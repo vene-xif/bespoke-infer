@@ -35,10 +35,10 @@ pub struct Job {
     /// Grammar constraint (response_format / tool_choice), applied to every sampled position (a lazy one from its
     /// trigger on).
     pub constraint: std::sync::Mutex<Option<crate::constrain::Constraint>>,
-    /// llama.cpp `n_probs`: record the top-n pre-sampling log-probabilities of each emitted token's position into
-    /// `probs` (speculation is off for such jobs).
+    /// llama.cpp `n_probs` / OpenAI `logprobs`: record the top-n pre-sampling log-probabilities plus the chosen
+    /// token's exact log-prob of each emitted token's position into `probs` (speculation is off for such jobs).
     pub n_probs: usize,
-    pub probs: std::sync::Arc<std::sync::Mutex<Vec<Vec<(u32, f32)>>>>,
+    pub probs: std::sync::Arc<std::sync::Mutex<Vec<TokenProbs>>>,
     /// Called with (reused, total) when the prompt starts being read and (total, total) when it's done (the Strata
     /// engine protocol's RESUME / PP lines).
     pub progress: Option<std::sync::Arc<dyn Fn(usize, usize) + Send + Sync>>,
@@ -83,18 +83,78 @@ pub fn spec_strata() -> bool {
     *V.get_or_init(|| std::env::var("BESPOKE_SPEC_STRATA").as_deref() == Ok("1")) || bespoke_cpu::ab_feature("specstrata")
 }
 
+/// log-probs recorded at one sampling position: the chosen token's exact full-softmax log-prob (a sampled token
+/// can be outside the top list) plus the pre-sampling top-`n` list.
+#[derive(Clone, Debug)]
+pub struct TokenProbs {
+    pub chosen: u32,
+    pub logprob: f32,
+    pub top: Vec<(u32, f32)>,
+}
+
+/// Top-`n` (token, log-probability) of a logit row (log-softmax over the whole row).
 pub fn top_logprobs(logits: &[f32], n: usize) -> Vec<(u32, f32)> {
-    let m = logits.iter().copied().filter(|x| x.is_finite()).fold(f32::NEG_INFINITY, f32::max);
-    let lse = m + logits.iter().filter(|x| x.is_finite()).map(|&x| ((x - m) as f64).exp()).sum::<f64>().ln() as f32;
-    let mut idx: Vec<u32> = (0..logits.len() as u32).filter(|&i| logits[i as usize].is_finite()).collect();
+    let (lse, mut idx) = lse_sorted(logits, n);
     let n = n.min(idx.len());
     if n == 0 {
         return vec![];
     }
-    idx.select_nth_unstable_by(n - 1, |&a, &b| logits[b as usize].total_cmp(&logits[a as usize]));
     idx.truncate(n);
     idx.sort_by(|&a, &b| logits[b as usize].total_cmp(&logits[a as usize]));
     idx.into_iter().map(|i| (i, logits[i as usize] - lse)).collect()
+}
+
+/// Top list plus the chosen token's log-prob (the OpenAI `logprobs` payload; `top_logprobs` may exclude it).
+pub fn token_logprobs(logits: &[f32], n: usize, chosen: u32) -> TokenProbs {
+    let (lse, mut idx) = lse_sorted(logits, n);
+    let n = n.min(idx.len());
+    idx.truncate(n);
+    idx.sort_by(|&a, &b| logits[b as usize].total_cmp(&logits[a as usize]));
+    let lp = |i: u32| logits[i as usize].max(f32::MIN) - lse;
+    TokenProbs { chosen, logprob: lp(chosen), top: idx.into_iter().map(|i| (i, lp(i))).collect() }
+}
+
+/// log-sum-exp over the finite entries + the top-`n` (by `total_cmp`) candidate ids (unordered).
+fn lse_sorted(logits: &[f32], n: usize) -> (f32, Vec<u32>) {
+    let m = logits.iter().copied().filter(|x| x.is_finite()).fold(f32::NEG_INFINITY, f32::max);
+    let lse = m + logits.iter().filter(|x| x.is_finite()).map(|&x| ((x - m) as f64).exp()).sum::<f64>().ln() as f32;
+    let mut idx: Vec<u32> = (0..logits.len() as u32).filter(|&i| logits[i as usize].is_finite()).collect();
+    if n > 0 && n < idx.len() {
+        idx.select_nth_unstable_by(n - 1, |&a, &b| logits[b as usize].total_cmp(&logits[a as usize]));
+    }
+    (lse, idx)
+}
+
+/// OpenAI `logprobs` / `top_logprobs` request params (llama.cpp clients send `logprobs` as an int, too).
+/// Returns (wanted, top-list size). `logprobs: false` wins over a stray `top_logprobs`.
+pub(crate) fn logprobs_request(req: &Value) -> (bool, usize) {
+    let lp = req.get("logprobs");
+    if lp.and_then(|v| v.as_bool()) == Some(false) {
+        return (false, 0);
+    }
+    let n = req
+        .get("top_logprobs")
+        .and_then(|v| v.as_u64())
+        .or_else(|| lp.and_then(|v| v.as_u64()))
+        .unwrap_or(0)
+        .min(20) as usize;
+    (lp.and_then(|v| v.as_bool()).unwrap_or(n > 0), n)
+}
+
+/// One OpenAI logprobs content entry: token piece, its logprob, bytes, top list (with the chosen token
+/// appended when the sampled token fell outside it, per OpenAI's "top_logprobs includes the chosen token").
+pub(crate) fn lp_entry(tok: &Tokenizer, tp: &TokenProbs, n_top: usize) -> Value {
+    let entry = |id: u32, lp: f32| {
+        let p = tok.decode(&[id]).unwrap_or_default();
+        json!({"token": p, "logprob": lp, "bytes": p.as_bytes()})
+    };
+    let mut e = entry(tp.chosen, tp.logprob);
+    let mut top: Vec<(u32, f32)> = tp.top.iter().take(n_top).copied().collect();
+    if n_top > 0 && !top.iter().any(|x| x.0 == tp.chosen) {
+        top.push((tp.chosen, tp.logprob));
+    }
+    e["top_logprobs"] = Value::Array(top.into_iter().map(|(t, l)| entry(t, l)).collect());
+    e
 }
 
 /// Generation statistics of the last job (for logs / headers).
@@ -695,7 +755,7 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
         }
         let tok = sample(&logits, &job.params, &generated, pos);
         if job.n_probs > 0 {
-            job.probs.lock().unwrap().push(top_logprobs(&logits, job.n_probs));
+            job.probs.lock().unwrap().push(token_logprobs(&logits, job.n_probs, tok));
         }
         if job.stop_ids.contains(&tok) {
             break;
@@ -858,12 +918,7 @@ pub(crate) fn now() -> u64 {
 /// Submit a job; returns the token receiver.
 pub(crate) type StatsSlot = std::sync::Arc<std::sync::Mutex<Option<JobStats>>>;
 
-fn submit(st: &AppState, prompt: Vec<u32>, params: SamplerParams, max_tokens: usize, constraint: Option<crate::constrain::Constraint>, images: Vec<Vec<u8>>)
-          -> Result<(tmpsc::UnboundedReceiver<Result<u32, String>>, StatsSlot), Response> {
-    submit_ext(st, prompt, params, max_tokens, constraint, 0, images).map(|(rx, stats, _)| (rx, stats))
-}
-
-pub(crate) type ProbsSlot = std::sync::Arc<std::sync::Mutex<Vec<Vec<(u32, f32)>>>>;
+pub(crate) type ProbsSlot = std::sync::Arc<std::sync::Mutex<Vec<TokenProbs>>>;
 
 pub(crate) fn submit_ext(st: &AppState, prompt: Vec<u32>, params: SamplerParams, max_tokens: usize,
                          constraint: Option<crate::constrain::Constraint>, n_probs: usize, images: Vec<Vec<u8>>)
@@ -984,7 +1039,18 @@ async fn chat(State(st): State<Arc<AppState>>, Json(req): Json<Value>) -> Respon
     let max_tokens = crate::request::clamp_max_tokens(max_tokens, n_prompt, st.n_ctx);
     let stops = stop_strings(&req);
     let stream = req.get("stream").and_then(|x| x.as_bool()).unwrap_or(false);
-    let (mut rx, stats) = match submit(&st, prompt, params, max_tokens, constraint, images) {
+    let (want_lp, n_top) = logprobs_request(&req);
+    if max_tokens == 0 {
+        // a zero-token generation never reaches the engine (no prefill, no sampling)
+        return Json(json!({
+            "id": format!("chatcmpl-{:x}", rand_id()), "object": "chat.completion", "created": now(), "model": st.model_name,
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": ""}, "finish_reason": "length"}],
+            "usage": usage_json(n_prompt, 0, &None)
+        }))
+        .into_response();
+    }
+    // n_probs >= 1 when logprobs are wanted: the worker records a position's probs only for n_probs > 0 jobs
+    let (mut rx, stats, probs) = match submit_ext(&st, prompt, params, max_tokens, constraint, if want_lp { n_top.max(1) } else { 0 }, images) {
         Ok(r) => r,
         Err(r) => return r,
     };
@@ -1002,11 +1068,19 @@ async fn chat(State(st): State<Arc<AppState>>, Json(req): Json<Value>) -> Respon
             let mut n_tool = 0usize;
             let mut n_gen = 0usize;
             let mut content_so_far = String::new();
+            // logprobs: the worker records a position's probs just before sending its token, so entry n_gen-1
+            // is complete when that token arrives; entries ride the next content / tool_call chunk
+            let probs2 = probs.clone();
+            let lp_pending: std::sync::Mutex<Vec<Value>> = std::sync::Mutex::new(vec![]);
             let chunk = |delta: Value, finish: Option<&str>| {
+                let mut choice = json!({"index": 0, "delta": delta, "finish_reason": finish});
+                let mut lp = lp_pending.lock().unwrap();
+                if !lp.is_empty() {
+                    choice["logprobs"] = json!({"content": lp.drain(..).collect::<Vec<Value>>()});
+                }
                 SseEvent::default().data(
-                    json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": model,
-                           "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
-                    .to_string(),
+                    json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [choice]})
+                        .to_string(),
                 )
             };
             let _ = etx.send(Ok(chunk(json!({"role": "assistant", "content": ""}), None)));
@@ -1048,6 +1122,12 @@ async fn chat(State(st): State<Arc<AppState>>, Json(req): Json<Value>) -> Respon
                 match msg {
                     Ok(t) => {
                         n_gen += 1;
+                        if want_lp {
+                            let p = probs2.lock().unwrap();
+                            if let Some(tp) = p.get(n_gen - 1) {
+                                lp_pending.lock().unwrap().push(lp_entry(&st2.tok, tp, n_top));
+                            }
+                        }
                         let txt = detok.push(&st2.tok, t);
                         emit(parser.feed(&txt), &mut n_tool, &mut content_so_far, &mut stopped);
                         if stopped {
@@ -1121,9 +1201,15 @@ async fn chat(State(st): State<Arc<AppState>>, Json(req): Json<Value>) -> Respon
         finish = "tool_calls";
     }
     let timings = timings_json(&stats.lock().unwrap());
+    let mut choice = json!({"index": 0, "message": msg, "finish_reason": finish});
+    if want_lp {
+        // one entry per emitted token, plus the EOS that ended generation (OpenAI includes it in content)
+        let p = probs.lock().unwrap();
+        choice["logprobs"] = json!({"content": p.iter().map(|tp| lp_entry(&st.tok, tp, n_top)).collect::<Vec<Value>>(), "refusal": Value::Null});
+    }
     Json(json!({
         "id": id, "object": "chat.completion", "created": created, "model": model,
-        "choices": [{"index": 0, "message": msg, "finish_reason": finish}],
+        "choices": [choice],
         "usage": usage_json(n_prompt, ids.len(), &stats.lock().unwrap()),
         "timings": timings
     }))
@@ -1139,6 +1225,10 @@ async fn completions(State(st): State<Arc<AppState>>, Json(req): Json<Value>) ->
         Ok(p) => p,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
+    if prompt.is_empty() {
+        // an empty prompt feeds nothing: no prefill row, so the worker could never produce a first token
+        return err(StatusCode::BAD_REQUEST, "empty prompt");
+    }
     let n_prompt = prompt.len();
     if n_prompt >= st.n_ctx {
         return overflow(n_prompt, st.n_ctx);
@@ -1147,7 +1237,16 @@ async fn completions(State(st): State<Arc<AppState>>, Json(req): Json<Value>) ->
     let max_tokens = req.get("max_tokens").and_then(|x| x.as_u64()).map(|x| x as usize).unwrap_or(16);
     let max_tokens = crate::request::clamp_max_tokens(max_tokens, n_prompt, st.n_ctx);
     let stops = stop_strings(&req);
-    let (mut rx, stats) = match submit(&st, prompt, params, max_tokens, None, Vec::new()) {
+    let (want_lp, n_top) = logprobs_request(&req);
+    if max_tokens == 0 {
+        return Json(json!({
+            "id": format!("cmpl-{:x}", rand_id()), "object": "text_completion", "created": now(), "model": st.model_name,
+            "choices": [{"index": 0, "text": "", "finish_reason": "length"}],
+            "usage": usage_json(n_prompt, 0, &None)
+        }))
+        .into_response();
+    }
+    let (mut rx, stats, probs) = match submit_ext(&st, prompt, params, max_tokens, None, if want_lp { n_top.max(1) } else { 0 }, Vec::new()) {
         Ok(r) => r,
         Err(r) => return r,
     };
@@ -1164,9 +1263,44 @@ async fn completions(State(st): State<Arc<AppState>>, Json(req): Json<Value>) ->
         text.truncate(cut);
         finish = "stop";
     }
+    let mut choice = json!({"index": 0, "text": text, "finish_reason": finish});
+    if want_lp {
+        // llama.cpp / OpenAI text-completion logprobs shape; the entry past the last emitted token is the
+        // EOS that ended generation (llama.cpp semantics: its distribution is recorded as well)
+        let p = probs.lock().unwrap();
+        let mut offs: Vec<usize> = Vec::with_capacity(ids.len() + 1);
+        let mut cur = 0usize;
+        for i in 0..ids.len() {
+            offs.push(cur);
+            cur = st.tok.decode(&ids[..=i]).unwrap_or_default().len();
+        }
+        offs.push(cur);
+        let top_maps: Vec<Value> = p
+            .iter()
+            .map(|tp| {
+                let mut m = serde_json::Map::new();
+                let mut push = |id: u32, lp: f32| {
+                    m.insert(st.tok.decode(&[id]).unwrap_or_default(), json!(lp));
+                };
+                for &(t, l) in tp.top.iter().take(n_top) {
+                    push(t, l);
+                }
+                if n_top == 0 || !tp.top.iter().take(n_top).any(|x| x.0 == tp.chosen) {
+                    push(tp.chosen, tp.logprob);
+                }
+                Value::Object(m)
+            })
+            .collect();
+        choice["logprobs"] = json!({
+            "tokens": p.iter().map(|tp| st.tok.decode(&[tp.chosen]).unwrap_or_default()).collect::<Vec<String>>(),
+            "token_logprobs": p.iter().map(|tp| tp.logprob).collect::<Vec<f32>>(),
+            "top_logprobs": top_maps,
+            "text_offset": offs,
+        });
+    }
     Json(json!({
         "id": format!("cmpl-{:x}", rand_id()), "object": "text_completion", "created": now(), "model": st.model_name,
-        "choices": [{"index": 0, "text": text, "finish_reason": finish}],
+        "choices": [choice],
         "usage": usage_json(n_prompt, ids.len(), &stats.lock().unwrap()),
         "timings": timings_json(&stats.lock().unwrap())
     }))

@@ -675,3 +675,71 @@
   Known edges (accepted): takeover of an idle sequence that diverges before its oldest checkpoint resets the
   slot and re-prefills (checkpoint headroom can force this under churn); the host pool is a hard cap - beyond
   it the ladder drops the LRU sequence (client re-prefills); parked sequences hold no VRAM, detached ones do.
+
+## L-012 · M10: serve final audit - logprobs, edge guards, the first real speculation round, spec=2 MOE fidelity
+
+- **Date:** 2026-11-26
+- **Change:** final audit + polish pass over `src/serve.rs` and `sdk/serve` (plan: stage 12). Full review of
+  serve/worker/engine-hot/kv/gpu/tune/vision paths for leaks, panics reachable from HTTP input, and NaN
+  comparators: KV bookkeeping clean (every drop/park path releases pages/states/pins; `unpark`'s `alloc_page`
+  is guarded by a prior `ensure!`), tune `save()` dirty-gated, no per-request allocs in vision; the only
+  `partial_cmp` uses are `SparseProbe`/profile debug sorts (logprob paths use `total_cmp`). What the review
+  then found and fixed, with the live smokes that proved each (five serve bugs + one engine bug):
+  (a) **the first real speculation round under serve panicked the worker**: `if let (Some(anchor), Some(sp)) =
+  (active[0].pending, e.borrow().spec)` keeps the `RefCell` borrow alive for the whole block (edition 2021
+  scrutinee temporaries), and `spec_round` takes `borrow_mut` inside it -> `AlreadyBorrowed`. L-006..L-011
+  smokes never hit a spec round under serve (repeat prompts never attach spec; the fresh-prompt requests died
+  silently, clients just saw the stream end). Fix: hoist `let sp_now = e.borrow().spec;` to its own statement.
+  Regression coverage now lives in every fresh-conversation live request (draft counts > 0 in job lines, no panic);
+  (b) a worker-thread panic left `Health::Ready` forever, so every later request answered 500 "engine worker
+  stopped" - `sdk/serve` `contract::engine()` now wraps the worker call in `catch_unwind` -> `Health::Failed`
+  (503 + clear error) instead of a zombie engine;
+  (c) `/v1/completions` with an empty `prompt` admitted a job with no prefill row and no pending token - the
+  worker spun forever -> 400 at the handler plus a defensive no-progress finish in the worker's idle branch;
+  (d) `max_tokens: 0` emitted one token (both endpoints) -> immediate empty response, `finish_reason: length`,
+  no engine submit;
+  (e) **OpenAI `logprobs` / `top_logprobs` were silently ignored on `/v1/chat/completions` and
+  `/v1/completions`** (only llama.cpp `/completion n_probs` worked): `sdk/serve` now records each emitted
+  token's distribution pre-sampling (`TokenProbs { chosen, logprob, top }`, chosen logprob recorded exactly so
+  a sampled token outside the top-N still reports it), serves the OpenAI shapes - chat non-stream
+  `logprobs.content` (+`refusal`), chat stream per-chunk `logprobs` riding the content batching, completions
+  `{tokens, token_logprobs, top_logprobs, text_offset}` - tops capped at 20, `logprobs:false` wins,
+  `top_logprobs: 0` -> entries with empty top lists, and the llama.cpp backend now reads the exact chosen
+  logprob from `n_probs` instead of a -1e9 fallback. The terminating token keeps its distribution (llama.cpp
+  semantics). Speculation is off for logprob jobs (the `cands_ok` gate), so verify rows never need probs;
+  (f) **engine, spec bit-fidelity**: with the L-011 grouped-MOE default ON, `spec-check --widths 0,3` failed on
+  `deep.tokens` and `long.tokens` (2/64 greedy positions, near-tie flips, top-1 margins 0.13/0.04; L-011's run
+  had passed - the tuner's nb-dependent vocab-head choice drifts which kernels n=1 vs n=k pick, and only the
+  MOE grouped *dispatch* is row-count-sensitive; `CHERRY_MOE7=0` -> bit-identical, `CHERRY_MMV7=0` alone ->
+  still fails). Mechanism: `mmv7_moe` sums routed experts in a different order than the per-row `mmv_moe` solo
+  path, so verify rows were not bit-identical to the solo step's rows - exactly what `mmv_l` already guards for
+  dense (chunk=1/nb=1 when spec==2); the guard just never existed for the MOE visit. Fix: `grouped &&= k.spec != 2`.
+  Cost: none - at verify row counts the ungrouped arm is *faster* (W=3 stream 14.1 vs 16.2 ms/step); genuine
+  multi-request decode batches keep grouped MOE. kernel-kb:
+  `records/2026-11-26_mmv7-moe-spec-verify-exemption_attempt02.md` + deadends line. Gate lesson: multi-check runs
+  its microbatches at >= `gemm_min` rows (prefill family) and decode-check compares equal-shape reps - neither
+  ever compared an n>=2 *decode-kernel* batch against solo rows; spec-check is the only cross-shape bit gate.
+- **Measured (6900 XT, final binary, mmv7/MOE7 default ON, ~1k-context prompts, `CHERRY_SERVE_TIME=1` window
+  accounting kept in `serve.rs`):** the L-011 note "14-15 tok/s aggregate at n=2..4" was prefill- and
+  harness-dominated (long multi-turn prefills + parking rounds in that smoke), not a scheduler or microbatch
+  bottleneck. Steady state: solo decode **74.5-80.2 tok/s** (13.4-13.7 ms/tick, matches `bench-depth`); solo +
+  speculation (fresh conversation, W=3): **61.5-80.2 tok/s** text-dependent (accept 40-51 %, spec-check stream
+  70.9 tok/s); two-row batched decode tick **21.3-23.2 ms** = **86-94 tok/s aggregate** (only **+16-26 %** over
+  solo: on this card the batched GEMM families save far less bandwidth than solo steps' launch+overhead share,
+  so batching is weak but never harmful); wall aggregates incl. interleaved prefill (870-880 t/s solo,
+  425-496 t/s behind decode at 256 rows/tick): n=1 48.0, n=2 50.0, n=3 47.8, n=4 48.9 tok/s. `bench-depth
+  --seqs 2` is NOT a microbatched timing (24.8 ms = two sequential solo steps) - don't read batch numbers off it.
+- **Gates (final binary, pinned env, mmv7/MOE7 ON, all exit 0):** G1 selftest + `selftest --filter vision` 6/6;
+  G3 `multi-check --len 64 --chunk 16` (3 corpora; every microbatch bit-identical, max |dlogit| 0.000e0 - the
+  default `--chunk 32` x 3 files exceeds the NOUT=64 scratch, a harness invocation limit, not the engine),
+  `decode-check` x 2 fresh processes all reps identical; G4 `state-check` + `park-check` 12/12;
+  `spec-check --prompt 300 --steps 64 --widths 0,3` on `long` **and** `deep`: 0 mismatches, greedy streams
+  bit-identical (was 2/64 on `deep` pre-fix). `cargo test -p bespoke-sdk-serve` 18/18. Live final-binary smoke:
+  fresh-conversation solo request drafts/accepts (draft 175 accept 90, 80.2 tok/s), n=2/3/4 ladders clean,
+  stream cancellation mid-SSE clean, logprobs shapes/counts/mass verified on chat + stream + completions +
+  llama.cpp backend, `--no-draft` boots with **1310** KV pages (vs 1088 with the drafter).
+- **Verdict:** **ADOPTED** - serve is audited clean; 6 bugs fixed with the first live coverage of the spec round
+  itself; OpenAI logprobs across both endpoints + streaming; throughput answer for L-011 on record.
+  Known edges (accepted): `/v1/completions` has no streaming endpoint (chat streams; llama.cpp backend
+  passthrough unchanged); array-valued `prompt` on `/v1/completions` is a 400 by design (single-user scope);
+  logprob jobs never speculative (`cands_ok`); KV pages 1088 with drafter / 1310 with `--no-draft` (see serve boot line).

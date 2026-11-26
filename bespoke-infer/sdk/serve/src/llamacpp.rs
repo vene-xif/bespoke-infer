@@ -124,14 +124,12 @@ pub async fn completion(State(st): State<Arc<AppState>>, Json(req): Json<Value>)
         json!({"id": id, "token": p, "bytes": p.as_bytes(), "logprob": lp})
     };
     // One entry per generated position (an EOS that ended generation still has its distribution recorded).
+    // `chosen` is the sampled token itself (recorded by the worker), so the entry's own logprob is exact.
     let completion_probabilities: Vec<Value> = probs
         .iter()
-        .enumerate()
-        .map(|(i, top)| {
-            let id = ids.get(i).copied().or_else(|| st.eos_ids.first().copied()).unwrap_or(0);
-            let lp = top.iter().find(|x| x.0 == id).map(|x| x.1).unwrap_or(f32::NEG_INFINITY);
-            let mut e = entry(id, if lp.is_finite() { lp } else { -1e9 });
-            e["top_logprobs"] = Value::Array(top.iter().map(|&(t, l)| entry(t, l)).collect());
+        .map(|tp| {
+            let mut e = entry(tp.chosen, if tp.logprob.is_finite() { tp.logprob } else { -1e9 });
+            e["top_logprobs"] = Value::Array(tp.top.iter().map(|&(t, l)| entry(t, l)).collect());
             e
         })
         .collect();
