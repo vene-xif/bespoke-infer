@@ -346,3 +346,64 @@ none
 - **Reopen if:** a regenerated model changes the attention layout, KV format, Hadamard sizes or YaRN params, or
   single-token decode needs timing/tuning instead of correctness.
 - **Commit:** n/a (supervisor commits)
+
+---
+
+## L-009 · W5.3 Dense FFN half + layers 0-3 chained end to end (single-token decode)
+
+- **Date:** 2026-11-26
+- **Change:** Added `shaders/ffn_norm.comp` (raw + weighted RMSNorm) and `shaders/ffn_swiglu.comp`, plus
+  `src/ffn.rs` (`FfnHalf::record`) and `src/layer.rs` (`Decoder::decode_layer`: GDN or attention half followed by
+  the FFN half, all dispatches in **one command buffer per token**). `gdn.rs`/`attn.rs` were refactored into
+  record-only `GdnHalf`/`AttnHalf` runners with the same kernels and push layouts as L-007/L-008; their CLI checks
+  still submit one CB per token and print the old tables. `layer-check` gained `--part ffn` (dump-fed
+  `attn_residual`, every FFN intermediate compared) and `--part chain --layers 0-3` (embedding → layers 0..3 with
+  our own outputs feeding the next layer, GDN state and q8_0 KV carried over 24 positions). `--layers` now accepts
+  inclusive ranges (`0-3`). All scratch stays `Place::Device` (GTT hand-off is stale on gfx803, L-007).
+  Kernel record: this entry (kernel-kb lives outside this worktree's edit scope).
+- **Hypothesis:** the fork's dense-FFN graph is a plain Qwen-style SwiGLU block with no clamp/scale, so an f32 port
+  with `MatVec` projections matches every dump within 5e-3, and chaining four layers with our own intermediates
+  stays within 1e-2 on `l_out-0..3`.
+- **Setup:** CHERRY `cargo build --release -p aux-sensenova-vulkan` clean, no warnings; binary copied to AUX1
+  `~/sensenova/bin/` (sha256 `bdaac3ca034bc35bed671521fecb38edd4e9930e26a391c3e59abd44674948b3` on both hosts),
+  card A (`06:00.0`), refs `~/sensenova/refs/layers`, pinned GGUF, `timeout 600`, **10 fresh processes each**,
+  plus one `--part gdn` and one `--part attn --layers 3` regression. No GPU hang.
+- **Result:** **10/10 PASS** for `--part ffn --layers 0,1,2,3` (7 tensors × 24 positions × 4 layers each) and
+  **10/10 PASS** for `--part chain --layers 0-3` (8 tensors × 24 positions each). Worst rel_l2 over all 10 runs:
+
+  | FFN tensor (dump name) | worst rel_l2 | Chain tensor | worst rel_l2 |
+  |---|---:|---|---:|
+  | `norm-N#3` / `norm-3#4` (raw post norm) | 1.735e-3 | `attn_residual-0` | 1.942e-6 |
+  | `attn_post_norm-N` | 8.167e-4 | `attn_residual-1` | 9.559e-7 |
+  | `ffn_gate-N` | 7.404e-4 | `attn_residual-2` | 2.356e-4 |
+  | `ffn_up-N` | 7.866e-4 | `attn_residual-3` | 6.312e-4 |
+  | `ffn_swiglu-N` | 1.083e-3 | `l_out-0` | 1.844e-6 |
+  | `ffn_out-N` | 1.052e-3 | `l_out-1` | 2.033e-4 |
+  | `l_out-N` | 3.622e-4 | `l_out-2` | 6.073e-4 |
+  | | | `l_out-3` | 6.686e-4 |
+
+  FFN overall worst **1.735e-3** (2.9x inside 5e-3); chain overall worst **6.686e-4** (15x inside 1e-2).
+  Individual fresh-process worsts vary between ~1e-7 and ~2e-3 with no failures; the comparator rejects non-finite
+  values on either side (`bad=0` in every compared row). Regressions on the same binary: `--part gdn` PASS
+  (24 tensors, worst 3.081e-6, unchanged) and `--part attn --layers 3` PASS (17 tensors, worst 1.573e-3,
+  unchanged).
+- **Fork semantics pinned:** `attn_residual → RMSNorm(eps=1e-6) × post_attention_norm.weight → attn_post_norm`;
+  the GGUF name is `blk.N.post_attention_norm.weight` (F32[4096]), not `attn_post_norm.weight`. The fork's raw
+  `norm` callback is `norm-N#3` for GDN layers 0-2 but `norm-3#4` for the full-attention layer 3 (`#2/#3` are its
+  Q/K norms). `ffn_gate.weight` (4096×12288) and `ffn_up.weight` (4096×12288) are independent mat-vecs from the
+  same normalized row (Q5_K on layers 0-3); `ffn_swiglu = silu(gate) × up` (`ggml_swiglu_split`, gate = src0,
+  up = src1, no clamp: `swiglu_clamp_shexp` is all zero); `ffn_down.weight` (12288×4096, Q6_K on layers 0-3)
+  produces `ffn_out`; `l_out = ffn_out + attn_residual` with no cvec adapter and no scaling. `eps` comes from
+  `sensenova_loop.attention.layer_norm_rms_epsilon` = 9.999999974752427e-7.
+- **Bugs found and fixed, in pipeline order:** (1) the post-attention norm weight was first looked up under the
+  fork's C++ member name `attn_post_norm.weight` and panicked — the GGUF name is `post_attention_norm.weight`;
+  (2) the raw-norm dump suffix differs on layer 3 (`norm-3#4`, not `#3`), which first tripped a shape assertion;
+  (3) during the `AttnHalf` refactor the Q/K/V mat-vecs were wired to the raw layer input instead of the norm
+  output — this left `attn_norm` correct while `Qcur_full`/`Kcur`/`Vcur` were off by 0.27-0.80 and broke the chain
+  at layer 3; restored `buf.norm.at(nbase)` as the mat-vec source; (4) the CLI parser only accepted comma lists,
+  so `--layers 0-3` now parses inclusive ranges.
+- **Verdict:** ADOPTED as a correctness oracle for the dense FFN half and the four-layer chain. This result covers
+  single-token decode of plain layers 0..3 only: no loop/mHC, prefill, batching, logits or performance path.
+- **Reopen if:** a regenerated model changes FFN layout/quant types, norms, residual semantics or dump naming, or
+  chained decode needs timing/tuning rather than correctness.
+- **Commit:** n/a (supervisor commits)

@@ -11,6 +11,8 @@ pub mod tables;
 pub mod selftest;
 pub mod gdn;
 pub mod attn;
+pub mod ffn;
+pub mod layer;
 
 pub mod spirv {
     include!(concat!(env!("OUT_DIR"), "/spirv.rs"));

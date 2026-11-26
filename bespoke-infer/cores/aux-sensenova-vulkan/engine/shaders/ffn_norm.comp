@@ -1,0 +1,33 @@
+#version 460
+// FFN input norm: RMSNorm of the 4096-wide residual with eps=1e-6, writing both the raw normalized values
+// (the fork's `norm` callback point) and the weighted `attn_post_norm` tensor.
+#include "common.glsl"
+layout(local_size_x = 64) in;
+
+layout(push_constant, scalar) uniform P {
+    uint64_t x, w, y, raw;
+    float eps;
+} p;
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint64_t base = uint64_t(gid / 4096u) * 4096u;
+    uint pos = gid % 4096u;
+    float v[64];
+    uint n = 0;
+    for (uint i = pos; i < 4096u; i += 64u) {
+        v[n++] = ldf(p.x, base + i);
+    }
+    float ss = 0.0;
+    for (uint i = 0u; i < n; ++i) {
+        ss += v[i] * v[i];
+    }
+    ss = wg_sum(ss);
+    float denom = sqrt(ss / 4096.0 + p.eps);
+    for (uint i = 0u; i < n; ++i) {
+        uint k = pos + i * 64u;
+        float val = v[i] / denom;
+        stf(p.raw, base + k, val);
+        stf(p.y, base + k, val * ldf(p.w, k));
+    }
+}

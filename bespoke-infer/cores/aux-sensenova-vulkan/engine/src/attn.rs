@@ -2,13 +2,14 @@
 //! activation dumps. No loop/mHC, no FFN, no prefill. Q8_0 K/V live in the one-slot KV pool; every intermediate
 //! is device-local memory so GPU→GPU hand-offs cannot be stale on gfx803.
 
-use crate::gpu::{self, Arena, Gpu, Instance, Place, Push, Rec, Slice};
+use crate::gpu::{self, Arena, Gpu, Instance, Pipe, Place, Push, Rec, Slice};
 use crate::matvec::MatVec;
 use crate::pools::{KvKind, Pools};
 use crate::weights::Weights;
 use anyhow::{bail, ensure, Result};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 const TOL: f64 = 5e-3;
 const EPS: f32 = 1e-6;
@@ -66,29 +67,29 @@ struct Ref {
 }
 
 /// All device-local scratch for one token. Addresses go into Vulkan push constants; host reads after the fence.
-struct Buf {
-    hidden: Slice,
-    norm: Slice,
-    qkv: Slice,
-    q: Slice,
-    gate: Slice,
-    k: Slice,
-    v: Slice,
-    qnorm: Slice,
-    qnorm_raw: Slice,
-    knorm: Slice,
-    knorm_raw: Slice,
-    qrope: Slice,
-    krope: Slice,
-    qrot: Slice,
-    krot: Slice,
-    vrot: Slice,
-    attn_rot: Slice,
-    attn: Slice,
-    gate_sig: Slice,
-    gated: Slice,
-    lin_out: Slice,
-    residual: Slice,
+pub(crate) struct Buf {
+    pub(crate) hidden: Slice,
+    pub(crate) norm: Slice,
+    pub(crate) qkv: Slice,
+    pub(crate) q: Slice,
+    pub(crate) gate: Slice,
+    pub(crate) k: Slice,
+    pub(crate) v: Slice,
+    pub(crate) qnorm: Slice,
+    pub(crate) qnorm_raw: Slice,
+    pub(crate) knorm: Slice,
+    pub(crate) knorm_raw: Slice,
+    pub(crate) qrope: Slice,
+    pub(crate) krope: Slice,
+    pub(crate) qrot: Slice,
+    pub(crate) krot: Slice,
+    pub(crate) vrot: Slice,
+    pub(crate) attn_rot: Slice,
+    pub(crate) attn: Slice,
+    pub(crate) gate_sig: Slice,
+    pub(crate) gated: Slice,
+    pub(crate) lin_out: Slice,
+    pub(crate) residual: Slice,
 }
 
 impl Buf {
@@ -119,6 +120,155 @@ impl Buf {
             lin_out: b(t * 4096)?,
             residual: b(t * 4096)?,
         })
+    }
+}
+
+/// Record-only full-attention half; the caller owns the command buffer and submission. One scratch set holds all
+/// 24 token rows (indexed by `pos`), while KV state lives in this execution's `Pools` slot.
+pub(crate) struct AttnHalf<'a> {
+    g: &'a Gpu,
+    w: &'a Weights,
+    pools: &'a Pools,
+    mv: &'a MatVec<'a>,
+    _arena: Arena,
+    buf: Buf,
+    _h_arena: Arena,
+    h256s: Slice,
+    h64s: Slice,
+    norm4: Arc<Pipe>,
+    split: Arc<Pipe>,
+    qknorm: Arc<Pipe>,
+    rope: Arc<Pipe>,
+    rope_k: Arc<Pipe>,
+    kvq: Arc<Pipe>,
+    decode: Arc<Pipe>,
+    gate: Arc<Pipe>,
+    had256: Arc<Pipe>,
+    had64: Arc<Pipe>,
+    add: Arc<Pipe>,
+}
+
+impl<'a> AttnHalf<'a> {
+    pub(crate) fn new(g: &'a Gpu, w: &'a Weights, pools: &'a Pools, mv: &'a MatVec<'a>) -> Result<AttnHalf<'a>> {
+        let mut arena = Arena::new(Place::Device, 0);
+        let buf = Buf::alloc(g, &mut arena)?;
+        // The fork rotates Q/K by H256 and V by H64 before quantizing into the q8_0 KV cache, and unrotates the
+        // attention result by H64. Upload the same orthonormal matrices (H*H = I).
+        let mut h_arena = Arena::new(Place::Device, 0);
+        let h256 = hadamard(256);
+        let h64 = hadamard(64);
+        let h256s = h_arena.alloc(g, h256.len() * 4)?;
+        let h64s = h_arena.alloc(g, h64.len() * 4)?;
+        h256s.write(0, &h256);
+        h64s.write(0, &h64);
+        Ok(AttnHalf {
+            g,
+            w,
+            pools,
+            mv,
+            _arena: arena,
+            buf,
+            _h_arena: h_arena,
+            h256s,
+            h64s,
+            norm4: g.pipe("attn_norm", &[])?,
+            split: g.pipe("attn_split", &[])?,
+            qknorm: g.pipe("attn_qknorm", &[])?,
+            rope: g.pipe("attn_rope", &[16])?,
+            rope_k: g.pipe("attn_rope", &[4])?,
+            kvq: g.pipe("attn_kvq", &[])?,
+            decode: g.pipe("attn_decode", &[])?,
+            gate: g.pipe("attn_gate", &[])?,
+            had256: g.pipe("attn_hadamard", &[256])?,
+            had64: g.pipe("attn_hadamard", &[64])?,
+            add: g.pipe("attn_add", &[])?,
+        })
+    }
+
+    pub(crate) fn buf(&self) -> &Buf {
+        &self.buf
+    }
+
+    pub(crate) fn residual_slice(&self, pos: usize) -> Slice {
+        self.buf.residual.sub(pos * 4096 * 4, 4096 * 4)
+    }
+
+    pub(crate) fn reset(&self, rec: &mut Rec) -> Result<()> {
+        let (_, k_off) = self.pools.kv_offset(LAYER, KvKind::K, 0)?;
+        let (_, v_off) = self.pools.kv_offset(LAYER, KvKind::V, 0)?;
+        let kslot = self.pools.kv[0].sub(k_off, self.pools.ctx as usize * 1088);
+        let vslot = self.pools.kv[1].sub(v_off, self.pools.ctx as usize * 1088);
+        rec.fill(self.g, &kslot, kslot.bytes, 0);
+        rec.fill(self.g, &vslot, vslot.bytes, 0);
+        Ok(())
+    }
+
+    /// Append this layer's attention half; `x` is the device address of one 4096-float layer input.
+    /// Returns the device address of `attn_residual` at token `pos`.
+    pub(crate) fn record(&self, rec: &mut Rec, layer: usize, pos: usize, x: u64) -> Result<u64> {
+        let p = format!("blk.{}.", Weights::physical_block(layer));
+        let wnorm = self.w.get(&format!("{p}attn_norm.weight"));
+        let wq = tref(self.w, &format!("{p}attn_q.weight"));
+        let wk = tref(self.w, &format!("{p}attn_k.weight"));
+        let wv = tref(self.w, &format!("{p}attn_v.weight"));
+        let wqnorm = self.w.get(&format!("{p}attn_q_norm.weight"));
+        let wknorm = self.w.get(&format!("{p}attn_k_norm.weight"));
+        let wo = tref(self.w, &format!("{p}attn_output.weight"));
+        let buf = &self.buf;
+
+        // Fork YaRN hparams: factor 2, orig ctx 262144, base 1e7, beta_fast 32, beta_slow 1 -> corr dims [14,22].
+        // llama-context.cpp cancels get_mscale(2) in cparams.yarn_attn_factor; rope_yarn's own mscale of
+        // 1 + 0.1*ln(2) is therefore the only magnitude scaling (the shader applies it internally).
+        let attn_factor = 1.0f32;
+        let rope_push = Push::new()
+            .p(buf.qnorm.addr).p(buf.qrope.addr).u(pos as u32)
+            .f(0.5).f(1.0).f(attn_factor).f(1e7f64.powf(-2.0 / 64.0) as f32)
+            .f(14.0).f(22.0);
+
+        let nbase = pos * 4096 * 4;
+        let kbase = pos * 1024 * 4;
+        let np = Push::new().p(x).p(wnorm.addr).p(buf.norm.at(nbase)).f(EPS).u(0);
+        rec.dispatch(self.g, &self.norm4, &np, (4096 / 64, 1, 1));
+        self.mv.record(rec, &wq, buf.norm.at(nbase), buf.qkv.at(pos * 8192 * 4))?;
+        self.mv.record(rec, &wk, buf.norm.at(nbase), buf.k.at(kbase))?;
+        self.mv.record(rec, &wv, buf.norm.at(nbase), buf.v.at(kbase))?;
+        let sp = Push::new().p(buf.qkv.addr).p(buf.q.addr).p(buf.gate.addr).u(pos as u32);
+        rec.dispatch(self.g, &self.split, &sp, (4096 / 64, 1, 1));
+
+        let qnp = Push::new().p(buf.q.addr).p(wqnorm.addr).p(buf.qnorm.addr).p(buf.qnorm_raw.addr)
+            .f(EPS).u(pos as u32).u(16);
+        rec.dispatch(self.g, &self.qknorm, &qnp, (16 * 256 / 64, 1, 1));
+        let knp = Push::new().p(buf.k.addr).p(wknorm.addr).p(buf.knorm.addr).p(buf.knorm_raw.addr)
+            .f(EPS).u(pos as u32).u(4);
+        rec.dispatch(self.g, &self.qknorm, &knp, (4 * 256 / 64, 1, 1));
+
+        rec.dispatch(self.g, &self.rope, &rope_push, (16, 1, 1));
+        let kr = Push::new().p(buf.knorm.addr).p(buf.krope.addr).u(pos as u32)
+            .f(0.5).f(1.0).f(attn_factor).f(1e7f64.powf(-2.0 / 64.0) as f32).f(14.0).f(22.0);
+        rec.dispatch(self.g, &self.rope_k, &kr, (4, 1, 1));
+
+        let qh = Push::new().p(buf.qrope.addr).p(self.h256s.addr).p(buf.qrot.addr).u(pos as u32);
+        rec.dispatch(self.g, &self.had256, &qh, (16, 1, 1));
+        let kh = Push::new().p(buf.krope.addr).p(self.h256s.addr).p(buf.krot.addr).u(pos as u32);
+        rec.dispatch(self.g, &self.had256, &kh, (4, 1, 1));
+        let vh = Push::new().p(buf.v.addr).p(self.h64s.addr).p(buf.vrot.addr).u(pos as u32);
+        rec.dispatch(self.g, &self.had64, &vh, (4, 1, 1));
+
+        let kp = Push::new().p(buf.krot.addr).p(buf.vrot.addr).p(self.pools.kv[0].addr).p(self.pools.kv[1].addr).u(pos as u32);
+        rec.dispatch(self.g, &self.kvq, &kp, (1, 1, 1));
+
+        let ap = Push::new().p(buf.qrot.addr).p(self.pools.kv[0].addr).p(self.pools.kv[1].addr).p(buf.attn_rot.addr)
+            .u(pos as u32).f(1.0 / 16.0);
+        rec.dispatch(self.g, &self.decode, &ap, (16, 1, 1));
+        let ah = Push::new().p(buf.attn_rot.addr).p(self.h64s.addr).p(buf.attn.addr).u(pos as u32);
+        rec.dispatch(self.g, &self.had64, &ah, (16, 1, 1));
+
+        let gp = Push::new().p(buf.gate.addr).p(buf.attn.addr).p(buf.gate_sig.addr).p(buf.gated.addr).u(pos as u32);
+        rec.dispatch(self.g, &self.gate, &gp, (4096 / 64, 1, 1));
+        self.mv.record(rec, &wo, buf.gated.at(nbase), buf.lin_out.at(nbase))?;
+        let rp = Push::new().p(buf.lin_out.at(nbase)).p(x).p(buf.residual.at(nbase)).u(0);
+        rec.dispatch(self.g, &self.add, &rp, (4096 / 64, 1, 1));
+        Ok(buf.residual.at(nbase))
     }
 }
 
@@ -213,63 +363,19 @@ pub fn run(device: &str, model: &Path, refs_dir: &Path, layers: &[usize], part: 
     refs.need(&format!("norm-{LAYER}#2"))?;
     refs.need(&format!("norm-{LAYER}#3"))?;
 
-    let mut scratch = Arena::new(Place::Device, 0);
-    let buf = Buf::alloc(&g, &mut scratch)?;
-    // The fork rotates Q/K by H256 and V by H64 before quantizing into a q8_0 KV cache, and rotates the
-    // attention result back by H64. Upload the same orthonormal matrices (H*H = I).
-    let mut h_arena = Arena::new(Place::Device, 0);
-    let h256 = hadamard(256);
-    let h64 = hadamard(64);
-    let h256s = h_arena.alloc(&g, h256.len() * 4)?;
-    let h64s = h_arena.alloc(&g, h64.len() * 4)?;
-    h256s.write(0, &h256);
-    h64s.write(0, &h64);
-    let norm4 = g.pipe("attn_norm", &[])?;
-    let split = g.pipe("attn_split", &[])?;
-    let qknorm = g.pipe("attn_qknorm", &[])?;
-    let rope = g.pipe("attn_rope", &[16])?;
-    let rope_k = g.pipe("attn_rope", &[4])?;
-    let kvq = g.pipe("attn_kvq", &[])?;
-    let decode = g.pipe("attn_decode", &[])?;
-    let gate = g.pipe("attn_gate", &[])?;
-    let had256 = g.pipe("attn_hadamard", &[256])?;
-    let had64 = g.pipe("attn_hadamard", &[64])?;
-    let add = g.pipe("attn_add", &[])?;
-
-    let p = format!("blk.{}.", Weights::physical_block(LAYER));
-    let wnorm = w.get(&format!("{p}attn_norm.weight"));
-    let wq = tref(&w, &format!("{p}attn_q.weight"));
-    let wk = tref(&w, &format!("{p}attn_k.weight"));
-    let wv = tref(&w, &format!("{p}attn_v.weight"));
-    let wqnorm = w.get(&format!("{p}attn_q_norm.weight"));
-    let wknorm = w.get(&format!("{p}attn_k_norm.weight"));
-    let wo = tref(&w, &format!("{p}attn_output.weight"));
-    let (_, kv_k_off) = pools.kv_offset(LAYER, KvKind::K, 0)?;
-    let (_, kv_v_off) = pools.kv_offset(LAYER, KvKind::V, 0)?;
-    let kslot = pools.kv[0].sub(kv_k_off, pools.ctx as usize * 1088);
-    let vslot = pools.kv[1].sub(kv_v_off, pools.ctx as usize * 1088);
+    let half = AttnHalf::new(&g, &w, &pools, &mv)?;
+    let buf = half.buf();
 
     // Reset this execution's KV slot to a known state before stepping positions 0..23.
     let mut rec = Rec::new(&g, false)?;
     rec.begin(&g, false)?;
-    rec.fill(&g, &kslot, kslot.bytes, 0);
-    rec.fill(&g, &vslot, vslot.bytes, 0);
+    half.reset(&mut rec)?;
     rec.end(&g)?;
     let f = g.fence()?;
     gpu::submit(&g, g.cq, rec.cb, f)?;
     gpu::wait(&g, f, 0)?;
     unsafe { g.device.destroy_fence(f, None) };
 
-    // Fork YaRN hparams: factor 2, orig ctx 262144, base 1e7, beta_fast 32, beta_slow 1 -> corr dims [14,22].
-    // llama-context.cpp cancels get_mscale(2) in cparams.yarn_attn_factor; rope_yarn's own mscale of
-    // 1 + 0.1*ln(2) is therefore the only magnitude scaling (this shader applies it internally).
-    let attn_factor = 1.0f32;
-    let rope_push = |pos: usize| {
-        Push::new()
-            .p(buf.qnorm.addr).p(buf.qrope.addr).u(pos as u32)
-            .f(0.5).f(1.0).f(attn_factor).f(1e7f64.powf(-2.0 / 64.0) as f32)
-            .f(14.0).f(22.0)
-    };
 
     let mut report = Report::new();
     for pos in 0..refs.tokens.len() {
@@ -277,50 +383,7 @@ pub fn run(device: &str, model: &Path, refs_dir: &Path, layers: &[usize], part: 
         buf.hidden.write(pos * 4096, x);
 
         rec.begin(&g, false)?;
-        let np = Push::new().p(buf.hidden.addr).p(wnorm.addr).p(buf.norm.addr).f(EPS).u(pos as u32);
-        rec.dispatch(&g, &norm4, &np, (4096 / 64, 1, 1));
-        let nbase = pos * 4096 * 4;
-        let kbase = pos * 1024 * 4;
-        mv.record(&mut rec, &wq, buf.norm.at(nbase), buf.qkv.at(pos * 8192 * 4))?;
-        mv.record(&mut rec, &wk, buf.norm.at(nbase), buf.k.at(kbase))?;
-        mv.record(&mut rec, &wv, buf.norm.at(nbase), buf.v.at(kbase))?;
-        let sp = Push::new().p(buf.qkv.addr).p(buf.q.addr).p(buf.gate.addr).u(pos as u32);
-        rec.dispatch(&g, &split, &sp, (4096 / 64, 1, 1));
-
-        let qnp = Push::new().p(buf.q.addr).p(wqnorm.addr).p(buf.qnorm.addr).p(buf.qnorm_raw.addr)
-            .f(EPS).u(pos as u32).u(16);
-        rec.dispatch(&g, &qknorm, &qnp, (16 * 256 / 64, 1, 1));
-        let knp = Push::new().p(buf.k.addr).p(wknorm.addr).p(buf.knorm.addr).p(buf.knorm_raw.addr)
-            .f(EPS).u(pos as u32).u(4);
-        rec.dispatch(&g, &qknorm, &knp, (4 * 256 / 64, 1, 1));
-
-        rec.dispatch(&g, &rope, &rope_push(pos), (16, 1, 1)); // q heads
-        let kr = Push::new().p(buf.knorm.addr).p(buf.krope.addr).u(pos as u32)
-            .f(0.5).f(1.0).f(attn_factor).f(1e7f64.powf(-2.0 / 64.0) as f32).f(14.0).f(22.0);
-        rec.dispatch(&g, &rope_k, &kr, (4, 1, 1));
-
-        // Quantized-KV rotation basis: Q,K by H256; V by H64 (the fork uses smaller matrices for V).
-        let qh = Push::new().p(buf.qrope.addr).p(h256s.addr).p(buf.qrot.addr).u(pos as u32);
-        rec.dispatch(&g, &had256, &qh, (16, 1, 1));
-        let kh = Push::new().p(buf.krope.addr).p(h256s.addr).p(buf.krot.addr).u(pos as u32);
-        rec.dispatch(&g, &had256, &kh, (4, 1, 1));
-        let vh = Push::new().p(buf.v.addr).p(h64s.addr).p(buf.vrot.addr).u(pos as u32);
-        rec.dispatch(&g, &had64, &vh, (4, 1, 1));
-
-        let kp = Push::new().p(buf.krot.addr).p(buf.vrot.addr).p(pools.kv[0].addr).p(pools.kv[1].addr).u(pos as u32);
-        rec.dispatch(&g, &kvq, &kp, (1, 1, 1));
-
-        let ap = Push::new().p(buf.qrot.addr).p(pools.kv[0].addr).p(pools.kv[1].addr).p(buf.attn_rot.addr)
-            .u(pos as u32).f(1.0 / 16.0);
-        rec.dispatch(&g, &decode, &ap, (16, 1, 1));
-        let ah = Push::new().p(buf.attn_rot.addr).p(h64s.addr).p(buf.attn.addr).u(pos as u32);
-        rec.dispatch(&g, &had64, &ah, (16, 1, 1));
-
-        let gp = Push::new().p(buf.gate.addr).p(buf.attn.addr).p(buf.gate_sig.addr).p(buf.gated.addr).u(pos as u32);
-        rec.dispatch(&g, &gate, &gp, (4096 / 64, 1, 1));
-        mv.record(&mut rec, &wo, buf.gated.at(nbase), buf.lin_out.at(nbase))?;
-        let rp = Push::new().p(buf.lin_out.addr).p(buf.hidden.addr).p(buf.residual.addr).u(pos as u32);
-        rec.dispatch(&g, &add, &rp, (4096 / 64, 1, 1));
+        half.record(&mut rec, LAYER, pos, buf.hidden.at(pos * 4096 * 4))?;
         rec.end(&g)?;
         let f = g.fence()?;
         gpu::submit(&g, g.cq, rec.cb, f)?;

@@ -1,5 +1,5 @@
 //! aux-sensenova-vulkan: tensor inventory and Vulkan hardware ceiling probes for the pinned SenseNova model.
-use anyhow::Result;
+use anyhow::{bail, ensure, Result};
 use bespoke_aux_sensenova::inventory;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
@@ -84,12 +84,30 @@ fn main() -> Result<()> {
         Cmd::PoolCheck { device, model, ctx, chunk } => bespoke_aux_sensenova::pools::pool_check(&device, &model, ctx, chunk),
         Cmd::SelftestMmv { device, model } => bespoke_aux_sensenova::selftest::run(&device, &model),
         Cmd::LayerCheck { device, model, refs, layers, part } => {
-            let list = layers.split(',').map(|s| s.trim().parse::<usize>()).collect::<std::result::Result<Vec<_>, _>>()?;
-            if part == "attn" {
-                bespoke_aux_sensenova::attn::run(&device, &model, &refs, &list, &part)
-            } else {
-                bespoke_aux_sensenova::gdn::run(&device, &model, &refs, &list, &part)
+            let list = parse_layers(&layers)?;
+            match part.as_str() {
+                "attn" => bespoke_aux_sensenova::attn::run(&device, &model, &refs, &list, &part),
+                "gdn" => bespoke_aux_sensenova::gdn::run(&device, &model, &refs, &list, &part),
+                "ffn" | "chain" => bespoke_aux_sensenova::layer::run(&device, &model, &refs, &list, &part),
+                _ => bail!("layer-check: unknown part {part} (gdn, attn, ffn, chain)"),
             }
         }
     }
+}
+
+/// Accepts comma-separated indices and inclusive ranges (`0-3`).
+fn parse_layers(s: &str) -> Result<Vec<usize>> {
+    let mut out = vec![];
+    for item in s.split(',') {
+        let item = item.trim();
+        if let Some((a, b)) = item.split_once('-') {
+            let a = a.trim().parse::<usize>()?;
+            let b = b.trim().parse::<usize>()?;
+            ensure!(a <= b, "bad layer range {item}");
+            out.extend(a..=b);
+        } else {
+            out.push(item.parse::<usize>()?);
+        }
+    }
+    Ok(out)
 }

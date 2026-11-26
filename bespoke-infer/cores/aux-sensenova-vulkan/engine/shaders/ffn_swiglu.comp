@@ -1,0 +1,16 @@
+#version 460
+// ggml_swiglu_split with a parallel gate: dst[i] = silu(gate[i]) * up[i] = gate[i]/(1+exp(-gate[i])) * up[i].
+#include "common.glsl"
+layout(local_size_x = 64) in;
+
+layout(push_constant, scalar) uniform P {
+    uint64_t gate, up, dst;
+    uint n;
+} p;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.n) return;
+    float g = ldf(p.gate, i);
+    stf(p.dst, i, g / (1.0 + exp(-g)) * ldf(p.up, i));
+}

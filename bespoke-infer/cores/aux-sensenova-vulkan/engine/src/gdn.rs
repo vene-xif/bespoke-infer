@@ -4,11 +4,12 @@
 //! Each stage writes its intermediates to host-visible device memory, so `layer-check --part gdn` reports the
 //! first diverging tensor. Mat-vecs reuse `MatVec` (W4); recurrent state and conv state live in `Pools` (W3.2).
 
-use crate::gpu::{self, Arena, Gpu, Instance, Place, Push, Rec, Slice};
+use crate::gpu::{self, Arena, Gpu, Instance, Pipe, Place, Push, Rec, Slice};
 use crate::matvec::MatVec;
 use crate::pools::Pools;
 use crate::weights::Weights;
 use anyhow::{bail, ensure, Result};
+use std::sync::Arc;
 use bespoke_sdk_weights::gguf::GgmlType;
 use bespoke_sdk_weights::gguf_dequant;
 use std::collections::BTreeMap;
@@ -73,30 +74,30 @@ impl Refs {
 }
 
 /// One token's intermediates in host-visible device memory; their addresses go into Vulkan push constants.
-struct Buf {
-    hidden: Slice,
-    norm: Slice,
-    qkv: Slice,
-    z: Slice,
-    alpha: Slice,
-    beta: Slice,
-    a_softplus: Slice,
-    gate: Slice,
-    beta_sig: Slice,
-    conv_raw: Slice,
-    conv_silu: Slice,
-    q_norm: Slice,
-    k_norm: Slice,
-    attn: Slice,
+pub(crate) struct Buf {
+    pub(crate) hidden: Slice,
+    pub(crate) norm: Slice,
+    pub(crate) qkv: Slice,
+    pub(crate) z: Slice,
+    pub(crate) alpha: Slice,
+    pub(crate) beta: Slice,
+    pub(crate) a_softplus: Slice,
+    pub(crate) gate: Slice,
+    pub(crate) beta_sig: Slice,
+    pub(crate) conv_raw: Slice,
+    pub(crate) conv_silu: Slice,
+    pub(crate) q_norm: Slice,
+    pub(crate) k_norm: Slice,
+    pub(crate) attn: Slice,
     /// Weighted per-head RMSNorm; the fork dumps only the pre-weight `norm` node, so no reference exists.
     #[allow(dead_code)]
-    gnorm: Slice,
-    gnorm_raw: Slice,
-    final_out: Slice,
-    lin_out: Slice,
-    residual: Slice,
-    state_host: Slice,
-    conv_host: Slice,
+    pub(crate) gnorm: Slice,
+    pub(crate) gnorm_raw: Slice,
+    pub(crate) final_out: Slice,
+    pub(crate) lin_out: Slice,
+    pub(crate) residual: Slice,
+    pub(crate) state_host: Slice,
+    pub(crate) conv_host: Slice,
 }
 
 impl Buf {
@@ -125,6 +126,129 @@ impl Buf {
             state_host: b(STATE)?,
             conv_host: b(3 * 8192)?,
         })
+    }
+}
+
+/// Record-only GDN half; the caller owns the command buffer and submission so a token can span all layers.
+pub(crate) struct GdnHalf<'a> {
+    g: &'a Gpu,
+    w: &'a Weights,
+    pools: &'a Pools,
+    mv: &'a MatVec<'a>,
+    _arena: Arena,
+    buf: Buf,
+    norm4: Arc<Pipe>,
+    norm128: Arc<Pipe>,
+    conv_pipe: Arc<Pipe>,
+    gates_pipe: Arc<Pipe>,
+    step_pipe: Arc<Pipe>,
+    add_pipe: Arc<Pipe>,
+}
+
+impl<'a> GdnHalf<'a> {
+    pub(crate) fn new(g: &'a Gpu, w: &'a Weights, pools: &'a Pools, mv: &'a MatVec<'a>) -> Result<GdnHalf<'a>> {
+        let mut arena = Arena::new(Place::Device, 0);
+        let buf = Buf::alloc(g, &mut arena)?;
+        Ok(GdnHalf {
+            g,
+            w,
+            pools,
+            mv,
+            _arena: arena,
+            buf,
+            norm4: g.pipe("gdn_norm", &[4096])?,
+            norm128: g.pipe("gdn_norm", &[128])?,
+            conv_pipe: g.pipe("gdn_conv", &[])?,
+            gates_pipe: g.pipe("gdn_gates", &[])?,
+            step_pipe: g.pipe("gdn_step", &[])?,
+            add_pipe: g.pipe("gdn_add", &[])?,
+        })
+    }
+
+    pub(crate) fn buf(&self) -> &Buf {
+        &self.buf
+    }
+
+    pub(crate) fn state(&self, layer: usize) -> Slice {
+        let slot = self.pools.gdn_slot(layer).expect("not a GDN layer");
+        self.pools.gdn_state.sub(slot * STATE * 4, STATE * 4)
+    }
+
+    pub(crate) fn conv(&self, layer: usize) -> Slice {
+        let slot = self.pools.gdn_slot(layer).expect("not a GDN layer");
+        self.pools.gdn_conv.sub(slot * self.pools.conv_bytes, self.pools.conv_bytes)
+    }
+
+    pub(crate) fn residual_slice(&self) -> Slice {
+        self.buf.residual
+    }
+
+    pub(crate) fn reset(&self, rec: &mut Rec, layer: usize) -> Result<()> {
+        let state = self.state(layer);
+        let conv = self.conv(layer);
+        rec.fill(self.g, &state, state.bytes, 0);
+        rec.fill(self.g, &conv, conv.bytes, 0);
+        rec.copy(self.g, &state, &self.buf.state_host, state.bytes);
+        Ok(())
+    }
+
+    /// Append this layer's GDN half; `x` is the device address of one 4096-float layer input.
+    /// Returns the device address of `attn_residual`.
+    pub(crate) fn record(&self, rec: &mut Rec, layer: usize, _pos: usize, x: u64) -> Result<u64> {
+        let block = Weights::physical_block(layer);
+        let prefix = format!("blk.{block}.");
+        let wnorm = self.w.get(&format!("{prefix}attn_norm.weight"));
+        let wqkv = tref(self.w, &format!("{prefix}attn_qkv.weight"));
+        let wz = tref(self.w, &format!("{prefix}attn_gate.weight"));
+        let wbeta = tref(self.w, &format!("{prefix}ssm_beta.weight"));
+        let walpha = tref(self.w, &format!("{prefix}ssm_alpha.weight"));
+        let wconv = self.w.get(&format!("{prefix}ssm_conv1d.weight"));
+        let wdt = self.w.get(&format!("{prefix}ssm_dt.bias"));
+        let wa = self.w.get(&format!("{prefix}ssm_a"));
+        let wsnorm = self.w.get(&format!("{prefix}ssm_norm.weight"));
+        let wsout = tref(self.w, &format!("{prefix}ssm_out.weight"));
+        let slot = self.pools.gdn_slot(layer)?;
+        let state = self.pools.gdn_state.sub(slot * STATE * 4, STATE * 4);
+        let conv = self.pools.gdn_conv.sub(slot * self.pools.conv_bytes, self.pools.conv_bytes);
+        let buf = &self.buf;
+
+        let push = Push::new().p(x).p(wnorm.addr).p(buf.norm.addr).p(0).f(EPS).u(1).u(1).u(0);
+        rec.dispatch(self.g, &self.norm4, &push, (4096 / 64, 1, 1));
+        self.mv.record(rec, &wqkv, buf.norm.addr, buf.qkv.addr)?;
+        self.mv.record(rec, &wz, buf.norm.addr, buf.z.addr)?;
+        self.mv.record(rec, &walpha, buf.norm.addr, buf.alpha.addr)?;
+        self.mv.record(rec, &wbeta, buf.norm.addr, buf.beta.addr)?;
+
+        let gp = Push::new()
+            .p(buf.alpha.addr).p(buf.beta.addr).p(wdt.addr).p(wa.addr)
+            .p(buf.a_softplus.addr).p(buf.gate.addr).p(buf.beta_sig.addr)
+            .u(32);
+        rec.dispatch(self.g, &self.gates_pipe, &gp, (1, 1, 1));
+
+        let cp = Push::new()
+            .p(conv.addr).p(buf.qkv.addr).p(wconv.addr)
+            .p(buf.conv_raw.addr).p(buf.conv_silu.addr)
+            .u(8192);
+        rec.dispatch(self.g, &self.conv_pipe, &cp, (8192 / 64, 1, 1));
+        for (src, dst) in [(buf.conv_silu.addr, buf.q_norm.addr), (buf.conv_silu.at(2048 * 4), buf.k_norm.addr)] {
+            let np = Push::new().p(src).p(0).p(dst).p(0).f(EPS).u(0).u(0).u(0);
+            rec.dispatch(self.g, &self.norm128, &np, (16 * 128 / 64, 1, 1));
+        }
+
+        let sp = Push::new()
+            .p(state.addr).p(buf.q_norm.addr).p(buf.k_norm.addr)
+            .p(buf.conv_silu.at(4096 * 4)).p(buf.gate.addr).p(buf.beta_sig.addr)
+            .p(buf.attn.addr);
+        rec.dispatch(self.g, &self.step_pipe, &sp, (32 * 128 / 64, 1, 1));
+
+        let np = Push::new()
+            .p(buf.attn.addr).p(wsnorm.addr).p(buf.gnorm.addr).p(buf.z.addr)
+            .f(EPS).u(1).u(1).u(1).p(buf.final_out.addr).p(buf.gnorm_raw.addr);
+        rec.dispatch(self.g, &self.norm128, &np, (4096 / 64, 1, 1));
+        self.mv.record(rec, &wsout, buf.final_out.addr, buf.lin_out.addr)?;
+        let ap = Push::new().p(buf.lin_out.addr).p(x).p(buf.residual.addr).u(4096);
+        rec.dispatch(self.g, &self.add_pipe, &ap, (4096 / 64, 1, 1));
+        Ok(buf.residual.addr)
     }
 }
 
@@ -204,40 +328,16 @@ pub fn run(device: &str, model: &Path, refs_dir: &Path, layers: &[usize], part: 
     }
     // Device-local, host-visible and coherent: GPU writes here are reliably seen by the next GPU dispatch.
     // GTT scratch (Place::Host) made the gdn_norm -> ssm_out hand-off intermittently stale on gfx803.
-    let mut scratch = Arena::new(Place::Device, 0);
-    let buf = Buf::alloc(&g, &mut scratch)?;
-
-    let norm4 = g.pipe("gdn_norm", &[4096])?;
-    let norm128 = g.pipe("gdn_norm", &[128])?;
-    let conv_pipe = g.pipe("gdn_conv", &[])?;
-    let gates_pipe = g.pipe("gdn_gates", &[])?;
-    let step_pipe = g.pipe("gdn_step", &[])?;
-    let add_pipe = g.pipe("gdn_add", &[])?;
+    let half = GdnHalf::new(&g, &w, &pools, &mv)?;
+    let buf = half.buf();
     let mut report = Report::new();
     let mut rec = Rec::new(&g, false)?;
 
     for &layer in layers {
-        let block = Weights::physical_block(layer);
-        let prefix = format!("blk.{block}.");
-        let wnorm = w.get(&format!("{prefix}attn_norm.weight"));
-        let wqkv = tref(&w, &format!("{prefix}attn_qkv.weight"));
-        let wz = tref(&w, &format!("{prefix}attn_gate.weight"));
-        let wbeta = tref(&w, &format!("{prefix}ssm_beta.weight"));
-        let walpha = tref(&w, &format!("{prefix}ssm_alpha.weight"));
-        let wconv = w.get(&format!("{prefix}ssm_conv1d.weight"));
-        let wdt = w.get(&format!("{prefix}ssm_dt.bias"));
-        let wa = w.get(&format!("{prefix}ssm_a"));
-        let wsnorm = w.get(&format!("{prefix}ssm_norm.weight"));
-        let wsout = tref(&w, &format!("{prefix}ssm_out.weight"));
-        let slot = pools.gdn_slot(layer)?;
-        let state = pools.gdn_state.sub(slot * STATE * 4, STATE * 4);
-        let conv = pools.gdn_conv.sub(slot * pools.conv_bytes, pools.conv_bytes);
 
         // Reset both recurrent states to zero for this layer's 24-token run and capture the pre-state dump.
         rec.begin(&g, false)?;
-        rec.fill(&g, &state, state.bytes, 0);
-        rec.fill(&g, &conv, conv.bytes, 0);
-        rec.copy(&g, &state, &buf.state_host, state.bytes);
+        half.reset(&mut rec, layer)?;
         rec.end(&g)?;
         let f = g.fence()?;
         gpu::submit(&g, g.cq, rec.cb, f)?;
@@ -263,47 +363,10 @@ pub fn run(device: &str, model: &Path, refs_dir: &Path, layers: &[usize], part: 
             buf.hidden.write(0, &x);
 
             rec.begin(&g, false)?;
+            let conv = half.conv(layer);
             rec.copy(&g, &conv, &buf.conv_host, pools.conv_bytes);
 
-            let push = Push::new()
-                .p(buf.hidden.addr).p(wnorm.addr).p(buf.norm.addr).p(0)
-                .f(EPS).u(1).u(1).u(0);
-            rec.dispatch(&g, &norm4, &push, (4096 / 64, 1, 1));
-            mv.record(&mut rec, &wqkv, buf.norm.addr, buf.qkv.addr)?;
-            mv.record(&mut rec, &wz, buf.norm.addr, buf.z.addr)?;
-            mv.record(&mut rec, &walpha, buf.norm.addr, buf.alpha.addr)?;
-            mv.record(&mut rec, &wbeta, buf.norm.addr, buf.beta.addr)?;
-
-            let gp = Push::new()
-                .p(buf.alpha.addr).p(buf.beta.addr).p(wdt.addr).p(wa.addr)
-                .p(buf.a_softplus.addr).p(buf.gate.addr).p(buf.beta_sig.addr)
-                .u(32);
-            rec.dispatch(&g, &gates_pipe, &gp, (1, 1, 1));
-
-            let cp = Push::new()
-                .p(conv.addr).p(buf.qkv.addr).p(wconv.addr)
-                .p(buf.conv_raw.addr).p(buf.conv_silu.addr)
-                .u(8192);
-            rec.dispatch(&g, &conv_pipe, &cp, (8192 / 64, 1, 1));
-            for (src, dst) in [(buf.conv_silu.addr, buf.q_norm.addr), (buf.conv_silu.at(2048 * 4), buf.k_norm.addr)] {
-                let np = Push::new().p(src).p(0).p(dst).p(0).f(EPS).u(0).u(0).u(0);
-                rec.dispatch(&g, &norm128, &np, (16 * 128 / 64, 1, 1));
-            }
-
-            let sp = Push::new()
-                .p(state.addr).p(buf.q_norm.addr).p(buf.k_norm.addr)
-                .p(buf.conv_silu.at(4096 * 4)).p(buf.gate.addr).p(buf.beta_sig.addr)
-                .p(buf.attn.addr);
-            rec.dispatch(&g, &step_pipe, &sp, (32 * 128 / 64, 1, 1));
-
-            // gnorm_raw is the fork's pre-weight `norm` callback; gnorm has no dump counterpart.
-            let np = Push::new()
-                .p(buf.attn.addr).p(wsnorm.addr).p(buf.gnorm.addr).p(buf.z.addr)
-                .f(EPS).u(1).u(1).u(1).p(buf.final_out.addr).p(buf.gnorm_raw.addr);
-            rec.dispatch(&g, &norm128, &np, (4096 / 64, 1, 1));
-            mv.record(&mut rec, &wsout, buf.final_out.addr, buf.lin_out.addr)?;
-            let ap = Push::new().p(buf.lin_out.addr).p(buf.hidden.addr).p(buf.residual.addr).u(4096);
-            rec.dispatch(&g, &add_pipe, &ap, (4096 / 64, 1, 1));
+            half.record(&mut rec, layer, pos, buf.hidden.addr)?;
 
             rec.end(&g)?;
             let f = g.fence()?;
@@ -348,6 +411,8 @@ pub fn run(device: &str, model: &Path, refs_dir: &Path, layers: &[usize], part: 
 
         // Capture the recurrent states after the final token for the whole-state dumps.
         rec.begin(&g, false)?;
+        let conv = half.conv(layer);
+        let state = half.state(layer);
         rec.copy(&g, &conv, &buf.conv_host, pools.conv_bytes);
         rec.copy(&g, &state, &buf.state_host, state.bytes);
         rec.end(&g)?;
