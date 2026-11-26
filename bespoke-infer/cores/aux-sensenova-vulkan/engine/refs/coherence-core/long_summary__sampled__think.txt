@@ -1,0 +1,25 @@
+The user wants a summary of the Kestrel Relay document in 6 bullet points. Let me read through and capture the key points.
+
+Key topics:
+1. Purpose: store-and-forward telemetry relay for coastal stations
+2. Envelope format and validation
+3. Ingest path with UDP listeners, backpressure
+4. Shard/lease model for ownership
+5. Storage: write-ahead log, segments, indexing
+6. Replication, deduplication, replay
+7. Failure handling, incidents, known weaknesses
+
+Let me synthesize into 6 bullets.
+</think>
+
+- **Purpose and scope:** Kestrel Relay is a store-and-forward telemetry service for unattended coastal stations (water level, temperature, salinity, battery) that buffers readings when links fail, guaranteeing durable local storage even during multi-day outages; it is deliberately narrow—no subscriptions, no transformations, no global ordering, and no authentication of end users.
+
+- **Envelope and ingest path:** Envelopes use a 16-byte header with CBOR payloads, signed by station Ed25519 keys and verified before acknowledgement; the relay accepts on UDP port 7410 (primary) and TCP 7411 (secondary), returning acceptance codes (stored, duplicate, rejected, provisional), with three-stage backpressure (duplicate suppression, bare-code acks, dropping the noisiest station) to protect the 16,384-entry writer queue.
+
+- **Shard and lease model:** 64 uneven shards are assigned via signed, generationed manifests; ownership requires a 30-second lease renewed every 15 seconds from a Raft-backed lease service, with assignment and execution separated so relays can restart and reacquire leases without reshuffling, and a 45-second quarantine window after handoffs to prevent split streams.
+
+- **Storage, replication, and replay:** A write-ahead log on NVMe records fingerprints before payloads are written to sealed, immutable segment files with sidecar indexes (~3% of segment size); sealed segments are asynchronously replicated to one peer in a different failure domain via compressed deltas, with under-replicated segments flagged for daily reporting.
+
+- **Deduplication, replay, and retention:** Dedup uses a per-station in-memory fingerprint window (4,096 entries) with a slower index-based fallback for older duplicates; consumers replay via cursor APIs (segment number + offset) returning batches of 512, with retention of 30 days on relays and 7-day cold copies to object storage, plus a three-phase compaction that tombstones removed segments to avoid silent cursor advancement.
+
+- **Failure handling, incidents, and known weaknesses:** The system fails closed on lease expiry, tolerates partitions by accepting provisional writes, and recovers from crashes via write-ahead log replay; the March 2026 fibre-cut incident led to raising the quarantine window from 30 to 45 seconds and embedding shard generation in code 3 acknowledgements, while documented weaknesses include fixed two-second station retries (no jitter), an in-memory fingerprint window that falls back slowly after restarts, and a lack of dry-run tooling for manifest lease revocations.

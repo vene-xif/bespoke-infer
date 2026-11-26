@@ -1,0 +1,36 @@
+{
+  "choices": [
+    {
+      "finish_reason": "stop",
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Oto trzy główne zalety jazdy rowerem do pracy:\n\n1. **Wyróbnie i zdrowie** – Jazda na rowerze to doskonała aktywność fizyczna, która wzmacnia serce, poprawia krążenie, schila i poprawia ogólne samopoczucie. Zamiast siadać przez cały dzień biurowy, dostarczasz sobie ruchu.\n\n2. **Oszczędność finansowa** – Bilejny jest znacznie tańszy w utrzymaniu niż samochód. Nie płacisz za paliwo, transformacje, ubezpieczenie czy parking.\n\n3. **Ekologia i ulica bez zatorów** – Bilejny nie emituje spollutentów, co sprzyja do czystego powietrza i mniejszemu hałasowi w mieście. Dodatkowo, unikasz korków drogowych, co może być szybsze i relaksujące."
+      }
+    }
+  ],
+  "created": 1795642790,
+  "model": "/home/vene/sensenova/models/SenseNova-Loop-9B-8GB-v3.gguf",
+  "system_fingerprint": "b12019-cd78d552a",
+  "object": "chat.completion",
+  "usage": {
+    "completion_tokens": 205,
+    "prompt_tokens": 32,
+    "total_tokens": 237,
+    "prompt_tokens_details": {
+      "cached_tokens": 28
+    }
+  },
+  "id": "chatcmpl-ii6p9JGx47L8Sxhyo3GASncoi2McVTVr",
+  "timings": {
+    "cache_n": 28,
+    "prompt_n": 4,
+    "prompt_ms": 222.803,
+    "prompt_per_token_ms": 55.70075,
+    "prompt_per_second": 17.953079626396413,
+    "predicted_n": 205,
+    "predicted_ms": 13321.034,
+    "predicted_per_token_ms": 65.29918627450981,
+    "predicted_per_second": 15.31412651600469
+  }
+}

@@ -863,10 +863,22 @@ pub(crate) fn submit_ext(st: &AppState, prompt: Vec<u32>, params: SamplerParams,
                          constraint: Option<crate::constrain::Constraint>, n_probs: usize)
           -> Result<(tmpsc::UnboundedReceiver<Result<u32, String>>, StatsSlot, ProbsSlot), Response> {
     let (tx, rx) = tmpsc::unbounded_channel();
-    // turn marker: ChatML's <|im_start|>, Ling's <role> (each turn starts "<role>NAME</role>")
-    let im = st.tok.token_id("<|im_start|>").or_else(|| if crate::parse::dialect() == crate::parse::Dialect::Ling { st.tok.token_id("<role>") } else { None });
-    let turn_start = im.and_then(|im| prompt.iter().rposition(|&t| t == im));
-    let prev_turn_start = im.and_then(|im| turn_start.and_then(|ts| prompt[..ts].iter().rposition(|&t| t == im)));
+    // turn markers: ChatML's <|im_start|>, Ling's <role>, Inkling's non-assistant message starts
+    // (an Inkling reply is several model messages; use the last non-assistant start as the turn boundary)
+    let marks: Vec<u32> = match st.tok.token_id("<|im_start|>") {
+        Some(im) => vec![im],
+        None => {
+            let mut m: Vec<u32> = ["<|message_user|>", "<|message_tool|>", "<|message_system|>"]
+                .iter().filter_map(|t| st.tok.token_id(t)).collect();
+            if crate::parse::dialect() == crate::parse::Dialect::Ling {
+                m.extend(st.tok.token_id("<role>"));
+            }
+            m
+        }
+    };
+    let is_mark = |t: &u32| marks.contains(t);
+    let turn_start = if marks.is_empty() { None } else { prompt.iter().rposition(is_mark) };
+    let prev_turn_start = turn_start.and_then(|ts| prompt[..ts].iter().rposition(is_mark));
     let stats: StatsSlot = Default::default();
     let job = Job { prompt, params, max_tokens, stop_ids: st.eos_ids.clone(), turn_start, prev_turn_start, out: tx, stats: stats.clone(),
                     constraint: std::sync::Mutex::new(constraint), n_probs, probs: Default::default(), progress: None };

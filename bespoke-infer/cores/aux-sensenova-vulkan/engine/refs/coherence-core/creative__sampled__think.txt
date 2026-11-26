@@ -1,0 +1,42 @@
+The user wants a 6-line poem about a lighthouse keeper, where every line starts with the letter "L."
+
+Let me write this:
+
+The lonely light stands tall against the dark,
+Lighthouse keeper through stormy nights he guards,
+Long watchful hours through wind and waves,
+Loyal heart that never wavers,
+Lighting up the ocean's deep and dreary,
+Lighthouse keeper, brave and true.
+
+Wait, let me make sure every line starts with "L."
+
+The lonely light - no, "The" doesn't start with L.
+
+Let me revise:
+
+Lonely light stands tall against the dark,
+Lighthouse keeper through stormy nights he guards,
+Long watchful hours through wind and waves,
+Loyal heart that never wavers,
+Lighting up the ocean's deep and dreary,
+Lighthouse keeper, brave and true.
+
+Wait, "Lighthouse" starts with L, "Lighting" starts with L, "Lonely" starts with L, "Long" starts with L, "Loyal" starts with L. Let me check all lines:
+
+1. Lonely light stands tall against the dark, ✓
+2. Lighthouse keeper through stormy nights he guards, ✓
+3. Long watchful hours through wind and waves, ✓
+4. Loyal heart that never wavers, ✓
+5. Lighting up the ocean's deep and dreary, ✓
+6. Lighthouse keeper, brave and true. ✓
+
+All start with L. Good.
+</think>
+
+Lonely light stands tall against the dark,
+Lighthouse keeper through stormy nights he guards,
+Long watchful hours through wind and waves,
+Loyal heart that never wavers,
+Lighting up the ocean's deep and dreary,
+Lighthouse keeper, brave and true.

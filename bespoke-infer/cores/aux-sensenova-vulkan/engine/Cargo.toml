@@ -1,0 +1,13 @@
+[package]
+name = "bespoke-aux-sensenova"
+description = "aux1 SenseNova-Loop-9B v3 engine: one RX 580, looped layers, per-model specialized kernels"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ash = "0.38"
+half.workspace = true
+libc = "0.2"
+bespoke-sdk-weights = { path = "../../../sdk/weights" }

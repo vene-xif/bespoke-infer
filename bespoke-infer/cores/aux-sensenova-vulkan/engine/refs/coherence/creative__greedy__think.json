@@ -1,0 +1,37 @@
+{
+  "choices": [
+    {
+      "finish_reason": "stop",
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "**The Lighthouse Keeper**\n\nLighting beams that guard the shore from all,\nLonesome nights he watches waves collide,\nLoyal to his post, his duty's his only guide,\nLong years he keeps the ships from danger's grasp,\nLighthouse keeper, a hero in the dark,\nLighting hope for sailors lost at sea.",
+        "reasoning_content": "The user wants a 6-line poem about a lighthouse keeper, where every line starts with the letter \"L.\"\n\nLet me write this:\n\nThe lonely lighthouse keeper stands tall,\nLighting beams that guard the shore from all.\nLonesome nights he watches waves collide,\nLoyal to his post, his duty's his only guide.\nLong years he keeps the ships from danger's grasp,\nLighthouse keeper, a hero in the dark.\n\nLet me check - every line starts with \"L\":\n1. \"Light\" - yes\n2. \"Lonesome\" - yes\n3. \"Loyal\" - yes\n4. \"Long\" - yes\n5. \"Lighthouse\" - yes\n6. \"Light\" - yes\n\nThat works!"
+      }
+    }
+  ],
+  "created": 1795643165,
+  "model": "/home/vene/sensenova/models/SenseNova-Loop-9B-8GB-v3.gguf",
+  "system_fingerprint": "b12019-cd78d552a",
+  "object": "chat.completion",
+  "usage": {
+    "completion_tokens": 243,
+    "prompt_tokens": 30,
+    "total_tokens": 273,
+    "prompt_tokens_details": {
+      "cached_tokens": 0
+    }
+  },
+  "id": "chatcmpl-wVH73J7aYkN7Z92ewv6aFBAvuH4v1ICX",
+  "timings": {
+    "cache_n": 0,
+    "prompt_n": 30,
+    "prompt_ms": 585.464,
+    "prompt_per_token_ms": 19.51546666666667,
+    "prompt_per_second": 51.2414085238375,
+    "predicted_n": 243,
+    "predicted_ms": 15808.987,
+    "predicted_per_token_ms": 65.32639256198347,
+    "predicted_per_second": 15.307748687502873
+  }
+}

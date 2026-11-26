@@ -1,0 +1,176 @@
+#version 460
+// Batched mat-vec for decode (2 <= rows <= NB): mmv6's layout (8 lanes per output row, a lane per 32-weight group),
+// but each lane dequantizes its group once into registers and dots it with every input row. The activations of all
+// rows are staged one 256-wide chunk (8 groups) at a time in shared memory, padded so the 8 lanes of a row hit
+// different banks. Formats: F32, BF16, Q8_0, Q5_K, Q6_K. y[b0 + b][row] = alpha * dot(W[row], x[b0 + b]) (+ y if acc).
+#include "dq.glsl"
+layout(local_size_x_id = 4) in;
+layout(constant_id = 0) const uint FMT = 2u;
+layout(constant_id = 1) const uint NB = 4u;     // max rows per dispatch
+layout(constant_id = 2) const uint G = 72u;     // 32-weight groups per row (K / 32)
+layout(constant_id = 3) const uint WAVES = 4u;
+layout(constant_id = 4) const uint WGS = 256u;  // = 64 * WAVES
+layout(constant_id = 5) const uint MOE = 0u;    // 1: workgroup y = moe_route item (expert, list offset, rows <= NB)
+const uint DQ16_GRID_ = FMT == 6u ? 512u : FMT == 7u ? 1024u : FMT == 8u ? 2048u : FMT == 9u ? 256u : 288u;
+shared uint WT[FMT >= 6u ? DQ16_GRID_ + 128u : 1u];
+#include "dq16.glsl"
+shared vec2 XC[NB * 136u];                      // [b][group 0..7][17 vec2: 16 values + pad]
+layout(buffer_reference, scalar, buffer_reference_align = 2) buffer U16b { uint16_t v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 16) buffer U4 { uvec4 v[]; };
+
+layout(push_constant, scalar) uniform P {
+    uint64_t w, x, y, tick, ids, scale;
+    uint row_bytes, K, M, n, ldx, ldy, xdiv, expert_bytes, b0, acc;
+    float alpha;
+    uint nmul;
+    uint64_t tabs, list, items;   // MOE: the routed pair list and work items (moe_route)
+} p;
+
+uint u8a(uint64_t a) { return uint(U8(a).v[0]); }
+uint u16a(uint64_t a) { return uint(U16b(a).v[0]); }
+uint u32h(uint64_t a) { return u16a(a) | (u16a(a + 2u) << 16); }
+float h16(uint64_t a) { return unpackHalf2x16(u16a(a)).x; }
+vec4 cvb(uint q) { return vec4(float(q & 255u), float((q >> 8) & 255u), float((q >> 16) & 255u), float(q >> 24)); }
+vec4 cvs(uint q) { return vec4(float(bitfieldExtract(int(q), 0, 8)), float(bitfieldExtract(int(q), 8, 8)), float(bitfieldExtract(int(q), 16, 8)), float(int(q) >> 24)); }
+
+// weights 4i..4i+3 of 32-weight group g of the row at `row`
+void group_w(uint64_t row, uint g, out vec4 w[8]) {
+    if (FMT >= 6u) {   // expert formats: two 16-weight halves (tables in shared memory)
+        float h[16];
+        dq16(row, g, 0u, h);
+        for (uint i = 0u; i < 4u; ++i) w[i] = vec4(h[4u * i], h[4u * i + 1u], h[4u * i + 2u], h[4u * i + 3u]);
+        dq16(row, g, 1u, h);
+        for (uint i = 0u; i < 4u; ++i) w[4u + i] = vec4(h[4u * i], h[4u * i + 1u], h[4u * i + 2u], h[4u * i + 3u]);
+    } else if (FMT == 0u) {
+        for (uint i = 0u; i < 8u; ++i) w[i] = V4(row + uint64_t(g) * 128u).v[i];
+    } else if (FMT == 1u) {
+        for (uint i = 0u; i < 4u; ++i) {
+            uvec4 u = U4(row + uint64_t(g) * 64u).v[i];
+            w[2u * i] = uintBitsToFloat(uvec4(u.x << 16, u.x & 0xFFFF0000u, u.y << 16, u.y & 0xFFFF0000u));
+            w[2u * i + 1u] = uintBitsToFloat(uvec4(u.z << 16, u.z & 0xFFFF0000u, u.w << 16, u.w & 0xFFFF0000u));
+        }
+    } else if (FMT == 2u) {   // Q8_0: d, qs[32] int8
+        uint64_t blk = row + uint64_t(g) * 34u;
+        float d = h16(blk);
+        for (uint i = 0u; i < 8u; ++i) w[i] = d * cvs(u32h(blk + 2u + 4u * i));
+    } else if (FMT == 3u) {   // Q4_K: y = d sc q - dmin m (see mmv6.comp)
+        uint c = g & 7u, j = c >> 1, hi = c & 1u;
+        uint64_t blk = row + uint64_t(g >> 3) * 144u;
+        uint sc, mn;
+        if (c < 4u) {
+            sc = u8a(blk + 4u + c) & 63u;
+            mn = u8a(blk + 8u + c) & 63u;
+        } else {
+            uint a4 = u8a(blk + 8u + c);
+            sc = (a4 & 15u) | ((u8a(blk + c) >> 6) << 4);
+            mn = (a4 >> 4) | ((u8a(blk + 4u + c) >> 6) << 4);
+        }
+        float d1 = h16(blk) * float(sc), m1 = h16(blk + 2u) * float(mn);
+        for (uint i = 0u; i < 8u; ++i) {
+            uint q = (u32h(blk + 16u + 32u * j + 4u * i) >> (4u * hi)) & 0x0F0F0F0Fu;
+            w[i] = d1 * cvb(q) - m1;
+        }
+    } else if (FMT == 4u) {   // Q5_K: y = d sc q - dmin m (see mmv6.comp)
+        uint c = g & 7u, j = c >> 1, hi = c & 1u;
+        uint64_t blk = row + uint64_t(g >> 3) * 176u;
+        uint sc, mn;
+        if (c < 4u) {
+            sc = u8a(blk + 4u + c) & 63u;
+            mn = u8a(blk + 8u + c) & 63u;
+        } else {
+            uint a4 = u8a(blk + 8u + c);
+            sc = (a4 & 15u) | ((u8a(blk + c) >> 6) << 4);
+            mn = (a4 >> 4) | ((u8a(blk + 4u + c) >> 6) << 4);
+        }
+        float d1 = h16(blk) * float(sc), m1 = h16(blk + 2u) * float(mn);
+        for (uint i = 0u; i < 8u; ++i) {
+            uint ql = u32h(blk + 48u + 32u * j + 4u * i), qh = u32h(blk + 16u + 4u * i);
+            uint q = ((ql >> (4u * hi)) & 0x0F0F0F0Fu) | (((qh >> c) & 0x01010101u) << 4);
+            w[i] = d1 * cvb(q) - m1;
+        }
+    } else {                  // Q6_K: y = d sc (q - 32) (see mmv6.comp)
+        uint h = (g >> 2) & 1u, c = g & 3u;
+        uint64_t blk = row + uint64_t(g >> 3) * 210u;
+        float d = h16(blk + 208u);
+        uint64_t sca = blk + 192u + 8u * h + 2u * c;
+        float d0 = d * float(int(u8a(sca) << 24) >> 24), d1 = d * float(int(u8a(sca + 1u) << 24) >> 24);
+        for (uint i = 0u; i < 8u; ++i) {
+            uint ql = u32h(blk + 64u * h + 32u * (c & 1u) + 4u * i), qh = u32h(blk + 128u + 32u * h + 4u * i);
+            uint q = ((ql >> (4u * (c >> 1))) & 0x0F0F0F0Fu) | (((qh >> (2u * c)) & 0x03030303u) << 4);
+            w[i] = (i < 4u ? d0 : d1) * (cvb(q) - 32.0);
+        }
+    }
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint lane = t & 63u, wave = t >> 6;
+    uint nb, xrow[NB], yrow[NB];
+    uint64_t wbase = p.w;
+    float escale = 1.0;
+    uint wrow0;
+    if (MOE != 0u) {
+        uint it = gl_WorkGroupID.y;
+        if (it >= GU32(p.items).v[0]) return;
+        uint e = GU32(p.items).v[4u + 3u * it], off = GU32(p.items).v[5u + 3u * it];
+        nb = GU32(p.items).v[6u + 3u * it];
+        for (uint b = 0u; b < NB; ++b) {
+            uint pr = b < nb ? GU32(p.list).v[off + b] : 0u;
+            xrow[b] = pr / p.xdiv;
+            yrow[b] = pr;
+        }
+        wbase += uint64_t(e) * p.expert_bytes;
+        escale = F32(p.scale).v[e];
+        wrow0 = gl_WorkGroupID.x * WAVES * 8u;
+    } else {
+        uint n = p.n;
+        if (p.nmul == 0x80000000u) n = tick_nout(p.tick); else if (p.nmul != 0u) n = tick_n(p.tick) * p.nmul;
+        if (p.b0 >= n) return;
+        nb = min(NB, n - p.b0);
+        for (uint b = 0u; b < NB; ++b) { xrow[b] = p.b0 + b; yrow[b] = p.b0 + b; }
+        wrow0 = (gl_WorkGroupID.x + gl_WorkGroupID.y * 32768u) * WAVES * 8u;
+    }
+    if (wrow0 >= p.M) return;   // uniform per workgroup
+    if (FMT >= 6u) {
+        dq16_tables(p.tabs, t, WGS);   // visible after the first chunk barrier
+    }
+    uint row = wrow0 + wave * 8u + (lane >> 3), ib = lane & 7u;
+    bool live = row < p.M;
+    uint64_t wr = wbase + uint64_t(row) * p.row_bytes;
+    float acc[NB];
+    for (uint b = 0u; b < NB; ++b) acc[b] = 0.0;
+    for (uint c = 0u; c < (G + 7u) / 8u; ++c) {
+        barrier();
+        for (uint idx = t; idx < NB * 64u; idx += WGS) {
+            uint b = idx >> 6, j = idx & 63u;
+            bool inb = b < nb && c * 256u + 4u * j < p.K;
+            vec4 v = inb ? V4(p.x + (uint64_t(xrow[min(b, NB - 1u)]) * p.ldx + c * 256u) * 4u).v[j] : vec4(0.0);
+            uint o = b * 136u + (j >> 3) * 17u + 2u * (j & 7u);
+            XC[o] = v.xy;
+            XC[o + 1u] = v.zw;
+        }
+        barrier();
+        if (live && c * 8u + ib < G) {
+            vec4 w[8];
+            group_w(wr, c * 8u + ib, w);
+            for (uint b = 0u; b < NB; ++b) {
+                uint o = b * 136u + ib * 17u;
+                float s = 0.0;
+                for (uint i = 0u; i < 8u; ++i) s += dot(w[i], vec4(XC[o + 2u * i], XC[o + 2u * i + 1u]));
+                acc[b] += s;
+            }
+        }
+    }
+    for (uint b = 0u; b < NB; ++b) {
+        float a = acc[b];
+        a += subgroupShuffleXor(a, 4u);
+        a += subgroupShuffleXor(a, 2u);
+        a += subgroupShuffleXor(a, 1u);
+        if (ib == 0u && live && b < nb) {
+            uint64_t ya = p.y + (uint64_t(yrow[b]) * p.ldy + row) * 4u;
+            float o = p.alpha * a * escale;
+            if (p.acc != 0u) o += F32(ya).v[0];
+            F32(ya).v[0] = o;
+        }
+    }
+}

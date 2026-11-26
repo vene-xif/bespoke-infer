@@ -1,0 +1,6 @@
+The user wants to know what causes the seasons on Earth, and they want the answer in 4-6 sentences.
+
+The answer is Earth's axial tilt (obliquity) of about 23.5 degrees. This tilt means that at different times of the year, different parts of Earth receive more or less direct sunlight from the Sun. When the Northern Hemisphere is tilted toward the Sun, it experiences summer there while the Southern Hemisphere experiences winter, and vice versa. The tilt causes variations in the angle of sunlight and the length of daylight, both of which contribute to temperature differences between seasons.
+</think>
+
+The seasons on Earth are caused by the planet's axial tilt, which is approximately 23.5 degrees relative to its orbital plane around the Sun. Because of this tilt, each hemisphere alternately leans toward or away from the Sun as Earth orbits throughout the year. When the Northern Hemisphere is tilted toward the Sun, it receives more direct solar radiation and experiences longer daylight hours, resulting in summer, while the Southern Hemisphere simultaneously receives less direct sunlight and experiences winter. This relationship reverses six months later when the Southern Hemisphere tilts toward the Sun. The combination of varying sunlight angle and day length across different latitudes and times of year is what produces the regular cycle of seasons we observe.

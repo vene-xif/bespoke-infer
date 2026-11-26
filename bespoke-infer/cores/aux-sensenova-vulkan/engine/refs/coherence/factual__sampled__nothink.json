@@ -1,0 +1,36 @@
+{
+  "choices": [
+    {
+      "finish_reason": "stop",
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "The primary cause of the seasons on Earth is the tilt of its rotational axis, which is approximately 23.5 degrees relative to its orbital plane around the Sun. As Earth orbits the Sun over the course of a year, this fixed tilt means that different hemispheres are angled toward or away from the Sun at different times. When the Northern Hemisphere is tilted toward the Sun, it experiences summer with longer days and more direct sunlight, while the Southern Hemisphere is tilted away and experiences winter. Six months later, the situation reverses, causing the Southern Hemisphere to have summer while the Northern Hemisphere has winter. This variation in the angle and duration of sunlight received by each hemisphere drives the cycle of seasonal changes."
+      }
+    }
+  ],
+  "created": 1795642502,
+  "model": "/home/vene/sensenova/models/SenseNova-Loop-9B-8GB-v3.gguf",
+  "system_fingerprint": "b12019-cd78d552a",
+  "object": "chat.completion",
+  "usage": {
+    "completion_tokens": 143,
+    "prompt_tokens": 27,
+    "total_tokens": 170,
+    "prompt_tokens_details": {
+      "cached_tokens": 23
+    }
+  },
+  "id": "chatcmpl-bnJEiHANpv68vgBkhb5v9jA2lizeMyAb",
+  "timings": {
+    "cache_n": 23,
+    "prompt_n": 4,
+    "prompt_ms": 221.463,
+    "prompt_per_token_ms": 55.36575,
+    "prompt_per_second": 18.061707824783372,
+    "predicted_n": 143,
+    "predicted_ms": 9193.807,
+    "predicted_per_token_ms": 64.74511971830987,
+    "predicted_per_second": 15.445179564896238
+  }
+}

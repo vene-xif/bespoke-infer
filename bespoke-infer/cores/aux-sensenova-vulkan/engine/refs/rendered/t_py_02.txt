@@ -1,0 +1,13 @@
+<|im_start|>user
+Complete this retry helper so that it performs at most `attempts` total tries, waits with capped exponential backoff and full jitter between tries, and reraises the last exception if all tries fail. Do not use third-party packages.
+
+```python
+import asyncio, random
+
+async def retry(call, *, attempts=5, base=0.05, cap=1.0):
+    # your code here
+```
+
+Explain in one sentence why full jitter is preferable to a fixed sleep.<|im_end|>
+<|im_start|>assistant
+<think>

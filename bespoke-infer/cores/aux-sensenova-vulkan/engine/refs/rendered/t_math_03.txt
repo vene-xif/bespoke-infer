@@ -1,0 +1,4 @@
+<|im_start|>user
+Find the last two decimal digits of 7^2026. Show the reduction you use and justify each step; no calculator-style brute force.<|im_end|>
+<|im_start|>assistant
+<think>

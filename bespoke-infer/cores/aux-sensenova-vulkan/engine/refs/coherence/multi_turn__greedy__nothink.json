@@ -1,0 +1,36 @@
+{
+  "choices": [
+    {
+      "finish_reason": "stop",
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "With four hives, here are the key things to check before winter:\n\n1. **Queen Health**: Make sure the queen is present and laying eggs. You can check by inspecting the brood pattern or using a sugar roll test.\n2. **Food Stores**: Ensure there's enough nectar and honey to last until spring (typically 20-30 lbs per hive). If not, feed with syrup.\n3. **Insulation**: Wrap hives with bubble wrap or insulating jackets to retain heat.\n4. **Ventilation**: Add ventilation holes to prevent moisture buildup while keeping cold out.\n5. **Varroa Mites**: Check mite levels and treat if necessary, as stressed colonies are more susceptible.\n6. **Cluster Space**: Reduce the hive to the size of the cluster to help bees stay warm.\n\nWould you like more details on any of these steps?"
+      }
+    }
+  ],
+  "created": 1795642844,
+  "model": "/home/vene/sensenova/models/SenseNova-Loop-9B-8GB-v3.gguf",
+  "system_fingerprint": "b12019-cd78d552a",
+  "object": "chat.completion",
+  "usage": {
+    "completion_tokens": 188,
+    "prompt_tokens": 57,
+    "total_tokens": 245,
+    "prompt_tokens_details": {
+      "cached_tokens": 51
+    }
+  },
+  "id": "chatcmpl-NmFwBfYdIsD8kYR0W4P6EOvnwItvVIr0",
+  "timings": {
+    "cache_n": 51,
+    "prompt_n": 6,
+    "prompt_ms": 321.94,
+    "prompt_per_token_ms": 53.656666666666666,
+    "prompt_per_second": 18.637013108032555,
+    "predicted_n": 188,
+    "predicted_ms": 12189.174,
+    "predicted_per_token_ms": 65.1827486631016,
+    "predicted_per_second": 15.341482531958276
+  }
+}

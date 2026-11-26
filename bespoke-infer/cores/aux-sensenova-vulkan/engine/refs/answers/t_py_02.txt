@@ -1,0 +1,51 @@
+
+The user wants me to complete a retry helper function that:
+1. Performs at most `attempts` total tries
+2. Waits with capped exponential backoff and full jitter between tries
+3. Reraises the last exception if all tries fail
+4. No third-party packages
+
+Let me think about the implementation:
+
+- `attempts` is the total number of tries (so if attempts=5, we try 5 times)
+- Between tries (not after the last one), we sleep
+- The sleep uses exponential backoff: `base * (2 ** (attempt_number))` capped at `cap`
+- Full jitter means we use `random.uniform(0, delay)` instead of sleeping the full delay
+- If all attempts fail, we reraise the last exception
+
+Let me write this:
+
+```python
+import asyncio, random
+
+async def retry(call, *, attempts=5, base=0.05, cap=1.0):
+    last_exc = None
+    for attempt in range(attempts):
+        try:
+            return await call()
+        except Exception as e:
+            last_exc = e
+            if attempt < attempts - 1:
+                delay = min(base * (2 ** attempt), cap)
+                await asyncio.sleep(random.uniform(0, delay))
+    raise last_exc
+```
+
+Wait, I should use `raise last_exc from None` or just `raise last_exc`? The problem says "reraises the last exception". Using `raise last_exc` would chain the traceback. Using `raise last_exc from None` suppresses the chain. Let me just use `raise last_exc` since the problem doesn't specify suppressing the chain.
+
+Actually, let me reconsider. `raise last_exc` will show the original traceback which is good for debugging. Let me keep it simple.
+
+For the explanation about full jitter: Full jitter is preferable because it prevents "thundering herd" problems where multiple processes or services all wake up at the same time after a fixed delay, causing synchronized load spikes on a recovering service.
+</think>
+
+```python
+import asyncio, random
+
+async def retry(call, *, attempts=5, base=0.05, cap=1.0):
+    last_exc = None
+    for attempt in range(attempts):
+        try:
+            return await call()
+        except Exception as e:
+            last_exc = e
+            if

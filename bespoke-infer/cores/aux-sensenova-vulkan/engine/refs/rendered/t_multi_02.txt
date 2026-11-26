@@ -1,0 +1,8 @@
+<|im_start|>user
+How do I convert a meeting time between Berlin and Chicago in November?<|im_end|>
+<|im_start|>assistant
+In November both cities are on standard time: Berlin is UTC+1 (CET) and Chicago is UTC-6 (CST), so Berlin is seven hours ahead. A 15:00 meeting in Berlin is 08:00 in Chicago. The offset changes around the DST switchover dates, which do not line up between the EU and the US.<|im_end|>
+<|im_start|>user
+What about the same 15:00 Berlin time in the last week of March, after the US has changed clocks but before Europe has? State both local times and the offset that week.<|im_end|>
+<|im_start|>assistant
+<think>

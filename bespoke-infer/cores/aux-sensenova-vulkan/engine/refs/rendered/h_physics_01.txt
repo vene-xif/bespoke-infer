@@ -1,0 +1,7 @@
+<|im_start|>user
+A spinning ice skater pulls her arms inward and visibly speeds up. Explain the mechanism using angular momentum, then explain where the extra rotational kinetic energy comes from and why her muscles get warmer. Keep it under 150 words.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+

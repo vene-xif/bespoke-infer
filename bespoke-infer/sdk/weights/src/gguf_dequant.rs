@@ -12,6 +12,17 @@ fn h(b: &[u8], o: usize) -> f32 {
     f16::from_bits(u16::from_le_bytes([b[o], b[o + 1]])).to_f32()
 }
 
+/// UE4M3 scale as ggml decodes it: half the E4M3 value (kvalues_fp4 holds twice the E2M1 values); 0 and 0x7F are 0.
+pub fn ue4m3(x: u8) -> f32 {
+    if x == 0 || x == 0x7F {
+        return 0.0;
+    }
+    let e = ((x >> 3) & 0xF) as i32;
+    let m = (x & 7) as f32;
+    let raw = if e == 0 { m * 2f32.powi(-9) } else { (1.0 + m / 8.0) * 2f32.powi(e - 7) };
+    raw * 0.5
+}
+
 #[inline]
 fn sign(mask_byte: u8, j: usize) -> f32 {
     if mask_byte & KMASK_IQ2XS[j] != 0 {
@@ -106,6 +117,50 @@ pub fn block(ty: GgmlType, x: &[u8], y: &mut [f32]) -> Result<()> {
                     y[yy + l + 32] = d * s(2) * q2 as f32;
                     y[yy + l + 64] = d * s(4) * q3 as f32;
                     y[yy + l + 96] = d * s(6) * q4 as f32;
+                }
+            }
+        }
+        IQ2_XXS => {
+            // d @0, qs[32] u16 @2: per 32 values two u32: four grid bytes, then 4 x 7-bit sign indices | 4-bit scale << 28.
+            let d = h(x, 0);
+            for ib32 in 0..8 {
+                let o = 2 + 8 * ib32;
+                let a0 = &x[o..o + 4];
+                let a1 = u32::from_le_bytes(x[o + 4..o + 8].try_into().unwrap());
+                let db = d * (0.5 + (a1 >> 28) as f32) * 0.25;
+                for l in 0..4 {
+                    let grid = IQ2XXS_GRID[a0[l] as usize].to_le_bytes();
+                    let signs = KSIGNS_IQ2XS[((a1 >> (7 * l)) & 127) as usize];
+                    for j in 0..8 {
+                        y[ib32 * 32 + l * 8 + j] = db * grid[j] as f32 * sign(signs, j);
+                    }
+                }
+            }
+        }
+        IQ2_XS => {
+            // d @0, qs[32] u16 @2 (9-bit grid index | 7-bit sign index << 9), scales[8] @66.
+            let d = h(x, 0);
+            for ib32 in 0..8 {
+                let sc = x[66 + ib32];
+                let db = [d * (0.5 + (sc & 0xf) as f32) * 0.25, d * (0.5 + (sc >> 4) as f32) * 0.25];
+                for l in 0..4 {
+                    let q = u16::from_le_bytes([x[2 + 2 * (4 * ib32 + l)], x[3 + 2 * (4 * ib32 + l)]]);
+                    let grid = IQ2XS_GRID[(q & 511) as usize].to_le_bytes();
+                    let signs = KSIGNS_IQ2XS[(q >> 9) as usize];
+                    for j in 0..8 {
+                        y[ib32 * 32 + l * 8 + j] = db[l / 2] * grid[j] as f32 * sign(signs, j);
+                    }
+                }
+            }
+        }
+        NVFP4 => {
+            // d[4] UE4M3 @0, qs[32] @4: sub-block s holds values 16s..16s+15, low nibbles first.
+            for s in 0..4 {
+                let d = ue4m3(x[s]);
+                for j in 0..8 {
+                    let q = x[4 + s * 8 + j];
+                    y[s * 16 + j] = KVALUES_MXFP4[(q & 15) as usize] as f32 * d;
+                    y[s * 16 + j + 8] = KVALUES_MXFP4[(q >> 4) as usize] as f32 * d;
                 }
             }
         }

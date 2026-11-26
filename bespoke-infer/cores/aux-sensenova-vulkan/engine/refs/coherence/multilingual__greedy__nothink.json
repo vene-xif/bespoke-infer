@@ -1,0 +1,36 @@
+{
+  "choices": [
+    {
+      "finish_reason": "stop",
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Trzy główne zalety jazdy rowerem do pracy to:\n\n1. **Zdrowie fizyczne i psychiczne** – Jazda na rowerze to doskonała aktywność fizyczna, która wzmacnia serce, poprawia kondycję, wspiera prawidłową wagę i redukuje stres, co ogłasza się przez WHO jako element walki o zdrowie.\n\n2. **Ochrona środowiska** – Rower jest napędzany siłą mięśni, więc nie emituje żadnych spójów szkodliwych dla atmosfery ani hałasu, co przyczynia się do czystsego powietrza i mniejszego wpływu na zmianę klimatu.\n\n3. **Oszczędność czasu i pieniędzy** – Bilety na transport publiczny, parkowanie samochodu czy korki drogowe mogą być kosztowne i uciążliwe; rower często jest szybszy w miastach z dobrymi ścieżkami rowerowymi, a koszty utrzymania są minimalne."
+      }
+    }
+  ],
+  "created": 1795642756,
+  "model": "/home/vene/sensenova/models/SenseNova-Loop-9B-8GB-v3.gguf",
+  "system_fingerprint": "b12019-cd78d552a",
+  "object": "chat.completion",
+  "usage": {
+    "completion_tokens": 220,
+    "prompt_tokens": 32,
+    "total_tokens": 252,
+    "prompt_tokens_details": {
+      "cached_tokens": 26
+    }
+  },
+  "id": "chatcmpl-4O0Kf7zflTocgr6hBrwYFJOgdrYWPXSK",
+  "timings": {
+    "cache_n": 26,
+    "prompt_n": 6,
+    "prompt_ms": 322.525,
+    "prompt_per_token_ms": 53.75416666666666,
+    "prompt_per_second": 18.60320905356174,
+    "predicted_n": 220,
+    "predicted_ms": 14267.351,
+    "predicted_per_token_ms": 65.14772146118722,
+    "predicted_per_second": 15.349731004725403
+  }
+}

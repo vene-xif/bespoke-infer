@@ -1,0 +1,51 @@
+#version 460
+// One gated-delta update per value head and state row. The fork stores the state transposed:
+// state[h][j*128 + i] = S[i][j]. With scalar decay exp(gate[h]) the update for row j is
+//   kv[j]  = sum_i decay * S[i][j] * k[i]
+//   d[j]   = (v[j] - kv[j]) * beta[h]
+//   S[i][j] = decay * S[i][j] + k[i] * d[j]
+//   out[j]  = sum_i S[i][j] * q[i] / sqrt(128)
+// 32 value heads, 16 key heads: key head = value head % 16. One thread owns one (head, row), so the state
+// update needs no atomics and no cross-thread reduction.
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint BATCH = 0u;
+
+const uint S = 128u;
+const uint H = 32u;
+const uint HK = 16u;
+
+layout(push_constant, scalar) uniform P {
+    uint64_t state, q, k, v, gate, beta, dst;
+    uint count;         // BATCH: tokens in the chunk
+    uint stride;        // BATCH: v/dst row stride in floats
+    uint gstride;       // BATCH: gate/beta row stride in floats
+    uint qstride;       // BATCH: q/k row stride in floats
+} p;
+
+void main() {
+    uint g = gl_GlobalInvocationID.x;
+    uint h = g / S;
+    uint j = g % S;
+    uint kh = h % HK;
+    uint row = h * S * S + j * S;
+    uint n = BATCH != 0u ? p.count : 1u;
+    for (uint t = 0u; t < n; ++t) {
+        uint64_t qo = BATCH != 0u ? uint64_t(t) * uint64_t(p.stride) : 0u;
+        uint64_t qko = BATCH != 0u ? uint64_t(t) * uint64_t(p.qstride) : 0u;
+        uint64_t go = BATCH != 0u ? uint64_t(t) * uint64_t(p.gstride) : 0u;
+        float decay = exp(ldf(p.gate, go + h));
+        float kv = 0.0;
+        for (uint i = 0u; i < S; ++i) {
+            kv += decay * ldf(p.state, row + i) * ldf(p.k, qko + kh * S + i);
+        }
+        float d = (ldf(p.v, qo + h * S + j) - kv) * ldf(p.beta, go + h);
+        float acc = 0.0;
+        for (uint i = 0u; i < S; ++i) {
+            float s = decay * ldf(p.state, row + i) + ldf(p.k, qko + kh * S + i) * d;
+            stf(p.state, row + i, s);
+            acc += s * ldf(p.q, qko + kh * S + i);
+        }
+        stf(p.dst, qo + h * S + j, acc * 0.08838834764831845); // 1/sqrt(128)
+    }
+}

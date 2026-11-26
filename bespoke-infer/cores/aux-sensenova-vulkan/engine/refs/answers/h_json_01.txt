@@ -1,0 +1,17 @@
+{
+  "vendor": "Baltic Lamp Oy",
+  "invoice_date": "2026-11-19",
+  "net_eur": 400.00,
+  "vat_eur": 102.00,
+  "total_eur": 502.00,
+  "line_items": [
+    {
+      "description": "Oak desk lamp",
+      "amount_eur": 358.00
+    },
+    {
+      "description": "Spare glass shade",
+      "amount_eur": 42.00
+    }
+  ]
+}

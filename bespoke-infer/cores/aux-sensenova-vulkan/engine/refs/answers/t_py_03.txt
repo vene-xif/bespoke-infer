@@ -1,0 +1,12 @@
+The failure is caused by the literal `Z` in the string: `%z` only matches an offset like `+0100`, and `strptime` has no format character for the `Z` suffix.
+
+```python
+from datetime import datetime, timezone
+
+def parse_utc(value: str) -> datetime:
+    if value.endswith("Z"):
+        value = value[:-1] + "+0000"
+    return datetime.strptime(value, "%Y-%m-%dT%H:%M:%S%z").astimezone(timezone.utc)
+```
+
+`parse_utc('2026-11-25T14:03:02Z')` and `parse_utc('2026-11-25T14:03:02+0100')` both return an aware datetime in UTC.

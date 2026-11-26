@@ -1,0 +1,17 @@
+<|im_start|>user
+This function is meant to group records by day, preserving input order within each day:
+
+```python
+from itertools import groupby
+
+def by_day(records):
+    records.sort(key=lambda r: r['day'])
+    return {day: list(items) for day, items in groupby(records, key=lambda r: r['day'])}
+```
+
+Two problems: it mutates the caller's list, and `groupby` only groups consecutive keys, so removing the sort would split a day into several groups and the dict comprehension would keep only the last one. Fix the mutation while keeping both grouping and input order within each day. Return only the corrected function.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+

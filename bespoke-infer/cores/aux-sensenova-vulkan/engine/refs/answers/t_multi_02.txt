@@ -1,0 +1,30 @@
+
+Let me think about this carefully.
+
+In March, the US switches to Daylight Saving Time (DST) on the second Sunday of March, while the EU switches to DST on the last Sunday of March.
+
+So in the last week of March, the US has already switched to DST (Central Daylight Time, CDT = UTC-5), but the EU has not yet switched (Central European Time, CET = UTC+1).
+
+So during that period:
+- Berlin: CET = UTC+1
+- Chicago: CDT = UTC-5
+
+The offset is 6 hours (Berlin is 6 hours ahead of Chicago).
+
+A 15:00 meeting in Berlin would be 09:00 in Chicago.
+
+Let me verify: 15:00 CET = 14:00 UTC. 14:00 UTC = 09:00 CDT. Yes, that's correct.
+</think>
+
+## Last Week of March (US on DST, EU on Standard Time)
+
+During this window:
+
+- **Berlin** is still on Central European Time (CET) = UTC+1
+- **Chicago** has already switched to Central Daylight Time (CDT) = UTC−5
+
+**Offset: Berlin is 6 hours ahead of Chicago.**
+
+A 15:00 Berlin meeting is **09:00 in Chicago**.
+
+This is the same offset as the summer months, even though Berlin hasn't switched clocks yet — Chicago has already moved forward by one hour.

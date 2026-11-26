@@ -1,0 +1,36 @@
+{
+  "choices": [
+    {
+      "finish_reason": "stop",
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Good news: with four hives, you’re in a solid position for winter. Here’s what to prioritize:\n\n1. **Cluster Health** – Make sure the cluster is tight and centered. Gaps or cracks in the comb near the top can let cold air in.\n2. **Feeding** – Most beekeepers feed syrup (1:1 sugar to water) once stores drop below about 20 lbs, especially if your climate is harsh.\n3. **Ventilation** – Check the upper entrance. A small gap is good; a wide opening lets heat escape.\n4. **Varroa** – Do a final mite check. A heavy infestation weakens the cluster before winter.\n5. **Insulation** – Consider wrapping the bottom of the hive (if your nights get very cold) to retain heat.\n\nWishing you and your bees a warm winter, Ola!"
+      }
+    }
+  ],
+  "created": 1795642894,
+  "model": "/home/vene/sensenova/models/SenseNova-Loop-9B-8GB-v3.gguf",
+  "system_fingerprint": "b12019-cd78d552a",
+  "object": "chat.completion",
+  "usage": {
+    "completion_tokens": 188,
+    "prompt_tokens": 57,
+    "total_tokens": 245,
+    "prompt_tokens_details": {
+      "cached_tokens": 53
+    }
+  },
+  "id": "chatcmpl-piSu78hQBeDVAal6FvdTTwxpBJGMzND0",
+  "timings": {
+    "cache_n": 53,
+    "prompt_n": 4,
+    "prompt_ms": 223.407,
+    "prompt_per_token_ms": 55.85175,
+    "prompt_per_second": 17.90454193467528,
+    "predicted_n": 188,
+    "predicted_ms": 12214.546,
+    "predicted_per_token_ms": 65.31842780748663,
+    "predicted_per_second": 15.309615273461658
+  }
+}

@@ -1,0 +1,18 @@
+#version 460
+// Batch row copy: dst[row * ds + i] = src[row * ss + i] for `rows` rows of `n` floats.
+// Used by prefill to seed the mHC streams at executions 4 and 28 from the incoming hidden state.
+#include "common.glsl"
+layout(local_size_x = 64) in;
+
+layout(push_constant, scalar) uniform P {
+    uint64_t src, dst;
+    uint n, ss, ds;
+} p;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.n) return;
+    uint64_t so = uint64_t(gl_WorkGroupID.y) * uint64_t(p.ss);
+    uint64_t doff = uint64_t(gl_WorkGroupID.y) * uint64_t(p.ds);
+    stf(p.dst, doff + i, ldf(p.src, so + i));
+}

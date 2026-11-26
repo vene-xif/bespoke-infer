@@ -1,0 +1,4 @@
+Twój czas na przesiadkę wynosi 25 minut. Jeśli pierwszy pociąg z Krakowa jest opóźniony o 20 minut, to dojazd do Warszawy będzie o 20 minut późny, co oznacza, że prawdopodobnie nie wyczuć na czas na połączenie z pociągiem do Gdańska o 11:20.
+
+Przykład pytania do personelu:
+"Kiedy dokładnie moim pociągiem z Krakowa do Warszawy odjedzie, biorąc pod uwagę opóźnienie o 20 minut? Czy mogę uzyskać informację o rozkłady pociągów do Gdańska, aby sprawdzić, czy są dostępne alternatywne połączenia?"

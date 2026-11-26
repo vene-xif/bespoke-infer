@@ -1,0 +1,10 @@
+For 800 g of flour:
+
+- Water: 800 × 0.75 = **600 g**
+- Salt: 800 × 0.02 = **16 g**
+
+If you already added 650 g of water, the flour needed for 75% hydration is:
+
+650 ÷ 0.75 ≈ **866.67 g**
+
+So you need to add about **66.67 g** more flour (866.67 − 800).

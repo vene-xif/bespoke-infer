@@ -1,0 +1,32 @@
+#version 460
+// y[r] = x[r] * rsqrt(mean(x[r]^2) + eps) * w (w optional). One workgroup per row, D <= 3072. The row is loaded once
+// into registers with constant-bound loops, so all loads are in flight together (a runtime-bound loop waits on each).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t x, y, w, tick;
+    uint n, D, ldx, ldy;
+    float eps;
+} p;
+void main() {
+    uint r = gl_WorkGroupID.x;
+    uint n = p.n;
+    if (n == 0u) n = tick_n(p.tick);
+    if (r >= n) return;
+    uint t = gl_LocalInvocationID.x;
+    F32 x = F32(p.x + uint64_t(r) * p.ldx * 4u);
+    F32 y = F32(p.y + uint64_t(r) * p.ldy * 4u);
+    float v[12];
+    float s = 0.0;
+    for (uint j = 0u; j < 12u; ++j) {
+        uint i = t + 256u * j;
+        v[j] = i < p.D ? x.v[i] : 0.0;
+        s += v[j] * v[j];
+    }
+    float tot = wg_sum(s);
+    float sc = 1.0 / sqrt(tot / float(p.D) + p.eps);
+    for (uint j = 0u; j < 12u; ++j) {
+        uint i = t + 256u * j;
+        if (i < p.D) y.v[i] = (v[j] * sc) * F32(p.w).v[i];
+    }
+}

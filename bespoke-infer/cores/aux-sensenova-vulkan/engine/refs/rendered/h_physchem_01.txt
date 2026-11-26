@@ -1,0 +1,7 @@
+<|im_start|>user
+A bottle of soda goes flat faster on a warm table than in a refrigerator, even when both are opened for the same time. Give a molecular-level explanation that mentions Henry's law, diffusion rate, and bubble nucleation, and rank the three effects by how much you think each contributes. Flag any part of your ranking that is a guess.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+

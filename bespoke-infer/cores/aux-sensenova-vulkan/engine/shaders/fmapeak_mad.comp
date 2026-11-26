@@ -1,0 +1,39 @@
+#version 460
+// fp32 multiply-add ceiling probe: identical to fmapeak.comp but each step is `acc = acc * x + y` with no
+// `precise`, so the compiler may contract it into a full-rate v_mac_f32/v_mad_f32 instead of v_fma_f32.
+#include "common.glsl"
+layout(constant_id = 0) const uint WG_SIZE = 256u;
+layout(local_size_x_id = 0) in;
+layout(push_constant, scalar) uniform P { uint64_t dst; } p;
+
+#define STEP \
+    a0 = a0 * 0.9998779296875f + 0.0001220703125f; \
+    a1 = a1 * 0.9997558593750f + 0.0002441406250f; \
+    a2 = a2 * 0.9996337890625f + 0.0003662109375f; \
+    a3 = a3 * 0.9995117187500f + 0.0004882812500f; \
+    a4 = a4 * 0.9993896484375f + 0.0006103515625f; \
+    a5 = a5 * 0.9992675781250f + 0.0007324218750f; \
+    a6 = a6 * 0.9991455078125f + 0.0008544921875f; \
+    a7 = a7 * 0.9990234375000f + 0.0009765625000f;
+
+#define S2 STEP STEP
+#define S4 S2 S2
+#define S8 S4 S4
+#define S16 S8 S8
+#define S32 S16 S16
+#define S64 S32 S32
+#define S128 S64 S64
+#define S256 S128 S128
+#define S512 S256 S256
+#define S1024 S512 S512
+#define S2048 S1024 S1024
+#define S4096 S2048 S2048
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    float seed = float(gid) * 0.125f + 1.0f;
+    float a0 = seed + 0.000f, a1 = seed + 0.03125f, a2 = seed + 0.06250f, a3 = seed + 0.09375f;
+    float a4 = seed + 0.12500f, a5 = seed + 0.15625f, a6 = seed + 0.18750f, a7 = seed + 0.21875f;
+    S4096
+    F32(p.dst).v[gid] = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
+}

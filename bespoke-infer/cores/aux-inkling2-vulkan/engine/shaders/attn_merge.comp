@@ -1,0 +1,44 @@
+#version 460
+// Merge the chunk partials of each (row, query head) with the zero-logit sink: out = sum acc e^(m-M) / (sum l e^(m-M) + e^-M),
+// times sigmoid(gate) (the attention output gate, [rows][3072]).
+#include "common.glsl"
+// partials are written by the attention kernel just before: coherent reads (the max / sum of a head use a uniform index)
+float ldg(uint64_t base, uint64_t i) { return GF32(base + i * 4u).v[0]; }
+layout(local_size_x = 128) in;
+layout(push_constant, scalar) uniform P { uint64_t part, dst, tick, gate; uint window, which, rot; } p;
+shared float H[128];
+void main() {
+    uint r = gl_WorkGroupID.x, h = gl_WorkGroupID.y;
+    if (r >= tick_n(p.tick)) return;
+    uint ck = U32(p.tick).v[4u + 2u * p.which], nch = U32(p.tick).v[5u + 2u * p.which];
+    uint pos = row_pos(p.tick, r);
+    uint lo = (p.window != 0u && pos + 1u > p.window) ? pos + 1u - p.window : 0u;
+    uint nk = pos + 1u - lo;
+    uint chunks = ck == 0u ? 0u : min((nk + ck - 1u) / ck, nch);
+    uint g = h / 3u, j = h % 3u, d = gl_LocalInvocationID.x;
+    uint64_t b = (uint64_t(r) * 8u + g) * nch;
+    float M = 0.0;   // the sink logit
+    for (uint c = 0u; c < chunks; ++c) M = max(M, ldg(p.part, uint64_t((b + c) * 392u + j)));
+    float L = exp(-M), A = 0.0;
+    for (uint c = 0u; c < chunks; ++c) {
+        uint64_t o = (b + c) * 392u;
+        float e = exp(ldg(p.part, o + j) - M);
+        L += ldg(p.part, o + 3u + j) * e;
+        A += ldg(p.part, o + 8u + j * 128u + d) * e;
+    }
+    float o = A / L;
+    if ((p.rot & 4u) != 0u) {
+        // undo the Hadamard rotation of V (the normalized transform is its own inverse)
+        H[d] = o;
+        barrier();
+        for (uint st = 1u; st < 128u; st <<= 1) {
+            float a = H[d], bb = H[d ^ st];
+            barrier();
+            H[d] = (d & st) != 0u ? bb - a : a + bb;
+            barrier();
+        }
+        o = H[d] * 0.08838834764831845;
+    }
+    uint64_t oi = uint64_t(r) * 3072u + h * 128u + d;
+    stf(p.dst, oi, o * sigmoid(ldf(p.gate, oi)));
+}

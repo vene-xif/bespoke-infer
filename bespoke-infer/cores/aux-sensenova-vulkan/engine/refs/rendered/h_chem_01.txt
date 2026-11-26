@@ -1,0 +1,4 @@
+<|im_start|>user
+A buffer contains 0.20 M acetic acid and 0.20 M acetate (pKa = 4.76) in 1.0 L. Calculate the pH after adding 0.02 mol of HCl, assuming no volume change. Then say what would happen to the pH if the same acid were added to 1.0 L of pure water at pH 7, and why the comparison is not a fair test of buffer capacity at the same final pH.<|im_end|>
+<|im_start|>assistant
+<think>

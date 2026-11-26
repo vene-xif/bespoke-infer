@@ -15,4 +15,5 @@ The backend. See `../docs/DESIGN.md` §4 (backend) and §5 (factory) for the ful
 - **Report the roofline.** Every tuned kernel reports its percentage of theoretical memory bandwidth (decode) or compute (prefill). That number decides where effort goes next.
 - **Benchmark honestly:** warm up, use medians, interleave candidates, run at the power limit actually used, and confirm winners end-to-end (tokens/s).
 - **Kernel knowledge base (owner, 2026-11-20):** all kernel work, every core and platform, now and later, gets records in `kernel-kb/` — read its index, the platform's hardware files and dead ends first; (one file per attempt, failures included; hardware facts per platform; dead ends; index). Format and rules: `kernel-kb/README.md`.
-- **Out of scope:** any existing engine as a base or fallback (vLLM, sglang, llama.cpp/ggml), paged multi-tenant serving, large-scale continuous batching, tensor parallelism across nodes.
+- **Out of scope:** any existing engine as a base or fallback (vLLM, sglang, llama.cpp/ggml), tensor parallelism across nodes.
+- **Serving shape is per core (owner, 2026-11-23):** paging, concurrency, batching and KV tiering are design choices each core makes for its machine and workload, never project-wide limits (e.g. `aux-inkling2-vulkan` serves 8 concurrent subagents from an elastic paged pool).

@@ -1,0 +1,17 @@
+<|im_start|>user
+Why does this fail to compile, and what is the smallest change that keeps the function returning borrowed slices?
+
+```rust
+fn prefixes(words: &[String]) -> Vec<&str> {
+    let mut out = Vec::new();
+    for w in words {
+        let owned = w.to_lowercase();
+        out.push(&owned[..1]);
+    }
+    out
+}
+```
+
+Give the fixed signature and body, and say what would change if the caller needed owned Strings.<|im_end|>
+<|im_start|>assistant
+<think>

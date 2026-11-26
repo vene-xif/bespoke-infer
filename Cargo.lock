@@ -103,6 +103,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
+name = "aux-inkling2-vulkan"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bespoke-aux-inkling2",
+ "bespoke-sdk-serve",
+ "clap",
+ "serde_json",
+]
+
+[[package]]
+name = "aux-sensenova-vulkan"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bespoke-aux-sensenova",
+ "bespoke-sdk-sample",
+ "bespoke-sdk-tokenize",
+ "clap",
+ "serde_json",
+]
+
+[[package]]
 name = "axum"
 version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -186,6 +209,29 @@ dependencies = [
  "half",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "bespoke-aux-inkling2"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ash",
+ "bespoke-sdk-weights",
+ "half",
+ "libc",
+ "serde_json",
+]
+
+[[package]]
+name = "bespoke-aux-sensenova"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ash",
+ "bespoke-sdk-weights",
+ "half",
+ "libc",
 ]
 
 [[package]]

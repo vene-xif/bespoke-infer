@@ -1,0 +1,27 @@
+
+The user is asking about a C++ function that has undefined behavior, wants an idiomatic C++20 rewrite, and wants to know the complexity.
+
+Let me analyze the bug:
+
+The loop iterates over a vector using an iterator, and when it finds an element divisible by `n`, it erases that element. The problem is that after `v.erase(it)`, the iterator `it` is invalidated — it now points to the element that was *after* the erased element (or `end()` if the last element was erased). However, the loop then does `++it`, which advances past that element, effectively skipping it.
+
+Wait, let me be more precise. According to the C++ standard, `vector::erase` invalidates all iterators from the erased element onwards. Specifically, the iterator `it` after `erase(it)` is unspecified — actually, let me check the standard more carefully.
+
+From the C++ standard: "All iterators from `it` to `last` are invalidated." So after `v.erase(it)`, the iterator `it` is invalidated. Using an invalidated iterator is undefined behavior.
+
+Actually, let me re-read. The standard says: "Invalidates: all iterators from `it` to `last` (inclusive), all references to elements in `[first, last)`, all pointers to such elements."
+
+So after `v.erase(it)`, `it` itself is invalidated. Then `++it` is applied to an invalidated iterator, which is undefined behavior.
+
+In practice, `vector::erase` typically leaves `it` pointing to the next element (the one that shifted into the erased element's position), but this is not guaranteed by the standard. The standard only guarantees that iterators from `it` onwards are invalidated.
+
+So the UB is: using `it` after `v.erase(it)` (both in the `++it` and potentially in the loop condition check).
+
+Now for the idiomatic C++20 rewrite:
+
+The cleanest C++20 approach would be to use `std::erase_if` (introduced in C++20) or to use `std::remove_if` followed by `resize`, or to use `std::erase` with a predicate.
+
+Actually, `std::erase_if` was introduced in C++20 in `<algorithm>`. It removes all elements for which the predicate returns true.
+
+```cpp
+void strip(std::vector<int>& v, int n

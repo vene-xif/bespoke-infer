@@ -1,0 +1,7 @@
+<|im_start|>user
+Mon train de 8 h 12 pour Lyon est supprimé à cause d'une grève. J'ai un rendez-vous à 10 h 30 et je dois partir avec mon vélo. Peux-tu me proposer deux solutions concrètes et me dire quelle phrase utiliser au guichet ? Réponds en français.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+

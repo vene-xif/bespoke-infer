@@ -1,0 +1,60 @@
+#version 460
+// Loop control gates. mode 0 (pre): g[r] = concat(rmsnorm(cur[r]), rmsnorm(msg[r])) (eps 1e-6), [rows][2D].
+// mode 1 (post): cur[r] = cur - tanh(forget)*cur + tanh(gain)*msg, gain / forget pre-activation [rows][D];
+// with eps > 0 the result is RMS-normed with gain w and written to out (the following input norm) instead.
+// One workgroup per row, D <= 3072, constant-bound loops (all loads in flight).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t cur, msg, g, gain, forget, tick, out_, w;
+    uint D, ldc, ldm, mode;
+    float eps;
+} p;
+void main() {
+    uint r = gl_WorkGroupID.x;
+    if (r >= tick_n(p.tick)) return;
+    uint t = gl_LocalInvocationID.x;
+    F32 c = F32(p.cur + uint64_t(r) * p.ldc * 4u);
+    F32 m = F32(p.msg + uint64_t(r) * p.ldm * 4u);
+    float xc[12], xm[12];
+    for (uint j = 0u; j < 12u; ++j) {
+        uint i = t + 256u * j;
+        xc[j] = i < p.D ? c.v[i] : 0.0;
+        xm[j] = i < p.D ? m.v[i] : 0.0;
+    }
+    if (p.mode == 0u) {
+        float a = 0.0, b = 0.0;
+        for (uint j = 0u; j < 12u; ++j) { a += xc[j] * xc[j]; b += xm[j] * xm[j]; }
+        a = wg_sum(a); b = wg_sum(b);
+        float sa = 1.0 / sqrt(a / float(p.D) + 1e-6);
+        float sb = 1.0 / sqrt(b / float(p.D) + 1e-6);
+        F32 g = F32(p.g + uint64_t(r) * 2u * p.D * 4u);
+        for (uint j = 0u; j < 12u; ++j) {
+            uint i = t + 256u * j;
+            if (i < p.D) { g.v[i] = xc[j] * sa; g.v[p.D + i] = xm[j] * sb; }
+        }
+    } else {
+        F32 ga = F32(p.gain + uint64_t(r) * p.D * 4u);
+        F32 fo = F32(p.forget + uint64_t(r) * p.D * 4u);
+        float s = 0.0;
+        for (uint j = 0u; j < 12u; ++j) {
+            uint i = t + 256u * j;
+            float x = xc[j];
+            xc[j] = i < p.D ? (x - tanh_s(fo.v[i]) * x) + tanh_s(ga.v[i]) * xm[j] : 0.0;
+            s += xc[j] * xc[j];
+        }
+        if (p.eps > 0.0) {
+            float sc = 1.0 / sqrt(wg_sum(s) / float(p.D) + p.eps);
+            F32 o = F32(p.out_ + uint64_t(r) * p.ldc * 4u);
+            for (uint j = 0u; j < 12u; ++j) {
+                uint i = t + 256u * j;
+                if (i < p.D) o.v[i] = (xc[j] * sc) * F32(p.w).v[i];
+            }
+        } else {
+            for (uint j = 0u; j < 12u; ++j) {
+                uint i = t + 256u * j;
+                if (i < p.D) c.v[i] = xc[j];
+            }
+        }
+    }
+}

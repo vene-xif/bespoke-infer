@@ -1,0 +1,36 @@
+To determine how long it takes to fill the tank and the necessary assumption about the drain, let's analyze the problem step-by-step.
+
+### **Given:**
+- **Initial volume of water in the tank (V₀):** 120 L
+- **Pump rate (inflow):** 3.5 L/min
+- **Drain rate (outflow):** 0.9 L/min (only when the tank is above 40 L)
+- **Final volume (V_final):** 200 L
+
+### **Step 1: Determine the Net Flow Rate**
+The net flow rate into the tank depends on whether the drain is active or not.
+
+1. **When the tank is above 40 L:**
+   - The drain is active, so the net flow rate is:
+     \[
+     \text{Net flow rate} = \text{Pump rate} - \text{Drain rate} = 3.5 \, \text{L/min} - 0.9 \, \text{L/min} = 2.6 \, \text{L/min}
+     \]
+
+2. **When the tank is at or below 40 L:**
+   - The drain is inactive, so the net flow rate is:
+     \[
+     \text{Net flow rate} = \text{Pump rate} = 3.5 \, \text{L/min}
+     \]
+
+### **Step 2: Calculate the Time to Fill the Tank**
+We need to find the time it takes for the tank to reach 200 L, considering the drain's behavior.
+
+1. **Phase 1: Tank is above 40 L (drain is active)**
+   - The tank starts at 120 L, which is above 40 L, so the drain is active from the beginning.
+   - The net flow rate is 2.6 L/min.
+   - The volume to be added to reach 200 L is:
+     \[
+     200 \, \text{L} - 120 \, \text{L} = 80 \, \text{L}
+     \]
+   - The time taken for this phase is:
+     \[
+     t_1 = \frac{80 \, \text{L}}{

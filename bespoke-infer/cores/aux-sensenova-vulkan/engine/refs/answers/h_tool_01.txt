@@ -1,0 +1,3 @@
+The RMS vibration on P3 over the last 120 seconds is **5.1 mm/s**, which is above the 4.5 mm/s threshold.
+
+I would use **high priority** for the maintenance ticket.

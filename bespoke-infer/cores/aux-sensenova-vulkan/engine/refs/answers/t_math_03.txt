@@ -1,0 +1,33 @@
+
+We need to find $7^{2026} \pmod{100}$.
+
+I'll use the Chinese Remainder Theorem: since $100 = 4 \times 25$, I'll compute $7^{2026} \pmod{4}$ and $7^{2026} \pmod{25}$ separately.
+
+**Step 1: Compute $7^{2026} \pmod{4}$**
+
+$7 \equiv 3 \equiv -1 \pmod{4}$
+
+So $7^{2026} \equiv (-1)^{2026} = 1 \pmod{4}$.
+
+**Step 2: Compute $7^{2026} \pmod{25}$**
+
+By Euler's theorem, $\phi(25) = 20$, so $7^{20} \equiv 1 \pmod{25}$.
+
+Now $2026 = 20 \times 101 + 6$, so $7^{2026} \equiv 7^6 \pmod{25}$.
+
+Compute $7^6 \pmod{25}$:
+- $7^2 = 49 \equiv 24 \equiv -1 \pmod{25}$
+- $7^4 \equiv (-1)^2 = 1 \pmod{25}$
+- $7^6 = 7^4 \cdot 7^2 \equiv 1 \cdot (-1) = -1 \equiv 24 \pmod{25}$
+
+**Step 3: Combine using CRT**
+
+We need $x$ such that:
+- $x \equiv 1 \pmod{4}$
+- $x \equiv 24 \pmod{25}$
+
+From the second: $x = 25k + 24$ for some integer $k$.
+
+Substituting into the first: $25k + 24 \equiv 1 \pmod{4}$
+$25k \equiv -23 \pmod{4}$
+$1 \cdot k \equiv 1 \pmod{4}$ (since $25 \equiv 1 \pmod 4$ and $-23 \equiv 1

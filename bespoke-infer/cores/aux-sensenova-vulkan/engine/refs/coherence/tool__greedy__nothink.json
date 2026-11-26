@@ -1,0 +1,46 @@
+{
+  "choices": [
+    {
+      "finish_reason": "tool_calls",
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "arguments": "{\"city\":\"Gdańsk\",\"unit\":\"celsius\"}"
+            },
+            "id": "8AGuFfti1ZSoeT6QdOq3vdVfd3cdXa4S"
+          }
+        ]
+      }
+    }
+  ],
+  "created": 1795642714,
+  "model": "/home/vene/sensenova/models/SenseNova-Loop-9B-8GB-v3.gguf",
+  "system_fingerprint": "b12019-cd78d552a",
+  "object": "chat.completion",
+  "usage": {
+    "completion_tokens": 42,
+    "prompt_tokens": 323,
+    "total_tokens": 365,
+    "prompt_tokens_details": {
+      "cached_tokens": 317
+    }
+  },
+  "id": "chatcmpl-GQUPAaIg5ujhoMWd2sjwzfLMFNhbCMhp",
+  "timings": {
+    "cache_n": 317,
+    "prompt_n": 6,
+    "prompt_ms": 327.714,
+    "prompt_per_token_ms": 54.619,
+    "prompt_per_second": 18.308647174060308,
+    "predicted_n": 42,
+    "predicted_ms": 2675.331,
+    "predicted_per_token_ms": 65.2519756097561,
+    "predicted_per_second": 15.325206488468156
+  }
+}

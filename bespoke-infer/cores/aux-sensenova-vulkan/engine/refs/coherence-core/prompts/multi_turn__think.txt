@@ -1,0 +1,8 @@
+<|im_start|>user
+My name is Ola and I keep bees.<|im_end|>
+<|im_start|>assistant
+Nice to meet you, Ola! How many hives do you have?<|im_end|>
+<|im_start|>user
+Four. What should I check in them before winter?<|im_end|>
+<|im_start|>assistant
+<think>

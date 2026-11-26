@@ -1,0 +1,4 @@
+<|im_start|>user
+Identify the flaw in this argument: "Every bakery that has won a city prize this decade uses a sourdough starter. Therefore, if I install a sourdough starter, my bakery will win a prize." Name the fallacy and rewrite the conclusion so that it is actually supported by the evidence.<|im_end|>
+<|im_start|>assistant
+<think>

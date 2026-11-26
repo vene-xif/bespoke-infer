@@ -1,0 +1,4 @@
+<|im_start|>user
+A train leaves at 14:35 and arrives at 17:10, with a 12-minute stop. What is the moving time? Show the steps.<|im_end|>
+<|im_start|>assistant
+<think>

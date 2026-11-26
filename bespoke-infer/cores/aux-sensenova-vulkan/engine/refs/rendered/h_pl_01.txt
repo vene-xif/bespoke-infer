@@ -1,0 +1,7 @@
+<|im_start|>user
+Mam bilet z Krakowa do Gdańska z przesiadką w Warszawie. W Krakowie odjazd o 7:40, w Warszawie przyjazd o 10:55, a następny pociąg do Gdańska o 11:20. Napisz po polsku, ile mam czasu na przesiadkę i jakie pytanie zadać obsłudze, jeśli pierwszy pociąg będzie opóźniony o 20 minut.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+

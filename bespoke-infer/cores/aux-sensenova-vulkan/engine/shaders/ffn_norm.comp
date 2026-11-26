@@ -1,0 +1,29 @@
+#version 460
+// FFN input norm: RMSNorm of one 4096-wide residual with eps=1e-6, writing both the raw normalized values
+// (the fork's `norm` callback point) and the weighted `attn_post_norm` tensor.
+// ONE WORKGROUP PER ROW; two passes re-read x instead of a runtime-indexed private array (gfx803 scratch trap).
+#include "common.glsl"
+layout(local_size_x = 64) in;
+
+layout(push_constant, scalar) uniform P {
+    uint64_t x, w, y, raw;
+    float eps;
+} p;
+
+void main() {
+    const uint64_t base = uint64_t(gl_WorkGroupID.x) * 4096u;
+    const uint lane = gl_LocalInvocationID.x;
+
+    float ss = 0.0;
+    for (uint i = lane; i < 4096u; i += 64u) {
+        float xv = ldf(p.x, base + i);
+        ss += xv * xv;
+    }
+    const float denom = sqrt(wg_sum(ss) / 4096.0 + p.eps);
+
+    for (uint i = lane; i < 4096u; i += 64u) {
+        const float val = ldf(p.x, base + i) / denom;
+        stf(p.raw, base + i, val);
+        stf(p.y, base + i, val * ldf(p.w, i));
+    }
+}

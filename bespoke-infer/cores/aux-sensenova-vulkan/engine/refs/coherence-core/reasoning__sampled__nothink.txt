@@ -1,0 +1,20 @@
+To determine the moving time of the train, follow these steps:
+
+1. **Calculate the total time from departure to arrival:**
+   - Departure time: 14:35
+   - Arrival time: 17:10
+   - Total time = 17:10 - 14:35 = 2 hours and 35 minutes.
+
+2. **Convert the total time to minutes for easier calculation:**
+   - 2 hours = 120 minutes
+   - 120 minutes + 35 minutes = 155 minutes.
+
+3. **Subtract the stop time from the total time:**
+   - Stop time: 12 minutes
+   - Moving time = 155 minutes - 12 minutes = 143 minutes.
+
+4. **Convert the moving time back to hours and minutes:**
+   - 143 minutes = 2 hours (120 minutes) + 23 minutes.
+
+**Final Answer:**
+The moving time of the train is **2 hours and 23 minutes**.

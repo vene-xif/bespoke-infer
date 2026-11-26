@@ -1,0 +1,30 @@
+#version 460
+// Streaming read bandwidth by load width (MODE 0: vec4, 1: dword, 2: u16, 3: u8), consecutive lanes consecutive elements.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint MODE = 0u;
+layout(push_constant, scalar) uniform P { uint64_t src, dst; uint n4; } p;
+layout(buffer_reference, scalar, buffer_reference_align = 2) buffer U16m { uint16_t v[]; };
+void main() {
+    uint t = gl_LocalInvocationID.x, wg = gl_WorkGroupID.x, nwg = gl_NumWorkGroups.x;
+    float s = 0.0;
+    if (MODE == 0u) {
+        vec4 acc = vec4(0.0);
+        for (uint i = wg * 256u + t; i < p.n4; i += nwg * 256u) acc += V4(p.src).v[i];
+        s = dot(acc, vec4(1.0));
+    } else if (MODE == 1u) {
+        uint acc = 0u;
+        for (uint i = wg * 256u + t; i < p.n4 * 4u; i += nwg * 256u) acc += U32(p.src).v[i];
+        s = float(acc);
+    } else if (MODE == 2u) {
+        uint acc = 0u;
+        for (uint i = wg * 256u + t; i < p.n4 * 8u; i += nwg * 256u) acc += uint(U16m(p.src).v[i]);
+        s = float(acc);
+    } else {
+        uint acc = 0u;
+        for (uint i = wg * 256u + t; i < p.n4 * 16u; i += nwg * 256u) acc += uint(U8(p.src).v[i]);
+        s = float(acc);
+    }
+    s = subgroupAdd(s);
+    if (subgroupElect()) F32(p.dst).v[wg * 4u + gl_SubgroupID] = s;
+}

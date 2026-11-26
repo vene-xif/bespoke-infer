@@ -1,0 +1,206 @@
+//! Autotuned kernel choices (bespoke-infer rule: kernels are templates plus tuned parameters). For every distinct
+//! mat-vec shape the engine uses, candidates are timed on the card with the real tensor and the fastest is kept.
+//! Results persist in a JSON file per card (bundle artifact): `AUX_TUNE_DIR` or ~/.cache/aux-inkling2.
+
+use crate::gpu::{self, Arena, Gpu, Place, Push, Rec};
+use crate::model::Tensor;
+use anyhow::Result;
+use std::collections::BTreeMap;
+
+/// Kernel choice for a mat-vec: 0 = mmv (one row per wave, global loads), 1..=64 = mmv3 with that many rows per
+/// workgroup, 100 + r = mmv4 (batch 1, x reused across r rows), 1000 + 10 r + i = persistent mmv4 with
+/// PERSIST_WGS[i] workgroups looping over the (row block, pair) items; 3000 + waves = mmv6 (batch 1, expert formats IQ2_* / IQ3_XXS / IQ4_NL / NVFP4: 8 lanes
+/// per row, a lane per 32-weight group, x padded in shared memory) with `waves` waves per workgroup.
+pub type Choice = u32;
+
+pub const PERSIST_WGS: [u32; 3] = [72, 144, 288];
+/// (pipeline spec, grid) of an mmv7 choice (4000 + waves; batched decode, dense)
+pub fn mmv7_choice(t: &Tensor, nb: u32, c: Choice) -> (Vec<u32>, (u32, u32, u32)) {
+    let wv = c - 4000;
+    let wgs = t.rows().div_ceil(8 * wv as usize) as u32;
+    (gpu::mmv7_spec(t.fmt, nb, t.k(), wv), (wgs.min(32768), wgs.div_ceil(32768), 1))
+}
+
+/// (pipeline spec, grid) of an mmv6 choice
+pub fn mmv6_choice(t: &Tensor, moe: bool, c: Choice, pairs: u32) -> (Vec<u32>, (u32, u32, u32)) {
+    let wv = c - 3000;
+    let wgs = t.rows().div_ceil(8 * wv as usize) as u32;
+    (gpu::mmv6_spec(t.fmt, moe, t.k(), wv), (wgs.min(32768), wgs.div_ceil(32768), if moe { pairs } else { 1 }))
+}
+
+/// (pipeline spec, workgroup grid) of an mmv4 choice for `items` (row blocks x pairs) work items
+pub fn mmv4_choice(t: &Tensor, moe: bool, c: Choice, pairs: u32) -> (Vec<u32>, (u32, u32, u32)) {
+    let (r, persist, npw) = if c >= 1000 { ((c - 1000) / 10, 1u32, PERSIST_WGS[((c - 1000) % 10) as usize]) } else { (c - 100, 0, 0) };
+    let sp = gpu::mmv4_spec(t.row_bytes, t.k(), r as usize);
+    let nblk = t.rows().div_ceil(r as usize) as u32;
+    let grid = if persist == 1 {
+        ((nblk * pairs).min(npw), 1, 1)
+    } else {
+        (nblk.min(32768), nblk.div_ceil(32768), if moe { pairs } else { 1 })
+    };
+    (vec![t.fmt, moe as u32, sp[0], sp[1], sp[2], persist], grid)
+}
+
+#[derive(Default)]
+pub struct Tune {
+    pub map: BTreeMap<String, Choice>,
+    pub path: Option<std::path::PathBuf>,
+    pub dirty: bool,
+}
+
+fn mk_push(t: &Tensor, x: &crate::gpu::Slice, y: &crate::gpu::Slice, tick: &crate::gpu::Slice, ids: &crate::gpu::Slice, ones: u64, tabs: u64, k: usize, m: usize, n: u32) -> Push {
+    Push::new()
+        .p(t.addr)
+        .p(x.addr)
+        .p(y.addr)
+        .p(tick.addr)
+        .p(ids.addr)
+        .p(ones)
+        .u(t.row_bytes as u32)
+        .u(k as u32)
+        .u(m as u32)
+        .u(n)
+        .u(k as u32)
+        .u(m as u32)
+        .u(8)
+        .u(t.expert_bytes as u32)
+        .u(0)
+        .u(0)
+        .f(1.0)
+        .u(0)
+        .p(tabs)
+}
+
+/// Bump when the candidate set changes, so cached choices are re-tuned.
+const CANDIDATES_VERSION: u32 = 12;
+
+pub fn key(t: &Tensor, moe: bool, nb: u32) -> String {
+    format!("v{CANDIDATES_VERSION}-f{}-k{}-m{}-rb{}-{}-nb{}", t.fmt, t.k(), t.rows(), t.row_bytes, if moe { "moe" } else { "dense" }, nb)
+}
+
+impl Tune {
+    pub fn load(card: &str) -> Tune {
+        let dir = std::env::var("AUX_TUNE_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".cache/aux-inkling2"));
+        let path = dir.join(format!("tune-{}.json", card.replace(':', "-")));
+        let map = std::fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<BTreeMap<String, Choice>>(&b).ok())
+            .unwrap_or_default();
+        Tune { map, path: Some(path), dirty: false }
+    }
+
+    pub fn save(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        if let Some(p) = &self.path {
+            let _ = std::fs::create_dir_all(p.parent().unwrap());
+            let _ = std::fs::write(p, serde_json::to_vec_pretty(&self.map).unwrap());
+        }
+        self.dirty = false;
+    }
+}
+
+/// Time candidates for tensor `t` (dense with `nb` rows, or expert mode with 8 pairs) and return the fastest choice.
+pub fn tune_one(g: &Gpu, t: &Tensor, moe: bool, nb: u32, tabs: u64, ones: u64) -> Result<Choice> {
+    let mut a = Arena::new(Place::DeviceOnly, 0);
+    let mut h = Arena::new(Place::Device, 0);
+    let k = t.k();
+    let m = t.rows();
+    let pairs = if moe { 8u32 } else { 1 };
+    let x = a.alloc(g, 16 * k.max(64) * 4)?;
+    let y = a.alloc(g, (nb.max(pairs) as usize) * m * 4)?;
+    let ids = h.alloc(g, 64 * 4)?;
+    ids.write(0, &(0..64u32).map(|i| i * 13 % 128).collect::<Vec<_>>());
+    let tick = h.alloc(g, 256)?;
+    tick.write(0, &[1u32; 4]);
+    let fence = g.fence()?;
+    let mut best = (f64::MAX, 0u32);
+    let mut cands: Vec<Choice> = vec![0];
+    for r in [4u32, 8, 16] {
+        if r as usize * ((t.row_bytes + 7) / 4) <= 8192 {
+            cands.push(r);
+        }
+    }
+    if (nb == 1 || moe) && gpu::mmv6_fmt(t.fmt) && t.k() % 256 == 0 && t.k() <= 8192 || moe && gpu::mmv6_fmt(t.fmt) && t.k() % 32 == 0 {
+        for wv in [1u32, 2, 4, 8] {
+            cands.push(3000 + wv);
+        }
+    }
+    // mmv7 (batched dense) is opt-in (AUX_MMV7=1): inside the engine it gave run-to-run different logits for batches of
+    // 2+ rows although it is bitwise deterministic alone (mmv7-stress); cause open (LOG L-021)
+    if nb > 1 && !moe && gpu::mmv7_fmt(t.fmt) && t.k() % 256 == 0 && std::env::var("AUX_MMV7").is_ok_and(|v| v == "1") {
+        for wv in [1u32, 2, 4, 8, 16] {
+            cands.push(4000 + wv);
+        }
+    }
+    if nb == 1 || moe {
+        for r in [4u32, 8, 16] {
+            let sp = gpu::mmv4_spec(t.row_bytes, k, r as usize);
+            if (sp[0] * sp[1]) as usize * 4 <= 28 * 1024 && sp[2] <= 4 {
+                cands.push(100 + r);
+            }
+        }
+    }
+    for c in cands {
+        let (pipe, wgs) = if c == 0 {
+            (g.pipe("mmv", &[t.fmt, if moe { 1 } else { nb }, moe as u32, 0])?, m)
+        } else if c >= 100 {
+            let (spec, grid) = if c >= 4000 {
+                mmv7_choice(t, nb, c)
+            } else if c >= 3000 {
+                mmv6_choice(t, moe, c, pairs)
+            } else {
+                mmv4_choice(t, moe, c, pairs)
+            };
+            let p = g.pipe(if c >= 4000 { "mmv7" } else if c >= 3000 { "mmv6" } else { "mmv4" }, &spec)?;
+            let push = mk_push(t, &x, &y, &tick, &ids, ones, tabs, k, m, if moe { pairs } else { nb });
+            let mut rec = Rec::new(g, false)?;
+            rec.begin(g, true)?;
+            for _ in 0..8 {
+                rec.dispatch(g, &p, &push, grid);
+            }
+            rec.end(g)?;
+            gpu::submit(g, g.cq, rec.cb, fence)?;
+            gpu::wait(g, fence, 0)?;
+            let mut prof = BTreeMap::new();
+            rec.profile(g, &mut prof)?;
+            let (ns, cnt) = prof.values().next().copied().unwrap_or((f64::MAX, 1));
+            let per = ns / cnt as f64;
+            if per < best.0 {
+                best = (per, c);
+            }
+            unsafe { g.device.free_command_buffers(g.pool, &[rec.cb]) };
+            continue;
+        } else {
+            let rw = ((t.row_bytes + 7) / 4) as u32;
+            (g.pipe("mmv3", &[t.fmt, if moe { 1 } else { nb }, moe as u32, c, rw, 1, 0, 0])?, m.div_ceil(c as usize))
+        };
+        let n = if moe { pairs } else { nb };
+        let _ = n;
+        let push = mk_push(t, &x, &y, &tick, &ids, ones, tabs, k, m, if moe { pairs } else { nb });
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, true)?;
+        for _ in 0..8 {
+            rec.dispatch(g, &pipe, &push, (wgs.min(32768) as u32, wgs.div_ceil(32768) as u32, pairs));
+        }
+        rec.end(g)?;
+        gpu::submit(g, g.cq, rec.cb, fence)?;
+        gpu::wait(g, fence, 0)?;
+        let mut prof = BTreeMap::new();
+        rec.profile(g, &mut prof)?;
+        let (ns, cnt) = prof.values().next().copied().unwrap_or((f64::MAX, 1));
+        // skip the first (cold) run by using the mean of all: fine for ranking
+        let per = ns / cnt as f64;
+        if per < best.0 {
+            best = (per, c);
+        }
+        unsafe { g.device.free_command_buffers(g.pool, &[rec.cb]) };
+    }
+    unsafe { g.device.destroy_fence(fence, None) };
+    a.free_all(g);
+    h.free_all(g);
+    Ok(best.1)
+}

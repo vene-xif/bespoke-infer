@@ -1,0 +1,30 @@
+#version 460
+// Copy the batch K/V rows into the cache: pool pages for full-attention slots, rings for sliding-window slots.
+#include "kv.glsl"
+layout(local_size_x = 64) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t bkv, base, tick;
+    uint nmax, kind, slot, nsw, ring;
+} p;
+void main() {
+    uint r = gl_WorkGroupID.x;
+    if (r >= tick_n(p.tick)) return;
+    uint pos = row_pos(p.tick, r);
+    Cache c = Cache(p.base, p.kind, p.slot, p.nsw, p.ring);
+    uint64_t pt = row_pt(p.tick, r);
+    uint rs = row_ring(p.tick, r);
+    for (uint kv = 0u; kv < 2u; ++kv) {
+        uint dw = kv_db(kv) / 4u + 2u;   // words per head row: data then the two scale words
+        uint64_t sp = batch_plane(p.bkv, p.nmax, kv);
+        uint64_t dp; uint cap, idx;
+        cache_loc(c, pt, rs, kv, pos, dp, cap, idx);
+        for (uint w = gl_LocalInvocationID.x; w < 8u * dw; w += 64u) {
+            uint kvh = w / dw, wd = w % dw;
+            if (wd < dw - 2u) {
+                U32(kv_data(dp, cap, kv, kvh, idx)).v[wd] = U32(kv_data(sp, p.nmax, kv, kvh, r)).v[wd];
+            } else {
+                U32(kv_scale(dp, cap, kv, kvh, idx)).v[wd - (dw - 2u)] = U32(kv_scale(sp, p.nmax, kv, kvh, r)).v[wd - (dw - 2u)];
+            }
+        }
+    }
+}

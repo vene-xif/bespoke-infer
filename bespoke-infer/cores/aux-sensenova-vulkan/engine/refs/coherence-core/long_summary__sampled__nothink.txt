@@ -1,0 +1,11 @@
+- **Purpose and scope:** Kestrel Relay is a store-and-forward telemetry service for unattended coastal stations, designed for unreliable links by keeping durable local copies, acknowledging envelopes, and making them available for forecasts, warnings, and archival; it explicitly does not provide subscriptions, transformation, global ordering, or end-user auth.
+
+- **Envelope and trust model:** Envelopes are CBOR payloads with a fixed header (version, station ID, sequence, length), signed by the station’s Ed25519 key, verified before acknowledgement; relays authenticate to each other via short-lived internal-CA certificates, and management changes arrive only over a loopback, tunnelled management socket, never via telemetry.
+
+- **Ingest, shards, and leases:** The ingest path uses UDP (primary) and TCP (backup/operator replay), with strict validation, fingerprint-based deduplication, and staged backpressure; shards are ranges of station IDs assigned via signed, generationed manifests, and ownership is enforced by short-lived leases (30s, renewed every 15s) that let relays restart or hand off without data loss.
+
+- **Storage, replication, and failure handling:** Envelopes are written to a write-ahead log before payload segments are sealed and indexed, segments are replicated asynchronously to one peer in a different failure domain, and the system tolerates partitions by accepting local writes as provisional (code 3), using a 45-second quarantine window after handoffs, and relying on recovery from replicas.
+
+- **Replay, retention, and operations:** Consumers replay via cursor APIs (segment number plus offset), with immutable sealed segments, tombstoned compaction, and checkpoints that skip old segments; raw data is retained 30 days with cold copies after 7 days, and upgrades/manifest changes are done one at a time with staging dry runs to avoid ambiguous failures.
+
+- **Operational notes and known gaps:** The document records concrete policy numbers (e.g., 15s renewal, 45s quarantine, 4096 fingerprint window), observability metrics, and incident-driven fixes like the March partition review; open weaknesses include fixed 2s station retries, in-memory dedup losing restart durability, and missing tooling for dry-running lease revocation.

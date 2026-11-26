@@ -1,0 +1,20 @@
+#version 460
+// Fork's output gate for one token: attend * sigmoid(gate); both buffers are 4096 f32 per token.
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint BATCH = 0u;
+layout(push_constant, scalar) uniform P {
+    uint64_t gate, attend, sig, dst;
+    uint tok;
+    uint stride;
+} p;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= 4096u) return;
+    uint64_t base = uint64_t(p.tok + (BATCH != 0u ? gl_WorkGroupID.y * p.stride : 0u)) * 4096u + i;
+    float g = ldf(p.gate, base);
+    float sg = sigmoid(g);
+    stf(p.sig, base, sg);
+    stf(p.dst, base, ldf(p.attend, base) * sg);
+}

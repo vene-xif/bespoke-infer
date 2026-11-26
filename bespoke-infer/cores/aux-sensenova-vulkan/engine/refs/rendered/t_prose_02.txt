@@ -1,0 +1,9 @@
+<|im_start|>user
+For eleven years Mira kept her hives on the cliff above the estuary, moving them inland every September. When a new highway cut off the heather bloom, she moved the hives to an orchard instead. That autumn the honey was darker and tasted faintly of apple peel, and the bees returned to the same frames with unusual regularity.
+
+What is the strongest inference supported by the passage, and what would you need to know before blaming the highway? Answer in three sentences.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+

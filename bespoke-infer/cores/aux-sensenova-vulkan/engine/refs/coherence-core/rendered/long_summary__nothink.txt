@@ -1,0 +1,225 @@
+<|im_start|>user
+Kestrel Relay — design and operating notes, revision 3.2
+Status: adopted for the coastal pilot. Owner: systems group. Last edit: 2026-09-18.
+
+1. Purpose and scope
+
+Kestrel Relay is a store-and-forward service for telemetry produced by small, unattended stations on the coast. A station measures water level, air temperature, salinity, and battery state every ten seconds, packs the readings into envelopes, and sends them to whichever relay is closest. The relay acknowledges envelopes, writes them to local storage, and makes them available to consumers that run forecasts, warnings, and archival jobs. The system exists because the links are unreliable: a station may lose connectivity for two days, a relay may lose power during a storm, and the only way to recover the missing readings is to keep a durable copy close to the source.
+
+This document describes the relay itself, not the stations and not the forecasting applications. It covers the wire envelope, the ingest path, the shard and lease model, storage layout, replication, replay, failure handling, and the operating procedures that follow from those choices. It is deliberately concrete about numbers and configuration names so that an operator can compare the running system against this text. Where a value is a policy choice rather than a physical limit, the section says so. The audience is an engineer who needs to change the relay or diagnose it at three in the morning.
+
+2. Non-goals
+
+Kestrel is not a general message bus. It does not offer topic subscriptions, arbitrary retention by key, or a query language. It does not transform readings; a consumer that wants salinity in practical salinity units receives the value the station sent and applies its own calibration. It does not guarantee that two consumers see data in exactly the same order at the same instant, though it does guarantee a stable order per shard. It does not authenticate end users; that belongs to the consumer-facing gateway.
+
+Kestrel also does not promise to deliver data during a partition. A station that cannot reach any relay keeps its own buffer and retries. A relay that cannot reach its peers keeps accepting local writes and marks them as provisional until the partition heals. The trade is explicit: we prefer accepting a reading that might later be duplicated over rejecting a reading that might never be retried. Section 19 explains how duplicates are removed; section 18 explains what provisional means for replication.
+
+3. Terminology
+
+An envelope is the unit of transfer: a header, a sequence number, and a payload of readings. A shard is a range of station identifiers assigned to one relay owner at a time. A lease is the owner's authority to accept writes for a shard. A segment is an immutable run of envelopes on disk, sealed when it reaches a size or age threshold. A cursor is a consumer's position in the replay stream. A handoff is the transfer of shard ownership from one relay to another. A quarantine window is the period after a handoff during which old leases are not allowed to accept writes. The distinction between a lease and a shard assignment matters: the assignment is configuration, the lease is a runtime grant with a deadline.
+
+4. Physical topology
+
+The pilot has seven relays. Four sit on the mainland at existing network cabinets; three sit on islands with microwave links to the mainland and a cellular backup. Each station can reach at least two relays, usually one local and one across the water. The relays are ordinary x86 machines with two mirrored NVMe devices, 32 GB of RAM, and no specialised hardware. They run a single process per machine; there is no container layer in the pilot because the operators wanted the crash logs to be directly accessible.
+
+The microwave links have a bandwidth of about 40 Mbit/s and a round-trip time of 8 to 14 ms. The cellular backup is slower, around 3 Mbit/s, and is metered, so the relay refuses to replicate bulk history over it unless an operator raises a flag. The mainland links are fibre with sub-millisecond latency to the collector. This asymmetry shaped most of the design: replication is incremental and compressed, and the relay never assumes that a peer is reachable just because it is configured.
+
+5. Envelope format
+
+An envelope begins with a 16-byte header: a two-byte version, an eight-byte station identifier, a four-byte sequence number, and a two-byte payload length. The payload is CBOR, chosen because it is compact and because the stations already emit CBOR. The payload contains a timestamp, a list of named measurements, and a battery voltage. Timestamps are Unix milliseconds in UTC; stations do not keep a wall clock when they lose power, so the relay records a separate arrival time and never overwrites the station timestamp.
+
+Validation is strict at the edge. A payload longer than 8 KiB is rejected. A sequence number that goes backwards is kept but flagged as out-of-order rather than dropped, because the station firmware has been known to reset its counter after a battery swap. The header version is checked before any payload parsing; unknown versions are stored whole in a quarantine file so that a future decoder can recover them. The quarantine file is not part of the replay stream and is never compacted automatically.
+
+6. Identity and trust
+
+Each station has an Ed25519 key provisioned at manufacture. It signs the sequence number and payload hash; the signature is appended to the envelope. The relay verifies the signature before acknowledging. Verification is cheap enough that it has never shown up in profiling, and it prevents a misconfigured station from flooding a shard with plausible but false readings. Keys are pinned in a signed manifest that is distributed with the shard assignment. Rotating a key is a two-step operation: publish a manifest with both keys, then publish a manifest with only the new key.
+
+Relays authenticate to each other with short-lived certificates issued by the pilot's internal CA. These certificates identify the machine, not the operator. Operator actions use a separate token with a narrower scope and a shorter lifetime. The relay does not accept configuration over the telemetry port; configuration arrives through a management socket bound to the loopback interface and tunnelled through the bastion. This separation has caught more mistakes than any code review: a malformed telemetry packet cannot change the routing table.
+
+7. Ingest listeners
+
+Each relay runs two listeners. The primary is UDP on port 7410, because the stations are constrained and cannot maintain thousands of TCP connections. The secondary is TCP on port 7411, used by the cellular backup path and by operators replaying captured envelopes during a test. UDP datagrams are limited to one envelope. A station that needs to send a burst sends multiple datagrams and waits for individual acknowledgements; it does not send a stream.
+
+The acknowledgement is a 12-byte UDP packet containing the station identifier, the sequence number, and a four-byte acceptance code. Code 0 means stored, code 1 means duplicate, code 2 means rejected, and code 3 means accepted but provisional because the local relay has lost quorum. Stations retry on timeout and on code 2, but not on code 3. This gave us a way to tell a station that its data is safe locally even if the wider system has not caught up. The protocol has no backoff in the station firmware; retries are spaced by a fixed two seconds, which is a known weakness discussed in section 29.
+
+8. Framing and validation
+
+The UDP listener uses a preallocated ring of 4,096 buffers. A datagram is copied into a free buffer by the kernel socket call and then parsed in place; no further copy occurs before the signature check. When the ring is full, the listener drops the datagram and increments `ingest_drops_total` rather than blocking. Dropping is intentional: blocking the receive loop would stall acknowledgements for envelopes that were already stored, which makes stations retry and makes the problem worse.
+
+After parsing, the reader computes a fingerprint from the station identifier, sequence number, and payload hash. The fingerprint is used for deduplication in section 19. Validation failures are counted by reason: bad signature, bad version, bad length, bad station, and bad sequence. The counters are exported with the station identifier as a label only for bad signature and bad station; the other reasons use a coarse label to avoid a cardinality explosion. A station that produces more than fifty bad signatures in a minute is put on a temporary block list so that a faulty firmware update cannot dominate the receive loop.
+
+9. Backpressure
+
+The ingest loop hands accepted envelopes to a writer queue with a capacity of 16,384 entries. When the writer falls behind, the queue fills and the ingest loop applies admission control in three stages. First it stops accepting envelopes from stations whose last hundred envelopes were duplicates. Second it reduces the acknowledgement payload to a bare code, saving a few bytes on the return path. Third it drops new envelopes from the station with the highest recent arrival rate until the queue depth falls below 80 percent.
+
+These stages are deliberately simple and observable. Each transition increments a counter and writes a structured log line with the queue depth. The relay never asks a station to slow down, because the station firmware has no rate-control mechanism. The writer itself batches 256 envelopes into one `writev` call when possible, and it seals a segment if the batch would cross the segment size limit. Batching matters on the island machines, where synchronous writes to NVMe are otherwise the dominant cost.
+
+10. Shard assignment
+
+Station identifiers are 64-bit numbers. A shard is a contiguous range in that space, defined by a start and an end. There are currently 64 shards, though the ranges are uneven because stations were commissioned in clusters. The assignment is stored in a signed manifest with a generation number. Each relay loads the manifest at startup and watches for signed updates. A generation is monotonic; a relay refuses an update with an older generation, which prevents a delayed management command from undoing a handoff.
+
+Assignment and execution are separated. The manifest says which relay owns a shard, but the relay must still acquire a lease before it writes. The lease has an owner token, a generation, and an expiry. This separation exists so that a relay can be restarted without reshuffling shards: it reacquires the same leases and continues. It also lets an operator move a shard by publishing a new manifest, knowing that the old owner will stop writing when its lease expires even if the handoff message is lost.
+
+11. Routing table
+
+The routing table maps a station identifier to a shard, and a shard to an owner. It is rebuilt from the manifest and is never edited by hand. Each entry has a revision, an owner token, and a timestamp of the last successful renewal. The ingest loop consults the table once per envelope; the lookup is a binary search over the shard ranges and takes well under a microsecond. A miss means the station is not in the manifest, and the envelope is rejected with code 2.
+
+The routing table has a stale-read mode for partitions. If the manifest service is unreachable for more than 30 seconds, the relay continues using the last signed manifest and marks itself as stale. It will not accept new leases while stale, but it will keep serving reads from existing segments. This avoids the failure mode where a relay loses contact with management and discards perfectly good local data. The stale flag is exported as a gauge and is included in every acknowledgement with code 3.
+
+12. Lease manager
+
+Leases are granted by a small service that runs on three mainland machines with a Raft log. The service grants a lease for a shard generation to exactly one owner at a time. A grant is valid for 30 seconds and is renewed every 15 seconds. Renewal is a lightweight RPC; the lease service does not contact the old owner on renewal. If a renewal fails for two consecutive intervals, the owner stops accepting writes for that shard and seals the current segment. It then enters a waiting state until it can renew or the manifest changes.
+
+The lease service is not on the telemetry path. An envelope can be acknowledged from local state while a renewal is in flight. This is what makes the system tolerant of a short management outage. The cost is that two relays can briefly believe they own the same shard if a handoff is mishandled; section 15 defines the quarantine window that makes that harmless, and section 19 removes the resulting duplicates.
+
+13. Write-ahead log
+
+Before an envelope is visible to readers, its fingerprint and header are appended to a write-ahead log on the first NVMe device. The payload is written to the segment file separately. The writer uses `fdatasync` on the log before acknowledging the station, but it does not sync the segment for every batch. Segment data is synced when the segment is sealed or every two seconds, whichever comes first. This ordering means a crash can lose a payload that was acknowledged, if the crash happens in the narrow gap between the log sync and the segment sync; recovery detects the gap because the log entry has no matching payload and replays the acknowledgement logic as a duplicate.
+
+The log is a fixed set of 64 MiB files rotated by age. Entries are 48 bytes: fingerprint, station identifier, sequence number, segment number, offset, and a CRC. Rotation is cheap because readers consult the log only during recovery. The log is deleted only after the corresponding segment is sealed and its index is durable. Operators sometimes ask why the log does not contain the payload; the answer is space and simplicity. Payloads are small but numerous, and duplicating them would double the write volume on the island machines.
+
+14. Segment layout
+
+A segment file contains a sequence of CBOR payloads with their headers, followed by a footer with the count, the first and last sequence numbers per station, and a checksum of the body. The default segment limit is 256 MiB or fifteen minutes of writes, whichever comes first. A sealed segment is immutable and receives a monotonically increasing segment number. An index file maps station identifiers to byte ranges inside the segment; it is built in memory at seal time and written as a sidecar.
+
+Readers use the index to fetch only the ranges they need. A consumer replaying one station out of seven hundred does not read the whole segment. The sidecar index is about three percent of the segment size, which is a price the team accepted after an early version required a full scan and made replay unacceptably slow on the island hardware. Segment names include the shard generation so that a stale generation can be recognized by filename during recovery.
+
+15. Failure model
+
+The failure model assumes that a relay can crash at any instruction, that its clock can jump backwards after a bad sync, and that its network can partition for hours. It assumes that NVMe devices fail cleanly rather than returning corrupted data, an assumption based on pilot hardware and revisited each year. It does not assume that the lease service is available. Every operation that depends on a lease has a local deadline and fails closed when the deadline passes.
+
+The most delicate case is a handoff. After a shard handoff, leases from the previous owner are quarantined for 45 seconds. The window is computed as three times `lease_renewal_interval` (15 seconds) plus twice `heartbeat_grace` (5 seconds), and it starts when the new generation is published, not when the new owner acquires its lease. During the quarantine the old owner's acknowledgements are still honoured for envelopes it already stored, and reads from its sealed segments continue to be served, but no new writes are accepted under the old lease. This allows a station in flight to finish its retry without creating a split stream. The 45-second value is a policy choice; it was raised from 30 after the March incident described in section 29.
+
+16. Detection and failover
+
+Failure detection uses two signals: lease renewal failures and a heartbeat exchanged between relay peers every five seconds. A peer that misses three heartbeats is marked suspect, not dead. The lease service waits for the suspect's lease to expire before it can grant a new one, so failover is bounded by the lease duration rather than by the detector. The detector's job is to stop routing new work to a suspect, not to force a handoff.
+
+When a relay is marked suspect, its neighbours continue accepting envelopes for its shards only if they already hold a valid lease for those shards. In the current manifest they do not, so the practical behaviour is that stations fall back to their second relay and the lease service grants the shard there after expiry. The team considered allowing neighbours to pre-empt leases but rejected it: the extra complexity was not worth saving at most thirty seconds of ingest on a system that buffers at the station.
+
+17. Reconfiguration and resharing
+
+Adding a relay is a manifest change. The new machine joins with no shards, verifies its certificate, and requests leases for the ranges named in the new generation. The old owner seals its segments when its lease is revoked and continues serving reads. Moving data is a separate, slower operation: the new owner fetches sealed segments from the old owner using a rate-limited pull, starting with the oldest segment and working forward. Until the pull finishes, the new owner serves reads by proxying to the old owner.
+
+Resharing does not rewrite segment numbers. A segment keeps the generation in which it was written, and the index tracks which owner produced it. This makes it possible to move a shard back without touching stored data. The only cost is that a consumer must be prepared to see two generations in one replay stream; section 21 describes how cursors handle that. The operator procedure requires a dry run of the manifest change on a staging relay first, because a wrong range boundary is easy to publish and hard to notice in the metrics.
+
+18. Replication
+
+Every sealed segment is replicated to one peer in a different failure domain. The choice of peer is deterministic from the shard identifier, so an operator can predict where a segment lives. Replication uses a compressed delta: the sender transmits the segment body once and then sends only the index on subsequent retries. The receiver verifies the footer checksum before it marks the segment as durable. A segment that has no replica is marked `under_replicated` and appears on the daily report.
+
+Replication is asynchronous, and acknowledgements to stations do not wait for it. Code 3 tells a station that the envelope is stored locally but not yet replicated, which is why stations do not retry on code 3. A relay that loses its NVMe device can recover from its replica with at most the unreplicated tail lost; the tail is bounded by the segment sync interval of two seconds. The team considered synchronous replication and rejected it because the microwave link latency made acknowledgement times unpredictable during storms.
+
+19. Ordering and deduplication
+
+Ordering is guaranteed per station, not globally. Within a shard, the replay stream presents envelopes for a given station in sequence-number order, filling gaps with a synthetic marker if a sequence was never received. The marker is small and carries the missing number; consumers are expected to decide how to handle it. Global order across shards is explicitly not provided, because the relays commit independently and a cross-shard barrier would require coordination on the telemetry path.
+
+Deduplication uses the fingerprint from section 8 with a sliding window of 4,096 fingerprints per station, stored in a fixed-size hash table. A hit returns code 1 and suppresses the write. The window is larger than the maximum realistic retry burst but small enough to fit in memory for all active stations. For older duplicates that fall out of the window, the segment index provides a second check: if the sequence number is less than the highest stored for that station and the payload hash matches, the envelope is still suppressed. The second check is slower and runs only when the fast window misses.
+
+20. Replay
+
+Consumers replay through a simple cursor API. A cursor names a shard and a position expressed as a segment number plus an offset. The relay returns batches of at most 512 envelopes and advances only when the consumer acknowledges the batch. There is no server-side session state beyond the cursor, so a consumer can restart from any position. Cursors are stored by the consumer, not by the relay; this keeps relay memory bounded and makes it possible to rewind a consumer deliberately.
+
+A cursor that points into a segment that has been deleted is rejected with a specific error rather than silently advancing. This is a deliberate sharp edge: silent advancement would hide data loss after an overzealous compaction. The consumer is expected to consult the retention report before choosing a starting position. In practice the forecasting jobs keep a cursor no more than six hours behind, while the archive job starts at the beginning of each day and finishes well before the 30-day retention boundary.
+
+21. Checkpoints
+
+Checkpoints are compact summaries of a sealed segment: highest sequence per station, count of gaps, quarantine entries, and the fingerprint of the segment body. They are written to a small file alongside the segment and are used to skip segments during replay when a consumer only wants recent data. A checkpoint is not a replacement for the index; it cannot locate an individual envelope.
+
+Checkpoints are also used by replication. The receiver compares its checkpoint with the sender's before transferring a body, which avoids sending a segment that is already present. During a handoff, the new owner produces checkpoints for segments it fetches from the old owner and publishes them under its own generation. The underlying segment file is unchanged. This separation lets the data move without invalidating cursors that refer to segment numbers.
+
+22. Retention and compaction
+
+Raw envelopes are retained for 30 days on the relay and copied to cold storage after seven days. Cold storage is a single object store on the mainland; the islands never talk to it directly. Compaction removes segments whose envelopes are all older than the retention boundary and whose data has been copied. It never rewrites a sealed segment that is still referenced by a cursor reported in the last hour.
+
+Compaction runs once a day during a low-traffic window. It first marks candidates, then checks the cursor registry, then unlinks files and updates the manifest of available segments. The three-phase design exists because an early version unlinked a segment while a consumer was reading it; on Unix the consumer kept the file descriptor and saw no error, but a restart during that window lost its position. The current version records a tombstone for every removed segment so that a stale cursor gets a precise error instead of a missing file.
+
+23. Multi-site behaviour
+
+The pilot has one logical deployment across seven machines, but the operators treat the mainland and the islands as separate sites for replication purposes. Each island keeps a full local copy of its shards and a replica of one mainland shard. The mainland holds replicas of all island shards, compressed and delayed by at most fifteen minutes. This asymmetry means an island can survive a total loss of the microwave link without losing ingest, while the mainland can reconstruct an island's history after the fact.
+
+Site identity is part of the certificate subject. A relay refuses to accept a replica from a peer whose certificate names the wrong site, even if the shard matches. The rule has prevented at least one incident where a staging machine with a copied manifest tried to pull production segments. Cross-site replication never deletes data at the sender; deletions are local decisions recorded in the retention manifest and applied independently at each site.
+
+24. Security considerations
+
+The telemetry port is unauthenticated at the transport layer but every envelope is signed, so an attacker who can send UDP packets cannot inject data. They can still fill the receive ring, which is why admission control and per-station blocks matter. The management socket authenticates the operator token and records every command in an append-only audit log. Audit logs are shipped to the mainland but are not part of the telemetry stream.
+
+Secrets are stored in a sealed file decrypted at startup with a key from the machine's TPM. There is no password prompt on boot; a relay must come up unattended after power returns. Key rotation for station keys and relay certificates is handled by signed manifests, so the audit trail for a change is the manifest history rather than a database table. The team accepted that manifests are verbose in exchange for having one artifact that can be verified offline.
+
+25. Observability
+
+Each relay exports about forty metrics. The ones operators watch are `ingest_drops_total`, `writer_queue_depth`, `sealed_segments_total`, `replication_lag_seconds`, `lease_renew_failures_total`, and `cursor_errors_total`. Metrics are pulled every ten seconds by the mainland collector. The pull path is separate from replication so that a slow collector cannot delay segment transfer. Structured logs are emitted for handoffs, lease failures, segment seals, and admission-control transitions; ordinary envelope writes do not produce logs.
+
+Tracing is limited to the management path. Adding spans to the ingest loop was tried and reverted because the overhead changed the timing of admission control. The team relies on counters and on periodic packet captures at the station side when a specific envelope goes missing. A small diagnostic command dumps the fingerprint window for one station and the last hundred acknowledgement codes; it is read-only and does not require a management token beyond the usual operator scope.
+
+26. Capacity planning
+
+The pilot produces about 2,400 envelopes per second across all stations, or roughly 24 MB per minute before index overhead. Each relay handles at most a quarter of that because shards are balanced by station count rather than by traffic; the busiest island relay sees about 900 envelopes per second. NVMe write bandwidth is not the limit. The limit is the fsync cost on the island machines and the available bandwidth on the microwave link during replication.
+
+Capacity is reviewed monthly using the previous month's peak arrival rate and the number of stations commissioned. The rule of thumb is to add a shard when a relay's sustained arrival rate exceeds 1,200 envelopes per second or when its writer queue spends more than two percent of the time above 80 percent depth. Both thresholds are policy choices. They are written here so that a future operator can tell whether the current configuration was deliberately chosen or inherited from the pilot.
+
+27. Upgrade and migration
+
+Relays are upgraded one at a time, starting with a mainland machine that holds no active shards. The new binary is unpacked into a versioned directory and activated by switching a symlink after a configuration check. Downgrade is the same operation in reverse; the on-disk segment format has remained compatible across all pilot releases. A release that changes the envelope format is shipped with a decoder for the previous version and a quarantine path for anything it cannot parse.
+
+Manifest changes and binary upgrades are never combined. The operators learned this after a release that moved shards and changed the lease renewal interval at the same time, which made it impossible to tell which change caused a spike in failures. The current procedure requires a full lease cycle between steps and a check of `lease_renew_failures_total` before proceeding. Migrations that touch stored data, such as rebuilding an index, run as a background job with a rate limit and can be cancelled without leaving the segment unreadable.
+
+28. Incident review: the March partition
+
+On 2026-03-14 a fibre cut separated two mainland cabinets from the lease service for 19 minutes. The relays kept accepting envelopes and marked them provisional. The first problem was not data loss but duplicate acknowledgements: a station retried after seeing code 3 on a neighbouring relay, and both copies were stored under different shards because the manifest had been updated just before the cut. The fingerprint window caught most duplicates, but copies that arrived more than ten minutes apart survived.
+
+The fix had two parts. The quarantine window after a handoff was raised from 30 to 45 seconds, using the formula in section 15, so that old-owner acknowledgements could not overlap the new owner's leases. The acknowledgement code 3 was changed to include the shard generation, so a station's retry could be routed back to the same shard even while the relay was stale. A third idea, suppressing all writes during a partition, was rejected because it would have lost readings from stations with no second relay. The incident report is kept next to this document because it explains why two seemingly arbitrary numbers are what they are.
+
+29. Known weaknesses
+
+Station firmware retries on a fixed two-second interval with no jitter. When a relay rejects an entire cluster of stations, their retries synchronise and produce a spike every two seconds. The relay survives it because of admission control, but the spike makes graphs hard to read and wastes cellular bandwidth. A firmware change to add jitter is planned, not yet deployed.
+
+The fingerprint window is per station and in-memory. After a relay restart, a burst of delayed retries can bypass the fast path and fall through to the slower index check. This is correct but expensive, and on one occasion it delayed a segment seal by four minutes. Persisting the window was considered and rejected: the extra write on every envelope was more expensive than the rare restart. The team accepted the trade and documented it here.
+
+The operator tooling has no dry-run mode for manifest changes that revoke leases. Section 17 asks for a staging test, but that is a procedure rather than a guarantee. A small command that simulates the effect of a generation change on current leases would close this gap and is the highest-priority tooling item.
+
+30. Station commissioning and manifest hygiene
+
+A station is commissioned in three steps: key provisioning, a range assignment in the manifest, and a live check that the station's envelopes reach two relays. The live check lasts ten minutes and is deliberately boring; it verifies signatures, sequence continuity, and that the arrival timestamp is close to the station timestamp. A station that fails the check is removed from the manifest rather than left in place with a note. Partial commissioning is the most common source of rejection counters because a provisioned key with no assigned shard produces bad-station errors on every retry.
+
+Manifest edits are reviewed with a small check script that prints added and removed ranges, the resulting per-relay station counts, and any generation that would give two relays overlapping leases. The script does not sign anything; signing is a separate command with its own audit entry. Splitting the roles matters because the operator preparing a change is often not the one authorised to sign it. During the pilot, two manifest edits were caught by the overlap check before they reached a relay, and neither required a rollback.
+
+31. Clock discipline
+
+Stations keep time from a cheap crystal and are corrected when they next connect to a relay. The correction is a slow slew, never a jump, because a backward jump would produce sequence numbers and timestamps that disagree. If a station's clock is more than five minutes off, the relay records a `clock_skew` flag in the checkpoint but still stores the envelope. Consumers can filter on the flag when they care about precise timing, and the forecasting jobs ignore envelopes with a skew larger than one minute.
+
+Relays use a local reference clock disciplined by a network time service on the mainland. Islands may lose that service for a day, so their clocks are allowed to drift within a bounded window rather than stepping when connectivity returns. The bound is two seconds, which is shorter than the heartbeat grace but longer than typical drift. Lease expiry uses a monotonic clock and is unaffected by wall-clock corrections; this distinction has been tested by deliberately stepping the wall clock on a staging relay during a failover drill.
+
+32. Backup and restore drills
+
+Every month the operators restore one random sealed segment onto a staging relay from its replica and compare the footer checksum with the production copy. Once a quarter they simulate total loss of an island relay: the machine is powered down, its shards are handed to a mainland relay by a manifest change, and an operator replays the last hour from the replica. The drill is timed and the observed gap is written into the quarterly report. The slowest drill so far took eleven minutes, most of it waiting for the lease expiry after the handoff.
+
+Backups are not taken of the write-ahead log; it is short-lived by design. The object store copies are verified by reading them back, not by trusting the upload response. An early version treated a 200 response as success and discovered a corrupted copy three weeks later during a drill. The verification step is now mandatory and is part of the same job that marks a segment eligible for compaction.
+
+33. Cost and power envelope
+
+The seven relays were bought as commodity machines and cost less than the microwave upgrade they depend on. Power is a real constraint on the islands, where the cabinet runs from solar with a battery reserve. The baseline draw is about 45 W per relay; under sustained ingest and replication it reaches 78 W. The battery is sized for 36 hours at the higher figure. This is why replication is compressed and rate-limited, and why the relay refuses bulk history transfers over cellular unless an operator explicitly allows them.
+
+Cost is also why the system stores CBOR rather than a columnar format. A columnar store would make some analyst queries faster, but it would require rewriting sealed segments and a more complicated recovery path. The team chose the cheaper failure mode: keep immutable envelopes, let consumers decode what they need, and accept that a full-day replay takes a few minutes. The choice is recorded here because it is easy to revisit without understanding what it buys.
+
+34. Open questions
+
+Three questions remain unresolved. First, should cold-storage copies count toward the replication requirement? Today they do not, which means a relay with a failed peer shows as under-replicated even though the data exists in the object store. Second, should the quarantine window scale with shard size? The current formula is constant, and the busiest shard takes longer to drain its in-flight retries than the smallest one. Third, should consumers be allowed to reset a cursor through the management API? Today they rewrite their own cursor file, which works but leaves no audit trail.
+
+None of these questions blocks the pilot. Each has a small, boring answer that the team can adopt without changing the envelope format. The decision rule used throughout this document is the same: prefer the option that fails in a way an operator can see, and write down the number that was chosen so that it can be changed deliberately rather than by accident.
+
+Appendix A: configuration keys used in this document
+
+`lease_renewal_interval` = 15s; `heartbeat_grace` = 5s; `lease_duration` = 30s; `segment_size_limit` = 256MiB; `segment_age_limit` = 15m; `writer_queue_capacity` = 16384; `fingerprint_window` = 4096; `replay_batch_size` = 512; `retention_days` = 30; `cold_copy_days` = 7; `manifest_stale_limit` = 30s.
+
+Appendix B: sample commands
+
+`kestrelctl manifest show --signed` prints the current generation and shard ranges.
+`kestrelctl lease inspect --shard 17` shows owner, expiry, and last renewal.
+`kestrelctl segments list --shard 17 --since 2026-09-01` lists sealed segments.
+`kestrelctl cursor check --consumer forecast-2` validates a cursor against the tombstone list.
+
+Summarize this document in 6 bullet points.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+

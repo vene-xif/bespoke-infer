@@ -1,0 +1,39 @@
+#version 460
+// SenseNova mHC merge: new stream a = M[0][0]*a + M[0][1]*b + post0*sublayer_out,
+// new stream b = M[1][0]*a + M[1][1]*b + post1*sublayer_out. The sublayer's own residual add is absent:
+// the merge is the residual. Ported from ggml-cpu/ops.cpp / ggml-vulkan/vulkan-shaders/mhc_merge.comp.
+
+#include "common.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(constant_id = 0) const uint BATCH = 0u;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t a, b, x, packed, dst;
+    uint stride;
+    uint pstride;
+} pc;
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= 4096u) {
+        return;
+    }
+    const uint64_t so = BATCH != 0u ? uint64_t(gl_WorkGroupID.y) * uint64_t(pc.stride) : 0u;
+    const uint64_t po = BATCH != 0u ? uint64_t(gl_WorkGroupID.y) * uint64_t(pc.pstride) : 0u;
+
+    const float post0 = ldf(pc.packed, po + 4096u);
+    const float post1 = ldf(pc.packed, po + 4097u);
+    const float m00   = ldf(pc.packed, po + 4098u);
+    const float m01   = ldf(pc.packed, po + 4099u);
+    const float m10   = ldf(pc.packed, po + 4100u);
+    const float m11   = ldf(pc.packed, po + 4101u);
+
+    const float va = ldf(pc.a, so + i);
+    const float vb = ldf(pc.b, so + i);
+    const float vx = ldf(pc.x, so + i);
+
+    stf(pc.dst, 2u * so + i,         m00*va + m01*vb + post0*vx);
+    stf(pc.dst, 2u * so + 4096u + i, m10*va + m11*vb + post1*vx);
+}

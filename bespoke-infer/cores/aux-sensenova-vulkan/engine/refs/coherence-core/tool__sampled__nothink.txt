@@ -1,0 +1,12 @@
+I'll check the weather forecast for Gdańsk to help you decide whether to bring an umbrella.
+
+<tool_call>
+<function=get_weather>
+<parameter=city>
+Gdańsk
+</parameter>
+<parameter=unit>
+celsius
+</parameter>
+</function>
+</tool_call>

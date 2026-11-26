@@ -1,0 +1,7 @@
+<|im_start|>user
+Write a micro-story in exactly three paragraphs. The last sentence of each paragraph must be the same sentence: "The kettle was still warm." No paragraph may exceed 60 words. Do not explain the constraint afterwards.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+

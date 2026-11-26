@@ -1,0 +1,35 @@
+#version 460
+// One depthwise conv step over the fork's 8192 mixed Q/K/V channels. The recurrent state holds the previous
+// three windows oldest-first, contiguous per tap; the kernel is F32 [4, 8192] with the tap index fastest.
+// The convolved value is passed through SiLU and the state is shifted by one token, in place.
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint BATCH = 0u;
+
+layout(push_constant, scalar) uniform P {
+    uint64_t state, qkv, kernel, raw, silu;
+    uint channels;
+    uint count;         // BATCH: tokens in the chunk
+    uint stride;        // BATCH: qkv/raw/silu row stride in floats
+} p;
+
+void main() {
+    uint ch = gl_GlobalInvocationID.x;
+    if (ch >= p.channels) return;
+    uint n = BATCH != 0u ? p.count : 1u;
+    for (uint t = 0u; t < n; ++t) {
+        uint64_t xo = BATCH != 0u ? uint64_t(t) * uint64_t(p.stride) : 0u;
+        float s0 = ldf(p.state, ch);
+        float s1 = ldf(p.state, p.channels + ch);
+        float s2 = ldf(p.state, 2u * p.channels + ch);
+        float x = ldf(p.qkv, xo + ch);
+        float r = s0 * ldf(p.kernel, 4u * ch) + s1 * ldf(p.kernel, 4u * ch + 1u)
+                + s2 * ldf(p.kernel, 4u * ch + 2u) + x * ldf(p.kernel, 4u * ch + 3u);
+        stf(p.raw, xo + ch, r);
+        float y = r / (1.0 + exp(-r));
+        stf(p.silu, xo + ch, y);
+        stf(p.state, ch, s1);
+        stf(p.state, p.channels + ch, s2);
+        stf(p.state, 2u * p.channels + ch, x);
+    }
+}

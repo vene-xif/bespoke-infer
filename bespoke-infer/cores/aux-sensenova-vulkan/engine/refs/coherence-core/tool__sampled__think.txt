@@ -1,0 +1,13 @@
+The user wants to know if they should take an umbrella in Gdańsk tomorrow, which means they want to know if it will rain. I should get the weather forecast for Gdańsk. I'll use celsius as the unit since it's a European city.
+</think>
+
+<tool_call>
+<function=get_weather>
+<parameter=city>
+Gdańsk
+</parameter>
+<parameter=unit>
+celsius
+</parameter>
+</function>
+</tool_call>

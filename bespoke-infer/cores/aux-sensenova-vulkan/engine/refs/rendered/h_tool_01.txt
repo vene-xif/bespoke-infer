@@ -1,0 +1,58 @@
+<|im_start|>system
+# Tools
+
+You have access to the following functions:
+
+<tools>
+{"function": {"description": "Read the latest value from a named industrial sensor.", "name": "query_sensor", "parameters": {"properties": {"sensor_id": {"description": "Tag such as P3-VIB", "type": "string"}, "window_seconds": {"description": "Averaging window, 1-600", "type": "integer"}}, "required": ["sensor_id"], "type": "object"}}, "type": "function"}
+{"function": {"description": "Create a maintenance ticket for a piece of equipment.", "name": "schedule_maintenance", "parameters": {"properties": {"asset": {"type": "string"}, "priority": {"enum": ["low", "medium", "high"], "type": "string"}, "reason": {"type": "string"}}, "required": ["asset", "priority", "reason"], "type": "object"}}, "type": "function"}
+</tools>
+
+If you choose to call a function ONLY reply in the following format with NO suffix:
+
+<tool_call>
+<function=example_function_name>
+<parameter=example_parameter_1>
+value_1
+</parameter>
+<parameter=example_parameter_2>
+This is the value for the second parameter
+that can span
+multiple lines
+</parameter>
+</function>
+</tool_call>
+
+<IMPORTANT>
+Reminder:
+- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags
+- Required parameters MUST be specified
+- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after
+- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls
+</IMPORTANT><|im_end|>
+<|im_start|>user
+Check the last two minutes of vibration on pump P3. If the RMS value is above 4.5 mm/s, tell me the priority you would use for a maintenance ticket; otherwise tell me to leave it alone.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+
+<tool_call>
+<function=query_sensor>
+<parameter=sensor_id>
+P3-VIB
+</parameter>
+<parameter=window_seconds>
+120
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+<tool_response>
+{"sensor_id": "P3-VIB", "rms_mm_s": 5.1, "peak_mm_s": 8.7, "window_seconds": 120, "status": "ok"}
+</tool_response><|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+

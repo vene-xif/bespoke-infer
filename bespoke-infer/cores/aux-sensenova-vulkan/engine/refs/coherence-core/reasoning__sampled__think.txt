@@ -1,0 +1,30 @@
+The train leaves at 14:35 and arrives at 17:10, with a 12-minute stop.
+
+First, I need to find the total time from departure to arrival:
+17:10 - 14:35 = ?
+
+17:10 - 14:35:
+17:10 - 14:10 = 3:00
+3:00 - 0:25 = 2:35
+
+So the total time is 2 hours and 35 minutes.
+
+Now subtract the 12-minute stop:
+2 hours 35 minutes - 12 minutes = 2 hours 23 minutes.
+
+The moving time is 2 hours and 23 minutes.
+</think>
+
+# Finding the Train's Moving Time
+
+## Step 1: Calculate the total time from departure to arrival
+
+17:10 − 14:35 = **2 hours 35 minutes**
+
+## Step 2: Subtract the stop time
+
+2 hours 35 minutes − 12 minutes = **2 hours 23 minutes**
+
+## Answer
+
+The moving time of the train is **2 hours and 23 minutes**.

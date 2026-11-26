@@ -1,0 +1,58 @@
+## The deadlock
+
+The worker and the main thread both need the **same** `Mutex` to make progress:
+
+* the worker holds the lock while it does `results.push(...)`;
+* the main thread holds the lock while it does `channel.recv()`;
+* neither side is ready to release the lock until the other side has already pushed / received.
+
+That is a classic mutual exclusion deadlock. Swapping `Mutex` for `RwLock` does not help: the main thread still needs an **exclusive** write to read the results, and the worker still needs an exclusive write to push. The two still contend for the same single lock, so the cycle is unchanged.
+
+## Minimal restructuring
+
+The fix is to stop holding the lock across the blocking `recv()`. The worker can push results while the main thread is blocked, and the main thread only takes the lock after the channel has closed.
+
+```rust
+use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+
+pub fn run_worker<F>(
+    job_fn: F,
+    mut channel: mpsc::Sender<String>,
+) -> Arc<Mutex<Vec<Result>>>
+where
+    F: Fn(String) -> Result,
+{
+    let results = Arc::new(Mutex::new(Vec::new()));
+    let results = Arc::clone(&results);
+
+    let worker = thread::spawn(move || {
+        for job in channel.recv() {
+            let result = job_fn(job.unwrap());
+            // short critical section: push and release immediately
+            {
+                let mut guard = results.lock().unwrap();
+                guard.push(result);
+            }
+        }
+    });
+
+    // main thread: drain the channel, then read the results
+    while let Ok(_) = channel.recv() {
+        // do nothing while waiting
+    }
+
+    worker.join().unwrap();
+
+    // now it is safe to take the lock: the worker has exited
+    let mut guard = results.lock().unwrap();
+    std::mem::take(guard)
+}
+```
+
+The public shape is unchanged: the caller still gets `Arc<Mutex<Vec<Result>>>`, and the worker still publishes through the channel. The only difference is that the lock is no longer held across the blocking receive.
+
+### Why this works
+
+* The worker’s critical section is tiny (one push), so the main

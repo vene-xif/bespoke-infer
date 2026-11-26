@@ -1,0 +1,48 @@
+#version 460
+// GDN norms. N is a specialization constant: 4096 (attention input RMSNorm) or 128 (per-head Q/K L2 norm and
+// gated output norm). ONE WORKGROUP PER ROW: gl_WorkGroupID.x selects the row, gl_LocalInvocationID.x the lane.
+// wg_sum is workgroup-local, so a row must never span workgroups (the old gid-based mapping raced).
+// Two passes re-read x instead of keeping a runtime-indexed private array (gfx803 scratch trap).
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint N = 4096u;
+layout(constant_id = 1) const uint BATCH = 0u;
+
+layout(push_constant, scalar) uniform P {
+    uint64_t x, w, y, z;
+    float eps;
+    uint mode;   // 0: L2, 1: RMS
+    uint has_w;  // multiply by a per-feature weight
+    uint gated;  // multiply by silu(z) (gated output norm)
+    uint64_t gy; // gated output, when gated != 0
+    uint64_t raw; // pre-weight normalized output (the fork's "norm" callback point)
+    uint stride;  // BATCH: row stride in units of N (ignored when BATCH == 0)
+} p;
+
+void main() {
+    const uint64_t base = uint64_t(gl_WorkGroupID.x + (BATCH != 0u ? gl_WorkGroupID.y * p.stride : 0u)) * N;
+    const uint lane = gl_LocalInvocationID.x;
+
+    float ss = 0.0;
+    for (uint i = lane; i < N; i += 64u) {
+        float xv = ldf(p.x, base + i);
+        ss += xv * xv;
+    }
+    ss = wg_sum(ss);
+    const float denom = p.mode == 0u ? sqrt(ss + p.eps) : sqrt(ss / float(N) + p.eps);
+
+    for (uint i = lane; i < N; i += 64u) {
+        float val = ldf(p.x, base + i) / denom;
+        if (p.gated != 0u) {
+            stf(p.raw, base + i, val);
+        }
+        if (p.has_w != 0u) {
+            val *= ldf(p.w, i); // weights are per-head [N]; the attention norm uses [4096]
+        }
+        stf(p.y, base + i, val);
+        if (p.gated != 0u) {
+            float g = ldf(p.z, base + i);
+            stf(p.gy, base + i, val * g / (1.0 + exp(-g)));
+        }
+    }
+}

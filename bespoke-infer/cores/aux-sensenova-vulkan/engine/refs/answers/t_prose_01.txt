@@ -1,0 +1,31 @@
+
+This is a physics question about light pollution and sky brightness. Let me think about this carefully.
+
+The key facts:
+- Streetlights were replaced with warmer, amber (yellow/orange) bulbs
+- Same wattage and fixture height
+- Same luminous flux (measured in lumens)
+- The night sky appeared darker
+
+The most plausible physical explanation involves Rayleigh scattering. 
+
+Rayleigh scattering is the scattering of light by particles much smaller than the wavelength of light. The scattering intensity is proportional to 1/λ⁴, meaning shorter wavelengths (blue/violet) are scattered much more than longer wavelengths (red/orange).
+
+Cool white LED streetlights (or older mercury vapor lamps) emit significant blue light. When this blue light hits the atmosphere, it gets scattered in all directions by air molecules (Rayleigh scattering), and this scattered blue light is what makes the night sky appear bright.
+
+Amber/warm bulbs emit predominantly longer wavelengths (yellow-orange-red) with very little blue content. Since Rayleigh scattering scales as 1/λ⁴, the longer wavelength amber light is scattered far less than the blue light from the old lamps. Therefore, less light is scattered into the sky, making the night sky appear darker, even though the total luminous flux (which is weighted by the human eye's sensitivity) is the same.
+
+The luminous flux being the same is measured in lumens, which already accounts for the photopic (human eye) sensitivity curve. The human eye is most sensitive to green light (~555 nm), so amber light might have the same lumen output but different spectral distribution.
+
+So the explanation is:
+
+1. The old cool-white lights emitted significant short-wavelength (blue) light, while the new amber lights emit predominantly long-wavelength (yellow-orange) light.
+
+2. Rayleigh scattering by atmospheric molecules is proportional to 1/λ⁴, so the blue light from the old lamps was scattered much more efficiently into the night sky, making it appear brighter. The amber light, having much longer wavelengths, is scattered far less, resulting in a darker night sky.
+
+This is the most plausible physical explanation.
+</think>
+
+## Explanation
+
+The old cool-white lights emitted a significant amount of short-wavelength (blue) light, whereas the new amber bulbs emit predominantly long-wavelength (yellow-orange) light. Because Rayleigh scattering by atmospheric molecules scales as 1/λ⁴, the blue light from the old lamps was scattered

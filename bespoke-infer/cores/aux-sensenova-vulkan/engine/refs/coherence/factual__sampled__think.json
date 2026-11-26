@@ -1,0 +1,37 @@
+{
+  "choices": [
+    {
+      "finish_reason": "stop",
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "The seasons on Earth are primarily caused by the tilt of Earth's rotational axis, which is angled approximately 23.5 degrees relative to its orbital plane around the Sun. As Earth orbits the Sun, this tilt means that different hemispheres receive more direct sunlight at different times of the year. When the Northern Hemisphere is tilted toward the Sun, it experiences summer with longer days and more concentrated solar energy, while the Southern Hemisphere is tilted away and experiences winter. Six months later, the situation reverses, bringing summer to the Southern Hemisphere and winter to the Northern Hemisphere. This axial tilt also affects the length of daylight, contributing to the temperature variations we experience throughout the year. It is a common misconception that Earth's changing distance from the Sun causes the seasons, but Earth's orbit is nearly circular, so distance plays a negligible role.",
+        "reasoning_content": "The user is asking about what causes the seasons on Earth. I need to provide a clear, accurate answer in 4-6 sentences.\n\nThe primary cause of seasons is the tilt of Earth's rotational axis (about 23.5 degrees) relative to its orbital plane around the Sun. This axial tilt means that as Earth orbits the Sun, different hemispheres are tilted toward or away from the Sun at different times of the year. When the Northern Hemisphere is tilted toward the Sun, it receives more direct sunlight and experiences summer, while the Southern Hemisphere is tilted away and experiences winter, and vice versa. The tilt also affects the length of daylight, with more hours of sunlight in the summer and fewer in the winter. It's important to note that the distance between Earth and the Sun does not significantly contribute to the seasons, as Earth's orbit is nearly circular."
+      }
+    }
+  ],
+  "created": 1795642492,
+  "model": "/home/vene/sensenova/models/SenseNova-Loop-9B-8GB-v3.gguf",
+  "system_fingerprint": "b12019-cd78d552a",
+  "object": "chat.completion",
+  "usage": {
+    "completion_tokens": 348,
+    "prompt_tokens": 25,
+    "total_tokens": 373,
+    "prompt_tokens_details": {
+      "cached_tokens": 23
+    }
+  },
+  "id": "chatcmpl-HglJmayYO8DMLMBxNUQZeIIcc1wFmHvR",
+  "timings": {
+    "cache_n": 23,
+    "prompt_n": 2,
+    "prompt_ms": 161.7,
+    "prompt_per_token_ms": 80.85,
+    "prompt_per_second": 12.368583797155226,
+    "predicted_n": 348,
+    "predicted_ms": 22519.018,
+    "predicted_per_token_ms": 64.89630547550432,
+    "predicted_per_second": 15.409197683486909
+  }
+}

@@ -1,0 +1,20 @@
+# Inkling 2 Mini bundle (cores/aux-inkling2-vulkan, SPEC v2): bespoke-shell on aux1 (2x RX 580) with the
+# aux-inkling2-vulkan core and unsloth's UD-IQ3_XXS GGUF (Mainline_Support layout). Up to 8 concurrent sequences.
+# Web UI and API on :8080 (deploy/aux-inkling2.service runs the shell; the shell starts the core on 127.0.0.1:8097).
+
+[shell]
+host = "0.0.0.0"
+port = 8080
+log_dir = "/home/vene/inkling/shell-logs"
+default_effort = "high"
+
+[[core]]
+name = "inkling-2-mini"
+command = ["/home/vene/inkling/bin/aux-inkling2-vulkan",
+           "--model", "/home/vene/models/inkling2/Inkling-2-Mini-UD-IQ3_XXS.mainline.gguf",
+           "serve", "--addr", "127.0.0.1:{port}", "--name", "{name}", "--hf", "/home/vene/models/inkling2/hf",
+           "--slots", "8", "--ctx", "262144", "--kv", "k6v6"]
+port = 8097
+load_timeout_s = 600
+[core.env]
+RUST_LIB_BACKTRACE = "1"

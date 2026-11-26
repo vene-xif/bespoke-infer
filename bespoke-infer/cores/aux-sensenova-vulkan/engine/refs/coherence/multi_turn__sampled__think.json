@@ -1,0 +1,37 @@
+{
+  "choices": [
+    {
+      "finish_reason": "stop",
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "# Pre-Winter Hive Checks\n\nHere's what to look for in each of your four hives:\n\n## Colony Health\n- **Queen**: Look for signs of supersedure (new queen cells being drawn). If you find them, remove them so the colony doesn't split.\n- **Population**: Make sure the cluster is large enough (generally 8–10+ frames of bees) to survive winter.\n\n## Food Stores\n- Check that you have a sufficient honey reserve — typically **20–30 lbs per hive** (varies by climate).\n- If stores are low, feed with 1:1 syrup in the fall.\n\n## Physical Checks\n- **Hive entrances**: Reduce to a smaller size (1–2 inches) to retain heat.\n- **Insulation**: Add hive wraps or bubble wrap for extra warmth.\n- **Level footing**: Ensure hives aren't tilted.\n- **Spacing**: Space hives 15+ feet apart to reduce robbing.\n\n## Pests & Moisture\n- **Varroa**: Run a mite test — high mite levels in winter can be fatal.\n- **Ventilation**: Make sure there's enough top entrance space to prevent condensation buildup inside.\n- **Ants/rodents**: Check hive bottoms for gaps.\n\n## Final Tip\nTake a **pre-winter hive weight** so you can monitor how much the bees are consuming and whether supplemental feeding is needed.\n\nGood luck, Ola — winter prep makes a huge difference in colony survival! 🐝",
+        "reasoning_content": "Ola is a beekeeper with four hives asking what to check before winter. This is a practical apiculture question. I should give her useful, organized advice about winter preparation for beekeeping.\n\nKey things to check before winter:\n1. Cluster/queen - make sure the queen is present and healthy, check for supersedure (new queen cells)\n2. Food stores - honey reserves, typically need enough to last until new nectar flow\n3. Hive entrances - reduce to entrance size to keep warmth\n4. Insulation - add hive wraps, bubble wrap, or other insulation\n5. Moisture management - ventilation to prevent condensation\n6. Varroa mite check - treat if needed before winter\n7. Hive weight - check on stores\n8. Remove queen excluders if not wanting to swarm\n9. Make sure hives aren't too close together (for heat sharing) but not too close for robbing\n10. Check for pests like ants, beetles\n11. Ensure hives are on level footing\n\nLet me organize this in a helpful way for Ola."
+      }
+    }
+  ],
+  "created": 1795642881,
+  "model": "/home/vene/sensenova/models/SenseNova-Loop-9B-8GB-v3.gguf",
+  "system_fingerprint": "b12019-cd78d552a",
+  "object": "chat.completion",
+  "usage": {
+    "completion_tokens": 561,
+    "prompt_tokens": 55,
+    "total_tokens": 616,
+    "prompt_tokens_details": {
+      "cached_tokens": 53
+    }
+  },
+  "id": "chatcmpl-U0cH5jv3gGezuGvZ9nE4TDHXDI0UmXT7",
+  "timings": {
+    "cache_n": 53,
+    "prompt_n": 2,
+    "prompt_ms": 165.605,
+    "prompt_per_token_ms": 82.8025,
+    "prompt_per_second": 12.076930044382719,
+    "predicted_n": 561,
+    "predicted_ms": 36551.273,
+    "predicted_per_token_ms": 65.27013035714286,
+    "predicted_per_second": 15.320943815007482
+  }
+}

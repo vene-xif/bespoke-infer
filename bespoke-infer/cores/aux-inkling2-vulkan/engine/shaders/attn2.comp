@@ -1,0 +1,130 @@
+#version 460
+// Attention partials, key-group layout. Workgroup (chunk c, kv head g, row r), 64 lanes = 4 groups of 16 lanes;
+// group j handles keys k0 + j, k0 + j + 4, ...; lane l of a group owns dims [8 l, 8 l + 8) of the 128: it keeps the
+// three query heads' 8 dims in registers, loads 8 bytes of K and of V per key, and the group reduces the score over
+// its 16 lanes. Each group runs its own online softmax; the four are merged at the end. Output format as attn.comp.
+#include "kv.glsl"
+layout(local_size_x = 64) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t q, tab, bkv, base, part, tick;
+    uint nmax, kind, slot, nsw, ring;
+    uint window, extent, which;
+    float scale;
+} p;
+shared float mg[4][3], lg[4][3];
+
+uint64_t key_plane(uint kv, uint kpos, uint base, uint r0, uint64_t pt, uint rs, out uint cap, out uint idx) {
+    uint64_t plane;
+    if (kpos < base) {
+        Cache c = Cache(p.base, p.kind, p.slot, p.nsw, p.ring);
+        cache_loc(c, pt, rs, kv, kpos, plane, cap, idx);
+    } else {
+        plane = batch_plane(p.bkv, p.nmax, kv);
+        cap = p.nmax; idx = r0 + (kpos - base);
+    }
+    return plane;
+}
+
+void main() {
+    uint c = gl_WorkGroupID.x, g = gl_WorkGroupID.y, r = gl_WorkGroupID.z;
+    if (r >= tick_n(p.tick)) return;
+    uint ck = U32(p.tick).v[4u + 2u * p.which], nch = U32(p.tick).v[5u + 2u * p.which];
+    uint pos = row_pos(p.tick, r), base = row_base(p.tick, r), r0 = row_r0(p.tick, r);
+    uint64_t pt = row_pt(p.tick, r);
+    uint rs = row_ring(p.tick, r);
+    uint lo = (p.window != 0u && pos + 1u > p.window) ? pos + 1u - p.window : 0u;
+    uint k0 = lo + c * ck;
+    if (ck == 0u || c >= nch || k0 > pos) return;
+    uint k1 = min(pos + 1u, k0 + ck);
+    uint t = gl_LocalInvocationID.x;
+    uint grp = t >> 4, l = t & 15u;
+    float qv[3][8];
+    for (uint j = 0u; j < 3u; ++j) {
+        V4 qq = V4(p.q + (uint64_t(r) * 3072u + (g * 3u + j) * 128u + l * 8u) * 4u);
+        vec4 a = qq.v[0], b = qq.v[1];
+        qv[j][0] = a.x; qv[j][1] = a.y; qv[j][2] = a.z; qv[j][3] = a.w; qv[j][4] = b.x; qv[j][5] = b.y; qv[j][6] = b.z; qv[j][7] = b.w;
+    }
+    float m[3] = float[](-1e30, -1e30, -1e30);
+    float ls[3] = float[](0.0, 0.0, 0.0);
+    float acc[3][8];
+    for (uint j = 0u; j < 3u; ++j) for (uint d = 0u; d < 8u; ++d) acc[j][d] = 0.0;
+    uint64_t tabr = (uint64_t(r) * 24u + g * 3u) * (p.extent + 1u);
+    // chunks of full attention are page-aligned (lo = 0, ck a multiple of 256): when the whole chunk is cached, one
+    // page-table lookup serves all its keys
+    bool onepage = p.kind == 0u && k1 <= base && (k0 >> 8) == ((k1 - 1u) >> 8);
+    uint64_t kpl = 0ul, vpl = 0ul;
+    if (onepage) {
+        uint cap0, idx0;
+        Cache cc = Cache(p.base, p.kind, p.slot, p.nsw, p.ring);
+        cache_loc(cc, pt, rs, 0u, k0, kpl, cap0, idx0);
+        cache_loc(cc, pt, rs, 1u, k0, vpl, cap0, idx0);
+    }
+    // all groups iterate the same number of times (shuffles need every lane); keys past k1 are masked.
+    // 4 keys per group per iteration: every load is issued before the math
+    for (uint kb = k0; kb < k1; kb += 16u) {
+        float kf[4][8], vf[4][8];
+        float ks[4], vs[4];
+        uint kpu[4];
+        bool vu[4];
+        for (uint u = 0u; u < 4u; ++u) {
+            uint kpos = kb + grp + 4u * u;
+            vu[u] = kpos < k1;
+            uint kp = vu[u] ? kpos : k0;
+            kpu[u] = kp;
+            uint64_t kplane, vplane;
+            uint cap, idx, vcap, vidx;
+            if (onepage) {
+                kplane = kpl; vplane = vpl; cap = PAGE; vcap = PAGE; idx = kp & (PAGE - 1u); vidx = idx;
+            } else {
+                kplane = key_plane(0u, kp, base, r0, pt, rs, cap, idx);
+                vplane = key_plane(1u, kp, base, r0, pt, rs, vcap, vidx);
+            }
+            kv_load8(0u, kv_data(kplane, cap, 0u, g, idx), l, kf[u]);
+            kv_load8(1u, kv_data(vplane, vcap, 1u, g, vidx), l, vf[u]);
+            ks[u] = f16_at(kv_scale(kplane, cap, 0u, g, idx) + (l >> 2) * 2u);
+            vs[u] = f16_at(kv_scale(vplane, vcap, 1u, g, vidx) + (l >> 2) * 2u);
+        }
+        for (uint u = 0u; u < 4u; ++u) {
+            float s[3];
+            for (uint j = 0u; j < 3u; ++j) {
+                float d = 0.0;
+                for (uint e = 0u; e < 8u; ++e) d += qv[j][e] * kf[u][e];
+                d *= ks[u];
+                d += subgroupShuffleXor(d, 8u);
+                d += subgroupShuffleXor(d, 4u);
+                d += subgroupShuffleXor(d, 2u);
+                d += subgroupShuffleXor(d, 1u);
+                uint dist = min(pos - kpu[u], p.extent);
+                s[j] = d * p.scale + ldf(p.tab, tabr + uint64_t(j) * (p.extent + 1u) + dist);
+            }
+            if (!vu[u]) continue;
+            for (uint j = 0u; j < 3u; ++j) {
+                float mn = max(m[j], s[j]);
+                float corr = exp(m[j] - mn), pp = exp(s[j] - mn);
+                ls[j] = ls[j] * corr + pp;
+                for (uint d = 0u; d < 8u; ++d) acc[j][d] = acc[j][d] * corr + pp * vf[u][d] * vs[u];
+                m[j] = mn;
+            }
+        }
+    }
+    // merge the four groups (lanes l, l+16, l+32, l+48 own the same dims)
+    if (l == 0u) for (uint j = 0u; j < 3u; ++j) { mg[grp][j] = m[j]; lg[grp][j] = ls[j]; }
+    barrier();
+    float M[3], L[3], f[3];
+    for (uint j = 0u; j < 3u; ++j) {
+        M[j] = max(max(mg[0][j], mg[1][j]), max(mg[2][j], mg[3][j]));
+        L[j] = 0.0;
+        for (uint q = 0u; q < 4u; ++q) L[j] += lg[q][j] * exp(mg[q][j] - M[j]);
+        f[j] = exp(m[j] - M[j]);
+    }
+    for (uint j = 0u; j < 3u; ++j) for (uint d = 0u; d < 8u; ++d) {
+        float v = acc[j][d] * f[j];
+        v += subgroupShuffleXor(v, 16u);
+        v += subgroupShuffleXor(v, 32u);
+        acc[j][d] = v;
+    }
+    uint64_t o = (((uint64_t(r) * 8u + g) * nch + c) * 392u) * 4u;
+    F32 dst = F32(p.part + o);
+    if (t < 3u) { dst.v[t] = M[t]; dst.v[3u + t] = L[t]; }
+    if (grp == 0u) for (uint j = 0u; j < 3u; ++j) for (uint d = 0u; d < 8u; ++d) dst.v[8u + j * 128u + l * 8u + d] = acc[j][d];
+}

@@ -1,0 +1,22 @@
+# aux1: bespoke-shell (web UI + API on :8080) with the Inkling 2 Mini core on both RX 580s (replaces junkinfer.service).
+# Install: deploy/install.sh (copies the binary to ~/inkling/bin, installs and enables this unit).
+[Unit]
+Description=Bespoke shell + aux-inkling2-vulkan (Inkling 2 Mini, 2x RX 580, 8 sequences)
+After=network-online.target ji-undervolt.service ji-fancurve.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=vene
+WorkingDirectory=/home/vene/inkling
+ExecStart=/home/vene/inkling/bin/bespoke-shell /home/vene/inkling/shell-aux-inkling2.toml
+Restart=on-failure
+RestartSec=10
+# a hung GPU ring cannot be recovered on this box (gpu_recovery=0): never restart in a tight loop
+StartLimitIntervalSec=600
+StartLimitBurst=3
+Environment=RUST_LIB_BACKTRACE=1
+LimitMEMLOCK=infinity
+
+[Install]
+WantedBy=multi-user.target

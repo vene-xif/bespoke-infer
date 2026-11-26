@@ -1,0 +1,7 @@
+<|im_start|>user
+A worker thread receives jobs through an mpsc channel and stores results in `Arc<Mutex<Vec<Result>>>`. The main thread holds the same Mutex while it waits for the channel to close, so the worker blocks every time it tries to publish a result and the program hangs. Show a minimal restructuring that avoids the deadlock without changing the public API, and explain why a `RwLock` would not fix this particular bug.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+

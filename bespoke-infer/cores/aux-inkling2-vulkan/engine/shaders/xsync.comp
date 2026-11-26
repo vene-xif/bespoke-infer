@@ -1,0 +1,50 @@
+#version 460
+// Cross-card sync probe through host memory both devices import (no peer-to-peer on aux1).
+// role 0 / 1: ping-pong `iters` times; the sender writes `nwords` payload words to its area, releases its flag (its own
+// 256-byte line), the receiver spins on it (at most `maxspin` polls) and checks the payload. role 2: bulk read of the
+// other area, role 3: bulk write of the own area (all workgroups), `iters` passes.
+#include "common.glsl"
+#extension GL_KHR_memory_scope_semantics : require
+layout(local_size_x = 256) in;
+layout(buffer_reference, scalar, buffer_reference_align = 4) coherent volatile buffer VU { uint v[]; };
+layout(push_constant, scalar) uniform P { uint64_t flags, mine, theirs, out_; uint role, iters, nwords, maxspin; } p;
+shared uint ok;
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    if (p.role >= 2u) {
+        uint acc = 0u;
+        uint stride = gl_NumWorkGroups.x * 256u;
+        for (uint it = 0u; it < p.iters; ++it) {
+            for (uint i = gl_GlobalInvocationID.x; i < p.nwords; i += stride) {
+                if (p.role == 2u) acc += VU(p.theirs).v[i]; else VU(p.mine).v[i] = it + i;
+            }
+        }
+        if (acc == 0x7FFFFFFFu) U32(p.out_).v[15] = acc;
+        return;
+    }
+    VU f = VU(p.flags);
+    uint me = p.role * 64u, oth = (1u - p.role) * 64u;
+    uint fails = 0u, bad = 0u;
+    for (uint i = 1u; i <= p.iters && fails == 0u; ++i) {
+        for (uint s = 0u; s < 2u; ++s) {
+            bool send = (s == 0u) == (p.role == 0u);
+            if (send) {
+                for (uint k = t; k < p.nwords; k += 256u) VU(p.mine).v[k] = i * 2654435761u + k;
+                controlBarrier(gl_ScopeWorkgroup, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease);
+                if (t == 0u) atomicStore(f.v[me], i, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelease);
+            } else {
+                if (t == 0u) {
+                    uint n = 0u;
+                    while (atomicLoad(f.v[oth], gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquire) < i && n < p.maxspin) ++n;
+                    ok = n < p.maxspin ? 1u : 0u;
+                }
+                controlBarrier(gl_ScopeWorkgroup, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease);
+                if (ok == 0u) fails = i;   // all threads: stop at the first timeout (no cascade of waits)
+                for (uint k = t; k < p.nwords; k += 256u) if (VU(p.theirs).v[k] != i * 2654435761u + k) bad++;
+                barrier();
+            }
+        }
+    }
+    if (t == 0u) U32(p.out_).v[0] = fails;   // 0, or the iteration whose wait timed out
+    atomicAdd(U32(p.out_).v[1], bad);
+}
