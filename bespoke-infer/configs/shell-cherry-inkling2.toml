@@ -4,6 +4,9 @@
 # residency (L-011): 2 VRAM slots; when a third conversation arrives, idle sequences detach (state to host, pages
 # stay in VRAM) or park (private pages to host RAM, shared prefixes pinned). 32 host state slots + 4096 host page
 # slots (~12.6 GiB of the 31 GiB RAM) are allocated lazily - resident RAM grows only with pages actually parked.
+# Speculation (L-016): intuit/Inkling-2-Mini-dspark drafter (instruction/finance-tuned DSpark, converted by
+# engine/tools/todspark_gguf.py), width 3 - beats the stock drafter on live chat at every width (accept 61.7 % vs
+# 54.9 %, T1 69.5 vs 63.7 tok/s); stock stays selectable via --draft and remains the CLI/spec-gate default.
 # Web UI and API on :8088 (the shell starts the core on 127.0.0.1:8098).
 
 [shell]
@@ -19,7 +22,8 @@ command = ["/mnt/dura/inkling/bin/cherry-inkling2-vulkan",
            "--device", "03:00.0",
            "serve", "--addr", "127.0.0.1:{port}", "--name", "{name}", "--hf", "/mnt/dura/models/inkling2/hf",
            "--slots", "2", "--ctx", "262144", "--kv", "balanced",
-           "--state-slots", "32", "--host-pages", "4096"]
+           "--state-slots", "32", "--host-pages", "4096",
+           "--draft", "/mnt/dura/models/inkling2/dspark-Inkling-2-Mini-intuit-Q8_0.gguf", "--draft-max", "3"]
 port = 8098
 load_timeout_s = 600
 [core.env]
