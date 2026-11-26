@@ -1,6 +1,6 @@
 //! Single-token decode of the dense FFN half of a plain Sensenova layer (physical blocks 0..3), checked against
-//! the fork's per-token activation dumps. All scratch is device-local, host-visible and coherent: GPU→GPU
-//! hand-offs through GTT were stale on gfx803 (LOG L-007 race follow-up).
+//! the fork's per-token activation dumps. All scratch is device-local (VRAM bandwidth; the old "GTT is stale"
+//! note was a misdiagnosed norm-shader race, LOG L-010).
 //!
 //! Fork semantics (`sensenova-loop.cpp`): `attn_post_norm = rms_norm(attn_residual, eps) * attn_post_norm.weight`,
 //! `ffn_gate`/`ffn_up` are independent 12288-row projections, `ffn_swiglu = silu(gate) * up`,
@@ -84,8 +84,8 @@ impl<'a> FfnHalf<'a> {
     }
 
     /// Append this layer's FFN dispatches; `x` is the device address of one 4096-float attention residual.
-    /// Returns the device address of `l_out`, which the caller can feed to the next layer in the same CB.
-    pub(crate) fn record(&self, rec: &mut Rec, w: &Weights, layer: usize, x: u64) -> Result<u64> {
+    /// Returns `l_out` when `add_residual`, else the bare `ffn_out` (mHC uses the merge instead).
+    pub(crate) fn record(&self, rec: &mut Rec, w: &Weights, layer: usize, x: u64, add_residual: bool) -> Result<u64> {
         let p = format!("blk.{}.", Weights::physical_block(layer));
         let wn = w.get(&format!("{p}post_attention_norm.weight"));
         let wg = tref(w, &format!("{p}ffn_gate.weight"));
@@ -93,12 +93,15 @@ impl<'a> FfnHalf<'a> {
         let wd = tref(w, &format!("{p}ffn_down.weight"));
 
         let np = Push::new().p(x).p(wn.addr).p(self.buf.norm.addr).p(self.buf.norm_raw.addr).f(EPS);
-        rec.dispatch(self.g, &self.norm_pipe, &np, (DIM as u32 / 64, 1, 1));
+        rec.dispatch(self.g, &self.norm_pipe, &np, (1, 1, 1));
         self.mv.record(rec, &wg, self.buf.norm.addr, self.buf.gate.addr)?;
         self.mv.record(rec, &wu, self.buf.norm.addr, self.buf.up.addr)?;
         let sp = Push::new().p(self.buf.gate.addr).p(self.buf.up.addr).p(self.buf.swiglu.addr).u(FFN as u32);
         rec.dispatch(self.g, &self.swiglu_pipe, &sp, (FFN as u32 / 64, 1, 1));
         self.mv.record(rec, &wd, self.buf.swiglu.addr, self.buf.ffn_out.addr)?;
+        if !add_residual {
+            return Ok(self.buf.ffn_out.addr);
+        }
         let ap = Push::new().p(self.buf.ffn_out.addr).p(x).p(self.buf.l_out.addr).u(DIM as u32);
         rec.dispatch(self.g, &self.add_pipe, &ap, (DIM as u32 / 64, 1, 1));
         Ok(self.buf.l_out.addr)

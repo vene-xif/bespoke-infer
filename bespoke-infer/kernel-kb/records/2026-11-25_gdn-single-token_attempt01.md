@@ -36,19 +36,20 @@ existing Q8_0 mat-vec and GDN state pools.
 Prefill, batching, mHC/loop layers 4..55, FFN, or performance claims: none of those paths are built, and latency
 was not measured. Do not reuse the check harness as a runtime inference path.
 
-## Gotcha: host-coherent GTT scratch is not a safe GPU→GPU hand-off on gfx803
+## Gotcha (corrected 2026-11-26): the "stale GTT hand-off" was a misdiagnosis — it was a norm-shader race
 
-The first passing version put every intermediate in `Place::Host` (GTT: `HOST_VISIBLE|HOST_COHERENT` system RAM).
-Repeated runs were flaky: 2/4 and 5/8 runs failed, randomly in layer/position, with `final_output` always the first
-divergence and `attn_output` always correct. The failure was numeric, not NaN. The `gdn_norm` shader writes
-`final_out` and the next `mmv6` dispatch reads it; a full `SHADER_WRITE → SHADER_READ` barrier was already present
-after every dispatch, and `RADV_DEBUG=syncshaders` did not fix it (it made failures more frequent). Host readback
-after the fence was always correct, so only the GPU→GPU hand-off was stale. Allocating the intermediates in
-`Place::Device` (`DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT` VRAM, the W4 mat-vec selftest's memory type) made 20/20
-fresh runs and 5/5 `syncshaders` runs pass, worst rel_l2 3.081e-6. The comparator also now counts non-finite values
-on either side as failures: `NaN > tolerance` is false and had previously scored NaNs as PASS.
+First diagnosis (WRONG): flaky runs (2/4, 5/8 failed; random layer/position; `final_output` first to diverge) were
+blamed on GTT (`Place::Host`) scratch being stale between GPU dispatches despite a full barrier, and "fixed" by moving
+intermediates to `Place::Device`. That only changed the timing.
 
-Do not retry GTT scratch for a chain of GPU dispatches on gfx803 just because a Vulkan memory barrier is present;
-use device-local memory for intermediates and copy to a host buffer only for readback. This is not evidence of a
-missing LDS barrier: with WGS 64, `wg_sum` uses the single-subgroup `subgroupAdd` path and never touches its shared
-array here.
+Actual cause (W6.1 review): `gdn_norm.comp` (and `ffn_norm.comp`, `attn_qknorm.comp`) derived `base`/`pos` from
+`gl_GlobalInvocationID` but reduced with a workgroup-local `wg_sum`, while each row of N values spanned N/64
+workgroups. Workgroup 0 saw the whole row; the others computed partial sums and overwrote overlapping outputs with
+wrong denominators — an inter-workgroup write race, which is why barriers and `RADV_DEBUG=syncshaders` never helped and
+why extra submits only moved the odds. Fix: one workgroup per row (`base = gl_WorkGroupID.x * N`,
+`lane = gl_LocalInvocationID.x`, dispatch `(rows,1,1)`). With the fixed shaders, GTT scratch passes 10/10.
+
+Lessons: GTT scratch between GPU dispatches is NOT shown to be unsafe on gfx803 (device memory is still preferred for
+bandwidth). Any reduction kernel must reduce over exactly the threads that later write the row. If a "fix" is moving
+memory or adding submits while barriers are already correct, suspect a data race in a kernel first.
+The comparator change from this record stands: count non-finite values on either side as failures.

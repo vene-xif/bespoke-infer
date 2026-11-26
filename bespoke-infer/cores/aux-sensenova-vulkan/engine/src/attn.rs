@@ -1,6 +1,6 @@
 //! Single-token decode of the full-attention half of physical layer 3, checked against the fork's per-token
 //! activation dumps. No loop/mHC, no FFN, no prefill. Q8_0 K/V live in the one-slot KV pool; every intermediate
-//! is device-local memory so GPU→GPU hand-offs cannot be stale on gfx803.
+//! is device-local memory (bandwidth; see LOG L-010 for the corrected GTT note).
 
 use crate::gpu::{self, Arena, Gpu, Instance, Pipe, Place, Push, Rec, Slice};
 use crate::matvec::MatVec;
@@ -204,8 +204,8 @@ impl<'a> AttnHalf<'a> {
     }
 
     /// Append this layer's attention half; `x` is the device address of one 4096-float layer input.
-    /// Returns the device address of `attn_residual` at token `pos`.
-    pub(crate) fn record(&self, rec: &mut Rec, layer: usize, pos: usize, x: u64) -> Result<u64> {
+    /// Returns `attn_residual` when `add_residual`, else the bare sublayer output (mHC uses the merge instead).
+    pub(crate) fn record(&self, rec: &mut Rec, layer: usize, pos: usize, x: u64, add_residual: bool) -> Result<u64> {
         let p = format!("blk.{}.", Weights::physical_block(layer));
         let wnorm = self.w.get(&format!("{p}attn_norm.weight"));
         let wq = tref(self.w, &format!("{p}attn_q.weight"));
@@ -228,7 +228,7 @@ impl<'a> AttnHalf<'a> {
         let nbase = pos * 4096 * 4;
         let kbase = pos * 1024 * 4;
         let np = Push::new().p(x).p(wnorm.addr).p(buf.norm.at(nbase)).f(EPS).u(0);
-        rec.dispatch(self.g, &self.norm4, &np, (4096 / 64, 1, 1));
+        rec.dispatch(self.g, &self.norm4, &np, (1, 1, 1));
         self.mv.record(rec, &wq, buf.norm.at(nbase), buf.qkv.at(pos * 8192 * 4))?;
         self.mv.record(rec, &wk, buf.norm.at(nbase), buf.k.at(kbase))?;
         self.mv.record(rec, &wv, buf.norm.at(nbase), buf.v.at(kbase))?;
@@ -237,10 +237,10 @@ impl<'a> AttnHalf<'a> {
 
         let qnp = Push::new().p(buf.q.addr).p(wqnorm.addr).p(buf.qnorm.addr).p(buf.qnorm_raw.addr)
             .f(EPS).u(pos as u32).u(16);
-        rec.dispatch(self.g, &self.qknorm, &qnp, (16 * 256 / 64, 1, 1));
+        rec.dispatch(self.g, &self.qknorm, &qnp, (16, 1, 1));
         let knp = Push::new().p(buf.k.addr).p(wknorm.addr).p(buf.knorm.addr).p(buf.knorm_raw.addr)
             .f(EPS).u(pos as u32).u(4);
-        rec.dispatch(self.g, &self.qknorm, &knp, (4 * 256 / 64, 1, 1));
+        rec.dispatch(self.g, &self.qknorm, &knp, (4, 1, 1));
 
         rec.dispatch(self.g, &self.rope, &rope_push, (16, 1, 1));
         let kr = Push::new().p(buf.knorm.addr).p(buf.krope.addr).u(pos as u32)
@@ -266,6 +266,9 @@ impl<'a> AttnHalf<'a> {
         let gp = Push::new().p(buf.gate.addr).p(buf.attn.addr).p(buf.gate_sig.addr).p(buf.gated.addr).u(pos as u32);
         rec.dispatch(self.g, &self.gate, &gp, (4096 / 64, 1, 1));
         self.mv.record(rec, &wo, buf.gated.at(nbase), buf.lin_out.at(nbase))?;
+        if !add_residual {
+            return Ok(buf.lin_out.at(nbase));
+        }
         let rp = Push::new().p(buf.lin_out.at(nbase)).p(x).p(buf.residual.at(nbase)).u(0);
         rec.dispatch(self.g, &self.add, &rp, (4096 / 64, 1, 1));
         Ok(buf.residual.at(nbase))
@@ -383,7 +386,7 @@ pub fn run(device: &str, model: &Path, refs_dir: &Path, layers: &[usize], part: 
         buf.hidden.write(pos * 4096, x);
 
         rec.begin(&g, false)?;
-        half.record(&mut rec, LAYER, pos, buf.hidden.at(pos * 4096 * 4))?;
+        half.record(&mut rec, LAYER, pos, buf.hidden.at(pos * 4096 * 4), true)?;
         rec.end(&g)?;
         let f = g.fence()?;
         gpu::submit(&g, g.cq, rec.cb, f)?;

@@ -88,8 +88,8 @@ fn main() -> Result<()> {
             match part.as_str() {
                 "attn" => bespoke_aux_sensenova::attn::run(&device, &model, &refs, &list, &part),
                 "gdn" => bespoke_aux_sensenova::gdn::run(&device, &model, &refs, &list, &part),
-                "ffn" | "chain" => bespoke_aux_sensenova::layer::run(&device, &model, &refs, &list, &part),
-                _ => bail!("layer-check: unknown part {part} (gdn, attn, ffn, chain)"),
+                "ffn" | "mhc" | "chain" => bespoke_aux_sensenova::layer::run(&device, &model, &refs, &list, &part),
+                _ => bail!("layer-check: unknown part {part} (gdn, attn, ffn, mhc, chain)"),
             }
         }
     }

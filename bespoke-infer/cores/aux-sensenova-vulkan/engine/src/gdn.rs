@@ -193,8 +193,8 @@ impl<'a> GdnHalf<'a> {
     }
 
     /// Append this layer's GDN half; `x` is the device address of one 4096-float layer input.
-    /// Returns the device address of `attn_residual`.
-    pub(crate) fn record(&self, rec: &mut Rec, layer: usize, _pos: usize, x: u64) -> Result<u64> {
+    /// Returns `attn_residual` when `add_residual`, else the bare sublayer output (mHC uses the merge instead).
+    pub(crate) fn record(&self, rec: &mut Rec, layer: usize, _pos: usize, x: u64, add_residual: bool) -> Result<u64> {
         let block = Weights::physical_block(layer);
         let prefix = format!("blk.{block}.");
         let wnorm = self.w.get(&format!("{prefix}attn_norm.weight"));
@@ -213,7 +213,7 @@ impl<'a> GdnHalf<'a> {
         let buf = &self.buf;
 
         let push = Push::new().p(x).p(wnorm.addr).p(buf.norm.addr).p(0).f(EPS).u(1).u(1).u(0);
-        rec.dispatch(self.g, &self.norm4, &push, (4096 / 64, 1, 1));
+        rec.dispatch(self.g, &self.norm4, &push, (1, 1, 1));
         self.mv.record(rec, &wqkv, buf.norm.addr, buf.qkv.addr)?;
         self.mv.record(rec, &wz, buf.norm.addr, buf.z.addr)?;
         self.mv.record(rec, &walpha, buf.norm.addr, buf.alpha.addr)?;
@@ -232,7 +232,7 @@ impl<'a> GdnHalf<'a> {
         rec.dispatch(self.g, &self.conv_pipe, &cp, (8192 / 64, 1, 1));
         for (src, dst) in [(buf.conv_silu.addr, buf.q_norm.addr), (buf.conv_silu.at(2048 * 4), buf.k_norm.addr)] {
             let np = Push::new().p(src).p(0).p(dst).p(0).f(EPS).u(0).u(0).u(0);
-            rec.dispatch(self.g, &self.norm128, &np, (16 * 128 / 64, 1, 1));
+            rec.dispatch(self.g, &self.norm128, &np, (16, 1, 1));
         }
 
         let sp = Push::new()
@@ -244,8 +244,11 @@ impl<'a> GdnHalf<'a> {
         let np = Push::new()
             .p(buf.attn.addr).p(wsnorm.addr).p(buf.gnorm.addr).p(buf.z.addr)
             .f(EPS).u(1).u(1).u(1).p(buf.final_out.addr).p(buf.gnorm_raw.addr);
-        rec.dispatch(self.g, &self.norm128, &np, (4096 / 64, 1, 1));
+        rec.dispatch(self.g, &self.norm128, &np, (32, 1, 1));
         self.mv.record(rec, &wsout, buf.final_out.addr, buf.lin_out.addr)?;
+        if !add_residual {
+            return Ok(buf.lin_out.addr);
+        }
         let ap = Push::new().p(buf.lin_out.addr).p(x).p(buf.residual.addr).u(4096);
         rec.dispatch(self.g, &self.add_pipe, &ap, (4096 / 64, 1, 1));
         Ok(buf.residual.addr)
@@ -326,8 +329,7 @@ pub fn run(device: &str, model: &Path, refs_dir: &Path, layers: &[usize], part: 
             refs.need(&format!("l_out-{}", l - 1))?;
         }
     }
-    // Device-local, host-visible and coherent: GPU writes here are reliably seen by the next GPU dispatch.
-    // GTT scratch (Place::Host) made the gdn_norm -> ssm_out hand-off intermittently stale on gfx803.
+    // Device-local scratch for bandwidth. (The earlier "GTT is stale" note was a misdiagnosed norm-shader race, LOG L-010.)
     let half = GdnHalf::new(&g, &w, &pools, &mv)?;
     let buf = half.buf();
     let mut report = Report::new();
@@ -366,7 +368,7 @@ pub fn run(device: &str, model: &Path, refs_dir: &Path, layers: &[usize], part: 
             let conv = half.conv(layer);
             rec.copy(&g, &conv, &buf.conv_host, pools.conv_bytes);
 
-            half.record(&mut rec, layer, pos, buf.hidden.addr)?;
+            half.record(&mut rec, layer, pos, buf.hidden.addr, true)?;
 
             rec.end(&g)?;
             let f = g.fence()?;

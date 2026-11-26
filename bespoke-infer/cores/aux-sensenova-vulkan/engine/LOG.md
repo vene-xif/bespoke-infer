@@ -407,3 +407,136 @@ none
 - **Reopen if:** a regenerated model changes FFN layout/quant types, norms, residual semantics or dump naming, or
   chained decode needs timing/tuning rather than correctness.
 - **Commit:** n/a (supervisor commits)
+
+---
+
+## L-010 · W6.1 mHC route / merge around loop layers 4 and 5 (single-token decode)
+
+- **Date:** 2026-11-26
+- **Change:** Added `shaders/mhc_route.comp`, `shaders/mhc_merge.comp` (f32, 64-thread workgroups, scalar
+  accumulators) and `src/mhc.rs`. `Decoder` now carries two 4096-float device-stream buffers across loop
+  executions; `decode_mhc_layer` records route → bare GDN/attention half → merge → route → bare FFN half → merge,
+  with the sublayer residual add disabled (`add_residual: false` in `GdnHalf`/`AttnHalf`/`FfnHalf::record`) because
+  the merge *is* the residual. `--part mhc --layers 4,5` feeds layer 4 from dumped `l_out-3` and layer 5 from dumped
+  `mhc_ffn_merged-4`; `--part chain` now accepts `0-5` and carries our own two streams, comparing both stream rows.
+  Kernel record is this entry: `kernel-kb/` lies outside this worktree's edit scope (as in L-009).
+- **Hypothesis:** the fork's fused CPU/Vulkan mHC ops can be ported directly to a single-token GPU path; the 2x2
+  Sinkhorn router and the merge are exact enough that dump-fed sublayers and a six-layer chain stay inside 5e-3 / 1e-2.
+- **Setup:** CHERRY `cargo build --release -p aux-sensenova-vulkan` clean, no warnings; binary sha256
+  `31bd5fe74b6c5213db864096a5a5a1e961b421a368edee9a56ab9c825c434be8` on CHERRY and AUX1; AUX1 card A
+  (`06:00.0`), refs `~/sensenova/refs/layers`, pinned GGUF, `timeout 600`, 24 positions, 12 compared tensors per
+  mHC run, 20 per chain run. Bring-up ran route-only, then through the attention merge + FFN route, then the full
+  wrapped layer before the final binary; the temporary stage switch was removed. Final: **10 fresh processes each**
+  for both checks, plus one `chain 0-3` and one each of `gdn`, `attn`, `ffn`; no GPU hang.
+- **Fork semantics pinned:** inputs to each router are the two *current* streams (not a normed hidden state); RMS is
+  over both streams concatenated (`ss/(2d) + 1e-6`). Eight F32 logits come from `blk.N.mhc_{attn,ffn}.weight`
+  `[8, 2d]`, row k = `[d weights for a][d weights for b]`, plus the F32 bias. Gates: `pre_s = sigmoid(lg_s)`,
+  `post_s = 2*sigmoid(lg_{2+s})`; the 2x2 logits get 20 Sinkhorn passes alternating rows (0,1) then columns (0,1),
+  each log-sum-exp with max subtraction, then `exp`. Packed row `[d+6] = [branch=d, post0, post1, m00, m01, m10,
+  m11]`, `branch = pre0*a + pre1*b`. Merge: `a' = m00*a + m01*b + post0*x`, `b' = m10*a + m11*b + post1*x`;
+  `l_out` is stream a, stream b is rows d..2d-1 of the merged buffer. Kind 1 (execs 4 and 28) sets both streams to
+  the incoming hidden state; kind 4 carries them; there is no kind 2 / `mhc_leave` in this model. The sublayer's own
+  residual add is absent inside mHC layers.
+- **Result:** **10/10 PASS** for `--part mhc --layers 4,5` (worst rel_l2 **3.592e-3**, 1.4x inside 5e-3) and
+  **10/10 PASS** for `--part chain --layers 0-5` (worst **2.828e-3**, 3.5x inside 1e-2); `bad=0` everywhere.
+  Worst over the ten fresh processes (tolerance 5e-3 / 1e-2):
+
+  | mHC tensor | worst rel_l2 | Chain tensor | worst rel_l2 |
+  |---|---:|---|---:|
+  | `mhc_attn_packed` | 1.560e-7 | `attn_residual-0` / `-1` | 1.942e-6 / 4.652e-5 |
+  | `mhc_attn_norm` | 2.073e-3 | `attn_residual-2` / `-3` | 4.001e-4 / 5.098e-4 |
+  | `mhc_attn_out` | 2.510e-3 | `l_out-0` / `-1` | 2.881e-5 / 3.473e-4 |
+  | `mhc_attn_merged` | 4.076e-4 | `l_out-2` / `-3` | 4.843e-4 / 6.433e-4 |
+  | `mhc_ffn_packed` | 4.985e-4 | `l_out-4` / `-5` | 6.821e-4 / 6.623e-4 |
+  | `mhc_ffn_norm` | 2.619e-3 | `mhc_attn_packed-4` / `-5` | 6.390e-4 / 7.429e-4 |
+  | `ffn_gate` / `ffn_up` | 2.829e-3 / 2.655e-3 | `mhc_attn_out-4` / `-5` | 2.828e-3 / 1.291e-3 |
+  | `ffn_swiglu` / `mhc_ffn_out` | 3.592e-3 / 3.635e-3 | `mhc_ffn_merged-4` / `-5` | 7.177e-4 / 7.039e-4 |
+  | `mhc_ffn_merged` / `l_out` | 7.055e-4 / 5.247e-4 | `mhc_attn_merged-4` / `-5` | 6.757e-4 / 6.550e-4 |
+
+  Staged bring-up (single run each): route-only `mhc_attn_packed` 1.560e-7; through attention merge
+  `mhc_attn_merged` 4.661e-7, `mhc_attn_out` 2.750e-6, `mhc_ffn_packed` 5.275e-7; full layer as above.
+  Regressions on the final binary: `chain 0-3` PASS, `gdn 0,1,2` PASS (24 tensors), `attn 3` PASS (17 tensors),
+  `ffn 0,1,2,3` PASS (7 tensors) — all unchanged.
+- **Bugs found and fixed, in pipeline order:** (1) GLSL reserves `out`, so a push-field named `out` failed
+  `glslc` — renamed `dst` in both shaders; (2) the full check first read `mhc_merged` after the FFN merge as if it
+  were the attention merge (rel_l2 0.39, 48 violations) — added a device snapshot before the second merge;
+  (3) `chain 0-5` in one command buffer per token failed at layers 4/5 with 2-5e-2: route and `mhc_attn_norm`
+  matched but the GDN sublayer output was off by ~0.1. Isolation: dump-fed layer 4 and skipping plain GDN layers
+  both made it pass; making GDN state/conv references `coherent` did *not* help and was reverted. A submission
+  boundary at each mHC layer edge fixes it; plain chains keep one CB per token. The precise stale-scratch
+  mechanism inside a long gfx803 command buffer remains unproven; (4) a mis-ranged draft edit corrupted both
+  shader sources before the first build — both were rewritten from the fork and compiled cleanly.
+- **Verdict:** ADOPTED as a correctness oracle for mHC route/merge and a six-layer single-token chain. No
+  prefill, batching, logits, performance/tuning or loop-layer 6..51 coverage is implied.
+- **Reopen if:** a regenerated model changes stream count, router weights/shape, Sinkhorn iterations, reset kinds
+  or dump names; a fused single-CB path is later proven safe on gfx803 and should replace the mHC-edge submits;
+  or chained decode needs timing/tuning rather than correctness.
+- **Commit:** n/a (supervisor commits)
+
+### W6.1 supervisor review follow-up (2026-11-26) — one-CB chain investigation
+
+- The mHC-edge submission boundaries were removed and the 2-5e-2 `chain 0-5` failure reproduced on the one-CB
+  path. `RADV_DEBUG=syncshaders` did **not** fix it (same failures), so this is not a shader barrier detectable
+  by the driver's sync mode.
+- Audited `Rec`: `sync` emits `srcStage = COMPUTE_SHADER|TRANSFER`, `dstStage = COMPUTE_SHADER|TRANSFER|
+  DRAW_INDIRECT`, `srcAccess = SHADER_WRITE|TRANSFER_WRITE`, `dstAccess = SHADER_READ|SHADER_WRITE|
+  TRANSFER_READ|TRANSFER_WRITE|INDIRECT_COMMAND_READ`. Every `dispatch`, `copy` and `fill` is preceded by `sync`
+  and followed by `barrier()`, so no non-dispatch command lacks a two-way transfer/compute barrier. An extra
+  explicit `ALL_COMMANDS|HOST` barrier at the layer-4 edge and a dummy transfer there both failed to fix the
+  error.
+- Snapshot audit with identical inputs: the exec-4 GDN state and conv slots match the dump-fed reference
+  exactly; push constants for the divergent dispatch are byte-identical (only the base address differs). The
+  first divergent intermediate is the per-head `q_norm` written by `gdn_norm` from a `conv_silu` source that
+  reads identically through a transfer snapshot. Scratch aliasing between plain GDN and mHC GDN is ruled out
+  (disjoint pool slots; a second `GdnHalf` with a separate scratch arena was tried and did not help).
+- Experiments that did **not** reach 10/10 on one CB: coherent `GF32` on GDN state/conv/scratch readers and
+  writers, a workgroup-tree reduction replacing `wg_sum`, minimal-length push constants, two command buffers
+  in a single submit. Submitting every dispatch separately (host fence waits) **does** pass, as do the
+  mHC-edge submission boundaries.
+- **Conclusion / gotcha:** on this gfx803 + RADV build, correctness requires a device-idle submission boundary
+  between plain GDN layers and mHC-wrapped GDN sublayers; barriers visible to the driver are insufficient.
+  The offending operation is the `gdn_norm` dispatch that consumes `conv_silu` written by the preceding
+  `gdn_conv` dispatch inside the same long command buffer. The exact driver-level mechanism remains unproven,
+  so W6.2's "one command buffer per token" requirement is **blocked** here; the boundaries remain in place.
+  Final binary sha256 `edd404cf43d537f46ec85e85c26be26999fa86c883d6dedb7d69fcf3853fd4b9`: mhc `4,5` 10/10,
+  chain `0-5` 10/10, chain `0-3` / gdn / attn / ffn 1/1 each. All diagnostic switches were removed.
+
+### L-010 correction (2026-11-26) — actual root cause: inter-workgroup norm race
+
+- **SUPERSEDES the stale-scratch conclusion above.** The one-CB failures were caused by an inter-workgroup
+  write race in the norm shaders, not by barriers, caches or the driver. `gdn_norm.comp`, `ffn_norm.comp` and
+  `attn_qknorm.comp` computed `base`/`pos` from `gl_GlobalInvocationID` but reduced with `wg_sum`, which is
+  **workgroup-local**. A row of N elements spanned N/64 workgroups: WG0 computed the full sum, later WGs
+  computed partial sums and overwrote overlapping output elements with wrong denominators. With N=128 the
+  q/k and gated norms had 2–4 racing writers per row; with N=4096 the input/post norms had 64. Timing,
+  `RADV_DEBUG=syncshaders` and submission boundaries merely changed which writer landed last — exactly the
+  observed intermittency and the misleading "stale scratch" signature.
+- **Fix:** one workgroup per row in all three shaders: `base = gl_WorkGroupID.x * N`,
+  `lane = gl_LocalInvocationID.x`; two passes re-read x (no runtime-indexed private `v[]`, kernel-kb gfx803
+  scratch trap). Dispatch counts changed accordingly: GDN input norm 64→1, GDN q/k L2 32→16, GDN gated norm
+  64→32, attention input norm 64→1, attention Q/K norms 64→16 and 16→4, FFN norm 64→1. `attn_norm.comp`,
+  `attn_decode.comp` and `mhc_route.comp` were audited: they already use one workgroup per row/token/head.
+- The mHC-edge submission boundaries were removed; the whole chain is again recorded in **one command buffer
+  per token**. Result on AUX1 card A, binary sha256
+  `0ca3fa1d56de39c4c7563e2360d7f40ac5fb156ef20777b7a3b165ac8ad4fd9a`: one-CB `chain 0-5` **10/10 PASS**,
+  `mhc 4,5` **10/10 PASS**; chain `0-3` / gdn / attn / ffn **3/3 PASS** each. Worst rel_l2 in the one-CB
+  chain ≈1.8e-3 (`mhc_attn_out-4`), far inside the 1e-2 tolerance.
+- **Gotcha:** never derive a reduced row's base from `gl_GlobalInvocationID` when the reduction is
+  workgroup-local; dispatch `(rows,1,1)` and index the row with `gl_WorkGroupID.x`.
+
+---
+
+## L-007 correction (2026-11-26) — the "GTT stale hand-off" was a norm-shader race
+
+- L-007's race follow-up attributed 2 PASS / 2 FAIL GDN runs to `Place::Host` (GTT) GPU→GPU hand-off and moved
+  GDN scratch to `Place::Device`. That diagnosis is **SUPERSEDED**: the L-010 correction found an
+  inter-workgroup write race in `gdn_norm.comp` (and the same pattern in `ffn_norm.comp` /
+  `attn_qknorm.comp`). Multiple workgroups reduced partial sums of the same row with workgroup-local `wg_sum`
+  and raced to overwrite the output, which looks exactly like an intermittent stale hand-off.
+- Re-test on 2026-11-26 with the fixed one-workgroup-per-row shaders: GDN scratch temporarily switched back to
+  `Place::Host` (GTT), `layer-check --part gdn --layers 0,1,2` **10/10 PASS**, no non-finite values. GTT was
+  therefore **not** the cause of the original failures; the scratch was restored to `Place::Device` (final
+  binary sha256 `0ca3fa1d56de39c4c7563e2360d7f40ac5fb156ef20777b7a3b165ac8ad4fd9a`, one-CB chain `0-5`
+  rechecked PASS) because it remains the safer/faster default, not because GTT is known to be stale on gfx803.
+- **Gotcha:** before blaming memory placement for intermittent numeric failures, check whether a reduced row
+  spans more than one workgroup.

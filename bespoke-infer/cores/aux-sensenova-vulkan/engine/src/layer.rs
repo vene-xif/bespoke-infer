@@ -1,15 +1,19 @@
-//! End-to-end single-token decode for plain layers 0..3: GDN/attention half + dense FFN half, recorded into one
-//! command buffer per token. `layer-check --part ffn` compares every FFN intermediate against the fork's dumps
-//! using the dumped `attn_residual`; `--part chain` feeds each layer from our previous layer's output, carrying
-//! recurrent state and q8_0 KV across positions 0..23, and compares the four `attn_residual` / `l_out` rows.
+//! End-to-end single-token decode of plain layers 0..3 and mHC loop layers 4..5: GDN/attention half + dense FFN
+//! half (plain) or route → bare sublayer → merge, twice (loop), recorded into one command buffer per token.
+//! `layer-check --part ffn` compares FFN intermediates against the fork's dumps using the dumped `attn_residual`;
+//! `--part mhc` does the same for the router and the two wrapped sublayers of loop layers;
+//! `--part chain` feeds each layer from our previous layer's output, carrying recurrent state, q8_0 KV and the
+//! two mHC streams across positions 0..23, and compares the layer outputs.
 
 use crate::attn::AttnHalf;
 use crate::ffn::FfnHalf;
 use crate::gdn::GdnHalf;
 use crate::gpu::{self, Arena, Gpu, Instance, Place, Rec, Slice};
+use crate::mhc::{Mhc, MERGED};
 use crate::matvec::MatVec;
 use crate::pools::Pools;
 use crate::weights::Weights;
+
 use anyhow::{bail, ensure, Result};
 use bespoke_sdk_weights::gguf::GgmlType;
 use bespoke_sdk_weights::gguf_dequant;
@@ -17,21 +21,39 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 const DIM: usize = 4096;
+const PACKED: usize = DIM + 6;
 const TOL_FFN: f64 = 5e-3;
+const TOL_MHC: f64 = 5e-3;
 const TOL_CHAIN: f64 = 1e-2;
 
-/// All device-local, host-visible and coherent: a GTT scratch hand-off is stale on gfx803 (LOG L-007).
+/// All device-local, host-visible and coherent (VRAM bandwidth). The old "GTT hand-off is stale" note was a misdiagnosed norm-shader race (LOG L-010).
 pub(crate) struct Decoder<'a> {
+    g: &'a Gpu,
     w: &'a Weights,
     pools: &'a Pools,
     gdn: GdnHalf<'a>,
+
     attn: AttnHalf<'a>,
     ffn: FfnHalf<'a>,
+    mhc: Mhc<'a>,
     _arena: Arena,
     input: Slice,
     embd: Slice,
     chain_out: Vec<Slice>,
     chain_res: Vec<Slice>,
+    chain_mhc: Vec<Slice>,
+    chain_attn_packed: Vec<Slice>,
+    chain_attn_merged: Vec<Slice>,
+    chain_gdn_norm: Vec<Slice>,
+    chain_gdn_out: Vec<Slice>,
+    /// Two-stream loop state: [a][4096] and [b][4096], carried between executions in device memory.
+    stream_a: Slice,
+    stream_b: Slice,
+    mhc_merged: Slice,
+    attn_packed: Slice,
+    attn_merged_snapshot: Slice,
+    ffn_packed: Slice,
+
 }
 
 impl<'a> Decoder<'a> {
@@ -41,23 +63,58 @@ impl<'a> Decoder<'a> {
         let embd = arena.alloc(g, DIM * 4)?;
         let mut chain_out = vec![];
         let mut chain_res = vec![];
+        let mut chain_mhc = vec![];
+        let mut chain_attn_packed = vec![];
+        let mut chain_attn_merged = vec![];
+        let mut chain_gdn_norm = vec![];
+        let mut chain_gdn_out = vec![];
         for _ in layers {
+            chain_gdn_norm.push(arena.alloc(g, DIM * 4)?);
+
+            chain_gdn_out.push(arena.alloc(g, DIM * 4)?);
             chain_out.push(arena.alloc(g, DIM * 4)?);
             chain_res.push(arena.alloc(g, DIM * 4)?);
+            chain_mhc.push(arena.alloc(g, MERGED * 4)?);
+            chain_attn_packed.push(arena.alloc(g, PACKED * 4)?);
+            chain_attn_merged.push(arena.alloc(g, MERGED * 4)?);
         }
+        let stream_a = arena.alloc(g, DIM * 4)?;
+
+        let stream_b = arena.alloc(g, DIM * 4)?;
+
+        let mhc_merged = arena.alloc(g, MERGED * 4)?;
+        let attn_packed = arena.alloc(g, PACKED * 4)?;
+        let ffn_packed = arena.alloc(g, PACKED * 4)?;
+        let attn_merged_snapshot = arena.alloc(g, MERGED * 4)?;
         Ok(Decoder {
+            g,
             w,
             pools,
             gdn: GdnHalf::new(g, w, pools, mv)?,
+
             attn: AttnHalf::new(g, w, pools, mv)?,
             ffn: FfnHalf::new(g, mv)?,
+            mhc: Mhc::new(g)?,
             _arena: arena,
             input,
             embd,
             chain_out,
             chain_res,
+            chain_mhc,
+            chain_attn_packed,
+            chain_gdn_norm,
+            chain_gdn_out,
+            chain_attn_merged,
+            stream_a,
+            stream_b,
+            mhc_merged,
+            attn_packed,
+            ffn_packed,
+            attn_merged_snapshot,
+
         })
     }
+
 
     /// Append state/KV zeroing for this execution's layers (separate submission, before the token loop).
     pub(crate) fn reset(&self, rec: &mut Rec, layers: &[usize]) -> Result<()> {
@@ -75,16 +132,49 @@ impl<'a> Decoder<'a> {
         Ok(())
     }
 
-    /// One layer, in order: attention/GDN half then FFN half, all into the caller's command buffer.
+    /// One plain layer, in order: attention/GDN half then FFN half, all into the caller's command buffer.
     pub(crate) fn decode_layer(&self, rec: &mut Rec, layer: usize, pos: usize, x: u64) -> Result<u64> {
         let residual = if self.pools.gdn_slot(layer).is_ok() {
-            self.gdn.record(rec, layer, pos, x)?
+            self.gdn.record(rec, layer, pos, x, true)?
         } else {
-            self.attn.record(rec, layer, pos, x)?
+            self.attn.record(rec, layer, pos, x, true)?
         };
-        self.ffn.record(rec, self.w, layer, residual)
+        self.ffn.record(rec, self.w, layer, residual, true)
     }
 
+    pub(crate) fn stream(&self, index: usize) -> Slice {
+        if index == 0 { self.stream_a } else { self.stream_b }
+    }
+
+    /// One mHC loop layer: route → bare sublayer → merge → route → bare sublayer → merge. `reset_input` is
+    /// `Some(x)` for kind 1 (both streams start at the incoming hidden state), `None` for kind 4 (carry).
+    pub(crate) fn decode_mhc_layer(&self, rec: &mut Rec, layer: usize, pos: usize, reset_input: Option<u64>) -> Result<u64> {
+        let g = self.g;
+        let (a, b) = match reset_input {
+            Some(x) => (x, x),
+            None => (self.stream_a.addr, self.stream_b.addr),
+        };
+
+        self.mhc.route(rec, self.w, layer, "attn", a, b, &self.attn_packed)?;
+        let branch = self.attn_packed.at(0);
+        let sub = if self.pools.gdn_slot(layer).is_ok() {
+            self.gdn.record(rec, layer, pos, branch, false)?
+        } else {
+            self.attn.record(rec, layer, pos, branch, false)?
+        };
+        self.mhc.merge(rec, a, b, sub, &self.attn_packed, &self.mhc_merged)?;
+        rec.copy(g, &self.mhc_merged.sub(0, DIM * 4), &self.stream_a, DIM * 4);
+        rec.copy(g, &self.mhc_merged.sub(DIM * 4, DIM * 4), &self.stream_b, DIM * 4);
+        rec.copy(g, &self.mhc_merged, &self.attn_merged_snapshot, MERGED * 4);
+
+        self.mhc.route(rec, self.w, layer, "ffn", self.stream_a.addr, self.stream_b.addr, &self.ffn_packed)?;
+        let branch = self.ffn_packed.at(0);
+        let sub = self.ffn.record(rec, self.w, layer, branch, false)?;
+        self.mhc.merge(rec, self.stream_a.addr, self.stream_b.addr, sub, &self.ffn_packed, &self.mhc_merged)?;
+        rec.copy(g, &self.mhc_merged.sub(0, DIM * 4), &self.stream_a, DIM * 4);
+        rec.copy(g, &self.mhc_merged.sub(DIM * 4, DIM * 4), &self.stream_b, DIM * 4);
+        Ok(self.stream_a.addr)
+    }
     /// Address of this layer's `attn_residual` row, for copying into a per-layer snapshot before the next layer.
     fn residual_slice(&self, layer: usize, pos: usize) -> Slice {
         if self.pools.gdn_slot(layer).is_ok() {
@@ -93,6 +183,16 @@ impl<'a> Decoder<'a> {
             self.attn.residual_slice(pos)
         }
     }
+}
+
+/// Pinned layer kinds from `sensenova_loop.mhc.layer_kinds` (graph-names.md): 0 outside 4..51, 1 at the two
+/// loop entries (4 and 28), 4 elsewhere in the loop. There is no kind 2 in this model.
+fn is_mhc(layer: usize) -> bool {
+    (4..=51).contains(&layer)
+}
+
+fn mhc_kind(layer: usize) -> u8 {
+    if layer == 4 || layer == 28 { 1 } else { 4 }
 }
 
 
@@ -236,7 +336,7 @@ fn check_ffn(g: &Gpu, w: &Weights, decoder: &Decoder, refs: &mut Refs, layers: &
             decoder.input.write(0, &x);
 
             rec.begin(g, false)?;
-            decoder.ffn.record(&mut rec, w, layer, decoder.input.addr)?;
+            decoder.ffn.record(&mut rec, w, layer, decoder.input.addr, true)?;
             run_cb(g, &mut rec)?;
 
             let b = decoder.ffn.buf();
@@ -252,13 +352,95 @@ fn check_ffn(g: &Gpu, w: &Weights, decoder: &Decoder, refs: &mut Refs, layers: &
     report.finish("ffn", layers, refs.tokens.len())
 }
 
+/// Dump-fed mHC sublayer check. Layer 4 starts from `l_out-3` in both streams (kind 1); layer 5 starts from the
+/// two streams of the fork's `mhc_ffn_merged-4` (kind 4). Positions run in order so GDN state carries forward.
+fn check_mhc(g: &Gpu, decoder: &Decoder, refs: &mut Refs, layers: &[usize]) -> Result<()> {
+    let mut report = Report::new(TOL_MHC);
+    for &layer in layers {
+        for n in [
+            "mhc_attn_packed", "mhc_attn_norm", "mhc_attn_out", "mhc_attn_merged",
+            "mhc_ffn_packed", "mhc_ffn_norm", "mhc_ffn_out", "mhc_ffn_merged", "l_out",
+            "ffn_gate", "ffn_up", "ffn_swiglu",
+        ] {
+            refs.need(&format!("{n}-{layer}"))?;
+        }
+    }
+    refs.need("l_out-3")?;
+    refs.need("mhc_ffn_merged-4")?;
+
+    let mut rec = Rec::new(g, false)?;
+    rec.begin(g, false)?;
+    decoder.reset(&mut rec, layers)?;
+    run_cb(g, &mut rec)?;
+
+    for &layer in layers {
+        for pos in 0..refs.tokens.len() {
+            // Kind 1 resets both streams to the incoming hidden state; kind 4 starts from the previous
+            // execution's two streams, here taken from the fork's dump rather than our own output.
+            let (a, b) = if layer == 4 {
+                let s = refs.row("l_out-3", pos);
+                (s, s)
+            } else {
+                let m = refs.row("mhc_ffn_merged-4", pos);
+                (&m[..DIM], &m[DIM..])
+            };
+            decoder.stream(0).write(0, a);
+            decoder.stream(1).write(0, b);
+
+            rec.begin(g, false)?;
+            decoder.decode_mhc_layer(&mut rec, layer, pos, None)?;
+            run_cb(g, &mut rec)?;
+
+
+            report.cmp(
+                &decoder.attn_packed.read::<f32>(0, PACKED),
+                refs.row(&format!("mhc_attn_packed-{layer}"), pos), layer, pos, "mhc_attn_packed",
+            )?;
+            report.cmp(
+                &decoder.gdn.buf().norm.read::<f32>(0, DIM),
+                refs.row(&format!("mhc_attn_norm-{layer}"), pos), layer, pos, "mhc_attn_norm",
+            )?;
+            report.cmp(
+                &decoder.gdn.buf().lin_out.read::<f32>(0, DIM),
+                refs.row(&format!("mhc_attn_out-{layer}"), pos), layer, pos, "mhc_attn_out",
+            )?;
+            report.cmp(
+                &decoder.attn_merged_snapshot.read::<f32>(0, MERGED),
+                refs.row(&format!("mhc_attn_merged-{layer}"), pos), layer, pos, "mhc_attn_merged",
+            )?;
+            report.cmp(
+                &decoder.ffn_packed.read::<f32>(0, PACKED),
+                refs.row(&format!("mhc_ffn_packed-{layer}"), pos), layer, pos, "mhc_ffn_packed",
+            )?;
+            let f = decoder.ffn.buf();
+            report.cmp(&f.norm.read::<f32>(0, DIM), refs.row(&format!("mhc_ffn_norm-{layer}"), pos), layer, pos, "mhc_ffn_norm")?;
+            report.cmp(&f.gate.read::<f32>(0, 12288), refs.row(&format!("ffn_gate-{layer}"), pos), layer, pos, "ffn_gate")?;
+            report.cmp(&f.up.read::<f32>(0, 12288), refs.row(&format!("ffn_up-{layer}"), pos), layer, pos, "ffn_up")?;
+            report.cmp(&f.swiglu.read::<f32>(0, 12288), refs.row(&format!("ffn_swiglu-{layer}"), pos), layer, pos, "ffn_swiglu")?;
+            report.cmp(&f.ffn_out.read::<f32>(0, DIM), refs.row(&format!("mhc_ffn_out-{layer}"), pos), layer, pos, "mhc_ffn_out")?;
+            let merged = decoder.mhc_merged.read::<f32>(0, MERGED);
+            report.cmp(&merged, refs.row(&format!("mhc_ffn_merged-{layer}"), pos), layer, pos, "mhc_ffn_merged")?;
+            report.cmp(&merged[..DIM], refs.row(&format!("l_out-{layer}"), pos), layer, pos, "l_out")?;
+        }
+    }
+    report.finish("mhc", layers, refs.tokens.len())
+}
 fn check_chain(g: &Gpu, w: &Weights, decoder: &Decoder, refs: &mut Refs, layers: &[usize]) -> Result<()> {
     ensure!(layers.first() == Some(&0) && layers.windows(2).all(|p| p[1] == p[0] + 1), "chain needs contiguous layers starting at 0");
     let mut report = Report::new(TOL_CHAIN);
     for &layer in layers {
-        refs.need(&format!("attn_residual-{layer}"))?;
         refs.need(&format!("l_out-{layer}"))?;
+        if is_mhc(layer) {
+            refs.need(&format!("mhc_ffn_merged-{layer}"))?;
+            refs.need(&format!("mhc_attn_packed-{layer}"))?;
+            refs.need(&format!("mhc_attn_merged-{layer}"))?;
+            refs.need(&format!("mhc_attn_norm-{layer}"))?;
+            refs.need(&format!("mhc_attn_out-{layer}"))?;
+        } else {
+            refs.need(&format!("attn_residual-{layer}"))?;
+        }
     }
+    // One command buffer for the whole token, plain and mHC layers alike.
     let mut rec = Rec::new(g, false)?;
     rec.begin(g, false)?;
     decoder.reset(&mut rec, layers)?;
@@ -273,25 +455,62 @@ fn check_chain(g: &Gpu, w: &Weights, decoder: &Decoder, refs: &mut Refs, layers:
         rec.begin(g, false)?;
         let mut cur = decoder.embd.addr;
         for (i, &layer) in layers.iter().enumerate() {
-            let res = decoder.residual_slice(layer, pos);
-            cur = decoder.decode_layer(&mut rec, layer, pos, cur)?;
-            rec.copy(g, &res, &decoder.chain_res[i], DIM * 4);
-            rec.copy(g, &decoder.ffn.buf().l_out, &decoder.chain_out[i], DIM * 4);
+
+            if is_mhc(layer) {
+                // Kind 1 resets both streams to our incoming layer output; kind 4 carries our own streams.
+                let reset = if mhc_kind(layer) == 1 { Some(cur) } else { None };
+                cur = decoder.decode_mhc_layer(&mut rec, layer, pos, reset)?;
+                rec.copy(g, &decoder.mhc_merged, &decoder.chain_mhc[i], MERGED * 4);
+                rec.copy(g, &decoder.attn_packed, &decoder.chain_attn_packed[i], PACKED * 4);
+                rec.copy(g, &decoder.attn_merged_snapshot, &decoder.chain_attn_merged[i], MERGED * 4);
+                rec.copy(g, &decoder.stream(0), &decoder.chain_out[i], DIM * 4);
+                if decoder.pools.gdn_slot(layer).is_ok() {
+                    rec.copy(g, &decoder.gdn.buf().norm, &decoder.chain_gdn_norm[i], DIM * 4);
+                    rec.copy(g, &decoder.gdn.buf().lin_out, &decoder.chain_gdn_out[i], DIM * 4);
+                }
+            } else {
+                let res = decoder.residual_slice(layer, pos);
+                cur = decoder.decode_layer(&mut rec, layer, pos, cur)?;
+                rec.copy(g, &res, &decoder.chain_res[i], DIM * 4);
+                rec.copy(g, &decoder.ffn.buf().l_out, &decoder.chain_out[i], DIM * 4);
+            }
         }
         run_cb(g, &mut rec)?;
 
         for (i, &layer) in layers.iter().enumerate() {
-            report.cmp(&decoder.chain_res[i].read::<f32>(0, DIM), refs.row(&format!("attn_residual-{layer}"), pos), layer, pos, &format!("attn_residual-{layer}"))?;
-            report.cmp(&decoder.chain_out[i].read::<f32>(0, DIM), refs.row(&format!("l_out-{layer}"), pos), layer, pos, &format!("l_out-{layer}"))?;
+            if is_mhc(layer) {
+                let name = format!("mhc_ffn_merged-{layer}");
+                report.cmp(&decoder.chain_mhc[i].read::<f32>(0, MERGED), refs.row(&name, pos), layer, pos, &name)?;
+                let name = format!("mhc_attn_packed-{layer}");
+                report.cmp(&decoder.chain_attn_packed[i].read::<f32>(0, PACKED), refs.row(&name, pos), layer, pos, &name)?;
+                let name = format!("mhc_attn_merged-{layer}");
+                report.cmp(&decoder.chain_attn_merged[i].read::<f32>(0, MERGED), refs.row(&name, pos), layer, pos, &name)?;
+                if decoder.pools.gdn_slot(layer).is_ok() {
+                    let name = format!("mhc_attn_norm-{layer}");
+                    report.cmp(&decoder.chain_gdn_norm[i].read::<f32>(0, DIM), refs.row(&name, pos), layer, pos, &name)?;
+                    let name = format!("mhc_attn_out-{layer}");
+                    report.cmp(&decoder.chain_gdn_out[i].read::<f32>(0, DIM), refs.row(&name, pos), layer, pos, &name)?;
+                }
+            } else {
+                let name = format!("attn_residual-{layer}");
+                report.cmp(&decoder.chain_res[i].read::<f32>(0, DIM), refs.row(&name, pos), layer, pos, &name)?;
+            }
+            let name = format!("l_out-{layer}");
+            report.cmp(&decoder.chain_out[i].read::<f32>(0, DIM), refs.row(&name, pos), layer, pos, &name)?;
         }
     }
     report.finish("chain", layers, refs.tokens.len())
 }
 
-/// CLI entry: `--part ffn` (dump-fed FFN intermediates) or `--part chain` (layers 0..3 end to end).
+/// CLI entry: `--part ffn` (dump-fed FFN), `--part mhc` (loop layers 4/5) or `--part chain` (0..5 end to end).
 pub fn run(device: &str, model: &Path, refs_dir: &Path, layers: &[usize], part: &str) -> Result<()> {
-    ensure!(part == "ffn" || part == "chain", "layer-check: unknown part {part}");
-    ensure!(layers.iter().all(|&l| l < 4), "this bring-up covers layers 0..3");
+    ensure!(part == "ffn" || part == "mhc" || part == "chain", "layer-check: unknown part {part}");
+    match part {
+        "ffn" => ensure!(layers.iter().all(|&l| l < 4), "ffn bring-up covers layers 0..3"),
+        "mhc" => ensure!(layers.iter().all(|&l| l == 4 || l == 5), "mhc bring-up covers layers 4 and 5"),
+        _ => ensure!(layers.last() <= Some(&5), "chain bring-up covers layers 0..5"),
+    }
+
     let t0 = std::time::Instant::now();
     let inst = Instance::new()?;
     let g = Gpu::open(&inst, device, 0)?;
@@ -303,6 +522,7 @@ pub fn run(device: &str, model: &Path, refs_dir: &Path, layers: &[usize], part: 
     let mut refs = Refs::load(refs_dir)?;
     match part {
         "ffn" => check_ffn(&g, &w, &decoder, &mut refs, layers)?,
+        "mhc" => check_mhc(&g, &decoder, &mut refs, layers)?,
         _ => check_chain(&g, &w, &decoder, &mut refs, layers)?,
     }
     eprintln!("wall time: {:.1}s", t0.elapsed().as_secs_f64());
