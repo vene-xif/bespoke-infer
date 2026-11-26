@@ -7,9 +7,11 @@
 use anyhow::Result;
 use bespoke_cherry_inkling2::engine::{Batch, Engine, NMAX, NOUT};
 use bespoke_cherry_inkling2::kv::Kv;
+use bespoke_cherry_inkling2::vision::IMG_TOK;
 use bespoke_serve::server::{top_logprobs, Job, JobStats};
 use std::collections::VecDeque;
 use std::sync::mpsc::Receiver;
+use std::sync::Arc;
 use std::time::Instant;
 
 struct Active {
@@ -28,6 +30,10 @@ struct Active {
     spec: bool,
     draft_n: usize,
     draft_acc: usize,
+    /// L-010: image embedding spans within `job.prompt` (start, length, index into `embs`); positions are absolute
+    spans: Vec<(u32, u32, usize)>,
+    /// L-010: the tower outputs ([n_img][D] rows) the spans point into
+    embs: Vec<Arc<Vec<f32>>>,
 }
 
 /// chunks of one prompt per run_many call when nobody is decoding
@@ -41,6 +47,106 @@ pub struct Opts {
     pub max_seqs: usize,
     /// speculative draft width (0 or no drafter disables speculation; L-006)
     pub spec_w: usize,
+    /// L-010: mmproj file (identity for the embedding cache key); None = text-only server
+    pub mmproj: Option<std::path::PathBuf>,
+}
+
+/// L-010: the chat template emits one `<|unused_200054|>` per `content_image` part; the worker expands it into
+/// the image's embedding rows (token IMG_TOK, embeddings through Batch.img_rows).
+const IMG_PAD: u32 = 200054;
+
+/// Prepared image state of one job (spans reference `job.prompt` positions; embeddings are shared with the batches).
+pub(crate) struct Img {
+    spans: Vec<(u32, u32, u64)>, // (prompt index, row count, embedding identity key) for kv::Seq
+    embs: Vec<Arc<Vec<f32>>>,
+}
+
+/// sha256 of the mmproj file (cached): part of the embedding cache key.
+fn mmproj_hash(path: &std::path::Path) -> Result<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    let bytes = std::fs::read(path)?;
+    Ok(Sha256::digest(bytes).into())
+}
+
+/// Encode one image (or load the cached embedding), keyed by the exact bytes + token cap + mmproj identity.
+fn image_embedding(e: &mut Engine, mm: &std::path::Path, bytes: &[u8]) -> Result<(u64, Arc<Vec<f32>>)> {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(bytes);
+    h.update((e.vision_max_tokens() as u32).to_le_bytes());
+    h.update(mmproj_hash(mm)?);
+    let key = u64::from_le_bytes(h.finalize()[..8].try_into().unwrap());
+    let dir = std::path::PathBuf::from(std::env::var("CHERRY_VISION_CACHE").unwrap_or_else(|_| {
+        format!("{}/.cache/cherry-inkling2/vision", std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()))
+    }));
+    let f = dir.join(format!("{key:016x}_{}.f32", bytes.len()));
+    if let Ok(raw) = std::fs::read(&f) {
+        if raw.len() % 4 == 0 {
+            let v: Vec<f32> = raw.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+            return Ok((key, Arc::new(v)));
+        }
+    }
+    let (rgb, w, h) = bespoke_cherry_inkling2::vision::decode_image(bytes)?;
+    let emb = e.vision_encode(&rgb, w, h)?;
+    let raw: Vec<u8> = emb.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let _ = std::fs::create_dir_all(&dir);
+    let tmp = dir.join(format!("{}.tmp{}", f.file_name().unwrap().to_string_lossy(), std::process::id()));
+    if std::fs::write(&tmp, &raw).is_ok() {
+        let _ = std::fs::rename(&tmp, &f);
+    }
+    Ok((key, Arc::new(emb)))
+}
+
+/// Expand every image placeholder in the prompt and attach the embeddings: the k-th image (render order) belongs
+/// to the k-th placeholder. The placeholder token is replaced by IMG_TOK rows; turn markers past an expansion
+/// shift by the row-count growth (they were computed on the unexpanded prompt).
+fn prepare_images(e: &mut Engine, job: &mut Job, mm: Option<&std::path::Path>) -> Result<Img> {
+    if job.images.is_empty() {
+        return Ok(Img { spans: vec![], embs: vec![] });
+    }
+    let mm = mm.ok_or_else(|| anyhow::anyhow!("image parts but this server was started text-only (--no-mmproj)"))?;
+    let n_ph = job.prompt.iter().filter(|t| **t == IMG_PAD).count();
+    anyhow::ensure!(n_ph == job.images.len(), "the chat template emitted {n_ph} image placeholders for {} images", job.images.len());
+    let mut img = Img { spans: vec![], embs: vec![] };
+    let mut scan = 0usize;
+    for (k, bytes) in job.images.iter().enumerate() {
+        let p = scan + job.prompt[scan..].iter().position(|&t| t == IMG_PAD).expect("placeholder scan");
+        let (key, emb) = image_embedding(e, mm, bytes)?;
+        let n = emb.len() / bespoke_cherry_inkling2::engine::D;
+        anyhow::ensure!(n > 0, "image {k} produced no embedding rows");
+        for m in [&mut job.turn_start, &mut job.prev_turn_start] {
+            if let Some(mm) = m {
+                if *mm > p {
+                    *mm += n - 1;
+                }
+            }
+        }
+        job.prompt.splice(p..p + 1, std::iter::repeat(IMG_TOK).take(n));
+        img.spans.push((p as u32, n as u32, key));
+        img.embs.push(emb);
+        scan = p + n;
+    }
+    Ok(img)
+}
+
+/// L-010: token LCP clamped at mismatched image spans: an image span crossing into the common prefix may be
+/// reused only if the other sequence holds the identical span (same rows, same embedding key).
+fn lcp_imgs(a: &[u32], asp: &[(u32, u32, u64)], b: &[u32], bsp: &[(u32, u32, u64)]) -> usize {
+    let mut l = lcp(a, b);
+    loop {
+        let mut nl = l;
+        for (spans, other) in [(asp, bsp), (bsp, asp)] {
+            for s in spans {
+                if (s.0 as usize) < nl && !other.contains(s) {
+                    nl = nl.min(s.0 as usize);
+                }
+            }
+        }
+        if nl == l {
+            return l;
+        }
+        l = nl;
+    }
 }
 
 fn lcp(a: &[u32], b: &[u32]) -> usize {
@@ -67,6 +173,7 @@ pub fn warmup(e: &mut Engine, kv: &mut Kv, spec_w: usize) -> Result<()> {
     let mk = |res: usize, p0: usize, n: usize, outs: usize| Batch {
         rows: (0..n).map(|i| (res, (p0 + i) as u32, 1000 + i as u32)).collect(),
         outs: (n - outs..n).collect(),
+        img_rows: vec![],
     };
     // prefill buckets, then decode buckets (a single GPU: one microbatch per call is all warmup needs)
     let trace = std::env::var("AUX_TRACE").is_ok();
@@ -100,7 +207,7 @@ pub fn warmup(e: &mut Engine, kv: &mut Kv, spec_w: usize) -> Result<()> {
                 let mut rows = vec![(res, 0u32, 1000u32)];
                 rows.extend((0..wi).map(|j| (res, (1 + j) as u32, drafts[j])));
                 let outs: Vec<usize> = (0..wi + 1).collect();
-                e.run_cands_spec(&Batch { rows, outs }, 2)?;
+                e.run_cands_spec(&Batch { rows, outs, img_rows: vec![] }, 2)?;
             }
             e.spec_off()?;
         }
@@ -127,8 +234,17 @@ pub fn worker(mut e: Engine, mut kv: Kv, jobs: Receiver<Job>, o: Opts) -> Result
             queue.push_back(j);
         }
         while active.len() < o.nres {
-            let Some(job) = queue.pop_front() else { break };
-            match admit(&mut e, &mut kv, &o, job) {
+            let Some(mut job) = queue.pop_front() else { break };
+            // L-010: encode the job's images (vision tower, disk-cached) and expand the placeholders before admission
+            let imgs = match prepare_images(&mut e, &mut job, o.mmproj.as_deref()) {
+                Ok(v) => v,
+                Err(err) => {
+                    eprintln!("[serve] image preparation failed: {err:#}");
+                    let _ = job.out.send(Err(format!("{err:#}")));
+                    continue;
+                }
+            };
+            match admit(&mut e, &mut kv, &o, job, imgs) {
                 Ok(a) => active.push(a),
                 Err((job, err)) => {
                     eprintln!("[serve] admission failed: {err:#}");
@@ -161,7 +277,8 @@ pub fn worker(mut e: Engine, mut kv: Kv, jobs: Receiver<Job>, o: Opts) -> Result
         // every committed position; only spec=1 passes inject, so the attach must precede the first prefill chunk)
         if e.has_draft() && e.spec.is_none() && o.spec_w > 0 && active.len() == 1 && e.topk {
             let a = &active[0];
-            if a.fed == 0 && a.reused == 0 && kv.seq(a.seq).tokens.is_empty() && cands_ok(a) {
+            // L-010: image rows come from the injection path; the speculative buckets carry no images -> never attach
+            if a.fed == 0 && a.reused == 0 && kv.seq(a.seq).tokens.is_empty() && cands_ok(a) && a.spans.is_empty() {
                 if let Some(res) = kv.seq(a.seq).res {
                     if e.spec_attach(res, 0, o.spec_w, 0) {
                         active[0].spec = true;
@@ -304,8 +421,17 @@ pub fn worker(mut e: Engine, mut kv: Kv, jobs: Receiver<Job>, o: Opts) -> Result
             for &wi in mb {
                 let w = &works[wi];
                 let res = kv.seq(active[w.act].seq).res.expect("active sequence not resident");
+                let a = &active[w.act];
                 for (k, &t) in w.toks.iter().enumerate() {
-                    b.rows.push((res, (w.pos + k) as u32, t));
+                    let pos = w.pos + k;
+                    let ri = b.rows.len();
+                    // L-010: image rows carry IMG_TOK; the tower output (span-relative row) is injected
+                    if t == IMG_TOK {
+                        if let Some(&(s, _, img)) = a.spans.iter().find(|&&(s, n, _)| (s as usize..(s + n) as usize).contains(&pos)) {
+                            b.img_rows.push((ri, pos - s as usize, a.embs[img].clone()));
+                        }
+                    }
+                    b.rows.push((res, pos as u32, t));
                 }
                 if w.want {
                     b.outs.push(b.rows.len() - 1);
@@ -503,7 +629,7 @@ fn spec_round(e: &mut Engine, kv: &mut Kv, a: &mut Active, res: usize, anchor: u
     let mut rows = vec![(res, pos0 as u32, anchor)];
     rows.extend((0..w).map(|j| (res, (pos0 + 1 + j) as u32, drafts[j])));
     let outs: Vec<usize> = (0..w + 1).collect();
-    let cands = e.run_cands_spec(&Batch { rows, outs }, 2)?;
+    let cands = e.run_cands_spec(&Batch { rows, outs, img_rows: vec![] }, 2)?;
     if a.t1.is_none() {
         a.t1 = Some(Instant::now());
     }
@@ -632,7 +758,8 @@ fn finish_done(kv: &mut Kv, active: &mut Vec<Active>) {
 }
 
 /// Pick (or create) the sequence for a job, make it resident and roll it back to the reusable prefix.
-fn admit(e: &mut Engine, kv: &mut Kv, o: &Opts, job: Job) -> std::result::Result<Active, (Job, anyhow::Error)> {
+/// `imgs` (L-010) carries the job's prepared image spans (prompt already expanded) and embeddings.
+fn admit(e: &mut Engine, kv: &mut Kv, o: &Opts, job: Job, imgs: Img) -> std::result::Result<Active, (Job, anyhow::Error)> {
     let t0 = Instant::now();
     let limit = job.prompt.len().saturating_sub(1);
     // 1. an idle conversation this prompt extends: continue it
@@ -643,7 +770,7 @@ fn admit(e: &mut Engine, kv: &mut Kv, o: &Opts, job: Job) -> std::result::Result
     let mut take: Option<(usize, usize)> = None;
     for (i, s) in kv.seqs.iter().enumerate() {
         let Some(s) = s else { continue };
-        let l = lcp(&s.tokens, &job.prompt).min(limit);
+        let l = lcp_imgs(&s.tokens, &s.spans, &job.prompt, &imgs.spans).min(limit);
         if !s.busy && s.parked.is_none() || !s.busy {
             if l == s.tokens.len() && l >= 16 && cont.is_none_or(|(_, bl)| l > bl) {
                 cont = Some((i, l));
@@ -671,14 +798,19 @@ fn admit(e: &mut Engine, kv: &mut Kv, o: &Opts, job: Job) -> std::result::Result
             let r = match kv.free_res() {
                 Some(r) => r,
                 None => {
-                    let v = lru_idle(kv, |s| s.res.is_some()).ok_or_else(|| anyhow::anyhow!("no free sequence slot"))?;
+                    // never evict the fork source: parking it empties its GPU pages the fork needs
+                    let v = lru_idle(kv, |s| s.res.is_some(), src).ok_or_else(|| anyhow::anyhow!("no free sequence slot"))?;
                     if !kv.park(e, v)? {
                         kv.drop_seq(v);
                     }
                     kv.free_res().ok_or_else(|| anyhow::anyhow!("no free sequence slot"))?
                 }
             };
-            kv.fork(e, src, pos, r)
+            let d = kv.fork(e, src, pos, r)?;
+            // full span list (absolute positions): truncate()/fork prune below their points; the clamp guarantees
+            // every span the fork covers is identical in both sequences
+            kv.seq_mut(d).spans = imgs.spans.clone();
+            Ok(d)
         })();
         match r {
             Ok(seq) => {
@@ -687,7 +819,8 @@ fn admit(e: &mut Engine, kv: &mut Kv, o: &Opts, job: Job) -> std::result::Result
                     p(pos, job.prompt.len());
                 }
                 eprintln!("[serve] forked {pos} tokens from sequence {src}");
-                return Ok(Active { job, seq, fed: pos, reused: pos, generated: vec![], pending: None, t0, t1: None, done: false, spec: false, draft_n: 0, draft_acc: 0 });
+                let spans: Vec<(u32, u32, usize)> = imgs.spans.iter().enumerate().map(|(si, &(st, n, _))| (st, n, si)).collect();
+                return Ok(Active { job, seq, fed: pos, reused: pos, generated: vec![], pending: None, t0, t1: None, done: false, spec: false, draft_n: 0, draft_acc: 0, spans, embs: imgs.embs });
             }
             Err(err) => eprintln!("[serve] fork failed ({err:#}), falling back"),
         }
@@ -699,7 +832,7 @@ fn admit(e: &mut Engine, kv: &mut Kv, o: &Opts, job: Job) -> std::result::Result
             // a new sequence; drop the least recently used idle ones beyond the cap
             let live = kv.seqs.iter().filter(|s| s.is_some()).count();
             if live >= o.max_seqs {
-                if let Some(v) = lru_idle(kv, |_| true) {
+                if let Some(v) = lru_idle(kv, |_| true, usize::MAX) {
                     kv.drop_seq(v);
                 }
             }
@@ -713,7 +846,7 @@ fn admit(e: &mut Engine, kv: &mut Kv, o: &Opts, job: Job) -> std::result::Result
             let r = match kv.free_res() {
                 Some(r) => r,
                 None => {
-                    let v = lru_idle(kv, |s| s.res.is_some()).ok_or_else(|| anyhow::anyhow!("no free sequence slot"))?;
+                    let v = lru_idle(kv, |s| s.res.is_some(), usize::MAX).ok_or_else(|| anyhow::anyhow!("no free sequence slot"))?;
                     if !kv.park(e, v)? {
                         kv.drop_seq(v);
                     }
@@ -724,7 +857,7 @@ fn admit(e: &mut Engine, kv: &mut Kv, o: &Opts, job: Job) -> std::result::Result
                 // pages first: park others if the pool is short
                 let need = kv.seq(seq).parked.as_ref().unwrap().pages.len();
                 while kv.free_pages.len() < need {
-                    let Some(v) = lru_idle(kv, |s| s.res.is_some() && !s.pages.is_empty()) else { break };
+                    let Some(v) = lru_idle(kv, |s| s.res.is_some() && !s.pages.is_empty(), usize::MAX) else { break };
                     if !kv.park(e, v)? {
                         kv.drop_seq(v);
                     }
@@ -734,8 +867,8 @@ fn admit(e: &mut Engine, kv: &mut Kv, o: &Opts, job: Job) -> std::result::Result
                 kv.attach(e, seq, r)?;
             }
         }
-        // reusable prefix
-        let l = lcp(&kv.seq(seq).tokens, &job.prompt).min(limit);
+        // reusable prefix (image spans can veto what the token LCP sees as common)
+        let l = lcp_imgs(&kv.seq(seq).tokens, &kv.seq(seq).spans, &job.prompt, &imgs.spans).min(limit);
         if l < kv.seq(seq).tokens.len() {
             kv.rollback(e, seq, l)
         } else {
@@ -747,7 +880,11 @@ fn admit(e: &mut Engine, kv: &mut Kv, o: &Opts, job: Job) -> std::result::Result
             if let Some(p) = &job.progress {
                 p(fed, job.prompt.len());
             }
-            Ok(Active { job, seq, fed, reused: fed, generated: vec![], pending: None, t0, t1: None, done: false, spec: false, draft_n: 0, draft_acc: 0 })
+            // the sequence's spans are the job's (absolute prompt positions; those below `fed` matched or are new)
+            kv.seq_mut(seq).spans = imgs.spans.clone();
+            // spans and embeddings are 1:1 in image order; Active spans reference the embedding by index
+            let spans: Vec<(u32, u32, usize)> = imgs.spans.iter().enumerate().map(|(si, &(st, n, _))| (st, n, si)).collect();
+            Ok(Active { job, seq, fed, reused: fed, generated: vec![], pending: None, t0, t1: None, done: false, spec: false, draft_n: 0, draft_acc: 0, spans, embs: imgs.embs })
         }
         Err(err) => {
             kv.seq_mut(seq).busy = false;
@@ -756,12 +893,12 @@ fn admit(e: &mut Engine, kv: &mut Kv, o: &Opts, job: Job) -> std::result::Result
     }
 }
 
-fn lru_idle(kv: &Kv, f: impl Fn(&bespoke_cherry_inkling2::kv::Seq) -> bool) -> Option<usize> {
+fn lru_idle(kv: &Kv, f: impl Fn(&bespoke_cherry_inkling2::kv::Seq) -> bool, ex: usize) -> Option<usize> {
     kv.seqs
         .iter()
         .enumerate()
         .filter_map(|(i, s)| s.as_ref().map(|s| (i, s)))
-        .filter(|(_, s)| !s.busy && f(s))
+        .filter(|(i, s)| *i != ex && !s.busy && f(s))
         .min_by_key(|(_, s)| s.last_used)
         .map(|(i, _)| i)
 }
@@ -772,7 +909,7 @@ fn reserve_or_park(e: &mut Engine, kv: &mut Kv, _active: &[Active], s: usize, ne
         match kv.reserve(e, s, need) {
             Ok(()) => return Ok(()),
             Err(err) => {
-                let Some(v) = lru_idle(kv, |x| !x.pages.is_empty()) else { return Err(err) };
+                let Some(v) = lru_idle(kv, |x| !x.pages.is_empty(), usize::MAX) else { return Err(err) };
                 if kv.seq(v).res.is_some() {
                     if !kv.park(e, v)? {
                         kv.drop_seq(v);

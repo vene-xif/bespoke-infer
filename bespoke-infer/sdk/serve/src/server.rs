@@ -42,6 +42,9 @@ pub struct Job {
     /// Called with (reused, total) when the prompt starts being read and (total, total) when it's done (the Strata
     /// engine protocol's RESUME / PP lines).
     pub progress: Option<std::sync::Arc<dyn Fn(usize, usize) + Send + Sync>>,
+    /// L-010: inline image bytes (in render order; the k-th belongs to the k-th image placeholder token in
+    /// `prompt`). The engine encodes them into embeddings and expands each placeholder to the image's rows.
+    pub images: Vec<Vec<u8>>,
 }
 
 /// Top-`n` (token, log-probability) of a logit row (log-softmax over the whole row).
@@ -147,6 +150,7 @@ fn warmup(backend: &mut dyn Backend) {
         n_probs: 0,
         probs: Default::default(),
         progress: None,
+        images: vec![],
     };
     let r = run_job(backend, &job);
     drop(job);
@@ -741,6 +745,8 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
 }
 
 pub struct AppState {
+    /// L-010: the core serves image inputs (mmproj configured); gates content-part acceptance.
+    pub vision: bool,
     pub model_name: String,
     pub tpl: ChatTemplate,
     pub tok: Tokenizer,
@@ -852,15 +858,15 @@ pub(crate) fn now() -> u64 {
 /// Submit a job; returns the token receiver.
 pub(crate) type StatsSlot = std::sync::Arc<std::sync::Mutex<Option<JobStats>>>;
 
-fn submit(st: &AppState, prompt: Vec<u32>, params: SamplerParams, max_tokens: usize, constraint: Option<crate::constrain::Constraint>)
+fn submit(st: &AppState, prompt: Vec<u32>, params: SamplerParams, max_tokens: usize, constraint: Option<crate::constrain::Constraint>, images: Vec<Vec<u8>>)
           -> Result<(tmpsc::UnboundedReceiver<Result<u32, String>>, StatsSlot), Response> {
-    submit_ext(st, prompt, params, max_tokens, constraint, 0).map(|(rx, stats, _)| (rx, stats))
+    submit_ext(st, prompt, params, max_tokens, constraint, 0, images).map(|(rx, stats, _)| (rx, stats))
 }
 
 pub(crate) type ProbsSlot = std::sync::Arc<std::sync::Mutex<Vec<Vec<(u32, f32)>>>>;
 
 pub(crate) fn submit_ext(st: &AppState, prompt: Vec<u32>, params: SamplerParams, max_tokens: usize,
-                         constraint: Option<crate::constrain::Constraint>, n_probs: usize)
+                         constraint: Option<crate::constrain::Constraint>, n_probs: usize, images: Vec<Vec<u8>>)
           -> Result<(tmpsc::UnboundedReceiver<Result<u32, String>>, StatsSlot, ProbsSlot), Response> {
     let (tx, rx) = tmpsc::unbounded_channel();
     // turn markers: Qwen's <|im_start|>; Inkling's non-assistant message starts (a reply is several model messages)
@@ -873,7 +879,7 @@ pub(crate) fn submit_ext(st: &AppState, prompt: Vec<u32>, params: SamplerParams,
     let prev_turn_start = turn_start.and_then(|ts| prompt[..ts].iter().rposition(is_mark));
     let stats: StatsSlot = Default::default();
     let job = Job { prompt, params, max_tokens, stop_ids: st.eos_ids.clone(), turn_start, prev_turn_start, out: tx, stats: stats.clone(),
-                    constraint: std::sync::Mutex::new(constraint), n_probs, probs: Default::default(), progress: None };
+                    constraint: std::sync::Mutex::new(constraint), n_probs, probs: Default::default(), progress: None, images };
     let probs = job.probs.clone();
     st.jobs.lock().unwrap().send(job).map_err(|_| err(StatusCode::SERVICE_UNAVAILABLE, "engine worker stopped"))?;
     Ok((rx, stats, probs))
@@ -925,7 +931,7 @@ async fn chat(State(st): State<Arc<AppState>>, Json(req): Json<Value>) -> Respon
         return r;
     }
     let Some(messages) = req.get("messages") else { return err(StatusCode::BAD_REQUEST, "messages required") };
-    let messages = match crate::request::normalize_messages(messages) {
+    let (messages, images) = match crate::request::normalize_messages(messages, st.vision) {
         Ok(m) => m,
         Err(e) => return err(StatusCode::BAD_REQUEST, e),
     };
@@ -978,7 +984,7 @@ async fn chat(State(st): State<Arc<AppState>>, Json(req): Json<Value>) -> Respon
     let max_tokens = crate::request::clamp_max_tokens(max_tokens, n_prompt, st.n_ctx);
     let stops = stop_strings(&req);
     let stream = req.get("stream").and_then(|x| x.as_bool()).unwrap_or(false);
-    let (mut rx, stats) = match submit(&st, prompt, params, max_tokens, constraint) {
+    let (mut rx, stats) = match submit(&st, prompt, params, max_tokens, constraint, images) {
         Ok(r) => r,
         Err(r) => return r,
     };
@@ -1141,7 +1147,7 @@ async fn completions(State(st): State<Arc<AppState>>, Json(req): Json<Value>) ->
     let max_tokens = req.get("max_tokens").and_then(|x| x.as_u64()).map(|x| x as usize).unwrap_or(16);
     let max_tokens = crate::request::clamp_max_tokens(max_tokens, n_prompt, st.n_ctx);
     let stops = stop_strings(&req);
-    let (mut rx, stats) = match submit(&st, prompt, params, max_tokens, None) {
+    let (mut rx, stats) = match submit(&st, prompt, params, max_tokens, None, Vec::new()) {
         Ok(r) => r,
         Err(r) => return r,
     };
@@ -1212,7 +1218,7 @@ mod tests {
         let mut b = Count { toks: vec![], vocab: 100 };
         let greedy = SamplerParams { temperature: 0.0, ..Default::default() };
         let (tx, mut rx) = tmpsc::unbounded_channel();
-        let job = Job { prompt: vec![1, 2, 3], params: greedy.clone(), max_tokens: 10, stop_ids: vec![7], turn_start: None, prev_turn_start: None, out: tx, stats: Default::default(), constraint: Default::default(), n_probs: 0, probs: Default::default(), progress: None };
+        let job = Job { prompt: vec![1, 2, 3], params: greedy.clone(), max_tokens: 10, stop_ids: vec![7], turn_start: None, prev_turn_start: None, out: tx, stats: Default::default(), constraint: Default::default(), n_probs: 0, probs: Default::default(), progress: None, images: vec![] };
         let s = run_job(&mut b, &job).unwrap();
         let mut got = vec![];
         while let Ok(Ok(t)) = rx.try_recv() {
@@ -1222,7 +1228,7 @@ mod tests {
         assert_eq!(s.reused_tokens, 0);
         // Next prompt extends what was consumed (1,2,3 + generated 4,5,6 stepped): reuse it.
         let (tx, _rx) = tmpsc::unbounded_channel();
-        let job = Job { prompt: vec![1, 2, 3, 4, 5, 6, 50], params: greedy, max_tokens: 2, stop_ids: vec![], turn_start: None, prev_turn_start: None, out: tx, stats: Default::default(), constraint: Default::default(), n_probs: 0, probs: Default::default(), progress: None };
+        let job = Job { prompt: vec![1, 2, 3, 4, 5, 6, 50], params: greedy, max_tokens: 2, stop_ids: vec![], turn_start: None, prev_turn_start: None, out: tx, stats: Default::default(), constraint: Default::default(), n_probs: 0, probs: Default::default(), progress: None, images: vec![] };
         let s = run_job(&mut b, &job).unwrap();
         assert_eq!(s.reused_tokens, 6);
     }

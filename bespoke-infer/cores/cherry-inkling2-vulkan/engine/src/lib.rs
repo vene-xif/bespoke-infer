@@ -9,6 +9,7 @@ pub mod dspark;
 pub mod selftest;
 pub mod tables;
 pub mod tune;
+pub mod vision;
 
 pub mod spirv {
     include!(concat!(env!("OUT_DIR"), "/spirv.rs"));

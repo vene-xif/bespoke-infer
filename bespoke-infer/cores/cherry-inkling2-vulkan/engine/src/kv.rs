@@ -61,6 +61,10 @@ pub struct Parked {
 pub struct Seq {
     /// tokens whose K/V are in the cache (positions 0..len)
     pub tokens: Vec<u32>,
+    /// L-010: image embedding spans within `tokens` (start, length, embedding identity key). Two sequences may
+    /// only share a prefix across a span if both have the identical span (the IMG_TOK tokens themselves are equal
+    /// for different images, so the token LCP alone cannot see the difference).
+    pub spans: Vec<(u32, u32, u64)>,
     /// pool pages, page i holds positions [256 i, 256 i + 256)
     pub pages: Vec<u32>,
     pub res: Option<usize>,
@@ -124,7 +128,7 @@ impl Kv {
     }
 
     pub fn new_seq(&mut self) -> usize {
-        let s = Seq { tokens: vec![], pages: vec![], res: None, parked: None, ckpts: vec![], last_used: Instant::now(), busy: false };
+        let s = Seq { tokens: vec![], spans: vec![], pages: vec![], res: None, parked: None, ckpts: vec![], last_used: Instant::now(), busy: false };
         if let Some(i) = self.seqs.iter().position(|x| x.is_none()) {
             self.seqs[i] = Some(s);
             i
@@ -167,6 +171,7 @@ impl Kv {
     pub fn truncate(&mut self, e: &Engine, i: usize, len: usize) -> Result<()> {
         let s = self.seqs[i].as_mut().unwrap();
         s.tokens.truncate(len);
+        s.spans.retain(|&(st, n, _)| st as usize + n as usize <= len);
         // L-009: sparse block metadata covering positions >= len is stale (their pool cells get rewritten);
         // blocks fully below len hold unchanged tokens
         if let (Some(r), Some(sp)) = (s.res, e.card.sparse.as_ref()) {
@@ -202,6 +207,7 @@ impl Kv {
     /// at exactly `pos`: full pages are shared, the partial page is copied, ring + conv come from the checkpoint.
     pub fn fork(&mut self, e: &mut Engine, src: usize, pos: usize, r: usize) -> Result<usize> {
         let slot = self.seq(src).ckpts.iter().find(|c| c.pos == pos).map(|c| c.slot).ok_or_else(|| anyhow::anyhow!("no checkpoint at {pos}"))?;
+        ensure!(self.seq(src).parked.is_none() && !self.seq(src).pages.is_empty(), "fork source {src} is not resident");
         let full = pos / PAGE;
         let mut pages: Vec<u32> = self.seq(src).pages[..full].to_vec();
         for &p in &pages {
@@ -215,9 +221,11 @@ impl Kv {
         }
         let tokens = self.seq(src).tokens[..pos].to_vec();
         let d = self.new_seq();
+        let spans: Vec<(u32, u32, u64)> = self.seq(src).spans.iter().filter(|&&(st, n, _)| st as usize + n as usize <= pos).cloned().collect();
         {
             let s = self.seq_mut(d);
             s.tokens = tokens;
+            s.spans = spans;
             s.pages = pages;
         }
         self.attach(e, d, r)?;

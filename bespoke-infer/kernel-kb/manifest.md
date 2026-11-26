@@ -50,3 +50,20 @@ changed:
 - cores/cherry-inkling2-vulkan/engine/shaders/attn_merge.comp (bg virtual chunk)
 - cores/cherry-inkling2-vulkan/src/main.rs (sparse-probe subcommand, oracle mask, dumps)
 - kernel-kb/index.md, kernel-kb/deadends.md (L-009 lines)
+
+## L-010 vit-vision-tower expedition (cherry engine, 2026-11-26)
+
+created:
+- kernel-kb/records/2026-11-26_vit-vision-tower-streamed_attempt01.md
+- cores/cherry-inkling2-vulkan/tools/vit_ref.cpp (pure-f32 ggml oracle, per-stage graph dumps)
+- cores/cherry-inkling2-vulkan/engine/shaders/vit_patch.comp, vit_norm.comp, vit_rope2d.comp, vit_attn.comp, vit_ew.comp, vit_merge.comp, vit_unshuffle.comp
+- cores/cherry-inkling2-vulkan/engine/src/vision.rs (mmproj Q8 repack into pinned host RAM, streaming pipeline, preprocessor)
+- cores/cherry-inkling2-vulkan/engine/tests/vision/ (4 fixture pngs + 4 mtmd goldens + 2 inp_raw bit-exactness refs, ~12 MB)
+- vision cases in engine/src/selftest.rs (`selftest --filter vision`)
+
+changed:
+- cores/cherry-inkling2-vulkan/engine/src/engine.rs (Card::new mmproj slot, vision_encode, img_rows embedding injection, vision accessors)
+- cores/cherry-inkling2-vulkan/engine/src/kv.rs (Seq.spans: image-span-aware prefix reuse)
+- cores/cherry-inkling2-vulkan/src/serve.rs (image jobs: encode at admission w/ disk cache, placeholder expansion, span-aware LCP, img_rows batches, spec gate, fork-evict-excludes-src fix)
+- bespoke-infer/sdk/serve (Job.images, normalize_messages image extraction, AppState.vision, /models modalities), Cargo.toml (base64)
+- kernel-kb/index.md, kernel-kb/deadends.md (L-010 lines)

@@ -1,0 +1,31 @@
+#version 460
+// Combine the key-chunk attention partials: out[r][d] = sum_z acc_z exp(m_z - M) / sum_z se_z exp(m_z - M),
+// M = max_z m_z. One workgroup per row, threads cover the 1024 dims. Only runs when the attention used
+// more than one key chunk (vit_attn writes O directly for a single chunk).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint NZ = 2u;
+layout(push_constant, scalar) uniform P {
+    uint64_t oa, om, o;
+    uint nq;
+} p_;
+void main() {
+    uint r = gl_WorkGroupID.x;
+    uint d = gl_LocalInvocationID.x * 4u;
+    uint h = d / 64u;
+    uint64_t mrow = uint64_t(r) * 32u + h * 2u;
+    float M = -3.0e38;
+    for (uint z = 0u; z < NZ; ++z) M = max(M, ldf(p_.om, z * uint64_t(p_.nq) * 32u + mrow));
+    float se = 0.0;
+    vec4 acc = vec4(0.0);
+    for (uint z = 0u; z < NZ; ++z) {
+        float m = ldf(p_.om, z * uint64_t(p_.nq) * 32u + mrow);
+        float s = ldf(p_.om, z * uint64_t(p_.nq) * 32u + mrow + 1u);
+        float e = s * exp(m - M);
+        se += e;
+        V4 a = V4(p_.oa + ((uint64_t(z) * uint64_t(p_.nq) + uint64_t(r)) * 1024u + d) * 4ul);
+        acc += a.v[0] * exp(m - M);
+    }
+    V4 o = V4(p_.o + (uint64_t(r) * 1024u + d) * 4ul);
+    o.v[0] = acc / se;
+}

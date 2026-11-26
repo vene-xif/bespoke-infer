@@ -558,3 +558,55 @@
   opt-in ledger toggle (`CHERRY_SPARSE=1`) per the plan; dense stays the default and the sparse-off
   pipeline is byte-identical to L-008 (G1-G4 green on the final binary). Do not re-attempt per-step
   block scoring on this GPU class; revisit only with score reuse across steps.
+
+## L-010 · M8: RAM-resident vision tower (23-block Inkling-2 ViT) - parity achieved, multimodal serve wired
+
+- **Date:** 2026-11-26
+- **Change:** the full Inkling-2 vision tower (`mmproj-Inkling-2-Mini-Q8_0.gguf`: patch embed 3x20x20x1024,
+  learned 32x32 pos table bilinearly interpolated, 23 blocks of LN-Q8-attention (2D axial RoPE, 16 heads) +
+  erf-GELU MLP with per-block layerscales, 2x2 merge, 4096->4096->2304 projector) runs in the cherry engine.
+  Weights are repacked once at load into a **pinned-host 344 MiB slab** (Q8 gemm layout, block-strided) and
+  streamed to two 32 MiB GPU slots (block i+1 copied while block i computes). Zero extra persistent VRAM:
+  all scratch is the existing gu/part/logits-rb buffers (`ensure!` guards at setup; serve boot lines are
+  identical to text-only: 1310 pages, VRAM 15740/16368 default env). New shaders `vit_{patch,norm,rope2d,
+  attn,ew,merge,unshuffle}.comp` + reuse of the tuned gemm2 pipelines; `engine/src/vision.rs` (packer,
+  preprocessor, pipeline); `Batch.img_rows` injects tower rows into `write_tick` instead of the text table
+  (token `IMG_TOK = 0xFFFF_FFFF`).
+- **Oracle & parity:** `tools/vit_ref.cpp` (pure-f32 ggml, per-stage graphs so dumps survive scheduler reuse)
+  is THE parity oracle; mtmd goldens carry FA-f16 noise. Engine vs oracle: cos 1.000000 (1 tok) .. 0.999994
+  (256 tok, Q8 accumulation maxabs 1.1e-2 — accepted noise ceiling; per-token min cos 0.959 equals the
+  oracle's own 0.962 vs golden). Engine vs goldens sits exactly at that ceiling: cos 0.999843 (40x40),
+  0.999239 (320x240), 0.998578 (640x640), 0.998025 (1280x1280, golden-only gate: the oracle pool needs ~31 GB
+  touched there). `selftest --filter vision`: 4 golden-cos floors (0.9998/0.9990/0.9984/0.9975) + 2
+  preprocessor bit-exactness cases (`engine/tests/vision/`, ~12 MB fixtures; the 9.4 MB 1280x1280 golden is
+  the bulk) — 6/6 pass. Debug env surface: `CHERRY_VISION_DEBUG=1 CHERRY_VISION_FILES=DIR
+  [CHERRY_VISION_DBUIL=il] [CHERRY_VISION_CHUNKDBG=1]` per-stage f32 dumps, `CHERRY_VISION_STREAM=0`
+  (all-blocks-resident path, bit-identical), `CHERRY_VISION_TIME=1`.
+- **Timing** (6900 XT, streaming): 101 ms 40x40 (1 tok), 129 ms 320x240 (48), 284 ms 480^2, 443 ms 640^2
+  (256), 1711 ms 1280^2 (1024, hard cap). RQ=256 (chunk rows) sized so q+att windows fit the 72 MB gu scratch.
+- **Pipeline shape** (bug-driven): stage A per block = stem(il 0) + ln1 + k/v gemms + rope_kv on full-row
+  buffers; stage B = per 256-row chunk: ln1 (redo) + q gemm into the chunk-local window + rope_q in place +
+  attention (reads roped q from att, writes o back into att) + oproj + residual/layerscale ew. Attention must
+  consume a chunk's roped q before the next chunk's gemms reuse the buffer (clobber bug that took 2 sessions
+  to find). Rope = ggml NORMAL pairing (adjacent (2j,2j+1) per 32-dim half) - the NeoX guess was wrong
+  (kernel-kb deadends).
+- **Multimodal serve:** `sdk/serve` accepts inline base64 image parts when the core advertises `vision`
+  (`--mmproj`/default-sibling `--no-mmproj` gate; `/models` modalities flag); template renders
+  `<|content_image|><|unused_200054|><|end_message|>` per part. Worker: images encode at admission (serial,
+  between passes - the encode reuses text scratch), disk-embedding cache `sha256(bytes||max_tokens||mmproj)`
+  under `~/.cache/cherry-inkling2/vision/` (hit measured: 1.24 s -> 0.31 s second request), the placeholder
+  expands to n_img `IMG_TOK` rows (turn markers shifted), spans `(pos, n, key)` land in `kv::Seq.spans` and the
+  prefix-reuse LCP is clamped at any mismatched span (verified: identical image reuses across the span (31
+  tokens), different image blocks it (0)). Image jobs never attach speculation. usage/`prompt_tokens` report
+  the pre-expansion (placeholder) count; timings report the real prefill length.
+- **Bug caught on the way (pre-existing, serve):** the fork branch's resident-slot eviction could park the
+  fork source itself (ckpts survive parking, pages do not) -> `pages[0]` OOB panic; eviction now excludes the
+  source and `Kv::fork` errors instead of panicking on a parked source.
+- **Gates (final binary):** G1 selftest 75+6/75 (kernels + vision); G2 logits vs refs: short KL 0.0041 top-1
+  98.34 %, long(3462 pos) KL 0.0059 top-1 96.50 %, no non-finite; G3 multi-check/decode-check bit-identical;
+  G4 state-check + spec-check bit-identical; live serve smoke: image descriptions grounded in both fixtures,
+  multi-turn history reuse, text-only path unchanged.
+- **Verdict:** **ADOPTED** - vision parity at the oracle's noise ceiling, zero extra VRAM, gates green.
+  Known edges (accepted): one image <= 1024 merged tokens; images re-rendered/re-sent per request (no
+  cross-turn image content hashing beyond the embedding cache); prefix reuse across a span needs identical
+  bytes; `--no-mmproj` cores keep rejecting images with the text-only error.

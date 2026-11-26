@@ -11,4 +11,6 @@ ash = "0.38"
 half.workspace = true
 libc = "0.2"
 serde_json.workspace = true
+sha2.workspace = true
+image.workspace = true
 bespoke-sdk-weights = { path = "../../../sdk/weights" }

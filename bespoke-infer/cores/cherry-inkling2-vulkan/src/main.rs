@@ -76,6 +76,15 @@ enum Cmd {
         #[arg(long, default_value_t = 200)]
         reps: usize,
     },
+    /// L-010 vision tower debug: encode each image file and dump the [n_img][2304] embeddings (raw f32).
+    Vision {
+        images: Vec<PathBuf>,
+        #[arg(long, default_value = "/mnt/dura/models/inkling2/mmproj-Inkling-2-Mini-Q8_0.gguf")]
+        mmproj: PathBuf,
+        /// write <image>.emb.f32 next to the output dir (default: /tmp)
+        #[arg(long, default_value = "/tmp")]
+        out: PathBuf,
+    },
     /// OpenAI-compatible server (sdk/serve) with the multi-sequence worker.
     Serve {
         #[arg(long, default_value = "0.0.0.0:8080")]
@@ -114,6 +123,12 @@ enum Cmd {
         /// draft width for speculative rounds (L-006 engine bench: width 3 dominates 7 on short and long context)
         #[arg(long, default_value_t = 3)]
         draft_max: usize,
+        /// vision tower mmproj GGUF (L-010); default: mmproj-Inkling-2-Mini-Q8_0.gguf next to --model,
+        /// --no-mmproj serves text-only
+        #[arg(long)]
+        mmproj: Option<PathBuf>,
+        #[arg(long)]
+        no_mmproj: bool,
     },
     /// Mat-vec bandwidth benchmark on one device.
     BenchMmv {
@@ -142,6 +157,9 @@ enum Cmd {
         device: String,
         #[arg(long, default_value = "")]
         filter: String,
+        /// mmproj for the vision cases (default: mmproj-Inkling-2-Mini-Q8_0.gguf next to --model)
+        #[arg(long)]
+        mmproj: Option<PathBuf>,
     },
     /// Speculative-decoding losslessness check (L-006): run a prompt greedily per draft width; every committed
     /// position (token + the deciding row's top-32 candidates) must match the W=0 stream bit-exactly.
@@ -211,17 +229,17 @@ fn main() -> Result<()> {
                     // or emu runs fall back to the full-logits run
                     if seqs >= 2 {
                         let half = seqs.div_ceil(2);
-                        let b0 = Batch { rows: rows[..half].to_vec(), outs: (0..half).collect() };
-                        let b1 = Batch { rows: rows[half..].to_vec(), outs: (0..seqs - half).collect() };
+                        let b0 = Batch { rows: rows[..half].to_vec(), outs: (0..half).collect(), img_rows: vec![] };
+                        let b1 = Batch { rows: rows[half..].to_vec(), outs: (0..seqs - half).collect(), img_rows: vec![] };
                         if e.topk {
                             e.run_many_cands(&[b0, b1])?;
                         } else {
                             e.run_many(&[b0, b1])?;
                         }
                     } else if e.topk {
-                        e.run_cands(&Batch { rows, outs: vec![0] })?;
+                        e.run_cands(&Batch { rows, outs: vec![0], img_rows: vec![] })?;
                     } else {
-                        e.run(&Batch { rows, outs: vec![0] })?;
+                        e.run(&Batch { rows, outs: vec![0], img_rows: vec![] })?;
                     }
                     times.push(t.elapsed().as_secs_f64() * 1e3);
                 }
@@ -255,7 +273,7 @@ fn main() -> Result<()> {
                     let n = chunk.min(to - p);
                     kv.reserve(e, s, p + n)?;
                     let r = kv.seq(s).res.unwrap();
-                    let b = Batch { rows: (0..n).map(|i| (r, (p + i) as u32, toks[p + i])).collect(), outs: (0..n).collect() };
+                    let b = Batch { rows: (0..n).map(|i| (r, (p + i) as u32, toks[p + i])).collect(), outs: (0..n).collect(), img_rows: vec![] };
                     out.extend(e.run(&b)?);
                     kv.seq_mut(s).tokens.extend_from_slice(&toks[p..p + n]);
                     p += n;
@@ -322,7 +340,7 @@ fn main() -> Result<()> {
                 }
                 let mut lgs = vec![];
                 for s in 0..steps {
-                    let b = Batch { rows: vec![(0, s as u32, ta[s % ta.len()]), (1, s as u32, tb[s % tb.len()])], outs: vec![0, 1] };
+                    let b = Batch { rows: vec![(0, s as u32, ta[s % ta.len()]), (1, s as u32, tb[s % tb.len()])], outs: vec![0, 1], img_rows: vec![] };
                     let mut lg = e.run(&b)?;
                     let l1 = lg.pop().unwrap();
                     let l0 = lg.pop().unwrap();
@@ -358,8 +376,8 @@ fn main() -> Result<()> {
                 let (mut dec, mut last) = (vec![], vec![]);
                 while p1 < pt.len() {
                     let n = chunk.min(pt.len() - p1);
-                    let b0 = Batch { rows: vec![(0, step as u32, dt[step % dt.len()])], outs: vec![0] };
-                    let b1 = Batch { rows: (0..n).map(|i| (1, (p1 + i) as u32, pt[p1 + i])).collect(), outs: if p1 + n == pt.len() { vec![n - 1] } else { vec![] } };
+                    let b0 = Batch { rows: vec![(0, step as u32, dt[step % dt.len()])], outs: vec![0], img_rows: vec![] };
+                    let b1 = Batch { rows: (0..n).map(|i| (1, (p1 + i) as u32, pt[p1 + i])).collect(), outs: if p1 + n == pt.len() { vec![n - 1] } else { vec![] }, img_rows: vec![] };
                     let lg = e.run_many(&[b0, b1])?;
                     dec.push(lg[0][0].clone());
                     if p1 + n == pt.len() {
@@ -398,7 +416,7 @@ fn main() -> Result<()> {
                 let mut out: Vec<Vec<Vec<f32>>> = vec![vec![]; ns];
                 let mk = |s: usize, p0: usize| -> Batch {
                     let ch = &seqs[s][p0..(p0 + chunk).min(seqs[s].len())];
-                    Batch { rows: ch.iter().enumerate().map(|(i, &t)| (s, (p0 + i) as u32, t)).collect(), outs: (0..ch.len()).collect() }
+                    Batch { rows: ch.iter().enumerate().map(|(i, &t)| (s, (p0 + i) as u32, t)).collect(), outs: (0..ch.len()).collect(), img_rows: vec![] }
                 };
                 let mut p0 = 0;
                 while p0 < len {
@@ -453,7 +471,7 @@ fn main() -> Result<()> {
                 }
             }
         }
-        Cmd::Serve { addr, name, hf, slots, state_slots, host_pages, max_tokens, ctx, kv, kv_tail, draft, no_draft, draft_max } => {
+        Cmd::Serve { addr, name, hf, slots, state_slots, host_pages, max_tokens, ctx, kv, kv_tail, draft, no_draft, draft_max, mmproj, no_mmproj } => {
             std::env::set_var("CHERRY_KV", &kv);
             std::env::set_var("AUX_KV", &kv);
             if kv_tail != 0 {
@@ -462,6 +480,21 @@ fn main() -> Result<()> {
             // L-006: speculation off = no drafter load (also forced by CHERRY_NO_SPEC=1)
             let spec = if no_draft || draft_max == 0 || std::env::var("CHERRY_NO_SPEC").is_ok() { None } else { Some(draft) };
             let spec_w = spec.as_ref().map_or(0, |_| draft_max);
+            // L-010: vision tower unless --no-mmproj; default mmproj sits next to the model
+            let mmproj = if no_mmproj {
+                None
+            } else {
+                match mmproj {
+                    Some(p) => Some(p),
+                    None => {
+                        let sib = cli.model.parent().map(|d| d.join("mmproj-Inkling-2-Mini-Q8_0.gguf"));
+                        sib.filter(|p| p.exists())
+                    }
+                }
+            };
+            if let Some(p) = &mmproj {
+                anyhow::ensure!(p.exists(), "mmproj not found: {}", p.display());
+            }
             let info = bespoke_serve::contract::CoreInfo {
                 name,
                 model_dir: hf,
@@ -469,15 +502,17 @@ fn main() -> Result<()> {
                 max_tokens,
                 default_thinking: true,
                 features: serde_json::json!({"tools": true, "thinking": true, "streaming": true, "logprobs": true, "speculation": spec_w > 0,
-                                             "tokenize": true, "raw_completion": true, "vision": false}),
+                                             "tokenize": true, "raw_completion": true, "vision": mmproj.is_some()}),
                 extra: serde_json::json!({"core": "cherry-inkling2-vulkan", "machine": "cherry", "quant": "unsloth UD-IQ3_XXS", "slots": slots}),
             };
             let (model, device, pool_pages) = (cli.model.clone(), cli.device.clone(), cli.pool_pages);
             bespoke_serve::contract::run(&addr, info, move |jrx, progress, ready| {
                 progress("loading weights", 0.0);
-                let mut e = match &spec {
-                    Some(d) => Engine::new_draft(&model, &device, slots, pool_pages, d)?,
-                    None => Engine::new(&model, &device, slots, pool_pages)?,
+                let mut e = match (&spec, &mmproj) {
+                    (Some(d), Some(m)) => Engine::new_mm(&model, &device, slots, pool_pages, Some(d), m)?,
+                    (Some(d), None) => Engine::new_draft(&model, &device, slots, pool_pages, d)?,
+                    (None, Some(m)) => Engine::new_mm(&model, &device, slots, pool_pages, None, m)?,
+                    (None, None) => Engine::new(&model, &device, slots, pool_pages)?,
                 };
                 progress("host memory", 0.9);
                 let mut kv = bespoke_cherry_inkling2::kv::Kv::new(&mut e, slots, state_slots, host_pages)?;
@@ -485,7 +520,7 @@ fn main() -> Result<()> {
                 serve::warmup(&mut e, &mut kv, spec_w)?;
                 eprintln!("[serve] {} KV pages ({} tokens), {} slots, host: {} state slots, {} pages", kv.npages, kv.npages * 256, slots, state_slots, host_pages);
                 ready();
-                serve::worker(e, kv, jrx, serve::Opts { nres: slots, prefill_with_decode: 256, max_seqs: 64, spec_w })
+                serve::worker(e, kv, jrx, serve::Opts { nres: slots, prefill_with_decode: 256, max_seqs: 64, spec_w, mmproj })
             })?;
         }
         Cmd::BenchMmv { device } => {
@@ -495,6 +530,28 @@ fn main() -> Result<()> {
         Cmd::GridTest { device, nwg, phases, n } => {
             bespoke_cherry_inkling2::selftest::gridtest(&device, nwg, phases, n)?;
         }
+        Cmd::Vision { images, mmproj, out } => {
+            use bespoke_cherry_inkling2::vision;
+            let mut e = Engine::new_mm(&cli.model, &cli.device, 2, cli.pool_pages, None, &mmproj)?;
+            for p in &images {
+                let bytes = std::fs::read(p)?;
+                let (rgb, w, h) = vision::decode_image(&bytes)?;
+                let t = std::time::Instant::now();
+                let emb = e.vision_encode(&rgb, w, h)?;
+                let ms = t.elapsed().as_secs_f64() * 1e3;
+                let n_img = emb.len() / bespoke_cherry_inkling2::engine::D;
+                let o = out.join(format!("{}.emb.f32", p.file_name().unwrap().to_string_lossy()));
+                let raw: Vec<u8> = emb.iter().flat_map(|v| v.to_le_bytes()).collect();
+                std::fs::write(&o, &raw)?;
+                let (mut mn, mut mx, mut sum) = (f32::MAX, f32::MIN, 0f64);
+                for &v in &emb {
+                    mn = mn.min(v);
+                    mx = mx.max(v);
+                    sum += v as f64;
+                }
+                println!("{}: {w}x{h} -> {n_img} tok, {ms:.1} ms, mean {sum:.0} min {mn:.3} max {mx:.3} -> {}", p.display(), o.display());
+            }
+        }
         Cmd::Mmv7Stress { device, reps } => {
             let m = bespoke_cherry_inkling2::model::Model::open(&cli.model)?;
             bespoke_cherry_inkling2::selftest::mmv7_stress(&m, &device, reps)?;
@@ -502,9 +559,9 @@ fn main() -> Result<()> {
         Cmd::MemBw { device } => {
             bespoke_cherry_inkling2::selftest::membw(&device)?;
         }
-        Cmd::Selftest { device, filter } => {
+        Cmd::Selftest { device, filter, mmproj } => {
             let m = bespoke_cherry_inkling2::model::Model::open(&cli.model)?;
-            bespoke_cherry_inkling2::selftest::run(&m, &device, &filter)?;
+            bespoke_cherry_inkling2::selftest::run(&m, &cli.model, &device, mmproj.as_deref(), &filter)?;
         }
         Cmd::SpecCheck { tokens, prompt, steps, widths, draft } => {
             use std::time::Instant;
@@ -543,7 +600,7 @@ fn main() -> Result<()> {
                 let mut pos = 0usize;
                 let mut decide: Vec<(u32, f32)> = vec![];
                 for ch in toks[..prompt].chunks(512) {
-                    let b = Batch { rows: ch.iter().enumerate().map(|(i, &t)| (0usize, (pos + i) as u32, t)).collect(), outs: vec![ch.len() - 1] };
+                    let b = Batch { rows: ch.iter().enumerate().map(|(i, &t)| (0usize, (pos + i) as u32, t)).collect(), outs: vec![ch.len() - 1], img_rows: vec![] };
                     let cd = if w > 0 { e.run_cands_spec(&b, 1)? } else { e.run_cands(&b)? };
                     e.spec_note_pass(ch.len());
                     decide = cd.into_iter().next().unwrap();
@@ -557,7 +614,7 @@ fn main() -> Result<()> {
                 let mut hist = vec![0usize; w + 1];
                 if w == 0 {
                     while emitted.len() < steps {
-                        let b = Batch { rows: vec![(0usize, (prompt + emitted.len()) as u32, pending)], outs: vec![0] };
+                        let b = Batch { rows: vec![(0usize, (prompt + emitted.len()) as u32, pending)], outs: vec![0], img_rows: vec![] };
                         let cd = e.run_cands(&b)?[0].clone();
                         let next = cd[0].0;
                         emitted.push((pending, decide));
@@ -574,7 +631,7 @@ fn main() -> Result<()> {
                     
                     let mut rows = vec![(0usize, pos0 as u32, pending)];
                     rows.extend((0..w).map(|j| (0usize, (pos0 + 1 + j) as u32, drafts[j])));
-                    let cd = e.run_cands_spec(&Batch { rows, outs: (0..w + 1).collect() }, 2)?;
+                    let cd = e.run_cands_spec(&Batch { rows, outs: (0..w + 1).collect(), img_rows: vec![] }, 2)?;
                     let mut acc = 0usize;
                     let mut fin = 0u32;
                     while acc < w {
@@ -646,7 +703,7 @@ fn main() -> Result<()> {
                     let p0 = ci * chunk;
                     let last = p0 + ch.len() == toks.len();
                     let outs = if last_only { if last { vec![ch.len() - 1] } else { vec![] } } else { (0..ch.len()).collect() };
-                    Batch { rows: ch.iter().enumerate().map(|(i, &t)| (0usize, (p0 + i) as u32, t)).collect(), outs }
+                    Batch { rows: ch.iter().enumerate().map(|(i, &t)| (0usize, (p0 + i) as u32, t)).collect(), outs, img_rows: vec![] }
                 })
                 .collect();
             let lgs = if pipe { e.run_many(&batches)? } else { batches.iter().map(|b| e.run(b)).collect::<Result<Vec<_>>>()? };
@@ -717,7 +774,7 @@ fn main() -> Result<()> {
                     let c = chunk.min(p - pos);
                     let rows: Vec<(usize, u32, u32)> = (0..c).map(|i| (0usize, (pos + i) as u32, toks[pos + i])).collect();
                     // one output row only (NOUT caps a batch's outputs at 64; the probe scores decode steps)
-                    e.run(&Batch { rows, outs: vec![c - 1] })?;
+                    e.run(&Batch { rows, outs: vec![c - 1], img_rows: vec![] })?;
                     pos += c;
                 }
                 eprintln!("probe {mode}: prefilled {p} tokens in {:.1}s", t0.elapsed().as_secs_f64());
@@ -732,7 +789,7 @@ fn main() -> Result<()> {
                         e.sparse_mask_write(&mask)?;
                     }
                     let t1 = std::time::Instant::now();
-                    let lg = e.run(&Batch { rows: vec![(0usize, pos, tok)], outs: vec![0] })?;
+                    let lg = e.run(&Batch { rows: vec![(0usize, pos, tok)], outs: vec![0], img_rows: vec![] })?;
                     tavg += t1.elapsed().as_secs_f64();
                     if mode != "dense" && std::env::var("CHERRY_SPARSE_MASKDUMP").is_ok() {
                         let mk = e.sparse_mask_read();

@@ -622,6 +622,9 @@ pub struct Card {
     pub sparse_on: std::cell::Cell<bool>,
     /// context length the sparse buffers were sized for (blocks = ctx / 32)
     pub sparse_ctx: usize,
+    /// L-010: vision tower (mmproj in pinned RAM, streamed through the scratch buffers; present iff an mmproj
+    /// was configured). Runs only while no text pass is in flight (single worker thread).
+    pub vision: Option<crate::vision::Vision>,
 }
 
 /// Rows of one microbatch.
@@ -631,6 +634,9 @@ pub struct Batch {
     pub rows: Vec<(usize, u32, u32)>,
     /// rows whose logits are wanted
     pub outs: Vec<usize>,
+    /// L-010: rows whose embedding comes from a vision tower output instead of the text table:
+    /// (batch row index, row of the embedding, the [n_img][D] embedding). The row's token must be IMG_TOK.
+    pub img_rows: Vec<(usize, usize, std::sync::Arc<Vec<f32>>)>,
 }
 
 pub struct Engine {
@@ -672,7 +678,7 @@ fn alloc_f32(a: &mut Arena, g: &Gpu, n: usize) -> Result<Slice> {
 }
 
 impl Card {
-    fn new(inst: &Arc<Instance>, pci: &str, model: &Model, nres: usize, pool_pages: Option<usize>, draft_path: Option<&std::path::Path>) -> Result<Card> {
+    fn new(inst: &Arc<Instance>, pci: &str, model: &Model, nres: usize, pool_pages: Option<usize>, draft_path: Option<&std::path::Path>, mmproj: Option<&std::path::Path>) -> Result<Card> {
         let g = Gpu::open(inst, pci, 0)?;
         let kvf = KvCfg::from_env()?;
         // VRAM the driver and others hold before us. A process that just exited (a restart) still shows for a few
@@ -842,6 +848,19 @@ impl Card {
             sparse = Some(Sparse { method, unit32, frac_bits: frac.to_bits(), bg, donor, mass, recs, m1, m2, m3, score, mask, mass_buf, meta_end });
             eprintln!("{}: sparse on: method {method}, frac {frac}, bg {bg}, donor {donor}, mass {mass}, ctx {sparse_ctx}", g.name);
         }
+        // L-010: vision tower: mmproj weights pinned in host RAM, streamed block-by-block into two scratch
+        // slots. Every device window aliases scratch the text engine already owns (no new allocations: the KV
+        // pool sizes identically with or without a vision tower, and nothing extra is held between images).
+        let vision = match mmproj {
+            Some(p) => {
+                let mm = crate::vision::Mmproj::open(&g, p)?;
+                let host_mib = mm.slice.bytes >> 20;
+                let v = crate::vision::Vision::new(&g, &bufs, &mb[0].logits, mm)?;
+                eprintln!("{}: vision: {host_mib} MiB pinned host, streamed {} blocks, cap {} image tokens/img", g.name, v.mm.hp.n_blk, v.mm.hp.max_tokens);
+                Some(v)
+            }
+            None => None,
+        };
         // the pool takes what is left: VRAM minus our own allocations minus the memory that must stay outside the
         // engine. Counted from our allocations, not sysfs: amdgpu places buffers lazily, so sysfs undercounts
         // untouched scratch, and an overcommit makes it evict buffers to system RAM. CHERRY is a desktop: keep at
@@ -895,7 +914,7 @@ impl Card {
             fences.push(g.fence()?);
         }
         let tune = std::cell::RefCell::new(crate::tune::Tune::load(&g.pci));
-        Ok(Card { kvf, page_bytes, slot_off, tail, tail_cap, sealed, g, w, scratch, bar, rb, bufs, mb, pool, npages, rings, conv, pt, visits, nres, recs, fences, tune, cache: Default::default(), draft, dcache: Default::default(), sparse, sparse_on: std::cell::Cell::new(sp_on), sparse_ctx })
+        Ok(Card { kvf, page_bytes, slot_off, tail, tail_cap, sealed, g, w, scratch, bar, rb, bufs, mb, pool, npages, rings, conv, pt, visits, nres, recs, fences, tune, cache: Default::default(), draft, dcache: Default::default(), sparse, sparse_on: std::cell::Cell::new(sp_on), sparse_ctx, vision })
     }
 }
 
@@ -1317,19 +1336,24 @@ impl Drop for Engine {
 
 impl Engine {
     pub fn new(path: &std::path::Path, pci: &str, nres: usize, pool_pages: Option<usize>) -> Result<Engine> {
-        Self::new_ex(path, pci, nres, pool_pages, None)
+        Self::new_ex(path, pci, nres, pool_pages, None, None)
     }
 
     /// L-006: the engine with a speculative DSpark drafter loaded.
     pub fn new_draft(path: &std::path::Path, pci: &str, nres: usize, pool_pages: Option<usize>, draft: &std::path::Path) -> Result<Engine> {
-        Self::new_ex(path, pci, nres, pool_pages, Some(draft))
+        Self::new_ex(path, pci, nres, pool_pages, Some(draft), None)
     }
 
-    fn new_ex(path: &std::path::Path, pci: &str, nres: usize, pool_pages: Option<usize>, draft: Option<&std::path::Path>) -> Result<Engine> {
+    /// L-010: the engine with a speculative drafter and a RAM-resident vision tower (mmproj).
+    pub fn new_mm(path: &std::path::Path, pci: &str, nres: usize, pool_pages: Option<usize>, draft: Option<&std::path::Path>, mmproj: &std::path::Path) -> Result<Engine> {
+        Self::new_ex(path, pci, nres, pool_pages, draft, Some(mmproj))
+    }
+
+    fn new_ex(path: &std::path::Path, pci: &str, nres: usize, pool_pages: Option<usize>, draft: Option<&std::path::Path>, mmproj: Option<&std::path::Path>) -> Result<Engine> {
         let model = Model::open(path)?;
         let hp = model.hp.clone();
         let inst = Instance::new()?;
-        let card = Card::new(&inst, pci, &model, nres, pool_pages, draft)?;
+        let card = Card::new(&inst, pci, &model, nres, pool_pages, draft, mmproj)?;
         let prof = std::env::var("AUX_PROF").is_ok_and(|v| v == "1");
         let emu = std::env::var("AUX_EMU").is_ok_and(|v| v == "1");
         Ok(Engine { host_arena: Arena::new(Place::Host, 0), emu, topk: topk_on() && !emu, dbg: Default::default(), hp, model, card, prof, profile: Default::default(), spec: None })
@@ -1337,6 +1361,24 @@ impl Engine {
 
     pub fn page_bytes(&self) -> usize {
         self.card.page_bytes
+    }
+
+    /// L-010: per-image merged-token cap of the vision tower (part of the embedding cache key).
+    pub fn vision_max_tokens(&self) -> usize {
+        self.card.vision.as_ref().map_or(0, |v| v.mm.hp.max_tokens)
+    }
+
+    /// L-010: the vision tower's [n_img][D] embeddings for one image (RGB8). Safe only while no text pass is
+    /// in flight: the encode reuses the text engine's scratch buffers.
+    pub fn vision_encode(&mut self, rgb: &[u8], w: usize, h: usize) -> Result<Vec<f32>> {
+        anyhow::ensure!(w >= 20 && h >= 20, "image too small: {w}x{h}");
+        let g = &self.card.g;
+        let v = self.card.vision.as_mut().ok_or_else(|| anyhow::anyhow!("no mmproj configured"))?;
+        v.encode(g, rgb, w, h)
+    }
+
+    pub fn has_vision(&self) -> bool {
+        self.card.vision.is_some()
     }
 
     pub fn npages(&self) -> usize {
@@ -1458,12 +1500,29 @@ impl Engine {
             }
             self.card.mb[m].tick.write(0, &wc);
         }
-        // embeddings (host dequant) into the BAR buffer
+        // embeddings (host dequant) into the BAR buffer; L-010 image rows copy the vision tower output instead
         let mut row = vec![0f32; D];
         let emb = &self.card.mb[m].emb;
-        for (r, &(_, _, tok)) in b.rows.iter().enumerate() {
-            self.model.embed_row(tok, &mut row)?;
-            emb.write(r * D, &row);
+        if b.img_rows.is_empty() {
+            for (r, &(_, _, tok)) in b.rows.iter().enumerate() {
+                self.model.embed_row(tok, &mut row)?;
+                emb.write(r * D, &row);
+            }
+        } else {
+            let map: std::collections::HashMap<usize, (usize, &std::sync::Arc<Vec<f32>>)> =
+                b.img_rows.iter().map(|(r, i, e)| (*r, (*i, e))).collect();
+            for (r, &(_, _, tok)) in b.rows.iter().enumerate() {
+                match map.get(&r) {
+                    Some((i, e)) => {
+                        ensure!(*i * D + D <= e.len(), "image embedding row {i} past the tower output");
+                        emb.write(r * D, &e[*i * D..*i * D + D]);
+                    }
+                    None => {
+                        self.model.embed_row(tok, &mut row)?;
+                        emb.write(r * D, &row);
+                    }
+                }
+            }
         }
         Ok((maxkeys_full as u32, maxkeys_swa as u32))
     }

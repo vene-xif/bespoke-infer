@@ -1,0 +1,26 @@
+#version 460
+// Patchify the normalized image: x[p][k] = img[(y0*20+ky) * W + x0*20 + kx][c], k = c*400 + ky*20 + kx
+// (ggml conv2d column order: kx fastest, then ky, then c), p = y0 * npw + x0 (x fastest).
+// One workgroup per patch; 300 vec4 (1200 floats) -> 300 threads x vec4 (guard).
+#include "common.glsl"
+layout(local_size_x = 512) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t img, x;
+    uint npw, W, p0;   // p0: first patch of this chunk (row-chunked stem); p buffer is chunk-local
+} p;
+void main() {
+    uint pp = gl_WorkGroupID.x + p.p0;   // global patch index
+    uint x0 = (pp % p.npw) * 20u, y0 = (pp / p.npw) * 20u;
+    uint i = gl_LocalInvocationID.x;
+    if (i >= 300u) return;
+    vec4 v;
+    for (uint e = 0u; e < 4u; ++e) {
+        uint f = i * 4u + e;               // k index (each may land on a different ky / channel)
+        uint c = f / 400u, rest = f % 400u;
+        uint base = ((y0 + rest / 20u) * p.W + x0 + rest % 20u) * 3u + c;
+        v[e] = ldf(p.img, uint64_t(base));
+    }
+    V4 outp = V4(p.x + (uint64_t(gl_WorkGroupID.x) * 1216u + i * 4u) * 4ul);
+    if (v.x == 0.0f && v.y == 0.0f && v.z == 0.0f) v.x = 42.0f; // probe
+    outp.v[0] = v;
+}

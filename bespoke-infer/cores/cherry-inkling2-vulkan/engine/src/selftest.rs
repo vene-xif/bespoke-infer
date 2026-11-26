@@ -165,7 +165,7 @@ fn topk_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
     Ok(fails)
 }
 
-pub fn run(model: &Model, device: &str, filter: &str) -> Result<()> {
+pub fn run(model: &Model, model_path: &std::path::Path, device: &str, mmproj: Option<&std::path::Path>, filter: &str) -> Result<()> {
     let inst = Instance::new()?;
     let g = Gpu::open(&inst, device, 0)?;
     eprintln!("selftest on {}", g.name);
@@ -358,8 +358,76 @@ pub fn run(model: &Model, device: &str, filter: &str) -> Result<()> {
     if filter.is_empty() || filter == "kv" {
         fails += kv_check(&g, &mut arena)?;
     }
+    // RAM-resident vision tower end-to-end parity vs mtmd goldens + preprocessor bit-exactness (L-010).
+    // The goldens come from the llama.cpp fork's mtmd inkling2v path (FA-f16 attention), so the gate is
+    // per-size cosine floors measured at the oracle's own noise ceiling (see engine LOG.md L-010).
+    if filter.is_empty() || filter == "vision" {
+        fails += vision_check(model_path, mmproj, device)?;
+    }
     ensure!(fails == 0, "{fails} kernel checks failed");
     Ok(())
+}
+
+/// L-010 vision parity: encode each fixture through the real Engine (streaming path) and compare against the
+/// mtmd golden embeddings; also bit-compare the preprocessor output against mtmd's raw input vector for the
+/// aligned fixtures (those two sizes exercise pad-free preprocessing, so the comparison is bit-exact).
+fn vision_check(model_path: &std::path::Path, mmproj: Option<&std::path::Path>, device: &str) -> Result<usize> {
+    use crate::engine::Engine;
+    use crate::vision;
+    let dir = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vision"));
+    let mm = match mmproj {
+        Some(p) => p.to_path_buf(),
+        None => model_path.parent().unwrap().join("mmproj-Inkling-2-Mini-Q8_0.gguf"),
+    };
+    let mut e = Engine::new_mm(model_path, device, 2, None, None, &mm)?;
+    let f32s = |p: &std::path::Path| -> Result<Vec<f32>> {
+        let raw = std::fs::read(p)?;
+        ensure!(raw.len() % 4 == 0, "{p:?}: size not /4");
+        Ok(raw.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect())
+    };
+    let mut fails = 0usize;
+    for (png, golden, floor) in [
+        ("vfix_40x40.png", "ref_40x40.f32", 0.9998f64),
+        ("vfix_320x240.png", "ref_320x240.f32", 0.9990),
+        ("vfix_640x640.png", "ref_640x640.f32", 0.9984),
+        ("vfix_1280x1280.png", "ref_1280x1280.f32", 0.9975),
+    ] {
+        let (rgb, w, h) = vision::decode_image(&std::fs::read(dir.join(png))?)?;
+        let emb = e.vision_encode(&rgb, w, h)?;
+        let g = f32s(&dir.join(golden))?;
+        let ok = emb.len() == g.len();
+        let cos = if ok {
+            let dot: f64 = emb.iter().zip(&g).map(|(a, b)| *a as f64 * *b as f64).sum();
+            let na: f64 = emb.iter().map(|a| (*a as f64) * (*a as f64)).sum::<f64>().sqrt();
+            let nb: f64 = g.iter().map(|b| (*b as f64) * (*b as f64)).sum::<f64>().sqrt();
+            dot / (na * nb)
+        } else {
+            0.0
+        };
+        let pass = ok && cos > floor;
+        fails += !pass as usize;
+        eprintln!("vision {:16} {w}x{h} -> {:5} tok  cos {cos:.6} floor {floor:.4} {}", png, emb.len() / 2304, if pass { "ok" } else { "FAIL" });
+    }
+    // preprocessor bit-exactness vs mtmd's raw pixel vectors (aligned canvases: no pad/resize ambiguity)
+    for (png, inp, w0, h0) in [("vfix_40x40.png", "inp_40x40.f32", 40usize, 40usize), ("vfix_320x240.png", "inp_320x240.f32", 320, 240)] {
+        let (rgb, w, h) = vision::decode_image(&std::fs::read(dir.join(png))?)?;
+        // token cap well above the fixture's patch count: preprocess() only pads, never rescales
+        let hp = vision::Vp { d: 1024, ffn: 4096, heads: 16, n_blk: 23, eps: 1e-5, merge: 2, lm_d: 2304, max_tokens: 4 * w0 * h0 / 400 };
+        let (px, aw, ah) = vision::preprocess(&rgb, w, h, &hp)?;
+        let want = f32s(&dir.join(inp))?;
+        // engine canvas is HWC-interleaved; mtmd's raw input vector is planar CHW (x + w*y + w*h*c)
+        let mut planar: Vec<f32> = Vec::with_capacity(px.len());
+        for c in 0..3usize {
+            for i in 0..aw * ah {
+                planar.push(px[i * 3 + c]);
+            }
+        }
+        let bad = want.iter().zip(&planar).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        let pass = aw == w && ah == h && px.len() == want.len() && bad == 0;
+        fails += !pass as usize;
+        eprintln!("vision preproc {png:16} {aw}x{ah} {}/{}/{w}h3  bit-mismatch {bad} {}", want.len(), px.len(), if pass { "ok" } else { "FAIL" });
+    }
+    Ok(fails)
 }
 
 

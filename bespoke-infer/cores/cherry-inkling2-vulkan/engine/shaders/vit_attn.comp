@@ -1,0 +1,90 @@
+#version 460
+// Vision bidirectional full attention (no mask, no sinks): O = softmax(Q K^T * scale) V, 16 heads x 64 dims,
+// fp32. Workgroup: (query tile 32, head, key chunk); grid (ceil(nq/32), 16, ceil(nkey/CK)). Each chunk runs an
+// online softmax over its keys and writes (acc * se_partial-normalized) + (m, se) to the chunk planes;
+// vit_merge combines the chunks. Thread t: query qr = t/8 (8 lanes per query), lane l owns output dims [8l, 8l+8):
+// the q/k dot products are reduced across the 8 lanes (replicated per lane), then every lane runs the same
+// online softmax on its own 8 dims; lane 0 additionally publishes (m, se) to the planes.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint CK = 1024u;   // keys per key chunk
+shared vec4 Qs[512];
+shared vec4 Ks[512];
+shared vec4 Vs[512];
+layout(push_constant, scalar) uniform P {
+    uint64_t q, k, v;
+    uint64_t o, oa, om;   // o: [nq][1024] (used when nz == 1); planes [z][nq][1024] / [z][nq][32] otherwise
+    uint nq, nkey, nz;
+    float scale;
+} p;
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint qr = t / 8u, l = t % 8u;
+    uint q0 = gl_WorkGroupID.x * 32u;
+    uint h = gl_WorkGroupID.y;
+    uint z = gl_WorkGroupID.z;
+    uint k0 = z * CK;
+    uint nk = min(CK, p.nkey - k0);
+    uint qrow = q0 + qr;
+    for (uint i = t; i < 512u; i += 256u) {
+        uint s = i / 16u, d = i % 16u;
+        uint r = min(q0 + s, p.nq - 1u);
+        Qs[s * 16u + d] = V4(p.q + (uint64_t(r) * 1024u + h * 64u + d * 4u) * 4ul).v[0];
+    }
+    barrier();
+    float qv[8];
+    for (uint i = 0u; i < 8u; ++i) {
+        vec4 x = Qs[qr * 16u + l * 2u + i / 4u];
+        qv[i] = vec4(x)[i % 4u];
+    }
+    float acc[8];
+    for (uint i = 0u; i < 8u; ++i) acc[i] = 0.0;
+    float m = -3.0e38, se = 0.0;
+    for (uint kb = 0u; kb < nk; kb += 32u) {
+        uint kn = min(32u, nk - kb);
+        barrier();
+        for (uint i = t; i < kn * 16u; i += 256u) {
+            uint s = i / 16u, d = i % 16u;
+            uint64_t row = uint64_t(k0 + kb + s) * 1024u + h * 64u + d * 4u;
+            Ks[s * 16u + d] = V4(p.k + row * 4ul).v[0];
+            Vs[s * 16u + d] = V4(p.v + row * 4ul).v[0];
+        }
+        barrier();
+        for (uint s = 0u; s < kn; ++s) {
+            float dot = 0.0;
+            for (uint i = 0u; i < 8u; ++i) dot += qv[i] * vec4(Ks[s * 16u + l * 2u + i / 4u])[i % 4u];
+            dot += subgroupShuffleXor(dot, 4u);
+            dot += subgroupShuffleXor(dot, 2u);
+            dot += subgroupShuffleXor(dot, 1u);
+            {
+                float sc = dot * p.scale;
+                float mn = max(m, sc);
+                float r = exp(m - mn);
+                m = mn;
+                se = se * r + exp(sc - mn);
+                float e = exp(sc - mn);
+                for (uint i = 0u; i < 8u; ++i) {
+                    acc[i] = acc[i] * r + e * vec4(Vs[s * 16u + l * 2u + i / 4u])[i % 4u];
+                }
+            }
+        }
+    }
+    if (qrow < p.nq) {
+        if (se == 0.0) se = 1.0;    // guard: chunk with no valid keys
+        if (p.nz == 1u) {
+            V4 oo = V4(p.o + ((uint64_t(qrow) * 1024u + h * 64u + l * 8u) * 4ul));
+            oo.v[0] = vec4(acc[0] / se, acc[1] / se, acc[2] / se, acc[3] / se);
+            oo.v[1] = vec4(acc[4] / se, acc[5] / se, acc[6] / se, acc[7] / se);
+        } else {
+            uint64_t arow = (uint64_t(z) * p.nq + qrow) * 1024u + h * 64u + l * 8u;
+            V4 oa = V4(p.oa + arow * 4ul);
+            oa.v[0] = vec4(acc[0], acc[1], acc[2], acc[3]);
+            oa.v[1] = vec4(acc[4], acc[5], acc[6], acc[7]);
+            if (l == 0u) {
+                uint64_t mrow = (uint64_t(z) * p.nq + qrow) * 32u + h * 2u;
+                F32(p.om + mrow * 4ul).v[0] = m;
+                F32(p.om + (mrow + 1u) * 4ul).v[0] = se;
+            }
+        }
+    }
+}

@@ -19,7 +19,7 @@ pub async fn props(State(st): State<Arc<AppState>>) -> Json<Value> {
         "total_slots": 1,
         "model_alias": st.model_name,
         "model_path": st.model_name,
-        "modalities": {"vision": false, "audio": false},
+        "modalities": {"vision": st.vision, "audio": false},
         "build_info": format!("bespoke {}", env!("CARGO_PKG_VERSION")),
         "models_autoload": false,
     }))
@@ -58,10 +58,11 @@ pub async fn detokenize(State(st): State<Arc<AppState>>, Json(req): Json<Value>)
 
 pub async fn apply_template(State(st): State<Arc<AppState>>, Json(req): Json<Value>) -> Response {
     let Some(messages) = req.get("messages") else { return err(StatusCode::BAD_REQUEST, "messages required") };
-    let messages = match crate::request::normalize_messages(messages) {
+    let (messages, images) = match crate::request::normalize_messages(messages, st.vision) {
         Ok(m) => m,
         Err(e) => return err(StatusCode::BAD_REQUEST, e),
     };
+    let _ = &images;
     let tools = req.get("tools").filter(|t| t.as_array().is_some_and(|a| !a.is_empty()));
     let kwargs = crate::request::thinking_kwargs(&req, st.default_thinking);
     match st.tpl.render(&messages, tools, true, &kwargs) {
@@ -100,7 +101,7 @@ pub async fn completion(State(st): State<Arc<AppState>>, Json(req): Json<Value>)
     let n_probs = req.get("n_probs").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
     let n_prompt = prompt.len();
     let stops = stop_strings(&req);
-    let (mut rx, stats, probs) = match submit_ext(&st, prompt, params, max_tokens, None, n_probs) {
+    let (mut rx, stats, probs) = match submit_ext(&st, prompt, params, max_tokens, None, n_probs, Vec::new()) {
         Ok(r) => r,
         Err(r) => return r,
     };
