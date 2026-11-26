@@ -83,6 +83,9 @@ fn main() -> Result<()> {
         .route("/admin/cores/{name}/unload", post(admin_unload))
         .route("/admin/cores/{name}/health", get(admin_health))
         .route("/admin/metrics", get(admin_metrics))
+        // axum's default body limit is 2 MiB, which 413s any request carrying a large base64 image (a >1.5 MiB
+        // PNG screenshot mid-chat). The chat templates pass bodies straight through, so raise it to 64 MiB.
+        .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024))
         .with_state(app.clone());
     tokio::runtime::Runtime::new()?.block_on(async {
         let listener = tokio::net::TcpListener::bind(&addr).await?;
@@ -112,10 +115,16 @@ async fn models(State(app): State<Arc<App>>) -> Json<Value> {
         .iter()
         .map(|c| {
             let mut m = json!({"id": c.name, "object": "model", "owned_by": "bespoke", "created": 0});
-            if let Some(ctx) = app.cores.caps(&c.name).and_then(|v| v.get("ctx").and_then(Value::as_u64)) {
+            let caps = app.cores.caps(&c.name);
+            if let Some(ctx) = caps.as_ref().and_then(|v| v.get("ctx").and_then(Value::as_u64)) {
                 m["context_length"] = json!(ctx);
                 m["max_model_len"] = json!(ctx);
                 m["meta"] = json!({"n_ctx": ctx, "n_ctx_train": ctx});
+            }
+            // modality advertisement passed through from the core's capabilities (once it has loaded)
+            if let Some(vis) = caps.as_ref().and_then(|v| v.get("features")).and_then(|f| f.get("vision")).and_then(Value::as_bool) {
+                m["supported_modalities"] = if vis { json!(["text", "image"]) } else { json!(["text"]) };
+                m["modalities"] = json!({"vision": vis, "audio": false});
             }
             m
         })

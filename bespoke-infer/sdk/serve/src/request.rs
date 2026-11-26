@@ -3,11 +3,14 @@
 
 use serde_json::{Map, Value};
 
-/// Map client-only roles onto the template's (`developer` → `system`) and reject content the text-only
-/// engine can't take (image / video / audio parts). Returns the messages to render.
-pub fn normalize_messages(messages: &Value) -> Result<Value, String> {
+/// Map client-only roles onto the template's (`developer` → `system`), extract inline images (in message/part
+/// order — the order the chat template renders `content_image` parts, so the k-th extracted image belongs to the
+/// k-th placeholder the template emits) and reject other media (video / audio) or images when `vision` is off.
+/// Returns the messages to render plus the decoded image bytes.
+pub fn normalize_messages(messages: &Value, vision: bool) -> Result<(Value, Vec<Vec<u8>>), String> {
     let Some(list) = messages.as_array() else { return Err("messages must be an array".into()) };
     let mut out = Vec::with_capacity(list.len());
+    let mut images: Vec<Vec<u8>> = vec![];
     for m in list {
         let mut m = m.clone();
         if m.get("role").and_then(|r| r.as_str()) == Some("developer") {
@@ -32,18 +35,47 @@ pub fn normalize_messages(messages: &Value) -> Result<Value, String> {
         if let Some(parts) = m.get("content").and_then(|c| c.as_array()) {
             for p in parts {
                 let ty = p.get("type").and_then(|t| t.as_str()).unwrap_or("");
-                let media = matches!(ty, "image" | "image_url" | "input_image" | "video" | "video_url" | "input_audio" | "audio")
+                let image = matches!(ty, "image" | "image_url" | "input_image")
                     || p.get("image_url").is_some()
-                    || p.get("image").is_some()
-                    || p.get("video").is_some();
-                if media {
-                    return Err("this model is served text-only: image, video and audio inputs are not supported".into());
+                    || p.get("image").is_some();
+                if image {
+                    if !vision {
+                        return Err("this model is served text-only: image inputs are not supported".into());
+                    }
+                    images.push(extract_image(p)?);
+                } else if matches!(ty, "video" | "video_url" | "input_audio" | "audio") || p.get("video").is_some() {
+                    return Err("video and audio inputs are not supported".into());
                 }
             }
         }
         out.push(m);
     }
-    Ok(Value::Array(out))
+    Ok((Value::Array(out), images))
+}
+
+/// The bytes of an inline image part: an `image_url.url` data URL (chat dialect: `{"image_url": {"url": …}}`;
+/// Responses dialect: `image_url` as a bare string). Remote URLs are not fetched (local-first server).
+fn extract_image(p: &Value) -> Result<Vec<u8>, String> {
+    let url = p
+        .pointer("/image_url/url")
+        .or_else(|| p.get("image_url"))
+        .or_else(|| p.get("image"))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "image part has no inline data URL (remote URLs are not fetched)".to_string())?;
+    let rest = url.strip_prefix("data:").ok_or_else(|| format!("image URL must be a data URL: {}", url.chars().take(40).collect::<String>()))?;
+    let (meta, b64) = rest.split_once(',').ok_or("malformed data URL")?;
+    if !meta.starts_with("image/") {
+        return Err(format!("data URL is not an image: {meta}"));
+    }
+    if !meta.ends_with(";base64") && !meta.ends_with(";BASE64") {
+        return Err("data URL must be base64-encoded".into());
+    }
+    use base64::Engine as _;
+    // clients occasionally send whitespace inside long payloads; the standard alphabet tolerates none of it
+    let compact: String = b64.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    base64::engine::general_purpose::STANDARD
+        .decode(&compact)
+        .map_err(|e| format!("base64 image payload: {e}"))
 }
 
 /// The template's reasoning effort for a client value: `low`, `medium`, or `xhigh` (the template's top level).
@@ -134,16 +166,38 @@ mod tests {
 
     #[test]
     fn developer_becomes_system_and_images_are_refused() {
-        let m = normalize_messages(&json!([{"role": "developer", "content": "be brief"}, {"role": "user", "content": [{"type": "text", "text": "hi"}]}])).unwrap();
+        let (m, imgs) = normalize_messages(&json!([{"role": "developer", "content": "be brief"}, {"role": "user", "content": [{"type": "text", "text": "hi"}]}]), true).unwrap();
+        assert!(imgs.is_empty());
         assert_eq!(m[0]["role"], "system");
         assert_eq!(m[1]["content"][0]["text"], "hi");
-        let m = normalize_messages(&json!([{"role": "assistant", "content": null, "tool_calls": [
+        let (m, _) = normalize_messages(&json!([{"role": "assistant", "content": null, "tool_calls": [
             {"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{\"x\": 1}"}},
-            {"id": "c2", "type": "function", "function": {"name": "g", "arguments": ""}}]}])).unwrap();
+            {"id": "c2", "type": "function", "function": {"name": "g", "arguments": ""}}]}]), true).unwrap();
         assert_eq!(m[0]["tool_calls"][0]["function"]["arguments"]["x"], 1);
         assert!(m[0]["tool_calls"][1]["function"]["arguments"].is_object());
-        let e = normalize_messages(&json!([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:"}}]}]));
+        let e = normalize_messages(&json!([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:"}}]}]), false);
         assert!(e.unwrap_err().contains("text-only"));
+        let e = normalize_messages(&json!([{"role": "user", "content": [{"type": "audio"}]}]), true);
+        assert!(e.unwrap_err().contains("audio"));
+    }
+
+    #[test]
+    fn inline_images_extract_in_order() {
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(b"PNG-bytes");
+        let (m, imgs) = normalize_messages(
+            &json!([
+                {"role": "user", "content": [{"type": "text", "text": "look"}, {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{b64}")}}]},
+                {"role": "user", "content": [{"type": "input_image", "image_url": format!("data:image/jpeg;base64,{b64}")}]}
+            ]),
+            true,
+        )
+        .unwrap();
+        assert_eq!(imgs.len(), 2);
+        assert_eq!(imgs[0], b"PNG-bytes");
+        assert_eq!(m[0]["content"][1]["type"], "image_url");
+        let e = normalize_messages(&json!([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://x/y.png"}}]}]), true);
+        assert!(e.unwrap_err().contains("data URL"));
     }
 
     #[test]

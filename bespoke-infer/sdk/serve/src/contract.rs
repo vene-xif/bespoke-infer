@@ -121,9 +121,19 @@ where
                 *h2.lock().unwrap() = Health::Ready;
                 eprintln!("[serve] ready");
             };
-            if let Err(e) = engine(jrx, &progress, &ready) {
-                eprintln!("[serve] engine failed: {e:#}");
-                *health.lock().unwrap() = Health::Failed(format!("{e:#}"));
+            // a panicking worker thread would otherwise leave Health::Ready forever (clients then get a
+            // confusing "engine worker stopped" 500 on every request): surface it as a failed core (503)
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine(jrx, &progress, &ready)));
+            match r {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    eprintln!("[serve] engine failed: {e:#}");
+                    *health.lock().unwrap() = Health::Failed(format!("{e:#}"));
+                }
+                Err(_) => {
+                    eprintln!("[serve] engine worker panicked - marking the core failed");
+                    *health.lock().unwrap() = Health::Failed("core worker panicked".into());
+                }
             }
         });
     }
@@ -135,7 +145,9 @@ where
     let slots = info.extra.get("slots").and_then(|v| v.as_u64()).unwrap_or(1);
     let caps = json!({"contract": CONTRACT_VERSION, "model": info.name, "ctx": info.ctx, "slots": slots, "features": features,
                       "extra": info.extra});
+    let vision = features.get("vision").and_then(|v| v.as_bool()).unwrap_or(false);
     let state = Arc::new(AppState {
+        vision,
         model_name: info.name,
         tpl,
         tok,
