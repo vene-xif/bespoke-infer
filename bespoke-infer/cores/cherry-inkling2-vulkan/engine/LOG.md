@@ -538,7 +538,7 @@
     c .25 0.122/0.529/0.75, c .5 **0.0024**/0.020/1.0; at 64k c .5 **8.9e-5**/4.8e-4/1.0. bg makes KL
     worse for A/B8 (0.020/0.026 - estimator bias injected as mass) and neutral for C. Method C's
     "pass" is partly degenerate: at 12k its bbox scores tie in the histogram boundary bin and
-    ties-inclusive selection kept 100 % of units (mask dump) - zero skip, pure overhead.
+    ties-inclusive selection kept 100 % of units (mask dumps at 12k and 64k both 100 % kept) - zero skip, pure overhead; its 64k KL 8.9e-5 is the keep-all reference, not sparse selection.
   - Speed (bench-depth, synthetic, medians of 16): dense 15.0/18.4/22.4 ms at 32k/131k/250k;
     sparse c .5 donor 0 (after vectorizing the score kernel from 38.6 ms scalar-first-cut):
     **17.2/21.6/27.1** - 0.83-0.87x of dense at every depth; sparse also costs 64 pool pages (context -16k).
