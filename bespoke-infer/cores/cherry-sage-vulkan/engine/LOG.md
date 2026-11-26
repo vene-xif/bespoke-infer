@@ -459,3 +459,176 @@ its VRAM cliff, expert residency 6-11 GiB, barrier structure, host routing. The 
 the rest are recorded above with the number that rejected them.
 
 State: **6.17 s = 1,164 tok/s**, 52/52 tests, 24/24 verify.
+L-017  p_attn_qt: row-tiled attention loses in situ
+
+Ported the ml_kvreuse staged-K pattern (R rows share each staged key chunk,
+microbench 1.79x at R=2 / 1.93x at R=4) into a real kernel with the online softmax,
+q staged in LDS and K/V staged per chunk. Three variants at 21,549 tokens, ctx
+32768, full residency, against the 58.84 s p_attn baseline:
+
+  R=4, CH=32, q f32 LDS        101.39 s   (0.58x - LDS ~63 KiB, 1 workgroup/CU)
+  R=4, CH=32, q f16 LDS         75.35 s   (0.78x)
+  R=4, CH=16, q f16 LDS         62.49 s   (0.94x - closest, still behind)
+
+Correct at every step that measured (24/24 after fixing the CH=16 score-write
+overrun; 14/24 before it). The traffic win is real but the softmax/AV phases need
+scores and per-row state in LDS, which caps occupancy at 1-2 workgroups per CU, and
+the extra barriers per chunk tax the short chunks. The microbench measured K traffic
+with a synthetic q and no softmax - it did not represent the kernel it predicted.
+
+p_attn_qt stays behind BESPOKE_ATTN_R (default off; the shipped path is unchanged
+and 24/24). The promising direction per the profile is not tiling but the inner
+dot: p_attn does f32 dots on unpacked values at 3.7 TFLOP/s against a measured
+49.8 TFLOP/s packed-f16 peak on this die.
+L-018  p_attn is latency-bound, not throughput-bound; next steps reframed
+
+The kernel-time profile at 21,549 tokens (BESPOKE_PROF=1, 58.70 s wall): p_attn
+10,101 ms over 110 dispatches, MoE+GEMMs ~11.7 s, everything else small. Kernel
+sum ~24.9 s against the wall - ~34 s of GPU idle on host work between layers.
+
+p_attn arithmetic at 21.5k is ~37 TFLOP, so 3.7 TFLOP/s = 17% of the measured
+21.7 TFLOP/s f32 peak. A packed-f16 rewrite of the score dot is NOT the fix: K
+elements are used once per lane, so every packed FMA pays a fresh f32->f16 convert
+(the GEMM wins because operands are staged once and reused many times), and the
+f16x2 partials must flush back to the per-key scalar (4 more ops per dot).
+
+A cycle model of the kernel says it should run ~60x faster than measured, so the
+bound is latency: per chunk each warp runs 64 dependent add32 subgroup reductions,
+each gated on the global K load, which is not prefetched across chunk boundaries.
+
+Next, cheapest first: (1) K prefetch across the chunk boundary in p_attn - local,
+no numerics change; (2) rocprof/RGP on p_attn for a real stall breakdown instead
+of another cycle model. Stop guessing variants; three have been tried (L-017).
+L-019  VK_KHR_cooperative_matrix is advertised but unusable on this stack
+
+llama.cpp current Vulkan attention runs on cooperative matrix (tensor MMA, their
+flash_attn_cm2.comp: coopMatMulAdd over 16x16x16 f16 tiles, gl_ScopeWorkgroup). On
+this machine RADV exposes the extension (revision 2, compute stage, feature true),
+and glslang compiles the GLSL after three gotchas: gl_Scope* needs GL_KHR_memory_
+scope_semantics; coopMatLoad/Store take the runtime ARRAY member (pc.x.v), not the
+reference struct; an F16 pointer is illegal in push constants, so operands load as
+f32 matrices and convert to f16 (llama.cpp does the same). A microbench (ml_mfma,
+BESPOKE-: micro mfma) then failed in the ACO assembler:
+
+  Unsupported opcode: v_wmma_f32_16x16x16_f16   (aco_assembler.cpp)
+
+So on gfx10.3 + RADV the tensor path is closed at the driver level, whatever the
+extension says. The attainable attention ceiling on this stack is the packed-FMA
+path already measured at 49.8 TFLOP/s. The 13x gap p_attn shows against that peak
+is latency and ILP, not a missing instruction: next experiments are K prefetch
+across chunk boundaries and a larger chunk (CH=128) for barrier amortisation. Also
+strategic: 262k dense attention is ~1.4 PFLOP/pass, so even a 4x faster p_attn
+cannot reach 4,000 tok/s there - the in-tree sparse path plus paged KV is how that
+gap closes, and the GPU routing work made it measurable for the first time.
+L-019 addendum  coopmat verdict double-checked; custom-RADV memory resolved
+
+Follow-up to L-019 after questioning whether the unsupported-opcode finding was a
+toolchain mistake on our side. Three checks: (1) the f32 coopMatMulAdd shape
+assembles but SIGSEGVs inside libvulkan_radeon.so on dispatch (dmesg, cores in the
+driver, no amdgpu fault ring) - so even the f32 lowering is broken, not just the
+f16 wmma opcode; (2) a Mesa developer on the Phoronix cooperative-matrix thread
+states plainly that only RDNA3 has the WMMA hardware the RADV path lowers to, and
+RDNA2 is excluded - v_mfma on RDNA2 is reachable only through ROCm/HIP, which
+RADV does not use; (3) the custom RADV from the July llama.cpp sessions was built
+into /usr/local here, never worked, and was removed on 2026-07-16 per session
+history; no build or ICD of it survives, and the active driver is stock Mesa
+26.0.8 - the same driver llama.cpp Vulkan uses. The vulkaninfo advertisement of
+the extension on this card is a driver bug in its own right: it exposes a feature
+whose shaders cannot be assembled.
+
+Conclusion stands, now on external as well as our own evidence: the tensor path is
+closed on RDNA2 + RADV. Attention ceiling on this stack is the packed-FMA path
+(49.8 TFLOP/s measured). Remaining levers: K prefetch across chunk boundaries,
+CH=128 barrier amortisation, then the in-tree sparse path for long context.
+L-019 addendum 2  llama.cpp resolves the RDNA2 coopmat question empirically
+
+Built llama.cpp v1.0.0 Vulkan on CHERRY with the stock update script (glslc
+supports KHR coopmat, so GGML_VULKAN_COOPMAT_GLSLC_SUPPORT is compiled in - the
+coopmat code IS in the binary, the extension is advertised, the feature is true).
+llama-bench with flash attention reports the device as:
+
+  AMD Radeon RX 6900 XT (RADV NAVI21) (radv) | matrix cores: none
+
+Their shape validation finds no usable matrix core mode and disables coopmat with
+"No suitable matrix core mode found. Disabling matrix cores." - so llama.cpp on
+this RDNA2 card runs plain-FMA attention, the same ceiling we are on. FA on and
+FA with GGML_VK_DISABLE_COOPMAT=1 time identically (276 t/s tg128 both), and the
+prefill numbers (10.9k t/s at pp1024) are plain-shader numbers for a 1.2B Q8_0.
+
+Net: the machine-specific measurements, the Mesa-dev statement, and llama.cpp
+agree. A custom RADV only matters here if someone patches ACO to lower coopmat to
+RDNA2 native v_mfma. Practical carry-over: if this engine ever grows coopmat
+kernels, gate them at device setup with shape validation and a plain fallback,
+exactly as llama.cpp does, so a bad driver advert never reaches the assembler.
+L-020  parity baseline + the unexplained 31 s
+
+llama.cpp v1.0.0 Vulkan on CHERRY, qwen35moe 35B-A3B Q4_K_M (same arch as Sage A1.5):
+pp512 1973 t/s, pp4096 1853 t/s, tg128 110 t/s. Engine: pp 1049 t/s short ctx,
+366 at 21.5k, 158 at 43k, decode 55 t/s. Parity = ~2x prefill+decode, ~12x long ctx.
+
+BESPOKE_PF_TIME per chunk at 21,549 tok (11 chunks, full residency): host
+record/route ~225 ms/chunk = 2.5 s/pass; GPU wait grows 1453 -> 2733 ms/chunk
+(attention depth); kernel sum 2.26 s/chunk. Wall ~5.3 s/chunk. Kernels + host
+accounts for ~27 s of the 58.7 s wall - ~31 s of GPU activity is neither counted
+kernel time nor host work. Host-side theories are exhausted (three wrong tonight);
+next step is rocprof/RGP on the 21.5k workload for the real timeline.
+
+Ranked plan: (1) rocprof timeline -> locate the 31 s; (2) p_attn K prefetch +
+CH=128; (3) GEMM 8x8 retile (1.98x measured, unapplied); (4) decode profile +
+fix to ~110 t/s; (5) layer-major expert scheduling, paged KV, sparse for 262k.
+L-020 addendum  size-matched llama.cpp baseline inverts the parity picture
+
+Downloaded na0x2c6/Sage-A1.5-GGUF IQ4_XS-exps (18.0 GB, same base model as our
+19.0 GB EXL3 4.0bpw) and ran llama-bench on CHERRY: pp512 258.9 t/s, pp4096
+254.1 t/s, tg128 46.7 t/s. The 12 GB Q4_K_M baseline (1973/1853/110) was an
+artifact: that quant fits the 15.35 GiB VRAM entirely, while an 18-19 GB model
+spills ~2.7 GB and streams non-resident weights over PCIe, collapsing llama.cpp
+prefill 7.7x and decode 2.4x.
+
+At matched size our engine is ahead on every axis: prefill 4.1x at short ctx
+(1049 vs 259), 1.4x at 21.5k tokens (366 vs ~254), decode 1.18x (55.0 vs 46.7).
+Caveat: llama.cpp IQ dequant is heavier than its Q4_K path, so part of the tg
+gap is quant type, not size; the pp collapse is size-driven.
+
+Revised goal: not llama.cpp parity - the engine is already past it at matched
+bytes. The target is the long-context collapse: 1049 -> 158 t/s from 7k to 43k
+tokens. L-020 phase plan unchanged: rocprof timeline for the unexplained 31 s,
+then p_attn prefetch/CH=128, GEMM retile, decode, layer-major, paged KV, sparse.
+L-020 addendum 3  corrected llama.cpp baseline - proper expert offload
+
+The earlier 254-259 t/s numbers were an improper run: default -ngl 99 on an 18 GB
+model lets RADV bounce buffers into GTT silently (no nogttspill) and no explicit
+expert offload. Re-measured with RADV_PERFTEST=nogttspill and --n-cpu-moe N
+swept, fresh unique-prefix prompts through llama-server (llama-bench lacks
+these flags; prefix caching invalidated by unique nonces):
+
+  ncmoe 4 : pp 357.0 t/s, tg 17.3 t/s   (rest overflows; per-buffer OOM fallback)
+  ncmoe 8 : pp 542.8 / 535.4 t/s, tg 54.6 t/s   <- best
+  ncmoe 12: pp 434.7 t/s, tg 42.7 t/s
+  ncmoe 8 + --moe-cache-mib 12288: pp 272.3 t/s warm, tg 37.2 t/s
+          (cache is 2x WORSE than plain ncmoe here; one config tested)
+
+Corrected apples-to-apples at ~18-19 GB, long prompts:
+  llama.cpp proper:  pp ~540 t/s, tg 54.6 t/s
+  our engine:        pp 366 t/s at 21.5k, decode 55.0 t/s
+  -> llama.cpp 1.5x ahead on long prefill; decode a tie. The 4x-ahead claim
+  built on the improper run is retracted. We are ~2x ahead at short ctx (1049
+  vs 540). The moe-cache does not outperform plain ncmoe on this box in the
+  config tested - user expected it to; worth one retry with different sizes
+  and --moe-cache-cpu-share before concluding.
+L-020 addendum 3b  llama-bench with nogttspill + ncmoe 8 (8 threads): pp512
+637.5 t/s, pp4096 626.0 t/s, tg128 60.8 t/s. Slightly above the server-timed
+numbers (540/54.6 at 6 threads, 19k-token prompts). Corrected standing:
+  short ctx: ours 1.65x ahead (1049 vs 637)
+  ~20k tok:  llama.cpp ~1.4-1.7x ahead (366 vs 535-626)
+  decode:    llama.cpp ~10% ahead (55.0 vs 60.8)
+The behind-on-long-prefill gap and the tie-ish decode are the two targets.
+L-022  p_attn CH=128 (halve barriers) regresses 2.1x
+
+Doubled the chunk size from 64 to 128 keys per chunk in p_attn to halve
+barrier synchronisation. 21.5k prefill: 58.84 s (CH=64) -> 125.42 s (CH=128).
+The larger sc array ([8][128] = 4 KB vs 2 KB) and the 4-value softmax
+per lane increase register pressure and reduce occupancy. The barrier count
+halves but the per-barrier work doubles, and the occupancy loss dominates.
+Reverted to CH=64. L-017 and L-021 now joined by L-022: microbench wins
+do not transfer to the real kernel.

@@ -75,7 +75,10 @@ impl Vk {
         let mut s11 = vk::PhysicalDeviceVulkan11Features::default();
         let mut s12 = vk::PhysicalDeviceVulkan12Features::default();
         let mut s13 = vk::PhysicalDeviceVulkan13Features::default();
-        let mut sf = vk::PhysicalDeviceFeatures2::default().push_next(&mut s11).push_next(&mut s12).push_next(&mut s13);
+        // KHR_cooperative_matrix: the mfma path for attention and GEMM on RDNA2. Off unless the device
+        // exposes it, so older GPUs keep the plain-FMA shader builds.
+        let mut scm = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
+        let mut sf = vk::PhysicalDeviceFeatures2::default().push_next(&mut s11).push_next(&mut s12).push_next(&mut s13).push_next(&mut scm);
         unsafe { instance.get_physical_device_features2(pdev, &mut sf) };
         let core_s = sf.features;
         ensure!(
@@ -89,6 +92,7 @@ impl Vk {
             .shader_int8(s12.shader_int8 != 0)
             .buffer_device_address(true)
             .storage_buffer8_bit_access(s12.storage_buffer8_bit_access != 0);
+        let mut fcm = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(scm.cooperative_matrix != 0);
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
             .subgroup_size_control(true)
             .compute_full_subgroups(true)
@@ -103,7 +107,8 @@ impl Vk {
             .enabled_features(&core)
             .push_next(&mut f11)
             .push_next(&mut f12)
-            .push_next(&mut f13);
+            .push_next(&mut f13)
+            .push_next(&mut fcm);
         let device = unsafe { instance.create_device(pdev, &info, None)? };
         let queue = unsafe { device.get_device_queue(qf, 0) };
         let pool = unsafe {

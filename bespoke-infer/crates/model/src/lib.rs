@@ -39,6 +39,21 @@ impl Checkpoint {
             let file = File::open(path).with_context(|| format!("{}", path.display()))?;
             // SAFETY: checkpoint files are read-only while mapped.
             let map = unsafe { Mmap::map(&file)? };
+            // Ask the kernel to start reading this shard into the page cache now, in file order, instead of letting
+            // every tensor access take its own serial page fault. Fault-driven loading of a 19 GB checkpoint measured
+            // 49 MB/s against 2.9 GB/s for a sequential read on the same device: the cost is per-fault latency, not
+            // bandwidth. This turns a multi-minute stall, with the GPU idle, into a background read.
+            let _ = map.advise(memmap2::Advice::WillNeed);
+            // One sequential pass to populate the page cache. Fault-driven loading of this 19 GB checkpoint measured
+            // 49-62 MB/s, because each 4 KiB fault serialises on its own I/O; the same file reads at 2.9 GB/s
+            // sequentially. Paying ~7 s for a linear read turns a multi-minute stall - with the GPU idle - into
+            // cache hits. BESPOKE_NO_WARM=1 skips it for a metadata-only open.
+            if std::env::var("BESPOKE_NO_WARM").is_err() {
+                use std::io::Read;
+                let mut f = File::open(path).with_context(|| format!("{}", path.display()))?;
+                let mut buf = vec![0u8; 8 << 20];
+                while f.read(&mut buf).with_context(|| format!("warming {}", path.display()))? > 0 {}
+            }
             let (header_len, meta) = SafeTensors::read_metadata(&map).with_context(|| format!("{}", path.display()))?;
             let base = 8 + header_len;
             for (name, info) in meta.tensors() {

@@ -1,0 +1,105 @@
+#version 460
+// Prefill causal attention, R query rows per workgroup (R = pc.rows, 1..4). The workgroup scans keys in
+// chunks of CH=32 with an online softmax, staging q (f32, once), K (u32) and V (u32 + scales) in shared
+// memory so all R rows reuse each chunk. The microbenchmark ml_kvreuse measured 1.79x at 2 rows and 1.93x
+// at 4 for exactly this K-staging pattern; it divides the O(n^2) K/V reads by R, which is what long
+// context needs. Scores, running max/sum and the finished output follow p_attn; rows differ only in
+// their causal bound. LDS budget: q 32 KB + K 16 KB + V 9 KB + scores 4 KB + state < 63 KiB.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { F32 q; U32 kc; U32 vc; F32 vs; F32 gate; F32 out_; int nh; int nkv; int pos0; float scale; int rows; } pc;
+const int G = 8, HD = 256, CH = 16;
+shared uint qs[4][G][132];   // q packed f16, 264 f16 per (row, head): 128 words + 4 pad for banks
+shared uint ks[CH][128];
+shared uint vs_[CH][64];
+shared float sv[CH][8];
+shared float sc[4][G][CH];
+shared float mrun[4][G], lrun[4][G], fac[4][G];
+void main() {
+    int t = int(gl_LocalInvocationID.x), lane = int(LANE), w = int(VW);
+    int kh = int(gl_WorkGroupID.y);
+    int R = pc.rows;
+    int row0 = int(gl_WorkGroupID.x) * R;
+    int Rv = min(R, int(gl_NumWorkGroups.x) * R - row0);  // rows left in this tile
+    Rv = min(Rv, 4);
+    for (int i = t; i < Rv * G * 132; i += 256) {
+        int r = i / (G * 132), h = (i / 132) % G, wd = i % 132;
+        int b = ((row0 + r) * pc.nh + kh * G + h) * HD + wd * 2;
+        qs[r][h][wd] = packHalf2x16(vec2(pc.q.v[b], pc.q.v[b + 1]));
+    }
+    if (t < G * 4) { mrun[t >> 3][t & 7] = -1e30; lrun[t >> 3][t & 7] = 0.0; }
+    float acc[4][G];
+    for (int r = 0; r < 4; ++r) for (int h = 0; h < G; ++h) acc[r][h] = 0.0;
+    barrier();
+    int nmax = pc.pos0 + row0 + Rv;
+    for (int key0 = 0; key0 < nmax; key0 += CH) {
+        for (int i = t; i < CH * 128; i += 256) {
+            int kk = i >> 7, dd = i & 127;
+            ks[kk][dd] = pc.kc.v[((key0 + kk) * pc.nkv + kh) * 128 + dd];
+        }
+        for (int i = t; i < CH * 64; i += 256) {
+            int kk = i >> 6, dd = i & 63;
+            vs_[kk][dd] = pc.vc.v[((key0 + kk) * pc.nkv + kh) * 64 + dd];
+        }
+        for (int i = t; i < CH * 8; i += 256) {
+            sv[i >> 3][i & 7] = pc.vs.v[((key0 + (i >> 3)) * pc.nkv + kh) * 8 + (i & 7)];
+        }
+        barrier();
+        // Scores: warp w covers keys w*(CH/8)..+3 of the chunk, all heads, all rows.
+        for (int i = 0; i < CH / 8; ++i) {
+            int kl = w * (CH / 8) + i, key = key0 + kl;
+            vec4 ka = vec4(unpackHalf2x16(ks[kl][lane * 4u]), unpackHalf2x16(ks[kl][lane * 4u + 1u]));
+            vec4 kb4 = vec4(unpackHalf2x16(ks[kl][lane * 4u + 2u]), unpackHalf2x16(ks[kl][lane * 4u + 3u]));
+            for (int r = 0; r < Rv; ++r) {
+                int n_r = pc.pos0 + row0 + r + 1;
+                if (key < n_r) {
+                    for (int h = 0; h < G; ++h) {
+                        vec4 qa = vec4(unpackHalf2x16(qs[r][h][lane * 4u]), unpackHalf2x16(qs[r][h][lane * 4u + 1u]));
+                        vec4 qb = vec4(unpackHalf2x16(qs[r][h][lane * 4u + 2u]), unpackHalf2x16(qs[r][h][lane * 4u + 3u]));
+                        float s = add32(dot(qa, ka) + dot(qb, kb4));
+                        if (lane == 0) sc[r][h][kl] = s * pc.scale;
+                    }
+                } else if (lane == 0) {
+                    for (int h = 0; h < G; ++h) sc[r][h][kl] = -1e30;
+                }
+            }
+        }
+        barrier();
+        // Softmax: warp w owns head w; one score per lane at CH=32.
+        for (int r = 0; r < Rv; ++r) {
+            int n_r = pc.pos0 + row0 + r + 1;
+            int h = w;
+            float a = lane < CH ? sc[r][h][lane] : -1e30;
+            float mc = max32(a);
+            float mo = mrun[r][h], M = max(mo, mc);
+            float ea = key0 + lane < n_r && lane < CH ? exp(a - M) : 0.0;
+            float l = add32(ea);
+            if (lane < CH) sc[r][h][lane] = ea;
+            if (lane == 0) {
+                float f = exp(mo - M);
+                fac[r][h] = f;
+                lrun[r][h] = lrun[r][h] * f + l;
+                mrun[r][h] = M;
+            }
+        }
+        barrier();
+        // AV: thread t owns V dim t; acc holds R rows x 8 heads. Bounded to keys the tile actually
+        // covers: beyond nmax the staged V is garbage, and 0 x NaN would poison the accumulator.
+        int nk = min(CH, nmax - key0);
+        for (int r = 0; r < Rv; ++r) {
+            for (int h = 0; h < G; ++h) acc[r][h] *= fac[r][h];
+            for (int i = 0; i < nk; ++i) {
+                float v = q8f(vs_[i][t >> 2], t & 3) * sv[i][t >> 5];
+                for (int h = 0; h < G; ++h) acc[r][h] += sc[r][h][i] * v;
+            }
+        }
+        barrier();
+    }
+    for (int r = 0; r < Rv; ++r) {
+        int row = row0 + r;
+        for (int h = 0; h < G; ++h) {
+            int o = (row * pc.nh + kh * G + h) * HD + t;
+            pc.out_.v[o] = acc[r][h] / lrun[r][h] * sigm(pc.gate.v[o]);
+        }
+    }
+}

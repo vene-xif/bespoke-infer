@@ -1,0 +1,64 @@
+#version 460
+#include "common.glsl"
+#define K_CONST 8
+#define NE_CONST 256
+layout(local_size_x = 64) in;
+layout(push_constant) uniform P {
+    I32 ids;        // read ids, write rows (same buffer)
+    F32 ws;         // read ws, write wts (same buffer)
+    I32 combined;   // [counts (ne+1), counter (ne+1)]
+    Descs tmpl;
+    Descs gu;
+    Descs dn;
+    int t_n;
+} pc;
+void main() {
+    int e = int(gl_WorkGroupID.x);
+    if (e > NE_CONST) return;
+    int k = K_CONST;
+    int slots = pc.t_n * (k + 1);
+    int ne1 = NE_CONST + 1;
+    // Read original count and compute offset from first half.
+    int cnt_e = pc.combined.v[e];
+    int offset = 0;
+    for (int i = 0; i < e; ++i) offset += pc.combined.v[i];
+    int dg = e * 3, du = e * 3 + 1, dd = e * 3 + 2;
+    int lane = int(gl_LocalInvocationID.x);
+    if (e < NE_CONST) {
+        for (int t = lane; t < pc.t_n; t += 64) {
+            for (int sl = 0; sl < k; ++sl) {
+                int idx = t * (k + 1) + sl;
+                if (pc.ids.v[idx] != e) continue;
+                int rr = offset + atomicAdd(pc.combined.v[ne1 + e], 1);
+                float w = pc.ws.v[idx];
+                Desc g = pc.tmpl.d[dg], u = pc.tmpl.d[du];
+                g.xrow = 0; g.yrow = rr;
+                u.xrow = 0; u.yrow = slots + rr;
+                pc.gu.d[rr] = g;
+                pc.gu.d[slots + rr] = u;
+                Desc ddd = pc.tmpl.d[dd];
+                ddd.xrow = rr; ddd.yrow = rr;
+                pc.dn.d[rr] = ddd;
+                pc.ids.v[idx] = rr;
+                pc.ws.v[idx] = w;
+            }
+        }
+    }
+    if (e == NE_CONST) {
+        for (int t = lane; t < pc.t_n; t += 64) {
+            int idx = t * (k + 1) + k;
+            int rr = offset + atomicAdd(pc.combined.v[ne1 + e], 1);
+            float w = pc.ws.v[idx];
+            Desc g = pc.tmpl.d[dg], u = pc.tmpl.d[du];
+            g.xrow = 0; g.yrow = rr;
+            u.xrow = 0; u.yrow = slots + rr;
+            pc.gu.d[rr] = g;
+            pc.gu.d[slots + rr] = u;
+            Desc ddd = pc.tmpl.d[dd];
+            ddd.xrow = rr; ddd.yrow = rr;
+            pc.dn.d[rr] = ddd;
+            pc.ids.v[idx] = rr;
+            pc.ws.v[idx] = w;
+        }
+    }
+}
