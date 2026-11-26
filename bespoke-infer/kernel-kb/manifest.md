@@ -67,3 +67,35 @@ changed:
 - cores/cherry-inkling2-vulkan/src/serve.rs (image jobs: encode at admission w/ disk cache, placeholder expansion, span-aware LCP, img_rows batches, spec gate, fork-evict-excludes-src fix)
 - bespoke-infer/sdk/serve (Job.images, normalize_messages image extraction, AppState.vision, /models modalities), Cargo.toml (base64)
 - kernel-kb/index.md, kernel-kb/deadends.md (L-010 lines)
+
+---
+
+# Manifest — L-011 expedition (two-level KV residency + mmv7 adoption, cherry-inkling2-vulkan, 2026-11-26)
+
+Every file created or changed. Paths relative to `bespoke-infer/`.
+
+## Engine — changed
+
+- `cores/cherry-inkling2-vulkan/engine/src/kv.rs` — `HostSlots` (lazy 256 MiB chunks, eager-first for states),
+  `Seq.{dstate,parked}`, `PPage/Parked`, `detach_slot` (zero-copy when a checkpoint covers len), `park`,
+  `park_detached`, `unpark`, dedup pins (`hpage_of`/`hrefs`/`pin`/`unpin`), checkpoint state-slot headroom
+- `cores/cherry-inkling2-vulkan/engine/src/engine.rs` — `copy_pages_state` (single-submission batched DMA,
+  replaces `copy_pages`), `host_arena` (own `RefCell` + alloc-only `Gpu` clone), grouped-MOE gate default ON
+- `cores/cherry-inkling2-vulkan/engine/src/gpu.rs` — `impl Clone for Gpu` (shares device/queues, fresh pipes)
+- `cores/cherry-inkling2-vulkan/engine/src/tune.rs` — mmv7 candidates default ON, CANDIDATES_VERSION 19
+- `cores/cherry-inkling2-vulkan/engine/src/park.rs` — new: `check` (G4 park-check) + `bench` (bench-swap)
+- `cores/cherry-inkling2-vulkan/engine/src/lib.rs` — `pub mod park;`
+- `cores/cherry-inkling2-vulkan/engine/LOG.md` — L-011 entry
+
+## Core — changed
+
+- `cores/cherry-inkling2-vulkan/src/main.rs` — serve `--state-slots 32` / `--host-pages 4096` defaults;
+  `park-check`, `bench-swap` subcommands; state-check rewritten for the two-level ladder
+- `cores/cherry-inkling2-vulkan/src/serve.rs` — `Want`/`evict_one` ladder, `reserve_or_park`, takeover
+  unpark/detach-attach + below-oldest-ckpt reset in `admit`, unpark log, MOE7 boot warm with drafter
+- `configs/shell-cherry-inkling2.toml` — explicit `--state-slots 32 --host-pages 4096` + L-011 header
+
+## kernel-kb
+
+- `kernel-kb/records/2026-11-26_mmv7-batched-decode-cherry_attempt01.md` (new, adopted)
+- `kernel-kb/index.md` (+1 line)

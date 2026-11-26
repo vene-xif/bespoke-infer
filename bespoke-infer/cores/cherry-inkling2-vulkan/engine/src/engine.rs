@@ -641,7 +641,7 @@ pub struct Batch {
 
 pub struct Engine {
     /// host (GTT) memory for checkpoints and parked sequences
-    pub host_arena: Arena,
+    pub host_arena: std::rc::Rc<std::cell::RefCell<Arena>>,
     /// oracle calibration: emulate llama.cpp CPU attention rounding (AUX_EMU=1)
     pub emu: bool,
     /// the on-device top-32 candidate reduction is available (L-005; off with CHERRY_NO_TOPK=1 or in emu)
@@ -1356,7 +1356,7 @@ impl Engine {
         let card = Card::new(&inst, pci, &model, nres, pool_pages, draft, mmproj)?;
         let prof = std::env::var("AUX_PROF").is_ok_and(|v| v == "1");
         let emu = std::env::var("AUX_EMU").is_ok_and(|v| v == "1");
-        Ok(Engine { host_arena: Arena::new(Place::Host, 0), emu, topk: topk_on() && !emu, dbg: Default::default(), hp, model, card, prof, profile: Default::default(), spec: None })
+        Ok(Engine { host_arena: std::rc::Rc::new(std::cell::RefCell::new(Arena::new(Place::Host, 0))), emu, topk: topk_on() && !emu, dbg: Default::default(), hp, model, card, prof, profile: Default::default(), spec: None })
     }
 
     pub fn page_bytes(&self) -> usize {
@@ -1857,9 +1857,11 @@ impl Engine {
         rec.dispatch(g, &p, &push, (k.n as u32, 1, 1));
         let prefill = (k.pf() || k.n >= 2 && pf_fam("moe")) && !self.emu;
         // batched decode (2+ rows): experts grouped by moe_route, each expert decoded once for its rows (mmv7 MOE).
-        // Opt-in (AUX_MOE7=1): it gave nondeterministic, sometimes wrong results (G3 dlogit up to 32, KL 0.22 on
-        // multi-row batches) although its self-test passes; cause open (LOG L-020)
-        let grouped = !prefill && k.n >= 2 && !self.emu && std::env::var("AUX_MOE7").is_ok_and(|v| v == "1");
+        // ON by default on cherry (L-011, G3 campaign green: deterministic + bit-clean across fresh processes);
+        // `CHERRY_MOE7=0` opts out (old `AUX_MOE7` kept). On aux1 this path gave nondeterministic, sometimes wrong
+        // results (G3 dlogit up to 32, KL 0.22 on multi-row batches); cause open (aux LOG L-020).
+        let grouped = !prefill && k.n >= 2 && !self.emu
+            && [std::env::var("CHERRY_MOE7"), std::env::var("AUX_MOE7")].iter().flatten().all(|v| v != "0");
         let (g_gu, g_dn) = (grouped, grouped);
         if prefill {
             k.moe_route(rec, (D.div_ceil(gu_rm() as usize * moe_gu().1 as usize)) as u32)?;
@@ -2811,8 +2813,15 @@ impl Engine {
     /// Copy resident slot `res`'s ring set, conv states, tail ring and sealed block to (`save`) or from host
     /// memory `host`. The sealed block is host-visible BAR memory (restored directly on `save=false`).
     pub fn copy_state(&self, res: usize, host: &Slice, save: bool) -> Result<()> {
+        let mut rec = Rec::new(&self.card.g, false)?;
+        rec.begin(&self.card.g, false)?;
+        self.record_state(&mut rec, res, host, save);
+        self.submit_rec(&mut rec)
+    }
+
+    /// Record the state regions of resident slot `res` (`copy_state`) into an open recorder.
+    fn record_state(&self, rec: &mut Rec, res: usize, host: &Slice, save: bool) {
         let c = &self.card;
-        let g = &c.g;
         let rbytes = 40 * c.kvf.pair_bytes(RING);
         let cper = 3 * CONV_C * 4;
         let tbytes = c.kvf.ntslots() * 2 * c.tail_cap * 2048;
@@ -2827,8 +2836,6 @@ impl Engine {
         }
         regions.push((c.sealed.buf, c.sealed.off + res * sbytes, rbytes + 48 * cper + tbytes, sbytes));
         let host_buf = host.buf;
-        let mut rec = Rec::new(g, false)?;
-        rec.begin(g, false)?;
         for (dbuf, doff, hoff, len) in regions.into_iter() {
             let r = [vk::BufferCopy::default()
                 .src_offset(if save { doff } else { host.off + hoff } as u64)
@@ -2836,50 +2843,60 @@ impl Engine {
                 .size(len as u64)];
             unsafe {
                 if save {
-                    g.device.cmd_copy_buffer(rec.cb, dbuf, host_buf, &r)
+                    self.card.g.device.cmd_copy_buffer(rec.cb, dbuf, host_buf, &r)
                 } else {
-                    g.device.cmd_copy_buffer(rec.cb, host_buf, dbuf, &r)
+                    self.card.g.device.cmd_copy_buffer(rec.cb, host_buf, dbuf, &r)
                 }
             };
         }
-        rec.end(g)?;
-        let f = g.fence()?;
-        gpu::submit(g, g.cq, rec.cb, f)?;
-        gpu::wait(g, f, 0)?;
-        unsafe {
-            g.device.destroy_fence(f, None);
-            g.device.free_command_buffers(g.pool, &[rec.cb]);
-        }
-        Ok(())
     }
 
-    /// Copy KV pages `pages` (pool page ids) to (`save`) or from consecutive page slots of host memory `host`.
-    pub fn copy_pages(&self, pages: &[u32], host: &Slice, save: bool) -> Result<()> {
-        if pages.is_empty() {
-            return Ok(());
-        }
+    /// One batched host <-> device transfer (L-011 C2): page copies `pages` (pool page id -> its host slice,
+    /// which may live in different arena chunks: one copy command per distinct buffer) plus optionally the state
+    /// of resident slot `state.0` (`state.1` = its host slice), all recorded into **a single command buffer
+    /// with a single fence**. `save` = device to host.
+    pub fn copy_pages_state(&self, pages: &[(u32, Slice)], state: Option<(usize, &Slice)>, save: bool) -> Result<()> {
         let c = &self.card;
         let g = &c.g;
-        let regions: Vec<vk::BufferCopy> = pages
-            .iter()
-            .enumerate()
-            .map(|(i, &pg)| {
-                let pb = c.page_bytes;
-                let d = (c.pool.off + pg as usize * pb) as u64;
-                let h = (host.off + i * pb) as u64;
-                let (s, t) = if save { (d, h) } else { (h, d) };
-                vk::BufferCopy::default().src_offset(s).dst_offset(t).size(pb as u64)
-            })
-            .collect();
+        if pages.is_empty() && state.is_none() {
+            return Ok(());
+        }
         let mut rec = Rec::new(g, false)?;
         rec.begin(g, false)?;
-        unsafe {
-            if save {
-                g.device.cmd_copy_buffer(rec.cb, c.pool.buf, host.buf, &regions)
-            } else {
-                g.device.cmd_copy_buffer(rec.cb, host.buf, c.pool.buf, &regions)
+        if !pages.is_empty() {
+            let pb = c.page_bytes;
+            let mut bufs: Vec<(ash::vk::Buffer, Vec<vk::BufferCopy>)> = vec![];
+            for &(pg, ref hs) in pages {
+                let d = (c.pool.off + pg as usize * pb) as u64;
+                let r = vk::BufferCopy::default().size(pb as u64);
+                let r = if save {
+                    r.src_offset(d).dst_offset(hs.off as u64)
+                } else {
+                    r.src_offset(hs.off as u64).dst_offset(d)
+                };
+                match bufs.iter_mut().find(|(b, _)| *b == hs.buf) {
+                    Some((_, regs)) => regs.push(r),
+                    None => bufs.push((hs.buf, vec![r])),
+                }
             }
-        };
+            unsafe {
+                for (hbuf, regs) in &bufs {
+                    if save {
+                        g.device.cmd_copy_buffer(rec.cb, c.pool.buf, *hbuf, regs)
+                    } else {
+                        g.device.cmd_copy_buffer(rec.cb, *hbuf, c.pool.buf, regs)
+                    }
+                }
+            };
+        }
+        if let Some((res, hs)) = state {
+            self.record_state(&mut rec, res, hs, save);
+        }
+        self.submit_rec(&mut rec)
+    }
+
+    fn submit_rec(&self, rec: &mut Rec) -> Result<()> {
+        let g = &self.card.g;
         rec.end(g)?;
         let f = g.fence()?;
         gpu::submit(g, g.cq, rec.cb, f)?;
@@ -2968,6 +2985,6 @@ impl Engine {
 
     /// Host memory (GTT) for saved state / pages.
     pub fn host_alloc(&mut self, bytes: usize) -> Result<Slice> {
-        self.host_arena.alloc(&self.card.g, bytes)
+        self.host_arena.borrow_mut().alloc(&self.card.g, bytes)
     }
 }

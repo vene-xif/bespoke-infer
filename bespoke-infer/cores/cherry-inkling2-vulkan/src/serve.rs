@@ -168,6 +168,7 @@ pub fn warmup(e: &mut Engine, kv: &mut Kv, spec_w: usize) -> Result<()> {
     let seqs: Vec<usize> = (0..2).map(|_| kv.new_seq()).collect();
     for (i, &s) in seqs.iter().enumerate() {
         kv.attach(e, s, i)?;
+        e.reset_res(i)?; // fresh slot: zero state (attach no longer resets)
         kv.reserve(e, s, NMAX + 8)?;
     }
     let mk = |res: usize, p0: usize, n: usize, outs: usize| Batch {
@@ -189,6 +190,14 @@ pub fn warmup(e: &mut Engine, kv: &mut Kv, spec_w: usize) -> Result<()> {
             e.run_cands(&mk(0, 0, n, n))?;
         } else {
             e.run(&mk(0, 0, n, n))?;
+        }
+    }
+    // L-011: the grouped-expert decode path (mmv7 MOE, default ON) must be compiled + tuned at boot, not on the
+    // first multi-agent batch; spec verification takes it too (n = width+1 rows), so it warms with and without
+    // the drafter. `CHERRY_MOE7=0` opts out
+    if [std::env::var("CHERRY_MOE7"), std::env::var("AUX_MOE7")].iter().flatten().all(|v| v != "0") {
+        for &n in &[2usize, 4, 8] {
+            e.run_cands(&mk(0, 0, n, n))?;
         }
     }
     // L-006: the speculative buckets (committed passes with side passes, every draft width, every verify shape)
@@ -219,7 +228,7 @@ pub fn warmup(e: &mut Engine, kv: &mut Kv, spec_w: usize) -> Result<()> {
     Ok(())
 }
 
-pub fn worker(mut e: Engine, mut kv: Kv, jobs: Receiver<Job>, o: Opts) -> Result<()> {
+pub fn worker(e: std::rc::Rc<std::cell::RefCell<Engine>>, mut kv: Kv, jobs: Receiver<Job>, o: Opts) -> Result<()> {
     let mut queue: VecDeque<Job> = VecDeque::new();
     let mut active: Vec<Active> = vec![];
     loop {
@@ -236,7 +245,7 @@ pub fn worker(mut e: Engine, mut kv: Kv, jobs: Receiver<Job>, o: Opts) -> Result
         while active.len() < o.nres {
             let Some(mut job) = queue.pop_front() else { break };
             // L-010: encode the job's images (vision tower, disk-cached) and expand the placeholders before admission
-            let imgs = match prepare_images(&mut e, &mut job, o.mmproj.as_deref()) {
+            let imgs = match prepare_images(&mut e.borrow_mut(), &mut job, o.mmproj.as_deref()) {
                 Ok(v) => v,
                 Err(err) => {
                     eprintln!("[serve] image preparation failed: {err:#}");
@@ -244,7 +253,7 @@ pub fn worker(mut e: Engine, mut kv: Kv, jobs: Receiver<Job>, o: Opts) -> Result
                     continue;
                 }
             };
-            match admit(&mut e, &mut kv, &o, job, imgs) {
+            match admit(&mut e.borrow_mut(), &mut kv, &o, job, imgs) {
                 Ok(a) => active.push(a),
                 Err((job, err)) => {
                     eprintln!("[serve] admission failed: {err:#}");
@@ -264,10 +273,10 @@ pub fn worker(mut e: Engine, mut kv: Kv, jobs: Receiver<Job>, o: Opts) -> Result
         }
 
         // L-006: speculation bookkeeping (solo attached job only; the drafter context tracks the sequence position by position)
-        if e.spec.is_some() {
+        if e.borrow().spec.is_some() {
             let keep_on = active.len() == 1 && active[0].spec && cands_ok(&active[0]);
             if !keep_on {
-                e.spec_off()?;
+                e.borrow_mut().spec_off()?;
                 for a in active.iter_mut() {
                     a.spec = false;
                 }
@@ -275,12 +284,12 @@ pub fn worker(mut e: Engine, mut kv: Kv, jobs: Receiver<Job>, o: Opts) -> Result
         }
         // attach: a solo job whose whole prompt will run under speculation (the drafter's context KV must cover
         // every committed position; only spec=1 passes inject, so the attach must precede the first prefill chunk)
-        if e.has_draft() && e.spec.is_none() && o.spec_w > 0 && active.len() == 1 && e.topk {
+        if e.borrow().has_draft() && e.borrow().spec.is_none() && o.spec_w > 0 && active.len() == 1 && e.borrow().topk {
             let a = &active[0];
             // L-010: image rows come from the injection path; the speculative buckets carry no images -> never attach
             if a.fed == 0 && a.reused == 0 && kv.seq(a.seq).tokens.is_empty() && cands_ok(a) && a.spans.is_empty() {
                 if let Some(res) = kv.seq(a.seq).res {
-                    if e.spec_attach(res, 0, o.spec_w, 0) {
+                    if e.borrow_mut().spec_attach(res, 0, o.spec_w, 0) {
                         active[0].spec = true;
                     }
                 }
@@ -291,21 +300,24 @@ pub fn worker(mut e: Engine, mut kv: Kv, jobs: Receiver<Job>, o: Opts) -> Result
         // the remaining token budget is too small (the committed passes keep running spec=1 meanwhile).
         // the drafter needs real context: at sub-64-token depths the chain head's per-step vocab head mat-vec
         // never pays for itself (measured: a 5-token prompt drafts at ~10 % acceptance, net 2.5x slower).
-        if e.spec.is_some() && active[0].spec && active[0].fed >= active[0].job.prompt.len().max(64) {
-            if let (Some(anchor), Some(sp)) = (active[0].pending, e.spec) {
+        if e.borrow().spec.is_some() && active[0].spec && active[0].fed >= active[0].job.prompt.len().max(64) {
+            if let (Some(anchor), Some(sp)) = (active[0].pending, e.borrow().spec) {
                 let pos0 = kv.seq(active[0].seq).tokens.len();
                 let room = active[0].job.max_tokens.saturating_sub(active[0].generated.len());
                 let w = sp.w.min(room.saturating_sub(1));
-                if w >= 1 && pos0 + w + 2 <= e.draft_ctx() && kv.seq(active[0].seq).res == Some(sp.res) {
+                if w >= 1 && pos0 + w + 2 <= e.borrow().draft_ctx() && kv.seq(active[0].seq).res == Some(sp.res) {
                     let s = active[0].seq;
-                    if let Err(err) = reserve_or_park(&mut e, &mut kv, &active, s, pos0 + w + 2) {
+                    // the &e.borrow() temp of an `if let` lives to the end of the block: keep it out of the
+                    // borrow_mut below (RefCell panic, live smoke 2026-11-26)
+                    let res = reserve_or_park(&e.borrow(), &mut kv, s, pos0 + w + 2);
+                    if let Err(err) = res {
                         eprintln!("[serve] {err:#}");
                         let _ = active[0].job.out.send(Err("KV cache full".into()));
                         active[0].done = true;
                         finish_done(&mut kv, &mut active);
                         continue;
                     }
-                    match spec_round(&mut e, &mut kv, &mut active[0], sp.res, anchor, pos0, w) {
+                    match spec_round(&mut e.borrow_mut(), &mut kv, &mut active[0], sp.res, anchor, pos0, w) {
                         Ok(()) => {
                             finish_done(&mut kv, &mut active);
                             continue;
@@ -374,7 +386,7 @@ pub fn worker(mut e: Engine, mut kv: Kv, jobs: Receiver<Job>, o: Opts) -> Result
         for w in &works {
             let s = active[w.act].seq;
             let need = w.pos + w.toks.len();
-            if let Err(err) = reserve_or_park(&mut e, &mut kv, &active, s, need) {
+            if let Err(err) = reserve_or_park(&e.borrow(), &mut kv, s, need) {
                 eprintln!("[serve] {err:#}");
                 failed.push(w.act);
             }
@@ -444,7 +456,7 @@ pub fn worker(mut e: Engine, mut kv: Kv, jobs: Receiver<Job>, o: Opts) -> Result
         }
         // L-005: when every wanted output row of the tick can be sampled exactly from the device's top-32
         // candidates, run the candidate path (no 800 KB of logits per row over PCIe / through the host)
-        let use_cands = e.topk && (0..batches.len()).all(|m| outs_map[m].iter().all(|&wi| cands_ok(&active[works[wi].act])));
+        let use_cands = e.borrow().topk && (0..batches.len()).all(|m| outs_map[m].iter().all(|&wi| cands_ok(&active[works[wi].act])));
         enum Lg {
             Full(Vec<Vec<Vec<f32>>>),
             Cands(Vec<Vec<Vec<(u32, f32)>>>),
@@ -452,9 +464,9 @@ pub fn worker(mut e: Engine, mut kv: Kv, jobs: Receiver<Job>, o: Opts) -> Result
         // an attached sequence's committed passes must carry the drafter side passes: run them with spec=1 (the
         // batches hold only the attached res while attached); a full-logits tick cannot (run() has no inject), so
         // detach first (flushes any pending conv rewind).
-        let spec_pass = if e.spec.is_some() && use_cands { 1u8 } else { 0u8 };
-        if e.spec.is_some() && spec_pass == 0 {
-            e.spec_off()?;
+        let spec_pass = if e.borrow().spec.is_some() && use_cands { 1u8 } else { 0u8 };
+        if e.borrow().spec.is_some() && spec_pass == 0 {
+            e.borrow_mut().spec_off()?;
             for a in active.iter_mut() {
                 a.spec = false;
             }
@@ -464,12 +476,12 @@ pub fn worker(mut e: Engine, mut kv: Kv, jobs: Receiver<Job>, o: Opts) -> Result
         }
         let mut logits = match if use_cands {
             if spec_pass == 1 {
-                batches.iter().map(|b| e.run_cands_spec(b, 1)).collect::<Result<Vec<_>>>().map(Lg::Cands)
+                batches.iter().map(|b| e.borrow_mut().run_cands_spec(b, 1)).collect::<Result<Vec<_>>>().map(Lg::Cands)
             } else {
-                e.run_many_cands(&batches).map(Lg::Cands)
+                e.borrow_mut().run_many_cands(&batches).map(Lg::Cands)
             }
         } else {
-            e.run_many(&batches).map(Lg::Full)
+            e.borrow_mut().run_many(&batches).map(Lg::Full)
         } {
             Ok(l) => l,
             Err(err) => {
@@ -497,7 +509,7 @@ pub fn worker(mut e: Engine, mut kv: Kv, jobs: Receiver<Job>, o: Opts) -> Result
         if spec_pass == 1 {
             // the drafter's context KV covers all committed rows of the pass; its last row is the next f_rnn source
             let nrows: usize = batches.iter().map(|b| b.rows.len()).sum();
-            e.spec_note_pass(nrows);
+            e.borrow_mut().spec_note_pass(nrows);
         }
         // checkpoints at turn starts and at the end of the prompt
         for w in &works {
@@ -505,7 +517,7 @@ pub fn worker(mut e: Engine, mut kv: Kv, jobs: Receiver<Job>, o: Opts) -> Result
             let at = w.pos + w.toks.len();
             let is_ck = [a.job.prev_turn_start, a.job.turn_start].contains(&Some(at)) || (at == a.job.prompt.len() && a.generated.is_empty());
             if is_ck {
-                let _ = kv.checkpoint(&e, a.seq);
+                let _ = kv.checkpoint(&e.borrow(), a.seq);
             }
         }
         // sample
@@ -768,10 +780,12 @@ fn admit(e: &mut Engine, kv: &mut Kv, o: &Opts, job: Job, imgs: Img) -> std::res
     let mut fork: Option<(usize, usize)> = None;
     // 3. an idle sequence sharing a prefix: take it over (rolling back)
     let mut take: Option<(usize, usize)> = None;
+    // L-011: parked and detached sequences are matchable too (unpark-first / fork-works-on-detached);
+    // their host checkpoints stay valid across parking
     for (i, s) in kv.seqs.iter().enumerate() {
         let Some(s) = s else { continue };
         let l = lcp_imgs(&s.tokens, &s.spans, &job.prompt, &imgs.spans).min(limit);
-        if !s.busy && s.parked.is_none() || !s.busy {
+        if !s.busy {
             if l == s.tokens.len() && l >= 16 && cont.is_none_or(|(_, bl)| l > bl) {
                 cont = Some((i, l));
             }
@@ -779,11 +793,9 @@ fn admit(e: &mut Engine, kv: &mut Kv, o: &Opts, job: Job, imgs: Img) -> std::res
                 take = Some((i, l));
             }
         }
-        if s.parked.is_none() {
-            if let Some(c) = s.ckpts.iter().filter(|c| c.pos <= l && c.pos >= 16).max_by_key(|c| c.pos) {
-                if fork.is_none_or(|(_, bp)| c.pos > bp) {
-                    fork = Some((i, c.pos));
-                }
+        if let Some(c) = s.ckpts.iter().filter(|c| c.pos <= l && c.pos >= 16).max_by_key(|c| c.pos) {
+            if fork.is_none_or(|(_, bp)| c.pos > bp) {
+                fork = Some((i, c.pos));
             }
         }
     }
@@ -795,18 +807,24 @@ fn admit(e: &mut Engine, kv: &mut Kv, o: &Opts, job: Job, imgs: Img) -> std::res
     if fork_better {
         let (src, pos) = fork.unwrap();
         let r = (|| -> Result<usize> {
+            // a parked fork source: checkpoints are host-side, but the pages to share are not -> unpark it
+            // into a free slot first (L-011: admit may fork from parked sequences)
+            if kv.seq(src).parked.is_some() {
+                if kv.free_res().is_none() {
+                    evict_one(e, kv, Want::Slot, &[src]);
+                }
+                let r = kv.free_res().ok_or_else(|| anyhow::anyhow!("no free sequence slot to unpark a fork source"))?;
+                kv.unpark(&*e, src, r)?;
+            }
             let r = match kv.free_res() {
                 Some(r) => r,
                 None => {
-                    // never evict the fork source: parking it empties its GPU pages the fork needs
-                    let v = lru_idle(kv, |s| s.res.is_some(), src).ok_or_else(|| anyhow::anyhow!("no free sequence slot"))?;
-                    if !kv.park(e, v)? {
-                        kv.drop_seq(v);
-                    }
+                    // never evict the fork source: dropping it loses the checkpoint the fork uses
+                    evict_one(e, kv, Want::Slot, &[src]).ok_or_else(|| anyhow::anyhow!("no free sequence slot"))?;
                     kv.free_res().ok_or_else(|| anyhow::anyhow!("no free sequence slot"))?
                 }
             };
-            let d = kv.fork(e, src, pos, r)?;
+            let d = kv.fork(&*e, src, pos, r)?;
             // full span list (absolute positions): truncate()/fork prune below their points; the clamp guarantees
             // every span the fork covers is identical in both sequences
             kv.seq_mut(d).spans = imgs.spans.clone();
@@ -832,7 +850,7 @@ fn admit(e: &mut Engine, kv: &mut Kv, o: &Opts, job: Job, imgs: Img) -> std::res
             // a new sequence; drop the least recently used idle ones beyond the cap
             let live = kv.seqs.iter().filter(|s| s.is_some()).count();
             if live >= o.max_seqs {
-                if let Some(v) = lru_idle(kv, |_| true, usize::MAX) {
+                if let Some(v) = lru_idle(kv, |_| true, &[]) {
                     kv.drop_seq(v);
                 }
             }
@@ -846,37 +864,53 @@ fn admit(e: &mut Engine, kv: &mut Kv, o: &Opts, job: Job, imgs: Img) -> std::res
             let r = match kv.free_res() {
                 Some(r) => r,
                 None => {
-                    let v = lru_idle(kv, |s| s.res.is_some(), usize::MAX).ok_or_else(|| anyhow::anyhow!("no free sequence slot"))?;
-                    if !kv.park(e, v)? {
-                        kv.drop_seq(v);
-                    }
+                    // L-011 C3: the cheapest demotion that frees a slot (detach keeps the pages in VRAM)
+                    evict_one(e, kv, Want::Slot, &[seq]).ok_or_else(|| anyhow::anyhow!("no free sequence slot"))?;
                     kv.free_res().ok_or_else(|| anyhow::anyhow!("no free sequence slot"))?
                 }
             };
             if kv.seq(seq).parked.is_some() {
-                // pages first: park others if the pool is short
-                let need = kv.seq(seq).parked.as_ref().unwrap().pages.len();
+                // pages first: demote others while the pool is short (L-011: unpark on demand)
+                let need = kv.seq(seq).parked.as_ref().unwrap().pages.iter().filter(|p| matches!(p, bespoke_cherry_inkling2::kv::PPage::Host(_))).count();
                 while kv.free_pages.len() < need {
-                    let Some(v) = lru_idle(kv, |s| s.res.is_some() && !s.pages.is_empty(), usize::MAX) else { break };
-                    if !kv.park(e, v)? {
-                        kv.drop_seq(v);
+                    if evict_one(e, kv, Want::Pages, &[seq]).is_none() {
+                        break;
                     }
                 }
-                kv.unpark(e, seq, r)?;
+                kv.unpark(&*e, seq, r)?;
+                eprintln!("[serve] unparked sequence {seq} into slot {r} ({need} page(s) from host RAM)");
             } else {
-                kv.attach(e, seq, r)?;
+                // detached: attach restores its rings + conv from the host state slot (L-011 C3, ~6 ms)
+                kv.attach(&*e, seq, r)?;
             }
+        }
+        // a brand-new sequence: zero its slot here so `Kv::rollback` never needs `reset_res` (stays &mut-free)
+        if kv.seq(seq).tokens.is_empty() {
+            let r = kv.seq(seq).res.expect("admit: sequence must be resident");
+            e.reset_res(r)?;
         }
         // reusable prefix (image spans can veto what the token LCP sees as common)
         let l = lcp_imgs(&kv.seq(seq).tokens, &kv.seq(seq).spans, &job.prompt, &imgs.spans).min(limit);
-        if l < kv.seq(seq).tokens.len() {
-            kv.rollback(e, seq, l)
+        if l >= kv.seq(seq).tokens.len() {
+            return Ok(l);
+        }
+        let ckpt_ok = kv.seq(seq).tokens.is_empty()
+            || kv.seq(seq).ckpts.iter().any(|c| c.pos > 0 && c.pos <= l);
+        if ckpt_ok {
+            kv.rollback(&*e, seq, l)
         } else {
-            Ok(l)
+            // takeover of an idle sequence that diverges before its oldest checkpoint: zero the slot and start
+            // fresh (the takeover-reset that `Kv::rollback` intentionally does not do)
+            let r = kv.seq(seq).res.expect("admit: sequence must be resident");
+            e.reset_res(r)?;
+            kv.truncate(&*e, seq, 0)?;
+            Ok(0)
         }
     })();
     match r {
         Ok(fed) => {
+            // safety clamp: `fed` can never be past the cached prefix (rollback truncated it)
+            let fed = fed.min(kv.seq(seq).tokens.len());
             if let Some(p) = &job.progress {
                 p(fed, job.prompt.len());
             }
@@ -893,29 +927,78 @@ fn admit(e: &mut Engine, kv: &mut Kv, o: &Opts, job: Job, imgs: Img) -> std::res
     }
 }
 
-fn lru_idle(kv: &Kv, f: impl Fn(&bespoke_cherry_inkling2::kv::Seq) -> bool, ex: usize) -> Option<usize> {
+fn lru_idle(kv: &Kv, f: impl Fn(&bespoke_cherry_inkling2::kv::Seq) -> bool, ex: &[usize]) -> Option<usize> {
     kv.seqs
         .iter()
         .enumerate()
         .filter_map(|(i, s)| s.as_ref().map(|s| (i, s)))
-        .filter(|(i, s)| *i != ex && !s.busy && f(s))
+        .filter(|(i, s)| !ex.contains(i) && !s.busy && f(s))
         .min_by_key(|(_, s)| s.last_used)
         .map(|(i, _)| i)
 }
 
-/// Reserve pages for sequence `s` up to `need` positions, parking (or dropping) idle sequences when the pool is short.
-fn reserve_or_park(e: &mut Engine, kv: &mut Kv, _active: &[Active], s: usize, need: usize) -> Result<()> {
+/// What a freed resource is needed for (L-011 C3 two-level residency).
+enum Want {
+    /// a free resident slot: detach the LRU resident sequence (its pages stay hot in the VRAM pool, the state
+    /// copy is skipped entirely when a checkpoint covers its end, `Kv::detach_slot`)
+    Slot,
+    /// free pool pages: demote the LRU detached sequence's pages to host RAM (no state DMA; its slot is
+    /// already free), else park / drop the LRU holder
+    Pages,
+}
+
+/// Free one resident slot or some pool pages by demoting the least recently used idle sequence; the cheapest
+/// demotion that achieves the goal is taken (detach < park-detached < park < drop). The returned victim id is
+/// for logging.
+fn evict_one(e: &Engine, kv: &mut Kv, want: Want, ex: &[usize]) -> Option<usize> {
+    match want {
+        Want::Slot => {
+            // level 1: detach keeps the pages in VRAM (~6 ms of state DMA, 0 with an end-of-turn checkpoint)
+            let v = lru_idle(kv, |s| s.res.is_some(), ex)?;
+            if kv.detach_slot(&*e, v).unwrap_or(false) {
+                eprintln!("[serve] detached idle sequence {v} (pages kept in VRAM)");
+                return Some(v);
+            }
+            if !kv.park(&*e, v).ok()? {
+                kv.drop_seq(v);
+                eprintln!("[serve] dropped idle sequence {v} (no state slot for a park)");
+            }
+            Some(v)
+        }
+        Want::Pages => {
+            // level 2: a detached sequence's pages go to RAM without touching any slot
+            if let Some(v) = lru_idle(kv, |s| s.res.is_none() && s.parked.is_none() && !s.pages.is_empty(), ex) {
+                if kv.park_detached(&*e, v).unwrap_or(false) {
+                    eprintln!("[serve] parked pages of detached sequence {v} to host RAM");
+                    return Some(v);
+                }
+            }
+            // an already-parked sequence holds no pool pages: freeing RAM means dropping it
+            if kv.free_pages.is_empty() {
+                if let Some(v) = lru_idle(kv, |s| s.parked.is_some(), ex) {
+                    kv.drop_seq(v);
+                    eprintln!("[serve] dropped parked sequence {v} (host page slots needed)");
+                    return Some(v);
+                }
+            }
+            let v = lru_idle(kv, |s| !s.pages.is_empty(), ex)?;
+            if !kv.park(&*e, v).ok()? {
+                kv.drop_seq(v);
+            }
+            Some(v)
+        }
+    }
+}
+
+/// Reserve pages for sequence `s` up to `need` positions, demoting idle sequences when the pool is short
+/// (L-011 C3: detached pages first, no slot / state traffic involved).
+fn reserve_or_park(e: &Engine, kv: &mut Kv, s: usize, need: usize) -> Result<()> {
     loop {
         match kv.reserve(e, s, need) {
             Ok(()) => return Ok(()),
             Err(err) => {
-                let Some(v) = lru_idle(kv, |x| !x.pages.is_empty(), usize::MAX) else { return Err(err) };
-                if kv.seq(v).res.is_some() {
-                    if !kv.park(e, v)? {
-                        kv.drop_seq(v);
-                    }
-                } else {
-                    kv.drop_seq(v);
+                if evict_one(e, kv, Want::Pages, &[s]).is_none() {
+                    return Err(err);
                 }
             }
         }

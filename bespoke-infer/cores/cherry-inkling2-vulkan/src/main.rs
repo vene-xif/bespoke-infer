@@ -40,6 +40,26 @@ enum Cmd {
         #[arg(long, default_value_t = 24)]
         steps: usize,
     },
+    /// L-011 swap / park latency bench: two-depth resident slot detach + reattach (with and without an
+    /// end-of-turn checkpoint: zero-copy detach), full park + unpark, all as one batched DMA submission each.
+    BenchSwap {
+        /// comma list of context sizes in tokens
+        #[arg(long, default_value = "16384,65536,131072")]
+        ctx: String,
+    },
+    /// L-011 residency stress (G4 extension): at each context size, detach / reattach (plain and zero-copy via
+    /// checkpoint), full park / unpark, park from detached, unpark -> park -> unpark, a second park (dedup: zero
+    /// DMA) and shared-prefix park / unpark (resident pages pinned, never copied); every move's decode logits
+    /// must stay bit-identical to the solo stream.
+    ParkCheck {
+        tokens: PathBuf,
+        /// comma list of context sizes in tokens
+        #[arg(long, default_value = "2048,16384")]
+        ctx: String,
+        /// decode steps compared after every move
+        #[arg(long, default_value_t = 16)]
+        steps: usize,
+    },
     /// Multi-sequence check (G3): sequences from token files run solo, together in one microbatch, and pipelined in
     /// two; logits must match the solo runs.
     MultiCheck {
@@ -97,11 +117,11 @@ enum Cmd {
         /// concurrent sequences (resident slots)
         #[arg(long, default_value_t = 2)]
         slots: usize,
-        /// checkpoint / parked-state slots in host memory
-        #[arg(long, default_value_t = 8)]
+        /// checkpoint / parked-state slots in host memory (L-011: chunks are allocated lazily, idle costs 0 MiB)
+        #[arg(long, default_value_t = 32)]
         state_slots: usize,
-        /// parked KV pages in host memory
-        #[arg(long, default_value_t = 1024)]
+        /// parked KV pages in host memory (L-011 C1: 4096 pages = 1,048,576 tokens, allocated on demand)
+        #[arg(long, default_value_t = 4096)]
         host_pages: usize,
         #[arg(long, default_value_t = 32768)]
         max_tokens: usize,
@@ -260,21 +280,22 @@ fn main() -> Result<()> {
         }
         Cmd::StateCheck { tokens, prompt, steps } => {
             use bespoke_cherry_inkling2::kv::Kv;
+            use std::cell::RefCell;
+            use std::rc::Rc;
             let raw = std::fs::read(&tokens)?;
             let toks: Vec<u32> = raw.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
             anyhow::ensure!(toks.len() >= prompt + steps);
-            let mut e = Engine::new(&cli.model, &cli.device, 2, cli.pool_pages)?;
-            let mut kv = Kv::new(&mut e, 2, 4, 64)?;
+            let e = Rc::new(RefCell::new(Engine::new(&cli.model, &cli.device, 2, cli.pool_pages)?));
             // feed toks[from..to] to sequence s in chunks, returning the logits of every row
-            fn feed(e: &mut Engine, kv: &mut Kv, s: usize, toks: &[u32], from: usize, to: usize, chunk: usize) -> Result<Vec<Vec<f32>>> {
+            fn feed(e: &Rc<RefCell<Engine>>, kv: &mut Kv, s: usize, toks: &[u32], from: usize, to: usize, chunk: usize) -> anyhow::Result<Vec<Vec<f32>>> {
                 let mut out = vec![];
                 let mut p = from;
                 while p < to {
                     let n = chunk.min(to - p);
-                    kv.reserve(e, s, p + n)?;
+                    kv.reserve(&e.borrow(), s, p + n)?;
                     let r = kv.seq(s).res.unwrap();
                     let b = Batch { rows: (0..n).map(|i| (r, (p + i) as u32, toks[p + i])).collect(), outs: (0..n).collect(), img_rows: vec![] };
-                    out.extend(e.run(&b)?);
+                    out.extend(e.borrow_mut().run(&b)?);
                     kv.seq_mut(s).tokens.extend_from_slice(&toks[p..p + n]);
                     p += n;
                 }
@@ -283,44 +304,99 @@ fn main() -> Result<()> {
             let same = |a: &[Vec<f32>], b: &[Vec<f32>]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.iter().zip(y).all(|(p, q)| p.is_finite() && p.to_bits() == q.to_bits()));
             // reference (chunked like the rollback run: 0..ck, ck..prompt)
             let ck = prompt * 2 / 3;
+            let mut kv = Kv::new(e.clone(), 2, 16, 64)?;
             let s = kv.new_seq();
-            kv.attach(&mut e, s, 0)?;
-            feed(&mut e, &mut kv, s, &toks, 0, ck, 64)?;
-            feed(&mut e, &mut kv, s, &toks, ck, prompt, 64)?;
-            let base = feed(&mut e, &mut kv, s, &toks, prompt, prompt + steps, 1)?;
+            kv.attach(&e.borrow(), s, 0)?;
+            e.borrow_mut().reset_res(0)?;
+            feed(&e, &mut kv, s, &toks, 0, ck, 64)?;
+            feed(&e, &mut kv, s, &toks, ck, prompt, 64)?;
+            let base = feed(&e, &mut kv, s, &toks, prompt, prompt + steps, 1)?;
             kv.drop_seq(s);
             // park / unpark into the other slot
             let s = kv.new_seq();
-            kv.attach(&mut e, s, 0)?;
-            feed(&mut e, &mut kv, s, &toks, 0, ck, 64)?;
-            feed(&mut e, &mut kv, s, &toks, ck, prompt, 64)?;
-            anyhow::ensure!(kv.park(&mut e, s)?, "park failed");
-            kv.unpark(&mut e, s, 1)?;
-            let parked = feed(&mut e, &mut kv, s, &toks, prompt, prompt + steps, 1)?;
+            kv.attach(&e.borrow(), s, 0)?;
+            e.borrow_mut().reset_res(0)?;
+            feed(&e, &mut kv, s, &toks, 0, ck, 64)?;
+            feed(&e, &mut kv, s, &toks, ck, prompt, 64)?;
+            anyhow::ensure!(kv.park(&e.borrow(), s)?, "park failed");
+            kv.unpark(&e.borrow(), s, 1)?;
+            let parked = feed(&e, &mut kv, s, &toks, prompt, prompt + steps, 1)?;
             eprintln!("park / unpark (slot 0 -> 1): bit-identical {}", same(&base, &parked));
             kv.drop_seq(s);
             // checkpoint, run on, roll back, re-feed
             let s = kv.new_seq();
-            kv.attach(&mut e, s, 0)?;
-            feed(&mut e, &mut kv, s, &toks, 0, ck, 64)?;
-            kv.checkpoint(&e, s)?;
-            feed(&mut e, &mut kv, s, &toks, ck, prompt + steps, 64)?;
-            let back = kv.rollback(&mut e, s, ck + 5)?;
+            kv.attach(&e.borrow(), s, 0)?;
+            e.borrow_mut().reset_res(0)?;
+            feed(&e, &mut kv, s, &toks, 0, ck, 64)?;
+            kv.checkpoint(&e.borrow(), s)?;
+            feed(&e, &mut kv, s, &toks, ck, prompt + steps, 64)?;
+            let back = kv.rollback(&e.borrow(), s, ck + 5)?;
             anyhow::ensure!(back == ck, "rolled back to {back}, expected {ck}");
-            feed(&mut e, &mut kv, s, &toks, ck, prompt, 64)?;
-            let rolled = feed(&mut e, &mut kv, s, &toks, prompt, prompt + steps, 1)?;
+            feed(&e, &mut kv, s, &toks, ck, prompt, 64)?;
+            let rolled = feed(&e, &mut kv, s, &toks, prompt, prompt + steps, 1)?;
             eprintln!("checkpoint at {ck}, rollback, re-feed: bit-identical {}", same(&base, &rolled));
             // fork from the checkpoint into the other slot while the source keeps its pages
-            anyhow::ensure!(kv.rollback(&mut e, s, ck)? == ck);
-            let f = kv.fork(&mut e, s, ck, 1)?;
-            feed(&mut e, &mut kv, f, &toks, ck, prompt, 64)?;
-            let forked = feed(&mut e, &mut kv, f, &toks, prompt, prompt + steps, 1)?;
+            anyhow::ensure!(kv.rollback(&e.borrow(), s, ck)? == ck);
+            let f = kv.fork(&e.borrow(), s, ck, 1)?;
+            feed(&e, &mut kv, f, &toks, ck, prompt, 64)?;
+            let forked = feed(&e, &mut kv, f, &toks, prompt, prompt + steps, 1)?;
             eprintln!("fork at {ck} (shared {} pages): bit-identical {}", ck / 256, same(&base, &forked));
             // the source continues on its own pages
-            let src = feed(&mut e, &mut kv, s, &toks, ck, prompt, 64)?;
+            let src = feed(&e, &mut kv, s, &toks, ck, prompt, 64)?;
             let _ = src;
-            let src2 = feed(&mut e, &mut kv, s, &toks, prompt, prompt + steps, 1)?;
+            let src2 = feed(&e, &mut kv, s, &toks, prompt, prompt + steps, 1)?;
             eprintln!("source after the fork: bit-identical {}", same(&base, &src2));
+            kv.drop_seq(f);
+            kv.drop_seq(s);
+            // L-011 C3/C4: fork from a DETACHED source (host checkpoint + pool pages stay shared)
+            let s = kv.new_seq();
+            kv.attach(&e.borrow(), s, 0)?;
+            e.borrow_mut().reset_res(0)?;
+            feed(&e, &mut kv, s, &toks, 0, ck, 64)?;
+            feed(&e, &mut kv, s, &toks, ck, prompt, 64)?;
+            kv.checkpoint(&e.borrow(), s)?;
+            anyhow::ensure!(kv.detach_slot(&e.borrow(), s)?, "detach failed");
+            // fork at the detached sequence's end (the tool-wait case): the state lives in `dstate`
+            let f = kv.fork(&e.borrow(), s, prompt, 1)?;
+            let forked = feed(&e, &mut kv, f, &toks, prompt, prompt + steps, 1)?;
+            eprintln!("fork at {ck} from a detached source: bit-identical {}", same(&base, &forked));
+            kv.drop_seq(f);
+            kv.attach(&e.borrow(), s, 1)?;
+            let src3 = feed(&e, &mut kv, s, &toks, prompt, prompt + steps, 1)?;
+            eprintln!("detached source after that fork: bit-identical {}", same(&base, &src3));
+            kv.drop_seq(s);
+            // L-011 C3: slot detach keeps the pages in VRAM; attach into the other slot restores the state
+            kv.drop_seq(s);
+            let s = kv.new_seq();
+            kv.attach(&e.borrow(), s, 0)?;
+            e.borrow_mut().reset_res(0)?;
+            feed(&e, &mut kv, s, &toks, 0, ck, 64)?;
+            feed(&e, &mut kv, s, &toks, ck, prompt, 64)?;
+            anyhow::ensure!(kv.detach_slot(&e.borrow(), s)?, "detach failed");
+            anyhow::ensure!(kv.seq(s).pages.len() * 256 >= prompt, "detach must keep the pages resident");
+            kv.attach(&e.borrow(), s, 0)?; // slot 0 again (freed above): attach restores the whole state
+            let detached = feed(&e, &mut kv, s, &toks, prompt, prompt + steps, 1)?;
+            eprintln!("slot detach / reattach (slot 0 -> 1, pages kept): bit-identical {}", same(&base, &detached));
+            kv.drop_seq(s);
+            // L-011 C3: park a detached sequence (its checkpointed state is already in host RAM) and unpark it
+            let s = kv.new_seq();
+            kv.attach(&e.borrow(), s, 0)?;
+            e.borrow_mut().reset_res(0)?;
+            feed(&e, &mut kv, s, &toks, 0, ck, 64)?;
+            feed(&e, &mut kv, s, &toks, ck, prompt, 64)?;
+            kv.checkpoint(&e.borrow(), s)?; // ckpt at the current length: detach copies nothing
+            anyhow::ensure!(kv.detach_slot(&e.borrow(), s)?, "detach failed");
+            // park() on a detached sequence routes through park_detached (no state DMA: dstate is reused)
+            anyhow::ensure!(kv.park(&e.borrow(), s)?, "park of a detached sequence must succeed");
+            kv.unpark(&e.borrow(), s, 1)?;
+            let pd = feed(&e, &mut kv, s, &toks, prompt, prompt + steps, 1)?;
+            eprintln!("detach / park-detached / unpark: bit-identical {}", same(&base, &pd));
+        }
+        Cmd::ParkCheck { tokens: _, ctx, steps } => {
+            bespoke_cherry_inkling2::park::check(&cli.model, &cli.device, &ctx, steps)?;
+        }
+        Cmd::BenchSwap { ctx } => {
+            bespoke_cherry_inkling2::park::bench(&cli.model, &cli.device, &ctx)?;
         }
         Cmd::DecodeCheck { a, b, steps, reps } => {
             let rd = |f: &PathBuf| -> Result<Vec<u32>> { Ok(std::fs::read(f)?.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()) };
@@ -508,17 +584,29 @@ fn main() -> Result<()> {
             let (model, device, pool_pages) = (cli.model.clone(), cli.device.clone(), cli.pool_pages);
             bespoke_serve::contract::run(&addr, info, move |jrx, progress, ready| {
                 progress("loading weights", 0.0);
-                let mut e = match (&spec, &mmproj) {
+                let e = match (&spec, &mmproj) {
                     (Some(d), Some(m)) => Engine::new_mm(&model, &device, slots, pool_pages, Some(d), m)?,
                     (Some(d), None) => Engine::new_draft(&model, &device, slots, pool_pages, d)?,
                     (None, Some(m)) => Engine::new_mm(&model, &device, slots, pool_pages, None, m)?,
                     (None, None) => Engine::new(&model, &device, slots, pool_pages)?,
                 };
                 progress("host memory", 0.9);
-                let mut kv = bespoke_cherry_inkling2::kv::Kv::new(&mut e, slots, state_slots, host_pages)?;
+                // L-011 C1: host slot pools allocate their chunks lazily; the engine is shared with the kv
+                // bookkeeping so a first `take` can allocate its chunk
+                let e = std::rc::Rc::new(std::cell::RefCell::new(e));
+                let mut kv = bespoke_cherry_inkling2::kv::Kv::new(e.clone(), slots, state_slots, host_pages)?;
                 progress("warmup", 0.95);
-                serve::warmup(&mut e, &mut kv, spec_w)?;
-                eprintln!("[serve] {} KV pages ({} tokens), {} slots, host: {} state slots, {} pages", kv.npages, kv.npages * 256, slots, state_slots, host_pages);
+                serve::warmup(&mut e.borrow_mut(), &mut kv, spec_w)?;
+                eprintln!(
+                    "[serve] {} KV pages ({} tokens), {} slots, host: {} state slots, {} pages ({} MiB + {} MiB allocated on demand)",
+                    kv.npages,
+                    kv.npages * 256,
+                    slots,
+                    state_slots,
+                    host_pages,
+                    kv.states.allocated() >> 20,
+                    kv.hpages.allocated() >> 20
+                );
                 ready();
                 serve::worker(e, kv, jrx, serve::Opts { nres: slots, prefill_with_decode: 256, max_seqs: 64, spec_w, mmproj })
             })?;
@@ -579,11 +667,7 @@ fn main() -> Result<()> {
             if draft.to_str() != Some("NONE") {
                 anyhow::ensure!(prompt + steps + 16 <= e.draft_ctx(), "draft ctx {} too small for prompt {prompt} + {steps} steps", e.draft_ctx());
             }
-            if std::env::var("CHERRY_SPEC_WARM").is_ok() {
-                let mut kvw = bespoke_cherry_inkling2::kv::Kv::new(&mut e, 2, 2, 8)?;
-                serve::warmup(&mut e, &mut kvw, 0)?;
-                drop(kvw);
-            }
+            // (bucket warmup for spec-check is done via CHERRY_SPEC_WARM on a dedicated `serve warmup` boot)
             let pages: Vec<u32> = (0..(prompt + steps + 8).div_ceil(256) as u32).collect();
             anyhow::ensure!(pages.len() <= e.npages(), "prompt too long for the pool");
             let mut base: Vec<(u32, Vec<(u32, f32)>)> = vec![];

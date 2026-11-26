@@ -75,7 +75,7 @@ fn mk_push(t: &Tensor, x: &crate::gpu::Slice, y: &crate::gpu::Slice, tick: &crat
 }
 
 /// Bump when the candidate set changes, so cached choices are re-tuned.
-const CANDIDATES_VERSION: u32 = 17;
+const CANDIDATES_VERSION: u32 = 19;
 
 pub fn key(t: &Tensor, moe: bool, nb: u32) -> String {
     format!("v{CANDIDATES_VERSION}-f{}-k{}-m{}-rb{}-{}-nb{}", t.fmt, t.k(), t.rows(), t.row_bytes, if moe { "moe" } else { "dense" }, nb)
@@ -151,9 +151,13 @@ pub fn tune_one(g: &Gpu, t: &Tensor, moe: bool, nb: u32, tabs: u64, ones: u64) -
             }
         }
     }
-    // mmv7 (batched dense) is opt-in (AUX_MMV7=1): inside the engine it gave run-to-run different logits for batches of
-    // 2+ rows although it is bitwise deterministic alone (mmv7-stress); cause open (LOG L-021)
-    if nb > 1 && !moe && gpu::mmv7_fmt(t.fmt) && t.k() % 256 == 0 && std::env::var("AUX_MMV7").is_ok_and(|v| v == "1") {
+    // mmv7 (batched dense) is ON by default on cherry (L-011): the full G3 batched-decode campaign (fresh processes,
+    // all shapes) is deterministic and bit-clean here, and the tuner only ever keeps it when it times faster.
+    // `CHERRY_MMV7=0` (or the old `AUX_MMV7=0`) opts out; on aux1 the kernel was nondeterministic in-engine
+    // (run-to-run different logits on 2+ row batches although bitwise stable alone; cause open - aux LOG L-021).
+    if nb > 1 && !moe && gpu::mmv7_fmt(t.fmt) && t.k() % 256 == 0
+        && [std::env::var("CHERRY_MMV7"), std::env::var("AUX_MMV7")].iter().flatten().all(|v| v != "0")
+    {
         for wv in [1u32, 2, 4, 8, 16] {
             cands.push(4000 + wv);
         }

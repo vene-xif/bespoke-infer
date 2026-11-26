@@ -1,0 +1,27 @@
+# Inkling 2 Mini bundle (cores/cherry-inkling2-vulkan, SPEC v1): bespoke-shell on cherry (RX 6900 XT) with the
+# cherry-inkling2-vulkan core and unsloth's UD-IQ3_XXS GGUF (Mainline_Support layout). Up to 2 concurrent sequences,
+# 262,144-token context (kv recipe `balanced`, L-008), 768 MiB of VRAM kept free for the desktop. Two-level KV
+# residency (L-011): 2 VRAM slots; when a third conversation arrives, idle sequences detach (state to host, pages
+# stay in VRAM) or park (private pages to host RAM, shared prefixes pinned). 32 host state slots + 4096 host page
+# slots (~12.6 GiB of the 31 GiB RAM) are allocated lazily - resident RAM grows only with pages actually parked.
+# Web UI and API on :8088 (the shell starts the core on 127.0.0.1:8098).
+
+[shell]
+host = "0.0.0.0"
+port = 8088
+log_dir = "/mnt/dura/inkling/shell-logs"
+default_effort = "high"
+
+[[core]]
+name = "inkling-2-mini"
+command = ["/mnt/dura/inkling/bin/cherry-inkling2-vulkan",
+           "--model", "/mnt/dura/models/inkling2/Inkling-2-Mini-UD-IQ3_XXS.mainline.gguf",
+           "--device", "03:00.0",
+           "serve", "--addr", "127.0.0.1:{port}", "--name", "{name}", "--hf", "/mnt/dura/models/inkling2/hf",
+           "--slots", "2", "--ctx", "262144", "--kv", "balanced",
+           "--state-slots", "32", "--host-pages", "4096"]
+port = 8098
+load_timeout_s = 600
+[core.env]
+RUST_LIB_BACKTRACE = "1"
+CHERRY_RESERVE_MIB = "768"

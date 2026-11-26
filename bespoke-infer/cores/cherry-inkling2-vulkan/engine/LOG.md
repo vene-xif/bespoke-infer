@@ -610,3 +610,68 @@
   Known edges (accepted): one image <= 1024 merged tokens; images re-rendered/re-sent per request (no
   cross-turn image content hashing beyond the embedding cache); prefix reuse across a span needs identical
   bytes; `--no-mmproj` cores keep rejecting images with the text-only error.
+
+## L-011 · M9: two-level KV residency (detach vs park), RAM KV parking - M9 complete
+
+- **Date:** 2026-11-26
+- **Change:** conversations beyond the 2 resident VRAM slots now cost RAM, not re-prefill. `kv.rs` gains
+  **two-level residency**: `detach_slot` (rings + conv -> a host *state* slot, KV pages stay in the VRAM pool;
+  when a checkpoint covers the sequence's end the state copy is skipped entirely - zero-copy detach) and
+  `park`/`unpark` (the sequence's private pages + state -> host *page* slots; pages shared with a live sequence
+  stay pinned in VRAM as `PPage::Resident`, never copied - shared prefixes survive parking). `park_detached`
+  moves a detached sequence's pages without touching state. Park and unpark are **single submissions**
+  (`Engine::copy_pages_state`: every page copy + the state move recorded in one command buffer with one fence,
+  grouped per host chunk); the old per-page `copy_pages` is deleted.
+  `HostSlots` (host arenas for states and pages) allocate their 256 MiB chunks **on demand** (C1): the boot line
+  reads `host: 32 state slots, 4096 pages (192 MiB + 0 MiB allocated on demand)` and RAM grows only with pages
+  actually parked; the state arena keeps one eager chunk (detaches cannot fail for RAM). Host page slots dedup
+  by pool page id (`hpage_of` + `hrefs` pins): two parked sequences that shared a prefix park it once.
+  `park.rs`: `park-check` (G4 stress: detach/reattach plain + zero-copy, ckpt+fork-from-detached, full park /
+  unpark / park-from-detached / second park dedup, shared-prefix park with the sibling live - every move's
+  decode must stay bit-identical to the solo stream) and `bench-swap` (timed ladder).
+  `serve.rs`: `evict_one(Want::Slot|Pages)` ladder (detach < park-detached < park < drop), `reserve_or_park`
+  (pool pages on demand while decoding), takeover unpark/detach-attach in `admit`, fork from detached/parked
+  sources. All `Kv` page/state moves take `&Engine` (park is legal while the caller holds the engine borrow).
+- **Four bugs the live smoke caught (each fixed with a regression case):**
+  (a) a park issued while `&Engine` was borrowed could lazily allocate a host chunk from the *engine's* arena
+  (`RefCell already borrowed` panic) -> the host arenas live in their own `RefCell` (`Engine::host_arena`) with
+  an allocation-only `Gpu` clone (shares device + queues, fresh pipeline cache);
+  (b) the spec fast path's `if let Err(..) = reserve_or_park(&e.borrow(), ..)` keeps the shared borrow alive
+  through the block (Rust temp lifetime), where `spec_round` takes `borrow_mut` -> `RefCell already borrowed`
+  under concurrency -> hoisted the call out of the pattern;
+  (c) `Kv::rollback` (now `&Engine`-clean) turned "takeover below the oldest checkpoint" into an error - it must
+  reset the slot and start fresh, which is the caller's (`admit`'s) job since only it may hold `&mut Engine`;
+  (d) checkpoints starved the state-slot pool under multi-agent churn (24 conversations x up to 3 checkpoints
+  ate all 32 slots and the eviction ladder dropped sequences with "no state slot for a park") ->
+  `Kv::checkpoint` keeps a headroom of `resident + 1` free slots and skips the checkpoint instead (a takeover
+  below the oldest checkpoint then just re-prefills).
+- **Measured (6900 XT, `bench-swap`, state 96 MiB):** detach **7.1-7.9 ms** flat (any depth; **0.000 ms**
+  zero-copy with an end-of-turn checkpoint), reattach **7.7-8.2 ms**; park (first move, pays lazy chunk
+  allocation): 22.1 ms @16k (14.0 GB/s), 80.2 ms @64k (11.6 GB/s), 324.6 ms @128k (5.4 GB/s - the first park of
+  a host chunk maps its pages; the same pages after that run at speed); steady-state park is `park-detached`:
+  14.3 ms @16k, 57.4 ms @64k, 115.2 ms @128k = **14.3-14.6 GB/s D2H**; unpark (H2D) **13.3 GB/s at every size**
+  (23.2 / 69.6 / 131.4 ms). Co-resident sibling logits identical at every depth.
+- **mmv7 batched decode: RE-TESTED and ADOPTED as the cherry default** (tuner dense path + grouped MOE;
+  `CHERRY_MMV7=0` / `CHERRY_MOE7=0` opt out; CANDIDATES_VERSION 19). The aux1 nondeterminism (L-020/L-021 era)
+  does not reproduce here: standalone `mmv7-stress --reps 200` 0/199 differ x all shapes/waves; in-engine
+  fresh-process campaign (dense choices 4002/4008 were really selected): `decode-check 48 steps x 4-6 reps` x 7
+  processes all identical, `multi-check` x 3 bit-identical (dlogit 0), `mixed-check` x 3 every step 0.00,
+  `spec-check widths 0,3` x 4 greedy streams bit-identical (rejected-row max |dlogit| 4.21e-1, *identical every
+  run* = reduction order, not nondeterminism), `forward long.t` bit-identical to mmv7-off. Serve boot now warms
+  the grouped-MOE buckets with the drafter attached too (old gate skipped it whenever a drafter existed).
+  kernel-kb: `records/2026-11-26_mmv7-batched-decode-cherry_attempt01.md` (adopted; gfx803 rejection stands).
+- **Gates (final binary, default env, mmv7 ON):** G1 selftest exit 0 (kernels + vision 6/6); G2: the original
+  g2 corpora are lost - new-vs-HEAD(c2bc20e) on the 181- and 3462-token heads of `deep32768.tokens`
+  (`forward --chunk 64`): 181/181 and 3456/3462 rows bit-identical, mean KL 0.000 top-1 100 % - the 6 differing
+  rows are the last partial chunk (v17->v18 candidate-set choice, KL 0.000); mmv7-ON `forward` bit-identical to
+  mmv7-OFF. G3: decode-check x 2 fresh processes all reps identical, multi-check true, spec-check PASS.
+  G4: state-check 8/8; park-check 12/12. Live serve (`--slots 2`): RSS **12,041 MiB** at boot with the 4096-page
+  pool (vs ~24.6 GiB if eagerly allocated), +10 MiB over the n=2/3/4 + 6-agent + reuse rounds (14-15 tok/s
+  aggregate at n=2..4, every request 200, ladder logs detach + fork, 0 corruption); 12 x 39k-token storm with
+  `--host-pages 2048`: **24/24 200**, parking observed (`parked pages of detached sequence ... to host RAM`),
+  16 shared-prefix forks off detached/parked sources, RSS +151 MiB, **zero** non-finite/panic lines.
+- **Verdict:** **ADOPTED** - M9 complete: two slots + RAM behind them, ~14 GB/s park / 13.3 GB/s unpark, zero
+  corruption across 36 serve conversations and the full gate matrix.
+  Known edges (accepted): takeover of an idle sequence that diverges before its oldest checkpoint resets the
+  slot and re-prefills (checkpoint headroom can force this under churn); the host pool is a hard cap - beyond
+  it the ladder drops the LRU sequence (client re-prefills); parked sequences hold no VRAM, detached ones do.

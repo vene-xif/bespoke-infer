@@ -143,6 +143,32 @@ pub struct Gpu {
     pub wave64: bool,
 }
 
+/// Allocation-only clone: shares the device / queues / instance, gets a fresh (unused) pipeline cache.
+/// Used by the lazy host arena in `kv::HostSlots` (which must not touch the engine's borrow state).
+impl Clone for Gpu {
+    fn clone(&self) -> Gpu {
+        Gpu {
+            inst: self.inst.clone(),
+            idx: self.idx,
+            name: self.name.clone(),
+            pci: self.pci.clone(),
+            pdev: self.pdev,
+            device: self.device.clone(),
+            cq: self.cq,
+            tq: self.tq,
+            qf: self.qf,
+            pool: self.pool,
+            tpool: self.tpool,
+            mem_props: self.mem_props,
+            ext_host: self.ext_host.clone(),
+            ext_fd: self.ext_fd.clone(),
+            pipes: std::cell::RefCell::new(HashMap::new()),
+            ts_period: self.ts_period,
+            wave64: self.wave64,
+        }
+    }
+}
+
 impl Gpu {
     /// Open the device at PCI address `pci` ("06:00.0").
     pub fn open(inst: &Arc<Instance>, pci: &str, idx: usize) -> Result<Gpu> {
