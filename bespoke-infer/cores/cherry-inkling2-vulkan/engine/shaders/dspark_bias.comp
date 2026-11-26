@@ -1,0 +1,42 @@
+#version 460
+// 2DSD vanilla Markov head (LOG L-006 6B): add the low-rank transition bias to the slot's base logits.
+//   logits[j] += dot(markov_w2[j], emb), emb = markov_w1[prev] f32 [256] (gathered by dspark_chain mode 5).
+// markov_w2 rows are q8_0 over rank=256 (8 blocks of 34 B: f16 scale + 32 i8). One thread per vocab row.
+// logits is a logits_dev row (f32 [vocab_stride]) read/written in place; rows >= vocab are left untouched.
+#extension GL_EXT_control_flow_attributes : require
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t logits;
+    uint64_t w2, emb, a, b, c, tick;
+    uint vocab;
+} p;
+void main() {
+    uint j = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    if (j >= p.vocab) return;
+    const uint NB = 8u; // 256 / 32
+    uint64_t row = p.w2 + uint64_t(j) * (NB * 34u);
+    float s = 0.0;
+    [[unroll]] for (uint blk = 0u; blk < NB; ++blk) {
+        float sc = unpackHalf2x16(uint(U16(row + blk * 34u).v[0])).x;
+        uint64_t ib = row + 2u + blk * 34u;
+        uint64_t eb = p.emb + (blk * 32u) * 4u;
+        s += (float(I8(ib + 0u).v[0]) * F32(eb + 0u).v[0] + float(I8(ib + 1u).v[0]) * F32(eb + 4u).v[0]
+            + float(I8(ib + 2u).v[0]) * F32(eb + 8u).v[0] + float(I8(ib + 3u).v[0]) * F32(eb + 12u).v[0]
+            + float(I8(ib + 4u).v[0]) * F32(eb + 16u).v[0] + float(I8(ib + 5u).v[0]) * F32(eb + 20u).v[0]
+            + float(I8(ib + 6u).v[0]) * F32(eb + 24u).v[0] + float(I8(ib + 7u).v[0]) * F32(eb + 28u).v[0]
+            + float(I8(ib + 8u).v[0]) * F32(eb + 32u).v[0] + float(I8(ib + 9u).v[0]) * F32(eb + 36u).v[0]
+            + float(I8(ib + 10u).v[0]) * F32(eb + 40u).v[0] + float(I8(ib + 11u).v[0]) * F32(eb + 44u).v[0]
+            + float(I8(ib + 12u).v[0]) * F32(eb + 48u).v[0] + float(I8(ib + 13u).v[0]) * F32(eb + 52u).v[0]
+            + float(I8(ib + 14u).v[0]) * F32(eb + 56u).v[0] + float(I8(ib + 15u).v[0]) * F32(eb + 60u).v[0]
+            + float(I8(ib + 16u).v[0]) * F32(eb + 64u).v[0] + float(I8(ib + 17u).v[0]) * F32(eb + 68u).v[0]
+            + float(I8(ib + 18u).v[0]) * F32(eb + 72u).v[0] + float(I8(ib + 19u).v[0]) * F32(eb + 76u).v[0]
+            + float(I8(ib + 20u).v[0]) * F32(eb + 80u).v[0] + float(I8(ib + 21u).v[0]) * F32(eb + 84u).v[0]
+            + float(I8(ib + 22u).v[0]) * F32(eb + 88u).v[0] + float(I8(ib + 23u).v[0]) * F32(eb + 92u).v[0]
+            + float(I8(ib + 24u).v[0]) * F32(eb + 96u).v[0] + float(I8(ib + 25u).v[0]) * F32(eb + 100u).v[0]
+            + float(I8(ib + 26u).v[0]) * F32(eb + 104u).v[0] + float(I8(ib + 27u).v[0]) * F32(eb + 108u).v[0]
+            + float(I8(ib + 28u).v[0]) * F32(eb + 112u).v[0] + float(I8(ib + 29u).v[0]) * F32(eb + 116u).v[0]
+            + float(I8(ib + 30u).v[0]) * F32(eb + 120u).v[0] + float(I8(ib + 31u).v[0]) * F32(eb + 124u).v[0]) * sc;
+    }
+    F32(p.logits + j * 4u).v[0] = F32(p.logits + j * 4u).v[0] + s;
+}

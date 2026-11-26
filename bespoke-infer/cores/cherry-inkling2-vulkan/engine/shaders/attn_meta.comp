@@ -1,0 +1,73 @@
+#version 460
+// Block metadata for sparse attention at depth (engine LOG L-009): per 32-key block and kv head,
+// mean / per-dim variance / min / max of K and the mean of V (stored basis), plus the four 8-key
+// centroid keys (Method B). Workgroup (slot s, kv head g, page p): 256 threads = 8 blocks x 16
+// dim groups of 8 dims x 2 key halves; thread (bb, d8, kh) streams its 16 keys of its 8 dims.
+// Runs over pool pages only (the sparse window starts below the tail, and tail / KVarN slots are
+// rejected at init), formats KQ / VQ as in attn3's page path.
+#include "kv.glsl"
+#include "sparse.glsl"
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t base, pt, m1, m2, m3, page_bytes, slot_off;
+    uint nblk, blk_lo;   // write blocks [blk_lo, nblk); grid pages start at blk_lo / 8
+    uint slot, method;   // m2 (centroids) and m3 (bbox) are written only for the methods that read them
+} p;
+
+uint16_t f16(float x) { return uint16_t(packHalf2x16(vec2(x, 0.0))); }
+
+void main() {
+    uint g = gl_WorkGroupID.y, page = gl_WorkGroupID.x, s = p.slot;
+    uint t = gl_LocalInvocationID.x;
+    uint bb = t >> 5;             // block within the page (0..7)
+    uint d8 = (t >> 1) & 15u;     // dims 8 d8 .. 8 d8 + 7
+    uint kh = t & 1u;             // key half: 0 -> keys 0..15, 1 -> keys 16..31
+    uint blk = (page + p.blk_lo / 8u) * 8u + bb;   // global 32-key block
+    if (blk >= p.nblk || blk < p.blk_lo) return;
+    // kind 0: cache_loc addresses pool pages through pt only - nsw / ring (SWA addressing) are unused here
+    Cache cc = Cache(p.base, uint64_t(p.page_bytes), uint64_t(p.slot_off), 0u, s, 0u, 0u);
+    uint key0 = blk * 32u + kh * 16u;
+
+    float s_[8] = float[](0,0,0,0,0,0,0,0), ss[8] = float[](0,0,0,0,0,0,0,0);
+    float mn[8], mx[8], vs[8] = float[](0,0,0,0,0,0,0,0);
+    float s0[8] = float[](0,0,0,0,0,0,0,0), s1[8] = float[](0,0,0,0,0,0,0,0);
+    for (uint l = 0u; l < 8u; ++l) { mn[l] = 1e30; mx[l] = -1e30; }
+    // the two 8-key groups this half covers: g0 = keys 0..7 of the half, g1 = 8..15
+    [[unroll]] for (uint i = 0u; i < 16u; ++i) {
+        uint key = key0 + i;
+        uint64_t kpl, vpl; uint cap, idx;
+        cache_loc(cc, p.pt, 0u, 0u, key, kpl, cap, idx);
+        cache_loc(cc, p.pt, 0u, 1u, key, vpl, cap, idx);
+        uint64_t kd = bat_data_f(kpl, cap, KQ, g, idx), ksc = bat_scale_f(kpl, cap, KQ, g, idx);
+        uint64_t vd = bat_data_f(vpl, cap, VQ, g, idx), vsc = bat_scale_f(vpl, cap, VQ, g, idx);
+        float v[8], u[8];
+        kv_row8(KQ, kd, ksc, d8, v);
+        kv_row8(VQ, vd, vsc, d8, u);
+        [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+            s_[e] += v[e]; ss[e] += v[e] * v[e];
+            mn[e] = min(mn[e], v[e]); mx[e] = max(mx[e], v[e]);
+            vs[e] += u[e];
+            if ((i & 8u) == 0u) s0[e] += v[e]; else s1[e] += v[e];
+        }
+    }
+    uint64_t a1 = p.m1 + (uint64_t(s * 8u + g) * 8192u + blk) * 768ul;   // M1: mu | var | muV (f16[128] each)
+    uint64_t a2 = p.m2 + (uint64_t(s * 8u + g) * 8192u + blk) * 1024ul;  // M2: 4 x 128 centroid dims
+    uint64_t a3 = p.m3 + (uint64_t(s * 8u + g) * 8192u + blk) * 512ul;   // M3: min | max
+    [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+        uint b = 2u * (8u * d8 + e);
+        float mu = s_[e] * (1.0 / 32.0);
+        float var = max(ss[e] * (1.0 / 32.0) - mu * mu, 0.0);
+        U16(a1 + b).v[0] = f16(mu);
+        U16(a1 + 256u + b).v[0] = f16(var);
+        U16(a1 + 512u + b).v[0] = f16(vs[e] * (1.0 / 32.0));
+        if (p.method == 2u) {
+            U16(a2 + (kh * 2u) * 256u + b).v[0] = f16(s0[e] * 0.125);
+            U16(a2 + (kh * 2u + 1u) * 256u + b).v[0] = f16(s1[e] * 0.125);
+        }
+        if (p.method == 3u) {
+            U16(a3 + b).v[0] = f16(mn[e]);
+            U16(a3 + 256u + b).v[0] = f16(mx[e]);
+        }
+    }
+}

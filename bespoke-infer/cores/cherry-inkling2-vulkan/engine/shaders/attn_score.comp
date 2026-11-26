@@ -1,0 +1,89 @@
+#version 460
+// Sparse-attention block scores (engine LOG L-009): per (row, slot, kv head) score the 32-key
+// (or 8-key for Method B) metadata records below the sparse tail boundary, for the three query
+// heads of g, and store (l_hat[3], max_h l_hat). Workgroup (slot*8 + g, row).
+//   A  : ln(32) + scale q.mu_K + tab_h[extent] + scale^2/2 q^2.var_K   (stored basis)
+//   A2 : same without the variance term
+//   B8 : ln(8)  + scale q.mu8  + tab_h[extent]                         (Method B, per 8-key centroid)
+//   C  : ln(32) + scale sum_d max(q_d K_min_d, q_d K_max_d) + tab_h[extent]
+#include "common.glsl"
+#include "sparse.glsl"
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t q, tab, m1, m2, m3, score, tick;
+    uint method, extent, unit32, sg0;   // unit32: 1 -> units are 32-key blocks, 0 -> 8-key centroids; sg0: first (slot*8+g) row (donor runs score for one slot only)
+    float scale;
+} p;
+layout(buffer_reference, scalar, buffer_reference_align = 16) buffer U4 { uvec4 v[]; };
+shared float QS[3][128];
+
+float f16at(uint64_t a) { return unpackHalf2x16(uint(U16(a).v[0])).x; }
+
+void main() {
+    uint sg = p.sg0 + gl_WorkGroupID.x, r = gl_WorkGroupID.y;
+    if (r >= tick_n(p.tick)) return;
+    uint g = sg & 7u;
+    uint pos = row_pos(p.tick, r);
+    uint mid_end = pos + 1u > SP_WRECENT ? pos + 1u - SP_WRECENT : 0u;
+    uint nunits = p.unit32 != 0u ? (mid_end >> 5) : (mid_end >> 3);
+    uint t = gl_LocalInvocationID.x;
+    // the query heads 3g..3g+2 (stored/rotated basis, exactly what attn3 dots against)
+    [[unroll]] for (uint h = 0u; h < 3u; ++h)
+        for (uint d = t; d < 128u; d += 256u) QS[h][d] = ldf(p.q, uint64_t(r) * 3072u + (g * 3u + h) * 128u + d);
+    barrier();
+    // constant position bias of the mid region: tab_h[extent] = -sink_h (reltab)
+    float tabe[3];
+    [[unroll]] for (uint h = 0u; h < 3u; ++h) tabe[h] = ldf(p.tab, (uint64_t(r) * 24u + g * 3u + h) * (p.extent + 1u) + p.extent);
+    float cst = p.unit32 != 0u ? 3.4657359027997265 : 2.0794415416798357;   // ln(32) / ln(8)
+    for (uint u = t; u < nunits; u += 256u) {
+        uint b = p.unit32 != 0u ? u : (u >> 2);      // 32-key record index
+        uint c8 = p.unit32 != 0u ? 0u : (u & 3u);    // centroid within the record
+        float acc[3] = float[](0.0, 0.0, 0.0);
+        if (p.method == SP_M_A || p.method == SP_M_A2) {
+            float av[3] = float[](0.0, 0.0, 0.0);   // q^2 . var_K (enters as scale^2 / 2)
+            uint64_t a = p.m1 + (uint64_t(sg) * 8192ul + b) * 768ul;
+            for (uint d = 0u; d < 128u; ++d) {
+                float mu = f16at(a + 2u * d);
+                [[unroll]] for (uint h = 0u; h < 3u; ++h) {
+                    float qd = QS[h][d];
+                    acc[h] += qd * mu;
+                    if (p.method == SP_M_A) av[h] += (qd * qd) * f16at(a + 256u + 2u * d);
+                }
+            }
+            [[unroll]] for (uint h = 0u; h < 3u; ++h) acc[h] += 0.5 * p.scale * av[h];
+        } else if (p.method == SP_M_B8) {
+            uint64_t a = p.m2 + (uint64_t(sg) * 8192ul + b) * 1024ul + uint64_t(c8) * 256ul;
+            for (uint d = 0u; d < 128u; ++d) {
+                float mu = f16at(a + 2u * d);
+                [[unroll]] for (uint h = 0u; h < 3u; ++h) acc[h] += QS[h][d] * mu;
+            }
+        } else {
+            // C: bbox min|max as 16B f16x8 loads (the scalar f16 form was instruction-bound and the
+            // dominant sparse overhead: 20 ms/step extra at 131k depth, LOG L-009)
+            uint64_t a = p.m3 + (uint64_t(sg) * 8192ul + b) * 512ul;
+            [[unroll]] for (uint d8 = 0u; d8 < 16u; ++d8) {
+                uvec4 wmn = U4(a + 32u * d8).v[0];
+                uvec4 wmx = U4(a + 32u * d8 + 256u).v[0];
+                vec2 n0 = unpackHalf2x16(wmn.x), n1 = unpackHalf2x16(wmn.y), n2 = unpackHalf2x16(wmn.z), n3 = unpackHalf2x16(wmn.w);
+                vec2 x0 = unpackHalf2x16(wmx.x), x1 = unpackHalf2x16(wmx.y), x2 = unpackHalf2x16(wmx.z), x3 = unpackHalf2x16(wmx.w);
+                [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+                    uint d = 8u * d8 + e;
+                    float mn = e < 2u ? (e == 0u ? n0.x : n0.y) : e < 4u ? (e == 2u ? n1.x : n1.y) : e < 6u ? (e == 4u ? n2.x : n2.y) : (e == 6u ? n3.x : n3.y);
+                    float mx = e < 2u ? (e == 0u ? x0.x : x0.y) : e < 4u ? (e == 2u ? x1.x : x1.y) : e < 6u ? (e == 4u ? x2.x : x2.y) : (e == 6u ? x3.x : x3.y);
+                    [[unroll]] for (uint h = 0u; h < 3u; ++h) acc[h] += max(QS[h][d] * mn, QS[h][d] * mx);
+                }
+            }
+        }
+        uint64_t o = ((uint64_t(r) * 64u + sg) * 32768ul + u) * 4ul;
+        float l[3];
+        [[unroll]] for (uint h = 0u; h < 3u; ++h) {
+            l[h] = acc[h] * p.scale + tabe[h] + cst;
+            F32(p.score + o).v[h] = l[h];
+        }
+        // selection score: the union mass criterion logsumexp_h (the mask is shared by the three
+        // query heads of g, so a block matters if ANY head wants it, weighted by its mass)
+        float mx_ = max(max(l[0], l[1]), l[2]);
+        F32(p.score + o).v[3u] = mx_ <= -1e29 ? mx_ : mx_ + log(exp(l[0] - mx_) + exp(l[1] - mx_) + exp(l[2] - mx_));
+    }
+}

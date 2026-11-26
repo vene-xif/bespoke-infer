@@ -1,0 +1,560 @@
+# LOG: cherry-inkling2-vulkan
+
+> Progress artifact (DESIGN §5.4a). **Append-only:** never delete, rewrite or renumber an entry. Correct a wrong
+> entry with a new one that marks the old one `SUPERSEDED by <ID>`. Read this whole file before proposing any change
+> to the module. A `REJECTED` path is reopened only when its *reopen if* condition is met.
+
+## Summary of closed paths
+
+- L-003: single-pass fused depth mix (`mix_fused`) — 2.22 vs 0.98 ms/step, code removed; keep `mix_a + mix_b`.
+- L-004: autotune cold-cache candidate filter (drop mmv3 / mmv4 where mmv6 applies) — 0.2–0.3 ms/step slower in the
+  engine, code removed; the k-vs-v projection asymmetry that motivated it is first-consumer bubble attribution, not
+  a kernel-choice effect (both shapes share one tune key).
+
+---
+
+## L-001 · M0: single-GPU architecture, hardware probes on the 6900 XT
+
+- **Date:** 2026-11-24
+- **Change:** scaffolded `cores/cherry-inkling2-vulkan` from `aux-inkling2-vulkan` and collapsed the dual-card split
+  to one GPU: all 24 physical layers + all globals uploaded to `03:00.0`; the 7-segment / two-card scheduler,
+  `xa2b`/`xb2a` exchange memory and `NMB` ping-pong removed (`NMB = 1`); the forward is **one command buffer**
+  (norm, prelude + pass 1 over slots 0-17, passes 2 / 3 over 24-48 with the loop-bank saves, coda 18-23, final mix,
+  gather + head + softcap). KV page layout: all **8 full-attention slots per page** (`kv.glsl`: `page * 8u + slot`),
+  `nsw = 40` rings per set in `attn2` / `attn_pf` / `kv_commit`. VRAM budget: pool = VRAM − own allocations −
+  `max(desktop_base + 256 MiB, CHERRY_RESERVE_MIB<<20)`, default reserve **768 MiB** (CHERRY is a desktop).
+- **Setup:** RX 6900 XT (`gfx1030`, Mesa RADV, wave32: the engine's wave64 requirement is not requested on RDNA2),
+  desktop idle (381 MiB VRAM), `/mnt/dura` SSD, no `llama-server`. Probes: `mem-bw`, `grid-test`, `selftest`,
+  `bench-mmv`.
+- **Result:**
+  - Streaming VRAM read (256 MiB buffer): dword 507 GB/s (576 WG), u16 504 GB/s, vec4 501 GB/s, u8 445 GB/s
+    (spec 514.6 GB/s).
+  - Grid barrier (`grid-test`, 36 WG, 1M elements): 53.25 µs per phase, 0 mismatches.
+  - Kernel self-test (G1): **74 / 74 ok** — every weight format through `mmv` / `mmv3` / `mmv4` / `mmv6` / `mmv7` /
+    `mmv7moe` on real tensors, max rel err < 3e-8.
+  - Mat-vec on real tensors: head `output.weight` (Q5_K, 316 MB) 492 GB/s (mmv6 w4), 433 (mmv7 nb4 w4), 260 (mmv);
+    `attn_q` (Q6_K) 490 (mmv) / 484 (mmv6); `attn_output` (hot, ~5 MB) **771 GB/s** — RDNA2's Infinity Cache keeps
+    hot small/medium tensors well above DRAM speed (256 MB streams do not benefit).
+  - Weights 10,863 MiB, scratch 539-652 MiB (nres-dependent), pool **963 pages at k8v8** / **1,260 pages (4,095 MiB)
+    at k6v6** ⇒ the full 1,024-page / 262,144-token context fits in VRAM with 2 resident slots at k6v6. Post-load
+    VRAM 15,727-15,788 / 16,368 MiB; the 768 MiB reserve floor is respected from own allocations.
+- **Verdict:** ADOPTED — single-GPU single-command-buffer placement; kernels from aux run correctly on `gfx1030`
+  unmodified.
+- **Why:** the 16 GiB card holds model + 256k pool without a second device; removing the segment machinery removes
+  the hand-off latency aux paid per token. Details: `kernel-kb/hardware/gfx1030/`.
+
+## L-002 · M1-M4: oracle gates G2-G4 and the 256k depth benchmarks
+
+- **Date:** 2026-11-24
+- **Change:** ran the verification gates against the pinned golden references in `/mnt/dura/models/inkling2/ref/`
+  (built by the aux1 reference chain) and the depth / prefill benchmarks.
+- **Setup:** `forward` + `tools/cmp_logits.py` (G2, V = 200,058), `state-check long.tokens` (G4),
+  `multi-check` + `decode-check` (G3), `CHERRY_KV=k6v6 AUX_PROF=1 bench-depth --seqs 1 --steps 16`, prefill via
+  `forward long.tokens --last-only --chunk 512 / 1024`.
+- **Result:**
+  - **G2 logits** (gate: KL ≤ 2× reference self-noise 0.0094, top-1 ≥ 96 %, NLL Δ ≤ 0.02, no non-finite):
+
+    | case | KV | KL mean | top-1 | NLL ref / cand |
+    |---|---|---|---|---|
+    | short vs `short.ref` | k8v8 | 0.00269 | 99.45 % | 1.2287 / 1.2329 |
+    | short vs `short.ref` | k6v6 | 0.00438 | 97.79 % | 1.2287 / 1.2315 |
+    | short vs `short.ub16` | k8v8 | 0.00432 | 97.79 % | 1.2161 / 1.2329 |
+    | short vs `short.ub16` | k6v6 | 0.00526 | 96.13 % | 1.2161 / 1.2315 |
+    | long (3,462 pos, chunk 64) vs `long.ref` | k8v8 | 0.00478 | 96.88 % | 2.0529 / 2.0553 |
+    | long vs `long.ref` | k6v6 | 0.00586 | 96.39 % | 2.0529 / 2.0538 |
+
+    All within the gate; zero non-finite rows. (Forwarding all positions of a chunk needs `--chunk ≤ 64`: a batch
+    carries at most `NOUT = 64` logit rows.)
+  - **G4 state moves** (`state-check long.tokens`, prompt 300 / steps 24): park → unpark (slot 0→1), checkpoint at
+    200 → rollback → re-feed, fork at 200 while the source continues: **all bit-identical**.
+  - **G3 batch invariance** (`multi-check`): two sequences solo vs one microbatch vs two pipelined microbatches —
+    all rows bit-identical (max |Δlogit| 0). `decode-check` 48 steps × 3 reps: identical across reps.
+  - **Decode at depth** (k6v6, 1 sequence, median of 16): depth 0 **15.7 ms** (63.5 tok/s), 8k 17.2 ms, 32k 18.3 ms,
+    131k 22.4 ms, **250k 27.3 ms (36.7 tok/s)**. Kernel breakdown at depth 0 (ms/step): `moe_gate_up` 2.17,
+    `q` 1.66, `moe_down` 1.62, `router` 1.29, `o` 1.06, `conv` 0.80, head 0.64, controls 1.38 total, `attn3` 0.36,
+    rest < 1 ms each; kernel sum ≈ 14.8 ms of the 15.7 ms step. At 250k: `attn3` **9.76** + `attn_merge` 2.22 (KV
+    read + partials dominate), MoE unchanged.
+  - **Prefill** (3,462 tokens, k6v6): chunk 512 **720 tok/s**, chunk 1024 **857 tok/s**.
+- **Verdict:** ADOPTED — M1-M4 pass (G1 kernel 74/74, G2 within the reference's noise, G3 / G4 bit-identical,
+  256k context resident with 2 slots at k6v6, desktop reserve held).
+- **Why:** decode at depth 0 is at ~34 % of the mat-vec roofline (3.1 GB/token at ~450 GB/s ⇒ ~6.9 ms): the router's
+  96 F32 dispatches at 1.29 ms/step and `q` at 1.66 ms (Q6_K 490 GB/s) mark the M5 tuning targets; attention beyond
+  131k needs the aux-era merge improvements. mmv7 inside the engine stays off (`AUX_MOE7` / `AUX_MMV7` opt-in, the
+  aux LOG L-020/021 nondeterminism was never root-caused; re-test on RDNA2 before enabling).
+
+## L-003 · M5: kernel tuning round — router top-8 gather, fused softcap head, mmv6 F32/BF16 + K=64, decode attention
+
+- **Date:** 2026-11-25
+- **Change:**
+  - `router.comp`: the top-8 gather was a serial 128-step scan on thread 0 while 127 lanes idled; the winners now
+    write themselves at their rank in shared memory and lanes `e < k` normalize in parallel (bit-identical: same
+    comparison, same summation order).
+  - The final softcap is fused into the head mat-vec epilogue (`acc = 2`, `alpha = cap` in `mmv / mmv3 / mmv4 /
+    mmv6 / mmv7`): `softcap.comp`'s PCIe round trip through the readback logits buffer is gone.
+    Toggle `CHERRY_NO_FUSED_SOFTCAP=1`.
+  - `mmv6` decodes F32 and BF16 (was quantized-only; `gpu::mmv6_fmt`) and small K uses a fast path: with
+    `G = k/32 = 2` (or 4) a wave covers 32 (16) rows with 2 (4) lanes per row instead of 8 rows with mostly-idle
+    lanes — `ctrl_gain / ctrl_forget [K = 64, M = 2304]` launch 288 workgroups instead of 2,304.
+    Toggle `CHERRY_NO_MMV6_F32=1`; `CANDIDATES_VERSION = 13`.
+  - `attn_merge`: every thread walked all chunk partials (489 at 250k) twice, recomputing `exp`; now each thread
+    reads `ceil(chunks/128)` maxes into shared memory, the workgroup reduces max and sum once, and the accumulator
+    rows stream once per head with shared weights. `attn3`: dropped the per-key V-row address staging in LDS
+    (phase 3 recomputes planes; cached full-attention chunks are page-aligned, one `uint64` plane per 256 keys),
+    and phase 3 accumulates 8 dims per thread with 16 keys in flight.
+    Toggle `CHERRY_ATTN_V1=1` restores the two pre-change kernels (`attn3_v0` / `attn_merge_v0`).
+  - tried and **removed** in the same session: single-pass `mix_fused` (whole 2304 row in one 256-thread
+    workgroup) — 2.22 ms/step vs 0.98 for `mix_a + mix_b` (few, fat workgroups; lost parallelism and spilled).
+- **Setup:** RX 6900 XT, replay on, `CHERRY_KV=k6v6`, 1 sequence, medians of 64 bench-depth steps; per-kernel
+  times `AUX_PROF=1` / `AUX_NO_GROUPS=1 AUX_PROF=1`; paired interleaved runs (3 blocks) because the clock state
+  drifts ~0.5 ms/step at 250k between sessions.
+- **Result:**
+  - **Gates (final binary):** G1 selftest **83 / 83** (new: `mmv6` F32 + BF16 on real tensors and on synthetic
+    K = 64 / 96 rows — the K = 64 case exercises the RPW = 32 fast path); G2 logits vs golden
+    (KL mean / top-1 / ΔNLL): short k8v8 0.0030 / 98.9 % / +0.004, long k8v8 0.0047 / 97.1 % / +0.001,
+    short k6v6 0.0052 / 97.8 % / +0.004, long k6v6 0.0059 / 96.6 % / +0.005 — all inside the gate
+    (≤ 0.0188, ≥ 96 %, ≤ 0.02), zero non-finite rows; G3 `multi-check` + `decode-check` and G4 `state-check`
+    bit-identical at both k8v8 and k6v6. Prefill unchanged (726 / 866 tok/s at chunk 512 / 1024).
+  - **Decode (k6v6, 1 seq, ms/step; M5-pre from the M5 plan baseline, 32 steps):**
+
+    | depth | M5-pre | L-003 | Δ |
+    |---|---|---|---|
+    | 0 | 12.9 | **12.3** | −4.7 % |
+    | 8,192 | 14.4 | 13.5 | −6.3 % |
+    | 32,768 | 15.7 | 14.3 | −8.9 % |
+    | 131,072 | 19.6 | 17.7 | −9.7 % |
+    | 250,000 | 24.4 (41.0 tok/s) | **21.9 (45.7 tok/s)** | −10.2 % |
+
+  - **Toggle A/B (paired, 64 steps, depth 0 / 250k):** `CHERRY_NO_FUSED_SOFTCAP=1` 12.5 / 22.0-22.3 (fusion
+    wins 0.1-0.4 ms); `CHERRY_NO_MMV6_F32=1` 12.3 / 21.9 (**neutral**); `CHERRY_ATTN_V1=1` 12.2-12.3 / 23.2-23.6
+    (attn v1 wins 1.3-1.7 ms at depth). Kernel attribution (grouped profile at 250k): `attn3` 9.45 → 9.04,
+    `attn_merge` 2.23 → 1.25. Depth-0 ungrouped: `router` 1.23 → 0.63 (top-8 gather; the tuner kept `mmv` for the
+    F32 `ffn_gate_inp`), `softcap` 0.13 → 0, kernel sum 15.48 → 15.40.
+- **Verdict:** ADOPTED — router gather, fused softcap head, attn3 / attn_merge v1. **NEUTRAL-KEPT:** mmv6
+  F32 / BF16 + K = 64 fast path (tuner takes it only for `ctrl_gain / ctrl_forget`; measured neutral, costs
+  nothing where it loses). **REJECTED (code removed):** single-pass fused depth mix. Details:
+  `kernel-kb/records/2026-11-25_*`.
+- **Why:** at depth 0 the step is dominated by MoE mat-vecs and launch overhead; the wins here came from the
+  dependent-latency kernels (serial router scan, serial merge walk, PCIe softcap round trip), not from mat-vec
+  bandwidth — the mat-vec roofline stays MoE-bound. Beyond 131k the attention merge's redundant per-thread
+  walks were the single largest non-KV cost and fell by ~45 %. Fusing the mix the other way (few fat workgroups
+  instead of many small ones) is a net loss on 60 CUs at batch 1.
+
+## L-004 · M5+: mmv6 4-lane wave split (G = 36 experts) + ctrl_post gate fusion + attn3 short-chunk phase 3
+
+- **Date:** 2026-11-25
+- **Change:**
+  - `mmv6`: rows-per-wave is now a host specialization constant (`RPIO`, always = `gpu::mmv6_rpw(fmt, k)`, so grid and
+    shader can't disagree) and is 16 / 4-lanes-per-row also when G % 8 != 0 && G % 4 == 0 — the K = 1152 experts
+    (G = 36) run exact 9-iteration rounds instead of leaving half the lanes idle on the 5th superblock iteration.
+    Restricted to the per-group-decode formats (F32 / BF16 / Q8_0 / IQ4_NL / NVFP4); the byte-oriented K-quant and
+    IQ2/IQ3 paths keep 8 lanes per row. Toggle `CHERRY_NO_MMV6_G36=1`.
+  - autotune: mmv6 also explores reading the codebook through the cache instead of copying it to LDS
+    (choice 3100 + waves); the tuner takes it for both `ffn_down_exps` formats (3102). `CANDIDATES_VERSION = 15`.
+  - loop controls: new `ctrl_post.comp` fuses ctrl_gain + ctrl_forget (F32 [64 -> 2304]) and the gate
+    `out = (cur - tanh(forget)*cur) + tanh(gain)*msg` into one 36-workgroup dispatch per (control, batch) — no
+    cgain / cforget VRAM round trip, no single-workgroup mode-1 pass; where the control ends in a norm a separate
+    `rmsnorm` dispatch follows. Decode only (`!pf() && !emu`, grouped-gain GEMM race L-020), toggle
+    `CHERRY_NO_CTRL_POST=1`. `ctrl` mode 0 now runs grid.y = 2, one half (cur / msg) per workgroup — one `wg_sum`
+    instead of two sequential ones, bit-identical.
+  - `attn3` phase 3: chunks with `nk <= 64` (context start, SWA tails) take the pre-L-003 2-parity-half shape with
+    per-key V addressing staged in small LDS tables; `nk > 64` keeps the 16-group coalesced loop.
+  - `serve`: sampling takes the logits row out of the result vector (`mem::take`) instead of cloning it — one
+    800 KB alloc + copy per row and step saved (host-side; not GPU-benchmarked).
+  - tried and **removed** in the same session: dropping the mmv3 / mmv4 candidates wherever mmv6 is available
+    (Infinity-Cache warm-bias theory) — 0.2–0.3 ms/step slower than the open candidate set, see kernel-kb.
+- **Setup:** RX 6900 XT, replay on, `CHERRY_KV=k6v6`, 1 sequence, `bench-depth --steps 64`; toggles A/B paired
+  interleaved (3 blocks; the tune-filter question needed n=6 and separate `CHERRY_TUNE_DIR`s); stage times
+  `AUX_NO_GROUPS=1 AUX_PROF=1` at depth 0 and 250k. Cross-session note: today's full-toggle-off runs sit ~1 ms/step
+  below the L-003-session medians at depth 0, so only the paired toggle deltas are load-bearing.
+- **Result:**
+  - **Gates (final binary):** G1 selftest **83 / 83** (mmv6 expert cases now run the G = 36 / LPR = 4 layout on the
+    real NVFP4 and IQ4_NL `ffn_down_exps` tensors, max rel err < 2.1e-8); G2 logits vs golden: short k8v8
+    0.0030 / 98.9 % / +0.004, short k6v6 0.0052 / 97.8 % / +0.004, long k8v8 0.0047 / 97.1 % / +0.001,
+    long k6v6 0.0059 / 96.6 % / +0.006 — all inside the gate, zero non-finite rows (prefill path untouched);
+    G3 `multi-check` + `decode-check` and G4 `state-check` bit-identical at both k8v8 and k6v6.
+  - **Decode (k6v6, 1 seq, median of 64, final binary):** depth 0 **10.8 ms (92.7 tok/s)**, 8k **12.0 (83.6)**,
+    32k **12.8 (77.8)**, 131k **16.2 (61.7)**, 250k **20.4 (49.1)**.
+  - **Toggle A/B (paired n=3, ms/step, depths 0 / 8k / 32k / 131k / 250k):** default 10.80 / 12.00 / 12.90 / 16.30 /
+    20.40; `CHERRY_NO_MMV6_G36=1` 10.80 / 12.00 / 12.90 / 16.30 / 20.40 (**neutral at step level**);
+    `CHERRY_NO_CTRL_POST=1` 10.90 / 12.10 / 13.00 / 16.30 / 20.50 (**+0.1, kept for the stage win below**);
+    `CHERRY_ATTN_V1=1` (whole pre-L-003 attention) 10.80 / 12.20 / 13.20 / 17.10 / 21.70.
+  - **Stage attribution (depth 0, ungrouped):** control stages 2.32 (ctrl 1.07 + ctrl_gf 0.63 + ctrl_down 0.62,
+    L-003-session figure) → **1.41** (ctrl 0.31 + ctrl_post 0.50 + ctrl_down 0.60), 480 → 288 dispatches/token;
+    `moe_down` 0.17 (RPW 8) → **0.11** with the 4-lane split; `attn3` 0.47 (16-group everywhere) → **0.41**
+    (attn3_v0 0.37); at 250k `attn3` 9.06 (unchanged, deep path). The L-003-session `moe_down` 1.59 figure did not
+    reproduce at RPW 8 with today's build (0.17) — most of that gap was not lane divergence.
+- **Verdict:** ADOPTED — mmv6 G36 4-lane split (stage win, step neutral-clean), mmv6 TLDS-through-cache candidates,
+  `ctrl_post` fusion + parallel mode 0, attn3 short-chunk phase 3, serve zero-clone sampling.
+  **REJECTED (code removed):** the mmv3 / mmv4 candidate filter. Details: `kernel-kb/records/2026-11-25_*`.
+- **Why:** the control stages were launch- and latency-bound (480 dispatches/token, mode 1 serialized 2,304 tanh
+  pairs on one workgroup); fusion + parallelism cut them by ~40 % of stage time. The mat-vec roofline picture from
+  L-003 stands: at depth 0 the step is MoE gate_up + projections + launch overhead; the k-vs-v "4.4×" in the plan was
+  a measurement artifact (same tune key, same kernel; the first consumer of a stage inherits its bubble).
+
+## L-005 · M5+: batched attention control gates, on-device top-32 candidates (serve decode fast path); two rejected probe kernels
+
+- **Date:** 2026-11-25
+- **Change:**
+  - loop controls: `ctrl` mode 2 — the three grouped attention controls run in ONE dispatch (grid.y = 4 when the
+    slots share one `cur` row — the SWA loop slots of passes 2-3 — the shared `rmsnorm(cur)` is computed once and
+    broadcast to the three gates; grid.y = 6 with three distinct `cur` rows, workgroup y owns gate y). `rmsnorm`
+    gains a 3-output batch mode (grid.y = triples) used by the mode-2 pre-norms, the post-ctrl norms and the
+    pass-1 input norms. Decode only (grouped + `!pf`), toggle `CHERRY_NO_BATCH_NORM=1`.
+    (attempt 0 mapped the `ncur = 3` cur halves all to gate 0, leaving gates 1 / 2 stale — see kernel-kb; fixed,
+    the toggle A/B is bit-identical.)
+  - head: on-device exact top-32 (new `topk.comp`, two stages: 64 VRAM slices -> per-slice ordered top-32 partials
+    -> one 256-thread merge per row into `outs x 32` (id, value) pairs in the arena); logits stay in VRAM
+    (51.5 MiB buffer, scratch 652 -> 660 MiB, k6v6 pool 1260 -> 1251 pages, 256k budget still met). `serve` samples
+    the candidates when they are provably exact (`sampler::cands_exact`: greedy, or temp > 0 with top_k <= 32,
+    non-positive biases only, no penalties; no logprobs, no grammar constraint — else the full-logits command
+    buffer, now a second cached variant, still runs); `bench-depth` uses the same path. Toggle `CHERRY_NO_TOPK=1`
+    (also forced on `--emu`).
+  - tried and **removed** in the same session: (a) an F32 vec4-strided `mmv` fast path — engine-level tie with the
+    scalar dword loop, and its slower ranking in the tuner's warm loop handed the key to a slower mmv6 choice
+    (+0.8 ms/step at forced choices); `CANDIDATES_VERSION` briefly 16, back to 15 (cached choices restored);
+    (b) an expert-down prefill tile at 64 threads along M — timed +33 % while writing past its 256-row LDS budget
+    (NaN rows >= 16), rejected by the logits check.
+  - split_k prefill knobs measured: `CHERRY_SPLITK_TILES` 32 / 64 / 80 and `CHERRY_SPLITK_ROWS` 2048 / 4096 all
+    land on the same dispatches at chunk 512 / 1024 (the row bound binds first) — the shipped defaults stand.
+- **Setup:** RX 6900 XT, replay on, `CHERRY_KV=k6v6`, `bench-depth --steps 64`; paired toggle blocks (n=3); the
+  mmv question needed forced tune files (`tA` default picks / `tB` = 0 / `tC` toggle-off / `tD` = 3002) to separate
+  kernel speed from tuner choice. Cross-session drift ~1 ms/step — only paired deltas below are load-bearing.
+- **Result:**
+  - **Gates (final binary):** G1 selftest **85 / 85** (new `topk` rows: synthetic tie-dense + NaN vocab vectors vs
+    the CPU top-32, exact incl. boundary ties; the dense-F32 mmv rows cover the reverted-to-v15 loop);
+    G2 logits vs golden: short k8v8 0.0030 / 98.9 % / +0.004, short k6v6 0.0052 / 97.8 % / +0.004, long k8v8
+    0.0047 / 97.1 % / +0.001, long k6v6 0.0059 / 96.6 % / +0.005 — zero non-finite rows, exactly the L-004
+    figures (the new decode path is numerically inert); G3 `multi-check` + `decode-check` and G4 `state-check`
+    bit-identical at both k8v8 and k6v6; serve smoke: default sampler (temp 1, top_k 20 — `cands_exact`) runs the
+    candidate path at ~96 t/s, and the `CHERRY_DBG_TOKENS=1` trace shows the generated token-id streams (greedy and
+    two seeded sampled requests) **identical** to the `CHERRY_NO_TOPK=1` full-logits build; a `logprobs` request is
+    served through the full-logits fallback without error. (Serve-side text rendering on bare prompts is degenerate
+    — turn-open special then pad — identically on both paths, so outside this change; sdk `logprobs` row content is
+    also not yet populated for this core — harness follow-up.)
+  - **Decode (k6v6, 1 seq, median of 64, final binary):** depth 0 **10.8 ms (92.7 tok/s)**, 8k **12.0 (83.3)**,
+    32k **12.9 (77.5)**, 131k **16.3 (61.5)**, 250k **20.4 (49.0)** — indistinguishable from L-004.
+  - **Toggle A/B (paired n=3, ms/step, depths 0 / 8k / 32k / 131k / 250k):** default 10.80 / 12.00 / 12.90 / 16.30 /
+    20.40; `CHERRY_NO_BATCH_NORM=1` 10.80 / 12.00 / 12.90 / 16.30 / 20.45 (**step-neutral**, kept for the stage win
+    below); `CHERRY_NO_TOPK=1` identical at 1 seq — but **8 seq** (n=2 blocks, depths 0 / 32k): on 37.7 / 48.4 vs
+    off 40.65 / 51.4 ms (**+7.7 % / +6.2 % throughput**): the removed per-row 800 KB PCIe logits readback + host
+    200k sort sat serialized behind the step fence.
+  - **mmv F32 vec4 (forced-choice, n=3, depths 0 / 250k):** vec4 kernel 10.90 / 20.50 vs scalar loop 10.90 /
+    20.40 — tie; the tuner's own pick under the vec4 build (mmv6 wave2) 11.70 / 21.20 — the rejected side effect.
+  - **Prefill (3,462 tokens, k6v6, final binary):** chunk 512 **722 tok/s** (4.79 s), chunk 1024 **861** (4.02 s)
+    — unchanged from L-004; all split_k knob variants identical (±0.3 %).
+  - **Stage attribution (depth 0, ungrouped, final binary):** `ctrl` **0.18** (was 0.31-0.35) at 768 dispatches
+    (was 1152), `topk` 0.06 (32 dispatches), `ctrl_post` 0.50, `ctrl_down` 0.61, `router` 0.60, `head` 0.64
+    (unchanged), kernel sum **12.69 ms/step** at **1,621 dispatches/token** (L-004: ~1,715).
+- **Verdict:** ADOPTED — `ctrl` mode 2 + batched `rmsnorm` (stage win, step-neutral, dispatch cut 1,715 -> 1,621),
+  on-device top-32 candidates with the `serve` exactness gate (+6-8 % batched decode throughput).
+  **REJECTED (code removed):** the F32 vec4 `mmv` path and the expert-down tx-64 tile. Details:
+  `kernel-kb/records/2026-11-25_*` (+ 2 deadend lines).
+- **Why:** 1-seq decode time is dominated by MoE gate_up + launch bubbles, so dispatch-count wins stay invisible at
+  step level — they pay at stage level and in multi-sequence throughput. Two of this session's three "wins" were
+  timing-only artifacts (warm-tuner vec4, OOB-writing tile): anything adopted on a timer needs the logits compare
+  in the same session; G3 / G4 style self-consistency gates cannot see a deterministically wrong kernel.
+
+## L-006 · M6: speculative decoding — stock DSpark chain drafter adopted; 2DSD backbone drafter ported and rejected
+
+- **Date:** 2026-11-25
+- **Change:**
+  - **Drafter (6A):** the DSpark block-attn drafter (`dspark-Inkling-2-Mini-Q8_0.gguf`, 12 draft layers, taps from
+    target visits {5,29,47} -> slots, RoPE theta 1e6 NeoX) drafted W+1 candidates in one block pass plus an
+    autoregressive bias chain (modes 0-4 in `dspark_chain.comp`); draft group CBs 0-7 in `spec_draft`
+    (rewind / prep / qkv / nrq+attn / out+FFN / layers+norm / head chain / readback). Verify stays the plain
+    sequential decode loop replaying accepted tokens (bit-identity by construction, kernel-kb
+    `specverify-nb1-chunks-bit-invariance`); rejected tail rewound via `conv_rewind.comp`. The drafter owns its
+    own 3-slot conv history + ring KV (RING 1056): stock ctx **131,072** positions = 272 MiB KV + 4 MiB rings.
+    serve gates drafting on `fed >= max(prompt, 64)` (sub-64-depth drafting never pays, kernel-kb deadend).
+  - 6A bring-up root causes (each cost a session): (1) `dspark_attn` softmax assumed 32-lane subgroups — RADV
+    RDNA1 gives 64, so the butterfly reduced across 2 rows; (2) the chain kernel packed i8 draft ids over the
+    q8_0 scale words of row 0 when W > 1 (scale clobber, garbage slot 2+); (3) `selftest` push stride mismatch
+    hid both behind a passing G1.
+  - **2DSD variant (6B):** `two_dsd` drafter (`2dsd-Inkling-2-Mini-Q8_0.gguf`, `engine/tools/todsd_gguf.py`
+    converts the BF16 safetensors release: Q8_0 backbone, BF16 `markov_w1` kept raw for the hostarena gather,
+    `general.alignment=64`, meta `dflash.variant="2dsd"` + `dflash.target_layers=[2,31,36,41,46]`): a 5-layer
+    DFlash backbone (taps at chron visits 2/31/36/41/46 -> slots [2,37,42,47,22], linear 5-plane context KV, no
+    rings), `fc[11520->2304] + hidden_norm` fusion (`dspark_mix` MODE 2 tapcat), one-shot backbone inject
+    (`mmv attn_k/v` + `dspark_nrq`), then per-slot vanilla Markov bias: `chain` MODE 5 gathers
+    `markov_w1[prev]` -> `mmv output.weight` -> `dspark_bias.comp` adds `markov_w2 @ emb` -> topk. The confidence
+    head is not wired (the vLLM reference skips it at inference too). Selectable via `--draft <path>` on
+    `serve` / `spec-check`; default path unchanged.
+  - 6B converter root cause: the first converter wrote torch `[out, in]` dims with out-contiguous quant rows —
+    nbytes matched, GGUF dims are `[in, out]`, so every mmv used the wrong row pitch: 0 % acceptance and a GPUVM
+    fault at the input-buffer end page (kernel-kb deadend).
+  - Gates: G1 `selftest` exit 0 incl. new `dsd_check` (tapcat 0 wrong; markov bias max rel err 6.9e-8);
+    G2 forward vs refs, both kvs (short NLL 1.2287 -> 1.2327/1.2328, long 2.0529 -> 2.0537/2.0576, unchanged
+    L-005 deltas); G3 multi/decode-check bit-identical; G4 state-check fork bit-identical. `spec-check` short +
+    long, widths 0,1,2,3,4,7, both drafters: greedy streams bit-identical, 0 mismatches.
+  - **Bench (RX 6900 XT, k6v6, greedy, ms/step, accept %):**
+
+    | ctx | W | stock (accept) | 2DSD (accept) | W=0 |
+    |---|---|---|---|---|
+    | short(100) | 1 | **11.1** (93.9 %) | 12.9 (80.6 %) | 13.1 |
+    | short(100) | 3 | **10.3** (78.9 %) | 12.0 (71.4 %) |  |
+    | short(100) | 7 | **12.0** (60.4 %) | 15.8 (42.9 %) |  |
+    | long(3300) | 1 | **12.6** (77.8 %) | 16.6 (46.6 %) | 13.9 |
+    | long(3300) | 3 | **12.3** (65.9 %) | 20.7 (29.0 %) |  |
+    | long(3300) | 7 | **17.3** (38.1 %) | 32.4 (15.0 %) |  |
+
+  - Bench coverage caveat: only short/long token refs exist; the 32k/131k depth runs are not possible for 2DSD
+    (its 5 linear context planes cap `dctx` at **5,570** positions on the 16 GiB pool — past that `serve`
+    silently falls back to plain decode; stock is unaffected at 131k).
+  - serve default `--draft-max` 7 -> **3** (the table: 3 dominates 1 / 7 at both depths; W=7 loses to plain
+    decode at long depth). serve-level A/B (deployed binary, 2.8k-prompt greedy job, `--no-draft` vs default):
+    **72.1 -> 94.8 t/s (+31 %)**, drafted 84 accepted 66; the job log line now carries the per-job
+    `drafted / accepted` counters.
+  - serve attach gate (existing design): speculation attaches only when a job starts with `reused == 0` — a
+    prompt that hits the prefix state cache decodes plain (the drafter context KV must cover every committed
+    position, and inject only runs on spec=1 passes).
+- **Verdict:** ADOPTED — stock DSpark chain drafter at width 3: best cell short W=3 **+27 %**
+  (13.1 -> 10.3 ms/step), long W=3 +13 %, serve +31 %. **REJECTED as default:** the 2DSD backbone
+  drafter — loses acceptance AND cost everywhere on this fixed-schedule target (full table + analysis:
+  kernel-kb `records/2026-11-25_2dsd-backbone-drafter_attempt01.md`), but it is bit-exact and stays selectable
+  via `--draft` for a future varloop-schedule target.
+- **Why:** acceptance is drafter-vs-target schedule coupling, not architecture quality: the 2DSD backbone eats
+  varloop-loop-context features flattened to 48-visit taps, ours is a fixed 3-pass schedule; and its per-slot
+  bias head (cheaper per token than the chain) never got the chance to pay because acceptance fell first.
+
+## L-007 · M6+: full KV cache format suite - seven block formats per (K,V) slot, bf16 recent-token tail, KVarN 2..6-bit pool tiles
+
+- **Date:** 2026-11-25
+- **Change:**
+  - `CHERRY_KV` grows from the k8v8-style pairs to a per-slot spec: block formats bf16 / q8_0 / q6_0 / q5_0 /
+    q4_0 / q4_1 / iq4_nl settable per (K,V) per full slot (`full=k:v[,8x];swa=k:v;tail=N`, shorthands
+    k5v5 / k4v4 / k4_1v4_1 / kiq4viq4), plus `q4_0:q6_0`-style K/V splits. serve `--kv` / `--kv-tail`
+    (default `k6v6` unchanged: G2 reproduced the L-005 numbers exactly on the same path).
+  - **bf16 recent-token tail ring:** every KVarN slot also keeps its last `tail_cap` K/V rows bf16-exact;
+    attention reads key < sealed from the pool, < base from the tail, else the batch planes (single
+    compare-chain shared by attn2 / attn3 / attn_pf via `kv.glsl`). Rotation per visit from the slot's
+    format pair (auto bits; `CHERRY_KV_ROT` override). `sealed` (per res, slot) lives in a BAR block.
+  - **KVarN 2..6 bit pool tiles** (`kvarn2..6`): 128-token x 128-channel tiles quantized by `kvarn_seal` -
+    Sinkhorn dual-axis RMS balancing (16 iterations) then per-column (K) / per-row (V) affine codes, axes in
+    the tile header; sealed after every committed pass (never during a spec=2 verify pass); sources are the
+    bf16 tail rows plus the pass's exact f32 scratch rows, so seals are exact for any pass length.
+  - **Selftest `kv_check` (~600 lines):** byte-exact CPU model of all 7 quantizers (7/7 after fixing 3 shader
+    bugs), mixed-source attention fixture (pool cell of each format + bf16 tail + q8_0 batch, sealed < base
+    so all three sources live in one workgroup) CPU-referenced for attn2 / attn3 (fast + loader) / attn_pf,
+    KVarN 2/4/6 seal round-trip via CPU tile decode, kv_commit byte copy, kv_tail ring addressing.
+  - **Bugs:** plane sizing omitted the f16 scale region (K scales aliased V data); `kv_db(q5_0)` 64 -> 80
+    (the 16 B hi-bit block clobbered the next cell); kvq iq4_nl divisor 7 -> 127; `kv_tail` ring offset
+    multiplied the res/tslot/plane terms by an extra 1024 + push layout mismatch (u64 into a uint field) ->
+    GPUVM fault on the first KVarN run (the kernel had no standalone selftest case - it has one now). The new
+    `kv_tail` case then exposed a **radv/gfx1030 miscompile**: with a single 2048-iteration strided loop whose
+    `plane = e >> 11` selects disjoint write regions, only the `plane == 0` iterations ever executed - correct
+    SPIR-V (spirv-dis-verified), no write anywhere in the V half of the ring (buffer scan), unaffected by
+    RADV_DEBUG=nowc. Two per-plane loops fixed it. Two selftest-fixture bugs also surfaced: the arena does not
+    zero its buffers, so the attn fixture's bias table and the prefill partials joined the reference comparison
+    as dirty memory - the fixtures now zero everything explicitly.
+    Full writeup: kernel-kb `records/2026-11-25_kv-cache-format-suite_attempt01.md`.
+  - **attn3 depth-0 regression and fix:** the L-007 loader restructure regressed decode attention at short
+    context (attn3 0.38 -> 0.83 ms/step, total 12.4 -> 13.1). LDS sizing (an `NSUB` spec constant +
+    per-visit `kmax` from the batch's actual key count, `shallow` added to the CB-replay key) was not the
+    cause; the 8-keys-per-step register-prefetch arrays in the short-chunk V loop spilled, and per-key
+    sequential loads restored parity (attn3 ~0.39-0.51, total 12.8 vs base 12.4, and depth 8192 is now
+    FASTER than L-006: 13.3 vs 13.6 ms/step).
+- **Gates:**
+  - G1 `selftest` exit 0 incl. `kv_check` (all above).
+  - G2 forward vs golden, short + long, per config (`t` = bf16 tail ring; pool pages: bf16 504 / q8_0 910 /
+    q6_0 1170 / q5_0 1365 / q4_0 1638 / q4_1 1365 / iq4_nl 1638 for 4 GiB):
+
+    | config | short KL / top1 | long KL / top1 |
+    |---|---|---|
+    | bf16 (no quant) | 0.0045 / 99.45 % | 0.0045 / 96.71 % |
+    | k8v8 | 0.0030 / 98.90 % | 0.0047 / 97.11 % |
+    | **k6v6 (serve default)** | **0.0052 / 97.79 %** | **0.0059 / 96.59 %** |
+    | k5v5 | 0.0073 / 98.90 % | 0.0078 / 95.15 % |
+    | k4v4 | 0.0142 / 97.24 % | 0.0166 / 94.14 % |
+    | k4_1v4_1 | 0.0196 / 96.69 % | 0.0125 / 94.69 % |
+    | iq4_nl | 0.0148 / 96.13 % | 0.0155 / 94.51 % |
+    | **k4v6 + t256** | **0.0094 / 98.34 %** | **0.0112 / 95.18 %** |
+
+    (k4v6 = `full=q4_0:q6_0;tail=256`: beats k4v4 everywhere, sits between k5v5 and k4v4 at half the q5_0
+    page cost - the VRAM-starved pick. bf16-vs-k8v8 confirms the golden itself runs bf16-cache: k8v8's
+    0.0030 is the same KL the pre-L-007 suite recorded.)
+
+    KVarN tiles (rejected; dead-end record `2026-11-25_kvarn-tile-balanced-quantizer_deadend01.md`):
+
+    | config | short KL / top1 | long KL / top1 |
+    |---|---|---|
+    | kvarn6 t256 / t128 / t1040 | 0.0381 / 96.13 % | 0.4729 / 71.00 % |
+    | kvarn5 t256 | 0.0442 / 95.03 % | 0.4717 / 70.80 % |
+    | kvarn4 t256 | 0.0397 / 96.13 % | 0.4702 / 70.88 % |
+    | kvarn3 t256 | 0.0401 / 96.13 % | 0.4757 / 70.65 % |
+    | kvarn2 t256 | 0.0420 / 96.13 % | 0.5388 / 69.18 % |
+
+    Long-context KL is a flat ~0.47 plateau from 6 bits down to 2 (ppl 12.2..13.0 vs golden 7.79) - the
+    bit width stops mattering: per-column min/max pricing over 128 tokens, not the step count, sets the
+    error. A numpy reimplementation of the shader algorithm reproduces the same floor on outlier-heavy
+    rows; rotation (CHERRY_KV_ROT=1) does not help. The tail-ring size does not either - sealed tiles hold
+    the whole mid-context by construction.
+  - G3 multi-check / decode-check bit-identical: PASS (k6v6 + kvarn6+t256: both microbatches 96 rows
+    `bit-identical true, max |dlogit| 0.000e0`; decode-check 48 steps x 3 reps `identical` for both).
+  - G4 state-check fork bit-identical: PASS for all three configs (k6v6, q4_0:q6_0+t256, kvarn6+t256):
+    park/unpark, checkpoint/rollback/re-feed, fork-at-200 (shared 0 pages), source-after-fork - all true.
+  - G4 spec-check: **k6v6 long: PASS widths 0,1,2,3,4,7** (bit-identical). **KVarN + speculation:
+    FAIL by construction** - the verify pass writes every candidate row into the bf16 tail ring, and the
+    first reject leaves ghost rows in slots of still-live positions (`gen position 23` = first reject),
+    poisoning later reads; width 0 (no reject) passes. `spec_attach` now refuses KVarN cards
+    (serve decodes plain with a one-line warning; spec-check errors explicitly). Fixing it properly
+    (shadow slots for uncommitted rows + seal-on-verify) is wasted on a format rejected on quality.
+- **Bench (RX 6900 XT, greedy 1 seq, ms/step median of 64 @ depth 0 / 8192 / 32768 / 131072 / 250000; pool
+  pages for a 4 GiB KV pool):**
+
+  | config | 0 | 8k | 32k | 131k | 250k | pages (MiB) |
+  |---|---|---|---|---|---|---|
+  | k8v8 | 13.2 | 13.7 | 15.2 | 20.5 | - | 892 (4014) |
+  | k6v6 (serve default) | 13.3 | 13.7 | 15.0 | 19.0 | 23.7 | 1159 (4056) |
+  | k5v5 | 13.3 | 13.7 | 14.9 | 18.3 | 22.5 | 1359 (4077) |
+  | k4v4 | 13.1 | 13.6 | 14.5 | 17.5 | **21.2** | 1638 (4095) |
+  | q4_0:q6_0 + t256 | 12.9 | - | - | - | 22.6 | 1359 (4077) |
+  | iq4_nl | 13.6 | 14.3 | 16.7 | 23.5 | 31.5 | 1638 (4095) |
+  | kvarn6 (auto-t256..1040) | 13.4 | 14.2 | 16.4 | 22.7 | 30.0 | 1210-1225 (3932-3981) |
+  | kvarn3 | 13.4 | 14.0 | 15.4 | 20.3 | 26.4 | 2248 (3934) |
+
+  Decode speed follows bytes-read (q4_0 < q5_0 < q6_0 < q8_0 at 250k: 21.2 / 22.5 / 23.7 / -), i.e. the
+  loaders are bandwidth-honest; **iq4_nl is the exception: +33 % at 250k** - its code-decode LUT path is
+  compute-bound, a format to revisit if it ever becomes a default candidate. KVarN tile reads
+  (128-byte contiguous rows, affine-only decode) still cost more than q6_0 at depth - the Sinkhorn-balanced
+  tile buys nothing the byte saving pays for.
+  Paired A/B, k6v6, same session, L-006 deployed binary -> L-007 build: **d0 12.8 -> 13.1 (+2.3 %),
+  8k 13.9 -> 13.8 (-0.7 %), 250k 23.0 -> 23.7 (+3 %)** - the per-key source-compare loader chain costs
+  ~2-3 % on the attention kernels; accepted as the price of the suite (serve keeps the L-005 quality).
+- **Verdict:** block format suite **ADOPTED** (all 7 formats selectable per (K,V) slot; serve default k6v6
+  unchanged - quality and the L-005 numbers reproduce exactly; k4v6+t256 measured as the VRAM-starved option;
+  iq4_nl measured slow at depth - documented). bf16 tail ring + seal machinery **ADOPTED as plumbing** (it is
+  the KVarN substrate; correctness of every block format verified through the same gates). **KVarN 2..6-bit
+  tiles REJECTED** on quality - flat ~0.47 KL plateau 2b..6b at long context, ppl 12.2..13.0 vs golden 7.79;
+  the mechanism is min/max range pricing vs RMS balancing (numpy model reproduces it; full analysis in
+  kernel-kb `records/2026-11-25_kvarn-tile-balanced-quantizer_deadend01.md`). KVarN stays selectable
+  (byte-exact, selftested) but must not combine with speculation (engine refuses; G4).
+  Cost of the suite on the shipped default: +2-3 % decode (paired A/B, bench table above); the L-006 binary
+  remains the reference until `deploy/install.sh` promotes this build.
+- **Why:** the oracle said no twice and yes once. Per-block formats pay nothing measurable for their scale
+  regions and read linearly at exactly their bit width (q4_0..q8_0 speed order at 250k: 21.2/22.5/23.7/- ms);
+  the tile quantizer's error floor is set by range-over-typical per column, which no second-moment balancing
+  can fix on outlier-dominated channels, so more bits change nothing - the same signal the numpy model found
+  before the engine run. Depth-250k decode is KV-bandwidth-bound, so the format suite is exactly the lever
+  the M7 depth target needs (q4_0 -11 % vs q6_0 at 250k) - once the harness picks the quality budget, the
+  knob exists, is gated, and costs 2-3 % to carry.
+
+# L-008 · M7: per-slot KV AutoQuant search; named recipes near-lossless / balanced / compact
+
+- **Date:** 2026-11-25 / 26 (cherry, RX 6900 XT)
+- **Change:**
+  - Search harness `tools/kv_autoquant.py` (forward -> paired per-position KL / dNLL / top-1 vs a kept
+    bf16-KV reference dump, dump deleted after scoring; JSON-lines into `tools/autoquant_results.json`),
+    `tools/sweep.sh` (name|kv|rot|tail|tokens|chunk list), `tools/kv_knapsack.py` (byte-knapsack with
+    alpha-scaled axis KL), `tools/k2_gate.sh` + `tools/k3_gate.sh`. Held-out corpus
+    `/mnt/off/bespoke/g2/heldout.tokens` (2,600 tokens of repo docs/code, outside both tuning corpora).
+  - Noise floor measured first: bf16-KV @ chunk 64 vs 32 KL is **exactly 0.000000** - the engine KV is
+    prefill-chunk-invariant, so paired KL vs a same-engine bf16-KV reference needs no floor. (The plan's
+    chunk-512 dumps are impossible with full logits: `NOUT=64` caps per-batch outputs; all runs use chunk 64.)
+  - Uniform screen on long.tokens (KL / top1): q8_0 0.00402 / 97.23 %, q6_0 0.00510 / 96.74 %,
+    q5_0 0.00749, q4_1 0.01202, q4_0 0.01603 / 94.66 %, iq4_nl 0.01501 (excluded: +49 % at depth, L-007).
+  - 18-axis sensitivity sweep (one slot side at a time, rest bf16). Structure: **the SWA rings and full
+    slot 0 dominate** (q4_0: SWA K/V 0.0082/0.0106 vs slot0 0.0049/0.0040, slot1 0.0034/0.0026,
+    slot3 0.0007/0.0002 ~free, slots 4-8 between); K slightly > V; KL is strongly sub-additive
+    (uniform / axis-sum alpha 0.23-0.37). Gotcha recorded: sweeping mixed cards with the global
+    `CHERRY_KV_ROT=1` override re-rounds the bf16 slots (Hadamard before bf16 store) and fabricates a
+    flat ~0.003 KL floor - the first 90-run pass was thrown away; auto per-slot rotation is mandatory.
+  - Knapsack + on-device coordinate refit (DP solutions were device-dominated; the real Pareto came from
+    refit rounds; SWA V must stay >= q5_0). Tail sweep: `CHERRY_KV_TAIL` {0,128,256} byte-identical with
+    block formats (tail is KVarN plumbing only) - no tail lever for block recipes.
+  - Three named recipes in `KvCfg::from_env` (+ `configs/kv-recipes/*.kv`):
+    near-lossless `full=q8_0:q6_0 x8;swa=q8_0:q8_0` (15,360 B/tok),
+    balanced `q6_0:q6_0 x3, q5_0:q4_0, q5_0:q5_0, q5_0:q4_0, q5_0:q4_0, q4_1:q4_0;swa=q8_0:q8_0` (11,456),
+    compact `q4_0 x8;swa=q5_0:q5_0` (9,216).
+- **Gates (K1 KL vs bf16-KV ref, chunk 64; long 3462 / heldout 2600 / short 181 pos):**
+
+  | recipe | bpt | long | heldout | short | (uniform peer) |
+  |---|---|---|---|---|---|
+  | near-lossless | 15,360 | 0.00426 / 96.85 % | 0.00514 | 0.00527 | k8v8 17,408: 0.00402 / 0.00543 / 0.00505 |
+  | balanced | 11,456 | 0.00498 / 96.88 % | 0.00661 | 0.00745 | k6v6 13,312: 0.00510 / 0.00724 / 0.00665 |
+  | compact | 9,216 | 0.01090 / 95.00 % | 0.01131 | 0.00970 | k4v4 9,216: 0.01603 / 0.01659 / 0.01341 |
+
+  - K2 spec-check --widths 0,3: **0 mismatches everywhere** (lossless verify holds for all recipes).
+    DSpark W=3 acceptance: long steps-256 k6v6 61.9 %, balanced 61.5 % (-0.4 pp, noise), compact 64.4 %
+    (+2.5 pp); short steps-64 shows 78.9 vs 92.2 % but on a 64-step sample with different drafted counts
+    (57 vs 51) - the 256-step long run is the trustworthy pair, acceptance unchanged.
+  - K2 near-lossless: **cannot run spec-check at 16 GiB** - q8_0-class page (4 MiB) x the 1024-page
+    drafter floor leaves 0 MiB for the drafter KV window; identical pre-existing behavior for k8v8
+    (verified this session). near-lossless remains valid with `--no-draft`.
+  - K3 bench-depth (ms/step median 16 @ 250k; pool pages at 4 GiB reserve 768):
+    near-lossless 25.2 (1003 p), balanced **22.1** (1310 p), compact **21.2** (1630 p), k6v6 23.4 (1159 p),
+    k4v4 21.2 (1638 p). balanced: -5.6 % vs k6v6 at 250k, +13 % pool pages; compact: -9.4 %, +41 %.
+  - Final-binary gates with the promoted default (`--kv balanced`): G1 selftest all fixtures 0 mismatches;
+    G2 vs golden: short KL 0.00417 / 98.34 % / dNLL +0.0172, long 0.00592 / 96.50 % / +0.0014
+    (k6v6 reference: short 0.0052 / 97.8 %) - better than k6v6 on all four; G3 multi-check + decode-check
+    bit-identical; G4 state-check park/rollback/fork/source all true; G4 spec-check short + long 0 mismatches.
+- **Bench:** see K3 rows above; depth-speed ordering tracks bytes-read exactly (L-007 mechanism).
+- **Verdict:** recipes **ADOPTED**, `balanced` **PROMOTED** to the serve default (`main.rs --kv` default,
+  `configs/shell-cherry-inkling2.toml` regenerated with `--kv balanced`): beats k6v6 on long KL
+  (0.00498 < 0.00510), held-out KL (0.00661 < 0.00724), golden short+long KL, 250k decode (-5.6 %),
+  and pool pages (+13 %), with unchanged DSpark acceptance and 0 spec mismatches. compact is the
+  VRAM-starved tier (half k6v6's bytes at ~2x its KL, top-1 95 %); near-lossless the quality tier for
+  `--no-draft` runs. k8v8/k6v6/... shorthands stay selectable. KVarN: **rejection stands** - with
+  Hadamard rotation (`CHERRY_KV_ROT=7`) and the new gauge renorm (`CHERRY_KV_GAUGE=1`, shipped off),
+  kvarn6 t256 long KL vs bf16-KV is 0.1046-0.1055 vs 0.1039 plain: no fix moves the tile-pricing plateau
+  (kernel-kb `records/2026-11-25_kvarn-tile-balanced-quantizer_deadend01.md` postscript).
+- **Why:** the sweep said precision is not uniform across the 8 full slots - slot 0 and the SWA rings
+  carry ~the whole error budget, slots 3-8 are nearly free - so the bytes saved by demoting the
+  quiet slots buy back more than the two loud slots cost, and the engine already had the per-slot
+  plumbing from L-007; promotion is the cheapest depth/VRAM win since the format suite itself.
+
+## L-009 · M7+: training-free sparse attention at depth (KL-gated) - full pipeline built, **REJECTED as default, kept as opt-in toggle**
+
+- **Idea.** At 250k, attention is ~10 ms of the 22.3 ms decode step and ~99.6 % of its read volume
+  is the mid region (below the last 1024 positions, above the 256-key sink page), re-read per step by
+  all eight full KV slots. `docs/plans/inkling2-sparse-attention.md` (JunkInfer `arXiv 2511.05424`
+  evidence) proposed training-free block selection, KL-gated against our own dense run (KL <= 0.0020,
+  top-1 >= 98.5 %) with a net wall-clock requirement. L-009 builds the whole pipeline and runs the gate.
+- **Pipeline** (new `shaders/sparse.glsl` + `attn_meta|score|topk|bg.comp`; `attn3`/`attn_merge` patched;
+  dense path byte-identical when off):
+  - `attn_meta` writes per-32-key-block metadata (K mean/var/min/max, V mean, 4 x 8-key centroids) as
+    three f16 tables, once per block when the committed frontier first covers it (`sparse_meta_after`
+    mirrors `seal_after`; `kv::truncate`/`attach` clamp `meta_end`, so DSpark rollback is safe).
+  - `attn_score` (per decode batch, grid 64 x n): A = ln(32)+s·q.mu+s²/2·q².var, A2 mean-only,
+    B8 centroid dots, C = Quest bbox `sum_d max(q_d min_d, q_d max_d)` - all in the STORED (rotated)
+    basis (q.mu is basis-free; var/bbox stay consistent with the rotated q attn3 dots against).
+    Selection score = logsumexp over the 3 query heads (the mask is shared per (slot, kv head)).
+  - `attn_topk`: deterministic 10/10/12-bit histogram top-K (ties inclusive), sink page forced,
+    IndexCache-style donor row reuse (score one slot, mask all eight).
+  - `attn3` `spm`: keys >= kme = (pos+1-1024) & ~31 read exactly, below kme only mask-selected 8-key
+    sub-blocks (32-key metadata, 8-key mask granularity), all-zero chunks skip without reading;
+    `spm=2` = exact per-block log-mass dump (probes); oracle = host masks + record-live.
+    `attn_bg` = mean-V compensation partial (virtual chunk, merge chunks+1, stride widened for n<=8 only).
+  - Env: `CHERRY_SPARSE=1` (OFF by default), `_METHOD=a|a2|b8|c|oracle`, `_FRAC` (.25), `_BG`,
+    `_DONOR`, `_CTX`, `_MASS`/`_MASKDUMP`/`_MASKS=0`/`_NOMETA` (probes). Host: `sparse-probe` subcommand
+    + `tools/sparse_eval.py` + `tools/sparse_screen.sh`.
+- **Measured** (RX 6900 XT, balanced KV, deep corpus = repo text 2.3 M tokens; probes 8-16 steps):
+  - Concentration (exact mass, pos 12001): mid holds 57 % of mass; within mid, 90 % of mass sits in
+    **44.7 %** of blocks (95 % in 57.1 %, 99 % in 77.7 %); per-head top-25 % block share mean 0.764.
+    Real but far weaker than the 80-90 %-in-10 % retrieval-heavy streams the literature measures.
+  - Oracle (exact-mass top-25 %, sink forced, exact tail): KL vs dense **0.0**, top-1 1.0 - the apply
+    machinery (masking, granularity, tail, merge) is exactly right; any KL is estimator error.
+  - Method screen at 32k (mean KL / max / top-1): a .25 0.0069/0.043/1.0, a .5 0.0075/0.058/1.0,
+    a2 .25 0.0167/0.080/1.0, a2 .5 0.0088/0.095/1.0, b8 .25 0.0078/0.039/1.0, b8 .5 0.0068/0.057/1.0,
+    c .25 0.122/0.529/0.75, c .5 **0.0024**/0.020/1.0; at 64k c .5 **8.9e-5**/4.8e-4/1.0. bg makes KL
+    worse for A/B8 (0.020/0.026 - estimator bias injected as mass) and neutral for C. Method C's
+    "pass" is partly degenerate: at 12k its bbox scores tie in the histogram boundary bin and
+    ties-inclusive selection kept 100 % of units (mask dump) - zero skip, pure overhead.
+  - Speed (bench-depth, synthetic, medians of 16): dense 15.0/18.4/22.4 ms at 32k/131k/250k;
+    sparse c .5 donor 0 (after vectorizing the score kernel from 38.6 ms scalar-first-cut):
+    **17.2/21.6/27.1** - 0.83-0.87x of dense at every depth; sparse also costs 64 pool pages (context -16k).
+- **Why it fails.** Two-sided economics, both measured: (1) weak concentration caps the achievable
+  skip at ~half the mid reads even with PERFECT selection (the oracle itself); (2) per-step scoring
+  reads 512 B of metadata per (slot, kv head, 32-block) - ~16 B/key vs the ~84 B/key K+V it skips at
+  50 % - and serialized dispatches add 2-3 ms, so the selector consumes the win before KL margin.
+  A cross-step score cache (IndexCache calibration-style amortization) is the only route that could
+  flip this; per-step scoring cannot.
+- **Bugs caught** (kernel-kb `2026-11-26_sparse-attention-metadata_attempt01` + deadends):
+  push u32/u64 shift in attn_meta (GPUVM fault); scratch-aliased m2/m3 while the meta kernel wrote all
+  three tables (135 MB silent scratch overrun corrupting decode logits); mass mode pinning spm=2 so
+  oracle host masks were silently never applied ("oracle == method A logits" was the tell); scratch
+  is not host-mapped in release -> device-slice readback must be guarded (AUX_DEBUG=1 maps it).
+- **Verdict:** **REJECTED** - fails the wall-clock gate at every depth (0.83x at best) and every
+  non-degenerate estimator misses KL at 32k (best honest arm b8 .5: 0.0068). Kept as the documented
+  opt-in ledger toggle (`CHERRY_SPARSE=1`) per the plan; dense stays the default and the sparse-off
+  pipeline is byte-identical to L-008 (G1-G4 green on the final binary). Do not re-attempt per-step
+  block scoring on this GPU class; revisit only with score reuse across steps.

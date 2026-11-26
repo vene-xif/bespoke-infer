@@ -1,0 +1,354 @@
+#version 460
+// Mat-vec for batch 1 (F32 / BF16 / IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ4_NL / NVFP4 / Q8_0 / Q4_K / Q5_K / Q6_K): a wave covers 8 rows with 8 lanes per row; lane l of a
+// row decodes 32-weight group l of every superblock, so the 8 lanes of a row read one superblock's fields together
+// (coalesced) and each group's scales are computed once. Small workgroups keep occupancy high; the codebook is read
+// through the cache (TLDS = 0) or copied to shared memory once per workgroup (TLDS = 1, WAVES waves per workgroup).
+// Small K (LOG L-003): with only G = 2 or 4 groups per row, 8 lanes per row would idle most lanes; then a wave covers
+// 32 or 16 rows with 2 or 4 lanes per row (RPW rows per wave, LPR lanes per row).
+#include "dq.glsl"
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x_id = 5) in;
+layout(constant_id = 0) const uint FMT = 8u;
+layout(constant_id = 1) const uint MOE = 0u;
+layout(constant_id = 2) const uint G = 72u;      // 32-weight groups per row
+layout(constant_id = 3) const uint TLDS = 0u;
+layout(constant_id = 4) const uint WAVES = 1u;
+layout(constant_id = 5) const uint WGS = 64u;    // = 64 * WAVES
+layout(constant_id = 6) const uint UNR = 1u;     // 0: keep the superblock loop rolled (instruction cache)
+layout(constant_id = 7) const uint SGN = 0u;
+layout(constant_id = 8) const uint XLDS = 0u;    // 1: activations in shared memory; 2: same, padded (2 floats per 32) so
+                                                 //    the 8 lanes of a row (groups 128 bytes apart) hit different banks
+layout(constant_id = 9) const uint KO = 0u;      // bench knock-out: 1 = loads only (no decode math), 2 = no codebook lookups, 3 = no x reads     // 1: sign applied to the grid value (shift + insert) instead of to x
+layout(constant_id = 10) const uint RPIO = 0u;   // rows per wave: host-side choice (must match gpu::mmv6_rpw); 0 = derive from G below
+// IQ2/IQ3: codebook (+ ksigns at KS_OFF); IQ4_NL / NVFP4: the 16 iq4nl values, the 16 fp4 values, 256 ue4m3 scales
+const uint GRID_N = FMT == 6u ? 512u : FMT == 7u ? 1024u : FMT == 8u ? 2048u : FMT == 9u ? 256u : 288u;
+const uint KS_OFF = GRID_N;
+shared uint WT[TLDS != 0u ? GRID_N + 128u : 1u];
+shared vec4 XS[XLDS == 1u ? G * 8u : 1u];
+shared vec2 XP[XLDS == 2u ? G * 17u : 1u];
+const bool KQ = false;   // (K-quants compute their offset terms from their own x reads)
+shared float XH[KQ ? 2u * G : 1u];
+shared uvec4 SM[SGN == 2u ? 512u : 1u];   // sign byte b -> 8 words with bit 31 = bit j of b (two uvec4)
+layout(buffer_reference, scalar, buffer_reference_align = 2) buffer U16b { uint16_t v[]; };
+
+layout(push_constant, scalar) uniform P {
+    uint64_t w, x, y, tick, ids, scale;
+    uint row_bytes, K, M, n, ldx, ldy, xdiv, expert_bytes, b0, acc;
+    float alpha;
+    uint nmul;
+    uint64_t tabs;
+} p;
+
+
+uint64_t g_x;
+uint g_tlo;
+vec4 xv(uint i) {
+    if (KO == 3u) return vec4(float(i));
+    if (XLDS == 2u) {
+        uint b = (i >> 3) * 17u + 2u * (i & 7u);
+        return vec4(XP[b], XP[b + 1u]);
+    }
+    return XLDS != 0u ? XS[i] : V4(g_x).v[i];
+}
+vec4 cvb(uint q) { return vec4(float(q & 255u), float((q >> 8) & 255u), float((q >> 16) & 255u), float(q >> 24)); }
+vec4 cvs(uint q) { return vec4(float(bitfieldExtract(int(q), 0, 8)), float(bitfieldExtract(int(q), 8, 8)), float(bitfieldExtract(int(q), 16, 8)), float(int(q) >> 24)); }
+float TF(uint i) {
+    if (TLDS != 0u) return uintBitsToFloat(WT[i]);
+    return i < 32u ? uintBitsToFloat(U32(p.tabs).v[T_IQ4NL + i]) : ue4m3(i - 32u);
+}
+uint TB(uint i) {
+    if (KO == 2u) return i * 0x01010101u;
+    if (TLDS != 0u) return WT[i];
+    return i < GRID_N ? U32(p.tabs).v[g_tlo + i] : U32(p.tabs).v[T_KSIGNS + (i - KS_OFF)];
+}
+uint u8a(uint64_t a) { return uint(U8(a).v[0]); }
+uint u16a(uint64_t a) { return uint(U16b(a).v[0]); }
+uint u32h(uint64_t a) { return u16a(a) | (u16a(a + 2u) << 16); }
+float h16(uint64_t a) { return unpackHalf2x16(u16a(a)).x; }
+// K-quant 6-bit (scale, min) of group `is` from the 12 scale bytes in three dwords
+uvec2 kscale(uint S0, uint S1, uint S2, uint is) {
+    uint q[3] = uint[](S0, S1, S2);
+    #define KB(i) ((q[(i) >> 2] >> (8u * ((i) & 3u))) & 255u)
+    if (is < 4u) return uvec2(KB(is) & 63u, KB(is + 4u) & 63u);
+    return uvec2((KB(is + 4u) & 15u) | ((KB(is - 4u) >> 6) << 4), (KB(is + 4u) >> 4) | ((KB(is) >> 6) << 4));
+    #undef KB
+}
+// 8 bytes at a 2-byte aligned address: three aligned dwords (one 12-byte load) and a funnel shift. Reads up to 4 bytes
+// past the field: only for fields at least 4 bytes before the superblock end
+uvec2 ld8(uint64_t a) {
+    uint mis = uint(a & 3ul);
+    U32 w = U32(a - mis);
+    uint w0 = w.v[0], w1 = w.v[1], w2 = w.v[2];
+    return mis == 0u ? uvec2(w0, w1) : uvec2((w0 >> 16) | (w1 << 16), (w1 >> 16) | (w2 << 16));
+}
+// the same for a field that may end at the buffer end (a tensor's last superblock): the third dword only when needed
+// (an unconditional read faulted past the last Q6_K scales, LOG L-024)
+uvec2 ld8e(uint64_t a) {
+    uint mis = uint(a & 3ul);
+    U32 w = U32(a - mis);
+    uint w0 = w.v[0], w1 = w.v[1];
+    if (mis == 0u) return uvec2(w0, w1);
+    uint w2 = w.v[2];
+    return uvec2((w0 >> 16) | (w1 << 16), (w1 >> 16) | (w2 << 16));
+}
+
+// dot of 8 grid bytes (lo, hi words) with signs (bit j flips x[j]) against 8 activations
+float gd(uint lo, uint hi, uint s, vec4 a, vec4 b) {
+    if (KO == 1u) return float(lo ^ hi ^ s);
+    if (SGN == 2u) {
+        uvec4 m0 = SM[2u * s], m1 = SM[2u * s + 1u];
+        vec4 ga = uintBitsToFloat(floatBitsToUint(vec4(float(lo & 255u), float((lo >> 8) & 255u), float((lo >> 16) & 255u), float(lo >> 24))) | m0);
+        vec4 gb = uintBitsToFloat(floatBitsToUint(vec4(float(hi & 255u), float((hi >> 8) & 255u), float((hi >> 16) & 255u), float(hi >> 24))) | m1);
+        return dot(ga, a) + dot(gb, b);
+    }
+    if (SGN != 0u) {
+        // weight j's sign is bit j of s: insert it as the sign bit of |grid value|
+        vec4 ga = uintBitsToFloat(uvec4(
+            (floatBitsToUint(float(lo & 255u)) | ((s << 31u) & 0x80000000u)),
+            (floatBitsToUint(float((lo >> 8) & 255u)) | ((s << 30u) & 0x80000000u)),
+            (floatBitsToUint(float((lo >> 16) & 255u)) | ((s << 29u) & 0x80000000u)),
+            (floatBitsToUint(float(lo >> 24)) | ((s << 28u) & 0x80000000u))));
+        vec4 gb = uintBitsToFloat(uvec4(
+            (floatBitsToUint(float(hi & 255u)) | ((s << 27u) & 0x80000000u)),
+            (floatBitsToUint(float((hi >> 8) & 255u)) | ((s << 26u) & 0x80000000u)),
+            (floatBitsToUint(float((hi >> 16) & 255u)) | ((s << 25u) & 0x80000000u)),
+            (floatBitsToUint(float(hi >> 24)) | ((s << 24u) & 0x80000000u))));
+        return dot(ga, a) + dot(gb, b);
+    }
+    // sign masks: bit j -> bit 31 of lane j's x
+    vec4 sa = uintBitsToFloat(floatBitsToUint(a) ^ (uvec4(s << 31, s << 30, s << 29, s << 28) & 0x80000000u));
+    vec4 sb = uintBitsToFloat(floatBitsToUint(b) ^ (uvec4(s << 27, s << 26, s << 25, s << 24) & 0x80000000u));
+    return dot(vec4(float(lo & 255u), float((lo >> 8) & 255u), float((lo >> 16) & 255u), float(lo >> 24)), sa)
+         + dot(vec4(float(hi & 255u), float((hi >> 8) & 255u), float((hi >> 16) & 255u), float(hi >> 24)), sb);
+}
+
+// dot of group g (32 weights) of the row at `row` with x
+float group_dot(uint64_t row, uint g) {
+    uint ib = g & 7u;
+    uint xo = g * 8u;
+    float r = 0.0;
+    if (FMT == 0u) {           // F32: 32 floats (8 vec4) per 32-weight group
+        uint64_t blk = row + uint64_t(g) * 128u;
+        for (uint i = 0u; i < 8u; ++i) r += dot(V4(blk).v[i], xv(xo + i));
+    } else if (FMT == 1u) {    // BF16: 32 bf16 (16 u32) per 32-weight group
+        uint64_t blk = row + uint64_t(g) * 64u;
+        for (uint i = 0u; i < 8u; ++i) {
+            uint w0 = U32(blk).v[2u * i], w1 = U32(blk).v[2u * i + 1u];
+            vec4 wv = uintBitsToFloat(uvec4(w0 << 16, w0 & 0xFFFF0000u, w1 << 16, w1 & 0xFFFF0000u));
+            r += dot(wv, xv(xo + i));
+        }
+    } else if (FMT == 8u) {    // IQ2_S: d, qs[32] grid low bytes, signs[32], qh[8], scales[8]
+        uint64_t blk = row + uint64_t(g >> 3) * 82u;
+        float d = h16(blk);
+        uint sc = u8a(blk + 74u + ib);
+        uint qs = u32h(blk + 2u + 4u * ib);
+        uint sg = u32h(blk + 34u + 4u * ib);
+        uint qh = u8a(blk + 66u + ib);
+        float s0 = 0.0, s1 = 0.0;
+        for (uint l = 0u; l < 4u; ++l) {
+            uint gi = ((qs >> (8u * l)) & 255u) | ((qh << (8u - 2u * l)) & 0x300u);
+            float v = gd(TB(2u * gi), TB(2u * gi + 1u), (sg >> (8u * l)) & 255u, xv(xo + 2u * l), xv(xo + 2u * l + 1u));
+            if (l < 2u) s0 += v; else s1 += v;
+        }
+        r = d * 0.25 * ((0.5 + float(sc & 15u)) * s0 + (0.5 + float(sc >> 4)) * s1);
+    } else if (FMT == 7u) {    // IQ2_XS: d, qs[32] u16 (9-bit grid | 7-bit sign index), scales[8]
+        uint64_t blk = row + uint64_t(g >> 3) * 74u;
+        float d = h16(blk);
+        uint sc = u8a(blk + 66u + ib);
+        uint q01 = u32h(blk + 2u + 8u * ib), q23 = u32h(blk + 6u + 8u * ib);
+        float s0 = 0.0, s1 = 0.0;
+        for (uint l = 0u; l < 4u; ++l) {
+            uint q = ((l < 2u ? q01 : q23) >> (16u * (l & 1u))) & 0xFFFFu;
+            uint gi = q & 511u;
+            float v = gd(TB(2u * gi), TB(2u * gi + 1u), TB(KS_OFF + (q >> 9)), xv(xo + 2u * l), xv(xo + 2u * l + 1u));
+            if (l < 2u) s0 += v; else s1 += v;
+        }
+        r = d * 0.25 * ((0.5 + float(sc & 15u)) * s0 + (0.5 + float(sc >> 4)) * s1);
+    } else if (FMT == 6u) {    // IQ2_XXS: d, then per group: 4 grid bytes + u32 (4 x 7-bit sign index | scale << 28)
+        uint64_t blk = row + uint64_t(g >> 3) * 66u;
+        float d = h16(blk);
+        uint64_t a = blk + 2u + 8u * ib;
+        uint gq = u32h(a), aux = u32h(a + 4u);
+        float s = 0.0;
+        for (uint l = 0u; l < 4u; ++l) {
+            uint gi = (gq >> (8u * l)) & 255u;
+            s += gd(TB(2u * gi), TB(2u * gi + 1u), TB(KS_OFF + ((aux >> (7u * l)) & 127u)), xv(xo + 2u * l), xv(xo + 2u * l + 1u));
+        }
+        r = d * (0.5 + float(aux >> 28)) * 0.25 * s;
+    } else if (FMT == 2u) {    // Q8_0: d, qs[32] int8
+        uint64_t blk = row + uint64_t(g) * 34u;
+        float sl = 0.0;
+        for (uint i = 0u; i < 8u; ++i) sl += dot(cvs(u32h(blk + 2u + 4u * i)), xv(xo + i));
+        r = h16(blk) * sl;
+    } else if (FMT == 3u || FMT == 4u) {
+        // Q4_K: d, dmin, scales[12], qs[128]; Q5_K: d, dmin, scales[12], qh[32], qs[128] (4-byte aligned superblocks).
+        // Byte-oriented: lane i of a superblock takes chunk j = i / 2 (64 weights) and positions l0 .. l0 + 15
+        // (l0 = 16 (i % 2)): qs[32 j + l] low nibble -> group 2j, high nibble -> group 2j + 1, qh[l] bits 2j / 2j + 1;
+        // each qs byte read once. y = d sc q - dmin m (6-bit scale / min pairs per 32-weight group)
+        uint j = ib >> 1, l0 = 16u * (ib & 1u);
+        uint64_t blk = row + uint64_t(g >> 3) * (FMT == 3u ? 144u : 176u);
+        U32 sw = U32(blk + 4u);
+        uint S0 = sw.v[0], S1 = sw.v[1], S2 = sw.v[2];
+        uvec2 sm0 = kscale(S0, S1, S2, 2u * j), sm1 = kscale(S0, S1, S2, 2u * j + 1u);
+        U32 qw = U32(blk + (FMT == 3u ? 16u : 48u) + 32u * j + l0);
+        U32 hw = U32(blk + 16u + l0);
+        uint xb = (g >> 3) * 64u + 16u * j + (l0 >> 2);
+        float s0 = 0.0, s1 = 0.0, x0s = 0.0, x1s = 0.0;
+        [[unroll]] for (uint t = 0u; t < 4u; ++t) {
+            uint qv = qw.v[t];
+            uint lo = qv & 0x0F0F0F0Fu, hi = (qv >> 4) & 0x0F0F0F0Fu;
+            if (FMT == 4u) {
+                uint hv = hw.v[t];
+                lo |= ((hv >> (2u * j)) & 0x01010101u) << 4;
+                hi |= ((hv >> (2u * j + 1u)) & 0x01010101u) << 4;
+            }
+            vec4 xa = xv(xb + t), xc = xv(xb + 8u + t);
+            s0 += dot(cvb(lo), xa);
+            s1 += dot(cvb(hi), xc);
+            x0s += dot(xa, vec4(1.0));
+            x1s += dot(xc, vec4(1.0));
+        }
+        r = h16(blk) * (float(sm0.x) * s0 + float(sm1.x) * s1) - h16(blk + 2u) * (float(sm0.y) * x0s + float(sm1.y) * x1s);
+    } else if (FMT == 5u) {    // Q6_K: ql[128], qh[64], scales i8[16], d. Byte-oriented: lane j of a superblock takes half
+                               // h = j / 4 and positions l0 .. l0 + 7 (l0 = 8 (j % 4)) of each quarter q: ql[64 h + 32 (q & 1) + l]
+                               // nibble q / 2, qh[32 h + l] bits 2q, scale [8 h + 2q + l0 / 16]; 24 bytes, each read once
+        uint h = ib >> 2, l0 = 8u * (ib & 3u);
+        uint64_t blk = row + uint64_t(g >> 3) * 210u;
+        uint64_t a0 = blk + 64u * h + l0, a1 = a0 + 32u, ah = blk + 128u + 32u * h + l0;
+        uvec2 L0 = ld8(a0), L1 = ld8(a1), H = ld8(ah);
+        uvec2 S = ld8e(blk + 192u + 8u * h);   // scales 8h .. 8h + 7; quarter q uses byte l0 / 16 + 2q
+        uint xb = (g >> 3) * 64u + 32u * h + (l0 >> 2);
+        float acc6 = 0.0;
+        [[unroll]] for (uint q = 0u; q < 4u; ++q) {
+            uvec2 L = (q & 1u) != 0u ? L1 : L0;
+            uint sh = 4u * (q >> 1);
+            uint qa = ((L.x >> sh) & 0x0F0F0F0Fu) | (((H.x >> (2u * q)) & 0x03030303u) << 4);
+            uint qb = ((L.y >> sh) & 0x0F0F0F0Fu) | (((H.y >> (2u * q)) & 0x03030303u) << 4);
+            vec4 x0 = xv(xb + 8u * q), x1 = xv(xb + 8u * q + 1u);
+            float sq = dot(cvb(qa), x0) + dot(cvb(qb), x1) - 32.0 * dot(x0 + x1, vec4(1.0));
+            uint k = (l0 >> 4) + 2u * q;
+            acc6 += float(int((k < 4u ? S.x : S.y) << (24u - 8u * (k & 3u))) >> 24) * sq;
+        }
+        r = h16(blk + 208u) * acc6;
+    } else if (FMT == 10u) {   // IQ4_NL: d, qs[16]: weight i low nibble of qs[i], weight 16 + i high nibble
+        uint64_t blk = row + uint64_t(g) * 18u;
+        float d = h16(blk);
+        float sl = 0.0;
+        for (uint i = 0u; i < 4u; ++i) {
+            uint q = u32h(blk + 2u + 4u * i);
+            vec4 lo = vec4(TF(q & 15u), TF((q >> 8) & 15u), TF((q >> 16) & 15u), TF((q >> 24) & 15u));
+            vec4 hi = vec4(TF((q >> 4) & 15u), TF((q >> 12) & 15u), TF((q >> 20) & 15u), TF(q >> 28));
+            sl += dot(lo, xv(xo + i)) + dot(hi, xv(xo + 4u + i));
+        }
+        r = d * sl;
+    } else if (FMT == 11u) {   // NVFP4: 64-weight blocks, 4 ue4m3 scales (per 16), qs[32]; a group is half a block
+        uint64_t blk = row + uint64_t(g >> 1) * 36u;
+        uint s0 = 2u * (g & 1u);
+        uint sc = u16a(blk + s0);
+        for (uint h = 0u; h < 2u; ++h) {
+            float sl = 0.0;
+            for (uint i = 0u; i < 2u; ++i) {
+                uint q = u32h(blk + 4u + (s0 + h) * 8u + 4u * i);
+                vec4 lo = vec4(TF(16u + (q & 15u)), TF(16u + ((q >> 8) & 15u)), TF(16u + ((q >> 16) & 15u)), TF(16u + ((q >> 24) & 15u)));
+                vec4 hi = vec4(TF(16u + ((q >> 4) & 15u)), TF(16u + ((q >> 12) & 15u)), TF(16u + ((q >> 20) & 15u)), TF(16u + (q >> 28)));
+                sl += dot(lo, xv(xo + 4u * h + i)) + dot(hi, xv(xo + 4u * h + 2u + i));
+            }
+            r += sl * TF(32u + ((sc >> (8u * h)) & 255u));
+        }
+    } else {                   // IQ3_XXS: d, qs[64] grid indices (2 per 8 weights), u32 per group (signs | scale << 28)
+        uint64_t blk = row + uint64_t(g >> 3) * 98u;
+        float d = h16(blk);
+        uint aux = u32h(blk + 66u + 4u * ib);
+        uint q01 = u32h(blk + 2u + 8u * ib), q23 = u32h(blk + 6u + 8u * ib);
+        float s = 0.0;
+        for (uint l = 0u; l < 4u; ++l) {
+            uint qq = ((l < 2u ? q01 : q23) >> (16u * (l & 1u))) & 0xFFFFu;
+            s += gd(TB(qq & 255u), TB(qq >> 8), TB(KS_OFF + ((aux >> (7u * l)) & 127u)), xv(xo + 2u * l), xv(xo + 2u * l + 1u));
+        }
+        r = d * (0.5 + float(aux >> 28)) * 0.5 * s;
+    }
+    return r;
+}
+
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint lane = t & 63u, wave = t >> 6;
+    // rows per wave / lanes per row (only meaningful for G = 2 / 4 small-K rows: the byte-oriented K-quant and IQ2/IQ3
+    // paths need all 8 lanes per row and never have G in {2, 4} for the tensors of this model). L-004: the host always
+    // passes RPIO = mmv6_rpw(k) (16 also when G % 8 != 0 && G % 4 == 0, e.g. the K = 1152 experts: G = 36 leaves
+    // lanes idle on the 5th iteration at LPR = 8, exact 9-iteration rounds at LPR = 4); the derivation is the fallback.
+    const uint RPW = RPIO != 0u ? RPIO : (G == 2u ? 32u : G == 4u ? 16u : 8u);
+    const uint LPR = 64u / RPW;
+    uint n = p.n;
+    if (p.nmul == 0x80000000u) n = tick_nout(p.tick); else if (p.nmul != 0u) n = tick_n(p.tick) * p.nmul;
+    uint pair = 0u, xr = p.b0;
+    uint64_t wbase = p.w;
+    float escale = 1.0;
+    if (MOE != 0u) {
+        pair = gl_WorkGroupID.z;
+        if (pair >= n) return;
+        uint e = GU32(p.ids).v[pair];
+        wbase += uint64_t(e) * p.expert_bytes;
+        escale = F32(p.scale).v[e];
+        xr = pair / p.xdiv;
+    } else if (p.b0 >= n) {
+        return;
+    }
+    uint row0 = ((gl_WorkGroupID.x + gl_WorkGroupID.y * 32768u) * WAVES + wave) * RPW;
+    g_tlo = FMT == 6u ? T_IQ2XXS : FMT == 7u ? T_IQ2XS : FMT == 8u ? T_IQ2S : T_IQ3XXS;
+    g_x = p.x + uint64_t(xr) * p.ldx * 4u;
+    if (XLDS == 1u) {
+        for (uint i = t; i < G * 8u; i += WGS) XS[i] = V4(g_x).v[i];
+    } else if (XLDS == 2u) {
+        for (uint i = t; i < G * 8u; i += WGS) {
+            vec4 v = V4(g_x).v[i];
+            uint b = (i >> 3) * 17u + 2u * (i & 7u);
+            XP[b] = v.xy;
+            XP[b + 1u] = v.zw;
+        }
+    }
+    if (TLDS != 0u) {
+        if (FMT <= 9u) {
+            for (uint i = t; i < GRID_N; i += WGS) WT[i] = U32(p.tabs).v[g_tlo + i];
+            if (t < 128u) WT[KS_OFF + t] = U32(p.tabs).v[T_KSIGNS + t];
+        } else {
+            for (uint i = t; i < 32u; i += WGS) WT[i] = U32(p.tabs).v[T_IQ4NL + i];
+            for (uint i = t; i < 256u; i += WGS) WT[32u + i] = floatBitsToUint(ue4m3(i));
+        }
+    }
+    if (SGN == 2u) {
+        for (uint i = t; i < 512u; i += WGS) {
+            uint b = (i >> 1) >> (4u * (i & 1u));
+            SM[i] = (uvec4(b, b >> 1, b >> 2, b >> 3) & 1u) << 31;
+        }
+    }
+    if (KQ) {
+        for (uint i = t; i < 2u * G; i += WGS) {
+            V4 xg = V4(g_x + uint64_t(i) * 64u);
+            XH[i] = dot(xg.v[0] + xg.v[1] + xg.v[2] + xg.v[3], vec4(1.0));
+        }
+    }
+    if (TLDS != 0u || XLDS != 0u || SGN == 2u || KQ) barrier();
+    uint row = row0 + (lane / LPR), ib = lane & (LPR - 1u);
+    float acc = 0.0;
+    if (row < p.M) {
+        uint64_t wr = wbase + uint64_t(row) * p.row_bytes;
+        if (UNR != 0u) {
+            for (uint g = ib; g < G; g += LPR) acc += group_dot(wr, g);
+        } else {
+            [[dont_unroll]] for (uint g = ib; g < G; g += LPR) acc += group_dot(wr, g);
+        }
+    }
+    if (LPR >= 8u) acc += subgroupShuffleXor(acc, 4u);
+    if (LPR >= 4u) acc += subgroupShuffleXor(acc, 2u);
+    if (LPR >= 2u) acc += subgroupShuffleXor(acc, 1u);
+    if (ib == 0u && row < p.M) {
+        uint yr = MOE != 0u ? pair : p.b0;
+        uint64_t ya = p.y + (uint64_t(yr) * p.ldy + row) * 4u;
+        // acc: 0 none, 1 add y, 2 softcap (alpha = the cap; the head's final logit cap, fused in the engine)
+        float o = p.acc == 2u ? p.alpha * tanh_s(acc * escale / p.alpha) : p.alpha * acc * escale;
+        if (p.acc == 1u) o += F32(ya).v[0];
+        F32(ya).v[0] = o;
+    }
+}

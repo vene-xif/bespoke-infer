@@ -1,0 +1,98 @@
+#version 460
+// Mean-V tail compensation (engine LOG L-009, JunkInfer J7 multipole idea): for every mid-region
+// unit the mask does NOT select, accumulate its estimated attention mass exp(l_hat_h - M_h) and
+// mass x mu_V into the online softmax, and store the result as one extra partial chunk so that
+// attn_merge folds it with no changes of its own (its chunk count is one larger, and the virtual
+// chunk index is ceil((pos+1)/ck), the slot right after the row's real chunks).
+// l_hat comes from the score buffer (the block's 3 per-head Gaussian estimates); mu_V from M1.
+// Workgroup (slot*8 + g, row); thread (d8 = t & 15 owns dims 8 d8..8 d8+7, ha = t >> 4 splits the units).
+#include "common.glsl"
+#include "sparse.glsl"
+#extension GL_EXT_control_flow_attributes : require
+layout(buffer_reference, scalar, buffer_reference_align = 16) buffer U4 { uvec4 v[]; };
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t score, mask, m1, part, tick;
+    uint method, unit32;
+} p;
+shared float ACC[2][16][3][8];
+shared float LS[2][3];
+shared float MM[3];
+
+float f16at(uint64_t a) { return unpackHalf2x16(uint(U16(a).v[0])).x; }
+bool sel(uint64_t mask, uint sg, uint r, uint u) {   // mask bit of the 8-key sub-block starting unit u's first key
+    uint sub = u * ((p.unit32 != 0u ? 32u : 8u) >> 3);
+    uint w = U32(mask + (uint64_t(r) * 64u + sg) * (1024ul * 4ul)).v[sub >> 5];
+    return ((w >> (sub & 31u)) & 1u) != 0u;
+}
+
+void main() {
+    uint sg = gl_WorkGroupID.x, r = gl_WorkGroupID.y;
+    if (r >= tick_n(p.tick)) return;
+    uint g = sg & 7u;
+    uint t = gl_LocalInvocationID.x;
+    uint d8 = t & 15u, ha = t >> 4;
+    uint pos = row_pos(p.tick, r);
+    uint U = p.unit32 != 0u ? 32u : 8u;
+    // exactly the region attn3 masks (keys below the 32-aligned boundary kme); units between kme and the
+    // raw boundary are read exactly by attn3, so they must not be compensated here
+    uint nunits = (pos + 1u > SP_WRECENT ? (pos + 1u - SP_WRECENT) & ~31u : 0u) / U;
+    uint nforced = 256u / U;
+    uint64_t sc = p.score + (uint64_t(r) * 64u + sg) * (32768ul * 4ul);
+    // pass 1: per-head max over unselected units
+    float lm[3] = float[](-1e30, -1e30, -1e30);
+    for (uint u = nforced + ha; u < nunits; u += 2u) {
+        if (sel(p.mask, sg, r, u)) continue;
+        uint o = u * 4u;
+        [[unroll]] for (uint h = 0u; h < 3u; ++h) lm[h] = max(lm[h], F32(sc).v[o + h]);
+    }
+    [[unroll]] for (uint h = 0u; h < 3u; ++h) MM[h] = -1e30;
+    barrier();
+    [[unroll]] for (uint h = 0u; h < 3u; ++h) {
+        float x = wg_max(lm[h]);
+        if (t == h) MM[h] = x;
+    }
+    barrier();
+    // pass 2: lsum and lsum x mu_V per head
+    float ls[3] = float[](0.0, 0.0, 0.0);
+    float a[3][8];
+    [[unroll]] for (uint h = 0u; h < 3u; ++h)
+        [[unroll]] for (uint e = 0u; e < 8u; ++e) a[h][e] = 0.0;
+    for (uint u = nforced + ha; u < nunits; u += 2u) {
+        if (sel(p.mask, sg, r, u)) continue;
+        uint o = u * 4u;
+        [[unroll]] for (uint h = 0u; h < 3u; ++h) {
+            float e = exp(F32(sc).v[o + h] - MM[h]);
+            ls[h] += e;
+            if (e >= 1e-20) {   // dims only for units with real mass
+                uint b = p.unit32 != 0u ? u : (u >> 2);
+                uint64_t mv = p.m1 + (uint64_t(sg) * 8192ul + b) * 768ul + 512ul + 16ul * d8;
+                uvec4 w0 = U4(mv).v[0];   // the 8 dims of mu_V for this dim group (4 f16 pairs)
+                vec2 p0 = unpackHalf2x16(w0.x), p1 = unpackHalf2x16(w0.y), p2 = unpackHalf2x16(w0.z), p3 = unpackHalf2x16(w0.w);
+                a[h][0] += e * p0.x; a[h][1] += e * p0.y; a[h][2] += e * p1.x; a[h][3] += e * p1.y;
+                a[h][4] += e * p2.x; a[h][5] += e * p2.y; a[h][6] += e * p3.x; a[h][7] += e * p3.y;
+            }
+        }
+    }
+    // merge the halves into shared memory
+    [[unroll]] for (uint h = 0u; h < 3u; ++h) LS[ha][h] = ls[h];
+    [[unroll]] for (uint h = 0u; h < 3u; ++h)
+        [[unroll]] for (uint e = 0u; e < 8u; ++e) ACC[ha][d8][h][e] = a[h][e];
+    barrier();
+    // one row's partial slot: ((r * 8 + g) * nch + c_bg) * 392 floats: [0..3)=max, [3..6)=lsum, [8+h*128+d]=acc
+    uint ck = U32(p.tick).v[4u], nch = U32(p.tick).v[5u];
+    uint nk = pos + 1u;
+    uint c_bg = (nk + ck - 1u) / ck;
+    uint64_t dst = p.part + ((uint64_t(r) * 8u + g) * uint64_t(nch) + c_bg) * 392ul * 4ul;
+    if (t < 3u) {
+        uint h = t;
+        F32(dst).v[h] = MM[h];
+        F32(dst).v[3u + h] = LS[0][h] + LS[1][h];
+    }
+    // writer: thread (h, d8, e) = 3 x 16 x 8 = 384 > 256: loop twice
+    for (uint i = t; i < 384u; i += 256u) {
+        uint h = i / 128u, r2 = i % 128u, d2 = r2 >> 3, e = r2 & 7u;
+        float v = ACC[0][d2][h][e] + ACC[1][d2][h][e];
+        F32(dst).v[8u + h * 128u + d2 * 8u + e] = v;
+    }
+}

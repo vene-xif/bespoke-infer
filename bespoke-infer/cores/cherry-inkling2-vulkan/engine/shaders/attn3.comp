@@ -1,0 +1,394 @@
+#version 460
+// Decode attention for long contexts, one workgroup per (key chunk c, kv head g, row r) as attn2 (same indirect grid,
+// same partial output), 256 threads, chunks of up to KMAX keys. Phase 1: thread t owns keys k0 + t + 256 u: its K row
+// is read with 16-byte loads (consecutive keys are contiguous), dequantized and dotted with the 3 query heads of g
+// (broadcast from shared memory); score = dot * scale + relative bias. Phase 2: per-head max and exp in shared
+// memory. Phase 3 (engine LOG L-003 / L-007): thread (grp, l) (grp = t >> 4, l = t & 15) owns output dimensions
+// 8l .. 8l + 7 and streams every 16-th V row: one V row in LDS-staged addressing per key (VAD / VSC: data address
+// and the scale offset / format mode packed), so 16 keys are in flight per workgroup.
+// Cache sources per key (L-007): key < sealed_end from the pool page (per-slot format KQ / VQ), sealed_end <= key
+// < base from the bf16 tail ring, key >= base from the batch planes (formats KVB / VVB). The fast phase-1 paths
+// (q8_0, q6_0, page-aligned) apply when the sequence has no tail (tail_cap == 0: sealed_end == base); tail and
+// KVarN runs use the per-key loader path.
+#include "kv.glsl"
+#include "sparse.glsl"
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t q, tab, bkv, base, part, tick, tail, page_bytes, slot_off, sealed;
+    uint nmax, kind, slot, nsw, ring;
+    uint window, extent, which, tail_cap, tslot, tres;
+    float scale;
+    // L-009 sparse attention: mask (bit per 8-key sub-block, row x slot x kv head) and the exact
+    // per-32-key-block log-mass dump buffer; spm bit 0 = apply the mask, bit 1 = dump mass.
+    uint64_t mask, mass;
+    uint spm;
+} p;
+shared vec4 QS[3][32];
+layout(constant_id = 4) const uint KMAX = 512u;   // keys per chunk at most (a multiple of 256)
+layout(constant_id = 5) const uint NSUB = 4u;     // subgroups per workgroup (the card's wave size / 64): sizes acc2
+shared float S[3][KMAX];
+shared float red[3][4];
+// V partials after the cross-wave reduction: [subgroup][l][h * 8 + dim]; sized for up to 8 subgroups (wave32)
+shared float acc2[NSUB][16][24];
+shared uint64_t VAD[KMAX];          // V row data address (or KVarN tile address) per key
+shared uint VSC[KMAX];              // mode << 30 | scale byte offset from VAD (mode: 0 block, 1 tail, 2 KVarN)
+// short chunks (nk <= 64, L-004): one dim per thread, two parity halves; partials of the odd half
+shared vec4 accv[128];
+// L-009 sparse: mask words covering the chunk, indexed by absolute word (key >> 8) - (k0 >> 8)
+shared uint MSK[8];
+
+// read this key under the sparse mask (L-009): always true when no mask, above kme, or selected
+bool key_read(uint key, uint kme, uint w0) {
+    if ((p.spm & 1u) == 0u || key >= kme) return true;
+    uint sub = key >> 3u;
+    return ((MSK[(sub >> 5u) - w0] >> (sub & 31u)) & 1u) != 0u;
+}
+
+// exact per-32-key-block log-mass dump for one head (L-009): reduces s over the 32 lanes covering one block
+void dump_mass(uint h, float s, uint u, uint k0, uint r, uint g) {
+    float mx = s;
+    [[unroll]]
+    for (uint sh = 16u; sh >= 1u; sh >>= 1u) mx = max(mx, subgroupShuffleXor(mx, sh));
+    float e = mx <= -1e29 ? 0.0 : exp(s - mx);
+    [[unroll]]
+    for (uint sh = 16u; sh >= 1u; sh >>= 1u) e += subgroupShuffleXor(e, sh);
+    if ((gl_LocalInvocationID.x & 31u) == 0u) {
+        uint blk = (k0 + 256u * u + (gl_LocalInvocationID.x & ~31u)) >> 5u;
+        float m = mx <= -1e29 ? -1e30 : mx + log(e);
+        F32(p.mass + (uint64_t((uint(r) * 64u + p.slot * 8u + g) * 8192u + blk) * 3ul + h) * 4ul).v[0] = m;
+    }
+}
+
+// the bf16 tail row address of (res, kv, kvh, key) of this visit's tail slot
+uint64_t tail_row(uint res, uint kv, uint kvh, uint key) {
+    return p.tail + uint64_t(res) * p.tres + uint64_t(p.tslot) * (2u * p.tail_cap * 2048u) + uint64_t(kv) * (p.tail_cap * 2048u) + uint64_t(key % p.tail_cap) * 2048ul + uint64_t(kvh) * 256ul;
+}
+// stage the V addressing of keys k0 + j (j < nk) into VAD / VSC
+void stage_v(Cache cc, uint64_t pt, uint rs, uint sealed, uint base, uint r0, uint k0, uint nk, uint g) {
+    uint kv64 = 1u;
+    for (uint j = gl_LocalInvocationID.x; j < nk; j += 256u) {
+        uint key = k0 + j;
+        if (key < sealed) {
+            uint64_t vpl; uint cap, idx;
+            cache_loc(cc, pt, rs, kv64, key, vpl, cap, idx);
+            if (kvn_fmt(VQ)) {
+                VAD[j] = kvn_tile(cc, pt, kv64, key, g);
+                VSC[j] = 2u << 30;
+            } else {
+                uint64_t d = bat_data_f(vpl, cap, VQ, g, idx);
+                VAD[j] = d;
+                VSC[j] = uint(bat_scale_f(vpl, cap, VQ, g, idx) - d);
+            }
+        } else if (key < base) {
+            VAD[j] = tail_row(row_seq(p.tick, gl_WorkGroupID.z), kv64, g, key);
+            VSC[j] = 1u << 30;
+        } else {
+            uint64_t d = bat_data_f(batch_plane(p.bkv, p.nmax, kv64), p.nmax, kv_fmt_bb(kv64), g, r0 + (key - base));
+            VAD[j] = d;
+            VSC[j] = 3u << 30 | uint(bat_scale_f(batch_plane(p.bkv, p.nmax, kv64), p.nmax, kv_fmt_bb(kv64), g, r0 + (key - base)) - d);
+        }
+    }
+}
+
+void main() {
+    uint c = gl_WorkGroupID.x, g = gl_WorkGroupID.y, r = gl_WorkGroupID.z;
+    if (r >= tick_n(p.tick)) return;
+    uint ck = U32(p.tick).v[4u + 2u * p.which], nch = U32(p.tick).v[5u + 2u * p.which];
+    uint pos = row_pos(p.tick, r), base = row_base(p.tick, r), r0 = row_r0(p.tick, r);
+    uint64_t pt = row_pt(p.tick, r);
+    uint rs = row_ring(p.tick, r);
+    uint sealed = p.kind == 0u && kvn_fmt(KQ) ? U32(p.sealed).v[row_seq(p.tick, r) * 8u + p.slot] : base;
+    Cache cc = Cache(p.base, p.page_bytes, p.slot_off, p.kind, p.slot, p.nsw, p.ring);
+    uint lo = (p.window != 0u && pos + 1u > p.window) ? pos + 1u - p.window : 0u;
+    uint k0 = lo + c * ck;
+    if (ck == 0u || c >= nch || k0 > pos) return;
+    uint k1 = min(pos + 1u, k0 + ck);
+    uint nk = k1 - k0;
+    uint t = gl_LocalInvocationID.x;
+    // L-009: keys below kme are read only where the mask selects their 8-key sub-block; keys >= kme (the
+    // exact recent region and the <= 31 keys of an incomplete boundary block) are always read.
+    uint kme = (p.spm & 1u) != 0u ? (pos + 1u > SP_WRECENT ? (pos + 1u - SP_WRECENT) & ~31u : 0u) : 0u;
+    uint w0 = k0 >> 8u;
+    uint kend = min(k1, kme);
+    uint nwm = kend > k0 ? ((kend - 1u) >> 8u) - w0 + 1u : 0u;
+    if (t < 96u) QS[t >> 5][t & 31u] = V4(p.q + (uint64_t(r) * 3072u + (g * 3u + (t >> 5)) * 128u) * 4u).v[t & 31u];
+    if (t < nwm) MSK[t] = U32(p.mask + ((uint64_t(r) * 64u + uint64_t(p.slot * 8u + g)) * 1024ul + uint64_t(w0 + t)) * 4ul).v[0];
+    bool spmask = (p.spm & 1u) != 0u;
+    bool skip = false;
+    if (spmask) {
+        barrier();
+        if (k1 <= kme) {   // whole chunk inside the masked region: skip it when no sub-block is selected
+            uint orall = 0u;
+            for (uint i = 0u; i < nwm; ++i) orall |= MSK[i];
+            skip = orall == 0u;
+        }
+    }
+    if (skip) {   // a zero partial: the merge weights it by exp(-1e30 - M) = 0
+        if (t < 6u) F32(p.part + (((uint64_t(r) * 8u + g) * nch + c) * 392u) * 4u).v[t] = t < 3u ? -1e30 : 0.0;
+        uint64_t d0 = p.part + (((uint64_t(r) * 8u + g) * nch + c) * 392u + 8u) * 4u;
+        for (uint i = t; i < 384u; i += 256u) F32(d0).v[i] = 0.0;
+        return;
+    }
+    barrier();
+    // phase 1: scores, keys k0 + t + 256 u (u < 4)
+    float mloc[3] = float[](-1e30, -1e30, -1e30);
+    bool dumpm = (p.spm & 2u) != 0u;
+    for (uint u = 0u; u < KMAX / 256u; ++u) {
+    uint key = k0 + t + 256u * u;
+    bool valid = key < k1 && key_read(key, kme, w0);
+    float s[3] = float[](-1e30, -1e30, -1e30);
+    if (valid) {
+        float d0 = 0.0, d1 = 0.0, d2 = 0.0;
+        if (p.tail_cap == 0u) {
+            // no tail: one cache format per plane, the q8_0 / q6_0 fast paths unchanged (engine LOG L-003)
+            uint64_t kpl;
+            uint cap, idx;
+            if (key < sealed) {
+                cache_loc(cc, pt, rs, 0u, key, kpl, cap, idx);
+            } else {
+                kpl = batch_plane(p.bkv, p.nmax, 0u);
+                cap = p.nmax; idx = r0 + (key - base);
+            }
+            uint64_t kd = bat_data(kpl, cap, 0u, g, idx);
+            uvec2 ksc = U2(bat_scale(kpl, cap, 0u, g, idx)).v[0];
+            vec4 ks = vec4(unpackHalf2x16(ksc.x), unpackHalf2x16(ksc.y));
+            if (KQ == 1u) {
+                for (uint i = 0u; i < 8u; ++i) {   // 16 dims per 16-byte load
+                    uvec4 w = U4(kd).v[i];
+                    for (uint e = 0u; e < 4u; ++e) {
+                        uint word = w[e];
+                        vec4 kv4 = vec4(float(bitfieldExtract(int(word), 0, 8)), float(bitfieldExtract(int(word), 8, 8)),
+                                        float(bitfieldExtract(int(word), 16, 8)), float(bitfieldExtract(int(word), 24, 8))) * ks[i >> 1];
+                        uint qi = i * 4u + e;
+                        d0 += dot(kv4, QS[0][qi]); d1 += dot(kv4, QS[1][qi]); d2 += dot(kv4, QS[2][qi]);
+                    }
+                }
+            } else if (KQ == 2u) {
+                // 6-bit: 16 dwords of low nibbles (dword l: dims 8l..8l+7), then 16 u16 of high bits
+                uvec4 hw[2];
+                hw[0] = U4(kd + 64u).v[0]; hw[1] = U4(kd + 64u).v[1];
+                for (uint i = 0u; i < 4u; ++i) {
+                    uvec4 lw = U4(kd).v[i];
+                    for (uint e = 0u; e < 4u; ++e) {
+                        uint l = i * 4u + e;   // dims 8l .. 8l+7
+                        uint lo4 = lw[e];
+                        uint hwd = hw[l >> 3][(l >> 1) & 3u];
+                        uint hi = (hwd >> (16u * (l & 1u))) & 0xFFFFu;
+                        float sc = ks[l >> 2];
+                        vec4 a = vec4(float(int(((lo4) & 15u) | ((hi & 3u) << 4)) - 32), float(int(((lo4 >> 4) & 15u) | (((hi >> 2) & 3u) << 4)) - 32),
+                                      float(int(((lo4 >> 8) & 15u) | (((hi >> 4) & 3u) << 4)) - 32), float(int(((lo4 >> 12) & 15u) | (((hi >> 6) & 3u) << 4)) - 32)) * sc;
+                        vec4 b = vec4(float(int(((lo4 >> 16) & 15u) | (((hi >> 8) & 3u) << 4)) - 32), float(int(((lo4 >> 20) & 15u) | (((hi >> 10) & 3u) << 4)) - 32),
+                                      float(int(((lo4 >> 24) & 15u) | (((hi >> 12) & 3u) << 4)) - 32), float(int(((lo4 >> 28) & 15u) | (((hi >> 14) & 3u) << 4)) - 32)) * sc;
+                        d0 += dot(a, QS[0][2u * l]) + dot(b, QS[0][2u * l + 1u]);
+                        d1 += dot(a, QS[1][2u * l]) + dot(b, QS[1][2u * l + 1u]);
+                        d2 += dot(a, QS[2][2u * l]) + dot(b, QS[2][2u * l + 1u]);
+                    }
+                }
+            } else {
+                // the other block formats (bf16 / q5_0 / q4_0 / q4_1 / iq4_nl): a loader per 8 dims
+                uint64_t ksc = bat_scale(kpl, cap, 0u, g, idx);
+                for (uint l = 0u; l < 16u; ++l) {
+                    float v[8];
+                    kv_row8(KQ, kd, ksc, l, v);
+                    vec4 a = vec4(v[0], v[1], v[2], v[3]), b = vec4(v[4], v[5], v[6], v[7]);
+                    d0 += dot(a, QS[0][2u * l]) + dot(b, QS[0][2u * l + 1u]);
+                    d1 += dot(a, QS[1][2u * l]) + dot(b, QS[1][2u * l + 1u]);
+                    d2 += dot(a, QS[2][2u * l]) + dot(b, QS[2][2u * l + 1u]);
+                }
+            }
+        } else {
+            // tail / KVarN: resolve the source of each key (pool | bf16 tail | batch)
+            float v[8];
+            if (key < sealed) {
+                if (kvn_fmt(KQ)) {
+                    uint64_t tl = kvn_tile(cc, pt, 0u, key, g);
+                    for (uint l = 0u; l < 16u; ++l) {
+                        kvn_row8(KQ, tl, key & 127u, l, true, v);
+                        vec4 a = vec4(v[0], v[1], v[2], v[3]), b = vec4(v[4], v[5], v[6], v[7]);
+                        d0 += dot(a, QS[0][2u * l]) + dot(b, QS[0][2u * l + 1u]);
+                        d1 += dot(a, QS[1][2u * l]) + dot(b, QS[1][2u * l + 1u]);
+                        d2 += dot(a, QS[2][2u * l]) + dot(b, QS[2][2u * l + 1u]);
+                    }
+                } else {
+                    uint64_t kpl; uint cap, idx;
+                    cache_loc(cc, pt, rs, 0u, key, kpl, cap, idx);
+                    uint64_t kd = bat_data(kpl, cap, 0u, g, idx);
+                    uint64_t ksc = bat_scale(kpl, cap, 0u, g, idx);
+                    for (uint l = 0u; l < 16u; ++l) {
+                        kv_row8(KQ, kd, ksc, l, v);
+                        vec4 a = vec4(v[0], v[1], v[2], v[3]), b = vec4(v[4], v[5], v[6], v[7]);
+                        d0 += dot(a, QS[0][2u * l]) + dot(b, QS[0][2u * l + 1u]);
+                        d1 += dot(a, QS[1][2u * l]) + dot(b, QS[1][2u * l + 1u]);
+                        d2 += dot(a, QS[2][2u * l]) + dot(b, QS[2][2u * l + 1u]);
+                    }
+                }
+            } else if (key < base) {
+                uint64_t tr = tail_row(row_seq(p.tick, r), 0u, g, key);
+                for (uint l = 0u; l < 16u; ++l) {
+                    tail_row8(tr, l, v);
+                    vec4 a = vec4(v[0], v[1], v[2], v[3]), b = vec4(v[4], v[5], v[6], v[7]);
+                    d0 += dot(a, QS[0][2u * l]) + dot(b, QS[0][2u * l + 1u]);
+                    d1 += dot(a, QS[1][2u * l]) + dot(b, QS[1][2u * l + 1u]);
+                    d2 += dot(a, QS[2][2u * l]) + dot(b, QS[2][2u * l + 1u]);
+                }
+            } else {
+                uint64_t kpl = batch_plane(p.bkv, p.nmax, 0u);
+                uint idx = r0 + (key - base);
+                uint64_t kd = bat_data(kpl, p.nmax, 0u, g, idx);
+                uint64_t ksc = bat_scale(kpl, p.nmax, 0u, g, idx);
+                for (uint l = 0u; l < 16u; ++l) {
+                    kv_row8(KVB, kd, ksc, l, v);
+                    vec4 a = vec4(v[0], v[1], v[2], v[3]), b = vec4(v[4], v[5], v[6], v[7]);
+                    d0 += dot(a, QS[0][2u * l]) + dot(b, QS[0][2u * l + 1u]);
+                    d1 += dot(a, QS[1][2u * l]) + dot(b, QS[1][2u * l + 1u]);
+                    d2 += dot(a, QS[2][2u * l]) + dot(b, QS[2][2u * l + 1u]);
+                }
+            }
+        }
+        uint dist = min(pos - key, p.extent);
+        uint64_t tabr = (uint64_t(r) * 24u + g * 3u) * (p.extent + 1u) + dist;
+        s[0] = d0 * p.scale + ldf(p.tab, tabr);
+        s[1] = d1 * p.scale + ldf(p.tab, tabr + (p.extent + 1u));
+        s[2] = d2 * p.scale + ldf(p.tab, tabr + 2u * (p.extent + 1u));
+    }
+    uint slot = t + 256u * u;
+    S[0][slot] = s[0]; S[1][slot] = s[1]; S[2][slot] = s[2];
+    for (uint h = 0u; h < 3u; ++h) mloc[h] = max(mloc[h], s[h]);
+    if (dumpm) {
+        [[unroll]] for (uint h = 0u; h < 3u; ++h) dump_mass(h, s[h], u, k0, r, g);
+    }
+    }
+    // phase 2: per-head max, exp, sum
+    float m[3], lsum[3];
+    for (uint h = 0u; h < 3u; ++h) {
+        float mx = subgroupMax(mloc[h]);
+        if (subgroupElect()) red[h][gl_SubgroupID] = mx;
+    }
+    barrier();
+    for (uint h = 0u; h < 3u; ++h) m[h] = max(max(red[h][0], red[h][1]), max(red[h][2], red[h][3]));
+    barrier();
+    float esum[3] = float[](0.0, 0.0, 0.0);
+    for (uint u = 0u; u < KMAX / 256u; ++u) {
+        uint slot = t + 256u * u;
+        bool valid = k0 + slot < k1;
+        for (uint h = 0u; h < 3u; ++h) {
+            float e = valid ? exp(S[h][slot] - m[h]) : 0.0;
+            S[h][slot] = e;
+            esum[h] += e;
+        }
+    }
+    for (uint h = 0u; h < 3u; ++h) {
+        float sm = subgroupAdd(esum[h]);
+        if (subgroupElect()) red[h][gl_SubgroupID] = sm;
+    }
+    barrier();
+    for (uint h = 0u; h < 3u; ++h) lsum[h] = (red[h][0] + red[h][1]) + (red[h][2] + red[h][3]);
+    F32 dst = F32(p.part + (((uint64_t(r) * 8u + g) * nch + c) * 392u) * 4u);
+    // stage the V addressing of the whole chunk once (L-007: pool | tail | batch, formats per source)
+    stage_v(cc, pt, rs, sealed, base, r0, k0, nk, g);
+    barrier();
+    if (nk <= 64u) {
+        // phase 3, short chunk (chunk start, short SWA tail): thread (dim d, parity half) streams the V rows
+        // (attn3_v0's shape: the 16-group scheme's final reduction costs more than it saves below ~64 keys, L-004).
+        uint d = t & 127u, half_ = t >> 7;
+        float a0 = 0.0, a1 = 0.0, a2 = 0.0;
+        for (uint jb = half_; jb < nk; jb += 16u) {
+          for (uint u = 0u; u < 8u; ++u) {
+            // one key per step (L-007: prefetching 8 keys per step regressed the short chunks badly at low depth)
+            uint j = jb + 2u * u;
+            if (j >= nk) break;
+            if (!key_read(k0 + j, kme, w0)) continue;
+            uint64_t vd = VAD[j];
+            uint mode = VSC[j] >> 30;
+            float v;
+            if (mode == 0u && VQ == 1u) {
+                uint lo4 = U32(vd + (d & ~3u)).v[0];
+                uint scw = uint(U16(vd + (VSC[j] & ((1u << 30) - 1u)) + 2u * (d >> 5)).v[0]);
+                v = float(bitfieldExtract(int(lo4), int(8u * (d & 3u)), 8)) * unpackHalf2x16(scw).x;
+            } else if (mode == 0u && VQ == 2u) {
+                uint lo4 = U32(vd + 4u * (d >> 3)).v[0];
+                uint hiw = uint(U16(vd + 64u + 2u * (d >> 3)).v[0]);
+                uint scw = uint(U16(vd + (VSC[j] & ((1u << 30) - 1u)) + 2u * (d >> 5)).v[0]);
+                uint e = d & 7u;
+                v = float(int(((lo4 >> (4u * e)) & 15u) | (((hiw >> (2u * e)) & 3u) << 4)) - 32) * unpackHalf2x16(scw).x;
+            } else {
+                // the loader path for the thread's dim: block format, batch, tail (bf16) or KVarN
+                uint l8 = d >> 3;
+                float vv[8];
+                if (mode == 0u) {
+                    kv_row8(VQ, vd, vd + (VSC[j] & ((1u << 30) - 1u)), l8, vv);
+                } else if (mode == 3u) {
+                    kv_row8(kv_fmt_bb(1u), vd, vd + (VSC[j] & ((1u << 30) - 1u)), l8, vv);
+                } else if (mode == 1u) {
+                    tail_row8(vd, l8, vv);
+                } else {
+                    kvn_row8(VQ, vd, (k0 + j) & 127u, l8, false, vv);
+                }
+                v = vv[d & 7u];
+            }
+            a0 += S[0][j] * v; a1 += S[1][j] * v; a2 += S[2][j] * v;
+          }
+        }
+        if (half_ == 1u) accv[d] = vec4(a0, a1, a2, 0.0);
+        barrier();
+        if (half_ == 0u) {
+            vec4 o = accv[d];
+            dst.v[8u + d] = a0 + o.x;
+            dst.v[8u + 128u + d] = a1 + o.y;
+            dst.v[8u + 256u + d] = a2 + o.z;
+        }
+    } else {
+        // phase 3: V accumulation, thread (grp, l): dims 8l .. 8l + 7 of all heads, keys grp, grp + 16, ...
+        uint grp = t >> 4, l = t & 15u;
+        float a[3][8];
+        [[unroll]] for (uint h = 0u; h < 3u; ++h)
+            [[unroll]] for (uint e = 0u; e < 8u; ++e) a[h][e] = 0.0;
+        for (uint j = grp; j < nk; j += 16u) {
+            if (!key_read(k0 + j, kme, w0)) continue;
+            float vf[8];
+            uint64_t vd = VAD[j];
+            uint mode = VSC[j] >> 30;
+            if (mode == 0u) {
+                kv_row8(VQ, vd, vd + (VSC[j] & ((1u << 30) - 1u)), l, vf);
+            } else if (mode == 1u) {
+                tail_row8(vd, l, vf);
+            } else if (mode == 2u) {
+                kvn_row8(VQ, vd, (k0 + j) & 127u, l, false, vf);
+            } else {
+                kv_row8(kv_fmt_bb(1u), vd, vd + (VSC[j] & ((1u << 30) - 1u)), l, vf);
+            }
+            float s0 = S[0][j], s1 = S[1][j], s2 = S[2][j];
+            [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+                a[0][e] += s0 * vf[e];
+                a[1][e] += s1 * vf[e];
+                a[2][e] += s2 * vf[e];
+            }
+        }
+        // reduce the 16 groups that share l: lanes 16 apart inside a wave, then across waves through LDS
+        [[unroll]] for (uint h = 0u; h < 3u; ++h)
+            [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+                float x = a[h][e];
+                x += subgroupShuffleXor(x, 16u);
+                if (gl_SubgroupSize >= 64u) x += subgroupShuffleXor(x, 32u);
+                a[h][e] = x;
+            }
+        if ((t & 16u) == 0u && (gl_SubgroupSize < 64u || (t & 32u) == 0u)) {
+            [[unroll]] for (uint h = 0u; h < 3u; ++h)
+                [[unroll]] for (uint e = 0u; e < 8u; ++e) acc2[gl_SubgroupID][l][h * 8u + e] = a[h][e];
+        }
+        barrier();
+        if (t < 48u) {
+            uint h = t >> 4, l2 = t & 15u;
+            [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+                float o = 0.0;
+                for (uint w = 0u; w < gl_NumSubgroups; ++w) o += acc2[w][l2][h * 8u + e];
+                dst.v[8u + h * 128u + l2 * 8u + e] = o;
+            }
+        }
+    }
+    if (t == 0u) {
+        dst.v[0] = m[0]; dst.v[1] = m[1]; dst.v[2] = m[2];
+        dst.v[3] = lsum[0]; dst.v[4] = lsum[1]; dst.v[5] = lsum[2];
+    }
+}

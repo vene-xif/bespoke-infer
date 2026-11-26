@@ -1,0 +1,189 @@
+#version 460
+// Decode attention (the reference kernel: used for emulation runs and with AUX_NO_ATTN3). Same workgroup shape and
+// partial output as attn3 - one workgroup per (key chunk c, kv head g, row r), keys k0 + t + 64 u - but 64 threads
+// and only the generic per-source loaders (no q8_0 / q6_0 fast paths): correctness first, attn3 is the tuned one.
+// Cache sources per key (L-007): key < sealed_end from the pool page (KQ / VQ), sealed_end <= key < base from the
+// bf16 tail ring, key >= base from the batch planes (KVB / VVB).
+#extension GL_EXT_control_flow_attributes : require
+#include "kv.glsl"
+layout(local_size_x = 64) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t q, tab, bkv, base, part, tick, tail, page_bytes, slot_off, sealed;
+    uint nmax, kind, slot, nsw, ring;
+    uint window, extent, which, tail_cap, tslot, tres;
+    float scale;
+} p;
+shared vec4 QS[3][32];
+layout(constant_id = 4) const uint KMAX = 1024u;   // keys per chunk at most (a multiple of 64)
+shared float S[3][KMAX];
+shared float red[3][2];
+shared float acc2[4][16][24];
+
+// the bf16 tail row address of (res, kv, kvh, key) of this visit's tail slot
+uint64_t tail_row(uint res, uint kv, uint kvh, uint key) {
+    return p.tail + uint64_t(res) * p.tres + uint64_t(p.tslot) * (2u * p.tail_cap * 2048u) + uint64_t(kv) * (p.tail_cap * 2048u) + uint64_t(key % p.tail_cap) * 2048ul + uint64_t(kvh) * 256ul;
+}
+
+void main() {
+    uint c = gl_WorkGroupID.x, g = gl_WorkGroupID.y, r = gl_WorkGroupID.z;
+    if (r >= tick_n(p.tick)) return;
+    uint ck = U32(p.tick).v[4u + 2u * p.which], nch = U32(p.tick).v[5u + 2u * p.which];
+    uint pos = row_pos(p.tick, r), base = row_base(p.tick, r), r0 = row_r0(p.tick, r);
+    uint64_t pt = row_pt(p.tick, r);
+    uint rs = row_ring(p.tick, r);
+    uint sealed = p.kind == 0u && kvn_fmt(KQ) ? U32(p.sealed).v[row_seq(p.tick, r) * 8u + p.slot] : base;
+    Cache cc = Cache(p.base, p.page_bytes, p.slot_off, p.kind, p.slot, p.nsw, p.ring);
+    uint lo = (p.window != 0u && pos + 1u > p.window) ? pos + 1u - p.window : 0u;
+    uint k0 = lo + c * ck;
+    if (ck == 0u || c >= nch || k0 > pos) return;
+    uint k1 = min(pos + 1u, k0 + ck);
+    uint nk = k1 - k0;
+    uint t = gl_LocalInvocationID.x;
+    for (uint i = t; i < 96u; i += 64u) QS[i >> 5][i & 31u] = V4(p.q + (uint64_t(r) * 3072u + (g * 3u + (i >> 5)) * 128u) * 4u).v[i & 31u];
+    barrier();
+    // phase 1: scores of keys k0 + t + 64 u against the 3 query heads of g
+    float mloc[3] = float[](-1e30, -1e30, -1e30);
+    for (uint u = 0u; u < KMAX / 64u; ++u) {
+    uint key = k0 + t + 64u * u;
+    bool valid = key < k1;
+    float s[3] = float[](-1e30, -1e30, -1e30);
+    if (valid) {
+        float d0 = 0.0, d1 = 0.0, d2 = 0.0;
+        float v[8];
+        if (key < sealed && kvn_fmt(KQ)) {
+            uint64_t tl = kvn_tile(cc, pt, 0u, key, g);
+            for (uint l = 0u; l < 16u; ++l) {
+                kvn_row8(KQ, tl, key & 127u, l, true, v);
+                d0 += dot(vec4(v[0], v[1], v[2], v[3]), QS[0][2u * l]) + dot(vec4(v[4], v[5], v[6], v[7]), QS[0][2u * l + 1u]);
+                d1 += dot(vec4(v[0], v[1], v[2], v[3]), QS[1][2u * l]) + dot(vec4(v[4], v[5], v[6], v[7]), QS[1][2u * l + 1u]);
+                d2 += dot(vec4(v[0], v[1], v[2], v[3]), QS[2][2u * l]) + dot(vec4(v[4], v[5], v[6], v[7]), QS[2][2u * l + 1u]);
+            }
+        } else {
+            uint64_t kpl; uint cap, idx; uint fmt;
+            bool istot = key >= sealed && key < base;
+            if (istot) {
+                kpl = tail_row(row_seq(p.tick, r), 0u, g, key);
+            } else if (key < sealed) {
+                cache_loc(cc, pt, rs, 0u, key, kpl, cap, idx);
+                fmt = kv_fmt_b(0u);
+            } else {
+                kpl = batch_plane(p.bkv, p.nmax, 0u);
+                cap = p.nmax; idx = r0 + (key - base);
+                fmt = kv_fmt_bb(0u);
+            }
+            uint64_t ksc = istot ? 0ul : bat_scale_f(kpl, cap, fmt, g, idx);
+            for (uint l = 0u; l < 16u; ++l) {
+                if (istot) {
+                    tail_row8(kpl, l, v);
+                } else {
+                    kv_row8(fmt, bat_data_f(kpl, cap, fmt, g, idx), ksc, l, v);
+                }
+                d0 += dot(vec4(v[0], v[1], v[2], v[3]), QS[0][2u * l]) + dot(vec4(v[4], v[5], v[6], v[7]), QS[0][2u * l + 1u]);
+                d1 += dot(vec4(v[0], v[1], v[2], v[3]), QS[1][2u * l]) + dot(vec4(v[4], v[5], v[6], v[7]), QS[1][2u * l + 1u]);
+                d2 += dot(vec4(v[0], v[1], v[2], v[3]), QS[2][2u * l]) + dot(vec4(v[4], v[5], v[6], v[7]), QS[2][2u * l + 1u]);
+            }
+        }
+        uint dist = min(pos - key, p.extent);
+        uint64_t tabr = (uint64_t(r) * 24u + g * 3u) * (p.extent + 1u) + dist;
+        s[0] = d0 * p.scale + ldf(p.tab, tabr);
+        s[1] = d1 * p.scale + ldf(p.tab, tabr + (p.extent + 1u));
+        s[2] = d2 * p.scale + ldf(p.tab, tabr + 2u * (p.extent + 1u));
+    }
+    uint slot = t + 64u * u;
+    S[0][slot] = s[0]; S[1][slot] = s[1]; S[2][slot] = s[2];
+    for (uint h = 0u; h < 3u; ++h) mloc[h] = max(mloc[h], s[h]);
+    }
+    // phase 2: per-head max and exp-sum over the chunk
+    float m[3], lsum[3];
+    for (uint h = 0u; h < 3u; ++h) {
+        float mx = subgroupMax(mloc[h]);
+        if (subgroupElect()) red[h][gl_SubgroupID] = mx;
+    }
+    barrier();
+    for (uint h = 0u; h < 3u; ++h) {
+        m[h] = red[h][0];
+        for (uint w = 1u; w < gl_NumSubgroups; ++w) m[h] = max(m[h], red[h][w]);
+    }
+    barrier();
+    float esum[3] = float[](0.0, 0.0, 0.0);
+    for (uint u = 0u; u < KMAX / 64u; ++u) {
+        uint slot = t + 64u * u;
+        bool valid = k0 + slot < k1;
+        for (uint h = 0u; h < 3u; ++h) {
+            float e = valid ? exp(S[h][slot] - m[h]) : 0.0;
+            S[h][slot] = e;
+            esum[h] += e;
+        }
+    }
+    for (uint h = 0u; h < 3u; ++h) {
+        float sm = subgroupAdd(esum[h]);
+        if (subgroupElect()) red[h][gl_SubgroupID] = sm;
+    }
+    barrier();
+    for (uint h = 0u; h < 3u; ++h) {
+        lsum[h] = red[h][0];
+        for (uint w = 1u; w < gl_NumSubgroups; ++w) lsum[h] += red[h][w];
+    }
+    F32 dst = F32(p.part + (((uint64_t(r) * 8u + g) * nch + c) * 392u) * 4u);
+    if (t == 0u) {
+        dst.v[0] = m[0]; dst.v[1] = m[1]; dst.v[2] = m[2];
+        dst.v[3] = lsum[0]; dst.v[4] = lsum[1]; dst.v[5] = lsum[2];
+    }
+    // phase 3: V accumulation, thread (grp, l): dims 8l .. 8l + 7 of all heads, keys grp, grp + 4, ...
+    uint grp = t >> 4, l = t & 15u;
+    float a[3][8];
+    [[unroll]] for (uint h = 0u; h < 3u; ++h)
+        [[unroll]] for (uint e = 0u; e < 8u; ++e) a[h][e] = 0.0;
+    for (uint j = grp; j < nk; j += 4u) {
+        uint key = k0 + j;
+        float vf[8];
+        if (key < sealed && kvn_fmt(VQ)) {
+            kvn_row8(VQ, kvn_tile(cc, pt, 1u, key, g), key & 127u, l, false, vf);
+        } else {
+            uint64_t vpl; uint cap, idx; uint fmt;
+            bool istot = key >= sealed && key < base;
+            if (istot) {
+                vpl = tail_row(row_seq(p.tick, r), 1u, g, key);
+            } else if (key < sealed) {
+                cache_loc(cc, pt, rs, 1u, key, vpl, cap, idx);
+                fmt = kv_fmt_b(1u);
+            } else {
+                vpl = batch_plane(p.bkv, p.nmax, 1u);
+                cap = p.nmax; idx = r0 + (key - base);
+                fmt = kv_fmt_bb(1u);
+            }
+            if (istot) {
+                tail_row8(vpl, l, vf);
+            } else {
+                kv_row8(fmt, bat_data_f(vpl, cap, fmt, g, idx), bat_scale_f(vpl, cap, fmt, g, idx), l, vf);
+            }
+        }
+        float s0 = S[0][j], s1 = S[1][j], s2 = S[2][j];
+        [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+            a[0][e] += s0 * vf[e];
+            a[1][e] += s1 * vf[e];
+            a[2][e] += s2 * vf[e];
+        }
+    }
+    // reduce the 4 groups that share l: lanes 16 apart, then across the two waves through LDS
+    [[unroll]] for (uint h = 0u; h < 3u; ++h)
+        [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+            float x = a[h][e];
+            x += subgroupShuffleXor(x, 16u);
+            if (gl_SubgroupSize >= 64u) x += subgroupShuffleXor(x, 32u);
+            a[h][e] = x;
+        }
+    if ((t & 16u) == 0u && (gl_SubgroupSize < 64u || (t & 32u) == 0u)) {
+        [[unroll]] for (uint h = 0u; h < 3u; ++h)
+            [[unroll]] for (uint e = 0u; e < 8u; ++e) acc2[gl_SubgroupID][l][h * 8u + e] = a[h][e];
+    }
+    barrier();
+    if (t < 48u) {
+        uint h = t >> 4, l2 = t & 15u;
+        [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+            float o = 0.0;
+            for (uint w = 0u; w < gl_NumSubgroups; ++w) o += acc2[w][l2][h * 8u + e];
+            dst.v[8u + h * 128u + l2 * 8u + e] = o;
+        }
+    }
+}

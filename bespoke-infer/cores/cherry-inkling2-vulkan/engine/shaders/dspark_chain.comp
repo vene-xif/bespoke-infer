@@ -1,0 +1,85 @@
+#version 460
+// DSpark Markov chain head, staged (LOG L-006; mirrors build_inkling2_head in llama.cpp dflash.cpp):
+//   mode 0 (prep, 1 wg):   state = 0, prev = anchor token (spec[0]).
+//   mode 1 (jprep, 1 wg):  joint_in[RANK + RANK + D + D] = [state, markov_w1[prev] (bf16), cur[step], f_rnn].
+//   mode 2 (gate, 1 wg):   from the fc output (f32 [4*RANK] after bias): gate = sigmoid(j0), cand = tanh(j1),
+//                          state = cand + gate*(state - cand); latent = tanh(j2) -> [RANK].
+//   mode 3 (addc, 9 wg):   h_corr = cur[step] + hidden_out*latent + hidden_out_bias -> [D] (linear head input).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint MODE = 0u;
+layout(push_constant, scalar) uniform P {
+    uint64_t state;    // f32 [RANK]
+    uint64_t prev;     // u32 [1] current chain token
+    uint64_t w1;       // bf16 [vocab][RANK] markov embedding (host memory)
+    uint64_t cur;      // f32 [8][D] block features (final-normed)
+    uint64_t frnn;     // f32 [D]
+    uint64_t joint;    // f32 [4*RANK] (in) / [4*RANK] fc out with bias (mode 2)
+    uint64_t latent;   // f32 [RANK]
+    uint64_t corr;     // f32 [RANK] hidden_out*latent+bias output (mode 2)  [unused mode 3]
+    uint64_t hcorr;    // f32 [8][D]
+    uint64_t spec;
+    uint64_t bias;     // joint_proj bias [4*RANK] (added in mode 2)
+    uint64_t hidbias;  // hidden_out bias [D] (added in mode 3)
+    uint D, RANK;
+    uint step;         // chain step: reads cur row `step`, writes h_corr row `step`
+} p;
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    if (MODE == 0u) {
+        if (t < p.RANK) F32(p.state).v[t] = 0.0;
+        if (t == 0u) GU32(p.prev).v[0] = GU32(p.spec).v[0u];
+        return;
+    }
+    if (MODE == 1u) {
+        for (uint i = t; i < 2u * p.RANK; i += 256u) {
+            float v = 0.0;
+            if (i < p.RANK) v = F32(p.state).v[i];
+            else {
+                uint tok = GU32(p.prev).v[0u];
+                uint16_t b = U16(p.w1 + (uint64_t(tok) * p.RANK + (i - p.RANK)) * 2u).v[0];
+                v = uintBitsToFloat(uint(b) << 16);
+            }
+            F32(p.joint).v[i] = v;
+        }
+        for (uint i = 0u; i < 18u; ++i) {
+            uint c = t + 256u * i;   // 2D floats
+            if (c < p.D) {
+                F32(p.joint).v[2u * p.RANK + c] = F32(p.cur + (uint64_t(p.step) * p.D + c) * 4u).v[0];
+                F32(p.joint).v[2u * p.RANK + p.D + c] = F32(p.frnn + c * 4u).v[0];
+            }
+        }
+        return;
+    }
+    if (MODE == 2u) {
+        if (t < p.RANK) {
+            float g = sigmoid(F32(p.joint).v[t] + F32(p.bias).v[t]);
+            float c = tanh_s(F32(p.joint).v[p.RANK + t] + F32(p.bias).v[p.RANK + t]);
+            float s = F32(p.state).v[t];
+            F32(p.state).v[t] = c + g * (s - c);
+            F32(p.latent).v[t] = tanh_s(F32(p.joint).v[2u * p.RANK + t] + F32(p.bias).v[2u * p.RANK + t]);
+        }
+        return;
+    }
+    if (MODE == 3u) {
+        // 9 workgroups of 256; the mmv has no bias epilogue, so hidden_out's bias rides here
+        uint d = gl_WorkGroupID.x * 256u + t;
+        if (d < p.D) {
+            float x = F32(p.cur + (uint64_t(p.step) * p.D + d) * 4u).v[0] + F32(p.corr + d * 4u).v[0] + F32(p.hidbias).v[d];
+            F32(p.hcorr + (uint64_t(p.step) * p.D + d) * 4u).v[0] = x;
+        }
+        return;
+    }
+    if (MODE == 5u) {
+        // 2DSD vanilla markov gather (L-006 6B): emb = markov_w1[prev] (bf16) -> f32 [RANK] into p.corr
+        uint tok = GU32(p.prev).v[0u];
+        for (uint i = t; i < p.RANK; i += 256u) {
+            uint16_t b = U16(p.w1 + (uint64_t(tok) * p.RANK + i) * 2u).v[0];
+            F32(p.corr + i * 4u).v[0] = uintBitsToFloat(uint(b) << 16);
+        }
+        return;
+    }
+    // mode 4: cur rows 1..7 = the block mask embedding (row = WorkgroupID.x + 1, dim block = WorkgroupID.y)
+    uint d = gl_WorkGroupID.y * 256u + t;
+    if (d < p.D) F32(p.cur + (uint64_t(gl_WorkGroupID.x + 1u) * p.D + d) * 4u).v[0] = F32(p.joint + d * 4u).v[0];
+}

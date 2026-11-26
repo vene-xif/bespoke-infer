@@ -1,0 +1,30 @@
+#version 460
+// DSpark per-head RMSNorm + NeoX RoPE, f32 (LOG L-006): one workgroup per (row, head).
+//   x[h] = rmsnorm(x[h], w) then the half-split rotation (dim d with dim d+64, theta = pos * base^(-2d/128)).
+// Block q/k: mode 0, in place, position = GU32(spec)[2] + row (the block anchor plus the row).
+#include "common.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t x, w, spec;
+    uint stride;   // row stride of x in floats
+    float eps;
+} p;
+shared float XS[128];
+void main() {
+    uint r = gl_WorkGroupID.x, h = gl_WorkGroupID.y;   // grid: (8 block rows, n heads)
+    uint d = gl_LocalInvocationID.x;
+    uint64_t addr = p.x + (uint64_t(r) * p.stride + h * 128u) * 4u;
+    float xv = F32(addr).v[d];
+    float inv = inversesqrt(wg_sum(xv * xv) / 128.0 + p.eps);
+    float xn = xv * inv * F32(p.w + d * 4u).v[0];
+    XS[d] = xn;
+    barrier();
+    uint pos = GU32(p.spec).v[2u] + r;
+    if (d < 64u) {
+        float theta = float(pos) * exp2(float(d) * -0.3114307588956865); // 1e6^(-2d/128) = 2^(-d*log2(1e6)/64)
+        float c = cos(theta), s = sin(theta);
+        float a = XS[d], b = XS[d + 64u];
+        F32(addr).v[d] = a * c - b * s;
+        F32(addr).v[d + 64u] = a * s + b * c;
+    }
+}

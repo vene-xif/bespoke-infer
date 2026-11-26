@@ -1,0 +1,124 @@
+#version 460
+// Exact per-row top-32 (token, logit) candidate reduction for decode sampling (L-005): the head writes the full
+// logits to a device-local buffer, this kernel reduces each output row to 32 pairs (256 B over PCIe instead of
+// 800 KB, and the host never scans the row). Two stages, mathematically exact: stage 1 (grid (nwg, nout, 1))
+// extracts the exact top-32 of each of nwg disjoint token slices into the partial planes; stage 2 (grid (1, nout, 1))
+// extracts the exact top-32 of the union of nwg * 32 candidates. Order: value descending, ties by lower token id
+// (matches the CPU sampler's top_k_ids). NaN logits rank last. Ledger toggle CHERRY_NO_TOPK=1 (kernel not dispatched).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint STAGE = 0u;
+layout(push_constant, scalar) uniform P {
+    uint64_t logits;   // stage 0: [nout][vocab] f32 (device)
+    uint64_t part;     // stage 0 write / stage 1 read: partial values [nout][nwg][32]
+    uint64_t pid;      // partial token ids, same layout
+    uint64_t vals;     // stage 1: final values [nout][32] (readback)
+    uint64_t ids;      // final token ids [nout][32] (readback)
+    uint64_t tick;
+    uint vocab, nwg;
+    uint stride;   // logits_dev row stride (vocab is the slice width; L-006 spec rows read past row 0)
+} p;
+#define SENT -3.402e38
+
+shared uint s_su[64];
+shared uint s_ci[64];
+
+// sortable u32: order-preserving map of the f32 bit pattern
+uint sortv(float v) {
+    uint b = floatBitsToUint(v);
+    return b ^ (b >> 31u != 0u ? 0xFFFFFFFFu : 0x80000000u);
+}
+
+// lexicographic max on (value desc, id asc): sortable(value) major (s), complemented id minor (ci)
+uint64_t best_pair(uint s, uint ci) {
+    for (uint o = gl_SubgroupSize >> 1u; o != 0u; o >>= 1u) {
+        uint s2 = subgroupShuffleXor(s, o);
+        uint c2 = subgroupShuffleXor(ci, o);
+        if (s2 > s || (s2 == s && c2 > ci)) {
+            s = s2;
+            ci = c2;
+        }
+    }
+    if (gl_NumSubgroups == 1u) return (uint64_t(s) << 32u) | uint64_t(ci);
+    barrier();
+    if (subgroupElect()) {
+        s_su[gl_SubgroupID] = s;
+        s_ci[gl_SubgroupID] = ci;
+    }
+    barrier();
+    uint bs = 0u, bc = 0u;
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) {
+        uint s2 = s_su[i], c2 = s_ci[i];
+        if (s2 > bs || (s2 == bs && c2 > bc)) {
+            bs = s2;
+            bc = c2;
+        }
+    }
+    return (uint64_t(bs) << 32u) | uint64_t(bc);
+}
+
+void main() {
+    uint r = gl_WorkGroupID.y;
+    if (r >= tick_nout(p.tick)) return;
+    uint t = gl_LocalInvocationID.x;
+    float v[13];
+    uint id[13];
+    if (STAGE == 0u) {
+        uint wg = gl_WorkGroupID.x;
+        uint sl = (p.vocab + p.nwg - 1u) / p.nwg;
+        uint lo = wg * sl;
+        uint hi = min(lo + sl, p.vocab);
+        uint rb = r * p.stride;
+        F32 lg = F32(p.logits + uint64_t(rb) * 4u);
+        for (uint j = 0u; j < 13u; ++j) {
+            uint i = lo + t + 256u * j;
+            bool ok = i < hi;
+            float x = ok ? lg.v[i] : SENT;
+            v[j] = ok && isnan(x) ? SENT : (ok ? x : SENT);
+            // ids of out-of-range entries: unique junk above every token id
+            id[j] = ok ? i : (0xF0000000u + (wg * 256u + t) * 16u + j);
+        }
+        uint ob = (r * p.nwg + wg) * 32u;
+        for (uint k = 0u; k < 32u; ++k) {
+            float lv = v[0];
+            uint li = id[0];
+            for (uint j = 1u; j < 13u; ++j) {
+                if (v[j] > lv || (v[j] == lv && id[j] < li)) {
+                    lv = v[j];
+                    li = id[j];
+                }
+            }
+            if (((uint64_t(sortv(lv)) << 32u) | uint64_t(0xFFFFFFFFu - li)) == best_pair(sortv(lv), 0xFFFFFFFFu - li)) {
+                stf(p.part, uint64_t(ob + k), lv);
+                U32(p.pid).v[ob + k] = li;
+                for (uint j = 0u; j < 13u; ++j) {
+                    if (id[j] == li) v[j] = SENT;
+                }
+            }
+        }
+        return;
+    }
+    uint ib = r * (p.nwg * 32u);
+    for (uint j = 0u; j < 8u; ++j) {
+        uint k = ib + t + 256u * j;
+        v[j] = F32(p.part).v[k];
+        id[j] = U32(p.pid).v[k];
+    }
+    for (uint k = 0u; k < 32u; ++k) {
+        float lv = v[0];
+        uint li = id[0];
+        for (uint j = 1u; j < 8u; ++j) {
+            if (v[j] > lv || (v[j] == lv && id[j] < li)) {
+                lv = v[j];
+                li = id[j];
+            }
+        }
+        if (((uint64_t(sortv(lv)) << 32u) | uint64_t(0xFFFFFFFFu - li)) == best_pair(sortv(lv), 0xFFFFFFFFu - li)) {
+            stf(p.vals, uint64_t(r * 32u + k), lv);
+            U32(p.ids).v[r * 32u + k] = li;
+            for (uint j = 0u; j < 8u; ++j) {
+                if (id[j] == li) v[j] = SENT;
+            }
+        }
+    }
+}

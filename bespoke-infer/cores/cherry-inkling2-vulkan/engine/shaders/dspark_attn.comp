@@ -1,0 +1,128 @@
+#version 460
+// DSpark block attention, stage A (LOG L-006): one workgroup per (key chunk c, kv head g), 256 threads, <=256 keys.
+// The 8 block rows share the context, so each key's K row is unpacked once and dotted with all 24 query heads
+// (rows 0..7 x the 3 heads of g): pair p' = 3*r + j, query head of g is j = p' % 3.
+// Keys: [lo, pos0) from the drafter's own q8_0 KV plane (linear or ring slot), [pos0, pos0+8) from the in-block
+// f32 K (all 8 rows see the whole block: non-causal). No relative bias; plain softmax * scale.
+// Phase 3: thread (dim d, parity half) accumulates all 24 pairs' output for its dim over its half of the keys,
+// halves merged through LDS AV[24][128].
+// Partial output per (c, g): per pair p' 130 floats (max, sum, acc[128]) at part[((c*8+g)*24 + p')*130];
+// dspark_merge sums the chunks (re-weighting by (m, l)).
+#include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t q;      // [8][3072] f32 (normed, roped)
+    uint64_t k, v;   // KV planes: [slot][8][136] q8_0 (separate buffers)
+    uint64_t kblk, vblk; // f32 [8][1024] in-block KV
+    uint64_t part, spec;
+    uint swa;        // 1: sliding window of 1025 keys (window 1024), 0: full
+    uint ring;       // 1: slot = pos % ring_cells
+    uint ring_cells; // 1056
+    float scale;
+} p;
+shared vec4 QS[24][32];
+shared float S[24][256];
+shared float ML[48];      // per pair: max, sum
+shared float AV[24][128]; // phase-3 partial sums of the odd key half
+
+void main() {
+    uint c = gl_WorkGroupID.x, g = gl_WorkGroupID.y;
+    uint pos0 = GU32(p.spec).v[2u];
+    uint lo = p.swa != 0u && pos0 > 1024u ? pos0 - 1024u : 0u;
+    uint k0 = lo + c * 256u;
+    uint k1 = min(pos0 + 8u, k0 + 256u);
+    if (k0 >= k1) return;
+    uint nk = k1 - k0;
+    uint t = gl_LocalInvocationID.x;
+    // load the 8 rows' 3 heads of g into LDS: pair p' = 3*r + j, 32 vec4 each
+    for (uint u = t; u < 768u; u += 256u) {
+        uint pp = u >> 5u, qi = u & 31u;
+        uint r = pp / 3u, j = pp % 3u;
+        QS[pp][qi] = V4(p.q + (uint64_t(r) * 3072u + (3u * g + j) * 128u + qi * 4u) * 4u).v[0];
+    }
+    barrier();
+    // phase 1: scores for key k0 + t (K row loaded once, dotted with all 24 heads)
+    {
+        uint key = k0 + t;
+        float d[24];
+        [[unroll]] for (uint i = 0u; i < 24u; ++i) d[i] = 0.0;
+        if (key < k1) {
+            if (key < pos0) {
+                uint slot = p.ring != 0u ? key % p.ring_cells : key;
+                uint64_t kr = p.k + (uint64_t(slot) * 8u + g) * 136u;
+                [[unroll]] for (uint qi = 0u; qi < 32u; ++qi) {
+                    uint blk = qi >> 3u;
+                    uint lb = (qi & 7u) * 4u;
+                    float sc = unpackHalf2x16(uint(U16(kr + blk * 34u).v[0])).x;
+                    vec4 kv4 = vec4(float(I8(kr + 2u + blk * 34u + lb + 0u).v[0]), float(I8(kr + 2u + blk * 34u + lb + 1u).v[0]),
+                                    float(I8(kr + 2u + blk * 34u + lb + 2u).v[0]), float(I8(kr + 2u + blk * 34u + lb + 3u).v[0])) * sc;
+                    [[unroll]] for (uint pp = 0u; pp < 24u; ++pp) d[pp] += dot(kv4, QS[pp][qi]);
+                }
+            } else {
+                uint br = key - pos0;
+                uint64_t kr = p.kblk + (uint64_t(br) * 1024u + g * 128u) * 4u;
+                [[unroll]] for (uint qi = 0u; qi < 32u; ++qi) {
+                    vec4 kv4 = V4(kr).v[qi];
+                    [[unroll]] for (uint pp = 0u; pp < 24u; ++pp) d[pp] += dot(kv4, QS[pp][qi]);
+                }
+            }
+            [[unroll]] for (uint pp = 0u; pp < 24u; ++pp) S[pp][t] = d[pp] * p.scale;
+        } else {
+            [[unroll]] for (uint pp = 0u; pp < 24u; ++pp) S[pp][t] = -1e30;
+        }
+    }
+    barrier();
+    // phase 2: per-pair softmax in place; subgroups stride over the 24 pairs (subgroup size is 64 on RDNA1!)
+    {
+        uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID.x, nl = gl_SubgroupSize;
+        uint nsg = 256u / nl; // subgroups per workgroup (8 at 32 lanes, 4 at 64)
+        for (uint pp = sg; pp < 24u; pp += nsg) {
+            float mx = -1e30;
+            for (uint u = lane; u < 256u; u += nl) mx = max(mx, S[pp][u]);
+            mx = subgroupMax(mx);
+            float es = 0.0;
+            for (uint u = lane; u < 256u; u += nl) {
+                float e = (u < nk) ? exp(S[pp][u] - mx) : 0.0;
+                S[pp][u] = e;
+                es += e;
+            }
+            es = subgroupAdd(es);
+            if (lane == 0u) { ML[2u * pp] = mx; ML[2u * pp + 1u] = es; }
+        }
+    }
+    barrier();
+    // phase 3: thread (dim dd, half): output dim dd of all 24 pairs over keys half, half+2, ...
+    {
+        uint dd = t & 127u, half_ = t >> 7;
+        float a[24];
+        [[unroll]] for (uint pp = 0u; pp < 24u; ++pp) a[pp] = 0.0;
+        for (uint j = half_; j < nk; j += 2u) {
+            uint key = k0 + j;
+            float v;
+            if (key < pos0) {
+                uint slot = p.ring != 0u ? key % p.ring_cells : key;
+                uint64_t vr = p.v + (uint64_t(slot) * 8u + g) * 136u;
+                float vs = unpackHalf2x16(uint(U16(vr + (dd >> 5u) * 34u).v[0])).x;
+                v = float(I8(vr + 2u + (dd >> 5u) * 34u + (dd & 31u)).v[0]) * vs;
+            } else {
+                uint br = key - pos0;
+                v = F32(p.vblk + (uint64_t(br) * 1024u + g * 128u + dd) * 4u).v[0];
+            }
+            [[unroll]] for (uint pp = 0u; pp < 24u; ++pp) a[pp] += S[pp][j] * v;
+        }
+        if (half_ == 1u) {
+            [[unroll]] for (uint pp = 0u; pp < 24u; ++pp) AV[pp][dd] = a[pp];
+        }
+        F32 dst = F32(p.part + (((uint64_t(c) * 8u + g) * 24u) * 130u) * 4u);
+        barrier();
+        if (half_ == 0u) {
+            [[unroll]] for (uint pp = 0u; pp < 24u; ++pp) dst.v[130u * pp + 2u + dd] = a[pp] + AV[pp][dd];
+        }
+    }
+    if (t < 24u) {
+        F32 dst = F32(p.part + (((uint64_t(c) * 8u + g) * 24u) * 130u) * 4u);
+        dst.v[130u * t + 0u] = ML[2u * t];
+        dst.v[130u * t + 1u] = ML[2u * t + 1u];
+    }
+}

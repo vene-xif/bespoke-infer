@@ -1,0 +1,786 @@
+//! Multi-sequence serving worker (SPEC D4-D7, D9): consumes `sdk/serve` jobs from concurrent HTTP requests and runs
+//! up to `nres` of them at once. Each tick forms microbatches of at most NMAX rows (decode rows first, prefill
+//! chunks in the remaining budget) that run in order on the GPU. Conversations keep their KV between requests:
+//! a new prompt reuses the longest cached prefix (rolling back to a checkpoint when it diverges), idle sequences
+//! are parked in host memory when resident slots or pool pages run out.
+
+use anyhow::Result;
+use bespoke_cherry_inkling2::engine::{Batch, Engine, NMAX, NOUT};
+use bespoke_cherry_inkling2::kv::Kv;
+use bespoke_serve::server::{top_logprobs, Job, JobStats};
+use std::collections::VecDeque;
+use std::sync::mpsc::Receiver;
+use std::time::Instant;
+
+struct Active {
+    job: Job,
+    seq: usize,
+    /// prompt tokens whose K/V are cached
+    fed: usize,
+    reused: usize,
+    generated: Vec<u32>,
+    /// sampled token to feed next (decode phase)
+    pending: Option<u32>,
+    t0: Instant,
+    t1: Option<Instant>,
+    done: bool,
+    /// L-006: this job runs with speculative decoding attached (solo, candidate path, spec'ed resident slot)
+    spec: bool,
+    draft_n: usize,
+    draft_acc: usize,
+}
+
+/// chunks of one prompt per run_many call when nobody is decoding
+const PF_CHUNKS: usize = 4;
+
+pub struct Opts {
+    pub nres: usize,
+    /// prefill rows per tick while other sequences decode (bounds their latency)
+    pub prefill_with_decode: usize,
+    /// sequences kept (resident + parked + idle) before the least recently used is dropped
+    pub max_seqs: usize,
+    /// speculative draft width (0 or no drafter disables speculation; L-006)
+    pub spec_w: usize,
+}
+
+fn lcp(a: &[u32], b: &[u32]) -> usize {
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
+}
+
+/// Work for one sequence in a tick: tokens to feed from position `pos`, logits wanted for the last row.
+struct Work {
+    act: usize,
+    pos: usize,
+    toks: Vec<u32>,
+    want: bool,
+}
+
+/// Compile pipelines, tune shapes and record the replayed command buffers of every row bucket the scheduler uses
+/// (prefill chunks, decode microbatches of 1-8 rows, one and two microbatches) before the first request.
+pub fn warmup(e: &mut Engine, kv: &mut Kv, spec_w: usize) -> Result<()> {
+    let t0 = Instant::now();
+    let seqs: Vec<usize> = (0..2).map(|_| kv.new_seq()).collect();
+    for (i, &s) in seqs.iter().enumerate() {
+        kv.attach(e, s, i)?;
+        kv.reserve(e, s, NMAX + 8)?;
+    }
+    let mk = |res: usize, p0: usize, n: usize, outs: usize| Batch {
+        rows: (0..n).map(|i| (res, (p0 + i) as u32, 1000 + i as u32)).collect(),
+        outs: (n - outs..n).collect(),
+    };
+    // prefill buckets, then decode buckets (a single GPU: one microbatch per call is all warmup needs)
+    let trace = std::env::var("AUX_TRACE").is_ok();
+    for &n in &[1024usize, 512, 256, 128, 64, 32, 16] {
+        if trace {
+            eprintln!("[warmup] prefill {n}");
+        }
+        e.run(&mk(0, 0, n, 1))?;
+    }
+    for &n in &[1usize, 2, 4, 8] {
+        // the decode buckets run in the same mode the worker will use (L-005: candidate path when enabled)
+        if e.topk {
+            e.run_cands(&mk(0, 0, n, n))?;
+        } else {
+            e.run(&mk(0, 0, n, n))?;
+        }
+    }
+    // L-006: the speculative buckets (committed passes with side passes, every draft width, every verify shape)
+    if e.has_draft() && spec_w > 0 && e.topk {
+        let w = spec_w.min(7);
+        let res = kv.seq(seqs[0]).res.unwrap();
+        if !e.spec_attach(res, 0, w, 0) {
+            eprintln!("KV config carries KVarN slots: speculation unsupported there (LOG L-007), decoding plain");
+        } else {
+            for &n in &[1usize, 2, 4, 8] {
+                e.run_cands_spec(&mk(0, 0, n, n), 1)?;
+            }
+            for wi in 1..=w {
+                // dummy round: garbage drafts are fine (the recorded passes are shape-only)
+                let drafts = vec![7u32; wi];
+                let mut rows = vec![(res, 0u32, 1000u32)];
+                rows.extend((0..wi).map(|j| (res, (1 + j) as u32, drafts[j])));
+                let outs: Vec<usize> = (0..wi + 1).collect();
+                e.run_cands_spec(&Batch { rows, outs }, 2)?;
+            }
+            e.spec_off()?;
+        }
+    }
+    for s in seqs {
+        kv.drop_seq(s);
+    }
+    eprintln!("[serve] warmup {:.1}s", t0.elapsed().as_secs_f64());
+    Ok(())
+}
+
+pub fn worker(mut e: Engine, mut kv: Kv, jobs: Receiver<Job>, o: Opts) -> Result<()> {
+    let mut queue: VecDeque<Job> = VecDeque::new();
+    let mut active: Vec<Active> = vec![];
+    loop {
+        // admission
+        if active.is_empty() && queue.is_empty() {
+            match jobs.recv() {
+                Ok(j) => queue.push_back(j),
+                Err(_) => return Ok(()),
+            }
+        }
+        while let Ok(j) = jobs.try_recv() {
+            queue.push_back(j);
+        }
+        while active.len() < o.nres {
+            let Some(job) = queue.pop_front() else { break };
+            match admit(&mut e, &mut kv, &o, job) {
+                Ok(a) => active.push(a),
+                Err((job, err)) => {
+                    eprintln!("[serve] admission failed: {err:#}");
+                    let _ = job.out.send(Err(format!("{err:#}")));
+                }
+            }
+        }
+        // client went away: stop those
+        for a in active.iter_mut() {
+            if a.job.out.is_closed() {
+                a.done = true;
+            }
+        }
+        finish_done(&mut kv, &mut active);
+        if active.is_empty() {
+            continue;
+        }
+
+        // L-006: speculation bookkeeping (solo attached job only; the drafter context tracks the sequence position by position)
+        if e.spec.is_some() {
+            let keep_on = active.len() == 1 && active[0].spec && cands_ok(&active[0]);
+            if !keep_on {
+                e.spec_off()?;
+                for a in active.iter_mut() {
+                    a.spec = false;
+                }
+            }
+        }
+        // attach: a solo job whose whole prompt will run under speculation (the drafter's context KV must cover
+        // every committed position; only spec=1 passes inject, so the attach must precede the first prefill chunk)
+        if e.has_draft() && e.spec.is_none() && o.spec_w > 0 && active.len() == 1 && e.topk {
+            let a = &active[0];
+            if a.fed == 0 && a.reused == 0 && kv.seq(a.seq).tokens.is_empty() && cands_ok(a) {
+                if let Some(res) = kv.seq(a.seq).res {
+                    if e.spec_attach(res, 0, o.spec_w, 0) {
+                        active[0].spec = true;
+                    }
+                }
+            }
+        }
+        // one speculative round while the attached job decodes: draft w, verify 1+w rows, emit the accepted
+        // prefix + the replacement / bonus token. Falls through to the normal tick when the draft context or
+        // the remaining token budget is too small (the committed passes keep running spec=1 meanwhile).
+        // the drafter needs real context: at sub-64-token depths the chain head's per-step vocab head mat-vec
+        // never pays for itself (measured: a 5-token prompt drafts at ~10 % acceptance, net 2.5x slower).
+        if e.spec.is_some() && active[0].spec && active[0].fed >= active[0].job.prompt.len().max(64) {
+            if let (Some(anchor), Some(sp)) = (active[0].pending, e.spec) {
+                let pos0 = kv.seq(active[0].seq).tokens.len();
+                let room = active[0].job.max_tokens.saturating_sub(active[0].generated.len());
+                let w = sp.w.min(room.saturating_sub(1));
+                if w >= 1 && pos0 + w + 2 <= e.draft_ctx() && kv.seq(active[0].seq).res == Some(sp.res) {
+                    let s = active[0].seq;
+                    if let Err(err) = reserve_or_park(&mut e, &mut kv, &active, s, pos0 + w + 2) {
+                        eprintln!("[serve] {err:#}");
+                        let _ = active[0].job.out.send(Err("KV cache full".into()));
+                        active[0].done = true;
+                        finish_done(&mut kv, &mut active);
+                        continue;
+                    }
+                    match spec_round(&mut e, &mut kv, &mut active[0], sp.res, anchor, pos0, w) {
+                        Ok(()) => {
+                            finish_done(&mut kv, &mut active);
+                            continue;
+                        }
+                        Err(err) => {
+                            eprintln!("[serve] spec round failed: {err:#}");
+                            let _ = active[0].job.out.send(Err(format!("engine error: {err:#}")));
+                            active[0].done = true;
+                            finish_done(&mut kv, &mut active);
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        // plan the tick
+        let decoding = active.iter().filter(|a| a.pending.is_some()).count();
+        let pf_cap = if decoding > 0 { o.prefill_with_decode } else { NMAX };
+        let mut works: Vec<Work> = vec![];
+        let mut rows = 0usize;
+        for (i, a) in active.iter().enumerate() {
+            if let Some(t) = a.pending {
+                works.push(Work { act: i, pos: kv.seq(a.seq).tokens.len(), toks: vec![t], want: true });
+                rows += 1;
+            }
+        }
+        // prefill: one chunk per sequence, the longest-waiting first; with nobody decoding, a long prompt takes up to
+        // PF_CHUNKS consecutive chunks (consecutive batches, pipelined across the cards by run_many without draining)
+        let max_chunks = if pf_cap < NMAX { 1 } else { PF_CHUNKS };
+        let mut budget = (PF_CHUNKS * NMAX).saturating_sub(rows).min(pf_cap * PF_CHUNKS);
+        for (i, a) in active.iter().enumerate() {
+            if a.pending.is_some() || a.fed >= a.job.prompt.len() || budget == 0 {
+                continue;
+            }
+            let mut pos = a.fed;
+            let end = a.job.prompt.len();
+            for _ in 0..max_chunks {
+                if pos >= end || budget == 0 {
+                    break;
+                }
+                let mut n = (end - pos).min(pf_cap).min(budget).min(NMAX);
+                // end chunks at checkpoint positions (turn starts) so the state there can be saved
+                let mut at_ck = false;
+                for c in [a.job.prev_turn_start, a.job.turn_start].into_iter().flatten() {
+                    if c > pos && c <= pos + n {
+                        n = c - pos;
+                        at_ck = true;
+                    }
+                }
+                let want = pos + n == end;
+                works.push(Work { act: i, pos, toks: a.job.prompt[pos..pos + n].to_vec(), want });
+                budget -= n;
+                pos += n;
+                // the checkpoint is saved after the call: no later chunk of this sequence in it
+                if at_ck {
+                    break;
+                }
+            }
+        }
+        if works.is_empty() {
+            continue;
+        }
+        // pages for all new positions
+        let mut failed: Vec<usize> = vec![];
+        for w in &works {
+            let s = active[w.act].seq;
+            let need = w.pos + w.toks.len();
+            if let Err(err) = reserve_or_park(&mut e, &mut kv, &active, s, need) {
+                eprintln!("[serve] {err:#}");
+                failed.push(w.act);
+            }
+        }
+        if !failed.is_empty() {
+            for &i in &failed {
+                let _ = active[i].job.out.send(Err("KV cache full".into()));
+                active[i].done = true;
+            }
+            works.retain(|w| !failed.contains(&w.act));
+            finish_done(&mut kv, &mut active);
+            continue;
+        }
+        // microbatches of <= NMAX rows: a sequence's chunks go to strictly increasing batches (run_many runs them in
+        // order, so each chunk sees its predecessor's KV / state); single works (decode rows, one-chunk prompts) go
+        // to the least-loaded batch with room. One batch to start with: a single GPU gains nothing from splitting.
+        let nchunks = |act: usize| works.iter().filter(|x| x.act == act).count();
+        let mut mbs: Vec<Vec<usize>> = vec![vec![]];
+        let mut load = vec![0usize; 1];
+        let mut last: Vec<(usize, usize)> = vec![];   // (act, batch of its latest chunk)
+        for (wi, w) in works.iter().enumerate() {
+            let n = w.toks.len();
+            let lo = last.iter().find(|p| p.0 == w.act).map_or(0, |p| p.1 + 1);
+            let fits = |m: &usize| load[*m] + n <= NMAX;
+            let m = if nchunks(w.act) > 1 { (lo..mbs.len()).find(fits) } else { (0..mbs.len()).filter(fits).min_by_key(|&m| load[m]) };
+            let m = m.unwrap_or_else(|| {
+                mbs.push(vec![]);
+                load.push(0);
+                mbs.len() - 1
+            });
+            mbs[m].push(wi);
+            load[m] += n;
+            match last.iter_mut().find(|p| p.0 == w.act) {
+                Some(p) => p.1 = m,
+                None => last.push((w.act, m)),
+            }
+        }
+        let mbs: Vec<Vec<usize>> = mbs.into_iter().filter(|v| !v.is_empty()).collect();
+        let mut batches = vec![];
+        let mut outs_map: Vec<Vec<usize>> = vec![];
+        for mb in &mbs {
+            let mut b = Batch::default();
+            let mut om = vec![];
+            for &wi in mb {
+                let w = &works[wi];
+                let res = kv.seq(active[w.act].seq).res.expect("active sequence not resident");
+                for (k, &t) in w.toks.iter().enumerate() {
+                    b.rows.push((res, (w.pos + k) as u32, t));
+                }
+                if w.want {
+                    b.outs.push(b.rows.len() - 1);
+                    om.push(wi);
+                }
+            }
+            debug_assert!(b.outs.len() <= NOUT);
+            batches.push(b);
+            outs_map.push(om);
+        }
+        // L-005: when every wanted output row of the tick can be sampled exactly from the device's top-32
+        // candidates, run the candidate path (no 800 KB of logits per row over PCIe / through the host)
+        let use_cands = e.topk && (0..batches.len()).all(|m| outs_map[m].iter().all(|&wi| cands_ok(&active[works[wi].act])));
+        enum Lg {
+            Full(Vec<Vec<Vec<f32>>>),
+            Cands(Vec<Vec<Vec<(u32, f32)>>>),
+        }
+        // an attached sequence's committed passes must carry the drafter side passes: run them with spec=1 (the
+        // batches hold only the attached res while attached); a full-logits tick cannot (run() has no inject), so
+        // detach first (flushes any pending conv rewind).
+        let spec_pass = if e.spec.is_some() && use_cands { 1u8 } else { 0u8 };
+        if e.spec.is_some() && spec_pass == 0 {
+            e.spec_off()?;
+            for a in active.iter_mut() {
+                a.spec = false;
+            }
+        }
+        if spec_pass == 1 {
+            debug_assert!(batches.iter().all(|b| b.rows.iter().all(|r| Some(r.0) == kv.seq(active[works[0].act].seq).res)));
+        }
+        let mut logits = match if use_cands {
+            if spec_pass == 1 {
+                batches.iter().map(|b| e.run_cands_spec(b, 1)).collect::<Result<Vec<_>>>().map(Lg::Cands)
+            } else {
+                e.run_many_cands(&batches).map(Lg::Cands)
+            }
+        } else {
+            e.run_many(&batches).map(Lg::Full)
+        } {
+            Ok(l) => l,
+            Err(err) => {
+                eprintln!("[serve] forward failed: {err:#}");
+                for a in active.iter_mut() {
+                    let _ = a.job.out.send(Err(format!("engine error: {err:#}")));
+                    a.done = true;
+                }
+                finish_done(&mut kv, &mut active);
+                return Err(err);
+            }
+        };
+        // the fed tokens are now cached
+        for w in &works {
+            let a = &mut active[w.act];
+            let s = kv.seq_mut(a.seq);
+            debug_assert_eq!(s.tokens.len(), w.pos);
+            s.tokens.extend_from_slice(&w.toks);
+            if a.pending.is_some() && w.toks.len() == 1 && w.want && a.fed >= a.job.prompt.len() {
+                a.pending = None;
+            } else {
+                a.fed = w.pos + w.toks.len();
+            }
+        }
+        if spec_pass == 1 {
+            // the drafter's context KV covers all committed rows of the pass; its last row is the next f_rnn source
+            let nrows: usize = batches.iter().map(|b| b.rows.len()).sum();
+            e.spec_note_pass(nrows);
+        }
+        // checkpoints at turn starts and at the end of the prompt
+        for w in &works {
+            let a = &active[w.act];
+            let at = w.pos + w.toks.len();
+            let is_ck = [a.job.prev_turn_start, a.job.turn_start].contains(&Some(at)) || (at == a.job.prompt.len() && a.generated.is_empty());
+            if is_ck {
+                let _ = kv.checkpoint(&e, a.seq);
+            }
+        }
+        // sample
+        match &mut logits {
+            Lg::Full(ls) => {
+                for (m, om) in outs_map.iter().enumerate() {
+                    for (k, &wi) in om.iter().enumerate() {
+                        let ai = works[wi].act;
+                        // L-004: take the row instead of cloning it (one 800 KB logits buffer per row and step)
+                        let mut lg = std::mem::take(&mut ls[m][k]);
+                        let a = &mut active[ai];
+                        if a.t1.is_none() {
+                            a.t1 = Some(Instant::now());
+                        }
+                        match sample_next(a, &mut lg) {
+                            Ok(Some(t)) => a.pending = Some(t),
+                            Ok(None) => a.done = true,
+                            Err(err) => {
+                                let _ = a.job.out.send(Err(format!("{err:#}")));
+                                a.done = true;
+                            }
+                        }
+                    }
+                }
+            }
+            Lg::Cands(cs) => {
+                for (m, om) in outs_map.iter().enumerate() {
+                    for (k, &wi) in om.iter().enumerate() {
+                        let ai = works[wi].act;
+                        let cands = std::mem::take(&mut cs[m][k]);
+                        let a = &mut active[ai];
+                        if a.t1.is_none() {
+                            a.t1 = Some(Instant::now());
+                        }
+                        match sample_next_cands(a, &cands) {
+                            Ok(Some(t)) => a.pending = Some(t),
+                            Ok(None) => a.done = true,
+                            Err(err) => {
+                                let _ = a.job.out.send(Err(format!("{err:#}")));
+                                a.done = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        finish_done(&mut kv, &mut active);
+    }
+}
+
+/// L-005: whether this job's next token can be sampled exactly from the device's top-32 candidates: no grammar
+/// constraint and no logprobs (they need the full row), and either the sampler-sdk's `cands_exact` condition
+/// (temperature > 0, top-k, only non-positive biases, no penalties) or greedy with no biases / penalties (then the
+/// candidates' first entry is the row's argmax, ties by lower id on both sides).
+fn cands_ok(a: &Active) -> bool {
+    let job = &a.job;
+    let p = &job.params;
+    if job.n_probs > 0 || job.constraint.lock().unwrap().is_some() {
+        return false;
+    }
+    if p.temperature <= 0.0 {
+        p.logit_bias.is_empty() && p.presence_penalty == 0.0 && p.frequency_penalty == 0.0 && p.repetition_penalty == 1.0
+    } else {
+        bespoke_serve::sampler::cands_exact(p)
+    }
+}
+
+/// Sample the next token of `a` from the row's device-reduced top-32 candidates (`cands_ok`);
+/// Some(token) to continue, None when the job is finished.
+fn sample_next_cands(a: &mut Active, cands: &[(u32, f32)]) -> Result<Option<u32>> {
+    let job = &a.job;
+    let pos = (job.prompt.len() + a.generated.len()) as u64;
+    let tok = if job.params.temperature <= 0.0 {
+        cands[0].0
+    } else {
+        let d = bespoke_serve::sampler::dist_cands(cands, &job.params);
+        bespoke_serve::sampler::draw(&d, bespoke_serve::sampler::uniform(job.params.seed, pos))
+    };
+    if job.stop_ids.contains(&tok) {
+        return Ok(None);
+    }
+    a.generated.push(tok);
+    if job.out.send(Ok(tok)).is_err() || a.generated.len() >= job.max_tokens {
+        return Ok(None);
+    }
+    Ok(Some(tok))
+}
+
+/// Sample the next token of `a` from `logits`; Some(token) to continue, None when the job is finished.
+fn sample_next(a: &mut Active, logits: &mut [f32]) -> Result<Option<u32>> {
+    let job = &a.job;
+    let mut cons = job.constraint.lock().unwrap();
+    if let Some(c) = cons.as_mut() {
+        c.mask(logits)?;
+    }
+    let pos = (job.prompt.len() + a.generated.len()) as u64;
+    let tok = bespoke_serve::sampler::sample(logits, &job.params, &a.generated, pos);
+    if job.n_probs > 0 {
+        job.probs.lock().unwrap().push(top_logprobs(logits, job.n_probs));
+    }
+    if job.stop_ids.contains(&tok) {
+        return Ok(None);
+    }
+    if let Some(c) = cons.as_mut() {
+        c.commit(tok)?;
+    }
+    a.generated.push(tok);
+    if job.out.send(Ok(tok)).is_err() || a.generated.len() >= job.max_tokens {
+        return Ok(None);
+    }
+    Ok(Some(tok))
+}
+
+/// L-006: one speculative round of the attached job: draft `w` tokens from the pending `anchor` at position
+/// `pos0`, verify them (plus the anchor row) in one target pass, then emit the accepted prefix and the
+/// replacement / bonus token. Greedy (temperature 0) accepts on `cands[j][0] == draft_j`; sampled rounds use
+/// the sampler's spec_accept coupling (bonus drawn like `sample_next_cands` would). The verify batch commits
+/// the anchor plus the accepted drafts as sequence tokens; the pending token becomes the round's last output.
+fn spec_round(e: &mut Engine, kv: &mut Kv, a: &mut Active, res: usize, anchor: u32, pos0: usize, w: usize) -> Result<()> {
+    let drafts = e.spec_draft_round(anchor, pos0, w)?;
+    let mut rows = vec![(res, pos0 as u32, anchor)];
+    rows.extend((0..w).map(|j| (res, (pos0 + 1 + j) as u32, drafts[j])));
+    let outs: Vec<usize> = (0..w + 1).collect();
+    let cands = e.run_cands_spec(&Batch { rows, outs }, 2)?;
+    if a.t1.is_none() {
+        a.t1 = Some(Instant::now());
+    }
+    let greedy = a.job.params.temperature <= 0.0;
+    let mut accepted = 0usize;
+    let mut final_tok = 0u32;
+    if greedy {
+        while accepted < w {
+            let pick = cands[accepted][0].0;
+            if pick == drafts[accepted] {
+                accepted += 1;
+            } else {
+                final_tok = pick;
+                break;
+            }
+        }
+        if accepted == w {
+            final_tok = cands[w][0].0;
+        }
+    } else {
+        while accepted < w {
+            let gp = (a.job.prompt.len() + a.generated.len() + accepted) as u64;
+            let p = bespoke_serve::sampler::dist_cands(&cands[accepted], &a.job.params);
+            let u = bespoke_serve::sampler::uniform(a.job.params.seed, gp);
+            let ur = bespoke_serve::sampler::uniform(a.job.params.seed, gp + (1u64 << 32));
+            match bespoke_serve::sampler::spec_accept(&p, &[(drafts[accepted], 1.0)], drafts[accepted], u, ur) {
+                None => accepted += 1,
+                Some(t) => {
+                    final_tok = t;
+                    break;
+                }
+            }
+        }
+        if accepted == w {
+            let gp = (a.job.prompt.len() + a.generated.len() + accepted) as u64;
+            let p = bespoke_serve::sampler::dist_cands(&cands[w], &a.job.params);
+            final_tok = bespoke_serve::sampler::draw(&p, bespoke_serve::sampler::uniform(a.job.params.seed, gp));
+        }
+    }
+    // emit the accepted drafts, then the replacement / bonus (same stop / disconnect / max_tokens semantics
+    // as `sample_next_cands`); `k` counts the accepted drafts actually emitted (feeds into the sequence tokens)
+    let mut k = 0usize;
+    let mut cont = true;
+    for j in 0..accepted {
+        let t = drafts[j];
+        if a.job.stop_ids.contains(&t) {
+            cont = false;
+            break;
+        }
+        a.generated.push(t);
+        k += 1;
+        if a.job.out.send(Ok(t)).is_err() || a.generated.len() >= a.job.max_tokens {
+            cont = false;
+            break;
+        }
+    }
+    if cont {
+        if a.job.stop_ids.contains(&final_tok) {
+            cont = false;
+        } else {
+            a.generated.push(final_tok);
+            if a.job.out.send(Ok(final_tok)).is_err() || a.generated.len() >= a.job.max_tokens {
+                cont = false;
+            }
+        }
+    }
+    {
+        let s = kv.seq_mut(a.seq);
+        debug_assert_eq!(s.tokens.len(), pos0);
+        s.tokens.push(anchor);
+        s.tokens.extend_from_slice(&drafts[..k]);
+    }
+    e.spec_after_round(w + 1, k);
+    a.draft_n += w;
+    a.draft_acc += accepted;
+    if cont {
+        a.pending = Some(final_tok);
+    } else {
+        a.done = true;
+    }
+    Ok(())
+}
+
+fn finish_done(kv: &mut Kv, active: &mut Vec<Active>) {
+    let mut i = 0;
+    while i < active.len() {
+        if !active[i].done {
+            i += 1;
+            continue;
+        }
+        let a = active.swap_remove(i);
+        let t2 = Instant::now();
+        let t1 = a.t1.unwrap_or(t2);
+        let st = JobStats {
+            prompt_tokens: a.job.prompt.len(),
+            reused_tokens: a.reused,
+            generated: a.generated.len(),
+            prompt_ms: (t1 - a.t0).as_secs_f64() * 1e3,
+            predicted_ms: (t2 - t1).as_secs_f64() * 1e3,
+            draft_n: a.draft_n,
+            draft_accepted: a.draft_acc,
+        };
+        // token-id trace for A/B-ing the candidate sampling path against the full-logits path (CHERRY_DBG_TOKENS=1)
+        if std::env::var("CHERRY_DBG_TOKENS").is_ok() {
+            let ids: Vec<String> = a.generated.iter().map(|t| t.to_string()).collect();
+            eprintln!("dbg-tokens {}", ids.join(","));
+        }
+        eprintln!(
+            "job: prompt {} (reused {}, prefill {:.2}s = {:.1} t/s), generated {} in {:.2}s = {:.1} t/s, drafted {} accepted {}",
+            st.prompt_tokens,
+            st.reused_tokens,
+            st.prompt_ms / 1e3,
+            (st.prompt_tokens - st.reused_tokens) as f64 * 1e3 / st.prompt_ms.max(1e-9),
+            st.generated,
+            st.predicted_ms / 1e3,
+            st.generated as f64 * 1e3 / st.predicted_ms.max(1e-9),
+            st.draft_n,
+            st.draft_accepted
+        );
+        *a.job.stats.lock().unwrap() = Some(st.clone());
+        bespoke_serve::contract::record(&st, a.job.out.is_closed());
+        let s = kv.seq_mut(a.seq);
+        s.busy = false;
+        s.last_used = Instant::now();
+    }
+}
+
+/// Pick (or create) the sequence for a job, make it resident and roll it back to the reusable prefix.
+fn admit(e: &mut Engine, kv: &mut Kv, o: &Opts, job: Job) -> std::result::Result<Active, (Job, anyhow::Error)> {
+    let t0 = Instant::now();
+    let limit = job.prompt.len().saturating_sub(1);
+    // 1. an idle conversation this prompt extends: continue it
+    let mut cont: Option<(usize, usize)> = None;
+    // 2. a checkpoint (any sequence, busy or not) at a prefix of this prompt: fork from it
+    let mut fork: Option<(usize, usize)> = None;
+    // 3. an idle sequence sharing a prefix: take it over (rolling back)
+    let mut take: Option<(usize, usize)> = None;
+    for (i, s) in kv.seqs.iter().enumerate() {
+        let Some(s) = s else { continue };
+        let l = lcp(&s.tokens, &job.prompt).min(limit);
+        if !s.busy && s.parked.is_none() || !s.busy {
+            if l == s.tokens.len() && l >= 16 && cont.is_none_or(|(_, bl)| l > bl) {
+                cont = Some((i, l));
+            }
+            if take.is_none_or(|(_, bl)| l > bl) {
+                take = Some((i, l));
+            }
+        }
+        if s.parked.is_none() {
+            if let Some(c) = s.ckpts.iter().filter(|c| c.pos <= l && c.pos >= 16).max_by_key(|c| c.pos) {
+                if fork.is_none_or(|(_, bp)| c.pos > bp) {
+                    fork = Some((i, c.pos));
+                }
+            }
+        }
+    }
+    let fork_better = match (cont, fork) {
+        (Some((_, cl)), Some((_, fp))) => fp > cl,
+        (None, Some(_)) => true,
+        _ => false,
+    };
+    if fork_better {
+        let (src, pos) = fork.unwrap();
+        let r = (|| -> Result<usize> {
+            let r = match kv.free_res() {
+                Some(r) => r,
+                None => {
+                    let v = lru_idle(kv, |s| s.res.is_some()).ok_or_else(|| anyhow::anyhow!("no free sequence slot"))?;
+                    if !kv.park(e, v)? {
+                        kv.drop_seq(v);
+                    }
+                    kv.free_res().ok_or_else(|| anyhow::anyhow!("no free sequence slot"))?
+                }
+            };
+            kv.fork(e, src, pos, r)
+        })();
+        match r {
+            Ok(seq) => {
+                kv.seq_mut(seq).busy = true;
+                if let Some(p) = &job.progress {
+                    p(pos, job.prompt.len());
+                }
+                eprintln!("[serve] forked {pos} tokens from sequence {src}");
+                return Ok(Active { job, seq, fed: pos, reused: pos, generated: vec![], pending: None, t0, t1: None, done: false, spec: false, draft_n: 0, draft_acc: 0 });
+            }
+            Err(err) => eprintln!("[serve] fork failed ({err:#}), falling back"),
+        }
+    }
+    let best = cont.or(take);
+    let seq = match best {
+        Some((i, l)) if l >= 16 => i,
+        _ => {
+            // a new sequence; drop the least recently used idle ones beyond the cap
+            let live = kv.seqs.iter().filter(|s| s.is_some()).count();
+            if live >= o.max_seqs {
+                if let Some(v) = lru_idle(kv, |_| true) {
+                    kv.drop_seq(v);
+                }
+            }
+            kv.new_seq()
+        }
+    };
+    kv.seq_mut(seq).busy = true;
+    let r = (|| -> Result<usize> {
+        // resident slot
+        if kv.seq(seq).res.is_none() {
+            let r = match kv.free_res() {
+                Some(r) => r,
+                None => {
+                    let v = lru_idle(kv, |s| s.res.is_some()).ok_or_else(|| anyhow::anyhow!("no free sequence slot"))?;
+                    if !kv.park(e, v)? {
+                        kv.drop_seq(v);
+                    }
+                    kv.free_res().ok_or_else(|| anyhow::anyhow!("no free sequence slot"))?
+                }
+            };
+            if kv.seq(seq).parked.is_some() {
+                // pages first: park others if the pool is short
+                let need = kv.seq(seq).parked.as_ref().unwrap().pages.len();
+                while kv.free_pages.len() < need {
+                    let Some(v) = lru_idle(kv, |s| s.res.is_some() && !s.pages.is_empty()) else { break };
+                    if !kv.park(e, v)? {
+                        kv.drop_seq(v);
+                    }
+                }
+                kv.unpark(e, seq, r)?;
+            } else {
+                kv.attach(e, seq, r)?;
+            }
+        }
+        // reusable prefix
+        let l = lcp(&kv.seq(seq).tokens, &job.prompt).min(limit);
+        if l < kv.seq(seq).tokens.len() {
+            kv.rollback(e, seq, l)
+        } else {
+            Ok(l)
+        }
+    })();
+    match r {
+        Ok(fed) => {
+            if let Some(p) = &job.progress {
+                p(fed, job.prompt.len());
+            }
+            Ok(Active { job, seq, fed, reused: fed, generated: vec![], pending: None, t0, t1: None, done: false, spec: false, draft_n: 0, draft_acc: 0 })
+        }
+        Err(err) => {
+            kv.seq_mut(seq).busy = false;
+            Err((job, err))
+        }
+    }
+}
+
+fn lru_idle(kv: &Kv, f: impl Fn(&bespoke_cherry_inkling2::kv::Seq) -> bool) -> Option<usize> {
+    kv.seqs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| s.as_ref().map(|s| (i, s)))
+        .filter(|(_, s)| !s.busy && f(s))
+        .min_by_key(|(_, s)| s.last_used)
+        .map(|(i, _)| i)
+}
+
+/// Reserve pages for sequence `s` up to `need` positions, parking (or dropping) idle sequences when the pool is short.
+fn reserve_or_park(e: &mut Engine, kv: &mut Kv, _active: &[Active], s: usize, need: usize) -> Result<()> {
+    loop {
+        match kv.reserve(e, s, need) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                let Some(v) = lru_idle(kv, |x| !x.pages.is_empty()) else { return Err(err) };
+                if kv.seq(v).res.is_some() {
+                    if !kv.park(e, v)? {
+                        kv.drop_seq(v);
+                    }
+                } else {
+                    kv.drop_seq(v);
+                }
+            }
+        }
+    }
+}

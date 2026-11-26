@@ -1,0 +1,115 @@
+#version 460
+// Deterministic top-K selection over the mid-region scores (engine LOG L-009), one workgroup per
+// (slot*8+g, row). Scores are f32; the K-th largest is located with a 10/10/12-bit histogram
+// chain in LDS (1024 + 1024 + 4096 u32 bins = 24 KB) and every unit >= that value is selected
+// (all exact ties included), so the selected set is a pure function of the scores (bit-exact).
+// Units are 32-key blocks (unit32=1, Methods A/A2/C) or 8-key centroids (unit32=0, Method B8);
+// the mask always has one bit per 8-key sub-block (4 bits set together at 32-key granularity).
+// Sink units (the first page, 256 keys) are forced selected; units beyond the mid region are not
+// in the mask (attn3 reads keys >= nunits * U exactly). A donor slot redirects the score read
+// (IndexCache cross-slot reuse); the mask is written under the real slot.
+#include "common.glsl"
+#include "sparse.glsl"
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t score, mask, tick;
+    uint frac_bits, method, unit32, donor;   // frac_bits: f32 bits of the fraction; donor: slot or 0xFFFFFFFF
+} p;
+shared uint H1[1024];
+shared uint H2[1024];
+shared uint H3[4096];
+shared uint SEL[1024];
+shared uint TH[5];
+
+uint sortable(uint u) { return u ^ ((u >> 31) | 0x80000000u); }   // order-preserving f32 -> u32
+
+void main() {
+    uint sg = gl_WorkGroupID.x, r = gl_WorkGroupID.y;
+    if (r >= tick_n(p.tick)) return;
+    uint t = gl_LocalInvocationID.x;
+    uint g = sg & 7u;
+    uint U = p.unit32 != 0u ? 32u : 8u;                    // keys per unit
+    uint nforced = 256u / U;                               // sink page in units
+    uint pos = row_pos(p.tick, r);
+    uint mid_end = pos + 1u > SP_WRECENT ? (pos + 1u - SP_WRECENT) : 0u;
+    uint nunits = mid_end / U;                             // units fully below the recent window
+    uint nelig = nunits > nforced ? nunits - nforced : 0u;
+    float frac = uintBitsToFloat(p.frac_bits);
+    uint target = uint(frac * float(nunits) + 0.5);        // budget over the mid region
+    uint K = target > nforced ? min(target - nforced, nelig) : 0u;
+    uint sgsel = p.donor == 0xFFFFFFFFu ? sg : ((p.donor & 7u) * 8u + g);
+    uint64_t sc = p.score + (uint64_t(r) * 64u + sgsel) * (32768ul * 4ul);
+    uint64_t mk = p.mask + (uint64_t(r) * 64u + sg) * (1024ul * 4ul);
+    for (uint i = t; i < 1024u; i += 256u) { H1[i] = 0u; H2[i] = 0u; SEL[i] = 0u; }
+    for (uint i = t; i < 4096u; i += 256u) H3[i] = 0u;
+    barrier();
+    if (K == 0u) {
+        // nothing selectable: the mask keeps just the sink page (or is empty when there is no mid region)
+        for (uint w = t; w < 1024u; w += 256u)
+            U32(mk).v[w] = w == 0u && nunits > 0u ? 0xFFFFFFFFu : 0u;   // word 0 = the sink page's 32 sub-blocks
+        return;
+    }
+    for (uint u = nforced + t; u < nunits; u += 256u) {
+        uint v = sortable(floatBitsToUint(F32(sc).v[u * 4u + 3u]));
+        atomicAdd(H1[v >> 22], 1u);
+    }
+    barrier();
+    if (t == 0u) {   // descending scans: once per workgroup, trivially deterministic; TH = b1, b2, b3, need2, need3
+        uint cum = 0u;
+        for (uint b = 1024u; b-- > 0u;) {
+            if (cum + H1[b] >= K) { TH[0] = b; TH[3] = K - cum; break; }   // need2: units still wanted inside bin b1
+            cum += H1[b];
+        }
+    }
+    barrier();
+    uint b1 = TH[0];
+    for (uint u = nforced + t; u < nunits; u += 256u) {
+        uint v = sortable(floatBitsToUint(F32(sc).v[u * 4u + 3u]));
+        if ((v >> 22) == b1) atomicAdd(H2[(v >> 12) & 0x3FFu], 1u);
+    }
+    barrier();
+    if (t == 0u) {
+        uint need2 = TH[3], cum = 0u;
+        for (uint b = 1024u; b-- > 0u;) {
+            if (cum + H2[b] >= need2) { TH[1] = b; TH[4] = need2 - cum; break; }
+            cum += H2[b];
+        }
+    }
+    barrier();
+    uint p20 = (b1 << 10) | TH[1];
+    for (uint u = nforced + t; u < nunits; u += 256u) {
+        uint v = sortable(floatBitsToUint(F32(sc).v[u * 4u + 3u]));
+        if ((v >> 12) == p20) atomicAdd(H3[v & 0xFFFu], 1u);
+    }
+    barrier();
+    if (t == 0u) {
+        uint need3 = TH[4], cum = 0u;
+        for (uint b = 4096u; b-- > 0u;) {
+            if (cum + H3[b] >= need3) { TH[2] = b; break; }
+            cum += H3[b];
+        }
+    }
+    barrier();
+    uint b3 = TH[2];
+    // select all v with (v>>12) > p20, or == p20 and (v & 0xFFF) >= b3 (boundary ties included)
+    for (uint u = nforced + t; u < nunits; u += 256u) {
+        uint v = sortable(floatBitsToUint(F32(sc).v[u * 4u + 3u]));
+        if ((v >> 12) > p20 || ((v >> 12) == p20 && (v & 0xFFFu) >= b3))
+            atomicOr(SEL[(u - nforced) >> 5u], 1u << ((u - nforced) & 31u));
+    }
+    barrier();
+    // write the mask words: unit u -> bits [(u*U)>>3 .. (u*U+U-1)>>3]; units < nforced forced
+    for (uint w = t; w < 1024u; w += 256u) {
+        uint bits = 0u;
+        // word w covers mask bits [32w, 32w+32) = 8-key sub-blocks; unit u covers sub-blocks [u*(U/8), +U/8)
+        uint sub0 = w * 32u, nu = U / 8u;
+        for (uint j = 0u; j < 32u; j += nu) {
+            uint u = (sub0 + j) / nu;
+            if (u >= nunits) break;
+            uint bit = u < nforced ? 1u : ((SEL[(u - nforced) >> 5u] >> ((u - nforced) & 31u)) & 1u);
+            for (uint k = 0u; k < nu; ++k) bits |= bit << (j + k);
+        }
+        U32(mk).v[w] = bits;
+    }
+}

@@ -1,0 +1,165 @@
+#version 460
+// Seal one 128-token x 128-channel KVarN tile (engine LOG L-007): reconstruct the exact bf16 rows, balance them
+// with 16 Sinkhorn dual-axis RMS iterations (recorded in col_s / row_s), quantize per column (K) or per row (V)
+// to N bits and pack the codes + axes into the pool page.
+// Source of each row (post-qkvr, already rotated): positions < base come from the bf16 recent-token tail ring;
+// positions >= base are this pass's rows, read as f32 from the exact K / V scratch (a pass may write more
+// tokens than the ring holds, so the just-produced tokens are sealed from the source, not the ring).
+// Workgroup (tile t0 + x, kv head y, plane z): 256 threads; z = 0 is the K tile (per-channel axes), z = 1 the V
+// tile (per-token axes). Dispatched by the engine after a committed pass for every newly complete tile.
+#include "kv.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t tail, pool, page_bytes, slot_off, pt, k, v;   // pt: page table row of the sequence; k/v: exact rows [pass rows][1024]
+    uint tail_cap, t0, slot, res, tslot, tres, base, r0;
+    uint gauge;           // 1: fold the Sinkhorn gauge drift into the geometric mean of row_s / col_s before the f16 casts
+} p;
+shared uint16_t M[128][129];   // the balancing matrix (f16 rounds; odd stride avoids LDS bank conflicts)
+shared float AUX[2][128];      // column sums, then min / step
+shared float row_s[128], col_s[128];
+
+uint16_t hpack16(float x) { return uint16_t(packHalf2x16(vec2(x, 0.0)) & 0xFFFFu); }
+float hunpack(uint16_t h) { return unpackHalf2x16(uint(h)).x; }
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint tile_no = p.t0 + gl_WorkGroupID.x, kvh = gl_WorkGroupID.y, kv = gl_WorkGroupID.z;
+    uint f = kv == 0u ? KQ : VQ;
+    if (!kvn_fmt(f)) return;   // the engine only dispatches KVarN slots; a plain-format plane of a mixed slot idles
+    uint N = kv_nbits(f), mask = (1u << N) - 1u;
+    uint pos0 = tile_no * 128u;
+    // tail row base of tile position (pos0 + r)
+    Cache c = Cache(p.pool, p.page_bytes, p.slot_off, 0u, p.slot, 0u, 0u);
+    uint64_t tile = kvn_tile(c, p.pt, kv, pos0 + 64u, kvh);
+    uint64_t tail_res = uint64_t(p.res) * p.tres + uint64_t(p.tslot) * (2u * p.tail_cap * 1024u) + kv * (p.tail_cap * 1024u);
+    // load the 128 x 128 tile: thread (row r = t >> 1, half cols h = t & 1) takes 64 columns. Each row comes from
+    // the exact source scratch if its position is in this pass (>= base) or from the bf16 tail ring if older.
+    {
+        uint r = t >> 1u, h = t & 1u;
+        uint c0 = h * 64u;
+        uint pos = pos0 + r;
+        if (pos >= p.base) {
+            uint row = p.r0 + (pos - p.base);
+            F32 s = F32((kv == 0u ? p.k : p.v) + (uint64_t(row) * 1024u + kvh * 128u + c0) * 4u);
+            for (uint i = 0u; i < 64u; ++i) M[r][c0 + i] = hpack16(s.v[i]);
+        } else {
+            uint idx = pos % p.tail_cap;
+            uint64_t rowb = tail_res + uint64_t(idx) * 1024u + kvh * 128u;
+            for (uint i = 0u; i < 32u; ++i) {
+                uint pr = U32(p.tail + (rowb + c0 + 2u * i) * 2u).v[0];
+                float lo = uintBitsToFloat((pr & 0xFFFFu) << 16), hi = uintBitsToFloat(pr & 0xFFFF0000u);
+                M[r][c0 + 2u * i] = hpack16(lo);
+                M[r][c0 + 2u * i + 1u] = hpack16(hi);
+            }
+        }
+        if (t < 128u) { row_s[t] = 1.0; col_s[t] = 1.0; }
+    }
+    barrier();
+    // Sinkhorn dual-axis RMS balancing
+    for (uint it = 0u; it < 16u; ++it) {
+        uint cc = t & 127u, h = t >> 7u;
+        float ss = 0.0;
+        for (uint r0 = 0u; r0 < 64u; ++r0) { float x = hunpack(M[h * 64u + r0][cc]); ss += x * x; }
+        AUX[h][cc] = ss;
+        barrier();
+        if (t < 128u) {
+            float rms = sqrt((AUX[0][t] + AUX[1][t]) / 128.0 + 1e-8);
+            col_s[t] *= rms;
+            AUX[0][t] = rms;
+        }
+        barrier();
+        {   // divide the columns: thread (row r = t & 127, col half h = t >> 7)
+            uint r = t & 127u;
+            for (uint e = 0u; e < 64u; ++e) { uint cj = (t >> 7u) * 64u + e; M[r][cj] = hpack16(hunpack(M[r][cj]) / AUX[0][cj]); }
+        }
+        barrier();
+        if (t < 128u) {
+            float s2 = 0.0;
+            for (uint cj = 0u; cj < 128u; ++cj) { float x = hunpack(M[t][cj]); s2 += x * x; }
+            float rms = sqrt(s2 / 128.0 + 1e-8);
+            row_s[t] *= rms;
+            AUX[1][t] = rms;
+        }
+        barrier();
+        {   // divide the rows
+            uint r = t & 127u;
+            float rms = AUX[1][r];
+            for (uint e = 0u; e < 64u; ++e) { uint cj = (t >> 7u) * 64u + e; M[r][cj] = hpack16(hunpack(M[r][cj]) / rms); }
+        }
+        barrier();
+    }
+    if (p.gauge != 0u) {
+        // gauge renormalization (L-008 recheck): 16 iterations let row_s / col_s drift by their own
+        // second-moment products; center the two gauges on their common geometric mean (col_s /= G,
+        // row_s *= G keeps K[t][c] = Ck[t] * (Ak[c] q + Bk[c]) and the V identity exact) so the f16
+        // axis casts (Bk, Ck, Av, Bv) live in one magnitude band. Deterministic: fixed reduction order.
+        AUX[0][t & 127u] = log2(col_s[t & 127u]);
+        AUX[1][t & 127u] = log2(row_s[t & 127u]);
+        barrier();
+        if (t == 0u) {
+            float lc = 0.0, lr = 0.0;
+            for (uint i = 0u; i < 128u; ++i) { lc += AUX[0][i]; lr += AUX[1][i]; }
+            AUX[0][0] = exp2(0.5 * (lc - lr) * (1.0 / 128.0));   // G: centers the two gauge means
+        }
+        barrier();
+        if (t < 128u) {
+            float G = AUX[0][0];
+            col_s[t] /= G;
+            row_s[t] *= G;
+        }
+        barrier();
+    }
+    // per-column (K) / per-row (V) affine quantization: the min goes to AUX[0][.], the step to AUX[1][.]
+    if (kv == 0u) {
+        if (t < 128u) {
+            float mn = 1e30, mx = -1e30;
+            for (uint r = 0u; r < 128u; ++r) { float x = hunpack(M[r][t]); mn = min(mn, x); mx = max(mx, x); }
+            float step = (mx - mn) / float(mask);
+            AUX[0][t] = mn;
+            AUX[1][t] = step;
+            F32(tile + uint64_t(2048u * N) + t * 4u).v[0] = col_s[t] * step;          // Ak[c] f32
+            U16(tile + uint64_t(2048u * N + 512u) + t * 2u).v[0] = hpack16(col_s[t] * mn);   // Bk[c] f16
+            U16(tile + uint64_t(2048u * N + 768u) + t * 2u).v[0] = hpack16(row_s[t]);        // Ck[t] f16
+        }
+    } else {
+        if (t < 128u) {
+            float mn = 1e30, mx = -1e30;
+            for (uint cj = 0u; cj < 128u; ++cj) { float x = hunpack(M[t][cj]); mn = min(mn, x); mx = max(mx, x); }
+            float step = (mx - mn) / float(mask);
+            AUX[0][t] = mn;
+            AUX[1][t] = step;
+            F32(tile + uint64_t(2048u * N) + t * 4u).v[0] = col_s[t];                 // Cv[c] f32
+            U16(tile + uint64_t(2048u * N + 512u) + t * 2u).v[0] = hpack16(row_s[t] * step); // Av[t] f16
+            U16(tile + uint64_t(2048u * N + 768u) + t * 2u).v[0] = hpack16(row_s[t] * mn);   // Bv[t] f16
+        }
+    }
+    barrier();
+    // pack the codes: thread (row r = t & 127, code half h = t >> 7) writes dwords [2hN .. 3hN) of its row
+    {
+        uint r = t & 127u, h = t >> 7u;
+        uint64_t wb = tile + uint64_t(r) * (N * 16u) + uint64_t(h) * (8u * N);
+        uint acc = 0u, sh = 0u, w = 0u;
+        for (uint e = 0u; e < 64u; ++e) {
+            uint cj = h * 64u + e;
+            float x = hunpack(M[r][cj]);
+            float mn = kv == 0u ? AUX[0][cj] : AUX[0][r];
+            float step = kv == 0u ? AUX[1][cj] : AUX[1][r];
+            uint q = 0u;
+            if (step != 0.0) {
+                float y = (x - mn) / step;
+                q = uint(clamp(int(sign(y) * floor(abs(y) + 0.5)), 0, int(mask)));
+            }
+            if (sh + N <= 32u) {
+                acc |= q << sh;
+                sh += N;
+                if (sh == 32u) { U32(wb + w * 4u).v[0] = acc; w += 1u; acc = 0u; sh = 0u; }
+            } else {
+                acc |= q << sh;
+                U32(wb + w * 4u).v[0] = acc;
+                w += 1u;
+                acc = q >> (32u - sh);
+                sh = sh + N - 32u;
+            }
+        }
+    }
+}

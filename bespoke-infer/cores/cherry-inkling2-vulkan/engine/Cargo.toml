@@ -1,0 +1,14 @@
+[package]
+name = "bespoke-cherry-inkling2"
+description = "cherry Inkling 2 Mini engine: one RX 6900 XT (gfx1030), single-pass forward, elastic paged KV, host tier"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ash = "0.38"
+half.workspace = true
+libc = "0.2"
+serde_json.workspace = true
+bespoke-sdk-weights = { path = "../../../sdk/weights" }
