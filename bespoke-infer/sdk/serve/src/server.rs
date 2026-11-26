@@ -847,6 +847,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/completion", post(crate::llamacpp::completion))
         .route("/v1/chat/completions", post(chat))
         .route("/v1/completions", post(completions))
+        // axum's default body limit is 2 MiB, which 413s any request carrying a large base64 image (a >1.5 MiB
+        // PNG screenshot mid-chat). The chat templates pass bodies straight through, so raise it to 64 MiB.
+        .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024))
         .with_state(state)
 }
 

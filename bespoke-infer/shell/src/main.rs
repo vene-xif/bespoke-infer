@@ -83,6 +83,9 @@ fn main() -> Result<()> {
         .route("/admin/cores/{name}/unload", post(admin_unload))
         .route("/admin/cores/{name}/health", get(admin_health))
         .route("/admin/metrics", get(admin_metrics))
+        // axum's default body limit is 2 MiB, which 413s any request carrying a large base64 image (a >1.5 MiB
+        // PNG screenshot mid-chat). The chat templates pass bodies straight through, so raise it to 64 MiB.
+        .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024))
         .with_state(app.clone());
     tokio::runtime::Runtime::new()?.block_on(async {
         let listener = tokio::net::TcpListener::bind(&addr).await?;
