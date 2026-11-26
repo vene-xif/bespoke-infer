@@ -701,3 +701,23 @@ none
   submissions on a different card.
 
 
+## L-014 · W7.1 prefill GEMM (Q4_K / Q5_K / Q6_K / Q8_0 / IQ4_XS) and selftest-gemm
+
+- **Date:** 2026-11-26
+- **Change:** `shaders/gemm2.comp` ports inkling2's dense GEMM tiling (128 rows × 128 tokens × K step 16,
+  256 threads, 8×8 accumulators per thread) to our push constants; X/Y are token-major f32 (`[T][K]`,
+  `[T][M]`, documented in the shader header). IQ4_XS uses our mmv6 decode with the 16-value codebook staged
+  in LDS. `dq.glsl` gains an overridable IQ4 codebook read and a corrected IQ4_XS nibble/part addressing
+  (`q = blk+8+16*sub+8*(part&1)`, `sh = 4*(part>>1)`; the old form failed the oracle at err ~1).
+  New `engine/src/gemm.rs` (`Gemm::record`) and `selftest_gemm::run` behind the `selftest-gemm` CLI command.
+  No MoE / split-K / dq16 / tick support: those stay in inkling's kernel.
+- **Result:** CHERRY `cargo build --release -p aux-sensenova-vulkan` clean. AUX1 card A, 3/3 fresh runs:
+  15/15 distinct (type, rows, cols) shapes PASS at T ∈ {1, 7, 64, 512}, worst rel err 5.36e-6 vs SDK
+  dequant + f64 dot, threshold 1e-4. At T=512: 76-3103 GFLOP/s per shape (1.4-57.6 % of 5.39 TFLOPS);
+  decode-weighted 13439.5 GFLOP / 5767.81 ms over 435 GEMMs/token = 2330 GFLOP/s = **43.23 %**
+  (runs 43.27 / 43.19 / 43.23 %, spread 0.18 %). `RADV_DEBUG=shaders` shows 1024 `v_mac_f32_e32` and
+  zero `v_mul_f32` / `v_add_f32` / `v_fma_f32` in every gemm2 hot block, including IQ4_XS. `selftest-mmv`
+  unchanged: 15/15 PASS, 47.42 % of the bandwidth ceiling.
+- **Verdict:** ADOPTED as an available kernel; not yet wired into the layer forward path (separate work item).
+  See kernel-kb `records/2026-11-26_gfx803-prefill-gemm_attempt01.md`.
+- **Commit:** n/a (supervisor commits)

@@ -31,6 +31,10 @@
 #define T_IQ4NL 3968u
 #define T_FP4 3984u
 uint tw(uint64_t tabs, uint i) { return U32(tabs).v[i]; }
+// Overridable codebook read for the IQ4 value tables (a shader can stage the 16 words in LDS, per mmv6).
+#ifndef DQ_IQ4_VALUE
+#define DQ_IQ4_VALUE(tabs, i) tf(tabs, i)
+#endif
 float tf(uint64_t tabs, uint i) { return uintBitsToFloat(U32(tabs).v[i]); }
 
 uint b8(uint64_t a) { return uint(U8(a).v[0]); }
@@ -93,9 +97,9 @@ void dq8(const uint fmt, uint64_t tabs, uint64_t row, uint u, out float w[8]) {
         uint part = u & 3u;
         uint ls = ((b8(blk + 4u + (sub >> 1u)) >> (4u * (sub & 1u))) & 15u) | (((b16(blk + 2u) >> (2u * sub)) & 3u) << 4);
         float dl = f16_at(blk) * float(int(ls) - 32);
-        uint64_t q = blk + 8u + 16u * sub + 4u * part;
-        uint sh = (part & 1u) * 4u;
-        for (uint j = 0u; j < 8u; ++j) w[j] = dl * tf(tabs, T_IQ4NL + ((b8(q + j) >> sh) & 15u));
+        uint64_t q = blk + 8u + 16u * sub + 8u * (part & 1u);
+        uint sh = (part >> 1u) * 4u;
+        for (uint j = 0u; j < 8u; ++j) w[j] = dl * DQ_IQ4_VALUE(tabs, T_IQ4NL + ((b8(q + j) >> sh) & 15u));
     } else if (fmt == FMT_NVFP4) {
         uint64_t blk = row + uint64_t(u >> 3) * 36u;
         uint s = (u & 7u) >> 1;

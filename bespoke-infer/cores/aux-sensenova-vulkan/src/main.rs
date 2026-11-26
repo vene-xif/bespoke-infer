@@ -61,6 +61,15 @@ enum Cmd {
         #[arg(long, value_name = "GGUF")]
         model: PathBuf,
     },
+    /// Selftest GEMM: prefill GEMM vs CPU dequant/f64 dot for every distinct shape; timing at --t tokens.
+    SelftestGemm {
+        #[arg(long, default_value = "06:00.0")]
+        device: String,
+        #[arg(long, value_name = "GGUF")]
+        model: PathBuf,
+        #[arg(long, default_value_t = 512)]
+        t: usize,
+    },
     /// Compare the single-token GDN attention sublayer against the fork's per-position activation dumps.
     LayerCheck {
         #[arg(long, default_value = "06:00.0")]
@@ -159,6 +168,7 @@ fn main() -> Result<()> {
         Cmd::LoadCheck { device, model, samples } => bespoke_aux_sensenova::weights::load_check(&device, &model, samples),
         Cmd::PoolCheck { device, model, ctx, chunk } => bespoke_aux_sensenova::pools::pool_check(&device, &model, ctx, chunk),
         Cmd::SelftestMmv { device, model } => bespoke_aux_sensenova::selftest::run(&device, &model),
+        Cmd::SelftestGemm { device, model, t } => bespoke_aux_sensenova::selftest_gemm::run(&device, &model, t),
         Cmd::LayerCheck { device, model, refs, layers, part } => {
             let list = parse_layers(&layers)?;
             match part.as_str() {

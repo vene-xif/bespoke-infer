@@ -1,0 +1,123 @@
+#version 460
+// Prefill GEMM: Y[token][row] = W[row][:] · X[token][:], for T tokens in one chunk.
+//
+// Activation layout (both X and Y are f32, token-major):
+//   X[token * p.ldx + k]    with p.ldx = K (contiguous K per token),
+//   Y[token * p.ldy + row]  with p.ldy = M (contiguous rows per token).
+// This is the layout the layer code produces for a chunk; T <= TN is not required (grid.y tiles the tokens).
+//
+// Inkling's gemm2 tiling, dense path only: 256 threads = TX (16) threads along M × TY (16) along tokens;
+// each thread owns RM=8 rows (groups of 4 at g*4*TX + 4*tx) × RN=8 tokens (two vec4), so one workgroup
+// covers TM=128 rows × TN=128 tokens. K advances by TK=16; a weight unit (8 values) is decoded once per
+// workgroup by one thread into LDS and reused by all tokens. Inner products are `acc += a * b` so ACO emits
+// v_mac_f32 (kernel-kb 2026-11-25_gfx803-fma-vs-mac-peak). IQ4_XS uses our mmv6 decode; its 16-value
+// codebook is staged in LDS once per workgroup, as in mmv6. MoE, split-K, dq16, tick and knock-outs are
+// not part of this kernel; P9 tunes tile sizes if needed.
+#define DQ_IQ4_VALUE(tabs, i) iq4w(i)
+shared uint IQ4W[16]; // f32 bits of the 16 IQ4_NL values, staged once per workgroup
+float iq4w(uint i) { return uintBitsToFloat(IQ4W[i - 3968u]); } // T_IQ4NL in dq.glsl
+#include "dq.glsl"
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint FMT = 3u;
+layout(constant_id = 1) const uint TX = 16u;    // threads along M (TM = RM * TX)
+layout(constant_id = 2) const uint RM = 8u;     // rows per thread
+layout(constant_id = 3) const uint RN = 8u;     // tokens per thread (two vec4)
+layout(constant_id = 4) const uint TK = 16u;    // K step
+const uint TY = 256u / TX;
+const uint TM = RM * TX;
+const uint TN = RN * TY;
+shared vec4 Wt[TK][TM / 4u];
+shared vec4 Xt[TK][TN / 4u];
+
+layout(push_constant, scalar) uniform P {
+    uint64_t w, x, y, tabs;
+    uint row_bytes, K, M, T, ldx, ldy;
+} p;
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint m0 = gl_WorkGroupID.x * TM;
+    uint off = gl_WorkGroupID.y * TN;
+    if (m0 >= p.M || off >= p.T) return;   // uniform per workgroup: no barrier divergence
+    uint tx = t % TX, ty = t / TX;
+    uint n_tok = min(TN, p.T - off);
+    float acc[RM][RN];
+    for (uint i = 0u; i < RM; ++i) for (uint j = 0u; j < RN; ++j) acc[i][j] = 0.0;
+
+    const uint XV = TN * TK / 4u;          // vec4 loads of X per step
+    const uint XS = (XV + 255u) / 256u;    // per thread (2)
+    uint64_t xa[XS];
+    bool xok[XS];
+    for (uint s = 0u; s < XS; ++s) {
+        uint tok = (t + 256u * s) % TN;
+        xok[s] = tok < n_tok;
+        uint xr = xok[s] ? off + tok : 0u; // a valid address even for a masked slot (speculative loads)
+        xa[s] = p.x + uint64_t(xr) * p.ldx * 4u;
+    }
+    const uint WS = (TM * TK / 8u + 255u) / 256u; // 8-value units per thread per step (1)
+    if (FMT == FMT_IQ4_XS) {
+        for (uint i = t; i < 16u; i += 256u) IQ4W[i] = U32(p.tabs).v[T_IQ4NL + i];
+    }
+    vec4 xpre[XS];
+    for (uint s = 0u; s < XS; ++s) {
+        uint idx = t + 256u * s;
+        uint kq = idx / TN;
+        xpre[s] = idx < XV ? V4(xa[s]).v[kq] : vec4(0.0);
+        if (!xok[s]) xpre[s] = vec4(0.0);
+    }
+    for (uint k0 = 0u; k0 < p.K; k0 += TK) {
+        barrier();                         // previous step's LDS is done with
+        for (uint s = 0u; s < WS; ++s) {
+            uint q = t + 256u * s;
+            if (q >= TM * TK / 8u) break;
+            uint r = q % TM, ul = q / TM;
+            float w[8];
+            if (m0 + r < p.M) {
+                dq8(FMT, p.tabs, p.w + uint64_t(m0 + r) * p.row_bytes, (k0 >> 3) + ul, w);
+            } else {
+                for (uint j = 0u; j < 8u; ++j) w[j] = 0.0;
+            }
+            for (uint j = 0u; j < 8u; ++j) Wt[ul * 8u + j][r >> 2][r & 3u] = w[j];
+        }
+        for (uint s = 0u; s < XS; ++s) {
+            uint idx = t + 256u * s;
+            if (idx >= XV) break;
+            uint tok = idx % TN, kq = idx / TN;
+            vec4 v = xpre[s];
+            Xt[4u * kq][tok >> 2][tok & 3u] = v.x;
+            Xt[4u * kq + 1u][tok >> 2][tok & 3u] = v.y;
+            Xt[4u * kq + 2u][tok >> 2][tok & 3u] = v.z;
+            Xt[4u * kq + 3u][tok >> 2][tok & 3u] = v.w;
+            if (k0 + TK < p.K) {
+                xpre[s] = V4(xa[s] + uint64_t(k0 + TK) * 4u).v[kq];
+                if (!xok[s]) xpre[s] = vec4(0.0);
+            }
+        }
+        barrier();                         // decode complete
+        for (uint k = 0u; k < TK; ++k) {
+            float wv[RM];
+            for (uint gq = 0u; gq < RM / 4u; ++gq) {
+                vec4 wq = Wt[k][gq * TX + tx];
+                wv[4u * gq] = wq.x; wv[4u * gq + 1u] = wq.y; wv[4u * gq + 2u] = wq.z; wv[4u * gq + 3u] = wq.w;
+            }
+            float xv[RN];
+            vec4 x0 = Xt[k][ty];
+            xv[0] = x0.x; xv[1] = x0.y; xv[2] = x0.z; xv[3] = x0.w;
+            vec4 x1 = Xt[k][TY + ty];
+            xv[4] = x1.x; xv[5] = x1.y; xv[6] = x1.z; xv[7] = x1.w;
+            for (uint i = 0u; i < RM; ++i) {
+                for (uint j = 0u; j < RN; ++j) {
+                    acc[i][j] += wv[i] * xv[j]; // accumulator as addend -> v_mac_f32
+                }
+            }
+        }
+    }
+    for (uint j = 0u; j < RN; ++j) {
+        uint tok = (j < 4u ? ty * 4u : 4u * TY + ty * 4u) + (j & 3u);
+        if (tok >= n_tok) continue;
+        for (uint i = 0u; i < RM; ++i) {
+            uint m = m0 + (i >> 2) * 4u * TX + tx * 4u + (i & 3u);
+            if (m < p.M) F32(p.y + (uint64_t(off + tok) * p.ldy + m) * 4u).v[0] = acc[i][j];
+        }
+    }
+}

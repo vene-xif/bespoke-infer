@@ -22,7 +22,7 @@ fn lcg(s: &mut u64) -> f32 {
 }
 
 /// Mat-vec executions per decode token (budget.md §1): loop blocks 4..27 are visited twice.
-fn executions(name: &str) -> usize {
+pub(crate) fn executions(name: &str) -> usize {
     if name == "output.weight" {
         return 1;
     }

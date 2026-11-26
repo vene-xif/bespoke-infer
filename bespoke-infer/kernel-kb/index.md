@@ -33,3 +33,4 @@ records/2026-11-25_iq4xs-mmv6_attempt01.md | gfx803 | draft | IQ4_XS batch-1 dec
 records/2026-11-25_gdn-single-token_attempt01.md | gfx803 | draft | single-token GDN attention vs fork dumps: 24 tensors x 24 positions x layers 0-2 PASS, worst rel_l2 1.08e-5
 records/2026-11-26_gfx803-attn-decode_attempt01.md | gfx803 | draft | single-token q8_0 KV full-attention decode vs fork dumps: 17 tensors x 24 positions, 10/10 fresh runs PASS, worst rel_l2 1.573e-3
 records/2026-11-26_gfx803-full-forward_attempt01.md | gfx803 | draft | 56-execution decode + head vs fork logits: chain 0-55 PASS (worst rel_l2 3.05e-3), gate KL/top-1 in engine/kl-gate.md, ~122 ms/token
+records/2026-11-26_gfx803-prefill-gemm_attempt01.md | gfx803 | draft | prefill GEMM Q4_K/Q5_K/Q6_K/Q8_0/IQ4_XS: 15/15 shapes PASS in 3/3 fresh runs, 43.23 % of 5.39 TFLOPS at T=512, 1024 v_mac_f32 in hot loop

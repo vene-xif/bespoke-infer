@@ -559,6 +559,12 @@ pub fn mmv7_spec(fmt: u32, nb: u32, k: usize, waves: u32) -> Vec<u32> {
     vec![fmt, nb, (k / 32) as u32, waves, 64 * waves]
 }
 
+/// gemm2 specialization: [fmt, threads along M, rows per thread, tokens per thread, K step].
+/// One sane tile config for all five formats (P9 tunes later).
+pub fn gemm_spec(fmt: u32) -> Vec<u32> {
+    vec![fmt, 16, 8, 8, 16]
+}
+
 /// mmv6 specialization: [fmt, moe, groups, tables in LDS, waves, workgroup size, unroll, sign mode, x layout, knock-out]
 pub fn mmv6_spec(fmt: u32, moe: bool, k: usize, waves: u32) -> Vec<u32> {
     vec![fmt, moe as u32, (k / 32) as u32, ((6..=11).contains(&fmt) || fmt == 13) as u32, waves, 64 * waves, 0, 0, 2, 0]
