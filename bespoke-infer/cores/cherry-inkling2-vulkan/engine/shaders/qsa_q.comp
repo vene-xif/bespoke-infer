@@ -1,0 +1,69 @@
+#version 460
+// QSA indexer query projection (plan L-017), per full-attention slot visit on a decode batch (rows <= 8).
+// q[row][slot] = dot(wq[slot][.], x[row][.]) for the 512 slots (4 heads x 128 dims) - RAW, no RMS:
+// the per-(row,head) RMS scale is derived and applied inside qsa_score (it commutes through the
+// relu: relu(c*x) = c*relu(x) for c > 0), which keeps this kernel a pure parallel GEMV.
+// Work: 8 workgroups; each thread owns one slot-quarter (16 slots x 4 quarters per wave), accumulates
+// its 576-element slice, folds the four quarters with two shuffles, and lane 0 of each quad stores.
+// Weight rows are streamed linearly per slot (row-major wq[512][2304] - the layout the wave wants:
+// adjacent lanes read adjacent halves), x rows are L1 broadcasts.
+#include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t x;      // b.nrm[1]: [row][2304] f32
+    uint64_t qi;     // [8][512] f32 scratch (this visit, raw)
+    uint64_t w;
+    uint64_t tick;
+    uint ncap;       // recorded row bucket
+} p;
+layout(constant_id = 0) const uint QLAYER = 0u;
+
+const uint NE = 2304u;
+const uint LSTRIDE = 2950160u;
+const uint MAXR = 8u;
+
+void main() {
+    const uint n = min(tick_n(p.tick), p.ncap);
+    if (n == 0u) return;
+    const uint t = gl_LocalInvocationID.x;
+    const uint slot = gl_WorkGroupID.x * 64u + (t >> 2u);   // 0..511
+    const uint q = t & 3u;
+    const uint64_t wrow = p.w + uint64_t(QLAYER) * LSTRIDE + uint64_t(slot) * (NE * 2ul);
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0, a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
+    [[unroll]]
+    for (uint eu = q; eu < NE; eu += 4u) {
+        const vec2 wp = unpackHalf2x16(U32(wrow + (eu >> 1u) * 4ul).v[0]);
+        const float wv = wp[eu & 1u];
+        a0 += wv * F32(p.x + uint64_t(0u) * (NE * 4ul)).v[eu];
+        if (n > 1u) a1 += wv * F32(p.x + uint64_t(1u) * (NE * 4ul)).v[eu];
+        if (n > 2u) a2 += wv * F32(p.x + uint64_t(2u) * (NE * 4ul)).v[eu];
+        if (n > 3u) a3 += wv * F32(p.x + uint64_t(3u) * (NE * 4ul)).v[eu];
+        if (n > 4u) a4 += wv * F32(p.x + uint64_t(4u) * (NE * 4ul)).v[eu];
+        if (n > 5u) a5 += wv * F32(p.x + uint64_t(5u) * (NE * 4ul)).v[eu];
+        if (n > 6u) a6 += wv * F32(p.x + uint64_t(6u) * (NE * 4ul)).v[eu];
+        if (n > 7u) a7 += wv * F32(p.x + uint64_t(7u) * (NE * 4ul)).v[eu];
+    }
+    // fold the 4 quarters of this slot (lanes 4s..4s+3): two shuffles, no barrier
+    for (uint k = 1u; k <= 2u; k <<= 1u) {
+        a0 += subgroupShuffleXor(a0, k);
+        if (n > 1u) a1 += subgroupShuffleXor(a1, k);
+        if (n > 2u) a2 += subgroupShuffleXor(a2, k);
+        if (n > 3u) a3 += subgroupShuffleXor(a3, k);
+        if (n > 4u) a4 += subgroupShuffleXor(a4, k);
+        if (n > 5u) a5 += subgroupShuffleXor(a5, k);
+        if (n > 6u) a6 += subgroupShuffleXor(a6, k);
+        if (n > 7u) a7 += subgroupShuffleXor(a7, k);
+    }
+    if (q == 0u) {
+        F32(p.qi + (uint64_t(0u) * 512u + slot) * 4ul).v[0] = a0;
+        if (n > 1u) F32(p.qi + (uint64_t(1u) * 512u + slot) * 4ul).v[0] = a1;
+        if (n > 2u) F32(p.qi + (uint64_t(2u) * 512u + slot) * 4ul).v[0] = a2;
+        if (n > 3u) F32(p.qi + (uint64_t(3u) * 512u + slot) * 4ul).v[0] = a3;
+        if (n > 4u) F32(p.qi + (uint64_t(4u) * 512u + slot) * 4ul).v[0] = a4;
+        if (n > 5u) F32(p.qi + (uint64_t(5u) * 512u + slot) * 4ul).v[0] = a5;
+        if (n > 6u) F32(p.qi + (uint64_t(6u) * 512u + slot) * 4ul).v[0] = a6;
+        if (n > 7u) F32(p.qi + (uint64_t(7u) * 512u + slot) * 4ul).v[0] = a7;
+    }
+}

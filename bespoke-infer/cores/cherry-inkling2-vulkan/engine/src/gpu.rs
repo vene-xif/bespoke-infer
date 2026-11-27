@@ -464,7 +464,9 @@ impl Arena {
                 return Ok(s);
             }
         }
-        if bytes > 0xFFFF_0000 {
+        // L-017: the 4 GiB single-allocation guard is a VRAM sanity bound; a Host (pinned RAM)
+        // arena is sized by the host memory budget, not the card (512k-token KV pool = 6.1 GiB).
+        if self.place != Place::Host && bytes > 0xFFFF_0000 {
             bail!("single allocation of {} MiB exceeds the 4 GiB limit", bytes >> 20);
         }
         self.new_chunk(g, bytes.max(self.chunk_bytes))?;

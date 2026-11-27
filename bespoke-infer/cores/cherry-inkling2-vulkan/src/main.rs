@@ -17,6 +17,9 @@ struct Cli {
     /// KV pool pages (default: all free VRAM beyond the desktop reserve)
     #[arg(long)]
     pool_pages: Option<usize>,
+    /// QSA indexer weights file (plan L-017): opt-in trained sparse attention; sets CHERRY_QSA
+    #[arg(long)]
+    qsa: Option<PathBuf>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -234,16 +237,38 @@ enum Cmd {
         /// prefill chunk (rows per forward)
         #[arg(long, default_value_t = 512)]
         chunk: usize,
-        /// comma list of modes: dense / sparse / oracle (dense always runs first)
+        /// comma list of modes: dense / sparse / oracle / qsa (dense always runs first)
         #[arg(long, default_value = "dense,sparse")]
         modes: String,
+        /// decode steps excluded from the ms/step average (replay-record + clock-ramp warm-up)
+        #[arg(long, default_value_t = 0)]
+        warm: usize,
+        /// L-017 Phase B: after the qsa arm's prefill, move the KV pool to pinned host RAM and
+        /// decode from there (masked reads over PCIe only)
+        #[arg(long)]
+        ram_evict: bool,
         /// output file prefix
         out: String,
+    },
+    /// L-017 Phase B: synthetic host-RAM KV decode bench (zero-filled pages past the VRAM pool;
+    /// timing only, needs --qsa): the depth a 16 GiB card can no longer keep resident in VRAM
+    BenchRam {
+        /// context depth in tokens
+        depth: usize,
+        /// decode steps to time
+        #[arg(long, default_value_t = 24)]
+        steps: usize,
+        /// steps excluded from the average (replay-record + clock ramp)
+        #[arg(long, default_value_t = 4)]
+        warm: usize,
     },
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Some(p) = &cli.qsa {
+        std::env::set_var("CHERRY_QSA", p);
+    }
     match cli.cmd {
         Cmd::BenchDepth { depths, seqs, steps } => {
             let mut e = Engine::new(&cli.model, &cli.device, seqs.max(2), cli.pool_pages)?;
@@ -841,12 +866,34 @@ fn main() -> Result<()> {
                 }
             }
         }
-        Cmd::SparseProbe { tokens, prompt, steps, chunk, modes, out } => {
+        Cmd::BenchRam { depth, steps, warm } => {
+            anyhow::ensure!(warm < steps, "--warm {warm} must be < --steps {steps}");
+            let mut e = Engine::new(&cli.model, &cli.device, 2, cli.pool_pages)?;
+            anyhow::ensure!(e.qsa_enabled(), "bench-ram needs --qsa <indexer>: only masked passes can read a host pool");
+            let pages = depth.div_ceil(256) + 1;
+            anyhow::ensure!(pages <= 2048, "bench depth {depth} needs {pages} pages (limit 2048 x 256)");
+            e.set_pages(0, &(0..pages as u32).collect::<Vec<_>>());
+            // nothing to copy out: the whole context exists only as zero-filled host pages
+            e.qsa_ram_evict(0, pages)?;
+            e.qsa_advance(0, depth as u32);
+            let mut tavg = 0.0f64;
+            for si in 0..steps {
+                let pos = (depth + si) as u32;
+                let t1 = std::time::Instant::now();
+                e.run(&Batch { rows: vec![(0usize, pos, 1000 + si as u32)], outs: vec![0], img_rows: vec![] })?;
+                if si >= warm {
+                    tavg += t1.elapsed().as_secs_f64();
+                }
+            }
+            eprintln!("bench-ram {depth}: {} decode steps, {:.2} ms/step", steps - warm, tavg * 1e3 / (steps - warm) as f64);
+        }
+        Cmd::SparseProbe { tokens, prompt, steps, chunk, modes, warm, ram_evict, out } => {
             use std::io::Write;
             let raw = std::fs::read(&tokens).context("tokens")?;
             let toks: Vec<u32> = raw.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
             let p = if prompt == 0 { toks.len().saturating_sub(steps) } else { prompt };
             anyhow::ensure!(p >= 257 && p + steps <= toks.len(), "need a token file with prompt >= 257 ({} given, {} tokens)", p, toks.len());
+            anyhow::ensure!(warm < steps, "--warm {warm} must be < --steps {steps}");
             let mut e = Engine::new(&cli.model, &cli.device, 2, cli.pool_pages)?;
             let pages = (p + steps + 1).div_ceil(256);
             anyhow::ensure!(pages <= e.npages(), "depth {p} needs {pages} KV pages, pool has {}", e.npages());
@@ -864,14 +911,16 @@ fn main() -> Result<()> {
             };
             // sparse/oracle arms need the teacher-forced stream; "stream" = dense pass without the logits dump
             let mut mode_list: Vec<&str> = modes.split(',').map(|m| m.trim()).filter(|m| !m.is_empty()).collect();
-            anyhow::ensure!(mode_list.iter().all(|m| matches!(*m, "dense" | "sparse" | "oracle")), "unknown mode in {mode_list:?}");
+            anyhow::ensure!(mode_list.iter().all(|m| matches!(*m, "dense" | "sparse" | "oracle" | "qsa")), "unknown mode in {mode_list:?}");
             if !mode_list.contains(&"dense") && mode_list.iter().any(|m| *m != "dense") {
                 mode_list.insert(0, "stream");
             }
             for mode0 in mode_list {
                 // a stream pass writes the same reference files a dense pass would (sparse-only runs)
                 let mode = if mode0 == "stream" { "dense" } else { mode0 };
-                e.set_sparse(mode != "dense")?;
+                e.set_sparse(mode == "sparse" || mode == "oracle")?;
+                // L-017: the trained QSA arm (needs --qsa on this run); its own replay of the fixed stream
+                e.set_qsa(mode == "qsa")?;
                 e.reset_res(0)?;
                 let t0 = std::time::Instant::now();
                 let mut pos = 0usize;
@@ -883,6 +932,12 @@ fn main() -> Result<()> {
                     pos += c;
                 }
                 eprintln!("probe {mode}: prefilled {p} tokens in {:.1}s", t0.elapsed().as_secs_f64());
+                e.profile.clear(); // AUX_PROF: the decode-step table below, undiluted by prefill
+                if ram_evict && mode == "qsa" {
+                    // L-017 Phase B: the pages this sequence owns (ids 0..pages) move to pinned host
+                    // RAM; the decode below reads them over PCIe, masked to the QSA selection
+                    e.qsa_ram_evict(pages, pages)?;
+                }
                 let mut lf = std::fs::File::create(format!("{out}.{mode}.logits.f32"))?;
                 let mut st = std::fs::File::create(format!("{out}.{mode}.steps.txt"))?;
                 let mut tavg = 0.0f64;
@@ -895,7 +950,9 @@ fn main() -> Result<()> {
                     }
                     let t1 = std::time::Instant::now();
                     let lg = e.run(&Batch { rows: vec![(0usize, pos, tok)], outs: vec![0], img_rows: vec![] })?;
-                    tavg += t1.elapsed().as_secs_f64();
+                    if si >= warm {
+                        tavg += t1.elapsed().as_secs_f64();
+                    }
                     if mode != "dense" && std::env::var("CHERRY_SPARSE_MASKDUMP").is_ok() {
                         let mk = e.sparse_mask_read();
                         let mb: Vec<u8> = mk.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -916,6 +973,61 @@ fn main() -> Result<()> {
                     let l = &lg[0];
                     let bytes: Vec<u8> = l.iter().flat_map(|v| v.to_le_bytes()).collect();
                     lf.write_all(&bytes)?;
+                    // L-017: per-step QSA dumps (needs AUX_DEBUG=1 for a host-mapped scratch)
+                    if mode == "qsa" && si < 4 && std::env::var("CHERRY_QSA_DUMP").is_ok_and(|v| v != "0") {
+                        for la in 0..8usize {
+                            let sc = e.qsa_score_read(0, la);
+                            if sc.is_empty() {
+                                eprintln!("qsa dump: scratch not host-mapped (AUX_DEBUG=1)");
+                                break;
+                            }
+                            std::fs::write(format!("{out}.qsa.step{si}.score{la}.f32"), sc.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())?;
+                        }
+                        for la in 0..8usize {
+                            let sl = e.qsa_sel_read(0, la);
+                            if sl.is_empty() {
+                                break;
+                            }
+                            std::fs::write(format!("{out}.qsa.step{si}.sel{la}.i32"), sl.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())?;
+                        }
+                        if si == 0 {
+                            // raw tensors of the LAST full visit (layer 7) for offline re-verification:
+                            // k_proj / q_proj input rows, the per-layer hidden tail, all block keys
+                            for j in 0..2usize {
+                                let r = e.nrm_row_read(j, 0);
+                                if r.is_empty() {
+                                    eprintln!("qsa dump: scratch not host-mapped (AUX_MAP_SCRATCH=1)");
+                                    break;
+                                }
+                                std::fs::write(format!("{out}.qsa.nrm{j}.f32"), r.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())?;
+                            }
+                            for la in 0..8usize {
+                                let t = e.qsa_kt_read(0, la);
+                                if t.is_empty() {
+                                    break;
+                                }
+                                std::fs::write(format!("{out}.qsa.kt{la}.f32"), t.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())?;
+                            }
+                            for la in 0..8usize {
+                                let t = e.qsa_qi_read(0, la);
+                                if t.is_empty() {
+                                    break;
+                                }
+                                std::fs::write(format!("{out}.qsa.qi{la}.f32"), t.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())?;
+                            }
+                            for la in 0..8usize {
+                                let b0 = e.qsa_kc_read(0, la, 0);
+                                if b0.is_empty() {
+                                    break;
+                                }
+                                let mut v = b0;
+                                for blk in 1..1200usize {
+                                    v.extend(e.qsa_kc_read(0, la, blk).into_iter());
+                                }
+                                std::fs::write(format!("{out}.qsa.kc{la}.f32"), v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>())?;
+                            }
+                        }
+                    }
                     if mode == "dense" {
                         let best = (1..vused).max_by(|&a, &b| l[a].partial_cmp(&l[b]).unwrap()).unwrap_or(0);
                         dtoks.push(best as u32);
@@ -930,7 +1042,16 @@ fn main() -> Result<()> {
                         writeln!(st, "{si} {pos} {tok}")?;
                     }
                 }
-                eprintln!("probe {mode}: {steps} decode steps, {:.2} ms/step", tavg * 1e3 / steps as f64);
+                eprintln!("probe {mode}: {} decode steps, {:.2} ms/step", steps - warm, tavg * 1e3 / (steps - warm).max(1) as f64);
+                if e.prof {
+                    // AUX_PROF=1: per-dispatch GPU timestamps for this arm's decode steps
+                    let mut v: Vec<_> = e.profile.iter().map(|(k, v)| (*k, *v)).collect();
+                    v.sort_by(|a, b| b.1 .0.partial_cmp(&a.1 .0).unwrap());
+                    for (k, (ns, c)) in &v {
+                        eprintln!("   {k:16} {:8.2} ms/step {c:6}", ns / 1e6 / steps.max(1) as f64);
+                    }
+                    e.profile.clear();
+                }
             }
             if let Some(mut f) = mf {
                 f.flush()?;

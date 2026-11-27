@@ -1,0 +1,118 @@
+#version 460
+// QSA indexer block-key append (plan L-017), two dispatches per full-attention slot visit:
+//   KB (grid (runs, ceil(new_blocks/2), 1)): every completed 4-token block of every run, blocks in
+//     parallel (two blocks per workgroup, threads 0..127 = dims of block A, 128..255 = block B).
+//     Block (run, b) covers positions 4b..4b+3. Element source for position p: p >= pos0 (the run's
+//     first row in this batch) reads x[row of p] directly; p < pos0 (straddling block) reads the raw
+//     tail kt written by the PREVIOUS visit of this (res, layer) - that dispatch completed before
+//     this one started, so no fences are needed. Blocks fully below pos0 are committed already; a
+//     block completes only if 4b+3 <= pos_end.
+//   KT (grid (1,1,1)), dispatched AFTER KB: append this batch's rows to the raw tail kt so a later
+//     straddling block can read them. KB reads only the OLD tail, so ordering KB-before-KT keeps the
+//     two race-free within a segment (dispatch order + the pipeline barrier between them).
+// Block math (identical to the distillation teacher): mean4 in hidden space, k[d] = dot(wk[d], mean),
+// RMS-norm over 128 dims (eps 1e-6, k_norm_w f32), NoPE (theta = 0 in QSAW v3), stored f16.
+// Weight layout (QSAW v1, uploaded verbatim): layer stride 2950160 B; wk f16 at +2359296; k_norm_w f32 at +2949632.
+#include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t x;      // b.nrm[1]: [row][2304] f32 (the k_proj input of this visit)
+    uint64_t kt;     // [res][layer][16 x 2304] f32
+    uint64_t kc;     // [res][layer][nblk x 128] f16
+    uint64_t w;      // 8 x 2950160 B of indexers
+    uint64_t tick;
+    uint nblk;
+} p;
+layout(constant_id = 0) const uint QLAYER = 0u;   // full-attention slot = indexer index (0..7)
+layout(constant_id = 1) const uint QKB = 1u;      // 1: block kernel, 0: tail-append kernel
+
+const uint NE = 2304u;                 // n_embd
+const uint LSTRIDE = 2950160u;         // QSAW layer stride
+const uint WKOFF = 2359296u;           // wk f16[128][2304]
+const uint KNOFF = 2949632u;           // k_norm_w f32[128]
+
+// first row index of run `run` (runs are maximal same-nseq row groups in the tick); >= tick_n() if absent
+uint run_start(uint n) {
+    const uint run = gl_WorkGroupID.x;
+    uint i = 0u;
+    for (uint s = 0u; s <= run; ++s) {
+        const uint c = i < n ? row_nseq(p.tick, i) : 0u;
+        if (c == 0u || i + c > n) return n + 1u;   // fewer runs than requested / malformed
+        if (s == run) return i;
+        i += c;
+    }
+    return n + 1u;
+}
+
+shared float red[4];
+
+void main() {
+    const uint run = gl_WorkGroupID.x;
+    if (run >= 8u) return;
+    const uint t = gl_LocalInvocationID.x;
+    const uint n = tick_n(p.tick);
+    const uint i0 = run_start(n);
+    if (i0 >= n) return;
+    const uint nseq = row_nseq(p.tick, i0);
+    const uint res = row_seq(p.tick, i0);
+    const uint64_t kt = p.kt + uint64_t(res * 8u + QLAYER) * (16u * NE * 4ul);
+
+    if (QKB == 0u) {
+        // KT: copies of the run's last 16 rows -> tail slots (pos & 15) - only those can ever be
+        // straddled by a later dispatch; earlier in-batch positions are read from x directly by KB.
+        for (uint r = max(i0, i0 + nseq - 16u); r < i0 + nseq; ++r) {
+            const uint pos = row_pos(p.tick, r);
+            const uint64_t tw = kt + uint64_t(pos & 15u) * (NE * 4ul);
+            const uint64_t xr = p.x + uint64_t(r) * (NE * 4ul);
+            for (uint e = t; e < NE; e += 256u) F32(tw).v[e] = F32(xr).v[e];
+        }
+        return;
+    }
+
+    // KB
+    const uint pos0 = row_pos(p.tick, i0);
+    const uint pos_end = row_pos(p.tick, i0 + nseq - 1u);
+    // run-relative block ids: workgroup y covers new blocks only (the first completing block of the
+    // batch is pos0 >> 2; a batch of n rows adds at most n/4 + 1)
+    const uint b = (pos0 >> 2u) + gl_WorkGroupID.y * 2u + (t >> 7u);   // block A (waves 0-1) / block B (waves 2-3)
+    const uint d = t & 127u;
+    // invalid block: keep the lane alive for the subgroup reduction, store nothing. Blocks fully
+    // below pos0 are committed already (their positions are NOT in kt) and must not be recomputed.
+    bool act = i0 + nseq <= n && b >= pos0 >> 2 && 4u * b + 3u <= pos_end;
+    float acc = 0.0;
+    if (act) {
+        const uint64_t wk = p.w + uint64_t(QLAYER) * LSTRIDE + WKOFF;   // f16 [2304 x 128] in-dim-major (QSAT)
+        // element sources for the block's 4 positions
+        uint64_t src[4];
+        for (uint j = 0u; j < 4u; ++j) {
+            const uint pos = 4u * b + j;
+            src[j] = pos >= pos0 ? p.x + uint64_t(i0 + (pos - pos0)) * (NE * 4ul) : kt + uint64_t(pos & 15u) * (NE * 4ul);
+        }
+        for (uint e = 0u; e < NE; e += 2u) {
+            // w[e][d], w[e+1][d] in-dim-major (QSAT): dword loads, the (d, d+1) pair broadcast within
+            // the lane pair (sub-dword loads are slow on this GPU); dword per wave = 128 B
+            vec2 wp0 = unpackHalf2x16(U32(wk + uint64_t(e) * 256ul + uint64_t(d & 126u) * 2ul).v[0]);
+            vec2 wp1 = unpackHalf2x16(U32(wk + uint64_t(e + 1u) * 256ul + uint64_t(d & 126u) * 2ul).v[0]);
+            float w0 = wp0[d & 1u];
+            float w1 = wp1[d & 1u];
+            float m0 = (F32(src[0]).v[e] + F32(src[1]).v[e] + F32(src[2]).v[e] + F32(src[3]).v[e]) * 0.25f;
+            float m1 = (F32(src[0]).v[e + 1u] + F32(src[1]).v[e + 1u] + F32(src[2]).v[e + 1u] + F32(src[3]).v[e + 1u]) * 0.25f;
+            acc += m0 * w0 + m1 * w1;
+        }
+        red[t >> 6u] = subgroupAdd(acc * acc);
+    } else {
+        red[t >> 6u] = 0.0;
+    }
+    barrier();
+    if (act) {
+        const bool halfA = (t >> 7u) == 0u;
+        float ss = (halfA ? red[0] + red[1] : red[2] + red[3]) * (1.0f / 128.0f);
+        float scale = inversesqrt(ss + 1e-6f);
+        float y = acc * scale * F32(p.w + uint64_t(QLAYER) * LSTRIDE + KNOFF + uint64_t(d) * 4ul).v[0];
+        // lanes (2m, 2m+1) are in one subgroup (wave64): the even lane stores the f16 pair
+        float y1 = subgroupShuffleXor(y, 1u);
+        if ((t & 1u) == 0u) U32(p.kc + uint64_t(res * 8u + QLAYER) * uint64_t(p.nblk) * 256ul + uint64_t(b) * 256ul).v[d >> 1u] = packHalf2x16(vec2(y, y1));
+    }
+}

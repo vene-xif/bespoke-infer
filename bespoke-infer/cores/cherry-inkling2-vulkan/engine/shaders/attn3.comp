@@ -27,6 +27,10 @@ layout(push_constant, scalar) uniform P {
 shared vec4 QS[3][32];
 layout(constant_id = 4) const uint KMAX = 512u;   // keys per chunk at most (a multiple of 256)
 layout(constant_id = 5) const uint NSUB = 4u;     // subgroups per workgroup (the card's wave size / 64): sizes acc2
+// L-017: mask sub-block granularity, log2 keys per sub-block. 3 (default) is L-009's 8-key granularity;
+// 2 is the QSA indexer's 4-token blocks. A mask word always covers 32 sub-blocks, so the slice stride is
+// 262144 keys / (32 << QGRAN) words and MSK[8] covers any chunk the attn3 KMAX allows at either granularity.
+layout(constant_id = 6) const uint QGRAN = 3u;
 shared float S[3][KMAX];
 shared float red[3][4];
 // V partials after the cross-wave reduction: [subgroup][l][h * 8 + dim]; sized for up to 8 subgroups (wave32)
@@ -41,7 +45,7 @@ shared uint MSK[8];
 // read this key under the sparse mask (L-009): always true when no mask, above kme, or selected
 bool key_read(uint key, uint kme, uint w0) {
     if ((p.spm & 1u) == 0u || key >= kme) return true;
-    uint sub = key >> 3u;
+    uint sub = key >> QGRAN;
     return ((MSK[(sub >> 5u) - w0] >> (sub & 31u)) & 1u) != 0u;
 }
 
@@ -109,11 +113,13 @@ void main() {
     // L-009: keys below kme are read only where the mask selects their 8-key sub-block; keys >= kme (the
     // exact recent region and the <= 31 keys of an incomplete boundary block) are always read.
     uint kme = (p.spm & 1u) != 0u ? (pos + 1u > SP_WRECENT ? (pos + 1u - SP_WRECENT) & ~31u : 0u) : 0u;
-    uint w0 = k0 >> 8u;
+    uint w0 = k0 >> (5u + QGRAN);
     uint kend = min(k1, kme);
-    uint nwm = kend > k0 ? ((kend - 1u) >> 8u) - w0 + 1u : 0u;
+    uint nwm = kend > k0 ? ((kend - 1u) >> (5u + QGRAN)) - w0 + 1u : 0u;
     if (t < 96u) QS[t >> 5][t & 31u] = V4(p.q + (uint64_t(r) * 3072u + (g * 3u + (t >> 5)) * 128u) * 4u).v[t & 31u];
-    if (t < nwm) MSK[t] = U32(p.mask + ((uint64_t(r) * 64u + uint64_t(p.slot * 8u + g)) * 1024ul + uint64_t(w0 + t)) * 4ul).v[0];
+    // words past the slice capacity (keys past 262144: unreachable under the QSA cache; only bench
+    // depths) read as 0 = "not selected", so over-cap keys are never fetched
+    if (t < nwm) MSK[t] = w0 + t >= (262144u >> (5u + QGRAN)) ? 0u : U32(p.mask + ((uint64_t(r) * 64u + uint64_t(p.slot * 8u + g)) * (262144ul >> (5u + QGRAN)) + uint64_t(w0 + t)) * 4ul).v[0];
     bool spmask = (p.spm & 1u) != 0u;
     bool skip = false;
     if (spmask) {

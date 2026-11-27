@@ -1,0 +1,93 @@
+#version 460
+// QSA indexer block scores (plan L-017), decode batch (rows <= 8), per full-attention slot visit.
+// score[row][b] = invsqrt(128) * sum_h w_head[h] * relu(q[row][h] . kc[res,layer][b])  (b < nblk_g)
+// with nblk_g = (pos+1)>>2: sink blocks (b < sink) and the last `local` blocks get the fixed 1e6
+// (always kept; Strata semantics - the top-K selection then includes them), and blocks at or past
+// the causal frontier are never scanned. Blocks per workgroup: 4 waves x 64, 256 blocks per wg.
+#include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t qi;     // [8][512] f32 (this visit)
+    uint64_t kc;     // [res][layer][nblk][128] f16
+    uint64_t w;
+    uint64_t score;  // [8][nblk] f32 (this visit)
+    uint64_t tick;
+    uint nblk;
+    uint sink;
+    uint local;
+    uint ncap;
+} p;
+layout(constant_id = 0) const uint QLAYER = 0u;
+
+const uint LSTRIDE = 2950160u;
+const uint WH_OFF = 2950144u;   // w_head f32[4] (post-softplus)
+const float INV_SQRT128 = 0.08838834764831845f;
+
+shared float Q[512];
+shared float SQR[16];   // [subgroup][head] partial squared sums
+
+void main() {
+    const uint r = gl_WorkGroupID.y;
+    if (r >= min(tick_n(p.tick), p.ncap)) return;
+    const uint t = gl_LocalInvocationID.x;
+    [[unroll]]
+    for (uint e = t; e < 512u; e += 256u) Q[e] = F32(p.qi + uint64_t(r) * (512u * 4ul)).v[e];
+    if (t < 4u) SQR[t] = 0.0;
+    barrier();
+    // L-017 roofline: qi is RAW (qsa_q skipped the RMS to stay a pure GEMV) - derive the
+    // per-(row,head) RMS scale here and fold it into w_head: relu(c*x) = c*relu(x) for c > 0.
+    float wh0 = F32(p.w + uint64_t(QLAYER) * LSTRIDE + WH_OFF).v[0];
+    float wh1 = F32(p.w + uint64_t(QLAYER) * LSTRIDE + WH_OFF + 4ul).v[0];
+    float wh2 = F32(p.w + uint64_t(QLAYER) * LSTRIDE + WH_OFF + 8ul).v[0];
+    float wh3 = F32(p.w + uint64_t(QLAYER) * LSTRIDE + WH_OFF + 12ul).v[0];
+    {
+        float s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+        for (uint e = t; e < 512u; e += 256u) {
+            const float v0 = Q[e], v1 = Q[e + 256u];
+            if (e < 128u) s0 += v0 * v0; else if (e < 256u) s1 += v0 * v0; else if (e < 384u) s2 += v0 * v0; else s3 += v0 * v0;
+            const uint h = (e + 256u) >> 7u;
+            if (h == 0u) s0 += v1 * v1; else if (h == 1u) s1 += v1 * v1; else if (h == 2u) s2 += v1 * v1; else s3 += v1 * v1;
+        }
+        const uint lane = t & 63u;
+        s0 = subgroupAdd(s0); s1 = subgroupAdd(s1); s2 = subgroupAdd(s2); s3 = subgroupAdd(s3);
+        if (lane == 0u) {
+            // the four subgroups write their slots; summed below (no float shared atomics on this GLSL)
+            SQR[t >> 6u * 4u] = s0;
+            SQR[t >> 6u * 4u + 1u] = s1;
+            SQR[t >> 6u * 4u + 2u] = s2;
+            SQR[t >> 6u * 4u + 3u] = s3;
+        }
+        barrier();
+        wh0 *= inversesqrt((SQR[0] + SQR[4] + SQR[8] + SQR[12]) * (1.0f / 128.0f) + 1e-6f);
+        wh1 *= inversesqrt((SQR[1] + SQR[5] + SQR[9] + SQR[13]) * (1.0f / 128.0f) + 1e-6f);
+        wh2 *= inversesqrt((SQR[2] + SQR[6] + SQR[10] + SQR[14]) * (1.0f / 128.0f) + 1e-6f);
+        wh3 *= inversesqrt((SQR[3] + SQR[7] + SQR[11] + SQR[15]) * (1.0f / 128.0f) + 1e-6f);
+    }
+    const uint pos = row_pos(p.tick, r);
+    const uint res = row_seq(p.tick, r);
+    // clamped to the cache/score capacity (p.nblk): blocks past it are unscorable; the mask keeps
+    // their bits 0 (never read) - only reachable at bench depths past the cache
+    const uint nblk_g = min((pos + 1u) >> 2, p.nblk);
+    const uint wave = t >> 6, lane = t & 63u;
+    const uint64_t kcb = p.kc + uint64_t(res * 8u + QLAYER) * uint64_t(p.nblk) * 256ul;
+    const uint base = gl_WorkGroupID.x * 256u + wave * 64u;
+    for (uint i = 0u; i < 64u; ++i) {
+        const uint b = base + i;
+        if (b >= nblk_g) return;   // ascending in b: everything past the frontier is unwritten
+        float sc;
+        if (b < p.sink || b + p.local >= nblk_g) {
+            sc = 1e6f;
+        } else {
+            // lane owns dims 2l, 2l+1 of all four heads; relu applies to the FULL per-head dot
+            const vec2 kv = unpackHalf2x16(U32(kcb + uint64_t(b) * 256ul + uint64_t(lane) * 4ul).v[0]);
+            float d0 = subgroupAdd(Q[0u * 128u + lane * 2u] * kv.x + Q[0u * 128u + lane * 2u + 1u] * kv.y);
+            float d1 = subgroupAdd(Q[1u * 128u + lane * 2u] * kv.x + Q[1u * 128u + lane * 2u + 1u] * kv.y);
+            float d2 = subgroupAdd(Q[2u * 128u + lane * 2u] * kv.x + Q[2u * 128u + lane * 2u + 1u] * kv.y);
+            float d3 = subgroupAdd(Q[3u * 128u + lane * 2u] * kv.x + Q[3u * 128u + lane * 2u + 1u] * kv.y);
+            sc = (wh0 * max(d0, 0.0f) + wh1 * max(d1, 0.0f) + wh2 * max(d2, 0.0f) + wh3 * max(d3, 0.0f)) * INV_SQRT128;
+        }
+        if (lane == 0u) F32(p.score + (uint64_t(r) * uint64_t(p.nblk) + b) * 4ul).v[0] = sc;
+    }
+}

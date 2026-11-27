@@ -7,6 +7,7 @@ pub mod kv;
 pub mod model;
 pub mod dspark;
 pub mod park;
+pub mod qsa;
 pub mod selftest;
 pub mod tables;
 pub mod tune;

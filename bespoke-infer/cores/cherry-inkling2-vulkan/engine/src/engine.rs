@@ -110,7 +110,9 @@ pub const TOPK_WGS: u32 = 64;
 /// sequence ring capacity: the 1024 window plus slack for rollback
 pub const RING: usize = 1056;
 pub const PAGE: usize = 256;
-pub const MAXPAGES: usize = 1024;
+/// page-table capacity per resident slot (L-017 Phase B: 2048 x 256 = 512k tokens addressable;
+/// the VRAM pool and the QSA caches stay sized independently, pages past them live in host RAM)
+pub const MAXPAGES: usize = 2048;
 /// one microbatch in flight: a single GPU has no second device to ping-pong against
 pub const NMB: usize = 1;
 const PART_BYTES: usize = 64 << 20;
@@ -610,7 +612,7 @@ pub struct Card {
     pub recs: Vec<std::cell::RefCell<Rec>>,
     /// replayed command buffers by (microbatch slot, row bucket, output bucket, multi-row sequence, candidate path,
     /// speculation mode, shallow context, sparse attention)
-    pub cache: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, bool, bool, u8, bool, bool), Rec>>,
+    pub cache: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, bool, bool, u8, bool, bool, bool), Rec>>,
     /// speculative drafter (LOG L-006) and its replayed draft command buffers, keyed by draft width W
     pub draft: Option<crate::dspark::Draft>,
     pub dcache: std::cell::RefCell<std::collections::HashMap<usize, Rec>>,
@@ -622,6 +624,21 @@ pub struct Card {
     pub sparse_on: std::cell::Cell<bool>,
     /// context length the sparse buffers were sized for (blocks = ctx / 32)
     pub sparse_ctx: usize,
+    /// L-017: trained QSA indexer (plan L-017): allocated iff --qsa / CHERRY_QSA names a file.
+    pub qsa: Option<crate::qsa::Qsa>,
+    /// runtime switch for the QSA path (probe arms; recorded command buffers are keyed by it)
+    pub qsa_on: std::cell::Cell<bool>,
+    /// per resident slot: the next position this slot's indexer block-key stream expects (a run that
+    /// does not continue the stream means unseen hidden states - the slot is disarmed, dense until restart)
+    /// L-017 Phase B: the device address of the pinned host arena while the KV pool lives in host
+    /// RAM (0 = the VRAM pool). Host memory has a plain device address, so the shaders need no flag.
+    pub ram: std::cell::Cell<u64>,
+    /// keeps the host arena alive (its Vulkan memory must outlive every replayed dispatch)
+    pub ram_host: std::cell::RefCell<Vec<crate::gpu::Slice>>,
+    pub qsa_frontier: Vec<std::cell::Cell<u32>>,
+    /// per resident slot: sticky "the block-key stream has a hole" (cold attach, a dense pass in a
+    /// mixed batch): the slot runs dense attention until its sequence restarts at position 0
+    pub qsa_disarmed: Vec<std::cell::Cell<bool>>,
     /// L-010: vision tower (mmproj in pinned RAM, streamed through the scratch buffers; present iff an mmproj
     /// was configured). Runs only while no text pass is in flight (single worker thread).
     pub vision: Option<crate::vision::Vision>,
@@ -737,8 +754,10 @@ impl Card {
         ensure!(nf == 8 && ns == 40 && nc == 48, "unexpected slot split {nf}/{ns}/{nc}");
 
         let debug = std::env::var("AUX_DEBUG").is_ok_and(|v| v == "1");
+        // host-map the scratch arena for probe read-back without per-dispatch step recording (which is very slow)
+        let map_scratch = debug || std::env::var("AUX_MAP_SCRATCH").is_ok_and(|v| v == "1");
         // chunk size 0: every buffer is its own exact-size allocation (no wasted chunk tails)
-        let mut scratch = Arena::new(if debug { Place::Device } else { Place::DeviceOnly }, 0);
+        let mut scratch = Arena::new(if map_scratch { Place::Device } else { Place::DeviceOnly }, 0);
         let mut bar = Arena::new(Place::Device, 0);
         let mut rb = Arena::new(Place::Readback, 0);
         let n = NMAX;
@@ -901,7 +920,30 @@ impl Card {
             Some(p) => Some(crate::dspark::Draft::new(&g, &mut scratch, &mut bar, &mut rb, p, nres, non_engine, ours0, page_bytes)?),
             None => None,
         };
-        let ours = w.arena.allocated + scratch.allocated + bar.allocated + draft.as_ref().map_or(0, |d| d.warena.allocated);
+        // L-017: the QSA indexer claims its share before the pool is sized. The caches are sized for the
+        // no-QSA pool capacity (they are ~ctx-linear, so the shrunken pool is always covered); the mask's
+        // per-slice stride is the attn3 constant 2048 words (262144 keys at 4-key granularity).
+        let qsa_spec = crate::qsa::from_env()?;
+        ensure!(qsa_spec.is_none() || !sp_on, "CHERRY_QSA and CHERRY_SPARSE are mutually exclusive (both drive the attn3 mask)");
+        let mut qsa = None;
+        if let Some((path, qcfg)) = &qsa_spec {
+            let host = crate::qsa::Qsa::read_file(path)?;
+            let fit_pre = total.saturating_sub(non_engine + ours0 + draft.as_ref().map_or(0, |d| d.warena.allocated)) / page_bytes;
+            if std::env::var("CHERRY_QSA_DEBUG").is_ok_and(|v| v != "0") {
+                eprintln!("qsa-fit: total {} MiB non_engine {} ours0 {} draft {} page {} fit_pre {}", total >> 20, non_engine >> 20, ours0 >> 20, draft.as_ref().map_or(0, |d| d.warena.allocated) >> 20, page_bytes >> 10, fit_pre);
+            }
+            // the cache depth is the mask capacity (262144 keys = 1024 pages), not MAXPAGES: kc/score
+            // stay bounded however long the (host) pool is; blocks past the cache are never selected
+            let qsa_ctx = fit_pre.min(262144 / PAGE) * PAGE;
+            let q = crate::qsa::Qsa::new(&g, &mut scratch, &host, nres, qsa_ctx, *qcfg)?;
+            eprintln!(
+                "{}: qsa: {} (8 indexers, {qsa_ctx} tok cache: {} MiB), budget {} blocks, local {}, sink {}",
+                g.name, path.display(), crate::qsa::Qsa::cache_bytes(nres, qsa_ctx, qcfg) >> 20,
+                qcfg.kblk, qcfg.local, qcfg.sink
+            );
+            qsa = Some(q);
+        }
+        let ours = w.arena.allocated + scratch.allocated + bar.allocated + draft.as_ref().map_or(0, |d| d.warena.allocated) + qsa.as_ref().map_or(0, |q| q.warena.allocated);
         let fit = total.saturating_sub(non_engine + ours) / page_bytes;
         let npages = pool_pages.unwrap_or(fit).min(fit).min(0xFFFF_0000 / page_bytes);
         ensure!(npages >= 4, "no VRAM left for the KV pool ({} MiB ours, {} MiB kept, {} MiB total)", ours >> 20, non_engine >> 20, total >> 20);
@@ -937,7 +979,19 @@ impl Card {
             fences.push(g.fence()?);
         }
         let tune = std::cell::RefCell::new(crate::tune::Tune::load(&g.pci));
-        Ok(Card { kvf, page_bytes, slot_off, tail, tail_cap, sealed, g, w, scratch, bar, rb, bufs, mb, pool, npages, rings, conv, pt, visits, nres, recs, fences, tune, cache: Default::default(), draft, dcache: Default::default(), sparse, sparse_on: std::cell::Cell::new(sp_on), sparse_ctx, vision })
+        Ok(Card { kvf, page_bytes, slot_off, tail, tail_cap, sealed, g, w, scratch, bar, rb, bufs, mb, pool, npages, rings, conv, pt, visits, nres, recs, fences, tune, cache: Default::default(), draft, dcache: Default::default(), sparse, sparse_on: std::cell::Cell::new(sp_on), sparse_ctx,
+            qsa, qsa_on: std::cell::Cell::new(true), ram: std::cell::Cell::new(0), ram_host: Default::default(), qsa_frontier: (0..nres).map(|_| std::cell::Cell::new(0)).collect(), qsa_disarmed: (0..nres).map(|_| std::cell::Cell::new(false)).collect(), vision })
+    }
+
+    /// the pool base every attention/commit/seal visit pushes: the VRAM pool, or once
+    /// `qsa_ram_evict` moved it, the tagged host chunk table (kv.glsl pool_page)
+    fn pool_base(&self) -> u64 {
+        let r = self.ram.get();
+        if r != 0 {
+            r
+        } else {
+            self.pool.addr
+        }
     }
 }
 
@@ -957,6 +1011,9 @@ pub struct K<'a> {
     pub maxkeys: (u32, u32),
     /// sparse decode attention enabled for this microbatch (LOG L-009)
     pub sparse: bool,
+    /// the trained QSA indexer drives this microbatch (plan L-017): block-key appends on every full-slot
+    /// visit, and score/select/mask + the attn3 mask on full-slot decode batches (rows <= SPARSE_ROWS)
+    pub qsa: bool,
 }
 
 impl K<'_> {
@@ -1410,6 +1467,11 @@ impl Engine {
         self.card.vision.is_some()
     }
 
+    /// a QSAW index set is loaded (the QSA path can run / the host pool is legal)
+    pub fn qsa_enabled(&self) -> bool {
+        self.card.qsa.is_some()
+    }
+
     pub fn npages(&self) -> usize {
         self.card.npages
     }
@@ -1421,6 +1483,12 @@ impl Engine {
 
     /// Zero the conv state of resident index `res` (a new sequence).
     pub fn reset_res(&mut self, res: usize) -> Result<()> {
+        // L-017: a fresh slot starts a clean indexer stream (disarmed streams are never re-armed
+        // implicitly; this is the one place that does).
+        if self.card.qsa.is_some() && res < self.card.nres {
+            self.card.qsa_frontier[res].set(0);
+            self.card.qsa_disarmed[res].set(false);
+        }
         let c = &self.card;
         let g = &c.g;
         let mut rec = Rec::new(g, false)?;
@@ -1678,6 +1746,25 @@ impl Engine {
             .u(self.emu as u32)
             .u(rot);
         rec.dispatch(g, &p, &push, (k.n as u32, 64, 1));
+        // L-017: QSA block-key append for this pass (every full-slot visit: prefill chunks and decode
+        // rows alike; one workgroup per sequence run, rows ascending). nrm[1] is the k_proj input.
+        let qsa_full = if k.qsa {
+            match v.kind {
+                Kind::Full(i) if c.tail_cap == 0 && c.kvf.spec(v.kind)[0] < 12 => Some(i),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let (Some(i), Some(qs)) = (qsa_full, c.qsa.as_ref()) {
+            // KB computes this pass's completed blocks (reads the OLD tail; grid.y covers new blocks
+            // per run, 2 blocks per workgroup); KT then appends the run's last rows to the tail.
+            let push = Push::new().p(b.nrm[1].addr).p(qs.kt.addr).p(qs.kc.addr).p(qs.w.addr).p(k.tick).u(qs.nblk);
+            let pk = g.pipe("qsa_k", &[i as u32, 1])?;
+            rec.dispatch(g, &pk, &push, (8, (k.n / 4 + 3) as u32, 1));
+            let pk = g.pipe("qsa_k", &[i as u32, 0])?;
+            rec.dispatch(g, &pk, &push, (1, 1, 1));
+        }
         // prefill batches: attn_pf (tiles of rows, relative bias computed inline); others: attn2 with the bias table
         let pf = (k.pf() || k.n >= 2 && pf_fam("attn")) && !self.emu && !attn_pf_off();
         // the bias table (r, sink) and the batch KV quantization (k, v) are independent: one stage
@@ -1708,7 +1795,7 @@ impl Engine {
         rec.group_end(g);
 
         let (kind, slot, base, which, window) = match v.kind {
-            Kind::Full(i) => (0u32, i as u32, c.pool.addr, 0u32, 0u32),
+            Kind::Full(i) => (0u32, i as u32, c.pool_base(), 0u32, 0u32),
             Kind::Swa(i) => (1u32, i as u32, c.rings.addr, 1u32, hp.window as u32),
         };
         let so = if kind == 0u32 { c.slot_off[slot as usize] as u64 } else { 0 };
@@ -1764,6 +1851,34 @@ impl Engine {
                 rec.dispatch(g, &pb, &push, (64, k.n as u32, 1));
             }
         }
+        // L-017: the trained QSA indexer's own select chain (full slot, decode batch, rows <= SPARSE_ROWS):
+        // per-row query, per-block scores (sink/local +1e6), deterministic histogram top-K, then the read
+        // mask at 4-key granularity for attn3 (QGRAN = 2). spm bit 0 rides the L-009 apply path unchanged.
+        let mut qmask = 0u64;
+        let mut qgran = 3u32;
+        if let (Some(i), Some(qs)) = (qsa_full, c.qsa.as_ref()) {
+            if !pf && k.n <= SPARSE_ROWS {
+                let ncap = k.n as u32;
+                let qi = qs.qi.addr + (i as u64) * (8 * 512 * 4);
+                let sco = qs.score.addr + (i as u64) * (8 * qs.nblk as u64 * 4);
+                // qsa_q: raw GEMV, 8 workgroups x 64 slots (the per-head RMS scale is folded into qsa_score)
+                let pq = g.pipe("qsa_q", &[i as u32])?;
+                let push = Push::new().p(b.nrm[0].addr).p(qi).p(qs.w.addr).p(k.tick).u(ncap);
+                rec.dispatch(g, &pq, &push, (8, 1, 1));
+                let ps = g.pipe("qsa_score", &[i as u32])?;
+                let push = Push::new().p(qi).p(qs.kc.addr).p(qs.w.addr).p(sco).p(k.tick).u(qs.nblk).u(qs.cfg.sink).u(qs.cfg.local).u(ncap);
+                rec.dispatch(g, &ps, &push, (qs.nblk.div_ceil(256), k.n as u32, 1));
+                let pl = g.pipe("qsa_sel", &[i as u32])?;
+                let push = Push::new().p(sco).p(qs.sel.addr).p(k.tick).u(qs.nblk).u(qs.cfg.kblk).u(i as u32).u(ncap);
+                rec.dispatch(g, &pl, &push, (k.n as u32, 1, 1));
+                let pm = g.pipe("qsa_mask", &[i as u32])?;
+                let push = Push::new().p(qs.sel.addr).p(qs.mask.addr).p(k.tick).u(2048u32).u(qs.cfg.kblk).u(qs.cfg.sink).u(qs.cfg.local).u(i as u32).u(ncap);
+                rec.dispatch(g, &pm, &push, (k.n as u32, 1, 1));
+                spm |= 1;
+                qmask = qs.mask.addr;
+                qgran = 2;
+            }
+        }
         let p = g.pipe("attn2", &sp)?;
         let push = Push::new()
             .p(b.q.addr)
@@ -1788,8 +1903,9 @@ impl Engine {
             .u(if ts == usize::MAX { 0 } else { ts as u32 })
             .u((c.kvf.ntslots() * 2 * c.tail_cap * 2048) as u32)
             .f(1.0 / (hp.hd as f32).sqrt())
-            // L-009: attn3 sparse fields (unused by attn2): mask, exact-mass dump buffer, spm bits
-            .p(spv.map_or(0, |sb| sb.mask.addr))
+            // L-009: attn3 sparse fields (unused by attn2): mask, exact-mass dump buffer, spm bits.
+            // L-017: with the QSA chain live this visit's mask is the indexer's 4-key mask.
+            .p(if qmask != 0 { qmask } else { spv.map_or(0, |sb| sb.mask.addr) })
             .p(spv.filter(|sb| sb.mass).map_or(0, |sb| sb.mass_buf.addr))
             .u(spm);
         // the commit writes cache cells >= each row's base; attention reads cells < base and the batch planes. Ring
@@ -1834,7 +1950,7 @@ impl Engine {
             let ck = attn_chunk(k.n, MAXPAGES * 256, if which == 0 { ckf_min() } else { 256 }).0;
             let want = if which == 0 { k.maxkeys.0 as usize } else { k.maxkeys.1 as usize };
             let kmax = if want == 0 { ck } else { ck.min(want) }.next_power_of_two().clamp(256, 1024);
-            let p3 = g.pipe("attn3", &[sp[0], sp[1], sp[2], sp[3], kmax as u32, 4])?;
+            let p3 = g.pipe("attn3", &[sp[0], sp[1], sp[2], sp[3], kmax as u32, 4, qgran])?;
             rec.dispatch_indirect(g, &p3, &push, &c.mb[m].tick.sub(if which == 0 { 32 } else { 48 }, 12));
         } else {
             rec.dispatch_indirect(g, &p, &push, &c.mb[m].tick.sub(if which == 0 { 32 } else { 48 }, 12));
@@ -2107,7 +2223,7 @@ impl Engine {
     /// The command buffer of microbatch slot `m` with `n` rows and `nout` logit rows: recorded once
     /// per (row bucket, output bucket) and replayed (every per-tick value comes from the tick block); recorded every
     /// time when profiling or debugging.
-    fn segment_cb(&self, m: usize, n: usize, nout: usize, multi: bool, cands: bool, spec: u8, maxkeys: (u32, u32)) -> Result<vk::CommandBuffer> {
+    fn segment_cb(&self, m: usize, n: usize, nout: usize, multi: bool, cands: bool, spec: u8, maxkeys: (u32, u32), qsa: bool) -> Result<vk::CommandBuffer> {
         let c = &self.card;
         // L-007: the attn3 arrays are sized per command buffer by the deepest row of the batch, so the replay
         // cache keeps shallow batches (all rows < 256 keys: the depth-0 decode hot path) apart from deep ones
@@ -2118,28 +2234,33 @@ impl Engine {
         // the oracle probe writes masks from the host between steps: cached replays would race those BAR writes
         // (no barrier orders them), so oracle runs record-and-submit every step (AUX_DEBUG-style recording)
         let oracle_live = c.sparse.as_ref().is_some_and(|s| c.sparse_on.get() && s.method == 4);
+        // L-017 Phase B: a host-resident pool answers only masked (QSA) passes; a dense pass over
+        // it would read O(depth^2/chunk) bytes over PCIe, so refuse instead of crawling
+        if c.ram.get() != 0 && !qsa {
+            anyhow::bail!("the KV pool is host-resident (L-017 Phase B): only QSA-masked passes may run");
+        }
         if self.prof || self.emu || oracle_live || c.recs[m].borrow().step.is_some() || std::env::var("AUX_NO_REPLAY").is_ok() {
             let mut rec = c.recs[m].borrow_mut();
-            self.record_into(&mut rec, m, n, nout, multi, cands, spec, maxkeys, sparse)?;
+            self.record_into(&mut rec, m, n, nout, multi, cands, spec, maxkeys, sparse, qsa)?;
             return Ok(rec.cb);
         }
         let nb = n.next_power_of_two().min(NMAX);
         let ob = if nout == 0 { 0 } else { nout.next_power_of_two().min(NOUT) };
-        let key = (m, nb, ob, multi, cands, spec, shallow, sparse);
+        let key = (m, nb, ob, multi, cands, spec, shallow, sparse, qsa);
         if let Some(r) = c.cache.borrow().get(&key) {
             return Ok(r.cb);
         }
         let mut rec = Rec::new(&c.g, false)?;
-        self.record_into(&mut rec, m, nb, ob, multi, cands, spec, maxkeys, sparse)?;
+        self.record_into(&mut rec, m, nb, ob, multi, cands, spec, maxkeys, sparse, qsa)?;
         let cb = rec.cb;
         c.cache.borrow_mut().insert(key, rec);
         Ok(cb)
     }
 
-    fn record_into(&self, rec: &mut Rec, m: usize, n: usize, nout: usize, multi: bool, cands: bool, spec: u8, maxkeys: (u32, u32), sparse: bool) -> Result<()> {
+    fn record_into(&self, rec: &mut Rec, m: usize, n: usize, nout: usize, multi: bool, cands: bool, spec: u8, maxkeys: (u32, u32), sparse: bool, qsa: bool) -> Result<()> {
         let c = &self.card;
         let g = &c.g;
-        let k = K { emu: self.emu, c, hp: &self.hp, tick: c.mb[m].tick.addr, n, multi, spec, maxkeys, sparse };
+        let k = K { emu: self.emu, c, hp: &self.hp, tick: c.mb[m].tick.addr, n, multi, spec, maxkeys, sparse, qsa };
         rec.begin(g, self.prof)?;
         if std::env::var("AUX_POISON_SCRATCH").is_ok() {
             // debugging: per-visit scratch must be written before it is read within a visit; NaN-fill it at every
@@ -2433,7 +2554,43 @@ impl Engine {
         // shapes; the L-019 race was cross-microbatch interleave on aux1, single-slot here).
         let multi = spec != 2 && batch.rows.windows(2).any(|w| w[0].0 == w[1].0) && std::env::var("AUX_NO_MULTI_PF").is_err();
         let maxkeys = self.write_tick(0, batch)?;
-        let cb = self.segment_cb(0, n, nout, multi, cands, spec, maxkeys)?;
+        // L-017: QSA is armed per microbatch. Every run in the batch must (a) be on an armed slot,
+        // (b) continue that slot's indexer stream (start at its frontier, positions contiguous), and
+        // (c) fit the 8-run grid the append kernel is dispatched on. A miss runs the batch dense and
+        // arms nothing: since the pass would append nothing, every slot in it gets a hole -> disarmed
+        // until its sequence restarts at position 0 (correct output, dense speed).
+        let mut qsa = false;
+        if self.card.qsa.is_some() && self.card.qsa_on.get() && !self.emu && std::env::var("AUX_NO_ATTN3").is_err() && n <= NMAX {
+            let mut runs = 0usize;
+            let mut ok = true;
+            let mut i = 0;
+            while i < n {
+                let res = batch.rows[i].0;
+                let mut j = i + 1;
+                while j < n && batch.rows[j].0 == res {
+                    if batch.rows[j].1 != batch.rows[j - 1].1 + 1 {
+                        ok = false;
+                    }
+                    j += 1;
+                }
+                if self.card.qsa_disarmed[res].get() || batch.rows[i].1 != self.card.qsa_frontier[res].get() {
+                    ok = false;
+                }
+                runs += 1;
+                i = j;
+            }
+            if ok && runs <= 8 {
+                qsa = true;
+            } else {
+                for (res, _, _) in &batch.rows {
+                    self.card.qsa_disarmed[*res].set(true);
+                }
+                if std::env::var("CHERRY_QSA_LOG").is_ok() {
+                    eprintln!("qsa: batch runs {runs} failed the stream check -> dense, slots disarmed");
+                }
+            }
+        }
+        let cb = self.segment_cb(0, n, nout, multi, cands, spec, maxkeys, qsa)?;
         let c = &self.card;
         gpu::submit(&c.g, c.g.cq, cb, c.fences[0])?;
         // spin a while before blocking: decode-step latency is the point
@@ -2448,11 +2605,80 @@ impl Engine {
         if spec != 2 && self.card.kvf.kvarn() {
             self.seal_after(batch)?;
         }
+        // L-017: a committed pass that ran the QSA appends advances each run's indexer stream to the
+        // pass end. A verify pass (spec 2) does not: the accept length decides where the stream is next,
+        // and the speculation owner calls qsa_advance(res, next_pos) when the round settles.
+        if qsa && spec != 2 {
+            let mut i = 0;
+            while i < n {
+                let res = batch.rows[i].0;
+                let mut j = i + 1;
+                while j < n && batch.rows[j].0 == res {
+                    j += 1;
+                }
+                self.card.qsa_frontier[res].set(batch.rows[j - 1].1 + 1);
+                i = j;
+            }
+        }
         // L-009: the sparse block metadata advances with the committed frontier (same rollback-safety argument
         // as seal_after); the first decode step after a prefill therefore already has metadata for the mid region.
         if spec != 2 && self.card.sparse_on.get() && std::env::var("CHERRY_SPARSE_NOMETA").is_err() {
             self.sparse_meta_after(batch)?;
         }
+        Ok(())
+    }
+
+    /// L-017: the QSA block-key stream of resident slot `res` continues at position `next_pos`.
+    /// Called by the speculation owner after a verify round settles (accepted prefix committed,
+    /// rejected rows' writes will be overwritten when the stream revisits them - plan L-017), and
+    /// by KV rollback (truncate). Never re-arms a disarmed slot: a disarmed stream has a hole.
+    pub fn qsa_advance(&self, res: usize, next_pos: u32) {
+        if self.card.qsa.is_some() && res < self.card.nres {
+            self.card.qsa_frontier[res].set(next_pos);
+        }
+    }
+
+    /// L-017 Phase B v1: make the KV pool host-resident. Allocates `pages_total` pages of pinned host
+    /// RAM (64-page chunks, zero-filled), copies the VRAM pool pages [0, pages_copy) out, then points
+    /// every pool reference (attention reads, kvq commits, seals) at the host chunk table. From here
+    /// only QSA-masked passes may touch the pool (segment_cb refuses dense passes: a dense read of a
+    /// host pool is O(depth^2) PCIe bytes). Recorded replays are invalidated (they encode the old
+    /// base address). Bench depths past the VRAM pool simply pass pages_copy < pages_total: those
+    /// pages exist only as zeros in host RAM.
+    pub fn qsa_ram_evict(&mut self, pages_copy: usize, pages_total: usize) -> Result<()> {
+        let c = &self.card;
+        anyhow::ensure!(c.qsa.is_some(), "the RAM pool needs --qsa (only masked passes can read it)");
+        ensure!(c.ram.get() == 0, "the KV pool is already host-resident");
+        ensure!(pages_copy <= pages_total && pages_total > 0 && pages_total <= MAXPAGES, "bad eviction range {pages_copy}/{pages_total}");
+        let pb = c.page_bytes;
+        // One pinned host arena for the whole pool: Cache.base stays a plain device address (host
+        // memory has one too), so pool addressing needs no shader-side remap - a uint64_t
+        // buffer_reference in the shader kernels wedges the RADV compute ring (L-017).
+        let host = Arena::new(Place::Host, 0).alloc(&c.g, pages_total * pb)?;
+        let zero = vec![0u8; 1 << 20];
+        for o in (0..pages_total * pb).step_by(zero.len()) {
+            let n = zero.len().min(pages_total * pb - o);
+            host.write::<u8>(o, &zero[..n]);
+        }
+        // batched D2H of the committed pages in one submission (PCIe-bound)
+        let regs: Vec<vk::BufferCopy> = (0..pages_copy)
+            .map(|p| vk::BufferCopy::default().src_offset((c.pool.off + p * pb) as u64).dst_offset((host.off + p * pb) as u64).size(pb as u64))
+            .collect();
+        if !regs.is_empty() {
+            let mut rec = Rec::new(&c.g, false)?;
+            rec.begin(&c.g, false)?;
+            unsafe { c.g.device.cmd_copy_buffer(rec.cb, c.pool.buf, host.buf, &regs) };
+            self.submit_rec(&mut rec)?;
+        }
+        c.ram.set(host.addr);
+        c.ram_host.borrow_mut().push(host);
+        // replayed segments and draft segments encode the old pool base: drop them (re-record lazily)
+        for r in c.recs.iter() {
+            r.borrow_mut().step = None;
+        }
+        c.cache.borrow_mut().clear();
+        c.dcache.borrow_mut().clear();
+        eprintln!("{}: KV pool -> host RAM: {pages_total} pages ({} MiB pinned, {} copied out)", c.g.name, pages_total * pb >> 20, pages_copy * pb >> 20);
         Ok(())
     }
 
@@ -2487,7 +2713,7 @@ impl Engine {
                     let ntiles = (hi - cur) / 128;
                     let push = Push::new()
                         .p(c.tail.addr)
-                        .p(c.pool.addr)
+                        .p(c.pool_base())
                         .p(c.page_bytes as u64)
                         .p(c.slot_off[slot] as u64)
                         .p(pt0)
@@ -2528,6 +2754,84 @@ impl Engine {
             self.card.sparse_on.set(on);
             self.card.cache.borrow_mut().clear();
         }
+        Ok(())
+    }
+
+    /// L-017 probes: read one layer's block-score row of the last scored decode batch (needs a host-mapped
+    /// scratch: debug build / AUX_DEBUG=1). Empty when the scratch is not host-mapped.
+    pub fn qsa_score_read(&self, row: usize, layer: usize) -> Vec<f32> {
+        let q = self.card.qsa.as_ref().expect("qsa buffers absent");
+        if q.score.ptr.is_null() {
+            return vec![];
+        }
+        q.score.read::<f32>((layer * 8 + row) * q.nblk as usize, q.nblk as usize)
+    }
+
+    /// binary16 -> f32 (probe read-backs only)
+    fn f16_f32(h: u16) -> f32 {
+        let sign = ((h >> 15) & 1) as u32;
+        let exp = ((h >> 10) & 0x1F) as u32;
+        let man = (h & 0x3FF) as u32;
+        let (e, m) = match exp {
+            0 => (0u32, man << 13),
+            31 => (0xFFu32, man << 13),
+            _ => (exp - 15 + 127, man << 13),
+        };
+        f32::from_bits((sign << 31) | (e << 23) | m)
+    }
+
+    /// L-017 probes: raw indexer tensors (AUX_MAP_SCRATCH=1): the per-(res,layer) hidden tail (4 x 2304 f32)
+    /// and one pooled block key (128 f32).
+    pub fn qsa_kt_read(&self, res: usize, layer: usize) -> Vec<f32> {
+        let q = self.card.qsa.as_ref().expect("qsa buffers absent");
+        if q.kt.ptr.is_null() {
+            return vec![];
+        }
+        q.kt.read::<f32>((res * 8 + layer) * (crate::qsa::QSA_TAIL * crate::qsa::QSA_NEMBD), crate::qsa::QSA_TAIL * crate::qsa::QSA_NEMBD)
+    }
+
+    pub fn qsa_kc_read(&self, res: usize, layer: usize, blk: usize) -> Vec<f32> {
+        let q = self.card.qsa.as_ref().expect("qsa buffers absent");
+        if q.kc.ptr.is_null() {
+            return vec![];
+        }
+        let raw = q.kc.read::<u16>(((res * 8 + layer) * q.nblk as usize + blk) * crate::qsa::QSA_DIDX, crate::qsa::QSA_DIDX);
+        raw.iter().map(|&h| Self::f16_f32(h)).collect()
+    }
+
+    /// L-017 probes: the last visit's 4-head indexed query for one row of one layer (512 f32).
+    pub fn qsa_qi_read(&self, row: usize, layer: usize) -> Vec<f32> {
+        let q = self.card.qsa.as_ref().expect("qsa buffers absent");
+        if q.qi.ptr.is_null() {
+            return vec![];
+        }
+        q.qi.read::<f32>((layer * 8 + row) * (crate::qsa::QSA_HIDX * crate::qsa::QSA_DIDX), crate::qsa::QSA_HIDX * crate::qsa::QSA_DIDX)
+    }
+
+    /// L-017 probes: row `r` of this-visit scratch buffer `j` of the attn block (2304 f32; the last recorded
+    /// visit for that slot owns the buffer). j = 0 is the q_proj input, 1 the k_proj input.
+    pub fn nrm_row_read(&self, j: usize, r: usize) -> Vec<f32> {
+        let b = &self.card.bufs;
+        if b.nrm[j].ptr.is_null() {
+            return vec![];
+        }
+        b.nrm[j].read::<f32>(r * 2304, 2304)
+    }
+
+    /// L-017 probes: read one (row, slot) selection list (K i32 block ids, -1 pad) of the last decode batch.
+    pub fn qsa_sel_read(&self, row: usize, slot: usize) -> Vec<i32> {
+        let q = self.card.qsa.as_ref().expect("qsa buffers absent");
+        if q.sel.ptr.is_null() {
+            return vec![];
+        }
+        let k = q.cfg.kblk as usize;
+        q.sel.read::<i32>((row * 8 + slot) * k, k)
+    }
+
+    /// Toggle the trained QSA indexer path (plan L-017); requires the buffers (--qsa / CHERRY_QSA).
+    pub fn set_qsa(&mut self, on: bool) -> Result<()> {
+        ensure!(self.card.qsa.is_some() || !on, "qsa buffers absent (--qsa not given)");
+        self.card.qsa_on.set(on);
         Ok(())
     }
 
@@ -2606,7 +2910,7 @@ impl Engine {
                 if hi > cur {
                     let npages = hi.div_ceil(8) - cur / 8;
                     let push = Push::new()
-                        .p(c.pool.addr)
+                        .p(c.pool_base())
                         .p(pt0)
                         .p(sp.m1.addr)
                         .p(sp.m2.addr)
@@ -2741,6 +3045,12 @@ impl Engine {
             sp.rewind = accepted + 1 < rows;
             sp.keep = accepted + 1;
             self.ddlen = sp.dlen;
+            // L-017: a verify pass (spec 2) does not advance the indexer stream itself; the accepted
+            // prefix is what the stream continues from (rejected rows' appends get overwritten when
+            // the stream revisits those positions).
+            if sp.res < self.card.nres {
+                self.card.qsa_frontier[sp.res].set(sp.dlen as u32);
+            }
         }
     }
 

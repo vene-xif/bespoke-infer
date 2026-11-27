@@ -1000,3 +1000,57 @@
   50 % bar. Stock remains the `--draft` CLI default and the offline-corpus winner (document continuation is
   its home distribution); nothing was deleted, the toggle is the path. kernel-kb
   `records/2026-11-26_dspark-intuit-drafter-ab_attempt01`.
+
+## L-017 · trained QSA indexer attention opt-in + host-RAM KV pool (Stage 17) - opt-in for deep contexts, dense default untouched
+- **Change:** opt-in QSA (`--qsa <indexer.bin>` / `CHERRY_QSA=1`, budget `CHERRY_QSA_K` blocks, default 512,
+  local 64, sink 4): the 8 trained indexers (layers 5,11..47, QSAW->QSAT v2 repack via
+  `engine/tools/qsa_transpose.py` - `wk` transposed in-place, `wq` row-major) score 256-key blocks per step
+  through six new shaders (`qsa_k/qsa_q/qsa_score/qsa_sel/qsa_mask` + the attn3 QGRAN=2 mask path, spec const
+  6): KB block keys ride a 16-slot KT tail (`QSA_TAIL=16`, proof in `qsa.rs`: T > 2W-1 for W <= 8) so a decode
+  step recomputes only the frontier block; `qsa_q` projects the query, score relu-gates (per-(row,head) RMS
+  folded into `w_head`, legal since relu is positively homogeneous), sel histogram-top-K writes a 4-key-
+  granularity mask read by attn3 (sink + local-64 + top-K). `CHERRY_SPARSE` and QSA are mutually exclusive
+  (asserted). **Phase B:** `qsa_ram_evict(pages_copy, pages_total)` moves the whole KV pool to ONE pinned
+  `Place::Host` arena (one batched D2H, replays dropped, dense passes over a host pool refused), decode
+  continues reading the same bf16 pages over PCIe under the QSA mask; `MAXPAGES` 1024->2048 (512k tokens
+  addressable); the `Place::Host` arena is exempted from the 4 GiB single-allocation guard (host budget, not
+  card budget). Dense default path: no shader file changed (attn2/kv/common byte-identical), QSA gated by
+  `qsa_enabled()`.
+- **Correctness (post-fix kernels + QSAT file):** raw `qi` dumps bit-exact vs numpy (L7 0.0; L0 dump mismatch is
+  the known pre-existing nrm-artifact), `kc` blocks match reference to f16 quant (0.0019); `cargo test -p
+  bespoke-cherry-inkling2 --lib qsa` green (QSAT v2 header). KL vs dense (teacher-forced): 131k top-1 **1.000**
+  at K 256/512/1024 (med KL 0.015/0.013/0.007), 32k top-1 0.938 med 0.062 (chain slightly outweighs read savings
+  at that depth). Host-pool 131k decode: top-1 1.000, med KL 0.020.
+- **Decode ms/step (steps 12/16 warm 4, `--chunk 512`, pinned env, service stopped; `g2/deep{32768,131072}`):**
+
+  | depth | dense | qsa K=256 | qsa K=512 | qsa K=1024 | qsa host-pool (K=512) |
+  |-------|------:|----------:|----------:|-----------:|----------------------:|
+  | 32k   | 14.35 | -         | 15.67     | -          | -                     |
+  | 131k  | 18.37 | 16.85     | 16.93     | 17.01      | 19.22                 |
+  | 256k  | n/a   | -         | -         | -          | 20.45 (`bench-ram`)   |
+  | 512k  | n/a   | -         | -         | -          | 21.41 (`bench-ram`)   |
+
+  **QSA decode is strictly faster than dense from ~64k depth**; host pool costs ~ +2.3 ms PCIe at 131k and is
+  the only path past the ~310k-token VRAM pool (512k = 6.1 GiB pinned; a 24 GiB pinned budget ~ 2.1M tokens).
+  **v1 honesty:** eviction does NOT free the VRAM pool buffer; production park/spec over a host pool is v2.
+- **Read:** the first chain build was +14 ms/step over dense (single-workgroup `qsa_q` GEMV = 13.36 ms/step of
+  pure wave latency; `qsa_k` reading wq rows lane-strided) - fixed by parallel GEMV (grid (8,1,1), quad folded
+  by two shuffles, raw qi) + in-dim-major dword loads off the transposed `wk`: chain ~1.9 ms/step, net win only
+  where attention reads dominate. Budget K is nearly free in speed (+0.16 ms K 256->1024) and buys KL: pick
+  1024 at depth. Two hard-won engine facts: (1) a `uint64_t` buffer_reference table read inside `kv.glsl`
+  faults/wedges the RADV compute ring on EVERY including kernel (bisected, reboot-grade) - host placement works
+  only as one contiguous arena whose base is a normal device address; (2) **pre-existing** dense *prefill* ring
+  wedge at prompt >= 160k (10-s job timeout, self-recovering resets), reproduced identically on HEAD 24111bf -
+  real corpora beyond ~131k await a separate fix; deeper cells above are synthetic (`bench-ram`, zero pages,
+  timing only). kernel-kb `records/2026-11-27_qsa-indexer-chain_attempt02` (+ u64-table and prefill-wedge records).
+- **Gates (deployed binary, CHERRY_KV=balanced CHERRY_KV_TAIL=0 CHERRY_RESERVE_MIB=768, QSA OFF, all exit 0):**
+  selftest 75 ok incl. vision cos floors; selftest --filter vision 6/6; decode-check x 2 fresh processes all reps
+  identical; multi-check (short/long/deep32768, len 64 chunk 16) max |dlogit| 0.000e0; state-check bit-identical
+  8/8; park-check all moves bit-identical (ctx 2048 + 16384); spec-check intuit on long + deep131072-head and
+  deep131072@130992 widths 0,3,5,7: 0 mismatches, max |dlogit| 0.00e0; spec-mt intuit long + deep131072: PASS
+  (hot + snapshot resumes >= 20 %). Boot: **1088 KV pages**, drafter KV 1 linear x 131072 (272 MiB) + rings 4
+  MiB, VRAM 15744/16368 - byte-identical boot lines to HEAD at the same command (MAXPAGES growth costs nothing).
+- **Verdict:** **ADOPTED as opt-in** - QSA (`--qsa <indexer>`) for deep decode: strictly faster than dense from
+  ~64k depth, +10 % at 131k, top-1 1.000 there; `--ram-evict` (probe/bench) proves the host-RAM pool: 512k
+  tokens at 21.4 ms/step. Default deployment unchanged: dense, bit-identical. Not adopted: host pool in
+  production serve (v2), >131k real prefill (pre-existing wedge, separate entry).

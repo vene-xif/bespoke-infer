@@ -298,6 +298,11 @@ impl Kv {
         let s = self.seqs[i].as_mut().unwrap();
         s.tokens.truncate(len);
         s.spans.retain(|&(st, n, _)| st as usize + n as usize <= len);
+        // L-017: the QSA indexer stream resumes at the new length (appends past it get overwritten when
+        // the stream revisits those positions; same staleness rule as the L-009 metadata below)
+        if let Some(r) = s.res {
+            e.qsa_advance(r, len as u32);
+        }
         // L-009: sparse block metadata covering positions >= len is stale (their pool cells get rewritten);
         // blocks fully below len hold unchanged tokens
         if let (Some(r), Some(sp)) = (s.res, e.card.sparse.as_ref()) {

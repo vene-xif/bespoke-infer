@@ -1,0 +1,98 @@
+#version 460
+// QSA top-K block selection (plan L-017): deterministic 2-pass 8+8-bit histogram select over the
+// score row's blocks [0, nblk_g) - the same algorithm as strata-inkling2's k_qsa_select_topk:
+// pass 1 finds the 8-bit bin holding the K-th largest, pass 2 the 8-bit sub-bin within it, then
+// emit strictly above the 16-bit threshold and fill at the threshold, capped at K. Scores are
+// non-negative (relu sums / the fixed 1e6), so IEEE bits of a non-negative float are order-
+// isomorphic to the value. sel[(row * 8 + slot) * K + k] = block id or -1.
+// When nblk_g <= K every block is selected (dense: the mask covers every sub-block, so the
+// attention reads everything exactly as the dense path would).
+#include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t score;
+    uint64_t sel;
+    uint64_t tick;
+    uint nblk;
+    uint k;
+    uint slot;   // full-attention slot (this visit); sel is per (row, slot)
+    uint ncap;
+} p;
+
+shared uint hist[256];
+shared uint s_hi;      // pass-1 winning bin and the count strictly above it
+shared uint s_cnt;
+shared uint s_thresh;  // 16-bit threshold key
+shared uint s_out;     // emission counter
+
+void main() {
+    const uint r = gl_WorkGroupID.x;
+    if (r >= min(tick_n(p.tick), p.ncap)) return;
+    const uint t = gl_LocalInvocationID.x;
+    const uint pos = row_pos(p.tick, r);
+    // clamped to the score capacity (p.nblk): blocks past it are unscorable (see qsa_score) - only
+    // reachable at bench depths past the cache
+    const uint nblk_g = min((pos + 1u) >> 2, p.nblk);
+    const uint K = p.k;
+    const uint64_t selb = p.sel + (uint64_t(r) * 8u + p.slot) * uint64_t(K) * 4ul;
+    if (nblk_g <= K) {
+        for (uint k = t; k < K; k += 256u) I32(selb).v[k] = k < nblk_g ? int(k) : -1;
+        return;
+    }
+    const uint64_t scb = p.score + uint64_t(r) * uint64_t(p.nblk) * 4ul;
+
+    hist[t] = 0u;
+    barrier();
+    for (uint b = t; b < nblk_g; b += 256u) {
+        const uint key = F32(scb).v[b] > 0.0 ? (floatBitsToUint(F32(scb).v[b]) >> 16) : 0u;
+        atomicAdd(hist[key >> 8], 1u);
+    }
+    barrier();
+    if (t == 0u) {
+        uint acc = 0u, hi = 0u, c = 0u;
+        for (uint i = 255u; i >= 1u; --i) {
+            if (acc + hist[i] >= K) { hi = i; break; }
+            acc += hist[i];
+        }
+        s_hi = hi;
+        s_cnt = acc;
+    }
+    barrier();
+    const uint hi_bin = s_hi;
+    hist[t] = 0u;
+    barrier();
+    for (uint b = t; b < nblk_g; b += 256u) {
+        const uint key = F32(scb).v[b] > 0.0 ? (floatBitsToUint(F32(scb).v[b]) >> 16) : 0u;
+        if ((key >> 8) == hi_bin) atomicAdd(hist[key & 255u], 1u);
+    }
+    barrier();
+    if (t == 0u) {
+        const uint rem = K - s_cnt;
+        uint acc = 0u, lo = 0u;
+        for (uint i = 255u; i >= 1u; --i) {
+            if (acc + hist[i] >= rem) { lo = i; break; }
+            acc += hist[i];
+        }
+        s_thresh = (hi_bin << 8) | lo;
+        s_out = 0u;
+    }
+    barrier();
+    const uint thresh = s_thresh;
+    for (uint b = t; b < nblk_g; b += 256u) {
+        const uint key = F32(scb).v[b] > 0.0 ? (floatBitsToUint(F32(scb).v[b]) >> 16) : 0u;
+        if (key > thresh) {
+            const uint i = atomicAdd(s_out, 1u);
+            if (i < K) I32(selb).v[i] = int(b);
+        }
+    }
+    barrier();
+    for (uint b = t; b < nblk_g; b += 256u) {
+        const uint key = F32(scb).v[b] > 0.0 ? (floatBitsToUint(F32(scb).v[b]) >> 16) : 0u;
+        if (key == thresh) {
+            const uint i = atomicAdd(s_out, 1u);
+            if (i < K) I32(selb).v[i] = int(b);
+        }
+    }
+}
