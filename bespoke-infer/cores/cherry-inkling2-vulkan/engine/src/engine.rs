@@ -2755,13 +2755,13 @@ impl Engine {
     }
 
     /// Seal every KVarN pool tile that is now fully committed for each sequence in the batch (engine LOG L-007).
-    /// Tiles with positions below the pass's base read the bf16 tail ring; those in the pass read the exact
-    /// K / V scratch (still holding this pass's rows until the next one overwrites them).
+    /// L-018: every source row is read from the per-slot bf16 tail ring (kv_tail filled this pass's rows during
+    /// the pass). The shared f32 K / V scratch is NOT a source: every visit's qkvr rewrites it, so after the
+    /// batch it holds only the last visit's rows (the L-007 wrong-layer bug).
     fn seal_after(&mut self, batch: &Batch) -> Result<()> {
         let c = &self.card;
         let g = &c.g;
         let ks: Vec<usize> = (0..8).filter(|&s| c.kvf.kfull[s] >= 12).collect();
-        let b = &c.bufs;
         let tail_cap = c.tail_cap as u32;
         let tres = (c.kvf.ntslots() * 2 * c.tail_cap * 1024) as u32;
         let mut rec = Rec::new(g, false)?;
@@ -2781,6 +2781,16 @@ impl Engine {
                 // seal tiles fully covered by [0, pos0 + nres) (positions committed by / before this pass)
                 let hi = (pos0 + nres) / 128 * 128;
                 if hi > cur {
+                    // L-018: every seal source row comes from the bf16 tail ring (the shared f32 scratch is
+                    // rewritten by every visit's qkvr, so it cannot be a seal source after the batch ran).
+                    // The ring holds the last tail_cap rows: [pos0 + nres - tail_cap, pos0 + nres).
+                    let oldest = cur;
+                    if (pos0 + nres) as u64 > oldest as u64 + tail_cap as u64 {
+                        anyhow::bail!(
+                            "kvarn seal: ring window {tail_cap} cannot cover the {}-position gap since the last seal: raise the kv spec's tail= (>= pass rows + 128)",
+                            (pos0 + nres) - oldest
+                        );
+                    }
                     let t0 = cur / 128;
                     let ntiles = (hi - cur) / 128;
                     let push = Push::new()
@@ -2789,16 +2799,12 @@ impl Engine {
                         .p(c.page_bytes as u64)
                         .p(c.slot_off[slot] as u64)
                         .p(pt0)
-                        .p(b.k.addr)
-                        .p(b.v.addr)
                         .u(tail_cap)
                         .u(t0)
                         .u(slot as u32)
                         .u(res as u32)
                         .u(idx as u32)
                         .u(tres)
-                        .u(pos0)
-                        .u(i as u32)
                         .u(KVG_GAUGE.with(|g| *g));
                     let p = g.pipe("kvarn_seal", &c.kvf.spec(Kind::Full(slot)))?;
                     rec.dispatch(g, &p, &push, (ntiles, 8, 2));
@@ -2814,6 +2820,128 @@ impl Engine {
         unsafe {
             g.device.destroy_fence(f, None);
             g.device.free_command_buffers(g.pool, &[rec.cb]);
+        }
+        if std::env::var("CHERRY_KV_DUMP").is_ok() {
+            let staging = self.host_alloc(4 << 20)?; // [8 tiles | ring rows | scratch rows | tick | ring dump]
+            self.kv_audit(batch, &staging)?;
+        }
+        Ok(())
+    }
+
+    /// L-018 root-cause audit (CHERRY_KV_DUMP=dir): reconstruct every KVarN pool tile sealed so far for this
+    /// batch on the host with the exact `kvn_row8` loader model and compare against the exact truth rows - the
+    /// bf16 tail ring (the only seal source; positions outside the ring window are skipped, their sources are
+    /// no longer observable). One batched device->host copy per (tile, plane). Prints a relerr line per
+    /// (tile, plane) - it must sit at the format's quantization noise (~0.02 at 6 bit) - and dumps
+    /// [recon | truth] f32 tiles whose relerr exceeds the gate (L-018: the wrong-layer bug showed rel ~1.0).
+    fn kv_audit(&self, batch: &Batch, staging: &gpu::Slice) -> Result<()> {
+        let dir = std::env::var("CHERRY_KV_DUMP").unwrap();
+        let c = &self.card;
+        if c.ram.get() != 0 {
+            return Ok(()); // the audit reads the VRAM pool slice; a host-resident pool is not covered
+        }
+        std::fs::create_dir_all(&dir).ok();
+        let res_only: usize = std::env::var("CHERRY_KV_DUMP_RES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(usize::MAX);
+        let ks: Vec<usize> = (0..8).filter(|&s| c.kvf.kfull[s] >= 12).collect();
+        let mut front: Vec<(usize, u32)> = vec![]; // (res, frontier) per run
+        let mut i = 0;
+        while i < batch.rows.len() {
+            let (res, pos0, _) = batch.rows[i];
+            let mut j = i + 1;
+            while j < batch.rows.len() && batch.rows[j].0 == res {
+                j += 1;
+            }
+            front.push((res, pos0 + (j - i) as u32));
+            i = j;
+        }
+        let tail_cap = c.tail_cap;
+        let ntslots = c.kvf.ntslots();
+        const TBM: usize = 2048 * 6 + 1024; // widest KVarN tile (6 bit)
+        let off_ring = 8 * TBM;
+        for &(res, frontier) in &front {
+            if res_only != usize::MAX && res != res_only {
+                continue;
+            }
+            for &slot in &ks {
+                let (kf, vf) = (c.kvf.kfull[slot], c.kvf.vfull[slot]);
+                let tb = |f: u32| 2048 * (f - 10) as usize + 1024;
+                let hi = c.sealed.read::<u32>(res * 8 + slot, 1)[0] as usize;
+                let ts = c.kvf.tslot(slot);
+                let ntiles = hi / 128;
+                if ntiles == 0 {
+                    continue;
+                }
+                let pt = c.pt.read::<u32>(res * MAXPAGES, (ntiles * 128 + 255) / 256);
+                for t in 0..ntiles {
+                    // ring rows are only a valid truth inside the ring window
+                    if frontier as usize > tail_cap && 128 * t + 128 < frontier as usize - tail_cap {
+                        continue;
+                    }
+                    let page = pt[(128 * t + 64) >> 8] as usize;
+                    for kv in 0..2usize {
+                        let fmt = if kv == 0 { kf } else { vf };
+                        let tbf = tb(fmt);
+                        let kplane = pool_plane_bytes(kf);
+                        let mut rec = gpu::Rec::new(&c.g, false)?;
+                        rec.begin(&c.g, false)?;
+                        for kvh in 0..8usize {
+                            let off = page * c.page_bytes
+                                + c.slot_off[slot]
+                                + if kv == 1 { kplane } else { 0 }
+                                + (kvh * 2 + (t & 1)) * tbf;
+                            rec.copy_at(&c.g, &c.pool, off, staging, kvh * TBM, tbf);
+                            for r in 0..128usize {
+                                let pos = 128 * t + r;
+                                let idx = pos % tail_cap;
+                                let off = ((res * ntslots + ts) * 2 + kv) * tail_cap * 2048 + idx * 2048 + kvh * 256;
+                                rec.copy_at(&c.g, &c.tail, off, staging, off_ring + (r * 8 + kvh) * 256, 256);
+                            }
+                        }
+                        rec.end(&c.g)?;
+                        let f = c.g.fence()?;
+                        gpu::submit(&c.g, c.g.cq, rec.cb, f)?;
+                        gpu::wait(&c.g, f, 0)?;
+                        unsafe {
+                            c.g.device.destroy_fence(f, None);
+                            c.g.device.free_command_buffers(c.g.pool, &[rec.cb]);
+                        }
+                        let mut recon = vec![0.0f32; 8 * 128 * 128];
+                        let mut truth = vec![0.0f32; 8 * 128 * 128];
+                        for kvh in 0..8usize {
+                            let bytes = staging.read::<u8>(kvh * TBM, tbf);
+                            for r in 0..128usize {
+                                let row = crate::selftest::kvarn_row(&bytes, fmt, r, kv == 0);
+                                let blk = kvh * 128 * 128 + r * 128;
+                                recon[blk..blk + 128].copy_from_slice(&row);
+                                let tr = staging.read::<u8>(off_ring + (r * 8 + kvh) * 256, 256);
+                                for (d, tv) in truth[blk..blk + 128].iter_mut().enumerate() {
+                                    *tv = crate::selftest::bf16_val(u16::from_le_bytes([tr[2 * d], tr[2 * d + 1]]));
+                                }
+                            }
+                        }
+                        let mut se = 0.0f64;
+                        let mut sx = 0.0f64;
+                        let mut mx = 0.0f64;
+                        for (a, b) in recon.iter().zip(&truth) {
+                            let d = *a as f64 - *b as f64;
+                            se += d * d;
+                            sx += *b as f64 * *b as f64;
+                            if d.abs() > mx {
+                                mx = d.abs();
+                            }
+                        }
+                        let rel = (se / sx.max(1e-30)).sqrt();
+                        let name = if kv == 0 { "K" } else { "V" };
+                        eprintln!("kvaudit res{res} slot{slot} tile{t} {name}: rel {rel:.4} maxabs {mx:.2}");
+                        if rel > 0.05 {
+                            let mut o = Vec::with_capacity(2 * recon.len());
+                            o.extend(recon.iter().chain(truth.iter()));
+                            let raw: Vec<u8> = o.iter().flat_map(|v: &f32| v.to_le_bytes()).collect();
+                            std::fs::write(format!("{dir}/res{res}-slot{slot}-tile{t}-{name}.f32"), raw)?;
+                        }
+                    }
+                }
+            }
         }
         Ok(())
     }

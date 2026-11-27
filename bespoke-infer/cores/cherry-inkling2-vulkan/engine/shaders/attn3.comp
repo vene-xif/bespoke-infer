@@ -41,6 +41,10 @@ shared uint VSC[KMAX];              // mode << 30 | scale byte offset from VAD (
 shared vec4 accv[128];
 // L-009 sparse: mask words covering the chunk, indexed by absolute word (key >> 8) - (k0 >> 8)
 shared uint MSK[8];
+// L-018: KVarN K-tile axes staged per 128-token tile in LDS (Ak / Bk are per-tile, NOT slot-constant):
+// half h = 0 covers the chunk's even tile, h = 1 the odd one. Ck[t] is the key's row scalar, loaded per key.
+shared float KAK[2][128];
+shared float KBK[2][128];
 
 // read this key under the sparse mask (L-009): always true when no mask, above kme, or selected
 bool key_read(uint key, uint kme, uint w0) {
@@ -137,10 +141,26 @@ void main() {
         return;
     }
     barrier();
+    // L-018: the phase-3 V thread owns dims 8l..8l+7 for the whole chunk; Cv (the V tile's per-channel column
+    // scale) is reloaded into these registers whenever the streamed key crosses into a new 128-token tile.
+    float cvc[8] = float[](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    uint64_t prev_vd = ~0ul;
     // phase 1: scores, keys k0 + t + 256 u (u < 4)
     float mloc[3] = float[](-1e30, -1e30, -1e30);
     bool dumpm = (p.spm & 2u) != 0u;
     for (uint u = 0u; u < KMAX / 256u; ++u) {
+    // L-018: stage the two KVarN K tiles this block covers (Ak / Bk are per 128-token tile): half h = t >> 7
+    // takes the tile starting k0 + 256u + 128h. Threads past k1 keep stale values but read them only for valid keys.
+    if (kvn_fmt(KQ)) {
+        uint h = t >> 7u, c = t & 127u;
+        uint tk = k0 + 256u * u + 128u * h;
+        if (tk < sealed) {
+            uint64_t tl = kvn_tile(cc, pt, 0u, tk, g), cb = tl + 2048ul * kv_nbits(KQ);
+            KAK[h][c] = F32(cb + c * 4ul).v[0];
+            KBK[h][c] = f16_at(cb + 512ul + c * 2ul);
+        }
+    }
+    barrier();
     uint key = k0 + t + 256u * u;
     bool valid = key < k1 && key_read(key, kme, w0);
     float s[3] = float[](-1e30, -1e30, -1e30);
@@ -208,9 +228,20 @@ void main() {
             float v[8];
             if (key < sealed) {
                 if (kvn_fmt(KQ)) {
+                    // L-018: axes from the LDS-staged tile (zero global axis loads in the l loop); Ck[t] is
+                    // one row broadcast per key; codes: one aligned uvec4, all N in 2..6
                     uint64_t tl = kvn_tile(cc, pt, 0u, key, g);
+                    uint h = key >> 7 & 1u, crow = key & 127u;
+                    float ck = f16_at(tl + 2048ul * kv_nbits(KQ) + 768ul + crow * 2ul);
+                    [[unroll]]
                     for (uint l = 0u; l < 16u; ++l) {
-                        kvn_row8(KQ, tl, key & 127u, l, true, v);
+                        vec4 la = vec4(KAK[h][8u * l], KAK[h][8u * l + 1u], KAK[h][8u * l + 2u], KAK[h][8u * l + 3u]);
+                        vec4 lb = vec4(KAK[h][8u * l + 4u], KAK[h][8u * l + 5u], KAK[h][8u * l + 6u], KAK[h][8u * l + 7u]);
+                        vec4 ba = vec4(KBK[h][8u * l], KBK[h][8u * l + 1u], KBK[h][8u * l + 2u], KBK[h][8u * l + 3u]);
+                        vec4 bb = vec4(KBK[h][8u * l + 4u], KBK[h][8u * l + 5u], KBK[h][8u * l + 6u], KBK[h][8u * l + 7u]);
+                        uint kxw;
+                        uvec4 kw = kvn_codes8(KQ, tl, crow, l, kxw);
+                        kvn_unpack8(KQ, tl, crow, l, true, kw, kxw, la, ba, lb, bb, ck, 0.0, 0.0, v);
                         vec4 a = vec4(v[0], v[1], v[2], v[3]), b = vec4(v[4], v[5], v[6], v[7]);
                         d0 += dot(a, QS[0][2u * l]) + dot(b, QS[0][2u * l + 1u]);
                         d1 += dot(a, QS[1][2u * l]) + dot(b, QS[1][2u * l + 1u]);
@@ -263,6 +294,9 @@ void main() {
     for (uint h = 0u; h < 3u; ++h) mloc[h] = max(mloc[h], s[h]);
     if (dumpm) {
         [[unroll]] for (uint h = 0u; h < 3u; ++h) dump_mass(h, s[h], u, k0, r, g);
+    }
+    if (kvn_fmt(KQ)) {
+        barrier();   // the next u overwrites the staged KAK / KBK
     }
     }
     // phase 2: per-head max, exp, sum
@@ -360,7 +394,22 @@ void main() {
             } else if (mode == 1u) {
                 tail_row8(vd, l, vf);
             } else if (mode == 2u) {
-                kvn_row8(VQ, vd, (k0 + j) & 127u, l, false, vf);
+                // L-018: the V thread's Cv columns live in registers, reloaded only on a tile change
+                // (once per 128 keys); per key: the row's Av / Bv broadcasts + the aligned codes window
+                uint crow = (k0 + j) & 127u;
+                if (vd != prev_vd) {
+                    uint64_t vcb = vd + 2048ul * kv_nbits(VQ);
+                    [[unroll]]
+                    for (uint e = 0u; e < 8u; ++e) cvc[e] = F32(vcb + l * 32ul + e * 4ul).v[0];
+                    prev_vd = vd;
+                }
+                uint64_t vcb = vd + 2048ul * kv_nbits(VQ);
+                float av = f16_at(vcb + 512u + crow * 2u), bv = f16_at(vcb + 768u + crow * 2u);
+                uint vxw;
+                uvec4 vw = kvn_codes8(VQ, vd, crow, l, vxw);
+                kvn_unpack8(VQ, vd, crow, l, false, vw, vxw,
+                            vec4(cvc[0], cvc[1], cvc[2], cvc[3]), vec4(0.0), vec4(cvc[4], cvc[5], cvc[6], cvc[7]), vec4(0.0),
+                            1.0, av, bv, vf);
             } else {
                 kv_row8(kv_fmt_bb(1u), vd, vd + (VSC[j] & ((1u << 30) - 1u)), l, vf);
             }

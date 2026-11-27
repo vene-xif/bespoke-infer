@@ -831,9 +831,17 @@ impl Rec {
         if bytes == 0 {
             return;
         }
+        self.copy_at(g, src, 0, dst, 0, bytes);
+    }
+    /// byte copy `src[src_byte .. + bytes] -> dst[dst_byte .. + bytes]` (audit / debug readbacks)
+    pub fn copy_at(&mut self, g: &Gpu, src: &Slice, src_byte: usize, dst: &Slice, dst_byte: usize, bytes: usize) {
+        assert!(src_byte + bytes <= src.bytes && dst_byte + bytes <= dst.bytes, "copy_at out of range");
+        if bytes == 0 {
+            return;
+        }
         self.sync(g, Next::Copy);
         self.wrote.1 = true;
-        let region = [vk::BufferCopy::default().src_offset(src.off as u64).dst_offset(dst.off as u64).size(bytes as u64)];
+        let region = [vk::BufferCopy::default().src_offset((src.off + src_byte) as u64).dst_offset((dst.off + dst_byte) as u64).size(bytes as u64)];
         unsafe { g.device.cmd_copy_buffer(self.cb, src.buf, dst.buf, &region) };
         self.barrier(g);
         self.stamp(g, "copy");

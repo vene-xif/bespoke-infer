@@ -1118,3 +1118,71 @@
   18.5 ms/step (was 21.4). The NaN-scorer fix makes the trained indexer actually select for the
   first time (same-corpus same-input top-1 1.000 vs the old binary's 0.75 at 32k). Dense default
   untouched: all gates green, deploy boot byte-identical.
+
+---
+
+## L-018 · KVarN resurrection: seal wrong-layer fix + tile-stride fix + LDS-staged axes decode (Stage 18/18a) - default stays balanced
+
+- **Date:** 2026-11-27
+- **Root cause (the ~0.46 KL floor L-007 rejected KVarN on was three engine bugs, not the format):**
+  (1) `kvarn_seal` read rows `>= base` from the shared f32 K/V scratch AFTER the batch, but every visit's qkvr
+  rewrites `b.k`/`b.v` - the scratch held the LAST visit's rows, so every mid/deep position quantized the wrong
+  layer's activations (cross-layer contamination in ~2/3 of positions; deadend01's numpy replica faithfully
+  reproduced the bug, which is why it "proved" the format at fault).
+  (2) the K axes block was 1280 B (`Ak f32[128] | Bk f16[128] | Ck f16[128]`) but the tile stride gives 1024 B
+  of axes - every KVarN tile trampled its neighbour's first codes row.
+  (3) the rescue attempt (fold Ck into the per-channel affine to fit 1024 B) costs ~2.5 dB at 6 bit: quantization
+  is per-row (`row_s` drifts per row), the axes per-channel - the fold is mathematically lossy here.
+  Plus a sinkhorn K-branch race (threads 0..63 read AUX min/step before 64..127 wrote it -> 1e23 magnitudes for
+  half the channels; min/max must use the thread's own locals, AUX only after a barrier), and selftest fixtures
+  that sealed an all-zero ring window (the KVarN attn gates were vacuously green).
+- **Change:** every seal source row now comes from the bf16 tail ring (`kv_tail` writes each pass row during the
+  pass; exact); the engine enforces `tail_cap >= 128 + max pass rows` for KVarN specs. K axes block EXACTLY
+  1024 B, V-tile-symmetric: Ak f32 [0,512) | Bk f16 [512,768) | Ck f16 [768,1024). Decode (`attn3`): Ak/Bk
+  staged once per 128-token tile per workgroup in LDS (256 dwords), Ck one scalar per key, codes one aligned
+  uvec4 per 8 dims (`kvn_codes8`/`kvn_unpack8` split in `kv.glsl`; the portable `kvn_row8` keeps its shape for
+  prefill/attn2/audit). V path: Cv columns live in registers across the key loop, reloaded only on tile change.
+  New gates: selftest KVarN seal round-trip (GPU seal -> host `kvarn_row` model of `kvn_row8` vs the exact bf16
+  truth rows; q4 23.5 dB vs block 23.4, q6 34.5 dB vs block 36.2, gate block - 3 dB), ring window populated in
+  the fixture, `CHERRY_KV_DUMP` batch tile audit (reconstruct vs truth, relerr must sit at quantization noise).
+- **KL vs same-engine bf16 reference (top-1; deep32768 forward --stride 8, new `--stride` flag):**
+  | corpus | kvarn4 | kvarn5 | kvarn6 | balanced | q6_0 | q8_0 |
+  | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+  | short (181 pos) | 0.003989 (98.90 %) | 0.005814 (99.45 %) | 0.004791 (98.90 %) | 0.007450 (98.90 %) | 0.006712 (99.45 %) | 0.005051 (98.34 %) |
+  | long (3,462 pos) | 0.006193 (95.84 %) | 0.004889 (96.50 %) | 0.004743 (96.59 %) | 0.004976 (96.88 %) | 0.004108 (97.05 %) | 0.004024 (97.23 %) |
+  | deep32768 stride-8 (4,100 pos) | 0.002763 (98.66 %) | 0.002253 (98.61 %) | 0.002005 (98.76 %) | 0.002201 (98.83 %) | 0.001886 (99.07 %) | 0.001676 (98.95 %) |
+  The floor is gone at every depth (worst 0.0062); the ordering is the expected quantization-cost gradient.
+- **Dense decode parity (RX 6900 XT, `CHERRY_KV=<fmt> CHERRY_KV_TAIL=0 CHERRY_RESERVE_MIB=768`, no drafter,
+  12 steps; KV pages at that reserve):**
+  | depth | balanced (1,310) | q8_0 (892) | q6_0 (1,147) | kvarn6 (1,210) | kvarn5 (1,430, +9.2 %) | kvarn4 (1,748, +33.4 %) |
+  | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+  | 32k | 14.38 ms | 14.83 | 14.82 | 15.23 | 14.80 | 14.61 |
+  | 131k | 18.25 ms | 20.39 | 18.80 | 19.71 | 19.37 | 19.07 |
+  KVarN sits at block-format parity: kvarn6 95.4-97.3 % of q6_0, all three beat q8_0 at 131k; kvarn6's marginal
+  KV BW = 88.8 % of q6_0's. The LDS-staged axes add nothing measurable over the q8_0/q6_0 loop shape.
+  KVarN 131k prefill needed `--chunk 256`: `attn_pf` (portable loader, no LDS staging) exceeded the Linux
+  `amdgpu` 10 s TDR near 131k at chunk 512.
+- **Gates (deployed-path env `CHERRY_KV=balanced CHERRY_KV_TAIL=0 CHERRY_RESERVE_MIB=768`, spec gates on the
+  INTUIT drafter; boot verified exactly 1,088 KV pages / draft ctx 131,072):** selftest ok (KVarN seal round-trip,
+  attn2/attn3/attn_pf KVarN fmt 12-16 zero mismatches, vision cos floors); `--filter vision` 6/6; decode-check x2
+  fresh processes identical; multi-check (short/long/deep32768) 0 mismatches; state-check + park-check
+  bit-identical; spec-check long + deep131072-head widths 0,3,5,7: 0 mismatches, max |dlogit| 0.00e0;
+  spec-mt long: PASS. **One red: spec-mt `deep131072.tokens` - see the latent-bug finding below.**
+- **Latent bug exposed, NOT caused by L-018 (L-019 owner):** spec-mt deep131072 fails losslessness on
+  prefix-reused turns of conversation A only: A2 (hot/snapshot resume at reused 363) first diverges at generated
+  position 43, cascading into A3 (@43) and A4 (@28); B2 0 mismatches but misses the 70 %-of-fresh acceptance floor
+  (24.1 % vs 28.3 %). Deterministic (bit-identical across repeats). **Bisect: the HEAD binary without any L-018
+  change fails bit-identically (A2@43, 11 mismatches) - the diff is numerically dead on the balanced recipe, so
+  this is a pre-existing bug in the drafter hot/snapshot-resume path, independent of KV format.** Both drafters
+  fail (intuit 11/18/34 mismatches, stock 47/42/34 at different positions); cold `CHERRY_KV_TUNE_DIR` changes
+  nothing. Fresh-attach turns are clean and spec-check on the same corpus is bit-exact, so verify is exact - the
+  corruption enters with prefix reuse + speculation at moderate depth. The trigger event is almost certainly the
+  2026-11-27 06:01 regeneration of `g2/deep{32768,131072}.tokens` (the corpora the old green gates ran against are
+  gone): the new text simply exercises an acceptance pattern that exposes the latent bug. Repro logs kept:
+  `/mnt/dura/l018_evidence/`. Until L-019 lands, treat multi-turn speculation losslessness as unproven on
+  document-continuation corpora (live chat gates stay green).
+- **Verdict:** **ADOPTED** - KVarN 2..6 bit is now quality-viable (KL <= 0.0062 everywhere) and decode-fast
+  (95-99 % of q6_0); the deploy default (balanced + intuit drafter) is byte-identical in behaviour and every
+  gate that covers it is green. Commit carries shaders `attn3.comp`/`kv.glsl`/`kvarn_seal.comp`, `engine.rs`
+  (tail-ring seal + tail_cap rule + CHERRY_KV_DUMP audit), `gpu.rs` (`copy_at` readbacks), `selftest.rs`
+  (round-trip + populated fixtures), `main.rs` (`forward --stride`).

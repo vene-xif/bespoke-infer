@@ -9,11 +9,12 @@
 //   4: q4_0      64 B nibbles of u = q + 7 + 4 x f16 (d = amax / 7, q in [-7, 7])
 //   5: q4_1      64 B unsigned nibbles u in [0, 15] + 4 x f16 scales d = (max - min) / 15 + 4 x f16 mins m: v = u * d + m
 //   6: iq4_nl    64 B nibble indices into IQ4NL + 4 x f16 (d = amax / 127): v = IQ4NL[u] * d
-//  12..16: KVarN 2..6 bit — pool only (batch / ring cells of a KVarN slot are q8_0): the pool plane of a 256-token
+// 12..16: KVarN 2..6 bit — pool only (batch / ring cells of a KVarN slot are q8_0): the pool plane of a 256-token
 //        page holds 8 kv heads x 2 tiles of 128 tokens; a tile is `codes` (128 rows of 128 N-bit unsigned codes,
-//        N*16 B per row) followed by 1024 B of axes: K reconstructs V[t][c]... K[t][c] = Ck[t] * (Ak[c] * q + Bk[c])
-//        from Ak f32[128] (offset 0), Bk f16[128] (512), Ck f16[128] (768); V[t][c] = Cv[c] * (Av[t] * q + Bv[t])
-//        from Cv f32[128], Av f16[128] (512), Bv f16[128] (768). Sealed by kvarn_seal from the bf16 tail ring.
+//        N*16 B per row) followed by 1024 B of axes: K[t][c] = Ck[t] * (Ak[c] * q + Bk[c]) from per-channel pairs
+//        [c*8]: Ak f32 | Bk f16 in the low half of the next dword (L-018: one uvec4 read serves four channels),
+//        Ck f16[128] at +768; V[t][c] = Cv[c] * (Av[t] * q + Bv[t]) from Cv f32[128], Av f16[128] (512),
+//        Bv f16[128] (768). Sealed by kvarn_seal from the bf16 tail ring.
 // Scales: one f16 per 32 dims per plane row (8 B, 16 B for q4_1, 0 B for bf16). Pages hold all 8 full-attention
 // slots of the GPU with a per-slot (K, V) format: page = sum of slot pairs at 16 B-aligned `slot_off[s]`
 // (cache_loc takes the pushed page_bytes / slot_off); rings hold the 40 sliding-window slots of a sequence (cap
@@ -130,31 +131,72 @@ void kv_row8(uint f, uint64_t data, uint64_t sc, uint l, out float v[8]) {
         for (uint e = 0u; e < 8u; ++e) v[e] = IQ4NL[int((lo >> (4u * e)) & 15u)] * d;
     }
 }
-// 8 dequantized dims (8l .. 8l + 7) of row `row` (0..127) of a KVarN tile; chan: K tile (per-channel axes) else V
-void kvn_row8(uint f, uint64_t tile, uint row, uint l, bool chan, out float v[8]) {
+// K tile axis block (1024 B, L-018): Ak[c] f32 at cb+[0,512), Bk[c] f16 at cb+[512,768), Ck[t] f16 at cb+[768,1024).
+// (The old 1280 B split block overflowed the 2048N+1024 tile stride; folding Ck into the per-channel affine
+// loses ~2.5 dB at 6 bits because row_s drifts per row - this block is exact and fits.)
+// aka/bka = Ak / Bk of dims 8l .. 8l+3; akb/bkb = of dims 8l+4 .. 8l+7.
+void kvn_kaxes8(uint f, uint64_t tile, uint l, out vec4 aka, out vec4 bka, out vec4 akb, out vec4 bkb) {
+    uint64_t cb = tile + uint64_t(2048u * kv_nbits(f));
+    aka = V4(cb + l * 32u).v[0];              // Ak f32 dims 8l .. 8l+3 (bytes [32l, 32l+16) of [0,512))
+    akb = V4(cb + l * 32u + 16u).v[0];        // Ak f32 dims 8l+4 .. 8l+7
+    uvec4 wA = U4(cb + 512u + 16u * l).v[0];  // Bk f16: 16 B = dims 8l .. 8l+7 exactly
+    vec2 q0 = unpackHalf2x16(wA.x), q1 = unpackHalf2x16(wA.y), q2 = unpackHalf2x16(wA.z), q3 = unpackHalf2x16(wA.w);
+    bka = vec4(q0.x, q0.y, q1.x, q1.y);       // dims 8l .. 8l+3
+    bkb = vec4(q2.x, q2.y, q3.x, q3.y);       // dims 8l+4 .. 8l+7
+}
+// codes of dims 8l..8l+7 of a row as one uvec4 (128 bits >= max 48-bit span for N<=6, scalar align=4).
+// Clamped to the last valid uvec4 of the row (N*4 - 4) so l=15 never over-reads past the row end.
+uvec4 kvn_codes8(uint f, uint64_t tile, uint row, uint l, out uint xw) {
     uint N = kv_nbits(f);
-    uint rb = N * 16u;
+    uint64_t rb = uint64_t(N) * 16u;
+    uint d0 = min((N * 8u * l) >> 5, N * 4u - 4u);
+    xw = d0 * 32u;
+    return U4(tile + uint64_t(row) * rb + uint64_t(d0) * 4ul).v[0];
+}
+// dequant of those dims. chan: K tile - aka/akb = Ak, bka/bkb = Bk (from kvn_kaxes8 or LDS staging), cs = the
+// row's Ck[t]. Else V tile: aka/akb = Cv[c] of the 8 dims (a hoisted register vector, kvn_kaxes8's shape),
+// av / bv = the row's Av[t] / Bv[t]. `xw` carries the starting bit offset `d0 * 32u` from kvn_codes8.
+void kvn_unpack8(uint f, uint64_t tile, uint row, uint l, bool chan, uvec4 w, uint xw,
+                 vec4 aka, vec4 bka, vec4 akb, vec4 bkb, float cs, float av, float bv, out float v[8]) {
+    uint N = kv_nbits(f);
     uint mask = (1u << N) - 1u;
-    uint64_t cb = tile + uint64_t(2048u * N);
-    uint64_t rd = tile + uint64_t(row) * rb;
-    float cs = chan ? f16_at(cb + 768u + row * 2u) : 1.0;       // K: Ck[t] scales the whole row
-    float av = chan ? 0.0 : f16_at(cb + 512u + row * 2u);       // V: Av[t] scales the row's codes
-    float bv = chan ? 0.0 : f16_at(cb + 768u + row * 2u);       // V: Bv[t] offsets the row
-    for (uint e = 0u; e < 8u; ++e) {
-        uint c = l * 8u + e;
-        uint bit = c * N, di = bit >> 5, sh = bit & 31u;
-        uint lo = U32(rd + di * 4u).v[0];
-        uint hv = sh == 0u ? 0u : U32(rd + di * 4u + 4u).v[0] << (32u - sh);
-        uint q = ((lo >> sh) | hv) & mask;
+    uint win = xw;                                                // bit offset of w.x inside the row
+    uint wd[4] = uint[4](w.x, w.y, w.z, w.w);
+    float a0[8] = float[8](aka.x, aka.y, aka.z, aka.w, akb.x, akb.y, akb.z, akb.w);
+    float a1[8] = float[8](bka.x, bka.y, bka.z, bka.w, bkb.x, bkb.y, bkb.z, bkb.w);
+    for (uint j = 0u; j < 8u; ++j) {
+        uint rb2 = (l * 8u + j) * N - win;
+        uint di = rb2 >> 5, sh = rb2 & 31u;
+        uint q = wd[di] >> sh;
+        if (sh + N > 32u) q |= wd[di + 1u] << (32u - sh);
+        q &= mask;
         if (chan) {
-            float ak = F32(cb + c * 4u).v[0];
-            float bk = f16_at(cb + 512u + c * 2u);
-            v[e] = cs * (ak * float(q) + bk);
+            v[j] = cs * (a0[j] * float(q) + a1[j]);              // a0 = Ak, a1 = Bk
         } else {
-            float cv = F32(cb + c * 4u).v[0];
-            v[e] = cv * (av * float(q) + bv);
+            v[j] = a0[j] * (av * float(q) + bv);                 // a0 = Cv
         }
     }
+}
+// KVarN row of 8 dims, self-contained (axes fetched inside): the portable loader for the prefill / attn2 /
+// audit paths. Hot decode loops hoist kvn_kaxes8 + the V axes across their key loop instead (L-018).
+void kvn_row8(uint f, uint64_t tile, uint row, uint l, bool chan, out float v[8]) {
+    uint N = kv_nbits(f);
+    uint64_t cb = tile + uint64_t(2048u * N);
+    vec4 aka = vec4(0.0), bka = vec4(0.0), akb = vec4(0.0), bkb = vec4(0.0);
+    float av = 0.0, bv = 0.0, cs = 1.0;
+    if (chan) {
+        kvn_kaxes8(f, tile, l, aka, bka, akb, bkb);
+        cs = f16_at(cb + 768u + row * 2u);                     // Ck[t]: the row's gauge
+    } else {
+        aka = V4(cb + l * 32u).v[0];                           // Cv f32 dims 8l .. 8l+3
+        akb = V4(cb + l * 32u + 16u).v[0];                     // dims 8l+4 .. 8l+7
+        av = f16_at(cb + 512u + row * 2u);
+        bv = f16_at(cb + 768u + row * 2u);
+    }
+    // one aligned uvec4 per 8 dims, all N in 2..6 (kvn_codes8 clamps the window to the row end)
+    uint xw;
+    uvec4 w = kvn_codes8(f, tile, row, l, xw);
+    kvn_unpack8(f, tile, row, l, chan, w, xw, aka, bka, akb, bkb, cs, av, bv, v);
 }
 // 8 bf16 dims of a tail row (the bf16 recent-token ring, exact values)
 void tail_row8(uint64_t row, uint l, out float v[8]) {

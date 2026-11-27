@@ -226,6 +226,9 @@ enum Cmd {
         /// all chunks in one pipelined run_many call (consecutive chunks on alternating microbatch slots)
         #[arg(long)]
         pipe: bool,
+        /// keep only every Nth position's logits (disk-safe KL runs on deep contexts)
+        #[arg(long, default_value_t = 1)]
+        stride: usize,
     },
     /// L-009 sparse-attention probe: one deep sequence, `steps` teacher-forced decode steps replayed for each
     /// mode. The dense pass fixes the token stream (and optionally dumps the exact per-block log-mass with
@@ -820,7 +823,7 @@ fn main() -> Result<()> {
         Cmd::SpecMt { tokens, steps, draft, width } => {
             spec_mt(&cli.model, &cli.device, cli.pool_pages, &tokens, steps, &draft, width)?;
         }
-        Cmd::Forward { tokens, out, chunk, last_only, pipe } => {
+        Cmd::Forward { tokens, out, chunk, last_only, pipe, stride } => {
             let raw = std::fs::read(&tokens).context("tokens")?;
             let toks: Vec<u32> = raw.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
             let t0 = std::time::Instant::now();
@@ -844,7 +847,10 @@ fn main() -> Result<()> {
                 })
                 .collect();
             let lgs = if pipe { e.run_many(&batches)? } else { batches.iter().map(|b| e.run(b)).collect::<Result<Vec<_>>>()? };
-            for row in lgs.into_iter().flatten() {
+            for (pi, row) in lgs.into_iter().flatten().enumerate() {
+                if pi % stride != 0 {
+                    continue;
+                }
                 let bytes: Vec<u8> = row.iter().flat_map(|v| v.to_le_bytes()).collect();
                 f.write_all(&bytes)?;
             }

@@ -1,17 +1,20 @@
 #version 460
-// Seal one 128-token x 128-channel KVarN tile (engine LOG L-007): reconstruct the exact bf16 rows, balance them
-// with 16 Sinkhorn dual-axis RMS iterations (recorded in col_s / row_s), quantize per column (K) or per row (V)
-// to N bits and pack the codes + axes into the pool page.
-// Source of each row (post-qkvr, already rotated): positions < base come from the bf16 recent-token tail ring;
-// positions >= base are this pass's rows, read as f32 from the exact K / V scratch (a pass may write more
-// tokens than the ring holds, so the just-produced tokens are sealed from the source, not the ring).
+// Seal one 128-token x 128-channel KVarN tile (engine LOG L-007 / L-018): reconstruct the exact bf16 rows,
+// balance them with 16 Sinkhorn dual-axis RMS iterations (recorded in col_s / row_s), quantize per column (K)
+// or per row (V) to N bits and pack the codes + axes into the pool page.
+// Source of every row is the bf16 recent-token tail ring (post-qkvr, already rotated; kv_tail wrote this
+// pass's rows there during the pass, before the next layer's qkvr overwrites the shared f32 scratch).
+// L-018: the earlier design also read rows >= base from that scratch, but seal_after runs after the whole
+// batch and every visit's qkvr rewrites b.k / b.v, so the scratch held the LAST visit's rows, not the
+// sealed slot's - every position sealed through that path quantized the wrong layer (the L-007 KL plateau).
+// The ring window must cover the seal gap: the engine guarantees tail_cap >= 128 + max pass rows.
 // Workgroup (tile t0 + x, kv head y, plane z): 256 threads; z = 0 is the K tile (per-channel axes), z = 1 the V
 // tile (per-token axes). Dispatched by the engine after a committed pass for every newly complete tile.
 #include "kv.glsl"
 layout(local_size_x = 256) in;
 layout(push_constant, scalar) uniform P {
-    uint64_t tail, pool, page_bytes, slot_off, pt, k, v;   // pt: page table row of the sequence; k/v: exact rows [pass rows][1024]
-    uint tail_cap, t0, slot, res, tslot, tres, base, r0;
+    uint64_t tail, pool, page_bytes, slot_off, pt;   // pt: page table row of the sequence
+    uint tail_cap, t0, slot, res, tslot, tres;
     uint gauge;           // 1: fold the Sinkhorn gauge drift into the geometric mean of row_s / col_s before the f16 casts
 } p;
 shared uint16_t M[128][129];   // the balancing matrix (f16 rounds; odd stride avoids LDS bank conflicts)
@@ -32,25 +35,18 @@ void main() {
     Cache c = Cache(p.pool, p.page_bytes, p.slot_off, 0u, p.slot, 0u, 0u);
     uint64_t tile = kvn_tile(c, p.pt, kv, pos0 + 64u, kvh);
     uint64_t tail_res = uint64_t(p.res) * p.tres + uint64_t(p.tslot) * (2u * p.tail_cap * 1024u) + kv * (p.tail_cap * 1024u);
-    // load the 128 x 128 tile: thread (row r = t >> 1, half cols h = t & 1) takes 64 columns. Each row comes from
-    // the exact source scratch if its position is in this pass (>= base) or from the bf16 tail ring if older.
+    // load the 128 x 128 tile: thread (row r = t >> 1, half cols h = t & 1) takes 64 columns, all from the
+    // bf16 tail ring (kv_tail wrote every row of this pass there during the pass, exact, per slot)
     {
         uint r = t >> 1u, h = t & 1u;
         uint c0 = h * 64u;
-        uint pos = pos0 + r;
-        if (pos >= p.base) {
-            uint row = p.r0 + (pos - p.base);
-            F32 s = F32((kv == 0u ? p.k : p.v) + (uint64_t(row) * 1024u + kvh * 128u + c0) * 4u);
-            for (uint i = 0u; i < 64u; ++i) M[r][c0 + i] = hpack16(s.v[i]);
-        } else {
-            uint idx = pos % p.tail_cap;
-            uint64_t rowb = tail_res + uint64_t(idx) * 1024u + kvh * 128u;
-            for (uint i = 0u; i < 32u; ++i) {
-                uint pr = U32(p.tail + (rowb + c0 + 2u * i) * 2u).v[0];
-                float lo = uintBitsToFloat((pr & 0xFFFFu) << 16), hi = uintBitsToFloat(pr & 0xFFFF0000u);
-                M[r][c0 + 2u * i] = hpack16(lo);
-                M[r][c0 + 2u * i + 1u] = hpack16(hi);
-            }
+        uint idx = (pos0 + r) % p.tail_cap;
+        uint64_t rowb = tail_res + uint64_t(idx) * 1024u + kvh * 128u;
+        for (uint i = 0u; i < 32u; ++i) {
+            uint pr = U32(p.tail + (rowb + c0 + 2u * i) * 2u).v[0];
+            float lo = uintBitsToFloat((pr & 0xFFFFu) << 16), hi = uintBitsToFloat(pr & 0xFFFF0000u);
+            M[r][c0 + 2u * i] = hpack16(lo);
+            M[r][c0 + 2u * i + 1u] = hpack16(hi);
         }
         if (t < 128u) { row_s[t] = 1.0; col_s[t] = 1.0; }
     }
@@ -65,7 +61,7 @@ void main() {
         if (t < 128u) {
             float rms = sqrt((AUX[0][t] + AUX[1][t]) / 128.0 + 1e-8);
             col_s[t] *= rms;
-            AUX[0][t] = rms;
+            AUX[0][t] = rms;   // per-thread scratch for the column divide below (read after the barrier)
         }
         barrier();
         {   // divide the columns: thread (row r = t & 127, col half h = t >> 7)
@@ -117,9 +113,10 @@ void main() {
             float step = (mx - mn) / float(mask);
             AUX[0][t] = mn;
             AUX[1][t] = step;
-            F32(tile + uint64_t(2048u * N) + t * 4u).v[0] = col_s[t] * step;          // Ak[c] f32
-            U16(tile + uint64_t(2048u * N + 512u) + t * 2u).v[0] = hpack16(col_s[t] * mn);   // Bk[c] f16
-            U16(tile + uint64_t(2048u * N + 768u) + t * 2u).v[0] = hpack16(row_s[t]);        // Ck[t] f16
+            // Axis block (1024 B exactly): Ak[c] f32 at byte c*4, Bk[c] f16 at 512 + c*2, Ck[t] f16 at 768 + t*2.
+            F32(tile + uint64_t(2048u * N) + t * 4u).v[0] = col_s[t] * step;                       // Ak[c] f32 [0,512)
+            U16(tile + uint64_t(2048u * N + 512u) + t * 2u).v[0] = hpack16(col_s[t] * mn);         // Bk[c] f16 [512,768)
+            U16(tile + uint64_t(2048u * N + 768u) + t * 2u).v[0] = hpack16(row_s[t]);              // Ck[t] f16 [768,1024)
         }
     } else {
         if (t < 128u) {
@@ -133,7 +130,7 @@ void main() {
             U16(tile + uint64_t(2048u * N + 768u) + t * 2u).v[0] = hpack16(row_s[t] * mn);   // Bv[t] f16
         }
     }
-    barrier();
+    barrier();   // AUX (the per-column / per-row min and step) must be visible to every packing thread
     // pack the codes: thread (row r = t & 127, code half h = t >> 7) writes dwords [2hN .. 3hN) of its row
     {
         uint r = t & 127u, h = t >> 7u;

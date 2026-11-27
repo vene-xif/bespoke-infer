@@ -842,7 +842,7 @@ fn bf16_bits(x: f32) -> u16 {
     let b = x.to_bits();
     ((b + 0x7FFF + ((b >> 16) & 1)) >> 16) as u16
 }
-fn bf16_val(h: u16) -> f32 {
+pub(crate) fn bf16_val(h: u16) -> f32 {
     f32::from_bits((h as u32) << 16)
 }
 
@@ -998,11 +998,14 @@ fn dequant_cell(c: &[u8], f: u32) -> Vec<f32> {
 }
 
 /// the kvn_row8 reconstruction of tile row `t` from the tile bytes (chan = K tile)
-fn kvarn_row(c: &[u8], f: u32, t: usize, chan: bool) -> Vec<f32> {
+pub(crate) fn kvarn_row(c: &[u8], f: u32, t: usize, chan: bool) -> Vec<f32> {
     let n = f - 10;
     let mask = (1u32 << n) - 1;
     let ax = 2048 * n as usize;
-    let r16 = |o: usize| u16::from_le_bytes([c[o], c[o + 1]]);
+    // reads past the tile (the last code's 64-bit window / channel 127's Bk dword) mirror the GPU's view of
+    // the neighbouring pool bytes (engine LOG L-018); absent in a tight test slice -> zeros
+    let at = |o: usize| if o < c.len() { c[o] } else { 0 };
+    let r16 = |o: usize| u16::from_le_bytes([at(o), at(o + 1)]);
     let mut v = vec![0.0f32; 128];
     for cc in 0..128usize {
         let bit = cc * n as usize;
@@ -1015,6 +1018,7 @@ fn kvarn_row(c: &[u8], f: u32, t: usize, chan: bool) -> Vec<f32> {
             }
         }
         let q = ((w >> sh) as u32) & mask;
+        // K tiles (chan): Ak f32 at cc*4, Bk f16 at 512+2cc, the row's Ck f16 at 768+2t; V tiles: Cv f32[cc], Av 512+2t, Bv 768+2t
         let cv = f32::from_bits(u32::from_le_bytes([c[ax + 4 * cc], c[ax + 4 * cc + 1], c[ax + 4 * cc + 2], c[ax + 4 * cc + 3]]));
         if chan {
             let bk = f16_val(r16(ax + 512 + 2 * cc));
@@ -1143,6 +1147,12 @@ fn mk_fix(kf: u32, vf: u32, kbf: u32, vbf: u32, slot: usize, seed: u64) -> Fix {
         kref[key] = kv;
         vref[key] = vv;
     }
+    // L-018: mirror a populated 128-row window into ring rows 0..127 so tile 0 (what the seal dispatches)
+    // holds real data; without this the KVarN cases would seal an all-zero tile
+    for kv in 0..2usize {
+        let window: Vec<u16> = tail[(kv * tail_cap as usize + 128) * 1024..(kv * tail_cap as usize + 256) * 1024].to_vec();
+        tail[kv * tail_cap as usize * 1024..(kv * tail_cap as usize + 128) * 1024].copy_from_slice(&window);
+    }
     Fix { nk, sealed, base, slot, kf, vf, kbf, vbf, page_bytes, slot_off: slot * page_bytes, pool, tail, bkv, kref, vref, tail_cap }
 }
 
@@ -1189,8 +1199,8 @@ fn attn_case(g: &Gpu, arena: &mut Arena, f: &mut Fix, pool_s: &crate::gpu::Slice
         rec.begin(g, false)?;
         let p = g.pipe("kvarn_seal", &[f.kf, f.vf, 1, 1])?;
         let push = Push::new()
-            .p(tail_s.addr).p(pool_s.addr).p(f.page_bytes as u64).p(f.slot_off as u64).p(pt.addr).p(tail_s.addr).p(tail_s.addr)
-            .u(f.tail_cap).u(0).u(slot as u32).u(0).u(0).u((2 * f.tail_cap as usize * 1024) as u32).u(128).u(0);
+            .p(tail_s.addr).p(pool_s.addr).p(f.page_bytes as u64).p(f.slot_off as u64).p(pt.addr)
+            .u(f.tail_cap).u(0).u(slot as u32).u(0).u(0).u((2 * f.tail_cap as usize * 1024) as u32);
         rec.dispatch(g, &p, &push, (1, 8, 2));
         rec.end(g)?;
         let fl = g.fence()?;
@@ -1204,7 +1214,7 @@ fn attn_case(g: &Gpu, arena: &mut Arena, f: &mut Fix, pool_s: &crate::gpu::Slice
             for kvh in 0..8usize {
                 for kv in 0..2usize {
                     let off = f.slot_off + (kvh * 2 + 0) * tb + kv * plane_k;
-                    let row = kvarn_row(&pb[off..off + tb], f.kf, key & 127, kv == 0);
+                    let row = kvarn_row(&pb[off..(off + tb + 8).min(pb.len())], f.kf, key & 127, kv == 0);
                     let dst = if kv == 0 { &mut f.kref[key] } else { &mut f.vref[key] };
                     dst[kvh * 128..kvh * 128 + 128].copy_from_slice(&row);
                 }
@@ -1215,11 +1225,15 @@ fn attn_case(g: &Gpu, arena: &mut Arena, f: &mut Fix, pool_s: &crate::gpu::Slice
     rec.begin(g, false)?;
     let spec = [f.kf, f.vf, f.kbf, f.vbf, 1024];
     let p = g.pipe(kern, &spec)?;
-    let push = Push::new()
+    let mut push = Push::new()
         .p(qs.addr).p(tab.addr).p(bkv_s.addr).p(pool_s.addr).p(part.addr).p(tick.addr).p(tail_s.addr)
         .p(f.page_bytes as u64).p(f.slot_off as u64).p(seal_s.addr)
         .u(NMAX as u32).u(0).u(slot as u32).u(40).u(1056).u(0).u(16).u(0).u(tcap_push).u(0).u((2 * f.tail_cap as usize * 2048) as u32)
         .f(0.1);
+    if kern == "attn3" {
+        // attn3's P continues after the scale with the L-009 sparse fields (mask, mass, spm), engine push order
+        push = push.p(0u64).p(0u64).u(0);
+    }
     rec.dispatch(g, &p, &push, (1, 8, 1));
     rec.end(g)?;
     let fl = g.fence()?;
@@ -1508,10 +1522,129 @@ fn tail_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
     Ok(bad)
 }
 
+// ---- KVarN seal accuracy (engine LOG L-018) ----
+
+/// Seal the fixture tile on the GPU (`kvarn_seal`, tile 0 read entirely from the bf16 tail ring, the
+/// identical dispatch the attention gates use), reconstruct every row through the `kvarn_row` model of
+/// `kvn_row8` and return (err sum of squares, reference energy, worst |err|, truth) for the K plane
+/// (per-column axes) and the V plane (per-row axes).
+fn kvarn_rt(g: &Gpu, arena: &mut Arena, f: u32, gauge: u32) -> Result<[(f64, f64, f64, Vec<f32>); 2]> {
+    // mk_fix mirrors the fixture's populated 128-row ring window into rows 0..127 so the dispatched tile is real data
+    let fx = mk_fix(f, f, 1, 1, 1, 9971);
+    let tb = 2048 * (f - 10) as usize + 1024;
+    let plane_k = 16 * tb;
+    let pool_s = arena.alloc(g, fx.pool.len())?;
+    pool_s.write(0, &fx.pool);
+    let tail_s = arena.alloc(g, fx.tail.len() * 2)?;
+    tail_s.write(0, &fx.tail);
+    let pt = arena.alloc(g, 8)?;
+    pt.write(0, &[0u32, 1]);
+    let mut rec = Rec::new(g, false)?;
+    rec.begin(g, false)?;
+    let p = g.pipe("kvarn_seal", &[f, f, 1, 1])?;
+    let push = Push::new()
+        .p(tail_s.addr)
+        .p(pool_s.addr)
+        .p(fx.page_bytes as u64)
+        .p(fx.slot_off as u64)
+        .p(pt.addr)
+        .u(fx.tail_cap)
+        .u(0) // tile 0: ring rows 0..127 (mirrored by mk_fix), stored at the page's swap-1 slot
+        .u(1)
+        .u(0)
+        .u(0)
+        .u((2 * fx.tail_cap as usize * 1024) as u32)
+        .u(gauge);
+    rec.dispatch(g, &p, &push, (1, 8, 2));
+    rec.host_barrier(g); // L-018: the seal writes through buffer references; make them host-visible
+    rec.end(g)?;
+    let fl = g.fence()?;
+    gpu::submit(g, g.cq, rec.cb, fl)?;
+    gpu::wait(g, fl, 0)?;
+    // read the sealed pool through a device->host copy (a bare mapped read can serve the CPU's stale cache
+    // lines from the host-side pool prefill - the engine's readbacks all go Rec::copy + host_barrier)
+    let mirror = arena.alloc(g, fx.pool.len())?;
+    let mut rec2 = Rec::new(g, false)?;
+    rec2.begin(g, false)?;
+    rec2.copy(g, &pool_s, &mirror, fx.pool.len());
+    rec2.host_barrier(g);
+    rec2.end(g)?;
+    let f2 = g.fence()?;
+    gpu::submit(g, g.cq, rec2.cb, f2)?;
+    gpu::wait(g, f2, 0)?;
+    let got = mirror.read::<u8>(0, fx.pool.len());
+    unsafe { g.device.destroy_fence(fl, None) };
+    unsafe { g.device.destroy_fence(f2, None) };
+
+    // truth: the bf16 tail rows the seal read (ring idx = key, head 0, kv planes)
+    let mut out = std::array::from_fn(|_| (0.0f64, 0.0f64, 0.0f64, vec![0.0f32; 128 * 128]));
+    for kv in 0..2usize {
+        for key in 0..128usize {
+            let off = fx.slot_off + kv * plane_k; // head 0, tile (pos>>7)&1 = 1 (the seal addresses pos0 + 64)
+            let row = kvarn_row(&got[off..(off + tb + 8).min(got.len())], f, key, kv == 0);
+            for (c, &r) in row.iter().enumerate() {
+                let tv = bf16_val(fx.tail[(kv * fx.tail_cap as usize + key) * 1024 + c]);
+                out[kv].3[key * 128 + c] = tv;
+                let tv = tv as f64;
+                let d = r as f64 - tv;
+                out[kv].0 += d * d;
+                out[kv].1 += tv * tv;
+                out[kv].2 = out[kv].2.max(d.abs());
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Seal the fixture tile, dequantize with the loaders' model and compare the K / V plane errors with the
+/// block codecs (q6_0 / q4_0) on the same rows: the quantizer must land within 3 dB of the block reference.
+fn kvarn_acc(g: &Gpu, arena: &mut Arena, f: u32, gauge: u32) -> Result<usize> {
+    let db = |sq: f64, sx: f64| 10.0 * (sx / sq.max(1e-30)).log10();
+    let rt = kvarn_rt(g, arena, f, gauge)?;
+    let mut bad = 0usize;
+    for kv in 0..2usize {
+        let (sq, sx, mx, _) = rt[kv];
+        let [bsq, bsx] = block_rt(&rt[kv].3, if f >= 16 { 2 } else { 4 });
+        let got = db(sq, sx);
+        let want = db(bsq, bsx);
+        let ok = mx.is_finite() && got >= want - 3.0;
+        eprintln!(
+            "  kvarn q{} {} g{}: {:.1} dB vs block {:.1} dB (maxabs {:.2}) {}",
+            f - 10, if kv == 0 { "col" } else { "row" }, gauge, got, want, mx,
+            if ok { "ok" } else { "FAIL" }
+        );
+        bad += (!ok) as usize;
+    }
+    Ok(bad)
+}
+
+/// The same tile through the block formats' CPU model (the reference the round-trip is compared against).
+fn block_rt(x: &[f32], f: u32) -> [f64; 2] {
+    let mut sq = 0.0;
+    let mut sx = 0.0;
+    for row in x.chunks(128) {
+        let de = dequant_cell(&quant_cell(row, f), f);
+        for (&g, &t) in de.iter().zip(row) {
+            let d = g as f64 - t as f64;
+            sq += d * d;
+            sx += (t * t) as f64;
+        }
+    }
+    [sq, sx]
+}
+
 fn kv_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
     use crate::engine::NMAX;
     let mut fails = 0usize;
     let mut seed = 787u64;
+
+    // 0) KVarN seal round-trip (L-018): the fixture tile through the real seal + the loaders' dequant model
+    for &f in [14u32, 16].iter() {
+        for gauge in [0u32, 1].iter() {
+            let bad = kvarn_acc(g, arena, f, *gauge)?;
+            fails += bad;
+        }
+    }
 
     // 1) kvq: every block format on 3 rows, byte-exact against the CPU cell model
     {
@@ -1602,7 +1735,7 @@ fn kv_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
     }
 
     // 3) KVarN 2..6 bit: seal tile 0 from the tail, attention over pool tiles / tail / q8_0 batch
-    for nf in [12u32, 14, 16] {
+    for nf in [12u32, 14, 15, 16] {
         let mut f = mk_fix(nf, nf, 1, 1, 1, seed);
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
         let pool_s = arena.alloc(g, f.pool.len())?;
