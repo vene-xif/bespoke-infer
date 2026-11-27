@@ -1243,3 +1243,52 @@
   corpora for both drafters. Commit carries `engine/src/engine.rs` (the one-line flag clear) and `main.rs`
   (fresh-anchor pass + acceptance floors). L-019b (fresh-vs-fork near-tie ulp sensitivity at 131k depth)
   stays open as a plain-engine finding.
+
+## L-019b · mmv7_moe grid sweep (`waves` 1/2/4/8): `waves=4` is the peak grid - kept; `inkling2_bespoke stop_all()` exe-matched; unset `CHERRY_KV` now defaults to `balanced`
+
+- **Date:** 2026-11-27
+- **`mmv7_moe` grid (hardcoded `waves=4`, spec `[fmt, MOE7_ROWS=8, K/32, waves, 64*waves, MOE=1]`):**
+  in-process sweep of `waves` in {1,2,4,8} plus a grouped-off (`CHERRY_MOE7=0`, per-row `mmv_moe`) baseline,
+  single microbatch n in {2,4,8} rows, depth 8192, 64 steps, median of the last 32, `AUX_NO_REPLAY=1`
+  (the first sweep was invalid: the decode-command-buffer replay cache keys on shape only and replayed the
+  first arm's recording under every later `waves` - logged in kernel-kb `deadends.md`). RX 6900 XT:
+  | ms/step | n=2 | n=4 | n=8 |
+  | --- | --- | --- | --- |
+  | grouped-off (`mmv_moe`) | **19.12** | 25.64 | 39.95 |
+  | waves=1 | 26.96 | 31.92 | 42.29 |
+  | waves=2 | 22.41 | 25.71 | 33.38 |
+  | **waves=4 (kept)** | 22.06 | **24.96** | **31.94** |
+  | waves=8 | 22.32 | 25.60 | 32.33 |
+  `waves=4` wins n=4/n=8 (w8 within 1.2 %, w2 4.3 % behind, w1 -32 %); outputs are bit-identical across
+  `waves` (per-(expert row, pair) dot order is `waves`-independent). The kernel is at the roofline: at n=8
+  ~50 distinct experts per tensor-pass, ~5.4 GB of UD-IQ3_XXS expert weights move in 9.9 ms kernel time =
+  ~550 GB/s effective, at/over the 507 GB/s streaming ceiling via the Infinity Cache - the grid knob has no
+  headroom left. **Verdict: keep `waves=4` hardcoded** (kernel-kb
+  `records/2026-11-27_mmv7-moe-waves-grid_attempt01.md`); side finding recorded there: at n=2 the *grouped
+  path itself* loses ~15 % to ungrouped `mmv_moe` (moe_route 0.5 ms + underfilled row tiles) - left
+  unchanged, the n>=2 grouping threshold changes expert-sum order and hence logits (L-012).
+- **Ops hardening (`~/.local/bin/inkling2_bespoke`, outside the repo bundle):** `stop_all()` killed with
+  `pkill -f "${SHELL_BIN}"` / `pkill -f "${CORE_BIN}"` - a *substring* match on the whole command line, so
+  any shell/agent process merely mentioning the deployed paths in its argv died with the server. Now: TERM
+  then KILL only processes whose `/proc/<pid>/exe` resolves to the two binaries (plus the
+  `${LOG_DIR}/bespoke-shell.pid` file `start` writes, validated the same way), `start` records the PID file,
+  `stop` waits 3 s after TERM and force-kills only exe-matched stragglers. Tested: a live busy bash whose
+  argv contains both deployed binary paths (the old victim class) **survived** `stop`; the real shell +
+  core processes were stopped cleanly. Header comment `k6v6` -> `balanced` KV.
+- **Default KV recipe:** `KvCfg::from_env` with `CHERRY_KV`/`AUX_KV` unset returned the L-004-era all-`q8_0`
+  `KvCfg::default()`; the live bundle runs `balanced` only because `serve`'s `--kv` default spells it out.
+  Unset env now resolves to `balanced` (engine LOG L-008 recipe, matches `shell-cherry-inkling2.toml`):
+  every CLI tool (`selftest`, `spec-check`, `spec-mt`, `forward`, `serve`) boots production KV without the
+  env var - boot line `1088 KV pages ... s0:q6_0/q6_0,s3:q5_0/q4_0,...,swa:q8_0/q8_0` (with Intuit drafter,
+  draft ctx 131072) in every gate below. Explicit `CHERRY_KV=...` values (`full=q8_0`, `full=kvarn6`,
+  `full=bf16;swa=bf16`, shorthands, `@file`) parse exactly as before (unchanged path); `serve --kv`
+  overrides identically (it sets the env var).
+- **Regression suite (all with `CHERRY_KV` **unset**, proving the new default):** selftest full + vision
+  6/6 ok; decode-check x2 (short+long, long+deep32768) rep-identical; state-check + park-check all
+  bit-identical; spec-check `ref/long.tokens` --draft intuit widths 0,1,2,3,4,7: 0 mismatches,
+  max |dlogit| 0.00e0, PASS; **spec-mt `g2/deep131072.tokens --steps 64` --draft intuit: PASS** (L-019a's
+  fix re-confirmed live: 0 mismatches x6 turns, worst acceptance ratio 0.83).
+- **Verdict: ADOPTED.** Commit carries `engine/src/engine.rs` (KV default + the sweep pointer comment; no
+  kernel change) and `engine/LOG.md`; kernel-kb carries the profiled table, the index/deadend lines and the
+  manifest entry. The fresh-vs-fork near-tie ulp sensitivity that L-019a tagged "tracked as L-019b" is a
+  different, still-open plain-engine finding and stays tracked under L-019a.

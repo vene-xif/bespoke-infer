@@ -137,7 +137,7 @@ const BALANCED: &str = "full=q6_0:q6_0,q6_0:q6_0,q6_0:q6_0,q5_0:q4_0,q5_0:q5_0,q
 const COMPACT: &str = "full=q4_0:q4_0,q4_0:q4_0,q4_0:q4_0,q4_0:q4_0,q4_0:q4_0,q4_0:q4_0,q4_0:q4_0,q4_0:q4_0;swa=q5_0:q5_0";
 
 /// From CHERRY_KV (AUX_KV as fallback): "k6v6" style shorthands, "@file.json", or
-/// "full=k4_0:q8_0,kvarn4:q8_0,...;swa=q8_0:q8_0;tail=256".
+/// "full=k4_0:q8_0,kvarn4:q8_0,...;swa=q8_0:q8_0;tail=256". Unset = `balanced` (L-019b).
 #[derive(Clone, Copy, Debug)]
 pub struct KvCfg {
     pub kfull: [u32; 8],
@@ -229,15 +229,14 @@ impl KvCfg {
         };
         let s = s.trim().to_ascii_lowercase();
         let s = match s.as_str() {
-            // L-008 per-slot AutoQuant recipes (engine LOG L-008; specs mirrored in configs/kv-recipes/)
+            // L-008 per-slot AutoQuant recipes (engine LOG L-008; specs mirrored in configs/kv-recipes/);
+            // unset env = `balanced`, the production recipe (L-019b, matches shell-cherry-inkling2.toml)
+            "" => BALANCED.to_string(),
             "near-lossless" | "nearlossless" => NEAR_LOSSLESS.to_string(),
             "balanced" => BALANCED.to_string(),
             "compact" => COMPACT.to_string(),
             _ => s,
         };
-        if s.is_empty() {
-            return Ok(cfg);
-        }
         // shorthands (the k8v6-style names keep their L-004 meaning)
         let short = match s.as_str() {
             "bf16" => Some((0, 0)),
@@ -1208,6 +1207,7 @@ impl K<'_> {
     pub fn mmv7_moe(&self, rec: &mut Rec, t: &Tensor, scale: Option<&Tensor>, x: u64, xdiv: u32, y: u64, second: bool) -> Result<()> {
         let b = &self.c.bufs;
         let items = if second { &b.pitems2 } else { &b.pitems };
+        // L-019b grid sweep (waves 1/2/4/8, n = 2/4/8): waves = 4 is the peak grid, keep hardcoded
         let p = self.g().pipe("mmv7", &[t.fmt, MOE7_ROWS, (t.k() / 32) as u32, 4, 256, 1])?;
         let push = Push::new()
             .p(t.addr)

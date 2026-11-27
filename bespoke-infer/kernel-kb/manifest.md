@@ -99,3 +99,9 @@ Every file created or changed. Paths relative to `bespoke-infer/`.
 
 - `kernel-kb/records/2026-11-26_mmv7-batched-decode-cherry_attempt01.md` (new, adopted)
 - `kernel-kb/index.md` (+1 line)
+
+## 2026-11-27 L-019b mmv7 MOE grid sweep (cherry, gfx1030)
+
+- `records/2026-11-27_mmv7-moe-waves-grid_attempt01.md` (new, adopted: waves=4 kept)
+- `index.md` (+1 line)
+- `deadends.md` (+1 line: in-process arm sweeps need AUX_NO_REPLAY=1)
